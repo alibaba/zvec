@@ -199,6 +199,7 @@
     zvec_group_by_vector_query_set_output_fields;
     zvec_group_by_vector_query_set_query_params;
     zvec_group_by_vector_query_set_query_vector;
+    zvec_group_by_vector_query_set_sparse_vector;
     zvec_group_by_vector_query_set_topk_per_group;
     zvec_group_by_vector_query_set_vamana_params;
     zvec_group_results_free;
