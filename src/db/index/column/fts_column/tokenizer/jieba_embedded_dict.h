@@ -31,5 +31,7 @@ Result<EmbeddedJiebaDict> get_embedded_jieba_dict();
 // Tokenizers without user words can also share the completed read-only trie.
 Result<std::shared_ptr<const cppjieba::DictTrie>> get_embedded_jieba_trie();
 Result<EmbeddedJiebaHmmModel> get_embedded_jieba_hmm_model();
+size_t embedded_jieba_dict_input_bytes();
+size_t embedded_jieba_hmm_input_bytes();
 
 }  // namespace zvec::fts

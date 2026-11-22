@@ -239,6 +239,14 @@ Result<EmbeddedJiebaDict> load_compiled_dictionary() {
 
 }  // namespace
 
+size_t embedded_jieba_dict_input_bytes() {
+  return kJiebaDictLz4OriginalSize;
+}
+
+size_t embedded_jieba_hmm_input_bytes() {
+  return kJiebaHmmModelLz4OriginalSize;
+}
+
 Result<EmbeddedJiebaDict> get_embedded_jieba_dict() {
   static const auto dict = load_compiled_dictionary();
   return dict;

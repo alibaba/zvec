@@ -445,7 +445,7 @@ struct FtsContainerReader::Lease {
   Lease(std::shared_ptr<FtsContainerReader> reader, size_t charge)
       : owner(std::move(reader)), bytes(charge) {}
   ~Lease() {
-    owner->reserved_.fetch_sub(bytes, std::memory_order_relaxed);
+    owner->budget_->used_.fetch_sub(bytes, std::memory_order_relaxed);
   }
 };
 
@@ -472,26 +472,38 @@ void FtsReadRange::swap(FtsReadRange &other) noexcept {
 
 Result<std::shared_ptr<FtsContainerReader::Lease>> FtsContainerReader::reserve(
     size_t bytes) {
-  size_t current = reserved_.load(std::memory_order_relaxed);
+  size_t current = budget_->used_.load(std::memory_order_relaxed);
   do {
-    if (bytes > budget_ - current) {
+    if (bytes > budget_->limit_ - current) {
       return tl::make_unexpected(Exhausted());
     }
-  } while (!reserved_.compare_exchange_weak(current, current + bytes,
-                                            std::memory_order_relaxed));
+  } while (!budget_->used_.compare_exchange_weak(current, current + bytes,
+                                                 std::memory_order_relaxed));
   return std::make_shared<Lease>(shared_from_this(), bytes);
 }
 
 Result<FtsContainerReader::Pointer> FtsContainerReader::Open(
     const std::string &path, bool enable_mmap, size_t read_budget,
     std::shared_ptr<void> file_owner) {
+  return Open(path, enable_mmap, std::make_shared<FtsReadBudget>(read_budget),
+              std::move(file_owner));
+}
+
+Result<FtsContainerReader::Pointer> FtsContainerReader::Open(
+    const std::string &path, bool enable_mmap,
+    std::shared_ptr<FtsReadBudget> read_budget,
+    std::shared_ptr<void> file_owner) {
+  if (!read_budget) {
+    return tl::make_unexpected(
+        Status::InvalidArgument("Missing FTS read budget"));
+  }
   const auto envelope = CheckEnvelope(path);
   if (!envelope.ok()) {
     return tl::make_unexpected(envelope);
   }
   Pointer reader(new FtsContainerReader());
   reader->file_owner_ = std::move(file_owner);
-  reader->budget_ = read_budget;
+  reader->budget_ = std::move(read_budget);
   reader->buffer_pool_ = !enable_mmap;
   reader->storage_ = core::IndexFactory::CreateStorage(
       enable_mmap ? "MMapFileReadStorage" : "BufferReadStorage");
@@ -600,9 +612,98 @@ Status FtsContainerReader::verify_chunk(const format::SectionMetadata &meta,
   return Status::OK();
 }
 
+struct FtsContainerReader::ScanWindows {
+  static constexpr size_t kBytes = 32768;
+  struct Window {
+    std::string name;
+    uint64_t size{0}, begin{0};
+    std::shared_ptr<FtsReadRange> range;
+  };
+  std::array<Window, 8> sections;
+  std::mutex mutex;
+};
+
+FtsContainerReader::Pointer FtsContainerReader::scan_view() {
+  if (scan_base_) {
+    return scan_base_->scan_view();
+  }
+  // Leave at least half the shared budget for posting cursors, queries and
+  // overlapping ranges. Tight budgets retain only the normal cursor windows.
+  const size_t page =
+      std::max<size_t>(metadata_.layout_granule,
+                       std::max(ailego::kVectorPageSize, kChecksumPage));
+  if (budget_->limit_ < 2 * 16 * 8 * (4 * page + ScanWindows::kBytes)) {
+    return shared_from_this();
+  }
+  Pointer view(new FtsContainerReader());
+  view->scan_base_ = shared_from_this();
+  view->scan_windows_ = std::make_shared<ScanWindows>();
+  view->storage_ = storage_;
+  view->buffer_pool_ = buffer_pool_;
+  return view;
+}
+
+Result<FtsReadRange> FtsContainerReader::scan_range(const std::string &section,
+                                                    uint64_t offset,
+                                                    uint64_t length) {
+  constexpr size_t kWindow = ScanWindows::kBytes;
+  if (length == 0 || length > kWindow) {
+    return scan_base_->read(section, offset, length);
+  }
+  std::lock_guard lock(scan_windows_->mutex);
+  for (auto &window : scan_windows_->sections) {
+    if (window.name.empty()) {
+      const auto &sections = scan_base_->metadata_.sections;
+      auto found =
+          std::find_if(sections.begin(), sections.end(),
+                       [&](const auto &item) { return item.name == section; });
+      if (found == sections.end()) {
+        return tl::make_unexpected(
+            Status::NotFound("Missing FTS scan section"));
+      }
+      window.name = section;
+      window.size = found->length;
+    }
+    if (window.name != section) {
+      continue;
+    }
+    if (!format::ValidRange(offset, length, window.size)) {
+      return tl::make_unexpected(Corrupt());
+    }
+    if (!window.range || offset < window.begin ||
+        !format::ValidRange(offset - window.begin, length,
+                            window.range->view().size())) {
+      window.range.reset();
+      window.begin = offset;
+      auto bytes = scan_base_->read(
+          section, offset, std::min<uint64_t>(kWindow, window.size - offset));
+      if (!bytes) {
+        if (bytes.error().code() == StatusCode::RESOURCE_EXHAUSTED) {
+          return scan_base_->read(section, offset, length);
+        }
+        return tl::make_unexpected(bytes.error());
+      }
+      window.range = std::make_shared<FtsReadRange>(std::move(*bytes));
+    }
+    FtsReadRange slice;
+    slice.lease_ = window.range;
+    slice.length_ = length;
+    // The storage API takes void* for a borrowed block, but FtsReadRange
+    // only exports a read-only string_view.
+    auto *data = const_cast<char *>(window.range->view().data());
+    slice.block_ = core::IndexStorage::MemoryBlock::MakeBorrowedView(
+        data + (offset - window.begin));
+    return slice;
+  }
+  return scan_base_->read(section, offset, length);
+}
+
 Result<FtsReadRange> FtsContainerReader::read(const std::string &section_name,
                                               uint64_t offset,
                                               uint64_t length) {
+  if (scan_base_) {
+    return scan_range(section_name, offset, length);
+  }
   const format::SectionMetadata *meta = nullptr;
   for (const auto &section : metadata_.sections) {
     if (section.name == section_name) {
@@ -665,6 +766,9 @@ Result<FtsReadRange> FtsContainerReader::read(const std::string &section_name,
 }
 
 Status FtsContainerReader::verify_all() {
+  if (scan_base_) {
+    return scan_base_->verify_all();
+  }
   for (const auto &section : metadata_.sections) {
     uint64_t offset = 0;
     while (offset < section.length) {

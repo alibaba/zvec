@@ -181,6 +181,13 @@ Status FtsSpool::append(std::string_view bytes) {
   if (!status.ok()) {
     return status;
   }
+  if (workspace_) {
+    if (!workspace_->take(bytes.size())) {
+      return status_ = {StatusCode::RESOURCE_EXHAUSTED,
+                        "FTS temporary space exhausted"};
+    }
+    charged_ += bytes.size();
+  }
   if (std::fwrite(bytes.data(), 1, bytes.size(), file_) != bytes.size()) {
     return status_ = IoError();
   }
