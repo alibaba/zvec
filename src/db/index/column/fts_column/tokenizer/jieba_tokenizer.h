@@ -48,6 +48,7 @@ class JiebaTokenizer : public Tokenizer {
   // embedded defaults when no external directory is configured.
   // Stop-word filtering belongs to a TokenFilter, not here.
   Status init(const ailego::JsonObject &config) override;
+  static Status validate_config(const ailego::JsonObject &config);
   static Result<std::shared_ptr<void>> reserve_model(
       const std::string &key, const ailego::JsonObject &config);
 
@@ -79,9 +80,9 @@ class JiebaTokenizer : public Tokenizer {
 
   // Bind external files at configuration time. With only embedded resources,
   // leave the segmenter uninitialized until the pipeline is first used.
-  Status configure(const ailego::JsonObject &config);
+  Status configure(const ailego::JsonObject &config, bool load = true);
   Status load_resources(const std::string &dict_dir,
-                        const std::string &user_dict_path);
+                        const std::string &user_dict_path, bool load = true);
 
   // Release segmenters first (they hold raw pointers into dict_trie_ /
   // hmm_model_), then release the underlying dict/model.

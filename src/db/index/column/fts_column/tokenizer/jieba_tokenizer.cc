@@ -199,6 +199,11 @@ static Status check_jieba_file(const std::string &path, bool allow_empty) {
   return Status::OK();
 }
 
+Status JiebaTokenizer::validate_config(const ailego::JsonObject &config) {
+  JiebaTokenizer tokenizer;
+  return tokenizer.configure(config, false);
+}
+
 Status JiebaTokenizer::init(const ailego::JsonObject &config) {
   auto status = configure(config);
   if (!status.ok() || initialized_) {
@@ -207,7 +212,7 @@ Status JiebaTokenizer::init(const ailego::JsonObject &config) {
   return load_resources({}, {});
 }
 
-Status JiebaTokenizer::configure(const ailego::JsonObject &config) {
+Status JiebaTokenizer::configure(const ailego::JsonObject &config, bool load) {
   reset();
   longest_word_ = cppjieba::MAX_WORD_LENGTH;
 
@@ -234,11 +239,11 @@ Status JiebaTokenizer::configure(const ailego::JsonObject &config) {
   if (dict_dir.empty() && (!needs_dict || user_dict_path.empty())) {
     return Status::OK();
   }
-  return load_resources(dict_dir, user_dict_path);
+  return load_resources(dict_dir, user_dict_path, load);
 }
 
 Status JiebaTokenizer::load_resources(const std::string &dict_dir,
-                                      const std::string &user_dict_path) {
+                                      const std::string &user_dict_path, bool load) {
   bool needs_dict = cut_mode_ != CutMode::kHmm;
   bool needs_model = cut_mode_ != CutMode::kFull;
   std::string dict_path = needs_dict ? dict_dir + "/jieba.dict.utf8" : "";
@@ -265,6 +270,10 @@ Status JiebaTokenizer::load_resources(const std::string &dict_dir,
         return status;
       }
     }
+  }
+
+  if (!load) {
+    return Status::OK();
   }
 
   try {
