@@ -22,7 +22,8 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
-#include <stdexcept>
+#include <new>
+#include <zvec/core/framework/index_error.h>
 #include <vector>
 
 namespace zvec::core {
@@ -161,23 +162,30 @@ class QuantizedGraphBucket {
                   : float(b - 1) * width_;
   }
 
-  void insert(uint32_t id, float d) {
-    insert_at(id, locate(d));
+  int insert(uint32_t id, float d) {
+    return insert_at(id, locate(d));
   }
 
-  void insert_at(uint32_t id, size_t b) {
-    reserve_insertions(1);
+  int insert_at(uint32_t id, size_t b) {
+    const int ret = reserve_insertions(1);
+    if (ret != 0) return ret;
     insert_reserved(id, b);
+    return 0;
   }
 
-  void reserve_insertions(size_t count) {
-    if (count > size_t(kEmpty) - used_)
-      throw std::length_error("Quantized graph frontier too large");
-
+  int reserve_insertions(size_t count) {
+    if (count > size_t(kEmpty) - used_) return IndexError_NoMemory;
     const size_t needed = size_t(used_) + count;
-    if (needed > pool_.size())
-      pool_.resize(
-          std::max(needed, std::min(size_t(kEmpty), pool_.size() * 2 + 64)));
+    if (needed <= pool_.size()) return 0;
+    const size_t capacity =
+        std::max(needed, std::min(size_t(kEmpty), pool_.size() * 2 + 64));
+    if (capacity > pool_.max_size()) return IndexError_NoMemory;
+    try {
+      pool_.resize(capacity);
+    } catch (const std::bad_alloc &) {
+      return IndexError_NoMemory;
+    }
+    return 0;
   }
 
   // reserve_insertions must cover the complete upcoming batch.

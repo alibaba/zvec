@@ -42,10 +42,11 @@ TEST(QuantizedGraphRotatorViews,
     for (float &v : b) v = value(random);
     for (size_t views : {1u, 2u, 4u}) {
       SCOPED_TRACE(testing::Message() << dimension << ":" << views);
-      QuantizedGraphRotator rotation(dimension, views);
+      QuantizedGraphRotator rotation;
+      ASSERT_EQ(0, rotation.init(dimension, views));
       rotation.rotate(a.data(), ra);
       rotation.rotate(b.data(), rb);
-      EXPECT_EQ(QuantizedGraphRotator(dimension).padded_dim() * views,
+      EXPECT_EQ(QuantizedGraphRotator::padded_dimension(dimension) * views,
                 ra.size());
       EXPECT_NEAR(Dot(a, a), Dot(ra, ra), 3e-6 * Dot(a, a));
       EXPECT_NEAR(Dot(a, b), Dot(ra, rb),
@@ -53,7 +54,8 @@ TEST(QuantizedGraphRotatorViews,
       rotation.rotate(a.data(), fast, true);
       ASSERT_EQ(ra.size(), fast.size());
       for (size_t i = 0; i < ra.size(); ++i) EXPECT_NEAR(ra[i], fast[i], 1e-5);
-      QuantizedGraphRotator fresh(dimension, views);
+      QuantizedGraphRotator fresh;
+      ASSERT_EQ(0, fresh.init(dimension, views));
       fresh.rotate(a.data(), fast);
       EXPECT_EQ(ra, fast);
     }
@@ -75,10 +77,11 @@ TEST(QuantizedGraphRotatorViews, ExpandedFastScanDoesNotOverflow) {
 }
 
 TEST(QuantizedGraphRotatorViews, RejectsInvalidShape) {
+  QuantizedGraphRotator rotation;
   for (size_t views : {0u, 3u, 8u, 128u})
-    EXPECT_THROW(QuantizedGraphRotator(100, views), std::invalid_argument);
-  EXPECT_THROW(QuantizedGraphRotator(0), std::invalid_argument);
-  EXPECT_THROW(QuantizedGraphRotator(4097), std::invalid_argument);
+    EXPECT_EQ(core::IndexError_InvalidArgument, rotation.init(100, views));
+  EXPECT_EQ(core::IndexError_InvalidArgument, rotation.init(0));
+  EXPECT_EQ(core::IndexError_InvalidArgument, rotation.init(4097));
 }
 
 #if RABITQ_SUPPORTED
@@ -101,9 +104,11 @@ TEST(QuantizedGraphRotatorViews,
   model.groups[0].centers[0] = model.mean;
   model.groups[0].targets[0] = -1;
   std::ostringstream out(std::ios::out | std::ios::binary);
-  model.write(out);
+  ASSERT_EQ(0, model.write(out));
   const auto bytes = out.str();
-  QuantizedGraphBlockQuantizer codec(100, true);
+  std::optional<QuantizedGraphBlockQuantizer> parsed;
+  ASSERT_EQ(0, QuantizedGraphBlockQuantizer::create(100, true, parsed));
+  auto &codec = *parsed;
   core::QuantizedGraphIntegerRouter router;
   std::vector<float> mean(100), rotated;
   ASSERT_TRUE(router.load_data(bytes, mean, graph, 1, codec, true));
@@ -137,32 +142,67 @@ TEST(QuantizedGraphRotatorViews,
 TEST(QuantizedGraphRotatorViews,
      RaBitQCodecMetadataIsSelfDescribingAndValidated) {
   const std::string legacy;
-  EXPECT_EQ(128u,
-            QuantizedGraphBlockQuantizer(100, true, legacy).encoded_dim());
+  std::optional<QuantizedGraphBlockQuantizer> parsed;
+  ASSERT_EQ(0, QuantizedGraphBlockQuantizer::create(100, true, parsed, legacy));
+  EXPECT_EQ(128u, parsed->encoded_dim());
   // V2 RaBitQ descriptor: magic, version, input dimension, block=0, kind=0,
   // lambda=0 (float bits), followed by rotation views.
   const uint32_t words[]{0x51474243, 2, 100, 0, 0, 0, 2};
   const std::string model(reinterpret_cast<const char *>(words), sizeof(words));
-  QuantizedGraphBlockQuantizer codec(100, true, model);
+  ASSERT_EQ(0, QuantizedGraphBlockQuantizer::create(100, true, parsed, model));
+  auto &codec = *parsed;
   EXPECT_EQ(2u, codec.rotation_views());
   EXPECT_EQ(256u, codec.encoded_dim());
-  EXPECT_EQ(model, codec.model_data());
+  EXPECT_EQ(model, codec.quantizer_data());
   for (size_t size = 1; size < model.size(); ++size) {
     const auto truncated = model.substr(0, size);
-    EXPECT_THROW(QuantizedGraphBlockQuantizer(100, true, truncated),
-                 std::runtime_error);
+    EXPECT_EQ(core::IndexError_InvalidFormat,
+              QuantizedGraphBlockQuantizer::create(100, true, parsed, truncated));
   }
   for (uint32_t views : {0u, 3u, 5u, UINT32_MAX}) {
     auto invalid = model;
     std::memcpy(invalid.data() + 24, &views, 4);
-    EXPECT_THROW(QuantizedGraphBlockQuantizer(100, true, invalid),
-                 std::runtime_error);
+    EXPECT_EQ(core::IndexError_InvalidFormat,
+              QuantizedGraphBlockQuantizer::create(100, true, parsed, invalid));
   }
+  const std::string oversized(QuantizedGraphBlockQuantizer::kMaxModelBytes + 1, 'x');
+  EXPECT_EQ(core::IndexError_InvalidFormat,
+            QuantizedGraphBlockQuantizer::create(100, true, parsed, oversized));
+  EXPECT_EQ(model, parsed->quantizer_data());
+  EXPECT_EQ(core::IndexError_InvalidArgument,
+            parsed->encode(nullptr, nullptr,
+                           QuantizedGraphBlockQuantizer::kBatchSize + 1, nullptr));
   auto extra = model + '\0';
-  EXPECT_THROW(QuantizedGraphBlockQuantizer(100, true, extra),
-               std::runtime_error);
-  EXPECT_THROW(QuantizedGraphBlockQuantizer(99, true, model),
-               std::runtime_error);
+  EXPECT_EQ(core::IndexError_InvalidFormat,
+              QuantizedGraphBlockQuantizer::create(100, true, parsed, extra));
+  EXPECT_EQ(core::IndexError_InvalidFormat,
+              QuantizedGraphBlockQuantizer::create(99, true, parsed, model));
+}
+
+TEST(QuantizedGraphBlockCodec, RejectsDegenerateRadialCalibration) {
+  const uint32_t header[]{0x51474243, 1, 64, 8, 1};
+  std::string bytes(reinterpret_cast<const char *>(header), sizeof(header));
+  bytes.append((1 + 64 + 16 * 8) * sizeof(float), '\0');
+  std::optional<QuantizedGraphBlockQuantizer> codec;
+  ASSERT_EQ(0, QuantizedGraphBlockQuantizer::create(64, false, codec, bytes));
+  std::array<float, 64> center{}, neighbor{};
+  neighbor[0] = 1.f;
+  std::vector<char> encoded(codec->batch_bytes());
+  EXPECT_EQ(core::IndexError_Mismatch,
+            codec->encode(center.data(), neighbor.data(), 1, encoded.data()));
+}
+
+TEST(QuantizedGraphRouterModel, InvalidProjectionAndOutputReportErrors) {
+  core::QuantizedGraphRouterBuilder::Model model;
+  model.mean.assign(32, 0.f);
+  model.projected = 65;
+  std::ostringstream output;
+  EXPECT_EQ(core::IndexError_InvalidArgument, model.write(output));
+  model.projected = 16;
+  EXPECT_EQ(core::IndexError_InvalidFormat, model.write(output));
+  model.groups.resize(1);
+  std::ostream bad(nullptr);
+  EXPECT_EQ(core::IndexError_WriteData, model.write(bad));
 }
 #endif
 
@@ -182,13 +222,13 @@ TEST(QuantizedGraphRotatorViews,
       model.groups[0].centers[0] = model.mean;
       model.groups[0].targets[0] = -1;
       std::ostringstream out(std::ios::out | std::ios::binary);
-      model.write(out);
+      ASSERT_EQ(0, model.write(out));
       auto bytes = out.str();
       core::QuantizedGraphRouterReader reader{bytes};
       core::QuantizedGraphRouterFormat format;
       ASSERT_TRUE(format.read_bytes(reader));
       EXPECT_EQ(views, format.rotation_views);
-      EXPECT_EQ(QuantizedGraphRotator(dimension, views).padded_dim(),
+      EXPECT_EQ(QuantizedGraphRotator::padded_dimension(dimension, views),
                 format.rotated);
       EXPECT_EQ(views == 1 ? (dimension == 768 ? 2u : 3u) : 4u, format.version);
       if (views != 1) {

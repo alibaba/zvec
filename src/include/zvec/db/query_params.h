@@ -15,7 +15,6 @@
 
 #include <cmath>
 #include <memory>
-#include <stdexcept>
 #include <string>
 #include <zvec/core/interface/constants.h>
 #include <zvec/db/type.h>
@@ -226,11 +225,12 @@ class ZVEC_API QuantizedGraphQueryParams : public QueryParams {
         bucket_width(width),
         max_expansions(expansions),
         route_beam(beam),
-        uncertainty_bonus(uncertainty) {
-    if (!capacity || !std::isfinite(margin) || (margin < 0 && margin != -1) ||
-        !(bucket_width >= 0 && bucket_width <= 1) || route_beam > 4 ||
-        !(uncertainty_bonus >= 0 && uncertainty_bonus <= 1))
-      throw std::invalid_argument("invalid quantized graph search parameters");
+        uncertainty_bonus(uncertainty) {}
+
+  bool valid() const {
+    return capacity && std::isfinite(margin) && (margin == -1 || margin >= 0) &&
+           bucket_width >= 0 && bucket_width <= 1 && route_beam <= 4 &&
+           uncertainty_bonus >= 0 && uncertainty_bonus <= 1;
   }
 
   uint32_t capacity = 128;

@@ -123,7 +123,7 @@ Status QuantizedGraphColumn::search_ids(const void *vector,
   const auto *p =
       params ? dynamic_cast<const QuantizedGraphQueryParams *>(params.get())
              : &defaults;
-  if (!p || !p->capacity)
+  if (!p || !p->valid())
     return Status::InvalidArgument("invalid QG query parameter");
   if (!k) return Status::OK();
   std::fill_n(ids, k, -1);

@@ -55,8 +55,8 @@ struct QuantizedGraphRouterFormat {
         (version != 4 && rotation_views != 1))
       return false;
 
-    turbo::QuantizedGraphRotator rotation(dimension, rotation_views);
-    return rotated == rotation.padded_dim() &&
+    return rotated == turbo::QuantizedGraphRotator::padded_dimension(
+                          dimension, rotation_views) &&
            (version != 2 ||
             (dimension == 768 && metric == 0 && projected == 384));
   }

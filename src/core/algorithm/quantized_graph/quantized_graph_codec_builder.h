@@ -239,7 +239,9 @@ class QuantizedGraphCodecBuilder {
     put(words.data(), words.size() * sizeof(float));
 
     if (options.codec == Options::Codec::LowRank) {
-      turbo::QuantizedGraphRotator rotation(dimension, options.rotation_views);
+      turbo::QuantizedGraphRotator rotation;
+      const int ret = rotation.init(dimension, options.rotation_views);
+      if (ret != 0) return ret;
       const size_t padded = rotation.padded_dim();
 
       // The frame is isometric: train in source coordinates, then transform

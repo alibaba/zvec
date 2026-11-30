@@ -19,6 +19,15 @@
 #include <gtest/gtest.h>
 
 namespace zvec::core {
+TEST(QuantizedGraphBucket, OverflowPreservesQueuedItems) {
+  QuantizedGraphBucket bucket;
+  ASSERT_EQ(0, bucket.insert(17, 0.f));
+  EXPECT_EQ(IndexError_NoMemory,
+            bucket.reserve_insertions(std::numeric_limits<uint32_t>::max()));
+  EXPECT_EQ(17u, bucket.pop());
+  EXPECT_FALSE(bucket.has_next());
+}
+
 TEST(QuantizedGraphBucket, AdmissionMaskNeverPrunesAnExpandableBin) {
 #if ZVEC_QUANTIZED_GRAPH_SUPPORTED
   if (!__builtin_cpu_supports("avx512f")) GTEST_SKIP();

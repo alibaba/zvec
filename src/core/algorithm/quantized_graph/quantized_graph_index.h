@@ -17,6 +17,7 @@
 #include <array>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -140,28 +141,42 @@ class QuantizedGraphIndex {
   static constexpr const char *kRouterSegment = "qg.router";
   static constexpr const char *kSnapshotSegment = "quantized_graph.blocks";
 
-  QuantizedGraphIndex(size_t dimension, size_t max_neighbors, bool cosine,
-                      size_t stored_vector_bytes, const std::string &router,
-                      bool fp16 = false, const std::string &codec = {})
-      : graph_(dimension,
-               make_codec(dimension, max_neighbors, cosine, stored_vector_bytes,
-                          fp16, codec),
-               max_neighbors, stored_vector_bytes, cosine, router),
-        dimension_(dimension),
-        cosine_(cosine),
-        fp16_(fp16),
-        stored_vector_bytes_(stored_vector_bytes),
-        router_bytes_(router.size()),
-        router_crc_(ailego::Crc32c::Hash(router.data(), router.size())) {}
+  static int create(size_t dimension, size_t max_neighbors, bool cosine,
+                    size_t stored_vector_bytes, const std::string &router,
+                    std::shared_ptr<QuantizedGraphIndex> &out, bool fp16 = false,
+                    const std::string &codec = {}) {
+    if (!QuantizedGraphSupported()) return IndexError_Unsupported;
+    if (!dimension || dimension > 4096 || max_neighbors < 32 ||
+        max_neighbors > 256 || max_neighbors % 32 ||
+        stored_vector_bytes < dimension * (fp16 ? 2 : 4))
+      return IndexError_InvalidArgument;
+    std::optional<Codec> parsed;
+    const int ret = Codec::create(dimension, cosine, parsed, codec);
+    if (ret != 0) return ret;
+    try {
+      out.reset(new QuantizedGraphIndex(dimension, max_neighbors, cosine,
+                                        stored_vector_bytes, router, fp16,
+                                        std::move(*parsed)));
+      return 0;
+    } catch (const std::bad_alloc &) {
+      return IndexError_NoMemory;
+    }
+  }
 
   template <class Graph>
   int prebuild(const Graph &source, size_t count, size_t threads,
                const ailego::Params &page_params = {}) {
-    if (fp16_)
-      return graph_.prebuild(
-          quantized_graph_detail::DecodedGraph<Graph>{source, dimension_},
-          count, threads, page_params);
-    return graph_.prebuild(source, count, threads, page_params);
+    try {
+      if (fp16_)
+        return graph_.prebuild(
+            quantized_graph_detail::DecodedGraph<Graph>{source, dimension_},
+            count, threads, page_params);
+      return graph_.prebuild(source, count, threads, page_params);
+    } catch (const std::bad_alloc &) {
+      return IndexError_NoMemory;
+    } catch (const std::length_error &) {
+      return IndexError_InvalidArgument;
+    }
   }
 
   template <class Graph, class Context>
@@ -194,7 +209,7 @@ class QuantizedGraphIndex {
         header[1] != 1 || header[2] != dimension ||
         header[3] != stored_vector_bytes || header[4] != uint64_t(cosine) ||
         header[5] != uint64_t(fp16) || header[6] < 32 || header[6] > 256 ||
-        header[6] % 32 || header[7] > (4u << 20) ||
+        header[6] % 32 || header[7] > Codec::kMaxModelBytes ||
         header[7] > read.remaining() || header[8] != router.size() ||
         header[9] != ailego::Crc32c::Hash(router.data(), router.size()))
       return IndexError_InvalidFormat;
@@ -202,11 +217,12 @@ class QuantizedGraphIndex {
     try {
       std::string codec(size_t(header[7]), '\0');
       if (!read(codec.data(), codec.size())) return IndexError_ReadData;
-      auto index = std::make_shared<QuantizedGraphIndex>(
-          dimension, size_t(header[6]), cosine, stored_vector_bytes, router,
-          fp16, codec);
-      const int ret = index->graph_.load(source, count, read, read.remaining(),
-                                         page_params);
+      std::shared_ptr<QuantizedGraphIndex> index;
+      int ret = create(dimension, size_t(header[6]), cosine, stored_vector_bytes,
+                       router, index, fp16, codec);
+      if (ret != 0)
+        return ret == IndexError_InvalidArgument ? IndexError_InvalidFormat : ret;
+      ret = index->graph_.load(source, count, read, read.remaining(), page_params);
       if (ret != 0) return ret;
       if (read.remaining() != 0 || read.crc != segment->data_crc())
         return IndexError_InvalidFormat;
@@ -238,7 +254,7 @@ class QuantizedGraphIndex {
   template <class Writer>
   bool write_snapshot(Writer &write) const {
     using namespace quantized_graph_detail;
-    const auto &codec = graph_.codec().model_data();
+    const auto &codec = graph_.codec().quantizer_data();
     const SnapshotHeader header{kSnapshotMagic,
                                 1,
                                 dimension_,
@@ -305,8 +321,9 @@ class QuantizedGraphIndex {
     try {
       typename Graph::Vector block;
       std::array<float, 4096> decoded;
-      const auto training =
-          Builder::collect(count, dimension, cosine, anchors, [&](uint32_t id) {
+      Builder::Data training;
+      int ret = Builder::collect(
+          count, dimension, cosine, anchors, training, [&](uint32_t id) {
             if (!source.valid(id) || source.get_vector(id, block) != 0 ||
                 !block.data())
               return static_cast<const float *>(nullptr);
@@ -324,13 +341,17 @@ class QuantizedGraphIndex {
             }
             return static_cast<const float *>(block.data());
           });
+      if (ret != 0) return ret;
       Builder::Options options;
       options.projected = projected;
       options.seed = seed;
       options.rotation_views = rotation_views;
-      const auto model = Builder::train(training, options);
+      Builder::Model model;
+      ret = Builder::train(training, options, model);
+      if (ret != 0) return ret;
       std::ostringstream out(std::ios::out | std::ios::binary);
-      model.write(out);
+      ret = model.write(out);
+      if (ret != 0) return ret;
       data = out.str();
       return 0;
     } catch (const std::domain_error &e) {
@@ -345,15 +366,17 @@ class QuantizedGraphIndex {
  private:
   using Codec = turbo::QuantizedGraphBlockQuantizer;
 
-  static Codec make_codec(size_t dimension, size_t neighbors, bool cosine,
-                          size_t vector_bytes, bool fp16,
-                          const std::string &codec) {
-    if (!QuantizedGraphSupported() || !dimension || dimension > 4096 ||
-        neighbors < 32 || neighbors > 256 || neighbors % 32 ||
-        vector_bytes < dimension * (fp16 ? 2 : 4))
-      throw std::invalid_argument("unsupported quantized graph shape or CPU");
-    return Codec(dimension, cosine, codec);
-  }
+  QuantizedGraphIndex(size_t dimension, size_t max_neighbors, bool cosine,
+                      size_t stored_vector_bytes, const std::string &router,
+                      bool fp16, Codec &&codec)
+      : graph_(dimension, std::move(codec), max_neighbors, stored_vector_bytes,
+               cosine, router),
+        dimension_(dimension),
+        cosine_(cosine),
+        fp16_(fp16),
+        stored_vector_bytes_(stored_vector_bytes),
+        router_bytes_(router.size()),
+        router_crc_(ailego::Crc32c::Hash(router.data(), router.size())) {}
 
   QuantizedGraph<Codec> graph_;
   size_t dimension_;

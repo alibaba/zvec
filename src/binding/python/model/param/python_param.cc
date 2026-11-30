@@ -1557,11 +1557,19 @@ Attributes:
             return std::shared_ptr<QueryParams>();
           }));
 
-  // binding hnsw query params
+  const auto make_qg_query_params = [](uint32_t capacity, float margin,
+                                       float width, uint32_t expansions,
+                                       uint32_t beam, float uncertainty) {
+    auto params = std::make_shared<QuantizedGraphQueryParams>(
+        capacity, margin, width, expansions, beam, uncertainty);
+    if (!params->valid())
+      throw py::value_error("invalid quantized graph search parameters");
+    return params;
+  };
   py::class_<QuantizedGraphQueryParams, QueryParams,
              std::shared_ptr<QuantizedGraphQueryParams>>(
       m, "QuantizedGraphQueryParam")
-      .def(py::init<uint32_t, float, float, uint32_t, uint32_t, float>(),
+      .def(py::init(make_qg_query_params),
            py::arg("capacity") = 128, py::arg("margin") = -1,
            py::arg("bucket_width") = 0, py::arg("max_expansions") = 0,
            py::arg("route_beam") = 1, py::arg("uncertainty_bonus") = 0)
@@ -1579,10 +1587,10 @@ Attributes:
                                   p.max_expansions, p.route_beam,
                                   p.uncertainty_bonus);
           },
-          [](py::tuple t) {
+          [make_qg_query_params](py::tuple t) {
             if (t.size() != 6)
               throw std::runtime_error("invalid QuantizedGraphQueryParam");
-            return std::make_shared<QuantizedGraphQueryParams>(
+            return make_qg_query_params(
                 t[0].cast<uint32_t>(), t[1].cast<float>(), t[2].cast<float>(),
                 t[3].cast<uint32_t>(), t[4].cast<uint32_t>(),
                 t[5].cast<float>());

@@ -21,7 +21,8 @@
 #include <numeric>
 #include <ostream>
 #include <random>
-#include <stdexcept>
+#include <ios>
+#include <zvec/core/framework/index_error.h>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -49,12 +50,12 @@ class QuantizedGraphRouterBuilder {
   // full-corpus mean accumulation. The callback returns dimension floats,
   // valid until its next call, or nullptr for an unreadable/deleted vector.
   template <class ReadVector>
-  static Data collect(uint64_t docs, size_t dimension, bool cosine,
-                      size_t anchors, ReadVector read_vector) {
+  static int collect(uint64_t docs, size_t dimension, bool cosine,
+                      size_t anchors, Data &out, ReadVector read_vector) {
     if (!docs || docs > uint64_t(INT32_MAX) || !dimension ||
         dimension > QuantizedGraphRouterFormat::kMaxDimension || !anchors ||
         anchors > kMaxAnchors)
-      throw std::invalid_argument("invalid router sampling shape");
+      return IndexError_InvalidArgument;
 
     Data data;
     data.docs = docs;
@@ -76,24 +77,25 @@ class QuantizedGraphRouterBuilder {
     std::vector<double> sum(dimension);
     for (uint32_t id = 0; id < docs; ++id) {
       const float *v = read_vector(id);
-      if (!v) throw std::domain_error("unreadable router training vector");
+      if (!v) return IndexError_Mismatch;
 
       double norm = 0;
       for (size_t d = 0; d < dimension; ++d) {
         if (!std::isfinite(v[d]))
-          throw std::domain_error("nonfinite router training vector");
+          return IndexError_Mismatch;
         sum[d] += v[d];
         norm += double(v[d]) * v[d];
       }
 
       if (cosine && std::abs(std::sqrt(norm) - 1.) > 1e-4)
-        throw std::domain_error("router training vectors must be normalized");
+        return IndexError_Mismatch;
       if (selected[id] >= 0)
         std::copy_n(v, dimension, data.vectors[selected[id]].begin());
     }
 
     for (size_t d = 0; d < dimension; ++d) data.mean[d] = float(sum[d] / docs);
-    return data;
+    out = std::move(data);
+    return 0;
   }
 
   struct Options {
@@ -121,13 +123,15 @@ class QuantizedGraphRouterBuilder {
     size_t projected = kProjected;
     size_t rotation_views = 1;
 
-    void write(std::ostream &out) const {
+    int write(std::ostream &out) const try {
       const size_t dim = mean.size();
       const size_t projection = projected;
-      turbo::QuantizedGraphRotator rotate(dim, rotation_views);
+      turbo::QuantizedGraphRotator rotate;
+      const int ret = rotate.init(dim, rotation_views);
+      if (ret != 0) return ret;
       const size_t rotated_dim = rotate.padded_dim();
       if (projection == 0 || projection > rotated_dim)
-        throw std::invalid_argument("invalid router projection");
+        return IndexError_InvalidArgument;
 
       const size_t stride = (projection + 63) & ~size_t{63};
       const uint32_t version =
@@ -137,13 +141,12 @@ class QuantizedGraphRouterBuilder {
 
       const uint32_t endian = 1;
       if (*reinterpret_cast<const uint8_t *>(&endian) != 1)
-        throw std::runtime_error("router writer requires little-endian host");
+        return IndexError_Unsupported;
       if (groups.empty() || groups.size() > 100000)
-        throw std::runtime_error("invalid router group count");
+        return IndexError_InvalidFormat;
 
       auto put = [&](const void *p, size_t n) {
         out.write(static_cast<const char *>(p), n);
-        if (!out) throw std::runtime_error("writing router model failed");
       };
 
       const uint32_t header[]{0x51475259, version, uint32_t(projection),
@@ -168,12 +171,15 @@ class QuantizedGraphRouterBuilder {
       put(rotated_mean.data(), rotated_dim * sizeof(float));
 
       for (const auto &group : groups) {
+        if (!out) return IndexError_WriteData;
+        if (!group.count || group.count > kWidth) return IndexError_InvalidFormat;
         std::array<float, kWidth> scales{}, offsets{}, mean_dot{};
         std::vector<uint8_t> codes(kWidth * stride);
         const Vector zero(dim);
         for (size_t j = 0; j < kWidth; ++j) {
           std::vector<float> rotated;
           const auto &center = j < group.count ? group.centers[j] : zero;
+          if (center.size() != dim) return IndexError_InvalidFormat;
           rotate.rotate(center.data(), rotated);
 
           double dot = 0;
@@ -205,54 +211,59 @@ class QuantizedGraphRouterBuilder {
         put(mean_dot.data(), sizeof(mean_dot));
         put(codes.data(), codes.size());
       }
+      return out ? 0 : IndexError_WriteData;
+    } catch (const std::ios_base::failure &) {
+      return IndexError_WriteData;
     }
   };
 
-  static void validate(const Data &data) {
+  static int validate(const Data &data) {
     const size_t dim = data.mean.size();
     if (dim == 0 || dim > QuantizedGraphRouterFormat::kMaxDimension)
-      throw std::invalid_argument("router dimension must be in [1, 4096]");
+      return IndexError_InvalidArgument;
     if (data.docs == 0 || data.docs > uint32_t(INT32_MAX) || data.ids.empty() ||
         data.ids.size() > kMaxAnchors || data.ids.size() != data.vectors.size())
-      throw std::invalid_argument("invalid router training shape");
+      return IndexError_InvalidArgument;
     for (float v : data.mean)
       if (!std::isfinite(v) || (data.cosine && std::abs(v) > 1.0001f))
-        throw std::invalid_argument("invalid normalized corpus mean");
+        return IndexError_InvalidArgument;
 
     std::unordered_set<uint32_t> seen;
     for (size_t i = 0; i < data.ids.size(); ++i) {
       if (data.ids[i] >= data.docs || !seen.insert(data.ids[i]).second)
-        throw std::invalid_argument("invalid or duplicate anchor internal ID");
+        return IndexError_InvalidArgument;
       if (data.vectors[i].size() != dim)
-        throw std::invalid_argument("anchor dimension mismatch");
+        return IndexError_InvalidArgument;
 
       double norm = 0;
       for (float v : data.vectors[i]) {
         if (!std::isfinite(v))
-          throw std::invalid_argument("nonfinite anchor vector");
+          return IndexError_InvalidArgument;
         norm += double(v) * v;
       }
 
       if (!std::isfinite(norm) ||
           norm > std::numeric_limits<float>::max() / 16.)
-        throw std::invalid_argument("anchor norm overflows FP32 distance");
+        return IndexError_InvalidArgument;
       if (data.cosine && std::abs(std::sqrt(norm) - 1.) > 1e-4)
-        throw std::invalid_argument("cosine anchors must be unit FP32 vectors");
+        return IndexError_InvalidArgument;
     }
+    return 0;
   }
 
-  static Model train(const Data &data, const Options &options) {
-    validate(data);
+  static int train(const Data &data, const Options &options, Model &out) {
+    const int ret = validate(data);
+    if (ret != 0) return ret;
     if (options.iterations == 0 || options.iterations > 100)
-      throw std::invalid_argument("iterations must be in [1, 100]");
+      return IndexError_InvalidArgument;
 
     const size_t projected = options.projected
                                  ? options.projected
                                  : std::max(size_t{1}, data.mean.size() / 2);
     if (projected >
-        turbo::QuantizedGraphRotator(data.mean.size(), options.rotation_views)
-            .padded_dim())
-      throw std::invalid_argument("projection exceeds rotated dimension");
+        turbo::QuantizedGraphRotator::padded_dimension(data.mean.size(),
+                                                       options.rotation_views))
+      return IndexError_InvalidArgument;
 
     QuantizedGraphRouterBuilder builder(data, options);
     builder.model_.projected = projected;
@@ -261,7 +272,8 @@ class QuantizedGraphRouterBuilder {
     std::vector<size_t> rows(data.ids.size());
     std::iota(rows.begin(), rows.end(), size_t{0});
     builder.split(rows, 0);
-    return std::move(builder.model_);
+    out = std::move(builder.model_);
+    return 0;
   }
 
  private:

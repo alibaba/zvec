@@ -111,6 +111,21 @@ struct File {
   }
 };
 
+TEST(QuantizedGraphIndex, InvalidCodecPreservesPublishedIndex) {
+  if (!QuantizedGraphSupported()) GTEST_SKIP();
+  std::shared_ptr<QuantizedGraphIndex> index;
+  const std::string empty, corrupt = "bad";
+  ASSERT_EQ(0, QuantizedGraphIndex::create(64, 32, false, 256, {}, index,
+                                           false, empty));
+  const auto previous = index;
+  EXPECT_EQ(IndexError_InvalidFormat,
+            QuantizedGraphIndex::create(64, 32, false, 256, {}, index,
+                                        false, corrupt));
+  EXPECT_EQ(IndexError_InvalidArgument,
+            QuantizedGraphIndex::create(0, 32, false, 256, {}, index));
+  EXPECT_EQ(previous, index);
+}
+
 TEST(QuantizedGraphCodecBuilder, InvalidTrainingDataReturnsStatus) {
   ArrayGraph source(false, false);
   QuantizedGraphEncodingOptions options;
@@ -150,11 +165,12 @@ TEST_P(IndependentQuantizedGraph, BuildQueryAndSnapshotWithoutHnsw) {
                                                 source.dimension, source.cosine,
                                                 source.fp16, options, codec));
   const size_t bytes = source.dimension * (source.fp16 ? 2 : 4);
-  QuantizedGraphIndex index(source.dimension, 32, source.cosine, bytes, router,
-                            source.fp16, codec);
+  std::shared_ptr<QuantizedGraphIndex> index;
+  ASSERT_EQ(0, QuantizedGraphIndex::create(source.dimension, 32, source.cosine,
+                                           bytes, router, index, source.fp16, codec));
   ailego::Params pages;
   pages.set(quantized_graph_pages::kPolicy, std::string("hint"));
-  ASSERT_EQ(0, index.prebuild(source, source.count, 2, pages));
+  ASSERT_EQ(0, index->prebuild(source, source.count, 2, pages));
 
   auto exact = [&source](const void *v, const void *q, size_t n, float *out) {
     source.distance(v, q, n, out);
@@ -189,15 +205,15 @@ TEST_P(IndependentQuantizedGraph, BuildQueryAndSnapshotWithoutHnsw) {
       EXPECT_GT(context.expanded(), 0u);
     }
   };
-  run(index, false);
-  run(index, true);
+  run(*index, false);
+  run(*index, true);
 
   File file;
   auto dump = IndexFactory::CreateDumper("FileDumper");
   ASSERT_TRUE(dump);
   ASSERT_EQ(0, dump->init({}));
   ASSERT_EQ(0, dump->create(file.name));
-  ASSERT_EQ(0, index.dump(dump));
+  ASSERT_EQ(0, index->dump(dump));
   ASSERT_EQ(0, dump->close());
   auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
   ASSERT_TRUE(storage);
@@ -240,7 +256,7 @@ TEST_P(IndependentQuantizedGraph, BuildQueryAndSnapshotWithoutHnsw) {
   for (uint64_t budget : {1u, 2u, 3u, 5u, 9u}) {
     ASSERT_EQ(
         0, context.reset(source.floats.data(), 10, 20, query_options, budget));
-    ASSERT_EQ(0, index.search(source, context));
+    ASSERT_EQ(0, index->search(source, context));
     EXPECT_LE(context.comparisons(), budget);
   }
   for (uint32_t cap : {1u, 2u, 3u, 7u}) {
@@ -248,7 +264,7 @@ TEST_P(IndependentQuantizedGraph, BuildQueryAndSnapshotWithoutHnsw) {
     limited.max_expansions = cap;
     ASSERT_EQ(0, context.reset(source.floats.data(), 10, 20, limited, 0,
                                [](uint32_t) { return true; }));
-    ASSERT_EQ(0, index.search(source, context));
+    ASSERT_EQ(0, index->search(source, context));
     EXPECT_LE(context.expanded(), cap);
     EXPECT_EQ(0u, context.comparisons());
     EXPECT_EQ(0u, context.results().size());
@@ -283,10 +299,10 @@ TEST_P(IndependentQuantizedGraph, BuildQueryAndSnapshotWithoutHnsw) {
   ASSERT_EQ(0, bad_storage->close());
 
   ASSERT_EQ(0, context.reset(source.floats.data(), 10, 10, query_options, 1));
-  ASSERT_EQ(0, index.search(source, context));
+  ASSERT_EQ(0, index->search(source, context));
   EXPECT_LE(context.comparisons(), 1u);
   ASSERT_EQ(0, context.reset(source.floats.data(), 0, 0, query_options));
-  EXPECT_EQ(0, index.search(source, context));
+  EXPECT_EQ(0, index->search(source, context));
   EXPECT_EQ(0u, context.results().size());
   EXPECT_EQ(0, storage->close());
 }
@@ -307,12 +323,14 @@ TEST_P(IndependentQuantizedGraph, RouterTrainingWithoutHnsw) {
   ASSERT_EQ(0, QuantizedGraphIndex::train_codec(source, source.count,
                                                 source.dimension, source.cosine,
                                                 source.fp16, build, codec));
-  QuantizedGraphIndex index(source.dimension, 32, source.cosine,
-                            source.dimension * (source.fp16 ? 2 : 4), router,
-                            source.fp16, codec);
+  std::shared_ptr<QuantizedGraphIndex> index;
+  ASSERT_EQ(0, QuantizedGraphIndex::create(
+                   source.dimension, 32, source.cosine,
+                   source.dimension * (source.fp16 ? 2 : 4), router, index,
+                   source.fp16, codec));
   ailego::Params pages;
   pages.set(quantized_graph_pages::kPolicy, std::string("hint"));
-  ASSERT_EQ(0, index.prebuild(source, source.count, 2, pages));
+  ASSERT_EQ(0, index->prebuild(source, source.count, 2, pages));
   QuantizedGraphQuery query(
       source.dimension,
       [&source](const void *v, const void *q, size_t n, float *out) {
@@ -323,7 +341,7 @@ TEST_P(IndependentQuantizedGraph, RouterTrainingWithoutHnsw) {
   for (uint32_t beam : {0u, 1u, 4u}) {
     options.route_beam = beam;
     ASSERT_EQ(0, query.reset(source.floats.data(), 5, source.count, options));
-    ASSERT_EQ(0, index.search(source, query));
+    ASSERT_EQ(0, index->search(source, query));
     ASSERT_GE(query.results().size(), 5u);
     EXPECT_EQ(0u, query.results()[0].first);
   }

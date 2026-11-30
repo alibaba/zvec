@@ -17,8 +17,9 @@
 #include <array>
 #include <cmath>
 #include <random>
-#include <stdexcept>
+#include <new>
 #include <vector>
+#include <zvec/core/framework/index_error.h>
 #include <turbo/distance/common/quantized_graph_kernels.h>
 
 namespace zvec::turbo {
@@ -30,20 +31,29 @@ class QuantizedGraphRotator {
     return views == 1 || views == 2 || views == 4;
   }
 
-  explicit QuantizedGraphRotator(size_t dimension, size_t views = 1)
-      : dimension_(dimension), views_(views) {
-    if (!dimension || dimension > 4096 || !valid_views(views))
-      throw std::invalid_argument(
-          "invalid QuantizedGraph rotation dimension or views");
-    padded_ = 64;
-    while (padded_ < dimension) padded_ *= 2;
-    if (dimension == 768) padded_ = 768;
-    base_padded_ = padded_;
-    padded_ *= views_;
+  static size_t padded_dimension(size_t dimension, size_t views = 1) {
+    if (!dimension || dimension > 4096 || !valid_views(views)) return 0;
+    size_t padded = 64;
+    while (padded < dimension) padded *= 2;
+    return (dimension == 768 ? 768 : padded) * views;
+  }
+
+  int init(size_t dimension, size_t views = 1) {
+    const auto padded = padded_dimension(dimension, views);
+    if (!padded) return core::IndexError_InvalidArgument;
+    try {
+      signs_.resize(kPasses * padded);
+    } catch (const std::bad_alloc &) {
+      return core::IndexError_NoMemory;
+    }
+    dimension_ = dimension;
+    views_ = views;
+    padded_ = padded;
+    base_padded_ = padded / views;
     const float scale = 1.0f / std::sqrt(static_cast<float>(padded_));
     std::mt19937 rng(0x535147U);
-    signs_.resize(kPasses * padded_);
     for (auto &sign : signs_) sign = ((rng() & 1U) ? 1.0f : -1.0f) * scale;
+    return 0;
   }
 
   size_t padded_dim() const {
@@ -128,7 +138,7 @@ class QuantizedGraphRotator {
   }
 
  private:
-  size_t dimension_, padded_, base_padded_, views_;
+  size_t dimension_ = 0, padded_ = 0, base_padded_ = 0, views_ = 0;
   std::vector<float> signs_;
 };
 

@@ -382,9 +382,10 @@ int QuantizedGraphBuilder::build(std::vector<float> vectors, size_t dimension,
           next.router, false, encoding.rotation_views);
       if (ret != 0) return ret;
     }
-    next.index = std::make_shared<QuantizedGraphIndex>(
+    ret = QuantizedGraphIndex::create(
         dimension, encoding.max_neighbors, cosine, dimension * sizeof(float),
-        next.router, false, next.codec);
+        next.router, next.index, false, next.codec);
+    if (ret != 0) return ret;
     ret = next.index->prebuild(data, data.size(), options.threads,
                                options.page_params);
     if (ret != 0) return ret;
