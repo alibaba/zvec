@@ -55,7 +55,7 @@ class QuantizedGraphBlockQuantizer {
       const int rotation_ret = codec.rotation_.init(dimension);
       if (rotation_ret != 0) return rotation_ret;
       if (!quantizer_data.empty()) {
-        const int ret = codec.parse_model(dimension, quantizer_data);
+        const int ret = codec.parse_quantizer_data(dimension, quantizer_data);
         if (ret != 0) return ret;
         codec.quantizer_data_ = quantizer_data;
       }
@@ -266,8 +266,9 @@ class QuantizedGraphBlockQuantizer {
  private:
   explicit QuantizedGraphBlockQuantizer(bool cosine) : cosine_(cosine) {}
 
-  int parse_model(size_t dimension, const std::string &bytes) {
-    std::istringstream file(bytes, std::ios::in | std::ios::binary);
+  int parse_quantizer_data(size_t dimension,
+                           const std::string &quantizer_data) {
+    std::istringstream file(quantizer_data, std::ios::in | std::ios::binary);
     uint32_t header[5]{};
     file.read(reinterpret_cast<char *>(header), sizeof(header));
     file.read(reinterpret_cast<char *>(&lambda_), sizeof(lambda_));
