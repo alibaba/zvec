@@ -1057,9 +1057,15 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
 
     persist_segments =
         get_all_persist_segments();  // will not return writing segment
+    if (persist_segments.empty() && schema_->has_fts_field() &&
+        !version_manager_->prefer_sealed_fts()) {
+      auto candidate = version_manager_->get_current_version();
+      candidate.set_prefer_sealed_fts(true);
+      return version_manager_->checkpoint(candidate);
+    }
   }
 
-  if (persist_segments.size() == 0) {
+  if (persist_segments.empty()) {
     return Status::OK();
   }
 
@@ -1133,7 +1139,8 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     std::unique_lock schema_lock(schema_handle_mtx_);
     std::lock_guard write_lock(write_mtx_);
 
-    bool custom_commit = version_manager_->uses_commit_record();
+    bool custom_commit =
+        version_manager_->uses_commit_record() || (schema_->has_fts_field());
     for (const auto &task : tasks) {
       custom_commit = custom_commit || task->requires_commit_record();
     }
@@ -1243,6 +1250,9 @@ Status CollectionImpl::commit_custom_optimize(
     }
   }
   auto candidate = version_manager_->get_current_version();
+  if (schema_->has_fts_field()) {
+    candidate.set_prefer_sealed_fts(true);
+  }
   std::vector<Segment::Ptr> additions = opened_segments;
   std::vector<SegmentID> removals;
   std::map<SegmentID, SegmentMeta::Ptr> changed;
@@ -1351,7 +1361,7 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
 
   size_t current_physical_doc_count = 0;
   size_t current_live_doc_count = 0;
-  bool custom_fts = FtsIndexer::kCustomWritesEnabled && schema->has_fts_field();
+  bool custom_fts = schema->has_fts_field();
   for (auto &segment : segments) {
     current_physical_doc_count += segment->doc_count();
     current_live_doc_count += segment->doc_count(filter);
@@ -1456,7 +1466,7 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
     tasks.push_back(task);
   }
 
-  if (FtsIndexer::kCustomWritesEnabled && schema->has_fts_field()) {
+  if (schema->has_fts_field()) {
     std::set<SegmentID> compacted;
     for (const auto &task : tasks) {
       if (const auto *compact = std::get_if<CompactTask>(&task->task_info())) {
@@ -2060,7 +2070,7 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
   }
 
   if (version_manager_->uses_commit_record() ||
-      (FtsIndexer::kCustomWritesEnabled && schema_->has_fts_field())) {
+      (version_manager_->prefer_sealed_fts() && schema_->has_fts_field())) {
     return segment_manager_->switch_fts_writer(
         &writing_segment_, version_manager_,
         [&](uint64_t min_doc_id) -> Result<SegmentManager::FtsSuccessor> {
@@ -2906,6 +2916,7 @@ Status CollectionImpl::create() {
   // init version
   Version version;
   version.set_schema(*schema_);
+  version.set_prefer_sealed_fts(true);
   version.set_enable_mmap(options_.enable_mmap_);
   version.reset_writing_segment_meta(writing_segment_->meta());
   version.set_id_map_path_suffix(0);

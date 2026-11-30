@@ -88,8 +88,9 @@ class LegacyFieldSource final
   Result<FtsSourceTerms::Ptr> terms() const override {
     return std::make_unique<LegacyTerms>(shared_from_this());
   }
-  Status prepare(const FtsPresenceSource &presence) {
-    auto spool = FtsSpool::Create();
+  Status prepare(const FtsPresenceSource &presence,
+                 const std::shared_ptr<FtsSpoolWorkspace> &workspace) {
+    auto spool = FtsSpool::Create(workspace);
     if (!spool) {
       return spool.error();
     }
@@ -331,7 +332,8 @@ class CustomFieldSource final : public FtsFieldSource {
 
 Result<FtsFieldSource::Ptr> OpenLegacyFtsFieldSource(
     std::shared_ptr<FtsColumnIndexer> field, uint64_t rows,
-    const FtsPresenceSource &presence, size_t value_budget) {
+    const FtsPresenceSource &presence, size_t value_budget,
+    const std::shared_ptr<FtsSpoolWorkspace> &workspace) {
   if (!field || !field->field_schema() || !field->ctx() ||
       !field->postings_cf() || !field->positions_cf() || !presence ||
       rows > UINT32_MAX || field->total_docs() > rows || value_budget == 0 ||
@@ -359,7 +361,7 @@ Result<FtsFieldSource::Ptr> OpenLegacyFtsFieldSource(
     return tl::make_unexpected(reader.error());
   }
   source->reader_ = std::move(*reader);
-  auto status = source->prepare(presence);
+  auto status = source->prepare(presence, workspace);
   if (!status.ok()) {
     return tl::make_unexpected(status);
   }

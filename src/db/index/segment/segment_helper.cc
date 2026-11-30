@@ -32,7 +32,6 @@
 #include "db/common/typedef.h"
 #include "db/index/column/fts_column/fts_column_indexer.h"
 #include "db/index/column/fts_column/fts_rocksdb_merge.h"
-#include "db/index/column/fts_column/fts_rocksdb_reducer.h"
 #include "db/index/column/fts_column/fts_types.h"
 #include "db/index/column/inverted_column/inverted_indexer.h"
 #include "db/index/column/vector_column/engine_helper.hpp"
@@ -1076,139 +1075,27 @@ Status SegmentHelper::ReduceFts(const CollectionSchema::Ptr &schema,
 
   auto fts_block_id = block_id_generator();
 
-  bool custom = FtsIndexer::kCustomWritesEnabled;
-  for (const auto &segment : input_segments) {
-    for (const auto &block : segment->meta()->persisted_blocks()) {
-      custom = custom || block.fts_base_.has_value();
-    }
-  }
-  if (custom) {
-    auto destination = target;
-    destination.block.set_id(fts_block_id);
-    std::vector<std::string> columns;
-    for (const auto &field : fts_fields) {
-      columns.push_back(field->name());
-    }
-    destination.block.set_columns(columns);
-    auto prepared = FtsIndexer::PrepareMerged(
-        destination, fts_fields, input_segments.size(),
-        [&](size_t i, const FieldSchema::Ptr &field) {
-          return input_segments[i]->open_fts_source(field->name());
-        },
-        delete_row_id_bitmap, fts::FtsMergePolicy::kCompact,
-        fts::FtsRetirementQueue::Create());
-    if (!prepared) {
-      return prepared.error();
-    }
-    output_block_metas->push_back(*(*prepared)->custom_block());
-    // The enclosing private segment now owns this file. Its directory may
-    // move, so release native handles before returning the fixed file list.
-    (*prepared)->preserve_files();
-    return Status::OK();
-  }
-
-  // Build the destination FTS RocksDB with the post-dump CF layout:
-  // postings + positions per field, plus the shared stat CF.  Side CFs
-  // ($TF/$MAX_TF/$DOC_LEN) are skipped — the reducer writes BitPacked
-  // directly, matching the immutable-segment shape after
-  // convert_postings_to_bitpacked().
-  auto dst_fts_path =
-      FileHelper::MakeFtsIndexPath(target.segment_path, fts_block_id);
-  std::vector<std::string> cf_names;
-  std::unordered_map<std::string, std::shared_ptr<rocksdb::MergeOperator>>
-      per_cf_merge_ops;
+  auto destination = target;
+  destination.block.set_id(fts_block_id);
+  std::vector<std::string> columns;
   for (const auto &field : fts_fields) {
-    const auto &name = field->name();
-    cf_names.push_back(name);
-    cf_names.push_back(name + kFtsPositionsSuffix);
-    per_cf_merge_ops[name] = std::make_shared<fts::FtsPostingsMerge>();
+    columns.push_back(field->name());
   }
-  cf_names.push_back(kFtsStatCfName);
-
-  auto dst_ctx = std::make_shared<RocksdbContext>();
-  Status s = dst_ctx->create(
-      RocksdbContext::Args{dst_fts_path, cf_names, nullptr, per_cf_merge_ops,
-                           /*enable_hash_skiplist=*/true});
-  if (!s.ok()) {
-    LOG_ERROR("ReduceFts: create destination FTS RocksDB failed at [%s]: %s",
-              dst_fts_path.c_str(), s.message().c_str());
-    return s;
+  destination.block.set_columns(columns);
+  auto prepared = FtsIndexer::PrepareMerged(
+      destination, fts_fields, input_segments.size(),
+      [&](size_t i, const FieldSchema::Ptr &field, const auto &workspace) {
+        return input_segments[i]->open_fts_source(field->name(), workspace);
+      },
+      delete_row_id_bitmap, fts::FtsMergePolicy::kCompact,
+      fts::FtsRetirementQueue::Create());
+  if (!prepared) {
+    return prepared.error();
   }
-
-  // Feed segments in caller's order — matches the scan order
-  // delete_row_id_bitmap is keyed by.
-  auto *dst_stat_cf = dst_ctx->get_cf(kFtsStatCfName);
-  for (const auto &field : fts_fields) {
-    const auto &name = field->name();
-    auto *dst_postings_cf = dst_ctx->get_cf(name);
-    auto *dst_positions_cf = dst_ctx->get_cf(name + kFtsPositionsSuffix);
-
-    fts::FtsRocksdbReducer reducer;
-    auto init_ret = reducer.init(name, dst_ctx.get(), dst_postings_cf,
-                                 dst_positions_cf, dst_stat_cf);
-    if (!init_ret) {
-      auto err = init_ret.error();
-      LOG_ERROR("ReduceFts: reducer.init failed. field[%s] err[%s]",
-                name.c_str(), err.message().c_str());
-      (void)dst_ctx->close();
-      return err;
-    }
-
-    for (auto &seg : input_segments) {
-      auto src_indexer = seg->get_fts_indexer(name);
-      if (!src_indexer) {
-        auto err = Status::InternalError(
-            "ReduceFts: source segment missing FTS indexer. segment_id=",
-            seg->id(), " field=", name);
-        LOG_ERROR("%s", err.message().c_str());
-        (void)dst_ctx->close();
-        return err;
-      }
-      fts::FtsSegmentStats stats{seg->meta()->min_doc_id(),
-                                 seg->meta()->max_doc_id(),
-                                 seg->meta()->doc_count()};
-      auto feed_ret =
-          reducer.feed(stats, src_indexer->ctx(), src_indexer->postings_cf(),
-                       src_indexer->positions_cf());
-      if (!feed_ret) {
-        auto err = feed_ret.error();
-        LOG_ERROR("ReduceFts: reducer.feed failed. field[%s] err[%s]",
-                  name.c_str(), err.message().c_str());
-        (void)dst_ctx->close();
-        return err;
-      }
-    }
-
-    auto reduce_ret = reducer.reduce(delete_row_id_bitmap);
-    if (!reduce_ret) {
-      auto err = reduce_ret.error();
-      LOG_ERROR("ReduceFts: reducer.reduce failed. field[%s] err[%s]",
-                name.c_str(), err.message().c_str());
-      (void)dst_ctx->close();
-      return err;
-    }
-    (void)reducer.cleanup();
-  }
-
-  s = dst_ctx->flush();
-  if (!s.ok()) {
-    LOG_ERROR("ReduceFts: flush destination FTS RocksDB failed: %s",
-              s.message().c_str());
-    (void)dst_ctx->close();
-    return s;
-  }
-  s = dst_ctx->close();
-  if (!s.ok()) {
-    LOG_ERROR("ReduceFts: close destination FTS RocksDB failed: %s",
-              s.message().c_str());
-    return s;
-  }
-
-  BlockMeta fts_block;
-  fts_block.set_id(fts_block_id);
-  fts_block.set_type(BlockType::FTS_INDEX);
-  output_block_metas->push_back(fts_block);
-
+  output_block_metas->push_back(*(*prepared)->custom_block());
+  // The enclosing private segment now owns this file. Its directory may
+  // move, so release native handles before returning the fixed file list.
+  (*prepared)->preserve_files();
   return Status::OK();
 }
 

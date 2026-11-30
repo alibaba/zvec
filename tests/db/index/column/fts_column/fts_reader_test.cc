@@ -21,6 +21,7 @@
 #include "db/index/column/fts_column/fts_ast_rewriter.h"
 #include "db/index/column/fts_column/fts_field.h"
 #include "db/index/column/fts_column/fts_indexer.h"
+#include "db/index/column/fts_column/iterator/fts_batch_disjunction_iterator.h"
 #include "db/index/column/fts_column/parser/fts_query_parser.h"
 
 namespace zvec::fts {
@@ -336,6 +337,39 @@ TEST_F(FtsReaderTest,
         }
       }
     }
+  }
+}
+
+TEST_F(FtsReaderTest, BatchAdvancePreservesTheLandingPostingAndItsScore) {
+  build(10000);
+  for (bool mmap : {true, false}) {
+    auto file = FtsContainerReader::Open(custom_path_, mmap);
+    ASSERT_TRUE(file);
+    auto field = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(field);
+    auto reader = OpenCustomFtsReader(*field);
+    ASSERT_TRUE(reader);
+    auto term = (*reader)->lookup("alpha");
+    ASSERT_TRUE(term && *term);
+    auto make = [&] {
+      return CreateBatchDisjunction({{*term, 1}, {*term, 1}},
+                                    (*reader)->scorer());
+    };
+    auto oracle = make();
+    auto jumping = make();
+    ASSERT_TRUE(oracle && jumping);
+    uint32_t expected = (*oracle)->next_doc();
+    for (uint32_t target : {0u, 3u, 127u, 4095u, 8449u, 9000u, UINT32_MAX}) {
+      while (expected < target) {
+        expected = (*oracle)->next_doc();
+      }
+      EXPECT_EQ(expected, (*jumping)->advance(target));
+      EXPECT_EQ((*oracle)->score(), (*jumping)->score());
+      if (expected != UINT32_MAX) {
+        EXPECT_LE((*jumping)->score(), (*jumping)->max_score());
+      }
+    }
+    EXPECT_TRUE((*jumping)->status().ok());
   }
 }
 

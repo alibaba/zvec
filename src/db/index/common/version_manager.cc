@@ -68,6 +68,7 @@ Result<std::string> EncodeVersion(const Version &version, bool gated = false) {
   ManifestData manifest;
   manifest.requires_commit_record = gated || version.requires_commit_record();
   manifest.schema = std::make_shared<CollectionSchema>(version.schema());
+  manifest.prefer_sealed_fts = version.prefer_sealed_fts();
   manifest.enable_mmap = version.enable_mmap();
   manifest.persisted_segment_metas = version.persisted_segment_metas();
   manifest.writing_segment_meta = version.writing_segment_meta();
@@ -176,6 +177,7 @@ Status Version::Decode(std::string_view bytes, Version *version) {
   version->bootstrap_baseline_ = manifest.bootstrap_baseline;
   version->set_schema(*manifest.schema);
 
+  version->set_prefer_sealed_fts(manifest.prefer_sealed_fts);
   version->set_enable_mmap(manifest.enable_mmap);
 
   for (auto &meta : manifest.persisted_segment_metas) {

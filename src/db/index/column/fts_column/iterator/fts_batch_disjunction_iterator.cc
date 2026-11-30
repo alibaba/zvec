@@ -23,9 +23,8 @@ namespace {
 
 class BatchDisjunction final : public DocIterator {
  public:
-  explicit BatchDisjunction(BM25ScorerPtr scorer) : scorer_(std::move(scorer)) {
-    cached_max_score_ = std::numeric_limits<float>::infinity();
-  }
+  explicit BatchDisjunction(BM25ScorerPtr scorer)
+      : scorer_(std::move(scorer)) {}
 
   Status open(const std::vector<std::pair<FtsReadTerm::Ptr, float>> &terms) {
     clauses_.reserve(terms.size());
@@ -45,6 +44,7 @@ class BatchDisjunction final : public DocIterator {
       if (!status.ok()) {
         return status;
       }
+      cached_max_score_ += term->max_score(boost);
       cost_ += std::min(term->df(), UINT64_MAX - cost_);
       clauses_.push_back(std::move(clause));
     }
@@ -59,11 +59,45 @@ class BatchDisjunction final : public DocIterator {
     if (started_ && cached_doc_id_ >= target) {
       return cached_doc_id_;
     }
-    uint32_t doc;
-    do {
-      doc = next(false);
-    } while (doc < target);
-    return doc;
+    if (position_ < kWindowSize && target >= base_ &&
+        target - base_ < kWindowSize) {
+      position_ = std::max(position_, target - base_);
+    } else if (!eof_ && status_.ok()) {
+      position_ = kWindowSize;
+      for (auto &clause : clauses_) {
+        if (clause.eof || clause.batch.docs[clause.offset] >= target) {
+          continue;
+        }
+        const auto end = clause.batch.docs + clause.batch.count;
+        const auto found =
+            std::lower_bound(clause.batch.docs + clause.offset, end, target);
+        if (found != end) {
+          clause.offset = static_cast<uint32_t>(found - clause.batch.docs);
+          continue;
+        }
+        auto doc = clause.posting->advance(target);
+        if (!doc) {
+          status_ = doc.error();
+          break;
+        }
+        if (*doc == NO_MORE_DOCS) {
+          clause.eof = true;
+          continue;
+        }
+        auto payload = clause.posting->payload();
+        if (!payload) {
+          status_ = payload.error();
+          break;
+        }
+        // next_batch starts strictly after the posting returned by advance.
+        clause.seek_doc = *doc;
+        clause.batch = {1, &clause.seek_doc, nullptr, nullptr};
+        clause.offset = 0;
+        clause.scores[0] = scorer_->score_with_idf(
+            clause.idf, payload->tf, payload->length, clause.boost);
+      }
+    }
+    return next(false);
   }
 
   float score() override {
@@ -95,7 +129,7 @@ class BatchDisjunction final : public DocIterator {
     FtsPostingBatch batch;
     std::array<float, FtsPostingBatch::kCapacity> scores{};
     float idf{0}, boost{1};
-    uint32_t offset{0};
+    uint32_t offset{0}, seek_doc{0};
     bool eof{false};
   };
 

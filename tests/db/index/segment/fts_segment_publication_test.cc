@@ -94,26 +94,6 @@ TEST_P(FtsSegmentPublicationTest, FailedCreateRemovesOnlyOwnedDirectory) {
   EXPECT_TRUE(std::filesystem::exists(candidate + "/keep"));
 }
 
-#ifdef _WIN32
-TEST_P(FtsSegmentPublicationTest, UnsupportedSealPreservesReadableCheckpoint) {
-  ASSERT_TRUE(segment_->flush().ok());
-  auto checkpoint = versions_->get_current_version().writing_segment_meta();
-  ASSERT_NE(nullptr, checkpoint);
-  auto prepared = segment_->prepare_fts_seal();
-  ASSERT_FALSE(prepared);
-  EXPECT_EQ(StatusCode::NOT_SUPPORTED, prepared.error().code());
-  EXPECT_FALSE(versions_->uses_commit_record());
-  EXPECT_TRUE(segment_->meta()->has_writing_forward_block());
-  segment_.reset();
-  auto reopened =
-      Segment::Open(path_, schema_, *checkpoint, ids_, deletes_, versions_,
-                    SegmentOptions{false, GetParam(), 64 * 1024 * 1024});
-  ASSERT_TRUE(reopened) << reopened.error().message();
-  auto result = (*reopened)->fts_search("text", fts::TermNode("beta"), {});
-  ASSERT_TRUE(result) << result.error().message();
-  EXPECT_EQ(2u, result->size());
-}
-#else
 TEST_P(FtsSegmentPublicationTest,
        PrepareCommitPublishAndReopenPreserveReaders) {
   auto old_reader = segment_->get_fts_indexer("text");
@@ -1327,7 +1307,6 @@ TEST_P(FtsSegmentPublicationTest, SuccessorFailureAndRepeatedSwitch) {
       2, (*recovered)->get_current_version().persisted_segment_metas().size());
 }
 
-#endif  // _WIN32
 
 INSTANTIATE_TEST_SUITE_P(BothBackends, FtsSegmentPublicationTest,
                          testing::Values(false, true));

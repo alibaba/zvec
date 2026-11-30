@@ -259,7 +259,8 @@ class SegmentImpl : public Segment,
                           const FtsIndexer::Ptr &new_fts_indexer) override;
 
   Result<fts::FtsFieldSource::Ptr> open_fts_source(
-      const std::string &field_name) const override;
+      const std::string &field_name,
+      const std::shared_ptr<fts::FtsSpoolWorkspace> &workspace) const override;
 
   Result<PreparedFtsSeal> prepare_fts_rewrite(
       const DurableFile::Hook &hook) override;
@@ -2377,7 +2378,8 @@ Status SegmentImpl::checkpoint_for_fts() {
 }
 
 Result<fts::FtsFieldSource::Ptr> SegmentImpl::open_fts_source(
-    const std::string &field_name) const {
+    const std::string &field_name,
+    const std::shared_ptr<fts::FtsSpoolWorkspace> &workspace) const {
   FtsIndexer::Ptr indexer;
   uint64_t rows = 0;
   {
@@ -2404,7 +2406,8 @@ Result<fts::FtsFieldSource::Ptr> SegmentImpl::open_fts_source(
   std::shared_ptr<arrow::Array> column;
   int64_t row = 0;
   return indexer->open_source(
-      field_name, rows, [&]() -> Result<std::optional<bool>> {
+      field_name, rows,
+      [&]() -> Result<std::optional<bool>> {
         while (!column || row == column->length()) {
           auto next = reader->Next();
           if (!next.ok()) {
@@ -2426,7 +2429,8 @@ Result<fts::FtsFieldSource::Ptr> SegmentImpl::open_fts_source(
           row = 0;
         }
         return std::optional<bool>{!column->IsNull(row++)};
-      });
+      },
+      workspace);
 }
 
 Result<Segment::PreparedFtsSeal> SegmentImpl::prepare_fts_rewrite(
@@ -2462,8 +2466,8 @@ Result<Segment::PreparedFtsSeal> SegmentImpl::prepare_fts_rewrite(
                   static_cast<uint32_t>(rows), columns};
   auto prepared = FtsIndexer::PrepareMerged(
       {seg_path_, id(), block, options_.enable_mmap_}, fields, 1,
-      [&](size_t, const FieldSchema::Ptr &field) {
-        return open_fts_source(field->name());
+      [&](size_t, const FieldSchema::Ptr &field, const auto &workspace) {
+        return open_fts_source(field->name(), workspace);
       },
       {}, fts::FtsMergePolicy::kRewrite, version_manager_->fts_retirement(),
       hook);
@@ -3627,8 +3631,8 @@ Result<Segment::PreparedColumnChange> SegmentImpl::prepare_column_change(
     copied_block.set_doc_count(doc_ids_.size());
     auto prepared = FtsIndexer::PrepareMerged(
         {destination, target, copied_block, options_.enable_mmap_}, fields, 1,
-        [&](size_t, const FieldSchema::Ptr &field) {
-          return open_fts_source(field->name());
+        [&](size_t, const FieldSchema::Ptr &field, const auto &workspace) {
+          return open_fts_source(field->name(), workspace);
         },
         {}, fts::FtsMergePolicy::kRewrite, version_manager_->fts_retirement());
     if (!prepared) {
@@ -5581,7 +5585,7 @@ Status SegmentImpl::create_fts_index(const std::string &column,
   new_schema->get_field(column)->set_index_params(index_params);
 
   if ((fts_indexer_ && fts_indexer_->custom_block()) ||
-      FtsIndexer::kCustomWritesEnabled ||
+      (version_manager_ && version_manager_->prefer_sealed_fts()) ||
       (version_manager_ && version_manager_->uses_commit_record())) {
     auto prepared = prepare_fts_fields(*new_schema, column);
     if (!prepared) {
@@ -5719,7 +5723,8 @@ Status SegmentImpl::drop_fts_index(const std::string &column,
     return Status::OK();
   }
 
-  if (fts_indexer_->custom_block() || FtsIndexer::kCustomWritesEnabled ||
+  if (fts_indexer_->custom_block() ||
+      (version_manager_ && version_manager_->prefer_sealed_fts()) ||
       (version_manager_ && version_manager_->uses_commit_record())) {
     auto prepared = prepare_fts_fields(*new_schema);
     if (!prepared) {
@@ -5840,10 +5845,10 @@ Result<Segment::PreparedFtsSeal> SegmentImpl::prepare_fts_fields(
                   static_cast<uint32_t>(rows), columns};
   auto prepared = FtsIndexer::PrepareMerged(
       {seg_path_, id(), block, options_.enable_mmap_}, fields, 1,
-      [&](size_t, const FieldSchema::Ptr &field) {
+      [&](size_t, const FieldSchema::Ptr &field, const auto &workspace) {
         return field->name() == rebuild_column
                    ? build_fts_field(field, static_cast<uint32_t>(rows))
-                   : open_fts_source(field->name());
+                   : open_fts_source(field->name(), workspace);
       },
       {}, fts::FtsMergePolicy::kRewrite, version_manager_->fts_retirement());
   if (!prepared) {

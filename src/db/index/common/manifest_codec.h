@@ -48,6 +48,7 @@ struct ManifestData {
   // manifest.current leaves this one recoverable kind of gated manifest.
   bool bootstrap_baseline{false};
   CollectionSchema::Ptr schema;
+  bool prefer_sealed_fts{false};
   bool enable_mmap{false};
   std::vector<SegmentMeta::Ptr> persisted_segment_metas;
   SegmentMeta::Ptr writing_segment_meta;  // null when absent

@@ -37,10 +37,6 @@ class FtsIndexer {
  public:
   using Ptr = std::shared_ptr<FtsIndexer>;
 
-  // Activation follows P4 correctness/recovery and P5 benchmark acceptance.
-  // Internal preparation remains available for differential/failure tests.
-  static constexpr bool kCustomWritesEnabled = false;
-
   FtsIndexer(const std::string &working_dir) : working_dir_(working_dir) {}
 
   ~FtsIndexer();
@@ -80,10 +76,12 @@ class FtsIndexer {
   // require presence in exact forward scan order; custom fields carry it.
   Result<fts::FtsFieldSource::Ptr> open_source(
       const std::string &field, uint64_t rows,
-      const fts::FtsPresenceSource &presence = {}) const;
+      const fts::FtsPresenceSource &presence = {},
+      const std::shared_ptr<fts::FtsSpoolWorkspace> &workspace = {}) const;
 
   using OpenMergeSource = std::function<Result<fts::FtsFieldSource::Ptr>(
-      size_t segment, const FieldSchema::Ptr &field)>;
+      size_t segment, const FieldSchema::Ptr &field,
+      const std::shared_ptr<fts::FtsSpoolWorkspace> &workspace)>;
   // Open sources in forward order and release them after each field.
   // Uses the same verified, durable private-generation preparation as seal.
   static Result<Ptr> PrepareMerged(

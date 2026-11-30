@@ -521,7 +521,8 @@ class MockSegment : public Segment {
   void publish_fts_seal(PreparedFtsSeal) override {}
 
   Result<fts::FtsFieldSource::Ptr> open_fts_source(
-      const std::string &) const override {
+      const std::string &,
+      const std::shared_ptr<fts::FtsSpoolWorkspace> &) const override {
     return tl::make_unexpected(Status::NotSupported("Mock FTS source"));
   }
 

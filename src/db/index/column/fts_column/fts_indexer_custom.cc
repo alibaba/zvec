@@ -202,14 +202,16 @@ Result<FtsIndexer::Ptr> FtsIndexer::PrepareGeneration(
     }
   }
   // Keep the writer's native handle inside this scope so failure cleanup and
-  // pre-opening only run after it closes (including on Windows).
+  // publication only run after it closes (including on Windows).
   {
     auto dumper = core::IndexFactory::CreateDumper("FileDumper");
     if (!dumper || dumper->create(pending_path) != 0) {
       return tl::make_unexpected(
           Status{StatusCode::UNAVAILABLE, "Cannot create FTS candidate"});
     }
-    auto writer = fts::FtsContainerWriter::Create(dumper);
+    auto workspace = std::make_shared<fts::FtsSpoolWorkspace>(
+        reservation_path, UINT64_MAX, UINT32_MAX);
+    auto writer = fts::FtsContainerWriter::Create(dumper, 4096, workspace);
     if (!writer) {
       return tl::make_unexpected(writer.error());
     }
@@ -243,28 +245,24 @@ Result<FtsIndexer::Ptr> FtsIndexer::PrepareGeneration(
       return tl::make_unexpected(status);
     }
   }
-  // Pre-open every reader and allocate the complete publishable owner before
-  // durable publication. File handles remain valid across the sibling rename.
-  auto prepared =
-      OpenCustomFile(candidate, fields, pending_path, final_owner, true);
-  if (!prepared) {
-    return prepared;
-  }
-  (*prepared)->working_dir_ = final_path;
+  // The generation is private until its descriptor reaches the manifest.
+  // Open readers on the final name after closing the writer and renaming it.
   auto published = DurableFile::PublishPrepared(pending_path, final_path, hook);
   if (!published.status.ok()) {
     // No manifest can reference this private candidate yet. Even a data-file
     // rename with uncertain directory sync is safe to discard here.
     return tl::make_unexpected(published.status);
   }
-  return prepared;
+  return OpenCustomFile(candidate, fields, final_path, final_owner, true);
 }
 
 Result<fts::FtsFieldSource::Ptr> FtsIndexer::open_source(
     const std::string &field, uint64_t rows,
-    const fts::FtsPresenceSource &presence) const {
+    const fts::FtsPresenceSource &presence,
+    const std::shared_ptr<fts::FtsSpoolWorkspace> &workspace) const {
   if (!custom_block_) {
-    return fts::OpenLegacyFtsFieldSource(get(field), rows, presence);
+    return fts::OpenLegacyFtsFieldSource(get(field), rows, presence,
+                                         fts::kFtsLegacyValueBudget, workspace);
   }
   if (rows != container_->metadata().row_count) {
     return tl::make_unexpected(
@@ -303,7 +301,7 @@ Result<FtsIndexer::Ptr> FtsIndexer::PrepareMerged(
         std::vector<fts::FtsFieldSource::Ptr> sources;
         uint64_t rows = 0;
         for (size_t i = 0; i < segment_count; ++i) {
-          auto source = open_source(i, fields[ordinal]);
+          auto source = open_source(i, fields[ordinal], writer->workspace());
           if (!source) {
             return tl::make_unexpected(source.error());
           }

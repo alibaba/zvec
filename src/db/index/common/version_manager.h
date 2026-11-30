@@ -60,6 +60,14 @@ class Version {
     return *schema_;
   }
 
+  void set_prefer_sealed_fts(bool value) {
+    prefer_sealed_fts_ = value;
+  }
+
+  bool prefer_sealed_fts() const {
+    return prefer_sealed_fts_;
+  }
+
   void set_enable_mmap(bool enable_mmap) {
     enable_mmap_ = enable_mmap;
   }
@@ -188,6 +196,7 @@ class Version {
   bool requires_commit_record_{false};
   bool bootstrap_baseline_{false};
   CollectionSchema::Ptr schema_;
+  bool prefer_sealed_fts_{false};
   bool enable_mmap_{false};
 
   std::unordered_map<SegmentID, SegmentMeta::Ptr> persisted_segment_metas_map_;
@@ -247,6 +256,11 @@ class VersionManager {
   // Callers must retain all files and refuse dependent writes until reopen.
   bool requires_recovery() const;
   void mark_requires_recovery();
+  bool prefer_sealed_fts() const {
+    std::lock_guard lock(mtx_);
+    return current_version_.prefer_sealed_fts();
+  }
+
   bool uses_commit_record() const {
     std::lock_guard lock(mtx_);
     return explicit_authority_ || current_version_.bootstrap_baseline_;

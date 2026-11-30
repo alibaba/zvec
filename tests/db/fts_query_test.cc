@@ -19,6 +19,7 @@
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include "db/common/file_helper.h"
+#include "db/index/common/version_manager.h"
 #include "zvec/db/collection.h"
 #include "zvec/db/doc.h"
 #include "zvec/db/index_params.h"
@@ -82,6 +83,32 @@ class FtsQueryTest : public ::testing::Test {
     return doc;
   }
 };
+
+TEST_F(FtsQueryTest,
+       NewCollectionPersistsFormatAndOptimizePublishesSealedIndex) {
+  auto collection =
+      Collection::CreateAndOpen(kTestPath, *CreateFtsSchema(), {});
+  ASSERT_TRUE(collection);
+  std::vector<Doc> docs{MakeDoc(0, "one", "searchable")};
+  auto inserted = (*collection)->insert(docs);
+  ASSERT_TRUE(inserted && inserted->front().ok());
+  ASSERT_TRUE((*collection)->close().ok());
+  collection = Collection::Open(kTestPath, {});
+  ASSERT_TRUE(collection);
+  auto optimized = (*collection)->optimize({});
+  ASSERT_TRUE(optimized.ok()) << optimized.message();
+  ASSERT_TRUE((*collection)->close().ok());
+  auto recovered = VersionManager::Recovery(kTestPath);
+  ASSERT_TRUE(recovered);
+  const auto version = (*recovered)->get_current_version();
+  EXPECT_TRUE(version.prefer_sealed_fts());
+  ASSERT_EQ(1u, version.persisted_segment_metas().size());
+  const auto &blocks =
+      version.persisted_segment_metas().front()->persisted_blocks();
+  EXPECT_TRUE(std::any_of(blocks.begin(), blocks.end(), [](const auto &block) {
+    return block.fts_base_.has_value();
+  }));
+}
 
 TEST_F(FtsQueryTest, BasicFtsQuery) {
   auto schema = CreateFtsSchema();

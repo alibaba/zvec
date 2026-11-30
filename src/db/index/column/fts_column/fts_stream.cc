@@ -14,8 +14,10 @@
 
 #include "fts_stream.h"
 #include <algorithm>
+#include <filesystem>
 #include <limits>
 #include <zvec/ailego/buffer/vector_page_table.h>
+#include <zvec/ailego/utility/file_helper.h>
 
 namespace zvec::fts {
 namespace {
@@ -32,16 +34,87 @@ constexpr uint64_t kOffsetLimit = std::numeric_limits<off_t>::max();
 
 }  // namespace
 
-Result<std::unique_ptr<FtsSpool>> FtsSpool::Create() {
-  auto *file = std::tmpfile();
-  if (!file) {
-    return tl::make_unexpected(IoError());
+Result<std::unique_ptr<FtsSpool>> FtsSpool::Create(
+    const std::shared_ptr<FtsSpoolWorkspace> &workspace) {
+  return std::unique_ptr<FtsSpool>(new FtsSpool(workspace));
+}
+
+Status FtsSpool::open_backing(bool create) {
+  if (!workspace_) {
+    file_ = std::tmpfile();
+    return file_ ? Status::OK() : IoError();
   }
-  return std::unique_ptr<FtsSpool>(new FtsSpool(file));
+  if (create && workspace_->files_left_ == 0) {
+    return {StatusCode::RESOURCE_EXHAUSTED, "FTS temporary file limit reached"};
+  }
+  // A single encoder owns this workspace. Cycle through a fixed number of
+  // open files even when a large merge has a row table for every input.
+  auto &slots = workspace_->open_streams_;
+  auto slot = std::find(slots.begin(), slots.end(), nullptr);
+  if (slot == slots.end()) {
+    auto *victim = slots.front();
+    std::rotate(slots.begin(), slots.begin() + 1, slots.end());
+    slot = slots.end() - 1;
+    *slot = nullptr;
+    const auto closed = std::fclose(victim->file_);
+    victim->file_ = nullptr;
+    if (closed != 0) {
+      return victim->status_ = IoError();
+    }
+  }
+  auto path = create ? ailego::FileHelper::PathJoin(
+                           workspace_->directory_,
+                           std::to_string(workspace_->next_file_++))
+                     : path_;
+  const auto native = ailego::FileHelper::PathFromUtf8(path);
+#ifdef _WIN32
+  file_ = _wfopen(native.c_str(), create ? L"w+bx" : L"r+b");
+#else
+  file_ = std::fopen(native.c_str(), create ? "w+bx" : "r+b");
+#endif
+  if (!file_) {
+    return IoError();
+  }
+  *slot = this;
+  if (create) {
+    path_ = std::move(path);
+    --workspace_->files_left_;
+  }
+  position_ = 0;
+  writing_ = true;
+  return Status::OK();
+}
+
+Status FtsSpool::spill() {
+  auto status = open_backing(true);
+  if (!status.ok()) {
+    return status;
+  }
+  if (std::fwrite(memory_.data(), 1, memory_.size(), file_) != memory_.size()) {
+    return IoError();
+  }
+  position_ = memory_.size();
+  std::string().swap(memory_);
+  return Status::OK();
 }
 
 FtsSpool::~FtsSpool() {
-  std::fclose(file_);
+  std::error_code error;
+  if (file_) {
+    std::fclose(file_);
+    if (workspace_) {
+      auto &slots = workspace_->open_streams_;
+      std::replace(slots.begin(), slots.end(), this,
+                   static_cast<FtsSpool *>(nullptr));
+    }
+  }
+  if (!path_.empty()) {
+    ++workspace_->files_left_;
+    std::filesystem::remove(ailego::FileHelper::PathFromUtf8(path_), error);
+  }
+  if (workspace_ && !error) {
+    workspace_->bytes_left_ += charged_;
+  }
 }
 
 Status FtsSpool::seek(uint64_t offset, bool writing) {
@@ -51,6 +124,12 @@ Status FtsSpool::seek(uint64_t offset, bool writing) {
   if (offset > kOffsetLimit) {
     return {StatusCode::RESOURCE_EXHAUSTED,
             "FTS temporary section exceeds platform offset limit"};
+  }
+  if (!file_) {
+    status_ = open_backing(false);
+    if (!status_.ok()) {
+      return status_;
+    }
   }
   // Consecutive appends/reads keep stdio buffering intact. Switching between
   // reading and writing still requires positioning, even at the same offset.
@@ -78,12 +157,35 @@ Status FtsSpool::append(std::string_view bytes) {
     return {StatusCode::RESOURCE_EXHAUSTED,
             "FTS temporary section exceeds platform offset limit"};
   }
+  if (workspace_) {
+    if (!workspace_->take(bytes.size())) {
+      return status_ = {StatusCode::RESOURCE_EXHAUSTED,
+                        "FTS temporary space exhausted"};
+    }
+    charged_ += bytes.size();
+  }
+  // Small streams never open a descriptor. Charge logical bytes before
+  // choosing the backing so spilling cannot bypass admission.
+  if (!file_ && path_.empty()) {
+    if (size_ + bytes.size() <= 8192) {
+      memory_.append(bytes);
+      size_ += bytes.size();
+      return Status::OK();
+    }
+    status_ = spill();
+    if (!status_.ok()) {
+      return status_;
+    }
+  }
   auto status = seek(size_, true);
   if (!status.ok()) {
     return status;
   }
   if (std::fwrite(bytes.data(), 1, bytes.size(), file_) != bytes.size()) {
     return status_ = IoError();
+  }
+  if (workspace_) {
+    workspace_->stats_.written_bytes += bytes.size();
   }
   size_ += bytes.size();
   position_ += bytes.size();
@@ -94,12 +196,19 @@ Status FtsSpool::overwrite(uint64_t offset, std::string_view bytes) {
   if (!format::ValidRange(offset, bytes.size(), size_)) {
     return Status::InvalidArgument("Invalid FTS temporary section range");
   }
+  if (!file_ && path_.empty() && status_.ok()) {
+    memory_.replace(static_cast<size_t>(offset), bytes.size(), bytes);
+    return Status::OK();
+  }
   auto status = seek(offset, true);
   if (!status.ok()) {
     return status;
   }
   if (std::fwrite(bytes.data(), 1, bytes.size(), file_) != bytes.size()) {
     return status_ = IoError();
+  }
+  if (workspace_) {
+    workspace_->stats_.written_bytes += bytes.size();
   }
   position_ += bytes.size();
   return Status::OK();
@@ -114,6 +223,9 @@ Result<std::string> FtsSpool::read(uint64_t offset, size_t length) {
     return tl::make_unexpected(
         Status::InvalidArgument("Invalid FTS temporary section range"));
   }
+  if (!file_ && path_.empty() && status_.ok()) {
+    return memory_.substr(static_cast<size_t>(offset), length);
+  }
   auto status = seek(offset, false);
   if (!status.ok()) {
     return tl::make_unexpected(status);
@@ -121,6 +233,9 @@ Result<std::string> FtsSpool::read(uint64_t offset, size_t length) {
   std::string bytes(length, '\0');
   if (std::fread(bytes.data(), 1, length, file_) != length) {
     return tl::make_unexpected(status_ = IoError());
+  }
+  if (workspace_) {
+    workspace_->stats_.read_bytes += length;
   }
   position_ += length;
   return bytes;

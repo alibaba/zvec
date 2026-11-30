@@ -23,13 +23,17 @@
 
 namespace zvec::fts {
 
+class FtsSpool;
+class FtsSpoolWorkspace;
+
 // Low-level section writer for a PREPARED container. The caller supplies an
 // already-created private dumper and retains responsibility for fsync, unique
 // naming, publication and cleanup. This never commits a database version.
 class FtsContainerWriter {
  public:
   static Result<std::unique_ptr<FtsContainerWriter>> Create(
-      core::IndexDumper::Pointer dumper, uint32_t layout_granule = 4096);
+      core::IndexDumper::Pointer dumper, uint32_t layout_granule = 4096,
+      std::shared_ptr<FtsSpoolWorkspace> workspace = {});
   ~FtsContainerWriter();
   FtsContainerWriter(const FtsContainerWriter &) = delete;
   FtsContainerWriter &operator=(const FtsContainerWriter &) = delete;
@@ -39,17 +43,22 @@ class FtsContainerWriter {
   Status end_section();
   // sections must be empty; the writer supplies lengths/checksum references.
   Status finish(const format::Metadata &metadata);
+  const std::shared_ptr<FtsSpoolWorkspace> &workspace() const {
+    return workspace_;
+  }
 
  private:
   FtsContainerWriter(core::IndexDumper::Pointer dumper, uint32_t granule,
-                     std::FILE *spool);
+                     std::unique_ptr<FtsSpool> spool,
+                     std::shared_ptr<FtsSpoolWorkspace> workspace);
   Status checksum_chunk();
   Status checksum_page();
   Status write_bytes(std::string_view bytes);
 
   core::IndexDumper::Pointer dumper_;
   uint32_t granule_;
-  std::FILE *spool_;
+  std::unique_ptr<FtsSpool> spool_;
+  std::shared_ptr<FtsSpoolWorkspace> workspace_;
   uint64_t output_size_{0};
   std::vector<format::SectionMetadata> sections_;
   std::string active_name_;

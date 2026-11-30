@@ -16,10 +16,13 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <set>
 #include <zvec/ailego/io/file.h>
 #include <zvec/core/framework/index_factory.h>
+#include <zvec/core/framework/index_unpacker.h>
 #include "core/utility/utility_params.h"
+#include "fts_stream.h"
 
 namespace zvec::fts {
 namespace {
@@ -83,29 +86,39 @@ Status CheckEnvelope(const std::string &path) {
   if (size < sizeof(Layout::MetaHeader) + sizeof(Layout::MetaFooter)) {
     return Corrupt();
   }
-  Layout::MetaHeader header{};
-  Layout::MetaFooter footer{};
-  const uint64_t footer_offset = size - sizeof(footer);
-  if (file.read(0, &header, sizeof(header)) != sizeof(header) ||
-      file.read(static_cast<ssize_t>(footer_offset), &footer, sizeof(footer)) !=
-          sizeof(footer)) {
-    return IoError();
+  core::IndexUnpacker unpacker;
+  std::array<char,
+             std::max(sizeof(Layout::MetaHeader), sizeof(Layout::MetaFooter))>
+      scratch;
+  bool short_read = false;
+  auto read = [&](size_t offset, const void **out, size_t length) -> size_t {
+    if (length > scratch.size() || !format::ValidRange(offset, length, size)) {
+      return 0;
+    }
+    *out = scratch.data();
+    const size_t n =
+        file.read(static_cast<ssize_t>(offset), scratch.data(), length);
+    short_read = n != length;
+    return n;
+  };
+  if (!unpacker.unpack_header(read)) {
+    return short_read ? IoError() : Corrupt();
   }
-  const uint32_t header_crc = header.header_crc;
-  const uint32_t footer_crc = footer.footer_crc;
-  header.header_crc = footer.footer_crc = 0;
-  if (ailego::Crc32c::Hash(&header, sizeof(header), 0) != header_crc ||
-      ailego::Crc32c::Hash(&footer, sizeof(footer), 0) != footer_crc ||
-      header.meta_header_size != sizeof(header) ||
-      header.meta_footer_size != sizeof(footer)) {
-    return Corrupt();
-  }
+  const auto &header = unpacker.header();
   if (header.version != Layout::FORMAT_VERSION || header.revision != 0 ||
-      header.meta_footer_offset != static_cast<uint32_t>(0 - sizeof(footer)) ||
-      header.content_offset != sizeof(header) ||
-      footer.next_meta_header_offset != 0) {
+      header.meta_footer_offset !=
+          static_cast<uint32_t>(0 - sizeof(Layout::MetaFooter)) ||
+      header.content_offset != sizeof(header)) {
     return Status::NotSupported("Unsupported FTS outer container layout");
   }
+  if (!unpacker.unpack_footer(read, size)) {
+    return short_read ? IoError() : Corrupt();
+  }
+  const auto &footer = unpacker.footer();
+  if (footer.next_meta_header_offset != 0) {
+    return Status::NotSupported("Unsupported FTS outer container layout");
+  }
+  const uint64_t footer_offset = size - sizeof(footer);
   constexpr size_t max_sections = format::kMaxSections + 3;
   constexpr size_t directory_budget =
       max_sections * (sizeof(Layout::SegmentMeta) + 257) + 31;
@@ -180,21 +193,21 @@ Status CheckEnvelope(const std::string &path) {
 
 }  // namespace
 
-FtsContainerWriter::FtsContainerWriter(core::IndexDumper::Pointer dumper,
-                                       uint32_t granule, std::FILE *spool)
+FtsContainerWriter::FtsContainerWriter(
+    core::IndexDumper::Pointer dumper, uint32_t granule,
+    std::unique_ptr<FtsSpool> spool,
+    std::shared_ptr<FtsSpoolWorkspace> workspace)
     : dumper_(std::move(dumper)),
       granule_(granule),
-      spool_(spool),
+      spool_(std::move(spool)),
+      workspace_(std::move(workspace)),
       output_size_(dumper_->size()) {}
 
-FtsContainerWriter::~FtsContainerWriter() {
-  if (spool_) {
-    std::fclose(spool_);
-  }
-}
+FtsContainerWriter::~FtsContainerWriter() = default;
 
 Result<std::unique_ptr<FtsContainerWriter>> FtsContainerWriter::Create(
-    core::IndexDumper::Pointer dumper, uint32_t layout_granule) {
+    core::IndexDumper::Pointer dumper, uint32_t layout_granule,
+    std::shared_ptr<FtsSpoolWorkspace> workspace) {
   if (!dumper || layout_granule < 1024 || layout_granule > 65536 ||
       (layout_granule & (layout_granule - 1)) != 0) {
     return tl::make_unexpected(
@@ -203,12 +216,28 @@ Result<std::unique_ptr<FtsContainerWriter>> FtsContainerWriter::Create(
   if (dumper->size() > PayloadLimit()) {
     return tl::make_unexpected(Exhausted());
   }
-  std::FILE *spool = std::tmpfile();
+  if (workspace) {
+    // Header, version string, alignment of the version, payload and table,
+    // generated section directory entries and footer. User sections charge
+    // their own record and NUL-terminated name before appending them.
+    const auto framing =
+        dumper->size() + std::strlen(core::IndexVersion::Details()) + 96 +
+        sizeof(core::IndexFormat::MetaFooter) +
+        3 * sizeof(core::IndexFormat::SegmentMeta) + sizeof("IndexVersion") +
+        sizeof("fts.meta") + sizeof("checksums");
+    if (!workspace->take(framing)) {
+      return tl::make_unexpected(
+          Status{StatusCode::RESOURCE_EXHAUSTED,
+                 "FTS candidate framing exceeds disk budget"});
+    }
+  }
+  auto spool = FtsSpool::Create(workspace);
   if (!spool) {
-    return tl::make_unexpected(IoError());
+    return tl::make_unexpected(spool.error());
   }
   return std::unique_ptr<FtsContainerWriter>(
-      new FtsContainerWriter(std::move(dumper), layout_granule, spool));
+      new FtsContainerWriter(std::move(dumper), layout_granule,
+                             std::move(*spool), std::move(workspace)));
 }
 
 Status FtsContainerWriter::begin_section(const std::string &name) {
@@ -246,11 +275,18 @@ Status FtsContainerWriter::checksum_page() {
     return status_ = status;
   }
   const auto digest = hash.digest();
-  if (checksum_bytes_ > std::numeric_limits<size_t>::max() - kChecksumPage ||
-      std::fwrite(checksum_page_.data(), 1, checksum_page_.size(), spool_) !=
-          checksum_page_.size() ||
-      std::fwrite(digest.data(), 1, digest.size(), spool_) != digest.size()) {
-    return status_ = IoError();
+  if (checksum_bytes_ > std::numeric_limits<size_t>::max() - kChecksumPage) {
+    return status_ = Exhausted();
+  }
+  status =
+      spool_->append({reinterpret_cast<const char *>(checksum_page_.data()),
+                      checksum_page_.size()});
+  if (status.ok()) {
+    status = spool_->append(
+        {reinterpret_cast<const char *>(digest.data()), digest.size()});
+  }
+  if (!status.ok()) {
+    return status_ = status;
   }
   checksum_bytes_ += kChecksumPage;
   checksum_page_.fill(0);
@@ -275,6 +311,10 @@ Status FtsContainerWriter::checksum_chunk() {
 Status FtsContainerWriter::write_bytes(std::string_view bytes) {
   if (bytes.size() > PayloadLimit() - output_size_) {
     return status_ = Exhausted();
+  }
+  if (workspace_ && !workspace_->take(bytes.size())) {
+    return status_ = {StatusCode::RESOURCE_EXHAUSTED,
+                      "FTS candidate exceeds disk budget"};
   }
   if (dumper_->write(bytes.data(), bytes.size()) != bytes.size()) {
     return status_ = IoError();
@@ -328,6 +368,11 @@ Status FtsContainerWriter::end_section() {
       return status_;
     }
   }
+  if (workspace_ && !workspace_->take(sizeof(core::IndexFormat::SegmentMeta) +
+                                      active_name_.size() + 1)) {
+    return status_ = {StatusCode::RESOURCE_EXHAUSTED,
+                      "FTS directory exceeds disk budget"};
+  }
   if (dumper_->append(active_name_, static_cast<size_t>(section_length_), 0,
                       0) != 0) {
     return status_ = IoError();
@@ -366,22 +411,18 @@ Status FtsContainerWriter::finish(const format::Metadata &metadata) {
       return status_;
     }
   }
-  if (std::fflush(spool_) != 0 || std::fseek(spool_, 0, SEEK_SET) != 0) {
-    return status_ = IoError();
-  }
   // A bounded copy buffer, independent of the size of the checksum directory.
-  std::string copy(16384, '\0');
-  uint64_t remaining = checksum_bytes_;
-  while (remaining != 0) {
-    const size_t n =
-        static_cast<size_t>(std::min<uint64_t>(remaining, copy.size()));
-    if (std::fread(copy.data(), 1, n, spool_) != n) {
-      return status_ = IoError();
+  for (uint64_t offset = 0; offset < checksum_bytes_;) {
+    const size_t n = static_cast<size_t>(
+        std::min<uint64_t>(checksum_bytes_ - offset, 16384));
+    auto bytes = spool_->read(offset, n);
+    if (!bytes) {
+      return status_ = bytes.error();
     }
-    if (!write_bytes(std::string_view(copy.data(), n)).ok()) {
+    if (!write_bytes(*bytes).ok()) {
       return status_;
     }
-    remaining -= n;
+    offset += n;
   }
   if (dumper_->append("checksums", static_cast<size_t>(checksum_bytes_), 0,
                       0) != 0) {

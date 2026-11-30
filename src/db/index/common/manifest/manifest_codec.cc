@@ -161,6 +161,7 @@ constexpr uint32_t kWritingSegmentMeta = 5;
 constexpr uint32_t kIdMapPathSuffix = 6;
 constexpr uint32_t kDeleteSnapshotPathSuffix = 7;
 constexpr uint32_t kNextSegmentId = 8;
+constexpr uint32_t kPreferSealedFts = 10;
 }  // namespace f_manifest
 
 // The first byte is an illegal protobuf tag, including for historical
@@ -1190,6 +1191,9 @@ Status ManifestCodec::Encode(const ManifestData &data, std::string *out) {
     w.put_message(f_manifest::kSchema, payload);
   }
   w.put_bool(f_manifest::kEnableMmap, data.enable_mmap);
+  if (data.prefer_sealed_fts) {
+    w.put_bool(f_manifest::kPreferSealedFts, true);
+  }
   for (const auto &meta : data.persisted_segment_metas) {
     if (!meta) {
       continue;
@@ -1280,6 +1284,9 @@ Status ManifestCodec::Decode(std::string_view buf, ManifestData *data) {
         break;
       case f_manifest::kSchema:
         data->schema = DecodeCollectionSchema(r.bytes());
+        break;
+      case f_manifest::kPreferSealedFts:
+        data->prefer_sealed_fts = r.bool_value();
         break;
       case f_manifest::kEnableMmap:
         data->enable_mmap = r.bool_value();

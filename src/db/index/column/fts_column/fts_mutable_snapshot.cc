@@ -91,8 +91,9 @@ Status WriteDocumentBatch(DocumentBatch *batch, FtsSpool *spool) {
 // 64 KiB write buffer and is released before creating the field writer.
 Result<std::unique_ptr<FtsSpool>> ReadDocuments(
     RocksdbContext *context, const rocksdb::ReadOptions &options,
-    rocksdb::ColumnFamilyHandle *cf, uint64_t rows, uint64_t *present) {
-  auto spool = FtsSpool::Create();
+    rocksdb::ColumnFamilyHandle *cf, uint64_t rows, uint64_t *present,
+    const std::shared_ptr<FtsSpoolWorkspace> &workspace) {
+  auto spool = FtsSpool::Create(workspace);
   if (!spool) {
     return tl::make_unexpected(spool.error());
   }
@@ -338,11 +339,12 @@ Result<format::FieldMetadata> FtsMutableSnapshot::write_field(
   identity.scoring_document_count = *documents;
   identity.total_tokens = *tokens;
   auto rows = ReadDocuments(context_.get(), options_, lengths, rows_,
-                            &identity.present_count);
+                            &identity.present_count, container->workspace());
   if (!rows) {
     return tl::make_unexpected(rows.error());
   }
-  auto writer = FtsFieldWriter::Create(rows_, std::move(identity), params);
+  auto writer = FtsFieldWriter::Create(rows_, std::move(identity), params,
+                                       container->workspace());
   if (!writer) {
     return tl::make_unexpected(WriterStatus(writer.error()));
   }

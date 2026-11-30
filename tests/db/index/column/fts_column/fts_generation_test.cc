@@ -507,18 +507,21 @@ TEST_F(FtsGenerationTest, RewrittenGenerationPreservesFieldsAndReopens) {
   ASSERT_TRUE(source_->seal_all().ok());
   fts::format::FieldMetadata original_title;
   std::weak_ptr<fts::FtsFieldSource> previous;
-  auto open_source = [&](size_t, const FieldSchema::Ptr &field) {
+  auto open_source = [&](size_t, const FieldSchema::Ptr &field,
+                         const auto &workspace) {
     EXPECT_TRUE(previous.expired());
     uint32_t row = 0;
     auto source = field->name() == "title"
                       ? (*original)->open_source("title", 3)
                       : source_->open_source(
-                            "body", 3, [&]() -> Result<std::optional<bool>> {
+                            "body", 3,
+                            [&]() -> Result<std::optional<bool>> {
                               if (row++ < 3) {
                                 return std::optional<bool>{true};
                               }
                               return std::optional<bool>{};
-                            });
+                            },
+                            workspace);
     if (source) {
       previous = *source;
       if (field->name() == "title") {

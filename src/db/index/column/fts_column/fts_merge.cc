@@ -194,8 +194,8 @@ Result<format::FieldMetadata> MergeFtsField(
       return tl::make_unexpected(Corrupt());
     }
   }
-  auto writer =
-      FtsFieldWriter::Create(target_rows, std::move(metadata), params);
+  auto writer = FtsFieldWriter::Create(target_rows, std::move(metadata), params,
+                                       container->workspace());
   if (!writer) {
     return tl::make_unexpected(writer.error());
   }

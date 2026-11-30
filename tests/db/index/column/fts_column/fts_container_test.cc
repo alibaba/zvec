@@ -61,6 +61,46 @@ TEST(FtsSpoolTest, PreservesBytesAcrossSequentialAndMixedIo) {
   EXPECT_EQ(expected, *unchanged);
 }
 
+TEST(FtsSpoolTest, SmallStreamsStayInMemoryAndSpillOnlyUnderTheirWorkspace) {
+  auto workspace = std::make_shared<FtsSpoolWorkspace>(".", 32768, 0);
+  std::vector<std::unique_ptr<FtsSpool>> streams;
+  for (unsigned i = 0; i < 16; ++i) {
+    auto stream = FtsSpool::Create(workspace);
+    ASSERT_TRUE(stream);
+    ASSERT_TRUE((*stream)->append("data").ok());
+    streams.push_back(std::move(*stream));
+  }
+  EXPECT_EQ(streams.front()->append(std::string(8192, 'x')).code(),
+            StatusCode::RESOURCE_EXHAUSTED);
+  EXPECT_EQ(*streams.back()->read(0, 4), "data");
+}
+
+TEST(FtsSpoolTest, LargeStreamsReopenAtTheRequestedOffset) {
+  const auto dir = std::filesystem::path("fts-spool-rotation");
+  ASSERT_TRUE(std::filesystem::create_directory(dir));
+  {
+    auto workspace =
+        std::make_shared<FtsSpoolWorkspace>(dir.u8string(), 1u << 20, 12);
+    std::vector<std::unique_ptr<FtsSpool>> streams;
+    for (char id = 'a'; id <= 'i'; ++id) {
+      auto spool = FtsSpool::Create(workspace);
+      ASSERT_TRUE(spool);
+      ASSERT_TRUE((*spool)->append(std::string(10000, id)).ok());
+      streams.push_back(std::move(*spool));
+    }
+    for (size_t i = 0; i < streams.size(); ++i) {
+      ASSERT_TRUE(streams[i]->overwrite(15, "!").ok());
+      ASSERT_TRUE(streams[i]->append("end").ok());
+      auto bytes = streams[i]->read(14, 3);
+      ASSERT_TRUE(bytes);
+      const auto id = static_cast<char>('a' + i);
+      EXPECT_EQ(std::string(1, id) + "!" + id, *bytes);
+    }
+  }
+  EXPECT_TRUE(std::filesystem::is_empty(dir));
+  EXPECT_TRUE(std::filesystem::remove(dir));
+}
+
 class ShortWriteDumper : public core::IndexDumper {
  public:
   int init(const ailego::Params &) override {
