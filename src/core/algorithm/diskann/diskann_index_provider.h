@@ -183,9 +183,8 @@ class DiskAnnIndexProvider : public IndexProvider {
           measure_(measure),
           entity_(entity),
           indexer_(indexer),
-          cur_id_(0U),
           include_empty_(include_empty) {
-      cur_id_ = next_valid_id(0U);
+      advance(0);
     }
 
     bool ready() const {
@@ -193,41 +192,36 @@ class DiskAnnIndexProvider : public IndexProvider {
     }
 
     const void *data() const override {
-      if (!is_valid() || !ready()) {
+      if (!is_valid() || !ready() || current_key_ == kInvalidKey)
         return nullptr;
-      }
       if (!data_loaded_) {
-        // Context setup owns aligned I/O scratch space and platform resources;
-        // iterators that are only inspected should not pay that cost.
+        // Allocate fetch workspace only when a real vector is requested.
         if (!context_) {
-          context_ =
-              DiskAnnContext::create_fetch_context(meta_, measure_, entity_);
+          context_ = DiskAnnContext::create_fetch_context(meta_, measure_,
+                                                          entity_, &status_);
+          if (!context_) return nullptr;
         }
-        if (!context_) {
-          return nullptr;
-        }
-        if (indexer_->get_vector(
-                include_empty_ ? entity_->slot_to_id(cur_id_) : cur_id_,
-                context_, vector_buffer_) != 0) {
-          return nullptr;
-        }
+        status_ = indexer_->get_vector(local_id_, context_, vector_buffer_);
+        if (status_ != 0) return nullptr;
         data_loaded_ = true;
       }
       return vector_buffer_.data();
     }
 
     bool is_valid() const override {
-      return cur_id_ <
-             (include_empty_ ? entity_->slot_count() : entity_->doc_cnt());
+      return status_ == 0 && cur_id_ < (include_empty_ ? entity_->slot_count()
+                                                       : entity_->doc_cnt());
     }
-
+    int status() const override {
+      return status_;
+    }
     uint64_t key() const override {
-      const auto id = include_empty_ ? entity_->slot_to_id(cur_id_) : cur_id_;
-      return id == kInvalidId ? kInvalidKey : entity_->get_key(id);
+      return current_key_;
     }
 
     void next() override {
-      cur_id_ = next_valid_id(cur_id_ + 1);
+      if (!is_valid()) return;
+      advance(cur_id_ + 1);
       data_loaded_ = false;
       vector_buffer_.clear();
     }
@@ -235,16 +229,20 @@ class DiskAnnIndexProvider : public IndexProvider {
    private:
     friend class DiskAnnProviderTestPeer;
 
-    //! Skip ids that map to ``kInvalidKey`` (deleted / never populated slots).
-    diskann_id_t next_valid_id(diskann_id_t start_id) const {
-      if (include_empty_) return start_id;
-      const auto total = static_cast<diskann_id_t>(entity_->doc_cnt());
-      for (diskann_id_t i = start_id; i < total; ++i) {
-        if (entity_->get_key(i) != kInvalidKey) {
-          return i;
+    void advance(diskann_id_t start_id) {
+      const size_t total =
+          include_empty_ ? entity_->slot_count() : entity_->doc_cnt();
+      current_key_ = kInvalidKey;
+      for (cur_id_ = start_id; cur_id_ < total; ++cur_id_) {
+        local_id_ = cur_id_;
+        if (include_empty_) {
+          status_ = entity_->read_slot_id(cur_id_, &local_id_);
+          if (status_ != 0 || local_id_ == kInvalidId) return;
         }
+        status_ = entity_->read_key(local_id_, &current_key_);
+        if (status_ != 0 || include_empty_ || current_key_ != kInvalidKey)
+          return;
       }
-      return total;
     }
 
     IndexMeta meta_;
@@ -254,7 +252,10 @@ class DiskAnnIndexProvider : public IndexProvider {
     mutable IndexContext::Pointer context_;
     mutable std::string vector_buffer_;
     mutable bool data_loaded_{false};
-    diskann_id_t cur_id_;
+    mutable int status_{0};
+    diskann_id_t cur_id_{0};
+    diskann_id_t local_id_{kInvalidId};
+    diskann_key_t current_key_{kInvalidKey};
     bool include_empty_{false};
   };
 

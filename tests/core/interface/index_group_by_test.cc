@@ -595,6 +595,16 @@ TEST_F(GroupByInterfaceTest, FlatNullsNeverReachCallbacksAfterReopen) {
               keys.insert(doc.key());
             }
             EXPECT_EQ((std::set<uint64_t>{0, 2}), keys);
+
+            query->group_by_param.reset();
+            filtered.clear();
+            SearchResult flat_result;
+            ASSERT_EQ(0,
+                      index->search({DenseVector{live0}}, query, &flat_result));
+            EXPECT_EQ((std::vector<uint64_t>{0, 2}), filtered);
+            ASSERT_EQ(2U, flat_result.doc_list_.size());
+            EXPECT_EQ(2U, flat_result.doc_list_[0].key());
+            EXPECT_EQ(0U, flat_result.doc_list_[1].key());
           }
           ASSERT_EQ(0, index->close());
         }

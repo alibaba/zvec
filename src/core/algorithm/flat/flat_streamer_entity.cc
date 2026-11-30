@@ -14,6 +14,7 @@
 
 #include "flat_streamer_entity.h"
 #include <cstdint>
+#include <numeric>
 #include <ailego/pattern/defer.h>
 #include <zvec/core/framework/index_error.h>
 #include "utility/legacy_read_buffer.h"
@@ -143,7 +144,9 @@ int FlatContiguousStreamerEntity::evaluate_distances(
     }
   } else {
     for (size_t position = 0; position < storage.vector_count; ++position) {
-      const uint64_t vector_key = storage.position_to_key[position];
+      const uint64_t vector_key = storage.position_to_key.empty()
+                                      ? position
+                                      : storage.position_to_key[position];
       // Empty and deleted slots retain their positions; never pass their
       // invalid keys to the user filter.
       if (vector_key == kInvalidKey ||
@@ -903,15 +906,19 @@ int FlatContiguousStreamerEntity::build_contiguous_memory() {
       std::shared_ptr<char>(raw, ContiguousDeleter{allocation_size});
   storage->vector_stride = stride;
   storage->vector_count = count;
-  if (use_key_info_map()) {
-    storage->key_to_position.reserve(count);
-  }
-  storage->position_to_key.assign(count, static_cast<uint64_t>(kInvalidKey));
 
   for (uint32_t id = 0; id < count; ++id) {
     uint64_t vector_key = kInvalidKey;
     int ret = get_key(id, &vector_key);
     if (ret != 0) return IndexError_ReadData;
+    // NULL slots also break identity addressing and need an explicit key.
+    if (vector_key != id && storage->position_to_key.empty()) {
+      storage->position_to_key.assign(count, kInvalidKey);
+      std::iota(storage->position_to_key.begin(),
+                storage->position_to_key.begin() + id, uint64_t{0});
+    }
+    if (!storage->position_to_key.empty())
+      storage->position_to_key[id] = vector_key;
     if (vector_key == kInvalidKey) continue;
     IndexStorage::MemoryBlock block;
     if (use_key_info_map()) {
@@ -923,12 +930,15 @@ int FlatContiguousStreamerEntity::build_contiguous_memory() {
       LOG_ERROR("Failed to load Flat vector into contiguous memory, id=%u", id);
       return IndexError_ReadData;
     }
-    if (use_key_info_map()) {
-      storage->key_to_position[vector_key] = id;
-    }
     std::memcpy(raw + static_cast<size_t>(id) * stride, block.data(),
                 vector_size);
-    storage->position_to_key[id] = vector_key;
+  }
+  if (use_key_info_map() && !storage->position_to_key.empty()) {
+    storage->key_to_position.reserve(count);
+    for (uint32_t id = 0; id < count; ++id) {
+      if (storage->position_to_key[id] != kInvalidKey)
+        storage->key_to_position[storage->position_to_key[id]] = id;
+    }
   }
 
   std::atomic_store_explicit(
@@ -971,6 +981,9 @@ int FlatContiguousStreamerEntity::add_vector_with_id(uint32_t id,
 
 const void *FlatContiguousStreamerEntity::get_vector_ptr_by_key(
     const ContiguousStorage &storage, uint64_t key) const {
+  if (storage.position_to_key.empty()) {
+    return key < storage.vector_count ? get_vector_ptr(storage, key) : nullptr;
+  }
   size_t position = key;
   if (use_key_info_map()) {
     auto it = storage.key_to_position.find(key);
