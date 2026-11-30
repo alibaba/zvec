@@ -17,8 +17,13 @@ if(ZVEC_QUANTIZED_GRAPH_SUPPORTED)
   set(qg_sources
       quantized_graph_builder.cc
       quantized_graph_entity.cc
+      quantized_graph_search.cc
       quantized_graph_searcher.cc
       quantized_graph_streamer.cc)
+  set_source_files_properties(quantized_graph_search.cc
+      DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" "${PROJECT_ROOT_DIR}/src/core"
+      PROPERTIES
+      COMPILE_OPTIONS "${ZVEC_QG_SEARCH_FLAGS}")
 else()
   set(qg_sources quantized_graph_stub.cc)
 endif()

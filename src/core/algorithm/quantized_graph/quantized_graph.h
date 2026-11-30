@@ -29,6 +29,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <turbo/distance/avx512/quantized_graph/quantized_graph_select.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/core/framework/index_error.h>
 #include "quantized_graph_bucket.h"
@@ -91,9 +92,7 @@ class QuantizedGraph {
 
  private:
   template <bool Cosine, class Graph, class Context>
-  __attribute__((
-      target("avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma"))) int
-  search_impl(NodeId entry, const Graph &graph, Context &ctx) const;
+  int search_impl(NodeId entry, const Graph &graph, Context &ctx) const;
 
   using Bucket = QuantizedGraphBucket;
   using LocalVisitSet = QuantizedGraphVisitSet;
@@ -904,28 +903,9 @@ int QuantizedGraph<Codec>::search_impl(NodeId entry, const Graph &entity,
     std::array<std::pair<float, NodeId>, 4> selected;
     if (select) {
       for (size_t i = 0; i < 4 && first + i < refine.size(); ++i) {
-        __m512i values = _mm512_set1_epi64(-1);
-        __m512i offsets = _mm512_setzero_si512();
-        const __m512i lanes = _mm512_setr_epi64(0, 1, 2, 3, 4, 5, 6, 7);
-        for (size_t j = 0; j < refine.size(); j += 8) {
-          const size_t count = std::min(size_t{8}, refine.size() - j);
-          const __mmask8 active = __mmask8((1u << count) - 1);
-          const __m512i batch = _mm512_mask_loadu_epi64(
-              _mm512_set1_epi64(-1), active, keys.data() + j);
-          const __mmask8 better = _mm512_cmplt_epu64_mask(batch, values);
-          values = _mm512_mask_mov_epi64(values, better, batch);
-          offsets = _mm512_mask_mov_epi64(
-              offsets, better, _mm512_add_epi64(lanes, _mm512_set1_epi64(j)));
-        }
-
-        const uint64_t minimum = _mm512_reduce_min_epu64(values);
-        const unsigned lane = __builtin_ctz(unsigned(
-            _mm512_cmpeq_epi64_mask(values, _mm512_set1_epi64(minimum))));
-        alignas(64) uint64_t indices[8];
-        _mm512_store_si512(indices, offsets);
-        const size_t index = indices[lane];
+        const size_t index =
+            turbo::QuantizedGraphPopMinKey(keys.data(), refine.size());
         selected[i] = refine[index];
-        keys[index] = UINT64_MAX;
       }
     }
 

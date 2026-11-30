@@ -37,6 +37,9 @@
 
 namespace zvec::core {
 
+struct QuantizedGraphData;
+class QuantizedGraphQuery;
+
 // The provider must remain alive and immutable during searches.
 class QuantizedGraphIndex {
  public:
@@ -145,6 +148,9 @@ class QuantizedGraphIndex {
   int search(const Graph &source, Context &context) const {
     return search(entry(), source, context);
   }
+
+  int search(uint32_t start, const QuantizedGraphData &source,
+             QuantizedGraphQuery &context) const;
 
   template <class Graph, class Context>
   int search(uint32_t start, const Graph &source, Context &context) const {

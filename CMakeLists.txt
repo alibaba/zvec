@@ -232,18 +232,22 @@ message(STATUS "RABITQ_SUPPORTED: ${RABITQ_SUPPORTED}")
 set(ZVEC_QUANTIZED_GRAPH_SUPPORTED OFF)
 if(RABITQ_SUPPORTED AND RABITQ_TARGET_PROCESSOR MATCHES "^(x86_64|amd64)$")
   include(CheckCXXSourceCompiles)
+  include(CMakePushCheckState)
+  set(ZVEC_QG_SEARCH_FLAGS -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vnni -mfma)
+  cmake_push_check_state()
+  string(JOIN " " CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS}" ${ZVEC_QG_SEARCH_FLAGS})
   check_cxx_source_compiles([=[
     #include <immintrin.h>
     #ifndef __x86_64__
     #error "x86-64 target required"
     #endif
-    __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma")))
     __m512i dot(__m512i acc, __m512i a, __m512i b) {
       return _mm512_dpwssd_epi32(acc, a, b);
     }
     int main() { return __builtin_cpu_supports("avx512vnni") ? 0 : 1; }
-  ]=] COMPILER_SUPPORTS_QUANTIZED_GRAPH)
-  if(COMPILER_SUPPORTS_QUANTIZED_GRAPH)
+  ]=] COMPILER_SUPPORTS_QG_SEARCH_FLAGS)
+  cmake_pop_check_state()
+  if(COMPILER_SUPPORTS_QG_SEARCH_FLAGS)
     set(ZVEC_QUANTIZED_GRAPH_SUPPORTED ON)
   endif()
 endif()
