@@ -20,10 +20,6 @@
 
 namespace zvec::turbo::detail {
 
-// Keep one arithmetic implementation for specialized and generic scans.
-// Fixed == 0 preserves support for all other valid dimensions.
-// Fused selects approximate navigation scoring. The public kernel uses
-// Fused == false with its existing floating-point contraction setting.
 template <size_t Fixed, bool Fused>
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((target("avx512f,avx512bw,avx512dq,fma")))

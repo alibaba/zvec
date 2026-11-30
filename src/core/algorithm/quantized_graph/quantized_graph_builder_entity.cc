@@ -24,7 +24,6 @@
 
 namespace zvec::core {
 namespace {
-// Vamana-style refinement over the owned corpus and temporary adjacency.
 class VamanaGraph {
   using Candidate = std::pair<float, uint32_t>;
 
@@ -111,7 +110,6 @@ class VamanaGraph {
     }
 
     data_.offsets.reserve(n + 1);
-    // Retain reachability for duplicate vectors and separated clusters.
     data_.offsets.push_back(0);
     for (uint32_t id = 0; id < n; ++id) {
       auto &row = rows_[id];

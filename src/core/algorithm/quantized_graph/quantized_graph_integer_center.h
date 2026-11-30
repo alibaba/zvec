@@ -31,9 +31,6 @@ struct IntegerCenter {
     double mean_dot = 0, norm = 0;
   };
 
-  // Adjacent normal floats can be stepped using their ordered IEEE bits.
-  // Retain libm for zero, subnormals and nonfinite values, including its
-  // exceptional underflow/overflow behavior at the normal-range boundary.
   static float next_down(float value) {
     static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == 4);
     uint32_t bits;
@@ -291,8 +288,6 @@ struct IntegerCenter {
         8. * std::numeric_limits<float>::epsilon() *
             (1. + std::abs(double(approximate)));
 
-    // The Cauchy-Schwarz reconstruction bound remains conservative on its
-    // own; omit the additional triangle bound to avoid per-center sqrt.
     return next_down(float(double(approximate) - quantization - arithmetic));
   }
 };

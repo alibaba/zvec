@@ -60,8 +60,6 @@ class QuantizedGraph {
   int prebuild(const Graph &graph, size_t doc_cnt, size_t threads,
                const ailego::Params &page_params = {});
 
-  // The enclosing snapshot versions the codec, rotation and Block layout.
-  // Readers/writers stream bounded chunks; no second arena-sized copy.
   template <class Writer>
   bool dump(Writer &write) const;
 
@@ -110,7 +108,6 @@ class QuantizedGraph {
 
   __attribute__((always_inline)) static inline void prefetch_span(
       const char *ptr, size_t bytes) {
-    // Unroll common center, vector and code spans; retain arbitrary lengths.
     switch ((bytes + 63) / 64) {
       case 10:
         prefetch_fixed<10>(ptr);
@@ -137,8 +134,6 @@ class QuantizedGraph {
     }
   }
 
-  // Resolve TLS once at the query boundary. In particular, probing the visit
-  // table must not call __tls_get_addr for every candidate in a shared build.
   struct SearchState {
     LocalVisitSet visited;
     Bucket beam;
@@ -152,8 +147,6 @@ class QuantizedGraph {
     std::vector<float> best_estimated;
   };
 
-  // A call boundary prevents the compiler from rematerializing the TLS
-  // address inside the traversal after inlining its small policy methods.
 #if defined(__GNUC__) || defined(__clang__)
   __attribute__((noinline))
 #elif defined(_MSC_VER)
@@ -427,8 +420,6 @@ int QuantizedGraph<Codec>::load(const Graph &entity, size_t doc_cnt,
   auto arena = allocate_arena(doc_cnt * stride_);
   if (!read(arena.get(), doc_cnt * stride_)) return IndexError_ReadData;
 
-  // Check each storage-backed key once, rather than once per encoded edge.
-  // This temporary table costs one byte per slot and is freed before search.
   std::vector<uint8_t> valid_nodes(doc_cnt);
   for (size_t id = 0; id < doc_cnt; ++id)
     valid_nodes[id] = entity.valid(NodeId(id));
@@ -808,8 +799,6 @@ int QuantizedGraph<Codec>::search_impl(NodeId entry, const Graph &entity,
     NodeId prefetched = kInvalidNodeId;
 
     bool has_next() const {
-      // Enforce the hard budget before processing any more frontier entries.
-      // Filtered nodes need not fill best or consume the exact-scan budget.
       if (stopping->expanded >= stopping->cap) return false;
 
       // Reject duplicate pops in the traversal loop. Remaining bucket scores
@@ -828,9 +817,6 @@ int QuantizedGraph<Codec>::search_impl(NodeId entry, const Graph &entity,
       beam.locate_batch(distances, bins.data(), count);
       uint32_t accepted = visited->unvisited_batch(ids, distances, count);
 
-      // The estimated Top-K threshold can only decrease. Once stopping is
-      // enabled, a bin that fails the stop rule now can never be expanded.
-      // Visits are marked on expansion, so later better estimates still enter.
       const bool prune =
           stopping->best.size() == stopping->k && stopping->expanded >= 10;
       const float worst = prune ? stopping->best.back() : 0.f;
@@ -844,18 +830,15 @@ int QuantizedGraph<Codec>::search_impl(NodeId entry, const Graph &entity,
         beam.insert_reserved(ids[i], bins[i]);
       }
 
-      // Even when all lanes were pruned, prefetch the next queued node.
       prefetch_next();
     }
 
     void prefetch_next() {
-      // Discard expanded queue heads before choosing a prefetch target.
       while (beam.has_next() && visited->visited(beam.next_id())) beam.pop();
 #if defined(__GNUC__) || defined(__clang__)
       if (beam.has_next()) {
         const NodeId next = beam.next_id();
 
-        // Only prefetch published arena slots.
         if (next < index.arena_count_ && next != prefetched) {
           prefetched = next;
           __builtin_prefetch(index.slot(next), 0, 3);
@@ -899,9 +882,6 @@ int QuantizedGraph<Codec>::search_impl(NodeId entry, const Graph &entity,
   auto &refine = state.refine_candidates;
   auto &best = state.refine_best;
 
-  // For small Top-K, select only the required minima with SIMD. The packed
-  // key preserves (lower bound, ID) order, including signed zero and ties.
-  // Larger candidate sets retain incremental partitioning and sorting.
   const bool select = ctx.topk() <= 16 && refine.size() <= 512;
   std::array<uint64_t, 512> keys;
   if (select) {
@@ -945,9 +925,6 @@ int QuantizedGraph<Codec>::search_impl(NodeId entry, const Graph &entity,
     }
 
     if (!select && first == ordered) {
-      // Preserve the full-sort order while only ordering candidates needed
-      // by exact refinement. Grow the prefix to bound partitioning work for
-      // large Top-K, keeping boundaries aligned with prefetch batches.
       ordered = std::min(std::max(size_t{64}, first * 2), refine.size());
       if (ordered < refine.size())
         std::nth_element(refine.begin() + first, refine.begin() + ordered,

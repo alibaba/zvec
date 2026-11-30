@@ -78,8 +78,6 @@ class QuantizedGraphRotator {
           for (size_t i = 0; i < base_padded_; ++i) part[i] *= signs[i];
         }
         if (base_padded_ == 768) {
-          // Query reassociation may change rounding. Keep the canonical path
-          // for database/model transforms and byte-exact model validation.
           if (fast_query && quantized_graph_hadamard768(part)) continue;
           // Paley H12 tensor Sylvester H64: H H^T = 768 I.
           // The normalization is already included in signs_. No zero padding.

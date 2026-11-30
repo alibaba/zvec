@@ -92,8 +92,6 @@ struct SnapshotWriter {
   }
 };
 
-// Training sees FP32 coordinates even when the provider stores FP16. Search
-// uses the original provider and its exact metric; no full corpus copy is made.
 template <class Graph>
 struct DecodedGraph {
   const Graph &source;

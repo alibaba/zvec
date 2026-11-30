@@ -29,7 +29,6 @@ struct QuantizedGraphEncodingOptions {
   size_t max_neighbors = 32;
   size_t threads = 8;
 
-  // Independent signed rotations; persisted with the codec (1 is legacy).
   size_t rotation_views = 1;
   Codec codec = Codec::RaBitQ;
   Codebook codebook = Codebook::Hadamard;

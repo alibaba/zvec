@@ -73,7 +73,6 @@ class QuantizedGraphVisitSet {
       i = (i + 1) & mask_;
     }
 
-    // Table completely full: entries beyond it live in the overflow set.
     return id == kEmpty || overflow_.find(id) != overflow_.end();
   }
 
@@ -125,7 +124,6 @@ class QuantizedGraphVisitSet {
       keep &= finite;
       pending &= finite;
 
-      // Bitmap overflow and hash collisions share the scalar lookup.
       while (pending) {
         const unsigned lane = __builtin_ctz(pending);
         pending &= pending - 1;

@@ -139,8 +139,6 @@ class QuantizedGraphCodecBuilder {
           row.proxies.push_back(target);
       }
 
-      // Small or disconnected graphs may not have eight distinct two-hop
-      // proxies. Their direct neighbors still provide valid training pairs.
       if (row.proxies.empty()) row.proxies = row.neighbors;
       if (!read_vector(id, row.center)) return IndexError_Mismatch;
       if (!cosine) {
@@ -244,9 +242,6 @@ class QuantizedGraphCodecBuilder {
       if (ret != 0) return ret;
       const size_t padded = rotation.padded_dim();
 
-      // The frame is isometric: train in source coordinates, then transform
-      // its eigenvectors. Avoid a views^2 larger covariance for multi-view
-      // models. Keep the legacy path and its floating-point results intact.
       const bool source_basis =
           options.rotation_views > 1 && dimension >= options.rank;
       const size_t training_dim = source_basis ? dimension : padded;

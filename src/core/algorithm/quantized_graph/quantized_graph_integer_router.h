@@ -133,8 +133,6 @@ class QuantizedGraphIntegerRouter {
     return ok;
   }
 
-  // Sum all sixteen dot-product rows together, keeping partial sums in SIMD
-  // registers instead of reducing each row through scalar registers.
   __attribute__((target("avx512f"))) static __m512i reduce_products(
       const __m512i *rows) {
     __m512i halves[8], quarters[4], pairs[2];

@@ -164,18 +164,12 @@ class QuantizedGraphQuery {
   float g_add_ = 0.0f;
 };
 
-// The pinned RaBitQ 0.7 dependency accumulates into int32_t, including the
-// maximum supported dimension with four rotation views.
 inline void ScanQuantizedGraphBatch(const char *codes,
                                     const QuantizedGraphQuery &query,
                                     size_t padded_dim, float *distances) {
   constexpr size_t batch_size = rabitqlib::fastscan::kBatchSize;
   rabitqlib::ConstQGBatchDataMap<float> batch(codes, padded_dim);
-  // RaBitQ 0.7 stores factors as packed bytes. Load them directly through
-  // the SIMD byte-addressed interface without creating float objects here.
   using Offsets = rabitqlib::detail::BatchCodeOffsets<float>;
-  // Dispatch common dimensions here; keep the checked public entry point
-  // below for other shapes and CPUs.
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
   if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
       __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("fma")) {

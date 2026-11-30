@@ -11,7 +11,6 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-// Block quantization with an optional shared low-rank anchor.
 #pragma once
 #include <algorithm>
 #include <array>
@@ -123,9 +122,6 @@ class QuantizedGraphBlockQuantizer {
     }
     double correction = lambda_ * (1 - lambda_) * delta2;
     if (rank_) {
-      // Project the neighbor-mean displacement into the shared orthonormal
-      // basis. Reconstruct from stored coefficients so encoding and scoring
-      // agree.
       std::vector<float> residual(dim), z(rank_), decoded(rank_);
       for (size_t d = 0; d < dim; ++d) {
         double mean = 0;
@@ -256,7 +252,6 @@ class QuantizedGraphBlockQuantizer {
         }
         dot = float(exact);
       }
-      // U^T*q was computed once; this correction costs only rank_ operations.
       navigation -= (cosine_ ? 1.f : 2.f) * scale * dot;
       codes += anchor_bytes();
     }
