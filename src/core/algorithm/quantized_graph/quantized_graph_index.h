@@ -251,10 +251,18 @@ class QuantizedGraphIndex {
     return dumper->append(segment, write.bytes, padding, write.crc);
   }
 
+  const std::string &router_data() const {
+    return graph_.router_data();
+  }
+
+  const std::string &quantizer_data() const {
+    return graph_.codec().quantizer_data();
+  }
+
   template <class Writer>
   bool write_snapshot(Writer &write) const {
     using namespace quantized_graph_detail;
-    const auto &codec = graph_.codec().quantizer_data();
+    const auto &codec = quantizer_data();
     const SnapshotHeader header{kSnapshotMagic,
                                 1,
                                 dimension_,

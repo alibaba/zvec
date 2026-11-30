@@ -13,6 +13,7 @@
 // limitations under the License.
 #include <zvec/core/framework/index_factory.h>
 #include "quantized_graph_searcher.h"
+#include "quantized_graph_support.h"
 
 namespace zvec::core {
 class QuantizedGraphStreamer final : public IndexStreamer {

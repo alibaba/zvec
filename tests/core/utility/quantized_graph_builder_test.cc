@@ -68,8 +68,8 @@ void check_graph(const QuantizedGraphData &data, size_t degree) {
   }
 }
 
-void check_queries(const QuantizedGraphBuilder::Result &built) {
-  const auto &data = *built.data;
+void check_queries(const QuantizedGraphEntity &built) {
+  const auto &data = *built.data();
   auto distance = [&data](const void *a, const void *b, size_t dimension,
                           float *out) {
     const auto *x = static_cast<const float *>(a);
@@ -99,7 +99,7 @@ void check_queries(const QuantizedGraphBuilder::Result &built) {
     for (unsigned beam : {0u, 1u}) {
       search.route_beam = beam;
       ASSERT_EQ(0, context.reset(query, k, data.size(), search));
-      ASSERT_EQ(0, built.index->search(data, context));
+      ASSERT_EQ(0, built.index()->search(data, context));
       ASSERT_GE(context.results().size(), k);
       std::set<uint32_t> ids;
       for (size_t i = 0; i < k; ++i) {
@@ -179,22 +179,23 @@ TEST(QuantizedGraphFramework, BuildDumpAndQueryThroughBothReaders) {
     ASSERT_EQ(0, dumper->create(path));
     ASSERT_EQ(0, b->dump(dumper));
     ASSERT_EQ(0, dumper->close());
-    QuantizedGraphBuilder::Result restored;
-    std::vector<uint64_t> keys;
-    EXPECT_EQ(IndexError_InvalidFormat, restored.open(path));
-    ASSERT_EQ(0, restored.open(path, {}, &keys));
+    QuantizedGraphSearcherEntity restored;
+    ASSERT_EQ(0, restored.open(path));
+    const auto &keys = restored.keys();
     ASSERT_EQ(n, keys.size());
     for (size_t i = 0; i < n; ++i) EXPECT_EQ(base + i, keys[i]);
     auto permuted = keys;
     std::swap(permuted.front(), permuted.back());
     ASSERT_EQ(0, restored.save(path, permuted));
-    QuantizedGraphBuilder::Result reread;
-    std::vector<uint64_t> mapped;
-    ASSERT_EQ(0, reread.open(path, {}, &mapped));
-    EXPECT_EQ(permuted, mapped);
+    QuantizedGraphSearcherEntity reread;
+    ASSERT_EQ(0, reread.open(path));
+    const auto *loaded = reread.index();
+    EXPECT_NE(0, reread.open(std::string(path) + "/missing"));
+    EXPECT_EQ(loaded, reread.index());
+    EXPECT_EQ(permuted, reread.keys());
     permuted.front() = permuted.back();
     EXPECT_EQ(IndexError_InvalidArgument, restored.save(path, permuted));
-    ASSERT_EQ(0, restored.save(path, keys));
+    ASSERT_EQ(0, restored.save(path));
     IndexFlow flow;
     ASSERT_EQ(0, flow.load(path));
     ASSERT_EQ("QuantizedGraphSearcher", flow.searcher()->name());
@@ -238,6 +239,7 @@ TEST(QuantizedGraphFramework, BuildDumpAndQueryThroughBothReaders) {
     EXPECT_NE(0, stream->search_impl(x.data(), qm, sc));
   }
 }
+
 class RawQuantizedGraph : public testing::TestWithParam<unsigned> {};
 
 TEST_P(RawQuantizedGraph, BuildsAndSearchesWithoutAnotherIndex) {
@@ -251,12 +253,11 @@ TEST_P(RawQuantizedGraph, BuildsAndSearchesWithoutAnotherIndex) {
     config.encoding.rotation_views = 2;
   }
   if (variant & 4) config.router_anchors = 0;
-  QuantizedGraphBuilder::Result result;
-  ASSERT_EQ(0, QuantizedGraphBuilder::build(vectors(96, 32), 32, variant & 1,
-                                            config, result));
-  ASSERT_TRUE(result.index);
-  ASSERT_TRUE(result.data);
-  check_graph(*result.data, config.encoding.max_neighbors);
+  QuantizedGraphBuilderEntity result;
+  ASSERT_EQ(0, result.build(vectors(96, 32), 32, variant & 1, config));
+  ASSERT_TRUE(result.index());
+  ASSERT_TRUE(result.data());
+  check_graph(*result.data(), config.encoding.max_neighbors);
   check_queries(result);
 }
 
@@ -266,10 +267,10 @@ INSTANTIATE_TEST_SUITE_P(MetricsCodecsAndRouting, RawQuantizedGraph,
 TEST(QuantizedGraphBuilder, DuplicateVectorsAndSmallCorpora) {
   if (!QuantizedGraphSupported()) GTEST_SKIP();
   for (size_t count : {1u, 2u, 7u, 65u}) {
-    QuantizedGraphBuilder::Result result;
-    ASSERT_EQ(0, QuantizedGraphBuilder::build(std::vector<float>(count * 32, 1),
-                                              32, true, options(), result));
-    check_graph(*result.data, 32);
+    QuantizedGraphBuilderEntity result;
+    ASSERT_EQ(0, result.build(std::vector<float>(count * 32, 1), 32, true,
+                              options()));
+    check_graph(*result.data(), 32);
     check_queries(result);
   }
 }
@@ -278,47 +279,43 @@ TEST(QuantizedGraphBuilder, DeterministicSingleThreadConstruction) {
   if (!QuantizedGraphSupported()) GTEST_SKIP();
   auto config = options();
   config.threads = 1;
-  QuantizedGraphBuilder::Result first, second;
-  ASSERT_EQ(0, QuantizedGraphBuilder::build(vectors(128, 32), 32, false, config,
-                                            first));
-  ASSERT_EQ(0, QuantizedGraphBuilder::build(vectors(128, 32), 32, false, config,
-                                            second));
-  EXPECT_EQ(first.data->edges, second.data->edges);
-  EXPECT_EQ(first.data->offsets, second.data->offsets);
-  EXPECT_EQ(first.router, second.router);
-  EXPECT_EQ(first.codec, second.codec);
+  QuantizedGraphBuilderEntity first, second;
+  ASSERT_EQ(0, first.build(vectors(128, 32), 32, false, config));
+  ASSERT_EQ(0, second.build(vectors(128, 32), 32, false, config));
+  EXPECT_EQ(first.data()->edges, second.data()->edges);
+  EXPECT_EQ(first.data()->offsets, second.data()->offsets);
+  EXPECT_EQ(first.index()->router_data(), second.index()->router_data());
+  EXPECT_EQ(first.index()->quantizer_data(), second.index()->quantizer_data());
 }
 
-TEST(QuantizedGraphBuilder, RejectsInvalidInputsWithoutReplacingResult) {
+TEST(QuantizedGraphBuilder, FailedBuildPreservesEntity) {
   if (!QuantizedGraphSupported()) GTEST_SKIP();
-  QuantizedGraphBuilder::Result result;
+  QuantizedGraphBuilderEntity result;
   auto config = options();
-  ASSERT_EQ(0, QuantizedGraphBuilder::build(vectors(16, 32), 32, false, config,
-                                            result));
-  const auto original = result.index;
+  ASSERT_EQ(0, result.build(vectors(16, 32), 32, false, config));
+  const auto original = result.index();
   EXPECT_EQ(IndexError_InvalidArgument,
-            QuantizedGraphBuilder::build({}, 32, false, config, result));
-  EXPECT_EQ(
-      IndexError_InvalidArgument,
-      QuantizedGraphBuilder::build(vectors(3, 32), 0, false, config, result));
-  EXPECT_EQ(
-      IndexError_InvalidArgument,
-      QuantizedGraphBuilder::build(vectors(3, 32), 31, false, config, result));
+            result.build(vectors(2, 32), 32, false, config, {42, 42}));
   EXPECT_EQ(IndexError_InvalidArgument,
-            QuantizedGraphBuilder::build(std::vector<float>(64, 0), 32, true,
-                                         config, result));
+            result.build(vectors(2, 32), 32, false, config, {42}));
+  EXPECT_EQ(IndexError_InvalidArgument, result.build({}, 32, false, config));
+  EXPECT_EQ(IndexError_InvalidArgument,
+            result.build(vectors(3, 32), 0, false, config));
+  EXPECT_EQ(IndexError_InvalidArgument,
+            result.build(vectors(3, 32), 31, false, config));
+  EXPECT_EQ(IndexError_InvalidArgument,
+            result.build(std::vector<float>(64, 0), 32, true, config));
   auto invalid = vectors(3, 32);
   invalid[5] = std::numeric_limits<float>::quiet_NaN();
   EXPECT_EQ(IndexError_InvalidArgument,
-            QuantizedGraphBuilder::build(invalid, 32, false, config, result));
+            result.build(invalid, 32, false, config));
   invalid[5] = std::numeric_limits<float>::max();
   EXPECT_EQ(IndexError_InvalidArgument,
-            QuantizedGraphBuilder::build(invalid, 32, false, config, result));
+            result.build(invalid, 32, false, config));
   config.threads = 0;
-  EXPECT_EQ(
-      IndexError_InvalidArgument,
-      QuantizedGraphBuilder::build(vectors(3, 32), 32, false, config, result));
-  EXPECT_EQ(result.index, original);
+  EXPECT_EQ(IndexError_InvalidArgument,
+            result.build(vectors(3, 32), 32, false, config));
+  EXPECT_EQ(result.index(), original);
 }
 
 }  // namespace
@@ -326,10 +323,10 @@ TEST(QuantizedGraphBuilder, RejectsInvalidInputsWithoutReplacingResult) {
 #else
 namespace zvec::core {
 TEST(QuantizedGraphBuilder, ReportsUnsupportedBackend) {
-  QuantizedGraphBuilder::Result result;
+  QuantizedGraphBuilderEntity result;
   QuantizedGraphBuilder::Options config;
   EXPECT_EQ(IndexError_Unsupported,
-            QuantizedGraphBuilder::build({}, 32, false, config, result));
+            result.build({}, 32, false, config));
 }
 }  // namespace zvec::core
 #endif

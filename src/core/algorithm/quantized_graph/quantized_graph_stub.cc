@@ -19,8 +19,8 @@ bool QuantizedGraphSupported() {
   return false;
 }
 
-int QuantizedGraphBuilder::build(std::vector<float>, size_t, bool,
-                                 const Options &, Result &) {
+int QuantizedGraphBuilderEntity::build(std::vector<float>, size_t, bool,
+                                       const Options &, std::vector<uint64_t>) {
   return IndexError_Unsupported;
 }
 
@@ -44,18 +44,26 @@ int QuantizedGraphBuilder::dump(IndexStorage &) {
   return IndexError_Unsupported;
 }
 
-int QuantizedGraphBuilder::Result::save(const std::string &,
-                                        const std::vector<uint64_t> &) const {
+int QuantizedGraphBuilderEntity::dump(const IndexMeta &,
+                                      const IndexDumper::Pointer &) const {
   return IndexError_Unsupported;
 }
 
-int QuantizedGraphBuilder::Result::open(const std::string &, const ailego::Params &,
-                                        std::vector<uint64_t> *) {
+int QuantizedGraphBuilderEntity::dump(IndexStorage &) const {
   return IndexError_Unsupported;
 }
 
-int QuantizedGraphBuilder::Result::load(IndexStorage &, const ailego::Params &,
-                                        std::vector<uint64_t> *) {
+int QuantizedGraphEntity::save(const std::string &,
+                               const std::vector<uint64_t> &) const {
+  return IndexError_Unsupported;
+}
+
+int QuantizedGraphSearcherEntity::open(const std::string &,
+                                       const ailego::Params &) {
+  return IndexError_Unsupported;
+}
+
+int QuantizedGraphSearcherEntity::load(IndexStorage &, const ailego::Params &) {
   return IndexError_Unsupported;
 }
 

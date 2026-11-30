@@ -14,7 +14,12 @@
 
 if(ZVEC_QUANTIZED_GRAPH_SUPPORTED)
   set(qg_native_libs zvec_turbo rabitqlib)
-  set(qg_sources quantized_graph_builder.cc quantized_graph_searcher.cc quantized_graph_streamer.cc)
+  set(qg_sources
+      quantized_graph_builder.cc
+      quantized_graph_builder_entity.cc
+      quantized_graph_entity.cc
+      quantized_graph_searcher.cc
+      quantized_graph_streamer.cc)
 else()
   set(qg_sources quantized_graph_stub.cc)
 endif()

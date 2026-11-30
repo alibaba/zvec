@@ -14,7 +14,7 @@
 #pragma once
 
 #include <zvec/core/framework/index_searcher.h>
-#include "quantized_graph_builder.h"
+#include "quantized_graph_entity.h"
 
 namespace zvec::core {
 class QuantizedGraphSearcher final : public IndexSearcher {
@@ -57,9 +57,7 @@ class QuantizedGraphSearcher final : public IndexSearcher {
   Stats stats_;
   IndexMeta meta_;
   ailego::Params params_;
-  std::vector<uint64_t> keys_;
-  std::shared_ptr<const QuantizedGraphData> data_;
-  std::shared_ptr<QuantizedGraphIndex> graph_;
+  QuantizedGraphSearcherEntity entity_;
   IndexMetric::MatrixDistance distance_;
 };
 }  // namespace zvec::core

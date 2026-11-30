@@ -73,6 +73,10 @@ class QuantizedGraph {
     return max_neighbors_;
   }
 
+  const std::string &router_data() const {
+    return router_data_;
+  }
+
   const Codec &codec() const {
     return codec_;
   }

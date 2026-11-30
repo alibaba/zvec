@@ -15,25 +15,11 @@
 #include "quantized_graph_index.h"
 #include <cmath>
 #include <zvec/core/framework/index_factory.h>
-#include <zvec/core/framework/index_helper.h>
 #include "quantized_graph_query.h"
 #include "quantized_graph_search_context.h"
 
 namespace zvec::core {
 namespace {
-template <class Buffer>
-bool read_part(IndexStorage &s, const char *name, size_t max_count,
-               Buffer &out) {
-  auto seg = s.get(name);
-  constexpr auto width = sizeof(typename Buffer::value_type);
-  if (!seg || seg->data_size() % width || seg->data_size() / width > max_count)
-    return false;
-  out.resize(seg->data_size() / width);
-  if (out.empty()) return seg->data_crc() == 0;
-  core::quantized_graph_detail::SnapshotReader reader{seg};
-  return reader(out.data(), seg->data_size()) && reader.crc == seg->data_crc();
-}
-
 class GraphContext final : public QuantizedGraphSearchContext {
  public:
   GraphContext(size_t dim, bool angular, IndexMetric::MatrixDistance dist)
@@ -105,95 +91,8 @@ class GraphContext final : public QuantizedGraphSearchContext {
 }  // namespace
 
 int QuantizedGraphSearcher::cleanup() {
-  graph_.reset();
-  data_.reset();
-  keys_.clear();
+  entity_ = {};
   stats_.clear();
-  return 0;
-}
-
-int QuantizedGraphBuilder::Result::load(
-    IndexStorage &s, const ailego::Params &pages,
-    std::vector<uint64_t> *external_keys) {
-  auto segment = s.get(QuantizedGraphIndex::kSnapshotSegment);
-  quantized_graph_detail::SnapshotHeader header{};
-  if (!segment ||
-      !quantized_graph_detail::SnapshotReader{segment}(header.data(),
-                                                       sizeof(header)) ||
-      header[0] != quantized_graph_detail::kSnapshotMagic || header[2] == 0 ||
-      header[2] > 4096 || header[4] > 1)
-    return IndexError_InvalidFormat;
-  const size_t dim = header[2];
-  const bool cosine = header[4];
-  std::vector<uint64_t> keys;
-  if (s.get(QuantizedGraphIndex::kKeysSegment)) {
-    std::vector<uint32_t> compact;
-    if (!read_part(s, QuantizedGraphIndex::kKeysSegment, UINT32_MAX - 1, compact))
-      return IndexError_InvalidFormat;
-    keys.assign(compact.begin(), compact.end());
-  } else if (!read_part(s, QuantizedGraphIndex::kKeys64Segment, UINT32_MAX - 1, keys))
-    return IndexError_InvalidFormat;
-  const auto n = keys.size();
-  if (!external_keys) {
-    for (size_t i = 0; i < n; ++i)
-      if (keys[i] != i) return IndexError_InvalidFormat;
-  } else if (!unique_keys(keys)) {
-    return IndexError_InvalidFormat;
-  }
-  auto data = std::make_shared<QuantizedGraphData>();
-  data->dimension = dim;
-  data->cosine = cosine;
-  std::string router_bytes;
-  if (!n || n > SIZE_MAX / (dim * sizeof(float)) ||
-      !read_part(s, QuantizedGraphIndex::kVectorsSegment, n * dim, data->vectors) ||
-      data->vectors.size() != n * dim ||
-      !read_part(s, QuantizedGraphIndex::kOffsetsSegment, n + 1, data->offsets) ||
-      data->offsets.size() != n + 1 ||
-      !read_part(s, QuantizedGraphIndex::kEdgesSegment, n * 256, data->edges) ||
-      data->offsets.front() != 0 ||
-      data->offsets.back() != data->edges.size() ||
-      !read_part(s, QuantizedGraphIndex::kRouterSegment, size_t{1} << 30, router_bytes))
-    return IndexError_InvalidFormat;
-  for (size_t i = 0; i < n; ++i)
-    if (data->offsets[i + 1] - data->offsets[i] > 256)
-      return IndexError_InvalidFormat;
-  for (auto edge : data->edges)
-    if (edge >= n) return IndexError_InvalidFormat;
-  std::shared_ptr<QuantizedGraphIndex> graph;
-  int rc = QuantizedGraphIndex::load(*data, n, dim, cosine, dim * sizeof(float),
-                                     router_bytes, false, segment, graph, pages);
-  if (rc) return rc;
-  this->data = std::move(data);
-  index = std::move(graph);
-  router = std::move(router_bytes);
-  codec.clear();
-  build_params = {};
-  if (external_keys) *external_keys = std::move(keys);
-  return 0;
-}
-
-int QuantizedGraphBuilder::Result::open(
-    const std::string &path, const ailego::Params &pages,
-    std::vector<uint64_t> *keys) {
-  auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
-  if (!storage) return IndexError_NoExist;
-  int rc = storage->init({});
-  if (rc || (rc = storage->open(path, false))) return rc;
-  IndexMeta meta;
-  if ((rc = IndexHelper::DeserializeFromStorage(storage.get(), &meta))) return rc;
-  if (!QuantizedGraphSupportsMeta(meta) ||
-      meta.searcher_name() != "QuantizedGraphSearcher")
-    return IndexError_InvalidFormat;
-  Result next;
-  std::vector<uint64_t> mapping;
-  if ((rc = next.load(*storage, pages, keys ? &mapping : nullptr))) return rc;
-  if (meta.dimension() != next.data->dimension ||
-      (meta.metric_name() == "Cosine") != next.data->cosine)
-    return IndexError_InvalidFormat;
-  if ((rc = storage->close())) return rc;
-  next.build_params = meta.builder_params();
-  *this = std::move(next);
-  if (keys) *keys = std::move(mapping);
   return 0;
 }
 
@@ -201,12 +100,11 @@ int QuantizedGraphSearcher::load(IndexStorage::Pointer storage,
                                  IndexMetric::Pointer metric) {
   if (!QuantizedGraphSupported()) return IndexError_Unsupported;
   if (!storage) return IndexError_InvalidArgument;
-  QuantizedGraphBuilder::Result built;
-  std::vector<uint64_t> keys;
-  int rc = built.load(*storage, {}, &keys);
+  QuantizedGraphSearcherEntity next;
+  int rc = next.load(*storage);
   if (rc) return rc;
-  const size_t dim = built.data->dimension;
-  const bool cosine = built.data->cosine;
+  const size_t dim = next.data()->dimension;
+  const bool cosine = next.data()->cosine;
   IndexMeta meta(IndexMeta::DT_FP32, dim);
   if (cosine) meta.set_metric("Cosine", 0, ailego::Params{});
   if (metric && metric->name() != meta.metric_name())
@@ -220,17 +118,15 @@ int QuantizedGraphSearcher::load(IndexStorage::Pointer storage,
     if (cosine) *v += 1.f;
   };
   meta_ = std::move(meta);
-  keys_ = std::move(keys);
-  graph_ = std::move(built.index);
-  data_ = std::move(built.data);
-  stats_.set_loaded_count(keys_.size());
+  entity_ = std::move(next);
+  stats_.set_loaded_count(entity_.keys().size());
   return 0;
 }
 
 IndexContext::Pointer QuantizedGraphSearcher::create_context() const {
-  if (!graph_) return nullptr;
-  auto c = std::make_unique<GraphContext>(data_->dimension, data_->cosine,
-                                          distance_);
+  if (!entity_.index()) return nullptr;
+  auto c = std::make_unique<GraphContext>(
+      entity_.data()->dimension, entity_.data()->cosine, distance_);
   if (c->update(params_)) return nullptr;
   return c;
 }
@@ -239,8 +135,8 @@ int QuantizedGraphSearcher::search_impl(const void *v, const IndexQueryMeta &m,
                                         uint32_t count,
                                         Context::Pointer &ctx) const {
   auto *c = dynamic_cast<GraphContext *>(ctx.get());
-  if (!graph_ || !c || (!v && count) || c->dimension != data_->dimension ||
-      c->cosine != data_->cosine || m.dimension() != data_->dimension ||
+  if (!entity_.index() || !c || (!v && count) || c->dimension != entity_.data()->dimension ||
+      c->cosine != entity_.data()->cosine || m.dimension() != entity_.data()->dimension ||
       m.data_type() != IndexMeta::DT_FP32 ||
       m.element_size() != meta_.element_size())
     return IndexError_InvalidArgument;
@@ -266,15 +162,15 @@ int QuantizedGraphSearcher::search_impl(const void *v, const IndexQueryMeta &m,
     }
     QuantizedGraphQuery::Filter filter;
     if (c->filter().is_valid())
-      filter = [this, c](uint32_t id) { return c->filter()(keys_[id]); };
-    int rc = c->query.reset(q, std::min<size_t>(c->topk(), keys_.size()),
+      filter = [this, c](uint32_t id) { return c->filter()(entity_.keys()[id]); };
+    int rc = c->query.reset(q, std::min<size_t>(c->topk(), entity_.keys().size()),
                             c->capacity, c->options, 0, std::move(filter));
-    if (!rc) rc = graph_->search(*data_, c->query);
+    if (!rc) rc = entity_.index()->search(*entity_.data(), c->query);
     if (rc) return rc;
     for (auto &hit : c->query.results()) {
       if (docs.size() == c->topk()) break;
       if (!c->threshold_set() || hit.second <= c->threshold())
-        docs.emplace_back(keys_[hit.first], hit.second);
+        docs.emplace_back(entity_.keys()[hit.first], hit.second);
     }
   }
   return 0;
