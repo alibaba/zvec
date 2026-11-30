@@ -73,7 +73,8 @@ class Segment {
                                    const IDMap::Ptr &id_map,
                                    const DeleteStore::Ptr &delete_store,
                                    const VersionManager::Ptr &version_manager,
-                                   const SegmentOptions &options);
+                                   const SegmentOptions &options,
+                                   bool first_fts = false);
 
   static Result<Ptr> Open(
       const std::string &path, const CollectionSchema &schema,

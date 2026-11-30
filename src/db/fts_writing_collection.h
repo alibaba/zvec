@@ -6,9 +6,8 @@
 #include <zvec/db/collection.h>
 
 namespace zvec::internal {
-// Explicit development entry for gated run-format collections. Opening an
-// existing collection always uses its committed format.
-Result<Collection::Ptr> CreateFtsWritingCollection(
+// Reference backend for comparisons and legacy migration fixtures.
+Result<Collection::Ptr> CreateLegacyFtsCollection(
     const std::string &path, const CollectionSchema &schema,
     const CollectionOptions &options);
 Status MigrateFtsWritingCollection(Collection &collection);

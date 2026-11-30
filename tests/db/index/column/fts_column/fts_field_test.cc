@@ -210,13 +210,23 @@ TEST_F(FtsFieldTest, WritingRunsJoinDocIdsPositionsAndStatistics) {
     auto a = (*first)->reader(0);
     auto b = (*second)->reader(0);
     ASSERT_TRUE(a && b);
-    auto aggregate = OpenWritingFtsReader({*a, *b}, {rows, rows});
+    const auto range = (*first)->prefix_range(0);
+    EXPECT_EQ(range.first, 'h');
+    EXPECT_EQ(range.second, 'r');
+    auto aggregate = OpenWritingFtsReader({*a, *b}, {rows, rows}, {},
+                                          {range, (*second)->prefix_range(0)});
     ASSERT_TRUE(aggregate);
     EXPECT_TRUE((*aggregate)->supports_batches());
     auto hot = (*aggregate)->lookup("hot");
     ASSERT_TRUE(hot && *hot);
     EXPECT_EQ((*hot)->df(), 258u);
-    EXPECT_TRUE(std::isinf((*hot)->max_score(1)));
+    const auto scorer = (*aggregate)->scorer();
+    for (float boost : {0.5f, 1.0f, 2.0f}) {
+      const auto upper = (*hot)->max_score(boost);
+      EXPECT_TRUE(std::isfinite(upper));
+      EXPECT_GE(upper,
+                scorer->score_with_idf(scorer->idf((*hot)->df()), 3, 3, boost));
+    }
     auto absent = (*aggregate)->lookup("absent");
     ASSERT_TRUE(absent && !*absent);
 
@@ -237,7 +247,8 @@ TEST_F(FtsFieldTest, WritingRunsJoinDocIdsPositionsAndStatistics) {
     EXPECT_EQ(*(*cursor)->next(), UINT32_MAX);
     auto bound = (*cursor)->bound(rows, 1);
     ASSERT_TRUE(bound);
-    EXPECT_TRUE(std::isinf(bound->score));
+    EXPECT_EQ((*hot)->max_score(1), bound->score);
+    EXPECT_EQ(2 * rows - 1, bound->last_doc);
     auto positions = (*hot)->positions(rows);
     ASSERT_TRUE(positions);
     EXPECT_EQ((*positions)->next().value(), std::optional<uint32_t>(0));

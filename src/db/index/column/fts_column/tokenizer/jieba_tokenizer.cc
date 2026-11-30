@@ -243,7 +243,8 @@ Status JiebaTokenizer::configure(const ailego::JsonObject &config, bool load) {
 }
 
 Status JiebaTokenizer::load_resources(const std::string &dict_dir,
-                                      const std::string &user_dict_path, bool load) {
+                                      const std::string &user_dict_path,
+                                      bool load) {
   bool needs_dict = cut_mode_ != CutMode::kHmm;
   bool needs_model = cut_mode_ != CutMode::kFull;
   std::string dict_path = needs_dict ? dict_dir + "/jieba.dict.utf8" : "";

@@ -309,7 +309,8 @@ class SegmentImpl : public Segment,
  public:
   Status Open(const SegmentOptions &options,
               const std::function<void(uint64_t)> &on_replayed = {});
-  Status create(const SegmentOptions &options, uint64_t min_doc_id);
+  Status create(const SegmentOptions &options, uint64_t min_doc_id,
+                bool first_fts);
 
  private:
   Status close();
@@ -392,7 +393,7 @@ class SegmentImpl : public Segment,
   Status reopen_invert_indexer(bool read_only = false);
 
   // FTS helpers
-  Status open_fts_indexers(bool create);
+  Status open_fts_indexers(bool create, bool first_fts = false);
   Status close_fts_indexers();
   Status flush_fts_indexers();
   Status dump_fts_indexers();
@@ -670,7 +671,8 @@ Status SegmentImpl::Open(const SegmentOptions &options,
   return Status::OK();
 }
 
-Status SegmentImpl::create(const SegmentOptions &options, uint64_t min_doc_id) {
+Status SegmentImpl::create(const SegmentOptions &options, uint64_t min_doc_id,
+                           bool first_fts) {
   options_ = options;
   filter_ =
       std::make_shared<SegmentIndexFilter>(delete_store_, shared_from_this());
@@ -694,7 +696,7 @@ Status SegmentImpl::create(const SegmentOptions &options, uint64_t min_doc_id) {
   auto s = load_scalar_index_blocks(true);
   CHECK_RETURN_STATUS(s);
 
-  s = open_fts_indexers(true);
+  s = open_fts_indexers(true, first_fts);
   CHECK_RETURN_STATUS(s);
 
   doc_id_allocator_.store(min_doc_id);
@@ -5670,7 +5672,8 @@ Result<Segment::Ptr> Segment::CreateAndOpen(
     const std::string &path, const CollectionSchema &schema,
     SegmentID segment_id, uint64_t min_doc_id, const IDMap::Ptr &id_map,
     const DeleteStore::Ptr &delete_store,
-    const VersionManager::Ptr &version_manager, const SegmentOptions &options) {
+    const VersionManager::Ptr &version_manager, const SegmentOptions &options,
+    bool first_fts) {
   auto segment_path = FileHelper::MakeSegmentPath(path, segment_id);
   // Reserve exclusively before creating owners or files. A failed create may
   // clean up only this private directory, never a preexisting segment.
@@ -5685,7 +5688,7 @@ Result<Segment::Ptr> Segment::CreateAndOpen(
   auto segment = std::shared_ptr<SegmentImpl>(
       new SegmentImpl(path, schema, SegmentMeta(segment_id), id_map,
                       delete_store, version_manager));
-  auto s = segment->create(options, min_doc_id);
+  auto s = segment->create(options, min_doc_id, first_fts);
   if (!s.ok()) {
     (void)segment->destroy();
     return tl::make_unexpected(s);
@@ -5720,14 +5723,14 @@ Result<Segment::Ptr> Segment::Open(
 // FTS integration (delegated to FtsIndexer)
 ////////////////////////////////////////////////////////////////////////////////////
 
-Status SegmentImpl::open_fts_indexers(bool create) {
+Status SegmentImpl::open_fts_indexers(bool create, bool first_fts) {
   if (!collection_schema_->has_fts_field()) {
     return Status::OK();
   }
 
   if (create) {
     auto block_id = allocate_block_id();
-    if (version_manager_ && version_manager_->use_fts_runs()) {
+    if (version_manager_ && (first_fts || version_manager_->use_fts_runs())) {
       auto created = fts::FtsWritingIndex::Open(
           seg_path_, id(), block_id, options_.enable_mmap_, *collection_schema_,
           version_manager_->fts_retirement(),

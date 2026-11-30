@@ -379,7 +379,8 @@ TEST_F(FtsGenerationTest, RunSealChecksTemporaryBudgetAndSourceOrder) {
   ASSERT_FALSE(wrong_writer);
   EXPECT_EQ(wrong_writer.error().code(), StatusCode::INVALID_ARGUMENT);
   auto seal = [&](uint64_t budget) {
-    auto source = [&](size_t run, const FieldSchema::Ptr &field) {
+    auto source = [&](size_t run, const FieldSchema::Ptr &field,
+                      const std::shared_ptr<fts::FtsSpoolWorkspace> &) {
       return runs[std::find(fields_.begin(), fields_.end(), field) -
                   fields_.begin()][run];
     };
@@ -392,8 +393,8 @@ TEST_F(FtsGenerationTest, RunSealChecksTemporaryBudgetAndSourceOrder) {
   EXPECT_EQ(insufficient.error().code(), StatusCode::RESOURCE_EXHAUSTED);
   auto sealed = seal(16u << 20);
   ASSERT_TRUE(sealed);
-  EXPECT_GT((*sealed)->spool_stats().read_bytes, 0u);
-  EXPECT_GT((*sealed)->spool_stats().written_bytes, 0u);
+  EXPECT_EQ((*sealed)->spool_stats().read_bytes, 0u);
+  EXPECT_EQ((*sealed)->spool_stats().written_bytes, 0u);
   EXPECT_LE((*sealed)->spool_stats().peak_reserved_bytes, 16u << 20);
   std::swap(runs[0][0], runs[0][1]);
   auto out_of_order = seal(16u << 20);

@@ -21,8 +21,8 @@
 #include "db/index/column/fts_column/fts_ast_rewriter.h"
 #include "db/index/column/fts_column/fts_field.h"
 #include "db/index/column/fts_column/fts_indexer.h"
-#include "db/index/column/fts_column/iterator/fts_batch_disjunction_iterator.h"
 #include "db/index/column/fts_column/fts_writing_reader.h"
+#include "db/index/column/fts_column/iterator/fts_batch_disjunction_iterator.h"
 #include "db/index/column/fts_column/parser/fts_query_parser.h"
 
 namespace zvec::fts {

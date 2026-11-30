@@ -100,7 +100,6 @@ class FtsWritingIndex {
   format::Identity writer_id_{};
   format::Digest schema_id_{};
   std::shared_ptr<FtsActiveBuffer> active_, frozen_;
-  std::weak_ptr<FtsActiveBuffer> retired_buffer_;
   std::vector<Run> runs_, committed_;
   size_t merge_first_{0}, merge_size_{0}, flush_count_{0}, merge_count_{0};
   IoStats io_stats_;

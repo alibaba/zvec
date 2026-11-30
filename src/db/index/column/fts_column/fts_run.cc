@@ -152,11 +152,63 @@ Result<FtsRun::Ptr> FtsRun::Write(
     const OpenField &open_field, const FtsRetirementQueue::Pointer &retirement,
     const std::shared_ptr<FtsReadBudget> &read_budget,
     const format::Identity &writer_id, uint64_t temporary_bytes) {
+  if (!open_field) {
+    return tl::make_unexpected(Status::InvalidArgument("Missing run source"));
+  }
+  std::vector<uint32_t> segment_rows;
+  return WriteFields(
+      segment_path, mmap, segment_id, block_id, parent_begin, field_count,
+      [&](uint32_t f, FtsContainerWriter *writer,
+          uint32_t *row_count) -> Result<format::FieldMetadata> {
+        auto sources = open_field(f);
+        if (!sources) {
+          return tl::make_unexpected(sources.error());
+        }
+        auto rows = ValidateField(segment_id, block_id, parent_begin, f,
+                                  *sources, writer_id, &segment_rows);
+        if (!rows) {
+          return tl::make_unexpected(rows.error());
+        }
+        *row_count = *rows;
+        auto field = sources->front()->metadata();
+        // Import and active sources enter this writing field's incarnation.
+        // Coalescing already-bound run sources preserves that identity.
+        if (!dynamic_cast<const RunSource *>(sources->front().get()) &&
+            writer_id != format::Identity{}) {
+          BindField(&field, writer_id, f);
+        }
+        // Ordinals bind to the new base UUID and dictionary generation.
+        field.dictionary_generation = 1;
+        auto frozen = sources->size() == 1
+                          ? dynamic_cast<const FtsFrozenFieldSource *>(
+                                sources->front().get())
+                          : nullptr;
+        return frozen
+                   ? frozen->write_field(std::move(field), writer, f)
+                   : MergeFtsField(*sources, {}, FtsMergePolicy::kCoalesceRuns,
+                                   std::move(field), writer, f);
+      },
+      retirement, read_budget, temporary_bytes);
+}
+
+void FtsRun::BindField(format::FieldMetadata *field,
+                       const format::Identity &writer, uint32_t ordinal) {
+  field->id = FieldIdentity(writer, "field", ordinal);
+  field->incarnation = FieldIdentity(writer, "incarnation", ordinal);
+}
+
+Result<FtsRun::Ptr> FtsRun::WriteFields(
+    const std::string &segment_path, bool mmap, uint64_t segment_id,
+    uint32_t block_id, uint32_t parent_begin, size_t field_count,
+    const WriteField &write_field,
+    const FtsRetirementQueue::Pointer &retirement,
+    const std::shared_ptr<FtsReadBudget> &read_budget,
+    uint64_t temporary_bytes) {
   if (!retirement || !read_budget || segment_path.empty()) {
     return tl::make_unexpected(
         Status::InvalidArgument("Missing run workspace"));
   }
-  if (field_count == 0 || field_count > format::kMaxFields || !open_field) {
+  if (field_count == 0 || field_count > format::kMaxFields || !write_field) {
     return tl::make_unexpected(
         Status::InvalidArgument("Invalid run field count"));
   }
@@ -205,40 +257,19 @@ Result<FtsRun::Ptr> FtsRun::Write(
     metadata.source_segment_id = segment_id;
     metadata.block_id = block_id;
     metadata.parent_row_begin = parent_begin;
-    std::vector<uint32_t> segment_rows;
     for (uint32_t f = 0; f < field_count; ++f) {
-      auto sources = open_field(f);
-      if (!sources) {
-        return tl::make_unexpected(sources.error());
-      }
-      auto rows = ValidateField(segment_id, block_id, parent_begin, f, *sources,
-                                writer_id, &segment_rows);
-      if (!rows) {
-        return tl::make_unexpected(rows.error());
-      }
-      descriptor.rows = *rows;
-      metadata.row_count = *rows;
-      auto field = sources->front()->metadata();
-      // Import and active sources enter this writing field's incarnation.
-      // Coalescing already-bound run sources preserves that identity.
-      if (!dynamic_cast<const RunSource *>(sources->front().get()) &&
-          writer_id != format::Identity{}) {
-        field.id = FieldIdentity(writer_id, "field", f);
-        field.incarnation = FieldIdentity(writer_id, "incarnation", f);
-      }
-      // Ordinals bind to the new base UUID and dictionary generation.
-      field.dictionary_generation = descriptor.generation;
-      auto frozen = sources->size() == 1
-                        ? dynamic_cast<const FtsFrozenFieldSource *>(
-                              sources->front().get())
-                        : nullptr;
-      auto written =
-          frozen ? frozen->write_field(std::move(field), writer->get(), f)
-                 : MergeFtsField(*sources, {}, FtsMergePolicy::kCoalesceRuns,
-                                 std::move(field), writer->get(), f);
+      uint32_t rows = 0;
+      auto written = write_field(f, writer->get(), &rows);
       if (!written) {
         return tl::make_unexpected(written.error());
       }
+      if (!rows || (f && rows != descriptor.rows) ||
+          !format::ValidRange(parent_begin, rows, UINT32_MAX)) {
+        return tl::make_unexpected(
+            Status::InvalidArgument("Invalid run field coverage"));
+      }
+      descriptor.rows = rows;
+      metadata.row_count = rows;
       metadata.fields.push_back(std::move(*written));
     }
     auto status = (*writer)->finish(metadata);
@@ -246,12 +277,16 @@ Result<FtsRun::Ptr> FtsRun::Write(
       return tl::make_unexpected(status);
     }
   }
-  auto file = FtsContainerReader::Open(pending, mmap, read_budget, owner);
+  auto published = DurableFile::PublishPrepared(pending, path);
+  if (!published.status.ok()) {
+    return tl::make_unexpected(published.status);
+  }
+  auto file = FtsContainerReader::Open(path, mmap, read_budget, owner);
   if (!file) {
     return tl::make_unexpected(file.error());
   }
-  descriptor.file_size = std::filesystem::file_size(
-      ailego::FileHelper::PathFromUtf8(pending), error);
+  descriptor.file_size =
+      std::filesystem::file_size(ailego::FileHelper::PathFromUtf8(path), error);
   if (error) {
     return tl::make_unexpected(
         Status{StatusCode::UNAVAILABLE, "Cannot stat prepared FTS run"});
@@ -261,10 +296,6 @@ Result<FtsRun::Ptr> FtsRun::Write(
       OpenFile(path, std::move(*file), segment_id, block_id, descriptor, owner);
   if (!run) {
     return run;
-  }
-  auto published = DurableFile::PublishPrepared(pending, path);
-  if (!published.status.ok()) {
-    return tl::make_unexpected(published.status);
   }
   (*run)->spool_stats_ = workspace->stats();
   return run;
@@ -320,6 +351,31 @@ Result<FtsRun::Ptr> FtsRun::OpenFile(const std::string &path,
     if (!opened) {
       return tl::make_unexpected(opened.error());
     }
+    std::pair<uint8_t, uint8_t> range{255, 0};
+    const auto count = metadata.fields[field].term_count;
+    if (count != 0) {
+      auto prefix = [&](uint64_t ordinal) -> Result<uint8_t> {
+        auto entry = (*opened)->term_at(ordinal);
+        if (!entry) {
+          return tl::make_unexpected(entry.error());
+        }
+        if (entry->term_size() == 0) {
+          return 0;
+        }
+        auto byte = entry->read_term(0, 1);
+        if (!byte) {
+          return tl::make_unexpected(byte.error());
+        }
+        return static_cast<uint8_t>(byte->front());
+      };
+      auto first = prefix(0);
+      auto last = count == 1 ? first : prefix(count - 1);
+      // The fences are optional. A tight read budget must not prevent open.
+      range = first && last && *first <= *last
+                  ? std::make_pair(*first, *last)
+                  : std::pair<uint8_t, uint8_t>{0, 255};
+    }
+    run->prefixes_.push_back(range);
     run->fields_.push_back(std::move(*opened));
   }
   run->path_ = path;

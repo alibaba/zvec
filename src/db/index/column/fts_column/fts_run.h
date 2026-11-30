@@ -50,6 +50,17 @@ class FtsRun {
                            const format::Identity &writer_id = {},
                            uint64_t temporary_bytes = UINT64_C(4) << 30);
 
+  using WriteField = std::function<Result<format::FieldMetadata>(
+      uint32_t ordinal, FtsContainerWriter *writer, uint32_t *rows)>;
+  static Result<Ptr> WriteFields(const std::string &directory, bool mmap,
+                                 uint64_t segment, uint32_t block,
+                                 uint32_t begin, size_t count,
+                                 const WriteField &write_field,
+                                 const FtsRetirementQueue::Pointer &retirement,
+                                 const std::shared_ptr<FtsReadBudget> &budget,
+                                 uint64_t temporary_bytes);
+  static void BindField(format::FieldMetadata *field,
+                        const format::Identity &writer, uint32_t ordinal);
   static Result<Ptr> Open(const std::string &segment_path, bool mmap,
                           uint64_t segment_id, uint32_t block_id,
                           const FtsRunDescriptor &descriptor,
@@ -57,6 +68,9 @@ class FtsRun {
                           const std::shared_ptr<FtsReadBudget> &read_budget);
 
   Result<FtsSegmentReader::Ptr> reader(uint32_t field) const;
+  std::pair<uint8_t, uint8_t> prefix_range(uint32_t field) const {
+    return prefixes_.at(field);
+  }
   Result<FtsFieldSource::Ptr> source(uint32_t field) const;
   static bool SourceMatches(const FtsFieldSource &source, uint64_t segment_id,
                             uint32_t block_id, uint64_t begin, uint32_t field);
@@ -97,6 +111,7 @@ class FtsRun {
   FtsFileOwner::Pointer owner_;
   FtsContainerReader::Pointer container_;
   std::vector<FtsFieldReader::Pointer> fields_;
+  std::vector<std::pair<uint8_t, uint8_t>> prefixes_;
 };
 
 }  // namespace zvec::fts

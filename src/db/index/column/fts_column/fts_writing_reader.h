@@ -24,6 +24,7 @@ constexpr size_t kMaxWritingRuns = 16;
 // row zero. A caller must hold the collection read barrier for mutable inputs.
 Result<FtsSegmentReader::Ptr> OpenWritingFtsReader(
     std::vector<FtsSegmentReader::Ptr> inputs, std::vector<uint32_t> rows,
-    std::shared_ptr<FtsReadBudget> budget = {});
+    std::shared_ptr<FtsReadBudget> budget = {},
+    const std::vector<std::pair<uint8_t, uint8_t>> &run_prefixes = {});
 
 }  // namespace zvec::fts

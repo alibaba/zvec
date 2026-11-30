@@ -82,6 +82,9 @@ struct FtsPostingBound {
   uint32_t last_doc;
 };
 
+float ConservativeFtsTermScore(const BM25Scorer &scorer, uint64_t df,
+                               float boost);
+
 format::Digest FtsScoringIdentity(BM25Params params);
 format::Digest FtsBoundStatisticsIdentity(BM25Params params, uint64_t documents,
                                           uint64_t tokens);
@@ -233,7 +236,6 @@ class FtsFieldReader : public std::enable_shared_from_this<FtsFieldReader> {
   friend class FtsPostingCursor;
   explicit FtsFieldReader(BM25Params params) : scorer_(params) {}
   bool usable_bounds(float boost) const;
-  float conservative_max_score(uint64_t df) const;
   FtsContainerReader::Pointer container_;
   FtsDictionaryReader::Pointer dictionary_;
   uint32_t field_{0};

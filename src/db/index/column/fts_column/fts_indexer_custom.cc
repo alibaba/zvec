@@ -118,16 +118,14 @@ std::string CustomPath(const FtsIndexer::CustomTarget &target) {
 
 }  // namespace
 
-Result<FtsIndexer::Ptr> FtsIndexer::prepare_custom(
-    const CustomTarget &target, const FieldSchemaPtrList &fields,
-    const fts::FtsRetirementQueue::Pointer &retirement,
-    const DurableFile::Hook &hook) const {
+Result<std::unique_ptr<fts::FtsMutableSnapshot>> FtsIndexer::capture_mutable(
+    const CustomTarget &target, const FieldSchemaPtrList &fields) const {
   auto status = ValidateFields(target, fields);
   if (!status.ok()) {
     return tl::make_unexpected(status);
   }
-  if (!retirement || !fts_ctx_ || custom_block_ ||
-      fields.size() != indexers_.size() || target.block.fts_base_) {
+  if (!fts_ctx_ || custom_block_ || fields.size() != indexers_.size() ||
+      target.block.fts_base_) {
     return tl::make_unexpected(Status::InvalidArgument(
         "Custom seal requires the complete mutable source"));
   }
@@ -140,8 +138,14 @@ Result<FtsIndexer::Ptr> FtsIndexer::prepare_custom(
           Status::InvalidArgument("Custom seal source schema changed"));
     }
   }
-  auto snapshot =
-      fts::FtsMutableSnapshot::Capture(fts_ctx_, target.block.doc_count());
+  return fts::FtsMutableSnapshot::Capture(fts_ctx_, target.block.doc_count());
+}
+
+Result<FtsIndexer::Ptr> FtsIndexer::prepare_custom(
+    const CustomTarget &target, const FieldSchemaPtrList &fields,
+    const fts::FtsRetirementQueue::Pointer &retirement,
+    const DurableFile::Hook &hook) const {
+  auto snapshot = capture_mutable(target, fields);
   if (!snapshot) {
     return tl::make_unexpected(snapshot.error());
   }
@@ -206,7 +210,8 @@ Result<FtsIndexer::Ptr> FtsIndexer::PrepareGeneration(
   }
   // Keep the writer's native handle inside this scope so failure cleanup and
   // publication only run after it closes (including on Windows).
-  auto workspace = std::make_shared<fts::FtsSpoolWorkspace>(reservation_path, temporary_bytes.value_or(UINT64_MAX), UINT32_MAX);
+  auto workspace = std::make_shared<fts::FtsSpoolWorkspace>(
+      reservation_path, temporary_bytes.value_or(UINT64_MAX), UINT32_MAX);
   {
     auto dumper = core::IndexFactory::CreateDumper("FileDumper");
     if (!dumper || dumper->create(pending_path) != 0) {
@@ -255,7 +260,8 @@ Result<FtsIndexer::Ptr> FtsIndexer::PrepareGeneration(
     // rename with uncertain directory sync is safe to discard here.
     return tl::make_unexpected(published.status);
   }
-  auto prepared = OpenCustomFile(candidate, fields, final_path, final_owner, true);
+  auto prepared =
+      OpenCustomFile(candidate, fields, final_path, final_owner, true);
   if (prepared) {
     (*prepared)->spool_stats_ = workspace->stats();
   }

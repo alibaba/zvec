@@ -112,12 +112,42 @@ TEST_F(FtsQueryTest,
   ASSERT_TRUE(recovered);
   const auto version = (*recovered)->get_current_version();
   EXPECT_TRUE(version.prefer_sealed_fts());
+  EXPECT_TRUE(version.use_fts_runs());
   ASSERT_EQ(1u, version.persisted_segment_metas().size());
   const auto &blocks =
       version.persisted_segment_metas().front()->persisted_blocks();
   EXPECT_TRUE(std::any_of(blocks.begin(), blocks.end(), [](const auto &block) {
     return block.fts_base_.has_value();
   }));
+}
+
+TEST_F(FtsQueryTest, FirstIndexAfterCreationSelectsRunWriter) {
+  auto schema = CreateFtsSchema();
+  ASSERT_TRUE(schema->drop_index("content").ok());
+  auto collection = Collection::CreateAndOpen(kTestPath, *schema, {});
+  ASSERT_TRUE(collection);
+  std::vector<Doc> batch{MakeDoc(0, "one", "before")};
+  ASSERT_TRUE((*collection)->insert(batch)->front().ok());
+  ASSERT_TRUE((*collection)
+                  ->create_index("content", std::make_shared<FtsIndexParams>())
+                  .ok());
+  batch = {MakeDoc(1, "two", "after")};
+  ASSERT_TRUE((*collection)->insert(batch)->front().ok());
+  ASSERT_TRUE((*collection)->close().ok());
+  auto recovered = VersionManager::Recovery(kTestPath);
+  ASSERT_TRUE(recovered);
+  EXPECT_TRUE((*recovered)->get_current_version().use_fts_runs());
+  collection = Collection::Open(kTestPath, {});
+  ASSERT_TRUE(collection);
+  SearchQuery request;
+  request.target_.field_name_ = "content";
+  FtsClause clause;
+  clause.query_string_ = "after";
+  request.target_.clause_ = clause;
+  request.topk_ = 10;
+  auto results = (*collection)->query(request);
+  ASSERT_TRUE(results && results->size() == 1);
+  EXPECT_EQ(results->front()->pk_ref(), "pk_1");
 }
 
 TEST_F(FtsQueryTest, BasicFtsQuery) {
@@ -174,43 +204,18 @@ TEST_F(FtsQueryTest, OversizedJiebaModelIsRejectedBeforeLoading) {
                   .add_field(std::make_shared<FieldSchema>(
                       "content", DataType::STRING, true, params))
                   .ok());
-  auto refused = internal::CreateFtsWritingCollection(kTestPath, schema, {});
+  auto refused = Collection::CreateAndOpen(kTestPath, schema, {});
   ASSERT_FALSE(refused);
   EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, refused.error().code());
 }
 
-#ifdef _WIN32
-TEST_F(FtsQueryTest, UnsupportedRunPublicationPreservesLegacyData) {
-  auto schema = CreateFtsSchema();
-  auto denied = internal::CreateFtsWritingCollection(kTestPath, *schema, {});
-  ASSERT_FALSE(denied);
-  EXPECT_EQ(denied.error().code(), StatusCode::NOT_SUPPORTED);
-  FileHelper::RemoveDirectory(kTestPath);
-  auto legacy = Collection::CreateAndOpen(kTestPath, *schema, {});
-  ASSERT_TRUE(legacy);
-  std::vector<Doc> docs{MakeDoc(1, "previous", "unchanged")};
-  auto inserted = (*legacy)->insert(docs);
-  ASSERT_TRUE(inserted && inserted->front().ok());
-  ASSERT_TRUE((*legacy)->flush().ok());
-  EXPECT_EQ(internal::MigrateFtsWritingCollection(**legacy).code(),
-            StatusCode::NOT_SUPPORTED);
-  ASSERT_TRUE((*legacy)->close().ok());
-  legacy->reset();
-  auto reopened = Collection::Open(kTestPath, {});
-  ASSERT_TRUE(reopened);
-  auto rows = (*reopened)->fetch({"pk_1"});
-  ASSERT_TRUE(rows && rows->at("pk_1"));
-  EXPECT_EQ("previous", rows->at("pk_1")->get_ref<std::string>("title"));
-}
-#else
 TEST_F(FtsQueryTest, RunWriterCheckpointReplacementAndSeal) {
   for (bool mmap : {false, true}) {
     SCOPED_TRACE(mmap);
     auto schema = CreateFtsSchema();
     schema->set_max_doc_count_per_segment(1000);
     CollectionOptions options{false, mmap};
-    auto created =
-        internal::CreateFtsWritingCollection(kTestPath, *schema, options);
+    auto created = Collection::CreateAndOpen(kTestPath, *schema, options);
     ASSERT_TRUE(created) << created.error().message();
     auto collection = std::move(*created);
     auto check = [&](const std::string &term,
@@ -313,7 +318,8 @@ TEST_F(FtsQueryTest, LegacyMigrationAndIndependentSnapshot) {
     SCOPED_TRACE(mmap);
     auto schema = CreateFtsSchema();
     CollectionOptions options{false, mmap};
-    auto created = Collection::CreateAndOpen(kTestPath, *schema, options);
+    auto created =
+        internal::CreateLegacyFtsCollection(kTestPath, *schema, options);
     ASSERT_TRUE(created) << created.error().message();
     auto source = std::move(*created);
     std::vector<Doc> docs{MakeDoc(0, "one", "green green blue"),
@@ -346,10 +352,14 @@ TEST_F(FtsQueryTest, LegacyMigrationAndIndependentSnapshot) {
     }
     ASSERT_TRUE(source->close().ok());
     source.reset();
+    auto old = VersionManager::Recovery(kTestPath);
+    ASSERT_TRUE(old);
+    EXPECT_FALSE((*old)->get_current_version().use_fts_runs());
+    EXPECT_FALSE((*old)->get_current_version().prefer_sealed_fts());
     auto legacy = Collection::Open(kTestPath, options);
     ASSERT_TRUE(legacy) << legacy.error().message();
     source = std::move(*legacy);
-    auto status = internal::MigrateFtsWritingCollection(*source);
+    auto status = source->optimize({});
     ASSERT_TRUE(status.ok()) << status.message();
     auto compare = [&](Collection &collection) {
       auto after = collection.query(query);
@@ -361,6 +371,11 @@ TEST_F(FtsQueryTest, LegacyMigrationAndIndependentSnapshot) {
       }
     };
     compare(*source);
+    auto migrated = VersionManager::Recovery(kTestPath);
+    ASSERT_TRUE(migrated);
+    const auto current = (*migrated)->get_current_version();
+    EXPECT_TRUE(current.use_fts_runs());
+    EXPECT_TRUE(current.prefer_sealed_fts());
     auto snapshot = kTestPath + ".snapshot";
     FileHelper::RemoveDirectory(snapshot);
     status = internal::SnapshotFtsWritingCollection(*source, snapshot);
@@ -383,8 +398,7 @@ TEST_F(FtsQueryTest, LegacyMigrationAndIndependentSnapshot) {
 TEST_F(FtsQueryTest, EmptyWritingSnapshotCanAcceptTheFirstRow) {
   auto schema = CreateFtsSchema();
   CollectionOptions options{false, true};
-  auto source =
-      internal::CreateFtsWritingCollection(kTestPath, *schema, options);
+  auto source = Collection::CreateAndOpen(kTestPath, *schema, options);
   ASSERT_TRUE(source) << source.error().message();
   auto snapshot = kTestPath + ".snapshot";
   FileHelper::RemoveDirectory(snapshot);
@@ -403,7 +417,7 @@ TEST_F(FtsQueryTest, EmptyWritingSnapshotCanAcceptTheFirstRow) {
 TEST_F(FtsQueryTest, RunFormatRebuildsAndDropsIndexesAcrossRollover) {
   auto schema = CreateFtsSchema();
   CollectionOptions options{false, true};
-  auto col = internal::CreateFtsWritingCollection(kTestPath, *schema, options);
+  auto col = Collection::CreateAndOpen(kTestPath, *schema, options);
   ASSERT_TRUE(col) << col.error().message();
   std::vector<Doc> batch{MakeDoc(0, "quick fox", "red green")};
   ASSERT_TRUE((*col)->insert(batch)->front().ok());
@@ -449,8 +463,7 @@ TEST_F(FtsQueryTest, RunFormatRebuildsAndDropsIndexesAcrossRollover) {
 
 TEST_F(FtsQueryTest, ConcurrentReadsNeverObserveAPartialReplacement) {
   auto schema = CreateFtsSchema();
-  auto col =
-      internal::CreateFtsWritingCollection(kTestPath, *schema, {false, true});
+  auto col = Collection::CreateAndOpen(kTestPath, *schema, {false, true});
   ASSERT_TRUE(col) << col.error().message();
   std::vector<Doc> docs{MakeDoc(1, "one", "shared first")};
   ASSERT_TRUE((*col)->insert(docs)->front().ok());
@@ -484,7 +497,6 @@ TEST_F(FtsQueryTest, ConcurrentReadsNeverObserveAPartialReplacement) {
   reader.join();
 }
 
-#endif  // _WIN32
 
 TEST_F(FtsQueryTest, NGramTokenizerEndToEnd) {
   auto schema = CreateNGramFtsSchema();

@@ -262,13 +262,24 @@ TEST(ActiveBufferTest, CollectionAdmissionFollowsPrepareAndPinnedFrozenOwner) {
   auto other = second->prepare({"second", std::nullopt});
   ASSERT_TRUE(other);
   second->apply(**other);
-  EXPECT_FALSE(second->source(0));
-  auto after = second->prepare({"still mutable", std::nullopt});
-  ASSERT_TRUE(after);
-  second->apply(**after);
-  source->reset();
   ASSERT_TRUE(second->source(0));
+  auto third = MakeBuffer(65536, budget);
+  ASSERT_TRUE(third);
+  auto third_doc = third->prepare({"third", std::nullopt});
+  ASSERT_TRUE(third_doc);
+  third->apply(**third_doc);
+  ASSERT_TRUE(third->source(0));
+  auto fourth = MakeBuffer(65536, budget);
+  ASSERT_TRUE(fourth);
+  auto fourth_doc = fourth->prepare({"fourth", std::nullopt});
+  ASSERT_TRUE(fourth_doc);
+  fourth->apply(**fourth_doc);
+  EXPECT_FALSE(fourth->source(0));
+  source->reset();
+  ASSERT_TRUE(fourth->source(0));
   second.reset();
+  third.reset();
+  fourth.reset();
   const auto usage = budget->usage();
   for (size_t i = 0; i < usage.current.size(); ++i) {
     EXPECT_EQ(usage.current[i], 0u);
@@ -276,8 +287,8 @@ TEST(ActiveBufferTest, CollectionAdmissionFollowsPrepareAndPinnedFrozenOwner) {
       EXPECT_GT(usage.peak[i], 0u);
     }
   }
-  EXPECT_LE(usage.peak[static_cast<size_t>(FtsWriteBudget::Part::Frozen)],
-            65536u);
+  EXPECT_EQ(usage.peak[static_cast<size_t>(FtsWriteBudget::Part::Frozen)],
+            3 * usage.peak[static_cast<size_t>(FtsWriteBudget::Part::Active)]);
   EXPECT_GT(usage.peak_prepare_vectors, 0u);
 }
 
@@ -389,6 +400,14 @@ TEST(ActiveBufferTest, PostingBatchesCrossWritingPartsAndRetainCursorPosition) {
   EXPECT_EQ((*term)->df(), 141u);
   auto cursor = (*term)->postings();
   ASSERT_TRUE(cursor);
+  auto gap = (*cursor)->bound(140, 1);
+  ASSERT_TRUE(gap);
+  EXPECT_EQ(0, gap->score);
+  EXPECT_EQ(141u, gap->last_doc);
+  auto tail = (*cursor)->bound(142, 1);
+  ASSERT_TRUE(tail);
+  EXPECT_GT(tail->score, 0);
+  EXPECT_EQ(142u, tail->last_doc);
   EXPECT_EQ(*(*cursor)->next(), 0u);
   auto batch = (*cursor)->next_batch();
   ASSERT_TRUE(batch);
@@ -486,6 +505,9 @@ TEST(ActiveBufferTest, RefusedFlushAndMergeAreRetryableAtTheHardRunLimit) {
     (*writer)->apply(**doc);
   };
   insert();
+  // Keep the original active arena alive through multiple freezes and a merge.
+  auto slow_reader = (*writer)->reader("body");
+  ASSERT_TRUE(slow_reader);
   {
     auto held = options.memory->reserve_job(FtsWriteBudget::Part::Flush);
     ASSERT_TRUE(held);
@@ -506,9 +528,10 @@ TEST(ActiveBufferTest, RefusedFlushAndMergeAreRetryableAtTheHardRunLimit) {
   ASSERT_TRUE(root) << root.error().message();
   EXPECT_LE(root->runs.size(), 2u);
   EXPECT_EQ(root->row_frontier, 3u);
+  EXPECT_EQ((*slow_reader)->total_docs(), 1u);
   const auto &io = (*writer)->io_stats();
-  EXPECT_GT(io.flush_spools.read_bytes, 0u);
-  EXPECT_GT(io.flush_spools.written_bytes, 0u);
+  EXPECT_EQ(io.flush_spools.read_bytes, 0u);
+  EXPECT_EQ(io.flush_spools.written_bytes, 0u);
   EXPECT_GT(io.merge_input_bytes, 0u);
   EXPECT_GT(io.merge_spools.peak_reserved_bytes, 0u);
   EXPECT_EQ(

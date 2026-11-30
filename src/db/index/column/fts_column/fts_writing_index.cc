@@ -4,9 +4,11 @@
 #include <algorithm>
 #include <filesystem>
 #include <zvec/ailego/utility/file_helper.h>
+#include "db/common/global_resource.h"
 #include "db/common/typedef.h"
 #include "db/index/common/manifest_codec.h"
 #include "fts_document_spill.h"
+#include "fts_mutable_snapshot.h"
 #include "fts_writing_reader.h"
 
 namespace zvec::fts {
@@ -146,7 +148,14 @@ Result<FtsWritingIndex::Ptr> FtsWritingIndex::Open(
   return index;
 }
 
-FtsWritingIndex::~FtsWritingIndex() = default;
+FtsWritingIndex::~FtsWritingIndex() {
+  // Directory cleanup and WAL recovery must not race an unfinished candidate.
+  for (auto *job : {&flush_job_, &merge_job_}) {
+    if (job->valid()) {
+      job->wait();
+    }
+  }
+}
 
 uint32_t FtsWritingIndex::rows() const {
   return active_begin_ + active_->rows();
@@ -248,8 +257,7 @@ Status FtsWritingIndex::encode(uint32_t begin, FtsRun::OpenField open_field,
     return workspace.error();
   }
   try {
-    *job = std::async(
-        std::launch::async,
+    auto task = std::make_shared<std::packaged_task<Result<Run>()>>(
         [dir = directory_, mmap = mmap_, segment = segment_, block = block_,
          begin, count = fields_.size(), open_field = std::move(open_field),
          retirement = retirement_, budget = read_budget_, writer = writer_id_,
@@ -260,6 +268,10 @@ Status FtsWritingIndex::encode(uint32_t begin, FtsRun::OpenField open_field,
                                open_field, retirement, budget, writer,
                                temporary_bytes);
         });
+    auto future = task->get_future();
+    GlobalResource::Instance().optimize_thread_pool()->execute(
+        [task] { (*task)(); });
+    *job = std::move(future);
   } catch (const std::system_error &error) {
     return {StatusCode::RESOURCE_EXHAUSTED,
             std::string("Cannot start FTS encoder: ") + error.what()};
@@ -297,7 +309,6 @@ Status FtsWritingIndex::publish_flush() {
   io_stats_.flush_output_bytes += (*run)->descriptor().file_size;
   io_stats_.flush_spools.add((*run)->spool_stats());
   runs_.push_back(std::move(*run));
-  retired_buffer_ = frozen_;
   frozen_.reset();
   ++flush_count_;
   return Status::OK();
@@ -312,10 +323,6 @@ Status FtsWritingIndex::freeze() {
   CHECK_RETURN_STATUS(status);
   if (!active_->rows()) {
     return Status::OK();
-  }
-  if (!retired_buffer_.expired()) {
-    return {StatusCode::RESOURCE_EXHAUSTED,
-            "An FTS reader still pins the frozen buffer"};
   }
   status = schedule_merge();
   CHECK_RETURN_STATUS(status);
@@ -445,7 +452,10 @@ Result<FtsColumnIndexerPtr> FtsWritingIndex::reader(
     domains.push_back(input->rows());
     return Status::OK();
   };
+  std::vector<std::pair<uint8_t, uint8_t>> prefixes;
+  prefixes.reserve(runs_.size());
   for (const auto &run : runs_) {
+    prefixes.push_back(run->prefix_range(ordinal));
     auto status = add(run);
     CHECK_RETURN_STATUS_EXPECTED(status);
   }
@@ -458,7 +468,7 @@ Result<FtsColumnIndexerPtr> FtsWritingIndex::reader(
     CHECK_RETURN_STATUS_EXPECTED(status);
   }
   auto combined = OpenWritingFtsReader(std::move(readers), std::move(domains),
-                                       read_budget_);
+                                       read_budget_, prefixes);
   if (!combined) {
     return tl::make_unexpected(combined.error());
   }
@@ -504,21 +514,23 @@ Status FtsWritingIndex::import_legacy(const FtsIndexer &legacy,
   if (!workspace) {
     return workspace.error();
   }
-  auto snapshot = legacy.prepare_custom(target, fields_, retirement_);
+  auto snapshot = legacy.capture_mutable(target, fields_);
   if (!snapshot) {
     return snapshot.error();
   }
-  auto imported = FtsRun::Write(
+  auto imported = FtsRun::WriteFields(
       directory_, mmap_, segment_, block_, 0, fields_.size(),
-      [&](uint32_t field) -> Result<FtsRun::FieldSources> {
-        auto source = (*snapshot)->open_source(fields_[field]->name(),
-                                               target.block.doc_count());
-        if (!source) {
-          return tl::make_unexpected(source.error());
-        }
-        return FtsRun::FieldSources{std::move(*source)};
+      [&](uint32_t ordinal, FtsContainerWriter *writer, uint32_t *rows) {
+        format::FieldMetadata field;
+        field.name = fields_[ordinal]->name();
+        ManifestCodec::EncodeIndexParams(fields_[ordinal]->index_params().get(),
+                                         &field.analysis_identity);
+        FtsRun::BindField(&field, writer_id_, ordinal);
+        field.dictionary_generation = 1;
+        *rows = target.block.doc_count();
+        return (*snapshot)->write_field(std::move(field), {}, writer, ordinal);
       },
-      retirement_, read_budget_, writer_id_, options_.temporary_bytes_per_job);
+      retirement_, read_budget_, options_.temporary_bytes_per_job);
   if (!imported) {
     return imported.error();
   }
@@ -581,7 +593,8 @@ Result<FtsIndexer::Ptr> FtsWritingIndex::seal(
     }
     empty = std::move(*buffer);
   }
-  auto open_source = [&](size_t run, const FieldSchema::Ptr &field) {
+  auto open_source = [&](size_t run, const FieldSchema::Ptr &field,
+                         const auto &) {
     const auto ordinal =
         std::find(fields_.begin(), fields_.end(), field) - fields_.begin();
     return empty ? empty->source(ordinal) : runs_[run]->source(ordinal);

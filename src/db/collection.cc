@@ -78,7 +78,7 @@ Collection::~Collection() = default;
 
 class CollectionImpl : public Collection {
   friend class Collection;
-  friend Result<Collection::Ptr> internal::CreateFtsWritingCollection(
+  friend Result<Collection::Ptr> internal::CreateLegacyFtsCollection(
       const std::string &, const CollectionSchema &, const CollectionOptions &);
   friend Status internal::MigrateFtsWritingCollection(Collection &);
   friend Result<Collection::Ptr> internal::OpenWithWalReplayObserver(
@@ -396,6 +396,7 @@ Result<Collection::Ptr> Collection::CreateAndOpen(
     const std::string &path, const CollectionSchema &schema,
     const CollectionOptions &options) {
   auto collection = std::make_shared<CollectionImpl>(path, schema);
+  collection->create_fts_runs_ = true;
 
   auto s = collection->open(options);
   CHECK_RETURN_STATUS_EXPECTED(s);
@@ -403,11 +404,11 @@ Result<Collection::Ptr> Collection::CreateAndOpen(
   return collection;
 }
 
-Result<Collection::Ptr> internal::CreateFtsWritingCollection(
+Result<Collection::Ptr> internal::CreateLegacyFtsCollection(
     const std::string &path, const CollectionSchema &schema,
     const CollectionOptions &options) {
   auto collection = std::make_shared<CollectionImpl>(path, schema);
-  collection->create_fts_runs_ = true;
+  collection->create_fts_runs_ = false;
   auto status = collection->open(options);
   CHECK_RETURN_STATUS_EXPECTED(status);
   return collection;
@@ -1190,6 +1191,9 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     CHECK_CLOSED_RETURN_STATUS(closed_, false);
     CHECK_RETURN_STATUS(check_write_state());
 
+    if (schema_->has_fts_field() && !version_manager_->use_fts_runs()) {
+      CHECK_RETURN_STATUS(writing_segment_->migrate_fts_writer());
+    }
     if (writing_segment_->has_record()) {
       auto s = switch_to_new_segment_for_writing();
       if (!s.ok()) {
@@ -2120,11 +2124,17 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
 
   auto seg_options =
       SegmentOptions{false, options_.enable_mmap_, options_.max_buffer_size_};
+  const bool first_fts = old_version.prefer_sealed_fts() &&
+                         !schema_->has_fts_field() &&
+                         new_schema->has_fts_field();
   auto new_writing_segment = Segment::CreateAndOpen(
       path_, *new_schema, allocate_segment_id(), writing_min_doc_id, id_map_,
-      delete_store_, version_manager_, seg_options);
+      delete_store_, version_manager_, seg_options, first_fts);
   if (!new_writing_segment) {
     return new_writing_segment.error();
+  }
+  if (first_fts) {
+    new_version->set_use_fts_runs(true);
   }
   new_version->reset_writing_segment_meta(new_writing_segment.value()->meta());
   new_version->set_next_segment_id(segment_id_allocator_.load());
@@ -2135,7 +2145,7 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
     }
     return status;
   };
-  bool durable = old_version.requires_commit_record() ||
+  bool durable = first_fts || old_version.requires_commit_record() ||
                  version_manager_->uses_commit_record();
   const auto metas = new_version->persisted_segment_metas();
   for (const auto &meta : metas) {
@@ -2194,6 +2204,7 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
     return discard(s);
   }
 
+  version_manager_->select_fts_runs(new_version->use_fts_runs());
   schema_ = new_schema;
   writing_segment_ = new_writing_segment.value();
   if (publication) {
@@ -3066,7 +3077,8 @@ Status CollectionImpl::create() {
   // init version manager
   s = init_version_manager();
   CHECK_RETURN_STATUS(s);
-  version_manager_->select_fts_runs(create_fts_runs_);
+  const bool use_runs = create_fts_runs_ && schema_->has_fts_field();
+  version_manager_->select_fts_runs(use_runs);
 
   // create segment
   s = init_writing_segment();
@@ -3075,14 +3087,14 @@ Status CollectionImpl::create() {
   // init version
   Version version;
   version.set_schema(*schema_);
-  version.set_prefer_sealed_fts(true);
+  version.set_prefer_sealed_fts(create_fts_runs_);
   version.set_enable_mmap(options_.enable_mmap_);
   version.reset_writing_segment_meta(writing_segment_->meta());
   version.set_id_map_path_suffix(0);
   version.set_delete_snapshot_path_suffix(0);
   version.set_next_segment_id(1);
 
-  version.set_use_fts_runs(create_fts_runs_);
+  version.set_use_fts_runs(use_runs);
   s = version_manager_->checkpoint(version);
   CHECK_RETURN_STATUS(s);
 

@@ -1,6 +1,6 @@
 # Sealed full-text indexes
 
-A collection records its FTS format policy in the manifest. New collections select the immutable V1 format for sealed segments. A collection created by an older release keeps its RocksDB writer and sealed format until optimize converts its FTS segments. Recovery opens each segment using its committed descriptor. The mutable segment in this implementation uses RocksDB.
+A collection records its FTS format policy in the manifest. New collections select the immutable V1 format for sealed segments. A collection created by an older release keeps its RocksDB writer and sealed format until optimize converts its FTS segments. Recovery opens each segment using its committed descriptor. The [writing segment](fts-writing.md) uses the writer selected by the committed collection format.
 
 ## Storage and queries
 

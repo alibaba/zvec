@@ -56,7 +56,8 @@ class FtsWriteBudget : public std::enable_shared_from_this<FtsWriteBudget> {
       auto &used = budget_->usage_.current;
       auto active = static_cast<size_t>(Part::Active);
       auto frozen = static_cast<size_t>(Part::Frozen);
-      if (part_ != Part::Active || used[frozen] != 0) {
+      if (part_ != Part::Active ||
+          bytes_ > budget_->limits_[frozen] - used[frozen]) {
         return {StatusCode::RESOURCE_EXHAUSTED,
                 "Collection frozen FTS arena is pinned"};
       }
@@ -83,8 +84,14 @@ class FtsWriteBudget : public std::enable_shared_from_this<FtsWriteBudget> {
 
   FtsWriteBudget(size_t arena_bytes = 64u << 20,
                  size_t prepare_bytes = 32u << 20)
-      : limits_{arena_bytes, arena_bytes, prepare_bytes,
-                16u << 20,   32u << 20,   48u << 20} {}
+      // One reader can pin both inputs of a rotation (active and frozen).
+      // Leave a third frozen arena for the encoder while that snapshot lives.
+      : limits_{arena_bytes,
+                arena_bytes > SIZE_MAX / 3 ? SIZE_MAX : 3 * arena_bytes,
+                prepare_bytes,
+                16u << 20,
+                32u << 20,
+                48u << 20} {}
   size_t limit(Part part) const {
     return limits_[static_cast<size_t>(part)];
   }

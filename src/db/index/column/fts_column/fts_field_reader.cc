@@ -184,13 +184,16 @@ bool FtsFieldReader::usable_bounds(float boost) const {
          SupportsFiniteBounds();
 }
 
-float FtsFieldReader::conservative_max_score(uint64_t df) const {
+float ConservativeFtsTermScore(const BM25Scorer &scorer, uint64_t df,
+                               float boost) {
   const float infinity = std::numeric_limits<float>::infinity();
-  if (!SupportsFiniteBounds()) {
+  if (!SupportsFiniteBounds() || !std::isfinite(boost) || boost < 0 ||
+      !(scorer.params().k1 >= 0) ||
+      !(scorer.params().b >= 0 && scorer.params().b <= 1)) {
     return infinity;
   }
-  const auto stats = scorer_.stats();
-  const float idf = scorer_.idf(df);
+  const auto stats = scorer.stats();
+  const float idf = boost * scorer.idf(df);
   if (!std::isfinite(idf)) {
     return infinity;
   }
@@ -213,7 +216,7 @@ float FtsFieldReader::conservative_max_score(uint64_t df) const {
   auto upward = [&](double value) {
     return std::nextafter(value, double_infinity);
   };
-  double upper = upward(static_cast<double>(scorer_.params().k1) + 1.0);
+  double upper = upward(static_cast<double>(scorer.params().k1) + 1.0);
   const double factor = 1.0 + std::numeric_limits<float>::epsilon() / 2.0;
   for (int rounding = 0; rounding < 4; ++rounding) {
     upper = upward(upper * factor);
@@ -238,7 +241,8 @@ float FtsFieldReader::max_score(const FtsDictionaryEntry &term,
   }
   return usable_bounds(boost)
              ? term.metadata().max_score
-             : conservative_max_score(term.metadata().document_frequency);
+             : ConservativeFtsTermScore(
+                   scorer_, term.metadata().document_frequency, boost);
 }
 
 Result<std::unique_ptr<FtsPostingCursor>> FtsFieldReader::postings(
@@ -260,7 +264,7 @@ Result<std::unique_ptr<FtsPostingCursor>> FtsFieldReader::postings(
   cursor->term_ = term;
   cursor->block_count_ = blocks;
   cursor->conservative_max_score_ =
-      conservative_max_score(meta.document_frequency);
+      ConservativeFtsTermScore(scorer_, meta.document_frequency, 1.0f);
   const std::pair<std::unique_ptr<FtsSectionReader> *, const char *>
       sections[] = {{&cursor->postings_, "postings"},
                     {&cursor->skips_, "skips"},

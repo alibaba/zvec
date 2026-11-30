@@ -14,12 +14,12 @@
 
 #include "fts_writing_reader.h"
 #include <algorithm>
-#include <limits>
+#include <zvec/ailego/internal/platform.h>
 
 namespace zvec::fts {
 namespace {
 
-constexpr float kUnbounded = std::numeric_limits<float>::infinity();
+static_assert(kMaxWritingRuns + 2 <= 32);
 
 struct TermPart {
   uint32_t begin;
@@ -30,8 +30,12 @@ using Parts = std::vector<TermPart>;
 
 class JoinedPosting final : public FtsReadPosting {
  public:
-  JoinedPosting(std::shared_ptr<const Parts> parts, std::shared_ptr<void> lease)
-      : parts_(std::move(parts)), lease_(std::move(lease)) {}
+  JoinedPosting(std::shared_ptr<const Parts> parts, BM25ScorerPtr scorer,
+                uint64_t df, std::shared_ptr<void> lease)
+      : parts_(std::move(parts)),
+        scorer_(std::move(scorer)),
+        df_(df),
+        lease_(std::move(lease)) {}
 
   Result<uint32_t> next() override {
     if (!status_.ok()) {
@@ -122,11 +126,20 @@ class JoinedPosting final : public FtsReadPosting {
     return FtsPostingBatch{};
   }
 
-  Result<Bound> bound(uint32_t, float) override {
+  Result<Bound> bound(uint32_t target, float boost) override {
     if (!status_.ok()) {
       return tl::make_unexpected(status_);
     }
-    return Bound{kUnbounded, UINT32_MAX};
+    auto part = std::lower_bound(
+        parts_->begin(), parts_->end(), target,
+        [](const TermPart &entry, uint32_t row) { return entry.end <= row; });
+    if (part == parts_->end()) {
+      return Bound{0, UINT32_MAX};
+    }
+    if (target < part->begin) {
+      return Bound{0, part->begin - 1};
+    }
+    return Bound{ConservativeFtsTermScore(*scorer_, df_, boost), part->end - 1};
   }
 
  private:
@@ -172,6 +185,8 @@ class JoinedPosting final : public FtsReadPosting {
   }
 
   std::shared_ptr<const Parts> parts_;
+  BM25ScorerPtr scorer_;
+  uint64_t df_;
   std::shared_ptr<void> lease_;
   size_t part_{0};
   FtsReadPosting::Ptr cursor_;
@@ -183,22 +198,25 @@ class JoinedPosting final : public FtsReadPosting {
 
 class JoinedTerm final : public FtsReadTerm {
  public:
-  JoinedTerm(Parts parts, uint64_t df, std::shared_ptr<FtsReadBudget> budget)
+  JoinedTerm(Parts parts, BM25ScorerPtr scorer, uint64_t df,
+             std::shared_ptr<FtsReadBudget> budget)
       : parts_(std::make_shared<const Parts>(std::move(parts))),
+        scorer_(std::move(scorer)),
         df_(df),
         budget_(std::move(budget)) {}
   uint64_t df() const override {
     return df_;
   }
-  float max_score(float) const override {
-    return kUnbounded;
+  float max_score(float boost) const override {
+    return ConservativeFtsTermScore(*scorer_, df_, boost);
   }
   Result<FtsReadPosting::Ptr> postings() const override {
     auto lease = budget_->reserve(sizeof(JoinedPosting));
     if (!lease) {
       return tl::make_unexpected(lease.error());
     }
-    return std::make_unique<JoinedPosting>(parts_, std::move(*lease));
+    return std::make_unique<JoinedPosting>(parts_, scorer_, df_,
+                                           std::move(*lease));
   }
   Result<FtsReadPosition::Ptr> positions(uint32_t row) const override {
     auto part = std::lower_bound(
@@ -213,6 +231,7 @@ class JoinedTerm final : public FtsReadTerm {
 
  private:
   std::shared_ptr<const Parts> parts_;
+  BM25ScorerPtr scorer_;
   uint64_t df_;
   std::shared_ptr<FtsReadBudget> budget_;
 };
@@ -220,17 +239,42 @@ class JoinedTerm final : public FtsReadTerm {
 class JoinedReader final : public FtsSegmentReader {
  public:
   JoinedReader(std::vector<Ptr> inputs, std::vector<uint32_t> rows,
-               BM25ScorerPtr scorer, std::shared_ptr<FtsReadBudget> budget)
+               BM25ScorerPtr scorer, std::shared_ptr<FtsReadBudget> budget,
+               const std::vector<std::pair<uint8_t, uint8_t>> &prefixes)
       : inputs_(std::move(inputs)),
         rows_(std::move(rows)),
         scorer_(std::move(scorer)),
-        budget_(std::move(budget)) {}
+        budget_(std::move(budget)) {
+    // XOR interval endpoints, then prefix-sum once for all query terms.
+    for (size_t i = 0; i < inputs_.size(); ++i) {
+      const auto range = i < prefixes.size()
+                             ? prefixes[i]
+                             : std::pair<uint8_t, uint8_t>{0, 255};
+      if (range.first <= range.second) {
+        const uint32_t bit = uint32_t{1} << i;
+        candidates_[range.first] ^= bit;
+        if (range.second < 255) {
+          candidates_[range.second + 1] ^= bit;
+        }
+      }
+      if (i > 0) {
+        rows_[i] += rows_[i - 1];
+      }
+    }
+    for (size_t i = 1; i < candidates_.size(); ++i) {
+      candidates_[i] ^= candidates_[i - 1];
+    }
+  }
   BM25ScorerPtr scorer() const override {
     return scorer_;
   }
-  bool supports_batches(bool) const override {
+  bool supports_batches(bool filtered) const override {
     // Child bounds do not apply to parent-segment BM25. BatchDisjunction
-    // filters parent IDs before they reach TopK regardless of run boundaries.
+    // filters parent IDs before they reach TopK; selective filters can skip
+    // runs.
+    if (filtered) {
+      return false;
+    }
     return std::all_of(inputs_.begin(), inputs_.end(), [](const auto &input) {
       return input->supports_batches();
     });
@@ -238,31 +282,35 @@ class JoinedReader final : public FtsSegmentReader {
   Result<FtsReadTerm::Ptr> lookup(std::string_view key) const override {
     Parts parts;
     uint64_t df = 0;
-    uint32_t begin = 0;
-    for (size_t i = 0; i < inputs_.size(); ++i) {
+    uint32_t mask =
+        candidates_[key.empty() ? 0 : static_cast<uint8_t>(key.front())];
+    while (mask != 0) {
+      const size_t i = ailego_ctz32(mask);
+      mask &= mask - 1;
+      const auto begin = i == 0 ? 0 : rows_[i - 1];
       auto term = inputs_[i]->lookup(key);
       if (!term) {
         return tl::make_unexpected(term.error());
       }
       if (*term) {
-        if ((*term)->df() == 0 || (*term)->df() > rows_[i]) {
+        if ((*term)->df() == 0 || (*term)->df() > rows_[i] - begin) {
           return tl::make_unexpected(
               Status::InternalError("Invalid writing term frequency"));
         }
         df += (*term)->df();
-        parts.push_back({begin, begin + rows_[i], std::move(*term)});
+        parts.push_back({begin, rows_[i], std::move(*term)});
       }
-      begin += rows_[i];
     }
     if (parts.empty()) {
       return FtsReadTerm::Ptr{};
     }
-    return std::make_shared<JoinedTerm>(std::move(parts), df, budget_);
+    return std::make_shared<JoinedTerm>(std::move(parts), scorer_, df, budget_);
   }
 
  private:
   std::vector<Ptr> inputs_;
   std::vector<uint32_t> rows_;
+  std::array<uint32_t, 256> candidates_{};
   BM25ScorerPtr scorer_;
   std::shared_ptr<FtsReadBudget> budget_;
 };
@@ -271,9 +319,11 @@ class JoinedReader final : public FtsSegmentReader {
 
 Result<FtsSegmentReader::Ptr> OpenWritingFtsReader(
     std::vector<FtsSegmentReader::Ptr> inputs, std::vector<uint32_t> rows,
-    std::shared_ptr<FtsReadBudget> budget) {
+    std::shared_ptr<FtsReadBudget> budget,
+    const std::vector<std::pair<uint8_t, uint8_t>> &run_prefixes) {
   // One active and one frozen buffer may join the bounded disk root.
-  if (inputs.size() != rows.size() || inputs.size() > kMaxWritingRuns + 2) {
+  if (run_prefixes.size() > inputs.size() || inputs.size() != rows.size() ||
+      inputs.size() > kMaxWritingRuns + 2) {
     return tl::make_unexpected(Status::InvalidArgument("Invalid writing root"));
   }
   BM25Params params;
@@ -303,7 +353,8 @@ Result<FtsSegmentReader::Ptr> OpenWritingFtsReader(
   scorer->update_stats(documents, tokens);
   return std::make_shared<JoinedReader>(
       std::move(inputs), std::move(rows), std::move(scorer),
-      budget ? std::move(budget) : std::make_shared<FtsReadBudget>(64u << 20));
+      budget ? std::move(budget) : std::make_shared<FtsReadBudget>(64u << 20),
+      run_prefixes);
 }
 
 }  // namespace zvec::fts

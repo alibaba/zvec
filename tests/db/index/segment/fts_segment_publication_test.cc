@@ -1345,7 +1345,6 @@ TEST_P(FtsSegmentPublicationTest, SuccessorFailureAndRepeatedSwitch) {
 INSTANTIATE_TEST_SUITE_P(BothBackends, FtsSegmentPublicationTest,
                          testing::Values(false, true));
 
-#ifndef _WIN32
 TEST_P(FtsSegmentPublicationTest, RejectedWalRecordReleasesPreparedDocument) {
   auto schema = schema_;
   ASSERT_TRUE(schema
@@ -1354,7 +1353,7 @@ TEST_P(FtsSegmentPublicationTest, RejectedWalRecordReleasesPreparedDocument) {
                   .ok());
   auto path = path_ + "/retry";
   CollectionOptions options{false, GetParam()};
-  auto db = internal::CreateFtsWritingCollection(path, schema, options);
+  auto db = Collection::CreateAndOpen(path, schema, options);
   ASSERT_TRUE(db) << db.error().message();
   std::vector<Doc> docs;
   for (const char *key : {"first", "second", "third"}) {
@@ -1414,7 +1413,7 @@ TEST(FtsWritingRecoveryTest, CorruptCompleteEpochLeavesCommittedStateIntact) {
                       "text", DataType::STRING, true,
                       std::make_shared<FtsIndexParams>("whitespace")))
                   .ok());
-  auto db = internal::CreateFtsWritingCollection(path, schema, {});
+  auto db = Collection::CreateAndOpen(path, schema, {});
   ASSERT_TRUE(db.has_value()) << db.error().message();
   ASSERT_TRUE((*db)->close().ok());
   auto manager = VersionManager::Recovery(path);
@@ -1473,8 +1472,6 @@ TEST(FtsWritingRecoveryTest, CorruptCompleteEpochLeavesCommittedStateIntact) {
   ASSERT_TRUE(absent.has_value());
   EXPECT_EQ(INVALID_DOC_ID, *absent);
 }
-
-#endif
 
 #if GTEST_HAS_DEATH_TEST && !defined(_WIN32)
 class FtsCheckpointRecoveryDeathTest : public testing::TestWithParam<bool> {
@@ -1676,7 +1673,7 @@ TEST_P(FtsCheckpointRecoveryDeathTest,
     if (ailego::MemoryLimitPool::get_instance().init(64 * 1024 * 1024) != 0) {
       return 10;
     }
-    auto db = internal::CreateFtsWritingCollection(path_, schema_, options);
+    auto db = Collection::CreateAndOpen(path_, schema_, options);
     if (!db) {
       return 1;
     }

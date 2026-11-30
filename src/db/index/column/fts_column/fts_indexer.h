@@ -34,7 +34,8 @@ namespace zvec {
 class Doc;
 namespace fts {
 class FtsRun;
-}
+class FtsMutableSnapshot;
+}  // namespace fts
 
 // Manages the per-segment FTS RocksDB instance and all FtsColumnIndexers.
 // Analogous to InvertedIndexer for scalar invert indexes.
@@ -64,6 +65,8 @@ class FtsIndexer {
   // Caller holds the source schema/write exclusion and has completed the
   // full database checkpoint. This prepares a verified immutable generation
   // without mutating source CFs or committing a collection version.
+  Result<std::unique_ptr<fts::FtsMutableSnapshot>> capture_mutable(
+      const CustomTarget &target, const FieldSchemaPtrList &fields) const;
   Result<Ptr> prepare_custom(const CustomTarget &target,
                              const FieldSchemaPtrList &fields,
                              const fts::FtsRetirementQueue::Pointer &retirement,

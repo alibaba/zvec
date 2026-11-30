@@ -47,6 +47,7 @@
 #include <zvec/db/schema.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/common/global_resource.h"
 #include "db/common/rocksdb_context.h"
 #include "db/common/typedef.h"
 #include "db/fts_writing_collection.h"
@@ -2504,6 +2505,8 @@ static int do_index_bench(const std::string &command) {
     return 1;
   }
   ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_WARN);
+  // Initialize the shared workers before installing the benchmark cache limit.
+  GlobalResource::Instance().initialize();
   if (ailego::MemoryLimitPool::get_instance().init(
           static_cast<size_t>(FLAGS_index_cache_mb) * 1024 * 1024) != 0) {
     return 1;
@@ -2688,8 +2691,8 @@ Status CollectionWritingBench(const std::string &cmd) {
   CHECK_RETURN_STATUS(status);
   auto db =
       FLAGS_index_writer == "runs"
-          ? internal::CreateFtsWritingCollection(FLAGS_index, schema, options)
-          : Collection::CreateAndOpen(FLAGS_index, schema, options);
+          ? Collection::CreateAndOpen(FLAGS_index, schema, options)
+          : internal::CreateLegacyFtsCollection(FLAGS_index, schema, options);
   if (!db) {
     return db.error();
   }
@@ -2824,6 +2827,7 @@ int main(int argc, char *argv[]) {
     return do_index_bench(cmd);
   }
   if (FLAGS_mode == "writing") {
+    GlobalResource::Instance().initialize();
     ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_WARN);
     if (FLAGS_index_cache_mb <= 0 || FLAGS_index_cache_mb > 4096 ||
         ailego::MemoryLimitPool::get_instance().init(
