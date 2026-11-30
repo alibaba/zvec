@@ -268,25 +268,25 @@ class QuantizedGraphBlockQuantizer {
 
   int parse_quantizer_data(size_t dimension,
                            const std::string &quantizer_data) {
-    std::istringstream file(quantizer_data, std::ios::in | std::ios::binary);
+    std::istringstream input(quantizer_data, std::ios::in | std::ios::binary);
     uint32_t header[5]{};
-    file.read(reinterpret_cast<char *>(header), sizeof(header));
-    file.read(reinterpret_cast<char *>(&lambda_), sizeof(lambda_));
-    if (!file || header[0] != 0x51474243 ||
+    input.read(reinterpret_cast<char *>(header), sizeof(header));
+    input.read(reinterpret_cast<char *>(&lambda_), sizeof(lambda_));
+    if (!input || header[0] != 0x51474243 ||
         (header[1] != 1 && header[1] != 2) || header[2] != dimension ||
         !std::isfinite(lambda_) || lambda_ < 0 || lambda_ > 1)
       return core::IndexError_InvalidFormat;
     if (header[1] == 2) {
       uint32_t views = 0;
-      file.read(reinterpret_cast<char *>(&views), sizeof(views));
-      if (!file || !QuantizedGraphRotator::valid_views(views))
+      input.read(reinterpret_cast<char *>(&views), sizeof(views));
+      if (!input || !QuantizedGraphRotator::valid_views(views))
         return core::IndexError_InvalidFormat;
       const int ret = rotation_.init(dimension, views);
       if (ret != 0) return ret;
     }
     if (header[4] == 0) {
       if (header[1] != 2 || header[3] != 0 || lambda_ != 0 ||
-          file.peek() != std::char_traits<char>::eof())
+          input.peek() != std::char_traits<char>::eof())
         return core::IndexError_InvalidFormat;
       return 0;
     }
@@ -299,22 +299,23 @@ class QuantizedGraphBlockQuantizer {
     code_dim_ = ((groups_ * 4 + 63) / 64) * 64;
     std::vector<float> mean(dimension);
     words_.resize(block_dim_ * 16);
-    file.read(reinterpret_cast<char *>(mean.data()), dimension * sizeof(float));
-    file.read(reinterpret_cast<char *>(words_.data()),
-              words_.size() * sizeof(float));
+    input.read(reinterpret_cast<char *>(mean.data()),
+               dimension * sizeof(float));
+    input.read(reinterpret_cast<char *>(words_.data()),
+               words_.size() * sizeof(float));
     if (header[4] == 3) {
       uint32_t rank = 0;
-      file.read(reinterpret_cast<char *>(&rank), 4);
-      if (!file || (rank != 8 && rank != 16 && rank != 32))
+      input.read(reinterpret_cast<char *>(&rank), 4);
+      if (!input || (rank != 8 && rank != 16 && rank != 32))
         return core::IndexError_InvalidFormat;
       rank_ = rank;
       rank_basis_.resize(rank_ * encoded_dim());
-      file.read(reinterpret_cast<char *>(rank_basis_.data()),
-                4 * rank_basis_.size());
+      input.read(reinterpret_cast<char *>(rank_basis_.data()),
+                 4 * rank_basis_.size());
       for (float value : rank_basis_)
         if (!std::isfinite(value)) return core::IndexError_InvalidFormat;
     }
-    if (!file || file.peek() != std::char_traits<char>::eof())
+    if (!input || input.peek() != std::char_traits<char>::eof())
       return core::IndexError_InvalidFormat;
     for (float v : mean)
       if (!std::isfinite(v)) return core::IndexError_InvalidFormat;

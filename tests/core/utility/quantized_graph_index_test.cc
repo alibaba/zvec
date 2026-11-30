@@ -160,15 +160,15 @@ TEST_P(IndependentQuantizedGraph, BuildQueryAndSnapshotWithoutHnsw) {
     options.block_dimension = 8;
     options.rotation_views = 2;
   }
-  std::string codec, router;
-  ASSERT_EQ(0, QuantizedGraphIndex::train_codec(source, source.count,
-                                                source.dimension, source.cosine,
-                                                source.fp16, options, codec));
+  std::string quantizer_data, router_data;
+  ASSERT_EQ(0, QuantizedGraphIndex::train_codec(
+                   source, source.count, source.dimension, source.cosine,
+                   source.fp16, options, quantizer_data));
   const size_t bytes = source.dimension * (source.fp16 ? 2 : 4);
   std::shared_ptr<QuantizedGraphIndex> index;
-  ASSERT_EQ(
-      0, QuantizedGraphIndex::create(source.dimension, 32, source.cosine, bytes,
-                                     router, index, source.fp16, codec));
+  ASSERT_EQ(0, QuantizedGraphIndex::create(source.dimension, 32, source.cosine,
+                                           bytes, router_data, index,
+                                           source.fp16, quantizer_data));
   ailego::Params pages;
   pages.set(quantized_graph_pages::kPolicy, std::string("hint"));
   ASSERT_EQ(0, index->prebuild(source, source.count, 2, pages));
@@ -224,7 +224,7 @@ TEST_P(IndependentQuantizedGraph, BuildQueryAndSnapshotWithoutHnsw) {
   ASSERT_TRUE(segment);
   std::shared_ptr<QuantizedGraphIndex> loaded;
   ASSERT_EQ(0, QuantizedGraphIndex::load(source, source.count, source.dimension,
-                                         source.cosine, bytes, router,
+                                         source.cosine, bytes, router_data,
                                          source.fp16, segment, loaded, pages));
   ASSERT_TRUE(loaded);
   run(*loaded, false);
@@ -234,7 +234,7 @@ TEST_P(IndependentQuantizedGraph, BuildQueryAndSnapshotWithoutHnsw) {
   EXPECT_EQ(IndexError_InvalidFormat,
             QuantizedGraphIndex::load(
                 source, source.count, source.dimension + 1, source.cosine,
-                bytes, router, source.fp16, segment, loaded, pages));
+                bytes, router_data, source.fp16, segment, loaded, pages));
   EXPECT_EQ(previous, loaded);
   EXPECT_EQ(IndexError_InvalidFormat,
             QuantizedGraphIndex::load(source, source.count, source.dimension,
@@ -243,15 +243,15 @@ TEST_P(IndependentQuantizedGraph, BuildQueryAndSnapshotWithoutHnsw) {
   EXPECT_EQ(previous, loaded);
   EXPECT_EQ(IndexError_NoExist,
             QuantizedGraphIndex::load(source, source.count, source.dimension,
-                                      source.cosine, bytes, router, source.fp16,
-                                      nullptr, loaded, pages));
+                                      source.cosine, bytes, router_data,
+                                      source.fp16, nullptr, loaded, pages));
 
   pages.set(quantized_graph_pages::kPolicy, std::string("require"));
   pages.set(quantized_graph_pages::kMinimum, 1.01);
   EXPECT_EQ(IndexError_InvalidArgument,
             QuantizedGraphIndex::load(source, source.count, source.dimension,
-                                      source.cosine, bytes, router, source.fp16,
-                                      segment, loaded, pages));
+                                      source.cosine, bytes, router_data,
+                                      source.fp16, segment, loaded, pages));
   EXPECT_EQ(previous, loaded);
 
   for (uint64_t budget : {1u, 2u, 3u, 5u, 9u}) {
@@ -290,12 +290,12 @@ TEST_P(IndependentQuantizedGraph, BuildQueryAndSnapshotWithoutHnsw) {
   ASSERT_EQ(0, bad_storage->open(bad_file.name, false));
   ailego::Params hint;
   hint.set(quantized_graph_pages::kPolicy, std::string("hint"));
-  EXPECT_EQ(
-      IndexError_InvalidFormat,
-      QuantizedGraphIndex::load(
-          source, source.count, source.dimension, source.cosine, bytes, router,
-          source.fp16, bad_storage->get(QuantizedGraphIndex::kSnapshotSegment),
-          loaded, hint));
+  EXPECT_EQ(IndexError_InvalidFormat,
+            QuantizedGraphIndex::load(
+                source, source.count, source.dimension, source.cosine, bytes,
+                router_data, source.fp16,
+                bad_storage->get(QuantizedGraphIndex::kSnapshotSegment), loaded,
+                hint));
   EXPECT_EQ(previous, loaded);
   ASSERT_EQ(0, bad_storage->close());
 
@@ -313,22 +313,22 @@ TEST_P(IndependentQuantizedGraph, RouterTrainingWithoutHnsw) {
   ArrayGraph source(GetParam() & 1, GetParam() & 2);
   source.deleted = false;
   const size_t views = GetParam() & 4 ? 2 : 1;
-  std::string router;
+  std::string router_data;
   ASSERT_EQ(0, QuantizedGraphIndex::train_router(
                    source, source.count, source.dimension, source.cosine,
-                   source.count, 32, 718, router, source.fp16, views));
-  ASSERT_FALSE(router.empty());
+                   source.count, 32, 718, router_data, source.fp16, views));
+  ASSERT_FALSE(router_data.empty());
   QuantizedGraphEncodingOptions build;
   build.rotation_views = views;
-  std::string codec;
-  ASSERT_EQ(0, QuantizedGraphIndex::train_codec(source, source.count,
-                                                source.dimension, source.cosine,
-                                                source.fp16, build, codec));
+  std::string quantizer_data;
+  ASSERT_EQ(0, QuantizedGraphIndex::train_codec(
+                   source, source.count, source.dimension, source.cosine,
+                   source.fp16, build, quantizer_data));
   std::shared_ptr<QuantizedGraphIndex> index;
-  ASSERT_EQ(
-      0, QuantizedGraphIndex::create(source.dimension, 32, source.cosine,
-                                     source.dimension * (source.fp16 ? 2 : 4),
-                                     router, index, source.fp16, codec));
+  ASSERT_EQ(0, QuantizedGraphIndex::create(
+                   source.dimension, 32, source.cosine,
+                   source.dimension * (source.fp16 ? 2 : 4), router_data, index,
+                   source.fp16, quantizer_data));
   ailego::Params pages;
   pages.set(quantized_graph_pages::kPolicy, std::string("hint"));
   ASSERT_EQ(0, index->prebuild(source, source.count, 2, pages));

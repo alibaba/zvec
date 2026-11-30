@@ -71,22 +71,22 @@ Status QuantizedGraphColumn::open(const FieldSchema &field,
   if (!create && raw.get_doc_count()) {
     int rc;
     if (read_only) {
-      auto reader =
+      auto searcher =
           core::IndexFactory::CreateSearcher("QuantizedGraphSearcher");
-      if (!reader) return Status::InternalError("missing QG searcher");
-      rc = reader->init({});
-      if (!rc) rc = reader->load(raw.storage_, nullptr);
-      if (!rc && (reader->meta().dimension() != meta.dimension() ||
-                  reader->meta().metric_name() != meta.metric_name()))
+      if (!searcher) return Status::InternalError("missing QG searcher");
+      rc = searcher->init({});
+      if (!rc) rc = searcher->load(raw.storage_, nullptr);
+      if (!rc && (searcher->meta().dimension() != meta.dimension() ||
+                  searcher->meta().metric_name() != meta.metric_name()))
         return Status::InternalError("QG schema mismatch");
-      runner = std::move(reader);
+      runner = std::move(searcher);
     } else {
-      auto reader =
+      auto streamer =
           core::IndexFactory::CreateStreamer("QuantizedGraphStreamer");
-      if (!reader) return Status::InternalError("missing QG streamer");
-      rc = reader->init(meta, {});
-      if (!rc) rc = reader->open(raw.storage_);
-      runner = std::move(reader);
+      if (!streamer) return Status::InternalError("missing QG streamer");
+      rc = streamer->init(meta, {});
+      if (!rc) rc = streamer->open(raw.storage_);
+      runner = std::move(streamer);
     }
     if (rc) return native_status(rc);
     if (runner->stats().loaded_count() != size_t(raw.get_doc_count()))
