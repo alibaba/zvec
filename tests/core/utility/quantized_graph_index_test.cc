@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <random>
 #include <gtest/gtest.h>
 #include <zvec/core/framework/index_factory.h>
@@ -105,6 +106,26 @@ struct File {
     std::remove(name.c_str());
   }
 };
+
+TEST(QuantizedGraphCodecBuilder, InvalidTrainingDataReturnsStatus) {
+  ArrayGraph source(false, false);
+  QuantizedGraphEncodingOptions options;
+  options.codec = QuantizedGraphEncodingOptions::Codec::Global;
+  QuantizedGraphCodecBuilder::Result model;
+  model.data = "previous";
+  auto train = [&](size_t count) {
+    return QuantizedGraphCodecBuilder::train(source, count, source.dimension,
+                                            false, options, model);
+  };
+
+  EXPECT_EQ(IndexError_InvalidArgument, train(0));
+  source.count = 0;
+  EXPECT_EQ(IndexError_Mismatch, train(1));
+  source.count = 1;
+  source.floats[0] = std::numeric_limits<float>::infinity();
+  EXPECT_EQ(IndexError_Mismatch, train(1));
+  EXPECT_EQ("previous", model.data);
+}
 
 class IndependentQuantizedGraph : public testing::TestWithParam<unsigned> {};
 

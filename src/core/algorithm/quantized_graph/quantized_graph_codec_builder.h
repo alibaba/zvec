@@ -17,13 +17,14 @@
 #include <cmath>
 #include <limits>
 #include <random>
-#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include <rabitqlib/third/Eigen/Eigenvalues>
 #include <turbo/preprocessor/quantized_graph_rotator/quantized_graph_rotator.h>
+#include <zvec/core/framework/index_error.h>
 #include "quantized_graph_encoding_options.h"
 #include "quantized_graph_neighbors.h"
 #include "quantized_graph_sq8_center.h"
@@ -40,12 +41,13 @@ class QuantizedGraphCodecBuilder {
   };
 
   template <class Graph>
-  static Result train(const Graph &graph, size_t docs, size_t dimension,
-                      bool cosine, const QuantizedGraphEncodingOptions &options) {
+  static int train(const Graph &graph, size_t docs, size_t dimension,
+                   bool cosine, const QuantizedGraphEncodingOptions &options,
+                   Result &out) {
     using Options = QuantizedGraphEncodingOptions;
     if (!options.valid() || !dimension || dimension > 4096 || !docs ||
         docs >= UINT32_MAX)
-      throw std::invalid_argument("invalid codec training options or shape");
+      return IndexError_InvalidArgument;
     if (options.codec == Options::Codec::RaBitQ) {
       Result rabitq;
       if (options.rotation_views != 1) {
@@ -60,41 +62,40 @@ class QuantizedGraphCodecBuilder {
                            sizeof(views));
       }
 
-      return rabitq;
+      out = std::move(rabitq);
+      return 0;
     }
 
-    auto read_vector = [&](uint32_t id) {
+    auto read_vector = [&](uint32_t id, std::vector<float> &values) {
       typename Graph::Vector raw;
       if (id >= docs || !graph.valid(id) || graph.get_vector(id, raw) ||
           !raw.data())
-        throw std::domain_error("unreadable codec training vector");
+        return false;
 
       const auto *v = static_cast<const float *>(raw.data());
-      std::vector<float> out(v, v + dimension);
+      values.assign(v, v + dimension);
       double norm = 0;
-      for (float x : out) {
-        if (!std::isfinite(x))
-          throw std::domain_error("nonfinite codec training vector");
+      for (float x : values) {
+        if (!std::isfinite(x)) return false;
         norm += double(x) * x;
       }
 
-      if (norm > std::numeric_limits<float>::max() / 16.)
-        throw std::domain_error("codec training norm overflows FP32");
-      return out;
+      return norm <= std::numeric_limits<float>::max() / 16.;
     };
 
     std::unordered_map<uint32_t, std::vector<uint32_t>> neighbor_cache;
     std::vector<float> selection_cache;
-    auto neighbors = [&](uint32_t id) -> const std::vector<uint32_t> & {
+    auto neighbors = [&](uint32_t id) -> const std::vector<uint32_t> * {
       auto it = neighbor_cache.find(id);
-      if (it != neighbor_cache.end()) return it->second;
+      if (it != neighbor_cache.end()) return &it->second;
 
-      const auto center = read_vector(id);
+      std::vector<float> center;
+      if (!read_vector(id, center)) return nullptr;
       std::vector<uint32_t> selected;
       if (SelectQuantizedGraphNeighbors(graph, id, center.data(), dimension, 32,
                                         selected, selection_cache))
-        throw std::domain_error("cannot sample codec training neighbors");
-      return neighbor_cache.emplace(id, std::move(selected)).first->second;
+        return nullptr;
+      return &neighbor_cache.emplace(id, std::move(selected)).first->second;
     };
 
     struct Row {
@@ -105,7 +106,7 @@ class QuantizedGraphCodecBuilder {
     std::vector<uint32_t> live;
     for (uint32_t id = 0; id < docs; ++id)
       if (graph.valid(id)) live.push_back(id);
-    if (live.empty()) throw std::domain_error("no live codec training vectors");
+    if (live.empty()) return IndexError_Mismatch;
 
     std::vector<Row> rows;
     const size_t wanted = std::min(live.size(), options.training_samples);
@@ -119,14 +120,17 @@ class QuantizedGraphCodecBuilder {
       if (used.count(id)) continue;
 
       Row row;
-      row.neighbors = neighbors(id);
+      const auto *direct = neighbors(id);
+      if (!direct) return IndexError_Mismatch;
+      row.neighbors = *direct;
       for (size_t trial = 0;
            trial < 1024 && row.proxies.size() < 8 && !row.neighbors.empty();
            ++trial) {
-        const auto &child =
+        const auto *child =
             neighbors(row.neighbors[random() % row.neighbors.size()]);
-        if (child.empty()) continue;
-        const uint32_t target = child[random() % child.size()];
+        if (!child) return IndexError_Mismatch;
+        if (child->empty()) continue;
+        const uint32_t target = (*child)[random() % child->size()];
         if (target != id &&
             std::find(row.neighbors.begin(), row.neighbors.end(), target) ==
                 row.neighbors.end() &&
@@ -138,13 +142,13 @@ class QuantizedGraphCodecBuilder {
       // Small or disconnected graphs may not have eight distinct two-hop
       // proxies. Their direct neighbors still provide valid training pairs.
       if (row.proxies.empty()) row.proxies = row.neighbors;
-      row.center = read_vector(id);
+      if (!read_vector(id, row.center)) return IndexError_Mismatch;
       if (!cosine) {
         std::vector<uint8_t> codes(dimension);
         float error, norm, offset, scale;
         if (!SQ8Center::encode(row.center.data(), dimension, codes.data(),
                                error, norm, offset, scale))
-          throw std::domain_error("invalid codec training center");
+          return IndexError_Mismatch;
         SQ8Center::decode(codes.data(), dimension, row.center.data(), offset,
                           scale);
       }
@@ -153,7 +157,7 @@ class QuantizedGraphCodecBuilder {
       rows.push_back(std::move(row));
     }
 
-    if (rows.empty()) throw std::domain_error("no live codec training vectors");
+    if (rows.empty()) return IndexError_Mismatch;
 
     Eigen::VectorXd mean = Eigen::VectorXd::Zero(dimension);
     for (const auto &row : rows)
@@ -163,6 +167,7 @@ class QuantizedGraphCodecBuilder {
     Eigen::MatrixXd centers(rows.size(), dimension);
     Eigen::MatrixXd neighbor_means(rows.size(), dimension);
     double b = 0, c = 0;
+    std::vector<float> vector;
     for (size_t i = 0; i < rows.size(); ++i) {
       const auto &row = rows[i];
       Eigen::VectorXd center(dimension);
@@ -173,7 +178,7 @@ class QuantizedGraphCodecBuilder {
 
       Eigen::MatrixXd r(dimension, row.neighbors.size());
       for (size_t j = 0; j < row.neighbors.size(); ++j) {
-        const auto vector = read_vector(row.neighbors[j]);
+        if (!read_vector(row.neighbors[j], vector)) return IndexError_Mismatch;
         for (size_t d = 0; d < dimension; ++d) r(d, j) = vector[d] - center[d];
       }
 
@@ -183,7 +188,7 @@ class QuantizedGraphCodecBuilder {
       const Eigen::VectorXd ru = r.transpose() * u;
 
       for (uint32_t proxy : row.proxies) {
-        const auto vector = read_vector(proxy);
+        if (!read_vector(proxy, vector)) return IndexError_Mismatch;
         Eigen::VectorXd s(dimension);
         for (size_t d = 0; d < dimension; ++d) s[d] = vector[d];
         if (cosine && s.norm() > 0) s.normalize();
@@ -204,7 +209,7 @@ class QuantizedGraphCodecBuilder {
     }
 
     if (!std::isfinite(b) || !std::isfinite(c))
-      throw std::domain_error("nonfinite codec training objective");
+      return IndexError_Mismatch;
 
     Result result;
     result.samples = rows.size();
@@ -263,7 +268,7 @@ class QuantizedGraphCodecBuilder {
           delta.transpose() * delta / rows.size();
       Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eig(covariance);
       if (eig.info() != Eigen::Success || !eig.eigenvectors().allFinite())
-        throw std::runtime_error("codec eigendecomposition failed");
+        return IndexError_Runtime;
 
       const uint32_t rank = options.rank;
       std::vector<float> basis(rank * padded);
@@ -299,7 +304,8 @@ class QuantizedGraphCodecBuilder {
       put(basis.data(), basis.size() * sizeof(float));
     }
 
-    return result;
+    out = std::move(result);
+    return 0;
   }
 
  private:

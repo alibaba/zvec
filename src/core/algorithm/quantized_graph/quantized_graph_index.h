@@ -257,14 +257,18 @@ class QuantizedGraphIndex {
     if (!options.valid()) return IndexError_InvalidArgument;
     if (!QuantizedGraphSupported()) return IndexError_Unsupported;
     try {
-      const auto result = fp16
-                              ? QuantizedGraphCodecBuilder::train(
-                                    quantized_graph_detail::DecodedGraph<Graph>{
-                                        source, dimension},
-                                    count, dimension, cosine, options)
-                              : QuantizedGraphCodecBuilder::train(
-                                    source, count, dimension, cosine, options);
-      data = result.data;
+      QuantizedGraphCodecBuilder::Result result;
+      const int ret =
+          fp16 ? QuantizedGraphCodecBuilder::train(
+                     quantized_graph_detail::DecodedGraph<Graph>{source, dimension},
+                     count, dimension, cosine, options, result)
+               : QuantizedGraphCodecBuilder::train(source, count, dimension,
+                                                   cosine, options, result);
+      if (ret != 0) {
+        LOG_ERROR("Quantized graph codec training failed: %d", ret);
+        return ret;
+      }
+      data = std::move(result.data);
       LOG_INFO(
           "QuantizedGraph codec trained: samples=%zu lambda=%.9g "
           "rank_energy=%.6f "
