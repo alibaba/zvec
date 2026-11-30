@@ -71,12 +71,14 @@ class QuantizedGraphRotator {
     for (size_t view = 0; view < views_; ++view) {
       float *part = out.data() + view * base_padded_;
       std::copy_n(values, dimension_, part);
+
       for (size_t pass = 0; pass < kPasses; ++pass) {
         const float *signs =
             signs_.data() + pass * padded_ + view * base_padded_;
         if (!quantized_graph_mul(signs, part, base_padded_)) {
           for (size_t i = 0; i < base_padded_; ++i) part[i] *= signs[i];
         }
+
         if (base_padded_ == 768) {
           if (fast_query && quantized_graph_hadamard768(part)) continue;
           // Paley H12 tensor Sylvester H64: H H^T = 768 I.
@@ -93,6 +95,7 @@ class QuantizedGraphRotator {
                   }
             }
           }
+
           static constexpr int8_t h[12][12] = {
               {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
               {1, -1, -1, 1, -1, -1, -1, 1, 1, 1, -1, 1},
@@ -119,6 +122,7 @@ class QuantizedGraphRotator {
           std::copy(mixed.begin(), mixed.end(), part);
           continue;
         }
+
         if (!quantized_graph_hadamard(part, base_padded_)) {
           for (size_t stride = 1; stride < base_padded_; stride *= 2) {
             for (size_t offset = 0; offset < base_padded_;

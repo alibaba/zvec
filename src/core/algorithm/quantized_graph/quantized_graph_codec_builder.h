@@ -339,6 +339,7 @@ class QuantizedGraphCodecBuilder {
         const Eigen::VectorXd norms = centers.rowwise().squaredNorm();
         Eigen::MatrixXd sums = Eigen::MatrixXd::Zero(8, dim);
         size_t counts[8]{};
+
         for (size_t i = 0; i < kSamples; ++i) {
           size_t label = 0;
           double score = -std::numeric_limits<double>::infinity();

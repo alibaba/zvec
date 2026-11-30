@@ -112,6 +112,7 @@ class QuantizedGraphIndex {
         max_neighbors > 256 || max_neighbors % 32 ||
         stored_vector_bytes < dimension * (fp16 ? 2 : 4))
       return IndexError_InvalidArgument;
+
     std::optional<Codec> quantizer;
     const int ret = Codec::create(dimension, cosine, quantizer, quantizer_data);
     if (ret != 0) return ret;
@@ -163,6 +164,7 @@ class QuantizedGraphIndex {
                   const ailego::Params &page_params = {}) {
     if (!QuantizedGraphSupported()) return IndexError_Unsupported;
     if (!segment) return IndexError_NoExist;
+
     SnapshotReader read{segment};
     SnapshotHeader header{};
     if (!read(header.data(), sizeof(header)) || header[0] != kSnapshotMagic ||
@@ -179,6 +181,7 @@ class QuantizedGraphIndex {
       std::string quantizer_data(size_t(header[7]), '\0');
       if (!read(quantizer_data.data(), quantizer_data.size()))
         return IndexError_ReadData;
+
       std::shared_ptr<QuantizedGraphIndex> index;
       int ret =
           create(dimension, size_t(header[6]), cosine, stored_vector_bytes,
@@ -186,11 +189,13 @@ class QuantizedGraphIndex {
       if (ret != 0)
         return ret == IndexError_InvalidArgument ? IndexError_InvalidFormat
                                                  : ret;
+
       ret = index->graph_.load(source, count, read, read.remaining(),
                                page_params);
       if (ret != 0) return ret;
       if (read.remaining() != 0 || read.crc != segment->data_crc())
         return IndexError_InvalidFormat;
+
       out = std::move(index);
       return 0;
     } catch (const std::bad_alloc &e) {
@@ -248,6 +253,7 @@ class QuantizedGraphIndex {
                          std::string &quantizer_data) {
     if (!options.valid()) return IndexError_InvalidArgument;
     if (!QuantizedGraphSupported()) return IndexError_Unsupported;
+
     try {
       QuantizedGraphCodecBuilder::Result result;
       const int ret =
@@ -260,6 +266,7 @@ class QuantizedGraphIndex {
         LOG_ERROR("Quantized graph codec training failed: %d", ret);
         return ret;
       }
+
       quantizer_data = std::move(result.data);
       LOG_INFO(
           "QuantizedGraph codec trained: samples=%zu lambda=%.9g "
@@ -291,6 +298,7 @@ class QuantizedGraphIndex {
         dimension > 4096 || !count || count > uint32_t(INT32_MAX) ||
         !turbo::QuantizedGraphRotator::valid_views(rotation_views))
       return IndexError_InvalidArgument;
+
     try {
       typename Graph::Vector block;
       std::array<float, 4096> decoded;
@@ -315,6 +323,7 @@ class QuantizedGraphIndex {
             return static_cast<const float *>(block.data());
           });
       if (ret != 0) return ret;
+
       Builder::Options options;
       options.projected = projected;
       options.seed = seed;
@@ -322,6 +331,7 @@ class QuantizedGraphIndex {
       Builder::Model model;
       ret = Builder::train(training, options, model);
       if (ret != 0) return ret;
+
       std::ostringstream out(std::ios::out | std::ios::binary);
       ret = model.write(out);
       if (ret != 0) return ret;

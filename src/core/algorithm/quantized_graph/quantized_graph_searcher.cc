@@ -99,15 +99,18 @@ int QuantizedGraphSearcher::load(IndexStorage::Pointer storage,
                                  IndexMetric::Pointer metric) {
   if (!QuantizedGraphSupported()) return IndexError_Unsupported;
   if (!storage) return IndexError_InvalidArgument;
+
   QuantizedGraphSearcherEntity next;
   int rc = next.load(*storage);
   if (rc) return rc;
+
   const size_t dim = next.data()->dimension;
   const bool cosine = next.data()->cosine;
   IndexMeta meta(IndexMeta::DT_FP32, dim);
   if (cosine) meta.set_metric("Cosine", 0, ailego::Params{});
   if (metric && metric->name() != meta.metric_name())
     return IndexError_InvalidArgument;
+
   auto exact =
       IndexFactory::CreateMetric(cosine ? "InnerProduct" : "SquaredEuclidean");
   if (!exact || exact->init(meta, {})) return IndexError_Unsupported;
@@ -116,6 +119,7 @@ int QuantizedGraphSearcher::load(IndexStorage::Pointer storage,
     dist(a, b, d, v);
     if (cosine) *v += 1.f;
   };
+
   meta_ = std::move(meta);
   entity_ = std::move(next);
   stats_.set_loaded_count(entity_.keys().size());
@@ -141,11 +145,13 @@ int QuantizedGraphSearcher::search_impl(const void *v, const IndexQueryMeta &m,
       m.data_type() != IndexMeta::DT_FP32 ||
       m.element_size() != meta_.element_size())
     return IndexError_InvalidArgument;
+
   c->docs.resize(count);
   for (uint32_t i = 0; i < count; ++i) {
     auto &docs = c->docs[i];
     docs.clear();
     if (!c->topk()) continue;
+
     const float *q = static_cast<const float *>(v) + i * c->dimension;
     double norm = 0;
     const double limit = std::sqrt(double(std::numeric_limits<float>::max()) /
@@ -161,6 +167,7 @@ int QuantizedGraphSearcher::search_impl(const void *v, const IndexQueryMeta &m,
       for (auto &x : c->normalized) x *= scale;
       q = c->normalized.data();
     }
+
     QuantizedGraphQuery::Filter filter;
     if (c->filter().is_valid())
       filter = [this, c](uint32_t id) {
@@ -171,6 +178,7 @@ int QuantizedGraphSearcher::search_impl(const void *v, const IndexQueryMeta &m,
                        c->capacity, c->options, 0, std::move(filter));
     if (!rc) rc = entity_.index()->search(*entity_.data(), c->query);
     if (rc) return rc;
+
     for (auto &hit : c->query.results()) {
       if (docs.size() == c->topk()) break;
       if (!c->threshold_set() || hit.second <= c->threshold())

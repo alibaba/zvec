@@ -67,6 +67,7 @@ bool quantized_graph_h8_lut(const float *q, size_t dimension, size_t block,
       !ailego::internal::CpuFeatures::static_flags_.AVX512VL ||
       (block != 6 && block != 8) || code_dim % 16)
     return false;
+
   float range = 0, total_min = 0;
   for (size_t group = 0; group < code_dim / 4; ++group) {
     const size_t offset = group * block;
@@ -75,6 +76,7 @@ bool quantized_graph_h8_lut(const float *q, size_t dimension, size_t block,
       const size_t active = std::min(block, dimension - offset);
       input = _mm256_maskz_loadu_ps(__mmask8((1u << active) - 1), q + offset);
     }
+
     __m512 value = _mm512_broadcast_f32x8(input);
     __m512 other = _mm512_shuffle_ps(value, value, 0xB1);
     value =
@@ -88,12 +90,14 @@ bool quantized_graph_h8_lut(const float *q, size_t dimension, size_t block,
     value = _mm512_castsi512_ps(_mm512_mask_xor_epi32(
         _mm512_castps_si512(value), 0xFF00, _mm512_castps_si512(value),
         _mm512_set1_epi32(int32_t(0x80000000u))));
+
     const float hi = _mm512_reduce_max_ps(value);
     total_min -= hi;
     range = std::max(range, 2 * hi);
     _mm512_storeu_ps(scratch + group * 16,
                      _mm512_add_ps(value, _mm512_set1_ps(hi)));
   }
+
   *delta = range > 0 ? range / 255 : 1;
   *sum_min = total_min;
   const __m512 inv = _mm512_set1_ps(1 / *delta);
@@ -175,6 +179,7 @@ bool quantized_graph_block_mean_distance(const float *q, const float *mean,
       b = _mm512_fmadd_pd(y, y, b);
     }
   }
+
   double sum = _mm512_reduce_add_pd(_mm512_add_pd(a, b));
   for (; i < n; ++i) {
     if (cosine)
@@ -195,6 +200,7 @@ bool quantized_graph_block_lut(const float *q, size_t dimension,
   if (!quantized_graph_avx512_available() || !block || !code_dim ||
       code_dim % 16)
     return false;
+
   const size_t groups = code_dim / 4;
   float range = 0, total_min = 0;
   for (size_t group = 0; group < groups; ++group) {
@@ -203,6 +209,7 @@ bool quantized_graph_block_lut(const float *q, size_t dimension,
     for (size_t d = 0; d < block && offset + d < dimension; ++d)
       value = _mm512_fmadd_ps(_mm512_set1_ps(q[offset + d]),
                               _mm512_loadu_ps(book + d * 16), value);
+
     const float lo = _mm512_reduce_min_ps(value),
                 hi = _mm512_reduce_max_ps(value);
     total_min += lo;
@@ -210,6 +217,7 @@ bool quantized_graph_block_lut(const float *q, size_t dimension,
     _mm512_storeu_ps(scratch + group * 16,
                      _mm512_sub_ps(value, _mm512_set1_ps(lo)));
   }
+
   *delta = range > 0 ? range / 255 : 1;
   *sum_min = total_min;
   const __m512 inv = _mm512_set1_ps(1 / *delta);
@@ -285,6 +293,7 @@ bool quantized_graph_hadamard(float *v, size_t padded_dim) {
     for (size_t i = 0; i < padded_dim; i += 16)
       _mm512_storeu_ps(v + i, hadamard16(_mm512_loadu_ps(v + i)));
   }
+
   for (size_t stride = first_stride; stride < padded_dim; stride *= 2)
     for (size_t offset = 0; offset < padded_dim; offset += 2 * stride)
       for (size_t i = 0; i < stride; i += 16) {
@@ -299,6 +308,7 @@ bool quantized_graph_hadamard(float *v, size_t padded_dim) {
 bool quantized_graph_hadamard768(float *v) {
   if (!quantized_graph_avx512_available()) return false;
   for (size_t block = 0; block < 12; ++block) hadamard64(v + block * 64);
+
   for (size_t k = 0; k < 64; k += 16) {
     const __m512 x0 = _mm512_loadu_ps(v + 0 + k);
     const __m512 x1 = _mm512_loadu_ps(v + 64 + k);
@@ -312,6 +322,7 @@ bool quantized_graph_hadamard768(float *v) {
     const __m512 x9 = _mm512_loadu_ps(v + 576 + k);
     const __m512 x10 = _mm512_loadu_ps(v + 640 + k);
     const __m512 x11 = _mm512_loadu_ps(v + 704 + k);
+
     const __m512 x12 = _mm512_add_ps(x0, x1);
     const __m512 x13 = _mm512_add_ps(x2, x3);
     const __m512 x14 = _mm512_add_ps(x4, x5);
@@ -338,6 +349,7 @@ bool quantized_graph_hadamard768(float *v) {
     const __m512 x35 = _mm512_sub_ps(x13, x23);
     const __m512 x36 = _mm512_add_ps(x18, x20);
     const __m512 x37 = _mm512_sub_ps(x14, x21);
+
     {
       __m512 sum = x24;
       sum = _mm512_add_ps(sum, x25);

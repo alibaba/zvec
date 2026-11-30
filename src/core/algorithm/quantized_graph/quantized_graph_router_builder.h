@@ -173,6 +173,7 @@ class QuantizedGraphRouterBuilder {
         if (!out) return IndexError_WriteData;
         if (!group.count || group.count > kWidth)
           return IndexError_InvalidFormat;
+
         std::array<float, kWidth> scales{}, offsets{}, mean_dot{};
         std::vector<uint8_t> codes(kWidth * stride);
         const Vector zero(dim);

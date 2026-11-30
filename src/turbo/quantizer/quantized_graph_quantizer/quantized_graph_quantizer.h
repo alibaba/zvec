@@ -51,6 +51,7 @@ class QuantizedGraphBlockQuantizer {
     try {
       if (quantizer_data.size() > kMaxModelBytes)
         return core::IndexError_InvalidFormat;
+
       QuantizedGraphBlockQuantizer codec(cosine);
       const int rotation_ret = codec.rotation_.init(dimension);
       if (rotation_ret != 0) return rotation_ret;
@@ -59,6 +60,7 @@ class QuantizedGraphBlockQuantizer {
         if (ret != 0) return ret;
         codec.quantizer_data_ = quantizer_data;
       }
+
       out = std::move(codec);
       return 0;
     } catch (const std::bad_alloc &) {
@@ -101,6 +103,7 @@ class QuantizedGraphBlockQuantizer {
              char *codes) const {
     if (count > kBatchSize) return core::IndexError_InvalidArgument;
     if (!count) return 0;
+
     if (!block_dim_) {
       rabitqlib::quant::quantize_qg_batch(vectors, center, count, encoded_dim(),
                                           codes, rabitqlib::METRIC_L2);
@@ -112,6 +115,7 @@ class QuantizedGraphBlockQuantizer {
       }
       return 0;
     }
+
     const size_t dim = encoded_dim(), bytes = code_dim_ / 8;
     std::vector<float> a(dim);
     double delta2 = 0;
@@ -121,6 +125,7 @@ class QuantizedGraphBlockQuantizer {
       delta2 += delta * delta;
     }
     double correction = lambda_ * (1 - lambda_) * delta2;
+
     if (rank_) {
       std::vector<float> residual(dim), z(rank_), decoded(rank_);
       for (size_t d = 0; d < dim; ++d) {
@@ -128,17 +133,20 @@ class QuantizedGraphBlockQuantizer {
         for (size_t i = 0; i < count; ++i) mean += vectors[i * dim + d];
         residual[d] = float(mean / count - a[d]);
       }
+
       rank_project(residual.data(), z.data());
       float maximum = 0;
       for (float value : z) maximum = std::max(maximum, std::abs(value));
       const float scale = std::max(1.f, maximum / 32752.f);
       for (float &value : z) value /= scale;
+
       std::vector<uint16_t> packed(rank_);
       ailego::FloatHelper::ToFP16(z.data(), rank_, packed.data());
       ailego::FloatHelper::ToFP32(packed.data(), rank_, decoded.data());
       const float factors[4] = {scale, 0, 0, 0};
       std::memcpy(codes, factors, 16);
       std::memcpy(codes + 16, packed.data(), rank_ * 2);
+
       for (float &value : decoded) value *= scale;
       double norm_difference = 0;
       for (size_t d = 0; d < dim; ++d) {
@@ -149,11 +157,13 @@ class QuantizedGraphBlockQuantizer {
         a[d] = float(double(previous) + delta);
         norm_difference += double(a[d]) * a[d] - double(previous) * previous;
       }
+
       // ||q-a||^2 = mixed_distance - 2*q^T*U*z - K + norm_difference.
       // Fold the query-independent terms into the existing additive factor.
       correction -= norm_difference;
       codes += anchor_bytes();
     }
+
     std::vector<uint8_t> compact(count * bytes, 0);
     std::vector<double> residual(dim);
     rabitqlib::QGBatchDataMap<float> batch(codes, code_dim_);
@@ -165,6 +175,7 @@ class QuantizedGraphBlockQuantizer {
         norm2 += residual[d] * residual[d];
         a_dot_r += a[d] * residual[d];
       }
+
       const double alpha = std::sqrt(norm2 / dim);
       double r_dot_b = 0, a_dot_b = 0;
       for (size_t group = 0; group < groups_; ++group) {
@@ -182,6 +193,7 @@ class QuantizedGraphBlockQuantizer {
             label = j;
           }
         }
+
         compact[i * bytes + group / 2] |=
             uint8_t(label << ((group & 1) ? 0 : 4));
         for (size_t d = 0; d < active; ++d) {
@@ -190,6 +202,7 @@ class QuantizedGraphBlockQuantizer {
           a_dot_b += a[offset + d] * word;
         }
       }
+
       if (norm2 != 0 && !(r_dot_b > 0)) return core::IndexError_Mismatch;
       // Radial calibration makes r orthogonal to the reconstruction error.
       const double beta = norm2 == 0 ? 0 : norm2 / r_dot_b;
@@ -198,6 +211,7 @@ class QuantizedGraphBlockQuantizer {
                         : norm2 + 2 * beta * a_dot_b - correction);
       batch.f_rescale()[i] = float((cosine_ ? -1 : -2) * beta);
     }
+
     rabitqlib::fastscan::pack_codes(code_dim_, compact.data(), count,
                                     batch.bin_code());
     return 0;
@@ -209,6 +223,7 @@ class QuantizedGraphBlockQuantizer {
       query.rank_query.resize(rank_);
       rank_project(query.rotated.data(), query.rank_query.data());
     }
+
     if (!block_dim_) {
       query.lookup.reset(query.rotated.data(), quantized_dim());
       return;
@@ -216,10 +231,12 @@ class QuantizedGraphBlockQuantizer {
     query.lookup.reset_block(query.rotated.data(), encoded_dim(),
                              columns_.data(), block_dim_, code_dim_,
                              structured_);
+
     if (quantized_graph_block_mean_distance(query.rotated.data(), mean_.data(),
                                             encoded_dim(), cosine_,
                                             &query.mean_distance))
       return;
+
     double value = 0;
     for (size_t d = 0; d < encoded_dim(); ++d) {
       if (cosine_)
@@ -237,6 +254,7 @@ class QuantizedGraphBlockQuantizer {
     float navigation = block_dim_ ? (1 - lambda_) * center_distance +
                                         lambda_ * query.mean_distance
                                   : center_distance;
+
     if (rank_) {
       float dot = 0, scale;
       std::memcpy(&scale, codes, 4);
@@ -254,6 +272,7 @@ class QuantizedGraphBlockQuantizer {
       navigation -= (cosine_ ? 1.f : 2.f) * scale * dot;
       codes += anchor_bytes();
     }
+
     query.lookup.set_g_add(navigation);
     query.lookup.set_priority_bonus(
         cosine_ && uncertainty_bonus > 0
@@ -276,6 +295,7 @@ class QuantizedGraphBlockQuantizer {
         (header[1] != 1 && header[1] != 2) || header[2] != dimension ||
         !std::isfinite(lambda_) || lambda_ < 0 || lambda_ > 1)
       return core::IndexError_InvalidFormat;
+
     if (header[1] == 2) {
       uint32_t views = 0;
       input.read(reinterpret_cast<char *>(&views), sizeof(views));
@@ -284,6 +304,7 @@ class QuantizedGraphBlockQuantizer {
       const int ret = rotation_.init(dimension, views);
       if (ret != 0) return ret;
     }
+
     if (header[4] == 0) {
       if (header[1] != 2 || header[3] != 0 || lambda_ != 0 ||
           input.peek() != std::char_traits<char>::eof())
@@ -294,6 +315,7 @@ class QuantizedGraphBlockQuantizer {
         (header[3] != 2 && header[3] != 3 && header[3] != 4 && header[3] != 6 &&
          header[3] != 8))
       return core::IndexError_InvalidFormat;
+
     block_dim_ = header[3];
     groups_ = (encoded_dim() + block_dim_ - 1) / block_dim_;
     code_dim_ = ((groups_ * 4 + 63) / 64) * 64;
@@ -303,6 +325,7 @@ class QuantizedGraphBlockQuantizer {
                dimension * sizeof(float));
     input.read(reinterpret_cast<char *>(words_.data()),
                words_.size() * sizeof(float));
+
     if (header[4] == 3) {
       uint32_t rank = 0;
       input.read(reinterpret_cast<char *>(&rank), 4);
@@ -315,10 +338,12 @@ class QuantizedGraphBlockQuantizer {
       for (float value : rank_basis_)
         if (!std::isfinite(value)) return core::IndexError_InvalidFormat;
     }
+
     if (!input || input.peek() != std::char_traits<char>::eof())
       return core::IndexError_InvalidFormat;
     for (float v : mean)
       if (!std::isfinite(v)) return core::IndexError_InvalidFormat;
+
     columns_.resize(words_.size());
     double total = 0;
     for (size_t i = 0; i < 16; ++i) {
@@ -332,6 +357,7 @@ class QuantizedGraphBlockQuantizer {
       word_norm2_[i] = norm;
       total += norm;
     }
+
     structured_ = block_dim_ == 6 || block_dim_ == 8;
     for (size_t j = 0; j < 16 && structured_; ++j)
       for (size_t d = 0; d < block_dim_; ++d) {
@@ -340,6 +366,7 @@ class QuantizedGraphBlockQuantizer {
             (j < 8 ? 1.f : -1.f);
         if (words_[j * block_dim_ + d] != expected) structured_ = false;
       }
+
     bonus_scale_ = float(2 * std::sqrt(total / (16 * block_dim_)));
     rotation_.rotate(mean.data(), mean_);
     return 0;
@@ -349,6 +376,7 @@ class QuantizedGraphBlockQuantizer {
     if (quantized_graph_rank_project(rank_basis_.data(), input, rank_,
                                      encoded_dim(), out))
       return;
+
     for (size_t j = 0; j < rank_; ++j) {
       double value = 0;
       for (size_t d = 0; d < encoded_dim(); ++d)

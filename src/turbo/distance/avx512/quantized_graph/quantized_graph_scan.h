@@ -50,6 +50,7 @@ QuantizedGraphScan(const uint8_t *codes, const uint8_t *lut, size_t dimension,
       a2 = _mm512_add_epi16(a2, hi);
       a3 = _mm512_add_epi16(a3, _mm512_srli_epi16(hi, 8));
     }
+
     a0 = _mm512_sub_epi16(a0, _mm512_slli_epi16(a1, 8));
     a2 = _mm512_sub_epi16(a2, _mm512_slli_epi16(a3, 8));
     const __m512i r0 = _mm512_add_epi16(_mm512_mask_blend_epi64(0xF0, a0, a1),

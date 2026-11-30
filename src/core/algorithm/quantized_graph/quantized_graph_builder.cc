@@ -141,6 +141,7 @@ class VamanaGraph {
     const size_t workers = std::min(n, opts_.threads);
     std::vector<Context> contexts;
     for (size_t i = 0; i < workers; ++i) contexts.emplace_back(n);
+
     std::vector<uint32_t> order(n);
     std::iota(order.begin(), order.end(), uint32_t{0});
     std::mt19937 random(opts_.seed);
@@ -149,6 +150,7 @@ class VamanaGraph {
       const float alpha = pass == 0 ? 1.f : 1.2f;
       std::atomic<size_t> next{0};
       std::atomic<int> error{0};
+
       auto worker = [&](size_t part) {
         try {
           while (!error.load()) {
@@ -162,6 +164,7 @@ class VamanaGraph {
           error.store(IndexError_Runtime);
         }
       };
+
       std::vector<std::thread> pool;
       try {
         for (size_t i = 0; i < workers; ++i) pool.emplace_back(worker, i);
@@ -214,6 +217,7 @@ class VamanaGraph {
       std::push_heap(ctx.frontier.begin(), ctx.frontier.end(),
                      std::greater<Candidate>());
     };
+
     insert(entry_);
     while (!ctx.frontier.empty()) {
       const auto current = ctx.frontier.front();
@@ -340,10 +344,12 @@ int QuantizedGraphBuilder::train(IndexThreads::Pointer,
 int QuantizedGraphBuilder::build(IndexThreads::Pointer,
                                  IndexHolder::Pointer h) {
   if (!compatible(h)) return IndexError_InvalidArgument;
+
   const auto n = h->count(), dim = h->dimension();
   std::vector<uint64_t> keys;
   std::vector<float> rows(n * dim);
   keys.reserve(n);
+
   auto it = h->create_iterator();
   if (!it) return IndexError_ReadData;
   for (; it->is_valid(); it->next()) {
@@ -353,6 +359,7 @@ int QuantizedGraphBuilder::build(IndexThreads::Pointer,
     keys.push_back(it->key());
   }
   if (it->status() || keys.size() != n) return IndexError_ReadData;
+
   if (!std::is_sorted(keys.begin(), keys.end())) {
     std::vector<size_t> order(n);
     std::iota(order.begin(), order.end(), 0);
@@ -364,6 +371,7 @@ int QuantizedGraphBuilder::build(IndexThreads::Pointer,
     rows.swap(sorted);
     std::sort(keys.begin(), keys.end());
   }
+
   int rc = build(std::move(rows), dim, meta_.metric_name() == "Cosine",
                  options_, entity_, std::move(keys));
   if (rc) return rc;
@@ -385,6 +393,7 @@ int QuantizedGraphBuilder::build(std::vector<float> vectors, size_t dimension,
     if (!keys.empty() && (keys.size() != vectors.size() / dimension ||
                           !entity.unique_keys(keys)))
       return IndexError_InvalidArgument;
+
     std::string quantizer_data, router_data;
     std::shared_ptr<QuantizedGraphIndex> index;
     auto owned = std::make_shared<QuantizedGraphData>();
@@ -392,6 +401,7 @@ int QuantizedGraphBuilder::build(std::vector<float> vectors, size_t dimension,
     data.dimension = dimension;
     data.cosine = cosine;
     data.vectors = std::move(vectors);
+
     const double limit =
         std::sqrt(double(std::numeric_limits<float>::max()) / (16 * dimension));
     for (size_t id = 0; id < data.size(); ++id) {
@@ -415,11 +425,13 @@ int QuantizedGraphBuilder::build(std::vector<float> vectors, size_t dimension,
     if (!distance) return IndexError_Unsupported;
     int ret = VamanaGraph(data, options, distance).build();
     if (ret != 0) return ret;
+
     auto encoding = options.encoding;
     encoding.threads = options.threads;
     ret = QuantizedGraphIndex::train_codec(data, data.size(), dimension, cosine,
                                            false, encoding, quantizer_data);
     if (ret != 0) return ret;
+
     if (options.router_anchors) {
       ret = QuantizedGraphIndex::train_router(
           data, data.size(), dimension, cosine, options.router_anchors,
@@ -427,12 +439,14 @@ int QuantizedGraphBuilder::build(std::vector<float> vectors, size_t dimension,
           router_data, false, encoding.rotation_views);
       if (ret != 0) return ret;
     }
+
     ret = QuantizedGraphIndex::create(dimension, encoding.max_neighbors, cosine,
                                       dimension * sizeof(float), router_data,
                                       index, false, quantizer_data);
     if (ret != 0) return ret;
     ret = index->build(data, data.size(), options.threads, options.page_params);
     if (ret != 0) return ret;
+
     entity.data_ = std::move(owned);
     entity.index_ = std::move(index);
     entity.keys_ = std::move(keys);

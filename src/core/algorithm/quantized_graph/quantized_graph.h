@@ -547,6 +547,7 @@ int QuantizedGraph<Codec>::build(const Graph &entity, size_t doc_cnt,
         first_error.store(IndexError_Runtime);
       }
     };
+
     std::vector<std::thread> pool;
     try {
       pool.reserve(nthreads);
@@ -560,6 +561,7 @@ int QuantizedGraph<Codec>::build(const Graph &entity, size_t doc_cnt,
     for (auto &t : pool) t.join();
     return first_error.load();
   };
+
   int ret = run_workers(worker);
   if (ret != 0) return ret;
 
@@ -738,6 +740,7 @@ int QuantizedGraph<Codec>::search_impl(NodeId entry, const Graph &entity,
             block->center_offset, block->center_scale, block->center_mean_dot,
             index.center_shift_norm2_);
         navigation_center = estimate;
+
         float lower = IntegerCenter::lower_bound(
             estimate, integer_query, block->center_error,
             block->center_residual_norm, block->center_coded_norm,
@@ -752,6 +755,7 @@ int QuantizedGraph<Codec>::search_impl(NodeId entry, const Graph &entity,
             block->center_coded_norm, reconstructed);
         navigation_center = float(double(estimate) + block->center_mean_dot -
                                   block->center_norm2);
+
         const float lower = IntegerCenter::l2_lower_bound(
             reconstructed, integer_query, block->center_error,
             block->center_coded_norm, index.dimension_);

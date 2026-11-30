@@ -31,6 +31,7 @@ bool write_part(IndexStorage &store, const char *name, Emit emit) {
   };
   if (!emit(count) || store.append(name, std::max<size_t>(bytes, 1)) != 0)
     return false;
+
   auto seg = store.get(name);
   if (!seg) return false;
   uint32_t crc = 0;
@@ -42,6 +43,7 @@ bool write_part(IndexStorage &store, const char *name, Emit emit) {
     crc = ailego::Crc32c::Hash(p, n, crc);
     return true;
   };
+
   if (!emit(write) || pos != bytes || seg->resize(bytes) != bytes) return false;
   seg->update_data_crc(crc);
   return true;
@@ -54,6 +56,7 @@ bool read_part(IndexStorage &s, const char *name, size_t max_count,
   constexpr auto width = sizeof(typename Buffer::value_type);
   if (!seg || seg->data_size() % width || seg->data_size() / width > max_count)
     return false;
+
   out.resize(seg->data_size() / width);
   if (out.empty()) return seg->data_crc() == 0;
   QuantizedGraphIndex::SnapshotReader reader{seg};
@@ -66,11 +69,13 @@ int serialize(const QuantizedGraphEntity &entity,
   if (!entity.index() || !entity.data() || !entity.data()->size() ||
       (!keys.empty() && keys.size() != entity.data()->size()))
     return IndexError_InvalidArgument;
+
   auto write_buffer = [&](const char *name, const auto &values) {
     return part(name, [&](auto &write) {
       return write(values.data(), values.size() * sizeof(*values.data()));
     });
   };
+
   if (keys.empty() ||
       *std::max_element(keys.begin(), keys.end()) <= UINT32_MAX) {
     std::vector<uint32_t> compact(entity.data()->size());
@@ -82,6 +87,7 @@ int serialize(const QuantizedGraphEntity &entity,
       return IndexError_WriteData;
   } else if (!write_buffer(QuantizedGraphIndex::kKeys64Segment, keys))
     return IndexError_WriteData;
+
   if (!write_buffer(QuantizedGraphIndex::kVectorsSegment,
                     entity.data()->vectors) ||
       !write_buffer(QuantizedGraphIndex::kOffsetsSegment,
@@ -101,6 +107,7 @@ int dump_snapshot(const QuantizedGraphEntity &entity,
   if (!dumper || !entity.index()) return IndexError_InvalidArgument;
   int rc = IndexHelper::SerializeToDumper(meta, dumper.get());
   if (rc) return rc;
+
   return serialize(entity, keys, [&](const char *name, auto emit) {
     QuantizedGraphIndex::SnapshotWriter write{dumper};
     if (!emit(write)) return false;
@@ -137,11 +144,13 @@ int QuantizedGraphEntity::save(const std::string &path,
   if (!data_ || !index_ || path.empty() ||
       (!keys.empty() && (keys.size() != data_->size() || !unique_keys(keys))))
     return IndexError_InvalidArgument;
+
   IndexMeta meta(IndexMeta::DT_FP32, data_->dimension);
   if (data_->cosine) meta.set_metric("Cosine", 0, ailego::Params{});
   meta.set_builder("QuantizedGraphBuilder", 0, build_params_);
   meta.set_searcher("QuantizedGraphSearcher", 0, ailego::Params{});
   meta.set_streamer("QuantizedGraphStreamer", 0, ailego::Params{});
+
   auto dumper = IndexFactory::CreateDumper("FileDumper");
   if (!dumper) return IndexError_NoExist;
   int rc = dumper->init({});
@@ -174,6 +183,7 @@ int QuantizedGraphSearcherEntity::load(IndexStorage &s,
       header[0] != QuantizedGraphIndex::kSnapshotMagic || header[2] == 0 ||
       header[2] > 4096 || header[4] > 1)
     return IndexError_InvalidFormat;
+
   const size_t dim = header[2];
   const bool cosine = header[4];
   std::vector<uint64_t> keys;
@@ -188,6 +198,7 @@ int QuantizedGraphSearcherEntity::load(IndexStorage &s,
     return IndexError_InvalidFormat;
   const auto n = keys.size();
   if (!unique_keys(keys)) return IndexError_InvalidFormat;
+
   auto data = std::make_shared<QuantizedGraphData>();
   data->dimension = dim;
   data->cosine = cosine;
@@ -205,15 +216,18 @@ int QuantizedGraphSearcherEntity::load(IndexStorage &s,
       !read_part(s, QuantizedGraphIndex::kRouterSegment, size_t{1} << 30,
                  router_data))
     return IndexError_InvalidFormat;
+
   for (size_t i = 0; i < n; ++i)
     if (data->offsets[i + 1] - data->offsets[i] > 256)
       return IndexError_InvalidFormat;
   for (auto edge : data->edges)
     if (edge >= n) return IndexError_InvalidFormat;
+
   std::shared_ptr<QuantizedGraphIndex> graph;
   int rc = QuantizedGraphIndex::load(*data, n, dim, cosine, dim * sizeof(float),
                                      router_data, false, segment, graph, pages);
   if (rc) return rc;
+
   data_ = std::move(data);
   index_ = std::move(graph);
   keys_ = std::move(keys);
@@ -227,18 +241,21 @@ int QuantizedGraphSearcherEntity::open(const std::string &path,
   if (!storage) return IndexError_NoExist;
   int rc = storage->init({});
   if (rc || (rc = storage->open(path, false))) return rc;
+
   IndexMeta meta;
   if ((rc = IndexHelper::DeserializeFromStorage(storage.get(), &meta)))
     return rc;
   if (!QuantizedGraphSupportsMeta(meta) ||
       meta.searcher_name() != "QuantizedGraphSearcher")
     return IndexError_InvalidFormat;
+
   QuantizedGraphSearcherEntity next;
   if ((rc = next.load(*storage, pages))) return rc;
   if (meta.dimension() != next.data_->dimension ||
       (meta.metric_name() == "Cosine") != next.data_->cosine)
     return IndexError_InvalidFormat;
   if ((rc = storage->close())) return rc;
+
   next.build_params_ = meta.builder_params();
   *this = std::move(next);
   return 0;

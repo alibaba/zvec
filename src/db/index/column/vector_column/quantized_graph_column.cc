@@ -102,6 +102,7 @@ Status QuantizedGraphColumn::build(const FieldSchema &field,
   auto rows = raw.create_index_provider();
   if (!rows) return Status::InternalError("missing raw row provider");
   if (!rows->count()) return Status::OK();
+
   auto builder = std::dynamic_pointer_cast<core::QuantizedGraphBuilder>(
       core::IndexFactory::CreateBuilder("QuantizedGraphBuilder"));
   if (!builder) return Status::InternalError("missing QG builder");
@@ -129,6 +130,7 @@ Status QuantizedGraphColumn::search_ids(const void *vector,
   std::fill_n(ids, k, -1);
   if (scores) std::fill_n(scores, k, std::numeric_limits<float>::quiet_NaN());
   if (!runner_) return Status::OK();
+
   const auto settings =
       std::make_tuple(p->capacity, p->margin, p->bucket_width,
                       p->max_expansions, p->route_beam, p->uncertainty_bonus);
@@ -145,6 +147,7 @@ Status QuantizedGraphColumn::search_ids(const void *vector,
     scratch.owner = runner_;
     scratch.previous.reset();
   }
+
   auto &ctx = scratch.context;
   ctx->set_topk(k);
   if (!scratch.previous || *scratch.previous != settings) {
@@ -159,12 +162,14 @@ Status QuantizedGraphColumn::search_ids(const void *vector,
     if (rc) return native_status(rc);
     scratch.previous = settings;
   }
+
   if (filter)
     ctx->set_filter(
         [filter](uint64_t key) { return filter->is_filtered(key); });
   int rc = runner_->search_impl(vector, query_meta_, ctx);
   ctx->reset_filter();
   if (rc) return native_status(rc);
+
   size_t i = 0;
   for (const auto &doc : ctx->result()) {
     ids[i] = doc.key();
@@ -203,6 +208,7 @@ Result<IndexResults::Ptr> QuantizedGraphColumn::search(
   if (params.group_by || params.refiner_param)
     return tl::make_unexpected(
         Status::NotSupported("grouping or external refinement for QG"));
+
   std::vector<int64_t> ids(params.topk);
   std::vector<float> scores(params.topk);
   auto filter = params.filter;
@@ -218,10 +224,12 @@ Result<IndexResults::Ptr> QuantizedGraphColumn::search(
           return !keys.count(k) || (filter && filter->is_filtered(k));
         });
   }
+
   auto status =
       search_ids(vector, params.query_params, params.topk,
                  allowed ? allowed.get() : filter, ids.data(), scores.data());
   if (!status.ok()) return tl::make_unexpected(status);
+
   core::IndexDocumentList docs;
   std::vector<std::string> vectors;
   for (size_t i = 0; i < ids.size() && ids[i] >= 0; ++i) {
