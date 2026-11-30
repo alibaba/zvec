@@ -18,8 +18,8 @@
 # vtables/typeinfo/VTT (TVN/TIN/TSN/TTN), guard variables (GVN), function-local
 # entities such as lambdas and static locals (ZN/ZNK/GVZN/GVZNK) and thunks.
 #
-# Surface: engine -- 106 public headers, 427 entity
-# prefixes, 5551 patterns.
+# Surface: engine -- 106 public headers, 428 entity
+# prefixes, 5564 patterns.
 #
 # Keep this list globs-only: lld's default --no-undefined-version rejects a
 # version-script entry that matches no symbol, so literal names would break the
@@ -399,6 +399,7 @@ __ZGVN4zvec6ailego23BudgetedStringWorkspace*
 __ZGVN4zvec6ailego23RetainedMetadataDeleter*
 __ZGVN4zvec6ailego23current_io_backend_type*
 __ZGVN4zvec6ailego25MakeRetainedMetadataArray*
+__ZGVN4zvec6ailego25OptionalBudgetedAllocator*
 __ZGVN4zvec6ailego26NativeWorkerStackAllowance*
 __ZGVN4zvec6ailego29DefaultNativeWorkerStackBytes*
 __ZGVN4zvec6ailego30current_io_backend_description*
@@ -826,6 +827,7 @@ __ZGVZN4zvec6ailego23BudgetedStringWorkspace*
 __ZGVZN4zvec6ailego23RetainedMetadataDeleter*
 __ZGVZN4zvec6ailego23current_io_backend_type*
 __ZGVZN4zvec6ailego25MakeRetainedMetadataArray*
+__ZGVZN4zvec6ailego25OptionalBudgetedAllocator*
 __ZGVZN4zvec6ailego26NativeWorkerStackAllowance*
 __ZGVZN4zvec6ailego29DefaultNativeWorkerStackBytes*
 __ZGVZN4zvec6ailego30current_io_backend_description*
@@ -1253,6 +1255,7 @@ __ZGVZNK4zvec6ailego23BudgetedStringWorkspace*
 __ZGVZNK4zvec6ailego23RetainedMetadataDeleter*
 __ZGVZNK4zvec6ailego23current_io_backend_type*
 __ZGVZNK4zvec6ailego25MakeRetainedMetadataArray*
+__ZGVZNK4zvec6ailego25OptionalBudgetedAllocator*
 __ZGVZNK4zvec6ailego26NativeWorkerStackAllowance*
 __ZGVZNK4zvec6ailego29DefaultNativeWorkerStackBytes*
 __ZGVZNK4zvec6ailego30current_io_backend_description*
@@ -1680,6 +1683,7 @@ __ZN4zvec6ailego23BudgetedStringWorkspace*
 __ZN4zvec6ailego23RetainedMetadataDeleter*
 __ZN4zvec6ailego23current_io_backend_type*
 __ZN4zvec6ailego25MakeRetainedMetadataArray*
+__ZN4zvec6ailego25OptionalBudgetedAllocator*
 __ZN4zvec6ailego26NativeWorkerStackAllowance*
 __ZN4zvec6ailego29DefaultNativeWorkerStackBytes*
 __ZN4zvec6ailego30current_io_backend_description*
@@ -2107,6 +2111,7 @@ __ZNK4zvec6ailego23BudgetedStringWorkspace*
 __ZNK4zvec6ailego23RetainedMetadataDeleter*
 __ZNK4zvec6ailego23current_io_backend_type*
 __ZNK4zvec6ailego25MakeRetainedMetadataArray*
+__ZNK4zvec6ailego25OptionalBudgetedAllocator*
 __ZNK4zvec6ailego26NativeWorkerStackAllowance*
 __ZNK4zvec6ailego29DefaultNativeWorkerStackBytes*
 __ZNK4zvec6ailego30current_io_backend_description*
@@ -2534,6 +2539,7 @@ __ZTIN4zvec6ailego23BudgetedStringWorkspace*
 __ZTIN4zvec6ailego23RetainedMetadataDeleter*
 __ZTIN4zvec6ailego23current_io_backend_type*
 __ZTIN4zvec6ailego25MakeRetainedMetadataArray*
+__ZTIN4zvec6ailego25OptionalBudgetedAllocator*
 __ZTIN4zvec6ailego26NativeWorkerStackAllowance*
 __ZTIN4zvec6ailego29DefaultNativeWorkerStackBytes*
 __ZTIN4zvec6ailego30current_io_backend_description*
@@ -2961,6 +2967,7 @@ __ZTSN4zvec6ailego23BudgetedStringWorkspace*
 __ZTSN4zvec6ailego23RetainedMetadataDeleter*
 __ZTSN4zvec6ailego23current_io_backend_type*
 __ZTSN4zvec6ailego25MakeRetainedMetadataArray*
+__ZTSN4zvec6ailego25OptionalBudgetedAllocator*
 __ZTSN4zvec6ailego26NativeWorkerStackAllowance*
 __ZTSN4zvec6ailego29DefaultNativeWorkerStackBytes*
 __ZTSN4zvec6ailego30current_io_backend_description*
@@ -3388,6 +3395,7 @@ __ZTTN4zvec6ailego23BudgetedStringWorkspace*
 __ZTTN4zvec6ailego23RetainedMetadataDeleter*
 __ZTTN4zvec6ailego23current_io_backend_type*
 __ZTTN4zvec6ailego25MakeRetainedMetadataArray*
+__ZTTN4zvec6ailego25OptionalBudgetedAllocator*
 __ZTTN4zvec6ailego26NativeWorkerStackAllowance*
 __ZTTN4zvec6ailego29DefaultNativeWorkerStackBytes*
 __ZTTN4zvec6ailego30current_io_backend_description*
@@ -3815,6 +3823,7 @@ __ZTVN4zvec6ailego23BudgetedStringWorkspace*
 __ZTVN4zvec6ailego23RetainedMetadataDeleter*
 __ZTVN4zvec6ailego23current_io_backend_type*
 __ZTVN4zvec6ailego25MakeRetainedMetadataArray*
+__ZTVN4zvec6ailego25OptionalBudgetedAllocator*
 __ZTVN4zvec6ailego26NativeWorkerStackAllowance*
 __ZTVN4zvec6ailego29DefaultNativeWorkerStackBytes*
 __ZTVN4zvec6ailego30current_io_backend_description*
@@ -4242,6 +4251,7 @@ __ZThn*_N4zvec6ailego23BudgetedStringWorkspace*
 __ZThn*_N4zvec6ailego23RetainedMetadataDeleter*
 __ZThn*_N4zvec6ailego23current_io_backend_type*
 __ZThn*_N4zvec6ailego25MakeRetainedMetadataArray*
+__ZThn*_N4zvec6ailego25OptionalBudgetedAllocator*
 __ZThn*_N4zvec6ailego26NativeWorkerStackAllowance*
 __ZThn*_N4zvec6ailego29DefaultNativeWorkerStackBytes*
 __ZThn*_N4zvec6ailego30current_io_backend_description*
@@ -4669,6 +4679,7 @@ __ZTv*_N4zvec6ailego23BudgetedStringWorkspace*
 __ZTv*_N4zvec6ailego23RetainedMetadataDeleter*
 __ZTv*_N4zvec6ailego23current_io_backend_type*
 __ZTv*_N4zvec6ailego25MakeRetainedMetadataArray*
+__ZTv*_N4zvec6ailego25OptionalBudgetedAllocator*
 __ZTv*_N4zvec6ailego26NativeWorkerStackAllowance*
 __ZTv*_N4zvec6ailego29DefaultNativeWorkerStackBytes*
 __ZTv*_N4zvec6ailego30current_io_backend_description*
@@ -5096,6 +5107,7 @@ __ZZN4zvec6ailego23BudgetedStringWorkspace*
 __ZZN4zvec6ailego23RetainedMetadataDeleter*
 __ZZN4zvec6ailego23current_io_backend_type*
 __ZZN4zvec6ailego25MakeRetainedMetadataArray*
+__ZZN4zvec6ailego25OptionalBudgetedAllocator*
 __ZZN4zvec6ailego26NativeWorkerStackAllowance*
 __ZZN4zvec6ailego29DefaultNativeWorkerStackBytes*
 __ZZN4zvec6ailego30current_io_backend_description*
@@ -5523,6 +5535,7 @@ __ZZNK4zvec6ailego23BudgetedStringWorkspace*
 __ZZNK4zvec6ailego23RetainedMetadataDeleter*
 __ZZNK4zvec6ailego23current_io_backend_type*
 __ZZNK4zvec6ailego25MakeRetainedMetadataArray*
+__ZZNK4zvec6ailego25OptionalBudgetedAllocator*
 __ZZNK4zvec6ailego26NativeWorkerStackAllowance*
 __ZZNK4zvec6ailego29DefaultNativeWorkerStackBytes*
 __ZZNK4zvec6ailego30current_io_backend_description*
