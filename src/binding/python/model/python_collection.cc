@@ -148,9 +148,11 @@ static py::object query_vector_ids(
     for (py::ssize_t i = 0; i < rows; ++i, row += dim) {
       query.target_.clause_ = VectorViewClause{
           {reinterpret_cast<const char *>(row), dim * sizeof(float)}, {}, {}};
-      auto result = unwrap_expected(collection.query_internal_ids(query, return_scores));
+      auto result =
+          unwrap_expected(collection.query_internal_ids(query, return_scores));
       id = std::copy(result.ids.begin(), result.ids.end(), id);
-      if (score) score = std::copy(result.scores.begin(), result.scores.end(), score);
+      if (score)
+        score = std::copy(result.scores.begin(), result.scores.end(), score);
     }
   }
   if (scores) return py::make_tuple(std::move(ids), std::move(*scores));
@@ -424,8 +426,9 @@ other query shapes use regular Query semantics. Use ResolveInternalIds to
 convert IDs to user primary keys.
 )doc")
       .def("QueryInternalIds", &query_vector_ids, py::arg("schema"),
-           py::arg("field_name"), py::arg("vectors").noconvert(), py::arg("topk"),
-           py::arg("param"), py::arg("filter"), py::arg("return_scores"))
+           py::arg("field_name"), py::arg("vectors").noconvert(),
+           py::arg("topk"), py::arg("param"), py::arg("filter"),
+           py::arg("return_scores"))
       .def(
           "ResolveInternalIds",
           [](const Collection &self, const std::vector<int64_t> &ids) {

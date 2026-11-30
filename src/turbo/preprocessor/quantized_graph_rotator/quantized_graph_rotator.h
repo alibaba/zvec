@@ -16,11 +16,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <random>
 #include <new>
+#include <random>
 #include <vector>
-#include <zvec/core/framework/index_error.h>
 #include <turbo/distance/common/quantized_graph_kernels.h>
+#include <zvec/core/framework/index_error.h>
 
 namespace zvec::turbo {
 class QuantizedGraphRotator {

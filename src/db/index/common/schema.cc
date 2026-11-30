@@ -49,8 +49,8 @@ std::unordered_set<DataType> support_sparse_vector_type = {
 };
 
 std::unordered_set<IndexType> support_dense_vector_index = {
-    IndexType::FLAT,  IndexType::HNSW,       IndexType::HNSW_RABITQ,
-    IndexType::IVF,   IndexType::IVF_RABITQ, IndexType::DISKANN,
+    IndexType::FLAT,   IndexType::HNSW,           IndexType::HNSW_RABITQ,
+    IndexType::IVF,    IndexType::IVF_RABITQ,     IndexType::DISKANN,
     IndexType::VAMANA, IndexType::QUANTIZED_GRAPH};
 
 std::unordered_set<IndexType> support_sparse_vector_index = {IndexType::FLAT,
@@ -147,9 +147,9 @@ Status FieldSchema::validate() const {
               "]: QUANTIZED_GRAPH requires QuantizedGraphIndexParams");
         }
         if (data_type_ != DataType::VECTOR_FP32 || dimension_ > 4096) {
-          return Status::InvalidArgument(
-              "Invalid schema for field[", name_,
-              "]: QUANTIZED_GRAPH requires FP32 vectors with dimension 1..4096");
+          return Status::InvalidArgument("Invalid schema for field[", name_,
+                                         "]: QUANTIZED_GRAPH requires FP32 "
+                                         "vectors with dimension 1..4096");
         }
       }
       if (index_params_->type() == IndexType::HNSW_RABITQ ||

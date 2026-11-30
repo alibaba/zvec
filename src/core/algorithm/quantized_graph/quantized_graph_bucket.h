@@ -23,8 +23,8 @@
 #include <cstdint>
 #include <limits>
 #include <new>
-#include <zvec/core/framework/index_error.h>
 #include <vector>
+#include <zvec/core/framework/index_error.h>
 
 namespace zvec::core {
 

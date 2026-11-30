@@ -15,7 +15,6 @@
 #include <gtest/gtest.h>
 
 #if ZVEC_QUANTIZED_GRAPH_SUPPORTED
-#include "algorithm/quantized_graph/quantized_graph_index.h"
 #include <unistd.h>
 #include <cmath>
 #include <cstdio>
@@ -25,6 +24,7 @@
 #include <set>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_flow.h>
+#include "algorithm/quantized_graph/quantized_graph_index.h"
 #include "algorithm/quantized_graph/quantized_graph_query.h"
 
 namespace zvec::core {
@@ -133,7 +133,8 @@ TEST(QuantizedGraphFramework, ValidateBuildOptions) {
   EXPECT_EQ(IndexError_InvalidArgument, init("seed", uint64_t{1} << 32));
   EXPECT_EQ(IndexError_InvalidArgument, init("encoding.center_weight", true));
   EXPECT_EQ(IndexError_InvalidArgument, init("encoding.rotation_view", 1));
-  EXPECT_EQ(IndexError_InvalidArgument, init("encoding.codec", std::string("unknown")));
+  EXPECT_EQ(IndexError_InvalidArgument,
+            init("encoding.codec", std::string("unknown")));
   ailego::Params old;
   old.set("options", std::string("{}"));
   EXPECT_EQ(IndexError_InvalidArgument, builder.init(meta, old));
@@ -203,8 +204,9 @@ TEST(QuantizedGraphFramework, BuildDumpAndQueryThroughBothReaders) {
     const auto &saved = flow.meta().builder_params();
     EXPECT_FALSE(saved.has("options"));
     EXPECT_EQ(1u, saved.get_as_uint32("zvec.quantized_graph.builder.threads"));
-    EXPECT_EQ(weight, saved.get_as_double(
-                          "zvec.quantized_graph.builder.encoding.center_weight"));
+    EXPECT_EQ(weight,
+              saved.get_as_double(
+                  "zvec.quantized_graph.builder.encoding.center_weight"));
     auto ctx = flow.create_context();
     ctx->set_topk(3);
     ASSERT_EQ(0, flow.search<IndexMeta::DT_FP32>(x.data(), dim, 2, ctx));
@@ -249,7 +251,8 @@ TEST_P(RawQuantizedGraph, BuildsAndSearchesWithoutAnotherIndex) {
   if (variant & 2) {
     config.encoding.codec = QuantizedGraphEncodingOptions::Codec::LowRank;
     config.encoding.block_dimension = 8;
-    config.encoding.codebook = QuantizedGraphEncodingOptions::Codebook::Gaussian;
+    config.encoding.codebook =
+        QuantizedGraphEncodingOptions::Codebook::Gaussian;
     config.encoding.rotation_views = 2;
   }
   if (variant & 4) config.router_anchors = 0;
@@ -325,8 +328,7 @@ namespace zvec::core {
 TEST(QuantizedGraphBuilder, ReportsUnsupportedBackend) {
   QuantizedGraphBuilderEntity result;
   QuantizedGraphBuilder::Options config;
-  EXPECT_EQ(IndexError_Unsupported,
-            result.build({}, 32, false, config));
+  EXPECT_EQ(IndexError_Unsupported, result.build({}, 32, false, config));
 }
 }  // namespace zvec::core
 #endif

@@ -105,9 +105,9 @@ Status QuantizedGraphColumn::build(const FieldSchema &field,
   auto builder = std::dynamic_pointer_cast<core::QuantizedGraphBuilder>(
       core::IndexFactory::CreateBuilder("QuantizedGraphBuilder"));
   if (!builder) return Status::InternalError("missing QG builder");
-  int rc = init_builder(
-      *builder, make_meta(field),
-      *std::static_pointer_cast<QuantizedGraphIndexParams>(field.index_params()));
+  int rc = init_builder(*builder, make_meta(field),
+                        *std::static_pointer_cast<QuantizedGraphIndexParams>(
+                            field.index_params()));
   if (!rc) rc = builder->build(rows);
   if (!rc) rc = builder->dump(*raw.storage_);
   if (rc) return native_status(rc);

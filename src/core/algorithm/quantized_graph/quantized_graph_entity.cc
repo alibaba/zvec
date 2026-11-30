@@ -11,13 +11,13 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-#include "quantized_graph_builder_entity.h"
+#include <unistd.h>
 #include <algorithm>
 #include <cstdio>
 #include <numeric>
-#include <unistd.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_helper.h>
+#include "quantized_graph_builder_entity.h"
 #include "quantized_graph_index.h"
 
 namespace zvec::core {
@@ -62,7 +62,7 @@ bool read_part(IndexStorage &s, const char *name, size_t max_count,
 
 template <class Part>
 int serialize(const QuantizedGraphEntity &built,
-                     const std::vector<uint64_t> &keys, Part part) {
+              const std::vector<uint64_t> &keys, Part part) {
   if (!built.index() || !built.data() || !built.data()->size() ||
       (!keys.empty() && keys.size() != built.data()->size()))
     return IndexError_InvalidArgument;
@@ -71,19 +71,22 @@ int serialize(const QuantizedGraphEntity &built,
       return write(values.data(), values.size() * sizeof(*values.data()));
     });
   };
-  if (keys.empty() || *std::max_element(keys.begin(), keys.end()) <= UINT32_MAX) {
+  if (keys.empty() ||
+      *std::max_element(keys.begin(), keys.end()) <= UINT32_MAX) {
     std::vector<uint32_t> compact(built.data()->size());
     if (keys.empty())
       std::iota(compact.begin(), compact.end(), uint32_t{0});
     else
       std::copy(keys.begin(), keys.end(), compact.begin());
-    if (!buffer(QuantizedGraphIndex::kKeysSegment, compact)) return IndexError_WriteData;
+    if (!buffer(QuantizedGraphIndex::kKeysSegment, compact))
+      return IndexError_WriteData;
   } else if (!buffer(QuantizedGraphIndex::kKeys64Segment, keys))
     return IndexError_WriteData;
   if (!buffer(QuantizedGraphIndex::kVectorsSegment, built.data()->vectors) ||
       !buffer(QuantizedGraphIndex::kOffsetsSegment, built.data()->offsets) ||
       !buffer(QuantizedGraphIndex::kEdgesSegment, built.data()->edges) ||
-      !buffer(QuantizedGraphIndex::kRouterSegment, built.index()->router_data()) ||
+      !buffer(QuantizedGraphIndex::kRouterSegment,
+              built.index()->router_data()) ||
       !part(QuantizedGraphIndex::kSnapshotSegment,
             [&](auto &write) { return built.index()->write_snapshot(write); }))
     return IndexError_WriteData;
@@ -91,8 +94,8 @@ int serialize(const QuantizedGraphEntity &built,
 }
 
 int dump_snapshot(const QuantizedGraphEntity &built,
-                       const std::vector<uint64_t> &keys, const IndexMeta &meta,
-                       const IndexDumper::Pointer &dumper) {
+                  const std::vector<uint64_t> &keys, const IndexMeta &meta,
+                  const IndexDumper::Pointer &dumper) {
   if (!dumper || !built.index()) return IndexError_InvalidArgument;
   int rc = IndexHelper::SerializeToDumper(meta, dumper.get());
   if (rc) return rc;
@@ -108,8 +111,8 @@ int dump_snapshot(const QuantizedGraphEntity &built,
 
 }  // namespace
 
-int QuantizedGraphBuilderEntity::dump(const IndexMeta &meta,
-                                     const IndexDumper::Pointer &dumper) const {
+int QuantizedGraphBuilderEntity::dump(
+    const IndexMeta &meta, const IndexDumper::Pointer &dumper) const {
   return dump_snapshot(*this, keys_, meta, dumper);
 }
 
@@ -127,8 +130,8 @@ bool QuantizedGraphEntity::unique_keys(const std::vector<uint64_t> &keys) {
   return std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end();
 }
 
-int QuantizedGraphEntity::save(
-    const std::string &path, const std::vector<uint64_t> &keys) const {
+int QuantizedGraphEntity::save(const std::string &path,
+                               const std::vector<uint64_t> &keys) const {
   if (!data_ || !index_ || path.empty() ||
       (!keys.empty() && (keys.size() != data_->size() || !unique_keys(keys))))
     return IndexError_InvalidArgument;
@@ -148,17 +151,19 @@ int QuantizedGraphEntity::save(
   struct Cleanup {
     const std::string &path;
 
-    ~Cleanup() { std::remove(path.c_str()); }
+    ~Cleanup() {
+      std::remove(path.c_str());
+    }
   } cleanup{tmp};
   if (::close(fd) != 0) return IndexError_CloseFile;
-  if ((rc = dumper->create(tmp)) || (rc = dump_snapshot(*this, keys, meta, dumper)) ||
-      (rc = dumper->close()))
+  if ((rc = dumper->create(tmp)) ||
+      (rc = dump_snapshot(*this, keys, meta, dumper)) || (rc = dumper->close()))
     return rc;
   return std::rename(tmp.c_str(), path.c_str()) ? IndexError_WriteData : 0;
 }
 
-int QuantizedGraphSearcherEntity::load(
-    IndexStorage &s, const ailego::Params &pages) {
+int QuantizedGraphSearcherEntity::load(IndexStorage &s,
+                                       const ailego::Params &pages) {
   auto segment = s.get(QuantizedGraphIndex::kSnapshotSegment);
   quantized_graph_detail::SnapshotHeader header{};
   if (!segment ||
@@ -172,10 +177,12 @@ int QuantizedGraphSearcherEntity::load(
   std::vector<uint64_t> keys;
   if (s.get(QuantizedGraphIndex::kKeysSegment)) {
     std::vector<uint32_t> compact;
-    if (!read_part(s, QuantizedGraphIndex::kKeysSegment, UINT32_MAX - 1, compact))
+    if (!read_part(s, QuantizedGraphIndex::kKeysSegment, UINT32_MAX - 1,
+                   compact))
       return IndexError_InvalidFormat;
     keys.assign(compact.begin(), compact.end());
-  } else if (!read_part(s, QuantizedGraphIndex::kKeys64Segment, UINT32_MAX - 1, keys))
+  } else if (!read_part(s, QuantizedGraphIndex::kKeys64Segment, UINT32_MAX - 1,
+                        keys))
     return IndexError_InvalidFormat;
   const auto n = keys.size();
   if (!unique_keys(keys)) return IndexError_InvalidFormat;
@@ -184,14 +191,17 @@ int QuantizedGraphSearcherEntity::load(
   data->cosine = cosine;
   std::string router_bytes;
   if (!n || n > SIZE_MAX / (dim * sizeof(float)) ||
-      !read_part(s, QuantizedGraphIndex::kVectorsSegment, n * dim, data->vectors) ||
+      !read_part(s, QuantizedGraphIndex::kVectorsSegment, n * dim,
+                 data->vectors) ||
       data->vectors.size() != n * dim ||
-      !read_part(s, QuantizedGraphIndex::kOffsetsSegment, n + 1, data->offsets) ||
+      !read_part(s, QuantizedGraphIndex::kOffsetsSegment, n + 1,
+                 data->offsets) ||
       data->offsets.size() != n + 1 ||
       !read_part(s, QuantizedGraphIndex::kEdgesSegment, n * 256, data->edges) ||
       data->offsets.front() != 0 ||
       data->offsets.back() != data->edges.size() ||
-      !read_part(s, QuantizedGraphIndex::kRouterSegment, size_t{1} << 30, router_bytes))
+      !read_part(s, QuantizedGraphIndex::kRouterSegment, size_t{1} << 30,
+                 router_bytes))
     return IndexError_InvalidFormat;
   for (size_t i = 0; i < n; ++i)
     if (data->offsets[i + 1] - data->offsets[i] > 256)
@@ -199,8 +209,9 @@ int QuantizedGraphSearcherEntity::load(
   for (auto edge : data->edges)
     if (edge >= n) return IndexError_InvalidFormat;
   std::shared_ptr<QuantizedGraphIndex> graph;
-  int rc = QuantizedGraphIndex::load(*data, n, dim, cosine, dim * sizeof(float),
-                                     router_bytes, false, segment, graph, pages);
+  int rc =
+      QuantizedGraphIndex::load(*data, n, dim, cosine, dim * sizeof(float),
+                                router_bytes, false, segment, graph, pages);
   if (rc) return rc;
   data_ = std::move(data);
   index_ = std::move(graph);
@@ -209,14 +220,15 @@ int QuantizedGraphSearcherEntity::load(
   return 0;
 }
 
-int QuantizedGraphSearcherEntity::open(
-    const std::string &path, const ailego::Params &pages) {
+int QuantizedGraphSearcherEntity::open(const std::string &path,
+                                       const ailego::Params &pages) {
   auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
   if (!storage) return IndexError_NoExist;
   int rc = storage->init({});
   if (rc || (rc = storage->open(path, false))) return rc;
   IndexMeta meta;
-  if ((rc = IndexHelper::DeserializeFromStorage(storage.get(), &meta))) return rc;
+  if ((rc = IndexHelper::DeserializeFromStorage(storage.get(), &meta)))
+    return rc;
   if (!QuantizedGraphSupportsMeta(meta) ||
       meta.searcher_name() != "QuantizedGraphSearcher")
     return IndexError_InvalidFormat;

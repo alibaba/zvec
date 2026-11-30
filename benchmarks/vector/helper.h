@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <algorithm>
 #include <sys/stat.h>
 #include <signal.h>
+#include <algorithm>
 #include <iomanip>
 #include <iostream>
 #include <mutex>
@@ -93,9 +93,9 @@ bool valid_dense_queries(const std::vector<std::vector<T>> &queries,
                          size_t dimension) {
   return !queries.empty() &&
          (!dimension || std::all_of(queries.begin(), queries.end(),
-                                   [dimension](const auto &query) {
-                                     return query.size() == dimension;
-                                   }));
+                                    [dimension](const auto &query) {
+                                      return query.size() == dimension;
+                                    }));
 }
 
 int parse_and_load_index_param(

@@ -17,16 +17,16 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <ios>
 #include <limits>
 #include <numeric>
 #include <ostream>
 #include <random>
-#include <ios>
-#include <zvec/core/framework/index_error.h>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 #include <turbo/distance/matrix.h>
+#include <zvec/core/framework/index_error.h>
 #include "turbo/preprocessor/quantized_graph_rotator/quantized_graph_rotator.h"
 #include "quantized_graph_router_format.h"
 
@@ -51,7 +51,7 @@ class QuantizedGraphRouterBuilder {
   // valid until its next call, or nullptr for an unreadable/deleted vector.
   template <class ReadVector>
   static int collect(uint64_t docs, size_t dimension, bool cosine,
-                      size_t anchors, Data &out, ReadVector read_vector) {
+                     size_t anchors, Data &out, ReadVector read_vector) {
     if (!docs || docs > uint64_t(INT32_MAX) || !dimension ||
         dimension > QuantizedGraphRouterFormat::kMaxDimension || !anchors ||
         anchors > kMaxAnchors)
@@ -81,8 +81,7 @@ class QuantizedGraphRouterBuilder {
 
       double norm = 0;
       for (size_t d = 0; d < dimension; ++d) {
-        if (!std::isfinite(v[d]))
-          return IndexError_Mismatch;
+        if (!std::isfinite(v[d])) return IndexError_Mismatch;
         sum[d] += v[d];
         norm += double(v[d]) * v[d];
       }
@@ -172,7 +171,8 @@ class QuantizedGraphRouterBuilder {
 
       for (const auto &group : groups) {
         if (!out) return IndexError_WriteData;
-        if (!group.count || group.count > kWidth) return IndexError_InvalidFormat;
+        if (!group.count || group.count > kWidth)
+          return IndexError_InvalidFormat;
         std::array<float, kWidth> scales{}, offsets{}, mean_dot{};
         std::vector<uint8_t> codes(kWidth * stride);
         const Vector zero(dim);
@@ -232,13 +232,11 @@ class QuantizedGraphRouterBuilder {
     for (size_t i = 0; i < data.ids.size(); ++i) {
       if (data.ids[i] >= data.docs || !seen.insert(data.ids[i]).second)
         return IndexError_InvalidArgument;
-      if (data.vectors[i].size() != dim)
-        return IndexError_InvalidArgument;
+      if (data.vectors[i].size() != dim) return IndexError_InvalidArgument;
 
       double norm = 0;
       for (float v : data.vectors[i]) {
-        if (!std::isfinite(v))
-          return IndexError_InvalidArgument;
+        if (!std::isfinite(v)) return IndexError_InvalidArgument;
         norm += double(v) * v;
       }
 
@@ -260,9 +258,8 @@ class QuantizedGraphRouterBuilder {
     const size_t projected = options.projected
                                  ? options.projected
                                  : std::max(size_t{1}, data.mean.size() / 2);
-    if (projected >
-        turbo::QuantizedGraphRotator::padded_dimension(data.mean.size(),
-                                                       options.rotation_views))
+    if (projected > turbo::QuantizedGraphRotator::padded_dimension(
+                        data.mean.size(), options.rotation_views))
       return IndexError_InvalidArgument;
 
     QuantizedGraphRouterBuilder builder(data, options);

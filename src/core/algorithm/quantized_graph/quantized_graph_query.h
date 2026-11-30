@@ -58,7 +58,8 @@ class QuantizedGraphQuery {
   }
 
   int reset(const float *query, uint32_t topk, size_t capacity,
-            const Options &options, uint64_t scan_limit = 0, Filter filter = {}) {
+            const Options &options, uint64_t scan_limit = 0,
+            Filter filter = {}) {
     query_ = nullptr;
     topk_ = 0;
     heap_.clear();

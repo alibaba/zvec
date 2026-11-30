@@ -18,14 +18,11 @@
 
 namespace zvec::core::qg_build_params {
 
-inline const std::string kPasses =
-    "zvec.quantized_graph.builder.passes";
-inline const std::string kThreads =
-    "zvec.quantized_graph.builder.threads";
+inline const std::string kPasses = "zvec.quantized_graph.builder.passes";
+inline const std::string kThreads = "zvec.quantized_graph.builder.threads";
 inline const std::string kSearchListSize =
     "zvec.quantized_graph.builder.search_list_size";
-inline const std::string kSeed =
-    "zvec.quantized_graph.builder.seed";
+inline const std::string kSeed = "zvec.quantized_graph.builder.seed";
 inline const std::string kRouterSeed =
     "zvec.quantized_graph.builder.router_seed";
 inline const std::string kRouterDimension =

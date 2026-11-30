@@ -11,9 +11,9 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-#include <gtest/gtest.h>
-#include <random>
 #include "algorithm/quantized_graph/quantized_graph_integer_center.h"
+#include <random>
+#include <gtest/gtest.h>
 #include "algorithm/quantized_graph/quantized_graph_integer_router.h"
 #include "algorithm/quantized_graph/quantized_graph_sq8_center.h"
 namespace zvec::core {

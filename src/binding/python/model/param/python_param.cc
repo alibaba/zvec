@@ -1118,25 +1118,27 @@ Examples:
   py::class_<QuantizedGraphIndexParams, VectorIndexParams,
              std::shared_ptr<QuantizedGraphIndexParams>>(
       m, "QuantizedGraphIndexParam")
-      .def(py::init([](MetricType metric_type, const py::dict &options,
-                       const py::kwargs &fields) {
-             py::dict config = options.attr("copy")();
-             for (const auto &field : fields) {
-               if (config.contains(field.first))
-                 throw py::value_error("duplicate QG build option: " +
-                                       py::str(field.first).cast<std::string>());
-               config[field.first] = field.second;
-             }
-             auto encoded = py::module_::import("json").attr("dumps")(
-                 config, py::arg("sort_keys") = true, py::arg("allow_nan") = false);
-             auto params = std::make_shared<QuantizedGraphIndexParams>(
-                 metric_type, encoded.cast<std::string>());
-             if (!fields.empty() && !params->build_config())
-               throw py::value_error("invalid QG build options");
-             return params;
-           }),
-           py::arg("metric_type") = MetricType::L2,
-           py::arg("options") = py::dict())
+      .def(
+          py::init([](MetricType metric_type, const py::dict &options,
+                      const py::kwargs &fields) {
+            py::dict config = options.attr("copy")();
+            for (const auto &field : fields) {
+              if (config.contains(field.first))
+                throw py::value_error("duplicate QG build option: " +
+                                      py::str(field.first).cast<std::string>());
+              config[field.first] = field.second;
+            }
+            auto encoded = py::module_::import("json").attr("dumps")(
+                config, py::arg("sort_keys") = true,
+                py::arg("allow_nan") = false);
+            auto params = std::make_shared<QuantizedGraphIndexParams>(
+                metric_type, encoded.cast<std::string>());
+            if (!fields.empty() && !params->build_config())
+              throw py::value_error("invalid QG build options");
+            return params;
+          }),
+          py::arg("metric_type") = MetricType::L2,
+          py::arg("options") = py::dict())
       .def("to_dict",
            [](const QuantizedGraphIndexParams &p) {
              py::dict d;
@@ -1569,10 +1571,10 @@ Attributes:
   py::class_<QuantizedGraphQueryParams, QueryParams,
              std::shared_ptr<QuantizedGraphQueryParams>>(
       m, "QuantizedGraphQueryParam")
-      .def(py::init(make_qg_query_params),
-           py::arg("capacity") = 128, py::arg("margin") = -1,
-           py::arg("bucket_width") = 0, py::arg("max_expansions") = 0,
-           py::arg("route_beam") = 1, py::arg("uncertainty_bonus") = 0)
+      .def(py::init(make_qg_query_params), py::arg("capacity") = 128,
+           py::arg("margin") = -1, py::arg("bucket_width") = 0,
+           py::arg("max_expansions") = 0, py::arg("route_beam") = 1,
+           py::arg("uncertainty_bonus") = 0)
       .def_readonly("capacity", &QuantizedGraphQueryParams::capacity)
       .def_readonly("margin", &QuantizedGraphQueryParams::margin)
       .def_readonly("bucket_width", &QuantizedGraphQueryParams::bucket_width)

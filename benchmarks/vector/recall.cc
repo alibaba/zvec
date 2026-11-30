@@ -1785,8 +1785,9 @@ int main(int argc, char *argv[]) {
     return -1;
   }
 
-  if (ground_truth_file.empty() && index->get_param()->index_type ==
-                                       core_interface::IndexType::kQuantizedGraph) {
+  if (ground_truth_file.empty() &&
+      index->get_param()->index_type ==
+          core_interface::IndexType::kQuantizedGraph) {
     LOG_ERROR("QG recall requires IndexCommon.GroundTruthFile");
     return -1;
   }
@@ -1802,7 +1803,8 @@ int main(int argc, char *argv[]) {
       if (recall_dense(query_type, thread_count, batch_count, top_k, gt_count,
                        query_file, first_sep, second_sep, ground_truth_file,
                        ground_truth_first_sep, ground_truth_second_sep, index,
-                       cases[case_id], index_dir, case_log_dir, filter_mode) != 0) {
+                       cases[case_id], index_dir, case_log_dir,
+                       filter_mode) != 0) {
         return -1;
       }
     } else if (retrieval_mode == RM_SPARSE) {

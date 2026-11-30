@@ -11,12 +11,12 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-#include <gtest/gtest.h>
+#include "algorithm/quantized_graph/quantized_graph_visit_set.h"
 #include <array>
 #include <limits>
 #include <random>
 #include <unordered_set>
-#include "algorithm/quantized_graph/quantized_graph_visit_set.h"
+#include <gtest/gtest.h>
 
 namespace zvec::core {
 TEST(QuantizedGraphVisitSet,

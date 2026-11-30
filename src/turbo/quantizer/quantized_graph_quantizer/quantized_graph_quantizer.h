@@ -19,11 +19,11 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <sstream>
 #include <new>
 #include <optional>
-#include <utility>
+#include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 #include <turbo/distance/common/quantized_graph_distance.h>
 #include <turbo/preprocessor/quantized_graph_rotator/quantized_graph_rotator.h>
@@ -98,7 +98,7 @@ class QuantizedGraphBlockQuantizer {
   }
 
   int encode(const float *center, const float *vectors, size_t count,
-              char *codes) const {
+             char *codes) const {
     if (count > kBatchSize) return core::IndexError_InvalidArgument;
     if (!count) return 0;
     if (!block_dim_) {
@@ -190,8 +190,7 @@ class QuantizedGraphBlockQuantizer {
           a_dot_b += a[offset + d] * word;
         }
       }
-      if (norm2 != 0 && !(r_dot_b > 0))
-        return core::IndexError_Mismatch;
+      if (norm2 != 0 && !(r_dot_b > 0)) return core::IndexError_Mismatch;
       // Radial calibration makes r orthogonal to the reconstruction error.
       const double beta = norm2 == 0 ? 0 : norm2 / r_dot_b;
       batch.f_add()[i] =
@@ -291,8 +290,8 @@ class QuantizedGraphBlockQuantizer {
       return 0;
     }
     if ((header[4] != 1 && header[4] != 3) ||
-        (header[3] != 2 && header[3] != 3 &&
-         header[3] != 4 && header[3] != 6 && header[3] != 8))
+        (header[3] != 2 && header[3] != 3 && header[3] != 4 && header[3] != 6 &&
+         header[3] != 8))
       return core::IndexError_InvalidFormat;
     block_dim_ = header[3];
     groups_ = (encoded_dim() + block_dim_ - 1) / block_dim_;

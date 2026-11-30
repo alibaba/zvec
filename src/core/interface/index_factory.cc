@@ -210,14 +210,16 @@ std::string IndexFactory::QueryParamSerializeToJson(const QueryParamType &param,
   IndexType index_type{IndexType::kNone};
   if constexpr (std::is_same_v<QueryParamType, FlatQueryParam>) {
     index_type = IndexType::kFlat;
-  } else if constexpr (std::is_same_v<QueryParamType, QuantizedGraphQueryParam>) {
+  } else if constexpr (std::is_same_v<QueryParamType,
+                                      QuantizedGraphQueryParam>) {
     index_type = IndexType::kQuantizedGraph;
     json_obj.set("capacity", ailego::JsonValue(param.capacity));
     json_obj.set("margin", ailego::JsonValue(param.margin));
     json_obj.set("bucket_width", ailego::JsonValue(param.bucket_width));
     json_obj.set("max_expansions", ailego::JsonValue(param.max_expansions));
     json_obj.set("route_beam", ailego::JsonValue(param.route_beam));
-    json_obj.set("uncertainty_bonus", ailego::JsonValue(param.uncertainty_bonus));
+    json_obj.set("uncertainty_bonus",
+                 ailego::JsonValue(param.uncertainty_bonus));
   } else if constexpr (std::is_same_v<QueryParamType, HNSWQueryParam>) {
     if (!omit_empty_value || param.ef_search != 0) {
       json_obj.set("ef_search", ailego::JsonValue(param.ef_search));
@@ -472,7 +474,8 @@ typename QueryParamType::Pointer IndexFactory::QueryParamDeserializeFromJson(
         LOG_ERROR("Failed to deserialize nprobe");
         return nullptr;
       }
-    } else if constexpr (std::is_same_v<QueryParamType, QuantizedGraphQueryParam>) {
+    } else if constexpr (std::is_same_v<QueryParamType,
+                                        QuantizedGraphQueryParam>) {
       if (index_type != IndexType::kQuantizedGraph) return nullptr;
       auto read_uint = [&](const char *key, uint32_t &out) {
         if (!json_obj.get(key, &tmp_json_value)) return true;
@@ -486,7 +489,8 @@ typename QueryParamType::Pointer IndexFactory::QueryParamDeserializeFromJson(
         return extract_value_from_json(json_obj, key, out, tmp_json_value);
       };
       if (!read_uint("capacity", param->capacity) || !param->capacity ||
-          !read_uint("route_beam", param->route_beam) || param->route_beam > 4 ||
+          !read_uint("route_beam", param->route_beam) ||
+          param->route_beam > 4 ||
           !read_uint("max_expansions", param->max_expansions) ||
           !read_float("margin", param->margin) ||
           !read_float("bucket_width", param->bucket_width) ||
@@ -538,7 +542,8 @@ template HNSWQueryParam::Pointer IndexFactory::QueryParamDeserializeFromJson<
     HNSWQueryParam>(const std::string &json_str);
 template IVFQueryParam::Pointer IndexFactory::QueryParamDeserializeFromJson<
     IVFQueryParam>(const std::string &json_str);
-template std::string IndexFactory::QueryParamSerializeToJson<QuantizedGraphQueryParam>(
+template std::string
+IndexFactory::QueryParamSerializeToJson<QuantizedGraphQueryParam>(
     const QuantizedGraphQueryParam &param, bool omit_empty_value);
 template QuantizedGraphQueryParam::Pointer
 IndexFactory::QueryParamDeserializeFromJson<QuantizedGraphQueryParam>(

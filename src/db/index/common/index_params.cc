@@ -13,13 +13,13 @@
 // limitations under the License.
 
 #include <mutex>
+#include <sstream>
 #include <type_traits>
 #include <zvec/ailego/encoding/json.h>
-#include "core/algorithm/quantized_graph/quantized_graph_params.h"
-#include <sstream>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/index_params.h>
 #include "ailego/internal/cpu_features.h"
+#include "core/algorithm/quantized_graph/quantized_graph_params.h"
 #if !RABITQ_SUPPORTED
 #include "core/algorithm/hnsw_rabitq/rabitq_params.h"
 #endif
@@ -178,9 +178,10 @@ std::optional<QuantizedGraphIndexParams::BuildConfig> decode_qg_config(
   ailego::JsonObject encoding;
   if (build.get("encoding", &encoding)) {
     build.unset("encoding");
-    qg::encoding_fields(config.encoding.emplace(), [&](const std::string &key, auto &value) {
-      read_qg_field(encoding, json_field_name(key), value);
-    });
+    qg::encoding_fields(config.encoding.emplace(),
+                        [&](const std::string &key, auto &value) {
+                          read_qg_field(encoding, json_field_name(key), value);
+                        });
   }
   if (!build.empty() || !encoding.empty()) return std::nullopt;
   return config;
@@ -194,9 +195,11 @@ std::string encode_qg_config(
   });
   if (config.encoding) {
     ailego::JsonObject encoding;
-    qg::encoding_fields(*config.encoding, [&](const std::string &key, const auto &value) {
-      if (value) encoding.set(json_field_name(key), ailego::JsonValue(*value));
-    });
+    qg::encoding_fields(
+        *config.encoding, [&](const std::string &key, const auto &value) {
+          if (value)
+            encoding.set(json_field_name(key), ailego::JsonValue(*value));
+        });
     build.set("encoding", ailego::JsonValue(encoding));
   }
   return ailego::JsonValue(build).as_json_string().as_stl_string();

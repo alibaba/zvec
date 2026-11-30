@@ -248,8 +248,8 @@ int QuantizedGraphBuilderEntity::build(std::vector<float> vectors,
     return IndexError_InvalidArgument;
 
   try {
-    if (!keys.empty() && (keys.size() != vectors.size() / dimension ||
-                          !unique_keys(keys)))
+    if (!keys.empty() &&
+        (keys.size() != vectors.size() / dimension || !unique_keys(keys)))
       return IndexError_InvalidArgument;
     std::string quantizer_data, router_data;
     std::shared_ptr<QuantizedGraphIndex> index;
@@ -293,12 +293,12 @@ int QuantizedGraphBuilderEntity::build(std::vector<float> vectors,
           router_data, false, encoding.rotation_views);
       if (ret != 0) return ret;
     }
-    ret = QuantizedGraphIndex::create(
-        dimension, encoding.max_neighbors, cosine, dimension * sizeof(float),
-        router_data, index, false, quantizer_data);
+    ret = QuantizedGraphIndex::create(dimension, encoding.max_neighbors, cosine,
+                                      dimension * sizeof(float), router_data,
+                                      index, false, quantizer_data);
     if (ret != 0) return ret;
     ret = index->prebuild(data, data.size(), options.threads,
-                               options.page_params);
+                          options.page_params);
     if (ret != 0) return ret;
     data_ = std::move(owned);
     index_ = std::move(index);

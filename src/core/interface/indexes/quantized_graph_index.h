@@ -59,15 +59,19 @@ class QuantizedGraphIndex final : public Index {
       return core::IndexError_Unsupported;
     auto *qg = dynamic_cast<core::QuantizedGraphSearchContext *>(ctx.get());
     if (!qg) return core::IndexError_InvalidArgument;
-    int ret = qg->configure(p->capacity, p->margin, p->bucket_width,
-                            p->max_expansions, p->route_beam,
-                            p->uncertainty_bonus);
+    int ret =
+        qg->configure(p->capacity, p->margin, p->bucket_width,
+                      p->max_expansions, p->route_beam, p->uncertainty_bonus);
     if (ret) return ret;
     ctx->set_topk(p->topk);
-    if (p->filter) ctx->set_filter(*p->filter);
-    else ctx->reset_filter();
-    if (p->radius > 0) ctx->set_threshold(p->radius);
-    else ctx->reset_threshold();
+    if (p->filter)
+      ctx->set_filter(*p->filter);
+    else
+      ctx->reset_filter();
+    if (p->radius > 0)
+      ctx->set_threshold(p->radius);
+    else
+      ctx->reset_threshold();
     return 0;
   }
 };

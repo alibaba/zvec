@@ -21,20 +21,19 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <turbo/norm/normalizer.h>
+#include <turbo/quantizer/quantized_graph_quantizer/quantized_graph_quantizer.h>
 #include <zvec/ailego/hash/crc32c.h>
 #include <zvec/ailego/utility/float_helper.h>
 #include <zvec/core/framework/index_dumper.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_meta.h>
 #include <zvec/core/framework/index_storage.h>
-#include "quantized_graph_encoding_options.h"
-#include "quantized_graph_support.h"
-
-#include <turbo/norm/normalizer.h>
-#include <turbo/quantizer/quantized_graph_quantizer/quantized_graph_quantizer.h>
 #include "quantized_graph.h"
 #include "quantized_graph_codec_builder.h"
+#include "quantized_graph_encoding_options.h"
 #include "quantized_graph_router_builder.h"
+#include "quantized_graph_support.h"
 
 namespace zvec::core {
 
@@ -141,8 +140,8 @@ class QuantizedGraphIndex {
 
   static int create(size_t dimension, size_t max_neighbors, bool cosine,
                     size_t stored_vector_bytes, const std::string &router,
-                    std::shared_ptr<QuantizedGraphIndex> &out, bool fp16 = false,
-                    const std::string &codec = {}) {
+                    std::shared_ptr<QuantizedGraphIndex> &out,
+                    bool fp16 = false, const std::string &codec = {}) {
     if (!QuantizedGraphSupported()) return IndexError_Unsupported;
     if (!dimension || dimension > 4096 || max_neighbors < 32 ||
         max_neighbors > 256 || max_neighbors % 32 ||
@@ -216,11 +215,13 @@ class QuantizedGraphIndex {
       std::string codec(size_t(header[7]), '\0');
       if (!read(codec.data(), codec.size())) return IndexError_ReadData;
       std::shared_ptr<QuantizedGraphIndex> index;
-      int ret = create(dimension, size_t(header[6]), cosine, stored_vector_bytes,
-                       router, index, fp16, codec);
+      int ret = create(dimension, size_t(header[6]), cosine,
+                       stored_vector_bytes, router, index, fp16, codec);
       if (ret != 0)
-        return ret == IndexError_InvalidArgument ? IndexError_InvalidFormat : ret;
-      ret = index->graph_.load(source, count, read, read.remaining(), page_params);
+        return ret == IndexError_InvalidArgument ? IndexError_InvalidFormat
+                                                 : ret;
+      ret = index->graph_.load(source, count, read, read.remaining(),
+                               page_params);
       if (ret != 0) return ret;
       if (read.remaining() != 0 || read.crc != segment->data_crc())
         return IndexError_InvalidFormat;
@@ -286,7 +287,8 @@ class QuantizedGraphIndex {
       QuantizedGraphCodecBuilder::Result result;
       const int ret =
           fp16 ? QuantizedGraphCodecBuilder::train(
-                     quantized_graph_detail::DecodedGraph<Graph>{source, dimension},
+                     quantized_graph_detail::DecodedGraph<Graph>{source,
+                                                                 dimension},
                      count, dimension, cosine, options, result)
                : QuantizedGraphCodecBuilder::train(source, count, dimension,
                                                    cosine, options, result);

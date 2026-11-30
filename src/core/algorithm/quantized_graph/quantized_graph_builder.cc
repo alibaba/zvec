@@ -45,13 +45,14 @@ bool read_build_param(const ailego::Params &params, const std::string &key,
                               value->compatible<unsigned int>() ||
                               value->compatible<unsigned long>() ||
                               value->compatible<unsigned long long>();
-    const bool signed_int = value->compatible<signed char>() ||
-                            value->compatible<short>() || value->compatible<int>() ||
-                            value->compatible<long>() ||
-                            value->compatible<long long>();
+    const bool signed_int =
+        value->compatible<signed char>() || value->compatible<short>() ||
+        value->compatible<int>() || value->compatible<long>() ||
+        value->compatible<long long>();
     if constexpr (std::is_floating_point_v<T>) {
       return (signed_int || unsigned_int || value->compatible<double>() ||
-              value->compatible<float>()) && params.get(key, &out);
+              value->compatible<float>()) &&
+             params.get(key, &out);
     } else {
       uint64_t n;
       if (signed_int) {
@@ -84,8 +85,7 @@ int QuantizedGraphBuilder::init(const IndexMeta &meta,
                                 const ailego::Params &params) {
   Options options;
   if (!QuantizedGraphSupported()) return IndexError_Unsupported;
-  if (!QuantizedGraphSupportsMeta(meta) ||
-      !read_build_params(params, options))
+  if (!QuantizedGraphSupportsMeta(meta) || !read_build_params(params, options))
     return IndexError_InvalidArgument;
   cleanup();
   meta_ = meta;

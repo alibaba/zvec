@@ -206,8 +206,7 @@ class QuantizedGraphCodecBuilder {
       }
     }
 
-    if (!std::isfinite(b) || !std::isfinite(c))
-      return IndexError_Mismatch;
+    if (!std::isfinite(b) || !std::isfinite(c)) return IndexError_Mismatch;
 
     Result result;
     result.samples = rows.size();

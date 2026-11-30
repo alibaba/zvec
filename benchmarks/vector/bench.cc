@@ -947,7 +947,8 @@ int main(int argc, char *argv[]) {
         } else {
           if (bench(query_type, run_threads, batch_count, top_k, query_file,
                     first_sep, second_sep, bench_secs, iter_count, index,
-                    cases[case_id], index_dir, retrieval_mode, filter_mode) != 0) {
+                    cases[case_id], index_dir, retrieval_mode,
+                    filter_mode) != 0) {
             return -1;
           }
 
