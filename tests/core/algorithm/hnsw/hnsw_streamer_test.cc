@@ -5249,6 +5249,67 @@ TEST_F(HnswStreamerTest, PqPersistenceAndIncrementalBuild) {
   }
 }
 
+// A node id outside the graph must not be turned into `base + offset`. When the
+// chunk cannot be resolved, the mmap accessors have to report failure instead
+// of returning a pointer that is non-null but unmapped: the HNSW distance
+// calculator dereferences whatever it is given, so a synthesised pointer from a
+// null base used to fault the whole process (SIGSEGV) instead of degrading.
+TEST_F(HnswStreamerTest, TestOutOfRangeNodeIdIsRejected) {
+  IndexStreamer::Pointer streamer =
+      IndexFactory::CreateStreamer("HnswStreamer");
+  ASSERT_TRUE(streamer != nullptr);
+
+  ailego::Params params;
+  params.set(PARAM_HNSW_STREAMER_MAX_NEIGHBOR_COUNT, 10);
+  params.set(PARAM_HNSW_STREAMER_SCALING_FACTOR, 5);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_NE(nullptr, storage);
+  ailego::Params stg_params;
+  ASSERT_EQ(0, storage->init(stg_params));
+  ASSERT_EQ(0, storage->open(dir_ + "TestOutOfRangeNodeId.index", true));
+  ASSERT_EQ(0, streamer->open(storage));
+
+  constexpr size_t kDocCnt = 200;
+  IndexQueryMeta qmeta(IndexMeta::DataType::DT_FP32, dim);
+  auto ctx = streamer->create_context();
+  ASSERT_TRUE(!!ctx);
+  for (size_t i = 0; i < kDocCnt; ++i) {
+    NumericalVector<float> vec(dim);
+    for (size_t j = 0; j < dim; ++j) {
+      vec[j] = static_cast<float>(i);
+    }
+    ASSERT_EQ(0, streamer->add_impl(i, vec.data(), qmeta, ctx));
+  }
+  ASSERT_EQ(0, streamer->flush(0UL));
+
+  // Sanity: an in-range id still resolves to its stored vector.
+  IndexStorage::MemoryBlock in_range;
+  ASSERT_EQ(0, streamer->get_vector_by_id(0, in_range));
+  ASSERT_NE(nullptr, in_range.data());
+  ASSERT_NE(nullptr, streamer->get_vector_by_id(0));
+
+  // Clearly beyond the graph: must fail, not fault.
+  constexpr uint32_t kFarId = 1U << 20;
+  IndexStorage::MemoryBlock far_block;
+  EXPECT_NE(0, streamer->get_vector_by_id(kFarId, far_block));
+  EXPECT_EQ(nullptr, far_block.data());
+  EXPECT_EQ(nullptr, streamer->get_vector_by_id(kFarId));
+
+  // Same lookup twice to make sure a failed resolve is not cached as a usable
+  // base address on the second attempt.
+  EXPECT_NE(0, streamer->get_vector_by_id(kFarId, far_block));
+  EXPECT_EQ(nullptr, streamer->get_vector_by_id(kFarId));
+
+  // The streamer must still serve valid traffic after the rejected lookups.
+  IndexStorage::MemoryBlock still_valid;
+  ASSERT_EQ(0, streamer->get_vector_by_id(1, still_valid));
+  ASSERT_NE(nullptr, still_valid.data());
+
+  streamer->close();
+}
+
 }  // namespace core
 }  // namespace zvec
 

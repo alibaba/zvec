@@ -341,7 +341,10 @@ int HnswStreamerEntity::get_vector(const node_id_t *ids, uint32_t count,
 int HnswStreamerEntity::get_vector(const node_id_t id,
                                    IndexStorage::MemoryBlock &block) const {
   auto loc = get_vector_chunk_loc(id);
-  ailego_assert_with(loc.first < node_chunks_.size(), "invalid chunk idx");
+  if (ailego_unlikely(IsChunkUnavailable(loc.first, node_chunks_))) {
+    LOG_ERROR("Resolve vector chunk failed, id=%u, chunk=%u", id, loc.first);
+    return IndexError_ReadData;
+  }
 
   // Fast path: mmap backend.
   // Bounds-check guards against new chunks added after clone() was taken.
@@ -367,7 +370,10 @@ int HnswStreamerEntity::get_vector(const node_id_t id,
 int HnswStreamerEntity::get_vector_borrowed(
     const node_id_t id, IndexStorage::MemoryBlock &block) const {
   auto loc = get_vector_chunk_loc(id);
-  ailego_assert_with(loc.first < node_chunks_.size(), "invalid chunk idx");
+  if (ailego_unlikely(IsChunkUnavailable(loc.first, node_chunks_))) {
+    LOG_ERROR("Resolve vector chunk failed, id=%u, chunk=%u", id, loc.first);
+    return IndexError_ReadData;
+  }
 
   if (node_chunk_bases_ && loc.first < node_chunk_bases_->size() &&
       (*node_chunk_bases_)[loc.first]) {
@@ -394,7 +400,11 @@ int HnswStreamerEntity::get_vector(
   vec_blocks.resize(count);
   for (auto i = 0U; i < count; ++i) {
     auto loc = get_vector_chunk_loc(ids[i]);
-    ailego_assert_with(loc.first < node_chunks_.size(), "invalid chunk idx");
+    if (ailego_unlikely(IsChunkUnavailable(loc.first, node_chunks_))) {
+      LOG_ERROR("Resolve vector chunk failed, id=%u, chunk=%u", ids[i],
+                loc.first);
+      return IndexError_ReadData;
+    }
 
     // Fast path: mmap backend.
     // Bounds-check guards against new chunks added after clone() was taken.
@@ -437,7 +447,11 @@ int HnswBufferPoolStreamerEntity::get_vector_for_prune(
   const size_t read_size = vector_size();
   for (uint32_t i = 0; i < count; ++i) {
     auto loc = get_vector_chunk_loc(ids[i]);
-    ailego_assert_with(loc.first < node_chunks_.size(), "invalid chunk idx");
+    if (ailego_unlikely(IsChunkUnavailable(loc.first, node_chunks_))) {
+      LOG_ERROR("Resolve prune vector chunk failed, id=%u, chunk=%u", ids[i],
+                loc.first);
+      return IndexError_ReadData;
+    }
     ailego_assert_with(loc.second < node_chunks_[loc.first]->data_size(),
                        "invalid chunk offset");
     batch_reads.emplace_back(node_chunks_[loc.first].get(), loc.second,
@@ -456,7 +470,10 @@ int HnswBufferPoolStreamerEntity::get_vector_for_prune(
 key_t HnswStreamerEntity::get_key(node_id_t id) const {
   if (use_key_info_map_) {
     auto loc = get_key_chunk_loc(id);
-    ailego_assert_with(loc.first < node_chunks_.size(), "invalid chunk idx");
+    if (ailego_unlikely(IsChunkUnavailable(loc.first, node_chunks_))) {
+      LOG_ERROR("Resolve key chunk failed, id=%u, chunk=%u", id, loc.first);
+      return kInvalidKey;
+    }
 
     // Fast path: mmap backend.
     // Bounds-check guards against new chunks added after clone() was taken.

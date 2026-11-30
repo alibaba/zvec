@@ -316,18 +316,31 @@ class HnswStreamerEntity : public HnswEntity {
     upper_neighbor_chunk_bases_ = std::move(upper_bases);
   }
 
-  //! Called only in searching procedure per context, so no need to lock
-  void sync_chunks(ChunkBroker::ChunkType type, size_t idx,
+  //! Called only in searching procedure per context, so no need to lock.
+  //! Returns false when the chunk cannot be resolved. A stale graph edge or an
+  //! out-of-range request must not extend `chunks` up to its (arbitrary) index:
+  //! that grows a placeholder array of null entries and the next caller
+  //! dereferences them.
+  bool sync_chunks(ChunkBroker::ChunkType type, size_t idx,
                    std::vector<Chunk::Pointer> *chunks) const {
     if (ailego_likely(idx < chunks->size())) {
-      return;
+      return (*chunks)[idx] != nullptr;
+    }
+    const size_t total = broker_->get_chunk_cnt(type);
+    if (ailego_unlikely(idx >= total)) {
+      LOG_ERROR("Chunk index out of range, want=%zu, total=%zu", idx, total);
+      return false;
     }
     for (size_t i = chunks->size(); i <= idx; ++i) {
       auto chunk = broker_->get_chunk(type, i);
-      // the storage can ensure get chunk will success after the first get
-      ailego_assert_with(!!chunk, "get chunk failed");
+      if (ailego_unlikely(!chunk)) {
+        LOG_ERROR("Get chunk failed, type=%d, seq=%zu", static_cast<int>(type),
+                  i);
+        return false;
+      }
       chunks->emplace_back(std::move(chunk));
     }
+    return true;
   }
 
   //! return pair: chunk index + chunk offset
@@ -336,7 +349,7 @@ class HnswStreamerEntity : public HnswEntity {
     uint32_t chunk_idx = id >> node_index_mask_bits_;
     uint32_t offset = (id & node_index_mask_) * node_size();
 
-    sync_chunks(ChunkBroker::CHUNK_TYPE_NODE, chunk_idx, &node_chunks_);
+    sync_node_chunks(chunk_idx);
     return std::make_pair(chunk_idx, offset);
   }
 
@@ -345,7 +358,7 @@ class HnswStreamerEntity : public HnswEntity {
     uint32_t chunk_idx = id >> node_index_mask_bits_;
     uint32_t offset = (id & node_index_mask_) * node_size() + vector_size();
 
-    sync_chunks(ChunkBroker::CHUNK_TYPE_NODE, chunk_idx, &node_chunks_);
+    sync_node_chunks(chunk_idx);
     return std::make_pair(chunk_idx, offset);
   }
 
@@ -363,8 +376,7 @@ class HnswStreamerEntity : public HnswEntity {
     uint32_t offset =
         (((meta->bits.index) & upper_neighbor_mask_) + level - 1) *
         upper_neighbor_size_;
-    sync_chunks(ChunkBroker::CHUNK_TYPE_UPPER_NEIGHBOR, chunk_idx,
-                &upper_neighbor_chunks_);
+    sync_upper_neighbor_chunks(chunk_idx);
     ailego_assert_abort(chunk_idx < upper_neighbor_chunks_.size(),
                         "invalid chunk idx");
     ailego_assert_abort(offset < upper_neighbor_chunks_[chunk_idx]->data_size(),
@@ -373,6 +385,7 @@ class HnswStreamerEntity : public HnswEntity {
   }
 
   //! return pair: chunk + chunk offset
+  //! Returns {nullptr, 0} when the chunk cannot be resolved.
   inline std::pair<Chunk *, size_t> get_neighbor_chunk_loc(level_t level,
                                                            node_id_t id) const {
     if (level == 0UL) {
@@ -380,13 +393,20 @@ class HnswStreamerEntity : public HnswEntity {
       uint32_t offset =
           (id & node_index_mask_) * node_size() + vector_size() + sizeof(key_t);
 
-      sync_chunks(ChunkBroker::CHUNK_TYPE_NODE, chunk_idx, &node_chunks_);
-      ailego_assert_abort(chunk_idx < node_chunks_.size(), "invalid chunk idx");
+      if (ailego_unlikely(!sync_node_chunks(chunk_idx)) ||
+          ailego_unlikely(chunk_idx >= node_chunks_.size()) ||
+          ailego_unlikely(!node_chunks_[chunk_idx])) {
+        return std::make_pair(nullptr, 0UL);
+      }
       ailego_assert_abort(offset < node_chunks_[chunk_idx]->data_size(),
                           "invalid chunk offset");
       return std::make_pair(node_chunks_[chunk_idx].get(), offset);
     } else {
       auto p = get_upper_neighbor_chunk_loc(level, id);
+      if (ailego_unlikely(p.first >= upper_neighbor_chunks_.size()) ||
+          ailego_unlikely(!upper_neighbor_chunks_[p.first])) {
+        return std::make_pair(nullptr, 0UL);
+      }
       return std::make_pair(upper_neighbor_chunks_[p.first].get(), p.second);
     }
   }
@@ -595,17 +615,24 @@ class HnswStreamerEntity : public HnswEntity {
   }
 
  protected:
+  //! True when `idx` does not address a live chunk in `chunks`.
+  //! Release builds compile ailego_assert_with() out, so bounds have to be
+  //! checked explicitly before any chunk is dereferenced.
+  static inline bool IsChunkUnavailable(size_t idx,
+                                        const std::vector<Chunk::Pointer> &chunks) {
+    return idx >= chunks.size() || !chunks[idx];
+  }
   size_t packed_vector_size_{0};
   size_t packed_nodes_per_chunk_{0};
   size_t packed_chunk_size_{0};
   size_t packed_max_index_size_{0};
   //! Expose sync_chunks for subclass use
-  inline void sync_node_chunks(size_t idx) const {
-    sync_chunks(ChunkBroker::CHUNK_TYPE_NODE, idx, &node_chunks_);
+  inline bool sync_node_chunks(size_t idx) const {
+    return sync_chunks(ChunkBroker::CHUNK_TYPE_NODE, idx, &node_chunks_);
   }
-  inline void sync_upper_neighbor_chunks(size_t idx) const {
-    sync_chunks(ChunkBroker::CHUNK_TYPE_UPPER_NEIGHBOR, idx,
-                &upper_neighbor_chunks_);
+  inline bool sync_upper_neighbor_chunks(size_t idx) const {
+    return sync_chunks(ChunkBroker::CHUNK_TYPE_UPPER_NEIGHBOR, idx,
+                       &upper_neighbor_chunks_);
   }
 
  public:
@@ -683,11 +710,20 @@ HnswStreamerEntity::get_neighbors_typed<MmapMemoryBlock>(level_t level,
     uint32_t chunk_idx = id >> node_index_mask_bits_;
     offset =
         (id & node_index_mask_) * node_size() + vector_size() + sizeof(key_t);
-    sync_chunks(ChunkBroker::CHUNK_TYPE_NODE, chunk_idx, &node_chunks_);
-    ailego_assert_with(chunk_idx < node_chunks_.size(), "invalid chunk idx");
+    if (ailego_unlikely(!sync_node_chunks(chunk_idx)) ||
+        ailego_unlikely(chunk_idx >= node_chunks_.size()) ||
+        ailego_unlikely(!node_chunks_[chunk_idx])) {
+      LOG_ERROR("Resolve neighbor chunk failed, id=%u, chunk=%u", id, chunk_idx);
+      return NeighborsT<MmapMemoryBlock>();
+    }
     chunk = node_chunks_[chunk_idx].get();
   } else {
     auto p = get_upper_neighbor_chunk_loc(level, id);
+    if (ailego_unlikely(p.first >= upper_neighbor_chunks_.size()) ||
+        ailego_unlikely(!upper_neighbor_chunks_[p.first])) {
+      LOG_ERROR("Resolve upper neighbor chunk failed, id=%u", id);
+      return NeighborsT<MmapMemoryBlock>();
+    }
     chunk = upper_neighbor_chunks_[p.first].get();
     offset = p.second;
     nbr_size = upper_neighbor_size_;
@@ -715,11 +751,20 @@ HnswStreamerEntity::get_neighbors_typed<BufferPoolMemoryBlock>(
     uint32_t chunk_idx = id >> node_index_mask_bits_;
     offset =
         (id & node_index_mask_) * node_size() + vector_size() + sizeof(key_t);
-    sync_chunks(ChunkBroker::CHUNK_TYPE_NODE, chunk_idx, &node_chunks_);
-    ailego_assert_with(chunk_idx < node_chunks_.size(), "invalid chunk idx");
+    if (ailego_unlikely(!sync_node_chunks(chunk_idx)) ||
+        ailego_unlikely(chunk_idx >= node_chunks_.size()) ||
+        ailego_unlikely(!node_chunks_[chunk_idx])) {
+      LOG_ERROR("Resolve neighbor chunk failed, id=%u, chunk=%u", id, chunk_idx);
+      return NeighborsT<BufferPoolMemoryBlock>();
+    }
     chunk = node_chunks_[chunk_idx].get();
   } else {
     auto p = get_upper_neighbor_chunk_loc(level, id);
+    if (ailego_unlikely(p.first >= upper_neighbor_chunks_.size()) ||
+        ailego_unlikely(!upper_neighbor_chunks_[p.first])) {
+      LOG_ERROR("Resolve upper neighbor chunk failed, id=%u", id);
+      return NeighborsT<BufferPoolMemoryBlock>();
+    }
     chunk = upper_neighbor_chunks_[p.first].get();
     offset = p.second;
     nbr_size = upper_neighbor_size_;
@@ -742,7 +787,12 @@ inline int HnswStreamerEntity::get_vector_typed<MmapMemoryBlock>(
   vec_blocks.resize(count);
   for (auto i = 0U; i < count; ++i) {
     auto loc = get_vector_chunk_loc(ids[i]);
-    ailego_assert_with(loc.first < node_chunks_.size(), "invalid chunk idx");
+    if (ailego_unlikely(loc.first >= node_chunks_.size()) ||
+        ailego_unlikely(!node_chunks_[loc.first])) {
+      LOG_ERROR("Resolve vector chunk failed, id=%u, chunk=%u", ids[i],
+                loc.first);
+      return IndexError_ReadData;
+    }
     ailego_assert_with(loc.second < node_chunks_[loc.first]->data_size(),
                        "invalid chunk offset");
     size_t read_size = vector_size();
@@ -769,8 +819,12 @@ inline int HnswStreamerEntity::get_vector_typed<BufferPoolMemoryBlock>(
   }
 
   const auto first_loc = get_vector_chunk_loc(ids[0]);
-  ailego_assert_with(first_loc.first < node_chunks_.size(),
-                     "invalid chunk idx");
+  if (ailego_unlikely(first_loc.first >= node_chunks_.size()) ||
+      ailego_unlikely(!node_chunks_[first_loc.first])) {
+    LOG_ERROR("Resolve vector chunk failed, id=%u, chunk=%u", ids[0],
+              first_loc.first);
+    return IndexError_ReadData;
+  }
   ailego_assert_with(
       first_loc.second < node_chunks_[first_loc.first]->data_size(),
       "invalid chunk offset");
@@ -779,7 +833,12 @@ inline int HnswStreamerEntity::get_vector_typed<BufferPoolMemoryBlock>(
     const size_t read_size = vector_size();
     for (auto i = 0U; i < count; ++i) {
       auto loc = get_vector_chunk_loc(ids[i]);
-      ailego_assert_with(loc.first < node_chunks_.size(), "invalid chunk idx");
+      if (ailego_unlikely(loc.first >= node_chunks_.size()) ||
+          ailego_unlikely(!node_chunks_[loc.first])) {
+        LOG_ERROR("Resolve vector chunk failed, id=%u, chunk=%u", ids[i],
+                  loc.first);
+        return IndexError_ReadData;
+      }
       ailego_assert_with(loc.second < node_chunks_[loc.first]->data_size(),
                          "invalid chunk offset");
       IndexStorage::MemoryBlock mem_block;
@@ -805,7 +864,12 @@ inline int HnswStreamerEntity::get_vector_typed<BufferPoolMemoryBlock>(
   const size_t read_size = vector_size();
   for (auto i = 0U; i < count; ++i) {
     auto loc = get_vector_chunk_loc(ids[i]);
-    ailego_assert_with(loc.first < node_chunks_.size(), "invalid chunk idx");
+    if (ailego_unlikely(loc.first >= node_chunks_.size()) ||
+        ailego_unlikely(!node_chunks_[loc.first])) {
+      LOG_ERROR("Resolve vector chunk failed, id=%u, chunk=%u", ids[i],
+                loc.first);
+      return IndexError_ReadData;
+    }
     ailego_assert_with(loc.second < node_chunks_[loc.first]->data_size(),
                        "invalid chunk offset");
     batch_reads.emplace_back(node_chunks_[loc.first].get(), loc.second,
@@ -829,7 +893,11 @@ inline key_t HnswStreamerEntity::get_key_typed<MmapMemoryBlock>(
     return id;
   }
   auto loc = get_key_chunk_loc(id);
-  ailego_assert_with(loc.first < node_chunks_.size(), "invalid chunk idx");
+  if (ailego_unlikely(loc.first >= node_chunks_.size()) ||
+      ailego_unlikely(!node_chunks_[loc.first])) {
+    LOG_ERROR("Resolve key chunk failed, id=%u, chunk=%u", id, loc.first);
+    return kInvalidKey;
+  }
   ailego_assert_with(loc.second < node_chunks_[loc.first]->data_size(),
                      "invalid chunk offset");
   IndexStorage::MemoryBlock ptr;
@@ -849,7 +917,11 @@ inline key_t HnswStreamerEntity::get_key_typed<BufferPoolMemoryBlock>(
     return id;
   }
   auto loc = get_key_chunk_loc(id);
-  ailego_assert_with(loc.first < node_chunks_.size(), "invalid chunk idx");
+  if (ailego_unlikely(loc.first >= node_chunks_.size()) ||
+      ailego_unlikely(!node_chunks_[loc.first])) {
+    LOG_ERROR("Resolve key chunk failed, id=%u, chunk=%u", id, loc.first);
+    return kInvalidKey;
+  }
   ailego_assert_with(loc.second < node_chunks_[loc.first]->data_size(),
                      "invalid chunk offset");
   IndexStorage::MemoryBlock key_block;
@@ -888,6 +960,9 @@ class HnswMmapStreamerEntity : public HnswStreamerEntity {
       uint32_t offset =
           (id & node_index_mask_) * node_size() + vector_size() + sizeof(key_t);
       const char *base = get_node_chunk_base(chunk_idx);
+      if (ailego_unlikely(base == nullptr)) {
+        return TypedNeighbors();
+      }
       MmapMemoryBlock block(const_cast<char *>(base + offset));
       return TypedNeighbors(std::move(block));
     }
@@ -902,6 +977,9 @@ class HnswMmapStreamerEntity : public HnswStreamerEntity {
         (((meta->bits.index) & upper_neighbor_mask_) + level - 1) *
         upper_neighbor_size_;
     const char *base = get_upper_neighbor_chunk_base(chunk_idx);
+    if (ailego_unlikely(base == nullptr)) {
+      return TypedNeighbors();
+    }
     MmapMemoryBlock block(const_cast<char *>(base + offset));
     return TypedNeighbors(std::move(block));
   }
@@ -914,6 +992,14 @@ class HnswMmapStreamerEntity : public HnswStreamerEntity {
       uint32_t chunk_idx = ids[i] >> node_index_mask_bits_;
       uint32_t offset = (ids[i] & node_index_mask_) * node_size();
       const char *base = get_node_chunk_base(chunk_idx);
+      // An unresolvable chunk must not degrade into `nullptr + offset`, which
+      // is a non-null but unmapped address that no caller-level null check can
+      // reject. Fail the batch so the search degrades instead of faulting.
+      if (ailego_unlikely(base == nullptr)) {
+        LOG_ERROR("Missing vector chunk, id=%u, chunk=%u", ids[i], chunk_idx);
+        vec_blocks.clear();
+        return IndexError_ReadData;
+      }
       vec_blocks[i].reset(const_cast<char *>(base + offset));
     }
     return 0;
@@ -926,54 +1012,85 @@ class HnswMmapStreamerEntity : public HnswStreamerEntity {
     uint32_t chunk_idx = id >> node_index_mask_bits_;
     uint32_t offset = (id & node_index_mask_) * node_size() + vector_size();
     const char *base = get_node_chunk_base(chunk_idx);
+    if (ailego_unlikely(base == nullptr)) {
+      return kInvalidKey;
+    }
     return *reinterpret_cast<const key_t *>(base + offset);
   }
 
   //! Direct vector pointer access (no MemoryBlock wrapper).
   //! For use in the merged search loop to avoid intermediate allocations.
+  //! Returns nullptr when the owning chunk has no resolvable base address, so
+  //! callers cannot mistake `nullptr + offset` for a valid vector.
   ailego_force_inline const void *get_vector_ptr(node_id_t id) const {
     uint32_t chunk_idx = id >> node_index_mask_bits_;
     uint32_t offset = (id & node_index_mask_) * node_size();
-    return get_node_chunk_base(chunk_idx) + offset;
+    const char *base = get_node_chunk_base(chunk_idx);
+    if (ailego_unlikely(base == nullptr)) {
+      return nullptr;
+    }
+    return base + offset;
   }
 
  protected:
-  //! Get cached base address for a node chunk, syncing if needed
+  //! Get cached base address for a node chunk, syncing if needed.
+  //! Returns nullptr when the chunk cannot be resolved, and never caches a
+  //! failed lookup as a usable base address.
   ailego_force_inline const char *get_node_chunk_base(
       uint32_t chunk_idx) const {
     if (ailego_unlikely(chunk_idx >= node_chunk_bases_.size())) {
       sync_node_chunk_bases(chunk_idx);
+      if (ailego_unlikely(chunk_idx >= node_chunk_bases_.size())) {
+        return nullptr;
+      }
     }
     return node_chunk_bases_[chunk_idx];
   }
 
-  //! Get cached base address for an upper neighbor chunk, syncing if needed
+  //! Get cached base address for an upper neighbor chunk, syncing if needed.
+  //! Returns nullptr when the chunk cannot be resolved.
   ailego_force_inline const char *get_upper_neighbor_chunk_base(
       uint32_t chunk_idx) const {
     if (ailego_unlikely(chunk_idx >= upper_neighbor_chunk_bases_.size())) {
       sync_upper_neighbor_chunk_bases(chunk_idx);
+      if (ailego_unlikely(chunk_idx >= upper_neighbor_chunk_bases_.size())) {
+        return nullptr;
+      }
     }
     return upper_neighbor_chunk_bases_[chunk_idx];
   }
 
-  //! Sync node chunk base addresses up to the given index
+  //! Sync node chunk base addresses up to the given index.
+  //! A chunk that cannot be read is recorded as nullptr and stays unusable
+  //! until the next successful sync, instead of being cached as a real base.
   void sync_node_chunk_bases(uint32_t chunk_idx) const {
     sync_node_chunks(chunk_idx);
     const auto &chunks = node_chunks_;
     for (size_t i = node_chunk_bases_.size(); i <= chunk_idx; ++i) {
       IndexStorage::MemoryBlock ptr;
-      chunks[i]->read(0, ptr, 1);
+      const size_t ret = chunks[i] ? chunks[i]->read(0, ptr, 1) : 0;
+      if (ailego_unlikely(ret != 1)) {
+        LOG_ERROR("Resolve node chunk base failed, chunk=%zu", i);
+        node_chunk_bases_.push_back(nullptr);
+        continue;
+      }
       node_chunk_bases_.push_back(static_cast<const char *>(ptr.data()));
     }
   }
 
-  //! Sync upper neighbor chunk base addresses up to the given index
+  //! Sync upper neighbor chunk base addresses up to the given index.
+  //! Mirrors sync_node_chunk_bases(): failed reads are cached as nullptr.
   void sync_upper_neighbor_chunk_bases(uint32_t chunk_idx) const {
     sync_upper_neighbor_chunks(chunk_idx);
     const auto &chunks = upper_neighbor_chunks_;
     for (size_t i = upper_neighbor_chunk_bases_.size(); i <= chunk_idx; ++i) {
       IndexStorage::MemoryBlock ptr;
-      chunks[i]->read(0, ptr, 1);
+      const size_t ret = chunks[i] ? chunks[i]->read(0, ptr, 1) : 0;
+      if (ailego_unlikely(ret != 1)) {
+        LOG_ERROR("Resolve upper neighbor chunk base failed, chunk=%zu", i);
+        upper_neighbor_chunk_bases_.push_back(nullptr);
+        continue;
+      }
       upper_neighbor_chunk_bases_.push_back(
           static_cast<const char *>(ptr.data()));
     }
