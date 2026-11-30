@@ -25,9 +25,11 @@ namespace zvec::turbo {
 class QuantizedGraphRotator {
  public:
   static constexpr size_t kPasses = 1;
+
   static bool valid_views(size_t views) {
     return views == 1 || views == 2 || views == 4;
   }
+
   explicit QuantizedGraphRotator(size_t dimension, size_t views = 1)
       : dimension_(dimension), views_(views) {
     if (!dimension || dimension > 4096 || !valid_views(views))
@@ -43,12 +45,15 @@ class QuantizedGraphRotator {
     signs_.resize(kPasses * padded_);
     for (auto &sign : signs_) sign = ((rng() & 1U) ? 1.0f : -1.0f) * scale;
   }
+
   size_t padded_dim() const {
     return padded_;
   }
+
   size_t views() const {
     return views_;
   }
+
   void rotate(const void *data, std::vector<float> &out,
               bool fast_query = false) const {
     const auto *values = static_cast<const float *>(data);

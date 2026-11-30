@@ -168,6 +168,7 @@ TEST(QuantizedGraphFramework, BuildDumpAndQueryThroughBothReaders) {
     close(fd);
     struct Remove {
       const char *path;
+
       ~Remove() {
         std::remove(path);
       }

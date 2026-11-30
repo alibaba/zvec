@@ -27,6 +27,7 @@ namespace {
 struct ArrayGraph {
   struct Vector {
     const void *value = nullptr;
+
     const void *data() const {
       return value;
     }
@@ -62,6 +63,7 @@ struct ArrayGraph {
   bool valid(uint32_t id) const {
     return id < count && (!deleted || id != 3);
   }
+
   const std::vector<uint32_t> &neighbors(uint32_t id) const {
     return edges[id];
   }
@@ -95,6 +97,7 @@ struct ArrayGraph {
 
 struct File {
   std::string name;
+
   File() {
     char pattern[] = "/tmp/quantized-graph-test-XXXXXX";
     int fd = mkstemp(pattern);
@@ -102,6 +105,7 @@ struct File {
     ::close(fd);
     name = pattern;
   }
+
   ~File() {
     std::remove(name.c_str());
   }

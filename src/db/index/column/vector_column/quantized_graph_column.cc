@@ -37,6 +37,7 @@ core::IndexMeta make_meta(const FieldSchema &field) {
     meta.set_metric("Cosine", 0, ailego::Params{});
   return meta;
 }
+
 int init_builder(core::IndexBuilder &builder, const core::IndexMeta &meta,
                  const QuantizedGraphIndexParams &p) {
   ailego::Params params;
@@ -61,6 +62,7 @@ Status QuantizedGraphColumn::validate_options(
     return Status::InvalidArgument("invalid QuantizedGraph build options");
   return Status::OK();
 }
+
 Status QuantizedGraphColumn::open(const FieldSchema &field,
                                   core_interface::Index &raw, bool create,
                                   bool read_only) {
@@ -94,6 +96,7 @@ Status QuantizedGraphColumn::open(const FieldSchema &field,
   query_meta_.set_meta(core::IndexMeta::DT_FP32, meta.dimension());
   return Status::OK();
 }
+
 Status QuantizedGraphColumn::build(const FieldSchema &field,
                                    core_interface::Index &raw) {
   auto rows = raw.create_index_provider();
@@ -111,6 +114,7 @@ Status QuantizedGraphColumn::build(const FieldSchema &field,
   builder.reset();
   return open(field, raw, false, false);
 }
+
 Status QuantizedGraphColumn::search_ids(const void *vector,
                                         const QueryParams::Ptr &params,
                                         uint32_t k, const IndexFilter *filter,
@@ -177,14 +181,17 @@ Status QuantizedGraphColumn::validate_options(
     const QuantizedGraphIndexParams &) {
   return Status::NotSupported("QG unavailable on this platform");
 }
+
 Status QuantizedGraphColumn::open(const FieldSchema &, core_interface::Index &,
                                   bool, bool) {
   return Status::NotSupported("QG unavailable on this platform");
 }
+
 Status QuantizedGraphColumn::build(const FieldSchema &,
                                    core_interface::Index &) {
   return Status::NotSupported("QG unavailable on this platform");
 }
+
 Status QuantizedGraphColumn::search_ids(const void *, const QueryParams::Ptr &,
                                         uint32_t, const IndexFilter *,
                                         int64_t *, float *) const {

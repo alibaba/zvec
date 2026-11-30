@@ -29,16 +29,20 @@ class QuantizedGraphIndex;
 struct QuantizedGraphData {
   struct Vector {
     const float *values = nullptr;
+
     const void *data() const {
       return values;
     }
   };
+
   struct Neighbors {
     const uint32_t *values;
     size_t count;
+
     size_t size() const {
       return count;
     }
+
     uint32_t operator[](size_t i) const {
       return values[i];
     }
@@ -53,14 +57,17 @@ struct QuantizedGraphData {
   size_t size() const {
     return dimension ? vectors.size() / dimension : 0;
   }
+
   bool valid(uint32_t id) const {
     return id < size();
   }
+
   int get_vector(uint32_t id, Vector &out) const {
     if (!valid(id)) return IndexError_NoExist;
     out.values = vectors.data() + size_t(id) * dimension;
     return 0;
   }
+
   Neighbors neighbors(uint32_t id) const {
     const auto count = size_t(offsets[id + 1] - offsets[id]);
     return {count ? edges.data() + offsets[id] : nullptr, count};
@@ -123,6 +130,7 @@ class QuantizedGraphBuilder final : public IndexBuilder {
   int dump(const IndexDumper::Pointer &dumper) override;
   int dump(IndexStorage &storage);
   int cleanup() override;
+
   const Stats &stats() const override {
     return stats_;
   }

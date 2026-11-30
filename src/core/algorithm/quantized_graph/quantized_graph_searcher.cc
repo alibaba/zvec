@@ -38,22 +38,28 @@ class GraphContext final : public QuantizedGraphSearchContext {
  public:
   GraphContext(size_t dim, bool angular, IndexMetric::MatrixDistance dist)
       : dimension(dim), cosine(angular), query(dim, std::move(dist)) {}
+
   void set_topk(uint32_t k) override {
     k_ = k;
   }
+
   uint32_t topk() const override {
     return k_;
   }
+
   const IndexDocumentList &result() const override {
     return result(0);
   }
+
   const IndexDocumentList &result(size_t i) const override {
     static const IndexDocumentList empty;
     return i < docs.size() ? docs[i] : empty;
   }
+
   IndexDocumentList *mutable_result(size_t i) override {
     return i < docs.size() ? &docs[i] : nullptr;
   }
+
   int configure(uint32_t c, float margin, float width, uint32_t expansions,
                 uint32_t beam, float bonus) override {
     QuantizedGraphQuery::Options o;
@@ -68,6 +74,7 @@ class GraphContext final : public QuantizedGraphSearchContext {
     options = o;
     return 0;
   }
+
   int update(const ailego::Params &p) override {
     auto o = options;
     auto c = capacity;
@@ -83,6 +90,7 @@ class GraphContext final : public QuantizedGraphSearchContext {
     return configure(c, o.margin, o.bucket_width, o.max_expansions, o.route_beam,
                      o.uncertainty_bonus);
   }
+
   size_t dimension;
   bool cosine;
   QuantizedGraphQuery query;
@@ -95,6 +103,7 @@ class GraphContext final : public QuantizedGraphSearchContext {
   uint32_t k_ = 10;
 };
 }  // namespace
+
 int QuantizedGraphSearcher::cleanup() {
   graph_.reset();
   data_.reset();

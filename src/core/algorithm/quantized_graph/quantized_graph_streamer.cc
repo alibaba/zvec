@@ -22,6 +22,7 @@ class QuantizedGraphStreamer final : public IndexStreamer {
     meta_ = meta;
     return searcher_.init(params);
   }
+
   int open(IndexStorage::Pointer s) override {
     int rc = searcher_.load(std::move(s), nullptr);
     if (!rc && (searcher_.meta().dimension() != meta_.dimension() ||
@@ -31,28 +32,36 @@ class QuantizedGraphStreamer final : public IndexStreamer {
     }
     return rc;
   }
+
   int close() override {
     return searcher_.unload();
   }
+
   int cleanup() override {
     return close();
   }
+
   int flush(uint64_t) override {
     return 0;
   }
+
   const IndexMeta &meta() const override {
     return meta_;
   }
+
   const Stats &stats() const override {
     return searcher_.stats();
   }
+
   Context::Pointer create_context() const override {
     return searcher_.create_context();
   }
+
   int search_impl(const void *v, const IndexQueryMeta &m,
                   Context::Pointer &c) const override {
     return searcher_.search_impl(v, m, c);
   }
+
   int search_impl(const void *v, const IndexQueryMeta &m, uint32_t n,
                   Context::Pointer &c) const override {
     return searcher_.search_impl(v, m, n, c);

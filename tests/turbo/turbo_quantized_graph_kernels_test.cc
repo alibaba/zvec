@@ -69,6 +69,7 @@ TEST(QuantizedGraphKernels, ScanSpecializationsMatchIndependentAccumulator) {
     }
   }
 }
+
 TEST(QuantizedGraphKernels, DirectBatchMatchesIndependentAccumulator) {
   std::mt19937 random(261117);
   std::uniform_real_distribution<float> value(-10.f, 10.f);

@@ -133,6 +133,7 @@ TEST(QuantizedGraphBucket, TinyWidthFallsBackToFiniteQuotients) {
   bucket.reset();
   EXPECT_EQ(2u, bucket.locate(1.0f));
 }
+
 TEST(QuantizedGraphBucket, BatchBinsMatchScalarAtBoundariesAndExtremes) {
   QuantizedGraphBucket bucket;
   for (float coefficient : {0.016f, 0.004f, 1e-34f}) {

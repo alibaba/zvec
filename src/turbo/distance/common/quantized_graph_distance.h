@@ -125,23 +125,29 @@ class QuantizedGraphQuery {
   [[nodiscard]] const uint8_t *lut() const {
     return lut_;
   }
+
   [[nodiscard]] float delta() const {
     return delta_;
   }
+
   [[nodiscard]] float sum_vl_lut() const {
     return sum_vl_;
   }
+
   [[nodiscard]] float k1xsumq() const {
     return k1xsumq_ + priority_bonus_;
   }
+
   // f_rescale is negative: a positive term gives optimistic navigation
   // scores. This heuristic is separate from certified terminal bounds.
   void set_priority_bonus(float value) {
     priority_bonus_ = value;
   }
+
   [[nodiscard]] float g_add() const {
     return g_add_;
   }
+
   void set_g_add(float dist) {
     g_add_ = dist;
   }

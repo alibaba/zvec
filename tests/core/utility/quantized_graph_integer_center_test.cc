@@ -37,6 +37,7 @@ __attribute__((target("avx512f"))) void check_row_reduction() {
   }
 }
 }  // namespace
+
 TEST(QuantizedGraphIntegerCenter, RouterRowReductionMatchesScalar) {
   if (!__builtin_cpu_supports("avx512f")) GTEST_SKIP();
   check_row_reduction();

@@ -123,6 +123,7 @@ class VamanaGraph {
 
   struct Context {
     explicit Context(size_t count) : visited(count, 0) {}
+
     std::vector<uint32_t> visited;
     uint32_t generation = 0;
     std::vector<Candidate> frontier, best;
@@ -565,6 +566,7 @@ int QuantizedGraphBuilder::Result::save(
   if (fd < 0) return IndexError_CreateFile;
   struct Cleanup {
     const std::string &path;
+
     ~Cleanup() { std::remove(path.c_str()); }
   } cleanup{tmp};
   if (::close(fd) != 0) return IndexError_CloseFile;

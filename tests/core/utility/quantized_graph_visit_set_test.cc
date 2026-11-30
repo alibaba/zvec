@@ -56,6 +56,7 @@ TEST(QuantizedGraphVisitSet,
     for (uint32_t id : reference) ASSERT_FALSE(visited.visited(id));
   }
 }
+
 TEST(QuantizedGraphVisitSet, DenseAndHashResetsMatchReference) {
   if (!__builtin_cpu_supports("avx512f")) GTEST_SKIP();
   QuantizedGraphVisitSet visited;

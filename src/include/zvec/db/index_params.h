@@ -306,22 +306,28 @@ class ZVEC_API QuantizedGraphIndexParams : public VectorIndexParams {
   explicit QuantizedGraphIndexParams(MetricType metric,
                                      std::string options = "{}");
   explicit QuantizedGraphIndexParams(BuildConfig config, MetricType metric);
+
   const std::optional<BuildConfig> &build_config() const {
     return config_;
   }
+
   Status validate() const override;
+
   Ptr clone() const override {
     return std::make_shared<QuantizedGraphIndexParams>(*this);
   }
+
   bool operator==(const IndexParams &other) const override {
     auto p = dynamic_cast<const QuantizedGraphIndexParams *>(&other);
     return p && metric_type_ == p->metric_type_ && options_ == p->options_;
   }
+
   std::string to_string() const override {
     return vector_index_params_to_string("QuantizedGraphIndexParams",
                                          metric_type_, quantize_type_) +
            options_;
   }
+
   const std::string &options() const {
     return options_;
   }

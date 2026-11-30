@@ -49,9 +49,11 @@ struct SnapshotReader {
   IndexStorage::Segment::Pointer segment;
   size_t offset = 0;
   uint32_t crc = 0;
+
   size_t remaining() const {
     return segment->data_size() - offset;
   }
+
   bool operator()(void *data, size_t bytes) {
     if (bytes > remaining()) return false;
     auto *out = static_cast<char *>(data);
@@ -74,6 +76,7 @@ struct SnapshotWriter {
   IndexDumper::Pointer dumper;
   size_t bytes = 0;
   uint32_t crc = 0;
+
   bool operator()(const void *data, size_t length) {
     const auto *input = static_cast<const char *>(data);
     while (length) {
@@ -107,6 +110,7 @@ struct DecodedGraph {
   bool valid(uint32_t id) const {
     return source.valid(id);
   }
+
   auto neighbors(uint32_t id) const {
     return source.neighbors(id);
   }

@@ -471,17 +471,21 @@ bool quantized_graph_h8_lut(const float *, size_t, size_t, size_t, float *,
                             uint8_t *, float *, float *) {
   return false;
 }
+
 bool quantized_graph_rank_project(const float *, const float *, size_t, size_t,
                                   float *) {
   return false;
 }
+
 bool quantized_graph_rank_dot(const float *, const char *, size_t, float *) {
   return false;
 }
+
 bool quantized_graph_block_mean_distance(const float *, const float *, size_t,
                                          bool, float *) {
   return false;
 }
+
 bool quantized_graph_block_lut(const float *, size_t, const float *, size_t,
                                size_t, float *, uint8_t *, float *, float *) {
   return false;

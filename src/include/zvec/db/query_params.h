@@ -216,6 +216,7 @@ class ZVEC_API IvfRabitqQueryParams : public QueryParams {
 class ZVEC_API QuantizedGraphQueryParams : public QueryParams {
  public:
   QuantizedGraphQueryParams() : QueryParams(IndexType::QUANTIZED_GRAPH) {}
+
   QuantizedGraphQueryParams(uint32_t c, float m, float width,
                             uint32_t expansions, uint32_t beam,
                             float uncertainty)
@@ -231,6 +232,7 @@ class ZVEC_API QuantizedGraphQueryParams : public QueryParams {
         !(uncertainty_bonus >= 0 && uncertainty_bonus <= 1))
       throw std::invalid_argument("invalid quantized graph search parameters");
   }
+
   uint32_t capacity = 128;
   float margin = -1;
   float bucket_width = 0;
