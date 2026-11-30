@@ -43,6 +43,11 @@ enum class HnswStorageMode {
   kExternal = 3
 };
 
+//! Sentinel chunk index for an upper-level neighbour that cannot be resolved.
+//! Upper-level chunk indices are stored in a 28-bit field, so this value can
+//! never collide with a real chunk.
+constexpr uint32_t kInvalidUpperChunk = static_cast<uint32_t>(-1);
+
 //! HnswStreamerEntity manage vector data, pkey, and node's neighbors
 class HnswStreamerEntity : public HnswEntity {
  public:
@@ -344,6 +349,8 @@ class HnswStreamerEntity : public HnswEntity {
   }
 
   //! return pair: chunk index + chunk offset
+  //! Returns {chunk_idx, offset} even when the chunk cannot be synced; callers
+  //! must validate the index against node_chunks_ before dereferencing it.
   inline std::pair<uint32_t, uint32_t> get_vector_chunk_loc(
       node_id_t id) const {
     uint32_t chunk_idx = id >> node_index_mask_bits_;
@@ -362,6 +369,9 @@ class HnswStreamerEntity : public HnswEntity {
     return std::make_pair(chunk_idx, offset);
   }
 
+  //! return pair: chunk index + chunk offset.
+  //! Returns {kInvalidUpperChunk, 0} when the node has no upper-level entry,
+  //! so callers can reject it instead of aborting on a stale graph edge.
   inline std::pair<uint32_t, uint32_t> get_upper_neighbor_chunk_loc(
       level_t level, node_id_t id) const {
     // Shared lock: concurrent readers are fine, but must synchronize with
@@ -369,18 +379,27 @@ class HnswStreamerEntity : public HnswEntity {
     // slots_.size() inside HnswIndexHashMap.
     std::shared_lock<std::shared_mutex> lk(*upper_neighbor_rw_mutex_);
     auto it = upper_neighbor_index_->find(id);
-    ailego_assert_abort(it != upper_neighbor_index_->end(),
-                        "Get upper neighbor header failed");
+    if (ailego_unlikely(it == upper_neighbor_index_->end())) {
+      LOG_ERROR("Get upper neighbor header failed, id=%u, level=%u", id, level);
+      return std::make_pair(kInvalidUpperChunk, 0U);
+    }
     auto meta = reinterpret_cast<const UpperNeighborIndexMeta *>(&it->second);
     uint32_t chunk_idx = (meta->bits.index) >> upper_neighbor_mask_bits_;
     uint32_t offset =
         (((meta->bits.index) & upper_neighbor_mask_) + level - 1) *
         upper_neighbor_size_;
-    sync_upper_neighbor_chunks(chunk_idx);
-    ailego_assert_abort(chunk_idx < upper_neighbor_chunks_.size(),
-                        "invalid chunk idx");
-    ailego_assert_abort(offset < upper_neighbor_chunks_[chunk_idx]->data_size(),
-                        "invalid chunk offset");
+    if (ailego_unlikely(!sync_upper_neighbor_chunks(chunk_idx)) ||
+        ailego_unlikely(chunk_idx >= upper_neighbor_chunks_.size()) ||
+        ailego_unlikely(!upper_neighbor_chunks_[chunk_idx])) {
+      LOG_ERROR("Resolve upper neighbor chunk failed, id=%u, chunk=%u", id,
+                chunk_idx);
+      return std::make_pair(kInvalidUpperChunk, 0U);
+    }
+    if (ailego_unlikely(offset >=
+                        upper_neighbor_chunks_[chunk_idx]->data_size())) {
+      LOG_ERROR("Invalid upper neighbor offset, id=%u, offset=%u", id, offset);
+      return std::make_pair(kInvalidUpperChunk, 0U);
+    }
     return std::make_pair(chunk_idx, offset);
   }
 
@@ -403,7 +422,8 @@ class HnswStreamerEntity : public HnswEntity {
       return std::make_pair(node_chunks_[chunk_idx].get(), offset);
     } else {
       auto p = get_upper_neighbor_chunk_loc(level, id);
-      if (ailego_unlikely(p.first >= upper_neighbor_chunks_.size()) ||
+      if (ailego_unlikely(p.first == kInvalidUpperChunk) ||
+          ailego_unlikely(p.first >= upper_neighbor_chunks_.size()) ||
           ailego_unlikely(!upper_neighbor_chunks_[p.first])) {
         return std::make_pair(nullptr, 0UL);
       }
@@ -618,8 +638,8 @@ class HnswStreamerEntity : public HnswEntity {
   //! True when `idx` does not address a live chunk in `chunks`.
   //! Release builds compile ailego_assert_with() out, so bounds have to be
   //! checked explicitly before any chunk is dereferenced.
-  static inline bool IsChunkUnavailable(size_t idx,
-                                        const std::vector<Chunk::Pointer> &chunks) {
+  static inline bool IsChunkUnavailable(
+      size_t idx, const std::vector<Chunk::Pointer> &chunks) {
     return idx >= chunks.size() || !chunks[idx];
   }
   size_t packed_vector_size_{0};
@@ -713,7 +733,8 @@ HnswStreamerEntity::get_neighbors_typed<MmapMemoryBlock>(level_t level,
     if (ailego_unlikely(!sync_node_chunks(chunk_idx)) ||
         ailego_unlikely(chunk_idx >= node_chunks_.size()) ||
         ailego_unlikely(!node_chunks_[chunk_idx])) {
-      LOG_ERROR("Resolve neighbor chunk failed, id=%u, chunk=%u", id, chunk_idx);
+      LOG_ERROR("Resolve neighbor chunk failed, id=%u, chunk=%u", id,
+                chunk_idx);
       return NeighborsT<MmapMemoryBlock>();
     }
     chunk = node_chunks_[chunk_idx].get();
@@ -754,7 +775,8 @@ HnswStreamerEntity::get_neighbors_typed<BufferPoolMemoryBlock>(
     if (ailego_unlikely(!sync_node_chunks(chunk_idx)) ||
         ailego_unlikely(chunk_idx >= node_chunks_.size()) ||
         ailego_unlikely(!node_chunks_[chunk_idx])) {
-      LOG_ERROR("Resolve neighbor chunk failed, id=%u, chunk=%u", id, chunk_idx);
+      LOG_ERROR("Resolve neighbor chunk failed, id=%u, chunk=%u", id,
+                chunk_idx);
       return NeighborsT<BufferPoolMemoryBlock>();
     }
     chunk = node_chunks_[chunk_idx].get();
@@ -1061,12 +1083,15 @@ class HnswMmapStreamerEntity : public HnswStreamerEntity {
   }
 
   //! Sync node chunk base addresses up to the given index.
-  //! A chunk that cannot be read is recorded as nullptr and stays unusable
-  //! until the next successful sync, instead of being cached as a real base.
+  //! A chunk that cannot be read is recorded as nullptr, instead of being
+  //! cached as a real base. The loop is bounded by the chunks that actually
+  //! exist: sync_node_chunks() refuses an out-of-range index without extending
+  //! the chunk array, so iterating to chunk_idx would read past its end.
   void sync_node_chunk_bases(uint32_t chunk_idx) const {
     sync_node_chunks(chunk_idx);
     const auto &chunks = node_chunks_;
-    for (size_t i = node_chunk_bases_.size(); i <= chunk_idx; ++i) {
+    for (size_t i = node_chunk_bases_.size();
+         i <= chunk_idx && i < chunks.size(); ++i) {
       IndexStorage::MemoryBlock ptr;
       const size_t ret = chunks[i] ? chunks[i]->read(0, ptr, 1) : 0;
       if (ailego_unlikely(ret != 1)) {
@@ -1079,11 +1104,13 @@ class HnswMmapStreamerEntity : public HnswStreamerEntity {
   }
 
   //! Sync upper neighbor chunk base addresses up to the given index.
-  //! Mirrors sync_node_chunk_bases(): failed reads are cached as nullptr.
+  //! Mirrors sync_node_chunk_bases(): failed reads are cached as nullptr and
+  //! the loop is bounded by the chunks that actually exist.
   void sync_upper_neighbor_chunk_bases(uint32_t chunk_idx) const {
     sync_upper_neighbor_chunks(chunk_idx);
     const auto &chunks = upper_neighbor_chunks_;
-    for (size_t i = upper_neighbor_chunk_bases_.size(); i <= chunk_idx; ++i) {
+    for (size_t i = upper_neighbor_chunk_bases_.size();
+         i <= chunk_idx && i < chunks.size(); ++i) {
       IndexStorage::MemoryBlock ptr;
       const size_t ret = chunks[i] ? chunks[i]->read(0, ptr, 1) : 0;
       if (ailego_unlikely(ret != 1)) {
@@ -1204,11 +1231,19 @@ class HnswContiguousStreamerEntity : public HnswMmapStreamerEntity {
       }
       // Upper level: use index to locate global offset
       auto it = upper_neighbor_index_->find(id);
-      ailego_assert_abort(it != upper_neighbor_index_->end(),
-                          "Get upper neighbor header failed");
+      if (ailego_unlikely(it == upper_neighbor_index_->end())) {
+        LOG_ERROR("Get upper neighbor header failed, id=%u, level=%u", id,
+                  level);
+        return TypedNeighbors();
+      }
       auto meta = reinterpret_cast<const UpperNeighborIndexMeta *>(&it->second);
       uint32_t chunk_idx = (meta->bits.index) >> upper_neighbor_mask_bits_;
       uint32_t local_idx = (meta->bits.index) & upper_neighbor_mask_;
+      if (ailego_unlikely(chunk_idx >= upper_chunk_offsets_.size())) {
+        LOG_ERROR("Resolve upper neighbor chunk failed, id=%u, chunk=%u", id,
+                  chunk_idx);
+        return TypedNeighbors();
+      }
       size_t global_offset =
           upper_chunk_offsets_[chunk_idx] +
           static_cast<size_t>(local_idx + level - 1) * upper_neighbor_size_;
@@ -1247,14 +1282,13 @@ class HnswContiguousStreamerEntity : public HnswMmapStreamerEntity {
 
   //! Direct vector pointer from flat vector array (stride = vector_size).
   //! For use in the merged search loop to avoid intermediate allocations.
+  //! Falls back to the chunk-based accessor, which returns nullptr when the
+  //! chunk cannot be resolved, instead of synthesising `nullptr + offset`.
   ailego_force_inline const void *get_vector_ptr(node_id_t id) const {
     if (ailego_likely(vector_base_ != nullptr)) {
       return vector_base_ + static_cast<size_t>(id) * vector_size();
     }
-    // Fallback to mmap chunk-based access
-    uint32_t chunk_idx = id >> node_index_mask_bits_;
-    uint32_t offset = (id & node_index_mask_) * node_size();
-    return get_node_chunk_base(chunk_idx) + offset;
+    return HnswMmapStreamerEntity::get_vector_ptr(id);
   }
 
  protected:

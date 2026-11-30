@@ -247,6 +247,10 @@ int HnswStreamerEntity::update_neighbors(
   }
 
   auto loc = get_neighbor_chunk_loc(level, id);
+  if (ailego_unlikely(loc.first == nullptr)) {
+    LOG_ERROR("Resolve neighbor chunk failed, id=%u, level=%u", id, level);
+    return IndexError_ReadData;
+  }
   size_t size = reinterpret_cast<char *>(&hd->neighbors[i]) - buffer.data();
   size_t ret = loc.first->write(loc.second, hd, size);
   if (ailego_unlikely(ret != size)) {
@@ -275,8 +279,13 @@ const Neighbors HnswStreamerEntity::get_neighbors(level_t level,
         (*node_chunk_bases_)[chunk_idx]) {
       neighbor_block.reset((void *)((*node_chunk_bases_)[chunk_idx] + offset));
     } else {
-      sync_chunks(ChunkBroker::CHUNK_TYPE_NODE, chunk_idx, &node_chunks_);
-      ailego_assert_with(chunk_idx < node_chunks_.size(), "invalid chunk idx");
+      if (ailego_unlikely(!sync_node_chunks(chunk_idx)) ||
+          ailego_unlikely(chunk_idx >= node_chunks_.size()) ||
+          ailego_unlikely(!node_chunks_[chunk_idx])) {
+        LOG_ERROR("Resolve neighbor chunk failed, id=%u, chunk=%u", id,
+                  chunk_idx);
+        return Neighbors();
+      }
       Chunk *chunk = node_chunks_[chunk_idx].get();
       ailego_assert_with(offset < chunk->data_size(), "invalid chunk offset");
       size_t size = chunk->read(offset, neighbor_block, neighbor_size);
@@ -288,6 +297,9 @@ const Neighbors HnswStreamerEntity::get_neighbors(level_t level,
     }
   } else {
     auto p = get_upper_neighbor_chunk_loc(level, id);
+    if (ailego_unlikely(p.first == kInvalidUpperChunk)) {
+      return Neighbors();
+    }
     offset = p.second;
     neighbor_size = upper_neighbor_size_;
 
@@ -299,6 +311,12 @@ const Neighbors HnswStreamerEntity::get_neighbors(level_t level,
       neighbor_block.reset(
           (void *)((*upper_neighbor_chunk_bases_)[p.first] + offset));
     } else {
+      if (ailego_unlikely(p.first >= upper_neighbor_chunks_.size()) ||
+          ailego_unlikely(!upper_neighbor_chunks_[p.first])) {
+        LOG_ERROR("Resolve upper neighbor chunk failed, id=%u, chunk=%u", id,
+                  p.first);
+        return Neighbors();
+      }
       Chunk *chunk = upper_neighbor_chunks_[p.first].get();
       ailego_assert_with(offset < chunk->data_size(), "invalid chunk offset");
       size_t size = chunk->read(offset, neighbor_block, neighbor_size);
@@ -501,6 +519,10 @@ key_t HnswStreamerEntity::get_key(node_id_t id) const {
 void HnswStreamerEntity::add_neighbor(level_t level, node_id_t id,
                                       uint32_t size, node_id_t neighbor_id) {
   auto loc = get_neighbor_chunk_loc(level, id);
+  if (ailego_unlikely(loc.first == nullptr)) {
+    LOG_ERROR("Resolve neighbor chunk failed, id=%u, level=%u", id, level);
+    return;
+  }
   size_t offset =
       loc.second + sizeof(NeighborsHeader) + size * sizeof(node_id_t);
   ailego_assert_with(size < neighbor_cnt(level), "invalid neighbor size");
