@@ -404,6 +404,7 @@ class QuantizedGraphRouterBuilder {
     return group;
   }
 
+ private:
   const Data &data_;
   Options options_;
   std::mt19937_64 rng_;

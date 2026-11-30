@@ -228,6 +228,7 @@ class VamanaGraph {
     }
   }
 
+ private:
   QuantizedGraphData &data_;
   const QuantizedGraphBuilderEntity::Options &opts_;
   turbo::DistanceFunc distance_;

@@ -386,6 +386,7 @@ class QuantizedGraphIndex {
         router_bytes_(router.size()),
         router_crc_(ailego::Crc32c::Hash(router.data(), router.size())) {}
 
+ private:
   QuantizedGraph<Codec> graph_;
   size_t dimension_;
   bool cosine_, fp16_;

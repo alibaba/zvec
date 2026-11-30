@@ -241,6 +241,7 @@ class QuantizedGraphBucket {
     uint32_t id, next;
   };
 
+ private:
   std::array<uint32_t, N> heads_;
   std::vector<Item> pool_;
   uint32_t used_ = 0;

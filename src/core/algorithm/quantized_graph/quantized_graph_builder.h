@@ -38,6 +38,8 @@ class QuantizedGraphBuilder final : public IndexBuilder {
 
  private:
   bool compatible(const IndexHolder::Pointer &holder) const;
+
+ private:
   Stats stats_;
   IndexMeta meta_;
   Options options_;
