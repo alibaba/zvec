@@ -56,7 +56,7 @@ bool read_part(IndexStorage &s, const char *name, size_t max_count,
     return false;
   out.resize(seg->data_size() / width);
   if (out.empty()) return seg->data_crc() == 0;
-  core::quantized_graph_detail::SnapshotReader reader{seg};
+  QuantizedGraphIndex::SnapshotReader reader{seg};
   return reader(out.data(), seg->data_size()) && reader.crc == seg->data_crc();
 }
 
@@ -102,7 +102,7 @@ int dump_snapshot(const QuantizedGraphEntity &entity,
   int rc = IndexHelper::SerializeToDumper(meta, dumper.get());
   if (rc) return rc;
   return serialize(entity, keys, [&](const char *name, auto emit) {
-    quantized_graph_detail::SnapshotWriter write{dumper};
+    QuantizedGraphIndex::SnapshotWriter write{dumper};
     if (!emit(write)) return false;
     const size_t pad = (32 - write.bytes % 32) % 32;
     const char zeros[32]{};
@@ -167,11 +167,11 @@ int QuantizedGraphEntity::save(const std::string &path,
 int QuantizedGraphSearcherEntity::load(IndexStorage &s,
                                        const ailego::Params &pages) {
   auto segment = s.get(QuantizedGraphIndex::kSnapshotSegment);
-  quantized_graph_detail::SnapshotHeader header{};
+  QuantizedGraphIndex::SnapshotHeader header{};
   if (!segment ||
-      !quantized_graph_detail::SnapshotReader{segment}(header.data(),
-                                                       sizeof(header)) ||
-      header[0] != quantized_graph_detail::kSnapshotMagic || header[2] == 0 ||
+      !QuantizedGraphIndex::SnapshotReader{segment}(header.data(),
+                                                    sizeof(header)) ||
+      header[0] != QuantizedGraphIndex::kSnapshotMagic || header[2] == 0 ||
       header[2] > 4096 || header[4] > 1)
     return IndexError_InvalidFormat;
   const size_t dim = header[2];

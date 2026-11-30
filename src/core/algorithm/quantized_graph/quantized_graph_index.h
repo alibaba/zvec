@@ -37,96 +37,6 @@
 
 namespace zvec::core {
 
-namespace quantized_graph_detail {
-// Version 1 binds the Block layout and codec packing. Empty/RaBitQ and V1
-// codec payloads use one rotation; V2 payloads carry explicit rotation views.
-// All fields are little-endian uint64_t on the supported x86-64 platform.
-// Followed by codec bytes, graph {stride, count, entry}, then the raw arena.
-// Router bytes live in their existing segment; bind them by size and CRC.
-using SnapshotHeader = std::array<uint64_t, 10>;
-constexpr uint64_t kSnapshotMagic = 0x3150414e53475153ULL;
-struct SnapshotReader {
-  IndexStorage::Segment::Pointer segment;
-  size_t offset = 0;
-  uint32_t crc = 0;
-
-  size_t remaining() const {
-    return segment->data_size() - offset;
-  }
-
-  bool operator()(void *data, size_t bytes) {
-    if (bytes > remaining()) return false;
-    auto *out = static_cast<char *>(data);
-    while (bytes) {
-      const size_t chunk = std::min(bytes, size_t{1} << 20);
-      IndexStorage::MemoryBlock block;
-      if (segment->read(offset, block, chunk) != chunk || !block.data())
-        return false;
-      std::memcpy(out, block.data(), chunk);
-      crc = ailego::Crc32c::Hash(out, chunk, crc);
-      segment->release_read_cache(offset, chunk);
-      offset += chunk;
-      out += chunk;
-      bytes -= chunk;
-    }
-    return true;
-  }
-};
-struct SnapshotWriter {
-  IndexDumper::Pointer dumper;
-  size_t bytes = 0;
-  uint32_t crc = 0;
-
-  bool operator()(const void *data, size_t length) {
-    const auto *input = static_cast<const char *>(data);
-    while (length) {
-      const size_t chunk = std::min(length, size_t{1} << 20);
-      if (dumper->write(input, chunk) != chunk) return false;
-      crc = ailego::Crc32c::Hash(input, chunk, crc);
-      bytes += chunk;
-      input += chunk;
-      length -= chunk;
-    }
-    return true;
-  }
-};
-
-template <class Graph>
-struct DecodedGraph {
-  const Graph &source;
-  size_t dimension;
-
-  struct Vector {
-    typename Graph::Vector storage;
-    std::array<float, 4096> values;
-
-    const void *data() const {
-      return values.data();
-    }
-  };
-
-  bool valid(uint32_t id) const {
-    return source.valid(id);
-  }
-
-  auto neighbors(uint32_t id) const {
-    return source.neighbors(id);
-  }
-
-  int get_vector(uint32_t id, Vector &vector) const {
-    const int ret = source.get_vector(id, vector.storage);
-    if (ret != 0) return ret;
-    if (!vector.storage.data()) return IndexError_Mismatch;
-
-    ailego::FloatHelper::ToFP32(
-        static_cast<const uint16_t *>(vector.storage.data()), dimension,
-        vector.values.data());
-    return 0;
-  }
-};
-
-}  // namespace quantized_graph_detail
-
 // The provider must remain alive and immutable during searches.
 class QuantizedGraphIndex {
  public:
@@ -137,6 +47,61 @@ class QuantizedGraphIndex {
   static constexpr const char *kEdgesSegment = "qg.edges";
   static constexpr const char *kRouterSegment = "qg.router";
   static constexpr const char *kSnapshotSegment = "quantized_graph.blocks";
+
+  // Version 1 binds the Block layout and codec packing. Empty/RaBitQ and V1
+  // codec payloads use one rotation; V2 payloads carry explicit rotation views.
+  // All fields are little-endian uint64_t on the supported x86-64 platform.
+  // Followed by codec bytes, graph {stride, count, entry}, then the raw arena.
+  // Router bytes live in their existing segment; bind them by size and CRC.
+  using SnapshotHeader = std::array<uint64_t, 10>;
+  static constexpr uint64_t kSnapshotMagic = 0x3150414e53475153ULL;
+
+  struct SnapshotReader {
+    IndexStorage::Segment::Pointer segment;
+    size_t offset = 0;
+    uint32_t crc = 0;
+
+    size_t remaining() const {
+      return segment->data_size() - offset;
+    }
+
+    bool operator()(void *data, size_t bytes) {
+      if (bytes > remaining()) return false;
+      auto *out = static_cast<char *>(data);
+      while (bytes) {
+        const size_t chunk = std::min(bytes, size_t{1} << 20);
+        IndexStorage::MemoryBlock block;
+        if (segment->read(offset, block, chunk) != chunk || !block.data())
+          return false;
+        std::memcpy(out, block.data(), chunk);
+        crc = ailego::Crc32c::Hash(out, chunk, crc);
+        segment->release_read_cache(offset, chunk);
+        offset += chunk;
+        out += chunk;
+        bytes -= chunk;
+      }
+      return true;
+    }
+  };
+
+  struct SnapshotWriter {
+    IndexDumper::Pointer dumper;
+    size_t bytes = 0;
+    uint32_t crc = 0;
+
+    bool operator()(const void *data, size_t length) {
+      const auto *input = static_cast<const char *>(data);
+      while (length) {
+        const size_t chunk = std::min(length, size_t{1} << 20);
+        if (dumper->write(input, chunk) != chunk) return false;
+        crc = ailego::Crc32c::Hash(input, chunk, crc);
+        bytes += chunk;
+        input += chunk;
+        length -= chunk;
+      }
+      return true;
+    }
+  };
 
   static int create(size_t dimension, size_t max_neighbors, bool cosine,
                     size_t stored_vector_bytes, const std::string &router_data,
@@ -165,9 +130,8 @@ class QuantizedGraphIndex {
             const ailego::Params &page_params = {}) {
     try {
       if (fp16_)
-        return graph_.build(
-            quantized_graph_detail::DecodedGraph<Graph>{source, dimension_},
-            count, threads, page_params);
+        return graph_.build(DecodedGraph<Graph>{source, dimension_}, count,
+                            threads, page_params);
       return graph_.build(source, count, threads, page_params);
     } catch (const std::bad_alloc &) {
       return IndexError_NoMemory;
@@ -197,7 +161,6 @@ class QuantizedGraphIndex {
                   const IndexStorage::Segment::Pointer &segment,
                   std::shared_ptr<QuantizedGraphIndex> &out,
                   const ailego::Params &page_params = {}) {
-    using namespace quantized_graph_detail;
     if (!QuantizedGraphSupported()) return IndexError_Unsupported;
     if (!segment) return IndexError_NoExist;
     SnapshotReader read{segment};
@@ -241,7 +204,6 @@ class QuantizedGraphIndex {
 
   int dump(const IndexDumper::Pointer &dumper,
            const std::string &segment_name = kSnapshotSegment) const {
-    using namespace quantized_graph_detail;
     if (!dumper) return IndexError_InvalidArgument;
     SnapshotWriter write{dumper};
     if (!write_snapshot(write)) return IndexError_WriteData;
@@ -263,7 +225,6 @@ class QuantizedGraphIndex {
 
   template <class Writer>
   bool write_snapshot(Writer &write) const {
-    using namespace quantized_graph_detail;
     const auto &quantizer_bytes = quantizer_data();
     const SnapshotHeader header{kSnapshotMagic,
                                 1,
@@ -291,9 +252,8 @@ class QuantizedGraphIndex {
       QuantizedGraphCodecBuilder::Result result;
       const int ret =
           fp16 ? QuantizedGraphCodecBuilder::train(
-                     quantized_graph_detail::DecodedGraph<Graph>{source,
-                                                                 dimension},
-                     count, dimension, cosine, options, result)
+                     DecodedGraph<Graph>{source, dimension}, count, dimension,
+                     cosine, options, result)
                : QuantizedGraphCodecBuilder::train(source, count, dimension,
                                                    cosine, options, result);
       if (ret != 0) {
@@ -378,6 +338,40 @@ class QuantizedGraphIndex {
 
  private:
   using Codec = turbo::QuantizedGraphBlockQuantizer;
+
+  template <class Graph>
+  struct DecodedGraph {
+    const Graph &source;
+    size_t dimension;
+
+    struct Vector {
+      typename Graph::Vector storage;
+      std::array<float, 4096> values;
+
+      const void *data() const {
+        return values.data();
+      }
+    };
+
+    bool valid(uint32_t id) const {
+      return source.valid(id);
+    }
+
+    auto neighbors(uint32_t id) const {
+      return source.neighbors(id);
+    }
+
+    int get_vector(uint32_t id, Vector &vector) const {
+      const int ret = source.get_vector(id, vector.storage);
+      if (ret != 0) return ret;
+      if (!vector.storage.data()) return IndexError_Mismatch;
+
+      ailego::FloatHelper::ToFP32(
+          static_cast<const uint16_t *>(vector.storage.data()), dimension,
+          vector.values.data());
+      return 0;
+    }
+  };
 
   QuantizedGraphIndex(size_t dimension, size_t max_neighbors, bool cosine,
                       size_t stored_vector_bytes,
