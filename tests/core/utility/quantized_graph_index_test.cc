@@ -171,7 +171,7 @@ TEST_P(IndependentQuantizedGraph, BuildQueryAndSnapshotWithoutHnsw) {
                                            source.fp16, quantizer_data));
   ailego::Params pages;
   pages.set(quantized_graph_pages::kPolicy, std::string("hint"));
-  ASSERT_EQ(0, index->prebuild(source, source.count, 2, pages));
+  ASSERT_EQ(0, index->build(source, source.count, 2, pages));
 
   auto exact = [&source](const void *v, const void *q, size_t n, float *out) {
     source.distance(v, q, n, out);
@@ -331,7 +331,7 @@ TEST_P(IndependentQuantizedGraph, RouterTrainingWithoutHnsw) {
                    source.fp16, quantizer_data));
   ailego::Params pages;
   pages.set(quantized_graph_pages::kPolicy, std::string("hint"));
-  ASSERT_EQ(0, index->prebuild(source, source.count, 2, pages));
+  ASSERT_EQ(0, index->build(source, source.count, 2, pages));
   QuantizedGraphQuery query(
       source.dimension,
       [&source](const void *v, const void *q, size_t n, float *out) {

@@ -161,14 +161,14 @@ class QuantizedGraphIndex {
   }
 
   template <class Graph>
-  int prebuild(const Graph &source, size_t count, size_t threads,
-               const ailego::Params &page_params = {}) {
+  int build(const Graph &source, size_t count, size_t threads,
+            const ailego::Params &page_params = {}) {
     try {
       if (fp16_)
-        return graph_.prebuild(
+        return graph_.build(
             quantized_graph_detail::DecodedGraph<Graph>{source, dimension_},
             count, threads, page_params);
-      return graph_.prebuild(source, count, threads, page_params);
+      return graph_.build(source, count, threads, page_params);
     } catch (const std::bad_alloc &) {
       return IndexError_NoMemory;
     } catch (const std::length_error &) {

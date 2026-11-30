@@ -19,8 +19,9 @@ bool QuantizedGraphSupported() {
   return false;
 }
 
-int QuantizedGraphBuilderEntity::build(std::vector<float>, size_t, bool,
-                                       const Options &, std::vector<uint64_t>) {
+int QuantizedGraphBuilder::build(std::vector<float>, size_t, bool,
+                                 const Options &, QuantizedGraphBuilderEntity &,
+                                 std::vector<uint64_t>) {
   return IndexError_Unsupported;
 }
 

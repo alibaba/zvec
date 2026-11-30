@@ -15,13 +15,35 @@
 
 #include <zvec/core/framework/index_builder.h>
 #include "quantized_graph_builder_entity.h"
+#include "quantized_graph_encoding_options.h"
 #include "quantized_graph_support.h"
 
 namespace zvec::core {
 
 class QuantizedGraphBuilder final : public IndexBuilder {
  public:
-  using Options = QuantizedGraphBuilderEntity::Options;
+  struct Options {
+    QuantizedGraphEncodingOptions encoding;
+    size_t search_list_size = 400;
+    size_t threads = 2;
+    size_t passes = 2;
+    uint32_t seed = 20261120;
+    size_t router_anchors = 65536;
+    size_t router_dimension = 64;
+    uint64_t router_seed = 202610261259;
+    ailego::Params page_params;
+
+    bool valid() const {
+      return encoding.valid() && passes > 0 && passes <= 8 && threads > 0 &&
+             threads <= 256 && search_list_size >= encoding.max_neighbors &&
+             search_list_size <= (1u << 20) &&
+             (!router_anchors || router_dimension);
+    }
+  };
+
+  static int build(std::vector<float> vectors, size_t dimension, bool cosine,
+                   const Options &options, QuantizedGraphBuilderEntity &entity,
+                   std::vector<uint64_t> keys = {});
 
   using IndexBuilder::build;
   using IndexBuilder::train;
