@@ -16,6 +16,7 @@
 #include <core/quantizer/quantizer_params.h>
 #include <zvec/core/framework/index_framework.h>
 #include "metric/metric_params.h"
+#include "turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h"
 #include "turbo/quantizer/quantizer.h"
 #include "ivf_index_format.h"
 #include "ivf_params.h"
@@ -172,9 +173,11 @@ class IVFDumper {
 
   //! Constructor
   IVFDumper(const IndexMeta &meta, const IndexDumper::Pointer &dumper,
-            size_t inverted_list_count, size_t block_vector_count)
+            size_t inverted_list_count, size_t block_vector_count,
+            turbo::Quantizer::Pointer quantizer = nullptr)
       : meta_(meta),
         dumper_(dumper),
+        quantizer_(std::move(quantizer)),
         block_vector_count_(block_vector_count),
         inverted_lists_meta_(inverted_list_count) {
     block_.init(meta, block_vector_count_);
@@ -218,6 +221,12 @@ class IVFDumper {
   //! Persist Turbo training state separately from the posting metadata.
   int dump_turbo_quantizer(const turbo::Quantizer::Pointer &quantizer);
 
+  void enable_block_scan(const turbo::Quantizer::Pointer &quantizer) {
+    if (quantizer && quantizer->scan_block_size() &&
+        block_vector_count_ <= 32 && meta_.major_order() == IndexMeta::MO_ROW)
+      scan_quantizer_ = quantizer;
+  }
+
   //! Dump the original vector, which doesnot been quantized
   int dump_original_vector(const void *data, size_t size);
 
@@ -259,6 +268,7 @@ class IVFDumper {
   Block block_{};           // vectors grouped in block
   const IndexMeta meta_{};  // IndexMeta of the inverted index
   const IndexDumper::Pointer dumper_{};
+  turbo::Quantizer::Pointer quantizer_{};
   size_t block_vector_count_{kDefaultBlockCount};
   std::vector<InvertedListMeta> inverted_lists_meta_{};
   std::vector<uint64_t> keys_{};
@@ -266,6 +276,8 @@ class IVFDumper {
   uint32_t dumped_feature_count_{0};
   size_t dumped_features_size_{0};
   mutable size_t dumped_size_{0};
+  turbo::Quantizer::Pointer scan_quantizer_{};
+  std::vector<char> scan_blocks_{};
   InvertedIndexHeader header_;
 };
 

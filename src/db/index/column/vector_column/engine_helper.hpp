@@ -29,6 +29,53 @@
 namespace zvec {
 // TODO: rename file extension
 class ProximaEngineHelper {
+  // Cosine Flat stores FP32 coordinates followed by a norm. Cosine training
+  // and graph distances are invariant to that norm, so expose only the
+  // coordinates without copying the dataset. Keep iteration and block access
+  // delegated to the source to preserve its stride, errors and pin lifetimes.
+  class CosineCoordinateProvider final : public core::IndexProvider {
+   public:
+    explicit CosineCoordinateProvider(core::IndexProvider::Pointer source)
+        : source_(std::move(source)) {}
+
+    size_t count() const override {
+      return source_->count();
+    }
+    size_t dimension() const override {
+      return source_->dimension();
+    }
+    core::IndexMeta::DataType data_type() const override {
+      return source_->data_type();
+    }
+    size_t element_size() const override {
+      return dimension() * sizeof(float);
+    }
+    bool multipass() const override {
+      return source_->multipass();
+    }
+    Iterator::Pointer create_iterator() override {
+      return source_->create_iterator();
+    }
+    const void *get_vector(uint64_t key) const override {
+      return source_->get_vector(key);
+    }
+    int get_vector(uint64_t key,
+                   core::IndexStorage::MemoryBlock &block) const override {
+      return source_->get_vector(key, block);
+    }
+    int get_vectors(
+        const uint64_t *keys, uint32_t count,
+        std::vector<core::IndexStorage::MemoryBlock> &blocks) const override {
+      return source_->get_vectors(keys, count, blocks);
+    }
+    const std::string &owner_class() const override {
+      return source_->owner_class();
+    }
+
+   private:
+    core::IndexProvider::Pointer source_;
+  };
+
  public:
   static Result<vector_column_params::VectorDataBuffer>
   move_from_engine_vector_buffer(
@@ -453,6 +500,8 @@ class ProximaEngineHelper {
         return core_interface::QuantizerType::kFP16;
       case QuantizeType::INT8:
         return core_interface::QuantizerType::kInt8;
+      case QuantizeType::PQ:
+        return core_interface::QuantizerType::kPQ;
       case QuantizeType::INT4:
         return core_interface::QuantizerType::kInt4;
       case QuantizeType::RABITQ:
@@ -527,8 +576,27 @@ class ProximaEngineHelper {
     if (auto quantize_type =
             convert_to_engine_quantize_type(db_index_params->quantize_type());
         quantize_type.has_value()) {
-      index_param_builder->with_quantizer_param(
-          core_interface::QuantizerParam::Create(quantize_type.value()));
+      auto quantizer =
+          core_interface::QuantizerParam::Create(quantize_type.value());
+      if (auto rabitq =
+              std::dynamic_pointer_cast<core_interface::RabitqQuantizerParam>(
+                  quantizer)) {
+        const auto &settings = db_index_params->quantizer_param();
+        rabitq->total_bits = settings.total_bits();
+        rabitq->num_clusters = settings.num_clusters();
+        rabitq->sample_count = settings.sample_count();
+        rabitq->niters = settings.n_iters();
+      } else if (quantize_type.value() == core_interface::QuantizerType::kPQ) {
+        auto pq = std::static_pointer_cast<core_interface::PqQuantizerParam>(
+            quantizer);
+        const auto &params = db_index_params->quantizer_param();
+        pq->num_chunk = params.num_chunk();
+        pq->num_bits = params.num_bits();
+        pq->fast_scan = params.fast_scan();
+        pq->opq_iter = params.opq_iter();
+        pq->opq_pq_iter = params.opq_pq_iter();
+      }
+      index_param_builder->with_quantizer_param(quantizer);
     } else {
       return tl::make_unexpected(
           Status::InvalidArgument("unsupported quantize type"));
@@ -592,6 +660,26 @@ class ProximaEngineHelper {
             db_index_params->ef_construction());
         index_param_builder->with_use_contiguous_memory(
             db_index_params->use_contiguous_memory());
+        if (db_index_params->raw_vector_provider()) {
+          auto provider = db_index_params->raw_vector_provider();
+          if (db_index_params->quantize_type() == QuantizeType::RABITQ &&
+              db_index_params->metric_type() == MetricType::COSINE &&
+              provider->data_type() == core::IndexMeta::DT_FP32 &&
+              provider->dimension() == field_schema.dimension() &&
+              provider->element_size() ==
+                  (provider->dimension() + 1) * sizeof(float)) {
+            provider = std::make_shared<CosineCoordinateProvider>(provider);
+          }
+          core::IndexMeta meta(core::IndexMeta::DT_FP32,
+                               field_schema.dimension());
+          meta.set_metric(
+              core_interface::Index::get_metric_name(
+                  convert_to_engine_metric_type(db_index_params->metric_type())
+                      .value(),
+                  false),
+              0, ailego::Params{});
+          index_param_builder->with_provider(std::move(provider), meta);
+        }
 
         return index_param_builder->build();
       }
@@ -637,7 +725,6 @@ class ProximaEngineHelper {
         index_param_builder->with_n_list(db_index_params->n_list());
         index_param_builder->with_n_iters(db_index_params->n_iters());
         index_param_builder->with_use_soar(db_index_params->use_soar());
-
         return index_param_builder->build();
       }
 

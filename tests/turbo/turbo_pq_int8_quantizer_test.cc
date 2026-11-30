@@ -101,6 +101,32 @@ TEST(PqInt8Quantizer, InitInvalidParams) {
   EXPECT_NE(0, q2->init(meta, params));
 }
 
+TEST(PqQuantizer, PublicScoresAndThresholds) {
+  for (const char *name :
+       {"PqInt4Quantizer", "PqInt8Quantizer", "PqFastQuantizer"}) {
+    for (const char *metric : {"SquaredEuclidean", "InnerProduct", "Cosine"}) {
+      SCOPED_TRACE(std::string(name) + "/" + metric);
+      auto quantizer = IndexFactory::CreateQuantizer(name);
+      ASSERT_NE(nullptr, quantizer);
+      IndexMeta meta;
+      meta.set_meta(IndexMeta::DataType::DT_FP32, 16);
+      meta.set_metric(metric, 0, Params());
+      Params params;
+      params.set("num_chunk", uint32_t{4});
+      ASSERT_EQ(0, quantizer->init(meta, params));
+      const bool inner_product = std::string(metric) == "InnerProduct";
+      ASSERT_EQ(inner_product, quantizer->support_score_normalization());
+      if (inner_product) {
+        float score = -3.25f;
+        quantizer->normalize_score(&score);
+        EXPECT_FLOAT_EQ(3.25f, score);
+        quantizer->denormalize_score(&score);
+        EXPECT_FLOAT_EQ(-3.25f, score);
+      }
+    }
+  }
+}
+
 TEST(PqInt8Quantizer, TrainAndEncode) {
   const size_t DIM = 16;
   const size_t NSQ = 4;
@@ -291,9 +317,15 @@ TEST(PqInt8Quantizer, SerializeDeserialize) {
   float adc2 = q2->calc_distance_dp_query(code2.data(), lut2.data());
   EXPECT_NEAR(adc1, adc2, 1e-6f);
 
-  // Note: SDC (calc_distance_dp_dp) is intentionally NOT tested after
-  // deserialization because dist_table_ is a build-phase-only structure
-  // and is not persisted.
+  // Reopening for writes restores SDC separately; ADC above needs no prepare.
+  iter->next();
+  ASSERT_TRUE(iter->is_valid());
+  quantizer->quantize_data(iter->data(), code2.data());
+  const float sdc = quantizer->calc_distance_dp_dp(code1.data(), code2.data());
+  ASSERT_EQ(0, q2->prepare_build());
+  EXPECT_NEAR(sdc, q2->calc_distance_dp_dp(code1.data(), code2.data()), 1e-6f);
+  ASSERT_EQ(0, q2->prepare_build());  // Safe to prepare again.
+  EXPECT_NEAR(sdc, q2->calc_distance_dp_dp(code1.data(), code2.data()), 1e-6f);
 }
 
 TEST(PqInt8Quantizer, OpqSerializeDeserializeUniformAndNonUniformChunks) {

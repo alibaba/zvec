@@ -74,6 +74,14 @@ static Status check_jieba_file(const std::string &path, bool allow_empty) {
 }
 
 Status JiebaTokenizer::init(const ailego::JsonObject &config) {
+  auto status = configure(config);
+  if (!status.ok() || initialized_) {
+    return status;
+  }
+  return load_resources({}, {});
+}
+
+Status JiebaTokenizer::configure(const ailego::JsonObject &config) {
   reset();
 
   std::string user_dict_path =
@@ -94,14 +102,24 @@ Status JiebaTokenizer::init(const ailego::JsonObject &config) {
   }
 
   bool needs_dict = cut_mode_ != CutMode::kHmm;
-  bool needs_model = cut_mode_ != CutMode::kFull;
 
   std::string dict_dir;
+  auto dir_status = resolve_jieba_dict_dir(config, &dict_dir);
+  if (!dir_status.ok()) {
+    return dir_status;
+  }
+  if (dict_dir.empty() && (!needs_dict || user_dict_path.empty())) {
+    return Status::OK();
+  }
+  return load_resources(dict_dir, user_dict_path);
+}
+
+Status JiebaTokenizer::load_resources(const std::string &dict_dir,
+                                      const std::string &user_dict_path) {
+  bool needs_dict = cut_mode_ != CutMode::kHmm;
+  bool needs_model = cut_mode_ != CutMode::kFull;
+
   try {
-    auto dir_status = resolve_jieba_dict_dir(config, &dict_dir);
-    if (!dir_status.ok()) {
-      return dir_status;
-    }
     auto resource_path = [&](const char *filename) {
       // Preserve UTF-8 and use native separators even for extended Windows
       // paths, where the OS does not translate forward slashes.
@@ -125,8 +143,8 @@ Status JiebaTokenizer::init(const ailego::JsonObject &config) {
         }
       }
     }
+    std::string native_user_dict_path;
     if (needs_dict && !user_dict_path.empty()) {
-      std::string native_paths;
       for (const auto &path : limonp::Split(user_dict_path, "|;")) {
         // User dictionaries need the same native separators as base resources.
         auto native_path =
@@ -135,25 +153,30 @@ Status JiebaTokenizer::init(const ailego::JsonObject &config) {
         if (!status.ok()) {
           return status;
         }
-        if (!native_paths.empty()) {
-          native_paths += '|';
+        if (!native_user_dict_path.empty()) {
+          native_user_dict_path += '|';
         }
-        native_paths += native_path;
+        native_user_dict_path += native_path;
       }
-      user_dict_path = std::move(native_paths);
     }
 
     if (needs_dict) {
-      if (dict_dir.empty()) {
+      if (dict_dir.empty() && user_dict_path.empty()) {
+        auto trie = get_embedded_jieba_trie();
+        if (!trie) {
+          return trie.error();
+        }
+        dict_trie_ = *trie;
+      } else if (dict_dir.empty()) {
         auto dict = get_embedded_jieba_dict();
         if (!dict) {
           return dict.error();
         }
-        dict_trie_ =
-            std::make_unique<cppjieba::DictTrie>(**dict, user_dict_path);
+        dict_trie_ = std::make_shared<const cppjieba::DictTrie>(
+            **dict, native_user_dict_path);
       } else {
-        dict_trie_ =
-            std::make_unique<cppjieba::DictTrie>(dict_path, user_dict_path);
+        dict_trie_ = std::make_shared<const cppjieba::DictTrie>(
+            dict_path, native_user_dict_path);
       }
     }
     if (needs_model) {
@@ -191,8 +214,7 @@ Status JiebaTokenizer::init(const ailego::JsonObject &config) {
   }
 
   initialized_ = true;
-  LOG_INFO("JiebaTokenizer init success. dict_dir[%s] cut_mode[%s]",
-           dict_dir.c_str(), mode_str.c_str());
+  LOG_INFO("JiebaTokenizer init success. dict_dir[%s]", dict_dir.c_str());
   return Status::OK();
 }
 
