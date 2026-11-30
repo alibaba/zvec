@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 #include "algorithm/quantized_graph/quantized_graph_integer_router.h"
 #include "algorithm/quantized_graph/quantized_graph_sq8_center.h"
+#include "algorithm/quantized_graph/quantized_graph_support.h"
 namespace zvec::core {
 namespace {
 __attribute__((target("avx512f"))) void check_row_reduction() {
@@ -117,11 +118,7 @@ TEST(QuantizedGraphIntegerCenter, WideDotMatchesReferenceIncludingTails) {
 }
 
 TEST(QuantizedGraphIntegerCenter, L2BoundsIncludeExactDistances) {
-  if (!__builtin_cpu_supports("avx512f") ||
-      !__builtin_cpu_supports("avx512bw") ||
-      !__builtin_cpu_supports("avx512dq") ||
-      !__builtin_cpu_supports("avx512vnni") || !__builtin_cpu_supports("fma"))
-    GTEST_SKIP();
+  if (!QuantizedGraphSupported()) GTEST_SKIP();
   std::mt19937 random(73);
   std::normal_distribution<float> value;
   for (size_t n : {1, 15, 16, 63, 64, 65, 768, 960, 4096}) {
@@ -140,11 +137,12 @@ TEST(QuantizedGraphIntegerCenter, L2BoundsIncludeExactDistances) {
       double mean_dot;
       ASSERT_TRUE(SQ8Center::encode(center.data(), n, codes.data(), error, norm,
                                     offset, scale));
-      IntegerCenter::annotate(center.data(), zero.data(), codes.data(), n,
-                              offset, scale, error, residual, coded, mean_dot);
+      IntegerCenter::compute_norms_and_mean_dot(
+          center.data(), zero.data(), codes.data(), n, offset, scale, error,
+          residual, coded, mean_dot);
       IntegerCenter::Query prepared;
-      ASSERT_TRUE(
-          IntegerCenter::prepare(query.data(), zero.data(), n, prepared));
+      ASSERT_TRUE(IntegerCenter::quantize_query(query.data(), zero.data(), n,
+                                                prepared));
       double reconstructed;
       IntegerCenter::l2_distance(prepared, codes.data(), n, offset, scale, norm,
                                  coded, reconstructed);
@@ -166,11 +164,7 @@ TEST(QuantizedGraphIntegerCenter, L2BoundsIncludeExactDistances) {
 }
 
 TEST(QuantizedGraphIntegerCenter, ShiftedCosineBoundsIncludeExactDistances) {
-  if (!__builtin_cpu_supports("avx512f") ||
-      !__builtin_cpu_supports("avx512bw") ||
-      !__builtin_cpu_supports("avx512dq") ||
-      !__builtin_cpu_supports("avx512vnni") || !__builtin_cpu_supports("fma"))
-    GTEST_SKIP();
+  if (!QuantizedGraphSupported()) GTEST_SKIP();
   std::mt19937 random(74);
   std::normal_distribution<float> value;
   for (size_t n : {1, 15, 16, 63, 64, 65, 768, 960, 4096}) {
@@ -197,11 +191,12 @@ TEST(QuantizedGraphIntegerCenter, ShiftedCosineBoundsIncludeExactDistances) {
       ASSERT_TRUE(SQ8Center::encode_shifted(center.data(), mean.data(), n,
                                             codes.data(), error, norm, offset,
                                             scale));
-      IntegerCenter::annotate(center.data(), mean.data(), codes.data(), n,
-                              offset, scale, error, residual, coded, mean_dot);
+      IntegerCenter::compute_norms_and_mean_dot(
+          center.data(), mean.data(), codes.data(), n, offset, scale, error,
+          residual, coded, mean_dot);
       IntegerCenter::Query prepared;
-      ASSERT_TRUE(
-          IntegerCenter::prepare(query.data(), mean.data(), n, prepared));
+      ASSERT_TRUE(IntegerCenter::quantize_query(query.data(), mean.data(), n,
+                                                prepared));
       const float distance = IntegerCenter::distance(
           prepared, codes.data(), n, offset, scale, mean_dot, mean_norm);
       const float lower =

@@ -313,7 +313,7 @@ int QuantizedGraph<Codec>::build_block(const Graph &entity, NodeId id,
                                   block->center_error, block->center_norm2,
                                   block->center_offset, block->center_scale);
   if (encoded) {
-    IntegerCenter::annotate(
+    IntegerCenter::compute_norms_and_mean_dot(
         center, cosine_ ? center_shift_.data() : integer_shift_.data(),
         center_codes, dimension_, block->center_offset, block->center_scale,
         block->center_error, block->center_residual_norm,
@@ -640,7 +640,7 @@ int QuantizedGraph<Codec>::search_impl(NodeId entry, const Graph &entity,
 
   auto &batch_query = state.query;
   codec_.prepare_query(ctx.query(), batch_query);
-  if (!IntegerCenter::prepare(
+  if (!IntegerCenter::quantize_query(
           static_cast<const float *>(ctx.query()),
           Cosine ? center_shift_.data() : integer_shift_.data(), dimension_,
           state.integer_query))
