@@ -17,13 +17,14 @@
 
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <roaring/roaring.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/status.h>
 #include <zvec/db/type.h>
 #include "db/common/constants.h"
-#include "inverted_bitmap_view.h"
+#include "inverted_bitmap_ops.h"
 
 
 namespace zvec {
@@ -53,14 +54,15 @@ class InvertedIndexCodec {
     explicit MergeScratch(bool sparse_union = false)
         : sparse_union_(sparse_union) {}
     ~MergeScratch() {
-      zvec_inverted_bitmap_view_clear(&view_);
+      if (aligned_buffer_) roaring_free(aligned_buffer_);
     }
     MergeScratch(const MergeScratch &) = delete;
     MergeScratch &operator=(const MergeScratch &) = delete;
 
    private:
     friend class InvertedIndexCodec;
-    zvec_inverted_bitmap_view view_{};
+    char *aligned_buffer_{nullptr};
+    size_t aligned_capacity_{0};
     bool sparse_union_{false};
   };
 
@@ -159,8 +161,11 @@ class InvertedIndexCodec {
                                size_t *range_begin_key_size,
                                char **range_end_pos,
                                size_t *range_end_key_size) {
-    *range_begin_key_size =
-        *(uint64_t *)(range_key_ptr + (range_key_size - sizeof(uint64_t)));
+    uint64_t begin_key_size;
+    std::memcpy(&begin_key_size,
+                range_key_ptr + range_key_size - sizeof(begin_key_size),
+                sizeof(begin_key_size));
+    *range_begin_key_size = begin_key_size;
     *range_begin_pos = (char *)range_key_ptr;
 
     *range_end_key_size =
@@ -215,6 +220,37 @@ class InvertedIndexCodec {
   }
 
 
+  static roaring_bitmap_t *deserialize_portable_bitmap(
+      const char *data, size_t size, MergeScratch &scratch,
+      bool require_exact_size = false) {
+    if (size < sizeof(uint32_t)) return nullptr;
+    uint32_t cookie;
+    std::memcpy(&cookie, data, sizeof(cookie));
+    // The portable run-container header includes a variable-size run bitmap.
+    // The pinned CRoaring reader forms uint16_t pointers into the key table.
+    const size_t keys_offset =
+        (cookie & 0xffff) == 12347 ? 4 + ((cookie >> 16) + 8) / 8 : 8;
+    if (keys_offset > size) return nullptr;
+    if (reinterpret_cast<uintptr_t>(data + keys_offset) % alignof(uint16_t)) {
+      if (size == SIZE_MAX) return nullptr;
+      if (scratch.aligned_capacity_ < size + 1) {
+        auto *buffer = static_cast<char *>(
+            roaring_realloc(scratch.aligned_buffer_, size + 1));
+        if (!buffer) return nullptr;
+        scratch.aligned_buffer_ = buffer;
+        scratch.aligned_capacity_ = size + 1;
+      }
+      char *copy = scratch.aligned_buffer_ + keys_offset % alignof(uint16_t);
+      std::memcpy(copy, data, size);
+      data = copy;
+    }
+    if (require_exact_size &&
+        roaring_bitmap_portable_deserialize_size(data, size) != size) {
+      return nullptr;
+    }
+    return roaring_bitmap_portable_deserialize_safe(data, size);
+  }
+
   static Status Deserialize(const char *data, size_t size,
                             roaring_bitmap_t **bitmap) {
     if (!data || size == 0) {
@@ -229,7 +265,8 @@ class InvertedIndexCodec {
     }
 
     if (header == 0) {  // This is a bitmap
-      *bitmap = roaring_bitmap_portable_deserialize_safe(data + 1, size - 1);
+      MergeScratch scratch;
+      *bitmap = deserialize_portable_bitmap(data + 1, size - 1, scratch);
       if (*bitmap) {
         return Status::OK();
       } else {
@@ -305,9 +342,24 @@ class InvertedIndexCodec {
                                                op == MergeOp::AndNot, lazy)) {
         return Status::OK();
       }
+      const bool promote_arrays = !scratch || !scratch->sparse_union_;
+      int merged = 0;
+      if (op == MergeOp::Or && lazy) {
+        merged = zvec_inverted_bitmap_try_or_bytes(bitmap, data + 1, size - 1,
+                                                   promote_arrays);
+      } else if (op == MergeOp::AndNot) {
+        merged =
+            zvec_inverted_bitmap_try_andnot_bytes(bitmap, data + 1, size - 1);
+      }
+      if (merged < 0) return Status::InternalError();
+      if (merged > 0) return Status::OK();
+
       MergeScratch local_scratch;
-      auto *posting = zvec_inverted_bitmap_view_load(
-          scratch ? &scratch->view_ : &local_scratch.view_, data + 1, size - 1);
+      auto *query_scratch = scratch ? scratch : &local_scratch;
+      std::unique_ptr<roaring_bitmap_t, decltype(&roaring_bitmap_free)> owned(
+          deserialize_portable_bitmap(data + 1, size - 1, *query_scratch),
+          roaring_bitmap_free);
+      const auto *posting = owned.get();
       if (!posting) {
         LOG_ERROR("Failed to deserialize bitmap");
         return Status::InternalError();
@@ -317,8 +369,7 @@ class InvertedIndexCodec {
       } else if (op == MergeOp::And) {
         roaring_bitmap_and_inplace(bitmap, posting);
       } else if (lazy) {
-        roaring_bitmap_lazy_or_inplace(bitmap, posting,
-                                       !scratch || !scratch->sparse_union_);
+        roaring_bitmap_lazy_or_inplace(bitmap, posting, promote_arrays);
       } else {
         roaring_bitmap_or_inplace(bitmap, posting);
       }

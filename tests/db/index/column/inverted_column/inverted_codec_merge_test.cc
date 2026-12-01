@@ -284,8 +284,8 @@ TEST(InvertedCodecMergeTest, ReusesViewWithoutBorrowingIntoResults) {
   }
 }
 
-TEST(InvertedCodecMergeTest, ViewValidatesAllTruncationsAndAlignsMetadata) {
-  zvec_inverted_bitmap_view scratch{};
+TEST(InvertedCodecMergeTest, PortableMergeValidatesAllTruncations) {
+  InvertedIndexCodec::MergeScratch scratch;
   for (bool runs : {false, true}) {
     for (uint32_t count : {1u, 2u, 7u, 8u, 9u, 153u}) {
       auto posting = MakeBitmap();
@@ -302,27 +302,26 @@ TEST(InvertedCodecMergeTest, ViewValidatesAllTruncationsAndAlignsMetadata) {
         char *data = reinterpret_cast<char *>(storage.data()) + shift;
         std::memcpy(data, encoded.data(), encoded.size());
         const std::string original(data, encoded.size());
-        for (size_t length = 0; length < encoded.size() - 1; ++length)
-          EXPECT_EQ(zvec_inverted_bitmap_view_load(&scratch, data + 1, length),
-                    nullptr);
-        const auto *view = zvec_inverted_bitmap_view_load(&scratch, data + 1,
-                                                          encoded.size() - 1);
-        ASSERT_NE(view, nullptr);
-        EXPECT_TRUE(roaring_bitmap_equals(view, posting.get()));
-        EXPECT_TRUE(roaring_bitmap_internal_validate(view, nullptr));
-        for (int32_t i = 0; i < view->high_low_container.size; ++i)
-          EXPECT_EQ(reinterpret_cast<uintptr_t>(
-                        view->high_low_container.containers[i]) %
-                        alignof(void *),
-                    0u);
+        auto result = MakeBitmap();
+        for (size_t length = 1; length < encoded.size(); ++length) {
+          EXPECT_FALSE(InvertedIndexCodec::merge_or(data, length, true,
+                                                    result.get(), &scratch)
+                           .ok());
+          EXPECT_TRUE(roaring_bitmap_is_empty(result.get()));
+        }
+        ASSERT_TRUE(InvertedIndexCodec::merge_or(data, encoded.size(), true,
+                                                 result.get(), &scratch)
+                        .ok());
+        roaring_bitmap_repair_after_lazy(result.get());
+        EXPECT_TRUE(roaring_bitmap_equals(result.get(), posting.get()));
+        EXPECT_TRUE(roaring_bitmap_internal_validate(result.get(), nullptr));
         EXPECT_EQ(std::string(data, encoded.size()), original);
       }
     }
   }
-  zvec_inverted_bitmap_view_clear(&scratch);
 }
 
-TEST(InvertedCodecMergeTest, EmptyPortableViewAndInvalidCounts) {
+TEST(InvertedCodecMergeTest, EmptyPortablePostingAndInvalidCounts) {
   auto empty = MakeBitmap();
   std::string encoded(1 + roaring_bitmap_portable_size_in_bytes(empty.get()),
                       '\0');
@@ -525,6 +524,51 @@ TEST(InvertedCodecMergeTest, DenseFallbacksPreserveOwnershipAndConversions) {
     if (variant == 0) {
       EXPECT_TRUE(roaring_bitmap_is_empty(result.get()));
     }
+  }
+}
+
+TEST(InvertedCodecMergeTest, SubtractPortablePostingsFromRunContainers) {
+  constexpr uint32_t kBlock = 1u << 16;
+  auto target = MakeBitmap();
+  roaring_bitmap_add_range(target.get(), 13, kBlock);
+  roaring_bitmap_add_range(target.get(), kBlock + 29, kBlock + 527);
+  roaring_bitmap_add_range(target.get(), kBlock + 770, kBlock + 820);
+  roaring_bitmap_add_range(target.get(), 2 * kBlock + 3, 2 * kBlock + 600);
+  roaring_bitmap_add(target.get(), UINT32_MAX);
+  ASSERT_TRUE(roaring_bitmap_run_optimize(target.get()));
+
+  auto posting = MakeBitmap();
+  for (uint32_t value = 0; value < kBlock; value += 2) {
+    roaring_bitmap_add(posting.get(), value);
+  }
+  for (uint32_t value = 30; value < 820; value += 3) {
+    roaring_bitmap_add(posting.get(), kBlock + value);
+  }
+  for (uint32_t value = 0; value < 6000; ++value) {
+    roaring_bitmap_add(posting.get(), 2 * kBlock + value);
+  }
+  roaring_bitmap_add(posting.get(), 4 * kBlock);
+  std::string encoded;
+  ASSERT_TRUE(InvertedIndexCodec::Serialize(posting.get(), &encoded).ok());
+  Bitmap expected(roaring_bitmap_andnot(target.get(), posting.get()),
+                  roaring_bitmap_free);
+  ASSERT_NE(expected, nullptr);
+
+  for (size_t shift = 0; shift < 8; ++shift) {
+    std::vector<uint64_t> storage(encoded.size() / sizeof(uint64_t) + 2);
+    char *data = reinterpret_cast<char *>(storage.data()) + shift;
+    std::memcpy(data, encoded.data(), encoded.size());
+    Bitmap result(roaring_bitmap_copy(target.get()), roaring_bitmap_free);
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(zvec_inverted_bitmap_try_andnot_bytes(result.get(), data + 1,
+                                                    encoded.size() - 2),
+              0);
+    EXPECT_TRUE(roaring_bitmap_equals(result.get(), target.get()));
+    EXPECT_EQ(zvec_inverted_bitmap_try_andnot_bytes(result.get(), data + 1,
+                                                    encoded.size() - 1),
+              1);
+    EXPECT_TRUE(roaring_bitmap_equals(result.get(), expected.get()));
+    EXPECT_TRUE(roaring_bitmap_internal_validate(result.get(), nullptr));
   }
 }
 

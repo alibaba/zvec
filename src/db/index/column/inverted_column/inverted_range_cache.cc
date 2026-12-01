@@ -314,6 +314,7 @@ std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Load(
   rocksdb::ReadOptions options = context.read_opts_;
   options.fill_cache = false;
   uint64_t previous_end = 0;
+  InvertedIndexCodec::MergeScratch decode_scratch;
   for (unsigned i = 0; i < prefix_count; ++i) {
     uint64_t end;
     uint32_t checkpoint_count;
@@ -341,12 +342,9 @@ std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Load(
     const auto status =
         context.db_->Get(options, context.db_->DefaultColumnFamily(),
                          prefix_key(field, i), &value);
-    if (!status.ok() || !value.size() ||
-        roaring_bitmap_portable_deserialize_size(value.data(), value.size()) !=
-            value.size())
-      return nullptr;
-    prefix.bitmap.reset(
-        roaring_bitmap_portable_deserialize_safe(value.data(), value.size()));
+    if (!status.ok() || !value.size()) return nullptr;
+    prefix.bitmap.reset(InvertedIndexCodec::deserialize_portable_bitmap(
+        value.data(), value.size(), decode_scratch, true));
     const char *validation_error = nullptr;
     if (!prefix.bitmap ||
         !roaring_bitmap_internal_validate(prefix.bitmap.get(),

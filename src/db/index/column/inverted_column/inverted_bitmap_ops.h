@@ -21,30 +21,22 @@
 extern "C" {
 #endif
 
-// Query-local storage for a read-only view of a portable bitmap. Initialize
-// with zeroes and release with zvec_inverted_bitmap_view_clear. The view
-// borrows the input until the merge finishes; reloading it invalidates the old
-// view.
-typedef struct ZvecInvertedBitmapView {
-  roaring_bitmap_t bitmap;
-  void *metadata;
-  size_t metadata_capacity;
-  void *payload;
-  size_t payload_capacity;
-} zvec_inverted_bitmap_view;
-
-const roaring_bitmap_t *zvec_inverted_bitmap_view_load(
-    zvec_inverted_bitmap_view *view, const char *data, size_t size);
-
-void zvec_inverted_bitmap_view_clear(zvec_inverted_bitmap_view *view);
-
 // Merge directly into matching, exclusively owned bitset containers. Source
 // keys may be a subset of the destination; untouched containers are preserved.
-// Returns zero without changing the destination when the general view is
-// needed.
+// Returns zero without changing the destination when the general posting merge
+// is needed.
 int zvec_inverted_bitmap_try_merge_dense(roaring_bitmap_t *bitmap,
                                          const char *data, size_t size,
                                          int subtract, int lazy);
+
+// Merge a bounded portable posting directly into a query-owned bitmap.
+// Return 1 on success, 0 for a layout requiring the owning decoder, or -1 on
+// allocation failure. On failure after a write the caller discards the bitmap.
+int zvec_inverted_bitmap_try_or_bytes(roaring_bitmap_t *bitmap,
+                                      const char *data, size_t length,
+                                      int promote_arrays);
+int zvec_inverted_bitmap_try_andnot_bytes(roaring_bitmap_t *bitmap,
+                                          const char *data, size_t length);
 
 typedef struct ZvecInvertedBitmapSubtract {
   uint64_t *array_words;

@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "inverted_bitmap_view.h"
+#include "inverted_bitmap_ops.h"
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -26,9 +27,9 @@
 #include <arm_neon.h>
 #endif
 
-// Read-only container ABI of the pinned CRoaring 2.0.4 C implementation.
+// Container ABI of the pinned CRoaring 2.0.4 C implementation.
 // Keep this adapter in C: these are the same tagged structure types used by
-// roaring.c, without depending on its unaligned portable frozen reader.
+// roaring.c. Portable inputs remain byte pointers until decoded.
 // 以下四个结构体保留 CRoaring 标签名，确保跨编译单元的 C 类型兼容性。
 // NOLINTNEXTLINE(readability-identifier-naming)
 struct array_container_s {
@@ -56,15 +57,15 @@ struct run_container_s {
   struct rle16_s *runs;
 };
 
-union ViewContainer {
-  struct array_container_s array;
-  struct bitset_container_s bitset;
-  struct run_container_s run;
-};
-
-enum { VIEW_BITSET = 1, VIEW_ARRAY = 2, VIEW_RUN = 3 };
+enum { CONTAINER_BITSET = 1, CONTAINER_ARRAY = 2, CONTAINER_RUN = 3 };
 
 // Container helper exported by the same pinned CRoaring C implementation.
+bool extend_array(roaring_array_t *, int32_t);
+void ra_insert_new_key_value_at(roaring_array_t *, int32_t, uint16_t, void *,
+                                uint8_t);
+void ra_remove_at_index_and_free(roaring_array_t *, int32_t);
+struct bitset_container_s *bitset_container_create(void);
+void run_container_free(struct run_container_s *);
 int bitset_container_compute_cardinality(const struct bitset_container_s *);
 void bitset_container_free(struct bitset_container_s *);
 struct array_container_s *array_container_create_given_capacity(int32_t);
@@ -82,154 +83,6 @@ static uint32_t read_u32(const char *data) {
   uint32_t value;
   memcpy(&value, data, sizeof(value));
   return value;
-}
-
-static size_t align_up(size_t value, size_t alignment) {
-  return (value + alignment - 1) / alignment * alignment;
-}
-
-static int reserve_buffer(void **buffer, size_t *capacity, size_t size) {
-  if (size <= *capacity) return 1;
-  void *replacement = roaring_realloc(*buffer, size);
-  if (!replacement) return 0;
-  *buffer = replacement;
-  *capacity = size;
-  return 1;
-}
-
-const roaring_bitmap_t *zvec_inverted_bitmap_view_load(
-    zvec_inverted_bitmap_view *view, const char *data, size_t size) {
-  if (!data || size < 4) return NULL;
-  const uint32_t cookie = read_u32(data);
-  const int has_runs = (cookie & 0xffff) == 12347;
-  uint32_t count;
-  size_t keys_offset;
-  if (has_runs) {
-    count = (cookie >> 16) + 1;
-    keys_offset = 4 + (count + 7) / 8;
-  } else {
-    if (cookie != 12346 || size < 8) return NULL;
-    count = read_u32(data + 4);
-    if (count > 65536) return NULL;
-    keys_offset = 8;
-  }
-  const size_t position_begin =
-      keys_offset + (size_t)count * (has_runs && count < 4 ? 4 : 8);
-  if (position_begin > size) return NULL;
-
-  // Pointer array and descriptors are independently naturally aligned, even
-  // for odd container counts. No per-container allocations are needed.
-  const size_t descriptor_offset = (size_t)count * sizeof(void *);
-  const size_t keys_storage_offset =
-      descriptor_offset + (size_t)count * sizeof(union ViewContainer);
-  const size_t metadata_bytes = keys_storage_offset + (size_t)count * 3;
-  if (!reserve_buffer(&view->metadata, &view->metadata_capacity,
-                      metadata_bytes)) {
-    return NULL;
-  }
-  roaring_array_t *array = &view->bitmap.high_low_container;
-  array->size = 0;
-  array->allocation_size = (int32_t)count;
-  array->flags = ROARING_FLAG_FROZEN;
-  // The empty portable bitmap needs no metadata storage.
-  if (count == 0) {
-    array->containers = NULL;
-    array->keys = NULL;
-    array->typecodes = NULL;
-    return &view->bitmap;
-  }
-  array->containers = (void **)view->metadata;
-  union ViewContainer *containers =
-      (union ViewContainer *)((char *)view->metadata + descriptor_offset);
-  array->keys = (uint16_t *)((char *)view->metadata + keys_storage_offset);
-  array->typecodes = (uint8_t *)(array->keys + count);
-
-  // A single pass validates sequential container bounds and builds aligned
-  // descriptors. The caller only sees the view after every bound has passed.
-  // Reserve payload storage lazily on the first unaligned container. Bounding
-  // it by the source payload plus padding avoids reallocating earlier copies.
-  const size_t padding = (size_t)count * (sizeof(uint64_t) - 1);
-  const size_t payload_bytes = size - position_begin;
-  const int bulk_copy =
-      (uintptr_t)(data + position_begin) % sizeof(uint16_t) != 0;
-  if (payload_bytes > (SIZE_MAX - padding - 7) / 2) return NULL;
-  const size_t payload_capacity =
-      (bulk_copy ? payload_bytes * 2 + 7 : payload_bytes) + padding;
-  size_t position = position_begin;
-  size_t copy_bytes = 0;
-  if (bulk_copy && payload_bytes) {
-    if (!reserve_buffer(&view->payload, &view->payload_capacity,
-                        payload_capacity)) {
-      return NULL;
-    }
-    // All portable payloads occupy an even number of bytes. One copy aligns
-    // every array/run payload, replacing a memcpy for each sparse container.
-    // Internally unaligned bitsets can still use the reserved tail below.
-    memcpy(view->payload, data + position_begin, payload_bytes);
-    copy_bytes = align_up(payload_bytes, sizeof(uint64_t));
-  }
-  for (uint32_t i = 0; i < count; ++i) {
-    const uint32_t cardinality = read_u16(data + keys_offset + i * 4 + 2) + 1;
-    const int is_run =
-        has_runs && ((unsigned char)data[4 + i / 8] & (1u << (i % 8)));
-    uint16_t runs = 0;
-    size_t bytes;
-    size_t alignment;
-    if (is_run) {
-      if (size - position < 2) return NULL;
-      runs = read_u16(data + position);
-      position += 2;
-      bytes = (size_t)runs * sizeof(struct rle16_s);
-      alignment = sizeof(uint16_t);
-    } else {
-      bytes = cardinality > 4096 ? 8192 : cardinality * sizeof(uint16_t);
-      alignment = cardinality > 4096 ? sizeof(uint64_t) : sizeof(uint16_t);
-    }
-    if (bytes > size - position) return NULL;
-    const char *payload =
-        bulk_copy && payload_bytes
-            ? (const char *)view->payload + position - position_begin
-            : data + position;
-    if (bytes && (uintptr_t)payload % alignment != 0) {
-      if (!reserve_buffer(&view->payload, &view->payload_capacity,
-                          payload_capacity)) {
-        return NULL;
-      }
-      copy_bytes = align_up(copy_bytes, alignment);
-      char *copy = (char *)view->payload + copy_bytes;
-      memcpy(copy, payload, bytes);
-      payload = copy;
-      copy_bytes += bytes;
-    }
-    array->keys[i] = read_u16(data + keys_offset + i * 4);
-    if (is_run) {
-      containers[i].run.n_runs = runs;
-      containers[i].run.capacity = runs;
-      containers[i].run.runs = (struct rle16_s *)payload;
-      array->containers[i] = &containers[i].run;
-      array->typecodes[i] = VIEW_RUN;
-    } else if (cardinality > 4096) {
-      containers[i].bitset.cardinality = (int32_t)cardinality;
-      containers[i].bitset.words = (uint64_t *)payload;
-      array->containers[i] = &containers[i].bitset;
-      array->typecodes[i] = VIEW_BITSET;
-    } else {
-      containers[i].array.cardinality = (int32_t)cardinality;
-      containers[i].array.capacity = (int32_t)cardinality;
-      containers[i].array.array = (uint16_t *)payload;
-      array->containers[i] = &containers[i].array;
-      array->typecodes[i] = VIEW_ARRAY;
-    }
-    position += bytes;
-  }
-  array->size = (int32_t)count;
-  return &view->bitmap;
-}
-
-void zvec_inverted_bitmap_view_clear(zvec_inverted_bitmap_view *view) {
-  roaring_free(view->metadata);
-  roaring_free(view->payload);
-  memset(view, 0, sizeof(*view));
 }
 
 #if defined(ZVEC_BITMAP_X86_TARGETS)
@@ -383,7 +236,7 @@ int zvec_inverted_bitmap_try_merge_dense(roaring_bitmap_t *bitmap,
         ++destination;
     }
     if (destination == array->size ||
-        array->typecodes[destination] != VIEW_BITSET ||
+        array->typecodes[destination] != CONTAINER_BITSET ||
         array->keys[destination] != key) {
       return 0;
     }
@@ -482,10 +335,10 @@ static int defer_merge(zvec_inverted_bitmap_subtract *scratch,
     array_count = 0;
     for (int32_t i = 0; i < array->size; ++i) {
       const uint8_t type = array->typecodes[i];
-      if (type == VIEW_ARRAY) {
+      if (type == CONTAINER_ARRAY) {
         ++array_count;
       } else {
-        if (type != VIEW_BITSET) return 0;
+        if (type != CONTAINER_BITSET) return 0;
         const struct bitset_container_s *target = array->containers[i];
         if (target->cardinality < 0) return 0;
       }
@@ -518,7 +371,7 @@ static int defer_merge(zvec_inverted_bitmap_subtract *scratch,
     memset(scratch->array_words, 0, bytes);
     uint64_t *words = scratch->array_words;
     for (int32_t i = 0; i < array->size; ++i) {
-      if (array->typecodes[i] != VIEW_ARRAY) continue;
+      if (array->typecodes[i] != CONTAINER_ARRAY) continue;
       const struct array_container_s *source = array->containers[i];
       for (int32_t j = 0; j < source->cardinality; ++j) {
         const uint16_t value = source->array[j];
@@ -536,12 +389,12 @@ static int defer_merge(zvec_inverted_bitmap_subtract *scratch,
   for (uint32_t i = 0; i < count; ++i) {
     const uint16_t key = read_u16(data + 8 + i * 4);
     while (array->keys[destination] < key) {
-      array_index += array->typecodes[destination] == VIEW_ARRAY;
+      array_index += array->typecodes[destination] == CONTAINER_ARRAY;
       ++destination;
     }
     struct bitset_container_s array_mask;
     struct bitset_container_s *target = array->containers[destination];
-    if (array->typecodes[destination] == VIEW_ARRAY) {
+    if (array->typecodes[destination] == CONTAINER_ARRAY) {
       const struct array_container_s *source = array->containers[destination];
       array_mask.cardinality = source->cardinality;
       array_mask.words = scratch->array_words + array_index * BITSET_WORDS;
@@ -619,10 +472,10 @@ int zvec_inverted_bitmap_defer_short(zvec_inverted_bitmap_subtract *scratch,
     const uint16_t value = (uint16_t)read_u32(data + 1 + i * 4);
     uint64_t *words;
     struct bitset_container_s *bits = NULL;
-    if (array->typecodes[position] == VIEW_ARRAY) {
+    if (array->typecodes[position] == CONTAINER_ARRAY) {
       size_t arrays_before = 0;
       for (int32_t j = 0; j < position; ++j)
-        arrays_before += array->typecodes[j] == VIEW_ARRAY;
+        arrays_before += array->typecodes[j] == CONTAINER_ARRAY;
       words = scratch->array_words + arrays_before * BITSET_WORDS;
     } else {
       bits = array->containers[position];
@@ -645,7 +498,7 @@ int zvec_inverted_bitmap_finish_subtract(zvec_inverted_bitmap_subtract *scratch,
   roaring_array_t *array = &bitmap->high_low_container;
   const uint64_t *words = scratch->array_words;
   for (int32_t i = 0; i < array->size; ++i) {
-    if (array->typecodes[i] == VIEW_ARRAY) {
+    if (array->typecodes[i] == CONTAINER_ARRAY) {
       struct array_container_s *target = array->containers[i];
       int32_t out = 0;
       for (int32_t j = 0; j < target->cardinality; ++j) {
@@ -666,7 +519,7 @@ int zvec_inverted_bitmap_finish_subtract(zvec_inverted_bitmap_subtract *scratch,
           bits->words, BITSET_WORDS, target->array, 0);
       bitset_container_free(bits);
       array->containers[i] = target;
-      array->typecodes[i] = VIEW_ARRAY;
+      array->typecodes[i] = CONTAINER_ARRAY;
     }
   }
 
@@ -674,7 +527,7 @@ int zvec_inverted_bitmap_finish_subtract(zvec_inverted_bitmap_subtract *scratch,
   // normalized bitmap can be freed safely on allocation failure.
   int32_t out = 0;
   for (int32_t i = 0; i < array->size; ++i) {
-    if (array->typecodes[i] == VIEW_ARRAY) {
+    if (array->typecodes[i] == CONTAINER_ARRAY) {
       struct array_container_s *target = array->containers[i];
       if (!target->cardinality) {
         array_container_free(target);
@@ -697,5 +550,379 @@ int zvec_inverted_bitmap_finish_subtract(zvec_inverted_bitmap_subtract *scratch,
   scratch->array_words = NULL;
   scratch->array_count = 0;
   scratch->active = 0;
+  return 1;
+}
+
+typedef struct PortablePosting {
+  const char *headers;
+  uint32_t count;
+  size_t payload_offset;
+} PortablePosting;
+
+// Validate bounds and destination types before changing the destination.
+// Run-encoded source postings use the general owning decoder.
+static bool prepare_portable_posting(const roaring_array_t *array,
+                                     const char *data, size_t length,
+                                     bool subtract, PortablePosting *posting,
+                                     int32_t *missing) {
+  if (length < 8 || read_u32(data) != 12346 ||
+      (array->flags & (ROARING_FLAG_COW | ROARING_FLAG_FROZEN))) {
+    return false;
+  }
+  const uint32_t count = read_u32(data + 4);
+  if (!count || count > 65536) return false;
+  const size_t begin = 8 + (size_t)count * 8;
+  if (begin > length) return false;
+
+  const char *headers = data + 8;
+  size_t offset = begin;
+  int32_t pos = 0;
+  uint16_t prior = 0;
+  *missing = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint16_t key = read_u16(headers + i * 4);
+    if (i && key <= prior) return false;
+    prior = key;
+    const uint32_t cardinality = (uint32_t)read_u16(headers + i * 4 + 2) + 1;
+    const size_t bytes =
+        cardinality > 4096 ? 8192 : cardinality * sizeof(uint16_t);
+    if (bytes > length - offset) return false;
+    offset += bytes;
+    while (pos < array->size && array->keys[pos] < key) ++pos;
+    if (pos == array->size || array->keys[pos] != key) {
+      ++*missing;
+      continue;
+    }
+    const uint8_t type = array->typecodes[pos];
+    if (type != CONTAINER_ARRAY && type != CONTAINER_BITSET &&
+        !(subtract && type == CONTAINER_RUN)) {
+      return false;
+    }
+    if (subtract && type == CONTAINER_BITSET &&
+        ((const struct bitset_container_s *)array->containers[pos])
+                ->cardinality < 0) {
+      return false;
+    }
+    ++pos;
+  }
+  posting->headers = headers;
+  posting->count = count;
+  posting->payload_offset = begin;
+  return true;
+}
+
+static void set_serialized_array(uint64_t *words, const char *values,
+                                 uint32_t count) {
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint16_t v = read_u16(values + i * sizeof(v));
+    words[v / 64] |= UINT64_C(1) << (v % 64);
+  }
+}
+
+// The first array is naturally aligned. The second is serialized bytes.
+// Keep the current heads in registers and copy the unconsumed tail.
+static size_t union_array_bytes(const uint16_t *left, size_t left_size,
+                                const char *right, size_t right_size,
+                                uint16_t *out) {
+  const uint16_t *left_end = left + left_size;
+  const char *right_end = right + right_size * sizeof(uint16_t);
+  uint16_t *write = out;
+  uint16_t a = *left, b = read_u16(right);
+  while (true) {
+    if (a < b) {
+      *write++ = a;
+      if (++left == left_end) break;
+      a = *left;
+    } else if (a > b) {
+      *write++ = b;
+      right += sizeof(uint16_t);
+      if (right == right_end) break;
+      b = read_u16(right);
+    } else {
+      *write++ = a;
+      ++left;
+      right += sizeof(uint16_t);
+      if (left == left_end || right == right_end) break;
+      a = *left;
+      b = read_u16(right);
+    }
+  }
+  if (left != left_end) {
+    const size_t remaining = (size_t)(left_end - left);
+    memmove(write, left, remaining * sizeof(uint16_t));
+    write += remaining;
+  } else if (right != right_end) {
+    const size_t bytes = (size_t)(right_end - right);
+    memcpy(write, right, bytes);
+    write += bytes / sizeof(uint16_t);
+  }
+  return (size_t)(write - out);
+}
+
+static int union_serialized_array(struct array_container_s *target,
+                                  const char *values, uint32_t count) {
+  const int32_t old_count = target->cardinality;
+  const int32_t total = old_count + (int32_t)count;
+  const bool grow = target->capacity < total;
+  uint16_t *out = target->array;
+  uint16_t *left = out;
+  if (grow) {
+    out = roaring_malloc((size_t)(2 * total) * sizeof(uint16_t));
+    if (!out) return 0;
+  } else {
+    memmove(out + count, out, (size_t)old_count * sizeof(uint16_t));
+    left = out + count;
+  }
+
+  const size_t cardinality =
+      union_array_bytes(left, (size_t)old_count, values, count, out);
+  if (grow) {
+    roaring_free(target->array);
+    target->array = out;
+    target->capacity = 2 * total;
+  }
+  target->cardinality = (int32_t)cardinality;
+  return 1;
+}
+
+// 1: success, 0: unsupported layout (unchanged), -1: allocation error.
+// The caller discards its query-local result on allocation errors.
+int zvec_inverted_bitmap_try_or_bytes(roaring_bitmap_t *bitmap,
+                                      const char *data, size_t length,
+                                      int promote_arrays) {
+  roaring_array_t *array = &bitmap->high_low_container;
+  PortablePosting posting;
+  int32_t missing;
+  if (!prepare_portable_posting(array, data, length, false, &posting, &missing))
+    return 0;
+  if (missing && !extend_array(array, missing)) return -1;
+
+  const char *headers = posting.headers;
+  const uint32_t count = posting.count;
+  size_t offset = posting.payload_offset;
+  int32_t pos = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint16_t key = read_u16(headers + i * 4);
+    const uint32_t n = (uint32_t)read_u16(headers + i * 4 + 2) + 1;
+    const int incoming_bitset = n > 4096;
+    const char *bytes = data + offset;
+    offset += incoming_bitset ? 8192 : n * sizeof(uint16_t);
+    while (pos < array->size && array->keys[pos] < key) ++pos;
+    if (pos == array->size || array->keys[pos] != key) {
+      if (incoming_bitset) {
+        struct bitset_container_s *target = bitset_container_create();
+        if (!target) return -1;
+        memcpy(target->words, bytes, 8192);
+        target->cardinality = (int32_t)n;
+        ra_insert_new_key_value_at(array, pos, key, target, CONTAINER_BITSET);
+      } else {
+        struct array_container_s *target =
+            array_container_create_given_capacity((int32_t)n);
+        if (!target) return -1;
+        memcpy(target->array, bytes, n * sizeof(uint16_t));
+        target->cardinality = (int32_t)n;
+        ra_insert_new_key_value_at(array, pos, key, target, CONTAINER_ARRAY);
+      }
+    } else if (array->typecodes[pos] == CONTAINER_BITSET) {
+      struct bitset_container_s *target = array->containers[pos];
+      if (target->cardinality != 65536) {
+        if (incoming_bitset) {
+          target->cardinality = merge_bitset_bytes(target, bytes, 0, 1);
+        } else {
+          set_serialized_array(target->words, bytes, n);
+          target->cardinality = -1;
+        }
+      }
+    } else {
+      struct array_container_s *target = array->containers[pos];
+      if (incoming_bitset || promote_arrays ||
+          target->cardinality + (int32_t)n > 1024) {
+        struct bitset_container_s *bitset = bitset_container_create();
+        if (!bitset) return -1;
+        if (incoming_bitset)
+          memcpy(bitset->words, bytes, 8192);
+        else
+          set_serialized_array(bitset->words, bytes, n);
+        for (int32_t j = 0; j < target->cardinality; ++j) {
+          const uint16_t v = target->array[j];
+          bitset->words[v / 64] |= UINT64_C(1) << (v % 64);
+        }
+        bitset->cardinality = -1;
+        array_container_free(target);
+        array->containers[pos] = bitset;
+        array->typecodes[pos] = CONTAINER_BITSET;
+      } else if (!union_serialized_array(target, bytes, n)) {
+        return -1;
+      }
+    }
+    ++pos;
+  }
+  return 1;
+}
+
+static int32_t andnot_sparse_bitset(struct bitset_container_s *target,
+                                    const char *values, uint32_t count) {
+#if defined(ZVEC_BITMAP_X86_TARGETS)
+  if (__builtin_cpu_supports("bmi2"))
+    return clear_array_x86(target->words, values, count, target->cardinality);
+#endif
+  int32_t remaining = target->cardinality;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint16_t value = read_u16(values + i * sizeof(value));
+    const uint64_t mask = UINT64_C(1) << (value % 64);
+    uint64_t *word = target->words + value / 64;
+    remaining -= (*word & mask) != 0;
+    *word &= ~mask;
+  }
+  return remaining;
+}
+
+static void andnot_sparse_array(struct array_container_s *target,
+                                const char *values, uint32_t count) {
+  uint16_t *array = target->array;
+  int32_t read = 0, write = 0;
+  uint32_t pos = 0;
+  uint16_t source = read_u16(values);
+  while (read < target->cardinality) {
+    const uint16_t value = array[read];
+    if (value < source) {
+      array[write++] = value;
+      ++read;
+    } else if (value == source) {
+      ++read;
+      if (++pos == count) break;
+      source = read_u16(values + pos * sizeof(source));
+    } else {
+      if (++pos == count) break;
+      source = read_u16(values + pos * sizeof(source));
+    }
+  }
+  const int32_t left = target->cardinality - read;
+  if (left && write != read) {
+    memmove(array + write, array + read, (size_t)left * sizeof(uint16_t));
+  }
+  target->cardinality = write + left;
+}
+
+static void andnot_dense_array(struct array_container_s *target,
+                               const char *source) {
+  int32_t write = 0;
+  for (int32_t i = 0; i < target->cardinality; ++i) {
+    const uint16_t value = target->array[i];
+    uint64_t word;
+    memcpy(&word, source + (value / 64) * sizeof(word), sizeof(word));
+    target->array[write] = value;
+    write += 1 - ((word >> (value % 64)) & 1);
+  }
+  target->cardinality = write;
+}
+
+static struct bitset_container_s *subtract_from_run(
+    const struct run_container_s *run, const char *source, uint32_t count) {
+  if (count > 4096 && run->n_runs == 1) {
+    const uint32_t begin = run->runs[0].value;
+    const uint32_t end = begin + run->runs[0].length + 1;
+    const uint32_t first = begin / 64, last = (end - 1) / 64;
+    struct bitset_container_s *result = bitset_container_create();
+    if (!result) return NULL;
+    for (uint32_t i = first; i <= last; ++i) {
+      uint64_t next;
+      memcpy(&next, source + i * sizeof(next), sizeof(next));
+      result->words[i] = ~next;
+    }
+    result->words[first] &= UINT64_MAX << (begin % 64);
+    result->words[last] &= UINT64_MAX >> ((64 - end % 64) % 64);
+    result->cardinality = bitset_container_compute_cardinality(result);
+    return result;
+  }
+  struct bitset_container_s *result = bitset_container_create();
+  if (!result) return NULL;
+  for (int32_t i = 0; i < run->n_runs; ++i) {
+    const uint32_t begin = run->runs[i].value;
+    const uint32_t end = begin + run->runs[i].length + 1;
+    const uint32_t first = begin / 64, last = (end - 1) / 64;
+    const uint64_t low = UINT64_MAX << (begin % 64);
+    const uint64_t high = UINT64_MAX >> ((64 - end % 64) % 64);
+    if (first == last) {
+      result->words[first] |= low & high;
+    } else {
+      result->words[first] |= low;
+      for (uint32_t j = first + 1; j < last; ++j) result->words[j] = UINT64_MAX;
+      result->words[last] |= high;
+    }
+    result->cardinality += end - begin;
+  }
+  result->cardinality = count > 4096
+                            ? merge_bitset_bytes(result, source, 1, 0)
+                            : andnot_sparse_bitset(result, source, count);
+  return result;
+}
+
+// 1 succeeds, 0 leaves the destination untouched, -1 reports allocation
+// failure. All pointers derived from the portable source are byte pointers.
+int zvec_inverted_bitmap_try_andnot_bytes(roaring_bitmap_t *bitmap,
+                                          const char *data, size_t length) {
+  roaring_array_t *array = &bitmap->high_low_container;
+  PortablePosting posting;
+  int32_t missing;
+  if (!prepare_portable_posting(array, data, length, true, &posting, &missing))
+    return 0;
+
+  const char *headers = posting.headers;
+  const uint32_t count = posting.count;
+  size_t offset = posting.payload_offset;
+  int32_t pos = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint16_t key = read_u16(headers + i * 4);
+    const uint32_t n = (uint32_t)read_u16(headers + i * 4 + 2) + 1;
+    const int dense = n > 4096;
+    const char *source = data + offset;
+    offset += dense ? 8192 : n * sizeof(uint16_t);
+    while (pos < array->size && array->keys[pos] < key) ++pos;
+    if (pos == array->size) break;
+    if (array->keys[pos] != key) continue;
+
+    int32_t remaining;
+    const uint8_t type = array->typecodes[pos];
+    if (type == CONTAINER_ARRAY) {
+      struct array_container_s *target = array->containers[pos];
+      if (dense)
+        andnot_dense_array(target, source);
+      else
+        andnot_sparse_array(target, source, n);
+      remaining = target->cardinality;
+    } else {
+      struct bitset_container_s *target;
+      if (type == CONTAINER_RUN) {
+        struct run_container_s *run = array->containers[pos];
+        target = subtract_from_run(run, source, n);
+        if (!target) return -1;
+        run_container_free(run);
+        array->containers[pos] = target;
+        array->typecodes[pos] = CONTAINER_BITSET;
+        remaining = target->cardinality;
+      } else {
+        target = array->containers[pos];
+        remaining = dense ? merge_bitset_bytes(target, source, 1, 0)
+                          : andnot_sparse_bitset(target, source, n);
+        target->cardinality = remaining;
+      }
+      if (remaining > 0 && remaining <= 4096) {
+        struct array_container_s *sparse =
+            array_container_create_given_capacity(remaining);
+        if (!sparse) return -1;
+        sparse->cardinality = (int32_t)bitset_extract_setbits_uint16(
+            target->words, 1024, sparse->array, 0);
+        bitset_container_free(target);
+        array->containers[pos] = sparse;
+        array->typecodes[pos] = CONTAINER_ARRAY;
+      }
+    }
+    if (!remaining) {
+      ra_remove_at_index_and_free(array, pos);
+    } else {
+      ++pos;
+    }
+  }
   return 1;
 }
