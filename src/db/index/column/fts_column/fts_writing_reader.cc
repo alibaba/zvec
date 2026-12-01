@@ -156,6 +156,14 @@ class JoinedPosting final : public FtsReadPosting {
 
   Result<uint32_t> seek(uint32_t target, bool sequential) {
     started_ = true;
+    if (!sequential && part_ < parts_->size() &&
+        target >= (*parts_)[part_].end) {
+      const auto part = std::lower_bound(
+          parts_->begin() + part_ + 1, parts_->end(), target,
+          [](const TermPart &entry, uint32_t row) { return entry.end <= row; });
+      part_ = static_cast<size_t>(part - parts_->begin());
+      cursor_.reset();
+    }
     for (; part_ < parts_->size(); ++part_) {
       const auto &part = (*parts_)[part_];
       if (target < part.end) {

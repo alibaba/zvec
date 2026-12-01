@@ -17,6 +17,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include "fts_score_bound.h"
 
 namespace zvec::fts {
 namespace {
@@ -28,6 +29,7 @@ class BatchDisjunction final : public DocIterator {
 
   Status open(const std::vector<std::pair<FtsReadTerm::Ptr, float>> &terms) {
     clauses_.reserve(terms.size());
+    ScoreUpperBound total;
     for (const auto &[term, boost] : terms) {
       if (!term || !std::isfinite(boost) || boost < 0) {
         return Status::InvalidArgument("Invalid batched FTS term");
@@ -44,10 +46,12 @@ class BatchDisjunction final : public DocIterator {
       if (!status.ok()) {
         return status;
       }
-      cached_max_score_ += term->max_score(boost);
+      clause.max_score = term->max_score(boost);
+      total.add(clause.max_score);
       cost_ += std::min(term->df(), UINT64_MAX - cost_);
       clauses_.push_back(std::move(clause));
     }
+    cached_max_score_ = total.value();
     return Status::OK();
   }
 
@@ -64,38 +68,7 @@ class BatchDisjunction final : public DocIterator {
       position_ = std::max(position_, target - base_);
     } else if (!eof_ && status_.ok()) {
       position_ = kWindowSize;
-      for (auto &clause : clauses_) {
-        if (clause.eof || clause.batch.docs[clause.offset] >= target) {
-          continue;
-        }
-        const auto end = clause.batch.docs + clause.batch.count;
-        const auto found =
-            std::lower_bound(clause.batch.docs + clause.offset, end, target);
-        if (found != end) {
-          clause.offset = static_cast<uint32_t>(found - clause.batch.docs);
-          continue;
-        }
-        auto doc = clause.posting->advance(target);
-        if (!doc) {
-          status_ = doc.error();
-          break;
-        }
-        if (*doc == NO_MORE_DOCS) {
-          clause.eof = true;
-          continue;
-        }
-        auto payload = clause.posting->payload();
-        if (!payload) {
-          status_ = payload.error();
-          break;
-        }
-        // next_batch starts strictly after the posting returned by advance.
-        clause.seek_doc = *doc;
-        clause.batch = {1, &clause.seek_doc, nullptr, nullptr};
-        clause.offset = 0;
-        clause.scores[0] = scorer_->score_with_idf(
-            clause.idf, payload->tf, payload->length, clause.boost);
-      }
+      seek_clauses(target);
     }
     return next(false);
   }
@@ -128,10 +101,45 @@ class BatchDisjunction final : public DocIterator {
     FtsReadPosting::Ptr posting;
     FtsPostingBatch batch;
     std::array<float, FtsPostingBatch::kCapacity> scores{};
-    float idf{0}, boost{1};
+    float idf{0}, boost{1}, max_score{0};
     uint32_t offset{0}, seek_doc{0};
     bool eof{false};
   };
+
+  void seek_clauses(uint32_t target) {
+    for (auto &clause : clauses_) {
+      if (clause.eof || clause.batch.docs[clause.offset] >= target) {
+        continue;
+      }
+      const auto end = clause.batch.docs + clause.batch.count;
+      const auto found =
+          std::lower_bound(clause.batch.docs + clause.offset, end, target);
+      if (found != end) {
+        clause.offset = static_cast<uint32_t>(found - clause.batch.docs);
+        continue;
+      }
+      auto doc = clause.posting->advance(target);
+      if (!doc) {
+        status_ = doc.error();
+        break;
+      }
+      if (*doc == NO_MORE_DOCS) {
+        clause.eof = true;
+        continue;
+      }
+      auto payload = clause.posting->payload();
+      if (!payload) {
+        status_ = payload.error();
+        break;
+      }
+      // next_batch starts strictly after the posting returned by advance.
+      clause.seek_doc = *doc;
+      clause.batch = {1, &clause.seek_doc, nullptr, nullptr};
+      clause.offset = 0;
+      clause.scores[0] = scorer_->score_with_idf(clause.idf, payload->tf,
+                                                 payload->length, clause.boost);
+    }
+  }
 
   Status refill(Clause &clause) {
     auto batch = clause.posting->next_batch();
@@ -153,18 +161,52 @@ class BatchDisjunction final : public DocIterator {
     return Status::OK();
   }
 
-  bool load_window() {
-    uint32_t first = NO_MORE_DOCS;
-    for (const auto &clause : clauses_) {
-      if (!clause.eof) {
-        first = std::min(first, clause.batch.docs[clause.offset]);
+  bool load_window(bool prune) {
+    uint64_t end;
+    while (true) {
+      uint32_t first = NO_MORE_DOCS;
+      for (const auto &clause : clauses_) {
+        if (!clause.eof) {
+          first = std::min(first, clause.batch.docs[clause.offset]);
+        }
+      }
+      if (first == NO_MORE_DOCS) {
+        return false;
+      }
+      base_ = first & ~(kWindowSize - 1);
+      end = uint64_t{base_} + kWindowSize;
+      if (!prune || !competitive_) {
+        break;
+      }
+      // Until another clause starts, only terms already in this window can
+      // score. Add their parent-segment bounds in the same FP32 order as the
+      // actual scores. A competitive tie cannot displace an earlier DocID.
+      float upper = 0;
+      uint32_t next_clause = NO_MORE_DOCS;
+      for (const auto &clause : clauses_) {
+        if (clause.eof) {
+          continue;
+        }
+        const auto doc = clause.batch.docs[clause.offset];
+        if (doc >= end) {
+          next_clause = std::min(next_clause, doc);
+        } else {
+          upper += clause.max_score;
+          if (upper > threshold_) {
+            break;
+          }
+        }
+      }
+      // Only seek to an actual posting. Let the regular iterator exhaust the
+      // tail so errors from its final batches still propagate to the caller.
+      if (next_clause == NO_MORE_DOCS || !(upper <= threshold_)) {
+        break;
+      }
+      seek_clauses(next_clause);
+      if (!status_.ok()) {
+        return false;
       }
     }
-    if (first == NO_MORE_DOCS) {
-      return false;
-    }
-    base_ = first & ~(kWindowSize - 1);
-    const uint64_t end = uint64_t{base_} + kWindowSize;
     scores_.fill(0);
     present_.fill(0);
     // Always add clauses in their original order. Sorting clauses by cost,
@@ -210,7 +252,7 @@ class BatchDisjunction final : public DocIterator {
           return cached_doc_id_ = base_ + index;
         }
       }
-      if (!load_window()) {
+      if (!load_window(prune)) {
         eof_ = true;
         score_ = 0;
         return cached_doc_id_ = NO_MORE_DOCS;

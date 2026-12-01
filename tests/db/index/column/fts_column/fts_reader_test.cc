@@ -406,6 +406,55 @@ TEST_F(FtsReaderTest,
   }
 }
 
+TEST_F(FtsReaderTest, CompetitiveBatchSkipsRangesBeforeTheRarePosting) {
+  constexpr uint32_t rows = 16000;
+  build(rows);
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(custom_path_, mmap);
+    ASSERT_TRUE(file);
+    auto field = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(field);
+    auto sealed = OpenCustomFtsReader(*field);
+    ASSERT_TRUE(sealed);
+    auto writing = OpenWritingFtsReader({*sealed, *sealed}, {rows, rows});
+    ASSERT_TRUE(writing);
+    for (const auto &reader : {*sealed, *writing}) {
+      auto common = reader->lookup("alpha");
+      auto rare = reader->lookup("unique");
+      ASSERT_TRUE(common && *common && rare && *rare);
+      const auto threshold = (*common)->max_score(1);
+      auto make = [&] {
+        return CreateBatchDisjunction({{*common, 1}, {*rare, 1}},
+                                      reader->scorer());
+      };
+      auto full = make();
+      ASSERT_TRUE(full);
+      std::vector<std::pair<uint32_t, float>> expected, actual;
+      auto before = (*file)->read_stats().range_reads;
+      for (auto doc = (*full)->next_doc(); doc != UINT32_MAX;
+           doc = (*full)->next_doc()) {
+        if ((*full)->score() > threshold) {
+          expected.emplace_back(doc, (*full)->score());
+        }
+      }
+      ASSERT_TRUE((*full)->status().ok());
+      const auto full_reads = (*file)->read_stats().range_reads - before;
+      ASSERT_EQ(reader == *sealed ? 1u : 2u, expected.size());
+      auto pruned = make();
+      ASSERT_TRUE(pruned);
+      (*pruned)->set_min_competitive_score(threshold);
+      before = (*file)->read_stats().range_reads;
+      for (auto doc = (*pruned)->next_doc(); doc != UINT32_MAX;
+           doc = (*pruned)->next_doc()) {
+        actual.emplace_back(doc, (*pruned)->score());
+      }
+      ASSERT_TRUE((*pruned)->status().ok());
+      EXPECT_EQ(expected, actual);
+      EXPECT_LT((*file)->read_stats().range_reads - before, full_reads);
+    }
+  }
+}
+
 TEST_F(FtsReaderTest, BatchAdvancePreservesTheLandingPostingAndItsScore) {
   build(10000);
   for (bool mmap : {true, false}) {
