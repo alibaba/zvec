@@ -93,7 +93,7 @@ inline int64_t quantized_graph_search_center_dot(const uint8_t *center,
 #if ZVEC_QUANTIZED_GRAPH_SUPPORTED
   return quantized_graph_center_dot_vnni(center, query, n);
 #else
-  return quantized_graph_center_dot(center, query, n);
+  return QuantizedGraphKernels::center_dot(center, query, n);
 #endif
 }
 

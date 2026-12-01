@@ -21,7 +21,6 @@
 #include <gtest/gtest.h>
 #include <turbo/distance/common/quantized_graph_distance.h>
 #include <turbo/distance/common/quantized_graph_kernels.h>
-#include <turbo/distance/common/quantized_graph_router.h>
 #if RABITQ_SUPPORTED
 #include <rabitqlib/fastscan/fastscan.hpp>
 #endif
@@ -29,18 +28,18 @@
 namespace zvec::turbo {
 
 TEST(QuantizedGraphKernels, RouterDispatchMatchesScalar) {
-  EXPECT_EQ(nullptr, quantized_graph_router_kernels(0));
-  EXPECT_EQ(nullptr, quantized_graph_router_kernels(63));
-  EXPECT_EQ(nullptr, quantized_graph_router_kernels(16448));
+  EXPECT_EQ(nullptr, QuantizedGraphKernels::select(0));
+  EXPECT_EQ(nullptr, QuantizedGraphKernels::select(63));
+  EXPECT_EQ(nullptr, QuantizedGraphKernels::select(16448));
   if (!quantized_graph_search_supported()) {
-    EXPECT_EQ(nullptr, quantized_graph_router_kernels(64));
+    EXPECT_EQ(nullptr, QuantizedGraphKernels::select(64));
     return;
   }
 
   std::mt19937 random(80);
   for (size_t stride : {64, 128, 384, 512, 768, 1024, 1088, 16384}) {
     SCOPED_TRACE(stride);
-    const auto *kernels = quantized_graph_router_kernels(stride);
+    const auto *kernels = QuantizedGraphKernels::select(stride);
     ASSERT_NE(nullptr, kernels);
     QuantizedGraphRouterCenters centers;
     centers.codes.resize(16 * stride);
@@ -53,8 +52,8 @@ TEST(QuantizedGraphKernels, RouterDispatchMatchesScalar) {
     input[0] = mean[0] + 63.5f;
     QuantizedGraphRouterQuery q;
     for (size_t projected : {stride, stride - 1, stride - 15}) {
-      ASSERT_TRUE(
-          kernels->prepare(input.data(), mean.data(), projected, stride, q));
+      ASSERT_TRUE(kernels->prepare_router_query(input.data(), mean.data(),
+                                                projected, stride, q));
       ASSERT_EQ(.5f, q.scale);
       ASSERT_EQ(stride, q.codes.size());
       int32_t sum = 0;
@@ -72,8 +71,8 @@ TEST(QuantizedGraphKernels, RouterDispatchMatchesScalar) {
       for (const bool cosine : {false, true}) {
         for (size_t count : {1, 15, 16}) {
           std::array<float, 16> scores;
-          kernels->score(centers, q, stride, count, 1.25f, cosine,
-                         scores.data());
+          kernels->score_router(centers, q, stride, count, 1.25f, cosine,
+                                scores.data());
           for (size_t row = 0; row < 16; ++row) {
             if (row >= count) {
               ASSERT_EQ(std::numeric_limits<float>::infinity(), scores[row]);
@@ -92,13 +91,14 @@ TEST(QuantizedGraphKernels, RouterDispatchMatchesScalar) {
         }
       }
     }
-    ASSERT_TRUE(kernels->prepare(mean.data(), mean.data(), stride, stride, q));
+    ASSERT_TRUE(kernels->prepare_router_query(mean.data(), mean.data(), stride,
+                                              stride, q));
     EXPECT_EQ(0.f, q.scale);
     EXPECT_EQ(0, q.code_sum);
     for (size_t bad : {size_t{0}, stride - 2}) {
       input[bad] = std::numeric_limits<float>::quiet_NaN();
-      EXPECT_FALSE(
-          kernels->prepare(input.data(), mean.data(), stride - 1, stride, q));
+      EXPECT_FALSE(kernels->prepare_router_query(input.data(), mean.data(),
+                                                 stride - 1, stride, q));
       input[bad] = mean[bad];
     }
   }
@@ -117,7 +117,8 @@ TEST(QuantizedGraphKernels, WideDotMatchesReferenceIncludingTails) {
     }
     int64_t reference = 0;
     for (size_t n = 0; n <= center.size(); ++n) {
-      EXPECT_EQ(reference, quantized_graph_center_dot(center.data(), query.data(), n))
+      EXPECT_EQ(reference, QuantizedGraphKernels::center_dot(center.data(),
+                                                             query.data(), n))
           << n;
       if (n < center.size()) reference += int64_t(center[n]) * query[n];
     }

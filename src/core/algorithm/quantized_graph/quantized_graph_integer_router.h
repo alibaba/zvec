@@ -22,7 +22,7 @@
 #include <string_view>
 #include <utility>
 #include <vector>
-#include <turbo/distance/common/quantized_graph_router.h>
+#include <turbo/distance/common/quantized_graph_kernels.h>
 #include "quantized_graph_router_format.h"
 
 namespace zvec::core {
@@ -72,7 +72,7 @@ class QuantizedGraphIntegerRouter {
     ok = ok && data.size() == expected;
 
     const auto *kernels =
-        ok ? turbo::quantized_graph_router_kernels(header.stride) : nullptr;
+        ok ? turbo::QuantizedGraphKernels::select(header.stride) : nullptr;
     if (!kernels) return false;
 
     std::vector<float> stored_mean(ok ? header.dimension : 0);
@@ -137,8 +137,8 @@ class QuantizedGraphIntegerRouter {
 
   bool prepare_projected(const float *rotated_query, Query &q) const {
     return rotated_query && !empty() &&
-           kernels_->prepare(rotated_query, projected_mean_.data(),
-                             format_.projected, format_.stride, q);
+           kernels_->prepare_router_query(rotated_query, projected_mean_.data(),
+                                          format_.projected, format_.stride, q);
   }
 
   uint32_t choose(const Query &q, size_t beam) const {
@@ -157,8 +157,8 @@ class QuantizedGraphIntegerRouter {
       for (size_t i = 0; i < count; ++i) {
         const Group &g = groups_[current[i]];
         alignas(64) float values[16];
-        kernels_->score(g.centers, q, format_.stride, g.count, factor, cosine(),
-                        values);
+        kernels_->score_router(g.centers, q, format_.stride, g.count, factor,
+                               cosine(), values);
         for (size_t j = 0; j < g.count; ++j) {
           if (g.target[j] < 0) {
             best = std::min(
@@ -192,7 +192,7 @@ class QuantizedGraphIntegerRouter {
   std::vector<Group> groups_;
   std::vector<float> projected_mean_;
   QuantizedGraphRouterFormat format_;
-  const turbo::QuantizedGraphRouterKernels *kernels_{nullptr};
+  const turbo::QuantizedGraphKernels *kernels_{nullptr};
 };
 
 }  // namespace zvec::core

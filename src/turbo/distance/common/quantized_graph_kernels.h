@@ -13,16 +13,57 @@
 // limitations under the License.
 #pragma once
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <vector>
 
 namespace zvec::turbo {
 
-bool quantized_graph_search_supported();
-bool quantized_graph_center_dot_vnni_available();
-int64_t quantized_graph_center_dot(const uint8_t *center, const int16_t *query,
-                                   size_t n);
+struct QuantizedGraphCenterQuery {
+  std::vector<int16_t> codes;
+  float scale = 0, error = 0, residual_norm = 0, coded_norm = 0;
+  int32_t code_sum = 0;
+  double mean_dot = 0, norm = 0;
+};
 
+inline float quantized_graph_upper_norm(double squared) {
+  return std::nextafter(float(std::sqrt(squared) + 1e-12),
+                        std::numeric_limits<float>::infinity());
+}
+
+struct QuantizedGraphRouterQuery {
+  std::vector<int8_t> codes;
+  float scale = 0;
+  int32_t code_sum = 0;
+};
+
+struct QuantizedGraphRouterCenters {
+  static constexpr size_t kWidth = 16;
+  std::vector<uint8_t> codes;
+  float scale[kWidth]{}, offset[kWidth]{}, mean_dot[kWidth]{};
+};
+
+struct QuantizedGraphKernels {
+  using RouterScore = void (*)(const QuantizedGraphRouterCenters &,
+                               const QuantizedGraphRouterQuery &, size_t stride,
+                               size_t count, float factor, bool cosine,
+                               float *scores);
+
+  RouterScore score_router;
+
+  static const QuantizedGraphKernels *select(size_t router_stride);
+  bool prepare_router_query(const float *query, const float *mean,
+                            size_t projected, size_t stride,
+                            QuantizedGraphRouterQuery &out) const;
+  static bool prepare_center_query(const float *query, const float *mean,
+                                   size_t n, QuantizedGraphCenterQuery &out);
+  static int64_t center_dot(const uint8_t *center, const int16_t *query,
+                            size_t n);
+};
+
+bool quantized_graph_search_supported();
 bool quantized_graph_rank_dot(const float *, const char *, size_t, float *);
 bool quantized_graph_rank_project(const float *, const float *, size_t, size_t,
                                   float *);

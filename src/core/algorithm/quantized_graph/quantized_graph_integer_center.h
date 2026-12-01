@@ -19,7 +19,7 @@
 #include <cstring>
 #include <limits>
 #include <vector>
-#include <turbo/distance/common/quantized_graph_center_query.h>
+#include <turbo/distance/common/quantized_graph_kernels.h>
 #include <turbo/distance/common/quantized_graph_search.h>
 
 namespace zvec::core {
@@ -44,7 +44,7 @@ struct IntegerCenter {
 
   static bool quantize_query(const float *q, const float *mean, size_t n,
                              Query &out) {
-    return turbo::quantized_graph_quantize_center_query(q, mean, n, out);
+    return turbo::QuantizedGraphKernels::prepare_center_query(q, mean, n, out);
   }
 
   static void compute_norms_and_mean_dot(const float *c, const float *mean,
