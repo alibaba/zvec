@@ -41,6 +41,7 @@ thread_local off_t observe_truncate_to = 0;
 thread_local std::function<void()> after_truncate;
 thread_local size_t short_directory_write = 0;
 thread_local off_t fail_write_at = 0;
+thread_local bool fail_directory_restore = false;
 }  // namespace
 
 // The File implementation is linked into this test. Fail one native file
@@ -76,6 +77,11 @@ extern "C" int ftruncate(int fd, off_t len) {
 extern "C" ssize_t pwrite(int fd, const void *data, size_t size, off_t offset) {
   static const auto write =
       reinterpret_cast<decltype(&pwrite)>(dlsym(RTLD_NEXT, "pwrite"));
+  if (fail_directory_restore && offset == 0 && !short_directory_write) {
+    fail_directory_restore = false;
+    errno = EIO;
+    return -1;
+  }
   if (short_directory_write && offset == 0 && size > short_directory_write) {
     const size_t prefix = short_directory_write;
     short_directory_write = 0;
@@ -390,6 +396,87 @@ TEST(IndexMappingPortability, CowDirectoryShortWriteKeepsPendingDataForRetry) {
   ASSERT_NE(nullptr, pending);
   EXPECT_EQ(kValue, *static_cast<const uint64_t *>(pending->data()));
   EXPECT_TRUE(reader.has("split"));
+}
+
+TEST(IndexMappingPortability, PublishedTailFailureLogsReopenGuidance) {
+  constexpr size_t kWriterPage = 4096;
+  const std::string path = "index_mapping_published_tail_failure.tmp";
+  ASSERT_NO_FATAL_FAILURE(WriteForeignIndex(path, kWriterPage));
+  const auto cleanup = ailego::ScopeGuard::Make([&] {
+    short_directory_write = 0;
+    fail_write_at = 0;
+    fail_directory_restore = false;
+    EXPECT_TRUE(ailego::File::Delete(path));
+  });
+  IndexMapping writer;
+  ASSERT_EQ(0, writer.open(path, true, true));
+
+  // The last byte of total_size is already zero. A short write stopping there
+  // still publishes a complete, valid footer, including the new directory link.
+  short_directory_write = kWriterPage - 1;
+  fail_directory_restore = true;
+  testing::internal::CaptureStderr();
+  const int status = writer.append("second", kWriterPage);
+  const std::string diagnostic = testing::internal::GetCapturedStderr();
+  EXPECT_EQ(0, short_directory_write);
+  EXPECT_EQ(0, fail_write_at);
+  EXPECT_FALSE(fail_directory_restore);
+  ASSERT_EQ(IndexError_Busy, status);
+  const std::string guidance = "reopen " + path + " before writing";
+  EXPECT_NE(std::string::npos, diagnostic.find(guidance));
+  EXPECT_EQ(2 * kWriterPage, writer.index_size());
+  EXPECT_EQ(0u, writer.footer().next_meta_header_offset);
+  EXPECT_FALSE(writer.has("second"));
+
+  ailego::File file;
+  ASSERT_TRUE(file.open(path, true));
+  const size_t published_size = file.size();
+  IndexFormat::MetaFooter committed;
+  ASSERT_EQ(sizeof(committed), file.read(kWriterPage - sizeof(committed),
+                                         &committed, sizeof(committed)));
+  ASSERT_EQ(2 * kWriterPage, committed.next_meta_header_offset);
+  ASSERT_EQ(committed.footer_crc,
+            ailego::Crc32c::Hash(&committed, sizeof(committed),
+                                 committed.footer_crc));
+
+  // Retrying must preserve the published tail and explain how to recover.
+  for (int retry = 0; retry < 2; ++retry) {
+    testing::internal::CaptureStderr();
+    const int flush_status = writer.flush();
+    const std::string flush_diagnostic = testing::internal::GetCapturedStderr();
+    EXPECT_EQ(IndexError_Busy, flush_status);
+    EXPECT_NE(std::string::npos, flush_diagnostic.find(guidance));
+    testing::internal::CaptureStderr();
+    const int append_status = writer.append("second", kWriterPage);
+    const std::string append_diagnostic =
+        testing::internal::GetCapturedStderr();
+    EXPECT_EQ(IndexError_Busy, append_status);
+    EXPECT_NE(std::string::npos, append_diagnostic.find(guidance));
+    EXPECT_EQ(published_size, file.size());
+  }
+  file.close();
+
+  ASSERT_EQ(0, writer.open(path, true, true));
+  EXPECT_EQ(published_size, writer.index_size());
+  auto *first = writer.map("first", false, false);
+  ASSERT_NE(nullptr, first);
+  EXPECT_EQ(kOriginal, *static_cast<const uint64_t *>(first->data()));
+  ASSERT_EQ(0, writer.append("second", kWriterPage));
+  auto *second = writer.map("second", false, false);
+  ASSERT_NE(nullptr, second);
+  constexpr uint64_t kValue = 42;
+  std::memcpy(second->data(), &kValue, sizeof(kValue));
+  second->set_dirty();
+  ASSERT_EQ(0, writer.flush());
+  writer.close();
+
+  ASSERT_EQ(0, writer.open(path, true, false));
+  first = writer.map("first", false, false);
+  second = writer.map("second", false, false);
+  ASSERT_NE(nullptr, first);
+  ASSERT_NE(nullptr, second);
+  EXPECT_EQ(kOriginal, *static_cast<const uint64_t *>(first->data()));
+  EXPECT_EQ(kValue, *static_cast<const uint64_t *>(second->data()));
 }
 
 TEST(IndexMappingPortability, TailRecoveryCannotTruncateReusedSpace) {
