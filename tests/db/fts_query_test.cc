@@ -130,9 +130,10 @@ TEST_F(FtsQueryTest, FirstIndexAfterCreationSelectsRunWriter) {
   ASSERT_TRUE(collection);
   std::vector<Doc> batch{MakeDoc(0, "one", "before")};
   ASSERT_TRUE((*collection)->insert(batch)->front().ok());
-  ASSERT_TRUE((*collection)
-                  ->create_index("content", std::make_shared<FtsIndexParams>())
-                  .ok());
+  auto status =
+      (*collection)
+          ->create_index("content", std::make_shared<FtsIndexParams>());
+  ASSERT_TRUE(status.ok()) << status.message();
   batch = {MakeDoc(1, "two", "after")};
   ASSERT_TRUE((*collection)->insert(batch)->front().ok());
   ASSERT_TRUE((*collection)->close().ok());
@@ -150,6 +151,11 @@ TEST_F(FtsQueryTest, FirstIndexAfterCreationSelectsRunWriter) {
   auto results = (*collection)->query(request);
   ASSERT_TRUE(results && results->size() == 1);
   EXPECT_EQ(results->front()->pk_ref(), "pk_1");
+  clause.query_string_ = "before";
+  request.target_.clause_ = clause;
+  results = (*collection)->query(request);
+  ASSERT_TRUE(results && results->size() == 1);
+  EXPECT_EQ(results->front()->pk_ref(), "pk_0");
 }
 
 TEST_F(FtsQueryTest, BasicFtsQuery) {

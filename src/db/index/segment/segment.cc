@@ -6670,6 +6670,12 @@ Result<fts::format::FieldMetadata> SegmentImpl::build_fts_field(
                   {field->name()}};
   FtsIndexer::CustomTarget target{seg_path_, id(), block,
                                   options_.enable_mmap_};
+  // The mutable builder keeps BM25 totals in memory between checkpoints.
+  // Publish them to the same keyspace before capturing the read snapshot.
+  auto statistics = indexer->get(field->name())->flush();
+  if (!statistics) {
+    return tl::make_unexpected(statistics.error());
+  }
   auto snapshot = indexer->capture_mutable(target, fields);
   if (!snapshot) {
     return tl::make_unexpected(snapshot.error());
