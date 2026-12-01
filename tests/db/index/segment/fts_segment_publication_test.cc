@@ -183,6 +183,23 @@ TEST_P(FtsSegmentPublicationTest,
   EXPECT_EQ(3, retry->indexer->get("text")->total_docs());
 }
 
+TEST_P(FtsSegmentPublicationTest, ColumnChangeCopiesLegacyFtsFieldNames) {
+  ASSERT_TRUE(segment_->dump().ok());
+  segment_->remove_writing_forward_block();
+  auto version = versions_->get_current_version();
+  ASSERT_TRUE(version.add_persisted_segment_meta(segment_->meta()).ok());
+  version.reset_writing_segment_meta(nullptr);
+  ASSERT_TRUE(versions_->commit(version).ok());
+  auto copy = segment_->prepare_column_change(71, [](Segment *candidate) {
+    auto field = std::make_shared<FieldSchema>("count", DataType::INT32, true);
+    return candidate->add_column(field, "7", {});
+  });
+  ASSERT_TRUE(copy) << copy.error().message();
+  auto hits = copy->segment->fts_search("text", fts::TermNode("beta"), {});
+  ASSERT_TRUE(hits) << hits.error().message();
+  EXPECT_EQ(hits->size(), 2u);
+}
+
 TEST_P(FtsSegmentPublicationTest,
        SingleLegacyRewriteKeepsRowsAndDeletionState) {
   ASSERT_TRUE(segment_->Delete("a").ok());

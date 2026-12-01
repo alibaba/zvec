@@ -3842,6 +3842,13 @@ Result<Segment::PreparedColumnChange> SegmentImpl::prepare_column_change(
     }
     const auto fields = collection_schema_->fts_fields();
     auto copied_block = block;
+    if (!block.fts_base_ && block.columns().empty()) {
+      std::vector<std::string> columns;
+      for (const auto &field : fields) {
+        columns.push_back(field->name());
+      }
+      copied_block.set_columns(columns);
+    }
     copied_block.fts_base_.reset();
     copied_block.set_doc_count(doc_ids_.size());
     auto prepared = FtsIndexer::PrepareMerged(
