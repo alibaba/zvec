@@ -55,14 +55,11 @@ Result<uint64_t> RewriteDiskBudget(const std::string &directory,
   if (runs.empty()) {
     return job_bytes;
   }
-  std::error_code error;
-  auto available =
-      std::filesystem::space(ailego::FileHelper::PathFromUtf8(directory), error)
-          .available;
-  if (error) {
-    return tl::make_unexpected(Status::InternalError(
-        "Cannot measure FTS rewrite space: ", error.message()));
+  auto space = FtsSpoolWorkspace::AvailableBytes(directory);
+  if (!space) {
+    return tl::make_unexpected(space.error());
   }
+  const auto available = *space;
   uint64_t limit = std::min<uint64_t>(available, job_bytes);
   auto allow = [&](uint64_t count, uint64_t bytes) {
     const uint64_t remaining = available - limit;
@@ -562,6 +559,13 @@ Status FtsWritingIndex::import_legacy(const FtsIndexer &legacy,
   if (!snapshot) {
     return snapshot.error();
   }
+  // These rows have already been admitted by the legacy writer. Bound
+  // conversion by available space on the target volume, as a single
+  // historical field may exceed the normal quota for fresh flushes.
+  auto space = FtsSpoolWorkspace::AvailableBytes(directory_);
+  if (!space) {
+    return space.error();
+  }
   auto imported = FtsRun::WriteFields(
       directory_, mmap_, segment_, block_, 0, fields_.size(),
       [&](uint32_t ordinal, FtsContainerWriter *writer, uint32_t *rows) {
@@ -574,7 +578,7 @@ Status FtsWritingIndex::import_legacy(const FtsIndexer &legacy,
         *rows = target.block.doc_count();
         return (*snapshot)->write_field(std::move(field), {}, writer, ordinal);
       },
-      retirement_, read_budget_, options_.temporary_bytes_per_job);
+      retirement_, read_budget_, *space);
   if (!imported) {
     return imported.error();
   }

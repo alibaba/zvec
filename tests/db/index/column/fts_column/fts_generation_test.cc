@@ -502,6 +502,32 @@ TEST_F(FtsGenerationTest, FailedPublicationKeepsSourceWritableAndRetryable) {
   }
 }
 
+TEST_F(FtsGenerationTest, LegacyImportCanExceedFreshFlushQuota) {
+  CollectionSchema schema("import");
+  for (const auto &field : fields_) {
+    ASSERT_TRUE(schema.add_field(field).ok());
+  }
+  std::string text;
+  for (uint32_t i = 0; i < 1200; ++i) {
+    text += " term" + std::to_string(i);
+  }
+  ASSERT_TRUE(source_->insert("title", 3, text).ok());
+  ASSERT_TRUE(source_->flush().ok());
+  fts::FtsWritingOptions limits;
+  limits.temporary_bytes_per_job = 64u << 10;
+  auto retirement = fts::FtsRetirementQueue::Create();
+  auto writer =
+      fts::FtsWritingIndex::Open(path_, 3, 7, false, schema, retirement,
+                                 retirement->read_budget(), limits);
+  ASSERT_TRUE(writer);
+  auto status = (*writer)->import_legacy(*source_, target(false, 4));
+  ASSERT_TRUE(status.ok()) << status.message();
+  auto root = (*writer)->checkpoint(1);
+  ASSERT_TRUE(root);
+  ASSERT_EQ(root->runs.size(), 1);
+  EXPECT_GT(root->runs[0].file_size, limits.temporary_bytes_per_job);
+}
+
 TEST_F(FtsGenerationTest, LegacySourceExportsExactLengthsPresenceAndTerms) {
   ASSERT_TRUE(source_->seal_all().ok());
   for (const auto &name : {"title", "body"}) {

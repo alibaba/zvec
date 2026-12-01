@@ -36,6 +36,7 @@ struct FtsSpoolStats {
 // disk budget. The containing job removes the directory on every exit path.
 class FtsSpoolWorkspace {
  public:
+  static Result<uint64_t> AvailableBytes(const std::string &directory);
   FtsSpoolWorkspace(std::string directory, uint64_t bytes, uint32_t files)
       : directory_(std::move(directory)),
         limit_(bytes),

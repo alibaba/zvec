@@ -39,6 +39,18 @@ Result<std::unique_ptr<FtsSpool>> FtsSpool::Create(
   return std::unique_ptr<FtsSpool>(new FtsSpool(workspace));
 }
 
+Result<uint64_t> FtsSpoolWorkspace::AvailableBytes(
+    const std::string &directory) {
+  std::error_code error;
+  const auto space = std::filesystem::space(
+      ailego::FileHelper::PathFromUtf8(directory), error);
+  if (error) {
+    return tl::make_unexpected(Status::InternalError(
+        "Cannot measure FTS workspace space: ", error.message()));
+  }
+  return space.available;
+}
+
 Status FtsSpool::open_backing(bool create) {
   if (!workspace_) {
     file_ = std::tmpfile();
