@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -24,6 +25,8 @@
 #include <zvec/db/collection.h>
 #include <zvec/db/doc.h>
 #include <zvec/db/schema.h>
+#include "db/common/file_helper.h"
+#include "db/index/common/version_manager.h"
 #include "tests/test_util.h"
 #include "utility.h"
 
@@ -155,7 +158,11 @@ void RunGeneratorAndCrash(const std::string &start, const std::string &end,
 class CrashRecoveryTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    zvec::test_util::RemoveTestPath("./write_recovery_test_db");
+    // A re-executed death-test child must see the preceding child's WAL.
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    if (!::testing::internal::InDeathTestChild()) {
+      zvec::test_util::RemoveTestPath("./write_recovery_test_db");
+    }
     ASSERT_NO_THROW(data_generator_bin = LocateDataGenerator());
   }
 
@@ -165,13 +172,202 @@ class CrashRecoveryTest : public ::testing::Test {
 };
 
 
+static CollectionSchema MakeRecoverySchema() {
+  return {collection_name,
+          {std::make_shared<FieldSchema>("value", DataType::INT32, false)}};
+}
+
+static Doc MakeRecoveryDoc(const std::string &key, int32_t value) {
+  Doc doc;
+  doc.set_pk(key);
+  doc.set<int32_t>("value", value);
+  return doc;
+}
+
+static void UpsertDocs(Collection &collection, std::vector<Doc> docs) {
+  auto result = collection.upsert(docs);
+  ASSERT_TRUE(result.has_value()) << result.error().message();
+  ASSERT_EQ(result->size(), docs.size());
+  for (const auto &status : *result) {
+    ASSERT_TRUE(status.ok()) << status.message();
+  }
+}
+
+static void FailUpsertsBeforeIdMapWrite(Collection &collection,
+                                        std::vector<Doc> docs) {
+  auto manifest = VersionManager::Recovery(dir_path);
+  ASSERT_TRUE(manifest.has_value()) << manifest.error().message();
+  auto segment = (*manifest)->get_current_version().writing_segment_meta();
+  auto path = FileHelper::MakeForwardBlockPath(
+      dir_path, segment->id(), segment->writing_forward_block()->id());
+  ASSERT_TRUE(std::filesystem::create_directory(path));
+  auto results = collection.upsert(docs);
+  ASSERT_TRUE(results.has_value()) << results.error().message();
+  ASSERT_EQ(results->size(), docs.size());
+  for (const auto &status : *results) {
+    ASSERT_FALSE(status.ok());
+    ASSERT_NE(status.message().find(path), std::string::npos)
+        << status.message();
+  }
+  ASSERT_TRUE(std::filesystem::remove(path));
+}
+
+static void ExpectRecoveredRows(
+    Collection &collection, const std::map<std::string, int32_t> &expected) {
+  for (const auto &[key, value] : expected) {
+    auto fetched = collection.fetch({key});
+    ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+    auto row = fetched->find(key);
+    ASSERT_NE(row, fetched->end()) << key;
+    ASSERT_NE(row->second, nullptr) << key;
+    EXPECT_EQ(row->second->get<int32_t>("value"), value) << key;
+  }
+
+  SearchQuery query;
+  query.topk_ = 10;
+  query.filter_ = "value >= 0";
+  auto rows = collection.query(query);
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  std::map<std::string, int32_t> actual;
+  for (const auto &row : *rows) {
+    auto value = row->get<int32_t>("value");
+    ASSERT_TRUE(value.has_value());
+    EXPECT_TRUE(actual.emplace(row->pk(), *value).second) << row->pk();
+  }
+  EXPECT_EQ(actual, expected);
+}
+
+TEST_F(CrashRecoveryTest, UpsertsRecoverAcrossAutomaticBlockFlush) {
+  CollectionOptions small_block{false, true, 4096};
+  ASSERT_EXIT(
+      {
+        auto schema = MakeRecoverySchema();
+        ASSERT_TRUE(schema
+                        .add_field(std::make_shared<FieldSchema>(
+                            "payload", DataType::STRING, true))
+                        .ok());
+        auto created = Collection::CreateAndOpen(dir_path, schema, small_block);
+        ASSERT_TRUE(created.has_value()) << created.error().message();
+        Doc large = MakeRecoveryDoc("large", 0);
+        large.set<std::string>("payload", std::string(16384, 'x'));
+        // The second write rolls over the block filled by the first one.
+        ASSERT_NO_FATAL_FAILURE(UpsertDocs(
+            **created,
+            {large, MakeRecoveryDoc("trigger", 1), MakeRecoveryDoc("b", 2),
+             MakeRecoveryDoc("c", 3), MakeRecoveryDoc("b", 4)}));
+        std::_Exit(0);
+      },
+      ::testing::ExitedWithCode(0), "");
+
+  auto opened = Collection::Open(dir_path, small_block);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  ExpectRecoveredRows(**opened,
+                      {{"large", 0}, {"trigger", 1}, {"b", 4}, {"c", 3}});
+}
+
+TEST_F(CrashRecoveryTest, UpsertsRecoverAfterFlushingAReplayedBlock) {
+  ASSERT_EXIT(
+      {
+        auto created =
+            Collection::CreateAndOpen(dir_path, MakeRecoverySchema(), options);
+        ASSERT_TRUE(created.has_value()) << created.error().message();
+        ASSERT_NO_FATAL_FAILURE(
+            UpsertDocs(**created, {MakeRecoveryDoc("seed", 50)}));
+        std::_Exit(0);
+      },
+      ::testing::ExitedWithCode(0), "");
+  ASSERT_EXIT(
+      {
+        auto opened = Collection::Open(dir_path, options);
+        ASSERT_TRUE(opened.has_value()) << opened.error().message();
+        auto status = (*opened)->flush();
+        ASSERT_TRUE(status.ok()) << status.message();
+        ASSERT_NO_FATAL_FAILURE(UpsertDocs(
+            **opened,
+            {MakeRecoveryDoc("mug", 10), MakeRecoveryDoc("mug", 12)}));
+        std::_Exit(0);
+      },
+      ::testing::ExitedWithCode(0), "");
+
+  auto opened = Collection::Open(dir_path, options);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  ExpectRecoveredRows(**opened, {{"seed", 50}, {"mug", 12}});
+
+  SearchQuery query;
+  query.filter_ = "value = 12";
+  query.topk_ = 1;
+  query.include_doc_id_ = true;
+  auto rows = (*opened)->query(query);
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  ASSERT_EQ(rows->size(), 1u);
+  EXPECT_EQ(rows->front()->doc_id(), 2u);
+}
+
+TEST_F(CrashRecoveryTest, RetriedUpsertsHideEarlierWalVersions) {
+  ASSERT_EXIT(
+      {
+        auto created =
+            Collection::CreateAndOpen(dir_path, MakeRecoverySchema(), options);
+        ASSERT_TRUE(created.has_value()) << created.error().message();
+        ASSERT_NO_FATAL_FAILURE(
+            UpsertDocs(**created, {MakeRecoveryDoc("existing", 0)}));
+        ASSERT_TRUE((*created)->flush().ok());
+
+        ASSERT_NO_FATAL_FAILURE(FailUpsertsBeforeIdMapWrite(
+            **created,
+            {MakeRecoveryDoc("fresh", 1), MakeRecoveryDoc("existing", 2)}));
+
+        ASSERT_NO_FATAL_FAILURE(UpsertDocs(
+            **created,
+            {MakeRecoveryDoc("fresh", 3), MakeRecoveryDoc("existing", 4)}));
+        std::_Exit(0);
+      },
+      ::testing::ExitedWithCode(0), "");
+
+  auto opened = Collection::Open(dir_path, options);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  ExpectRecoveredRows(**opened, {{"fresh", 3}, {"existing", 4}});
+}
+
+TEST_F(CrashRecoveryTest, FilterDeleteRecoversAfterFlushingAFailedWrite) {
+  ASSERT_EXIT(
+      {
+        auto created =
+            Collection::CreateAndOpen(dir_path, MakeRecoverySchema(), options);
+        ASSERT_TRUE(created.has_value()) << created.error().message();
+        ASSERT_NO_FATAL_FAILURE(FailUpsertsBeforeIdMapWrite(
+            **created, {MakeRecoveryDoc("failed", 0)}));
+        auto status = (*created)->flush();
+        ASSERT_TRUE(status.ok()) << status.message();
+
+        std::vector<Doc> docs(
+            {MakeRecoveryDoc("remove", 1), MakeRecoveryDoc("keep", 2)});
+        auto inserted = (*created)->insert(docs);
+        ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+        ASSERT_EQ(inserted->size(), 2u);
+        ASSERT_TRUE(inserted->at(0).ok());
+        ASSERT_TRUE(inserted->at(1).ok());
+        // Filter deletion records the live row's numeric ID in the new WAL.
+        status = (*created)->delete_by_filter("value = 1");
+        ASSERT_TRUE(status.ok()) << status.message();
+        std::_Exit(0);
+      },
+      ::testing::ExitedWithCode(0), "");
+
+  auto opened = Collection::Open(dir_path, options);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  ExpectRecoveredRows(**opened, {{"keep", 2}});
+  auto deleted = (*opened)->fetch({"remove"});
+  ASSERT_TRUE(deleted.has_value()) << deleted.error().message();
+  EXPECT_EQ(deleted->at("remove"), nullptr);
+}
+
 TEST_F(CrashRecoveryTest, Utf8AndLongIdsRecoverFromUnflushedWal) {
   const std::vector<std::string> ids{u8"订单:😀",
                                      std::string(1021, 'x') + u8"中", " doc ",
                                      u8"café", u8"cafe\u0301"};
   // Re-exec the child before starting collection threads. Exit without stack
   // unwinding so Collection destruction cannot flush the writing segment.
-  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
   ASSERT_EXIT(
       {
         CollectionSchema schema(u8"恢复 集合");
