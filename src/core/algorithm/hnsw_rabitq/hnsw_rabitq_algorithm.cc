@@ -13,6 +13,7 @@
 // limitations under the License.
 #include "hnsw_rabitq_algorithm.h"
 #include <chrono>
+#include <ailego/pattern/scope_guard.h>
 #include "hnsw_rabitq_entity.h"
 
 namespace zvec {
@@ -29,38 +30,73 @@ int HnswRabitqAlgorithm::cleanup() {
 
 int HnswRabitqAlgorithm::add_node(node_id_t id, level_t level,
                                   HnswRabitqContext *ctx) {
-  spin_lock_.lock();
+  return add_node_impl(id, level, ctx, nullptr, nullptr);
+}
 
-  // std::cout << "id: " << id << ", level: " << level << std::endl;
-
-  auto cur_max_level = entity_.cur_max_level();
-  auto entry_point = entity_.entry_point();
-  if (ailego_unlikely(entry_point == kInvalidNodeId)) {
-    entity_.update_ep_and_level(id, level);
-    spin_lock_.unlock();
-    return 0;
+int HnswRabitqAlgorithm::add_node_impl(node_id_t id, level_t level,
+                                       HnswRabitqContext *ctx,
+                                       int (*initialize)(void *, node_id_t *),
+                                       void *arg) {
+  level_t cur_max_level;
+  node_id_t entry_point;
+  {
+    std::lock_guard<ailego::SpinMutex> lock(spin_lock_);
+    cur_max_level = entity_.cur_max_level();
+    entry_point = entity_.entry_point();
+    if (ailego_unlikely(entry_point == kInvalidNodeId)) {
+      if (initialize) {
+        const int ret = initialize(arg, &id);
+        if (ret != 0) return ret;
+      }
+      entity_.update_ep_and_level(id, level);
+      return 0;
+    }
   }
-  spin_lock_.unlock();
 
+  std::unique_lock<std::mutex> upper_lock(mutex_, std::defer_lock);
   if (ailego_unlikely(level > cur_max_level)) {
-    mutex_.lock();
+    upper_lock.lock();
     // re-check max level
     cur_max_level = entity_.cur_max_level();
     entry_point = entity_.entry_point();
     if (level <= cur_max_level) {
-      mutex_.unlock();
+      upper_lock.unlock();
     }
   }
 
   level_t cur_level = cur_max_level;
-  ResultRecord dist = ctx->dist_calculator()(entry_point);
-  for (; cur_level > level; --cur_level) {
-    select_entry_point(cur_level, &entry_point, &dist, ctx);
+  auto clear_heaps =
+      ailego::ScopeGuard::Make([ctx] { ctx->clear_add_heaps(); });
+  try {
+    ResultRecord dist = ctx->dist_calculator()(entry_point);
+    if (ailego_unlikely(ctx->error())) {
+      return ctx->error_code();
+    }
+    for (; cur_level > level; --cur_level) {
+      select_entry_point(cur_level, &entry_point, &dist, ctx);
+      if (ailego_unlikely(ctx->error())) {
+        return ctx->error_code();
+      }
+    }
+
+    for (; cur_level >= 0; --cur_level) {
+      search_neighbors(cur_level, &entry_point, &dist,
+                       ctx->level_topk(cur_level), ctx);
+      if (ailego_unlikely(ctx->error())) {
+        return ctx->error_code();
+      }
+    }
+
+  } catch (const std::bad_alloc &) {
+    ctx->dist_calculator().set_error(IndexError_NoMemory);
+    return ctx->error_code();
   }
 
-  for (; cur_level >= 0; --cur_level) {
-    search_neighbors(cur_level, &entry_point, &dist, ctx->level_topk(cur_level),
-                     ctx);
+  if (initialize) {
+    const int ret = initialize(arg, &id);
+    if (ret != 0) {
+      return ret;
+    }
   }
 
   // add neighbors from down level to top level, to avoid upper level visible
@@ -74,7 +110,6 @@ int HnswRabitqAlgorithm::add_node(node_id_t id, level_t level,
     spin_lock_.lock();
     entity_.update_ep_and_level(id, level);
     spin_lock_.unlock();
-    mutex_.unlock();
   }
 
   return 0;
@@ -111,6 +146,7 @@ void HnswRabitqAlgorithm::select_entry_point(level_t level,
       (*ctx->mutable_stats_get_vector())++;
     }
     if (ailego_unlikely(ret != 0)) {
+      dc.set_error(ret);
       break;
     }
 
@@ -234,6 +270,7 @@ void HnswRabitqAlgorithm::search_neighbors(level_t level,
       (*ctx->mutable_stats_get_vector())++;
     }
     if (ailego_unlikely(ret != 0)) {
+      dc.set_error(ret);
       break;
     }
 

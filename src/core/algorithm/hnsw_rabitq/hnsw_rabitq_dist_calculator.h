@@ -227,7 +227,6 @@ class HnswRabitqAddDistCalculator {
     std::vector<key_t> keys;
     return get_vectors(ids, count, vec_blocks, keys);
   } catch (const std::bad_alloc &) {
-    set_error(IndexError_NoMemory);
     return IndexError_NoMemory;
   }
 
@@ -240,19 +239,13 @@ class HnswRabitqAddDistCalculator {
     for (uint32_t i = 0; i < count; ++i) {
       keys[i] = entity_->get_key(ids[i]);
       if (keys[i] == kInvalidKey) {
-        error_ = true;
-        if (error_code_ == 0) error_code_ = IndexError_NoExist;
         return IndexError_NoExist;
       }
     }
-    const int ret = provider_->get_vectors(keys.data(), count, vec_blocks);
-    if (ret != 0) {
-      error_ = true;
-      if (error_code_ == 0) error_code_ = ret;
-    }
-    return ret;
+    // Pruning and reverse updates can recover with scalar reads. Their batch
+    // failure is provisional; search callers record unrecovered failures.
+    return provider_->get_vectors(keys.data(), count, vec_blocks);
   } catch (const std::bad_alloc &) {
-    set_error(IndexError_NoMemory);
     return IndexError_NoMemory;
   }
 

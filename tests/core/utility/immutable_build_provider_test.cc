@@ -22,6 +22,7 @@ class StableTestProvider : public IndexProvider, public StableVectorHolder {
       return source_->read_error;
     }
     uint64_t key() const override {
+      if (source_->permuted) return 1 - position_;
       return position_ + (source_->nonpositional ? 100 : 0);
     }
     void next() override {
@@ -72,7 +73,7 @@ class StableTestProvider : public IndexProvider, public StableVectorHolder {
           std::array<float, 4>{{1, 2, 3, 4}});
   mutable size_t reads{0};
   int read_error{0};
-  bool supported{true}, nonpositional{false};
+  bool supported{true}, nonpositional{false}, permuted{false};
   size_t iterator_count{2};
 };
 
@@ -109,6 +110,11 @@ TEST(ImmutableBuildProvider, UnsupportedSourcesAndMissingKeysUseFallback) {
             ImmutableBuildVectorProvider::TryCreate(source, &view));
   EXPECT_FALSE(view);
   source->nonpositional = false;
+  source->permuted = true;
+  EXPECT_EQ(IndexError_NotImplemented,
+            ImmutableBuildVectorProvider::TryCreate(source, &view));
+  EXPECT_FALSE(view);
+  source->permuted = false;
   source->iterator_count = 1;
   EXPECT_EQ(IndexError_NotImplemented,
             ImmutableBuildVectorProvider::TryCreate(source, &view));

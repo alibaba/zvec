@@ -354,11 +354,19 @@ class HnswRabitqContext : public IndexContext {
     if (ailego_unlikely(level_topks_.size() <= static_cast<size_t>(level))) {
       int cur_level = level_topks_.size();
       level_topks_.resize(level + 1);
-      for (; cur_level <= level; ++cur_level) {
-        size_t heap_size = std::max(entity_->neighbor_cnt(cur_level),
-                                    entity_->ef_construction());
-        level_topks_[cur_level].clear();
-        level_topks_[cur_level].limit(heap_size);
+      const size_t previous_size = cur_level;
+      try {
+        for (; cur_level <= level; ++cur_level) {
+          size_t heap_size = std::max(entity_->neighbor_cnt(cur_level),
+                                      entity_->ef_construction());
+          level_topks_[cur_level].clear();
+          level_topks_[cur_level].limit(heap_size);
+        }
+      } catch (...) {
+        // Retry must initialize every new heap, including those not reached
+        // when an earlier reserve failed.
+        level_topks_.resize(previous_size);
+        throw;
       }
     }
 
@@ -417,6 +425,11 @@ class HnswRabitqContext : public IndexContext {
 
   int error_code() const {
     return dc().error_code();
+  }
+
+  void clear_add_heaps() {
+    for (auto &heap : level_topks_) heap.clear();
+    update_heap_.clear();
   }
 
   inline void clear() {

@@ -43,6 +43,19 @@ class HnswRabitqAlgorithm {
   //! return 0 on success, or errCode in failure
   int add_node(node_id_t id, level_t level, HnswRabitqContext *ctx);
 
+  // Do not publish the node's payload/key until the fallible search completes.
+  // The synchronous trampoline keeps the initializer on the caller's stack.
+  template <typename InitializeNode>
+  int add_node_with_initializer(level_t level, HnswRabitqContext *ctx,
+                                InitializeNode initialize) {
+    return add_node_impl(
+        kInvalidNodeId, level, ctx,
+        [](void *arg, node_id_t *id) {
+          return (*static_cast<InitializeNode *>(arg))(id);
+        },
+        &initialize);
+  }
+
   //! Initiate HnswRabitqAlgorithm
   int init() {
     level_probas_.clear();
@@ -76,6 +89,9 @@ class HnswRabitqAlgorithm {
   }
 
  private:
+  int add_node_impl(node_id_t id, level_t level, HnswRabitqContext *ctx,
+                    int (*initialize)(void *, node_id_t *), void *arg);
+
   //! Select in upper layer to get entry point for next layer search
   void select_entry_point(level_t level, node_id_t *entry_point,
                           ResultRecord *dist, HnswRabitqContext *ctx) const;

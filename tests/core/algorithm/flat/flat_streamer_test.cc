@@ -33,8 +33,10 @@
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/framework/index_streamer.h>
 #include "algorithm/flat/flat_streamer_context.h"
+#include "algorithm/flat/flat_streamer_provider.h"
 #include "algorithm/flat/flat_utility.h"
 #include "tests/test_util.h"
+#include "utility/immutable_build_provider.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
 #if defined(__GNUC__) || defined(__GNUG__)
@@ -1547,6 +1549,47 @@ TEST_F(FlatStreamerTest, TestConcurrentSegmentGrowthAndFetch) {
     }
     ASSERT_EQ(0, entity.flush(0));
     ASSERT_EQ(0, entity.close());
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
+TEST_F(FlatStreamerTest, ImmutableBuildViewRejectsPermutedPositionalKeys) {
+  for (bool keyed : {false, true}) {
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_TRUE(streamer);
+    Params params;
+    params.set(PARAM_FLAT_USE_ID_MAP, keyed);
+    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+    auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+    ASSERT_TRUE(storage);
+    ASSERT_EQ(0, storage->init(Params()));
+    ASSERT_EQ(0, storage->open(
+                     dir_ + (keyed ? "view-keyed" : "view-positional"), true));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto context = streamer->create_context();
+    IndexQueryMeta meta(IndexMeta::DT_FP32, dim);
+    std::vector<float> row(dim, 10.0f);
+    ASSERT_EQ(0, streamer->add_impl(1, row.data(), meta, context));
+    std::fill(row.begin(), row.end(), 20.0f);
+    ASSERT_EQ(0, streamer->add_impl(0, row.data(), meta, context));
+    auto provider = streamer->create_provider();
+    IndexStorage::MemoryBlock block;
+    ASSERT_EQ(0, provider->get_vector(0, block));
+    const float expected = keyed ? 20.0f : 10.0f;
+    ASSERT_FLOAT_EQ(expected, static_cast<const float *>(block.data())[0]);
+    block.reset();
+    std::shared_ptr<ImmutableBuildVectorProvider> view;
+    EXPECT_EQ(IndexError_NotImplemented,
+              ImmutableBuildVectorProvider::TryCreate(provider, &view));
+    EXPECT_FALSE(view);
+    // Rejecting the optional optimization preserves single and batch reads.
+    const uint64_t keys[] = {0, 1, 0};
+    std::vector<IndexStorage::MemoryBlock> blocks;
+    ASSERT_EQ(0, provider->get_vectors(keys, 3, blocks));
+    EXPECT_FLOAT_EQ(expected, static_cast<const float *>(blocks[0].data())[0]);
+    EXPECT_FLOAT_EQ(expected, static_cast<const float *>(blocks[2].data())[0]);
+    blocks.clear();
+    ASSERT_EQ(0, streamer->close());
     ASSERT_EQ(0, storage->close());
   }
 }

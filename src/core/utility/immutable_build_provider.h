@@ -35,7 +35,10 @@ class ImmutableBuildVectorProvider final : public IndexProvider {
       if (iterator->status() != 0) return iterator->status();
       const uint64_t key = iterator->key();
       if (iterator->status() != 0) return iterator->status();
-      if (key >= view->vectors_.size() || view->vectors_[key])
+      // Stable addresses do not imply key-based lookup: positional Flat
+      // providers use get_vector(position), even if stored keys are permuted.
+      // Only accept identity layouts so activation preserves lookup semantics.
+      if (key != seen || key >= view->vectors_.size())
         return IndexError_NotImplemented;
       const void *data = iterator->data();
       if (iterator->status() != 0) return iterator->status();
