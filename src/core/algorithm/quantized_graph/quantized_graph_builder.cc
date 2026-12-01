@@ -31,9 +31,7 @@
 namespace zvec::core {
 
 bool QuantizedGraphSupported() {
-  return turbo::quantized_graph_center_dot_vnni_available() &&
-         __builtin_cpu_supports("avx512dq") &&
-         __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("fma");
+  return turbo::quantized_graph_search_supported();
 }
 
 namespace {

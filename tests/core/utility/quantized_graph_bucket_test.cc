@@ -29,9 +29,6 @@ TEST(QuantizedGraphBucket, OverflowPreservesQueuedItems) {
 }
 
 TEST(QuantizedGraphBucket, AdmissionMaskNeverPrunesAnExpandableBin) {
-#if ZVEC_QUANTIZED_GRAPH_SUPPORTED
-  if (!__builtin_cpu_supports("avx512f")) GTEST_SKIP();
-#endif
   QuantizedGraphBucket bucket;
   std::array<uint32_t, 32> bins{};
   bins[0] = 0;

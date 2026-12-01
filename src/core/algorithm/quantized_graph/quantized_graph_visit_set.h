@@ -13,7 +13,6 @@
 // limitations under the License.
 #pragma once
 
-#include <immintrin.h>
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -21,6 +20,7 @@
 #include <cstdint>
 #include <unordered_set>
 #include <vector>
+#include <turbo/distance/common/quantized_graph_search.h>
 
 namespace zvec::core {
 
@@ -76,64 +76,12 @@ class QuantizedGraphVisitSet {
     return id == kEmpty || overflow_.find(id) != overflow_.end();
   }
 
-  __attribute__((target("avx512f"))) uint32_t unvisited_batch(
-      const NodeId *ids, const float *distances, size_t count) const {
-    assert(count <= 32);
-    uint32_t accepted = 0;
-    const bool bitmap = !dense_.empty();
-    if (!bitmap && mask_ > size_t{INT32_MAX}) {
-      for (size_t i = 0; i < count; ++i)
-        if (std::isfinite(distances[i]) && !visited(ids[i]))
-          accepted |= uint32_t{1} << i;
-      return accepted;
-    }
-
-    const __m512i table_mask = _mm512_set1_epi32(int(mask_));
-    for (size_t first = 0; first < count; first += 16) {
-      const size_t lanes = std::min(size_t{16}, count - first);
-      const __mmask16 active = __mmask16((uint32_t{1} << lanes) - 1);
-      const __m512i keys = _mm512_maskz_loadu_epi32(active, ids + first);
-      uint32_t keep, pending;
-      if (bitmap) {
-        const __m512i offsets = _mm512_srli_epi32(keys, 5);
-        const __mmask16 valid =
-            active & _mm512_cmplt_epu32_mask(
-                         offsets, _mm512_set1_epi32(int(dense_.size())));
-        const __m512i values = _mm512_mask_i32gather_epi32(
-            _mm512_setzero_si512(), valid, offsets, dense_.data(), 4);
-        const __m512i masks =
-            _mm512_sllv_epi32(_mm512_set1_epi32(1),
-                              _mm512_and_si512(keys, _mm512_set1_epi32(31)));
-        keep = valid & ~_mm512_test_epi32_mask(values, masks);
-        pending = active & ~valid;
-      } else {
-        const __m512i offsets = _mm512_and_si512(keys, table_mask);
-        const __m512i values = _mm512_mask_i32gather_epi32(
-            _mm512_setzero_si512(), active, offsets, table_.data(), 4);
-        const __mmask16 empty =
-            _mm512_cmpeq_epi32_mask(values, _mm512_set1_epi32(-1));
-        const __mmask16 equal = _mm512_cmpeq_epi32_mask(values, keys);
-        keep = active & empty & ~equal;
-        pending = active & ~empty & ~equal;
-      }
-
-      const __m512i bits = _mm512_maskz_loadu_epi32(active, distances + first);
-      const __mmask16 finite = _mm512_cmplt_epi32_mask(
-          _mm512_and_si512(bits, _mm512_set1_epi32(0x7fffffff)),
-          _mm512_set1_epi32(0x7f800000));
-      keep &= finite;
-      pending &= finite;
-
-      while (pending) {
-        const unsigned lane = __builtin_ctz(pending);
-        pending &= pending - 1;
-        if (!visited(ids[first + lane])) keep |= uint32_t{1} << lane;
-      }
-
-      accepted |= keep << first;
-    }
-
-    return accepted;
+  template <bool Dispatched = false>
+  uint32_t unvisited_batch(const NodeId *ids, const float *distances,
+                           size_t count, uint32_t eligible = UINT32_MAX) const {
+    return turbo::quantized_graph_unvisited_batch<Dispatched>(
+        ids, distances, count, dense_.data(), dense_.size(), table_.data(),
+        mask_, [this](NodeId id) { return visited(id); }, eligible);
   }
 
   bool set_visited(NodeId id) {

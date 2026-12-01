@@ -295,9 +295,17 @@ if(NOT MSVC AND _TURBO_TARGET_ARCH STREQUAL "arm64" AND
         PROPERTIES COMPILE_FLAGS "-march=armv8-a")
 endif()
 
+set(_qg_native_sources
+  "${CMAKE_CURRENT_SOURCE_DIR}/distance/avx512_vnni/quantized_graph_center_query.cc"
+  "${CMAKE_CURRENT_SOURCE_DIR}/distance/avx512_vnni/quantized_graph_router.cc")
 if(ZVEC_QUANTIZED_GRAPH_SUPPORTED)
-  set_source_files_properties(distance/common/quantized_graph_center_dot.cc
+  set_source_files_properties(${_qg_native_sources} PROPERTIES
+    COMPILE_FLAGS "-march=x86-64"
+    COMPILE_OPTIONS "${ZVEC_QG_SEARCH_FLAGS}")
+  set_source_files_properties(distance/common/quantized_graph_dispatch.cc
     PROPERTIES COMPILE_FLAGS "-march=x86-64")
+else()
+  list(REMOVE_ITEM ALL_SRCS ${_qg_native_sources})
 endif()
 
 set(ZVEC_TURBO_DEFS)

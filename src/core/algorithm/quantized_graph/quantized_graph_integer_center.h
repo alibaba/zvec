@@ -19,17 +19,13 @@
 #include <cstring>
 #include <limits>
 #include <vector>
-#include <turbo/distance/avx512_vnni/quantized_graph_center_dot.h>
+#include <turbo/distance/common/quantized_graph_center_query.h>
+#include <turbo/distance/common/quantized_graph_search.h>
 
 namespace zvec::core {
 
 struct IntegerCenter {
-  struct Query {
-    std::vector<int16_t> codes;
-    float scale = 0, error = 0, residual_norm = 0, coded_norm = 0;
-    int32_t code_sum = 0;
-    double mean_dot = 0, norm = 0;
-  };
+  using Query = turbo::QuantizedGraphCenterQuery;
 
   static float next_down(float value) {
     static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == 4);
@@ -46,13 +42,10 @@ struct IntegerCenter {
     return std::nextafter(value, -std::numeric_limits<float>::infinity());
   }
 
-  static float upper_norm(double squared) {
-    return std::nextafter(float(std::sqrt(squared) + 1e-12),
-                          std::numeric_limits<float>::infinity());
-  }
-
   static bool quantize_query(const float *q, const float *mean, size_t n,
-                             Query &out);
+                             Query &out) {
+    return turbo::quantized_graph_quantize_center_query(q, mean, n, out);
+  }
 
   static void compute_norms_and_mean_dot(const float *c, const float *mean,
                                          const uint8_t *codes, size_t n,
@@ -70,16 +63,16 @@ struct IntegerCenter {
       mean_dot += double(mean[j]) * c[j];
     }
 
-    error = upper_norm(err);
-    residual_norm = upper_norm(residual);
-    coded_norm = upper_norm(coded);
+    error = turbo::quantized_graph_upper_norm(err);
+    residual_norm = turbo::quantized_graph_upper_norm(residual);
+    coded_norm = turbo::quantized_graph_upper_norm(coded);
   }
 
   static float distance(const Query &q, const uint8_t *c, size_t n,
                         float offset, float scale, double center_mean_dot,
                         double mean_norm2) {
     const int64_t product =
-        turbo::quantized_graph_center_dot_vnni(c, q.codes.data(), n);
+        turbo::quantized_graph_search_center_dot(c, q.codes.data(), n);
     const double residual_dot = double(q.scale) * (double(scale) * product +
                                                    double(offset) * q.code_sum);
     return float(1. -
@@ -92,7 +85,7 @@ struct IntegerCenter {
                            float offset, float scale, float original_norm2,
                            float coded_norm, double &reconstructed) {
     const int64_t product =
-        turbo::quantized_graph_center_dot_vnni(c, q.codes.data(), n);
+        turbo::quantized_graph_search_center_dot(c, q.codes.data(), n);
     const double inner = double(q.scale) * (double(scale) * product +
                                             double(offset) * q.code_sum);
     reconstructed = double(q.coded_norm) * q.coded_norm +

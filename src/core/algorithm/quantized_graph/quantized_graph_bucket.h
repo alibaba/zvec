@@ -14,16 +14,14 @@
 #pragma once
 
 #include <algorithm>
-#include <cassert>
-#if ZVEC_QUANTIZED_GRAPH_SUPPORTED
-#include <immintrin.h>
-#endif
 #include <array>
+#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <new>
 #include <vector>
+#include <turbo/distance/common/quantized_graph_search.h>
 #include <zvec/core/framework/index_error.h>
 
 namespace zvec::core {
@@ -91,6 +89,7 @@ class QuantizedGraphBucket {
   }
 
   // Scores stay in their original lane order; only bin arithmetic is batched.
+  template <bool Dispatched = false>
   void locate_batch(const float *distances, uint32_t *bins,
                     size_t count) const {
     if (!finite_inverse_) {
@@ -98,63 +97,19 @@ class QuantizedGraphBucket {
       return;
     }
 
-    for (size_t i = 0; i < count; ++i) {
-      const float x = distances[i] * inverse_width_;
-      const float bounded = std::max(0.f, std::min(float(N - 2), x));
-      bins[i] = distances[i] >= 0 ? uint32_t(bounded) + 1 : 0;
-    }
+    turbo::quantized_graph_locate_bins<Dispatched>(distances, bins, count,
+                                                   inverse_width_, N - 1);
   }
 
   // Keep a superset of bins that can pass the current stopping threshold.
   // Step the product down before subtraction to stay conservative even if
   // the caller's scalar stop expression contracts its multiply/subtract.
-#if ZVEC_QUANTIZED_GRAPH_SUPPORTED
-  __attribute__((target("avx512f"))) uint32_t admissible_mask(
-      const uint32_t *bins, size_t count, float worst, float allowance) const {
-    assert(count <= 32);
-    uint32_t keep = 0;
-
-    for (size_t offset = 0; offset < count; offset += 16) {
-      const size_t lanes = std::min(size_t{16}, count - offset);
-      const __mmask16 valid = __mmask16((uint32_t{1} << lanes) - 1);
-      const __m512i b = _mm512_maskz_loadu_epi32(valid, bins + offset);
-
-      const __m512 product = _mm512_mul_ps(
-          _mm512_cvtepi32_ps(_mm512_sub_epi32(b, _mm512_set1_epi32(1))),
-          _mm512_set1_ps(width_));
-      const __mmask16 ordinary =
-          _mm512_cmp_ps_mask(product, _mm512_setzero_ps(), _CMP_GT_OQ) &
-          _mm512_cmp_ps_mask(
-              product, _mm512_set1_ps(std::numeric_limits<float>::infinity()),
-              _CMP_LT_OQ);
-
-      const __m512 lower = _mm512_castsi512_ps(
-          _mm512_sub_epi32(_mm512_castps_si512(product), _mm512_set1_epi32(1)));
-      const __mmask16 rejected =
-          ordinary &
-          _mm512_cmp_ps_mask(_mm512_sub_ps(lower, _mm512_set1_ps(worst)),
-                             _mm512_set1_ps(allowance), _CMP_GE_OQ);
-      keep |= uint32_t(valid & ~rejected) << offset;
-    }
-
-    return keep;
-  }
-#else
+  template <bool Dispatched = false>
   uint32_t admissible_mask(const uint32_t *bins, size_t count, float worst,
                            float allowance) const {
-    assert(count <= 32);
-    uint32_t keep = 0;
-    for (size_t i = 0; i < count; ++i) {
-      const float product = float(bins[i]) - 1.f;
-      const float lower = std::nextafter(
-          product * width_, -std::numeric_limits<float>::infinity());
-      if (bins[i] == 0 || !(lower - worst >= allowance))
-        keep |= uint32_t{1} << i;
-    }
-
-    return keep;
+    return turbo::quantized_graph_admissible_mask<Dispatched>(
+        bins, count, worst, allowance, width_);
   }
-#endif
 
   float lower_bound(float d) const {
     size_t b = locate(d);

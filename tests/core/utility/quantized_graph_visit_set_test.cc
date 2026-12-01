@@ -21,7 +21,6 @@
 namespace zvec::core {
 TEST(QuantizedGraphVisitSet,
      BatchesMatchMembershipThroughCollisionsAndOverflow) {
-  if (!__builtin_cpu_supports("avx512f")) GTEST_SKIP();
   std::mt19937 random(917);
   QuantizedGraphVisitSet visited;
   for (size_t expected : {1, 16, 128}) {
@@ -58,7 +57,6 @@ TEST(QuantizedGraphVisitSet,
 }
 
 TEST(QuantizedGraphVisitSet, DenseAndHashResetsMatchReference) {
-  if (!__builtin_cpu_supports("avx512f")) GTEST_SKIP();
   QuantizedGraphVisitSet visited;
   std::mt19937 random(20261105);
   for (size_t expected : {1, 16, 128}) {
@@ -88,6 +86,10 @@ TEST(QuantizedGraphVisitSet, DenseAndHashResetsMatchReference) {
           ASSERT_EQ(mask, visited.unvisited_batch(ids.data(), distances.data(),
                                                   count))
               << expected << ":" << domain << ":" << iteration << ":" << count;
+          const uint32_t eligible = random();
+          ASSERT_EQ(mask & eligible,
+                    visited.unvisited_batch(ids.data(), distances.data(), count,
+                                            eligible));
           if (count < ids.size() && ids[count] != UINT32_MAX &&
               std::isfinite(distances[count]) && !reference.count(ids[count]))
             mask |= uint32_t{1} << count;

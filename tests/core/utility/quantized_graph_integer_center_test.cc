@@ -14,36 +14,9 @@
 #include "algorithm/quantized_graph/quantized_graph_integer_center.h"
 #include <random>
 #include <gtest/gtest.h>
-#include "algorithm/quantized_graph/quantized_graph_integer_router.h"
 #include "algorithm/quantized_graph/quantized_graph_sq8_center.h"
 #include "algorithm/quantized_graph/quantized_graph_support.h"
 namespace zvec::core {
-namespace {
-__attribute__((target("avx512f"))) void check_row_reduction() {
-  std::mt19937 random(80);
-  alignas(64) uint32_t values[16][16], actual[16];
-  for (size_t trial = 0; trial < 1000; ++trial) {
-    uint32_t expected[16]{};
-    for (size_t row = 0; row < 16; ++row)
-      for (size_t col = 0; col < 16; ++col) {
-        values[row][col] = random();
-        expected[row] += values[row][col];
-      }
-    __m512i rows[16];
-    for (size_t row = 0; row < 16; ++row)
-      rows[row] = _mm512_load_si512(values[row]);
-    _mm512_store_si512(actual,
-                       QuantizedGraphIntegerRouter::reduce_products(rows));
-    for (size_t row = 0; row < 16; ++row) EXPECT_EQ(expected[row], actual[row]);
-  }
-}
-}  // namespace
-
-TEST(QuantizedGraphIntegerCenter, RouterRowReductionMatchesScalar) {
-  if (!__builtin_cpu_supports("avx512f")) GTEST_SKIP();
-  check_row_reduction();
-}
-
 TEST(QuantizedGraphIntegerCenter, NormBoundContainsGeometricProduct) {
   const auto check = [](double q, float c2) {
     const long double reference =

@@ -29,7 +29,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
-#include <turbo/distance/avx512/quantized_graph/quantized_graph_select.h>
+#include <turbo/distance/common/quantized_graph_search.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/core/framework/index_error.h>
 #include "quantized_graph_bucket.h"
@@ -469,7 +469,7 @@ int QuantizedGraph<Codec>::build(const Graph &entity, size_t doc_cnt,
                                  size_t threads,
                                  const ailego::Params &page_params) {
   if (dimension_ == 0 || dimension_ > 4096 ||
-      !__builtin_cpu_supports("avx512vnni"))
+      !turbo::quantized_graph_search_supported())
     return IndexError_Mismatch;
 
   static_assert(sizeof(Block) <= Block::kCenterOffset,
@@ -818,15 +818,17 @@ int QuantizedGraph<Codec>::search_impl(NodeId entry, const Graph &entity,
     void push_batch(const NodeId *ids, const float *distances, size_t count) {
       static_assert(Codec::kBatchSize <= 32);
       std::array<uint32_t, Codec::kBatchSize> bins;
-      beam.locate_batch(distances, bins.data(), count);
-      uint32_t accepted = visited->unvisited_batch(ids, distances, count);
+      beam.locate_batch<true>(distances, bins.data(), count);
 
-      const bool prune =
-          stopping->best.size() == stopping->k && stopping->expanded >= 10;
-      const float worst = prune ? stopping->best.back() : 0.f;
-      const float allowance = stopping->margin * std::max(worst, 1e-6f);
-      if (prune)
-        accepted &= beam.admissible_mask(bins.data(), count, worst, allowance);
+      uint32_t eligible = UINT32_MAX;
+      if (stopping->best.size() == stopping->k && stopping->expanded >= 10) {
+        const float worst = stopping->best.back();
+        const float allowance = stopping->margin * std::max(worst, 1e-6f);
+        eligible =
+            beam.admissible_mask<true>(bins.data(), count, worst, allowance);
+      }
+      uint32_t accepted =
+          visited->unvisited_batch<true>(ids, distances, count, eligible);
 
       while (accepted) {
         const unsigned i = __builtin_ctz(accepted);

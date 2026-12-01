@@ -21,11 +21,89 @@
 #include <gtest/gtest.h>
 #include <turbo/distance/common/quantized_graph_distance.h>
 #include <turbo/distance/common/quantized_graph_kernels.h>
+#include <turbo/distance/common/quantized_graph_router.h>
 #if RABITQ_SUPPORTED
 #include <rabitqlib/fastscan/fastscan.hpp>
 #endif
 
 namespace zvec::turbo {
+
+TEST(QuantizedGraphKernels, RouterDispatchMatchesScalar) {
+  EXPECT_EQ(nullptr, quantized_graph_router_kernels(0));
+  EXPECT_EQ(nullptr, quantized_graph_router_kernels(63));
+  EXPECT_EQ(nullptr, quantized_graph_router_kernels(16448));
+  if (!quantized_graph_search_supported()) {
+    EXPECT_EQ(nullptr, quantized_graph_router_kernels(64));
+    return;
+  }
+
+  std::mt19937 random(80);
+  for (size_t stride : {64, 128, 384, 512, 768, 1024, 1088, 16384}) {
+    SCOPED_TRACE(stride);
+    const auto *kernels = quantized_graph_router_kernels(stride);
+    ASSERT_NE(nullptr, kernels);
+    QuantizedGraphRouterCenters centers;
+    centers.codes.resize(16 * stride);
+    for (auto &code : centers.codes) code = static_cast<uint8_t>(random());
+    std::vector<float> input(stride), mean(stride);
+    for (size_t i = 0; i < stride; ++i) {
+      mean[i] = int(random() % 32);
+      input[i] = mean[i] + (int(random() % 255) - 127) * .5f;
+    }
+    input[0] = mean[0] + 63.5f;
+    QuantizedGraphRouterQuery q;
+    for (size_t projected : {stride, stride - 1, stride - 15}) {
+      ASSERT_TRUE(
+          kernels->prepare(input.data(), mean.data(), projected, stride, q));
+      ASSERT_EQ(.5f, q.scale);
+      ASSERT_EQ(stride, q.codes.size());
+      int32_t sum = 0;
+      for (size_t d = 0; d < stride; ++d) {
+        int code = d < projected ? int((input[d] - mean[d]) * 2) : 0;
+        ASSERT_EQ(code, q.codes[d]);
+        sum += code;
+      }
+      ASSERT_EQ(sum, q.code_sum);
+      for (size_t row = 0; row < 16; ++row) {
+        centers.offset[row] = float(int(row) - 6) / 13;
+        centers.scale[row] = float(row + 1) / 7;
+        centers.mean_dot[row] = float(row) / 11;
+      }
+      for (const bool cosine : {false, true}) {
+        for (size_t count : {1, 15, 16}) {
+          std::array<float, 16> scores;
+          kernels->score(centers, q, stride, count, 1.25f, cosine,
+                         scores.data());
+          for (size_t row = 0; row < 16; ++row) {
+            if (row >= count) {
+              ASSERT_EQ(std::numeric_limits<float>::infinity(), scores[row]);
+              continue;
+            }
+            int32_t dot = 0;
+            for (size_t d = 0; d < stride; ++d)
+              dot += int32_t(centers.codes[row * stride + d]) * q.codes[d];
+            const float residual = std::fma(centers.scale[row], float(dot),
+                                            centers.offset[row] * sum);
+            const float value =
+                std::fma(q.scale * 1.25f * (cosine ? 1.f : -2.f), residual,
+                         centers.mean_dot[row]);
+            ASSERT_EQ(cosine ? -value : value, scores[row]);
+          }
+        }
+      }
+    }
+    ASSERT_TRUE(kernels->prepare(mean.data(), mean.data(), stride, stride, q));
+    EXPECT_EQ(0.f, q.scale);
+    EXPECT_EQ(0, q.code_sum);
+    for (size_t bad : {size_t{0}, stride - 2}) {
+      input[bad] = std::numeric_limits<float>::quiet_NaN();
+      EXPECT_FALSE(
+          kernels->prepare(input.data(), mean.data(), stride - 1, stride, q));
+      input[bad] = mean[bad];
+    }
+  }
+}
+
 
 TEST(QuantizedGraphKernels, WideDotMatchesReferenceIncludingTails) {
   std::mt19937 random(72);
