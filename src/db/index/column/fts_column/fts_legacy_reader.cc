@@ -16,6 +16,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <roaring/roaring.h>
@@ -39,6 +41,18 @@ Status ReadError(const rocksdb::Status &status) {
 
 Status Exhausted() {
   return {StatusCode::RESOURCE_EXHAUSTED, "Legacy FTS read workspace exceeded"};
+}
+
+// One owned key serves every cursor of a decoded term, including positions.
+constexpr size_t kDocKeySuffix = 1 + sizeof(uint32_t);
+
+bool ChargeTerm(size_t key_size, size_t value_size, size_t *remaining) {
+  if (*remaining < kDocKeySuffix || key_size > *remaining - kDocKeySuffix ||
+      value_size > *remaining - kDocKeySuffix - key_size) {
+    return false;
+  }
+  *remaining -= kDocKeySuffix + key_size + value_size;
+  return true;
 }
 
 Status ValidatePacked(std::string_view bytes) {
@@ -134,7 +148,17 @@ class LegacyFtsReader::Term final : public FtsReadTerm,
   }
   std::shared_ptr<const LegacyFtsReader> owner_;
   std::shared_ptr<SideLease> side_;
-  std::string key_;
+  std::string_view name() const {
+    return {key_.data(), key_.size() - kDocKeySuffix};
+  }
+  // The prefix and storage never move after decode. Hold key_mutex_ while
+  // updating the suffix and until RocksDB has consumed the borrowed slice.
+  rocksdb::Slice doc_key(uint32_t doc) const {
+    store_uint32_big_endian(doc, key_.data() + key_.size() - sizeof(doc));
+    return key_;
+  }
+  mutable std::mutex key_mutex_;
+  mutable std::string key_;
   std::shared_ptr<rocksdb::PinnableSlice> value_;
   std::shared_ptr<roaring_bitmap_t> bitmap_;
   uint64_t df_{0};
@@ -194,13 +218,16 @@ class LegacyFtsReader::Posting final : public FtsReadPosting {
     const auto &source = term_->owner_->source_;
     auto *tf_cf = term_->side_->active ? source.frequencies : nullptr;
     auto *length_cf = term_->side_->active ? source.lengths : nullptr;
-    auto tf = read_u32(tf_cf, make_doc_term_key(term_->key_, doc_));
+    Result<uint32_t> tf = 1u;
+    if (tf_cf) {
+      std::lock_guard lock(term_->key_mutex_);
+      tf = read_u32(tf_cf, term_->doc_key(doc_));
+    }
     if (!tf) {
       return tl::make_unexpected(status_ = tf.error());
     }
-    std::string key(sizeof(doc_), '\0');
-    std::memcpy(key.data(), &doc_, sizeof(doc_));
-    auto length = read_u32(length_cf, key);
+    auto length = read_u32(
+        length_cf, {reinterpret_cast<const char *>(&doc_), sizeof(doc_)});
     if (!length) {
       return tl::make_unexpected(status_ = length.error());
     }
@@ -223,7 +250,7 @@ class LegacyFtsReader::Posting final : public FtsReadPosting {
 
  private:
   Result<uint32_t> read_u32(rocksdb::ColumnFamilyHandle *cf,
-                            const std::string &key) {
+                            const rocksdb::Slice &key) {
     // Preserve the existing explicit null-CF reader/transient contract.
     // An actual I/O failure is not a default value.
     if (!cf) {
@@ -331,12 +358,13 @@ Result<FtsReadTerm::Ptr> LegacyFtsReader::decode(
   if (value->empty()) {
     return tl::make_unexpected(Corrupt());
   }
-  if (value->size() > kFtsLegacyValueBudget) {
+  size_t remaining = kFtsLegacyValueBudget;
+  if (!ChargeTerm(key.size(), value->size(), &remaining)) {
     return tl::make_unexpected(Exhausted());
   }
   auto term = std::make_shared<Term>();
   term->owner_ = shared_from_this();
-  term->key_.assign(key);
+  term->key_ = make_doc_term_key(key, 0);
   term->value_ = std::move(value);
   if (BitPackedPostingList::is_bitpacked_format(term->value_->data(),
                                                 term->value_->size())) {
@@ -369,8 +397,9 @@ Result<FtsReadTerm::Ptr> LegacyFtsReader::decode(
     auto *max_cf = term->side_->active ? source_.max_tf : nullptr;
     if (max_cf && source_.lengths && source_.frequencies) {
       std::string max_value;
-      auto status = source_.context->db_->Get(source_.context->read_opts_,
-                                              max_cf, term->key_, &max_value);
+      auto status = source_.context->db_->Get(
+          source_.context->read_opts_, max_cf,
+          rocksdb::Slice(key.data(), key.size()), &max_value);
       if (!status.ok() && !status.IsNotFound()) {
         return tl::make_unexpected(ReadError(status));
       }
@@ -426,7 +455,7 @@ Result<std::vector<FtsReadTerm::Ptr>> LegacyFtsReader::lookup_many(
   }
   std::vector<FtsReadTerm::Ptr> unique;
   unique.reserve(keys.size());
-  size_t retained = 0;
+  size_t remaining = kFtsLegacyValueBudget;
   for (size_t i = 0; i < keys.size(); ++i) {
     if (statuses[i].IsNotFound()) {
       unique.push_back(nullptr);
@@ -435,10 +464,9 @@ Result<std::vector<FtsReadTerm::Ptr>> LegacyFtsReader::lookup_many(
     if (!statuses[i].ok()) {
       return tl::make_unexpected(ReadError(statuses[i]));
     }
-    if (values[i].size() > kFtsLegacyValueBudget - retained) {
+    if (!ChargeTerm(keys[i].size(), values[i].size(), &remaining)) {
       return tl::make_unexpected(Exhausted());
     }
-    retained += values[i].size();
     auto term =
         decode(std::string_view(keys[i].data(), keys[i].size()),
                std::make_shared<rocksdb::PinnableSlice>(std::move(values[i])));
@@ -460,47 +488,58 @@ Result<std::vector<FtsReadPosition::Ptr>> LegacyFtsReader::positions(
   // Deduplicate storage reads, but preserve an independent logical cursor for
   // each repeated phrase term. Values stay pinned; decoded vectors are not
   // built.
-  std::unordered_map<std::string, size_t> seen;
-  std::vector<std::string> keys;
+  // Key order also gives overlapping batches a consistent locking order.
+  std::map<std::string_view, size_t> seen;
+  std::vector<const Term *> unique;
   std::vector<size_t> slots;
   for (const auto &handle : terms) {
-    auto term = std::dynamic_pointer_cast<Term>(handle.term);
+    const auto *term = dynamic_cast<const Term *>(handle.term.get());
     if (!term || term->owner_.get() != this) {
       return tl::make_unexpected(
           Status::InvalidArgument("Foreign FTS term handle"));
     }
-    auto [found, inserted] = seen.emplace(term->key_, keys.size());
+    auto [found, inserted] = seen.emplace(term->name(), unique.size());
     if (inserted) {
-      keys.push_back(make_doc_term_key(term->key_, doc));
+      unique.push_back(term);
     }
     slots.push_back(found->second);
   }
-  std::vector<rocksdb::Slice> slices;
-  for (const auto &key : keys) {
-    slices.emplace_back(key);
-  }
-  std::vector<rocksdb::ColumnFamilyHandle *> cfs(keys.size(),
-                                                 source_.positions);
-  std::vector<rocksdb::PinnableSlice> values(keys.size());
-  std::vector<rocksdb::Status> statuses(keys.size());
-  if (!keys.empty()) {
-    source_.context->db_->MultiGet(source_.context->read_opts_, keys.size(),
-                                   cfs.data(), slices.data(), values.data(),
-                                   statuses.data());
+  std::vector<rocksdb::PinnableSlice> values(unique.size());
+  std::vector<rocksdb::Status> statuses(unique.size());
+  if (!unique.empty()) {
+    auto &ctx = *source_.context;
+    if (unique.size() == 1) {
+      const auto &term = *unique.front();
+      std::lock_guard lock(term.key_mutex_);
+      statuses[0] = ctx.db_->Get(ctx.read_opts_, source_.positions,
+                                 term.doc_key(doc), &values[0]);
+    } else {
+      std::vector<std::unique_lock<std::mutex>> locks;
+      std::vector<rocksdb::Slice> slices(unique.size());
+      std::vector<rocksdb::ColumnFamilyHandle *> cfs(unique.size(),
+                                                     source_.positions);
+      locks.reserve(unique.size());
+      for (const auto &entry : seen) {
+        const auto slot = entry.second;
+        locks.emplace_back(unique[slot]->key_mutex_);
+        slices[slot] = unique[slot]->doc_key(doc);
+      }
+      ctx.db_->MultiGet(ctx.read_opts_, unique.size(), cfs.data(),
+                        slices.data(), values.data(), statuses.data());
+    }
   }
   std::vector<std::shared_ptr<rocksdb::PinnableSlice>> pinned;
-  size_t retained = 0;
-  for (size_t i = 0; i < keys.size(); ++i) {
+  size_t remaining = kFtsLegacyValueBudget;
+  for (size_t i = 0; i < unique.size(); ++i) {
     if (!statuses[i].ok()) {
       return tl::make_unexpected(ReadError(statuses[i]));
     }
     if (values[i].empty()) {
       return tl::make_unexpected(Corrupt());
     }
-    if (values[i].size() > kFtsLegacyValueBudget - retained) {
+    if (!ChargeTerm(unique[i]->name().size(), values[i].size(), &remaining)) {
       return tl::make_unexpected(Exhausted());
     }
-    retained += values[i].size();
     pinned.push_back(
         std::make_shared<rocksdb::PinnableSlice>(std::move(values[i])));
   }

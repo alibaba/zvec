@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <future>
 #include <map>
 #include <queue>
 #include <sstream>
@@ -196,6 +197,73 @@ TEST_F(FtsReaderTest, RepeatedPhraseTermsShareStorageAndAdvanceIndependently) {
   EXPECT_EQ(0u, (*first)->next().value());
   EXPECT_EQ(2u, (*first)->next().value());
   EXPECT_EQ(0u, (*last)->next().value());
+}
+
+TEST_F(FtsReaderTest, LongLegacyKeysRetainTheirPrefixAcrossPositionReads) {
+  const std::string long_key((1u << 20) + 1, 'q');
+  ASSERT_TRUE(legacy_->insert("text", 0, long_key + " word " + long_key).ok());
+  ASSERT_TRUE(legacy_->insert("text", 1, "word " + long_key).ok());
+  ASSERT_TRUE(legacy_->flush().ok());
+  auto column = legacy_->get("text");
+  auto *ctx = column->ctx();
+  auto reader = LegacyFtsReader::Create(
+      {ctx, nullptr, column->postings_cf(), column->positions_cf(),
+       ctx->get_cf(std::string("text") + kFtsTfSuffix), nullptr,
+       ctx->get_cf(std::string("text") + kFtsDocLenSuffix)},
+      std::make_shared<BM25Scorer>());
+  ASSERT_TRUE(reader);
+  auto terms = (*reader)->lookup_many({long_key, "word", long_key});
+  ASSERT_TRUE(terms);
+  ASSERT_EQ((*terms)[0], (*terms)[2]);
+  auto read_row = [&](uint32_t row) {
+    auto posting = (*terms)[0]->postings();
+    if (!posting) {
+      return false;
+    }
+    auto found = (*posting)->advance(row);
+    if (!found || *found != row) {
+      return false;
+    }
+    std::vector<FtsPhraseTerm> phrase{{(*terms)[row], nullptr},
+                                      {(*terms)[1 - row], nullptr},
+                                      {(*terms)[0], nullptr}};
+    for (int i = 0; i < 12; ++i) {
+      auto payload = (*posting)->payload();
+      auto positions = (*reader)->positions(phrase, row);
+      if (!payload || payload->tf != 2 - row || payload->length != 3 - row ||
+          !positions) {
+        return false;
+      }
+      for (size_t j = 0; j < phrase.size(); ++j) {
+        bool is_long = phrase[j].term == (*terms)[0];
+        auto first = (*positions)[j]->next();
+        if (!first || *first != (is_long ? row : 1 - row)) {
+          return false;
+        }
+        auto next = (*positions)[j]->next();
+        if (!next || *next != (is_long && row == 0 ? std::optional<uint32_t>{2}
+                                                   : std::nullopt)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  // Two overlapping phrases use the same term handles in opposite orders.
+  auto first = std::async(std::launch::async, read_row, 0u);
+  EXPECT_TRUE(read_row(1));
+  EXPECT_TRUE(first.get());
+
+  auto posting = std::make_shared<rocksdb::PinnableSlice>();
+  ASSERT_TRUE(
+      ctx->db_
+          ->Get(ctx->read_opts_, column->postings_cf(), "word", posting.get())
+          .ok());
+  // The value fits on its own; its retained composite key crosses the cap.
+  std::string oversized(kFtsLegacyValueBudget - posting->size(), 'x');
+  auto rejected = (*reader)->decode(oversized, std::move(posting));
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, rejected.error().code());
 }
 
 TEST_F(FtsReaderTest, WritingPhraseReusesPositionedPostings) {

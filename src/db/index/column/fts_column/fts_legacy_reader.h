@@ -32,7 +32,8 @@ struct LegacyFtsSource {
 };
 
 // The legacy adapter retains complete RocksDB values. Its budget limits
-// retained values, not RocksDB's temporary allocation during Get/MultiGet.
+// retained values and composite lookup keys. RocksDB manages its own
+// temporary allocations during Get/MultiGet.
 class LegacyFtsReader final
     : public FtsSegmentReader,
       public std::enable_shared_from_this<LegacyFtsReader> {
