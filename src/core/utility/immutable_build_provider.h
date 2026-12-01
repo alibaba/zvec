@@ -27,21 +27,24 @@ class ImmutableBuildVectorProvider final : public IndexProvider {
     if (retained != 0) return retained;
     if (!lifetime) return IndexError_NotImplemented;
     auto view = std::make_shared<ImmutableBuildVectorProvider>(source);
-    view->vectors_.resize(view->count_);
-    // main's provider API already returns stable mapped records. Looking up
-    // every dense key once also validates positional eligibility without
-    // relying on iterator pointers or introducing a new iterator protocol.
-    for (size_t key = 0; key < view->count_; ++key) {
-      IndexStorage::MemoryBlock block;
-      const int ret = source->get_vector(key, block);
-      if (ret != 0) {
-        if (ret == -1 || ret == IndexError_NoExist)
-          return IndexError_NotImplemented;
-        return ret;
-      }
-      if (!block.data()) return IndexError_ReadData;
-      view->vectors_[key] = block.data();
+    view->vectors_.resize(view->count_, nullptr);
+    auto iterator = source->create_iterator();
+    if (!iterator) return IndexError_Runtime;
+    size_t seen = 0;
+    for (; iterator->is_valid(); iterator->next()) {
+      if (iterator->status() != 0) return iterator->status();
+      const uint64_t key = iterator->key();
+      if (iterator->status() != 0) return iterator->status();
+      if (key >= view->vectors_.size() || view->vectors_[key])
+        return IndexError_NotImplemented;
+      const void *data = iterator->data();
+      if (iterator->status() != 0) return iterator->status();
+      if (!data) return IndexError_ReadData;
+      view->vectors_[key] = data;
+      ++seen;
     }
+    if (iterator->status() != 0) return iterator->status();
+    if (seen != view->count_) return IndexError_NotImplemented;
     view->lifetime_ = std::move(lifetime);
     view->active_ = true;
     *out = std::move(view);

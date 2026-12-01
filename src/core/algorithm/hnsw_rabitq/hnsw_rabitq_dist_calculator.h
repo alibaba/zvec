@@ -14,7 +14,6 @@
 #pragma once
 
 #include <new>
-#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include "zvec/core/framework/index_meta.h"
 #include "zvec/core/framework/index_metric.h"
 #include "zvec/core/framework/index_provider.h"
@@ -225,7 +224,7 @@ class HnswRabitqAddDistCalculator {
 
   int get_vectors(const node_id_t *ids, uint32_t count,
                   std::vector<IndexStorage::MemoryBlock> &vec_blocks) try {
-    ailego::BudgetedVector<key_t> keys;
+    std::vector<key_t> keys;
     return get_vectors(ids, count, vec_blocks, keys);
   } catch (const std::bad_alloc &) {
     set_error(IndexError_NoMemory);
@@ -236,7 +235,7 @@ class HnswRabitqAddDistCalculator {
   // the end of the search, rather than retained by an idle cached context.
   int get_vectors(const node_id_t *ids, uint32_t count,
                   std::vector<IndexStorage::MemoryBlock> &vec_blocks,
-                  ailego::BudgetedVector<key_t> &keys) try {
+                  std::vector<key_t> &keys) try {
     keys.resize(count);
     for (uint32_t i = 0; i < count; ++i) {
       keys[i] = entity_->get_key(ids[i]);

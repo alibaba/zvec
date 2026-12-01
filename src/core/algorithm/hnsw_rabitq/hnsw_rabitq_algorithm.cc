@@ -88,9 +88,9 @@ void HnswRabitqAlgorithm::select_entry_point(level_t level,
   auto &entity = ctx->get_entity();
   HnswRabitqAddDistCalculator &dc = ctx->dist_calculator();
   std::vector<IndexStorage::MemoryBlock> neighbor_vec_blocks;
-  ailego::BudgetedVector<key_t> keys;
-  ailego::BudgetedVector<float> dists;
-  ailego::BudgetedVector<const void *> neighbor_vecs;
+  std::vector<key_t> keys;
+  std::vector<float> dists;
+  std::vector<const void *> neighbor_vecs;
   while (true) {
     neighbor_vec_blocks.clear();
     const Neighbors neighbors = entity.get_neighbors(level, *entry_point);
@@ -185,11 +185,11 @@ void HnswRabitqAlgorithm::search_neighbors(level_t level,
   }
 
   candidates.emplace(*entry_point, *dist);
-  ailego::BudgetedVector<node_id_t> neighbor_ids;
+  std::vector<node_id_t> neighbor_ids;
   std::vector<IndexStorage::MemoryBlock> neighbor_vec_blocks;
-  ailego::BudgetedVector<key_t> keys;
-  ailego::BudgetedVector<float> dists;
-  ailego::BudgetedVector<const void *> neighbor_vecs;
+  std::vector<key_t> keys;
+  std::vector<float> dists;
+  std::vector<const void *> neighbor_vecs;
   while (!candidates.empty() && !ctx->reach_scan_limit()) {
     neighbor_vec_blocks.clear();
     auto top = candidates.begin();

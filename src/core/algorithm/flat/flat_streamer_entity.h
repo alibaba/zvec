@@ -339,6 +339,9 @@ class FlatStreamerEntity {
     bool is_valid() const override {
       return is_valid_;
     }
+    int status() const override {
+      return status_;
+    }
     //! Retrieve primary key
     uint64_t key() const override {
       return keys_[block_vector_index_];
@@ -366,6 +369,7 @@ class FlatStreamerEntity {
     uint32_t block_vector_index_{0u};
     uint32_t block_vector_count_{0u};
     bool is_valid_{true};
+    int status_{0};
   };
 
   //! Retrive storage segment by index
