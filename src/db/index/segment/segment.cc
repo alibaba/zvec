@@ -337,7 +337,7 @@ class SegmentImpl : public Segment,
   Status init_memory_components();
   Status finish_memory_components();
 
-  void fresh_persist_block_offset();
+  void fresh_persist_block_offset(bool appended_blocks = false);
   void calculate_block_offsets();
   int find_persist_block_id(BlockType type, int segment_doc_id,
                             const std::string &col_name = "",
@@ -458,6 +458,9 @@ class SegmentImpl : public Segment,
   // A completed writer whose immutable replacement has not opened yet.
   // Retry the checkpoint before admitting another WAL record/write.
   bool finishing_memory_block_{false};
+  // The writing path appends immutable forward/vector blocks. Reset the
+  // prefix whenever metadata is rewritten; legacy opens start at zero.
+  size_t synced_block_count_{0};
   std::vector<BaseForwardStore::Ptr> persist_stores_;
 
   // Destroy native handles before releasing these pins. Reopened segments
@@ -2788,7 +2791,11 @@ Status SegmentImpl::flush_checkpoint(bool durable) {
     if (durable) {
       auto status = flush_checkpoint_indexes();
       CHECK_RETURN_STATUS(status);
-      return sync_checkpoint();
+      status = sync_checkpoint();
+      if (status.ok()) {
+        synced_block_count_ = segment_meta_->persisted_blocks().size();
+      }
+      return status;
     }
     return Status::OK();
   }
@@ -2954,6 +2961,9 @@ Status SegmentImpl::flush_checkpoint(bool durable) {
     return s;
   }
   committed = true;
+  if (durable || epoch) {
+    synced_block_count_ = segment_meta_->persisted_blocks().size();
+  }
   if (delete_snapshot_path_suffix != UINT32_MAX) {
     delete_store_->checkpoint_committed();
   }
@@ -4550,7 +4560,10 @@ Status SegmentImpl::drop_column(const std::string &column_name) {
 ////////////////////////////////////////////////////////////////////////////////////
 
 
-void SegmentImpl::fresh_persist_block_offset() {
+void SegmentImpl::fresh_persist_block_offset(bool appended_blocks) {
+  if (!appended_blocks) {
+    synced_block_count_ = 0;
+  }
   // Clear
   for (size_t i = 0; i <= static_cast<size_t>(BlockType::VECTOR_INDEX_QUANTIZE);
        ++i) {
@@ -5738,7 +5751,7 @@ Status SegmentImpl::finish_memory_components() {
   memory_vector_block_ids_.clear();
   quant_memory_vector_block_ids_.clear();
 
-  fresh_persist_block_offset();
+  fresh_persist_block_offset(true);
   return Status::OK();
 }
 
@@ -5759,7 +5772,17 @@ Status SegmentImpl::flush_checkpoint_indexes() {
 }
 
 Status SegmentImpl::sync_checkpoint(uint32_t delete_suffix, bool immutable) {
-  for (const auto &block : segment_meta_->persisted_blocks()) {
+  const auto &blocks = segment_meta_->persisted_blocks();
+  // Sealed/DDL candidates may have rewritten any block. The current writer
+  // can reuse its durable prefix once authority exists. Replay starts with
+  // an empty prefix so its first checkpoint includes all prior dependencies.
+  const size_t first = !immutable && synced_block_count_ <= blocks.size() &&
+                               version_manager_ &&
+                               version_manager_->uses_commit_record()
+                           ? synced_block_count_
+                           : 0;
+  for (size_t i = first; i < blocks.size(); ++i) {
+    const auto &block = blocks[i];
     std::string file;
     if (block.type() == BlockType::SCALAR) {
       file = FileHelper::MakeForwardBlockPath(seg_path_, block.id(),

@@ -1186,6 +1186,45 @@ TEST_P(FtsSegmentPublicationTest,
   EXPECT_TRUE(recovered_deletes->is_deleted(100));
 }
 
+TEST_P(FtsSegmentPublicationTest, ReopenedWriterConfirmsDurableBlocksOnce) {
+  ASSERT_TRUE(segment_->migrate_fts_writer().ok());
+  auto meta = versions_->get_current_version().writing_segment_meta();
+  segment_.reset();
+  auto opened =
+      Segment::Open(path_, schema_, *meta, ids_, deletes_, versions_,
+                    SegmentOptions{false, GetParam(), 64 * 1024 * 1024});
+  ASSERT_TRUE(opened) << opened.error().message();
+  segment_ = std::move(*opened);
+#ifndef _WIN32
+  std::string forward;
+  for (const auto &block : meta->persisted_blocks()) {
+    if (block.type() == BlockType::SCALAR) {
+      forward = FileHelper::MakeForwardBlockPath(path_, meta->id(), block.id(),
+                                                 !GetParam());
+      break;
+    }
+  }
+  ASSERT_FALSE(forward.empty());
+  // POSIX allows renaming the open forward file. These empty checkpoints do
+  // not publish a manifest; the original inode remains available throughout.
+  const auto held = forward + ".held";
+  for (bool confirmed : {false, true}) {
+    std::error_code error;
+    std::filesystem::rename(forward, held, error);
+    ASSERT_FALSE(error) << error.message();
+    auto status = segment_->checkpoint_for_fts();
+    std::filesystem::rename(held, forward, error);
+    ASSERT_FALSE(error) << error.message();
+    EXPECT_EQ(confirmed, status.ok()) << status.message();
+    ASSERT_TRUE(segment_->checkpoint_for_fts().ok());
+  }
+#endif
+  ASSERT_TRUE(segment_->checkpoint_for_fts().ok());
+  insert("after", "after");
+  ASSERT_TRUE(segment_->flush().ok());
+  EXPECT_EQ(3u, segment_->meta()->writing_fts_checkpoint()->row_frontier);
+}
+
 TEST_P(FtsSegmentPublicationTest,
        ForwardReopenFailureCanRetryWithoutOverwritingSourceRows) {
   const auto block = *segment_->meta()->writing_forward_block();
