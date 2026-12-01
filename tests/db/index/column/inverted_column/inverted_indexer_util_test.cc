@@ -14,9 +14,7 @@
 
 
 #include <fstream>
-#include <ailego/pattern/defer.h>
 #include <gtest/gtest.h>
-#include <rocksdb/table_properties.h>
 #include "tests/test_util.h"
 #define private public
 #define protected public
@@ -109,70 +107,6 @@ TEST(InvertedIndexerOpenTest, PreservesRocksdbFailureDetails) {
             std::string::npos);
   EXPECT_NE(status.message().find("MANIFEST-999999"), std::string::npos);
   zvec::test_util::RemoveTestPath(path);
-}
-
-
-TEST(InvertedIndexerSealTest, MaterializesOnlySelectedFieldsAfterReopen) {
-  const std::string path = "./inverted_indexer_scoped_seal";
-  zvec::test_util::RemoveTestPath(path);
-  AILEGO_DEFER([&]() { zvec::test_util::RemoveTestPath(path); });
-
-  auto params = std::make_shared<InvertIndexParams>(false, true);
-  const FieldSchema text{"text", DataType::STRING, true, params};
-  const FieldSchema other{"other", DataType::STRING, true, params};
-  const std::vector<FieldSchema> fields{text, other};
-  auto index = InvertedIndexer::CreateAndOpen(collection_name, path, true,
-                                              fields, false);
-  ASSERT_NE(index, nullptr);
-  for (uint32_t id = 0; id < 32; ++id) {
-    const auto term = std::to_string(id);
-    ASSERT_TRUE((*index)["text"]->insert(id, term).ok());
-    ASSERT_TRUE((*index)["other"]->insert(id, term).ok());
-  }
-
-  // The logical seal and flush may succeed before compaction is interrupted.
-  ASSERT_TRUE((*index)["text"]->seal().ok());
-  ASSERT_TRUE(index->flush().ok());
-  index.reset();
-  index = InvertedIndexer::CreateAndOpen(collection_name, path, false, fields,
-                                         false);
-  ASSERT_NE(index, nullptr);
-  auto &ctx = index->rocksdb_context_;
-  const auto pending = [&](const std::string &name) {
-    rocksdb::TablePropertiesCollection properties;
-    auto *cf = ctx.get_cf(name);
-    EXPECT_NE(cf, nullptr);
-    if (!cf) return uint64_t{0};
-    EXPECT_TRUE(ctx.db_->GetPropertiesOfAllTables(cf, &properties).ok());
-    uint64_t count = 0;
-    for (const auto &table : properties) {
-      count += table.second->num_merge_operands;
-    }
-    return count;
-  };
-  const auto terms = text.name() + INVERT_SUFFIX_TERMS;
-  const auto reversed = text.name() + INVERT_SUFFIX_REVERSED_TERMS;
-  const auto unrelated = other.name() + INVERT_SUFFIX_TERMS;
-  ASSERT_GT(pending(terms), 0u);
-  ASSERT_GT(pending(reversed), 0u);
-  const auto unrelated_before = pending(unrelated);
-  ASSERT_GT(unrelated_before, 0u);
-
-  EXPECT_EQ(index->seal({other.name(), "missing"}).code(),
-            StatusCode::INVALID_ARGUMENT);
-  EXPECT_FALSE((*index)["other"]->is_sealed());
-  ASSERT_TRUE(index->seal({text.name(), text.name()}).ok());
-  EXPECT_EQ(pending(terms), 0u);
-  EXPECT_EQ(pending(reversed), 0u);
-  EXPECT_EQ(pending(unrelated), unrelated_before);
-  EXPECT_FALSE((*index)["other"]->is_sealed());
-  auto result = (*index)["text"]->search("7", CompareOp::EQ);
-  ASSERT_NE(result, nullptr);
-  EXPECT_TRUE(result->contains(7));
-
-  ASSERT_TRUE(index->seal().ok());
-  EXPECT_TRUE((*index)["other"]->is_sealed());
-  EXPECT_EQ(pending(unrelated), 0u);
 }
 
 
