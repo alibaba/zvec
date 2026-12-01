@@ -32,11 +32,7 @@ class FtsMergeBudget {
     if (source_workspace > FtsSourceWorkspaceBound(false)) {
       return false;
     }
-    // A full-sized legacy posting may also retain its key and iterator state.
-    // Allow this bounded overhead for the two 64 MiB slots so even the
-    // largest readable legacy values can participate in a two-way merge.
-    const auto charge =
-        std::min(source_workspace + kInputBytes, kFtsLegacyValueBudget);
+    const auto charge = source_workspace + kInputBytes;
     if (remaining_ < charge) {
       return false;
     }
@@ -45,7 +41,10 @@ class FtsMergeBudget {
   }
 
  private:
-  uint64_t remaining_{128 * 1024 * 1024};
+  // Two 64 MiB posting slots and their cursor/array bookkeeping. Long keys
+  // share this same total with values, including the key pinned by RocksDB.
+  uint64_t remaining_{
+      2 * (kFtsLegacyValueBudget + kFtsLegacyCursorWorkspace + kInputBytes)};
 };
 
 // Inputs follow the forward scan order. Deletions use that concatenated row

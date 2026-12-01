@@ -20,16 +20,18 @@ namespace zvec::fts {
 
 class FtsColumnIndexer;
 
-// Shared by source validation and compaction planning. Planning uses the
-// sealed format's upper bound; an opened legacy source can reserve less.
-constexpr uint64_t kFtsLegacyKeyBudget = 1024 * 1024;
+// The legacy decoder bounds its composite position key and value together.
+// Its RocksDB input iterator can retain a second copy of the key.
 constexpr uint64_t kFtsLegacyCursorWorkspace = 64 * 1024;
 constexpr uint64_t kFtsCustomTermWorkspace = 1024 * 1024;
 constexpr uint64_t FtsSourceWorkspaceBound(bool custom) {
   return custom ? kFtsCustomTermWorkspace
-                : kFtsLegacyCursorWorkspace + kFtsLegacyValueBudget +
-                      4 * kFtsLegacyKeyBudget;
+                : kFtsLegacyCursorWorkspace + 2 * kFtsLegacyValueBudget;
 }
+// A fully flushed sealed postings CF can give a tighter bound from SST
+// metadata alone. Otherwise planning reserves the maximum readable head.
+uint64_t LegacyFtsWorkspaceBound(
+    const std::shared_ptr<FtsColumnIndexer> &field);
 
 // Merge/rewrite-facing seam: no RocksDB keys, encoded posting values, or
 // container sections escape to the reducer. A term pins its source generation.

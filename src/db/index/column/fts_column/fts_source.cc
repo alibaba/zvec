@@ -15,6 +15,7 @@
 #include "fts_source.h"
 #include <algorithm>
 #include <mutex>
+#include <rocksdb/table_properties.h>
 #include "db/index/common/manifest_codec.h"
 #include "posting/bitpacked_posting_list.h"
 #include "fts_column_indexer.h"
@@ -54,6 +55,7 @@ class LegacyTerms final : public FtsSourceTerms {
  private:
   std::shared_ptr<const LegacyFieldSource> source_;
   struct PinnedValue {
+    std::shared_ptr<RocksdbContext> context;
     std::unique_ptr<rocksdb::Iterator> iterator;
     rocksdb::PinnableSlice value;
   };
@@ -241,8 +243,9 @@ LegacyTerms::LegacyTerms(std::shared_ptr<const LegacyFieldSource> source)
 
 std::shared_ptr<LegacyTerms::PinnedValue> LegacyTerms::new_pin() const {
   auto pin = std::make_shared<PinnedValue>();
-  pin->iterator.reset(source_->context_->db_->NewIterator(
-      source_->context_->read_opts_, source_->postings_));
+  pin->context = source_->context_;
+  pin->iterator.reset(pin->context->db_->NewIterator(pin->context->read_opts_,
+                                                     source_->postings_));
   return pin;
 }
 
@@ -276,10 +279,9 @@ Result<std::optional<FtsSourceTerm>> LegacyTerms::next() {
     }
     return std::optional<FtsSourceTerm>{};
   }
-  // RocksDB may materialize a large value internally before this check. Limit
-  // retained key/value work here, as for the existing legacy query adapter.
-  if (iterator->key().size() > kFtsLegacyKeyBudget ||
-      iterator->value().size() > source_->value_budget_) {
+  // RocksDB may materialize a large value internally before this check.
+  // The legacy decoder also checks the retained value and composite key.
+  if (iterator->value().size() > source_->value_budget_) {
     status_ = {StatusCode::RESOURCE_EXHAUSTED,
                "Legacy FTS source workspace exceeded"};
     return tl::make_unexpected(status_);
@@ -288,28 +290,33 @@ Result<std::optional<FtsSourceTerm>> LegacyTerms::next() {
                                                  iterator->value().size())) {
     return tl::make_unexpected(status_ = Corrupt());
   }
-  // The decoded term pins the existing iterator value, including when the
-  // caller advances the source before releasing its previous term.
-  workspace_limit_ = std::max(workspace_limit_, kFtsLegacyCursorWorkspace +
-                                                    iterator->value().size() +
-                                                    4 * iterator->key().size());
-  auto key = std::make_shared<const std::string>(iterator->key().ToString());
+  // Both the streamed dictionary key and decoded posting pin this iterator.
+  // next() leaves its slices in place if either outlives the current head.
+  const auto key = iterator->key();
   pin_->value.PinSlice(iterator->value(), nullptr);
   auto value = std::shared_ptr<rocksdb::PinnableSlice>(pin_, &pin_->value);
-  auto reader = source_->reader_->decode(*key, std::move(value));
+  auto reader = source_->reader_->decode(
+      std::string_view(key.data(), key.size()), std::move(value));
   if (!reader || !*reader) {
     return tl::make_unexpected(status_ = reader ? Corrupt() : reader.error());
   }
+  // One iterator key, one decoded position key (term + NUL + big-endian row)
+  // and one pinned value. decode() bounded the last two before allocation.
+  workspace_limit_ = std::max(
+      workspace_limit_, kFtsLegacyCursorWorkspace + iterator->value().size() +
+                            2 * uint64_t{key.size()} + 1 + sizeof(uint32_t));
   FtsSourceTerm term;
-  term.length = key->size();
+  term.length = key.size();
   term.reader = std::move(*reader);
-  term.bytes = [key](uint64_t offset, size_t count) -> Result<std::string> {
+  term.bytes = [pin = pin_](uint64_t offset,
+                            size_t count) -> Result<std::string> {
+    const auto pinned_key = pin->iterator->key();
     if (count > format::kDictionaryBlockBytes ||
-        !format::ValidRange(offset, count, key->size())) {
+        !format::ValidRange(offset, count, pinned_key.size())) {
       return tl::make_unexpected(
           Status::InvalidArgument("Invalid legacy FTS term range"));
     }
-    return key->substr(static_cast<size_t>(offset), count);
+    return std::string(pinned_key.data() + offset, count);
   };
   return std::optional<FtsSourceTerm>{std::move(term)};
 }
@@ -383,6 +390,44 @@ class CustomFieldSource final : public FtsFieldSource {
 };
 
 }  // namespace
+
+uint64_t LegacyFtsWorkspaceBound(
+    const std::shared_ptr<FtsColumnIndexer> &field) {
+  const uint64_t maximum = FtsSourceWorkspaceBound(false);
+  if (!field || !field->ctx() || !field->ctx()->db_ || !field->postings_cf()) {
+    return maximum;
+  }
+  auto *db = field->ctx()->db_.get();
+  auto *cf = field->postings_cf();
+  uint64_t count = 0;
+  for (const auto *property :
+       {&rocksdb::DB::Properties::kNumEntriesActiveMemTable,
+        &rocksdb::DB::Properties::kNumEntriesImmMemTables,
+        &rocksdb::DB::Properties::kNumBlobFiles}) {
+    if (!db->GetIntProperty(cf, *property, &count) || count != 0) {
+      return maximum;
+    }
+  }
+  rocksdb::TablePropertiesCollection tables;
+  if (!db->GetPropertiesOfAllTables(cf, &tables).ok()) {
+    return maximum;
+  }
+  // Sealed legacy postings are materialized BitPacked values. The sums over
+  // their SSTs bound even the largest single head without opening data blocks.
+  uint64_t bytes = kFtsLegacyCursorWorkspace + 1 + sizeof(uint32_t);
+  for (const auto &entry : tables) {
+    const auto &table = entry.second;
+    if (!table || table->raw_key_size > (maximum - bytes) / 2) {
+      return maximum;
+    }
+    bytes += 2 * table->raw_key_size;
+    if (table->raw_value_size >= maximum - bytes) {
+      return maximum;
+    }
+    bytes += table->raw_value_size;
+  }
+  return bytes;
+}
 
 Result<FtsFieldSource::Ptr> OpenLegacyFtsFieldSource(
     std::shared_ptr<FtsColumnIndexer> field, uint64_t rows,

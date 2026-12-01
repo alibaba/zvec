@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 #include "db/common/constants.h"
+#include "fts_types.h"
 #include "fts_utils.h"
 
 namespace zvec::fts {
@@ -219,9 +220,10 @@ Status WriteTerms(RocksdbContext *context, const rocksdb::ReadOptions &options,
   std::unique_ptr<rocksdb::Iterator> position_values(
       context->db_->NewIterator(options, positions));
   for (dictionary->SeekToFirst(); dictionary->Valid(); dictionary->Next()) {
-    if (dictionary->key().size() > 1024 * 1024) {
+    const auto term = dictionary->key();
+    if (term.size() > kMaxTokenBytes) {
       return {StatusCode::RESOURCE_EXHAUSTED,
-              "Mutable FTS term exceeds workspace"};
+              "Mutable FTS term exceeds the token length limit"};
     }
     if (dictionary->value().size() != 4) {
       return Corrupt();
@@ -231,21 +233,33 @@ Status WriteTerms(RocksdbContext *context, const rocksdb::ReadOptions &options,
     if (maximum == 0) {
       return Corrupt();
     }
-    const std::string term = dictionary->key().ToString();
-    auto status = writer->begin_term(term);
+    // The dictionary iterator stays on this key until end_term has consumed
+    // all its bytes. Requests from the dictionary writer are block-sized.
+    auto status = writer->begin_term(
+        term.size(),
+        [term](uint64_t offset, size_t size) -> Result<std::string> {
+          if (size > format::kDictionaryBlockBytes ||
+              !format::ValidRange(offset, size, term.size())) {
+            return tl::make_unexpected(
+                Status::InvalidArgument("Invalid mutable FTS term range"));
+          }
+          return std::string(term.data() + offset, size);
+        });
     if (!status.ok()) {
       return WriterStatus(status);
     }
-    const std::string prefix = term + '\0';
-    const std::string first = make_doc_term_key(term, 0);
     // $MAX_TF supplies the canonical term order. A raw $TF scan cannot group
     // binary terms by decoded key: NUL-containing terms can interleave with
-    // a shorter term's doc suffixes. Filter this prefix range by exact key
-    // length; the remaining four-byte big-endian row suffixes stay sorted.
-    for (postings->Seek(first);
-         postings->Valid() && postings->key().starts_with(prefix);
+    // a shorter term's doc suffixes. Seek using the borrowed term, then match
+    // the NUL delimiter and exact suffix length without building another key.
+    for (postings->Seek(term);
+         postings->Valid() && postings->key().starts_with(term);
          postings->Next()) {
-      if (postings->key().size() != term.size() + 5) {
+      const auto key = postings->key();
+      if (key.size() > term.size() && key[term.size()] != '\0') {
+        break;
+      }
+      if (key.size() - term.size() != 1 + sizeof(uint32_t)) {
         continue;
       }
       if (postings->value().size() != 4) {
@@ -257,9 +271,8 @@ Status WriteTerms(RocksdbContext *context, const rocksdb::ReadOptions &options,
         return Corrupt();
       }
       const uint32_t row =
-          decode_uint32_big_endian(postings->key().data() + prefix.size());
-      status =
-          WritePosting(position_values.get(), postings->key(), row, tf, writer);
+          decode_uint32_big_endian(key.data() + term.size() + 1);
+      status = WritePosting(position_values.get(), key, row, tf, writer);
       if (!status.ok()) {
         return status;
       }

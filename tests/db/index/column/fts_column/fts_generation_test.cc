@@ -830,6 +830,10 @@ TEST_F(FtsGenerationTest, LegacySourceExportsExactLengthsPresenceAndTerms) {
     auto position = (*positions)->next();
     ASSERT_TRUE(position && position->has_value());
     EXPECT_EQ(0, **position);
+    auto retained_key = std::move((**first).bytes);
+    first->reset();
+    positions->reset();
+    postings->reset();
     auto second = (*terms)->next();
     ASSERT_TRUE(second && second->has_value());
     auto beta = (**second).bytes(0, 4);
@@ -839,6 +843,12 @@ TEST_F(FtsGenerationTest, LegacySourceExportsExactLengthsPresenceAndTerms) {
     auto end = (*terms)->next();
     ASSERT_TRUE(end.has_value());
     EXPECT_FALSE(end->has_value());
+    second->reset();
+    terms->reset();
+    input->reset();
+    auto tail = retained_key(1, 4);
+    ASSERT_TRUE(tail) << tail.error().message();
+    EXPECT_EQ("lpha", *tail);
   }
 }
 
@@ -927,11 +937,15 @@ TEST_F(FtsGenerationTest, MixedMergeUsesForwardRowRankAndPhysicalScoringCount) {
 
 TEST(FtsMergeBudgetTest, AdmitsTwoMaximumReadableLegacyPostings) {
   fts::FtsMergeBudget budget;
-  const uint64_t largest = fts::FtsSourceWorkspaceBound(false);
-  EXPECT_GE(largest, 64u << 20);
-  EXPECT_TRUE(budget.add(largest));
-  EXPECT_TRUE(budget.add(largest));
+  const uint64_t posting =
+      fts::kFtsLegacyCursorWorkspace + fts::kFtsLegacyValueBudget;
+  EXPECT_TRUE(budget.add(posting));
+  EXPECT_TRUE(budget.add(posting));
   EXPECT_FALSE(budget.add(1));
+  // A long key can occupy both the decoder's slot and the RocksDB iterator.
+  fts::FtsMergeBudget large_keys;
+  EXPECT_TRUE(large_keys.add(fts::FtsSourceWorkspaceBound(false)));
+  EXPECT_FALSE(large_keys.add(posting));
 }
 
 TEST_F(FtsGenerationTest, ManySmallSourcesFitTheMergeWorkspace) {
@@ -952,6 +966,11 @@ TEST_F(FtsGenerationTest, ManySmallSourcesFitTheMergeWorkspace) {
       },
       fts::kFtsLegacyValueBudget, workspace_);
   ASSERT_TRUE(legacy.has_value());
+  auto legacy_field = source_->get("title");
+  ASSERT_TRUE(legacy_field->ctx()->flush().ok());
+  const auto planned = fts::LegacyFtsWorkspaceBound(legacy_field);
+  EXPECT_GE(planned, (*legacy)->term_workspace_limit());
+  EXPECT_LT(planned, 1u << 20);
   for (size_t count : {8u, 65u, 129u}) {
     SCOPED_TRACE(count);
     std::vector<fts::FtsFieldSource::Ptr> inputs(

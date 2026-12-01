@@ -1671,6 +1671,7 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
 
   std::vector<Segment::Ptr> current_group;
   fts::FtsMergeBudget fts_budget;
+  const auto fts_fields = schema->fts_fields();
   current_physical_doc_count = 0;
   current_live_doc_count = 0;
 
@@ -1685,6 +1686,16 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
             return block.type() == BlockType::FTS_INDEX && !block.fts_base_;
           });
       source_workspace = fts::FtsSourceWorkspaceBound(!legacy);
+      if (legacy && !fts_fields.empty()) {
+        // Fields are merged one at a time. Small legacy segments can share a
+        // task when their sealed posting tables prove a tighter head bound.
+        source_workspace = 0;
+        for (const auto &field : fts_fields) {
+          source_workspace = std::max(source_workspace,
+                                      fts::LegacyFtsWorkspaceBound(
+                                          seg->get_fts_indexer(field->name())));
+        }
+      }
     }
     const bool workspace_full = custom_fts && !fts_budget.add(source_workspace);
 

@@ -490,6 +490,77 @@ TEST_P(FtsSegmentPublicationTest, CollectionOptimizeCommitsCustomReplacement) {
   ASSERT_TRUE((*reopened)->close().ok());
 }
 
+TEST_P(FtsSegmentPublicationTest,
+       OptimizeMigratesLongTermsFromBothLegacyLayouts) {
+  const auto dir = path_ + "/legacy";
+  auto schema = schema_;
+  schema.set_max_doc_count_per_segment(1000);
+  const CollectionOptions options{false, GetParam()};
+  auto collection = internal::CreateLegacyFtsCollection(dir, schema, options);
+  ASSERT_TRUE(collection) << collection.error().message();
+  const std::string term((1u << 20) + 1, 'z');
+  std::vector<Doc> docs;
+  for (size_t n = 0; n <= 1000; ++n) {
+    Doc doc;
+    doc.set_pk(std::to_string(n));
+    doc.set("text", n % 1000 == 0 ? term : "short");
+    docs.push_back(std::move(doc));
+  }
+  auto inserted = (*collection)->insert(docs);
+  ASSERT_TRUE(inserted) << inserted.error().message();
+  for (const auto &status : *inserted) {
+    ASSERT_TRUE(status.ok()) << status.message();
+  }
+  ASSERT_TRUE((*collection)->close().ok());
+  collection->reset();
+  {
+    auto manifest = VersionManager::Recovery(dir);
+    ASSERT_TRUE(manifest) << manifest.error().message();
+    const auto version = (*manifest)->get_current_version();
+    ASSERT_FALSE(version.use_fts_runs());
+    ASSERT_EQ(1u, version.persisted_segment_metas().size());
+    ASSERT_EQ(1u, version.writing_segment_meta()->doc_count());
+  }
+  collection = Collection::Open(dir, options);
+  ASSERT_TRUE(collection) << collection.error().message();
+  SearchQuery query;
+  query.target_.field_name_ = "text";
+  FtsClause clause;
+  clause.match_string_ = term;
+  query.target_.clause_ = std::move(clause);
+  query.topk_ = 2;
+  auto before = (*collection)->query(query);
+  ASSERT_TRUE(before) << before.error().message();
+  ASSERT_EQ(2u, before->size());
+  auto status = (*collection)->optimize();
+  ASSERT_TRUE(status.ok()) << status.message();
+  ASSERT_TRUE((*collection)->close().ok());
+  collection->reset();
+  {
+    auto manifest = VersionManager::Recovery(dir);
+    ASSERT_TRUE(manifest) << manifest.error().message();
+    const auto version = (*manifest)->get_current_version();
+    ASSERT_TRUE(version.use_fts_runs());
+    ASSERT_EQ(2u, version.persisted_segment_metas().size());
+    for (const auto &segment : version.persisted_segment_metas()) {
+      const auto &blocks = segment->persisted_blocks();
+      EXPECT_TRUE(std::any_of(
+          blocks.begin(), blocks.end(),
+          [](const auto &block) { return block.fts_base_.has_value(); }));
+    }
+  }
+  collection = Collection::Open(dir, options);
+  ASSERT_TRUE(collection) << collection.error().message();
+  auto after = (*collection)->query(query);
+  ASSERT_TRUE(after) << after.error().message();
+  ASSERT_EQ(before->size(), after->size());
+  for (size_t i = 0; i < before->size(); ++i) {
+    EXPECT_EQ(before->at(i)->pk_ref(), after->at(i)->pk_ref());
+    EXPECT_EQ(before->at(i)->score(), after->at(i)->score());
+  }
+  ASSERT_TRUE((*collection)->close().ok());
+}
+
 TEST_P(FtsSegmentPublicationTest, VectorReplacementWaitsForOldSegment) {
   CollectionSchema schema = schema_;
   schema.add_field(std::make_shared<FieldSchema>(
