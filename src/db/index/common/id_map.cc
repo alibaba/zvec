@@ -138,7 +138,8 @@ Result<bool> IDMap::lookup(const std::string &key, uint64_t *doc_id) const {
       return false;
     }
     LOG_ERROR("Failed to get key[%s] from IDMap[%s], code[%d], reason[%s]",
-              key.c_str(), working_dir_.c_str(), s.code(), s.ToString().c_str());
+              key.c_str(), working_dir_.c_str(), s.code(),
+              s.ToString().c_str());
     return tl::make_unexpected(Status::InternalError());
   }
 }
