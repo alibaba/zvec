@@ -16,10 +16,13 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <future>
 #include <mutex>
 #include <set>
 #include <thread>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/collection.h>
@@ -396,6 +399,61 @@ TEST_P(ForwardFilterCollectionTest, AppendAfterPreparationIsEvaluatedLive) {
   EXPECT_GT(probe_->locked.load(), 0);
   EXPECT_EQ(probe_->views.load(), 0);
 }
+
+#if DISKANN_SUPPORTED && !defined(_WIN32)
+TEST_P(ForwardFilterCollectionTest, BoundedIpcScanFailureReturnsQueryError) {
+  if (!GetParam()) GTEST_SKIP() << "Requires IPC forward storage";
+  constexpr char setting[] = "ZVEC_DISKANN_SCALAR_CACHE_MIB";
+  const char *old = std::getenv(setting);
+  const bool was_set = old != nullptr;
+  const std::string saved = was_set ? old : "";
+  const auto restore = ailego::ScopeGuard::Make([&] {
+    if (was_set)
+      ::setenv(setting, saved.c_str(), 1);
+    else
+      ::unsetenv(setting);
+  });
+  ASSERT_EQ(0, ::setenv(setting, "1", 1));
+  CollectionSchema schema("failed_scan");
+  schema.add_field(std::make_shared<FieldSchema>("value", DataType::INT32));
+  schema.add_field(std::make_shared<FieldSchema>(
+      "vec", DataType::VECTOR_FP32, 4, false,
+      std::make_shared<DiskAnnIndexParams>(MetricType::L2, 8, 16, 2)));
+  auto created =
+      Collection::CreateAndOpen(path_, schema, CollectionOptions{false, true});
+  ASSERT_TRUE(created.has_value()) << created.error().message();
+  collection_ = *created;
+  std::vector<Doc> docs;
+  for (int i = 0; i < 32; ++i) {
+    Doc value;
+    value.set_pk("pk_" + std::to_string(i));
+    value.set<int32_t>("value", i);
+    value.set<std::vector<float>>("vec", {static_cast<float>(i), 1, 2, 3});
+    docs.push_back(std::move(value));
+  }
+  auto inserted = collection_->insert(docs);
+  ASSERT_TRUE(inserted.has_value());
+  for (const auto &status : *inserted) ASSERT_TRUE(status.ok());
+  ASSERT_TRUE(collection_->optimize().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  SearchQuery query;
+  query.topk_ = 8;
+  query.output_fields_ = std::vector<std::string>{"value"};
+  ASSERT_TRUE(collection_->query(query).has_value());
+  size_t truncated = 0;
+  for (const auto &file :
+       std::filesystem::recursive_directory_iterator(path_)) {
+    if (file.path().extension() == ".ipc") {
+      std::filesystem::resize_file(file.path(), 0);
+      ++truncated;
+    }
+  }
+  ASSERT_GT(truncated, 0u);
+  auto result = collection_->query(query);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().code(), StatusCode::INTERNAL_ERROR);
+}
+#endif
 
 INSTANTIATE_TEST_SUITE_P(PersistedStores, ForwardFilterCollectionTest,
                          testing::Bool());

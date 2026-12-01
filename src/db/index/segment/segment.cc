@@ -2985,7 +2985,8 @@ RecordBatchReaderPtr SegmentImpl::scan(
         interested_cols.push_back(col);
       }
     }
-    if (interested_cols.empty() && emit_segment_row_id) {
+    if (interested_cols.empty() && emit_segment_row_id &&
+        block.contain_column(GLOBAL_DOC_ID)) {
       interested_cols.push_back(GLOBAL_DOC_ID);
     }
 

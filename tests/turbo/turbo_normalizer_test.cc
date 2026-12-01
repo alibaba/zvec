@@ -47,7 +47,7 @@ TEST(Normalizer, FP32_General) {
 }
 
 TEST(Normalizer, FP16ExtremeNormsStayFinite) {
-  for (float value : {1000.0f, -1000.0f, 60000.0f, 1.0e-7f, 0.0f}) {
+  for (float value : {1000.0f, -1000.0f, 60000.0f, 0.0002f, 1.0e-7f, 0.0f}) {
     std::vector<Float16> vec(16, Float16(value));
     const float rounded = static_cast<float>(vec[0]);
     float norm = 0;

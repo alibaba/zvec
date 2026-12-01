@@ -1871,7 +1871,8 @@ TEST_P(SegmentTest, AddColumnWithExpressionMultiBlock) {
   ASSERT_TRUE(s.ok()) << "Failed to add column with expression: "
                       << s.message();
 
-  auto combined_reader = segment->scan({"id", "name", "age", "add_expr_col"});
+  auto combined_reader =
+      segment->scan({LOCAL_ROW_ID, "id", "name", "age", "add_expr_col"});
   ASSERT_TRUE(combined_reader != nullptr);
   std::shared_ptr<arrow::RecordBatch> batch;
   uint32_t total_doc = 0;
@@ -1879,7 +1880,12 @@ TEST_P(SegmentTest, AddColumnWithExpressionMultiBlock) {
     auto st = combined_reader->ReadNext(&batch);
     if (!st.ok()) break;
     if (batch == nullptr) break;
-    EXPECT_EQ(batch->num_columns(), 4);
+    EXPECT_EQ(batch->num_columns(), 5);
+    auto row_ids =
+        std::static_pointer_cast<arrow::UInt64Array>(batch->column(0));
+    for (int64_t row = 0; row < batch->num_rows(); ++row) {
+      EXPECT_EQ(row_ids->Value(row), total_doc + row);
+    }
     total_doc += batch->num_rows();
   }
   EXPECT_EQ(total_doc, doc_count);

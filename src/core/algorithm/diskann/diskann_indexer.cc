@@ -1663,11 +1663,7 @@ int DiskAnnIndexer::cached_beam_search_by_group(DiskAnnContext *ctx) try {
                              : DiskAnnUtil::div_round_up(
                                    max_node_size_, DiskAnnUtil::kSectorSize);
 
-    dc.bind_quantizer(quantizer_.get(), quant_codes_, quant_code_size_,
-                      paged_quant_codes_,
-                      storage_ ? storage_->vec_buffer_pool().get() : nullptr);
-    const int quantize_status = dc.quantize_query(ctx->query_rotated());
-    if (quantize_status != 0) return quantize_status;
+    // knn_search prepared this query's PQ table during the first stage.
 
     uint32_t num_ios = 0;
 

@@ -148,8 +148,8 @@ arrow::Status MmapForwardStore::open_ipc(
           ARROW_ASSIGN_OR_RAISE(
               layout_reader,
               arrow::ipc::RecordBatchFileReader::Open(file, options));
+          ARROW_RETURN_NOT_OK(layout_reader->PreBufferMetadata({}));
         }
-        ARROW_RETURN_NOT_OK(layout_reader->PreBufferMetadata({i}));
       }
       const auto &batch_reader =
           layout_reader ? layout_reader : ipc_file_reader_;
@@ -329,8 +329,15 @@ RecordBatchReaderPtr MmapForwardStore::scan_ipc(
       return nullptr;
     }
     auto reader = std::move(result).ValueOrDie();
+    if (selective) {
+      const auto status = reader->PreBufferMetadata({});
+      if (!status.ok()) {
+        LOG_ERROR("Failed to prepare IPC scan: %s", status.ToString().c_str());
+        return nullptr;
+      }
+    }
     return std::make_shared<IPCRecordBatchReader>(reader, columns,
-                                                  reader->schema(), selective);
+                                                  reader->schema());
   }
   std::vector<int> col_indices;
   for (auto &column : columns) {
