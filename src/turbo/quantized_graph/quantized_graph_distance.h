@@ -21,7 +21,7 @@
 #include <numeric>
 #include <type_traits>
 #include <vector>
-#include <turbo/distance/common/quantized_graph_kernels.h>
+#include <turbo/quantized_graph/quantized_graph_kernels.h>
 #if RABITQ_SUPPORTED
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <turbo/distance/avx512/quantized_graph/quantized_graph_scan.h>

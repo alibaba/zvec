@@ -15,7 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <turbo/distance/common/quantized_graph_kernels.h>
+#include <turbo/quantized_graph/quantized_graph_kernels.h>
 
 namespace zvec::turbo {
 namespace {

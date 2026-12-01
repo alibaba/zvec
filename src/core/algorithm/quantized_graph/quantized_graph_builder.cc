@@ -23,7 +23,7 @@
 #include <thread>
 #include <type_traits>
 #include <zvec/core/framework/index_factory.h>
-#include <turbo/distance/common/quantized_graph_kernels.h>
+#include <turbo/quantized_graph/quantized_graph_kernels.h>
 #include <zvec/turbo/turbo.h>
 #include "quantized_graph_index.h"
 #include "quantized_graph_params.h"

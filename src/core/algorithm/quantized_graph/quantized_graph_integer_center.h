@@ -19,8 +19,8 @@
 #include <cstring>
 #include <limits>
 #include <vector>
-#include <turbo/distance/common/quantized_graph_kernels.h>
-#include <turbo/distance/common/quantized_graph_search.h>
+#include <turbo/quantized_graph/quantized_graph_kernels.h>
+#include <turbo/quantized_graph/quantized_graph_search.h>
 
 namespace zvec::core {
 

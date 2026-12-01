@@ -20,7 +20,7 @@
 #include <cstdint>
 #include <unordered_set>
 #include <vector>
-#include <turbo/distance/common/quantized_graph_search.h>
+#include <turbo/quantized_graph/quantized_graph_search.h>
 
 namespace zvec::core {
 

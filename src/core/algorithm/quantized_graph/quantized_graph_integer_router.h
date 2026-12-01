@@ -22,7 +22,7 @@
 #include <string_view>
 #include <utility>
 #include <vector>
-#include <turbo/distance/common/quantized_graph_kernels.h>
+#include <turbo/quantized_graph/quantized_graph_kernels.h>
 #include "quantized_graph_router_format.h"
 
 namespace zvec::core {

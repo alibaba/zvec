@@ -301,7 +301,7 @@ if(ZVEC_QUANTIZED_GRAPH_SUPPORTED)
   set_source_files_properties(${_qg_native_source} PROPERTIES
     COMPILE_FLAGS "-march=x86-64"
     COMPILE_OPTIONS "${ZVEC_QG_SEARCH_FLAGS}")
-  set_source_files_properties(distance/common/quantized_graph_dispatch.cc
+  set_source_files_properties(quantized_graph/quantized_graph_dispatch.cc
     PROPERTIES COMPILE_FLAGS "-march=x86-64")
 else()
   list(REMOVE_ITEM ALL_SRCS ${_qg_native_source})

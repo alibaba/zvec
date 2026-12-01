@@ -19,7 +19,7 @@
 #include <new>
 #include <random>
 #include <vector>
-#include <turbo/distance/common/quantized_graph_kernels.h>
+#include <turbo/quantized_graph/quantized_graph_kernels.h>
 #include <zvec/core/framework/index_error.h>
 
 namespace zvec::turbo {

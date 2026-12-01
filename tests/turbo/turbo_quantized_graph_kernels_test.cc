@@ -19,8 +19,8 @@
 #include <random>
 #include <vector>
 #include <gtest/gtest.h>
-#include <turbo/distance/common/quantized_graph_distance.h>
-#include <turbo/distance/common/quantized_graph_kernels.h>
+#include <turbo/quantized_graph/quantized_graph_distance.h>
+#include <turbo/quantized_graph/quantized_graph_kernels.h>
 #if RABITQ_SUPPORTED
 #include <rabitqlib/fastscan/fastscan.hpp>
 #endif

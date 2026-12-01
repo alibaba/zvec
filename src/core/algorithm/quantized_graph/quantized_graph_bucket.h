@@ -21,7 +21,7 @@
 #include <limits>
 #include <new>
 #include <vector>
-#include <turbo/distance/common/quantized_graph_search.h>
+#include <turbo/quantized_graph/quantized_graph_search.h>
 #include <zvec/core/framework/index_error.h>
 
 namespace zvec::core {
