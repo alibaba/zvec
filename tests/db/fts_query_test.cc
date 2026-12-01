@@ -15,6 +15,7 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <set>
 #include <string>
@@ -25,6 +26,7 @@
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include "db/common/file_helper.h"
+#include "db/common/global_resource.h"
 #include "db/fts_writing_collection.h"
 #include "db/index/column/fts_column/fts_file_lifetime.h"
 #include "db/index/common/version_manager.h"
@@ -459,6 +461,29 @@ TEST_F(FtsQueryTest, RunFormatRebuildsAndDropsIndexesAcrossRollover) {
   ASSERT_TRUE(one) << one.error().message();
   ASSERT_EQ(one->size(), 1);
   EXPECT_EQ(one->front()->pk_ref(), "pk_0");
+}
+
+TEST_F(FtsQueryTest, FlushMakesProgressWhileVectorOptimizeWorkersAreBusy) {
+  auto col = Collection::CreateAndOpen(kTestPath, *CreateFtsSchema(), {});
+  ASSERT_TRUE(col) << col.error().message();
+  std::vector<Doc> docs{MakeDoc(1, "one", "first")};
+  auto inserted = (*col)->insert(docs);
+  ASSERT_TRUE(inserted && inserted->front().ok());
+
+  auto *pool = GlobalResource::Instance().optimize_thread_pool();
+  auto jobs = pool->make_group();
+  std::promise<void> release;
+  auto gate = release.get_future().share();
+  for (size_t i = 0; i < pool->count(); ++i) {
+    jobs->execute([gate] { gate.wait(); });
+  }
+  // Any encoder submitted to this FIFO would be behind all blocked workers.
+  auto flush = std::async(std::launch::async, [&] { return (*col)->flush(); });
+  auto progress = flush.wait_for(std::chrono::seconds(10));
+  release.set_value();
+  jobs->wait_finish();
+  EXPECT_EQ(progress, std::future_status::ready);
+  EXPECT_TRUE(flush.get().ok());
 }
 
 TEST_F(FtsQueryTest, ConcurrentReadsNeverObserveAPartialReplacement) {

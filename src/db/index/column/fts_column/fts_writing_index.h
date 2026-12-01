@@ -9,6 +9,8 @@
 
 namespace zvec::fts {
 
+class FtsEncoderPool;
+
 struct FtsWritingOptions {
   static FtsWritingOptions WithBudget(std::shared_ptr<FtsWriteBudget> budget) {
     FtsWritingOptions options;
@@ -104,6 +106,7 @@ class FtsWritingIndex {
   size_t merge_first_{0}, merge_size_{0}, flush_count_{0}, merge_count_{0};
   IoStats io_stats_;
   // Workers capture only immutable inputs and run creation parameters.
+  std::shared_ptr<FtsEncoderPool> encoder_pool_;
   Job flush_job_, merge_job_;
 };
 

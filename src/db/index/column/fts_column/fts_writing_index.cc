@@ -3,8 +3,8 @@
 #include "fts_writing_index.h"
 #include <algorithm>
 #include <filesystem>
+#include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/ailego/utility/file_helper.h>
-#include "db/common/global_resource.h"
 #include "db/common/typedef.h"
 #include "db/index/common/manifest_codec.h"
 #include "fts_document_spill.h"
@@ -12,6 +12,37 @@
 #include "fts_writing_reader.h"
 
 namespace zvec::fts {
+
+// The writers own the pool. The last writer drains its jobs before releasing
+// the pool, so no producer can enqueue after shutdown begins.
+class FtsEncoderPool {
+ public:
+  static std::shared_ptr<FtsEncoderPool> Acquire() {
+    static std::mutex mutex;
+    static std::weak_ptr<FtsEncoderPool> shared;
+    std::lock_guard lock(mutex);
+    auto pool = shared.lock();
+    if (!pool) {
+      pool = std::make_shared<FtsEncoderPool>();
+      shared = pool;
+    }
+    return pool;
+  }
+
+  Status submit(std::function<void()> encode) {
+    std::lock_guard lock(mutex_);
+    // Bound immutable inputs pinned by queued jobs across all collections.
+    if (workers_.pending_count() >= 16) {
+      return {StatusCode::RESOURCE_EXHAUSTED, "FTS encoder queue is full"};
+    }
+    workers_.execute(std::move(encode));
+    return Status::OK();
+  }
+
+ private:
+  std::mutex mutex_;
+  ailego::ThreadPool workers_{2, false};
+};
 
 namespace {
 
@@ -269,8 +300,11 @@ Status FtsWritingIndex::encode(uint32_t begin, FtsRun::OpenField open_field,
                                temporary_bytes);
         });
     auto future = task->get_future();
-    GlobalResource::Instance().optimize_thread_pool()->execute(
-        [task] { (*task)(); });
+    if (!encoder_pool_) {
+      encoder_pool_ = FtsEncoderPool::Acquire();
+    }
+    auto status = encoder_pool_->submit([task] { (*task)(); });
+    CHECK_RETURN_STATUS(status);
     *job = std::move(future);
   } catch (const std::system_error &error) {
     return {StatusCode::RESOURCE_EXHAUSTED,
@@ -574,14 +608,14 @@ Result<FtsIndexer::Ptr> FtsWritingIndex::seal(
   if (!disk_budget) {
     return tl::make_unexpected(disk_budget.error());
   }
+  auto workspace = options_.memory->reserve_job(FtsWriteBudget::Part::Merge);
+  if (!workspace) {
+    return tl::make_unexpected(workspace.error());
+  }
   if (runs_.size() == 1) {
     return FtsIndexer::PrepareRunSeal(target, fields_, *runs_.front(),
                                       writer_id_, retirement_, hook,
                                       *disk_budget);
-  }
-  auto workspace = options_.memory->reserve_job(FtsWriteBudget::Part::Merge);
-  if (!workspace) {
-    return tl::make_unexpected(workspace.error());
   }
   std::shared_ptr<FtsActiveBuffer> empty;
   if (runs_.empty()) {
