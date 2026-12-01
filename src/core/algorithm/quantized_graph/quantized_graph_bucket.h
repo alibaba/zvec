@@ -56,9 +56,6 @@ class QuantizedGraphBucket {
     finite_inverse_ = std::isfinite(inverse_width_);
   }
 
-  // Called before inserting the first neighbor batch, while the queue is
-  // empty. An entry identical to the query must not collapse all positive
-  // neighbor scores into the unordered overflow bin.
   void cover_initial_range(float max_distance) {
     assert(!has_next());
     if (!(max_distance > 0.f) || !std::isfinite(max_distance)) return;
@@ -88,7 +85,6 @@ class QuantizedGraphBucket {
     return b;
   }
 
-  // Scores stay in their original lane order; only bin arithmetic is batched.
   template <bool Dispatched = false>
   void locate_batch(const float *distances, uint32_t *bins,
                     size_t count) const {
@@ -101,9 +97,6 @@ class QuantizedGraphBucket {
                                                    inverse_width_, N - 1);
   }
 
-  // Keep a superset of bins that can pass the current stopping threshold.
-  // Step the product down before subtraction to stay conservative even if
-  // the caller's scalar stop expression contracts its multiply/subtract.
   template <bool Dispatched = false>
   uint32_t admissible_mask(const uint32_t *bins, size_t count, float worst,
                            float allowance) const {
@@ -143,7 +136,6 @@ class QuantizedGraphBucket {
     return 0;
   }
 
-  // reserve_insertions must cover the complete upcoming batch.
   void insert_reserved(uint32_t id, size_t b) {
     pool_[used_] = {id, heads_[b]};
     heads_[b] = used_++;

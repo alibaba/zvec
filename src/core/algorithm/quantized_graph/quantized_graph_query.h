@@ -84,7 +84,6 @@ class QuantizedGraphQuery {
     return heap_;
   }
 
-  // Sorted internal IDs and exact scores; callers may map IDs to external keys.
   const Heap &results() {
     heap_.sort();
     return heap_;

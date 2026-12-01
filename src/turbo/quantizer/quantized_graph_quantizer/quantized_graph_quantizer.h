@@ -84,8 +84,6 @@ class QuantizedGraphBlockQuantizer {
     return block_dim_ ? code_dim_ : encoded_dim();
   }
 
-  // One scale and FP16 coefficients per 32-neighbor batch. No full local
-  // center.
   size_t anchor_bytes() const {
     return rank_ ? 16 + rank_ * 2 : 0;
   }

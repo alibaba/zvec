@@ -19,8 +19,6 @@
 
 namespace zvec::turbo {
 
-// At n <= 4096, each signed 32-bit lane is bounded by
-// 256 * 255 * 32768 < INT32_MAX. Widen before the final horizontal sum.
 __attribute__((target("avx512f,avx512bw,avx512vnni"))) inline int64_t
 quantized_graph_center_dot_vnni(const uint8_t *c, const int16_t *q, size_t n) {
   __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();

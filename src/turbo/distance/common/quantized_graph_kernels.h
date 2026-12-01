@@ -23,9 +23,7 @@ bool quantized_graph_center_dot_vnni_available();
 int64_t quantized_graph_center_dot(const uint8_t *center, const int16_t *query,
                                    size_t n);
 
-// Dot a query projection with 8/16/32 packed FP16 anchor coefficients.
 bool quantized_graph_rank_dot(const float *, const char *, size_t, float *);
-// Row-major shared basis projection; input columns must be a multiple of 64.
 bool quantized_graph_rank_project(const float *, const float *, size_t, size_t,
                                   float *);
 
@@ -40,27 +38,16 @@ bool quantized_graph_block_lut(const float *q, size_t dimension,
                                float *sum_min);
 
 
-// Fused equivalent of rabitqlib's Lut::reset plus BatchQuery's correction
-// terms: fills the 8-bit fastscan LUT (padded_dim * 4 bytes) and writes
-// delta, sum_vl and k1xsumq. Requires padded_dim % 16 == 0.
 bool quantized_graph_lut_build(const float *rotated_query, size_t padded_dim,
                                uint8_t *lut, float *delta, float *sum_vl,
                                float *k1xsumq);
 
-// In-place Fast Hadamard Transform on a power-of-two length array; requires
-// padded_dim % 16 == 0. Bit-identical to the scalar butterfly loop.
 bool quantized_graph_hadamard(float *v, size_t padded_dim);
 
-// Paley H12 tensor Sylvester H64 with shared sums and differences.
 bool quantized_graph_hadamard768(float *v);
 
-// Element-wise multiply v[i] *= factors[i].
 bool quantized_graph_mul(const float *factors, float *v, size_t n);
 
-// Fused FastScan accumulation, unsigned widening and score conversion for 32
-// neighbors. Widen every 1024 dimensions to prevent uint16 overflow; retain
-// the scalar scoring expression's rounding boundaries. add/scale point to
-// 32 packed FP32 values; no alignment or live float objects are required.
 bool quantized_graph_scan(const uint8_t *codes, const uint8_t *lut,
                           size_t padded_dim, const void *add, const void *scale,
                           float center_distance, float delta, float sum_vl,

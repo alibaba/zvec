@@ -22,8 +22,6 @@
 namespace zvec::core {
 
 struct SQ8Center {
-  // Shared shift is an immutable database-trained vector. Error is measured
-  // against the actual FP32 reconstruction, including the rounded addition.
   static bool encode_shifted(const float *x, const float *shift, size_t n,
                              uint8_t *out, float &error, float &norm2,
                              float &offset, float &scale) {

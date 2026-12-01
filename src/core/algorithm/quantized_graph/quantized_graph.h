@@ -51,8 +51,6 @@ class QuantizedGraph {
   using NodeId = uint32_t;
   static constexpr NodeId kInvalidNodeId = std::numeric_limits<NodeId>::max();
 
-  // Physical bytes to prefetch for each refinement vector. Prebuild adapters
-  // may expose decoded coordinates independently of this storage format.
   QuantizedGraph(size_t dimension, Codec codec, size_t max_neighbors,
                  size_t stored_vector_bytes, bool cosine,
                  std::string router_data);
@@ -231,7 +229,6 @@ class QuantizedGraph {
     return id < arena_count_ ? slot(id) : nullptr;
   }
 
-  // Writes one fixed-stride block; the caller owns the arena on failure.
   template <class Graph>
   int build_block(const Graph &entity, NodeId id, const void *center,
                   Block *slot, Scratch &scratch) const;

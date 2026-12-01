@@ -46,9 +46,6 @@ class QuantizedGraphRouterBuilder {
     std::vector<Vector> vectors;
   };
 
-  // Read vectors in internal-ID order to preserve deterministic anchors and
-  // full-corpus mean accumulation. The callback returns dimension floats,
-  // valid until its next call, or nullptr for an unreadable/deleted vector.
   template <class ReadVector>
   static int collect(uint64_t docs, size_t dimension, bool cosine,
                      size_t anchors, Data &out, ReadVector read_vector) {

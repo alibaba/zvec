@@ -32,11 +32,6 @@
 #endif
 
 namespace zvec::turbo {
-// Convert node-centered squared-L2 coefficients to 1 - dot(query, neighbor).
-// With g_cos = 1 - dot(query, center), the additive correction is
-// (f_add_l2 + ||center||^2 - ||neighbor||^2) / 2. Keeping both norms also
-// handles zero vectors, for which simply halving L2 would be incorrect.
-// The caller supplies normalized coordinates, without any norm metadata.
 template <class AddFactors, class ScaleFactors>
 inline void ConvertQuantizedGraphCosineFactors(const float *center,
                                                const float *vectors,
@@ -143,8 +138,6 @@ class QuantizedGraphQuery {
     return k1xsumq_ + priority_bonus_;
   }
 
-  // f_rescale is negative: a positive term gives optimistic navigation
-  // scores. This heuristic is separate from certified terminal bounds.
   void set_priority_bonus(float value) {
     priority_bonus_ = value;
   }

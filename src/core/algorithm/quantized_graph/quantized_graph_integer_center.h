@@ -79,8 +79,6 @@ struct IntegerCenter {
                  (q.mean_dot + center_mean_dot - mean_norm2 + residual_dot));
   }
 
-  // Original norms give the navigation estimate. The reconstructed-vector
-  // distance is kept separately for the terminal triangle-inequality bound.
   static float l2_distance(const Query &q, const uint8_t *c, size_t n,
                            float offset, float scale, float original_norm2,
                            float coded_norm, double &reconstructed) {
@@ -93,9 +91,6 @@ struct IntegerCenter {
     return float(q.norm * q.norm + original_norm2 - 2. * inner);
   }
 
-  // Conditional bound under finite, normal-range arithmetic. First remove
-  // rounding slack from the reconstructed squared distance, then subtract
-  // both reconstruction-error radii. The final guard covers FP32 L2 scoring.
   static float l2_lower_bound(double reconstructed, const Query &q, float error,
                               float coded_norm, size_t n) {
     const double norm_sum = double(q.coded_norm) + coded_norm;
@@ -114,8 +109,6 @@ struct IntegerCenter {
     return std::max(0.f, next_down(float(lower)));
   }
 
-  // AM-GM bounds the product of norms without a per-center square root.
-  // Roundoff slack covers the products and addition in the upper bound.
   static double norm_product_bound(double query_norm, float center_norm2) {
     return (.5 * query_norm * query_norm + .5 * double(center_norm2)) *
            (1. + 4. * std::numeric_limits<double>::epsilon());

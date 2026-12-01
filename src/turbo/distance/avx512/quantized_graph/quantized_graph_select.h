@@ -21,7 +21,6 @@
 
 namespace zvec::turbo {
 
-// At least one key must remain below the consumed marker UINT64_MAX.
 __attribute__((target("avx512f"))) inline size_t QuantizedGraphPopMinKey(
     uint64_t *keys, size_t size) {
   __m512i values = _mm512_set1_epi64(-1);
