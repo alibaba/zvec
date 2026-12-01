@@ -98,10 +98,11 @@ TEST(FtsRecoveryCleanupTest, ReadOnlyPreservesAndWritableRetiresKnownOrphans) {
   }
   EXPECT_TRUE(std::filesystem::exists(retired_segment));
   directory_pin.reset();
+  ASSERT_TRUE((*writable)->flush().ok());
   EXPECT_FALSE(std::filesystem::exists(retired_segment));
   pinned.reset();
-  EXPECT_FALSE(std::filesystem::exists(custom));
   ASSERT_TRUE((*writable)->close().ok());
+  EXPECT_FALSE(std::filesystem::exists(custom));
   writable->reset();
   FileHelper::RemoveDirectory(root);
 }
@@ -240,6 +241,7 @@ TEST(FtsRecoveryCleanupTest, MetadataPinsSurviveCommitUntilVersionReleased) {
   EXPECT_TRUE(std::filesystem::exists(root + "/manifest.0"));
   EXPECT_TRUE(std::filesystem::exists(root + "/del.0"));
   snapshot = Version{};
+  (*manager)->fts_retirement()->retry();
   EXPECT_FALSE(std::filesystem::exists(root + "/manifest.0"));
   EXPECT_FALSE(std::filesystem::exists(root + "/del.0"));
   EXPECT_TRUE(std::filesystem::exists(root + "/manifest.1"));

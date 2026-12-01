@@ -44,10 +44,9 @@ FtsFileOwner::FtsFileOwner(std::shared_ptr<FtsRetirementQueue> queue,
       remove_(candidate) {}
 
 FtsFileOwner::~FtsFileOwner() {
+  // The last pin can belong to a query. Only hand off the preallocated
+  // entry here; writer maintenance performs any filesystem operations.
   queue_->release(this);
-  if (remove_.load(std::memory_order_acquire)) {
-    queue_->retry();
-  }
 }
 
 void FtsFileOwner::register_bytes(uint64_t bytes) {

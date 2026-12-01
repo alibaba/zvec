@@ -3,6 +3,7 @@
 
 #include "db/index/column/fts_column/fts_active_buffer.h"
 #include <libstemmer.h>
+#include <ailego/pattern/defer.h>
 #include <gtest/gtest.h>
 #include "db/common/file_helper.h"
 #include "db/index/column/fts_column/fts_document_spill.h"
@@ -92,7 +93,7 @@ TEST(ActiveBufferTest, LongCjkDocumentCanBeAppliedInMemoryAndThroughSpill) {
   const std::string path{"fts_cjk_spill.fixture"};
   ASSERT_TRUE(FileHelper::CreateDirectory(path));
   auto retirement = FtsRetirementQueue::Create();
-  auto cleanup = retirement->track(path, true, true);
+  AILEGO_DEFER([&] { FileHelper::RemoveDirectory(path); });
   CollectionSchema schema("cjk");
   auto field = std::make_shared<FieldSchema>(
       "body", DataType::STRING, true,
@@ -464,8 +465,7 @@ TEST(ActiveBufferTest, PostingBatchesCrossWritingPartsAndRetainCursorPosition) {
 TEST(ActiveBufferTest, SpilledDocumentUsesExternalSortAndPreservesPositions) {
   const std::string path{"fts_active_spill.fixture"};
   ASSERT_TRUE(FileHelper::CreateDirectory(path));
-  auto retirement = FtsRetirementQueue::Create();
-  auto cleanup = retirement->track(path, true, true);
+  AILEGO_DEFER([&] { FileHelper::RemoveDirectory(path); });
   auto params = std::make_shared<zvec::FtsIndexParams>(
       "whitespace", std::vector<std::string>{});
   auto schema =
@@ -510,7 +510,7 @@ TEST(ActiveBufferTest, RefusedFlushAndMergeAreRetryableAtTheHardRunLimit) {
   const std::string path{"fts_active_budget.fixture"};
   ASSERT_TRUE(FileHelper::CreateDirectory(path));
   auto retirement = FtsRetirementQueue::Create();
-  auto cleanup = retirement->track(path, true, true);
+  AILEGO_DEFER([&] { FileHelper::RemoveDirectory(path); });
   CollectionSchema schema("budget");
   auto params = std::make_shared<zvec::FtsIndexParams>(
       "whitespace", std::vector<std::string>{});
@@ -587,7 +587,7 @@ TEST(ActiveBufferTest, DirectRunIsOnlyVisibleAfterWholeDocumentApply) {
   const std::string path{"fts_active_direct.fixture"};
   ASSERT_TRUE(FileHelper::CreateDirectory(path));
   auto retirement = FtsRetirementQueue::Create();
-  auto cleanup = retirement->track(path, true, true);
+  AILEGO_DEFER([&] { FileHelper::RemoveDirectory(path); });
   CollectionSchema schema("direct");
   auto params = std::make_shared<zvec::FtsIndexParams>(
       "whitespace", std::vector<std::string>{});

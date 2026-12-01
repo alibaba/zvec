@@ -2518,6 +2518,7 @@ Result<Segment::PreparedFtsSeal> SegmentImpl::prepare_fts_seal(
   }
   auto status = flush_checkpoint(true);
   if (!status.ok()) {
+    version_manager_->fts_retirement()->retry();
     return tl::make_unexpected(status);
   }
   auto metadata = std::make_shared<SegmentMeta>(*segment_meta_);
@@ -5814,6 +5815,10 @@ Result<Segment::Ptr> Segment::CreateAndOpen(
   auto s = segment->create(options, min_doc_id, first_fts);
   if (!s.ok()) {
     (void)segment->destroy();
+    segment.reset();
+    if (version_manager) {
+      version_manager->fts_retirement()->retry();
+    }
     return tl::make_unexpected(s);
   }
 

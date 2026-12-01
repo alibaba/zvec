@@ -23,6 +23,7 @@
 #include <regex>
 #include <sstream>
 #include <string>
+#include <ailego/pattern/defer.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/pattern/expected.hpp>
 #include <zvec/ailego/utility/string_helper.h>
@@ -503,12 +504,14 @@ Result<uint32_t> VersionManager::reserve_version_id() {
 }
 
 Status VersionManager::flush() {
+  AILEGO_DEFER([&] { fts_retirement_->retry(); });
   std::lock_guard lock(mtx_);
   return checkpoint_locked(current_version_, {});
 }
 
 Status VersionManager::checkpoint(const Version &candidate,
                                   const DurableFile::Hook &hook) {
+  AILEGO_DEFER([&] { fts_retirement_->retry(); });
   std::lock_guard lock(mtx_);
   return checkpoint_locked(candidate, hook);
 }
@@ -558,6 +561,7 @@ void VersionManager::mark_requires_recovery() {
 
 Status VersionManager::commit(const Version &candidate,
                               const DurableFile::Hook &hook) {
+  AILEGO_DEFER([&] { fts_retirement_->retry(); });
   std::lock_guard lock(mtx_);
   return commit_locked(candidate, hook);
 }

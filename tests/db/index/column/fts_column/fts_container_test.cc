@@ -308,6 +308,10 @@ TEST_F(FtsContainerTest, RetiredFileSurvivesUntilLastRangeReleasesStorage) {
     EXPECT_TRUE(std::filesystem::exists(generation));
     EXPECT_EQ(payload_.substr(13, 23), pinned.view());
     pinned = FtsReadRange{};
+    // Releasing the final query pin cannot perform disk I/O.
+    EXPECT_TRUE(std::filesystem::exists(generation));
+    EXPECT_EQ(1u, queue->pending());
+    EXPECT_EQ(1u, queue->retry());
     EXPECT_FALSE(std::filesystem::exists(generation));
     EXPECT_EQ(0u, queue->pending());
   }
@@ -331,6 +335,7 @@ TEST_F(FtsContainerTest, RetirementFailureIsRetriedWithoutChangingGeneration) {
   owner.reset();
   EXPECT_TRUE(std::filesystem::exists(generation));
   EXPECT_EQ(1u, queue->pending());
+  EXPECT_EQ(0u, queue->retry());
   fail = false;
   EXPECT_EQ(1u, queue->retry());
   EXPECT_EQ(0u, queue->pending());

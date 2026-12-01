@@ -29,6 +29,7 @@
 #include <variant>
 #include <vector>
 #include <ailego/io/file_lock.h>
+#include <ailego/pattern/scope_guard.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/pattern/expected.hpp>
@@ -196,6 +197,15 @@ class CollectionImpl : public Collection {
   Status close_unsafe();
 
   Status flush_unsafe();
+  // Maintenance owns the exclusive collection file lock; temporary segment
+  // and version pins are released before this guard runs, including on error.
+  auto reclaim_after_maintenance() {
+    return ailego::ScopeGuard::Make([this] {
+      if (version_manager_) {
+        version_manager_->fts_retirement()->retry();
+      }
+    });
+  }
   Status check_write_state() const;
 
   Status create();
@@ -687,10 +697,17 @@ Status CollectionImpl::close_unsafe() {
   // always release resources regardless of flush outcome
   writing_segment_.reset();
   segment_manager_.reset();
+  auto retirement = version_manager_ && !options_.read_only_
+                        ? version_manager_->fts_retirement()
+                        : nullptr;
   version_manager_.reset();
   id_map_.reset();
   delete_store_.reset();
 
+  // Drain last releases from segment handles before dropping the file lock.
+  if (retirement) {
+    retirement->retry();
+  }
   lock_file_.close();
 
   return result;
@@ -744,7 +761,9 @@ Status CollectionImpl::flush_unsafe() {
     return Status::InternalError(
         "flush writing segment failed because writing segment is nullptr");
   }
-  return writing_segment_->flush();
+  auto status = writing_segment_->flush();
+  version_manager_->fts_retirement()->retry();
+  return status;
 }
 
 Result<std::string> CollectionImpl::path() const {
@@ -826,6 +845,7 @@ Status CollectionImpl::create_index(const std::string &column_name,
   CHECK_COLLECTION_READONLY_RETURN_STATUS;
 
   std::lock_guard maintenance_lock(maintenance_mtx_);
+  auto reclaim = reclaim_after_maintenance();
 
   std::unique_lock lock(schema_handle_mtx_);
   CHECK_RETURN_STATUS(check_no_active_iterators("create_index"));
@@ -1063,6 +1083,7 @@ Status CollectionImpl::drop_index(const std::string &column_name) {
   CHECK_COLLECTION_READONLY_RETURN_STATUS;
 
   std::lock_guard maintenance_lock(maintenance_mtx_);
+  auto reclaim = reclaim_after_maintenance();
 
   std::unique_lock lock(schema_handle_mtx_);
   CHECK_RETURN_STATUS(check_no_active_iterators("drop_index"));
@@ -1236,6 +1257,7 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
 
   // Serialize against other maintenance operations for the whole optimize.
   std::lock_guard maintenance_lock(maintenance_mtx_);
+  auto reclaim = reclaim_after_maintenance();
 
   std::vector<Segment::Ptr> persist_segments;
 
@@ -1856,6 +1878,7 @@ Status CollectionImpl::add_column(const FieldSchema::Ptr &column_schema,
   CHECK_COLLECTION_READONLY_RETURN_STATUS;
 
   std::lock_guard maintenance_lock(maintenance_mtx_);
+  auto reclaim = reclaim_after_maintenance();
 
   std::unique_lock lock(schema_handle_mtx_);
   CHECK_RETURN_STATUS(check_no_active_iterators("add_column"));
@@ -1917,6 +1940,7 @@ Status CollectionImpl::drop_column(const std::string &column_name) {
   CHECK_COLLECTION_READONLY_RETURN_STATUS;
 
   std::lock_guard maintenance_lock(maintenance_mtx_);
+  auto reclaim = reclaim_after_maintenance();
 
   std::unique_lock lock(schema_handle_mtx_);
   CHECK_RETURN_STATUS(check_no_active_iterators("drop_column"));
@@ -1979,6 +2003,7 @@ Status CollectionImpl::alter_column(const std::string &column_name,
   CHECK_COLLECTION_READONLY_RETURN_STATUS;
 
   std::lock_guard maintenance_lock(maintenance_mtx_);
+  auto reclaim = reclaim_after_maintenance();
 
   std::unique_lock lock(schema_handle_mtx_);
   CHECK_RETURN_STATUS(check_no_active_iterators("alter_column"));

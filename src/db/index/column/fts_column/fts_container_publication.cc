@@ -50,12 +50,18 @@ Result<PublishedFtsContainer> PublishFtsContainer(
   // Even an uncertain directory sync leaves a private, unreferenced file.
   // Acquire ownership only after exclusive publication has claimed the name.
   auto owner = retirement->track(path, false, true);
+  // A preparation failure must discard its private output on the writer.
+  auto discard = [&](const Status &error) {
+    owner.reset();
+    retirement->retry();
+    return tl::make_unexpected(error);
+  };
   if (!published.status.ok()) {
-    return tl::make_unexpected(published.status);
+    return discard(published.status);
   }
   auto reader = FtsContainerReader::Open(path, mmap, read_budget, owner);
   if (!reader) {
-    return tl::make_unexpected(reader.error());
+    return discard(reader.error());
   }
   return PublishedFtsContainer{std::move(owner), std::move(*reader),
                                (*workspace)->stats()};

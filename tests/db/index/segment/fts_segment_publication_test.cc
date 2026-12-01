@@ -156,6 +156,7 @@ TEST_P(FtsSegmentPublicationTest,
     EXPECT_EQ((*old_result)[i].score, (*result)[i].score);
   }
   old_reader.reset();
+  versions_->fts_retirement()->retry();
   EXPECT_FALSE(std::filesystem::exists(old_path));
   segment_.reset();
   auto recovered = VersionManager::Recovery(path_);
@@ -455,6 +456,7 @@ TEST_P(FtsSegmentPublicationTest, VectorReplacementWaitsForOldSegment) {
   EXPECT_TRUE(std::filesystem::exists(old_path));
   ASSERT_NE(nullptr, (*reader)->fetch(200));
   reader->reset();
+  versions_->fts_retirement()->retry();
   EXPECT_FALSE(std::filesystem::exists(old_path));
   EXPECT_TRUE(std::filesystem::exists(new_path));
   EXPECT_TRUE(std::filesystem::exists(unchanged_path));
@@ -521,6 +523,7 @@ TEST_P(FtsSegmentPublicationTest,
     // Preopened candidate readers must pin the file until they are discarded.
     EXPECT_TRUE(std::filesystem::exists(new_path));
     candidate->reset();
+    versions_->fts_retirement()->retry();
     EXPECT_EQ(uncertain, std::filesystem::exists(new_path));
     EXPECT_TRUE(std::filesystem::exists(old_path));
     ASSERT_NE(nullptr, source->fetch(200));
@@ -607,6 +610,7 @@ TEST_P(FtsSegmentPublicationTest, MultiFieldDdlKeepsOtherFieldAndOldReader) {
   ASSERT_TRUE(old.has_value());
   EXPECT_EQ(1, old->size());
   old_reader.reset();
+  (*versions)->fts_retirement()->retry();
   EXPECT_FALSE(std::filesystem::exists(old_path));
   fts::format::Identity extra_identity{};
   for (const auto &tokenizer : {"whitespace", "standard"}) {
@@ -804,6 +808,7 @@ TEST_P(FtsSegmentPublicationTest, SourceCheckpointKeepsPinnedDeleteSnapshot) {
   ASSERT_TRUE(prepared.has_value()) << prepared.error().message();
   EXPECT_TRUE(std::filesystem::exists(old_delete));
   snapshot = Version{};
+  versions_->fts_retirement()->retry();
   EXPECT_FALSE(std::filesystem::exists(old_delete));
 }
 
@@ -1058,6 +1063,7 @@ TEST_P(FtsSegmentPublicationTest,
   EXPECT_FALSE(original->meta()->has_writing_forward_block());
   EXPECT_TRUE(std::filesystem::exists(old_path));
   old_query.reset();
+  versions_->fts_retirement()->retry();
   EXPECT_FALSE(std::filesystem::exists(old_path));
   insert("c", "beta");
   auto result = segment_->fts_search("text", fts::TermNode("beta"), {});
@@ -1301,6 +1307,7 @@ TEST_P(FtsSegmentPublicationTest, DestroyWaitsForIndependentFtsQueryOwner) {
     ASSERT_TRUE(found.has_value());
     EXPECT_EQ(custom ? 1 : 2, found->size());
     query.reset();
+    versions_->fts_retirement()->retry();
     EXPECT_FALSE(std::filesystem::exists(directory));
   }
 }
@@ -1328,6 +1335,7 @@ TEST_P(FtsSegmentPublicationTest,
   ASSERT_TRUE(versions_->reclaim_unreferenced_files().ok());
   EXPECT_EQ(baseline + 65536, retirement->retired_bytes());
   pin.reset();
+  versions_->fts_retirement()->retry();
   EXPECT_EQ(baseline, retirement->retired_bytes());
   EXPECT_FALSE(std::filesystem::exists(orphan));
 }

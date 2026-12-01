@@ -87,6 +87,8 @@ class FtsRetirementQueue
   const std::shared_ptr<FtsReadBudget> &read_budget() const {
     return read_budget_;
   }
+  // Run one collection pass on a writer or maintenance thread. A failed
+  // removal remains charged until a later pass or writable recovery.
   size_t retry();
   size_t pending() const;
   uint64_t uncheckpointed_bytes() const {

@@ -19,6 +19,7 @@
 #include <set>
 #include <thread>
 #include <vector>
+#include <ailego/pattern/defer.h>
 #include <zvec/db/status.h>
 #include "db/common/typedef.h"
 
@@ -34,6 +35,8 @@ Status SegmentManager::switch_fts_writer(
   if (versions->requires_recovery()) {
     return Status::FailedPrecondition("Uncertain manifest; reopen required");
   }
+  // An aborted switch must free its private successor before a retry.
+  AILEGO_DEFER([&] { versions->fts_retirement()->retry(); });
   // Allocate the new manager contents before the durable commit. Collection
   // write/schema exclusion keeps this snapshot current until publication.
   decltype(segments_map_) prepared_segments;

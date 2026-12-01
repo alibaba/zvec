@@ -3,6 +3,7 @@
 #include "fts_writing_index.h"
 #include <algorithm>
 #include <filesystem>
+#include <ailego/pattern/defer.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include "db/common/typedef.h"
@@ -465,6 +466,7 @@ Status FtsWritingIndex::publish_merge() {
 }
 
 Status FtsWritingIndex::flush() {
+  AILEGO_DEFER([&] { retirement_->retry(); });
   auto status = freeze();
   CHECK_RETURN_STATUS(status);
   status = publish_flush();

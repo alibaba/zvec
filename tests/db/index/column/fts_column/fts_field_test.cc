@@ -22,6 +22,7 @@
 #include <fstream>
 #include <set>
 #include <thread>
+#include <ailego/pattern/defer.h>
 #include <gtest/gtest.h>
 #include <zvec/core/framework/index_factory.h>
 #include "db/index/column/fts_column/fts_column_indexer.h"
@@ -225,6 +226,7 @@ TEST_F(FtsFieldTest, WritingRunsJoinDocIdsPositionsAndStatistics) {
   auto retirement = FtsRetirementQueue::Create();
   auto budget = std::make_shared<FtsReadBudget>(4 * 1024 * 1024);
   for (bool mmap : {false, true}) {
+    AILEGO_DEFER([&] { retirement->retry(); });
     auto file = FtsContainerReader::Open(path_, mmap);
     ASSERT_TRUE(file);
     auto field = FtsFieldReader::Open(*file, 0);

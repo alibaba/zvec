@@ -12,7 +12,7 @@ Opening a container checks the table length against its section descriptors. Ord
 
 ## Publication and recovery
 
-Each encoding, spill or rebuild job owns a private directory under the segment’s `.fts-tmp/`. Its intermediate streams and candidate file are removed when the job ends. Publication closes the writer, syncs the candidate, atomically installs a fresh final name and syncs the destination directory. Readers open the final path before the collection commits its descriptor. An unsuccessful prepare can discard that private generation. After a successful replacement, existing readers pin the old generation until they release it.
+Each encoding, spill or rebuild job owns a private directory under the segment’s `.fts-tmp/`. Its intermediate streams and candidate file are removed when the job ends. Publication closes the writer, syncs the candidate, atomically installs a fresh final name and syncs the destination directory. Readers open the final path before the collection commits its descriptor. An unsuccessful prepare can discard that private generation. After a successful replacement, existing readers pin the old generation. Releasing the last pin queues the file for deletion. Writer maintenance drains the queue during flush, checkpoint, DDL and writable close. An idle collection can retain the file and its disk charge until the next maintenance pass.
 
 On writable reopen, the collection clears abandoned scratch before replay starts. Recovery uses the committed manifest to find unreferenced published files.
 

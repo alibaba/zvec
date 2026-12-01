@@ -21,6 +21,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <ailego/pattern/defer.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/io/file.h>
@@ -197,7 +198,7 @@ TEST_F(FtsQueryTest, BasicFtsQuery) {
 TEST_F(FtsQueryTest, OversizedJiebaModelIsRejectedBeforeLoading) {
   const auto dir = kTestPath + ".dict";
   std::filesystem::create_directories(dir);
-  auto cleanup = fts::FtsRetirementQueue::Create()->track(dir, true, true);
+  AILEGO_DEFER([&] { FileHelper::RemoveDirectory(dir); });
   const auto file = dir + "/jieba.dict.utf8";
   {
     std::ofstream dict(file);
@@ -261,6 +262,7 @@ TEST_F(FtsQueryTest, RunWriterCheckpointReplacementAndSeal) {
     EXPECT_EQ(wal_bytes, queue->retired_bytes());
     EXPECT_TRUE(FileHelper::FileExists(epoch));
     pin.reset();
+    ASSERT_TRUE(collection->flush().ok());
     EXPECT_EQ(0u, queue->retired_bytes());
     EXPECT_FALSE(FileHelper::FileExists(epoch));
     check("red", {"pk_1", "pk_2"});

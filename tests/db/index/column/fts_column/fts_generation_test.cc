@@ -96,9 +96,42 @@ TEST_F(FtsGenerationTest, RunDiskChargeFollowsPinsAndFailedDeletion) {
   reader.reset();
   EXPECT_EQ(4096u, queue->retired_bytes());
   EXPECT_EQ(1u, queue->pending());
+  EXPECT_EQ(0u, queue->retry());
   allow_remove = true;
   EXPECT_EQ(1u, queue->retry());
   EXPECT_EQ(0u, queue->retired_bytes());
+}
+
+TEST_F(FtsGenerationTest, LastReaderReturnsWhileWriterUnlinkIsBlocked) {
+  using namespace std::chrono_literals;
+  std::promise<void> started, resume;
+  auto gate = resume.get_future().share();
+  std::atomic<unsigned> attempts{0};
+  auto queue = fts::FtsRetirementQueue::Create([&](const std::string &) {
+    if (++attempts == 1) {
+      started.set_value();
+    }
+    gate.wait();
+    return Status::OK();
+  });
+  auto old = queue->track(path_ + "/old", false, true);
+  auto reader = queue->track(path_ + "/pinned", false, false);
+  reader->retire();
+  auto writer =
+      std::async(std::launch::async, [&, owner = std::move(old)]() mutable {
+        owner.reset();
+        queue->retry();
+      });
+  started.get_future().wait();
+  auto read_done = std::async(
+      std::launch::async, [pin = std::move(reader)]() mutable { pin.reset(); });
+  EXPECT_EQ(std::future_status::ready, read_done.wait_for(5s));
+  EXPECT_EQ(1u, attempts.load());
+  resume.set_value();
+  writer.get();
+  read_done.get();
+  EXPECT_EQ(1u, queue->retry());
+  EXPECT_EQ(0u, queue->pending());
 }
 
 TEST_F(FtsGenerationTest, UnlinkReservesOnlyOverlappingPaths) {
@@ -126,8 +159,10 @@ TEST_F(FtsGenerationTest, UnlinkReservesOnlyOverlappingPaths) {
     old->register_bytes(3);
     old->retire();
     auto cleanup =
-        std::async(std::launch::async,
-                   [owner = std::move(old)]() mutable { owner.reset(); });
+        std::async(std::launch::async, [&, owner = std::move(old)]() mutable {
+          owner.reset();
+          queue->retry();
+        });
     removing.get_future().wait();
     auto replacement = std::async(std::launch::async, [&] {
       adopting.set_value();
@@ -1080,6 +1115,7 @@ TEST_F(FtsGenerationTest, ImmutableSnapshotSurvivesSourceRetirement) {
     const auto original_path = (*generation)->working_dir();
     (*generation)->retire_files();
     generation->reset();
+    retirement->retry();
     EXPECT_FALSE(std::filesystem::exists(original_path));
     auto copy = FtsIndexer::OpenCustom(snapshot, fields_, retirement);
     ASSERT_TRUE(copy.has_value()) << copy.error().message();
@@ -1186,6 +1222,7 @@ TEST_F(FtsGenerationTest, RetirementWaitsForReopenedAndQueryOwners) {
     ASSERT_TRUE(found.has_value());
     EXPECT_EQ(2, found->size());
     query_owner.reset();
+    retirement->retry();
     EXPECT_FALSE(std::filesystem::exists(path));
   }
 }
@@ -1204,6 +1241,7 @@ TEST_F(FtsGenerationTest, LegacyRetirementWaitsForContextHeldByQuery) {
   ASSERT_TRUE(found.has_value());
   EXPECT_EQ(2, found->size());
   query_owner.reset();
+  retirement->retry();
   EXPECT_FALSE(std::filesystem::exists(path));
 }
 
