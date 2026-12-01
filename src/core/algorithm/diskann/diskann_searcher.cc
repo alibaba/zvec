@@ -186,7 +186,7 @@ int DiskAnnSearcher::load(IndexStorage::Pointer storage,
 
   entity_.prepare_pq();
   stats_.set_loaded_costtime(ailego::Monotime::MilliSeconds() - start_time);
-  stats_.set_loaded_count(entity_.doc_cnt());
+  stats_.set_loaded_count(entity_.vector_count());
   state_ = STATE_LOADED;
 
   magic_ = IndexContext::GenerateMagic();

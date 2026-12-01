@@ -307,8 +307,6 @@ int HnswRabitqStreamerEntity::init_chunks(const Chunk::Pointer &header_chunk) {
       if (node_chunks_[i]->data_size() < used * node_size())
         return IndexError_InvalidFormat;
     }
-    for (node_id_t id = 0; id < doc_cnt(); ++id)
-      if (contains_node(id)) return IndexError_InvalidFormat;
   }
   return 0;
 }
@@ -386,12 +384,8 @@ int HnswRabitqStreamerEntity::open(IndexStorage::Pointer stg,
     LOG_WARN("Index closed abnormally, using totalVecs as curDocCnt");
     *mutable_doc_cnt() = total_vecs;
   }
-  if (key_map_.enabled()) {
-    for (node_id_t id = 0; id < doc_cnt(); ++id) {
-      const auto key = get_key(id);
-      if (key != kInvalidKey) key_map_.insert(key, id);
-    }
-  }
+  ret = key_map_.restore(*this, entry_point() == kInvalidNodeId);
+  if (ret != 0) return ret;
 
   stats_.set_loaded_count(doc_cnt());
 
@@ -432,7 +426,8 @@ int HnswRabitqStreamerEntity::dump(const IndexDumper::Pointer &dumper) {
   //! sort by keys, to support get_vector by key in searcher
   std::vector<key_t> keys(doc_cnt());
   for (node_id_t i = 0; i < doc_cnt(); ++i) {
-    keys[i] = get_key(i);
+    const int ret = read_key(i, &keys[i]);
+    if (ret != 0) return ret;
   }
 
   //! dump neighbors
@@ -581,11 +576,9 @@ int HnswRabitqStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
   AILEGO_DEFER(
       [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
 
-  // duplicate check
-  if (ailego_unlikely(vec && filter_same_key_ &&
-                      get_id(key) != kInvalidNodeId)) {
-    LOG_WARN("Try to add duplicate key, ignore it");
-    return IndexError_Duplicate;
+  if (vec) {
+    int ret = key_map_.check_slot_write(*this, id, filter_same_key_);
+    if (ret != 0) return ret;
   }
 
   // set node_chunk & chunk_offset if succeed

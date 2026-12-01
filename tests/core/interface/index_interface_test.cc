@@ -551,6 +551,83 @@ TEST(IndexInterface, UniformHnswAllNullMergeBeforeTraining) {
     zvec::test_util::RemoveTestFiles(path);
 }
 
+TEST(IndexInterface, FilteredMergeReencodesUniformVectorsWithTheTargetModel) {
+  constexpr size_t dim = 16;
+  const auto mode = StorageOptions::StorageType::kMMAP;
+  const std::string raw_path = "uniform_filtered_raw.index";
+  const std::string src_path = "uniform_filtered_source.index";
+  const std::string dst_path = "uniform_filtered_target.index";
+  for (const auto &path : {raw_path, src_path, dst_path})
+    zvec::test_util::RemoveTestFiles(path);
+
+  const auto flat = FlatIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_dimension(dim)
+                        .build();
+  auto raw = IndexFactory::CreateAndInitIndex(*flat);
+  ASSERT_NE(nullptr, raw);
+  ASSERT_EQ(0, raw->open(raw_path, {mode, true}));
+  const std::array<float, 3> values{0, 400, 1000};
+  for (uint32_t id = 0; id < values.size(); ++id) {
+    std::array<float, dim> row;
+    row.fill(values[id]);
+    ASSERT_EQ(0, raw->add({DenseVector{row.data()}}, id));
+  }
+  ASSERT_EQ(0, raw->add({NullVector{}}, 3));
+
+  for (auto type : {QuantizerType::kUniformUint4, QuantizerType::kUniformUint7,
+                    QuantizerType::kUniformUint8}) {
+    SCOPED_TRACE(static_cast<int>(type));
+    auto param = HNSWIndexParamBuilder()
+                     .with_data_type(DataType::DT_FP32)
+                     .with_dimension(dim)
+                     .with_metric_type(MetricType::kL2sq)
+                     .with_quantizer_param(QuantizerParam(type))
+                     .build();
+    auto source = IndexFactory::CreateAndInitIndex(*param);
+    auto target = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, source);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, source->open(src_path, {mode, true}));
+    ASSERT_EQ(0, source->merge({raw}, {}));
+    ASSERT_EQ(0, target->open(dst_path, {mode, true}));
+    IndexFilter filter;
+    filter.set([](uint64_t id) { return id == 2; });
+    ASSERT_EQ(0, target->merge({source}, filter));
+
+    VectorDataBuffer expected_row;
+    ASSERT_EQ(0, source->fetch(1, &expected_row));
+    const auto &expected =
+        std::get<DenseVectorBuffer>(expected_row.vector_buffer).data;
+    ASSERT_EQ(dim * sizeof(float), expected.size());
+    for (bool reopen : {false, true}) {
+      if (reopen) {
+        ASSERT_EQ(0, target->close());
+        ASSERT_EQ(0, target->open(dst_path, {mode, false, true}));
+      }
+      EXPECT_EQ(3U, target->get_slot_count());
+      EXPECT_EQ(2U, target->get_vector_count());
+      VectorDataBuffer actual_row;
+      ASSERT_EQ(0, target->fetch(1, &actual_row));
+      const auto &actual =
+          std::get<DenseVectorBuffer>(actual_row.vector_buffer).data;
+      ASSERT_EQ(expected.size(), actual.size());
+      for (size_t offset = 0; offset < actual.size(); offset += sizeof(float)) {
+        float wanted, got;
+        std::memcpy(&wanted, expected.data() + offset, sizeof(wanted));
+        std::memcpy(&got, actual.data() + offset, sizeof(got));
+        EXPECT_NEAR(wanted, got, 0.01f);
+      }
+    }
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, source->close());
+    for (const auto &path : {src_path, dst_path})
+      zvec::test_util::RemoveTestFiles(path);
+  }
+  ASSERT_EQ(0, raw->close());
+  zvec::test_util::RemoveTestFiles(raw_path);
+}
+
 TEST(IndexInterface, ReopenRestoresUniformReformer) {
   constexpr size_t kDimension = 16;
   struct TestCase {

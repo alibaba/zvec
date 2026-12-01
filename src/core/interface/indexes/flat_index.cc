@@ -185,6 +185,7 @@ int FlatIndex::search_with_source(
 
 int FlatIndex::open(const std::string &file_path,
                     StorageOptions storage_options) {
+  if (int ret = prepare_reopen(param_); ret != 0) return ret;
   // Restore the persisted encoding while keeping the configured structural
   // meta for the streamer's open-time compatibility checks.
   if (turbo_quantizer_ != nullptr) {

@@ -25,6 +25,7 @@
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_storage.h>
 #include <zvec/core/interface/index.h>
+#include "algorithm/hnsw/hnsw_entity.h"
 #include "algorithm/hnsw/hnsw_params.h"
 #include "mixed_reducer/merged_provider_index_holder.h"
 #include "mixed_reducer/mixed_reducer_params.h"
@@ -119,21 +120,6 @@ class EmptyBuilder final : public core::IndexStreamer,
   core::IndexMeta meta_;
   Stats stats_;
 };
-
-// An untrained converter cannot decode a live row. Propagate key read errors
-// so an unreadable index cannot be reopened or merged as an all-NULL index.
-int read_empty_slot_count(const core::IndexStreamer::Pointer &streamer,
-                          uint32_t *slots) {
-  auto provider = streamer->create_provider();
-  if (!provider) return core::IndexError_ReadData;
-  auto iter = provider->create_iterator();
-  if (!iter) return core::IndexError_ReadData;
-  if (iter->status() != 0) return iter->status();
-  if (iter->is_valid()) return core::IndexError_Mismatch;
-  if (provider->slot_count() > UINT32_MAX) return core::IndexError_Overflow;
-  *slots = static_cast<uint32_t>(provider->slot_count());
-  return 0;
-}
 
 bool has_group_by_search(const BaseIndexQueryParam::Pointer &search_param) {
   return search_param->group_by_param && search_param->group_by_param->group_by;
@@ -247,6 +233,22 @@ Index::QueryContext::~QueryContext() {
   }
 }
 
+// An untrained converter cannot decode a live row. Propagate key read errors
+// so an unreadable index cannot be reopened or merged as an all-NULL index.
+int Index::read_empty_slot_count(const core::IndexProvider::Pointer &provider,
+                                 uint32_t *slots) {
+  if (!provider) return core::IndexError_ReadData;
+  auto iter = provider->create_iterator();
+  if (!iter) return core::IndexError_ReadData;
+  const bool has_value = iter->is_valid();
+  if (iter->status() != 0) return iter->status();
+  if (has_value) return core::IndexError_Mismatch;
+  const auto span = provider->slot_count();
+  if (span > UINT32_MAX) return core::IndexError_Overflow;
+  *slots = static_cast<uint32_t>(span);
+  return 0;
+}
+
 int Index::open_empty_builder(const core::IndexStorage::Pointer &storage) {
   if (!storage->has(kEmptyBuilderMeta)) return core::IndexError_NoExist;
   IndexMeta meta;
@@ -290,13 +292,18 @@ int Index::persist_empty_builder(uint32_t slots) {
   if (pending_quantizer_training_) {
     // The mutable graph file stays open until a later merge supplies training
     // vectors. Store the input schema and the model settings alongside it.
+    size_t limit = core::HnswEntity::kDefaultDocsHardLimit;
+    proxima_index_params_.get(core::PARAM_HNSW_STREAMER_DOCS_HARD_LIMIT,
+                              &limit);
+    if (slots > limit) return core::IndexError_IndexFull;
     meta.set_quantizer(proxima_index_meta_.quantizer_name(), 0,
                        proxima_index_meta_.quantizer_params());
     int ret = core::IndexHelper::SerializeToStorage(meta, storage_.get(),
                                                     kEmptyBuilderMeta);
     if (ret != 0) return ret;
-    empty_builder_ = std::make_shared<EmptyBuilder>(std::move(meta), slots);
-    is_trained_ = true;
+    core::IndexStreamer::Pointer marker =
+        std::make_shared<EmptyBuilder>(std::move(meta), slots);
+    std::atomic_store(&empty_builder_, std::move(marker));
     return 0;
   }
   auto dumper = core::IndexFactory::CreateDumper("FileDumper");
@@ -320,7 +327,7 @@ int Index::persist_empty_builder(uint32_t slots) {
 }
 
 int Index::train() {
-  if (empty_builder_) return 0;
+  if (current_empty_builder()) return 0;
   if (pending_quantizer_training_ ||
       (turbo_quantizer_ && turbo_quantizer_->requires_original_vectors() &&
        turbo_quantizer_->require_train()))
@@ -334,7 +341,8 @@ BaseIndexParam::Pointer Index::get_param() const {
 }
 
 bool Index::is_trained() const {
-  return is_trained_;
+  return pending_quantizer_training_ ? current_empty_builder() != nullptr
+                                     : is_trained_;
 }
 
 uint32_t Index::get_doc_count() const {
@@ -342,7 +350,9 @@ uint32_t Index::get_doc_count() const {
 }
 
 uint32_t Index::get_slot_count() const {
-  if (empty_builder_) return empty_builder_->create_provider()->slot_count();
+  if (!is_open_) return 0;
+  if (auto empty = current_empty_builder())
+    return empty->create_provider()->slot_count();
   if (pending_quantizer_training_) return 0;
   if (!streamer_) return 0;
   uint32_t slots = 0;
@@ -357,18 +367,20 @@ uint32_t Index::get_slot_count() const {
 }
 
 uint32_t Index::get_vector_count() const {
-  if (!is_open_ || empty_builder_ || pending_quantizer_training_ || !streamer_)
+  if (!is_open_ || pending_quantizer_training_ || empty_builder_ || !streamer_)
     return 0;
   return streamer_->vector_count();
 }
 
 core::IndexStreamer::Pointer Index::index_searcher() {
-  return empty_builder_ ? empty_builder_ : streamer_;
+  auto empty = current_empty_builder();
+  return empty ? empty : streamer_;
 }
 
 core::IndexProvider::Pointer Index::create_index_provider() const {
-  if (empty_builder_) return empty_builder_->create_provider();
-  if (pending_quantizer_training_) return nullptr;
+  if (!is_open_) return nullptr;
+  if (auto empty = current_empty_builder()) return empty->create_provider();
+  if (!streamer_ || pending_quantizer_training_) return nullptr;
   return streamer_->create_provider();
 }
 
@@ -665,10 +677,26 @@ int Index::init(const BaseIndexParam &param) {
 }
 
 
+int Index::prepare_reopen(const BaseIndexParam &configured) {
+  if (is_open_) return core::IndexError_NoReady;
+  if (!storage_) return 0;
+  // File-specific models and streamers must not survive the next open.
+  proxima_index_meta_.clear();
+  converter_.reset();
+  reformer_.reset();
+  metric_.reset();
+  turbo_quantizer_.reset();
+  empty_builder_.reset();
+  pending_quantizer_training_ = false;
+  is_trained_ = false;
+  return init(configured);
+}
+
 int Index::open_streamer(const StorageOptions &options) {
-  if (!pending_quantizer_training_ &&
-      (!streamer_ || streamer_->open(storage_, options.read_only) != 0)) {
-    return core::IndexError_Runtime;
+  if (!pending_quantizer_training_) {
+    if (!streamer_) return core::IndexError_NoReady;
+    int ret = streamer_->open(storage_, options.read_only);
+    if (ret != 0) return ret;
   }
   return finish_streamer_open(options);
 }
@@ -771,7 +799,7 @@ int Index::finish_streamer_open(const StorageOptions &storage_options) {
         if (!has_untrained_streamer_converter())
           return core::IndexError_Runtime;
         uint32_t slots;
-        int ret = read_empty_slot_count(streamer_, &slots);
+        int ret = read_empty_slot_count(streamer_->create_provider(), &slots);
         if (ret != 0) return ret;
         if (slots != 0) is_trained_ = true;
       }
@@ -823,6 +851,11 @@ int Index::add_null(uint32_t id) {
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
   if (builder_ && is_trained_) return core::IndexError_Unsupported;
   if (id == UINT32_MAX) return core::IndexError_InvalidArgument;
+  if (pending_quantizer_training_) {
+    std::lock_guard<std::mutex> lock(pending_slot_mutex_);
+    if (id < get_slot_count()) return core::IndexError_InvalidArgument;
+    return persist_empty_builder(id + 1);
+  }
   return streamer_->reserve_slots(id + 1, /*require_growth=*/true);
 }
 
@@ -867,7 +900,7 @@ int Index::close() {
 }
 
 int Index::flush() {
-  if (pending_quantizer_training_ && !empty_builder_)
+  if (pending_quantizer_training_ && !current_empty_builder())
     return core::IndexError_NoReady;
   if (!is_open_) {
     LOG_ERROR("Index is not open");
@@ -911,9 +944,9 @@ int Index::fetch(const uint32_t doc_id, VectorDataBuffer *vector_data_buffer) {
 }
 
 int Index::add(const VectorData &vector_data, const uint32_t doc_id) {
-  if (pending_quantizer_training_) return core::IndexError_NoReady;
   if (std::holds_alternative<NullVector>(vector_data.vector))
     return add_null(doc_id);
+  if (pending_quantizer_training_) return core::IndexError_NoReady;
   if (has_untrained_streamer_converter()) return core::IndexError_NoReady;
   if (!is_open_) {
     LOG_ERROR("Index is not open");
@@ -974,7 +1007,7 @@ int Index::search(const VectorData &vector_data,
     return core::IndexError_Unsupported;
   }
 
-  if (!is_trained_) {
+  if (!is_trained()) {
     const int status = this->train();
     if (status != 0) {
       LOG_ERROR("Failed to train index");
@@ -996,8 +1029,9 @@ int Index::search(const VectorData &vector_data,
     if (!std::holds_alternative<DenseVector>(vector_data.vector))
       return core::IndexError_InvalidArgument;
     core::IndexContext::Pointer empty_context;
-    auto &context = empty_builder_ ? empty_context : acquire_context();
-    if (!empty_builder_ && !context) return core::IndexError_Runtime;
+    const auto empty = current_empty_builder();
+    auto &context = empty ? empty_context : acquire_context();
+    if (!empty && !context) return core::IndexError_Runtime;
     int ret = _prepare_for_search(vector_data, search_param, context);
     if (context) context->reset();
     if (ret != 0) return ret;
@@ -1360,7 +1394,7 @@ int Index::_refine_dense_candidates(
     LOG_ERROR("Reference index must be open and dense");
     return core::IndexError_Runtime;
   }
-  if (!is_trained_ && this->train() != 0) {
+  if (!is_trained() && this->train() != 0) {
     LOG_ERROR("Failed to train reference index");
     return core::IndexError_Runtime;
   }
@@ -1717,13 +1751,15 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
   if (param_.index_type == IndexType::kFlat && param_.use_external_vector) {
     return core::IndexError_Unsupported;
   }
+  const bool external_originals = !builder_ && turbo_quantizer_ &&
+                                  turbo_quantizer_->requires_original_vectors();
   std::vector<core::IndexStreamer::Pointer> source_streamers;
   source_streamers.reserve(indexes.size());
   for (const auto &index : indexes) {
     if (!index || !index->is_open_ ||
-        (index->pending_quantizer_training_ && !index->empty_builder_))
+        (index->pending_quantizer_training_ && !index->current_empty_builder()))
       return core::IndexError_NoReady;
-    if (index->has_only_empty_slots() &&
+    if ((external_originals || index->has_only_empty_slots()) &&
         (index->is_sparse_ != is_sparse_ ||
          index->input_vector_meta_.data_type() !=
              input_vector_meta_.data_type() ||
@@ -1737,7 +1773,7 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     auto source = index->index_searcher();
     if (index->has_untrained_streamer_converter()) {
       uint32_t slots;
-      int ret = read_empty_slot_count(source, &slots);
+      int ret = read_empty_slot_count(source->create_provider(), &slots);
       if (ret != 0) return ret;
       // The native streamer stores encoded rows. An all-NULL source instead
       // describes the original layout consumed by merge and training.
@@ -1786,12 +1822,18 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     for (size_t i = 0; i < indexes.size(); ++i) {
       const auto &index = indexes[i];
       const auto &source = source_streamers[i];
-      auto provider = source ? source->create_provider() : nullptr;
-      if (!provider || index->is_sparse_ ||
+      if (!source || index->is_sparse_ ||
           index->input_vector_meta_.data_type() !=
               input_vector_meta_.data_type() ||
           index->input_vector_meta_.dimension() !=
-              input_vector_meta_.dimension() ||
+              input_vector_meta_.dimension())
+        return core::IndexError_Mismatch;
+      if (external_originals) {
+        sources.push_back({source});
+        continue;
+      }
+      auto provider = source->create_provider();
+      if (!provider ||
           (!index->reformer_ && !index->turbo_quantizer_ &&
            (provider->data_type() != input_vector_meta_.data_type() ||
             provider->dimension() != input_vector_meta_.dimension() ||
@@ -1819,7 +1861,8 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     }
     auto holder = std::make_shared<core::MergedProviderIndexHolder>(
         input_vector_meta_, std::move(sources), get_slot_count());
-    int init_ret = holder->init(filter);
+    int init_ret =
+        external_originals ? holder->plan_slots(filter) : holder->init(filter);
     if (init_ret != 0) return init_ret;
     reducer->set_merged_holder(holder);
     if (holder->count() == 0) {
@@ -1834,8 +1877,16 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
       LOG_ERROR("No vectors available to train quantization");
       return core::IndexError_InvalidArgument;
     }
-    int ret = pending_quantizer_training_ ? turbo_quantizer_->train(holder)
-                                          : converter_->train(holder);
+    int ret = 0;
+    if (!pending_quantizer_training_) {
+      ret = converter_->train(holder);
+    } else if (!turbo_quantizer_->requires_original_vectors()) {
+      ret = turbo_quantizer_->train(holder);
+    } else if (!streamer_->original_provider() ||
+               streamer_->original_provider()->count() == 0) {
+      return core::IndexError_NoReady;
+    }
+    // Original-vector quantizers train from their provider at streamer open.
     if (holder->status() != 0) return holder->status();
     if (ret != 0) {
       LOG_ERROR("Failed to train quantization from merge sources");
@@ -1890,10 +1941,8 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     if (holder->slot_count() != 0 && holder->count() == 0)
       return persist_empty_builder(holder->slot_count());
   }
-  if (reducer->reduce(filter) != 0) {
-    LOG_ERROR("Failed to reduce");
-    return core::IndexError_Runtime;
-  }
+  int ret = reducer->reduce(filter);
+  if (ret != 0) return ret;
   is_trained_ = true;
   return 0;
 }

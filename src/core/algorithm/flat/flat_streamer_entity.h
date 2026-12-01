@@ -259,7 +259,7 @@ class FlatStreamerEntity {
       return -1;
     }
     if (!use_key_info_map_) {
-      // Positional indexes do not rebuild the key cache on open.
+      // Read positional keys from storage and preserve storage read errors.
       return get_key_by_position(id, out);
     }
     if (id >= id_key_vector_.size()) {
@@ -298,7 +298,7 @@ class FlatStreamerEntity {
 
   virtual int add_vector_with_id(const uint32_t id, const void *query,
                                  const uint32_t element_size,
-                                 bool require_growth = false);
+                                 bool require_new = false);
 
  protected:
   const IndexMetric::MatrixDistance &distance() const {
@@ -399,6 +399,7 @@ class FlatStreamerEntity {
     uint32_t block_index_{0u};
     uint32_t block_vector_index_{0u};
     uint32_t block_vector_count_{0u};
+    size_t slots_read_{0};
     int status_{0};
     bool is_valid_{true};
     bool include_empty_{false};
@@ -537,12 +538,13 @@ class FlatStreamerEntity {
       const BlockLocation &block,
       IndexStorage::MemoryBlock &deletion_map_block) const {
     auto segment = this->get_segment(block.segment_id);
-    ailego_assert_with(segment != nullptr, "Index Overflow");
     size_t off = this->get_block_deletion_map_offset(block.block_index);
-    if (segment->read(off, deletion_map_block, sizeof(DeletionMap)) !=
-        sizeof(DeletionMap)) {
+    if (!segment ||
+        segment->read(off, deletion_map_block, sizeof(DeletionMap)) !=
+            sizeof(DeletionMap) ||
+        !deletion_map_block.data()) {
       LOG_ERROR("Failed to read deletion map, off=%zu", off);
-      return -1;
+      return IndexError_ReadData;
     }
     return 0;
   }
@@ -627,7 +629,7 @@ class FlatContiguousStreamerEntity : public FlatStreamerEntity {
 
   int add(uint64_t key, const void *vec, size_t size) override;
   int add_vector_with_id(uint32_t id, const void *query, uint32_t element_size,
-                         bool require_growth = false) override;
+                         bool require_new = false) override;
 
   int search(const void *query, const IndexFilter &filter, uint32_t *scan_count,
              IndexDocumentHeap *heap, IndexContext::Stats *context_stats,

@@ -109,8 +109,9 @@ int HNSWIndex::open(const std::string &file_path,
     return core::IndexError_Unsupported;
   }
 #endif
-  if (is_open_) return core::IndexError_NoReady;
-  int ret = Index::open(file_path, storage_options);
+  int ret = prepare_reopen(param_);
+  if (ret != 0) return ret;
+  ret = Index::open(file_path, storage_options);
   if (ret == 0) {
     file_path_ = file_path;
     storage_options_ = storage_options;
@@ -185,9 +186,6 @@ int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
   }
   auto reopen_options = storage_options_;
   reopen_options.create_new = false;
-  // Reinitialize to discard the closed streamer's entity and cached context.
-  ret = Index::init(param_);
-  if (ret != 0) return ret;
   ret = open(file_path_, reopen_options);
   if (ret == 0) is_trained_ = true;
   return ret;
@@ -195,6 +193,14 @@ int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
 
 int HNSWIndex::open_streamer(const StorageOptions &options) {
   if (options.create_new) {
+    if (turbo_quantizer_ && turbo_quantizer_->requires_original_vectors() &&
+        param_.provider && param_.provider->count() == 0) {
+      uint32_t slots;
+      int ret = read_empty_slot_count(param_.provider, &slots);
+      if (ret != 0) return ret;
+      if (slots == 0) return core::IndexError_NoReady;
+      pending_quantizer_training_ = true;
+    }
     return Index::open_streamer(options);
   }
   core::IndexMeta persisted_meta;
@@ -206,8 +212,13 @@ int HNSWIndex::open_streamer(const StorageOptions &options) {
       auto empty = std::move(empty_builder_);
       const auto &meta = empty->meta();
       const auto &name = meta.quantizer_name();
-      if (is_sparse_ || param_.use_external_vector || param_.provider ||
-          (name != "PqInt4Quantizer" && name != "PqInt8Quantizer"))
+      const bool rabitq = name == "RabitqQuantizer";
+#if !RABITQ_SUPPORTED
+      if (rabitq) return core::IndexError_Unsupported;
+#endif
+      const bool pq = name == "PqInt4Quantizer" || name == "PqInt8Quantizer";
+      if (is_sparse_ || param_.use_external_vector || (!rabitq && !pq) ||
+          (pq && param_.provider))
         return core::IndexError_Mismatch;
       auto quantizer = core::IndexFactory::CreateQuantizer(name);
       if (!quantizer) return core::IndexError_NoExist;
@@ -556,7 +567,8 @@ int HNSWIndex::_prepare_for_search(
     return core::IndexError_Runtime;
   }
 
-  if (empty_builder_) return 0;
+  // A slot-only query validates its parameters without a graph context.
+  if (!context) return 0;
 
   // Set group state first so set_topk() derives the effective candidate count.
   _set_group_by_on_context(search_param, context);

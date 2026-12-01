@@ -277,12 +277,20 @@ void DiskAnnSearcherTest::TearDown() {
 }
 
 TEST_F(DiskAnnSearcherTest, LegacyCompactDocumentSlots) {
-  for (uint64_t base : {uint64_t{0}, uint64_t{1} << 40}) {
+  struct Case {
+    uint64_t base;
+    uint32_t deleted;
+  };
+  for (auto [base, deleted] : {Case{0, 0}, Case{uint64_t{1} << 40, 0},
+                               Case{0, 2}, Case{uint64_t{1} << 40, 2}}) {
+    SCOPED_TRACE(testing::Message() << base << ", deleted=" << deleted);
     auto holder = make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dim);
     constexpr uint32_t count = 16;
     for (uint32_t i = 0; i < count; ++i) {
-      ASSERT_TRUE(
-          holder->emplace(base + i * 2, NumericalVector<float>(dim, i)));
+      // Put tombstones before live vectors in graph order. The compact key
+      // mapping sorts them after live keys.
+      const auto key = i < deleted ? kInvalidKey : base + (i - deleted) * 2;
+      ASSERT_TRUE(holder->emplace(key, NumericalVector<float>(dim, i)));
     }
     Params params;
     params.set(PARAM_DISKANN_BUILDER_MAX_DEGREE, 8);
@@ -292,7 +300,8 @@ TEST_F(DiskAnnSearcherTest, LegacyCompactDocumentSlots) {
     ASSERT_EQ(0, builder->init(*_index_meta_ptr, params));
     ASSERT_EQ(0, builder->train(holder));
     ASSERT_EQ(0, builder->build(holder));
-    const auto path = _dir + "compact_" + std::to_string(base);
+    const auto path = _dir + "compact_" + std::to_string(base) + "_" +
+                      std::to_string(deleted);
     auto dumper = IndexFactory::CreateDumper("FileDumper");
     ASSERT_EQ(0, dumper->create(path));
     ASSERT_EQ(0, builder->dump(dumper));
@@ -307,19 +316,59 @@ TEST_F(DiskAnnSearcherTest, LegacyCompactDocumentSlots) {
       auto provider = searcher->create_provider();
       ASSERT_NE(nullptr, provider);
       const bool expand = document_ids && base == 0;
-      const size_t slots = expand ? 2 * count - 1 : count;
-      EXPECT_EQ(count, provider->count());
+      const size_t live = count - deleted;
+      const size_t slots = expand ? 2 * live - 1 : count;
+      EXPECT_EQ(live, provider->count());
+      EXPECT_EQ(live, searcher->vector_count());
       EXPECT_EQ(slots, provider->slot_count());
       auto rows = provider->create_slot_iterator();
       for (size_t i = 0; i < slots; ++i) {
         ASSERT_TRUE(rows->is_valid());
-        EXPECT_EQ(expand ? (i % 2 ? UINT64_MAX : i) : base + 2 * i,
-                  rows->key());
+        const auto key = expand ? (i % 2 ? kInvalidKey : i)
+                                : (i < live ? base + 2 * i : kInvalidKey);
+        EXPECT_EQ(key, rows->key());
+        if (key == kInvalidKey) EXPECT_EQ(nullptr, rows->data());
         rows->next();
       }
       EXPECT_FALSE(rows->is_valid());
       EXPECT_EQ(0, rows->status());
-      EXPECT_NE(nullptr, provider->get_vector(base + 30));
+      auto values = provider->create_iterator();
+      for (size_t i = 0; i < live; ++i) {
+        ASSERT_TRUE(values->is_valid());
+        EXPECT_EQ(base + 2 * i, values->key());
+        values->next();
+      }
+      EXPECT_FALSE(values->is_valid());
+      EXPECT_EQ(0, values->status());
+      EXPECT_NE(nullptr, provider->get_vector(base + 2 * (live - 1)));
+      EXPECT_EQ(nullptr, provider->get_vector(kInvalidKey));
+
+      if (deleted) {
+        IndexStorage::MemoryBlock vector;
+        EXPECT_EQ(IndexError_NoExist,
+                  searcher->get_vector_by_key(kInvalidKey, vector));
+        EXPECT_EQ(IndexError_NoExist, searcher->get_vector_by_id(0, vector));
+        auto ctx = searcher->create_context();
+        ASSERT_NE(nullptr, ctx);
+        ctx->set_topk(count);
+        IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+        NumericalVector<float> query(dim, 0);
+        for (bool filtered : {false, true}) {
+          if (filtered)
+            ctx->set_filter([](uint64_t key) {
+              EXPECT_NE(kInvalidKey, key);
+              return false;
+            });
+          ASSERT_EQ(0, searcher->search_bf_impl(query.data(), qmeta, ctx));
+          ASSERT_EQ(live, ctx->result().size());
+          for (const auto &doc : ctx->result())
+            EXPECT_NE(kInvalidKey, doc.key());
+          ASSERT_EQ(0, searcher->search_impl(query.data(), qmeta, ctx));
+          ASSERT_FALSE(ctx->result().empty());
+          for (const auto &doc : ctx->result())
+            EXPECT_NE(kInvalidKey, doc.key());
+        }
+      }
     }
   }
 }

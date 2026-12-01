@@ -69,13 +69,15 @@ struct SparseVectorItem {
   key_t pkey_{0};
   std::vector<uint32_t> sparse_indices_{};
   std::string sparse_values_{};
+  bool needs_convert_{false};
 
   SparseVectorItem() = default;
   SparseVectorItem(key_t pkey, std::vector<uint32_t> sparse_indices,
-                   std::string sparse_values)
+                   std::string sparse_values, bool needs_convert)
       : pkey_(pkey),
         sparse_indices_(std::move(sparse_indices)),
-        sparse_values_(std::move(sparse_values)) {}
+        sparse_values_(std::move(sparse_values)),
+        needs_convert_(needs_convert) {}
 };
 
 class SparseUtility {

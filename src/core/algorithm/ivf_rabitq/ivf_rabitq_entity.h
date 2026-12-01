@@ -80,6 +80,9 @@ class IvfRabitqEntity {
   uint32_t total_vector_count() const {
     return header_.total_vector_count;
   }
+  size_t live_vector_count() const {
+    return total_vector_count() - deleted_count_;
+  }
   uint32_t padded_dim() const {
     return header_.padded_dim;
   }
@@ -135,6 +138,7 @@ class IvfRabitqEntity {
   IndexStorage::MemoryBlock keys_block_;
   IndexStorage::Segment::Pointer mapping_;
   size_t legacy_slot_count_{0};
+  size_t deleted_count_{0};
 
   const char *batch_data_{nullptr};
   const char *ex_data_{nullptr};

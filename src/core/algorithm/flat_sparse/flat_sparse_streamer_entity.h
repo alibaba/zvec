@@ -73,7 +73,7 @@ class FlatSparseStreamerEntity : public FlatSparseEntity {
   //! Add sparse vector to linear index with id
   int add_vector_with_id(uint32_t id, const std::string &sparse_vector,
                          uint32_t sparse_count, bool is_null = false,
-                         bool require_growth = false);
+                         bool require_new = false);
 
   //! Clone entity
   FlatSparseStreamerEntity::Pointer clone() const;
@@ -103,18 +103,19 @@ class FlatSparseStreamerEntity : public FlatSparseEntity {
     key_map_.set_enabled(enabled);
   }
 
-  node_id_t find_node(uint64_t key) const {
-    if (key == kInvalidKey) return kInvalidNodeId;
-    if (key_map_.enabled()) {
-      node_id_t id = key_map_.find(key);
-      return contains_node(id) && get_key(id) == key ? id : kInvalidNodeId;
-    }
-    if (key >= doc_cnt()) return kInvalidNodeId;
-    node_id_t id = static_cast<node_id_t>(key);
-    return contains_node(id) && get_key(id) == key ? id : kInvalidNodeId;
-  }
-  inline node_id_t get_id(uint64_t key) const override {
-    return find_node(key);
+  int read_id(uint64_t key, node_id_t *id) const override {
+    *id = kInvalidNodeId;
+    if (key == kInvalidKey || (!key_map_.enabled() && key >= doc_cnt()))
+      return IndexError_NoExist;
+    const node_id_t slot =
+        key_map_.enabled() ? key_map_.find(key) : static_cast<node_id_t>(key);
+    if (slot >= doc_cnt()) return IndexError_NoExist;
+    uint64_t stored_key;
+    const int ret = read_key(slot, &stored_key);
+    if (ret != 0) return ret;
+    if (stored_key != key) return IndexError_NoExist;
+    *id = slot;
+    return 0;
   }
 
   uint64_t get_key(node_id_t node_id) const override;
@@ -130,17 +131,6 @@ class FlatSparseStreamerEntity : public FlatSparseEntity {
   int get_sparse_vector_ptr_by_id(
       const node_id_t id, IndexStorage::MemoryBlock &sparse_vector_block,
       uint32_t *sparse_vector_len) const override;
-
-  float get_search_distance(const std::string &vector,
-                            node_id_t target_node_id) const override {
-    float dist;
-    const void *target_vector;
-    uint32_t target_vector_len;
-    get_sparse_vector_ptr_by_id(target_node_id, &target_vector,
-                                &target_vector_len);
-    search_sparse_distance_(vector.c_str(), target_vector, &dist);
-    return dist;
-  }
 
  private:
   void inc_doc_count() {
@@ -247,7 +237,6 @@ class FlatSparseStreamerEntity : public FlatSparseEntity {
 
   // metric
   IndexMetric::Pointer metric_{};
-  IndexMetric::MatrixSparseDistance search_sparse_distance_{};
 
   mutable std::mutex mutex_{};
   LiveVectorCount vector_count_;

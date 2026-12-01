@@ -184,12 +184,8 @@ int FlatSparseStreamer::add_impl(uint64_t pkey, const uint32_t sparse_count,
                                  const void *sparse_query,
                                  const IndexQueryMeta &qmeta,
                                  Context::Pointer &context) {
-  if (pkey == UINT64_MAX) return IndexError_InvalidArgument;
-  if (!use_id_map_) {
-    if (pkey >= UINT32_MAX) return IndexError_InvalidArgument;
-    return add_with_id_impl(static_cast<uint32_t>(pkey), sparse_count,
-                            sparse_indices, sparse_query, qmeta, context);
-  }
+  if (pkey == UINT64_MAX || (!use_id_map_ && pkey >= UINT32_MAX))
+    return IndexError_InvalidArgument;
 
   if (state_ != STATE_OPENED) {
     LOG_ERROR("Failed to add_impl, open streamer first!");
@@ -232,7 +228,11 @@ int FlatSparseStreamer::add_impl(uint64_t pkey, const uint32_t sparse_count,
   SparseUtility::TransSparseFormat(sparse_count, sparse_indices, sparse_query,
                                    meta_.unit_size(), sparse_query_buffer);
 
-  ret = entity_.add(pkey, sparse_query_buffer, sparse_count);
+  ret = use_id_map_ ? entity_.add(pkey, sparse_query_buffer, sparse_count)
+                    : entity_.add_vector_with_id(
+                          static_cast<uint32_t>(pkey), sparse_query_buffer,
+                          sparse_count,
+                          /*is_null=*/false, /*require_new=*/true);
   if (ret != 0) {
     LOG_ERROR("Failed to add sparse vector, key=%zu, ret=%s", (size_t)pkey,
               IndexError::What(ret));

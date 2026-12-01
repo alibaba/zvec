@@ -49,6 +49,7 @@ int FlatSparseStreamerEntity::open(IndexStorage::Pointer storage,
     int ret = this->load_storage(storage, meta);
     if (ailego_unlikely(ret != 0)) {
       LOG_ERROR("Failed to load storage index");
+      close();
       return ret;
     }
   } else {
@@ -206,9 +207,12 @@ int FlatSparseStreamerEntity::load_storage(IndexStorage::Pointer storage,
   // load keys
   size_t loaded_count = 0;
   for (node_id_t i = 0; i < meta_.doc_cnt; ++i) {
-    if (contains_node(i)) {
+    uint64_t key;
+    int ret = read_key(i, &key);
+    if (ret != 0) return ret;
+    if (key != kInvalidKey) {
       ++loaded_count;
-      key_map_.insert(get_key(i), i);
+      key_map_.insert(key, i);
     }
   }
 
@@ -576,10 +580,13 @@ int FlatSparseStreamerEntity::add(uint64_t key,
   }
 
   // duplicate check
-  if (ailego_unlikely(get_id(key) != kInvalidNodeId)) {
+  node_id_t existing;
+  const int lookup = read_id(key, &existing);
+  if (lookup == 0) {
     LOG_WARN("Try to add duplicate key, ignore it");
     return IndexError_Duplicate;
   }
+  if (lookup != IndexError_NoExist) return lookup;
 
   uint64_t sparse_offset;
   int ret = write_sparse_vector_to_chunk(sparse_vector, sparse_vector_len,
@@ -600,7 +607,7 @@ int FlatSparseStreamerEntity::add(uint64_t key,
 
 int FlatSparseStreamerEntity::add_vector_with_id(
     uint32_t id, const std::string &sparse_vector, const uint32_t sparse_count,
-    bool is_null, bool require_growth) {
+    bool is_null, bool require_new) {
   if (id == kInvalidNodeId) return IndexError_InvalidArgument;
   uint32_t sparse_vector_len = sparse_vector.size();
 
@@ -617,7 +624,11 @@ int FlatSparseStreamerEntity::add_vector_with_id(
   std::lock_guard<std::mutex> lock(mutex_);
 
   if (is_null && id < doc_cnt())
-    return require_growth ? IndexError_InvalidArgument : 0;
+    return require_new ? IndexError_InvalidArgument : 0;
+  if (!is_null) {
+    int ret = key_map_.check_slot_write(*this, id, require_new);
+    if (ret != 0) return ret;
+  }
   if (id >= doc_cnt() && id >= max_doc_cnt_) return IndexError_IndexFull;
   AILEGO_DEFER(
       [&]() { key_revision_->fetch_add(1, std::memory_order_release); });

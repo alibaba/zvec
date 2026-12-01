@@ -67,6 +67,9 @@ class MergedProviderIndexHolder final : public IndexHolder,
   //! Scan source keys once, cache the filter decisions and calculate count.
   int init(const IndexFilter &filter, std::atomic<bool> *stop_flag = nullptr);
 
+  // An external original-vector provider supplies the payload during reduction.
+  int plan_slots(const IndexFilter &filter);
+
   size_t count() const override;
   bool keep(size_t source_index, size_t ordinal) const;
   size_t dimension() const override;
@@ -88,6 +91,8 @@ class MergedProviderIndexHolder final : public IndexHolder,
  private:
   class Iterator;
   class OrdinalReader;
+  enum class Plan { kNone, kSlots, kVectors };
+  int plan(const IndexFilter &filter, std::atomic<bool> *stop_flag, Plan mode);
 
   IndexProvider::Pointer acquire_provider(size_t source_index,
                                           bool validate_planned_slots);
@@ -100,7 +105,7 @@ class MergedProviderIndexHolder final : public IndexHolder,
   size_t count_{0};
   size_t filtered_count_{0};
   bool has_filter_{false};
-  bool initialized_{false};
+  Plan plan_{Plan::kNone};
   std::atomic<int> status_{0};
   std::atomic<bool> *stop_flag_{nullptr};
 };

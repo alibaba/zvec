@@ -85,6 +85,117 @@ void build_process(IndexBuilder::Pointer &builder,
   ASSERT_EQ(0UL, stats.discarded_count());
 }
 
+TEST_F(FlatBuilderTest, BuildPreservesDeclaredSlotsAndProviderPositions) {
+  constexpr uint32_t dim = 16, slots = 6;
+  for (auto order : {IndexMeta::MO_ROW, IndexMeta::MO_COLUMN}) {
+    IndexMeta meta(IndexMeta::DT_FP32, dim);
+    meta.set_major_order(order);
+    meta.set_metric("SquaredEuclidean", 0, Params{});
+    for (const auto &rows : std::vector<std::vector<uint64_t>>{
+             {},
+             {2},
+             {4, 1},
+             {UINT64_MAX, 40, UINT64_MAX, 70, UINT64_MAX, UINT64_MAX}}) {
+      SCOPED_TRACE(testing::PrintToString(rows));
+      auto input =
+          std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dim);
+      std::vector<uint64_t> expected(slots, UINT64_MAX);
+      for (size_t i = 0; i < rows.size(); ++i) {
+        const auto key = rows[i];
+        ASSERT_TRUE(input->emplace(
+            key, NumericalVector<float>(dim, key == UINT64_MAX ? 0 : key)));
+        if (key != UINT64_MAX) expected[rows.size() == slots ? i : key] = key;
+      }
+      input->set_slot_count(slots);
+      IndexHolder::Pointer holder = input;
+      IndexSearcher::Pointer previous;
+      for (int pass = 0; pass < 2; ++pass) {
+        SCOPED_TRACE(pass);
+        const auto path = dir_ + "nullable." + std::to_string(pass);
+        auto builder = IndexFactory::CreateBuilder("FlatBuilder");
+        auto dumper = IndexFactory::CreateDumper("FileDumper");
+        ASSERT_EQ(0, builder->init(meta, {}));
+        ASSERT_EQ(0, dumper->create(path));
+        ASSERT_EQ(0, IndexBuilder::TrainBuildAndDump(builder, holder, dumper));
+        ASSERT_EQ(slots, builder->slot_count());
+        ASSERT_EQ(0, dumper->close());
+        auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+        auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
+        ASSERT_EQ(0, storage->open(path, false));
+        ASSERT_EQ(0, searcher->init({}));
+        ASSERT_EQ(0, searcher->load(storage, {}));
+        auto provider = searcher->create_provider();
+        ASSERT_EQ(slots, provider->slot_count());
+        ASSERT_EQ(
+            slots - std::count(expected.begin(), expected.end(), UINT64_MAX),
+            provider->count());
+        auto iter = provider->create_slot_iterator();
+        for (auto key : expected) {
+          ASSERT_TRUE(iter->is_valid());
+          EXPECT_EQ(key, iter->key());
+          if (key == UINT64_MAX) {
+            EXPECT_EQ(nullptr, iter->data());
+          } else {
+            ASSERT_NE(nullptr, iter->data());
+            EXPECT_FLOAT_EQ(key, *static_cast<const float *>(iter->data()));
+          }
+          iter->next();
+        }
+        EXPECT_FALSE(iter->is_valid());
+        EXPECT_EQ(0, iter->status());
+        holder = provider;
+        previous = std::move(searcher);
+      }
+    }
+  }
+}
+
+TEST_F(FlatBuilderTest, DenseProviderKeepsPhysicalOrderWithoutSlotSegment) {
+  struct Provider : MultiPassIndexProvider<IndexMeta::DT_FP32> {
+    explicit Provider(size_t dim)
+        : MultiPassIndexProvider(dim), physical(dim) {}
+    Iterator::Pointer create_slot_iterator() override {
+      return physical.create_iterator();
+    }
+    MultiPassIndexHolder<IndexMeta::DT_FP32> physical;
+  };
+
+  auto source = std::make_shared<Provider>(DIMENSION);
+  for (uint64_t key : {40U, 70U}) {
+    ASSERT_TRUE(source->emplace(key, NumericalVector<float>(DIMENSION, key)));
+  }
+  for (uint64_t key : {70U, 40U}) {
+    ASSERT_TRUE(
+        source->physical.emplace(key, NumericalVector<float>(DIMENSION, key)));
+  }
+  ASSERT_EQ(source->count(), source->slot_count());
+  auto builder = IndexFactory::CreateBuilder("FlatBuilder");
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  const auto path = dir_ + "dense_provider";
+  ASSERT_EQ(0, builder->init(meta_, {}));
+  ASSERT_EQ(0, dumper->create(path));
+  ASSERT_EQ(0, IndexBuilder::TrainBuildAndDump(builder, source, dumper));
+  ASSERT_EQ(0, dumper->close());
+  auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+  auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
+  ASSERT_EQ(0, storage->open(path, false));
+  EXPECT_EQ(nullptr, storage->get(FLAT_SEGMENT_SLOTS_SEG_ID));
+  ASSERT_EQ(0, searcher->init({}));
+  ASSERT_EQ(0, searcher->load(storage, {}));
+  auto provider = searcher->create_provider();
+  ASSERT_EQ(2U, provider->slot_count());
+  auto iter = provider->create_slot_iterator();
+  for (uint64_t key : {70U, 40U}) {
+    ASSERT_TRUE(iter->is_valid());
+    EXPECT_EQ(key, iter->key());
+    ASSERT_NE(nullptr, iter->data());
+    EXPECT_FLOAT_EQ(key, *static_cast<const float *>(iter->data()));
+    iter->next();
+  }
+  EXPECT_FALSE(iter->is_valid());
+  EXPECT_EQ(0, iter->status());
+}
+
 TEST_F(FlatBuilderTest, LegacyDumpKeepsHolesOutOfSearchAndValueIteration) {
   constexpr uint32_t dim = 16, slots = 34;
   const IndexQueryMeta query_meta(IndexMeta::DT_FP32, dim);

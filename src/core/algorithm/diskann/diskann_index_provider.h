@@ -97,7 +97,7 @@ class DiskAnnIndexProvider : public IndexProvider {
   }
 
   size_t count() const override {
-    return entity_->doc_cnt();
+    return entity_->vector_count();
   }
 
   size_t dimension() const override {

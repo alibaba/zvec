@@ -249,6 +249,7 @@ class ZVEC_CORE_API Index {
   friend class IndexFactory;
   Index() = default;
   int init(const BaseIndexParam &param);
+  int prepare_reopen(const BaseIndexParam &configured);
 
 
  protected:
@@ -274,15 +275,22 @@ class ZVEC_CORE_API Index {
   bool has_untrained_streamer_converter() const {
     return !builder_ && converter_ && !reformer_;
   }
-  bool has_only_empty_slots() const {
-    return empty_builder_ || has_untrained_streamer_converter();
+  core::IndexStreamer::Pointer current_empty_builder() const {
+    return pending_quantizer_training_ ? std::atomic_load(&empty_builder_)
+                                       : empty_builder_;
   }
+  bool has_only_empty_slots() const {
+    return current_empty_builder() || has_untrained_streamer_converter();
+  }
+  static int read_empty_slot_count(const core::IndexProvider::Pointer &provider,
+                                   uint32_t *slots);
   int add_null(uint32_t doc_id);
   int open_empty_builder(const core::IndexStorage::Pointer &storage);
   int persist_empty_builder(uint32_t slots);
 
   std::string file_path_;
   core::IndexStreamer::Pointer empty_builder_;
+  std::mutex pending_slot_mutex_;
 
   bool init_context();
   core::IndexContext::Pointer &acquire_context();
@@ -416,6 +424,7 @@ class ZVEC_CORE_API IVFIndex : public Index {
  public:
   uint32_t get_slot_count() const override {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!is_open_) return 0;
     return is_trained_ ? Index::get_slot_count() : doc_cache_.size();
   }
   uint32_t get_vector_count() const override;
@@ -523,6 +532,10 @@ class ZVEC_CORE_API HNSWIndex : public Index {
 class ZVEC_CORE_API VamanaIndex : public Index {
  public:
   VamanaIndex() = default;
+  int open(const std::string &file_path, StorageOptions options) override {
+    int ret = prepare_reopen(param_);
+    return ret == 0 ? Index::open(file_path, options) : ret;
+  }
 
   int merge(const std::vector<Index::Pointer> &indexes,
             const IndexFilter &filter,
@@ -544,6 +557,10 @@ class ZVEC_CORE_API VamanaIndex : public Index {
 class ZVEC_CORE_API HNSWRabitqIndex : public Index {
  public:
   HNSWRabitqIndex() = default;
+  int open(const std::string &file_path, StorageOptions options) override {
+    int ret = prepare_reopen(param_);
+    return ret == 0 ? Index::open(file_path, options) : ret;
+  }
 
  protected:
   int create_and_init_streamer(const BaseIndexParam &param) override;
@@ -562,6 +579,7 @@ class ZVEC_CORE_API IVFRabitqIndex : public Index {
  public:
   uint32_t get_slot_count() const override {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!is_open_) return 0;
     return is_trained_ ? Index::get_slot_count() : doc_cache_.size();
   }
   uint32_t get_vector_count() const override;
@@ -596,6 +614,7 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
  public:
   uint32_t get_slot_count() const override {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!is_open_) return 0;
     return is_trained_ ? Index::get_slot_count() : doc_cache_.size();
   }
   uint32_t get_vector_count() const override;

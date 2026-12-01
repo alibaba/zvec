@@ -109,14 +109,8 @@ int IVFRabitqIndex::open(const std::string &file_path,
     LOG_ERROR("Cannot create storage for a read-only index");
     return core::IndexError_Runtime;
   }
-  if (is_open_) return core::IndexError_NoReady;
-  if (storage_) {
-    proxima_index_meta_ = {};
-    converter_.reset();
-    reformer_.reset();
-    int ret = Index::init(param_);
-    if (ret != 0) return ret;
-  }
+  int reopen_status = prepare_reopen(param_);
+  if (reopen_status != 0) return reopen_status;
   ailego::Params storage_params;
   file_path_ = file_path;
   is_read_only_ = storage_options.read_only;

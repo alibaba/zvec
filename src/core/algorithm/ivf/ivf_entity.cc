@@ -21,6 +21,7 @@
 #include <core/quantizer/quantizer_params.h>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include "metric/metric_params.h"
+#include "utility/document_slot_mapping.h"
 #include "ivf_utility.h"
 namespace zvec {
 namespace core {
@@ -909,29 +910,18 @@ int IVFEntity::load(const IndexStorage::Pointer &container, bool document_ids) {
   }
 
   if (slot_count() > vector_count()) {
-    ret = validate_slot_mapping();
+    ret = ValidateDocumentSlotMapping(*mapping_, vector_count(), nullptr,
+                                      keys_.get());
     ivf_check_error_code(ret);
-  } else if (vector_count() != 0) {
-    uint32_t id;
-    uint64_t last_key;
-    ret = read_ordered_key(vector_count() - 1, &id, &last_key);
+  } else {
+    ret = ReadCompactDocumentSpan(
+        vector_count(), document_ids,
+        [this](size_t rank, uint64_t *key) {
+          uint32_t id;
+          return read_ordered_key(rank, &id, key);
+        },
+        &deleted_count_, &legacy_slot_count_);
     ivf_check_error_code(ret);
-    if (last_key == kInvalidKey) {
-      // Deleted postings sort after every live key in legacy mappings.
-      size_t live_count;
-      ret = find_ordered_key(kInvalidKey, &live_count, &id);
-      ivf_check_error_code(ret);
-      deleted_count_ = vector_count() - live_count;
-      if (document_ids) {
-        legacy_slot_count_ = vector_count();
-        if (live_count != 0) {
-          ret = read_ordered_key(live_count - 1, &id, &last_key);
-          ivf_check_error_code(ret);
-        }
-      }
-    }
-    if (document_ids && last_key < UINT32_MAX && last_key >= vector_count())
-      legacy_slot_count_ = last_key + 1;
   }
 
   norm_value_sqrt_ =
@@ -1813,46 +1803,6 @@ uint32_t IVFEntity::key_to_id(uint64_t key) const {
     return std::numeric_limits<uint32_t>::max();
   }
   return id;
-}
-
-int IVFEntity::validate_slot_mapping() const {
-  // Keys are indexed by posting ID, so slot order can visit them randomly.
-  // Keep one view of the compact keys and stream the potentially long NULL
-  // tail.
-  IndexStorage::MemoryBlock key_block;
-  const size_t key_bytes = vector_count() * sizeof(uint64_t);
-  if (key_bytes && keys_->read(0, key_block, key_bytes) != key_bytes) {
-    const int err = keys_->read_error();
-    if (err != IndexError_NoMemory) return err;
-    // A small read budget can still validate live keys individually.
-    key_block.reset();
-  }
-
-  std::array<uint32_t, 4096> ids;
-  size_t values = 0;
-  for (size_t start = 0; start < slot_count();) {
-    const size_t count = std::min(ids.size(), slot_count() - start);
-    const size_t bytes = count * sizeof(ids[0]);
-    if (mapping_->fetch(start * sizeof(ids[0]), ids.data(), bytes) != bytes)
-      return mapping_->read_error();
-    for (size_t i = 0; i < count; ++i) {
-      const uint32_t id = ids[i];
-      if (id == UINT32_MAX) continue;
-      if (id >= vector_count()) return IndexError_InvalidFormat;
-      uint64_t key;
-      const size_t offset = id * sizeof(key);
-      if (key_block.data()) {
-        std::memcpy(&key, static_cast<const char *>(key_block.data()) + offset,
-                    sizeof(key));
-      } else if (keys_->fetch(offset, &key, sizeof(key)) != sizeof(key)) {
-        return keys_->read_error();
-      }
-      if (key != start + i) return IndexError_InvalidFormat;
-      ++values;
-    }
-    start += count;
-  }
-  return values == vector_count() ? 0 : IndexError_InvalidFormat;
 }
 
 int IVFEntity::slot_to_id(size_t slot, uint32_t *id) const {

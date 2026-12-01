@@ -118,10 +118,12 @@ class DiskAnnIndexer {
 
   int is_filtered(DiskAnnContext *ctx, diskann_id_t id, bool *filtered) const {
     *filtered = false;
-    if (!ctx->filter().is_valid()) return 0;
+    if (!ctx->filter().is_valid() &&
+        entity_->vector_count() == entity_->doc_cnt())
+      return 0;
     diskann_key_t key;
     const int status = entity_->read_key(id, &key);
-    if (status == 0) *filtered = ctx->filter()(key);
+    if (status == 0) *filtered = key == kInvalidKey || ctx->filter()(key);
     return status;
   }
 

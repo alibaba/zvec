@@ -315,6 +315,7 @@ int DiskAnnBuilderEntity::dump_key_segment(
 
 int DiskAnnBuilderEntity::dump_key_mapping_segment(
     const IndexDumper::Pointer &dumper, size_t slot_count) const {
+  if (slot_count > UINT32_MAX) return IndexError_Overflow;
   std::vector<diskann_id_t> mapping(doc_cnt());
 
   const diskann_key_t *keys = reinterpret_cast<diskann_key_t *>(

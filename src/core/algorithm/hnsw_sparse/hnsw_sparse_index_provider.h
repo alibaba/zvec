@@ -128,14 +128,16 @@ class HnswSparseIndexProvider : public IndexSparseProvider {
           if (include_empty_) return;
           continue;
         }
-        const void *data = entity_->get_sparse_data(cur_id_);
-        if (!data) {
+        IndexStorage::MemoryBlock block;
+        status_ = entity_->get_sparse_data(cur_id_, block);
+        if (status_ != 0) return;
+        if (!block.data()) {
           status_ = IndexError_ReadData;
           return;
         }
         SparseUtility::ReverseSparseFormat(
-            data, &sparse_count_, &sparse_indices_buffer_, &sparse_data_buffer_,
-            entity_->sparse_unit_size());
+            block.data(), &sparse_count_, &sparse_indices_buffer_,
+            &sparse_data_buffer_, entity_->sparse_unit_size());
         return;
       }
     }

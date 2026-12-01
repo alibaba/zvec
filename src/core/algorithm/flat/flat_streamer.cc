@@ -288,11 +288,8 @@ template <size_t BATCH_SIZE>
 int FlatStreamer<BATCH_SIZE>::add_impl(uint64_t pkey, const void *query,
                                        const IndexQueryMeta &qmeta,
                                        Context::UPointer &context) {
-  if (!use_key_info_map_) {
-    if (pkey >= UINT32_MAX) return IndexError_InvalidArgument;
-    return add_with_id_impl(static_cast<uint32_t>(pkey), query, qmeta, context);
-  }
-  if (pkey == kInvalidKey) return IndexError_InvalidArgument;
+  if (pkey == kInvalidKey || (!use_key_info_map_ && pkey >= kInvalidNodeId))
+    return IndexError_InvalidArgument;
   if (!query || qmeta.dimension() != meta_.dimension() ||
       qmeta.data_type() != meta_.data_type() ||
       qmeta.element_size() != meta_.element_size()) {
@@ -332,7 +329,11 @@ int FlatStreamer<BATCH_SIZE>::add_impl(uint64_t pkey, const void *query,
   //   return ret;
   // }
 
-  int ret = entity_->add(pkey, query, qmeta.element_size());
+  int ret = use_key_info_map_
+                ? entity_->add(pkey, query, qmeta.element_size())
+                : entity_->add_vector_with_id(static_cast<uint32_t>(pkey),
+                                              query, qmeta.element_size(),
+                                              /*require_new=*/true);
   if (ret != 0) {
     LOG_ERROR("Failed to add record for %s", IndexError::What(ret));
     (*stats_.mutable_discarded_count())++;

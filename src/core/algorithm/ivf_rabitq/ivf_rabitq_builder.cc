@@ -105,6 +105,7 @@ int BuildIvfRabitqData(const std::shared_ptr<IvfRabitqReformer> &reformer,
   }
 
   size_t total_count = all_vectors.size();
+  if (total_count > UINT32_MAX) return IndexError_Overflow;
   if (total_count == 0) {
     LOG_WARN("No vectors to build");
     return 0;
@@ -505,18 +506,19 @@ int IvfRabitqBuilder::build(IndexThreads::Pointer threads,
       return IndexError_NoMemory;
     }
   }
+  const size_t slot_count = holder ? holder->slot_count() : 0;
+  if (slot_count > UINT32_MAX) return IndexError_Overflow;
   IvfRabitqBuildData build_data;
   int ret = BuildIvfRabitqData(reformer_, holder, threads, {}, &build_data);
   if (ret != 0) {
     return ret;
   }
 
-  if (holder && holder->slot_count() > build_data.keys_buf.size()) {
-    build_data.mapping_buf.assign(holder->slot_count(), UINT32_MAX);
+  if (slot_count > build_data.keys_buf.size()) {
+    build_data.mapping_buf.assign(slot_count, UINT32_MAX);
     for (uint32_t id = 0; id < build_data.keys_buf.size(); ++id) {
       const auto key = build_data.keys_buf[id];
-      if (key >= holder->slot_count() ||
-          build_data.mapping_buf[key] != UINT32_MAX)
+      if (key >= slot_count || build_data.mapping_buf[key] != UINT32_MAX)
         return IndexError_InvalidArgument;
       build_data.mapping_buf[key] = id;
     }

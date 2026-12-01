@@ -208,7 +208,7 @@ int DiskAnnStreamer::open(IndexStorage::Pointer storage) {
 
   entity_.prepare_pq();
   stats_.set_loaded_costtime(ailego::Monotime::MilliSeconds() - start_time);
-  stats_.set_loaded_count(entity_.doc_cnt());
+  stats_.set_loaded_count(entity_.vector_count());
   state_ = STATE_LOADED;
 
   magic_ = IndexContext::GenerateMagic();
@@ -531,6 +531,12 @@ int DiskAnnStreamer::get_vector_by_id(const uint32_t id,
   if (id >= entity_.doc_cnt()) {
     LOG_ERROR("Vector id out of range: %u", id);
     return IndexError_OutOfRange;
+  }
+  if (entity_.vector_count() != entity_.doc_cnt()) {
+    diskann_key_t key;
+    const int ret = entity_.read_key(id, &key);
+    if (ret != 0) return ret;
+    if (key == kInvalidKey) return IndexError_NoExist;
   }
 
   std::lock_guard<std::mutex> lock(fetch_mutex_);

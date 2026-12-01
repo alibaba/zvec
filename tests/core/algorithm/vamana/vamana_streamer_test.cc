@@ -1291,7 +1291,18 @@ TEST_F(VamanaStreamerTest, TestContiguousPackedGraphTracksNeighborUpdates) {
   ASSERT_EQ(0, entity.add_vector_with_id(1, nullptr));
   EXPECT_EQ(kCount, entity.slot_count());
   EXPECT_EQ(1U, entity.get_key(1));
+  ASSERT_EQ(0, entity.add_vector_with_id(kCount, nullptr));
   ASSERT_EQ(0, entity.build_contiguous_memory());
+  auto snapshot = entity.clone();
+  ASSERT_TRUE(snapshot);
+
+  // A held query sees its packed keys, while a live fetch reads the backing
+  // chunks regardless of when the first writer releases the packed arrays.
+  std::array<float, kDim> backfill{};
+  ASSERT_EQ(0, entity.VamanaMmapStreamerEntity::add_vector_with_id(
+                   kCount, backfill.data()));
+  EXPECT_EQ(kCount, entity.get_key(kCount));
+  EXPECT_EQ(kInvalidKey, snapshot->get_key(kCount));
 
   const std::vector<std::pair<node_id_t, dist_t>> replacement = {{1U, 1.0F},
                                                                  {2U, 2.0F}};

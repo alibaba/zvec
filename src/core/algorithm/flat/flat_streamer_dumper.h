@@ -200,26 +200,7 @@ class FlatStreamerDumper {
   }
 
   int write_keys(const std::vector<uint64_t> &keys, IndexDumper *dumper) {
-    size_t keys_size = keys.size() * sizeof(uint64_t);
-    size_t keys_padding_size = ailego_align(keys_size, 32) - keys_size;
-    if (keys_size && dumper->write(keys.data(), keys_size) != keys_size) {
-      LOG_ERROR("Failed to write data into dumper %s", dumper->name().c_str());
-      return IndexError_WriteData;
-    }
-    dump_size_ += keys_size;
-
-    // Write the padding if need
-    if (keys_padding_size) {
-      std::string padding(keys_padding_size, '\0');
-      if (dumper->write(padding.data(), padding.size()) != padding.size()) {
-        LOG_ERROR("Failed to write data into dumper %s",
-                  dumper->name().c_str());
-        return IndexError_WriteData;
-      }
-      dump_size_ += padding.size();
-    }
-    return dumper->append(FLAT_SEGMENT_KEYS_SEG_ID, keys_size,
-                          keys_padding_size, 0);
+    return WriteFlatArray(*dumper, FLAT_SEGMENT_KEYS_SEG_ID, keys, &dump_size_);
   }
 
   int write_mapping(const std::vector<uint64_t> &keys, IndexDumper *dumper) {
@@ -235,26 +216,7 @@ class FlatStreamerDumper {
 
   int write_mapping_segment(const std::vector<uint32_t> &mapping,
                             const std::string &name, IndexDumper *dumper) {
-    size_t mapping_size = mapping.size() * sizeof(uint32_t);
-    size_t mapping_padding_size = ailego_align(mapping_size, 32) - mapping_size;
-    if (mapping_size &&
-        dumper->write(mapping.data(), mapping_size) != mapping_size) {
-      LOG_ERROR("Failed to write data into dumper %s", dumper->name().c_str());
-      return IndexError_WriteData;
-    }
-    dump_size_ += mapping_size;
-
-    // Write the padding if need
-    if (mapping_padding_size) {
-      std::string padding(mapping_padding_size, '\0');
-      if (dumper->write(padding.data(), padding.size()) != padding.size()) {
-        LOG_ERROR("Failed to write data into dumper %s",
-                  dumper->name().c_str());
-        return IndexError_WriteData;
-      }
-      dump_size_ += padding.size();
-    }
-    return dumper->append(name, mapping_size, mapping_padding_size, 0);
+    return WriteFlatArray(*dumper, name, mapping, &dump_size_);
   }
 
  private:

@@ -545,6 +545,104 @@ TEST_F(FlatStreamerTest, KeyLookupPreservesStatusAfterReopen) {
   }
 }
 
+TEST_F(FlatStreamerTest, LegacyDeletedSlotsCanBeRefilled) {
+  ::zvec::ailego::PoolPayloadBudget::get_instance().init(64UL * 1024 * 1024);
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+  for (const char *backend : {"MMapFileStorage", "BufferStorage"}) {
+    for (bool mapped : {false, true}) {
+      SCOPED_TRACE(backend);
+      SCOPED_TRACE(mapped);
+      auto storage = IndexFactory::CreateStorage(backend);
+      ASSERT_EQ(0, storage->init({}));
+      ASSERT_EQ(0,
+                storage->open(dir_ + backend + std::to_string(mapped), true));
+      auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+      Params params;
+      params.set(PARAM_FLAT_USE_ID_MAP, mapped);
+      params.set(PARAM_FLAT_USE_CONTIGUOUS_MEMORY, true);
+      ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+      ASSERT_EQ(0, streamer->open(storage));
+      auto ctx = streamer->create_context();
+      auto *flat = dynamic_cast<FlatStreamer<32> *>(streamer.get());
+      ASSERT_NE(nullptr, flat);
+      const uint32_t start = flat->entity().block_vector_count();
+      ASSERT_EQ(0, streamer->reserve_slots(start));
+      NumericalVector<float> vec(dim, 3.0f);
+      for (uint32_t id : {start, start + 1}) {
+        ASSERT_EQ(0, streamer->add_impl(mapped ? id + 100 : id, vec.data(),
+                                        qmeta, ctx));
+      }
+      // Legacy files retain the original keys and mark deletions in each block.
+      auto segment = storage->get(FLAT_SEGMENT_FEATURES_SEG_ID + "1");
+      DeletionMap deleted;
+      deleted.set(0);
+      deleted.set(1);
+      const size_t off = 2 * flat->entity().linear_block_size() -
+                         sizeof(BlockHeader) - sizeof(DeletionMap);
+      ASSERT_NE(nullptr, segment);
+      ASSERT_EQ(sizeof(deleted),
+                segment->write(off, &deleted, sizeof(deleted)));
+      segment.reset();
+      auto reopen = [&] {
+        ASSERT_EQ(0, streamer->flush(0));
+        ASSERT_EQ(0, streamer->close());
+        ASSERT_EQ(0, streamer->open(storage));
+        ctx = streamer->create_context();
+      };
+      auto check = [&](bool filled) {
+        auto provider = streamer->create_provider();
+        EXPECT_EQ(start + 2, provider->slot_count());
+        EXPECT_EQ(filled ? 1U : 0U, provider->count());
+        auto values = provider->create_iterator();
+        if (filled) {
+          ASSERT_TRUE(values->is_valid());
+          EXPECT_EQ(start + 1, values->key());
+          values->next();
+        }
+        EXPECT_FALSE(values->is_valid());
+        auto slots = provider->create_slot_iterator();
+        for (uint32_t id = 0; id < start + 2; ++id, slots->next()) {
+          ASSERT_TRUE(slots->is_valid());
+          EXPECT_EQ(filled && id == start + 1 ? id : UINT64_MAX, slots->key());
+        }
+        EXPECT_FALSE(slots->is_valid());
+        EXPECT_EQ(0, slots->status());
+        IndexStorage::MemoryBlock value;
+        EXPECT_NE(0, streamer->get_vector_by_id(start, value));
+        if (filled) {
+          ASSERT_EQ(0, streamer->get_vector_by_id(start + 1, value));
+          EXPECT_FLOAT_EQ(9, *static_cast<const float *>(value.data()));
+          ASSERT_EQ(0, provider->get_vector(start + 1, value));
+        } else {
+          EXPECT_NE(0, streamer->get_vector_by_id(start + 1, value));
+          EXPECT_NE(0, provider->get_vector(start + 1, value));
+        }
+        if (mapped) EXPECT_NE(0, provider->get_vector(start + 101, value));
+        ctx->set_topk(2);
+        ctx->set_filter([&](uint64_t key) {
+          EXPECT_TRUE(filled);
+          EXPECT_EQ(start + 1, key);
+          return false;
+        });
+        ASSERT_EQ(0, streamer->search_impl(vec.data(), qmeta, 1, ctx));
+        ASSERT_EQ(filled ? 1U : 0U, ctx->result(0).size());
+        if (filled) EXPECT_EQ(start + 1, ctx->result(0)[0].key());
+        ctx->reset_filter();
+      };
+      reopen();
+      check(false);
+      vec[0] = 9;
+      ASSERT_EQ(0,
+                streamer->add_with_id_impl(start + 1, vec.data(), qmeta, ctx));
+      check(true);
+      reopen();
+      check(true);
+      ASSERT_EQ(0, streamer->close());
+      ASSERT_EQ(0, storage->close());
+    }
+  }
+}
+
 TEST_F(FlatStreamerTest, ContiguousBuildDistinguishesKeyReadErrorsFromHoles) {
   auto storage = IndexFactory::CreateStorage("MMapFileStorage");
   ASSERT_NE(nullptr, storage);
@@ -1586,6 +1684,82 @@ TEST_F(FlatStreamerTest, TestConcurrentAddAndSearch) {
   ASSERT_EQ(3000, total);
   ASSERT_EQ(0, min);
   ASSERT_EQ(2999, max);
+}
+
+TEST_F(FlatStreamerTest, UnmappedInsertRejectsDuplicateAndAcceptsExistingHole) {
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "duplicate", true));
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  Params params;
+  params.set(PARAM_FLAT_USE_ID_MAP, false);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  ASSERT_EQ(0, streamer->open(storage));
+  ASSERT_EQ(0, streamer->reserve_slots(2));
+  auto ctx = streamer->create_context();
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, dim);
+  NumericalVector<float> vec(dim, 1.0f);
+  std::atomic<int> ready{0};
+  auto insert = [&](IndexContext::Pointer &writer) {
+    ++ready;
+    while (ready.load() != 2) std::this_thread::yield();
+    return streamer->add_impl(1, vec.data(), meta, writer);
+  };
+  auto peer = streamer->create_context();
+  auto concurrent =
+      std::async(std::launch::async, [&] { return insert(peer); });
+  const int first = insert(ctx);
+  const int second = concurrent.get();
+  ASSERT_TRUE((first == 0 && second == IndexError_Duplicate) ||
+              (second == 0 && first == IndexError_Duplicate));
+  vec[0] = 9.0f;
+  EXPECT_EQ(IndexError_Duplicate, streamer->add_impl(1, vec.data(), meta, ctx));
+  IndexStorage::MemoryBlock block;
+  ASSERT_EQ(0, streamer->get_vector_by_id(1, block));
+  EXPECT_FLOAT_EQ(1.0f, static_cast<const float *>(block.data())[0]);
+  block.reset();
+  ASSERT_EQ(0, streamer->add_with_id_impl(1, vec.data(), meta, ctx));
+  ASSERT_EQ(0, streamer->get_vector_by_id(1, block));
+  EXPECT_FLOAT_EQ(9.0f, static_cast<const float *>(block.data())[0]);
+}
+
+TEST_F(FlatStreamerTest, DumpRejectsMissingOrTruncatedFinalBlock) {
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "short-block", true));
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, {}));
+  ASSERT_EQ(0, streamer->open(storage));
+  NumericalVector<float> vec(dim, 1.0f);
+  const IndexQueryMeta meta(IndexMeta::DT_FP32, dim);
+  auto ctx = streamer->create_context();
+  ASSERT_EQ(0, streamer->add_with_id_impl(1, vec.data(), meta, ctx));
+  auto segment =
+      storage->get(StringHelper::Concat(FLAT_SEGMENT_FEATURES_SEG_ID, 1));
+  ASSERT_TRUE(segment);
+  const size_t size = segment->data_size();
+  ASSERT_GT(size, 0U);
+  const size_t header_offset = size - sizeof(BlockHeader);
+  BlockHeader header;
+  ASSERT_EQ(sizeof(header),
+            segment->fetch(header_offset, &header, sizeof(header)));
+  const BlockHeader original = header;
+  header.vector_count = UINT16_MAX;
+  ASSERT_EQ(sizeof(header),
+            segment->write(header_offset, &header, sizeof(header)));
+  auto iter = streamer->create_provider()->create_slot_iterator();
+  ASSERT_FALSE(iter->is_valid());
+  EXPECT_EQ(IndexError_InvalidFormat, iter->status());
+  ASSERT_EQ(sizeof(original),
+            segment->write(header_offset, &original, sizeof(original)));
+
+  for (size_t length : {size + 1, size - 1, size_t{0}}) {
+    ASSERT_EQ(length, segment->resize(length));
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, dumper->create(dir_ + "dump" + std::to_string(length)));
+    EXPECT_EQ(length >= size ? 0 : IndexError_ReadData, streamer->dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+  }
 }
 
 TEST_F(FlatStreamerTest, ReservationPropagatesBlockReadFailure) {

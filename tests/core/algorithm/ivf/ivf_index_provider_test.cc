@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 #include <gtest/gtest.h>
+#include "utility/document_slot_mapping.h"
 #include "ivf_test_segment_storage.h"
 
 using namespace zvec::core;
@@ -277,12 +278,45 @@ TEST(IVFIndexProviderTest, ValidatesSparseSlotMappingInChunks) {
   EXPECT_LT(
       fixture.keys->read_calls() + fixture.keys->fetch_calls() - key_reads, 4U);
 
+  fixture.keys->fail_at(0, true);
+  EXPECT_EQ(IndexError_ReadData, fixture.entity->load(fixture.storage, true));
+  fixture.keys->clear_failure();
+
   mapping.back() = 0;
   EXPECT_EQ(IndexError_InvalidFormat,
             fixture.entity->load(fixture.storage, true));
   mapping.back() = UINT32_MAX;
   fixture.mapping->fail_at(kMappingChunkEntries * sizeof(uint32_t), true);
   EXPECT_EQ(IndexError_ReadData, fixture.entity->load(fixture.storage, true));
+}
+
+TEST(IVFIndexProviderTest, ShuffledSlotsDoNotRereadEveryKeyWindow) {
+  TestSegment<uint32_t> mapping(kVectorCount + 1);
+  TestSegment<uint64_t> keys(kVectorCount);
+  for (size_t slot = 0; slot < kVectorCount; ++slot) {
+    const size_t id = slot / 2 + (slot % 2 ? (kVectorCount + 1) / 2 : 0);
+    mapping.values()[slot] = id;
+    keys.values()[id] = slot;
+  }
+  mapping.values().back() = UINT32_MAX;
+  EXPECT_EQ(0,
+            ValidateDocumentSlotMapping(mapping, kVectorCount, nullptr, &keys));
+  EXPECT_LE(keys.fetch_calls(), 3U);
+  EXPECT_EQ(keys.read_calls(), 1U);
+
+  class WindowedKeys : public TestSegment<uint64_t> {
+   public:
+    using TestSegment::TestSegment;
+    size_t read(size_t, IndexStorage::MemoryBlock &, size_t) override {
+      return 0;
+    }
+    int read_error() const override {
+      return IndexError_NoMemory;
+    }
+  } windowed(kVectorCount);
+  windowed.values() = keys.values();
+  EXPECT_EQ(0, ValidateDocumentSlotMapping(mapping, kVectorCount, nullptr,
+                                           &windowed));
 }
 
 TEST(IVFIndexProviderTest, MappingFetchFailuresAreStickyAndNotNormalEof) {

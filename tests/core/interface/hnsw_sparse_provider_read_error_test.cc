@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 #include "algorithm/hnsw_sparse/hnsw_sparse_builder_entity.h"
 #include "algorithm/hnsw_sparse/hnsw_sparse_index_provider.h"
+#include "algorithm/hnsw_sparse/hnsw_sparse_streamer_entity.h"
 #include "utility/sparse_utility.h"
 
 namespace zvec::core {
@@ -30,6 +31,40 @@ class FailingSparseHnswEntity : public HnswSparseBuilderEntity {
     return id == 0 ? 0 : IndexError_ReadData;
   }
 };
+
+class UnreadableMetadata : public HnswSparseStreamerEntity {
+ public:
+  explicit UnreadableMetadata(IndexStreamer::Stats &stats)
+      : HnswSparseStreamerEntity(stats) {
+    *mutable_doc_cnt() = 1;
+  }
+  int read_key(node_id_t id, key_t *key) const override {
+    *key = id;
+    return 0;
+  }
+  int get_vector_meta(node_id_t, IndexStorage::MemoryBlock &) const override {
+    return IndexError_ReadData;
+  }
+};
+
+TEST(HnswSparseProviderReadErrorTest, StoredKeyWithUnreadableVectorMetadata) {
+  IndexStreamer::Stats stats;
+  IndexMeta meta(IndexMeta::MT_SPARSE, IndexMeta::DT_FP32);
+  auto entity = std::make_shared<UnreadableMetadata>(stats);
+  HnswSparseIndexProvider provider(meta, entity, "test");
+  for (bool include_empty : {false, true}) {
+    auto iter = include_empty ? provider.create_slot_iterator()
+                              : provider.create_iterator();
+    ASSERT_NE(nullptr, iter);
+    EXPECT_FALSE(iter->is_valid());
+    EXPECT_EQ(IndexError_ReadData, iter->status());
+  }
+  EXPECT_EQ(nullptr, entity->get_sparse_data(0));
+  uint32_t count;
+  std::string indices, values;
+  EXPECT_EQ(IndexError_ReadData,
+            entity->get_sparse_vector_by_id(0, &count, &indices, &values));
+}
 
 TEST(HnswSparseProviderReadErrorTest, KeyErrorsSurviveNullSkipping) {
   IndexMeta meta;

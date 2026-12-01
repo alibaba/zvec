@@ -443,7 +443,6 @@ class IVFEntity {
 
   //! Distinguish missing keys from storage read failures.
   int key_to_id(uint64_t key, uint32_t *id) const;
-  int validate_slot_mapping() const;
   int read_ordered_key(size_t rank, uint32_t *id, uint64_t *key) const;
   int find_ordered_key(uint64_t key, size_t *rank, uint32_t *id) const;
   size_t mapping_count() const {

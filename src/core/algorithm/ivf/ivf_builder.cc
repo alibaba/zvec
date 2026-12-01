@@ -452,6 +452,7 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   }
 
   const size_t slot_count = holder->slot_count();
+  if (slot_count > UINT32_MAX) return IndexError_Overflow;
   holder_.reset();
   source_reader_.reset();
   source_holder_.reset();

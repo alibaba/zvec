@@ -176,7 +176,7 @@ int DiskAnnIndex::open(const std::string &file_path,
     // A completed build releases its converter. A new database needs the
     // original input conversion and fresh builder/streamer state again.
     const int ret = storage_options.create_new
-                        ? Index::init(param_)
+                        ? prepare_reopen(param_)
                         : streamer_->init(meta, proxima_index_params_);
     if (ret != 0) return ret;
   }

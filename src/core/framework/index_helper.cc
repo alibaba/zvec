@@ -225,7 +225,9 @@ class TwoPassIndexHolder : public IndexHolder {
         data_type_(front_->data_type()),
         dimension_(front_->dimension()),
         element_size_(front_->element_size()),
-        count_(front_->count()) {}
+        count_(front_->count()) {
+    set_slot_count(front_->slot_count());
+  }
 
   //! Retrieve count of elements in holder (-1 indicates unknown)
   size_t count() const override {

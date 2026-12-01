@@ -47,8 +47,6 @@ class VamanaStreamer : public IndexStreamer {
   IndexProvider::Pointer create_provider() const override;
 
   size_t vector_count() const override {
-    // Count may read the contiguous keys while prepare_write replaces them.
-    std::lock_guard<std::mutex> lock(mutex_);
     return state_ == STATE_OPENED ? entity_->vector_count() : 0;
   }
 
@@ -98,13 +96,12 @@ class VamanaStreamer : public IndexStreamer {
   }
 
   const void *get_vector_by_id(uint32_t id) const override {
-    return entity_->contains_node(id) ? entity_->get_vector(id) : nullptr;
+    return entity_->get_vector_by_id(id);
   }
 
   int get_vector_by_id(const uint32_t id,
                        IndexStorage::MemoryBlock &block) const override {
-    return entity_->contains_node(id) ? entity_->get_vector(id, block)
-                                      : IndexError_NoExist;
+    return entity_->get_vector_by_id(id, block);
   }
 
   int open(IndexStorage::Pointer stg) override;

@@ -249,15 +249,9 @@ int IVFIndex::open(const std::string &file_path,
     return core::IndexError_Unsupported;
   }
 #endif
-  if (is_open_) return core::IndexError_NoReady;
-  if (storage_) {
-    proxima_index_meta_ = {};
-    converter_.reset();
-    reformer_.reset();
-    ivf_quantizer_.reset();
-    int ret = Index::init(param_);
-    if (ret != 0) return ret;
-  }
+  if (storage_ && !is_open_) ivf_quantizer_.reset();
+  int reopen_status = prepare_reopen(param_);
+  if (reopen_status != 0) return reopen_status;
   ailego::Params storage_params;
   const char *name;
   switch (storage_options.type) {

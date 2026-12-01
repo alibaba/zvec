@@ -219,7 +219,7 @@ IndexProvider::Pointer IvfRabitqStreamer::create_provider() const {
 }
 
 size_t IvfRabitqStreamer::vector_count() const {
-  return state_ == STATE_LOADED ? entity_->total_vector_count() : 0;
+  return state_ == STATE_LOADED ? entity_->live_vector_count() : 0;
 }
 
 const void *IvfRabitqStreamer::get_vector(uint64_t /*key*/) const {

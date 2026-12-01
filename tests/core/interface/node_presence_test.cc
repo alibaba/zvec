@@ -72,6 +72,8 @@ class NodePresenceTest : public testing::TestWithParam<Mode> {
   void open(bool create, bool read_only = false) {
     index_ = IndexFactory::CreateAndInitIndex(*param());
     ASSERT_NE(index_, nullptr);
+    EXPECT_EQ(0U, index_->get_slot_count());
+    EXPECT_EQ(nullptr, index_->create_index_provider());
     const auto storage = std::get<2>(GetParam())
                              ? StorageOptions::StorageType::kMMAP
                              : StorageOptions::StorageType::kBufferPool;
@@ -253,8 +255,13 @@ TEST_P(NodePresenceTest, VectorCountTracksConcurrentWritesAndReopen) {
   EXPECT_EQ(slots, index_->get_vector_count());
   ASSERT_EQ(0, index_->close());
   EXPECT_EQ(0U, index_->get_vector_count());
+  EXPECT_EQ(0U, index_->get_slot_count());
+  EXPECT_EQ(nullptr, index_->create_index_provider());
 
-  open(false);
+  const auto storage = std::get<2>(GetParam())
+                           ? StorageOptions::StorageType::kMMAP
+                           : StorageOptions::StorageType::kBufferPool;
+  ASSERT_EQ(0, index_->open(path_ + "/index", {storage, false, true}));
   EXPECT_EQ(slots, index_->get_vector_count());
   ASSERT_EQ(0, index_->close());
 }
@@ -272,15 +279,22 @@ TEST_P(NodePresenceTest, KeyInsertionHonorsTheSelectedMapping) {
   core::IndexQueryMeta meta(core::IndexMeta::DT_FP32, kDimension);
   const bool mapped = std::get<1>(GetParam());
   const std::vector<uint64_t> keys =
-      mapped ? std::vector<uint64_t>{(uint64_t{1} << 48) + 17, UINT32_MAX}
+      mapped ? std::vector<uint64_t>{(uint64_t{1} << 48) + 17, UINT32_MAX, 5}
              : std::vector<uint64_t>{2, 5};
   std::vector<float> vector(kDimension, 7);
   for (const auto key : keys)
     ASSERT_EQ(0, streamer->add_impl(key, vector.data(), meta, context));
+  if (mapped) {
+    ASSERT_EQ(0, index_->add({NullVector{}}, 5));
+    std::vector<float> replacement(kDimension, 9);
+    // Slot 0 belongs to an external key. Key 5 belongs to another slot.
+    EXPECT_NE(0, index_->add({DenseVector{replacement.data()}}, 0));
+    EXPECT_NE(0, index_->add({DenseVector{replacement.data()}}, 5));
+  }
   auto check = [&] {
     auto provider = index_->create_index_provider();
-    EXPECT_EQ(2U, provider->count());
-    EXPECT_EQ(mapped ? 2U : 6U, provider->slot_count());
+    EXPECT_EQ(keys.size(), provider->count());
+    EXPECT_EQ(6U, provider->slot_count());
     std::set<uint64_t> actual;
     auto iter = provider->create_iterator();
     for (; iter->is_valid(); iter->next()) actual.insert(iter->key());
@@ -545,7 +559,8 @@ class SparseNodePresenceTest
                         : StorageOptions::StorageType::kBufferPool;
     ASSERT_EQ(0, index_->open(path_ + "/index", {storage, create}));
   }
-  void check(const std::set<uint64_t> &expected, size_t slots) {
+  void check(const std::set<uint64_t> &expected, size_t slots,
+             bool native_mapped = false) {
     EXPECT_EQ(slots, index_->get_slot_count());
     EXPECT_EQ(expected.size(), index_->get_vector_count());
     auto provider = index_->index_searcher()->create_sparse_provider();
@@ -576,7 +591,8 @@ class SparseNodePresenceTest
       // lookup.
       if (key <= UINT32_MAX) {
         VectorDataBuffer buffer;
-        bool present = slots == 2 ? key < 2 : expected.count(key) != 0;
+        bool present =
+            native_mapped ? key < expected.size() : expected.count(key) != 0;
         EXPECT_EQ(present,
                   index_->fetch(static_cast<uint32_t>(key), &buffer) == 0)
             << key;
@@ -676,21 +692,27 @@ TEST_P(SparseNodePresenceTest, NativeKeyInsertionHonorsMapping) {
   float value = 7;
   bool mapped = std::get<1>(GetParam());
   std::set<uint64_t> keys =
-      mapped ? std::set<uint64_t>{(uint64_t{1} << 48) + 17, UINT32_MAX}
+      mapped ? std::set<uint64_t>{(uint64_t{1} << 48) + 17, UINT32_MAX, 5}
              : std::set<uint64_t>{2, 5};
   for (auto key : keys)
     ASSERT_EQ(0, streamer->add_impl(key, 1, &dimension, &value, meta, context));
+  if (mapped) {
+    ASSERT_EQ(0, index_->add({NullVector{}}, 5));
+    float replacement = 9;
+    EXPECT_NE(0, index_->add({SparseVector{1, &dimension, &replacement}}, 0));
+    EXPECT_NE(0, index_->add({SparseVector{1, &dimension, &replacement}}, 5));
+  }
   EXPECT_NE(
       0, streamer->add_impl(UINT64_MAX, 1, &dimension, &value, meta, context));
   if (!mapped) {
     EXPECT_NE(0, streamer->add_impl((uint64_t{1} << 32) + 2, 1, &dimension,
                                     &value, meta, context));
   }
-  check(keys, mapped ? 2 : 6);
+  check(keys, 6, mapped);
   ASSERT_EQ(0, index_->flush());
   ASSERT_EQ(0, index_->close());
   open(false);
-  check(keys, mapped ? 2 : 6);
+  check(keys, 6, mapped);
   ASSERT_EQ(0, index_->close());
 }
 

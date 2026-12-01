@@ -224,9 +224,13 @@ class DiskAnnEntity {
     return pq_meta_.chunk_num;
   }
 
-  //! Real vectors stored compactly (excludes NULL gaps); not an ID bound.
+  //! Physical graph nodes, including deleted nodes in legacy indexes.
   uint64_t doc_cnt() const {
     return meta_header_.doc_cnt;
+  }
+
+  size_t vector_count() const {
+    return doc_cnt() - deleted_count_;
   }
 
   uint64_t *mutable_doc_cnt() {
@@ -267,6 +271,7 @@ class DiskAnnEntity {
   constexpr static uint32_t kRevision = 0U;
 
  protected:
+  size_t deleted_count_{0};
   DiskAnnMetaHeader meta_header_{};
   DiskAnnPqMeta pq_meta_{};
 };

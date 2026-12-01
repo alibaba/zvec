@@ -26,6 +26,7 @@
 #include <rabitqlib/utils/space.hpp>
 #include <zvec/ailego/logger/logger.h>
 #include "algorithm/hnsw_rabitq/rabitq_params.h"
+#include "utility/document_slot_mapping.h"
 #include "zvec/core/framework/index_error.h"
 #include "ivf_rabitq_params.h"
 
@@ -233,13 +234,14 @@ int IvfRabitqEntity::get_vector_by_key(
 
 int IvfRabitqEntity::key_to_id(uint64_t key, uint32_t *id) const {
   *id = UINT32_MAX;
+  if (key == UINT64_MAX) return 0;
   if (mapping_count() > total_vector_count()) {
     return key < mapping_count() ? read_mapping(key, id) : 0;
   }
   if (!keys_ || !mapping_) return IndexError_InvalidFormat;
 
   size_t start = 0;
-  size_t end = total_vector_count();
+  size_t end = live_vector_count();
   while (start < end) {
     size_t rank = start + (end - start) / 2;
     uint32_t local_id;
@@ -348,6 +350,7 @@ int IvfRabitqEntity::load_key_order_mapping(IndexStorage::Pointer storage,
                                             bool document_ids) {
   mapping_.reset();
   legacy_slot_count_ = 0;
+  deleted_count_ = 0;
 
   if (header_.total_vector_count == 0) {
     return 0;
@@ -372,26 +375,18 @@ int IvfRabitqEntity::load_key_order_mapping(IndexStorage::Pointer storage,
     return IndexError_InvalidFormat;
   }
   if (slot_count() > total_vector_count()) {
-    size_t values = 0;
-    for (size_t slot = 0; slot < slot_count(); ++slot) {
-      uint32_t id;
-      int err = slot_to_id(slot, &id);
-      if (err != 0) return err;
-      if (id == UINT32_MAX) continue;
-      if (get_key(id) != slot) return IndexError_InvalidFormat;
-      ++values;
-    }
-    if (values != total_vector_count()) return IndexError_InvalidFormat;
-  } else if (document_ids) {
-    uint32_t id;
-    const int ret = read_mapping(total_vector_count() - 1, &id);
-    if (ret != 0) return ret;
-    const uint64_t last_key = get_key(id);
-    if (last_key < UINT32_MAX && last_key >= total_vector_count()) {
-      legacy_slot_count_ = static_cast<size_t>(last_key + 1);
-    }
+    return ValidateDocumentSlotMapping(*mapping_, total_vector_count(), keys_,
+                                       nullptr);
   }
-  return 0;
+  return ReadCompactDocumentSpan(
+      total_vector_count(), document_ids,
+      [this](size_t rank, uint64_t *key) {
+        uint32_t id;
+        const int ret = read_mapping(rank, &id);
+        if (ret == 0) *key = get_key(id);
+        return ret;
+      },
+      &deleted_count_, &legacy_slot_count_);
 }
 
 int IvfRabitqEntity::init_data_layout() {
@@ -563,6 +558,7 @@ int IvfRabitqEntity::search_cluster_impl(uint32_t cluster_id,
           continue;
         }
         uint64_t key = cur_keys[offset + i];
+        if (key == UINT64_MAX) continue;
         if constexpr (HasFilter) {
           if ((*filter)(key)) {
             continue;
@@ -582,6 +578,7 @@ int IvfRabitqEntity::search_cluster_impl(uint32_t cluster_id,
       for (uint32_t i = 0; i < batch_size; ++i) {
         if (low_dist[i] < distk) {
           uint64_t key = cur_keys[offset + i];
+          if (key == UINT64_MAX) continue;
           if constexpr (HasFilter) {
             if ((*filter)(key)) {
               continue;
@@ -657,6 +654,7 @@ int IvfRabitqEntity::search_cluster_group_by_impl(
 
     for (uint32_t i = 0; i < batch_size; ++i) {
       const uint64_t key = keys[offset + i];
+      if (key == UINT64_MAX) continue;
       if constexpr (HasFilter) {
         if ((*filter)(key)) {
           continue;

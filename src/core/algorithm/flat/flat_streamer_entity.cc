@@ -428,7 +428,8 @@ int FlatStreamerEntity::search(const void *query, const IndexFilter &filter,
     if (hd->vector_count > 0) {
       *scan_count += hd->vector_count;
       IndexStorage::MemoryBlock deletion_map_block;
-      this->get_block_deletion_map(block, deletion_map_block);
+      int ret = get_block_deletion_map(block, deletion_map_block);
+      if (ret != 0) return ret;
       const DeletionMap *deletion_map =
           reinterpret_cast<const DeletionMap *>(deletion_map_block.data());
       if (filter.is_valid() || deletion_map->is_dirty()) {
@@ -620,10 +621,8 @@ void FlatStreamerEntity::search_block(
 
   DeletionMap keeps;
   for (size_t k = 0; k < hd->vector_count; ++k) {
-    if (keys[k] == kInvalidKey) continue;
-    const bool condition1 = !deletion_map->test(k);
-    const bool condition2 = filter.is_valid() ? !filter(keys[k]) : true;
-    if (condition1 && condition2) {
+    if (keys[k] == kInvalidKey || deletion_map->test(k)) continue;
+    if (!filter.is_valid() || !filter(keys[k])) {
       keeps.set(k);
     }
   }
@@ -739,7 +738,10 @@ int FlatStreamerEntity::get_key_by_position(uint32_t id, uint64_t *key) const {
     LOG_ERROR("Failed to read Flat key by position, id=%u", id);
     return -1;
   }
-  std::memcpy(key, key_block.data(), sizeof(*key));
+  // A legacy deletion bit masks the stored key until the slot is refilled.
+  *key = kInvalidKey;
+  if (id_key_vector_[id] != kInvalidKey)
+    std::memcpy(key, key_block.data(), sizeof(*key));
   return 0;
 }
 
@@ -964,10 +966,10 @@ int FlatContiguousStreamerEntity::add(uint64_t key, const void *vec,
 int FlatContiguousStreamerEntity::add_vector_with_id(uint32_t id,
                                                      const void *query,
                                                      uint32_t element_size,
-                                                     bool require_growth) {
+                                                     bool require_new) {
   degrade_to_mmap();
   return FlatStreamerEntity::add_vector_with_id(id, query, element_size,
-                                                require_growth);
+                                                require_new);
 }
 
 const void *FlatContiguousStreamerEntity::get_vector_ptr_by_key(
@@ -1142,12 +1144,17 @@ void FlatStreamerEntity::Iterator::read_next_block() {
     data_ = block_.data();
     auto hd = reinterpret_cast<const BlockHeader *>(
         static_cast<const char *>(data_) + block_size - sizeof(BlockHeader));
+    if (hd->vector_count > entity_->block_vector_count()) {
+      status_ = IndexError_InvalidFormat;
+      break;
+    }
     if (hd->vector_count == 0) {
       ++block_index_;
       continue;
     }
 
     block_vector_count_ = hd->vector_count;
+    slots_read_ += block_vector_count_;
     block_vector_index_ = 0;
     size_t elemsize = entity_->index_meta_.element_size();
     keys_ = reinterpret_cast<const uint64_t *>(
@@ -1159,6 +1166,9 @@ void FlatStreamerEntity::Iterator::read_next_block() {
     return;
   }
 
+  // Legacy segments may have trailing padding, but must contain every slot.
+  if (status_ == 0 && slots_read_ < entity_->slot_count())
+    status_ = IndexError_ReadData;
   is_valid_ = false;
 }
 
@@ -1615,22 +1625,13 @@ int FlatStreamerEntity::add_to_block(const BlockLocation &block, uint64_t key,
 
 int FlatStreamerEntity::add_vector_with_id(const uint32_t id, const void *query,
                                            const uint32_t size,
-                                           bool require_growth) {
+                                           bool require_new) {
   if (use_external_vector_) {
     // Keep sparse external IDs compact. Updates belong to the source.
     int ret = add(id, query, size);
     return ret == IndexError_Duplicate ? 0 : ret;
   }
   std::lock_guard<std::mutex> lock(mutex_);
-  // if (filter_same_key_) {
-  //   key_info_map_lock_->lock_shared();
-  //   if (key_info_map_.find(id) != key_info_map_.end()) {
-  //     key_info_map_lock_->unlock_shared();
-  //     LOG_WARN("Try to add duplicate key, drop it");
-  //     return IndexError_Duplicate;
-  //   }
-  //   key_info_map_lock_->unlock_shared();
-  // }
 
   if (size != static_cast<size_t>(index_meta_.element_size())) {
     LOG_ERROR("Failed to add, mismatch size %u vs elemsize %u", size,
@@ -1640,7 +1641,19 @@ int FlatStreamerEntity::add_vector_with_id(const uint32_t id, const void *query,
 
   // NULL reservations must not change slots filled by another writer.
   if (!query && id < slot_count())
-    return require_growth ? IndexError_InvalidArgument : 0;
+    return require_new ? IndexError_InvalidArgument : 0;
+  if (query && use_key_info_map_) {
+    const auto owner = key_info_map_.find(id);
+    if (owner != key_info_map_.end() &&
+        (id >= slot_count() || !(owner->second == withid_key_info_map_[id])))
+      return IndexError_Duplicate;
+  }
+  if (query && id < slot_count() && (use_key_info_map_ || require_new)) {
+    uint64_t key;
+    if (get_key(id, &key) != 0) return IndexError_ReadData;
+    if (key != kInvalidKey && (require_new || key != id))
+      return IndexError_Duplicate;
+  }
   const uint64_t written_key = query ? id : kInvalidKey;
   std::vector<char> empty;
   if (!query) {
@@ -1675,20 +1688,35 @@ int FlatStreamerEntity::add_vector_with_id(const uint32_t id, const void *query,
   } else {
     VectorLocation vector_loc = withid_key_info_map_[id];
     auto segment = this->get_segment(vector_loc.segment_id);
+    const size_t key_off = withid_key_map_[id];
+    const size_t deletion_off =
+        get_block_deletion_map_offset(key_off / linear_block_size());
+    const uint32_t row = id % block_vector_count();
+    const bool filling_hole = id_key_vector_[id] == kInvalidKey;
+    DeletionMap deleted;
+    if (filling_hole && segment->fetch(deletion_off, deleted.bitset.data(),
+                                       sizeof(deleted)) != sizeof(deleted))
+      return IndexError_ReadData;
     size_t vector_off = vector_loc.offset;
     if (segment->write(vector_off, query, size) != size) {
       LOG_ERROR("Failed to write vector, off=%zu size=%u", vector_off, size);
       return IndexError_WriteData;
     }
-    size_t key_off = withid_key_map_[id];
     uint64_t key = id;
     if (segment->write(key_off, &key, sizeof(key)) != sizeof(key)) {
       LOG_ERROR("Failed to write key, off=%zu", key_off);
       return IndexError_WriteData;
     }
+    // Publish a previously deleted row only after its new data and key exist.
+    if (filling_hole && deleted.test(row)) {
+      deleted.reset(row);
+      if (segment->write(deletion_off, deleted.bitset.data(),
+                         sizeof(deleted)) != sizeof(deleted))
+        return IndexError_WriteData;
+    }
     key_info_map_lock_->lock();
     if (use_key_info_map_) key_info_map_[key] = vector_loc;
-    if (id_key_vector_[id] == kInvalidKey)
+    if (filling_hole)
       live_vector_count_.fetch_add(1, std::memory_order_relaxed);
     id_key_vector_[id] = key;
     key_info_map_lock_->unlock();

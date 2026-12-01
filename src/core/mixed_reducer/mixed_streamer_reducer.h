@@ -121,7 +121,6 @@ class MixedStreamerReducer : public IndexStreamerReducer {
   IndexStreamer::Pointer target_streamer_{nullptr};
   IndexReformer::Pointer target_streamer_reformer_{nullptr};
   std::shared_ptr<zvec::turbo::Quantizer> target_streamer_quantizer_{nullptr};
-  bool is_target_and_source_same_reformer_{false};
   IndexQueryMeta original_query_meta_{};
 
   IndexStreamer::Pointer last_layout_source_;

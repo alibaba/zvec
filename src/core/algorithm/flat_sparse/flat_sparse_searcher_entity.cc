@@ -176,44 +176,34 @@ int FlatSparseSearcherEntity::get_sparse_vector_ptr_by_id(
   return bytes == *sparse_vector_len && block.data() ? 0 : IndexError_ReadData;
 }
 
-node_id_t FlatSparseSearcherEntity::get_id(uint64_t key) const {
-  if (key == kInvalidKey) return kInvalidNodeId;
-  if (ailego_unlikely(!mapping_chunk_)) {
-    LOG_ERROR("Index missing mapping segment");
-    return kInvalidNodeId;
-  }
+int FlatSparseSearcherEntity::read_id(uint64_t key, node_id_t *id) const {
+  *id = kInvalidNodeId;
+  if (key == kInvalidKey || doc_cnt() == 0) return IndexError_NoExist;
+  if (!mapping_chunk_ ||
+      mapping_chunk_->data_size() / sizeof(node_id_t) < doc_cnt())
+    return IndexError_ReadData;
 
-  //! Do binary search
-  node_id_t start = 0UL;
-  node_id_t end = doc_cnt();
-  IndexStorage::MemoryBlock data;
-  node_id_t idx = 0u;
+  node_id_t start = 0, end = doc_cnt();
   while (start < end) {
-    idx = start + (end - start) / 2;
-    if (ailego_unlikely(mapping_chunk_->read(idx * sizeof(node_id_t), data,
-                                             sizeof(node_id_t)) !=
-                        sizeof(node_id_t))) {
-      LOG_ERROR("Read key from segment failed");
-      return kInvalidNodeId;
-    }
-    IndexStorage::MemoryBlock key_block;
-    node_id_t local_id = *reinterpret_cast<const node_id_t *>(data.data());
-    if (ailego_unlikely(keys_chunk_->read(local_id * sizeof(uint64_t),
-                                          key_block, sizeof(uint64_t)) !=
-                        sizeof(uint64_t))) {
-      LOG_ERROR("Read key from segment failed");
-      return kInvalidNodeId;
-    }
-    const auto mkey = *static_cast<const uint64_t *>(key_block.data());
-    if (mkey < key) {
-      start = idx + 1;
-    } else if (mkey > key) {
-      end = idx;
+    const node_id_t mid = start + (end - start) / 2;
+    node_id_t slot;
+    if (mapping_chunk_->fetch(static_cast<size_t>(mid) * sizeof(slot), &slot,
+                              sizeof(slot)) != sizeof(slot))
+      return IndexError_ReadData;
+    if (slot >= doc_cnt()) return IndexError_InvalidFormat;
+    uint64_t stored_key;
+    const int ret = read_key(slot, &stored_key);
+    if (ret != 0) return ret;
+    if (stored_key < key) {
+      start = mid + 1;
+    } else if (stored_key > key) {
+      end = mid;
     } else {
-      return local_id;
+      *id = slot;
+      return 0;
     }
   }
-  return kInvalidNodeId;
+  return IndexError_NoExist;
 }
 
 uint64_t FlatSparseSearcherEntity::get_key(node_id_t id) const {
@@ -226,7 +216,7 @@ int FlatSparseSearcherEntity::read_key(node_id_t id, uint64_t *key) const {
   *key = kInvalidKey;
   if (id >= doc_cnt()) return IndexError_OutOfRange;
   IndexStorage::MemoryBlock block;
-  if (!keys_chunk_ ||
+  if (!keys_chunk_ || id >= keys_chunk_->data_size() / sizeof(uint64_t) ||
       keys_chunk_->read(static_cast<size_t>(id) * sizeof(uint64_t), block,
                         sizeof(uint64_t)) != sizeof(uint64_t) ||
       !block.data()) {

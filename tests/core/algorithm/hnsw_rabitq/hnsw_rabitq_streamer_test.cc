@@ -732,6 +732,14 @@ TEST_F(HnswRabitqStreamerTest, NullSlotsPersistWithoutBuildingGraphNodes) {
                 streamer->search_impl(holder->get_vector(2), meta, 1, context));
       ASSERT_EQ(1U, context->result(0).size());
       EXPECT_EQ(2U, context->result(0)[0].key());
+      if (mapped) {
+        ASSERT_EQ(0,
+                  streamer->add_impl(3, holder->get_vector(3), meta, context));
+        EXPECT_EQ(IndexError_Duplicate,
+                  streamer->add_with_id_impl(3, holder->get_vector(2), meta,
+                                             context));
+        EXPECT_EQ(2U, streamer->create_provider()->count());
+      }
       context.reset();
       ASSERT_EQ(0, streamer->flush(0));
       ASSERT_EQ(0, streamer->close());

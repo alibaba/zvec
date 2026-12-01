@@ -31,6 +31,25 @@ namespace core {
 
 namespace {
 
+bool CanCopyReformedVectors(const IndexMeta &source, const IndexMeta &target) {
+  const auto &name = source.reformer_name();
+  // Uniform scales and storage-backed rotations can differ between indexes.
+  // Only these encodings are defined entirely by the stored layout.
+  const bool stateless =
+      name == "HalfFloatReformer" || name == "HalfFloatSparseReformer" ||
+      name == "RawUint8Reformer" || name == "CosineNormalizeReformer" ||
+      name == "CosineFp32Reformer" || name == "CosineFp16Reformer" ||
+      name == "CosineHalfFloatReformer" || name == "CosineRawFp16Reformer";
+  return stateless && name == target.reformer_name() &&
+         source.reformer_revision() == target.reformer_revision() &&
+         source.reformer_params().empty() && target.reformer_params().empty() &&
+         source.meta_type() == target.meta_type() &&
+         source.data_type() == target.data_type() &&
+         source.dimension() == target.dimension() &&
+         source.unit_size() == target.unit_size() &&
+         source.extra_meta_size() == target.extra_meta_size();
+}
+
 template <IndexMeta::DataType DT, typename T>
 int MaterializeMergedInput(const MergedProviderIndexHolder::Pointer &source,
                            IndexHolder::Pointer *output) {
@@ -157,6 +176,11 @@ int MixedStreamerReducer::feed_streamer(
 
   auto check_datatype = [&](const IndexMeta & /*target_meta*/,
                             const IndexMeta &source_meta) -> bool {
+    // This target reads vectors from its original provider by rewritten ID.
+    // Source payload layouts do not participate in the merge.
+    if (!target_builder_ && target_streamer_quantizer_ &&
+        target_streamer_quantizer_->requires_original_vectors())
+      return true;
     if (target_builder_ && !is_sparse_) {
       // Builders consume decoded vectors. Legacy and Turbo postings can
       // describe different stored types for the same original input type.
@@ -191,14 +215,6 @@ int MixedStreamerReducer::feed_streamer(
         check_other(target_streamer_->meta(), streamer->meta()))) {
     LOG_ERROR("Streamer meta mismatch");
     return IndexError_InvalidArgument;
-  }
-
-  if (!slots_only && !last_layout_source_) {
-    is_target_and_source_same_reformer_ =
-        target_streamer_->meta().reformer_name() ==
-            streamer->meta().reformer_name() &&
-        target_streamer_->meta().quantizer_name() ==
-            streamer->meta().quantizer_name();
   }
 
   if (!slots_only) last_layout_source_ = streamer;
@@ -382,12 +398,10 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
   const IndexQueryMeta source_streamer_query_meta{streamer->meta().data_type(),
                                                   streamer->meta().dimension()};
 
-  bool need_revert = (target_streamer_->meta().reformer_name() !=
-                          streamer->meta().reformer_name() &&
-                      reformer != nullptr);
-  if (target_builder_ && reformer) {
-    need_revert = true;
-  }
+  const bool need_revert =
+      reformer &&
+      (target_builder_ ||
+       !CanCopyReformedVectors(streamer->meta(), target_streamer_->meta()));
 
   // Whether the bytes handed to add_vec are still in the original input
   // format and must be re-encoded (quantized/converted) by the target.
@@ -628,9 +642,6 @@ void MixedStreamerReducer::add_sparse_vec(int *result) {
       target_streamer_->meta().data_type(),
   };
 
-  auto need_convert = !is_target_and_source_same_reformer_ &&
-                      target_streamer_reformer_ != nullptr;
-
   AILEGO_DEFER([&]() {
     // make producer quit
     sparse_mt_list_.done();
@@ -647,7 +658,8 @@ void MixedStreamerReducer::add_sparse_vec(int *result) {
     auto values = sparse_vector_item.sparse_values_.data();
 
     std::string converted_sparse_values_buffer;
-    if (need_convert) {
+    auto add_meta = target_streamer_query_meta;
+    if (sparse_vector_item.needs_convert_) {
       IndexQueryMeta new_meta;
       if (target_streamer_reformer_->convert(
               sparse_count, indices, values, original_query_meta_,
@@ -657,13 +669,13 @@ void MixedStreamerReducer::add_sparse_vec(int *result) {
         return;
       }
       values = converted_sparse_values_buffer.data();
-      target_streamer_query_meta = new_meta;
+      add_meta = new_meta;
     }
 
     // TODO: use id instead of key
     int ret = target_streamer_->add_with_id_impl(
         (uint32_t)sparse_vector_item.pkey_, sparse_count, indices, values,
-        target_streamer_query_meta, target_streamer_context);
+        add_meta, target_streamer_context);
     if (ret != 0) {
       LOG_ERROR("Insert target streamer failed. ret[%d] reason[%s] pkey[%zu]",
                 ret, IndexError::What(ret), (size_t)sparse_vector_item.pkey_);
@@ -684,7 +696,10 @@ int MixedStreamerReducer::read_sparse_vec(
   const auto &streamer = streamers_[source_streamer_index];
   const auto &reformer = source_streamers_reformers_[source_streamer_index];
   const bool need_revert =
-      !is_target_and_source_same_reformer_ && reformer != nullptr;
+      reformer &&
+      !CanCopyReformedVectors(streamer->meta(), target_streamer_->meta());
+  const bool need_convert =
+      target_streamer_reformer_ && (!reformer || need_revert);
 
   if (!provider) return IndexError_Runtime;
   IndexStreamer::SparseProvider::Iterator::Pointer iterator =
@@ -743,8 +758,9 @@ int MixedStreamerReducer::read_sparse_vec(
            sparse_indices.size() * sizeof(uint32_t));
 
     // TODO: use id instead of key
-    if (!sparse_mt_list_.produce(SparseVectorItem(
-            output_id, std::move(sparse_indices), std::move(sparse_values)))) {
+    if (!sparse_mt_list_.produce(
+            SparseVectorItem(output_id, std::move(sparse_indices),
+                             std::move(sparse_values), need_convert))) {
       LOG_ERROR("Produce vector to queue failed. key[%lu]",
                 (size_t)iterator->key());
       return IndexError_Runtime;
