@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -30,6 +31,13 @@
 namespace zvec::core_interface {
 
 inline constexpr uint64_t kInvalidKey = std::numeric_limits<uint64_t>::max();
+
+inline uint32_t CountCachedVectors(
+    const std::vector<std::pair<uint64_t, std::string>> &docs) {
+  return std::count_if(docs.begin(), docs.end(), [](const auto &doc) {
+    return doc.first != kInvalidKey;
+  });
+}
 
 // Populated before publishing as IndexHolder, then kept immutable while a
 // builder borrows its vectors. Retaining the holder also retains every vector

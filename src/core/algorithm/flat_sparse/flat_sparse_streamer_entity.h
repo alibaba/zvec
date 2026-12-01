@@ -71,7 +71,8 @@ class FlatSparseStreamerEntity : public FlatSparseEntity {
 
   //! Add sparse vector to linear index with id
   int add_vector_with_id(uint32_t id, const std::string &sparse_vector,
-                         uint32_t sparse_count, bool is_null = false);
+                         uint32_t sparse_count, bool is_null = false,
+                         bool require_growth = false);
 
   //! Clone entity
   FlatSparseStreamerEntity::Pointer clone() const;
@@ -189,18 +190,11 @@ class FlatSparseStreamerEntity : public FlatSparseEntity {
   }
 
   int write_sparse_vector_to_chunk(const std::string &sparse_vector,
-                                   const uint32_t sparse_vector_len,
-                                   uint32_t &sparse_data_chunk_index,
-                                   uint32_t &sparse_data_chunk_offset);
+                                   uint32_t sparse_vector_len,
+                                   uint64_t *sparse_offset);
 
-  int get_new_sparse_offset_chunk(uint32_t &sparse_offset_chunk_index,
-                                  uint32_t &sparse_offset_chunk_offset);
-
-  int write_sparse_offset_to_chunk(const uint32_t sparse_offset_chunk_index,
-                                   const uint32_t sparse_offset_chunk_offset,
-                                   const uint64_t sparse_offset,
-                                   const uint32_t sparse_vector_len,
-                                   const uint64_t node_id);
+  int write_sparse_offset_to_chunk(node_id_t id, uint64_t sparse_offset,
+                                   uint32_t sparse_vector_len, uint64_t key);
 
   int write_sparse_vector_data(uint32_t chunk_index, uint64_t offset,
                                const void *data, uint32_t length);
@@ -252,7 +246,7 @@ class FlatSparseStreamerEntity : public FlatSparseEntity {
   IndexMetric::Pointer metric_{};
   IndexMetric::MatrixSparseDistance search_sparse_distance_{};
 
-  std::mutex mutex_{};
+  mutable std::mutex mutex_{};
 
   // keys map
   NodeKeyMap key_map_;

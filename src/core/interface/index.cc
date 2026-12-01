@@ -182,7 +182,7 @@ uint32_t Index::get_slot_count() const {
 }
 
 uint32_t Index::get_vector_count() const {
-  if (!streamer_) return 0;
+  if (!is_open_ || pending_quantizer_training_ || !streamer_) return 0;
   if (is_sparse_) {
     auto provider = streamer_->create_sparse_provider();
     return provider ? provider->count() : 0;
@@ -648,9 +648,8 @@ int Index::finish_streamer_open(const StorageOptions &storage_options) {
 int Index::add_null(uint32_t id) {
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
   if (builder_ && is_trained_) return core::IndexError_Unsupported;
-  if (id == UINT32_MAX || id < get_slot_count())
-    return core::IndexError_InvalidArgument;
-  return streamer_->reserve_slots(id + 1);
+  if (id == UINT32_MAX) return core::IndexError_InvalidArgument;
+  return streamer_->reserve_slots(id + 1, /*require_growth=*/true);
 }
 
 int Index::close() {

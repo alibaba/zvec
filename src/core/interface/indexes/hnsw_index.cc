@@ -14,6 +14,7 @@
 
 #include <memory>
 #include <string>
+#include <ailego/pattern/defer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <turbo/quantizer/rabitq_quantizer/rabitq_params.h>
 #include <zvec/core/framework/index_helper.h>
@@ -396,6 +397,9 @@ std::string HNSWIndex::storage_mode() const {
 int HNSWIndex::add_with_source(const VectorData &vector_data,
                                const uint32_t doc_id,
                                const core::VectorSource &src) {
+  if (std::holds_alternative<NullVector>(vector_data.vector))
+    return Index::add(vector_data, doc_id);
+
   auto &context = acquire_context();
   if (!context) {
     LOG_ERROR("Failed to acquire context for AddWithSource");
@@ -408,6 +412,13 @@ int HNSWIndex::add_with_source(const VectorData &vector_data,
           std::get<DenseVector>(vector_data.vector).data);
     }
   }
+  AILEGO_DEFER([&]() {
+    auto *ctx = dynamic_cast<core::HnswContext *>(context.get());
+    if (ctx && ctx->vector_source() == &src) {
+      ctx->set_vector_source(nullptr);
+      ctx->set_external_build_query(nullptr);
+    }
+  });
   return Index::add(vector_data, doc_id);
 }
 

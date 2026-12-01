@@ -117,7 +117,7 @@ class FlatStreamer : public IndexStreamer {
   //! Open index from file path
   int open(IndexStorage::Pointer stg) override;
 
-  int reserve_slots(uint32_t count) override;
+  int reserve_slots(uint32_t count, bool require_growth = false) override;
 
   //! Close file
   int close() override;

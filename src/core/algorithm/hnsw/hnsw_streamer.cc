@@ -446,6 +446,7 @@ int HnswStreamer::setup_entity() {
   entity_->set_filter_same_key(filter_same_key_);
   entity_->set_get_vector(get_vector_enabled_);
   entity_->set_min_neighbor_cnt(min_neighbor_cnt_);
+  entity_->set_docs_hard_limit(docs_hard_limit_);
 
   int ret = entity_->init(docs_hard_limit_);
   if (ret != 0) {
@@ -1048,17 +1049,10 @@ int HnswStreamer::add_with_id_impl(uint32_t id, const void *query,
     }
   }
 
-  if (ailego_unlikely(entity_->doc_cnt() >= docs_soft_limit_)) {
-    if (entity_->doc_cnt() >= docs_hard_limit_) {
-      LOG_ERROR("Current docs %u exceed [%s]", entity_->doc_cnt(),
-                PARAM_HNSW_STREAMER_DOCS_HARD_LIMIT.c_str());
-      const std::lock_guard<std::mutex> lk(mutex_);
-      (*stats_.mutable_discarded_count())++;
-      return IndexError_IndexFull;
-    } else {
-      LOG_WARN("Current docs %u exceed [%s]", entity_->doc_cnt(),
-               PARAM_HNSW_STREAMER_DOCS_SOFT_LIMIT.c_str());
-    }
+  const auto slots = entity_->doc_cnt();
+  if (ailego_unlikely(id >= slots && slots >= docs_soft_limit_)) {
+    LOG_WARN("Current docs %u exceed [%s]", slots,
+             PARAM_HNSW_STREAMER_DOCS_SOFT_LIMIT.c_str());
   }
   if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
     LOG_ERROR("Cannot add vector while dumping index");
@@ -1157,17 +1151,10 @@ int HnswStreamer::add_impl(uint64_t pkey, const void *query,
     }
   }
 
-  if (ailego_unlikely(entity_->doc_cnt() >= docs_soft_limit_)) {
-    if (entity_->doc_cnt() >= docs_hard_limit_) {
-      LOG_ERROR("Current docs %u exceed [%s]", entity_->doc_cnt(),
-                PARAM_HNSW_STREAMER_DOCS_HARD_LIMIT.c_str());
-      const std::lock_guard<std::mutex> lk(mutex_);
-      (*stats_.mutable_discarded_count())++;
-      return IndexError_IndexFull;
-    } else {
-      LOG_WARN("Current docs %u exceed [%s]", entity_->doc_cnt(),
-               PARAM_HNSW_STREAMER_DOCS_SOFT_LIMIT.c_str());
-    }
+  const auto slots = entity_->doc_cnt();
+  if (ailego_unlikely(slots >= docs_soft_limit_)) {
+    LOG_WARN("Current docs %u exceed [%s]", slots,
+             PARAM_HNSW_STREAMER_DOCS_SOFT_LIMIT.c_str());
   }
   if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
     LOG_ERROR("Cannot add vector while dumping index");
@@ -1598,14 +1585,13 @@ int HnswStreamer::search_bf_by_p_keys_impl(
 }
 
 
-int HnswStreamer::reserve_slots(uint32_t count) {
+int HnswStreamer::reserve_slots(uint32_t count, bool require_growth) {
   if (state_ != STATE_OPENED) return IndexError_NoReady;
   prepare_write();
   if (!shared_mutex_.try_lock_shared()) return IndexError_Unsupported;
   AILEGO_DEFER([&]() { shared_mutex_.unlock_shared(); });
-  if (count <= entity_->doc_cnt()) return 0;
-  if (count > docs_hard_limit_) return IndexError_IndexFull;
-  return entity_->add_vector_with_id(0, count - 1, nullptr);
+  if (count == 0) return require_growth ? IndexError_InvalidArgument : 0;
+  return entity_->add_vector_with_id(0, count - 1, nullptr, require_growth);
 }
 
 INDEX_FACTORY_REGISTER_STREAMER(HnswStreamer);

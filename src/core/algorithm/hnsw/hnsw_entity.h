@@ -519,7 +519,8 @@ class HnswEntity {
 
   //! Add vector and id to hnsw entity
   virtual int add_vector_with_id(level_t /*level*/, node_id_t /*id*/,
-                                 const void * /*vec*/) {
+                                 const void * /*vec*/,
+                                 bool /*require_growth*/ = false) {
     return IndexError_NotImplemented;
   }
 

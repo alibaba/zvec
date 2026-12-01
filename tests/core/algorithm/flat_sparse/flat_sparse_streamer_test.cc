@@ -17,6 +17,7 @@
 #include <numeric>
 #include <string>
 #include <vector>
+#include <ailego/pattern/scope_guard.h>
 #include <ailego/utility/math_helper.h>
 #include <ailego/utility/memory_helper.h>
 #include <algorithm/flat_sparse/flat_sparse_utility.h>
@@ -154,6 +155,50 @@ TEST_F(FlatSparseStreamerTest, StaleNullReservationPreservesExistingSlots) {
     ASSERT_EQ(0, entity.close());
     ASSERT_EQ(0, storage->close());
   }
+}
+
+TEST_F(FlatSparseStreamerTest, FailedReservationCanRetrySameSlot) {
+  auto &payload = PoolPayloadBudget::get_instance();
+  auto &rss = MemoryLimitPool::get_instance();
+  const auto original_capacity = payload.capacity();
+  const auto original_rss_limit = rss.process_rss_limit();
+  const auto restore_budget = ScopeGuard::Make([&]() {
+    EXPECT_TRUE(rss.configure_process_rss_limit(original_rss_limit));
+    EXPECT_EQ(0, payload.init(original_capacity));
+  });
+  ASSERT_EQ(0, payload.init(64UL << 20));
+  auto storage = IndexFactory::CreateStorage("BufferStorage");
+  auto streamer = IndexFactory::CreateStreamer("FlatSparseStreamer");
+  ASSERT_TRUE(storage && streamer);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "failed_reserve.index", true));
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, {}));
+  ASSERT_EQ(0, streamer->open(storage));
+  ASSERT_EQ(0, streamer->reserve_slots(1));
+  ASSERT_EQ(0, streamer->flush(0));
+  for (int i = 0; i < 64; ++i) {
+    BlockEvictionQueue::get_instance().batch_recycle(64, true);
+  }
+  ASSERT_TRUE(rss.configure_process_rss_limit(1));
+  EXPECT_EQ(IndexError_NoMemory, streamer->reserve_slots(2));
+  EXPECT_EQ(1U, streamer->create_sparse_provider()->slot_count());
+  ASSERT_TRUE(rss.configure_process_rss_limit(original_rss_limit));
+  ASSERT_EQ(0, streamer->reserve_slots(2));
+  auto provider = streamer->create_sparse_provider();
+  ASSERT_NE(nullptr, provider);
+  EXPECT_EQ(2U, provider->slot_count());
+  auto slots = provider->create_slot_iterator();
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_TRUE(slots->is_valid());
+    EXPECT_EQ(UINT64_MAX, slots->key());
+    slots->next();
+  }
+  EXPECT_EQ(0, slots->status());
+  EXPECT_FALSE(slots->is_valid());
+  slots.reset();
+  provider.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
 }
 
 TEST_F(FlatSparseStreamerTest, Fp16QueryDoesNotReadPastBuffer) {

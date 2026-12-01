@@ -285,6 +285,13 @@ int IVFIndex::open(const std::string &file_path,
   return 0;
 }
 
+uint32_t IVFIndex::get_vector_count() const {
+  if (!is_open_) return 0;
+  std::lock_guard<std::mutex> lock(mutex_);
+  return is_trained_ ? Index::get_vector_count()
+                     : CountCachedVectors(doc_cache_);
+}
+
 int IVFIndex::generate_holder() {
   return BuildMultiPassHolder(param_.data_type, param_.dimension, doc_cache_,
                               converter_, &holder_);

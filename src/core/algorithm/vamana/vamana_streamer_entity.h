@@ -61,7 +61,8 @@ class VamanaStreamerEntity : public VamanaEntity {
   const Neighbors get_neighbors(node_id_t id) const override;
 
   int add_vector(key_t key, const void *vec, node_id_t *id) override;
-  int add_vector_with_id(node_id_t id, const void *vec) override;
+  int add_vector_with_id(node_id_t id, const void *vec,
+                         bool require_growth = false) override;
   int update_neighbors(
       node_id_t id,
       const std::vector<std::pair<node_id_t, dist_t>> &neighbors) override;
@@ -121,6 +122,10 @@ class VamanaStreamerEntity : public VamanaEntity {
   }
 
   int init(size_t max_doc_cnt);
+
+  void set_docs_hard_limit(size_t limit) {
+    docs_hard_limit_ = limit;
+  }
   int flush(uint64_t checkpoint);
   int open(IndexStorage::Pointer stg, uint64_t max_index_size, bool check_crc);
   int close();
@@ -332,6 +337,7 @@ class VamanaStreamerEntity : public VamanaEntity {
  protected:
   IndexStreamer::Stats &stats_;
   std::mutex mutex_{};
+  size_t docs_hard_limit_{UINT32_MAX};
   size_t max_index_size_{0UL};
   uint32_t chunk_size_{kDefaultChunkSize};
   uint32_t node_index_mask_bits_{0U};
@@ -645,9 +651,11 @@ class VamanaContiguousStreamerEntity : public VamanaMmapStreamerEntity {
     return VamanaMmapStreamerEntity::add_vector(key, vec, id);
   }
 
-  int add_vector_with_id(node_id_t id, const void *vec) override {
+  int add_vector_with_id(node_id_t id, const void *vec,
+                         bool require_growth = false) override {
     if (ailego_unlikely(is_contiguous())) degrade_to_mmap();
-    return VamanaMmapStreamerEntity::add_vector_with_id(id, vec);
+    return VamanaMmapStreamerEntity::add_vector_with_id(id, vec,
+                                                        require_growth);
   }
 
   int read_key(node_id_t id, key_t *key) const override {

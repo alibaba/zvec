@@ -102,7 +102,8 @@ class HnswSparseStreamerEntity : public HnswSparseEntity {
   //! Add vector and id to hnsw entity
   int add_vector_with_id(level_t level, node_id_t id,
                          const std::string &sparse_vec, uint32_t sparse_count,
-                         bool is_null = false) override;
+                         bool is_null = false,
+                         bool require_growth = false) override;
 
   int update_neighbors(
       level_t level, node_id_t id,
@@ -137,6 +138,15 @@ class HnswSparseStreamerEntity : public HnswSparseEntity {
 
   //! Init entity
   int init(uint64_t max_index_size, size_t max_doc_cnt);
+
+  void set_docs_hard_limit(size_t limit) {
+    docs_hard_limit_ = limit;
+  }
+
+  size_t slot_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return HnswSparseEntity::slot_count();
+  }
 
   //! Flush graph entity to disk
   //! return 0 on success, or errCode in failure
@@ -509,7 +519,8 @@ class HnswSparseStreamerEntity : public HnswSparseEntity {
  private:
   IndexStreamer::Stats &stats_;
   HNSWSparseHeader header_{};
-  std::mutex mutex_{};
+  mutable std::mutex mutex_{};
+  size_t docs_hard_limit_{UINT32_MAX};
   size_t max_index_size_{0UL};
   uint32_t chunk_size_{kDefaultChunkSize};
   uint32_t upper_neighbor_chunk_size_{kDefaultChunkSize};

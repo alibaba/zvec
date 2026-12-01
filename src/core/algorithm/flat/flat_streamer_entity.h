@@ -289,7 +289,8 @@ class FlatStreamerEntity {
   }
 
   virtual int add_vector_with_id(const uint32_t id, const void *query,
-                                 const uint32_t element_size);
+                                 const uint32_t element_size,
+                                 bool require_growth = false);
 
  protected:
   const IndexMetric::MatrixDistance &distance() const {
@@ -618,8 +619,8 @@ class FlatContiguousStreamerEntity : public FlatStreamerEntity {
   int close() override;
 
   int add(uint64_t key, const void *vec, size_t size) override;
-  int add_vector_with_id(uint32_t id, const void *query,
-                         uint32_t element_size) override;
+  int add_vector_with_id(uint32_t id, const void *query, uint32_t element_size,
+                         bool require_growth = false) override;
 
   int search(const void *query, const IndexFilter &filter, uint32_t *scan_count,
              IndexDocumentHeap *heap, IndexContext::Stats *context_stats,

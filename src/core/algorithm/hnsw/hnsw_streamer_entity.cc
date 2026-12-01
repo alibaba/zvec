@@ -799,6 +799,7 @@ int HnswStreamerEntity::add_vector(level_t level, key_t key, const void *vec,
   size_t chunk_offset = static_cast<size_t>(-1);
 
   std::lock_guard<std::mutex> lock(mutex_);
+  if (doc_cnt() >= docs_hard_limit_) return IndexError_IndexFull;
   AILEGO_DEFER(
       [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
   // duplicate check
@@ -863,16 +864,19 @@ int HnswStreamerEntity::add_vector(level_t level, key_t key, const void *vec,
 }
 
 int HnswStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
-                                           const void *vec) {
+                                           const void *vec,
+                                           bool require_growth) {
   Chunk::Pointer node_chunk;
   size_t chunk_offset = static_cast<size_t>(-1);
   key_t key = vec ? id : kInvalidKey;
 
   std::lock_guard<std::mutex> lock(mutex_);
+  // NULL reservations must not change slots filled by another writer.
+  if (!vec && id < doc_cnt())
+    return require_growth ? IndexError_InvalidArgument : 0;
+  if (id >= docs_hard_limit_ && id >= doc_cnt()) return IndexError_IndexFull;
   AILEGO_DEFER(
       [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
-  // NULL reservations must not change slots filled by another writer.
-  if (!vec && id < doc_cnt()) return 0;
 
   // duplicate check
   if (ailego_unlikely(vec && filter_same_key_ &&

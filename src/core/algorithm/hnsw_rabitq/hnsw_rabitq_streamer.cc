@@ -206,6 +206,7 @@ int HnswRabitqStreamer::init(const IndexMeta &imeta,
   entity_.set_filter_same_key(filter_same_key_);
   entity_.set_get_vector(get_vector_enabled_);
   entity_.set_min_neighbor_cnt(min_neighbor_cnt_);
+  entity_.set_docs_hard_limit(docs_hard_limit_);
 
   int ret = entity_.init(docs_hard_limit_);
   if (ret != 0) {
@@ -558,19 +559,10 @@ int HnswRabitqStreamer::add_with_id_impl(
     }
   }
 
-  if (ailego_unlikely(entity_.doc_cnt() >= docs_soft_limit_)) {
-    if (entity_.doc_cnt() >= docs_hard_limit_) {
-      LOG_ERROR("Current docs %zu exceed [%s]",
-                static_cast<size_t>(entity_.doc_cnt()),
-                PARAM_HNSW_RABITQ_STREAMER_DOCS_HARD_LIMIT.c_str());
-      const std::lock_guard<std::mutex> lk(mutex_);
-      (*stats_.mutable_discarded_count())++;
-      return IndexError_IndexFull;
-    } else {
-      LOG_WARN("Current docs %zu exceed [%s]",
-               static_cast<size_t>(entity_.doc_cnt()),
-               PARAM_HNSW_RABITQ_STREAMER_DOCS_SOFT_LIMIT.c_str());
-    }
+  const auto slots = entity_.doc_cnt();
+  if (ailego_unlikely(id >= slots && slots >= docs_soft_limit_)) {
+    LOG_WARN("Current docs %zu exceed [%s]", static_cast<size_t>(slots),
+             PARAM_HNSW_RABITQ_STREAMER_DOCS_SOFT_LIMIT.c_str());
   }
   if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
     LOG_ERROR("Cannot add vector while dumping index");
@@ -660,19 +652,10 @@ int HnswRabitqStreamer::add_impl(uint64_t pkey, const void *query,
     }
   }
 
-  if (ailego_unlikely(entity_.doc_cnt() >= docs_soft_limit_)) {
-    if (entity_.doc_cnt() >= docs_hard_limit_) {
-      LOG_ERROR("Current docs %zu exceed [%s]",
-                static_cast<size_t>(entity_.doc_cnt()),
-                PARAM_HNSW_RABITQ_STREAMER_DOCS_HARD_LIMIT.c_str());
-      const std::lock_guard<std::mutex> lk(mutex_);
-      (*stats_.mutable_discarded_count())++;
-      return IndexError_IndexFull;
-    } else {
-      LOG_WARN("Current docs %zu exceed [%s]",
-               static_cast<size_t>(entity_.doc_cnt()),
-               PARAM_HNSW_RABITQ_STREAMER_DOCS_SOFT_LIMIT.c_str());
-    }
+  const auto slots = entity_.doc_cnt();
+  if (ailego_unlikely(slots >= docs_soft_limit_)) {
+    LOG_WARN("Current docs %zu exceed [%s]", static_cast<size_t>(slots),
+             PARAM_HNSW_RABITQ_STREAMER_DOCS_SOFT_LIMIT.c_str());
   }
   if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
     LOG_ERROR("Cannot add vector while dumping index");
@@ -1023,13 +1006,12 @@ int HnswRabitqStreamer::search_bf_by_p_keys_impl(
 }
 
 
-int HnswRabitqStreamer::reserve_slots(uint32_t count) {
+int HnswRabitqStreamer::reserve_slots(uint32_t count, bool require_growth) {
   if (state_ != STATE_OPENED) return IndexError_NoReady;
   if (!shared_mutex_.try_lock_shared()) return IndexError_Unsupported;
   AILEGO_DEFER([&]() { shared_mutex_.unlock_shared(); });
-  if (count <= entity_.doc_cnt()) return 0;
-  if (count > docs_hard_limit_) return IndexError_IndexFull;
-  return entity_.add_vector_with_id(0, count - 1, nullptr);
+  if (count == 0) return require_growth ? IndexError_InvalidArgument : 0;
+  return entity_.add_vector_with_id(0, count - 1, nullptr, require_growth);
 }
 
 }  // namespace core

@@ -974,9 +974,11 @@ int FlatContiguousStreamerEntity::add(uint64_t key, const void *vec,
 
 int FlatContiguousStreamerEntity::add_vector_with_id(uint32_t id,
                                                      const void *query,
-                                                     uint32_t element_size) {
+                                                     uint32_t element_size,
+                                                     bool require_growth) {
   degrade_to_mmap();
-  return FlatStreamerEntity::add_vector_with_id(id, query, element_size);
+  return FlatStreamerEntity::add_vector_with_id(id, query, element_size,
+                                                require_growth);
 }
 
 const void *FlatContiguousStreamerEntity::get_vector_ptr_by_key(
@@ -1618,15 +1620,14 @@ int FlatStreamerEntity::add_to_block(const BlockLocation &block, uint64_t key,
 }
 
 int FlatStreamerEntity::add_vector_with_id(const uint32_t id, const void *query,
-                                           const uint32_t size) {
+                                           const uint32_t size,
+                                           bool require_growth) {
   if (use_external_vector_) {
     // Keep sparse external IDs compact. Updates belong to the source.
     int ret = add(id, query, size);
     return ret == IndexError_Duplicate ? 0 : ret;
   }
   std::lock_guard<std::mutex> lock(mutex_);
-  AILEGO_DEFER(
-      [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
   // if (filter_same_key_) {
   //   key_info_map_lock_->lock_shared();
   //   if (key_info_map_.find(id) != key_info_map_.end()) {
@@ -1644,7 +1645,10 @@ int FlatStreamerEntity::add_vector_with_id(const uint32_t id, const void *query,
   }
 
   // NULL reservations must not change slots filled by another writer.
-  if (!query && id < slot_count()) return 0;
+  if (!query && id < slot_count())
+    return require_growth ? IndexError_InvalidArgument : 0;
+  AILEGO_DEFER(
+      [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
   const uint64_t written_key = query ? id : kInvalidKey;
   std::vector<char> empty;
   if (!query) {

@@ -279,7 +279,8 @@ class VamanaEntity {
                          node_id_t * /*id*/) {
     return IndexError_NotImplemented;
   }
-  virtual int add_vector_with_id(node_id_t /*id*/, const void * /*vec*/) {
+  virtual int add_vector_with_id(node_id_t /*id*/, const void * /*vec*/,
+                                 bool /*require_growth*/ = false) {
     return IndexError_NotImplemented;
   }
   virtual int update_neighbors(

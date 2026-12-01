@@ -143,6 +143,13 @@ int IVFRabitqIndex::open(const std::string &file_path,
 #endif  // RABITQ_SUPPORTED
 }
 
+uint32_t IVFRabitqIndex::get_vector_count() const {
+  if (!is_open_) return 0;
+  std::lock_guard<std::mutex> lock(mutex_);
+  return is_trained_ ? Index::get_vector_count()
+                     : CountCachedVectors(doc_cache_);
+}
+
 int IVFRabitqIndex::generate_holder() {
 #if !RABITQ_SUPPORTED
   LOG_ERROR("%s", core::kRabitqUnsupportedPlatform);

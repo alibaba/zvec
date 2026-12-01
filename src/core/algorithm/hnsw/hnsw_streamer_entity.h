@@ -87,7 +87,8 @@ class HnswStreamerEntity : public HnswEntity {
                  node_id_t *id) override;
 
   //! Add vector and id to hnsw entity
-  int add_vector_with_id(level_t level, node_id_t id, const void *vec) override;
+  int add_vector_with_id(level_t level, node_id_t id, const void *vec,
+                         bool require_growth = false) override;
 
   int update_neighbors(
       level_t level, node_id_t id,
@@ -151,6 +152,10 @@ class HnswStreamerEntity : public HnswEntity {
 
   //! Init entity
   int init(size_t max_doc_cnt);
+
+  void set_docs_hard_limit(size_t limit) {
+    docs_hard_limit_ = limit;
+  }
 
   //! Flush graph entity to disk
   //! return 0 on success, or errCode in failure
@@ -614,6 +619,7 @@ class HnswStreamerEntity : public HnswEntity {
  protected:
   IndexStreamer::Stats &stats_;
   std::mutex mutex_{};
+  size_t docs_hard_limit_{UINT32_MAX};
   //! Guards upper_neighbor_index_ and upper_neighbor_chunks_ against
   //! concurrent reads (find) and writes (insert/emplace_back).
   //! Shared via shared_ptr so all clones synchronize on the SAME mutex.
@@ -1053,10 +1059,11 @@ class HnswContiguousStreamerEntity : public HnswMmapStreamerEntity {
     return HnswMmapStreamerEntity::add_vector(level, key, vec, id);
   }
 
-  int add_vector_with_id(level_t level, node_id_t id,
-                         const void *vec) override {
+  int add_vector_with_id(level_t level, node_id_t id, const void *vec,
+                         bool require_growth = false) override {
     if (ailego_unlikely(is_contiguous())) degrade_to_mmap();
-    return HnswMmapStreamerEntity::add_vector_with_id(level, id, vec);
+    return HnswMmapStreamerEntity::add_vector_with_id(level, id, vec,
+                                                      require_growth);
   }
 
   ailego_force_inline TypedNeighbors get_neighbors_typed(level_t level,

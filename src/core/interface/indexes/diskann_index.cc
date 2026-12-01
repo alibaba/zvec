@@ -41,6 +41,10 @@ int DiskAnnIndex::open(const std::string &file_path,
   return core::IndexError_Unsupported;
 }
 
+uint32_t DiskAnnIndex::get_vector_count() const {
+  return 0;
+}
+
 int DiskAnnIndex::generate_holder() {
   LOG_ERROR("DiskAnn is not supported on this platform");
   return core::IndexError_Unsupported;
@@ -244,6 +248,13 @@ int DiskAnnIndex::open(const std::string &file_path,
   return 0;
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
+}
+
+uint32_t DiskAnnIndex::get_vector_count() const {
+  if (!is_open_) return 0;
+  std::lock_guard<std::mutex> lock(mutex_);
+  return is_trained_ ? Index::get_vector_count()
+                     : CountCachedVectors(doc_cache_);
 }
 
 int DiskAnnIndex::generate_holder() {

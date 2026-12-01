@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <set>
 #include <tuple>
 #include <gtest/gtest.h>
@@ -664,6 +665,42 @@ TEST_P(SparseNodePresenceTest, NullInsertionPersistsTrailingSparseDocumentIds) {
   ASSERT_EQ(0, index_->close());
 }
 
+TEST_P(SparseNodePresenceTest, ConcurrentNullAndVectorAddsPreserveSlots) {
+  open(true);
+  ASSERT_NE(nullptr, index_);
+  constexpr uint32_t id = 16385;
+  uint32_t dimension = 17;
+  float value = 7;
+  std::promise<void> start;
+  const auto ready = start.get_future().share();
+  const auto reserve = [&] {
+    ready.wait();
+    return index_->add({NullVector{}}, id);
+  };
+  auto first = std::async(std::launch::async, reserve);
+  auto second = std::async(std::launch::async, reserve);
+  auto writer = std::async(std::launch::async, [&] {
+    ready.wait();
+    return index_->add({SparseVector{1, &dimension, &value}}, id);
+  });
+  start.set_value();
+  const auto slots = index_->get_slot_count();
+  const auto first_result = first.get();
+  const auto second_result = second.get();
+  ASSERT_EQ(0, writer.get());
+  EXPECT_TRUE(slots == 0 || slots == id + 1);
+  EXPECT_TRUE(first_result == 0 ||
+              first_result == core::IndexError_InvalidArgument);
+  EXPECT_TRUE(second_result == 0 ||
+              second_result == core::IndexError_InvalidArgument);
+  EXPECT_TRUE(first_result != 0 || second_result != 0);
+  EXPECT_EQ(id + 1, index_->get_slot_count());
+  EXPECT_EQ(1U, index_->get_vector_count());
+  VectorDataBuffer fetched;
+  EXPECT_EQ(0, index_->fetch(id, &fetched));
+  ASSERT_EQ(0, index_->close());
+}
+
 TEST_P(SparseNodePresenceTest, AllNullMergeSurvivesReopenAndFill) {
   open(true);
   ASSERT_EQ(0, index_->add({NullVector{}}, 1));
@@ -862,7 +899,7 @@ TEST(PhysicalSlotsTest, BuilderTrainingPersistsEmptySlots) {
         auto index = IndexFactory::CreateAndInitIndex(*param);
         ASSERT_NE(index, nullptr);
         ASSERT_EQ(0, index->open(path, {storage, true}));
-        for (uint32_t id = 1; id <= 16; ++id) {
+        for (uint32_t id = 16; id > 1; --id) {
           std::vector<float> vector(64, float(id));
           ASSERT_EQ(0, index->add({DenseVector{vector.data()}}, id * 2));
         }
@@ -872,6 +909,12 @@ TEST(PhysicalSlotsTest, BuilderTrainingPersistsEmptySlots) {
         const uint32_t rows = null_tail ? 40 : 33;
         EXPECT_EQ(rows, index->get_doc_count());
         EXPECT_EQ(rows, index->get_slot_count());
+        EXPECT_EQ(15U, index->get_vector_count());
+        const std::vector<float> vector(64, 1.0f);
+        ASSERT_EQ(0, index->add({DenseVector{vector.data()}}, 2));
+        EXPECT_EQ(16U, index->get_vector_count());
+        ASSERT_EQ(0, index->add({DenseVector{vector.data()}}, 2));
+        EXPECT_EQ(16U, index->get_vector_count());
         const auto empty_path = path + "_empty";
         std::filesystem::remove_all(empty_path);
         auto empty = IndexFactory::CreateAndInitIndex(*flat);

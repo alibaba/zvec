@@ -82,8 +82,10 @@ class IndexStreamer : public IndexRunner {
   //! Close index
   virtual int close() = 0;
 
-  // Append empty slots up to count, without changing any existing slot.
-  virtual int reserve_slots(uint32_t /*count*/) {
+  // Append empty slots up to count. With require_growth, reject a count
+  // within the current slot range.
+  virtual int reserve_slots(uint32_t /*count*/,
+                            bool /*require_growth*/ = false) {
     return IndexError_NotImplemented;
   }
 

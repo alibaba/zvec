@@ -614,6 +614,7 @@ int HnswSparseStreamerEntity::add_vector(level_t level, key_t key,
   size_t sparse_chunk_offset = static_cast<size_t>(-1);
 
   std::lock_guard<std::mutex> lock(mutex_);
+  if (doc_cnt() >= docs_hard_limit_) return IndexError_IndexFull;
   AILEGO_DEFER(
       [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
   // duplicate check
@@ -742,7 +743,8 @@ int HnswSparseStreamerEntity::add_vector(level_t level, key_t key,
 int HnswSparseStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
                                                  const std::string &sparse_vec,
                                                  uint32_t sparse_count,
-                                                 bool is_null) {
+                                                 bool is_null,
+                                                 bool require_growth) {
   if (id == kInvalidNodeId) return IndexError_InvalidArgument;
   key_t key = id;
   SparseChunk::Pointer node_chunk;
@@ -765,11 +767,13 @@ int HnswSparseStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
 
 
   std::lock_guard<std::mutex> lock(mutex_);
-  AILEGO_DEFER(
-      [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
 
   // NULL reservations must not change slots filled by another writer.
-  if (is_null && id < doc_cnt()) return 0;
+  if (is_null && id < doc_cnt())
+    return require_growth ? IndexError_InvalidArgument : 0;
+  if (id >= docs_hard_limit_ && id >= doc_cnt()) return IndexError_IndexFull;
+  AILEGO_DEFER(
+      [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
   // duplicate check
   if (ailego_unlikely(!is_null && filter_same_key_ &&
                       get_id(key) != kInvalidNodeId)) {
@@ -931,6 +935,7 @@ int HnswSparseStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
 
 void HnswSparseStreamerEntity::update_ep_and_level(node_id_t ep,
                                                    level_t level) {
+  std::lock_guard<std::mutex> lock(mutex_);
   HnswSparseEntity::update_ep_and_level(ep, level);
   flush_header();
 
@@ -938,6 +943,7 @@ void HnswSparseStreamerEntity::update_ep_and_level(node_id_t ep,
 }
 
 const HnswSparseEntity::Pointer HnswSparseStreamerEntity::clone() const {
+  std::lock_guard<std::mutex> lock(mutex_);
   std::vector<SparseChunk::Pointer> node_chunks;
   node_chunks.reserve(node_chunks_.size());
   for (size_t i = 0UL; i < node_chunks_.size(); ++i) {

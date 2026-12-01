@@ -86,6 +86,37 @@ void HnswStreamerTest::TearDown() {
   zvec::test_util::RemoveTestPath(dir_);
 }
 
+TEST_F(HnswStreamerTest, FullSlotRangeAllowsBackfill) {
+  auto streamer = IndexFactory::CreateStreamer("HnswStreamer");
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_TRUE(streamer && storage);
+  ailego::Params params;
+  params.set("proxima.hnsw.streamer.docs_hard_limit", 10U);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "slot_limit.index", true));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto ctx = streamer->create_context();
+  ASSERT_NE(nullptr, ctx);
+  NumericalVector<float> vector(dim);
+  const IndexQueryMeta query_meta(IndexMeta::DT_FP32, dim);
+  EXPECT_EQ(IndexError_IndexFull,
+            streamer->add_with_id_impl(10, vector.data(), query_meta, ctx));
+  ASSERT_EQ(0, streamer->reserve_slots(10));
+  EXPECT_EQ(0, streamer->reserve_slots(10));
+  EXPECT_EQ(IndexError_InvalidArgument, streamer->reserve_slots(10, true));
+  EXPECT_EQ(IndexError_IndexFull, streamer->reserve_slots(11));
+  ASSERT_EQ(0, streamer->add_with_id_impl(3, vector.data(), query_meta, ctx));
+  auto provider = streamer->create_provider();
+  ASSERT_NE(nullptr, provider);
+  EXPECT_EQ(10U, provider->slot_count());
+  EXPECT_EQ(1U, provider->count());
+  provider.reset();
+  ctx.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+}
+
 TEST_F(HnswStreamerTest, TestAddVector) {
   IndexStreamer::Pointer streamer =
       IndexFactory::CreateStreamer("HnswStreamer");

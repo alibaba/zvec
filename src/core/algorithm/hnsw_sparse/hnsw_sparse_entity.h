@@ -550,7 +550,8 @@ class HnswSparseEntity {
   virtual int add_vector_with_id(level_t /*level*/, node_id_t /*id*/,
                                  const std::string & /*vec*/,
                                  uint32_t /*sparse_count*/,
-                                 bool /*is_null*/ = false) {
+                                 bool /*is_null*/ = false,
+                                 bool /*require_growth*/ = false) {
     return IndexError_NotImplemented;
   }
 

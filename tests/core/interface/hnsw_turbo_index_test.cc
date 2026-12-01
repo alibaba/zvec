@@ -2827,10 +2827,12 @@ TEST_P(HnswPqLifecycleTest, TrainMergeReopenAndAppend) {
   ASSERT_NE(nullptr, index);
   ASSERT_EQ(0, index->open(pq_path, {storage_type, true}));
   EXPECT_EQ(0U, index->get_doc_count());
+  EXPECT_EQ(0U, index->get_vector_count());
   EXPECT_NE(0, index->add(VectorData{DenseVector{vectors[0].data()}}, 0));
   EXPECT_NE(0, index->train());
   ASSERT_EQ(0, index->merge({raw}, IndexFilter()));
   EXPECT_EQ(vectors.size(), index->get_doc_count());
+  EXPECT_EQ(vectors.size(), index->get_vector_count());
   auto before = SearchRows(index.get(), vectors[11], true);
   auto graph_before = SearchRows(index.get(), vectors[11], false);
   ASSERT_FALSE(before.empty());

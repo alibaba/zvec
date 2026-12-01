@@ -70,7 +70,8 @@ class HnswRabitqStreamerEntity : public HnswRabitqEntity {
                  node_id_t *id) override;
 
   //! Add vector and id to hnsw entity
-  int add_vector_with_id(level_t level, node_id_t id, const void *vec) override;
+  int add_vector_with_id(level_t level, node_id_t id, const void *vec,
+                         bool require_growth = false) override;
 
   int update_neighbors(level_t level, node_id_t id,
                        const std::vector<std::pair<node_id_t, ResultRecord>>
@@ -119,6 +120,10 @@ class HnswRabitqStreamerEntity : public HnswRabitqEntity {
 
   //! Init entity
   int init(size_t max_doc_cnt);
+
+  void set_docs_hard_limit(size_t limit) {
+    docs_hard_limit_ = limit;
+  }
 
   //! Flush graph entity to disk
   //! return 0 on success, or errCode in failure
@@ -517,6 +522,7 @@ class HnswRabitqStreamerEntity : public HnswRabitqEntity {
   IndexStreamer::Stats &stats_;
   HNSWHeader header_{};
   std::mutex mutex_{};
+  size_t docs_hard_limit_{UINT32_MAX};
   size_t max_index_size_{0UL};
   uint32_t chunk_size_{kDefaultChunkSize};
   uint32_t upper_neighbor_chunk_size_{kDefaultChunkSize};

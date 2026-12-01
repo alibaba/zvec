@@ -47,7 +47,7 @@ class FlatSparseStreamer : public IndexStreamer {
   int open(IndexStorage::Pointer stg) override;
 
   //! Close file
-  int reserve_slots(uint32_t count) override;
+  int reserve_slots(uint32_t count, bool require_growth = false) override;
 
   int close() override;
 

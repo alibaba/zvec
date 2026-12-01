@@ -183,6 +183,7 @@ int HnswSparseStreamer::init(const IndexMeta &imeta,
 
   entity_.set_sparse_meta_size(HnswSparseEntity::kSparseMetaSize);
   entity_.set_sparse_unit_size(meta_.unit_size());
+  entity_.set_docs_hard_limit(docs_hard_limit_);
 
   int ret = entity_.init(max_index_size_, docs_hard_limit_);
   if (ret != 0) {
@@ -466,17 +467,10 @@ int HnswSparseStreamer::add_with_id_impl(uint32_t id,
     }
   }
 
-  if (ailego_unlikely(entity_.doc_cnt() >= docs_soft_limit_)) {
-    if (entity_.doc_cnt() >= docs_hard_limit_) {
-      LOG_ERROR("Current docs %u exceed [%s]", entity_.doc_cnt(),
-                PARAM_HNSW_SPARSE_STREAMER_DOCS_HARD_LIMIT.c_str());
-      const std::lock_guard<std::mutex> lk(mutex_);
-      (*stats_.mutable_discarded_count())++;
-      return IndexError_IndexFull;
-    } else {
-      LOG_WARN("Current docs %u exceed [%s]", entity_.doc_cnt(),
-               PARAM_HNSW_SPARSE_STREAMER_DOCS_SOFT_LIMIT.c_str());
-    }
+  const auto slots = entity_.slot_count();
+  if (ailego_unlikely(id >= slots && slots >= docs_soft_limit_)) {
+    LOG_WARN("Current docs %zu exceed [%s]", slots,
+             PARAM_HNSW_SPARSE_STREAMER_DOCS_SOFT_LIMIT.c_str());
   }
   if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
     LOG_ERROR("Cannot add vector while dumping index");
@@ -494,7 +488,7 @@ int HnswSparseStreamer::add_with_id_impl(uint32_t id,
                                    sparse_query_buffer);
 
   ctx->reset_query(sparse_query_buffer.data());
-  ctx->check_need_adjuct_ctx(entity_.doc_cnt());
+  ctx->check_need_adjuct_ctx(entity_.slot_count());
 
   level_t level = alg_->get_random_level();
   ret =
@@ -560,17 +554,10 @@ int HnswSparseStreamer::add_impl(uint64_t pkey, const uint32_t sparse_count,
     }
   }
 
-  if (ailego_unlikely(entity_.doc_cnt() >= docs_soft_limit_)) {
-    if (entity_.doc_cnt() >= docs_hard_limit_) {
-      LOG_ERROR("Current docs %u exceed [%s]", entity_.doc_cnt(),
-                PARAM_HNSW_SPARSE_STREAMER_DOCS_HARD_LIMIT.c_str());
-      const std::lock_guard<std::mutex> lk(mutex_);
-      (*stats_.mutable_discarded_count())++;
-      return IndexError_IndexFull;
-    } else {
-      LOG_WARN("Current docs %u exceed [%s]", entity_.doc_cnt(),
-               PARAM_HNSW_SPARSE_STREAMER_DOCS_SOFT_LIMIT.c_str());
-    }
+  const auto slots = entity_.slot_count();
+  if (ailego_unlikely(slots >= docs_soft_limit_)) {
+    LOG_WARN("Current docs %zu exceed [%s]", slots,
+             PARAM_HNSW_SPARSE_STREAMER_DOCS_SOFT_LIMIT.c_str());
   }
   if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
     LOG_ERROR("Cannot add vector while dumping index");
@@ -588,7 +575,7 @@ int HnswSparseStreamer::add_impl(uint64_t pkey, const uint32_t sparse_count,
                                    sparse_query_buffer);
 
   ctx->reset_query(sparse_query_buffer.data());
-  ctx->check_need_adjuct_ctx(entity_.doc_cnt());
+  ctx->check_need_adjuct_ctx(entity_.slot_count());
 
   level_t level = alg_->get_random_level();
   node_id_t id;
@@ -971,13 +958,12 @@ void HnswSparseStreamer::print_debug_info() {
 }
 
 
-int HnswSparseStreamer::reserve_slots(uint32_t count) {
+int HnswSparseStreamer::reserve_slots(uint32_t count, bool require_growth) {
   if (state_ != STATE_OPENED) return IndexError_NoReady;
   if (!shared_mutex_.try_lock_shared()) return IndexError_Unsupported;
   AILEGO_DEFER([&]() { shared_mutex_.unlock_shared(); });
-  if (count <= entity_.doc_cnt()) return 0;
-  if (count > docs_hard_limit_) return IndexError_IndexFull;
-  return entity_.add_vector_with_id(0, count - 1, {}, 0, true);
+  if (count == 0) return require_growth ? IndexError_InvalidArgument : 0;
+  return entity_.add_vector_with_id(0, count - 1, {}, 0, true, require_growth);
 }
 
 INDEX_FACTORY_REGISTER_STREAMER(HnswSparseStreamer);

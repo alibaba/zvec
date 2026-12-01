@@ -209,7 +209,7 @@ class HnswStreamer : public IndexStreamer {
   int open(IndexStorage::Pointer stg) override;
   int open(IndexStorage::Pointer stg, bool read_only) override;
 
-  int reserve_slots(uint32_t count) override;
+  int reserve_slots(uint32_t count, bool require_growth = false) override;
 
   //! Close file
   int close() override;

@@ -173,7 +173,7 @@ class ZVEC_CORE_API Index {
   // is a live-document count; get_vector_count() counts actual stored values.
   uint32_t get_doc_count() const;
   virtual uint32_t get_slot_count() const;
-  uint32_t get_vector_count() const;
+  virtual uint32_t get_vector_count() const;
 
   core::IndexStreamer::Pointer index_searcher();
 
@@ -404,8 +404,10 @@ class ZVEC_CORE_API FlatIndex : public Index {
 class ZVEC_CORE_API IVFIndex : public Index {
  public:
   uint32_t get_slot_count() const override {
+    std::lock_guard<std::mutex> lock(mutex_);
     return is_trained_ ? Index::get_slot_count() : doc_cache_.size();
   }
+  uint32_t get_vector_count() const override;
 
   IVFIndex() = default;
 
@@ -456,7 +458,7 @@ class ZVEC_CORE_API IVFIndex : public Index {
 
   BuildStage build_stage_{BuildStage::kCollecting};
   IVFIndexParam param_{};
-  std::mutex mutex_{};
+  mutable std::mutex mutex_{};
   std::vector<std::pair<uint64_t, std::string>> doc_cache_;
   core::IndexHolder::Pointer holder_{};
   std::string file_path_;
@@ -549,8 +551,10 @@ class ZVEC_CORE_API HNSWRabitqIndex : public Index {
 class ZVEC_CORE_API IVFRabitqIndex : public Index {
  public:
   uint32_t get_slot_count() const override {
+    std::lock_guard<std::mutex> lock(mutex_);
     return is_trained_ ? Index::get_slot_count() : doc_cache_.size();
   }
+  uint32_t get_vector_count() const override;
 
   IVFRabitqIndex() = default;
 
@@ -573,7 +577,7 @@ class ZVEC_CORE_API IVFRabitqIndex : public Index {
 
  private:
   IVFRabitqIndexParam param_{};
-  std::mutex mutex_{};
+  mutable std::mutex mutex_{};
   std::vector<std::pair<uint64_t, std::string>> doc_cache_;
   core::IndexHolder::Pointer holder_{};
   std::string file_path_;
@@ -582,8 +586,10 @@ class ZVEC_CORE_API IVFRabitqIndex : public Index {
 class ZVEC_CORE_API DiskAnnIndex : public Index {
  public:
   uint32_t get_slot_count() const override {
+    std::lock_guard<std::mutex> lock(mutex_);
     return is_trained_ ? Index::get_slot_count() : doc_cache_.size();
   }
+  uint32_t get_vector_count() const override;
 
   DiskAnnIndex() = default;
 
@@ -613,7 +619,7 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
   int dump_and_open();
   BuildStage build_stage_{BuildStage::kCollecting};
   DiskAnnIndexParam param_{};
-  std::mutex mutex_{};
+  mutable std::mutex mutex_{};
   std::vector<std::pair<uint64_t, std::string>> doc_cache_;
   core::IndexHolder::Pointer holder_{};
   std::string file_path_;

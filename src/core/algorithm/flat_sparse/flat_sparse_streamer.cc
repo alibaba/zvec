@@ -430,12 +430,12 @@ int FlatSparseStreamer::do_search(
 }
 
 
-int FlatSparseStreamer::reserve_slots(uint32_t count) {
+int FlatSparseStreamer::reserve_slots(uint32_t count, bool require_growth) {
   if (state_ != STATE_OPENED) return IndexError_NoReady;
   if (!shared_mutex_.try_lock_shared()) return IndexError_Unsupported;
   AILEGO_DEFER([&]() { shared_mutex_.unlock_shared(); });
-  if (count <= entity_.doc_cnt()) return 0;
-  return entity_.add_vector_with_id(count - 1, {}, 0, true);
+  if (count == 0) return require_growth ? IndexError_InvalidArgument : 0;
+  return entity_.add_vector_with_id(count - 1, {}, 0, true, require_growth);
 }
 
 INDEX_FACTORY_REGISTER_STREAMER(FlatSparseStreamer);
