@@ -936,6 +936,43 @@ TEST_F(FtsFieldTest, TargetBlockBoundsDoNotAdvancePostingCursor) {
   }
 }
 
+TEST_F(FtsFieldTest, ShallowBoundsLeaveUnvisitedPackedPostingsUnread) {
+  build({{"a", 128, 2}});
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(path_, mmap);
+    ASSERT_TRUE(file);
+    auto field = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(field);
+    auto term = (*field)->lookup("a");
+    ASSERT_TRUE(term);
+    auto cursor = (*field)->postings(*term);
+    ASSERT_TRUE(cursor);
+    // A probe past the end fetches just the single skip record.
+    auto end = (*cursor)->bound(UINT32_MAX);
+    ASSERT_TRUE(end);
+    ASSERT_EQ(0, end->score);
+    const auto skip_reads = (*file)->read_stats().range_reads;
+    for (uint32_t target : {1u, 20u, 100u, 200u}) {
+      for (float boost : {1.0f, 3.0f}) {
+        auto bound = (*cursor)->bound(target, boost);
+        ASSERT_TRUE(bound);
+        EXPECT_EQ(254u, bound->last_doc);
+        EXPECT_GE(bound->score, (*field)->score(128, 2, 2, boost));
+      }
+    }
+    EXPECT_EQ(skip_reads, (*file)->read_stats().range_reads);
+    auto posting = (*cursor)->advance(100);
+    ASSERT_TRUE(posting && *posting);
+    EXPECT_EQ(100u, (**posting).doc);
+    const auto loaded_reads = (*file)->read_stats().range_reads;
+    EXPECT_GT(loaded_reads, skip_reads);
+    auto loaded = (*cursor)->bound(100);
+    ASSERT_TRUE(loaded);
+    EXPECT_EQ((*field)->score(128, 2, 2), loaded->score);
+    EXPECT_EQ(loaded_reads, (*file)->read_stats().range_reads);
+  }
+}
+
 TEST_F(FtsFieldTest, MillionPositionsUseBoundedCursorAndPreserveGeneration) {
   build({{"long", 1, 1000003}});
   ASSERT_EQ(0, ailego::MemoryLimitPool::get_instance().init(0));
@@ -1227,9 +1264,14 @@ TEST_F(FtsFieldTest, UnderestimatedPersistedBoundsUseRuntimeFallback) {
     ASSERT_TRUE(file);
     auto reader = FtsFieldReader::Open(*file, 0);
     ASSERT_TRUE(reader);
-    ASSERT_TRUE((*reader)->verify(workspace_).ok());
     auto term = (*reader)->lookup("a");
     ASSERT_TRUE(term);
+    auto reopened = (*reader)->postings(*term);
+    ASSERT_TRUE(reopened);
+    auto shallow = (*reopened)->bound(0);
+    ASSERT_TRUE(shallow);
+    EXPECT_GE(shallow->score, (*reader)->score(128, 1, 1));
+    ASSERT_TRUE((*reader)->verify(workspace_).ok());
     const float fallback = (*reader)->max_score(*term);
     EXPECT_TRUE(std::isfinite(fallback));
     EXPECT_GE(fallback, (*reader)->score(128, 1, 1));

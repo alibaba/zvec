@@ -231,8 +231,8 @@ class FtsFieldReader : public std::enable_shared_from_this<FtsFieldReader> {
   float max_score(const FtsDictionaryEntry &term, float boost = 1.0f) const;
   // Recomputes counts and per-row TF totals, validates every position and score
   // bound using the current scorer. Only a successful pass enables persisted
-  // bounds; reopened readers derive block bounds from the actual TFs using
-  // the current scorer.
+  // bounds. Reopened readers use the current scorer's conservative term bound
+  // for shallow probes and the actual TFs for blocks already decoded.
   // The caller supplies writable scratch for per-row totals. It can be on
   // a different filesystem from a read-only index.
   Status verify(const std::shared_ptr<FtsSpoolWorkspace> &workspace);

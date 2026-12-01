@@ -396,6 +396,8 @@ Status FtsPostingCursor::load(uint64_t ordinal) {
   block_ordinal_ = ordinal;
   within_ = 0;
   started_ = true;
+  // A shallow probe of this block may have used the looser term bound.
+  bound_cache_.reset();
   return Status::OK();
 }
 
@@ -702,8 +704,13 @@ Result<FtsPostingBound> FtsPostingCursor::bound(uint32_t target, float boost) {
   }
   const auto &term = term_.metadata();
   uint64_t ordinal = 0;
+  uint32_t first = 0;
   FtsPostingBound result{term.max_score, UINT32_MAX};
-  if (term.posting_tag == format::PostingTag::kPacked) {
+  if (started_ && target >= block_.docs[0] && target <= skip_.last_doc) {
+    ordinal = block_ordinal_;
+    first = block_.docs[0];
+    result = {skip_.max_score, skip_.last_doc};
+  } else if (term.posting_tag == format::PostingTag::kPacked) {
     // Find the candidate block without disturbing document or position state.
     uint64_t hi = block_count_;
     while (ordinal < hi) {
@@ -714,6 +721,7 @@ Result<FtsPostingBound> FtsPostingCursor::bound(uint32_t target, float boost) {
       }
       if (found->last_doc < target) {
         ordinal = mid + 1;
+        first = found->last_doc + 1;
       } else {
         result = {found->max_score, found->last_doc};
         hi = mid;
@@ -722,25 +730,25 @@ Result<FtsPostingBound> FtsPostingCursor::bound(uint32_t target, float boost) {
   } else if (term.posting_tag == format::PostingTag::kInline) {
     result.last_doc = term.inline_doc;
   }
-  if (ordinal == block_count_ || target > result.last_doc) {
-    result = {0, UINT32_MAX};
-  } else if (!owner_->usable_bounds(boost)) {
+  if (ordinal < block_count_ && target <= result.last_doc &&
+      !owner_->usable_bounds(boost)) {
     if (started_ && block_ordinal_ == ordinal) {
       result = {runtime_bound(block_, boost), skip_.last_doc};
     } else {
-      format::PostingBlock block;
-      format::PostingSkip record;
-      auto status = decode(ordinal, &block, &record);
-      if (!status.ok()) {
-        return tl::make_unexpected(status_ = status);
-      }
-      result = {runtime_bound(block, boost), record.last_doc};
-    }
-    if (target > result.last_doc) {
-      result = {0, UINT32_MAX};
+      // A matching scorer identity cannot prove the stored bound is high
+      // enough. Use the scorer's term ceiling until traversal decodes this
+      // block; a shallow BMW probe then reads only skip records.
+      result.score = boost == 1.0f
+                         ? conservative_max_score_
+                         : ConservativeFtsTermScore(
+                               owner_->scorer_, term.document_frequency, boost);
     }
   }
-  bound_start_ = target;
+  if (ordinal == block_count_ || target > result.last_doc) {
+    result = {0, UINT32_MAX};
+    first = target;
+  }
+  bound_start_ = first;
   bound_boost_ = boost;
   bound_cache_ = result;
   return result;
