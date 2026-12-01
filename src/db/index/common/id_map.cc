@@ -94,6 +94,11 @@ Status IDMap::flush() {
 }
 
 
+Status IDMap::compact() {
+  return rocksdb_context_.compact();
+}
+
+
 Status IDMap::upsert(const std::string &key, uint64_t doc_id) {
   if (!opened_) {
     return Status::InternalError();

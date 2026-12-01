@@ -14,11 +14,15 @@
 
 
 #include "rocksdb_context.h"
+#include <algorithm>
+#include <unordered_set>
+#include <rocksdb/comparator.h>
 #include <rocksdb/filter_policy.h>
 #include <rocksdb/memtablerep.h>
 #include <rocksdb/slice_transform.h>
 #include <rocksdb/statistics.h>
 #include <rocksdb/table.h>
+#include <rocksdb/table_properties.h>
 #include <rocksdb/utilities/checkpoint.h>
 #include <zvec/ailego/logger/logger.h>
 
@@ -537,26 +541,163 @@ void RocksdbContext::delete_cf_handles() {
 }
 
 
-Status RocksdbContext::compact() {
-  std::lock_guard<std::mutex> lock(mutex_);
+namespace {
 
-  for (auto cf : cf_handles_) {
-    auto s = db_->CompactRange(compact_range_opts_, cf, nullptr, nullptr);
+struct CompactionRange {
+  std::string begin;
+  std::string end;
+};
+
+bool should_combine(const rocksdb::SstFileMetaData &left,
+                    const rocksdb::SstFileMetaData &right,
+                    uint64_t small_file_limit) {
+  // Require a comparable neighbor so appending a single tiny SST cannot
+  // repeatedly rewrite a much larger accumulated file.
+  const auto [smaller, larger] = std::minmax(left.size, right.size);
+  return larger < small_file_limit && smaller >= larger / 4;
+}
+
+rocksdb::Status collect_compaction_ranges(
+    rocksdb::DB &db, rocksdb::ColumnFamilyHandle *cf, bool for_seal,
+    std::vector<CompactionRange> *ranges) {
+  rocksdb::ColumnFamilyMetaData meta;
+  db.GetColumnFamilyMetaData(cf, &meta);
+  if (meta.file_count == 0 || (!for_seal && meta.file_count == 1)) {
+    return rocksdb::Status::OK();
+  }
+
+  rocksdb::TablePropertiesCollection properties;
+  if (for_seal) {
+    auto s = db.GetPropertiesOfAllTables(cf, &properties);
     if (!s.ok()) {
-      LOG_ERROR("Failed to compact cf[%s] in RocksDB[%s], code[%d], reason[%s]",
-                cf->GetName().c_str(), db_path_.c_str(), s.code(),
-                s.ToString().c_str());
+      return s;
+    }
+    if (properties.size() != meta.file_count) {
+      return rocksdb::Status::TryAgain(
+          "Live SST files changed during compaction planning");
     }
   }
-  auto s = db_->CompactRange(compact_range_opts_, nullptr, nullptr);
-  if (s.ok()) {
-    LOG_DEBUG("Compacted RocksDB[%s]", db_path_.c_str());
-    return Status::OK();
-  } else {
-    LOG_ERROR("Failed to compact RocksDB[%s], code[%d], reason[%s]",
-              db_path_.c_str(), s.code(), s.ToString().c_str());
-    return Status::InternalError();
+
+  const auto small_file_limit = db.GetOptions(cf).target_file_size_base / 4;
+  for (const auto &level : meta.levels) {
+    const auto &files = level.files;
+    bool extend_range = false;
+    for (size_t i = 0; i < files.size(); ++i) {
+      const auto &file = files[i];
+      bool selected = false;
+      if (for_seal) {
+        auto it =
+            properties.find(file.directory + "/" + file.relative_filename);
+        if (it == properties.end()) {
+          return rocksdb::Status::TryAgain(
+              "Live SST files changed during compaction planning");
+        }
+        selected = it->second->num_merge_operands > 0;
+      }
+      // Files are key-ordered and non-overlapping within levels above L0.
+      if (level.level > 0) {
+        selected =
+            selected ||
+            (i > 0 && should_combine(files[i - 1], file, small_file_limit)) ||
+            (i + 1 < files.size() &&
+             should_combine(file, files[i + 1], small_file_limit));
+      }
+      if (selected) {
+        if (extend_range) {
+          ranges->back().end = file.largestkey;
+        } else {
+          ranges->push_back({file.smallestkey, file.largestkey});
+        }
+      }
+      extend_range = selected && level.level > 0;
+    }
   }
+  return rocksdb::Status::OK();
+}
+
+rocksdb::Status compact_column_family(rocksdb::DB &db,
+                                      rocksdb::ColumnFamilyHandle *cf,
+                                      rocksdb::CompactRangeOptions options,
+                                      bool for_seal) {
+  // The ordinary pass may merge files or trivially move them between levels.
+  // Inspect the resulting layout before deciding which ranges need a rewrite.
+  auto s = db.CompactRange(options, cf, nullptr, nullptr);
+  if (!s.ok()) {
+    return s;
+  }
+
+  options.bottommost_level_compaction =
+      rocksdb::BottommostLevelCompaction::kForceOptimized;
+  std::vector<CompactionRange> ranges;
+  s = collect_compaction_ranges(db, cf, for_seal, &ranges);
+  if (s.IsTryAgain()) {
+    ranges.clear();
+    s = collect_compaction_ranges(db, cf, for_seal, &ranges);
+    if (s.IsTryAgain()) {
+      // Background compaction changed the live file set during both reads.
+      // Let RocksDB pick the inputs from its current version for this family.
+      return db.CompactRange(options, cf, nullptr, nullptr);
+    }
+  }
+  if (!s.ok() || ranges.empty()) {
+    return s;
+  }
+
+  const auto *comparator = cf->GetComparator();
+  std::sort(ranges.begin(), ranges.end(), [&](const auto &a, const auto &b) {
+    return comparator->Compare(a.begin, b.begin) < 0;
+  });
+  for (size_t i = 0; i < ranges.size();) {
+    auto &range = ranges[i++];
+    while (i < ranges.size() &&
+           comparator->Compare(ranges[i].begin, range.end) <= 0) {
+      if (comparator->Compare(range.end, ranges[i].end) < 0) {
+        range.end = ranges[i].end;
+      }
+      ++i;
+    }
+    rocksdb::Slice begin(range.begin), end(range.end);
+    s = db.CompactRange(options, cf, &begin, &end);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  return rocksdb::Status::OK();
+}
+
+}  // namespace
+
+Status RocksdbContext::compact(bool for_seal,
+                               const std::vector<std::string> &column_names) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!db_) {
+    return Status::FailedPrecondition("RocksDB is not open");
+  }
+  if (read_only_) {
+    return Status::PermissionDenied("Cannot compact read-only RocksDB");
+  }
+  std::unordered_set<std::string> remaining(column_names.begin(),
+                                            column_names.end());
+  std::vector<rocksdb::ColumnFamilyHandle *> selected;
+  for (auto *cf : cf_handles_) {
+    if (column_names.empty() || remaining.erase(cf->GetName())) {
+      selected.push_back(cf);
+    }
+  }
+  if (!remaining.empty()) {
+    return Status::InvalidArgument("Unknown RocksDB column family: ",
+                                   *remaining.begin());
+  }
+
+  for (auto *cf : selected) {
+    auto s = compact_column_family(*db_, cf, compact_range_opts_, for_seal);
+    if (!s.ok()) {
+      return Status::InternalError("Failed to compact RocksDB ", db_path_,
+                                   " column family ", cf->GetName(), ": ",
+                                   s.ToString());
+    }
+  }
+  return Status::OK();
 }
 
 

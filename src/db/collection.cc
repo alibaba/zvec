@@ -980,6 +980,11 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
         get_all_persist_segments();  // will not return writing segment
   }
 
+  // The ID map spans segments. Compact it outside the write lock, before
+  // building temporary segments so an error requires no cleanup.
+  auto s = id_map_->compact();
+  CHECK_RETURN_STATUS(s);
+
   if (persist_segments.size() == 0) {
     return Status::OK();
   }
@@ -989,7 +994,7 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
   auto tasks =
       build_compact_task(schema_, persist_segments, options.concurrency_,
                          delete_store_clone->make_filter());
-  auto s = execute_compact_task(tasks);
+  s = execute_compact_task(tasks);
   CHECK_RETURN_STATUS(s);
 
   // End of phase 2 (still lock-free): move built tmp segments to their

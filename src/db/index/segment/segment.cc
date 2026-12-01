@@ -2077,7 +2077,7 @@ Status SegmentImpl::create_scalar_index(const std::vector<std::string> &columns,
     accu_doc_count += batch_value->num_rows();
   }
 
-  s = new_scalar_indexer->seal();
+  s = new_scalar_indexer->seal(field_names);
   CHECK_RETURN_STATUS(s);
 
   BlockMeta block;
@@ -2137,7 +2137,7 @@ Status SegmentImpl::drop_scalar_index(const std::vector<std::string> &columns,
   auto s = invert_indexers_->create_snapshot(new_invert_index_path);
   CHECK_RETURN_STATUS(s);
 
-  // The snapshot copy is mutated below to remove dropped columns and seal.
+  // Mutate the snapshot copy to remove the dropped columns.
   auto new_scalar_indexer = InvertedIndexer::CreateAndOpen(
       collection_schema_->name(), new_invert_index_path, false, invert_fields,
       false);
@@ -2150,7 +2150,16 @@ Status SegmentImpl::drop_scalar_index(const std::vector<std::string> &columns,
     CHECK_RETURN_STATUS(s);
   }
 
-  s = new_scalar_indexer->seal();
+  // Retained fields usually came from a sealed segment. Persist the metadata
+  // deletes without forcing their existing postings through compaction again.
+  std::vector<std::string> unsealed;
+  for (const auto &name : field_names) {
+    if (!(*new_scalar_indexer)[name]->is_sealed()) {
+      unsealed.push_back(name);
+    }
+  }
+  s = unsealed.empty() ? new_scalar_indexer->flush()
+                       : new_scalar_indexer->seal(unsealed);
   CHECK_RETURN_STATUS(s);
 
   BlockMeta block;
@@ -3405,8 +3414,8 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
     auto s = insert_array_to_invert_indexer(column_schema, new_column,
                                             &column_indexer);
     CHECK_RETURN_STATUS(s);
-    column_indexer->seal();
-    invert_indexers_->flush();
+    s = invert_indexers_->seal({column_schema->name()});
+    CHECK_RETURN_STATUS(s);
   }
 
   std::unique_lock<std::shared_mutex> lock(seg_mtx_);
@@ -3562,8 +3571,8 @@ Status SegmentImpl::alter_column(const std::string &column_name,
     auto s = insert_array_to_invert_indexer(new_column_schema, new_column,
                                             &column_indexer);
     CHECK_RETURN_STATUS(s);
-    column_indexer->seal();
-    invert_indexers_->flush();
+    s = invert_indexers_->seal({new_column_schema->name()});
+    CHECK_RETURN_STATUS(s);
   } else if (old_field_schema->has_invert_index()) {
     // drop old invert indexer
     auto s = reopen_invert_indexer();

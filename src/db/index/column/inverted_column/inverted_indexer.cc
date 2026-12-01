@@ -14,11 +14,29 @@
 
 
 #include "inverted_indexer.h"
+#include <unordered_set>
 #include <zvec/ailego/encoding/json.h>
 #include "inverted_rocksdb_merger.h"
 
 
 namespace zvec {
+
+
+void InvertedIndexer::append_column_families(
+    const FieldSchema &field, std::vector<std::string> &names) const {
+  const auto params =
+      std::dynamic_pointer_cast<InvertIndexParams>(field.index_params());
+  names.emplace_back(field.name() + INVERT_SUFFIX_TERMS);
+  if (field.is_array_type()) {
+    names.emplace_back(field.name() + INVERT_SUFFIX_ARRAY_LEN);
+  }
+  if (allow_range_optimization(field) && params->enable_range_optimization()) {
+    names.emplace_back(field.name() + INVERT_SUFFIX_RANGES);
+  }
+  if (allow_extended_wildcard(field) && params->enable_extended_wildcard()) {
+    names.emplace_back(field.name() + INVERT_SUFFIX_REVERSED_TERMS);
+  }
+}
 
 
 Status InvertedIndexer::open(bool create_dir_if_missing, bool read_only) {
@@ -28,19 +46,7 @@ Status InvertedIndexer::open(bool create_dir_if_missing, bool read_only) {
       LOG_ERROR("Field[%s] is not an inverted field", field.name().c_str());
       return Status::InvalidArgument();
     }
-    auto params =
-        std::dynamic_pointer_cast<InvertIndexParams>(field.index_params());
-    cf_names.emplace_back(field.name() + INVERT_SUFFIX_TERMS);
-    if (field.is_array_type()) {
-      cf_names.emplace_back(field.name() + INVERT_SUFFIX_ARRAY_LEN);
-    }
-    if (allow_range_optimization(field) &&
-        params->enable_range_optimization()) {
-      cf_names.emplace_back(field.name() + INVERT_SUFFIX_RANGES);
-    }
-    if (allow_extended_wildcard(field) && params->enable_extended_wildcard()) {
-      cf_names.emplace_back(field.name() + INVERT_SUFFIX_REVERSED_TERMS);
-    }
+    append_column_families(field, cf_names);
   }
   cf_names.emplace_back(INVERT_CDF);
 
@@ -124,23 +130,42 @@ Status InvertedIndexer::create_snapshot(const std::string &snapshot_dir) {
 }
 
 
-Status InvertedIndexer::seal() {
-  Status s;
-  for (const auto &[_, indexer] : indexers_) {
-    if (indexer->is_sealed()) {
-      continue;
-    }
-    if (s = indexer->seal(); !s.ok()) {
-      LOG_ERROR("Failed to seal %s", indexer->id().c_str());
+Status InvertedIndexer::seal(const std::vector<std::string> &field_names) {
+  const std::unordered_set<std::string> selected(field_names.begin(),
+                                                 field_names.end());
+  for (const auto &name : selected) {
+    if (indexers_.find(name) == indexers_.end()) {
+      return Status::InvalidArgument("Unknown inverted field: ", name);
     }
   }
 
-  if (s = flush(); !s.ok()) {
+  std::vector<std::string> column_families;
+  for (const auto &field : fields_) {
+    if (!selected.empty() && !selected.count(field.name())) {
+      continue;
+    }
+    if (!selected.empty()) {
+      append_column_families(field, column_families);
+    }
+    const auto &indexer = indexers_.at(field.name());
+    if (!indexer->is_sealed()) {
+      if (auto s = indexer->seal(); !s.ok()) {
+        LOG_ERROR("Failed to seal %s: %s", indexer->id().c_str(),
+                  s.message().c_str());
+        return s;
+      }
+    }
+  }
+
+  auto s = flush();
+  if (!s.ok()) {
     LOG_ERROR("Failed to flush %s during sealing", id().c_str());
     return s;
   }
 
-  if (s = rocksdb_context_.compact(); s.ok()) {
+  // A retry can see the seal marker from an earlier failed compaction.
+  s = rocksdb_context_.compact(/*for_seal=*/true, column_families);
+  if (s.ok()) {
     LOG_INFO("Sealed %s", id().c_str());
   } else {
     LOG_ERROR("Failed to compact %s during sealing", id().c_str());

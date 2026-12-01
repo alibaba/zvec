@@ -49,6 +49,7 @@
 #include "db/collection_query_internal.h"
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/common/rocksdb_context.h"
 #include "db/index/common/type_helper.h"
 #include "db/index/common/version_manager.h"
 #include "index/utils/utils.h"
@@ -3113,6 +3114,47 @@ TEST_F(CollectionTest, Feature_DropIndex_AfterCreate) {
 
   func("int32", true);
   func("int32", false);
+}
+
+TEST_F(CollectionTest, Feature_Optimize_ConsolidatesIdMapFiles) {
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  for (int batch = 0; batch < 20; ++batch) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 32; ++i) {
+      const int id = 1000 + batch * 32 + i;
+      docs.push_back(make_doc(std::to_string(id), id));
+    }
+    ASSERT_NO_FATAL_FAILURE(
+        expect_write(collection_->insert(docs), docs.size()));
+    ASSERT_TRUE(collection_->flush().ok());
+  }
+
+  const auto id_map_path =
+      FileHelper::MakeFilePath(col_path, FileID::ID_FILE, 0);
+  auto count_live_files = [&](size_t &count) {
+    RocksdbContext reader;
+    ASSERT_TRUE(reader.open(id_map_path, /*read_only=*/true).ok());
+    rocksdb::ColumnFamilyMetaData metadata;
+    reader.db_->GetColumnFamilyMetaData(&metadata);
+    count = metadata.file_count;
+    ASSERT_TRUE(reader.close().ok());
+  };
+
+  ASSERT_TRUE(collection_->close().ok());
+  size_t before = 0;
+  ASSERT_NO_FATAL_FAILURE(count_live_files(before));
+  ASSERT_GT(before, 1u);
+
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_TRUE(collection_->optimize().ok());
+  ASSERT_TRUE(collection_->close().ok());
+  size_t after = 0;
+  ASSERT_NO_FATAL_FAILURE(count_live_files(after));
+  EXPECT_LT(after, before);
+
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  expect_value("1000", 1000);
+  expect_value("1639", 1639);
 }
 
 TEST_F(CollectionTest, Feature_Optimize_General) {

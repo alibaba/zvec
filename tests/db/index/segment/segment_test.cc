@@ -755,6 +755,50 @@ TEST_P(SegmentTest, Dump) {
   EXPECT_EQ(status.code(), StatusCode::NOT_SUPPORTED);
 }
 
+TEST_P(SegmentTest, DropScalarIndexPreservesRetainedLegacySst) {
+  auto segment = test::TestHelper::CreateSegmentWithDoc(
+      col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
+      options_, 0, 1);
+  ASSERT_NE(segment, nullptr);
+  ASSERT_TRUE(segment->dump().ok());
+  segment->remove_writing_forward_block();
+  auto retained = segment->get_scalar_indexer("string");
+  ASSERT_NE(retained, nullptr);
+  ASSERT_TRUE(retained->is_sealed());
+
+  // Legacy sealed fields can contain merge operands. Merging the same posting
+  // again preserves its document IDs while recreating that on-disk state.
+  auto &db = *retained->ctx_.db_;
+  {
+    std::unique_ptr<rocksdb::Iterator> posting(
+        db.NewIterator({}, retained->cf_terms_));
+    posting->SeekToFirst();
+    ASSERT_TRUE(posting->Valid());
+    ASSERT_TRUE(
+        db.Merge({}, retained->cf_terms_, posting->key(), posting->value())
+            .ok());
+  }
+  ASSERT_TRUE(db.Flush({}, retained->cf_terms_).ok());
+  rocksdb::ColumnFamilyMetaData before;
+  db.GetColumnFamilyMetaData(retained->cf_terms_, &before);
+  ASSERT_FALSE(before.levels.empty());
+  ASSERT_EQ(before.levels.front().files.size(), 1u);
+
+  SegmentMeta::Ptr meta;
+  InvertedIndexer::Ptr copy;
+  ASSERT_TRUE(segment->drop_scalar_index({"int32"}, &meta, &copy).ok());
+  ASSERT_NE(copy, nullptr);
+  EXPECT_EQ((*copy)["int32"], nullptr);
+  auto remaining = (*copy)["string"];
+  ASSERT_NE(remaining, nullptr);
+  rocksdb::ColumnFamilyMetaData after;
+  remaining->ctx_.db_->GetColumnFamilyMetaData(remaining->cf_terms_, &after);
+  ASSERT_FALSE(after.levels.empty());
+  ASSERT_EQ(after.levels.front().files.size(), 1u);
+  EXPECT_EQ(after.levels.front().files.front().file_number,
+            before.levels.front().files.front().file_number);
+}
+
 TEST_P(SegmentTest, DocCount) {
   auto segment = test::TestHelper::CreateSegmentWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,

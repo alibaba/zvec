@@ -108,8 +108,10 @@ struct RocksdbContext {
   Status reset_cf(const std::string &cf_name);
 
 
-  // Compact db
-  Status compact();
+  // Compact the named families, or all families if none are specified.
+  // Sealing also rewrites ranges containing pending merge operands.
+  Status compact(bool for_seal = false,
+                 const std::vector<std::string> &column_names = {});
 
 
   // Get the size of the SST files
