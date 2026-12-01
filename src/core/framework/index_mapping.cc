@@ -409,6 +409,12 @@ int IndexMapping::discard_unpublished_tail(bool *mapped_tail) {
         pending_truncate_size_ < current_header_start_offset_ ||
         committed.total_size >
             pending_truncate_size_ - current_header_start_offset_) {
+      // The tail may now be committed. Reopen must reload the directory before
+      // this mapping can safely write again.
+      LOG_ERROR(
+          "Index directory changed during tail recovery; reopen %s before "
+          "writing",
+          path_.c_str());
       return IndexError_Busy;
     }
   }
