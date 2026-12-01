@@ -20,6 +20,9 @@ namespace zvec::fts {
 
 class CodeTokenFilter : public TokenFilter {
  public:
+  // Complete identifiers always omit underscore delimiters. Primary terms
+  // have consecutive positions; auxiliary subwords use UINT32_MAX.
+  // Phrase-query support for this sentinel is deferred.
   std::vector<Token> filter(std::vector<Token> tokens) const override;
 
   const char *name() const override {

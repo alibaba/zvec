@@ -1039,8 +1039,6 @@ class ZVEC_API VamanaIndexParams : public VectorIndexParams {
  * FTS (Full-Text Search) index params
  * Supported tokenizers: "standard", "ngram", "jieba", "whitespace".
  * Supported filters: "code", "lowercase", "ascii_folding", "stemmer".
- * Place "code" first to split on dots and split ASCII identifier segments at
- * underscores and case changes. It preserves case and emits only the parts.
  *
  * extra_params must be either empty or a JSON object string. Supported keys are
  * grouped by tokenizer/filter:
@@ -1064,6 +1062,11 @@ class ZVEC_API VamanaIndexParams : public VectorIndexParams {
  *     whitespace:
  *       - no extra_params.
  *   Filters:
+ *     code:
+ *       - no extra_params. Always emits complete identifiers with underscore
+ *         delimiters removed, plus camelCase/snake_case subwords. Apply before
+ *         lowercase. Primary terms have consecutive positions; auxiliary
+ *         subwords use UINT32_MAX. Phrase support for this marker is deferred.
  *     lowercase:
  *       - no extra_params.
  *     ascii_folding:

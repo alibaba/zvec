@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 #include <gtest/gtest.h>
@@ -147,7 +148,7 @@ TEST_F(FtsQueryTest, NGramTokenizerEndToEnd) {
   ASSERT_EQ(query_result.value().size(), 1u);
 }
 
-TEST_F(FtsQueryTest, CodeFilterPhrasePositions) {
+TEST_F(FtsQueryTest, CodeFilterBoundariesMatchString) {
   auto schema = CreateFtsSchema();
   auto params = std::dynamic_pointer_cast<FtsIndexParams>(
       schema->get_field("content")->index_params());
@@ -158,8 +159,8 @@ TEST_F(FtsQueryTest, CodeFilterPhrasePositions) {
   auto opened = Collection::CreateAndOpen(kTestPath, *schema, options);
   ASSERT_TRUE(opened.has_value()) << opened.error().message();
   auto col = opened.value();
-  std::vector<Doc> docs{MakeDoc(0, "", "call getRPCRequest_time abc.xyz"),
-                        MakeDoc(1, "", "rpc other request time")};
+  std::vector<Doc> docs{MakeDoc(0, "", "fooBar:bazQux model's"),
+                        MakeDoc(1, "", "unrelated text")};
   auto inserted = col->insert(docs);
   ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
 
@@ -169,7 +170,7 @@ TEST_F(FtsQueryTest, CodeFilterPhrasePositions) {
   auto check = [&](const std::string &text, bool should_match) {
     SCOPED_TRACE(text);
     FtsClause clause;
-    clause.query_string_ = text;
+    clause.match_string_ = text;
     query.target_.clause_ = clause;
     auto hits = col->query(query);
     ASSERT_TRUE(hits.has_value()) << hits.error().message();
@@ -178,10 +179,67 @@ TEST_F(FtsQueryTest, CodeFilterPhrasePositions) {
       EXPECT_EQ(hits.value().front()->pk(), "pk_0");
     }
   };
-  check(R"("call get rpc request time abc xyz")", true);
-  check(R"("rpcRequest.time")", true);
-  check(R"("rpc time")", false);
-  check("requesttime", false);
+  check("foo", true);
+  check("baz", true);
+  check("model", true);
+  check("model's", true);
+  check("model’s", true);
+  check("s", false);
+  check("foobar", true);
+}
+
+
+TEST_F(FtsQueryTest, CodeFilterCompactedOriginalsMatchString) {
+  auto schema = CreateFtsSchema();
+  auto params = std::dynamic_pointer_cast<FtsIndexParams>(
+      schema->get_field("content")->index_params());
+  ASSERT_NE(params, nullptr);
+  params->set_filters({"code", "lowercase"});
+  CollectionOptions options;
+  options.read_only_ = false;
+  auto opened = Collection::CreateAndOpen(kTestPath, *schema, options);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  auto col = std::move(opened.value());
+  std::vector<Doc> docs{MakeDoc(0, "", "call getHTTP_response"),
+                        MakeDoc(1, "", "call getHttpResponse"),
+                        MakeDoc(2, "", "call get HTTP response"),
+                        MakeDoc(3, "", "__deepcopy__")};
+  ASSERT_TRUE(col->insert(docs).has_value());
+  auto check = [&](const std::string &text,
+                   const std::set<std::string> &expected) {
+    SCOPED_TRACE(text);
+    for (bool structured : {false, true}) {
+      SearchQuery query;
+      query.target_.field_name_ = "content";
+      query.topk_ = 10;
+      FtsClause clause;
+      if (structured) {
+        clause.query_string_ = text;
+      } else {
+        clause.match_string_ = text;
+      }
+      query.target_.clause_ = clause;
+      auto qp = std::make_shared<FtsQueryParams>();
+      qp->set_default_operator("and");
+      query.target_.query_params_ = qp;
+      auto hits = col->query(query);
+      ASSERT_TRUE(hits.has_value()) << hits.error().message();
+      std::set<std::string> actual;
+      for (const auto &doc : hits.value()) actual.insert(doc->pk());
+      EXPECT_EQ(actual, expected);
+    }
+  };
+  check("gethttpresponse", {"pk_0", "pk_1"});
+  check("getHTTP_response", {"pk_0", "pk_1"});
+  check("getHttpResponse", {"pk_0", "pk_1"});
+  check("get http response", {"pk_0", "pk_1", "pk_2"});
+  check("deepcopy", {"pk_3"});
+  ASSERT_TRUE(col->flush().ok());
+  col.reset();
+  auto reopened = Collection::Open(kTestPath, options);
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  col = std::move(reopened.value());
+  check("gethttpresponse", {"pk_0", "pk_1"});
 }
 
 TEST_F(FtsQueryTest, NGramConfigErrorIsReturnedByCreateCollection) {

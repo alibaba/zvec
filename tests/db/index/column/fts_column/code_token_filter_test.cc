@@ -12,11 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "db/index/column/fts_column/tokenizer/code_token_filter.h"
+#include <limits>
 #include <gtest/gtest.h>
 #include "db/index/column/fts_column/tokenizer/tokenizer_factory.h"
 
 namespace zvec::fts {
 namespace {
+
+constexpr uint32_t kAuxiliaryPosition = std::numeric_limits<uint32_t>::max();
 
 void check_tokens(const std::vector<Token> &actual,
                   const std::vector<Token> &expected) {
@@ -25,11 +29,11 @@ void check_tokens(const std::vector<Token> &actual,
     SCOPED_TRACE(i);
     EXPECT_EQ(actual[i].text, expected[i].text);
     EXPECT_EQ(actual[i].offset, expected[i].offset);
-    EXPECT_EQ(actual[i].position, i);
+    EXPECT_EQ(actual[i].position, expected[i].position);
   }
 }
 
-TEST(CodeTokenFilterTest, PreservesUpstreamTextAndByteOffsets) {
+TEST(CodeTokenFilterTest, SplitsUnicodeWordsAndPreservesByteOffsets) {
   FtsIndexParams params;
   params.tokenizer_name = "whitespace";
   params.filters = {"code"};
@@ -37,15 +41,21 @@ TEST(CodeTokenFilterTest, PreservesUpstreamTextAndByteOffsets) {
   ASSERT_TRUE(pipeline.has_value());
   auto tokens = pipeline.value()->process(
       "中文.caféValue..HTTPServer_2fa. .___ __getURLValue__ getValue()");
-  check_tokens(tokens, {{"中文", 0},
-                        {"caféValue", 7},
-                        {"HTTP", 19},
-                        {"Server", 23},
-                        {"2fa", 30},
-                        {"get", 42},
-                        {"URL", 45},
-                        {"Value", 48},
-                        {"getValue()", 56}});
+  check_tokens(tokens, {{"中文", 0, 0},
+                        {"caféValue", 7, 1},
+                        {"café", 7, kAuxiliaryPosition},
+                        {"Value", 12, kAuxiliaryPosition},
+                        {"HTTPServer2fa", 19, 2},
+                        {"HTTP", 19, kAuxiliaryPosition},
+                        {"Server", 23, kAuxiliaryPosition},
+                        {"2fa", 30, kAuxiliaryPosition},
+                        {"getURLValue", 40, 3},
+                        {"get", 42, kAuxiliaryPosition},
+                        {"URL", 45, kAuxiliaryPosition},
+                        {"Value", 48, kAuxiliaryPosition},
+                        {"getValue", 56, 4},
+                        {"get", 56, kAuxiliaryPosition},
+                        {"Value", 59, kAuxiliaryPosition}});
   EXPECT_TRUE(pipeline.value()->process("... __ ._.").empty());
 }
 
@@ -56,20 +66,23 @@ TEST(CodeTokenFilterTest, SplitsBeforeLowercasing) {
   ASSERT_TRUE(pipeline.has_value());
   auto tokens = pipeline.value()->process(
       "get_rpc_request_time abc.xyz.efg getGet base64Encode SHA256 3.14");
-  check_tokens(tokens, {{"get", 0},
-                        {"rpc", 4},
-                        {"request", 8},
-                        {"time", 16},
-                        {"abc", 21},
-                        {"xyz", 25},
-                        {"efg", 29},
-                        {"get", 33},
-                        {"get", 36},
-                        {"base64", 40},
-                        {"encode", 46},
-                        {"sha256", 53},
-                        {"3", 60},
-                        {"14", 62}});
+  check_tokens(tokens, {{"getrpcrequesttime", 0, 0},
+                        {"get", 0, kAuxiliaryPosition},
+                        {"rpc", 4, kAuxiliaryPosition},
+                        {"request", 8, kAuxiliaryPosition},
+                        {"time", 16, kAuxiliaryPosition},
+                        {"abc", 21, 1},
+                        {"xyz", 25, 2},
+                        {"efg", 29, 3},
+                        {"getget", 33, 4},
+                        {"get", 33, kAuxiliaryPosition},
+                        {"get", 36, kAuxiliaryPosition},
+                        {"base64encode", 40, 5},
+                        {"base64", 40, kAuxiliaryPosition},
+                        {"encode", 46, kAuxiliaryPosition},
+                        {"sha256", 53, 6},
+                        {"3", 60, 7},
+                        {"14", 62, 8}});
 }
 
 TEST(CodeTokenFilterTest, ExpandsIdentifiersFromJieba) {
@@ -79,7 +92,162 @@ TEST(CodeTokenFilterTest, ExpandsIdentifiersFromJieba) {
   auto pipeline = TokenizerFactory::create(params);
   ASSERT_TRUE(pipeline.has_value());
   check_tokens(pipeline.value()->process("获取getValue"),
-               {{"获取", 0}, {"get", 6}, {"value", 9}});
+               {{"获取", 0, 0},
+                {"getvalue", 6, 1},
+                {"get", 6, kAuxiliaryPosition},
+                {"value", 9, kAuxiliaryPosition}});
+}
+
+std::vector<std::string> terms(const std::vector<Token> &tokens) {
+  std::vector<std::string> result;
+  for (const auto &token : tokens) result.push_back(token.text);
+  return result;
+}
+
+TEST(CodeTokenFilterTest, DelimitersAndPossessives) {
+  FtsIndexParams params;
+  params.tokenizer_name = "whitespace";
+  params.filters = {"code", "lowercase"};
+  auto pipeline = TokenizerFactory::create(params);
+  ASSERT_TRUE(pipeline.has_value());
+  EXPECT_EQ(terms(pipeline.value()->process(
+                "fooBar:bazQux std::vector a/b\\c d-e f,g;h foo·bar "
+                "a：b，c；d model's Django’s User‘S model＇s")),
+            (std::vector<std::string>{
+                "foobar", "foo",   "bar",    "bazqux", "baz",  "qux", "std",
+                "vector", "a",     "b",      "c",      "d",    "e",   "f",
+                "g",      "h",     "foo",    "bar",    "a",    "b",   "c",
+                "d",      "model", "django", "user",   "model"}));
+  EXPECT_EQ(terms(pipeline.value()->process(
+                "sha256 utf8 base64 HTTP2 base64Encode 1,234 12;34 3.14")),
+            (std::vector<std::string>{"sha256", "utf8", "base64", "http2",
+                                      "base64encode", "base64", "encode", "1",
+                                      "234", "12", "34", "3", "14"}));
+}
+
+TEST(CodeTokenFilterTest, UnicodeAndInvalidInput) {
+  FtsIndexParams params;
+  params.tokenizer_name = "whitespace";
+  params.filters = {"code"};
+  auto pipeline = TokenizerFactory::create(params);
+  ASSERT_TRUE(pipeline.has_value());
+  EXPECT_EQ(terms(pipeline.value()->process(
+                "获取时间 caféValue cafe\u0301Value foo\u200Dbar foo＿bar")),
+            (std::vector<std::string>{"获取时间", "caféValue", "café", "Value",
+                                      "cafe\u0301Value", "cafe\u0301", "Value",
+                                      "foo\u200Dbar", "foobar", "foo", "bar"}));
+  EXPECT_TRUE(
+      pipeline.value()->process("___ ＿ : ; + () \u200D \u0301").empty());
+  const std::string invalid = std::string("foo") + char(0xFF) + "bar";
+  check_tokens(pipeline.value()->process(invalid),
+               {{"foo", 0, 0}, {"bar", 4, 1}});
+}
+
+TEST(CodeTokenFilterTest, PossessivesAcrossUpstreamTokens) {
+  for (const auto &tokenizer : {"standard", "jieba", "whitespace"}) {
+    SCOPED_TRACE(tokenizer);
+    FtsIndexParams params;
+    params.tokenizer_name = tokenizer;
+    params.filters = {"code", "lowercase"};
+    auto pipeline = TokenizerFactory::create(params);
+    ASSERT_TRUE(pipeline.has_value());
+    EXPECT_EQ(terms(pipeline.value()->process("model's Django’s")),
+              (std::vector<std::string>{"model", "django"}));
+    EXPECT_EQ(terms(pipeline.value()->process("model ' s")),
+              (std::vector<std::string>{"model", "s"}));
+  }
+}
+
+TEST(CodeTokenFilterTest, StandardBoundaryByteOffsets) {
+  FtsIndexParams params;
+  params.filters = {"code", "lowercase"};
+  auto pipeline = TokenizerFactory::create(params);
+  ASSERT_TRUE(pipeline.has_value());
+  check_tokens(
+      pipeline.value()->process("fooBar:bazQux model's 中文：caféValue"),
+      {{"foobar", 0, 0},
+       {"foo", 0, kAuxiliaryPosition},
+       {"bar", 3, kAuxiliaryPosition},
+       {"bazqux", 7, 1},
+       {"baz", 7, kAuxiliaryPosition},
+       {"qux", 10, kAuxiliaryPosition},
+       {"model", 14, 2},
+       {"中", 22, 3},
+       {"文", 25, 4},
+       {"cafévalue", 31, 5},
+       {"café", 31, kAuxiliaryPosition},
+       {"value", 36, kAuxiliaryPosition}});
+}
+
+TEST(CodeTokenFilterTest, CompactsOriginalIdentifiersByDefault) {
+  CodeTokenFilter direct;
+  check_tokens(direct.filter({{"getHTTP_response", 0, 0}}),
+               {{"getHTTPresponse", 0, 0},
+                {"get", 0, kAuxiliaryPosition},
+                {"HTTP", 3, kAuxiliaryPosition},
+                {"response", 8, kAuxiliaryPosition}});
+  FtsIndexParams params;
+  params.filters = {"code", "lowercase"};
+  auto pipeline = TokenizerFactory::create(params);
+  ASSERT_TRUE(pipeline.has_value());
+  check_tokens(pipeline.value()->process("getHTTP_response"),
+               {{"gethttpresponse", 0, 0},
+                {"get", 0, kAuxiliaryPosition},
+                {"http", 3, kAuxiliaryPosition},
+                {"response", 8, kAuxiliaryPosition}});
+  EXPECT_EQ(terms(pipeline.value()->process("foo__bar foo＿bar")),
+            (std::vector<std::string>{"foobar", "foo", "bar", "foobar", "foo",
+                                      "bar"}));
+}
+
+TEST(CodeTokenFilterTest, AvoidsDuplicateSinglePartOriginals) {
+  FtsIndexParams params;
+  params.filters = {"code", "lowercase"};
+  auto pipeline = TokenizerFactory::create(params);
+  ASSERT_TRUE(pipeline.has_value());
+  check_tokens(pipeline.value()->process("__deepcopy__"), {{"deepcopy", 2}});
+  EXPECT_EQ(
+      terms(pipeline.value()->process("_plain_ ___ SHA256 __foo_bar__")),
+      (std::vector<std::string>{"plain", "sha256", "foobar", "foo", "bar"}));
+}
+
+TEST(CodeTokenFilterTest, AuxiliarySubwordsDoNotAdvancePrimaryPositions) {
+  for (const auto &tokenizer : {"standard", "jieba", "whitespace"}) {
+    SCOPED_TRACE(tokenizer);
+    FtsIndexParams params;
+    params.tokenizer_name = tokenizer;
+    params.filters = {"code", "lowercase"};
+    auto pipeline = TokenizerFactory::create(params);
+    ASSERT_TRUE(pipeline.has_value());
+    const auto tokens =
+        pipeline.value()->process("call getRPCRequest_time abc");
+    if (std::string(tokenizer) == "jieba") {
+      // Jieba already splits at this underscore; the filter preserves upstream
+      // boundaries instead of rejoining separate input tokens.
+      check_tokens(tokens, {{"call", 0, 0},
+                            {"getrpcrequest", 5, 1},
+                            {"get", 5, kAuxiliaryPosition},
+                            {"rpc", 8, kAuxiliaryPosition},
+                            {"request", 11, kAuxiliaryPosition},
+                            {"time", 19, 2},
+                            {"abc", 24, 3}});
+    } else {
+      check_tokens(tokens, {{"call", 0, 0},
+                            {"getrpcrequesttime", 5, 1},
+                            {"get", 5, kAuxiliaryPosition},
+                            {"rpc", 8, kAuxiliaryPosition},
+                            {"request", 11, kAuxiliaryPosition},
+                            {"time", 19, kAuxiliaryPosition},
+                            {"abc", 24, 2}});
+    }
+    // A later standalone occurrence remains a primary term; repeated auxiliary
+    // occurrences are retained so term-frequency accounting is unchanged.
+    check_tokens(pipeline.value()->process("getGet get"),
+                 {{"getget", 0, 0},
+                  {"get", 0, kAuxiliaryPosition},
+                  {"get", 3, kAuxiliaryPosition},
+                  {"get", 7, 1}});
+  }
 }
 
 }  // namespace
