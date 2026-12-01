@@ -1069,13 +1069,25 @@ Status SegmentImpl::update(Doc &doc) {
 Status SegmentImpl::upsert(Doc &doc) {
   std::lock_guard lock(seg_mtx_);
 
-  doc.set_operator(Operator::UPSERT);
+  uint64_t old_id;
+  auto found = id_map_->lookup(doc.pk_ref(), &old_id);
+  if (!found.has_value()) {
+    return found.error();
+  }
 
-  // append WAL
+  // Record the row being replaced so replay can use the original decision.
+  const auto input_id = doc.doc_id();
+  if (*found) {
+    doc.set_doc_id(old_id);
+  }
+  doc.set_operator(*found ? Operator::UPDATE : Operator::INSERT);
   auto s = append_wal(doc);
-  CHECK_RETURN_STATUS(s);
-
-  return internal_upsert(doc);
+  doc.set_operator(Operator::UPSERT);
+  if (!s.ok()) {
+    doc.set_doc_id(input_id);
+    return s;
+  }
+  return *found ? internal_update(doc) : internal_insert(doc);
 }
 
 Status SegmentImpl::Delete(const std::string &pk) {
