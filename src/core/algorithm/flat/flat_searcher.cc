@@ -49,9 +49,9 @@ IndexProvider::Pointer FlatSearcher<BATCH_SIZE>::create_provider() const {
     }
 
     mapping_.resize(mapping_count);
-    if (mapping_segment->fetch(0, mapping_.data(),
-                               mapping_segment->data_size()) !=
-        mapping_segment->data_size()) {
+    if (mapping_count && mapping_segment->fetch(0, mapping_.data(),
+                                                mapping_segment->data_size()) !=
+                             mapping_segment->data_size()) {
       LOG_ERROR("Failed to read data (%zu bytes) from mapping segment",
                 mapping_segment->data_size());
       mapping_.clear();
@@ -185,22 +185,46 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
     return IndexError_Mismatch;
   }
 
+  slot_positions_.clear();
+  if (auto slots = cntr->get(FLAT_SEGMENT_SLOTS_SEG_ID)) {
+    if (keys_count >= UINT32_MAX ||
+        slots->data_size() != (keys_count + 1) * sizeof(uint32_t))
+      return IndexError_InvalidFormat;
+    slot_positions_.resize(keys_count + 1);
+    if (slots->fetch(0, slot_positions_.data(), slots->data_size()) !=
+        slots->data_size())
+      return IndexError_ReadData;
+    if (slot_positions_.back() <= keys_count ||
+        std::adjacent_find(slot_positions_.begin(), slot_positions_.end(),
+                           std::greater_equal<uint32_t>()) !=
+            slot_positions_.end())
+      return IndexError_InvalidFormat;
+  }
+
   keys_block_.reset();
-  if (keys_segment->read(0, keys_block_, keys_segment->data_size()) !=
-      keys_segment->data_size()) {
+  if (keys_count &&
+      (keys_segment->read(0, keys_block_, keys_segment->data_size()) !=
+           keys_segment->data_size() ||
+       !keys_block_.data())) {
     LOG_ERROR("Failed to read data (%zu bytes) from keys segment",
               keys_segment->data_size());
     return IndexError_ReadData;
   }
   keys_ = static_cast<const uint64_t *>(keys_block_.data());
 
+  size_t live_count = 0;
+  key_id_mapping_.clear();
   for (size_t i = 0; i < keys_count; i++) {
+    // Older dumps stored a feature row for every empty slot.
+    if (keys_[i] == kInvalidKey) continue;
+    ++live_count;
     key_id_mapping_[keys_[i]] = i;
   }
 
   container_ = cntr;
   magic_ = IndexContext::GenerateMagic();
-  stats_.set_loaded_count(keys_count);
+  feature_count_ = keys_count;
+  stats_.set_loaded_count(live_count);
   stats_.set_loaded_costtime(stamp.milli_seconds());
   return 0;
 }

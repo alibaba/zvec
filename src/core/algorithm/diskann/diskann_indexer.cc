@@ -997,32 +997,24 @@ int DiskAnnIndexer::keys_search(const std::vector<uint64_t> &keys,
 
   size_t idx = 0;
   while (idx < keys.size()) {
-    while (frontier.size() < beam_width_) {
-      if (!ctx->filter().is_valid() || !ctx->filter()(keys[idx])) {
-        diskann_id_t id;
-        const int status = find_id(keys[idx], &id);
-        if (status != 0) return status;
-        if (id == kInvalidId) {
-          ++idx;
-          if (idx >= keys.size()) {
-            break;
-          }
-          continue;
-        }
-
-        auto iter = neighbor_cache_.find(id);
-        if (iter != neighbor_cache_.end()) {
-          cached_neighbors.push_back(
-              std::make_tuple(id, iter->second.first, iter->second.second));
-          stats.cache_hits++;
-        } else {
-          frontier.push_back(id);
-        }
+    while (idx < keys.size() && frontier.size() < beam_width_) {
+      const auto key = keys[idx++];
+      if (key == kInvalidKey) continue;
+      diskann_id_t id;
+      const int status = find_id(key, &id);
+      if (status != 0) return status;
+      if (id == kInvalidId ||
+          (ctx->filter().is_valid() && ctx->filter()(key))) {
+        continue;
       }
 
-      idx++;
-      if (idx >= keys.size()) {
-        break;
+      auto iter = neighbor_cache_.find(id);
+      if (iter != neighbor_cache_.end()) {
+        cached_neighbors.emplace_back(id, iter->second.first,
+                                      iter->second.second);
+        stats.cache_hits++;
+      } else {
+        frontier.push_back(id);
       }
     }
 
@@ -1689,7 +1681,7 @@ int DiskAnnIndexer::cached_beam_search_by_group(DiskAnnContext *ctx) try {
         const int key_status =
             entity_->read_key(std::get<0>(cached_neighbor), &key);
         if (key_status != 0) return key_status;
-        if (!ctx->filter().is_valid() || !ctx->filter()(key)) {
+        if (key != kInvalidKey && !ctx->filter()(key)) {
           std::string group_id = ctx->group_by()(key);
 
           auto &group_topk_heap = group_topk_heaps[group_id];
@@ -1745,7 +1737,7 @@ int DiskAnnIndexer::cached_beam_search_by_group(DiskAnnContext *ctx) try {
         diskann_key_t key;
         const int key_status = entity_->read_key(frontier_neighbor.first, &key);
         if (key_status != 0) return key_status;
-        if (!ctx->filter().is_valid() || !ctx->filter()(key)) {
+        if (key != kInvalidKey && !ctx->filter()(key)) {
           std::string group_id = ctx->group_by()(key);
 
           auto &group_topk_heap = group_topk_heaps[group_id];

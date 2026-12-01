@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <iostream>
+#include <ailego/pattern/defer.h>
 #include <ailego/utility/memory_helper.h>
 #include "utility/legacy_read_buffer.h"
 #include "utility/sparse_utility.h"
@@ -38,13 +39,11 @@ int HnswSparseStreamerEntity::init(uint64_t max_index_size,
   std::lock_guard<std::mutex> lock(mutex_);
   broker_ = std::make_shared<SparseChunkBroker>(stats_);
   upper_neighbor_index_ = std::make_shared<NIHashMap>();
-  keys_map_lock_ = std::make_shared<ailego::SharedMutex>();
-  keys_map_ = std::make_shared<HashMap<key_t, node_id_t>>();
-  if (!keys_map_ || !upper_neighbor_index_ || !broker_ || !keys_map_lock_) {
+  key_map_.set_enabled(key_map_.enabled());
+  if (!upper_neighbor_index_ || !broker_) {
     LOG_ERROR("HnswSparseStreamerEntity new object failed");
     return IndexError_NoMemory;
   }
-  keys_map_->set_empty_key(kInvalidKey);
 
   neighbor_size_ = neighbors_size();
   upper_neighbor_size_ = upper_neighbors_size();
@@ -70,9 +69,7 @@ int HnswSparseStreamerEntity::cleanup() {
   if (upper_neighbor_index_) {
     upper_neighbor_index_->cleanup();
   }
-  if (keys_map_) {
-    keys_map_->clear();
-  }
+  key_map_.clear();
   node_chunks_.clear();
   upper_neighbor_chunks_.clear();
   filter_same_key_ = false;
@@ -245,7 +242,8 @@ const void *HnswSparseStreamerEntity::get_sparse_data(node_id_t id) const {
 int HnswSparseStreamerEntity::get_sparse_data(
     node_id_t id, IndexStorage::MemoryBlock &block) const {
   IndexStorage::MemoryBlock meta_block;
-  get_vector_meta(id, meta_block);
+  const int ret = get_vector_meta(id, meta_block);
+  if (ret != 0) return ret;
   int sparse_length = 0;
   return get_sparse_data_from_vector(meta_block.data(), block, sparse_length);
 }
@@ -253,6 +251,7 @@ int HnswSparseStreamerEntity::get_sparse_data(
 //! Get sparse data from vector
 std::pair<const void *, uint32_t>
 HnswSparseStreamerEntity::get_sparse_data_from_vector(const void *vec) const {
+  if (!vec) return {nullptr, 0};
   const char *vec_ptr = reinterpret_cast<const char *>(vec);
 
   uint64_t offset = *((uint64_t *)(vec_ptr));
@@ -276,6 +275,7 @@ HnswSparseStreamerEntity::get_sparse_data_from_vector(const void *vec) const {
 int HnswSparseStreamerEntity::get_sparse_data_from_vector(
     const void *vec, IndexStorage::MemoryBlock &block,
     int &sparse_length) const {
+  if (!vec) return IndexError_ReadData;
   const char *vec_ptr = reinterpret_cast<const char *>(vec);
 
   uint64_t offset = *((uint64_t *)(vec_ptr));
@@ -294,19 +294,35 @@ int HnswSparseStreamerEntity::get_sparse_data_from_vector(
 }
 
 key_t HnswSparseStreamerEntity::get_key(node_id_t id) const {
-  auto loc = get_key_chunk_loc(id);
-  IndexStorage::MemoryBlock key_block;
-  ailego_assert_with(loc.first < node_chunks_.size(), "invalid chunk idx");
-  ailego_assert_with(loc.second < node_chunks_[loc.first]->data_size(),
-                     "invalid chunk offset");
-  size_t ret =
-      node_chunks_[loc.first]->read(loc.second, key_block, sizeof(key_t));
-  if (ailego_unlikely(ret != sizeof(key_t))) {
-    LOG_ERROR("Read vector failed, ret=%zu", ret);
-    return kInvalidKey;
+  if (id >= doc_cnt()) return kInvalidKey;
+  return read_node_key(id);
+}
+
+key_t HnswSparseStreamerEntity::read_node_key(node_id_t id) const {
+  key_t key = kInvalidKey;
+  read_key(id, &key);
+  return key;
+}
+
+int HnswSparseStreamerEntity::read_key(node_id_t id, key_t *key) const {
+  // Search contexts may retain an older doc count while their chunks grow.
+  *key = kInvalidKey;
+  const auto loc = get_key_chunk_loc(id);
+  if (loc.first >= node_chunks_.size() || !node_chunks_[loc.first] ||
+      loc.second > node_chunks_[loc.first]->data_size() ||
+      sizeof(key_t) > node_chunks_[loc.first]->data_size() - loc.second) {
+    return IndexError_ReadData;
   }
 
-  return *reinterpret_cast<const key_t *>(key_block.data());
+  IndexStorage::MemoryBlock block;
+  if (node_chunks_[loc.first]->read(loc.second, block, sizeof(key_t)) !=
+          sizeof(key_t) ||
+      !block.data()) {
+    LOG_ERROR("Read key failed, node_id=%u", id);
+    return IndexError_ReadData;
+  }
+  *key = key_map_.key_for_slot(id, *static_cast<const key_t *>(block.data()));
+  return 0;
 }
 
 void HnswSparseStreamerEntity::add_neighbor(level_t level, node_id_t id,
@@ -389,11 +405,26 @@ int HnswSparseStreamerEntity::init_chunks(
     }
   }
 
+  if (entry_point() == kInvalidNodeId) {
+    const size_t slots_per_chunk = size_t{1} << node_index_mask_bits_;
+    if (doc_cnt() > node_chunks_.size() * slots_per_chunk)
+      return IndexError_InvalidFormat;
+    for (size_t i = 0; i < node_chunks_.size(); ++i) {
+      const size_t first = i * slots_per_chunk;
+      const size_t used =
+          first < doc_cnt()
+              ? std::min<size_t>(slots_per_chunk, doc_cnt() - first)
+              : 0;
+      if (node_chunks_[i]->data_size() < used * node_size())
+        return IndexError_InvalidFormat;
+    }
+  }
   return 0;
 }
 
 int HnswSparseStreamerEntity::open(IndexStorage::Pointer stg, bool check_crc) {
   std::lock_guard<std::mutex> lock(mutex_);
+  vector_count_.reset();
   int ret =
       broker_->open(std::move(stg), max_index_size_, chunk_size_, check_crc);
   if (ailego_unlikely(ret != 0)) {
@@ -456,11 +487,8 @@ int HnswSparseStreamerEntity::open(IndexStorage::Pointer stg, bool check_crc) {
     LOG_WARN("Index closed abnormally, using totalVecs as curDocCnt");
     *mutable_doc_cnt() = total_vecs;
   }
-  if (filter_same_key_ || get_vector_enabled_) {
-    for (node_id_t id = 0U; id < doc_cnt(); ++id) {
-      (*keys_map_)[get_key(id)] = id;
-    }
-  }
+  ret = key_map_.restore(*this, entry_point() == kInvalidNodeId);
+  if (ret != 0) return ret;
 
   stats_.set_loaded_count(doc_cnt());
 
@@ -474,7 +502,7 @@ int HnswSparseStreamerEntity::close() {
   flush_header();
   mutable_header()->reset();
   upper_neighbor_index_->cleanup();
-  keys_map_->clear();
+  key_map_.clear();
   header_.clear();
   node_chunks_.clear();
   upper_neighbor_chunks_.clear();
@@ -503,7 +531,8 @@ int HnswSparseStreamerEntity::dump(const IndexDumper::Pointer &dumper) {
   //! sort by keys, to support get_vector by key in searcher
   std::vector<key_t> keys(doc_cnt());
   for (node_id_t i = 0; i < doc_cnt(); ++i) {
-    keys[i] = get_key(i);
+    int ret = read_key(i, &keys[i]);
+    if (ret != 0) return ret;
   }
 
   //! dump neighbors
@@ -547,14 +576,13 @@ int HnswSparseStreamerEntity::check_hnsw_index(
              hd->neighbor_prune_cnt());
     return IndexError_Mismatch;
   }
-  if ((hd->entry_point() != kInvalidNodeId &&
-       hd->entry_point() >= hd->doc_cnt()) ||
-      (hd->entry_point() == kInvalidNodeId && hd->doc_cnt() > 0U)) {
+  if (hd->entry_point() != kInvalidNodeId &&
+      hd->entry_point() >= hd->doc_cnt()) {
     LOG_WARN("Invalid entryPoint %u, docCnt %u", hd->entry_point(),
              hd->doc_cnt());
     return IndexError_InvalidFormat;
   }
-  if (hd->entry_point() == kInvalidNodeId &&
+  if (hd->entry_point() == kInvalidNodeId && hd->doc_cnt() == 0 &&
       broker_->get_chunk_cnt(SparseChunkBroker::CHUNK_TYPE_NODE) > 0) {
     LOG_WARN("The index is broken, maybe it haven't flush");
     return IndexError_InvalidFormat;
@@ -586,10 +614,15 @@ int HnswSparseStreamerEntity::add_vector(level_t level, key_t key,
   size_t sparse_chunk_offset = static_cast<size_t>(-1);
 
   std::lock_guard<std::mutex> lock(mutex_);
+  if (doc_cnt() >= docs_hard_limit_) return IndexError_IndexFull;
+  AILEGO_DEFER(
+      [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
   // duplicate check
-  if (ailego_unlikely(filter_same_key_ && get_id(key) != kInvalidNodeId)) {
-    LOG_WARN("Try to add duplicate key, ignore it");
-    return IndexError_Duplicate;
+  if (filter_same_key_) {
+    node_id_t existing;
+    const int ret = key_map_.lookup(*this, key, &existing);
+    if (ret != 0) return ret;
+    if (existing != kInvalidNodeId) return IndexError_Duplicate;
   }
 
   node_id_t local_id = static_cast<node_id_t>(doc_cnt());
@@ -698,11 +731,7 @@ int HnswSparseStreamerEntity::add_vector(level_t level, key_t key,
     return IndexError_Runtime;
   }
 
-  if (filter_same_key_ || get_vector_enabled_) {
-    keys_map_lock_->lock();
-    (*keys_map_)[key] = local_id;
-    keys_map_lock_->unlock();
-  }
+  key_map_.insert(key, local_id);
 
   *mutable_doc_cnt() += 1;
   *mutable_total_sparse_count() += sparse_count;
@@ -715,7 +744,10 @@ int HnswSparseStreamerEntity::add_vector(level_t level, key_t key,
 
 int HnswSparseStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
                                                  const std::string &sparse_vec,
-                                                 uint32_t sparse_count) {
+                                                 uint32_t sparse_count,
+                                                 bool is_null,
+                                                 bool require_growth) {
+  if (id == kInvalidNodeId) return IndexError_InvalidArgument;
   key_t key = id;
   SparseChunk::Pointer node_chunk;
   SparseChunk::Pointer sparse_node_chunk;
@@ -738,10 +770,15 @@ int HnswSparseStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
 
   std::lock_guard<std::mutex> lock(mutex_);
 
-  // duplicate check
-  if (ailego_unlikely(filter_same_key_ && get_id(key) != kInvalidNodeId)) {
-    LOG_WARN("Try to add duplicate key, ignore it");
-    return IndexError_Duplicate;
+  // NULL reservations must not change slots filled by another writer.
+  if (is_null && id < doc_cnt())
+    return require_growth ? IndexError_InvalidArgument : 0;
+  if (id >= docs_hard_limit_ && id >= doc_cnt()) return IndexError_IndexFull;
+  AILEGO_DEFER(
+      [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
+  if (!is_null) {
+    int ret = key_map_.check_slot_write(*this, id, filter_same_key_);
+    if (ret != 0) return ret;
   }
 
   auto func_get_sparse_node_chunk_and_offset = [&](node_id_t node_id) -> int {
@@ -790,6 +827,18 @@ int HnswSparseStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
   if (auto ret = func_get_sparse_node_chunk_and_offset(id); ret != 0) {
     LOG_ERROR("func_get_sparse_node_chunk_and_offset failed");
     return ret;
+  }
+
+  if (is_null) {
+    if (node_chunk->write(chunk_offset + sparse_meta_size(), &kInvalidKey,
+                          sizeof(key_t)) != sizeof(key_t))
+      return IndexError_WriteData;
+    if (node_chunk->resize(chunk_offset + node_size()) !=
+        chunk_offset + node_size())
+      return IndexError_WriteData;
+    *mutable_doc_cnt() = id + 1;
+    broker_->mark_dirty();
+    return 0;
   }
 
   uint32_t sparse_chunk_index = sparse_node_chunks_.size() - 1U;
@@ -877,11 +926,7 @@ int HnswSparseStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
   }
   *mutable_total_sparse_count() += sparse_count;
 
-  if (filter_same_key_ || get_vector_enabled_) {
-    keys_map_lock_->lock();
-    (*keys_map_)[key] = id;
-    keys_map_lock_->unlock();
-  }
+  key_map_.insert(key, id);
 
   broker_->mark_dirty();
 
@@ -890,6 +935,7 @@ int HnswSparseStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
 
 void HnswSparseStreamerEntity::update_ep_and_level(node_id_t ep,
                                                    level_t level) {
+  std::lock_guard<std::mutex> lock(mutex_);
   HnswSparseEntity::update_ep_and_level(ep, level);
   flush_header();
 
@@ -897,6 +943,7 @@ void HnswSparseStreamerEntity::update_ep_and_level(node_id_t ep,
 }
 
 const HnswSparseEntity::Pointer HnswSparseStreamerEntity::clone() const {
+  std::lock_guard<std::mutex> lock(mutex_);
   std::vector<SparseChunk::Pointer> node_chunks;
   node_chunks.reserve(node_chunks_.size());
   for (size_t i = 0UL; i < node_chunks_.size(); ++i) {
@@ -931,12 +978,13 @@ const HnswSparseEntity::Pointer HnswSparseStreamerEntity::clone() const {
       new (std::nothrow) HnswSparseStreamerEntity(
           stats_, header(), chunk_size_, node_index_mask_bits_,
           upper_neighbor_mask_bits_, filter_same_key_, get_vector_enabled_,
-          sparse_chunk_size_, upper_neighbor_index_, keys_map_lock_, keys_map_,
+          sparse_chunk_size_, upper_neighbor_index_, key_map_,
           std::move(node_chunks), std::move(upper_neighbor_chunks),
           std::move(sparse_node_chunks), broker_);
   if (ailego_unlikely(!entity)) {
     LOG_ERROR("HnswSparseStreamerEntity new failed");
   }
+  if (entity) entity->key_revision_ = key_revision_;
   return HnswSparseEntity::Pointer(entity);
 }
 
@@ -946,7 +994,9 @@ int HnswSparseStreamerEntity::get_sparse_vector_by_key(
     std::string *sparse_values_buffer) const {
   *sparse_count = 0;
 
-  auto id = get_id(key);
+  node_id_t id;
+  const int ret = get_id(key, &id);
+  if (ret != 0) return ret;
   if (id == kInvalidNodeId) {
     return IndexError_NoExist;
   }
@@ -958,8 +1008,14 @@ int HnswSparseStreamerEntity::get_sparse_vector_by_key(
 int HnswSparseStreamerEntity::get_sparse_vector_by_id(
     node_id_t id, uint32_t *sparse_count, std::string *sparse_indices_buffer,
     std::string *sparse_values_buffer) const {
+  if (id >= doc_cnt()) return IndexError_NoExist;
+  key_t key;
+  int ret = read_key(id, &key);
+  if (ret != 0) return ret;
+  if (key == kInvalidKey) return IndexError_NoExist;
   IndexStorage::MemoryBlock block;
-  get_sparse_data(id, block);
+  ret = get_sparse_data(id, block);
+  if (ret != 0) return ret;
   const void *sparse_data = block.data();
   if (sparse_data == nullptr) {
     return IndexError_InvalidValue;

@@ -41,12 +41,23 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_holder.h>
 #include "algorithm/cluster/cluster_params.h"
+#include "algorithm/flat/flat_utility.h"
+#if DISKANN_SUPPORTED
+#include "algorithm/diskann/diskann_params.h"
+#endif
+#if RABITQ_SUPPORTED
+#include "algorithm/hnsw_rabitq/rabitq_params.h"
+#include "algorithm/ivf_rabitq/ivf_rabitq_entity.h"
+#include "algorithm/ivf_rabitq/ivf_rabitq_params.h"
+#include "algorithm/ivf_rabitq/ivf_rabitq_reformer.h"
+#endif
 #include "algorithm/hnsw/hnsw_entity.h"
 #include "algorithm/hnsw/hnsw_params.h"
 #include "algorithm/hnsw/hnsw_streamer.h"
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/vamana/vamana_entity.h"
 #include "algorithm/vamana/vamana_streamer.h"
+#include "utility/physical_slot_mapping.h"
 #include "zvec/core/framework/index_error.h"
 #include "zvec/core/interface/index.h"
 #include "zvec/core/interface/index_factory.h"
@@ -59,6 +70,159 @@
 #endif
 
 using namespace zvec::core_interface;
+
+namespace zvec::core {
+
+TEST(NativeBuilderPhysicalSlots, ExternalKeysSurvivePostingReordering) {
+  constexpr uint32_t dim = 64, count = 16;
+  IndexMeta meta(IndexMeta::DT_FP32, dim);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params{});
+  IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+  std::vector<std::string> families{"IVF"};
+#if RABITQ_SUPPORTED
+  families.emplace_back("IvfRabitq");
+#endif
+#if DISKANN_SUPPORTED
+  families.emplace_back("DiskAnn");
+#endif
+  for (const auto &[source_name, gaps] :
+       std::vector<std::pair<std::string, bool>>{
+           {"Flat", false}, {"Flat", true}, {"Hnsw", true}}) {
+    SCOPED_TRACE(source_name);
+    SCOPED_TRACE(gaps);
+    const std::string source_path =
+        "native_builder_physical_slots.source." + source_name;
+    test_util::RemoveTestFiles(source_path);
+    auto cleanup = ailego::ScopeGuard::Make(
+        [&] { test_util::RemoveTestFiles(source_path); });
+    auto store = IndexFactory::CreateStorage("MMapFileStorage");
+    ASSERT_EQ(0, store->init({}));
+    ASSERT_EQ(0, store->open(source_path, true));
+    auto writer = IndexFactory::CreateStreamer(source_name + "Streamer");
+    ailego::Params params;
+    if (source_name == "Flat") {
+      params.set(PARAM_FLAT_USE_ID_MAP, true);
+    } else {
+      params.set(PARAM_HNSW_STREAMER_USE_ID_MAP, true);
+      params.set(PARAM_HNSW_STREAMER_FILTER_SAME_KEY, false);
+    }
+    ASSERT_EQ(0, writer->init(meta, params));
+    ASSERT_EQ(0, writer->open(store));
+    auto ctx = writer->create_context();
+    std::array<float, dim> data{};
+    std::vector<uint64_t> expected;
+    for (uint32_t i = 0; i < count; ++i) {
+      uint64_t key = gaps ? count - i : i + 1;
+      if (gaps && i == 9) key = UINT64_C(1) << 48;
+      if (source_name == "Hnsw" && (i == 3 || i == 12)) key = 700;
+      data[i] = 1;
+      ASSERT_EQ(0, writer->add_impl(key, data.data(), qmeta, ctx));
+      expected.push_back(key);
+      if (gaps && (i == 2 || i + 1 == count)) {
+        expected.push_back(UINT64_MAX);
+        ASSERT_EQ(0, writer->reserve_slots(expected.size()));
+      }
+    }
+    auto source = writer->create_provider();
+    for (const auto &family : families) {
+      SCOPED_TRACE(family);
+      const std::string path = "native_builder_physical_slots." + family;
+      test_util::RemoveTestFiles(path);
+      auto remove =
+          ailego::ScopeGuard::Make([&] { test_util::RemoveTestFiles(path); });
+      auto builder = IndexFactory::CreateBuilder(family + "Builder");
+      ASSERT_NE(nullptr, builder);
+      ailego::Params options;
+      options.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "2");
+      options.set(PARAM_IVF_SEARCHER_DOCUMENT_IDS, true);
+#if RABITQ_SUPPORTED
+      options.set(PARAM_IVF_RABITQ_NLIST, 2U);
+      options.set(PARAM_RABITQ_TOTAL_BITS, 4U);
+#endif
+#if DISKANN_SUPPORTED
+      options.set(PARAM_DISKANN_BUILDER_MAX_DEGREE, 8);
+      options.set(PARAM_DISKANN_BUILDER_LIST_SIZE, 16);
+      options.set(PARAM_DISKANN_BUILDER_MAX_PQ_CHUNK_NUM, 4);
+      options.set(PARAM_DISKANN_SEARCHER_DOCUMENT_IDS, true);
+#endif
+      ASSERT_EQ(0, builder->init(meta, options));
+      auto dump = IndexFactory::CreateDumper("FileDumper");
+      ASSERT_EQ(0, dump->create(path));
+      ASSERT_EQ(0, IndexBuilder::TrainBuildAndDump(builder, source, dump));
+      ASSERT_EQ(0, dump->close());
+      auto storage = IndexFactory::CreateStorage(
+          family == "DiskAnn" ? "FileReadStorage" : "MMapFileReadStorage");
+      ASSERT_EQ(0, storage->init({}));
+      ASSERT_EQ(0, storage->open(path, false));
+      auto layout = storage->get(kPhysicalVectorSlots);
+      ASSERT_NE(nullptr, layout);
+      EXPECT_EQ(gaps ? expected.size() * sizeof(uint32_t) : 1,
+                layout->data_size());
+#if RABITQ_SUPPORTED
+      if (family == "IvfRabitq" && source_name == "Hnsw") {
+        // RaBitQ persists compressed postings. Each slot must still point to
+        // the cluster selected from its own input vector, even for equal keys.
+        IvfRabitqEntity entity;
+        IvfRabitqReformer reformer;
+        ASSERT_EQ(0, entity.load(storage));
+        ASSERT_EQ(0, reformer.init(meta.metric_name()));
+        ASSERT_EQ(0, reformer.load(storage));
+        std::array<float, dim> value{};
+        uint32_t ordinal = 0;
+        std::vector<uint32_t> duplicate_clusters;
+        for (size_t slot = 0; slot < expected.size(); ++slot) {
+          if (expected[slot] == UINT64_MAX) continue;
+          value[ordinal++] = 1;
+          uint32_t id;
+          ASSERT_EQ(0, ReadPhysicalVectorSlot(*layout, slot, &id));
+          const auto cluster = entity.get_cluster_id(id);
+          EXPECT_EQ(reformer.find_nearest_centroid(value.data()), cluster);
+          if (expected[slot] == 700) duplicate_clusters.push_back(cluster);
+        }
+        ASSERT_EQ(2U, duplicate_clusters.size());
+        EXPECT_NE(duplicate_clusters[0], duplicate_clusters[1]);
+      }
+#endif
+      layout.reset();
+      auto streamer = IndexFactory::CreateStreamer(family + "Streamer");
+      ASSERT_EQ(0, streamer->init(meta, options));
+      ASSERT_EQ(0, streamer->open(storage));
+      auto provider = streamer->create_provider();
+      ASSERT_NE(nullptr, provider);
+      EXPECT_EQ(expected.size(), provider->slot_count());
+      EXPECT_EQ(count, provider->count());
+      auto iter = provider->create_slot_iterator();
+      uint32_t ordinal = 0;
+      for (auto key : expected) {
+        ASSERT_TRUE(iter->is_valid());
+        EXPECT_EQ(key, iter->key());
+        if (key != UINT64_MAX) {
+          if (family != "IvfRabitq") {
+            // In particular, the two postings with key 700 have different
+            // vectors.
+            const auto *vec = static_cast<const float *>(iter->data());
+            ASSERT_NE(nullptr, vec);
+            for (uint32_t i = 0; i < dim; ++i)
+              EXPECT_EQ(i <= ordinal ? 1.f : 0.f, vec[i]);
+          }
+          ++ordinal;
+        }
+        iter->next();
+      }
+      EXPECT_FALSE(iter->is_valid());
+      EXPECT_EQ(0, iter->status());
+      auto query = streamer->create_context();
+      query->set_topk(2);
+      const uint64_t key = expected.front();
+      ASSERT_EQ(0, streamer->search_bf_by_p_keys_impl(data.data(), {{key}},
+                                                      qmeta, 1, query));
+      ASSERT_EQ(1U, query->result().size());
+      EXPECT_EQ(key, query->result()[0].key());
+    }
+  }
+}
+
+}  // namespace zvec::core
 
 namespace {
 
@@ -467,6 +631,165 @@ TEST(IndexInterface, General) {
            .with_fetch_vector(true)
            .with_ef_search(10)
            .build());
+}
+
+TEST(IndexInterface, UniformHnswAllNullMergeBeforeTraining) {
+  constexpr size_t dim = 16;
+  const auto mode = StorageOptions::StorageType::kMMAP;
+  const std::string raw_path = "uniform_null_raw.index";
+  const std::string target_path = "uniform_null_target.index";
+  const std::string copy_path = "uniform_null_copy.index";
+  const auto raw_param = FlatIndexParamBuilder()
+                             .with_data_type(DataType::DT_FP32)
+                             .with_dimension(dim)
+                             .build();
+  const auto param =
+      HNSWIndexParamBuilder()
+          .with_data_type(DataType::DT_FP32)
+          .with_dimension(dim)
+          .with_metric_type(MetricType::kL2sq)
+          .with_quantizer_param(QuantizerParam(QuantizerType::kUniformUint8))
+          .build();
+  const auto query = HNSWQueryParamBuilder().with_topk(1).build();
+  std::array<float, dim> row{};
+  std::iota(row.begin(), row.end(), 0.0f);
+  const VectorData value{DenseVector{row.data()}};
+  for (const auto &path : {raw_path, target_path, copy_path})
+    zvec::test_util::RemoveTestFiles(path);
+  auto raw = IndexFactory::CreateAndInitIndex(*raw_param);
+  ASSERT_EQ(0, raw->open(raw_path, {mode, true}));
+  ASSERT_EQ(0, raw->add({NullVector{}}, 2));
+  auto target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, target->open(target_path, {mode, true}));
+  ASSERT_EQ(0, target->merge({raw}, {}));
+  ASSERT_EQ(0, target->close());
+  target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, target->open(target_path, {mode, false, true}));
+  EXPECT_EQ(3U, target->get_slot_count());
+  EXPECT_EQ(0U, target->get_vector_count());
+  EXPECT_TRUE(target->is_trained());
+  SearchResult result;
+  ASSERT_EQ(0, target->search(value, query, &result));
+  EXPECT_TRUE(result.doc_list_.empty());
+  int64_t id = 0;
+  float score = 0;
+  ASSERT_EQ(0, target->search_internal_ids(value, query, &id, &score));
+  EXPECT_EQ(-1, id);
+  EXPECT_TRUE(std::isnan(score));
+
+  auto copy = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, copy->open(copy_path, {mode, true}));
+  ASSERT_EQ(0, copy->merge({target}, {}));
+  EXPECT_EQ(3U, copy->get_slot_count());
+  EXPECT_EQ(zvec::core::IndexError_NoReady, copy->add(value, 1));
+  ASSERT_EQ(0, target->close());
+  target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, target->open(target_path, {mode, false}));
+  ASSERT_EQ(0, raw->add(value, 2));
+  ASSERT_EQ(0, target->merge({copy, raw}, {}));
+  EXPECT_EQ(9U, target->get_slot_count());
+  EXPECT_EQ(1U, target->get_vector_count());
+  ASSERT_EQ(0, target->close());
+  target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, target->open(target_path, {mode, false, true}));
+  ASSERT_EQ(0, target->search_internal_ids(value, query, &id, &score));
+  EXPECT_EQ(8, id);
+  ASSERT_EQ(0, target->close());
+
+  // A live encoded row cannot be reopened without the converter's model.
+  {
+    auto streamer = copy->index_searcher();
+    auto context = streamer->create_context();
+    const auto &meta = streamer->meta();
+    std::string encoded(meta.element_size(), '\0');
+    zvec::core::IndexQueryMeta encoded_meta(meta.data_type(), meta.dimension());
+    ASSERT_EQ(0, streamer->add_with_id_impl(1, encoded.data(), encoded_meta,
+                                            context));
+  }
+  ASSERT_EQ(0, copy->close());
+  copy = IndexFactory::CreateAndInitIndex(*param);
+  EXPECT_EQ(zvec::core::IndexError_Mismatch,
+            copy->open(copy_path, {mode, false, true}));
+  ASSERT_EQ(0, raw->close());
+  for (const auto &path : {raw_path, target_path, copy_path})
+    zvec::test_util::RemoveTestFiles(path);
+}
+
+TEST(IndexInterface, FilteredMergeReencodesUniformVectorsWithTheTargetModel) {
+  constexpr size_t dim = 16;
+  const auto mode = StorageOptions::StorageType::kMMAP;
+  const std::string raw_path = "uniform_filtered_raw.index";
+  const std::string src_path = "uniform_filtered_source.index";
+  const std::string dst_path = "uniform_filtered_target.index";
+  for (const auto &path : {raw_path, src_path, dst_path})
+    zvec::test_util::RemoveTestFiles(path);
+
+  const auto flat = FlatIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_dimension(dim)
+                        .build();
+  auto raw = IndexFactory::CreateAndInitIndex(*flat);
+  ASSERT_NE(nullptr, raw);
+  ASSERT_EQ(0, raw->open(raw_path, {mode, true}));
+  const std::array<float, 3> values{0, 400, 1000};
+  for (uint32_t id = 0; id < values.size(); ++id) {
+    std::array<float, dim> row;
+    row.fill(values[id]);
+    ASSERT_EQ(0, raw->add({DenseVector{row.data()}}, id));
+  }
+  ASSERT_EQ(0, raw->add({NullVector{}}, 3));
+
+  for (auto type : {QuantizerType::kUniformUint4, QuantizerType::kUniformUint7,
+                    QuantizerType::kUniformUint8}) {
+    SCOPED_TRACE(static_cast<int>(type));
+    auto param = HNSWIndexParamBuilder()
+                     .with_data_type(DataType::DT_FP32)
+                     .with_dimension(dim)
+                     .with_metric_type(MetricType::kL2sq)
+                     .with_quantizer_param(QuantizerParam(type))
+                     .build();
+    auto source = IndexFactory::CreateAndInitIndex(*param);
+    auto target = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, source);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, source->open(src_path, {mode, true}));
+    ASSERT_EQ(0, source->merge({raw}, {}));
+    ASSERT_EQ(0, target->open(dst_path, {mode, true}));
+    IndexFilter filter;
+    filter.set([](uint64_t id) { return id == 2; });
+    ASSERT_EQ(0, target->merge({source}, filter));
+
+    VectorDataBuffer expected_row;
+    ASSERT_EQ(0, source->fetch(1, &expected_row));
+    const auto &expected =
+        std::get<DenseVectorBuffer>(expected_row.vector_buffer).data;
+    ASSERT_EQ(dim * sizeof(float), expected.size());
+    for (bool reopen : {false, true}) {
+      if (reopen) {
+        ASSERT_EQ(0, target->close());
+        ASSERT_EQ(0, target->open(dst_path, {mode, false, true}));
+      }
+      EXPECT_EQ(3U, target->get_slot_count());
+      EXPECT_EQ(2U, target->get_vector_count());
+      VectorDataBuffer actual_row;
+      ASSERT_EQ(0, target->fetch(1, &actual_row));
+      const auto &actual =
+          std::get<DenseVectorBuffer>(actual_row.vector_buffer).data;
+      ASSERT_EQ(expected.size(), actual.size());
+      for (size_t offset = 0; offset < actual.size(); offset += sizeof(float)) {
+        float wanted, got;
+        std::memcpy(&wanted, expected.data() + offset, sizeof(wanted));
+        std::memcpy(&got, actual.data() + offset, sizeof(got));
+        EXPECT_NEAR(wanted, got, 0.01f);
+      }
+    }
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, source->close());
+    for (const auto &path : {src_path, dst_path})
+      zvec::test_util::RemoveTestFiles(path);
+  }
+  ASSERT_EQ(0, raw->close());
+  zvec::test_util::RemoveTestFiles(raw_path);
 }
 
 TEST(IndexInterface, ReopenRestoresUniformReformer) {

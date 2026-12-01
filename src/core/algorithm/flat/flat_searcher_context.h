@@ -235,13 +235,11 @@ class FlatSearcherContext : public IndexSearcher::Context {
   int search_row(const void *query, const IndexQueryMeta &qmeta) {
     if ((quantizer_ || row_batch_distance_) &&
         topk_ < features_segment_->data_size() / feature_size_) {
-      return this->filter().is_valid()
-                 ? this->search_row_topk<true>(query, qmeta)
-                 : this->search_row_topk<false>(query, qmeta);
+      return needs_filter() ? this->search_row_topk<true>(query, qmeta)
+                            : this->search_row_topk<false>(query, qmeta);
     }
-    return (this->filter().is_valid()
-                ? this->search_row_filter(query, qmeta)
-                : this->search_row_nofilter(query, qmeta));
+    return (needs_filter() ? this->search_row_filter(query, qmeta)
+                           : this->search_row_nofilter(query, qmeta));
   }
 
   //! Similarity search
@@ -249,26 +247,25 @@ class FlatSearcherContext : public IndexSearcher::Context {
     if ((quantizer_ || row_batch_distance_) &&
         topk_ < features_segment_->data_size() / feature_size_) {
       if (count == 1) return search_row(query, qmeta);
-      return this->filter().is_valid()
+      return needs_filter()
                  ? this->batch_search_row_topk<true>(query, qmeta, count)
                  : this->batch_search_row_topk<false>(query, qmeta, count);
     }
-    return (this->filter().is_valid()
+    return (needs_filter()
                 ? this->batch_search_row_filter(query, qmeta, count)
                 : this->batch_search_row_nofilter(query, qmeta, count));
   }
 
   //! Similarity search
   int search_column(const void *query, const IndexQueryMeta &qmeta) {
-    return (this->filter().is_valid()
-                ? this->search_column_filter(query, qmeta)
-                : this->search_column_nofilter(query, qmeta));
+    return (needs_filter() ? this->search_column_filter(query, qmeta)
+                           : this->search_column_nofilter(query, qmeta));
   }
 
   //! Similarity search
   int search_column(const void *query, const IndexQueryMeta &qmeta,
                     size_t count) {
-    return (this->filter().is_valid()
+    return (needs_filter()
                 ? this->batch_search_column_filter(query, qmeta, count)
                 : this->batch_search_column_nofilter(query, qmeta, count));
   }
@@ -281,6 +278,14 @@ class FlatSearcherContext : public IndexSearcher::Context {
                                const IndexQueryMeta &qmeta, uint32_t count);
 
  protected:
+  bool needs_filter() const {
+    return owner_->has_empty_features() || this->filter().is_valid();
+  }
+
+  bool excluded(uint64_t key) const {
+    return key == kInvalidKey || this->filter()(key);
+  }
+
   //! Compute the distance between a stored feature and a query
   inline void feature_distance(const void *feature, const void *query,
                                size_t dim, float *out) const {
@@ -513,7 +518,7 @@ class FlatSearcherContext : public IndexSearcher::Context {
       for (size_t row_offset = 0; row_offset < size;
            row_offset += feature_size_, ++feature_index) {
         if constexpr (Filter) {
-          if (this->filter()(owner_->key(feature_index))) continue;
+          if (excluded(owner_->key(feature_index))) continue;
         }
         row_batch_pointers_[pending] = rows + row_offset;
         if (row_extra_size_) {
@@ -603,7 +608,7 @@ class FlatSearcherContext : public IndexSearcher::Context {
       for (size_t row_offset = 0; row_offset < size;
            row_offset += feature_size_, ++feature_index) {
         if constexpr (Filter) {
-          if (this->filter()(owner_->key(feature_index))) continue;
+          if (excluded(owner_->key(feature_index))) continue;
         }
         row_batch_pointers_[pending] = rows + row_offset;
         if (row_extra_size_) {
@@ -792,7 +797,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_column_filter(
       for (size_t i = 0; i != BATCH_SIZE; ++i) {
         uint64_t feature_key = owner_->key(feature_index);
 
-        if (!this->filter()(feature_key)) {
+        if (!excluded(feature_key)) {
           if (group_by_search()) {
           }
           heap->emplace(feature_key, scores_[i], feature_index);
@@ -820,7 +825,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_column_filter(
     for (size_t i = 0; i != BATCH_SIZE; ++i) {
       uint64_t feature_key = owner_->key(feature_index);
 
-      if (!this->filter()(feature_key)) {
+      if (!excluded(feature_key)) {
         heap->emplace(feature_key, scores_[i], feature_index);
       }
       feature_index += 1;
@@ -831,7 +836,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_column_filter(
   for (size_t offset = left_size_aligned; offset < left_size;
        offset += feature_size_) {
     uint64_t feature_key = owner_->key(feature_index);
-    if (!this->filter()(feature_key)) {
+    if (!excluded(feature_key)) {
       float score;
       matrix.template distance<1>((const char *)data.data() + offset, query,
                                   qmeta.dimension(), &score);
@@ -910,7 +915,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_row_filter(
     for (size_t offset = 0; offset < actual_read_size_;
          offset += feature_size_) {
       uint64_t feature_key = owner_->key(feature_index);
-      if (!this->filter()(feature_key)) {
+      if (!excluded(feature_key)) {
         float score;
         this->feature_distance((const char *)data.data() + offset, query,
                                qmeta.dimension(), &score);
@@ -931,7 +936,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_row_filter(
 
   for (size_t offset = 0; offset < left_size; offset += feature_size_) {
     uint64_t feature_key = owner_->key(feature_index);
-    if (!this->filter()(feature_key)) {
+    if (!excluded(feature_key)) {
       float score;
       this->feature_distance((const char *)data.data() + offset, query,
                              qmeta.dimension(), &score);
@@ -1051,7 +1056,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_column_filter(
     for (size_t offset = 0; offset < actual_read_size_; offset += block_size) {
       size_t block_mask = 0;
       for (size_t i = 0; i != BATCH_SIZE; ++i) {
-        if (!this->filter()(this->owner_->key(block_index + i))) {
+        if (!excluded(owner_->key(block_index + i))) {
           block_mask |= (1 << i);
         }
       }
@@ -1078,7 +1083,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_column_filter(
   for (size_t offset = 0; offset != left_size_aligned; offset += block_size) {
     size_t block_mask = 0;
     for (size_t i = 0; i != BATCH_SIZE; ++i) {
-      if (!this->filter()(this->owner_->key(block_index + i))) {
+      if (!excluded(owner_->key(block_index + i))) {
         block_mask |= (1 << i);
       }
     }
@@ -1093,7 +1098,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_column_filter(
   // Process left single features
   for (size_t offset = left_size_aligned; offset < left_size;
        offset += feature_size_) {
-    if (!this->filter()(owner_->key(block_index))) {
+    if (!excluded(owner_->key(block_index))) {
       this->single_enqueue_nofilter<BATCH_SIZE>(
           (const char *)data.data() + offset, block_index, 0, qmeta,
           query_count);
@@ -1215,7 +1220,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_row_filter(
          offset += feature_size_) {
       uint64_t feature_key = owner_->key(feature_index);
 
-      if (!this->filter()(feature_key)) {
+      if (!excluded(feature_key)) {
         size_t query_offset = 0;
         const void *feature = (const char *)data.data() + offset;
 
@@ -1244,7 +1249,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_row_filter(
   for (size_t offset = 0; offset < left_size; offset += feature_size_) {
     uint64_t feature_key = owner_->key(feature_index);
 
-    if (!this->filter()(feature_key)) {
+    if (!excluded(feature_key)) {
       size_t query_offset = 0;
       const void *feature = (const char *)data.data() + offset;
 
@@ -1284,8 +1289,8 @@ int FlatSearcherContext<BATCH_SIZE>::group_by_search_impl(
   for (size_t q = 0; q < count; ++q) {
     this->group_topk_heaps().clear();
 
-    for (node_id_t id = 0; id < provider->count(); ++id) {
-      if (!this->filter().is_valid() || !this->filter()(owner_->key(id))) {
+    for (size_t id = 0; id < owner_->feature_count(); ++id) {
+      if (!excluded(owner_->key(id))) {
         dist_t dist = 0;
         if (quantizer_) {
           dist = quantizer_->calc_distance_dp_query(
@@ -1331,6 +1336,8 @@ int FlatSearcherContext<BATCH_SIZE>::search_bf_by_p_keys_impl(
       this->group_topk_heaps().clear();
       for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
         uint64_t pk = p_keys[q][idx];
+        const node_id_t id = owner_->get_id(pk);
+        if (pk == kInvalidKey || id == kInvalidNodeId) continue;
         if (!this->filter().is_valid() || !this->filter()(pk)) {
           dist_t dist = 0;
           if (quantizer_) {
@@ -1346,7 +1353,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_bf_by_p_keys_impl(
           if (topk_heap.empty()) {
             topk_heap.limit(this->group_topk());
           }
-          topk_heap.emplace(owner_->get_id(pk), dist);
+          topk_heap.emplace(id, dist);
         }
       }
       int ret = this->topk_to_group_result(q);
@@ -1363,6 +1370,8 @@ int FlatSearcherContext<BATCH_SIZE>::search_bf_by_p_keys_impl(
     for (size_t q = 0; q < count; ++q) {
       for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
         uint64_t pk = p_keys[q][idx];
+        const node_id_t id = owner_->get_id(pk);
+        if (pk == kInvalidKey || id == kInvalidNodeId) continue;
         if (!this->filter().is_valid() || !this->filter()(pk)) {
           dist_t dist = 0;
           if (quantizer_) {
@@ -1372,7 +1381,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_bf_by_p_keys_impl(
             owner_->distance_matrix().template distance<1>(
                 query, provider->get_vector(pk), provider->dimension(), &dist);
           }
-          result_heaps_[q].emplace(pk, dist, owner_->get_id(pk));
+          result_heaps_[q].emplace(pk, dist, id);
         }
       }
       query = static_cast<const char *>(query) + qmeta.element_size();

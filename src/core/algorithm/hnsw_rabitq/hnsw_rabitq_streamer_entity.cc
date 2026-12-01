@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "hnsw_rabitq_streamer_entity.h"
+#include <ailego/pattern/defer.h>
 #include <ailego/utility/memory_helper.h>
 #include "utility/legacy_read_buffer.h"
 
@@ -36,13 +37,10 @@ int HnswRabitqStreamerEntity::init(size_t max_doc_cnt) {
   broker_ = std::make_shared<HnswRabitqChunkBroker>(stats_);
   upper_neighbor_index_ = std::make_shared<NIHashMap>();
   upper_neighbor_rw_mutex_ = std::make_shared<std::shared_mutex>();
-  keys_map_lock_ = std::make_shared<ailego::SharedMutex>();
-  keys_map_ = std::make_shared<HashMap<key_t, node_id_t>>();
-  if (!keys_map_ || !upper_neighbor_index_ || !broker_ || !keys_map_lock_) {
+  if (!upper_neighbor_index_ || !broker_) {
     LOG_ERROR("HnswRabitqStreamerEntity new object failed");
     return IndexError_NoMemory;
   }
-  keys_map_->set_empty_key(kInvalidKey);
 
   neighbor_size_ = neighbors_size();
   upper_neighbor_size_ = upper_neighbors_size();
@@ -67,9 +65,7 @@ int HnswRabitqStreamerEntity::cleanup() {
   if (upper_neighbor_index_) {
     upper_neighbor_index_->cleanup();
   }
-  if (keys_map_) {
-    keys_map_->clear();
-  }
+  key_map_.clear();
   node_chunks_.clear();
   upper_neighbor_chunks_.clear();
   filter_same_key_ = false;
@@ -200,23 +196,35 @@ int HnswRabitqStreamerEntity::get_vector(
 }
 
 key_t HnswRabitqStreamerEntity::get_key(node_id_t id) const {
-  if (use_key_info_map_) {
-    auto loc = get_key_chunk_loc(id);
-    IndexStorage::MemoryBlock key_block;
-    ailego_assert_with(loc.first < node_chunks_.size(), "invalid chunk idx");
-    ailego_assert_with(loc.second < node_chunks_[loc.first]->data_size(),
-                       "invalid chunk offset");
-    size_t ret =
-        node_chunks_[loc.first]->read(loc.second, key_block, sizeof(key_t));
-    if (ailego_unlikely(ret != sizeof(key_t))) {
-      LOG_ERROR("Read vector failed, ret=%zu", ret);
-      return kInvalidKey;
-    }
+  if (id >= doc_cnt()) return kInvalidKey;
+  return read_node_key(id);
+}
 
-    return *reinterpret_cast<const key_t *>(key_block.data());
-  } else {
-    return id;
+key_t HnswRabitqStreamerEntity::read_node_key(node_id_t id) const {
+  key_t key = kInvalidKey;
+  read_key(id, &key);
+  return key;
+}
+
+int HnswRabitqStreamerEntity::read_key(node_id_t id, key_t *key) const {
+  // Search contexts may retain an older doc count while their chunks grow.
+  *key = kInvalidKey;
+  const auto loc = get_key_chunk_loc(id);
+  if (loc.first >= node_chunks_.size() || !node_chunks_[loc.first] ||
+      loc.second > node_chunks_[loc.first]->data_size() ||
+      sizeof(key_t) > node_chunks_[loc.first]->data_size() - loc.second) {
+    return IndexError_ReadData;
   }
+
+  IndexStorage::MemoryBlock block;
+  if (node_chunks_[loc.first]->read(loc.second, block, sizeof(key_t)) !=
+          sizeof(key_t) ||
+      !block.data()) {
+    LOG_ERROR("Read key failed, node_id=%u", id);
+    return IndexError_ReadData;
+  }
+  *key = key_map_.key_for_slot(id, *static_cast<const key_t *>(block.data()));
+  return 0;
 }
 
 void HnswRabitqStreamerEntity::add_neighbor(level_t level, node_id_t id,
@@ -286,12 +294,27 @@ int HnswRabitqStreamerEntity::init_chunks(const Chunk::Pointer &header_chunk) {
     }
   }
 
+  if (entry_point() == kInvalidNodeId) {
+    const size_t slots_per_chunk = size_t{1} << node_index_mask_bits_;
+    if (doc_cnt() > node_chunks_.size() * slots_per_chunk)
+      return IndexError_InvalidFormat;
+    for (size_t i = 0; i < node_chunks_.size(); ++i) {
+      const size_t first = i * slots_per_chunk;
+      const size_t used =
+          first < doc_cnt()
+              ? std::min<size_t>(slots_per_chunk, doc_cnt() - first)
+              : 0;
+      if (node_chunks_[i]->data_size() < used * node_size())
+        return IndexError_InvalidFormat;
+    }
+  }
   return 0;
 }
 
 int HnswRabitqStreamerEntity::open(IndexStorage::Pointer stg,
                                    uint64_t max_index_size, bool check_crc) {
   std::lock_guard<std::mutex> lock(mutex_);
+  vector_count_.reset();
   bool huge_page = stg->is_huge_page();
   LOG_DEBUG("huge_page: %d", (int)huge_page);
   int ret = init_chunk_params(max_index_size, huge_page);
@@ -361,16 +384,8 @@ int HnswRabitqStreamerEntity::open(IndexStorage::Pointer stg,
     LOG_WARN("Index closed abnormally, using totalVecs as curDocCnt");
     *mutable_doc_cnt() = total_vecs;
   }
-  if (filter_same_key_ || get_vector_enabled_) {
-    if (use_key_info_map_) {
-      for (node_id_t id = 0U; id < doc_cnt(); ++id) {
-        if (get_key(id) == kInvalidKey) {
-          continue;
-        }
-        (*keys_map_)[get_key(id)] = id;
-      }
-    }
-  }
+  ret = key_map_.restore(*this, entry_point() == kInvalidNodeId);
+  if (ret != 0) return ret;
 
   stats_.set_loaded_count(doc_cnt());
 
@@ -384,7 +399,7 @@ int HnswRabitqStreamerEntity::close() {
   flush_header();
   mutable_header()->reset();
   upper_neighbor_index_->cleanup();
-  keys_map_->clear();
+  key_map_.clear();
   header_.clear();
   node_chunks_.clear();
   upper_neighbor_chunks_.clear();
@@ -411,7 +426,8 @@ int HnswRabitqStreamerEntity::dump(const IndexDumper::Pointer &dumper) {
   //! sort by keys, to support get_vector by key in searcher
   std::vector<key_t> keys(doc_cnt());
   for (node_id_t i = 0; i < doc_cnt(); ++i) {
-    keys[i] = get_key(i);
+    const int ret = read_key(i, &keys[i]);
+    if (ret != 0) return ret;
   }
 
   //! dump neighbors
@@ -459,15 +475,14 @@ int HnswRabitqStreamerEntity::check_hnsw_index(const HNSWHeader *hd) const {
              hd->neighbor_prune_cnt());
     return IndexError_Mismatch;
   }
-  if ((hd->entry_point() != kInvalidNodeId &&
-       hd->entry_point() >= hd->doc_cnt()) ||
-      (hd->entry_point() == kInvalidNodeId && hd->doc_cnt() > 0U)) {
+  if (hd->entry_point() != kInvalidNodeId &&
+      hd->entry_point() >= hd->doc_cnt()) {
     LOG_WARN("Invalid entryPoint %zu, docCnt %zu",
              static_cast<size_t>(hd->entry_point()),
              static_cast<size_t>(hd->doc_cnt()));
     return IndexError_InvalidFormat;
   }
-  if (hd->entry_point() == kInvalidNodeId &&
+  if (hd->entry_point() == kInvalidNodeId && hd->doc_cnt() == 0 &&
       broker_->get_chunk_cnt(HnswRabitqChunkBroker::CHUNK_TYPE_NODE) > 0) {
     LOG_WARN("The index is broken, maybe it haven't flush");
     return IndexError_InvalidFormat;
@@ -482,10 +497,15 @@ int HnswRabitqStreamerEntity::add_vector(level_t level, key_t key,
   size_t chunk_offset = -1UL;
 
   std::lock_guard<std::mutex> lock(mutex_);
+  if (doc_cnt() >= docs_hard_limit_) return IndexError_IndexFull;
+  AILEGO_DEFER(
+      [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
   // duplicate check
-  if (ailego_unlikely(filter_same_key_ && get_id(key) != kInvalidNodeId)) {
-    LOG_WARN("Try to add duplicate key, ignore it");
-    return IndexError_Duplicate;
+  if (filter_same_key_) {
+    node_id_t existing;
+    const int ret = key_map_.lookup(*this, key, &existing);
+    if (ret != 0) return ret;
+    if (existing != kInvalidNodeId) return IndexError_Duplicate;
   }
 
   node_id_t local_id = static_cast<node_id_t>(doc_cnt());
@@ -534,13 +554,7 @@ int HnswRabitqStreamerEntity::add_vector(level_t level, key_t key,
     LOG_ERROR("Chunk resize to %zu failed", chunk_offset);
     return IndexError_Runtime;
   }
-  if (filter_same_key_ || get_vector_enabled_) {
-    if (use_key_info_map_) {
-      keys_map_lock_->lock();
-      (*keys_map_)[key] = local_id;
-      keys_map_lock_->unlock();
-    }
-  }
+  key_map_.insert(key, local_id);
 
   *mutable_doc_cnt() += 1;
   broker_->mark_dirty();
@@ -550,17 +564,23 @@ int HnswRabitqStreamerEntity::add_vector(level_t level, key_t key,
 }
 
 int HnswRabitqStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
-                                                 const void *vec) {
+                                                 const void *vec,
+                                                 bool require_growth) {
   Chunk::Pointer node_chunk;
   size_t chunk_offset = -1UL;
-  key_t key = id;
+  key_t key = vec ? id : kInvalidKey;
 
   std::lock_guard<std::mutex> lock(mutex_);
+  // NULL reservations must not change slots filled by another writer.
+  if (!vec && id < doc_cnt())
+    return require_growth ? IndexError_InvalidArgument : 0;
+  if (id >= docs_hard_limit_ && id >= doc_cnt()) return IndexError_IndexFull;
+  AILEGO_DEFER(
+      [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
 
-  // duplicate check
-  if (ailego_unlikely(filter_same_key_ && get_id(key) != kInvalidNodeId)) {
-    LOG_WARN("Try to add duplicate key, ignore it");
-    return IndexError_Duplicate;
+  if (vec) {
+    int ret = key_map_.check_slot_write(*this, id, filter_same_key_);
+    if (ret != 0) return ret;
   }
 
   // set node_chunk & chunk_offset if succeed
@@ -612,7 +632,8 @@ int HnswRabitqStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
     return ret;
   }
 
-  size_t size = node_chunk->write(chunk_offset, vec, vector_size());
+  size_t size =
+      vec ? node_chunk->write(chunk_offset, vec, vector_size()) : vector_size();
   if (ailego_unlikely(size != vector_size())) {
     LOG_ERROR("Chunk write vec failed, ret=%zu", size);
     return IndexError_WriteData;
@@ -625,7 +646,7 @@ int HnswRabitqStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
   }
   //! level 0 neighbors is inited to zero by default
 
-  int ret = add_upper_neighbor(level, id);
+  int ret = vec ? add_upper_neighbor(level, id) : 0;
   if (ret != 0) {
     return ret;
   }
@@ -639,13 +660,7 @@ int HnswRabitqStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
     }
   }
 
-  if (filter_same_key_ || get_vector_enabled_) {
-    if (use_key_info_map_) {
-      keys_map_lock_->lock();
-      (*keys_map_)[key] = id;
-      keys_map_lock_->unlock();
-    }
-  }
+  if (vec) key_map_.insert(key, id);
 
   broker_->mark_dirty();
 
@@ -654,6 +669,7 @@ int HnswRabitqStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
 
 void HnswRabitqStreamerEntity::update_ep_and_level(node_id_t ep,
                                                    level_t level) {
+  std::lock_guard<std::mutex> lock(mutex_);
   HnswRabitqEntity::update_ep_and_level(ep, level);
   flush_header();
 
@@ -661,6 +677,7 @@ void HnswRabitqStreamerEntity::update_ep_and_level(node_id_t ep,
 }
 
 const HnswRabitqEntity::Pointer HnswRabitqStreamerEntity::clone() const {
+  std::lock_guard<std::mutex> lock(mutex_);
   std::vector<Chunk::Pointer> node_chunks;
   node_chunks.reserve(node_chunks_.size());
   for (size_t i = 0UL; i < node_chunks_.size(); ++i) {
@@ -685,12 +702,12 @@ const HnswRabitqEntity::Pointer HnswRabitqStreamerEntity::clone() const {
       new (std::nothrow) HnswRabitqStreamerEntity(
           stats_, header(), chunk_size_, node_index_mask_bits_,
           upper_neighbor_mask_bits_, filter_same_key_, get_vector_enabled_,
-          upper_neighbor_index_, upper_neighbor_rw_mutex_, keys_map_lock_,
-          keys_map_, use_key_info_map_, std::move(node_chunks),
-          std::move(upper_neighbor_chunks), broker_);
+          upper_neighbor_index_, upper_neighbor_rw_mutex_, key_map_,
+          std::move(node_chunks), std::move(upper_neighbor_chunks), broker_);
   if (ailego_unlikely(!entity)) {
     LOG_ERROR("HnswRabitqStreamerEntity new failed");
   }
+  if (entity) entity->key_revision_ = key_revision_;
   return HnswRabitqEntity::Pointer(entity);
 }
 

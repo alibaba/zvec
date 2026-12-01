@@ -272,9 +272,11 @@ int HnswContext::update_context(ContextType type, const IndexMeta &meta,
   return 0;
 }
 
-void HnswContext::fill_random_to_topk_full() {
-  static std::mt19937 mt(
+int HnswContext::pad_search_results() {
+  if (!force_padding_topk_) return 0;
+  static thread_local std::mt19937 mt(
       std::chrono::system_clock::now().time_since_epoch().count());
+  int status = 0;
   search_heap_.dispatch([&](auto &heap) {
     const size_t capacity = SearchHeap::capacity(heap);
     if (static_cast<size_t>(heap.size()) >= capacity ||
@@ -284,12 +286,6 @@ void HnswContext::fill_random_to_topk_full() {
     std::uniform_int_distribution<node_id_t> dt(0, entity_->doc_cnt() - 1);
     std::function<node_id_t()> gen;
     node_id_t seqid;
-    std::function<bool(node_id_t)> myfilter = [](node_id_t) { return false; };
-    if (this->filter().is_valid()) {
-      myfilter = [&](node_id_t id) {
-        return this->filter()(entity_->get_key(id));
-      };
-    }
 
     if (capacity < entity_->doc_cnt() / 2) {
       gen = [&]() { return dt(mt); };
@@ -306,12 +302,22 @@ void HnswContext::fill_random_to_topk_full() {
          static_cast<size_t>(heap.size()) < capacity && i < entity_->doc_cnt();
          ++i) {
       const auto id = gen();
-      if (!visit_filter_.visited(id) && !myfilter(id)) {
+      if (visit_filter_.visited(id)) continue;
+      key_t key;
+      status = entity_->read_key(id, &key);
+      if (status != 0) return;
+      if (key != kInvalidKey && (!filter().is_valid() || !filter()(key))) {
         visit_filter_.set_visited(id);
-        SearchHeap::emplace(heap, id, dc_.dist(id));
+        const dist_t distance = dc_.dist(id);
+        if (dc_.error()) {
+          status = IndexError_Runtime;
+          return;
+        }
+        SearchHeap::emplace(heap, id, distance);
       }
     }
   });
+  return status;
 }
 
 }  // namespace core

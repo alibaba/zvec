@@ -21,6 +21,8 @@
 #include <core/quantizer/quantizer_params.h>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include "metric/metric_params.h"
+#include "utility/document_slot_mapping.h"
+#include "utility/physical_slot_mapping.h"
 #include "ivf_utility.h"
 namespace zvec {
 namespace core {
@@ -830,7 +832,9 @@ int IVFEntity::bind_query(const void *query, const IndexQueryMeta &qmeta) {
   return 0;
 }
 
-int IVFEntity::load(const IndexStorage::Pointer &container) {
+int IVFEntity::load(const IndexStorage::Pointer &container, bool document_ids) {
+  legacy_slot_count_ = 0;
+  deleted_count_ = 0;
   block_scanner_.reset();
   scan_blocks_.reset();
   scan_list_offsets_.reset();
@@ -899,10 +903,32 @@ int IVFEntity::load(const IndexStorage::Pointer &container) {
     return IndexError_InvalidFormat;
   }
 
-  expect_size = header_.total_vector_count * sizeof(uint32_t);
-  mapping_ = load_segment(IVF_MAPPING_SEG_ID, expect_size);
-  if (!mapping_) {
+  ret = LoadPhysicalVectorSlots(*container, vector_count(), &physical_slots_);
+  ivf_check_error_code(ret);
+  mapping_ = container->get(IVF_MAPPING_SEG_ID);
+  if (!mapping_ || mapping_->data_size() < vector_count() * sizeof(uint32_t) ||
+      mapping_->data_size() % sizeof(uint32_t) != 0 ||
+      slot_count() > UINT32_MAX) {
     return IndexError_InvalidFormat;
+  }
+
+  if (physical_slots_) {
+    if (mapping_count() != vector_count()) return IndexError_InvalidFormat;
+    if (physical_slots_->data_size() == sizeof(kSlotsInKeyOrder))
+      physical_slots_.reset();
+  } else if (slot_count() > vector_count()) {
+    ret = ValidateDocumentSlotMapping(*mapping_, vector_count(), nullptr,
+                                      keys_.get());
+    ivf_check_error_code(ret);
+  } else {
+    ret = ReadCompactDocumentSpan(
+        vector_count(), document_ids,
+        [this](size_t rank, uint64_t *key) {
+          uint32_t id;
+          return read_ordered_key(rank, &id, key);
+        },
+        &deleted_count_, &legacy_slot_count_);
+    ivf_check_error_code(ret);
   }
 
   norm_value_sqrt_ =
@@ -1036,6 +1062,7 @@ int IVFEntity::search(size_t inverted_list_id, const void *query,
       size_t keeps = 0;
       ailego_assert_with(block_vecs <= sizeof(keeps) * 8, "bits overflow");
       for (size_t k = 0; k < vecs_count; ++k) {
+        if (block_keys[k] == kInvalidKey) continue;
         if (!filter(block_keys[k])) {
           keeps |= (1ULL << k);
         } else {
@@ -1532,7 +1559,8 @@ int IVFEntity::search_many(
 int IVFEntity::search_by_keys(const std::vector<uint64_t> &keys,
                               const IndexFilter &filter,
                               IndexDocumentHeap *heap,
-                              IndexContext::Stats *stats) const {
+                              IndexContext::Stats *stats,
+                              const CandidateVisitor &visitor) const {
   if (!quantizer_) return IndexError_Unsupported;
   if (!query_distance_.valid() && packed_query_.empty()) {
     return IndexError_InvalidArgument;
@@ -1543,14 +1571,14 @@ int IVFEntity::search_by_keys(const std::vector<uint64_t> &keys,
   uint64_t cached_block = std::numeric_limits<uint64_t>::max();
   for (uint64_t key : keys) {
     if (key == kInvalidKey) continue;
-    if (filter.is_valid() && filter(key)) {
-      ++(*stats->mutable_filtered_count());
-      continue;
-    }
     uint32_t id;
     int ret = key_to_id(key, &id);
     ivf_check_error_code(ret);
     if (id >= vector_count()) continue;
+    if (filter.is_valid() && filter(key)) {
+      ++(*stats->mutable_filtered_count());
+      continue;
+    }
     InvertedVecLocation loc(0, false);
     if (offsets_->fetch(id * sizeof(loc), &loc, sizeof(loc)) != sizeof(loc)) {
       return IndexError_ReadData;
@@ -1583,7 +1611,10 @@ int IVFEntity::search_by_keys(const std::vector<uint64_t> &keys,
       query_features_distance(nullptr, data.data(), 1, &score);
       ++(*stats->mutable_dist_calced_count());
     }
-    heap->emplace(key, score, id);
+    if (visitor)
+      visitor(key, score);
+    else
+      heap->emplace(key, score, id);
   }
   return 0;
 }
@@ -1627,7 +1658,7 @@ int IVFEntity::search_by_p_keys(const void *query,
                                 IndexContext::Stats *context_stats,
                                 const CandidateVisitor &visitor) const {
   if (packed_quantizer_) {
-    return search_by_keys(p_keys, filter, heap, context_stats);
+    return search_by_keys(p_keys, filter, heap, context_stats, visitor);
   }
   if ((quantizer_ || distance_quantizer_) && !query_distance_.valid()) {
     return IndexError_InvalidArgument;
@@ -1636,14 +1667,14 @@ int IVFEntity::search_by_p_keys(const void *query,
     if (key == kInvalidKey) {
       continue;
     }
-    if (filter.is_valid() && filter(key)) {
-      ++(*context_stats->mutable_filtered_count());
-      continue;
-    }
     uint32_t id;
     int ret = key_to_id(key, &id);
     ivf_check_error_code(ret);
     if (id == std::numeric_limits<uint32_t>::max()) {
+      continue;
+    }
+    if (filter.is_valid() && filter(key)) {
+      ++(*context_stats->mutable_filtered_count());
       continue;
     }
     float norm_value;
@@ -1782,41 +1813,105 @@ uint32_t IVFEntity::key_to_id(uint64_t key) const {
   return id;
 }
 
-int IVFEntity::key_to_id(uint64_t key, uint32_t *id) const {
-  *id = std::numeric_limits<uint32_t>::max();
-  //! Do binary search
-  uint32_t start = 0UL;
-  uint32_t end = vector_count();
-  IndexStorage::MemoryBlock data;
-  uint32_t idx = 0u;
+int IVFEntity::slot_to_id(size_t slot, uint32_t *id) const {
+  if (slot >= slot_count()) return IndexError_OutOfRange;
+  if (physical_slots_)
+    return ReadPhysicalVectorSlot(*physical_slots_, slot, id);
+  if (legacy_slot_count_) return key_to_id(slot, id);
+  if (deleted_count_ && slot >= live_vector_count()) {
+    *id = UINT32_MAX;
+    return 0;
+  }
+  if (!mapping_ || mapping_->fetch(slot * sizeof(uint32_t), id, sizeof(*id)) !=
+                       sizeof(*id)) {
+    return IndexError_ReadData;
+  }
+  if (*id == UINT32_MAX && mapping_count() > vector_count()) return 0;
+  return *id < vector_count() ? 0 : IndexError_InvalidFormat;
+}
+
+size_t IVFEntity::get_key_order_mapping(size_t rank, uint32_t *out,
+                                        size_t count,
+                                        bool include_empty) const {
+  const size_t slots = key_order_mapping_count(include_empty);
+  if (!mapping_ || !out || count == 0 || rank >= slots) return 0;
+  count = std::min(count, slots - rank);
+  if (include_empty && physical_slots_) {
+    const size_t bytes = count * sizeof(uint32_t);
+    return physical_slots_->fetch(rank * sizeof(uint32_t), out, bytes) == bytes
+               ? count
+               : 0;
+  }
+  if (!legacy_slot_count_ || !include_empty) {
+    size_t mapped = count;
+    if (deleted_count_ && include_empty) {
+      mapped = rank < live_vector_count()
+                   ? std::min(count, live_vector_count() - rank)
+                   : 0;
+      std::fill(out + mapped, out + count, UINT32_MAX);
+    }
+    const size_t bytes = mapped * sizeof(uint32_t);
+    if (bytes && mapping_->fetch(rank * sizeof(uint32_t), out, bytes) != bytes)
+      return 0;
+    return count;
+  }
+
+  size_t ordered_rank;
+  uint32_t id;
+  if (find_ordered_key(rank, &ordered_rank, &id) != 0) return 0;
+  std::fill_n(out, count, UINT32_MAX);
+  for (; ordered_rank < live_vector_count(); ++ordered_rank) {
+    uint64_t key;
+    if (read_ordered_key(ordered_rank, &id, &key) != 0 || key < rank) return 0;
+    if (key - rank >= count) break;
+    out[key - rank] = id;
+  }
+  return count;
+}
+
+int IVFEntity::read_ordered_key(size_t rank, uint32_t *id,
+                                uint64_t *key) const {
+  if (mapping_->fetch(rank * sizeof(*id), id, sizeof(*id)) != sizeof(*id))
+    return IndexError_ReadData;
+  if (*id >= vector_count()) return IndexError_InvalidFormat;
+  if (keys_->fetch(*id * sizeof(*key), key, sizeof(*key)) != sizeof(*key))
+    return IndexError_ReadData;
+  return 0;
+}
+
+int IVFEntity::find_ordered_key(uint64_t key, size_t *rank,
+                                uint32_t *id) const {
+  size_t start = 0;
+  size_t end = live_vector_count();
+  *id = UINT32_MAX;
   while (start < end) {
-    idx = start + (end - start) / 2;
-    if (ailego_unlikely(mapping_->read(idx * sizeof(uint32_t), data,
-                                       sizeof(uint32_t)) != sizeof(uint32_t))) {
-      LOG_ERROR("Failed to read mapping segment, idx=%u", idx);
-      return IndexError_ReadData;
-    }
-    IndexStorage::MemoryBlock key_block;
-    uint32_t local_id = *reinterpret_cast<const uint32_t *>(data.data());
-    if (local_id >= vector_count()) {
-      return IndexError_InvalidFormat;
-    }
-    if (ailego_unlikely(keys_->read(local_id * sizeof(uint64_t), key_block,
-                                    sizeof(uint64_t)) != sizeof(uint64_t))) {
-      LOG_ERROR("Read key from segment failed");
-      return IndexError_ReadData;
-    }
-    const auto mkey = *static_cast<const uint64_t *>(key_block.data());
-    if (mkey < key) {
-      start = idx + 1;
-    } else if (mkey > key) {
-      end = idx;
+    size_t mid = start + (end - start) / 2;
+    uint32_t local_id;
+    uint64_t mid_key;
+    int ret = read_ordered_key(mid, &local_id, &mid_key);
+    if (ret != 0) return ret;
+    if (mid_key < key) {
+      start = mid + 1;
+    } else if (mid_key > key || mid_key == kInvalidKey) {
+      end = mid;
     } else {
+      *rank = mid;
       *id = local_id;
       return 0;
     }
   }
+  *rank = start;
   return 0;
+}
+
+int IVFEntity::key_to_id(uint64_t key, uint32_t *id) const {
+  *id = UINT32_MAX;
+  if (mapping_count() > vector_count()) {
+    if (key >= mapping_count()) return 0;
+    return slot_to_id(key, id);
+  }
+  size_t rank;
+  return find_ordered_key(key, &rank, id);
 }
 
 int IVFEntity::get_vector_by_key(uint64_t key,
@@ -1895,6 +1990,12 @@ IVFEntity::Pointer IVFEntity::clone(const IVFEntity::Pointer &entity) const {
   entity->keys_ = keys;
   entity->offsets_ = offsets;
   entity->mapping_ = mapping;
+  if (physical_slots_) {
+    entity->physical_slots_ = physical_slots_->clone();
+    if (!entity->physical_slots_) return nullptr;
+  }
+  entity->legacy_slot_count_ = legacy_slot_count_;
+  entity->deleted_count_ = deleted_count_;
   entity->integer_quantizer_params_ = integer_quantizer_params;
   entity->features_ = features;
   entity->norm_value_ = this->norm_value_;

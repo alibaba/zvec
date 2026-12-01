@@ -26,13 +26,14 @@
 #include <rabitqlib/utils/space.hpp>
 #include <zvec/ailego/logger/logger.h>
 #include "algorithm/hnsw_rabitq/rabitq_params.h"
+#include "utility/document_slot_mapping.h"
 #include "zvec/core/framework/index_error.h"
 #include "ivf_rabitq_params.h"
 
 namespace zvec {
 namespace core {
 
-int IvfRabitqEntity::load(IndexStorage::Pointer storage) {
+int IvfRabitqEntity::load(IndexStorage::Pointer storage, bool document_ids) {
   if (!storage) {
     LOG_ERROR("Invalid storage for IvfRabitqEntity::load");
     return IndexError_InvalidArgument;
@@ -148,7 +149,7 @@ int IvfRabitqEntity::load(IndexStorage::Pointer storage) {
   }
   keys_ = reinterpret_cast<const uint64_t *>(keys_block_.data());
 
-  ret = load_key_order_mapping(storage);
+  ret = load_key_order_mapping(storage, document_ids);
   if (ret != 0) {
     return ret;
   }
@@ -231,37 +232,32 @@ int IvfRabitqEntity::get_vector_by_key(
   return IndexError_Unsupported;
 }
 
-uint32_t IvfRabitqEntity::key_to_id(uint64_t key) const {
-  if (!keys_ || !mapping_) {
-    return std::numeric_limits<uint32_t>::max();
+int IvfRabitqEntity::key_to_id(uint64_t key, uint32_t *id) const {
+  *id = UINT32_MAX;
+  if (key == UINT64_MAX) return 0;
+  if (mapping_count() > total_vector_count()) {
+    return key < mapping_count() ? read_mapping(key, id) : 0;
   }
+  if (!keys_ || !mapping_) return IndexError_InvalidFormat;
 
-  uint32_t start = 0U;
-  uint32_t end = header_.total_vector_count;
-  IndexStorage::MemoryBlock data;
+  size_t start = 0;
+  size_t end = live_vector_count();
   while (start < end) {
-    uint32_t idx = start + (end - start) / 2U;
-    if (mapping_->read(idx * sizeof(uint32_t), data, sizeof(uint32_t)) !=
-        sizeof(uint32_t)) {
-      LOG_ERROR("Failed to read mapping segment, idx=%zu", (size_t)idx);
-      return std::numeric_limits<uint32_t>::max();
-    }
-    uint32_t local_id = *reinterpret_cast<const uint32_t *>(data.data());
-    if (local_id >= header_.total_vector_count) {
-      LOG_ERROR("Invalid mapping local_id=%zu, vector_count=%zu",
-                (size_t)local_id, (size_t)header_.total_vector_count);
-      return std::numeric_limits<uint32_t>::max();
-    }
+    size_t rank = start + (end - start) / 2;
+    uint32_t local_id;
+    const int ret = read_mapping(rank, &local_id);
+    if (ret != 0) return ret;
     uint64_t local_key = keys_[local_id];
     if (local_key < key) {
-      start = idx + 1U;
+      start = rank + 1;
     } else if (local_key > key) {
-      end = idx;
+      end = rank;
     } else {
-      return local_id;
+      *id = local_id;
+      return 0;
     }
   }
-  return std::numeric_limits<uint32_t>::max();
+  return 0;
 }
 
 uint32_t IvfRabitqEntity::get_cluster_id(uint32_t id) const {
@@ -341,8 +337,21 @@ int IvfRabitqEntity::validate_cluster_metas() const {
   return 0;
 }
 
-int IvfRabitqEntity::load_key_order_mapping(IndexStorage::Pointer storage) {
+int IvfRabitqEntity::read_mapping(size_t rank, uint32_t *id) const {
+  if (!mapping_ ||
+      mapping_->fetch(rank * sizeof(*id), id, sizeof(*id)) != sizeof(*id)) {
+    return IndexError_ReadData;
+  }
+  if (*id == UINT32_MAX && mapping_count() > total_vector_count()) return 0;
+  return *id < total_vector_count() ? 0 : IndexError_InvalidFormat;
+}
+
+int IvfRabitqEntity::load_key_order_mapping(IndexStorage::Pointer storage,
+                                            bool document_ids) {
   mapping_.reset();
+  physical_slots_.reset();
+  legacy_slot_count_ = 0;
+  deleted_count_ = 0;
 
   if (header_.total_vector_count == 0) {
     return 0;
@@ -354,17 +363,41 @@ int IvfRabitqEntity::load_key_order_mapping(IndexStorage::Pointer storage) {
 
   size_t mapping_size =
       static_cast<size_t>(header_.total_vector_count) * sizeof(uint32_t);
+  const int slot_status =
+      LoadPhysicalVectorSlots(*storage, total_vector_count(), &physical_slots_);
+  if (slot_status != 0) return slot_status;
   mapping_ = storage->get(IVF_RABITQ_MAPPING_SEG_ID);
   if (!mapping_) {
     LOG_ERROR("Failed to get segment %s", IVF_RABITQ_MAPPING_SEG_ID.c_str());
     return IndexError_InvalidFormat;
   }
-  if (mapping_->data_size() != mapping_size) {
+  if (mapping_->data_size() < mapping_size ||
+      mapping_->data_size() % sizeof(uint32_t) != 0 ||
+      slot_count() > UINT32_MAX) {
     LOG_ERROR("Invalid mapping segment size=%zu, expected=%zu",
               mapping_->data_size(), mapping_size);
     return IndexError_InvalidFormat;
   }
-  return 0;
+  if (physical_slots_) {
+    if (mapping_count() != total_vector_count())
+      return IndexError_InvalidFormat;
+    if (physical_slots_->data_size() == sizeof(kSlotsInKeyOrder))
+      physical_slots_.reset();
+    return 0;
+  }
+  if (slot_count() > total_vector_count()) {
+    return ValidateDocumentSlotMapping(*mapping_, total_vector_count(), keys_,
+                                       nullptr);
+  }
+  return ReadCompactDocumentSpan(
+      total_vector_count(), document_ids,
+      [this](size_t rank, uint64_t *key) {
+        uint32_t id;
+        const int ret = read_mapping(rank, &id);
+        if (ret == 0) *key = get_key(id);
+        return ret;
+      },
+      &deleted_count_, &legacy_slot_count_);
 }
 
 int IvfRabitqEntity::init_data_layout() {
@@ -536,6 +569,7 @@ int IvfRabitqEntity::search_cluster_impl(uint32_t cluster_id,
           continue;
         }
         uint64_t key = cur_keys[offset + i];
+        if (key == UINT64_MAX) continue;
         if constexpr (HasFilter) {
           if ((*filter)(key)) {
             continue;
@@ -555,6 +589,7 @@ int IvfRabitqEntity::search_cluster_impl(uint32_t cluster_id,
       for (uint32_t i = 0; i < batch_size; ++i) {
         if (low_dist[i] < distk) {
           uint64_t key = cur_keys[offset + i];
+          if (key == UINT64_MAX) continue;
           if constexpr (HasFilter) {
             if ((*filter)(key)) {
               continue;
@@ -630,6 +665,7 @@ int IvfRabitqEntity::search_cluster_group_by_impl(
 
     for (uint32_t i = 0; i < batch_size; ++i) {
       const uint64_t key = keys[offset + i];
+      if (key == UINT64_MAX) continue;
       if constexpr (HasFilter) {
         if ((*filter)(key)) {
           continue;

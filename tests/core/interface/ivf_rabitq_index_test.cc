@@ -461,7 +461,9 @@ TEST_P(IVFRabitqIntegrationTest, TrainSearchAndReopen) {
   ASSERT_EQ(0, index->train());
   EXPECT_TRUE(build_model.expired());
   ASSERT_EQ(0, index->train());
-  EXPECT_EQ(80, index->get_doc_count());
+  const size_t slot_count = (vectors.size() - 1) * 3 + 1;
+  EXPECT_EQ(slot_count, index->get_slot_count());
+  EXPECT_EQ(vectors.size(), index->get_vector_count());
   auto storage = core::IndexFactory::CreateStorage("MMapFileReadStorage");
   ASSERT_EQ(0, storage->init(ailego::Params{}));
   ASSERT_EQ(0, storage->open(path, false));
@@ -558,10 +560,12 @@ TEST_P(IVFRabitqIntegrationTest, TrainSearchAndReopen) {
   ASSERT_EQ(
       0, merged->open(merge_path, {StorageOptions::StorageType::kMMAP, true}));
   ASSERT_EQ(0, merged->merge({plain}, IndexFilter{}));
+  EXPECT_EQ(slot_count, merged->get_slot_count());
+  EXPECT_EQ(vectors.size(), merged->get_vector_count());
   SearchResult merged_result;
   ASSERT_EQ(0, merged->search(input, query, &merged_result));
   ASSERT_EQ(5, merged_result.doc_list_.size());
-  EXPECT_EQ(7, merged_result.doc_list_[0].key());
+  EXPECT_EQ(before.doc_list_[0].key(), merged_result.doc_list_[0].key());
   ASSERT_EQ(0, merged->close());
   test_util::RemoveTestFiles(merge_path);
   ASSERT_EQ(0, plain->close());
@@ -580,6 +584,8 @@ TEST_P(IVFRabitqIntegrationTest, TrainSearchAndReopen) {
   for (int attempt = 0; attempt < 2; ++attempt) {
     ASSERT_EQ(
         0, reopened->open(path, {StorageOptions::StorageType::kMMAP, false}));
+    EXPECT_EQ(slot_count, reopened->get_slot_count());
+    EXPECT_EQ(vectors.size(), reopened->get_vector_count());
     SearchResult after;
     ASSERT_EQ(0, reopened->search(input, query, &after));
     ASSERT_EQ(before.doc_list_.size(), after.doc_list_.size());
@@ -663,6 +669,27 @@ TEST_P(IVFRabitqIntegrationTest, TrainSearchAndReopen) {
       EXPECT_EQ(expected.docs()[i].key(), actual.docs()[i].key());
       EXPECT_FLOAT_EQ(expected.docs()[i].score(), actual.docs()[i].score());
     }
+  }
+  const std::vector<std::pair<Index::Pointer, BaseIndexQueryParam::Pointer>>
+      candidate_searches{{reopened, group_query}, {legacy, legacy_query}};
+  for (const auto &[source, params] : candidate_searches) {
+    params->bf_pks = std::make_shared<std::vector<uint64_t>>(
+        std::initializer_list<uint64_t>{1, 21, UINT64_MAX});
+    params->filter = std::make_shared<IndexFilter>();
+    params->filter->set([](uint64_t key) {
+      EXPECT_EQ(21U, key);
+      return false;
+    });
+    SearchResult results;
+    ASSERT_EQ(0, source->search(input, params, &results));
+    ASSERT_EQ(1U, results.group_doc_list_.size());
+    ASSERT_EQ(1U, results.group_doc_list_[0].docs().size());
+    EXPECT_EQ(21U, results.group_doc_list_[0].docs()[0].key());
+
+    params->group_by_param.reset();
+    ASSERT_EQ(0, source->search(input, params, &results));
+    ASSERT_EQ(1U, results.doc_list_.size());
+    EXPECT_EQ(21U, results.doc_list_[0].key());
   }
   ASSERT_EQ(0, legacy->close());
   ASSERT_EQ(0, reopened->close());

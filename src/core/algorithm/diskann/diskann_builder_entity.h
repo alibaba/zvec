@@ -16,6 +16,7 @@
 #include <atomic>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/core/framework/index_holder.h>
+#include "utility/physical_slot_mapping.h"
 #include "diskann_entity.h"
 #include "diskann_neighbor_buffer.h"
 
@@ -52,7 +53,8 @@ class DiskAnnBuilderEntity : public DiskAnnEntity {
            double memory_limit, uint32_t build_threads);
 
   int dump(IndexHolder::Pointer holder, IndexMeta &meta,
-           const IndexDumper::Pointer &dumper);
+           const IndexDumper::Pointer &dumper,
+           const ExternalVectorSlots &external = {});
 
   int64_t dump_segment(const IndexDumper::Pointer &dumper,
                        const std::string &segment_id, const void *data,
@@ -60,9 +62,9 @@ class DiskAnnBuilderEntity : public DiskAnnEntity {
   int dump_dummy_segment(const IndexDumper::Pointer &dumper) const;
   int dump_pq_meta_segment(const IndexDumper::Pointer &dumper) const;
   int dump_pq_data_segment(const IndexDumper::Pointer &dumper) const;
-  int dump_key_mapping_segment(const IndexDumper::Pointer &dumper) const;
+  int dump_keys(const IndexDumper::Pointer &dumper, size_t slot_count,
+                const ExternalVectorSlots &external) const;
   int dump_entrypoint_segment(const IndexDumper::Pointer &dumper) const;
-  int dump_key_segment(const IndexDumper::Pointer &dumper) const;
 
   // Keeps the storage behind borrowed vector pointers alive until
   // release_vectors(), even after the holder or iterator is destroyed.

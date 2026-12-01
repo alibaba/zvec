@@ -543,7 +543,7 @@ void CheckLegacyLayoutReopen(MetricType metric) {
   auto index = IndexFactory::CreateAndInitIndex(*param);
   ASSERT_NE(nullptr, index);
   ASSERT_EQ(
-      0, index->open(index_name, {StorageOptions::StorageType::kMMAP, false}));
+      0, index->open(index_name, {StorageOptions::StorageType::kMMAP, true}));
 
   auto got = RunSearch(index.get(), vectors[7]);
   ASSERT_EQ(kTopK, got.rows.size());
@@ -564,6 +564,13 @@ void CheckLegacyLayoutReopen(MetricType metric) {
   ASSERT_EQ(0, index->add(vector_data, static_cast<uint32_t>(kVectorCount)));
   ASSERT_EQ(0, index->close());
 
+  const auto fresh = index_name + ".fresh";
+  zvec::test_util::RemoveTestFiles(fresh);
+  ASSERT_EQ(0, index->open(fresh, {StorageOptions::StorageType::kMMAP, true}));
+  EXPECT_EQ("Int8Quantizer", index->index_searcher()->meta().quantizer_name());
+  ASSERT_EQ(0, index->add(vector_data, 0));
+  ASSERT_EQ(0, index->close());
+  zvec::test_util::RemoveTestFiles(fresh);
   zvec::test_util::RemoveTestFiles(index_name);
 }
 

@@ -446,6 +446,7 @@ int HnswStreamer::setup_entity() {
   entity_->set_filter_same_key(filter_same_key_);
   entity_->set_get_vector(get_vector_enabled_);
   entity_->set_min_neighbor_cnt(min_neighbor_cnt_);
+  entity_->set_docs_hard_limit(docs_hard_limit_);
 
   int ret = entity_->init(docs_hard_limit_);
   if (ret != 0) {
@@ -570,6 +571,15 @@ int HnswStreamer::open(IndexStorage::Pointer stg, bool read_only) {
   ret = entity_->get_index_meta(&index_meta);
   const bool new_index = ret == IndexError_NoExist;
   if (new_index) {
+    // Once IndexMeta exists, reopen uses the native graph. Materialize its
+    // previously committed NULL prefix before publishing that metadata.
+    uint32_t initial_slots = 0;
+    if (meta_.streamer_params().get(PARAM_HNSW_STREAMER_INITIAL_EMPTY_SLOTS,
+                                    &initial_slots) &&
+        initial_slots != 0) {
+      ret = entity_->add_vector_with_id(0, initial_slots - 1, nullptr);
+      if (ret != 0) return ret;
+    }
     if (!quantizer_ && !meta_.quantizer_name().empty()) {
       ret = RestoreQuantizer(stg_ref, meta_, &quantizer_);
       if (ret != 0) return ret;
@@ -904,6 +914,7 @@ int HnswStreamer::dump(const IndexDumper::Pointer &dumper) {
 }
 
 IndexStreamer::Context::Pointer HnswStreamer::create_context() const {
+  std::lock_guard<std::mutex> lock(mutex_);
   if (ailego_unlikely(state_ != STATE_OPENED)) {
     LOG_ERROR("Create context failed, open storage first!");
     return Context::Pointer();
@@ -942,9 +953,9 @@ IndexStreamer::Context::Pointer HnswStreamer::create_context() const {
   if (meta_.streamer_params().get(PARAM_HNSW_STREAMER_ESTIMATE_DOC_COUNT,
                                   &estimate_doc_count)) {
     LOG_DEBUG("HnswStreamer doc_count[%zu] estimate[%zu]",
-              (size_t)entity_->doc_cnt(), (size_t)estimate_doc_count);
+              (size_t)entity->doc_cnt(), (size_t)estimate_doc_count);
   }
-  ctx->check_need_adjuct_ctx(std::max(entity_->doc_cnt(), estimate_doc_count));
+  ctx->check_need_adjuct_ctx(std::max(entity->doc_cnt(), estimate_doc_count));
 
   if (build_vector_source_) ctx->set_vector_source(build_vector_source_);
 
@@ -952,6 +963,7 @@ IndexStreamer::Context::Pointer HnswStreamer::create_context() const {
 }
 
 IndexProvider::Pointer HnswStreamer::create_provider() const {
+  std::lock_guard<std::mutex> lock(mutex_);
   LOG_DEBUG("HnswStreamer create provider");
 
   auto entity = entity_->clone();
@@ -965,7 +977,21 @@ IndexProvider::Pointer HnswStreamer::create_provider() const {
                                                  std::move(lifetime)));
 }
 
+void HnswStreamer::prepare_write() {
+  if (!entity_ || entity_->storage_mode() != HnswStorageMode::kContiguous)
+    return;
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto &contiguous = static_cast<HnswContiguousStreamerEntity &>(*entity_);
+  if (contiguous.is_contiguous()) {
+    contiguous.degrade_to_mmap();
+    // Cached contexts share the previous immutable generation. Refresh them
+    // before any query can observe newly populated or rewritten slots.
+    magic_ = IndexContext::GenerateMagic();
+  }
+}
+
 int HnswStreamer::update_context(HnswContext *ctx) const {
+  std::lock_guard<std::mutex> lock(mutex_);
   const HnswEntity::Pointer entity = entity_->clone();
   if (!entity) {
     LOG_ERROR("Failed to clone search context entity");
@@ -1011,6 +1037,7 @@ void HnswStreamer::bind_search_dist_space(HnswContext *ctx) const {
 int HnswStreamer::add_with_id_impl(uint32_t id, const void *query,
                                    const IndexQueryMeta &qmeta,
                                    IndexStreamer::Context::Pointer &context) {
+  if (id == kInvalidNodeId) return IndexError_InvalidArgument;
   if (read_only_) return IndexError_Unsupported;
   int ret = check_params(query, qmeta);
   if (ailego_unlikely(ret != 0)) {
@@ -1022,6 +1049,7 @@ int HnswStreamer::add_with_id_impl(uint32_t id, const void *query,
     LOG_ERROR("Cast context to HnswContext failed");
     return IndexError_Cast;
   }
+  prepare_write();
   if (ctx->magic() != magic_) {
     //! context is created by another searcher or streamer
     ret = update_context(ctx);
@@ -1030,17 +1058,10 @@ int HnswStreamer::add_with_id_impl(uint32_t id, const void *query,
     }
   }
 
-  if (ailego_unlikely(entity_->doc_cnt() >= docs_soft_limit_)) {
-    if (entity_->doc_cnt() >= docs_hard_limit_) {
-      LOG_ERROR("Current docs %u exceed [%s]", entity_->doc_cnt(),
-                PARAM_HNSW_STREAMER_DOCS_HARD_LIMIT.c_str());
-      const std::lock_guard<std::mutex> lk(mutex_);
-      (*stats_.mutable_discarded_count())++;
-      return IndexError_IndexFull;
-    } else {
-      LOG_WARN("Current docs %u exceed [%s]", entity_->doc_cnt(),
-               PARAM_HNSW_STREAMER_DOCS_SOFT_LIMIT.c_str());
-    }
+  const auto slots = entity_->slot_count();
+  if (ailego_unlikely(id >= slots && slots >= docs_soft_limit_)) {
+    LOG_WARN("Current docs %zu exceed [%s]", slots,
+             PARAM_HNSW_STREAMER_DOCS_SOFT_LIMIT.c_str());
   }
   if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
     LOG_ERROR("Cannot add vector while dumping index");
@@ -1051,7 +1072,7 @@ int HnswStreamer::add_with_id_impl(uint32_t id, const void *query,
 
   ctx->clear();
   bind_add_dist_space(ctx);
-  ctx->check_need_adjuct_ctx(entity_->doc_cnt());
+  ctx->check_need_adjuct_ctx(slots);
 
   //! use the original vector from provider as the build query, fetched
   //! before mutating the entity so a missing vector cannot leave an
@@ -1115,6 +1136,11 @@ int HnswStreamer::add_impl(uint64_t pkey, const void *query,
                            const IndexQueryMeta &qmeta,
                            IndexStreamer::Context::Pointer &context) {
   if (read_only_) return IndexError_Unsupported;
+  if (!use_id_map_) {
+    if (pkey >= UINT32_MAX) return IndexError_InvalidArgument;
+    return add_with_id_impl(static_cast<uint32_t>(pkey), query, qmeta, context);
+  }
+  if (pkey == kInvalidKey) return IndexError_InvalidArgument;
   int ret = check_params(query, qmeta);
   if (ailego_unlikely(ret != 0)) {
     return ret;
@@ -1125,6 +1151,7 @@ int HnswStreamer::add_impl(uint64_t pkey, const void *query,
     LOG_ERROR("Cast context to HnswContext failed");
     return IndexError_Cast;
   }
+  prepare_write();
   if (ctx->magic() != magic_) {
     //! context is created by another searcher or streamer
     ret = update_context(ctx);
@@ -1133,17 +1160,10 @@ int HnswStreamer::add_impl(uint64_t pkey, const void *query,
     }
   }
 
-  if (ailego_unlikely(entity_->doc_cnt() >= docs_soft_limit_)) {
-    if (entity_->doc_cnt() >= docs_hard_limit_) {
-      LOG_ERROR("Current docs %u exceed [%s]", entity_->doc_cnt(),
-                PARAM_HNSW_STREAMER_DOCS_HARD_LIMIT.c_str());
-      const std::lock_guard<std::mutex> lk(mutex_);
-      (*stats_.mutable_discarded_count())++;
-      return IndexError_IndexFull;
-    } else {
-      LOG_WARN("Current docs %u exceed [%s]", entity_->doc_cnt(),
-               PARAM_HNSW_STREAMER_DOCS_SOFT_LIMIT.c_str());
-    }
+  const auto slots = entity_->slot_count();
+  if (ailego_unlikely(slots >= docs_soft_limit_)) {
+    LOG_WARN("Current docs %zu exceed [%s]", slots,
+             PARAM_HNSW_STREAMER_DOCS_SOFT_LIMIT.c_str());
   }
   if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
     LOG_ERROR("Cannot add vector while dumping index");
@@ -1154,7 +1174,7 @@ int HnswStreamer::add_impl(uint64_t pkey, const void *query,
 
   ctx->clear();
   bind_add_dist_space(ctx);
-  ctx->check_need_adjuct_ctx(entity_->doc_cnt());
+  ctx->check_need_adjuct_ctx(slots);
 
   //! use the original vector from provider as the build query
   IndexStorage::MemoryBlock original_query_block;
@@ -1335,7 +1355,7 @@ int HnswStreamer::search_candidates_impl(
 
 void HnswStreamer::print_debug_info() {
   for (node_id_t id = 0; id < entity_->doc_cnt(); ++id) {
-    if (entity_->get_key(id) == kInvalidKey) {
+    if (!entity_->contains_node(id)) {
       continue;
     }
     Neighbors neighbours = entity_->get_neighbors(0, id);
@@ -1394,27 +1414,24 @@ int HnswStreamer::search_bf_impl(
       return IndexError_InvalidArgument;
     }
 
-    std::function<std::string(node_id_t)> group_by = [&](node_id_t id) {
-      return ctx->group_by()(entity_->get_key(id));
-    };
-
     for (size_t q = 0; q < count; ++q) {
       ctx->reset_query(query, meta_);
       ctx->group_topk_heaps().clear();
 
       for (node_id_t id = 0; id < entity_->doc_cnt(); ++id) {
-        if (entity_->get_key(id) == kInvalidKey) {
-          continue;
-        }
+        key_t key;
+        const int key_status = entity_->read_key(id, &key);
+        if (key_status != 0) return key_status;
+        if (key == kInvalidKey) continue;
 
-        if (!ctx->filter().is_valid() || !ctx->filter()(entity_->get_key(id))) {
+        if (!ctx->filter().is_valid() || !ctx->filter()(key)) {
           dist_t dist;
           if (!ctx->try_batch_dist(id, dist, skip_missing_vectors)) {
             if (ctx->error()) return IndexError_Runtime;
             continue;
           }
 
-          std::string group_id = group_by(id);
+          std::string group_id = ctx->group_by()(key);
 
           auto &topk_heap = ctx->group_topk_heaps()[group_id];
           if (topk_heap.empty()) {
@@ -1436,11 +1453,12 @@ int HnswStreamer::search_bf_impl(
       ctx->reset_query(query, meta_);
       topk.clear();
       for (node_id_t id = 0; id < entity_->doc_cnt(); ++id) {
-        if (entity_->get_key(id) == kInvalidKey) {
-          continue;
-        }
+        key_t key;
+        const int key_status = entity_->read_key(id, &key);
+        if (key_status != 0) return key_status;
+        if (key == kInvalidKey) continue;
 
-        if (!filter.is_valid() || !filter(entity_->get_key(id))) {
+        if (!filter.is_valid() || !filter(key)) {
           dist_t dist;
           if (!ctx->try_batch_dist(id, dist, skip_missing_vectors)) {
             if (ctx->error()) return IndexError_Runtime;
@@ -1503,33 +1521,31 @@ int HnswStreamer::search_bf_by_p_keys_impl(
       return IndexError_InvalidArgument;
     }
 
-    std::function<std::string(node_id_t)> group_by = [&](node_id_t id) {
-      return ctx->group_by()(entity_->get_key(id));
-    };
-
     for (size_t q = 0; q < count; ++q) {
       ctx->reset_query(query, meta_);
       ctx->group_topk_heaps().clear();
 
       for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
         uint64_t pk = p_keys[q][idx];
-        if (!ctx->filter().is_valid() || !ctx->filter()(pk)) {
-          node_id_t id = entity_->get_id(pk);
-          if (id != kInvalidNodeId) {
-            dist_t dist;
-            if (!ctx->try_batch_dist(id, dist, skip_missing_vectors)) {
-              if (ctx->error()) return IndexError_Runtime;
-              continue;
-            }
-            std::string group_id = group_by(id);
-
-            auto &topk_heap = ctx->group_topk_heaps()[group_id];
-            if (topk_heap.empty()) {
-              topk_heap.limit(ctx->group_topk());
-            }
-            topk_heap.emplace(id, dist);
-          }
+        node_id_t id;
+        const int key_status = entity_->get_id(pk, &id);
+        if (key_status != 0) return key_status;
+        if (id == kInvalidNodeId ||
+            (ctx->filter().is_valid() && ctx->filter()(pk))) {
+          continue;
         }
+        dist_t dist;
+        if (!ctx->try_batch_dist(id, dist, skip_missing_vectors)) {
+          if (ctx->error()) return IndexError_Runtime;
+          continue;
+        }
+        std::string group_id = ctx->group_by()(pk);
+
+        auto &topk_heap = ctx->group_topk_heaps()[group_id];
+        if (topk_heap.empty()) {
+          topk_heap.limit(ctx->group_topk());
+        }
+        topk_heap.emplace(id, dist);
       }
       ctx->topk_to_result(q);
       query = static_cast<const char *>(query) +
@@ -1545,17 +1561,18 @@ int HnswStreamer::search_bf_by_p_keys_impl(
       topk.clear();
       for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
         key_t pk = p_keys[q][idx];
-        if (!filter.is_valid() || !filter(pk)) {
-          node_id_t id = entity_->get_id(pk);
-          if (id != kInvalidNodeId) {
-            dist_t dist;
-            if (!ctx->try_batch_dist(id, dist, skip_missing_vectors)) {
-              if (ctx->error()) return IndexError_Runtime;
-              continue;
-            }
-            topk.emplace(id, dist);
-          }
+        node_id_t id;
+        const int key_status = entity_->get_id(pk, &id);
+        if (key_status != 0) return key_status;
+        if (id == kInvalidNodeId || (filter.is_valid() && filter(pk))) {
+          continue;
         }
+        dist_t dist;
+        if (!ctx->try_batch_dist(id, dist, skip_missing_vectors)) {
+          if (ctx->error()) return IndexError_Runtime;
+          continue;
+        }
+        topk.emplace(id, dist);
       }
       ctx->topk_to_result(q);
       query = static_cast<const char *>(query) +
@@ -1571,6 +1588,16 @@ int HnswStreamer::search_bf_by_p_keys_impl(
   return 0;
 }
 
+
+int HnswStreamer::reserve_slots(uint32_t count, bool require_growth) {
+  if (state_ != STATE_OPENED) return IndexError_NoReady;
+  if (read_only_) return IndexError_Unsupported;
+  prepare_write();
+  if (!shared_mutex_.try_lock_shared()) return IndexError_Unsupported;
+  AILEGO_DEFER([&]() { shared_mutex_.unlock_shared(); });
+  if (count == 0) return require_growth ? IndexError_InvalidArgument : 0;
+  return entity_->add_vector_with_id(0, count - 1, nullptr, require_growth);
+}
 
 INDEX_FACTORY_REGISTER_STREAMER(HnswStreamer);
 

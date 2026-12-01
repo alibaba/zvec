@@ -15,6 +15,7 @@
 
 #include <utility>
 #include <zvec/core/framework/index_framework.h>
+#include "utility/document_slot_mapping.h"
 #include "diskann_read_memory.h"
 
 namespace zvec {
@@ -177,6 +178,19 @@ class DiskAnnEntity {
 
   //! Get primary key of the node id
   virtual diskann_key_t get_key(diskann_id_t id) const = 0;
+  //! Physical addressable slots; equals the real count when no NULL-gap
+  //! mapping.
+  virtual size_t slot_count() const {
+    return doc_cnt();
+  }
+  virtual int read_slot_id(size_t slot, diskann_id_t *id,
+                           LegacyDocumentSlotCursor &) const {
+    if (!id) return IndexError_InvalidArgument;
+    *id = kInvalidId;
+    if (slot >= slot_count()) return IndexError_OutOfRange;
+    *id = static_cast<diskann_id_t>(slot);
+    return 0;
+  }
 
   virtual int read_key(diskann_id_t id, diskann_key_t *key) const {
     if (!key || id >= doc_cnt()) return IndexError_InvalidArgument;
@@ -212,8 +226,13 @@ class DiskAnnEntity {
     return pq_meta_.chunk_num;
   }
 
+  //! Physical graph nodes, including deleted nodes in legacy indexes.
   uint64_t doc_cnt() const {
     return meta_header_.doc_cnt;
+  }
+
+  size_t vector_count() const {
+    return doc_cnt() - deleted_count_;
   }
 
   uint64_t *mutable_doc_cnt() {
@@ -254,6 +273,7 @@ class DiskAnnEntity {
   constexpr static uint32_t kRevision = 0U;
 
  protected:
+  size_t deleted_count_{0};
   DiskAnnMetaHeader meta_header_{};
   DiskAnnPqMeta pq_meta_{};
 };

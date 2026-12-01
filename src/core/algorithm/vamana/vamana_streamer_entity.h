@@ -17,6 +17,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <ailego/parallel/lock.h>
 #include <ailego/utility/memory_helper.h>
 #include <sparsehash/dense_hash_map>
@@ -24,6 +25,8 @@
 #include <zvec/core/framework/index_framework.h>
 #include "algorithm/hnsw/hnsw_chunk.h"
 #include "algorithm/hnsw/hnsw_entity.h"  // MmapMemoryBlock, BufferPoolMemoryBlock, NeighborsT
+#include "utility/live_vector_count.h"
+#include "utility/node_key_map.h"
 #include "vamana_entity.h"
 #include "vamana_params.h"
 
@@ -46,6 +49,19 @@ class VamanaStreamerEntity : public VamanaEntity {
   int cleanup() override;
   const VamanaEntity::Pointer clone() const override;
   key_t get_key(node_id_t id) const override;
+  int read_key(node_id_t id, key_t *key) const override;
+
+  size_t slot_count() const {
+    std::shared_lock lock(mutex_);
+    return VamanaEntity::slot_count();
+  }
+
+  size_t vector_count() const {
+    std::shared_lock lock(mutex_);
+    return vector_count_.get(static_cast<const VamanaEntity &>(*this));
+  }
+
+  virtual key_t read_node_key(node_id_t id) const;
   const void *get_vector(node_id_t id) const override;
   const void *get_extra_values(node_id_t id) const override;
   int get_vector(const node_id_t id,
@@ -58,7 +74,8 @@ class VamanaStreamerEntity : public VamanaEntity {
   const Neighbors get_neighbors(node_id_t id) const override;
 
   int add_vector(key_t key, const void *vec, node_id_t *id) override;
-  int add_vector_with_id(node_id_t id, const void *vec) override;
+  int add_vector_with_id(node_id_t id, const void *vec,
+                         bool require_growth = false) override;
   int update_neighbors(
       node_id_t id,
       const std::vector<std::pair<node_id_t, dist_t>> &neighbors) override;
@@ -88,7 +105,15 @@ class VamanaStreamerEntity : public VamanaEntity {
   }
 
   void set_use_key_info_map(bool use_id_map) {
-    use_key_info_map_ = use_id_map;
+    key_map_.set_enabled(use_id_map);
+  }
+
+  key_t key_of_existing_node(node_id_t id) const override {
+    return key_map_.enabled() ? read_node_key(id) : id;
+  }
+
+  key_t key_of_existing_node_typed(node_id_t id) const {
+    return key_map_.enabled() ? read_node_key(id) : id;
   }
 
  public:
@@ -96,20 +121,42 @@ class VamanaStreamerEntity : public VamanaEntity {
   ~VamanaStreamerEntity() override;
 
   const void *get_vector_by_key(key_t key) const override {
-    auto id = get_id(key);
-    return id == kInvalidNodeId ? nullptr : get_vector(id);
+    std::shared_lock lock(mutex_);
+    node_id_t id;
+    if (key_map_.lookup(*this, key, &id) != 0 || id == kInvalidNodeId)
+      return nullptr;
+    return get_vector(id);
   }
 
-  int get_vector_by_key(const key_t key,
+  int get_vector_by_key(key_t key,
                         IndexStorage::MemoryBlock &block) const override {
-    auto id = get_id(key);
-    if (id != kInvalidNodeId) {
-      return get_vector(id, block);
-    }
-    return IndexError_InvalidArgument;
+    std::shared_lock lock(mutex_);
+    node_id_t id;
+    const int ret = key_map_.lookup(*this, key, &id);
+    if (ret != 0) return ret;
+    return id == kInvalidNodeId ? IndexError_InvalidArgument
+                                : get_vector(id, block);
+  }
+
+  const void *get_vector_by_id(node_id_t id) const {
+    std::shared_lock lock(mutex_);
+    return contains_node(id) ? get_vector(id) : nullptr;
+  }
+
+  int get_vector_by_id(node_id_t id, IndexStorage::MemoryBlock &block) const {
+    std::shared_lock lock(mutex_);
+    if (id >= doc_cnt()) return IndexError_NoExist;
+    key_t key;
+    const int ret = read_key(id, &key);
+    if (ret != 0) return ret;
+    return key == kInvalidKey ? IndexError_NoExist : get_vector(id, block);
   }
 
   int init(size_t max_doc_cnt);
+
+  void set_docs_hard_limit(size_t limit) {
+    docs_hard_limit_ = limit;
+  }
   int flush(uint64_t checkpoint);
   int open(IndexStorage::Pointer stg, uint64_t max_index_size, bool check_crc);
   int close();
@@ -134,15 +181,9 @@ class VamanaStreamerEntity : public VamanaEntity {
     get_vector_enabled_ = val;
   }
 
-  inline node_id_t get_id(key_t key) const {
-    if (use_key_info_map_) {
-      keys_map_lock_->lock_shared();
-      auto it = keys_map_->find(key);
-      node_id_t id = it == keys_map_->end() ? kInvalidNodeId : it->second;
-      keys_map_lock_->unlock_shared();
-      return id;
-    }
-    return key;
+  int get_id(key_t key, node_id_t *id) const {
+    std::shared_lock lock(mutex_);
+    return key_map_.lookup(*this, key, id);
   }
 
   // --- Typed access methods for hot-path optimization ---
@@ -184,9 +225,7 @@ class VamanaStreamerEntity : public VamanaEntity {
   //! Clone constructor, used by clone method in subclasses
   VamanaStreamerEntity(IndexStreamer::Stats &stats, const VamanaHeader &hd,
                        size_t chunk_size, uint32_t node_index_mask_bits,
-                       bool get_vector_enabled, bool use_key_info_map,
-                       std::shared_ptr<ailego::SharedMutex> &keys_map_lock,
-                       const HashMapPointer<key_t, node_id_t> &keys_map,
+                       bool get_vector_enabled, const NodeKeyMap &key_map,
                        std::vector<Chunk::Pointer> &&node_chunks,
                        const ChunkBroker::Pointer &broker)
       : stats_(stats),
@@ -195,9 +234,7 @@ class VamanaStreamerEntity : public VamanaEntity {
         node_cnt_per_chunk_(1UL << node_index_mask_bits_),
         node_index_mask_(node_cnt_per_chunk_ - 1),
         get_vector_enabled_(get_vector_enabled),
-        use_key_info_map_(use_key_info_map),
-        keys_map_lock_(keys_map_lock),
-        keys_map_(keys_map),
+        key_map_(key_map),
         broker_(broker),
         node_chunks_(std::move(node_chunks)) {
     *mutable_header() = hd;
@@ -320,7 +357,9 @@ class VamanaStreamerEntity : public VamanaEntity {
 
  protected:
   IndexStreamer::Stats &stats_;
-  std::mutex mutex_{};
+  mutable std::shared_mutex mutex_{};
+  LiveVectorCount vector_count_;
+  size_t docs_hard_limit_{UINT32_MAX};
   size_t max_index_size_{0UL};
   uint32_t chunk_size_{kDefaultChunkSize};
   uint32_t node_index_mask_bits_{0U};
@@ -328,10 +367,8 @@ class VamanaStreamerEntity : public VamanaEntity {
   uint32_t node_index_mask_{0U};
   uint32_t neighbor_size_{0U};
   bool get_vector_enabled_{false};
-  bool use_key_info_map_{true};
 
-  mutable std::shared_ptr<ailego::SharedMutex> keys_map_lock_;
-  HashMapPointer<key_t, node_id_t> keys_map_;
+  NodeKeyMap key_map_;
 
   ChunkBroker::Pointer broker_;
 
@@ -429,7 +466,6 @@ inline int VamanaStreamerEntity::get_vector_typed<BufferPoolMemoryBlock>(
 template <>
 inline key_t VamanaStreamerEntity::get_key_typed<MmapMemoryBlock>(
     node_id_t id) const {
-  if (!use_key_info_map_) return id;
   auto loc = get_key_chunk_loc(id);
   ailego_assert_with(loc.first < node_chunks_.size(), "invalid chunk idx");
   IndexStorage::MemoryBlock ptr;
@@ -444,7 +480,6 @@ inline key_t VamanaStreamerEntity::get_key_typed<MmapMemoryBlock>(
 template <>
 inline key_t VamanaStreamerEntity::get_key_typed<BufferPoolMemoryBlock>(
     node_id_t id) const {
-  if (!use_key_info_map_) return id;
   auto loc = get_key_chunk_loc(id);
   ailego_assert_with(loc.first < node_chunks_.size(), "invalid chunk idx");
   IndexStorage::MemoryBlock key_block;
@@ -499,7 +534,6 @@ class VamanaMmapStreamerEntity : public VamanaStreamerEntity {
   }
 
   ailego_force_inline key_t get_key_typed(node_id_t id) const {
-    if (!use_key_info_map_) return id;
     uint32_t chunk_idx = id >> node_index_mask_bits_;
     uint32_t offset = (id & node_index_mask_) * node_size() + vector_size();
     const char *base = get_node_chunk_base(chunk_idx);
@@ -639,16 +673,19 @@ class VamanaContiguousStreamerEntity : public VamanaMmapStreamerEntity {
     return VamanaMmapStreamerEntity::add_vector(key, vec, id);
   }
 
-  int add_vector_with_id(node_id_t id, const void *vec) override {
+  int add_vector_with_id(node_id_t id, const void *vec,
+                         bool require_growth = false) override {
     if (ailego_unlikely(is_contiguous())) degrade_to_mmap();
-    return VamanaMmapStreamerEntity::add_vector_with_id(id, vec);
+    return VamanaMmapStreamerEntity::add_vector_with_id(id, vec,
+                                                        require_growth);
   }
 
-  key_t get_key(node_id_t id) const override {
-    if (ailego_likely(graph_base_ != nullptr && id < graph_capacity_)) {
-      return use_key_info_map_ ? packed_key(id) : id;
+  int read_key(node_id_t id, key_t *key) const override {
+    if (has_packed_key_snapshot_ && id < graph_capacity_) {
+      *key = key_map_.key_for_slot(id, packed_key(id));
+      return 0;
     }
-    return VamanaMmapStreamerEntity::get_key(id);
+    return VamanaMmapStreamerEntity::read_key(id, key);
   }
 
   const Neighbors get_neighbors(node_id_t id) const override {
@@ -689,7 +726,7 @@ class VamanaContiguousStreamerEntity : public VamanaMmapStreamerEntity {
 
   ailego_force_inline key_t get_key_typed(node_id_t id) const {
     if (ailego_likely(graph_base_ != nullptr && id < graph_capacity_)) {
-      return use_key_info_map_ ? packed_key(id) : id;
+      return packed_key(id);
     }
     return VamanaMmapStreamerEntity::get_key_typed(id);
   }
@@ -761,6 +798,9 @@ class VamanaContiguousStreamerEntity : public VamanaMmapStreamerEntity {
   char *graph_base_{nullptr};
   size_t graph_stride_{0};
   uint32_t graph_capacity_{0};
+  // Only a query clone owns a fixed graph generation. Live key reads must
+  // use the backing chunks while a first write releases the packed arrays.
+  bool has_packed_key_snapshot_{false};
 
   //! Optional packed trailing record metadata, such as UniformUint8's norm.
   std::shared_ptr<char> extra_values_memory_{};

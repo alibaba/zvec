@@ -65,6 +65,7 @@ int HnswSparseStreamer::init(const IndexMeta &imeta,
   params.get(PARAM_HNSW_SPARSE_STREAMER_CHECK_CRC_ENABLE, &check_crc_enabled_);
 
   params.get(PARAM_HNSW_SPARSE_STREAMER_CHUNK_SIZE, &chunk_size_);
+  params.get(PARAM_HNSW_SPARSE_STREAMER_USE_ID_MAP, &use_id_map_);
   params.get(PARAM_HNSW_SPARSE_STREAMER_FILTER_SAME_KEY, &filter_same_key_);
   params.get(PARAM_HNSW_SPARSE_STREAMER_GET_VECTOR_ENABLE,
              &get_vector_enabled_);
@@ -177,10 +178,12 @@ int HnswSparseStreamer::init(const IndexMeta &imeta,
   entity_.set_chunk_size(chunk_size_);
   entity_.set_filter_same_key(filter_same_key_);
   entity_.set_get_vector(get_vector_enabled_);
+  entity_.set_use_id_map(use_id_map_);
   entity_.set_min_neighbor_cnt(min_neighbor_cnt_);
 
   entity_.set_sparse_meta_size(HnswSparseEntity::kSparseMetaSize);
   entity_.set_sparse_unit_size(meta_.unit_size());
+  entity_.set_docs_hard_limit(docs_hard_limit_);
 
   int ret = entity_.init(max_index_size_, docs_hard_limit_);
   if (ret != 0) {
@@ -436,6 +439,8 @@ int HnswSparseStreamer::add_with_id_impl(uint32_t id,
                                          const void *sparse_query,
                                          const IndexQueryMeta &qmeta,
                                          Context::Pointer &context) {
+  if (id == UINT32_MAX) return IndexError_InvalidArgument;
+
   int ret = check_params(qmeta);
   if (ailego_unlikely(ret != 0)) {
     return ret;
@@ -462,17 +467,10 @@ int HnswSparseStreamer::add_with_id_impl(uint32_t id,
     }
   }
 
-  if (ailego_unlikely(entity_.doc_cnt() >= docs_soft_limit_)) {
-    if (entity_.doc_cnt() >= docs_hard_limit_) {
-      LOG_ERROR("Current docs %u exceed [%s]", entity_.doc_cnt(),
-                PARAM_HNSW_SPARSE_STREAMER_DOCS_HARD_LIMIT.c_str());
-      const std::lock_guard<std::mutex> lk(mutex_);
-      (*stats_.mutable_discarded_count())++;
-      return IndexError_IndexFull;
-    } else {
-      LOG_WARN("Current docs %u exceed [%s]", entity_.doc_cnt(),
-               PARAM_HNSW_SPARSE_STREAMER_DOCS_SOFT_LIMIT.c_str());
-    }
+  const auto slots = entity_.slot_count();
+  if (ailego_unlikely(id >= slots && slots >= docs_soft_limit_)) {
+    LOG_WARN("Current docs %zu exceed [%s]", slots,
+             PARAM_HNSW_SPARSE_STREAMER_DOCS_SOFT_LIMIT.c_str());
   }
   if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
     LOG_ERROR("Cannot add vector while dumping index");
@@ -490,7 +488,7 @@ int HnswSparseStreamer::add_with_id_impl(uint32_t id,
                                    sparse_query_buffer);
 
   ctx->reset_query(sparse_query_buffer.data());
-  ctx->check_need_adjuct_ctx(entity_.doc_cnt());
+  ctx->check_need_adjuct_ctx(slots);
 
   level_t level = alg_->get_random_level();
   ret =
@@ -523,6 +521,13 @@ int HnswSparseStreamer::add_impl(uint64_t pkey, const uint32_t sparse_count,
                                  const void *sparse_query,
                                  const IndexQueryMeta &qmeta,
                                  Context::Pointer &context) {
+  if (pkey == UINT64_MAX) return IndexError_InvalidArgument;
+  if (!use_id_map_) {
+    if (pkey >= UINT32_MAX) return IndexError_InvalidArgument;
+    return add_with_id_impl(static_cast<uint32_t>(pkey), sparse_count,
+                            sparse_indices, sparse_query, qmeta, context);
+  }
+
   int ret = check_params(qmeta);
   if (ailego_unlikely(ret != 0)) {
     return ret;
@@ -549,17 +554,10 @@ int HnswSparseStreamer::add_impl(uint64_t pkey, const uint32_t sparse_count,
     }
   }
 
-  if (ailego_unlikely(entity_.doc_cnt() >= docs_soft_limit_)) {
-    if (entity_.doc_cnt() >= docs_hard_limit_) {
-      LOG_ERROR("Current docs %u exceed [%s]", entity_.doc_cnt(),
-                PARAM_HNSW_SPARSE_STREAMER_DOCS_HARD_LIMIT.c_str());
-      const std::lock_guard<std::mutex> lk(mutex_);
-      (*stats_.mutable_discarded_count())++;
-      return IndexError_IndexFull;
-    } else {
-      LOG_WARN("Current docs %u exceed [%s]", entity_.doc_cnt(),
-               PARAM_HNSW_SPARSE_STREAMER_DOCS_SOFT_LIMIT.c_str());
-    }
+  const auto slots = entity_.slot_count();
+  if (ailego_unlikely(slots >= docs_soft_limit_)) {
+    LOG_WARN("Current docs %zu exceed [%s]", slots,
+             PARAM_HNSW_SPARSE_STREAMER_DOCS_SOFT_LIMIT.c_str());
   }
   if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
     LOG_ERROR("Cannot add vector while dumping index");
@@ -577,7 +575,7 @@ int HnswSparseStreamer::add_impl(uint64_t pkey, const uint32_t sparse_count,
                                    sparse_query_buffer);
 
   ctx->reset_query(sparse_query_buffer.data());
-  ctx->check_need_adjuct_ctx(entity_.doc_cnt());
+  ctx->check_need_adjuct_ctx(slots);
 
   level_t level = alg_->get_random_level();
   node_id_t id;
@@ -742,10 +740,6 @@ int HnswSparseStreamer::search_bf_impl(
       return IndexError_Runtime;
     }
 
-    std::function<std::string(node_id_t)> group_by = [&](node_id_t id) {
-      return ctx->group_by()(entity_.get_key(id));
-    };
-
     for (size_t q = 0; q < count; ++q) {
       std::string sparse_query_buffer;
       SparseUtility::TransSparseFormat(
@@ -756,14 +750,15 @@ int HnswSparseStreamer::search_bf_impl(
       ctx->group_topk_heaps().clear();
 
       for (node_id_t id = 0; id < entity_.doc_cnt(); ++id) {
-        if (entity_.get_key(id) == kInvalidKey) {
-          continue;
-        }
+        key_t key;
+        const int key_status = entity_.read_key(id, &key);
+        if (key_status != 0) return key_status;
+        if (key == kInvalidKey) continue;
 
-        if (!ctx->filter().is_valid() || !ctx->filter()(entity_.get_key(id))) {
+        if (!ctx->filter().is_valid() || !ctx->filter()(key)) {
           dist_t dist = ctx->dist_calculator().dist(id);
 
-          std::string group_id = group_by(id);
+          std::string group_id = ctx->group_by()(key);
 
           auto &topk_heap = ctx->group_topk_heaps()[group_id];
           if (topk_heap.empty()) {
@@ -791,11 +786,12 @@ int HnswSparseStreamer::search_bf_impl(
       ctx->reset_query(sparse_query_buffer.data());
       topk.clear();
       for (node_id_t id = 0; id < entity_.doc_cnt(); ++id) {
-        if (entity_.get_key(id) == kInvalidKey) {
-          continue;
-        }
+        key_t key;
+        const int key_status = entity_.read_key(id, &key);
+        if (key_status != 0) return key_status;
+        if (key == kInvalidKey) continue;
 
-        if (!filter.is_valid() || !filter(entity_.get_key(id))) {
+        if (!filter.is_valid() || !filter(key)) {
           dist_t dist = ctx->dist_calculator().dist(id);
           topk.emplace(id, dist);
         }
@@ -866,10 +862,6 @@ int HnswSparseStreamer::search_bf_by_p_keys_impl(
       return IndexError_Runtime;
     }
 
-    std::function<std::string(node_id_t)> group_by = [&](node_id_t id) {
-      return ctx->group_by()(entity_.get_key(id));
-    };
-
     for (size_t q = 0; q < count; ++q) {
       std::string sparse_query_buffer;
       SparseUtility::TransSparseFormat(
@@ -881,20 +873,22 @@ int HnswSparseStreamer::search_bf_by_p_keys_impl(
 
       for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
         uint64_t pk = p_keys[q][idx];
-        if (!ctx->filter().is_valid() || !ctx->filter()(pk)) {
-          node_id_t id = entity_.get_id(pk);
-          if (id != kInvalidNodeId) {
-            dist_t dist = ctx->dist_calculator().dist(id);
-
-            std::string group_id = group_by(id);
-
-            auto &topk_heap = ctx->group_topk_heaps()[group_id];
-            if (topk_heap.empty()) {
-              topk_heap.limit(ctx->group_topk());
-            }
-            topk_heap.emplace(id, dist);
-          }
+        node_id_t id;
+        const int key_status = entity_.get_id(pk, &id);
+        if (key_status != 0) return key_status;
+        if (id == kInvalidNodeId ||
+            (ctx->filter().is_valid() && ctx->filter()(pk))) {
+          continue;
         }
+        dist_t dist = ctx->dist_calculator().dist(id);
+
+        std::string group_id = ctx->group_by()(pk);
+
+        auto &topk_heap = ctx->group_topk_heaps()[group_id];
+        if (topk_heap.empty()) {
+          topk_heap.limit(ctx->group_topk());
+        }
+        topk_heap.emplace(id, dist);
       }
       ctx->topk_to_result(q);
 
@@ -916,13 +910,14 @@ int HnswSparseStreamer::search_bf_by_p_keys_impl(
       topk.clear();
       for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
         key_t pk = p_keys[q][idx];
-        if (!filter.is_valid() || !filter(pk)) {
-          node_id_t id = entity_.get_id(pk);
-          if (id != kInvalidNodeId) {
-            dist_t dist = ctx->dist_calculator().dist(id);
-            topk.emplace(id, dist);
-          }
+        node_id_t id;
+        const int key_status = entity_.get_id(pk, &id);
+        if (key_status != 0) return key_status;
+        if (id == kInvalidNodeId || (filter.is_valid() && filter(pk))) {
+          continue;
         }
+        dist_t dist = ctx->dist_calculator().dist(id);
+        topk.emplace(id, dist);
       }
       ctx->topk_to_result(q);
 
@@ -955,6 +950,15 @@ void HnswSparseStreamer::print_debug_info() {
   }
 
   // entity_.print_key_map();
+}
+
+
+int HnswSparseStreamer::reserve_slots(uint32_t count, bool require_growth) {
+  if (state_ != STATE_OPENED) return IndexError_NoReady;
+  if (!shared_mutex_.try_lock_shared()) return IndexError_Unsupported;
+  AILEGO_DEFER([&]() { shared_mutex_.unlock_shared(); });
+  if (count == 0) return require_growth ? IndexError_InvalidArgument : 0;
+  return entity_.add_vector_with_id(0, count - 1, {}, 0, true, require_growth);
 }
 
 INDEX_FACTORY_REGISTER_STREAMER(HnswSparseStreamer);

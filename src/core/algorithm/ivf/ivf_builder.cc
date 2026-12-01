@@ -256,6 +256,7 @@ int IVFBuilder::cleanup() {
   stats_.set_trained_costtime(0u);
   stats_.set_trained_count(0u);
 
+  external_slots_ = {};
   centroid_num_vec_.clear();
   cluster_class_.clear();
   converter_class_.clear();
@@ -451,6 +452,10 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     }
   }
 
+  const size_t slot_count = holder->slot_count();
+  if (slot_count > UINT32_MAX) return IndexError_Overflow;
+  int slot_status = ReadExternalVectorSlots(holder, &external_slots_);
+  if (slot_status != 0) return slot_status;
   holder_.reset();
   source_reader_.reset();
   source_holder_.reset();
@@ -535,6 +540,9 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   }
 
   labels_.resize(centroid_index_->centroids_count());
+  converted_holder->set_slot_count(slot_count);
+  if (source_holder_) source_holder_->set_slot_count(slot_count);
+  if (holder_) holder_->set_slot_count(slot_count);
   int ret = this->build_label_index(threads.get(), converted_holder);
   ivf_check_with_msg(ret, "Failed to build index for %s",
                      IndexError::What(ret));
@@ -959,7 +967,9 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
     }
   }
 
-  ret = ivf_dumper->dump_inverted_vector_finished();
+  ret = ivf_dumper->dump_inverted_vector_finished(
+      (source_holder_ ? source_holder_ : holder_)->slot_count(),
+      external_slots_);
   ivf_check_error_code(ret);
 
   ret = ivf_dumper->dump_quantizer_params(quantizers_);

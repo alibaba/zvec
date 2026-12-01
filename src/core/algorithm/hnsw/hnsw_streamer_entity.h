@@ -26,6 +26,8 @@
 #include <sparsehash/dense_hash_set>
 #include <zvec/ailego/container/heap.h>
 #include <zvec/core/framework/index_framework.h>
+#include "utility/live_vector_count.h"
+#include "utility/node_key_map.h"
 #include "hnsw_chunk.h"
 #include "hnsw_entity.h"
 #include "hnsw_index_hash.h"
@@ -56,6 +58,19 @@ class HnswStreamerEntity : public HnswEntity {
 
   //! Get primary key of the node id
   key_t get_key(node_id_t id) const override;
+  int read_key(node_id_t id, key_t *key) const override;
+
+  size_t slot_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return HnswEntity::slot_count();
+  }
+
+  size_t vector_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return vector_count_.get(static_cast<const HnswEntity &>(*this));
+  }
+
+  virtual key_t read_node_key(node_id_t id) const;
 
   //! Get vector feature data by key
   const void *get_vector(node_id_t id) const override;
@@ -84,7 +99,8 @@ class HnswStreamerEntity : public HnswEntity {
                  node_id_t *id) override;
 
   //! Add vector and id to hnsw entity
-  int add_vector_with_id(level_t level, node_id_t id, const void *vec) override;
+  int add_vector_with_id(level_t level, node_id_t id, const void *vec,
+                         bool require_growth = false) override;
 
   int update_neighbors(
       level_t level, node_id_t id,
@@ -112,8 +128,15 @@ class HnswStreamerEntity : public HnswEntity {
   }
 
   void set_use_key_info_map(bool use_id_map) {
-    use_key_info_map_ = use_id_map;
-    LOG_DEBUG("use_key_info_map_: %d", (int)use_key_info_map_);
+    key_map_.set_enabled(use_id_map);
+  }
+
+  key_t key_of_existing_node(node_id_t id) const override {
+    return key_map_.enabled() ? read_node_key(id) : id;
+  }
+
+  key_t key_of_existing_node_typed(node_id_t id) const {
+    return key_map_.enabled() ? read_node_key(id) : id;
   }
 
  public:
@@ -125,22 +148,37 @@ class HnswStreamerEntity : public HnswEntity {
 
   //! Get vector feature data by key
   const void *get_vector_by_key(key_t key) const override {
-    auto id = get_id(key);
-    return id == kInvalidNodeId ? nullptr : get_vector(id);
+    std::lock_guard lock(mutex_);
+    node_id_t id;
+    if (key_map_.lookup(*this, key, &id) != 0 || id == kInvalidNodeId)
+      return nullptr;
+    return get_vector(id);
   }
 
-  int get_vector_by_key(const key_t key,
+  int get_vector_by_key(key_t key,
                         IndexStorage::MemoryBlock &block) const override {
-    auto id = get_id(key);
-    if (id != kInvalidNodeId) {
-      return get_vector(id, block);
-    } else {
-      return IndexError_InvalidArgument;
-    }
+    std::lock_guard lock(mutex_);
+    node_id_t id;
+    const int ret = key_map_.lookup(*this, key, &id);
+    if (ret != 0) return ret;
+    return id == kInvalidNodeId ? IndexError_NoExist : get_vector(id, block);
+  }
+
+  int get_vector_by_id(node_id_t id, IndexStorage::MemoryBlock &block) const {
+    std::lock_guard lock(mutex_);
+    if (id >= doc_cnt()) return IndexError_NoExist;
+    key_t key;
+    const int ret = read_key(id, &key);
+    if (ret != 0) return ret;
+    return key == kInvalidKey ? IndexError_NoExist : get_vector(id, block);
   }
 
   //! Init entity
   int init(size_t max_doc_cnt);
+
+  void set_docs_hard_limit(size_t limit) {
+    docs_hard_limit_ = limit;
+  }
 
   //! Flush graph entity to disk
   //! return 0 on success, or errCode in failure
@@ -189,31 +227,11 @@ class HnswStreamerEntity : public HnswEntity {
   }
 
   //! Get vector local id by key
-  inline node_id_t get_id(key_t key) const {
-    if (use_key_info_map_) {
-      keys_map_lock_->lock_shared();
-      auto it = keys_map_->find(key);
-      node_id_t id = it == keys_map_->end() ? kInvalidNodeId : it->second;
-      keys_map_lock_->unlock_shared();
-      return id;
-    } else {
-      return key;
-    }
+  int get_id(key_t key, node_id_t *id) const {
+    std::lock_guard lock(mutex_);
+    return key_map_.lookup(*this, key, id);
   }
 
-  void print_key_map() const {
-    std::cout << "key map begins" << std::endl;
-
-    auto iter = keys_map_->begin();
-    while (iter != keys_map_->end()) {
-      std::cout << "key: " << iter->first << ", id: " << iter->second
-                << std::endl;
-      ;
-      iter++;
-    }
-
-    std::cout << "key map ends" << std::endl;
-  }
 
   //! Typed get_neighbors: returns NeighborsT<MemBlock> without runtime
   //! branching on MemoryBlock type. MmapMemoryBlock specialization uses
@@ -279,9 +297,7 @@ class HnswStreamerEntity : public HnswEntity {
       bool filter_same_key, bool get_vector_enabled,
       const NIHashMapPointer &upper_neighbor_index,
       const std::shared_ptr<std::shared_mutex> &upper_neighbor_rw_mutex,
-      std::shared_ptr<ailego::SharedMutex> &keys_map_lock,
-      const HashMapPointer<key_t, node_id_t> &keys_map, bool use_key_info_map,
-      std::vector<Chunk::Pointer> &&node_chunks,
+      const NodeKeyMap &key_map, std::vector<Chunk::Pointer> &&node_chunks,
       std::vector<Chunk::Pointer> &&upper_neighbor_chunks,
       const ChunkBroker::Pointer &broker,
       std::shared_ptr<std::vector<const uint8_t *>> node_bases,
@@ -296,10 +312,8 @@ class HnswStreamerEntity : public HnswEntity {
         upper_neighbor_mask_((1U << upper_neighbor_mask_bits_) - 1),
         filter_same_key_(filter_same_key),
         get_vector_enabled_(get_vector_enabled),
-        use_key_info_map_(use_key_info_map),
         upper_neighbor_index_(upper_neighbor_index),
-        keys_map_lock_(keys_map_lock),
-        keys_map_(keys_map),
+        key_map_(key_map),
         node_chunks_(std::move(node_chunks)),
         upper_neighbor_chunks_(std::move(upper_neighbor_chunks)),
         broker_(broker) {
@@ -617,7 +631,9 @@ class HnswStreamerEntity : public HnswEntity {
 
  protected:
   IndexStreamer::Stats &stats_;
-  std::mutex mutex_{};
+  mutable std::mutex mutex_{};
+  LiveVectorCount vector_count_;
+  size_t docs_hard_limit_{UINT32_MAX};
   //! Guards upper_neighbor_index_ and upper_neighbor_chunks_ against
   //! concurrent reads (find) and writes (insert/emplace_back).
   //! Shared via shared_ptr so all clones synchronize on the SAME mutex.
@@ -636,12 +652,10 @@ class HnswStreamerEntity : public HnswEntity {
   uint32_t upper_neighbor_mask_{0U};
   bool filter_same_key_{false};
   bool get_vector_enabled_{false};
-  bool use_key_info_map_{true};
 
   NIHashMapPointer upper_neighbor_index_{};
 
-  mutable std::shared_ptr<ailego::SharedMutex> keys_map_lock_{};
-  HashMapPointer<key_t, node_id_t> keys_map_{};
+  NodeKeyMap key_map_;
 
   //! the chunks will be changed in searcher, so need mutable
   //! data chunk include: vector, key, level 0 neighbors
@@ -825,9 +839,6 @@ inline int HnswStreamerEntity::get_vector_typed<BufferPoolMemoryBlock>(
 template <>
 inline key_t HnswStreamerEntity::get_key_typed<MmapMemoryBlock>(
     node_id_t id) const {
-  if (!use_key_info_map_) {
-    return id;
-  }
   auto loc = get_key_chunk_loc(id);
   ailego_assert_with(loc.first < node_chunks_.size(), "invalid chunk idx");
   ailego_assert_with(loc.second < node_chunks_[loc.first]->data_size(),
@@ -845,9 +856,6 @@ inline key_t HnswStreamerEntity::get_key_typed<MmapMemoryBlock>(
 template <>
 inline key_t HnswStreamerEntity::get_key_typed<BufferPoolMemoryBlock>(
     node_id_t id) const {
-  if (!use_key_info_map_) {
-    return id;
-  }
   auto loc = get_key_chunk_loc(id);
   ailego_assert_with(loc.first < node_chunks_.size(), "invalid chunk idx");
   ailego_assert_with(loc.second < node_chunks_[loc.first]->data_size(),
@@ -920,9 +928,6 @@ class HnswMmapStreamerEntity : public HnswStreamerEntity {
   }
 
   ailego_force_inline key_t get_key_typed(node_id_t id) const {
-    if (!use_key_info_map_) {
-      return id;
-    }
     uint32_t chunk_idx = id >> node_index_mask_bits_;
     uint32_t offset = (id & node_index_mask_) * node_size() + vector_size();
     const char *base = get_node_chunk_base(chunk_idx);
@@ -1068,10 +1073,11 @@ class HnswContiguousStreamerEntity : public HnswMmapStreamerEntity {
     return HnswMmapStreamerEntity::add_vector(level, key, vec, id);
   }
 
-  int add_vector_with_id(level_t level, node_id_t id,
-                         const void *vec) override {
+  int add_vector_with_id(level_t level, node_id_t id, const void *vec,
+                         bool require_growth = false) override {
     if (ailego_unlikely(is_contiguous())) degrade_to_mmap();
-    return HnswMmapStreamerEntity::add_vector_with_id(level, id, vec);
+    return HnswMmapStreamerEntity::add_vector_with_id(level, id, vec,
+                                                      require_growth);
   }
 
   ailego_force_inline TypedNeighbors get_neighbors_typed(level_t level,
@@ -1119,9 +1125,6 @@ class HnswContiguousStreamerEntity : public HnswMmapStreamerEntity {
 
   ailego_force_inline key_t get_key_typed(node_id_t id) const {
     if (ailego_likely(graph_base_ != nullptr)) {
-      if (!use_key_info_map_) {
-        return id;
-      }
       const char *ptr = graph_base_ + static_cast<size_t>(id) * graph_stride_;
       return *reinterpret_cast<const key_t *>(ptr);
     }

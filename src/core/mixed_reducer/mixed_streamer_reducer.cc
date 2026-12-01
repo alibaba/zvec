@@ -31,6 +31,25 @@ namespace core {
 
 namespace {
 
+bool CanCopyReformedVectors(const IndexMeta &source, const IndexMeta &target) {
+  const auto &name = source.reformer_name();
+  // Uniform scales and storage-backed rotations can differ between indexes.
+  // Only these encodings are defined entirely by the stored layout.
+  const bool stateless =
+      name == "HalfFloatReformer" || name == "HalfFloatSparseReformer" ||
+      name == "RawUint8Reformer" || name == "CosineNormalizeReformer" ||
+      name == "CosineFp32Reformer" || name == "CosineFp16Reformer" ||
+      name == "CosineHalfFloatReformer" || name == "CosineRawFp16Reformer";
+  return stateless && name == target.reformer_name() &&
+         source.reformer_revision() == target.reformer_revision() &&
+         source.reformer_params().empty() && target.reformer_params().empty() &&
+         source.meta_type() == target.meta_type() &&
+         source.data_type() == target.data_type() &&
+         source.dimension() == target.dimension() &&
+         source.unit_size() == target.unit_size() &&
+         source.extra_meta_size() == target.extra_meta_size();
+}
+
 template <IndexMeta::DataType DT, typename T>
 int MaterializeMergedInput(const MergedProviderIndexHolder::Pointer &source,
                            IndexHolder::Pointer *output) {
@@ -78,8 +97,6 @@ int MaterializeMergedInput(const MergedProviderIndexHolder::Pointer &source,
 }  // namespace
 
 int MixedStreamerReducer::init(const ailego::Params &params) {
-  enable_pk_rewrite_ =
-      params.get_as_bool(PARAM_MIXED_STREAMER_REDUCER_ENABLE_PK_REWRITE);
   params.get(PARAM_MIXED_STREAMER_REDUCER_NUM_OF_ADD_THREADS,
              &num_of_add_threads_);
   if (num_of_add_threads_ <= 0) {
@@ -95,9 +112,11 @@ int MixedStreamerReducer::init(const ailego::Params &params) {
 }
 
 int MixedStreamerReducer::cleanup() {
+  last_layout_source_.reset();
   streamers_.clear();
   source_streamers_reformers_.clear();
   merged_holder_.reset();
+  output_base_ = 0;
   if (target_streamer_) {
     target_streamer_->cleanup();
   }
@@ -139,6 +158,12 @@ int MixedStreamerReducer::set_target_streamer_wiht_info(
 int MixedStreamerReducer::feed_streamer_with_reformer(
     IndexStreamer::Pointer streamer, const IndexReformer::Pointer reformer,
     const std::shared_ptr<zvec::turbo::Quantizer> &quantizer) {
+  return feed_streamer(std::move(streamer), reformer, quantizer, false);
+}
+
+int MixedStreamerReducer::feed_streamer(
+    IndexStreamer::Pointer streamer, const IndexReformer::Pointer &reformer,
+    const std::shared_ptr<zvec::turbo::Quantizer> &quantizer, bool slots_only) {
   if (!(state_ == STATE_STREAMER_SET || state_ == STATE_FEED)) {
     LOG_ERROR("Set target streamer or feed before feed");
     return IndexError_Uninitialized;
@@ -151,14 +176,19 @@ int MixedStreamerReducer::feed_streamer_with_reformer(
 
   auto check_datatype = [&](const IndexMeta & /*target_meta*/,
                             const IndexMeta &source_meta) -> bool {
+    // This target reads vectors from its original provider by rewritten ID.
+    // Source payload layouts do not participate in the merge.
+    if (!target_builder_ && target_streamer_quantizer_ &&
+        target_streamer_quantizer_->requires_original_vectors())
+      return true;
     if (target_builder_ && !is_sparse_) {
       // Builders consume decoded vectors. Legacy and Turbo postings can
       // describe different stored types for the same original input type.
       // Validate each decoded record against original_query_meta_ in read_vec.
       return true;
     }
-    if (!streamers_.empty()) {
-      auto &last_meta = streamers_.back()->meta();
+    if (!slots_only && last_layout_source_) {
+      const auto &last_meta = last_layout_source_->meta();
       // Quantizer-encoded sources are dequantized to the original format
       // before the target re-encodes them, so their stored layout may
       // legitimately differ from another source's.
@@ -187,14 +217,7 @@ int MixedStreamerReducer::feed_streamer_with_reformer(
     return IndexError_InvalidArgument;
   }
 
-  if (streamers_.empty()) {
-    is_target_and_source_same_reformer_ =
-        target_streamer_->meta().reformer_name() ==
-            streamer->meta().reformer_name() &&
-        target_streamer_->meta().quantizer_name() ==
-            streamer->meta().quantizer_name();
-  }
-
+  if (!slots_only) last_layout_source_ = streamer;
   streamers_.push_back(streamer);
   source_streamers_reformers_.push_back(reformer);
   source_streamers_quantizers_.push_back(quantizer);
@@ -212,6 +235,7 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
     LOG_ERROR("Thread pool is not set");
     return IndexError_Uninitialized;
   }
+
 
   ailego::ElapsedTime timer;
 
@@ -239,15 +263,15 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
   // TODO: use id instead of key
   // When merging into a non-empty target (e.g. reusing one input as base),
   // append new docs after the existing ones instead of overwriting from 0.
-  uint32_t id_offset = 0;
+  uint64_t id_offset = 0;
   uint32_t next_id = 0;
   if (target_builder_ == nullptr) {
     if (is_sparse_) {
       auto provider = target_streamer_->create_sparse_provider();
-      if (provider) next_id = provider->count();
+      if (provider) next_id = provider->slot_count();
     } else {
       auto provider = target_streamer_->create_provider();
-      if (provider) next_id = provider->count();
+      if (provider) next_id = provider->slot_count();
     }
   }
 
@@ -259,8 +283,15 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
 
     for (size_t i = 0; i < streamers_.size(); i++) {
       // due to filter, producing can't be parallel
-      read_results[i] = read_sparse_vec(i, filter, id_offset, &next_id);
-      id_offset += streamers_[i]->create_sparse_provider()->count();
+      auto provider = streamers_[i]->create_sparse_provider();
+      if (!provider) {
+        read_results[i] = IndexError_Runtime;
+        break;
+      }
+      read_results[i] =
+          read_sparse_vec(i, provider, filter, id_offset, &next_id);
+      if (read_results[i] != 0) break;
+      id_offset += provider->slot_count();
     }
 
     sparse_mt_list_.done();
@@ -282,7 +313,7 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
       if (read_results[i] != 0) {
         break;
       }
-      id_offset += provider->count();
+      id_offset += provider->slot_count();
     }
 
     mt_list_.done();
@@ -306,6 +337,21 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
     return IndexError_Runtime;
   }
 
+  // A NULL tail has no add() call to grow the target's slot range.
+  size_t slots = 0;
+  if (is_sparse_) {
+    auto provider = target_streamer_->create_sparse_provider();
+    if (!provider) return IndexError_Runtime;
+    slots = provider->slot_count();
+  } else {
+    auto provider = target_streamer_->create_provider();
+    if (!provider) return IndexError_Runtime;
+    slots = provider->slot_count();
+  }
+  if (slots < next_id) {
+    const int ret = target_streamer_->reserve_slots(next_id);
+    if (ret != 0) return ret;
+  }
   stats_.set_reduced_costtime(timer.seconds());
   state_ = STATE_REDUCE;
 
@@ -344,7 +390,7 @@ int MixedStreamerReducer::dump(const IndexDumper::Pointer &dumper) {
 int MixedStreamerReducer::read_vec(size_t source_streamer_index,
                                    const IndexProvider::Pointer &provider,
                                    const IndexFilter &filter,
-                                   const uint32_t id_offset,
+                                   const uint64_t id_offset,
                                    uint32_t *next_id) {
   const auto &streamer = streamers_[source_streamer_index];
   const auto &reformer = source_streamers_reformers_[source_streamer_index];
@@ -352,12 +398,10 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
   const IndexQueryMeta source_streamer_query_meta{streamer->meta().data_type(),
                                                   streamer->meta().dimension()};
 
-  bool need_revert = (target_streamer_->meta().reformer_name() !=
-                          streamer->meta().reformer_name() &&
-                      reformer != nullptr);
-  if (target_builder_ && reformer) {
-    need_revert = true;
-  }
+  const bool need_revert =
+      reformer &&
+      (target_builder_ ||
+       !CanCopyReformedVectors(streamer->meta(), target_streamer_->meta()));
 
   // Whether the bytes handed to add_vec are still in the original input
   // format and must be re-encoded (quantized/converted) by the target.
@@ -391,13 +435,14 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
     LOG_ERROR("Source provider is null, index=%zu", source_streamer_index);
     return IndexError_Runtime;
   }
-  IndexProvider::Iterator::Pointer iterator = provider->create_iterator();
+  IndexProvider::Iterator::Pointer iterator = provider->create_slot_iterator();
   if (!iterator) {
     LOG_ERROR("Failed to create source provider iterator, index=%zu",
               source_streamer_index);
     return IndexError_Runtime;
   }
 
+  size_t ordinal = 0;
   const auto originals =
       !target_builder_ && target_streamer_quantizer_ &&
               target_streamer_quantizer_->requires_original_vectors()
@@ -415,8 +460,20 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
     if (iterator->status() != 0) {
       return iterator->status();
     }
-    if (filter(key + (uint64_t)id_offset)) {
+    const auto document_id = key == UINT64_MAX ? ordinal : key;
+    if (document_id > UINT64_MAX - id_offset) return IndexError_Overflow;
+    const bool excluded =
+        merged_holder_ ? !merged_holder_->keep(source_streamer_index, ordinal)
+                       : filter(document_id + id_offset);
+    ++ordinal;
+    if (excluded) {
       (*stats_.mutable_filtered_count())++;
+      iterator->next();
+      continue;
+    }
+    if (*next_id == UINT32_MAX) return IndexError_Overflow;
+    const uint32_t output_id = (*next_id)++;
+    if (key == UINT64_MAX) {
       iterator->next();
       continue;
     }
@@ -425,7 +482,7 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
     IndexStorage::MemoryBlock original_block;
     const void *vector_data;
     if (originals) {
-      int ret = originals->get_vector(*next_id, original_block);
+      int ret = originals->get_vector(output_id, original_block);
       if (ret != 0) return ret;
       vector_data = original_block.data();
     } else {
@@ -483,14 +540,15 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
 
     // TODO: use id instead of key
     if (!mt_list_.produce(
-            VectorItem((*next_id)++, std::move(bytes), needs_convert))) {
+            VectorItem(output_id, std::move(bytes), needs_convert))) {
       LOG_ERROR("Produce vector to queue failed. key[%lu]",
                 (size_t)iterator->key());
       return IndexError_Runtime;
     }
     iterator->next();
   }
-  return iterator->status();
+  if (iterator->status() != 0) return iterator->status();
+  return ordinal == provider->slot_count() ? 0 : IndexError_Mismatch;
 }
 
 void MixedStreamerReducer::add_vec(int *result) {
@@ -584,9 +642,6 @@ void MixedStreamerReducer::add_sparse_vec(int *result) {
       target_streamer_->meta().data_type(),
   };
 
-  auto need_convert = !is_target_and_source_same_reformer_ &&
-                      target_streamer_reformer_ != nullptr;
-
   AILEGO_DEFER([&]() {
     // make producer quit
     sparse_mt_list_.done();
@@ -603,7 +658,8 @@ void MixedStreamerReducer::add_sparse_vec(int *result) {
     auto values = sparse_vector_item.sparse_values_.data();
 
     std::string converted_sparse_values_buffer;
-    if (need_convert) {
+    auto add_meta = target_streamer_query_meta;
+    if (sparse_vector_item.needs_convert_) {
       IndexQueryMeta new_meta;
       if (target_streamer_reformer_->convert(
               sparse_count, indices, values, original_query_meta_,
@@ -613,13 +669,13 @@ void MixedStreamerReducer::add_sparse_vec(int *result) {
         return;
       }
       values = converted_sparse_values_buffer.data();
-      target_streamer_query_meta = new_meta;
+      add_meta = new_meta;
     }
 
     // TODO: use id instead of key
     int ret = target_streamer_->add_with_id_impl(
         (uint32_t)sparse_vector_item.pkey_, sparse_count, indices, values,
-        target_streamer_query_meta, target_streamer_context);
+        add_meta, target_streamer_context);
     if (ret != 0) {
       LOG_ERROR("Insert target streamer failed. ret[%d] reason[%s] pkey[%zu]",
                 ret, IndexError::What(ret), (size_t)sparse_vector_item.pkey_);
@@ -634,27 +690,42 @@ void MixedStreamerReducer::add_sparse_vec(int *result) {
 }
 
 
-int MixedStreamerReducer::read_sparse_vec(size_t source_streamer_index,
-                                          const IndexFilter &filter,
-                                          const uint32_t id_offset,
-                                          uint32_t *next_id) {
+int MixedStreamerReducer::read_sparse_vec(
+    size_t source_streamer_index, const IndexSparseProvider::Pointer &provider,
+    const IndexFilter &filter, const uint64_t id_offset, uint32_t *next_id) {
   const auto &streamer = streamers_[source_streamer_index];
   const auto &reformer = source_streamers_reformers_[source_streamer_index];
   const bool need_revert =
-      !is_target_and_source_same_reformer_ && reformer != nullptr;
+      reformer &&
+      !CanCopyReformedVectors(streamer->meta(), target_streamer_->meta());
+  const bool need_convert =
+      target_streamer_reformer_ && (!reformer || need_revert);
 
-  IndexStreamer::SparseProvider::Pointer provider =
-      streamer->create_sparse_provider();
+  if (!provider) return IndexError_Runtime;
   IndexStreamer::SparseProvider::Iterator::Pointer iterator =
-      provider->create_iterator();
+      provider->create_slot_iterator();
+  if (!iterator) return IndexError_Runtime;
 
+  size_t ordinal = 0;
   while (iterator->is_valid()) {
+    if (iterator->status() != 0) return iterator->status();
     if (stop_flag_ != nullptr && stop_flag_->load(std::memory_order_relaxed)) {
       LOG_DEBUG("read_sparse_vec cancelled.");
       return 0;
     }
-    if (filter(iterator->key() + (uint64_t)id_offset)) {
+    const auto key = iterator->key();
+    if (iterator->status() != 0) return iterator->status();
+    const auto document_id = key == UINT64_MAX ? ordinal : key;
+    if (document_id > UINT64_MAX - id_offset) return IndexError_Overflow;
+    ++ordinal;
+    if (filter(document_id + id_offset)) {
       (*stats_.mutable_filtered_count())++;
+      iterator->next();
+      continue;
+    }
+    if (*next_id == UINT32_MAX) return IndexError_Overflow;
+    const uint32_t output_id = (*next_id)++;
+    if (key == UINT64_MAX) {
       iterator->next();
       continue;
     }
@@ -687,19 +758,21 @@ int MixedStreamerReducer::read_sparse_vec(size_t source_streamer_index,
            sparse_indices.size() * sizeof(uint32_t));
 
     // TODO: use id instead of key
-    if (!sparse_mt_list_.produce(SparseVectorItem((*next_id)++,
-                                                  std::move(sparse_indices),
-                                                  std::move(sparse_values)))) {
+    if (!sparse_mt_list_.produce(
+            SparseVectorItem(output_id, std::move(sparse_indices),
+                             std::move(sparse_values), need_convert))) {
       LOG_ERROR("Produce vector to queue failed. key[%lu]",
                 (size_t)iterator->key());
       return IndexError_Runtime;
     }
     iterator->next();
   }
-  return 0;
+  if (iterator->status() != 0) return iterator->status();
+  return ordinal == provider->slot_count() ? 0 : IndexError_Mismatch;
 }
 
-int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) {
+int MixedStreamerReducer::plan_builder_merge(const IndexFilter &filter) {
+  if (merged_holder_) return 0;
   std::vector<MergedProviderIndexHolder::Source> sources;
   sources.reserve(streamers_.size());
 
@@ -728,15 +801,17 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) {
   }
 
   auto holder = std::make_shared<MergedProviderIndexHolder>(
-      original_query_meta_, std::move(sources));
+      original_query_meta_, std::move(sources), output_base_);
   int ret = holder->init(filter, stop_flag_);
-  if (ret != 0) {
-    LOG_ERROR("Failed to initialize merged provider holder, ret=%d", ret);
-    return ret;
-  }
+  if (ret == 0) merged_holder_ = std::move(holder);
+  return ret;
+}
 
+int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) {
+  int ret = plan_builder_merge(filter);
+  if (ret != 0) return ret;
+  const auto &holder = merged_holder_;
   stats_.set_filtered_count(holder->filtered_count());
-  merged_holder_ = holder;
 
   AILEGO_DEFER([&]() { holder->set_stop_flag(nullptr); });
   IndexHolder::Pointer target_holder = holder;
@@ -766,12 +841,14 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) {
       return ret;
     }
   }
+  target_holder->set_slot_count(holder->slot_count());
   return this->index_build(std::move(target_holder));
 }
 
 int MixedStreamerReducer::index_build(IndexHolder::Pointer target_holder) {
   auto threads =
       std::make_shared<BorrowedSingleQueueIndexThreads>(*thread_pool_);
+  const auto slot_count = target_holder->slot_count();
   if (target_builder_converter_) {
     int ret = core::IndexConverter::TrainAndTransform(target_builder_converter_,
                                                       target_holder, threads);
@@ -787,6 +864,7 @@ int MixedStreamerReducer::index_build(IndexHolder::Pointer target_holder) {
       return core::IndexError_Runtime;
     }
   }
+  target_holder->set_slot_count(slot_count);
   int ret = target_builder_->train(threads, target_holder);
   if (merged_holder_ && merged_holder_->status() != 0) {
     return merged_holder_->status();

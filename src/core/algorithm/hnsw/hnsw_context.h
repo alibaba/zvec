@@ -168,6 +168,8 @@ class HnswContext : public IndexContext {
     }
   }
 
+  int pad_search_results();
+
   inline void topk_to_result() {
     return topk_to_result(0);
   }
@@ -189,12 +191,13 @@ class HnswContext : public IndexContext {
       scores->clear();
       scores->reserve(keys.capacity());
       collect_search_result([&](node_id_t id, dist_t score) {
-        keys.push_back(entity_->get_key(id));
+        keys.push_back(entity_->key_of_existing_node(id));
         scores->push_back(score);
       });
     } else {
-      collect_search_result(
-          [&](node_id_t id, dist_t) { keys.push_back(entity_->get_key(id)); });
+      collect_search_result([&](node_id_t id, dist_t) {
+        keys.push_back(entity_->key_of_existing_node(id));
+      });
     }
   }
 
@@ -218,9 +221,11 @@ class HnswContext : public IndexContext {
       if (fetch_vector_) {
         IndexStorage::MemoryBlock block;
         entity_->get_vector(id, block);
-        results_[idx].emplace_back(entity_->get_key(id), score, id, block);
+        results_[idx].emplace_back(entity_->key_of_existing_node(id), score, id,
+                                   block);
       } else {
-        results_[idx].emplace_back(entity_->get_key(id), score, id);
+        results_[idx].emplace_back(entity_->key_of_existing_node(id), score,
+                                   id);
       }
     });
   }
@@ -228,9 +233,6 @@ class HnswContext : public IndexContext {
  private:
   template <typename Fn>
   void collect_search_result(Fn &&fn) {
-    if (force_padding_topk_) {
-      fill_random_to_topk_full();
-    }
     search_heap_.for_each_sorted(topk_, [&](node_id_t id, dist_t score) {
       if (score > this->threshold()) {
         return false;
@@ -297,10 +299,10 @@ class HnswContext : public IndexContext {
           IndexStorage::MemoryBlock block;
           entity_->get_vector(id, block);
           group_results_[idx][i].mutable_docs()->emplace_back(
-              entity_->get_key(id), score, id, block);
+              entity_->key_of_existing_node(id), score, id, block);
         } else {
           group_results_[idx][i].mutable_docs()->emplace_back(
-              entity_->get_key(id), score, id);
+              entity_->key_of_existing_node(id), score, id);
         }
       }
     }
@@ -647,9 +649,6 @@ class HnswContext : public IndexContext {
   }
 
  private:
-  // Filling random nodes if topk not full
-  void fill_random_to_topk_full();
-
   constexpr static uint32_t kTriggerReserveCnt = 4096UL;
   constexpr static uint32_t kMinReserveDocCnt = 4096UL;
   constexpr static uint32_t kMaxReserveDocCnt = 128 * 1024UL;

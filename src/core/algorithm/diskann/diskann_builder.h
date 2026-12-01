@@ -26,6 +26,10 @@ namespace core {
 
 class DiskAnnBuilder : public IndexBuilder {
  public:
+  size_t slot_count() const override {
+    return holder_ ? holder_->slot_count() : 0;
+  }
+
   //! Constructor
   DiskAnnBuilder() = default;
 
@@ -129,6 +133,7 @@ class DiskAnnBuilder : public IndexBuilder {
   DiskAnnBuilderEntity entity_{};
 
   IndexHolder::Pointer holder_;
+  ExternalVectorSlots external_slots_;
 
   DiskAnnAlgorithm::UPointer algo_;
   DiskAnnQuantizer candidate_quantizer_;

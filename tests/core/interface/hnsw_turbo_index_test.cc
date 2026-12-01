@@ -171,11 +171,11 @@ class TestContiguousVectorSource final
   std::vector<float> data_;
 };
 
-std::vector<std::vector<float>> RandomVectors(size_t count = kVectorCount) {
+std::vector<std::vector<float>> RandomVectors(size_t count = kVectorCount,
+                                              size_t dimension = kDimension) {
   std::mt19937 gen(2026);
   std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-  std::vector<std::vector<float>> vectors(count,
-                                          std::vector<float>(kDimension));
+  std::vector<std::vector<float>> vectors(count, std::vector<float>(dimension));
   for (auto &vector : vectors) {
     float norm = 0.0f;
     for (float &value : vector) {
@@ -1433,6 +1433,57 @@ TEST(HnswBulkMergeTest, PreparesAllContextsBeforeWritesAndPropagatesFailure) {
   }
 }
 
+TEST(HnswBulkMergeTest, ParallelNullableMergePersistsSlotsAndBackfill) {
+  namespace ailego = zvec::ailego;
+  const std::string source_path = "hnsw_parallel_nullable_source.index";
+  const std::string target_path = "hnsw_parallel_nullable_target.index";
+  AILEGO_DEFER([&]() {
+    zvec::test_util::RemoveTestFiles(source_path);
+    zvec::test_util::RemoveTestFiles(target_path);
+  });
+  auto param = MakeParam(MetricType::kL2sq, QuantizerType::kNone);
+  auto source = IndexFactory::CreateAndInitIndex(*param);
+  auto target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, source);
+  ASSERT_NE(nullptr, target);
+  const auto storage = StorageOptions::StorageType::kMMAP;
+  ASSERT_EQ(0, source->open(source_path, {storage, true}));
+  ASSERT_EQ(0, target->open(target_path, {storage, true}));
+
+  constexpr uint32_t slots = 257;
+  auto vectors = RandomVectors(slots);
+  ASSERT_EQ(0, source->add({NullVector{}}, slots - 1));
+  for (uint32_t id = 0; id < slots; id += 3) {
+    ASSERT_EQ(0, source->add({DenseVector{vectors[id].data()}}, id));
+  }
+  ailego::ThreadPool pool(4, false);
+  ASSERT_EQ(0, target->merge({source}, {}, {4, &pool}));
+  ASSERT_EQ(slots, target->get_slot_count());
+  ASSERT_EQ((slots + 2) / 3, target->get_vector_count());
+  ASSERT_EQ(0, source->close());
+  ASSERT_EQ(0, target->add({DenseVector{vectors[1].data()}}, 1));
+  ASSERT_EQ(0, target->close());
+
+  target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, target->open(target_path, {storage, false}));
+  EXPECT_EQ(slots, target->get_doc_count());
+  EXPECT_EQ(slots, target->get_slot_count());
+  EXPECT_EQ((slots + 2) / 3 + 1, target->get_vector_count());
+  for (uint32_t id = 0; id < slots; ++id) {
+    SCOPED_TRACE(id);
+    VectorDataBuffer fetched;
+    if (id % 3 != 0 && id != 1) {
+      EXPECT_NE(0, target->fetch(id, &fetched));
+      continue;
+    }
+    ASSERT_EQ(0, target->fetch(id, &fetched));
+    const auto &bytes = std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+    ASSERT_EQ(kDimension * sizeof(float), bytes.size());
+    EXPECT_EQ(0, std::memcmp(bytes.data(), vectors[id].data(), bytes.size()));
+  }
+  ASSERT_EQ(0, target->close());
+}
+
 TEST(HnswBulkMergeTest, TaskAllocationFailureWaitsBeforeDestroyingContexts) {
   namespace ailego = zvec::ailego;
   BulkContextState state{0, false};
@@ -2292,7 +2343,8 @@ TEST(HnswTurboRabitq,
   auto param = MakeParam(MetricType::kL2sq, QuantizerType::kRabitq);
   auto index = IndexFactory::CreateAndInitIndex(*param);
   ASSERT_NE(nullptr, index);
-  EXPECT_NE(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+  EXPECT_EQ(zvec::core::IndexError_NoReady,
+            index->open(path, {StorageOptions::StorageType::kMMAP, true}));
   EXPECT_EQ(zvec::core::IndexError_NoReady, index->train());
   EXPECT_FALSE(index->is_trained());
   index.reset();
@@ -2302,6 +2354,89 @@ TEST(HnswTurboRabitq,
   param->use_external_vector = false;
   param->quantizer_param = std::make_shared<RabitqQuantizerParam>(10);
   EXPECT_EQ(nullptr, IndexFactory::CreateAndInitIndex(*param));
+}
+
+TEST(HnswTurboRabitq, AllNullOriginalsCanReopenAndTrainOnAppend) {
+  using namespace zvec;
+  ailego::PoolPayloadBudget::get_instance().init(256 * 1024 * 1024);
+  const std::string graph_path = "hnsw_rabitq_nullable.index";
+  const std::string raw_path = "hnsw_rabitq_nullable_raw.index";
+  const std::string append_path = "hnsw_rabitq_nullable_append.index";
+  constexpr uint32_t dimension = 64;
+  const auto vectors = RandomVectors(4, dimension);
+  const auto flat = FlatIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_dimension(dimension)
+                        .build();
+  for (auto mode : {StorageOptions::StorageType::kMMAP,
+                    StorageOptions::StorageType::kBufferPool}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    for (const auto &path : {graph_path, raw_path, append_path})
+      test_util::RemoveTestFiles(path);
+    auto raw = IndexFactory::CreateAndInitIndex(*flat);
+    ASSERT_EQ(0, raw->open(raw_path, {mode, true}));
+    ASSERT_EQ(0, raw->add({NullVector{}}, 3));
+    auto param = MakeParam(MetricType::kL2sq, QuantizerType::kRabitq);
+    param->dimension = dimension;
+    param->provider = raw->create_index_provider();
+    param->provider_meta = core::IndexMeta(core::IndexMeta::DT_FP32, dimension);
+    param->provider_meta.set_metric("SquaredEuclidean", 0, ailego::Params{});
+    auto target = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(graph_path, {mode, true}));
+    ASSERT_EQ(0, target->merge({raw}, {}));
+    ASSERT_EQ(0, target->close());
+
+    auto reopen = MakeDefaultParam(MetricType::kL2sq);
+    reopen->dimension = dimension;
+    target = IndexFactory::CreateAndInitIndex(*reopen);
+    ASSERT_EQ(0, target->open(graph_path, {mode, false, true}));
+    EXPECT_EQ(4U, target->get_slot_count());
+    EXPECT_EQ(0U, target->get_vector_count());
+    EXPECT_TRUE(SearchRows(target.get(), vectors[0], true).empty());
+    ASSERT_EQ(0, target->close());
+
+    // This source supplies keys only. The graph reads the payload from raw.
+    auto source_param = IVFRabitqIndexParamBuilder()
+                            .with_data_type(DataType::DT_FP32)
+                            .with_dimension(dimension)
+                            .with_n_list(1)
+                            .with_total_bits(4)
+                            .with_sample_count(vectors.size())
+                            .build();
+    auto append = IndexFactory::CreateAndInitIndex(*source_param);
+    ASSERT_NE(nullptr, append);
+    ASSERT_EQ(0, append->open(append_path, {mode, true}));
+    AddVectors(append.get(), vectors);
+    ASSERT_EQ(0, append->train());
+    for (size_t i = 0; i < vectors.size(); ++i)
+      ASSERT_EQ(0, raw->add({DenseVector{vectors[i].data()}}, 5 + i));
+    param->provider = raw->create_index_provider();
+    target = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_EQ(0, target->open(graph_path, {mode, false}));
+    ASSERT_EQ(0, target->add({NullVector{}}, 4));
+    ASSERT_EQ(5U, target->get_slot_count());
+    ASSERT_EQ(0, target->merge({append}, {}));
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, target->open(graph_path, {mode, false, true}));
+    EXPECT_EQ("RabitqQuantizer",
+              target->index_searcher()->meta().quantizer_name());
+    EXPECT_EQ(9U, target->get_slot_count());
+    EXPECT_EQ(4U, target->get_vector_count());
+    auto rows = SearchRows(target.get(), vectors[0], true);
+    ASSERT_EQ(4U, rows.size());
+    for (const auto &row : rows) {
+      EXPECT_GE(row.first, 5U);
+      EXPECT_LT(row.first, 9U);
+    }
+    ASSERT_EQ(0, target->close());
+    target.reset();
+    param->provider.reset();
+    ASSERT_EQ(0, raw->close());
+    ASSERT_EQ(0, append->close());
+    for (const auto &path : {graph_path, raw_path, append_path})
+      test_util::RemoveTestFiles(path);
+  }
 }
 
 TEST(HnswTurboRabitq, EmptyProviderDoesNotPersistAnUntrainedModel) {
@@ -2318,7 +2453,8 @@ TEST(HnswTurboRabitq, EmptyProviderDoesNotPersistAnUntrainedModel) {
                                   zvec::ailego::Params{});
   auto index = IndexFactory::CreateAndInitIndex(*param);
   ASSERT_NE(nullptr, index);
-  EXPECT_NE(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+  EXPECT_EQ(zvec::core::IndexError_NoReady,
+            index->open(path, {StorageOptions::StorageType::kMMAP, true}));
   EXPECT_EQ(zvec::core::IndexError_NoReady, index->train());
   EXPECT_FALSE(index->is_trained());
   index.reset();
@@ -2468,8 +2604,8 @@ TEST(HnswTurboRabitq, RejectsCorruptOrUntrainedPersistedModel) {
       ASSERT_NE(nullptr, reopened);
       EXPECT_EQ(untrained ? zvec::core::IndexError_NoReady
                           : zvec::core::IndexError_InvalidChecksum,
-                reopened->open(
-                    path, {StorageOptions::StorageType::kMMAP, false, true}));
+                reopened->open(path, {StorageOptions::StorageType::kMMAP,
+                                      config == param, config != param}));
       const auto fresh = path + ".fresh";
       zvec::test_util::RemoveTestFiles(fresh);
       ASSERT_EQ(
@@ -2795,6 +2931,152 @@ TEST(HnswPqIndexTest, ReopenAndAddUsesDataCodes) {
   test_util::RemoveTestFiles(path);
 }
 
+TEST(HnswPqIndexTest, AllNullMergePersistsSlotsUntilTraining) {
+  using namespace zvec;
+  class LimitedHnsw : public HNSWIndex {
+   public:
+    using Index::init;
+    void set_limit(uint32_t slots) {
+      proxima_index_params_.set(core::PARAM_HNSW_STREAMER_DOCS_HARD_LIMIT,
+                                slots);
+      proxima_index_params_.set(core::PARAM_HNSW_STREAMER_DOCS_SOFT_LIMIT,
+                                slots);
+    }
+  };
+  ::zvec::ailego::PoolPayloadBudget::get_instance().init(256 * 1024 * 1024);
+  const std::string raw_path = "hnsw_pq_nullable_raw.index";
+  const std::string pq_path = "hnsw_pq_nullable.index";
+  const auto vectors = RandomVectors(32);
+  const auto raw_param = FlatIndexParamBuilder()
+                             .with_dimension(kDimension)
+                             .with_data_type(DataType::DT_FP32)
+                             .build();
+  const auto pq_param = MakeDefaultParam(MetricType::kL2sq);
+  pq_param->quantizer_param = PqQuantizerParam(4, 4).clone();
+  const auto reopen_param = MakeDefaultParam(MetricType::kL2sq);
+  for (auto mode : {StorageOptions::StorageType::kMMAP,
+                    StorageOptions::StorageType::kBufferPool}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    test_util::RemoveTestFiles(raw_path);
+    test_util::RemoveTestFiles(pq_path);
+    auto raw = IndexFactory::CreateAndInitIndex(*raw_param);
+    ASSERT_EQ(0, raw->open(raw_path, {mode, true}));
+    ASSERT_EQ(0, raw->add({NullVector{}}, 6));
+    auto idx = IndexFactory::CreateAndInitIndex(*pq_param);
+    ASSERT_EQ(0, idx->open(pq_path, {mode, true}));
+    ASSERT_EQ(0, idx->add({NullVector{}}, 0));
+    ASSERT_EQ(0, idx->merge({raw}, {}));
+    ASSERT_EQ(0, idx->flush());
+    auto query = HNSWQueryParamBuilder().with_topk(1).build();
+    VectorDataBuffer fetched;
+    for (bool read_only : {true, false}) {
+      ASSERT_EQ(0, idx->close());
+      idx = IndexFactory::CreateAndInitIndex(*reopen_param);
+      ASSERT_EQ(0, idx->open(pq_path, {mode, !read_only, read_only}));
+      EXPECT_EQ(8U, idx->get_slot_count());
+      EXPECT_EQ(0U, idx->get_vector_count());
+      ASSERT_NE(nullptr, idx->create_index_provider());
+      EXPECT_EQ(8U, idx->create_index_provider()->slot_count());
+      EXPECT_EQ(core::IndexError_NoExist, idx->fetch(3, &fetched));
+      SearchResult result;
+      ASSERT_EQ(0,
+                idx->search({DenseVector{vectors[0].data()}}, query, &result));
+      EXPECT_TRUE(result.doc_list_.empty());
+      EXPECT_NE(0, idx->add({NullVector{}}, 7));
+      if (read_only) {
+        EXPECT_NE(0, idx->add({NullVector{}}, 8));
+        ASSERT_EQ(0, idx->close());
+        const std::string fresh_path = pq_path + ".fresh";
+        test_util::RemoveTestFiles(fresh_path);
+        ASSERT_EQ(0, idx->open(fresh_path, {mode, true}));
+        ASSERT_EQ(0, idx->add({DenseVector{vectors[0].data()}}, 0));
+        EXPECT_EQ("Fp32Quantizer",
+                  idx->index_searcher()->meta().quantizer_name());
+      }
+    }
+    test_util::RemoveTestFiles(pq_path + ".fresh");
+    int other_status;
+    std::thread other([&] { other_status = idx->add({NullVector{}}, 8); });
+    const int status = idx->add({NullVector{}}, 8);
+    other.join();
+    EXPECT_NE(status == 0, other_status == 0);
+    EXPECT_EQ(9U, idx->get_slot_count());
+    ASSERT_EQ(0, idx->merge({raw}, {}));
+    EXPECT_EQ(16U, idx->get_slot_count());
+    ASSERT_EQ(0, idx->close());
+    auto limited = std::make_shared<LimitedHnsw>();
+    ASSERT_EQ(0, limited->init(*reopen_param));
+    idx = limited;
+    ASSERT_EQ(0, idx->open(pq_path, {mode, false}));
+    limited->set_limit(4);
+    EXPECT_EQ(core::IndexError_IndexFull, idx->add({NullVector{}}, 16));
+    AddVectors(raw.get(), vectors);
+    EXPECT_EQ(core::IndexError_IndexFull, idx->merge({raw}, {}));
+    EXPECT_EQ(16U, idx->get_slot_count());
+    if (mode == StorageOptions::StorageType::kBufferPool) {
+      ASSERT_EQ(0, idx->close());
+      idx = IndexFactory::CreateAndInitIndex(*reopen_param);
+      ASSERT_EQ(0, idx->open(pq_path, {mode, false, true}));
+      EXPECT_EQ(16U, idx->get_slot_count());
+      EXPECT_EQ(0U, idx->get_vector_count());
+      ASSERT_EQ(0, idx->close());
+      idx = IndexFactory::CreateAndInitIndex(*reopen_param);
+      ASSERT_EQ(0, idx->open(pq_path, {mode, false}));
+    } else {
+      limited->set_limit(128);
+    }
+    ASSERT_EQ(0, idx->merge({raw}, {}));
+    ASSERT_EQ(0, idx->close());
+    idx = IndexFactory::CreateAndInitIndex(*reopen_param);
+    ASSERT_EQ(0, idx->open(pq_path, {mode, false, true}));
+    EXPECT_EQ("PqInt4Quantizer",
+              idx->index_searcher()->meta().quantizer_name());
+    EXPECT_EQ(48U, idx->get_slot_count());
+    EXPECT_EQ(32U, idx->get_vector_count());
+    EXPECT_NE(0, idx->fetch(15, &fetched));
+    EXPECT_EQ(0, idx->fetch(16, &fetched));
+    EXPECT_EQ(0, idx->fetch(47, &fetched));
+    ASSERT_EQ(0, idx->close());
+    ASSERT_EQ(0, raw->close());
+    test_util::RemoveTestFiles(raw_path);
+    test_util::RemoveTestFiles(pq_path);
+  }
+}
+
+TEST(HnswPqIndexTest, SearchDuringPendingNullReservations) {
+  const std::string path = "hnsw_pq_null_reservations.index";
+  zvec::test_util::RemoveTestFiles(path);
+  auto param = MakeDefaultParam(MetricType::kL2sq);
+  param->quantizer_param = PqQuantizerParam(4, 4).clone();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  const auto mode = StorageOptions::StorageType::kMMAP;
+  ASSERT_EQ(0, index->open(path, {mode, true}));
+  ASSERT_EQ(0, index->add({NullVector{}}, 0));
+
+  auto query = HNSWQueryParamBuilder().with_topk(1).build();
+  const auto vectors = RandomVectors(1);
+  std::atomic<bool> start{false};
+  std::thread writer([&] {
+    while (!start.load()) std::this_thread::yield();
+    for (uint32_t id = 1; id < 128; ++id)
+      EXPECT_EQ(0, index->add({NullVector{}}, id));
+  });
+  start.store(true);
+  for (int i = 0; i < 128; ++i) {
+    SearchResult result;
+    EXPECT_EQ(0,
+              index->search({DenseVector{vectors[0].data()}}, query, &result));
+    EXPECT_TRUE(result.doc_list_.empty());
+  }
+  writer.join();
+  ASSERT_EQ(0, index->close());
+  ASSERT_EQ(0, index->open(path, {mode, false, true}));
+  EXPECT_EQ(128U, index->get_slot_count());
+  EXPECT_EQ(0U, index->get_vector_count());
+  ASSERT_EQ(0, index->close());
+  zvec::test_util::RemoveTestFiles(path);
+}
+
 class HnswPqLifecycleTest
     : public testing::TestWithParam<
           std::tuple<int, bool, MetricType, StorageOptions::StorageType>> {};
@@ -2827,10 +3109,12 @@ TEST_P(HnswPqLifecycleTest, TrainMergeReopenAndAppend) {
   ASSERT_NE(nullptr, index);
   ASSERT_EQ(0, index->open(pq_path, {storage_type, true}));
   EXPECT_EQ(0U, index->get_doc_count());
+  EXPECT_EQ(0U, index->get_vector_count());
   EXPECT_NE(0, index->add(VectorData{DenseVector{vectors[0].data()}}, 0));
   EXPECT_NE(0, index->train());
   ASSERT_EQ(0, index->merge({raw}, IndexFilter()));
   EXPECT_EQ(vectors.size(), index->get_doc_count());
+  EXPECT_EQ(vectors.size(), index->get_vector_count());
   auto before = SearchRows(index.get(), vectors[11], true);
   auto graph_before = SearchRows(index.get(), vectors[11], false);
   ASSERT_FALSE(before.empty());
@@ -2841,9 +3125,9 @@ TEST_P(HnswPqLifecycleTest, TrainMergeReopenAndAppend) {
   EXPECT_EQ(graph_before, SearchRows(index.get(), vectors[11], false));
   EXPECT_NE(0, index->add(VectorData{DenseVector{vectors[0].data()}}, 300));
   ASSERT_EQ(0, index->close());
-  // A writable reopen must restore the SDC table before adding vectors.
+  // Create-if-missing must also restore the SDC table on a writable reopen.
   index = IndexFactory::CreateAndInitIndex(*param);
-  ASSERT_EQ(0, index->open(pq_path, {storage_type, false}));
+  ASSERT_EQ(0, index->open(pq_path, {storage_type, true}));
   EXPECT_EQ(before, SearchRows(index.get(), vectors[11], true));
   ASSERT_EQ(0, index->add(VectorData{DenseVector{vectors[0].data()}}, 300));
   EXPECT_EQ(301U, index->get_doc_count());

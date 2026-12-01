@@ -141,7 +141,9 @@ int VamanaAlgorithm<EntityType>::search(VamanaContext *ctx) const {
     search_heap.reset<TopkHeap>(ef_search);
   }
 
-  return greedy_search(entry_point, ctx, /*use_pool=*/true);
+  int ret = greedy_search(entry_point, ctx, /*use_pool=*/true);
+  if (ret == 0 && !ctx->error()) ret = ctx->pad_search_results();
+  return ret;
 }
 
 // ============================================================================
@@ -532,7 +534,7 @@ int VamanaAlgorithm<EntityType>::greedy_search(node_id_t entry_point,
 
     if (index_filter.is_valid()) {
       auto filter = [&](node_id_t id) {
-        return index_filter(entity.get_key_typed(id));
+        return index_filter(entity.key_of_existing_node_typed(id));
       };
       run_with_filter(filter);
     } else {

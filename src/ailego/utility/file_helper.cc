@@ -369,7 +369,7 @@ bool StagedPath::supported() {
 
 bool StagedPath::prepare(const std::string &destination) {
   ClearFsError();
-  if (!directory_.empty() || !supported()) return false;
+  if (!directory_.empty()) return false;
   std::error_code absolute_error;
   auto target =
       fs::absolute(FileHelper::PathFromUtf8(destination), absolute_error);
