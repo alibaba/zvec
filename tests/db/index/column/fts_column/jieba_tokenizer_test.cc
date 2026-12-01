@@ -362,23 +362,29 @@ TEST_F(JiebaEmbeddedTokenizerTest,
   for (size_t i = 0; i < 13000; ++i) {
     word += "中文";
   }
-  const auto expected = tokenizer.tokenize(word);
-  size_t seen = 0;
-  auto status = tokenizer.analyze_to(
-      word,
-      [&](std::string_view token, uint32_t off, uint32_t pos) {
-        if (seen >= expected.size()) {
-          return zvec::Status::InvalidArgument("Unexpected extra token");
-        }
-        EXPECT_EQ(expected[seen].text, token);
-        EXPECT_EQ(expected[seen].position, pos);
-        EXPECT_EQ(expected[seen].offset, off);
-        ++seen;
-        return zvec::Status::OK();
-      },
-      16u << 20);
-  EXPECT_TRUE(status.ok()) << status.message();
-  EXPECT_EQ(expected.size(), seen);
+  auto check = [&](const std::string &input, size_t budget) {
+    const auto expected = tokenizer.tokenize(input);
+    size_t seen = 0;
+    auto status = tokenizer.analyze_to(
+        input,
+        [&](std::string_view token, uint32_t off, uint32_t pos) {
+          if (seen >= expected.size()) {
+            return zvec::Status::InvalidArgument("Unexpected extra token");
+          }
+          EXPECT_EQ(expected[seen].text, token);
+          EXPECT_EQ(expected[seen].position, pos);
+          EXPECT_EQ(expected[seen].offset, off);
+          ++seen;
+          return zvec::Status::OK();
+        },
+        budget);
+    EXPECT_TRUE(status.ok()) << status.message();
+    EXPECT_EQ(expected.size(), seen);
+  };
+  check(word, 16u << 20);
+  // A full 512-rune lookahead with every possible dictionary edge would
+  // exceed this workspace. Admit the actual sparse graph.
+  check(word.substr(0, 3000), 1u << 20);
 }
 
 TEST_F(JiebaEmbeddedTokenizerTest, AllModesMatchExternalDictionaryAndModel) {

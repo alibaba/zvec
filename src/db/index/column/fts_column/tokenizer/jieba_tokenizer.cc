@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "jieba_tokenizer.h"
+#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <fstream>
@@ -393,6 +394,92 @@ std::vector<Token> JiebaTokenizer::tokenize(const std::string &text) const {
   return tokens;
 }
 
+namespace {
+size_t DagEdgeBytes(size_t edges) {
+  using Edge = std::pair<size_t, const cppjieba::DictUnit *>;
+  return edges > limonp::LOCAL_VECTOR_BUFFER_SIZE ? 3 * edges * sizeof(Edge)
+                                                  : 0;
+}
+
+// Walk right-to-left so the lookahead of each probe has already been measured.
+// Unknown starting positions assume every dictionary prefix is present. The
+// probe always fits its own reservation, even for a dense custom dictionary.
+template <typename Charge>
+bool AdmitJiebaPrefixes(const cppjieba::DictTrie &dict,
+                        const cppjieba::RuneStrArray &runes, size_t longest,
+                        size_t scratch, size_t remaining, Charge charge) {
+  std::array<uint16_t, cppjieba::MAX_WORD_LENGTH> known{};
+  auto lookahead_bytes = [&](size_t first, size_t end) {
+    size_t bytes = (end - first) * sizeof(cppjieba::Dag);
+    for (size_t i = first; i < end; ++i) {
+      bytes += DagEdgeBytes(std::min<size_t>(known[i % known.size()], end - i));
+    }
+    return bytes;
+  };
+  size_t pending = runes.size();
+  while (pending) {
+    const size_t end = pending + std::min(longest - 1, runes.size() - pending);
+    size_t bytes = lookahead_bytes(pending, end);
+    size_t first = pending;
+    while (first && pending - first < longest) {
+      const size_t edges = std::min(longest, end - first + 1);
+      const size_t extra = sizeof(cppjieba::Dag) + DagEdgeBytes(edges);
+      if (bytes + extra > scratch) {
+        break;
+      }
+      bytes += extra;
+      --first;
+    }
+    std::vector<cppjieba::Dag> probe;
+    if (first != pending) {
+      dict.Find(runes.begin() + first, runes.begin() + end, probe, longest);
+    } else {
+      --first;
+      size_t measured = 1, edges = 1;
+      const size_t length = end - first;
+      // A tight budget can hold the actual first DAG but not all hypothetical
+      // prefixes. Extend the known prefix while bounding only the added edges.
+      do {
+        if (charge(edges) > remaining) {
+          return false;
+        }
+        size_t length_to_probe = length;
+        for (;;) {
+          const auto cap = sizeof(cppjieba::Dag) +
+                           DagEdgeBytes(edges + length_to_probe - measured) +
+                           lookahead_bytes(first + 1, first + length_to_probe);
+          if (cap <= scratch) {
+            break;
+          }
+          // A one-edge extension fits in the extra probe allowance, including
+          // the first allocation after LocalVector's inline slots fill up.
+          if (length_to_probe <= measured + 1) {
+            return false;
+          }
+          length_to_probe = measured + (length_to_probe - measured) / 2;
+        }
+        std::vector<cppjieba::Dag>{}.swap(probe);
+        dict.Find(runes.begin() + first,
+                  runes.begin() + first + length_to_probe, probe, longest);
+        measured = length_to_probe;
+        edges = probe.front().nexts.size();
+      } while (measured != length);
+    }
+    for (size_t i = first; i < pending; ++i) {
+      const auto edges = probe[i - first].nexts.size();
+      const auto needed = charge(edges);
+      if (needed > remaining) {
+        return false;
+      }
+      remaining -= needed;
+      known[i % known.size()] = static_cast<uint16_t>(edges);
+    }
+    pending = first;
+  }
+  return true;
+}
+}  // namespace
+
 Status JiebaTokenizer::analyze_to(std::string_view text, const TokenSink &sink,
                                   size_t workspace_bytes) const {
   if (!initialized_ || text.size() > UINT32_MAX) {
@@ -420,7 +507,6 @@ Status JiebaTokenizer::analyze_to(std::string_view text, const TokenSink &sink,
                   "Jieba natural segment exceeds analyzer workspace"};
   };
   using Range = cppjieba::WordRange;
-  using Edge = std::pair<size_t, const cppjieba::DictUnit *>;
   // MP's DAG is released before Mix constructs its HMM/backtrace and
   // Query expands the Mix results. Charge their peak, not their sum.
   constexpr size_t hmm = 4 * (sizeof(int) + sizeof(double)) + sizeof(size_t);
@@ -483,9 +569,7 @@ Status JiebaTokenizer::analyze_to(std::string_view text, const TokenSink &sink,
       // cheap upper bound for short sentences. For long sentences count
       // actual dictionary prefixes before cppjieba allocates its DAG.
       auto extra = [&](size_t edges) {
-        size_t bytes = edges > limonp::LOCAL_VECTOR_BUFFER_SIZE
-                           ? 3 * edges * sizeof(Edge)
-                           : 0;
+        size_t bytes = DagEdgeBytes(edges);
         if (cut_mode_ == CutMode::kFull) {
           bytes += 3 * edges * sizeof(Range);
         }
@@ -493,56 +577,14 @@ Status JiebaTokenizer::analyze_to(std::string_view text, const TokenSink &sink,
       };
       size_t remaining = workspace_bytes - 4096 - count * per_rune;
       if (extra(std::min(count, longest_word_)) > remaining / count) {
-        // Probe consecutive starting positions with the native prefix walk.
-        // The final (longest_word - 1) runes are lookahead for the next batch.
-        // Bound probe memory even for a dictionary with every possible edge.
-        const size_t max_length = std::min(count, longest_word_);
+        // During preflight the segmenter's result vectors are absent. The
+        // 2 KiB fixed allowance includes the 512-entry prefix-count ring.
         const size_t scratch =
-            workspace_bytes - 4096 - count * sizeof(cppjieba::RuneStr);
-        size_t window = 0, probe_bytes = 0;
-        while (window < std::min(count, 2 * max_length)) {
-          const size_t edges = std::min(max_length, window + 1);
-          const size_t heap = edges > limonp::LOCAL_VECTOR_BUFFER_SIZE
-                                  ? 3 * edges * sizeof(Edge)
-                                  : 0;
-          const size_t bytes = sizeof(cppjieba::Dag) + heap;
-          if (bytes > scratch - probe_bytes) {
-            break;
-          }
-          probe_bytes += bytes;
-          ++window;
-        }
-        for (auto first = runes.cbegin(); first != runes.cend();) {
-          const auto left = static_cast<size_t>(runes.cend() - first);
-          const auto n = std::min(left, window);
-          if (n >= max_length || n == left) {
-            const auto starts = n == left ? n : n - max_length + 1;
-            std::vector<cppjieba::Dag> probe;
-            dict_trie_->Find(first, first + n, probe, max_length);
-            for (size_t i = 0; i < starts; ++i) {
-              const size_t bytes = extra(probe[i].nexts.size());
-              if (bytes > remaining) {
-                return exhausted();
-              }
-              remaining -= bytes;
-            }
-            first += starts;
-          } else {
-            // A deliberately small workspace may not fit even one full
-            // lookahead. Preserve admission for sparse dictionaries without
-            // allocating an unbounded DAG.
-            size_t edges = 1;
-            const size_t limit = std::min(max_length, left);
-            for (size_t len = 2; len <= limit; ++len) {
-              edges += dict_trie_->Find(first, first + len) != nullptr;
-            }
-            const size_t bytes = extra(edges);
-            if (bytes > remaining) {
-              return exhausted();
-            }
-            remaining -= bytes;
-            ++first;
-          }
+            workspace_bytes - 2048 - count * sizeof(cppjieba::RuneStr);
+        if (!AdmitJiebaPrefixes(*dict_trie_, runes,
+                                std::min(count, longest_word_), scratch,
+                                remaining, extra)) {
+          return exhausted();
         }
       }
     }
