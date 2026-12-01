@@ -554,6 +554,18 @@ TEST_F(FtsGenerationTest, RunSealChecksTemporaryBudgetAndSourceOrder) {
                                            retirement, {}, 1);
   ASSERT_FALSE(single);
   EXPECT_EQ(single.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+  single = FtsIndexer::PrepareRunSeal(target(), fields_, **first, writer,
+                                      retirement);
+  ASSERT_TRUE(single) << single.error().message();
+  auto copy = fts::FtsContainerReader::Open((*single)->working_dir(), true,
+                                            read_budget, *single);
+  ASSERT_TRUE(copy);
+  for (const auto &section : (*first)->container()->metadata().sections) {
+    auto input = (*first)->container()->read(section.name, 0, section.length);
+    auto output = (*copy)->read(section.name, 0, section.length);
+    ASSERT_TRUE(input && output) << section.name;
+    EXPECT_EQ(input->view(), output->view()) << section.name;
+  }
   Sources runs;
   for (size_t ordinal = 0; ordinal < fields_.size(); ++ordinal) {
     auto left = (*first)->source(ordinal);

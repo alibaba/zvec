@@ -316,7 +316,8 @@ Result<FtsIndexer::Ptr> FtsIndexer::PrepareRunSeal(
       meta.source_segment_id != target.segment_id ||
       meta.block_id != target.block.id() ||
       meta.fields.size() != fields.size() ||
-      meta.sections.size() != 8 * fields.size() ||
+      meta.sections.size() !=
+          fts::format::kFieldSections.size() * fields.size() ||
       meta.optional_features != 0 || meta.layout_granule != 4096) {
     return tl::make_unexpected(
         Status::InvalidArgument("Incompatible single-run seal target"));
@@ -334,14 +335,17 @@ Result<FtsIndexer::Ptr> FtsIndexer::PrepareRunSeal(
       [&](fts::format::FieldMetadata, fts::FtsContainerWriter *out,
           uint32_t ordinal) -> Result<fts::format::FieldMetadata> {
         const auto prefix = "field." + std::to_string(ordinal) + ".";
-        for (const auto &section : meta.sections) {
-          if (section.name.compare(0, prefix.size(), prefix) != 0) {
-            continue;
+        for (const auto suffix : fts::format::kFieldSections) {
+          const auto name = prefix + std::string(suffix);
+          const auto *section = container->find_section(name);
+          if (!section) {
+            return tl::make_unexpected(Status::InternalError(
+                "Missing single-run FTS section: ", name));
           }
-          auto copied = out->begin_section(section.name);
+          auto copied = out->begin_section(name);
           CHECK_RETURN_STATUS_EXPECTED(copied);
-          for (uint64_t offset = 0; offset < section.length;) {
-            auto bytes = container->read_verified_chunk(section, offset);
+          for (uint64_t offset = 0; offset < section->length;) {
+            auto bytes = container->read_verified_chunk(*section, offset);
             if (!bytes) {
               return tl::make_unexpected(bytes.error());
             }
