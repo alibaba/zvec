@@ -124,6 +124,41 @@ TEST(VersionPublicationTest,
   }
 }
 
+TEST(VersionPublicationTest, OnlyFtsAuthorityRequiresDirectorySyncSupport) {
+  const std::string path = "version_optional_directory_sync.fixture";
+  FileHelper::RemoveDirectory(path);
+  ASSERT_TRUE(FileHelper::CreateDirectory(path));
+  CollectionSchema schema("vectors");
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "v", DataType::VECTOR_FP32, 4, false,
+                      std::make_shared<FlatIndexParams>(MetricType::L2)))
+                  .ok());
+  Version initial;
+  initial.set_schema(schema);
+  auto manager = VersionManager::Create(path, initial);
+  ASSERT_TRUE(manager);
+  auto unsupported = [](DurableFile::Stage stage, const std::string &) {
+    return stage == DurableFile::Stage::kDirectorySync
+               ? Status::NotSupported("Volume has no FTS directory sync")
+               : Status::OK();
+  };
+  ASSERT_TRUE((*manager)->checkpoint(initial, unsupported).ok());
+  EXPECT_FALSE((*manager)->requires_recovery());
+  auto reopened = VersionManager::Recovery(path);
+  ASSERT_TRUE(reopened);
+  auto next = (*reopened)->get_current_version();
+  next.set_next_segment_id(2);
+  ASSERT_TRUE((*reopened)->checkpoint(next, unsupported).ok());
+  reopened = VersionManager::Recovery(path);
+  ASSERT_TRUE(reopened);
+  EXPECT_EQ(2u, (*reopened)->get_current_version().next_segment_id());
+  auto upgraded = (*reopened)->commit(next, unsupported);
+  EXPECT_EQ(StatusCode::NOT_SUPPORTED, upgraded.code());
+  EXPECT_FALSE(FileHelper::FileExists(path + "/manifest.current"));
+  EXPECT_TRUE(FileHelper::RemoveDirectory(path));
+}
+
 TEST(VersionPublicationTest, PublicationFailuresRecoverOnlyCompleteVersions) {
   const std::string path = "version_failure.fixture";
   for (bool fail_authority : {false, true}) {

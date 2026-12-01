@@ -92,6 +92,21 @@ Result<std::string> EncodeVersion(const Version &version, bool gated = false) {
   return bytes;
 }
 
+DurableFile::Outcome SaveNumberedManifest(const std::string &path,
+                                          std::string_view encoded,
+                                          const DurableFile::Hook &hook = {}) {
+  auto outcome = DurableFile::Replace(path, encoded, hook);
+  // Legacy recovery selects the newest numbered manifest. Windows has
+  // already flushed its contents and used a write-through rename. Volumes
+  // without NTFS directory sync can keep using this publication protocol.
+  // A gated manifest and manifest.current require full directory durability.
+  if (!encoded.empty() && encoded.front() != '\0' && outcome.renamed &&
+      outcome.status.code() == StatusCode::NOT_SUPPORTED) {
+    return {Status::OK(), true};
+  }
+  return outcome;
+}
+
 fts::format::Digest Digest(std::string_view bytes) {
   // Every caller has already bounded input below the SHA-256 size limit.
   fts::format::Sha256 hash;
@@ -211,7 +226,7 @@ Status Version::Save(const std::string &path, const Version &version) {
   if (!encoded) {
     return encoded.error();
   }
-  return DurableFile::Replace(path, *encoded).status;
+  return SaveNumberedManifest(path, *encoded).status;
 }
 
 std::string Version::to_string() const {
@@ -538,7 +553,7 @@ Status VersionManager::checkpoint_locked(const Version &candidate,
     return id.error();
   }
   pin_publication(&prepared, *id);
-  auto outcome = DurableFile::Replace(
+  auto outcome = SaveNumberedManifest(
       FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, *id), *encoded,
       hook);
   if (!outcome.status.ok()) {
