@@ -5974,11 +5974,12 @@ Status SegmentImpl::migrate_fts_writer() {
     WalOptions options;
     options.create_new = true;
     options.epoch = *epoch;
+    fts::FtsFileOwner::Pointer epoch_owner;
     WalFilePtr wal;
     if (WalFile::CreateAndOpen(path, options, &wal) != 0) {
       return Status::InternalError("Cannot reserve migration WAL epoch");
     }
-    auto epoch_owner = retirement->track(path, false, true);
+    epoch_owner = retirement->track(path, false, true);
     if (wal->flush() != 0) {
       return Status::InternalError("Cannot sync migration WAL epoch");
     }
@@ -5987,6 +5988,7 @@ Status SegmentImpl::migrate_fts_writer() {
     auto candidate = version_manager_->get_current_version();
     candidate.reset_writing_segment_meta(next_meta);
     candidate.set_use_fts_runs(true);
+    candidate.set_prefer_sealed_fts(true);
     status = version_manager_->commit(candidate);
     if (status.ok() || version_manager_->requires_recovery()) {
       epoch_owner->preserve();

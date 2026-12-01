@@ -87,6 +87,10 @@ Status SegmentManager::switch_fts_writer(
     return status;
   }
   candidate.reset_writing_segment_meta(next->meta());
+  if (next->meta()->writing_fts_checkpoint()) {
+    candidate.set_use_fts_runs(true);
+    candidate.set_prefer_sealed_fts(true);
+  }
   candidate.set_next_segment_id(successor->next_segment_id);
   status = versions->commit(candidate, hook);
   if (!status.ok()) {
@@ -101,6 +105,7 @@ Status SegmentManager::switch_fts_writer(
     }
     return status;
   }
+  versions->select_fts_runs(candidate.use_fts_runs());
   (*writing)->publish_fts_seal(std::move(*prepared));
   {
     std::unique_lock lock(mutex_);

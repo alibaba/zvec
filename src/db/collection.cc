@@ -218,8 +218,9 @@ class CollectionImpl : public Collection {
 
   bool need_switch_to_new_segment() const;
 
+  Status migrate_legacy_fts_writer();
   Status switch_to_new_segment_for_writing(
-      const CollectionSchema::Ptr &schema = nullptr);
+      const CollectionSchema::Ptr &schema = nullptr, bool upgrade_fts = false);
 
   Status commit_schema_change_with_new_writing_segment(
       const CollectionSchema::Ptr &new_schema,
@@ -446,7 +447,18 @@ Status internal::MigrateFtsWritingCollection(Collection &source) {
   CHECK_RETURN_STATUS(status);
   status = collection->check_write_state();
   CHECK_RETURN_STATUS(status);
-  return collection->writing_segment_->migrate_fts_writer();
+  return collection->migrate_legacy_fts_writer();
+}
+
+Status CollectionImpl::migrate_legacy_fts_writer() {
+  // The first authoritative manifest references every historical segment.
+  if (!version_manager_->uses_commit_record()) {
+    for (const auto &segment : get_all_persist_segments()) {
+      auto status = segment->checkpoint_for_fts();
+      CHECK_RETURN_STATUS(status);
+    }
+  }
+  return writing_segment_->migrate_fts_writer();
 }
 
 Status internal::SnapshotFtsWritingCollection(Collection &source,
@@ -1190,11 +1202,15 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     CHECK_CLOSED_RETURN_STATUS(closed_, false);
     CHECK_RETURN_STATUS(check_write_state());
 
-    if (schema_->has_fts_field() && !version_manager_->use_fts_runs()) {
-      CHECK_RETURN_STATUS(writing_segment_->migrate_fts_writer());
-    }
-    if (writing_segment_->has_record()) {
-      auto s = switch_to_new_segment_for_writing();
+    const bool upgrade =
+        schema_->has_fts_field() && !version_manager_->use_fts_runs();
+    if (upgrade && writing_segment_->doc_count() == 0) {
+      auto status = migrate_legacy_fts_writer();
+      CHECK_RETURN_STATUS(status);
+    } else if (writing_segment_->has_record()) {
+      // Seal the legacy index directly and publish the new run writer in
+      // the same manifest. There is no intermediate run to import and copy.
+      auto s = switch_to_new_segment_for_writing(nullptr, upgrade);
       if (!s.ok()) {
         return s;
       }
@@ -2211,13 +2227,13 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
 }
 
 Status CollectionImpl::switch_to_new_segment_for_writing(
-    const CollectionSchema::Ptr &schema) {
+    const CollectionSchema::Ptr &schema, bool upgrade_fts) {
   CHECK_RETURN_STATUS(check_write_state());
   if (writing_segment_->doc_count() == 0) {
     return writing_segment_->flush();
   }
 
-  if (version_manager_->uses_commit_record() ||
+  if (upgrade_fts || version_manager_->uses_commit_record() ||
       (version_manager_->prefer_sealed_fts() && schema_->has_fts_field())) {
     return segment_manager_->switch_fts_writer(
         &writing_segment_, version_manager_,
@@ -2227,7 +2243,7 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
               allocate_segment_id(), min_doc_id, id_map_, delete_store_,
               version_manager_,
               SegmentOptions{false, options_.enable_mmap_,
-                             options_.max_buffer_size_});
+                             options_.max_buffer_size_}, upgrade_fts);
           if (!next) {
             return tl::make_unexpected(next.error());
           }
