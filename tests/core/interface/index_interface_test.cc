@@ -1159,9 +1159,8 @@ TEST(IndexInterface, IvfBufferPoolSearchAfterOpenThreadExits) {
 
 #if DISKANN_SUPPORTED
 TEST(IndexInterface, DiskAnnBufferPoolSearchAcrossBudgets) {
-  // The pool now admits read workspaces as well as cached pages. Keep the
-  // original cache thresholds and exercise both a codebook that fits the
-  // bypass budget and one that correctly exhausts the same total budget.
+  // DiskANN owns its read workspace separately from the page cache. Both
+  // dimensions must remain readable even when cache admission is impossible.
   for (const uint32_t kDimension : {1u, 64u}) {
     SCOPED_TRACE(kDimension);
     constexpr uint32_t kDocCount = 512;
@@ -1260,25 +1259,6 @@ TEST(IndexInterface, DiskAnnBufferPoolSearchAcrossBudgets) {
       ASSERT_NE(nullptr, index);
       const StorageOptions read_options{
           StorageOptions::StorageType::kBufferPool, false, true};
-      const bool workspace_cannot_fit =
-          budget < 4096 || (kDimension == 64 && budget != kFullBudget);
-      if (workspace_cannot_fit) {
-        // The minimum aligned read is 4 KiB. The 64D codebook needs over
-        // 64 KiB even with no cached pages. Neither can exceed the shared
-        // limit. Failure must release backing before retry on the same Index.
-        ASSERT_EQ(zvec::core::IndexError_NoMemory,
-                  index->open(index_name, read_options));
-        ASSERT_EQ(0u, memory_pool.used());
-        ASSERT_EQ(0, memory_pool.init(kFullBudget));
-        ASSERT_EQ(0, index->open(index_name, read_options));
-        Result actual;
-        ASSERT_NO_FATAL_FAILURE(query(index, 0, &actual));
-        EXPECT_EQ(baseline[0], actual);
-        ASSERT_EQ(0, index->close());
-        index.reset();
-        EXPECT_EQ(0u, memory_pool.used());
-        continue;
-      }
       ASSERT_EQ(0, index->open(index_name, read_options));
       const bool cache_enabled = budget >= metadata_bytes + page_size;
       EXPECT_EQ(cache_enabled ? metadata_bytes : 0u,
@@ -2125,10 +2105,10 @@ TEST(IndexInterface, IvfRetriesOpeningWithoutRebuildingOrRedumping) {
   EXPECT_TRUE(build_state.expired());
   EXPECT_FALSE(conversion_state.expired());
   EXPECT_NE(nullptr, inspected->converted_input());
-  auto next_builder = inspected->build_state();
+  EXPECT_TRUE(inspected->build_state().expired());
   inspected->replace_reformer(std::move(reformer));
   ASSERT_EQ(0, target->train());
-  EXPECT_FALSE(next_builder.expired());
+  EXPECT_TRUE(inspected->build_state().expired());
   EXPECT_TRUE(conversion_state.expired());
   EXPECT_EQ(nullptr, inspected->converted_input());
   EXPECT_EQ(1u, target->get_doc_count());
@@ -3241,6 +3221,96 @@ TEST(IndexInterface, VamanaTwoPassFinalizeOnMerge) {
   ASSERT_EQ(0, source->close());
   remove_files(source_name);
   remove_files(target_name);
+}
+
+TEST(IndexInterface, IvfQueryJsonTypedAndRuntimeDispatch) {
+  auto check = [](auto param) {
+    using Param = decltype(param);
+    param.topk = 55;
+    param.nprobe = 180;
+    if constexpr (std::is_same_v<Param, IVFQueryParam>) {
+      param.rabitq_pruning = false;
+      param.rabitq_reuse_coarse_dot = true;
+    }
+    for (bool omit : {false, true}) {
+      const auto json = IndexFactory::QueryParamSerializeToJson(param, omit);
+      auto typed = IndexFactory::QueryParamDeserializeFromJson<Param>(json);
+      auto runtime = std::dynamic_pointer_cast<Param>(
+          IndexFactory::QueryParamDeserializeFromJson<BaseIndexQueryParam>(
+              json));
+      ASSERT_NE(nullptr, typed);
+      ASSERT_NE(nullptr, runtime);
+      auto cloned = std::dynamic_pointer_cast<Param>(runtime->clone());
+      ASSERT_NE(nullptr, cloned);
+      EXPECT_EQ(json, IndexFactory::QueryParamSerializeToJson(*typed, omit));
+      EXPECT_EQ(json, IndexFactory::QueryParamSerializeToJson(*runtime, omit));
+      EXPECT_EQ(json, IndexFactory::QueryParamSerializeToJson(*cloned, omit));
+    }
+  };
+  check(IVFQueryParam{});
+  check(IVFRabitqQueryParam{});
+}
+
+TEST(IndexInterface, IvfQueryJsonDefaultsAndInvalidTypes) {
+  auto check = [](auto param, const char *type) {
+    using Param = decltype(param);
+    const std::string prefix = std::string("{\"index_type\":\"") + type + "\"";
+    const auto defaults = IndexFactory::QueryParamSerializeToJson(param);
+    for (const auto &json :
+         {prefix + "}",
+          prefix + ",\"nprobe\":" + std::to_string(param.nprobe) + "}"}) {
+      auto typed = IndexFactory::QueryParamDeserializeFromJson<Param>(json);
+      auto runtime = std::dynamic_pointer_cast<Param>(
+          IndexFactory::QueryParamDeserializeFromJson<BaseIndexQueryParam>(
+              json));
+      ASSERT_NE(nullptr, typed);
+      ASSERT_NE(nullptr, runtime);
+      EXPECT_EQ(defaults,
+                IndexFactory::QueryParamSerializeToJson(*typed, false));
+      EXPECT_EQ(defaults,
+                IndexFactory::QueryParamSerializeToJson(*runtime, false));
+    }
+    std::vector<const char *> fields{"nprobe"};
+    if constexpr (std::is_same_v<Param, IVFQueryParam>) {
+      fields.push_back("rabitq_pruning");
+      fields.push_back("rabitq_reuse_coarse_dot");
+    }
+    for (const char *field : fields) {
+      const auto json = prefix + ",\"" + field + "\":\"invalid\"}";
+      EXPECT_EQ(nullptr,
+                IndexFactory::QueryParamDeserializeFromJson<Param>(json));
+      EXPECT_EQ(
+          nullptr,
+          IndexFactory::QueryParamDeserializeFromJson<BaseIndexQueryParam>(
+              json));
+    }
+  };
+  check(IVFQueryParam{}, "kIVF");
+  check(IVFRabitqQueryParam{}, "kIVFRabitq");
+}
+
+// Removed instrumentation keys follow the parser's existing unknown-key policy.
+TEST(IndexInterface, IvfQueryJsonIgnoresRemovedDiagnostics) {
+  auto check = [](auto param, const char *type) {
+    using Param = decltype(param);
+    const std::string json =
+        std::string("{\"index_type\":\"") + type +
+        R"(","rabitq_collect_stats":true,"rabitq_segment_timing":true,
+            "rabitq_segment_timing_stride":4,"rabitq_export_scan_lists":true,
+            "rabitq_export_scan_samples":true,"refine_stage_timing":true})";
+    auto parsed = IndexFactory::QueryParamDeserializeFromJson<Param>(json);
+    auto runtime = std::dynamic_pointer_cast<Param>(
+        IndexFactory::QueryParamDeserializeFromJson<BaseIndexQueryParam>(json));
+    ASSERT_NE(nullptr, parsed);
+    ASSERT_NE(nullptr, runtime);
+    const auto expected = IndexFactory::QueryParamSerializeToJson(param, false);
+    EXPECT_EQ(expected,
+              IndexFactory::QueryParamSerializeToJson(*parsed, false));
+    EXPECT_EQ(expected,
+              IndexFactory::QueryParamSerializeToJson(*runtime, false));
+  };
+  check(IVFQueryParam{}, "kIVF");
+  check(IVFRabitqQueryParam{}, "kIVFRabitq");
 }
 
 TEST(IndexInterface, VamanaTwoPassSerialization) {
