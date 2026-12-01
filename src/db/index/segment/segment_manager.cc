@@ -105,7 +105,6 @@ Status SegmentManager::switch_fts_writer(
     }
     return status;
   }
-  versions->select_fts_runs(candidate.use_fts_runs());
   (*writing)->publish_fts_seal(std::move(*prepared));
   {
     std::unique_lock lock(mutex_);

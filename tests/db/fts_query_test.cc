@@ -321,6 +321,45 @@ TEST_F(FtsQueryTest, RunWriterCheckpointReplacementAndSeal) {
   }
 }
 
+TEST_F(FtsQueryTest, ExplicitMigrationIncludesPersistedLegacySegments) {
+  auto schema = CreateFtsSchema();
+  schema->set_max_doc_count_per_segment(1000);
+  auto collection = internal::CreateLegacyFtsCollection(kTestPath, *schema, {});
+  ASSERT_TRUE(collection) << collection.error().message();
+  std::vector<Doc> docs;
+  for (uint32_t i = 0; i <= 1000; ++i) {
+    docs.push_back(MakeDoc(i, "row", i % 1000 == 0 ? "rare" : "common"));
+  }
+  auto inserted = (*collection)->insert(docs);
+  ASSERT_TRUE(inserted);
+  for (const auto &row : *inserted) {
+    ASSERT_TRUE(row.ok()) << row.message();
+  }
+  auto migrated = internal::MigrateFtsWritingCollection(**collection);
+  ASSERT_TRUE(migrated.ok()) << migrated.message();
+  ASSERT_TRUE((*collection)->close().ok());
+  collection->reset();
+  auto manager = VersionManager::Recovery(kTestPath);
+  ASSERT_TRUE(manager);
+  auto version = (*manager)->get_current_version();
+  EXPECT_TRUE(version.use_fts_runs());
+  EXPECT_TRUE(version.prefer_sealed_fts());
+  ASSERT_EQ(1u, version.persisted_segment_metas().size());
+  ASSERT_NE(nullptr, version.writing_segment_meta()->writing_fts_checkpoint());
+  auto reopened = Collection::Open(kTestPath, {});
+  ASSERT_TRUE(reopened) << reopened.error().message();
+  SearchQuery request;
+  request.target_.field_name_ = "content";
+  FtsClause clause;
+  clause.query_string_ = "rare";
+  request.target_.clause_ = clause;
+  request.topk_ = 2;
+  auto hits = (*reopened)->query(request);
+  ASSERT_TRUE(hits) << hits.error().message();
+  ASSERT_EQ(hits->size(), 2u);
+  EXPECT_NE(hits->at(0)->pk_ref(), hits->at(1)->pk_ref());
+}
+
 TEST_F(FtsQueryTest, LegacyMigrationAndIndependentSnapshot) {
   for (bool mmap : {true, false}) {
     SCOPED_TRACE(mmap);

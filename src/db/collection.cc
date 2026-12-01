@@ -2295,7 +2295,7 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
 
   if (upgrade_fts || version_manager_->uses_commit_record() ||
       (version_manager_->prefer_sealed_fts() && schema_->has_fts_field())) {
-    return segment_manager_->switch_fts_writer(
+    auto switched = segment_manager_->switch_fts_writer(
         &writing_segment_, version_manager_,
         [&](uint64_t min_doc_id) -> Result<SegmentManager::FtsSuccessor> {
           auto next = Segment::CreateAndOpen(
@@ -2310,6 +2310,10 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
           return SegmentManager::FtsSuccessor{*next,
                                               segment_id_allocator_.load()};
         });
+    if (switched.ok() && upgrade_fts) {
+      version_manager_->select_fts_runs(true);
+    }
+    return switched;
   }
 
   auto s = writing_segment_->dump();
