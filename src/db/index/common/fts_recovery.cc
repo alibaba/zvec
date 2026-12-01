@@ -54,8 +54,9 @@ bool OwnedRootFile(std::string_view name) {
   return name.substr(0, 4) == "del." && Number(name.substr(4), UINT32_MAX);
 }
 
-bool OwnedFtsEntry(std::string_view name, bool directory, bool epoch_wal) {
-  if (!directory && epoch_wal) {
+bool OwnedFtsEntry(std::string_view name, bool directory, bool epoch_wal,
+                   bool allow_legacy_files) {
+  if (allow_legacy_files && !directory && epoch_wal) {
     auto block = name;
     if (StripSuffix(&block, ".wal") && Number(block, UINT32_MAX)) {
       return true;
@@ -74,15 +75,8 @@ bool OwnedFtsEntry(std::string_view name, bool directory, bool epoch_wal) {
     return false;
   }
   name.remove_prefix(separator + 1);
-  if (directory && (name == "rocksdb" || name == "rocksdb.build")) {
-    return true;
-  }
   if (directory) {
-    if (!StripSuffix(&name, ".reserved")) {
-      return false;
-    }
-  } else {
-    StripSuffix(&name, ".pending");
+    return allow_legacy_files && name == "rocksdb";
   }
   if (!StripSuffix(&name, ".zfts") && !StripSuffix(&name, ".run")) {
     return false;
@@ -138,9 +132,9 @@ uint64_t DirectoryBytes(const std::filesystem::path &directory,
   return total;
 }
 
+template <class OwnsPath>
 Status Collect(const std::string &directory, const std::set<std::string> &keep,
-               bool root, std::vector<Orphan> *orphans,
-               bool epoch_wal = false) {
+               std::vector<Orphan> *orphans, const OwnsPath &owns_path) {
   std::error_code error;
   std::filesystem::directory_iterator it(
       ailego::FileHelper::PathFromUtf8(directory), error),
@@ -155,8 +149,7 @@ Status Collect(const std::string &directory, const std::set<std::string> &keep,
     const bool is_directory = std::filesystem::is_directory(status);
     if (!keep.count(name) && !std::filesystem::is_symlink(status) &&
         (is_directory || std::filesystem::is_regular_file(status)) &&
-        (root ? (!is_directory && OwnedRootFile(name))
-              : OwnedFtsEntry(name, is_directory, epoch_wal))) {
+        owns_path(name, is_directory)) {
       const auto bytes = is_directory ? DirectoryBytes(it->path(), error)
                                       : it->file_size(error);
       if (error) {
@@ -178,16 +171,19 @@ Status VersionManager::reclaim_unreferenced_files() {
   if (requires_recovery_ || !committed_id_) {
     return Status::FailedPrecondition("Recovery authority is not settled");
   }
-  if (!explicit_authority_) {
-    return Status::OK();
-  }
   std::vector<Orphan> orphans;
-  std::set<std::string> root_keep{
-      "manifest." + std::to_string(*committed_id_),
-      "del." + std::to_string(current_version_.delete_snapshot_path_suffix())};
-  auto status = Collect(path_, root_keep, true, &orphans);
-  if (!status.ok()) {
-    return status;
+  if (explicit_authority_) {
+    std::set<std::string> root_keep{
+        "manifest." + std::to_string(*committed_id_),
+        "del." +
+            std::to_string(current_version_.delete_snapshot_path_suffix())};
+    auto status = Collect(path_, root_keep, &orphans,
+                          [](const auto &name, bool directory) {
+                            return !directory && OwnedRootFile(name);
+                          });
+    if (!status.ok()) {
+      return status;
+    }
   }
   auto metas = current_version_.persisted_segment_metas();
   if (current_version_.writing_segment_meta()) {
@@ -221,9 +217,15 @@ Status VersionManager::reclaim_unreferenced_files() {
                       : FileHelper::MakeFtsIndexPath(directory, block.id());
       keep.insert(ailego::FileHelper::PathFromUtf8(file).filename().u8string());
     }
-    status = Collect(directory, keep, false, &orphans,
-                     meta->writing_fts_checkpoint() != nullptr ||
-                         !meta->has_writing_forward_block());
+    // A failed first upgrade can leave immutable output beside a mainline
+    // collection. Its legacy files remain under legacy recovery authority.
+    const bool replaces_block_wal = meta->writing_fts_checkpoint() != nullptr ||
+                                    !meta->has_writing_forward_block();
+    auto status = Collect(
+        directory, keep, &orphans, [&](const auto &name, bool is_directory) {
+          return OwnedFtsEntry(name, is_directory, replaces_block_wal,
+                               explicit_authority_);
+        });
     if (!status.ok()) {
       return status;
     }

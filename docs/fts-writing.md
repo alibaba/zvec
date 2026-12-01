@@ -2,7 +2,7 @@
 
 ## 格式选择
 
-新集合首次拥有 FTS 字段时启用 run writer，包括通过 DDL 给普通列创建第一个 FTS 索引的情况。旧集合重开、写入和切段时沿用已提交的 RocksDB 格式。首次 optimize 直接将非空的 RocksDB 写入段封存为 V1，并在同一次 manifest 提交中切换到空的 run writer。空写入段可原地升级。已有的 RocksDB 封存段在 optimize 中转换为 V1。重开时按 manifest 中每个段的描述符选择 reader。
+新集合首次拥有 FTS 字段时启用 run writer，包括通过 DDL 给普通列创建第一个 FTS 索引的情况。旧集合重开、写入和切段时沿用已提交的 RocksDB 格式。首次 optimize 直接将非空的 RocksDB 写入段封存为新版不可变格式，并在同一次 manifest 提交中切换到空的 run writer。空写入段可原地升级。已有的 RocksDB 封存段在 optimize 中转换为同一封存格式。重开时按 manifest 中每个段的描述符选择 reader。
 
 run 与封存文件使用相同的字段编码。run 保存局部行号及其在父段中的起点，封存文件则覆盖完整段。打开文件时校验身份及行域。Windows 发布使用 NTFS 的目录同步能力。
 

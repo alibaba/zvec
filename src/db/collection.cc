@@ -50,6 +50,7 @@
 #include "db/doc_iterator_internal.h"
 #include "db/fts_writing_collection.h"
 #include "db/index/column/fts_column/fts_merge.h"
+#include "db/index/column/fts_column/fts_temp_directory.h"
 #include "db/index/column/vector_column/engine_helper.hpp"
 #include "db/index/common/delete_store.h"
 #include "db/index/common/id_map.h"
@@ -2959,6 +2960,23 @@ Status CollectionImpl::recovery(
   segment_manager_ = std::make_shared<SegmentManager>();
 
   auto segment_metas = v.persisted_segment_metas();
+
+  if (!options_.read_only_) {
+    // Replay can start new encoding jobs. Clear abandoned private scratch
+    // under the exclusive collection lock before opening any segment.
+    auto clear_scratch = [&](const auto &meta) {
+      auto status = fts::FtsTempDirectory::RemoveAbandoned(
+          FileHelper::MakeSegmentPath(path_, meta->id()));
+      if (!status.ok()) {
+        LOG_WARN("Recovery deferred private FTS scratch cleanup: %s",
+                 status.message().c_str());
+      }
+    };
+    for (const auto &meta : segment_metas) {
+      clear_scratch(meta);
+    }
+    clear_scratch(v.writing_segment_meta());
+  }
 
   SegmentOptions seg_options;
   seg_options.read_only_ = true;

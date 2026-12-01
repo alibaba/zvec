@@ -17,6 +17,7 @@
 #include <zvec/ailego/io/file.h>
 #include <zvec/db/collection.h>
 #include "db/common/file_helper.h"
+#include "db/fts_writing_collection.h"
 #include "db/index/column/fts_column/fts_file_lifetime.h"
 #include "db/index/common/version_manager.h"
 
@@ -41,15 +42,17 @@ TEST(FtsRecoveryCleanupTest, ReadOnlyPreservesAndWritableRetiresKnownOrphans) {
   const auto segment =
       FileHelper::MakeSegmentPath(root, committed.writing_segment_meta()->id());
   const auto custom = FileHelper::MakeCustomFtsPath(segment, 999, 1, {});
+  const auto scratch = segment + "/.fts-tmp/interrupted-job";
+  ASSERT_TRUE(std::filesystem::create_directories(scratch));
   const std::vector<std::string> files{custom,
-                                       custom + ".pending",
+                                       scratch + "/container.pending",
+                                       scratch + "/spool",
                                        root + "/manifest.999999",
                                        root + "/manifest.999998.pending",
                                        root + "/del.999999",
                                        segment + "/999.wal"};
-  const std::vector<std::string> directories{
-      custom + ".reserved", segment + "/fts.999.rocksdb",
-      segment + "/fts.998.rocksdb.build"};
+  const std::vector<std::string> directories{scratch,
+                                             segment + "/fts.999.rocksdb"};
   const std::vector<std::string> unknown{
       segment + "/fts.notes", root + "/manifest.notes",
       segment + "/fts.0999.rocksdb", root + "/del.0999999"};
@@ -58,7 +61,9 @@ TEST(FtsRecoveryCleanupTest, ReadOnlyPreservesAndWritableRetiresKnownOrphans) {
     ASSERT_TRUE(file.create(path, 0));
   }
   for (const auto &path : directories) {
-    ASSERT_TRUE(std::filesystem::create_directory(path));
+    if (path != scratch) {
+      ASSERT_TRUE(std::filesystem::create_directory(path));
+    }
   }
   for (const auto &path : unknown) {
     ASSERT_TRUE(std::filesystem::create_directory(path));
@@ -97,6 +102,36 @@ TEST(FtsRecoveryCleanupTest, ReadOnlyPreservesAndWritableRetiresKnownOrphans) {
   EXPECT_FALSE(std::filesystem::exists(custom));
   ASSERT_TRUE((*writable)->close().ok());
   writable->reset();
+  FileHelper::RemoveDirectory(root);
+}
+
+TEST(FtsRecoveryCleanupTest, InterruptedFirstUpgradeKeepsLegacyRecoveryFiles) {
+  const std::string root = "fts_first_upgrade_cleanup.fixture";
+  FileHelper::RemoveDirectory(root);
+  CollectionSchema schema{"legacy"};
+  schema.add_field(std::make_shared<FieldSchema>(
+      "text", DataType::STRING, true,
+      std::make_shared<FtsIndexParams>("whitespace")));
+  auto collection = internal::CreateLegacyFtsCollection(root, schema, {});
+  ASSERT_TRUE(collection) << collection.error().message();
+  ASSERT_TRUE((*collection)->close().ok());
+  collection->reset();
+  ASSERT_FALSE(std::filesystem::exists(root + "/manifest.current"));
+  auto manager = VersionManager::Recovery(root);
+  ASSERT_TRUE(manager) << manager.error().message();
+  const auto &version = (*manager)->get_current_version();
+  const auto segment =
+      FileHelper::MakeSegmentPath(root, version.writing_segment_meta()->id());
+  const auto candidate = FileHelper::MakeCustomFtsPath(segment, 42, 1, {});
+  const auto legacy = segment + "/fts.42.rocksdb";
+  ASSERT_TRUE(std::filesystem::create_directory(legacy));
+  {
+    ailego::File file;
+    ASSERT_TRUE(file.create(candidate, 0));
+  }
+  ASSERT_TRUE((*manager)->reclaim_unreferenced_files().ok());
+  EXPECT_TRUE(std::filesystem::is_directory(legacy));
+  EXPECT_FALSE(std::filesystem::exists(candidate));
   FileHelper::RemoveDirectory(root);
 }
 
