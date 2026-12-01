@@ -13,7 +13,7 @@
 // limitations under the License.
 #include "quantized_graph_kernels.h"
 #if ZVEC_QUANTIZED_GRAPH_SUPPORTED
-#include <turbo/distance/avx512_vnni/quantized_graph_center_dot.h>
+#include <turbo/distance/avx512_vnni/quantized_graph/quantized_graph_center_dot.h>
 #endif
 
 namespace zvec::turbo {

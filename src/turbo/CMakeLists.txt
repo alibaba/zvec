@@ -296,7 +296,7 @@ if(NOT MSVC AND _TURBO_TARGET_ARCH STREQUAL "arm64" AND
 endif()
 
 set(_qg_native_source
-  "${CMAKE_CURRENT_SOURCE_DIR}/distance/avx512_vnni/quantized_graph_kernels.cc")
+  "${CMAKE_CURRENT_SOURCE_DIR}/distance/avx512_vnni/quantized_graph/quantized_graph_kernels.cc")
 if(ZVEC_QUANTIZED_GRAPH_SUPPORTED)
   set_source_files_properties(${_qg_native_source} PROPERTIES
     COMPILE_FLAGS "-march=x86-64"

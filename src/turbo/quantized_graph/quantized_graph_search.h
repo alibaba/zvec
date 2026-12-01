@@ -23,7 +23,7 @@
 #if ZVEC_QUANTIZED_GRAPH_SUPPORTED
 #include <turbo/distance/avx512/quantized_graph/quantized_graph_frontier.h>
 #include <turbo/distance/avx512/quantized_graph/quantized_graph_select.h>
-#include <turbo/distance/avx512_vnni/quantized_graph_center_dot.h>
+#include <turbo/distance/avx512_vnni/quantized_graph/quantized_graph_center_dot.h>
 #endif
 
 namespace zvec::turbo {
