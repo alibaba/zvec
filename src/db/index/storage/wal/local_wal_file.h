@@ -83,6 +83,7 @@ class LocalWalFile : public WalFile {
   }
 
  private:
+  // Caller holds file_mutex_ through the corresponding flush decision.
   int write_record(WalRecord &record);
 
  private:
@@ -94,7 +95,7 @@ class LocalWalFile : public WalFile {
   std::string wal_path_{};
   std::mutex file_mutex_;
   uint32_t max_docs_wal_flush_{0};
-  std::atomic<uint64_t> docs_count_{0UL};
+  uint64_t docs_count_{0};
   std::atomic<uint64_t> bytes_{0};
   WalHeader header_{};
   uint64_t epoch_{0};

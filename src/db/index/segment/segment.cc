@@ -6021,6 +6021,8 @@ Status SegmentImpl::migrate_fts_writer() {
     }
     block.set_columns(names);
     auto retirement = version_manager_->fts_retirement();
+    // Drain private runs and the new epoch after their last writer closes.
+    AILEGO_DEFER([&] { retirement->retry(); });
     auto next = fts::FtsWritingIndex::Open(
         seg_path_, id(), block.id(), options_.enable_mmap_, *collection_schema_,
         retirement, version_manager_->fts_read_budget(),

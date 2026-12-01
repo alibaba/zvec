@@ -29,6 +29,11 @@
 #include <fstream>
 #include <iterator>
 #include <gtest/gtest.h>
+#if GTEST_HAS_DEATH_TEST && !defined(_WIN32)
+#include <sys/resource.h>
+#include <csignal>
+#include <cstdlib>
+#endif
 #include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/ailego/utility/string_helper.h>
 #include <zvec/ailego/utility/time_helper.h>
@@ -101,6 +106,39 @@ TEST_F(WalFileTest, ReadOnlyCannotCreateWal) {
   EXPECT_NE(0, wal->open(options));
   EXPECT_FALSE(FileHelper::FileExists(path));
 }
+
+#if GTEST_HAS_DEATH_TEST && !defined(_WIN32)
+TEST_F(WalFileTest, IncompleteEpochHeaderCanBeRetriedAtTheSamePath) {
+  const std::string path = "./data.wal.partial_epoch";
+  WalOptions options;
+  options.create_new = true;
+  options.epoch = 1;
+  testing::FLAGS_gtest_death_test_style = "threadsafe";
+  // Limit only the child so the real header write fails after creating a file.
+  ASSERT_EXIT(
+      {
+        struct rlimit limit {};
+        if (getrlimit(RLIMIT_FSIZE, &limit) != 0 ||
+            std::signal(SIGXFSZ, SIG_IGN) == SIG_ERR) {
+          std::_Exit(2);
+        }
+        limit.rlim_cur = 1;
+        if (setrlimit(RLIMIT_FSIZE, &limit) != 0) {
+          std::_Exit(2);
+        }
+        std::_Exit(WalFile::Create(path)->open(options) == 0 ? 1 : 0);
+      },
+      ::testing::ExitedWithCode(0), "");
+  ASSERT_FALSE(FileHelper::FileExists(path));
+  WalFilePtr wal;
+  ASSERT_EQ(0, WalFile::CreateAndOpen(path, options, &wal));
+  ASSERT_EQ(0, wal->append("first"));
+  EXPECT_NE(0, WalFile::Create(path)->open(options));
+  ASSERT_EQ(0, wal->prepare_for_read());
+  EXPECT_EQ("first", wal->next());
+  EXPECT_EQ(0, wal->remove());
+}
+#endif
 
 TEST_F(WalFileTest, EpochOperationChecksIdentityAndWireLayout) {
   WalOperation op;

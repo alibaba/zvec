@@ -56,6 +56,7 @@ int LocalWalFile::append(std::string &&data) {
       reinterpret_cast<const void *>(data.data()), record.length_, 0);
   record.content_ = std::forward<std::string>(data);
 
+  std::lock_guard<std::mutex> lock(file_mutex_);
   if (write_record(record) < 0) {
     WLOG_ERROR("Wal write record error. record.length_[%zu]",
                (size_t)record.length_);
@@ -90,13 +91,7 @@ int LocalWalFile::open(const WalOptions &wal_option) {
     return -1;
   }
   if (wal_option.create_new) {
-    if (FileHelper::FileExists(wal_path_)) {
-      WLOG_ERROR("Wal open error. file already exist create_new[%d]",
-                 wal_option.create_new);
-      return -1;
-    }
-
-    if (!file_.create(wal_path_, false)) {
+    if (!file_.create_exclusive(wal_path_.c_str())) {
       WLOG_ERROR("Wal create error. create_new[%d]", wal_option.create_new);
       return -1;
     }
@@ -111,6 +106,10 @@ int LocalWalFile::open(const WalOptions &wal_option) {
       WLOG_ERROR("Wal write header error. create_new[%d]",
                  wal_option.create_new);
       file_.close();
+      // Exclusive creation makes this partial header private to this writer.
+      if (!FileHelper::RemoveFile(wal_path_)) {
+        WLOG_ERROR("Cannot remove incomplete WAL [%s]", wal_path_.c_str());
+      }
       return -1;
     }
 
@@ -143,6 +142,7 @@ int LocalWalFile::open(const WalOptions &wal_option) {
   }
 
   max_docs_wal_flush_ = wal_option.max_docs_wal_flush;
+  docs_count_ = 0;
   bytes_ = file_.size();
   read_only_ = wal_option.read_only;
   opened_ = true;
@@ -174,12 +174,14 @@ int LocalWalFile::remove() {
 }
 
 int LocalWalFile::flush() {
+  std::lock_guard<std::mutex> lock(file_mutex_);
   CHECK_STATUS(opened_, true);
   CHECK_STATUS(read_only_, false);
   if (!file_.flush()) {
     WLOG_ERROR("Wal flush error.");
     return -1;
   }
+  docs_count_ = 0;
   return 0;
 }
 
@@ -213,7 +215,6 @@ int LocalWalFile::write_record(WalRecord &record) {
   int write_size = 0;
   int ret = -1;
 
-  std::lock_guard<std::mutex> lock(file_mutex_);
   if (epoch_) {
     std::string frame;
     fts::format::AppendU32(record.length_, &frame);
