@@ -41,9 +41,12 @@ TEST(FtsRecoveryCleanupTest, ReadOnlyPreservesAndWritableRetiresKnownOrphans) {
   const auto segment =
       FileHelper::MakeSegmentPath(root, committed.writing_segment_meta()->id());
   const auto custom = FileHelper::MakeCustomFtsPath(segment, 999, 1, {});
-  const std::vector<std::string> files{
-      custom, custom + ".pending", root + "/manifest.999999",
-      root + "/manifest.999998.pending", root + "/del.999999"};
+  const std::vector<std::string> files{custom,
+                                       custom + ".pending",
+                                       root + "/manifest.999999",
+                                       root + "/manifest.999998.pending",
+                                       root + "/del.999999",
+                                       segment + "/999.wal"};
   const std::vector<std::string> directories{
       custom + ".reserved", segment + "/fts.999.rocksdb",
       segment + "/fts.998.rocksdb.build"};

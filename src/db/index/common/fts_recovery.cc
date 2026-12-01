@@ -54,7 +54,13 @@ bool OwnedRootFile(std::string_view name) {
   return name.substr(0, 4) == "del." && Number(name.substr(4), UINT32_MAX);
 }
 
-bool OwnedFtsEntry(std::string_view name, bool directory) {
+bool OwnedFtsEntry(std::string_view name, bool directory, bool epoch_wal) {
+  if (!directory && epoch_wal) {
+    auto block = name;
+    if (StripSuffix(&block, ".wal") && Number(block, UINT32_MAX)) {
+      return true;
+    }
+  }
   if (!directory && name.substr(0, 10) == "wal.epoch.") {
     return name.substr(10) != "0" && Number(name.substr(10), UINT64_MAX);
   }
@@ -133,7 +139,8 @@ uint64_t DirectoryBytes(const std::filesystem::path &directory,
 }
 
 Status Collect(const std::string &directory, const std::set<std::string> &keep,
-               bool root, std::vector<Orphan> *orphans) {
+               bool root, std::vector<Orphan> *orphans,
+               bool epoch_wal = false) {
   std::error_code error;
   std::filesystem::directory_iterator it(
       ailego::FileHelper::PathFromUtf8(directory), error),
@@ -149,7 +156,7 @@ Status Collect(const std::string &directory, const std::set<std::string> &keep,
     if (!keep.count(name) && !std::filesystem::is_symlink(status) &&
         (is_directory || std::filesystem::is_regular_file(status)) &&
         (root ? (!is_directory && OwnedRootFile(name))
-              : OwnedFtsEntry(name, is_directory))) {
+              : OwnedFtsEntry(name, is_directory, epoch_wal))) {
       const auto bytes = is_directory ? DirectoryBytes(it->path(), error)
                                       : it->file_size(error);
       if (error) {
@@ -214,7 +221,9 @@ Status VersionManager::reclaim_unreferenced_files() {
                       : FileHelper::MakeFtsIndexPath(directory, block.id());
       keep.insert(ailego::FileHelper::PathFromUtf8(file).filename().u8string());
     }
-    status = Collect(directory, keep, false, &orphans);
+    status = Collect(directory, keep, false, &orphans,
+                     meta->writing_fts_checkpoint() != nullptr ||
+                         !meta->has_writing_forward_block());
     if (!status.ok()) {
       return status;
     }
