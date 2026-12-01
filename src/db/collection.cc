@@ -306,7 +306,7 @@ class CollectionImpl : public Collection {
 
   std::vector<SegmentTask::Ptr> build_create_fts_index_task(
       const std::vector<Segment::Ptr> &segments, const std::string &column,
-      const IndexParams::Ptr &index_params);
+      const IndexParams::Ptr &index_params, bool use_run_writer);
 
   std::vector<SegmentTask::Ptr> build_drop_fts_index_task(
       const std::vector<Segment::Ptr> &segments, const std::string &column);
@@ -908,15 +908,17 @@ Status CollectionImpl::create_index(const std::string &column_name,
         "] on the same column");
   }
 
+  const bool use_run_writer = index_params->type() == IndexType::FTS &&
+                              (version_manager_->use_fts_runs() ||
+                               version_manager_->prefer_sealed_fts());
   fts::FtsWritingSchema::Ptr analysis, rebuilt_field;
   if (index_params->type() == IndexType::FTS &&
-      (version_manager_->prefer_sealed_fts() ||
-       version_manager_->uses_commit_record() ||
-       version_manager_->use_fts_runs())) {
-    // Rebuilding a custom field stages a run, including for sealed outputs.
+      (use_run_writer || version_manager_->uses_commit_record())) {
+    // Admit both the successor writer and any run builder for historical rows
+    // before rolling over the current segment.
     s = admit_fts_schema(new_schema->fts_fields(), &analysis);
     CHECK_RETURN_STATUS(s);
-    if (version_manager_->use_fts_runs() &&
+    if (use_run_writer &&
         (writing_segment_->has_record() || segment_manager_->segment_count())) {
       s = admit_fts_schema({new_schema->get_field_ptr(column_name)},
                            &rebuilt_field);
@@ -952,7 +954,7 @@ Status CollectionImpl::create_index(const std::string &column_name,
                                            index_params, options.concurrency_);
   } else if (index_params->type() == IndexType::FTS) {
     tasks = build_create_fts_index_task(persist_segments, column_name,
-                                        index_params);
+                                        index_params, use_run_writer);
   } else {
     return Status::NotSupported(
         "create_index: index type [",
@@ -1087,11 +1089,11 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_create_scalar_index_task(
 
 std::vector<SegmentTask::Ptr> CollectionImpl::build_create_fts_index_task(
     const std::vector<Segment::Ptr> &segments, const std::string &column,
-    const IndexParams::Ptr &index_params) {
+    const IndexParams::Ptr &index_params, bool use_run_writer) {
   std::vector<SegmentTask::Ptr> tasks;
   for (auto &segment : segments) {
     tasks.push_back(SegmentTask::CreateCreateFtsIndexTask(
-        CreateFtsIndexTask{segment, column, index_params}));
+        CreateFtsIndexTask{segment, column, index_params, use_run_writer}));
   }
   return tasks;
 }

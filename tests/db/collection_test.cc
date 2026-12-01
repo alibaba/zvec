@@ -597,6 +597,52 @@ TEST_F(CollectionTest, RepeatedAnalyzerConfigurationCanFlushReindexAndClose) {
   EXPECT_EQ("id", hits->front()->pk_ref());
 }
 
+TEST_F(CollectionTest, FirstFtsBackfillUsesTheTargetWritersTokenBudget) {
+  CollectionSchema schema("backfill");
+  auto filters = std::make_shared<FtsIndexParams>(
+      "whitespace", std::vector<std::string>{"ascii_folding", "lowercase"});
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "body", DataType::STRING, true, filters))
+                  .ok());
+  std::vector<Doc> docs(1);
+  docs[0].set_pk("old");
+  docs[0].set("body", std::string(256 * 1024, 'x') + " needle");
+  // A single token exceeds the two filters' shared transformation workspace.
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+  auto direct = collection_->insert(docs);
+  ASSERT_TRUE(direct && direct->size() == 1);
+  ASSERT_EQ(StatusCode::RESOURCE_EXHAUSTED, direct->front().code());
+  ASSERT_TRUE(collection_->destroy().ok());
+  collection_.reset();
+
+  ASSERT_TRUE(schema.drop_index("body").ok());
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 1));
+  auto backfill = collection_->create_index("body", filters);
+  ASSERT_EQ(direct->front().code(), backfill.code()) << backfill.message();
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto reopened_schema = collection_->schema();
+  ASSERT_TRUE(reopened_schema && !reopened_schema->has_fts_field());
+
+  // A tokenizer that can borrow the long token can index the same stored row.
+  backfill = collection_->create_index(
+      "body", std::make_shared<FtsIndexParams>("whitespace",
+                                               std::vector<std::string>{}));
+  ASSERT_TRUE(backfill.ok()) << backfill.message();
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  SearchQuery query;
+  query.target_.field_name_ = "body";
+  FtsClause clause;
+  clause.query_string_ = "needle";
+  query.target_.clause_ = clause;
+  query.topk_ = 1;
+  auto hits = collection_->query(query);
+  ASSERT_TRUE(hits) << hits.error().message();
+  ASSERT_EQ(1u, hits->size());
+  EXPECT_EQ("old", hits->front()->pk_ref());
+}
+
 TEST_F(CollectionTest, Feature_CreateAndOpen_Empty) {
   int doc_count = 0;
   int loop_count = 100;

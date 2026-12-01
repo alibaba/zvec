@@ -203,14 +203,16 @@ struct DropScalarIndexTask {
 
 struct CreateFtsIndexTask {
   CreateFtsIndexTask(Segment::Ptr input_segment, std::string column,
-                     IndexParams::Ptr index_params)
+                     IndexParams::Ptr index_params, bool use_run_writer)
       : input_segment_(input_segment),
         column_(std::move(column)),
-        index_params_(std::move(index_params)) {}
+        index_params_(std::move(index_params)),
+        use_run_writer_(use_run_writer) {}
 
   Segment::Ptr input_segment_;
   std::string column_;
   IndexParams::Ptr index_params_;
+  bool use_run_writer_;
 
   // output
   SegmentMeta::Ptr output_segment_meta_;

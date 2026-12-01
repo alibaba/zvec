@@ -255,6 +255,7 @@ class SegmentImpl : public Segment,
 
   Status create_fts_index(const std::string &column,
                           const IndexParams::Ptr &index_params,
+                          bool use_run_writer,
                           SegmentMeta::Ptr *new_segment_meta,
                           FtsIndexer::Ptr *output_fts_indexer) override;
 
@@ -324,11 +325,12 @@ class SegmentImpl : public Segment,
   Status flush_unsafe();
   void install_fts_index_unsafe(FtsIndexer::Ptr indexer);
   Result<PreparedFtsSeal> prepare_fts_fields(
-      const CollectionSchema &schema, const std::string &rebuild_column = {});
+      const CollectionSchema &schema, const std::string &rebuild_column = {},
+      bool use_run_writer = false);
   Result<fts::format::FieldMetadata> build_fts_field(
       const FieldSchema::Ptr &field, uint32_t rows,
       fts::format::FieldMetadata identity, fts::FtsContainerWriter *writer,
-      uint32_t ordinal, uint64_t temporary_bytes);
+      uint32_t ordinal, uint64_t temporary_bytes, bool use_run_writer);
   Status cleanup();
   bool ready_for_dump_block();
 
@@ -6459,6 +6461,7 @@ Result<std::vector<fts::FtsResult>> SegmentImpl::fts_search(
 
 Status SegmentImpl::create_fts_index(const std::string &column,
                                      const IndexParams::Ptr &index_params,
+                                     bool use_run_writer,
                                      SegmentMeta::Ptr *out_segment_meta,
                                      FtsIndexer::Ptr *out_fts_indexer) {
   auto fts_params = std::dynamic_pointer_cast<FtsIndexParams>(index_params);
@@ -6490,10 +6493,10 @@ Status SegmentImpl::create_fts_index(const std::string &column,
   auto new_schema = std::make_shared<CollectionSchema>(*collection_schema_);
   new_schema->get_field(column)->set_index_params(index_params);
 
-  if ((fts_indexer_ && fts_indexer_->custom_block()) ||
+  if (use_run_writer || (fts_indexer_ && fts_indexer_->custom_block()) ||
       (version_manager_ && version_manager_->prefer_sealed_fts()) ||
       (version_manager_ && version_manager_->uses_commit_record())) {
-    auto prepared = prepare_fts_fields(*new_schema, column);
+    auto prepared = prepare_fts_fields(*new_schema, column, use_run_writer);
     if (!prepared) {
       return prepared.error();
     }
@@ -6715,7 +6718,8 @@ void SegmentImpl::install_fts_index_unsafe(FtsIndexer::Ptr indexer) {
 }
 
 Result<Segment::PreparedFtsSeal> SegmentImpl::prepare_fts_fields(
-    const CollectionSchema &schema, const std::string &rebuild_column) {
+    const CollectionSchema &schema, const std::string &rebuild_column,
+    bool use_run_writer) {
   SegmentMeta::Ptr metadata;
   uint64_t rows;
   {
@@ -6760,7 +6764,8 @@ Result<Segment::PreparedFtsSeal> SegmentImpl::prepare_fts_fields(
           uint32_t ordinal) -> Result<fts::format::FieldMetadata> {
         if (identity.name == rebuild_column) {
           return build_fts_field(fields[ordinal], static_cast<uint32_t>(rows),
-                                 std::move(identity), writer, ordinal, *space);
+                                 std::move(identity), writer, ordinal, *space,
+                                 use_run_writer);
         }
         auto source = open_fts_source(identity.name, writer->workspace());
         if (!source) {
@@ -6780,13 +6785,13 @@ Result<Segment::PreparedFtsSeal> SegmentImpl::prepare_fts_fields(
 Result<fts::format::FieldMetadata> SegmentImpl::build_fts_field(
     const FieldSchema::Ptr &field, uint32_t rows,
     fts::format::FieldMetadata identity, fts::FtsContainerWriter *writer,
-    uint32_t ordinal, uint64_t temporary_bytes) {
+    uint32_t ordinal, uint64_t temporary_bytes, bool use_run_writer) {
   if (field->data_type() != DataType::STRING) {
     return tl::make_unexpected(
         Status::InvalidArgument("FTS rebuild requires a string field"));
   }
   // Only the changed field is analyzed again. Its private builder follows
-  // the collection's writing format and writes directly into the final
+  // the target collection's writing format and writes directly into the final
   // generation beside the unchanged fields.
   auto workspace = fts::FtsTempDirectory::Create(seg_path_);
   if (!workspace) {
@@ -6797,7 +6802,7 @@ Result<fts::format::FieldMetadata> SegmentImpl::build_fts_field(
   FtsIndexer::Ptr indexer;
   fts::FtsWritingIndex::Ptr builder;
   const auto field_block_id = allocate_block_id();
-  if (version_manager_->use_fts_runs()) {
+  if (use_run_writer) {
     CollectionSchema field_schema(collection_schema_->name());
     auto status = field_schema.add_field(field);
     CHECK_RETURN_STATUS_EXPECTED(status);

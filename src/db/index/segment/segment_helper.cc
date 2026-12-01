@@ -91,7 +91,7 @@ Status SegmentHelper::Execute(SegmentTask::Ptr &task) {
   } else if (std::holds_alternative<CreateFtsIndexTask>(task_info)) {
     auto &fts_task = std::get<CreateFtsIndexTask>(task_info);
     s = fts_task.input_segment_->create_fts_index(
-        fts_task.column_, fts_task.index_params_,
+        fts_task.column_, fts_task.index_params_, fts_task.use_run_writer_,
         &fts_task.output_segment_meta_, &fts_task.output_fts_indexer_);
   } else if (std::holds_alternative<DropFtsIndexTask>(task_info)) {
     auto &fts_task = std::get<DropFtsIndexTask>(task_info);

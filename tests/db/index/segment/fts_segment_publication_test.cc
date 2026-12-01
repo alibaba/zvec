@@ -874,8 +874,8 @@ TEST_P(FtsSegmentPublicationTest, MultiFieldDdlKeepsOtherFieldAndOldReader) {
   fts::format::Identity extra_identity{};
   for (const auto &tokenizer : {"whitespace", "standard"}) {
     auto new_params = std::make_shared<FtsIndexParams>(tokenizer);
-    status =
-        (*segment)->create_fts_index("extra", new_params, &changed, &indexer);
+    status = (*segment)->create_fts_index(
+        "extra", new_params, (*versions)->use_fts_runs(), &changed, &indexer);
     ASSERT_TRUE(status.ok()) << status.message();
     schema.get_field("extra")->set_index_params(new_params);
     candidate = (*versions)->get_current_version();

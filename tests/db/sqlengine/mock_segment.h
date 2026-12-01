@@ -544,6 +544,7 @@ class MockSegment : public Segment {
 
   Status create_fts_index(const std::string &column,
                           const IndexParams::Ptr &index_params,
+                          bool use_run_writer,
                           SegmentMeta::Ptr *new_segment_meta,
                           FtsIndexer::Ptr *output_fts_indexer) override {
     return Status::OK();
