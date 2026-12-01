@@ -132,6 +132,7 @@ Status FtsDictionaryWriter::flush_block() {
   auto status = write_block(pending_);
   if (status.ok()) {
     pending_ = {};
+    pending_bytes_ = format::kDictionaryHeaderBytes;
   }
   return status;
 }
@@ -160,19 +161,16 @@ Status FtsDictionaryWriter::add(std::string_view term,
       return Status::InvalidArgument("FTS terms must be strictly sorted");
     }
   }
-  format::DictionaryBlock singleton;
-  singleton.first_ordinal = count_;
-  bool oversized = term.size() > kChunk;
-  if (!oversized) {
-    singleton.terms.emplace_back(term);
-    oversized = !format::EncodeDictionary(singleton).has_value();
-  }
-  if (oversized) {
+  const auto room = kChunk - format::kDictionaryHeaderBytes;
+  const size_t first_bytes =
+      term.size() <= kChunk ? format::DictionaryEntryBytes({}, term) : kChunk;
+  if (first_bytes > room) {
     status_ = flush_block();
     if (!status_.ok()) {
       return status_;
     }
-    singleton.terms.clear();
+    format::DictionaryBlock singleton;
+    singleton.first_ordinal = count_;
     singleton.oversized = format::ByteRange{terms_->size(), term.size()};
     status_ = terms_->append(term);
     if (status_.ok()) {
@@ -181,21 +179,22 @@ Status FtsDictionaryWriter::add(std::string_view term,
     previous_large_ = singleton.oversized;
     previous_.clear();
   } else {
-    if (pending_.terms.size() == format::kDictionaryBlockTerms) {
+    size_t bytes = pending_.terms.empty() ? first_bytes
+                                          : format::DictionaryEntryBytes(
+                                                pending_.terms.back(), term);
+    if (pending_.terms.size() == format::kDictionaryBlockTerms ||
+        bytes > kChunk - pending_bytes_) {
       status_ = flush_block();
-    }
-    if (!status_.ok()) {
-      return status_;
+      if (!status_.ok()) {
+        return status_;
+      }
+      bytes = first_bytes;
     }
     if (pending_.terms.empty()) {
       pending_.first_ordinal = count_;
     }
     pending_.terms.emplace_back(term);
-    if (!format::EncodeDictionary(pending_)) {
-      pending_.terms.pop_back();
-      status_ = flush_block();
-      pending_ = std::move(singleton);
-    }
+    pending_bytes_ += bytes;
     previous_.assign(term);
     previous_large_.reset();
   }
@@ -363,11 +362,6 @@ struct FtsDictionaryReader::Record {
   uint64_t first{0};
   uint32_t count{0};
   format::ByteRange bytes;
-};
-
-struct FtsDictionaryReader::IndexPage {
-  uint64_t first{UINT64_MAX};
-  FtsReadRange bytes;
 };
 
 FtsDictionaryReader::~FtsDictionaryReader() {
@@ -674,12 +668,14 @@ Result<std::optional<FtsDictionaryEntry>> FtsDictionaryReader::next(
       if (scan->ordinal_ != count_) {
         return tl::make_unexpected(Corrupt());
       }
+      scan->directory_ = {};
+      scan->term_meta_ = {};
+      scan->block_ = {};
       return std::optional<FtsDictionaryEntry>{};
     }
     scan->term_meta_ = {};
     scan->block_ = {};
-    IndexPage directory;
-    auto leaf = record(scan->leaf_, &directory);
+    auto leaf = record(scan->leaf_, &scan->directory_);
     if (!leaf || leaf->first != scan->ordinal_) {
       return tl::make_unexpected(leaf ? Corrupt() : leaf.error());
     }

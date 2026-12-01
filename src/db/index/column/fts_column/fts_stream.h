@@ -63,7 +63,7 @@ class FtsSpoolWorkspace {
   uint64_t bytes_left_;
   uint32_t files_left_;
   uint64_t next_file_{0};
-  std::array<FtsSpool *, 4> open_streams_{};
+  std::array<FtsSpool *, 16> open_streams_{};
 };
 
 // Private candidate workspace. All offsets are checked before platform casts;

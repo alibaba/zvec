@@ -80,9 +80,9 @@ TEST(FtsSpoolTest, LargeStreamsReopenAtTheRequestedOffset) {
   ASSERT_TRUE(std::filesystem::create_directory(dir));
   {
     auto workspace =
-        std::make_shared<FtsSpoolWorkspace>(dir.u8string(), 1u << 20, 12);
+        std::make_shared<FtsSpoolWorkspace>(dir.u8string(), 1u << 20, 20);
     std::vector<std::unique_ptr<FtsSpool>> streams;
-    for (char id = 'a'; id <= 'i'; ++id) {
+    for (char id = 'a'; id <= 't'; ++id) {
       auto spool = FtsSpool::Create(workspace);
       ASSERT_TRUE(spool);
       ASSERT_TRUE((*spool)->append(std::string(10000, id)).ok());

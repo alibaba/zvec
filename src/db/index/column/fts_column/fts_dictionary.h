@@ -55,6 +55,7 @@ class FtsDictionaryWriter {
   Result<int> compare_previous(std::string_view term);
   std::unique_ptr<FtsSpool> terms_, index_, metadata_;
   format::DictionaryBlock pending_;
+  size_t pending_bytes_{format::kDictionaryHeaderBytes};
   std::string previous_;
   std::optional<format::ByteRange> previous_large_;
   format::DictionaryFingerprint fingerprint_;
@@ -99,6 +100,11 @@ class FtsDictionaryEntry {
 // stay distinguishable.
 class FtsDictionaryReader
     : public std::enable_shared_from_this<FtsDictionaryReader> {
+  struct IndexPage {
+    uint64_t first{UINT64_MAX};
+    FtsReadRange bytes;
+  };
+
  public:
   using Pointer = std::shared_ptr<FtsDictionaryReader>;
   ~FtsDictionaryReader();
@@ -113,6 +119,7 @@ class FtsDictionaryReader
     uint64_t leaf_{0}, ordinal_{0};
     uint32_t remaining_{0};
     format::DictionaryBlock block_;
+    IndexPage directory_;
     FtsReadRange term_meta_;
   };
   Result<std::optional<FtsDictionaryEntry>> next(Scan *scan);
@@ -125,7 +132,6 @@ class FtsDictionaryReader
  private:
   friend class FtsDictionaryEntry;
   struct Record;
-  struct IndexPage;
   struct Level {
     uint64_t offset;
     uint64_t count;

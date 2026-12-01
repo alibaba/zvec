@@ -150,7 +150,7 @@ class FtsFieldWriter {
   std::string term_;
   uint64_t term_size_{0};
   FtsTermSource term_source_;
-  uint64_t df_{0}, tf_{0}, raw_start_{0};
+  uint64_t df_{0}, tf_{0}, raw_bytes_{0};
   uint32_t last_doc_{0}, first_position_{0};
   RawPosting first_;
   // Private native scratch, never persisted as part of an index. Keep the

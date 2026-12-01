@@ -118,6 +118,34 @@ class LegacyFieldSource final
     if (end->has_value()) {
       return Corrupt();
     }
+    // Postings visit rows in order within each term. Keep one dirty page
+    // across terms and reuse it in the final statistics scan.
+    constexpr uint64_t page_rows = 256;
+    std::string page;
+    uint64_t first_row = UINT64_MAX;
+    bool dirty = false;
+    auto read_row = [&](uint64_t row) -> Result<std::string_view> {
+      const auto first = row - row % page_rows;
+      if (first != first_row) {
+        if (dirty) {
+          auto status = documents_->overwrite(first_row * kRowBytes, page);
+          if (!status.ok()) {
+            return tl::make_unexpected(status);
+          }
+          dirty = false;
+        }
+        const auto count =
+            std::min<uint64_t>(page_rows, statistics_.rows - first);
+        auto bytes = documents_->read(first * kRowBytes, count * kRowBytes);
+        if (!bytes) {
+          return tl::make_unexpected(bytes.error());
+        }
+        page = std::move(*bytes);
+        first_row = first;
+      }
+      return std::string_view(page).substr((row - first_row) * kRowBytes,
+                                           kRowBytes);
+    };
     LegacyTerms cursor(shared_from_this());
     for (;;) {
       auto term = cursor.next();
@@ -146,8 +174,7 @@ class LegacyFieldSource final
         if (!payload) {
           return payload.error();
         }
-        const uint64_t offset = uint64_t{*row} * kRowBytes;
-        auto old = documents_->read(offset, kRowBytes);
+        auto old = read_row(*row);
         if (!old) {
           return old.error();
         }
@@ -165,10 +192,8 @@ class LegacyFieldSource final
         format::AppendU32(payload->length, &bytes);
         bytes.append(2, '\1');
         format::AppendU64(sum + payload->tf, &bytes);
-        auto status = documents_->overwrite(offset, bytes);
-        if (!status.ok()) {
-          return status;
-        }
+        page.replace((*row - first_row) * kRowBytes, kRowBytes, bytes);
+        dirty = true;
       }
     }
     // The sealed source cannot change. Reuse the validation pass to bound
@@ -177,7 +202,7 @@ class LegacyFieldSource final
     term_workspace_limit_ = cursor.workspace_limit();
     uint64_t tokens = 0;
     for (uint64_t row = 0; row < statistics_.rows; ++row) {
-      auto bytes = documents_->read(row * kRowBytes, kRowBytes);
+      auto bytes = read_row(row);
       if (!bytes) {
         return bytes.error();
       }
@@ -189,7 +214,11 @@ class LegacyFieldSource final
       }
       tokens += length;
     }
-    return tokens == statistics_.total_tokens ? Status::OK() : Corrupt();
+    if (tokens != statistics_.total_tokens) {
+      return Corrupt();
+    }
+    return dirty ? documents_->overwrite(first_row * kRowBytes, page)
+                 : Status::OK();
   }
 
   std::shared_ptr<RocksdbContext> context_;

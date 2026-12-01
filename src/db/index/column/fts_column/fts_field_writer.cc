@@ -163,7 +163,7 @@ Status FtsFieldWriter::begin_term(std::string_view term) {
   term_source_ = {};
   in_term_ = true;
   df_ = tf_ = 0;
-  raw_start_ = raw_->size();
+  raw_bytes_ = 0;
   first_deferred_ = false;
   first_ = {};
   return Status::OK();
@@ -185,7 +185,7 @@ Status FtsFieldWriter::begin_term(uint64_t length, FtsTermSource source) {
   term_source_ = std::move(source);
   in_term_ = true;
   df_ = tf_ = 0;
-  raw_start_ = raw_->size();
+  raw_bytes_ = 0;
   first_deferred_ = false;
   first_ = {};
   return Status::OK();
@@ -194,9 +194,13 @@ Status FtsFieldWriter::begin_term(uint64_t length, FtsTermSource source) {
 Status FtsFieldWriter::store_raw(const RawPosting &posting) {
   static_assert(std::is_trivially_copyable_v<RawPosting>);
   if (raw_count_ == raw_block_.size()) {
-    auto status =
-        raw_->append({reinterpret_cast<const char *>(raw_block_.data()),
-                      sizeof(raw_block_)});
+    // Reuse the scratch blocks of the previous term. Only the longest
+    // posting list sets the temporary space high-water mark.
+    std::string_view bytes(reinterpret_cast<const char *>(raw_block_.data()),
+                           sizeof(raw_block_));
+    auto status = raw_bytes_ < raw_->size() ? raw_->overwrite(raw_bytes_, bytes)
+                                            : raw_->append(bytes);
+    raw_bytes_ += bytes.size();
     if (!status.ok()) {
       return status;
     }
@@ -370,7 +374,7 @@ Status FtsFieldWriter::end_term() {
       std::array<RawPosting, format::kBlockDocs> staged;
       const RawPosting *raw = raw_block_.data();
       if (done < df_ - raw_count_) {
-        auto bytes = raw_->read(raw_start_ + done * sizeof(RawPosting),
+        auto bytes = raw_->read(done * sizeof(RawPosting),
                                 block.count * sizeof(RawPosting));
         if (!bytes) {
           return status_ = bytes.error();

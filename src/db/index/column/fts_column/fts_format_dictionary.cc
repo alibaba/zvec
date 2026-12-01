@@ -106,6 +106,24 @@ int CompareTerms(std::string_view left, std::string_view right) {
   return left.size() < right.size() ? -1 : (left.size() > right.size() ? 1 : 0);
 }
 
+namespace {
+size_t SharedPrefix(std::string_view previous, std::string_view term) {
+  size_t prefix = 0;
+  while (prefix < previous.size() && prefix < term.size() &&
+         previous[prefix] == term[prefix]) {
+    ++prefix;
+  }
+  return prefix;
+}
+}  // namespace
+
+size_t DictionaryEntryBytes(std::string_view previous, std::string_view term) {
+  const auto prefix = SharedPrefix(previous, term);
+  const auto suffix = term.size() - prefix;
+  // Both lengths fit in at most two base-128 varint bytes in an ordinary block.
+  return 2 + (prefix >= 128) + (suffix >= 128) + suffix;
+}
+
 Result<std::string> EncodeDictionary(const DictionaryBlock &block) {
   const size_t count = block.oversized ? 1 : block.terms.size();
   if (count == 0 || count > kDictionaryBlockTerms ||
@@ -137,11 +155,7 @@ Result<std::string> EncodeDictionary(const DictionaryBlock &block) {
       return tl::make_unexpected(
           Status::InvalidArgument("Unsorted FTS dictionary"));
     }
-    size_t prefix = 0;
-    while (prefix < previous.size() && prefix < term.size() &&
-           previous[prefix] == term[prefix]) {
-      ++prefix;
-    }
+    const size_t prefix = SharedPrefix(previous, term);
     std::string header;
     AppendVarint(prefix, &header);
     AppendVarint(term.size() - prefix, &header);

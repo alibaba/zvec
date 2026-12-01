@@ -262,6 +262,9 @@ struct DictionaryBlock {
 
 constexpr size_t kDictionaryBlockBytes = 4096;
 constexpr size_t kDictionaryBlockTerms = 64;
+constexpr size_t kDictionaryHeaderBytes = 16;
+// Encoded bytes of one ordinary prefix-compressed entry (term <= 4096 bytes).
+size_t DictionaryEntryBytes(std::string_view previous, std::string_view term);
 // The worst prefix expansion of an ordinary block is also explicitly bounded.
 constexpr size_t kDictionaryDecodeBudget = 64 * 4096;
 int CompareTerms(std::string_view left, std::string_view right);
