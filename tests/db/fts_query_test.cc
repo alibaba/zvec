@@ -734,8 +734,9 @@ TEST_F(FtsQueryTest, DurableIndexDdlDiscardsFailedCandidatesAndReopens) {
     std::set<std::string> out;
     for (const auto &entry :
          std::filesystem::recursive_directory_iterator(kTestPath)) {
+      const auto name = entry.path().filename().u8string();
       if (entry.is_directory() &&
-          entry.path().filename().u8string().find("scalar.index.") == 0) {
+          (name.find("scalar.index.") == 0 || name.find("fts.scalar.") == 0)) {
         out.insert(entry.path().u8string());
       }
     }

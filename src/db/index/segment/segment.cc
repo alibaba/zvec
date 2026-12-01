@@ -24,6 +24,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <ailego/parallel/multi_thread_list.h>
 #include <ailego/pattern/defer.h>
 #include <arrow/ipc/reader.h>
@@ -57,6 +58,7 @@
 #include "db/index/common/doc_field_converter.h"
 #include "db/index/common/index_filter.h"
 #include "db/index/common/meta.h"
+#include "db/index/common/scalar_index_directory.h"
 #include "db/index/segment/segment_helper.h"
 #include "db/index/storage/base_forward_store.h"
 #include "db/index/storage/bufferpool_forward_store.h"
@@ -353,6 +355,8 @@ class SegmentImpl : public Segment,
                                                  bool is_quantized = false);
 
   Status prepare_scalar_seal(PreparedFtsSeal *prepared);
+  Result<ScalarIndexDirectory> allocate_scalar_directory(
+      BlockMeta *block, fts::FtsFileOwner::Pointer *candidate);
   Result<std::pair<BlockID, std::string>> allocate_index_path(
       const std::function<std::string(BlockID)> &make_path);
   Result<std::pair<BlockID, std::string>> allocate_vector_index_path(
@@ -2129,7 +2133,7 @@ SegmentImpl::prepare_index_retirement(const SegmentMeta &replacement) {
     const bool directory = block.type() == BlockType::SCALAR_INDEX;
     std::string path;
     if (directory) {
-      path = FileHelper::MakeInvertIndexPath(seg_path_, block.id());
+      path = ScalarIndexDirectory::ForBlock(seg_path_, block).root;
     } else if (block.type() == BlockType::VECTOR_INDEX ||
                block.type() == BlockType::VECTOR_INDEX_QUANTIZE) {
       if (block.columns().size() != 1) {
@@ -2156,7 +2160,9 @@ SegmentImpl::prepare_index_retirement(const SegmentMeta &replacement) {
     const bool retained =
         std::any_of(blocks.begin(), blocks.end(), [&](const BlockMeta &next) {
           return next.type() == block.type() && next.id() == block.id() &&
-                 (directory || next.columns() == block.columns());
+                 (directory ? next.managed_scalar_directory_ ==
+                                  block.managed_scalar_directory_
+                            : next.columns() == block.columns());
         });
     if (!retained) {
       retired.push_back(owner);
@@ -2277,7 +2283,37 @@ Status SyncDirectoryTree(const std::filesystem::path &directory) {
   }
   return Status::OK();
 }
+
+Status CopyScalarSnapshot(const InvertedIndexer::Ptr &indexer,
+                          const std::string &destination,
+                          const BlockMeta &block) {
+  auto directory = ScalarIndexDirectory::ForBlock(destination, block);
+  auto status = directory.reserve();
+  CHECK_RETURN_STATUS(status);
+  return indexer->create_snapshot(directory.db);
+}
 }  // namespace
+
+Result<ScalarIndexDirectory> SegmentImpl::allocate_scalar_directory(
+    BlockMeta *block, fts::FtsFileOwner::Pointer *candidate) {
+  block->set_type(BlockType::SCALAR_INDEX);
+  block->managed_scalar_directory_ = candidate != nullptr;
+  auto output = allocate_index_path([&](BlockID id) {
+    block->set_id(id);
+    return ScalarIndexDirectory::ForBlock(seg_path_, *block).root;
+  });
+  if (!output) {
+    return tl::make_unexpected(output.error());
+  }
+  auto directory = ScalarIndexDirectory::ForBlock(seg_path_, *block);
+  auto status = directory.reserve();
+  CHECK_RETURN_STATUS_EXPECTED(status);
+  if (candidate) {
+    *candidate =
+        version_manager_->fts_retirement()->track(directory.root, true, true);
+  }
+  return directory;
+}
 
 Status SegmentImpl::create_scalar_index(const std::vector<std::string> &columns,
                                         const IndexParams::Ptr &index_params,
@@ -2325,13 +2361,12 @@ Status SegmentImpl::create_scalar_index(const std::vector<std::string> &columns,
 
   // create scalar indexer
   // clone original indexer
-  auto block_id = allocate_block_id();
-  std::string new_invert_index_path =
-      FileHelper::MakeInvertIndexPath(path_, id(), block_id);
-  if (candidate) {
-    *candidate = version_manager_->fts_retirement()->track(
-        new_invert_index_path, true, true);
+  BlockMeta block;
+  auto directory = allocate_scalar_directory(&block, candidate);
+  if (!directory) {
+    return directory.error();
   }
+  const auto &new_invert_index_path = directory->db;
 
   Status s;
   InvertedIndexer::Ptr new_scalar_indexer{nullptr};
@@ -2405,9 +2440,6 @@ Status SegmentImpl::create_scalar_index(const std::vector<std::string> &columns,
   s = new_scalar_indexer->seal();
   CHECK_RETURN_STATUS(s);
 
-  BlockMeta block;
-  block.set_id(block_id);
-  block.set_type(BlockType::SCALAR_INDEX);
   block.set_columns(field_names);
   new_segment_meta->add_persisted_block(block);
 
@@ -2416,8 +2448,7 @@ Status SegmentImpl::create_scalar_index(const std::vector<std::string> &columns,
     // Close the private mutable DB before syncing it and opening the
     // read-only replacement. Only the file owner crosses the commit.
     new_scalar_indexer.reset();
-    return SyncDirectoryTree(
-        ailego::FileHelper::PathFromUtf8(new_invert_index_path));
+    return SyncDirectoryTree(ailego::FileHelper::PathFromUtf8(directory->root));
   }
   *scalar_indexer = std::move(new_scalar_indexer);
 
@@ -2464,13 +2495,12 @@ Status SegmentImpl::drop_scalar_index(const std::vector<std::string> &columns,
   }
 
   // clone original indexer
-  auto block_id = allocate_block_id();
-  std::string new_invert_index_path =
-      FileHelper::MakeInvertIndexPath(path_, id(), block_id);
-  if (candidate) {
-    *candidate = version_manager_->fts_retirement()->track(
-        new_invert_index_path, true, true);
+  BlockMeta block;
+  auto directory = allocate_scalar_directory(&block, candidate);
+  if (!directory) {
+    return directory.error();
   }
+  const auto &new_invert_index_path = directory->db;
   auto s = invert_indexers_->create_snapshot(new_invert_index_path);
   CHECK_RETURN_STATUS(s);
 
@@ -2490,9 +2520,6 @@ Status SegmentImpl::drop_scalar_index(const std::vector<std::string> &columns,
   s = new_scalar_indexer->seal();
   CHECK_RETURN_STATUS(s);
 
-  BlockMeta block;
-  block.set_id(block_id);
-  block.set_type(BlockType::SCALAR_INDEX);
   block.set_columns(field_names);
 
   new_segment_meta->add_persisted_block(block);
@@ -2502,8 +2529,7 @@ Status SegmentImpl::drop_scalar_index(const std::vector<std::string> &columns,
     // Close the private mutable DB before syncing it and opening the
     // read-only replacement. Only the file owner crosses the commit.
     new_scalar_indexer.reset();
-    return SyncDirectoryTree(
-        ailego::FileHelper::PathFromUtf8(new_invert_index_path));
+    return SyncDirectoryTree(ailego::FileHelper::PathFromUtf8(directory->root));
   }
   *scalar_indexer = std::move(new_scalar_indexer);
 
@@ -2515,7 +2541,7 @@ Status SegmentImpl::reload_scalar_index(
     const InvertedIndexer::Ptr &scalar_indexer) {
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
   collection_schema_ = std::make_shared<CollectionSchema>(schema);
-  segment_meta_ = segment_meta;
+  auto previous_metadata = std::exchange(segment_meta_, segment_meta);
   // Block offsets must match the new meta on every return below.
   fresh_persist_block_offset();
   // Never aborts the reload: the indexer below must still be installed.
@@ -2525,24 +2551,19 @@ Status SegmentImpl::reload_scalar_index(
     return Status::OK();
   }
 
-  if (!scalar_indexer) {
-    if (invert_indexers_) {
-      auto old_dir = invert_indexers_->working_dir();
-      invert_indexers_ = nullptr;
-      FileHelper::RemoveDirectory(old_dir);
-    }
-    return Status::OK();
-  }
-
-
   if (invert_indexers_) {
-    auto old_dir = invert_indexers_->working_dir();
+    std::string old_dir = invert_indexers_->working_dir();
+    for (const auto &block : previous_metadata->persisted_blocks()) {
+      if (block.type() == BlockType::SCALAR_INDEX) {
+        old_dir = ScalarIndexDirectory::ForBlock(seg_path_, block).root;
+        break;
+      }
+    }
     invert_indexers_ = scalar_indexer;
     FileHelper::RemoveDirectory(old_dir);
   } else {
     invert_indexers_ = scalar_indexer;
   }
-
   return Status::OK();
 }
 
@@ -2582,66 +2603,56 @@ Status SegmentImpl::prepare_scalar_seal(PreparedFtsSeal *prepared) {
   if (block == blocks.end()) {
     return Status::InternalError("Missing scalar index block at seal");
   }
-  auto output = allocate_index_path([&](BlockID id) {
-    return FileHelper::MakeInvertIndexPath(seg_path_, id);
-  });
-  if (!output) {
-    return output.error();
+  auto source_directory = ScalarIndexDirectory::ForBlock(seg_path_, *block);
+  fts::FtsFileOwner::Pointer candidate;
+  auto directory = allocate_scalar_directory(&*block, &candidate);
+  if (!directory) {
+    return directory.error();
   }
-  auto workspace = fts::FtsTempDirectory::Create(seg_path_);
-  if (!workspace) {
-    return workspace.error();
-  }
-  const auto staged = (*workspace)->path() + "/scalar";
   // Sealing writes the range statistics and makes every column read-only.
   // The committed writing generation must still accept rows on an abort.
-  auto status = invert_indexers_->create_snapshot(staged);
+  auto status = invert_indexers_->create_snapshot(directory->db);
   CHECK_RETURN_STATUS(status);
   std::vector<FieldSchema> fields;
   for (const auto &field : collection_schema_->invert_fields()) {
     fields.push_back(*field);
   }
   {
-    auto writer = InvertedIndexer::CreateAndOpen(
-        collection_schema_->name(), staged, false, fields, false, &status);
+    auto writer = InvertedIndexer::CreateAndOpen(collection_schema_->name(),
+                                                 directory->db, false, fields,
+                                                 false, &status);
     CHECK_RETURN_STATUS(status);
     status = writer->seal();
     CHECK_RETURN_STATUS(status);
   }
-  status = SyncDirectoryTree(ailego::FileHelper::PathFromUtf8(staged));
+  status = SyncDirectoryTree(ailego::FileHelper::PathFromUtf8(directory->root));
   CHECK_RETURN_STATUS(status);
   std::error_code error;
   auto bytes = fts::FtsFileOwner::DirectoryBytes(
-      ailego::FileHelper::PathFromUtf8(staged), error);
+      ailego::FileHelper::PathFromUtf8(directory->root), error);
   if (error) {
     return Status::InternalError("Cannot measure scalar candidate: ",
                                  error.message());
   }
   auto source_bytes = fts::FtsFileOwner::DirectoryBytes(
-      ailego::FileHelper::PathFromUtf8(invert_indexers_->working_dir()), error);
+      ailego::FileHelper::PathFromUtf8(source_directory.root), error);
   if (error) {
     return Status::InternalError("Cannot measure scalar source: ",
                                  error.message());
   }
-  const auto &[id, path] = *output;
-  if (!ailego::FileHelper::RenameNoReplace(staged, path)) {
-    return Status::InternalError("Cannot install sealed scalar index: ", path);
-  }
-  auto queue = version_manager_->fts_retirement();
-  auto candidate = queue->track(path, true, true);
   candidate->register_bytes(bytes);
   status = DurableFile::SyncDirectory(seg_path_);
   CHECK_RETURN_STATUS(status);
-  auto reader = InvertedIndexer::CreateAndOpen(collection_schema_->name(), path,
-                                               false, fields, true, &status);
+  auto reader = InvertedIndexer::CreateAndOpen(
+      collection_schema_->name(), directory->db, false, fields, true, &status);
   CHECK_RETURN_STATUS(status);
   reader->pin_directory(candidate);
-  auto source = queue->track(invert_indexers_->working_dir(), true, false);
+  auto source = version_manager_->fts_retirement()->track(source_directory.root,
+                                                          true, false);
   invert_indexers_->pin_directory(source);
-  block->set_id(id);
-  prepared->scalar.emplace(
-      PreparedFtsSeal::ScalarSeal{std::move(candidate), std::move(source),
-                                  std::move(reader), source_bytes});
+  prepared->scalar.emplace(PreparedFtsSeal::ScalarSeal{
+      std::move(candidate), std::move(source), std::move(reader), source_bytes,
+      std::move(source_directory.root)});
   return Status::OK();
 }
 
@@ -2834,7 +2845,7 @@ void SegmentImpl::publish_fts_seal(PreparedFtsSeal prepared) {
   if (prepared.scalar) {
     prepared.scalar->source->register_bytes(prepared.scalar->source_bytes);
     prepared.scalar->source->retire();
-    index_file_owners_.erase(invert_indexers_->working_dir());
+    index_file_owners_.erase(prepared.scalar->source_directory);
     invert_indexers_ = std::move(prepared.scalar->reader);
   }
   auto retired = std::move(fts_indexer_);
@@ -3987,17 +3998,15 @@ Status SegmentImpl::insert_array_to_invert_indexer(
 
 
 Status SegmentImpl::reopen_invert_indexer(bool read_only) {
-  // build invert index path
-  uint32_t block_id = 0;
-  auto &persist_blocks = segment_meta_->persisted_blocks();
-  for (auto &block : persist_blocks) {
-    if (block.type() == BlockType::SCALAR_INDEX) {
-      block_id = block.id();
-      break;
-    }
+  const auto &blocks = segment_meta_->persisted_blocks();
+  auto block = std::find_if(blocks.begin(), blocks.end(), [](const auto &b) {
+    return b.type() == BlockType::SCALAR_INDEX;
+  });
+  if (block == blocks.end()) {
+    return Status::NotFound("Missing scalar index block");
   }
-  std::string invert_index_path =
-      FileHelper::MakeInvertIndexPath(path_, id(), block_id);
+  const auto directory = ScalarIndexDirectory::ForBlock(seg_path_, *block);
+  const auto &invert_index_path = directory.db;
 
   // build invert index fields
   std::vector<std::string> inverted_field_names;
@@ -4058,8 +4067,7 @@ Result<Segment::PreparedColumnChange> SegmentImpl::prepare_column_change(
         }
         // RocksDB snapshots pin a consistent SST set even if the source
         // still has a background compaction. Only immutable SSTs are linked.
-        status = invert_indexers_->create_snapshot(
-            FileHelper::MakeInvertIndexPath(destination, block.id()));
+        status = CopyScalarSnapshot(invert_indexers_, destination, block);
         CHECK_RETURN_STATUS_EXPECTED(status);
         continue;
       case BlockType::VECTOR_INDEX:
@@ -5139,9 +5147,8 @@ Status SegmentImpl::load_scalar_index_blocks(bool create) {
   } else {
     for (const auto &block : segment_meta_->persisted_blocks()) {
       if (block.type() == BlockType::SCALAR_INDEX) {
-        auto block_id = block.id();
-        auto invert_path =
-            FileHelper::MakeInvertIndexPath(path_, id(), block_id);
+        auto directory = ScalarIndexDirectory::ForBlock(seg_path_, block);
+        const auto &invert_path = directory.db;
         auto collection_name = collection_schema_->name();
         Status open_status;
         invert_indexers_ = InvertedIndexer::CreateAndOpen(
@@ -5154,10 +5161,10 @@ Status SegmentImpl::load_scalar_index_blocks(bool create) {
                                        "]: ", open_status.message());
         }
         if (version_manager_) {
-          index_file_owners_[invert_path] =
-              version_manager_->fts_retirement()->track(invert_path, true,
-                                                        false);
-          invert_indexers_->pin_directory(index_file_owners_[invert_path]);
+          auto &owner = index_file_owners_[directory.root];
+          owner = version_manager_->fts_retirement()->track(directory.root,
+                                                            true, false);
+          invert_indexers_->pin_directory(owner);
         }
         return Status::OK();
       }
@@ -6326,8 +6333,7 @@ Status SegmentImpl::copy_checkpoint(const std::string &destination) {
         if (!invert_indexers_) {
           return Status::InternalError("Missing snapshot scalar index");
         }
-        status = invert_indexers_->create_snapshot(
-            FileHelper::MakeInvertIndexPath(path, block.id()));
+        status = CopyScalarSnapshot(invert_indexers_, path, block);
         break;
       case BlockType::VECTOR_INDEX:
       case BlockType::VECTOR_INDEX_QUANTIZE:

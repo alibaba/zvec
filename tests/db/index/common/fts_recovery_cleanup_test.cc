@@ -19,6 +19,7 @@
 #include "db/common/file_helper.h"
 #include "db/fts_writing_collection.h"
 #include "db/index/column/fts_column/fts_file_lifetime.h"
+#include "db/index/common/scalar_index_directory.h"
 #include "db/index/common/version_manager.h"
 #include "db/index/storage/wal/wal_file.h"
 
@@ -133,9 +134,31 @@ TEST(FtsRecoveryCleanupTest, InterruptedFirstUpgradeKeepsLegacyRecoveryFiles) {
     ailego::File file;
     ASSERT_TRUE(file.create(candidate, 0));
   }
+  BlockMeta scalar{43, BlockType::SCALAR_INDEX, 0, 0};
+  scalar.managed_scalar_directory_ = true;
+  const auto orphan = ScalarIndexDirectory::ForBlock(segment, scalar);
+  ASSERT_TRUE(orphan.reserve().ok());
+  ASSERT_TRUE(std::filesystem::create_directory(orphan.db));
+  {
+    ailego::File file;
+    ASSERT_TRUE(file.create(orphan.db + "/unpublished.sst", 4096));
+  }
+  scalar.set_id(44);
+  const auto unrelated = ScalarIndexDirectory::ForBlock(segment, scalar);
+  ASSERT_TRUE(std::filesystem::create_directories(unrelated.db));
+  ASSERT_FALSE(unrelated.reserve().ok());
+  {
+    ailego::File file;
+    ASSERT_TRUE(file.create(unrelated.root + "/keep", 1));
+  }
+  // A directory named like the marker does not confer ownership.
+  ASSERT_TRUE(std::filesystem::create_directory(unrelated.root + "/" +
+                                                ScalarIndexDirectory::kOwner));
   ASSERT_TRUE((*manager)->reclaim_unreferenced_files().ok());
   EXPECT_TRUE(std::filesystem::is_directory(legacy));
   EXPECT_TRUE(std::filesystem::is_directory(invert));
+  EXPECT_FALSE(std::filesystem::exists(orphan.root));
+  EXPECT_TRUE(std::filesystem::is_regular_file(unrelated.root + "/keep"));
   EXPECT_FALSE(std::filesystem::exists(candidate));
   FileHelper::RemoveDirectory(root);
 }
@@ -184,7 +207,7 @@ TEST(FtsRecoveryCleanupTest, ReopenReclaimsOnlyUnreferencedIndexBlocks) {
   std::vector<std::string> committed;
   for (const auto &block : meta->persisted_blocks()) {
     if (block.type() == BlockType::SCALAR_INDEX) {
-      committed.push_back(FileHelper::MakeInvertIndexPath(segment, block.id()));
+      committed.push_back(ScalarIndexDirectory::ForBlock(segment, block).root);
     } else if (block.type() == BlockType::VECTOR_INDEX) {
       committed.push_back(
           FileHelper::MakeVectorIndexPath(segment, "vec", block.id()));

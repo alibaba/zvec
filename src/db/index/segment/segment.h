@@ -288,6 +288,7 @@ class Segment {
       fts::FtsFileOwner::Pointer candidate, source;
       InvertedIndexer::Ptr reader;
       uint64_t source_bytes;
+      std::string source_directory;
     };
     std::optional<ScalarSeal> scalar{};
 

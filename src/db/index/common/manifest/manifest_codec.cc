@@ -146,6 +146,7 @@ constexpr uint32_t kDocCount = 5;
 constexpr uint32_t kColumns = 6;
 constexpr uint32_t kFtsBase = 7;
 constexpr uint32_t kFtsWriting = 8;
+constexpr uint32_t kManagedScalarDirectory = 9;
 }  // namespace f_block
 namespace f_segment {
 constexpr uint32_t kSegmentId = 1;
@@ -207,6 +208,11 @@ Status ValidateWriting(const BlockMeta &block) {
 }
 
 Status ValidateFtsBase(const BlockMeta &block) {
+  if (block.managed_scalar_directory_ &&
+      block.type() != BlockType::SCALAR_INDEX) {
+    return Status::InternalError(
+        "Managed scalar directory on non-scalar index block");
+  }
   if (block.fts_writing_) {
     return ValidateWriting(block);
   }
@@ -251,7 +257,8 @@ Status ValidateFtsBases(const ManifestData &data, bool *has_custom,
       if (!status.ok()) {
         return status;
       }
-      *has_custom |= block.fts_base_.has_value();
+      *has_custom |=
+          block.fts_base_.has_value() || block.managed_scalar_directory_;
       if (block.fts_writing_) {
         if (!writing || *has_writing || !data.schema ||
             block.fts_writing_->schema_identity !=
@@ -263,7 +270,8 @@ Status ValidateFtsBases(const ManifestData &data, bool *has_custom,
     }
     if (segment->has_writing_forward_block() &&
         (segment->writing_forward_block()->fts_base_ ||
-         segment->writing_forward_block()->fts_writing_)) {
+         segment->writing_forward_block()->fts_writing_ ||
+         segment->writing_forward_block()->managed_scalar_directory_)) {
       return Status::InternalError("FTS base on a writing forward block");
     }
     if (const auto *root = segment->writing_fts_checkpoint()) {
@@ -1220,6 +1228,9 @@ void ManifestCodec::EncodeBlockMeta(const BlockMeta &meta, std::string *out) {
   if (meta.fts_writing_) {
     w.put_message(f_block::kFtsWriting, EncodeWriting(*meta.fts_writing_));
   }
+  if (meta.managed_scalar_directory_) {
+    w.put_bool(f_block::kManagedScalarDirectory, true);
+  }
 }
 
 BlockMeta::Ptr ManifestCodec::DecodeBlockMeta(std::string_view buf,
@@ -1251,6 +1262,15 @@ BlockMeta::Ptr ManifestCodec::DecodeBlockMeta(std::string_view buf,
         break;
       case f_block::kColumns:
         meta->add_column(r.string_value());
+        break;
+      case f_block::kManagedScalarDirectory:
+        if (r.wire_type() != pbwire::kVarint || r.varint() != 1 ||
+            meta->managed_scalar_directory_) {
+          *error = Status::InternalError(
+              "Malformed or duplicate scalar directory layout");
+          return nullptr;
+        }
+        meta->managed_scalar_directory_ = true;
         break;
       case f_block::kFtsWriting:
         if (r.wire_type() != pbwire::kLenDelim || meta->fts_writing_) {

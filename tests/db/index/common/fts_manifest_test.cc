@@ -65,6 +65,37 @@ TEST(FtsManifestTest, CustomBaseCannotHideInUngatedLegacyWire) {
             ManifestCodec::Decode(bytes, &decoded).code());
 }
 
+TEST(FtsManifestTest, ManagedScalarLayoutRequiresAGatedScalarIndexBlock) {
+  ManifestData manifest;
+  manifest.schema = std::make_shared<CollectionSchema>();
+  auto segment = std::make_shared<SegmentMeta>(4);
+  BlockMeta scalar{3, BlockType::SCALAR_INDEX, 0, 0};
+  segment->add_persisted_block(scalar);
+  manifest.persisted_segment_metas.push_back(segment);
+  std::string bytes;
+  ASSERT_TRUE(ManifestCodec::Encode(manifest, &bytes).ok());
+  ASSERT_FALSE(bytes.empty());
+  EXPECT_NE('\0', bytes.front());
+  ManifestData decoded;
+  ASSERT_TRUE(ManifestCodec::Decode(bytes, &decoded).ok());
+  EXPECT_EQ(
+      scalar,
+      decoded.persisted_segment_metas.front()->persisted_blocks().front());
+
+  auto &block = segment->persisted_blocks().front();
+  block.managed_scalar_directory_ = true;
+  bytes.clear();
+  ASSERT_TRUE(ManifestCodec::Encode(manifest, &bytes).ok());
+  ASSERT_FALSE(bytes.empty());
+  EXPECT_EQ('\0', bytes.front());
+  ASSERT_TRUE(ManifestCodec::Decode(bytes, &decoded).ok());
+  EXPECT_EQ(
+      block,
+      decoded.persisted_segment_metas.front()->persisted_blocks().front());
+  block.set_type(BlockType::SCALAR);
+  EXPECT_FALSE(ManifestCodec::Encode(manifest, &bytes).ok());
+}
+
 TEST(FtsManifestTest, LegacyManifestBytesRemainUnchanged) {
   ManifestData source;
   source.schema = std::make_shared<CollectionSchema>();

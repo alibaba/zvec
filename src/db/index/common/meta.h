@@ -175,7 +175,8 @@ class BlockMeta {
            min_doc_id_ == other.min_doc_id_ &&
            max_doc_id_ == other.max_doc_id_ && columns_ == other.columns_ &&
            doc_count_ == other.doc_count_ && fts_base_ == other.fts_base_ &&
-           fts_writing_ == other.fts_writing_;
+           fts_writing_ == other.fts_writing_ &&
+           managed_scalar_directory_ == other.managed_scalar_directory_;
   }
 
   std::string to_string() const {
@@ -230,6 +231,8 @@ class BlockMeta {
   std::vector<std::string> columns_{};
   std::optional<FtsBaseDescriptor> fts_base_;
   std::optional<FtsWritingDescriptor> fts_writing_;
+  // Absent in legacy manifests, whose scalar DB is the directory itself.
+  bool managed_scalar_directory_{false};
 };
 
 class SegmentMeta {

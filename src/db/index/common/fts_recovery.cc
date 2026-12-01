@@ -19,6 +19,7 @@
 #include <zvec/ailego/logger/logger.h>
 #include "db/common/file_helper.h"
 #include "db/index/column/fts_column/fts_file_lifetime.h"
+#include "scalar_index_directory.h"
 #include "version_manager.h"
 
 namespace zvec {
@@ -98,6 +99,24 @@ bool OwnedFtsEntry(std::string_view name, bool directory, bool epoch_wal,
     }
   }
   return true;
+}
+
+bool OwnedScalarDirectory(const std::string &directory,
+                          const std::string &name) {
+  const auto prefix = ScalarIndexDirectory::kPrefix;
+  const std::string_view text{name};
+  if (text.substr(0, prefix.size()) != prefix ||
+      !Number(text.substr(prefix.size()), UINT32_MAX)) {
+    return false;
+  }
+  // An inaccessible or unrelated directory is not evidence of ownership.
+  const auto marker = ailego::FileHelper::PathFromUtf8(directory) /
+                      ailego::FileHelper::PathFromUtf8(name) /
+                      ScalarIndexDirectory::kOwner;
+  std::error_code error;
+  const auto type = std::filesystem::symlink_status(marker, error);
+  return !error && std::filesystem::is_regular_file(type) &&
+         std::filesystem::file_size(marker, error) == 0 && !error;
 }
 
 bool OwnedIndexEntry(std::string_view name, bool directory, bool writing_block,
@@ -204,22 +223,21 @@ Status VersionManager::reclaim_unreferenced_files() {
       keep.insert(ailego::FileHelper::PathFromUtf8(path).filename().u8string());
     };
     for (const auto &block : meta->persisted_blocks()) {
-      if (explicit_authority_) {
-        if (block.type() == BlockType::SCALAR_INDEX) {
-          keep_path(FileHelper::MakeInvertIndexPath(directory, block.id()));
-        } else if (block.type() == BlockType::VECTOR_INDEX ||
-                   block.type() == BlockType::VECTOR_INDEX_QUANTIZE) {
-          if (block.columns().size() != 1) {
-            return Status::InternalError(
-                "Invalid committed vector block columns");
-          }
-          const auto &field = block.columns().front();
-          keep_path(block.type() == BlockType::VECTOR_INDEX
-                        ? FileHelper::MakeVectorIndexPath(directory, field,
-                                                          block.id())
-                        : FileHelper::MakeQuantizeVectorIndexPath(
-                              directory, field, block.id()));
+      if (block.type() == BlockType::SCALAR_INDEX) {
+        keep_path(ScalarIndexDirectory::ForBlock(directory, block).root);
+      } else if (explicit_authority_ &&
+                 (block.type() == BlockType::VECTOR_INDEX ||
+                  block.type() == BlockType::VECTOR_INDEX_QUANTIZE)) {
+        if (block.columns().size() != 1) {
+          return Status::InternalError(
+              "Invalid committed vector block columns");
         }
+        const auto &field = block.columns().front();
+        keep_path(
+            block.type() == BlockType::VECTOR_INDEX
+                ? FileHelper::MakeVectorIndexPath(directory, field, block.id())
+                : FileHelper::MakeQuantizeVectorIndexPath(directory, field,
+                                                          block.id()));
       }
       if (block.type() != BlockType::FTS_INDEX) {
         continue;
@@ -246,7 +264,8 @@ Status VersionManager::reclaim_unreferenced_files() {
                                     !meta->has_writing_forward_block();
     auto status = Collect(
         directory, keep, &orphans, [&](const auto &name, bool is_directory) {
-          return OwnedFtsEntry(name, is_directory, replaces_block_wal,
+          return (is_directory && OwnedScalarDirectory(directory, name)) ||
+                 OwnedFtsEntry(name, is_directory, replaces_block_wal,
                                explicit_authority_) ||
                  (explicit_authority_ &&
                   OwnedIndexEntry(name, is_directory,

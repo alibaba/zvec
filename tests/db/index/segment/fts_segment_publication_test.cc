@@ -20,6 +20,7 @@
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/fts_writing_collection.h"
+#include "db/index/common/scalar_index_directory.h"
 #include "db/index/segment/segment.h"
 #include "db/index/segment/segment_helper.h"
 #include "db/index/segment/segment_manager.h"
@@ -1052,6 +1053,33 @@ TEST_P(FtsSegmentPublicationTest,
     }
   }
   ASSERT_FALSE(source_directory.empty());
+  // Lose the prepared objects before the first commit record. Reopening the
+  // old authority must remove a real RocksDB checkpoint while retaining the
+  // mutable DB and all of its rows.
+  std::string abandoned;
+  {
+    auto prepared = writing->prepare_fts_seal();
+    ASSERT_TRUE(prepared) << prepared.error().message();
+    ASSERT_TRUE(prepared->scalar);
+    for (const auto &block : prepared->metadata->persisted_blocks()) {
+      if (block.type() == BlockType::SCALAR_INDEX) {
+        ASSERT_TRUE(block.managed_scalar_directory_);
+        const auto directory = ScalarIndexDirectory::ForBlock(
+            FileHelper::MakeSegmentPath(root, 0), block);
+        abandoned = directory.root;
+        ASSERT_TRUE(
+            std::filesystem::is_regular_file(directory.db + "/CURRENT"));
+      }
+    }
+    prepared->preserve_files();
+  }
+  ASSERT_FALSE(abandoned.empty());
+  auto recovered = VersionManager::Recovery(root);
+  ASSERT_TRUE(recovered) << recovered.error().message();
+  ASSERT_FALSE((*recovered)->uses_commit_record());
+  ASSERT_TRUE((*recovered)->reclaim_unreferenced_files().ok());
+  EXPECT_FALSE(std::filesystem::exists(abandoned));
+  EXPECT_TRUE(std::filesystem::is_directory(source_directory));
   auto refused = manager->switch_fts_writer(
       &writing, *versions,
       [](uint64_t) -> Result<SegmentManager::FtsSuccessor> {
