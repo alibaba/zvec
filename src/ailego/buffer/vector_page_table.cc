@@ -1537,21 +1537,32 @@ void VecBufferPool::writeback_loop() {
   }
 }
 
-char *VecBufferPool::acquire_writeback_block(block_id_t page_id, bool *failed) {
+char *VecBufferPool::acquire_writeback_block(block_id_t page_id, bool *failed,
+                                             bool wait) {
   *failed = false;
-  char *buffer = page_table_.acquire_block(page_id, /*record_reuse=*/false);
-  if (buffer != nullptr || !page_table_.is_block_dirty(page_id)) {
-    return buffer;
-  }
-  // A dirty page that cannot be pinned is usually mid-eviction: the evictor
-  // is about to flush it directly or queue it for this pool's writeback
-  // worker. Wait out the transition instead of skipping the page and letting
-  // flush_all() report its dirty data as persisted.
-  if (page_table_.wait_for_block_transition(page_id)) {
-    buffer = page_table_.acquire_block(page_id, /*record_reuse=*/false);
-  }
-  if (buffer != nullptr || !page_table_.is_block_dirty(page_id)) {
-    return buffer;
+  while (true) {
+    char *buffer = page_table_.acquire_block(page_id, /*record_reuse=*/false);
+    if (buffer != nullptr || !page_table_.is_block_dirty(page_id)) {
+      return buffer;
+    }
+
+    const auto claim = page_table_.try_claim_block_load(page_id);
+    if (claim == VectorPageTable::LoadClaimResult::kResident) {
+      continue;
+    }
+    if (claim == VectorPageTable::LoadClaimResult::kClaimed) {
+      // Stabilize an unloaded page before diagnosing lost dirty data. A
+      // separate residency check could race with a reload and rewrite.
+      const bool dirty = page_table_.is_block_dirty(page_id);
+      (void)page_table_.cancel_block_load(page_id);
+      if (!dirty) return nullptr;
+      break;
+    }
+    // A completed transition does not reserve the page: another evictor can
+    // select it again before the next pin. Recheck until pinned or clean.
+    // A batch holding other page latches must submit those pages first.
+    if (!wait) return nullptr;
+    if (!page_table_.wait_for_block_transition(page_id)) break;
   }
   // Still dirty but not pinnable (e.g. evicted without a successful
   // writeback, or a stuck transition). Surface the failure rather than
@@ -1761,13 +1772,15 @@ bool VecBufferPool::flush_whole_pages(const block_id_t *page_ids, size_t count,
         }
 
         bool acquire_failed = false;
-        char *buffer = acquire_writeback_block(page_id, &acquire_failed);
+        char *buffer = acquire_writeback_block(page_id, &acquire_failed,
+                                               /*wait=*/selected == 0);
         if (acquire_failed) {
           all_ok = false;
           ++pos;
           continue;
         }
         if (buffer == nullptr) {
+          if (selected != 0 && page_table_.is_block_dirty(page_id)) break;
           ++pos;
           continue;
         }
@@ -1893,7 +1906,8 @@ bool VecBufferPool::flush_whole_pages(const block_id_t *page_ids, size_t count,
         break;
       }
       bool acquire_failed = false;
-      char *buffer = acquire_writeback_block(page_id, &acquire_failed);
+      char *buffer = acquire_writeback_block(page_id, &acquire_failed,
+                                             /*wait=*/run_count == 0);
       if (acquire_failed) {
         all_ok = false;
         skip_failed_page = true;

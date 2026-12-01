@@ -982,8 +982,11 @@ class ZVEC_AILEGO_API VecBufferPool {
   // Pin a dirty page for writeback. Waits out an in-flight load/eviction so a
   // flush never mistakes a temporarily unavailable dirty page for a persisted
   // one. Returns nullptr for clean pages; sets *failed when the page is still
-  // dirty but cannot be pinned after the transition settles.
-  char *acquire_writeback_block(block_id_t page_id, bool *failed);
+  // dirty but unloaded, or a transition times out. With wait=false, a busy
+  // page returns nullptr without failure so the caller can release its latches
+  // before retrying.
+  char *acquire_writeback_block(block_id_t page_id, bool *failed,
+                                bool wait = true);
   int writeback_error() const {
     return writeback_error_.load(std::memory_order_acquire);
   }
