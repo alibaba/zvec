@@ -21,6 +21,7 @@
 #include <string_view>
 #include <vector>
 #include <zvec/db/status.h>
+#include "db/common/constants.h"
 
 namespace zvec::fts::format {
 
@@ -145,8 +146,11 @@ struct Metadata {
 };
 
 constexpr size_t kMetadataBudget = 1024 * 1024;
-constexpr size_t kMaxFields = 256;
-constexpr size_t kMaxSections = 4096;
+constexpr size_t kMaxFields = kMaxScalarFieldSize;
+inline constexpr std::array<std::string_view, 8> kFieldSections{
+    "doclen",         "postings", "skips",      "positions",
+    "position_index", "terms",    "term_index", "term_meta"};
+constexpr size_t kMaxSections = kMaxFields * kFieldSections.size();
 
 // Metadata carries its own SHA-256. Unknown optional records are skipped by
 // length; unknown required records/features/codec versions fail closed.

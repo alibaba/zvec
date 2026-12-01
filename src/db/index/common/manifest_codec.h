@@ -28,6 +28,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -76,6 +77,8 @@ struct ManifestCodec {
   // be checked against the format independently.
 
   static void EncodeIndexParams(const IndexParams *params, std::string *out);
+  static std::optional<size_t> FtsIndexParamsSize(const FtsIndexParams &params,
+                                                  size_t limit);
   static IndexParams::Ptr DecodeIndexParams(std::string_view buf);
 
   static void EncodeFieldSchema(const FieldSchema &field, std::string *out);

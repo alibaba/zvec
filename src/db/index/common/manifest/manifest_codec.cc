@@ -1047,6 +1047,38 @@ void ManifestCodec::EncodeIndexParams(const IndexParams *params,
   }
 }
 
+std::optional<size_t> ManifestCodec::FtsIndexParamsSize(
+    const FtsIndexParams &params, size_t limit) {
+  // Each length-delimited tag in EncodeFts and its outer oneof fits one byte.
+  static_assert(f_fts::kTokenizerName < 16 && f_fts::kFilters < 16 &&
+                f_fts::kExtraParams < 16 && f_index_params::kFts < 16);
+  size_t bytes = 0;
+  auto add = [&](size_t length) {
+    size_t header = 2;
+    for (size_t n = length; n >= 128; n >>= 7) {
+      ++header;
+    }
+    if (length > limit - bytes || header > limit - bytes - length) {
+      return false;
+    }
+    bytes += header + length;
+    return true;
+  };
+  if ((!params.tokenizer_name().empty() &&
+       !add(params.tokenizer_name().size())) ||
+      (!params.extra_params().empty() && !add(params.extra_params().size()))) {
+    return std::nullopt;
+  }
+  for (const auto &filter : params.filters()) {
+    if (!add(filter.size())) {
+      return std::nullopt;
+    }
+  }
+  const size_t payload = bytes;
+  bytes = 0;
+  return add(payload) ? std::optional<size_t>(bytes) : std::nullopt;
+}
+
 IndexParams::Ptr ManifestCodec::DecodeIndexParams(std::string_view buf) {
   // oneof semantics: the last branch present on the wire wins.
   IndexParams::Ptr params;

@@ -49,6 +49,7 @@
 #include "db/collection_query_internal.h"
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/fts_writing_collection.h"
 #include "db/index/common/type_helper.h"
 #include "db/index/common/version_manager.h"
 #include "index/utils/utils.h"
@@ -425,6 +426,106 @@ TEST_F(CollectionTest, Feature_CreateAndOpen_InvalidSchema) {
   EXPECT_NE(result.error().message().find("duplicate field name [value]"),
             std::string::npos);
   EXPECT_FALSE(ailego::FileHelper::IsExist(col_path.c_str()));
+}
+
+class WideFtsCollectionTest : public CollectionTest {
+ protected:
+  void verify_wide_fts_schema(size_t width, bool legacy) {
+    CollectionSchema schema("wide");
+    for (size_t i = 0; i < width; ++i) {
+      ASSERT_TRUE(schema
+                      .add_field(std::make_shared<FieldSchema>(
+                          "body" + std::to_string(i), DataType::STRING, true,
+                          std::make_shared<FtsIndexParams>()))
+                      .ok());
+    }
+    auto created =
+        legacy ? internal::CreateLegacyFtsCollection(col_path, schema, options_)
+               : Collection::CreateAndOpen(col_path, schema, options_);
+    ASSERT_TRUE(created) << created.error().message();
+    collection_ = std::move(*created);
+    const auto last_field = "body" + std::to_string(width - 1);
+    Doc doc;
+    doc.set_pk("id");
+    ASSERT_TRUE(doc.set<std::string>(last_field, "needle"));
+    std::vector<Doc> docs{doc};
+    ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 1));
+    if (legacy) {
+      auto status = internal::MigrateFtsWritingCollection(*collection_);
+      ASSERT_TRUE(status.ok()) << status.message();
+    }
+    auto status = collection_->flush();
+    ASSERT_TRUE(status.ok()) << status.message();
+    ASSERT_NO_FATAL_FAILURE(reopen());
+    SearchQuery query;
+    query.target_.field_name_ = last_field;
+    FtsClause clause;
+    clause.query_string_ = "needle";
+    query.target_.clause_ = clause;
+    query.topk_ = 1;
+    auto hits = collection_->query(query);
+    ASSERT_TRUE(hits) << hits.error().message();
+    ASSERT_EQ(1u, hits->size());
+    EXPECT_EQ("id", hits->front()->pk_ref());
+  }
+};
+
+TEST_F(WideFtsCollectionTest, AllScalarFieldsCanFlushAndReopen) {
+  verify_wide_fts_schema(kMaxScalarFieldSize, false);
+}
+
+TEST_F(WideFtsCollectionTest, Migrates257LegacyFieldsAndReopens) {
+  verify_wide_fts_schema(257, true);
+}
+
+TEST_F(CollectionTest, RejectsUnflushableFtsSchemaBeforeCreateOrIndexChange) {
+  constexpr size_t padding = (1u << 19) - 512;
+  const auto params =
+      std::make_shared<FtsIndexParams>("standard", std::vector<std::string>{},
+                                       "{" + std::string(padding, ' ') + "}");
+  CollectionSchema schema("metadata");
+  for (const auto *name : {"first", "second"}) {
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        name, DataType::STRING, true, params))
+                    .ok());
+  }
+  auto created = Collection::CreateAndOpen(col_path, schema, options_);
+  ASSERT_FALSE(created);
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, created.error().code());
+  EXPECT_FALSE(ailego::FileHelper::IsExist(col_path.c_str()));
+
+  Doc doc;
+  doc.set_pk("id");
+  ASSERT_TRUE(doc.set<std::string>("first", "valid"));
+  std::vector<Doc> docs{doc};
+  auto legacy = internal::CreateLegacyFtsCollection(col_path, schema, options_);
+  ASSERT_TRUE(legacy) << legacy.error().message();
+  ASSERT_NO_FATAL_FAILURE(expect_write((*legacy)->insert(docs), 1));
+  auto migration = internal::MigrateFtsWritingCollection(**legacy);
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, migration.code());
+  ASSERT_TRUE((*legacy)->flush().ok());
+  ASSERT_TRUE((*legacy)->destroy().ok());
+  legacy->reset();
+
+  ASSERT_TRUE(schema.drop_index("second").ok());
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 1));
+  auto status = collection_->create_index("second", params);
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, status.code());
+  auto published = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(published);
+  EXPECT_TRUE(
+      (*published)->get_current_version().persisted_segment_metas().empty());
+  auto current = collection_->schema();
+  ASSERT_TRUE(current);
+  EXPECT_EQ(1u, current->fts_fields().size());
+  status = collection_->flush();
+  ASSERT_TRUE(status.ok()) << status.message();
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  current = collection_->schema();
+  ASSERT_TRUE(current);
+  EXPECT_EQ(1u, current->fts_fields().size());
 }
 
 TEST_F(CollectionTest, Feature_CreateAndOpen_Empty) {

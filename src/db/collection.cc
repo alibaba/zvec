@@ -51,6 +51,7 @@
 #include "db/doc_iterator_internal.h"
 #include "db/fts_writing_collection.h"
 #include "db/index/column/fts_column/fts_merge.h"
+#include "db/index/column/fts_column/fts_schema_metadata.h"
 #include "db/index/column/fts_column/fts_temp_directory.h"
 #include "db/index/column/vector_column/engine_helper.hpp"
 #include "db/index/common/delete_store.h"
@@ -463,6 +464,9 @@ Status internal::MigrateFtsWritingCollection(Collection &source) {
 }
 
 Status CollectionImpl::migrate_legacy_fts_writer() {
+  auto metadata =
+      fts::format::ValidateSchemaMetadata(schema_->fts_fields(), true);
+  CHECK_RETURN_STATUS(metadata);
   // The first authoritative manifest references every historical segment.
   if (!version_manager_->uses_commit_record()) {
     for (const auto &segment : get_all_persist_segments()) {
@@ -887,6 +891,15 @@ Status CollectionImpl::create_index(const std::string &column_name,
         "], cannot create index type [",
         IndexTypeCodeBook::AsString(index_params->type()),
         "] on the same column");
+  }
+
+  if (index_params->type() == IndexType::FTS &&
+      (version_manager_->prefer_sealed_fts() ||
+       version_manager_->uses_commit_record() ||
+       version_manager_->use_fts_runs())) {
+    // Rebuilding a custom field stages a run, including for sealed outputs.
+    s = fts::format::ValidateSchemaMetadata(new_schema->fts_fields(), true);
+    CHECK_RETURN_STATUS(s);
   }
 
   // forbidden writing until index is ready
@@ -2328,6 +2341,11 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
 Status CollectionImpl::switch_to_new_segment_for_writing(
     const CollectionSchema::Ptr &schema, bool upgrade_fts) {
   CHECK_RETURN_STATUS(check_write_state());
+  if (upgrade_fts) {
+    auto status =
+        fts::format::ValidateSchemaMetadata(schema_->fts_fields(), true);
+    CHECK_RETURN_STATUS(status);
+  }
   if (writing_segment_->doc_count() == 0) {
     return writing_segment_->flush();
   }
@@ -3189,6 +3207,10 @@ Status CollectionImpl::create() {
   // check schema
   auto s = schema_->validate();
   CHECK_RETURN_STATUS(s);
+  if (create_fts_runs_) {
+    s = fts::format::ValidateSchemaMetadata(schema_->fts_fields(), true);
+    CHECK_RETURN_STATUS(s);
+  }
 
   if (!ailego::FileHelper::MakePath(path_.c_str())) {
     return Status::InvalidArgument(

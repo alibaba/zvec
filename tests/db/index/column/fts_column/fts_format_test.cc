@@ -17,6 +17,8 @@
 #include <limits>
 #include <string>
 #include <gtest/gtest.h>
+#include "db/index/column/fts_column/fts_schema_metadata.h"
+#include "db/index/common/manifest_codec.h"
 
 namespace zvec::fts::format {
 namespace {
@@ -178,6 +180,60 @@ TEST(FtsFormatTest, MetadataRejectsUnknownFormatsCorruptionAndBudgetOverflow) {
             StatusCode::RESOURCE_EXHAUSTED);
   meta.row_count = uint64_t{UINT32_MAX} + 1;
   EXPECT_FALSE(EncodeMetadata(meta));
+}
+
+TEST(FtsFormatTest, SchemaAdmissionMatchesTheLastEncodableMetadataByte) {
+  for (bool run : {false, true}) {
+    SCOPED_TRACE(run);
+    Metadata meta;
+    meta.row_count = 1;
+    meta.base_id[0] = 1;
+    if (run) {
+      meta.parent_row_begin = 0;
+      meta.required_features = kRunLocalDocids;
+    }
+    FieldSchemaPtrList schema;
+    for (uint8_t i = 0; i < 12; ++i) {
+      auto &field = meta.fields.emplace_back();
+      field.id[0] = i + 1;
+      field.incarnation[0] = i + 1;
+      field.name = "field" + std::to_string(i);
+      auto params = std::make_shared<zvec::FtsIndexParams>(
+          "standard", std::vector<std::string>{"", std::string(128, 'f')}, "");
+      schema.push_back(std::make_shared<FieldSchema>(
+          field.name, DataType::STRING, true, params));
+      ManifestCodec::EncodeIndexParams(params.get(), &field.analysis_identity);
+      for (const auto suffix : kFieldSections) {
+        meta.sections.push_back(
+            {"field." + std::to_string(i) + "." + std::string(suffix), 0, 0});
+      }
+    }
+    const auto params = std::static_pointer_cast<zvec::FtsIndexParams>(
+        schema.back()->index_params());
+    auto set_extra = [&](size_t bytes) {
+      params->set_extra_params(std::string(bytes, ' '));
+      auto &encoded = meta.fields.back().analysis_identity;
+      encoded.clear();
+      ManifestCodec::EncodeIndexParams(params.get(), &encoded);
+    };
+    // The length-delimited fields retain the same varint widths on both
+    // sides of this boundary. Obtain the target from actual encoded bytes.
+    set_extra(kMetadataBudget);
+    auto oversized = EncodeMetadata(meta, 2 * kMetadataBudget);
+    ASSERT_TRUE(oversized);
+    const size_t exact = 2 * kMetadataBudget - oversized->size();
+    set_extra(exact);
+    auto full = EncodeMetadata(meta);
+    ASSERT_TRUE(full);
+    EXPECT_EQ(kMetadataBudget, full->size());
+    EXPECT_TRUE(ValidateSchemaMetadata(schema, run).ok());
+    set_extra(exact + 1);
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED,
+              ValidateSchemaMetadata(schema, run).code());
+    auto rejected = EncodeMetadata(meta);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, rejected.error().code());
+  }
 }
 
 TEST(FtsFormatTest, RunDomainHasRequiredFeatureMappingAndRecord) {

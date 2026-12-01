@@ -10,6 +10,7 @@
 #include "fts_document_spill.h"
 #include "fts_encoder_pool.h"
 #include "fts_mutable_snapshot.h"
+#include "fts_schema_metadata.h"
 #include "fts_writing_reader.h"
 
 namespace zvec::fts {
@@ -102,6 +103,10 @@ Result<FtsWritingIndex::Ptr> FtsWritingIndex::Open(
   if (!options.memory) {
     options.memory = std::make_shared<FtsWriteBudget>(options.active_bytes,
                                                       options.prepare_bytes);
+  }
+  auto metadata_status = format::ValidateSchemaMetadata(fields, true);
+  if (!metadata_status.ok()) {
+    return tl::make_unexpected(metadata_status);
   }
   auto active = FtsActiveBuffer::Create(fields, options.active_bytes,
                                         options.prepare_bytes, options.memory,

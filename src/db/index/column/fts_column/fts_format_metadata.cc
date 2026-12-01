@@ -15,7 +15,9 @@
 #include <algorithm>
 #include <cstring>
 #include <set>
+#include "db/index/common/manifest_codec.h"
 #include "fts_format.h"
+#include "fts_schema_metadata.h"
 
 namespace zvec::fts::format {
 namespace {
@@ -27,6 +29,21 @@ constexpr uint32_t kFieldRecord = 2;
 constexpr uint32_t kSectionRecord = 3;
 constexpr uint32_t kDocumentDomainRecord = 4;
 constexpr uint32_t kRequiredRecord = 1;
+
+// Wire sizes below include record headers. Variable strings are charged
+// separately, with their u64 length prefixes already in the fixed records.
+constexpr size_t kBaseBytes = kHeaderSize + 16 + 60 + sizeof(Digest);
+constexpr size_t kRunDomainBytes = 16 + 8;
+constexpr size_t kFieldRecordBytes = 16 + 236;
+constexpr size_t kSectionRecordBytes = 16 + 24;
+
+bool Charge(size_t bytes, size_t *remaining) {
+  if (bytes > *remaining) {
+    return false;
+  }
+  *remaining -= bytes;
+  return true;
+}
 
 Status Corrupt() {
   return Status::InternalError("Malformed FTS metadata");
@@ -136,27 +153,62 @@ Status PutRecord(uint32_t type, const std::string &payload, size_t budget,
 
 }  // namespace
 
+Status ValidateSchemaMetadata(const FieldSchemaPtrList &fields,
+                              bool writing_run) {
+  if (fields.size() > kMaxFields) {
+    return BudgetExceeded();
+  }
+  size_t remaining =
+      kMetadataBudget - kBaseBytes - (writing_run ? kRunDomainBytes : 0);
+  for (size_t i = 0; i < fields.size(); ++i) {
+    const auto &field = fields[i];
+    const auto *params = field ? dynamic_cast<const zvec::FtsIndexParams *>(
+                                     field->index_params().get())
+                               : nullptr;
+    if (!params) {
+      return Status::InvalidArgument("Missing FTS analysis configuration");
+    }
+    if (!Charge(kFieldRecordBytes, &remaining) ||
+        !Charge(field->name().size(), &remaining)) {
+      return BudgetExceeded();
+    }
+    const auto prefix_bytes = sizeof("field..") - 1 + std::to_string(i).size();
+    for (const auto suffix : kFieldSections) {
+      if (!Charge(kSectionRecordBytes + prefix_bytes + suffix.size(),
+                  &remaining)) {
+        return BudgetExceeded();
+      }
+    }
+    auto identity = ManifestCodec::FtsIndexParamsSize(*params, remaining);
+    if (!identity) {
+      return BudgetExceeded();
+    }
+    remaining -= *identity;
+  }
+  return Status::OK();
+}
+
 Result<std::string> EncodeMetadata(const Metadata &meta, size_t budget) {
   // Check variable input sizes before constructing any encoded payload.
   if (budget < kHeaderSize + 32 || meta.fields.size() > kMaxFields ||
       meta.sections.size() > kMaxSections) {
     return tl::make_unexpected(BudgetExceeded());
   }
-  size_t variable_bytes = 0;
-  auto charge = [&](size_t length) {
-    if (length > budget - variable_bytes) {
-      return false;
-    }
-    variable_bytes += length;
-    return true;
-  };
+  size_t remaining = budget;
+  if (!Charge(kBaseBytes + (meta.parent_row_begin ? kRunDomainBytes : 0),
+              &remaining)) {
+    return tl::make_unexpected(BudgetExceeded());
+  }
   for (const auto &field : meta.fields) {
-    if (!charge(field.name.size()) || !charge(field.analysis_identity.size())) {
+    if (!Charge(kFieldRecordBytes, &remaining) ||
+        !Charge(field.name.size(), &remaining) ||
+        !Charge(field.analysis_identity.size(), &remaining)) {
       return tl::make_unexpected(BudgetExceeded());
     }
   }
   for (const auto &section : meta.sections) {
-    if (!charge(section.name.size())) {
+    if (!Charge(kSectionRecordBytes, &remaining) ||
+        !Charge(section.name.size(), &remaining)) {
       return tl::make_unexpected(BudgetExceeded());
     }
   }
@@ -165,6 +217,7 @@ Result<std::string> EncodeMetadata(const Metadata &meta, size_t budget) {
     return tl::make_unexpected(status);
   }
   std::string out(kMagic, sizeof(kMagic));
+  out.reserve(budget - remaining);
   AppendU32(kContainerVersion, &out);  // major
   AppendU32(meta.minor_version, &out);
   AppendU64(meta.required_features, &out);

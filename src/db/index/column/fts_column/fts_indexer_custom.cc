@@ -21,6 +21,7 @@
 #include "fts_indexer.h"
 #include "fts_mutable_snapshot.h"
 #include "fts_run.h"
+#include "fts_schema_metadata.h"
 
 namespace zvec {
 namespace {
@@ -43,42 +44,14 @@ Status ValidateFields(const FtsIndexer::CustomTarget &target,
   }
   std::set<std::string> names;
   // Preflight all retained identities before serializing or creating files.
-  // Reserve fixed base/field/section records, then charge protobuf string
-  // framing as well as contents (many empty filters still consume space).
-  size_t remaining = fts::format::kMetadataBudget - 256;
-  auto charge = [&](size_t bytes) {
-    if (bytes > remaining) {
-      return false;
-    }
-    remaining -= bytes;
-    return true;
-  };
-  auto charge_string = [&](const std::string &value) {
-    return charge(20) && charge(value.size());
-  };
-  auto budget_error = []() {
-    return Status{StatusCode::RESOURCE_EXHAUSTED,
-                  "Custom FTS configuration exceeds metadata budget"};
-  };
+  auto status = fts::format::ValidateSchemaMetadata(fields, false);
+  if (!status.ok()) {
+    return status;
+  }
   for (const auto &field : fields) {
     if (!field || field->index_type() != IndexType::FTS ||
         field->name().empty()) {
       return Status::InvalidArgument("Custom FTS fields disagree with block");
-    }
-    const auto *params =
-        dynamic_cast<const FtsIndexParams *>(field->index_params().get());
-    if (!params) {
-      return Status::InvalidArgument("Missing FTS analysis configuration");
-    }
-    if (!charge(1024) || !charge_string(field->name()) ||
-        !charge_string(params->tokenizer_name()) ||
-        !charge_string(params->extra_params())) {
-      return budget_error();
-    }
-    for (const auto &filter : params->filters()) {
-      if (!charge_string(filter)) {
-        return budget_error();
-      }
     }
     if (!target.block.contain_column(field->name()) ||
         !names.insert(field->name()).second) {
