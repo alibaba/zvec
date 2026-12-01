@@ -48,9 +48,13 @@ class TokenFilter {
   virtual Status validate_streaming() const {
     return Status::NotSupported("Unbounded FTS filter: ", name());
   }
-  virtual Status filter_one(std::vector<Token> *tokens, size_t) const {
-    *tokens = filter(std::move(*tokens));
-    return Status::OK();
+  using Stream = std::function<Status(std::vector<Token> *)>;
+  // Stateful filters can keep a bounded workspace for one document.
+  virtual Result<Stream> open_stream(size_t) const {
+    return Stream([this](std::vector<Token> *tokens) {
+      *tokens = filter(std::move(*tokens));
+      return Status::OK();
+    });
   }
 
   /*! Return filter name

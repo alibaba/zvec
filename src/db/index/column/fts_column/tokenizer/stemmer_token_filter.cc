@@ -83,45 +83,72 @@ Status StemmerTokenFilter::validate_streaming() const {
   return Status::OK();
 }
 
-Status StemmerTokenFilter::filter_one(std::vector<Token> *tokens,
-                                      size_t budget) const {
-  auto &token = tokens->front();
+namespace {
+
+class SnowballBudgetScope {
+ public:
+  explicit SnowballBudgetScope(size_t *remaining)
+      : previous_(zvec_fts_set_snowball_budget(remaining)) {}
+  ~SnowballBudgetScope() {
+    zvec_fts_set_snowball_budget(previous_);
+  }
+
+ private:
+  size_t *previous_;
+};
+
+}  // namespace
+
+Result<TokenFilter::Stream> StemmerTokenFilter::open_stream(
+    size_t budget) const {
   // Each 3.1.1 algorithm creates a fixed scalar environment and at most
   // two tiny initial strings. All subsequent string growth (including the
   // auxiliary string in Danish, Dutch and Finnish) uses increase_size().
-  if (budget < 4096 || token.text.size() > INT_MAX) {
-    return {StatusCode::RESOURCE_EXHAUSTED,
-            "Cannot reserve Snowball workspace"};
+  if (budget < 4096) {
+    return tl::make_unexpected(Status{StatusCode::RESOURCE_EXHAUSTED,
+                                      "Cannot reserve Snowball workspace"});
   }
-  size_t remaining = budget - 4096;
-  struct RestoreBudget {
-    size_t *previous;
-    ~RestoreBudget() {
-      zvec_fts_set_snowball_budget(previous);
+  const size_t limit = budget - 4096;
+  return Stream([this, limit, budget, remaining = limit,
+                 stemmer = std::shared_ptr<sb_stemmer>()](
+                    std::vector<Token> *tokens) mutable {
+    auto &token = tokens->front();
+    if (token.text.size() > INT_MAX) {
+      return Status{StatusCode::RESOURCE_EXHAUSTED,
+                    "Snowball token exceeds workspace"};
     }
-  } scope{zvec_fts_set_snowball_budget(&remaining)};
-  // Scope Snowball's mutable environment to this reservation. The legacy
-  // batch API can keep a thread-local cache larger than this writer's budget.
-  std::unique_ptr<sb_stemmer, decltype(&sb_stemmer_delete)> stemmer(
-      sb_stemmer_new(language_.c_str(), nullptr), &sb_stemmer_delete);
-  if (!stemmer) {
-    return {StatusCode::RESOURCE_EXHAUSTED,
-            "Cannot reserve Snowball workspace"};
-  }
-  const auto *word = sb_stemmer_stem(
-      stemmer.get(), reinterpret_cast<const unsigned char *>(token.text.data()),
-      static_cast<int>(token.text.size()));
-  if (!word) {
-    return {StatusCode::RESOURCE_EXHAUSTED, "Snowball workspace exhausted"};
-  }
-  const size_t result_bytes =
-      static_cast<size_t>(sb_stemmer_length(stemmer.get()));
-  if (result_bytes > budget / 4) {
-    return {StatusCode::RESOURCE_EXHAUSTED,
-            "Snowball output exceeds filter workspace"};
-  }
-  token.text.assign(reinterpret_cast<const char *>(word), result_bytes);
-  return Status::OK();
+    SnowballBudgetScope scope(&remaining);
+    auto run = [&]() -> const sb_symbol * {
+      if (!stemmer) {
+        stemmer.reset(sb_stemmer_new(language_.c_str(), nullptr),
+                      sb_stemmer_delete);
+      }
+      return stemmer ? sb_stemmer_stem(stemmer.get(),
+                                       reinterpret_cast<const unsigned char *>(
+                                           token.text.data()),
+                                       static_cast<int>(token.text.size()))
+                     : nullptr;
+    };
+    const auto *word = run();
+    if (!word && remaining != limit) {
+      // Allocation charges include replaced Snowball buffers. A fresh
+      // environment lets a later, larger token use the full reservation.
+      stemmer.reset();
+      remaining = limit;
+      word = run();
+    }
+    if (!word) {
+      return Status{StatusCode::RESOURCE_EXHAUSTED,
+                    "Snowball workspace exhausted"};
+    }
+    const auto length = static_cast<size_t>(sb_stemmer_length(stemmer.get()));
+    if (length > budget / 4) {
+      return Status{StatusCode::RESOURCE_EXHAUSTED,
+                    "Snowball output exceeds filter workspace"};
+    }
+    token.text.assign(reinterpret_cast<const char *>(word), length);
+    return Status::OK();
+  });
 }
 
 }  // namespace zvec::fts

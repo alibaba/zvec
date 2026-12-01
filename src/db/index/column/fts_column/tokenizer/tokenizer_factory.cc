@@ -157,6 +157,10 @@ std::vector<Token> TokenizerPipeline::process(const std::string &text) const {
   return tokens;
 }
 
+static size_t filter_workspace(size_t workspace, size_t minimum) {
+  return workspace < minimum ? 0 : std::min(workspace / 2, workspace - minimum);
+}
+
 Status TokenizerPipeline::validate_streaming(size_t workspace_bytes) const {
   if (!tokenizer_->supports_streaming()) {
     return Status::NotSupported("Unbounded FTS tokenizer: ",
@@ -169,7 +173,9 @@ Status TokenizerPipeline::validate_streaming(size_t workspace_bytes) const {
     }
   }
   const size_t filter_bytes =
-      filters_.empty() ? 0 : std::min<size_t>(workspace_bytes / 2, 1024 * 1024);
+      filters_.empty()
+          ? 0
+          : filter_workspace(workspace_bytes, tokenizer_->minimum_workspace());
   if ((!filters_.empty() && filter_bytes < 8192) ||
       tokenizer_->minimum_workspace() > workspace_bytes - filter_bytes) {
     return {StatusCode::RESOURCE_EXHAUSTED,
@@ -186,7 +192,7 @@ Status TokenizerPipeline::analyze_to(std::string_view text,
     return Status::InvalidArgument(
         "FTS token offset exceeds uint32 or missing sink");
   }
-  auto status = validate_streaming();
+  auto status = validate_streaming(workspace_bytes);
   if (!status.ok()) {
     return status;
   }
@@ -197,7 +203,7 @@ Status TokenizerPipeline::analyze_to(std::string_view text,
   // 18 code points. Include output capacity growth, the live input token,
   // and fixed utf8proc scratch for decoding a single code point.
   const size_t filter_bytes =
-      std::min<size_t>(workspace_bytes / 2, 1024 * 1024);
+      filter_workspace(workspace_bytes, tokenizer_->minimum_workspace());
   if (filter_bytes < 4096) {
     return {StatusCode::RESOURCE_EXHAUSTED, "FTS filter workspace too small"};
   }
@@ -214,22 +220,47 @@ Status TokenizerPipeline::analyze_to(std::string_view text,
           workspace_bytes - filter_bytes);
     }
   }
+  // Persistent stemmer environments live together until the document ends.
+  // Other stages reuse the temporary token workspace between calls.
+  const auto stemmers =
+      std::count_if(filters_.begin(), filters_.end(), [](const auto &filter) {
+        return dynamic_cast<const StemmerTokenFilter *>(filter.get()) !=
+               nullptr;
+      });
+  if (filters_.size() > filter_bytes / 512) {
+    return {StatusCode::RESOURCE_EXHAUSTED,
+            "FTS filter chain exceeds workspace"};
+  }
+  const size_t temporary =
+      (filter_bytes - 256 * filters_.size()) / (stemmers + 1);
+  if (temporary < 4096) {
+    return {StatusCode::RESOURCE_EXHAUSTED, "FTS filter workspace too small"};
+  }
+  std::vector<TokenFilter::Stream> streams;
+  streams.reserve(filters_.size());
+  for (const auto &filter : filters_) {
+    auto stream = filter->open_stream(temporary);
+    if (!stream) {
+      return stream.error();
+    }
+    streams.emplace_back(std::move(*stream));
+  }
   std::vector<Token> one;
   one.reserve(1);
   return tokenizer_->analyze_to(
       text,
       [&](std::string_view word, uint32_t offset, uint32_t position) {
-        if (word.size() > (filter_bytes - 4096) / 64) {
+        if (word.size() > (temporary - 4096) / 64) {
           return Status{StatusCode::RESOURCE_EXHAUSTED,
                         "FTS filter token exceeds workspace"};
         }
         one.push_back({std::string(word), offset, position});
-        for (const auto &filter : filters_) {
-          if (one.front().text.size() > (filter_bytes - 4096) / 64) {
+        for (auto &stream : streams) {
+          if (one.front().text.size() > (temporary - 4096) / 64) {
             return Status{StatusCode::RESOURCE_EXHAUSTED,
                           "FTS filter token exceeds workspace"};
           }
-          auto filtered = filter->filter_one(&one, filter_bytes / 2);
+          auto filtered = stream(&one);
           if (!filtered.ok()) {
             return filtered;
           }

@@ -170,9 +170,14 @@ TEST(ActiveBufferTest, BoundedSnowballMatchesAllInstalledLanguages) {
   StemmerTokenFilter filter;
   ASSERT_TRUE(filter.init({}));
   std::vector<Token> one{{std::string(8192, 'a'), 0, 0}};
-  EXPECT_EQ(filter.filter_one(&one, 4097).code(),
-            StatusCode::RESOURCE_EXHAUSTED);
-  EXPECT_TRUE(filter.filter_one(&one, 65536).ok());
+  auto small = filter.open_stream(4097);
+  ASSERT_TRUE(small);
+  EXPECT_EQ((*small)(&one).code(), StatusCode::RESOURCE_EXHAUSTED);
+  auto large = filter.open_stream(65536);
+  ASSERT_TRUE(large);
+  EXPECT_TRUE((*large)(&one).ok());
+  FtsIndexParams params{"whitespace", {"lowercase", "stemmer"}, ""};
+  ExpectAnalysis(params, std::string(32000, 'A') + " runners", 16u << 20);
 }
 
 TEST(ActiveBufferTest,
