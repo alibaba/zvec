@@ -74,7 +74,6 @@ class InvertedIndexer {
 
   Status create_snapshot(const std::string &snapshot_dir);
 
-  // An empty list seals the whole index. DDL can seal just the rebuilt fields.
   Status seal(const std::vector<std::string> &field_names = {});
 
   Status create_column_indexer(const FieldSchema &field);

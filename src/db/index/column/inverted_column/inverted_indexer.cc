@@ -135,7 +135,9 @@ Status InvertedIndexer::seal(const std::vector<std::string> &field_names) {
                                                  field_names.end());
   for (const auto &name : selected) {
     if (indexers_.find(name) == indexers_.end()) {
-      return Status::InvalidArgument("Unknown inverted field: ", name);
+      LOG_ERROR("InvertedColumnIndexer[%s] does not exist in %s", name.c_str(),
+                id().c_str());
+      return Status::InvalidArgument();
     }
   }
 
