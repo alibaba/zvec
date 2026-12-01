@@ -834,6 +834,60 @@ TEST_F(FtsGenerationTest, PureRewritePreservesMissingRowsAndExactScores) {
   }
 }
 
+TEST_F(FtsGenerationTest, RebuildWritesActiveTailIntoFinalFieldOrdinal) {
+  auto files = fts::FtsRetirementQueue::Create();
+  auto existing = source_->prepare_custom(target(), fields_, files);
+  ASSERT_TRUE(existing);
+  CollectionSchema schema("private");
+  ASSERT_TRUE(schema.add_field(fields_[0]).ok());
+  for (bool use_run : {false, true}) {
+    auto builder = fts::FtsWritingIndex::Open(path_, 3, 7, false, schema, files,
+                                              files->read_budget());
+    ASSERT_TRUE(builder);
+    const std::vector<std::optional<std::string_view>> values{
+        "alpha alpha beta", std::nullopt, "beta"};
+    for (size_t row = 0; row < values.size(); ++row) {
+      auto pending = (*builder)->prepare({values[row]});
+      ASSERT_TRUE(pending);
+      (*builder)->apply(**pending);
+      pending->reset();
+      if (use_run && row == 0) {
+        ASSERT_TRUE((*builder)->flush().ok());
+      }
+    }
+    const auto run_bytes = (*builder)->io_stats().flush_output_bytes;
+    auto output = FtsIndexer::PrepareGeneration(
+        target(), {fields_[1], fields_[0]}, files,
+        [&](fts::format::FieldMetadata field, fts::FtsContainerWriter *writer,
+            uint32_t ordinal) -> Result<fts::format::FieldMetadata> {
+          if (field.name == "title") {
+            return (*builder)->finish_rebuilt_field(std::move(field), writer,
+                                                    ordinal);
+          }
+          auto source = (*existing)->open_source(field.name, 3);
+          if (!source) {
+            return tl::make_unexpected(source.error());
+          }
+          return FtsIndexer::RewriteField(*source, 3, std::move(field), writer,
+                                          ordinal);
+        },
+        {});
+    ASSERT_TRUE(output) << output.error().message();
+    EXPECT_EQ(run_bytes, (*builder)->io_stats().flush_output_bytes);
+    for (const auto &name : {"title", "body"}) {
+      fts::PhraseNode phrase;
+      phrase.terms = {"alpha", "beta"};
+      auto original = (*existing)->get(name)->search(phrase, {});
+      auto rebuilt = (*output)->get(name)->search(phrase, {});
+      ASSERT_TRUE(original && rebuilt);
+      ASSERT_EQ(original->size(), 1);
+      ASSERT_EQ(rebuilt->size(), original->size());
+      EXPECT_EQ((*original)[0].doc_id, (*rebuilt)[0].doc_id);
+      EXPECT_EQ((*original)[0].score, (*rebuilt)[0].score);
+    }
+  }
+}
+
 TEST_F(FtsGenerationTest, RewrittenGenerationPreservesFieldsAndReopens) {
   auto retirement = fts::FtsRetirementQueue::Create();
   auto original = source_->prepare_custom(target(), fields_, retirement);

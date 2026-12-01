@@ -48,6 +48,7 @@
 #include "db/common/typedef.h"
 #include "db/index/column/fts_column/fts_column_indexer.h"
 #include "db/index/column/fts_column/fts_indexer.h"
+#include "db/index/column/fts_column/fts_mutable_snapshot.h"
 #include "db/index/column/fts_column/fts_writing_index.h"
 #include "db/index/column/inverted_column/inverted_indexer.h"
 #include "db/index/column/vector_column/vector_column_indexer.h"
@@ -322,8 +323,10 @@ class SegmentImpl : public Segment,
   void install_fts_index_unsafe(FtsIndexer::Ptr indexer);
   Result<PreparedFtsSeal> prepare_fts_fields(
       const CollectionSchema &schema, const std::string &rebuild_column = {});
-  Result<fts::FtsFieldSource::Ptr> build_fts_field(
-      const FieldSchema::Ptr &field, uint32_t rows);
+  Result<fts::format::FieldMetadata> build_fts_field(
+      const FieldSchema::Ptr &field, uint32_t rows,
+      fts::format::FieldMetadata identity, fts::FtsContainerWriter *writer,
+      uint32_t ordinal, uint64_t temporary_bytes);
   Status cleanup();
   bool ready_for_dump_block();
 
@@ -6522,14 +6525,27 @@ Result<Segment::PreparedFtsSeal> SegmentImpl::prepare_fts_fields(
   BlockMeta block{allocate_block_id(),         BlockType::FTS_INDEX,
                   metadata->min_doc_id(),      metadata->max_doc_id(),
                   static_cast<uint32_t>(rows), columns};
-  auto prepared = FtsIndexer::PrepareMerged(
-      {seg_path_, id(), block, options_.enable_mmap_}, fields, 1,
-      [&](size_t, const FieldSchema::Ptr &field, const auto &workspace) {
-        return field->name() == rebuild_column
-                   ? build_fts_field(field, static_cast<uint32_t>(rows))
-                   : open_fts_source(field->name(), workspace);
+  auto space = fts::FtsSpoolWorkspace::AvailableBytes(seg_path_);
+  if (!space) {
+    return tl::make_unexpected(space.error());
+  }
+  auto prepared = FtsIndexer::PrepareGeneration(
+      {seg_path_, id(), block, options_.enable_mmap_}, fields,
+      version_manager_->fts_retirement(),
+      [&](fts::format::FieldMetadata identity, fts::FtsContainerWriter *writer,
+          uint32_t ordinal) -> Result<fts::format::FieldMetadata> {
+        if (identity.name == rebuild_column) {
+          return build_fts_field(fields[ordinal], static_cast<uint32_t>(rows),
+                                 std::move(identity), writer, ordinal, *space);
+        }
+        auto source = open_fts_source(identity.name, writer->workspace());
+        if (!source) {
+          return tl::make_unexpected(source.error());
+        }
+        return FtsIndexer::RewriteField(*source, static_cast<uint32_t>(rows),
+                                        std::move(identity), writer, ordinal);
       },
-      {}, fts::FtsMergePolicy::kRewrite, version_manager_->fts_retirement());
+      {}, *space);
   if (!prepared) {
     return tl::make_unexpected(prepared.error());
   }
@@ -6537,15 +6553,17 @@ Result<Segment::PreparedFtsSeal> SegmentImpl::prepare_fts_fields(
   return PreparedFtsSeal{std::move(metadata), std::move(*prepared)};
 }
 
-Result<fts::FtsFieldSource::Ptr> SegmentImpl::build_fts_field(
-    const FieldSchema::Ptr &field, uint32_t rows) {
+Result<fts::format::FieldMetadata> SegmentImpl::build_fts_field(
+    const FieldSchema::Ptr &field, uint32_t rows,
+    fts::format::FieldMetadata identity, fts::FtsContainerWriter *writer,
+    uint32_t ordinal, uint64_t temporary_bytes) {
   if (field->data_type() != DataType::STRING) {
     return tl::make_unexpected(
         Status::InvalidArgument("FTS rebuild requires a string field"));
   }
   // Only the changed field is analyzed again. Its private builder follows
-  // the collection's writing format. The source pins the generated file
-  // until the complete multi-field generation has consumed it.
+  // the collection's writing format and writes directly into the final
+  // generation beside the unchanged fields.
   auto retirement = version_manager_->fts_retirement();
   fts::FtsFileOwner::Pointer workspace;
   std::string path;
@@ -6575,11 +6593,12 @@ Result<fts::FtsFieldSource::Ptr> SegmentImpl::build_fts_field(
     CollectionSchema field_schema(collection_schema_->name());
     auto status = field_schema.add_field(field);
     CHECK_RETURN_STATUS_EXPECTED(status);
+    auto private_files = fts::FtsRetirementQueue::ForDirectory(path);
+    fts::FtsWritingOptions limits;
+    limits.temporary_bytes_per_job = temporary_bytes;
     auto created = fts::FtsWritingIndex::Open(
         path, id(), field_block_id, options_.enable_mmap_, field_schema,
-        retirement, version_manager_->fts_read_budget(),
-        fts::FtsWritingOptions::WithBudget(
-            version_manager_->fts_write_budget()));
+        private_files, private_files->read_budget(), limits);
     if (!created) {
       return tl::make_unexpected(created.error());
     }
@@ -6640,9 +6659,8 @@ Result<fts::FtsFieldSource::Ptr> SegmentImpl::build_fts_field(
     return tl::make_unexpected(
         Status::InternalError("Truncated FTS rebuild forward domain"));
   }
-  if (indexer) {
-    auto status = indexer->flush();
-    CHECK_RETURN_STATUS_EXPECTED(status);
+  if (builder) {
+    return builder->finish_rebuilt_field(std::move(identity), writer, ordinal);
   }
   BlockMeta block{field_block_id,
                   BlockType::FTS_INDEX,
@@ -6652,12 +6670,11 @@ Result<fts::FtsFieldSource::Ptr> SegmentImpl::build_fts_field(
                   {field->name()}};
   FtsIndexer::CustomTarget target{seg_path_, id(), block,
                                   options_.enable_mmap_};
-  auto prepared = builder ? builder->seal(target)
-                          : indexer->prepare_custom(target, fields, retirement);
-  if (!prepared) {
-    return tl::make_unexpected(prepared.error());
+  auto snapshot = indexer->capture_mutable(target, fields);
+  if (!snapshot) {
+    return tl::make_unexpected(snapshot.error());
   }
-  return (*prepared)->open_source(field->name(), rows);
+  return (*snapshot)->write_field(std::move(identity), {}, writer, ordinal);
 }
 
 }  // namespace zvec

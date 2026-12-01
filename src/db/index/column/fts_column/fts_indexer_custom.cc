@@ -288,6 +288,26 @@ Result<fts::FtsFieldSource::Ptr> FtsIndexer::open_source(
   return tl::make_unexpected(Status::NotFound("Missing custom FTS field"));
 }
 
+Result<fts::format::FieldMetadata> FtsIndexer::RewriteField(
+    const fts::FtsFieldSource::Ptr &source, uint32_t rows,
+    fts::format::FieldMetadata identity, fts::FtsContainerWriter *writer,
+    uint32_t ordinal) {
+  if (!source || source->statistics().rows != rows ||
+      source->metadata().name != identity.name ||
+      source->metadata().analysis_identity != identity.analysis_identity) {
+    return tl::make_unexpected(
+        Status::InvalidArgument("Incompatible FTS rewrite source"));
+  }
+  // Unchanged custom fields keep their logical incarnation. A legacy field
+  // has no persisted identity and gets a fresh one.
+  if (source->metadata().id != Identity{}) {
+    identity.id = source->metadata().id;
+    identity.incarnation = source->metadata().incarnation;
+  }
+  return fts::MergeFtsField({source}, {}, fts::FtsMergePolicy::kRewrite,
+                            std::move(identity), writer, ordinal);
+}
+
 Result<FtsIndexer::Ptr> FtsIndexer::PrepareMerged(
     const CustomTarget &target, const FieldSchemaPtrList &fields,
     size_t segment_count, const OpenMergeSource &open_source,
@@ -304,6 +324,14 @@ Result<FtsIndexer::Ptr> FtsIndexer::PrepareMerged(
       target, fields, retirement,
       [&](fts::format::FieldMetadata identity, fts::FtsContainerWriter *writer,
           uint32_t ordinal) -> Result<fts::format::FieldMetadata> {
+        if (policy == fts::FtsMergePolicy::kRewrite) {
+          auto source = open_source(0, fields[ordinal], writer->workspace());
+          if (!source) {
+            return tl::make_unexpected(source.error());
+          }
+          return RewriteField(*source, target.block.doc_count(),
+                              std::move(identity), writer, ordinal);
+        }
         std::vector<fts::FtsFieldSource::Ptr> sources;
         uint64_t rows = 0;
         for (size_t i = 0; i < segment_count; ++i) {
@@ -347,8 +375,7 @@ Result<FtsIndexer::Ptr> FtsIndexer::PrepareMerged(
         }
         if (policy != fts::FtsMergePolicy::kCompact) {
           const auto &source = sources.front()->metadata();
-          // Unchanged custom fields keep their logical incarnation. A
-          // legacy field has no persisted identity and gets a fresh one.
+          // Preserve the logical incarnation shared by the input runs.
           if (source.id != Identity{}) {
             identity.id = source.id;
             identity.incarnation = source.incarnation;

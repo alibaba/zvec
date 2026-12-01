@@ -87,6 +87,19 @@ class FtsIndexer {
       const fts::FtsPresenceSource &presence = {},
       const std::shared_ptr<fts::FtsSpoolWorkspace> &workspace = {}) const;
 
+  using FieldBuilder = std::function<Result<fts::format::FieldMetadata>(
+      fts::format::FieldMetadata, fts::FtsContainerWriter *, uint32_t)>;
+  static Result<Ptr> PrepareGeneration(
+      const CustomTarget &target, const FieldSchemaPtrList &fields,
+      const fts::FtsRetirementQueue::Pointer &retirement,
+      const FieldBuilder &build, const DurableFile::Hook &hook,
+      std::optional<uint64_t> temporary_bytes = std::nullopt);
+
+  static Result<fts::format::FieldMetadata> RewriteField(
+      const fts::FtsFieldSource::Ptr &source, uint32_t rows,
+      fts::format::FieldMetadata identity, fts::FtsContainerWriter *writer,
+      uint32_t ordinal);
+
   using OpenMergeSource = std::function<Result<fts::FtsFieldSource::Ptr>(
       size_t segment, const FieldSchema::Ptr &field,
       const std::shared_ptr<fts::FtsSpoolWorkspace> &workspace)>;
@@ -183,13 +196,6 @@ class FtsIndexer {
       const std::string &path, fts::FtsFileOwner::Pointer owner,
       const std::shared_ptr<fts::FtsReadBudget> &budget, bool candidate);
 
-  using FieldBuilder = std::function<Result<fts::format::FieldMetadata>(
-      fts::format::FieldMetadata, fts::FtsContainerWriter *, uint32_t)>;
-  static Result<Ptr> PrepareGeneration(
-      const CustomTarget &target, const FieldSchemaPtrList &fields,
-      const fts::FtsRetirementQueue::Pointer &retirement,
-      const FieldBuilder &build, const DurableFile::Hook &hook,
-      std::optional<uint64_t> temporary_bytes = std::nullopt);
 
   std::string working_dir_;
   fts::FtsSpoolStats spool_stats_;

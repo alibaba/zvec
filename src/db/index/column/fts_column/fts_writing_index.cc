@@ -609,6 +609,48 @@ void FtsWritingIndex::publish_checkpoint() {
   committed_ = runs_;
 }
 
+Result<format::FieldMetadata> FtsWritingIndex::finish_rebuilt_field(
+    format::FieldMetadata identity, FtsContainerWriter *writer,
+    uint32_t ordinal) {
+  if (!writer || fields_.size() != 1 || fields_[0]->name() != identity.name) {
+    return tl::make_unexpected(
+        Status::InvalidArgument("Invalid FTS rebuild field"));
+  }
+  auto status = publish_flush();
+  CHECK_RETURN_STATUS_EXPECTED(status);
+  status = publish_merge();
+  CHECK_RETURN_STATUS_EXPECTED(status);
+  auto lease = options_.memory->reserve_job(FtsWriteBudget::Part::Merge);
+  if (!lease) {
+    return tl::make_unexpected(lease.error());
+  }
+  FtsRun::FieldSources sources;
+  for (const auto &run : runs_) {
+    auto source = run->source(0);
+    if (!source) {
+      return tl::make_unexpected(source.error());
+    }
+    sources.push_back(std::move(*source));
+  }
+  if (active_->rows() || sources.empty()) {
+    auto tail = active_->source(0);
+    if (!tail) {
+      return tl::make_unexpected(tail.error());
+    }
+    if (sources.empty()) {
+      if (auto *frozen =
+              dynamic_cast<const FtsFrozenFieldSource *>(tail->get())) {
+        return frozen->write_field(std::move(identity), writer, ordinal);
+      }
+    }
+    sources.push_back(std::move(*tail));
+  }
+  // Immutable runs use verified source reads; the active tail already owns
+  // its posting chains. All rows are emitted in forward scan order.
+  return MergeFtsField(sources, {}, FtsMergePolicy::kCoalesceRuns,
+                       std::move(identity), writer, ordinal);
+}
+
 Result<FtsIndexer::Ptr> FtsWritingIndex::seal(
     const FtsIndexer::CustomTarget &target, const DurableFile::Hook &hook) {
   auto status = flush();

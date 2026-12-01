@@ -51,6 +51,11 @@ class FtsWritingIndex {
   Status flush();
   Status import_legacy(const FtsIndexer &legacy,
                        const FtsIndexer::CustomTarget &target);
+  // Consume a private single-field DDL builder into its final container.
+  // After this call the active buffer is frozen and accepts no more rows.
+  Result<format::FieldMetadata> finish_rebuilt_field(
+      format::FieldMetadata identity, FtsContainerWriter *writer,
+      uint32_t ordinal);
   Result<FtsIndexer::Ptr> seal(const FtsIndexer::CustomTarget &target,
                                const DurableFile::Hook &hook = {});
   Result<FtsWritingDescriptor> checkpoint(uint64_t epoch);
