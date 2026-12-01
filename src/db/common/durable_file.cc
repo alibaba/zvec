@@ -21,6 +21,7 @@
 #else
 #include <fcntl.h>
 #include <unistd.h>
+#include <cerrno>
 #endif
 
 namespace zvec {
@@ -35,6 +36,25 @@ Status Before(const DurableFile::Hook &hook, DurableFile::Stage stage,
               const std::string &path) {
   return hook ? hook(stage, path) : Status::OK();
 }
+
+#if !defined(_WIN32) && !defined(_WIN64)
+Status SyncPath(const std::string &path, int flags) {
+  const auto native = ailego::FileHelper::PathFromUtf8(path);
+  int fd;
+  do {
+    fd = ::open(native.c_str(), O_RDONLY | O_CLOEXEC | flags);
+  } while (fd < 0 && errno == EINTR);
+  if (fd < 0) {
+    return IoError("Open for sync", path);
+  }
+  int result;
+  do {
+    result = ::fsync(fd);
+  } while (result < 0 && errno == EINTR);
+  ::close(fd);
+  return result == 0 ? Status::OK() : IoError("Sync", path);
+}
+#endif
 
 }  // namespace
 
@@ -134,30 +154,20 @@ Status DurableFile::SyncDirectory(const std::string &path) {
   ::CloseHandle(directory);
   return status;
 #else
-  const auto directory_path = ailego::FileHelper::PathFromUtf8(path);
-  int flags = O_RDONLY;
-#ifdef O_DIRECTORY
-  flags |= O_DIRECTORY;
+  return SyncPath(path, O_DIRECTORY);
 #endif
-  const int directory = ::open(directory_path.c_str(), flags);
-  if (directory < 0) {
-    return IoError("Open directory", path);
-  }
-  const int synced = ::fsync(directory);
-  ::close(directory);
-  if (synced != 0) {
-    return IoError("Directory sync", path);
-  }
-#endif
-  return Status::OK();
 }
 
 Status DurableFile::Sync(const std::string &path) {
+#if defined(_WIN32) || defined(_WIN64)
   ailego::File file;
   if (!file.open(path, false) || !file.flush()) {
     return IoError("File sync", path);
   }
   return Status::OK();
+#else
+  return SyncPath(path, 0);
+#endif
 }
 
 }  // namespace zvec

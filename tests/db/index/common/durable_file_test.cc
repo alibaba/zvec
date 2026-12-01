@@ -14,6 +14,7 @@
 
 #include "db/common/durable_file.h"
 #include <array>
+#include <filesystem>
 #include <gtest/gtest.h>
 #include "db/common/file_helper.h"
 
@@ -29,6 +30,16 @@ TEST(DurableFileTest, SyncDirectoryAcceptsDirectoryAndRejectsRegularFile) {
   EXPECT_FALSE(DurableFile::SyncDirectory(path).ok());
   EXPECT_TRUE(FileHelper::RemoveFile(path));
 }
+
+#if !defined(_WIN32) && !defined(_WIN64)
+TEST(DurableFileTest, SyncsReadOnlyFiles) {
+  const std::string name = "readonly.fixture";
+  ASSERT_TRUE(DurableFile::Replace(name, "data").status.ok());
+  std::filesystem::permissions(name, std::filesystem::perms::owner_read);
+  EXPECT_TRUE(DurableFile::Sync(name).ok());
+  EXPECT_TRUE(FileHelper::RemoveFile(name));
+}
+#endif
 
 TEST(DurableFileTest, FailureBeforeRenamePreservesOldAndAfterIsUncertain) {
   const std::string path = "durable.fixture";
