@@ -949,6 +949,7 @@ int Index::fetch(const uint32_t doc_id, VectorDataBuffer *vector_data_buffer) {
 }
 
 int Index::add(const VectorData &vector_data, const uint32_t doc_id) {
+  if (param_.use_id_map) return core::IndexError_Unsupported;
   if (std::holds_alternative<NullVector>(vector_data.vector))
     return add_null(doc_id);
   if (pending_quantizer_training_) return core::IndexError_NoReady;
@@ -1752,6 +1753,7 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
   if (indexes.empty()) {
     return core::IndexError_Success;
   }
+  if (!builder_ && param_.use_id_map) return core::IndexError_Unsupported;
   // External Flat providers contain IDs only; merge has no bound source.
   if (param_.index_type == IndexType::kFlat && param_.use_external_vector) {
     return core::IndexError_Unsupported;

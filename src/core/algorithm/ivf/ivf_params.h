@@ -60,6 +60,7 @@ inline const std::string PARAM_IVF_BUILDER_BLOCK_VECTOR_COUNT(
     "proxima.ivf.builder.block_vector_count");
 
 // searcher params
+// Set on the builder and reader when provider keys are row IDs and gaps matter.
 inline const std::string PARAM_IVF_SEARCHER_DOCUMENT_IDS(
     "proxima.ivf.searcher.document_ids");
 inline const std::string PARAM_IVF_SEARCHER_SCAN_RATIO(

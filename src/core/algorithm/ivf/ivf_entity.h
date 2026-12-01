@@ -253,7 +253,6 @@ class IVFEntity {
 
   //! Addressable slots, including NULL gaps.
   size_t slot_count() const {
-    if (physical_slots_) return physical_slots_->data_size() / sizeof(uint32_t);
     return legacy_slot_count_ ? legacy_slot_count_ : mapping_count();
   }
   int slot_to_id(size_t slot, uint32_t *id) const;
@@ -512,7 +511,6 @@ class IVFEntity {
   IndexStorage::Segment::Pointer keys_{};
   IndexStorage::Segment::Pointer offsets_{};
   IndexStorage::Segment::Pointer mapping_{};
-  IndexStorage::Segment::Pointer physical_slots_{};
   size_t legacy_slot_count_{0};
   size_t deleted_count_{0};
   IndexStorage::Segment::Pointer features_{};

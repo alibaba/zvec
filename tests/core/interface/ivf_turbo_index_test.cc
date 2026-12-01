@@ -209,12 +209,16 @@ TEST_P(IVFTurboIndexTest, AddTrainSearchFetchAndReopenWithDefaultQuantizer) {
 }
 
 TEST_P(IVFTurboIndexTest, MergeDecodesSourceVectorsBeforeRebuilding) {
-  auto source =
-      IndexFactory::CreateAndInitIndex(*param(std::get<0>(GetParam())));
+  // Builder-backed indexes collect and merge document rows in either mode.
+  auto source_param = param(std::get<0>(GetParam()));
+  source_param->use_id_map = true;
+  auto source = IndexFactory::CreateAndInitIndex(*source_param);
   ASSERT_NE(nullptr, source);
   ASSERT_EQ(0, source->open(path_, {StorageOptions::StorageType::kMMAP, true}));
   populate(source.get());
-  auto target = IndexFactory::CreateAndInitIndex(*param(QuantizerType::kNone));
+  auto target_param = param(QuantizerType::kNone);
+  target_param->use_id_map = true;
+  auto target = IndexFactory::CreateAndInitIndex(*target_param);
   ASSERT_NE(nullptr, target);
   ASSERT_EQ(0, target->open(path_ + ".merged",
                             {StorageOptions::StorageType::kMMAP, true}));

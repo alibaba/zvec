@@ -23,7 +23,9 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <set>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <ailego/pattern/scope_guard.h>
@@ -57,7 +59,6 @@
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/vamana/vamana_entity.h"
 #include "algorithm/vamana/vamana_streamer.h"
-#include "utility/physical_slot_mapping.h"
 #include "zvec/core/framework/index_error.h"
 #include "zvec/core/interface/index.h"
 #include "zvec/core/interface/index_factory.h"
@@ -73,7 +74,7 @@ using namespace zvec::core_interface;
 
 namespace zvec::core {
 
-TEST(NativeBuilderPhysicalSlots, ExternalKeysSurvivePostingReordering) {
+TEST(NativeBuilder, PostingReorderingPreservesExternalKeysAndVectors) {
   constexpr uint32_t dim = 64, count = 16;
   IndexMeta meta(IndexMeta::DT_FP32, dim);
   meta.set_metric("SquaredEuclidean", 0, ailego::Params{});
@@ -85,11 +86,16 @@ TEST(NativeBuilderPhysicalSlots, ExternalKeysSurvivePostingReordering) {
 #if DISKANN_SUPPORTED
   families.emplace_back("DiskAnn");
 #endif
-  for (const auto &[source_name, gaps] :
-       std::vector<std::pair<std::string, bool>>{
-           {"Flat", false}, {"Flat", true}, {"Hnsw", true}}) {
+  // The positional provider includes gaps between vectors and after the last.
+  constexpr uint32_t document_slots = 2 * count + 2;
+  for (const auto &[source_name, positional, document_ids] :
+       std::vector<std::tuple<std::string, bool, bool>>{{"Flat", false, false},
+                                                        {"Hnsw", false, false},
+                                                        {"Flat", true, false},
+                                                        {"Flat", true, true}}) {
     SCOPED_TRACE(source_name);
-    SCOPED_TRACE(gaps);
+    SCOPED_TRACE(positional);
+    SCOPED_TRACE(document_ids);
     const std::string source_path =
         "native_builder_physical_slots.source." + source_name;
     test_util::RemoveTestFiles(source_path);
@@ -101,7 +107,7 @@ TEST(NativeBuilderPhysicalSlots, ExternalKeysSurvivePostingReordering) {
     auto writer = IndexFactory::CreateStreamer(source_name + "Streamer");
     ailego::Params params;
     if (source_name == "Flat") {
-      params.set(PARAM_FLAT_USE_ID_MAP, true);
+      params.set(PARAM_FLAT_USE_ID_MAP, !positional);
     } else {
       params.set(PARAM_HNSW_STREAMER_USE_ID_MAP, true);
       params.set(PARAM_HNSW_STREAMER_FILTER_SAME_KEY, false);
@@ -112,17 +118,19 @@ TEST(NativeBuilderPhysicalSlots, ExternalKeysSurvivePostingReordering) {
     std::array<float, dim> data{};
     std::vector<uint64_t> expected;
     for (uint32_t i = 0; i < count; ++i) {
-      uint64_t key = gaps ? count - i : i + 1;
-      if (gaps && i == 9) key = UINT64_C(1) << 48;
+      uint64_t key = count - i;
+      if (i == 9) key = UINT64_C(1) << 48;
       if (source_name == "Hnsw" && (i == 3 || i == 12)) key = 700;
       data[i] = 1;
-      ASSERT_EQ(0, writer->add_impl(key, data.data(), qmeta, ctx));
-      expected.push_back(key);
-      if (gaps && (i == 2 || i + 1 == count)) {
-        expected.push_back(UINT64_MAX);
-        ASSERT_EQ(0, writer->reserve_slots(expected.size()));
+      if (positional) {
+        key = 2 * i;
+        ASSERT_EQ(0, writer->add_with_id_impl(key, data.data(), qmeta, ctx));
+      } else {
+        ASSERT_EQ(0, writer->add_impl(key, data.data(), qmeta, ctx));
       }
+      expected.push_back(key);
     }
+    if (positional) ASSERT_EQ(0, writer->reserve_slots(document_slots));
     auto source = writer->create_provider();
     for (const auto &family : families) {
       SCOPED_TRACE(family);
@@ -134,16 +142,16 @@ TEST(NativeBuilderPhysicalSlots, ExternalKeysSurvivePostingReordering) {
       ASSERT_NE(nullptr, builder);
       ailego::Params options;
       options.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "2");
-      options.set(PARAM_IVF_SEARCHER_DOCUMENT_IDS, true);
+      options.set(PARAM_IVF_SEARCHER_DOCUMENT_IDS, document_ids);
 #if RABITQ_SUPPORTED
       options.set(PARAM_IVF_RABITQ_NLIST, 2U);
       options.set(PARAM_RABITQ_TOTAL_BITS, 4U);
 #endif
 #if DISKANN_SUPPORTED
+      options.set(PARAM_DISKANN_SEARCHER_DOCUMENT_IDS, document_ids);
       options.set(PARAM_DISKANN_BUILDER_MAX_DEGREE, 8);
       options.set(PARAM_DISKANN_BUILDER_LIST_SIZE, 16);
       options.set(PARAM_DISKANN_BUILDER_MAX_PQ_CHUNK_NUM, 4);
-      options.set(PARAM_DISKANN_SEARCHER_DOCUMENT_IDS, true);
 #endif
       ASSERT_EQ(0, builder->init(meta, options));
       auto dump = IndexFactory::CreateDumper("FileDumper");
@@ -154,63 +162,61 @@ TEST(NativeBuilderPhysicalSlots, ExternalKeysSurvivePostingReordering) {
           family == "DiskAnn" ? "FileReadStorage" : "MMapFileReadStorage");
       ASSERT_EQ(0, storage->init({}));
       ASSERT_EQ(0, storage->open(path, false));
-      auto layout = storage->get(kPhysicalVectorSlots);
-      ASSERT_NE(nullptr, layout);
-      EXPECT_EQ(gaps ? expected.size() * sizeof(uint32_t) : 1,
-                layout->data_size());
 #if RABITQ_SUPPORTED
-      if (family == "IvfRabitq" && source_name == "Hnsw") {
-        // RaBitQ persists compressed postings. Each slot must still point to
-        // the cluster selected from its own input vector, even for equal keys.
+      if (family == "IvfRabitq") {
         IvfRabitqEntity entity;
         IvfRabitqReformer reformer;
         ASSERT_EQ(0, entity.load(storage));
         ASSERT_EQ(0, reformer.init(meta.metric_name()));
         ASSERT_EQ(0, reformer.load(storage));
+        std::multiset<std::pair<uint64_t, uint32_t>> expected_clusters, actual;
         std::array<float, dim> value{};
-        uint32_t ordinal = 0;
-        std::vector<uint32_t> duplicate_clusters;
-        for (size_t slot = 0; slot < expected.size(); ++slot) {
-          if (expected[slot] == UINT64_MAX) continue;
-          value[ordinal++] = 1;
-          uint32_t id;
-          ASSERT_EQ(0, ReadPhysicalVectorSlot(*layout, slot, &id));
-          const auto cluster = entity.get_cluster_id(id);
-          EXPECT_EQ(reformer.find_nearest_centroid(value.data()), cluster);
-          if (expected[slot] == 700) duplicate_clusters.push_back(cluster);
+        for (uint32_t i = 0; i < count; ++i) {
+          value[i] = 1;
+          expected_clusters.emplace(
+              expected[i], reformer.find_nearest_centroid(value.data()));
+          actual.emplace(entity.get_key(i), entity.get_cluster_id(i));
         }
-        ASSERT_EQ(2U, duplicate_clusters.size());
-        EXPECT_NE(duplicate_clusters[0], duplicate_clusters[1]);
+        EXPECT_EQ(expected_clusters, actual);
       }
 #endif
-      layout.reset();
       auto streamer = IndexFactory::CreateStreamer(family + "Streamer");
       ASSERT_EQ(0, streamer->init(meta, options));
       ASSERT_EQ(0, streamer->open(storage));
       auto provider = streamer->create_provider();
       ASSERT_NE(nullptr, provider);
-      EXPECT_EQ(expected.size(), provider->slot_count());
-      EXPECT_EQ(count, provider->count());
-      auto iter = provider->create_slot_iterator();
-      uint32_t ordinal = 0;
-      for (auto key : expected) {
-        ASSERT_TRUE(iter->is_valid());
-        EXPECT_EQ(key, iter->key());
-        if (key != UINT64_MAX) {
-          if (family != "IvfRabitq") {
-            // In particular, the two postings with key 700 have different
-            // vectors.
-            const auto *vec = static_cast<const float *>(iter->data());
-            ASSERT_NE(nullptr, vec);
-            for (uint32_t i = 0; i < dim; ++i)
-              EXPECT_EQ(i <= ordinal ? 1.f : 0.f, vec[i]);
-          }
-          ++ordinal;
+      EXPECT_EQ(document_ids ? document_slots : count, provider->slot_count());
+      if (document_ids) {
+        auto slots = provider->create_slot_iterator();
+        ASSERT_NE(nullptr, slots);
+        for (uint32_t slot = 0; slot < document_slots; ++slot) {
+          ASSERT_TRUE(slots->is_valid());
+          EXPECT_EQ(slot < 2 * count && slot % 2 == 0 ? slot : UINT64_MAX,
+                    slots->key());
+          slots->next();
         }
-        iter->next();
+        EXPECT_FALSE(slots->is_valid());
+        EXPECT_EQ(0, slots->status());
       }
-      EXPECT_FALSE(iter->is_valid());
-      EXPECT_EQ(0, iter->status());
+      EXPECT_EQ(count, provider->count());
+      if (family != "IvfRabitq") {
+        std::multiset<std::pair<uint64_t, std::vector<float>>> expected_rows,
+            actual;
+        std::vector<float> value(dim);
+        for (uint32_t i = 0; i < count; ++i) {
+          value[i] = 1;
+          expected_rows.emplace(expected[i], value);
+        }
+        auto iter = provider->create_iterator();
+        ASSERT_NE(nullptr, iter);
+        for (; iter->is_valid(); iter->next()) {
+          const auto *vec = static_cast<const float *>(iter->data());
+          ASSERT_NE(nullptr, vec);
+          actual.emplace(iter->key(), std::vector<float>(vec, vec + dim));
+        }
+        EXPECT_EQ(0, iter->status());
+        EXPECT_EQ(expected_rows, actual);
+      }
       auto query = streamer->create_context();
       query->set_topk(2);
       const uint64_t key = expected.front();
@@ -5421,7 +5427,7 @@ TEST(IndexInterface, BuilderSetsAllBaseFields) {
           .with_dimension(128)
           .with_data_type(DataType::DT_FP32)
           .with_is_sparse(true)
-          .with_use_id_map(false)
+          .with_use_id_map(true)
           .with_use_external_vector(true)
           .with_preprocess_param(PreprocessorParam(PreprocessorType::kPCA))
           .with_quantizer_param(QuantizerParam(QuantizerType::kFP16))
@@ -5434,7 +5440,17 @@ TEST(IndexInterface, BuilderSetsAllBaseFields) {
   EXPECT_EQ(128, param->dimension);
   EXPECT_EQ(DataType::DT_FP32, param->data_type);
   EXPECT_TRUE(param->is_sparse);
-  EXPECT_FALSE(param->use_id_map);
+  EXPECT_TRUE(param->use_id_map);
+  auto round_trip = IndexFactory::DeserializeIndexParamFromJson(
+      param->serialize_to_json(true));
+  ASSERT_NE(nullptr, round_trip);
+  EXPECT_TRUE(round_trip->use_id_map);
+  auto doc_params = FlatIndexParamBuilder().build();
+  EXPECT_FALSE(doc_params->use_id_map);
+  round_trip = IndexFactory::DeserializeIndexParamFromJson(
+      doc_params->serialize_to_json(true));
+  ASSERT_NE(nullptr, round_trip);
+  EXPECT_FALSE(round_trip->use_id_map);
   EXPECT_TRUE(param->use_external_vector);
   EXPECT_EQ(PreprocessorType::kPCA, param->preprocess_param.type);
   EXPECT_EQ(QuantizerType::kFP16, param->quantizer_param->type);

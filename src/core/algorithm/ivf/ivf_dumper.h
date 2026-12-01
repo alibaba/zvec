@@ -18,7 +18,6 @@
 #include "metric/metric_params.h"
 #include "turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h"
 #include "turbo/quantizer/quantizer.h"
-#include "utility/physical_slot_mapping.h"
 #include "ivf_index_format.h"
 #include "ivf_params.h"
 #include "ivf_utility.h"
@@ -210,8 +209,7 @@ class IVFDumper {
                           bool column_major);
 
   //! Finish dump the inverted vectors
-  int dump_inverted_vector_finished(size_t slot_count = 0,
-                                    const ExternalVectorSlots &external = {});
+  int dump_inverted_vector_finished(size_t slot_count = 0);
 
   //! Dump the centroids index
   int dump_centroid_index(const void *data, size_t size);

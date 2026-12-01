@@ -84,6 +84,7 @@ int HnswRabitqStreamer::init(const IndexMeta &imeta,
   params.get(PARAM_HNSW_RABITQ_STREAMER_MIN_NEIGHBOR_COUNT, &min_neighbor_cnt_);
   params.get(PARAM_HNSW_RABITQ_STREAMER_FORCE_PADDING_RESULT_ENABLE,
              &force_padding_topk_enabled_);
+  use_id_map_ = true;
   params.get(PARAM_HNSW_RABITQ_STREAMER_USE_ID_MAP, &use_id_map_);
   entity_.set_use_key_info_map(use_id_map_);
 
@@ -535,6 +536,7 @@ int HnswRabitqStreamer::update_context(HnswRabitqContext *ctx) const {
 int HnswRabitqStreamer::add_with_id_impl(
     uint32_t id, const void *query, const IndexQueryMeta &qmeta,
     IndexStreamer::Context::Pointer &context) {
+  if (use_id_map_) return IndexError_Unsupported;
   if (id == kInvalidNodeId) return IndexError_InvalidArgument;
   if (!provider_) {
     LOG_ERROR("Provider is nullptr, cannot add vector");
@@ -623,10 +625,7 @@ int HnswRabitqStreamer::add_with_id_impl(
 int HnswRabitqStreamer::add_impl(uint64_t pkey, const void *query,
                                  const IndexQueryMeta &qmeta,
                                  IndexStreamer::Context::Pointer &context) {
-  if (!use_id_map_) {
-    if (pkey >= UINT32_MAX) return IndexError_InvalidArgument;
-    return add_with_id_impl(static_cast<uint32_t>(pkey), query, qmeta, context);
-  }
+  if (!use_id_map_) return IndexError_Unsupported;
   if (pkey == kInvalidKey) return IndexError_InvalidArgument;
 
   if (!provider_) {

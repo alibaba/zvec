@@ -46,6 +46,7 @@ int DiskAnnBuilder::init(const IndexMeta &meta, const ailego::Params &params) {
 
   cleanup();
   log_diskann_io_backend();
+  document_ids_ = params.get_as_bool(PARAM_DISKANN_SEARCHER_DOCUMENT_IDS);
 
   params.get(PARAM_DISKANN_BUILDER_MAX_DEGREE, &max_degree_);
   params.get(PARAM_DISKANN_BUILDER_LIST_SIZE, &list_size_);
@@ -139,7 +140,6 @@ int DiskAnnBuilder::init(const IndexMeta &meta, const ailego::Params &params,
 
 int DiskAnnBuilder::cleanup() {
   holder_.reset();
-  external_slots_ = {};
   algo_.reset();
   candidate_quantizer_ = DiskAnnQuantizer{};
   data_quantizer_.reset();
@@ -657,8 +657,6 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
     return IndexError_Runtime;
   }
 
-  int ret = ReadExternalVectorSlots(holder, &external_slots_);
-  if (ret != 0) return ret;
   holder_ = holder;
 
   // The graph may need an owned snapshot of temporary iterator buffers.
@@ -667,8 +665,8 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
   IndexHolder::Pointer graph_holder = holder;
   std::shared_ptr<const void> lifetime;
   auto *stable = dynamic_cast<StableVectorHolder *>(holder.get());
-  ret = stable ? stable->retain_stable_data(&lifetime)
-               : IndexError_NotImplemented;
+  int ret = stable ? stable->retain_stable_data(&lifetime)
+                   : IndexError_NotImplemented;
   if (ret == 0) {
     if (!lifetime) return IndexError_Runtime;
     LOG_INFO(
@@ -771,7 +769,7 @@ int DiskAnnBuilder::dump(const IndexDumper::Pointer &dumper) {
     return ret;
   }
 
-  ret = entity_.dump(holder_, raw_meta_, dumper, external_slots_);
+  ret = entity_.dump(holder_, raw_meta_, dumper, document_ids_);
   if (ret != 0) {
     LOG_ERROR("Index dump failed, ret: %d", ret);
     return ret;

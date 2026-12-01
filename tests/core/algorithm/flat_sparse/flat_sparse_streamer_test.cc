@@ -130,6 +130,7 @@ TEST_F(FlatSparseStreamerTest, RetainedProviderReadsGapFilledInNewChunk) {
     auto storage = IndexFactory::CreateStorage(backend);
     auto streamer = IndexFactory::CreateStreamer("FlatSparseStreamer");
     Params params;
+    params.set(PARAM_FLAT_SPARSE_USE_ID_MAP, false);
     params.set(PARAM_FLAT_SPARSE_STREAMER_DATA_CHUNK_SIZE, uint32_t{32});
     ASSERT_EQ(0, storage->init({}));
     ASSERT_EQ(0, storage->open(dir_ + backend, true));
@@ -226,8 +227,7 @@ TEST_F(FlatSparseStreamerTest, StaleNullReservationPreservesExistingSlots) {
   }
 }
 
-TEST_F(FlatSparseStreamerTest,
-       UnmappedInsertRejectsDuplicateAndAcceptsExistingHole) {
+TEST_F(FlatSparseStreamerTest, UnmappedWritesFillAndReplaceSlots) {
   auto storage = IndexFactory::CreateStorage("MMapFileStorage");
   ASSERT_EQ(0, storage->init({}));
   ASSERT_EQ(0, storage->open(dir_ + "duplicate", true));
@@ -245,17 +245,17 @@ TEST_F(FlatSparseStreamerTest,
   auto insert = [&](IndexContext::Pointer &writer) {
     ++ready;
     while (ready.load() != 2) std::this_thread::yield();
-    return streamer->add_impl(1, 1, &index, &value, meta, writer);
+    return streamer->add_with_id_impl(1, 1, &index, &value, meta, writer);
   };
   auto peer = streamer->create_context();
   auto concurrent =
       std::async(std::launch::async, [&] { return insert(peer); });
   const int first = insert(ctx);
   const int second = concurrent.get();
-  ASSERT_TRUE((first == 0 && second == IndexError_Duplicate) ||
-              (second == 0 && first == IndexError_Duplicate));
+  ASSERT_EQ(0, first);
+  ASSERT_EQ(0, second);
   value = 9.0f;
-  EXPECT_EQ(IndexError_Duplicate,
+  EXPECT_EQ(IndexError_Unsupported,
             streamer->add_impl(1, 1, &index, &value, meta, ctx));
   auto check_value = [&](float expected) {
     uint32_t count = 0;
@@ -287,7 +287,9 @@ TEST_F(FlatSparseStreamerTest,
     const IndexQueryMeta meta(IndexMeta::DT_FP32);
     const uint32_t index = 0;
     const float value = 1.0f;
-    ASSERT_EQ(0, streamer->add_impl(0, 1, &index, &value, meta, ctx));
+    ASSERT_EQ(0, mapped ? streamer->add_impl(0, 1, &index, &value, meta, ctx)
+                        : streamer->add_with_id_impl(0, 1, &index, &value, meta,
+                                                     ctx));
     auto segment = storage->get(PARAM_FLAT_SPARSE_OFFSET_SEG_ID_PREFIX + "0");
     ASSERT_TRUE(segment);
     const auto length = segment->data_size();
@@ -1981,6 +1983,8 @@ TEST_F(FlatSparseStreamerTest, TestAddAndSearchWithID) {
   ASSERT_NE(streamer, nullptr);
 
   Params params;
+
+  params.set(PARAM_FLAT_SPARSE_USE_ID_MAP, false);
   Params stg_params;
   auto storage = IndexFactory::CreateStorage("MMapFileStorage");
   ASSERT_EQ(0, storage->init(stg_params));

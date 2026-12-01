@@ -67,23 +67,13 @@ class NodeKeyMap {
     state_->nodes[key] = id;
   }
 
-  // A positional write cannot reassign another slot's key or another key's
-  // slot.
   template <typename Entity>
-  int check_slot_write(const Entity &entity, uint32_t id,
-                       bool require_new) const {
-    if (!enabled_ && !require_new) return 0;
-    if (enabled_) {
-      const uint32_t owner = find(id);
-      if (owner != UINT32_MAX && owner != id) return IndexError_Duplicate;
-    }
+  static int check_unused_slot(const Entity &entity, uint32_t id) {
     if (id >= entity.doc_cnt()) return 0;
     uint64_t key;
     int ret = entity.read_key(id, &key);
     if (ret != 0) return ret;
-    if (key != UINT64_MAX && (require_new || key != id))
-      return IndexError_Duplicate;
-    return 0;
+    return key == UINT64_MAX ? 0 : IndexError_Duplicate;
   }
 
   // Rebuild the optional lookup and verify entryless graphs in one slot scan.

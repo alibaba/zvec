@@ -36,6 +36,7 @@ FlatSparseStreamer::~FlatSparseStreamer() {
 int FlatSparseStreamer::init(const IndexMeta &imeta,
                              const ailego::Params &params) {
   LOG_DEBUG("FlatSparseStreamer init");
+  use_id_map_ = true;
   params.get(PARAM_FLAT_SPARSE_USE_ID_MAP, &use_id_map_);
   entity_.set_use_id_map(use_id_map_);
 
@@ -184,8 +185,8 @@ int FlatSparseStreamer::add_impl(uint64_t pkey, const uint32_t sparse_count,
                                  const void *sparse_query,
                                  const IndexQueryMeta &qmeta,
                                  Context::Pointer &context) {
-  if (pkey == UINT64_MAX || (!use_id_map_ && pkey >= UINT32_MAX))
-    return IndexError_InvalidArgument;
+  if (!use_id_map_) return IndexError_Unsupported;
+  if (pkey == UINT64_MAX) return IndexError_InvalidArgument;
 
   if (state_ != STATE_OPENED) {
     LOG_ERROR("Failed to add_impl, open streamer first!");
@@ -228,11 +229,7 @@ int FlatSparseStreamer::add_impl(uint64_t pkey, const uint32_t sparse_count,
   SparseUtility::TransSparseFormat(sparse_count, sparse_indices, sparse_query,
                                    meta_.unit_size(), sparse_query_buffer);
 
-  ret = use_id_map_ ? entity_.add(pkey, sparse_query_buffer, sparse_count)
-                    : entity_.add_vector_with_id(
-                          static_cast<uint32_t>(pkey), sparse_query_buffer,
-                          sparse_count,
-                          /*is_null=*/false, /*require_new=*/true);
+  ret = entity_.add(pkey, sparse_query_buffer, sparse_count);
   if (ret != 0) {
     LOG_ERROR("Failed to add sparse vector, key=%zu, ret=%s", (size_t)pkey,
               IndexError::What(ret));
@@ -250,6 +247,7 @@ int FlatSparseStreamer::add_with_id_impl(uint32_t pkey,
                                          const void *sparse_query,
                                          const IndexQueryMeta &qmeta,
                                          Context::Pointer &context) {
+  if (use_id_map_) return IndexError_Unsupported;
   if (pkey == UINT32_MAX) return IndexError_InvalidArgument;
 
   if (state_ != STATE_OPENED) {

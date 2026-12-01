@@ -110,6 +110,7 @@ int IVFIndex::create_and_init_streamer(const BaseIndexParam &param) {
     param_.niters = std::max(1, std::min(1024, param_.niters));
   }
 
+  proxima_index_params_.set(core::PARAM_IVF_SEARCHER_DOCUMENT_IDS, true);
   proxima_index_params_.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT,
                             param_.nlist);
   ailego::Params cluster_params;

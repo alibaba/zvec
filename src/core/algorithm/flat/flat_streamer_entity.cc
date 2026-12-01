@@ -1642,18 +1642,6 @@ int FlatStreamerEntity::add_vector_with_id(const uint32_t id, const void *query,
   // NULL reservations must not change slots filled by another writer.
   if (!query && id < slot_count())
     return require_new ? IndexError_InvalidArgument : 0;
-  if (query && use_key_info_map_) {
-    const auto owner = key_info_map_.find(id);
-    if (owner != key_info_map_.end() &&
-        (id >= slot_count() || !(owner->second == withid_key_info_map_[id])))
-      return IndexError_Duplicate;
-  }
-  if (query && id < slot_count() && (use_key_info_map_ || require_new)) {
-    uint64_t key;
-    if (get_key(id, &key) != 0) return IndexError_ReadData;
-    if (key != kInvalidKey && (require_new || key != id))
-      return IndexError_Duplicate;
-  }
   const uint64_t written_key = query ? id : kInvalidKey;
   std::vector<char> empty;
   if (!query) {
@@ -1715,7 +1703,6 @@ int FlatStreamerEntity::add_vector_with_id(const uint32_t id, const void *query,
         return IndexError_WriteData;
     }
     key_info_map_lock_->lock();
-    if (use_key_info_map_) key_info_map_[key] = vector_loc;
     if (filling_hole)
       live_vector_count_.fetch_add(1, std::memory_order_relaxed);
     id_key_vector_[id] = key;

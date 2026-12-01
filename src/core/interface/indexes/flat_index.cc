@@ -117,7 +117,10 @@ int FlatIndex::add_with_source(const VectorData &vector, uint32_t doc_id,
   FlatSourceScope scope{context};
   int ret = bind_vector_source(source, context);
   if (ret != 0) return ret;
-  // External Flat stores only IDs. Its raw FP32 layout needs no conversion.
+  // The external source ID is its registration key in mapped mode.
+  if (param_.use_id_map)
+    return streamer_->add_impl(doc_id, dense->data, input_vector_meta_,
+                               context);
   return streamer_->add_with_id_impl(doc_id, dense->data, input_vector_meta_,
                                      context);
 }

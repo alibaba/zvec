@@ -91,6 +91,7 @@ TEST_F(HnswStreamerTest, FullSlotRangeAllowsBackfill) {
   auto storage = IndexFactory::CreateStorage("MMapFileStorage");
   ASSERT_TRUE(streamer && storage);
   ailego::Params params;
+  params.set(PARAM_HNSW_STREAMER_USE_ID_MAP, false);
   params.set("proxima.hnsw.streamer.docs_hard_limit", 10U);
   ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
   ASSERT_EQ(0, storage->init({}));
@@ -743,6 +744,8 @@ TEST_F(HnswStreamerTest, TestBuildFromProviderAddWithId) {
   ASSERT_EQ(0, streamer->set_provider(provider, *index_meta_ptr_));
 
   ailego::Params params;
+
+  params.set(PARAM_HNSW_STREAMER_USE_ID_MAP, false);
   params.set(PARAM_HNSW_STREAMER_MAX_NEIGHBOR_COUNT, 10);
   params.set(PARAM_HNSW_STREAMER_SCALING_FACTOR, 16);
   params.set(PARAM_HNSW_STREAMER_EFCONSTRUCTION, 10);
@@ -832,6 +835,8 @@ TEST_F(HnswStreamerTest, TestBuildFromProviderMissingKey) {
   ASSERT_EQ(0, streamer->set_provider(provider, *index_meta_ptr_));
 
   ailego::Params params;
+
+  params.set(PARAM_HNSW_STREAMER_USE_ID_MAP, false);
   params.set(PARAM_HNSW_STREAMER_MAX_NEIGHBOR_COUNT, 10);
   params.set(PARAM_HNSW_STREAMER_SCALING_FACTOR, 16);
   params.set(PARAM_HNSW_STREAMER_EFCONSTRUCTION, 10);
@@ -1003,6 +1008,8 @@ TEST_F(HnswStreamerTest, TestUniformUint8BatchExtraValues) {
   meta.set_metric("UniformUint8", 0, metric_params);
 
   ailego::Params params;
+
+  params.set(PARAM_HNSW_STREAMER_USE_ID_MAP, false);
   params.set(PARAM_HNSW_STREAMER_MAX_NEIGHBOR_COUNT, 16U);
   params.set(PARAM_HNSW_STREAMER_SCALING_FACTOR, 16U);
   params.set(PARAM_HNSW_STREAMER_EFCONSTRUCTION, kCount);
@@ -4159,6 +4166,8 @@ TEST_F(HnswStreamerTest, TestAddAndSearchWithID) {
   ASSERT_TRUE(streamer != nullptr);
 
   ailego::Params params;
+
+  params.set(PARAM_HNSW_STREAMER_USE_ID_MAP, false);
   params.set(PARAM_HNSW_STREAMER_MAX_NEIGHBOR_COUNT, 10);
   params.set(PARAM_HNSW_STREAMER_SCALING_FACTOR, 16);
   params.set(PARAM_HNSW_STREAMER_EFCONSTRUCTION, 10);
@@ -4276,6 +4285,7 @@ TEST_F(HnswStreamerTest, TestContiguousWritableReopenWithExistingContexts) {
     const std::string path =
         dir_ + "contiguous_writable_" + std::to_string(explicit_id) + ".index";
     ailego::Params params;
+    params.set(PARAM_HNSW_STREAMER_USE_ID_MAP, !explicit_id);
     params.set(PARAM_HNSW_STREAMER_USE_CONTIGUOUS_MEMORY, true);
     params.set(PARAM_HNSW_STREAMER_MAX_NEIGHBOR_COUNT, 16U);
     params.set(PARAM_HNSW_STREAMER_SCALING_FACTOR, 5U);
@@ -5159,6 +5169,7 @@ TEST_F(HnswStreamerTest, TestTurboSearchWithFp16ProviderBuildFallback) {
       ASSERT_NE(nullptr, hnsw_streamer);
       ASSERT_EQ(0, streamer->set_provider(provider, provider_meta));
       ailego::Params params;
+      params.set(PARAM_HNSW_STREAMER_USE_ID_MAP, !explicit_id);
       params.set(PARAM_HNSW_STREAMER_MAX_NEIGHBOR_COUNT, 16U);
       params.set(PARAM_HNSW_STREAMER_EFCONSTRUCTION, 100U);
       params.set(PARAM_HNSW_STREAMER_EF, 100U);

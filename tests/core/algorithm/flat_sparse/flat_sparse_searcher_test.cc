@@ -17,6 +17,7 @@
 #include <random>
 #include <vector>
 #include <ailego/utility/math_helper.h>
+#include <algorithm/flat_sparse/flat_sparse_utility.h>
 #include <gtest/gtest.h>
 #include <turbo/norm/norm2_matrix.h>
 #include <zvec/ailego/container/vector.h>
@@ -303,7 +304,9 @@ TEST_F(FlatSparseSearcherTest, DumpKeepsNullSlotsAndEmptyValues) {
     ASSERT_EQ(0, storage->init({}));
     ASSERT_EQ(0, storage->open(path + ".index", true));
     auto streamer = IndexFactory::CreateStreamer("FlatSparseStreamer");
-    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, {}));
+    Params params;
+    params.set(PARAM_FLAT_SPARSE_USE_ID_MAP, false);
+    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
     ASSERT_EQ(0, streamer->open(storage));
     const uint32_t index = 12;
     const float value = 17.0;

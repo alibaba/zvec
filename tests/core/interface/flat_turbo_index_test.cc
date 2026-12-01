@@ -30,6 +30,7 @@
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/core/interface/index_param.h>
 #include <zvec/core/interface/index_param_builders.h>
+#include "algorithm/flat/flat_utility.h"
 #include "tests/test_util.h"
 
 using namespace zvec::core_interface;
@@ -502,7 +503,9 @@ void BuildLegacyInt8IndexFile(const std::string &path, MetricType metric,
 
   auto streamer = core::IndexFactory::CreateStreamer("FlatStreamer");
   ASSERT_NE(nullptr, streamer);
-  ASSERT_EQ(0, streamer->init(quantized_meta, zvec::ailego::Params()));
+  zvec::ailego::Params params;
+  params.set(core::PARAM_FLAT_USE_ID_MAP, false);
+  ASSERT_EQ(0, streamer->init(quantized_meta, params));
   auto storage = core::IndexFactory::CreateStorage("MMapFileStorage");
   ASSERT_NE(nullptr, storage);
   ASSERT_EQ(0, storage->init(zvec::ailego::Params()));

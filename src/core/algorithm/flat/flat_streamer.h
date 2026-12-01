@@ -195,6 +195,9 @@ class FlatStreamer : public IndexStreamer {
   }
 
  private:
+  int write_vector(uint64_t key, const void *query, const IndexQueryMeta &qmeta,
+                   Context::Pointer &context);
+
   int search_external(const void *query, const IndexQueryMeta &qmeta,
                       uint32_t count,
                       const std::vector<std::vector<uint64_t>> *keys,
@@ -219,7 +222,7 @@ class FlatStreamer : public IndexStreamer {
   mutable std::mutex mapping_mutex_{};
   ailego::SharedMutex dump_mutex_{};
   bool column_major_order_{false};
-  bool use_key_info_map_{true};
+  bool use_id_map_{true};
   uint32_t read_block_size_{0};
   bool use_contiguous_memory_{false};
   bool use_external_vector_{false};

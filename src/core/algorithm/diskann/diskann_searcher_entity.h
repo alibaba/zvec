@@ -104,11 +104,6 @@ class DiskAnnSearcherEntity : public DiskAnnEntity {
   SegmentPointer vector_segment_{nullptr};
   SegmentPointer key_segment_{nullptr};
   SegmentPointer key_mapping_segment_{nullptr};
-  SegmentPointer physical_slots_;
-  IndexStorage::MemoryBlock physical_slots_buffer_;
-  bool has_external_slots() const {
-    return physical_slots_ || physical_slots_buffer_.data();
-  }
   SegmentPointer entrypoint_segment_{nullptr};
 
   IndexMeta meta_;

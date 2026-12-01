@@ -628,6 +628,7 @@ void BuildLegacyFp32Hnsw(const std::string &path,
   ASSERT_TRUE(legacy_meta.quantizer_name().empty());
 
   zvec::ailego::Params params;
+  params.set(core::PARAM_HNSW_STREAMER_USE_ID_MAP, false);
   params.set(core::PARAM_HNSW_STREAMER_MAX_NEIGHBOR_COUNT, 16U);
   params.set(core::PARAM_HNSW_STREAMER_SCALING_FACTOR, 16U);
   params.set(core::PARAM_HNSW_STREAMER_EFCONSTRUCTION, 100U);
@@ -677,6 +678,7 @@ void BuildLegacyInt8Hnsw(const std::string &path, MetricType metric,
   ASSERT_EQ(0, reformer->init(legacy_meta.reformer_params()));
 
   zvec::ailego::Params params;
+  params.set(core::PARAM_HNSW_STREAMER_USE_ID_MAP, false);
   params.set(core::PARAM_HNSW_STREAMER_MAX_NEIGHBOR_COUNT, 16U);
   params.set(core::PARAM_HNSW_STREAMER_SCALING_FACTOR, 16U);
   params.set(core::PARAM_HNSW_STREAMER_EFCONSTRUCTION, 100U);
@@ -2054,6 +2056,7 @@ class HnswExternalCoreCompatibilityTest : public testing::TestWithParam<bool> {
       meta = quantizer_->meta();
     }
     ailego::Params params;
+    params.set(PARAM_HNSW_STREAMER_USE_ID_MAP, !GetParam());
     params.set(PARAM_HNSW_STREAMER_USE_EXTERNAL_VECTOR, true);
     params.set(PARAM_HNSW_STREAMER_MAX_NEIGHBOR_COUNT, 16U);
     params.set(PARAM_HNSW_STREAMER_EFCONSTRUCTION, 100U);

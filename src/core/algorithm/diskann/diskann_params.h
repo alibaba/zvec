@@ -43,6 +43,7 @@ static const std::string PARAM_DISKANN_BUILDER_QUANTIZER_CLASS(
 static const std::string PARAM_DISKANN_BUILDER_QUANTIZER_PARAMS(
     "zvec.diskann.builder.quantizer_params");
 
+// Set on the builder and reader when provider keys are row IDs and gaps matter.
 inline const std::string PARAM_DISKANN_SEARCHER_DOCUMENT_IDS(
     "zvec.diskann.searcher.document_ids");
 static const std::string PARAM_DISKANN_SEARCHER_LIST_SIZE(

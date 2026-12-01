@@ -121,8 +121,8 @@ int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
                      const IndexFilter &filter, const MergeOptions &options) {
   // Reusing an existing graph is an append operation. Only an unpublished,
   // empty mmap target can replace its temporary graph with a packed index.
-  if (!is_open_ || is_read_only_ || indexes.empty() || is_sparse_ ||
-      !storage_options_.create_new ||
+  if (!is_open_ || is_read_only_ || indexes.empty() || param_.use_id_map ||
+      is_sparse_ || !storage_options_.create_new ||
       storage_options_.type != StorageOptions::StorageType::kMMAP ||
       get_doc_count() != 0 || param_.use_external_vector || param_.provider ||
       param_.use_contiguous_memory || !turbo_quantizer_ ||

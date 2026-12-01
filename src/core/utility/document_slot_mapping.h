@@ -20,15 +20,42 @@
 #include <cstring>
 #include <exception>
 #include <new>
+#include <vector>
+#include <zvec/core/framework/index_provider.h>
 #include <zvec/core/framework/index_storage.h>
 
 namespace zvec::core {
 
+// Native providers rebuild live postings. Document providers and holders that
+// explicitly declare a span retain the empty rows as well.
+inline size_t BuilderSlotCount(const IndexHolder &holder, bool document_ids) {
+  if (document_ids || !dynamic_cast<const IndexProvider *>(&holder))
+    return holder.slot_count();
+  const auto count = holder.count();
+  return count == size_t(-1) ? 0 : count;
+}
+
+// Map each populated row to its posting after a builder reorders the vectors.
+inline int BuildDocumentSlotMapping(const uint64_t *keys, size_t count,
+                                    size_t slots,
+                                    std::vector<uint32_t> *out) try {
+  if (slots > UINT32_MAX) return IndexError_Overflow;
+  out->assign(slots, UINT32_MAX);
+  for (uint32_t id = 0; id < count; ++id) {
+    if (keys[id] >= slots || (*out)[keys[id]] != UINT32_MAX)
+      return IndexError_InvalidArgument;
+    (*out)[keys[id]] = id;
+  }
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+}
+
 // Compact legacy mappings sort deleted postings after all live keys.
 template <class ReadOrderedKey>
-int ReadCompactDocumentSpan(size_t count, bool document_ids,
-                            ReadOrderedKey read_key, size_t *deleted_count,
-                            size_t *document_span) {
+int ReadCompactDocumentSpan(const IndexStorage &storage, size_t count,
+                            bool document_ids, ReadOrderedKey read_key,
+                            size_t *deleted_count, size_t *document_span) {
   *document_span = 0;
   *deleted_count = 0;
   if (count == 0) return 0;
@@ -53,7 +80,10 @@ int ReadCompactDocumentSpan(size_t count, bool document_ids,
     ret = read_key(first - 1, &last);
     if (ret != 0) return ret;
   }
-  if (document_ids && last < UINT32_MAX && (*deleted_count || last >= count))
+  // Older keyed builders marked arbitrary keys with this segment. Their
+  // sorted mapping still contains every posting, including duplicate keys.
+  if (document_ids && last < UINT32_MAX && (*deleted_count || last >= count) &&
+      !storage.has("PhysicalVectorSlots.v1"))
     *document_span = std::max(count, static_cast<size_t>(last + 1));
   return 0;
 }

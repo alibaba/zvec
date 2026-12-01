@@ -221,10 +221,6 @@ int VamanaStreamerEntity::add_vector_with_id(node_id_t id, const void *vec,
   // NULL reservations must not change slots filled by another writer.
   if (!vec && id < doc_cnt())
     return require_growth ? IndexError_InvalidArgument : 0;
-  if (vec) {
-    int ret = key_map_.check_slot_write(*this, id, false);
-    if (ret != 0) return ret;
-  }
   if (id >= docs_hard_limit_ && id >= doc_cnt()) return IndexError_IndexFull;
   AILEGO_DEFER(
       [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
@@ -301,8 +297,6 @@ int VamanaStreamerEntity::add_vector_with_id(node_id_t id, const void *vec,
       return IndexError_Runtime;
     }
   }
-
-  if (vec) key_map_.insert(key, id);
 
   broker_->mark_dirty();
   return 0;

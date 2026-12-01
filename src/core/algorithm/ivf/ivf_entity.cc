@@ -22,7 +22,6 @@
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include "metric/metric_params.h"
 #include "utility/document_slot_mapping.h"
-#include "utility/physical_slot_mapping.h"
 #include "ivf_utility.h"
 namespace zvec {
 namespace core {
@@ -903,8 +902,6 @@ int IVFEntity::load(const IndexStorage::Pointer &container, bool document_ids) {
     return IndexError_InvalidFormat;
   }
 
-  ret = LoadPhysicalVectorSlots(*container, vector_count(), &physical_slots_);
-  ivf_check_error_code(ret);
   mapping_ = container->get(IVF_MAPPING_SEG_ID);
   if (!mapping_ || mapping_->data_size() < vector_count() * sizeof(uint32_t) ||
       mapping_->data_size() % sizeof(uint32_t) != 0 ||
@@ -912,17 +909,13 @@ int IVFEntity::load(const IndexStorage::Pointer &container, bool document_ids) {
     return IndexError_InvalidFormat;
   }
 
-  if (physical_slots_) {
-    if (mapping_count() != vector_count()) return IndexError_InvalidFormat;
-    if (physical_slots_->data_size() == sizeof(kSlotsInKeyOrder))
-      physical_slots_.reset();
-  } else if (slot_count() > vector_count()) {
+  if (slot_count() > vector_count()) {
     ret = ValidateDocumentSlotMapping(*mapping_, vector_count(), nullptr,
                                       keys_.get());
     ivf_check_error_code(ret);
   } else {
     ret = ReadCompactDocumentSpan(
-        vector_count(), document_ids,
+        *container, vector_count(), document_ids,
         [this](size_t rank, uint64_t *key) {
           uint32_t id;
           return read_ordered_key(rank, &id, key);
@@ -1815,8 +1808,6 @@ uint32_t IVFEntity::key_to_id(uint64_t key) const {
 
 int IVFEntity::slot_to_id(size_t slot, uint32_t *id) const {
   if (slot >= slot_count()) return IndexError_OutOfRange;
-  if (physical_slots_)
-    return ReadPhysicalVectorSlot(*physical_slots_, slot, id);
   if (legacy_slot_count_) return key_to_id(slot, id);
   if (deleted_count_ && slot >= live_vector_count()) {
     *id = UINT32_MAX;
@@ -1836,12 +1827,6 @@ size_t IVFEntity::get_key_order_mapping(size_t rank, uint32_t *out,
   const size_t slots = key_order_mapping_count(include_empty);
   if (!mapping_ || !out || count == 0 || rank >= slots) return 0;
   count = std::min(count, slots - rank);
-  if (include_empty && physical_slots_) {
-    const size_t bytes = count * sizeof(uint32_t);
-    return physical_slots_->fetch(rank * sizeof(uint32_t), out, bytes) == bytes
-               ? count
-               : 0;
-  }
   if (!legacy_slot_count_ || !include_empty) {
     size_t mapped = count;
     if (deleted_count_ && include_empty) {
@@ -1990,10 +1975,6 @@ IVFEntity::Pointer IVFEntity::clone(const IVFEntity::Pointer &entity) const {
   entity->keys_ = keys;
   entity->offsets_ = offsets;
   entity->mapping_ = mapping;
-  if (physical_slots_) {
-    entity->physical_slots_ = physical_slots_->clone();
-    if (!entity->physical_slots_) return nullptr;
-  }
   entity->legacy_slot_count_ = legacy_slot_count_;
   entity->deleted_count_ = deleted_count_;
   entity->integer_quantizer_params_ = integer_quantizer_params;

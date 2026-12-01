@@ -776,8 +776,8 @@ int HnswSparseStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
   if (id >= docs_hard_limit_ && id >= doc_cnt()) return IndexError_IndexFull;
   AILEGO_DEFER(
       [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
-  if (!is_null) {
-    int ret = key_map_.check_slot_write(*this, id, filter_same_key_);
+  if (!is_null && filter_same_key_) {
+    int ret = NodeKeyMap::check_unused_slot(*this, id);
     if (ret != 0) return ret;
   }
 
@@ -926,7 +926,6 @@ int HnswSparseStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
   }
   *mutable_total_sparse_count() += sparse_count;
 
-  key_map_.insert(key, id);
 
   broker_->mark_dirty();
 

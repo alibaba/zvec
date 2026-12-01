@@ -34,6 +34,37 @@ namespace {
 constexpr uint32_t kDimension = 16;
 using Mode = std::tuple<int, bool, bool, bool>;
 
+TEST(NativeInsertionModeTest, ReinitRestoresDefaultKeyMode) {
+  auto streamer = core::IndexFactory::CreateStreamer("HnswStreamer");
+  ASSERT_NE(nullptr, streamer);
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, kDimension);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  ailego::Params positional;
+  positional.set(core::PARAM_HNSW_STREAMER_USE_ID_MAP, false);
+  ASSERT_EQ(0, streamer->init(meta, positional));
+  ASSERT_EQ(0, streamer->cleanup());
+  ASSERT_EQ(0, streamer->init(meta, {}));
+
+  const std::string path = "test_native_insertion_reinit.index";
+  std::filesystem::remove_all(path);
+  auto storage = core::IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path, true));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+  float vector[kDimension]{};
+  core::IndexQueryMeta query_meta(core::IndexMeta::DT_FP32, kDimension);
+  ASSERT_EQ(0,
+            streamer->add_impl(uint64_t{1} << 40, vector, query_meta, context));
+  EXPECT_EQ(core::IndexError_Unsupported,
+            streamer->add_with_id_impl(0, vector, query_meta, context));
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+  std::filesystem::remove_all(path);
+}
+
 class NodePresenceTest : public testing::TestWithParam<Mode> {
  protected:
   void SetUp() override {
@@ -202,7 +233,7 @@ TEST_P(NodePresenceTest, ProviderCountTracksFilledGaps) {
   ASSERT_EQ(0, index_->close());
 }
 
-TEST_P(NodePresenceTest, GapsAreAbsentWithEitherKeyMappingMode) {
+TEST_P(NodePresenceTest, GapsAreAbsent) {
   open(true);
   insert(2);
   insert(5);
@@ -266,12 +297,19 @@ TEST_P(NodePresenceTest, VectorCountTracksConcurrentWritesAndReopen) {
   ASSERT_EQ(0, index_->close());
 }
 
-INSTANTIATE_TEST_SUITE_P(StorageAndMapping, NodePresenceTest,
+INSTANTIATE_TEST_SUITE_P(Storage, NodePresenceTest,
+                         testing::Combine(testing::Values(0, 1, 2),
+                                          testing::Values(false),
+                                          testing::Bool(), testing::Bool()));
+
+class NativeNodePresenceTest : public NodePresenceTest {};
+
+INSTANTIATE_TEST_SUITE_P(StorageAndMapping, NativeNodePresenceTest,
                          testing::Combine(testing::Values(0, 1, 2),
                                           testing::Bool(), testing::Bool(),
                                           testing::Bool()));
 
-TEST_P(NodePresenceTest, KeyInsertionHonorsTheSelectedMapping) {
+TEST_P(NativeNodePresenceTest, KeyInsertionHonorsTheSelectedMapping) {
   open(true);
   ASSERT_NE(index_, nullptr);
   auto streamer = index_->index_searcher();
@@ -282,19 +320,31 @@ TEST_P(NodePresenceTest, KeyInsertionHonorsTheSelectedMapping) {
       mapped ? std::vector<uint64_t>{(uint64_t{1} << 48) + 17, UINT32_MAX, 5}
              : std::vector<uint64_t>{2, 5};
   std::vector<float> vector(kDimension, 7);
-  for (const auto key : keys)
-    ASSERT_EQ(0, streamer->add_impl(key, vector.data(), meta, context));
+  for (const auto key : keys) {
+    if (mapped) {
+      ASSERT_EQ(0, streamer->add_impl(key, vector.data(), meta, context));
+    } else {
+      ASSERT_EQ(0, streamer->add_with_id_impl(static_cast<uint32_t>(key),
+                                              vector.data(), meta, context));
+    }
+  }
+  std::vector<float> replacement(kDimension, 9);
   if (mapped) {
-    ASSERT_EQ(0, index_->add({NullVector{}}, 5));
-    std::vector<float> replacement(kDimension, 9);
-    // Slot 0 belongs to an external key. Key 5 belongs to another slot.
-    EXPECT_NE(0, index_->add({DenseVector{replacement.data()}}, 0));
-    EXPECT_NE(0, index_->add({DenseVector{replacement.data()}}, 5));
+    EXPECT_EQ(core::IndexError_Unsupported,
+              index_->add({DenseVector{replacement.data()}}, 0));
+    EXPECT_EQ(core::IndexError_Unsupported, index_->add({NullVector{}}, 9));
+    EXPECT_NE(0,
+              streamer->add_with_id_impl(0, replacement.data(), meta, context));
+    EXPECT_NE(0,
+              streamer->add_with_id_impl(9, replacement.data(), meta, context));
+  } else {
+    EXPECT_NE(0, streamer->add_impl(2, replacement.data(), meta, context));
+    EXPECT_NE(0, streamer->add_impl(9, replacement.data(), meta, context));
   }
   auto check = [&] {
     auto provider = index_->create_index_provider();
     EXPECT_EQ(keys.size(), provider->count());
-    EXPECT_EQ(6U, provider->slot_count());
+    EXPECT_EQ(mapped ? keys.size() : 6U, provider->slot_count());
     std::set<uint64_t> actual;
     auto iter = provider->create_iterator();
     for (; iter->is_valid(); iter->next()) actual.insert(iter->key());
@@ -668,7 +718,7 @@ TEST_P(SparseNodePresenceTest, ProviderCountTracksFilledGaps) {
   ASSERT_EQ(0, index_->close());
 }
 
-TEST_P(SparseNodePresenceTest, GapsAreAbsentWithEitherMapping) {
+TEST_P(SparseNodePresenceTest, GapsAreAbsent) {
   open(true);
   uint32_t dimension = 17;
   float value = 7;
@@ -683,7 +733,13 @@ TEST_P(SparseNodePresenceTest, GapsAreAbsentWithEitherMapping) {
   ASSERT_EQ(0, index_->close());
 }
 
-TEST_P(SparseNodePresenceTest, NativeKeyInsertionHonorsMapping) {
+class NativeSparseNodePresenceTest : public SparseNodePresenceTest {};
+
+INSTANTIATE_TEST_SUITE_P(StorageAndMapping, NativeSparseNodePresenceTest,
+                         testing::Combine(testing::Bool(), testing::Bool(),
+                                          testing::Bool()));
+
+TEST_P(NativeSparseNodePresenceTest, NativeKeyInsertionHonorsMapping) {
   open(true);
   auto streamer = index_->index_searcher();
   auto context = streamer->create_context();
@@ -694,13 +750,30 @@ TEST_P(SparseNodePresenceTest, NativeKeyInsertionHonorsMapping) {
   std::set<uint64_t> keys =
       mapped ? std::set<uint64_t>{(uint64_t{1} << 48) + 17, UINT32_MAX, 5}
              : std::set<uint64_t>{2, 5};
-  for (auto key : keys)
-    ASSERT_EQ(0, streamer->add_impl(key, 1, &dimension, &value, meta, context));
+  for (auto key : keys) {
+    if (mapped) {
+      ASSERT_EQ(0,
+                streamer->add_impl(key, 1, &dimension, &value, meta, context));
+    } else {
+      ASSERT_EQ(0,
+                streamer->add_with_id_impl(static_cast<uint32_t>(key), 1,
+                                           &dimension, &value, meta, context));
+    }
+  }
+  float replacement = 9;
   if (mapped) {
-    ASSERT_EQ(0, index_->add({NullVector{}}, 5));
-    float replacement = 9;
-    EXPECT_NE(0, index_->add({SparseVector{1, &dimension, &replacement}}, 0));
-    EXPECT_NE(0, index_->add({SparseVector{1, &dimension, &replacement}}, 5));
+    EXPECT_EQ(core::IndexError_Unsupported,
+              index_->add({SparseVector{1, &dimension, &replacement}}, 0));
+    EXPECT_EQ(core::IndexError_Unsupported, index_->add({NullVector{}}, 9));
+    EXPECT_NE(0, streamer->add_with_id_impl(0, 1, &dimension, &replacement,
+                                            meta, context));
+    EXPECT_NE(0, streamer->add_with_id_impl(9, 1, &dimension, &replacement,
+                                            meta, context));
+  } else {
+    EXPECT_NE(
+        0, streamer->add_impl(2, 1, &dimension, &replacement, meta, context));
+    EXPECT_NE(
+        0, streamer->add_impl(9, 1, &dimension, &replacement, meta, context));
   }
   EXPECT_NE(
       0, streamer->add_impl(UINT64_MAX, 1, &dimension, &value, meta, context));
@@ -708,11 +781,11 @@ TEST_P(SparseNodePresenceTest, NativeKeyInsertionHonorsMapping) {
     EXPECT_NE(0, streamer->add_impl((uint64_t{1} << 32) + 2, 1, &dimension,
                                     &value, meta, context));
   }
-  check(keys, 6, mapped);
+  check(keys, mapped ? keys.size() : 6U, mapped);
   ASSERT_EQ(0, index_->flush());
   ASSERT_EQ(0, index_->close());
   open(false);
-  check(keys, 6, mapped);
+  check(keys, mapped ? keys.size() : 6U, mapped);
   ASSERT_EQ(0, index_->close());
 }
 
@@ -845,8 +918,9 @@ TEST_P(SparseNodePresenceTest, AllNullMergeSurvivesReopenAndFill) {
   ASSERT_EQ(0, index_->close());
 }
 
-INSTANTIATE_TEST_SUITE_P(StorageAndMapping, SparseNodePresenceTest,
-                         testing::Combine(testing::Bool(), testing::Bool(),
+INSTANTIATE_TEST_SUITE_P(Storage, SparseNodePresenceTest,
+                         testing::Combine(testing::Bool(),
+                                          testing::Values(false),
                                           testing::Bool()));
 
 TEST(PhysicalSlotsTest, StreamerMergePreservesNullTailsWithDefaultOptions) {

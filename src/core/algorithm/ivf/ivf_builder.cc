@@ -19,6 +19,7 @@
 #include "algorithm/cluster/cluster_params.h"
 #include "turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h"
 #include "turbo/quantizer/quantizer.h"
+#include "utility/document_slot_mapping.h"
 #include "ivf_dumper.h"
 
 namespace zvec {
@@ -112,6 +113,13 @@ class LabelFilteredIndexHolder : public IndexHolder {
   const IVFBuilder::RandomAccessIndexHolder::Pointer holder_{};
   const std::vector<uint32_t> *elems_{};
 };
+
+size_t IVFBuilder::slot_count() const {
+  if (source_holder_)
+    return BuilderSlotCount(
+        *source_holder_, params_.get_as_bool(PARAM_IVF_SEARCHER_DOCUMENT_IDS));
+  return holder_ ? holder_->slot_count() : 0;
+}
 
 IVFBuilder::IVFBuilder() = default;
 
@@ -256,7 +264,6 @@ int IVFBuilder::cleanup() {
   stats_.set_trained_costtime(0u);
   stats_.set_trained_count(0u);
 
-  external_slots_ = {};
   centroid_num_vec_.clear();
   cluster_class_.clear();
   converter_class_.clear();
@@ -452,10 +459,9 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     }
   }
 
-  const size_t slot_count = holder->slot_count();
+  const size_t slot_count = BuilderSlotCount(
+      *holder, params_.get_as_bool(PARAM_IVF_SEARCHER_DOCUMENT_IDS));
   if (slot_count > UINT32_MAX) return IndexError_Overflow;
-  int slot_status = ReadExternalVectorSlots(holder, &external_slots_);
-  if (slot_status != 0) return slot_status;
   holder_.reset();
   source_reader_.reset();
   source_holder_.reset();
@@ -967,9 +973,7 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
     }
   }
 
-  ret = ivf_dumper->dump_inverted_vector_finished(
-      (source_holder_ ? source_holder_ : holder_)->slot_count(),
-      external_slots_);
+  ret = ivf_dumper->dump_inverted_vector_finished(slot_count());
   ivf_check_error_code(ret);
 
   ret = ivf_dumper->dump_quantizer_params(quantizers_);

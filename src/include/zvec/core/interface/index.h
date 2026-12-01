@@ -139,6 +139,8 @@ class ZVEC_CORE_API Index {
                     const MergeOptions &options = {});
   // TODO: static reduce
 
+  // Write a document row, including a NULL reservation. Writable streamers
+  // require use_id_map=false for positional writes.
   virtual int add(const VectorData &vector, uint32_t doc_id);
 
   virtual int fetch(const uint32_t doc_id,

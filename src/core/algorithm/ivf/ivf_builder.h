@@ -16,7 +16,6 @@
 #include <zvec/core/framework/index_builder.h>
 #include <zvec/core/framework/index_meta.h>
 #include "utility/ordinal_access_holder.h"
-#include "utility/physical_slot_mapping.h"
 #include "utility/stable_vector_holder.h"
 #include "ivf_centroid_index.h"
 
@@ -27,10 +26,7 @@ namespace core {
  */
 class IVFBuilder : public IndexBuilder {
  public:
-  size_t slot_count() const override {
-    return source_holder_ ? source_holder_->slot_count()
-                          : (holder_ ? holder_->slot_count() : 0);
-  }
+  size_t slot_count() const override;
 
   //! Constructor
   IVFBuilder();
@@ -335,7 +331,6 @@ class IVFBuilder : public IndexBuilder {
   // The reader owns only a key map and at most one provider, never all vectors.
   IndexHolder::Pointer source_holder_{};
   OrdinalAccessHolder::Reader::Pointer source_reader_{};
-  ExternalVectorSlots external_slots_;
   IndexMeta converted_meta_{};
   IndexConverter::Pointer converter_{};
   IndexMeta quantized_meta_{};

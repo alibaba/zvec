@@ -238,7 +238,7 @@ VectorData Vector(const std::vector<float> &row) {
 
 FlatIndexParam::Pointer Param(bool external,
                               MetricType metric = MetricType::kL2sq,
-                              bool id_map = true) {
+                              bool id_map = false) {
   return FlatIndexParamBuilder()
       .with_data_type(DataType::DT_FP32)
       .with_dimension(kDimension)
@@ -402,7 +402,7 @@ TEST_F(ExternalFlatTest, ScanMatchesEmbeddedAndBorrowsReturnedVectors) {
       auto external =
           open_index(Param(true, metric, id_map), test_path(suffix + "ext"));
       auto embedded =
-          open_index(Param(false, metric, id_map), test_path(suffix + "base"));
+          open_index(Param(false, metric), test_path(suffix + "base"));
       ASSERT_NO_FATAL_FAILURE(add_vectors(external.get(), source));
       ASSERT_NO_FATAL_FAILURE(add_vectors(embedded.get(), source, false));
       ASSERT_EQ(source.rows.size(), external->get_doc_count());
@@ -485,8 +485,8 @@ TEST_F(ExternalFlatTest, ContiguousScanMatchesEmbeddedAndSkipsDeletedRows) {
         auto suffix = std::to_string(case_id++);
         auto external =
             open_index(Param(true, metric, id_map), test_path(suffix + "ext"));
-        auto embedded = open_index(Param(false, metric, id_map),
-                                   test_path(suffix + "base"));
+        auto embedded =
+            open_index(Param(false, metric), test_path(suffix + "base"));
         for (const auto &[id, row] : data.rows) {
           ASSERT_EQ(0, external->add_with_source(Vector(row), id, source));
           ASSERT_EQ(0, embedded->add(Vector(row), id));
@@ -759,7 +759,7 @@ TEST_F(ExternalFlatTest, FallbackMatchesEmbeddedUsesBatchesAndReopens) {
       auto path = test_path(suffix + "external");
       auto external = open_index(param, path);
       auto embedded =
-          open_index(Param(false, metric, id_map), test_path(suffix + "base"));
+          open_index(Param(false, metric), test_path(suffix + "base"));
       ASSERT_NO_FATAL_FAILURE(add_vectors(external.get(), source));
       ASSERT_NO_FATAL_FAILURE(add_vectors(embedded.get(), source, false));
       source.rows[99999] = std::vector<float>(kDimension, 0.3f);

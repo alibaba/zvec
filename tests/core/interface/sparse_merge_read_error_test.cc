@@ -15,6 +15,8 @@
 #include <filesystem>
 #include <gtest/gtest.h>
 #include "algorithm/flat_sparse/flat_sparse_streamer.h"
+#include "algorithm/flat_sparse/flat_sparse_utility.h"
+#include "algorithm/hnsw_sparse/hnsw_sparse_params.h"
 #include "mixed_reducer/mixed_reducer_params.h"
 #include "mixed_reducer/mixed_streamer_reducer.h"
 
@@ -124,7 +126,11 @@ TEST(SparseMergeReadErrorTest, BuildersKeepSlotsAndProvidersCountLiveElements) {
     const auto path = "test_sparse_builder_slots_" + type;
     ASSERT_EQ(0, storage->open(path, true));
     auto source = IndexFactory::CreateStreamer(type + "Streamer");
-    ASSERT_EQ(0, source->init(meta, {}));
+    ailego::Params params;
+    params.set(type == "FlatSparse" ? PARAM_FLAT_SPARSE_USE_ID_MAP
+                                    : PARAM_HNSW_SPARSE_STREAMER_USE_ID_MAP,
+               false);
+    ASSERT_EQ(0, source->init(meta, params));
     ASSERT_EQ(0, source->open(storage));
     auto ctx = source->create_context();
     ASSERT_EQ(0, source->add_with_id_impl(2, 1, dims, vals, qmeta, ctx));

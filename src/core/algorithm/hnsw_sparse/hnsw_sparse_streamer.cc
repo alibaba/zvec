@@ -65,6 +65,7 @@ int HnswSparseStreamer::init(const IndexMeta &imeta,
   params.get(PARAM_HNSW_SPARSE_STREAMER_CHECK_CRC_ENABLE, &check_crc_enabled_);
 
   params.get(PARAM_HNSW_SPARSE_STREAMER_CHUNK_SIZE, &chunk_size_);
+  use_id_map_ = true;
   params.get(PARAM_HNSW_SPARSE_STREAMER_USE_ID_MAP, &use_id_map_);
   params.get(PARAM_HNSW_SPARSE_STREAMER_FILTER_SAME_KEY, &filter_same_key_);
   params.get(PARAM_HNSW_SPARSE_STREAMER_GET_VECTOR_ENABLE,
@@ -439,6 +440,7 @@ int HnswSparseStreamer::add_with_id_impl(uint32_t id,
                                          const void *sparse_query,
                                          const IndexQueryMeta &qmeta,
                                          Context::Pointer &context) {
+  if (use_id_map_) return IndexError_Unsupported;
   if (id == UINT32_MAX) return IndexError_InvalidArgument;
 
   int ret = check_params(qmeta);
@@ -521,12 +523,8 @@ int HnswSparseStreamer::add_impl(uint64_t pkey, const uint32_t sparse_count,
                                  const void *sparse_query,
                                  const IndexQueryMeta &qmeta,
                                  Context::Pointer &context) {
+  if (!use_id_map_) return IndexError_Unsupported;
   if (pkey == UINT64_MAX) return IndexError_InvalidArgument;
-  if (!use_id_map_) {
-    if (pkey >= UINT32_MAX) return IndexError_InvalidArgument;
-    return add_with_id_impl(static_cast<uint32_t>(pkey), sparse_count,
-                            sparse_indices, sparse_query, qmeta, context);
-  }
 
   int ret = check_params(qmeta);
   if (ailego_unlikely(ret != 0)) {
