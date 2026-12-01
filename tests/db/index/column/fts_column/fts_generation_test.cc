@@ -19,6 +19,7 @@
 #include <fstream>
 #include <future>
 #include <thread>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <zvec/core/framework/index_factory.h>
 #include "db/common/file_helper.h"
@@ -1168,6 +1169,27 @@ TEST_F(FtsGenerationTest, RewrittenGenerationPreservesFieldsAndReopens) {
                                          fts::FtsMergePolicy::kRewrite,
                                          retirement)
                    .has_value());
+}
+
+TEST_F(FtsGenerationTest, FailedSnapshotCopyReleasesOnlyItsNewDirectory) {
+  auto retirement = fts::FtsRetirementQueue::Create();
+  auto generation = source_->prepare_custom(target(), fields_, retirement);
+  ASSERT_TRUE(generation);
+  // Only the immutable source is needed now. Hide its relative pathname
+  // without unlinking a mapped file, including on Windows.
+  source_.reset();
+  const auto snapshot = std::filesystem::absolute(path_) / "retry-snapshot";
+  const auto initial = std::filesystem::current_path();
+  {
+    auto restore = ailego::ScopeGuard::Make(
+        [&] { std::filesystem::current_path(initial); });
+    std::filesystem::current_path(workspace_->directory());
+    EXPECT_FALSE((*generation)->create_snapshot(snapshot.u8string()).ok());
+    EXPECT_FALSE(std::filesystem::exists(snapshot));
+  }
+  ASSERT_TRUE((*generation)->create_snapshot(snapshot.u8string()).ok());
+  EXPECT_FALSE((*generation)->create_snapshot(snapshot.u8string()).ok());
+  EXPECT_FALSE(std::filesystem::is_empty(snapshot));
 }
 
 TEST_F(FtsGenerationTest, ImmutableSnapshotSurvivesSourceRetirement) {

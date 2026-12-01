@@ -86,8 +86,8 @@ class CollectionImpl : public Collection {
   friend Result<Collection::Ptr> internal::OpenWithWalReplayObserver(
       const std::string &, const CollectionOptions &,
       const std::function<void(uint64_t)> &);
-  friend Status internal::SnapshotFtsWritingCollection(Collection &,
-                                                       const std::string &);
+  friend Status internal::SnapshotFtsWritingCollection(
+      Collection &, const std::string &, const DurableFile::Hook &);
   bool create_fts_runs_{false};
 
  public:
@@ -474,7 +474,8 @@ Status CollectionImpl::migrate_legacy_fts_writer() {
 }
 
 Status internal::SnapshotFtsWritingCollection(Collection &source,
-                                              const std::string &destination) {
+                                              const std::string &destination,
+                                              const DurableFile::Hook &hook) {
   auto *collection = dynamic_cast<CollectionImpl *>(&source);
   if (!collection) {
     return Status::NotSupported("FTS snapshot requires a local collection");
@@ -517,8 +518,13 @@ Status internal::SnapshotFtsWritingCollection(Collection &source,
     return Status::InvalidArgument(
         "Snapshot requires a new destination directory");
   }
-  auto owner =
-      fts::FtsRetirementQueue::Create()->track(destination, true, true);
+  bool complete = false;
+  auto rollback = ailego::ScopeGuard::Make([&] {
+    if (!complete && !FileHelper::RemoveDirectory(destination)) {
+      LOG_WARN("Cannot remove incomplete snapshot directory %s",
+               destination.c_str());
+    }
+  });
   auto version = collection->version_manager_->get_current_version();
   status = collection->id_map_->create_snapshot(FileHelper::MakeFilePath(
       destination, FileID::ID_FILE, version.id_map_path_suffix()));
@@ -571,12 +577,12 @@ Status internal::SnapshotFtsWritingCollection(Collection &source,
   if (!target) {
     return target.error();
   }
-  status = (*target)->checkpoint(version);
+  status = (*target)->checkpoint(version, hook);
   CHECK_RETURN_STATUS(status);
   status = DurableFile::SyncDirectory(
       directory.has_parent_path() ? directory.parent_path().u8string() : ".");
   CHECK_RETURN_STATUS(status);
-  owner->preserve();
+  complete = true;
   return Status::OK();
 }
 

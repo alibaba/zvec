@@ -14,6 +14,7 @@
 
 #include "fts_indexer.h"
 #include <filesystem>
+#include <ailego/pattern/defer.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/doc.h>
 #include "db/common/constants.h"
@@ -193,8 +194,13 @@ Status FtsIndexer::create_snapshot(const std::string &snapshot_path) {
       return Status{StatusCode::UNAVAILABLE,
                     "Cannot create private FTS snapshot directory"};
     }
-    auto candidate =
-        fts::FtsRetirementQueue::Create()->track(snapshot_path, true, true);
+    bool complete = false;
+    AILEGO_DEFER([&] {
+      if (!complete && !FileHelper::RemoveDirectory(snapshot_path)) {
+        LOG_WARN("Cannot remove incomplete FTS snapshot directory %s",
+                 snapshot_path.c_str());
+      }
+    });
     const auto source = ailego::FileHelper::PathFromUtf8(working_dir_);
     const auto destination = directory / source.filename();
     // The indexer pins the immutable source throughout copying and syncing.
@@ -213,9 +219,7 @@ Status FtsIndexer::create_snapshot(const std::string &snapshot_path) {
           directory.has_parent_path() ? directory.parent_path().u8string()
                                       : ".");
     }
-    if (status.ok()) {
-      candidate->preserve();
-    }
+    complete = status.ok();
     return status;
   }
   if (!fts_ctx_) {

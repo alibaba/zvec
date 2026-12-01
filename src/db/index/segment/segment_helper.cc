@@ -19,6 +19,7 @@
 #include <memory>
 #include <type_traits>
 #include <roaring.hh>
+#include <ailego/pattern/defer.h>
 #include <arrow/compute/api_vector.h>
 #include <arrow/type_fwd.h>
 #include <zvec/ailego/logger/logger.h>
@@ -1090,13 +1091,14 @@ Status SegmentHelper::ReduceFts(const CollectionSchema::Ptr &schema,
     columns.push_back(field->name());
   }
   destination.block.set_columns(columns);
+  auto retirement = fts::FtsRetirementQueue::Create();
+  AILEGO_DEFER([&] { retirement->retry(); });
   auto prepared = FtsIndexer::PrepareMerged(
       destination, fts_fields, input_segments.size(),
       [&](size_t i, const FieldSchema::Ptr &field, const auto &workspace) {
         return input_segments[i]->open_fts_source(field->name(), workspace);
       },
-      delete_row_id_bitmap, fts::FtsMergePolicy::kCompact,
-      fts::FtsRetirementQueue::Create());
+      delete_row_id_bitmap, fts::FtsMergePolicy::kCompact, retirement);
   if (!prepared) {
     return prepared.error();
   }

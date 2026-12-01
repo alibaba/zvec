@@ -454,6 +454,20 @@ TEST_F(FtsQueryTest, EmptyWritingSnapshotCanAcceptTheFirstRow) {
           .ok());
   auto snapshot = kTestPath + ".snapshot";
   FileHelper::RemoveDirectory(snapshot);
+  bool reached_manifest = false;
+  const auto failed = internal::SnapshotFtsWritingCollection(
+      **source, snapshot,
+      [&](DurableFile::Stage stage, const std::string &path) {
+        if (stage == DurableFile::Stage::kWrite &&
+            path == snapshot + "/manifest.current") {
+          reached_manifest = true;
+          return Status::InternalError("injected snapshot manifest failure");
+        }
+        return Status::OK();
+      });
+  ASSERT_TRUE(reached_manifest);
+  EXPECT_FALSE(failed.ok());
+  EXPECT_FALSE(std::filesystem::exists(snapshot));
   auto status = internal::SnapshotFtsWritingCollection(**source, snapshot);
   ASSERT_TRUE(status.ok()) << status.message();
   auto copy = Collection::Open(snapshot, options);
