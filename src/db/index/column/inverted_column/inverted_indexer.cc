@@ -131,31 +131,38 @@ Status InvertedIndexer::create_snapshot(const std::string &snapshot_dir) {
 
 
 Status InvertedIndexer::seal(const std::vector<std::string> &field_names) {
-  const std::unordered_set<std::string> selected(field_names.begin(),
-                                                 field_names.end());
-  for (const auto &name : selected) {
-    if (indexers_.find(name) == indexers_.end()) {
-      LOG_ERROR("InvertedColumnIndexer[%s] does not exist in %s", name.c_str(),
-                id().c_str());
-      return Status::InvalidArgument();
+  std::vector<InvertedColumnIndexer *> selected;
+  std::vector<std::string> column_families;
+  if (field_names.empty()) {
+    for (const auto &field : fields_) {
+      selected.push_back(indexers_.at(field.name()).get());
+    }
+  } else {
+    std::unordered_set<std::string> names;
+    for (const auto &name : field_names) {
+      if (indexers_.find(name) == indexers_.end()) {
+        LOG_ERROR("InvertedColumnIndexer[%s] does not exist in %s",
+                  name.c_str(), id().c_str());
+        return Status::InvalidArgument();
+      }
+      names.insert(name);
+    }
+    for (const auto &field : fields_) {
+      if (names.count(field.name())) {
+        selected.push_back(indexers_.at(field.name()).get());
+        append_column_families(field, column_families);
+      }
     }
   }
 
-  std::vector<std::string> column_families;
-  for (const auto &field : fields_) {
-    if (!selected.empty() && !selected.count(field.name())) {
+  for (auto *indexer : selected) {
+    if (indexer->is_sealed()) {
       continue;
     }
-    if (!selected.empty()) {
-      append_column_families(field, column_families);
-    }
-    const auto &indexer = indexers_.at(field.name());
-    if (!indexer->is_sealed()) {
-      if (auto s = indexer->seal(); !s.ok()) {
-        LOG_ERROR("Failed to seal %s: %s", indexer->id().c_str(),
-                  s.message().c_str());
-        return s;
-      }
+    if (auto s = indexer->seal(); !s.ok()) {
+      LOG_ERROR("Failed to seal %s: %s", indexer->id().c_str(),
+                s.message().c_str());
+      return s;
     }
   }
 
