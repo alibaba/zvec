@@ -28,6 +28,10 @@ namespace {
 
 constexpr size_t kChecksumPage = 4096;
 
+size_t RoundUp(size_t bytes, size_t alignment) {
+  return ((bytes - 1) / alignment + 1) * alignment;
+}
+
 std::array<uint8_t, 4> CrcBytes(uint32_t crc) {
   return {static_cast<uint8_t>(crc), static_cast<uint8_t>(crc >> 8),
           static_cast<uint8_t>(crc >> 16), static_cast<uint8_t>(crc >> 24)};
@@ -588,11 +592,15 @@ FtsContainerReader::Pointer FtsContainerReader::scan_view() {
   }
   // Leave at least half the shared budget for posting cursors, queries and
   // overlapping ranges. Tight budgets retain only the normal cursor windows.
-  const size_t page =
-      std::max<size_t>(metadata_.layout_granule,
-                       std::max(ailego::kVectorPageSize, kChecksumPage));
+  // A verified window includes its two partial wire chunks. Buffer storage
+  // retains one contiguous copy or one page, while mmap borrows its bytes.
+  const size_t granule = metadata_.layout_granule;
+  const size_t verified = RoundUp(ScanWindows::kBytes + granule - 1, granule);
+  const size_t charge =
+      sizeof(FtsReadRange) +
+      (buffer_pool_ ? RoundUp(verified, ailego::kVectorPageSize) : 0);
   Pointer view(new FtsContainerReader());
-  if (budget_->limit_ >= 2 * 16 * 8 * (4 * page + ScanWindows::kBytes)) {
+  if (budget_->limit_ / (2 * 16 * 8) >= charge) {
     view->scan_windows_ = std::make_shared<ScanWindows>();
   }
   view->scan_base_ = shared_from_this();
@@ -702,13 +710,28 @@ Result<FtsReadRange> FtsContainerReader::read_range(
   if (!range.segment_) {
     return tl::make_unexpected(Corrupt());
   }
-  // mmap borrows a view, even for cross-page ranges. Buffer reads may pin
-  // a page or allocate an aligned copy of the requested bytes on bypass.
+  // mmap borrows a view, even for cross-page ranges. BufferReadStorage
+  // returns one page pin when possible, otherwise one contiguous owned copy.
+  // The source pages touched by fetch are not retained by that copy.
   const size_t page = ailego::kVectorPageSize;
   if (length > SIZE_MAX - page - sizeof(FtsReadRange)) {
     return tl::make_unexpected(Exhausted());
   }
-  const size_t data_bytes = buffer_pool_ ? ((length - 1) / page + 1) * page : 0;
+  size_t data_bytes = 0;
+  if (buffer_pool_) {
+    const size_t in_page =
+        (range.segment_->data_offset() % page + offset % page) % page;
+    if (length <= page - in_page) {
+      data_bytes = page;
+    } else {
+      // Each get() supplies a fresh segment, so this read cannot inherit a
+      // larger reusable scratch slot. Large copies use page-rounded mappings.
+      data_bytes = RoundUp(length, core::kBufferReadCopyAlignment);
+      if (data_bytes >= 2 * page) {
+        data_bytes = RoundUp(data_bytes, page);
+      }
+    }
+  }
   auto lease = reserve(sizeof(FtsReadRange) + data_bytes);
   if (!lease) {
     return tl::make_unexpected(lease.error());

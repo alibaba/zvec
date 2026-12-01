@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <cstddef>
 #include <string>
 
 namespace zvec {
@@ -67,6 +68,7 @@ inline const std::string MMAPFILE_READ_STORAGE_FOOTER_OFFSET =
     "proxima.mmap_file.container.footer_offset";
 
 //! BufferReadStorage (read-only storage backed by VecBufferPool)
+inline constexpr std::size_t kBufferReadCopyAlignment = 4096;
 inline const std::string BUFFER_READ_STORAGE_CHECKSUM_VALIDATION =
     "proxima.buffer.read_storage.checksum_validation";
 inline const std::string BUFFER_READ_STORAGE_HEADER_OFFSET =

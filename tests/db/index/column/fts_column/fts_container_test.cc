@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 #include <zvec/ailego/hash/crc32c.h>
 #include <zvec/core/framework/index_factory.h>
+#include "core/utility/utility_params.h"
 #include "db/index/column/fts_column/fts_dictionary.h"
 #include "db/index/column/fts_column/fts_field.h"
 #include "db/index/column/fts_column/fts_file_lifetime.h"
@@ -202,10 +203,13 @@ class FtsContainerTest : public FtsWorkspaceTest {
     for (size_t i = 0; i < payload_.size(); ++i) {
       payload_[i] = static_cast<char>(i % 251);
     }
+    write_container(1024);
+  }
+  void write_container(uint32_t granule) {
     auto dumper = core::IndexFactory::CreateDumper("FileDumper");
     ASSERT_NE(dumper, nullptr);
     ASSERT_EQ(dumper->create(path_), 0);
-    auto writer = FtsContainerWriter::Create(dumper, 1024, workspace_);
+    auto writer = FtsContainerWriter::Create(dumper, granule, workspace_);
     ASSERT_TRUE(writer.has_value());
     ASSERT_TRUE((*writer)->begin_section("field.0.postings").ok());
     for (size_t i = 0; i < payload_.size(); i += 333) {
@@ -218,7 +222,7 @@ class FtsContainerTest : public FtsWorkspaceTest {
     format::Metadata meta;
     meta.base_id[0] = 1;
     meta.base_generation = 9;
-    meta.layout_granule = 1024;
+    meta.layout_granule = granule;
     ASSERT_TRUE((*writer)->finish(meta).ok());
     EXPECT_FALSE((*writer)->begin_section("after.finish").ok());
   }
@@ -507,6 +511,54 @@ TEST_F(FtsContainerTest, RunRangeBudgetIsSharedAcrossContainers) {
               StatusCode::RESOURCE_EXHAUSTED);
     *range = FtsReadRange();
     EXPECT_TRUE((*second)->read("field.0.postings", 0, 1));
+  }
+}
+
+TEST_F(FtsContainerTest, CrossPageRangeRetainsOneContiguousCopy) {
+  const size_t page = ailego::kVectorPageSize;
+  for (size_t cache : {size_t{0}, size_t{16u << 20}}) {
+    ASSERT_EQ(0, ailego::MemoryLimitPool::get_instance().init(cache));
+    auto storage = core::IndexFactory::CreateStorage("BufferReadStorage");
+    ASSERT_TRUE(storage);
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(path_, false));
+    auto section = storage->get("field.0.postings");
+    ASSERT_TRUE(section);
+    const auto boundary = page - section->data_offset() % page;
+    core::IndexStorage::MemoryBlock block;
+    ASSERT_EQ(2u, section->read(boundary - 1, block, 2));
+    EXPECT_NE(core::IndexStorage::MemoryBlock::MBT_BUFFERPOOL, block.type_);
+
+    const size_t charge = sizeof(FtsReadRange) + core::kBufferReadCopyAlignment;
+    auto file = FtsContainerReader::Open(path_, false, charge);
+    ASSERT_TRUE(file);
+    auto read = (*file)->read("field.0.postings", boundary - 1, 2);
+    ASSERT_TRUE(read);
+    EXPECT_EQ(read->view(), std::string_view(payload_).substr(boundary - 1, 2));
+    auto held = (*file)->read("field.0.postings", boundary - 1, 2);
+    ASSERT_FALSE(held);
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, held.error().code());
+    auto tight = FtsContainerReader::Open(path_, false, charge - 1);
+    ASSERT_TRUE(tight);
+    auto denied = (*tight)->read("field.0.postings", boundary - 1, 2);
+    ASSERT_FALSE(denied);
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, denied.error().code());
+  }
+}
+
+TEST_F(FtsContainerTest, DefaultScanBudgetCachesWindowsWith64KiBChunks) {
+  write_container(65536);
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(path_, mmap, 64u << 20);
+    ASSERT_TRUE(file);
+    auto scan = (*file)->scan_view();
+    const auto before = scan->read_stats().range_reads;
+    auto first = scan->read("field.0.postings", 65535, 2);
+    auto second = scan->read("field.0.postings", 65537, 1);
+    ASSERT_TRUE(first && second);
+    EXPECT_EQ(first->view(), std::string_view(payload_).substr(65535, 2));
+    EXPECT_EQ(second->view(), std::string_view(payload_).substr(65537, 1));
+    EXPECT_EQ(before + 1, scan->read_stats().range_reads);
   }
 }
 

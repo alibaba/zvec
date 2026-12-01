@@ -511,7 +511,8 @@ class BufferReadStorage : public IndexStorage {
                       bool force_bypass) const try {
       // Heap scratch is exclusive (copies are deep copies). Reusing it does
       // not alter an independently retained block or require another charge.
-      if (data.can_reuse_scratch(len, 4096UL)) {
+      static constexpr size_t kAlign = kBufferReadCopyAlignment;
+      if (data.can_reuse_scratch(len, kAlign)) {
         if (!read_bytes(abs_offset, len, static_cast<char *>(data.data_),
                         force_bypass)) {
           data.reset();
@@ -520,7 +521,6 @@ class BufferReadStorage : public IndexStorage {
         data.scratch_size_ = len;
         return len;
       }
-      static constexpr size_t kAlign = 4096UL;
       if (ailego_unlikely(len >
                           std::numeric_limits<size_t>::max() - (kAlign - 1))) {
         LOG_ERROR(
