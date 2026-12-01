@@ -232,7 +232,8 @@ void VamanaContext::topk_to_keys(std::vector<uint64_t> &keys,
   }
 }
 
-void VamanaContext::fill_random_to_topk_full() {
+void VamanaContext::pad_search_results() {
+  if (!force_padding_topk_) return;
   search_heap_.dispatch([&](auto &heap) {
     const size_t capacity = SearchHeap::capacity(heap);
     if (static_cast<size_t>(heap.size()) >= capacity ||
@@ -241,16 +242,20 @@ void VamanaContext::fill_random_to_topk_full() {
     }
     std::mt19937 rng(42);
     uint32_t doc_cnt = entity_->doc_cnt();
-    uint32_t max_attempts = doc_cnt * 2;
-    uint32_t attempts = 0;
+    uint64_t max_attempts = uint64_t{doc_cnt} * 2;
+    uint64_t attempts = 0;
     while (static_cast<size_t>(heap.size()) < capacity && doc_cnt > 0 &&
            attempts < max_attempts) {
       node_id_t random_id = rng() % doc_cnt;
-      if (entity_->contains_node(random_id)) {
-        dist_t random_dist = dc_.dist(random_id);
-        SearchHeap::emplace(heap, random_id, random_dist);
-      }
       ++attempts;
+      if (visit_filter_.visited(random_id)) continue;
+      visit_filter_.set_visited(random_id);
+      const auto key = entity_->get_key(random_id);
+      if (key == kInvalidKey || (filter().is_valid() && filter()(key)))
+        continue;
+      const dist_t random_dist = dc_.batch_dist(random_id);
+      if (dc_.error()) return;
+      SearchHeap::emplace(heap, random_id, random_dist);
     }
   });
 }

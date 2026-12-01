@@ -1641,7 +1641,10 @@ TEST_F(VamanaStreamerTest, TestConcurrentBuild) {
 }
 
 TEST_F(VamanaStreamerTest, TestBruteForceByPrimaryKeysHonorsFilter) {
-  auto streamer = create_vamana_streamer();
+  ailego::Params params;
+  params.set(PARAM_VAMANA_STREAMER_FORCE_PADDING_RESULT_ENABLE, true);
+  params.set(PARAM_VAMANA_STREAMER_BRUTE_FORCE_THRESHOLD, 0U);
+  auto streamer = create_vamana_streamer(params);
   ASSERT_TRUE(streamer);
   auto storage = IndexFactory::CreateStorage("MMapFileStorage");
   ASSERT_TRUE(storage);
@@ -1651,13 +1654,15 @@ TEST_F(VamanaStreamerTest, TestBruteForceByPrimaryKeysHonorsFilter) {
 
   auto context = streamer->create_context();
   ASSERT_TRUE(context);
-  context->set_topk(2);
   IndexQueryMeta meta(IndexMeta::DataType::DT_FP32, kDim);
   std::array<float, kDim> query{};
   std::array<float, kDim> other{};
   other.fill(1.0f);
   ASSERT_EQ(0, streamer->add_impl(10, query.data(), meta, context));
   ASSERT_EQ(0, streamer->add_impl(20, other.data(), meta, context));
+  context = streamer->create_context();
+  ASSERT_TRUE(context);
+  context->set_topk(2);
   const std::vector<std::vector<uint64_t>> keys{{10, 20, 999, kInvalidKey}};
 
   // A primary-key restriction does not replace the deletion/filter callback.
@@ -1674,6 +1679,9 @@ TEST_F(VamanaStreamerTest, TestBruteForceByPrimaryKeysHonorsFilter) {
   context->set_filter([](uint64_t) { return true; });
   ASSERT_EQ(
       0, streamer->search_bf_by_p_keys_impl(query.data(), keys, meta, context));
+  EXPECT_TRUE(context->result().empty());
+
+  ASSERT_EQ(0, streamer->search_impl(query.data(), meta, context));
   EXPECT_TRUE(context->result().empty());
 
   context->reset_filter();

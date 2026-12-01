@@ -543,7 +543,10 @@ FlatSparseStreamerEntity::Pointer FlatSparseStreamerEntity::clone() const {
   auto entity = new (std::nothrow)
       FlatSparseStreamerEntity(stats_, meta_, streamer_meta_, key_map_,
                                sparse_data_chunks_, sparse_offset_chunks_);
-  if (entity) entity->key_revision_ = key_revision_;
+  if (entity) {
+    entity->key_revision_ = key_revision_;
+    entity->storage_ = storage_;
+  }
   return FlatSparseStreamerEntity::Pointer(entity);
 }
 
@@ -724,7 +727,8 @@ int FlatSparseStreamerEntity::read_key(node_id_t id, uint64_t *key) const {
     LOG_ERROR("Read key failed, node_id=%u", id);
     return IndexError_ReadData;
   }
-  *key = *reinterpret_cast<const uint64_t *>(block.data());
+  *key =
+      key_map_.key_for_slot(id, *static_cast<const uint64_t *>(block.data()));
   return 0;
 }
 
@@ -765,7 +769,6 @@ int FlatSparseStreamerEntity::get_sparse_vector_ptr_by_id(
     return 0;
   }
   const uint32_t data_chunk = sparse_offset >> 32U;
-  if (data_chunk >= sparse_data_chunks_.size()) return IndexError_ReadData;
   return get_sparse_vector_data(data_chunk,
                                 static_cast<uint32_t>(sparse_offset),
                                 *sparse_vector_len_ptr, sparse_vector_block);
@@ -794,7 +797,13 @@ int FlatSparseStreamerEntity::write_sparse_vector_data(uint32_t chunk_index,
 int FlatSparseStreamerEntity::get_sparse_vector_data(
     uint32_t chunk_index, uint64_t offset, uint32_t length,
     IndexStorage::MemoryBlock &block) const {
-  auto size = sparse_data_chunks_[chunk_index]->read(offset, block, length);
+  // A gap in a provider snapshot can be filled from a subsequently added chunk.
+  auto chunk = chunk_index < sparse_data_chunks_.size()
+                   ? sparse_data_chunks_[chunk_index]
+                   : storage_->get(ailego::StringHelper::Concat(
+                         PARAM_FLAT_SPARSE_DATA_SEG_ID_PREFIX, chunk_index));
+  if (!chunk) return IndexError_ReadData;
+  auto size = chunk->read(offset, block, length);
   if (size != length || !block.data()) {
     LOG_ERROR(
         "read sparse vector data failed: chunk_index=%u, offset=%zu, "

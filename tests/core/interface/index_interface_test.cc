@@ -469,6 +469,88 @@ TEST(IndexInterface, General) {
            .build());
 }
 
+TEST(IndexInterface, UniformHnswAllNullMergeBeforeTraining) {
+  constexpr size_t dim = 16;
+  const auto mode = StorageOptions::StorageType::kMMAP;
+  const std::string raw_path = "uniform_null_raw.index";
+  const std::string target_path = "uniform_null_target.index";
+  const std::string copy_path = "uniform_null_copy.index";
+  const auto raw_param = FlatIndexParamBuilder()
+                             .with_data_type(DataType::DT_FP32)
+                             .with_dimension(dim)
+                             .build();
+  const auto param =
+      HNSWIndexParamBuilder()
+          .with_data_type(DataType::DT_FP32)
+          .with_dimension(dim)
+          .with_metric_type(MetricType::kL2sq)
+          .with_quantizer_param(QuantizerParam(QuantizerType::kUniformUint8))
+          .build();
+  const auto query = HNSWQueryParamBuilder().with_topk(1).build();
+  std::array<float, dim> row{};
+  std::iota(row.begin(), row.end(), 0.0f);
+  const VectorData value{DenseVector{row.data()}};
+  for (const auto &path : {raw_path, target_path, copy_path})
+    zvec::test_util::RemoveTestFiles(path);
+  auto raw = IndexFactory::CreateAndInitIndex(*raw_param);
+  ASSERT_EQ(0, raw->open(raw_path, {mode, true}));
+  ASSERT_EQ(0, raw->add({NullVector{}}, 2));
+  auto target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, target->open(target_path, {mode, true}));
+  ASSERT_EQ(0, target->merge({raw}, {}));
+  ASSERT_EQ(0, target->close());
+  target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, target->open(target_path, {mode, false, true}));
+  EXPECT_EQ(3U, target->get_slot_count());
+  EXPECT_EQ(0U, target->get_vector_count());
+  EXPECT_TRUE(target->is_trained());
+  SearchResult result;
+  ASSERT_EQ(0, target->search(value, query, &result));
+  EXPECT_TRUE(result.doc_list_.empty());
+  int64_t id = 0;
+  float score = 0;
+  ASSERT_EQ(0, target->search_internal_ids(value, query, &id, &score));
+  EXPECT_EQ(-1, id);
+  EXPECT_TRUE(std::isnan(score));
+
+  auto copy = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, copy->open(copy_path, {mode, true}));
+  ASSERT_EQ(0, copy->merge({target}, {}));
+  EXPECT_EQ(3U, copy->get_slot_count());
+  EXPECT_EQ(zvec::core::IndexError_NoReady, copy->add(value, 1));
+  ASSERT_EQ(0, target->close());
+  target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, target->open(target_path, {mode, false}));
+  ASSERT_EQ(0, raw->add(value, 2));
+  ASSERT_EQ(0, target->merge({copy, raw}, {}));
+  EXPECT_EQ(9U, target->get_slot_count());
+  EXPECT_EQ(1U, target->get_vector_count());
+  ASSERT_EQ(0, target->close());
+  target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, target->open(target_path, {mode, false, true}));
+  ASSERT_EQ(0, target->search_internal_ids(value, query, &id, &score));
+  EXPECT_EQ(8, id);
+  ASSERT_EQ(0, target->close());
+
+  // A live encoded row cannot be reopened without the converter's model.
+  {
+    auto streamer = copy->index_searcher();
+    auto context = streamer->create_context();
+    const auto &meta = streamer->meta();
+    std::string encoded(meta.element_size(), '\0');
+    zvec::core::IndexQueryMeta encoded_meta(meta.data_type(), meta.dimension());
+    ASSERT_EQ(0, streamer->add_with_id_impl(1, encoded.data(), encoded_meta,
+                                            context));
+  }
+  ASSERT_EQ(0, copy->close());
+  copy = IndexFactory::CreateAndInitIndex(*param);
+  EXPECT_EQ(zvec::core::IndexError_Mismatch,
+            copy->open(copy_path, {mode, false, true}));
+  ASSERT_EQ(0, raw->close());
+  for (const auto &path : {raw_path, target_path, copy_path})
+    zvec::test_util::RemoveTestFiles(path);
+}
+
 TEST(IndexInterface, ReopenRestoresUniformReformer) {
   constexpr size_t kDimension = 16;
   struct TestCase {

@@ -55,7 +55,7 @@ class FlatSearcherProvider : public IndexProvider {
 
   //! Retrieve count of vectors
   size_t count() const override {
-    return total_vector_count_;
+    return owner_->stats().loaded_count();
   }
 
   //! Retrieve dimension of vector
@@ -108,13 +108,14 @@ class FlatSearcherProvider : public IndexProvider {
       cursor_index_ = 0;
       offset_ = 0;
       this->next_block();
+      skip_empty_features();
     }
 
     //! Retrieve pointer of data
     //! NOTICE: the vec feature will be changed after iterating to next, so
     //! the caller need to keep a copy of it before iterator to next vector
     const void *data() const override {
-      return has_value() ? data_ : nullptr;
+      return key() != kInvalidKey ? data_ : nullptr;
     }
 
     //! Test if the iterator is valid
@@ -125,7 +126,7 @@ class FlatSearcherProvider : public IndexProvider {
 
     //! Retrieve primary key
     uint64_t key() const override {
-      return has_value() ? owner_->key(cursor_index_) : kInvalidKey;
+      return has_feature() ? owner_->key(cursor_index_) : kInvalidKey;
     }
 
     int status() const override {
@@ -134,9 +135,18 @@ class FlatSearcherProvider : public IndexProvider {
 
     //! Next iterator
     void next() override {
-      const bool live = has_value();
+      if (has_feature()) next_feature();
       ++slot_;
-      if (!live) return;
+      skip_empty_features();
+    }
+
+   protected:
+    void skip_empty_features() {
+      if (include_empty_ || !owner_->has_empty_features()) return;
+      while (is_valid() && key() == kInvalidKey) next_feature();
+    }
+
+    void next_feature() {
       ++cursor_index_;
 
       if ((cursor_index_ % BATCH_SIZE) != 0) {
@@ -146,8 +156,7 @@ class FlatSearcherProvider : public IndexProvider {
       }
     }
 
-   protected:
-    bool has_value() const {
+    bool has_feature() const {
       return cursor_index_ < total_vector_count_ &&
              (!include_empty_ || owner_->slot_position(cursor_index_) == slot_);
     }

@@ -68,6 +68,7 @@ class FlatSearcher : public IndexSearcher {
     features_segment_ = nullptr;
     keys_block_.reset();
     slot_positions_.clear();
+    feature_count_ = 0;
     keys_ = nullptr;
     key_id_mapping_.clear();
     mapping_.clear();
@@ -145,8 +146,15 @@ class FlatSearcher : public IndexSearcher {
   }
 
   size_t slot_count() const {
-    return slot_positions_.empty() ? stats_.loaded_count()
-                                   : slot_positions_.back();
+    return slot_positions_.empty() ? feature_count_ : slot_positions_.back();
+  }
+
+  size_t feature_count() const {
+    return feature_count_;
+  }
+
+  bool has_empty_features() const {
+    return feature_count_ != stats_.loaded_count();
   }
 
   size_t slot_position(size_t local_id) const {
@@ -232,6 +240,7 @@ class FlatSearcher : public IndexSearcher {
   turbo::Quantizer::Pointer quantizer_{};
   ailego::Params params_{};
   IndexStorage::Segment::Pointer features_segment_{};
+  size_t feature_count_{0};
   std::vector<uint32_t> slot_positions_{};
   mutable std::vector<uint32_t> mapping_{};
   mutable std::mutex mapping_mutex_{};

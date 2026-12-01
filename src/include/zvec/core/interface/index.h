@@ -271,6 +271,12 @@ class ZVEC_CORE_API Index {
   int finish_streamer_open(const StorageOptions &options);
 
  protected:
+  bool has_untrained_streamer_converter() const {
+    return !builder_ && converter_ && !reformer_;
+  }
+  bool has_only_empty_slots() const {
+    return empty_builder_ || has_untrained_streamer_converter();
+  }
   int add_null(uint32_t doc_id);
   int open_empty_builder(const core::IndexStorage::Pointer &storage);
   int persist_empty_builder(uint32_t slots);

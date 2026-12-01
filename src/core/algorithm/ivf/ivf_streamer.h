@@ -88,7 +88,7 @@ class IVFStreamer : public IndexStreamer {
   IndexProvider::Pointer create_provider() const override;
 
   size_t vector_count() const override {
-    return searcher_state_ == STATE_LOADED ? entity_->vector_count() : 0;
+    return searcher_state_ == STATE_LOADED ? entity_->live_vector_count() : 0;
   }
 
   //! Retrieve meta of index

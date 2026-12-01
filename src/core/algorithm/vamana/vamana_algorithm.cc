@@ -141,7 +141,9 @@ int VamanaAlgorithm<EntityType>::search(VamanaContext *ctx) const {
     search_heap.reset<TopkHeap>(ef_search);
   }
 
-  return greedy_search(entry_point, ctx, /*use_pool=*/true);
+  int ret = greedy_search(entry_point, ctx, /*use_pool=*/true);
+  if (ret == 0 && !ctx->error()) ctx->pad_search_results();
+  return ret;
 }
 
 // ============================================================================

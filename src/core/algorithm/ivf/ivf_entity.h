@@ -154,9 +154,13 @@ class IVFEntity {
     return 0;
   }
 
-  //! Real vectors stored compactly (excludes NULL gaps); not an ID bound.
+  //! Compact posting count, including legacy deleted postings.
   size_t vector_count() const {
     return header_.total_vector_count;
+  }
+
+  size_t live_vector_count() const {
+    return vector_count() - deleted_count_;
   }
 
   //! Retrieve the inverted list count
@@ -259,7 +263,7 @@ class IVFEntity {
   }
 
   size_t key_order_mapping_count(bool include_empty) const {
-    return include_empty ? slot_count() : mapping_count();
+    return include_empty ? slot_count() : mapping_count() - deleted_count_;
   }
 
   //! Fetch a range of sorted slots. Copying avoids retaining transient reads.
@@ -439,6 +443,7 @@ class IVFEntity {
 
   //! Distinguish missing keys from storage read failures.
   int key_to_id(uint64_t key, uint32_t *id) const;
+  int validate_slot_mapping() const;
   int read_ordered_key(size_t rank, uint32_t *id, uint64_t *key) const;
   int find_ordered_key(uint64_t key, size_t *rank, uint32_t *id) const;
   size_t mapping_count() const {
@@ -508,6 +513,7 @@ class IVFEntity {
   IndexStorage::Segment::Pointer offsets_{};
   IndexStorage::Segment::Pointer mapping_{};
   size_t legacy_slot_count_{0};
+  size_t deleted_count_{0};
   IndexStorage::Segment::Pointer features_{};
   IndexStorage::Segment::Pointer integer_quantizer_params_{};
   mutable std::string vector_{};  // temporary buffer for colomn major order

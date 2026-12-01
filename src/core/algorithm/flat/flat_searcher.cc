@@ -212,13 +212,19 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
   }
   keys_ = static_cast<const uint64_t *>(keys_block_.data());
 
+  size_t live_count = 0;
+  key_id_mapping_.clear();
   for (size_t i = 0; i < keys_count; i++) {
+    // Older dumps stored a feature row for every empty slot.
+    if (keys_[i] == kInvalidKey) continue;
+    ++live_count;
     key_id_mapping_[keys_[i]] = i;
   }
 
   container_ = cntr;
   magic_ = IndexContext::GenerateMagic();
-  stats_.set_loaded_count(keys_count);
+  feature_count_ = keys_count;
+  stats_.set_loaded_count(live_count);
   stats_.set_loaded_costtime(stamp.milli_seconds());
   return 0;
 }

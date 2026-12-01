@@ -123,6 +123,8 @@ class VamanaContext : public IndexContext {
 
   void topk_to_result(uint32_t idx);
 
+  void pad_search_results();
+
   void topk_to_keys(std::vector<uint64_t> &keys,
                     std::vector<float> *scores = nullptr);
 
@@ -332,9 +334,6 @@ class VamanaContext : public IndexContext {
  private:
   template <typename Fn>
   void collect_search_result(Fn &&fn) {
-    if (force_padding_topk_) {
-      fill_random_to_topk_full();
-    }
     search_heap_.for_each_sorted(topk_, [&](node_id_t id, dist_t score) {
       if (score > this->threshold()) {
         return false;
@@ -344,7 +343,6 @@ class VamanaContext : public IndexContext {
     });
   }
 
-  void fill_random_to_topk_full();
   void update_query_prefetch();
 
   inline size_t compute_reserve_cnt(uint32_t cur_doc) const {

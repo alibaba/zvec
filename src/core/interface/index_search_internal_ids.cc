@@ -69,7 +69,7 @@ int Index::search_internal_ids(const VectorData &vector_data,
                                                  : core::IndexError_Runtime;
     }
   }
-  if (empty_builder_) {
+  if (has_only_empty_slots()) {
     SearchResult empty;
     int ret = search(vector_data, search_param, &empty);
     if (ret != 0) return ret;

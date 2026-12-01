@@ -55,7 +55,7 @@ class IVFIndexProvider : public IndexProvider {
 
   //! Retrieve count of vectors
   size_t count() const override {
-    return entity_->vector_count();
+    return entity_->live_vector_count();
   }
 
   //! Retrieve dimension of vector
@@ -293,7 +293,7 @@ class IVFIndexProvider : public IndexProvider {
                       [this](uint32_t id) {
                         return id >= entity_->vector_count() &&
                                !(id == UINT32_MAX &&
-                                 count_ > entity_->vector_count());
+                                 count_ > entity_->live_vector_count());
                       })) {
         mapping_chunk_.clear();
         status_ = IndexError_InvalidFormat;
@@ -304,13 +304,13 @@ class IVFIndexProvider : public IndexProvider {
 
     size_t current_local_id() const {
       if (status_ != 0 || pos_ >= count_) {
-        return count_;
+        return UINT32_MAX;
       }
       if (!use_mapping_) {
         return fallback_[pos_];
       }
       if (!ensure_mapping_chunk()) {
-        return count_;
+        return UINT32_MAX;
       }
       return static_cast<size_t>(mapping_chunk_[pos_ - mapping_chunk_begin_]);
     }

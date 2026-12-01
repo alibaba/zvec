@@ -1593,6 +1593,7 @@ int HnswStreamer::search_bf_by_p_keys_impl(
 
 int HnswStreamer::reserve_slots(uint32_t count, bool require_growth) {
   if (state_ != STATE_OPENED) return IndexError_NoReady;
+  if (read_only_) return IndexError_Unsupported;
   prepare_write();
   if (!shared_mutex_.try_lock_shared()) return IndexError_Unsupported;
   AILEGO_DEFER([&]() { shared_mutex_.unlock_shared(); });

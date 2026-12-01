@@ -117,6 +117,20 @@ TEST_F(HnswStreamerTest, FullSlotRangeAllowsBackfill) {
   ASSERT_EQ(0, storage->close());
 }
 
+TEST_F(HnswStreamerTest, ReadOnlyStreamerRejectsSlotReservation) {
+  auto streamer = IndexFactory::CreateStreamer("HnswStreamer");
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_TRUE(streamer && storage);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, {}));
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "readonly_slots.index", true));
+  ASSERT_EQ(0, streamer->open(storage, /*read_only=*/true));
+  EXPECT_EQ(IndexError_Unsupported, streamer->reserve_slots(2));
+  EXPECT_EQ(0U, streamer->create_provider()->slot_count());
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+}
+
 TEST_F(HnswStreamerTest, TestAddVector) {
   IndexStreamer::Pointer streamer =
       IndexFactory::CreateStreamer("HnswStreamer");
