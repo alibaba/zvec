@@ -22,6 +22,9 @@
 
 namespace zvec {
 
+namespace fts {
+class FtsFileOwner;
+}
 
 class InvertedIndexer {
  public:
@@ -80,6 +83,12 @@ class InvertedIndexer {
 
   Status seal();
 
+  // Readers can retain this context after its segment installs another
+  // generation. Release the directory only after the native DB is closed.
+  void pin_directory(std::shared_ptr<fts::FtsFileOwner> owner) {
+    directory_owner_ = std::move(owner);
+  }
+
   Status create_column_indexer(const FieldSchema &field);
 
   Status remove_column_indexer(const std::string &field_name);
@@ -115,6 +124,7 @@ class InvertedIndexer {
 
 
  private:
+  std::shared_ptr<fts::FtsFileOwner> directory_owner_;
   const std::string collection_name_;
   const std::string working_dir_;
   std::vector<FieldSchema> fields_;

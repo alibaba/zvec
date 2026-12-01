@@ -352,6 +352,9 @@ class SegmentImpl : public Segment,
                                                  BlockID block_id,
                                                  bool is_quantized = false);
 
+  Status prepare_scalar_seal(PreparedFtsSeal *prepared);
+  Result<std::pair<BlockID, std::string>> allocate_index_path(
+      const std::function<std::string(BlockID)> &make_path);
   Result<std::pair<BlockID, std::string>> allocate_vector_index_path(
       const std::string &column, bool quantized);
   Result<VectorColumnIndexer::Ptr> merge_vector_indexer(
@@ -893,7 +896,8 @@ Status SegmentImpl::insert_scalar_indexer(Doc &doc) {
     if (index_type != IndexType::INVERT) {
       continue;
     }
-    auto indexer = get_scalar_indexer(field->name());
+    auto indexer =
+        invert_indexers_ ? (*invert_indexers_)[field->name()] : nullptr;
     if (!indexer) {
       return Status::InternalError("Field ", field->name(), " indexer is null");
     }
@@ -1728,8 +1732,16 @@ std::vector<VectorColumnIndexer::Ptr> SegmentImpl::get_quant_vector_indexer(
 
 InvertedColumnIndexer::Ptr SegmentImpl::get_scalar_indexer(
     const std::string &field_name) const {
+  std::shared_lock lock(seg_mtx_);
   if (invert_indexers_) {
-    return (*invert_indexers_)[field_name];
+    auto column = (*invert_indexers_)[field_name];
+    if (column) {
+      // Column readers borrow the parent's RocksDB context. A reader retained
+      // across publication also pins the database and its original directory.
+      return InvertedColumnIndexer::Ptr(
+          column.get(),
+          [db = invert_indexers_, column](InvertedColumnIndexer *) {});
+    }
   }
   return nullptr;
 }
@@ -1765,6 +1777,15 @@ Status SegmentImpl::create_all_vector_indexes(
 
 Result<std::pair<BlockID, std::string>> SegmentImpl::allocate_vector_index_path(
     const std::string &column, bool quantized) {
+  return allocate_index_path([&](BlockID id) {
+    return quantized
+               ? FileHelper::MakeQuantizeVectorIndexPath(seg_path_, column, id)
+               : FileHelper::MakeVectorIndexPath(seg_path_, column, id);
+  });
+}
+
+Result<std::pair<BlockID, std::string>> SegmentImpl::allocate_index_path(
+    const std::function<std::string(BlockID)> &make_path) {
   // A legacy manifest does not list crash leftovers. Leave occupied names
   // alone, including dangling symlinks. InstallNew claims the chosen name
   // exclusively if another creator appears after this probe.
@@ -1775,10 +1796,7 @@ Result<std::pair<BlockID, std::string>> SegmentImpl::allocate_vector_index_path(
       continue;
     }
     const auto id = static_cast<BlockID>(next++);
-    auto path =
-        quantized
-            ? FileHelper::MakeQuantizeVectorIndexPath(seg_path_, column, id)
-            : FileHelper::MakeVectorIndexPath(seg_path_, column, id);
+    auto path = make_path(id);
     std::error_code error;
     const auto type = std::filesystem::symlink_status(
                           ailego::FileHelper::PathFromUtf8(path), error)
@@ -1790,11 +1808,11 @@ Result<std::pair<BlockID, std::string>> SegmentImpl::allocate_vector_index_path(
     if (error || type == std::filesystem::file_type::none) {
       return tl::make_unexpected(Status{
           StatusCode::UNAVAILABLE,
-          "Cannot inspect vector candidate " + path + ": " + error.message()});
+          "Cannot inspect index candidate " + path + ": " + error.message()});
     }
   }
   return tl::make_unexpected(
-      Status{StatusCode::RESOURCE_EXHAUSTED, "Vector block IDs exhausted"});
+      Status{StatusCode::RESOURCE_EXHAUSTED, "Index block IDs exhausted"});
 }
 
 Result<VectorColumnIndexer::Ptr> SegmentImpl::merge_vector_indexer(
@@ -2130,6 +2148,9 @@ SegmentImpl::prepare_index_retirement(const SegmentMeta &replacement) {
     if (!owner) {
       // Segments sealed in this process also pin unchanged dependencies.
       owner = version_manager_->fts_retirement()->track(path, directory, false);
+    }
+    if (directory && invert_indexers_) {
+      invert_indexers_->pin_directory(owner);
     }
     const auto &blocks = replacement.persisted_blocks();
     const bool retained =
@@ -2550,8 +2571,89 @@ Status SegmentImpl::dump() {
   return Status::OK();
 }
 
+Status SegmentImpl::prepare_scalar_seal(PreparedFtsSeal *prepared) {
+  if (!invert_indexers_) {
+    return Status::OK();
+  }
+  auto &blocks = prepared->metadata->persisted_blocks();
+  auto block = std::find_if(blocks.begin(), blocks.end(), [](const auto &b) {
+    return b.type() == BlockType::SCALAR_INDEX;
+  });
+  if (block == blocks.end()) {
+    return Status::InternalError("Missing scalar index block at seal");
+  }
+  auto output = allocate_index_path([&](BlockID id) {
+    return FileHelper::MakeInvertIndexPath(seg_path_, id);
+  });
+  if (!output) {
+    return output.error();
+  }
+  auto workspace = fts::FtsTempDirectory::Create(seg_path_);
+  if (!workspace) {
+    return workspace.error();
+  }
+  const auto staged = (*workspace)->path() + "/scalar";
+  // Sealing writes the range statistics and makes every column read-only.
+  // The committed writing generation must still accept rows on an abort.
+  auto status = invert_indexers_->create_snapshot(staged);
+  CHECK_RETURN_STATUS(status);
+  std::vector<FieldSchema> fields;
+  for (const auto &field : collection_schema_->invert_fields()) {
+    fields.push_back(*field);
+  }
+  {
+    auto writer = InvertedIndexer::CreateAndOpen(
+        collection_schema_->name(), staged, false, fields, false, &status);
+    CHECK_RETURN_STATUS(status);
+    status = writer->seal();
+    CHECK_RETURN_STATUS(status);
+  }
+  status = SyncDirectoryTree(ailego::FileHelper::PathFromUtf8(staged));
+  CHECK_RETURN_STATUS(status);
+  std::error_code error;
+  auto bytes = fts::FtsFileOwner::DirectoryBytes(
+      ailego::FileHelper::PathFromUtf8(staged), error);
+  if (error) {
+    return Status::InternalError("Cannot measure scalar candidate: ",
+                                 error.message());
+  }
+  auto source_bytes = fts::FtsFileOwner::DirectoryBytes(
+      ailego::FileHelper::PathFromUtf8(invert_indexers_->working_dir()), error);
+  if (error) {
+    return Status::InternalError("Cannot measure scalar source: ",
+                                 error.message());
+  }
+  const auto &[id, path] = *output;
+  if (!ailego::FileHelper::RenameNoReplace(staged, path)) {
+    return Status::InternalError("Cannot install sealed scalar index: ", path);
+  }
+  auto queue = version_manager_->fts_retirement();
+  auto candidate = queue->track(path, true, true);
+  candidate->register_bytes(bytes);
+  status = DurableFile::SyncDirectory(seg_path_);
+  CHECK_RETURN_STATUS(status);
+  auto reader = InvertedIndexer::CreateAndOpen(collection_schema_->name(), path,
+                                               false, fields, true, &status);
+  CHECK_RETURN_STATUS(status);
+  reader->pin_directory(candidate);
+  auto source = queue->track(invert_indexers_->working_dir(), true, false);
+  invert_indexers_->pin_directory(source);
+  block->set_id(id);
+  prepared->scalar.emplace(
+      PreparedFtsSeal::ScalarSeal{std::move(candidate), std::move(source),
+                                  std::move(reader), source_bytes});
+  return Status::OK();
+}
+
 Result<Segment::PreparedFtsSeal> SegmentImpl::prepare_fts_seal(
     const DurableFile::Hook &hook) {
+  // Drain discarded candidates after their native readers and the segment
+  // lock have been released, including failures in the second index.
+  AILEGO_DEFER([&] {
+    if (version_manager_) {
+      version_manager_->fts_retirement()->retry();
+    }
+  });
   std::lock_guard lock(seg_mtx_);
   if (sealed_ || options_.read_only_ || !version_manager_) {
     return tl::make_unexpected(
@@ -2559,15 +2661,17 @@ Result<Segment::PreparedFtsSeal> SegmentImpl::prepare_fts_seal(
   }
   auto status = flush_checkpoint(true);
   if (!status.ok()) {
-    version_manager_->fts_retirement()->retry();
     return tl::make_unexpected(status);
   }
   auto metadata = std::make_shared<SegmentMeta>(*segment_meta_);
   metadata->remove_writing_forward_block();
+  PreparedFtsSeal result{metadata, nullptr};
   if (!fts_indexer_ && !writing_fts_) {
     // Explicit authority survives dropping the last FTS field. Subsequent
     // non-FTS writer switches retain the same checkpoint/commit protocol.
-    return PreparedFtsSeal{std::move(metadata), nullptr};
+    status = prepare_scalar_seal(&result);
+    CHECK_RETURN_STATUS_EXPECTED(status);
+    return result;
   }
   for (auto &block : metadata->persisted_blocks()) {
     if (block.type() != BlockType::FTS_INDEX) {
@@ -2601,8 +2705,11 @@ Result<Segment::PreparedFtsSeal> SegmentImpl::prepare_fts_seal(
           false);
       wal->register_bytes(wal_file_->size_bytes());
     }
-    return PreparedFtsSeal{std::move(metadata), std::move(*prepared),
-                           std::move(wal)};
+    result.indexer = std::move(*prepared);
+    result.retired_wal = std::move(wal);
+    status = prepare_scalar_seal(&result);
+    CHECK_RETURN_STATUS_EXPECTED(status);
+    return result;
   }
   return tl::make_unexpected(Status::InternalError("Missing source FTS block"));
 }
@@ -2723,8 +2830,12 @@ void SegmentImpl::publish_fts_seal(PreparedFtsSeal prepared) {
   std::lock_guard lock(seg_mtx_);
   // All allocating/opening/verification work belongs to preparation. The
   // caller has durably committed exactly this metadata under write exclusion.
-  if (prepared.indexer) {
-    prepared.indexer->preserve_files();
+  prepared.preserve_files();
+  if (prepared.scalar) {
+    prepared.scalar->source->register_bytes(prepared.scalar->source_bytes);
+    prepared.scalar->source->retire();
+    index_file_owners_.erase(invert_indexers_->working_dir());
+    invert_indexers_ = std::move(prepared.scalar->reader);
   }
   auto retired = std::move(fts_indexer_);
   if (writing_fts_) {
@@ -5015,6 +5126,10 @@ Status SegmentImpl::load_scalar_index_blocks(bool create) {
       return Status::InternalError("Failed to open scalar indexer [",
                                    invert_path, "]: ", open_status.message());
     }
+    if (version_manager_) {
+      invert_indexers_->pin_directory(
+          version_manager_->fts_retirement()->track(invert_path, true, false));
+    }
 
     // scalar index block
     segment_meta_->add_persisted_block(
@@ -5042,6 +5157,7 @@ Status SegmentImpl::load_scalar_index_blocks(bool create) {
           index_file_owners_[invert_path] =
               version_manager_->fts_retirement()->track(invert_path, true,
                                                         false);
+          invert_indexers_->pin_directory(index_file_owners_[invert_path]);
         }
         return Status::OK();
       }

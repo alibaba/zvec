@@ -284,6 +284,21 @@ class Segment {
     // authority still requires durable switching for its remaining stores.
     FtsIndexer::Ptr indexer;
     fts::FtsFileOwner::Pointer retired_wal{};
+    struct ScalarSeal {
+      fts::FtsFileOwner::Pointer candidate, source;
+      InvertedIndexer::Ptr reader;
+      uint64_t source_bytes;
+    };
+    std::optional<ScalarSeal> scalar{};
+
+    void preserve_files() const {
+      if (indexer) {
+        indexer->preserve_files();
+      }
+      if (scalar) {
+        scalar->candidate->preserve();
+      }
+    }
   };
 
   // The collection holds write/schema exclusion across preparation, version

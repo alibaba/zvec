@@ -136,33 +136,6 @@ struct Orphan {
   uint64_t bytes;
 };
 
-// Only regular files beneath an owned directory contribute to its charge.
-// Recovery never follows links outside the retired tree.
-uint64_t DirectoryBytes(const std::filesystem::path &directory,
-                        std::error_code &error) {
-  uint64_t total = 0;
-  for (std::filesystem::recursive_directory_iterator it(directory, error), end;
-       !error && it != end; it.increment(error)) {
-    const auto type = it->symlink_status(error);
-    if (error) {
-      break;
-    }
-    if (!std::filesystem::is_regular_file(type)) {
-      continue;
-    }
-    const auto bytes = it->file_size(error);
-    if (error) {
-      break;
-    }
-    if (bytes > UINT64_MAX - total) {
-      error = std::make_error_code(std::errc::value_too_large);
-      break;
-    }
-    total += bytes;
-  }
-  return total;
-}
-
 template <class OwnsPath>
 Status Collect(const std::string &directory, const std::set<std::string> &keep,
                std::vector<Orphan> *orphans, const OwnsPath &owns_path) {
@@ -181,8 +154,9 @@ Status Collect(const std::string &directory, const std::set<std::string> &keep,
     if (!keep.count(name) && !std::filesystem::is_symlink(status) &&
         (is_directory || std::filesystem::is_regular_file(status)) &&
         owns_path(name, is_directory)) {
-      const auto bytes = is_directory ? DirectoryBytes(it->path(), error)
-                                      : it->file_size(error);
+      const auto bytes =
+          is_directory ? fts::FtsFileOwner::DirectoryBytes(it->path(), error)
+                       : it->file_size(error);
       if (error) {
         break;
       }

@@ -1043,6 +1043,30 @@ TEST_P(FtsSegmentPublicationTest,
   }
   ASSERT_TRUE(writing->Delete("0").ok());
   auto manager = std::make_shared<SegmentManager>();
+  auto old_column = writing->get_scalar_indexer("number");
+  ASSERT_TRUE(old_column);
+  std::string source_directory;
+  for (const auto &block : writing->meta()->persisted_blocks()) {
+    if (block.type() == BlockType::SCALAR_INDEX) {
+      source_directory = FileHelper::MakeInvertIndexPath(root, 0, block.id());
+    }
+  }
+  ASSERT_FALSE(source_directory.empty());
+  auto refused = manager->switch_fts_writer(
+      &writing, *versions,
+      [](uint64_t) -> Result<SegmentManager::FtsSuccessor> {
+        return tl::make_unexpected(
+            Status::InternalError("injected switch failure"));
+      });
+  ASSERT_FALSE(refused.ok());
+  EXPECT_FALSE(old_column->is_sealed());
+  // Both FTS and scalar candidates were ready; the original still accepts rows.
+  Doc extra;
+  extra.set_pk("after-failure");
+  extra.set("text", std::string("after"));
+  extra.set<int32_t>("number", -1);
+  extra.set<std::vector<float>>("vector", std::vector<float>(4, -1.0f));
+  ASSERT_TRUE(writing->insert(extra).ok());
   auto status = manager->switch_fts_writer(
       &writing, *versions,
       [&](uint64_t minimum) -> Result<SegmentManager::FtsSuccessor> {
@@ -1055,6 +1079,26 @@ TEST_P(FtsSegmentPublicationTest,
         return SegmentManager::FtsSuccessor{*next, 2};
       });
   ASSERT_TRUE(status.ok()) << status.message();
+  auto column = manager->get_segments().front()->get_scalar_indexer("number");
+  ASSERT_TRUE(column && column->is_sealed());
+  int32_t value = 2;
+  uint64_t total = 0, matching = 0;
+  ASSERT_TRUE(
+      column
+          ->evaluate_ratio(std::string(reinterpret_cast<const char *>(&value),
+                                       sizeof(value)),
+                           CompareOp::LT, &total, &matching)
+          .ok());
+  EXPECT_EQ(4u, total);
+  EXPECT_GT(matching, 0u);
+  EXPECT_TRUE(std::filesystem::is_directory(source_directory));
+  const auto charged = (*versions)->fts_retirement()->retired_bytes();
+  EXPECT_GT(charged, 0u);
+  old_column.reset();
+  (*versions)->fts_retirement()->retry();
+  EXPECT_LT((*versions)->fts_retirement()->retired_bytes(), charged);
+  EXPECT_FALSE(std::filesystem::exists(source_directory));
+  column.reset();
   writing.reset();
   manager.reset();
   ids.reset();
@@ -1398,7 +1442,8 @@ TEST_P(FtsSegmentPublicationTest,
   const auto root = path_ + "/without-fts";
   ASSERT_TRUE(FileHelper::CreateDirectory(root));
   CollectionSchema schema{"without_fts"};
-  schema.add_field(std::make_shared<FieldSchema>("number", DataType::INT32));
+  schema.add_field(std::make_shared<FieldSchema>(
+      "number", DataType::INT32, false, std::make_shared<InvertIndexParams>()));
   Version initial;
   initial.set_schema(schema);
   initial.set_enable_mmap(GetParam());
@@ -1453,6 +1498,34 @@ TEST_P(FtsSegmentPublicationTest,
   auto original = (*recovered)->get_current_version().persisted_segment_metas();
   ASSERT_EQ(1, original.size());
   EXPECT_EQ(1, original[0]->doc_count());
+
+  // A post-rename sync failure leaves the new sealed scalar DB recoverable,
+  // even when explicit authority survives the last FTS field being dropped.
+  doc.set_pk("two");
+  ASSERT_TRUE(writing->insert(doc).ok());
+  const auto previous_writer = writing->id();
+  status = manager.switch_fts_writer(
+      &writing, *versions, successor, [&](auto stage, const std::string &path) {
+        return stage == DurableFile::Stage::kDirectorySync &&
+                       path == root + "/manifest.current"
+                   ? Status::InternalError("injected uncertain authority")
+                   : Status::OK();
+      });
+  ASSERT_FALSE(status.ok());
+  ASSERT_TRUE((*versions)->requires_recovery());
+  recovered = VersionManager::Recovery(root);
+  ASSERT_TRUE(recovered) << recovered.error().message();
+  const auto persisted =
+      (*recovered)->get_current_version().persisted_segment_metas();
+  auto sealed = std::find_if(
+      persisted.begin(), persisted.end(),
+      [&](const auto &meta) { return meta->id() == previous_writer; });
+  ASSERT_NE(persisted.end(), sealed);
+  auto reopened = Segment::Open(root, schema, **sealed, ids, deletes,
+                                *recovered, SegmentOptions{true, GetParam()});
+  ASSERT_TRUE(reopened) << reopened.error().message();
+  auto column = (*reopened)->get_scalar_indexer("number");
+  ASSERT_TRUE(column && column->is_sealed());
 }
 
 TEST_P(FtsSegmentPublicationTest, WalReplayRepairsInterruptedCheckpointStats) {

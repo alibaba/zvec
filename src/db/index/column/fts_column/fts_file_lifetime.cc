@@ -49,6 +49,42 @@ FtsFileOwner::~FtsFileOwner() {
   queue_->release(this);
 }
 
+// Only regular files beneath an owned directory contribute to its charge.
+// Recovery never follows links outside the retired tree.
+uint64_t FtsFileOwner::DirectoryBytes(const std::filesystem::path &directory,
+                                      std::error_code &error) {
+  uint64_t total = 0;
+  for (std::filesystem::recursive_directory_iterator it(directory, error), end;
+       !error && it != end; it.increment(error)) {
+    const auto type = it->symlink_status(error);
+    if (error == std::errc::no_such_file_or_directory) {
+      // Background compaction can release files from a live RocksDB source.
+      error.clear();
+      continue;
+    }
+    if (error) {
+      break;
+    }
+    if (!std::filesystem::is_regular_file(type)) {
+      continue;
+    }
+    const auto bytes = it->file_size(error);
+    if (error == std::errc::no_such_file_or_directory) {
+      error.clear();
+      continue;
+    }
+    if (error) {
+      break;
+    }
+    if (bytes > UINT64_MAX - total) {
+      error = std::make_error_code(std::errc::value_too_large);
+      break;
+    }
+    total += bytes;
+  }
+  return total;
+}
+
 void FtsFileOwner::register_bytes(uint64_t bytes) {
   std::lock_guard lock(queue_->mutex_);
   auto &entry = entry_.front();

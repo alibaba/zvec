@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <filesystem>
 #include <functional>
 #include <list>
 #include <memory>
@@ -45,6 +46,8 @@ class FtsFileOwner {
   void retire() noexcept;
   // Register once the immutable file size is known, including on reopen.
   void register_bytes(uint64_t bytes);
+  static uint64_t DirectoryBytes(const std::filesystem::path &directory,
+                                 std::error_code &error);
 
  private:
   friend class FtsRetirementQueue;

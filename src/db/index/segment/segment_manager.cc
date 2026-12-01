@@ -100,9 +100,7 @@ Status SegmentManager::switch_fts_writer(
     if (versions->requires_recovery()) {
       // Recovery may select this candidate: retain both generations and the
       // empty successor, with the existing writer frozen by VersionManager.
-      if (prepared->indexer) {
-        prepared->indexer->preserve_files();
-      }
+      prepared->preserve_files();
     } else {
       discard_successor();
     }
