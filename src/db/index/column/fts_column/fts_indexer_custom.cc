@@ -13,13 +13,11 @@
 // limitations under the License.
 
 #include <algorithm>
-#include <filesystem>
 #include <set>
-#include <rocksdb/env.h>
-#include <zvec/core/framework/index_factory.h>
 #include "db/common/file_helper.h"
 #include "db/common/typedef.h"
 #include "db/index/common/manifest_codec.h"
+#include "fts_container_publication.h"
 #include "fts_indexer.h"
 #include "fts_mutable_snapshot.h"
 #include "fts_run.h"
@@ -28,20 +26,6 @@ namespace zvec {
 namespace {
 
 using Identity = fts::format::Identity;
-
-Result<Identity> NewIdentity() {
-  // Reuse RocksDB's portable UUID provider. Hash to fixed-width opaque bytes;
-  // the exclusive reservation below also prevents accidental path reuse.
-  fts::format::Sha256 hash;
-  auto status = hash.update(rocksdb::Env::Default()->GenerateUniqueId());
-  if (!status.ok()) {
-    return tl::make_unexpected(status);
-  }
-  Identity identity;
-  const auto digest = hash.digest();
-  std::copy_n(digest.begin(), identity.size(), identity.begin());
-  return identity;
-}
 
 std::string AnalysisIdentity(const FieldSchema &field) {
   std::string bytes;
@@ -166,102 +150,48 @@ Result<FtsIndexer::Ptr> FtsIndexer::PrepareGeneration(
     return tl::make_unexpected(
         Status::InvalidArgument("Invalid FTS generation target"));
   }
-  auto identity = NewIdentity();
-  if (!identity) {
-    return tl::make_unexpected(identity.error());
-  }
   CustomTarget candidate = target;
   FtsBaseDescriptor base;
-  base.base_id = *identity;
+  base.base_id = fts::NewFtsIdentity();
   base.generation = 1;
   base.row_count = target.block.doc_count();
   candidate.block.fts_base_ = base;
   const auto final_path = CustomPath(candidate);
-  const auto pending_path = final_path + ".pending";
-  const auto reservation_path = final_path + ".reserved";
-  std::error_code error;
-  if (!std::filesystem::create_directory(
-          ailego::FileHelper::PathFromUtf8(reservation_path), error)) {
-    return tl::make_unexpected(
-        Status{StatusCode::UNAVAILABLE, "Cannot reserve unique FTS path"});
+  auto published = fts::PublishFtsContainer(
+      final_path, target.enable_mmap, retirement, retirement->read_budget(),
+      temporary_bytes.value_or(UINT64_MAX), UINT32_MAX,
+      [&](fts::FtsContainerWriter *writer) -> Status {
+        fts::format::Metadata metadata;
+        metadata.base_id = base.base_id;
+        metadata.base_generation = base.generation;
+        metadata.block_id = target.block.id();
+        metadata.source_segment_id = target.segment_id;
+        metadata.row_count = base.row_count;
+        for (const auto &field : fields) {
+          fts::format::FieldMetadata field_identity;
+          field_identity.id = fts::NewFtsIdentity();
+          field_identity.incarnation = fts::NewFtsIdentity();
+          field_identity.name = field->name();
+          field_identity.analysis_identity = AnalysisIdentity(*field);
+          field_identity.dictionary_generation = 1;
+          auto result = build(std::move(field_identity), writer,
+                              static_cast<uint32_t>(metadata.fields.size()));
+          if (!result) {
+            return result.error();
+          }
+          metadata.fields.push_back(std::move(*result));
+        }
+        return writer->finish(metadata);
+      },
+      hook);
+  if (!published) {
+    return tl::make_unexpected(published.error());
   }
-  auto reservation = retirement->track(reservation_path, true, true);
-  for (const auto &path : {final_path, pending_path}) {
-    const bool exists =
-        std::filesystem::exists(ailego::FileHelper::PathFromUtf8(path), error);
-    if (error || exists) {
-      return tl::make_unexpected(
-          Status{StatusCode::UNAVAILABLE, "FTS candidate path already exists"});
-    }
-  }
-  auto pending_owner = retirement->track(pending_path, false, true);
-  auto final_owner = retirement->track(final_path, false, true);
-  if (hook) {
-    status = hook(DurableFile::Stage::kWrite, final_path);
-    if (!status.ok()) {
-      return tl::make_unexpected(status);
-    }
-  }
-  // Keep the writer's native handle inside this scope so failure cleanup and
-  // publication only run after it closes (including on Windows).
-  auto scratch = fts::FtsSpoolWorkspace::Create(
-      reservation_path, temporary_bytes.value_or(UINT64_MAX), UINT32_MAX);
-  if (!scratch) {
-    return tl::make_unexpected(scratch.error());
-  }
-  auto workspace = std::move(*scratch);
-  {
-    auto dumper = core::IndexFactory::CreateDumper("FileDumper");
-    if (!dumper || dumper->create(pending_path) != 0) {
-      return tl::make_unexpected(
-          Status{StatusCode::UNAVAILABLE, "Cannot create FTS candidate"});
-    }
-    auto writer = fts::FtsContainerWriter::Create(dumper, 4096, workspace);
-    if (!writer) {
-      return tl::make_unexpected(writer.error());
-    }
-    fts::format::Metadata metadata;
-    metadata.base_id = base.base_id;
-    metadata.base_generation = base.generation;
-    metadata.block_id = target.block.id();
-    metadata.source_segment_id = target.segment_id;
-    metadata.row_count = base.row_count;
-    for (const auto &field : fields) {
-      fts::format::FieldMetadata field_identity;
-      auto id = NewIdentity();
-      auto incarnation = NewIdentity();
-      if (!id || !incarnation) {
-        return tl::make_unexpected(!id ? id.error() : incarnation.error());
-      }
-      field_identity.id = *id;
-      field_identity.incarnation = *incarnation;
-      field_identity.name = field->name();
-      field_identity.analysis_identity = AnalysisIdentity(*field);
-      field_identity.dictionary_generation = 1;
-      auto result = build(std::move(field_identity), writer->get(),
-                          static_cast<uint32_t>(metadata.fields.size()));
-      if (!result) {
-        return tl::make_unexpected(result.error());
-      }
-      metadata.fields.push_back(std::move(*result));
-    }
-    status = (*writer)->finish(metadata);
-    if (!status.ok()) {
-      return tl::make_unexpected(status);
-    }
-  }
-  // The generation is private until its descriptor reaches the manifest.
-  // Open readers on the final name after closing the writer and renaming it.
-  auto published = DurableFile::PublishPrepared(pending_path, final_path, hook);
-  if (!published.status.ok()) {
-    // No manifest can reference this private candidate yet. Even a data-file
-    // rename with uncertain directory sync is safe to discard here.
-    return tl::make_unexpected(published.status);
-  }
-  auto prepared = OpenCustomFile(candidate, fields, final_path, final_owner,
-                                 retirement->read_budget(), true);
+  auto prepared = AttachCustomReader(candidate, fields, final_path,
+                                     std::move(published->owner),
+                                     std::move(published->reader), true);
   if (prepared) {
-    (*prepared)->spool_stats_ = workspace->stats();
+    (*prepared)->spool_stats_ = published->stats;
   }
   return prepared;
 }
@@ -459,21 +389,9 @@ Result<FtsIndexer::Ptr> FtsIndexer::OpenCustom(
     return tl::make_unexpected(
         Status::InvalidArgument("Missing custom FTS reference"));
   }
-  const auto path = CustomPath(target);
-  return OpenCustomFile(target, fields, path,
-                        retirement->track(path, false, false),
-                        retirement->read_budget(), false);
-}
-
-Result<FtsIndexer::Ptr> FtsIndexer::OpenCustomFile(
-    const CustomTarget &target, const FieldSchemaPtrList &fields,
-    const std::string &path, fts::FtsFileOwner::Pointer owner,
-    const std::shared_ptr<fts::FtsReadBudget> &budget, bool candidate) {
   auto status = ValidateFields(target, fields);
-  if (!status.ok() || !target.block.fts_base_) {
-    return tl::make_unexpected(
-        status.ok() ? Status::InvalidArgument("Missing custom FTS descriptor")
-                    : status);
+  if (!status.ok()) {
+    return tl::make_unexpected(status);
   }
   const auto &base = *target.block.fts_base_;
   if (base.format_version != fts::format::kContainerVersion ||
@@ -482,12 +400,23 @@ Result<FtsIndexer::Ptr> FtsIndexer::OpenCustomFile(
     return tl::make_unexpected(
         Status::NotSupported("Unsupported custom FTS descriptor"));
   }
-  auto container =
-      fts::FtsContainerReader::Open(path, target.enable_mmap, budget, owner);
+  const auto path = CustomPath(target);
+  auto owner = retirement->track(path, false, false);
+  auto container = fts::FtsContainerReader::Open(
+      path, target.enable_mmap, retirement->read_budget(), owner);
   if (!container) {
     return tl::make_unexpected(container.error());
   }
-  const auto &metadata = (*container)->metadata();
+  return AttachCustomReader(target, fields, path, std::move(owner),
+                            std::move(*container), false);
+}
+
+Result<FtsIndexer::Ptr> FtsIndexer::AttachCustomReader(
+    const CustomTarget &target, const FieldSchemaPtrList &fields,
+    const std::string &path, fts::FtsFileOwner::Pointer owner,
+    fts::FtsContainerReader::Pointer container, bool candidate) {
+  const auto &base = *target.block.fts_base_;
+  const auto &metadata = container->metadata();
   if (metadata.parent_row_begin || base.generation == 0 ||
       base.row_count != target.block.doc_count() ||
       metadata.base_id != base.base_id ||
@@ -496,7 +425,7 @@ Result<FtsIndexer::Ptr> FtsIndexer::OpenCustomFile(
       metadata.source_segment_id != target.segment_id ||
       metadata.row_count != base.row_count ||
       metadata.fields.size() != fields.size() ||
-      (!candidate && (*container)->metadata_digest() != base.metadata_digest)) {
+      (!candidate && container->metadata_digest() != base.metadata_digest)) {
     return tl::make_unexpected(
         Status::InternalError("Custom FTS identity mismatch"));
   }
@@ -505,10 +434,10 @@ Result<FtsIndexer::Ptr> FtsIndexer::OpenCustomFile(
   // without a second complete pass over postings, positions and doc lengths.
   auto result = std::make_shared<FtsIndexer>(path);
   result->file_owner_ = std::move(owner);
-  result->container_ = *container;
+  result->container_ = container;
   result->custom_block_ = target.block;
   result->custom_block_->fts_base_->metadata_digest =
-      (*container)->metadata_digest();
+      container->metadata_digest();
   for (size_t ordinal = 0; ordinal < metadata.fields.size(); ++ordinal) {
     const auto &persisted = metadata.fields[ordinal];
     auto field = std::find_if(
@@ -519,7 +448,7 @@ Result<FtsIndexer::Ptr> FtsIndexer::OpenCustomFile(
       return tl::make_unexpected(
           Status::InternalError("Custom FTS analysis identity mismatch"));
     }
-    auto reader = fts::FtsFieldReader::Open(*container, ordinal);
+    auto reader = fts::FtsFieldReader::Open(container, ordinal);
     if (!reader) {
       return tl::make_unexpected(reader.error());
     }

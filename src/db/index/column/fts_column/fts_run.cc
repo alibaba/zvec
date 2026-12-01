@@ -16,10 +16,10 @@
 #include <algorithm>
 #include <filesystem>
 #include <rocksdb/env.h>
-#include <zvec/core/framework/index_factory.h>
 #include "db/common/durable_file.h"
 #include "db/common/file_helper.h"
 #include "fts_active_buffer.h"
+#include "fts_container_publication.h"
 
 namespace zvec::fts {
 namespace {
@@ -127,7 +127,8 @@ Result<uint32_t> ValidateField(uint64_t segment, uint32_t block, uint32_t begin,
 }  // namespace
 
 format::Identity NewFtsIdentity() {
-  // The same portable UUID provider is used for immutable sealed generations.
+  // Hash the portable RocksDB UUID into a fixed-width ID for runs and sealed
+  // generations. Exclusive publication also protects the final path from reuse.
   format::Sha256 hash;
   hash.update(rocksdb::Env::Default()->GenerateUniqueId());
   return IdentityPrefix(hash.digest());
@@ -218,89 +219,49 @@ Result<FtsRun::Ptr> FtsRun::WriteFields(
   descriptor.parent_begin = parent_begin;
   const auto path = FileHelper::MakeFtsRunPath(
       segment_path, block_id, descriptor.generation, descriptor.id);
-  const auto reservation = path + ".reserved";
-  const auto pending = path + ".pending";
+  auto published = PublishFtsContainer(
+      path, mmap, retirement, read_budget, temporary_bytes, 16,
+      [&](FtsContainerWriter *writer) -> Status {
+        format::Metadata metadata;
+        metadata.required_features = format::kRunLocalDocids;
+        metadata.base_id = descriptor.id;
+        metadata.base_generation = descriptor.generation;
+        metadata.source_segment_id = segment_id;
+        metadata.block_id = block_id;
+        metadata.parent_row_begin = parent_begin;
+        for (uint32_t f = 0; f < field_count; ++f) {
+          uint32_t rows = 0;
+          auto written = write_field(f, writer, &rows);
+          if (!written) {
+            return written.error();
+          }
+          if (!rows || (f && rows != descriptor.rows) ||
+              !format::ValidRange(parent_begin, rows, UINT32_MAX)) {
+            return Status::InvalidArgument("Invalid run field coverage");
+          }
+          descriptor.rows = rows;
+          metadata.row_count = rows;
+          metadata.fields.push_back(std::move(*written));
+        }
+        return writer->finish(metadata);
+      });
+  if (!published) {
+    return tl::make_unexpected(published.error());
+  }
   std::error_code error;
-  if (!std::filesystem::create_directory(
-          ailego::FileHelper::PathFromUtf8(reservation), error)) {
-    return tl::make_unexpected(
-        Status{StatusCode::UNAVAILABLE, "Cannot reserve FTS run"});
-  }
-  auto reserved_owner = retirement->track(reservation, true, true);
-  for (const auto &name : {path, pending}) {
-    bool exists =
-        std::filesystem::exists(ailego::FileHelper::PathFromUtf8(name), error);
-    if (error || exists) {
-      return tl::make_unexpected(
-          Status{StatusCode::UNAVAILABLE, "FTS run path exists"});
-    }
-  }
-  auto owner = retirement->track(path, false, true);
-  auto pending_owner = retirement->track(pending, false, true);
-  auto scratch = FtsSpoolWorkspace::Create(reservation, temporary_bytes, 16);
-  if (!scratch) {
-    return tl::make_unexpected(scratch.error());
-  }
-  auto workspace = std::move(*scratch);
-  {
-    auto dumper = core::IndexFactory::CreateDumper("FileDumper");
-    if (!dumper || dumper->create(pending) != 0) {
-      return tl::make_unexpected(
-          Status{StatusCode::UNAVAILABLE, "Cannot create FTS run"});
-    }
-    auto writer =
-        FtsContainerWriter::Create(std::move(dumper), 4096, workspace);
-    if (!writer) {
-      return tl::make_unexpected(writer.error());
-    }
-    format::Metadata metadata;
-    metadata.required_features = format::kRunLocalDocids;
-    metadata.base_id = descriptor.id;
-    metadata.base_generation = descriptor.generation;
-    metadata.source_segment_id = segment_id;
-    metadata.block_id = block_id;
-    metadata.parent_row_begin = parent_begin;
-    for (uint32_t f = 0; f < field_count; ++f) {
-      uint32_t rows = 0;
-      auto written = write_field(f, writer->get(), &rows);
-      if (!written) {
-        return tl::make_unexpected(written.error());
-      }
-      if (!rows || (f && rows != descriptor.rows) ||
-          !format::ValidRange(parent_begin, rows, UINT32_MAX)) {
-        return tl::make_unexpected(
-            Status::InvalidArgument("Invalid run field coverage"));
-      }
-      descriptor.rows = rows;
-      metadata.row_count = rows;
-      metadata.fields.push_back(std::move(*written));
-    }
-    auto status = (*writer)->finish(metadata);
-    if (!status.ok()) {
-      return tl::make_unexpected(status);
-    }
-  }
-  auto published = DurableFile::PublishPrepared(pending, path);
-  if (!published.status.ok()) {
-    return tl::make_unexpected(published.status);
-  }
-  auto file = FtsContainerReader::Open(path, mmap, read_budget, owner);
-  if (!file) {
-    return tl::make_unexpected(file.error());
-  }
   descriptor.file_size =
       std::filesystem::file_size(ailego::FileHelper::PathFromUtf8(path), error);
   if (error) {
     return tl::make_unexpected(
         Status{StatusCode::UNAVAILABLE, "Cannot stat prepared FTS run"});
   }
-  descriptor.metadata_digest = (*file)->metadata_digest();
-  auto run =
-      OpenFile(path, std::move(*file), segment_id, block_id, descriptor, owner);
+  descriptor.metadata_digest = published->reader->metadata_digest();
+  auto run = OpenFile(path, std::move(published->reader), segment_id, block_id,
+                      descriptor, std::move(published->owner));
   if (!run) {
     return run;
   }
-  (*run)->spool_stats_ = workspace->stats();
+  (*run)->spool_stats_ = published->stats;
   return run;
 }
 

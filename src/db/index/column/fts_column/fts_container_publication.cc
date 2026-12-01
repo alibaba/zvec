@@ -1,0 +1,64 @@
+// Copyright 2025-present the zvec project
+// SPDX-License-Identifier: Apache-2.0
+#include "fts_container_publication.h"
+#include <zvec/ailego/utility/file_helper.h>
+#include <zvec/core/framework/index_factory.h>
+
+namespace zvec::fts {
+
+Result<PublishedFtsContainer> PublishFtsContainer(
+    const std::string &path, bool mmap,
+    const FtsRetirementQueue::Pointer &retirement,
+    const std::shared_ptr<FtsReadBudget> &read_budget, uint64_t temporary_bytes,
+    uint32_t max_spools,
+    const std::function<Status(FtsContainerWriter *)> &encode,
+    const DurableFile::Hook &hook) {
+  auto workspace = FtsSpoolWorkspace::Create(
+      ailego::FileHelper::PathFromUtf8(path).parent_path().u8string(),
+      temporary_bytes, max_spools);
+  if (!workspace) {
+    return tl::make_unexpected(workspace.error());
+  }
+  const auto pending = (*workspace)->directory() + "/container.pending";
+  if (hook) {
+    auto status = hook(DurableFile::Stage::kWrite, path);
+    if (!status.ok()) {
+      return tl::make_unexpected(status);
+    }
+  }
+  // Close the writer before renaming or opening the published name on Windows.
+  {
+    auto dumper = core::IndexFactory::CreateDumper("FileDumper");
+    if (!dumper || dumper->create(pending) != 0) {
+      return tl::make_unexpected(
+          Status{StatusCode::UNAVAILABLE, "Cannot create FTS candidate"});
+    }
+    auto writer =
+        FtsContainerWriter::Create(std::move(dumper), 4096, *workspace);
+    if (!writer) {
+      return tl::make_unexpected(writer.error());
+    }
+    auto status = encode(writer->get());
+    if (!status.ok()) {
+      return tl::make_unexpected(status);
+    }
+  }
+  auto published = DurableFile::PublishNew(pending, path, hook);
+  if (!published.renamed) {
+    return tl::make_unexpected(published.status);
+  }
+  // Even an uncertain directory sync leaves a private, unreferenced file.
+  // Acquire ownership only after exclusive publication has claimed the name.
+  auto owner = retirement->track(path, false, true);
+  if (!published.status.ok()) {
+    return tl::make_unexpected(published.status);
+  }
+  auto reader = FtsContainerReader::Open(path, mmap, read_budget, owner);
+  if (!reader) {
+    return tl::make_unexpected(reader.error());
+  }
+  return PublishedFtsContainer{std::move(owner), std::move(*reader),
+                               (*workspace)->stats()};
+}
+
+}  // namespace zvec::fts

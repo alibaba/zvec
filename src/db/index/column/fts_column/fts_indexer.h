@@ -191,10 +191,10 @@ class FtsIndexer {
   Status open(const FieldSchemaPtrList &fts_fields, bool create,
               bool read_only);
 
-  static Result<Ptr> OpenCustomFile(
+  static Result<Ptr> AttachCustomReader(
       const CustomTarget &target, const FieldSchemaPtrList &fields,
       const std::string &path, fts::FtsFileOwner::Pointer owner,
-      const std::shared_ptr<fts::FtsReadBudget> &budget, bool candidate);
+      fts::FtsContainerReader::Pointer container, bool candidate);
 
 
   std::string working_dir_;

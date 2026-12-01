@@ -548,6 +548,28 @@ TEST_F(FtsGenerationTest,
   }
 }
 
+TEST_F(FtsGenerationTest, PublicationCollisionPreservesTheExistingFile) {
+  auto retirement = fts::FtsRetirementQueue::Create();
+  std::string occupied;
+  auto result = source_->prepare_custom(
+      target(), fields_, retirement, [&](auto stage, const std::string &path) {
+        if (stage == DurableFile::Stage::kRename) {
+          occupied = path;
+          std::ofstream(path) << "another generation";
+        }
+        return Status::OK();
+      });
+  ASSERT_FALSE(result);
+  ASSERT_FALSE(occupied.empty());
+  retirement->retry();
+  std::string contents;
+  std::ifstream input(occupied);
+  ASSERT_TRUE(std::getline(input, contents));
+  EXPECT_EQ("another generation", contents);
+  EXPECT_TRUE(std::filesystem::is_empty(
+      std::filesystem::path(occupied).parent_path() / ".fts-tmp"));
+}
+
 TEST_F(FtsGenerationTest, FailedPublicationKeepsSourceWritableAndRetryable) {
   auto retirement = fts::FtsRetirementQueue::Create();
   uint32_t rows = 3;
@@ -565,9 +587,10 @@ TEST_F(FtsGenerationTest, FailedPublicationKeepsSourceWritableAndRetryable) {
           });
       ASSERT_FALSE(failed.has_value());
       ASSERT_FALSE(output.empty());
-      for (const auto &suffix : {"", ".pending", ".reserved"}) {
-        EXPECT_FALSE(std::filesystem::exists(output + suffix));
-      }
+      EXPECT_FALSE(std::filesystem::exists(output));
+      const auto scratch =
+          std::filesystem::path(output).parent_path() / ".fts-tmp";
+      EXPECT_TRUE(std::filesystem::is_empty(scratch));
       ASSERT_TRUE(source_->insert("title", rows++, "beta").ok());
       ASSERT_TRUE(source_->flush().ok());
       auto retry =
