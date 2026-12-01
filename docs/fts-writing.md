@@ -16,7 +16,7 @@ writer 在追加数据库 WAL 前完成整行所有 FTS 字段的分词和资源
 
 ## Flush、checkpoint 与封存
 
-flush 轮换 active 后，将冻结的数据提交给进程内独立的 FTS 编码线程池。该池最多使用两个工作线程，排队作业达到 16 个时返回可重试的资源错误。每个 writer 分别限制一个 flush 和一个 merge 作业。run 数达到硬上限时，前台等待合并完成。关闭 writer 会等待未完成的文件操作。
+flush 轮换 active 后，将冻结的数据提交给进程内独立的 FTS 编码线程池。该池最多使用两个工作线程。已有 16 个作业排队时，提交线程会阻塞，直到工作线程取走一个作业并释放队列空位。这段等待计入触发提交的写入或 flush 延迟。每个 writer 分别限制一个 flush 和一个 merge 作业。run 数达到硬上限时，前台等待合并完成。关闭 writer 会等待未完成的文件操作。
 
 checkpoint 提交的 manifest 绑定 run 列表、行号上界、schema 和下一代 WAL。提交成功后才退休旧 epoch 与 run，已有读者可以继续使用原文件。准备失败时保留上一版 checkpoint。提交结果不确定时，通过重开解析已生效的版本。
 
