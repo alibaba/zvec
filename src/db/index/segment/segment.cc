@@ -2757,7 +2757,7 @@ Status SegmentImpl::flush_checkpoint(bool durable) {
     successor_epoch = *next;
   }
   bool committed = false;
-  fts::FtsFileOwner::Pointer next_owner, old_owner;
+  fts::FtsFileOwner::Pointer next_owner, old_owner, delete_candidate;
   WalFilePtr next_wal;
   // Once forward components are being finalized, a failed V2 checkpoint
   // cannot keep accepting writes against its partially advanced in-memory
@@ -2842,6 +2842,8 @@ Status SegmentImpl::flush_checkpoint(bool durable) {
         }
       }
       delete_snapshot_path_suffix = suffix;
+      delete_candidate = version_manager_->fts_retirement()->track(
+          delete_store_path, false, true);
       s = delete_store_->prepare_snapshot(delete_store_path);
       CHECK_RETURN_STATUS(s);
     }
@@ -2888,6 +2890,9 @@ Status SegmentImpl::flush_checkpoint(bool durable) {
   // update version and flush
   s = update_version(delete_snapshot_path_suffix);
   if (!s.ok()) {
+    if (delete_candidate && version_manager_->requires_recovery()) {
+      delete_candidate->preserve();
+    }
     if (epoch && version_manager_->requires_recovery()) {
       // The new authority may already have been renamed.
       next_owner->preserve();

@@ -977,6 +977,8 @@ TEST_P(FtsSegmentPublicationTest,
   std::filesystem::rename(forward + ".held", forward, error);
   ASSERT_FALSE(error);
   ASSERT_FALSE(failed.has_value());
+  EXPECT_FALSE(std::filesystem::exists(
+      FileHelper::MakeFilePath(path_, FileID::DELETE_FILE, 1)));
   auto retry = segment_->prepare_fts_seal();
   ASSERT_TRUE(retry.has_value()) << retry.error().message();
   auto version = versions_->get_current_version();
