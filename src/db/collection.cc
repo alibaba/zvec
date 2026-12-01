@@ -209,6 +209,7 @@ class CollectionImpl : public Collection {
 
   Status recover_idmap_and_delete_store();
 
+  void reclaim_before_wal_replay(const Version &version);
   void cleanup_orphan_segment_dirs(const Version &version);
 
   Status acquire_file_lock(bool create = false);
@@ -2953,6 +2954,7 @@ Status CollectionImpl::recovery(
   version_manager_->select_fts_runs(v.use_fts_runs());
   schema_ = std::make_shared<CollectionSchema>(v.schema());
   options_.enable_mmap_ = v.enable_mmap();
+  // Recover the ID map and delete store before opening their segments.
   s = recover_idmap_and_delete_store();
   CHECK_RETURN_STATUS(s);
 
@@ -2960,23 +2962,6 @@ Status CollectionImpl::recovery(
   segment_manager_ = std::make_shared<SegmentManager>();
 
   auto segment_metas = v.persisted_segment_metas();
-
-  if (!options_.read_only_) {
-    // Replay can start new encoding jobs. Clear abandoned private scratch
-    // under the exclusive collection lock before opening any segment.
-    auto clear_scratch = [&](const auto &meta) {
-      auto status = fts::FtsTempDirectory::RemoveAbandoned(
-          FileHelper::MakeSegmentPath(path_, meta->id()));
-      if (!status.ok()) {
-        LOG_WARN("Recovery deferred private FTS scratch cleanup: %s",
-                 status.message().c_str());
-      }
-    };
-    for (const auto &meta : segment_metas) {
-      clear_scratch(meta);
-    }
-    clear_scratch(v.writing_segment_meta());
-  }
 
   SegmentOptions seg_options;
   seg_options.read_only_ = true;
@@ -2994,10 +2979,16 @@ Status CollectionImpl::recovery(
   seg_options.read_only_ = options_.read_only_;
   seg_options.max_buffer_size_ = options_.max_buffer_size_;
 
+  Segment::WalReplayHooks hooks;
+  hooks.after_record = on_replayed;
+  if (!options_.read_only_) {
+    hooks.before_replay = [&] { reclaim_before_wal_replay(v); };
+  }
+
   // recover writing segment
   auto writing_segment =
       Segment::Open(path_, *schema_, *v.writing_segment_meta(), id_map_,
-                    delete_store_, version_manager_, seg_options, on_replayed);
+                    delete_store_, version_manager_, seg_options, hooks);
   if (!writing_segment) {
     return writing_segment.error();
   }
@@ -3005,18 +2996,6 @@ Status CollectionImpl::recovery(
   writing_segment_ = writing_segment.value();
   segment_id_allocator_.store(v.next_segment_id());
 
-  if (!options_.read_only_) {
-    // Reclaim crash leftovers only after every committed segment and its WAL
-    // have opened successfully, while still holding the exclusive file lock.
-    cleanup_orphan_segment_dirs(v);
-    auto cleanup = version_manager_->reclaim_unreferenced_files();
-    if (!cleanup.ok()) {
-      LOG_WARN("Recovery deferred unreferenced FTS files: %s",
-               cleanup.message().c_str());
-    }
-  }
-
-  // recover id map & delete store
   return Status::OK();
 }
 
@@ -3046,6 +3025,30 @@ Status CollectionImpl::recover_idmap_and_delete_store() {
   }
 
   return Status::OK();
+}
+
+void CollectionImpl::reclaim_before_wal_replay(const Version &version) {
+  // The exclusive collection lock is held. The committed segments and WAL
+  // have been validated and replay has not started any encoder jobs.
+  auto clear_scratch = [&](const auto &meta) {
+    auto status = fts::FtsTempDirectory::RemoveAbandoned(
+        FileHelper::MakeSegmentPath(path_, meta->id()));
+    if (!status.ok()) {
+      LOG_WARN("Recovery deferred private FTS scratch cleanup: %s",
+               status.message().c_str());
+    }
+  };
+  for (const auto &meta : version.persisted_segment_metas()) {
+    clear_scratch(meta);
+  }
+  clear_scratch(version.writing_segment_meta());
+
+  cleanup_orphan_segment_dirs(version);
+  auto cleanup = version_manager_->reclaim_unreferenced_files();
+  if (!cleanup.ok()) {
+    LOG_WARN("Recovery deferred unreferenced FTS files: %s",
+             cleanup.message().c_str());
+  }
 }
 
 // Removes segment directories that `version` does not reference: numeric

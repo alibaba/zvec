@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <set>
 #include <string_view>
+#include <zvec/ailego/logger/logger.h>
 #include "db/common/file_helper.h"
 #include "db/index/column/fts_column/fts_file_lifetime.h"
 #include "version_manager.h"
@@ -231,6 +232,19 @@ Status VersionManager::reclaim_unreferenced_files() {
     }
   }
   for (const auto &orphan : orphans) {
+    std::string_view name = orphan.path;
+    if (StripSuffix(&name, ".pending")) {
+      // A manifest writer reuses this private staging name without a reader
+      // pin. Only try it during startup; a later unlink could hit a new write.
+      std::error_code error;
+      std::filesystem::remove(ailego::FileHelper::PathFromUtf8(orphan.path),
+                              error);
+      if (error) {
+        LOG_WARN("Cannot clear manifest staging file %s: %s",
+                 orphan.path.c_str(), error.message().c_str());
+      }
+      continue;
+    }
     auto owner = fts_retirement_->track(orphan.path, orphan.directory, true);
     owner->register_bytes(orphan.bytes);
     owner->retire();

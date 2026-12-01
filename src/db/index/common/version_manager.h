@@ -264,8 +264,9 @@ class VersionManager {
   Status commit(const Version &candidate, const DurableFile::Hook &hook = {});
 
   // Caller holds the exclusive collection file lock and has successfully
-  // recovered all committed stores. Never call during active preparation or
-  // from a read-only open. Unknown names and symlinks are left untouched.
+  // validated the committed stores and WAL. Never call during active
+  // preparation or from a read-only open. Unknown names and symlinks are left
+  // untouched.
   Status reclaim_unreferenced_files();
 
   // A rename whose directory sync failed may already be authoritative.

@@ -78,12 +78,21 @@ class Segment {
                                    const SegmentOptions &options,
                                    bool first_fts = false);
 
-  static Result<Ptr> Open(
-      const std::string &path, const CollectionSchema &schema,
-      const SegmentMeta &segment_meta, const IDMap::Ptr &id_map,
-      const DeleteStore::Ptr &delete_store,
-      const VersionManager::Ptr &version_manager, const SegmentOptions &options,
-      const std::function<void(uint64_t)> &on_replayed = {});
+  struct WalReplayHooks {
+    // Writable collection recovery may reclaim abandoned outputs after all
+    // committed stores and WAL frames validate, before replay starts writers.
+    std::function<void()> before_replay;
+    std::function<void(uint64_t)> after_record;
+  };
+
+  static Result<Ptr> Open(const std::string &path,
+                          const CollectionSchema &schema,
+                          const SegmentMeta &segment_meta,
+                          const IDMap::Ptr &id_map,
+                          const DeleteStore::Ptr &delete_store,
+                          const VersionManager::Ptr &version_manager,
+                          const SegmentOptions &options,
+                          const WalReplayHooks &hooks = {});
 
   virtual SegmentID id() const = 0;
 

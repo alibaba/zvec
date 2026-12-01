@@ -312,8 +312,7 @@ class SegmentImpl : public Segment,
   Status drop_column(const std::string &column_name) override;
 
  public:
-  Status Open(const SegmentOptions &options,
-              const std::function<void(uint64_t)> &on_replayed = {});
+  Status Open(const SegmentOptions &options, const WalReplayHooks &hooks = {});
   Status create(const SegmentOptions &options, uint64_t min_doc_id,
                 bool first_fts);
 
@@ -385,7 +384,7 @@ class SegmentImpl : public Segment,
                         PublicationLock *collection = nullptr);
   Status apply_logged(Doc &doc);
 
-  Status recover(const std::function<void(uint64_t)> &on_replayed);
+  Status recover(const WalReplayHooks &hooks);
   Status open_wal_file();
   Status check_writable() const;
   Status append_wal(const Doc &doc);
@@ -609,7 +608,7 @@ bool SegmentImpl::SegmentIndexFilter::is_filtered(uint64_t id) const {
 }
 
 Status SegmentImpl::Open(const SegmentOptions &options,
-                         const std::function<void(uint64_t)> &on_replayed) {
+                         const WalReplayHooks &hooks) {
   options_ = options;
   options_.enable_mmap_ = version_manager_->get_current_version().enable_mmap();
 
@@ -648,7 +647,7 @@ Status SegmentImpl::Open(const SegmentOptions &options,
     block_id_allocator_ = max_block_id + 1;
 
     // recover writing block
-    s = recover(on_replayed);
+    s = recover(hooks);
     CHECK_RETURN_STATUS(s);
   } else {
     // Update block_id_allocator_
@@ -5261,7 +5260,7 @@ Status SegmentImpl::retire_legacy_upsert_rows(
   return Status::OK();
 }
 
-Status SegmentImpl::recover(const std::function<void(uint64_t)> &on_replayed) {
+Status SegmentImpl::recover(const WalReplayHooks &hooks) {
   // recover mem block meta
   const auto mem_block = segment_meta_->writing_forward_block().value();
   doc_id_allocator_.store(mem_block.min_doc_id());
@@ -5280,6 +5279,9 @@ Status SegmentImpl::recover(const std::function<void(uint64_t)> &on_replayed) {
     }
     LOG_INFO("WAL recovery skipped: no WAL file exists [%s]",
              wal_file_path.c_str());
+    if (!options_.read_only_ && hooks.before_replay) {
+      hooks.before_replay();
+    }
     return Status::OK();
   }
 
@@ -5366,9 +5368,9 @@ Status SegmentImpl::recover(const std::function<void(uint64_t)> &on_replayed) {
     }
     return doc;
   };
-  if (epoch && recover_wal_file->has_record()) {
-    // A corrupt complete record must fail before an earlier valid record can
-    // mutate the shared ID map or a forward block. Hold one frame at a time.
+  if ((epoch || hooks.before_replay) && recover_wal_file->has_record()) {
+    // Validate every complete frame before recovery removes files or an
+    // earlier operation mutates the shared ID map or a forward block.
     uint64_t sequence = 0, next_id = doc_id_allocator_.load();
     size_t row = doc_ids_.size();
     while (true) {
@@ -5383,6 +5385,9 @@ Status SegmentImpl::recover(const std::function<void(uint64_t)> &on_replayed) {
       if (!doc) {
         return doc.error();
       }
+      if ((*doc)->get_operator() > Operator::DELETE) {
+        return Status::InvalidArgument("Unknown WAL operator");
+      }
       if ((*doc)->get_operator() != Operator::DELETE) {
         ++next_id;
         ++row;
@@ -5391,6 +5396,9 @@ Status SegmentImpl::recover(const std::function<void(uint64_t)> &on_replayed) {
     if (recover_wal_file->prepare_for_read() != 0) {
       return Status::InternalError("Cannot rewind validated WAL");
     }
+  }
+  if (hooks.before_replay) {
+    hooks.before_replay();
   }
   while (true) {
     auto record = recover_wal_file->next_checked();
@@ -5468,8 +5476,8 @@ Status SegmentImpl::recover(const std::function<void(uint64_t)> &on_replayed) {
     }
 
     recovered_doc_count[static_cast<size_t>(doc->get_operator())]++;
-    if (on_replayed) {
-      on_replayed(total_recovered_doc_count);
+    if (hooks.after_record) {
+      hooks.after_record(total_recovered_doc_count);
     }
   }
 
@@ -5812,12 +5820,14 @@ Result<Segment::Ptr> Segment::CreateAndOpen(
   return segment;
 }
 
-Result<Segment::Ptr> Segment::Open(
-    const std::string &path, const CollectionSchema &schema,
-    const SegmentMeta &segment_meta, const IDMap::Ptr &id_map,
-    const DeleteStore::Ptr &delete_store,
-    const VersionManager::Ptr &version_manager, const SegmentOptions &options,
-    const std::function<void(uint64_t)> &on_replayed) {
+Result<Segment::Ptr> Segment::Open(const std::string &path,
+                                   const CollectionSchema &schema,
+                                   const SegmentMeta &segment_meta,
+                                   const IDMap::Ptr &id_map,
+                                   const DeleteStore::Ptr &delete_store,
+                                   const VersionManager::Ptr &version_manager,
+                                   const SegmentOptions &options,
+                                   const WalReplayHooks &hooks) {
   auto segment = std::shared_ptr<SegmentImpl>(new SegmentImpl(
       path, schema, segment_meta, id_map, delete_store, version_manager));
 
@@ -5828,7 +5838,7 @@ Result<Segment::Ptr> Segment::Open(
         "Segment open failed: segment path not found [", segment_path, "]"));
   }
 
-  auto s = segment->Open(options, on_replayed);
+  auto s = segment->Open(options, hooks);
   CHECK_RETURN_STATUS_EXPECTED(s);
 
   return segment;
