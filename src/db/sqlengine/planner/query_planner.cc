@@ -470,10 +470,6 @@ Result<PlanInfo::Ptr> QueryPlanner::forward_scan(
     Segment::Ptr seg, QueryInfo::Ptr query_info,
     std::unique_ptr<arrow::compute::Expression> forward_filter) {
   auto reader = seg->scan(query_info->get_all_fetched_scalar_field_names());
-  if (!reader) {
-    return tl::make_unexpected(
-        Status::InternalError("Failed to create forward scan reader"));
-  }
   auto schema = reader->schema();
   ac::Declaration node{
       "record_batch_reader_source",
