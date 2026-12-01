@@ -545,7 +545,7 @@ TEST(ActiveBufferTest, RefusedFlushAndMergeAreRetryableAtTheHardRunLimit) {
   }
   ASSERT_TRUE((*writer)->flush().ok());
   FtsIndexer::CustomTarget target{
-      path, 1, {2, BlockType::FTS_INDEX, 0, 0, 1, {"body"}}, true};
+      path, 1, {1, BlockType::FTS_INDEX, 0, 0, 1, {"body"}}, true};
   {
     auto held = options.memory->reserve_job(FtsWriteBudget::Part::Merge);
     ASSERT_TRUE(held);
@@ -553,7 +553,8 @@ TEST(ActiveBufferTest, RefusedFlushAndMergeAreRetryableAtTheHardRunLimit) {
     ASSERT_FALSE(sealed);
     EXPECT_EQ(sealed.error().code(), StatusCode::RESOURCE_EXHAUSTED);
   }
-  ASSERT_TRUE((*writer)->seal(target));
+  auto sealed = (*writer)->seal(target);
+  ASSERT_TRUE(sealed) << sealed.error().message();
   insert();
   ASSERT_TRUE((*writer)->flush().ok());
   insert();
