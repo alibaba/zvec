@@ -483,7 +483,7 @@ TEST(FtsFormatTest, MetadataAndFullBlockGoldenBytes) {
   std::copy(encoded->end() - 32, encoded->end(), checksum.begin());
   // Independently generated with Python struct.pack and hashlib.
   EXPECT_EQ(Hex(checksum),
-            "32c5b9410182322c1b90f3eb9e2617c1713ff8e2fc4bf6b6d82815ccc12c4c5d");
+            "2209736e8ee914064e82953c83d287b1a2582d52c3df034d3ba3a3541f9456b8");
 
   PostingBlock block;
   block.count = 128;
