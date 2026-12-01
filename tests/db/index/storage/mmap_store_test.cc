@@ -14,9 +14,11 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <new>
 #include <thread>
 #include <arrow/api.h>
 #include <arrow/result.h>
@@ -33,6 +35,53 @@
 #include "utils/utils.h"
 
 using namespace zvec;
+
+namespace {
+const std::thread::id allocation_failure_thread = std::this_thread::get_id();
+std::atomic<bool> allocation_failure_enabled{false};
+MmapForwardStore *allocation_failure_store = nullptr;
+size_t fail_map_allocation = 0;
+size_t map_allocations = 0;
+}  // namespace
+
+void *operator new(size_t size) {
+  if (allocation_failure_enabled.load(std::memory_order_relaxed) &&
+      std::this_thread::get_id() == allocation_failure_thread) {
+    const auto &store = *allocation_failure_store;
+    // The list node has already been linked. Only map insertion allocations
+    // occur before its matching cache entry is published.
+    const bool inserting =
+        store.paged_ipc_ ? store.page_lru_.size() > store.pages_.size()
+                         : store.ipc_lru_.size() > store.ipc_cache_.size();
+    if (inserting && ++map_allocations == fail_map_allocation) {
+      allocation_failure_store = nullptr;
+      allocation_failure_enabled.store(false, std::memory_order_relaxed);
+      throw std::bad_alloc();
+    }
+  }
+  if (void *memory = std::malloc(size ? size : 1)) return memory;
+  throw std::bad_alloc();
+}
+
+void *operator new[](size_t size) {
+  return ::operator new(size);
+}
+
+void operator delete(void *memory) noexcept {
+  std::free(memory);
+}
+
+void operator delete[](void *memory) noexcept {
+  std::free(memory);
+}
+
+void operator delete(void *memory, size_t) noexcept {
+  std::free(memory);
+}
+
+void operator delete[](void *memory, size_t) noexcept {
+  std::free(memory);
+}
 
 namespace {
 
@@ -806,6 +855,134 @@ TEST_F(MmapStoreTest, BufferedIPCOversizedBatchBypassesCacheAndOwnsResults) {
   auto root = value->value;
   while (root->parent()) root = root->parent();
   EXPECT_LE(root->size(), 256);
+}
+
+TEST_F(MmapStoreTest, BufferedIPCSingleGeneralRowOwnsNestedResults) {
+  ASSERT_TRUE(WriteBufferedCacheFixture(uneven_ipc_path).ok());
+  MmapForwardStore source(uneven_ipc_path);
+  ASSERT_TRUE(source.open().ok());
+  auto strings = std::make_shared<arrow::StringBuilder>();
+  arrow::ListBuilder lists(arrow::default_memory_pool(), strings);
+  for (int row = 0; row < 95; ++row) {
+    if (row % 5 == 0) {
+      ASSERT_TRUE(lists.AppendNull().ok());
+    } else {
+      ASSERT_TRUE(lists.Append().ok());
+      ASSERT_TRUE(strings->Append(std::string(200, 'a' + row % 26)).ok());
+    }
+  }
+  auto list_array = lists.Finish();
+  ASSERT_TRUE(list_array.ok());
+  auto table = source.get_table()->AddColumn(
+      2, arrow::field("items", (*list_array)->type()),
+      std::make_shared<arrow::ChunkedArray>(*list_array));
+  ASSERT_TRUE(table.ok());
+  const auto path = uneven_ipc_path + ".nested.ipc";
+  auto writer =
+      ChunkedFileWriter::Open(path, (*table)->schema(), FileFormat::IPC);
+  ASSERT_NE(writer, nullptr);
+  ASSERT_TRUE(writer->write(**table).ok());
+  ASSERT_TRUE(writer->close().ok());
+  MmapForwardStore mapped(path);
+  ASSERT_TRUE(mapped.open().ok());
+  auto bounded = std::make_unique<MmapForwardStore>(path, 8192);
+  ASSERT_TRUE(bounded->open().ok());
+  ASSERT_FALSE(bounded->paged_ipc_);
+  auto first = bounded->fetch({"items", "text"}, 1);
+  ASSERT_NE(first, nullptr);
+  const std::vector<std::string> columns{"text", LOCAL_ROW_ID, "items", "text"};
+  for (int row = 0; row < 95; ++row) {
+    auto actual = bounded->fetch(columns, row);
+    auto expected = mapped.fetch(columns, std::vector<int>{row});
+    ASSERT_NE(actual, nullptr);
+    ASSERT_NE(expected, nullptr);
+    for (size_t column = 0; column < columns.size(); ++column) {
+      auto scalar = expected->column(column)->GetScalar(0);
+      ASSERT_TRUE(scalar.ok());
+      EXPECT_TRUE(actual->values[column].scalar()->Equals(**scalar));
+    }
+    EXPECT_LE(bounded->ipc_cache_bytes_, 8192);
+  }
+  bounded.reset();
+  auto list =
+      std::dynamic_pointer_cast<arrow::ListScalar>(first->values[0].scalar());
+  ASSERT_NE(list, nullptr);
+  auto array = std::dynamic_pointer_cast<arrow::StringArray>(list->value);
+  ASSERT_NE(array, nullptr);
+  EXPECT_EQ(array->GetString(0), std::string(200, 'b'));
+  auto root = array->value_data();
+  while (root->parent()) root = root->parent();
+  EXPECT_LE(root->size(), 256);
+  auto text =
+      std::dynamic_pointer_cast<arrow::StringScalar>(first->values[1].scalar());
+  ASSERT_NE(text, nullptr);
+  EXPECT_EQ(text->view(), std::string(200, 'b'));
+  root = text->value;
+  while (root->parent()) root = root->parent();
+  EXPECT_LE(root->size(), 256);
+  std::filesystem::remove(path);
+}
+
+TEST_F(MmapStoreTest, BufferedIPCCacheInsertionFailuresRollBackAndRetry) {
+  for (bool paged : {false, true}) {
+    for (size_t failed_allocation : {1u, 2u}) {
+      SCOPED_TRACE(paged);
+      SCOPED_TRACE(failed_allocation);
+      ASSERT_TRUE((paged ? WriteBufferedCacheFixture(uneven_ipc_path)
+                         : WriteUnevenBatchIPC(uneven_ipc_path))
+                      .ok());
+      const size_t budget = (paged ? MmapForwardStore::kPageCharge : 1024) *
+                            (failed_allocation == 2 ? 2 : 1);
+      MmapForwardStore store(uneven_ipc_path, budget);
+      ASSERT_TRUE(store.open().ok());
+      ASSERT_EQ(store.paged_ipc_, paged);
+      ASSERT_NE(store.fetch({"id"}, 0), nullptr);
+      // Force a bucket-array allocation after the map node allocation.
+      if (failed_allocation == 2) {
+        if (paged)
+          store.pages_.max_load_factor(0.01F);
+        else
+          store.ipc_cache_.max_load_factor(0.01F);
+      }
+      const int last_row = paged ? 94 : 6;
+      fail_map_allocation = failed_allocation;
+      map_allocations = 0;
+      allocation_failure_store = &store;
+      allocation_failure_enabled.store(true, std::memory_order_relaxed);
+      EXPECT_THROW(store.fetch({"id"}, last_row), std::bad_alloc);
+      allocation_failure_enabled.store(false, std::memory_order_relaxed);
+      allocation_failure_store = nullptr;
+      ASSERT_EQ(map_allocations, failed_allocation);
+
+      const auto check_cache = [&] {
+        size_t bytes = 0;
+        EXPECT_EQ(store.page_lru_.size(), store.pages_.size());
+        for (const auto &entry : store.pages_) {
+          EXPECT_EQ(*entry.second.lru, entry.first);
+          bytes += MmapForwardStore::kPageCharge;
+        }
+        EXPECT_EQ(store.ipc_lru_.size(), store.ipc_cache_.size());
+        for (const auto &entry : store.ipc_cache_) {
+          EXPECT_EQ(*entry.second.lru, entry.first);
+          bytes += entry.second.bytes;
+        }
+        EXPECT_EQ(store.ipc_cache_bytes_, bytes);
+        EXPECT_LE(bytes, budget);
+      };
+      check_cache();
+      for (int row : {last_row, 0, last_row, 0}) {
+        auto result = store.fetch({"id"}, row);
+        ASSERT_NE(result, nullptr);
+        if (paged)
+          EXPECT_EQ(result->values[0].scalar_as<arrow::UInt64Scalar>().value,
+                    row);
+        else
+          EXPECT_EQ(result->values[0].scalar_as<arrow::Int32Scalar>().value,
+                    row);
+        check_cache();
+      }
+    }
+  }
 }
 
 TEST_F(MmapStoreTest, BufferedIPCConcurrentFetchAndEviction) {

@@ -26,6 +26,7 @@
 #include <arrow/compute/api.h>
 #include <arrow/datum.h>
 #include <arrow/filesystem/localfs.h>
+#include <arrow/type_traits.h>
 #include <arrow/util/byte_size.h>
 #include <zvec/ailego/logger/logger.h>
 #include "db/index/storage/base_forward_store.h"
@@ -597,15 +598,47 @@ TablePtr MmapForwardStore::fetch_ipc(const std::vector<std::string> &columns,
 ExecBatchPtr MmapForwardStore::fetch_ipc(
     const std::vector<std::string> &columns, int index) {
   if (ipc_cache_budget_ != 0) {
-    // Materialize only the requested row. A returned string scalar must not
-    // keep an entire evicted batch alive in a caller's result cache.
-    auto table = fetch_buffered_ipc(columns, {index});
-    if (!table) return nullptr;
+    int chunk = -1;
+    int64_t offset = -1;
+    if (!find_target_chunk(index, chunk_index_map_.size(), &chunk, &offset))
+      return nullptr;
+    std::shared_ptr<arrow::RecordBatch> batch;
+    if (!paged_ipc_ &&
+        std::any_of(columns.begin(), columns.end(), [](const auto &column) {
+          return column != LOCAL_ROW_ID;
+        })) {
+      auto result = read_cached_batch(chunk);
+      if (!result.ok()) return nullptr;
+      batch = std::move(result).ValueOrDie();
+    }
     std::vector<arrow::Datum> scalars;
-    for (const auto &column : table->columns()) {
-      auto value = column->GetScalar(0);
+    scalars.reserve(columns.size());
+    for (const auto &column : columns) {
+      if (column == LOCAL_ROW_ID) {
+        scalars.emplace_back(std::make_shared<arrow::UInt64Scalar>(index));
+        continue;
+      }
+      const int field = physic_schema_->GetFieldIndex(column);
+      auto value = paged_ipc_ ? read_paged_scalar(chunk, field, offset)
+                              : batch->column(field)->GetScalar(offset);
       if (!value.ok()) return nullptr;
-      scalars.emplace_back(value.ValueOrDie());
+      auto scalar = std::move(value).ValueOrDie();
+      const auto type = scalar->type->id();
+      // Arrow copies primitive/string/binary values in GetScalar. Nested
+      // scalars can retain sliced child arrays, so materialize those values.
+      if (scalar->is_valid &&
+          (arrow::is_nested(type) || type == arrow::Type::DICTIONARY ||
+           type == arrow::Type::EXTENSION)) {
+        auto builder = arrow::MakeBuilder(scalar->type);
+        if (!builder.ok()) return nullptr;
+        if (!(*builder)->AppendScalar(*scalar).ok()) return nullptr;
+        auto array = (*builder)->Finish();
+        if (!array.ok()) return nullptr;
+        auto owned = (*array)->GetScalar(0);
+        if (!owned.ok()) return nullptr;
+        scalar = std::move(owned).ValueOrDie();
+      }
+      scalars.emplace_back(std::move(scalar));
     }
     return std::make_shared<arrow::compute::ExecBatch>(std::move(scalars), 1);
   }
@@ -654,7 +687,12 @@ MmapForwardStore::read_cached_batch(int index) {
     ipc_lru_.pop_back();
   }
   ipc_lru_.push_front(index);
-  ipc_cache_.emplace(index, CachedBatch{batch, charge, ipc_lru_.begin()});
+  try {
+    ipc_cache_.emplace(index, CachedBatch{batch, charge, ipc_lru_.begin()});
+  } catch (...) {
+    ipc_lru_.pop_front();
+    throw;
+  }
   ipc_cache_bytes_ += charge;
   return batch;
 }
@@ -747,7 +785,12 @@ arrow::Status MmapForwardStore::read_cached_bytes(int64_t offset, int64_t size,
         ipc_cache_bytes_ -= kPageCharge;
       }
       page_lru_.push_front(page);
-      found = pages_.emplace(page, CachedPage{data, page_lru_.begin()}).first;
+      try {
+        found = pages_.emplace(page, CachedPage{data, page_lru_.begin()}).first;
+      } catch (...) {
+        page_lru_.pop_front();
+        throw;
+      }
       ipc_cache_bytes_ += kPageCharge;
     } else {
       page_lru_.splice(page_lru_.begin(), page_lru_, found->second.lru);
