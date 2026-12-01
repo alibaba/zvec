@@ -40,8 +40,8 @@ Result<std::shared_ptr<fts::TokenizerPipeline>> AcquireFtsPipeline(
     FtsIndexParams &params);
 Result<std::shared_ptr<fts::TokenizerPipeline>> AcquireFtsWritingPipeline(
     FtsIndexParams &params);
-Result<size_t> FtsAnalysisMetadataBytes(const FieldSchemaPtrList &fields,
-                                        size_t fixed_bytes, size_t limit);
+Result<size_t> FtsAnalysisMetadataBytes(const FtsIndexParams &params,
+                                        size_t limit);
 
 }  // namespace detail
 }  // namespace zvec

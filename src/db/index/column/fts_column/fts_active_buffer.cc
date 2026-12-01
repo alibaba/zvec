@@ -11,6 +11,7 @@
 #include "db/index/common/manifest_codec.h"
 #include "tokenizer/tokenizer_factory.h"
 #include "fts_pipeline.h"
+#include "fts_schema_metadata.h"
 
 namespace zvec::fts {
 namespace {
@@ -100,7 +101,6 @@ struct RowLocation {
 
 struct Field {
   format::FieldMetadata metadata;
-  TokenizerPipelinePtr pipeline;
   FtsSourceStatistics stats;
   std::array<FtsDocumentLength **, 32> documents{};
   Entry **ordered{nullptr};
@@ -113,11 +113,11 @@ struct Field {
 };
 
 struct Data {
-  Data(size_t bytes, size_t prepare, std::shared_ptr<FtsWriteBudget> shared,
-       FtsWriteBudget::Lease config)
+  Data(size_t bytes, size_t fixed, size_t prepare,
+       std::shared_ptr<FtsWriteBudget> shared, FtsWritingSchema::Ptr config)
       : budget(std::move(shared)),
-        metadata_lease(std::move(config)),
-        arena(bytes),
+        schema(std::move(config)),
+        arena(bytes - fixed),
         active_limit(bytes),
         prepare_limit(prepare) {}
   Status start_arena() {
@@ -131,9 +131,30 @@ struct Data {
     if (!arena.allocate()) {
       return Full();
     }
+    try {
+      fields.resize(schema->fields().size());
+      for (size_t i = 0; i < fields.size(); ++i) {
+        fields[i].metadata.name = schema->fields()[i].name;
+        fields[i].metadata.analysis_identity =
+            schema->fields()[i].analyzer->identity;
+      }
+    } catch (const std::bad_alloc &) {
+      release_empty_arena();
+      return Full();
+    }
     table = arena.array<Entry *>(buckets);
+    if (!table) {
+      release_empty_arena();
+      return Full();
+    }
     arena_lease = std::move(*lease);
-    return table ? Status::OK() : Full();
+    return Status::OK();
+  }
+  void release_empty_arena() {
+    table = nullptr;
+    std::vector<Field>().swap(fields);
+    arena.release();
+    arena_lease = {};
   }
   static size_t hash_key(uint32_t field, std::string_view key) {
     return std::hash<std::string_view>{}(key) ^ (field * size_t{2654435761u});
@@ -151,7 +172,8 @@ struct Data {
   }
   std::shared_ptr<FtsWriteBudget> budget;
   std::shared_ptr<FtsReadBudget> read_budget;
-  FtsWriteBudget::Lease metadata_lease, arena_lease;
+  FtsWritingSchema::Ptr schema;
+  FtsWriteBudget::Lease arena_lease;
   Arena arena;
   size_t active_limit, prepare_limit, buckets{0};
   Entry **table{nullptr};
@@ -323,8 +345,10 @@ class ActiveReader final : public FtsSegmentReader {
         field_(field),
         empty_(data_->rows == 0),
         scorer_(std::make_shared<BM25Scorer>()) {
-    const auto &stats = data_->fields[field_].stats;
-    scorer_->update_stats(stats.scoring_documents, stats.total_tokens);
+    if (!empty_) {
+      const auto &stats = data_->fields[field_].stats;
+      scorer_->update_stats(stats.scoring_documents, stats.total_tokens);
+    }
   }
   BM25ScorerPtr scorer() const override {
     return scorer_;
@@ -355,12 +379,12 @@ class ActiveReader final : public FtsSegmentReader {
 class ActiveTerms final : public FtsSourceTerms {
  public:
   ActiveTerms(std::shared_ptr<Data> data, const Field &field)
-      : data_(std::move(data)), field_(field) {}
+      : data_(std::move(data)), ordered_(field.ordered), count_(field.terms) {}
   Result<std::optional<FtsSourceTerm>> next() override {
-    if (index_ == field_.terms) {
+    if (index_ == count_) {
       return std::optional<FtsSourceTerm>{};
     }
-    auto *entry = field_.ordered[index_++];
+    auto *entry = ordered_[index_++];
     FtsSourceTerm term;
     term.length = entry->key.size();
     term.reader = std::make_shared<ActiveTerm>(data_, entry);
@@ -377,14 +401,21 @@ class ActiveTerms final : public FtsSourceTerms {
 
  private:
   std::shared_ptr<Data> data_;
-  const Field &field_;
-  uint32_t index_{0};
+  Entry *const *ordered_;
+  uint32_t count_, index_{0};
 };
 
 class ActiveSource final : public FtsFrozenFieldSource {
  public:
   ActiveSource(std::shared_ptr<Data> data, uint32_t field)
-      : data_(std::move(data)), field_(data_->fields[field]) {}
+      : data_(std::move(data)),
+        field_(data_->fields.empty() ? empty_ : data_->fields[field]) {
+    if (data_->fields.empty()) {
+      empty_.metadata.name = data_->schema->fields()[field].name;
+      empty_.metadata.analysis_identity =
+          data_->schema->fields()[field].analyzer->identity;
+    }
+  }
   const FtsSourceStatistics &statistics() const override {
     return field_.stats;
   }
@@ -458,6 +489,7 @@ class ActiveSource final : public FtsFrozenFieldSource {
 
  private:
   std::shared_ptr<Data> data_;
+  Field empty_;
   const Field &field_;
 };
 
@@ -490,9 +522,7 @@ struct PreparedFtsDocument::Impl {
       data->arena.sort_bytes = sort_mark;
       data->preparing = false;
       if (!data->rows) {
-        data->table = nullptr;
-        data->arena.release();
-        data->arena_lease = {};
+        data->release_empty_arena();
       }
     }
   }
@@ -618,61 +648,139 @@ FtsActiveBuffer::FtsActiveBuffer(std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {}
 FtsActiveBuffer::~FtsActiveBuffer() = default;
 
+Result<FtsWritingSchema::Ptr> FtsWritingSchema::Open(
+    const FieldSchemaPtrList &fields, size_t prepare_bytes,
+    const std::shared_ptr<FtsWriteBudget> &budget) {
+  if (!budget) {
+    return tl::make_unexpected(
+        Status::InvalidArgument("Missing FTS write budget"));
+  }
+  auto status = format::ValidateSchemaMetadata(fields, true);
+  CHECK_RETURN_STATUS_EXPECTED(status);
+  std::lock_guard lock(budget->schema_mutex_);
+  auto prune = [](auto &entries) {
+    entries.erase(
+        std::remove_if(entries.begin(), entries.end(),
+                       [](const auto &entry) { return entry.expired(); }),
+        entries.end());
+  };
+  prune(budget->schemas_);
+  prune(budget->analyzers_);
+  for (const auto &entry : budget->schemas_) {
+    auto existing = entry.lock();
+    if (existing && existing->fields_.size() == fields.size() &&
+        std::equal(existing->fields_.begin(), existing->fields_.end(),
+                   fields.begin(),
+                   [](const Field &a, const FieldSchema::Ptr &b) {
+                     return a.name == b->name() &&
+                            *a.analyzer->params == *b->index_params();
+                   })) {
+      if (prepare_bytes < existing->prepare_bytes_) {
+        for (const auto &field : existing->fields_) {
+          status =
+              field.analyzer->pipeline->validate_streaming(prepare_bytes / 2);
+          CHECK_RETURN_STATUS_EXPECTED(status);
+        }
+      }
+      return existing;
+    }
+  }
+  size_t field_bytes = 1024 + fields.size() * (sizeof(Field) + 64);
+  for (const auto &field : fields) {
+    field_bytes += 2 * field->name().size();
+  }
+  auto schema_lease =
+      budget->reserve(FtsWriteBudget::Part::Metadata, field_bytes);
+  if (!schema_lease) {
+    return tl::make_unexpected(schema_lease.error());
+  }
+  auto schema = std::make_shared<FtsWritingSchema>();
+  schema->lease_ = std::move(*schema_lease);
+  schema->prepare_bytes_ = prepare_bytes;
+  schema->fields_.reserve(fields.size());
+  for (const auto &field : fields) {
+    auto params =
+        std::static_pointer_cast<zvec::FtsIndexParams>(field->index_params());
+    std::shared_ptr<const FtsWritingAnalyzer> analyzer;
+    for (const auto &entry : budget->analyzers_) {
+      auto existing = entry.lock();
+      if (existing && *existing->params == *params) {
+        analyzer = std::move(existing);
+        break;
+      }
+    }
+    if (!analyzer) {
+      auto bytes = detail::FtsAnalysisMetadataBytes(
+          *params, budget->limit(FtsWriteBudget::Part::Metadata));
+      if (!bytes) {
+        return tl::make_unexpected(bytes.error());
+      }
+      auto lease = budget->reserve(FtsWriteBudget::Part::Metadata, *bytes);
+      if (!lease) {
+        return tl::make_unexpected(lease.error());
+      }
+      auto owner =
+          std::static_pointer_cast<zvec::FtsIndexParams>(params->clone());
+      auto pipeline = detail::AcquireFtsWritingPipeline(*owner);
+      if (!pipeline) {
+        return tl::make_unexpected(pipeline.error());
+      }
+      std::string identity;
+      ManifestCodec::EncodeIndexParams(owner.get(), &identity);
+      analyzer = std::make_shared<FtsWritingAnalyzer>(
+          FtsWritingAnalyzer{std::move(*lease), std::move(owner),
+                             std::move(identity), std::move(*pipeline)});
+      budget->analyzers_.push_back(analyzer);
+    }
+    status = analyzer->pipeline->validate_streaming(prepare_bytes / 2);
+    CHECK_RETURN_STATUS_EXPECTED(status);
+    schema->identity_bytes_ += analyzer->identity.size() + field->name().size();
+    schema->fields_.push_back({field->name(), std::move(analyzer)});
+  }
+  budget->schemas_.push_back(schema);
+  return schema;
+}
+
 Result<std::shared_ptr<FtsActiveBuffer>> FtsActiveBuffer::Create(
     const FieldSchemaPtrList &fields, size_t active_bytes, size_t prepare_bytes,
     std::shared_ptr<FtsWriteBudget> budget,
     std::shared_ptr<FtsReadBudget> read_budget) {
-  if (fields.empty() || fields.size() > format::kMaxFields ||
-      prepare_bytes / 2 < fields.size() * sizeof(PendingField) + 1024) {
-    return tl::make_unexpected(
-        Status::InvalidArgument("Invalid FTS active configuration"));
-  }
-  auto metadata = detail::FtsAnalysisMetadataBytes(
-      fields, 1024 + fields.size() * (sizeof(Field) + 128), active_bytes);
-  if (!metadata) {
-    return tl::make_unexpected(metadata.error());
-  }
-  const size_t overhead = *metadata;
-  if (active_bytes - overhead <= 1024) {
-    return tl::make_unexpected(Full());
-  }
   if (!budget) {
     budget = std::make_shared<FtsWriteBudget>(active_bytes, prepare_bytes);
   }
-  if (active_bytes - overhead > budget->limit(FtsWriteBudget::Part::Active) ||
+  auto schema = FtsWritingSchema::Open(fields, prepare_bytes, budget);
+  if (!schema) {
+    return tl::make_unexpected(schema.error());
+  }
+  return Create(*schema, active_bytes, prepare_bytes, budget, read_budget);
+}
+
+Result<std::shared_ptr<FtsActiveBuffer>> FtsActiveBuffer::Create(
+    FtsWritingSchema::Ptr schema, size_t active_bytes, size_t prepare_bytes,
+    const std::shared_ptr<FtsWriteBudget> &budget,
+    const std::shared_ptr<FtsReadBudget> &read_budget) {
+  const auto count = schema->fields().size();
+  if (!count || prepare_bytes / 2 < count * sizeof(PendingField) + 1024) {
+    return tl::make_unexpected(
+        Status::InvalidArgument("Invalid FTS active configuration"));
+  }
+  const size_t overhead =
+      1024 + count * (sizeof(Field) + 64) + 2 * schema->identity_bytes();
+  if (overhead >= active_bytes || active_bytes - overhead <= 1024) {
+    return tl::make_unexpected(Full());
+  }
+  if (active_bytes > budget->limit(FtsWriteBudget::Part::Active) ||
       prepare_bytes > budget->limit(FtsWriteBudget::Part::Prepare)) {
     return tl::make_unexpected(Status::InvalidArgument(
         "FTS writer limits exceed the shared collection budget"));
   }
-  auto config = budget->reserve(FtsWriteBudget::Part::Metadata, overhead);
-  if (!config) {
-    return tl::make_unexpected(config.error());
-  }
-  auto data = std::make_shared<Data>(active_bytes - overhead, prepare_bytes,
-                                     budget, std::move(*config));
+  auto data = std::make_shared<Data>(active_bytes, overhead, prepare_bytes,
+                                     budget, std::move(schema));
   data->read_budget = read_budget ? std::move(read_budget)
                                   : std::make_shared<FtsReadBudget>(64u << 20);
   const auto target_buckets = static_cast<uint32_t>(std::max<size_t>(
       8, std::min<size_t>(1 << 20, (active_bytes - overhead) / 256)));
   data->buckets = size_t{1} << (31 - ailego_clz32(target_buckets));
-  data->fields.reserve(fields.size());
-  for (const auto &schema : fields) {
-    auto params =
-        std::static_pointer_cast<zvec::FtsIndexParams>(schema->index_params());
-    auto pipeline = detail::AcquireFtsWritingPipeline(*params);
-    if (!pipeline) {
-      return tl::make_unexpected(pipeline.error());
-    }
-    auto status = (*pipeline)->validate_streaming(prepare_bytes / 2);
-    if (!status.ok()) {
-      return tl::make_unexpected(status);
-    }
-    auto &field = data->fields.emplace_back();
-    field.pipeline = *pipeline;
-    field.metadata.name = schema->name();
-    ManifestCodec::EncodeIndexParams(params.get(),
-                                     &field.metadata.analysis_identity);
-  }
   auto impl = std::make_unique<Impl>();
   impl->data = std::move(data);
   return std::shared_ptr<FtsActiveBuffer>(new FtsActiveBuffer(std::move(impl)));
@@ -698,7 +806,7 @@ Result<std::unique_ptr<PreparedFtsDocument>> FtsActiveBuffer::prepare(
     const std::vector<std::optional<std::string_view>> &fields) {
   auto &data = *impl_->data;
   if (data.preparing || data.frozen || data.rows == UINT32_MAX ||
-      fields.size() != data.fields.size()) {
+      fields.size() != data.schema->fields().size()) {
     return tl::make_unexpected(
         Status::InvalidArgument("Invalid FTS prepare state or fields"));
   }
@@ -734,7 +842,7 @@ Result<std::unique_ptr<PreparedFtsDocument>> FtsActiveBuffer::prepare(
     }
     if (fields[i]) {
       pending.document.present = true;
-      status = data.fields[i].pipeline->analyze_to(
+      status = data.schema->fields()[i].analyzer->pipeline->analyze_to(
           *fields[i],
           [&](std::string_view key, uint32_t, uint32_t pos) {
             return doc->add(i, key, pos);
@@ -798,7 +906,7 @@ void FtsActiveBuffer::apply(PreparedFtsDocument &document) noexcept {
 }
 
 Result<FtsSegmentReader::Ptr> FtsActiveBuffer::reader(uint32_t field) {
-  if (field >= impl_->data->fields.size()) {
+  if (field >= impl_->data->schema->fields().size()) {
     return tl::make_unexpected(
         Status::InvalidArgument("Invalid FTS field ordinal"));
   }
@@ -808,7 +916,7 @@ Result<FtsSegmentReader::Ptr> FtsActiveBuffer::reader(uint32_t field) {
 
 Result<FtsFieldSource::Ptr> FtsActiveBuffer::source(uint32_t ordinal) {
   auto &data = *impl_->data;
-  if (ordinal >= data.fields.size() || data.preparing) {
+  if (ordinal >= data.schema->fields().size() || data.preparing) {
     return tl::make_unexpected(
         Status::InvalidArgument("Invalid FTS source state or field"));
   }

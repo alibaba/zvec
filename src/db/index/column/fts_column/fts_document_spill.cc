@@ -5,9 +5,7 @@
 #include <algorithm>
 #include <cstring>
 #include "db/common/typedef.h"
-#include "db/index/common/manifest_codec.h"
 #include "tokenizer/tokenizer_factory.h"
-#include "fts_pipeline.h"
 #include "fts_stream.h"
 #include "fts_types.h"
 
@@ -391,14 +389,13 @@ class Terms final : public FtsSourceTerms {
 class FieldSource final : public FtsFieldSource {
  public:
   FieldSource(std::shared_ptr<Store> store, uint64_t begin, bool present,
-              uint32_t length, const FieldSchema &schema)
+              uint32_t length, const FtsWritingSchema::Field &field)
       : store_(std::move(store)),
         begin_(begin),
         end_(store_->groups->size()),
         stats_{1, present, length, present} {
-    metadata_.name = schema.name();
-    ManifestCodec::EncodeIndexParams(schema.index_params().get(),
-                                     &metadata_.analysis_identity);
+    metadata_.name = field.name;
+    metadata_.analysis_identity = field.analyzer->identity;
     metadata_.total_tokens = length;
     metadata_.present_count = metadata_.scoring_document_count = present;
   }
@@ -432,10 +429,11 @@ class FieldSource final : public FtsFieldSource {
 }  // namespace
 
 Result<std::vector<std::vector<FtsFieldSource::Ptr>>> PrepareSpilledFtsDocument(
-    const FieldSchemaPtrList &fields,
+    const FtsWritingSchema &schema,
     const std::vector<std::optional<std::string_view>> &text,
     const std::string &segment_path, size_t prepare_bytes,
     uint64_t disk_bytes) {
+  const auto &fields = schema.fields();
   if (fields.size() != text.size() || fields.empty() ||
       fields.size() > format::kMaxFields) {
     return tl::make_unexpected(
@@ -443,13 +441,9 @@ Result<std::vector<std::vector<FtsFieldSource::Ptr>>> PrepareSpilledFtsDocument(
   }
   // Two cached inputs and key comparison windows, stdio buffers, per-field
   // capture and one analyzer reserve. The remaining space holds both arrays.
-  auto metadata = detail::FtsAnalysisMetadataBytes(
-      fields, 65536 + fields.size() * 1024, prepare_bytes / 2);
-  if (!metadata) {
-    return tl::make_unexpected(metadata.error());
-  }
-  const size_t overhead = *metadata;
-  if (prepare_bytes / 2 - overhead <= 2 * sizeof(TokenRef)) {
+  const size_t overhead =
+      65536 + fields.size() * 1024 + 2 * schema.identity_bytes();
+  if (prepare_bytes / 2 <= overhead + 2 * sizeof(TokenRef)) {
     return tl::make_unexpected(Status{StatusCode::RESOURCE_EXHAUSTED,
                                       "FTS spill workspace too small"});
   }
@@ -473,22 +467,12 @@ Result<std::vector<std::vector<FtsFieldSource::Ptr>>> PrepareSpilledFtsDocument(
     const auto begin = store->groups->size();
     uint32_t length = 0;
     if (text[i]) {
-      auto params = std::dynamic_pointer_cast<zvec::FtsIndexParams>(
-          fields[i]->index_params());
-      if (!params) {
-        return tl::make_unexpected(
-            Status::InvalidArgument("Missing FTS analyzer"));
-      }
-      auto pipeline = detail::AcquireFtsWritingPipeline(*params);
-      if (!pipeline) {
-        return tl::make_unexpected(pipeline.error());
-      }
       auto initial = FtsSpool::Create(store->workspace);
       if (!initial) {
         return tl::make_unexpected(initial.error());
       }
       Sorter sorter(*store, capacity, std::move(*initial));
-      auto status = (*pipeline)->analyze_to(
+      auto status = fields[i].analyzer->pipeline->analyze_to(
           *text[i],
           [&](std::string_view key, uint32_t, uint32_t pos) {
             return sorter.add(key, pos);
@@ -500,7 +484,7 @@ Result<std::vector<std::vector<FtsFieldSource::Ptr>>> PrepareSpilledFtsDocument(
       length = sorter.count();
     }
     sources[i].push_back(std::make_shared<FieldSource>(
-        store, begin, text[i].has_value(), length, *fields[i]));
+        store, begin, text[i].has_value(), length, fields[i]));
   }
   return sources;
 }

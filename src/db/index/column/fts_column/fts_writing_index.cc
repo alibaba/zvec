@@ -10,7 +10,6 @@
 #include "fts_document_spill.h"
 #include "fts_encoder_pool.h"
 #include "fts_mutable_snapshot.h"
-#include "fts_schema_metadata.h"
 #include "fts_writing_reader.h"
 
 namespace zvec::fts {
@@ -104,11 +103,12 @@ Result<FtsWritingIndex::Ptr> FtsWritingIndex::Open(
     options.memory = std::make_shared<FtsWriteBudget>(options.active_bytes,
                                                       options.prepare_bytes);
   }
-  auto metadata_status = format::ValidateSchemaMetadata(fields, true);
-  if (!metadata_status.ok()) {
-    return tl::make_unexpected(metadata_status);
+  auto analysis =
+      FtsWritingSchema::Open(fields, options.prepare_bytes, options.memory);
+  if (!analysis) {
+    return tl::make_unexpected(analysis.error());
   }
-  auto active = FtsActiveBuffer::Create(fields, options.active_bytes,
+  auto active = FtsActiveBuffer::Create(*analysis, options.active_bytes,
                                         options.prepare_bytes, options.memory,
                                         read_budget);
   if (!active) {
@@ -120,6 +120,7 @@ Result<FtsWritingIndex::Ptr> FtsWritingIndex::Open(
   index->block_ = block;
   index->mmap_ = mmap;
   index->fields_ = std::move(fields);
+  index->analysis_ = std::move(*analysis);
   index->options_ = options;
   index->retirement_ = std::move(retirement);
   index->read_budget_ = std::move(read_budget);
@@ -153,9 +154,7 @@ Result<FtsWritingIndex::Ptr> FtsWritingIndex::Open(
             Status::InvalidArgument("FTS run field count mismatch"));
       }
       for (size_t i = 0; i < metadata.size(); ++i) {
-        std::string identity;
-        ManifestCodec::EncodeIndexParams(
-            index->fields_[i]->index_params().get(), &identity);
+        const auto &identity = index->analysis_->fields()[i].analyzer->identity;
         if (!(*run)->matches_field(i, index->fields_[i]->name(), identity,
                                    index->writer_id_)) {
           return tl::make_unexpected(
@@ -246,7 +245,7 @@ Result<std::unique_ptr<PreparedFtsDocument>> FtsWritingIndex::prepare(
   if (!workspace) {
     return tl::make_unexpected(workspace.error());
   }
-  auto inputs = PrepareSpilledFtsDocument(fields_, values, directory_,
+  auto inputs = PrepareSpilledFtsDocument(*analysis_, values, directory_,
                                           options_.prepare_bytes,
                                           options_.document_spill_bytes);
   if (!inputs) {
@@ -370,7 +369,7 @@ Status FtsWritingIndex::freeze() {
     status = publish_merge();
     CHECK_RETURN_STATUS(status);
   }
-  auto next = FtsActiveBuffer::Create(fields_, options_.active_bytes,
+  auto next = FtsActiveBuffer::Create(analysis_, options_.active_bytes,
                                       options_.prepare_bytes, options_.memory,
                                       read_budget_);
   if (!next) {
@@ -578,8 +577,8 @@ Status FtsWritingIndex::import_legacy(const FtsIndexer &legacy,
       [&](uint32_t ordinal, FtsContainerWriter *writer, uint32_t *rows) {
         format::FieldMetadata field;
         field.name = fields_[ordinal]->name();
-        ManifestCodec::EncodeIndexParams(fields_[ordinal]->index_params().get(),
-                                         &field.analysis_identity);
+        field.analysis_identity =
+            analysis_->fields()[ordinal].analyzer->identity;
         FtsRun::BindField(&field, writer_id_, ordinal);
         field.dictionary_generation = 1;
         *rows = target.block.doc_count();
@@ -682,7 +681,7 @@ Result<FtsIndexer::Ptr> FtsWritingIndex::seal(
   }
   std::shared_ptr<FtsActiveBuffer> empty;
   if (runs_.empty()) {
-    auto buffer = FtsActiveBuffer::Create(fields_, options_.active_bytes,
+    auto buffer = FtsActiveBuffer::Create(analysis_, options_.active_bytes,
                                           options_.prepare_bytes,
                                           options_.memory, read_budget_);
     if (!buffer) {

@@ -5,6 +5,7 @@
 #include <zvec/db/schema.h>
 #include "fts_source.h"
 #include "fts_write_budget.h"
+#include "fts_writing_schema.h"
 
 namespace zvec::fts {
 
@@ -56,6 +57,10 @@ class FtsActiveBuffer : public std::enable_shared_from_this<FtsActiveBuffer> {
  private:
   friend class PreparedFtsDocument;
   friend class FtsWritingIndex;
+  static Result<std::shared_ptr<FtsActiveBuffer>> Create(
+      FtsWritingSchema::Ptr schema, size_t active_bytes, size_t prepare_bytes,
+      const std::shared_ptr<FtsWriteBudget> &budget,
+      const std::shared_ptr<FtsReadBudget> &read_budget);
   bool discard(PreparedFtsDocument &document) noexcept;
   struct Impl;
   explicit FtsActiveBuffer(std::unique_ptr<Impl> impl);

@@ -51,8 +51,8 @@
 #include "db/doc_iterator_internal.h"
 #include "db/fts_writing_collection.h"
 #include "db/index/column/fts_column/fts_merge.h"
-#include "db/index/column/fts_column/fts_schema_metadata.h"
 #include "db/index/column/fts_column/fts_temp_directory.h"
+#include "db/index/column/fts_column/fts_writing_index.h"
 #include "db/index/column/vector_column/engine_helper.hpp"
 #include "db/index/common/delete_store.h"
 #include "db/index/common/id_map.h"
@@ -232,6 +232,8 @@ class CollectionImpl : public Collection {
   bool need_switch_to_new_segment() const;
 
   Status migrate_legacy_fts_writer();
+  Status admit_fts_schema(const FieldSchemaPtrList &fields,
+                          fts::FtsWritingSchema::Ptr *analysis) const;
   Status switch_to_new_segment_for_writing(
       const CollectionSchema::Ptr &schema = nullptr, bool upgrade_fts = false);
 
@@ -463,10 +465,23 @@ Status internal::MigrateFtsWritingCollection(Collection &source) {
   return collection->migrate_legacy_fts_writer();
 }
 
+Status CollectionImpl::admit_fts_schema(
+    const FieldSchemaPtrList &fields,
+    fts::FtsWritingSchema::Ptr *analysis) const {
+  auto admitted = fts::FtsWritingSchema::Open(
+      fields, fts::FtsWritingOptions{}.prepare_bytes,
+      version_manager_->fts_write_budget());
+  if (!admitted) {
+    return admitted.error();
+  }
+  *analysis = std::move(*admitted);
+  return Status::OK();
+}
+
 Status CollectionImpl::migrate_legacy_fts_writer() {
-  auto metadata =
-      fts::format::ValidateSchemaMetadata(schema_->fts_fields(), true);
-  CHECK_RETURN_STATUS(metadata);
+  fts::FtsWritingSchema::Ptr analysis;
+  auto admission = admit_fts_schema(schema_->fts_fields(), &analysis);
+  CHECK_RETURN_STATUS(admission);
   // The first authoritative manifest references every historical segment.
   if (!version_manager_->uses_commit_record()) {
     for (const auto &segment : get_all_persist_segments()) {
@@ -893,13 +908,20 @@ Status CollectionImpl::create_index(const std::string &column_name,
         "] on the same column");
   }
 
+  fts::FtsWritingSchema::Ptr analysis, rebuilt_field;
   if (index_params->type() == IndexType::FTS &&
       (version_manager_->prefer_sealed_fts() ||
        version_manager_->uses_commit_record() ||
        version_manager_->use_fts_runs())) {
     // Rebuilding a custom field stages a run, including for sealed outputs.
-    s = fts::format::ValidateSchemaMetadata(new_schema->fts_fields(), true);
+    s = admit_fts_schema(new_schema->fts_fields(), &analysis);
     CHECK_RETURN_STATUS(s);
+    if (version_manager_->use_fts_runs() &&
+        (writing_segment_->has_record() || segment_manager_->segment_count())) {
+      s = admit_fts_schema({new_schema->get_field_ptr(column_name)},
+                           &rebuilt_field);
+      CHECK_RETURN_STATUS(s);
+    }
   }
 
   // forbidden writing until index is ready
@@ -2341,10 +2363,10 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
 Status CollectionImpl::switch_to_new_segment_for_writing(
     const CollectionSchema::Ptr &schema, bool upgrade_fts) {
   CHECK_RETURN_STATUS(check_write_state());
+  fts::FtsWritingSchema::Ptr analysis;
   if (upgrade_fts) {
-    auto status =
-        fts::format::ValidateSchemaMetadata(schema_->fts_fields(), true);
-    CHECK_RETURN_STATUS(status);
+    auto admission = admit_fts_schema(schema_->fts_fields(), &analysis);
+    CHECK_RETURN_STATUS(admission);
   }
   if (writing_segment_->doc_count() == 0) {
     return writing_segment_->flush();
@@ -3207,8 +3229,13 @@ Status CollectionImpl::create() {
   // check schema
   auto s = schema_->validate();
   CHECK_RETURN_STATUS(s);
-  if (create_fts_runs_) {
-    s = fts::format::ValidateSchemaMetadata(schema_->fts_fields(), true);
+  // Admit the actual writing schema before creating storage, and keep its
+  // leases through construction of the initial segment.
+  s = init_version_manager();
+  CHECK_RETURN_STATUS(s);
+  fts::FtsWritingSchema::Ptr analysis;
+  if (create_fts_runs_ && schema_->has_fts_field()) {
+    s = admit_fts_schema(schema_->fts_fields(), &analysis);
     CHECK_RETURN_STATUS(s);
   }
 
@@ -3226,9 +3253,6 @@ Status CollectionImpl::create() {
   s = create_idmap_and_delete_store();
   CHECK_RETURN_STATUS(s);
 
-  // init version manager
-  s = init_version_manager();
-  CHECK_RETURN_STATUS(s);
   const bool use_runs = create_fts_runs_ && schema_->has_fts_field();
   version_manager_->select_fts_runs(use_runs);
 

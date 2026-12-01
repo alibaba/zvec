@@ -6796,11 +6796,12 @@ Result<fts::format::FieldMetadata> SegmentImpl::build_fts_field(
     auto status = field_schema.add_field(field);
     CHECK_RETURN_STATUS_EXPECTED(status);
     auto private_files = fts::FtsRetirementQueue::ForDirectory(path);
-    fts::FtsWritingOptions limits;
+    auto limits = fts::FtsWritingOptions::WithBudget(
+        version_manager_->fts_write_budget());
     limits.temporary_bytes_per_job = temporary_bytes;
     auto created = fts::FtsWritingIndex::Open(
         path, id(), field_block_id, options_.enable_mmap_, field_schema,
-        private_files, private_files->read_budget(), limits);
+        private_files, version_manager_->fts_read_budget(), limits);
     if (!created) {
       return tl::make_unexpected(created.error());
     }

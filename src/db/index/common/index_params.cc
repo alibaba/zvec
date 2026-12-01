@@ -349,9 +349,9 @@ Result<std::shared_ptr<fts::TokenizerPipeline>> AcquireFtsWritingPipeline(
   return pipeline;
 }
 
-Result<size_t> FtsAnalysisMetadataBytes(const FieldSchemaPtrList &fields,
-                                        size_t fixed_bytes, size_t limit) {
-  size_t total = fixed_bytes;
+Result<size_t> FtsAnalysisMetadataBytes(const FtsIndexParams &params,
+                                        size_t limit) {
+  size_t total = 1024;
   auto charge = [&](size_t count, size_t size) {
     if (total > limit || count > (limit - total) / size) {
       return false;
@@ -359,31 +359,21 @@ Result<size_t> FtsAnalysisMetadataBytes(const FieldSchemaPtrList &fields,
     total += count * size;
     return true;
   };
-  for (const auto &field : fields) {
-    auto *params =
-        field ? dynamic_cast<FtsIndexParams *>(field->index_params().get())
-              : nullptr;
-    if (!params) {
-      return tl::make_unexpected(
-          Status::InvalidArgument("Missing FTS analysis configuration"));
+  // Include the pipeline, its ordered filters and simultaneous capacities
+  // during identity encoding. A shared analyzer incurs this charge once.
+  bool fits = charge(params.tokenizer_name().size(), 4) &&
+              charge(params.extra_params().size(), 4) &&
+              charge(params.filters().size(), 128);
+  for (const auto &filter : params.filters()) {
+    if (!fits || !charge(filter.size(), 4)) {
+      fits = false;
+      break;
     }
-    // EncodeIndexParams builds a nested message and its final string.
-    // Include simultaneous old/new capacities during string growth.
-    bool fits = charge(field->name().size(), 4) &&
-                charge(params->tokenizer_name().size(), 4) &&
-                charge(params->extra_params().size(), 4) &&
-                charge(params->filters().size(), 128);
-    for (const auto &filter : params->filters()) {
-      if (!fits || !charge(filter.size(), 4)) {
-        fits = false;
-        break;
-      }
-    }
-    if (!fits) {
-      return tl::make_unexpected(
-          Status{StatusCode::RESOURCE_EXHAUSTED,
-                 "FTS analysis metadata budget exhausted"});
-    }
+  }
+  if (!fits) {
+    return tl::make_unexpected(
+        Status{StatusCode::RESOURCE_EXHAUSTED,
+               "FTS analysis metadata budget exhausted"});
   }
   return total;
 }

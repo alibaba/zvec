@@ -283,6 +283,111 @@ TEST(ActiveBufferTest, ConcurrentPostingBatchesShareTheReadLimit) {
   ASSERT_TRUE(retry && (*retry)->next_batch());
 }
 
+TEST(ActiveBufferTest, AnalyzerMetadataSurvivesWriterRotationAndPinnedReaders) {
+  const std::string path{"fts_pinned_analysis.fixture"};
+  ASSERT_TRUE(FileHelper::CreateDirectory(path));
+  AILEGO_DEFER([&] { FileHelper::RemoveDirectory(path); });
+  CollectionSchema schema("analysis");
+  auto params = std::make_shared<zvec::FtsIndexParams>(
+      "standard", std::vector<std::string>(180, "lowercase"));
+  for (size_t i = 0; i < 300; ++i) {
+    ASSERT_TRUE(
+        schema
+            .add_field(std::make_shared<FieldSchema>(
+                "body" + std::to_string(i), DataType::STRING, true, params))
+            .ok());
+  }
+  auto files = FtsRetirementQueue::Create();
+  auto budget = std::make_shared<FtsWriteBudget>();
+  auto open = [&](uint32_t segment) {
+    return FtsWritingIndex::Open(path, segment, 1, true, schema, files,
+                                 files->read_budget(),
+                                 FtsWritingOptions::WithBudget(budget));
+  };
+  auto writer = open(1);
+  ASSERT_TRUE(writer) << writer.error().message();
+  const auto metadata = static_cast<size_t>(FtsWriteBudget::Part::Metadata);
+  const size_t schema_bytes = budget->usage().current[metadata];
+  ASSERT_GT(schema_bytes, 0u);
+  FtsWritingIndex::Fields values(300);
+  values.back() = "ONE";
+  auto doc = (*writer)->prepare(values);
+  ASSERT_TRUE(doc) << doc.error().message();
+  (*writer)->apply(**doc);
+  auto pinned = (*writer)->reader("body299");
+  ASSERT_TRUE(pinned);
+  auto checkpoint = (*writer)->checkpoint(1);
+  ASSERT_TRUE(checkpoint) << checkpoint.error().message();
+  ASSERT_EQ(1u, checkpoint->row_frontier);
+  auto successor = open(2);
+  ASSERT_TRUE(successor) << successor.error().message();
+  EXPECT_EQ(schema_bytes, budget->usage().current[metadata]);
+  auto changed = schema.fts_fields();
+  changed.push_back(
+      std::make_shared<FieldSchema>("extra", DataType::STRING, true, params));
+  {
+    auto held = budget->reserve(
+        FtsWriteBudget::Part::Metadata,
+        budget->limit(FtsWriteBudget::Part::Metadata) - schema_bytes);
+    ASSERT_TRUE(held);
+    auto denied = FtsWritingSchema::Open(changed, 32u << 20, budget);
+    ASSERT_FALSE(denied);
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, denied.error().code());
+    EXPECT_TRUE(open(3));
+  }
+  EXPECT_TRUE(FtsWritingSchema::Open(changed, 32u << 20, budget));
+  doc = (*successor)->prepare(values);
+  ASSERT_TRUE(doc) << doc.error().message();
+  (*successor)->apply(**doc);
+  EXPECT_EQ(1u, (*pinned)->total_docs());
+  auto flushed = (*successor)->flush();
+  EXPECT_TRUE(flushed.ok()) << flushed.message();
+  {
+    // Spill needs the field identities and sort buffers. It reuses the
+    // admitted analyzers even when the prepare budget is smaller than the
+    // aggregate size of all repeated filter configurations.
+    const size_t prepare_bytes = 4u << 20;
+    auto analysis =
+        FtsWritingSchema::Open(schema.fts_fields(), prepare_bytes, budget);
+    ASSERT_TRUE(analysis);
+    auto spilled = PrepareSpilledFtsDocument(**analysis, values, path,
+                                             prepare_bytes, 1u << 20);
+    ASSERT_TRUE(spilled) << spilled.error().message();
+    EXPECT_EQ(1u, spilled->back().front()->statistics().total_tokens);
+    EXPECT_EQ(schema_bytes, budget->usage().current[metadata]);
+  }
+  writer->reset();
+  successor->reset();
+  EXPECT_EQ(schema_bytes, budget->usage().current[metadata]);
+  pinned->reset();
+  EXPECT_EQ(0u, budget->usage().current[metadata]);
+}
+
+TEST(ActiveBufferTest, EmptyTermCursorOutlivesFrozenSourceAndBuffer) {
+  auto buffer = MakeBuffer();
+  ASSERT_TRUE(buffer);
+  auto source = buffer->source(0);
+  ASSERT_TRUE(source);
+  auto terms = (*source)->terms();
+  ASSERT_TRUE(terms);
+  source->reset();
+  buffer.reset();
+  auto next = (*terms)->next();
+  ASSERT_TRUE(next);
+  EXPECT_FALSE(*next);
+}
+
+TEST(ActiveBufferTest, PersistentStemmerWorkspacesAreCheckedAtAdmission) {
+  FtsIndexParams filters{"whitespace", std::vector<std::string>(8, "stemmer"),
+                         ""};
+  auto pipeline = TokenizerFactory::create(filters);
+  ASSERT_TRUE(pipeline);
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED,
+            (*pipeline)->validate_streaming(65536).code());
+  EXPECT_TRUE((*pipeline)->validate_streaming(131072).ok());
+  ExpectAnalysis(filters, "running test", 131072);
+}
+
 TEST(ActiveBufferTest, CollectionAdmissionFollowsPrepareAndPinnedFrozenOwner) {
   EXPECT_FALSE(
       MakeBuffer(65536, std::make_shared<FtsWriteBudget>(16384, 4096)));
@@ -512,7 +617,10 @@ TEST(ActiveBufferTest, SpilledDocumentUsesExternalSortAndPreservesPositions) {
              : i == 6            ? prefix + "y "
                                  : (i % 2 ? "b " : "a ");
   }
-  auto result = PrepareSpilledFtsDocument({schema}, {input}, path, 192 * 1024,
+  auto analysis = FtsWritingSchema::Open({schema}, 192 * 1024,
+                                         std::make_shared<FtsWriteBudget>());
+  ASSERT_TRUE(analysis);
+  auto result = PrepareSpilledFtsDocument(**analysis, {input}, path, 192 * 1024,
                                           1024 * 1024);
   ASSERT_TRUE(result) << result.error().message();
   auto source = result->front().front();
@@ -534,7 +642,7 @@ TEST(ActiveBufferTest, SpilledDocumentUsesExternalSortAndPreservesPositions) {
   }
   EXPECT_FALSE(*(*terms)->next());
   auto failed =
-      PrepareSpilledFtsDocument({schema}, {input}, path, 192 * 1024, 100);
+      PrepareSpilledFtsDocument(**analysis, {input}, path, 192 * 1024, 100);
   ASSERT_FALSE(failed);
   EXPECT_EQ(failed.error().code(), StatusCode::RESOURCE_EXHAUSTED);
 }

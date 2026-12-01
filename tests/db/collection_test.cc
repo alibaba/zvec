@@ -528,6 +528,75 @@ TEST_F(CollectionTest, RejectsUnflushableFtsSchemaBeforeCreateOrIndexChange) {
   EXPECT_EQ(1u, current->fts_fields().size());
 }
 
+TEST_F(CollectionTest,
+       RejectsUnwritableFilterChainBeforeCreatingOrRollingOver) {
+  auto params = std::make_shared<FtsIndexParams>(
+      "standard", std::vector<std::string>(17000, "lowercase"));
+  CollectionSchema schema("filters");
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "body", DataType::STRING, true, params))
+                  .ok());
+  auto created = Collection::CreateAndOpen(col_path, schema, options_);
+  ASSERT_FALSE(created);
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, created.error().code());
+  EXPECT_FALSE(ailego::FileHelper::IsExist(col_path.c_str()));
+  ASSERT_TRUE(schema.drop_index("body").ok());
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+  Doc doc;
+  doc.set_pk("id");
+  ASSERT_TRUE(doc.set<std::string>("body", "searchable"));
+  std::vector<Doc> docs{doc};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 1));
+  auto status = collection_->create_index("body", params);
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, status.code());
+  auto published = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(published);
+  EXPECT_TRUE(
+      (*published)->get_current_version().persisted_segment_metas().empty());
+}
+
+TEST_F(CollectionTest, RepeatedAnalyzerConfigurationCanFlushReindexAndClose) {
+  CollectionSchema schema("repeated");
+  auto params = std::make_shared<FtsIndexParams>(
+      "standard", std::vector<std::string>(180, "lowercase"));
+  for (size_t i = 0; i < 300; ++i) {
+    ASSERT_TRUE(
+        schema
+            .add_field(std::make_shared<FieldSchema>(
+                "body" + std::to_string(i), DataType::STRING, true, params))
+            .ok());
+  }
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "title", DataType::STRING, true))
+                  .ok());
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+  Doc doc;
+  doc.set_pk("id");
+  ASSERT_TRUE(doc.set<std::string>("body299", "ALPHA"));
+  ASSERT_TRUE(doc.set<std::string>("title", "BETA"));
+  std::vector<Doc> docs{doc};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 1));
+  auto status = collection_->flush();
+  ASSERT_TRUE(status.ok()) << status.message();
+  status = collection_->create_index("title", params);
+  ASSERT_TRUE(status.ok()) << status.message();
+  status = collection_->close();
+  ASSERT_TRUE(status.ok()) << status.message();
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  SearchQuery query;
+  query.target_.field_name_ = "title";
+  FtsClause clause;
+  clause.query_string_ = "beta";
+  query.target_.clause_ = clause;
+  query.topk_ = 1;
+  auto hits = collection_->query(query);
+  ASSERT_TRUE(hits) << hits.error().message();
+  ASSERT_EQ(1u, hits->size());
+  EXPECT_EQ("id", hits->front()->pk_ref());
+}
+
 TEST_F(CollectionTest, Feature_CreateAndOpen_Empty) {
   int doc_count = 0;
   int loop_count = 100;

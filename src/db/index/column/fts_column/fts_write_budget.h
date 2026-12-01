@@ -6,9 +6,13 @@
 #include <array>
 #include <memory>
 #include <mutex>
+#include <vector>
 #include <zvec/db/status.h>
 
 namespace zvec::fts {
+
+struct FtsWritingAnalyzer;
+class FtsWritingSchema;
 
 // Owned by the collection. Leases follow the real arena/source lifetime,
 // including a frozen arena held by a reader after a run has been published.
@@ -131,6 +135,11 @@ class FtsWriteBudget : public std::enable_shared_from_this<FtsWriteBudget> {
   }
 
  private:
+  friend class FtsWritingSchema;
+  std::mutex schema_mutex_;
+  std::vector<std::weak_ptr<const FtsWritingAnalyzer>> analyzers_;
+  std::vector<std::weak_ptr<const FtsWritingSchema>> schemas_;
+
   void record_peak(size_t i) {
     usage_.peak[i] = std::max(usage_.peak[i], usage_.current[i]);
     size_t sum = 0;

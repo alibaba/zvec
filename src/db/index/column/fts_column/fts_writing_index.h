@@ -106,6 +106,7 @@ class FtsWritingIndex {
   uint32_t segment_{0}, block_{0}, active_begin_{0};
   bool mmap_{false};
   FieldSchemaPtrList fields_;
+  FtsWritingSchema::Ptr analysis_;
   FtsWritingOptions options_;
   FtsRetirementQueue::Pointer retirement_;
   std::shared_ptr<FtsReadBudget> read_budget_;

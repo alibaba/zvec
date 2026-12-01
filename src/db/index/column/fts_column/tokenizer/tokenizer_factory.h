@@ -46,6 +46,7 @@ class TokenizerPipeline {
                     size_t workspace_bytes) const;
 
  private:
+  Result<size_t> stream_stage_workspace(size_t workspace_bytes) const;
   std::mutex model_mutex_;
   std::shared_ptr<void> model_;
   TokenizerPtr tokenizer_;

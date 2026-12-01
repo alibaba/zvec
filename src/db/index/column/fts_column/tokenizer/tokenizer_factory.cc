@@ -161,16 +161,20 @@ static size_t filter_workspace(size_t workspace, size_t minimum) {
   return workspace < minimum ? 0 : std::min(workspace / 2, workspace - minimum);
 }
 
-Status TokenizerPipeline::validate_streaming(size_t workspace_bytes) const {
+Result<size_t> TokenizerPipeline::stream_stage_workspace(
+    size_t workspace_bytes) const {
   if (!tokenizer_->supports_streaming()) {
-    return Status::NotSupported("Unbounded FTS tokenizer: ",
-                                tokenizer_->name());
+    return tl::make_unexpected(
+        Status::NotSupported("Unbounded FTS tokenizer: ", tokenizer_->name()));
   }
+  size_t stemmers = 0;
   for (const auto &filter : filters_) {
     auto status = filter->validate_streaming();
     if (!status.ok()) {
-      return status;
+      return tl::make_unexpected(status);
     }
+    stemmers +=
+        dynamic_cast<const StemmerTokenFilter *>(filter.get()) != nullptr;
   }
   const size_t filter_bytes =
       filters_.empty()
@@ -178,11 +182,32 @@ Status TokenizerPipeline::validate_streaming(size_t workspace_bytes) const {
           : filter_workspace(workspace_bytes, tokenizer_->minimum_workspace());
   if ((!filters_.empty() && filter_bytes < 8192) ||
       tokenizer_->minimum_workspace() > workspace_bytes - filter_bytes) {
-    return {StatusCode::RESOURCE_EXHAUSTED,
-            std::string("Insufficient FTS analyzer workspace for ") +
-                tokenizer_->name()};
+    return tl::make_unexpected(
+        Status{StatusCode::RESOURCE_EXHAUSTED,
+               std::string("Insufficient FTS analyzer workspace for ") +
+                   tokenizer_->name()});
   }
-  return Status::OK();
+  if (filters_.empty()) {
+    return 0;
+  }
+  // Persistent stemmer environments live together until the document ends.
+  // Other stages reuse the temporary token workspace between calls.
+  if (filters_.size() > filter_bytes / 512) {
+    return tl::make_unexpected(Status{StatusCode::RESOURCE_EXHAUSTED,
+                                      "FTS filter chain exceeds workspace"});
+  }
+  const size_t temporary =
+      (filter_bytes - 256 * filters_.size()) / (stemmers + 1);
+  if (temporary < 4096 + 64) {
+    return tl::make_unexpected(Status{StatusCode::RESOURCE_EXHAUSTED,
+                                      "FTS filter workspace too small"});
+  }
+  return temporary;
+}
+
+Status TokenizerPipeline::validate_streaming(size_t workspace_bytes) const {
+  auto workspace = stream_stage_workspace(workspace_bytes);
+  return workspace ? Status::OK() : workspace.error();
 }
 
 Status TokenizerPipeline::analyze_to(std::string_view text,
@@ -192,9 +217,9 @@ Status TokenizerPipeline::analyze_to(std::string_view text,
     return Status::InvalidArgument(
         "FTS token offset exceeds uint32 or missing sink");
   }
-  auto status = validate_streaming(workspace_bytes);
-  if (!status.ok()) {
-    return status;
+  auto stage_workspace = stream_stage_workspace(workspace_bytes);
+  if (!stage_workspace) {
+    return stage_workspace.error();
   }
   if (filters_.empty()) {
     return tokenizer_->analyze_to(text, sink, workspace_bytes);
@@ -204,9 +229,6 @@ Status TokenizerPipeline::analyze_to(std::string_view text,
   // and fixed utf8proc scratch for decoding a single code point.
   const size_t filter_bytes =
       filter_workspace(workspace_bytes, tokenizer_->minimum_workspace());
-  if (filter_bytes < 4096) {
-    return {StatusCode::RESOURCE_EXHAUSTED, "FTS filter workspace too small"};
-  }
   if (filters_.size() == 1) {
     if (const auto *lower =
             dynamic_cast<const LowercaseTokenFilter *>(filters_[0].get())) {
@@ -223,22 +245,7 @@ Status TokenizerPipeline::analyze_to(std::string_view text,
           workspace_bytes - lowercase_bytes);
     }
   }
-  // Persistent stemmer environments live together until the document ends.
-  // Other stages reuse the temporary token workspace between calls.
-  const auto stemmers =
-      std::count_if(filters_.begin(), filters_.end(), [](const auto &filter) {
-        return dynamic_cast<const StemmerTokenFilter *>(filter.get()) !=
-               nullptr;
-      });
-  if (filters_.size() > filter_bytes / 512) {
-    return {StatusCode::RESOURCE_EXHAUSTED,
-            "FTS filter chain exceeds workspace"};
-  }
-  const size_t temporary =
-      (filter_bytes - 256 * filters_.size()) / (stemmers + 1);
-  if (temporary < 4096) {
-    return {StatusCode::RESOURCE_EXHAUSTED, "FTS filter workspace too small"};
-  }
+  const size_t temporary = *stage_workspace;
   std::vector<TokenFilter::Stream> streams;
   streams.reserve(filters_.size());
   for (const auto &filter : filters_) {
