@@ -38,6 +38,20 @@ TEST_F(FtsSpoolTest, RefusesMissingWorkspaceBeforeFirstWrite) {
   EXPECT_EQ(StatusCode::INVALID_ARGUMENT, spool.error().code());
 }
 
+#ifndef _WIN32
+TEST_F(FtsSpoolTest, ScratchDirectoriesArePrivateOnCreation) {
+  auto nested = FtsSpoolWorkspace::Create(workspace_->directory(), 1024, 1);
+  ASSERT_TRUE(nested);
+  const auto task = std::filesystem::u8path((*nested)->directory());
+  for (const auto &directory : {task.parent_path(), task}) {
+    const auto mode = std::filesystem::status(directory).permissions();
+    EXPECT_EQ(mode & (std::filesystem::perms::group_all |
+                      std::filesystem::perms::others_all),
+              std::filesystem::perms::none);
+  }
+}
+#endif
+
 TEST_F(FtsSpoolTest, PreservesBytesAcrossSequentialAndMixedIo) {
   auto spool = FtsSpool::Create(workspace_);
   ASSERT_TRUE(spool.has_value());
