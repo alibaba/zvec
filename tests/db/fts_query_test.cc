@@ -402,6 +402,7 @@ TEST_F(FtsQueryTest, EmptyWritingSnapshotCanAcceptTheFirstRow) {
   CollectionOptions options{false, true};
   auto source = Collection::CreateAndOpen(kTestPath, *schema, options);
   ASSERT_TRUE(source) << source.error().message();
+  EXPECT_FALSE(internal::SnapshotFtsWritingCollection(**source, kTestPath + "/child").ok());
   auto snapshot = kTestPath + ".snapshot";
   FileHelper::RemoveDirectory(snapshot);
   auto status = internal::SnapshotFtsWritingCollection(**source, snapshot);

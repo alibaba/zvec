@@ -478,16 +478,29 @@ Status internal::SnapshotFtsWritingCollection(Collection &source,
   }
   auto status = collection->check_write_state();
   CHECK_RETURN_STATUS(status);
+  const auto directory = ailego::FileHelper::PathFromUtf8(destination);
+  const auto source_dir = ailego::FileHelper::PathFromUtf8(collection->path_);
+  std::error_code error;
+  auto parent = std::filesystem::canonical(
+      directory.has_parent_path() ? directory.parent_path() : ".", error);
+  // Compare existing directories by identity. This also works across drive
+  // letters, through symlinks, and on case-insensitive filesystems.
+  while (!error) {
+    if (std::filesystem::equivalent(parent, source_dir, error)) {
+      return Status::InvalidArgument(
+          "Snapshot directory must be outside the source collection");
+    }
+    if (parent == parent.root_path()) {
+      break;
+    }
+    parent = parent.parent_path();
+  }
+  if (error) {
+    return Status::InvalidArgument("Cannot resolve snapshot parent: ",
+                                   error.message());
+  }
   status = collection->writing_segment_->checkpoint_for_fts();
   CHECK_RETURN_STATUS(status);
-  const auto directory = ailego::FileHelper::PathFromUtf8(destination);
-  std::error_code error;
-  const auto relative = std::filesystem::relative(
-      directory, ailego::FileHelper::PathFromUtf8(collection->path_), error);
-  if (error || relative.empty() || *relative.begin() != "..") {
-    return Status::InvalidArgument(
-        "Snapshot directory must be outside the source collection");
-  }
   if (!std::filesystem::create_directory(directory, error)) {
     return Status::InvalidArgument(
         "Snapshot requires a new destination directory");
