@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include "utility/reusable_read_scratch.h"
 #include "utility/stable_vector_holder.h"
 #include "flat_distance_matrix.h"
 #include "flat_searcher.h"
@@ -31,10 +32,11 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
  public:
   //! Constructor
   FlatStreamerProvider(const FlatStreamer<BATCH_SIZE> *owner) {
-    feature_size_ = owner->meta().element_size();
     total_vector_count_ = owner->entity().vector_count();
     owner_ = owner;
-    block_buffer_.resize(BATCH_SIZE * feature_size_);
+    fuse_snapshots_ = owner->entity().supports_direct_snapshots();
+    directory_ =
+        owner->entity().prepare_provider_directory(total_vector_count_);
   }
 
   //! Create a new iterator
@@ -79,9 +81,87 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
   int get_vectors(
       const uint64_t *keys, uint32_t count,
       std::vector<IndexStorage::MemoryBlock> &blocks) const override {
-    return owner_->entity().get_vectors_by_key(keys, count, blocks);
+    return get_vectors_impl(keys, count, blocks);
+  }
+  int get_vectors(const uint64_t *keys, uint32_t count,
+                  IndexProvider::VectorBlocks &blocks) const override {
+    return get_vectors_impl(keys, count, blocks);
   }
 
+ private:
+  template <typename Blocks>
+  int get_vectors_impl(const uint64_t *keys, uint32_t count,
+                       Blocks &blocks) const try {
+    int ret = IndexError_NotImplemented;
+    if (directory_) {
+      ret = owner_->entity().get_directory_vectors(
+          keys, count, blocks, *directory_,
+          fuse_snapshots_ ? &snapshots_ : nullptr);
+      if (ret != 0 && ret != IndexError_NotImplemented) {
+        blocks.clear();
+        return ret;
+      }
+      if (ret == 0 && fuse_snapshots_) return 0;
+      if (ret == IndexError_NotImplemented) blocks.clear();
+    }
+    if (ret == IndexError_NotImplemented && fuse_snapshots_) {
+      ret = owner_->entity().get_vector_snapshots(keys, count, blocks,
+                                                  snapshots_);
+      if (ret != IndexError_NotImplemented) {
+        if (ret != 0) blocks.clear();
+        return ret;
+      }
+    }
+    if (ret == IndexError_NotImplemented)
+      ret = owner_->entity().get_vectors_by_key(keys, count, blocks);
+    if (ret != 0) {
+      blocks.clear();
+      return ret;
+    }
+    size_t snapshots = 0;
+    for (const auto &block : blocks) {
+      snapshots += block.type_ == IndexStorage::MemoryBlock::MBT_MMAP;
+    }
+    if (!snapshots) return 0;
+
+    // Mapped/scratch views need independent snapshots, but admitting and
+    // freeing each vector separately serializes parallel graph builders on
+    // the process budget. One charged, aligned arena owns this entire batch.
+    // Copies of individual results still deep-copy their complete record.
+    constexpr size_t alignment = AILEGO_CACHE_LINE_SIZE;
+    const size_t bytes = element_size();
+    if (bytes > SIZE_MAX - (alignment - 1)) throw std::bad_alloc();
+    const size_t stride = (bytes + alignment - 1) & ~(alignment - 1);
+    if (stride && snapshots > SIZE_MAX / stride) throw std::bad_alloc();
+    const size_t arena_bytes = snapshots * stride;
+    auto allocate = [&] {
+      auto backing = std::allocate_shared<ailego::BudgetedAlignedBuffer>(
+          ailego::BudgetedAllocator<ailego::BudgetedAlignedBuffer>{},
+          arena_bytes, alignment);
+      return IndexStorage::MemoryBlock::MakeSharedView(backing->data(),
+                                                       backing);
+    };
+    auto arena =
+        ailego::MemoryLimitPool::get_instance().capacity()
+            ? snapshots_.acquire(arena_bytes, alignment, true, allocate)
+            : allocate();
+    arena.scratch_size_ = arena_bytes;
+    size_t offset = 0;
+    for (auto &block : blocks) {
+      if (block.type_ == IndexStorage::MemoryBlock::MBT_MMAP) {
+        auto snapshot = arena.share_scratch_slice(offset, bytes);
+        std::memcpy(snapshot.data_, block.data(), bytes);
+        block = std::move(snapshot);
+        offset += stride;
+      }
+    }
+    return 0;
+  } catch (const std::bad_alloc &) {
+    blocks.clear();
+    return IndexError_NoMemory;
+  }
+
+ public:
   //! Retrieve the owner class
   const std::string &owner_class() const override {
     return owner_->name();
@@ -101,10 +181,10 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
  private:
   //! Members
   const FlatStreamer<BATCH_SIZE> *owner_{nullptr};
-  IndexStorage::Segment::Pointer features_segment_{};
-  uint32_t feature_size_{0};
+  bool fuse_snapshots_{false};
+  std::unique_ptr<FlatStreamerEntity::ProviderDirectory> directory_;
   uint32_t total_vector_count_{0};
-  mutable std::vector<uint8_t> block_buffer_{};
+  mutable ReusableReadScratch snapshots_;
 };
 
 }  // namespace core

@@ -318,6 +318,15 @@ class Quantizer {
     return nullptr;
   }
 
+  // Internal fused query preparation. Quantizers may construct the LUT
+  // directly in the handle's sole, budgeted workspace.
+  virtual int prepare_distance(const void *query, DistanceImpl *out) const {
+    ailego::BudgetedString scratch(quantized_query_vector_length(), '\0');
+    quantize_query(query, scratch.data());
+    *out = distance(scratch.data(), IndexQueryMeta());
+    return 0;
+  }
+
   //! Optional many-to-many kernel for the same encoded layout and arithmetic
   //! as distance(). Keep the dispatch with the quantizer: function addresses
   //! cannot identify a kernel family across independently linked libraries.

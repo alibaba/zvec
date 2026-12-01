@@ -98,8 +98,10 @@ inline int BuildMultiPassHolder(
     return ret;
   }
   if (converter) {
-    core::IndexConverter::TrainAndTransform(converter, *holder);
+    ret = core::IndexConverter::TrainAndTransform(converter, *holder);
+    if (ret != 0) return ret;
     *holder = converter->result();
+    if (!*holder) return core::IndexError_Runtime;
   }
   return 0;
 }

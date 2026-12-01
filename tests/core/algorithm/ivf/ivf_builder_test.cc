@@ -599,9 +599,11 @@ TEST_F(IVFBuilderTest, HalfFloatOrdinalReaderPreservesErrorsAndFallback) {
   ASSERT_EQ(0, reader->read(0, &key, &data));
   ASSERT_NE(nullptr, data);
 
-  // An ordinary multipass source has no ordinal capability. Declining it
-  // must leave the existing reader intact and sequential conversion usable.
-  ASSERT_EQ(0, converter->transform(holder_));
+  // Use an iterator-only source. The numerical holder now also supports
+  // ordinal reads for paged training and can no longer exercise fallback.
+  auto sequential = std::make_shared<IteratorErrorHolder>(
+      holder_, holder_->count(), IteratorErrorOperation::kData);
+  ASSERT_EQ(0, converter->transform(sequential));
   auto fallback = converter->result();
   auto *unsupported = dynamic_cast<OrdinalAccessHolder *>(fallback.get());
   ASSERT_NE(nullptr, unsupported);
@@ -814,12 +816,18 @@ class StableTestHolder : public IndexHolder, public StableVectorHolder {
   size_t count() const override {
     return reported_count ? reported_count : delegate_->count();
   }
-  size_t dimension() const override { return delegate_->dimension(); }
+  size_t dimension() const override {
+    return delegate_->dimension();
+  }
   IndexMeta::DataType data_type() const override {
     return delegate_->data_type();
   }
-  size_t element_size() const override { return delegate_->element_size(); }
-  bool multipass() const override { return true; }
+  size_t element_size() const override {
+    return delegate_->element_size();
+  }
+  bool multipass() const override {
+    return true;
+  }
   IndexHolder::Iterator::Pointer create_iterator() override {
     ++iterations;
     return delegate_->create_iterator();
@@ -846,7 +854,8 @@ TEST_F(IVFBuilderTest, StableSourceKeepsOriginalAddressesAndBackingData) {
   auto source = std::make_shared<StableTestHolder>(holder_);
   std::shared_ptr<const void> lifetime;
   ASSERT_EQ(0, source->retain_stable_data(&lifetime));
-  IVFBuilder::RandomAccessIndexHolder borrowed(index_meta_, std::move(lifetime));
+  IVFBuilder::RandomAccessIndexHolder borrowed(index_meta_,
+                                               std::move(lifetime));
   borrowed.reserve(source->count());
   const void *first = nullptr;
   for (auto iter = source->create_iterator(); iter->is_valid(); iter->next()) {
@@ -874,8 +883,8 @@ TEST_F(IVFBuilderTest, StableSourceSupportsTransformsAndRepeatedDumps) {
   // automatic Cosine/IP centroid converters all retain the original data.
   for (int mode : {0, 1, 2, 3, 4}) {
     SCOPED_TRACE(mode);
-    auto input = std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(
-        dimension_);
+    auto input =
+        std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dimension_);
     // Primary keys deliberately differ from ordinal IDs and arrive unsorted.
     for (size_t i = 0; i < 103; ++i) {
       input->emplace(1000 + (103 - i) * 3,
@@ -927,7 +936,8 @@ TEST_F(IVFBuilderTest, StableSourceSupportsTransformsAndRepeatedDumps) {
            iter->next()) {
         const void *actual = provider->get_vector(iter->key());
         ASSERT_NE(nullptr, actual);
-        EXPECT_EQ(0, std::memcmp(actual, iter->data(), expected->element_size()));
+        EXPECT_EQ(0,
+                  std::memcmp(actual, iter->data(), expected->element_size()));
       }
       provider.reset();
       ASSERT_EQ(0, streamer->close());
@@ -968,9 +978,9 @@ TEST_F(IVFBuilderTest, StableSourceValidatesLifetimeAndCounts) {
 
 TEST_F(IVFBuilderTest, StableSourcePreservesIteratorReadErrors) {
   prepare_index_holder(100, 103);
-  for (auto operation : {IteratorErrorOperation::kValidity,
-                         IteratorErrorOperation::kKey,
-                         IteratorErrorOperation::kData}) {
+  for (auto operation :
+       {IteratorErrorOperation::kValidity, IteratorErrorOperation::kKey,
+        IteratorErrorOperation::kData}) {
     IVFBuilder builder;
     ASSERT_EQ(0, builder.init(index_meta_, params_));
     ASSERT_EQ(0, builder.train(threads_, holder_));

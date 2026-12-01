@@ -13,10 +13,13 @@
 // limitations under the License.
 
 #include <cstring>
+#include <thread>
 #include <utility>
 #include <vector>
 #include <gtest/gtest.h>
 #include <zvec/core/framework/index_storage.h>
+#include "utility/reusable_read_scratch.h"
+#include "../../ailego/buffer/pool_payload_budget.h"
 
 using namespace zvec;
 using namespace zvec::core;
@@ -122,4 +125,60 @@ TEST(MemoryBlockSharedView, DestructionReleasesLastSlice) {
     EXPECT_FALSE(lifetime.expired());
   }
   EXPECT_TRUE(lifetime.expired());
+}
+
+TEST(MemoryBlockSharedSlice, BoundsOwnershipAndFullRecordCopies) {
+  using Block = IndexStorage::MemoryBlock;
+  auto backing = std::make_shared<std::vector<char>>(256, 'x');
+  std::weak_ptr<std::vector<char>> lifetime = backing;
+  auto arena = Block::MakeSharedView(backing->data(), backing);
+  arena.scratch_size_ = backing->size();
+  auto slice = arena.share_scratch_slice(65, 17);
+  ASSERT_NE(nullptr, slice.data());
+  auto copy = slice;
+  static_cast<char *>(copy.data_)[16] = 'y';
+  EXPECT_EQ('x', static_cast<const char *>(slice.data())[16]);
+  EXPECT_EQ('y', static_cast<const char *>(copy.data())[16]);
+  EXPECT_EQ(nullptr, arena.share_scratch_slice(256, 1).data());
+  EXPECT_EQ(nullptr, arena.share_scratch_slice(SIZE_MAX, 1).data());
+  EXPECT_EQ(nullptr, arena.share_scratch_slice(1, SIZE_MAX).data());
+  EXPECT_EQ(nullptr, Block::MakeBorrowedView(backing->data())
+                         .share_scratch_slice(0, 1)
+                         .data());
+  EXPECT_FALSE(slice.can_reuse_scratch(17, 0));
+  auto moved = std::move(slice);
+  backing.reset();
+  arena.reset();
+  EXPECT_FALSE(lifetime.expired());
+  EXPECT_EQ('x', static_cast<const char *>(moved.data())[16]);
+  moved.reset();
+  EXPECT_TRUE(lifetime.expired());
+  EXPECT_EQ('y', static_cast<const char *>(copy.data())[16]);
+}
+
+TEST(MemoryBlockSharedSlice, ReusableSlicesSurviveNextBatchClearAndThreadExit) {
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(64UL << 20));
+  using Block = IndexStorage::MemoryBlock;
+  ReusableReadScratch cache;
+  auto allocate = [] {
+    auto backing = std::make_shared<std::vector<char>>(256, 'a');
+    return Block::MakeSharedView(backing->data(), backing);
+  };
+  auto arena = cache.acquire(256, 0, true, allocate);
+  ASSERT_EQ(Block::MBT_REUSABLE_SCRATCH, arena.type_);
+  arena.scratch_size_ = 256;
+  auto slice = arena.share_scratch_slice(192, 64);
+  arena.reset();
+  // The remaining reader owns only an interior slice, not the entire arena's
+  // writable capacity, even though the cache reports 256 bytes of backing.
+  EXPECT_FALSE(slice.can_reuse_scratch(256, 0));
+  auto next = cache.acquire(256, 0, true, allocate);
+  std::memset(next.data_, 'b', 256);
+  next.reset();
+  cache.clear();
+  EXPECT_EQ('a', static_cast<const char *>(slice.data())[63]);
+  std::thread reader([retained = std::move(slice)] {
+    EXPECT_EQ('a', static_cast<const char *>(retained.data())[63]);
+  });
+  reader.join();
 }
