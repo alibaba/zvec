@@ -218,7 +218,7 @@ jobs:
 
       # The export whitelist is generated, not reviewed symbol by symbol, so
       # the shipped binary is the only ground truth for what libzvec exposes.
-      # Assert the measured surface (2602 exports on macOS/arm64) stayed within
+      # Assert the measured surface (3039 exports on macOS/arm64) stayed within
       # budget and that no engine-internal entity leaked out -- a glob typo
       # would silently widen the ABI surface instead of failing the build.
       #
@@ -230,10 +230,19 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          LIB=$(ls "$ZVEC_DIST_DIR"/lib/libzvec.so "$ZVEC_DIST_DIR"/lib/libzvec.dylib 2>/dev/null | head -1)
-          test -n "$LIB" || { echo "libzvec not found in $ZVEC_DIST_DIR/lib"; exit 1; }
+          # Select the library by platform rather than listing both names: only
+          # one exists per platform, and `ls` exits 2 on a missing operand,
+          # which pipefail turns into a failed step before nm ever runs.
+          case '${{ runner.os }}' in
+            macOS) LIB="$ZVEC_DIST_DIR/lib/libzvec.dylib" ;;
+            *)     LIB="$ZVEC_DIST_DIR/lib/libzvec.so" ;;
+          esac
+          if [ ! -f "$LIB" ]; then
+            echo "::error::libzvec not found in $ZVEC_DIST_DIR/lib"
+            exit 1
+          fi
           SYMS="$RUNNER_TEMP/libzvec_symbols.txt"
-          if [ "$(uname)" = "Darwin" ]; then
+          if [ '${{ runner.os }}' = "macOS" ]; then
             nm -gU "$LIB" > "$SYMS"
           else
             nm -D --defined-only "$LIB" > "$SYMS"
@@ -284,11 +293,15 @@ jobs:
               fi
             done
           done
-          # ls with several operands exits non-zero if any is missing, so collect
-          # instead of testing the exit status: only one of these exists per
-          # platform (libzvec.a on Unix, zvec.lib on Windows).
-          DB_ARCHIVE=$(ls "$ZVEC_INSTALL_DIR"/lib/*zvec.a "$ZVEC_INSTALL_DIR"/lib/zvec.lib 2>/dev/null | head -1)
-          if [ -z "$DB_ARCHIVE" ]; then
+          # Only one of these names exists per platform (libzvec.a on Unix,
+          # zvec.lib on Windows), so select it instead of listing both: `ls`
+          # exits 2 on a missing operand, and with pipefail that fails the step
+          # before the presence check below can report anything useful.
+          case '${{ runner.os }}' in
+            Windows) DB_ARCHIVE="$ZVEC_INSTALL_DIR/lib/zvec.lib" ;;
+            *)       DB_ARCHIVE="$ZVEC_INSTALL_DIR/lib/libzvec.a" ;;
+          esac
+          if [ ! -f "$DB_ARCHIVE" ]; then
             echo "::error::the db-layer archive must still be installed"
             exit 1
           fi
