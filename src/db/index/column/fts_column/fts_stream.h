@@ -19,6 +19,8 @@
 
 namespace zvec::fts {
 
+class FtsTempDirectory;
+
 // Successful logical stdio calls on the private section spools. The peak
 // includes the candidate container and its reserved framing in the same job.
 struct FtsSpoolStats {
@@ -32,21 +34,25 @@ struct FtsSpoolStats {
   }
 };
 
-// One encoding job owns this private directory and a slice of the collection
-// disk budget. The containing job removes the directory on every exit path.
+// One encoding job owns a private directory and a slice of the collection
+// disk budget. The last workspace owner releases the directory and its files.
 class FtsSpoolWorkspace {
  public:
+  static Result<std::shared_ptr<FtsSpoolWorkspace>> Create(
+      const std::string &parent, uint64_t bytes, uint32_t files);
+  const std::string &directory() const;
   static Result<uint64_t> AvailableBytes(const std::string &directory);
-  FtsSpoolWorkspace(std::string directory, uint64_t bytes, uint32_t files)
-      : directory_(std::move(directory)),
-        limit_(bytes),
-        bytes_left_(bytes),
-        files_left_(files) {}
   const FtsSpoolStats &stats() const {
     return stats_;
   }
 
  private:
+  FtsSpoolWorkspace(std::shared_ptr<FtsTempDirectory> directory, uint64_t bytes,
+                    uint32_t files)
+      : owner_(std::move(directory)),
+        limit_(bytes),
+        bytes_left_(bytes),
+        files_left_(files) {}
   friend class FtsSpool;
   friend class FtsContainerWriter;
   bool take(uint64_t bytes) {
@@ -58,7 +64,7 @@ class FtsSpoolWorkspace {
         std::max(stats_.peak_reserved_bytes, limit_ - bytes_left_);
     return true;
   }
-  std::string directory_;
+  std::shared_ptr<FtsTempDirectory> owner_;
   const uint64_t limit_;
   FtsSpoolStats stats_;
   uint64_t bytes_left_;
@@ -72,7 +78,7 @@ class FtsSpoolWorkspace {
 class FtsSpool {
  public:
   static Result<std::unique_ptr<FtsSpool>> Create(
-      const std::shared_ptr<FtsSpoolWorkspace> &workspace = {});
+      const std::shared_ptr<FtsSpoolWorkspace> &workspace);
   ~FtsSpool();
   FtsSpool(const FtsSpool &) = delete;
   FtsSpool &operator=(const FtsSpool &) = delete;

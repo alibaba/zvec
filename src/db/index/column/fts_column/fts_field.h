@@ -97,9 +97,8 @@ format::Digest FtsBoundStatisticsIdentity(BM25Params params, uint64_t documents,
 class FtsFieldWriter {
  public:
   static Result<std::unique_ptr<FtsFieldWriter>> Create(
-      uint64_t row_count, format::FieldMetadata metadata,
-      BM25Params params = {},
-      const std::shared_ptr<FtsSpoolWorkspace> &workspace = {});
+      uint64_t row_count, format::FieldMetadata metadata, BM25Params params,
+      const std::shared_ptr<FtsSpoolWorkspace> &workspace);
   Status add_document(uint32_t row, bool present, uint32_t length);
   Status finish_documents();
   Status begin_term(std::string_view term);
@@ -234,7 +233,9 @@ class FtsFieldReader : public std::enable_shared_from_this<FtsFieldReader> {
   // bound using the current scorer. Only a successful pass enables persisted
   // bounds; reopened readers derive block bounds from the actual TFs using
   // the current scorer.
-  Status verify();
+  // The caller supplies writable scratch for per-row totals. It can be on
+  // a different filesystem from a read-only index.
+  Status verify(const std::shared_ptr<FtsSpoolWorkspace> &workspace);
 
  private:
   friend class FtsPostingCursor;

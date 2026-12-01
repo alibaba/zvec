@@ -237,8 +237,11 @@ Result<FtsRun::Ptr> FtsRun::WriteFields(
   }
   auto owner = retirement->track(path, false, true);
   auto pending_owner = retirement->track(pending, false, true);
-  auto workspace =
-      std::make_shared<FtsSpoolWorkspace>(reservation, temporary_bytes, 16);
+  auto scratch = FtsSpoolWorkspace::Create(reservation, temporary_bytes, 16);
+  if (!scratch) {
+    return tl::make_unexpected(scratch.error());
+  }
+  auto workspace = std::move(*scratch);
   {
     auto dumper = core::IndexFactory::CreateDumper("FileDumper");
     if (!dumper || dumper->create(pending) != 0) {

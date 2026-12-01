@@ -204,8 +204,12 @@ Result<FtsIndexer::Ptr> FtsIndexer::PrepareGeneration(
   }
   // Keep the writer's native handle inside this scope so failure cleanup and
   // publication only run after it closes (including on Windows).
-  auto workspace = std::make_shared<fts::FtsSpoolWorkspace>(
+  auto scratch = fts::FtsSpoolWorkspace::Create(
       reservation_path, temporary_bytes.value_or(UINT64_MAX), UINT32_MAX);
+  if (!scratch) {
+    return tl::make_unexpected(scratch.error());
+  }
+  auto workspace = std::move(*scratch);
   {
     auto dumper = core::IndexFactory::CreateDumper("FileDumper");
     if (!dumper || dumper->create(pending_path) != 0) {

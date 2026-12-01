@@ -470,7 +470,11 @@ Result<std::vector<std::vector<FtsFieldSource::Ptr>>> PrepareSpilledFtsDocument(
   }
   auto store = std::make_shared<Store>();
   store->directory = retirement->track(path, true, true);
-  store->workspace = std::make_shared<FtsSpoolWorkspace>(path, disk_bytes, 4);
+  auto workspace = FtsSpoolWorkspace::Create(path, disk_bytes, 4);
+  if (!workspace) {
+    return tl::make_unexpected(workspace.error());
+  }
+  store->workspace = std::move(*workspace);
   auto keys = FtsSpool::Create(store->workspace);
   auto groups = FtsSpool::Create(store->workspace);
   if (!keys || !groups) {

@@ -25,12 +25,21 @@
 #include "db/index/column/fts_column/fts_file_lifetime.h"
 #include "db/index/column/fts_column/fts_positions.h"
 #include "db/index/column/fts_column/fts_stream.h"
+#include "fts_workspace_test.h"
 
 namespace zvec::fts {
 namespace {
 
-TEST(FtsSpoolTest, PreservesBytesAcrossSequentialAndMixedIo) {
-  auto spool = FtsSpool::Create();
+using FtsSpoolTest = FtsWorkspaceTest;
+
+TEST_F(FtsSpoolTest, RefusesMissingWorkspaceBeforeFirstWrite) {
+  auto spool = FtsSpool::Create(nullptr);
+  ASSERT_FALSE(spool);
+  EXPECT_EQ(StatusCode::INVALID_ARGUMENT, spool.error().code());
+}
+
+TEST_F(FtsSpoolTest, PreservesBytesAcrossSequentialAndMixedIo) {
+  auto spool = FtsSpool::Create(workspace_);
   ASSERT_TRUE(spool.has_value());
   std::string expected;
   for (size_t i = 0; i < 3000; ++i) {
@@ -62,11 +71,12 @@ TEST(FtsSpoolTest, PreservesBytesAcrossSequentialAndMixedIo) {
   EXPECT_EQ(expected, *unchanged);
 }
 
-TEST(FtsSpoolTest, SmallStreamsStayInMemoryAndSpillOnlyUnderTheirWorkspace) {
-  auto workspace = std::make_shared<FtsSpoolWorkspace>(".", 32768, 0);
+TEST_F(FtsSpoolTest, SmallStreamsStayInMemoryAndSpillOnlyUnderTheirWorkspace) {
+  auto workspace = FtsSpoolWorkspace::Create(".", 32768, 0);
+  ASSERT_TRUE(workspace);
   std::vector<std::unique_ptr<FtsSpool>> streams;
   for (unsigned i = 0; i < 16; ++i) {
-    auto stream = FtsSpool::Create(workspace);
+    auto stream = FtsSpool::Create(*workspace);
     ASSERT_TRUE(stream);
     ASSERT_TRUE((*stream)->append("data").ok());
     streams.push_back(std::move(*stream));
@@ -76,15 +86,15 @@ TEST(FtsSpoolTest, SmallStreamsStayInMemoryAndSpillOnlyUnderTheirWorkspace) {
   EXPECT_EQ(*streams.back()->read(0, 4), "data");
 }
 
-TEST(FtsSpoolTest, LargeStreamsReopenAtTheRequestedOffset) {
+TEST_F(FtsSpoolTest, LargeStreamsReopenAtTheRequestedOffset) {
   const auto dir = std::filesystem::path("fts-spool-rotation");
   ASSERT_TRUE(std::filesystem::create_directory(dir));
   {
-    auto workspace =
-        std::make_shared<FtsSpoolWorkspace>(dir.u8string(), 1u << 20, 20);
+    auto workspace = FtsSpoolWorkspace::Create(dir.u8string(), 1u << 20, 20);
+    ASSERT_TRUE(workspace);
     std::vector<std::unique_ptr<FtsSpool>> streams;
     for (char id = 'a'; id <= 't'; ++id) {
-      auto spool = FtsSpool::Create(workspace);
+      auto spool = FtsSpool::Create(*workspace);
       ASSERT_TRUE(spool);
       ASSERT_TRUE((*spool)->append(std::string(10000, id)).ok());
       streams.push_back(std::move(*spool));
@@ -98,7 +108,8 @@ TEST(FtsSpoolTest, LargeStreamsReopenAtTheRequestedOffset) {
       EXPECT_EQ(std::string(1, id) + "!" + id, *bytes);
     }
   }
-  EXPECT_TRUE(std::filesystem::is_empty(dir));
+  EXPECT_TRUE(std::filesystem::is_empty(dir / ".fts-tmp"));
+  EXPECT_TRUE(std::filesystem::remove(dir / ".fts-tmp"));
   EXPECT_TRUE(std::filesystem::remove(dir));
 }
 
@@ -127,9 +138,11 @@ class ShortWriteDumper : public core::IndexDumper {
   }
 };
 
-TEST(FtsContainerWriterTest, AShortWritePermanentlyFailsTheCandidate) {
-  auto writer =
-      FtsContainerWriter::Create(std::make_shared<ShortWriteDumper>());
+using FtsContainerWriterTest = FtsWorkspaceTest;
+
+TEST_F(FtsContainerWriterTest, AShortWritePermanentlyFailsTheCandidate) {
+  auto writer = FtsContainerWriter::Create(std::make_shared<ShortWriteDumper>(),
+                                           4096, workspace_);
   ASSERT_TRUE(writer);
   ASSERT_TRUE((*writer)->begin_section("field.0.terms").ok());
   EXPECT_EQ((*writer)->append("term").code(), StatusCode::UNAVAILABLE);
@@ -138,32 +151,34 @@ TEST(FtsContainerWriterTest, AShortWritePermanentlyFailsTheCandidate) {
   EXPECT_EQ((*writer)->finish({}).code(), StatusCode::UNAVAILABLE);
 }
 
-TEST(FtsContainerWriterTest, RefusesToOverflowOuterContainerSize) {
+TEST_F(FtsContainerWriterTest, RefusesToOverflowOuterContainerSize) {
   class FullDumper : public ShortWriteDumper {
    public:
     size_t size() const override {
       return std::numeric_limits<size_t>::max();
     }
   };
-  auto writer = FtsContainerWriter::Create(std::make_shared<FullDumper>());
+  auto writer = FtsContainerWriter::Create(std::make_shared<FullDumper>(), 4096,
+                                           workspace_);
   ASSERT_FALSE(writer);
   EXPECT_EQ(writer.error().code(), StatusCode::RESOURCE_EXHAUSTED);
 }
 
-TEST(FtsContainerWriterTest, RejectsReservedAndEmbeddedNulSectionNames) {
+TEST_F(FtsContainerWriterTest, RejectsReservedAndEmbeddedNulSectionNames) {
   for (const auto &name :
        {std::string("IndexVersion"), std::string("field.0.terms\0extra", 19)}) {
-    auto writer =
-        FtsContainerWriter::Create(std::make_shared<ShortWriteDumper>());
+    auto writer = FtsContainerWriter::Create(
+        std::make_shared<ShortWriteDumper>(), 4096, workspace_);
     ASSERT_TRUE(writer);
     EXPECT_EQ((*writer)->begin_section(name).code(),
               StatusCode::INVALID_ARGUMENT);
   }
 }
 
-class FtsContainerTest : public testing::Test {
+class FtsContainerTest : public FtsWorkspaceTest {
  protected:
   void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(FtsWorkspaceTest::SetUp());
     ASSERT_EQ(0,
               ailego::MemoryLimitPool::get_instance().init(16 * 1024 * 1024));
     const auto stamp =
@@ -176,7 +191,7 @@ class FtsContainerTest : public testing::Test {
     auto dumper = core::IndexFactory::CreateDumper("FileDumper");
     ASSERT_NE(dumper, nullptr);
     ASSERT_EQ(dumper->create(path_), 0);
-    auto writer = FtsContainerWriter::Create(dumper, 1024);
+    auto writer = FtsContainerWriter::Create(dumper, 1024, workspace_);
     ASSERT_TRUE(writer.has_value());
     ASSERT_TRUE((*writer)->begin_section("field.0.postings").ok());
     for (size_t i = 0; i < payload_.size(); i += 333) {
@@ -224,8 +239,8 @@ class FtsContainerTest : public testing::Test {
                         bool wrong_fingerprint = false, uint32_t doc = 0) {
     auto dumper = core::IndexFactory::CreateDumper("FileDumper");
     ASSERT_EQ(0, dumper->create(path_));
-    auto container = FtsContainerWriter::Create(dumper);
-    auto dictionary = FtsDictionaryWriter::Create();
+    auto container = FtsContainerWriter::Create(dumper, 4096, workspace_);
+    auto dictionary = FtsDictionaryWriter::Create(workspace_);
     ASSERT_TRUE(container);
     ASSERT_TRUE(dictionary);
     format::TermMetadata term;
@@ -625,7 +640,7 @@ TEST_F(FtsContainerTest, CacheIdentityIncludesFileEvenWithSameGeneration) {
   auto dumper = core::IndexFactory::CreateDumper("FileDumper");
   ASSERT_NE(dumper, nullptr);
   ASSERT_EQ(0, dumper->create(other.path));
-  auto writer = FtsContainerWriter::Create(dumper);
+  auto writer = FtsContainerWriter::Create(dumper, 4096, workspace_);
   ASSERT_TRUE(writer);
   ASSERT_TRUE((*writer)->begin_section("field.0.postings").ok());
   ASSERT_TRUE((*writer)->append("other base").ok());
@@ -651,8 +666,8 @@ TEST_F(FtsContainerTest, CacheIdentityIncludesFileEvenWithSameGeneration) {
 TEST_F(FtsContainerTest, DictionarySupportsOrdinalSeekAndBinaryTerms) {
   auto dumper = core::IndexFactory::CreateDumper("FileDumper");
   ASSERT_EQ(0, dumper->create(path_));
-  auto container = FtsContainerWriter::Create(dumper);
-  auto dictionary = FtsDictionaryWriter::Create();
+  auto container = FtsContainerWriter::Create(dumper, 4096, workspace_);
+  auto dictionary = FtsDictionaryWriter::Create(workspace_);
   ASSERT_TRUE(container);
   ASSERT_TRUE(dictionary);
   const std::vector<std::string> terms{"", std::string("a\0b", 3), "alpha",
@@ -775,8 +790,11 @@ TEST_F(FtsContainerTest, EmptyDictionaryAndSemanticValidation) {
   }
 }
 
-TEST(FtsDictionaryWriterTest, RejectsUnsortedAndDuplicateTermsBeforeMutation) {
-  auto writer = FtsDictionaryWriter::Create();
+using FtsDictionaryWriterTest = FtsWorkspaceTest;
+
+TEST_F(FtsDictionaryWriterTest,
+       RejectsUnsortedAndDuplicateTermsBeforeMutation) {
+  auto writer = FtsDictionaryWriter::Create(workspace_);
   ASSERT_TRUE(writer);
   format::TermMetadata term;
   term.document_frequency = term.total_frequency = term.inline_tf = 1;
@@ -789,7 +807,7 @@ TEST(FtsDictionaryWriterTest, RejectsUnsortedAndDuplicateTermsBeforeMutation) {
   ASSERT_TRUE((*writer)->add("c", term).ok());
 }
 
-TEST(FtsDictionaryWriterTest, StreamedTermsPreserveOrderingAndReadErrors) {
+TEST_F(FtsDictionaryWriterTest, StreamedTermsPreserveOrderingAndReadErrors) {
   format::TermMetadata term;
   term.document_frequency = term.total_frequency = term.inline_tf = 1;
   auto source = [](char value) -> FtsTermSource {
@@ -797,7 +815,7 @@ TEST(FtsDictionaryWriterTest, StreamedTermsPreserveOrderingAndReadErrors) {
       return std::string(count, value);
     };
   };
-  auto writer = FtsDictionaryWriter::Create();
+  auto writer = FtsDictionaryWriter::Create(workspace_);
   ASSERT_TRUE(writer);
   ASSERT_TRUE((*writer)->add("b", term).ok());
   ASSERT_TRUE((*writer)->add(8192, source('b'), term).ok());
@@ -810,7 +828,7 @@ TEST(FtsDictionaryWriterTest, StreamedTermsPreserveOrderingAndReadErrors) {
   EXPECT_EQ(StatusCode::INVALID_ARGUMENT,
             (*writer)->add(8192, source('b'), term).code());
   for (bool short_read : {false, true}) {
-    auto failed = FtsDictionaryWriter::Create();
+    auto failed = FtsDictionaryWriter::Create(workspace_);
     ASSERT_TRUE(failed);
     auto status = (*failed)->add(
         8192,
@@ -861,7 +879,7 @@ TEST_F(FtsContainerTest, DictionaryRejectsMalformedDataWithValidChecksums) {
     }
     auto dumper = core::IndexFactory::CreateDumper("FileDumper");
     ASSERT_EQ(0, dumper->create(path_));
-    auto writer = FtsContainerWriter::Create(dumper);
+    auto writer = FtsContainerWriter::Create(dumper, 4096, workspace_);
     ASSERT_TRUE(writer);
     for (auto &section : sections) {
       if (section.first == std::string("field.0.") + mutation.section) {
@@ -894,8 +912,8 @@ TEST_F(FtsContainerTest, DictionaryRejectsMalformedDataWithValidChecksums) {
 TEST_F(FtsContainerTest, LongPositionCursorPreservesDuplicatesAndSeeks) {
   auto dumper = core::IndexFactory::CreateDumper("FileDumper");
   ASSERT_EQ(0, dumper->create(path_));
-  auto container = FtsContainerWriter::Create(dumper);
-  auto writer = FtsPositionsWriter::Create();
+  auto container = FtsContainerWriter::Create(dumper, 4096, workspace_);
+  auto writer = FtsPositionsWriter::Create(workspace_);
   ASSERT_TRUE(container);
   ASSERT_TRUE(writer);
   uint32_t ordinal = 0;
@@ -968,7 +986,7 @@ TEST_F(FtsContainerTest, FieldRoundTripKeepsStatisticsGapsAndTailPostings) {
   field.name = "text";
   field.present_count = field.scoring_document_count = 130;
   field.total_tokens = 258;
-  auto writer = FtsFieldWriter::Create(260, field);
+  auto writer = FtsFieldWriter::Create(260, field, {}, workspace_);
   ASSERT_TRUE(writer);
   for (uint32_t i = 0; i < 129; ++i) {
     ASSERT_TRUE((*writer)->add_document(i * 2, true, i % 3 + 1).ok());
@@ -992,7 +1010,7 @@ TEST_F(FtsContainerTest, FieldRoundTripKeepsStatisticsGapsAndTailPostings) {
   ASSERT_TRUE((*writer)->end_term().ok());
   auto dumper = core::IndexFactory::CreateDumper("FileDumper");
   ASSERT_EQ(0, dumper->create(path_));
-  auto container = FtsContainerWriter::Create(dumper);
+  auto container = FtsContainerWriter::Create(dumper, 4096, workspace_);
   ASSERT_TRUE(container);
   auto completed = (*writer)->finish(container->get(), 0);
   ASSERT_TRUE(completed);
@@ -1006,7 +1024,7 @@ TEST_F(FtsContainerTest, FieldRoundTripKeepsStatisticsGapsAndTailPostings) {
     ASSERT_TRUE(file);
     auto reader = FtsFieldReader::Open(*file, 0);
     ASSERT_TRUE(reader);
-    ASSERT_TRUE((*reader)->verify().ok());
+    ASSERT_TRUE((*reader)->verify(workspace_).ok());
     auto term = (*reader)->lookup("alpha");
     ASSERT_TRUE(term);
     EXPECT_EQ(term->metadata().document_frequency, 129u);
@@ -1087,7 +1105,7 @@ TEST_F(FtsContainerTest, LargeDictionaryHasPagedUpperDirectory) {
   }
 }
 
-TEST_F(FtsContainerTest, RejectsOuterDirectoryBudgetBeforeStorageOpen) {
+TEST_F(FtsContainerTest, RejectsOuterDirectoryBudgetBeforeDirectoryRead) {
   core::IndexFormat::MetaFooter footer{};
   std::fstream file(path_, std::ios::binary | std::ios::in | std::ios::out);
   ASSERT_TRUE(file.is_open());

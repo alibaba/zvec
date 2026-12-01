@@ -2590,7 +2590,7 @@ Result<fts::FtsFieldSource::Ptr> SegmentImpl::open_fts_source(
     rows = doc_ids_.size();
   }
   if (indexer->custom_block()) {
-    return indexer->open_source(field_name, rows);
+    return indexer->open_source(field_name, rows, {}, workspace);
   }
   // GLOBAL_DOC_ID ensures every forward row group participates. Presence is
   // consumed synchronously during export; only one existing Arrow batch is

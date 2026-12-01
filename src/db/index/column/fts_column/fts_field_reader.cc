@@ -746,8 +746,13 @@ Result<FtsPostingBound> FtsPostingCursor::bound(uint32_t target, float boost) {
   return result;
 }
 
-Status FtsFieldReader::verify() {
+Status FtsFieldReader::verify(
+    const std::shared_ptr<FtsSpoolWorkspace> &workspace) {
   bounds_verified_.store(false, std::memory_order_release);
+  auto totals = FtsSpool::Create(workspace);
+  if (!totals) {
+    return totals.error();
+  }
   auto status = dictionary_->verify();
   if (!status.ok()) {
     return status;
@@ -759,10 +764,6 @@ Status FtsFieldReader::verify() {
                                                meta.scoring_document_count,
                                                meta.total_tokens) &&
                 SupportsFiniteBounds();
-  auto totals = FtsSpool::Create();
-  if (!totals) {
-    return totals.error();
-  }
   const uint64_t rows = container_->metadata().row_count;
   const std::string zeros(8192, '\0');
   for (uint64_t row = 0; row < rows;) {

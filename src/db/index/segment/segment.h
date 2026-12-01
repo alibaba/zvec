@@ -304,7 +304,7 @@ class Segment {
   // presence is recovered from forward scan order without re-tokenization.
   virtual Result<fts::FtsFieldSource::Ptr> open_fts_source(
       const std::string &field_name,
-      const std::shared_ptr<fts::FtsSpoolWorkspace> &workspace = {}) const = 0;
+      const std::shared_ptr<fts::FtsSpoolWorkspace> &workspace) const = 0;
 
   // Pure format conversion: no purge, row remapping or statistics change.
   virtual Result<PreparedFtsSeal> prepare_fts_rewrite(

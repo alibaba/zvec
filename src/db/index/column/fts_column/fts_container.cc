@@ -88,28 +88,26 @@ FtsContainerWriter::~FtsContainerWriter() = default;
 Result<std::unique_ptr<FtsContainerWriter>> FtsContainerWriter::Create(
     core::IndexDumper::Pointer dumper, uint32_t layout_granule,
     std::shared_ptr<FtsSpoolWorkspace> workspace) {
-  if (!dumper || layout_granule < 1024 || layout_granule > 65536 ||
-      (layout_granule & (layout_granule - 1)) != 0) {
+  if (!dumper || !workspace || layout_granule < 1024 ||
+      layout_granule > 65536 || (layout_granule & (layout_granule - 1)) != 0) {
     return tl::make_unexpected(
         Status::InvalidArgument("Invalid FTS container writer"));
   }
   if (dumper->size() > PayloadLimit()) {
     return tl::make_unexpected(Exhausted());
   }
-  if (workspace) {
-    // Header, version string, alignment of the version, payload and table,
-    // generated section directory entries and footer. User sections charge
-    // their own record and NUL-terminated name before appending them.
-    const auto framing =
-        dumper->size() + std::strlen(core::IndexVersion::Details()) + 96 +
-        sizeof(core::IndexFormat::MetaFooter) +
-        3 * sizeof(core::IndexFormat::SegmentMeta) + sizeof("IndexVersion") +
-        sizeof("fts.meta") + sizeof("checksums");
-    if (!workspace->take(framing)) {
-      return tl::make_unexpected(
-          Status{StatusCode::RESOURCE_EXHAUSTED,
-                 "FTS candidate framing exceeds disk budget"});
-    }
+  // Header, version string, alignment of the version, payload and table,
+  // generated section directory entries and footer. User sections charge
+  // their own record and NUL-terminated name before appending them.
+  const auto framing =
+      dumper->size() + std::strlen(core::IndexVersion::Details()) + 96 +
+      sizeof(core::IndexFormat::MetaFooter) +
+      3 * sizeof(core::IndexFormat::SegmentMeta) + sizeof("IndexVersion") +
+      sizeof("fts.meta") + sizeof("checksums");
+  if (!workspace->take(framing)) {
+    return tl::make_unexpected(
+        Status{StatusCode::RESOURCE_EXHAUSTED,
+               "FTS candidate framing exceeds disk budget"});
   }
   auto spool = FtsSpool::Create(workspace);
   if (!spool) {
@@ -181,7 +179,7 @@ Status FtsContainerWriter::write_bytes(std::string_view bytes) {
   if (bytes.size() > PayloadLimit() - output_size_) {
     return status_ = Exhausted();
   }
-  if (workspace_ && !workspace_->take(bytes.size())) {
+  if (!workspace_->take(bytes.size())) {
     return status_ = {StatusCode::RESOURCE_EXHAUSTED,
                       "FTS candidate exceeds disk budget"};
   }
@@ -234,8 +232,8 @@ Status FtsContainerWriter::end_section() {
       return status_;
     }
   }
-  if (workspace_ && !workspace_->take(sizeof(core::IndexFormat::SegmentMeta) +
-                                      active_name_.size() + 1)) {
+  if (!workspace_->take(sizeof(core::IndexFormat::SegmentMeta) +
+                        active_name_.size() + 1)) {
     return status_ = {StatusCode::RESOURCE_EXHAUSTED,
                       "FTS directory exceeds disk budget"};
   }

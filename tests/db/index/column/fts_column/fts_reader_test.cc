@@ -25,13 +25,15 @@
 #include "db/index/column/fts_column/fts_writing_reader.h"
 #include "db/index/column/fts_column/iterator/fts_batch_disjunction_iterator.h"
 #include "db/index/column/fts_column/parser/fts_query_parser.h"
+#include "fts_workspace_test.h"
 
 namespace zvec::fts {
 namespace {
 
-class FtsReaderTest : public testing::Test {
+class FtsReaderTest : public FtsWorkspaceTest {
  protected:
   void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(FtsWorkspaceTest::SetUp());
     ASSERT_EQ(0,
               ailego::MemoryLimitPool::get_instance().init(32 * 1024 * 1024));
     FileHelper::RemoveDirectory(legacy_path_);
@@ -93,7 +95,7 @@ class FtsReaderTest : public testing::Test {
     field.incarnation[0] = 2;
     field.present_count = field.scoring_document_count = present;
     field.total_tokens = tokens;
-    auto writer = FtsFieldWriter::Create(lengths.size(), field);
+    auto writer = FtsFieldWriter::Create(lengths.size(), field, {}, workspace_);
     ASSERT_TRUE(writer);
     for (uint32_t row = 0; row < lengths.size(); ++row) {
       ASSERT_TRUE((*writer)
@@ -122,7 +124,7 @@ class FtsReaderTest : public testing::Test {
     }
     auto dumper = core::IndexFactory::CreateDumper("FileDumper");
     ASSERT_EQ(0, dumper->create(custom_path_));
-    auto container = FtsContainerWriter::Create(dumper);
+    auto container = FtsContainerWriter::Create(dumper, 4096, workspace_);
     ASSERT_TRUE(container);
     auto completed = (*writer)->finish(container->get(), 0);
     ASSERT_TRUE(completed);
@@ -339,7 +341,7 @@ TEST_F(FtsReaderTest, DifferentialQueriesPreserveResultsScoresAndTies) {
     FtsColumnIndexer reader;
     ASSERT_TRUE(reader.open_reader(*field));
     compare(reader);  // Reopened: conservative runtime bounds, no full scan.
-    ASSERT_TRUE((*field)->verify().ok());
+    ASSERT_TRUE((*field)->verify(workspace_).ok());
     compare(reader);  // Validated finite bounds: same documents and scores.
   }
 }

@@ -25,13 +25,15 @@
 #include "db/index/column/fts_column/fts_run.h"
 #include "db/index/column/fts_column/fts_source.h"
 #include "db/index/column/fts_column/fts_writing_index.h"
+#include "fts_workspace_test.h"
 
 namespace zvec {
 namespace {
 
-class FtsGenerationTest : public testing::Test {
+class FtsGenerationTest : public fts::FtsWorkspaceTest {
  protected:
   void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(FtsWorkspaceTest::SetUp());
     ASSERT_EQ(0,
               ailego::MemoryLimitPool::get_instance().init(16 * 1024 * 1024));
     FileHelper::RemoveDirectory(path_);
@@ -259,7 +261,7 @@ TEST_F(FtsGenerationTest, WideCheckpointSealsOneFieldAtATimeAfterReopen) {
   EXPECT_GT((*sealed)->spool_stats().peak_reserved_bytes,
             options.temporary_bytes_per_job);
   for (const auto &name : {names.front(), names.back()}) {
-    auto source = (*sealed)->open_source(name, 4);
+    auto source = (*sealed)->open_source(name, 4, {}, workspace_);
     ASSERT_TRUE(source);
     EXPECT_EQ(0u, (*source)->statistics().present);
     EXPECT_EQ(4u, (*source)->statistics().rows);
@@ -352,7 +354,7 @@ TEST_F(FtsGenerationTest, RunSealChecksTemporaryBudgetAndSourceOrder) {
   using Sources = std::vector<std::vector<fts::FtsFieldSource::Ptr>>;
   Sources sources;
   for (const auto &field : fields_) {
-    auto source = (*original)->open_source(field->name(), 3);
+    auto source = (*original)->open_source(field->name(), 3, {}, workspace_);
     ASSERT_TRUE(source);
     sources.push_back({std::move(*source)});
   }
@@ -535,14 +537,16 @@ TEST_F(FtsGenerationTest, LegacySourceExportsExactLengthsPresenceAndTerms) {
     uint32_t row = 0;
     const bool title = std::string(name) == "title";
     auto input = fts::OpenLegacyFtsFieldSource(
-        indexer, 3, [&]() -> Result<std::optional<bool>> {
+        indexer, 3,
+        [&]() -> Result<std::optional<bool>> {
           if (row == 3) {
             return std::optional<bool>{};
           }
           const bool present = !title || row != 1;
           ++row;
           return std::optional<bool>{present};
-        });
+        },
+        fts::kFtsLegacyValueBudget, workspace_);
     ASSERT_TRUE(input.has_value()) << input.error().message();
     indexer.reset();
     if (!title) {
@@ -597,12 +601,14 @@ TEST_F(FtsGenerationTest, MixedMergeUsesForwardRowRankAndPhysicalScoringCount) {
   for (bool mmap : {false, true}) {
     uint32_t row = 0;
     auto legacy = fts::OpenLegacyFtsFieldSource(
-        source_->get("title"), 3, [&]() -> Result<std::optional<bool>> {
+        source_->get("title"), 3,
+        [&]() -> Result<std::optional<bool>> {
           if (row == 3) {
             return std::optional<bool>{};
           }
           return std::optional<bool>{row++ != 1};
-        });
+        },
+        fts::kFtsLegacyValueBudget, workspace_);
     ASSERT_TRUE(legacy.has_value()) << legacy.error().message();
     auto input = fts::FtsContainerReader::Open((*custom)->working_dir(), mmap,
                                                1024 * 1024, *custom);
@@ -614,7 +620,7 @@ TEST_F(FtsGenerationTest, MixedMergeUsesForwardRowRankAndPhysicalScoringCount) {
     const auto output = path_ + "/merged.zfts";
     auto dumper = core::IndexFactory::CreateDumper("FileDumper");
     ASSERT_EQ(0, dumper->create(output));
-    auto writer = fts::FtsContainerWriter::Create(dumper);
+    auto writer = fts::FtsContainerWriter::Create(dumper, 4096, workspace_);
     ASSERT_TRUE(writer.has_value());
     roaring::Roaring deleted;
     deleted.add(0);
@@ -636,7 +642,7 @@ TEST_F(FtsGenerationTest, MixedMergeUsesForwardRowRankAndPhysicalScoringCount) {
     ASSERT_TRUE(container.has_value());
     auto merged = fts::FtsFieldReader::Open(*container, 0);
     ASSERT_TRUE(merged.has_value());
-    auto verified = (*merged)->verify();
+    auto verified = (*merged)->verify(workspace_);
     ASSERT_TRUE(verified.ok()) << verified.message();
     auto missing = (*merged)->document(0);
     ASSERT_TRUE(missing.has_value());
@@ -683,17 +689,19 @@ TEST_F(FtsGenerationTest, ManySmallSourcesFitTheMergeWorkspace) {
   auto custom = source_->prepare_custom(target(), fields_,
                                         fts::FtsRetirementQueue::Create());
   ASSERT_TRUE(custom.has_value()) << custom.error().message();
-  auto immutable = (*custom)->open_source("title", 3);
+  auto immutable = (*custom)->open_source("title", 3, {}, workspace_);
   ASSERT_TRUE(immutable.has_value());
   ASSERT_TRUE(source_->seal_all().ok());
   uint32_t row = 0;
   auto legacy = fts::OpenLegacyFtsFieldSource(
-      source_->get("title"), 3, [&]() -> Result<std::optional<bool>> {
+      source_->get("title"), 3,
+      [&]() -> Result<std::optional<bool>> {
         if (row == 3) {
           return std::optional<bool>{};
         }
         return std::optional<bool>{row++ != 1};
-      });
+      },
+      fts::kFtsLegacyValueBudget, workspace_);
   ASSERT_TRUE(legacy.has_value());
   for (size_t count : {8u, 65u, 129u}) {
     SCOPED_TRACE(count);
@@ -703,7 +711,7 @@ TEST_F(FtsGenerationTest, ManySmallSourcesFitTheMergeWorkspace) {
     const auto path = path_ + "/many-" + std::to_string(count) + ".zfts";
     auto dumper = core::IndexFactory::CreateDumper("FileDumper");
     ASSERT_EQ(0, dumper->create(path));
-    auto writer = fts::FtsContainerWriter::Create(dumper);
+    auto writer = fts::FtsContainerWriter::Create(dumper, 4096, workspace_);
     ASSERT_TRUE(writer.has_value());
     auto merged =
         fts::MergeFtsField(inputs, {}, fts::FtsMergePolicy::kCompact,
@@ -727,7 +735,7 @@ TEST_F(FtsGenerationTest, ManySmallSourcesFitTheMergeWorkspace) {
     ASSERT_TRUE(file.has_value());
     auto field = fts::FtsFieldReader::Open(*file, 0);
     ASSERT_TRUE(field.has_value());
-    ASSERT_TRUE((*field)->verify().ok());
+    ASSERT_TRUE((*field)->verify(workspace_).ok());
     auto beta = (*field)->lookup("beta");
     ASSERT_TRUE(beta.has_value());
     auto postings = (*field)->postings(*beta);
@@ -765,7 +773,7 @@ TEST_F(FtsGenerationTest,
           ++row;
           return std::optional<bool>{present};
         },
-        failure == 3 ? 1 : 8 * 1024 * 1024);
+        failure == 3 ? 1 : 8 * 1024 * 1024, workspace_);
     ASSERT_FALSE(input.has_value());
     EXPECT_EQ(failure == 3 ? StatusCode::RESOURCE_EXHAUSTED
                            : (failure == 2 ? StatusCode::UNAVAILABLE
@@ -780,17 +788,19 @@ TEST_F(FtsGenerationTest, PureRewritePreservesMissingRowsAndExactScores) {
     uint32_t row = 0;
     const bool title = std::string(name) == "title";
     auto input = fts::OpenLegacyFtsFieldSource(
-        source_->get(name), 3, [&]() -> Result<std::optional<bool>> {
+        source_->get(name), 3,
+        [&]() -> Result<std::optional<bool>> {
           if (row == 3) {
             return std::optional<bool>{};
           }
           return std::optional<bool>{row++ != 1 || !title};
-        });
+        },
+        fts::kFtsLegacyValueBudget, workspace_);
     ASSERT_TRUE(input.has_value());
     const auto output = path_ + "/rewrite.zfts";
     auto dumper = core::IndexFactory::CreateDumper("FileDumper");
     ASSERT_EQ(0, dumper->create(output));
-    auto writer = fts::FtsContainerWriter::Create(dumper);
+    auto writer = fts::FtsContainerWriter::Create(dumper, 4096, workspace_);
     ASSERT_TRUE(writer.has_value());
     fts::format::FieldMetadata identity;
     identity.id[0] = 1;
@@ -813,7 +823,7 @@ TEST_F(FtsGenerationTest, PureRewritePreservesMissingRowsAndExactScores) {
       ASSERT_TRUE(container.has_value());
       auto field = fts::FtsFieldReader::Open(*container, 0);
       ASSERT_TRUE(field.has_value());
-      ASSERT_TRUE((*field)->verify().ok());
+      ASSERT_TRUE((*field)->verify(workspace_).ok());
       auto empty = (*field)->document(1);
       ASSERT_TRUE(empty.has_value());
       EXPECT_EQ(!title, empty->present);
@@ -864,7 +874,8 @@ TEST_F(FtsGenerationTest, RebuildWritesActiveTailIntoFinalFieldOrdinal) {
             return (*builder)->finish_rebuilt_field(std::move(field), writer,
                                                     ordinal);
           }
-          auto source = (*existing)->open_source(field.name, 3);
+          auto source =
+              (*existing)->open_source(field.name, 3, {}, writer->workspace());
           if (!source) {
             return tl::make_unexpected(source.error());
           }
@@ -900,7 +911,7 @@ TEST_F(FtsGenerationTest, RewrittenGenerationPreservesFieldsAndReopens) {
     EXPECT_TRUE(previous.expired());
     uint32_t row = 0;
     auto source = field->name() == "title"
-                      ? (*original)->open_source("title", 3)
+                      ? (*original)->open_source("title", 3, {}, workspace_)
                       : source_->open_source(
                             "body", 3,
                             [&]() -> Result<std::optional<bool>> {
@@ -928,7 +939,7 @@ TEST_F(FtsGenerationTest, RewrittenGenerationPreservesFieldsAndReopens) {
             reference.block.fts_base_->base_id);
   auto reopened = FtsIndexer::OpenCustom(reference, fields_, retirement);
   ASSERT_TRUE(reopened.has_value());
-  auto new_title = (*reopened)->open_source("title", 3);
+  auto new_title = (*reopened)->open_source("title", 3, {}, workspace_);
   ASSERT_TRUE(new_title.has_value());
   EXPECT_EQ(original_title.id, (*new_title)->metadata().id);
   EXPECT_EQ(original_title.incarnation, (*new_title)->metadata().incarnation);

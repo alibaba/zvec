@@ -28,7 +28,7 @@ using FtsPositionSource = std::function<Result<std::optional<uint32_t>>()>;
 class FtsPositionsWriter {
  public:
   static Result<std::unique_ptr<FtsPositionsWriter>> Create(
-      const std::shared_ptr<FtsSpoolWorkspace> &workspace = {});
+      const std::shared_ptr<FtsSpoolWorkspace> &workspace);
   Result<format::ByteRange> append_document(uint32_t tf,
                                             const FtsPositionSource &source);
   Result<format::ByteRange> append_block_index(

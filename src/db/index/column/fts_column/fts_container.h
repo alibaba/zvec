@@ -33,8 +33,8 @@ class FtsSpoolWorkspace;
 class FtsContainerWriter {
  public:
   static Result<std::unique_ptr<FtsContainerWriter>> Create(
-      core::IndexDumper::Pointer dumper, uint32_t layout_granule = 4096,
-      std::shared_ptr<FtsSpoolWorkspace> workspace = {});
+      core::IndexDumper::Pointer dumper, uint32_t layout_granule,
+      std::shared_ptr<FtsSpoolWorkspace> workspace);
   ~FtsContainerWriter();
   FtsContainerWriter(const FtsContainerWriter &) = delete;
   FtsContainerWriter &operator=(const FtsContainerWriter &) = delete;

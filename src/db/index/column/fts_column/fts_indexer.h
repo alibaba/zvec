@@ -84,8 +84,8 @@ class FtsIndexer {
   // require presence in exact forward scan order; custom fields carry it.
   Result<fts::FtsFieldSource::Ptr> open_source(
       const std::string &field, uint64_t rows,
-      const fts::FtsPresenceSource &presence = {},
-      const std::shared_ptr<fts::FtsSpoolWorkspace> &workspace = {}) const;
+      const fts::FtsPresenceSource &presence,
+      const std::shared_ptr<fts::FtsSpoolWorkspace> &workspace) const;
 
   using FieldBuilder = std::function<Result<fts::format::FieldMetadata>(
       fts::format::FieldMetadata, fts::FtsContainerWriter *, uint32_t)>;

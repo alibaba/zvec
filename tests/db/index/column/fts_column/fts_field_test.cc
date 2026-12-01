@@ -18,6 +18,8 @@
 #include <cfenv>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <set>
 #include <thread>
 #include <gtest/gtest.h>
@@ -26,8 +28,10 @@
 #include "db/index/column/fts_column/fts_merge.h"
 #include "db/index/column/fts_column/fts_run.h"
 #include "db/index/column/fts_column/fts_source.h"
+#include "db/index/column/fts_column/fts_temp_directory.h"
 #include "db/index/column/fts_column/fts_writing_reader.h"
 #include "db/index/column/fts_column/iterator/fts_batch_disjunction_iterator.h"
+#include "fts_workspace_test.h"
 
 namespace zvec::fts {
 namespace {
@@ -38,9 +42,10 @@ struct TermInput {
   uint32_t tf;
 };
 
-class FtsFieldTest : public testing::Test {
+class FtsFieldTest : public FtsWorkspaceTest {
  protected:
   void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(FtsWorkspaceTest::SetUp());
     ASSERT_EQ(0,
               ailego::MemoryLimitPool::get_instance().init(16 * 1024 * 1024));
     path_ = "fts_field_test_" +
@@ -67,7 +72,7 @@ class FtsFieldTest : public testing::Test {
     }
     auto dumper = core::IndexFactory::CreateDumper("FileDumper");
     ASSERT_EQ(0, dumper->create(path_));
-    auto container = FtsContainerWriter::Create(dumper);
+    auto container = FtsContainerWriter::Create(dumper, 4096, workspace_);
     ASSERT_TRUE(container);
     format::Metadata metadata;
     metadata.base_id[0] = 1;
@@ -81,7 +86,8 @@ class FtsFieldTest : public testing::Test {
       info.present_count = present;
       info.scoring_document_count = lengths_.size();  // Reducer-compatible N.
       info.total_tokens = tokens;
-      auto writer = FtsFieldWriter::Create(lengths_.size(), info);
+      auto writer =
+          FtsFieldWriter::Create(lengths_.size(), info, {}, workspace_);
       ASSERT_TRUE(writer);
       for (uint32_t row = 0; row < lengths_.size(); ++row) {
         if (lengths_[row] != 0 || row + 1 == lengths_.size()) {
@@ -133,7 +139,7 @@ class FtsFieldTest : public testing::Test {
     }
     auto dumper = core::IndexFactory::CreateDumper("FileDumper");
     ASSERT_EQ(0, dumper->create(path_));
-    auto container = FtsContainerWriter::Create(dumper);
+    auto container = FtsContainerWriter::Create(dumper, 4096, workspace_);
     ASSERT_TRUE(container);
     for (const auto &section : sections) {
       ASSERT_TRUE((*container)->begin_section(section.first).ok());
@@ -147,6 +153,35 @@ class FtsFieldTest : public testing::Test {
   std::string path_;
   std::vector<uint32_t> lengths_;
 };
+
+TEST_F(FtsFieldTest, VerifiesReadOnlyIndexWithCallerOwnedScratch) {
+  build({{"term", 40, 2}}, 1, 2048);
+  auto source = FtsTempDirectory::Create(".");
+  ASSERT_TRUE(source);
+  const auto directory = std::filesystem::u8path((*source)->path());
+  const auto index = directory / "field.zfts";
+  std::filesystem::rename(std::filesystem::u8path(path_), index);
+  // Make scratch creation under the index impossible on every platform.
+  std::ofstream(directory / ".fts-tmp").put('x');
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(index.u8string(), mmap);
+    ASSERT_TRUE(file);
+    auto field = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(field);
+    auto scratch = FtsSpoolWorkspace::Create(".", 8 * 2048 - 1, 1);
+    ASSERT_TRUE(scratch);
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED,
+              (*field)->verify(*scratch).code());
+    EXPECT_TRUE(std::filesystem::is_empty(
+        std::filesystem::u8path((*scratch)->directory())));
+    scratch = FtsSpoolWorkspace::Create(".", 8 * 2048, 1);
+    ASSERT_TRUE(scratch);
+    ASSERT_TRUE((*field)->verify(*scratch).ok());
+    EXPECT_GT((*scratch)->stats().written_bytes, 0u);
+    EXPECT_TRUE(std::filesystem::is_empty(
+        std::filesystem::u8path((*scratch)->directory())));
+  }
+}
 
 TEST_F(FtsFieldTest, BufferDictionaryReusesFencesAndResolvesEqualPrefixes) {
   std::vector<TermInput> terms;
@@ -309,14 +344,14 @@ TEST_F(FtsFieldTest, StreamsOversizedTermWithoutMaterializingItsKey) {
   };
   auto dumper = core::IndexFactory::CreateDumper("FileDumper");
   ASSERT_EQ(0, dumper->create(path_));
-  auto container = FtsContainerWriter::Create(dumper);
+  auto container = FtsContainerWriter::Create(dumper, 4096, workspace_);
   ASSERT_TRUE(container);
   format::FieldMetadata info;
   info.id[0] = 1;
   info.incarnation[0] = 2;
   info.name = "text";
   info.present_count = info.scoring_document_count = info.total_tokens = 1;
-  auto writer = FtsFieldWriter::Create(1, info);
+  auto writer = FtsFieldWriter::Create(1, info, {}, workspace_);
   ASSERT_TRUE(writer);
   ASSERT_TRUE((*writer)->add_document(0, true, 1).ok());
   ASSERT_TRUE((*writer)->finish_documents().ok());
@@ -347,7 +382,7 @@ TEST_F(FtsFieldTest, StreamsOversizedTermWithoutMaterializingItsKey) {
     ASSERT_TRUE(file);
     auto reader = FtsFieldReader::Open(*file, 0);
     ASSERT_TRUE(reader);
-    ASSERT_TRUE((*reader)->verify().ok());
+    ASSERT_TRUE((*reader)->verify(workspace_).ok());
     auto source = OpenCustomFtsFieldSource(*reader);
     ASSERT_TRUE(source.has_value()) << source.error().message();
     // The reducer compares and rewrites this same oversized key from two
@@ -356,7 +391,8 @@ TEST_F(FtsFieldTest, StreamsOversizedTermWithoutMaterializingItsKey) {
     {
       auto merged_dumper = core::IndexFactory::CreateDumper("FileDumper");
       ASSERT_EQ(0, merged_dumper->create(merged_path));
-      auto merged_container = FtsContainerWriter::Create(merged_dumper);
+      auto merged_container =
+          FtsContainerWriter::Create(merged_dumper, 4096, workspace_);
       ASSERT_TRUE(merged_container.has_value());
       roaring::Roaring deleted;
       deleted.add(0);
@@ -371,7 +407,7 @@ TEST_F(FtsFieldTest, StreamsOversizedTermWithoutMaterializingItsKey) {
       ASSERT_TRUE(merged_file.has_value());
       auto merged_reader = FtsFieldReader::Open(*merged_file, 0);
       ASSERT_TRUE(merged_reader.has_value());
-      ASSERT_TRUE((*merged_reader)->verify().ok());
+      ASSERT_TRUE((*merged_reader)->verify(workspace_).ok());
       auto merged_term = (*merged_reader)->term_at(0);
       ASSERT_TRUE(merged_term.has_value());
       EXPECT_EQ(length, merged_term->term_size());
@@ -498,7 +534,7 @@ TEST_F(FtsFieldTest, PostingThresholdsMultifieldAndScoreBounds) {
     auto a = (*reader)->lookup("a");
     ASSERT_TRUE(a);
     EXPECT_TRUE(std::isfinite((*reader)->max_score(*a)));
-    ASSERT_TRUE((*reader)->verify().ok());
+    ASSERT_TRUE((*reader)->verify(workspace_).ok());
     EXPECT_EQ((*reader)->metadata().scoring_document_count, 260u);
     EXPECT_EQ((*reader)->metadata().present_count, 130u);
     BM25Scorer oracle;
@@ -536,12 +572,12 @@ TEST_F(FtsFieldTest, PostingThresholdsMultifieldAndScoreBounds) {
     }
     auto other = FtsFieldReader::Open(*file, 1);
     ASSERT_TRUE(other);
-    ASSERT_TRUE((*other)->verify().ok());
+    ASSERT_TRUE((*other)->verify(workspace_).ok());
     EXPECT_EQ((*other)->postings(*a).error().code(),
               StatusCode::INVALID_ARGUMENT);
     auto different = FtsFieldReader::Open(*file, 0, BM25Params{2.0f, 0.5f});
     ASSERT_TRUE(different);
-    ASSERT_TRUE((*different)->verify().ok());
+    ASSERT_TRUE((*different)->verify(workspace_).ok());
     auto different_term = (*different)->lookup("a");
     ASSERT_TRUE(different_term);
     EXPECT_GE((*different)->max_score(*different_term),
@@ -556,7 +592,7 @@ TEST_F(FtsFieldTest, CustomTermQueryPreservesScoresAndPinsGeneration) {
     ASSERT_TRUE(file);
     auto field = FtsFieldReader::Open(*file, 0);
     ASSERT_TRUE(field);
-    ASSERT_TRUE((*field)->verify().ok());
+    ASSERT_TRUE((*field)->verify(workspace_).ok());
     FtsColumnIndexer query;
     ASSERT_TRUE(query.open_reader(*field));
     field->reset();
@@ -906,7 +942,7 @@ TEST_F(FtsFieldTest, MillionPositionsUseBoundedCursorAndPreserveGeneration) {
     ASSERT_TRUE(file);
     auto reader = FtsFieldReader::Open(*file, 0);
     ASSERT_TRUE(reader);
-    ASSERT_TRUE((*reader)->verify().ok());
+    ASSERT_TRUE((*reader)->verify(workspace_).ok());
     auto term = (*reader)->lookup("long");
     ASSERT_TRUE(term);
     auto cursor = (*reader)->postings(*term);
@@ -956,7 +992,7 @@ TEST_F(FtsFieldTest, CorruptPositionIndexIsAnErrorNotEof) {
     EXPECT_EQ((*cursor)->positions().error().code(),
               StatusCode::INTERNAL_ERROR);
     EXPECT_EQ((*cursor)->next().error().code(), StatusCode::INTERNAL_ERROR);
-    EXPECT_EQ((*reader)->verify().code(), StatusCode::INTERNAL_ERROR);
+    EXPECT_EQ((*reader)->verify(workspace_).code(), StatusCode::INTERNAL_ERROR);
     FtsColumnIndexer query_reader;
     ASSERT_TRUE(query_reader.open_reader(*reader));
     PhraseNode phrase;
@@ -1110,7 +1146,7 @@ TEST_F(FtsFieldTest, ConcurrentReadersUseIndependentCursors) {
     ASSERT_TRUE(file);
     auto reader = FtsFieldReader::Open(*file, 0);
     ASSERT_TRUE(reader);
-    ASSERT_TRUE((*reader)->verify().ok());
+    ASSERT_TRUE((*reader)->verify(workspace_).ok());
     std::atomic<bool> success{true};
     std::vector<std::thread> workers;
     for (uint32_t worker = 0; worker < 8; ++worker) {
@@ -1160,7 +1196,7 @@ TEST_F(FtsFieldTest, EmptyFieldRetainsMissingAndPresentZeroRows) {
     ASSERT_TRUE(file);
     auto reader = FtsFieldReader::Open(*file, 0);
     ASSERT_TRUE(reader);
-    ASSERT_TRUE((*reader)->verify().ok());
+    ASSERT_TRUE((*reader)->verify(workspace_).ok());
     EXPECT_EQ((*reader)->metadata().term_count, 0u);
     EXPECT_EQ((*reader)->metadata().present_count, 1u);
     EXPECT_EQ((*reader)->metadata().scoring_document_count, 260u);
@@ -1189,7 +1225,7 @@ TEST_F(FtsFieldTest, UnderestimatedPersistedBoundsUseRuntimeFallback) {
     ASSERT_TRUE(file);
     auto reader = FtsFieldReader::Open(*file, 0);
     ASSERT_TRUE(reader);
-    ASSERT_TRUE((*reader)->verify().ok());
+    ASSERT_TRUE((*reader)->verify(workspace_).ok());
     auto term = (*reader)->lookup("a");
     ASSERT_TRUE(term);
     const float fallback = (*reader)->max_score(*term);
@@ -1210,7 +1246,7 @@ TEST_F(FtsFieldTest, PositionSubblockBoundaryAndMalformedDirectory) {
     ASSERT_TRUE(file);
     auto reader = FtsFieldReader::Open(*file, 0);
     ASSERT_TRUE(reader);
-    ASSERT_TRUE((*reader)->verify().ok());
+    ASSERT_TRUE((*reader)->verify(workspace_).ok());
     auto term = (*reader)->lookup("a");
     ASSERT_TRUE(term);
     auto cursor = (*reader)->postings(*term);
@@ -1240,7 +1276,7 @@ TEST_F(FtsFieldTest, PositionSubblockBoundaryAndMalformedDirectory) {
     ASSERT_TRUE(file);
     auto reader = FtsFieldReader::Open(*file, 0);
     ASSERT_TRUE(reader);
-    EXPECT_EQ((*reader)->verify().code(), StatusCode::INTERNAL_ERROR);
+    EXPECT_EQ((*reader)->verify(workspace_).code(), StatusCode::INTERNAL_ERROR);
   }
 }
 
@@ -1255,7 +1291,7 @@ TEST_F(FtsFieldTest, DocumentTotalsSurvivePageChangesAndTermRestarts) {
   for (int invalid : {0, 1, 2}) {
     auto dumper = core::IndexFactory::CreateDumper("FileDumper");
     ASSERT_EQ(0, dumper->create(path_));
-    auto container = FtsContainerWriter::Create(dumper);
+    auto container = FtsContainerWriter::Create(dumper, 4096, workspace_);
     ASSERT_TRUE(container);
     format::FieldMetadata field;
     field.id[0] = 1;
@@ -1263,7 +1299,7 @@ TEST_F(FtsFieldTest, DocumentTotalsSurvivePageChangesAndTermRestarts) {
     field.name = "text";
     field.present_count = field.scoring_document_count = rows - 1;
     field.total_tokens = docs.size() * 2;
-    auto writer = FtsFieldWriter::Create(rows, field);
+    auto writer = FtsFieldWriter::Create(rows, field, {}, workspace_);
     ASSERT_TRUE(writer);
     for (uint32_t row = 0; row < rows; ++row) {
       const bool populated =
@@ -1318,7 +1354,7 @@ TEST_F(FtsFieldTest, DocumentTotalsSurvivePageChangesAndTermRestarts) {
       ASSERT_TRUE(file);
       auto reader = FtsFieldReader::Open(*file, 0);
       ASSERT_TRUE(reader);
-      ASSERT_TRUE((*reader)->verify().ok());
+      ASSERT_TRUE((*reader)->verify(workspace_).ok());
       for (uint32_t doc : docs) {
         auto length = (*reader)->document(doc);
         ASSERT_TRUE(length);
@@ -1336,7 +1372,9 @@ TEST_F(FtsFieldTest, DocumentTotalsSurvivePageChangesAndTermRestarts) {
   }
 }
 
-TEST(FtsFieldWriterTest, DocumentStateKeepsPresenceAndFullUint32Range) {
+using FtsFieldWriterTest = FtsWorkspaceTest;
+
+TEST_F(FtsFieldWriterTest, DocumentStateKeepsPresenceAndFullUint32Range) {
   FtsBuildDocumentState missing{0, UINT32_MAX};
   EXPECT_FALSE(missing.present());
   EXPECT_TRUE(missing.complete());
@@ -1365,12 +1403,12 @@ TEST(FtsFieldWriterTest, DocumentStateKeepsPresenceAndFullUint32Range) {
   EXPECT_FALSE(inconsistent.complete());
 }
 
-TEST(FtsFieldWriterTest, MaximumLengthAndTokenTotalAreNotTruncated) {
+TEST_F(FtsFieldWriterTest, MaximumLengthAndTokenTotalAreNotTruncated) {
   for (uint32_t length : {UINT32_MAX - 1, UINT32_MAX}) {
     format::FieldMetadata field;
     field.present_count = field.scoring_document_count = 2;
     field.total_tokens = uint64_t{length} * 2;
-    auto writer = FtsFieldWriter::Create(2, field);
+    auto writer = FtsFieldWriter::Create(2, field, {}, workspace_);
     ASSERT_TRUE(writer);
     ASSERT_TRUE((*writer)->add_document(0, true, length).ok());
     ASSERT_TRUE((*writer)->add_document(1, true, length).ok());
@@ -1392,16 +1430,16 @@ TEST(FtsFieldWriterTest, MaximumLengthAndTokenTotalAreNotTruncated) {
   }
 }
 
-TEST(FtsFieldWriterTest, SourceErrorsAndInconsistentTotalsPreventFinish) {
+TEST_F(FtsFieldWriterTest, SourceErrorsAndInconsistentTotalsPreventFinish) {
   format::FieldMetadata field;
   field.present_count = field.scoring_document_count = 1;
   field.total_tokens = 2;
-  auto writer = FtsFieldWriter::Create(1, field);
+  auto writer = FtsFieldWriter::Create(1, field, {}, workspace_);
   ASSERT_TRUE(writer);
   ASSERT_TRUE((*writer)->add_document(0, true, 1).ok());
   EXPECT_EQ((*writer)->finish_documents().code(), StatusCode::INVALID_ARGUMENT);
   EXPECT_EQ((*writer)->begin_term("a").code(), StatusCode::INVALID_ARGUMENT);
-  writer = FtsFieldWriter::Create(1, field);
+  writer = FtsFieldWriter::Create(1, field, {}, workspace_);
   ASSERT_TRUE(writer);
   ASSERT_TRUE((*writer)->add_document(0, true, 2).ok());
   ASSERT_TRUE((*writer)->finish_documents().ok());

@@ -24,13 +24,16 @@
 #include "db/index/segment/segment_helper.h"
 #include "db/index/segment/segment_manager.h"
 #include "db/index/storage/wal/wal_file.h"
+#include "../column/fts_column/fts_workspace_test.h"
 
 namespace zvec {
 namespace {
 
-class FtsSegmentPublicationTest : public testing::TestWithParam<bool> {
+class FtsSegmentPublicationTest : public fts::FtsWorkspaceTest,
+                                  public testing::WithParamInterface<bool> {
  protected:
   void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(FtsWorkspaceTest::SetUp());
     ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_WARN);
     ASSERT_EQ(0,
               ailego::MemoryLimitPool::get_instance().init(64 * 1024 * 1024));
@@ -239,7 +242,7 @@ TEST_P(FtsSegmentPublicationTest,
       path_, schema_, *segment_->meta(), ids_, deletes_, versions_,
       SegmentOptions{true, !GetParam(), 64 * 1024 * 1024});
   ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
-  auto source = (*reopened)->open_fts_source("text");
+  auto source = (*reopened)->open_fts_source("text", workspace_);
   ASSERT_TRUE(source.has_value()) << source.error().message();
   EXPECT_EQ(2, (*source)->statistics().scoring_documents);
   EXPECT_EQ(3, (*source)->statistics().total_tokens);
@@ -579,7 +582,7 @@ TEST_P(FtsSegmentPublicationTest, MultiFieldDdlKeepsOtherFieldAndOldReader) {
   auto old_reader = (*segment)->get_fts_indexer("text");
   fts::format::Identity title_identity;
   {
-    auto title = (*segment)->open_fts_source("title");
+    auto title = (*segment)->open_fts_source("title", workspace_);
     ASSERT_TRUE(title.has_value());
     title_identity = (*title)->metadata().incarnation;
   }
@@ -594,7 +597,7 @@ TEST_P(FtsSegmentPublicationTest, MultiFieldDdlKeepsOtherFieldAndOldReader) {
   ASSERT_TRUE((*versions)->commit(candidate).ok());
   ASSERT_TRUE((*segment)->reload_fts_index(schema, changed, indexer).ok());
   indexer.reset();
-  auto title = (*segment)->open_fts_source("title");
+  auto title = (*segment)->open_fts_source("title", workspace_);
   ASSERT_TRUE(title.has_value());
   EXPECT_EQ(title_identity, (*title)->metadata().incarnation);
   EXPECT_EQ(1, (*title)->statistics().scoring_documents);
@@ -618,11 +621,11 @@ TEST_P(FtsSegmentPublicationTest, MultiFieldDdlKeepsOtherFieldAndOldReader) {
     ASSERT_TRUE((*versions)->commit(candidate).ok());
     ASSERT_TRUE((*segment)->reload_fts_index(schema, changed, indexer).ok());
     indexer.reset();
-    auto extra = (*segment)->open_fts_source("extra");
+    auto extra = (*segment)->open_fts_source("extra", workspace_);
     ASSERT_TRUE(extra.has_value());
     EXPECT_NE(extra_identity, (*extra)->metadata().incarnation);
     extra_identity = (*extra)->metadata().incarnation;
-    auto unchanged = (*segment)->open_fts_source("title");
+    auto unchanged = (*segment)->open_fts_source("title", workspace_);
     ASSERT_TRUE(unchanged.has_value());
     EXPECT_EQ(title_identity, (*unchanged)->metadata().incarnation);
     EXPECT_EQ(1, (*unchanged)->statistics().scoring_documents);

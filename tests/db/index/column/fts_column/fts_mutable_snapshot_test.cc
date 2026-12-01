@@ -20,13 +20,15 @@
 #include "db/index/column/fts_column/fts_column_indexer.h"
 #include "db/index/column/fts_column/fts_rocksdb_merge.h"
 #include "db/index/column/fts_column/fts_utils.h"
+#include "fts_workspace_test.h"
 
 namespace zvec::fts {
 namespace {
 
-class FtsMutableSnapshotTest : public testing::Test {
+class FtsMutableSnapshotTest : public FtsWorkspaceTest {
  protected:
   void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(FtsWorkspaceTest::SetUp());
     ASSERT_EQ(0,
               ailego::MemoryLimitPool::get_instance().init(16 * 1024 * 1024));
     FileHelper::RemoveDirectory(path_);
@@ -77,7 +79,7 @@ class FtsMutableSnapshotTest : public testing::Test {
     if (dumper->create(path) != 0) {
       return tl::make_unexpected(Status::InternalError("Test create failed"));
     }
-    auto container = FtsContainerWriter::Create(dumper);
+    auto container = FtsContainerWriter::Create(dumper, 4096, workspace_);
     if (!container) {
       return tl::make_unexpected(container.error());
     }
@@ -135,7 +137,7 @@ TEST_F(FtsMutableSnapshotTest, ReordersMultipleDocumentBatchesWithGaps) {
     ASSERT_TRUE(file);
     auto reader = FtsFieldReader::Open(*file, 0);
     ASSERT_TRUE(reader);
-    ASSERT_TRUE((*reader)->verify().ok());
+    ASSERT_TRUE((*reader)->verify(workspace_).ok());
     for (uint32_t row = 260; row < rows; ++row) {
       auto document = (*reader)->document(row);
       ASSERT_TRUE(document);
@@ -169,7 +171,7 @@ TEST_F(FtsMutableSnapshotTest,
     ASSERT_TRUE(file);
     auto reader = FtsFieldReader::Open(*file, 0);
     ASSERT_TRUE(reader);
-    ASSERT_TRUE((*reader)->verify().ok());
+    ASSERT_TRUE((*reader)->verify(workspace_).ok());
     EXPECT_FALSE((*reader)->document(1)->present);
     EXPECT_TRUE((*reader)->document(2)->present);
     EXPECT_EQ(0u, (*reader)->document(2)->length);

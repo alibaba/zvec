@@ -72,9 +72,8 @@ class FtsFieldSource {
 using FtsPresenceSource = std::function<Result<std::optional<bool>>()>;
 Result<FtsFieldSource::Ptr> OpenLegacyFtsFieldSource(
     std::shared_ptr<FtsColumnIndexer> field, uint64_t rows,
-    const FtsPresenceSource &presence,
-    size_t value_budget = kFtsLegacyValueBudget,
-    const std::shared_ptr<FtsSpoolWorkspace> &workspace = {});
+    const FtsPresenceSource &presence, size_t value_budget,
+    const std::shared_ptr<FtsSpoolWorkspace> &workspace);
 Result<FtsFieldSource::Ptr> OpenCustomFtsFieldSource(
     FtsFieldReader::Pointer field);
 
