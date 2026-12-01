@@ -232,7 +232,7 @@ Result<std::unique_ptr<PreparedFtsDocument>> FtsWritingIndex::prepare(
   }
   // Direct one-row runs follow any older frozen range. Reserve the root slot,
   // finish encoding and open its reader before WAL. On cancellation the
-  // candidate's last owner removes it and the active row remains available.
+  // writer discards the candidate and the active row remains available.
   auto status = publish_flush();
   CHECK_RETURN_STATUS_EXPECTED(status);
   status = schedule_merge();
@@ -263,6 +263,13 @@ Result<std::unique_ptr<PreparedFtsDocument>> FtsWritingIndex::prepare(
   }
   (*reservation)->spilled_run_ = std::move(*run);
   return reservation;
+}
+
+void FtsWritingIndex::cancel(std::unique_ptr<PreparedFtsDocument> doc) {
+  if (doc && doc->spilled_run_) {
+    doc.reset();
+    retirement_->retry();
+  }
 }
 
 void FtsWritingIndex::apply(PreparedFtsDocument &doc) {

@@ -24,6 +24,7 @@
 #include "db/common/file_helper.h"
 #include "db/index/column/fts_column/fts_indexer.h"
 #include "db/index/column/fts_column/fts_merge.h"
+#include "db/index/column/fts_column/fts_mutable_snapshot.h"
 #include "db/index/column/fts_column/fts_run.h"
 #include "db/index/column/fts_column/fts_source.h"
 #include "db/index/column/fts_column/fts_writing_index.h"
@@ -640,6 +641,46 @@ TEST_F(FtsGenerationTest, FailedPublicationKeepsSourceWritableAndRetryable) {
                 (*retry)->get("body")->total_tokens());
     }
   }
+}
+
+TEST_F(FtsGenerationTest, ReaderSetupFailureDiscardsPublishedOutput) {
+  std::vector<std::string> removed;
+  auto files = fts::FtsRetirementQueue::Create([&](const std::string &path) {
+    removed.push_back(path);
+    return Status::OK();
+  });
+  auto sealed = source_->prepare_custom(target(), fields_, files);
+  ASSERT_TRUE(sealed);
+  auto source = (*sealed)->open_source("title", 3, {}, workspace_);
+  ASSERT_TRUE(source);
+  auto bad_run = fts::FtsRun::WriteFields(
+      path_, false, 3, 7, 0, 1,
+      [&](uint32_t ordinal, fts::FtsContainerWriter *writer, uint32_t *rows) {
+        // The container opens, but the field reader detects the short doclen.
+        *rows = 4;
+        return FtsIndexer::RewriteField(*source, 3, (*source)->metadata(),
+                                        writer, ordinal);
+      },
+      files, files->read_budget(), UINT64_MAX);
+  ASSERT_FALSE(bad_run);
+  ASSERT_EQ(1u, removed.size());
+  EXPECT_FALSE(std::filesystem::exists(removed.back()));
+
+  auto snapshot = source_->capture_mutable(target(), fields_);
+  ASSERT_TRUE(snapshot);
+  auto bad_generation = FtsIndexer::PrepareGeneration(
+      target(), fields_, files,
+      [&](fts::format::FieldMetadata identity, fts::FtsContainerWriter *writer,
+          uint32_t ordinal) {
+        identity.analysis_identity[0] ^= 1;
+        return (*snapshot)->write_field(std::move(identity), {}, writer,
+                                        ordinal);
+      },
+      {});
+  ASSERT_FALSE(bad_generation);
+  ASSERT_EQ(2u, removed.size());
+  EXPECT_FALSE(std::filesystem::exists(removed.back()));
+  EXPECT_EQ(0u, files->pending());
 }
 
 TEST_F(FtsGenerationTest, LegacyImportCanExceedFreshFlushQuota) {

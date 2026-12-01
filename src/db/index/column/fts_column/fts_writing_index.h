@@ -46,6 +46,7 @@ class FtsWritingIndex {
   ~FtsWritingIndex();
 
   Result<std::unique_ptr<PreparedFtsDocument>> prepare(const Fields &values);
+  void cancel(std::unique_ptr<PreparedFtsDocument> doc);
   void apply(PreparedFtsDocument &doc);
   Result<FtsColumnIndexerPtr> reader(const std::string &field) const;
   Status flush();

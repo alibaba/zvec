@@ -252,6 +252,9 @@ Result<FtsRun::Ptr> FtsRun::WriteFields(
   descriptor.file_size =
       std::filesystem::file_size(ailego::FileHelper::PathFromUtf8(path), error);
   if (error) {
+    published->reader.reset();
+    published->owner.reset();
+    retirement->retry();
     return tl::make_unexpected(
         Status{StatusCode::UNAVAILABLE, "Cannot stat prepared FTS run"});
   }
@@ -259,6 +262,7 @@ Result<FtsRun::Ptr> FtsRun::WriteFields(
   auto run = OpenFile(path, std::move(published->reader), segment_id, block_id,
                       descriptor, std::move(published->owner));
   if (!run) {
+    retirement->retry();
     return run;
   }
   (*run)->spool_stats_ = published->stats;

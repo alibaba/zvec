@@ -192,6 +192,8 @@ Result<FtsIndexer::Ptr> FtsIndexer::PrepareGeneration(
                                      std::move(published->reader), true);
   if (prepared) {
     (*prepared)->spool_stats_ = published->stats;
+  } else {
+    retirement->retry();
   }
   return prepared;
 }

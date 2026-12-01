@@ -134,6 +134,39 @@ TEST(ActiveBufferTest, LongCjkDocumentCanBeAppliedInMemoryAndThroughSpill) {
   }
 }
 
+TEST(ActiveBufferTest, CancellingASpilledRowReleasesItsDiskCharge) {
+  const std::string path{"fts_cancel_spill.fixture"};
+  ASSERT_TRUE(FileHelper::CreateDirectory(path));
+  AILEGO_DEFER([&] { FileHelper::RemoveDirectory(path); });
+  auto files = FtsRetirementQueue::Create();
+  CollectionSchema schema("cancel");
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "body", DataType::STRING, true,
+                      std::make_shared<zvec::FtsIndexParams>("whitespace")))
+                  .ok());
+  FtsWritingOptions options;
+  options.active_bytes = 16384;
+  auto writer = FtsWritingIndex::Open(path, 1, 2, false, schema, files,
+                                      files->read_budget(), options);
+  ASSERT_TRUE(writer);
+  std::string input;
+  for (size_t i = 0; i < 22000; ++i) {
+    input += "a ";
+  }
+  auto doc = (*writer)->prepare({input});
+  ASSERT_TRUE(doc);
+  ASSERT_GT(files->uncheckpointed_bytes(), 0u);
+  (*writer)->cancel(std::move(*doc));
+  EXPECT_EQ(0u, files->pending());
+  EXPECT_EQ(0u, files->uncheckpointed_bytes());
+  EXPECT_EQ(0u, (*writer)->rows());
+  auto next = (*writer)->prepare({"next"});
+  ASSERT_TRUE(next);
+  (*writer)->apply(**next);
+  EXPECT_EQ(1u, (*writer)->rows());
+}
+
 TEST(ActiveBufferTest, JiebaNaturalUnitsAndMalformedTail) {
   std::string input = "我爱中华人民共和国，南京市长江大桥。Java SDK\tword ";
   input.append(1, '\0');

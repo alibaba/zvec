@@ -1153,7 +1153,9 @@ Status SegmentImpl::apply_logged(Doc &doc) {
   }
   auto status = append_wal(doc);
   if (!status.ok()) {
-    prepared_fts_.reset();
+    if (prepared_fts_) {
+      writing_fts_->cancel(std::move(prepared_fts_));
+    }
     return status;
   }
   switch (doc.get_operator()) {
