@@ -643,6 +643,85 @@ TEST_F(CollectionTest, FirstFtsBackfillUsesTheTargetWritersTokenBudget) {
   EXPECT_EQ("old", hits->front()->pk_ref());
 }
 
+TEST_F(CollectionTest, LegacyWriterBackfillsSecondFtsFieldBeforeReopen) {
+  CollectionSchema schema("backfill");
+  // This legacy pipeline fits sealed metadata but exceeds run analyzer
+  // admission.
+  auto original_filters = std::make_shared<FtsIndexParams>(
+      "standard", std::vector<std::string>(17000, "lowercase"));
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "title", DataType::STRING, true, original_filters))
+                  .ok());
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "body", DataType::STRING, true))
+                  .ok());
+  auto created =
+      internal::CreateLegacyFtsCollection(col_path, schema, options_);
+  ASSERT_TRUE(created) << created.error().message();
+  collection_ = std::move(*created);
+  std::vector<Doc> docs(1);
+  docs[0].set_pk("old");
+  ASSERT_TRUE(docs[0].set<std::string>("title", "original"));
+  ASSERT_TRUE(docs[0].set<std::string>(
+      "body", std::string(256 * 1024, 'x') + " NEEDLE"));
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 1));
+  ASSERT_TRUE(collection_->close().ok());
+  collection_.reset();
+  {
+    // A sealed-format collection predating writing runs retains its RocksDB
+    // writer even after its manifest starts preferring sealed generations.
+    auto versions = VersionManager::Recovery(col_path);
+    ASSERT_TRUE(versions) << versions.error().message();
+    auto version = (*versions)->get_current_version();
+    ASSERT_FALSE(version.use_fts_runs());
+    version.set_prefer_sealed_fts(true);
+    auto status = (*versions)->commit(version);
+    ASSERT_TRUE(status.ok()) << status.message();
+  }
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto oversized =
+      std::make_shared<FtsIndexParams>("standard", std::vector<std::string>{},
+                                       "{" + std::string(1u << 20, ' ') + "}");
+  auto status = collection_->create_index("body", oversized);
+  ASSERT_EQ(StatusCode::RESOURCE_EXHAUSTED, status.code()) << status.message();
+  {
+    auto versions = VersionManager::Recovery(col_path);
+    ASSERT_TRUE(versions) << versions.error().message();
+    EXPECT_TRUE(
+        (*versions)->get_current_version().persisted_segment_metas().empty());
+  }
+  auto filters = std::make_shared<FtsIndexParams>(
+      "whitespace", std::vector<std::string>{"ascii_folding", "lowercase"});
+  status = collection_->create_index("body", filters);
+  ASSERT_TRUE(status.ok()) << status.message();
+  docs[0].set_pk("new");
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 1));
+  ASSERT_TRUE(collection_->close().ok());
+  collection_.reset();
+  auto versions = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(versions) << versions.error().message();
+  const auto version = (*versions)->get_current_version();
+  EXPECT_FALSE(version.use_fts_runs());
+  ASSERT_TRUE(version.writing_segment_meta());
+  EXPECT_FALSE(version.writing_segment_meta()->writing_fts_checkpoint());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  SearchQuery query;
+  query.target_.field_name_ = "body";
+  FtsClause clause;
+  clause.query_string_ = "needle";
+  query.target_.clause_ = clause;
+  query.topk_ = 2;
+  auto hits = collection_->query(query);
+  ASSERT_TRUE(hits) << hits.error().message();
+  ASSERT_EQ(2u, hits->size());
+  std::vector<std::string> keys{hits->front()->pk_ref(),
+                                hits->back()->pk_ref()};
+  std::sort(keys.begin(), keys.end());
+  EXPECT_EQ((std::vector<std::string>{"new", "old"}), keys);
+}
+
 TEST_F(CollectionTest, Feature_CreateAndOpen_Empty) {
   int doc_count = 0;
   int loop_count = 100;

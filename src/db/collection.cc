@@ -51,6 +51,7 @@
 #include "db/doc_iterator_internal.h"
 #include "db/fts_writing_collection.h"
 #include "db/index/column/fts_column/fts_merge.h"
+#include "db/index/column/fts_column/fts_schema_metadata.h"
 #include "db/index/column/fts_column/fts_temp_directory.h"
 #include "db/index/column/fts_column/fts_writing_index.h"
 #include "db/index/column/vector_column/engine_helper.hpp"
@@ -232,6 +233,7 @@ class CollectionImpl : public Collection {
   bool need_switch_to_new_segment() const;
 
   Status migrate_legacy_fts_writer();
+  bool use_fts_runs_after_schema_change(const CollectionSchema &schema) const;
   Status admit_fts_schema(const FieldSchemaPtrList &fields,
                           fts::FtsWritingSchema::Ptr *analysis) const;
   Status switch_to_new_segment_for_writing(
@@ -463,6 +465,15 @@ Status internal::MigrateFtsWritingCollection(Collection &source) {
   status = collection->check_write_state();
   CHECK_RETURN_STATUS(status);
   return collection->migrate_legacy_fts_writer();
+}
+
+bool CollectionImpl::use_fts_runs_after_schema_change(
+    const CollectionSchema &schema) const {
+  // A preference for sealed generations enables runs on the first FTS field.
+  // Collections with an existing RocksDB writer migrate explicitly.
+  return version_manager_->use_fts_runs() ||
+         (!schema_->has_fts_field() && schema.has_fts_field() &&
+          version_manager_->prefer_sealed_fts());
 }
 
 Status CollectionImpl::admit_fts_schema(
@@ -909,21 +920,23 @@ Status CollectionImpl::create_index(const std::string &column_name,
   }
 
   const bool use_run_writer = index_params->type() == IndexType::FTS &&
-                              (version_manager_->use_fts_runs() ||
-                               version_manager_->prefer_sealed_fts());
+                              use_fts_runs_after_schema_change(*new_schema);
   fts::FtsWritingSchema::Ptr analysis, rebuilt_field;
-  if (index_params->type() == IndexType::FTS &&
-      (use_run_writer || version_manager_->uses_commit_record())) {
+  if (use_run_writer) {
     // Admit both the successor writer and any run builder for historical rows
     // before rolling over the current segment.
     s = admit_fts_schema(new_schema->fts_fields(), &analysis);
     CHECK_RETURN_STATUS(s);
-    if (use_run_writer &&
-        (writing_segment_->has_record() || segment_manager_->segment_count())) {
+    if (writing_segment_->has_record() || segment_manager_->segment_count()) {
       s = admit_fts_schema({new_schema->get_field_ptr(column_name)},
                            &rebuilt_field);
       CHECK_RETURN_STATUS(s);
     }
+  } else if (index_params->type() == IndexType::FTS &&
+             (version_manager_->prefer_sealed_fts() ||
+              version_manager_->uses_commit_record())) {
+    s = fts::format::ValidateSchemaMetadata(new_schema->fts_fields(), false);
+    CHECK_RETURN_STATUS(s);
   }
 
   // forbidden writing until index is ready
@@ -2276,18 +2289,14 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
 
   auto seg_options =
       SegmentOptions{false, options_.enable_mmap_, options_.max_buffer_size_};
-  const bool first_fts = old_version.prefer_sealed_fts() &&
-                         !schema_->has_fts_field() &&
-                         new_schema->has_fts_field();
+  const bool use_run_writer = use_fts_runs_after_schema_change(*new_schema);
   auto new_writing_segment = Segment::CreateAndOpen(
       path_, *new_schema, allocate_segment_id(), writing_min_doc_id, id_map_,
-      delete_store_, version_manager_, seg_options, first_fts);
+      delete_store_, version_manager_, seg_options, use_run_writer);
   if (!new_writing_segment) {
     return new_writing_segment.error();
   }
-  if (first_fts) {
-    new_version->set_use_fts_runs(true);
-  }
+  new_version->set_use_fts_runs(use_run_writer);
   new_version->reset_writing_segment_meta(new_writing_segment.value()->meta());
   new_version->set_next_segment_id(segment_id_allocator_.load());
 
@@ -2297,7 +2306,7 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
     }
     return status;
   };
-  bool durable = first_fts || old_version.requires_commit_record() ||
+  bool durable = use_run_writer || old_version.requires_commit_record() ||
                  version_manager_->uses_commit_record();
   const auto metas = new_version->persisted_segment_metas();
   for (const auto &meta : metas) {
