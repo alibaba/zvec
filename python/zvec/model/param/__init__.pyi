@@ -1012,8 +1012,12 @@ class FtsIndexParam(IndexParam):
             Default is "standard".
         filters (list[str]): List of token filter names applied after tokenization.
             Supported filters are "code", "lowercase", "ascii_folding", and "stemmer".
-            Place "code" first to split dotted names and ASCII identifiers at
-            underscores and case changes. It preserves case and emits only the parts.
+            Place "code" before "lowercase" to recognize case boundaries. It emits
+            complete identifiers with underscore delimiters removed, plus subwords.
+            With tokenizer_name="standard" and filters=["code", "lowercase"],
+            "getHTTP_response" produces "gethttpresponse", "get", "http", "response".
+            Upstream tokenizer boundaries are preserved. Phrase queries with the
+            "code" filter are not yet supported; phrase handling is deferred.
             Default is ["lowercase"].
         extra_params (str): Additional tokenizer/filter parameters as an empty
             string or JSON object string. Supported keys are grouped by component:
