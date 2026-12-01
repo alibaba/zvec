@@ -948,6 +948,37 @@ TEST(FtsMergeBudgetTest, AdmitsTwoMaximumReadableLegacyPostings) {
   EXPECT_FALSE(large_keys.add(posting));
 }
 
+TEST(FtsMergeBudgetTest, ProbesOnlyConflictingBoundsOnce) {
+  fts::FtsCompactionBudget group;
+  const auto largest = fts::FtsSourceWorkspaceBound(false);
+  const auto small = fts::kFtsLegacyCursorWorkspace + 100;
+  int scanned = 0;
+  auto short_terms = [&] {
+    ++scanned;
+    return small;
+  };
+  fts::FtsCompactionBudget::Estimate first{largest, short_terms};
+  ASSERT_TRUE(group.add(first));
+  EXPECT_EQ(0, scanned);
+  fts::FtsCompactionBudget::Estimate second{largest, short_terms};
+  ASSERT_TRUE(group.add(second));
+  EXPECT_EQ(2, scanned);
+  fts::FtsCompactionBudget::Estimate third{small, short_terms};
+  ASSERT_TRUE(group.add(third));
+  EXPECT_EQ(2, scanned);
+  int failed_scans = 0;
+  fts::FtsCompactionBudget::Estimate unreadable{largest, [&] {
+                                                  ++failed_scans;
+                                                  return largest;
+                                                }};
+  EXPECT_FALSE(group.add(unreadable));
+  EXPECT_EQ(3, scanned);
+  EXPECT_EQ(1, failed_scans);
+  group = {};
+  EXPECT_TRUE(group.add(unreadable));
+  EXPECT_EQ(1, failed_scans);
+}
+
 TEST_F(FtsGenerationTest, ManySmallSourcesFitTheMergeWorkspace) {
   auto custom = source_->prepare_custom(target(), fields_,
                                         fts::FtsRetirementQueue::Create());
@@ -971,6 +1002,8 @@ TEST_F(FtsGenerationTest, ManySmallSourcesFitTheMergeWorkspace) {
   const auto planned = fts::LegacyFtsWorkspaceBound(legacy_field);
   EXPECT_GE(planned, (*legacy)->term_workspace_limit());
   EXPECT_LT(planned, 1u << 20);
+  EXPECT_EQ((*legacy)->term_workspace_limit(),
+            fts::MeasureLegacyFtsWorkspace(legacy_field));
   for (size_t count : {8u, 65u, 129u}) {
     SCOPED_TRACE(count);
     std::vector<fts::FtsFieldSource::Ptr> inputs(

@@ -32,6 +32,15 @@ Status Corrupt() {
       "Inconsistent legacy FTS source rows/statistics");
 }
 
+uint64_t LegacyHeadWorkspace(uint64_t key, uint64_t value) {
+  constexpr uint64_t suffix = 1 + sizeof(uint32_t);
+  if (key > kFtsLegacyValueBudget - suffix ||
+      value > kFtsLegacyValueBudget - suffix - key) {
+    return FtsSourceWorkspaceBound(false);
+  }
+  return kFtsLegacyCursorWorkspace + 2 * key + suffix + value;
+}
+
 Status ReadStatus(const rocksdb::Status &status) {
   if (status.ok()) {
     return Status::OK();
@@ -302,9 +311,9 @@ Result<std::optional<FtsSourceTerm>> LegacyTerms::next() {
   }
   // One iterator key, one decoded position key (term + NUL + big-endian row)
   // and one pinned value. decode() bounded the last two before allocation.
-  workspace_limit_ = std::max(
-      workspace_limit_, kFtsLegacyCursorWorkspace + iterator->value().size() +
-                            2 * uint64_t{key.size()} + 1 + sizeof(uint32_t));
+  workspace_limit_ =
+      std::max(workspace_limit_,
+               LegacyHeadWorkspace(key.size(), iterator->value().size()));
   FtsSourceTerm term;
   term.length = key.size();
   term.reader = std::move(*reader);
@@ -427,6 +436,34 @@ uint64_t LegacyFtsWorkspaceBound(
     bytes += table->raw_value_size;
   }
   return bytes;
+}
+
+uint64_t MeasureLegacyFtsWorkspace(
+    const std::shared_ptr<FtsColumnIndexer> &field) {
+  const uint64_t maximum = FtsSourceWorkspaceBound(false);
+  if (!field || !field->ctx() || !field->ctx()->db_ || !field->postings_cf()) {
+    return maximum;
+  }
+  auto options = field->ctx()->read_opts_;
+  options.fill_cache = false;
+  options.total_order_seek = true;
+  options.verify_checksums = true;
+  std::unique_ptr<rocksdb::Iterator> postings(
+      field->ctx()->db_->NewIterator(options, field->postings_cf()));
+  uint64_t peak = kFtsLegacyCursorWorkspace;
+  for (postings->SeekToFirst(); postings->Valid(); postings->Next()) {
+    const auto value = postings->value();
+    if (!BitPackedPostingList::is_bitpacked_format(value.data(),
+                                                   value.size())) {
+      return maximum;
+    }
+    peak = std::max(peak,
+                    LegacyHeadWorkspace(postings->key().size(), value.size()));
+    if (peak == maximum) {
+      return maximum;
+    }
+  }
+  return postings->status().ok() ? peak : maximum;
 }
 
 Result<FtsFieldSource::Ptr> OpenLegacyFtsFieldSource(

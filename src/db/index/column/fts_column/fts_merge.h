@@ -15,6 +15,7 @@
 #pragma once
 
 #include <algorithm>
+#include <functional>
 #include <roaring.hh>
 #include "fts_source.h"
 
@@ -41,10 +42,27 @@ class FtsMergeBudget {
   }
 
  private:
+  friend class FtsCompactionBudget;
   // Two 64 MiB posting slots and their cursor/array bookkeeping. Long keys
   // share this same total with values, including the key pinned by RocksDB.
   uint64_t remaining_{
       2 * (kFtsLegacyValueBudget + kFtsLegacyCursorWorkspace + kInputBytes)};
+};
+
+// The planner starts with SST-only bounds and narrows them only when they
+// would prevent a row-compatible group from fitting. Each probe runs at most
+// once, including when a rejected input starts the next group.
+class FtsCompactionBudget {
+ public:
+  struct Estimate {
+    uint64_t bytes;
+    std::function<uint64_t()> measure;
+  };
+  bool add(Estimate &input);
+
+ private:
+  FtsMergeBudget budget_;
+  std::vector<Estimate> pending_;
 };
 
 // Inputs follow the forward scan order. Deletions use that concatenated row

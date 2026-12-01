@@ -561,6 +561,97 @@ TEST_P(FtsSegmentPublicationTest,
   ASSERT_TRUE((*collection)->close().ok());
 }
 
+TEST_P(FtsSegmentPublicationTest, FirstOptimizeMergesLargeLegacyPostingTables) {
+  const auto dir = path_ + "/legacy";
+  auto schema = schema_;
+  schema.set_max_doc_count_per_segment(1000);
+  const CollectionOptions options{false, GetParam()};
+  auto collection = internal::CreateLegacyFtsCollection(dir, schema, options);
+  ASSERT_TRUE(collection) << collection.error().message();
+  std::vector<Doc> docs;
+  std::vector<std::string> removed;
+  for (size_t n = 0; n <= 1000; ++n) {
+    Doc doc;
+    doc.set_pk(std::to_string(n));
+    doc.set("text", n >= 999 ? std::string("rare") : std::string("common"));
+    if (n < 400) {
+      removed.push_back(doc.pk());
+    }
+    docs.push_back(std::move(doc));
+  }
+  auto inserted = (*collection)->insert(docs);
+  ASSERT_TRUE(inserted) << inserted.error().message();
+  for (const auto &row : *inserted) {
+    ASSERT_TRUE(row.ok()) << row.message();
+  }
+  auto deleted = (*collection)->delete_(removed);
+  ASSERT_TRUE(deleted) << deleted.error().message();
+  for (const auto &row : *deleted) {
+    ASSERT_TRUE(row.ok()) << row.message();
+  }
+  ASSERT_TRUE((*collection)->close().ok());
+  collection->reset();
+  {
+    auto manifest = VersionManager::Recovery(dir);
+    ASSERT_TRUE(manifest) << manifest.error().message();
+    const auto version = (*manifest)->get_current_version();
+    ASSERT_EQ(1u, version.persisted_segment_metas().size());
+    const auto segment = version.persisted_segment_metas().front();
+    const auto &blocks = segment->persisted_blocks();
+    const auto fts_block = std::find_if(
+        blocks.begin(), blocks.end(),
+        [](const auto &b) { return b.type() == BlockType::FTS_INDEX; });
+    ASSERT_NE(blocks.end(), fts_block);
+    ASSERT_FALSE(fts_block->fts_base_);
+    const auto path =
+        FileHelper::MakeFtsIndexPath(dir, segment->id(), fts_block->id());
+    auto index = FtsIndexer::CreateAndOpen(path, schema.fts_fields(), false);
+    ASSERT_TRUE(index);
+    auto field = index->get("text");
+    auto *ctx = field->ctx();
+    auto *cf = field->postings_cf();
+    ASSERT_TRUE(
+        ctx->db_->SetOptions(cf, {{"disable_auto_compactions", "true"}}).ok());
+    // SST raw key totals include obsolete entries. Repeated prefixes keep the
+    // files small while forcing the same worst-case estimate as a large table.
+    std::string key(64 * 1024, '~');
+    for (int i = 0; i < 1024; ++i) {
+      key.replace(1, 4, std::to_string(1000 + i));
+      ASSERT_TRUE(ctx->db_->Put(ctx->write_opts_, cf, key, "obsolete").ok());
+    }
+    ASSERT_TRUE(ctx->db_->Flush(ctx->flush_opts_, cf).ok());
+    ASSERT_TRUE(ctx->db_->DeleteRange(ctx->write_opts_, cf, "~", "~~").ok());
+    ASSERT_TRUE(ctx->db_->Flush(ctx->flush_opts_, cf).ok());
+    ASSERT_EQ(fts::FtsSourceWorkspaceBound(false),
+              fts::LegacyFtsWorkspaceBound(field));
+  }
+  collection = Collection::Open(dir, options);
+  ASSERT_TRUE(collection) << collection.error().message();
+  const auto status = (*collection)->optimize();
+  ASSERT_TRUE(status.ok()) << status.message();
+  ASSERT_TRUE((*collection)->close().ok());
+  collection->reset();
+  auto manifest = VersionManager::Recovery(dir);
+  ASSERT_TRUE(manifest) << manifest.error().message();
+  const auto version = (*manifest)->get_current_version();
+  ASSERT_EQ(1u, version.persisted_segment_metas().size());
+  EXPECT_EQ(601u, version.persisted_segment_metas().front()->doc_count());
+  collection = Collection::Open(dir, options);
+  ASSERT_TRUE(collection) << collection.error().message();
+  SearchQuery query;
+  query.target_.field_name_ = "text";
+  FtsClause clause;
+  clause.match_string_ = "rare";
+  query.target_.clause_ = std::move(clause);
+  query.topk_ = 2;
+  auto hits = (*collection)->query(query);
+  ASSERT_TRUE(hits) << hits.error().message();
+  ASSERT_EQ(2u, hits->size());
+  EXPECT_EQ(
+      (std::set<std::string>{"999", "1000"}),
+      (std::set<std::string>{hits->at(0)->pk_ref(), hits->at(1)->pk_ref()}));
+}
+
 TEST_P(FtsSegmentPublicationTest, VectorReplacementWaitsForOldSegment) {
   CollectionSchema schema = schema_;
   schema.add_field(std::make_shared<FieldSchema>(

@@ -32,6 +32,10 @@ constexpr uint64_t FtsSourceWorkspaceBound(bool custom) {
 // metadata alone. Otherwise planning reserves the maximum readable head.
 uint64_t LegacyFtsWorkspaceBound(
     const std::shared_ptr<FtsColumnIndexer> &field);
+// Scan immutable postings only when their table bound would split a merge.
+// An unreadable or unsupported input retains the conservative format bound.
+uint64_t MeasureLegacyFtsWorkspace(
+    const std::shared_ptr<FtsColumnIndexer> &field);
 
 // Merge/rewrite-facing seam: no RocksDB keys, encoded posting values, or
 // container sections escape to the reducer. A term pins its source generation.

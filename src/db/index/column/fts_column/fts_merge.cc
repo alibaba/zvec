@@ -125,6 +125,28 @@ Status CopyPostings(Input &input, const roaring::Roaring &deletions,
 
 }  // namespace
 
+bool FtsCompactionBudget::add(Estimate &input) {
+  bool fits = budget_.add(input.bytes);
+  if (!fits && input.measure) {
+    input.bytes = std::min(input.bytes, input.measure());
+    input.measure = {};
+    fits = budget_.add(input.bytes);
+  }
+  while (!fits && !pending_.empty()) {
+    auto &previous = pending_.back();
+    // Only refund bytes already charged. Failed probes leave the existing
+    // bound in place and cannot enlarge the reducer's workspace.
+    budget_.remaining_ +=
+        previous.bytes - std::min(previous.bytes, previous.measure());
+    pending_.pop_back();
+    fits = budget_.add(input.bytes);
+  }
+  if (fits && input.measure) {
+    pending_.push_back(std::move(input));
+  }
+  return fits;
+}
+
 Result<format::FieldMetadata> MergeFtsField(
     const std::vector<FtsFieldSource::Ptr> &inputs,
     const roaring::Roaring &deletions, FtsMergePolicy policy,

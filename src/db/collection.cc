@@ -1672,7 +1672,7 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
   auto max_doc_count_per_segment = schema->max_doc_count_per_segment();
 
   std::vector<Segment::Ptr> current_group;
-  fts::FtsMergeBudget fts_budget;
+  fts::FtsCompactionBudget fts_budget;
   const auto fts_fields = schema->fts_fields();
   current_physical_doc_count = 0;
   current_live_doc_count = 0;
@@ -1680,73 +1680,70 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
   for (const auto &seg : segments) {
     const auto seg_physical_doc_count = seg->doc_count();
     const auto seg_live_doc_count = seg->doc_count(filter);
-    uint64_t source_workspace = 0;
+    fts::FtsCompactionBudget::Estimate workspace{};
     if (custom_fts) {
       const auto &blocks = seg->meta()->persisted_blocks();
       const bool legacy =
           std::any_of(blocks.begin(), blocks.end(), [](const BlockMeta &block) {
             return block.type() == BlockType::FTS_INDEX && !block.fts_base_;
           });
-      source_workspace = fts::FtsSourceWorkspaceBound(!legacy);
+      workspace.bytes = fts::FtsSourceWorkspaceBound(!legacy);
       if (legacy && !fts_fields.empty()) {
-        // Fields are merged one at a time. Small legacy segments can share a
-        // task when their sealed posting tables prove a tighter head bound.
-        source_workspace = 0;
-        for (const auto &field : fts_fields) {
-          source_workspace = std::max(source_workspace,
-                                      fts::LegacyFtsWorkspaceBound(
-                                          seg->get_fts_indexer(field->name())));
-        }
+        // Each field is merged separately. Refine the SST-only upper bound
+        // from live posting lengths only if the group otherwise needs
+        // splitting.
+        auto largest_field = [seg, &fts_fields](auto field_workspace) {
+          uint64_t largest = 0;
+          for (const auto &field : fts_fields) {
+            largest = std::max(
+                largest, field_workspace(seg->get_fts_indexer(field->name())));
+          }
+          return largest;
+        };
+        workspace.bytes = largest_field(fts::LegacyFtsWorkspaceBound);
+        workspace.measure = [largest_field] {
+          return largest_field(fts::MeasureLegacyFtsWorkspace);
+        };
       }
     }
-    const bool workspace_full = custom_fts && !fts_budget.add(source_workspace);
-
-    if (!current_group.empty()) {
+    // Do not scan a dictionary to join segments that must split by row count.
+    const auto group_rows =
+        purge_deleted_docs
+            ? current_live_doc_count + seg_live_doc_count
+            : current_physical_doc_count + seg_physical_doc_count;
+    const bool rows_full =
+        !current_group.empty() && group_rows > max_doc_count_per_segment;
+    if (rows_full || (custom_fts && !fts_budget.add(workspace))) {
       SegmentTask::Ptr task;
       bool skip_task{false};
       if (purge_deleted_docs) {
-        if (workspace_full || current_live_doc_count + seg_live_doc_count >
-                                  max_doc_count_per_segment) {
-          // Compaction physically removes deleted rows.
-          task = SegmentTask::CreateCompactTask(
-              CompactTask{path_, schema, current_group,
-                          allocate_segment_id_for_tmp_segment(), filter,
-                          !options_.enable_mmap_, concurrency});
-        }
+        // Compaction physically removes deleted rows.
+        task = SegmentTask::CreateCompactTask(CompactTask{
+            path_, schema, current_group, allocate_segment_id_for_tmp_segment(),
+            filter, !options_.enable_mmap_, concurrency});
+      } else if (current_group.size() == 1) {
+        task = SegmentTask::CreateCreateVectorIndexTask(CreateVectorIndexTask{
+            current_group[0], "", nullptr, concurrency,
+            version_manager_->fts_retirement(),
+            custom_fts || version_manager_->uses_commit_record()});
+        skip_task = current_group[0]->all_vector_index_ready();
       } else {
-        if (workspace_full ||
-            current_physical_doc_count + seg_physical_doc_count >
-                max_doc_count_per_segment) {
-          if (current_group.size() == 1) {
-            task =
-                SegmentTask::CreateCreateVectorIndexTask(CreateVectorIndexTask{
-                    current_group[0], "", nullptr, concurrency,
-                    version_manager_->fts_retirement(),
-                    custom_fts || version_manager_->uses_commit_record()});
-            skip_task = current_group[0]->all_vector_index_ready();
-          } else {
-            // Merge segments while preserving deleted rows.
-            task = SegmentTask::CreateCompactTask(
-                CompactTask{path_, schema, current_group,
-                            allocate_segment_id_for_tmp_segment(), nullptr,
-                            !options_.enable_mmap_, concurrency});
-          }
-        }
+        // Merge segments while preserving deleted rows.
+        task = SegmentTask::CreateCompactTask(CompactTask{
+            path_, schema, current_group, allocate_segment_id_for_tmp_segment(),
+            nullptr, !options_.enable_mmap_, concurrency});
       }
-
-      if (task) {
-        current_group.clear();
-        fts_budget = {};
-        if (custom_fts) {
-          // A single source's validated format bound always fits. The source
-          // that ended the previous group starts this fresh reservation.
-          (void)fts_budget.add(source_workspace);
-        }
-        current_physical_doc_count = 0;
-        current_live_doc_count = 0;
-        if (!skip_task) {
-          tasks.push_back(task);
-        }
+      current_group.clear();
+      fts_budget = {};
+      if (custom_fts) {
+        // A single source's validated format bound always fits. Reuse any
+        // measurement made when testing this source against the previous group.
+        (void)fts_budget.add(workspace);
+      }
+      current_physical_doc_count = 0;
+      current_live_doc_count = 0;
+      if (!skip_task) {
+        tasks.push_back(task);
       }
     }
 
