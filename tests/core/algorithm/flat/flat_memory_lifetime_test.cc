@@ -14,6 +14,7 @@
 
 #include <thread>
 #include <tuple>
+#include <ailego/pattern/scope_guard.h>
 #include <ailego/utility/memory_helper.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/container/vector.h>
@@ -172,6 +173,63 @@ TEST_P(FlatMemoryLifetimeTest, ColumnBatchEvaluatesFilterOncePerRow) {
         EXPECT_FLOAT_EQ(kDimension * delta * delta, result.front().score());
       }
     }
+  }
+}
+
+TEST(FlatBatchSearchTest, SelectiveRowBatchFitsTightBudget) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(capacity)); });
+  const std::string path = "tight-row-batch.index";
+  zvec::test_util::RemoveTestFiles(path);
+  auto cleanup =
+      ScopeGuard::Make([&] { zvec::test_util::RemoveTestFiles(path); });
+  constexpr size_t dimension = 8, count = 8192;
+  auto holder =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dimension);
+  for (size_t row = 0; row < count; ++row) {
+    NumericalVector<float> data(dimension);
+    std::fill(data.begin(), data.end(), row);
+    ASSERT_TRUE(holder->emplace(row, std::move(data)));
+  }
+  IndexMeta meta(IndexMeta::DT_FP32, dimension);
+  meta.set_metric("SquaredEuclidean", 0, Params{});
+  meta.set_major_order(IndexMeta::MO_ROW);
+  auto builder = IndexFactory::CreateBuilder("FlatBuilder");
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, builder->init(meta, {}));
+  ASSERT_EQ(0, dumper->create(path));
+  ASSERT_EQ(0, IndexBuilder::TrainBuildAndDump(builder, holder, dumper));
+  ASSERT_EQ(0, dumper->close());
+  builder.reset();
+  holder.reset();
+
+  auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path, false));
+  auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
+  ASSERT_EQ(0, searcher->init({}));
+  ASSERT_EQ(0, searcher->load(storage, nullptr));
+  auto ctx = searcher->create_context();
+  ASSERT_NE(nullptr, ctx);
+  ctx->set_topk(1);
+  size_t seen = 0;
+  ctx->set_filter([&](uint64_t key) {
+    ++seen;
+    return key != 125;
+  });
+  const float query[2 * dimension]{};
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dimension);
+  MemoryReservation pressure;
+  ASSERT_GT(pool.available(), 32UL << 10);
+  pressure.add(pool.available() - (32UL << 10));
+  ASSERT_EQ(0, searcher->search_impl(query, qmeta, 2, ctx));
+  EXPECT_EQ(count, seen);
+  for (size_t q = 0; q < 2; ++q) {
+    ASSERT_EQ(1u, ctx->result(q).size());
+    EXPECT_EQ(125u, ctx->result(q)[0].key());
+    EXPECT_FLOAT_EQ(dimension * 125 * 125, ctx->result(q)[0].score());
   }
 }
 

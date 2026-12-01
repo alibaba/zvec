@@ -34,7 +34,6 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
   FlatStreamerProvider(const FlatStreamer<BATCH_SIZE> *owner) {
     total_vector_count_ = owner->entity().vector_count();
     owner_ = owner;
-    fuse_snapshots_ = owner->entity().supports_direct_snapshots();
     directory_ =
         owner->entity().prepare_provider_directory(total_vector_count_);
   }
@@ -92,19 +91,20 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
   template <typename Blocks>
   int get_vectors_impl(const uint64_t *keys, uint32_t count,
                        Blocks &blocks) const try {
+    const bool fuse_snapshots = owner_->entity().supports_direct_snapshots();
     int ret = IndexError_NotImplemented;
     if (directory_) {
       ret = owner_->entity().get_directory_vectors(
           keys, count, blocks, *directory_,
-          fuse_snapshots_ ? &snapshots_ : nullptr);
+          fuse_snapshots ? &snapshots_ : nullptr);
       if (ret != 0 && ret != IndexError_NotImplemented) {
         blocks.clear();
         return ret;
       }
-      if (ret == 0 && fuse_snapshots_) return 0;
+      if (ret == 0 && fuse_snapshots) return 0;
       if (ret == IndexError_NotImplemented) blocks.clear();
     }
-    if (ret == IndexError_NotImplemented && fuse_snapshots_) {
+    if (ret == IndexError_NotImplemented && fuse_snapshots) {
       ret = owner_->entity().get_vector_snapshots(keys, count, blocks,
                                                   snapshots_);
       if (ret != IndexError_NotImplemented) {
@@ -141,15 +141,21 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
       return IndexStorage::MemoryBlock::MakeSharedView(backing->data(),
                                                        backing);
     };
-    auto arena =
-        ailego::MemoryLimitPool::get_instance().capacity()
-            ? snapshots_.acquire(arena_bytes, alignment, true, allocate)
-            : allocate();
+    IndexStorage::MemoryBlock arena;
+    try {
+      arena = ailego::MemoryLimitPool::get_instance().capacity()
+                  ? snapshots_.acquire(arena_bytes, alignment, true, allocate)
+                  : allocate();
+    } catch (const std::bad_alloc &) {
+      // Exact-size owned rows still fit when the aligned arena does not.
+    }
     arena.scratch_size_ = arena_bytes;
     size_t offset = 0;
     for (auto &block : blocks) {
       if (block.type_ == IndexStorage::MemoryBlock::MBT_MMAP) {
-        auto snapshot = arena.share_scratch_slice(offset, bytes);
+        auto snapshot = arena.data()
+                            ? arena.share_scratch_slice(offset, bytes)
+                            : IndexStorage::MemoryBlock::AllocateOwned(bytes);
         std::memcpy(snapshot.data_, block.data(), bytes);
         block = std::move(snapshot);
         offset += stride;
@@ -181,7 +187,6 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
  private:
   //! Members
   const FlatStreamer<BATCH_SIZE> *owner_{nullptr};
-  bool fuse_snapshots_{false};
   std::unique_ptr<FlatStreamerEntity::ProviderDirectory> directory_;
   uint32_t total_vector_count_{0};
   mutable ReusableReadScratch snapshots_;

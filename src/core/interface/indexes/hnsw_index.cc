@@ -225,7 +225,6 @@ int HNSWIndex::open_streamer(const StorageOptions &options) {
     metric_ = std::move(legacy.metric_);
     proxima_index_meta_ = std::move(legacy.proxima_index_meta_);
     streamer_vector_meta_ = legacy.streamer_vector_meta_;
-    context_index_ = legacy.context_index_;
     turbo_quantizer_.reset();
     return 0;
   }

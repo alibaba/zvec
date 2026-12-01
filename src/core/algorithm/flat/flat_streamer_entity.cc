@@ -25,7 +25,7 @@ namespace core {
 namespace {
 IndexStorage::MemoryBlock AcquireProviderArena(ReusableReadScratch &scratch,
                                                size_t bytes, size_t count,
-                                               size_t *stride) {
+                                               size_t *stride) try {
   constexpr size_t alignment = AILEGO_CACHE_LINE_SIZE;
   if (!bytes || bytes > SIZE_MAX - (alignment - 1)) throw std::bad_alloc();
   *stride = ailego_align(bytes, alignment);
@@ -42,6 +42,9 @@ IndexStorage::MemoryBlock AcquireProviderArena(ReusableReadScratch &scratch,
                    : allocate();
   arena.scratch_size_ = arena_bytes;
   return arena;
+} catch (const std::bad_alloc &) {
+  // Optional padding or arena metadata may exceed the remaining budget.
+  return {};
 }
 
 template <typename Header>
@@ -210,7 +213,10 @@ int FlatStreamerEntity::open(IndexStorage::Pointer storage,
     LOG_ERROR("An storage instance is already opened");
     return IndexError_Duplicate;
   }
-  directory_generation_.fetch_add(1, std::memory_order_release);
+  static std::atomic<uint64_t> next_generation{1};
+  directory_generation_.store(
+      next_generation.fetch_add(1, std::memory_order_relaxed),
+      std::memory_order_release);
   // segments_[0] store the meta information of the linear list
   ailego_assert_with(segments_.size() == 0, "Invalid Size");
 
@@ -244,6 +250,8 @@ int FlatStreamerEntity::open(IndexStorage::Pointer storage,
   }
 
   storage_ = storage;
+  published_count_.store(meta_.header.total_vector_count,
+                         std::memory_order_release);
 
   //! Create the distance calculator
   if (!quantizer_) {
@@ -290,7 +298,8 @@ int FlatStreamerEntity::open(IndexStorage::Pointer storage,
 }
 
 int FlatStreamerEntity::close() {
-  directory_generation_.fetch_add(1, std::memory_order_release);
+  directory_generation_.store(0, std::memory_order_release);
+  published_count_.store(0, std::memory_order_release);
   segments_.clear();
   storage_.reset();
   key_info_map_lock_.reset();
@@ -705,10 +714,12 @@ FlatStreamerEntity::Pointer FlatStreamerEntity::clone_impl(
     bool copy_key_map, bool propagate_oom) const try {
   ailego::BudgetedVector<IndexStorage::Segment::Pointer> segments;
   ailego::BudgetedVector<uint64_t> first_ids;
+  size_t count;
   {
     std::shared_lock<ailego::SharedMutex> lock(segments_mutex_);
     segments = segments_;
     first_ids = segment_first_id_;
+    count = vector_count();
   }
   // Storage operations do not need to hold the cache lock.
   for (size_t i = 0; i < segments.size(); ++i) {
@@ -731,6 +742,7 @@ FlatStreamerEntity::Pointer FlatStreamerEntity::clone_impl(
   // entity->reformer_ = this->reformer_;
   entity->segments_ = std::move(segments);
   entity->meta_ = this->meta_;
+  entity->published_count_.store(count, std::memory_order_relaxed);
   entity->quantizer_ = this->quantizer_;
   entity->key_info_map_lock_ = this->key_info_map_lock_;
   if (copy_key_map) {
@@ -1205,7 +1217,10 @@ int FlatStreamerEntity::get_directory_vectors_impl(
                           (local % view.rows_per_block) * view.row_bytes;
     size_t read;
     if (scratch) {
-      auto snapshot = arena.share_scratch_slice(i * stride, view.row_bytes);
+      auto snapshot =
+          arena.data()
+              ? arena.share_scratch_slice(i * stride, view.row_bytes)
+              : IndexStorage::MemoryBlock::AllocateOwned(view.row_bytes);
       read = segment->fetch(offset, snapshot.data_, view.row_bytes);
       if (read == view.row_bytes) blocks[i] = std::move(snapshot);
     } else {
@@ -1324,37 +1339,16 @@ int FlatStreamerEntity::get_vectors_by_key_impl(
   IndexStorage::MemoryBlock arena;
   const size_t bytes = index_meta_.element_size();
   size_t stride = 0;
-  if (scratch && count) {
-    constexpr size_t alignment = AILEGO_CACHE_LINE_SIZE;
-    if (!bytes || bytes > SIZE_MAX - (alignment - 1))
-      return IndexError_NotImplemented;
-    stride = ailego_align(bytes, alignment);
-    if (count > SIZE_MAX / stride) return IndexError_NotImplemented;
-    const size_t arena_bytes = count * stride;
-    // An aligned arena may cost more than the old per-record representation
-    // for odd lengths. Optional admission never prevents the old path trying.
-    try {
-      auto allocate = [&] {
-        auto backing = std::allocate_shared<ailego::BudgetedAlignedBuffer>(
-            ailego::BudgetedAllocator<ailego::BudgetedAlignedBuffer>{},
-            arena_bytes, alignment);
-        return IndexStorage::MemoryBlock::MakeSharedView(backing->data(),
-                                                         backing);
-      };
-      arena = ailego::MemoryLimitPool::get_instance().capacity()
-                  ? scratch->acquire(arena_bytes, alignment, true, allocate)
-                  : allocate();
-      arena.scratch_size_ = arena_bytes;
-    } catch (const std::bad_alloc &) {
-      return IndexError_NotImplemented;
-    }
-  }
+  if (scratch && count)
+    arena = AcquireProviderArena(*scratch, bytes, count, &stride);
   for (uint32_t i = 0; i < count; ++i) {
     const VectorLocation &loc = locations[i];
     const auto &segment = segments[loc.segment_id];
     size_t read = 0;
     if (segment && scratch) {
-      auto snapshot = arena.share_scratch_slice(i * stride, bytes);
+      auto snapshot = arena.data()
+                          ? arena.share_scratch_slice(i * stride, bytes)
+                          : IndexStorage::MemoryBlock::AllocateOwned(bytes);
       read = segment->fetch(loc.offset, snapshot.data_, bytes);
       if (read == bytes) blocks[i] = std::move(snapshot);
     } else if (segment && !use_key_info_map_ && lookup_keys &&
@@ -1870,7 +1864,8 @@ int FlatStreamerEntity::alloc_segment() {
     segment_first_id_.push_back(first_id);
     segments_.emplace_back(std::move(segment));
   }
-  meta_ = next_meta;
+  meta_.segment_count = next_meta.segment_count;
+  meta_.header.linear_body_size = next_meta.header.linear_body_size;
   *stats_.mutable_index_size() += size;
 
   return 0;
@@ -1951,7 +1946,7 @@ class FlatStreamerEntity::PreparedVectorAdd final
     write_->commit();
     entity_.publish_key(key_, location_, std::move(pending_key_),
                         entity_.vector_count());
-    ++entity_.meta_.header.total_vector_count;
+    entity_.publish_vector_count();
     ++*entity_.stats_.mutable_added_count();
     entity_.stats_.set_revision_id(entity_.meta_.revision_id + 1);
     write_.reset();
@@ -2010,7 +2005,7 @@ int FlatStreamerEntity::add_to_block(
 
   publish_key(key, loc, std::move(pending_key), ordinal);
 
-  ++meta_.header.total_vector_count;
+  publish_vector_count();
   return 0;
 }
 

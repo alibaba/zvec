@@ -500,6 +500,85 @@ class OrdinalTestHolder : public IndexHolder, public OrdinalAccessHolder {
   std::vector<std::string> vectors_;
 };
 
+template <typename Base>
+class RemappedKeyHolder final : public Base {
+ public:
+  using Base::Base;
+
+  IndexHolder::Iterator::Pointer create_iterator() override {
+    class Iterator final : public IndexHolder::Iterator {
+     public:
+      explicit Iterator(IndexHolder::Iterator::Pointer source)
+          : source_(std::move(source)) {}
+      const void *data() const override {
+        return source_->data();
+      }
+      uint64_t key() const override {
+        return source_->key() + 1000;
+      }
+      bool is_valid() const override {
+        return source_->is_valid();
+      }
+      void next() override {
+        source_->next();
+      }
+
+     private:
+      IndexHolder::Iterator::Pointer source_;
+    };
+    return std::make_unique<Iterator>(Base::create_iterator());
+  }
+};
+
+TEST_F(IVFBuilderTest, DerivedOrdinalsPreserveIteratorKeysAfterReopen) {
+  using Holder = MultiPassIndexHolder<IndexMeta::DT_FP32>;
+  using Provider = MultiPassIndexProvider<IndexMeta::DT_FP32>;
+  auto holder = std::make_shared<RemappedKeyHolder<Holder>>(dimension_);
+  auto provider = std::make_shared<RemappedKeyHolder<Provider>>(dimension_);
+  constexpr size_t count = 32;
+  for (size_t id = 0; id < count; ++id) {
+    NumericalVector<float> row(dimension_);
+    for (size_t d = 0; d < dimension_; ++d) row[d] = id * 10 + d;
+    ASSERT_TRUE(holder->emplace(id, row));
+    ASSERT_TRUE(provider->emplace(id, row));
+  }
+
+  for (const IndexHolder::Pointer &input :
+       {IndexHolder::Pointer(holder), IndexHolder::Pointer(provider)}) {
+    IVFBuilder builder;
+    ASSERT_EQ(0, builder.init(index_meta_, params_));
+    ASSERT_EQ(0, builder.train(threads_, input));
+    ASSERT_EQ(0, builder.build(threads_, input));
+    const std::string path = "ivf-remapped-keys.index";
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, dumper->create(path));
+    ASSERT_EQ(0, builder.dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+
+    auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(path, false));
+    auto streamer = IndexFactory::CreateStreamer("IVFStreamer");
+    ASSERT_EQ(0, streamer->init(index_meta_, {}));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto reopened = streamer->create_provider();
+    ASSERT_NE(nullptr, reopened);
+    EXPECT_EQ(count, reopened->count());
+    for (size_t id = 0; id < count; ++id) {
+      EXPECT_EQ(nullptr, reopened->get_vector(id));
+      const auto *row =
+          static_cast<const float *>(reopened->get_vector(1000 + id));
+      ASSERT_NE(nullptr, row);
+      for (size_t d = 0; d < dimension_; ++d)
+        EXPECT_FLOAT_EQ(id * 10 + d, row[d]);
+    }
+    reopened.reset();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+    File::RemovePath(path);
+  }
+}
+
 TEST_F(IVFBuilderTest, HalfFloatOrdinalReaderConvertsLazilyAndRetainsSource) {
   // Exercise vectorized conversion plus a tail, negative/fractional values,
   // and reused source storage with natural and byte-unaligned addresses.

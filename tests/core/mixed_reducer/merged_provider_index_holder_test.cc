@@ -1636,9 +1636,20 @@ TEST(MergedProviderIndexHolderTest,
   EXPECT_EQ(fs::canonical(root),
             ailego::FileHelper::PathFromUtf8(prefix).parent_path());
   TemporaryBufferStorage::Pointer scratch;
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  ASSERT_EQ(0, pool.init(128UL << 10));
+  EXPECT_EQ(IndexError_NoMemory,
+            TemporaryBufferStorage::CreateEmpty(prefix, &scratch));
+  EXPECT_FALSE(scratch);
+  EXPECT_TRUE(fs::is_empty(root));
+  ASSERT_EQ(0, pool.init(64UL << 20));
   ASSERT_EQ(0, TemporaryBufferStorage::Create(prefix, 4096, &scratch));
   const auto file = ailego::FileHelper::PathFromUtf8(scratch->path());
   EXPECT_TRUE(fs::exists(file));
+
+#if !defined(_WIN32)
+  EXPECT_EQ(fs::perms::owner_all, fs::status(file.parent_path()).permissions());
+#endif
   const uint32_t expected = 42;
   ASSERT_EQ(0, scratch->write(4092, &expected, sizeof(expected)));
   uint32_t observed = 0;

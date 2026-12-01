@@ -87,8 +87,9 @@ TEST_F(HnswRabitqStreamerTest, TestBuildAndSearch) {
   class Provider final : public MultiPassIndexProvider<IndexMeta::DT_FP32> {
    public:
     Provider() : MultiPassIndexProvider(dim) {}
-    int get_vectors(const uint64_t *keys, uint32_t count,
-                    VectorBlocks &blocks) const override {
+    int get_vectors(
+        const uint64_t *keys, uint32_t count,
+        std::vector<IndexStorage::MemoryBlock> &blocks) const override {
       ++batch_reads;
       if (fail_batch) return IndexError_ReadData;
       return IndexProvider::get_vectors(keys, count, blocks);
@@ -151,6 +152,7 @@ TEST_F(HnswRabitqStreamerTest, TestBuildAndSearch) {
     ASSERT_EQ(0,
               streamer->add_impl(it->key(), it->data(), query_meta, context));
   }
+  EXPECT_GT(holder->batch_reads, 0u);
   streamer->flush(0UL);
 
   // Perform search verification

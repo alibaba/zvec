@@ -142,7 +142,7 @@ class FlatStreamerEntity {
 
   //! Retrieve the total vectors in the index
   size_t vector_count() const {
-    return meta_.header.total_vector_count;
+    return published_count_.load(std::memory_order_acquire);
   }
 
   // Retain the mmap backing for data read through existing iterators.
@@ -676,6 +676,7 @@ class FlatStreamerEntity {
   // Open/close and initial loading require external lifecycle exclusion.
   mutable ailego::SharedMutex segments_mutex_{};
   std::atomic<uint64_t> directory_generation_{0};
+  std::atomic<uint32_t> published_count_{0};
   // Distance loops repeatedly read this metadata. Keep it off the cache line
   // written by segment-cache locking in concurrent queries.
   alignas(AILEGO_CACHE_LINE_SIZE) IndexMeta index_meta_{};
@@ -717,8 +718,11 @@ class FlatStreamerEntity {
     if (use_external_vector_ &&
         external_keys_.size() == external_keys_.capacity())
       external_keys_.reserve(std::max(size_t{8}, external_keys_.size() * 2));
-    if (key_info_map_.size() + 1 >
-        key_info_map_.bucket_count() * key_info_map_.max_load_factor())
+    // An empty libstdc++ map reports an initial bucket that has not been
+    // allocated. Reserve before transferring the first extracted node.
+    if (key_info_map_.empty() ||
+        key_info_map_.size() + 1 >
+            key_info_map_.bucket_count() * key_info_map_.max_load_factor())
       key_info_map_.reserve(std::max(size_t{8}, key_info_map_.size() * 2));
     KeyMap pending(key_info_map_.get_allocator());
     pending.emplace(key, VectorLocation{});
@@ -736,6 +740,12 @@ class FlatStreamerEntity {
     } else {
       key_info_map_.find(key)->second = loc;
     }
+  }
+
+  // Writers hold mutex_ and publish only after bytes and key are visible.
+  void publish_vector_count() {
+    published_count_.store(++meta_.header.total_vector_count,
+                           std::memory_order_release);
   }
 
   ailego::BudgetedVector<uint64_t> segment_first_id_{};

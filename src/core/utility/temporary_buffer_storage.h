@@ -14,6 +14,7 @@
 #pragma once
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -24,6 +25,11 @@
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_storage.h>
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace zvec::core {
 
@@ -92,13 +98,15 @@ class TemporaryBufferStorage {
     storage_.reset();
     // Only remove the file we created and our empty, exclusively owned
     // directory. Never recursively remove a caller-supplied path.
+#if defined(_WIN32)
     std::error_code error;
-    if (!native_path_.empty()) {
-      std::filesystem::remove(native_path_, error);
-    }
-    if (!directory_.empty()) {
-      std::filesystem::remove(directory_, error);
-    }
+    if (!native_path_.empty()) std::filesystem::remove(native_path_, error);
+    if (!directory_.empty()) std::filesystem::remove(directory_, error);
+#else
+    // Native paths are prepared before mkdir. Cleanup also runs during OOM.
+    if (!native_path_.empty()) ::unlink(native_path_.c_str());
+    if (!directory_.empty()) ::rmdir(directory_.c_str());
+#endif
   }
 
   int read(size_t offset, void *out, size_t bytes) const {
@@ -171,14 +179,21 @@ class TemporaryBufferStorage {
           std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)));
       auto native_path = directory / "data";
       std::string path = ailego::FileHelper::PathToUtf8(native_path);
+#if defined(_WIN32)
       std::error_code error;
-      if (std::filesystem::create_directory(directory, error)) {
+      const bool created = std::filesystem::create_directory(directory, error);
+      if (!created && error && error != std::errc::file_exists)
+        return IndexError_OpenFile;
+#else
+      const bool created = ::mkdir(directory.c_str(), S_IRWXU) == 0;
+      if (!created && errno != EEXIST) return IndexError_OpenFile;
+#endif
+      if (created) {
         directory_ = std::move(directory);
         native_path_ = std::move(native_path);
         path_ = std::move(path);
         break;
       }
-      if (error && error != std::errc::file_exists) return IndexError_OpenFile;
     }
     if (directory_.empty()) return IndexError_OpenFile;
 

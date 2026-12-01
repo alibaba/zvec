@@ -133,8 +133,7 @@ int Index::search_internal_ids(const VectorData &vector_data,
   acquired.keep_on_success(ret);
   return ret;
 } catch (const std::bad_alloc &) {
-  if (!diskann_contexts_) throw;
-  return core::IndexError_NoMemory;
+  return handle_search_allocation_failure();
 }
 
 int Index::_search_refine_internal_ids(

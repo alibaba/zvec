@@ -70,10 +70,6 @@ class FlatSparseContext : public IndexContext {
     return &results_.at(idx);
   }
 
-  ailego::BudgetedString &query_buffer() {
-    return query_buffer_;
-  }
-
   inline IndexCandidateHeap *result_heap() {
     return &result_heap_;
   }
@@ -225,7 +221,6 @@ class FlatSparseContext : public IndexContext {
   uint32_t magic_{0};
   uint32_t topk_{0};
   IndexCandidateHeap result_heap_;
-  ailego::BudgetedString query_buffer_;
   bool fetch_vector_{false};
 
   // group

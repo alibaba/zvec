@@ -63,6 +63,7 @@ static inline int FlatSearch(const uint32_t *sparse_count,
   // reset context results
   ctx->reset_results(count);
 
+  ailego::BudgetedString sparse_query_buffer;
   const uint32_t *sparse_indices_tmp = sparse_indices;
   const void *sparse_query_tmp = sparse_query;
 
@@ -77,7 +78,6 @@ static inline int FlatSearch(const uint32_t *sparse_count,
     };
 
     for (size_t q = 0; q < count; ++q) {
-      auto &sparse_query_buffer = ctx->query_buffer();
       sparse_query_buffer.clear();
       SparseUtility::TransSparseFormat(sparse_count[q], sparse_indices_tmp,
                                        sparse_query_tmp, qmeta.unit_size(),
@@ -143,7 +143,6 @@ static inline int FlatSearch(const uint32_t *sparse_count,
     }
   } else {
     for (size_t q = 0; q < count; ++q) {
-      auto &sparse_query_buffer = ctx->query_buffer();
       sparse_query_buffer.clear();
       SparseUtility::TransSparseFormat(sparse_count[q], sparse_indices_tmp,
                                        sparse_query_tmp, qmeta.unit_size(),

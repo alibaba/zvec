@@ -627,7 +627,6 @@ class FlatSearcherContext : public IndexSearcher::Context {
       const auto *rows = static_cast<const char *>(data.data());
       if constexpr (Filter) {
         accepted_rows.clear();
-        accepted_rows.reserve(size / feature_size_);
         const size_t first = offset / feature_size_;
         for (size_t i = 0; i < size / feature_size_; ++i)
           if (!this->filter()(owner_->key(first + i)))

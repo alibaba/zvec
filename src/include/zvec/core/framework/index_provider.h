@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <iterator>
 #include <unordered_map>
 #include <zvec/core/framework/index_document.h>
 #include <zvec/core/framework/index_error.h>
@@ -70,8 +71,21 @@ struct IndexProvider : public IndexHolder {
     return get_vectors_impl(keys, count, blocks);
   }
   virtual int get_vectors(const uint64_t *keys, uint32_t count,
-                          VectorBlocks &blocks) const {
-    return get_vectors_impl(keys, count, blocks);
+                          VectorBlocks &blocks) const try {
+    // Honor providers that implement the original virtual batch operation.
+    // Transferring the blocks preserves their ownership without copying rows.
+    std::vector<IndexStorage::MemoryBlock> legacy;
+    const int ret = get_vectors(keys, count, legacy);
+    if (ret != 0) {
+      blocks.clear();
+      return ret;
+    }
+    blocks.assign(std::make_move_iterator(legacy.begin()),
+                  std::make_move_iterator(legacy.end()));
+    return 0;
+  } catch (const std::bad_alloc &) {
+    blocks.clear();
+    return IndexError_NoMemory;
   }
 
  private:
@@ -142,9 +156,18 @@ class MultiPassNumericalIndexProvider : public IndexProvider,
 
   int create_ordinal_reader(
       OrdinalAccessHolder::Reader::Pointer *out) override {
+    return create_ordinal_reader_for<MultiPassNumericalIndexProvider>(out);
+  }
+
+ protected:
+  template <typename Concrete>
+  int create_ordinal_reader_for(OrdinalAccessHolder::Reader::Pointer *out) {
+    if (!out) return IndexError_InvalidArgument;
+    if (typeid(*this) != typeid(Concrete)) return IndexError_NotImplemented;
     return holder_.create_ordinal_reader(out);
   }
 
+ public:
   //! Retrieve count of elements in holder
   size_t count() const override {
     return holder_.count();
@@ -342,6 +365,11 @@ struct MultiPassIndexProvider<IndexMeta::DataType::DT_FP16>
   IndexMeta::DataType data_type() const override {
     return IndexMeta::DataType::DT_FP16;
   }
+
+  int create_ordinal_reader(
+      OrdinalAccessHolder::Reader::Pointer *out) override {
+    return create_ordinal_reader_for<MultiPassIndexProvider>(out);
+  }
 };
 
 /*! Multi-Pass Index Provider (FP32)
@@ -355,6 +383,11 @@ struct MultiPassIndexProvider<IndexMeta::DataType::DT_FP32>
   //! Retrieve type information
   IndexMeta::DataType data_type() const override {
     return IndexMeta::DataType::DT_FP32;
+  }
+
+  int create_ordinal_reader(
+      OrdinalAccessHolder::Reader::Pointer *out) override {
+    return create_ordinal_reader_for<MultiPassIndexProvider>(out);
   }
 };
 
@@ -370,6 +403,11 @@ struct MultiPassIndexProvider<IndexMeta::DataType::DT_FP64>
   IndexMeta::DataType data_type() const override {
     return IndexMeta::DataType::DT_FP64;
   }
+
+  int create_ordinal_reader(
+      OrdinalAccessHolder::Reader::Pointer *out) override {
+    return create_ordinal_reader_for<MultiPassIndexProvider>(out);
+  }
 };
 
 /*! Multi-Pass Index Provider (INT8)
@@ -384,6 +422,11 @@ struct MultiPassIndexProvider<IndexMeta::DataType::DT_INT8>
   IndexMeta::DataType data_type() const override {
     return IndexMeta::DataType::DT_INT8;
   }
+
+  int create_ordinal_reader(
+      OrdinalAccessHolder::Reader::Pointer *out) override {
+    return create_ordinal_reader_for<MultiPassIndexProvider>(out);
+  }
 };
 
 /*! Multi-Pass Index Provider (INT16)
@@ -397,6 +440,11 @@ struct MultiPassIndexProvider<IndexMeta::DataType::DT_INT16>
   //! Retrieve type information
   IndexMeta::DataType data_type() const override {
     return IndexMeta::DataType::DT_INT16;
+  }
+
+  int create_ordinal_reader(
+      OrdinalAccessHolder::Reader::Pointer *out) override {
+    return create_ordinal_reader_for<MultiPassIndexProvider>(out);
   }
 };
 

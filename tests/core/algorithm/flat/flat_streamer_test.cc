@@ -22,6 +22,7 @@
 #include <cstring>
 #include <future>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <string>
 #include <thread>
@@ -973,6 +974,202 @@ TEST_F(FlatStreamerTest, NonPositionalKeysWithoutIdMap) {
     ASSERT_EQ(0, streamer->close());
     ASSERT_EQ(0, storage->close());
   }
+}
+
+TEST_F(FlatStreamerTest, ProviderBatchFollowsStreamerAcrossReopen) {
+  Params params;
+  params.set(PARAM_FLAT_USE_ID_MAP, false);
+  params.set(PARAM_FLAT_USE_CONTIGUOUS_MEMORY, false);
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+  auto open = [&](const std::string &path, float value,
+                  IndexStorage::Pointer *storage) {
+    *storage = IndexFactory::CreateStorage("MMapFileStorage");
+    ASSERT_EQ(0, (*storage)->init({}));
+    ASSERT_EQ(0, (*storage)->open(dir_ + path, true));
+    ASSERT_EQ(0, streamer->open(*storage));
+    auto context = streamer->create_context();
+    ASSERT_NE(nullptr, context);
+    std::array<float, dim> row;
+    row.fill(value);
+    ASSERT_EQ(0, streamer->add_with_id_impl(0, row.data(), qmeta, context));
+  };
+
+  IndexStorage::Pointer first, second;
+  ASSERT_NO_FATAL_FAILURE(open("provider-first", 11.0F, &first));
+  auto *flat = dynamic_cast<FlatStreamer<32> *>(streamer.get());
+  ASSERT_NE(nullptr, flat);
+  ASSERT_NE(nullptr, flat->entity().prepare_provider_directory(1));
+  auto provider = streamer->create_provider();
+  ASSERT_NE(nullptr, provider);
+  const uint64_t key = 0;
+  IndexProvider::VectorBlocks batch;
+  ASSERT_EQ(0, provider->get_vectors(&key, 1, batch));
+  auto original = std::move(batch.front());
+  batch.clear();
+
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, first->close());
+  ASSERT_NO_FATAL_FAILURE(open("provider-second", 22.0F, &second));
+  IndexStorage::MemoryBlock scalar;
+  ASSERT_EQ(0, provider->get_vector(key, scalar));
+  ASSERT_EQ(0, provider->get_vectors(&key, 1, batch));
+  ASSERT_EQ(1u, batch.size());
+  EXPECT_FLOAT_EQ(22.0F, *static_cast<const float *>(scalar.data()));
+  EXPECT_FLOAT_EQ(22.0F, *static_cast<const float *>(batch.front().data()));
+  EXPECT_FLOAT_EQ(11.0F, *static_cast<const float *>(original.data()));
+  scalar.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, second->close());
+}
+
+TEST_F(FlatStreamerTest, BatchSnapshotsFitWithoutArenaPadding) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(capacity)); });
+  constexpr size_t n = 64, dimensions = 4;
+  IndexMeta meta(IndexMeta::DT_FP32, dimensions);
+  meta.set_metric("SquaredEuclidean", 0, Params{});
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dimensions);
+  std::array<uint64_t, n> keys;
+  std::iota(keys.begin(), keys.end(), 0);
+  for (bool use_id_map : {false, true}) {
+    SCOPED_TRACE(use_id_map);
+    auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(
+                     dir_ + "tight-batch-" + std::to_string(use_id_map), true));
+    Params params;
+    params.set(PARAM_FLAT_USE_ID_MAP, use_id_map);
+    params.set(PARAM_FLAT_USE_CONTIGUOUS_MEMORY, false);
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_EQ(0, streamer->init(meta, params));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto ctx = streamer->create_context();
+    ASSERT_NE(nullptr, ctx);
+    for (auto key : keys) {
+      std::array<float, dimensions> row;
+      row.fill(static_cast<float>(key));
+      ASSERT_EQ(0, streamer->add_with_id_impl(key, row.data(), qmeta, ctx));
+    }
+    auto provider = streamer->create_provider();
+    std::vector<IndexStorage::MemoryBlock> blocks;
+    blocks.reserve(n);
+    {
+      MemoryReservation pressure;
+      ASSERT_GT(pool.available(), 512u);
+      pressure.add(pool.available() - 512);
+      EXPECT_EQ(IndexError_NoMemory,
+                provider->get_vectors(keys.data(), n, blocks));
+      EXPECT_TRUE(blocks.empty());
+    }
+    {
+      MemoryReservation pressure;
+      ASSERT_GT(pool.available(), 2000u);
+      pressure.add(pool.available() - 2000);
+      ASSERT_EQ(0, provider->get_vectors(keys.data(), n, blocks));
+    }
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+    ASSERT_EQ(n, blocks.size());
+    for (auto key : keys) {
+      const auto *vec = static_cast<const float *>(blocks[key].data());
+      for (size_t d = 0; d < dimensions; ++d) EXPECT_FLOAT_EQ(key, vec[d]);
+    }
+  }
+}
+
+TEST_F(FlatStreamerTest, FirstPreparedCommitNeedsNoFurtherBudget) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(capacity)); });
+  Params params;
+  params.set(PARAM_FLAT_USE_ID_MAP, true);
+  params.set(PARAM_FLAT_USE_CONTIGUOUS_MEMORY, false);
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "first-prepared", true));
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto ctx = streamer->create_context();
+  std::array<float, dim> row;
+  row.fill(11.0F);
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+  std::unique_ptr<IndexStreamer::PreparedAdd> pending;
+  ASSERT_EQ(0,
+            streamer->prepare_add_with_id(0, row.data(), qmeta, ctx, &pending));
+  ASSERT_NE(nullptr, pending);
+  {
+    MemoryReservation pressure;
+    pressure.add(pool.available());
+    pending->commit();
+  }
+  pending.reset();
+  auto provider = streamer->create_provider();
+  ASSERT_EQ(1u, provider->count());
+  IndexStorage::MemoryBlock block;
+  ASSERT_EQ(0, provider->get_vector(0, block));
+  EXPECT_FLOAT_EQ(11.0F, *static_cast<const float *>(block.data()));
+}
+
+TEST_F(FlatStreamerTest, PositionalReadsDuringOrdinaryAndPreparedAppend) {
+  Params params;
+  params.set(PARAM_FLAT_USE_ID_MAP, false);
+  params.set(PARAM_FLAT_USE_CONTIGUOUS_MEMORY, false);
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "concurrent-positional", true));
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto ctx = streamer->create_context();
+  ASSERT_NE(nullptr, ctx);
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+  std::array<float, dim> row;
+  row.fill(11.0F);
+  ASSERT_EQ(0, streamer->add_impl(0, row.data(), qmeta, ctx));
+  auto provider = streamer->create_provider();
+  ASSERT_NE(nullptr, provider);
+  auto *flat = dynamic_cast<FlatStreamer<32> *>(streamer.get());
+  ASSERT_NE(nullptr, flat);
+  const uint64_t key = 0;
+  std::atomic<bool> done{false};
+  std::promise<void> ready;
+  std::thread reader([&] {
+    ready.set_value();
+    do {
+      IndexStorage::MemoryBlock block;
+      IndexProvider::VectorBlocks batch;
+      // Exercise the live segment directory as well as the provider snapshot.
+      ASSERT_EQ(0, flat->entity().get_vectors_by_key(&key, 1, batch));
+      ASSERT_EQ(0, provider->get_vector(0, block));
+      ASSERT_EQ(1u, batch.size());
+      EXPECT_FLOAT_EQ(11.0F, *static_cast<const float *>(block.data()));
+      EXPECT_FLOAT_EQ(11.0F, *static_cast<const float *>(batch[0].data()));
+    } while (!done.load(std::memory_order_acquire));
+  });
+  auto join = ScopeGuard::Make([&] {
+    done.store(true, std::memory_order_release);
+    reader.join();
+  });
+  ready.get_future().wait();
+  row.fill(22.0F);
+  for (uint32_t id = 1; id < 64; ++id) {
+    if (id & 1) {
+      ASSERT_EQ(0, streamer->add_impl(id, row.data(), qmeta, ctx));
+    } else {
+      std::unique_ptr<IndexStreamer::PreparedAdd> pending;
+      ASSERT_EQ(0, streamer->prepare_add_with_id(id, row.data(), qmeta, ctx,
+                                                 &pending));
+      ASSERT_NE(nullptr, pending);
+      pending->commit();
+    }
+  }
+  EXPECT_EQ(64u, flat->entity().vector_count());
 }
 
 TEST_F(FlatStreamerTest, TestContiguousPreparedInsertPublication) {
