@@ -19,6 +19,8 @@
 
 namespace zvec::fts {
 
+constexpr uint64_t kFtsLegacyValueBudget = 64u << 20;
+
 struct LegacyFtsSource {
   RocksdbContext *context{nullptr};
   std::shared_ptr<RocksdbContext> owner;
@@ -43,6 +45,10 @@ class LegacyFtsReader final
       const std::vector<std::string_view> &terms) const override;
   Result<std::vector<FtsReadPosition::Ptr>> positions(
       const std::vector<FtsPhraseTerm> &terms, uint32_t doc) const override;
+  // Decode an existing pin from a lookup or an immutable migration iterator.
+  Result<FtsReadTerm::Ptr> decode(
+      std::string_view term,
+      std::shared_ptr<rocksdb::PinnableSlice> value) const;
   void observe_length(uint32_t length);
   // Stops admitting side-CF users and drains existing term handles before
   // callers drop the CFs. New Roaring handles retain the legacy null-CF mode.
@@ -54,9 +60,6 @@ class LegacyFtsReader final
   class Position;
   struct SideLease;
   LegacyFtsReader(LegacyFtsSource source, BM25ScorerPtr scorer);
-  Result<FtsReadTerm::Ptr> decode(
-      std::string_view term,
-      std::shared_ptr<rocksdb::PinnableSlice> value) const;
   LegacyFtsSource source_;
   BM25ScorerPtr scorer_;
   mutable std::atomic<uint64_t> side_users_{0};

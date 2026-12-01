@@ -644,6 +644,15 @@ TEST_F(FtsGenerationTest, MixedMergeUsesForwardRowRankAndPhysicalScoringCount) {
   }
 }
 
+TEST(FtsMergeBudgetTest, AdmitsTwoMaximumReadableLegacyPostings) {
+  fts::FtsMergeBudget budget;
+  const uint64_t largest = fts::FtsSourceWorkspaceBound(false);
+  EXPECT_GE(largest, 64u << 20);
+  EXPECT_TRUE(budget.add(largest));
+  EXPECT_TRUE(budget.add(largest));
+  EXPECT_FALSE(budget.add(1));
+}
+
 TEST_F(FtsGenerationTest, ManySmallSourcesFitTheMergeWorkspace) {
   auto custom = source_->prepare_custom(target(), fields_,
                                         fts::FtsRetirementQueue::Create());

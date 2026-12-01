@@ -17,6 +17,7 @@
 #include <sstream>
 #include <gtest/gtest.h>
 #include <zvec/core/framework/index_factory.h>
+#include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/index/column/fts_column/fts_ast_rewriter.h"
 #include "db/index/column/fts_column/fts_field.h"
@@ -138,6 +139,26 @@ class FtsReaderTest : public testing::Test {
   FtsIndexer::Ptr legacy_;
   TokenizerPipelinePtr pipeline_;
 };
+
+TEST_F(FtsReaderTest, ReopenedMinimumLengthStillCoversOlderRows) {
+  ASSERT_TRUE(legacy_->insert("text", 0, "needle").ok());
+  auto column = legacy_->get("text");
+  auto *ctx = column->ctx();
+  auto scorer = std::make_shared<BM25Scorer>();
+  scorer->update_stats(1, 1);
+  auto reader = LegacyFtsReader::Create(
+      {ctx, nullptr, column->postings_cf(), column->positions_cf(),
+       ctx->get_cf(std::string("text") + kFtsTfSuffix),
+       ctx->get_cf(std::string("text") + kFtsMaxTfSuffix),
+       ctx->get_cf(std::string("text") + kFtsDocLenSuffix)},
+      scorer);
+  ASSERT_TRUE(reader);
+  (*reader)->observe_length(100);
+  scorer->update_stats(2, 101);
+  auto term = (*reader)->lookup("needle");
+  ASSERT_TRUE(term && *term);
+  EXPECT_GE((*term)->max_score(1), scorer->score(1, 1, 1));
+}
 
 TEST_F(FtsReaderTest, RepeatedPhraseTermsShareStorageAndAdvanceIndependently) {
   auto column = legacy_->get("text");

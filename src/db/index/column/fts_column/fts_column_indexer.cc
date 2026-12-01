@@ -935,6 +935,11 @@ Result<void> FtsColumnIndexer::convert_postings_to_bitpacked() {
       doc_lens[local_doc_id] = doc_len;
       iter->Next();
     }
+    if (!iter->status().ok()) {
+      return tl::make_unexpected(
+          Status::InternalError("Failed scanning FTS document length values: ",
+                                iter->status().ToString()));
+    }
   }
 
   // ---------------------------------------------------------------
@@ -958,6 +963,10 @@ Result<void> FtsColumnIndexer::convert_postings_to_bitpacked() {
     std::string existing;
     auto get_ret =
         ctx_->db_->Get(ctx_->read_opts_, postings_cf_, current_term, &existing);
+    if (!get_ret.ok() && !get_ret.IsNotFound()) {
+      return tl::make_unexpected(Status::InternalError(
+          "Failed checking existing FTS posting: ", get_ret.ToString()));
+    }
     if (get_ret.ok() && !existing.empty() &&
         BitPackedPostingList::is_bitpacked_format(existing.data(),
                                                   existing.size())) {
@@ -1016,6 +1025,11 @@ Result<void> FtsColumnIndexer::convert_postings_to_bitpacked() {
       doc_ids.push_back(local_doc_id);
       tfs.push_back(tf);
       iter->Next();
+    }
+    if (!iter->status().ok()) {
+      return tl::make_unexpected(
+          Status::InternalError("Failed scanning FTS term frequency values: ",
+                                iter->status().ToString()));
     }
   }
   // Flush the last term.

@@ -25,8 +25,6 @@
 namespace zvec::fts {
 namespace {
 
-constexpr size_t kRetainedValueBudget = 64 * 1024 * 1024;
-
 Status Corrupt() {
   return Status::InternalError("Malformed or missing legacy FTS payload");
 }
@@ -305,7 +303,13 @@ class LegacyFtsReader::Position final : public FtsReadPosition {
 };
 
 LegacyFtsReader::LegacyFtsReader(LegacyFtsSource source, BM25ScorerPtr scorer)
-    : source_(std::move(source)), scorer_(std::move(scorer)) {}
+    : source_(std::move(source)), scorer_(std::move(scorer)) {
+  // A reopened index has no persisted minimum. A later long document must
+  // never hide a shorter document written before this reader was opened.
+  if (scorer_->stats().total_docs != 0) {
+    min_length_.store(1, std::memory_order_relaxed);
+  }
+}
 
 Result<LegacyFtsReader::Ptr> LegacyFtsReader::Create(LegacyFtsSource source,
                                                      BM25ScorerPtr scorer) {
@@ -327,7 +331,7 @@ Result<FtsReadTerm::Ptr> LegacyFtsReader::decode(
   if (value->empty()) {
     return tl::make_unexpected(Corrupt());
   }
-  if (value->size() > kRetainedValueBudget) {
+  if (value->size() > kFtsLegacyValueBudget) {
     return tl::make_unexpected(Exhausted());
   }
   auto term = std::make_shared<Term>();
@@ -431,7 +435,7 @@ Result<std::vector<FtsReadTerm::Ptr>> LegacyFtsReader::lookup_many(
     if (!statuses[i].ok()) {
       return tl::make_unexpected(ReadError(statuses[i]));
     }
-    if (values[i].size() > kRetainedValueBudget - retained) {
+    if (values[i].size() > kFtsLegacyValueBudget - retained) {
       return tl::make_unexpected(Exhausted());
     }
     retained += values[i].size();
@@ -493,7 +497,7 @@ Result<std::vector<FtsReadPosition::Ptr>> LegacyFtsReader::positions(
     if (values[i].empty()) {
       return tl::make_unexpected(Corrupt());
     }
-    if (values[i].size() > kRetainedValueBudget - retained) {
+    if (values[i].size() > kFtsLegacyValueBudget - retained) {
       return tl::make_unexpected(Exhausted());
     }
     retained += values[i].size();

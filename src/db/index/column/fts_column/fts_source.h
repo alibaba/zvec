@@ -14,7 +14,7 @@
 
 #pragma once
 
-#include "fts_reader.h"
+#include "fts_legacy_reader.h"
 
 namespace zvec::fts {
 
@@ -22,13 +22,12 @@ class FtsColumnIndexer;
 
 // Shared by source validation and compaction planning. Planning uses the
 // sealed format's upper bound; an opened legacy source can reserve less.
-constexpr uint64_t kFtsLegacyValueBudget = 8 * 1024 * 1024;
 constexpr uint64_t kFtsLegacyKeyBudget = 1024 * 1024;
 constexpr uint64_t kFtsLegacyCursorWorkspace = 64 * 1024;
 constexpr uint64_t kFtsCustomTermWorkspace = 1024 * 1024;
 constexpr uint64_t FtsSourceWorkspaceBound(bool custom) {
   return custom ? kFtsCustomTermWorkspace
-                : kFtsLegacyCursorWorkspace + 2 * kFtsLegacyValueBudget +
+                : kFtsLegacyCursorWorkspace + kFtsLegacyValueBudget +
                       4 * kFtsLegacyKeyBudget;
 }
 

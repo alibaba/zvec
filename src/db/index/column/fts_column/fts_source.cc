@@ -53,7 +53,12 @@ class LegacyTerms final : public FtsSourceTerms {
 
  private:
   std::shared_ptr<const LegacyFieldSource> source_;
-  std::unique_ptr<rocksdb::Iterator> iterator_;
+  struct PinnedValue {
+    std::unique_ptr<rocksdb::Iterator> iterator;
+    rocksdb::PinnableSlice value;
+  };
+  std::shared_ptr<PinnedValue> new_pin() const;
+  std::shared_ptr<PinnedValue> pin_;
   bool started_{false};
   uint64_t workspace_limit_{kFtsLegacyCursorWorkspace};
   Status status_;
@@ -223,7 +228,7 @@ class LegacyFieldSource final
 
   std::shared_ptr<RocksdbContext> context_;
   rocksdb::ColumnFamilyHandle *postings_{nullptr};
-  FtsSegmentReader::Ptr reader_;
+  LegacyFtsReader::Ptr reader_;
   FtsSourceStatistics statistics_;
   format::FieldMetadata metadata_;
   size_t value_budget_{0};
@@ -232,22 +237,40 @@ class LegacyFieldSource final
 };
 
 LegacyTerms::LegacyTerms(std::shared_ptr<const LegacyFieldSource> source)
-    : source_(std::move(source)),
-      iterator_(source_->context_->db_->NewIterator(
-          source_->context_->read_opts_, source_->postings_)) {}
+    : source_(std::move(source)), pin_(new_pin()) {}
+
+std::shared_ptr<LegacyTerms::PinnedValue> LegacyTerms::new_pin() const {
+  auto pin = std::make_shared<PinnedValue>();
+  pin->iterator.reset(source_->context_->db_->NewIterator(
+      source_->context_->read_opts_, source_->postings_));
+  return pin;
+}
 
 Result<std::optional<FtsSourceTerm>> LegacyTerms::next() {
   if (!status_.ok()) {
     return tl::make_unexpected(status_);
   }
   if (!started_) {
-    iterator_->SeekToFirst();
+    pin_->iterator->SeekToFirst();
     started_ = true;
-  } else if (iterator_->Valid()) {
-    iterator_->Next();
+  } else if (pin_->iterator->Valid()) {
+    if (pin_.use_count() != 1) {
+      // Only a caller retaining an earlier term needs another iterator.
+      // The reducer releases the old head before advancing this cursor.
+      auto next = new_pin();
+      next->iterator->Seek(pin_->iterator->key());
+      pin_ = std::move(next);
+      if (!pin_->iterator->Valid()) {
+        auto status = ReadStatus(pin_->iterator->status());
+        return tl::make_unexpected(status_ = status.ok() ? Corrupt() : status);
+      }
+    }
+    pin_->value.Reset();
+    pin_->iterator->Next();
   }
-  if (!iterator_->Valid()) {
-    status_ = ReadStatus(iterator_->status());
+  const auto &iterator = pin_->iterator;
+  if (!iterator->Valid()) {
+    status_ = ReadStatus(iterator->status());
     if (!status_.ok()) {
       return tl::make_unexpected(status_);
     }
@@ -255,23 +278,25 @@ Result<std::optional<FtsSourceTerm>> LegacyTerms::next() {
   }
   // RocksDB may materialize a large value internally before this check. Limit
   // retained key/value work here, as for the existing legacy query adapter.
-  if (iterator_->key().size() > kFtsLegacyKeyBudget ||
-      iterator_->value().size() > source_->value_budget_) {
+  if (iterator->key().size() > kFtsLegacyKeyBudget ||
+      iterator->value().size() > source_->value_budget_) {
     status_ = {StatusCode::RESOURCE_EXHAUSTED,
                "Legacy FTS source workspace exceeded"};
     return tl::make_unexpected(status_);
   }
-  if (!BitPackedPostingList::is_bitpacked_format(iterator_->value().data(),
-                                                 iterator_->value().size())) {
+  if (!BitPackedPostingList::is_bitpacked_format(iterator->value().data(),
+                                                 iterator->value().size())) {
     return tl::make_unexpected(status_ = Corrupt());
   }
-  // Iterator + pinned posting value, retained/copy keys, and cursor state.
-  workspace_limit_ =
-      std::max(workspace_limit_, kFtsLegacyCursorWorkspace +
-                                     2 * iterator_->value().size() +
-                                     4 * iterator_->key().size());
-  auto key = std::make_shared<const std::string>(iterator_->key().ToString());
-  auto reader = source_->reader_->lookup(*key);
+  // The decoded term pins the existing iterator value, including when the
+  // caller advances the source before releasing its previous term.
+  workspace_limit_ = std::max(workspace_limit_, kFtsLegacyCursorWorkspace +
+                                                    iterator->value().size() +
+                                                    4 * iterator->key().size());
+  auto key = std::make_shared<const std::string>(iterator->key().ToString());
+  pin_->value.PinSlice(iterator->value(), nullptr);
+  auto value = std::shared_ptr<rocksdb::PinnableSlice>(pin_, &pin_->value);
+  auto reader = source_->reader_->decode(*key, std::move(value));
   if (!reader || !*reader) {
     return tl::make_unexpected(status_ = reader ? Corrupt() : reader.error());
   }
@@ -366,7 +391,7 @@ Result<FtsFieldSource::Ptr> OpenLegacyFtsFieldSource(
   if (!field || !field->field_schema() || !field->ctx() ||
       !field->postings_cf() || !field->positions_cf() || !presence ||
       rows > UINT32_MAX || field->total_docs() > rows || value_budget == 0 ||
-      value_budget > 64 * 1024 * 1024) {
+      value_budget > kFtsLegacyValueBudget) {
     return tl::make_unexpected(
         Status::InvalidArgument("Invalid legacy FTS source"));
   }

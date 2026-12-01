@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <roaring.hh>
 #include "fts_source.h"
 
@@ -28,11 +29,18 @@ class FtsMergeBudget {
  public:
   static constexpr uint64_t kInputBytes = 512;
   bool add(uint64_t source_workspace) {
-    if (remaining_ < kInputBytes ||
-        source_workspace > remaining_ - kInputBytes) {
+    if (source_workspace > FtsSourceWorkspaceBound(false)) {
       return false;
     }
-    remaining_ -= source_workspace + kInputBytes;
+    // A full-sized legacy posting may also retain its key and iterator state.
+    // Allow this bounded overhead for the two 64 MiB slots so even the
+    // largest readable legacy values can participate in a two-way merge.
+    const auto charge =
+        std::min(source_workspace + kInputBytes, kFtsLegacyValueBudget);
+    if (remaining_ < charge) {
+      return false;
+    }
+    remaining_ -= charge;
     return true;
   }
 
