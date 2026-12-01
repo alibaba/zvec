@@ -980,8 +980,7 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
         get_all_persist_segments();  // will not return writing segment
   }
 
-  // The ID map spans segments. Compact it outside the write lock, before
-  // building temporary segments so an error requires no cleanup.
+  // Phase 2: compact the collection's ID map outside the write lock.
   auto s = id_map_->compact();
   CHECK_RETURN_STATUS(s);
 
@@ -989,7 +988,7 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     return Status::OK();
   }
 
-  // Phase 2: lock-free optimize. Readers and writers proceed freely.
+  // Phase 3: optimize the persisted segments outside the write lock.
   auto delete_store_clone = delete_store_->clone();
   auto tasks =
       build_compact_task(schema_, persist_segments, options.concurrency_,
@@ -997,9 +996,9 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
   s = execute_compact_task(tasks);
   CHECK_RETURN_STATUS(s);
 
-  // End of phase 2 (still lock-free): move built tmp segments to their
-  // final paths and open them before the manifest is persisted, so a
-  // failure aborts cleanly without a version/disk mismatch.
+  // End of phase 3: move built tmp segments to their final paths and open them
+  // before the manifest is persisted, so a failure aborts cleanly without a
+  // version/disk mismatch.
   std::vector<Segment::Ptr> opened_segments;
   std::vector<std::string> moved_dirs;
   auto cleanup_moved_dirs = [&]() {
@@ -1042,7 +1041,7 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     opened_segments.push_back(new_segment.value());
   }
 
-  // Phase 3: short exclusive commit. No readers can be using the old
+  // Phase 4: short exclusive commit. No readers can be using the old
   // indexers — they all hold the shared schema lock — so in-place
   // reload_vector_index() is safe.
   {

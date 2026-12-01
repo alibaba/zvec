@@ -670,11 +670,9 @@ rocksdb::Status compact_column_family(rocksdb::DB &db,
 Status RocksdbContext::compact(bool for_seal,
                                const std::vector<std::string> &column_names) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!db_) {
-    return Status::FailedPrecondition("RocksDB is not open");
-  }
   if (read_only_) {
-    return Status::PermissionDenied("Cannot compact read-only RocksDB");
+    LOG_ERROR("Cannot compact RocksDB[%s] in read-only mode", db_path_.c_str());
+    return Status::PermissionDenied();
   }
   std::unordered_set<std::string> remaining(column_names.begin(),
                                             column_names.end());
