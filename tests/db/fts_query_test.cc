@@ -554,6 +554,127 @@ TEST_F(FtsQueryTest, FailedCompactionMoveReleasesItsTemporaryDirectories) {
   EXPECT_TRUE((*col)->optimize().ok());
 }
 
+static void WriteLegacyVectorSegment(const CollectionSchema &schema,
+                                     std::vector<Doc> &docs) {
+  auto collection = internal::CreateLegacyFtsCollection(kTestPath, schema, {});
+  ASSERT_TRUE(collection);
+  auto written = (*collection)->insert(docs);
+  ASSERT_TRUE(written);
+  for (const auto &status : *written) {
+    ASSERT_TRUE(status.ok()) << status.message();
+  }
+  auto cursor = (*collection)->create_iterator();
+  ASSERT_TRUE(cursor);
+  (*cursor)->close();
+  cursor->reset();
+  ASSERT_TRUE((*collection)->close().ok());
+}
+
+TEST_F(FtsQueryTest, ReopenedLegacyVectorDdlSkipsRawAndQuantizedOrphans) {
+  auto schema = CreateFtsSchema();
+  std::vector<Doc> docs;
+  for (int i = 0; i < 16; ++i) {
+    docs.push_back(MakeDoc(i, "legacy", "green"));
+  }
+  ASSERT_NO_FATAL_FAILURE(WriteLegacyVectorSegment(*schema, docs));
+
+  auto versions = VersionManager::Recovery(kTestPath);
+  ASSERT_TRUE(versions);
+  ASSERT_FALSE((*versions)->uses_commit_record());
+  auto metas = (*versions)->get_current_version().persisted_segment_metas();
+  ASSERT_EQ(1u, metas.size());
+  const auto segment = metas.front()->id();
+  BlockID next = 0;
+  for (const auto &block : metas.front()->persisted_blocks()) {
+    next = std::max(next, block.id() + 1);
+  }
+  const auto raw = [&](BlockID id) {
+    return FileHelper::MakeVectorIndexPath(kTestPath, "vec", segment, id);
+  };
+  const auto quant = [&](BlockID id) {
+    return FileHelper::MakeQuantizeVectorIndexPath(kTestPath, "vec", segment,
+                                                   id);
+  };
+  const std::vector<std::string> occupied{raw(next), quant(next + 2),
+                                          raw(next + 4)};
+  for (const auto &path : occupied) {
+    std::ofstream out(path, std::ios::binary);
+    ASSERT_TRUE(out << "keep");
+  }
+  auto collection = Collection::Open(kTestPath, {});
+  ASSERT_TRUE(collection);
+  // Changing IP to L2 rebuilds the raw Flat block as well as the quantized
+  // graph.
+  auto status =
+      (*collection)
+          ->create_index("vec", std::make_shared<HnswIndexParams>(
+                                    MetricType::L2, 8, 32, QuantizeType::INT8));
+  ASSERT_TRUE(status.ok()) << status.message();
+  ASSERT_TRUE(std::filesystem::is_regular_file(raw(next + 1)));
+  ASSERT_TRUE(std::filesystem::is_regular_file(quant(next + 3)));
+  ASSERT_TRUE((*collection)->close().ok());
+  collection->reset();
+
+  collection = Collection::Open(kTestPath, {});
+  ASSERT_TRUE(collection) << collection.error().message();
+  status = (*collection)->drop_index("vec");
+  ASSERT_TRUE(status.ok()) << status.message();
+  ASSERT_TRUE(std::filesystem::is_regular_file(raw(next + 5)));
+  ASSERT_TRUE((*collection)->close().ok());
+  collection->reset();
+  collection = Collection::Open(kTestPath, {});
+  ASSERT_TRUE(collection) << collection.error().message();
+  auto found = (*collection)->fetch({docs.back().pk()});
+  ASSERT_TRUE(found);
+  ASSERT_TRUE(found->at(docs.back().pk()));
+  EXPECT_EQ(docs.back().get<std::vector<float>>("vec"),
+            found->at(docs.back().pk())->get<std::vector<float>>("vec"));
+  for (const auto &path : occupied) {
+    std::string contents;
+    std::ifstream(path) >> contents;
+    EXPECT_EQ("keep", contents);
+  }
+}
+
+TEST_F(FtsQueryTest, ReopenedSingleSegmentOptimizeSkipsOccupiedVectorName) {
+  auto schema = CreateFtsSchema();
+  // A vector-only index change can use the legacy manifest throughout optimize.
+  ASSERT_TRUE(schema->drop_index("content").ok());
+  schema->get_vector_field("vec")->set_index_params(
+      std::make_shared<HnswIndexParams>(MetricType::IP));
+  std::vector<Doc> docs{MakeDoc(0, "legacy", "green")};
+  ASSERT_NO_FATAL_FAILURE(WriteLegacyVectorSegment(*schema, docs));
+  auto versions = VersionManager::Recovery(kTestPath);
+  ASSERT_TRUE(versions);
+  ASSERT_FALSE((*versions)->uses_commit_record());
+  const auto metas =
+      (*versions)->get_current_version().persisted_segment_metas();
+  ASSERT_EQ(1u, metas.size());
+  BlockID next = 0;
+  for (const auto &block : metas.front()->persisted_blocks()) {
+    next = std::max(next, block.id() + 1);
+  }
+  const auto path = [&](BlockID id) {
+    return FileHelper::MakeVectorIndexPath(kTestPath, "vec",
+                                           metas.front()->id(), id);
+  };
+  // Occupancy includes directories. Never remove one while claiming a file.
+  ASSERT_TRUE(std::filesystem::create_directory(path(next)));
+  ASSERT_TRUE(std::ofstream(path(next) + "/keep") << "unrelated");
+  auto collection = Collection::Open(kTestPath, {});
+  ASSERT_TRUE(collection) << collection.error().message();
+  auto status = (*collection)->optimize(OptimizeOptions{1});
+  ASSERT_TRUE(status.ok()) << status.message();
+  EXPECT_TRUE(std::filesystem::is_regular_file(path(next + 1)));
+  EXPECT_TRUE(std::filesystem::is_regular_file(path(next) + "/keep"));
+  ASSERT_TRUE((*collection)->close().ok());
+  collection->reset();
+  collection = Collection::Open(kTestPath, {});
+  ASSERT_TRUE(collection);
+  auto found = (*collection)->fetch({docs.front().pk()});
+  ASSERT_TRUE(found && found->at(docs.front().pk()));
+}
+
 TEST_F(FtsQueryTest, DurableIndexDdlDiscardsFailedCandidatesAndReopens) {
   auto schema = CreateFtsSchema();
   schema->add_field(std::make_shared<FieldSchema>(

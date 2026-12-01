@@ -100,6 +100,36 @@ bool OwnedFtsEntry(std::string_view name, bool directory, bool epoch_wal,
   return true;
 }
 
+bool OwnedIndexEntry(std::string_view name, bool directory, bool writing_block,
+                     const CollectionSchema &schema) {
+  if (directory) {
+    constexpr std::string_view prefix = "scalar.index.";
+    if (name.substr(0, prefix.size()) != prefix) {
+      return false;
+    }
+    name.remove_prefix(prefix.size());
+    return StripSuffix(&name, ".rocksdb") && Number(name, UINT32_MAX);
+  }
+  // A writing forward block allocates raw/quantized vector IDs lazily. They
+  // have no manifest entries until checkpoint and WAL replay can recreate
+  // them. Only a sealed segment has an exhaustive set of vector blocks.
+  if (writing_block || !StripSuffix(&name, ".proxima")) {
+    return false;
+  }
+  const auto id = name.rfind('.');
+  if (id == std::string_view::npos ||
+      !Number(name.substr(id + 1), UINT32_MAX)) {
+    return false;
+  }
+  name = name.substr(0, id);
+  if (!StripSuffix(&name, ".index") && !StripSuffix(&name, ".qindex")) {
+    return false;
+  }
+  // Match the complete field, including dots in historical schemas. Files
+  // in unrelated user namespaces are not evidence of an interrupted DDL.
+  return !name.empty() && schema.get_vector_field(std::string(name)) != nullptr;
+}
+
 struct Orphan {
   std::string path;
   bool directory;
@@ -196,7 +226,27 @@ Status VersionManager::reclaim_unreferenced_files() {
     }
     const auto directory = FileHelper::MakeSegmentPath(path_, meta->id());
     std::set<std::string> keep;
+    auto keep_path = [&](const std::string &path) {
+      keep.insert(ailego::FileHelper::PathFromUtf8(path).filename().u8string());
+    };
     for (const auto &block : meta->persisted_blocks()) {
+      if (explicit_authority_) {
+        if (block.type() == BlockType::SCALAR_INDEX) {
+          keep_path(FileHelper::MakeInvertIndexPath(directory, block.id()));
+        } else if (block.type() == BlockType::VECTOR_INDEX ||
+                   block.type() == BlockType::VECTOR_INDEX_QUANTIZE) {
+          if (block.columns().size() != 1) {
+            return Status::InternalError(
+                "Invalid committed vector block columns");
+          }
+          const auto &field = block.columns().front();
+          keep_path(block.type() == BlockType::VECTOR_INDEX
+                        ? FileHelper::MakeVectorIndexPath(directory, field,
+                                                          block.id())
+                        : FileHelper::MakeQuantizeVectorIndexPath(
+                              directory, field, block.id()));
+        }
+      }
       if (block.type() != BlockType::FTS_INDEX) {
         continue;
       }
@@ -204,10 +254,8 @@ Status VersionManager::reclaim_unreferenced_files() {
         const auto &root = *block.fts_writing_;
         keep.insert("wal.epoch." + std::to_string(root.wal_epoch));
         for (const auto &run : root.runs) {
-          auto path = FileHelper::MakeFtsRunPath(directory, block.id(),
-                                                 run.generation, run.id);
-          keep.insert(
-              ailego::FileHelper::PathFromUtf8(path).filename().u8string());
+          keep_path(FileHelper::MakeFtsRunPath(directory, block.id(),
+                                               run.generation, run.id));
         }
         continue;
       }
@@ -216,7 +264,7 @@ Status VersionManager::reclaim_unreferenced_files() {
                             directory, block.id(), block.fts_base_->generation,
                             block.fts_base_->base_id)
                       : FileHelper::MakeFtsIndexPath(directory, block.id());
-      keep.insert(ailego::FileHelper::PathFromUtf8(file).filename().u8string());
+      keep_path(file);
     }
     // A failed first upgrade can leave immutable output beside a mainline
     // collection. Its legacy files remain under legacy recovery authority.
@@ -225,7 +273,11 @@ Status VersionManager::reclaim_unreferenced_files() {
     auto status = Collect(
         directory, keep, &orphans, [&](const auto &name, bool is_directory) {
           return OwnedFtsEntry(name, is_directory, replaces_block_wal,
-                               explicit_authority_);
+                               explicit_authority_) ||
+                 (explicit_authority_ &&
+                  OwnedIndexEntry(name, is_directory,
+                                  meta->has_writing_forward_block(),
+                                  current_version_.schema()));
         });
     if (!status.ok()) {
       return status;

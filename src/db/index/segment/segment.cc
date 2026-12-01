@@ -352,6 +352,8 @@ class SegmentImpl : public Segment,
                                                  BlockID block_id,
                                                  bool is_quantized = false);
 
+  Result<std::pair<BlockID, std::string>> allocate_vector_index_path(
+      const std::string &column, bool quantized);
   Result<VectorColumnIndexer::Ptr> merge_vector_indexer(
       const std::string &index_file_path, const FieldSchema &field,
       const std::vector<VectorColumnIndexer::Ptr> &source_indexers,
@@ -517,7 +519,8 @@ class SegmentImpl : public Segment,
       persist_block_metas_;
 
   std::atomic<uint64_t> doc_id_allocator_{0};
-  std::atomic<BlockID> block_id_allocator_{0};
+  // The next ID may be one past the largest on-disk BlockID.
+  std::atomic<uint64_t> block_id_allocator_{0};
 
   // WAL
   WalFilePtr wal_file_{nullptr};
@@ -644,7 +647,7 @@ Status SegmentImpl::Open(const SegmentOptions &options,
     for (auto &block : segment_meta_->persisted_blocks()) {
       max_block_id = std::max(max_block_id, block.id());
     }
-    block_id_allocator_ = max_block_id + 1;
+    block_id_allocator_ = uint64_t{max_block_id} + 1;
 
     // recover writing block
     s = recover(hooks);
@@ -656,7 +659,7 @@ Status SegmentImpl::Open(const SegmentOptions &options,
     for (const auto &block : persist_blocks) {
       max_block_id = std::max(max_block_id, block.id());
     }
-    block_id_allocator_.store(max_block_id + 1);
+    block_id_allocator_.store(uint64_t{max_block_id} + 1);
   }
 
   fresh_persist_block_offset();
@@ -1756,6 +1759,40 @@ Status SegmentImpl::create_all_vector_indexes(
   return Status::OK();
 }
 
+Result<std::pair<BlockID, std::string>> SegmentImpl::allocate_vector_index_path(
+    const std::string &column, bool quantized) {
+  // A legacy manifest does not list crash leftovers. Leave occupied names
+  // alone, including dangling symlinks. InstallNew claims the chosen name
+  // exclusively if another creator appears after this probe.
+  auto next = block_id_allocator_.load(std::memory_order_relaxed);
+  while (next <= std::numeric_limits<BlockID>::max()) {
+    if (!block_id_allocator_.compare_exchange_weak(next, next + 1,
+                                                   std::memory_order_relaxed)) {
+      continue;
+    }
+    const auto id = static_cast<BlockID>(next++);
+    auto path =
+        quantized
+            ? FileHelper::MakeQuantizeVectorIndexPath(seg_path_, column, id)
+            : FileHelper::MakeVectorIndexPath(seg_path_, column, id);
+    std::error_code error;
+    const auto type = std::filesystem::symlink_status(
+                          ailego::FileHelper::PathFromUtf8(path), error)
+                          .type();
+    if (type == std::filesystem::file_type::not_found &&
+        (!error || error == std::errc::no_such_file_or_directory)) {
+      return std::make_pair(id, std::move(path));
+    }
+    if (error || type == std::filesystem::file_type::none) {
+      return tl::make_unexpected(Status{
+          StatusCode::UNAVAILABLE,
+          "Cannot inspect vector candidate " + path + ": " + error.message()});
+    }
+  }
+  return tl::make_unexpected(
+      Status{StatusCode::RESOURCE_EXHAUSTED, "Vector block IDs exhausted"});
+}
+
 Result<VectorColumnIndexer::Ptr> SegmentImpl::merge_vector_indexer(
     const std::string &index_file_path, const FieldSchema &field,
     const std::vector<VectorColumnIndexer::Ptr> &source_indexers,
@@ -1833,13 +1870,14 @@ Status SegmentImpl::create_vector_index(
       std::dynamic_pointer_cast<VectorIndexParams>(index_params);
 
   if (vector_index_params->quantize_type() == QuantizeType::UNDEFINED) {
-    auto block_id = allocate_block_id();
-
     auto field_with_new_index_params = std::make_shared<FieldSchema>(*field);
     field_with_new_index_params->set_index_params(index_params);
 
-    std::string index_file_path = FileHelper::MakeVectorIndexPath(
-        path_, column, segment_meta_->id(), block_id);
+    auto output = allocate_vector_index_path(column, false);
+    if (!output) {
+      return output.error();
+    }
+    const auto &[block_id, index_file_path] = *output;
     auto vector_indexer =
         merge_vector_indexer(index_file_path, *field_with_new_index_params,
                              vector_indexers_[column], concurrency);
@@ -1889,16 +1927,17 @@ Status SegmentImpl::create_vector_index(
               original_index_params->metric_type() &&
           vector_indexers_[column].size() == 1 &&
           current_flat_data_type == desired_flat_data_type)) {
-      BlockID block_id = allocate_block_id();
-
       auto field_with_flat = std::make_shared<FieldSchema>(*field);
       field_with_flat->set_index_params(MakeDefaultVectorIndexParams(
           vector_index_params->metric_type(),
           vector_index_params->use_flat_contiguous_memory(),
           configured_flat_data_type));
 
-      std::string index_file_path = FileHelper::MakeVectorIndexPath(
-          path_, column, segment_meta_->id(), block_id);
+      auto output = allocate_vector_index_path(column, false);
+      if (!output) {
+        return output.error();
+      }
+      const auto &[block_id, index_file_path] = *output;
       auto vector_indexer =
           merge_vector_indexer(index_file_path, *field_with_flat,
                                vector_indexers_[column], concurrency);
@@ -1943,9 +1982,11 @@ Status SegmentImpl::create_vector_index(
       CHECK_RETURN_STATUS(s);
     }
 
-    auto quant_block_id = allocate_block_id();
-    std::string index_file_path = FileHelper::MakeQuantizeVectorIndexPath(
-        path_, column, segment_meta_->id(), quant_block_id);
+    auto output = allocate_vector_index_path(column, true);
+    if (!output) {
+      return output.error();
+    }
+    const auto &[quant_block_id, index_file_path] = *output;
     // Reuse insert-time quantized payloads when the quantizer operates on each
     // record independently. This keeps graph construction independent of the
     // configured raw Flat precision. Quantizers requiring full-dataset
@@ -2011,13 +2052,14 @@ Status SegmentImpl::drop_vector_index(
     return Status::OK();
   }
 
-  auto block_id = allocate_block_id();
-
   auto field_with_default_index = std::make_shared<FieldSchema>(*field);
   field_with_default_index->set_index_params(DefaultVectorIndexParams);
 
-  std::string index_file_path = FileHelper::MakeVectorIndexPath(
-      path_, column, segment_meta_->id(), block_id);
+  auto output = allocate_vector_index_path(column, false);
+  if (!output) {
+    return output.error();
+  }
+  const auto &[block_id, index_file_path] = *output;
 
   auto indexer = merge_vector_indexer(
       index_file_path, *field_with_default_index, vector_indexers_[column], 1);
@@ -5757,7 +5799,7 @@ Status SegmentImpl::update_version(uint32_t delete_snapshot_path_suffix) {
 }
 
 BlockID SegmentImpl::allocate_block_id() {
-  return block_id_allocator_.fetch_add(1);
+  return static_cast<BlockID>(block_id_allocator_.fetch_add(1));
 }
 
 Status SegmentImpl::get_global_doc_ids(std::vector<int64_t> &doc_ids) const {

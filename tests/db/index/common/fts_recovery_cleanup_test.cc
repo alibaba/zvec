@@ -126,14 +126,170 @@ TEST(FtsRecoveryCleanupTest, InterruptedFirstUpgradeKeepsLegacyRecoveryFiles) {
       FileHelper::MakeSegmentPath(root, version.writing_segment_meta()->id());
   const auto candidate = FileHelper::MakeCustomFtsPath(segment, 42, 1, {});
   const auto legacy = segment + "/fts.42.rocksdb";
+  const auto invert = FileHelper::MakeInvertIndexPath(segment, 42);
   ASSERT_TRUE(std::filesystem::create_directory(legacy));
+  ASSERT_TRUE(std::filesystem::create_directory(invert));
   {
     ailego::File file;
     ASSERT_TRUE(file.create(candidate, 0));
   }
   ASSERT_TRUE((*manager)->reclaim_unreferenced_files().ok());
   EXPECT_TRUE(std::filesystem::is_directory(legacy));
+  EXPECT_TRUE(std::filesystem::is_directory(invert));
   EXPECT_FALSE(std::filesystem::exists(candidate));
+  FileHelper::RemoveDirectory(root);
+}
+
+TEST(FtsRecoveryCleanupTest, ReopenReclaimsOnlyUnreferencedIndexBlocks) {
+  const std::string root = "fts_index_block_cleanup.fixture";
+  FileHelper::RemoveDirectory(root);
+  CollectionSchema schema{"cleanup"};
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "text", DataType::STRING, true,
+                      std::make_shared<FtsIndexParams>("whitespace")))
+                  .ok());
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "value", DataType::INT32, false,
+                      std::make_shared<InvertIndexParams>()))
+                  .ok());
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "vec", DataType::VECTOR_FP32, 4, false,
+                      std::make_shared<FlatIndexParams>(MetricType::L2,
+                                                        QuantizeType::FP16)))
+                  .ok());
+  auto opened = Collection::CreateAndOpen(root, schema, {});
+  ASSERT_TRUE(opened) << opened.error().message();
+  Doc doc;
+  doc.set_pk("one");
+  doc.set("text", std::string("retained"));
+  doc.set("value", 17);
+  doc.set<std::vector<float>>("vec", {1, 2, 3, 4});
+  std::vector<Doc> batch{std::move(doc)};
+  auto inserted = (*opened)->insert(batch);
+  ASSERT_TRUE(inserted && inserted->front().ok());
+  auto optimized = (*opened)->optimize();
+  ASSERT_TRUE(optimized.ok()) << optimized.message();
+  ASSERT_TRUE((*opened)->close().ok());
+  opened->reset();
+  auto manager = VersionManager::Recovery(root);
+  ASSERT_TRUE(manager) << manager.error().message();
+  const auto version = (*manager)->get_current_version();
+  ASSERT_EQ(1u, version.persisted_segment_metas().size());
+  const auto meta = version.persisted_segment_metas().front();
+  const auto segment = FileHelper::MakeSegmentPath(root, meta->id());
+  ASSERT_FALSE(meta->has_writing_forward_block());
+  std::vector<std::string> committed;
+  for (const auto &block : meta->persisted_blocks()) {
+    if (block.type() == BlockType::SCALAR_INDEX) {
+      committed.push_back(FileHelper::MakeInvertIndexPath(segment, block.id()));
+    } else if (block.type() == BlockType::VECTOR_INDEX) {
+      committed.push_back(
+          FileHelper::MakeVectorIndexPath(segment, "vec", block.id()));
+    } else if (block.type() == BlockType::VECTOR_INDEX_QUANTIZE) {
+      committed.push_back(
+          FileHelper::MakeQuantizeVectorIndexPath(segment, "vec", block.id()));
+    }
+  }
+  ASSERT_EQ(3u, committed.size());
+  const auto raw = FileHelper::MakeVectorIndexPath(segment, "vec", 5000);
+  const auto quant =
+      FileHelper::MakeQuantizeVectorIndexPath(segment, "vec", 5000);
+  const auto invert = FileHelper::MakeInvertIndexPath(segment, 5000);
+  const auto wrong_dir = FileHelper::MakeVectorIndexPath(segment, "vec", 6000);
+  const auto no_id = segment + "/scalar.index.rocksdb";
+  ASSERT_TRUE(std::filesystem::create_directory(invert));
+  ASSERT_TRUE(std::filesystem::create_directory(wrong_dir));
+  ASSERT_TRUE(std::filesystem::create_directory(no_id));
+  const auto writing =
+      FileHelper::MakeSegmentPath(root, version.writing_segment_meta()->id());
+  const std::vector<std::string> retained{
+      segment + "/vec.index.05000.proxima",
+      segment + "/vec.qindex.4294967296.proxima",
+      segment + "/notes.vec.index.5000.proxima",
+      segment + "/value.index.5000.proxima",
+      segment + "/vec.index.5000.proxima.bak",
+      FileHelper::MakeInvertIndexPath(segment, 6000),
+      FileHelper::MakeVectorIndexPath(writing, "vec", 5000),
+      FileHelper::MakeQuantizeVectorIndexPath(writing, "vec", 5000)};
+  auto write = [](const std::string &path) {
+    ailego::File file;
+    return file.create(path, 0);
+  };
+  for (const auto &path : retained) {
+    ASSERT_TRUE(write(path)) << path;
+  }
+  ASSERT_TRUE(write(raw));
+  ASSERT_TRUE(write(quant));
+  auto pin = (*manager)->fts_retirement()->track(raw, false, false);
+  opened = Collection::Open(root, CollectionOptions{true, true});
+  ASSERT_TRUE(opened) << opened.error().message();
+  ASSERT_TRUE((*opened)->close().ok());
+  opened->reset();
+  EXPECT_TRUE(std::filesystem::exists(quant));
+  EXPECT_TRUE(std::filesystem::exists(invert));
+  opened = Collection::Open(root, {});
+  ASSERT_TRUE(opened) << opened.error().message();
+  EXPECT_FALSE(std::filesystem::exists(quant));
+  EXPECT_FALSE(std::filesystem::exists(invert));
+  EXPECT_TRUE(std::filesystem::exists(raw));
+  EXPECT_TRUE(std::filesystem::is_directory(wrong_dir));
+  EXPECT_TRUE(std::filesystem::is_directory(no_id));
+  for (const auto &path : committed) {
+    EXPECT_TRUE(std::filesystem::exists(path)) << path;
+  }
+  for (const auto &path : retained) {
+    EXPECT_TRUE(std::filesystem::exists(path)) << path;
+  }
+  auto docs = (*opened)->fetch({"one"});
+  ASSERT_TRUE(docs && docs->count("one"));
+  pin.reset();
+  ASSERT_TRUE((*opened)->close().ok());
+  EXPECT_FALSE(std::filesystem::exists(raw));
+  opened->reset();
+  FileHelper::RemoveDirectory(root);
+}
+
+TEST(FtsRecoveryCleanupTest, HistoricalDottedVectorNameIsMatchedInFull) {
+  const std::string root = "fts_dotted_index_cleanup.fixture";
+  FileHelper::RemoveDirectory(root);
+  auto segment = FileHelper::MakeSegmentPath(root, 0);
+  ASSERT_TRUE(std::filesystem::create_directories(segment));
+  // Existing manifests can contain names that new schema validation rejects.
+  CollectionSchema schema{"dotted"};
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "left.index.right", DataType::VECTOR_FP32, 4, false,
+                      std::make_shared<FlatIndexParams>(MetricType::L2)))
+                  .ok());
+  Version initial;
+  initial.set_schema(schema);
+  auto sealed = std::make_shared<SegmentMeta>(0);
+  sealed->add_persisted_block(
+      {1, BlockType::VECTOR_INDEX, 0, 0, 1, {"left.index.right"}});
+  ASSERT_TRUE(initial.add_persisted_segment_meta(sealed).ok());
+  auto manager = VersionManager::Create(root, initial);
+  ASSERT_TRUE(manager);
+  ASSERT_TRUE((*manager)->flush().ok());
+  ASSERT_TRUE((*manager)->commit(initial).ok());
+  const auto kept =
+      FileHelper::MakeVectorIndexPath(segment, "left.index.right", 1);
+  const auto orphan =
+      FileHelper::MakeQuantizeVectorIndexPath(segment, "left.index.right", 1);
+  const auto unknown =
+      FileHelper::MakeQuantizeVectorIndexPath(segment, "right", 1);
+  for (const auto &path : {kept, orphan, unknown}) {
+    ailego::File file;
+    ASSERT_TRUE(file.create(path, 0));
+  }
+  auto recovered = VersionManager::Recovery(root);
+  ASSERT_TRUE(recovered) << recovered.error().message();
+  ASSERT_TRUE((*recovered)->reclaim_unreferenced_files().ok());
+  EXPECT_TRUE(std::filesystem::exists(kept));
+  EXPECT_FALSE(std::filesystem::exists(orphan));
+  EXPECT_TRUE(std::filesystem::exists(unknown));
   FileHelper::RemoveDirectory(root);
 }
 
@@ -145,6 +301,11 @@ TEST(FtsRecoveryCleanupTest, ReplayCanPublishAndReadoptNamesAfterCleanup) {
                   .add_field(std::make_shared<FieldSchema>(
                       "text", DataType::STRING, true,
                       std::make_shared<FtsIndexParams>("whitespace")))
+                  .ok());
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "vec", DataType::VECTOR_FP32, 4, false,
+                      std::make_shared<FlatIndexParams>(MetricType::L2)))
                   .ok());
   auto created = Collection::CreateAndOpen(root, schema, {});
   ASSERT_TRUE(created) << created.error().message();
@@ -167,6 +328,7 @@ TEST(FtsRecoveryCleanupTest, ReplayCanPublishAndReadoptNamesAfterCleanup) {
   Doc doc;
   doc.set_pk("replayed");
   doc.set("text", std::string("searchable"));
+  doc.set<std::vector<float>>("vec", {1, 2, 3, 4});
   doc.set_operator(Operator::INSERT);
   auto payload = doc.serialize();
   WalOperation operation;
@@ -215,6 +377,15 @@ TEST(FtsRecoveryCleanupTest, ReplayCanPublishAndReadoptNamesAfterCleanup) {
   EXPECT_TRUE(std::filesystem::is_directory(other_segment));
   auto docs = (*opened)->fetch({"replayed"});
   ASSERT_TRUE(docs && docs->count("replayed"));
+  ASSERT_TRUE((*opened)->close().ok());
+  opened->reset();
+  opened = Collection::Open(root, {});
+  ASSERT_TRUE(opened) << opened.error().message();
+  docs = (*opened)->fetch({"replayed"});
+  ASSERT_TRUE(docs && docs->count("replayed"));
+  auto vector = docs->at("replayed")->get<std::vector<float>>("vec");
+  ASSERT_TRUE(vector);
+  EXPECT_EQ(*vector, (std::vector<float>{1, 2, 3, 4}));
   ASSERT_TRUE((*opened)->close().ok());
   opened->reset();
   FileHelper::RemoveDirectory(root);

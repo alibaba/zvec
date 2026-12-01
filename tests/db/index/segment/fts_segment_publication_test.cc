@@ -466,7 +466,7 @@ TEST_P(FtsSegmentPublicationTest, VectorReplacementWaitsForOldSegment) {
 }
 
 TEST_P(FtsSegmentPublicationTest,
-       VectorDdlKeepsOccupiedNameAndReleasesPriorField) {
+       VectorDdlSkipsOccupiedNamesAndReclaimsPartialBuildAtIdLimit) {
   CollectionSchema schema = schema_;
   Doc doc;
   doc.set_pk("two-vectors");
@@ -492,29 +492,47 @@ TEST_P(FtsSegmentPublicationTest,
   auto source = Segment::Open(path_, schema, *(*writer)->meta(), ids_, deletes_,
                               versions_, SegmentOptions{true, GetParam()});
   ASSERT_TRUE(source);
-  BlockID next = 0;
-  for (const auto &block : (*source)->meta()->persisted_blocks()) {
-    next = std::max(next, BlockID(block.id() + 1));
+  // Move one metadata reference near the BlockID limit. The first field
+  // skips an orphan, succeeds, then the second field exhausts the namespace.
+  const BlockID last = std::numeric_limits<BlockID>::max();
+  SegmentMeta near_limit = *(*source)->meta();
+  bool moved = false;
+  for (auto &block : near_limit.persisted_blocks()) {
+    if (block.type() == BlockType::VECTOR_INDEX &&
+        block.columns().front() == "left") {
+      const auto original =
+          FileHelper::MakeVectorIndexPath(path_, "left", 2, block.id());
+      const auto high =
+          FileHelper::MakeVectorIndexPath(path_, "left", 2, last - 3);
+      ASSERT_TRUE(std::filesystem::copy_file(original, high));
+      block.set_id(last - 3);
+      moved = true;
+      break;
+    }
   }
-  std::vector<std::string> occupied;
-  std::vector<std::string> first;
-  for (const auto *field : {"left", "right"}) {
-    occupied.push_back(
-        FileHelper::MakeVectorIndexPath(path_, field, 2, next + 1));
-    first.push_back(FileHelper::MakeVectorIndexPath(path_, field, 2, next));
-    ASSERT_TRUE(DurableFile::Replace(occupied.back(), "keep").status.ok());
+  ASSERT_TRUE(moved);
+  auto reopened = Segment::Open(path_, schema, near_limit, ids_, deletes_,
+                                versions_, SegmentOptions{true, GetParam()});
+  ASSERT_TRUE(reopened) << reopened.error().message();
+  const std::vector<std::string> occupied{
+      FileHelper::MakeVectorIndexPath(path_, "left", 2, last - 2),
+      FileHelper::MakeVectorIndexPath(path_, "right", 2, last)};
+  for (const auto &path : occupied) {
+    ASSERT_TRUE(DurableFile::Replace(path, "keep").status.ok());
   }
   auto failed = SegmentTask::CreateCreateVectorIndexTask(
-      {*source, "", nullptr, 1, versions_->fts_retirement()});
-  EXPECT_FALSE(SegmentHelper::Execute(failed).ok());
+      {*reopened, "", nullptr, 1, versions_->fts_retirement()});
+  auto status = SegmentHelper::Execute(failed);
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, status.code()) << status.message();
   auto &partial = std::get<CreateVectorIndexTask>(failed->task_info());
   EXPECT_EQ(1u, partial.output_file_owners_.size());
   EXPECT_TRUE(partial.output_vector_indexers_.empty());
+  const auto first =
+      FileHelper::MakeVectorIndexPath(path_, "left", 2, last - 1);
+  ASSERT_TRUE(std::filesystem::exists(first));
   failed.reset();
   versions_->fts_retirement()->retry();
-  for (const auto &path : first) {
-    EXPECT_FALSE(std::filesystem::exists(path));
-  }
+  EXPECT_FALSE(std::filesystem::exists(first));
   for (const auto &path : occupied) {
     std::string contents;
     std::ifstream(path) >> contents;
