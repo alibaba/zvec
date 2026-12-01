@@ -1026,7 +1026,8 @@ TEST_F(BufferPoolTest, CompletedRangeWritebackKeepsPagesResident) {
 
   // Limit the request to the one complete page between its partial edges.
   pool.request_writeback(1, pages * kVectorPageSize - 2);
-  ASSERT_TRUE(pool.extend_file((pages + 1) * kVectorPageSize));
+  const size_t grown_size = (pages + 1) * kVectorPageSize;
+  ASSERT_TRUE(pool.extend_file(grown_size));
   const auto deadline = std::chrono::steady_clock::now() + 5s;
   while (pool.stats().writeback_pages == 0 &&
          std::chrono::steady_clock::now() < deadline) {
@@ -1037,11 +1038,18 @@ TEST_F(BufferPoolTest, CompletedRangeWritebackKeepsPagesResident) {
 
   File persisted;
   ASSERT_TRUE(persisted.open(path, /*rdonly=*/true));
+  EXPECT_EQ(grown_size, persisted.size());
   for (size_t page = 0; page < pages; ++page) {
     char value = 0;
     ASSERT_EQ(1u, persisted.read(page * kVectorPageSize, &value, 1));
     EXPECT_EQ(page == 1 ? 'X' : static_cast<char>(page), value);
   }
+  std::vector<char> tail(kVectorPageSize, 'X');
+  ASSERT_EQ(tail.size(),
+            persisted.read(pages * kVectorPageSize, tail.data(), tail.size()));
+  EXPECT_TRUE(std::all_of(tail.begin(), tail.end(),
+                          [](char value) { return value == '\0'; }));
+
   ASSERT_EQ(0, pool.flush_all());
   for (size_t page = 0; page < pages; ++page) {
     char value = 0;

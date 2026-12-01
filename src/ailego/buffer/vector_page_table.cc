@@ -129,7 +129,14 @@ size_t PrepareReadScratch(BudgetedMappedBuffer &scratch, size_t pages) {
 }
 bool ResizeBackingFile(int fd, size_t size) {
 #if defined(_MSC_VER)
-  return _chsize_s(fd, static_cast<int64_t>(size)) == 0;
+  // Positioned I/O on a synchronous Windows handle still moves its file
+  // pointer. Set EOF by absolute offset so growth cannot overwrite live pages.
+  const HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+  if (handle == INVALID_HANDLE_VALUE) return false;
+  FILE_END_OF_FILE_INFO eof{};
+  eof.EndOfFile.QuadPart = static_cast<LONGLONG>(size);
+  return ::SetFileInformationByHandle(handle, FileEndOfFileInfo, &eof,
+                                      sizeof(eof)) != 0;
 #else
   return ::ftruncate(fd, static_cast<off_t>(size)) == 0;
 #endif
