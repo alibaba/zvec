@@ -21,8 +21,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include "common/fht_common.h"
-#include "scalar/rotate/fht/fht.h"
+#include "turbo/rotate/common/fht_common.h"
+#include "turbo/rotate/scalar/fht/fht.h"
 
 namespace zvec::turbo::neon {
 
@@ -145,10 +145,6 @@ void fht_rotate_neon(const float *in, float *out, size_t in_dim, size_t out_dim,
       fht_inv_kacs_walk_neon, fht_vec_rescale_neon};
   fht_rotate_impl(in, out, in_dim, ctx, kPrim);
 #else
-  // Without NEON this translation unit still compiles, so delegate to the
-  // scalar rotator. Never leave `out` unwritten: the runtime dispatcher in
-  // turbo.cc selects these entry points from CpuFeatures flags, and a no-op
-  // here would silently emit uninitialized vectors instead of rotated ones.
   scalar::fht_rotate(in, out, in_dim, out_dim, ctx);
 #endif
 }

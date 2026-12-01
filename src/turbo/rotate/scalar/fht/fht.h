@@ -36,7 +36,7 @@ void fht_inplace(float *data, size_t n);
 void fht_vec_rescale(float *data, size_t n, float factor);
 
 //! Forward FHT rotation (compose flip -> FHT -> rescale, 4 rounds).
-//! ctx is a FhtCtx* defined in preprocessor/fht_rotator/fht_rotator.h.
+//! ctx is a FhtCtx* defined in turbo/rotate/common/fht_ctx.h.
 void fht_rotate(const float *in, float *out, size_t in_dim, size_t out_dim,
                 void *ctx);
 

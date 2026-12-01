@@ -12,12 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
 #include <gtest/gtest.h>
+#include <zvec/turbo/turbo.h>
 #include "preprocessor/fht_rotator/fht_rotator.h"
 
 using namespace zvec::turbo;
@@ -52,9 +56,33 @@ void check_round_trip(const FhtRotator &rot, const std::vector<float> &input,
 // Power-of-2 dimensions
 // ---------------------------------------------------------------------------
 
+TEST(FhtRotator, KernelsReadRotatorSignMasks) {
+  struct {
+    FhtCtx header{};
+    uint8_t signs[4]{};
+  } ctx;
+  ctx.header.flip_offset = 1;
+  ctx.header.trunc_dim = 1;
+  ctx.header.fac = 1.f;
+  ASSERT_EQ(ctx.header.flip(), ctx.signs);
+  ctx.signs[3] = 1;
+  const float input = 3.f;
+  for (const auto arch :
+       {CpuArchType::kAuto, CpuArchType::kScalar, CpuArchType::kSSE2,
+        CpuArchType::kAVX2, CpuArchType::kAVX512, CpuArchType::kNEON}) {
+    const auto kernels = get_rotator_kernels(RotateType::kFht, arch);
+    ASSERT_TRUE(kernels.rotate && kernels.unrotate);
+    float output = 0.f;
+    kernels.rotate(&input, &output, 1, 1, &ctx.header);
+    EXPECT_EQ(output, -input);
+    kernels.unrotate(&output, &output, 1, 1, &ctx.header);
+    EXPECT_EQ(output, input);
+  }
+}
+
 TEST(FhtRotator, PowerOf2RoundTrip) {
   std::mt19937 gen(42);
-  for (int dim : {1, 2, 4, 8, 16, 32, 64, 128, 256}) {
+  for (int dim : {1, 2, 4, 8, 16, 32, 64, 128, 256, 512}) {
     auto rot = FhtRotator::create(dim);
     ASSERT_TRUE(rot) << "create failed for dim=" << dim;
 
@@ -70,7 +98,7 @@ TEST(FhtRotator, PowerOf2RoundTrip) {
 
 TEST(FhtRotator, NonPowerOf2RoundTrip) {
   std::mt19937 gen(123);
-  for (int dim : {3, 5, 7, 10, 13, 31, 50, 97, 100, 127, 192, 320}) {
+  for (int dim : {3, 5, 7, 10, 13, 31, 50, 97, 100, 127, 192, 320, 513, 960}) {
     auto rot = FhtRotator::create(dim);
     ASSERT_TRUE(rot) << "create failed for dim=" << dim;
 
@@ -118,6 +146,41 @@ TEST(FhtRotator, SerializeDeserialize) {
 
     // Inverse via restored rotator must recover the input.
     check_round_trip(*rot2, input);
+  }
+}
+
+// The same saved signs must give identical bits for separate buffers and
+// in-place rotation, including inputs that require the magnitude fallback.
+TEST(FhtRotator, SavedSignsMatchInPlaceForwardRotation) {
+  std::mt19937 gen(1709);
+  for (int dim : {512, 513, 544, 960, 992, 1023}) {
+    auto rotator = FhtRotator::create(dim);
+    ASSERT_TRUE(rotator);
+    std::string saved;
+    ASSERT_EQ(0, rotator->serialize(&saved));
+    auto restored = FhtRotator::from_blob(saved.data(), saved.size());
+    ASSERT_TRUE(restored);
+    std::vector<float> input(dim), output(dim);
+    fill_random(input.data(), dim, gen);
+    auto check_both = [&] {
+      auto in_place = input;
+      rotator->apply(in_place.data(), in_place.data());
+      restored->apply(input.data(), output.data());
+      EXPECT_EQ(0, std::memcmp(in_place.data(), output.data(),
+                               input.size() * sizeof(float)))
+          << "dim=" << dim;
+    };
+    check_both();
+    for (float &x : input) x = std::copysign(0.0F, x);
+    check_both();
+    input.front() = std::numeric_limits<float>::denorm_min();
+    for (uint32_t bits : {0x717fffffU, 0x71800000U, 0xffc12345U, 0x7f812345U}) {
+      // Floats immediately below and at 2^100, then quiet and signaling NaNs.
+      std::memcpy(&input.back(), &bits, sizeof(bits));
+      check_both();
+    }
+    std::fill(input.begin(), input.end(), std::numeric_limits<float>::max());
+    check_both();
   }
 }
 

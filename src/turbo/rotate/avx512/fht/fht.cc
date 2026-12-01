@@ -12,20 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// This file is compiled with per-file -march=icelake-server (set in
-// CMakeLists.txt) so that AVX512 intrinsics are available. When the build
-// toolchain cannot emit AVX-512 code, each function falls back to a no-op
-// stub guarded by #if defined(__AVX512F__).
-
 #include "fht.h"
 #if defined(__AVX512F__)
 #include <immintrin.h>
+#include "fht_rotate_512.h"
 #endif
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include "common/fht_common.h"
+#include "turbo/rotate/common/fht_common.h"
 
 namespace zvec::turbo::avx512 {
 
@@ -130,6 +126,12 @@ void fht_inv_kacs_walk_avx512(float *data, size_t len) {
 
 void fht_inplace_avx512(float *data, size_t n) {
 #if defined(__AVX512F__)
+  // Nine butterfly stages grow any input by at most 512-fold.
+  if (n == 512 && (_mm_getcsr() & _MM_MASK_MASK) == _MM_MASK_MASK &&
+      detail::fht_check_magnitudes(data, n, 0x1p118F, [](__m512, size_t) {})) {
+    detail::fht_512(data, 1.0F);
+    return;
+  }
   for (size_t len = 1; len < n; len <<= 1) {
     size_t step = len << 1;
     size_t simd_end = len & ~15u;
@@ -179,6 +181,12 @@ void fht_rotate_avx512(const float *in, float *out, size_t in_dim,
   static constexpr FhtPrimitives kPrim = {
       fht_flip_sign_avx512, fht_inplace_avx512, fht_kacs_walk_avx512,
       fht_inv_kacs_walk_avx512, fht_vec_rescale_avx512};
+  const auto fht = read_fht_context(ctx);
+  if (fht.flip_offset == in_dim / 8 &&
+      detail::try_fht_rotate_512(in, out, in_dim, in_dim, fht.trunc_dim,
+                                 fht.fac, fht.flip)) {
+    return;
+  }
   fht_rotate_impl(in, out, in_dim, ctx, kPrim);
 #else
   (void)in;

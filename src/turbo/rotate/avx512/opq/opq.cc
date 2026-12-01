@@ -17,7 +17,7 @@
 #if defined(__AVX512F__)
 #include <immintrin.h>
 #else
-#include "scalar/rotate/opq/opq.h"
+#include "turbo/rotate/scalar/opq/opq.h"
 #endif
 
 namespace zvec::turbo::avx512 {

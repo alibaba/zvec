@@ -78,8 +78,9 @@ using UniformUint4QuantizeFunc = void (*)(const float *in, size_t dim,
 // Direct FP32 conversion. The output layout is selected by get_convert_func().
 using ConvertFunc = void (*)(const float *in, size_t dim, void *out);
 
-// Generic rotate / unrotate function pointer types.
-// ctx is an opaque context (e.g. FhtCtx*) managed by the caller.
+// Both kernels use equal input and output dimensions. FHT accepts an opaque
+// rotator context and supports in-place rotation. OPQ takes a row-major
+// dim x dim FP32 matrix and distinct input and output buffers.
 using RotateFunc = void (*)(const float *in, float *out, size_t in_dim,
                             size_t out_dim, void *ctx);
 using UnrotateFunc = void (*)(const float *in, float *out, size_t in_dim,
@@ -285,7 +286,7 @@ get_uniform_uint4_quantize_func(DataType data_type);
 // Currently kFp16 and kUint8 are supported.
 ZVEC_TURBO_API ConvertFunc get_convert_func(DataType target_data_type);
 
-// Returns rotator kernels dispatched for the current CPU.
+// Selects a SIMD implementation matching the request or falls back to scalar.
 ZVEC_TURBO_API RotatorKernels get_rotator_kernels(
     RotateType rotate_type, CpuArchType cpu_arch_type = CpuArchType::kAuto);
 
