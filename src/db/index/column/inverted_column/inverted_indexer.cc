@@ -133,6 +133,7 @@ Status InvertedIndexer::create_snapshot(const std::string &snapshot_dir) {
 Status InvertedIndexer::seal(const std::vector<std::string> &field_names) {
   std::vector<InvertedColumnIndexer *> selected;
   std::vector<std::string> column_families;
+  // An empty field list selects all fields for sealing.
   if (field_names.empty()) {
     for (const auto &field : fields_) {
       selected.push_back(indexers_.at(field.name()).get());
@@ -172,8 +173,7 @@ Status InvertedIndexer::seal(const std::vector<std::string> &field_names) {
     return s;
   }
 
-  // A retry can see the seal marker from an earlier failed compaction.
-  s = rocksdb_context_.compact(/*for_seal=*/true, column_families);
+  s = rocksdb_context_.compact(true, column_families);
   if (s.ok()) {
     LOG_INFO("Sealed %s", id().c_str());
   } else {

@@ -158,7 +158,10 @@ TEST(InvertedIndexerSealTest, MaterializesOnlySelectedFieldsAfterReopen) {
   const auto unrelated_before = pending(unrelated);
   ASSERT_GT(unrelated_before, 0u);
 
-  ASSERT_TRUE(index->seal({text.name()}).ok());
+  EXPECT_EQ(index->seal({other.name(), "missing"}).code(),
+            StatusCode::INVALID_ARGUMENT);
+  EXPECT_FALSE((*index)["other"]->is_sealed());
+  ASSERT_TRUE(index->seal({text.name(), text.name()}).ok());
   EXPECT_EQ(pending(terms), 0u);
   EXPECT_EQ(pending(reversed), 0u);
   EXPECT_EQ(pending(unrelated), unrelated_before);
