@@ -479,8 +479,8 @@ TEST(ActiveBufferTest, SpilledDocumentUsesExternalSortAndPreservesPositions) {
              : i == 6            ? prefix + "y "
                                  : (i % 2 ? "b " : "a ");
   }
-  auto result = PrepareSpilledFtsDocument({schema}, {input}, path, 1,
-                                          retirement, 192 * 1024, 1024 * 1024);
+  auto result = PrepareSpilledFtsDocument({schema}, {input}, path, 192 * 1024,
+                                          1024 * 1024);
   ASSERT_TRUE(result) << result.error().message();
   auto source = result->front().front();
   EXPECT_EQ(source->statistics().total_tokens, 3000u);
@@ -500,8 +500,8 @@ TEST(ActiveBufferTest, SpilledDocumentUsesExternalSortAndPreservesPositions) {
     }
   }
   EXPECT_FALSE(*(*terms)->next());
-  auto failed = PrepareSpilledFtsDocument({schema}, {input}, path, 1,
-                                          retirement, 192 * 1024, 100);
+  auto failed =
+      PrepareSpilledFtsDocument({schema}, {input}, path, 192 * 1024, 100);
   ASSERT_FALSE(failed);
   EXPECT_EQ(failed.error().code(), StatusCode::RESOURCE_EXHAUSTED);
 }

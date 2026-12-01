@@ -3,7 +3,6 @@
 #pragma once
 
 #include <zvec/db/schema.h>
-#include "fts_file_lifetime.h"
 #include "fts_source.h"
 
 namespace zvec::fts {
@@ -13,8 +12,6 @@ namespace zvec::fts {
 Result<std::vector<std::vector<FtsFieldSource::Ptr>>> PrepareSpilledFtsDocument(
     const FieldSchemaPtrList &fields,
     const std::vector<std::optional<std::string_view>> &text,
-    const std::string &segment_path, uint32_t block,
-    const FtsRetirementQueue::Pointer &retirement, size_t prepare_bytes,
-    uint64_t disk_bytes);
+    const std::string &segment_path, size_t prepare_bytes, uint64_t disk_bytes);
 
 }  // namespace zvec::fts

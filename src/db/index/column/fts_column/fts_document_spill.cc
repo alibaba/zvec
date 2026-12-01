@@ -4,13 +4,10 @@
 #include "fts_document_spill.h"
 #include <algorithm>
 #include <cstring>
-#include <filesystem>
-#include "db/common/file_helper.h"
 #include "db/common/typedef.h"
 #include "db/index/common/manifest_codec.h"
 #include "tokenizer/tokenizer_factory.h"
 #include "fts_pipeline.h"
-#include "fts_run.h"
 #include "fts_stream.h"
 
 namespace zvec::fts {
@@ -63,7 +60,6 @@ class Window {
 
 struct Store {
   // Last owner closes spools before removing their directory.
-  FtsFileOwner::Pointer directory;
   std::shared_ptr<FtsSpoolWorkspace> workspace;
   std::unique_ptr<FtsSpool> keys, groups;
   Result<std::string> key(const TokenRef &ref, uint64_t at, size_t n) {
@@ -437,10 +433,9 @@ class FieldSource final : public FtsFieldSource {
 Result<std::vector<std::vector<FtsFieldSource::Ptr>>> PrepareSpilledFtsDocument(
     const FieldSchemaPtrList &fields,
     const std::vector<std::optional<std::string_view>> &text,
-    const std::string &segment_path, uint32_t block,
-    const FtsRetirementQueue::Pointer &retirement, size_t prepare_bytes,
+    const std::string &segment_path, size_t prepare_bytes,
     uint64_t disk_bytes) {
-  if (!retirement || fields.size() != text.size() || fields.empty() ||
+  if (fields.size() != text.size() || fields.empty() ||
       fields.size() > format::kMaxFields) {
     return tl::make_unexpected(
         Status::InvalidArgument("Invalid FTS document spill configuration"));
@@ -459,21 +454,11 @@ Result<std::vector<std::vector<FtsFieldSource::Ptr>>> PrepareSpilledFtsDocument(
   }
   const size_t capacity = std::min<size_t>(
       UINT32_MAX, (prepare_bytes / 2 - overhead) / (2 * sizeof(TokenRef)));
-  const auto path =
-      FileHelper::MakeFtsRunPath(segment_path, block, 1, NewFtsIdentity()) +
-      ".reserved";
-  std::error_code error;
-  if (!std::filesystem::create_directory(ailego::FileHelper::PathFromUtf8(path),
-                                         error)) {
-    return tl::make_unexpected(Status{StatusCode::UNAVAILABLE,
-                                      "Cannot reserve FTS document workspace"});
-  }
-  auto store = std::make_shared<Store>();
-  store->directory = retirement->track(path, true, true);
-  auto workspace = FtsSpoolWorkspace::Create(path, disk_bytes, 4);
+  auto workspace = FtsSpoolWorkspace::Create(segment_path, disk_bytes, 4);
   if (!workspace) {
     return tl::make_unexpected(workspace.error());
   }
+  auto store = std::make_shared<Store>();
   store->workspace = std::move(*workspace);
   auto keys = FtsSpool::Create(store->workspace);
   auto groups = FtsSpool::Create(store->workspace);

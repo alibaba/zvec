@@ -49,6 +49,7 @@
 #include "db/index/column/fts_column/fts_column_indexer.h"
 #include "db/index/column/fts_column/fts_indexer.h"
 #include "db/index/column/fts_column/fts_mutable_snapshot.h"
+#include "db/index/column/fts_column/fts_temp_directory.h"
 #include "db/index/column/fts_column/fts_writing_index.h"
 #include "db/index/column/inverted_column/inverted_indexer.h"
 #include "db/index/column/vector_column/vector_column_indexer.h"
@@ -6566,27 +6567,11 @@ Result<fts::format::FieldMetadata> SegmentImpl::build_fts_field(
   // Only the changed field is analyzed again. Its private builder follows
   // the collection's writing format and writes directly into the final
   // generation beside the unchanged fields.
-  auto retirement = version_manager_->fts_retirement();
-  fts::FtsFileOwner::Pointer workspace;
-  std::string path;
-  for (unsigned attempt = 0; attempt < 64; ++attempt) {
-    path =
-        FileHelper::MakeFtsIndexPath(seg_path_, allocate_block_id()) + ".build";
-    std::error_code error;
-    if (std::filesystem::create_directory(
-            ailego::FileHelper::PathFromUtf8(path), error)) {
-      workspace = retirement->track(path, true, true);
-      break;
-    }
-    if (error) {
-      return tl::make_unexpected(Status::InternalError(
-          "Cannot reserve FTS rebuild directory: ", error.message()));
-    }
-  }
+  auto workspace = fts::FtsTempDirectory::Create(seg_path_);
   if (!workspace) {
-    return tl::make_unexpected(Status{StatusCode::UNAVAILABLE,
-                                      "Cannot reserve FTS rebuild directory"});
+    return tl::make_unexpected(workspace.error());
   }
+  const auto &path = (*workspace)->path();
   FieldSchemaPtrList fields{field};
   FtsIndexer::Ptr indexer;
   fts::FtsWritingIndex::Ptr builder;
@@ -6606,8 +6591,7 @@ Result<fts::format::FieldMetadata> SegmentImpl::build_fts_field(
     }
     builder = std::move(*created);
   } else {
-    indexer = FtsIndexer::CreateAndOpen(path + "/mutable", fields, true, false,
-                                        retirement);
+    indexer = FtsIndexer::CreateAndOpen(path + "/mutable", fields, true);
     if (!indexer) {
       return tl::make_unexpected(
           Status::InternalError("Cannot create private FTS rebuild index"));

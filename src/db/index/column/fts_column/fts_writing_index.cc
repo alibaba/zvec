@@ -248,8 +248,8 @@ Result<std::unique_ptr<PreparedFtsDocument>> FtsWritingIndex::prepare(
   if (!workspace) {
     return tl::make_unexpected(workspace.error());
   }
-  auto inputs = PrepareSpilledFtsDocument(fields_, values, directory_, block_,
-                                          retirement_, options_.prepare_bytes,
+  auto inputs = PrepareSpilledFtsDocument(fields_, values, directory_,
+                                          options_.prepare_bytes,
                                           options_.document_spill_bytes);
   if (!inputs) {
     return tl::make_unexpected(inputs.error());
