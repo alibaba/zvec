@@ -416,6 +416,22 @@ TEST_F(FtsGenerationTest, WideCheckpointSealsOneFieldAtATimeAfterReopen) {
   }
 }
 
+static void FlipLastSectionByte(const std::string &path, const char *section) {
+  auto storage = core::IndexFactory::CreateStorage("MMapFileReadStorage");
+  ASSERT_TRUE(storage && storage->init({}) == 0 &&
+              storage->open(path, false) == 0);
+  auto data = storage->get(section);
+  ASSERT_TRUE(data && data->data_size() > 0);
+  const auto offset = data->data_offset() + data->data_size() - 1;
+  data.reset();
+  ASSERT_EQ(0, storage->close());
+  std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+  char byte;
+  ASSERT_TRUE(file.seekg(offset).read(&byte, 1));
+  byte ^= 1;
+  ASSERT_TRUE(file.seekp(offset).write(&byte, 1));
+}
+
 void FtsGenerationTest::check_corrupt_run(bool mmap, unsigned count,
                                           const char *section) {
   auto retirement = fts::FtsRetirementQueue::Create();
@@ -440,21 +456,7 @@ void FtsGenerationTest::check_corrupt_run(bool mmap, unsigned count,
   const auto &run = root->runs.front();
   const auto path =
       FileHelper::MakeFtsRunPath(path_, 7, run.generation, run.id);
-  auto storage = core::IndexFactory::CreateStorage("MMapFileReadStorage");
-  ASSERT_TRUE(storage && storage->init({}) == 0 &&
-              storage->open(path, false) == 0);
-  auto data = storage->get(section);
-  ASSERT_TRUE(data && data->data_size() > 0);
-  const auto offset = data->data_offset() + data->data_size() - 1;
-  data.reset();
-  ASSERT_EQ(0, storage->close());
-  {
-    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
-    char byte;
-    ASSERT_TRUE(file.seekg(offset).read(&byte, 1));
-    byte ^= 1;
-    ASSERT_TRUE(file.seekp(offset).write(&byte, 1));
-  }
+  ASSERT_NO_FATAL_FAILURE(FlipLastSectionByte(path, section));
   auto damaged = fts::FtsContainerReader::Open(path, true);
   ASSERT_TRUE(damaged);
   ASSERT_FALSE((*damaged)->verify_all().ok());
@@ -477,6 +479,42 @@ void FtsGenerationTest::check_corrupt_run(bool mmap, unsigned count,
     EXPECT_EQ(StatusCode::INTERNAL_ERROR, merged.code()) << merged.message();
   }
   EXPECT_TRUE(FileHelper::FileExists(path));
+}
+
+TEST_F(FtsGenerationTest, SealedRewriteAndCompactionRejectCorruptInput) {
+  auto files = fts::FtsRetirementQueue::Create();
+  for (bool mmap : {false, true}) {
+    auto original = source_->prepare_custom(target(mmap), fields_, files);
+    ASSERT_TRUE(original) << original.error().message();
+    auto reference = target(mmap);
+    reference.block = *(*original)->custom_block();
+    const auto path = (*original)->working_dir();
+    (*original)->preserve_files();
+    original->reset();
+    ASSERT_NO_FATAL_FAILURE(FlipLastSectionByte(path, "field.0.positions"));
+    auto reopened = FtsIndexer::OpenCustom(reference, fields_, files);
+    ASSERT_TRUE(reopened) << reopened.error().message();
+    // Neither opening nor executing a term query needs the position data.
+    auto hits = (*reopened)->get("title")->search(fts::TermNode("beta"), {});
+    ASSERT_TRUE(hits);
+    ASSERT_EQ(2u, hits->size());
+    auto source = [&](size_t, const FieldSchema::Ptr &field,
+                      const auto &workspace) {
+      return (*reopened)->open_source(field->name(), 3, {}, workspace);
+    };
+    for (size_t count : {1u, 2u}) {
+      auto next = FtsIndexer::PrepareMerged(
+          target(mmap, static_cast<uint32_t>(3 * count)), fields_, count,
+          source, {},
+          count == 1 ? fts::FtsMergePolicy::kRewrite
+                     : fts::FtsMergePolicy::kCompact,
+          files);
+      ASSERT_FALSE(next);
+      EXPECT_EQ(StatusCode::INTERNAL_ERROR, next.error().code());
+      EXPECT_NE(std::string::npos, next.error().message().find("checksum"));
+      EXPECT_TRUE(FileHelper::FileExists(path));
+    }
+  }
 }
 
 TEST_F(FtsGenerationTest, SingleRunSealRejectsCorruptedPositionBytes) {

@@ -213,8 +213,10 @@ Result<fts::FtsFieldSource::Ptr> FtsIndexer::open_source(
   const auto &fields = container_->metadata().fields;
   for (size_t i = 0; i < fields.size(); ++i) {
     if (fields[i].name == field) {
-      auto reader =
-          fts::FtsFieldReader::Open(container_, static_cast<uint32_t>(i));
+      // Authenticate the bytes consumed by the rewrite before giving its
+      // output new checksums. Query-facing cursors keep their ordinary view.
+      auto reader = fts::FtsFieldReader::Open(container_->scan_view(),
+                                              static_cast<uint32_t>(i));
       if (!reader) {
         return tl::make_unexpected(reader.error());
       }
