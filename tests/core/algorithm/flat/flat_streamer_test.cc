@@ -215,7 +215,7 @@ TEST_F(FlatStreamerTest, TestAddVector) {
 TEST_F(FlatStreamerTest, ProviderDirectoryKeepsAppendPrefixAndRejectsReopen) {
   ASSERT_EQ(0,
             ::zvec::ailego::PoolPayloadBudget::get_instance().init(64UL << 20));
-  constexpr size_t dimensions = 257;
+  static constexpr size_t dimensions = 257;
   IndexMeta meta(IndexMeta::DT_FP32, dimensions);
   meta.set_metric("SquaredEuclidean", 0, Params());
   for (const char *backend : {"MMapFileStorage", "BufferStorage"}) {
