@@ -49,31 +49,29 @@ int SelectQuantizedGraphNeighbors(const Graph &entity, uint32_t id,
     std::array<NodeId, 512> seen;
     seen.fill(kInvalidNodeId);
 
-    auto add = [&](NodeId v) {
-      if (v == id || !entity.valid(v)) return;
+    const auto mark_seen = [&](NodeId node) {
+      const size_t mask = seen.size() - 1;
+      size_t slot = (uint64_t(node) * 2654435761U) & mask;
+      while (seen[slot] != kInvalidNodeId && seen[slot] != node)
+        slot = (slot + 1) & mask;
+      if (seen[slot] == node) return false;
 
-      size_t h = (uint64_t(v) * 2654435761U) & 511U;
-      while (seen[h] != kInvalidNodeId && seen[h] != v) h = (h + 1) & 511U;
-      if (seen[h] == v) return;
-
-      seen[h] = v;
-      neighbors_out.push_back(v);
+      seen[slot] = node;
+      return true;
     };
 
-    for (NodeId v : neighbors_out) {
-      size_t h = (uint64_t(v) * 2654435761U) & 511U;
-      while (seen[h] != kInvalidNodeId && seen[h] != v) h = (h + 1) & 511U;
-
-      seen[h] = v;
-    }
+    for (NodeId node : neighbors_out) mark_seen(node);
 
     const size_t seeds = std::min(original, size_t{8});
     for (size_t j = 0; j < seeds && neighbors_out.size() < 256; ++j) {
       const NodeId seed = neighbors_out[j * original / seeds];
       const auto children = entity.neighbors(seed);
       const size_t samples = std::min(size_t(children.size()), size_t{16});
-      for (size_t k = 0; k < samples && neighbors_out.size() < 256; ++k)
-        add(children[k * children.size() / samples]);
+      for (size_t k = 0; k < samples && neighbors_out.size() < 256; ++k) {
+        const NodeId node = children[k * children.size() / samples];
+        if (node != id && entity.valid(node) && mark_seen(node))
+          neighbors_out.push_back(node);
+      }
     }
   }
 
