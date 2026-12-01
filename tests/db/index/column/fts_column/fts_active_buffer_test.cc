@@ -357,6 +357,30 @@ TEST(ActiveBufferTest, CancellationAndAtomicMultifieldApply) {
   EXPECT_FALSE(*(*terms)->next());
 }
 
+TEST(ActiveBufferTest, RowDirectoryGrowsOnePageAtATime) {
+  auto buffer = MakeBuffer(64 * 1024);
+  ASSERT_TRUE(buffer);
+  // The old exponential row block needed another 32 KiB for two fields
+  // at row 2047. The arena still has room for more than a thousand rows.
+  for (size_t row = 0; row < 3200; ++row) {
+    if (row == 2047 || row == 2111) {
+      auto discarded = buffer->prepare({"absent", ""});
+      ASSERT_TRUE(discarded);
+    }
+    auto document = buffer->prepare(
+        {row % 2 ? std::optional<std::string_view>("") : std::nullopt, ""});
+    ASSERT_TRUE(document) << row;
+    buffer->apply(**document);
+  }
+  auto source = buffer->source(0);
+  ASSERT_TRUE(source);
+  for (size_t row = 0; row < 3200; ++row) {
+    auto document = (*source)->document(row);
+    ASSERT_TRUE(document);
+    EXPECT_EQ(document->present, row % 2 != 0);
+  }
+}
+
 TEST(ActiveBufferTest, FixedArenaCanFreezeAtCapacity) {
   auto buffer = MakeBuffer();
   ASSERT_TRUE(buffer);
@@ -515,6 +539,16 @@ TEST(ActiveBufferTest, RefusedFlushAndMergeAreRetryableAtTheHardRunLimit) {
     EXPECT_EQ((*writer)->rows(), 1u);
   }
   ASSERT_TRUE((*writer)->flush().ok());
+  FtsIndexer::CustomTarget target{
+      path, 1, {2, BlockType::FTS_INDEX, 0, 0, 1, {"body"}}, true};
+  {
+    auto held = options.memory->reserve_job(FtsWriteBudget::Part::Merge);
+    ASSERT_TRUE(held);
+    auto sealed = (*writer)->seal(target);
+    ASSERT_FALSE(sealed);
+    EXPECT_EQ(sealed.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+  }
+  ASSERT_TRUE((*writer)->seal(target));
   insert();
   ASSERT_TRUE((*writer)->flush().ok());
   insert();

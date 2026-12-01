@@ -82,7 +82,14 @@ struct Entry {
 };
 
 struct RowLocation {
+  static constexpr uint32_t kPageRows = 64;
   uint32_t block, within;
+  uint32_t page() const {
+    return within / kPageRows;
+  }
+  uint32_t offset() const {
+    return within % kPageRows;
+  }
   explicit RowLocation(uint32_t row) {
     // Directory slot n covers 2^n rows starting at 2^n - 1.
     uint32_t value = row + 1;
@@ -95,13 +102,13 @@ struct Field {
   format::FieldMetadata metadata;
   TokenizerPipelinePtr pipeline;
   FtsSourceStatistics stats;
-  std::array<FtsDocumentLength *, 32> documents{};
+  std::array<FtsDocumentLength **, 32> documents{};
   Entry **ordered{nullptr};
   uint32_t terms{0};
 
   FtsDocumentLength document(uint32_t row) const {
     RowLocation loc(row);
-    return documents[loc.block][loc.within];
+    return documents[loc.block][loc.page()][loc.offset()];
   }
 };
 
@@ -457,7 +464,8 @@ struct PendingPosting {
 
 struct PendingField {
   FtsDocumentLength document;
-  FtsDocumentLength *new_block{nullptr};
+  FtsDocumentLength **new_directory{nullptr};
+  FtsDocumentLength *new_page{nullptr};
 };
 
 }  // namespace
@@ -564,6 +572,15 @@ Status PreparedFtsDocument::Impl::add(uint32_t field, std::string_view key,
     p.posting->first = position;
   } else {
     size_t slot = (p.posting->tf - 1) % Positions{}.values.size();
+    const auto previous =
+        p.posting->tf == 1
+            ? p.posting->first
+            : p.last_positions
+                  ->values[(p.posting->tf - 2) % Positions{}.values.size()];
+    if (position < previous) {
+      return Status::InvalidArgument(
+          "FTS term positions must be nondecreasing");
+    }
     if (slot == 0) {
       auto *block = arena.array<Positions>();
       if (!block) {
@@ -693,10 +710,18 @@ Result<std::unique_ptr<PreparedFtsDocument>> FtsActiveBuffer::prepare(
   const RowLocation loc(data.rows);
   for (uint32_t i = 0; i < fields.size(); ++i) {
     auto &pending = doc->fields[i];
+    const auto rows_in_block = uint32_t{1} << loc.block;
     if (loc.within == 0) {
-      pending.new_block =
-          data.arena.array<FtsDocumentLength>(size_t{1} << loc.block);
-      if (!pending.new_block) {
+      const auto pages = std::max(1u, rows_in_block / RowLocation::kPageRows);
+      pending.new_directory = data.arena.array<FtsDocumentLength *>(pages);
+      if (!pending.new_directory) {
+        return tl::make_unexpected(Full());
+      }
+    }
+    if (loc.offset() == 0) {
+      pending.new_page = data.arena.array<FtsDocumentLength>(
+          std::min(rows_in_block, RowLocation::kPageRows));
+      if (!pending.new_page) {
         return tl::make_unexpected(Full());
       }
     }
@@ -730,10 +755,13 @@ void FtsActiveBuffer::apply(PreparedFtsDocument &document) noexcept {
   for (size_t i = 0; i < doc.fields.size(); ++i) {
     auto &field = data.fields[i];
     auto &pending = doc.fields[i];
-    if (pending.new_block) {
-      field.documents[loc.block] = pending.new_block;
+    if (pending.new_directory) {
+      field.documents[loc.block] = pending.new_directory;
     }
-    field.documents[loc.block][loc.within] = pending.document;
+    if (pending.new_page) {
+      field.documents[loc.block][loc.page()] = pending.new_page;
+    }
+    field.documents[loc.block][loc.page()][loc.offset()] = pending.document;
     ++field.stats.rows;
     field.stats.present += pending.document.present;
     field.stats.scoring_documents += pending.document.present;
