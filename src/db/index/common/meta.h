@@ -24,6 +24,7 @@
 #include <sstream>
 #include <vector>
 #include "db/common/utils.h"
+#include "db/index/column/fts_column/fts_format.h"
 #include "db/index/common/type_helper.h"
 
 namespace zvec {
@@ -35,8 +36,8 @@ using BlockID = uint32_t;
 // a block means legacy RocksDB. The digest binds the exact container metadata,
 // which in turn binds field incarnations, statistics and section checksums.
 struct FtsBaseDescriptor {
-  uint32_t format_version{1};
-  uint32_t minimum_reader_version{1};
+  uint32_t format_version{fts::format::kContainerVersion};
+  uint32_t minimum_reader_version{fts::format::kContainerVersion};
   uint64_t required_features{0};
   std::array<uint8_t, 16> base_id{};
   uint64_t generation{0};

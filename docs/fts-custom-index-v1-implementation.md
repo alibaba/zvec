@@ -6,7 +6,9 @@ A collection records its FTS format policy in the manifest. New collections sele
 
 Each immutable generation contains field statistics, exact document lengths, a term dictionary, postings and token positions. Both mmap and BufferPool use the same row domain and scoring statistics. Term, Boolean and phrase queries preserve the order of FP32 score accumulation.
 
-V1 includes a digest of the metadata and SHA-256 checksums for data chunks. Ordinary queries read the sections they need. Full verification can identify a damaged chunk. The outer directory CRC covers structural metadata and cannot replace data verification. Changing the checksum layout requires a separately versioned format.
+Sealed files and writing runs use container major version 2. The SHA-256 digest binds the metadata. Each logical data chunk (normally 4 KiB) has a little-endian CRC32C computed with seed zero. In section order, these four-byte values form the flat `checksums` table. A final little-endian CRC32C protects the entire table, including the zero-length table. Mainline RocksDB collections continue to use the RocksDB reader.
+
+Opening a container checks the table length against its section descriptors. Ordinary queries read the sections they need. A rewrite or full verification streams the checksum table before comparing the CRC32C of each chunk with its entry. The verifier keeps one verified table page and a running CRC per 4 KiB of table data so it can check a page fetched later. An explicit full verification also rereads the table. The outer directory CRC covers the container structure.
 
 ## Publication and recovery
 

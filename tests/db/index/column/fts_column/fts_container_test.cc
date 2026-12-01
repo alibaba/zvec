@@ -18,6 +18,7 @@
 #include <fstream>
 #include <limits>
 #include <gtest/gtest.h>
+#include <zvec/ailego/hash/crc32c.h>
 #include <zvec/core/framework/index_factory.h>
 #include "db/index/column/fts_column/fts_dictionary.h"
 #include "db/index/column/fts_column/fts_field.h"
@@ -168,7 +169,7 @@ class FtsContainerTest : public testing::Test {
     const auto stamp =
         std::chrono::steady_clock::now().time_since_epoch().count();
     path_ = "fts_container_test_" + std::to_string(stamp) + ".zfts";
-    payload_.resize(700001);
+    payload_.resize(1050001);  // Includes a partial second CRC table page.
     for (size_t i = 0; i < payload_.size(); ++i) {
       payload_[i] = static_cast<char>(i % 251);
     }
@@ -549,6 +550,46 @@ TEST_F(FtsContainerTest, RangeReadsSkipHashingAndPreserveOwnedLifetimes) {
     EXPECT_EQ(std::string_view(payload_).substr(17, 20), retained->view());
     retained = FtsReadRange{};
     EXPECT_EQ(initial_external, pool.external_used());
+  }
+}
+
+TEST_F(FtsContainerTest, FlatChecksumsUseFourBytesPerChunkAndOneTableCrc) {
+  auto storage = core::IndexFactory::CreateStorage("MMapFileReadStorage");
+  ASSERT_TRUE(storage);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path_, false));
+  auto section = storage->get("checksums");
+  ASSERT_TRUE(section);
+  const size_t chunks = (payload_.size() + 1023) / 1024;
+  ASSERT_EQ(section->data_size(), (chunks + 1) * sizeof(uint32_t));
+  std::string checksums(section->data_size(), '\0');
+  ASSERT_EQ(checksums.size(),
+            section->fetch(0, checksums.data(), checksums.size()));
+  format::Decoder words(checksums);
+  for (size_t begin = 0; begin < payload_.size(); begin += 1024) {
+    EXPECT_EQ(
+        words.u32(),
+        ailego::Crc32c::Hash(payload_.data() + begin,
+                             std::min<size_t>(payload_.size() - begin, 1024)));
+  }
+  EXPECT_EQ(words.u32(), ailego::Crc32c::Hash(checksums.data(), chunks * 4));
+  EXPECT_TRUE(words.done());
+  for (bool mmap : {false, true}) {
+    auto reader = FtsContainerReader::Open(path_, mmap);
+    ASSERT_TRUE(reader);
+    const auto &data = (*reader)->metadata().sections[0];
+    ASSERT_TRUE((*reader)->read_verified_chunk(data, 0));
+    const auto hashed = (*reader)->read_stats().hashed_bytes;
+    EXPECT_EQ(hashed, chunks * sizeof(uint32_t) + 1024);
+    ASSERT_TRUE((*reader)->read_verified_chunk(data, 1024));
+    EXPECT_EQ((*reader)->read_stats().hashed_bytes, hashed + 1024);
+    const size_t last = (chunks - 1) * 1024;
+    ASSERT_TRUE((*reader)->read_verified_chunk(data, last));
+    const auto last_hashed = (*reader)->read_stats().hashed_bytes;
+    EXPECT_EQ(last_hashed,
+              hashed + 1024 + (chunks * 4 - 4096) + payload_.size() - last);
+    ASSERT_TRUE((*reader)->read_verified_chunk(data, 0));
+    EXPECT_EQ((*reader)->read_stats().hashed_bytes, last_hashed + 4096 + 1024);
   }
 }
 

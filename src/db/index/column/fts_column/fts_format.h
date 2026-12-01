@@ -119,12 +119,15 @@ struct SectionMetadata {
 };
 
 constexpr uint64_t kRunLocalDocids = 1;
+// Container v2 uses a flat CRC32C table. Earlier development containers
+// used a different checksum layout and cannot be opened with this reader.
+constexpr uint32_t kContainerVersion = 2;
 
 // Container-local metadata, NOT a collection manifest or commit marker.
-// Sealed v1 fixes parent-segment-local DocIDs, legacy_compatible statistics,
-// unsigned byte term ordering, SHA-256 and codec version 1. These identities
-// are encoded explicitly and rejected when unsupported rather than silently
-// defaulted.
+// Sealed fields use parent-segment-local DocIDs, legacy_compatible statistics,
+// unsigned byte term ordering, SHA-256 metadata and CRC32C data checksums.
+// These identities are encoded explicitly and rejected when unsupported rather
+// than silently defaulted.
 struct Metadata {
   uint32_t minor_version{0};
   uint64_t required_features{0};

@@ -104,10 +104,10 @@ TEST(FtsManifestTest, UnsupportedBasesAndMalformedDescriptorsFailClosed) {
     auto block = original;
     switch (variant) {
       case 0:
-        block.fts_base_->format_version = 2;
+        block.fts_base_->format_version = 1;
         break;
       case 1:
-        block.fts_base_->minimum_reader_version = 2;
+        block.fts_base_->minimum_reader_version = 3;
         break;
       case 2:
         block.fts_base_->required_features = 1;

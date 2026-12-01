@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <zvec/core/framework/index_dumper.h>
 #include <zvec/core/framework/index_storage.h>
 #include "fts_format.h"
@@ -66,8 +67,9 @@ class FtsContainerWriter {
   uint64_t checksum_count_{0};
   uint64_t checksum_bytes_{0};
   uint64_t first_checksum_{0};
-  format::Sha256 chunk_hash_;
+  uint32_t chunk_crc_{0};
   size_t chunk_size_{0};
+  uint32_t directory_crc_{0};
   std::array<uint8_t, 4096> checksum_page_{};
   size_t page_entries_{0};
   bool finished_{false};
@@ -187,6 +189,10 @@ class FtsContainerReader
   std::shared_ptr<void> file_owner_;
   core::IndexStorage::Pointer storage_;
   core::IndexStorage::Segment::Pointer checksums_;
+  struct ChecksumDirectory;
+  Result<uint32_t> read_checksum(size_t ordinal);
+  std::mutex checksum_mutex_;
+  std::shared_ptr<ChecksumDirectory> checksum_directory_;
   format::Metadata metadata_;
   std::shared_ptr<FtsReadBudget> budget_;
   format::Digest metadata_digest_{};

@@ -17,6 +17,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <zvec/ailego/hash/crc32c.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_unpacker.h>
 #include "core/utility/utility_params.h"
@@ -25,9 +26,12 @@
 namespace zvec::fts {
 namespace {
 
-constexpr size_t kChecksumEntries = 128;
-constexpr size_t kChecksumPayload = 4096;
-constexpr size_t kChecksumPage = kChecksumPayload + 32;
+constexpr size_t kChecksumPage = 4096;
+
+std::array<uint8_t, 4> CrcBytes(uint32_t crc) {
+  return {static_cast<uint8_t>(crc), static_cast<uint8_t>(crc >> 8),
+          static_cast<uint8_t>(crc >> 16), static_cast<uint8_t>(crc >> 24)};
+}
 
 size_t PayloadLimit() {
   // IndexPacker uses size_t internally. Reserve the worst allowed outer table,
@@ -143,42 +147,31 @@ Status FtsContainerWriter::begin_section(const std::string &name) {
 }
 
 Status FtsContainerWriter::checksum_page() {
-  format::Sha256 hash;
-  auto status = hash.update(
-      std::string_view(reinterpret_cast<const char *>(checksum_page_.data()),
-                       checksum_page_.size()));
-  if (!status.ok()) {
-    return status_ = status;
-  }
-  const auto digest = hash.digest();
-  if (checksum_bytes_ > std::numeric_limits<size_t>::max() - kChecksumPage) {
+  const size_t bytes = page_entries_ * sizeof(uint32_t);
+  if (checksum_bytes_ > std::numeric_limits<size_t>::max() - bytes) {
     return status_ = Exhausted();
   }
-  status =
-      spool_->append({reinterpret_cast<const char *>(checksum_page_.data()),
-                      checksum_page_.size()});
-  if (status.ok()) {
-    status = spool_->append(
-        {reinterpret_cast<const char *>(digest.data()), digest.size()});
-  }
+  auto status = spool_->append(
+      {reinterpret_cast<const char *>(checksum_page_.data()), bytes});
   if (!status.ok()) {
     return status_ = status;
   }
-  checksum_bytes_ += kChecksumPage;
-  checksum_page_.fill(0);
+  directory_crc_ =
+      ailego::Crc32c::Hash(checksum_page_.data(), bytes, directory_crc_);
+  checksum_bytes_ += bytes;
   page_entries_ = 0;
   return Status::OK();
 }
 
 Status FtsContainerWriter::checksum_chunk() {
-  const auto digest = chunk_hash_.digest();
+  const auto digest = CrcBytes(chunk_crc_);
   std::memcpy(checksum_page_.data() + page_entries_ * digest.size(),
               digest.data(), digest.size());
   ++page_entries_;
   ++checksum_count_;
   chunk_size_ = 0;
-  chunk_hash_ = format::Sha256();
-  if (page_entries_ == kChecksumEntries) {
+  chunk_crc_ = 0;
+  if (page_entries_ == checksum_page_.size() / sizeof(uint32_t)) {
     return checksum_page();
   }
   return Status::OK();
@@ -214,10 +207,7 @@ Status FtsContainerWriter::append(std::string_view bytes) {
     if (!write_bytes(bytes.substr(0, n)).ok()) {
       return status_;
     }
-    status_ = chunk_hash_.update(bytes.substr(0, n));
-    if (!status_.ok()) {
-      return status_;
-    }
+    chunk_crc_ = ailego::Crc32c::Hash(bytes.data(), n, chunk_crc_);
     chunk_size_ += n;
     section_length_ += n;
     bytes.remove_prefix(n);
@@ -300,7 +290,16 @@ Status FtsContainerWriter::finish(const format::Metadata &metadata) {
     }
     offset += n;
   }
-  if (dumper_->append("checksums", static_cast<size_t>(checksum_bytes_), 0,
+  // One CRC protects the complete table; the footer is present even when
+  // there are no data chunks.
+  const auto trailer = CrcBytes(directory_crc_);
+  if (!write_bytes(
+           {reinterpret_cast<const char *>(trailer.data()), trailer.size()})
+           .ok()) {
+    return status_;
+  }
+  if (dumper_->append("checksums",
+                      static_cast<size_t>(checksum_bytes_) + trailer.size(), 0,
                       0) != 0) {
     return status_ = IoError();
   }
@@ -459,52 +458,115 @@ Result<FtsContainerReader::Pointer> FtsContainerReader::Open(
     checksum_count += section.length / reader->metadata_.layout_granule +
                       (section.length % reader->metadata_.layout_granule != 0);
   }
-  const uint64_t checksum_pages = checksum_count / kChecksumEntries +
-                                  (checksum_count % kChecksumEntries != 0);
   reader->checksums_ = reader->storage_->get("checksums");
-  if (checksum_pages > std::numeric_limits<size_t>::max() / kChecksumPage) {
+  if (checksum_count > SIZE_MAX / sizeof(uint32_t) - 1) {
     return tl::make_unexpected(
         Status::NotSupported("FTS checksum directory exceeds platform size"));
   }
-  if (!reader->checksums_ ||
-      reader->checksums_->data_size() != checksum_pages * kChecksumPage) {
+  if (!reader->checksums_ || reader->checksums_->data_size() !=
+                                 (checksum_count + 1) * sizeof(uint32_t)) {
     return tl::make_unexpected(Corrupt());
   }
   return reader;
 }
 
+struct FtsContainerReader::ChecksumDirectory {
+  // Prefix CRCs bind independently fetched pages to the single table CRC.
+  // At 4 KiB granularity the index costs one byte per MiB of field data.
+  std::shared_ptr<void> lease;
+  std::vector<uint32_t> prefixes;
+  std::string page;
+  size_t page_index{SIZE_MAX};
+};
+
+Result<uint32_t> FtsContainerReader::read_checksum(size_t ordinal) try {
+  const size_t table_size = checksums_->data_size() - sizeof(uint32_t);
+  const size_t page_count =
+      table_size / kChecksumPage + (table_size % kChecksumPage != 0);
+  const size_t index = ordinal / (kChecksumPage / sizeof(uint32_t));
+  std::lock_guard lock(checksum_mutex_);
+  auto fetch = [&](size_t offset, void *data, size_t length) {
+    return checksums_->fetch(offset, data, length) == length
+               ? Status::OK()
+               : StorageError(checksums_->read_error());
+  };
+  if (!checksum_directory_) {
+    const size_t page_size = std::min(table_size, kChecksumPage);
+    auto lease =
+        budget_->reserve((page_count + 1) * sizeof(uint32_t) + page_size);
+    if (!lease) {
+      return tl::make_unexpected(lease.error());
+    }
+    auto directory = std::make_shared<ChecksumDirectory>();
+    directory->lease = std::move(*lease);
+    directory->prefixes.reserve(page_count + 1);
+    directory->prefixes.push_back(0);
+    directory->page.resize(page_size);
+    std::array<char, kChecksumPage> scratch;
+    for (size_t page = 0; page < page_count; ++page) {
+      const size_t begin = page * kChecksumPage;
+      const size_t length = std::min(table_size - begin, kChecksumPage);
+      char *dest = page == index ? directory->page.data() : scratch.data();
+      auto status = fetch(begin, dest, length);
+      if (!status.ok()) {
+        return tl::make_unexpected(status);
+      }
+      directory->prefixes.push_back(
+          ailego::Crc32c::Hash(dest, length, directory->prefixes.back()));
+    }
+    const auto crc = CrcBytes(directory->prefixes.back());
+    std::array<uint8_t, 4> trailer;
+    auto status = fetch(table_size, trailer.data(), trailer.size());
+    if (!status.ok()) {
+      return tl::make_unexpected(status);
+    }
+    hashed_bytes_.fetch_add(table_size, std::memory_order_relaxed);
+    if (trailer != crc) {
+      return tl::make_unexpected(Corrupt());
+    }
+    directory->page_index = index;
+    checksum_directory_ = std::move(directory);
+  }
+  auto &directory = *checksum_directory_;
+  if (table_size == 0) {
+    return 0;  // verify_all checked the empty table and its mandatory footer.
+  }
+  if (directory.page_index != index) {
+    const size_t begin = index * kChecksumPage;
+    const size_t length = std::min(table_size - begin, kChecksumPage);
+    directory.page_index = SIZE_MAX;
+    auto status = fetch(begin, directory.page.data(), length);
+    if (!status.ok()) {
+      return tl::make_unexpected(status);
+    }
+    hashed_bytes_.fetch_add(length, std::memory_order_relaxed);
+    if (ailego::Crc32c::Hash(directory.page.data(), length,
+                             directory.prefixes[index]) !=
+        directory.prefixes[index + 1]) {
+      return tl::make_unexpected(Corrupt());
+    }
+    directory.page_index = index;
+  }
+  // Retain the verified bytes themselves. Remembering a page number would
+  // leave a later storage fetch outside the integrity check.
+  format::Decoder decoder(
+      std::string_view(directory.page)
+          .substr((ordinal * sizeof(uint32_t)) % kChecksumPage,
+                  sizeof(uint32_t)));
+  return decoder.u32();
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(Exhausted());
+}
+
 Status FtsContainerReader::verify_chunk(const format::SectionMetadata &meta,
                                         uint64_t chunk,
                                         std::string_view bytes) {
-  const uint64_t checksum = meta.first_checksum + chunk;
-  const size_t checksum_offset =
-      static_cast<size_t>(checksum / kChecksumEntries) * kChecksumPage;
-  core::IndexStorage::MemoryBlock checksums;
-  if (checksums_->read(checksum_offset, checksums, kChecksumPage) !=
-          kChecksumPage ||
-      checksums.data() == nullptr) {
-    return StorageError(checksums_->read_error());
-  }
-  const auto *data = static_cast<const char *>(checksums.data());
-  format::Sha256 directory_hash;
-  auto status = directory_hash.update({data, kChecksumPayload});
-  if (!status.ok()) {
-    return status;
-  }
-  hashed_bytes_.fetch_add(kChecksumPayload, std::memory_order_relaxed);
-  const auto directory_digest = directory_hash.digest();
-  if (std::memcmp(directory_digest.data(), data + kChecksumPayload, 32) != 0) {
-    return Corrupt();
-  }
-  format::Sha256 hash;
-  status = hash.update(bytes);
-  if (!status.ok()) {
-    return status;
+  auto expected = read_checksum(meta.first_checksum + chunk);
+  if (!expected) {
+    return expected.error();
   }
   hashed_bytes_.fetch_add(bytes.size(), std::memory_order_relaxed);
-  const auto digest = hash.digest();
-  if (std::memcmp(digest.data(), data + (checksum % kChecksumEntries) * 32,
-                  32) != 0) {
+  if (ailego::Crc32c::Hash(bytes.data(), bytes.size(), 0) != *expected) {
     return Corrupt();
   }
   verified_pages_.fetch_add(1, std::memory_order_relaxed);
@@ -662,13 +724,6 @@ Result<FtsReadRange> FtsContainerReader::read_range(
     return tl::make_unexpected(StorageError(range.segment_->read_error()));
   }
   if (verify) {
-    // Verification holds one checksum block at a time, independently of the
-    // returned view. The temporary reservation ends before the caller resumes.
-    const size_t checksum_bytes = ((kChecksumPage - 1) / page + 1) * page;
-    auto checksum_lease = budget_->reserve(buffer_pool_ ? checksum_bytes : 0);
-    if (!checksum_lease) {
-      return tl::make_unexpected(checksum_lease.error());
-    }
     std::string_view bytes(static_cast<const char *>(range.block_.data()),
                            length);
     uint64_t chunk = offset / granule;
@@ -701,6 +756,16 @@ Result<FtsReadRange> FtsContainerReader::read_verified_chunk(
 Status FtsContainerReader::verify_all() {
   if (scan_base_) {
     return scan_base_->verify_all();
+  }
+  {
+    // An explicit scrub also checks the directory again, even if the last
+    // verified scan left its first group in cache.
+    std::lock_guard lock(checksum_mutex_);
+    checksum_directory_.reset();
+  }
+  if (checksums_->data_size() == sizeof(uint32_t)) {
+    auto empty = read_checksum(0);
+    return empty ? Status::OK() : empty.error();
   }
   for (const auto &section : metadata_.sections) {
     uint64_t offset = 0;

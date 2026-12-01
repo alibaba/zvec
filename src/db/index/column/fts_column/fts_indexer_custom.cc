@@ -472,8 +472,9 @@ Result<FtsIndexer::Ptr> FtsIndexer::OpenCustomFile(
                     : status);
   }
   const auto &base = *target.block.fts_base_;
-  if (base.format_version != 1 || base.minimum_reader_version > 1 ||
-      base.minimum_reader_version == 0 || base.required_features != 0) {
+  if (base.format_version != fts::format::kContainerVersion ||
+      base.minimum_reader_version != fts::format::kContainerVersion ||
+      base.required_features != 0) {
     return tl::make_unexpected(
         Status::NotSupported("Unsupported custom FTS descriptor"));
   }

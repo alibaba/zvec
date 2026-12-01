@@ -165,11 +165,11 @@ Result<std::string> EncodeMetadata(const Metadata &meta, size_t budget) {
     return tl::make_unexpected(status);
   }
   std::string out(kMagic, sizeof(kMagic));
-  AppendU32(1, &out);  // major
+  AppendU32(kContainerVersion, &out);  // major
   AppendU32(meta.minor_version, &out);
   AppendU64(meta.required_features, &out);
   AppendU64(meta.optional_features, &out);
-  AppendU32(1, &out);  // minimum reader version
+  AppendU32(kContainerVersion, &out);  // minimum reader version
   AppendU32(kHeaderSize, &out);
 
   std::string base;
@@ -275,13 +275,12 @@ Result<Metadata> DecodeMetadata(std::string_view bytes, size_t budget) {
   meta.optional_features = decoder.u64();
   const auto minimum_reader = decoder.u32();
   const auto header_size = decoder.u32();
-  if (major != 1 || minimum_reader > 1 ||
+  if (major != kContainerVersion || minimum_reader != kContainerVersion ||
       (meta.required_features & ~kRunLocalDocids) != 0) {
     return tl::make_unexpected(
         Status::NotSupported("Unknown required FTS format"));
   }
-  if (header_size < kHeaderSize || header_size > body.size() ||
-      minimum_reader == 0) {
+  if (header_size < kHeaderSize || header_size > body.size()) {
     return tl::make_unexpected(Corrupt());
   }
   decoder.take(header_size - kHeaderSize);

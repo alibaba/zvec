@@ -214,7 +214,8 @@ Status ValidateFtsBase(const BlockMeta &block) {
     return Status::OK();
   }
   const auto &base = *block.fts_base_;
-  if (base.format_version != 1 || base.minimum_reader_version != 1 ||
+  if (base.format_version != fts::format::kContainerVersion ||
+      base.minimum_reader_version != fts::format::kContainerVersion ||
       base.required_features != 0) {
     return Status::NotSupported("Unsupported FTS base descriptor");
   }

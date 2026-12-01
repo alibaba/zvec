@@ -199,7 +199,7 @@ TEST(FtsFormatTest, RunDomainHasRequiredFeatureMappingAndRecord) {
       golden.update(std::string_view(*encoded).substr(0, encoded->size() - 32))
           .ok());
   EXPECT_EQ(Hex(golden.digest()),
-            "dee1b01b4b2f1edfc9dd869407ad635bb6ce3cc3d299bea4ea31f27e24520532");
+            "0ece9c73e577f72a8450234e86848f88ff81fcc7a069d3708c7c6aea40212105");
 
   auto rehash = [](std::string bytes) {
     Sha256 hash;
@@ -209,6 +209,11 @@ TEST(FtsFormatTest, RunDomainHasRequiredFeatureMappingAndRecord) {
     return bytes;
   };
   const auto body = encoded->substr(0, 140);
+  auto old_header = body;
+  old_header[8] = 1;  // Development format with SHA-256 page checksums.
+  old_header[32] = 1;
+  EXPECT_EQ(DecodeMetadata(rehash(old_header)).error().code(),
+            StatusCode::NOT_SUPPORTED);
   auto extended_header = body;
   extended_header[12] = 1;  // Future minor version.
   extended_header[36] = 44;
