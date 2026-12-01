@@ -39,30 +39,6 @@ namespace core {
 
 namespace {
 
-bool ResolveContainerOffset(size_t file_size, int64_t configured_offset,
-                            bool zero_from_end, size_t *resolved_offset) {
-  const bool absolute =
-      configured_offset > 0 || (configured_offset == 0 && !zero_from_end);
-  if (absolute) {
-    const uint64_t value = static_cast<uint64_t>(configured_offset);
-    if (value > file_size) {
-      return false;
-    }
-    *resolved_offset = static_cast<size_t>(value);
-    return true;
-  }
-
-  const uint64_t distance =
-      configured_offset == 0
-          ? 0
-          : static_cast<uint64_t>(-(configured_offset + 1)) + 1;
-  if (distance > file_size) {
-    return false;
-  }
-  *resolved_offset = file_size - static_cast<size_t>(distance);
-  return true;
-}
-
 class BufferPageLease : public IndexStorage::Segment::ScatterBlock::Workspace {
  public:
   explicit BufferPageLease(
@@ -620,6 +596,11 @@ class BufferReadStorage : public IndexStorage {
 
   //! Initialize container
   int init(const ailego::Params &params) override {
+    IndexUnpacker::Limits limits;
+    if (params.has(READ_STORAGE_UNPACK_LIMITS) &&
+        !params.get(READ_STORAGE_UNPACK_LIMITS, &limits)) {
+      return IndexError_InvalidArgument;
+    }
     params.get(BUFFER_READ_STORAGE_CHECKSUM_VALIDATION, &checksum_validation_);
     params.get(BUFFER_READ_STORAGE_HEADER_OFFSET, &header_offset_);
     params.get(BUFFER_READ_STORAGE_FOOTER_OFFSET, &footer_offset_);
@@ -632,6 +613,7 @@ class BufferReadStorage : public IndexStorage {
                 warmup_mode_.c_str());
       return IndexError_InvalidArgument;
     }
+    unpack_limits_ = limits;
     return 0;
   }
 
@@ -664,17 +646,21 @@ class BufferReadStorage : public IndexStorage {
           std::make_shared<ailego::VecBufferPoolHandle>(candidate_pool);
 
       const size_t file_size = candidate_pool->file_size();
+      if (unpack_limits_.require_packed_layout && file_size == 0) {
+        return IndexError_UnpackIndex;
+      }
       const size_t page_count =
           file_size == 0 ? 0 : (file_size - 1) / ailego::kVectorPageSize + 1;
       const size_t metadata_bytes =
           ailego::VecBufferPool::metadata_bytes_for_page_count(page_count);
       size_t candidate_index_offset = 0;
       size_t end_offset = 0;
-      if (!ResolveContainerOffset(file_size, header_offset_,
-                                  /*zero_from_end=*/false,
-                                  &candidate_index_offset) ||
-          !ResolveContainerOffset(file_size, footer_offset_,
-                                  /*zero_from_end=*/true, &end_offset) ||
+      if (!IndexUnpacker::ResolveContainerOffset(file_size, header_offset_,
+                                                 /*zero_from_end=*/false,
+                                                 &candidate_index_offset) ||
+          !IndexUnpacker::ResolveContainerOffset(file_size, footer_offset_,
+                                                 /*zero_from_end=*/true,
+                                                 &end_offset) ||
           candidate_index_offset >= end_offset) {
         LOG_ERROR(
             "Invalid BufferReadStorage container offsets: path=%s "
@@ -717,27 +703,12 @@ class BufferReadStorage : public IndexStorage {
         return len;
       };
 
-      IndexUnpacker unpacker;
+      IndexUnpacker unpacker(unpack_limits_);
       if (!unpacker.unpack(read_data, container_size, checksum_validation_)) {
         LOG_ERROR("Failed to unpack file: %s", path.c_str());
-        return IndexError_UnpackIndex;
+        return unpacker.error();
       }
       auto candidate_segments = std::move(*unpacker.mutable_segments());
-      for (const auto &item : candidate_segments) {
-        const auto &segment = item.second;
-        const size_t segment_offset = segment.data_offset();
-        if (segment_offset > container_size ||
-            segment.data_size() > container_size - segment_offset ||
-            segment.padding_size() >
-                container_size - segment_offset - segment.data_size()) {
-          LOG_ERROR(
-              "Invalid BufferReadStorage segment bounds: path=%s id=%s "
-              "container_size=%zu offset=%zu data_size=%zu padding_size=%zu",
-              path.c_str(), item.first.c_str(), container_size, segment_offset,
-              segment.data_size(), segment.padding_size());
-          return IndexError_InvalidLength;
-        }
-      }
       const uint32_t candidate_magic = unpacker.magic();
 
       // Fall back to bypass-only mode when metadata plus one page cannot fit.
@@ -851,6 +822,7 @@ class BufferReadStorage : public IndexStorage {
 
 
  private:
+  IndexUnpacker::Limits unpack_limits_{};
   bool checksum_validation_{false};
   std::string warmup_mode_{BUFFER_READ_STORAGE_WARMUP_SEQUENTIAL};
   int64_t header_offset_{0};

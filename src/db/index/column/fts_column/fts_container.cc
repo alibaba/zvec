@@ -17,8 +17,6 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
-#include <set>
-#include <zvec/ailego/io/file.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_unpacker.h>
 #include "core/utility/utility_params.h"
@@ -67,128 +65,6 @@ Status StorageError(int code) {
     return Status::NotSupported("Unsupported FTS storage operation");
   }
   return IoError();
-}
-
-// Generic IndexStorage opens its outer directory before the FTS metadata is
-// available. Validate the immutable FileDumper envelope and its allocation
-// bounds first, including C-string names consumed by IndexUnpacker. Published
-// generations must not be modified or replaced while readers are opening them.
-Status CheckEnvelope(const std::string &path) {
-  using Layout = core::IndexFormat;
-  ailego::File file;
-  if (!file.open(path.c_str(), true)) {
-    return IoError();
-  }
-  const uint64_t size = file.size();
-  if (size > static_cast<uint64_t>(std::numeric_limits<ssize_t>::max())) {
-    return Exhausted();
-  }
-  if (size < sizeof(Layout::MetaHeader) + sizeof(Layout::MetaFooter)) {
-    return Corrupt();
-  }
-  core::IndexUnpacker unpacker;
-  std::array<char,
-             std::max(sizeof(Layout::MetaHeader), sizeof(Layout::MetaFooter))>
-      scratch;
-  bool short_read = false;
-  auto read = [&](size_t offset, const void **out, size_t length) -> size_t {
-    if (length > scratch.size() || !format::ValidRange(offset, length, size)) {
-      return 0;
-    }
-    *out = scratch.data();
-    const size_t n =
-        file.read(static_cast<ssize_t>(offset), scratch.data(), length);
-    short_read = n != length;
-    return n;
-  };
-  if (!unpacker.unpack_header(read)) {
-    return short_read ? IoError() : Corrupt();
-  }
-  const auto &header = unpacker.header();
-  if (header.version != Layout::FORMAT_VERSION || header.revision != 0 ||
-      header.meta_footer_offset !=
-          static_cast<uint32_t>(0 - sizeof(Layout::MetaFooter)) ||
-      header.content_offset != sizeof(header)) {
-    return Status::NotSupported("Unsupported FTS outer container layout");
-  }
-  if (!unpacker.unpack_footer(read, size)) {
-    return short_read ? IoError() : Corrupt();
-  }
-  const auto &footer = unpacker.footer();
-  if (footer.next_meta_header_offset != 0) {
-    return Status::NotSupported("Unsupported FTS outer container layout");
-  }
-  const uint64_t footer_offset = size - sizeof(footer);
-  constexpr size_t max_sections = format::kMaxSections + 3;
-  constexpr size_t directory_budget =
-      max_sections * (sizeof(Layout::SegmentMeta) + 257) + 31;
-  if (footer.segment_count > max_sections ||
-      footer.segments_meta_size > directory_budget) {
-    return Exhausted();
-  }
-  const uint64_t records_size =
-      static_cast<uint64_t>(footer.segment_count) * sizeof(Layout::SegmentMeta);
-  if (footer.total_size != size || footer.segment_count < 3 ||
-      footer.segments_meta_size < records_size ||
-      footer.segments_meta_size > footer_offset - sizeof(header) ||
-      footer.content_padding_size >= 32) {
-    return Corrupt();
-  }
-  const uint64_t directory_offset = footer_offset - footer.segments_meta_size;
-  if (!format::ValidRange(sizeof(header), footer.content_size,
-                          directory_offset) ||
-      directory_offset - sizeof(header) - footer.content_size !=
-          footer.content_padding_size) {
-    return Corrupt();
-  }
-  std::string directory(footer.segments_meta_size, '\0');
-  if (file.read(static_cast<ssize_t>(directory_offset), directory.data(),
-                directory.size()) != directory.size()) {
-    return IoError();
-  }
-  if (ailego::Crc32c::Hash(directory.data(), directory.size(), 0) !=
-      footer.segments_meta_crc) {
-    return Corrupt();
-  }
-  std::set<std::string> names;
-  uint64_t end = 0;
-  for (uint32_t i = 0; i < footer.segment_count; ++i) {
-    Layout::SegmentMeta segment{};
-    std::memcpy(&segment, directory.data() + i * sizeof(segment),
-                sizeof(segment));
-    if (segment.segment_id_offset < records_size ||
-        segment.segment_id_offset >= directory.size() ||
-        segment.data_index != end ||
-        !format::ValidRange(end, segment.data_size, footer.content_size)) {
-      return Corrupt();
-    }
-    end += segment.data_size;
-    if (!format::ValidRange(end, segment.padding_size, footer.content_size)) {
-      return Corrupt();
-    }
-    end += segment.padding_size;
-    const char *start = directory.data() + segment.segment_id_offset;
-    const size_t limit =
-        std::min<size_t>(257, directory.size() - segment.segment_id_offset);
-    const auto *terminator =
-        static_cast<const char *>(std::memchr(start, '\0', limit));
-    if (!terminator || terminator == start) {
-      return Corrupt();
-    }
-    const std::string name(start, terminator);
-    if (!names.insert(name).second) {
-      return Corrupt();
-    }
-    if ((name == "IndexVersion" && segment.data_size > 4096) ||
-        (name == "fts.meta" && segment.data_size > format::kMetadataBudget)) {
-      return Exhausted();
-    }
-  }
-  if (end != footer.content_size || names.count("IndexVersion") == 0 ||
-      names.count("fts.meta") == 0 || names.count("checksums") == 0) {
-    return Corrupt();
-  }
-  return Status::OK();
 }
 
 }  // namespace
@@ -522,10 +398,6 @@ Result<FtsContainerReader::Pointer> FtsContainerReader::Open(
     return tl::make_unexpected(
         Status::InvalidArgument("Missing FTS read budget"));
   }
-  const auto envelope = CheckEnvelope(path);
-  if (!envelope.ok()) {
-    return tl::make_unexpected(envelope);
-  }
   Pointer reader(new FtsContainerReader());
   reader->file_owner_ = std::move(file_owner);
   reader->budget_ = std::move(read_budget);
@@ -537,6 +409,9 @@ Result<FtsContainerReader::Pointer> FtsContainerReader::Open(
         Status::NotSupported("FTS storage backend unavailable"));
   }
   ailego::Params params;
+  params.set(
+      core::READ_STORAGE_UNPACK_LIMITS,
+      core::IndexUnpacker::Limits::Packed(format::kMaxSections + 3, 256, 4096));
   if (!enable_mmap) {
     params.set(core::BUFFER_READ_STORAGE_WARMUP_MODE,
                core::BUFFER_READ_STORAGE_WARMUP_NONE);
@@ -550,9 +425,8 @@ Result<FtsContainerReader::Pointer> FtsContainerReader::Open(
     return tl::make_unexpected(StorageError(opened));
   }
   const auto meta_section = reader->storage_->get("fts.meta");
-  if (!meta_section) {
-    return tl::make_unexpected(
-        Status::NotSupported("Missing FTS container metadata"));
+  if (!meta_section || !reader->storage_->has("checksums")) {
+    return tl::make_unexpected(Corrupt());
   }
   if (meta_section->data_size() > format::kMetadataBudget) {
     return tl::make_unexpected(Exhausted());

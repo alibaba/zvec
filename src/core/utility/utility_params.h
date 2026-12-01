@@ -24,6 +24,10 @@ inline const std::string INDEX_VERSION_SEGMENT_NAME = "IndexVersion";
 //! FileLogger
 inline const std::string FILE_LOGGER_PATH = "proxima.file.logger.path";
 
+//! Optional IndexUnpacker limits for read-only mmap and buffer storage.
+inline const std::string READ_STORAGE_UNPACK_LIMITS =
+    "proxima.read_storage.unpack_limits";
+
 //! FileContainer
 inline const std::string FILE_READ_STORAGE_CHECKSUM_VALIDATION =
     "proxima.file.read_storage.checksum_validation";
