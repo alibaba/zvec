@@ -49,7 +49,6 @@ struct RocksdbContext {
   rocksdb::WriteOptions write_opts_;
   rocksdb::ReadOptions read_opts_;
   rocksdb::FlushOptions flush_opts_;
-  rocksdb::CompactRangeOptions compact_range_opts_;
   std::unordered_map<std::string, std::shared_ptr<rocksdb::MergeOperator>>
       per_cf_merge_ops_;
   std::mutex mutex_;

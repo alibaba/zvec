@@ -186,35 +186,39 @@ TEST_F(RocksdbCompactionTest, NormalCompactionPacksOnlyAdjacentSmallFiles) {
   EXPECT_EQ(live_file_numbers(data_), packed);
 }
 
-TEST_F(RocksdbCompactionTest, SealMaterializesOperandsAfterLayoutChangesTwice) {
-  class StaleTableProperties : public rocksdb::StackableDB {
+TEST_F(RocksdbCompactionTest, SealRewritesFileCreatedAfterPropertiesRead) {
+  class FlushAfterPropertiesRead : public rocksdb::StackableDB {
    public:
     using StackableDB::StackableDB;
     rocksdb::Status GetPropertiesOfAllTables(
         rocksdb::ColumnFamilyHandle *cf,
         rocksdb::TablePropertiesCollection *properties) override {
       auto status = StackableDB::GetPropertiesOfAllTables(cf, properties);
-      if (status.ok() && mismatches < 2 && !properties->empty()) {
-        properties->erase(properties->begin());
-        ++mismatches;
-      }
-      return status;
+      if (!status.ok() || flushed_) return status;
+      flushed_ = true;
+      status = Merge({}, cf, "key", "value");
+      if (!status.ok()) return status;
+      return Flush({}, cf);
     }
-    int mismatches{0};
+
+   private:
+    bool flushed_{false};
   };
 
-  ASSERT_TRUE(context_.db_->Merge({}, data_, "key", "value").ok());
+  const auto clean_value = large_value();
+  ASSERT_TRUE(context_.db_->Put({}, data_, "clean", clean_value).ok());
   ASSERT_TRUE(context_.db_->Flush({}, data_).ok());
   ASSERT_TRUE(context_.db_->PromoteL0(data_, 1).ok());
-  ASSERT_GT(merge_operands(data_), 0u);
-  auto db = std::make_unique<StaleTableProperties>(std::move(context_.db_));
-  const auto *observer = db.get();
-  context_.db_ = std::move(db);
+  const auto clean_file = live_file_numbers(data_);
+  ASSERT_EQ(clean_file.size(), 1u);
+  context_.db_ =
+      std::make_unique<FlushAfterPropertiesRead>(std::move(context_.db_));
 
   ASSERT_TRUE(context_.compact(true, {"data"}).ok());
-  ASSERT_EQ(observer->mismatches, 2);
-  EXPECT_EQ(merge_operands(data_), 0u);
   expect_value(data_, "key", "value");
+  expect_value(data_, "clean", clean_value);
+  EXPECT_EQ(live_file_numbers(data_).count(*clean_file.begin()), 1u);
+  EXPECT_EQ(merge_operands(data_), 0u);
 }
 
 TEST_F(RocksdbCompactionTest, ReturnsColumnFamilyFailureAndCanRetry) {
@@ -246,6 +250,28 @@ TEST_F(RocksdbCompactionTest, ReturnsColumnFamilyFailureAndCanRetry) {
   ASSERT_TRUE(context_.compact(true).ok());
   EXPECT_EQ(merge_operands(data_), 0u);
   expect_value(data_, "key", "value");
+}
+
+TEST_F(RocksdbCompactionTest, FailedResetRemovesDroppedFamilyHandle) {
+  class FailCreateColumnFamily : public rocksdb::StackableDB {
+   public:
+    using StackableDB::StackableDB;
+    rocksdb::Status CreateColumnFamily(
+        const rocksdb::ColumnFamilyOptions &, const std::string &,
+        rocksdb::ColumnFamilyHandle **) override {
+      return rocksdb::Status::IOError("injected create failure");
+    }
+  };
+
+  context_.db_ =
+      std::make_unique<FailCreateColumnFamily>(std::move(context_.db_));
+  ASSERT_EQ(context_.reset_cf("data").code(), StatusCode::INTERNAL_ERROR);
+  EXPECT_EQ(context_.get_cf("data"), nullptr);
+  ASSERT_EQ(context_.get_cf("other"), other_);
+  ASSERT_TRUE(context_.db_->Put({}, other_, "key", "value").ok());
+  ASSERT_TRUE(context_.flush().ok());
+  expect_value(other_, "key", "value");
+  EXPECT_TRUE(context_.close().ok());
 }
 
 }  // namespace

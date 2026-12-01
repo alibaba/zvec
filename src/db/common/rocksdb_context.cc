@@ -523,6 +523,7 @@ Status RocksdbContext::reset_cf(const std::string &cf_name) {
     LOG_DEBUG("Reset cf[%s] in RocksDB[%s]", cf_name.c_str(), db_path_.c_str());
     return Status::OK();
   } else {
+    cf_handles_.erase(cf_handles_.begin() + index);
     LOG_ERROR("Failed to create cf[%s] in RocksDB[%s], code[%d], reason[%s]",
               cf_name.c_str(), db_path_.c_str(), s.code(),
               s.ToString().c_str());
@@ -538,37 +539,32 @@ struct CompactionRange {
   std::string end;
 };
 
-bool should_combine(const rocksdb::SstFileMetaData &left,
-                    const rocksdb::SstFileMetaData &right,
-                    uint64_t small_file_limit) {
-  // Require a comparable neighbor so appending a single tiny SST cannot
-  // repeatedly rewrite a much larger accumulated file.
-  const auto [smaller, larger] = std::minmax(left.size, right.size);
-  return larger < small_file_limit && smaller >= larger / 4;
-}
-
 rocksdb::Status collect_compaction_ranges(
     rocksdb::DB &db, rocksdb::ColumnFamilyHandle *cf, bool for_seal,
     std::vector<CompactionRange> *ranges) {
-  rocksdb::ColumnFamilyMetaData meta;
-  db.GetColumnFamilyMetaData(cf, &meta);
-  if (meta.file_count == 0 || (!for_seal && meta.file_count == 1)) {
-    return rocksdb::Status::OK();
-  }
-
   rocksdb::TablePropertiesCollection properties;
   if (for_seal) {
     auto s = db.GetPropertiesOfAllTables(cf, &properties);
     if (!s.ok()) {
       return s;
     }
-    if (properties.size() != meta.file_count) {
-      return rocksdb::Status::TryAgain(
-          "Live SST files changed during compaction planning");
-    }
+  }
+
+  rocksdb::ColumnFamilyMetaData meta;
+  db.GetColumnFamilyMetaData(cf, &meta);
+  if (meta.file_count == 0 || (!for_seal && meta.file_count == 1)) {
+    return rocksdb::Status::OK();
   }
 
   const auto small_file_limit = db.GetOptions(cf).target_file_size_base / 4;
+  const auto should_combine = [small_file_limit](const auto &left,
+                                                 const auto &right) {
+    // Require a comparable neighbor so appending a single tiny SST cannot
+    // repeatedly rewrite a much larger accumulated file.
+    const auto [smaller, larger] = std::minmax(left.size, right.size);
+    return larger < small_file_limit && smaller >= larger / 4;
+  };
+
   for (const auto &level : meta.levels) {
     const auto &files = level.files;
     bool extend_range = false;
@@ -578,19 +574,11 @@ rocksdb::Status collect_compaction_ranges(
       if (for_seal) {
         auto it =
             properties.find(file.directory + "/" + file.relative_filename);
-        if (it == properties.end()) {
-          return rocksdb::Status::TryAgain(
-              "Live SST files changed during compaction planning");
-        }
-        selected = it->second->num_merge_operands > 0;
+        selected = it == properties.end() || it->second->num_merge_operands > 0;
       }
-      // Files are key-ordered and non-overlapping within levels above L0.
       if (level.level > 0) {
-        selected =
-            selected ||
-            (i > 0 && should_combine(files[i - 1], file, small_file_limit)) ||
-            (i + 1 < files.size() &&
-             should_combine(file, files[i + 1], small_file_limit));
+        selected = selected || (i > 0 && should_combine(files[i - 1], file)) ||
+                   (i + 1 < files.size() && should_combine(file, files[i + 1]));
       }
       if (selected) {
         if (extend_range) {
@@ -610,31 +598,20 @@ rocksdb::Status collect_compaction_ranges(
 
 rocksdb::Status RocksdbContext::compact_cf(rocksdb::ColumnFamilyHandle *cf,
                                            bool for_seal) {
-  // The ordinary pass may merge files or trivially move them between levels.
-  // Inspect the resulting layout before deciding which ranges need a rewrite.
-  auto options = compact_range_opts_;
+  rocksdb::CompactRangeOptions options;
   auto s = db_->CompactRange(options, cf, nullptr, nullptr);
   if (!s.ok()) {
     return s;
   }
 
-  options.bottommost_level_compaction =
-      rocksdb::BottommostLevelCompaction::kForceOptimized;
   std::vector<CompactionRange> ranges;
   s = collect_compaction_ranges(*db_, cf, for_seal, &ranges);
-  if (s.IsTryAgain()) {
-    ranges.clear();
-    s = collect_compaction_ranges(*db_, cf, for_seal, &ranges);
-    if (s.IsTryAgain()) {
-      // Background compaction changed the live file set during both reads.
-      // Let RocksDB pick the inputs from its current version for this family.
-      return db_->CompactRange(options, cf, nullptr, nullptr);
-    }
-  }
   if (!s.ok() || ranges.empty()) {
     return s;
   }
 
+  options.bottommost_level_compaction =
+      rocksdb::BottommostLevelCompaction::kForceOptimized;
   const auto *comparator = cf->GetComparator();
   std::sort(ranges.begin(), ranges.end(), [&](const auto &a, const auto &b) {
     return comparator->Compare(a.begin, b.begin) < 0;
