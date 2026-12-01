@@ -295,6 +295,11 @@ if(NOT MSVC AND _TURBO_TARGET_ARCH STREQUAL "arm64" AND
         PROPERTIES COMPILE_FLAGS "-march=armv8-a")
 endif()
 
+if(ZVEC_QUANTIZED_GRAPH_SUPPORTED)
+  set_source_files_properties(distance/common/quantized_graph_center_dot.cc
+    PROPERTIES COMPILE_FLAGS "-march=x86-64")
+endif()
+
 set(ZVEC_TURBO_DEFS)
 if(ZVEC_ON_MUSL)
   list(APPEND ZVEC_TURBO_DEFS ZVEC_ON_MUSL)

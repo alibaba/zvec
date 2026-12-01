@@ -93,30 +93,6 @@ TEST(QuantizedGraphIntegerCenter, NextDownMatchesLibm) {
   for (size_t i = 0; i < 100000; ++i) check(random());
 }
 
-TEST(QuantizedGraphIntegerCenter, WideDotMatchesReferenceIncludingTails) {
-  if (!__builtin_cpu_supports("avx512f") ||
-      !__builtin_cpu_supports("avx512bw") ||
-      !__builtin_cpu_supports("avx512dq") ||
-      !__builtin_cpu_supports("avx512vnni"))
-    GTEST_SKIP();
-  std::mt19937 random(72);
-  std::vector<uint8_t> center(4096);
-  std::vector<int16_t> query(4096);
-  for (int trial = 0; trial < 3; ++trial) {
-    for (size_t i = 0; i < center.size(); ++i) {
-      center[i] = trial == 0 ? random() % 256 : 255;
-      query[i] = trial == 0 ? int(random() % 65536) - 32768
-                            : (trial == 1 ? 32767 : -32768);
-    }
-    int64_t reference = 0;
-    for (size_t n = 0; n <= center.size(); ++n) {
-      EXPECT_EQ(reference, IntegerCenter::dot16(center.data(), query.data(), n))
-          << n;
-      if (n < center.size()) reference += int64_t(center[n]) * query[n];
-    }
-  }
-}
-
 TEST(QuantizedGraphIntegerCenter, L2BoundsIncludeExactDistances) {
   if (!QuantizedGraphSupported()) GTEST_SKIP();
   std::mt19937 random(73);

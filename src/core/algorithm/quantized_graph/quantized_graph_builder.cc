@@ -23,6 +23,7 @@
 #include <thread>
 #include <type_traits>
 #include <zvec/core/framework/index_factory.h>
+#include <turbo/distance/common/quantized_graph_kernels.h>
 #include <zvec/turbo/turbo.h>
 #include "quantized_graph_index.h"
 #include "quantized_graph_params.h"
@@ -30,11 +31,9 @@
 namespace zvec::core {
 
 bool QuantizedGraphSupported() {
-  return __builtin_cpu_supports("avx512f") &&
-         __builtin_cpu_supports("avx512bw") &&
+  return turbo::quantized_graph_center_dot_vnni_available() &&
          __builtin_cpu_supports("avx512dq") &&
-         __builtin_cpu_supports("avx512vl") &&
-         __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("fma");
+         __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("fma");
 }
 
 namespace {

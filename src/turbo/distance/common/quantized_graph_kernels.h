@@ -17,6 +17,11 @@
 #include <cstdint>
 
 namespace zvec::turbo {
+
+bool quantized_graph_center_dot_vnni_available();
+int64_t quantized_graph_center_dot(const uint8_t *center, const int16_t *query,
+                                   size_t n);
+
 // Dot a query projection with 8/16/32 packed FP16 anchor coefficients.
 bool quantized_graph_rank_dot(const float *, const char *, size_t, float *);
 // Row-major shared basis projection; input columns must be a multiple of 64.

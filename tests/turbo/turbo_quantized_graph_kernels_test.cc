@@ -26,6 +26,26 @@
 #endif
 
 namespace zvec::turbo {
+
+TEST(QuantizedGraphKernels, WideDotMatchesReferenceIncludingTails) {
+  std::mt19937 random(72);
+  std::vector<uint8_t> center(8193);
+  std::vector<int16_t> query(8193);
+  for (int trial = 0; trial < 3; ++trial) {
+    for (size_t i = 0; i < center.size(); ++i) {
+      center[i] = trial == 0 ? random() % 256 : 255;
+      query[i] = trial == 0 ? int(random() % 65536) - 32768
+                            : (trial == 1 ? 32767 : -32768);
+    }
+    int64_t reference = 0;
+    for (size_t n = 0; n <= center.size(); ++n) {
+      EXPECT_EQ(reference, quantized_graph_center_dot(center.data(), query.data(), n))
+          << n;
+      if (n < center.size()) reference += int64_t(center[n]) * query[n];
+    }
+  }
+}
+
 #if RABITQ_SUPPORTED
 TEST(QuantizedGraphKernels, ScanSpecializationsMatchIndependentAccumulator) {
   std::mt19937 random(261116);

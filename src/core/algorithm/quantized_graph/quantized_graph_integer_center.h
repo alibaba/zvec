@@ -13,13 +13,13 @@
 // limitations under the License.
 #pragma once
 
-#include <immintrin.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <vector>
+#include <turbo/distance/avx512_vnni/quantized_graph_center_dot.h>
 
 namespace zvec::core {
 
@@ -78,59 +78,12 @@ struct IntegerCenter {
   static float distance(const Query &q, const uint8_t *c, size_t n,
                         float offset, float scale, double center_mean_dot,
                         double mean_norm2) {
-    const int64_t product = dot16(c, q.codes.data(), n);
+    const int64_t product =
+        turbo::quantized_graph_center_dot_vnni(c, q.codes.data(), n);
     const double residual_dot = double(q.scale) * (double(scale) * product +
                                                    double(offset) * q.code_sum);
     return float(1. -
                  (q.mean_dot + center_mean_dot - mean_norm2 + residual_dot));
-  }
-
-  // At n <= 4096, each signed 32-bit lane is bounded by
-  // 256 * 255 * 32768 < INT32_MAX. Widen before the final horizontal sum.
-  __attribute__((target("avx512f,avx512bw,avx512vnni"))) static int64_t dot16(
-      const uint8_t *c, const int16_t *q, size_t n) {
-    __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
-    __m512i a2 = _mm512_setzero_si512(), a3 = _mm512_setzero_si512();
-    size_t i = 0;
-
-    for (; i + 128 <= n; i += 128) {
-      a0 = _mm512_dpwssd_epi32(
-          a0,
-          _mm512_cvtepu8_epi16(
-              _mm256_loadu_si256(reinterpret_cast<const __m256i *>(c + i + 0))),
-          _mm512_loadu_si512(q + i + 0));
-      a1 = _mm512_dpwssd_epi32(
-          a1,
-          _mm512_cvtepu8_epi16(_mm256_loadu_si256(
-              reinterpret_cast<const __m256i *>(c + i + 32))),
-          _mm512_loadu_si512(q + i + 32));
-      a2 = _mm512_dpwssd_epi32(
-          a2,
-          _mm512_cvtepu8_epi16(_mm256_loadu_si256(
-              reinterpret_cast<const __m256i *>(c + i + 64))),
-          _mm512_loadu_si512(q + i + 64));
-      a3 = _mm512_dpwssd_epi32(
-          a3,
-          _mm512_cvtepu8_epi16(_mm256_loadu_si256(
-              reinterpret_cast<const __m256i *>(c + i + 96))),
-          _mm512_loadu_si512(q + i + 96));
-    }
-
-    __m512i acc =
-        _mm512_add_epi32(_mm512_add_epi32(a0, a1), _mm512_add_epi32(a2, a3));
-    for (; i + 32 <= n; i += 32)
-      acc = _mm512_dpwssd_epi32(acc,
-                                _mm512_cvtepu8_epi16(_mm256_loadu_si256(
-                                    reinterpret_cast<const __m256i *>(c + i))),
-                                _mm512_loadu_si512(q + i));
-
-    const __m512i wide = _mm512_add_epi64(
-        _mm512_cvtepi32_epi64(_mm512_castsi512_si256(acc)),
-        _mm512_cvtepi32_epi64(_mm512_extracti64x4_epi64(acc, 1)));
-    int64_t sum = _mm512_reduce_add_epi64(wide);
-
-    for (; i < n; ++i) sum += int64_t(c[i]) * q[i];
-    return sum;
   }
 
   // Original norms give the navigation estimate. The reconstructed-vector
@@ -138,7 +91,8 @@ struct IntegerCenter {
   static float l2_distance(const Query &q, const uint8_t *c, size_t n,
                            float offset, float scale, float original_norm2,
                            float coded_norm, double &reconstructed) {
-    const int64_t product = dot16(c, q.codes.data(), n);
+    const int64_t product =
+        turbo::quantized_graph_center_dot_vnni(c, q.codes.data(), n);
     const double inner = double(q.scale) * (double(scale) * product +
                                             double(offset) * q.code_sum);
     reconstructed = double(q.coded_norm) * q.coded_norm +
