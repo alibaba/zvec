@@ -77,8 +77,8 @@ class FtsRetirementQueue
   // are removed on last release unless preserve() is called after commit (or
   // an uncertain commit). Existing committed files start preserved.
   // Reopens of a live generation share the same owner and retirement state.
-  // Caller must serialize opening against retirement and never reopen a path
-  // after its last retired owner has been released; paths are never reused.
+  // Tracking a new generation cancels outstanding deletion of the same path.
+  // Acquire the pin before creating or replacing a file at a reusable name.
   // Register an enclosing directory before tracking any of its children.
   FtsFileOwner::Pointer track(std::string path, bool directory, bool candidate);
   size_t retry();
@@ -93,7 +93,6 @@ class FtsRetirementQueue
  private:
   friend class FtsFileOwner;
   explicit FtsRetirementQueue(Hook hook) : hook_(std::move(hook)) {}
-  void enqueue(std::list<FtsFileOwner::Entry> *entry);
   void release(FtsFileOwner *owner);
   struct Tracked {
     std::weak_ptr<FtsFileOwner> owner;

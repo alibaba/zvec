@@ -307,6 +307,24 @@ TEST_F(FtsContainerTest, RetirementFailureIsRetriedWithoutChangingGeneration) {
   EXPECT_FALSE(std::filesystem::exists(generation));
 }
 
+TEST_F(FtsContainerTest, ReadoptingNameCancelsDeferredUnlink) {
+  bool occupied = true;
+  auto queue = FtsRetirementQueue::Create([&](const std::string &) {
+    return occupied ? Status::InternalError("occupied") : Status::OK();
+  });
+  auto retired = queue->track(path_, false, false);
+  retired->register_bytes(19);
+  retired->retire();
+  retired.reset();
+  ASSERT_EQ(1u, queue->pending());
+  auto replacement = queue->track(path_, false, false);
+  EXPECT_EQ(0u, queue->retired_bytes());
+  occupied = false;
+  replacement.reset();
+  EXPECT_EQ(0u, queue->retry());
+  EXPECT_TRUE(std::filesystem::exists(path_));
+}
+
 TEST_F(FtsContainerTest, BothBackendsReadCrossPageAndEmptyRanges) {
   for (bool mmap : {false, true}) {
     auto reader = FtsContainerReader::Open(path_, mmap);

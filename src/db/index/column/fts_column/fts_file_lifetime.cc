@@ -134,6 +134,16 @@ FtsFileOwner::Pointer FtsRetirementQueue::track(std::string path,
     }
     parent_path = ancestor;
   }
+  // Recovery can reclaim an orphan whose name is later adopted again.
+  for (auto it = pending_.begin(); it != pending_.end();) {
+    if (it->path == path) {
+      auto &account = it->retired ? retired_bytes_ : uncheckpointed_bytes_;
+      account -= it->bytes;
+      it = pending_.erase(it);
+    } else {
+      ++it;
+    }
+  }
   owners_[path] = {owner, owner.get()};
   return owner;
 }
@@ -143,15 +153,15 @@ void FtsRetirementQueue::release(FtsFileOwner *owner) {
   auto tracked = owners_.find(owner->entry_.front().path);
   if (tracked != owners_.end() && tracked->second.identity == owner) {
     owners_.erase(tracked);
+    if (owner->remove_.load(std::memory_order_acquire)) {
+      pending_.splice(pending_.end(), owner->entry_);
+    }
+  } else if (owner->remove_.load(std::memory_order_acquire)) {
+    // The last strong reference expired before release acquired the lock.
+    // A concurrent track already installed a new owner for this name.
+    const auto &entry = owner->entry_.front();
+    (entry.retired ? retired_bytes_ : uncheckpointed_bytes_) -= entry.bytes;
   }
-  if (owner->remove_.load(std::memory_order_acquire)) {
-    pending_.splice(pending_.end(), owner->entry_);
-  }
-}
-
-void FtsRetirementQueue::enqueue(std::list<FtsFileOwner::Entry> *entry) {
-  std::lock_guard lock(mutex_);
-  pending_.splice(pending_.end(), *entry);
 }
 
 size_t FtsRetirementQueue::pending() const {
@@ -160,34 +170,33 @@ size_t FtsRetirementQueue::pending() const {
 }
 
 size_t FtsRetirementQueue::retry() {
-  std::list<FtsFileOwner::Entry> batch;
-  {
-    std::lock_guard lock(mutex_);
-    batch.splice(batch.end(), pending_);
-  }
   size_t removed = 0;
-  for (auto it = batch.begin(); it != batch.end();) {
+  const auto attempts = pending();
+  for (size_t i = 0; i < attempts; ++i) {
+    // Reconcile ownership and unlink as one operation. Release the lock
+    // between paths so a sweep cannot monopolize the registry.
+    std::lock_guard lock(mutex_);
+    if (pending_.empty()) {
+      break;
+    }
+    auto it = pending_.begin();
     std::error_code error;
-    if (hook_ && !hook_(it->path).ok()) {
-      ++it;
-      continue;
+    if (!hook_ || hook_(it->path).ok()) {
+      const auto path = ailego::FileHelper::PathFromUtf8(it->path);
+      if (it->directory) {
+        std::filesystem::remove_all(path, error);
+      } else {
+        std::filesystem::remove(path, error);
+      }
+      if (!error) {
+        (it->retired ? retired_bytes_ : uncheckpointed_bytes_) -= it->bytes;
+        pending_.erase(it);
+        ++removed;
+        continue;
+      }
     }
-    const auto path = ailego::FileHelper::PathFromUtf8(it->path);
-    if (it->directory) {
-      std::filesystem::remove_all(path, error);
-    } else {
-      std::filesystem::remove(path, error);
-    }
-    if (error) {
-      ++it;
-    } else {
-      auto &account = it->retired ? retired_bytes_ : uncheckpointed_bytes_;
-      account -= it->bytes;
-      it = batch.erase(it);
-      ++removed;
-    }
+    pending_.splice(pending_.end(), pending_, it);
   }
-  enqueue(&batch);
   return removed;
 }
 
