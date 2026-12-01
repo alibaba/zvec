@@ -464,6 +464,85 @@ TEST_F(FtsQueryTest, RunFormatRebuildsAndDropsIndexesAcrossRollover) {
   EXPECT_EQ(one->front()->pk_ref(), "pk_0");
 }
 
+TEST_F(FtsQueryTest, DurableIndexDdlDiscardsFailedCandidatesAndReopens) {
+  auto schema = CreateFtsSchema();
+  schema->add_field(std::make_shared<FieldSchema>(
+      "rank", DataType::INT32, true, std::make_shared<InvertIndexParams>()));
+  auto col = Collection::CreateAndOpen(kTestPath, *schema, {});
+  ASSERT_TRUE(col) << col.error().message();
+  std::vector<Doc> docs{MakeDoc(1, "one", "shared")};
+  docs.front().set<int32_t>("rank", 3);
+  auto inserted = (*col)->insert(docs);
+  ASSERT_TRUE(inserted && inserted->front().ok());
+  ASSERT_TRUE((*col)->optimize().ok());
+
+  auto directories = [&] {
+    std::set<std::string> out;
+    for (const auto &entry :
+         std::filesystem::recursive_directory_iterator(kTestPath)) {
+      if (entry.is_directory() &&
+          entry.path().filename().u8string().find("scalar.index.") == 0) {
+        out.insert(entry.path().u8string());
+      }
+    }
+    return out;
+  };
+  auto before = directories();
+  ASSERT_FALSE(before.empty());
+  const auto fail_commit = kTestPath + "/manifest.current.pending";
+  ASSERT_TRUE(std::filesystem::create_directory(fail_commit));
+  EXPECT_FALSE(
+      (*col)
+          ->create_index("title", std::make_shared<InvertIndexParams>())
+          .ok());
+  EXPECT_EQ(before, directories());
+  ASSERT_TRUE(std::filesystem::remove(fail_commit));
+  auto status =
+      (*col)->create_index("title", std::make_shared<InvertIndexParams>());
+  ASSERT_TRUE(status.ok()) << status.message();
+  auto created = directories();
+  EXPECT_EQ(before.size(), created.size());
+  EXPECT_NE(before, created);
+  ASSERT_TRUE(std::filesystem::create_directory(fail_commit));
+  EXPECT_FALSE((*col)->drop_index("rank").ok());
+  EXPECT_EQ(created, directories());
+  ASSERT_TRUE(std::filesystem::remove(fail_commit));
+  status = (*col)->drop_index("rank");
+  ASSERT_TRUE(status.ok()) << status.message();
+  EXPECT_EQ(before.size(), directories().size());
+  status = (*col)->create_index(
+      "vec", std::make_shared<HnswIndexParams>(MetricType::IP));
+  ASSERT_TRUE(status.ok()) << status.message();
+  auto vector_files = [&] {
+    std::set<std::string> out;
+    for (const auto &entry :
+         std::filesystem::recursive_directory_iterator(kTestPath)) {
+      if (entry.path().extension() == ".proxima") {
+        out.insert(entry.path().u8string());
+      }
+    }
+    return out;
+  };
+  const auto old_vectors = vector_files();
+  ASSERT_FALSE(old_vectors.empty());
+  ASSERT_TRUE(std::filesystem::create_directory(fail_commit));
+  EXPECT_FALSE((*col)->drop_index("vec").ok());
+  EXPECT_EQ(old_vectors, vector_files());
+  ASSERT_TRUE(std::filesystem::remove(fail_commit));
+  ASSERT_TRUE((*col)->drop_index("vec").ok());
+  ASSERT_TRUE((*col)->close().ok());
+  col->reset();
+  auto reopened = Collection::Open(kTestPath, {});
+  ASSERT_TRUE(reopened) << reopened.error().message();
+  SearchQuery query;
+  query.filter_ = "title = 'one'";
+  query.topk_ = 5;
+  auto found = (*reopened)->query(query);
+  ASSERT_TRUE(found) << found.error().message();
+  ASSERT_EQ(1u, found->size());
+  EXPECT_EQ("pk_1", found->front()->pk_ref());
+}
+
 TEST_F(FtsQueryTest, FlushMakesProgressWhileVectorOptimizeWorkersAreBusy) {
   auto col = Collection::CreateAndOpen(kTestPath, *CreateFtsSchema(), {});
   ASSERT_TRUE(col) << col.error().message();

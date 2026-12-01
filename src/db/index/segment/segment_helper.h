@@ -129,12 +129,18 @@ struct CreateVectorIndexTask {
 
 struct DropVectorIndexTask {
   DropVectorIndexTask(const Segment::Ptr &input_segment,
-                      const std::string &column_to_drop_vector_index)
+                      const std::string &column_to_drop_vector_index,
+                      bool durable = false)
       : input_segment_(input_segment),
-        column_to_drop_vector_index_(column_to_drop_vector_index) {}
+        column_to_drop_vector_index_(column_to_drop_vector_index),
+        durable_(durable) {}
 
   Segment::Ptr input_segment_;
   std::string column_to_drop_vector_index_;
+
+  bool durable_;
+  // Release private files after all mutable handles close.
+  fts::FtsFileOwner::Pointer candidate_;
 
   // output
   SegmentMeta::Ptr output_segment_meta_;
@@ -146,16 +152,22 @@ struct CreateScalarIndexTask {
   CreateScalarIndexTask(
       const Segment::Ptr &input_segment,
       const std::vector<std::string> &columns_to_build_scalar_index,
-      const IndexParams::Ptr &index_params, int concurrency)
+      const IndexParams::Ptr &index_params, int concurrency,
+      bool durable = false)
       : input_segment_(input_segment),
         columns_to_build_scalar_index_(columns_to_build_scalar_index),
         index_params_(index_params),
-        concurrency_(concurrency) {}
+        concurrency_(concurrency),
+        durable_(durable) {}
 
   Segment::Ptr input_segment_;
   std::vector<std::string> columns_to_build_scalar_index_;
   IndexParams::Ptr index_params_;
   int concurrency_;
+
+  bool durable_;
+  // Release private files after all mutable handles close.
+  fts::FtsFileOwner::Pointer candidate_;
 
   // output
   SegmentMeta::Ptr output_segment_meta_;
@@ -164,12 +176,18 @@ struct CreateScalarIndexTask {
 
 struct DropScalarIndexTask {
   DropScalarIndexTask(Segment::Ptr input_segment,
-                      std::vector<std::string> columns_to_drop_scalar_index)
+                      std::vector<std::string> columns_to_drop_scalar_index,
+                      bool durable = false)
       : input_segment_(input_segment),
-        columns_to_drop_scalar_index_(columns_to_drop_scalar_index) {}
+        columns_to_drop_scalar_index_(columns_to_drop_scalar_index),
+        durable_(durable) {}
 
   Segment::Ptr input_segment_;
   std::vector<std::string> columns_to_drop_scalar_index_;
+
+  bool durable_;
+  // Release private files after all mutable handles close.
+  fts::FtsFileOwner::Pointer candidate_;
 
   // output
   SegmentMeta::Ptr output_segment_meta_;

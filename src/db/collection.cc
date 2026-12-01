@@ -932,6 +932,11 @@ Status CollectionImpl::create_index(const std::string &column_name,
       if (const auto *vector =
               std::get_if<CreateVectorIndexTask>(&task->task_info())) {
         vector->preserve_files();
+      } else if (const auto *scalar =
+                     std::get_if<CreateScalarIndexTask>(&task->task_info())) {
+        if (scalar->candidate_) {
+          scalar->candidate_->preserve();
+        }
       }
     }
   }
@@ -950,6 +955,11 @@ Status CollectionImpl::create_index(const std::string &column_name,
   // 4. remove old segments or block
   for (auto &task : tasks) {
     auto &task_info = task->task_info();
+    if (version_manager_->uses_commit_record() &&
+        !std::holds_alternative<CreateFtsIndexTask>(task_info)) {
+      // Durable publication installed a preopened read-only replacement.
+      continue;
+    }
 
     if (std::holds_alternative<CreateVectorIndexTask>(task_info)) {
       auto create_index_task = std::get<CreateVectorIndexTask>(task_info);
@@ -1004,7 +1014,11 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_create_scalar_index_task(
   std::vector<SegmentTask::Ptr> tasks;
   for (auto &segment : segments) {
     tasks.push_back(SegmentTask::CreateCreateScalarIndexTask(
-        CreateScalarIndexTask{segment, {column}, index_params, concurrency}));
+        CreateScalarIndexTask{segment,
+                              {column},
+                              index_params,
+                              concurrency,
+                              version_manager_->uses_commit_record()}));
   }
   return tasks;
 }
@@ -1130,6 +1144,19 @@ Status CollectionImpl::drop_index(const std::string &column_name) {
   s = commit_schema_change_with_new_writing_segment(
       new_schema, old_writing_segment, old_version, &new_version,
       writing_min_doc_id);
+  if (s.ok() || version_manager_->requires_recovery()) {
+    for (const auto &task : tasks) {
+      const auto &info = task->task_info();
+      const auto *vector = std::get_if<DropVectorIndexTask>(&info);
+      const auto *scalar = std::get_if<DropScalarIndexTask>(&info);
+      if (vector && vector->candidate_) {
+        vector->candidate_->preserve();
+      }
+      if (scalar && scalar->candidate_) {
+        scalar->candidate_->preserve();
+      }
+    }
+  }
   if (!s.ok() && version_manager_->requires_recovery()) {
     for (const auto &task : tasks) {
       if (const auto *fts = std::get_if<DropFtsIndexTask>(&task->task_info())) {
@@ -1144,6 +1171,11 @@ Status CollectionImpl::drop_index(const std::string &column_name) {
   // 4. remove old segments or block
   for (auto &task : tasks) {
     auto &task_info = task->task_info();
+    if (version_manager_->uses_commit_record() &&
+        !std::holds_alternative<DropFtsIndexTask>(task_info)) {
+      // Durable publication installed a preopened read-only replacement.
+      continue;
+    }
 
     if (std::holds_alternative<DropVectorIndexTask>(task_info)) {
       auto drop_index_task = std::get<DropVectorIndexTask>(task_info);
@@ -1179,8 +1211,9 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_drop_vector_index_task(
     const std::vector<Segment::Ptr> &segments, const std::string &column) {
   std::vector<SegmentTask::Ptr> tasks;
   for (auto &segment : segments) {
-    tasks.emplace_back(SegmentTask::CreateDropVectorIndexTask(
-        DropVectorIndexTask{segment, column}));
+    tasks.emplace_back(
+        SegmentTask::CreateDropVectorIndexTask(DropVectorIndexTask{
+            segment, column, version_manager_->uses_commit_record()}));
   }
   return tasks;
 }
@@ -1189,8 +1222,9 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_drop_scalar_index_task(
     const std::vector<Segment::Ptr> &segments, const std::string &column) {
   std::vector<SegmentTask::Ptr> tasks;
   for (auto &segment : segments) {
-    tasks.emplace_back(SegmentTask::CreateDropScalarIndexTask(
-        DropScalarIndexTask(segment, {column})));
+    tasks.emplace_back(
+        SegmentTask::CreateDropScalarIndexTask(DropScalarIndexTask(
+            segment, {column}, version_manager_->uses_commit_record())));
   }
   return tasks;
 }

@@ -151,8 +151,7 @@ SegmentManager::prepare_update(const std::vector<Segment::Ptr> &additions,
     }
     auto previous = prepared->segments_.find(segment->id());
     if (previous != prepared->segments_.end() && previous->second != segment) {
-      auto files =
-          previous->second->prepare_vector_retirement(*segment->meta());
+      auto files = previous->second->prepare_index_retirement(*segment->meta());
       if (!files) {
         return tl::make_unexpected(files.error());
       }

@@ -141,7 +141,8 @@ class Segment {
   virtual Status drop_vector_index(
       const std::string &column, SegmentMeta::Ptr *new_segment_meta,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *vector_indexers) = 0;
+          *vector_indexers,
+      fts::FtsFileOwner::Pointer *candidate = nullptr) = 0;
 
   virtual Status reload_vector_index(
       const CollectionSchema &schema, const SegmentMeta::Ptr &segment_meta,
@@ -153,7 +154,7 @@ class Segment {
   // Prepare preserved file pins for a same-directory replacement. The caller
   // retires the returned owners only after the replacement is committed.
   virtual Result<std::vector<fts::FtsFileOwner::Pointer>>
-  prepare_vector_retirement(const SegmentMeta &replacement) = 0;
+  prepare_index_retirement(const SegmentMeta &replacement) = 0;
 
   virtual bool vector_index_ready(
       const std::string &column,
@@ -164,12 +165,14 @@ class Segment {
   virtual Status create_scalar_index(
       const std::vector<std::string> &columns,
       const IndexParams::Ptr &index_params, SegmentMeta::Ptr *new_segment_meta,
-      InvertedIndexer::Ptr *new_scalar_indexer) = 0;
+      InvertedIndexer::Ptr *new_scalar_indexer,
+      fts::FtsFileOwner::Pointer *candidate = nullptr) = 0;
 
   virtual Status drop_scalar_index(
       const std::vector<std::string> &columns,
       SegmentMeta::Ptr *new_segment_meta,
-      InvertedIndexer::Ptr *new_scalar_indexer) = 0;
+      InvertedIndexer::Ptr *new_scalar_indexer,
+      fts::FtsFileOwner::Pointer *candidate = nullptr) = 0;
 
   virtual Status reload_scalar_index(
       const CollectionSchema &schema, const SegmentMeta::Ptr &segment_meta,

@@ -459,11 +459,12 @@ class MockSegment : public Segment {
   Status drop_vector_index(
       const std::string &column, SegmentMeta::Ptr *new_segmnet_meta,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *vector_indexers) override {
+          *vector_indexers,
+      fts::FtsFileOwner::Pointer *candidate) override {
     return Status::OK();
   }
 
-  Result<std::vector<fts::FtsFileOwner::Pointer>> prepare_vector_retirement(
+  Result<std::vector<fts::FtsFileOwner::Pointer>> prepare_index_retirement(
       const SegmentMeta &) override {
     return std::vector<fts::FtsFileOwner::Pointer>{};
   }
@@ -486,16 +487,18 @@ class MockSegment : public Segment {
     return true;
   }
 
-  Status create_scalar_index(
-      const std::vector<std::string> &columns,
-      const IndexParams::Ptr &index_params, SegmentMeta::Ptr *new_segment_meta,
-      InvertedIndexer::Ptr *new_scalar_indexer) override {
+  Status create_scalar_index(const std::vector<std::string> &columns,
+                             const IndexParams::Ptr &index_params,
+                             SegmentMeta::Ptr *new_segment_meta,
+                             InvertedIndexer::Ptr *new_scalar_indexer,
+                             fts::FtsFileOwner::Pointer *candidate) override {
     return Status::OK();
   }
 
   Status drop_scalar_index(const std::vector<std::string> &columns,
                            SegmentMeta::Ptr *new_segment_meta,
-                           InvertedIndexer::Ptr *new_scalar_indexer) override {
+                           InvertedIndexer::Ptr *new_scalar_indexer,
+                           fts::FtsFileOwner::Pointer *candidate) override {
     return Status::OK();
   }
 

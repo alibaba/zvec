@@ -216,7 +216,8 @@ class SegmentImpl : public Segment,
   Status drop_vector_index(
       const std::string &column, SegmentMeta::Ptr *new_segment_meta,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *vector_indexers) override;
+          *vector_indexers,
+      fts::FtsFileOwner::Pointer *candidate) override;
 
   Status reload_vector_index(
       const CollectionSchema &schema, const SegmentMeta::Ptr &new_segment_meta,
@@ -225,7 +226,7 @@ class SegmentImpl : public Segment,
       const std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           &quant_vector_indexers) override;
 
-  Result<std::vector<fts::FtsFileOwner::Pointer>> prepare_vector_retirement(
+  Result<std::vector<fts::FtsFileOwner::Pointer>> prepare_index_retirement(
       const SegmentMeta &replacement) override;
 
   bool vector_index_ready(const std::string &column,
@@ -236,11 +237,13 @@ class SegmentImpl : public Segment,
   Status create_scalar_index(const std::vector<std::string> &columns,
                              const IndexParams::Ptr &index_params,
                              SegmentMeta::Ptr *new_segment_meta,
-                             InvertedIndexer::Ptr *new_scalar_indexer) override;
+                             InvertedIndexer::Ptr *new_scalar_indexer,
+                             fts::FtsFileOwner::Pointer *candidate) override;
 
   Status drop_scalar_index(const std::vector<std::string> &columns,
                            SegmentMeta::Ptr *new_segment_meta,
-                           InvertedIndexer::Ptr *new_scalar_indexer) override;
+                           InvertedIndexer::Ptr *new_scalar_indexer,
+                           fts::FtsFileOwner::Pointer *candidate) override;
 
   Status reload_scalar_index(
       const CollectionSchema &schema, const SegmentMeta::Ptr &segment_meta,
@@ -451,6 +454,10 @@ class SegmentImpl : public Segment,
   bool finishing_memory_block_{false};
   std::vector<BaseForwardStore::Ptr> persist_stores_;
 
+  // Destroy native handles before releasing these pins. Reopened segments
+  // share pins for unchanged files across successive same-ID replacements.
+  std::unordered_map<std::string, fts::FtsFileOwner::Pointer>
+      index_file_owners_;
   // scalar index (uses segment-local doc ID)
   InvertedIndexer::Ptr invert_indexers_;
 
@@ -461,10 +468,6 @@ class SegmentImpl : public Segment,
   bool has_fts_{false};
 
   // vector index (uses block-local doc ID, each indexer starts from 0)
-  // Destroy native handles before releasing these pins. Reopened segments
-  // share pins for unchanged files across successive same-ID replacements.
-  std::unordered_map<std::string, fts::FtsFileOwner::Pointer>
-      vector_file_owners_;
   std::unordered_map<std::string, VectorColumnIndexer::Ptr>
       memory_vector_indexers_;
 
@@ -1997,8 +2000,8 @@ Status SegmentImpl::create_vector_index(
 
 Status SegmentImpl::drop_vector_index(
     const std::string &column, SegmentMeta::Ptr *segment_meta,
-    std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-        *vector_indexers) {
+    std::unordered_map<std::string, VectorColumnIndexer::Ptr> *vector_indexers,
+    fts::FtsFileOwner::Pointer *candidate) {
   auto field = collection_schema_->get_vector_field(column);
   auto new_segment_meta = std::make_shared<SegmentMeta>(*segment_meta_);
   new_segment_meta->remove_writing_forward_block();
@@ -2017,6 +2020,10 @@ Status SegmentImpl::drop_vector_index(
   std::string index_file_path = FileHelper::MakeVectorIndexPath(
       path_, column, segment_meta_->id(), block_id);
 
+  if (candidate) {
+    *candidate =
+        version_manager_->fts_retirement()->track(index_file_path, false, true);
+  }
   auto new_vector_indexer = std::make_shared<VectorColumnIndexer>(
       index_file_path, *field_with_default_index);
   vector_column_params::ReadOptions options{options_.enable_mmap_, true};
@@ -2049,38 +2056,42 @@ Status SegmentImpl::drop_vector_index(
 }
 
 Result<std::vector<fts::FtsFileOwner::Pointer>>
-SegmentImpl::prepare_vector_retirement(const SegmentMeta &replacement) {
+SegmentImpl::prepare_index_retirement(const SegmentMeta &replacement) {
   std::unique_lock lock(seg_mtx_);
   if (replacement.id() != id() || !version_manager_) {
     return tl::make_unexpected(
-        Status::InvalidArgument("Invalid vector retirement replacement"));
+        Status::InvalidArgument("Invalid index retirement replacement"));
   }
   std::vector<fts::FtsFileOwner::Pointer> retired;
   for (const auto &block : segment_meta_->persisted_blocks()) {
-    if (block.type() != BlockType::VECTOR_INDEX &&
-        block.type() != BlockType::VECTOR_INDEX_QUANTIZE) {
+    const bool directory = block.type() == BlockType::SCALAR_INDEX;
+    std::string path;
+    if (directory) {
+      path = FileHelper::MakeInvertIndexPath(seg_path_, block.id());
+    } else if (block.type() == BlockType::VECTOR_INDEX ||
+               block.type() == BlockType::VECTOR_INDEX_QUANTIZE) {
+      if (block.columns().size() != 1) {
+        return tl::make_unexpected(
+            Status::InternalError("Invalid vector block columns"));
+      }
+      path = block.type() == BlockType::VECTOR_INDEX
+                 ? FileHelper::MakeVectorIndexPath(
+                       seg_path_, block.columns()[0], block.id())
+                 : FileHelper::MakeQuantizeVectorIndexPath(
+                       seg_path_, block.columns()[0], block.id());
+    } else {
       continue;
     }
-    if (block.columns().size() != 1) {
-      return tl::make_unexpected(
-          Status::InternalError("Invalid vector block columns"));
-    }
-    const auto path = block.type() == BlockType::VECTOR_INDEX
-                          ? FileHelper::MakeVectorIndexPath(
-                                seg_path_, block.columns()[0], block.id())
-                          : FileHelper::MakeQuantizeVectorIndexPath(
-                                seg_path_, block.columns()[0], block.id());
-    auto &owner = vector_file_owners_[path];
+    auto &owner = index_file_owners_[path];
     if (!owner) {
-      // A segment sealed in this process may not have reopened its vector
-      // blocks. Pin those files here as well, including unchanged blocks.
-      owner = version_manager_->fts_retirement()->track(path, false, false);
+      // Segments sealed in this process also pin unchanged dependencies.
+      owner = version_manager_->fts_retirement()->track(path, directory, false);
     }
     const auto &blocks = replacement.persisted_blocks();
     const bool retained =
         std::any_of(blocks.begin(), blocks.end(), [&](const BlockMeta &next) {
           return next.type() == block.type() && next.id() == block.id() &&
-                 next.columns() == block.columns();
+                 (directory || next.columns() == block.columns());
         });
     if (!retained) {
       retired.push_back(owner);
@@ -2168,10 +2179,46 @@ bool SegmentImpl::all_vector_index_ready() const {
   return true;
 }
 
+namespace {
+Status SyncDirectoryTree(const std::filesystem::path &directory) {
+  // Copied RocksDB files need their own durability boundary. Sync every file
+  // with all mutable handles closed, then directories from children to parent.
+  std::error_code error;
+  Status status;
+  std::vector<std::filesystem::path> directories{directory};
+  std::filesystem::recursive_directory_iterator it(directory, error), end;
+  while (!error && it != end) {
+    const auto type = it->symlink_status(error);
+    if (error) {
+      break;
+    }
+    if (std::filesystem::is_directory(type)) {
+      directories.push_back(it->path());
+    } else if (std::filesystem::is_regular_file(type)) {
+      status = DurableFile::Sync(it->path().u8string());
+      CHECK_RETURN_STATUS(status);
+    } else {
+      return Status::NotSupported("Unexpected index dependency type");
+    }
+    it.increment(error);
+  }
+  if (error) {
+    return Status::InternalError("Cannot enumerate index dependencies: ",
+                                 error.message());
+  }
+  for (auto dir = directories.rbegin(); dir != directories.rend(); ++dir) {
+    status = DurableFile::SyncDirectory(dir->u8string());
+    CHECK_RETURN_STATUS(status);
+  }
+  return Status::OK();
+}
+}  // namespace
+
 Status SegmentImpl::create_scalar_index(const std::vector<std::string> &columns,
                                         const IndexParams::Ptr &index_params,
                                         SegmentMeta::Ptr *segment_meta,
-                                        InvertedIndexer::Ptr *scalar_indexer) {
+                                        InvertedIndexer::Ptr *scalar_indexer,
+                                        fts::FtsFileOwner::Pointer *candidate) {
   // validate
   std::vector<FieldSchema> fields;
   std::vector<std::string> field_names;
@@ -2216,6 +2263,10 @@ Status SegmentImpl::create_scalar_index(const std::vector<std::string> &columns,
   auto block_id = allocate_block_id();
   std::string new_invert_index_path =
       FileHelper::MakeInvertIndexPath(path_, id(), block_id);
+  if (candidate) {
+    *candidate = version_manager_->fts_retirement()->track(
+        new_invert_index_path, true, true);
+  }
 
   Status s;
   InvertedIndexer::Ptr new_scalar_indexer{nullptr};
@@ -2296,14 +2347,22 @@ Status SegmentImpl::create_scalar_index(const std::vector<std::string> &columns,
   new_segment_meta->add_persisted_block(block);
 
   *segment_meta = new_segment_meta;
-  *scalar_indexer = new_scalar_indexer;
+  if (candidate) {
+    // Close the private mutable DB before syncing it and opening the
+    // read-only replacement. Only the file owner crosses the commit.
+    new_scalar_indexer.reset();
+    return SyncDirectoryTree(
+        ailego::FileHelper::PathFromUtf8(new_invert_index_path));
+  }
+  *scalar_indexer = std::move(new_scalar_indexer);
 
   return Status::OK();
 }
 
 Status SegmentImpl::drop_scalar_index(const std::vector<std::string> &columns,
                                       SegmentMeta::Ptr *segment_meta,
-                                      InvertedIndexer::Ptr *scalar_indexer) {
+                                      InvertedIndexer::Ptr *scalar_indexer,
+                                      fts::FtsFileOwner::Pointer *candidate) {
   // validate
   for (const auto &column : columns) {
     auto field = collection_schema_->get_field(column);
@@ -2343,6 +2402,10 @@ Status SegmentImpl::drop_scalar_index(const std::vector<std::string> &columns,
   auto block_id = allocate_block_id();
   std::string new_invert_index_path =
       FileHelper::MakeInvertIndexPath(path_, id(), block_id);
+  if (candidate) {
+    *candidate = version_manager_->fts_retirement()->track(
+        new_invert_index_path, true, true);
+  }
   auto s = invert_indexers_->create_snapshot(new_invert_index_path);
   CHECK_RETURN_STATUS(s);
 
@@ -2370,7 +2433,14 @@ Status SegmentImpl::drop_scalar_index(const std::vector<std::string> &columns,
   new_segment_meta->add_persisted_block(block);
 
   *segment_meta = new_segment_meta;
-  *scalar_indexer = new_scalar_indexer;
+  if (candidate) {
+    // Close the private mutable DB before syncing it and opening the
+    // read-only replacement. Only the file owner crosses the commit.
+    new_scalar_indexer.reset();
+    return SyncDirectoryTree(
+        ailego::FileHelper::PathFromUtf8(new_invert_index_path));
+  }
+  *scalar_indexer = std::move(new_scalar_indexer);
 
   return Status::OK();
 }
@@ -3881,34 +3951,8 @@ Result<Segment::PreparedColumnChange> SegmentImpl::prepare_column_change(
   status = candidate->close();
   CHECK_RETURN_STATUS_EXPECTED(status);
   candidate.reset();
-  // Copied RocksDB files need their own durability boundary. Sync every file
-  // with all mutable handles closed, then directories from children to parent.
-  std::vector<std::filesystem::path> directories{directory};
-  std::filesystem::recursive_directory_iterator it(directory, error), end;
-  while (!error && it != end) {
-    const auto type = it->symlink_status(error);
-    if (error) {
-      break;
-    }
-    if (std::filesystem::is_directory(type)) {
-      directories.push_back(it->path());
-    } else if (std::filesystem::is_regular_file(type)) {
-      status = DurableFile::Sync(it->path().u8string());
-      CHECK_RETURN_STATUS_EXPECTED(status);
-    } else {
-      return tl::make_unexpected(
-          Status::NotSupported("Unexpected column dependency type"));
-    }
-    it.increment(error);
-  }
-  if (error) {
-    return tl::make_unexpected(Status::InternalError(
-        "Cannot enumerate column dependencies: ", error.message()));
-  }
-  for (auto dir = directories.rbegin(); dir != directories.rend(); ++dir) {
-    status = DurableFile::SyncDirectory(dir->u8string());
-    CHECK_RETURN_STATUS_EXPECTED(status);
-  }
+  status = SyncDirectoryTree(directory);
+  CHECK_RETURN_STATUS_EXPECTED(status);
   status = DurableFile::SyncDirectory(path_);
   CHECK_RETURN_STATUS_EXPECTED(status);
   auto opened = Segment::Open(path_, *changed_schema, *metadata, id_map_,
@@ -4922,6 +4966,11 @@ Status SegmentImpl::load_scalar_index_blocks(bool create) {
                                        invert_path,
                                        "]: ", open_status.message());
         }
+        if (version_manager_) {
+          index_file_owners_[invert_path] =
+              version_manager_->fts_retirement()->track(invert_path, true,
+                                                        false);
+        }
         return Status::OK();
       }
     }
@@ -4978,7 +5027,7 @@ Status SegmentImpl::load_vector_index_blocks() {
       auto vector_indexer =
           std::make_shared<VectorColumnIndexer>(index_path, new_field_params);
       if (version_manager_) {
-        vector_file_owners_[index_path] =
+        index_file_owners_[index_path] =
             version_manager_->fts_retirement()->track(index_path, false, false);
       }
       auto s = vector_indexer->open(vector_column_params::ReadOptions{

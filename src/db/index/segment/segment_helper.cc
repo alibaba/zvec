@@ -1130,19 +1130,21 @@ Status SegmentHelper::ExecuteCreateScalarIndexTask(
     CreateScalarIndexTask &task) {
   return task.input_segment_->create_scalar_index(
       task.columns_to_build_scalar_index_, task.index_params_,
-      &task.output_segment_meta_, &task.output_scalar_indexer_);
+      &task.output_segment_meta_, &task.output_scalar_indexer_,
+      task.durable_ ? &task.candidate_ : nullptr);
 }
 
 Status SegmentHelper::ExecuteDropVectorIndexTask(DropVectorIndexTask &task) {
   return task.input_segment_->drop_vector_index(
       task.column_to_drop_vector_index_, &task.output_segment_meta_,
-      &task.output_vector_indexers_);
+      &task.output_vector_indexers_,
+      task.durable_ ? &task.candidate_ : nullptr);
 }
 
 Status SegmentHelper::ExecuteDropScalarIndexTask(DropScalarIndexTask &task) {
   return task.input_segment_->drop_scalar_index(
       task.columns_to_drop_scalar_index_, &task.output_segment_meta_,
-      &task.output_scalar_indexer_);
+      &task.output_scalar_indexer_, task.durable_ ? &task.candidate_ : nullptr);
 }
 
 }  // namespace zvec
