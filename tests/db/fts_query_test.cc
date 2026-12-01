@@ -492,6 +492,7 @@ TEST_F(FtsQueryTest, ConcurrentReadsNeverObserveAPartialReplacement) {
   ASSERT_TRUE(col) << col.error().message();
   std::vector<Doc> docs{MakeDoc(1, "one", "shared first")};
   ASSERT_TRUE((*col)->insert(docs)->front().ok());
+  ASSERT_TRUE((*col)->optimize().ok());
   SearchQuery query;
   query.target_.field_name_ = "content";
   FtsClause clause;
@@ -506,6 +507,9 @@ TEST_F(FtsQueryTest, ConcurrentReadsNeverObserveAPartialReplacement) {
       ASSERT_TRUE(result) << result.error().message();
       ASSERT_EQ(1u, result->size());
       EXPECT_EQ("pk_1", result->front()->pk_ref());
+      auto fetched = (*col)->fetch({"pk_1"});
+      ASSERT_TRUE(fetched && fetched->at("pk_1"));
+      EXPECT_EQ("pk_1", fetched->at("pk_1")->pk_ref());
     }
   });
   while (!started.load()) {

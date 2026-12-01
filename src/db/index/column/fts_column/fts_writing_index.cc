@@ -342,8 +342,11 @@ Status FtsWritingIndex::publish_flush() {
   }
   io_stats_.flush_output_bytes += (*run)->descriptor().file_size;
   io_stats_.flush_spools.add((*run)->spool_stats());
-  runs_.push_back(std::move(*run));
-  frozen_.reset();
+  {
+    std::unique_lock lock(roots_mtx_);
+    runs_.push_back(std::move(*run));
+    frozen_.reset();
+  }
   ++flush_count_;
   return Status::OK();
 }
@@ -376,9 +379,12 @@ Status FtsWritingIndex::freeze() {
   if (!first_field) {
     return first_field.error();
   }
-  frozen_ = std::move(active_);
-  active_ = std::move(*next);
-  active_begin_ += frozen_->rows();
+  {
+    std::unique_lock lock(roots_mtx_);
+    frozen_ = std::move(active_);
+    active_ = std::move(*next);
+    active_begin_ += frozen_->rows();
+  }
   return start_flush();
 }
 
@@ -451,8 +457,11 @@ Status FtsWritingIndex::publish_merge() {
   }
   io_stats_.merge_output_bytes += (*merged)->descriptor().file_size;
   io_stats_.merge_spools.add((*merged)->spool_stats());
-  *first = std::move(*merged);
-  runs_.erase(first + 1, first + merge_size_);
+  {
+    std::unique_lock lock(roots_mtx_);
+    *first = std::move(*merged);
+    runs_.erase(first + 1, first + merge_size_);
+  }
   ++merge_count_;
   retirement_->retry();
   return Status::OK();
@@ -468,6 +477,7 @@ Status FtsWritingIndex::flush() {
 
 Result<FtsColumnIndexerPtr> FtsWritingIndex::reader(
     const std::string &field) const {
+  std::shared_lock lock(roots_mtx_);
   const auto found =
       std::find_if(fields_.begin(), fields_.end(),
                    [&](const auto &f) { return f->name() == field; });

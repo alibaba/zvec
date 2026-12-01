@@ -3,6 +3,7 @@
 #pragma once
 
 #include <future>
+#include <shared_mutex>
 #include "fts_active_buffer.h"
 #include "fts_indexer.h"
 #include "fts_run.h"
@@ -92,6 +93,9 @@ class FtsWritingIndex {
                 FtsWriteBudget::Part part, Job *job, uint64_t temporary_bytes);
   Status start_flush();
 
+  // Protects root replacement while readers capture the previously published
+  // rows. Tokenization, run encoding, retirement and waits do not hold it.
+  mutable std::shared_mutex roots_mtx_;
   std::string directory_;
   uint32_t segment_{0}, block_{0}, active_begin_{0};
   bool mmap_{false};

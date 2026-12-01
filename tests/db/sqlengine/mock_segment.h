@@ -552,15 +552,15 @@ class MockSegment : public Segment {
     return Status::OK();
   }
 
-  Status insert(Doc &doc) override {
+  Status insert(Doc &doc, PublicationLock * = nullptr) override {
     return Status::OK();
   }
 
-  Status upsert(Doc &doc) override {
+  Status upsert(Doc &doc, PublicationLock * = nullptr) override {
     return Status::OK();
   }
 
-  Status update(Doc &doc) override {
+  Status update(Doc &doc, PublicationLock * = nullptr) override {
     return Status::OK();
   }
 

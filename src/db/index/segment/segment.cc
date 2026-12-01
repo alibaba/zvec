@@ -153,11 +153,11 @@ class SegmentImpl : public Segment,
 
   bool has_record() override;
 
-  Status insert(Doc &doc) override;
+  Status insert(Doc &doc, PublicationLock *publication) override;
 
-  Status update(Doc &doc) override;
+  Status update(Doc &doc, PublicationLock *publication) override;
 
-  Status upsert(Doc &doc) override;
+  Status upsert(Doc &doc, PublicationLock *publication) override;
 
   Status Delete(const std::string &pk) override;
 
@@ -373,7 +373,9 @@ class SegmentImpl : public Segment,
   Status retire_legacy_upsert_rows(const std::unordered_set<std::string> &keys,
                                    uint64_t first_replayed_id);
   Status internal_delete(const Doc &doc);
-  Status prepare_append(Doc &doc, bool replay);
+  Status prepare_append(Doc &doc, bool replay,
+                        PublicationLock *segment = nullptr,
+                        PublicationLock *collection = nullptr);
   Status apply_logged(Doc &doc);
 
   Status recover(const std::function<void(uint64_t)> &on_replayed);
@@ -1034,10 +1036,31 @@ Status SegmentImpl::insert_vector_indexer(Doc &doc) {
   return Status::OK();
 }
 
-Status SegmentImpl::prepare_append(Doc &doc, bool replay) {
+Status SegmentImpl::prepare_append(Doc &doc, bool replay,
+                                   PublicationLock *segment,
+                                   PublicationLock *collection) {
+  auto prepare = [&](auto &&work) -> Status {
+    if (!collection || !writing_fts_) {
+      return work();
+    }
+    // Schema and writer serialization still pin this writer. Readers can use
+    // the published roots and forward rows while the next row is private.
+    segment->unlock();
+    collection->unlock();
+    auto result = work();
+    collection->lock();
+    segment->lock();
+    return result;
+  };
   if (!replay && (finishing_memory_block_ || ready_for_dump_block() ||
                   (writing_fts_ && wal_file_ &&
                    writing_fts_->needs_checkpoint(wal_file_->size_bytes())))) {
+    if (collection && writing_fts_) {
+      // Finish all run I/O before switching forward components or publishing
+      // the checkpoint. These later steps change the visible segment state.
+      auto status = prepare([&] { return writing_fts_->flush(); });
+      CHECK_RETURN_STATUS(status);
+    }
     auto status = flush_unsafe();
     CHECK_RETURN_STATUS(status);
   }
@@ -1067,7 +1090,7 @@ Status SegmentImpl::prepare_append(Doc &doc, bool replay) {
     auto s = init_memory_components();
     CHECK_RETURN_STATUS(s);
   }
-  return prepare_fts_document(doc);
+  return prepare([&] { return prepare_fts_document(doc); });
 }
 
 Status SegmentImpl::internal_insert(Doc &doc) {
@@ -1147,8 +1170,8 @@ Status SegmentImpl::apply_logged(Doc &doc) {
   return status;
 }
 
-Status SegmentImpl::insert(Doc &doc) {
-  std::lock_guard lock(seg_mtx_);
+Status SegmentImpl::insert(Doc &doc, PublicationLock *publication) {
+  PublicationLock lock(seg_mtx_);
 
   auto existing = id_map_->lookup(doc.pk_ref());
   if (!existing) {
@@ -1162,13 +1185,13 @@ Status SegmentImpl::insert(Doc &doc) {
   doc.set_operator(Operator::INSERT);
 
   // append WAL
-  auto s = prepare_append(doc, false);
+  auto s = prepare_append(doc, false, &lock, publication);
   CHECK_RETURN_STATUS(s);
   return apply_logged(doc);
 }
 
-Status SegmentImpl::update(Doc &doc) {
-  std::lock_guard lock(seg_mtx_);
+Status SegmentImpl::update(Doc &doc, PublicationLock *publication) {
+  PublicationLock lock(seg_mtx_);
   auto existing = id_map_->lookup(doc.pk_ref());
   if (!existing) {
     return existing.error();
@@ -1182,13 +1205,13 @@ Status SegmentImpl::update(Doc &doc) {
   doc.set_operator(Operator::UPDATE);
 
   // append WAL
-  auto s = prepare_append(doc, false);
+  auto s = prepare_append(doc, false, &lock, publication);
   CHECK_RETURN_STATUS(s);
   return apply_logged(doc);
 }
 
-Status SegmentImpl::upsert(Doc &doc) {
-  std::lock_guard lock(seg_mtx_);
+Status SegmentImpl::upsert(Doc &doc, PublicationLock *publication) {
+  PublicationLock lock(seg_mtx_);
 
   // Resolve replacement once, under writer exclusion. Replay must not infer
   // the old document from an IDMap that could already contain later writes.
@@ -1202,7 +1225,7 @@ Status SegmentImpl::upsert(Doc &doc) {
   } else {
     doc.set_operator(Operator::INSERT);
   }
-  auto s = prepare_append(doc, false);
+  auto s = prepare_append(doc, false, &lock, publication);
   if (s.ok()) {
     s = apply_logged(doc);
   }

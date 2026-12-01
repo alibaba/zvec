@@ -321,6 +321,7 @@ class ActiveReader final : public FtsSegmentReader {
   ActiveReader(std::shared_ptr<Data> data, uint32_t field)
       : data_(std::move(data)),
         field_(field),
+        empty_(data_->rows == 0),
         scorer_(std::make_shared<BM25Scorer>()) {
     const auto &stats = data_->fields[field_].stats;
     scorer_->update_stats(stats.scoring_documents, stats.total_tokens);
@@ -332,6 +333,11 @@ class ActiveReader final : public FtsSegmentReader {
     return true;
   }
   Result<FtsReadTerm::Ptr> lookup(std::string_view key) const override {
+    // The first reservation may initialize or roll back an empty hash table
+    // concurrently with readers of the previously published empty root.
+    if (empty_) {
+      return FtsReadTerm::Ptr{};
+    }
     auto *entry = data_->find(field_, key, Data::hash_key(field_, key));
     if (!entry) {
       return FtsReadTerm::Ptr{};
@@ -342,6 +348,7 @@ class ActiveReader final : public FtsSegmentReader {
  private:
   std::shared_ptr<Data> data_;
   uint32_t field_;
+  bool empty_;
   BM25ScorerPtr scorer_;
 };
 

@@ -16,6 +16,8 @@
 
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -187,11 +189,15 @@ class Segment {
                                   const FtsIndexer::Ptr &new_fts_indexer) = 0;
 
   // ---- Data operations ----------------------------------------------------
-  virtual Status insert(Doc &doc) = 0;
+  // Collection writers remain serialized while FTS prepares an invisible row.
+  // When supplied, the publication lock can be released during that work and
+  // reacquired before WAL, deletion, PK and row publication.
+  using PublicationLock = std::unique_lock<std::shared_mutex>;
+  virtual Status insert(Doc &doc, PublicationLock *publication = nullptr) = 0;
 
-  virtual Status upsert(Doc &doc) = 0;
+  virtual Status upsert(Doc &doc, PublicationLock *publication = nullptr) = 0;
 
-  virtual Status update(Doc &doc) = 0;
+  virtual Status update(Doc &doc, PublicationLock *publication = nullptr) = 0;
 
   // NOLINTNEXTLINE(readability-identifier-naming): 'delete' is a keyword
   virtual Status Delete(const std::string &pk) = 0;

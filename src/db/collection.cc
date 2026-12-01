@@ -313,11 +313,7 @@ class CollectionImpl : public Collection {
   // Called via Impl::release_slot when an iterator is closed or destroyed.
   void decrement_active_iterators();
 
-  Status handle_upsert(Doc &doc);
-
-  Status handle_update(Doc &doc);
-
-  Status handle_insert(Doc &doc);
+  Status handle_update(Doc &doc, Segment::PublicationLock *publication);
 
   Status internal_fetch_by_doc(const Doc &doc, Doc::Ptr *doc_out);
 
@@ -362,6 +358,9 @@ class CollectionImpl : public Collection {
   int active_iterators_{0};
   // Signalled when the count reaches zero; close_internal waits on it.
   std::condition_variable_any iterator_cv_;
+  // Writers serialize even when preparing FTS input outside the short
+  // publication critical section. Lock order: schema, batch, write, segment.
+  std::mutex write_batch_mtx_;
   mutable std::shared_mutex write_mtx_;
   // Serializes maintenance operations (optimize, schema DDL, close and
   // destroy) without holding schema_handle_mtx_, so a maintenance
@@ -2006,21 +2005,14 @@ Status CollectionImpl::internal_fetch_by_doc(const Doc &doc,
   return Status::OK();
 }
 
-Status CollectionImpl::handle_upsert(Doc &doc) {
-  return writing_segment_->upsert(doc);
-}
-
-Status CollectionImpl::handle_update(Doc &doc) {
+Status CollectionImpl::handle_update(Doc &doc,
+                                     Segment::PublicationLock *publication) {
   Doc::Ptr old_doc{nullptr};
   auto s = internal_fetch_by_doc(doc, &old_doc);
   CHECK_RETURN_STATUS(s);
 
   old_doc->merge(doc);
-  return writing_segment_->update(*old_doc);
-}
-
-Status CollectionImpl::handle_insert(Doc &doc) {
-  return writing_segment_->insert(doc);
+  return writing_segment_->update(*old_doc, publication);
 }
 
 Result<WriteResults> CollectionImpl::write_impl(std::vector<Doc> &docs,
@@ -2037,8 +2029,7 @@ Result<WriteResults> CollectionImpl::write_impl(std::vector<Doc> &docs,
     CHECK_RETURN_STATUS_EXPECTED(s);
   }
 
-  // TODO: The granularity of the write_lock is too coarse.
-  std::lock_guard write_lock(write_mtx_);
+  std::lock_guard writer(write_batch_mtx_);
   CHECK_RETURN_STATUS_EXPECTED(check_write_state());
 
   WriteResults results;
@@ -2050,6 +2041,7 @@ Result<WriteResults> CollectionImpl::write_impl(std::vector<Doc> &docs,
   }
 
   for (auto &&doc : docs) {
+    Segment::PublicationLock publication(write_mtx_);
     if (need_switch_to_new_segment()) {
       auto s = switch_to_new_segment_for_writing();
       CHECK_RETURN_STATUS_EXPECTED(s);
@@ -2059,13 +2051,13 @@ Result<WriteResults> CollectionImpl::write_impl(std::vector<Doc> &docs,
 
     switch (mode) {
       case WriteMode::UPSERT:
-        s = handle_upsert(doc);
+        s = writing_segment_->upsert(doc, &publication);
         break;
       case WriteMode::UPDATE:
-        s = handle_update(doc);
+        s = handle_update(doc, &publication);
         break;
       case WriteMode::INSERT:
-        s = handle_insert(doc);
+        s = writing_segment_->insert(doc, &publication);
         break;
       default:
         s = Status::InvalidArgument("Invalid write mode");
@@ -2288,7 +2280,7 @@ Result<WriteResults> CollectionImpl::delete_(
   CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
   CHECK_CLOSED_RETURN_STATUS_EXPECTED(closed_, false);
 
-  // TODO: The granularity of the write_lock is too coarse.
+  std::lock_guard writer(write_batch_mtx_);
   std::lock_guard write_lock(write_mtx_);
   CHECK_RETURN_STATUS_EXPECTED(check_write_state());
   WriteResults results;
@@ -2317,6 +2309,7 @@ Status CollectionImpl::delete_by_filter(const std::string &filter) {
   query.output_fields_ = std::vector<std::string>{};
   query.include_doc_id_ = true;
 
+  std::lock_guard writer(write_batch_mtx_);
   // The matched set decides what gets deleted, so it must reflect one
   // collection state: hold write_mtx_ shared across the scan to exclude
   // concurrent write batches. Plain queries tolerate a mid-write view and skip
@@ -2619,7 +2612,7 @@ Result<DocPtrList> CollectionImpl::query_unsafe(
   CHECK_RETURN_STATUS_EXPECTED(s);
 
   auto segments = get_all_segments_unsafe();
-  if (!version_manager_->use_fts_runs()) {
+  if (!query.target_.get_fts_clause()) {
     write_lock.unlock();
   }
   if (segments.empty()) {
@@ -2687,7 +2680,9 @@ Result<DocPtrList> CollectionImpl::query_unsafe(const MultiQuery &query) const {
   }
 
   auto segments = get_all_segments_unsafe();
-  if (!version_manager_->use_fts_runs()) {
+  if (std::none_of(
+          query.queries.begin(), query.queries.end(),
+          [](const auto &sub) { return sub.target_.get_fts_clause(); })) {
     write_lock.unlock();
   }
   if (segments.empty()) {
@@ -2755,9 +2750,7 @@ Result<GroupResults> CollectionImpl::group_by_query(
   std::shared_lock write_lock(write_mtx_);
   CHECK_RETURN_STATUS_EXPECTED(check_write_state());
   auto segments = get_all_segments_unsafe();
-  if (!version_manager_->use_fts_runs()) {
-    write_lock.unlock();
-  }
+  write_lock.unlock();
   if (segments.empty()) {
     return GroupResults();
   }
@@ -2785,32 +2778,30 @@ Result<DocPtrMap> CollectionImpl::fetch(
   std::shared_lock write_lock(write_mtx_);
   CHECK_RETURN_STATUS_EXPECTED(check_write_state());
   auto segments = get_all_segments_unsafe();
-  if (!version_manager_->use_fts_runs()) {
-    write_lock.unlock();
+  // Resolve IDs and owning segments at one publication point. Replacements
+  // append a new row, so these immutable old IDs can be fetched afterwards.
+  std::vector<std::pair<Segment::Ptr, uint64_t>> resolved;
+  resolved.reserve(pks.size());
+  for (const auto &pk : pks) {
+    uint64_t doc_id = 0;
+    Segment::Ptr segment;
+    if (id_map_->has(pk, &doc_id) && !delete_store_->is_deleted(doc_id)) {
+      segment = local_segment_by_doc_id(doc_id, segments);
+      if (!segment) {
+        LOG_WARN("doc_id: %zu segment not found", (size_t)doc_id);
+      }
+    }
+    resolved.emplace_back(std::move(segment), doc_id);
   }
+  write_lock.unlock();
 
   DocPtrMap results;
-
-  for (auto &pk : pks) {
-    uint64_t doc_id;
-    bool has = id_map_->has(pk, &doc_id);
-    if (!has) {
-      results.insert({pk, nullptr});
-      continue;
-    }
-    if (delete_store_->is_deleted(doc_id)) {
-      results.insert({pk, nullptr});
-      continue;
-    }
-    auto segment = local_segment_by_doc_id(doc_id, segments);
-    if (!segment) {
-      LOG_WARN("doc_id: %zu segment not found", (size_t)doc_id);
-      results.insert({pk, nullptr});
-      continue;
-    }
-    results.insert({pk, segment->fetch(doc_id, output_fields, include_vector)});
+  for (size_t i = 0; i < pks.size(); ++i) {
+    auto &[segment, doc_id] = resolved[i];
+    results.emplace(
+        pks[i], segment ? segment->fetch(doc_id, output_fields, include_vector)
+                        : nullptr);
   }
-
   return results;
 }
 
