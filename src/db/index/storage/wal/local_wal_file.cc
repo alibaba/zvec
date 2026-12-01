@@ -288,6 +288,29 @@ Result<WalReadResult> LocalWalFile::next_checked() {
     fts::format::Decoder decoder(std::string_view(bytes, header_size));
     length = decoder.u32();
     if (decoder.u32() != ~length) {
+      // A crash can persist an extended file size before the appended sector.
+      // Check the entire suffix so a zero hole before a later frame stays
+      // fatal.
+      if (std::string_view(bytes, header_size).find_first_not_of('\0') ==
+          std::string_view::npos) {
+        char tail[4096];
+        size_t left = remaining - header_size;
+        while (left) {
+          const size_t count = std::min(left, sizeof(tail));
+          if (file_.read(tail, count) != count) {
+            return tl::make_unexpected(
+                Status::InternalError("Short WAL tail read"));
+          }
+          if (std::string_view(tail, count).find_first_not_of('\0') !=
+              std::string_view::npos) {
+            break;
+          }
+          left -= count;
+        }
+        if (!left) {
+          return truncated();
+        }
+      }
       return tl::make_unexpected(
           Status::InternalError("Invalid WAL frame length"));
     }

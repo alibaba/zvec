@@ -186,6 +186,43 @@ TEST_F(WalFileTest, EpochReaderSeparatesTailDamageFromChecksumFailure) {
   EXPECT_EQ(0, wal->remove());
 }
 
+TEST_F(WalFileTest, EpochReaderRepairsOnlyAnEntirelyZeroSuffix) {
+  const std::string path = "zero-tail.epoch";
+  WalOptions options;
+  options.epoch = 7;
+  options.create_new = true;
+  auto wal = WalFile::Create(path);
+  ASSERT_EQ(0, wal->open(options));
+  ASSERT_EQ(0, wal->append("committed"));
+  ASSERT_EQ(0, wal->close());
+  ailego::File file;
+  ASSERT_TRUE(file.open(path, false));
+  const auto valid_size = file.size();
+  const std::string zeros(9000, '\0');
+  ASSERT_EQ(zeros.size(), file.write(valid_size, zeros.data(), zeros.size()));
+  ASSERT_EQ(1u, file.write(valid_size + zeros.size(), "x", 1));
+  file.close();
+  options.create_new = false;
+  ASSERT_EQ(0, wal->open(options));
+  ASSERT_EQ(0, wal->prepare_for_read());
+  ASSERT_EQ("committed", wal->next());
+  EXPECT_FALSE(wal->next_checked());
+  EXPECT_FALSE(wal->discard_truncated_tail().ok());
+  ASSERT_EQ(0, wal->close());
+  ASSERT_TRUE(file.open(path, false));
+  ASSERT_TRUE(file.truncate(valid_size + zeros.size()));
+  file.close();
+  ASSERT_EQ(0, wal->open(options));
+  ASSERT_EQ(0, wal->prepare_for_read());
+  ASSERT_EQ("committed", wal->next());
+  auto tail = wal->next_checked();
+  ASSERT_TRUE(tail);
+  EXPECT_EQ(WalReadResult::State::kTruncatedTail, tail->state);
+  EXPECT_TRUE(wal->discard_truncated_tail().ok());
+  EXPECT_EQ(valid_size, wal->size_bytes());
+  EXPECT_EQ(0, wal->remove());
+}
+
 TEST_F(WalFileTest, TestGeneral) {
   std::string dir_path = "./";
   SegmentID segment_id = 0;
