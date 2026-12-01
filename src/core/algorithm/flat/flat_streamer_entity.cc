@@ -1110,9 +1110,6 @@ int FlatStreamerEntity::get_vector_by_key(
 int FlatStreamerEntity::get_vectors_by_key(
     const uint64_t *keys, uint32_t count,
     std::vector<IndexStorage::MemoryBlock> &blocks) const {
-  if (ailego::MemoryLimitPool::get_instance().capacity() &&
-      count > blocks.capacity())
-    return IndexError_NoMemory;
   return get_vectors_by_key_impl(keys, count, blocks);
 }
 int FlatStreamerEntity::get_vectors_by_key(
@@ -1154,9 +1151,6 @@ int FlatStreamerEntity::get_directory_vectors(
     const uint64_t *keys, uint32_t count,
     std::vector<IndexStorage::MemoryBlock> &blocks,
     const ProviderDirectory &directory, ReusableReadScratch *scratch) const {
-  if (ailego::MemoryLimitPool::get_instance().capacity() &&
-      count > blocks.capacity())
-    return IndexError_NoMemory;
   return get_directory_vectors_impl(keys, count, blocks, directory, scratch);
 }
 int FlatStreamerEntity::get_directory_vectors(
@@ -1179,7 +1173,7 @@ int FlatStreamerEntity::get_directory_vectors_impl(
     return IndexError_NotImplemented;
   for (uint32_t i = 0; i < count; ++i)
     if (keys[i] >= view.count) return IndexError_NotImplemented;
-  blocks.resize(count);
+  IndexProvider::resize_blocks(blocks, count);
   IndexStorage::MemoryBlock arena;
   size_t stride = 0;
   if (scratch && count)
@@ -1214,9 +1208,6 @@ int FlatStreamerEntity::get_vector_snapshots(
     const uint64_t *keys, uint32_t count,
     std::vector<IndexStorage::MemoryBlock> &blocks,
     ReusableReadScratch &scratch) const {
-  if (ailego::MemoryLimitPool::get_instance().capacity() &&
-      count > blocks.capacity())
-    return IndexError_NoMemory;
   return get_vectors_by_key_impl(keys, count, blocks, &scratch);
 }
 
@@ -1309,7 +1300,7 @@ int FlatStreamerEntity::get_vectors_by_key_impl(
     }
   }
 
-  blocks.resize(count);
+  IndexProvider::resize_blocks(blocks, count);
   IndexStorage::MemoryBlock arena;
   const size_t bytes = index_meta_.element_size();
   size_t stride = 0;

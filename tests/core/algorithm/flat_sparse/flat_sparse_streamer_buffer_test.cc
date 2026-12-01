@@ -180,6 +180,71 @@ TEST_F(FlatSparseStreamerTest, PreparedAddCancelsBeforePublishAndReusesGap) {
   }
 }
 
+TEST_F(FlatSparseStreamerTest, NonPositionalKeysSurviveReopenWithoutIdMap) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(64U << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  Params params;
+  params.set(PARAM_FLAT_USE_ID_MAP, false);
+  auto streamer = IndexFactory::CreateStreamer("FlatSparseStreamer");
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_EQ(0, storage->init({}));
+  const auto path = dir_ + "nonpositional";
+  constexpr uint64_t key = UINT64_C(1) << 40;
+  const IndexQueryMeta qmeta(IndexMeta::MT_SPARSE, IndexMeta::DT_FP32);
+  uint32_t indices[32];
+  float values[32];
+  for (uint32_t i = 0; i < 32; ++i) {
+    indices[i] = i * 12345;
+    values[i] = i + 0.25f;
+  }
+  for (bool create : {true, false}) {
+    ASSERT_EQ(0, storage->open(path, create));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto context = streamer->create_context();
+    if (create)
+      ASSERT_EQ(0,
+                streamer->add_impl(key, 32, indices, values, qmeta, context));
+    ASSERT_EQ(IndexError_Duplicate,
+              streamer->add_impl(key, 32, indices, values, qmeta, context));
+    auto provider = streamer->create_sparse_provider();
+    ASSERT_NE(nullptr, provider);
+    ASSERT_EQ(1u, provider->count());
+    IndexSparseDocument doc;
+    ASSERT_EQ(0, provider->get_sparse_vector(key, doc));
+    EXPECT_EQ(32u, doc.sparse_count());
+    EXPECT_EQ(std::string(reinterpret_cast<char *>(indices), sizeof(indices)),
+              doc.sparse_indices());
+    EXPECT_EQ(std::string(reinterpret_cast<char *>(values), sizeof(values)),
+              doc.sparse_values());
+    std::string decoded_indices, decoded_values;
+    uint32_t count = 0;
+    ASSERT_EQ(0, provider->get_sparse_vector(key, &count, &decoded_indices,
+                                             &decoded_values));
+    EXPECT_EQ(doc.sparse_indices(), decoded_indices);
+    EXPECT_EQ(doc.sparse_values(), decoded_values);
+    {
+      MemoryReservation pressure;
+      pressure.add(pool.available());
+      ASSERT_EQ(0, streamer->get_sparse_doc_count(&count));
+      EXPECT_EQ(1u, count);
+    }
+    if (!create) {
+      ASSERT_EQ(0, streamer->add_with_id_impl(0, 32, indices, values, qmeta,
+                                              context));
+      EXPECT_EQ(IndexError_NoExist, streamer->get_sparse_vector(key, doc));
+      EXPECT_EQ(0, streamer->get_sparse_vector(0, doc));
+    }
+    ASSERT_EQ(0, streamer->flush(0));
+    provider.reset();
+    context.reset();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
 TEST_F(FlatSparseStreamerTest, TestGeneral) {
   IndexStreamer::Pointer write_streamer =
       IndexFactory::CreateStreamer("FlatSparseStreamer");

@@ -68,6 +68,10 @@ class ProximaEngineHelper {
         std::vector<core::IndexStorage::MemoryBlock> &blocks) const override {
       return source_->get_vectors(keys, count, blocks);
     }
+    int get_vectors(const uint64_t *keys, uint32_t count,
+                    VectorBlocks &blocks) const override {
+      return source_->get_vectors(keys, count, blocks);
+    }
     const std::string &owner_class() const override {
       return source_->owner_class();
     }
@@ -84,9 +88,8 @@ class ProximaEngineHelper {
       auto &sparse_vector_buffer = std::get<core_interface::SparseVectorBuffer>(
           vector_data_buffer.vector_buffer);
       return vector_column_params::VectorDataBuffer{
-          vector_column_params::SparseVectorBuffer{
-              std::move(sparse_vector_buffer.indices),
-              std::move(sparse_vector_buffer.values)}};
+          vector_column_params::SparseVectorBuffer(
+              std::move(sparse_vector_buffer))};
     }
     auto &dense_vector_buffer = std::get<core_interface::DenseVectorBuffer>(
         vector_data_buffer.vector_buffer);

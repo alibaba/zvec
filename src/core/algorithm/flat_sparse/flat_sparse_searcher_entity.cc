@@ -134,7 +134,7 @@ int FlatSparseSearcherEntity::unload() {
 FlatSparseSearcherEntity::Pointer FlatSparseSearcherEntity::clone() const {
   auto entity = new (std::nothrow)
       FlatSparseSearcherEntity(meta_, sparse_data_chunk_, sparse_offset_chunk_,
-                               keys_chunk_, mapping_chunk_);
+                               keys_chunk_, mapping_chunk_, sparse_unit_size_);
   return FlatSparseSearcherEntity::Pointer(entity);
 }
 

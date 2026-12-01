@@ -325,6 +325,61 @@ TEST_F(IvfRabitqStreamerTest, TestParamValidation) {
   EXPECT_EQ(0, init_streamer(search_params));
 }
 
+TEST_F(IvfRabitqStreamerTest, ReadFailureDuringTrainingOrBuildCanRetry) {
+  class Holder final : public MultiPassIndexProvider<IndexMeta::DT_FP32> {
+   public:
+    Holder() : MultiPassIndexProvider(kDim) {}
+    bool fail = false;
+    class Iter final : public IndexHolder::Iterator {
+     public:
+      explicit Iter(Pointer iter) : iter_(std::move(iter)) {}
+      bool is_valid() const override {
+        return !status_ && iter_->is_valid();
+      }
+      int status() const override {
+        return status_;
+      }
+      uint64_t key() const override {
+        return iter_->key();
+      }
+      const void *data() const override {
+        if (key() == 3) status_ = IndexError_ReadData;
+        return iter_->data();
+      }
+      void next() override {
+        iter_->next();
+      }
+
+     private:
+      Pointer iter_;
+      mutable int status_{0};
+    };
+    IndexHolder::Iterator::Pointer create_iterator() override {
+      auto iter = MultiPassIndexProvider::create_iterator();
+      if (fail) return std::make_unique<Iter>(std::move(iter));
+      return iter;
+    }
+  };
+  auto holder = std::make_shared<Holder>();
+  for (size_t i = 0; i < 64; ++i) {
+    NumericalVector<float> row(kDim);
+    FillTestVector(i, &row);
+    ASSERT_TRUE(holder->emplace(i, std::move(row)));
+  }
+  IvfRabitqBuilder builder;
+  Params params;
+  params.set(PARAM_IVF_RABITQ_NLIST, 2U);
+  ASSERT_EQ(0, builder.init(*index_meta_ptr_, params));
+  holder->fail = true;
+  EXPECT_EQ(IndexError_ReadData, builder.train(nullptr, holder));
+  holder->fail = false;
+  ASSERT_EQ(0, builder.train(nullptr, holder));
+  holder->fail = true;
+  EXPECT_EQ(IndexError_ReadData, builder.build(nullptr, holder));
+  holder->fail = false;
+  EXPECT_EQ(0, builder.build(nullptr, holder));
+}
+
 TEST_F(IvfRabitqStreamerTest, TestBuilderUsesProvidedThreads) {
   auto holder = BuildHolder(kDim, 256);
   auto threads = std::make_shared<TrackingIndexThreads>();

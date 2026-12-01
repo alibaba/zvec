@@ -84,8 +84,17 @@ TEST_F(HnswRabitqStreamerTest, TestFirstUpperNeighbor) {
 }
 
 TEST_F(HnswRabitqStreamerTest, TestBuildAndSearch) {
-  auto holder =
-      make_shared<MultiPassIndexProvider<IndexMeta::DataType::DT_FP32>>(dim);
+  class Provider final : public MultiPassIndexProvider<IndexMeta::DT_FP32> {
+   public:
+    Provider() : MultiPassIndexProvider(dim) {}
+    int get_vectors(const uint64_t *keys, uint32_t count,
+                    VectorBlocks &blocks) const override {
+      if (fail_batch) return IndexError_ReadData;
+      return IndexProvider::get_vectors(keys, count, blocks);
+    }
+    bool fail_batch{false};
+  };
+  auto holder = std::make_shared<Provider>();
   size_t doc_cnt = 1000UL;
   for (size_t i = 0; i < doc_cnt; i++) {
     NumericalVector<float> vec(dim);
@@ -120,6 +129,16 @@ TEST_F(HnswRabitqStreamerTest, TestBuildAndSearch) {
   auto context = streamer->create_context();
   for (auto it = holder->create_iterator(); it->is_valid(); it->next()) {
     IndexQueryMeta query_meta(IndexMeta::DataType::DT_FP32, dim);
+    if (it->key() == 18) {
+      holder->fail_batch = true;
+      EXPECT_EQ(IndexError_ReadData,
+                streamer->add_impl(it->key(), it->data(), query_meta, context));
+      EXPECT_EQ(IndexError_ReadData,
+                streamer->add_with_id_impl(it->key(), it->data(), query_meta,
+                                           context));
+      EXPECT_EQ(18u, streamer->create_provider()->count());
+      holder->fail_batch = false;
+    }
     ASSERT_EQ(0,
               streamer->add_impl(it->key(), it->data(), query_meta, context));
   }

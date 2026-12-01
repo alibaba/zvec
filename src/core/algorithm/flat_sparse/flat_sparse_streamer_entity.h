@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -91,7 +92,7 @@ class FlatSparseStreamerEntity : public FlatSparseEntity {
 
  public:
   inline uint32_t doc_cnt() const override {
-    return meta_.doc_cnt;
+    return published_doc_count_.load(std::memory_order_acquire);
   }
 
   inline uint32_t total_sparse_count() const override {
@@ -103,16 +104,13 @@ class FlatSparseStreamerEntity : public FlatSparseEntity {
   }
 
   inline node_id_t get_id(uint64_t key) const override {
-    if (!use_id_map_) {
-      return key < doc_cnt() && get_key(static_cast<node_id_t>(key)) == key
-                 ? static_cast<node_id_t>(key)
-                 : kInvalidNodeId;
-    }
-    keys_map_lock_->lock_shared();
+    std::shared_lock<ailego::SharedMutex> lock(*keys_map_lock_);
     auto it = keys_map_->find(key);
-    const auto id = it == keys_map_->end() ? kInvalidNodeId : it->second;
-    keys_map_lock_->unlock_shared();
-    return id;
+    if (it != keys_map_->end()) return it->second;
+    if (!use_id_map_ && key < doc_cnt() &&
+        get_key(static_cast<node_id_t>(key)) == key)
+      return static_cast<node_id_t>(key);
+    return kInvalidNodeId;
   }
 
   uint64_t get_key(node_id_t node_id) const override;
@@ -138,7 +136,7 @@ class FlatSparseStreamerEntity : public FlatSparseEntity {
 
  private:
   void inc_doc_count() {
-    meta_.doc_cnt++;
+    published_doc_count_.store(++meta_.doc_cnt, std::memory_order_release);
   }
   void inc_total_sparse_count(uint32_t count) {
     meta_.total_sparse_count += count;
@@ -237,7 +235,7 @@ class FlatSparseStreamerEntity : public FlatSparseEntity {
       std::map<uint64_t, node_id_t, std::less<uint64_t>,
                ailego::BudgetedAllocator<std::pair<const uint64_t, node_id_t>>>;
   KeyMap::node_type prepare_key(uint64_t key, node_id_t id) {
-    if (!use_id_map_) return {};
+    if (id == kInvalidNodeId || (!use_id_map_ && key == id)) return {};
     std::shared_lock<ailego::SharedMutex> lock(*keys_map_lock_);
     if (keys_map_->find(key) != keys_map_->end()) return {};
     KeyMap pending;
@@ -245,8 +243,12 @@ class FlatSparseStreamerEntity : public FlatSparseEntity {
     return pending.extract(key);
   }
   void publish_key(uint64_t key, node_id_t id, KeyMap::node_type pending) {
-    if (!use_id_map_) return;
+    if (id == kInvalidNodeId) return;
     std::unique_lock<ailego::SharedMutex> lock(*keys_map_lock_);
+    if (!use_id_map_ && key == id) {
+      keys_map_->erase(key);
+      return;
+    }
     if (pending)
       keys_map_->insert(std::move(pending));
     else
@@ -259,15 +261,17 @@ class FlatSparseStreamerEntity : public FlatSparseEntity {
       std::shared_ptr<KeyMap> keys_map,
       ailego::BudgetedVector<Chunk::Pointer> sparse_data_chunks,
       ailego::BudgetedVector<Chunk::Pointer> sparse_offset_chunks,
-      bool use_id_map)
+      bool use_id_map, size_t sparse_unit_size)
       : stats_(stats),
         meta_(meta),
+        published_doc_count_(meta.doc_cnt),
         streamer_meta_(streamer_meta),
         keys_map_lock_(keys_map_lock),
         keys_map_(keys_map),
         sparse_data_chunks_(std::move(sparse_data_chunks)),
         sparse_offset_chunks_(std::move(sparse_offset_chunks)),
-        use_id_map_(use_id_map) {}
+        use_id_map_(use_id_map),
+        sparse_unit_size_(sparse_unit_size) {}
 
  private:
   IndexStorage::Pointer storage_{};
@@ -275,6 +279,7 @@ class FlatSparseStreamerEntity : public FlatSparseEntity {
 
   // meta
   FlatSparseMeta meta_;
+  std::atomic<uint32_t> published_doc_count_{0};
   FlatSparseStreamerMeta streamer_meta_;
 
   // metric

@@ -46,6 +46,7 @@ TEST(VectorColumnIndexerTest, MovesAdmittedSparseFetchWithoutMoreBudget) {
   ASSERT_TRUE(pool.configure_process_rss_limit(0));
   ASSERT_EQ(0, pool.init(64U << 20));
 
+  const size_t baseline = pool.external_used();
   constexpr size_t bytes = 1024;
   core::IndexSparseDocument decoded;
   decoded.reserve_sparse_buffers(bytes, bytes);
@@ -58,6 +59,8 @@ TEST(VectorColumnIndexerTest, MovesAdmittedSparseFetchWithoutMoreBudget) {
   const auto *indices = accepted.indices.data();
   const auto *values = accepted.values.data();
 
+  const size_t charged = pool.external_used();
+  ASSERT_GT(charged, baseline);
   ASSERT_TRUE(pool.configure_process_rss_limit(1));
   auto result = ProximaEngineHelper::move_from_engine_vector_buffer(
       std::move(buffer), true);
@@ -68,6 +71,20 @@ TEST(VectorColumnIndexerTest, MovesAdmittedSparseFetchWithoutMoreBudget) {
   EXPECT_EQ(static_cast<const void *>(values), transferred.values.data());
   EXPECT_EQ(std::string(bytes, 'i'), transferred.indices);
   EXPECT_EQ(std::string(bytes, 'v'), transferred.values);
+  buffer = {};
+  EXPECT_EQ(charged, pool.external_used());
+  ASSERT_TRUE(pool.configure_process_rss_limit(0));
+  {
+    auto copied = *result;
+    EXPECT_GT(pool.external_used(), charged);
+    EXPECT_EQ(
+        std::get<vector_column_params::SparseVectorBuffer>(copied.vector_buffer)
+            .values,
+        transferred.values);
+  }
+  EXPECT_EQ(charged, pool.external_used());
+  result->vector_buffer = vector_column_params::DenseVectorBuffer{};
+  EXPECT_EQ(baseline, pool.external_used());
 }
 
 

@@ -50,6 +50,13 @@ class IndexStreamer : public IndexRunner {
     return context ? 0 : IndexError_Runtime;
   }
 
+  virtual int get_sparse_doc_count(uint32_t *count) const {
+    auto provider = create_sparse_provider();
+    if (!provider) return IndexError_Runtime;
+    *count = provider->count();
+    return 0;
+  }
+
   //! Initialize the streamer
   virtual int init(const IndexMeta & /*meta*/,
                    const ailego::Params & /*params*/) {

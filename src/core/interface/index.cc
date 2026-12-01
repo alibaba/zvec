@@ -316,7 +316,8 @@ uint32_t Index::get_doc_count() const {
     return -1;
   }
   if (is_sparse_) {
-    return streamer_->create_sparse_provider()->count();
+    uint32_t count;
+    return streamer_->get_sparse_doc_count(&count) == 0 ? count : UINT32_MAX;
   }
   return streamer_->create_provider()->count();
 }
@@ -1017,7 +1018,12 @@ int Index::search(const VectorData &vector_data,
   acquired.keep_on_success(ret);
   return ret;
 } catch (const std::bad_alloc &) {
-  if (!diskann_contexts_) throw;
+  if (!diskann_contexts_) {
+    if (param_.index_type != IndexType::kFlat) throw;
+    // Drop any partially prepared Flat scratch and release its budget.
+    if (context_index_ < context_list.size())
+      context_list[context_index_].reset();
+  }
   return core::IndexError_NoMemory;
 }
 

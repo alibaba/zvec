@@ -60,6 +60,12 @@ class FlatSparseStreamer : public IndexStreamer {
   //! Create a context
   ContextPointer create_context() const override;
 
+  int get_sparse_doc_count(uint32_t *count) const override {
+    if (state_ != STATE_OPENED) return IndexError_NoReady;
+    *count = entity_.doc_cnt();
+    return 0;
+  }
+
   //! Create a new iterator
   IndexStreamer::SparseProvider::Pointer create_sparse_provider()
       const override;

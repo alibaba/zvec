@@ -47,6 +47,8 @@
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/vamana/vamana_entity.h"
 #include "algorithm/vamana/vamana_streamer.h"
+#include "mixed_reducer/mixed_reducer_params.h"
+#include "mixed_reducer/mixed_streamer_reducer.h"
 #include "zvec/core/framework/index_error.h"
 #include "zvec/core/interface/index.h"
 #include "zvec/core/interface/index_factory.h"
@@ -1285,6 +1287,103 @@ TEST(IndexInterface, DiskAnnBufferPoolSearchAcrossBudgets) {
   }
 }
 #endif  // DISKANN_SUPPORTED
+
+TEST(IndexInterface, FlatFirstQueryBudgetRefusalCanRetry) {
+  auto &pool = zvec::ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(128U << 20));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous)); });
+  const std::string path = "flat_first_query_budget.index";
+  zvec::test_util::RemoveTestFiles(path);
+  auto param = FlatIndexParamBuilder()
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_data_type(DataType::DT_FP32)
+                   .with_is_sparse(false)
+                   .with_dimension(4)
+                   .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+  float values[4]{};
+  VectorData data{DenseVector{values}};
+  auto query = FlatQueryParamBuilder().with_topk(1).build();
+  auto check = [&] {
+    SearchResult result;
+    {
+      zvec::ailego::MemoryReservation pressure;
+      pressure.add(pool.available());
+      EXPECT_EQ(zvec::core::IndexError_NoMemory,
+                index->search(data, query, &result));
+    }
+    EXPECT_EQ(0, index->search(data, query, &result));
+    EXPECT_TRUE(result.doc_list_.empty());
+  };
+  check();
+  std::thread worker(check);
+  worker.join();
+  ASSERT_EQ(0, index->close());
+  zvec::test_util::RemoveTestFiles(path);
+}
+
+TEST(IndexInterface, CancelledLastMergeRowIsNotPublished) {
+  for (bool sparse : {false, true}) {
+    auto param = FlatIndexParamBuilder()
+                     .with_metric_type(MetricType::kInnerProduct)
+                     .with_data_type(DataType::DT_FP32)
+                     .with_dimension(4)
+                     .with_is_sparse(sparse)
+                     .build();
+    auto source = IndexFactory::CreateAndInitIndex(*param);
+    auto target = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_TRUE(source && target);
+    const std::string input = "cancel_merge_input.index";
+    const std::string output = "cancel_merge_output.index";
+    zvec::test_util::RemoveTestFiles(input);
+    zvec::test_util::RemoveTestFiles(output);
+    ASSERT_EQ(0,
+              source->open(input, {StorageOptions::StorageType::kMMAP, true}));
+    ASSERT_EQ(0,
+              target->open(output, {StorageOptions::StorageType::kMMAP, true}));
+    float values[4]{1, 2, 3, 4};
+    uint32_t dims[]{3};
+    VectorData vector{DenseVector{values}};
+    if (sparse) vector.vector = SparseVector{1, dims, values};
+    ASSERT_EQ(0, source->add(vector, 0));
+    {
+      zvec::ailego::ThreadPool workers(1, false);
+      zvec::core::MixedStreamerReducer reducer;
+      zvec::ailego::Params params;
+      params.set(zvec::core::PARAM_MIXED_STREAMER_REDUCER_NUM_OF_ADD_THREADS,
+                 1);
+      ASSERT_EQ(0, reducer.init(params));
+      reducer.set_thread_pool(&workers);
+      std::atomic<bool> stop{false};
+      reducer.set_stop_flag(&stop);
+      auto target_streamer = target->index_searcher();
+      const auto &meta = target_streamer->meta();
+      ASSERT_EQ(
+          0, reducer.set_target_streamer_wiht_info(
+                 nullptr, target_streamer, nullptr, nullptr,
+                 zvec::core::IndexQueryMeta(meta.meta_type(), meta.data_type(),
+                                            meta.dimension())));
+      ASSERT_EQ(0, reducer.feed_streamer_with_reformer(source->index_searcher(),
+                                                       nullptr));
+      zvec::core::IndexFilter filter;
+      filter.set([&](uint64_t) {
+        stop.store(true);
+        return false;
+      });
+      EXPECT_EQ(zvec::core::IndexError_Canceled, reducer.reduce(filter));
+      EXPECT_EQ(zvec::core::IndexError_NoReady, reducer.dump(nullptr));
+      EXPECT_EQ(0u, target->get_doc_count());
+    }
+    EXPECT_EQ(0, source->close());
+    EXPECT_EQ(0, target->close());
+    zvec::test_util::RemoveTestFiles(input);
+    zvec::test_util::RemoveTestFiles(output);
+  }
+}
 
 TEST(IndexInterface, SparseGeneral) {
   constexpr uint32_t kSparseCount = 3;

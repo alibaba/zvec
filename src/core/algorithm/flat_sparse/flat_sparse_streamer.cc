@@ -163,7 +163,6 @@ FlatSparseStreamer::ContextPointer FlatSparseStreamer::create_context() const {
     LOG_ERROR("Failed to create Context, open streamer first!");
     return Context::UPointer();
   }
-  FlatSparseStreamerEntity::Pointer entity = entity_.clone();
   return FlatSparseStreamer::ContextPointer(new FlatSparseContext(this));
 }
 

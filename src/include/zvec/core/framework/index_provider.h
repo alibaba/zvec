@@ -48,13 +48,25 @@ struct IndexProvider : public IndexHolder {
 
   using VectorBlocks = ailego::BudgetedVector<IndexStorage::MemoryBlock>;
 
-  //! Legacy caller-owned output must be preallocated when a pool is enabled.
+  // Admit growth of a caller-owned output at allocation time. Internal
+  // callers use VectorBlocks to retain the charge for the buffer's lifetime.
+  static void resize_blocks(std::vector<IndexStorage::MemoryBlock> &blocks,
+                            uint32_t count) {
+    if (count > blocks.capacity()) {
+      if (count > blocks.max_size()) throw std::bad_alloc();
+      ailego::MemoryReservation growth;
+      growth.add_for_allocation(size_t{count} * sizeof(blocks.front()),
+                                [&] { blocks.reserve(count); });
+    }
+    blocks.resize(count);
+  }
+  static void resize_blocks(VectorBlocks &blocks, uint32_t count) {
+    blocks.resize(count);
+  }
+
   virtual int get_vectors(
       const uint64_t *keys, uint32_t count,
       std::vector<IndexStorage::MemoryBlock> &blocks) const {
-    if (ailego::MemoryLimitPool::get_instance().capacity() &&
-        count > blocks.capacity())
-      return IndexError_NoMemory;
     return get_vectors_impl(keys, count, blocks);
   }
   virtual int get_vectors(const uint64_t *keys, uint32_t count,
@@ -66,7 +78,7 @@ struct IndexProvider : public IndexHolder {
   template <typename Blocks>
   int get_vectors_impl(const uint64_t *keys, uint32_t count,
                        Blocks &blocks) const try {
-    blocks.resize(count);
+    resize_blocks(blocks, count);
     for (uint32_t i = 0; i < count; ++i) {
       int ret = get_vector(keys[i], blocks[i]);
       if (ret != 0) {

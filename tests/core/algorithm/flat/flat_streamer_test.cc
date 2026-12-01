@@ -327,6 +327,13 @@ TEST_F(FlatStreamerTest, BatchProviderSnapshotsSurviveReadsAndClose) {
       }
     }
     uint64_t keys[] = {7, 0, 3, 7};
+    {
+      std::vector<IndexStorage::MemoryBlock> caller_blocks;
+      ASSERT_EQ(0, provider->get_vectors(keys, 4, caller_blocks));
+      ASSERT_EQ(4u, caller_blocks.size());
+      EXPECT_FLOAT_EQ(316.0f, static_cast<const float *>(
+                                  caller_blocks[2].data())[dimensions - 1]);
+    }
     IndexProvider::VectorBlocks blocks;
     ASSERT_EQ(0, provider->get_vectors(keys, 4, blocks));
     auto retained = blocks[0];

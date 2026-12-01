@@ -27,41 +27,51 @@ int HnswRabitqAlgorithm::cleanup() {
   return 0;
 }
 
-int HnswRabitqAlgorithm::add_node(node_id_t id, level_t level,
-                                  HnswRabitqContext *ctx) {
-  spin_lock_.lock();
-
-  // std::cout << "id: " << id << ", level: " << level << std::endl;
-
+int HnswRabitqAlgorithm::add_node(key_t key, bool with_id, level_t level,
+                                  const void *encoded, HnswRabitqContext *ctx) {
+  node_id_t id = static_cast<node_id_t>(key);
+  auto store_vector = [&] {
+    return with_id ? entity_.add_vector_with_id(level, id, encoded)
+                   : entity_.add_vector(level, key, encoded, &id);
+  };
+  std::unique_lock<ailego::SpinMutex> entry_lock(spin_lock_);
   auto cur_max_level = entity_.cur_max_level();
   auto entry_point = entity_.entry_point();
-  if (ailego_unlikely(entry_point == kInvalidNodeId)) {
-    entity_.update_ep_and_level(id, level);
-    spin_lock_.unlock();
-    return 0;
-  }
-  spin_lock_.unlock();
-
-  if (ailego_unlikely(level > cur_max_level)) {
-    mutex_.lock();
-    // re-check max level
+  entry_lock.unlock();
+  std::unique_lock<std::mutex> level_lock(mutex_, std::defer_lock);
+  if (entry_point == kInvalidNodeId || level > cur_max_level) {
+    level_lock.lock();
+    // Only a writer holding level_lock can replace the entry point.
     cur_max_level = entity_.cur_max_level();
     entry_point = entity_.entry_point();
-    if (level <= cur_max_level) {
-      mutex_.unlock();
+    if (entry_point == kInvalidNodeId) {
+      int ret = store_vector();
+      if (ret != 0) return ret;
+      entry_lock.lock();
+      entity_.update_ep_and_level(id, level);
+      return 0;
     }
+    if (level <= cur_max_level) level_lock.unlock();
   }
 
   level_t cur_level = cur_max_level;
   ResultRecord dist = ctx->dist_calculator()(entry_point);
   for (; cur_level > level; --cur_level) {
-    select_entry_point(cur_level, &entry_point, &dist, ctx);
+    int ret = select_entry_point(cur_level, &entry_point, &dist, ctx);
+    if (ret != 0) return ret;
   }
 
   for (; cur_level >= 0; --cur_level) {
-    search_neighbors(cur_level, &entry_point, &dist, ctx->level_topk(cur_level),
-                     ctx);
+    int ret = search_neighbors(cur_level, &entry_point, &dist,
+                               ctx->level_topk(cur_level), ctx);
+    if (ret != 0) return ret;
   }
+
+  // Discovery only reads existing nodes. Publish the new row after those
+  // reads succeed so a failed batch cannot leave a key or ordinal behind.
+  if (ctx->error()) return IndexError_ReadData;
+  int ret = store_vector();
+  if (ret != 0) return ret;
 
   // add neighbors from down level to top level, to avoid upper level visible
   // to knn_search but the under layer level not ready
@@ -71,20 +81,18 @@ int HnswRabitqAlgorithm::add_node(node_id_t id, level_t level,
   }
 
   if (ailego_unlikely(level > cur_max_level)) {
-    spin_lock_.lock();
+    entry_lock.lock();
     entity_.update_ep_and_level(id, level);
-    spin_lock_.unlock();
-    mutex_.unlock();
   }
 
   return 0;
 }
 
 //! select_entry_point on hnsw level, ef = 1
-void HnswRabitqAlgorithm::select_entry_point(level_t level,
-                                             node_id_t *entry_point,
-                                             ResultRecord *dist,
-                                             HnswRabitqContext *ctx) const {
+int HnswRabitqAlgorithm::select_entry_point(level_t level,
+                                            node_id_t *entry_point,
+                                            ResultRecord *dist,
+                                            HnswRabitqContext *ctx) const {
   auto &entity = ctx->get_entity();
   HnswRabitqAddDistCalculator &dc = ctx->dist_calculator();
   while (true) {
@@ -97,14 +105,12 @@ void HnswRabitqAlgorithm::select_entry_point(level_t level,
       break;
     }
 
-    std::vector<IndexStorage::MemoryBlock> neighbor_vec_blocks;
+    IndexProvider::VectorBlocks neighbor_vec_blocks;
     int ret = dc.get_vectors(&neighbors[0], size, neighbor_vec_blocks);
     if (ailego_unlikely(ctx->debugging())) {
       (*ctx->mutable_stats_get_vector())++;
     }
-    if (ailego_unlikely(ret != 0)) {
-      break;
-    }
+    if (ailego_unlikely(ret != 0)) return ret;
 
     bool find_closer = false;
 
@@ -131,7 +137,7 @@ void HnswRabitqAlgorithm::select_entry_point(level_t level,
     }
   }
 
-  return;
+  return 0;
 }
 
 void HnswRabitqAlgorithm::add_neighbors(node_id_t id, level_t level,
@@ -154,10 +160,9 @@ void HnswRabitqAlgorithm::add_neighbors(node_id_t id, level_t level,
   return;
 }
 
-void HnswRabitqAlgorithm::search_neighbors(level_t level,
-                                           node_id_t *entry_point,
-                                           ResultRecord *dist, TopkHeap &topk,
-                                           HnswRabitqContext *ctx) const {
+int HnswRabitqAlgorithm::search_neighbors(level_t level, node_id_t *entry_point,
+                                          ResultRecord *dist, TopkHeap &topk,
+                                          HnswRabitqContext *ctx) const {
   const auto &entity = ctx->get_entity();
   HnswRabitqAddDistCalculator &dc = ctx->dist_calculator();
   VisitFilter &visit = ctx->visit_filter();
@@ -167,6 +172,7 @@ void HnswRabitqAlgorithm::search_neighbors(level_t level,
     filter = [&](node_id_t id) { return ctx->filter()(entity.get_key(id)); };
   }
 
+  topk.clear();
   candidates.clear();
   visit.clear();
   visit.set_visited(*entry_point);
@@ -208,14 +214,12 @@ void HnswRabitqAlgorithm::search_neighbors(level_t level,
       continue;
     }
 
-    std::vector<IndexStorage::MemoryBlock> neighbor_vec_blocks;
+    IndexProvider::VectorBlocks neighbor_vec_blocks;
     int ret = dc.get_vectors(neighbor_ids.data(), size, neighbor_vec_blocks);
     if (ailego_unlikely(ctx->debugging())) {
       (*ctx->mutable_stats_get_vector())++;
     }
-    if (ailego_unlikely(ret != 0)) {
-      break;
-    }
+    if (ailego_unlikely(ret != 0)) return ret;
 
     // do prefetch
     static constexpr node_id_t BATCH_SIZE = 12;
@@ -252,7 +256,7 @@ void HnswRabitqAlgorithm::search_neighbors(level_t level,
     }  // end for
   }  // while
 
-  return;
+  return 0;
 }
 
 void HnswRabitqAlgorithm::update_neighbors(HnswRabitqAddDistCalculator &dc,
@@ -305,7 +309,7 @@ size_t HnswRabitqAlgorithm::prune_neighbors(HnswRabitqAddDistCalculator &dc,
     candidate_ids[i] = topk_heap[i].first;
   }
 
-  std::vector<IndexStorage::MemoryBlock> candidate_blocks;
+  IndexProvider::VectorBlocks candidate_blocks;
   int ret = dc.get_vectors(candidate_ids.data(),
                            static_cast<uint32_t>(candidate_ids.size()),
                            candidate_blocks);
@@ -392,7 +396,7 @@ void HnswRabitqAlgorithm::reverse_update_neighbors(
     neighbor_ids[i] = neighbors[i];
   }
   IndexStorage::MemoryBlock center_block;
-  std::vector<IndexStorage::MemoryBlock> neighbor_blocks;
+  IndexProvider::VectorBlocks neighbor_blocks;
   int ret = dc.get_vector(id, center_block);
   if (ailego_likely(ret == 0)) {
     ret = dc.get_vectors(neighbor_ids.data(),

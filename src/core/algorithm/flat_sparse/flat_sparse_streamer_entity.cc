@@ -159,6 +159,7 @@ int FlatSparseStreamerEntity::load_storage(IndexStorage::Pointer storage,
     return segment->read_error();
   }
   meta_ = *(reinterpret_cast<const decltype(meta_) *>(data_block.data()));
+  published_doc_count_ = meta_.doc_cnt;
   index_size += segment->capacity();
 
   // load streamer meta
@@ -230,11 +231,15 @@ int FlatSparseStreamerEntity::load_storage(IndexStorage::Pointer storage,
   }
 
   // load keys
-  for (node_id_t i = 0; use_id_map_ && i < meta_.doc_cnt; ++i) {
+  for (node_id_t i = 0; i < meta_.doc_cnt; ++i) {
     uint64_t key;
     int ret = read_key(i, &key);
     if (ret != 0) return ret;
-    if (key != kInvalidKey) (*keys_map_)[key] = i;
+    if (key == kInvalidKey) continue;
+    if (use_id_map_ || key != i)
+      (*keys_map_)[key] = i;
+    else
+      keys_map_->erase(key);
   }
 
   stats_.set_index_size(index_size);
@@ -253,6 +258,7 @@ int FlatSparseStreamerEntity::init_storage(IndexStorage::Pointer storage,
   meta_.update_time = ailego::Realtime::Seconds();
   stats_.set_update_time(meta_.update_time);
   meta_.doc_cnt = 0;
+  published_doc_count_ = 0;
 
   meta.streamer_params().get(PARAM_FLAT_SPARSE_STREAMER_DATA_CHUNK_SIZE,
                              &streamer_meta_.data_chunk_size);
@@ -529,7 +535,8 @@ int FlatSparseStreamerEntity::dump_meta(IndexDumper *dumper) {
 FlatSparseStreamerEntity::Pointer FlatSparseStreamerEntity::clone() const try {
   auto entity = new (std::nothrow) FlatSparseStreamerEntity(
       stats_, meta_, streamer_meta_, keys_map_lock_, keys_map_,
-      sparse_data_chunks_, sparse_offset_chunks_, use_id_map_);
+      sparse_data_chunks_, sparse_offset_chunks_, use_id_map_,
+      sparse_unit_size_);
   return FlatSparseStreamerEntity::Pointer(entity);
 } catch (const std::bad_alloc &) {
   return nullptr;
@@ -537,11 +544,6 @@ FlatSparseStreamerEntity::Pointer FlatSparseStreamerEntity::clone() const try {
 
 int FlatSparseStreamerEntity::add(uint64_t key, std::string_view sparse_vector,
                                   const uint32_t sparse_count) try {
-  if (!use_id_map_) {
-    if (key >= kInvalidNodeId) return IndexError_InvalidArgument;
-    return add_vector_with_id(static_cast<node_id_t>(key), sparse_vector,
-                              sparse_count);
-  }
   uint32_t sparse_vector_len = sparse_vector.size();
 
   sparse_vector_len = AlignSize(sparse_vector_len);
@@ -663,6 +665,7 @@ int FlatSparseStreamerEntity::add_vector_with_id(
       inc_doc_count();
     }
   } else {
+    const uint64_t previous_key = get_key(id);
     auto pending_key = prepare_key(id, id);
     uint32_t sparse_data_chunk_index, sparse_data_chunk_offset;
     ret = write_sparse_vector_to_chunk(sparse_vector, sparse_vector_len,
@@ -686,6 +689,12 @@ int FlatSparseStreamerEntity::add_vector_with_id(
                                        sparse_offset, sparse_vector_len, id);
     if (ret != 0) return ret;
     committed = true;
+    if (previous_key != id && previous_key != kInvalidKey) {
+      std::unique_lock<ailego::SharedMutex> map_lock(*keys_map_lock_);
+      auto previous = keys_map_->find(previous_key);
+      if (previous != keys_map_->end() && previous->second == id)
+        keys_map_->erase(previous);
+    }
     publish_key(id, id, std::move(pending_key));
   }
   inc_total_sparse_count(sparse_count);

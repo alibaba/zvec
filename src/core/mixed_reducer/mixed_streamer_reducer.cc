@@ -259,8 +259,8 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) try {
   uint32_t next_id = 0;
   if (target_builder_ == nullptr) {
     if (is_sparse_) {
-      auto provider = target_streamer_->create_sparse_provider();
-      if (provider) next_id = provider->count();
+      int ret = target_streamer_->get_sparse_doc_count(&next_id);
+      if (ret != 0) return ret;
     } else {
       auto provider = target_streamer_->create_provider();
       if (provider) next_id = provider->count();
@@ -320,6 +320,9 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) try {
       add_results.end()) {
     return IndexError_NoMemory;
   }
+  if (std::find(add_results.begin(), add_results.end(), IndexError_Canceled) !=
+      add_results.end())
+    return IndexError_Canceled;
   const auto read_error = std::find_if(read_results.begin(), read_results.end(),
                                        [](int item) { return item != 0; });
   if (read_error != read_results.end()) {
@@ -438,7 +441,7 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
     }
     if (stop_flag_ != nullptr && stop_flag_->load(std::memory_order_relaxed)) {
       LOG_DEBUG("read_vec cancelled.");
-      return 0;
+      return IndexError_Canceled;
     }
     const uint64_t key = iterator->key();
     if (iterator->status() != 0) {
@@ -525,9 +528,12 @@ void MixedStreamerReducer::add_vec(int *result) try {
   AILEGO_DEFER([&] { mt_list_.done(); });
   ailego::ElapsedTime timer;
   IndexStreamer::Context::Pointer target_streamer_context;
-  *result =
+  int context_status =
       target_streamer_->create_context_with_status(target_streamer_context);
-  if (*result != 0) return;
+  if (context_status != 0) {
+    *result = context_status;
+    return;
+  }
   auto target_streamer_query_meta = IndexQueryMeta{
       IndexMeta::MetaType::MT_DENSE, target_streamer_->meta().data_type(),
       target_streamer_->meta().dimension()};
@@ -542,6 +548,7 @@ void MixedStreamerReducer::add_vec(int *result) try {
   while (mt_list_.consume(&vector_item)) {
     if (stop_flag_ != nullptr && stop_flag_->load(std::memory_order_relaxed)) {
       LOG_DEBUG("add_vec cancelled.");
+      *result = IndexError_Canceled;
       return;
     }
 
@@ -616,9 +623,12 @@ void MixedStreamerReducer::add_sparse_vec(int *result) try {
   AILEGO_DEFER([&] { sparse_mt_list_.done(); });
   ailego::ElapsedTime timer;
   IndexStreamer::Context::Pointer target_streamer_context;
-  *result =
+  int context_status =
       target_streamer_->create_context_with_status(target_streamer_context);
-  if (*result != 0) return;
+  if (context_status != 0) {
+    *result = context_status;
+    return;
+  }
   auto target_streamer_query_meta = IndexQueryMeta{
       IndexMeta::MetaType::MT_SPARSE,
       target_streamer_->meta().data_type(),
@@ -632,6 +642,7 @@ void MixedStreamerReducer::add_sparse_vec(int *result) try {
   while (sparse_mt_list_.consume(&sparse_vector_item)) {
     if (stop_flag_ != nullptr && stop_flag_->load(std::memory_order_relaxed)) {
       LOG_DEBUG("add_sparse_vec cancelled.");
+      *result = IndexError_Canceled;
       return;
     }
     auto sparse_count = sparse_vector_item.sparse_indices_.size();
@@ -688,7 +699,7 @@ int MixedStreamerReducer::read_sparse_vec(
   while (iterator->is_valid()) {
     if (stop_flag_ != nullptr && stop_flag_->load(std::memory_order_relaxed)) {
       LOG_DEBUG("read_sparse_vec cancelled.");
-      return 0;
+      return IndexError_Canceled;
     }
     const uint64_t key = iterator->key();
     if (iterator->status() != 0) return iterator->status();

@@ -102,12 +102,14 @@ class FlatSparseSearcherEntity : public FlatSparseEntity {
                            Chunk::Pointer sparse_data_chunk,
                            Chunk::Pointer sparse_offset_chunk,
                            Chunk::Pointer keys_chunk,
-                           Chunk::Pointer mapping_chunk)
+                           Chunk::Pointer mapping_chunk,
+                           size_t sparse_unit_size)
       : meta_(meta),
         sparse_data_chunk_(sparse_data_chunk),
         sparse_offset_chunk_(sparse_offset_chunk),
         keys_chunk_(keys_chunk),
-        mapping_chunk_(mapping_chunk) {}
+        mapping_chunk_(mapping_chunk),
+        sparse_unit_size_(sparse_unit_size) {}
 
  private:
   IndexStorage::Pointer container_{};
