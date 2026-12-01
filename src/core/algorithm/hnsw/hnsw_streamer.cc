@@ -805,7 +805,8 @@ int HnswStreamer::open(IndexStorage::Pointer stg, bool read_only) {
     case HnswStorageMode::kBufferPool:
       alg_ = HnswAlgorithmBase::UPointer(
           new HnswAlgorithm<HnswBufferPoolStreamerEntity>(
-              static_cast<HnswBufferPoolStreamerEntity &>(*entity_)));
+              static_cast<HnswBufferPoolStreamerEntity &>(*entity_),
+              read_only));
       break;
     case HnswStorageMode::kContiguous: {
       auto &contiguous_entity =
@@ -816,18 +817,19 @@ int HnswStreamer::open(IndexStorage::Pointer stg, bool read_only) {
         return build_ret;
       }
       alg_ = HnswAlgorithmBase::UPointer(
-          new HnswAlgorithm<HnswContiguousStreamerEntity>(contiguous_entity));
+          new HnswAlgorithm<HnswContiguousStreamerEntity>(contiguous_entity,
+                                                          read_only));
       break;
     }
     case HnswStorageMode::kExternal:
       alg_ = HnswAlgorithmBase::UPointer(
           new HnswAlgorithm<HnswExternalStreamerEntity>(
-              static_cast<HnswExternalStreamerEntity &>(*entity_)));
+              static_cast<HnswExternalStreamerEntity &>(*entity_), read_only));
       break;
     default:
       alg_ =
           HnswAlgorithmBase::UPointer(new HnswAlgorithm<HnswMmapStreamerEntity>(
-              static_cast<HnswMmapStreamerEntity &>(*entity_)));
+              static_cast<HnswMmapStreamerEntity &>(*entity_), read_only));
       break;
   }
   ret = alg_->init();

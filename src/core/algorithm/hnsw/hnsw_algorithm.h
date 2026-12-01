@@ -47,8 +47,9 @@ class HnswAlgorithm : public HnswAlgorithmBase {
   using MemBlockType = typename EntityType::MemoryBlock;
 
   //! Constructor
-  explicit HnswAlgorithm(EntityType &entity)
+  explicit HnswAlgorithm(EntityType &entity, bool read_only = false)
       : entity_(entity),
+        read_only_(read_only),
         mt_(std::chrono::system_clock::now().time_since_epoch().count()),
         lock_pool_(kLockCnt) {}
 
@@ -152,6 +153,7 @@ class HnswAlgorithm : public HnswAlgorithmBase {
   static constexpr uint32_t kLockMask{kLockCnt - 1U};
 
   EntityType &entity_;
+  const bool read_only_;
   mutable std::mt19937 mt_{};
   std::vector<double> level_probas_{};
 
