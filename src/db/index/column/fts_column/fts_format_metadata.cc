@@ -280,9 +280,11 @@ Result<Metadata> DecodeMetadata(std::string_view bytes, size_t budget) {
     return tl::make_unexpected(
         Status::NotSupported("Unknown required FTS format"));
   }
-  if (header_size != kHeaderSize || minimum_reader == 0) {
+  if (header_size < kHeaderSize || header_size > body.size() ||
+      minimum_reader == 0) {
     return tl::make_unexpected(Corrupt());
   }
+  decoder.take(header_size - kHeaderSize);
   bool have_base = false;
   uint32_t field_count = 0, section_count = 0;
   while (!decoder.done()) {

@@ -209,6 +209,13 @@ TEST(FtsFormatTest, RunDomainHasRequiredFeatureMappingAndRecord) {
     return bytes;
   };
   const auto body = encoded->substr(0, 140);
+  auto extended_header = body;
+  extended_header[12] = 1;  // Future minor version.
+  extended_header[36] = 44;
+  extended_header.insert(40, "more");
+  EXPECT_TRUE(DecodeMetadata(rehash(extended_header)));
+  extended_header[36] = static_cast<char>(255);
+  EXPECT_FALSE(DecodeMetadata(rehash(extended_header)));
   auto wrong_mapping = body;
   wrong_mapping[100] = 1;
   EXPECT_FALSE(DecodeMetadata(rehash(wrong_mapping)));
