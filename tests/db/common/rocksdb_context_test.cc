@@ -118,7 +118,8 @@ TEST_F(RocksdbCompactionTest, SealMaterializesOperandsOnlyInSelectedFamilies) {
   ASSERT_GT(merge_operands(other_), 0u);
   expect_value(data_, "key", "first,second");
 
-  EXPECT_FALSE(context_.compact(true, {"data", "missing"}).ok());
+  const auto status = context_.compact(true, {"data", "missing", "unknown"});
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
   EXPECT_EQ(live_file_numbers(data_), original_data);
   ASSERT_TRUE(context_.compact(true, {"data"}).ok());
   EXPECT_EQ(merge_operands(data_), 0u);
@@ -240,11 +241,7 @@ TEST_F(RocksdbCompactionTest, ReturnsColumnFamilyFailureAndCanRetry) {
   ASSERT_TRUE(context_.db_->PromoteL0(data_, 1).ok());
   context_.db_ = std::make_unique<FailRewriteOnce>(std::move(context_.db_));
 
-  const auto status = context_.compact(true);
-  ASSERT_FALSE(status.ok());
-  EXPECT_NE(status.message().find("data"), std::string::npos);
-  EXPECT_NE(status.message().find("injected rewrite failure"),
-            std::string::npos);
+  ASSERT_EQ(context_.compact(true).code(), StatusCode::INTERNAL_ERROR);
   EXPECT_GT(merge_operands(data_), 0u);
   ASSERT_TRUE(context_.compact(true).ok());
   EXPECT_EQ(merge_operands(data_), 0u);

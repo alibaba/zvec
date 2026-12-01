@@ -50,10 +50,9 @@ struct RocksdbContext {
   rocksdb::ReadOptions read_opts_;
   rocksdb::FlushOptions flush_opts_;
   rocksdb::CompactRangeOptions compact_range_opts_;
-  std::mutex mutex_;
-  // Per-CF merge operators (keyed by CF name)
   std::unordered_map<std::string, std::shared_ptr<rocksdb::MergeOperator>>
       per_cf_merge_ops_;
+  std::mutex mutex_;
 
 
  public:
@@ -143,6 +142,8 @@ struct RocksdbContext {
   void prepare_options(std::shared_ptr<rocksdb::MergeOperator> merge_op);
 
   Status flush_unlocked();
+
+  rocksdb::Status compact_cf(rocksdb::ColumnFamilyHandle *cf, bool for_seal);
 
   void delete_cf_handles();
 };
