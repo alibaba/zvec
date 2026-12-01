@@ -18,7 +18,7 @@
 namespace zvec {
 namespace core {
 
-HnswRabitqAlgorithm::HnswRabitqAlgorithm(HnswRabitqEntity &entity)
+HnswRabitqAlgorithm::HnswRabitqAlgorithm(HnswRabitqStreamerEntity &entity)
     : entity_(entity),
       mt_(std::chrono::system_clock::now().time_since_epoch().count()),
       lock_pool_(kLockCnt) {}
@@ -29,6 +29,8 @@ int HnswRabitqAlgorithm::cleanup() {
 
 int HnswRabitqAlgorithm::add_node(key_t key, bool with_id, level_t level,
                                   const void *encoded, HnswRabitqContext *ctx) {
+  if (entity_.is_duplicate_key(key)) return IndexError_Duplicate;
+
   node_id_t id = static_cast<node_id_t>(key);
   auto store_vector = [&] {
     return with_id ? entity_.add_vector_with_id(level, id, encoded)

@@ -304,29 +304,22 @@ int IVFCentroidIndex::search(const void *query, const IndexQueryMeta &qmeta,
   return 0;
 }
 
-uint32_t IVFCentroidIndex::search_nearest_centroid(
-    const void *query, size_t len, IndexSearcher::Context::Pointer &context) {
-  //! Called in building index precedure, so transform the query is needless
-  if (len != meta_.element_size()) {
-    LOG_ERROR("Invalid query size actual: %zu, expected: %u", len,
-              meta_.element_size());
-    return kInvalidID;
-  }
-
+int IVFCentroidIndex::search_nearest_centroid(
+    const void *query, size_t len, IndexSearcher::Context::Pointer &context,
+    uint32_t *centroid) {
+  if (len != meta_.element_size()) return IndexError_InvalidArgument;
   if (!context) {
     context = searcher_->create_context();
-    if (!context) return kInvalidID;
+    if (!context) return IndexError_NoMemory;
   }
   context->set_topk(1);
-
   IndexQueryMeta qmeta(meta_.data_type(), meta_.dimension());
   int ret = searcher_->search_impl(query, qmeta, context);
-  if (ret != 0 || context->result().empty()) {
-    LOG_ERROR("Failed to search nearest centroid, with ret %d", ret);
-    return kInvalidID;
-  }
-
-  return static_cast<uint32_t>(context->result()[0].key());
+  if (ret != 0) return ret;
+  const auto &result = context->result();
+  if (result.empty()) return IndexError_Runtime;
+  *centroid = static_cast<uint32_t>(result.front().key());
+  return 0;
 }
 
 uint32_t IVFCentroidIndex::transform_and_search_nearest_centroid(

@@ -40,6 +40,15 @@ void AppendBit(ailego::BudgetedVector<uint64_t> *bits, size_t ordinal,
   }
 }
 
+int RetainProviderData(const IndexProvider::Pointer &provider,
+                       std::shared_ptr<const void> *lifetime) {
+  auto *stable = dynamic_cast<StableVectorHolder *>(provider.get());
+  if (!stable) return IndexError_NotImplemented;
+  int ret = stable->retain_stable_data(lifetime);
+  if (ret == 0 && !*lifetime) return IndexError_Runtime;
+  return ret;
+}
+
 }  // namespace
 
 class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
@@ -525,13 +534,11 @@ int MergedProviderIndexHolder::retain_stable_data(
     }
     auto provider = acquire_provider(i, true);
     if (!provider) return status();
-    auto *stable = dynamic_cast<StableVectorHolder *>(provider.get());
-    if (!stable) return IndexError_NotImplemented;
     std::shared_ptr<const void> owner;
-    int ret = stable->retain_stable_data(&owner);
+    int ret = RetainProviderData(provider, &owner);
     if (ret == IndexError_NotImplemented) return ret;
-    if (ret != 0 || !owner) {
-      set_status(ret != 0 ? ret : IndexError_Runtime);
+    if (ret != 0) {
+      set_status(ret);
       return status();
     }
     owners->emplace_back(std::move(owner));
@@ -572,6 +579,7 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
   stop_flag_ = stop_flag;
   has_filter_ = filter.is_valid();
   uint64_t logical_id_base = 0;
+  bool can_borrow_all = spool_vectors_ && !sources_.empty();
 
   for (size_t source_index = 0; source_index < sources_.size();
        ++source_index) {
@@ -591,6 +599,20 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
     auto provider = this->acquire_provider(source_index, false);
     if (!provider) {
       return this->status();
+    }
+    // Borrow mapped rows when every source keeps its original bytes stable.
+    // Passing a one-row spool to a builder that needs stable addresses would
+    // force it to copy the entire dataset back into resident memory.
+    if (can_borrow_all) {
+      std::shared_ptr<const void> lifetime;
+      const int ret = source.need_revert
+                          ? IndexError_NotImplemented
+                          : RetainProviderData(provider, &lifetime);
+      if (ret != 0 && ret != IndexError_NotImplemented) {
+        set_status(ret);
+        return ret;
+      }
+      can_borrow_all = ret == 0;
     }
     source.provider_count = provider->count();
     if (source.provider_count >
@@ -696,6 +718,7 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
     logical_id_base += source.provider_count;
   }
 
+  if (can_borrow_all) spool_vectors_ = false;
   initialized_ = true;
   return 0;
 } catch (const std::bad_alloc &) {

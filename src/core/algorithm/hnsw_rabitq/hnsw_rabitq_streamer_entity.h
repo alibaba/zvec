@@ -151,6 +151,10 @@ class HnswRabitqStreamerEntity : public HnswRabitqEntity {
     filter_same_key_ = val;
   }
 
+  bool is_duplicate_key(key_t key) const {
+    return filter_same_key_ && get_id(key) != kInvalidNodeId;
+  }
+
   //! Set params
   inline void set_get_vector(bool val) {
     get_vector_enabled_ = val;

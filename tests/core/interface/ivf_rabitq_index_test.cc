@@ -10,6 +10,7 @@
 #include <functional>
 #include <random>
 #include <gtest/gtest.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/core/interface/index_param_builders.h>
 #include "ailego/pattern/defer.h"
@@ -171,6 +172,44 @@ TEST(IVFRabitqIntegration, DedicatedQueryOptionsRoundTrip) {
 }
 
 #if RABITQ_SUPPORTED
+TEST(IVFRabitqIntegration, LegacyTrainingReturnsNoMemoryAndCanRetry) {
+  const std::string path = "ivf-rabitq-training-budget.index";
+  test_util::RemoveTestFiles(path);
+  AILEGO_DEFER([&] { test_util::RemoveTestFiles(path); });
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  ASSERT_EQ(0, pool.init(128UL << 20));
+  AILEGO_DEFER([&] { EXPECT_EQ(0, pool.init(0)); });
+
+  auto param = IVFRabitqIndexParamBuilder()
+                   .with_dimension(128)
+                   .with_data_type(DataType::DT_FP32)
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_n_list(1)
+                   .with_total_bits(7)
+                   .with_quantizer_param(QuantizerParam(QuantizerType::kRabitq))
+                   .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+  std::vector<float> vector(128);
+  for (uint32_t i = 0; i < 96; ++i) {
+    for (size_t j = 0; j < vector.size(); ++j) vector[j] = i + j;
+    ASSERT_EQ(0, index->add(VectorData{DenseVector{vector.data()}}, i));
+  }
+  {
+    constexpr size_t remaining = 4096;
+    ASSERT_GT(pool.capacity() - pool.used(), remaining);
+    const auto charge = pool.capacity() - pool.used() - remaining;
+    ASSERT_TRUE(pool.try_charge_workspace(charge));
+    AILEGO_DEFER([&] { pool.release_external(charge); });
+    EXPECT_EQ(core::IndexError_NoMemory, index->train());
+    EXPECT_FALSE(index->is_trained());
+  }
+  ASSERT_EQ(0, index->train());
+  EXPECT_TRUE(index->is_trained());
+  EXPECT_EQ(0, index->close());
+}
+
 // Observe the groups used during build (after IVF partition training) while
 // forwarding all work to the actual pool supplied by merge().
 struct MergeWorkerProbe {

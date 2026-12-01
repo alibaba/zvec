@@ -220,6 +220,66 @@ TEST_F(StratifiedTrainerInputTest, UnknownSizeMaterializesActualSampleCount) {
   }
 }
 
+TEST_F(StratifiedTrainerInputTest, FailedInputNeverMountsPartialSamples) {
+  class FailingHolder : public TrainerTestHolder {
+   public:
+    explicit FailingHolder(bool fail_on_next) : fail_on_next_(fail_on_next) {}
+    IndexHolder::Iterator::Pointer create_iterator() override {
+      class FailingRow : public IndexHolder::Iterator {
+       public:
+        explicit FailingRow(bool fail_on_next) : fail_on_next_(fail_on_next) {}
+        bool is_valid() const override {
+          return status_ == 0;
+        }
+        const void *data() const override {
+          if (!fail_on_next_) {
+            status_ = IndexError_Canceled;
+            return nullptr;
+          }
+          return &value_;
+        }
+        uint64_t key() const override {
+          return 0;
+        }
+        void next() override {
+          status_ = IndexError_ReadData;
+        }
+        int status() const override {
+          return status_;
+        }
+
+       private:
+        bool fail_on_next_;
+        mutable int status_{0};
+        float value_{1.0f};
+      };
+      return std::make_unique<FailingRow>(fail_on_next_);
+    }
+
+   private:
+    bool fail_on_next_;
+  };
+
+  for (uint32_t sample_count : {0u, 4u}) {
+    for (bool fail_on_next : {false, true}) {
+      SCOPED_TRACE(sample_count);
+      SCOPED_TRACE(fail_on_next);
+      calls = {};
+      calls.holder_result = IndexError_NotImplemented;
+      auto trainer = make_trainer(sample_count);
+      auto source = std::make_shared<FailingHolder>(fail_on_next);
+      ASSERT_NE(nullptr, trainer);
+      EXPECT_EQ(fail_on_next ? IndexError_ReadData : IndexError_Canceled,
+                trainer->train(threads, source));
+      EXPECT_EQ(0u, calls.mount_calls);
+      EXPECT_EQ(0u, trainer->stats().trained_count());
+      EXPECT_EQ(0,
+                trainer->train(threads, std::make_shared<TrainerTestHolder>()));
+      EXPECT_EQ(1u, calls.mount_calls);
+    }
+  }
+}
+
 TEST_F(StratifiedTrainerInputTest, FullRatiosAvoidOverflowAndUseHolder) {
   for (float ratio : {1.0f, 2.0f, std::numeric_limits<float>::max()}) {
     SCOPED_TRACE(ratio);

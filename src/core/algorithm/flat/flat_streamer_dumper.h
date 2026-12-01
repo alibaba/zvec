@@ -105,11 +105,14 @@ class FlatStreamerDumper {
     block2.resize(block_size);
 
     for (; iter->is_valid(); iter->next()) {
+      const uint64_t key = iter->key();
+      if (iter->status() != 0) return iter->status();
+      if (key == kInvalidKey) continue;
       const void *data = iter->data();
       if (iter->status() != 0) return iter->status();
       if (!data) return IndexError_ReadData;
       block1.append(reinterpret_cast<const char *>(data), element_size);
-      int key_ret = keys->append(iter->key());
+      int key_ret = keys->append(key);
       if (key_ret != 0) return key_ret;
 
       if (block1.size() == block_size) {
@@ -165,6 +168,9 @@ class FlatStreamerDumper {
     // Write features
     size_t element_size = owner_->meta().element_size();
     for (; iter->is_valid(); iter->next()) {
+      const uint64_t key = iter->key();
+      if (iter->status() != 0) return iter->status();
+      if (key == kInvalidKey) continue;
       const void *data = iter->data();
       if (iter->status() != 0) return iter->status();
       if (!data) return IndexError_ReadData;
@@ -174,7 +180,7 @@ class FlatStreamerDumper {
         return IndexError_WriteData;
       }
       dump_size_ += element_size;
-      int key_ret = keys->append(iter->key());
+      int key_ret = keys->append(key);
       if (key_ret != 0) return key_ret;
     }
 
@@ -197,7 +203,6 @@ class FlatStreamerDumper {
     return dumper->append(FLAT_SEGMENT_FEATURES_SEG_ID, features_size,
                           features_padding_size, 0);
   }
-
 
  private:
   const FlatStreamer<BATCH_SIZE> *owner_{nullptr};

@@ -425,6 +425,7 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
  private:
   friend struct VectorPageTableTestPeer;
   friend class VecBufferPool;
+  void force_evict_all_loaded(bool discard_dirty);
 
   bool extend_with_retained_metadata(size_t new_entry_num,
                                      size_t retained_metadata);
@@ -834,6 +835,11 @@ class ZVEC_AILEGO_API VecBufferPool {
   //! repeatedly; no-op in read-only mode.
   int flush_all();
 
+  //! Mark an exclusively owned temporary file for disposal at final release.
+  void discard_on_close() noexcept {
+    discard_on_close_ = true;
+  }
+
   //! Queue optional writeback of full pages in a completed data range.
   //! Does not evict the pages or publish the file's directory.
   void request_writeback(size_t offset, size_t length);
@@ -977,7 +983,7 @@ class ZVEC_AILEGO_API VecBufferPool {
            writeback_hint_next_ == writeback_hint_end_;
   }
   void writeback_loop();
-  bool flush_writeback_batch(std::vector<block_id_t> &page_ids, char *staging);
+  bool flush_writeback_batch(block_id_t *page_ids, size_t count, char *staging);
   bool flush_whole_pages(const block_id_t *page_ids, size_t count,
                          char *staging);
   bool flush_shared_page(block_id_t page_id);
@@ -1090,6 +1096,7 @@ class ZVEC_AILEGO_API VecBufferPool {
   block_id_t writeback_hint_next_{0};
   block_id_t writeback_hint_end_{0};
   bool writeback_stopping_{false};
+  bool discard_on_close_{false};
 };
 
 class ZVEC_AILEGO_API VecBufferPoolHandle {

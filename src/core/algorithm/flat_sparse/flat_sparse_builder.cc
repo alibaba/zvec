@@ -142,6 +142,7 @@ int FlatSparseBuilder::dump(const IndexDumper::Pointer &dumper) try {
   }
 
   holder_ = nullptr;
+  stats_.set_built_count(dump_count);
   stats_.set_dumped_count(dump_count);
   stats_.set_dumped_costtime(ailego::Monotime::MilliSeconds() - start_time);
 
@@ -153,15 +154,8 @@ int FlatSparseBuilder::dump(const IndexDumper::Pointer &dumper) try {
 
 int FlatSparseBuilder::do_dump(const IndexDumper::Pointer &dumper,
                                uint32_t *dump_count) {
-  // bf meta
-  int ret = dump_meta(dumper.get());
-  if (ret != 0) {
-    LOG_ERROR("Failed to dump meta");
-    return ret;
-  }
-
   FlatDumpKeys keys;
-  ret = dump_vector_and_offset(dumper.get(), &keys);
+  int ret = dump_vector_and_offset(dumper.get(), &keys);
   if (ret != 0) {
     LOG_ERROR("Failed to dump offset data");
     return ret;
@@ -179,16 +173,15 @@ int FlatSparseBuilder::do_dump(const IndexDumper::Pointer &dumper,
     return ret;
   }
 
-  *dump_count = keys.size();
-
-  return 0;
+  *dump_count = static_cast<uint32_t>(keys.size());
+  return dump_meta(dumper.get(), *dump_count);
 }
 
-int FlatSparseBuilder::dump_meta(IndexDumper *dumper) {
+int FlatSparseBuilder::dump_meta(IndexDumper *dumper, uint32_t doc_count) {
   FlatSparseMeta meta;
   meta.create_time = ailego::Realtime::Seconds();
   meta.update_time = ailego::Realtime::Seconds();
-  meta.doc_cnt = holder_->count();
+  meta.doc_cnt = doc_count;
 
   if (dumper->write(&meta, sizeof(meta)) != sizeof(meta)) {
     LOG_ERROR("Failed to write meta");
@@ -220,16 +213,19 @@ int FlatSparseBuilder::dump_vector_and_offset(IndexDumper *dumper,
 
   FlatSparseDumpOffsets offsets;
   while (iter->is_valid()) {
-    const uint64_t key = iter->key();
     if (iter->status() != 0) return iter->status();
+    const uint64_t key = iter->key();
+    const uint32_t count = iter->sparse_count();
+    const uint32_t *indices = iter->sparse_indices();
+    const void *values = iter->sparse_data();
+    if (iter->status() != 0) return iter->status();
+    if (count && (!indices || !values)) return IndexError_ReadData;
+
     int ret = keys->append(key);
     if (ret != 0) return ret;
-
     uint32_t length;
-    if (write_vector_data(iter->sparse_count(), iter->sparse_indices(),
-                          iter->sparse_data(), dumper, &length) != 0) {
-      return IndexError_WriteData;
-    }
+    ret = write_vector_data(count, indices, values, dumper, &length);
+    if (ret != 0) return ret;
 
     ret = offsets.append(written_length, length);
     if (ret != 0) return ret;

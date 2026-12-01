@@ -917,6 +917,64 @@ TEST_F(FlatStreamerTest, TestContiguousCandidateSearchAndInsertFallback) {
   ASSERT_EQ(0, storage->close());
 }
 
+TEST_F(FlatStreamerTest, NonPositionalKeysWithoutIdMap) {
+  const auto path = dir_ + "Test/NonPositionalKeysWithoutIdMap";
+  auto cleanup =
+      ScopeGuard::Make([&] { zvec::test_util::RemoveTestFiles(path); });
+  Params params;
+  params.set("proxima.flat.use_id_map", false);
+  const uint64_t key = 1ULL << 40;
+  IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+  NumericalVector<float> original(dim), replacement(dim);
+  original[0] = 1.0f;
+  replacement[0] = 2.0f;
+
+  for (bool create : {true, false}) {
+    auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(path, create));
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto context = streamer->create_context();
+    if (create) {
+      ASSERT_EQ(0, streamer->add_impl(key, original.data(), qmeta, context));
+      ASSERT_EQ(
+          0, streamer->add_with_id_impl(2, replacement.data(), qmeta, context));
+    }
+    EXPECT_EQ(IndexError_Duplicate,
+              streamer->add_impl(key, replacement.data(), qmeta, context));
+    EXPECT_EQ(IndexError_Duplicate,
+              streamer->add_impl(2, original.data(), qmeta, context));
+    auto provider = streamer->create_provider();
+    IndexStorage::MemoryBlock block;
+    EXPECT_EQ(IndexError_NoExist, provider->get_vector(0, block));
+    EXPECT_EQ(IndexError_NoExist, provider->get_vector(1, block));
+    const uint64_t keys[] = {key, 2};
+    IndexProvider::VectorBlocks rows;
+    ASSERT_EQ(0, provider->get_vectors(keys, 2, rows));
+    ASSERT_EQ(2u, rows.size());
+    EXPECT_FLOAT_EQ(original[0], *static_cast<const float *>(rows[0].data()));
+    EXPECT_FLOAT_EQ(replacement[0],
+                    *static_cast<const float *>(rows[1].data()));
+    rows.clear();
+    EXPECT_EQ(3u, provider->count());
+    if (!create) {
+      IndexStorage::MemoryBlock original_row;
+      ASSERT_EQ(0, provider->get_vector(key, original_row));
+      ASSERT_EQ(
+          0, streamer->add_with_id_impl(0, replacement.data(), qmeta, context));
+      EXPECT_FLOAT_EQ(original[0],
+                      *static_cast<const float *>(original_row.data()));
+      EXPECT_EQ(IndexError_NoExist, provider->get_vector(key, block));
+      EXPECT_EQ(0, streamer->add_impl(key, original.data(), qmeta, context));
+    }
+    provider.reset();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
 TEST_F(FlatStreamerTest, TestContiguousPreparedInsertPublication) {
   for (bool use_id_map : {false, true}) {
     SCOPED_TRACE(use_id_map);
@@ -1228,6 +1286,76 @@ TEST_F(FlatStreamerTest, TestAddAndSearch) {
     ASSERT_EQ(0, streamer->search_impl(vec.data(), qmeta, ctx));
     auto &knn_result = ctx->result();
     ASSERT_EQ(std::min(i + 1, topk), knn_result.size());
+  }
+}
+
+TEST_F(FlatStreamerTest, DumpOmitsCanceledPreparedInsertHoles) {
+  constexpr uint32_t committed = 33, first_gap = 16, gap = 12;
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+  std::array<float, dim> feature;
+  const std::array<float, dim> query{};
+  for (bool column_major : {false, true}) {
+    SCOPED_TRACE(column_major);
+    const std::string path =
+        dir_ + "PreparedInsertDump" + std::to_string(column_major);
+    Params params;
+    params.set(PARAM_FLAT_COLUMN_MAJOR_ORDER, column_major);
+    auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(path, true));
+    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto context = streamer->create_context();
+    ASSERT_TRUE(context);
+    for (uint32_t row = 0; row < committed; ++row) {
+      const uint32_t id = row < first_gap ? row : row + gap;
+      if (row == first_gap) {
+        std::unique_ptr<IndexStreamer::PreparedAdd> pending;
+        ASSERT_EQ(0, streamer->prepare_add_with_id(id, query.data(), qmeta,
+                                                   context, &pending));
+        ASSERT_TRUE(pending);
+      }
+      feature.fill(static_cast<float>(row + 1));
+      ASSERT_EQ(0,
+                streamer->add_with_id_impl(id, feature.data(), qmeta, context));
+    }
+
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, dumper->init({}));
+    ASSERT_EQ(0, dumper->create(path + ".sealed"));
+    ASSERT_EQ(0, streamer->dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+
+    auto sealed = IndexFactory::CreateStorage("MMapFileReadStorage");
+    auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
+    ASSERT_EQ(0, sealed->init({}));
+    ASSERT_EQ(0, sealed->open(path + ".sealed", false));
+    ASSERT_EQ(0, searcher->init({}));
+    ASSERT_EQ(0, searcher->load(sealed, nullptr));
+    auto provider = searcher->create_provider();
+    ASSERT_TRUE(provider);
+    EXPECT_EQ(committed, provider->count());
+    auto search = searcher->create_context();
+    ASSERT_TRUE(search);
+    search->set_topk(committed + gap);
+    ASSERT_EQ(0, searcher->search_impl(query.data(), qmeta, search));
+    ASSERT_EQ(committed, search->result().size());
+    for (uint32_t row = 0; row < committed; ++row) {
+      EXPECT_EQ(row < first_gap ? row : row + gap, search->result()[row].key());
+      EXPECT_FLOAT_EQ(dim * (row + 1) * (row + 1),
+                      search->result()[row].score());
+    }
+
+    search->set_group_params(1, committed + gap);
+    search->set_group_by([](uint64_t) { return "all"; });
+    ASSERT_EQ(0, searcher->search_impl(query.data(), qmeta, search));
+    ASSERT_EQ(1, search->group_result().size());
+    const auto &group = search->group_result()[0];
+    ASSERT_EQ(committed, group.docs().size());
+    for (uint32_t row = 0; row < committed; ++row) {
+      EXPECT_EQ(row < first_gap ? row : row + gap, group.docs()[row].key());
+    }
   }
 }
 

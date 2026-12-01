@@ -273,7 +273,6 @@ int IVFBuilder::cleanup() {
   quantizers_.clear();
   turbo_quantizer_.reset();
 
-  error_ = false;
   err_code_ = 0;
 
   thread_count_ = 0;
@@ -456,7 +455,6 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   source_holder_.reset();
   labels_.clear();
   quantizers_.clear();
-  error_ = false;
   err_code_ = 0;
 
   // Borrow only a holder with explicit ordinal-read semantics. Sequential
@@ -809,7 +807,7 @@ int IVFBuilder::build_label_index(IndexThreads *threads,
   ivf_assert(vectors, IndexError_NoMemory);
   vectors->reserve(std::min(kBatchSize, window_size));
   for (; iter && iter->is_valid(); iter->next()) {
-    ivf_assert(!error_, err_code_);
+    if (int ret = err_code_.load()) return ret;
     if (id >= holder->count() || id >= std::numeric_limits<uint32_t>::max()) {
       return IndexError_Mismatch;
     }
@@ -1066,26 +1064,29 @@ int IVFBuilder::prepare_quantizer(const IndexThreads::Pointer &threads) {
 
   //! Train the quantizers
   auto train_data = [&](size_t i) {
-    IndexHolder::Pointer holder = holder_;
-    size_t idx = 0;
-    if (quantize_by_centroid_) {
-      holder = std::make_shared<LabelFilteredIndexHolder>(holder_, labels_[i]);
-      if (!holder && !error_.exchange(true)) {
-        err_code_ = IndexError_NoMemory;
+    try {
+      IndexHolder::Pointer holder = holder_;
+      size_t idx = 0;
+      if (quantize_by_centroid_) {
+        holder =
+            std::make_shared<LabelFilteredIndexHolder>(holder_, labels_[i]);
+        if (!holder) {
+          record_error(IndexError_NoMemory);
+          return;
+        }
+        idx = i;
+      }
+      if (holder->count() == 0) {
         return;
       }
-      idx = i;
-    }
-    if (holder->count() == 0) {
-      return;
-    }
-    ret = quantizers_[idx]->train(holder);
-    if (ret != 0) {
-      LOG_ERROR("Failed to train converter %s for %s", quantizer_name.c_str(),
-                IndexError::What(ret));
-      if (!error_.exchange(true)) {
-        err_code_ = IndexError_Runtime;
+      const int status = quantizers_[idx]->train(holder);
+      if (status != 0) {
+        record_error(status);
+        LOG_ERROR("Failed to train converter %s for %s", quantizer_name.c_str(),
+                  IndexError::What(status));
       }
+    } catch (const std::bad_alloc &) {
+      record_error(IndexError_NoMemory);
     }
   };
 
@@ -1096,7 +1097,7 @@ int IVFBuilder::prepare_quantizer(const IndexThreads::Pointer &threads) {
   }
 
   for (size_t i = 0; i < quantizers_.size(); ++i) {
-    if (error_) {
+    if (err_code_.load() != 0) {
       task_group->wait_finish();
       return err_code_;
     }
@@ -1104,6 +1105,7 @@ int IVFBuilder::prepare_quantizer(const IndexThreads::Pointer &threads) {
   }
 
   task_group->wait_finish();
+  if (int status = err_code_.load()) return status;
   if (quantizers_.size() > 0) {
     quantized_meta_ = quantizers_[0]->meta();
   }

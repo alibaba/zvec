@@ -212,7 +212,7 @@ int HnswSparseBuilder::train(const IndexTrainer::Pointer & /*trainer*/) {
 }
 
 int HnswSparseBuilder::build(IndexThreads::Pointer threads,
-                             IndexSparseHolder::Pointer holder) {
+                             IndexSparseHolder::Pointer holder) try {
   if (!holder) {
     LOG_ERROR("Input holder is nullptr while building index");
     return IndexError_InvalidArgument;
@@ -233,26 +233,17 @@ int HnswSparseBuilder::build(IndexThreads::Pointer threads,
 
   LOG_INFO("Begin HnswSparseBuilder::build sparse");
 
-  // holder should be hybrid holder
-  auto sparse_holder = std::dynamic_pointer_cast<IndexSparseHolder>(holder);
+  if (holder->count() != static_cast<size_t>(-1)) {
+    LOG_DEBUG("HnswSparseBuilder holder documents count %lu", holder->count());
 
-  if (sparse_holder == nullptr) {
-    LOG_ERROR("HnswSparseBuilder failed to cast holder");
-    return IndexError_Runtime;
-  }
-
-  if (sparse_holder->count() != static_cast<size_t>(-1)) {
-    LOG_DEBUG("HnswSparseBuilder holder documents count %lu",
-              sparse_holder->count());
-
-    int ret = entity_.reserve_space(sparse_holder->count(),
-                                    sparse_holder->total_sparse_count());
+    int ret =
+        entity_.reserve_space(holder->count(), holder->total_sparse_count());
     if (ret != 0) {
       LOG_ERROR("HnswBuilde reserver space failed");
       return ret;
     }
   }
-  auto iter = sparse_holder->create_iterator();
+  auto iter = holder->create_iterator();
   if (!iter) {
     LOG_ERROR("Create iterator for holder failed");
     return IndexError_Runtime;
@@ -260,12 +251,19 @@ int HnswSparseBuilder::build(IndexThreads::Pointer threads,
 
   int ret;
   error_ = false;
+  bool imported = false;
+  auto import_guard = entity_.guard_row_import(imported);
   while (iter->is_valid()) {
-    level_t level = alg_->get_random_level();
+    if (iter->status() != 0) return iter->status();
+    const uint64_t key = iter->key();
+    const uint32_t count = iter->sparse_count();
+    const auto *indices = iter->sparse_indices();
+    const void *values = iter->sparse_data();
+    if (iter->status() != 0) return iter->status();
+    if (count && (!indices || !values)) return IndexError_ReadData;
     node_id_t id;
-
-    ret = entity_.add_vector(level, iter->key(), iter->sparse_count(),
-                             iter->sparse_indices(), iter->sparse_data(), &id);
+    ret = entity_.add_vector(alg_->get_random_level(), key, count, indices,
+                             values, &id);
 
     if (ailego_unlikely(ret != 0) && ret != IndexError_InvalidValue) {
       return ret;
@@ -273,8 +271,11 @@ int HnswSparseBuilder::build(IndexThreads::Pointer threads,
 
     iter->next();
   }
+  if (iter->status() != 0) return iter->status();
+  imported = true;
   // Holder is not needed, cleanup it.
-  sparse_holder.reset();
+  iter.reset();
+  holder.reset();
 
   LOG_INFO("Finished save vector, start build graph...");
 
@@ -292,6 +293,8 @@ int HnswSparseBuilder::build(IndexThreads::Pointer threads,
 
   LOG_INFO("End HnswSparseBuilder::build");
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int HnswSparseBuilder::build_graph(IndexThreads::Pointer threads,
@@ -426,7 +429,7 @@ int HnswSparseBuilder::build(IndexThreads::Pointer threads,
                              const uint64_t *keys,
                              const uint64_t *sparse_indptr,
                              const uint32_t *sparse_indices,
-                             const void *sparse_data) {
+                             const void *sparse_data) try {
   if (!threads) {
     threads = std::make_shared<SingleQueueIndexThreads>(thread_cnt_, false);
     if (!threads) {
@@ -446,6 +449,8 @@ int HnswSparseBuilder::build(IndexThreads::Pointer threads,
     return ret;
   }
 
+  bool imported = false;
+  auto import_guard = entity_.guard_row_import(imported);
   if (qmeta.data_type() == meta_.data_type()) {
     for (size_t i = 0; i < count; i++) {
       level_t level = alg_->get_random_level();
@@ -504,6 +509,7 @@ int HnswSparseBuilder::build(IndexThreads::Pointer threads,
     return IndexError_Unsupported;
   }
 
+  imported = true;
   LOG_INFO("Finished save vector, start build graph...");
 
   std::atomic<node_id_t> finished{0};
@@ -520,6 +526,8 @@ int HnswSparseBuilder::build(IndexThreads::Pointer threads,
 
   LOG_INFO("End HnswSparseBuilder::build");
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 INDEX_FACTORY_REGISTER_BUILDER(HnswSparseBuilder);

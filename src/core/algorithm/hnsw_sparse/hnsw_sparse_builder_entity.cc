@@ -97,8 +97,10 @@ int HnswSparseBuilderEntity::add_vector(level_t level, key_t key,
   }
 
   std::string sparse_buffer;
-  SparseUtility::TransSparseFormat(sparse_count, sparse_indices, sparse_vec,
-                                   sparse_unit_size(), sparse_buffer);
+  const int status =
+      SparseUtility::EncodeSparseRow(sparse_count, sparse_indices, sparse_vec,
+                                     sparse_unit_size(), sparse_buffer);
+  if (status != 0) return status;
 
   uint32_t sparse_len = sparse_buffer.size();
 

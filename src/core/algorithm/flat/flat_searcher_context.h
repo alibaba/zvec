@@ -15,6 +15,7 @@
 #pragma once
 
 #include <array>
+#include <cstring>
 #include <memory>
 #include <ailego/pattern/scope_guard.h>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
@@ -56,30 +57,29 @@ class FlatSearcherContext : public IndexSearcher::Context {
 
   //! Retrieve search result with index
   const IndexDocumentList &result(size_t index) const override {
-    if (results_.empty()) {
-      // Retain candidate heaps until the entire batch is materialized. A
-      // denied later result must not leave an apparently complete prefix.
-      auto pending = std::move(results_);
-      try {
-        pending.resize(result_heaps_.size());
-        for (size_t i = 0; i < result_heaps_.size(); ++i) {
-          const auto &items = result_heaps_[i].container();
-          pending[i].assign(items.begin(), items.end());
-        }
-      } catch (...) {
-        pending.clear();
-        results_ = std::move(pending);
-        throw;
-      }
-      results_ = std::move(pending);
-      for (auto &heap : result_heaps_) heap.release();
-    }
     return results_.at(index);
+  }
+
+  void materialize_results() try {
+    const bool reuse = reuse_top_one_buffers(result_heaps_.size());
+    results_.resize(result_heaps_.size());
+    for (size_t i = 0; i < result_heaps_.size(); ++i) {
+      const auto &items = result_heaps_[i].container();
+      results_[i].assign(items.begin(), items.end());
+      if (reuse && items.capacity() <= 1) {
+        result_heaps_[i].clear();
+      } else {
+        result_heaps_[i].release();
+      }
+    }
+  } catch (const std::bad_alloc &) {
+    results_.clear();
+    for (auto &heap : result_heaps_) heap.release();
+    throw;
   }
 
   //! Retrieve result object for output
   IndexDocumentList *mutable_result(size_t idx) override {
-    (void)result(idx);
     return &results_.at(idx);
   }
 
@@ -484,6 +484,13 @@ class FlatSearcherContext : public IndexSearcher::Context {
   }
 
  protected:
+  bool reuse_top_one_buffers(size_t count) const {
+    // Reuse bounded per-query allocations in the unrestricted column path.
+    // With an active budget, release temporary candidates after every search.
+    return owner_->column_major_order() && topk_ == 1 && count <= 4096 &&
+           ailego::MemoryLimitPool::get_instance().capacity() == 0;
+  }
+
   void prepare_result_heaps(size_t count) {
     // Do not retain a rare batch's array of heap objects after a small query.
     if (result_heaps_.capacity() > 64 && result_heaps_.capacity() / 2 > count)
@@ -582,10 +589,34 @@ class FlatSearcherContext : public IndexSearcher::Context {
       heap.set_threshold(this->threshold());
     }
     const auto *queries = static_cast<const char *>(query);
-    // Keep only compact candidates per query. A BatchTopK embeds several KiB
-    // of SIMD scratch even for k=1; retaining one per query makes small-budget
-    // batches needlessly fail. Reuse one engine for each resident feature span
-    // and carry its candidates in the already-budgeted result heaps.
+    // Keep SIMD selection across reads when the batch fits comfortably.
+    // Near the budget, select within one block and merge only its new hits.
+    const bool single_block =
+        features_segment_->data_size() <= actual_read_size_;
+    ailego::BudgetedVector<turbo::BatchTopK> selectors;
+    if (!single_block) {
+      const auto &pool = ailego::MemoryLimitPool::get_instance();
+      const uint64_t capacity = pool.capacity();
+      const uint64_t free =
+          capacity - std::min<uint64_t>(capacity, pool.used());
+      // BatchTopK rounds its two-k workspace to 32 items. Leave room for
+      // the feature read and for the final heaps while selectors are live.
+      const uint64_t workspace =
+          sizeof(turbo::BatchTopK) +
+          (2ull * topk_ + 32) * sizeof(turbo::BatchTopK::Candidate);
+      if (!capacity ||
+          (free > actual_read_size_ &&
+           workspace <= (free - actual_read_size_) / query_count / 2)) {
+        try {
+          decltype(selectors) pending(query_count);
+          for (auto &selector : pending)
+            selector.reset(result_heaps_.front().limit(), this->threshold());
+          selectors.swap(pending);
+        } catch (const std::bad_alloc &) {
+          // The compact heaps below can still serve this query.
+        }
+      }
+    }
     ailego::BudgetedVector<size_t> accepted_rows;
     for (size_t offset = 0; offset < features_segment_->data_size();) {
       const size_t size = std::min(size_t{actual_read_size_},
@@ -604,17 +635,16 @@ class FlatSearcherContext : public IndexSearcher::Context {
       }
       for (size_t q = 0; q < query_count; ++q) {
         auto &heap = result_heaps_[q];
-        row_topk_.reset(heap.limit(), this->threshold());
-        size_t pending = 0;
-        for (const auto &candidate : heap.container()) {
-          scores_[pending] = candidate.score();
-          row_batch_indices_[pending] = candidate.index();
-          if (++pending == BATCH_SIZE) {
-            row_topk_.push_block(scores_, row_batch_indices_.data(), pending);
-            pending = 0;
-          }
+        const size_t row_count =
+            Filter ? accepted_rows.size() : size / feature_size_;
+        auto &selector = selectors.empty() ? row_topk_ : selectors[q];
+        if (selectors.empty()) {
+          const float threshold = !heap.empty() && heap.full()
+                                      ? heap.front().score()
+                                      : this->threshold();
+          selector.reset(std::min(heap.limit(), row_count), threshold);
         }
-        row_topk_.push_block(scores_, row_batch_indices_.data(), pending);
+        size_t pending = 0;
         const void *current_query = queries + q * qmeta.element_size();
         if (row_query_preprocess_) {
           row_query_buffer_.resize(qmeta.element_size());
@@ -623,7 +653,6 @@ class FlatSearcherContext : public IndexSearcher::Context {
           row_query_preprocess_(row_query_buffer_.data(), qmeta.dimension());
           current_query = row_query_buffer_.data();
         }
-        pending = 0;
         auto flush = [&] {
           if (!pending) return;
           if (quantizer_) {
@@ -636,11 +665,9 @@ class FlatSearcherContext : public IndexSearcher::Context {
                 qmeta.dimension(), scores_,
                 row_extra_size_ ? row_batch_extras_.data() : nullptr);
           }
-          row_topk_.push_block(scores_, row_batch_indices_.data(), pending);
+          selector.push_block(scores_, row_batch_indices_.data(), pending);
           pending = 0;
         };
-        const size_t row_count =
-            Filter ? accepted_rows.size() : size / feature_size_;
         for (size_t i = 0; i < row_count; ++i) {
           const size_t row = Filter ? accepted_rows[i] : i;
           const size_t row_offset = row * feature_size_;
@@ -653,14 +680,20 @@ class FlatSearcherContext : public IndexSearcher::Context {
           if (++pending == BATCH_SIZE) flush();
         }
         flush();
-        row_topk_.finish();
-        auto &documents = heap.mutable_container();
-        documents.clear();
-        documents.reserve(row_topk_.size());
-        for (size_t i = 0; i < row_topk_.size(); ++i) {
-          const auto candidate = row_topk_.result(i);
-          documents.emplace_back(0, candidate.score,
-                                 static_cast<uint32_t>(candidate.id));
+        if (!selectors.empty() &&
+            offset + size < features_segment_->data_size())
+          continue;
+        selector.finish();
+        const bool final_selection = single_block || !selectors.empty();
+        if (final_selection) heap.mutable_container().reserve(selector.size());
+        for (size_t i = 0; i < selector.size(); ++i) {
+          const auto candidate = selector.result(i);
+          const auto index = static_cast<uint32_t>(candidate.id);
+          if (final_selection) {
+            heap.mutable_container().emplace_back(0, candidate.score, index);
+          } else {
+            heap.emplace(0, candidate.score, index);
+          }
         }
       }
       offset += size;
@@ -720,10 +753,10 @@ class FlatSearcherContext : public IndexSearcher::Context {
   uint32_t actual_read_size_{0};
   IndexStorage::Segment::Pointer features_segment_{};
   std::shared_ptr<zvec::turbo::Quantizer> quantizer_{};
-  mutable std::vector<BudgetedIndexCandidateHeap,
-                      ailego::BudgetedAllocator<BudgetedIndexCandidateHeap>>
+  std::vector<BudgetedIndexCandidateHeap,
+              ailego::BudgetedAllocator<BudgetedIndexCandidateHeap>>
       result_heaps_{};
-  mutable ailego::BudgetedVector<IndexDocumentList> results_;
+  ailego::BudgetedVector<IndexDocumentList> results_;
   std::vector<char, ailego::BudgetedAllocator<char>> batch_queries_{};
   size_t query_base_{0};
   turbo::BatchTopK row_topk_;
@@ -1031,7 +1064,17 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_column(
     bool filtered) {
   if (!qmeta.element_size() || query_count > SIZE_MAX / qmeta.element_size())
     return IndexError_InvalidArgument;
-  results_.clear();
+  if (reuse_top_one_buffers(query_count) && results_.size() == query_count) {
+    for (auto &result : results_) {
+      if (result.capacity() > 1) {
+        IndexDocumentList().swap(result);
+      } else {
+        result.clear();
+      }
+    }
+  } else {
+    results_.clear();
+  }
   prepare_result_heaps(query_count);
   for (auto &heap : result_heaps_) {
     heap.clear();
@@ -1042,48 +1085,108 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_column(
     decltype(batch_queries_)().swap(batch_queries_);
     query_base_ = 0;
   });
-  // Keep the storage scan outside the query tiles: each feature byte is read
-  // once, even when the transposed query workspace is much smaller than the
-  // batch. Only the CPU transpose is repeated for subsequent read blocks.
-  const size_t tile_size = std::max<size_t>(
-      BATCH_SIZE, (64 * 1024 / qmeta.element_size() / BATCH_SIZE) * BATCH_SIZE);
-  size_t offset = 0;
+  const size_t query_stride = qmeta.element_size();
+  const size_t query_bytes = query_count * query_stride;
+  const size_t bounded_tile = std::max<size_t>(
+      BATCH_SIZE, (64 * 1024 / query_stride / BATCH_SIZE) * BATCH_SIZE);
+  size_t tile_size = std::min(query_count, bounded_tile);
+  // For a larger batch retain its transpose if the feature read and result
+  // heaps still have headroom. Admission failure falls back to the tiled scan.
+  bool first_tile = true;
+  auto transpose = [&](size_t base) {
+    if (first_tile) {
+      first_tile = false;
+      if (tile_size < query_count) {
+        const auto &pool = ailego::MemoryLimitPool::get_instance();
+        const size_t capacity = pool.capacity();
+        const size_t free = capacity - std::min(capacity, pool.used());
+        if (!capacity || (free > actual_read_size_ &&
+                          query_bytes <= (free - actual_read_size_) / 2)) {
+          try {
+            batch_queries_.reserve(query_bytes);
+            tile_size = query_count;
+          } catch (const std::bad_alloc &) {
+            // The current tile can still fit.
+          }
+        }
+      }
+    }
+    if (batch_queries_.empty() || query_base_ != base) {
+      query_base_ = base;
+      batch_queries_.clear();
+      TransposeQueries<BATCH_SIZE>(
+          static_cast<const char *>(query) + base * query_stride, qmeta,
+          std::min(tile_size, query_count - base), &batch_queries_);
+    }
+  };
+
+  static_assert(BATCH_SIZE <= 32, "A column filter mask holds 32 rows");
+  constexpr size_t kMasksPerWindow = 256;
+  std::array<uint32_t, kMasksPerWindow> masks;
+  alignas(32) std::array<char, 256> selected_row;
+  const size_t unit = IndexMeta::AlignSizeof(owner_->meta().data_type());
   const size_t total = features_segment_->data_size();
-  while (offset < total) {
+  for (size_t offset = 0; offset < total;) {
     const size_t bytes = std::min<size_t>(actual_read_size_, total - offset);
     if (!bytes) return IndexError_ReadData;
     IndexStorage::MemoryBlock guard;
     const void *data = nullptr;
     if (read_features(offset, &data, bytes, guard) != bytes)
       return features_segment_->read_error();
-    for (size_t base = 0; base < query_count; base += tile_size) {
-      const size_t count = std::min(tile_size, query_count - base);
-      query_base_ = base;
-      batch_queries_.clear();
-      TransposeQueries<BATCH_SIZE>(
-          static_cast<const char *>(query) + base * qmeta.element_size(), qmeta,
-          count, &batch_queries_);
-      size_t pos = 0;
-      const size_t block_bytes = feature_size_ * BATCH_SIZE;
-      for (; pos + block_bytes <= bytes; pos += block_bytes) {
-        const size_t index = (offset + pos) / feature_size_;
-        const void *block = static_cast<const char *>(data) + pos;
-        if (!filtered) {
-          batch_enqueue_nofilter<BATCH_SIZE>(block, index, base, qmeta, count);
-        } else {
-          size_t mask = 0;
-          for (size_t i = 0; i < BATCH_SIZE; ++i)
-            if (!this->filter()(owner_->key(index + i))) mask |= size_t{1} << i;
-          if (mask)
-            batch_enqueue_filter<BATCH_SIZE>(block, index, mask, base, qmeta,
-                                             count);
+    const size_t rows = bytes / feature_size_;
+    for (size_t start = 0; start < rows;) {
+      const size_t count =
+          filtered ? std::min(rows - start, kMasksPerWindow * BATCH_SIZE)
+                   : rows;
+      const size_t first = offset / feature_size_ + start;
+      const char *features =
+          static_cast<const char *>(data) + start * feature_size_;
+      start += count;
+      if (filtered) {
+        uint32_t any = 0;
+        for (size_t i = 0; i < count; i += BATCH_SIZE) {
+          uint32_t mask = 0;
+          const size_t n = std::min(BATCH_SIZE, count - i);
+          for (size_t j = 0; j < n; ++j)
+            if (!this->filter()(owner_->key(first + i + j)))
+              mask |= uint32_t{1} << j;
+          masks[i / BATCH_SIZE] = mask;
+          any |= mask;
         }
+        if (!any) continue;
       }
-      for (; pos < bytes; pos += feature_size_) {
-        const size_t index = (offset + pos) / feature_size_;
-        if (!filtered || !this->filter()(owner_->key(index)))
-          single_enqueue_nofilter<BATCH_SIZE>(
-              static_cast<const char *>(data) + pos, index, base, qmeta, count);
+      for (size_t base = 0; base < query_count; base += tile_size) {
+        transpose(base);
+        const size_t queries = std::min(tile_size, query_count - base);
+        size_t i = 0;
+        for (; i + BATCH_SIZE <= count; i += BATCH_SIZE) {
+          const char *block = features + i * feature_size_;
+          if (!filtered) {
+            batch_enqueue_nofilter<BATCH_SIZE>(block, first + i, base, qmeta,
+                                               queries);
+          } else if (const uint32_t mask = masks[i / BATCH_SIZE]) {
+            if ((mask & (mask - 1)) == 0 &&
+                feature_size_ <= selected_row.size()) {
+              // Score just the selected lane using the row-major tail kernel.
+              const size_t lane = ailego_ctz32(mask);
+              for (size_t j = 0; j < feature_size_ / unit; ++j) {
+                std::memcpy(selected_row.data() + j * unit,
+                            block + (j * BATCH_SIZE + lane) * unit, unit);
+              }
+              single_enqueue_nofilter<BATCH_SIZE>(
+                  selected_row.data(), first + i + lane, base, qmeta, queries);
+            } else {
+              batch_enqueue_filter<BATCH_SIZE>(block, first + i, mask, base,
+                                               qmeta, queries);
+            }
+          }
+        }
+        for (; i < count; ++i) {
+          if (!filtered ||
+              (masks[i / BATCH_SIZE] & (uint32_t{1} << (i % BATCH_SIZE))))
+            single_enqueue_nofilter<BATCH_SIZE>(
+                features + i * feature_size_, first + i, base, qmeta, queries);
+        }
       }
     }
     offset += bytes;

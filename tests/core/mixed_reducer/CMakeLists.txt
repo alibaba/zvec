@@ -8,6 +8,7 @@ foreach(CC_SRCS ${ALL_TEST_SRCS})
       NAME ${CC_TARGET}
       STRICT
       LIBS zvec_ailego core_framework core_mix_reducer core_quantizer
+           core_knn_hnsw core_knn_ivf core_knn_flat core_metric
       SRCS ${CC_SRCS}
       INCS ${PROJECT_ROOT_DIR}/src/core ${PROJECT_ROOT_DIR}/src/turbo
     )

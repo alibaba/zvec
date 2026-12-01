@@ -18,6 +18,7 @@
 #include "hnsw_rabitq_context.h"
 #include "hnsw_rabitq_dist_calculator.h"
 #include "hnsw_rabitq_entity.h"
+#include "hnsw_rabitq_streamer_entity.h"
 
 namespace zvec {
 namespace core {
@@ -29,7 +30,7 @@ class HnswRabitqAlgorithm {
 
  public:
   //! Constructor
-  explicit HnswRabitqAlgorithm(HnswRabitqEntity &entity);
+  explicit HnswRabitqAlgorithm(HnswRabitqStreamerEntity &entity);
 
   //! Destructor
   ~HnswRabitqAlgorithm() = default;
@@ -114,7 +115,7 @@ class HnswRabitqAlgorithm {
   static constexpr uint32_t kLockCnt{1U << 8};
   static constexpr uint32_t kLockMask{kLockCnt - 1U};
 
-  HnswRabitqEntity &entity_;
+  HnswRabitqStreamerEntity &entity_;
   mutable std::mt19937 mt_{};
   std::vector<double> level_probas_{};
 

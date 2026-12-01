@@ -20,6 +20,7 @@
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/core/framework/index_document.h>
+#include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_meta.h>
 
 namespace zvec {
@@ -275,6 +276,15 @@ class SparseUtility {
         unit_size, *filtered_buffer);
 
     return true;
+  }
+
+  static int EncodeSparseRow(uint32_t count, const uint32_t *indices,
+                             const void *values, uint32_t unit_size,
+                             std::string &encoded) try {
+    TransSparseFormat(count, indices, values, unit_size, encoded);
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
   }
 
   template <typename Buffer>

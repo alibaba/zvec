@@ -185,7 +185,7 @@ int IVFRabitqIndex::add(const VectorData &vector, uint32_t doc_id) {
 #endif  // RABITQ_SUPPORTED
 }
 
-int IVFRabitqIndex::train() {
+int IVFRabitqIndex::train() try {
 #if !RABITQ_SUPPORTED
   LOG_ERROR("%s", core::kRabitqUnsupportedPlatform);
   return core::IndexError_Unsupported;
@@ -196,14 +196,14 @@ int IVFRabitqIndex::train() {
   int ret = generate_holder();
   if (ret != 0) {
     LOG_ERROR("Failed to generate holder");
-    return core::IndexError_Runtime;
+    return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
   }
 
   // Train centroids + rotator
   ret = builder_->train(holder_);
   if (ret != 0) {
     LOG_ERROR("Failed to train IVF RaBitQ index, ret=%d", ret);
-    return core::IndexError_Runtime;
+    return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
   }
 
   // Build index (assign vectors to centroids, quantize)
@@ -246,6 +246,8 @@ int IVFRabitqIndex::train() {
   is_trained_ = true;
   return 0;
 #endif  // RABITQ_SUPPORTED
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int IVFRabitqIndex::merge(const std::vector<Index::Pointer> &indexes,

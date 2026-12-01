@@ -500,6 +500,8 @@ class FlatStreamerEntity {
   int load_segment_keys_to_map(BlockLocation block);
 
   // Positions are derived from block layout; only one prefix per segment.
+  int resolve_key_locked(uint64_t key, VectorLocation *loc) const;
+
   bool locate_position(uint64_t id, VectorLocation *loc,
                        size_t *key_offset = nullptr) const;
   // Requires segments_mutex_; does not access the key map.
@@ -694,7 +696,9 @@ class FlatStreamerEntity {
                          std::equal_to<uint64_t>,
                          ailego::RetainedBlockAllocator<
                              std::pair<const uint64_t, VectorLocation>>>;
+  // With the full map disabled, only non-positional keys need map entries.
   KeyMap key_info_map_{};
+  std::atomic<bool> has_nonpositional_rows_{false};
   // Only external sources need an ordered directory for bounded random reads.
   // Mapped backing stays charged until the directory storage is released.
   std::vector<uint64_t, ailego::RetainedBlockAllocator<uint64_t>>
@@ -702,9 +706,13 @@ class FlatStreamerEntity {
 
   // Reserve both bucket capacity and the node before publishing vector bytes.
   // Failed admission leaves the lookup table unchanged and releases the node.
-  KeyMap::node_type prepare_key(uint64_t key) {
-    if (!use_key_info_map_) return {};
+  KeyMap::node_type prepare_key(uint64_t key, uint64_t ordinal) {
+    if (!use_key_info_map_ && key == ordinal) return {};
     std::unique_lock<ailego::SharedMutex> lock(*key_info_map_lock_);
+    if (!use_key_info_map_) {
+      has_nonpositional_rows_.store(true, std::memory_order_release);
+      if (key == kInvalidKey) return {};
+    }
     if (key_info_map_.find(key) != key_info_map_.end()) return {};
     if (use_external_vector_ &&
         external_keys_.size() == external_keys_.capacity())
@@ -717,8 +725,8 @@ class FlatStreamerEntity {
     return pending.extract(key);
   }
   void publish_key(uint64_t key, const VectorLocation &loc,
-                   KeyMap::node_type pending) {
-    if (!use_key_info_map_) return;
+                   KeyMap::node_type pending, uint64_t ordinal) {
+    if (!use_key_info_map_ && (key == ordinal || key == kInvalidKey)) return;
     std::unique_lock<ailego::SharedMutex> lock(*key_info_map_lock_);
     if (pending) {
       pending.mapped() = loc;

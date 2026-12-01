@@ -209,7 +209,7 @@ int HnswSparseSearcher::search_impl(const uint32_t *sparse_count,
                                     const uint32_t *sparse_indices,
                                     const void *sparse_query,
                                     const IndexQueryMeta &qmeta, uint32_t count,
-                                    Context::Pointer &context) const {
+                                    Context::Pointer &context) const try {
   if (ailego_unlikely(!context)) {
     LOG_ERROR("The context is not created by this searcher");
     return IndexError_Mismatch;
@@ -284,13 +284,15 @@ int HnswSparseSearcher::search_impl(const uint32_t *sparse_count,
   }
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 //! Similarity search with sparse inputs
 int HnswSparseSearcher::search_bf_impl(
     const uint32_t *sparse_count, const uint32_t *sparse_indices,
     const void *sparse_query, const IndexQueryMeta &qmeta, uint32_t count,
-    IndexStreamer::Context::Pointer &context) const {
+    IndexStreamer::Context::Pointer &context) const try {
   if (ailego_unlikely(!context)) {
     LOG_ERROR("The context is not created by this searcher");
     return IndexError_Mismatch;
@@ -390,6 +392,8 @@ int HnswSparseSearcher::search_bf_impl(
   }
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 //! Similarity search with sparse inputs
@@ -397,7 +401,7 @@ int HnswSparseSearcher::search_bf_by_p_keys_impl(
     const uint32_t *sparse_count, const uint32_t *sparse_indices,
     const void *sparse_query, const std::vector<std::vector<uint64_t>> &p_keys,
     const IndexQueryMeta &qmeta, uint32_t count,
-    Context::Pointer &context) const {
+    Context::Pointer &context) const try {
   if (ailego_unlikely(!context)) {
     LOG_ERROR("The context is not created by this searcher");
     return IndexError_Mismatch;
@@ -501,6 +505,8 @@ int HnswSparseSearcher::search_bf_by_p_keys_impl(
   }
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 IndexSearcher::Context::Pointer HnswSparseSearcher::create_context() const {

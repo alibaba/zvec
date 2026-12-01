@@ -1797,6 +1797,69 @@ INSTANTIATE_TEST_SUITE_P(
         std::make_pair(DataType::DT_INT4, MetricType::kL2sq),
         std::make_pair(DataType::DT_INT4, MetricType::kCosine)));
 
+TEST(IndexInterface, MmapHnswToInnerProductIvfPreservesVectors) {
+  using zvec::ailego::MemoryLimitPool;
+  using zvec::ailego::ScopeGuard;
+  auto &pool = MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(128UL << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const std::string source_path = "mmap_hnsw_mips_source.index";
+  const std::string target_path = "mmap_hnsw_mips_target.index";
+  auto cleanup = [&] {
+    zvec::test_util::RemoveTestFiles(source_path);
+    zvec::test_util::RemoveTestFiles(target_path);
+  };
+  cleanup();
+  auto cleanup_files = ScopeGuard::Make(cleanup);
+
+  constexpr uint32_t dimension = 128;
+  constexpr uint32_t count = 93;
+  auto source_param = HNSWIndexParamBuilder()
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_data_type(DataType::DT_FP32)
+                          .with_dimension(dimension)
+                          .with_m(16)
+                          .build();
+  auto target_param = IVFIndexParamBuilder()
+                          .with_metric_type(MetricType::kInnerProduct)
+                          .with_data_type(DataType::DT_FP32)
+                          .with_dimension(dimension)
+                          .with_n_list(1)
+                          .build();
+  auto source = IndexFactory::CreateAndInitIndex(*source_param);
+  auto target = IndexFactory::CreateAndInitIndex(*target_param);
+  ASSERT_NE(nullptr, source);
+  ASSERT_NE(nullptr, target);
+  ASSERT_EQ(
+      0, source->open(source_path, {StorageOptions::StorageType::kMMAP, true}));
+  ASSERT_EQ(
+      0, target->open(target_path, {StorageOptions::StorageType::kMMAP, true}));
+  std::array<std::array<float, dimension>, count> rows{};
+  for (uint32_t i = 0; i < count; ++i) {
+    for (size_t d = 0; d < dimension; ++d) {
+      rows[i][d] = static_cast<float>(((i + 1) * (d + 1)) % 173) * 0.01f;
+    }
+    ASSERT_EQ(0, source->add(VectorData{DenseVector{rows[i].data()}}, i));
+  }
+  ASSERT_EQ(0, target->merge({source}, {}));
+  ASSERT_EQ(0, source->close());
+  ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, target->open(target_path,
+                            {StorageOptions::StorageType::kMMAP, false}));
+  ASSERT_EQ(count, target->get_doc_count());
+  for (uint32_t i = 0; i < count; ++i) {
+    VectorDataBuffer fetched;
+    ASSERT_EQ(0, target->fetch(i, &fetched));
+    const auto &bytes = std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+    ASSERT_EQ(sizeof(rows[i]), bytes.size());
+    std::array<float, dimension> actual;
+    std::memcpy(actual.data(), bytes.data(), bytes.size());
+    for (size_t d = 0; d < dimension; ++d)
+      EXPECT_FLOAT_EQ(rows[i][d], actual[d]);
+  }
+}
+
 TEST(IndexInterface, MergeUnquantizedFlatAndIvfSourcesWithOrdinalReads) {
   constexpr uint32_t kDim = 16;
   constexpr uint32_t kCount = 67;
@@ -5813,4 +5876,63 @@ TEST(IndexInterface, NativeFp16CandidateBatchAroundTwelveIsExact) {
     ASSERT_EQ(0, index->close());
     zvec::test_util::RemoveTestFiles(path);
   }
+}
+
+TEST(IndexInterface, SparseQueryModesReturnNoMemoryAndCanRetry) {
+  auto &pool = zvec::ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(128U << 20));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, pool.init(previous)); });
+  std::vector<float> values(4096, 1.0f);
+  std::vector<uint32_t> dims(values.size());
+  for (uint32_t i = 0; i < dims.size(); ++i) dims[i] = i << 16;
+  const VectorData row{SparseVector{1, dims.data(), values.data()}};
+  const VectorData query{SparseVector{static_cast<uint32_t>(dims.size()),
+                                      dims.data(), values.data()}};
+
+  auto check = [&](const BaseIndexParam &param,
+                   const BaseIndexQueryParam::Pointer &options) {
+    SCOPED_TRACE(static_cast<int>(param.index_type));
+    const std::string path = "sparse_query_budget.index";
+    zvec::test_util::RemoveTestFiles(path);
+    auto index = IndexFactory::CreateAndInitIndex(param);
+    ASSERT_TRUE(index);
+    ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+    ASSERT_EQ(0, index->add(row, 0));
+    SearchResult result;
+    ASSERT_EQ(0, index->search(row, options, &result));
+    {
+      zvec::ailego::MemoryReservation pressure;
+      ASSERT_GT(pool.available(), 1024u);
+      pressure.add(pool.available() - 1024);
+      EXPECT_EQ(zvec::core::IndexError_NoMemory,
+                index->search(query, options, &result));
+      options->is_linear = true;
+      EXPECT_EQ(zvec::core::IndexError_NoMemory,
+                index->search(query, options, &result));
+      options->bf_pks = std::make_shared<std::vector<uint64_t>>(1, 0);
+      EXPECT_EQ(zvec::core::IndexError_NoMemory,
+                index->search(query, options, &result));
+    }
+    options->is_linear = false;
+    options->bf_pks.reset();
+    ASSERT_EQ(0, index->search(query, options, &result));
+    ASSERT_EQ(1u, result.doc_list_.size());
+    EXPECT_EQ(0u, result.doc_list_[0].key());
+    ASSERT_EQ(0, index->close());
+    zvec::test_util::RemoveTestFiles(path);
+  };
+  check(*FlatIndexParamBuilder()
+             .with_metric_type(MetricType::kInnerProduct)
+             .with_data_type(DataType::DT_FP32)
+             .with_is_sparse(true)
+             .build(),
+        FlatQueryParamBuilder().with_topk(1).build());
+  check(*HNSWIndexParamBuilder()
+             .with_metric_type(MetricType::kInnerProduct)
+             .with_data_type(DataType::DT_FP32)
+             .with_is_sparse(true)
+             .build(),
+        HNSWQueryParamBuilder().with_topk(1).build());
 }

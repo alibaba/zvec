@@ -84,7 +84,7 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
   ailego::ElapsedTime stamp;
   {
     std::lock_guard<std::mutex> lock(vector_provider_mutex_);
-    vector_provider_.reset();
+    legacy_readers_.reset();
   }
   if (!cntr) {
     return IndexError_InvalidArgument;
@@ -297,8 +297,10 @@ int FlatSearcher<BATCH_SIZE>::search_impl(const void *query,
   if (bf_context->group_by_search()) {
     return bf_context->group_by_search_impl(query, qmeta, 1);
   } else {
-    return (column_major_order_ ? bf_context->search_column(query, qmeta)
-                                : bf_context->search_row(query, qmeta));
+    error_code = (column_major_order_ ? bf_context->search_column(query, qmeta)
+                                      : bf_context->search_row(query, qmeta));
+    if (error_code == 0) bf_context->materialize_results();
+    return error_code;
   }
 } catch (const MetadataReadError &error) {
   return error.status;
@@ -335,8 +337,11 @@ int FlatSearcher<BATCH_SIZE>::search_impl(const void *query,
   if (bf_context->group_by_search()) {
     return bf_context->group_by_search_impl(query, qmeta, count);
   } else {
-    return (column_major_order_ ? bf_context->search_column(query, qmeta, count)
-                                : bf_context->search_row(query, qmeta, count));
+    error_code =
+        (column_major_order_ ? bf_context->search_column(query, qmeta, count)
+                             : bf_context->search_row(query, qmeta, count));
+    if (error_code == 0) bf_context->materialize_results();
+    return error_code;
   }
 } catch (const MetadataReadError &error) {
   return error.status;
@@ -381,7 +386,10 @@ int FlatSearcher<BATCH_SIZE>::search_bf_by_key_rows(
 
   if (!bf_context->threshold_is_valid()) return IndexError_NoReady;
 
-  return bf_context->search_bf_by_key_rows(query, p_keys, qmeta, count);
+  error_code = bf_context->search_bf_by_key_rows(query, p_keys, qmeta, count);
+  if (error_code == 0 && !bf_context->group_by_search())
+    bf_context->materialize_results();
+  return error_code;
 } catch (const MetadataReadError &error) {
   return error.status;
 } catch (const std::bad_alloc &) {

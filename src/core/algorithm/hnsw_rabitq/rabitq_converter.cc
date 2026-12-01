@@ -123,7 +123,7 @@ int RabitqConverter::train(IndexHolder::Pointer holder) {
 }
 
 int RabitqConverter::train(IndexHolder::Pointer holder,
-                           IndexThreads::Pointer threads) {
+                           IndexThreads::Pointer threads) try {
   if (!holder) {
     LOG_ERROR("Null holder for training");
     return IndexError_InvalidArgument;
@@ -204,22 +204,23 @@ int RabitqConverter::train(IndexHolder::Pointer holder,
     return ret;
   }
 
-  if (cents.size() != num_clusters_) {
+  const auto trained_clusters = cents.size();
+  if (trained_clusters != num_clusters_) {
     LOG_WARN("Expected %zu clusters, got %zu", num_clusters_, cents.size());
-    num_clusters_ = cents.size();
   }
-  // Extract original centroids (for LinearSeeker query)
-  centroids_.resize(num_clusters_ * dimension_);
-  // Extract rotated centroids (for quantization)
-  rotated_centroids_.resize(num_clusters_ * padded_dim_);
-  for (uint32_t i = 0; i < num_clusters_; ++i) {
+  std::vector<float> centroids(trained_clusters * dimension_);
+  std::vector<float> rotated_centroids(trained_clusters * padded_dim_);
+  for (size_t i = 0; i < trained_clusters; ++i) {
     const float *cent_data = static_cast<const float *>(cents[i].feature());
     // Save original centroids
-    std::memcpy(&centroids_[i * dimension_], cent_data,
+    std::memcpy(&centroids[i * dimension_], cent_data,
                 dimension_ * sizeof(float));
     // Save rotated centroids
-    this->rotator_->rotate(cent_data, &rotated_centroids_[i * padded_dim_]);
+    this->rotator_->rotate(cent_data, &rotated_centroids[i * padded_dim_]);
   }
+  centroids_ = std::move(centroids);
+  rotated_centroids_ = std::move(rotated_centroids);
+  num_clusters_ = trained_clusters;
 
   stats_.set_trained_count(sampler->count());
   stats_.set_trained_costtime(timer.milli_seconds());
@@ -228,6 +229,8 @@ int RabitqConverter::train(IndexHolder::Pointer holder,
            static_cast<size_t>(timer.milli_seconds()));
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 

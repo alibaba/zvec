@@ -483,7 +483,7 @@ int HnswRabitqStreamerEntity::add_vector(level_t level, key_t key,
 
   std::lock_guard<std::mutex> lock(mutex_);
   // duplicate check
-  if (ailego_unlikely(filter_same_key_ && get_id(key) != kInvalidNodeId)) {
+  if (ailego_unlikely(is_duplicate_key(key))) {
     LOG_WARN("Try to add duplicate key, ignore it");
     return IndexError_Duplicate;
   }
@@ -558,7 +558,7 @@ int HnswRabitqStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
   std::lock_guard<std::mutex> lock(mutex_);
 
   // duplicate check
-  if (ailego_unlikely(filter_same_key_ && get_id(key) != kInvalidNodeId)) {
+  if (ailego_unlikely(is_duplicate_key(key))) {
     LOG_WARN("Try to add duplicate key, ignore it");
     return IndexError_Duplicate;
   }

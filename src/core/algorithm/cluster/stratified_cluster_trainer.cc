@@ -140,7 +140,7 @@ int StratifiedClusterTrainer::cleanup() {
 }
 
 int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
-                                    IndexHolder::Pointer holder) {
+                                    IndexHolder::Pointer holder) try {
   ailego::ElapsedTime timer;
   if (!holder) {
     return IndexError_InvalidArgument;
@@ -200,6 +200,20 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
   // Only an unsupported capability may fall back. Real read/validation errors
   // must propagate, rather than retrying an already consumed holder.
   if (result == IndexError_NotImplemented) {
+    // Both fallback paths consume fallible holders. A lazy read can fail
+    // after is_valid(), and advancing past the final row can report an error.
+    auto collect = [&](auto &features) -> int {
+      auto iter = holder->create_iterator();
+      if (!iter) return IndexError_NoMemory;
+      for (; iter->is_valid(); iter->next()) {
+        if (int error = iter->status()) return error;
+        const void *row = iter->data();
+        if (int error = iter->status()) return error;
+        if (!row) return IndexError_ReadData;
+        features.emplace(row);
+      }
+      return iter->status();
+    };
     IndexFeatures::Pointer features;
     if (train_sample_count > 0) {
       LOG_INFO(
@@ -214,10 +228,7 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
                                ? train_sample_count
                                : holder->count();
       sampler->reserve(pre_reserve);
-      for (auto iter = holder->create_iterator(); iter && iter->is_valid();
-           iter->next()) {
-        sampler->emplace(iter->data());
-      }
+      result = collect(*sampler);
       features = sampler;
     } else {
       LOG_INFO(
@@ -231,13 +242,12 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
       if (holder->count() != static_cast<size_t>(-1)) {
         no_sampler->reserve(holder->count());
       }
-      for (auto iter = holder->create_iterator(); iter && iter->is_valid();
-           iter->next()) {
-        no_sampler->emplace(iter->data());
-      }
+      result = collect(*no_sampler);
 
       features = no_sampler;
     }
+
+    if (result != 0) return result;
 
     // A requested sample may exceed the corpus, and an iterator's size may be
     // unknown until it has been consumed. Report the actual training input.
@@ -292,6 +302,8 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
   stats_.set_trained_costtime(timer.milli_seconds());
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int StratifiedClusterTrainer::load(IndexStorage::Pointer cntr) {

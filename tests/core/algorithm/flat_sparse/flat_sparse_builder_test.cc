@@ -15,8 +15,11 @@
 #include "flat_sparse/flat_sparse_builder.h"
 #include <future>
 #include <iostream>
+#include <numeric>
 #include <vector>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include "tests/test_util.h"
 
 using namespace zvec::core;
@@ -48,6 +51,103 @@ void FlatSparseBuilderTest::SetUp() {
 
 void FlatSparseBuilderTest::TearDown() {
   zvec::test_util::RemoveTestPath(_dir);
+}
+
+TEST_F(FlatSparseBuilderTest, DumpConvertedProviderWithGapsAndReadFailure) {
+  auto &pool = MemoryLimitPool::get_instance();
+  auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(128U << 20));
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  auto streamer = IndexFactory::CreateStreamer("FlatSparseStreamer");
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  auto meta = *_index_meta_ptr;
+  meta.set_searcher("FlatSparseSearcher", 0, Params{});
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(_dir + "source", true));
+  ASSERT_EQ(0, streamer->init(meta, {}));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  const IndexQueryMeta query(IndexMeta::MT_SPARSE, IndexMeta::DT_FP32);
+  constexpr uint64_t key = UINT64_C(1) << 40;
+  constexpr uint32_t count = 9000;
+  std::vector<uint32_t> dims(count);
+  std::iota(dims.begin(), dims.end(), 0u);
+  std::vector<float> values(count, 1.0f);
+  ASSERT_EQ(0, streamer->add_impl(key, count, dims.data(), values.data(), query,
+                                  context));
+  std::unique_ptr<IndexStreamer::PreparedAdd> unpublished;
+  ASSERT_EQ(0, streamer->prepare_add_with_id(12, 1, dims.data(), values.data(),
+                                             query, context, &unpublished));
+  unpublished.reset();
+  auto provider = streamer->create_sparse_provider();
+  ASSERT_EQ(12u, provider->count());
+  auto converter = IndexFactory::CreateConverter("HalfFloatSparseConverter");
+  ASSERT_EQ(0, converter->init(meta, {}));
+  ASSERT_EQ(0, converter->transform(provider));
+  auto converted = converter->sparse_result();
+  auto builder = IndexFactory::CreateBuilder("FlatSparseBuilder");
+  ASSERT_EQ(0, builder->init(converter->meta(), {}));
+  ASSERT_EQ(0, builder->build(converted));
+
+  auto dump = [&](const std::string &path) {
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    EXPECT_EQ(0, dumper->create(path));
+    int ret = builder->dump(dumper);
+    EXPECT_EQ(0, dumper->close());
+    return ret;
+  };
+  {
+    MemoryReservation pressure;
+    pressure.add(pool.available() - 256);
+    auto iter = converted->create_iterator();
+    ASSERT_FALSE(iter->is_valid());
+    EXPECT_EQ(IndexError_NoMemory, iter->status());
+    EXPECT_EQ(IndexError_NoMemory, dump(_dir + "partial"));
+  }
+  const auto path = _dir + "sealed";
+  ASSERT_EQ(0, dump(path));
+  EXPECT_EQ(1u, builder->stats().dumped_count());
+  auto reader = IndexFactory::CreateStorage("FileReadStorage");
+  ASSERT_EQ(0, reader->init({}));
+  ASSERT_EQ(0, reader->open(path, false));
+  auto searcher = IndexFactory::CreateSearcher("FlatSparseSearcher");
+  ASSERT_EQ(0, searcher->init({}));
+  ASSERT_EQ(0, searcher->load(reader, nullptr));
+  auto sealed = searcher->create_sparse_provider();
+  ASSERT_EQ(1u, sealed->count());
+  IndexSparseDocument doc;
+  ASSERT_EQ(0, sealed->get_sparse_vector(key, doc));
+  EXPECT_EQ(count, doc.sparse_count());
+  EXPECT_EQ(std::string(reinterpret_cast<const char *>(dims.data()),
+                        count * sizeof(uint32_t)),
+            doc.sparse_indices());
+  ASSERT_EQ(count * sizeof(uint16_t), doc.sparse_values().size());
+  uint16_t last = 0;
+  std::memcpy(&last, doc.sparse_values().data() + (count - 1) * sizeof(last),
+              sizeof(last));
+  EXPECT_EQ(0x3c00u, last);
+
+  auto search = searcher->create_context();
+  ASSERT_NE(nullptr, search);
+  search->set_topk(2);
+  const IndexQueryMeta half_query(IndexMeta::MT_SPARSE, IndexMeta::DT_FP16);
+  std::vector<uint16_t> half_values(count, 0x3c00u);
+  ASSERT_EQ(0, searcher->search_impl(count, dims.data(), half_values.data(),
+                                     half_query, search));
+  ASSERT_EQ(1u, search->result().size());
+  EXPECT_EQ(key, search->result().front().key());
+  const float score = search->result().front().score();
+  EXPECT_FLOAT_EQ(-static_cast<float>(count), score);
+
+  search->set_group_params(1, 2);
+  search->set_group_by([](uint64_t) { return "all"; });
+  ASSERT_EQ(0, searcher->search_impl(count, dims.data(), half_values.data(),
+                                     half_query, search));
+  ASSERT_EQ(1u, search->group_result().size());
+  const auto &docs = search->group_result().front().docs();
+  ASSERT_EQ(1u, docs.size());
+  EXPECT_EQ(key, docs.front().key());
+  EXPECT_FLOAT_EQ(score, docs.front().score());
 }
 
 TEST_F(FlatSparseBuilderTest, TestGeneral) {

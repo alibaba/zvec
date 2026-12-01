@@ -1019,8 +1019,8 @@ int Index::search(const VectorData &vector_data,
   return ret;
 } catch (const std::bad_alloc &) {
   if (!diskann_contexts_) {
-    if (param_.index_type != IndexType::kFlat) throw;
-    // Drop any partially prepared Flat scratch and release its budget.
+    if (param_.index_type != IndexType::kFlat && !is_sparse_) throw;
+    // Drop any partially prepared query scratch and release its budget.
     if (context_index_ < context_list.size())
       context_list[context_index_].reset();
   }
@@ -1546,26 +1546,22 @@ int Index::_sparse_search(const VectorData &vector_data,
     values = converted_sparse_values_buffer.data();
   }
 
+  int ret;
   if (search_param->bf_pks != nullptr) {
-    const int ret = streamer_->search_bf_by_keys_impl(
-        sparse_vector.count, indices, values, *search_param->bf_pks, new_meta,
-        context);
-    if (ret != 0) {
-      LOG_ERROR("Failed to search_bf_by_p_keys_impl vector");
-      return ret;
-    }
+    ret = streamer_->search_bf_by_keys_impl(sparse_vector.count, indices,
+                                            values, *search_param->bf_pks,
+                                            new_meta, context);
   } else if (search_param->is_linear) {
-    if (streamer_->search_bf_impl(sparse_vector.count, indices, values,
-                                  new_meta, context) != 0) {
-      LOG_ERROR("Failed to search vector");
-      return core::IndexError_Runtime;
-    }
+    ret = streamer_->search_bf_impl(sparse_vector.count, indices, values,
+                                    new_meta, context);
   } else {
-    if (streamer_->search_impl(sparse_vector.count, indices, values, new_meta,
-                               context) != 0) {
-      LOG_ERROR("Failed to search vector");
-      return core::IndexError_Runtime;
-    }
+    ret = streamer_->search_impl(sparse_vector.count, indices, values, new_meta,
+                                 context);
+  }
+  if (ret != 0) {
+    LOG_ERROR("Failed to search sparse vector: %s",
+              core::IndexError::What(ret));
+    return ret;
   }
   // Retrieve group_by results if applicable
   const bool has_group_by = has_group_by_search(search_param);

@@ -89,10 +89,12 @@ TEST_F(HnswRabitqStreamerTest, TestBuildAndSearch) {
     Provider() : MultiPassIndexProvider(dim) {}
     int get_vectors(const uint64_t *keys, uint32_t count,
                     VectorBlocks &blocks) const override {
+      ++batch_reads;
       if (fail_batch) return IndexError_ReadData;
       return IndexProvider::get_vectors(keys, count, blocks);
     }
     bool fail_batch{false};
+    mutable size_t batch_reads{0};
   };
   auto holder = std::make_shared<Provider>();
   size_t doc_cnt = 1000UL;
@@ -117,6 +119,7 @@ TEST_F(HnswRabitqStreamerTest, TestBuildAndSearch) {
   params.set("proxima.hnsw_rabitq.streamer.max_neighbor_count", 16U);
   params.set("proxima.hnsw_rabitq.streamer.upper_neighbor_count", 8U);
   params.set("proxima.hnsw_rabitq.streamer.scaling_factor", 5U);
+  params.set("proxima.hnsw_rabitq.streamer.filter_same_key", true);
   params.set("proxima.hnsw_rabitq.general.dimension", dim);
   ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
   auto storage = IndexFactory::CreateStorage("MMapFileStorage");
@@ -131,6 +134,12 @@ TEST_F(HnswRabitqStreamerTest, TestBuildAndSearch) {
     IndexQueryMeta query_meta(IndexMeta::DataType::DT_FP32, dim);
     if (it->key() == 18) {
       holder->fail_batch = true;
+      const auto batch_reads = holder->batch_reads;
+      EXPECT_EQ(IndexError_Duplicate,
+                streamer->add_impl(5, it->data(), query_meta, context));
+      EXPECT_EQ(IndexError_Duplicate,
+                streamer->add_with_id_impl(5, it->data(), query_meta, context));
+      EXPECT_EQ(batch_reads, holder->batch_reads);
       EXPECT_EQ(IndexError_ReadData,
                 streamer->add_impl(it->key(), it->data(), query_meta, context));
       EXPECT_EQ(IndexError_ReadData,

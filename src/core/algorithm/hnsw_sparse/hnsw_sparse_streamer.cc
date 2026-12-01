@@ -485,9 +485,10 @@ int HnswSparseStreamer::add_with_id_impl(uint32_t id,
   ctx->update_dist_caculator_distance(add_distance_);
 
   std::string sparse_query_buffer;
-  SparseUtility::TransSparseFormat(sparse_count, sparse_indices, sparse_query,
-                                   entity_.sparse_unit_size(),
-                                   sparse_query_buffer);
+  ret = SparseUtility::EncodeSparseRow(sparse_count, sparse_indices,
+                                       sparse_query, entity_.sparse_unit_size(),
+                                       sparse_query_buffer);
+  if (ret != 0) return ret;
 
   ctx->reset_query(sparse_query_buffer.data());
   ctx->check_need_adjuct_ctx(entity_.doc_cnt());
@@ -572,9 +573,10 @@ int HnswSparseStreamer::add_impl(uint64_t pkey, const uint32_t sparse_count,
   ctx->update_dist_caculator_distance(add_distance_);
 
   std::string sparse_query_buffer;
-  SparseUtility::TransSparseFormat(sparse_count, sparse_indices, sparse_query,
-                                   entity_.sparse_unit_size(),
-                                   sparse_query_buffer);
+  ret = SparseUtility::EncodeSparseRow(sparse_count, sparse_indices,
+                                       sparse_query, entity_.sparse_unit_size(),
+                                       sparse_query_buffer);
+  if (ret != 0) return ret;
 
   ctx->reset_query(sparse_query_buffer.data());
   ctx->check_need_adjuct_ctx(entity_.doc_cnt());
@@ -617,7 +619,7 @@ int HnswSparseStreamer::search_impl(
 int HnswSparseStreamer::search_impl(
     const uint32_t *sparse_count, const uint32_t *sparse_indices,
     const void *sparse_query, const IndexQueryMeta &qmeta, uint32_t count,
-    IndexStreamer::Context::Pointer &context) const {
+    IndexStreamer::Context::Pointer &context) const try {
   int ret = check_params(qmeta);
   if (ailego_unlikely(ret != 0)) {
     return ret;
@@ -695,6 +697,8 @@ int HnswSparseStreamer::search_impl(
   }
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 //! Similarity search with sparse inputs
@@ -710,7 +714,7 @@ int HnswSparseStreamer::search_bf_impl(
 int HnswSparseStreamer::search_bf_impl(
     const uint32_t *sparse_count, const uint32_t *sparse_indices,
     const void *sparse_query, const IndexQueryMeta &qmeta, uint32_t count,
-    IndexStreamer::Context::Pointer &context) const {
+    IndexStreamer::Context::Pointer &context) const try {
   int ret = check_params(qmeta);
   if (ailego_unlikely(ret != 0)) {
     return ret;
@@ -813,6 +817,8 @@ int HnswSparseStreamer::search_bf_impl(
   }
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 //! Linear search by primary keys
@@ -829,7 +835,7 @@ int HnswSparseStreamer::search_bf_by_p_keys_impl(
     const uint32_t *sparse_count, const uint32_t *sparse_indices,
     const void *sparse_query, const std::vector<std::vector<uint64_t>> &p_keys,
     const IndexQueryMeta &qmeta, uint32_t count,
-    Context::Pointer &context) const {
+    Context::Pointer &context) const try {
   int ret = check_params(qmeta);
   if (ailego_unlikely(ret != 0)) {
     return ret;
@@ -937,6 +943,8 @@ int HnswSparseStreamer::search_bf_by_p_keys_impl(
   }
 
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 void HnswSparseStreamer::print_debug_info() {

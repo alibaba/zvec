@@ -20,6 +20,7 @@
 #include <vector>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/core/framework/index_helper.h>
 #include <zvec/core/framework/index_provider.h>
@@ -73,6 +74,26 @@ void IVFBuilderTest::prepare_index_holder(uint32_t base_key, uint32_t num) {
   }
 
   holder_.reset(holder);
+}
+
+TEST_F(IVFBuilderTest, LabelWorkerReturnsNoMemoryAndBuildCanRetry) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(128UL << 20));
+  {
+    IVFBuilder builder;
+    prepare_index_holder(0, 32);
+    threads_ = std::make_shared<SingleQueueIndexThreads>(1, false);
+    ASSERT_EQ(0, builder.init(index_meta_, params_));
+    ASSERT_EQ(0, builder.train(threads_, holder_));
+    const size_t free = pool.capacity() - pool.used();
+    ASSERT_TRUE(pool.try_charge_workspace(free));
+    const int ret = builder.build(threads_, holder_);
+    pool.release_external(free);
+    EXPECT_EQ(IndexError_NoMemory, ret);
+    EXPECT_EQ(0, builder.build(threads_, holder_));
+  }
+  EXPECT_EQ(0, pool.init(previous_capacity));
 }
 
 enum class IteratorErrorOperation { kValidity, kKey, kData };

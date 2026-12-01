@@ -186,7 +186,7 @@ class TemporaryBufferStorage {
     if (!storage_) return IndexError_NoExist;
     int ret = storage_->init(ailego::Params{});
     if (ret != 0) return ret;
-    ret = storage_->open(path_, true);
+    ret = storage_->open_temporary(path_);
     if (ret != 0) return ret;
     if (bytes == 0) return 0;
     ret = storage_->append("data", bytes);

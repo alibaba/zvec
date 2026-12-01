@@ -137,6 +137,16 @@ TEST_F(FlatSparseStreamerTest, PreparedAddCancelsBeforePublishAndReusesGap) {
     EXPECT_EQ(0u, streamer->stats().added_count());
     pending.reset();
 
+    auto group_search = [&] {
+      auto group_context = streamer->create_context();
+      group_context->set_group_params(1, 1);
+      group_context->set_group_by([](uint64_t) { return std::string("all"); });
+      EXPECT_EQ(0, streamer->search_impl(1, dimension, persisted, qmeta,
+                                         group_context));
+      return group_context;
+    };
+    EXPECT_TRUE(group_search()->group_result().empty());
+
     ASSERT_EQ(0, streamer->prepare_add_with_id(2, 1, dimension, persisted,
                                                qmeta, context, &pending));
     ASSERT_NE(nullptr, pending);
@@ -151,6 +161,11 @@ TEST_F(FlatSparseStreamerTest, PreparedAddCancelsBeforePublishAndReusesGap) {
     pending.reset();
 
     auto verify = [&] {
+      const auto grouped = group_search();
+      ASSERT_EQ(1u, grouped->group_result().size());
+      const auto &docs = grouped->group_result()[0].docs();
+      ASSERT_EQ(1u, docs.size());
+      EXPECT_EQ(2u, docs[0].key());
       for (uint32_t id : {0, 1}) {
         EXPECT_EQ(IndexError_NoExist, streamer->get_sparse_vector_by_id(
                                           id, &count, &indices, &values));

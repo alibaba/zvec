@@ -71,7 +71,7 @@ class FlatSearcherProvider : public IndexProvider {
   //! Retrieve a vector using a primary key
   const void *get_vector(uint64_t key) const override try {
     IndexStorage::MemoryBlock block;
-    return get_vector(key, block) == 0
+    return get_vector_by_index(owner_->get_id(key), block) == 0
                ? legacy_buffer_.assign(block, feature_size_)
                : nullptr;
   } catch (const std::bad_alloc &) {

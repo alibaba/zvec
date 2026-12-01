@@ -65,6 +65,12 @@ class ImmutableSegmentView {
 
   int read(size_t offset, void *out, size_t bytes) const {
     if (!out && bytes) return IndexError_InvalidArgument;
+    if (const auto *base = static_cast<const char *>(direct_.data())) {
+      if (offset > size_ || bytes > size_ - offset)
+        return IndexError_InvalidArgument;
+      if (bytes) std::memcpy(out, base + offset, bytes);
+      return 0;
+    }
     IndexStorage::MemoryBlock guard;
     const void *data = nullptr;
     int ret = view(offset, bytes, &guard, &data);

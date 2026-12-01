@@ -902,6 +902,13 @@ class IndexStorage : public IndexModule {
   virtual bool automatic_warmup_enabled() const {
     return false;
   }
+
+ private:
+  friend class TemporaryBufferStorage;
+  // Only the owner of a private scratch directory can open a disposable file.
+  virtual int open_temporary(const std::string &path) {
+    return open(path, true);
+  }
 };
 
 }  // namespace core

@@ -13,7 +13,9 @@
 // limitations under the License.
 #pragma once
 
+#include <map>
 #include <memory>
+#include <thread>
 #include <unordered_map>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
@@ -68,7 +70,7 @@ class FlatSearcher : public IndexSearcher {
   //! Unload index
   int unload() override {
     std::lock_guard<std::mutex> lock(vector_provider_mutex_);
-    vector_provider_.reset();
+    legacy_readers_.reset();
     distance_matrix_ = {};
     quantizer_.reset();
     container_ = nullptr;
@@ -233,10 +235,39 @@ class FlatSearcher : public IndexSearcher {
     return features_segment_->clone();
   }
 
-  const void *get_vector(key_t key) const override {
+  const void *get_vector(key_t key) const override try {
     std::lock_guard<std::mutex> lock(vector_provider_mutex_);
-    if (!vector_provider_) vector_provider_ = this->create_provider();
-    return vector_provider_ ? vector_provider_->get_vector(key) : nullptr;
+    if (!container_) return nullptr;
+    if (const uint8_t *base = features_segment_->base_data()) {
+      const auto id = get_id(key);
+      const size_t stride = meta_.element_size();
+      const size_t count = features_segment_->data_size() / stride;
+      if (id >= count) return nullptr;
+      if (!column_major_order_ || id >= count - count % BATCH_SIZE)
+        return base + static_cast<size_t>(id) * stride;
+    }
+    if (!legacy_readers_) {
+      // Weak TLS references can outlive unload. Keep their control block
+      // separate so destroying the registry releases its storage and charge.
+      ailego::MemoryReservation charge;
+      charge.add_for_allocation(sizeof(LegacyReaders), [&] {
+        legacy_readers_.reset(new LegacyReaders);
+      });
+      legacy_readers_->memory.swap(charge);
+    }
+    static thread_local ThreadReader reader;
+    if (reader.owner.lock() != legacy_readers_) {
+      reader.release();
+      reader.owner = legacy_readers_;
+    }
+    std::lock_guard<std::mutex> guard(legacy_readers_->mutex);
+    auto &provider = legacy_readers_->providers[std::this_thread::get_id()];
+    if (!provider) provider = create_provider();
+    return provider ? provider->get_vector(key) : nullptr;
+  } catch (const MetadataReadError &) {
+    return nullptr;
+  } catch (const std::bad_alloc &) {
+    return nullptr;
   }
 
   int get_vector(key_t key, IndexStorage::MemoryBlock &block) const override {
@@ -260,7 +291,29 @@ class FlatSearcher : public IndexSearcher {
 
   //! Members
   mutable std::mutex vector_provider_mutex_;
-  mutable IndexProvider::Pointer vector_provider_;
+  // The searcher owns one borrowed result per calling thread. Closing the
+  // index or retiring the worker releases that thread's provider and scratch.
+  struct LegacyReaders {
+    ailego::MemoryReservation memory;
+    std::mutex mutex;
+    std::map<std::thread::id, IndexProvider::Pointer, std::less<>,
+             ailego::BudgetedAllocator<
+                 std::pair<const std::thread::id, IndexProvider::Pointer>>>
+        providers;
+  };
+  struct ThreadReader {
+    std::weak_ptr<LegacyReaders> owner;
+    void release() {
+      if (auto live = owner.lock()) {
+        std::lock_guard<std::mutex> lock(live->mutex);
+        live->providers.erase(std::this_thread::get_id());
+      }
+    }
+    ~ThreadReader() {
+      release();
+    }
+  };
+  mutable std::shared_ptr<LegacyReaders> legacy_readers_;
   ImmutableSegmentView keys_;
   std::unordered_map<
       key_t, node_id_t, std::hash<key_t>, std::equal_to<key_t>,

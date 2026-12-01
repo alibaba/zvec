@@ -90,8 +90,7 @@ class FlatSparseEntity {
     for (node_id_t i = 0; i < doc_cnt(); i++) {
       uint64_t key = get_key(i);
       if (ailego_unlikely(key == kInvalidKey)) {
-        LOG_ERROR("The key of node_id[%u] not found in keys map", i);
-        return IndexError_Runtime;
+        continue;
       }
       if (!filter.is_valid() || !filter(key)) {
         float dist = get_search_distance(sparse_vector, i);

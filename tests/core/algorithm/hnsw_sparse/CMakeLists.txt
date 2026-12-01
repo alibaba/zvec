@@ -7,7 +7,8 @@ foreach(CC_SRCS ${ALL_TEST_SRCS})
   cc_gtest(
       NAME ${CC_TARGET}
       STRICT
-      LIBS zvec_ailego core_framework core_utility core_metric core_quantizer core_knn_hnsw_sparse
+      LIBS zvec_ailego core_framework core_utility core_metric core_quantizer
+           core_knn_hnsw_sparse core_knn_flat_sparse
       SRCS ${CC_SRCS}
       INCS . ${PROJECT_ROOT_DIR}/src/core ${PROJECT_ROOT_DIR}/src/core/algorithm/hnsw_sparse
     )

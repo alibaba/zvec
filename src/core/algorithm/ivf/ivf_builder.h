@@ -279,30 +279,30 @@ class IVFBuilder : public IndexBuilder {
     return converter;
   }
 
-  //! Select the nearest centroid id for the vector
-  void label(const std::shared_ptr<VectorList> &vecs) {
-    // The labeling task owns its Flat context, including budgeted results.
-    // A worker can outlive this builder and must not retain the index's state.
-    IndexSearcher::Context::Pointer context;
-    for (size_t i = 0; i < vecs->size(); ++i) {
-      auto &vec = (*vecs)[i];
+  void record_error(int status) {
+    int expected = 0;
+    err_code_.compare_exchange_strong(expected, status);
+  }
 
-      uint32_t centroid_idx = centroid_index_->search_nearest_centroid(
-          vec.data(), vec.size(), context);
-      if (centroid_idx == IVFCentroidIndex::kInvalidID) {
-        LOG_ERROR("Failed to search nearest centroid in CentroidIndex");
-        if (!error_.exchange(true)) {
-          err_code_ = IndexError_Runtime;
-        }
+  //! Select the nearest centroid id for the vector
+  void label(const std::shared_ptr<VectorList> &vecs) try {
+    IndexSearcher::Context::Pointer context;
+    for (const auto &vec : *vecs) {
+      if (err_code_.load() != 0) return;
+      uint32_t centroid_idx;
+      int ret = centroid_index_->search_nearest_centroid(
+          vec.data(), vec.size(), context, &centroid_idx);
+      if (ret != 0) {
+        record_error(ret);
         return;
       }
       ailego_assert_with(centroid_idx < labels_.size(), "Index Overflow");
-      mutex_.lock();
+      std::lock_guard<std::mutex> lock(mutex_);
       labels_[centroid_idx].emplace_back(vec.id());
-      mutex_.unlock();
     }
+  } catch (const std::bad_alloc &) {
+    record_error(IndexError_NoMemory);
   }
-
 
  private:
   //! Constants
@@ -338,8 +338,7 @@ class IVFBuilder : public IndexBuilder {
   std::vector<IndexConverter::Pointer> quantizers_{};
   std::shared_ptr<zvec::turbo::Quantizer> turbo_quantizer_{};
 
-  std::atomic_bool error_{false};
-  int err_code_{0};
+  std::atomic<int> err_code_{0};
 
   uint32_t thread_count_{0};
   uint32_t sample_count_{0};

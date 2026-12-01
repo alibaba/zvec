@@ -69,7 +69,7 @@ class FlatSparseBuilder : public IndexBuilder {
  private:
   int do_dump(const IndexDumper::Pointer &dumper, uint32_t *dump_count);
 
-  int dump_meta(IndexDumper *dumper);
+  int dump_meta(IndexDumper *dumper, uint32_t doc_count);
 
   int dump_vector_and_offset(IndexDumper *dumper, FlatDumpKeys *keys);
 

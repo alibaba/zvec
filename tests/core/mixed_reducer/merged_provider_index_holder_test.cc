@@ -22,14 +22,17 @@
 #include <functional>
 #include <future>
 #include <limits>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/fp32_quantizer/fp32_quantizer.h>
 #include <zvec/ailego/container/vector.h>
+#include <zvec/ailego/logger/logger.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
 #include "ailego/pattern/defer.h"
+#include "algorithm/ivf/ivf_params.h"
 #include "mixed_reducer/mixed_reducer_params.h"
 #include "mixed_reducer/mixed_streamer_reducer.h"
 #include "utility/temporary_buffer_storage.h"
@@ -1484,6 +1487,120 @@ struct RestoreSpoolTestBudget {
   const size_t capacity{ailego::PoolPayloadBudget::get_instance().capacity()};
 };
 
+TEST(MergedProviderIndexHolderTest, UnpublishedScratchPoolSkipsCloseLogging) {
+  class CloseLogCounter final : public ailego::Logger {
+   public:
+    int init(const ailego::Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    void log(int, const char *, int, const char *format, va_list) override {
+      if (std::string_view(format).find("VecBufferPool stats:") == 0) {
+        ++calls;
+        throw std::bad_alloc();
+      }
+    }
+    std::atomic<size_t> calls{0};
+  };
+
+  RestoreSpoolTestBudget restore_budget;
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  ASSERT_EQ(0, pool.init(128UL << 10));
+  auto observer = std::make_shared<CloseLogCounter>();
+  auto previous = ailego::LoggerBroker::Register(observer);
+  int level = ailego::Logger::LEVEL_DEBUG;
+  while (level < ailego::Logger::LEVEL_FATAL &&
+         !ailego::LoggerBroker::IsLevelEnabled(level))
+    ++level;
+  AILEGO_DEFER([&] {
+    ailego::LoggerBroker::SetLevel(level);
+    ailego::LoggerBroker::Register(std::move(previous));
+  });
+  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
+
+  std::string prefix;
+  ASSERT_EQ(0, TemporaryBufferStorage::DefaultPrefix("scratch-open", &prefix));
+  TemporaryBufferStorage::Pointer scratch;
+  EXPECT_EQ(IndexError_NoMemory,
+            TemporaryBufferStorage::CreateEmpty(prefix, &scratch));
+  EXPECT_FALSE(scratch);
+  EXPECT_EQ(0u, observer->calls.load());
+
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateEmpty(prefix, &scratch));
+  scratch.reset();
+  EXPECT_EQ(0u, observer->calls.load());
+
+  const std::string source_path = "scratch-dump-source.index";
+  const std::string failed_path = "scratch-dump-failed.index";
+  const std::string sealed_path = "scratch-dump-sealed.index";
+  const std::array paths{source_path, failed_path, sealed_path};
+  for (const auto &file : paths) std::filesystem::remove(file);
+  AILEGO_DEFER([&] {
+    for (const auto &file : paths) std::filesystem::remove(file);
+  });
+  auto source = IndexFactory::CreateStorage("MMapFileStorage");
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_NE(nullptr, source);
+  ASSERT_NE(nullptr, streamer);
+  ASSERT_EQ(0, source->init({}));
+  ASSERT_EQ(0, source->open(source_path, true));
+  constexpr size_t dimension = 16;
+  IndexMeta meta(IndexMeta::DT_FP32, dimension);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params{});
+  ASSERT_EQ(0, streamer->init(meta, {}));
+  ASSERT_EQ(0, streamer->open(source));
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dimension);
+  const std::array<float, dimension> row{};
+  for (uint64_t id = 0; id < 24; ++id)
+    ASSERT_EQ(0, streamer->add_impl(id, row.data(), qmeta, context));
+  {
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_NE(nullptr, dumper);
+    ASSERT_EQ(0, dumper->create(failed_path));
+    ailego::MemoryReservation pressure;
+    constexpr size_t available = 128UL << 10;
+    ASSERT_GT(pool.available(), available);
+    pressure.add(pool.available() - available);
+    EXPECT_EQ(IndexError_NoMemory, streamer->dump(dumper));
+  }
+  {
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_NE(nullptr, dumper);
+    ASSERT_EQ(0, dumper->create(sealed_path));
+    ASSERT_EQ(0, streamer->dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+  }
+  EXPECT_EQ(0u, observer->calls.load());
+
+  const std::string path = "persistent-after-scratch.index";
+  std::filesystem::remove(path);
+  AILEGO_DEFER([&] { std::filesystem::remove(path); });
+  const uint32_t expected = 42;
+  auto storage = IndexFactory::CreateStorage("BufferStorage");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path, true));
+  ASSERT_EQ(0, storage->append("data", sizeof(expected)));
+  ASSERT_EQ(sizeof(expected),
+            storage->get("data")->write(0, &expected, sizeof(expected)));
+  EXPECT_EQ(0, storage->close());
+  EXPECT_EQ(1u, observer->calls.load());
+
+  auto reader = IndexFactory::CreateStorage("FileReadStorage");
+  ASSERT_NE(nullptr, reader);
+  ASSERT_EQ(0, reader->init({}));
+  ASSERT_EQ(0, reader->open(path, false));
+  uint32_t read_back = 0;
+  ASSERT_EQ(sizeof(read_back),
+            reader->get("data")->fetch(0, &read_back, sizeof(read_back)));
+  EXPECT_EQ(expected, read_back);
+}
+
 TEST(MergedProviderIndexHolderTest,
      SpoolUsesConfiguredScratchAndRemovesOwnedFiles) {
   namespace fs = std::filesystem;
@@ -1529,7 +1646,22 @@ TEST(MergedProviderIndexHolderTest,
   EXPECT_EQ(expected, observed);
   EXPECT_EQ(IndexError_InvalidArgument,
             scratch->read(4093, &observed, sizeof(observed)));
+  // Keep a second name for the private inode so the test can inspect it
+  // after all handles have closed and scratch has removed its own path.
+  const auto alias = root / "discarded-data";
+  std::error_code link_error;
+  fs::create_hard_link(file, alias, link_error);
+  const auto data_offset = scratch->storage()->get("data")->data_offset();
   scratch.reset();
+  if (!link_error) {
+    AILEGO_DEFER([&] { EXPECT_TRUE(fs::remove(alias)); });
+    ailego::File raw;
+    ASSERT_TRUE(raw.open(ailego::FileHelper::PathToUtf8(alias), true));
+    uint32_t disk_value = expected;
+    ASSERT_EQ(sizeof(disk_value),
+              raw.read(data_offset + 4092, &disk_value, sizeof(disk_value)));
+    EXPECT_EQ(0u, disk_value);
+  }
   EXPECT_FALSE(fs::exists(file));
   EXPECT_FALSE(fs::exists(file.parent_path()));
   EXPECT_TRUE(fs::is_empty(root));
@@ -1766,6 +1898,107 @@ TEST(MergedProviderIndexHolderTest,
 }
 
 TEST(MergedProviderIndexHolderTest,
+     ConverterTrainingPropagatesSpoolCancellation) {
+  class CancelOnRead final : public IndexHolder {
+   public:
+    CancelOnRead(IndexHolder::Pointer input, std::atomic<bool> &stop)
+        : input_(std::move(input)), stop_(stop) {}
+    size_t count() const override {
+      return input_->count();
+    }
+    size_t dimension() const override {
+      return input_->dimension();
+    }
+    size_t element_size() const override {
+      return input_->element_size();
+    }
+    IndexMeta::DataType data_type() const override {
+      return input_->data_type();
+    }
+    bool multipass() const override {
+      return input_->multipass();
+    }
+    Iterator::Pointer create_iterator() override {
+      class CancelingIterator final : public IndexHolder::Iterator {
+       public:
+        CancelingIterator(Iterator::Pointer input, std::atomic<bool> &stop)
+            : input_(std::move(input)), stop_(stop) {}
+        bool is_valid() const override {
+          return input_->is_valid();
+        }
+        const void *data() const override {
+          stop_.store(true);
+          return input_->data();
+        }
+        uint64_t key() const override {
+          return input_->key();
+        }
+        void next() override {
+          input_->next();
+        }
+        int status() const override {
+          return input_->status();
+        }
+
+       private:
+        Iterator::Pointer input_;
+        std::atomic<bool> &stop_;
+      };
+      auto iter = input_->create_iterator();
+      if (!iter) return nullptr;
+      return std::make_unique<CancelingIterator>(std::move(iter), stop_);
+    }
+
+   private:
+    IndexHolder::Pointer input_;
+    std::atomic<bool> &stop_;
+  };
+
+  RestoreSpoolTestBudget restore;
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(64UL << 20));
+  constexpr size_t dimension = 128;
+  // Exceed the inline spool threshold so the training iterator uses the file.
+  std::vector<std::pair<uint64_t, float>> docs;
+  for (uint64_t id = 0; id < 129; ++id) {
+    docs.emplace_back(id, static_cast<float>(id));
+  }
+  auto source = MakeSource(std::make_shared<TestStreamer>(
+      [&](size_t) { return MakeProvider(docs, dimension); },
+      std::make_shared<ProviderLifetimeStats>(), dimension));
+  source.provider_meta = IndexQueryMeta(IndexMeta::DT_FP32, dimension);
+  for (const std::string name :
+       {"MipsConverter", "UniformUint7Converter", "UniformUint8Converter"}) {
+    SCOPED_TRACE(name);
+    auto converter = IndexFactory::CreateConverter(name);
+    ASSERT_NE(nullptr, converter);
+    IndexMeta meta(IndexMeta::DT_FP32, dimension);
+    meta.set_metric(
+        name == "MipsConverter" ? "InnerProduct" : "SquaredEuclidean", 0,
+        ailego::Params{});
+    ASSERT_EQ(0, converter->init(meta, {}));
+
+    std::atomic<bool> stop{false};
+    auto make_input = [&] {
+      auto input = std::make_shared<MergedProviderIndexHolder>(
+          source.provider_meta,
+          std::vector<MergedProviderIndexHolder::Source>{source},
+          ailego::MemoryReservation{}, true);
+      EXPECT_EQ(0, input->init({}, &stop));
+      return input;
+    };
+    auto canceled = make_input();
+    EXPECT_EQ(IndexError_Canceled,
+              converter->train(std::make_shared<CancelOnRead>(canceled, stop)));
+    EXPECT_EQ(IndexError_Canceled, canceled->status());
+    stop.store(false);
+    auto retry = make_input();
+    ASSERT_EQ(0, converter->train(retry));
+    EXPECT_EQ(docs.size(), converter->stats().trained_count());
+    EXPECT_EQ(0, retry->status());
+  }
+}
+
+TEST(MergedProviderIndexHolderTest,
      PageableSpoolDecodesAndRejectsDecodeFailure) {
   RestoreSpoolTestBudget restore;
   ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(2UL << 20));
@@ -1948,7 +2181,8 @@ class StableSpoolRowsStreamer final : public IndexStreamer {
       std::make_shared<StableSpoolRowsProvider>()};
 };
 
-TEST(MergedProviderIndexHolderTest, PageableSpoolDeclinesStableSourcePointers) {
+TEST(MergedProviderIndexHolderTest,
+     PageableSpoolPreservesStableSourcePointers) {
   RestoreSpoolTestBudget restore;
   ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(2UL << 20));
   auto source = MakeSource(std::make_shared<StableSpoolRowsStreamer>());
@@ -1966,12 +2200,89 @@ TEST(MergedProviderIndexHolderTest, PageableSpoolDeclinesStableSourcePointers) {
     MergedProviderIndexHolder spooled(source.provider_meta, {source}, {}, true);
     ASSERT_EQ(0, spooled.init({}));
     std::shared_ptr<const void> lifetime;
-    ASSERT_EQ(IndexError_NotImplemented, spooled.retain_stable_data(&lifetime));
-    EXPECT_EQ(nullptr, lifetime);
+    ASSERT_EQ(0, spooled.retain_stable_data(&lifetime));
+    EXPECT_NE(nullptr, lifetime);
     EXPECT_EQ(expected, ReadAll(&spooled));
   }
 }
 
+
+TEST(MergedProviderIndexHolderTest, MmapHnswToMipsIvfBuildUnderCopyBudget) {
+  RestoreSpoolTestBudget restore;
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  ASSERT_EQ(0, pool.init(128UL << 20));
+  constexpr size_t count = 93;
+  constexpr size_t dimension = 128;
+  constexpr size_t build_room = 30000;
+  static_assert(build_room < count * dimension * sizeof(float));
+
+  const std::string path = "mmap-hnsw-for-mips-ivf.index";
+  std::filesystem::remove(path);
+  AILEGO_DEFER([&] { std::filesystem::remove(path); });
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  auto streamer = IndexFactory::CreateStreamer("HnswStreamer");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_NE(nullptr, streamer);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path, true));
+  IndexMeta source_meta(IndexMeta::DT_FP32, dimension);
+  source_meta.set_metric("SquaredEuclidean", 0, ailego::Params{});
+  ailego::Params hnsw_params;
+  hnsw_params.set("proxima.hnsw.streamer.max_neighbor_count", 16U);
+  hnsw_params.set("proxima.hnsw.streamer.upper_neighbor_count", 8U);
+  hnsw_params.set("proxima.hnsw.streamer.scaling_factor", 5U);
+  ASSERT_EQ(0, streamer->init(source_meta, hnsw_params));
+  ASSERT_EQ(0, streamer->open(storage));
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dimension);
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+  std::array<std::array<float, dimension>, count> rows{};
+  for (size_t i = 0; i < count; ++i) {
+    for (size_t j = 0; j < dimension; ++j)
+      rows[i][j] = static_cast<float>(((i + 1) * (j + 1)) % 173) * 0.01f;
+    ASSERT_EQ(0, streamer->add_impl(i, rows[i].data(), qmeta, context));
+  }
+  ASSERT_EQ(0, streamer->flush(0));
+
+  auto source = MakeSource(streamer);
+  source.provider_meta = qmeta;
+  auto input = std::make_shared<MergedProviderIndexHolder>(
+      source.provider_meta,
+      std::vector<MergedProviderIndexHolder::Source>{source},
+      ailego::MemoryReservation{}, true);
+  ASSERT_EQ(0, input->init({}));
+  IndexMeta target_meta(IndexMeta::DT_FP32, dimension);
+  target_meta.set_metric("InnerProduct", 0, ailego::Params{});
+  ailego::Params params;
+  params.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
+  params.set(PARAM_IVF_BUILDER_TRAIN_SAMPLE_COUNT, 20U);
+  params.set(PARAM_IVF_BUILDER_CLUSTER_CLASS, "KmeansCluster");
+  auto builder = IndexFactory::CreateBuilder("IVFBuilder");
+  ASSERT_NE(nullptr, builder);
+  auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
+  ASSERT_EQ(0, builder->init(target_meta, params));
+  ASSERT_EQ(0, builder->train(threads, input));
+  {
+    ASSERT_GT(pool.available(), build_room);
+    ailego::MemoryReservation pressure;
+    pressure.add(pool.available() - build_room);
+    ASSERT_EQ(0, builder->build(threads, input));
+  }
+  std::shared_ptr<const void> lifetime;
+  ASSERT_EQ(0, input->retain_stable_data(&lifetime));
+  ASSERT_NE(nullptr, lifetime);
+  auto iter = input->create_iterator();
+  ASSERT_NE(nullptr, iter);
+  for (size_t i = 0; i < count; ++i) {
+    ASSERT_TRUE(iter->is_valid());
+    EXPECT_EQ(i, iter->key());
+    ASSERT_NE(nullptr, iter->data());
+    EXPECT_EQ(0, std::memcmp(rows[i].data(), iter->data(), sizeof(rows[i])));
+    iter->next();
+  }
+  EXPECT_FALSE(iter->is_valid());
+  EXPECT_EQ(0, iter->status());
+}
 
 TEST(MergedProviderIndexHolderTest, TinySpoolUsesChargedBoundedInlineStorage) {
   RestoreSpoolTestBudget restore;

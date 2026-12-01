@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <thread>
 #include <tuple>
 #include <ailego/utility/memory_helper.h>
 #include <gtest/gtest.h>
@@ -92,8 +93,86 @@ class FlatMemoryLifetimeTest
 };
 
 TEST_P(FlatMemoryLifetimeTest, LegacyPointerSurvivesTemporaryProvider) {
-  check_vector(searcher_->get_vector(key(3)), 3);
-  check_vector(searcher_->get_vector(key(kCount - 1)), kCount - 1);
+  const void *first = searcher_->get_vector(key(3));
+  check_vector(first, 3);
+  std::thread other([&] {
+    check_vector(searcher_->get_vector(key(kCount - 1)), kCount - 1);
+  });
+  other.join();
+  check_vector(first, 3);
+}
+
+TEST_P(FlatMemoryLifetimeTest, MappedRowNeedsNoScratchOnFirstRead) {
+  if (std::string(std::get<0>(GetParam())) != "MMapFileReadStorage") return;
+  auto &pool = MemoryLimitPool::get_instance();
+  const size_t free = pool.capacity() - pool.used();
+  ASSERT_TRUE(pool.try_charge_workspace(free));
+  // The last row is also row-major in the tail of a column-major index.
+  const void *row = searcher_->get_vector(key(kCount - 1));
+  pool.release_external(free);
+  check_vector(row, kCount - 1);
+}
+
+TEST_P(FlatMemoryLifetimeTest, SuccessfulSearchOwnsCompleteBatchResults) {
+  auto context = searcher_->create_context();
+  ASSERT_NE(nullptr, context);
+  context->set_topk(1);
+  float query[2 * kDimension] = {};
+  for (size_t d = 0; d < kDimension; ++d) {
+    query[d] = value(3, d);
+    query[kDimension + d] = value(4, d);
+  }
+  ASSERT_EQ(0, searcher_->search_impl(
+                   query, IndexQueryMeta(IndexMeta::DT_FP32, kDimension), 2,
+                   context));
+  auto &pool = MemoryLimitPool::get_instance();
+  const size_t free = pool.capacity() - pool.used();
+  ASSERT_TRUE(pool.try_charge_workspace(free));
+  EXPECT_NO_THROW({
+    EXPECT_EQ(key(3), context->result(0).at(0).key());
+    EXPECT_EQ(key(4), context->mutable_result(1)->at(0).key());
+  });
+  pool.release_external(free);
+}
+
+TEST_P(FlatMemoryLifetimeTest, ColumnBatchEvaluatesFilterOncePerRow) {
+  if (!std::get<1>(GetParam())) return;
+  ASSERT_EQ(0, searcher_->unload());
+  Params params;
+  params.set("proxima.flat.read_block_size", 128U);
+  ASSERT_EQ(0, searcher_->init(params));
+  ASSERT_EQ(0, searcher_->load(storage_, nullptr));
+  // The batch exceeds a 64 KiB transpose tile, with a single-query tail.
+  constexpr size_t queries = 64 * 1024 / (kDimension * sizeof(float)) + 1;
+  const auto qmeta = IndexQueryMeta(IndexMeta::DT_FP32, kDimension);
+  std::vector<float> data(queries * kDimension);
+  for (size_t row = 0; row < queries; ++row)
+    for (size_t d = 0; d < kDimension; ++d)
+      data[row * kDimension + d] = value(kCount - 1, d);
+  auto context = searcher_->create_context();
+  ASSERT_NE(nullptr, context);
+  context->set_topk(1);
+
+  // Exercise empty results, an isolated column lane, and the row-major tail.
+  for (size_t kept : {kCount, size_t{1}, kCount - 1}) {
+    const bool has_match = kept < kCount;
+    const float delta = value(kCount - 1, 0) - value(kept, 0);
+    size_t calls = 0;
+    context->set_filter([&](uint64_t id) {
+      ++calls;
+      return !has_match || id != key(kept);
+    });
+    ASSERT_EQ(0, searcher_->search_impl(data.data(), qmeta, queries, context));
+    EXPECT_EQ(kCount, calls);
+    for (size_t q = 0; q < queries; ++q) {
+      const auto &result = context->result(q);
+      ASSERT_EQ(has_match ? 1u : 0u, result.size());
+      if (has_match) {
+        EXPECT_EQ(key(kept), result.front().key());
+        EXPECT_FLOAT_EQ(kDimension * delta * delta, result.front().score());
+      }
+    }
+  }
 }
 
 TEST_P(FlatMemoryLifetimeTest, CallerBlocksSurviveProviderAndLaterReads) {
