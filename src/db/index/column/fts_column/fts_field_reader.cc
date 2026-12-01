@@ -235,8 +235,7 @@ float ConservativeFtsTermScore(const BM25Scorer &scorer, uint64_t df,
 
 float FtsFieldReader::max_score(const FtsDictionaryEntry &term,
                                 float boost) const {
-  if (term.owner_.get() != dictionary_.get() || boost != 1.0f ||
-      !SupportsFiniteBounds()) {
+  if (term.owner_.get() != dictionary_.get() || !SupportsFiniteBounds()) {
     return std::numeric_limits<float>::infinity();
   }
   return usable_bounds(boost)
@@ -317,16 +316,17 @@ Result<format::PostingSkip> FtsPostingCursor::skip(uint64_t ordinal) {
   return decoded;
 }
 
-Status FtsPostingCursor::load(uint64_t ordinal) {
+Status FtsPostingCursor::decode(uint64_t ordinal, format::PostingBlock *block,
+                                format::PostingSkip *record) {
   const auto &term = term_.metadata();
   format::PostingSkip current;
   if (term.posting_tag == format::PostingTag::kInline) {
     if (ordinal != 0) {
       return Corrupt();
     }
-    block_.count = 1;
-    block_.docs[0] = term.inline_doc;
-    block_.tfs[0] = term.inline_tf;
+    block->count = 1;
+    block->docs[0] = term.inline_doc;
+    block->tfs[0] = term.inline_tf;
     current.last_doc = term.inline_doc;
     current.count = 1;
     current.max_score = term.max_score;
@@ -381,10 +381,18 @@ Status FtsPostingCursor::load(uint64_t ordinal) {
          decoded->docs[decoded->count - 1] != current.last_doc)) {
       return Corrupt();
     }
-    block_ = *decoded;
-    current.last_doc = block_.docs[block_.count - 1];
+    *block = *decoded;
+    current.last_doc = block->docs[block->count - 1];
   }
-  skip_ = current;
+  *record = current;
+  return Status::OK();
+}
+
+Status FtsPostingCursor::load(uint64_t ordinal) {
+  auto status = decode(ordinal, &block_, &skip_);
+  if (!status.ok()) {
+    return status;
+  }
   block_ordinal_ = ordinal;
   within_ = 0;
   started_ = true;
@@ -647,55 +655,93 @@ uint32_t FtsPostingCursor::block_last_doc() const {
   return started_ && !eof_ ? skip_.last_doc : UINT32_MAX;
 }
 
+float FtsPostingCursor::runtime_bound(const format::PostingBlock &block,
+                                      float boost) const {
+  // A posting has at least tf tokens. Holding tf fixed, BM25 is monotone
+  // decreasing in document length. Evaluate each distinct TF with its
+  // shortest possible length, using the same FP32 operations as scoring.
+  const auto df = term_.metadata().document_frequency;
+  const auto &scorer = owner_->scorer_;
+  const float maximum = boost == 1.0f
+                            ? conservative_max_score_
+                            : ConservativeFtsTermScore(scorer, df, boost);
+  if (!std::isfinite(maximum) || !SupportsFiniteBounds()) {
+    return std::numeric_limits<float>::infinity();
+  }
+  const float idf = scorer.idf(df);
+  float upper = 0;
+  uint32_t previous = 0;
+  for (uint32_t i = 0; i < block.count; ++i) {
+    const auto tf = block.tfs[i];
+    if (tf != previous) {
+      upper = std::max(upper, scorer.score_with_idf(idf, tf, tf, boost));
+      previous = tf;
+    }
+  }
+  return upper;
+}
+
 float FtsPostingCursor::block_max_score(float boost) const {
-  if (!started_ || eof_ || boost != 1.0f || !SupportsFiniteBounds()) {
+  if (!started_ || eof_) {
     return std::numeric_limits<float>::infinity();
   }
   return owner_->usable_bounds(boost) ? skip_.max_score
-                                      : conservative_max_score_;
+                                      : runtime_bound(block_, boost);
 }
 
 Result<FtsPostingBound> FtsPostingCursor::bound(uint32_t target, float boost) {
   if (!status_.ok()) {
     return tl::make_unexpected(status_);
   }
-  if (!owner_->usable_bounds(boost)) {
-    const float maximum = boost == 1.0f && SupportsFiniteBounds()
-                              ? conservative_max_score_
-                              : std::numeric_limits<float>::infinity();
-    return FtsPostingBound{maximum, UINT32_MAX};
+  if (!SupportsFiniteBounds() || !std::isfinite(boost) || boost < 0) {
+    return FtsPostingBound{std::numeric_limits<float>::infinity(), UINT32_MAX};
   }
-  if (bound_cache_ && target >= bound_start_ &&
+  if (bound_cache_ && boost == bound_boost_ && target >= bound_start_ &&
       target <= bound_cache_->last_doc) {
     return *bound_cache_;
   }
   const auto &term = term_.metadata();
-  if (term.posting_tag == format::PostingTag::kInline) {
-    return target > term.inline_doc
-               ? FtsPostingBound{0, UINT32_MAX}
-               : FtsPostingBound{term.max_score, term.inline_doc};
-  }
-  if (term.posting_tag == format::PostingTag::kVarint) {
-    return FtsPostingBound{term.max_score, UINT32_MAX};
-  }
-  // Skip records are paged. Keep only the target interval, independently of
-  // the decoded posting block so SHOULD positioning is never disturbed.
-  uint64_t lo = 0, hi = block_count_;
-  FtsPostingBound result{0, UINT32_MAX};
-  while (lo < hi) {
-    const uint64_t mid = lo + (hi - lo) / 2;
-    auto found = skip(mid);
-    if (!found) {
-      return tl::make_unexpected(status_ = found.error());
+  uint64_t ordinal = 0;
+  FtsPostingBound result{term.max_score, UINT32_MAX};
+  if (term.posting_tag == format::PostingTag::kPacked) {
+    // Find the candidate block without disturbing document or position state.
+    uint64_t hi = block_count_;
+    while (ordinal < hi) {
+      const uint64_t mid = ordinal + (hi - ordinal) / 2;
+      auto found = skip(mid);
+      if (!found) {
+        return tl::make_unexpected(status_ = found.error());
+      }
+      if (found->last_doc < target) {
+        ordinal = mid + 1;
+      } else {
+        result = {found->max_score, found->last_doc};
+        hi = mid;
+      }
     }
-    if (found->last_doc < target) {
-      lo = mid + 1;
+  } else if (term.posting_tag == format::PostingTag::kInline) {
+    result.last_doc = term.inline_doc;
+  }
+  if (ordinal == block_count_ || target > result.last_doc) {
+    result = {0, UINT32_MAX};
+  } else if (!owner_->usable_bounds(boost)) {
+    if (started_ && block_ordinal_ == ordinal) {
+      result = {runtime_bound(block_, boost), skip_.last_doc};
     } else {
-      result = {found->max_score, found->last_doc};
-      hi = mid;
+      format::PostingBlock block;
+      format::PostingSkip record;
+      auto status = decode(ordinal, &block, &record);
+      if (!status.ok()) {
+        return tl::make_unexpected(status_ = status);
+      }
+      result = {runtime_bound(block, boost), record.last_doc};
+    }
+    if (target > result.last_doc) {
+      result = {0, UINT32_MAX};
     }
   }
   bound_start_ = target;
+  bound_boost_ = boost;
   bound_cache_ = result;
   return result;
 }

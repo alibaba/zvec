@@ -181,7 +181,10 @@ class FtsPostingCursor {
   FtsPostingCursor() = default;
   Result<format::PostingSkip> skip(uint64_t ordinal);
   Result<format::ByteRange> position_range();
+  Status decode(uint64_t ordinal, format::PostingBlock *block,
+                format::PostingSkip *skip);
   Status load(uint64_t ordinal);
+  float runtime_bound(const format::PostingBlock &block, float boost) const;
   std::shared_ptr<FtsFieldReader> owner_;
   FtsDictionaryEntry term_;
   std::unique_ptr<FtsSectionReader> postings_, skips_, lengths_,
@@ -197,6 +200,7 @@ class FtsPostingCursor {
   bool started_{false}, eof_{false};
   std::optional<FtsPostingBound> bound_cache_;
   uint32_t bound_start_{0};
+  float bound_boost_{1.0f};
   float conservative_max_score_{std::numeric_limits<float>::infinity()};
   Status status_;
 };
@@ -228,8 +232,8 @@ class FtsFieldReader : public std::enable_shared_from_this<FtsFieldReader> {
   float max_score(const FtsDictionaryEntry &term, float boost = 1.0f) const;
   // Recomputes counts and per-row TF totals, validates every position and score
   // bound using the current scorer. Only a successful pass enables persisted
-  // bounds; reopened readers use a looser bound derived from the current
-  // scorer.
+  // bounds; reopened readers derive block bounds from the actual TFs using
+  // the current scorer.
   Status verify();
 
  private:

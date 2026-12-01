@@ -440,7 +440,7 @@ TEST_F(FtsFieldTest, ReopenedReaderHasConservativeRuntimeScoreBounds) {
           ASSERT_TRUE(term);
           const float bound = (*reader)->max_score(*term);
           ASSERT_TRUE(std::isfinite(bound));
-          EXPECT_TRUE(std::isinf((*reader)->max_score(*term, 3)));
+          EXPECT_TRUE(std::isfinite((*reader)->max_score(*term, 3)));
           uint32_t random = 0x12345678;
           for (size_t i = 0; i < 2048; ++i) {
             random = random * 1664525u + 1013904223u;
@@ -456,7 +456,7 @@ TEST_F(FtsFieldTest, ReopenedReaderHasConservativeRuntimeScoreBounds) {
           ASSERT_TRUE(posting);
           auto block = (*posting)->bound(0);
           ASSERT_TRUE(block);
-          EXPECT_EQ(bound, block->score);
+          EXPECT_GE(bound, block->score);
         }
       }
     }
@@ -524,11 +524,12 @@ TEST_F(FtsFieldTest, PostingThresholdsMultifieldAndScoreBounds) {
         const float expected = oracle.score(term.df, term.tf, lengths_[i * 2]);
         EXPECT_FLOAT_EQ((*reader)->score(term.df, term.tf, *length), expected);
         EXPECT_GE((*cursor)->block_max_score(), expected);
-        EXPECT_TRUE(std::isinf((*cursor)->block_max_score(3)));
+        EXPECT_GE((*cursor)->block_max_score(3),
+                  (*reader)->score(term.df, term.tf, *length, 3));
         maximum = std::max(maximum, expected);
       }
       EXPECT_FLOAT_EQ((*reader)->max_score(*found), maximum);
-      EXPECT_TRUE(std::isinf((*reader)->max_score(*found, 3)));
+      EXPECT_TRUE(std::isfinite((*reader)->max_score(*found, 3)));
       auto end = (*cursor)->advance(UINT32_MAX);
       ASSERT_TRUE(end);
       EXPECT_FALSE(end->has_value());
@@ -866,7 +867,7 @@ TEST_F(FtsFieldTest, TargetBlockBoundsDoNotAdvancePostingCursor) {
     ASSERT_TRUE(file);
     auto field = FtsFieldReader::Open(*file, 0);
     ASSERT_TRUE(field);
-    ASSERT_TRUE((*field)->verify().ok());
+    // Production readers request bounds without a full-field verify().
     auto reader = OpenCustomFtsReader(*field);
     ASSERT_TRUE(reader);
     auto term = (*reader)->lookup("a");
@@ -890,7 +891,9 @@ TEST_F(FtsFieldTest, TargetBlockBoundsDoNotAdvancePostingCursor) {
     EXPECT_EQ(UINT32_MAX, past_end->last_doc);
     auto boosted = (*posting)->bound(0, 3);
     ASSERT_TRUE(boosted);
-    EXPECT_TRUE(std::isinf(boosted->score));
+    EXPECT_TRUE(std::isfinite(boosted->score));
+    EXPECT_GE(boosted->score, (*field)->score(129, 1, 1, 3));
+    EXPECT_EQ(254u, boosted->last_doc);
     EXPECT_EQ(4u, (*posting)->next().value());
   }
 }
@@ -1080,7 +1083,8 @@ TEST_F(FtsFieldTest, LatePostingFailureDoesNotReturnPartialTopK) {
 TEST_F(FtsFieldTest, InsufficientRangeBudgetReturnsResourceError) {
   build({{"a", 1, 129}});
   for (bool mmap : {false, true}) {
-    const size_t one = 4 * std::max<size_t>(ailego::kVectorPageSize, 4128);
+    const size_t one =
+        sizeof(FtsReadRange) + (mmap ? 0 : ailego::kVectorPageSize);
     auto file = FtsContainerReader::Open(path_, mmap, one);
     ASSERT_TRUE(file);
     auto reader = FtsFieldReader::Open(*file, 0);
@@ -1194,7 +1198,8 @@ TEST_F(FtsFieldTest, UnderestimatedPersistedBoundsUseRuntimeFallback) {
     auto cursor = (*reader)->postings(*term);
     ASSERT_TRUE(cursor);
     ASSERT_TRUE((*cursor)->next());
-    EXPECT_EQ(fallback, (*cursor)->block_max_score());
+    EXPECT_GE((*cursor)->block_max_score(), (*reader)->score(128, 1, 1));
+    EXPECT_GE(fallback, (*cursor)->block_max_score());
   }
 }
 
