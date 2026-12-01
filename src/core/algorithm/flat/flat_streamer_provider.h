@@ -128,28 +128,10 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
     // freeing each vector separately serializes parallel graph builders on
     // the process budget. One charged, aligned arena owns this entire batch.
     // Copies of individual results still deep-copy their complete record.
-    constexpr size_t alignment = AILEGO_CACHE_LINE_SIZE;
     const size_t bytes = element_size();
-    if (bytes > SIZE_MAX - (alignment - 1)) throw std::bad_alloc();
-    const size_t stride = (bytes + alignment - 1) & ~(alignment - 1);
-    if (stride && snapshots > SIZE_MAX / stride) throw std::bad_alloc();
-    const size_t arena_bytes = snapshots * stride;
-    auto allocate = [&] {
-      auto backing = std::allocate_shared<ailego::BudgetedAlignedBuffer>(
-          ailego::BudgetedAllocator<ailego::BudgetedAlignedBuffer>{},
-          arena_bytes, alignment);
-      return IndexStorage::MemoryBlock::MakeSharedView(backing->data(),
-                                                       backing);
-    };
-    IndexStorage::MemoryBlock arena;
-    try {
-      arena = ailego::MemoryLimitPool::get_instance().capacity()
-                  ? snapshots_.acquire(arena_bytes, alignment, true, allocate)
-                  : allocate();
-    } catch (const std::bad_alloc &) {
-      // Exact-size owned rows still fit when the aligned arena does not.
-    }
-    arena.scratch_size_ = arena_bytes;
+    size_t stride = 0;
+    auto arena = FlatStreamerEntity::acquire_provider_arena(snapshots_, bytes,
+                                                            snapshots, &stride);
     size_t offset = 0;
     for (auto &block : blocks) {
       if (block.type_ == IndexStorage::MemoryBlock::MBT_MMAP) {

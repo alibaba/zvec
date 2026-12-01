@@ -22,10 +22,9 @@
 
 namespace zvec {
 namespace core {
-namespace {
-IndexStorage::MemoryBlock AcquireProviderArena(ReusableReadScratch &scratch,
-                                               size_t bytes, size_t count,
-                                               size_t *stride) try {
+IndexStorage::MemoryBlock FlatStreamerEntity::acquire_provider_arena(
+    ReusableReadScratch &scratch, size_t bytes, size_t count,
+    size_t *stride) try {
   constexpr size_t alignment = AILEGO_CACHE_LINE_SIZE;
   if (!bytes || bytes > SIZE_MAX - (alignment - 1)) throw std::bad_alloc();
   *stride = ailego_align(bytes, alignment);
@@ -47,6 +46,7 @@ IndexStorage::MemoryBlock AcquireProviderArena(ReusableReadScratch &scratch,
   return {};
 }
 
+namespace {
 template <typename Header>
 int FetchInsertHeader(const IndexStorage::Segment::Pointer &segment,
                       size_t offset, Header &header) {
@@ -1203,7 +1203,7 @@ int FlatStreamerEntity::get_directory_vectors_impl(
   IndexStorage::MemoryBlock arena;
   size_t stride = 0;
   if (scratch && count)
-    arena = AcquireProviderArena(*scratch, view.row_bytes, count, &stride);
+    arena = acquire_provider_arena(*scratch, view.row_bytes, count, &stride);
   for (uint32_t i = 0; i < count; ++i) {
     auto upper = std::upper_bound(view.first_ids.begin() + 1,
                                   view.first_ids.end(), keys[i]);
@@ -1340,7 +1340,7 @@ int FlatStreamerEntity::get_vectors_by_key_impl(
   const size_t bytes = index_meta_.element_size();
   size_t stride = 0;
   if (scratch && count)
-    arena = AcquireProviderArena(*scratch, bytes, count, &stride);
+    arena = acquire_provider_arena(*scratch, bytes, count, &stride);
   for (uint32_t i = 0; i < count; ++i) {
     const VectorLocation &loc = locations[i];
     const auto &segment = segments[loc.segment_id];

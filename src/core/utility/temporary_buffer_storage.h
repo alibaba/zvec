@@ -54,38 +54,17 @@ class TemporaryBufferStorage {
   }
 
   static int Create(const std::string &prefix, size_t bytes, Pointer *out) {
-    if (!out || prefix.empty() || bytes == 0 ||
+    if (bytes == 0 ||
         bytes > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
       return IndexError_InvalidArgument;
     }
-    try {
-      Pointer candidate(new TemporaryBufferStorage());
-      int ret = candidate->init(prefix, bytes);
-      if (ret != 0) return ret;
-      *out = std::move(candidate);
-      return 0;
-    } catch (const std::bad_alloc &) {
-      return IndexError_NoMemory;
-    } catch (const std::exception &) {
-      return IndexError_Runtime;
-    }
+    return CreateImpl(prefix, bytes, out);
   }
 
   // An exclusively owned writable file for callers that append segments as
   // input arrives. It uses the same cleanup and pool as fixed-size scratch.
   static int CreateEmpty(const std::string &prefix, Pointer *out) {
-    if (!out || prefix.empty()) return IndexError_InvalidArgument;
-    try {
-      Pointer candidate(new TemporaryBufferStorage());
-      int ret = candidate->init(prefix, 0);
-      if (ret != 0) return ret;
-      *out = std::move(candidate);
-      return 0;
-    } catch (const std::bad_alloc &) {
-      return IndexError_NoMemory;
-    } catch (const std::exception &) {
-      return IndexError_Runtime;
-    }
+    return CreateImpl(prefix, 0, out);
   }
 
   const IndexStorage::Pointer &storage() const {
@@ -155,6 +134,21 @@ class TemporaryBufferStorage {
 
  private:
   TemporaryBufferStorage() = default;
+
+  static int CreateImpl(const std::string &prefix, size_t bytes, Pointer *out) {
+    if (!out || prefix.empty()) return IndexError_InvalidArgument;
+    try {
+      Pointer candidate(new TemporaryBufferStorage());
+      int ret = candidate->init(prefix, bytes);
+      if (ret != 0) return ret;
+      *out = std::move(candidate);
+      return 0;
+    } catch (const std::bad_alloc &) {
+      return IndexError_NoMemory;
+    } catch (const std::exception &) {
+      return IndexError_Runtime;
+    }
+  }
 
   bool in_range(size_t offset, size_t bytes) const {
     return segment_ && offset <= size_ && bytes <= size_ - offset;

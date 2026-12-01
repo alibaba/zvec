@@ -13,14 +13,18 @@
 // limitations under the License.
 
 #include "flat_sparse_builder.h"
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <utility>
 #include <utility/sparse_utility.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/utility/time_helper.h>
 #include <zvec/core/framework/index_error.h>
-#include "flat_sparse_dump_offsets.h"
+#include "utility/appendable_build_buffer.h"
 #include "flat_sparse_index_format.h"
 #include "flat_sparse_utility.h"
 
@@ -211,7 +215,9 @@ int FlatSparseBuilder::dump_vector_and_offset(IndexDumper *dumper,
 
   uint64_t written_length{0U};
 
-  FlatSparseDumpOffsets offsets;
+  AppendableBuildBuffer offsets;
+  constexpr size_t kOffsetSize = sizeof(uint64_t) + sizeof(uint32_t);
+  std::array<char, kOffsetSize> record{};
   while (iter->is_valid()) {
     if (iter->status() != 0) return iter->status();
     const uint64_t key = iter->key();
@@ -227,7 +233,16 @@ int FlatSparseBuilder::dump_vector_and_offset(IndexDumper *dumper,
     ret = write_vector_data(count, indices, values, dumper, &length);
     if (ret != 0) return ret;
 
-    ret = offsets.append(written_length, length);
+    // Preserve the packed (uint64 offset, uint32 length) wire format.
+    if (offsets.size() > std::numeric_limits<size_t>::max() - record.size())
+      return IndexError_IndexFull;
+    std::memcpy(record.data(), &written_length, sizeof(written_length));
+    std::memcpy(record.data() + sizeof(written_length), &length,
+                sizeof(length));
+    const size_t pos = offsets.size();
+    ret = offsets.resize(pos + record.size());
+    if (ret != 0) return ret;
+    ret = offsets.write(pos, record.data(), record.size());
     if (ret != 0) return ret;
     written_length += length;
     iter->next();
@@ -243,7 +258,17 @@ int FlatSparseBuilder::dump_vector_and_offset(IndexDumper *dumper,
 
   LOG_DEBUG("Data total written: %zu", (size_t)written_length);
 
-  return offsets.dump(dumper);
+  std::array<char, kOffsetSize * 1024> batch{};
+  for (size_t pos = 0; pos < offsets.size();) {
+    const size_t bytes = std::min(batch.size(), offsets.size() - pos);
+    int ret = offsets.read(pos, batch.data(), bytes);
+    if (ret != 0) return ret;
+    if (dumper->write(batch.data(), bytes) != bytes)
+      return IndexError_WriteData;
+    pos += bytes;
+  }
+  return dumper->append(PARAM_FLAT_SPARSE_DUMP_OFFSET_SEG_ID, offsets.size(), 0,
+                        0);
 }
 
 int FlatSparseBuilder::write_vector_data(const uint32_t sparse_count,

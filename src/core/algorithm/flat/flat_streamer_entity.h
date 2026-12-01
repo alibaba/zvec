@@ -64,6 +64,12 @@ class FlatStreamerEntity {
     uint64_t generation{0}, count{0};
     size_t block_bytes{0}, row_bytes{0}, rows_per_block{0};
   };
+  // Shared aligned snapshot storage for provider batches and direct reads.
+  // Failure requests exact-size row allocations from the caller.
+  static IndexStorage::MemoryBlock acquire_provider_arena(
+      class ReusableReadScratch &scratch, size_t bytes, size_t count,
+      size_t *stride);
+
   std::unique_ptr<ProviderDirectory> prepare_provider_directory(
       uint64_t count) const;
   int get_directory_vectors(const uint64_t *keys, uint32_t count,

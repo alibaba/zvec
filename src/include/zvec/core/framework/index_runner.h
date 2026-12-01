@@ -17,7 +17,6 @@
 #include <atomic>
 #include <zvec/core/framework/index_context.h>
 #include <zvec/core/framework/index_dumper.h>
-#include <zvec/core/framework/index_key_batch.h>
 #include <zvec/core/framework/index_meta.h>
 #include <zvec/core/framework/index_metric.h>
 #include <zvec/core/framework/index_module.h>
@@ -28,6 +27,26 @@
 
 namespace zvec {
 namespace core {
+
+// Read-only, call-scoped adaptation of the legacy batched key API.
+class IndexKeyBatchView {
+ public:
+  IndexKeyBatchView() = default;
+  IndexKeyBatchView(const std::vector<uint64_t> &keys)
+      : rows_(&keys), count_(1) {}
+  IndexKeyBatchView(const std::vector<std::vector<uint64_t>> &keys)
+      : rows_(keys.data()), count_(keys.size()) {}
+  size_t size() const {
+    return count_;
+  }
+  const std::vector<uint64_t> &operator[](size_t i) const {
+    return rows_[i];
+  }
+
+ private:
+  const std::vector<uint64_t> *rows_{nullptr};
+  size_t count_{0};
+};
 
 /*! Index Runner
  */
