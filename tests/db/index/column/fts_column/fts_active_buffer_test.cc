@@ -198,7 +198,7 @@ TEST(ActiveBufferTest,
     }
     leases.push_back(std::move(*lease));
   }
-  ASSERT_FALSE(leases.empty());
+  EXPECT_GE(leases.size(), 32u);
   EXPECT_LT(leases.size(), 1024u);
   leases.clear();
   EXPECT_TRUE(TokenizerFactory::reserve_model(params));

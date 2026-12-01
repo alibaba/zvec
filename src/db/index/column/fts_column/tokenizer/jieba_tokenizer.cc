@@ -59,7 +59,7 @@ Result<std::shared_ptr<void>> JiebaTokenizer::reserve_model(
   // Admission units are model source bytes, independent of document memory.
   // cppjieba builds at most one trie node/map edge per input rune, one record
   // per dictionary line and one probability per HMM input entry. A fixed
-  // charge bounds the count of tiny pipelines and external path cache keys.
+  // charge bounds the count of tiny pipeline configurations.
   constexpr size_t limit = 64u << 20;
   constexpr size_t entry_charge = 64u << 10;
   struct Entry {
@@ -68,8 +68,7 @@ Result<std::shared_ptr<void>> JiebaTokenizer::reserve_model(
   };
   static std::mutex mutex;
   static std::map<std::string, Entry> live;
-  static std::map<std::string, size_t> cached_external_dicts;
-  static size_t permanent =
+  static const size_t permanent =
       embedded_jieba_dict_input_bytes() + embedded_jieba_hmm_input_bytes();
   std::lock_guard lock(mutex);
   auto found = live.find(key);
@@ -118,33 +117,22 @@ Result<std::shared_ptr<void>> JiebaTokenizer::reserve_model(
   };
   const auto dir = resolve_jieba_dict_dir(config);
   const auto mode = get_string_or_default(config, "cut_mode", "search");
-  std::string base_path;
-  size_t cache_charge = 0;
   if (mode != "hmm") {
-    size_t dict_bytes = embedded_jieba_dict_input_bytes();
+    const auto users = get_string_or_default(config, "user_dict_path", "");
     if (!dir.empty()) {
-      base_path = dir + "/jieba.dict.utf8";
-      auto cached = cached_external_dicts.find(base_path);
-      if (cached == cached_external_dicts.end()) {
-        auto bytes = file_size(base_path);
-        if (!bytes) {
-          return tl::make_unexpected(bytes.error());
-        }
-        dict_bytes = *bytes;
-        // cppjieba's external base dictionary cache holds its entries for
-        // process life. Retain their admission even after the last pipeline.
-        cache_charge = dict_bytes + entry_charge;
-        if (!append(cache_charge)) {
-          return tl::make_unexpected(full());
-        }
-      } else {
-        dict_bytes = cached->second;
+      auto bytes = file_size(dir + "/jieba.dict.utf8");
+      if (!bytes) {
+        return tl::make_unexpected(bytes.error());
       }
-    }
-    if (!append(dict_bytes)) {
+      // External dictionary records and their trie are owned by this
+      // pipeline. Neither survives a failed load or the final release.
+      if (!append(*bytes) || !append(*bytes)) {
+        return tl::make_unexpected(full());
+      }
+    } else if (!users.empty() && !append(embedded_jieba_dict_input_bytes())) {
+      // A user dictionary overlays the shared records with a private trie.
       return tl::make_unexpected(full());
     }
-    auto users = get_string_or_default(config, "user_dict_path", "");
     if (!users.empty()) {
       for (const auto &path : limonp::Split(users, "|;")) {
         auto bytes = file_size(path);
@@ -157,25 +145,17 @@ Result<std::shared_ptr<void>> JiebaTokenizer::reserve_model(
       }
     }
   }
-  if (mode != "full") {
-    size_t hmm_bytes = embedded_jieba_hmm_input_bytes();
-    if (!dir.empty()) {
-      auto n = file_size(dir + "/hmm_model.utf8");
-      if (!n) {
-        return tl::make_unexpected(n.error());
-      }
-      hmm_bytes = *n;
+  if (mode != "full" && !dir.empty()) {
+    auto bytes = file_size(dir + "/hmm_model.utf8");
+    if (!bytes) {
+      return tl::make_unexpected(bytes.error());
     }
-    if (!append(hmm_bytes)) {
+    if (!append(*bytes)) {
       return tl::make_unexpected(full());
     }
   }
-  if (cache_charge) {
-    cached_external_dicts.emplace(base_path, cache_charge - entry_charge);
-    permanent += cache_charge;
-  }
   auto pin = std::make_shared<char>();
-  live.emplace(key, Entry{pin, charge - cache_charge});
+  live.emplace(key, Entry{pin, charge});
   model_input_peak.store(std::max(used + charge, JiebaModelPeakInputBytes()),
                          std::memory_order_relaxed);
   return std::shared_ptr<void>(std::move(pin));
@@ -303,8 +283,22 @@ Status JiebaTokenizer::load_resources(const std::string &dict_dir,
         dict_trie_ =
             std::make_shared<const cppjieba::DictTrie>(**dict, user_dict_path);
       } else {
-        dict_trie_ = std::make_shared<const cppjieba::DictTrie>(dict_path,
-                                                                user_dict_path);
+        std::ifstream stream;
+        cppjieba::OpenInputFile(stream, dict_path);
+        if (!stream) {
+          return Status::InvalidArgument("Cannot open Jieba dictionary '",
+                                         dict_path, "'");
+        }
+        auto dict = cppjieba::DictTrie::LoadDict(stream);
+        if (user_dict_path.empty()) {
+          size_t longest = 1;
+          for (const auto &entry : *dict.node_infos) {
+            longest = std::max(longest, entry.word.size());
+          }
+          longest_word_ = std::min(longest, cppjieba::MAX_WORD_LENGTH);
+        }
+        dict_trie_ =
+            std::make_shared<const cppjieba::DictTrie>(dict, user_dict_path);
       }
     }
     if (needs_model) {
@@ -427,14 +421,27 @@ Status JiebaTokenizer::analyze_to(std::string_view text, const TokenSink &sink,
   };
   using Range = cppjieba::WordRange;
   using Edge = std::pair<size_t, const cppjieba::DictUnit *>;
-  // Per rune: input rune, one Dag (its first 16 edges are inline), MP/mix
-  // scratch, four HMM states (path + weight + backtrace), growing result
-  // ranges. Search emits at most three ranges per rune. Full output can
-  // contain one range per matching edge and is charged separately below.
-  constexpr size_t per_rune = sizeof(cppjieba::RuneStr) +
-                              sizeof(cppjieba::Dag) +
-                              4 * (sizeof(int) + sizeof(double)) +
-                              2 * sizeof(size_t) + 14 * sizeof(Range) + 96;
+  // MP's DAG is released before Mix constructs its HMM/backtrace and
+  // Query expands the Mix results. Charge their peak, not their sum.
+  constexpr size_t hmm = 4 * (sizeof(int) + sizeof(double)) + sizeof(size_t);
+  constexpr size_t mix =
+      std::max(sizeof(cppjieba::Dag) + sizeof(Range), hmm + 5 * sizeof(Range));
+  constexpr size_t search = std::max(mix, 11 * sizeof(Range));
+  size_t per_rune = sizeof(cppjieba::RuneStr);
+  switch (cut_mode_) {
+    case CutMode::kHmm:
+      per_rune += hmm + 3 * sizeof(Range);
+      break;
+    case CutMode::kFull:
+      per_rune += sizeof(cppjieba::Dag);
+      break;
+    case CutMode::kMix:
+      per_rune += mix;
+      break;
+    case CutMode::kSearch:
+      per_rune += search;
+      break;
+  }
   cppjieba::RuneStrArray runes;
   std::vector<Range> words;
   uint64_t position = 0;
@@ -486,18 +493,56 @@ Status JiebaTokenizer::analyze_to(std::string_view text, const TokenSink &sink,
       };
       size_t remaining = workspace_bytes - 4096 - count * per_rune;
       if (extra(std::min(count, longest_word_)) > remaining / count) {
-        for (auto first = runes.cbegin(); first != runes.cend(); ++first) {
-          size_t edges = 1;
-          const size_t limit =
-              std::min<size_t>(longest_word_, runes.cend() - first);
-          for (size_t len = 2; len <= limit; ++len) {
-            edges += dict_trie_->Find(first, first + len) != nullptr;
+        // Probe consecutive starting positions with the native prefix walk.
+        // The final (longest_word - 1) runes are lookahead for the next batch.
+        // Bound probe memory even for a dictionary with every possible edge.
+        const size_t max_length = std::min(count, longest_word_);
+        const size_t scratch =
+            workspace_bytes - 4096 - count * sizeof(cppjieba::RuneStr);
+        size_t window = 0, probe_bytes = 0;
+        while (window < std::min(count, 2 * max_length)) {
+          const size_t edges = std::min(max_length, window + 1);
+          const size_t heap = edges > limonp::LOCAL_VECTOR_BUFFER_SIZE
+                                  ? 3 * edges * sizeof(Edge)
+                                  : 0;
+          const size_t bytes = sizeof(cppjieba::Dag) + heap;
+          if (bytes > scratch - probe_bytes) {
+            break;
           }
-          size_t bytes = extra(edges);
-          if (bytes > remaining) {
-            return exhausted();
+          probe_bytes += bytes;
+          ++window;
+        }
+        for (auto first = runes.cbegin(); first != runes.cend();) {
+          const auto left = static_cast<size_t>(runes.cend() - first);
+          const auto n = std::min(left, window);
+          if (n >= max_length || n == left) {
+            const auto starts = n == left ? n : n - max_length + 1;
+            std::vector<cppjieba::Dag> probe;
+            dict_trie_->Find(first, first + n, probe, max_length);
+            for (size_t i = 0; i < starts; ++i) {
+              const size_t bytes = extra(probe[i].nexts.size());
+              if (bytes > remaining) {
+                return exhausted();
+              }
+              remaining -= bytes;
+            }
+            first += starts;
+          } else {
+            // A deliberately small workspace may not fit even one full
+            // lookahead. Preserve admission for sparse dictionaries without
+            // allocating an unbounded DAG.
+            size_t edges = 1;
+            const size_t limit = std::min(max_length, left);
+            for (size_t len = 2; len <= limit; ++len) {
+              edges += dict_trie_->Find(first, first + len) != nullptr;
+            }
+            const size_t bytes = extra(edges);
+            if (bytes > remaining) {
+              return exhausted();
+            }
+            remaining -= bytes;
+            ++first;
           }
-          remaining -= bytes;
         }
       }
     }

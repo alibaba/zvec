@@ -210,14 +210,17 @@ Status TokenizerPipeline::analyze_to(std::string_view text,
   if (filters_.size() == 1) {
     if (const auto *lower =
             dynamic_cast<const LowercaseTokenFilter *>(filters_[0].get())) {
+      // Unchanged lowercase tokens borrow the input. Preserve the larger
+      // tokenizer reservation for DAG-based Jieba analysis.
+      const auto lowercase_bytes = std::min<size_t>(filter_bytes, 1u << 20);
       std::string scratch;
       return tokenizer_->analyze_to(
           text,
           [&](std::string_view word, uint32_t offset, uint32_t position) {
-            return lower->analyze_one(word, offset, position, filter_bytes,
+            return lower->analyze_one(word, offset, position, lowercase_bytes,
                                       &scratch, sink);
           },
-          workspace_bytes - filter_bytes);
+          workspace_bytes - lowercase_bytes);
     }
   }
   // Persistent stemmer environments live together until the document ends.

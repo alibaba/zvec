@@ -312,6 +312,25 @@ TEST_F(JiebaEmbeddedTokenizerTest, PrepareDefersEmbeddedDictionary) {
             std::future_status::ready);
 }
 
+TEST_F(JiebaEmbeddedTokenizerTest,
+       AbandonedExternalAdmissionReleasesDictionaryBytes) {
+  // Failure or cancellation between admission and model construction must
+  // not reserve the dictionary path for the lifetime of the process.
+  for (unsigned i = 0; i < 6; ++i) {
+    auto dir = temp_dir_ / std::to_string(i);
+    ASSERT_TRUE(std::filesystem::create_directory(dir));
+    {
+      std::ofstream file(dir / "jieba.dict.utf8", std::ios::binary);
+      file.seekp((12u << 20) - 1);
+      file.put('x');
+      ASSERT_TRUE(file.good());
+    }
+    auto lease = JiebaTokenizer::reserve_model(
+        dir.string(), make_config("full", dir.string()));
+    ASSERT_TRUE(lease) << lease.error().message();
+  }
+}
+
 TEST_F(JiebaEmbeddedTokenizerTest, PrepareBindsExternalDictionaryImmediately) {
   zvec::fts::FtsIndexParams params;
   params.tokenizer_name = "jieba";
@@ -330,6 +349,36 @@ TEST_F(JiebaEmbeddedTokenizerTest, PrepareBindsExternalDictionaryImmediately) {
   const auto tokens = (*pipeline)->process(word);
   ASSERT_EQ(tokens.size(), 1u);
   EXPECT_EQ(tokens.front().text, word);
+}
+
+TEST_F(JiebaEmbeddedTokenizerTest,
+       LongUnbrokenFullModeUsesBoundedPrefixBatches) {
+  write_user_dict("jieba.dict.utf8", "中文");
+  auto user = write_user_dict("extra.utf8", "文中");
+  JiebaTokenizer tokenizer;
+  ASSERT_TRUE(
+      tokenizer.init(make_config("full", temp_dir_.string(), user)).ok());
+  std::string word;
+  for (size_t i = 0; i < 13000; ++i) {
+    word += "中文";
+  }
+  const auto expected = tokenizer.tokenize(word);
+  size_t seen = 0;
+  auto status = tokenizer.analyze_to(
+      word,
+      [&](std::string_view token, uint32_t off, uint32_t pos) {
+        if (seen >= expected.size()) {
+          return zvec::Status::InvalidArgument("Unexpected extra token");
+        }
+        EXPECT_EQ(expected[seen].text, token);
+        EXPECT_EQ(expected[seen].position, pos);
+        EXPECT_EQ(expected[seen].offset, off);
+        ++seen;
+        return zvec::Status::OK();
+      },
+      16u << 20);
+  EXPECT_TRUE(status.ok()) << status.message();
+  EXPECT_EQ(expected.size(), seen);
 }
 
 TEST_F(JiebaEmbeddedTokenizerTest, AllModesMatchExternalDictionaryAndModel) {
