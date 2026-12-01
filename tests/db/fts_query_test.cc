@@ -124,6 +124,49 @@ TEST_F(FtsQueryTest,
   }));
 }
 
+TEST_F(FtsQueryTest, MatchStringFindsLongTokenBeforeAndAfterSeal) {
+  CollectionSchema schema("long_token");
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "body", DataType::STRING, false,
+                      std::make_shared<FtsIndexParams>("whitespace")))
+                  .ok());
+  const std::string key((1u << 20) + 1, 'q');
+  Doc doc;
+  doc.set_pk("long");
+  doc.set("body", key);
+  std::vector<Doc> batch{std::move(doc)};
+  SearchQuery query;
+  query.target_.field_name_ = "body";
+  FtsClause clause;
+  clause.match_string_ = key;
+  query.target_.clause_ = std::move(clause);
+  query.topk_ = 1;
+  for (bool mmap : {false, true}) {
+    SCOPED_TRACE(mmap);
+    auto collection =
+        Collection::CreateAndOpen(kTestPath, schema, {false, mmap});
+    ASSERT_TRUE(collection) << collection.error().message();
+    auto check = [&] {
+      auto hits = (*collection)->query(query);
+      ASSERT_TRUE(hits) << hits.error().message();
+      ASSERT_EQ(1u, hits->size());
+      EXPECT_EQ("long", hits->front()->pk_ref());
+    };
+    auto inserted = (*collection)->insert(batch);
+    ASSERT_TRUE(inserted && inserted->front().ok());
+    ASSERT_NO_FATAL_FAILURE(check());
+    ASSERT_TRUE((*collection)->flush().ok());
+    ASSERT_TRUE((*collection)->close().ok());
+    collection = Collection::Open(kTestPath, {false, mmap});
+    ASSERT_TRUE(collection) << collection.error().message();
+    ASSERT_NO_FATAL_FAILURE(check());
+    ASSERT_TRUE((*collection)->optimize().ok());
+    ASSERT_NO_FATAL_FAILURE(check());
+    ASSERT_TRUE((*collection)->destroy().ok());
+  }
+}
+
 TEST_F(FtsQueryTest, FirstIndexAfterCreationSelectsRunWriter) {
   auto schema = CreateFtsSchema();
   ASSERT_TRUE(schema->drop_index("content").ok());

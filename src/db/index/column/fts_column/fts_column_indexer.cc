@@ -43,7 +43,12 @@ struct QueryBudget {
   size_t bytes{0};
 
   Status term(std::string_view value) {
-    if (++terms > 1024 || value.size() > 1024 * 1024 - bytes) {
+    // A single lookup borrows its key from the AST. Accept the same uint32
+    // token length as the writing path; compound lookups share a byte budget.
+    constexpr size_t kCompoundBytes = 1024 * 1024;
+    if (++terms > kMaxQueryTerms || value.size() > kMaxTokenBytes ||
+        (terms > 1 && (value.size() > kCompoundBytes ||
+                       bytes > kCompoundBytes - value.size()))) {
       return {StatusCode::RESOURCE_EXHAUSTED, "FTS query term budget exceeded"};
     }
     bytes += value.size();

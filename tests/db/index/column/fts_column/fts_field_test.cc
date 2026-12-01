@@ -1081,8 +1081,16 @@ TEST_F(FtsFieldTest, QueryLimitsReturnResourceErrors) {
     auto terms = reader.search(phrase, params);
     ASSERT_FALSE(terms);
     EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, terms.error().code());
-    auto bytes =
-        reader.search(TermNode(std::string(1024 * 1024 + 1, 'a')), params);
+    // The two terms share one budget even on the flat batch OR path.
+    OrNode either;
+    either.children.push_back(
+        std::make_unique<TermNode>(std::string(1024 * 1024, 'x')));
+    either.children.push_back(std::make_unique<TermNode>("a"));
+    auto bytes = reader.search(either, params);
+    ASSERT_FALSE(bytes);
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, bytes.error().code());
+    std::swap(either.children.front(), either.children.back());
+    bytes = reader.search(either, params);
     ASSERT_FALSE(bytes);
     EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, bytes.error().code());
     FtsAstNodePtr tree = std::make_unique<TermNode>("a");

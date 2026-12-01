@@ -9,6 +9,7 @@
 #include "tokenizer/tokenizer_factory.h"
 #include "fts_pipeline.h"
 #include "fts_stream.h"
+#include "fts_types.h"
 
 namespace zvec::fts {
 namespace {
@@ -104,7 +105,7 @@ class Sorter {
     work_.resize(capacity);
   }
   Status add(std::string_view word, uint32_t position) {
-    if (count_ == UINT32_MAX || word.size() > UINT32_MAX) {
+    if (count_ == UINT32_MAX || word.size() > kMaxTokenBytes) {
       return Status::InvalidArgument("Spilled FTS field exceeds uint32");
     }
     TokenRef ref;

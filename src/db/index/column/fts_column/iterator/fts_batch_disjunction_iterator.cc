@@ -18,6 +18,7 @@
 #include <cmath>
 #include <limits>
 #include "fts_score_bound.h"
+#include "../fts_types.h"
 
 namespace zvec::fts {
 namespace {
@@ -279,7 +280,7 @@ Result<DocIteratorPtr> CreateBatchDisjunction(
   if (!scorer) {
     return tl::make_unexpected(Status::InvalidArgument("Missing FTS scorer"));
   }
-  if (terms.size() > 1024) {
+  if (terms.size() > kMaxQueryTerms) {
     return tl::make_unexpected(Status{StatusCode::RESOURCE_EXHAUSTED,
                                       "FTS batch query term budget exceeded"});
   }
