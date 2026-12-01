@@ -168,6 +168,8 @@ class HnswContext : public IndexContext {
     }
   }
 
+  int pad_search_results();
+
   inline void topk_to_result() {
     return topk_to_result(0);
   }
@@ -231,9 +233,6 @@ class HnswContext : public IndexContext {
  private:
   template <typename Fn>
   void collect_search_result(Fn &&fn) {
-    if (force_padding_topk_) {
-      fill_random_to_topk_full();
-    }
     search_heap_.for_each_sorted(topk_, [&](node_id_t id, dist_t score) {
       if (score > this->threshold()) {
         return false;
@@ -616,6 +615,7 @@ class HnswContext : public IndexContext {
       extra_values_size_ = extra_values_size;
     }
     dc_.update_distance(distance, batch_distance);
+    dc_.set_estimate_distance({});
     dc_.set_provider(std::move(provider));
   }
 
@@ -649,9 +649,6 @@ class HnswContext : public IndexContext {
   }
 
  private:
-  // Filling random nodes if topk not full
-  void fill_random_to_topk_full();
-
   constexpr static uint32_t kTriggerReserveCnt = 4096UL;
   constexpr static uint32_t kMinReserveDocCnt = 4096UL;
   constexpr static uint32_t kMaxReserveDocCnt = 128 * 1024UL;

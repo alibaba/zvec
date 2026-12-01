@@ -130,6 +130,45 @@ TYPED_TEST(ProviderReadErrorTest, ShortKeyReadIsNotAnEmptySlot) {
   }
 }
 
+TYPED_TEST(ProviderReadErrorTest, FetchAndCandidateLookupPropagateKeyErrors) {
+  using Entity = EntityWithFailingSegment<typename TypeParam::first_type>;
+  IndexStreamer::Stats stats;
+  auto segment = std::make_shared<FailingSegment>();
+  segment->records[1].key = 1;
+  auto entity = std::make_shared<Entity>(stats, segment);
+  entity->set_use_key_info_map(false);
+  IndexStorage::MemoryBlock block;
+  node_id_t id;
+  EXPECT_EQ(0, entity->get_id(0, &id));
+  EXPECT_EQ(kInvalidNodeId, id);
+  EXPECT_EQ(IndexError_NoExist, entity->get_vector_by_id(0, block));
+  ASSERT_EQ(0, entity->get_id(1, &id));
+  ASSERT_EQ(1U, id);
+  segment->failed_offset = sizeof(FailingSegment::Record) + 2 * sizeof(float);
+  EXPECT_EQ(IndexError_ReadData, entity->get_id(1, &id));
+  EXPECT_EQ(IndexError_ReadData, entity->get_vector_by_id(1, block));
+  EXPECT_EQ(IndexError_ReadData, entity->get_vector_by_key(1, block));
+}
+
+TYPED_TEST(ProviderReadErrorTest, RestoringGraphKeysPropagatesReadErrors) {
+  using Entity = EntityWithFailingSegment<typename TypeParam::first_type>;
+  IndexStreamer::Stats stats;
+  auto segment = std::make_shared<FailingSegment>();
+  Entity entity(stats, segment);
+  NodeKeyMap keys;
+  segment->failed_offset = sizeof(FailingSegment::Record) + 2 * sizeof(float);
+  keys.set_enabled(false);
+  EXPECT_EQ(IndexError_ReadData, keys.restore(entity, true));
+  keys.set_enabled(true);
+  EXPECT_EQ(IndexError_ReadData, keys.restore(entity, false));
+  segment->failed_offset = SIZE_MAX;
+  ASSERT_EQ(0, keys.restore(entity, true));
+  segment->records[1].key = 17;
+  EXPECT_EQ(IndexError_InvalidFormat, keys.restore(entity, true));
+  ASSERT_EQ(0, keys.restore(entity, false));
+  EXPECT_EQ(1U, keys.find(17));
+}
+
 TYPED_TEST(ProviderReadErrorTest, ShortVectorReadIsSticky) {
   using Entity = EntityWithFailingSegment<typename TypeParam::first_type>;
   using Provider = typename TypeParam::second_type;

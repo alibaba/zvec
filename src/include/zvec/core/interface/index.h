@@ -173,7 +173,7 @@ class ZVEC_CORE_API Index {
   // is a live-document count; get_vector_count() counts actual stored values.
   uint32_t get_doc_count() const;
   virtual uint32_t get_slot_count() const;
-  uint32_t get_vector_count() const;
+  virtual uint32_t get_vector_count() const;
 
   core::IndexStreamer::Pointer index_searcher();
 
@@ -187,6 +187,10 @@ class ZVEC_CORE_API Index {
   }
 
  protected:
+  virtual bool supports_group_by() const {
+    return !is_group_by_unsupported_index(param_.index_type);
+  }
+
   int _sparse_fetch(const uint32_t doc_id,
                     VectorDataBuffer *vector_data_buffer);
   virtual int _dense_fetch(const uint32_t doc_id,
@@ -214,9 +218,9 @@ class ZVEC_CORE_API Index {
                             const BaseIndexQueryParam::Pointer &search_param,
                             core::IndexContext::Pointer &context,
                             std::vector<uint64_t> *candidate_keys = nullptr);
-  int _normalize_buffer_scores(const VectorData &query,
-                               const int64_t *output_ids, float *output_scores,
-                               size_t count);
+  template <typename Id>
+  int _normalize_buffer_scores(const VectorData &query, const Id *ids,
+                               float *scores, size_t count, bool process_rss);
   int _search_refine_internal_ids(
       const VectorData &query, const BaseIndexQueryParam::Pointer &search_param,
       int64_t *output_ids, float *output_scores);
@@ -245,6 +249,7 @@ class ZVEC_CORE_API Index {
   friend class IndexFactory;
   Index() = default;
   int init(const BaseIndexParam &param);
+  int prepare_reopen(const BaseIndexParam &configured);
 
 
  protected:
@@ -263,12 +268,63 @@ class ZVEC_CORE_API Index {
   virtual int prepare_streamer_open(const StorageOptions & /*options*/) {
     return 0;
   }
+  virtual int open_streamer(const StorageOptions &options);
+  int finish_streamer_open(const StorageOptions &options);
 
  protected:
+  bool has_untrained_streamer_converter() const {
+    return !builder_ && converter_ && !reformer_;
+  }
+  core::IndexStreamer::Pointer current_empty_builder() const {
+    return pending_quantizer_training_ ? std::atomic_load(&empty_builder_)
+                                       : empty_builder_;
+  }
+  bool has_only_empty_slots() const {
+    return current_empty_builder() || has_untrained_streamer_converter();
+  }
+  static int read_empty_slot_count(const core::IndexProvider::Pointer &provider,
+                                   uint32_t *slots);
   int add_null(uint32_t doc_id);
+  int open_empty_builder(const core::IndexStorage::Pointer &storage);
+  int persist_empty_builder(uint32_t slots);
+
+  std::string file_path_;
+  core::IndexStreamer::Pointer empty_builder_;
+  std::mutex pending_slot_mutex_;
 
   bool init_context();
   core::IndexContext::Pointer &acquire_context();
+
+  class QueryContext {
+   public:
+    explicit QueryContext(Index &index);
+    ~QueryContext();
+    QueryContext(const QueryContext &) = delete;
+    QueryContext &operator=(const QueryContext &) = delete;
+
+    core::IndexContext::Pointer &get() {
+      return *context_;
+    }
+    int status() const {
+      return status_;
+    }
+    void keep_on_success(int status) {
+      reusable_ = status == 0;
+    }
+
+   private:
+    Index &index_;
+    core::IndexContext::Pointer diskann_;
+    core::IndexContext::Pointer *context_{&diskann_};
+    int status_{core::IndexError_Runtime};
+    bool reusable_{false};
+  };
+
+ private:
+  struct DiskAnnContextRegistry;
+  struct ThreadDiskAnnContexts;
+  static ThreadDiskAnnContexts &thread_diskann_contexts();
+  std::shared_ptr<DiskAnnContextRegistry> diskann_contexts_;
 
  protected:
   bool is_trained_{false};
@@ -344,6 +400,8 @@ class ZVEC_CORE_API FlatIndex : public Index {
                           core::IndexContext::Pointer &context) override;
 
  private:
+  int prepare_streamer_open(const StorageOptions &options) override;
+
   //! Initialize the selected quantizer and synchronize encoding metadata.
   int create_and_init_turbo_quantizer(const std::string &name,
                                       const ailego::Params &params);
@@ -367,12 +425,19 @@ class ZVEC_CORE_API FlatIndex : public Index {
 class ZVEC_CORE_API IVFIndex : public Index {
  public:
   uint32_t get_slot_count() const override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!is_open_) return 0;
     return is_trained_ ? Index::get_slot_count() : doc_cache_.size();
   }
+  uint32_t get_vector_count() const override;
 
   IVFIndex() = default;
 
  protected:
+  bool supports_group_by() const override {
+    return use_rabitq_;
+  }
+
   int create_and_init_converter_reformer(
       const QuantizerParam &param, const BaseIndexParam &index_param) override;
   int create_and_init_streamer(const BaseIndexParam &param) override;
@@ -401,8 +466,10 @@ class ZVEC_CORE_API IVFIndex : public Index {
   int generate_holder();
 
  private:
-  int load_streamer();
-  int restore_legacy_pipeline();
+  int load_streamer(const core::IndexStorage::Pointer &storage);
+  // Dedicated backend is used only to read existing legacy files.
+  bool legacy_rabitq_{false};
+  bool use_rabitq_{false};
 
   std::shared_ptr<zvec::turbo::Quantizer> ivf_quantizer_{};
 
@@ -413,10 +480,9 @@ class ZVEC_CORE_API IVFIndex : public Index {
 
   BuildStage build_stage_{BuildStage::kCollecting};
   IVFIndexParam param_{};
-  std::mutex mutex_{};
+  mutable std::mutex mutex_{};
   std::vector<std::pair<uint64_t, std::string>> doc_cache_;
   core::IndexHolder::Pointer holder_{};
-  std::string file_path_;
 };
 
 
@@ -457,7 +523,7 @@ class ZVEC_CORE_API HNSWIndex : public Index {
       const BaseIndexQueryParam::Pointer &search_param) override;
 
  private:
-  int prepare_streamer_open(const StorageOptions &options) override;
+  int open_streamer(const StorageOptions &options) override;
 
   HNSWIndexParam param_{};
   bool use_legacy_pipeline_{false};
@@ -468,6 +534,10 @@ class ZVEC_CORE_API HNSWIndex : public Index {
 class ZVEC_CORE_API VamanaIndex : public Index {
  public:
   VamanaIndex() = default;
+  int open(const std::string &file_path, StorageOptions options) override {
+    int ret = prepare_reopen(param_);
+    return ret == 0 ? Index::open(file_path, options) : ret;
+  }
 
   int merge(const std::vector<Index::Pointer> &indexes,
             const IndexFilter &filter,
@@ -489,6 +559,10 @@ class ZVEC_CORE_API VamanaIndex : public Index {
 class ZVEC_CORE_API HNSWRabitqIndex : public Index {
  public:
   HNSWRabitqIndex() = default;
+  int open(const std::string &file_path, StorageOptions options) override {
+    int ret = prepare_reopen(param_);
+    return ret == 0 ? Index::open(file_path, options) : ret;
+  }
 
  protected:
   int create_and_init_streamer(const BaseIndexParam &param) override;
@@ -506,8 +580,11 @@ class ZVEC_CORE_API HNSWRabitqIndex : public Index {
 class ZVEC_CORE_API IVFRabitqIndex : public Index {
  public:
   uint32_t get_slot_count() const override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!is_open_) return 0;
     return is_trained_ ? Index::get_slot_count() : doc_cache_.size();
   }
+  uint32_t get_vector_count() const override;
 
   IVFRabitqIndex() = default;
 
@@ -530,17 +607,19 @@ class ZVEC_CORE_API IVFRabitqIndex : public Index {
 
  private:
   IVFRabitqIndexParam param_{};
-  std::mutex mutex_{};
+  mutable std::mutex mutex_{};
   std::vector<std::pair<uint64_t, std::string>> doc_cache_;
   core::IndexHolder::Pointer holder_{};
-  std::string file_path_;
 };
 
 class ZVEC_CORE_API DiskAnnIndex : public Index {
  public:
   uint32_t get_slot_count() const override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!is_open_) return 0;
     return is_trained_ ? Index::get_slot_count() : doc_cache_.size();
   }
+  uint32_t get_vector_count() const override;
 
   DiskAnnIndex() = default;
 
@@ -570,10 +649,9 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
   int dump_and_open();
   BuildStage build_stage_{BuildStage::kCollecting};
   DiskAnnIndexParam param_{};
-  std::mutex mutex_{};
+  mutable std::mutex mutex_{};
   std::vector<std::pair<uint64_t, std::string>> doc_cache_;
   core::IndexHolder::Pointer holder_{};
-  std::string file_path_;
 };
 
 }  // namespace zvec::core_interface

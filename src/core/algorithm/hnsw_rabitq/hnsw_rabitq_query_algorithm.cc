@@ -72,6 +72,13 @@ int HnswRabitqQueryAlgorithm::search(HnswRabitqQueryEntity *entity,
 
   if (ctx->group_by_search()) {
     expand_neighbors_by_group(topk_heap, ctx, entity);
+  } else {
+    return ctx->pad_search_results([&](const void *vector) {
+      EstimateRecord estimate;
+      get_bin_est(vector, estimate, *entity);
+      if (ex_bits_ > 0) get_full_est(vector, estimate, *entity);
+      return estimate;
+    });
   }
 
   return 0;

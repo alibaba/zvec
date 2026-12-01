@@ -54,6 +54,10 @@ class FlatStreamer : public IndexStreamer {
   //! Create a new iterator
   IndexProvider::Pointer create_provider() const override;
 
+  size_t vector_count() const override {
+    return state_ == STATE_OPENED ? entity_->vector_count() : 0;
+  }
+
   //! Add a vector into index
   int add_impl(uint64_t pkey, const void *query, const IndexQueryMeta &qmeta,
                Context::UPointer &context) override;
@@ -117,7 +121,7 @@ class FlatStreamer : public IndexStreamer {
   //! Open index from file path
   int open(IndexStorage::Pointer stg) override;
 
-  int reserve_slots(uint32_t count) override;
+  int reserve_slots(uint32_t count, bool require_growth = false) override;
 
   //! Close file
   int close() override;

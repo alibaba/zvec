@@ -30,6 +30,7 @@
 #include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
 #include "tests/test_util.h"
+#include "../../ailego/buffer/pool_payload_budget.h"
 #if RABITQ_SUPPORTED
 #include "core/algorithm/hnsw_rabitq/rabitq_converter.h"
 #include "zvec/core/framework/index_provider.h"
@@ -40,12 +41,23 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_holder.h>
 #include "algorithm/cluster/cluster_params.h"
+#include "algorithm/flat/flat_utility.h"
+#if DISKANN_SUPPORTED
+#include "algorithm/diskann/diskann_params.h"
+#endif
+#if RABITQ_SUPPORTED
+#include "algorithm/hnsw_rabitq/rabitq_params.h"
+#include "algorithm/ivf_rabitq/ivf_rabitq_entity.h"
+#include "algorithm/ivf_rabitq/ivf_rabitq_params.h"
+#include "algorithm/ivf_rabitq/ivf_rabitq_reformer.h"
+#endif
 #include "algorithm/hnsw/hnsw_entity.h"
 #include "algorithm/hnsw/hnsw_params.h"
 #include "algorithm/hnsw/hnsw_streamer.h"
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/vamana/vamana_entity.h"
 #include "algorithm/vamana/vamana_streamer.h"
+#include "utility/physical_slot_mapping.h"
 #include "zvec/core/framework/index_error.h"
 #include "zvec/core/interface/index.h"
 #include "zvec/core/interface/index_factory.h"
@@ -58,6 +70,159 @@
 #endif
 
 using namespace zvec::core_interface;
+
+namespace zvec::core {
+
+TEST(NativeBuilderPhysicalSlots, ExternalKeysSurvivePostingReordering) {
+  constexpr uint32_t dim = 64, count = 16;
+  IndexMeta meta(IndexMeta::DT_FP32, dim);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params{});
+  IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+  std::vector<std::string> families{"IVF"};
+#if RABITQ_SUPPORTED
+  families.emplace_back("IvfRabitq");
+#endif
+#if DISKANN_SUPPORTED
+  families.emplace_back("DiskAnn");
+#endif
+  for (const auto &[source_name, gaps] :
+       std::vector<std::pair<std::string, bool>>{
+           {"Flat", false}, {"Flat", true}, {"Hnsw", true}}) {
+    SCOPED_TRACE(source_name);
+    SCOPED_TRACE(gaps);
+    const std::string source_path =
+        "native_builder_physical_slots.source." + source_name;
+    test_util::RemoveTestFiles(source_path);
+    auto cleanup = ailego::ScopeGuard::Make(
+        [&] { test_util::RemoveTestFiles(source_path); });
+    auto store = IndexFactory::CreateStorage("MMapFileStorage");
+    ASSERT_EQ(0, store->init({}));
+    ASSERT_EQ(0, store->open(source_path, true));
+    auto writer = IndexFactory::CreateStreamer(source_name + "Streamer");
+    ailego::Params params;
+    if (source_name == "Flat") {
+      params.set(PARAM_FLAT_USE_ID_MAP, true);
+    } else {
+      params.set(PARAM_HNSW_STREAMER_USE_ID_MAP, true);
+      params.set(PARAM_HNSW_STREAMER_FILTER_SAME_KEY, false);
+    }
+    ASSERT_EQ(0, writer->init(meta, params));
+    ASSERT_EQ(0, writer->open(store));
+    auto ctx = writer->create_context();
+    std::array<float, dim> data{};
+    std::vector<uint64_t> expected;
+    for (uint32_t i = 0; i < count; ++i) {
+      uint64_t key = gaps ? count - i : i + 1;
+      if (gaps && i == 9) key = UINT64_C(1) << 48;
+      if (source_name == "Hnsw" && (i == 3 || i == 12)) key = 700;
+      data[i] = 1;
+      ASSERT_EQ(0, writer->add_impl(key, data.data(), qmeta, ctx));
+      expected.push_back(key);
+      if (gaps && (i == 2 || i + 1 == count)) {
+        expected.push_back(UINT64_MAX);
+        ASSERT_EQ(0, writer->reserve_slots(expected.size()));
+      }
+    }
+    auto source = writer->create_provider();
+    for (const auto &family : families) {
+      SCOPED_TRACE(family);
+      const std::string path = "native_builder_physical_slots." + family;
+      test_util::RemoveTestFiles(path);
+      auto remove =
+          ailego::ScopeGuard::Make([&] { test_util::RemoveTestFiles(path); });
+      auto builder = IndexFactory::CreateBuilder(family + "Builder");
+      ASSERT_NE(nullptr, builder);
+      ailego::Params options;
+      options.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "2");
+      options.set(PARAM_IVF_SEARCHER_DOCUMENT_IDS, true);
+#if RABITQ_SUPPORTED
+      options.set(PARAM_IVF_RABITQ_NLIST, 2U);
+      options.set(PARAM_RABITQ_TOTAL_BITS, 4U);
+#endif
+#if DISKANN_SUPPORTED
+      options.set(PARAM_DISKANN_BUILDER_MAX_DEGREE, 8);
+      options.set(PARAM_DISKANN_BUILDER_LIST_SIZE, 16);
+      options.set(PARAM_DISKANN_BUILDER_MAX_PQ_CHUNK_NUM, 4);
+      options.set(PARAM_DISKANN_SEARCHER_DOCUMENT_IDS, true);
+#endif
+      ASSERT_EQ(0, builder->init(meta, options));
+      auto dump = IndexFactory::CreateDumper("FileDumper");
+      ASSERT_EQ(0, dump->create(path));
+      ASSERT_EQ(0, IndexBuilder::TrainBuildAndDump(builder, source, dump));
+      ASSERT_EQ(0, dump->close());
+      auto storage = IndexFactory::CreateStorage(
+          family == "DiskAnn" ? "FileReadStorage" : "MMapFileReadStorage");
+      ASSERT_EQ(0, storage->init({}));
+      ASSERT_EQ(0, storage->open(path, false));
+      auto layout = storage->get(kPhysicalVectorSlots);
+      ASSERT_NE(nullptr, layout);
+      EXPECT_EQ(gaps ? expected.size() * sizeof(uint32_t) : 1,
+                layout->data_size());
+#if RABITQ_SUPPORTED
+      if (family == "IvfRabitq" && source_name == "Hnsw") {
+        // RaBitQ persists compressed postings. Each slot must still point to
+        // the cluster selected from its own input vector, even for equal keys.
+        IvfRabitqEntity entity;
+        IvfRabitqReformer reformer;
+        ASSERT_EQ(0, entity.load(storage));
+        ASSERT_EQ(0, reformer.init(meta.metric_name()));
+        ASSERT_EQ(0, reformer.load(storage));
+        std::array<float, dim> value{};
+        uint32_t ordinal = 0;
+        std::vector<uint32_t> duplicate_clusters;
+        for (size_t slot = 0; slot < expected.size(); ++slot) {
+          if (expected[slot] == UINT64_MAX) continue;
+          value[ordinal++] = 1;
+          uint32_t id;
+          ASSERT_EQ(0, ReadPhysicalVectorSlot(*layout, slot, &id));
+          const auto cluster = entity.get_cluster_id(id);
+          EXPECT_EQ(reformer.find_nearest_centroid(value.data()), cluster);
+          if (expected[slot] == 700) duplicate_clusters.push_back(cluster);
+        }
+        ASSERT_EQ(2U, duplicate_clusters.size());
+        EXPECT_NE(duplicate_clusters[0], duplicate_clusters[1]);
+      }
+#endif
+      layout.reset();
+      auto streamer = IndexFactory::CreateStreamer(family + "Streamer");
+      ASSERT_EQ(0, streamer->init(meta, options));
+      ASSERT_EQ(0, streamer->open(storage));
+      auto provider = streamer->create_provider();
+      ASSERT_NE(nullptr, provider);
+      EXPECT_EQ(expected.size(), provider->slot_count());
+      EXPECT_EQ(count, provider->count());
+      auto iter = provider->create_slot_iterator();
+      uint32_t ordinal = 0;
+      for (auto key : expected) {
+        ASSERT_TRUE(iter->is_valid());
+        EXPECT_EQ(key, iter->key());
+        if (key != UINT64_MAX) {
+          if (family != "IvfRabitq") {
+            // In particular, the two postings with key 700 have different
+            // vectors.
+            const auto *vec = static_cast<const float *>(iter->data());
+            ASSERT_NE(nullptr, vec);
+            for (uint32_t i = 0; i < dim; ++i)
+              EXPECT_EQ(i <= ordinal ? 1.f : 0.f, vec[i]);
+          }
+          ++ordinal;
+        }
+        iter->next();
+      }
+      EXPECT_FALSE(iter->is_valid());
+      EXPECT_EQ(0, iter->status());
+      auto query = streamer->create_context();
+      query->set_topk(2);
+      const uint64_t key = expected.front();
+      ASSERT_EQ(0, streamer->search_bf_by_p_keys_impl(data.data(), {{key}},
+                                                      qmeta, 1, query));
+      ASSERT_EQ(1U, query->result().size());
+      EXPECT_EQ(key, query->result()[0].key());
+    }
+  }
+}
+
+}  // namespace zvec::core
 
 namespace {
 
@@ -468,6 +633,165 @@ TEST(IndexInterface, General) {
            .build());
 }
 
+TEST(IndexInterface, UniformHnswAllNullMergeBeforeTraining) {
+  constexpr size_t dim = 16;
+  const auto mode = StorageOptions::StorageType::kMMAP;
+  const std::string raw_path = "uniform_null_raw.index";
+  const std::string target_path = "uniform_null_target.index";
+  const std::string copy_path = "uniform_null_copy.index";
+  const auto raw_param = FlatIndexParamBuilder()
+                             .with_data_type(DataType::DT_FP32)
+                             .with_dimension(dim)
+                             .build();
+  const auto param =
+      HNSWIndexParamBuilder()
+          .with_data_type(DataType::DT_FP32)
+          .with_dimension(dim)
+          .with_metric_type(MetricType::kL2sq)
+          .with_quantizer_param(QuantizerParam(QuantizerType::kUniformUint8))
+          .build();
+  const auto query = HNSWQueryParamBuilder().with_topk(1).build();
+  std::array<float, dim> row{};
+  std::iota(row.begin(), row.end(), 0.0f);
+  const VectorData value{DenseVector{row.data()}};
+  for (const auto &path : {raw_path, target_path, copy_path})
+    zvec::test_util::RemoveTestFiles(path);
+  auto raw = IndexFactory::CreateAndInitIndex(*raw_param);
+  ASSERT_EQ(0, raw->open(raw_path, {mode, true}));
+  ASSERT_EQ(0, raw->add({NullVector{}}, 2));
+  auto target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, target->open(target_path, {mode, true}));
+  ASSERT_EQ(0, target->merge({raw}, {}));
+  ASSERT_EQ(0, target->close());
+  target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, target->open(target_path, {mode, false, true}));
+  EXPECT_EQ(3U, target->get_slot_count());
+  EXPECT_EQ(0U, target->get_vector_count());
+  EXPECT_TRUE(target->is_trained());
+  SearchResult result;
+  ASSERT_EQ(0, target->search(value, query, &result));
+  EXPECT_TRUE(result.doc_list_.empty());
+  int64_t id = 0;
+  float score = 0;
+  ASSERT_EQ(0, target->search_internal_ids(value, query, &id, &score));
+  EXPECT_EQ(-1, id);
+  EXPECT_TRUE(std::isnan(score));
+
+  auto copy = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, copy->open(copy_path, {mode, true}));
+  ASSERT_EQ(0, copy->merge({target}, {}));
+  EXPECT_EQ(3U, copy->get_slot_count());
+  EXPECT_EQ(zvec::core::IndexError_NoReady, copy->add(value, 1));
+  ASSERT_EQ(0, target->close());
+  target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, target->open(target_path, {mode, false}));
+  ASSERT_EQ(0, raw->add(value, 2));
+  ASSERT_EQ(0, target->merge({copy, raw}, {}));
+  EXPECT_EQ(9U, target->get_slot_count());
+  EXPECT_EQ(1U, target->get_vector_count());
+  ASSERT_EQ(0, target->close());
+  target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, target->open(target_path, {mode, false, true}));
+  ASSERT_EQ(0, target->search_internal_ids(value, query, &id, &score));
+  EXPECT_EQ(8, id);
+  ASSERT_EQ(0, target->close());
+
+  // A live encoded row cannot be reopened without the converter's model.
+  {
+    auto streamer = copy->index_searcher();
+    auto context = streamer->create_context();
+    const auto &meta = streamer->meta();
+    std::string encoded(meta.element_size(), '\0');
+    zvec::core::IndexQueryMeta encoded_meta(meta.data_type(), meta.dimension());
+    ASSERT_EQ(0, streamer->add_with_id_impl(1, encoded.data(), encoded_meta,
+                                            context));
+  }
+  ASSERT_EQ(0, copy->close());
+  copy = IndexFactory::CreateAndInitIndex(*param);
+  EXPECT_EQ(zvec::core::IndexError_Mismatch,
+            copy->open(copy_path, {mode, false, true}));
+  ASSERT_EQ(0, raw->close());
+  for (const auto &path : {raw_path, target_path, copy_path})
+    zvec::test_util::RemoveTestFiles(path);
+}
+
+TEST(IndexInterface, FilteredMergeReencodesUniformVectorsWithTheTargetModel) {
+  constexpr size_t dim = 16;
+  const auto mode = StorageOptions::StorageType::kMMAP;
+  const std::string raw_path = "uniform_filtered_raw.index";
+  const std::string src_path = "uniform_filtered_source.index";
+  const std::string dst_path = "uniform_filtered_target.index";
+  for (const auto &path : {raw_path, src_path, dst_path})
+    zvec::test_util::RemoveTestFiles(path);
+
+  const auto flat = FlatIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_dimension(dim)
+                        .build();
+  auto raw = IndexFactory::CreateAndInitIndex(*flat);
+  ASSERT_NE(nullptr, raw);
+  ASSERT_EQ(0, raw->open(raw_path, {mode, true}));
+  const std::array<float, 3> values{0, 400, 1000};
+  for (uint32_t id = 0; id < values.size(); ++id) {
+    std::array<float, dim> row;
+    row.fill(values[id]);
+    ASSERT_EQ(0, raw->add({DenseVector{row.data()}}, id));
+  }
+  ASSERT_EQ(0, raw->add({NullVector{}}, 3));
+
+  for (auto type : {QuantizerType::kUniformUint4, QuantizerType::kUniformUint7,
+                    QuantizerType::kUniformUint8}) {
+    SCOPED_TRACE(static_cast<int>(type));
+    auto param = HNSWIndexParamBuilder()
+                     .with_data_type(DataType::DT_FP32)
+                     .with_dimension(dim)
+                     .with_metric_type(MetricType::kL2sq)
+                     .with_quantizer_param(QuantizerParam(type))
+                     .build();
+    auto source = IndexFactory::CreateAndInitIndex(*param);
+    auto target = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, source);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, source->open(src_path, {mode, true}));
+    ASSERT_EQ(0, source->merge({raw}, {}));
+    ASSERT_EQ(0, target->open(dst_path, {mode, true}));
+    IndexFilter filter;
+    filter.set([](uint64_t id) { return id == 2; });
+    ASSERT_EQ(0, target->merge({source}, filter));
+
+    VectorDataBuffer expected_row;
+    ASSERT_EQ(0, source->fetch(1, &expected_row));
+    const auto &expected =
+        std::get<DenseVectorBuffer>(expected_row.vector_buffer).data;
+    ASSERT_EQ(dim * sizeof(float), expected.size());
+    for (bool reopen : {false, true}) {
+      if (reopen) {
+        ASSERT_EQ(0, target->close());
+        ASSERT_EQ(0, target->open(dst_path, {mode, false, true}));
+      }
+      EXPECT_EQ(3U, target->get_slot_count());
+      EXPECT_EQ(2U, target->get_vector_count());
+      VectorDataBuffer actual_row;
+      ASSERT_EQ(0, target->fetch(1, &actual_row));
+      const auto &actual =
+          std::get<DenseVectorBuffer>(actual_row.vector_buffer).data;
+      ASSERT_EQ(expected.size(), actual.size());
+      for (size_t offset = 0; offset < actual.size(); offset += sizeof(float)) {
+        float wanted, got;
+        std::memcpy(&wanted, expected.data() + offset, sizeof(wanted));
+        std::memcpy(&got, actual.data() + offset, sizeof(got));
+        EXPECT_NEAR(wanted, got, 0.01f);
+      }
+    }
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, source->close());
+    for (const auto &path : {src_path, dst_path})
+      zvec::test_util::RemoveTestFiles(path);
+  }
+  ASSERT_EQ(0, raw->close());
+  zvec::test_util::RemoveTestFiles(raw_path);
+}
+
 TEST(IndexInterface, ReopenRestoresUniformReformer) {
   constexpr size_t kDimension = 16;
   struct TestCase {
@@ -823,7 +1147,7 @@ TEST(IndexInterface, CopyOnWrite) {
 }
 
 TEST(IndexInterface, BufferGeneral) {
-  zvec::ailego::MemoryLimitPool::get_instance().init(100 * 1024 * 1024);
+  ::zvec::ailego::PoolPayloadBudget::get_instance().init(100 * 1024 * 1024);
   constexpr uint32_t kDimension = 64;
   const std::string index_name{"test.index"};
 
@@ -975,7 +1299,7 @@ TEST(IndexInterface, IvfBufferPoolDefersWarmupUntilReads) {
   constexpr size_t kVectorBytes = kDimension * kDocCount * sizeof(float);
   constexpr size_t kBufferBudget = 32UL * 1024UL * 1024UL;
   const std::string index_name{"test_ivf_buffer_lazy_open.index"};
-  auto &memory_pool = zvec::ailego::MemoryLimitPool::get_instance();
+  auto &memory_pool = ::zvec::ailego::PoolPayloadBudget::get_instance();
   const size_t previous_capacity = memory_pool.capacity();
   ASSERT_EQ(0u, memory_pool.used());
   auto cleanup = zvec::ailego::ScopeGuard::Make([&]() {
@@ -1093,8 +1417,8 @@ TEST(IndexInterface, IvfBufferPoolSearchAfterOpenThreadExits) {
     ASSERT_EQ(0, write_index->close());
   }
 
-  ASSERT_EQ(0,
-            zvec::ailego::MemoryLimitPool::get_instance().init(kBufferBudget));
+  ASSERT_EQ(
+      0, ::zvec::ailego::PoolPayloadBudget::get_instance().init(kBufferBudget));
   auto read_index = IndexFactory::CreateAndInitIndex(*param);
   ASSERT_NE(nullptr, read_index);
 
@@ -1143,7 +1467,7 @@ TEST(IndexInterface, IvfBufferPoolSearchAfterOpenThreadExits) {
     ASSERT_TRUE(ok);
   }
 
-  auto &memory_pool = zvec::ailego::MemoryLimitPool::get_instance();
+  auto &memory_pool = ::zvec::ailego::PoolPayloadBudget::get_instance();
   ASSERT_GT(memory_pool.metadata_used(), 0u);
   ASSERT_GT(memory_pool.used(), memory_pool.metadata_used());
 
@@ -1158,123 +1482,129 @@ TEST(IndexInterface, IvfBufferPoolSearchAfterOpenThreadExits) {
 
 #if DISKANN_SUPPORTED
 TEST(IndexInterface, DiskAnnBufferPoolSearchAcrossBudgets) {
-  constexpr uint32_t kDimension = 64;
-  constexpr uint32_t kDocCount = 512;
-  constexpr size_t kFullBudget = 8UL * 1024UL * 1024UL;
-  const std::string index_name{"test_diskann_buffer_budgets.index"};
-  auto &memory_pool = zvec::ailego::MemoryLimitPool::get_instance();
-  const size_t previous_capacity = memory_pool.capacity();
-  ASSERT_EQ(0u, memory_pool.used());
-  auto cleanup = zvec::ailego::ScopeGuard::Make([&]() {
-    zvec::test_util::RemoveTestFiles(index_name + "*");
-    EXPECT_EQ(0u, memory_pool.used());
-    EXPECT_EQ(0, memory_pool.init(previous_capacity));
-  });
-  zvec::test_util::RemoveTestFiles(index_name + "*");
-  ASSERT_EQ(0, memory_pool.init(kFullBudget));
-
-  std::mt19937 random(317);
-  std::uniform_real_distribution<float> uniform(-2.0f, 2.0f);
-  std::vector<float> values(kDocCount * kDimension);
-  for (float &value : values) {
-    value = uniform(random);
-  }
-  auto param = DiskAnnIndexParamBuilder()
-                   .with_metric_type(MetricType::kL2sq)
-                   .with_data_type(DataType::DT_FP32)
-                   .with_dimension(kDimension)
-                   .with_max_degree(24)
-                   .with_list_size(64)
-                   .with_pq_chunk_num(8)
-                   .build();
-  {
-    auto index = IndexFactory::CreateAndInitIndex(*param);
-    ASSERT_NE(nullptr, index);
-    ASSERT_EQ(
-        0, index->open(index_name, {StorageOptions::StorageType::kMMAP, true}));
-    for (uint32_t id = 0; id < kDocCount; ++id) {
-      ASSERT_EQ(
-          0, index->add(
-                 VectorData{DenseVector{values.data() + id * kDimension}}, id));
-    }
-    ASSERT_EQ(0, index->train());
-    ASSERT_EQ(0, index->close());
-  }
-
-  const size_t file_bytes = ReadIndexBytesForTest(index_name).size();
-  const size_t page_size = zvec::ailego::kVectorPageSize;
-  const size_t page_count = (file_bytes + page_size - 1) / page_size;
-  const size_t metadata_bytes =
-      zvec::ailego::VecBufferPool::metadata_bytes_for_page_count(page_count);
-  ASSERT_GT(file_bytes, 4 * page_size);
-  ASSERT_GT(metadata_bytes, 0u);
-
-  auto query_param = std::make_shared<DiskAnnQueryParam>();
-  query_param->topk = 10;
-  query_param->list_size = 64;
-  query_param->fetch_vector = true;
-  using Result = std::vector<std::pair<uint64_t, float>>;
-  std::array<Result, 8> baseline;
-  auto query = [&](const Index::Pointer &index, size_t number, Result *out) {
-    const auto id = static_cast<uint32_t>(number * 61);
-    SearchResult result;
-    ASSERT_EQ(0, index->search(
-                     VectorData{DenseVector{values.data() + id * kDimension}},
-                     query_param, &result));
-    ASSERT_EQ(10u, result.doc_list_.size());
-    out->clear();
-    for (const auto &doc : result.doc_list_) {
-      out->emplace_back(doc.key(), doc.score());
-      ASSERT_LT(doc.key(), kDocCount);
-      ASSERT_EQ(kDimension * sizeof(float), doc.vector_string().size());
-      EXPECT_EQ(0, std::memcmp(doc.vector_string().data(),
-                               values.data() + doc.key() * kDimension,
-                               kDimension * sizeof(float)));
-    }
-  };
-  {
-    auto index = IndexFactory::CreateAndInitIndex(*param);
-    ASSERT_NE(nullptr, index);
-    ASSERT_EQ(0, index->open(index_name, {StorageOptions::StorageType::kMMAP,
-                                          false, true}));
-    for (size_t i = 0; i < baseline.size(); ++i) {
-      ASSERT_NO_FATAL_FAILURE(query(index, i, &baseline[i]));
-    }
-    ASSERT_EQ(0, index->close());
-  }
-
-  // Cover both bypass-only thresholds, then actual cache pressure and a pool
-  // large enough for the entire index. Every mode reads the same built file.
-  for (size_t budget : {page_size - 1, metadata_bytes + page_size - 1,
-                        metadata_bytes + 4 * page_size, kFullBudget}) {
-    SCOPED_TRACE(budget);
+  // DiskANN owns its read workspace separately from the page cache. Both
+  // dimensions must remain readable even when cache admission is impossible.
+  for (const uint32_t kDimension : {1u, 64u}) {
+    SCOPED_TRACE(kDimension);
+    constexpr uint32_t kDocCount = 512;
+    constexpr size_t kFullBudget = 8UL * 1024UL * 1024UL;
+    const std::string index_name{"test_diskann_buffer_budgets.index"};
+    auto &memory_pool = ::zvec::ailego::PoolPayloadBudget::get_instance();
+    const size_t previous_capacity = memory_pool.capacity();
     ASSERT_EQ(0u, memory_pool.used());
-    ASSERT_EQ(0, memory_pool.init(budget));
-    auto index = IndexFactory::CreateAndInitIndex(*param);
-    ASSERT_NE(nullptr, index);
-    ASSERT_EQ(0,
-              index->open(index_name, {StorageOptions::StorageType::kBufferPool,
-                                       false, true}));
-    const bool cache_enabled = budget >= metadata_bytes + page_size;
-    EXPECT_EQ(cache_enabled ? metadata_bytes : 0u, memory_pool.metadata_used());
-    for (size_t repeat = 0; repeat < 2; ++repeat) {
+    auto cleanup = zvec::ailego::ScopeGuard::Make([&]() {
+      zvec::test_util::RemoveTestFiles(index_name + "*");
+      EXPECT_EQ(0u, memory_pool.used());
+      EXPECT_EQ(0, memory_pool.init(previous_capacity));
+    });
+    zvec::test_util::RemoveTestFiles(index_name + "*");
+    ASSERT_EQ(0, memory_pool.init(kFullBudget));
+
+    std::mt19937 random(317);
+    std::uniform_real_distribution<float> uniform(-2.0f, 2.0f);
+    std::vector<float> values(kDocCount * kDimension);
+    for (float &value : values) {
+      value = uniform(random);
+    }
+    auto param = DiskAnnIndexParamBuilder()
+                     .with_metric_type(MetricType::kL2sq)
+                     .with_data_type(DataType::DT_FP32)
+                     .with_dimension(kDimension)
+                     .with_max_degree(24)
+                     .with_list_size(64)
+                     .with_pq_chunk_num(kDimension == 1 ? 1 : 8)
+                     .build();
+    {
+      auto index = IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_NE(nullptr, index);
+      ASSERT_EQ(0, index->open(index_name,
+                               {StorageOptions::StorageType::kMMAP, true}));
+      for (uint32_t id = 0; id < kDocCount; ++id) {
+        ASSERT_EQ(
+            0,
+            index->add(VectorData{DenseVector{values.data() + id * kDimension}},
+                       id));
+      }
+      ASSERT_EQ(0, index->train());
+      ASSERT_EQ(0, index->close());
+    }
+
+    const size_t file_bytes = ReadIndexBytesForTest(index_name).size();
+    const size_t page_size = zvec::ailego::kVectorPageSize;
+    const size_t page_count = (file_bytes + page_size - 1) / page_size;
+    const size_t metadata_bytes =
+        zvec::ailego::VecBufferPool::metadata_bytes_for_page_count(page_count);
+    ASSERT_GT(file_bytes, 4 * page_size);
+    ASSERT_GT(metadata_bytes, 0u);
+
+    auto query_param = std::make_shared<DiskAnnQueryParam>();
+    query_param->topk = 10;
+    query_param->list_size = 64;
+    query_param->fetch_vector = true;
+    using Result = std::vector<std::pair<uint64_t, float>>;
+    std::array<Result, 8> baseline;
+    auto query = [&](const Index::Pointer &index, size_t number, Result *out) {
+      const auto id = static_cast<uint32_t>(number * 61);
+      SearchResult result;
+      ASSERT_EQ(0, index->search(
+                       VectorData{DenseVector{values.data() + id * kDimension}},
+                       query_param, &result));
+      ASSERT_EQ(10u, result.doc_list_.size());
+      out->clear();
+      for (const auto &doc : result.doc_list_) {
+        out->emplace_back(doc.key(), doc.score());
+        ASSERT_LT(doc.key(), kDocCount);
+        ASSERT_EQ(kDimension * sizeof(float), doc.vector_string().size());
+        EXPECT_EQ(0, std::memcmp(doc.vector_string().data(),
+                                 values.data() + doc.key() * kDimension,
+                                 kDimension * sizeof(float)));
+      }
+    };
+    {
+      auto index = IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_NE(nullptr, index);
+      ASSERT_EQ(0, index->open(index_name, {StorageOptions::StorageType::kMMAP,
+                                            false, true}));
       for (size_t i = 0; i < baseline.size(); ++i) {
-        Result actual;
-        ASSERT_NO_FATAL_FAILURE(query(index, i, &actual));
-        EXPECT_EQ(baseline[i], actual);
-        if (cache_enabled) {
-          EXPECT_LE(memory_pool.stats().page_used, budget - metadata_bytes);
-        } else {
-          EXPECT_EQ(0u, memory_pool.metadata_used());
-          EXPECT_EQ(0u, memory_pool.stats().page_used);
+        ASSERT_NO_FATAL_FAILURE(query(index, i, &baseline[i]));
+      }
+      ASSERT_EQ(0, index->close());
+    }
+
+    // Cover both bypass-only thresholds, then actual cache pressure and a pool
+    // large enough for the entire index. Every mode reads the same built file.
+    for (size_t budget : {page_size - 1, metadata_bytes + page_size - 1,
+                          metadata_bytes + 4 * page_size, kFullBudget}) {
+      SCOPED_TRACE(budget);
+      ASSERT_EQ(0u, memory_pool.used());
+      ASSERT_EQ(0, memory_pool.init(budget));
+      auto index = IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_NE(nullptr, index);
+      const StorageOptions read_options{
+          StorageOptions::StorageType::kBufferPool, false, true};
+      ASSERT_EQ(0, index->open(index_name, read_options));
+      const bool cache_enabled = budget >= metadata_bytes + page_size;
+      EXPECT_EQ(cache_enabled ? metadata_bytes : 0u,
+                memory_pool.metadata_used());
+      for (size_t repeat = 0; repeat < 2; ++repeat) {
+        for (size_t i = 0; i < baseline.size(); ++i) {
+          Result actual;
+          ASSERT_NO_FATAL_FAILURE(query(index, i, &actual));
+          EXPECT_EQ(baseline[i], actual);
+          if (cache_enabled) {
+            EXPECT_LE(memory_pool.stats().page_used, budget - metadata_bytes);
+          } else {
+            EXPECT_EQ(0u, memory_pool.metadata_used());
+            EXPECT_EQ(0u, memory_pool.stats().page_used);
+          }
         }
       }
+      ASSERT_EQ(0, index->close());
+      index.reset();
+      EXPECT_EQ(0u, memory_pool.metadata_used());
+      EXPECT_EQ(0u, memory_pool.stats().page_used);
+      EXPECT_EQ(0u, memory_pool.used());
     }
-    ASSERT_EQ(0, index->close());
-    index.reset();
-    EXPECT_EQ(0u, memory_pool.metadata_used());
-    EXPECT_EQ(0u, memory_pool.stats().page_used);
-    EXPECT_EQ(0u, memory_pool.used());
   }
 }
 #endif  // DISKANN_SUPPORTED
@@ -2098,10 +2428,10 @@ TEST(IndexInterface, IvfRetriesOpeningWithoutRebuildingOrRedumping) {
   EXPECT_TRUE(build_state.expired());
   EXPECT_FALSE(conversion_state.expired());
   EXPECT_NE(nullptr, inspected->converted_input());
-  auto next_builder = inspected->build_state();
+  EXPECT_TRUE(inspected->build_state().expired());
   inspected->replace_reformer(std::move(reformer));
   ASSERT_EQ(0, target->train());
-  EXPECT_FALSE(next_builder.expired());
+  EXPECT_TRUE(inspected->build_state().expired());
   EXPECT_TRUE(conversion_state.expired());
   EXPECT_EQ(nullptr, inspected->converted_input());
   EXPECT_EQ(1u, target->get_doc_count());
@@ -3214,6 +3544,96 @@ TEST(IndexInterface, VamanaTwoPassFinalizeOnMerge) {
   ASSERT_EQ(0, source->close());
   remove_files(source_name);
   remove_files(target_name);
+}
+
+TEST(IndexInterface, IvfQueryJsonTypedAndRuntimeDispatch) {
+  auto check = [](auto param) {
+    using Param = decltype(param);
+    param.topk = 55;
+    param.nprobe = 180;
+    if constexpr (std::is_same_v<Param, IVFQueryParam>) {
+      param.rabitq_pruning = false;
+      param.rabitq_reuse_coarse_dot = true;
+    }
+    for (bool omit : {false, true}) {
+      const auto json = IndexFactory::QueryParamSerializeToJson(param, omit);
+      auto typed = IndexFactory::QueryParamDeserializeFromJson<Param>(json);
+      auto runtime = std::dynamic_pointer_cast<Param>(
+          IndexFactory::QueryParamDeserializeFromJson<BaseIndexQueryParam>(
+              json));
+      ASSERT_NE(nullptr, typed);
+      ASSERT_NE(nullptr, runtime);
+      auto cloned = std::dynamic_pointer_cast<Param>(runtime->clone());
+      ASSERT_NE(nullptr, cloned);
+      EXPECT_EQ(json, IndexFactory::QueryParamSerializeToJson(*typed, omit));
+      EXPECT_EQ(json, IndexFactory::QueryParamSerializeToJson(*runtime, omit));
+      EXPECT_EQ(json, IndexFactory::QueryParamSerializeToJson(*cloned, omit));
+    }
+  };
+  check(IVFQueryParam{});
+  check(IVFRabitqQueryParam{});
+}
+
+TEST(IndexInterface, IvfQueryJsonDefaultsAndInvalidTypes) {
+  auto check = [](auto param, const char *type) {
+    using Param = decltype(param);
+    const std::string prefix = std::string("{\"index_type\":\"") + type + "\"";
+    const auto defaults = IndexFactory::QueryParamSerializeToJson(param);
+    for (const auto &json :
+         {prefix + "}",
+          prefix + ",\"nprobe\":" + std::to_string(param.nprobe) + "}"}) {
+      auto typed = IndexFactory::QueryParamDeserializeFromJson<Param>(json);
+      auto runtime = std::dynamic_pointer_cast<Param>(
+          IndexFactory::QueryParamDeserializeFromJson<BaseIndexQueryParam>(
+              json));
+      ASSERT_NE(nullptr, typed);
+      ASSERT_NE(nullptr, runtime);
+      EXPECT_EQ(defaults,
+                IndexFactory::QueryParamSerializeToJson(*typed, false));
+      EXPECT_EQ(defaults,
+                IndexFactory::QueryParamSerializeToJson(*runtime, false));
+    }
+    std::vector<const char *> fields{"nprobe"};
+    if constexpr (std::is_same_v<Param, IVFQueryParam>) {
+      fields.push_back("rabitq_pruning");
+      fields.push_back("rabitq_reuse_coarse_dot");
+    }
+    for (const char *field : fields) {
+      const auto json = prefix + ",\"" + field + "\":\"invalid\"}";
+      EXPECT_EQ(nullptr,
+                IndexFactory::QueryParamDeserializeFromJson<Param>(json));
+      EXPECT_EQ(
+          nullptr,
+          IndexFactory::QueryParamDeserializeFromJson<BaseIndexQueryParam>(
+              json));
+    }
+  };
+  check(IVFQueryParam{}, "kIVF");
+  check(IVFRabitqQueryParam{}, "kIVFRabitq");
+}
+
+// Removed instrumentation keys follow the parser's existing unknown-key policy.
+TEST(IndexInterface, IvfQueryJsonIgnoresRemovedDiagnostics) {
+  auto check = [](auto param, const char *type) {
+    using Param = decltype(param);
+    const std::string json =
+        std::string("{\"index_type\":\"") + type +
+        R"(","rabitq_collect_stats":true,"rabitq_segment_timing":true,
+            "rabitq_segment_timing_stride":4,"rabitq_export_scan_lists":true,
+            "rabitq_export_scan_samples":true,"refine_stage_timing":true})";
+    auto parsed = IndexFactory::QueryParamDeserializeFromJson<Param>(json);
+    auto runtime = std::dynamic_pointer_cast<Param>(
+        IndexFactory::QueryParamDeserializeFromJson<BaseIndexQueryParam>(json));
+    ASSERT_NE(nullptr, parsed);
+    ASSERT_NE(nullptr, runtime);
+    const auto expected = IndexFactory::QueryParamSerializeToJson(param, false);
+    EXPECT_EQ(expected,
+              IndexFactory::QueryParamSerializeToJson(*parsed, false));
+    EXPECT_EQ(expected,
+              IndexFactory::QueryParamSerializeToJson(*runtime, false));
+  };
+  check(IVFQueryParam{}, "kIVF");
+  check(IVFRabitqQueryParam{}, "kIVFRabitq");
 }
 
 TEST(IndexInterface, VamanaTwoPassSerialization) {
@@ -4868,7 +5288,7 @@ TEST(IndexInterface, IsDirty) {
 TEST(IndexInterface, IsDirtyBufferPool) {
   constexpr uint32_t kDimension = 16;
   const std::string index_name{"test_is_dirty_bp.index"};
-  auto &pool = zvec::ailego::MemoryLimitPool::get_instance();
+  auto &pool = ::zvec::ailego::PoolPayloadBudget::get_instance();
   const size_t previous_capacity = pool.capacity();
   ASSERT_EQ(0, pool.init(64UL * 1024UL * 1024UL));
   auto restore = zvec::ailego::ScopeGuard::Make(
@@ -4958,7 +5378,7 @@ TEST(IndexInterface, BufferPoolOpenPreservesCreationAndMemoryErrors) {
   zvec::test_util::RemoveTestFiles(path);
   auto remove = zvec::ailego::ScopeGuard::Make(
       [&]() { zvec::test_util::RemoveTestFiles(path); });
-  auto &pool = zvec::ailego::MemoryLimitPool::get_instance();
+  auto &pool = ::zvec::ailego::PoolPayloadBudget::get_instance();
   const size_t previous_capacity = pool.capacity();
   auto restore = zvec::ailego::ScopeGuard::Make(
       [&]() { EXPECT_EQ(0, pool.init(previous_capacity)); });
@@ -5212,9 +5632,9 @@ TEST(IndexInterface, BuilderChainingReturnsCorrectType) {
 namespace {
 
 void ExpectRefinedIdsMatchSearch(const SearchResult &expected,
-                               const int64_t *ids, const float *scores,
-                               bool tied, int64_t candidate_begin,
-                               int64_t candidate_end) {
+                                 const int64_t *ids, const float *scores,
+                                 bool tied, int64_t candidate_begin,
+                                 int64_t candidate_end) {
   // The fixtures below have unique coarse distances. All fine scores in a
   // tied fixture are 1, so different selectors may choose different subsets
   // at the top-k boundary, but every ID must be a distinct coarse candidate.
@@ -5311,7 +5731,7 @@ TEST(IndexInterface, RefineInternalIdsMatchesSearchAcrossStorageModes) {
           ASSERT_EQ(0, coarse->search_internal_ids(query, param, ids.data(),
                                                    nullptr));
           ExpectRefinedIdsMatchSearch(expected, ids.data(), nullptr, tied, 0,
-                                     6);
+                                      6);
         }
         std::array<int64_t, 3> scored_ids{{-2, -2, -2}};
         std::array<float, 3> scores;
@@ -5319,7 +5739,7 @@ TEST(IndexInterface, RefineInternalIdsMatchesSearchAcrossStorageModes) {
                          query, param, scored_ids.data(), scores.data()));
         EXPECT_EQ(ids, scored_ids);
         ExpectRefinedIdsMatchSearch(expected, scored_ids.data(), scores.data(),
-                                   tied, 0, 6);
+                                    tied, 0, 6);
         const auto saved_ids = scored_ids;
         const auto saved_scores = scores;
         auto expect_current_param_matches = [&](int64_t candidate_end) {
@@ -5556,7 +5976,7 @@ TEST(IndexInterface, RefineInternalIdsInnerProductMatchesSearch) {
       ASSERT_EQ(0, coarse->search_internal_ids(query, param, ids.data(),
                                                scores.data()));
       ExpectRefinedIdsMatchSearch(expected, ids.data(), scores.data(), tied, 2,
-                                 8);
+                                  8);
       // search_param owns topk; the index writes exactly that many entries.
       std::array<int64_t, 4> larger{{-2, -2, -2, -2}};
       ASSERT_EQ(

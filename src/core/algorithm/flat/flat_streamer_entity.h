@@ -198,7 +198,16 @@ class FlatStreamerEntity {
     }
   }
 
+  bool contains_key(uint64_t key) const {
+    if (key == kInvalidKey) return false;
+    ailego::ReadLock lock(*key_info_map_lock_);
+    std::lock_guard<ailego::ReadLock> guard(lock);
+    if (use_key_info_map_) return key_info_map_.count(key) != 0;
+    return key < withid_key_info_map_.size() && contains_node(key);
+  }
+
   size_t registered_key_count() const {
+    if (!key_info_map_lock_) return 0;
     ailego::ReadLock lock(*key_info_map_lock_);
     std::lock_guard<ailego::ReadLock> guard(lock);
     return id_key_vector_.size();
@@ -235,6 +244,10 @@ class FlatStreamerEntity {
     quantizer_ = quantizer;
   }
 
+  size_t vector_count() const {
+    return live_vector_count_.load(std::memory_order_relaxed);
+  }
+
   bool contains_node(uint32_t id) const {
     return key(id) != kInvalidKey;
   }
@@ -246,7 +259,7 @@ class FlatStreamerEntity {
       return -1;
     }
     if (!use_key_info_map_) {
-      // Positional indexes do not rebuild the key cache on open.
+      // Read positional keys from storage and preserve storage read errors.
       return get_key_by_position(id, out);
     }
     if (id >= id_key_vector_.size()) {
@@ -284,7 +297,8 @@ class FlatStreamerEntity {
   }
 
   virtual int add_vector_with_id(const uint32_t id, const void *query,
-                                 const uint32_t element_size);
+                                 const uint32_t element_size,
+                                 bool require_new = false);
 
  protected:
   const IndexMetric::MatrixDistance &distance() const {
@@ -385,6 +399,7 @@ class FlatStreamerEntity {
     uint32_t block_index_{0u};
     uint32_t block_vector_index_{0u};
     uint32_t block_vector_count_{0u};
+    size_t slots_read_{0};
     int status_{0};
     bool is_valid_{true};
     bool include_empty_{false};
@@ -523,12 +538,13 @@ class FlatStreamerEntity {
       const BlockLocation &block,
       IndexStorage::MemoryBlock &deletion_map_block) const {
     auto segment = this->get_segment(block.segment_id);
-    ailego_assert_with(segment != nullptr, "Index Overflow");
     size_t off = this->get_block_deletion_map_offset(block.block_index);
-    if (segment->read(off, deletion_map_block, sizeof(DeletionMap)) !=
-        sizeof(DeletionMap)) {
+    if (!segment ||
+        segment->read(off, deletion_map_block, sizeof(DeletionMap)) !=
+            sizeof(DeletionMap) ||
+        !deletion_map_block.data()) {
       LOG_ERROR("Failed to read deletion map, off=%zu", off);
-      return -1;
+      return IndexError_ReadData;
     }
     return 0;
   }
@@ -590,6 +606,7 @@ class FlatStreamerEntity {
   std::vector<VectorLocation> withid_key_info_map_{};
   std::vector<uint32_t> withid_key_map_{};
   std::vector<uint64_t> id_key_vector_{};
+  std::atomic<size_t> live_vector_count_{0};
   bool filter_same_key_{false};
   // Linear metadata only needs rewriting after creation or vector writes.
   bool meta_dirty_{false};
@@ -611,8 +628,8 @@ class FlatContiguousStreamerEntity : public FlatStreamerEntity {
   int close() override;
 
   int add(uint64_t key, const void *vec, size_t size) override;
-  int add_vector_with_id(uint32_t id, const void *query,
-                         uint32_t element_size) override;
+  int add_vector_with_id(uint32_t id, const void *query, uint32_t element_size,
+                         bool require_new = false) override;
 
   int search(const void *query, const IndexFilter &filter, uint32_t *scan_count,
              IndexDocumentHeap *heap, IndexContext::Stats *context_stats,

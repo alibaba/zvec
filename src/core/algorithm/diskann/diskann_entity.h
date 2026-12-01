@@ -15,6 +15,8 @@
 
 #include <utility>
 #include <zvec/core/framework/index_framework.h>
+#include "utility/document_slot_mapping.h"
+#include "diskann_read_memory.h"
 
 namespace zvec {
 namespace core {
@@ -28,9 +30,11 @@ constexpr diskann_key_t kInvalidKey = static_cast<diskann_key_t>(-1);
 
 struct VectorInfo {
   float dist_;
+  diskann_id_t vector_slot_{kInvalidId};
   std::string vec_;
 
   VectorInfo() = default;
+  VectorInfo(float dist, diskann_id_t slot) : dist_{dist}, vector_slot_{slot} {}
   VectorInfo(float dist, const std::string &vec) : dist_{dist}, vec_{vec} {}
   VectorInfo(float dist, std::string &&vec)
       : dist_{dist}, vec_{std::move(vec)} {}
@@ -51,8 +55,10 @@ struct KeyValueVectorHeapComparer {
 
 /*! Key Value Vector Heap
  */
-using TopkHeap = ailego::Heap<std::pair<diskann_id_t, VectorInfo>,
-                              KeyValueVectorHeapComparer>;
+using TopkHeap =
+    ailego::Heap<std::pair<diskann_id_t, VectorInfo>,
+                 KeyValueVectorHeapComparer,
+                 DiskAnnReadVector<std::pair<diskann_id_t, VectorInfo>>>;
 
 struct DiskAnnMetaHeader {
  public:
@@ -177,9 +183,27 @@ class DiskAnnEntity {
   virtual size_t slot_count() const {
     return doc_cnt();
   }
-  virtual diskann_id_t slot_to_id(size_t slot) const {
-    return slot;
+  virtual int read_slot_id(size_t slot, diskann_id_t *id,
+                           LegacyDocumentSlotCursor &) const {
+    if (!id) return IndexError_InvalidArgument;
+    *id = kInvalidId;
+    if (slot >= slot_count()) return IndexError_OutOfRange;
+    *id = static_cast<diskann_id_t>(slot);
+    return 0;
   }
+
+  virtual int read_key(diskann_id_t id, diskann_key_t *key) const {
+    if (!key || id >= doc_cnt()) return IndexError_InvalidArgument;
+    *key = get_key(id);
+    return 0;
+  }
+
+  virtual int find_id(diskann_key_t key, diskann_id_t *id) const {
+    if (!id) return IndexError_InvalidArgument;
+    *id = get_id(key);
+    return 0;
+  }
+
 
  public:
   uint64_t max_node_size() const {
@@ -202,9 +226,13 @@ class DiskAnnEntity {
     return pq_meta_.chunk_num;
   }
 
-  //! Real vectors stored compactly (excludes NULL gaps); not an ID bound.
+  //! Physical graph nodes, including deleted nodes in legacy indexes.
   uint64_t doc_cnt() const {
     return meta_header_.doc_cnt;
+  }
+
+  size_t vector_count() const {
+    return doc_cnt() - deleted_count_;
   }
 
   uint64_t *mutable_doc_cnt() {
@@ -245,6 +273,7 @@ class DiskAnnEntity {
   constexpr static uint32_t kRevision = 0U;
 
  protected:
+  size_t deleted_count_{0};
   DiskAnnMetaHeader meta_header_{};
   DiskAnnPqMeta pq_meta_{};
 };

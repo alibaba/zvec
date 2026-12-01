@@ -46,6 +46,10 @@ class VamanaStreamer : public IndexStreamer {
 
   IndexProvider::Pointer create_provider() const override;
 
+  size_t vector_count() const override {
+    return state_ == STATE_OPENED ? entity_->vector_count() : 0;
+  }
+
   int add_impl(uint64_t pkey, const void *query, const IndexQueryMeta &qmeta,
                Context::Pointer &context) override;
 
@@ -92,18 +96,17 @@ class VamanaStreamer : public IndexStreamer {
   }
 
   const void *get_vector_by_id(uint32_t id) const override {
-    return entity_->contains_node(id) ? entity_->get_vector(id) : nullptr;
+    return entity_->get_vector_by_id(id);
   }
 
   int get_vector_by_id(const uint32_t id,
                        IndexStorage::MemoryBlock &block) const override {
-    return entity_->contains_node(id) ? entity_->get_vector(id, block)
-                                      : IndexError_NoExist;
+    return entity_->get_vector_by_id(id, block);
   }
 
   int open(IndexStorage::Pointer stg) override;
 
-  int reserve_slots(uint32_t count) override;
+  int reserve_slots(uint32_t count, bool require_growth = false) override;
 
   int close() override;
 

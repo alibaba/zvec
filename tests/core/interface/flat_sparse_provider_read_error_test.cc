@@ -30,6 +30,67 @@ class FailingSparseFlatEntity : public FlatSparseSearcherEntity {
   }
 };
 
+TEST(FlatSparseProviderReadErrorTest, FullScansReturnKeyReadError) {
+  FailingSparseFlatEntity entity;
+  IndexDocumentHeap heap;
+  std::unordered_map<std::string, IndexDocumentHeap> groups;
+  EXPECT_EQ(IndexError_ReadData, entity.search({}, {}, &heap));
+  EXPECT_EQ(IndexError_ReadData,
+            entity.search_group(
+                {}, {}, [](uint64_t key) { return std::to_string(key); }, 1,
+                &groups));
+}
+
+TEST(FlatSparseProviderReadErrorTest,
+     CandidateAndPointLookupsReturnMappingError) {
+  FailingSparseFlatEntity entity;
+  IndexDocumentHeap heap;
+  std::unordered_map<std::string, IndexDocumentHeap> groups;
+  auto group_by = [](uint64_t key) { return std::to_string(key); };
+  EXPECT_EQ(IndexError_ReadData, entity.search_p_keys({}, {1}, {}, &heap));
+  EXPECT_EQ(IndexError_ReadData,
+            entity.search_group_p_keys({}, {1}, {}, group_by, 1, &groups));
+  std::string vector;
+  EXPECT_EQ(IndexError_ReadData, entity.get_sparse_vector_by_key(1, &vector));
+  EXPECT_EQ(IndexError_NoExist,
+            entity.get_sparse_vector_by_key(UINT64_MAX, &vector));
+  IndexStorage::MemoryBlock block;
+  EXPECT_EQ(IndexError_ReadData, entity.get_sparse_vector(1, block));
+  EXPECT_EQ(kInvalidNodeId, entity.get_id(1));
+}
+
+class UnreadableSparseFlatRow : public FlatSparseSearcherEntity {
+ public:
+  uint32_t doc_cnt() const override {
+    return 1;
+  }
+  int read_id(uint64_t, node_id_t *id) const override {
+    *id = 0;
+    return 0;
+  }
+  int read_key(node_id_t, uint64_t *key) const override {
+    *key = 0;
+    return 0;
+  }
+  int get_sparse_vector_ptr_by_id(node_id_t, IndexStorage::MemoryBlock &,
+                                  uint32_t *) const override {
+    return IndexError_ReadData;
+  }
+};
+
+TEST(FlatSparseProviderReadErrorTest, SearchesReturnPayloadReadError) {
+  UnreadableSparseFlatRow entity;
+  IndexDocumentHeap heap;
+  std::unordered_map<std::string, IndexDocumentHeap> groups;
+  auto group_by = [](uint64_t key) { return std::to_string(key); };
+  EXPECT_EQ(IndexError_ReadData, entity.search({}, {}, &heap));
+  EXPECT_EQ(IndexError_ReadData,
+            entity.search_group({}, {}, group_by, 1, &groups));
+  EXPECT_EQ(IndexError_ReadData, entity.search_p_keys({}, {0}, {}, &heap));
+  EXPECT_EQ(IndexError_ReadData,
+            entity.search_group_p_keys({}, {0}, {}, group_by, 1, &groups));
+}
+
 TEST(FlatSparseProviderReadErrorTest, KeyErrorsSurviveNullSkipping) {
   IndexMeta meta;
   meta.set_meta_type(IndexMeta::MetaType::MT_SPARSE);

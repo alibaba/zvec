@@ -15,6 +15,7 @@
 #pragma once
 
 #include <string.h>
+#include <atomic>
 #include <ailego/utility/memory_helper.h>
 #include <zvec/ailego/container/heap.h>
 #include <zvec/ailego/logger/logger.h>
@@ -387,13 +388,13 @@ class HnswSparseEntity {
   //! dump vectors by dumper
   //! Return dump size if success, errno(<0) in failure
   int64_t dump_sparse_vector_meta(
-      const IndexDumper::Pointer &dumper,
+      const IndexDumper::Pointer &dumper, const key_t *keys,
       const std::vector<node_id_t> &reorder_mapping) const;
 
   //! dump sparse vectors by dumper
   //! Return dump size if success, errno(<0) in failure
   int64_t dump_sparse_vector(
-      const IndexDumper::Pointer &dumper,
+      const IndexDumper::Pointer &dumper, const key_t *keys,
       const std::vector<node_id_t> &reorder_mapping) const;
 
   //! dump hnsw neighbors by dumper
@@ -461,6 +462,11 @@ class HnswSparseEntity {
     return 0;
   }
 
+
+  // In-memory revision shared with clones; independent of optional key mapping.
+  uint64_t key_revision() const {
+    return key_revision_->load(std::memory_order_acquire);
+  }
 
   bool contains_node(node_id_t id) const {
     return id < doc_cnt() && get_key(id) != kInvalidKey;
@@ -544,7 +550,8 @@ class HnswSparseEntity {
   virtual int add_vector_with_id(level_t /*level*/, node_id_t /*id*/,
                                  const std::string & /*vec*/,
                                  uint32_t /*sparse_count*/,
-                                 bool /*is_null*/ = false) {
+                                 bool /*is_null*/ = false,
+                                 bool /*require_growth*/ = false) {
     return IndexError_NotImplemented;
   }
 
@@ -643,6 +650,8 @@ class HnswSparseEntity {
 
  protected:
   HNSWSparseHeader header_{};
+  std::shared_ptr<std::atomic<uint64_t>> key_revision_{
+      std::make_shared<std::atomic<uint64_t>>(0)};
 };
 
 }  // namespace core

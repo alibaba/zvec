@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <functional>
 #include <string_view>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
@@ -43,41 +44,96 @@ class IVFEntity {
   IVFEntity &operator=(const IVFEntity &) = delete;
 
   //! load the index from container
-  virtual int load(const IndexStorage::Pointer &container);
+  virtual int load(const IndexStorage::Pointer &container,
+                   bool document_ids = false);
 
   //! Prepare the posting distance once per query, after centroid selection.
   int bind_query(const void *query, const IndexQueryMeta &qmeta);
+
+  const turbo::DistanceImpl &query_distance() const {
+    return query_distance_;
+  }
+
+  //! Match the bound posting kernel without changing its layout or arithmetic.
+  turbo::ManyToManyDistanceFunc many_distance() const;
+
+  bool column_many_supported() const {
+    return !quantizer_ && calculator_ && calculator_->column_many_supported();
+  }
+
+  turbo::DistanceImpl column_query(const void *query,
+                                   const IndexQueryMeta &qmeta) const {
+    return calculator_->column_query(query, qmeta);
+  }
+
+  //! Scan one list for queries sharing the same next centroid. Column-major
+  //! blocks retain their matrix kernel and do not require a Turbo row kernel.
+  int search_many(size_t inverted_list_id,
+                  const std::vector<const turbo::DistanceImpl *> &queries,
+                  const turbo::ManyToManyDistanceFunc &distance,
+                  const std::vector<IndexDocumentHeap *> &heaps,
+                  const std::vector<IndexContext::Stats *> &stats,
+                  uint32_t *scan_count) const;
 
   const turbo::Quantizer::Pointer &quantizer() const {
     return quantizer_;
   }
 
+  // Diagnostic A/B switch: keep the same codes, candidates and distance
+  // estimators, but refine every unfiltered candidate when disabled.
+  void set_packed_scan_pruning(bool enabled) {
+    packed_scan_pruning_ = enabled;
+  }
+
+  void set_packed_scan_reuse_dot(bool enabled) {
+    packed_scan_reuse_dot_ = enabled;
+  }
+
+  struct CandidateVisitor {
+    std::function<void(uint64_t, float)> consume;
+    // Threshold in internal distance units for this candidate's group.
+    // An absent callback disables pruning by the grouped result collector.
+    std::function<float(uint64_t)> threshold;
+    explicit operator bool() const {
+      return bool(consume);
+    }
+    void operator()(uint64_t key, float score) const {
+      consume(key, score);
+    }
+  };
+
   //! search in inverted list with filter
   int search(size_t inverted_list_id, const void *query,
              const IndexFilter &filter, uint32_t *scan_count,
-             IndexDocumentHeap *heap, IndexContext::Stats *context_stats) const;
+             IndexDocumentHeap *heap, IndexContext::Stats *context_stats,
+             const CandidateVisitor &visitor = {}) const;
 
   //! search in inverted list without filter
   int search(size_t inverted_list_id, const void *query, uint32_t *scan_count,
-             IndexDocumentHeap *heap, IndexContext::Stats *context_stats) const;
+             IndexDocumentHeap *heap, IndexContext::Stats *context_stats,
+             const CandidateVisitor &visitor = {}) const;
 
   //! search all inverted list with filter
   int search(const void *query, const IndexFilter &filter,
-             IndexDocumentHeap *heap, IndexContext::Stats *context_stats) const;
+             IndexDocumentHeap *heap, IndexContext::Stats *context_stats,
+             const CandidateVisitor &visitor = {}) const;
 
   //! search all inverted list without filter
   int search(const void *query, IndexDocumentHeap *heap,
-             IndexContext::Stats *context_stats) const;
+             IndexContext::Stats *context_stats,
+             const CandidateVisitor &visitor = {}) const;
 
   //! Score only the requested IDs in this index's posting score space.
   int search_by_keys(const std::vector<uint64_t> &keys,
                      const IndexFilter &filter, IndexDocumentHeap *heap,
-                     IndexContext::Stats *stats) const;
+                     IndexContext::Stats *stats,
+                     const CandidateVisitor &visitor = {}) const;
 
   //! Search only the specified primary keys, using posting-space distances.
   int search_by_p_keys(const void *query, const std::vector<uint64_t> &p_keys,
                        const IndexFilter &filter, IndexDocumentHeap *heap,
-                       IndexContext::Stats *context_stats) const;
+                       IndexContext::Stats *context_stats,
+                       const CandidateVisitor &visitor = {}) const;
 
   //! Clone the entity
   virtual IVFEntity::Pointer clone() const;
@@ -98,9 +154,13 @@ class IVFEntity {
     return 0;
   }
 
-  //! Real vectors stored compactly (excludes NULL gaps); not an ID bound.
+  //! Compact posting count, including legacy deleted postings.
   size_t vector_count() const {
     return header_.total_vector_count;
+  }
+
+  size_t live_vector_count() const {
+    return vector_count() - deleted_count_;
   }
 
   //! Retrieve the inverted list count
@@ -191,36 +251,25 @@ class IVFEntity {
     return *static_cast<const uint64_t *>(data.data());
   }
 
-  //! Physical addressable slots, including NULL gaps (compact + mapping
-  //! layout).
+  //! Addressable slots, including NULL gaps.
   size_t slot_count() const {
-    return mapping_ ? mapping_->data_size() / sizeof(uint32_t) : vector_count();
+    if (physical_slots_) return physical_slots_->data_size() / sizeof(uint32_t);
+    return legacy_slot_count_ ? legacy_slot_count_ : mapping_count();
   }
-  int slot_to_id(size_t slot, uint32_t *id) const {
-    if (slot >= slot_count()) return IndexError_OutOfRange;
-    if (!mapping_ || mapping_->fetch(slot * sizeof(uint32_t), id,
-                                     sizeof(*id)) != sizeof(*id))
-      return IndexError_ReadData;
-    if (*id == UINT32_MAX && slot_count() > vector_count()) return 0;
-    return *id < vector_count() ? 0 : IndexError_InvalidFormat;
-  }
+  int slot_to_id(size_t slot, uint32_t *id) const;
 
   //! Test whether the sorted-rank to local-id mapping is available.
   bool has_key_order_mapping() const {
     return mapping_ != nullptr;
   }
 
-  //! Fetch a range from the key-order mapping (sorted rank -> local_id).
-  //! Explicit copying avoids retaining storage-owned transient pointers.
-  size_t get_key_order_mapping(size_t rank, uint32_t *out, size_t count) const {
-    if (!mapping_ || !out || count == 0 || rank >= slot_count()) {
-      return 0;
-    }
-    count = std::min(count, slot_count() - rank);
-    const size_t bytes = count * sizeof(uint32_t);
-    return mapping_->fetch(rank * sizeof(uint32_t), out, bytes) /
-           sizeof(uint32_t);
+  size_t key_order_mapping_count(bool include_empty) const {
+    return include_empty ? slot_count() : mapping_count() - deleted_count_;
   }
+
+  //! Fetch a range of sorted slots. Copying avoids retaining transient reads.
+  size_t get_key_order_mapping(size_t rank, uint32_t *out, size_t count,
+                               bool include_empty = true) const;
 
   //! Retrieve vector by local id
   int get_vector(size_t id, IndexStorage::MemoryBlock &block) const;
@@ -388,11 +437,18 @@ class IVFEntity {
 
   int load_quantizer(const IndexStorage::Pointer &container);
 
+  size_t posting_read_size(size_t offset, size_t blocks, size_t items) const;
+
   //! Unlike fetch, distance evaluation must not read retained original vectors.
   int read_posting_vector(size_t id, IndexStorage::MemoryBlock &block) const;
 
   //! Distinguish missing keys from storage read failures.
   int key_to_id(uint64_t key, uint32_t *id) const;
+  int read_ordered_key(size_t rank, uint32_t *id, uint64_t *key) const;
+  int find_ordered_key(uint64_t key, size_t *rank, uint32_t *id) const;
+  size_t mapping_count() const {
+    return mapping_ ? mapping_->data_size() / sizeof(uint32_t) : vector_count();
+  }
 
   int key_normalize_value(uint32_t id, float *value) const;
 
@@ -431,6 +487,22 @@ class IVFEntity {
   // Each context owns its entity clone and therefore its query buffer/LUT.
   std::string query_encoding_{};
   turbo::DistanceImpl query_distance_{};
+  std::unique_ptr<turbo::BlockScanner> block_scanner_{};
+  IndexStorage::Segment::Pointer scan_blocks_{};
+  std::shared_ptr<const std::vector<size_t>> scan_list_offsets_{};
+  int search_packed(size_t list_id, const IndexFilter *filter,
+                    uint32_t *scan_count, IndexDocumentHeap *heap,
+                    IndexContext::Stats *stats,
+                    const CandidateVisitor &visitor) const;
+  template <bool HasFilter, bool HasVisitor>
+  int search_packed_impl(size_t list_id, const IndexFilter *filter,
+                         uint32_t *scan_count, IndexDocumentHeap *heap,
+                         IndexContext::Stats *stats,
+                         const CandidateVisitor &visitor) const;
+  bool packed_scan_pruning_{true};
+  bool packed_scan_reuse_dot_{false};
+  mutable std::vector<uint64_t> scan_keys_{};
+  mutable std::vector<char> scan_buffer_{};
   turbo::PackedCodeQuantizer *packed_quantizer_{nullptr};
   // Non-owning view into query_encoding_; both belong to this context.
   std::string_view packed_query_{};
@@ -440,6 +512,9 @@ class IVFEntity {
   IndexStorage::Segment::Pointer keys_{};
   IndexStorage::Segment::Pointer offsets_{};
   IndexStorage::Segment::Pointer mapping_{};
+  IndexStorage::Segment::Pointer physical_slots_{};
+  size_t legacy_slot_count_{0};
+  size_t deleted_count_{0};
   IndexStorage::Segment::Pointer features_{};
   IndexStorage::Segment::Pointer integer_quantizer_params_{};
   mutable std::string vector_{};  // temporary buffer for colomn major order

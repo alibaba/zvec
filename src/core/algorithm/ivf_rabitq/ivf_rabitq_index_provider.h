@@ -48,7 +48,7 @@ class IvfRabitqIndexProvider : public IndexProvider {
 
   //! Retrieve count of vectors
   size_t count() const override {
-    return entity_->total_vector_count();
+    return entity_->live_vector_count();
   }
 
   //! Retrieve dimension of vector
@@ -87,7 +87,9 @@ class IvfRabitqIndexProvider : public IndexProvider {
    public:
     explicit Iterator(const IvfRabitqEntity::Pointer &entity,
                       bool include_empty = false)
-        : entity_(entity), include_empty_(include_empty) {}
+        : entity_(entity), include_empty_(include_empty) {
+      skip_deleted();
+    }
 
     //! Retrieve pointer of data
     const void *data() const override {
@@ -105,7 +107,7 @@ class IvfRabitqIndexProvider : public IndexProvider {
     uint64_t key() const override {
       uint32_t local_id = id_;
       if (include_empty_) {
-        status_ = entity_->slot_to_id(id_, &local_id);
+        status_ = entity_->slot_to_id(id_, &local_id, cursor_);
         if (status_ != 0 || local_id == UINT32_MAX) return UINT64_MAX;
       }
       return entity_->get_key(local_id);
@@ -118,13 +120,23 @@ class IvfRabitqIndexProvider : public IndexProvider {
     //! Next iterator
     void next() override {
       ++id_;
+      skip_deleted();
     }
 
    private:
+    void skip_deleted() {
+      if (!include_empty_ &&
+          entity_->live_vector_count() != entity_->total_vector_count())
+        while (id_ < entity_->total_vector_count() &&
+               entity_->get_key(id_) == UINT64_MAX)
+          ++id_;
+    }
+
     IvfRabitqEntity::Pointer entity_;
     size_t id_{0};
     bool include_empty_{false};
     mutable int status_{0};
+    mutable LegacyDocumentSlotCursor cursor_;
   };
 
  private:

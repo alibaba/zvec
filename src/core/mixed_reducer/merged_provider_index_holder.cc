@@ -366,7 +366,7 @@ class MergedProviderIndexHolder::OrdinalReader final
 
 int MergedProviderIndexHolder::create_ordinal_reader(
     OrdinalAccessHolder::Reader::Pointer *reader) {
-  if (!reader || !initialized_) {
+  if (!reader || plan_ != Plan::kVectors) {
     return IndexError_InvalidArgument;
   }
   if (status() != 0) {
@@ -395,7 +395,7 @@ int MergedProviderIndexHolder::create_ordinal_reader(
 
 int MergedProviderIndexHolder::retain_stable_data(
     std::shared_ptr<const void> *lifetime) {
-  if (!lifetime || !initialized_) return IndexError_InvalidArgument;
+  if (!lifetime || plan_ != Plan::kVectors) return IndexError_InvalidArgument;
   if (status() != 0) return status();
   for (const auto &source : sources_) {
     if (source.need_revert) return IndexError_NotImplemented;
@@ -437,7 +437,16 @@ MergedProviderIndexHolder::MergedProviderIndexHolder(
 
 int MergedProviderIndexHolder::init(const IndexFilter &filter,
                                     std::atomic<bool> *stop_flag) {
-  if (initialized_) {
+  return plan(filter, stop_flag, Plan::kVectors);
+}
+
+int MergedProviderIndexHolder::plan_slots(const IndexFilter &filter) {
+  return plan(filter, nullptr, Plan::kSlots);
+}
+
+int MergedProviderIndexHolder::plan(const IndexFilter &filter,
+                                    std::atomic<bool> *stop_flag, Plan mode) {
+  if (plan_ != Plan::kNone) {
     return IndexError_Logic;
   }
   if (output_meta_.meta_type() != IndexMeta::MetaType::MT_DENSE ||
@@ -466,9 +475,12 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
       return this->status();
     }
 
-    auto provider = this->acquire_provider(source_index, false);
+    auto provider = mode == Plan::kSlots
+                        ? source.owner->create_provider()
+                        : acquire_provider(source_index, false);
     if (!provider) {
-      return this->status();
+      set_status(IndexError_Runtime);
+      return status();
     }
     source.provider_count = 0;
     const auto source_rows = provider->slot_count();
@@ -494,7 +506,7 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
     }
 
     size_t ordinal = 0;
-    bool data_validated = false;
+    bool data_validated = mode == Plan::kSlots;
     for (; iter->is_valid(); iter->next(), ++ordinal) {
       if (iter->status() != 0) {
         this->set_status(iter->status());
@@ -585,7 +597,7 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
   }
 
   set_slot_count(kept_slots);
-  initialized_ = true;
+  plan_ = mode;
   return 0;
 }
 
@@ -610,7 +622,7 @@ bool MergedProviderIndexHolder::multipass() const {
 }
 
 IndexHolder::Iterator::Pointer MergedProviderIndexHolder::create_iterator() {
-  if (!initialized_ || this->status() != 0) {
+  if (plan_ != Plan::kVectors || this->status() != 0) {
     return IndexHolder::Iterator::Pointer();
   }
   return IndexHolder::Iterator::Pointer(new (std::nothrow) Iterator(this));

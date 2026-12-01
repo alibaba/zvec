@@ -22,6 +22,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_set>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/container/vector.h>
@@ -29,6 +30,7 @@
 #include "diskann_holder.h"
 #include "diskann_index_provider.h"
 #include "diskann_params.h"
+#include "diskann_quantizer.h"
 #include "diskann_streamer.h"
 #include "diskann_util.h"
 
@@ -152,8 +154,12 @@ class CountingAlignedFileReader final : public AlignedFileReader {
 
 class FailingAlignedFileReader final : public AlignedFileReader {
  public:
-  explicit FailingAlignedFileReader(std::shared_ptr<AlignedFileReader> reader)
-      : reader_(std::move(reader)) {}
+  enum class Phase { kAll, kRead, kSubmit, kCompletion };
+
+  explicit FailingAlignedFileReader(std::shared_ptr<AlignedFileReader> reader,
+                                    int error = IndexError_ReadData,
+                                    Phase phase = Phase::kAll)
+      : reader_(std::move(reader)), error_(error), phase_(phase) {}
 
   void open(const std::string &fname) override {
     reader_->open(fname);
@@ -163,28 +169,51 @@ class FailingAlignedFileReader final : public AlignedFileReader {
     reader_->close();
   }
 
-  int read(std::vector<AlignedRead> & /*read_reqs*/, IOContext & /*ctx*/,
-           bool /*async*/ = false) override {
-    return IndexError_ReadData;
+  int read(std::vector<AlignedRead> &read_reqs, IOContext &ctx,
+           bool async = false) override {
+    if (phase_ == Phase::kAll || phase_ == Phase::kRead) return fail();
+    return reader_->read(read_reqs, ctx, async);
   }
 
-  int submit(PendingBatch & /*batch*/, std::vector<AlignedRead> & /*read_reqs*/,
-             IOContext & /*ctx*/) override {
-    return IndexError_ReadData;
+  int submit(PendingBatch &batch, std::vector<AlignedRead> &read_reqs,
+             IOContext &ctx) override {
+    if (phase_ == Phase::kAll || phase_ == Phase::kSubmit) return fail();
+    return reader_->submit(batch, read_reqs, ctx);
   }
 
-  int get_completed(PendingBatch & /*batch*/, IOContext & /*ctx*/,
-                    int /*min_completed*/,
-                    std::vector<uint32_t> & /*completed_indices*/) override {
-    return IndexError_ReadData;
+  int get_completed(PendingBatch &batch, IOContext &ctx, int min_completed,
+                    std::vector<uint32_t> &completed_indices) override {
+    if (phase_ == Phase::kAll) return fail();
+    const int ret =
+        reader_->get_completed(batch, ctx, min_completed, completed_indices);
+    // Inject the completion error after draining native requests, as a reader
+    // that reports a terminal error must no longer own the caller's buffer.
+    if (ret >= 0 && phase_ == Phase::kCompletion &&
+        batch.n_reaped == batch.n_submitted) {
+      completed_indices.clear();
+      return fail();
+    }
+    return ret;
   }
 
   void release_io_ctx(IOContext &ctx) override {
     reader_->release_io_ctx(ctx);
   }
 
+  size_t failure_count() const {
+    return failure_count_;
+  }
+
  private:
+  int fail() {
+    ++failure_count_;
+    return error_;
+  }
+
   std::shared_ptr<AlignedFileReader> reader_;
+  int error_;
+  Phase phase_;
+  size_t failure_count_{0};
 };
 
 class CorruptibleDiskAnnSearcherEntity final : public DiskAnnSearcherEntity {
@@ -247,6 +276,127 @@ void DiskAnnSearcherTest::TearDown() {
   std::filesystem::remove_all(_dir);
 }
 
+TEST(DiskAnnLegacyDocumentSlotCursor, ReadsEachLivePostingOnceAcrossGaps) {
+  LegacyDocumentSlotCursor cursor;
+  const uint64_t keys[] = {100, 8192, 65535};
+  size_t reads = 0;
+  for (size_t slot = 0; slot <= 65535; ++slot) {
+    uint32_t id;
+    ASSERT_EQ(0, cursor.read(
+                     slot, 3,
+                     [&](size_t rank, uint32_t *posting, uint64_t *key) {
+                       ++reads;
+                       *posting = 2 - rank;
+                       *key = keys[rank];
+                       return 0;
+                     },
+                     &id));
+    EXPECT_EQ(slot == 100     ? 2U
+              : slot == 8192  ? 1U
+              : slot == 65535 ? 0U
+                              : UINT32_MAX,
+              id);
+  }
+  EXPECT_EQ(3U, reads);
+}
+
+TEST_F(DiskAnnSearcherTest, LegacyCompactDocumentSlots) {
+  struct Case {
+    uint64_t base;
+    uint32_t deleted;
+  };
+  for (auto [base, deleted] : {Case{0, 0}, Case{uint64_t{1} << 40, 0},
+                               Case{0, 2}, Case{uint64_t{1} << 40, 2}}) {
+    SCOPED_TRACE(testing::Message() << base << ", deleted=" << deleted);
+    auto holder = make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dim);
+    constexpr uint32_t count = 16;
+    for (uint32_t i = 0; i < count; ++i) {
+      // Put tombstones before live vectors in graph order. The compact key
+      // mapping sorts them after live keys.
+      const auto key = i < deleted ? kInvalidKey : base + (i - deleted) * 2;
+      ASSERT_TRUE(holder->emplace(key, NumericalVector<float>(dim, i)));
+    }
+    Params params;
+    params.set(PARAM_DISKANN_BUILDER_MAX_DEGREE, 8);
+    params.set(PARAM_DISKANN_BUILDER_LIST_SIZE, 16);
+    params.set(PARAM_DISKANN_BUILDER_MAX_PQ_CHUNK_NUM, 4);
+    auto builder = IndexFactory::CreateBuilder("DiskAnnBuilder");
+    ASSERT_EQ(0, builder->init(*_index_meta_ptr, params));
+    ASSERT_EQ(0, builder->train(holder));
+    ASSERT_EQ(0, builder->build(holder));
+    const auto path = _dir + "compact_" + std::to_string(base) + "_" +
+                      std::to_string(deleted);
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, dumper->create(path));
+    ASSERT_EQ(0, builder->dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+    for (bool document_ids : {false, true}) {
+      auto input = IndexFactory::CreateStorage("FileReadStorage");
+      ASSERT_EQ(0, input->open(path, false));
+      params.set(PARAM_DISKANN_SEARCHER_DOCUMENT_IDS, document_ids);
+      auto searcher = IndexFactory::CreateStreamer("DiskAnnStreamer");
+      ASSERT_EQ(0, searcher->init(*_index_meta_ptr, params));
+      ASSERT_EQ(0, searcher->open(input));
+      auto provider = searcher->create_provider();
+      ASSERT_NE(nullptr, provider);
+      const bool expand = document_ids && base == 0;
+      const size_t live = count - deleted;
+      const size_t slots = expand ? 2 * live - 1 : count;
+      EXPECT_EQ(live, provider->count());
+      EXPECT_EQ(live, searcher->vector_count());
+      EXPECT_EQ(slots, provider->slot_count());
+      auto rows = provider->create_slot_iterator();
+      for (size_t i = 0; i < slots; ++i) {
+        ASSERT_TRUE(rows->is_valid());
+        const auto key = expand ? (i % 2 ? kInvalidKey : i)
+                                : (i < live ? base + 2 * i : kInvalidKey);
+        EXPECT_EQ(key, rows->key());
+        if (key == kInvalidKey) EXPECT_EQ(nullptr, rows->data());
+        rows->next();
+      }
+      EXPECT_FALSE(rows->is_valid());
+      EXPECT_EQ(0, rows->status());
+      auto values = provider->create_iterator();
+      for (size_t i = 0; i < live; ++i) {
+        ASSERT_TRUE(values->is_valid());
+        EXPECT_EQ(base + 2 * i, values->key());
+        values->next();
+      }
+      EXPECT_FALSE(values->is_valid());
+      EXPECT_EQ(0, values->status());
+      EXPECT_NE(nullptr, provider->get_vector(base + 2 * (live - 1)));
+      EXPECT_EQ(nullptr, provider->get_vector(kInvalidKey));
+
+      if (deleted) {
+        IndexStorage::MemoryBlock vector;
+        EXPECT_EQ(IndexError_NoExist,
+                  searcher->get_vector_by_key(kInvalidKey, vector));
+        EXPECT_EQ(IndexError_NoExist, searcher->get_vector_by_id(0, vector));
+        auto ctx = searcher->create_context();
+        ASSERT_NE(nullptr, ctx);
+        ctx->set_topk(count);
+        IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+        NumericalVector<float> query(dim, 0);
+        for (bool filtered : {false, true}) {
+          if (filtered)
+            ctx->set_filter([](uint64_t key) {
+              EXPECT_NE(kInvalidKey, key);
+              return false;
+            });
+          ASSERT_EQ(0, searcher->search_bf_impl(query.data(), qmeta, ctx));
+          ASSERT_EQ(live, ctx->result().size());
+          for (const auto &doc : ctx->result())
+            EXPECT_NE(kInvalidKey, doc.key());
+          ASSERT_EQ(0, searcher->search_impl(query.data(), qmeta, ctx));
+          ASSERT_FALSE(ctx->result().empty());
+          for (const auto &doc : ctx->result())
+            EXPECT_NE(kInvalidKey, doc.key());
+        }
+      }
+    }
+  }
+}
+
 TEST_F(DiskAnnSearcherTest, TestGeneral) {
   IndexBuilder::Pointer builder = IndexFactory::CreateBuilder("DiskAnnBuilder");
   ASSERT_NE(builder, nullptr);
@@ -303,11 +453,11 @@ TEST_F(DiskAnnSearcherTest, TestGeneral) {
 
     // The indexer now receives an externally built quantizer, exactly like the
     // searcher does; the layout checks below still run before it is used.
-    std::string quantizer_meta_buffer;
+    DiskAnnSearcherEntity::QuantizerMetaBuffer quantizer_meta_buffer;
     ASSERT_EQ(0, malformed_entity.read_pq_quantizer_meta_buffer(
                      &quantizer_meta_buffer));
-    auto pq_quantizer = DiskAnnUtil::create_quantizer_from_meta_buffer(
-        quantizer_meta_buffer, *_index_meta_ptr,
+    auto pq_quantizer = DiskAnnQuantizer::create_quantizer_from_meta_buffer(
+        quantizer_meta_buffer.bytes, *_index_meta_ptr,
         static_cast<uint32_t>(malformed_entity.pq_chunk_num()),
         malformed_entity.legacy_pq_layout());
     ASSERT_NE(pq_quantizer, nullptr);
@@ -1136,9 +1286,7 @@ TEST_F(DiskAnnSearcherTest, TestFetchVector) {
   auto *diskann_search_context =
       dynamic_cast<DiskAnnContext *>(linear_ctx.get());
   ASSERT_NE(diskann_search_context, nullptr);
-  EXPECT_EQ(static_cast<size_t>(DiskAnnUtil::kMaxSectorReadNum) *
-                DiskAnnUtil::kSectorSize,
-            diskann_search_context->sector_buffer_size());
+  EXPECT_EQ(0u, diskann_search_context->sector_buffer_size());
   knn_ctx->set_fetch_vector(true);
 
   for (size_t i = 0; i < doc_cnt; i += doc_cnt / 10) {
@@ -1361,14 +1509,140 @@ TEST_F(DiskAnnSearcherTest, TestFetchVector) {
 
   auto *diskann_searcher = dynamic_cast<DiskAnnSearcher *>(searcher.get());
   ASSERT_NE(diskann_searcher, nullptr);
+  const auto original_reader = DiskAnnCacheTestPeer::reader(diskann_searcher);
   DiskAnnCacheTestPeer::set_reader(
-      diskann_searcher, std::make_shared<FailingAlignedFileReader>(
-                            DiskAnnCacheTestPeer::reader(diskann_searcher)));
+      diskann_searcher,
+      std::make_shared<FailingAlignedFileReader>(original_reader));
   std::string vector_after_failure;
   EXPECT_EQ(IndexError_Runtime,
             searcher->get_vector(key_for_id(doc_cnt - 1), linear_ctx,
                                  vector_after_failure));
   EXPECT_TRUE(vector_after_failure.empty());
+  DiskAnnCacheTestPeer::set_reader(diskann_searcher, original_reader);
+
+  using Phase = FailingAlignedFileReader::Phase;
+  auto fail_read = [&](Phase phase, const auto &operation) {
+    auto failing = std::make_shared<FailingAlignedFileReader>(
+        original_reader, IndexError_NoMemory, phase);
+    DiskAnnCacheTestPeer::set_reader(diskann_searcher, failing);
+    const auto restore = ScopeGuard::Make([&] {
+      DiskAnnCacheTestPeer::set_reader(diskann_searcher, original_reader);
+    });
+    const int ret = operation();
+    EXPECT_EQ(1u, failing->failure_count());
+    return ret;
+  };
+
+  const auto fetch_key = key_for_id(doc_cnt - 1);
+  auto fetch = [&] {
+    return searcher->get_vector(fetch_key, linear_ctx, vector_after_failure);
+  };
+  ASSERT_EQ(0, fetch());
+  const auto expected_vector = vector_after_failure;
+  EXPECT_EQ(IndexError_NoMemory, fail_read(Phase::kRead, fetch));
+  EXPECT_EQ(expected_vector, vector_after_failure);
+  ASSERT_EQ(0, fetch());
+  EXPECT_EQ(expected_vector, vector_after_failure);
+
+  auto graph_search = [&] {
+    return searcher->search_impl(vec.data(), qmeta, knn_ctx);
+  };
+  ASSERT_EQ(0, graph_search());
+  ASSERT_FALSE(knn_ctx->result().empty());
+  const auto expected_key = knn_ctx->result().front().key();
+  for (auto phase : {Phase::kSubmit, Phase::kCompletion}) {
+    SCOPED_TRACE(static_cast<int>(phase));
+    EXPECT_EQ(IndexError_NoMemory, fail_read(phase, graph_search));
+    ASSERT_EQ(topk, knn_ctx->result().size());
+    EXPECT_EQ(expected_key, knn_ctx->result().front().key());
+    ASSERT_EQ(0, graph_search());
+    ASSERT_EQ(topk, knn_ctx->result().size());
+    EXPECT_EQ(expected_key, knn_ctx->result().front().key());
+  }
+
+  auto linear_search = [&] {
+    return searcher->search_bf_impl(vec.data(), qmeta, linear_ctx);
+  };
+  ASSERT_EQ(0, linear_search());
+  ASSERT_EQ(topk, linear_ctx->result().size());
+  const auto linear_key = linear_ctx->result().front().key();
+  EXPECT_EQ(IndexError_NoMemory, fail_read(Phase::kRead, linear_search));
+  ASSERT_EQ(topk, linear_ctx->result().size());
+  EXPECT_EQ(linear_key, linear_ctx->result().front().key());
+  ASSERT_EQ(0, linear_search());
+  EXPECT_EQ(topk, linear_ctx->result().size());
+
+  const std::vector<std::vector<uint64_t>> keys{{fetch_key}};
+  linear_by_p_keys_ctx->set_topk(1);
+  auto keyed_search = [&] {
+    return searcher->search_bf_by_p_keys_impl(vec.data(), keys, qmeta,
+                                              linear_by_p_keys_ctx);
+  };
+  ASSERT_EQ(0, keyed_search());
+  EXPECT_EQ(IndexError_NoMemory, fail_read(Phase::kRead, keyed_search));
+  ASSERT_EQ(1u, linear_by_p_keys_ctx->result().size());
+  EXPECT_EQ(fetch_key, linear_by_p_keys_ctx->result().front().key());
+  ASSERT_EQ(0, keyed_search());
+  ASSERT_EQ(1u, linear_by_p_keys_ctx->result().size());
+  EXPECT_EQ(fetch_key, linear_by_p_keys_ctx->result().front().key());
+
+  auto oversized_ctx = searcher->create_context();
+  ASSERT_NE(nullptr, oversized_ctx);
+  auto &scratch = static_cast<DiskAnnContext &>(*oversized_ctx).topk_heap();
+  constexpr uint32_t kLargeTopk = 1024;
+  oversized_ctx->set_topk(kLargeTopk);
+  EXPECT_LT(scratch.container().capacity(), kLargeTopk);
+  ASSERT_EQ(0, searcher->search_bf_impl(vec.data(), qmeta, oversized_ctx));
+  ASSERT_EQ(kLargeTopk, oversized_ctx->result().size());
+  EXPECT_TRUE(scratch.empty());
+  EXPECT_EQ(0u, scratch.container().capacity());
+  oversized_ctx->set_topk(1);
+  ASSERT_EQ(0, searcher->search_bf_impl(vec.data(), qmeta, oversized_ctx));
+  ASSERT_EQ(1u, oversized_ctx->result().size());
+
+  // Submit and completion go to the real reader. With fewer groups than
+  // requested, the first direct read through the wrapper is the expansion.
+  auto grouped_ctx = searcher->create_context();
+  ASSERT_NE(nullptr, grouped_ctx);
+  grouped_ctx->set_group_params(2, 3);
+  grouped_ctx->set_group_by([](uint64_t) { return std::string("only-group"); });
+  auto group_search = [&] {
+    return searcher->search_impl(vec.data(), qmeta, grouped_ctx);
+  };
+  ASSERT_EQ(0, group_search());
+  ASSERT_EQ(1u, grouped_ctx->group_result().size());
+  ASSERT_EQ(3u, grouped_ctx->group_result().front().docs().size());
+  const auto previous_group = grouped_ctx->group_result();
+  EXPECT_EQ(IndexError_NoMemory, fail_read(Phase::kRead, group_search));
+  ASSERT_EQ(1u, grouped_ctx->group_result().size());
+  const auto &previous_docs = previous_group.front().docs();
+  const auto &retained_docs = grouped_ctx->group_result().front().docs();
+  ASSERT_EQ(previous_docs.size(), retained_docs.size());
+  for (size_t i = 0; i < previous_docs.size(); ++i) {
+    EXPECT_EQ(previous_docs[i].key(), retained_docs[i].key());
+    EXPECT_EQ(previous_docs[i].score(), retained_docs[i].score());
+  }
+  ASSERT_EQ(0, group_search());
+
+  // A context retained from the other searcher must survive refusal while
+  // allocating its replacement and remain usable on the next attempt.
+  cached_ctx->set_topk(1);
+  const auto *old_context = cached_ctx.get();
+  auto &budget = MemoryLimitPool::get_instance();
+  const auto previous_limit = budget.process_rss_limit();
+  {
+    const auto restore = ScopeGuard::Make([&] {
+      EXPECT_TRUE(budget.configure_process_rss_limit(previous_limit));
+    });
+    ASSERT_TRUE(budget.configure_process_rss_limit(1));
+    ASSERT_GT(budget.process_rss(), budget.process_rss_limit());
+    EXPECT_EQ(IndexError_NoMemory,
+              searcher->search_impl(vec.data(), qmeta, cached_ctx));
+    EXPECT_EQ(old_context, cached_ctx.get());
+  }
+  ASSERT_EQ(0, searcher->search_impl(vec.data(), qmeta, cached_ctx));
+  EXPECT_NE(old_context, cached_ctx.get());
+  EXPECT_EQ(1u, cached_ctx->result().size());
 }
 
 TEST_F(DiskAnnSearcherTest, TestFp16Entrypoint) {

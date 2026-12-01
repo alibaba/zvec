@@ -33,54 +33,6 @@ struct FlatSourceScope {
   }
 };
 
-//! Read the IndexMeta persisted in the flat linear meta segment without
-//! initializing a streamer. Returns non-zero when the storage or segment
-//! cannot be read (e.g. the index file does not exist yet).
-int ReadPersistedFlatIndexMeta(const std::string &file_path,
-                               const StorageOptions &storage_options,
-                               core::IndexMeta *out) {
-  const char *storage_name = nullptr;
-  switch (storage_options.type) {
-    case StorageOptions::StorageType::kMMAP:
-      storage_name = "MMapFileReadStorage";
-      break;
-    case StorageOptions::StorageType::kBufferPool:
-      storage_name = "BufferStorage";
-      break;
-    default:
-      return core::IndexError_Unsupported;
-  }
-  auto storage = core::IndexFactory::CreateStorage(storage_name);
-  if (!storage || storage->init(ailego::Params{}) != 0 ||
-      storage->open(file_path, false) != 0) {
-    return core::IndexError_Runtime;
-  }
-  int ret = core::IndexError_InvalidFormat;
-  do {
-    auto segment = storage->get(core::FLAT_LINEAR_META_SEG_ID);
-    if (!segment || segment->data_size() < sizeof(core::StreamerLinearMeta)) {
-      break;
-    }
-    core::IndexStorage::MemoryBlock data_block;
-    if (segment->read(0, data_block, segment->data_size()) !=
-        segment->data_size()) {
-      break;
-    }
-    const auto *mt =
-        reinterpret_cast<const core::StreamerLinearMeta *>(data_block.data());
-    if (mt->header.index_meta_size == 0 ||
-        mt->header.index_meta_size + sizeof(*mt) > segment->data_size()) {
-      break;
-    }
-    if (!out->deserialize(mt->index_meta_data(), mt->header.index_meta_size)) {
-      break;
-    }
-    ret = core::IndexError_Success;
-  } while (false);
-  storage->close();
-  return ret;
-}
-
 //! Pick the turbo quantizer matching the requested flat configuration, or
 //! an empty string when only the legacy converter/metric pipeline can
 //! express it. Turbo quantizers cover dense row-major FP32 input without
@@ -185,47 +137,34 @@ int FlatIndex::search_with_source(
 
 int FlatIndex::open(const std::string &file_path,
                     StorageOptions storage_options) {
-  // Restore the persisted encoding while keeping the configured structural
-  // meta for the streamer's open-time compatibility checks.
-  if (turbo_quantizer_ != nullptr) {
-    core::IndexMeta persisted_meta;
-    const bool has_persisted_meta =
-        !storage_options.create_new &&
-        ReadPersistedFlatIndexMeta(file_path, storage_options,
-                                   &persisted_meta) == 0;
-    if (has_persisted_meta && persisted_meta.quantizer_name().empty()) {
-      LOG_INFO(
-          "Persisted flat index %s uses a legacy layout, falling back to the "
-          "converter pipeline",
-          file_path.c_str());
-      int ret = fallback_to_legacy_pipeline();
-      if (ret != 0) {
-        return ret;
-      }
-    } else {
-      const std::string quantizer_name = proxima_index_meta_.quantizer_name();
-      ailego::Params quantizer_params = MakeTurboQuantizerParams(
-          param_.quantizer_param ? *param_.quantizer_param : QuantizerParam{},
-          param_);
-      if (has_persisted_meta &&
-          persisted_meta.quantizer_name() == quantizer_name) {
-        // Keep the persisted encoding for queries and subsequent inserts.
-        // New files use configured parameters, even if this object previously
-        // opened an older file with a different storage precision.
-        quantizer_params = persisted_meta.quantizer_params();
-      }
-      int ret =
-          create_and_init_turbo_quantizer(quantizer_name, quantizer_params);
-      if (ret != 0) {
-        return ret;
-      }
-      ret = create_and_init_streamer(param_);
-      if (ret != 0) {
-        return ret;
-      }
-    }
-  }
+  if (int ret = prepare_reopen(param_); ret != 0) return ret;
   return Index::open(file_path, storage_options);
+}
+
+int FlatIndex::prepare_streamer_open(const StorageOptions &options) {
+  if (options.create_new || !turbo_quantizer_) return 0;
+  auto segment = storage_->get(core::FLAT_LINEAR_META_SEG_ID);
+  if (!segment)
+    return storage_->has(core::FLAT_LINEAR_META_SEG_ID)
+               ? core::IndexError_ReadData
+               : 0;
+  const auto size = segment->data_size();
+  if (size < sizeof(core::StreamerLinearMeta))
+    return core::IndexError_InvalidFormat;
+  core::IndexStorage::MemoryBlock block;
+  if (segment->read(0, block, size) != size) return segment->read_error();
+  const auto *mt = static_cast<const core::StreamerLinearMeta *>(block.data());
+  core::IndexMeta meta;
+  if (mt->header.index_meta_size > size - sizeof(*mt) ||
+      !meta.deserialize(mt->index_meta_data(), mt->header.index_meta_size))
+    return core::IndexError_InvalidFormat;
+
+  if (meta.quantizer_name().empty()) return fallback_to_legacy_pipeline();
+  // The streamer checks structural compatibility against the configured meta.
+  if (meta.quantizer_name() != proxima_index_meta_.quantizer_name()) return 0;
+  int ret = create_and_init_turbo_quantizer(meta.quantizer_name(),
+                                            meta.quantizer_params());
+  return ret == 0 ? create_and_init_streamer(param_) : ret;
 }
 
 int FlatIndex::fallback_to_legacy_pipeline() {

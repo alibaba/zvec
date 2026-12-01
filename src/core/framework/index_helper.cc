@@ -73,14 +73,14 @@ int IndexHelper::DeserializeFromStorage(IndexStorage *storage,
                                         IndexMeta *out) {
   auto segment = storage->get(key);
   if (!segment) {
-    return IndexError_NoExist;
+    return storage->has(key) ? IndexError_ReadData : IndexError_NoExist;
   }
 
   uint32_t crc = segment->data_crc();
   size_t len = segment->data_size();
   IndexStorage::MemoryBlock block;
   if (segment->read(0, block, len) != len) {
-    return IndexError_ReadData;
+    return segment->read_error();
   }
   const void *data = block.data();
   if (crc != 0u && ailego::Crc32c::Hash(data, len, 0u) != crc) {
@@ -225,7 +225,9 @@ class TwoPassIndexHolder : public IndexHolder {
         data_type_(front_->data_type()),
         dimension_(front_->dimension()),
         element_size_(front_->element_size()),
-        count_(front_->count()) {}
+        count_(front_->count()) {
+    set_slot_count(front_->slot_count());
+  }
 
   //! Retrieve count of elements in holder (-1 indicates unknown)
   size_t count() const override {

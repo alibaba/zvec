@@ -47,7 +47,7 @@ class FlatSparseStreamer : public IndexStreamer {
   int open(IndexStorage::Pointer stg) override;
 
   //! Close file
-  int reserve_slots(uint32_t count) override;
+  int reserve_slots(uint32_t count, bool require_growth = false) override;
 
   int close() override;
 
@@ -63,6 +63,10 @@ class FlatSparseStreamer : public IndexStreamer {
   //! Create a new iterator
   IndexStreamer::SparseProvider::Pointer create_sparse_provider()
       const override;
+
+  size_t vector_count() const override {
+    return state_ == STATE_OPENED ? entity_.vector_count() : 0;
+  }
 
   int add_impl(uint64_t pkey, const uint32_t sparse_count,
                const uint32_t *sparse_indices, const void *sparse_query,

@@ -58,42 +58,33 @@ int HnswSparseSearcherEntity::read_key(node_id_t id, key_t *key) const {
 }
 
 //! Get vector local id by key
-node_id_t HnswSparseSearcherEntity::get_id(key_t key) const {
-  if (ailego_unlikely(!mapping_)) {
-    LOG_ERROR("Index missing mapping segment");
-    return kInvalidNodeId;
-  }
+int HnswSparseSearcherEntity::get_id(key_t key, node_id_t *id) const {
+  *id = kInvalidNodeId;
+  if (key == kInvalidKey) return 0;
+  if (!mapping_) return IndexError_ReadData;
 
-  //! Do binary search
-  node_id_t start = 0UL;
-  node_id_t end = doc_cnt();
-  IndexStorage::MemoryBlock data;
-  node_id_t idx = 0u;
+  node_id_t start = 0, end = doc_cnt();
   while (start < end) {
-    idx = start + (end - start) / 2;
-    if (ailego_unlikely(
-            mapping_->read(idx * sizeof(node_id_t), data, sizeof(node_id_t)) !=
-            sizeof(node_id_t))) {
-      LOG_ERROR("Read key from segment failed");
-      return kInvalidNodeId;
-    }
-    IndexStorage::MemoryBlock key_block;
-    node_id_t local_id = *reinterpret_cast<const node_id_t *>(data.data());
-    if (ailego_unlikely(keys_->read(local_id * sizeof(key_t), key_block,
-                                    sizeof(key_t)) != sizeof(key_t))) {
-      LOG_ERROR("Read key from segment failed");
-      return kInvalidNodeId;
-    }
-    const auto mkey = *static_cast<const key_t *>(key_block.data());
-    if (mkey < key) {
-      start = idx + 1;
-    } else if (mkey > key) {
-      end = idx;
+    const auto mid = start + (end - start) / 2;
+    IndexStorage::MemoryBlock mapping;
+    if (mapping_->read(mid * sizeof(node_id_t), mapping, sizeof(node_id_t)) !=
+            sizeof(node_id_t) ||
+        !mapping.data())
+      return IndexError_ReadData;
+    const auto slot = *static_cast<const node_id_t *>(mapping.data());
+    key_t stored_key;
+    const int ret = read_key(slot, &stored_key);
+    if (ret != 0) return ret;
+    if (stored_key < key) {
+      start = mid + 1;
+    } else if (stored_key > key) {
+      end = mid;
     } else {
-      return local_id;
+      *id = slot;
+      break;
     }
   }
-  return kInvalidNodeId;
+  return 0;
 }
 
 int HnswSparseSearcherEntity::get_sparse_vector_by_key(
@@ -101,7 +92,9 @@ int HnswSparseSearcherEntity::get_sparse_vector_by_key(
     std::string *sparse_values_buffer) const {
   *sparse_count = 0;
 
-  auto id = get_id(key);
+  node_id_t id;
+  const int ret = get_id(key, &id);
+  if (ret != 0) return ret;
   if (id == kInvalidNodeId) {
     return IndexError_NoExist;
   }
@@ -202,6 +195,7 @@ const Neighbors HnswSparseSearcherEntity::get_neighbors(level_t level,
 
     const auto *m =
         static_cast<const SparseGraphNeighborMeta *>(meta_block.data());
+    if (m->neighbor_cnt == 0) return {0, nullptr};
     IndexStorage::MemoryBlock data;
     if (ailego_unlikely(neighbors_->read(m->offset, data,
                                          m->neighbor_cnt * sizeof(node_id_t)) !=
@@ -318,8 +312,8 @@ int HnswSparseSearcherEntity::load_segments(bool check_crc) {
   }
 
   neighbors_ = container_->get(kSparseGraphNeighborsSegmentId);
-  if (!neighbors_ || (neighbors_->data_size() == 0 && doc_cnt() > 1)) {
-    LOG_ERROR("IndexStorage get segment %s failed or empty",
+  if (!neighbors_) {
+    LOG_ERROR("IndexStorage get segment %s failed",
               kSparseGraphNeighborsSegmentId.c_str());
     return IndexError_InvalidArgument;
   }
@@ -329,6 +323,25 @@ int HnswSparseSearcherEntity::load_segments(bool check_crc) {
     LOG_ERROR("IndexStorage get segment %s failed or invalid size",
               kSparseGraphOffsetsSegmentId.c_str());
     return IndexError_InvalidArgument;
+  }
+  if (neighbors_->data_size() == 0) {
+    constexpr size_t kRowsPerRead = 4096;
+    for (size_t first = 0; first < doc_cnt();) {
+      const auto rows = std::min(kRowsPerRead, doc_cnt() - first);
+      const auto size = rows * sizeof(SparseGraphNeighborMeta);
+      if (neighbors_meta_->read(first * sizeof(SparseGraphNeighborMeta), data,
+                                size) != size ||
+          !data.data()) {
+        return IndexError_ReadData;
+      }
+      const auto *meta =
+          static_cast<const SparseGraphNeighborMeta *>(data.data());
+      for (size_t row = 0; row < rows; ++row) {
+        if (meta[row].neighbor_cnt != 0 || meta[row].offset != 0)
+          return IndexError_InvalidFormat;
+      }
+      first += rows;
+    }
   }
 
   upper_neighbors_ = container_->get(kSparseHnswNeighborsSegmentId);
@@ -414,6 +427,7 @@ int HnswSparseSearcherEntity::load_and_flat_neighbors() {
   IndexStorage::MemoryBlock neighbor_data;
   for (node_id_t id = 0; id < doc_cnt(); ++id) {
     size_t rd_size = neighbors_index[id].neighbor_cnt * sizeof(node_id_t);
+    if (rd_size == 0) continue;
     if (ailego_unlikely(neighbors_->read(neighbors_index[id].offset,
                                          neighbor_data, rd_size) != rd_size)) {
       LOG_ERROR("Read neighbors from segment failed");

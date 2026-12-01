@@ -171,6 +171,7 @@ int VamanaStreamer::setup_entity() {
   // alpha=1.0, then revisits every node once with the configured target alpha.
   entity_->set_alpha(two_pass_build_enabled_ ? 1.0f : alpha_);
   entity_->set_saturate_graph(saturate_graph_);
+  entity_->set_docs_hard_limit(docs_hard_limit_);
 
   int ret = entity_->init(docs_hard_limit_);
   if (ret != 0) {
@@ -531,7 +532,7 @@ IndexStreamer::Context::Pointer VamanaStreamer::create_context() const {
     return Context::Pointer();
   }
 
-  ctx->check_need_adjuct_ctx(entity_->doc_cnt());
+  ctx->check_need_adjuct_ctx(entity->doc_cnt());
 
   return Context::Pointer(ctx);
 }
@@ -540,7 +541,14 @@ IndexProvider::Pointer VamanaStreamer::create_provider() const {
   std::lock_guard<std::mutex> lock(mutex_);
   LOG_DEBUG("VamanaStreamer create provider");
 
-  auto entity = entity_->clone();
+  // Providers must observe writes to existing slots after the search
+  // contexts leave their contiguous snapshot.
+  const bool use_live_chunks =
+      entity_->storage_mode() == VamanaStorageMode::kContiguous;
+  auto entity = use_live_chunks
+                    ? static_cast<const VamanaMmapStreamerEntity &>(*entity_)
+                          .VamanaMmapStreamerEntity::clone()
+                    : entity_->clone();
   if (ailego_unlikely(!entity)) {
     LOG_ERROR("Clone VamanaEntity failed");
     return nullptr;
@@ -600,17 +608,10 @@ int VamanaStreamer::add_impl(uint64_t pkey, const void *query,
     if (ret != 0) return ret;
   }
 
-  if (ailego_unlikely(entity_->doc_cnt() >= docs_soft_limit_)) {
-    if (entity_->doc_cnt() >= docs_hard_limit_) {
-      LOG_ERROR("Current docs %u exceed hard limit", entity_->doc_cnt());
-      const std::lock_guard<std::mutex> lk(mutex_);
-      (*stats_.mutable_discarded_count())++;
-      return IndexError_IndexFull;
-    } else {
-      LOG_WARN("Current docs %u exceed soft limit", entity_->doc_cnt());
-    }
+  const auto slots = entity_->slot_count();
+  if (ailego_unlikely(slots >= docs_soft_limit_)) {
+    LOG_WARN("Current docs %zu exceed soft limit", slots);
   }
-
   if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
     LOG_ERROR("Cannot add vector while dumping index");
     (*stats_.mutable_discarded_count())++;
@@ -620,7 +621,7 @@ int VamanaStreamer::add_impl(uint64_t pkey, const void *query,
 
   ctx->clear();
   ctx->update_dist_calculator_distance(add_distance_, add_batch_distance_);
-  ctx->check_need_adjuct_ctx(entity_->doc_cnt());
+  ctx->check_need_adjuct_ctx(slots);
 
   if (metric_->support_train()) {
     const std::lock_guard<std::mutex> lk(mutex_);
@@ -675,17 +676,10 @@ int VamanaStreamer::add_with_id_impl(uint32_t id, const void *query,
     if (ret != 0) return ret;
   }
 
-  if (ailego_unlikely(entity_->doc_cnt() >= docs_soft_limit_)) {
-    if (entity_->doc_cnt() >= docs_hard_limit_) {
-      LOG_ERROR("Current docs %u exceed hard limit", entity_->doc_cnt());
-      const std::lock_guard<std::mutex> lk(mutex_);
-      (*stats_.mutable_discarded_count())++;
-      return IndexError_IndexFull;
-    } else {
-      LOG_WARN("Current docs %u exceed soft limit", entity_->doc_cnt());
-    }
+  const auto slots = entity_->slot_count();
+  if (ailego_unlikely(id >= slots && slots >= docs_soft_limit_)) {
+    LOG_WARN("Current docs %zu exceed soft limit", slots);
   }
-
   if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
     LOG_ERROR("Cannot add vector while dumping index");
     (*stats_.mutable_discarded_count())++;
@@ -695,7 +689,7 @@ int VamanaStreamer::add_with_id_impl(uint32_t id, const void *query,
 
   ctx->clear();
   ctx->update_dist_calculator_distance(add_distance_, add_batch_distance_);
-  ctx->check_need_adjuct_ctx(entity_->doc_cnt());
+  ctx->check_need_adjuct_ctx(slots);
 
   if (metric_->support_train()) {
     const std::lock_guard<std::mutex> lk(mutex_);
@@ -883,8 +877,11 @@ int VamanaStreamer::search_bf_impl(const void *query,
     ctx->reset_query(query);
     topk.clear();
     for (node_id_t id = 0; id < entity_->doc_cnt(); ++id) {
-      if (!entity_->contains_node(id)) continue;
-      if (!filter.is_valid() || !filter(entity_->get_key(id))) {
+      key_t key;
+      const int key_status = entity_->read_key(id, &key);
+      if (key_status != 0) return key_status;
+      if (key == kInvalidKey) continue;
+      if (!filter.is_valid() || !filter(key)) {
         dist_t dist = ctx->dist_calculator().batch_dist(id);
         topk.emplace(id, dist);
       }
@@ -901,6 +898,7 @@ int VamanaStreamer::search_bf_by_p_keys_impl(
     const void *query, const std::vector<std::vector<uint64_t>> &p_keys,
     const IndexQueryMeta &qmeta, uint32_t count,
     Context::Pointer &context) const {
+  if (count == 0 || p_keys.size() != count) return IndexError_InvalidArgument;
   int ret = check_params(query, qmeta);
   if (ailego_unlikely(ret != 0)) return ret;
 
@@ -925,14 +923,13 @@ int VamanaStreamer::search_bf_by_p_keys_impl(
   for (size_t q = 0; q < count; ++q) {
     ctx->reset_query(query);
     topk.clear();
-    for (const auto &keys : p_keys) {
-      for (auto key : keys) {
-        if (filter.is_valid() && filter(key)) continue;
-        node_id_t id = entity_->get_id(key);
-        if (id == kInvalidNodeId) continue;
-        dist_t dist = ctx->dist_calculator().batch_dist(id);
-        topk.emplace(id, dist);
-      }
+    for (auto key : p_keys[q]) {
+      node_id_t id;
+      const int key_status = entity_->get_id(key, &id);
+      if (key_status != 0) return key_status;
+      if (id == kInvalidNodeId || (filter.is_valid() && filter(key))) continue;
+      dist_t dist = ctx->dist_calculator().batch_dist(id);
+      topk.emplace(id, dist);
     }
     ctx->topk_to_result(q);
     query = static_cast<const char *>(query) + qmeta.element_size();
@@ -943,14 +940,13 @@ int VamanaStreamer::search_bf_by_p_keys_impl(
 }
 
 
-int VamanaStreamer::reserve_slots(uint32_t count) {
+int VamanaStreamer::reserve_slots(uint32_t count, bool require_growth) {
   if (state_ != STATE_OPENED) return IndexError_NoReady;
   prepare_write();
   if (!shared_mutex_.try_lock_shared()) return IndexError_Unsupported;
   AILEGO_DEFER([&]() { shared_mutex_.unlock_shared(); });
-  if (count <= entity_->doc_cnt()) return 0;
-  if (count > docs_hard_limit_) return IndexError_IndexFull;
-  return entity_->add_vector_with_id(count - 1, nullptr);
+  if (count == 0) return require_growth ? IndexError_InvalidArgument : 0;
+  return entity_->add_vector_with_id(count - 1, nullptr, require_growth);
 }
 
 INDEX_FACTORY_REGISTER_STREAMER(VamanaStreamer);

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "flat_sparse_searcher_entity.h"
+#include <cstring>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/core/framework/index_helper.h>
 #include "utility/legacy_read_buffer.h"
@@ -142,91 +143,67 @@ FlatSparseSearcherEntity::Pointer FlatSparseSearcherEntity::clone() const {
 int FlatSparseSearcherEntity::get_sparse_vector_ptr_by_id(
     node_id_t id, const void **sparse_vector_ptr,
     uint32_t *sparse_vector_len_ptr) const {
-  uint32_t offset_chunk_offset = id * offset_size_per_node();
-
-  IndexStorage::MemoryBlock offset_info;
-  if (ailego_unlikely(sparse_offset_chunk_->read(
-                          offset_chunk_offset, offset_info,
-                          offset_size_per_node()) != offset_size_per_node())) {
-    LOG_ERROR("Read offset info failed, offset=%u", offset_chunk_offset);
-    return IndexError_ReadData;
-  };
-
-  // sparse offset
-  uint64_t sparse_offset = *(uint64_t *)offset_info.data();
-  uint32_t sparse_vector_len =
-      *(uint32_t *)((uint8_t *)offset_info.data() + sizeof(uint64_t));
-
-  if (sparse_vector_len > 0) {
-    const void *sparse_data =
-        get_sparse_vector_data(sparse_offset, sparse_vector_len);
-    if (ailego_unlikely(sparse_data == nullptr)) {
-      LOG_ERROR("Get nullptr sparse, offset=%zu, len=%u", (size_t)sparse_offset,
-                sparse_vector_len);
-
-      return IndexError_ReadData;
-    }
-    *sparse_vector_ptr = sparse_data;
-    *sparse_vector_len_ptr = sparse_vector_len;
-  }
-
-  return 0;
-}
-
-const void *FlatSparseSearcherEntity::get_sparse_vector_data(
-    uint64_t offset, uint32_t length) const {
-  // Keep the legacy pointer valid until the next call on this thread.
   static thread_local LegacyReadBuffer buffer;
-  IndexStorage::MemoryBlock data;
-  auto size = sparse_data_chunk_->read(offset, data, length);
-  if (size != length) {
-    LOG_ERROR(
-        "read sparse vector data failed: offset=%zu, "
-        "length=%u, size=%zu",
-        (size_t)offset, length, size);
-    return nullptr;
-  }
-  return buffer.assign(data, length);
+  IndexStorage::MemoryBlock block;
+  const int ret = get_sparse_vector_ptr_by_id(id, block, sparse_vector_len_ptr);
+  *sparse_vector_ptr =
+      ret == 0 ? buffer.assign(block, *sparse_vector_len_ptr) : nullptr;
+  return ret;
 }
 
+int FlatSparseSearcherEntity::get_sparse_vector_ptr_by_id(
+    node_id_t id, IndexStorage::MemoryBlock &block,
+    uint32_t *sparse_vector_len) const {
+  if (id >= doc_cnt()) return IndexError_OutOfRange;
+  IndexStorage::MemoryBlock offset_info;
+  if (sparse_offset_chunk_->read(
+          static_cast<size_t>(id) * offset_size_per_node(), offset_info,
+          offset_size_per_node()) != offset_size_per_node() ||
+      !offset_info.data())
+    return IndexError_ReadData;
 
-node_id_t FlatSparseSearcherEntity::get_id(uint64_t key) const {
-  if (ailego_unlikely(!mapping_chunk_)) {
-    LOG_ERROR("Index missing mapping segment");
-    return kInvalidNodeId;
+  const auto *record = static_cast<const char *>(offset_info.data());
+  uint64_t offset;
+  std::memcpy(&offset, record, sizeof(offset));
+  std::memcpy(sparse_vector_len, record + sizeof(offset),
+              sizeof(*sparse_vector_len));
+  if (*sparse_vector_len == 0) {
+    block.reset(nullptr);
+    return 0;
   }
+  const size_t bytes =
+      sparse_data_chunk_->read(offset, block, *sparse_vector_len);
+  return bytes == *sparse_vector_len && block.data() ? 0 : IndexError_ReadData;
+}
 
-  //! Do binary search
-  node_id_t start = 0UL;
-  node_id_t end = doc_cnt();
-  IndexStorage::MemoryBlock data;
-  node_id_t idx = 0u;
+int FlatSparseSearcherEntity::read_id(uint64_t key, node_id_t *id) const {
+  *id = kInvalidNodeId;
+  if (key == kInvalidKey || doc_cnt() == 0) return IndexError_NoExist;
+  if (!mapping_chunk_ ||
+      mapping_chunk_->data_size() / sizeof(node_id_t) < doc_cnt())
+    return IndexError_ReadData;
+
+  node_id_t start = 0, end = doc_cnt();
   while (start < end) {
-    idx = start + (end - start) / 2;
-    if (ailego_unlikely(mapping_chunk_->read(idx * sizeof(node_id_t), data,
-                                             sizeof(node_id_t)) !=
-                        sizeof(node_id_t))) {
-      LOG_ERROR("Read key from segment failed");
-      return kInvalidNodeId;
-    }
-    IndexStorage::MemoryBlock key_block;
-    node_id_t local_id = *reinterpret_cast<const node_id_t *>(data.data());
-    if (ailego_unlikely(keys_chunk_->read(local_id * sizeof(uint64_t),
-                                          key_block, sizeof(uint64_t)) !=
-                        sizeof(uint64_t))) {
-      LOG_ERROR("Read key from segment failed");
-      return kInvalidNodeId;
-    }
-    const auto mkey = *static_cast<const uint64_t *>(key_block.data());
-    if (mkey < key) {
-      start = idx + 1;
-    } else if (mkey > key) {
-      end = idx;
+    const node_id_t mid = start + (end - start) / 2;
+    node_id_t slot;
+    if (mapping_chunk_->fetch(static_cast<size_t>(mid) * sizeof(slot), &slot,
+                              sizeof(slot)) != sizeof(slot))
+      return IndexError_ReadData;
+    if (slot >= doc_cnt()) return IndexError_InvalidFormat;
+    uint64_t stored_key;
+    const int ret = read_key(slot, &stored_key);
+    if (ret != 0) return ret;
+    if (stored_key < key) {
+      start = mid + 1;
+    } else if (stored_key > key) {
+      end = mid;
     } else {
-      return local_id;
+      *id = slot;
+      return 0;
     }
   }
-  return kInvalidNodeId;
+  return IndexError_NoExist;
 }
 
 uint64_t FlatSparseSearcherEntity::get_key(node_id_t id) const {
@@ -239,7 +216,7 @@ int FlatSparseSearcherEntity::read_key(node_id_t id, uint64_t *key) const {
   *key = kInvalidKey;
   if (id >= doc_cnt()) return IndexError_OutOfRange;
   IndexStorage::MemoryBlock block;
-  if (!keys_chunk_ ||
+  if (!keys_chunk_ || id >= keys_chunk_->data_size() / sizeof(uint64_t) ||
       keys_chunk_->read(static_cast<size_t>(id) * sizeof(uint64_t), block,
                         sizeof(uint64_t)) != sizeof(uint64_t) ||
       !block.data()) {

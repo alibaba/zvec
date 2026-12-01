@@ -19,6 +19,7 @@
 #include <sparsehash/dense_hash_set>
 #include <zvec/ailego/container/heap.h>
 #include <zvec/core/framework/index_framework.h>
+#include "utility/live_vector_count.h"
 #include "utility/node_key_map.h"
 #include "hnsw_sparse_chunk.h"
 #include "hnsw_sparse_entity.h"
@@ -42,9 +43,15 @@ class HnswSparseStreamerEntity : public HnswSparseEntity {
   //! Get primary key of the node id
   key_t get_key(node_id_t id) const override;
   int read_key(node_id_t id, key_t *key) const override;
-  key_t read_stored_key(node_id_t id) const;
+
+  size_t vector_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return vector_count_.get(static_cast<const HnswSparseEntity &>(*this));
+  }
+
+  key_t read_node_key(node_id_t id) const;
   key_t key_of_existing_node(node_id_t id) const override {
-    return key_map_.enabled() ? read_stored_key(id) : id;
+    return key_map_.enabled() ? read_node_key(id) : id;
   }
 
 
@@ -102,7 +109,8 @@ class HnswSparseStreamerEntity : public HnswSparseEntity {
   //! Add vector and id to hnsw entity
   int add_vector_with_id(level_t level, node_id_t id,
                          const std::string &sparse_vec, uint32_t sparse_count,
-                         bool is_null = false) override;
+                         bool is_null = false,
+                         bool require_growth = false) override;
 
   int update_neighbors(
       level_t level, node_id_t id,
@@ -137,6 +145,15 @@ class HnswSparseStreamerEntity : public HnswSparseEntity {
 
   //! Init entity
   int init(uint64_t max_index_size, size_t max_doc_cnt);
+
+  void set_docs_hard_limit(size_t limit) {
+    docs_hard_limit_ = limit;
+  }
+
+  size_t slot_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return HnswSparseEntity::slot_count();
+  }
 
   //! Flush graph entity to disk
   //! return 0 on success, or errCode in failure
@@ -184,18 +201,9 @@ class HnswSparseStreamerEntity : public HnswSparseEntity {
     key_map_.set_enabled(enabled);
   }
 
-  node_id_t find_node(uint64_t key) const {
-    if (key == kInvalidKey) return kInvalidNodeId;
-    if (key_map_.enabled()) {
-      node_id_t id = key_map_.find(key);
-      return contains_node(id) && get_key(id) == key ? id : kInvalidNodeId;
-    }
-    if (key >= doc_cnt()) return kInvalidNodeId;
-    node_id_t id = static_cast<node_id_t>(key);
-    return contains_node(id) && get_key(id) == key ? id : kInvalidNodeId;
-  }
-  inline node_id_t get_id(key_t key) const {
-    return find_node(key);
+  int get_id(key_t key, node_id_t *id) const {
+    std::lock_guard lock(mutex_);
+    return key_map_.lookup(*this, key, id);
   }
 
   //! Get neighbors size
@@ -509,7 +517,9 @@ class HnswSparseStreamerEntity : public HnswSparseEntity {
  private:
   IndexStreamer::Stats &stats_;
   HNSWSparseHeader header_{};
-  std::mutex mutex_{};
+  mutable std::mutex mutex_{};
+  LiveVectorCount vector_count_;
+  size_t docs_hard_limit_{UINT32_MAX};
   size_t max_index_size_{0UL};
   uint32_t chunk_size_{kDefaultChunkSize};
   uint32_t upper_neighbor_chunk_size_{kDefaultChunkSize};

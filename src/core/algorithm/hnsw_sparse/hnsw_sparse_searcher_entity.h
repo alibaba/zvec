@@ -53,7 +53,7 @@ class HnswSparseSearcherEntity : public HnswSparseEntity {
   int read_key(node_id_t id, key_t *key) const override;
 
   //! Get vector local id by key
-  node_id_t get_id(key_t key) const;
+  int get_id(key_t key, node_id_t *id) const;
 
   //! Get sparse vector feature data by key
   int get_sparse_vector_by_key(

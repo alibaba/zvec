@@ -26,6 +26,7 @@
 #include <zvec/core/interface/constants.h>
 #include "algorithm/hnsw_rabitq/rabitq_converter.h"
 #include "algorithm/hnsw_rabitq/rabitq_params.h"
+#include "utility/physical_slot_mapping.h"
 #include "zvec/core/framework/index_error.h"
 #include "zvec/core/framework/index_factory.h"
 #include "zvec/core/framework/index_memory.h"
@@ -105,6 +106,7 @@ int BuildIvfRabitqData(const std::shared_ptr<IvfRabitqReformer> &reformer,
   }
 
   size_t total_count = all_vectors.size();
+  if (total_count > UINT32_MAX) return IndexError_Overflow;
   if (total_count == 0) {
     LOG_WARN("No vectors to build");
     return 0;
@@ -272,15 +274,6 @@ int BuildIvfRabitqData(const std::shared_ptr<IvfRabitqReformer> &reformer,
     return ret;
   }
 
-  std::iota(build_data->mapping_buf.begin(), build_data->mapping_buf.end(), 0U);
-  std::sort(build_data->mapping_buf.begin(), build_data->mapping_buf.end(),
-            [&keys_buf = build_data->keys_buf](uint32_t lhs, uint32_t rhs) {
-              if (keys_buf[lhs] == keys_buf[rhs]) {
-                return lhs < rhs;
-              }
-              return keys_buf[lhs] < keys_buf[rhs];
-            });
-
   build_data->header.total_vector_count = static_cast<uint32_t>(total_count);
   build_data->header.cluster_count = static_cast<uint32_t>(cluster_count);
   build_data->header.dimension = static_cast<uint32_t>(dimension);
@@ -376,6 +369,7 @@ int IvfRabitqBuilder::cleanup() {
   cluster_metas_.clear();
   keys_buf_.clear();
   mapping_buf_.clear();
+  physical_slots_.clear();
   thread_count_ = 0;
   return 0;
 }
@@ -505,21 +499,32 @@ int IvfRabitqBuilder::build(IndexThreads::Pointer threads,
       return IndexError_NoMemory;
     }
   }
+  const size_t slot_count = holder ? holder->slot_count() : 0;
+  if (slot_count > UINT32_MAX) return IndexError_Overflow;
+  ExternalVectorSlots external;
+  int ret = ReadExternalVectorSlots(holder, &external);
+  if (ret != 0) return ret;
   IvfRabitqBuildData build_data;
-  int ret = BuildIvfRabitqData(reformer_, holder, threads, {}, &build_data);
-  if (ret != 0) {
-    return ret;
+  ret = BuildIvfRabitqData(reformer_, holder, threads, {}, &build_data);
+  if (ret != 0) return ret;
+  physical_slots_.clear();
+  slots_in_key_order_ = external.in_key_order;
+  if (slot_count > build_data.keys_buf.size() || !external.rows.empty()) {
+    auto *out = external.empty() ? &build_data.mapping_buf : &physical_slots_;
+    ret = BuildPhysicalVectorSlots(build_data.keys_buf.data(),
+                                   build_data.keys_buf.size(), slot_count,
+                                   external, out, build_data.keys_buf.data());
+    if (ret != 0) return ret;
   }
-
-  if (holder && holder->slot_count() > build_data.keys_buf.size()) {
-    build_data.mapping_buf.assign(holder->slot_count(), UINT32_MAX);
-    for (uint32_t id = 0; id < build_data.keys_buf.size(); ++id) {
-      const auto key = build_data.keys_buf[id];
-      if (key >= holder->slot_count() ||
-          build_data.mapping_buf[key] != UINT32_MAX)
-        return IndexError_InvalidArgument;
-      build_data.mapping_buf[key] = id;
-    }
+  if (slot_count <= build_data.keys_buf.size() || !external.empty()) {
+    std::iota(build_data.mapping_buf.begin(), build_data.mapping_buf.end(), 0U);
+    std::sort(build_data.mapping_buf.begin(), build_data.mapping_buf.end(),
+              [&keys_buf = build_data.keys_buf](uint32_t lhs, uint32_t rhs) {
+                if (keys_buf[lhs] == keys_buf[rhs]) {
+                  return lhs < rhs;
+                }
+                return keys_buf[lhs] < keys_buf[rhs];
+              });
   }
   header_ = build_data.header;
   batch_data_buf_ = std::move(build_data.batch_data_buf);
@@ -635,6 +640,15 @@ int IvfRabitqBuilder::dump(const IndexDumper::Pointer &dumper) {
     }
   }
 
+  if (slots_in_key_order_) {
+    ret = dump_segment(kPhysicalVectorSlots, &kSlotsInKeyOrder,
+                       sizeof(kSlotsInKeyOrder));
+    if (ret != 0) return ret;
+  } else if (!physical_slots_.empty()) {
+    ret = dump_segment(kPhysicalVectorSlots, physical_slots_.data(),
+                       physical_slots_.size() * sizeof(uint32_t));
+    if (ret != 0) return ret;
+  }
   if (!mapping_buf_.empty()) {
     ret = dump_segment(IVF_RABITQ_MAPPING_SEG_ID, mapping_buf_.data(),
                        mapping_buf_.size() * sizeof(uint32_t));

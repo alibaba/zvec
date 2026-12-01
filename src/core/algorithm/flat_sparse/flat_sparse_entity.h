@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <unordered_map>
 #include <zvec/core/framework/index_framework.h>
 #include "flat_sparse_index_format.h"
@@ -44,14 +45,14 @@ class FlatSparseEntity {
   int search(const std::string &sparse_vector, const IndexFilter &filter,
              IndexDocumentHeap *heap) const {
     for (node_id_t i = 0; i < doc_cnt(); i++) {
-      uint64_t key = get_key(i);
-      if (ailego_unlikely(key == kInvalidKey)) {
-        // LOG_ERROR("The key of node_id[%u] not found in keys map", i);
-        // return IndexError_Runtime;
-        continue;
-      }
+      uint64_t key;
+      const int ret = read_key(i, &key);
+      if (ret != 0) return ret;
+      if (key == kInvalidKey) continue;
       if (!filter.is_valid() || !filter(key)) {
-        float dist = get_search_distance(sparse_vector, i);
+        float dist;
+        const int status = get_search_distance(sparse_vector, i, &dist);
+        if (status != 0) return status;
         heap->emplace(key, dist);
       }
     }
@@ -64,12 +65,15 @@ class FlatSparseEntity {
                     const std::vector<uint64_t> &p_keys,
                     const IndexFilter &filter, IndexDocumentHeap *heap) const {
     for (auto p_key : p_keys) {
+      node_id_t node_id;
+      const int ret = read_id(p_key, &node_id);
+      if (ret == IndexError_NoExist) continue;
+      if (ret != 0) return ret;
       if (!filter.is_valid() || !filter(p_key)) {
-        auto node_id = get_id(p_key);
-        if (contains_node(node_id)) {
-          float dist = get_search_distance(sparse_vector, node_id);
-          heap->emplace(p_key, dist);
-        }
+        float dist;
+        const int status = get_search_distance(sparse_vector, node_id, &dist);
+        if (status != 0) return status;
+        heap->emplace(p_key, dist);
       }
     }
 
@@ -82,10 +86,14 @@ class FlatSparseEntity {
       const std::function<std::string(uint64_t)> &group_by_func, uint32_t topk,
       std::unordered_map<std::string, IndexDocumentHeap> *heap) const {
     for (node_id_t i = 0; i < doc_cnt(); i++) {
-      uint64_t key = get_key(i);
-      if (ailego_unlikely(key == kInvalidKey)) continue;
+      uint64_t key;
+      const int ret = read_key(i, &key);
+      if (ret != 0) return ret;
+      if (key == kInvalidKey) continue;
       if (!filter.is_valid() || !filter(key)) {
-        float dist = get_search_distance(sparse_vector, i);
+        float dist;
+        const int status = get_search_distance(sparse_vector, i, &dist);
+        if (status != 0) return status;
 
         std::string group_id = group_by_func(key);
 
@@ -107,19 +115,22 @@ class FlatSparseEntity {
       const std::function<std::string(uint64_t)> &group_by_func, uint32_t topk,
       std::unordered_map<std::string, IndexDocumentHeap> *heap) const {
     for (auto p_key : p_keys) {
+      node_id_t node_id;
+      const int ret = read_id(p_key, &node_id);
+      if (ret == IndexError_NoExist) continue;
+      if (ret != 0) return ret;
       if (!filter.is_valid() || !filter(p_key)) {
-        auto node_id = get_id(p_key);
-        if (contains_node(node_id)) {
-          float dist = get_search_distance(sparse_vector, node_id);
+        float dist;
+        const int status = get_search_distance(sparse_vector, node_id, &dist);
+        if (status != 0) return status;
 
-          std::string group_id = group_by_func(p_key);
+        std::string group_id = group_by_func(p_key);
 
-          auto &group_heap = (*heap)[group_id];
-          if (group_heap.empty()) {
-            group_heap.limit(topk);
-          }
-          group_heap.emplace(p_key, dist);
+        auto &group_heap = (*heap)[group_id];
+        if (group_heap.empty()) {
+          group_heap.limit(topk);
         }
+        group_heap.emplace(p_key, dist);
       }
     }
 
@@ -128,16 +139,7 @@ class FlatSparseEntity {
 
   //! Get sparse vector by key
   int get_sparse_vector(uint64_t key, std::string *sparse_vector) const {
-    const void *sparse_vector_ptr;
-    uint32_t sparse_vector_len;
-    int ret = get_sparse_vector_ptr_by_key(key, &sparse_vector_ptr,
-                                           &sparse_vector_len);
-    if (ret != 0) {
-      return ret;
-    }
-    *sparse_vector = std::string(static_cast<const char *>(sparse_vector_ptr),
-                                 sparse_vector_len);
-    return 0;
+    return get_sparse_vector_by_key(key, sparse_vector);
   }
 
   //! Get sparse vector by node id
@@ -169,18 +171,20 @@ class FlatSparseEntity {
 
   int get_sparse_vector(node_id_t id,
                         IndexStorage::MemoryBlock &sparse_vector_block) const {
-    if (!contains_node(id)) return IndexError_NoExist;
-    uint32_t sparse_vector_len;
-    return get_sparse_vector_ptr_by_id(id, sparse_vector_block,
-                                       &sparse_vector_len);
+    if (id >= doc_cnt()) return IndexError_NoExist;
+    uint64_t key;
+    const int ret = read_key(id, &key);
+    if (ret != 0) return ret;
+    if (key == kInvalidKey) return IndexError_NoExist;
+    uint32_t length;
+    return read_vector(id, sparse_vector_block, &length);
   }
 
   int get_sparse_vector_ptr_by_key(uint64_t key, const void **sparse_vector_ptr,
                                    uint32_t *sparse_vector_len_ptr) const {
-    auto node_id = get_id(key);
-    if (!contains_node(node_id)) {
-      return IndexError_NoExist;
-    }
+    node_id_t node_id;
+    const int ret = read_id(key, &node_id);
+    if (ret != 0) return ret;
 
     return get_sparse_vector_ptr_by_id(node_id, sparse_vector_ptr,
                                        sparse_vector_len_ptr);
@@ -189,26 +193,12 @@ class FlatSparseEntity {
   int get_sparse_vector_ptr_by_key(
       const uint64_t key, IndexStorage::MemoryBlock &sparse_vector_block,
       uint32_t *sparse_vector_len_ptr) const {
-    auto node_id = get_id(key);
-    if (!contains_node(node_id)) {
-      return IndexError_NoExist;
-    }
+    node_id_t node_id;
+    const int ret = read_id(key, &node_id);
+    if (ret != 0) return ret;
 
-    return get_sparse_vector_ptr_by_id(node_id, sparse_vector_block,
-                                       sparse_vector_len_ptr);
+    return read_vector(node_id, sparse_vector_block, sparse_vector_len_ptr);
   }
-
-  std::vector<uint64_t> get_keys() const {
-    std::vector<uint64_t> keys;
-    node_id_t doc_total_cnt = doc_cnt();
-    for (node_id_t node_id = 0; node_id < doc_total_cnt; ++node_id) {
-      uint64_t key = get_key(node_id);
-      if (key != kInvalidKey) keys.push_back(key);
-    }
-
-    return keys;
-  }
-
 
  public:
   virtual uint32_t doc_cnt() const = 0;
@@ -220,7 +210,11 @@ class FlatSparseEntity {
 
   virtual uint32_t total_sparse_count() const = 0;
 
-  virtual node_id_t get_id(uint64_t key) const = 0;
+  virtual int read_id(uint64_t key, node_id_t *id) const = 0;
+  node_id_t get_id(uint64_t key) const {
+    node_id_t id;
+    return read_id(key, &id) == 0 ? id : kInvalidNodeId;
+  }
 
   virtual uint64_t get_key(node_id_t id) const = 0;
 
@@ -232,10 +226,10 @@ class FlatSparseEntity {
   }
 
 
-  bool contains_node(node_id_t id) const {
-    return id < doc_cnt() && get_key(id) != kInvalidKey;
+  // In-memory revision shared with clones; independent of optional key mapping.
+  uint64_t key_revision() const {
+    return key_revision_->load(std::memory_order_acquire);
   }
-
 
   virtual int get_sparse_vector_ptr_by_id(
       node_id_t id, const void **sparse_vector,
@@ -249,9 +243,32 @@ class FlatSparseEntity {
   }
 
 
-  virtual float get_search_distance(const std::string &vector,
-                                    node_id_t target_node_id) const = 0;
+  int read_vector(node_id_t id, IndexStorage::MemoryBlock &block,
+                  uint32_t *length) const {
+    const int ret = get_sparse_vector_ptr_by_id(id, block, length);
+    if (ret != 0) return ret;
+    return block.data() && *length >= 2 * sizeof(uint32_t)
+               ? 0
+               : IndexError_ReadData;
+  }
+
   virtual size_t sparse_unit_size() const = 0;
+
+ protected:
+  IndexMetric::MatrixSparseDistance search_sparse_distance_{};
+  std::shared_ptr<std::atomic<uint64_t>> key_revision_{
+      std::make_shared<std::atomic<uint64_t>>(0)};
+
+ private:
+  int get_search_distance(const std::string &vector, node_id_t id,
+                          float *dist) const {
+    IndexStorage::MemoryBlock block;
+    uint32_t length;
+    const int ret = read_vector(id, block, &length);
+    if (ret != 0) return ret;
+    search_sparse_distance_(vector.data(), block.data(), dist);
+    return 0;
+  }
 };
 
 }  // namespace core

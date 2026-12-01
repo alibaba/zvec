@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "hnsw_streamer_entity.h"
+#include <ailego/pattern/defer.h>
 #if defined(__linux__) || defined(__APPLE__)
 #include <sys/mman.h>
 #endif
@@ -451,10 +452,10 @@ int HnswBufferPoolStreamerEntity::get_vector_for_prune(
 
 key_t HnswStreamerEntity::get_key(node_id_t id) const {
   if (id >= doc_cnt()) return kInvalidKey;
-  return read_stored_key(id);
+  return read_node_key(id);
 }
 
-key_t HnswStreamerEntity::read_stored_key(node_id_t id) const {
+key_t HnswStreamerEntity::read_node_key(node_id_t id) const {
   key_t key = kInvalidKey;
   read_key(id, &key);
   return key;
@@ -472,8 +473,8 @@ int HnswStreamerEntity::read_key(node_id_t id, key_t *key) const {
 
   if (node_chunk_bases_ && loc.first < node_chunk_bases_->size() &&
       (*node_chunk_bases_)[loc.first]) {
-    *key = *reinterpret_cast<const key_t *>((*node_chunk_bases_)[loc.first] +
-                                            loc.second);
+    const auto *data = (*node_chunk_bases_)[loc.first] + loc.second;
+    *key = key_map_.key_for_slot(id, *reinterpret_cast<const key_t *>(data));
     return 0;
   }
 
@@ -484,7 +485,7 @@ int HnswStreamerEntity::read_key(node_id_t id, key_t *key) const {
     LOG_ERROR("Read key failed, node_id=%u", id);
     return IndexError_ReadData;
   }
-  *key = *reinterpret_cast<const key_t *>(block.data());
+  *key = key_map_.key_for_slot(id, *static_cast<const key_t *>(block.data()));
   return 0;
 }
 
@@ -570,8 +571,6 @@ int HnswStreamerEntity::init_chunks(const Chunk::Pointer &header_chunk) {
       if (node_chunks_[i]->data_size() < used * node_size())
         return IndexError_InvalidFormat;
     }
-    for (node_id_t id = 0; id < doc_cnt(); ++id)
-      if (contains_node(id)) return IndexError_InvalidFormat;
   }
   return 0;
 }
@@ -605,6 +604,7 @@ void HnswStreamerEntity::protect_search_hotset() {
 int HnswStreamerEntity::open(IndexStorage::Pointer stg, uint64_t max_index_size,
                              bool check_crc) {
   std::lock_guard<std::mutex> lock(mutex_);
+  vector_count_.reset();
   bool huge_page = stg->is_huge_page();
   LOG_DEBUG("huge_page: %d", (int)huge_page);
   int ret = broker_->open(std::move(stg), chunk_size_, check_crc);
@@ -675,12 +675,8 @@ int HnswStreamerEntity::open(IndexStorage::Pointer stg, uint64_t max_index_size,
     LOG_WARN("Index closed abnormally, using totalVecs as curDocCnt");
     *mutable_doc_cnt() = total_vecs;
   }
-  if (key_map_.enabled()) {
-    for (node_id_t id = 0; id < doc_cnt(); ++id) {
-      const auto key = get_key(id);
-      if (key != kInvalidKey) key_map_.insert(key, id);
-    }
-  }
+  ret = key_map_.restore(*this, entry_point() == kInvalidNodeId);
+  if (ret != 0) return ret;
 
   stats_.set_loaded_count(doc_cnt());
 
@@ -727,7 +723,8 @@ int HnswStreamerEntity::dump(const IndexDumper::Pointer &dumper) {
   //! sort by keys, to support get_vector by key in searcher
   std::vector<key_t> keys(doc_cnt());
   for (node_id_t i = 0; i < doc_cnt(); ++i) {
-    keys[i] = get_key(i);
+    const int ret = read_key(i, &keys[i]);
+    if (ret != 0) return ret;
   }
 
   //! dump neighbors
@@ -798,10 +795,15 @@ int HnswStreamerEntity::add_vector(level_t level, key_t key, const void *vec,
   size_t chunk_offset = static_cast<size_t>(-1);
 
   std::lock_guard<std::mutex> lock(mutex_);
+  if (doc_cnt() >= docs_hard_limit_) return IndexError_IndexFull;
+  AILEGO_DEFER(
+      [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
   // duplicate check
-  if (ailego_unlikely(filter_same_key_ && get_id(key) != kInvalidNodeId)) {
-    LOG_WARN("Try to add duplicate key, ignore it");
-    return IndexError_Duplicate;
+  if (filter_same_key_) {
+    node_id_t existing;
+    const int ret = key_map_.lookup(*this, key, &existing);
+    if (ret != 0) return ret;
+    if (existing != kInvalidNodeId) return IndexError_Duplicate;
   }
 
   node_id_t local_id = static_cast<node_id_t>(doc_cnt());
@@ -860,18 +862,23 @@ int HnswStreamerEntity::add_vector(level_t level, key_t key, const void *vec,
 }
 
 int HnswStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
-                                           const void *vec) {
+                                           const void *vec,
+                                           bool require_growth) {
   Chunk::Pointer node_chunk;
   size_t chunk_offset = static_cast<size_t>(-1);
   key_t key = vec ? id : kInvalidKey;
 
   std::lock_guard<std::mutex> lock(mutex_);
+  // NULL reservations must not change slots filled by another writer.
+  if (!vec && id < doc_cnt())
+    return require_growth ? IndexError_InvalidArgument : 0;
+  if (id >= docs_hard_limit_ && id >= doc_cnt()) return IndexError_IndexFull;
+  AILEGO_DEFER(
+      [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
 
-  // duplicate check
-  if (ailego_unlikely(vec && filter_same_key_ &&
-                      get_id(key) != kInvalidNodeId)) {
-    LOG_WARN("Try to add duplicate key, ignore it");
-    return IndexError_Duplicate;
+  if (vec) {
+    int ret = key_map_.check_slot_write(*this, id, filter_same_key_);
+    if (ret != 0) return ret;
   }
 
   // set node_chunk & chunk_offset if succeed
@@ -959,6 +966,7 @@ int HnswStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
 }
 
 void HnswStreamerEntity::update_ep_and_level(node_id_t ep, level_t level) {
+  std::lock_guard<std::mutex> lock(mutex_);
   HnswEntity::update_ep_and_level(ep, level);
   flush_header();
 
@@ -966,6 +974,7 @@ void HnswStreamerEntity::update_ep_and_level(node_id_t ep, level_t level) {
 }
 
 const HnswEntity::Pointer HnswStreamerEntity::clone() const {
+  std::lock_guard<std::mutex> lock(mutex_);
   std::vector<Chunk::Pointer> node_chunks;
   node_chunks.reserve(node_chunks_.size());
   for (size_t i = 0UL; i < node_chunks_.size(); ++i) {
@@ -995,10 +1004,12 @@ const HnswEntity::Pointer HnswStreamerEntity::clone() const {
   if (ailego_unlikely(!entity)) {
     LOG_ERROR("HnswStreamerEntity new failed");
   }
+  if (entity) entity->key_revision_ = key_revision_;
   return HnswEntity::Pointer(entity);
 }
 
 const HnswEntity::Pointer HnswMmapStreamerEntity::clone() const {
+  std::lock_guard<std::mutex> lock(mutex_);
   std::vector<Chunk::Pointer> node_chunks;
   node_chunks.reserve(node_chunks_.size());
   for (size_t i = 0UL; i < node_chunks_.size(); ++i) {
@@ -1028,10 +1039,12 @@ const HnswEntity::Pointer HnswMmapStreamerEntity::clone() const {
   if (ailego_unlikely(!entity)) {
     LOG_ERROR("HnswMmapStreamerEntity new failed");
   }
+  if (entity) entity->key_revision_ = key_revision_;
   return HnswEntity::Pointer(entity);
 }
 
 const HnswEntity::Pointer HnswBufferPoolStreamerEntity::clone() const {
+  std::lock_guard<std::mutex> lock(mutex_);
   std::vector<Chunk::Pointer> node_chunks;
   node_chunks.reserve(node_chunks_.size());
   for (size_t i = 0UL; i < node_chunks_.size(); ++i) {
@@ -1061,10 +1074,12 @@ const HnswEntity::Pointer HnswBufferPoolStreamerEntity::clone() const {
   if (ailego_unlikely(!entity)) {
     LOG_ERROR("HnswBufferPoolStreamerEntity new failed");
   }
+  if (entity) entity->key_revision_ = key_revision_;
   return HnswEntity::Pointer(entity);
 }
 
 const HnswEntity::Pointer HnswContiguousStreamerEntity::clone() const {
+  std::lock_guard<std::mutex> lock(mutex_);
   std::vector<Chunk::Pointer> node_chunks;
   node_chunks.reserve(node_chunks_.size());
   for (size_t i = 0UL; i < node_chunks_.size(); ++i) {
@@ -1106,10 +1121,12 @@ const HnswEntity::Pointer HnswContiguousStreamerEntity::clone() const {
   entity->upper_neighbor_base_ = upper_neighbor_base_;
   entity->upper_chunk_offsets_ = upper_chunk_offsets_;
 
+  if (entity) entity->key_revision_ = key_revision_;
   return HnswEntity::Pointer(entity);
 }
 
 const HnswEntity::Pointer HnswExternalStreamerEntity::clone() const {
+  std::lock_guard<std::mutex> lock(mutex_);
   std::vector<Chunk::Pointer> node_chunks;
   node_chunks.reserve(node_chunks_.size());
   for (size_t i = 0UL; i < node_chunks_.size(); ++i) {
@@ -1141,6 +1158,7 @@ const HnswEntity::Pointer HnswExternalStreamerEntity::clone() const {
   if (ailego_unlikely(!entity)) {
     LOG_ERROR("HnswExternalStreamerEntity new failed");
   }
+  if (entity) entity->key_revision_ = key_revision_;
   return HnswEntity::Pointer(entity);
 }
 

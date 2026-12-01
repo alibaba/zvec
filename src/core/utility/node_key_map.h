@@ -19,6 +19,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <sparsehash/dense_hash_map>
+#include <zvec/core/framework/index_error.h>
 
 namespace zvec::core {
 
@@ -36,6 +37,10 @@ class NodeKeyMap {
     return enabled_;
   }
 
+  uint64_t key_for_slot(uint32_t slot, uint64_t stored_key) const {
+    return enabled_ || stored_key == UINT64_MAX ? stored_key : slot;
+  }
+
   uint32_t find(uint64_t key) const {
     if (!enabled_ || !state_ || key == UINT64_MAX) return UINT32_MAX;
     std::shared_lock lock(state_->mutex);
@@ -43,11 +48,58 @@ class NodeKeyMap {
     return it == state_->nodes.end() ? UINT32_MAX : it->second;
   }
 
+  template <typename Entity>
+  int lookup(const Entity &entity, uint64_t key, uint32_t *id) const {
+    *id = UINT32_MAX;
+    if (key == UINT64_MAX) return 0;
+    const uint64_t slot = enabled_ ? find(key) : key;
+    if (slot >= entity.doc_cnt()) return 0;
+    uint64_t stored_key;
+    const int ret = entity.read_key(static_cast<uint32_t>(slot), &stored_key);
+    if (ret == 0 && stored_key == key) *id = static_cast<uint32_t>(slot);
+    return ret;
+  }
+
   void insert(uint64_t key, uint32_t id) {
     if (!enabled_ || key == UINT64_MAX) return;
     if (!state_) state_ = std::make_shared<State>();
     std::unique_lock lock(state_->mutex);
     state_->nodes[key] = id;
+  }
+
+  // A positional write cannot reassign another slot's key or another key's
+  // slot.
+  template <typename Entity>
+  int check_slot_write(const Entity &entity, uint32_t id,
+                       bool require_new) const {
+    if (!enabled_ && !require_new) return 0;
+    if (enabled_) {
+      const uint32_t owner = find(id);
+      if (owner != UINT32_MAX && owner != id) return IndexError_Duplicate;
+    }
+    if (id >= entity.doc_cnt()) return 0;
+    uint64_t key;
+    int ret = entity.read_key(id, &key);
+    if (ret != 0) return ret;
+    if (key != UINT64_MAX && (require_new || key != id))
+      return IndexError_Duplicate;
+    return 0;
+  }
+
+  // Rebuild the optional lookup and verify entryless graphs in one slot scan.
+  template <typename Entity>
+  int restore(const Entity &entity, bool require_empty) {
+    if (!enabled_ && !require_empty) return 0;
+    clear();
+    for (uint32_t id = 0; id < entity.doc_cnt(); ++id) {
+      uint64_t key;
+      const int ret = entity.read_key(id, &key);
+      if (ret != 0) return ret;
+      if (key == UINT64_MAX) continue;
+      if (require_empty) return IndexError_InvalidFormat;
+      insert(key, id);
+    }
+    return 0;
   }
 
   void clear() {

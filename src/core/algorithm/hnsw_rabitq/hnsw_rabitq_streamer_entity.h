@@ -20,6 +20,7 @@
 #include <sparsehash/dense_hash_map>
 #include <sparsehash/dense_hash_set>
 #include <zvec/ailego/container/heap.h>
+#include "utility/live_vector_count.h"
 #include "utility/node_key_map.h"
 #include "zvec/core/framework/index_framework.h"
 #include "hnsw_rabitq_chunk.h"
@@ -44,7 +45,18 @@ class HnswRabitqStreamerEntity : public HnswRabitqEntity {
   //! Get primary key of the node id
   key_t get_key(node_id_t id) const override;
   int read_key(node_id_t id, key_t *key) const override;
-  virtual key_t read_stored_key(node_id_t id) const;
+
+  size_t slot_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return HnswRabitqEntity::slot_count();
+  }
+
+  size_t vector_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return vector_count_.get(static_cast<const HnswRabitqEntity &>(*this));
+  }
+
+  virtual key_t read_node_key(node_id_t id) const;
 
   //! Get vector feature data by key
   const void *get_vector(node_id_t id) const override;
@@ -70,7 +82,8 @@ class HnswRabitqStreamerEntity : public HnswRabitqEntity {
                  node_id_t *id) override;
 
   //! Add vector and id to hnsw entity
-  int add_vector_with_id(level_t level, node_id_t id, const void *vec) override;
+  int add_vector_with_id(level_t level, node_id_t id, const void *vec,
+                         bool require_growth = false) override;
 
   int update_neighbors(level_t level, node_id_t id,
                        const std::vector<std::pair<node_id_t, ResultRecord>>
@@ -91,7 +104,7 @@ class HnswRabitqStreamerEntity : public HnswRabitqEntity {
   }
 
   key_t key_of_existing_node(node_id_t id) const override {
-    return key_map_.enabled() ? read_stored_key(id) : id;
+    return key_map_.enabled() ? read_node_key(id) : id;
   }
 
  public:
@@ -103,22 +116,37 @@ class HnswRabitqStreamerEntity : public HnswRabitqEntity {
 
   //! Get vector feature data by key
   const void *get_vector_by_key(key_t key) const override {
-    auto id = get_id(key);
-    return id == kInvalidNodeId ? nullptr : get_vector(id);
+    std::lock_guard lock(mutex_);
+    node_id_t id;
+    if (key_map_.lookup(*this, key, &id) != 0 || id == kInvalidNodeId)
+      return nullptr;
+    return get_vector(id);
   }
 
-  int get_vector_by_key(const key_t key,
+  int get_vector_by_key(key_t key,
                         IndexStorage::MemoryBlock &block) const override {
-    auto id = get_id(key);
-    if (id != kInvalidNodeId) {
-      return get_vector(id, block);
-    } else {
-      return IndexError_NoExist;
-    }
+    std::lock_guard lock(mutex_);
+    node_id_t id;
+    const int ret = key_map_.lookup(*this, key, &id);
+    if (ret != 0) return ret;
+    return id == kInvalidNodeId ? IndexError_NoExist : get_vector(id, block);
+  }
+
+  int get_vector_by_id(node_id_t id, IndexStorage::MemoryBlock &block) const {
+    std::lock_guard lock(mutex_);
+    if (id >= doc_cnt()) return IndexError_NoExist;
+    key_t key;
+    const int ret = read_key(id, &key);
+    if (ret != 0) return ret;
+    return key == kInvalidKey ? IndexError_NoExist : get_vector(id, block);
   }
 
   //! Init entity
   int init(size_t max_doc_cnt);
+
+  void set_docs_hard_limit(size_t limit) {
+    docs_hard_limit_ = limit;
+  }
 
   //! Flush graph entity to disk
   //! return 0 on success, or errCode in failure
@@ -163,19 +191,9 @@ class HnswRabitqStreamerEntity : public HnswRabitqEntity {
   }
 
   //! Get vector local id by key
-  node_id_t find_node(key_t key) const {
-    if (key == kInvalidKey) return kInvalidNodeId;
-    if (key_map_.enabled()) {
-      const auto id = key_map_.find(key);
-      return id < doc_cnt() && get_key(id) == key ? id : kInvalidNodeId;
-    }
-    if (key >= doc_cnt()) return kInvalidNodeId;
-    const auto id = static_cast<node_id_t>(key);
-    return id < doc_cnt() && get_key(id) == key ? id : kInvalidNodeId;
-  }
-
-  inline node_id_t get_id(key_t key) const {
-    return find_node(key);
+  int get_id(key_t key, node_id_t *id) const {
+    std::lock_guard lock(mutex_);
+    return key_map_.lookup(*this, key, id);
   }
 
 
@@ -516,7 +534,9 @@ class HnswRabitqStreamerEntity : public HnswRabitqEntity {
   static constexpr uint64_t kUpperHashMemoryInflateRatio = 2.0f;
   IndexStreamer::Stats &stats_;
   HNSWHeader header_{};
-  std::mutex mutex_{};
+  mutable std::mutex mutex_{};
+  LiveVectorCount vector_count_;
+  size_t docs_hard_limit_{UINT32_MAX};
   size_t max_index_size_{0UL};
   uint32_t chunk_size_{kDefaultChunkSize};
   uint32_t upper_neighbor_chunk_size_{kDefaultChunkSize};

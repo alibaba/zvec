@@ -16,11 +16,12 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
-#include <map>
 #include <memory>
 #include <string>
 #include <vector>
 #include <gtest/gtest.h>
+#include "utility/document_slot_mapping.h"
+#include "ivf_test_segment_storage.h"
 
 using namespace zvec::core;
 
@@ -64,6 +65,7 @@ class TestSegment : public IndexStorage::Segment {
   }
   size_t read(size_t offset, IndexStorage::MemoryBlock &block,
               size_t length) override {
+    ++read_calls_;
     if (offset > data_size() || length > data_size() - offset) {
       block.reset();
       return 0;
@@ -92,6 +94,9 @@ class TestSegment : public IndexStorage::Segment {
   size_t fetch_calls() const {
     return fetch_calls_;
   }
+  size_t read_calls() const {
+    return read_calls_;
+  }
   std::vector<Value> &values() {
     return values_;
   }
@@ -101,54 +106,18 @@ class TestSegment : public IndexStorage::Segment {
   size_t failed_offset_{std::numeric_limits<size_t>::max()};
   bool short_read_{false};
   mutable size_t fetch_calls_{0};
-};
-
-class MappingStorage : public IndexStorage {
- public:
-  int init(const zvec::ailego::Params &) override {
-    return 0;
-  }
-  int cleanup() override {
-    return 0;
-  }
-  int open(const std::string &, bool) override {
-    return 0;
-  }
-  int flush() override {
-    return 0;
-  }
-  int close() override {
-    return 0;
-  }
-  int append(const std::string &, size_t) override {
-    return IndexError_NotImplemented;
-  }
-  void refresh(uint64_t) override {}
-  uint64_t check_point() const override {
-    return 0;
-  }
-  Segment::Pointer get(const std::string &id, int = -1) override {
-    const auto it = segments.find(id);
-    return it == segments.end() ? nullptr : it->second;
-  }
-  bool has(const std::string &id) const override {
-    return segments.find(id) != segments.end();
-  }
-  uint32_t magic() const override {
-    return 0;
-  }
-
-  std::map<std::string, Segment::Pointer> segments;
+  size_t read_calls_{0};
 };
 
 struct MappingProvider {
-  explicit MappingProvider(bool column_major = false)
+  explicit MappingProvider(bool column_major = false, bool document_ids = false,
+                           uint64_t key_scale = 1)
       : mapping(std::make_shared<TestSegment<uint32_t>>(kVectorCount)),
         entity(std::make_shared<IVFEntity>()) {
     // IVFEntity contains a header with a flexible array member, so MSVC
     // cannot use it as a base class. Load a real entity through its public
     // storage interface instead of subclassing it to populate its fields.
-    auto storage = std::make_shared<MappingStorage>();
+    storage = std::make_shared<test::TestSegmentStorage>();
     IndexMeta meta(IndexMeta::DataType::DT_FP32, kDimension);
     std::string serialized_meta;
     meta.serialize(&serialized_meta);
@@ -168,13 +137,13 @@ struct MappingProvider {
     std::memcpy(header_segment->values().data() + sizeof(header),
                 serialized_meta.data(), serialized_meta.size());
 
-    auto keys = std::make_shared<TestSegment<uint64_t>>(kVectorCount);
+    keys = std::make_shared<TestSegment<uint64_t>>(kVectorCount);
     auto features =
         std::make_shared<TestSegment<float>>(kVectorCount * kDimension);
     auto offsets = std::make_shared<TestSegment<uint8_t>>(
         kVectorCount * sizeof(InvertedVecLocation));
     for (size_t id = 0; id < kVectorCount; ++id) {
-      keys->values()[id] = kVectorCount - id;
+      keys->values()[id] = key_scale * (kVectorCount - id);
       for (size_t column = 0; column < kDimension; ++column) {
         features->values()[column_major ? column * kVectorCount + id
                                         : id * kDimension + column] =
@@ -201,13 +170,15 @@ struct MappingProvider {
     if (column_major) {
       storage->segments.erase(IVF_FEATURES_SEG_ID);
     }
-    load_status = entity->load(storage);
+    load_status = entity->load(storage, document_ids);
     if (load_status == 0) {
       provider = std::make_shared<IVFIndexProvider>(entity->meta(), entity,
                                                     "MappingProviderTest");
     }
   }
 
+  std::shared_ptr<test::TestSegmentStorage> storage;
+  std::shared_ptr<TestSegment<uint64_t>> keys;
   int load_status{IndexError_Runtime};
   std::shared_ptr<TestSegment<uint32_t>> mapping;
   IVFEntity::Pointer entity;
@@ -215,6 +186,138 @@ struct MappingProvider {
 };
 
 }  // namespace
+
+TEST(IVFIndexProviderTest, LegacyDocumentIdsRestoreOnlyInferableSlots) {
+  MappingProvider docs(/*column_major=*/false, /*document_ids=*/true,
+                       /*key_scale=*/2);
+  ASSERT_EQ(0, docs.load_status);
+  auto provider = docs.provider;
+  ASSERT_NE(nullptr, provider);
+  EXPECT_EQ(kVectorCount, provider->count());
+  EXPECT_EQ(2 * kVectorCount + 1, provider->slot_count());
+  auto slots = provider->create_slot_iterator();
+  for (size_t slot = 0; slot < provider->slot_count(); ++slot) {
+    ASSERT_TRUE(slots->is_valid()) << slot;
+    const bool live = slot != 0 && slot % 2 == 0;
+    EXPECT_EQ(live ? slot : UINT64_MAX, slots->key()) << slot;
+    EXPECT_EQ(live, slots->data() != nullptr) << slot;
+    slots->next();
+  }
+  EXPECT_FALSE(slots->is_valid());
+  EXPECT_EQ(0, slots->status());
+
+  constexpr uint64_t kLargeKeyScale = uint64_t{1} << 40;
+  MappingProvider native(/*column_major=*/false, /*document_ids=*/false,
+                         kLargeKeyScale);
+  ASSERT_EQ(0, native.load_status);
+  ASSERT_NE(nullptr, native.provider);
+  EXPECT_EQ(kVectorCount, native.provider->slot_count());
+  auto keys = native.provider->create_slot_iterator();
+  ASSERT_TRUE(keys->is_valid());
+  EXPECT_EQ(kLargeKeyScale, keys->key());
+  EXPECT_NE(nullptr, keys->data());
+  EXPECT_NE(nullptr, native.provider->get_vector(kLargeKeyScale));
+}
+
+TEST(IVFIndexProviderTest, DeletedPostingsDoNotHideLegacyKeys) {
+  MappingProvider fixture(false, false, 4);
+  // The largest live key lies beyond the posting count. Deleted keys still
+  // sort last because the posting IDs in this fixture are in reverse order.
+  const size_t deleted = kVectorCount * 2 / 3;
+  std::fill_n(fixture.keys->values().begin(), deleted, kInvalidKey);
+  const size_t live = kVectorCount - deleted;
+  for (bool document_ids : {false, true}) {
+    ASSERT_EQ(0, fixture.entity->load(fixture.storage, document_ids));
+    EXPECT_EQ(kVectorCount - 1, fixture.entity->key_to_id(4));
+    EXPECT_EQ(deleted, fixture.entity->key_to_id(4 * live));
+    EXPECT_EQ(UINT32_MAX, fixture.entity->key_to_id(kInvalidKey));
+    EXPECT_EQ(live, fixture.provider->count());
+    EXPECT_EQ(document_ids ? live * 4 + 1 : kVectorCount,
+              fixture.provider->slot_count());
+    auto values = fixture.provider->create_iterator();
+    size_t rank = 0;
+    for (; values->is_valid(); values->next(), ++rank)
+      EXPECT_EQ(4 * (rank + 1), values->key());
+    EXPECT_EQ(live, rank);
+    EXPECT_EQ(0, values->status());
+
+    auto slots = fixture.provider->create_slot_iterator();
+    size_t slot = 0;
+    for (; slots->is_valid(); slots->next(), ++slot) {
+      const uint64_t expected =
+          document_ids ? (slot != 0 && slot % 4 == 0 ? slot : kInvalidKey)
+                       : (slot < live ? 4 * (slot + 1) : kInvalidKey);
+      EXPECT_EQ(expected, slots->key()) << slot;
+      if (expected == kInvalidKey) {
+        EXPECT_EQ(nullptr, slots->data());
+      }
+    }
+    EXPECT_EQ(fixture.provider->slot_count(), slot);
+    EXPECT_EQ(0, slots->status());
+  }
+
+  std::fill(fixture.keys->values().begin(), fixture.keys->values().end(),
+            kInvalidKey);
+  ASSERT_EQ(0, fixture.entity->load(fixture.storage, true));
+  EXPECT_EQ(kVectorCount, fixture.provider->slot_count());
+  EXPECT_EQ(0U, fixture.provider->count());
+  EXPECT_FALSE(fixture.provider->create_iterator()->is_valid());
+}
+
+TEST(IVFIndexProviderTest, ValidatesSparseSlotMappingInChunks) {
+  MappingProvider fixture;
+  auto &mapping = fixture.mapping->values();
+  mapping.assign(16 * kMappingChunkEntries + 1, UINT32_MAX);
+  for (size_t i = 0; i < kVectorCount; ++i)
+    mapping[i + 1] = kVectorCount - i - 1;
+  const auto calls = fixture.mapping->fetch_calls();
+  const auto key_reads =
+      fixture.keys->read_calls() + fixture.keys->fetch_calls();
+  ASSERT_EQ(0, fixture.entity->load(fixture.storage, true));
+  EXPECT_LT(fixture.mapping->fetch_calls() - calls, 32U);
+  EXPECT_LT(
+      fixture.keys->read_calls() + fixture.keys->fetch_calls() - key_reads, 4U);
+
+  fixture.keys->fail_at(0, true);
+  EXPECT_EQ(IndexError_ReadData, fixture.entity->load(fixture.storage, true));
+  fixture.keys->clear_failure();
+
+  mapping.back() = 0;
+  EXPECT_EQ(IndexError_InvalidFormat,
+            fixture.entity->load(fixture.storage, true));
+  mapping.back() = UINT32_MAX;
+  fixture.mapping->fail_at(kMappingChunkEntries * sizeof(uint32_t), true);
+  EXPECT_EQ(IndexError_ReadData, fixture.entity->load(fixture.storage, true));
+}
+
+TEST(IVFIndexProviderTest, ShuffledSlotsDoNotRereadEveryKeyWindow) {
+  TestSegment<uint32_t> mapping(kVectorCount + 1);
+  TestSegment<uint64_t> keys(kVectorCount);
+  for (size_t slot = 0; slot < kVectorCount; ++slot) {
+    const size_t id = slot / 2 + (slot % 2 ? (kVectorCount + 1) / 2 : 0);
+    mapping.values()[slot] = id;
+    keys.values()[id] = slot;
+  }
+  mapping.values().back() = UINT32_MAX;
+  EXPECT_EQ(0,
+            ValidateDocumentSlotMapping(mapping, kVectorCount, nullptr, &keys));
+  EXPECT_LE(keys.fetch_calls(), 3U);
+  EXPECT_EQ(keys.read_calls(), 1U);
+
+  class WindowedKeys : public TestSegment<uint64_t> {
+   public:
+    using TestSegment::TestSegment;
+    size_t read(size_t, IndexStorage::MemoryBlock &, size_t) override {
+      return 0;
+    }
+    int read_error() const override {
+      return IndexError_NoMemory;
+    }
+  } windowed(kVectorCount);
+  windowed.values() = keys.values();
+  EXPECT_EQ(0, ValidateDocumentSlotMapping(mapping, kVectorCount, nullptr,
+                                           &windowed));
+}
 
 TEST(IVFIndexProviderTest, MappingFetchFailuresAreStickyAndNotNormalEof) {
   for (size_t failed_rank : {size_t{0}, kMappingChunkEntries}) {
@@ -265,10 +368,11 @@ TEST(IVFIndexProviderTest,
      SortedIterationOwnsMappingChunksAndEndsWithoutError) {
   MappingProvider fixture;
   ASSERT_EQ(fixture.load_status, 0);
+  const auto calls = fixture.mapping->fetch_calls();
   auto iter = fixture.provider->create_iterator();
   ASSERT_NE(iter, nullptr);
   ASSERT_TRUE(iter->is_valid());
-  ASSERT_EQ(fixture.mapping->fetch_calls(), 1U);
+  ASSERT_EQ(fixture.mapping->fetch_calls() - calls, 1U);
 
   // Reusing storage-owned memory after fetch must not overwrite the chunk
   // already copied into the iterator. Leave the next chunk valid to exercise
@@ -288,7 +392,7 @@ TEST(IVFIndexProviderTest,
   }
   EXPECT_FALSE(iter->is_valid());
   EXPECT_EQ(iter->status(), 0);
-  EXPECT_EQ(fixture.mapping->fetch_calls(), 2U);
+  EXPECT_EQ(fixture.mapping->fetch_calls() - calls, 2U);
 }
 
 TEST(IVFIndexProviderTest, InvalidMappingIdsHaveStickyFormatError) {

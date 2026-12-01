@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "hnsw_rabitq_streamer.h"
+#include <map>
 #include <memory>
 #include <string>
 #include <gtest/gtest.h>
@@ -24,6 +25,7 @@
 #include "hnsw_rabitq_streamer.h"
 #include "rabitq_converter.h"
 #include "rabitq_reformer.h"
+#include "../../../ailego/buffer/pool_payload_budget.h"
 
 using namespace std;
 using namespace zvec::ailego;
@@ -80,6 +82,9 @@ TEST_F(HnswRabitqStreamerTest, TestFirstUpperNeighbor) {
   node_id_t id = kInvalidNodeId;
   ASSERT_EQ(0, entity.add_vector(1, 0, vector.data(), &id));
   ASSERT_EQ(0U, id);
+  ASSERT_EQ(0, entity.add_vector_with_id(0, 0, nullptr));
+  EXPECT_EQ(1U, entity.slot_count());
+  EXPECT_EQ(0U, entity.get_key(0));
   ASSERT_EQ(0, entity.close());
 }
 
@@ -189,6 +194,18 @@ TEST_F(HnswRabitqStreamerTest, TestLinearSearch) {
               streamer->add_impl(it->key(), it->data(), query_meta, context));
   }
 
+  ASSERT_EQ(0, streamer->reserve_slots(doc_cnt + 1));
+  auto provider = streamer->create_provider();
+  ASSERT_NE(nullptr, provider);
+  EXPECT_EQ(doc_cnt, provider->count());
+  NumericalVector<float> extra(dim, static_cast<float>(doc_cnt));
+  ASSERT_TRUE(holder->emplace(doc_cnt, extra));
+  IndexQueryMeta extra_meta(IndexMeta::DT_FP32, dim);
+  ASSERT_EQ(0, streamer->add_with_id_impl(doc_cnt, extra.data(), extra_meta,
+                                          context));
+  EXPECT_EQ(doc_cnt + 1, provider->count());
+  EXPECT_EQ(doc_cnt + 1, provider->count());
+
   // Test linear search with exact match
   size_t topk = 3;
   IndexQueryMeta query_meta(IndexMeta::DataType::DT_FP32, dim);
@@ -204,6 +221,17 @@ TEST_F(HnswRabitqStreamerTest, TestLinearSearch) {
     auto &result1 = context->result();
     ASSERT_EQ(1UL, result1.size());
     ASSERT_EQ(i, result1[0].key());
+
+    context->set_filter([](uint64_t key) {
+      EXPECT_NE(kInvalidKey, key);
+      return false;
+    });
+    ASSERT_EQ(0,
+              streamer->search_bf_by_p_keys_impl(
+                  query_vec.data(), {{i, kInvalidKey}}, query_meta, context));
+    ASSERT_EQ(1UL, context->result().size());
+    EXPECT_EQ(i, context->result()[0].key());
+    context->reset_filter();
 
     // Test with slight offset
     for (size_t j = 0; j < dim; ++j) {
@@ -644,7 +672,8 @@ TEST_F(HnswRabitqStreamerTest, TestDimensions) {
 }
 
 TEST_F(HnswRabitqStreamerTest, NullSlotsPersistWithoutBuildingGraphNodes) {
-  ailego::MemoryLimitPool::get_instance().init(2 * 1024ll * 1024ll * 1024ll);
+  ::zvec::ailego::PoolPayloadBudget::get_instance().init(2 * 1024ll * 1024ll *
+                                                         1024ll);
   auto holder = make_shared<MultiPassIndexProvider<IndexMeta::DT_FP32>>(dim);
   for (uint32_t id = 0; id < 64; ++id) {
     NumericalVector<float> value(dim);
@@ -664,6 +693,9 @@ TEST_F(HnswRabitqStreamerTest, NullSlotsPersistWithoutBuildingGraphNodes) {
       ailego::Params params;
       params.set("proxima.hnsw_rabitq.general.dimension", dim);
       params.set("proxima.hnsw_rabitq.streamer.use_id_map", mapped);
+      params.set("proxima.hnsw_rabitq.streamer.force_padding_result_enable",
+                 true);
+      params.set("proxima.hnsw_rabitq.streamer.brute_force_threshold", 0U);
       auto storage = IndexFactory::CreateStorage(storage_name);
       ASSERT_EQ(0, storage->init({}));
       ASSERT_EQ(0, storage->open(
@@ -704,6 +736,41 @@ TEST_F(HnswRabitqStreamerTest, NullSlotsPersistWithoutBuildingGraphNodes) {
                 streamer->search_impl(holder->get_vector(2), meta, 1, context));
       ASSERT_EQ(1U, context->result(0).size());
       EXPECT_EQ(2U, context->result(0)[0].key());
+      context = streamer->create_context();
+      context->set_topk(8194);
+      ASSERT_EQ(0, streamer->search_bf_by_p_keys_impl(holder->get_vector(2),
+                                                      {{0, 1}}, meta, context));
+      EXPECT_TRUE(context->result().empty());
+      if (mapped) {
+        ASSERT_EQ(0,
+                  streamer->add_impl(3, holder->get_vector(3), meta, context));
+        EXPECT_EQ(IndexError_Duplicate,
+                  streamer->add_with_id_impl(3, holder->get_vector(2), meta,
+                                             context));
+        EXPECT_EQ(2U, streamer->create_provider()->count());
+      }
+      ASSERT_EQ(0, streamer->add_with_id_impl(4, holder->get_vector(4), meta,
+                                              context));
+      context = streamer->create_context();
+      context->set_topk(8194);
+      ASSERT_EQ(0, streamer->search_impl(holder->get_vector(2), meta, context));
+      std::map<uint64_t, float> scores;
+      for (const auto &doc : context->result()) scores[doc.key()] = doc.score();
+      ASSERT_EQ(mapped ? 3U : 2U, scores.size());
+
+      // Leave only the entry point for traversal, forcing every other score
+      // through padding with a fresh query context.
+      context = streamer->create_context();
+      context->set_topk(8194);
+      auto *query_ctx = dynamic_cast<HnswRabitqContext *>(context.get());
+      ASSERT_NE(nullptr, query_ctx);
+      query_ctx->set_max_scan_num(0);
+      ASSERT_EQ(0, streamer->search_impl(holder->get_vector(2), meta, context));
+      ASSERT_EQ(scores.size(), context->result().size());
+      for (const auto &doc : context->result()) {
+        ASSERT_EQ(1U, scores.count(doc.key()));
+        EXPECT_FLOAT_EQ(scores.at(doc.key()), doc.score());
+      }
       context.reset();
       ASSERT_EQ(0, streamer->flush(0));
       ASSERT_EQ(0, streamer->close());

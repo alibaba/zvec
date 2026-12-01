@@ -16,6 +16,7 @@
 #include <sys/types.h>
 #include <atomic>
 #include <cstdlib>
+#include "../../../ailego/buffer/pool_payload_budget.h"
 #ifndef _MSC_VER
 #include <fcntl.h>
 #include <unistd.h>
@@ -83,6 +84,80 @@ void HnswStreamerTest::SetUp() {
 
 void HnswStreamerTest::TearDown() {
   zvec::test_util::RemoveTestPath(dir_);
+}
+
+TEST_F(HnswStreamerTest, FullSlotRangeAllowsBackfill) {
+  auto streamer = IndexFactory::CreateStreamer("HnswStreamer");
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_TRUE(streamer && storage);
+  ailego::Params params;
+  params.set("proxima.hnsw.streamer.docs_hard_limit", 10U);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "slot_limit.index", true));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto ctx = streamer->create_context();
+  ASSERT_NE(nullptr, ctx);
+  NumericalVector<float> vector(dim);
+  const IndexQueryMeta query_meta(IndexMeta::DT_FP32, dim);
+  EXPECT_EQ(IndexError_IndexFull,
+            streamer->add_with_id_impl(10, vector.data(), query_meta, ctx));
+  ASSERT_EQ(0, streamer->reserve_slots(10));
+  EXPECT_EQ(0, streamer->reserve_slots(10));
+  EXPECT_EQ(IndexError_InvalidArgument, streamer->reserve_slots(10, true));
+  EXPECT_EQ(IndexError_IndexFull, streamer->reserve_slots(11));
+  ASSERT_EQ(0, streamer->add_with_id_impl(3, vector.data(), query_meta, ctx));
+  auto provider = streamer->create_provider();
+  ASSERT_NE(nullptr, provider);
+  EXPECT_EQ(10U, provider->slot_count());
+  EXPECT_EQ(1U, provider->count());
+  provider.reset();
+  ctx.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+}
+
+TEST_F(HnswStreamerTest, CloneWhileReservingAcrossChunks) {
+  auto streamer = IndexFactory::CreateStreamer("HnswStreamer");
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ailego::Params params;
+  params.set(PARAM_HNSW_STREAMER_CHUNK_SIZE, 4096);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "clone_slots.index", true));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto writer = std::async(std::launch::async, [&]() {
+    for (uint32_t count = 1; count <= 512; ++count) {
+      const int ret = streamer->reserve_slots(count);
+      if (ret != 0) return ret;
+    }
+    return 0;
+  });
+  do {
+    auto provider = streamer->create_provider();
+    ASSERT_NE(nullptr, provider);
+    ASSERT_NE(nullptr, streamer->create_context());
+    EXPECT_EQ(0U, provider->count());
+  } while (writer.wait_for(std::chrono::milliseconds(0)) !=
+           std::future_status::ready);
+  ASSERT_EQ(0, writer.get());
+  EXPECT_EQ(512U, streamer->create_provider()->slot_count());
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+}
+
+TEST_F(HnswStreamerTest, ReadOnlyStreamerRejectsSlotReservation) {
+  auto streamer = IndexFactory::CreateStreamer("HnswStreamer");
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_TRUE(streamer && storage);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, {}));
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "readonly_slots.index", true));
+  ASSERT_EQ(0, streamer->open(storage, /*read_only=*/true));
+  EXPECT_EQ(IndexError_Unsupported, streamer->reserve_slots(2));
+  EXPECT_EQ(0U, streamer->create_provider()->slot_count());
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
 }
 
 TEST_F(HnswStreamerTest, TestAddVector) {
@@ -4015,8 +4090,67 @@ TEST_F(HnswStreamerTest, NullGapsStayOutOfGraphAndPaddedResults) {
     for (const auto &doc : context->result()) keys.insert(doc.key());
     EXPECT_EQ(keys, (std::set<uint64_t>{2, 5}));
   }
+  context = streamer->create_context();
+  context->set_topk(10);
+  ASSERT_EQ(0, streamer->search_bf_by_p_keys_impl(vector.data(), {{0, 1}}, meta,
+                                                  context));
+  EXPECT_TRUE(context->result().empty());
+  ASSERT_EQ(0, streamer->search_bf_by_p_keys_impl(vector.data(), {{1, 5}}, meta,
+                                                  context));
+  ASSERT_EQ(1U, context->result().size());
+  EXPECT_EQ(5U, context->result()[0].key());
   ASSERT_EQ(0, streamer->flush(0));
   ASSERT_EQ(0, streamer->cleanup());
+}
+
+TEST_F(HnswStreamerTest, LegacyExternalKeyInIdentityMode) {
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "legacy_identity.index", true));
+  auto streamer = IndexFactory::CreateStreamer("HnswStreamer");
+  ASSERT_NE(nullptr, streamer);
+  IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+  std::vector<float> vec(dim, 1.0f);
+
+  ailego::Params params;
+  params.set(PARAM_HNSW_STREAMER_USE_ID_MAP, true);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto ctx = streamer->create_context();
+  ASSERT_NE(nullptr, ctx);
+  ASSERT_EQ(0, streamer->add_impl(42, vec.data(), qmeta, ctx));
+  ctx.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, streamer->cleanup());
+
+  params.set(PARAM_HNSW_STREAMER_USE_ID_MAP, false);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  ASSERT_EQ(0, streamer->open(storage));
+  ctx = streamer->create_context();
+  ASSERT_NE(nullptr, ctx);
+  ctx->set_topk(1);
+  ASSERT_EQ(0, streamer->search_impl(vec.data(), qmeta, ctx));
+  ASSERT_EQ(1U, ctx->result().size());
+  EXPECT_EQ(0U, ctx->result()[0].key());
+
+  auto provider = streamer->create_provider();
+  ASSERT_NE(nullptr, provider);
+  EXPECT_NE(nullptr, provider->get_vector(0));
+  EXPECT_EQ(nullptr, provider->get_vector(42));
+  for (bool include_gaps : {false, true}) {
+    auto iter = include_gaps ? provider->create_slot_iterator()
+                             : provider->create_iterator();
+    ASSERT_TRUE(iter->is_valid());
+    EXPECT_EQ(0U, iter->key());
+    EXPECT_NE(nullptr, iter->data());
+    iter->next();
+    EXPECT_FALSE(iter->is_valid());
+    EXPECT_EQ(0, iter->status());
+  }
+  provider.reset();
+  ctx.reset();
+  ASSERT_EQ(0, streamer->close());
 }
 
 TEST_F(HnswStreamerTest, TestAddAndSearchWithID) {
@@ -5165,7 +5299,8 @@ TEST_F(HnswStreamerTest, TestTurboInt8QuantizerDistance) {
 }
 
 TEST_F(HnswStreamerTest, PqPersistenceAndIncrementalBuild) {
-  ASSERT_EQ(0, MemoryLimitPool::get_instance().init(256UL * 1024UL * 1024UL));
+  ASSERT_EQ(0, ::zvec::ailego::PoolPayloadBudget::get_instance().init(
+                   256UL * 1024UL * 1024UL));
   auto holder = std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dim);
   std::mt19937 rng(42);
   std::uniform_real_distribution<float> dist(-1, 1);

@@ -36,6 +36,12 @@ class IndexStreamer : public IndexRunner {
   //! Destructor
   ~IndexStreamer() override = default;
 
+  //! Report a failed query context admission with its original status.
+  virtual int create_context_with_status(Context::Pointer &context) const {
+    context = create_context();
+    return context ? 0 : IndexError_Runtime;
+  }
+
   //! Initialize the streamer
   virtual int init(const IndexMeta & /*meta*/,
                    const ailego::Params & /*params*/) {
@@ -56,6 +62,11 @@ class IndexStreamer : public IndexRunner {
     return IndexError_NotImplemented;
   }
 
+  //! Original build vectors keyed by destination ID, when supplied.
+  virtual IndexProvider::Pointer original_provider() const {
+    return nullptr;
+  }
+
   //! Open a index from storage
   virtual int open(IndexStorage::Pointer stg) = 0;
 
@@ -71,8 +82,17 @@ class IndexStreamer : public IndexRunner {
   //! Close index
   virtual int close() = 0;
 
-  // Append empty slots up to count, without changing any existing slot.
-  virtual int reserve_slots(uint32_t /*count*/) {
+  //! Count stored vectors, excluding empty slots.
+  virtual size_t vector_count() const {
+    if (auto provider = create_provider()) return provider->count();
+    auto provider = create_sparse_provider();
+    return provider ? provider->count() : 0;
+  }
+
+  // Append empty slots up to count. With require_growth, reject a count
+  // within the current slot range.
+  virtual int reserve_slots(uint32_t /*count*/,
+                            bool /*require_growth*/ = false) {
     return IndexError_NotImplemented;
   }
 

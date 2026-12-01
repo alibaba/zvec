@@ -68,9 +68,10 @@ struct IndexHolder {
   //! Retrieve count of elements in holder (-1 indicates unknown)
   virtual size_t count() const = 0;
 
-  // Addressable document slots; training iterators still yield only values.
+  // Addressable document slots, or zero if neither count nor span is known.
   virtual size_t slot_count() const {
-    return std::max(slot_count_, count());
+    const auto values = count();
+    return values == size_t(-1) ? slot_count_ : std::max(slot_count_, values);
   }
   void set_slot_count(size_t count) {
     slot_count_ = count;

@@ -104,6 +104,8 @@ int HnswSparseAlgorithm::search(HnswSparseContext *ctx) const {
 
   if (ctx->group_by_search()) {
     expand_neighbors_by_group(topk_heap, ctx);
+  } else {
+    return ctx->pad_search_results();
   }
 
   return 0;

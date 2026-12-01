@@ -83,6 +83,11 @@ class VamanaContext : public IndexContext {
   // Once prepared, unchanged requests reuse the cached effective values.
   int update(const ailego::Params &params) override;
 
+  // Typed query boundary: avoid building and looking up three Params entries
+  // for every search. Keep the same default-resolution policy as update().
+  void update_query_params(uint32_t ef, uint32_t requested_po,
+                           uint32_t requested_pl);
+
   // Streaming contexts are also used for construction. Resolve query defaults
   // only when preparing a search (or explicitly updating query parameters).
   inline void prepare_query_prefetch() {
@@ -117,6 +122,8 @@ class VamanaContext : public IndexContext {
   }
 
   void topk_to_result(uint32_t idx);
+
+  int pad_search_results();
 
   void topk_to_keys(std::vector<uint64_t> &keys,
                     std::vector<float> *scores = nullptr);
@@ -327,9 +334,6 @@ class VamanaContext : public IndexContext {
  private:
   template <typename Fn>
   void collect_search_result(Fn &&fn) {
-    if (force_padding_topk_) {
-      fill_random_to_topk_full();
-    }
     search_heap_.for_each_sorted(topk_, [&](node_id_t id, dist_t score) {
       if (score > this->threshold()) {
         return false;
@@ -339,7 +343,6 @@ class VamanaContext : public IndexContext {
     });
   }
 
-  void fill_random_to_topk_full();
   void update_query_prefetch();
 
   inline size_t compute_reserve_cnt(uint32_t cur_doc) const {

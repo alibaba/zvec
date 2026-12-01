@@ -98,6 +98,14 @@ class HnswStreamer : public IndexStreamer {
     return entity_->storage_mode();
   }
 
+  IndexProvider::Pointer original_provider() const override {
+    return provider_;
+  }
+
+  const std::shared_ptr<zvec::turbo::Quantizer> &quantizer() const {
+    return quantizer_;
+  }
+
   //! Whether the active search distance path is backed by a turbo quantizer.
   bool uses_turbo_distance() const {
     return quantizer_ != nullptr;
@@ -131,6 +139,10 @@ class HnswStreamer : public IndexStreamer {
 
   //! Create a new iterator
   IndexProvider::Pointer create_provider() const override;
+
+  size_t vector_count() const override {
+    return state_ == STATE_OPENED ? entity_->vector_count() : 0;
+  }
 
   //! Add a vector into index
   int add_impl(uint64_t pkey, const void *query, const IndexQueryMeta &qmeta,
@@ -193,15 +205,14 @@ class HnswStreamer : public IndexStreamer {
 
   int get_vector_by_id(const uint32_t id,
                        IndexStorage::MemoryBlock &block) const override {
-    return entity_->contains_node(id) ? entity_->get_vector(id, block)
-                                      : IndexError_NoExist;
+    return entity_->get_vector_by_id(id, block);
   }
 
   //! Open index from file path
   int open(IndexStorage::Pointer stg) override;
   int open(IndexStorage::Pointer stg, bool read_only) override;
 
-  int reserve_slots(uint32_t count) override;
+  int reserve_slots(uint32_t count, bool require_growth = false) override;
 
   //! Close file
   int close() override;
@@ -225,6 +236,9 @@ class HnswStreamer : public IndexStreamer {
   void print_debug_info() override;
 
  private:
+  bool valid_original_provider(int dimension) const;
+  int create_quantizer_segment(const IndexStorage::Pointer &storage);
+
   int check_params(const void *query, const IndexQueryMeta &qmeta,
                    bool search = false) const;
 

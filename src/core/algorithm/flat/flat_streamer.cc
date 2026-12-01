@@ -288,11 +288,8 @@ template <size_t BATCH_SIZE>
 int FlatStreamer<BATCH_SIZE>::add_impl(uint64_t pkey, const void *query,
                                        const IndexQueryMeta &qmeta,
                                        Context::UPointer &context) {
-  if (!use_key_info_map_) {
-    if (pkey >= UINT32_MAX) return IndexError_InvalidArgument;
-    return add_with_id_impl(static_cast<uint32_t>(pkey), query, qmeta, context);
-  }
-  if (pkey == kInvalidKey) return IndexError_InvalidArgument;
+  if (pkey == kInvalidKey || (!use_key_info_map_ && pkey >= kInvalidNodeId))
+    return IndexError_InvalidArgument;
   if (!query || qmeta.dimension() != meta_.dimension() ||
       qmeta.data_type() != meta_.data_type() ||
       qmeta.element_size() != meta_.element_size()) {
@@ -332,7 +329,11 @@ int FlatStreamer<BATCH_SIZE>::add_impl(uint64_t pkey, const void *query,
   //   return ret;
   // }
 
-  int ret = entity_->add(pkey, query, qmeta.element_size());
+  int ret = use_key_info_map_
+                ? entity_->add(pkey, query, qmeta.element_size())
+                : entity_->add_vector_with_id(static_cast<uint32_t>(pkey),
+                                              query, qmeta.element_size(),
+                                              /*require_new=*/true);
   if (ret != 0) {
     LOG_ERROR("Failed to add record for %s", IndexError::What(ret));
     (*stats_.mutable_discarded_count())++;
@@ -749,12 +750,11 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_impl(
     return bf_context->group_by()(key);
   };
 
-  auto iterator = entity_->creater_iterator();
-
   for (size_t q = 0; q < count; ++q) {
     bf_context->group_topk_heaps().clear();
     for (node_id_t id = 0; id < entity_->slot_count(); ++id) {
       uint64_t key = entity_->key(id);
+      if (key == kInvalidKey) continue;
       if (!bf_context->filter().is_valid() || !bf_context->filter()(key)) {
         dist_t dist = 0;
         IndexStorage::MemoryBlock block;
@@ -799,25 +799,23 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_p_keys_impl(
     return bf_context->group_by()(key);
   };
 
-  auto iterator = entity_->creater_iterator();
-
   for (size_t q = 0; q < count; ++q) {
     bf_context->group_topk_heaps().clear();
     for (node_id_t idx = 0; idx < p_keys[q].size(); ++idx) {
       uint64_t key = p_keys[q][idx];
-      if (!bf_context->filter().is_valid() || !bf_context->filter()(key)) {
-        dist_t dist = 0;
-        IndexStorage::MemoryBlock block;
-        if (entity_->get_vector_by_key(key, block) != 0) continue;
-        entity_->row_major_distance(query, block.data(), 1, &dist);
-
-        std::string group_id = group_by(key);
-        auto &topk_heap = bf_context->group_topk_heaps()[group_id];
-        if (topk_heap.empty()) {
-          topk_heap.limit(bf_context->group_topk());
-        }
-        topk_heap.emplace(key, dist);
+      if (bf_context->filter().is_valid() &&
+          (!entity_->contains_key(key) || bf_context->filter()(key)))
+        continue;
+      IndexStorage::MemoryBlock block;
+      if (entity_->get_vector_by_key(key, block) != 0) continue;
+      dist_t dist = 0;
+      entity_->row_major_distance(query, block.data(), 1, &dist);
+      std::string group_id = group_by(key);
+      auto &topk_heap = bf_context->group_topk_heaps()[group_id];
+      if (topk_heap.empty()) {
+        topk_heap.limit(bf_context->group_topk());
       }
+      topk_heap.emplace(key, dist);
     }
     bf_context->topk_to_group_result(q);
     query = static_cast<const char *>(query) + qmeta.element_size();
@@ -835,12 +833,15 @@ template int FlatStreamer<32>::search_by_p_keys_fast(
 
 
 template <size_t BATCH_SIZE>
-int FlatStreamer<BATCH_SIZE>::reserve_slots(uint32_t count) {
+int FlatStreamer<BATCH_SIZE>::reserve_slots(uint32_t count,
+                                            bool require_growth) {
   if (state_ != STATE_OPENED) return IndexError_NoReady;
+  if (use_external_vector_) return IndexError_Unsupported;
   READ_LOCK_GUARD_DEFER(dump_mutex_, dump_lock);
   if (!dump_lock.try_lock()) return IndexError_Unsupported;
-  if (count <= entity_->slot_count()) return 0;
-  return entity_->add_vector_with_id(count - 1, nullptr, meta_.element_size());
+  if (count == 0) return require_growth ? IndexError_InvalidArgument : 0;
+  return entity_->add_vector_with_id(count - 1, nullptr, meta_.element_size(),
+                                     require_growth);
 }
 
 INDEX_FACTORY_REGISTER_STREAMER_ALIAS(LinearStreamer, FlatStreamer<32>);

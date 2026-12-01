@@ -13,21 +13,49 @@
 // limitations under the License.
 
 #include "diskann_searcher_entity.h"
+#include <zvec/ailego/buffer/budgeted_buffer.h>
+#include <zvec/ailego/buffer/vector_page_table.h>
+#include "utility/physical_slot_mapping.h"
+#include "diskann_quantizer.h"
 #include "diskann_util.h"
 
 namespace zvec {
 namespace core {
+
+namespace {
+
+int load_owned_segment(IndexStorage::Segment &segment, size_t length,
+                       IndexStorage::MemoryBlock &block) try {
+  if (!length) {
+    block.reset();
+    return 0;
+  }
+  auto bytes = std::make_shared<ailego::BudgetedAlignedBuffer>();
+  bytes->resize_process_rss(length, AILEGO_CACHE_LINE_SIZE);
+  if (segment.fetch(0, bytes->data(), length) != length)
+    return segment.read_error();
+  block = IndexStorage::MemoryBlock::MakeSharedView(bytes->data(), bytes);
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+}
+
+}  // namespace
 
 void DiskAnnSearcherEntity::clear() {
   release_storage();
   pq_codes_.reset();
   key_buffer_.reset();
   key_mapping_buffer_.reset();
+  physical_slots_buffer_.reset();
   entrypoints_.clear();
   meta_.clear();
   meta_header_ = {};
   pq_meta_ = {};
   legacy_pq_layout_ = false;
+  slot_count_ = 0;
+  deleted_count_ = 0;
+  legacy_document_slots_ = false;
 }
 
 void DiskAnnSearcherEntity::release_storage() {
@@ -38,6 +66,7 @@ void DiskAnnSearcherEntity::release_storage() {
   vector_segment_.reset();
   key_segment_.reset();
   key_mapping_segment_.reset();
+  physical_slots_.reset();
   entrypoint_segment_.reset();
 }
 
@@ -53,16 +82,26 @@ const DiskAnnEntity::Pointer DiskAnnSearcherEntity::clone() const {
   entity->pq_meta_ = pq_meta_;
   entity->meta_ = meta_;
   entity->legacy_pq_layout_ = legacy_pq_layout_;
+  entity->slot_count_ = slot_count_;
+  entity->deleted_count_ = deleted_count_;
+  entity->legacy_document_slots_ = legacy_document_slots_;
   entity->pq_codes_ = pq_codes_;
+  if (!pq_codes_.data()) entity->pq_data_segment_ = pq_data_segment_;
   entity->key_buffer_ = key_buffer_;
   entity->key_mapping_buffer_ = key_mapping_buffer_;
+  entity->physical_slots_buffer_ = physical_slots_buffer_;
+  if (!physical_slots_buffer_.data()) entity->physical_slots_ = physical_slots_;
+  if (!key_buffer_.data()) entity->key_segment_ = key_segment_;
+  if (!key_mapping_buffer_.data())
+    entity->key_mapping_segment_ = key_mapping_segment_;
   entity->entrypoints_ = entrypoints_;
 
   return DiskAnnEntity::Pointer(entity.release());
 }
 
 int DiskAnnSearcherEntity::load(const IndexMeta &meta,
-                                IndexStorage::Pointer storage) {
+                                IndexStorage::Pointer storage,
+                                bool document_ids) {
   meta_ = meta;
 
   storage_ = storage;
@@ -89,7 +128,7 @@ int DiskAnnSearcherEntity::load(const IndexMeta &meta,
     return ret;
   }
 
-  ret = load_key_mapping_segment();
+  ret = load_key_mapping_segment(document_ids);
   if (ret != 0) {
     LOG_ERROR("Load Key Segment Failed, ret = %d", ret);
 
@@ -134,7 +173,7 @@ int DiskAnnSearcherEntity::load_pq_segment() {
               DiskAnnEntity::kDiskAnnPqMetaSegmentId.c_str(),
               sizeof(DiskAnnPqMeta), read_size);
 
-    return IndexError_ReadData;
+    return pq_meta_segment_->read_error();
   }
 
   memcpy(reinterpret_cast<uint8_t *>(&pq_meta_), data.data(),
@@ -142,14 +181,13 @@ int DiskAnnSearcherEntity::load_pq_segment() {
   offset += read_size;
 
   int ret =
-      DiskAnnUtil::normalize_pq_meta(meta_, &pq_meta_, &legacy_pq_layout_);
+      DiskAnnQuantizer::normalize_pq_meta(meta_, &pq_meta_, &legacy_pq_layout_);
   if (ret != 0) {
     return ret;
   }
 
   if (pq_meta_.chunk_num == 0 || meta_header_.doc_cnt == 0 ||
-      pq_meta_.quantizer_meta_buffer_size == 0 ||
-      pq_meta_.chunk_num > meta_.dimension()) {
+      pq_meta_.quantizer_meta_buffer_size == 0) {
     LOG_ERROR("Invalid empty DiskAnn PQ metadata");
     return IndexError_InvalidFormat;
   }
@@ -166,47 +204,99 @@ int DiskAnnSearcherEntity::load_pq_segment() {
     return IndexError_InvalidFormat;
   }
 
+  if (pq_meta_.chunk_num == 0 ||
+      meta_header_.doc_cnt > pq_data_segment_->data_size() / pq_meta_.chunk_num)
+    return IndexError_InvalidFormat;
   size_t code_bytes = meta_header_.doc_cnt * pq_meta_.chunk_num;
-
-  try {
-    auto pq_codes = std::make_shared<std::string>(code_bytes, '\0');
-    read_size = pq_data_segment_->fetch(0, &(*pq_codes)[0], code_bytes);
-    if (read_size != code_bytes) {
-      LOG_ERROR("Read segment %s failed, expect: %zu, actual: %zu",
-                DiskAnnEntity::kDiskAnnPqMetaSegmentId.c_str(), code_bytes,
-                (size_t)read_size);
-
-      return IndexError_ReadData;
+  if (code_bytes != pq_data_segment_->data_size())
+    return IndexError_InvalidFormat;
+  if (auto pool = storage_->vec_buffer_pool()) {
+    pq_codes_.reset();
+    if (pool->cache_enabled() && !pool->writable()) {
+      // PQ is consulted for many more candidates than the graph is expanded.
+      // Prefer retaining its pages over graph pages, without prefetching or
+      // pinning them: a budget smaller than PQ must still support eviction.
+      const size_t pq_offset = pq_data_segment_->data_offset();
+      if (pq_offset > std::numeric_limits<size_t>::max() - code_bytes) {
+        return IndexError_InvalidFormat;
+      }
+      const size_t first_page = pq_offset / ailego::kVectorPageSize;
+      const size_t last_page =
+          (pq_offset + code_bytes - 1) / ailego::kVectorPageSize;
+      for (size_t page = first_page; page <= last_page; ++page) {
+        if (!pool->set_page_priority(page,
+                                     ailego::VecBufferPool::kHighPriority)) {
+          return IndexError_InvalidFormat;
+        }
+      }
     }
-    pq_codes_ = std::move(pq_codes);
-  } catch (const std::bad_alloc &) {
-    LOG_ERROR("Failed to allocate DiskAnn PQ code buffer");
-    return IndexError_NoMemory;
+    return 0;
   }
 
-  return 0;
+  return load_owned_segment(*pq_data_segment_, code_bytes, pq_codes_);
+}
+
+void DiskAnnSearcherEntity::prepare_pq() {
+  if (!storage_ || !storage_->automatic_warmup_enabled() || !pq_data_segment_ ||
+      pq_codes_.data())
+    return;
+  auto pool = storage_->vec_buffer_pool();
+  if (!pool || !pool->cache_enabled() || pool->writable()) return;
+  const size_t bytes = meta_header_.doc_cnt * pq_meta_.chunk_num;
+  if (!bytes) return;
+  const size_t offset = pq_data_segment_->data_offset();
+  const size_t first = offset / ailego::kVectorPageSize;
+  const size_t last = (offset + bytes - 1) / ailego::kVectorPageSize;
+  const auto start = ailego::Monotime::MilliSeconds();
+  const auto result = pool->prepare_pages_if_fits(first, last - first + 1);
+  try {
+    LOG_INFO(
+        "DiskANN PQ preparation: status=%d pages=%zu/%zu read_bytes=%zu "
+        "elapsed_ms=%llu",
+        static_cast<int>(result.status), result.pages_loaded, last - first + 1,
+        result.bytes_read,
+        static_cast<unsigned long long>(ailego::Monotime::MilliSeconds() -
+                                        start));
+  } catch (...) {
+    // Diagnostics must not prevent the index from opening.
+  }
 }
 
 int DiskAnnSearcherEntity::read_pq_quantizer_meta_buffer(
-    std::string *meta_buffer) const {
+    QuantizerMetaBuffer *meta_buffer) const try {
   if (!meta_buffer || !pq_meta_segment_) {
     return IndexError_InvalidArgument;
   }
 
   // The meta buffer is stored right after the DiskAnnPqMeta header in the
   // segment.
-  IndexStorage::MemoryBlock data;
-  size_t read_size = pq_meta_segment_->read(
-      sizeof(DiskAnnPqMeta), data, pq_meta_.quantizer_meta_buffer_size);
+  // Read directly into the decoding input. A pointer read would retain a
+  // second full model in the storage's thread-local scratch after load.
+  QuantizerMetaBuffer candidate;
+  if (pq_meta_.quantizer_meta_buffer_size >=
+          std::numeric_limits<size_t>::max() ||
+      pq_meta_segment_->data_size() < sizeof(DiskAnnPqMeta) ||
+      pq_meta_.quantizer_meta_buffer_size >
+          pq_meta_segment_->data_size() - sizeof(DiskAnnPqMeta) ||
+      pq_meta_.quantizer_meta_buffer_size > candidate.bytes.max_size())
+    return IndexError_InvalidFormat;
+  const size_t bytes = pq_meta_.quantizer_meta_buffer_size;
+  candidate.charge.resize(candidate.bytes, bytes);
+  // The legacy quantizer API consumes std::string. Its capacity reservation
+  // belongs to candidate and remains live until decoding has finished.
+  size_t read_size = pq_meta_segment_->fetch(sizeof(DiskAnnPqMeta),
+                                             candidate.bytes.data(), bytes);
   if (read_size != pq_meta_.quantizer_meta_buffer_size) {
     LOG_ERROR("Read segment %s failed, expect: %zu, actual: %zu",
               DiskAnnEntity::kDiskAnnPqMetaSegmentId.c_str(),
               (size_t)(pq_meta_.quantizer_meta_buffer_size), (size_t)read_size);
-    return IndexError_ReadData;
+    return pq_meta_segment_->read_error();
   }
 
-  meta_buffer->assign(reinterpret_cast<const char *>(data.data()), read_size);
+  *meta_buffer = std::move(candidate);
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int DiskAnnSearcherEntity::load_header_segment() {
@@ -220,7 +310,7 @@ int DiskAnnSearcherEntity::load_header_segment() {
   if (meta_segment_->read(0, data, sizeof(DiskAnnMetaHeader)) !=
       sizeof(DiskAnnMetaHeader)) {
     LOG_ERROR("Read segment %s failed", kDiskAnnMetaSegmentId.c_str());
-    return IndexError_ReadData;
+    return meta_segment_->read_error();
   }
   memcpy(reinterpret_cast<uint8_t *>(&meta_header_), data.data(),
          sizeof(DiskAnnMetaHeader));
@@ -248,24 +338,15 @@ int DiskAnnSearcherEntity::load_key_segment() {
     return IndexError_InvalidFormat;
   }
 
-  size_t key_data_len = doc_cnt() * sizeof(diskann_key_t);
-
-  IndexStorage::MemoryBlock data;
-  if (key_segment_->read(0, data, key_data_len) != key_data_len) {
-    LOG_ERROR("Read segment %s failed", kDiskAnnKeySegmentId.c_str());
-    return IndexError_ReadData;
+  if (doc_cnt() > key_segment_->data_size() / sizeof(diskann_key_t))
+    return IndexError_InvalidFormat;
+  const size_t key_data_len = doc_cnt() * sizeof(diskann_key_t);
+  if (storage_->vec_buffer_pool()) {
+    key_buffer_.reset();
+    return 0;
   }
 
-  try {
-    auto key_buffer = std::make_shared<std::string>(key_data_len, '\0');
-    memcpy(&(*key_buffer)[0], data.data(), key_data_len);
-    key_buffer_ = std::move(key_buffer);
-  } catch (const std::bad_alloc &) {
-    LOG_ERROR("Failed to allocate DiskAnn key buffer");
-    return IndexError_NoMemory;
-  }
-
-  return 0;
+  return load_owned_segment(*key_segment_, key_data_len, key_buffer_);
 }
 
 int DiskAnnSearcherEntity::load_entrypoint_segment() {
@@ -281,7 +362,7 @@ int DiskAnnSearcherEntity::load_entrypoint_segment() {
   if (entrypoint_segment_->read(0, data, sizeof(uint32_t)) !=
       sizeof(uint32_t)) {
     LOG_ERROR("Read segment %s failed", kDiskAnnEntryPointSegmentId.c_str());
-    return IndexError_ReadData;
+    return entrypoint_segment_->read_error();
   }
 
   uint32_t entrypoint_cnt = 0;
@@ -293,7 +374,7 @@ int DiskAnnSearcherEntity::load_entrypoint_segment() {
     if (entrypoint_segment_->read(sizeof(uint32_t), data,
                                   entrypoint_data_len) != entrypoint_data_len) {
       LOG_ERROR("Read segment %s failed", kDiskAnnEntryPointSegmentId.c_str());
-      return IndexError_ReadData;
+      return entrypoint_segment_->read_error();
     }
 
     entrypoints_.resize(entrypoint_cnt);
@@ -304,88 +385,183 @@ int DiskAnnSearcherEntity::load_entrypoint_segment() {
 }
 
 
-int DiskAnnSearcherEntity::load_key_mapping_segment() {
+int DiskAnnSearcherEntity::load_key_mapping_segment(bool document_ids) {
   key_mapping_segment_ = storage_->get(kDiskAnnKeyMappingSegmentId);
   if (!key_mapping_segment_) {
     LOG_ERROR("Miss or invalid segment %s",
-              DiskAnnEntity::kDiskAnnKeyMappingSegmentId.c_str());
+              kDiskAnnKeyMappingSegmentId.c_str());
     return IndexError_InvalidFormat;
   }
-
-  size_t key_mapping_data_len = key_mapping_segment_->data_size();
-  if (key_mapping_data_len < doc_cnt() * sizeof(diskann_id_t) ||
-      key_mapping_data_len % sizeof(diskann_id_t) != 0 ||
-      key_mapping_data_len / sizeof(diskann_id_t) > UINT32_MAX)
+  const size_t length = key_mapping_segment_->data_size();
+  const size_t slots = length / sizeof(diskann_id_t);
+  if (slots < doc_cnt() || length % sizeof(diskann_id_t) != 0 ||
+      slots > UINT32_MAX)
     return IndexError_InvalidFormat;
+  slot_count_ = slots;
+  deleted_count_ = 0;
+  legacy_document_slots_ = false;
 
-  IndexStorage::MemoryBlock data;
-  if (key_mapping_segment_->read(0, data, key_mapping_data_len) !=
-      key_mapping_data_len) {
-    LOG_ERROR("Read segment %s failed", kDiskAnnKeyMappingSegmentId.c_str());
-    return IndexError_ReadData;
+  if (storage_->vec_buffer_pool()) {
+    key_mapping_buffer_.reset();
+  } else {
+    const int ret =
+        load_owned_segment(*key_mapping_segment_, length, key_mapping_buffer_);
+    if (ret != 0) return ret;
   }
-
-  try {
-    auto key_mapping_buffer =
-        std::make_shared<std::string>(key_mapping_data_len, '\0');
-    memcpy(&(*key_mapping_buffer)[0], data.data(), key_mapping_data_len);
-    key_mapping_buffer_ = std::move(key_mapping_buffer);
-  } catch (const std::bad_alloc &) {
-    LOG_ERROR("Failed to allocate DiskAnn key mapping buffer");
-    return IndexError_NoMemory;
-  }
-
-  if (slot_count() > doc_cnt()) {
-    size_t values = 0;
-    for (size_t slot = 0; slot < slot_count(); ++slot) {
-      diskann_id_t id;
-      memcpy(&id, key_mapping_buffer_->data() + slot * sizeof(id), sizeof(id));
-      if (id == kInvalidId) continue;
-      if (id >= doc_cnt() || get_key(id) != slot)
-        return IndexError_InvalidFormat;
-      ++values;
+  physical_slots_buffer_.reset();
+  int slot_status =
+      LoadPhysicalVectorSlots(*storage_, doc_cnt(), &physical_slots_);
+  if (slot_status != 0) return slot_status;
+  if (physical_slots_) {
+    if (slots != doc_cnt()) return IndexError_InvalidFormat;
+    if (physical_slots_->data_size() == sizeof(kSlotsInKeyOrder)) {
+      physical_slots_.reset();
+      return 0;
     }
-    if (values != doc_cnt()) return IndexError_InvalidFormat;
+    slot_count_ = physical_slots_->data_size() / sizeof(uint32_t);
+    if (!storage_->vec_buffer_pool())
+      return load_owned_segment(*physical_slots_, physical_slots_->data_size(),
+                                physical_slots_buffer_);
+    return 0;
+  }
+  if (slot_count() > doc_cnt()) {
+    return ValidateDocumentSlotMapping(*key_mapping_segment_, doc_cnt(),
+                                       key_buffer_.data(), key_segment_.get(),
+                                       key_mapping_buffer_.data());
+  }
+
+  size_t span = 0;
+  const auto read_ordered_key = [this](size_t rank, uint64_t *key) {
+    diskann_id_t id;
+    int ret = read_mapping_id(rank, &id);
+    return ret != 0 ? ret : read_key(id, key);
+  };
+  const int ret = ReadCompactDocumentSpan(slots, document_ids, read_ordered_key,
+                                          &deleted_count_, &span);
+  if (ret != 0) return ret;
+  if (span != 0) {
+    slot_count_ = span;
+    legacy_document_slots_ = true;
   }
   return 0;
 }
 
-//! Get vector local id by key
+int DiskAnnSearcherEntity::read_slot_id(
+    size_t slot, diskann_id_t *id, LegacyDocumentSlotCursor &cursor) const {
+  if (!id) return IndexError_InvalidArgument;
+  if (slot >= slot_count()) return IndexError_OutOfRange;
+  if (physical_slots_buffer_.data()) {
+    std::memcpy(id,
+                static_cast<const char *>(physical_slots_buffer_.data()) +
+                    slot * sizeof(*id),
+                sizeof(*id));
+    return 0;
+  }
+  if (physical_slots_)
+    return ReadPhysicalVectorSlot(*physical_slots_, slot, id);
+  if (legacy_document_slots_) {
+    return cursor.read(
+        slot, vector_count(),
+        [this](size_t rank, uint32_t *local_id, uint64_t *key) {
+          const int ret = read_mapping_id(rank, local_id);
+          return ret == 0 ? read_key(*local_id, key) : ret;
+        },
+        id);
+  }
+  if (slot_count() == doc_cnt() && slot >= vector_count()) {
+    *id = kInvalidId;
+    return 0;
+  }
+  return read_mapping_id(slot, id);
+}
+
+int DiskAnnSearcherEntity::read_mapping_id(size_t rank, diskann_id_t *id) const
+    try {
+  if (!id) return IndexError_InvalidArgument;
+  *id = kInvalidId;
+  const size_t offset = rank * sizeof(*id);
+  if (key_mapping_buffer_.data()) {
+    std::memcpy(id,
+                static_cast<const char *>(key_mapping_buffer_.data()) + offset,
+                sizeof(*id));
+  } else {
+    IndexStorage::MemoryBlock block;
+    if (!key_mapping_segment_) return IndexError_ReadData;
+    if (key_mapping_segment_->read(offset, block, sizeof(*id)) != sizeof(*id))
+      return key_mapping_segment_->read_error();
+    if (!block.data()) return IndexError_ReadData;
+    std::memcpy(id, block.data(), sizeof(*id));
+  }
+  if (*id == kInvalidId && !legacy_document_slots_ && !has_external_slots() &&
+      slot_count() > doc_cnt())
+    return 0;
+  return *id < doc_cnt() ? 0 : IndexError_InvalidFormat;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+} catch (const std::exception &) {
+  return IndexError_ReadData;
+}
+
 diskann_id_t DiskAnnSearcherEntity::get_id(diskann_key_t key) const {
-  if (slot_count() > doc_cnt()) return slot_to_id(key);
-  const diskann_id_t *key_mapping_data_ptr =
-      reinterpret_cast<const diskann_id_t *>(key_mapping_buffer_->data());
+  diskann_id_t id = kInvalidId;
+  return find_id(key, &id) == 0 ? id : kInvalidId;
+}
 
-  const diskann_key_t *key_data_ptr =
-      reinterpret_cast<const diskann_key_t *>(key_buffer_->data());
-
-  //! Do binary search
-  diskann_id_t start = 0UL;
-  diskann_id_t end = doc_cnt();
-  diskann_id_t idx = 0u;
+int DiskAnnSearcherEntity::find_id(diskann_key_t key, diskann_id_t *id) const {
+  if (!id) return IndexError_InvalidArgument;
+  *id = kInvalidId;
+  if (key == kInvalidKey) return 0;
+  if (!legacy_document_slots_ && !has_external_slots() &&
+      slot_count() > doc_cnt()) {
+    return key < slot_count() ? read_mapping_id(key, id) : 0;
+  }
+  diskann_id_t start = 0;
+  diskann_id_t end = vector_count();
   while (start < end) {
-    idx = start + (end - start) / 2;
-    diskann_id_t local_id = key_mapping_data_ptr[idx];
-
-    const diskann_key_t local_key = key_data_ptr[local_id];
-
-    if (local_key < key) {
-      start = idx + 1;
-    } else if (local_key > key) {
-      end = idx;
-    } else {
-      return local_id;
+    const diskann_id_t mid = start + (end - start) / 2;
+    diskann_id_t local_id;
+    int ret = read_mapping_id(mid, &local_id);
+    if (ret != 0) return ret;
+    diskann_key_t local_key;
+    ret = read_key(local_id, &local_key);
+    if (ret != 0) return ret;
+    if (local_key < key)
+      start = mid + 1;
+    else if (local_key > key)
+      end = mid;
+    else {
+      *id = local_id;
+      return 0;
     }
   }
-
-  return kInvalidId;
+  return 0;
 }
 
 diskann_key_t DiskAnnSearcherEntity::get_key(diskann_id_t id) const {
-  const diskann_key_t *key_data_ptr =
-      reinterpret_cast<const diskann_key_t *>(key_buffer_->data());
+  diskann_key_t key = kInvalidKey;
+  return read_key(id, &key) == 0 ? key : kInvalidKey;
+}
 
-  return key_data_ptr[id];
+int DiskAnnSearcherEntity::read_key(diskann_id_t id, diskann_key_t *key) const
+    try {
+  if (!key || id >= doc_cnt()) return IndexError_InvalidArgument;
+  const size_t offset = static_cast<size_t>(id) * sizeof(*key);
+  if (key_buffer_.data()) {
+    std::memcpy(key, static_cast<const char *>(key_buffer_.data()) + offset,
+                sizeof(*key));
+  } else {
+    IndexStorage::MemoryBlock block;
+    if (!key_segment_) return IndexError_ReadData;
+    if (key_segment_->read(offset, block, sizeof(*key)) != sizeof(*key))
+      return key_segment_->read_error();
+    if (!block.data()) return IndexError_ReadData;
+    std::memcpy(key, block.data(), sizeof(*key));
+  }
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+} catch (const std::exception &) {
+  return IndexError_ReadData;
 }
 
 }  // namespace core
