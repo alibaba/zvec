@@ -92,6 +92,104 @@ TEST_P(FtsSegmentPublicationTest, DeleteCheckpointSkipsAnOccupiedSuffix) {
   EXPECT_EQ(12u, std::filesystem::file_size(occupied));
 }
 
+TEST_P(FtsSegmentPublicationTest,
+       InsertCheckpointDiscardsSuccessorAndRetriesWithOriginalEpoch) {
+  ASSERT_TRUE(segment_->migrate_fts_writer().ok());
+  auto version = versions_->get_current_version();
+  const auto metadata = version.writing_segment_meta();
+  ASSERT_TRUE(metadata && metadata->writing_fts_checkpoint());
+  const auto original = *metadata->writing_fts_checkpoint();
+  const auto dir = FileHelper::MakeSegmentPath(path_, metadata->id());
+  segment_.reset();
+  auto opened =
+      Segment::Open(path_, schema_, *metadata, ids_, deletes_, versions_,
+                    SegmentOptions{false, GetParam(), 1024});
+  ASSERT_TRUE(opened) << opened.error().message();
+  segment_ = std::move(*opened);
+  insert("full", std::string(2048, ' ') + "large");
+  ASSERT_TRUE(segment_->Delete("a").ok());
+
+  // Exhaust snapshot names after the encoder has succeeded, but before
+  // finishing the full forward block. Insert has no outer retirement pass.
+  auto exhausted = version.clone();
+  exhausted.set_delete_snapshot_path_suffix(UINT32_MAX - 1);
+  ASSERT_TRUE(versions_->apply(exhausted).ok());
+  Doc doc;
+  doc.set_pk("next");
+  doc.set("text", std::string("next"));
+  auto failed = segment_->insert(doc);
+  ASSERT_EQ(StatusCode::RESOURCE_EXHAUSTED, failed.code()) << failed.message();
+  EXPECT_FALSE(versions_->requires_recovery());
+  EXPECT_EQ(original, *segment_->meta()->writing_fts_checkpoint());
+  EXPECT_TRUE(std::filesystem::exists(
+      FileHelper::MakeWalEpochPath(dir, original.wal_epoch)));
+  EXPECT_FALSE(std::filesystem::exists(
+      FileHelper::MakeWalEpochPath(dir, original.wal_epoch + 1)));
+  auto missing = ids_->lookup("next");
+  ASSERT_TRUE(missing);
+  EXPECT_EQ(INVALID_DOC_ID, *missing);
+  auto row = segment_->fetch(102);
+  ASSERT_TRUE(row);
+  EXPECT_EQ("full", row->pk_ref());
+
+  ASSERT_TRUE(versions_->apply(version).ok());
+  auto retried = segment_->insert(doc);
+  ASSERT_TRUE(retried.ok()) << retried.message();
+  ASSERT_TRUE(segment_->flush().ok());
+  auto recovered = VersionManager::Recovery(path_);
+  ASSERT_TRUE(recovered) << recovered.error().message();
+  auto persisted = (*recovered)->get_current_version().writing_segment_meta();
+  ASSERT_TRUE(persisted && persisted->writing_fts_checkpoint());
+  EXPECT_EQ(original.row_frontier + 2,
+            persisted->writing_fts_checkpoint()->row_frontier);
+  EXPECT_EQ(*segment_->meta()->writing_fts_checkpoint(),
+            *persisted->writing_fts_checkpoint());
+  row = segment_->fetch(103);
+  ASSERT_TRUE(row);
+  EXPECT_EQ("next", row->pk_ref());
+}
+
+TEST_P(FtsSegmentPublicationTest, DeleteOnlyEpochRetriesFailedPublication) {
+  ASSERT_TRUE(segment_->migrate_fts_writer().ok());
+  ASSERT_NE(nullptr, segment_->meta()->writing_fts_checkpoint());
+  const auto original = *segment_->meta()->writing_fts_checkpoint();
+  ASSERT_TRUE(segment_->Delete("a").ok());
+  const auto obstacle = path_ + "/manifest.current.pending";
+  ASSERT_TRUE(std::filesystem::create_directory(obstacle));
+  EXPECT_FALSE(segment_->flush().ok());
+  EXPECT_FALSE(versions_->requires_recovery());
+  EXPECT_EQ(original, *segment_->meta()->writing_fts_checkpoint());
+  EXPECT_TRUE(deletes_->is_deleted(100));
+  const auto dir = FileHelper::MakeSegmentPath(path_, segment_->id());
+  EXPECT_FALSE(std::filesystem::exists(
+      FileHelper::MakeWalEpochPath(dir, original.wal_epoch + 1)));
+  ASSERT_TRUE(std::filesystem::remove(obstacle));
+  ASSERT_TRUE(segment_->Delete("b").ok());
+  auto retried = segment_->flush();
+  ASSERT_TRUE(retried.ok()) << retried.message();
+  EXPECT_EQ(original.wal_epoch + 1,
+            segment_->meta()->writing_fts_checkpoint()->wal_epoch);
+  auto snapshot = DeleteStore::CreateAndLoad(
+      "fts",
+      FileHelper::MakeFilePath(path_, FileID::DELETE_FILE,
+                               versions_->delete_snapshot_path_suffix()));
+  ASSERT_TRUE(snapshot);
+  EXPECT_TRUE(snapshot->is_deleted(100));
+  EXPECT_TRUE(snapshot->is_deleted(101));
+
+  // The same publication failure after finishing a forward block must fence
+  // further writes. The descriptor and the WAL still name the last commit.
+  const auto committed = *segment_->meta()->writing_fts_checkpoint();
+  insert("new", "gamma");
+  ASSERT_TRUE(std::filesystem::create_directory(obstacle));
+  EXPECT_FALSE(segment_->flush().ok());
+  EXPECT_TRUE(versions_->requires_recovery());
+  EXPECT_EQ(committed, *segment_->meta()->writing_fts_checkpoint());
+  EXPECT_TRUE(std::filesystem::exists(
+      FileHelper::MakeWalEpochPath(dir, committed.wal_epoch)));
+  ASSERT_TRUE(std::filesystem::remove(obstacle));
+}
+
 TEST_P(FtsSegmentPublicationTest, RecoveryFencePrecedesAllWritePreparation) {
   versions_->mark_requires_recovery();
   Doc doc;

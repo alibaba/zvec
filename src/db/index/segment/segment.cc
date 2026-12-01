@@ -372,7 +372,6 @@ class SegmentImpl : public Segment,
   Status prepare_fts_document(Doc &doc);
   Status migrate_fts_writer() override;
   Status copy_checkpoint(const std::string &destination) override;
-  Status prepare_fts_checkpoint(uint64_t epoch);
   void publish_fts_checkpoint();
   void preserve_fts_checkpoint();
   Status insert_vector_indexer(Doc &doc);
@@ -390,7 +389,9 @@ class SegmentImpl : public Segment,
   Status open_wal_file();
   Status check_writable() const;
   Status append_wal(const Doc &doc);
-  Status update_version(uint32_t delete_snapshot_path_suffix);
+  Status update_version(uint32_t delete_snapshot_path_suffix,
+                        std::optional<FtsWritingDescriptor> next_checkpoint);
+  Status flush_checkpoint_indexes();
   Status flush_checkpoint(bool durable);
   Status sync_checkpoint(uint32_t delete_suffix = UINT32_MAX,
                          bool immutable = false);
@@ -2784,14 +2785,32 @@ Status SegmentImpl::flush_checkpoint(bool durable) {
   }
 
   if (wal_file_ == nullptr || !wal_file_->has_record()) {
-    return durable ? sync_checkpoint() : Status::OK();
+    if (durable) {
+      auto status = flush_checkpoint_indexes();
+      CHECK_RETURN_STATUS(status);
+      return sync_checkpoint();
+    }
+    return Status::OK();
   }
 
   const auto *root = segment_meta_->writing_fts_checkpoint();
   const uint64_t epoch = root ? root->wal_epoch : 0;
+  bool committed = false;
+  // Early returns from an insert-triggered checkpoint have no outer flush
+  // maintenance pass. Close native handles and release candidate owners first.
+  AILEGO_DEFER([&] {
+    if (!committed && version_manager_) {
+      version_manager_->fts_retirement()->retry();
+    }
+  });
+  std::optional<FtsWritingDescriptor> next_checkpoint;
   fts::FtsFileOwner::Pointer next_owner, old_owner, delete_candidate;
   WalFilePtr next_wal;
   if (epoch) {
+    if (!writing_fts_) {
+      return Status::FailedPrecondition(
+          "FTS run checkpoint requires a writing index");
+    }
     auto next = NextWalEpoch(seg_path_, epoch);
     if (!next) {
       return next.error();
@@ -2809,18 +2828,12 @@ Status SegmentImpl::flush_checkpoint(bool durable) {
     }
     // Run encoding retains its source rows on failure. Complete it while the
     // current forward block, WAL and manifest still support reads and retries.
-    auto prepared = prepare_fts_checkpoint(*next);
-    CHECK_RETURN_STATUS(prepared);
-  }
-  bool committed = false;
-  // Once the next descriptor is installed and forward components start
-  // flushing, a failed V2 checkpoint cannot keep accepting writes against
-  // partially advanced state. Reopen uses the committed descriptor and WAL.
-  AILEGO_DEFER([&]() {
-    if (epoch && !committed) {
-      version_manager_->mark_requires_recovery();
+    auto prepared = writing_fts_->checkpoint(*next);
+    if (!prepared) {
+      return prepared.error();
     }
-  });
+    next_checkpoint = std::move(*prepared);
+  }
 
   if (wal_file_) {
     if (wal_file_->flush() != 0) {
@@ -2829,47 +2842,10 @@ Status SegmentImpl::flush_checkpoint(bool durable) {
     }
   }
 
-  Status s;
-
-  if (memory_store_) {
-    s = memory_store_->flush();
-    CHECK_RETURN_STATUS(s);
-  }
-
-  // flush scalar indexer
-  if (invert_indexers_) {
-    s = invert_indexers_->flush();
-    CHECK_RETURN_STATUS(s);
-  }
-
-  // flush FTS indexers
-  if (has_fts_) {
-    s = flush_fts_indexers();
-    CHECK_RETURN_STATUS(s);
-  }
-
-  // flush vector indexer
-  for (const auto &indexer : memory_vector_indexers_) {
-    if (indexer.second) {
-      s = indexer.second->flush();
-      CHECK_RETURN_STATUS(s);
-    }
-  }
-
-  // flush quant vector indexer
-  for (const auto &indexer : quant_memory_vector_indexers_) {
-    if (indexer.second) {
-      s = indexer.second->flush();
-      CHECK_RETURN_STATUS(s);
-    }
-  }
-
-  if (id_map_) {
-    s = id_map_->flush();
-    CHECK_RETURN_STATUS(s);
-  }
-
-  auto block = segment_meta_->writing_forward_block().value();
+  // These stores already contain the WAL operations. Syncing them can be
+  // retried with the same epoch, without advancing the forward writer.
+  auto s = flush_checkpoint_indexes();
+  CHECK_RETURN_STATUS(s);
 
   uint32_t delete_snapshot_path_suffix = UINT32_MAX;
   if (delete_store_) {
@@ -2905,7 +2881,40 @@ Status SegmentImpl::flush_checkpoint(bool durable) {
     }
   }
 
-  if (memory_store_ && block.doc_count() != 0) {
+  const auto block = *segment_meta_->writing_forward_block();
+  const bool has_forward_rows = memory_store_ && block.doc_count() != 0;
+  // Arrow can write part of a record batch and vector backends can advance
+  // during flush. Once such a writer starts, recover failures with the old
+  // manifest and WAL. Delete-only epochs leave those writers untouched.
+  AILEGO_DEFER([&] {
+    if (epoch && has_forward_rows && !committed) {
+      version_manager_->mark_requires_recovery();
+    }
+  });
+  if (!epoch || has_forward_rows) {
+    if (memory_store_) {
+      s = memory_store_->flush();
+      CHECK_RETURN_STATUS(s);
+    }
+
+    // flush vector indexer
+    for (const auto &indexer : memory_vector_indexers_) {
+      if (indexer.second) {
+        s = indexer.second->flush();
+        CHECK_RETURN_STATUS(s);
+      }
+    }
+
+    // flush quant vector indexer
+    for (const auto &indexer : quant_memory_vector_indexers_) {
+      if (indexer.second) {
+        s = indexer.second->flush();
+        CHECK_RETURN_STATUS(s);
+      }
+    }
+  }
+
+  if (has_forward_rows) {
     // update segment meta with memory components
     finishing_memory_block_ = true;
     s = finish_memory_components();
@@ -2925,7 +2934,6 @@ Status SegmentImpl::flush_checkpoint(bool durable) {
   if (epoch) {
     old_owner = version_manager_->fts_retirement()->track(
         FileHelper::MakeWalEpochPath(seg_path_, epoch), false, false);
-    old_owner->register_bytes(wal_file_->size_bytes());
   }
   if (durable || epoch) {
     s = sync_checkpoint(delete_snapshot_path_suffix);
@@ -2933,7 +2941,7 @@ Status SegmentImpl::flush_checkpoint(bool durable) {
   }
 
   // update version and flush
-  s = update_version(delete_snapshot_path_suffix);
+  s = update_version(delete_snapshot_path_suffix, std::move(next_checkpoint));
   if (!s.ok()) {
     if (delete_candidate && version_manager_->requires_recovery()) {
       delete_candidate->preserve();
@@ -2954,6 +2962,7 @@ Status SegmentImpl::flush_checkpoint(bool durable) {
   if (epoch) {
     publish_fts_checkpoint();
     next_owner->preserve();
+    old_owner->register_bytes(wal_file_->size_bytes());
     wal_file_ = std::move(next_wal);
     wal_sequence_ = 0;
     old_owner->retire();
@@ -5733,21 +5742,23 @@ Status SegmentImpl::finish_memory_components() {
   return Status::OK();
 }
 
-Status SegmentImpl::sync_checkpoint(uint32_t delete_suffix, bool immutable) {
+Status SegmentImpl::flush_checkpoint_indexes() {
   // RocksDB FlushOptions::wait is true. Its completed flush synchronizes SST
   // and manifest dependencies; the shared ID map remains part of this boundary.
-  if (fts_indexer_ && !immutable) {
-    auto status = fts_indexer_->flush();
-    CHECK_RETURN_STATUS(status);
-  }
-  if (invert_indexers_ && !immutable) {
+  auto fts_status = flush_fts_indexers();
+  CHECK_RETURN_STATUS(fts_status);
+  if (invert_indexers_) {
     auto status = invert_indexers_->flush();
     CHECK_RETURN_STATUS(status);
   }
-  if (id_map_ && !immutable) {
+  if (id_map_) {
     auto status = id_map_->flush();
     CHECK_RETURN_STATUS(status);
   }
+  return Status::OK();
+}
+
+Status SegmentImpl::sync_checkpoint(uint32_t delete_suffix, bool immutable) {
   for (const auto &block : segment_meta_->persisted_blocks()) {
     std::string file;
     if (block.type() == BlockType::SCALAR) {
@@ -5786,16 +5797,40 @@ Status SegmentImpl::sync_checkpoint(uint32_t delete_suffix, bool immutable) {
   return DurableFile::SyncDirectory(path_);
 }
 
-Status SegmentImpl::update_version(uint32_t delete_snapshot_path_suffix) {
-  if (version_manager_) {
-    auto candidate = version_manager_->get_current_version();
-    if (delete_snapshot_path_suffix != UINT32_MAX) {
-      candidate.set_delete_snapshot_path_suffix(delete_snapshot_path_suffix);
-    }
+Status SegmentImpl::update_version(
+    uint32_t delete_snapshot_path_suffix,
+    std::optional<FtsWritingDescriptor> next_checkpoint) {
+  if (!version_manager_) {
+    return Status::OK();
+  }
+  auto candidate = version_manager_->get_current_version();
+  if (delete_snapshot_path_suffix != UINT32_MAX) {
+    candidate.set_delete_snapshot_path_suffix(delete_snapshot_path_suffix);
+  }
+  if (!next_checkpoint) {
     candidate.reset_writing_segment_meta(segment_meta_);
     return version_manager_->checkpoint(candidate);
   }
-  return Status::OK();
+  // Serialize the successor epoch in private metadata. The live block keeps
+  // its current epoch until the manifest commits and the WAL is switched.
+  auto metadata = std::make_shared<SegmentMeta>(*segment_meta_);
+  auto &blocks = metadata->persisted_blocks();
+  for (size_t i = 0; i < blocks.size(); ++i) {
+    auto &block = blocks[i];
+    if (block.fts_writing_) {
+      block.set_doc_count(next_checkpoint->row_frontier);
+      block.fts_writing_ = std::move(next_checkpoint);
+      candidate.reset_writing_segment_meta(metadata);
+      auto status = version_manager_->checkpoint(candidate);
+      if (status.ok()) {
+        auto &live = segment_meta_->persisted_blocks()[i];
+        live.set_doc_count(block.doc_count());
+        live.fts_writing_ = std::move(block.fts_writing_);
+      }
+      return status;
+    }
+  }
+  return Status::InternalError("Missing FTS checkpoint block");
 }
 
 BlockID SegmentImpl::allocate_block_id() {
@@ -5914,10 +5949,14 @@ Status SegmentImpl::open_fts_indexers(bool create, bool first_fts) {
       for (const auto &field : collection_schema_->fts_fields()) {
         columns.push_back(field->name());
       }
-      segment_meta_->add_persisted_block(
-          BlockMeta{block_id, BlockType::FTS_INDEX, 0, 0, 0, columns});
-      auto status = prepare_fts_checkpoint(1);
-      CHECK_RETURN_STATUS(status);
+      auto descriptor = writing_fts_->checkpoint(1);
+      if (!descriptor) {
+        return descriptor.error();
+      }
+      BlockMeta block{block_id, BlockType::FTS_INDEX,     0,
+                      0,        descriptor->row_frontier, columns};
+      block.fts_writing_ = std::move(*descriptor);
+      segment_meta_->add_persisted_block(block);
       WalOptions options;
       options.create_new = true;
       options.epoch = 1;
@@ -5926,7 +5965,7 @@ Status SegmentImpl::open_fts_indexers(bool create, bool first_fts) {
           wal_file_->flush() != 0) {
         return Status::InternalError("Cannot create initial FTS WAL epoch");
       }
-      status = DurableFile::SyncDirectory(seg_path_);
+      auto status = DurableFile::SyncDirectory(seg_path_);
       CHECK_RETURN_STATUS(status);
       has_fts_ = true;
       return Status::OK();
@@ -6198,25 +6237,6 @@ Status SegmentImpl::copy_checkpoint(const std::string &destination) {
     CHECK_RETURN_STATUS(status);
   }
   return Status::OK();
-}
-
-Status SegmentImpl::prepare_fts_checkpoint(uint64_t epoch) {
-  if (!writing_fts_) {
-    return Status::FailedPrecondition(
-        "FTS run checkpoint requires a writing index");
-  }
-  for (auto &block : segment_meta_->persisted_blocks()) {
-    if (block.type() == BlockType::FTS_INDEX) {
-      auto descriptor = writing_fts_->checkpoint(epoch);
-      if (!descriptor) {
-        return descriptor.error();
-      }
-      block.set_doc_count(descriptor->row_frontier);
-      block.fts_writing_ = std::move(*descriptor);
-      return Status::OK();
-    }
-  }
-  return Status::InternalError("Missing FTS checkpoint block");
 }
 
 void SegmentImpl::publish_fts_checkpoint() {
