@@ -5653,13 +5653,9 @@ Status SegmentImpl::sync_checkpoint(uint32_t delete_suffix, bool immutable) {
                block.columns().size() == 1) {
       file = FileHelper::MakeQuantizeVectorIndexPath(
           seg_path_, block.columns()[0], block.id());
-    } else if (block.fts_writing_) {
-      for (const auto &run : block.fts_writing_->runs) {
-        auto status = DurableFile::Sync(FileHelper::MakeFtsRunPath(
-            seg_path_, block.id(), run.generation, run.id));
-        CHECK_RETURN_STATUS(status);
-      }
     }
+    // Run files are immutable. PublishPrepared already synced their data
+    // and parent directory before allowing a descriptor to reference them.
     if (!file.empty()) {
       auto status = DurableFile::Sync(file);
       CHECK_RETURN_STATUS(status);
