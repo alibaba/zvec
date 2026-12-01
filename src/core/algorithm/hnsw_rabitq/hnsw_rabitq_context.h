@@ -415,6 +415,10 @@ class HnswRabitqContext : public IndexContext {
     return dc().error();
   }
 
+  int error_code() const {
+    return dc().error_code();
+  }
+
   inline void clear() {
     add_dc_.clear();
     if (ailego_unlikely(this->debugging())) {

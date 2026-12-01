@@ -60,6 +60,63 @@ void HnswRabitqStreamerTest::TearDown() {
   ailego::FileHelper::RemovePath(dir_.c_str());
 }
 
+TEST_F(HnswRabitqStreamerTest, TestBuildRejectsFailedNeighborReads) {
+  class NeighborReadEntity final : public HnswRabitqStreamerEntity {
+   public:
+    using HnswRabitqStreamerEntity::HnswRabitqStreamerEntity;
+    const Neighbors get_neighbors(level_t, node_id_t) const override {
+      return fail ? Neighbors() : Neighbors(0, &empty);
+    }
+    int update_neighbors(
+        level_t, node_id_t,
+        const std::vector<std::pair<node_id_t, ResultRecord>> &) override {
+      return 0;
+    }
+    void add_neighbor(level_t, node_id_t, uint32_t, node_id_t) override {}
+    void update_ep_and_level(node_id_t ep, level_t level) override {
+      HnswRabitqEntity::update_ep_and_level(ep, level);
+    }
+    bool fail{true};
+    node_id_t empty{0};
+  };
+  IndexStreamer::Stats stats;
+  auto entity = std::make_shared<NeighborReadEntity>(stats);
+  entity->set_use_key_info_map(false);
+  entity->set_l0_neighbor_cnt(4);
+  entity->set_upper_neighbor_cnt(2);
+  entity->set_ef_construction(8);
+  *entity->mutable_doc_cnt() = 2;
+  auto metric = IndexFactory::CreateMetric("SquaredEuclidean");
+  ASSERT_EQ(0, metric->init(*index_meta_ptr_, ailego::Params()));
+  auto provider =
+      std::make_shared<MultiPassIndexProvider<IndexMeta::DT_FP32>>(dim);
+  NumericalVector<float> row(dim);
+  std::fill(row.begin(), row.end(), 0.0f);
+  ASSERT_TRUE(provider->emplace(0, row));
+  ASSERT_TRUE(provider->emplace(1, row));
+  HnswRabitqContext ctx(dim, metric, entity);
+  ctx.set_min_scan_limit(64);
+  ctx.set_max_scan_limit(64);
+  ASSERT_EQ(0, ctx.init(HnswRabitqContext::kStreamerContext));
+  ctx.set_provider(provider);
+  HnswRabitqAlgorithm algorithm(*entity);
+  // Exercise both the upper entry search and the base-layer search. A valid
+  // empty list still has a header; a failed read has no data at all.
+  for (level_t max_level : {0, 1}) {
+    entity->update_ep_and_level(0, max_level);
+    ctx.clear();
+    ctx.reset_query(row.data());
+    entity->fail = true;
+    ASSERT_EQ(0, algorithm.add_node(1, 0, &ctx));
+    EXPECT_EQ(IndexError_ReadData, ctx.error_code());
+    ctx.clear();
+    ctx.reset_query(row.data());
+    entity->fail = false;
+    ASSERT_EQ(0, algorithm.add_node(1, 0, &ctx));
+    EXPECT_EQ(0, ctx.error_code());
+  }
+}
+
 TEST_F(HnswRabitqStreamerTest, TestFirstUpperNeighbor) {
   IndexStreamer::Stats stats;
   HnswRabitqStreamerEntity entity(stats);
