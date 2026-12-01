@@ -482,22 +482,29 @@ bool FtsReadBudget::try_acquire(size_t bytes) {
   return true;
 }
 
-Result<std::shared_ptr<void>> FtsReadBudget::reserve(size_t bytes) {
+Result<std::shared_ptr<void>> FtsReadBudget::reserve(size_t bytes) try {
+  auto owner = shared_from_this();
   if (!try_acquire(bytes)) {
     return tl::make_unexpected(Exhausted());
   }
-  return std::shared_ptr<void>(
-      this, [owner = shared_from_this(), bytes](void *) {
-        owner->used_.fetch_sub(bytes, std::memory_order_relaxed);
-      });
+  return std::shared_ptr<void>(this, [owner = std::move(owner), bytes](void *) {
+    owner->used_.fetch_sub(bytes, std::memory_order_relaxed);
+  });
+} catch (const std::bad_alloc &) {
+  // shared_ptr calls its deleter if allocating the control block fails.
+  return tl::make_unexpected(Exhausted());
 }
 
 Result<std::shared_ptr<FtsContainerReader::Lease>> FtsContainerReader::reserve(
-    size_t bytes) {
+    size_t bytes) try {
+  auto lease = std::make_shared<Lease>(shared_from_this(), 0);
   if (!budget_->try_acquire(bytes)) {
     return tl::make_unexpected(Exhausted());
   }
-  return std::make_shared<Lease>(shared_from_this(), bytes);
+  lease->bytes = bytes;
+  return lease;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(Exhausted());
 }
 
 Result<FtsContainerReader::Pointer> FtsContainerReader::Open(
@@ -552,7 +559,7 @@ Result<FtsContainerReader::Pointer> FtsContainerReader::Open(
   }
   std::string bytes(meta_section->data_size(), '\0');
   if (meta_section->fetch(0, bytes.data(), bytes.size()) != bytes.size()) {
-    return tl::make_unexpected(IoError());
+    return tl::make_unexpected(StorageError(meta_section->read_error()));
   }
   auto metadata = format::DecodeMetadata(bytes);
   if (!metadata) {
@@ -602,7 +609,7 @@ Status FtsContainerReader::verify_chunk(const format::SectionMetadata &meta,
   if (checksums_->read(checksum_offset, checksums, kChecksumPage) !=
           kChecksumPage ||
       checksums.data() == nullptr) {
-    return IoError();
+    return StorageError(checksums_->read_error());
   }
   const auto *data = static_cast<const char *>(checksums.data());
   format::Sha256 directory_hash;
@@ -761,31 +768,14 @@ Result<FtsReadRange> FtsContainerReader::read_range(
   if (!range.segment_) {
     return tl::make_unexpected(Corrupt());
   }
-  // Retain the conservative range allowance for native page alignment and
-  // buffer-mode bypass scratch. Explicit verification also reads a checksum
-  // page within this allowance; normal queries only pin the requested data.
-  const size_t page =
-      std::max<size_t>(metadata_.layout_granule, ailego::kVectorPageSize);
-  const size_t overhead = 4 * std::max(page, kChecksumPage);
-  uint64_t scratch;
-  if (buffer_pool_) {
-    // A native-page window can span several checksum chunks while remaining
-    // a single pinned backend page. Only physical page crossings need a copy.
-    uint64_t within = range.segment_->data_offset() % ailego::kVectorPageSize +
-                      offset % ailego::kVectorPageSize;
-    if (within >= ailego::kVectorPageSize) {
-      within -= ailego::kVectorPageSize;
-    }
-    scratch = length <= ailego::kVectorPageSize - within ? 0 : length;
-  } else {
-    const uint64_t first = offset / metadata_.layout_granule;
-    const uint64_t last = (offset + length - 1) / metadata_.layout_granule;
-    scratch = first == last ? 0 : length;
-  }
-  if (scratch > std::numeric_limits<size_t>::max() - overhead) {
+  // mmap borrows a view, even for cross-page ranges. Buffer reads may pin
+  // a page or allocate an aligned copy of the requested bytes on bypass.
+  const size_t page = ailego::kVectorPageSize;
+  if (length > SIZE_MAX - page - sizeof(FtsReadRange)) {
     return tl::make_unexpected(Exhausted());
   }
-  auto lease = reserve(overhead + static_cast<size_t>(scratch));
+  const size_t data_bytes = buffer_pool_ ? ((length - 1) / page + 1) * page : 0;
+  auto lease = reserve(sizeof(FtsReadRange) + data_bytes);
   if (!lease) {
     return tl::make_unexpected(lease.error());
   }
@@ -795,9 +785,16 @@ Result<FtsReadRange> FtsContainerReader::read_range(
   if (range.segment_->read(static_cast<size_t>(offset), range.block_,
                            static_cast<size_t>(length)) != length ||
       range.block_.data() == nullptr) {
-    return tl::make_unexpected(IoError());
+    return tl::make_unexpected(StorageError(range.segment_->read_error()));
   }
   if (verify) {
+    // Verification holds one checksum block at a time, independently of the
+    // returned view. The temporary reservation ends before the caller resumes.
+    const size_t checksum_bytes = ((kChecksumPage - 1) / page + 1) * page;
+    auto checksum_lease = budget_->reserve(buffer_pool_ ? checksum_bytes : 0);
+    if (!checksum_lease) {
+      return tl::make_unexpected(checksum_lease.error());
+    }
     std::string_view bytes(static_cast<const char *>(range.block_.data()),
                            length);
     uint64_t chunk = offset / granule;

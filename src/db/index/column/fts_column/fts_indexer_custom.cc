@@ -29,12 +29,6 @@ namespace {
 
 using Identity = fts::format::Identity;
 
-// Shared range admission for this container, not an allocation or a process
-// RSS limit. Multi-term/concurrent queries retain independent posting, skip
-// and doclen pages; 1 MiB admits too few on hosts with 16 KiB native pages.
-// Backend cache and verified copies remain charged to the global pool.
-constexpr size_t kReaderRangeBudget = 64 * 1024 * 1024;
-
 Result<Identity> NewIdentity() {
   // Reuse RocksDB's portable UUID provider. Hash to fixed-width opaque bytes;
   // the exclusive reservation below also prevents accidental path reuse.
@@ -260,8 +254,8 @@ Result<FtsIndexer::Ptr> FtsIndexer::PrepareGeneration(
     // rename with uncertain directory sync is safe to discard here.
     return tl::make_unexpected(published.status);
   }
-  auto prepared =
-      OpenCustomFile(candidate, fields, final_path, final_owner, true);
+  auto prepared = OpenCustomFile(candidate, fields, final_path, final_owner,
+                                 retirement->read_budget(), true);
   if (prepared) {
     (*prepared)->spool_stats_ = workspace->stats();
   }
@@ -436,12 +430,14 @@ Result<FtsIndexer::Ptr> FtsIndexer::OpenCustom(
   }
   const auto path = CustomPath(target);
   return OpenCustomFile(target, fields, path,
-                        retirement->track(path, false, false), false);
+                        retirement->track(path, false, false),
+                        retirement->read_budget(), false);
 }
 
 Result<FtsIndexer::Ptr> FtsIndexer::OpenCustomFile(
     const CustomTarget &target, const FieldSchemaPtrList &fields,
-    const std::string &path, fts::FtsFileOwner::Pointer owner, bool candidate) {
+    const std::string &path, fts::FtsFileOwner::Pointer owner,
+    const std::shared_ptr<fts::FtsReadBudget> &budget, bool candidate) {
   auto status = ValidateFields(target, fields);
   if (!status.ok() || !target.block.fts_base_) {
     return tl::make_unexpected(
@@ -454,8 +450,8 @@ Result<FtsIndexer::Ptr> FtsIndexer::OpenCustomFile(
     return tl::make_unexpected(
         Status::NotSupported("Unsupported custom FTS descriptor"));
   }
-  auto container = fts::FtsContainerReader::Open(path, target.enable_mmap,
-                                                 kReaderRangeBudget, owner);
+  auto container =
+      fts::FtsContainerReader::Open(path, target.enable_mmap, budget, owner);
   if (!container) {
     return tl::make_unexpected(container.error());
   }

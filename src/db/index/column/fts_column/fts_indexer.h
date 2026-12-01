@@ -178,11 +178,10 @@ class FtsIndexer {
   Status open(const FieldSchemaPtrList &fts_fields, bool create,
               bool read_only);
 
-  static Result<Ptr> OpenCustomFile(const CustomTarget &target,
-                                    const FieldSchemaPtrList &fields,
-                                    const std::string &path,
-                                    fts::FtsFileOwner::Pointer owner,
-                                    bool candidate);
+  static Result<Ptr> OpenCustomFile(
+      const CustomTarget &target, const FieldSchemaPtrList &fields,
+      const std::string &path, fts::FtsFileOwner::Pointer owner,
+      const std::shared_ptr<fts::FtsReadBudget> &budget, bool candidate);
 
   using FieldBuilder = std::function<Result<fts::format::FieldMetadata>(
       fts::format::FieldMetadata, fts::FtsContainerWriter *, uint32_t)>;

@@ -403,7 +403,7 @@ VersionManager::VersionManager(const std::string &path,
       current_version_(initial_version.clone()),
       version_id_(version_id),
       fts_retirement_(fts::FtsRetirementQueue::ForDirectory(path)),
-      fts_read_budget_(std::make_shared<fts::FtsReadBudget>(64u << 20)),
+      fts_read_budget_(fts_retirement_->read_budget()),
       fts_write_budget_(std::make_shared<fts::FtsWriteBudget>()) {}
 
 void VersionManager::pin_publication(Version *version, uint32_t manifest_id) {

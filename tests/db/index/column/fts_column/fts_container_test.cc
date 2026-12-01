@@ -420,7 +420,7 @@ TEST_F(FtsContainerTest, SectionWindowsReuseNativePagesAcrossChecksumChunks) {
       EXPECT_FALSE((*reader)->read(UINT64_MAX, 1));
       // One native window fits the ordinary one-page range allowance, even
       // when it contains multiple wire-format checksum chunks.
-      const size_t charge = 4 * std::max<size_t>(page, 4128);
+      const size_t charge = sizeof(FtsReadRange) + (mmap ? 0 : page);
       auto bounded = FtsContainerReader::Open(path_, mmap, charge);
       ASSERT_TRUE(bounded);
       auto window = FtsSectionReader::Open(*bounded, "field.0.postings");
@@ -435,7 +435,8 @@ TEST_F(FtsContainerTest, SectionWindowsReuseNativePagesAcrossChecksumChunks) {
 TEST_F(FtsContainerTest, BypassAndConcurrentRangeBudgetAreBounded) {
   ASSERT_EQ(0, ailego::MemoryLimitPool::get_instance().init(0));
   for (bool mmap : {false, true}) {
-    const size_t charge = 4 * std::max<size_t>(ailego::kVectorPageSize, 4128);
+    const size_t charge =
+        sizeof(FtsReadRange) + (mmap ? 0 : ailego::kVectorPageSize);
     auto reader = FtsContainerReader::Open(path_, mmap, charge);
     ASSERT_TRUE(reader);
     auto first = (*reader)->read("field.0.postings", 0, 100);
@@ -454,8 +455,13 @@ TEST_F(FtsContainerTest, BypassAndConcurrentRangeBudgetAreBounded) {
 
 TEST_F(FtsContainerTest, RunRangeBudgetIsSharedAcrossContainers) {
   for (bool mmap : {false, true}) {
-    auto budget = std::make_shared<FtsReadBudget>(
-        4 * std::max<size_t>(ailego::kVectorPageSize, 4128));
+    auto directory = FtsRetirementQueue::ForDirectory(path_);
+    auto budget = directory->read_budget();
+    EXPECT_EQ(budget, FtsRetirementQueue::ForDirectory(path_)->read_budget());
+    const size_t charge =
+        sizeof(FtsReadRange) + (mmap ? 0 : ailego::kVectorPageSize);
+    auto occupied = budget->reserve((64u << 20) - charge);
+    ASSERT_TRUE(occupied);
     auto first = FtsContainerReader::Open(path_, mmap, budget, {});
     auto second = FtsContainerReader::Open(path_, mmap, budget, {});
     ASSERT_TRUE(first && second);

@@ -26,6 +26,7 @@
 namespace zvec::fts {
 
 class FtsRetirementQueue;
+class FtsReadBudget;
 
 // Pin this owner inside the storage/context, after arranging destruction so
 // native file handles close BEFORE its last reference is released.
@@ -81,6 +82,9 @@ class FtsRetirementQueue
   // Acquire the pin before creating or replacing a file at a reusable name.
   // Register an enclosing directory before tracking any of its children.
   FtsFileOwner::Pointer track(std::string path, bool directory, bool candidate);
+  const std::shared_ptr<FtsReadBudget> &read_budget() const {
+    return read_budget_;
+  }
   size_t retry();
   size_t pending() const;
   uint64_t uncheckpointed_bytes() const {
@@ -92,13 +96,14 @@ class FtsRetirementQueue
 
  private:
   friend class FtsFileOwner;
-  explicit FtsRetirementQueue(Hook hook) : hook_(std::move(hook)) {}
+  explicit FtsRetirementQueue(Hook hook);
   void release(FtsFileOwner *owner);
   struct Tracked {
     std::weak_ptr<FtsFileOwner> owner;
     FtsFileOwner *identity;
   };
   Hook hook_;
+  const std::shared_ptr<FtsReadBudget> read_budget_;
   mutable std::mutex mutex_;
   std::list<FtsFileOwner::Entry> pending_;
   std::unordered_map<std::string, Tracked> owners_;

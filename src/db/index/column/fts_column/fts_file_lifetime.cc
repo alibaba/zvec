@@ -15,8 +15,13 @@
 #include "fts_file_lifetime.h"
 #include <filesystem>
 #include <zvec/ailego/utility/file_helper.h>
+#include "fts_container.h"
 
 namespace zvec::fts {
+
+FtsRetirementQueue::FtsRetirementQueue(Hook hook)
+    : hook_(std::move(hook)),
+      read_budget_(std::make_shared<FtsReadBudget>(64u << 20)) {}
 
 FtsFileOwner::FtsFileOwner(std::shared_ptr<FtsRetirementQueue> queue,
                            std::string path, bool directory, bool candidate)
