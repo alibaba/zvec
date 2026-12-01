@@ -287,30 +287,29 @@ Result<std::unique_ptr<FtsSectionReader>> FtsSectionReader::Open(
     return tl::make_unexpected(
         Status::InvalidArgument("Missing FTS container"));
   }
-  for (const auto &metadata : container->metadata().sections) {
-    if (metadata.name == section) {
-      std::unique_ptr<FtsSectionReader> reader(new FtsSectionReader);
-      reader->owner_ = std::move(container);
-      reader->name_ = section;
-      reader->size_ = metadata.length;
-      reader->window_granule_ = reader->owner_->metadata().layout_granule;
-      if (reader->owner_->buffer_pool_) {
-        // Only paged reads need the physical origin. Storage::get creates a
-        // segment handle, so avoid a throwaway handle for every mapped cursor.
-        const auto physical = reader->owner_->storage_->get(section);
-        if (!physical) {
-          return tl::make_unexpected(
-              Status::InternalError("Missing FTS section storage: ", section));
-        }
-        reader->window_granule_ = ailego::kVectorPageSize;
-        reader->section_page_offset_ =
-            physical->data_offset() % ailego::kVectorPageSize;
-      }
-      return reader;
-    }
+  const auto *metadata = container->find_section(section);
+  if (!metadata) {
+    return tl::make_unexpected(
+        Status::InternalError("Missing FTS section: ", section));
   }
-  return tl::make_unexpected(
-      Status::InternalError("Missing FTS section: ", section));
+  std::unique_ptr<FtsSectionReader> reader(new FtsSectionReader);
+  reader->owner_ = std::move(container);
+  reader->name_ = section;
+  reader->size_ = metadata->length;
+  reader->window_granule_ = reader->owner_->metadata().layout_granule;
+  if (reader->owner_->buffer_pool_) {
+    // Only paged reads need the physical origin. Storage::get creates a
+    // segment handle, so avoid a throwaway handle for every mapped cursor.
+    const auto physical = reader->owner_->storage_->get(section);
+    if (!physical) {
+      return tl::make_unexpected(
+          Status::InternalError("Missing FTS section storage: ", section));
+    }
+    reader->window_granule_ = ailego::kVectorPageSize;
+    reader->section_page_offset_ =
+        physical->data_offset() % ailego::kVectorPageSize;
+  }
+  return reader;
 }
 
 Result<std::string_view> FtsSectionReader::refill(uint64_t offset,

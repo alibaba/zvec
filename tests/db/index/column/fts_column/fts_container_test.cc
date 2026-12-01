@@ -292,6 +292,43 @@ class FtsContainerTest : public FtsWorkspaceTest {
   std::string payload_;
 };
 
+TEST_F(FtsContainerTest, FullSectionDirectoryPreservesOrderAndScanLookups) {
+  auto dumper = core::IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, dumper->create(path_));
+  auto writer = FtsContainerWriter::Create(dumper, 4096, workspace_);
+  ASSERT_TRUE(writer);
+  for (size_t i = 0; i < format::kMaxSections; ++i) {
+    std::string name = "s" + std::to_string(i);
+    ASSERT_TRUE((*writer)->begin_section(name).ok());
+    ASSERT_TRUE((*writer)->append(name).ok());
+    ASSERT_TRUE((*writer)->end_section().ok());
+    if (i == format::kMaxSections - 2) {
+      EXPECT_EQ(StatusCode::INVALID_ARGUMENT,
+                (*writer)->begin_section("s0").code());
+    }
+  }
+  format::Metadata meta;
+  meta.base_id[0] = 1;
+  ASSERT_TRUE((*writer)->finish(meta).ok());
+  for (bool mmap : {false, true}) {
+    auto reader = FtsContainerReader::Open(path_, mmap, 64u << 20);
+    ASSERT_TRUE(reader);
+    for (const auto &view : {*reader, (*reader)->scan_view()}) {
+      ASSERT_EQ(format::kMaxSections, view->metadata().sections.size());
+      for (size_t i : {size_t{0}, format::kMaxSections - 1}) {
+        std::string name = "s" + std::to_string(i);
+        EXPECT_EQ(name, view->metadata().sections[i].name);
+        auto data = view->read(name, 0, name.size());
+        ASSERT_TRUE(data);
+        EXPECT_EQ(name, data->view());
+      }
+      auto missing = view->read("absent", 0, 0);
+      ASSERT_FALSE(missing);
+      EXPECT_EQ(StatusCode::NOT_FOUND, missing.error().code());
+    }
+  }
+}
+
 TEST_F(FtsContainerTest, RetiredFileSurvivesUntilLastRangeReleasesStorage) {
   auto queue = FtsRetirementQueue::Create();
   for (bool mmap : {false, true}) {

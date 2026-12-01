@@ -137,10 +137,8 @@ Status FtsContainerWriter::begin_section(const std::string &name) {
   if (name.size() > 256 || sections_.size() >= format::kMaxSections) {
     return Exhausted();
   }
-  for (const auto &section : sections_) {
-    if (section.name == name) {
-      return Status::InvalidArgument("Duplicate FTS section name");
-    }
+  if (!section_names_.insert(name).second) {
+    return Status::InvalidArgument("Duplicate FTS section name");
   }
   active_name_ = name;
   section_length_ = 0;
@@ -447,8 +445,10 @@ Result<FtsContainerReader::Pointer> FtsContainerReader::Open(
   }
   reader->metadata_digest_ = metadata_hash.digest();
   reader->metadata_ = std::move(*metadata);
+  reader->section_by_name_.reserve(reader->metadata_.sections.size());
   uint64_t checksum_count = 0;
   for (const auto &section : reader->metadata_.sections) {
+    reader->section_by_name_.emplace(section.name, &section);
     if (section.length > std::numeric_limits<size_t>::max()) {
       return tl::make_unexpected(
           Status::NotSupported("FTS section exceeds platform size"));
@@ -470,6 +470,14 @@ Result<FtsContainerReader::Pointer> FtsContainerReader::Open(
     return tl::make_unexpected(Corrupt());
   }
   return reader;
+}
+
+const format::SectionMetadata *FtsContainerReader::find_section(
+    std::string_view name) const {
+  const auto &index =
+      scan_base_ ? scan_base_->section_by_name_ : section_by_name_;
+  const auto it = index.find(name);
+  return it == index.end() ? nullptr : it->second;
 }
 
 struct FtsContainerReader::ChecksumDirectory {
@@ -619,11 +627,8 @@ Result<FtsReadRange> FtsContainerReader::scan_range(const std::string &section,
   std::lock_guard lock(scan_windows_->mutex);
   for (auto &window : scan_windows_->sections) {
     if (window.name.empty()) {
-      const auto &sections = scan_base_->metadata_.sections;
-      auto found =
-          std::find_if(sections.begin(), sections.end(),
-                       [&](const auto &item) { return item.name == section; });
-      if (found == sections.end()) {
+      const auto *found = find_section(section);
+      if (!found) {
         return tl::make_unexpected(
             Status::NotFound("Missing FTS scan section"));
       }
@@ -677,13 +682,7 @@ Result<FtsReadRange> FtsContainerReader::read(const std::string &section_name,
 Result<FtsReadRange> FtsContainerReader::read_range(
     const std::string &section_name, uint64_t offset, uint64_t length,
     bool verify) {
-  const format::SectionMetadata *meta = nullptr;
-  for (const auto &section : metadata_.sections) {
-    if (section.name == section_name) {
-      meta = &section;
-      break;
-    }
-  }
+  const auto *meta = find_section(section_name);
   if (!meta) {
     return tl::make_unexpected(Status::NotFound("FTS section not found"));
   }

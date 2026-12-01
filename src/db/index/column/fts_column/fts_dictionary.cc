@@ -52,12 +52,11 @@ Status NotFound() {
 
 Result<uint64_t> SectionLength(const FtsContainerReader &container,
                                const std::string &name) {
-  for (const auto &section : container.metadata().sections) {
-    if (section.name == name) {
-      return section.length;
-    }
+  const auto *section = container.find_section(name);
+  if (!section) {
+    return tl::make_unexpected(Corrupt());
   }
-  return tl::make_unexpected(Corrupt());
+  return section->length;
 }
 
 }  // namespace
