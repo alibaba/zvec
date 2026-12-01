@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -24,6 +25,7 @@
 #include "db/index/segment/segment.h"
 #include "db/index/segment/segment_helper.h"
 #include "db/index/segment/segment_manager.h"
+#include "db/index/storage/memory_forward_store.h"
 #include "db/index/storage/wal/wal_file.h"
 #include "../column/fts_column/fts_workspace_test.h"
 
@@ -650,6 +652,137 @@ TEST_P(FtsSegmentPublicationTest, FirstOptimizeMergesLargeLegacyPostingTables) {
   EXPECT_EQ(
       (std::set<std::string>{"999", "1000"}),
       (std::set<std::string>{hits->at(0)->pk_ref(), hits->at(1)->pk_ref()}));
+}
+
+using FtsLegacyFieldMergeTest = fts::FtsWorkspaceTest;
+
+TEST_F(FtsLegacyFieldMergeTest, FirstOptimizeMergesPeaksInDifferentFields) {
+  ASSERT_EQ(0, ailego::MemoryLimitPool::get_instance().init(64u << 20));
+  const auto path = workspace_->directory() + "/legacy";
+  const std::array<std::string, 2> fields{"title", "body"};
+  auto schema = std::make_shared<CollectionSchema>("field_peaks");
+  for (const auto &name : fields) {
+    ASSERT_TRUE(schema
+                    ->add_field(std::make_shared<FieldSchema>(
+                        name, DataType::STRING, true,
+                        std::make_shared<FtsIndexParams>("whitespace")))
+                    .ok());
+  }
+  const CollectionOptions options{false, true};
+  auto collection = internal::CreateLegacyFtsCollection(path, *schema, options);
+  ASSERT_TRUE(collection) << collection.error().message();
+  ASSERT_TRUE((*collection)->close().ok());
+  collection->reset();
+  constexpr size_t term_bytes = 32u << 20;
+  {
+    auto versions = VersionManager::Recovery(path);
+    ASSERT_TRUE(versions) << versions.error().message();
+    const auto initial = (*versions)->get_current_version();
+    auto ids = IDMap::CreateAndOpen(
+        schema->name(),
+        FileHelper::MakeFilePath(path, FileID::ID_FILE,
+                                 initial.id_map_path_suffix()),
+        false, false);
+    ASSERT_TRUE(ids);
+    auto deletions = std::make_shared<DeleteStore>(schema->name());
+    const SegmentOptions segment_options{false, true, 64u << 20};
+    auto opened = Segment::Open(path, *schema, *initial.writing_segment_meta(),
+                                ids, deletions, *versions, segment_options);
+    ASSERT_TRUE(opened) << opened.error().message();
+    auto writing = std::move(*opened);
+    for (const auto &name : fields) {
+      // Prepare a real one-row packed posting and its exact positions with
+      // the legacy writer. The archived term is larger than today's WAL limit.
+      Doc row;
+      row.set_pk(name);
+      row.set(name, std::string("seed"));
+      ASSERT_TRUE(writing->insert(row).ok());
+      ASSERT_TRUE(writing->dump().ok());
+      auto column = writing->get_fts_indexer(name);
+      ASSERT_TRUE(column);
+      auto *ctx = column->ctx();
+      std::string old_key = "seed", long_key;
+      long_key.reserve(term_bytes + 5);
+      long_key.assign(term_bytes, 'x');
+      for (auto *cf : {column->postings_cf(), column->positions_cf()}) {
+        std::string value;
+        ASSERT_TRUE(ctx->db_->Get(ctx->read_opts_, cf, old_key, &value).ok());
+        ASSERT_TRUE(ctx->db_->Put(ctx->write_opts_, cf, long_key, value).ok());
+        ASSERT_TRUE(ctx->db_->Delete(ctx->write_opts_, cf, old_key).ok());
+        if (cf == column->postings_cf()) {
+          // The positions key adds a NUL delimiter and local row zero.
+          old_key.append(5, '\0');
+          long_key.append(5, '\0');
+        }
+      }
+      ASSERT_TRUE(ctx->flush().ok());
+      column.reset();
+      writing->remove_writing_forward_block();
+      auto meta = writing->meta();
+      const auto &blocks = meta->persisted_blocks();
+      auto scalar = std::find_if(
+          blocks.begin(), blocks.end(),
+          [](const auto &block) { return block.type() == BlockType::SCALAR; });
+      ASSERT_NE(scalar, blocks.end());
+      const auto forward =
+          FileHelper::MakeForwardBlockPath(path, meta->id(), scalar->id());
+      auto next = Segment::CreateAndOpen(path, *schema, meta->id() + 1,
+                                         meta->max_doc_id() + 1, ids, deletions,
+                                         *versions, segment_options);
+      ASSERT_TRUE(next) << next.error().message();
+      writing = std::move(*next);
+      long_key.resize(term_bytes);
+      row.set(name, std::move(long_key));
+      // Store exactly the text indexed above, with the original PK and DocID.
+      MemForwardStore rows(schema, forward, FileFormat::IPC);
+      ASSERT_TRUE(rows.open().ok());
+      ASSERT_TRUE(rows.insert(row).ok());
+      ASSERT_TRUE(rows.close().ok());
+      auto version = (*versions)->get_current_version();
+      ASSERT_TRUE(version.add_persisted_segment_meta(meta).ok());
+      version.reset_writing_segment_meta(writing->meta());
+      version.set_next_segment_id(writing->id() + 1);
+      ASSERT_TRUE((*versions)->apply(version).ok());
+      ASSERT_TRUE((*versions)->flush().ok());
+    }
+    ASSERT_TRUE(ids->flush().ok());
+  }
+  collection = Collection::Open(path, options);
+  ASSERT_TRUE(collection) << collection.error().message();
+  auto check_fields = [&] {
+    SearchQuery query;
+    query.topk_ = 2;
+    query.output_fields_ = std::vector<std::string>{};
+    FtsClause clause;
+    clause.match_string_ = std::string(term_bytes, 'x');
+    query.target_.clause_ = std::move(clause);
+    for (const auto &name : fields) {
+      query.target_.field_name_ = name;
+      auto hits = (*collection)->query(query);
+      ASSERT_TRUE(hits) << hits.error().message();
+      ASSERT_EQ(1u, hits->size());
+      EXPECT_EQ(name, hits->front()->pk_ref());
+    }
+  };
+  ASSERT_NO_FATAL_FAILURE(check_fields());
+  auto status = (*collection)->optimize();
+  ASSERT_TRUE(status.ok()) << status.message();
+  ASSERT_TRUE((*collection)->close().ok());
+  collection->reset();
+  auto recovered = VersionManager::Recovery(path);
+  ASSERT_TRUE(recovered) << recovered.error().message();
+  const auto version = (*recovered)->get_current_version();
+  ASSERT_EQ(1u, version.persisted_segment_metas().size());
+  EXPECT_EQ(2u, version.persisted_segment_metas().front()->doc_count());
+  const auto &blocks =
+      version.persisted_segment_metas().front()->persisted_blocks();
+  EXPECT_TRUE(std::any_of(blocks.begin(), blocks.end(), [](const auto &block) {
+    return block.fts_base_.has_value();
+  }));
+  collection = Collection::Open(path, options);
+  ASSERT_TRUE(collection) << collection.error().message();
+  ASSERT_NO_FATAL_FAILURE(check_fields());
+  ASSERT_TRUE((*collection)->destroy().ok());
 }
 
 TEST_P(FtsSegmentPublicationTest, VectorReplacementWaitsForOldSegment) {

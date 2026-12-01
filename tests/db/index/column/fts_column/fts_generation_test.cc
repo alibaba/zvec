@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -989,6 +990,32 @@ TEST(FtsMergeBudgetTest, ProbesOnlyConflictingBoundsOnce) {
   group = {};
   EXPECT_TRUE(group.add(unreadable));
   EXPECT_EQ(1, failed_scans);
+}
+
+TEST(FtsMergeBudgetTest, AFieldCanStillRefineAnInputAfterAnotherFieldSplits) {
+  const auto largest = fts::FtsSourceWorkspaceBound(false);
+  const auto small = fts::kFtsLegacyCursorWorkspace + 128;
+  int probes = 0;
+  // A heap-backed function, like a probe owning a RocksDB field handle, is
+  // transferred by a move even on libraries that copy trivial small closures.
+  std::array<uint64_t, 16> measured{small};
+  auto measure = [measured, &probes] {
+    ++probes;
+    return measured.front();
+  };
+  fts::FtsCompactionBudget::Estimate narrow{largest, measure};
+  fts::FtsCompactionBudget first, second;
+  fts::FtsCompactionBudget::Estimate wide{largest, {}};
+  ASSERT_TRUE(second.add(wide));
+  ASSERT_TRUE(first.add(narrow));
+  EXPECT_FALSE(second.add(wide));
+  EXPECT_EQ(0, probes);
+  // The same segment starts a new group after the second field rejected it.
+  first = {};
+  ASSERT_TRUE(first.add(narrow));
+  fts::FtsCompactionBudget::Estimate next{small, {}};
+  EXPECT_TRUE(first.add(next));
+  EXPECT_EQ(1, probes);
 }
 
 TEST_F(FtsGenerationTest, ManySmallSourcesFitTheMergeWorkspace) {

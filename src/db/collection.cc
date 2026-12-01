@@ -1671,6 +1671,9 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
   size_t current_physical_doc_count = 0;
   size_t current_live_doc_count = 0;
   bool custom_fts = schema->has_fts_field();
+  const auto is_legacy_fts = [](const BlockMeta &block) {
+    return block.type() == BlockType::FTS_INDEX && !block.fts_base_;
+  };
   for (auto &segment : segments) {
     current_physical_doc_count += segment->doc_count();
     current_live_doc_count += segment->doc_count(filter);
@@ -1685,38 +1688,50 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
   auto max_doc_count_per_segment = schema->max_doc_count_per_segment();
 
   std::vector<Segment::Ptr> current_group;
-  fts::FtsCompactionBudget fts_budget;
   const auto fts_fields = schema->fts_fields();
+  std::vector<fts::FtsCompactionBudget> field_budgets;
+  std::vector<fts::FtsCompactionBudget::Estimate> estimates;
+  auto add_to_group = [&] {
+    // Custom sources cost the same for every field. Keep one budget until
+    // the first legacy source, then carry the common charges into each field.
+    if (field_budgets.empty()) {
+      field_budgets.resize(estimates.size());
+    } else if (field_budgets.size() < estimates.size()) {
+      const auto common = field_budgets.front();
+      field_budgets.resize(estimates.size(), common);
+    }
+    for (size_t i = 0; i < field_budgets.size(); ++i) {
+      auto &estimate = estimates.size() == 1 ? estimates.front() : estimates[i];
+      if (!field_budgets[i].add(estimate)) {
+        return false;
+      }
+    }
+    return true;
+  };
   current_physical_doc_count = 0;
   current_live_doc_count = 0;
 
   for (const auto &seg : segments) {
     const auto seg_physical_doc_count = seg->doc_count();
     const auto seg_live_doc_count = seg->doc_count(filter);
-    fts::FtsCompactionBudget::Estimate workspace{};
     if (custom_fts) {
       const auto &blocks = seg->meta()->persisted_blocks();
       const bool legacy =
-          std::any_of(blocks.begin(), blocks.end(), [](const BlockMeta &block) {
-            return block.type() == BlockType::FTS_INDEX && !block.fts_base_;
-          });
-      workspace.bytes = fts::FtsSourceWorkspaceBound(!legacy);
+          std::any_of(blocks.begin(), blocks.end(), is_legacy_fts);
       if (legacy && !fts_fields.empty()) {
-        // Each field is merged separately. Refine the SST-only upper bound
-        // from live posting lengths only if the group otherwise needs
-        // splitting.
-        auto largest_field = [seg, &fts_fields](auto field_workspace) {
-          uint64_t largest = 0;
-          for (const auto &field : fts_fields) {
-            largest = std::max(
-                largest, field_workspace(seg->get_fts_indexer(field->name())));
-          }
-          return largest;
-        };
-        workspace.bytes = largest_field(fts::LegacyFtsWorkspaceBound);
-        workspace.measure = [largest_field] {
-          return largest_field(fts::MeasureLegacyFtsWorkspace);
-        };
+        // Refine only the SST bound of a field whose budget would split the
+        // group. Other fields need no dictionary scan for that decision.
+        estimates.resize(fts_fields.size());
+        for (size_t i = 0; i < fts_fields.size(); ++i) {
+          auto field = seg->get_fts_indexer(fts_fields[i]->name());
+          auto &estimate = estimates[i];
+          estimate.bytes = fts::LegacyFtsWorkspaceBound(field);
+          estimate.measure = [field] {
+            return fts::MeasureLegacyFtsWorkspace(field);
+          };
+        }
+      } else {
+        estimates.assign(1, {fts::FtsSourceWorkspaceBound(!legacy), {}});
       }
     }
     // Do not scan a dictionary to join segments that must split by row count.
@@ -1726,7 +1741,7 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
             : current_physical_doc_count + seg_physical_doc_count;
     const bool rows_full =
         !current_group.empty() && group_rows > max_doc_count_per_segment;
-    if (rows_full || (custom_fts && !fts_budget.add(workspace))) {
+    if (rows_full || !add_to_group()) {
       SegmentTask::Ptr task;
       bool skip_task{false};
       if (purge_deleted_docs) {
@@ -1747,12 +1762,10 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
             nullptr, !options_.enable_mmap_, concurrency});
       }
       current_group.clear();
-      fts_budget = {};
-      if (custom_fts) {
-        // A single source's validated format bound always fits. Reuse any
-        // measurement made when testing this source against the previous group.
-        (void)fts_budget.add(workspace);
-      }
+      // A split discards all tentative field charges. Every field of one
+      // source fits a fresh group, using any measurements just made.
+      field_budgets.clear();
+      (void)add_to_group();
       current_physical_doc_count = 0;
       current_live_doc_count = 0;
       if (!skip_task) {
@@ -1795,7 +1808,7 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
         continue;
       }
       for (const auto &block : segment->meta()->persisted_blocks()) {
-        if (block.type() == BlockType::FTS_INDEX && !block.fts_base_) {
+        if (is_legacy_fts(block)) {
           tasks.push_back(SegmentTask::CreateRewriteFtsTask({segment, {}}));
           break;
         }

@@ -142,7 +142,9 @@ bool FtsCompactionBudget::add(Estimate &input) {
     fits = budget_.add(input.bytes);
   }
   if (fits && input.measure) {
-    pending_.push_back(std::move(input));
+    // A later field can still split this group. Keep the unmeasured probe
+    // on the input so the next group can refine its bound if necessary.
+    pending_.push_back(input);
   }
   return fits;
 }
