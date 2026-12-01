@@ -466,6 +466,74 @@ TEST_P(FtsSegmentPublicationTest, VectorReplacementWaitsForOldSegment) {
 }
 
 TEST_P(FtsSegmentPublicationTest,
+       VectorDdlKeepsOccupiedNameAndReleasesPriorField) {
+  CollectionSchema schema = schema_;
+  Doc doc;
+  doc.set_pk("two-vectors");
+  doc.set("text", std::string("beta"));
+  for (const auto *field : {"left", "right"}) {
+    schema.add_field(std::make_shared<FieldSchema>(
+        field, DataType::VECTOR_FP32, 4, false,
+        std::make_shared<HnswIndexParams>(MetricType::L2)));
+    doc.set<std::vector<float>>(field, std::vector<float>(4, 1.0f));
+  }
+  auto writer = Segment::CreateAndOpen(
+      path_, schema, 2, 200, ids_, deletes_, versions_,
+      SegmentOptions{false, GetParam(), 64 * 1024 * 1024});
+  ASSERT_TRUE(writer);
+  ASSERT_TRUE((*writer)->insert(doc).ok());
+  auto sealed = (*writer)->prepare_fts_seal();
+  ASSERT_TRUE(sealed);
+  auto version = versions_->get_current_version();
+  version.set_schema(schema);
+  ASSERT_TRUE(version.add_persisted_segment_meta(sealed->metadata).ok());
+  ASSERT_TRUE(versions_->commit(version).ok());
+  (*writer)->publish_fts_seal(std::move(*sealed));
+  auto source = Segment::Open(path_, schema, *(*writer)->meta(), ids_, deletes_,
+                              versions_, SegmentOptions{true, GetParam()});
+  ASSERT_TRUE(source);
+  BlockID next = 0;
+  for (const auto &block : (*source)->meta()->persisted_blocks()) {
+    next = std::max(next, BlockID(block.id() + 1));
+  }
+  std::vector<std::string> occupied;
+  std::vector<std::string> first;
+  for (const auto *field : {"left", "right"}) {
+    occupied.push_back(
+        FileHelper::MakeVectorIndexPath(path_, field, 2, next + 1));
+    first.push_back(FileHelper::MakeVectorIndexPath(path_, field, 2, next));
+    ASSERT_TRUE(DurableFile::Replace(occupied.back(), "keep").status.ok());
+  }
+  auto failed = SegmentTask::CreateCreateVectorIndexTask(
+      {*source, "", nullptr, 1, versions_->fts_retirement()});
+  EXPECT_FALSE(SegmentHelper::Execute(failed).ok());
+  auto &partial = std::get<CreateVectorIndexTask>(failed->task_info());
+  EXPECT_EQ(1u, partial.output_file_owners_.size());
+  EXPECT_TRUE(partial.output_vector_indexers_.empty());
+  failed.reset();
+  versions_->fts_retirement()->retry();
+  for (const auto &path : first) {
+    EXPECT_FALSE(std::filesystem::exists(path));
+  }
+  for (const auto &path : occupied) {
+    std::string contents;
+    std::ifstream(path) >> contents;
+    EXPECT_EQ("keep", contents);
+  }
+
+  auto drop = SegmentTask::CreateDropVectorIndexTask({*source, "left", true});
+  ASSERT_TRUE(SegmentHelper::Execute(drop).ok());
+  const auto &dropped = std::get<DropVectorIndexTask>(drop->task_info());
+  EXPECT_NE(nullptr, dropped.candidate_);
+  EXPECT_TRUE(dropped.output_vector_indexers_.empty());
+  ASSERT_TRUE(schema.drop_index("left").ok());
+  auto reader =
+      Segment::Open(path_, schema, *dropped.output_segment_meta_, ids_,
+                    deletes_, versions_, SegmentOptions{true, GetParam()});
+  ASSERT_TRUE(reader) << reader.error().message();
+}
+
+TEST_P(FtsSegmentPublicationTest,
        FailedVectorCommitDiscardsCandidateAndUncertainCommitPreservesIt) {
   CollectionSchema schema = schema_;
   schema.add_field(std::make_shared<FieldSchema>(
@@ -495,6 +563,9 @@ TEST_P(FtsSegmentPublicationTest,
         {source, "", nullptr, 1, versions_->fts_retirement()});
     ASSERT_TRUE(SegmentHelper::Execute(task).ok());
     auto &built = std::get<CreateVectorIndexTask>(task->task_info());
+    ASSERT_FALSE(built.output_file_owners_.empty());
+    EXPECT_TRUE(built.output_vector_indexers_.empty());
+    EXPECT_TRUE(built.output_quant_vector_indexers_.empty());
     auto candidate = Segment::Open(
         path_, schema, *built.output_segment_meta_, ids_, deletes_, versions_,
         SegmentOptions{true, GetParam(), 64 * 1024 * 1024});

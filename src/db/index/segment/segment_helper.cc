@@ -28,6 +28,7 @@
 #include <zvec/db/type.h>
 #include "core/algorithm/hnsw_rabitq/rabitq_params.h"
 #include "db/common/constants.h"
+#include "db/common/durable_file.h"
 #include "db/common/file_helper.h"
 #include "db/common/global_resource.h"
 #include "db/common/rocksdb_context.h"
@@ -1125,11 +1126,40 @@ Status SegmentHelper::ExecuteCreateVectorIndexTask(
   // Also own completed fields when a later field fails. Reopened candidates
   // share these pins; only a successful or uncertain commit preserves files.
   if (task.retirement_) {
-    for (const auto *indexers :
+    for (auto *indexers :
          {&task.output_vector_indexers_, &task.output_quant_vector_indexers_}) {
       for (const auto &entry : *indexers) {
         task.output_file_owners_.push_back(task.retirement_->track(
             entry.second->index_file_path(), false, true));
+      }
+      // Durable publication opens the committed files through the new segment.
+      // Only the owners and manifest metadata need to survive this task.
+      if (task.durable_) {
+        for (const auto &entry : *indexers) {
+          auto closed = entry.second->close();
+          if (closed.ok() && status.ok()) {
+            closed = DurableFile::Sync(entry.second->index_file_path());
+          }
+          if (status.ok()) {
+            status = closed;
+          }
+        }
+        indexers->clear();
+      }
+    }
+  } else if (!status.ok()) {
+    // A standalone task has no collection queue to reclaim earlier fields.
+    std::vector<std::string> files;
+    for (auto *indexers :
+         {&task.output_vector_indexers_, &task.output_quant_vector_indexers_}) {
+      for (const auto &entry : *indexers) {
+        files.push_back(entry.second->index_file_path());
+      }
+      indexers->clear();
+    }
+    for (const auto &path : files) {
+      if (!FileHelper::RemoveFile(path)) {
+        LOG_WARN("Cannot remove incomplete vector index %s", path.c_str());
       }
     }
   }
@@ -1145,10 +1175,17 @@ Status SegmentHelper::ExecuteCreateScalarIndexTask(
 }
 
 Status SegmentHelper::ExecuteDropVectorIndexTask(DropVectorIndexTask &task) {
-  return task.input_segment_->drop_vector_index(
+  auto status = task.input_segment_->drop_vector_index(
       task.column_to_drop_vector_index_, &task.output_segment_meta_,
       &task.output_vector_indexers_,
       task.durable_ ? &task.candidate_ : nullptr);
+  if (!task.durable_ && task.retirement_ &&
+      !task.output_vector_indexers_.empty()) {
+    const auto &output = task.output_vector_indexers_.begin()->second;
+    task.candidate_ =
+        task.retirement_->track(output->index_file_path(), false, true);
+  }
+  return status;
 }
 
 Status SegmentHelper::ExecuteDropScalarIndexTask(DropScalarIndexTask &task) {

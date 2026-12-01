@@ -97,12 +97,14 @@ struct CreateVectorIndexTask {
   CreateVectorIndexTask(const Segment::Ptr &input_segment,
                         const std::string &column_to_build_vector_index,
                         const IndexParams::Ptr &index_params, int concurrency,
-                        fts::FtsRetirementQueue::Pointer retirement = {})
+                        fts::FtsRetirementQueue::Pointer retirement = {},
+                        bool durable = true)
       : input_segment_(input_segment),
         column_to_build_vector_index_(column_to_build_vector_index),
         index_params_(index_params),
         concurrency_(concurrency),
-        retirement_(std::move(retirement)) {}
+        retirement_(std::move(retirement)),
+        durable_(retirement_ && durable) {}
 
   void preserve_files() const {
     for (const auto &owner : output_file_owners_) {
@@ -116,6 +118,7 @@ struct CreateVectorIndexTask {
   IndexParams::Ptr index_params_;
   int concurrency_;
   fts::FtsRetirementQueue::Pointer retirement_;
+  bool durable_;
 
   // output
   // Declared before the indexers so files are removed after their handles
@@ -131,15 +134,18 @@ struct CreateVectorIndexTask {
 struct DropVectorIndexTask {
   DropVectorIndexTask(const Segment::Ptr &input_segment,
                       const std::string &column_to_drop_vector_index,
-                      bool durable = false)
+                      bool durable = false,
+                      fts::FtsRetirementQueue::Pointer retirement = {})
       : input_segment_(input_segment),
         column_to_drop_vector_index_(column_to_drop_vector_index),
-        durable_(durable) {}
+        durable_(durable),
+        retirement_(std::move(retirement)) {}
 
   Segment::Ptr input_segment_;
   std::string column_to_drop_vector_index_;
 
   bool durable_;
+  fts::FtsRetirementQueue::Pointer retirement_;
   // Release private files after all mutable handles close.
   fts::FtsFileOwner::Pointer candidate_;
 

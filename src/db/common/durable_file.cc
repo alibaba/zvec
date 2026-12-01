@@ -87,6 +87,25 @@ DurableFile::Outcome DurableFile::PublishNew(const std::string &prepared,
   return Publish(prepared, destination, hook, false);
 }
 
+Status DurableFile::InstallNew(const std::string &prepared,
+                               const std::string &destination) {
+  if (ailego::FileHelper::RenameNoReplace(prepared, destination)) {
+    return Status::OK();
+  }
+#if !defined(_WIN32) && !defined(_WIN64)
+  // Some POSIX filesystems lack exclusive rename. Linking the inode installs
+  // a fresh name atomically; the private workspace still owns the source.
+  std::error_code error;
+  std::filesystem::create_hard_link(
+      ailego::FileHelper::PathFromUtf8(prepared),
+      ailego::FileHelper::PathFromUtf8(destination), error);
+  if (!error) {
+    return Status::OK();
+  }
+#endif
+  return IoError("Publish new file", destination);
+}
+
 DurableFile::Outcome DurableFile::Publish(const std::string &prepared,
                                           const std::string &destination,
                                           const Hook &hook, bool replace) {
@@ -108,18 +127,9 @@ DurableFile::Outcome DurableFile::Publish(const std::string &prepared,
     return {status, false};
   }
   if (!replace) {
-    if (!ailego::FileHelper::RenameNoReplace(prepared, destination)) {
-#if defined(_WIN32) || defined(_WIN64)
-      return {IoError("Publish new file", destination), false};
-#else
-      // Some POSIX filesystems lack exclusive rename. Linking the synced
-      // inode installs a fresh name atomically; the workspace owns the source.
-      std::error_code error;
-      std::filesystem::create_hard_link(source, target, error);
-      if (error) {
-        return {IoError("Publish new file", destination), false};
-      }
-#endif
+    status = InstallNew(prepared, destination);
+    if (!status.ok()) {
+      return {status, false};
     }
   } else {
 #if defined(_WIN32) || defined(_WIN64)

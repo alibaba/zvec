@@ -52,6 +52,11 @@ class DurableFile {
                             const std::string &destination,
                             const Hook &hook = {});
 
+  // Claim a fresh filename for a closed private file. The caller owns
+  // source cleanup and chooses the file and directory sync boundary.
+  static Status InstallNew(const std::string &prepared,
+                           const std::string &destination);
+
   static Status Sync(const std::string &path);
 
   // Used to finish a full-storage checkpoint before its manifest commit.

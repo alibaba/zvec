@@ -1760,18 +1760,16 @@ Result<VectorColumnIndexer::Ptr> SegmentImpl::merge_vector_indexer(
     const std::string &index_file_path, const FieldSchema &field,
     const std::vector<VectorColumnIndexer::Ptr> &source_indexers,
     int concurrency) {
-  // Before a task can own its output, a failed open/merge/flush must remove
-  // this private file after the indexer releases its handles.
-  auto file = version_manager_ ? version_manager_->fts_retirement()->track(
-                                     index_file_path, false, true)
-                               : fts::FtsRetirementQueue::Create()->track(
-                                     index_file_path, false, true);
-  VectorColumnIndexer::Ptr vector_indexer =
-      std::make_shared<VectorColumnIndexer>(index_file_path, field);
-
-  vector_column_params::ReadOptions options{options_.enable_mmap_, true};
-
-  auto s = vector_indexer->open(options);
+  // Build privately: a failed open or merge must never remove an existing
+  // file at the requested block ID.
+  auto workspace = fts::FtsTempDirectory::Create(seg_path_);
+  if (!workspace) {
+    return tl::make_unexpected(workspace.error());
+  }
+  const auto pending =
+      ailego::FileHelper::PathJoin((*workspace)->path(), "vector.proxima");
+  auto writer = std::make_shared<VectorColumnIndexer>(pending, field);
+  auto s = writer->open({options_.enable_mmap_, true});
   CHECK_RETURN_STATUS_EXPECTED(s);
   vector_column_params::MergeOptions merge_options;
   if (concurrency == 0) {
@@ -1782,13 +1780,30 @@ Result<VectorColumnIndexer::Ptr> SegmentImpl::merge_vector_indexer(
     merge_options.write_concurrency = concurrency;
   }
   // Keep tombstoned vectors: forward rows are unchanged.
-  s = vector_indexer->merge(source_indexers, nullptr, merge_options);
+  s = writer->merge(source_indexers, nullptr, merge_options);
   CHECK_RETURN_STATUS_EXPECTED(s);
-  s = vector_indexer->flush();
+  s = writer->close();
   CHECK_RETURN_STATUS_EXPECTED(s);
+  writer.reset();
 
-  file->preserve();
-  return vector_indexer;
+  s = DurableFile::InstallNew(pending, index_file_path);
+  CHECK_RETURN_STATUS_EXPECTED(s);
+  // The exclusive installation established ownership. Roll back an incomplete
+  // publication only after the reader has released its native handles.
+  bool complete = false;
+  AILEGO_DEFER([&] {
+    if (!complete && !FileHelper::RemoveFile(index_file_path)) {
+      LOG_WARN("Cannot remove incomplete vector index %s",
+               index_file_path.c_str());
+    }
+  });
+  auto indexer = std::make_shared<VectorColumnIndexer>(index_file_path, field);
+  const bool read_only =
+      version_manager_ && version_manager_->uses_commit_record();
+  s = indexer->open({options_.enable_mmap_, false, read_only});
+  CHECK_RETURN_STATUS_EXPECTED(s);
+  complete = true;
+  return indexer;
 }
 
 Status SegmentImpl::create_vector_index(
@@ -1825,13 +1840,6 @@ Status SegmentImpl::create_vector_index(
 
     std::string index_file_path = FileHelper::MakeVectorIndexPath(
         path_, column, segment_meta_->id(), block_id);
-    if (FileHelper::FileExists(index_file_path)) {
-      LOG_WARN(
-          "Index file[%s] already exists (possible crash residue); cleaning "
-          "and overwriting.",
-          index_file_path.c_str());
-      FileHelper::RemoveFile(index_file_path);
-    }
     auto vector_indexer =
         merge_vector_indexer(index_file_path, *field_with_new_index_params,
                              vector_indexers_[column], concurrency);
@@ -1891,13 +1899,6 @@ Status SegmentImpl::create_vector_index(
 
       std::string index_file_path = FileHelper::MakeVectorIndexPath(
           path_, column, segment_meta_->id(), block_id);
-      if (FileHelper::FileExists(index_file_path)) {
-        LOG_WARN(
-            "Index file[%s] already exists (possible crash residue); cleaning "
-            "and overwriting.",
-            index_file_path.c_str());
-        FileHelper::RemoveFile(index_file_path);
-      }
       auto vector_indexer =
           merge_vector_indexer(index_file_path, *field_with_flat,
                                vector_indexers_[column], concurrency);
@@ -1945,13 +1946,6 @@ Status SegmentImpl::create_vector_index(
     auto quant_block_id = allocate_block_id();
     std::string index_file_path = FileHelper::MakeQuantizeVectorIndexPath(
         path_, column, segment_meta_->id(), quant_block_id);
-    if (FileHelper::FileExists(index_file_path)) {
-      LOG_WARN(
-          "Index file[%s] already exists (possible crash residue); cleaning "
-          "and overwriting.",
-          index_file_path.c_str());
-      FileHelper::RemoveFile(index_file_path);
-    }
     // Reuse insert-time quantized payloads when the quantizer operates on each
     // record independently. This keeps graph construction independent of the
     // configured raw Flat precision. Quantizers requiring full-dataset
@@ -2025,22 +2019,21 @@ Status SegmentImpl::drop_vector_index(
   std::string index_file_path = FileHelper::MakeVectorIndexPath(
       path_, column, segment_meta_->id(), block_id);
 
+  auto indexer = merge_vector_indexer(
+      index_file_path, *field_with_default_index, vector_indexers_[column], 1);
+  if (!indexer) {
+    return indexer.error();
+  }
   if (candidate) {
     *candidate =
         version_manager_->fts_retirement()->track(index_file_path, false, true);
+    auto status = (*indexer)->close();
+    CHECK_RETURN_STATUS(status);
+    status = DurableFile::Sync(index_file_path);
+    CHECK_RETURN_STATUS(status);
+  } else {
+    (*vector_indexers)[column] = std::move(*indexer);
   }
-  auto new_vector_indexer = std::make_shared<VectorColumnIndexer>(
-      index_file_path, *field_with_default_index);
-  vector_column_params::ReadOptions options{options_.enable_mmap_, true};
-
-  auto s = new_vector_indexer->open(options);
-  CHECK_RETURN_STATUS(s);
-  s = new_vector_indexer->merge(vector_indexers_[column], nullptr);
-  CHECK_RETURN_STATUS(s);
-  s = new_vector_indexer->flush();
-  CHECK_RETURN_STATUS(s);
-
-  (*vector_indexers)[column] = new_vector_indexer;
   // The new Flat block replaces both raw and quantized source indexes.
   // Retaining either old block would make the committed manifest reference
   // a file removed by reload_vector_index().

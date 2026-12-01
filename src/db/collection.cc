@@ -1028,9 +1028,8 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_create_vector_index_task(
     if (!segment->vector_index_ready(column, index_params)) {
       tasks.push_back(SegmentTask::CreateCreateVectorIndexTask(
           CreateVectorIndexTask{segment, column, index_params, concurrency,
-                                version_manager_->uses_commit_record()
-                                    ? version_manager_->fts_retirement()
-                                    : nullptr}));
+                                version_manager_->fts_retirement(),
+                                version_manager_->uses_commit_record()}));
     }
   }
   return tasks;
@@ -1242,7 +1241,8 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_drop_vector_index_task(
   for (auto &segment : segments) {
     tasks.emplace_back(
         SegmentTask::CreateDropVectorIndexTask(DropVectorIndexTask{
-            segment, column, version_manager_->uses_commit_record()}));
+            segment, column, version_manager_->uses_commit_record(),
+            version_manager_->fts_retirement()}));
   }
   return tasks;
 }
@@ -1429,6 +1429,14 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     s = version_manager_->apply(new_version);
     CHECK_RETURN_STATUS(s);
 
+    // The live version now references these files, including if its legacy
+    // manifest flush or a later in-place index reload fails.
+    for (const auto &task : tasks) {
+      if (const auto *vector =
+              std::get_if<CreateVectorIndexTask>(&task->task_info())) {
+        vector->preserve_files();
+      }
+    }
     s = version_manager_->flush();
     CHECK_RETURN_STATUS(s);
 
@@ -1665,9 +1673,8 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
             task =
                 SegmentTask::CreateCreateVectorIndexTask(CreateVectorIndexTask{
                     current_group[0], "", nullptr, concurrency,
-                    (custom_fts || version_manager_->uses_commit_record())
-                        ? version_manager_->fts_retirement()
-                        : nullptr});
+                    version_manager_->fts_retirement(),
+                    custom_fts || version_manager_->uses_commit_record()});
             skip_task = current_group[0]->all_vector_index_ready();
           } else {
             // Merge segments while preserving deleted rows.
@@ -1705,9 +1712,8 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
     if (current_group.size() == 1 && !purge_deleted_docs) {
       task = SegmentTask::CreateCreateVectorIndexTask(CreateVectorIndexTask{
           current_group[0], "", nullptr, concurrency,
-          (custom_fts || version_manager_->uses_commit_record())
-              ? version_manager_->fts_retirement()
-              : nullptr});
+          version_manager_->fts_retirement(),
+          custom_fts || version_manager_->uses_commit_record()});
     } else {
       task = SegmentTask::CreateCompactTask(CompactTask{
           path_, schema, current_group, allocate_segment_id_for_tmp_segment(),
