@@ -2303,7 +2303,8 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
               allocate_segment_id(), min_doc_id, id_map_, delete_store_,
               version_manager_,
               SegmentOptions{false, options_.enable_mmap_,
-                             options_.max_buffer_size_}, upgrade_fts);
+                             options_.max_buffer_size_},
+              upgrade_fts);
           if (!next) {
             return tl::make_unexpected(next.error());
           }

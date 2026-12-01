@@ -2824,12 +2824,14 @@ Status SegmentImpl::flush_checkpoint(bool durable) {
   if (delete_store_) {
     if (delete_store_->modified_since_last_flush()) {
       // A failed checkpoint may have left an uncommitted snapshot pinned.
-      // Keep that name private until its last reader or cleanup retry releases it.
+      // Keep that name private until its last reader or cleanup retry releases
+      // it.
       auto suffix = version_manager_->delete_snapshot_path_suffix();
       std::string delete_store_path;
       for (;;) {
         if (suffix >= UINT32_MAX - 1) {
-          return {StatusCode::RESOURCE_EXHAUSTED, "Delete snapshot IDs exhausted"};
+          return {StatusCode::RESOURCE_EXHAUSTED,
+                  "Delete snapshot IDs exhausted"};
         }
         delete_store_path =
             FileHelper::MakeFilePath(path_, FileID::DELETE_FILE, ++suffix);

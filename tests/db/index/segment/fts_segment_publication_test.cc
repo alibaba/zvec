@@ -98,7 +98,8 @@ TEST_P(FtsSegmentPublicationTest, RecoveryFencePrecedesAllWritePreparation) {
   EXPECT_EQ(segment_->upsert(doc).code(), StatusCode::FAILED_PRECONDITION);
   doc.set_pk("missing");
   EXPECT_EQ(segment_->update(doc).code(), StatusCode::FAILED_PRECONDITION);
-  EXPECT_EQ(segment_->Delete("missing").code(), StatusCode::FAILED_PRECONDITION);
+  EXPECT_EQ(segment_->Delete("missing").code(),
+            StatusCode::FAILED_PRECONDITION);
   EXPECT_EQ(segment_->Delete(42).code(), StatusCode::FAILED_PRECONDITION);
 }
 
