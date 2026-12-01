@@ -2070,13 +2070,13 @@ Result<DocPtrList> CollectionImpl::query_unsafe(
   // The immutable single-block dense route already implements search,
   // refinement and score normalization. Reuse it for ordinary Query when no
   // fields/vectors are requested, then materialize the public document result
-  // in one batch. Every other request retains the general engine below.
+  // in one batch. Keep topk == 0 on the general engine for its default limit.
   const bool no_fields = query.output_fields_.has_value()
                              ? query.output_fields_->empty()
                              : schema_->forward_fields().empty();
-  if (options_.read_only_ && !need_sanitize && query.filter_.empty() &&
-      !query.include_vector_ && no_fields && field_schema &&
-      field_schema->is_dense_vector() &&
+  if (options_.read_only_ && query.topk_ > 0 && !need_sanitize &&
+      query.filter_.empty() && !query.include_vector_ && no_fields &&
+      field_schema && field_schema->is_dense_vector() &&
       (field_schema->index_type() == IndexType::HNSW ||
        field_schema->index_type() == IndexType::VAMANA)) {
     const auto it = query_internal_ids_fields_.find(field_name);
