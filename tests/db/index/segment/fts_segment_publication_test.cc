@@ -78,6 +78,17 @@ class FtsSegmentPublicationTest : public testing::TestWithParam<bool> {
   Segment::Ptr segment_;
 };
 
+TEST_P(FtsSegmentPublicationTest, DeleteCheckpointSkipsAnOccupiedSuffix) {
+  const auto previous = versions_->delete_snapshot_path_suffix();
+  const auto occupied =
+      FileHelper::MakeFilePath(path_, FileID::DELETE_FILE, previous + 1);
+  ASSERT_TRUE(DurableFile::Replace(occupied, "old snapshot").status.ok());
+  ASSERT_TRUE(segment_->Delete("a").ok());
+  ASSERT_TRUE(segment_->flush().ok());
+  EXPECT_EQ(previous + 2, versions_->delete_snapshot_path_suffix());
+  EXPECT_EQ(12u, std::filesystem::file_size(occupied));
+}
+
 TEST_P(FtsSegmentPublicationTest, FailedCreateRemovesOnlyOwnedDirectory) {
   auto invalid = schema_;
   invalid.get_field("text")->set_index_params(
