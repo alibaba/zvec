@@ -91,7 +91,11 @@ template <typename T>
 inline typename std::enable_if<
     std::is_enum<T>::value && std::is_convertible<T, int>::value, void>::type
 append_status(std::string &out, T value) {
-  append_status(out, static_cast<int>(value));
+  // Unary plus applies integral promotion, so the value keeps the signedness of
+  // the enum's underlying type: static_cast<int> would render an
+  // ``enum : unsigned`` holding 4000000000 as -294967296.  Promotion is also
+  // what the implicit conversion in the formatter this replaced resolved to.
+  append_status(out, +value);
 }
 
 /// Character literals are ambiguous next to string literals; require `"x"`.
