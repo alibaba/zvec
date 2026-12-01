@@ -78,12 +78,23 @@ DurableFile::Outcome DurableFile::Replace(const std::string &destination,
 DurableFile::Outcome DurableFile::PublishPrepared(
     const std::string &prepared, const std::string &destination,
     const Hook &hook) {
+  return Publish(prepared, destination, hook, true);
+}
+
+DurableFile::Outcome DurableFile::PublishNew(const std::string &prepared,
+                                             const std::string &destination,
+                                             const Hook &hook) {
+  return Publish(prepared, destination, hook, false);
+}
+
+DurableFile::Outcome DurableFile::Publish(const std::string &prepared,
+                                          const std::string &destination,
+                                          const Hook &hook, bool replace) {
   const auto source = ailego::FileHelper::PathFromUtf8(prepared);
   const auto target = ailego::FileHelper::PathFromUtf8(destination);
-  if (source == target || source.parent_path() != target.parent_path()) {
-    return {
-        Status::InvalidArgument("Publication requires distinct sibling paths"),
-        false};
+  if (source == target ||
+      (replace && source.parent_path() != target.parent_path())) {
+    return {Status::InvalidArgument("Invalid publication paths"), false};
   }
   auto status = Before(hook, Stage::kFileSync, destination);
   if (status.ok()) {
@@ -96,22 +107,38 @@ DurableFile::Outcome DurableFile::PublishPrepared(
   if (!status.ok()) {
     return {status, false};
   }
+  if (!replace) {
+    if (!ailego::FileHelper::RenameNoReplace(prepared, destination)) {
 #if defined(_WIN32) || defined(_WIN64)
-  // No cross-volume copy fallback: publication must be an atomic rename.
-  // Use write-through for the rename and flush the parent directory below.
-  if (!::MoveFileExW(source.c_str(), target.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-    // Conservatively retain both versions when the combined rename/flush
-    // operation cannot confirm completion.
-    return {IoError("Rename", destination), true};
-  }
+      return {IoError("Publish new file", destination), false};
 #else
-  std::error_code error;
-  std::filesystem::rename(source, target, error);
-  if (error) {
-    return {IoError("Rename", destination), false};
-  }
+      // Some POSIX filesystems lack exclusive rename. Linking the synced
+      // inode installs a fresh name atomically; the workspace owns the source.
+      std::error_code error;
+      std::filesystem::create_hard_link(source, target, error);
+      if (error) {
+        return {IoError("Publish new file", destination), false};
+      }
 #endif
+    }
+  } else {
+#if defined(_WIN32) || defined(_WIN64)
+    // No cross-volume copy fallback: publication must be an atomic rename.
+    // Use write-through for the rename and flush the parent directory below.
+    if (!::MoveFileExW(source.c_str(), target.c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+      // Conservatively retain both versions when the combined rename/flush
+      // operation cannot confirm completion.
+      return {IoError("Rename", destination), true};
+    }
+#else
+    std::error_code error;
+    std::filesystem::rename(source, target, error);
+    if (error) {
+      return {IoError("Rename", destination), false};
+    }
+#endif
+  }
   status = Before(hook, Stage::kDirectorySync, destination);
   if (!status.ok()) {
     return {status, true};

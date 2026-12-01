@@ -41,6 +41,23 @@ TEST(DurableFileTest, SyncsReadOnlyFiles) {
 }
 #endif
 
+TEST(DurableFileTest, PublishNewNeverReplacesAnotherGeneration) {
+  const std::string root = "publish-new.fixture";
+  const auto scratch = root + "/scratch";
+  std::filesystem::create_directories(scratch);
+  const auto target = root + "/index";
+  const auto source = scratch + "/private";
+  ASSERT_TRUE(DurableFile::Replace(source, "first").status.ok());
+  ASSERT_TRUE(DurableFile::PublishNew(source, target).status.ok());
+  ASSERT_TRUE(DurableFile::Replace(source, "second").status.ok());
+  auto collision = DurableFile::PublishNew(source, target);
+  EXPECT_FALSE(collision.status.ok());
+  EXPECT_FALSE(collision.renamed);
+  EXPECT_EQ(std::filesystem::file_size(target), 5u);
+  EXPECT_EQ(std::filesystem::file_size(source), 6u);
+  EXPECT_TRUE(FileHelper::RemoveDirectory(root));
+}
+
 TEST(DurableFileTest, FailureBeforeRenamePreservesOldAndAfterIsUncertain) {
   const std::string path = "durable.fixture";
   for (auto failure :

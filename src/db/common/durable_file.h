@@ -46,11 +46,22 @@ class DurableFile {
                                  const std::string &destination,
                                  const Hook &hook = {});
 
+  // Publish a fresh immutable file from a private workspace on the same
+  // filesystem. Recovery may discard any leftovers in that workspace.
+  static Outcome PublishNew(const std::string &prepared,
+                            const std::string &destination,
+                            const Hook &hook = {});
+
   static Status Sync(const std::string &path);
 
   // Used to finish a full-storage checkpoint before its manifest commit.
   // Platforms without a verified directory-sync primitive fail closed here.
   static Status SyncDirectory(const std::string &path);
+
+ private:
+  static Outcome Publish(const std::string &prepared,
+                         const std::string &destination, const Hook &hook,
+                         bool replace);
 };
 
 }  // namespace zvec
