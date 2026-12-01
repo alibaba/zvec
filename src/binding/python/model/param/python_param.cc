@@ -456,8 +456,8 @@ Parameters for quantizer configuration.
 Encapsulates quantization-related settings such as enable_rotate.
 For RABITQ, the keyword-only parameters total_bits (1-9), num_clusters (1-65536),
 sample_count (0 uses all vectors), and n_iters configure training.
-For IVF, num_clusters/n_iters train the quantizer independently of the outer
-n_list/n_iters used to partition inverted lists.
+New collection indexes support the RABITQ quantizer with DiskANN. For HNSW or
+IVF, use HnswRabitqIndexParam or IvfRabitqIndexParam.
 For HNSW/IVF PQ, configure subquantizers, code width, FastScan and learned OPQ.
 Quantizer settings must be valid even when PQ or rotation is disabled.
 

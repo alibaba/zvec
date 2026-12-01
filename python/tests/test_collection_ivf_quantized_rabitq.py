@@ -11,7 +11,11 @@ pytestmark = pytest.mark.usefixtures("require_rabitq")
 @pytest.mark.parametrize(
     "metric", [zvec.MetricType.L2, zvec.MetricType.IP, zvec.MetricType.COSINE]
 )
-@pytest.mark.parametrize("integrated", [True, False], ids=["ivf", "legacy"])
+@pytest.mark.parametrize(
+    "integrated",
+    [pytest.param(True, marks=pytest.mark.skip(reason="Disabled in 0.9")), False],
+    ids=["ivf", "legacy"],
+)
 def test_ivf_rabitq_optimize_reopen_and_filter(tmp_path, metric, integrated):
     import random
     import math

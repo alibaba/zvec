@@ -105,7 +105,16 @@ static void test_collection(zvec_index_type_t type, zvec_metric_type_t metric,
   OK(zvec_field_schema_set_index_params(field, p));
   OK(zvec_collection_schema_add_field(schema, field));
   zvec_collection_t *coll = NULL;
-  OK(zvec_collection_create_and_open(path, schema, NULL, &coll));
+  zvec_error_code_t status =
+      zvec_collection_create_and_open(path, schema, NULL, &coll);
+  if (type != ZVEC_INDEX_TYPE_DISKANN) {
+    CHECK(status == ZVEC_ERROR_INVALID_ARGUMENT && coll == NULL);
+    zvec_field_schema_destroy(field);
+    zvec_collection_schema_destroy(schema);
+    zvec_index_params_destroy(p);
+    return;
+  }
+  OK(status);
   CHECK(coll != NULL);
   float query_vector[128];
   uint32_t state = 8121;
@@ -150,22 +159,9 @@ static void test_collection(zvec_index_type_t type, zvec_metric_type_t metric,
   OK(zvec_vector_query_set_field_name(query, "vec"));
   OK(zvec_vector_query_set_query_vector(query, query_vector,
                                         sizeof(query_vector)));
-  if (type == ZVEC_INDEX_TYPE_HNSW) {
-    zvec_hnsw_query_params_t *q =
-        zvec_query_params_hnsw_create(256, 0, false, true);
-    CHECK(q != NULL);
-    OK(zvec_vector_query_set_hnsw_params(query, q));
-    // The query owns q after a successful setter.
-  } else if (type == ZVEC_INDEX_TYPE_DISKANN) {
-    zvec_diskann_query_params_t *q = zvec_query_params_diskann_create(256);
-    CHECK(q != NULL);
-    OK(zvec_vector_query_set_diskann_params(query, q));
-  } else {
-    zvec_ivf_query_params_t *q = zvec_query_params_ivf_create(8, true, 10);
-    CHECK(q != NULL);
-    OK(zvec_vector_query_set_ivf_params(query, q));
-    // The query owns q after a successful setter.
-  }
+  zvec_diskann_query_params_t *q = zvec_query_params_diskann_create(256);
+  CHECK(q != NULL);
+  OK(zvec_vector_query_set_diskann_params(query, q));
   char ids[5][32];
   for (int reopen = 0; reopen < 2; ++reopen) {
     zvec_collection_schema_t *loaded = NULL;

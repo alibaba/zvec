@@ -990,8 +990,9 @@ ZVEC_EXPORT zvec_quantize_type_t ZVEC_CALL
 zvec_index_params_get_quantize_type(const zvec_index_params_t *params);
 
 /**
- * Configure Turbo RaBitQ for an ordinary HNSW, IVF or DiskANN index whose
- * quantize type is RABITQ. total_bits: 1..9; num_clusters: 1..65536; n_iters:
+ * Configure Turbo RaBitQ parameters. New collection indexes support this
+ * quantizer with DiskANN; use HNSW_RABITQ or IVF_RABITQ for HNSW or IVF.
+ * total_bits: 1..9; num_clusters: 1..65536; n_iters:
  * positive; sample_count: nonnegative (0 uses all training vectors). This does
  * not change IVF n_list/n_iters. Invalid inputs leave the parameters unchanged.
  */

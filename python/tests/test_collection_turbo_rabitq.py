@@ -60,7 +60,14 @@ def test_rabitq_parameter_pickle(kind):
 
 
 @pytest.mark.usefixtures("require_rabitq")
-@pytest.mark.parametrize("kind", ["hnsw", "ivf", "diskann"])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        pytest.param("hnsw", marks=pytest.mark.skip(reason="Disabled in 0.9")),
+        pytest.param("ivf", marks=pytest.mark.skip(reason="Disabled in 0.9")),
+        "diskann",
+    ],
+)
 @pytest.mark.parametrize("bits", [3, 9])
 @pytest.mark.parametrize(
     "metric", [zvec.MetricType.L2, zvec.MetricType.IP, zvec.MetricType.COSINE]
@@ -219,7 +226,15 @@ def test_legacy_rabitq_parameter_state(kind):
         assert not restored.quantizer_param.enable_rotate
 
 
-@pytest.mark.parametrize("cls", [zvec.FlatIndexParam, zvec.VamanaIndexParam])
+@pytest.mark.parametrize(
+    "cls",
+    [
+        zvec.FlatIndexParam,
+        zvec.VamanaIndexParam,
+        zvec.HnswIndexParam,
+        zvec.IVFIndexParam,
+    ],
+)
 def test_rabitq_rejects_unsupported_index(tmp_path, cls):
     params = cls(quantize_type=zvec.QuantizeType.RABITQ)
     schema = zvec.CollectionSchema(
@@ -235,6 +250,17 @@ def test_rabitq_rejects_unsupported_index(tmp_path, cls):
     )
     with pytest.raises(Exception, match="RABITQ"):
         zvec.create_and_open(path=str(tmp_path / "invalid"), schema=schema)
+
+    schema = zvec.CollectionSchema(
+        name="existing",
+        vectors=[zvec.VectorSchema("embedding", zvec.DataType.VECTOR_FP32, 128)],
+    )
+    coll = zvec.create_and_open(path=str(tmp_path / "existing"), schema=schema)
+    try:
+        with pytest.raises(Exception, match="RABITQ"):
+            coll.create_index("embedding", params)
+    finally:
+        coll.close()
 
 
 @pytest.mark.usefixtures("require_rabitq")

@@ -41,9 +41,7 @@ def require_rabitq(tmp_path_factory):
                 "vec",
                 zvec.DataType.VECTOR_FP32,
                 64,
-                index_param=zvec.IVFIndexParam(
-                    quantize_type=zvec.QuantizeType.RABITQ, n_list=1
-                ),
+                index_param=zvec.IvfRabitqIndexParam(nlist=1),
             )
         ],
     )

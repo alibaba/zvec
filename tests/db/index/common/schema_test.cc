@@ -1213,35 +1213,29 @@ TEST(FieldSchemaTest, IntegratedRabitqClusterCountBounds) {
           QuantizerParam::ForRabitq(false, 7, clusters, 0));
       FieldSchema field("vector", DataType::VECTOR_FP32, 128, false, params);
       EXPECT_EQ(clusters == 65536, params->validate().ok());
-      EXPECT_EQ(clusters == 65536, field.validate().ok());
+      EXPECT_EQ(clusters == 65536 && params->type() == IndexType::DISKANN,
+                field.validate().ok());
     }
   }
 }
 
-TEST(FieldSchemaTest, GraphRabitqAcceptsDefaultReferenceStorage) {
+TEST(FieldSchemaTest, DiskAnnRabitqAcceptsDefaultReferenceStorage) {
   for (auto metric : {MetricType::L2, MetricType::IP, MetricType::COSINE}) {
     SCOPED_TRACE(static_cast<int>(metric));
-    for (auto type : {IndexType::HNSW, IndexType::DISKANN}) {
-      SCOPED_TRACE(static_cast<int>(type));
-      std::shared_ptr<VectorIndexParams> params;
-      if (type == IndexType::HNSW)
-        params = std::make_shared<HnswIndexParams>(metric);
-      else
-        params = std::make_shared<DiskAnnIndexParams>(metric);
-      params->set_quantize_type(QuantizeType::RABITQ);
-      for (int bits : {1, 3, 9}) {
-        SCOPED_TRACE(bits);
-        params->set_quantizer_param(
-            QuantizerParam::ForRabitq(false, bits, 4, 128, 6));
-        EXPECT_TRUE(params->validate().ok());
-        FieldSchema field("vector", DataType::VECTOR_FP32, 128, false, params);
-        const auto status = field.validate();
-        EXPECT_TRUE(status.ok()) << status.message();
-      }
-      for (auto data_type : {DataType::VECTOR_FP16, DataType::VECTOR_INT8}) {
-        FieldSchema field("vector", data_type, 128, false, params);
-        EXPECT_EQ(field.validate().code(), StatusCode::INVALID_ARGUMENT);
-      }
+    auto params = std::make_shared<DiskAnnIndexParams>(metric);
+    params->set_quantize_type(QuantizeType::RABITQ);
+    for (int bits : {1, 3, 9}) {
+      SCOPED_TRACE(bits);
+      params->set_quantizer_param(
+          QuantizerParam::ForRabitq(false, bits, 4, 128, 6));
+      EXPECT_TRUE(params->validate().ok());
+      FieldSchema field("vector", DataType::VECTOR_FP32, 128, false, params);
+      const auto status = field.validate();
+      EXPECT_TRUE(status.ok()) << status.message();
+    }
+    for (auto data_type : {DataType::VECTOR_FP16, DataType::VECTOR_INT8}) {
+      FieldSchema field("vector", data_type, 128, false, params);
+      EXPECT_EQ(field.validate().code(), StatusCode::INVALID_ARGUMENT);
     }
   }
 }
@@ -1267,7 +1261,7 @@ TEST(FieldSchemaTest, GraphRabitqRejectsInvalidQuantizerSettings) {
     }
     params->set_quantizer_param(QuantizerParam::ForRabitq(false, 3, 4, 0, 6));
     FieldSchema field("vector", DataType::VECTOR_FP32, 128, false, params);
-    EXPECT_TRUE(field.validate().ok());
+    EXPECT_EQ(type == IndexType::DISKANN, field.validate().ok());
   }
 }
 
@@ -1295,55 +1289,48 @@ TEST(FieldSchemaTest, RabitqZeroBitDefaultIsOnlyForDedicatedIndexes) {
   EXPECT_TRUE(ivf.validate().ok());
 }
 
-TEST(FieldSchemaTest, HnswRabitqRequiresFp32ReferenceStorage) {
-  auto params = std::make_shared<HnswIndexParams>(MetricType::L2);
-  params->set_quantize_type(QuantizeType::RABITQ);
-  params->set_quantizer_param(QuantizerParam::ForRabitq(false, 3, 4, 128, 6));
-  for (auto storage : {DataType::UNDEFINED, DataType::VECTOR_FP32,
-                       DataType::VECTOR_FP16, DataType::VECTOR_UINT8}) {
-    SCOPED_TRACE(static_cast<int>(storage));
-    params->set_flat_data_type(storage);
+TEST(FieldSchemaTest, RejectsHnswAndIvfRabitqQuantizer) {
+  for (const auto &params : std::vector<std::shared_ptr<VectorIndexParams>>{
+           std::make_shared<HnswIndexParams>(MetricType::L2),
+           std::make_shared<IVFIndexParams>(MetricType::L2)}) {
+    params->set_quantize_type(QuantizeType::RABITQ);
     FieldSchema field("vector", DataType::VECTOR_FP32, 128, false, params);
-    const bool fp32 =
-        storage == DataType::UNDEFINED || storage == DataType::VECTOR_FP32;
-    EXPECT_EQ(field.validate().ok(), fp32);
+    const auto status = field.validate();
+    EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+    EXPECT_NE(status.message().find("HNSW_RABITQ or IVF_RABITQ"),
+              std::string::npos);
   }
 }
 
-TEST(FieldSchemaTest, IvfIndexSupportsRabitqQuantization) {
+TEST(FieldSchemaTest, IvfRabitqQuantizerParameterValidation) {
   auto params = std::make_shared<IVFIndexParams>(MetricType::L2, 16, 5, false,
                                                  QuantizeType::RABITQ);
   FieldSchema field("vector_field", DataType::VECTOR_FP32, 128, false, params);
-  EXPECT_TRUE(field.validate().ok());
+  EXPECT_FALSE(field.validate().ok());
   EXPECT_TRUE(params->validate().ok());
-  const auto validate_params = [&]() {
-    field.set_index_params(params);
-    return field.validate();
-  };
   QuantizerParam qp;
   qp.set_total_bits(0);
   params->set_quantizer_param(qp);
   EXPECT_FALSE(params->validate().ok());
-  EXPECT_FALSE(validate_params().ok());
   qp.set_total_bits(10);
   params->set_quantizer_param(qp);
-  EXPECT_FALSE(validate_params().ok());
+  EXPECT_FALSE(params->validate().ok());
   qp.set_total_bits(7);
   qp.set_sample_count(-1);
   params->set_quantizer_param(qp);
-  EXPECT_FALSE(validate_params().ok());
+  EXPECT_FALSE(params->validate().ok());
   qp.set_sample_count(0);
   params->set_quantizer_param(qp);
   params->set_n_list(0);
-  EXPECT_FALSE(validate_params().ok());
+  EXPECT_FALSE(params->validate().ok());
   params->set_n_list(16);
   params->set_n_iters(0);
-  EXPECT_FALSE(validate_params().ok());
+  EXPECT_FALSE(params->validate().ok());
   params->set_n_iters(5);
   params->set_use_soar(true);
-  EXPECT_FALSE(validate_params().ok());
+  EXPECT_FALSE(params->validate().ok());
   params->set_use_soar(false);
-  EXPECT_TRUE(validate_params().ok());
+  EXPECT_TRUE(params->validate().ok());
 }
 
 TEST(FieldSchemaTest, IvfRabitqIndexValidationDimensionAndDataTypes) {

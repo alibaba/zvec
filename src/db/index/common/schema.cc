@@ -112,16 +112,14 @@ Status FieldSchema::validate() const {
             IndexTypeCodeBook::AsString(index_params_->type()));
       }
 
-      if (vector_index_params &&
-          vector_index_params->quantize_type() == QuantizeType::RABITQ &&
-          index_params_->type() != IndexType::HNSW &&
-          index_params_->type() != IndexType::IVF &&
+      if (vector_index_params->quantize_type() == QuantizeType::RABITQ &&
           index_params_->type() != IndexType::DISKANN &&
           index_params_->type() != IndexType::HNSW_RABITQ &&
           index_params_->type() != IndexType::IVF_RABITQ) {
         return Status::InvalidArgument(
-            "Invalid schema: RABITQ requires HNSW, IVF, DISKANN, "
-            "HNSW_RABITQ, or IVF_RABITQ");
+            "Invalid schema for field[", name_,
+            "]: RABITQ quantization is only available with DISKANN. "
+            "For HNSW or IVF, use HNSW_RABITQ or IVF_RABITQ.");
       }
 
       if (is_sparse) {

@@ -128,7 +128,8 @@ class ZVEC_API InvertIndexParams : public IndexParams {
  * Quantizer parameters for vector indexes.
  * enable_rotate enables random rotation for INT4/INT8 or learned OPQ for PQ.
  * PQ fields take effect only when quantize_type is PQ.
- * Also configures Turbo RaBitQ training for standard HNSW, IVF, and DiskANN.
+ * Also configures Turbo RaBitQ training for DiskANN. Collection schemas
+ * currently use the dedicated RaBitQ index types for HNSW and IVF.
  */
 class ZVEC_API QuantizerParam {
  public:
