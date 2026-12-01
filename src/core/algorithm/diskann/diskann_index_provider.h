@@ -236,7 +236,7 @@ class DiskAnnIndexProvider : public IndexProvider {
       for (cur_id_ = start_id; cur_id_ < total; ++cur_id_) {
         local_id_ = cur_id_;
         if (include_empty_) {
-          status_ = entity_->read_slot_id(cur_id_, &local_id_);
+          status_ = entity_->read_slot_id(cur_id_, &local_id_, cursor_);
           if (status_ != 0 || local_id_ == kInvalidId) return;
         }
         status_ = entity_->read_key(local_id_, &current_key_);
@@ -253,6 +253,7 @@ class DiskAnnIndexProvider : public IndexProvider {
     mutable std::string vector_buffer_;
     mutable bool data_loaded_{false};
     mutable int status_{0};
+    LegacyDocumentSlotCursor cursor_;
     diskann_id_t cur_id_{0};
     diskann_id_t local_id_{kInvalidId};
     diskann_key_t current_key_{kInvalidKey};

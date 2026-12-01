@@ -89,7 +89,8 @@ class DiskAnnSearcherEntity : public DiskAnnEntity {
   size_t slot_count() const override {
     return slot_count_;
   }
-  int read_slot_id(size_t slot, diskann_id_t *id) const override;
+  int read_slot_id(size_t slot, diskann_id_t *id,
+                   LegacyDocumentSlotCursor &cursor) const override;
   int read_key(diskann_id_t id, diskann_key_t *key) const override;
   int find_id(diskann_key_t key, diskann_id_t *id) const override;
 
@@ -103,6 +104,11 @@ class DiskAnnSearcherEntity : public DiskAnnEntity {
   SegmentPointer vector_segment_{nullptr};
   SegmentPointer key_segment_{nullptr};
   SegmentPointer key_mapping_segment_{nullptr};
+  SegmentPointer physical_slots_;
+  IndexStorage::MemoryBlock physical_slots_buffer_;
+  bool has_external_slots() const {
+    return physical_slots_ || physical_slots_buffer_.data();
+  }
   SegmentPointer entrypoint_segment_{nullptr};
 
   IndexMeta meta_;

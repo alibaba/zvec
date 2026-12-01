@@ -109,6 +109,8 @@ int HnswAlgorithm<EntityType>::search(HnswContext *ctx) const {
   if (ailego_unlikely(ctx->error())) return IndexError_Runtime;
   if (ctx->group_by_search()) {
     expand_neighbors_by_group(ctx);
+  } else {
+    return ctx->pad_search_results();
   }
 
   return ctx->error() ? IndexError_Runtime : 0;

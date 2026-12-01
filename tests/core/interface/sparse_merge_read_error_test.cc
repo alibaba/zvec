@@ -82,6 +82,107 @@ class FailingSparseStreamer : public FlatSparseStreamer {
   bool missing_;
 };
 
+TEST(SparseMergeReadErrorTest, BuildersPropagateProviderReadFailure) {
+  IndexMeta meta(IndexMeta::MT_SPARSE, IndexMeta::DT_FP32);
+  meta.set_metric("InnerProductSparse", 0, ailego::Params());
+  auto source = std::make_shared<UnreadableSparseProvider>();
+  for (bool fp16 : {false, true}) {
+    IndexSparseHolder::Pointer holder = source;
+    IndexMeta output = meta;
+    if (fp16) {
+      auto converter =
+          IndexFactory::CreateConverter("HalfFloatSparseConverter");
+      ASSERT_EQ(0, converter->init(meta, {}));
+      ASSERT_EQ(0, converter->transform(holder));
+      holder = converter->sparse_result();
+      output = converter->meta();
+    }
+    auto graph = IndexFactory::CreateBuilder("HnswSparseBuilder");
+    ASSERT_EQ(0, graph->init(output, {}));
+    EXPECT_EQ(IndexError_ReadData, graph->build(holder));
+    auto flat = IndexFactory::CreateBuilder("FlatSparseBuilder");
+    ASSERT_EQ(0, flat->init(output, {}));
+    ASSERT_EQ(0, flat->build(holder));
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    const std::string path = "test_sparse_builder_read_error";
+    ASSERT_EQ(0, dumper->create(path));
+    EXPECT_EQ(IndexError_ReadData, flat->dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+    std::filesystem::remove_all(path);
+  }
+}
+
+TEST(SparseMergeReadErrorTest, BuildersKeepSlotsAndProvidersCountLiveElements) {
+  IndexMeta meta(IndexMeta::MT_SPARSE, IndexMeta::DT_FP32);
+  meta.set_metric("InnerProductSparse", 0, ailego::Params());
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32);
+  uint32_t dims[]{2, 4};
+  float vals[]{3, 7};
+  for (const std::string type : {"FlatSparse", "HnswSparse"}) {
+    SCOPED_TRACE(type);
+    auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+    const auto path = "test_sparse_builder_slots_" + type;
+    ASSERT_EQ(0, storage->open(path, true));
+    auto source = IndexFactory::CreateStreamer(type + "Streamer");
+    ASSERT_EQ(0, source->init(meta, {}));
+    ASSERT_EQ(0, source->open(storage));
+    auto ctx = source->create_context();
+    ASSERT_EQ(0, source->add_with_id_impl(2, 1, dims, vals, qmeta, ctx));
+    ASSERT_EQ(0, source->reserve_slots(5));
+    auto provider = source->create_sparse_provider();
+    ASSERT_EQ(1U, provider->total_sparse_count());
+    ASSERT_EQ(0, source->add_with_id_impl(1, 2, dims, vals, qmeta, ctx));
+    ASSERT_EQ(0, source->add_with_id_impl(5, 1, dims, vals, qmeta, ctx));
+    ASSERT_EQ(5U, provider->slot_count());
+    EXPECT_EQ(2U, provider->count());
+    EXPECT_EQ(3U, provider->total_sparse_count());
+    EXPECT_EQ(4U, source->create_sparse_provider()->total_sparse_count());
+
+    IndexSparseHolder::Pointer holder = provider;
+    IndexMeta output = meta;
+    if (type == "HnswSparse") {
+      auto converter =
+          IndexFactory::CreateConverter("HalfFloatSparseConverter");
+      ASSERT_EQ(0, converter->init(meta, {}));
+      ASSERT_EQ(0, converter->transform(holder));
+      holder = converter->sparse_result();
+      output = converter->meta();
+    }
+    auto builder = IndexFactory::CreateBuilder(type + "Builder");
+    ASSERT_EQ(0, builder->init(output, {}));
+    ASSERT_EQ(0, builder->train(holder));
+    ASSERT_EQ(0, builder->build(holder));
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, dumper->create(path + ".dump"));
+    ASSERT_EQ(0, builder->dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+    EXPECT_EQ(2U, builder->stats().dumped_count());
+    EXPECT_EQ(5U, builder->slot_count());
+    auto stored = IndexFactory::CreateStorage("MMapFileReadStorage");
+    ASSERT_EQ(0, stored->open(path + ".dump", false));
+    auto searcher = IndexFactory::CreateSearcher(type + "Searcher");
+    ASSERT_EQ(0, searcher->init({}));
+    ASSERT_EQ(0, searcher->load(stored, {}));
+    auto rebuilt = searcher->create_sparse_provider();
+    auto iter = rebuilt->create_slot_iterator();
+    for (uint64_t key :
+         std::vector<uint64_t>{UINT64_MAX, 1, 2, UINT64_MAX, UINT64_MAX}) {
+      ASSERT_TRUE(iter->is_valid());
+      EXPECT_EQ(key, iter->key());
+      iter->next();
+    }
+    EXPECT_FALSE(iter->is_valid());
+    EXPECT_EQ(0, iter->status());
+    EXPECT_EQ(3U, rebuilt->total_sparse_count());
+    ASSERT_EQ(0, searcher->unload());
+    ASSERT_EQ(0, stored->close());
+    ASSERT_EQ(0, source->close());
+    ASSERT_EQ(0, storage->close());
+    std::filesystem::remove_all(path);
+    std::filesystem::remove_all(path + ".dump");
+  }
+}
+
 TEST(SparseMergeReadErrorTest, StopsAtFirstFailureAndCreatesEachProviderOnce) {
   const std::string path = "test_sparse_merge_read_error";
   IndexMeta meta(IndexMeta::MT_SPARSE, IndexMeta::DT_FP32);

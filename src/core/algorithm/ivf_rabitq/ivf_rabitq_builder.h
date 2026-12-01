@@ -34,7 +34,8 @@ class RabitqConverter;
 class IvfRabitqBuilder : public IndexBuilder {
  public:
   size_t slot_count() const override {
-    return mapping_buf_.size();
+    return physical_slots_.empty() ? mapping_buf_.size()
+                                   : physical_slots_.size();
   }
 
   IvfRabitqBuilder();
@@ -91,6 +92,8 @@ class IvfRabitqBuilder : public IndexBuilder {
   std::vector<IvfRabitqClusterMeta> cluster_metas_;
   std::vector<uint64_t> keys_buf_;
   std::vector<uint32_t> mapping_buf_;
+  std::vector<uint32_t> physical_slots_;
+  bool slots_in_key_order_{false};
 };
 
 }  // namespace core

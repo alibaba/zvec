@@ -488,7 +488,7 @@ int HnswSparseStreamer::add_with_id_impl(uint32_t id,
                                    sparse_query_buffer);
 
   ctx->reset_query(sparse_query_buffer.data());
-  ctx->check_need_adjuct_ctx(entity_.slot_count());
+  ctx->check_need_adjuct_ctx(slots);
 
   level_t level = alg_->get_random_level();
   ret =
@@ -575,7 +575,7 @@ int HnswSparseStreamer::add_impl(uint64_t pkey, const uint32_t sparse_count,
                                    sparse_query_buffer);
 
   ctx->reset_query(sparse_query_buffer.data());
-  ctx->check_need_adjuct_ctx(entity_.slot_count());
+  ctx->check_need_adjuct_ctx(slots);
 
   level_t level = alg_->get_random_level();
   node_id_t id;
@@ -740,10 +740,6 @@ int HnswSparseStreamer::search_bf_impl(
       return IndexError_Runtime;
     }
 
-    std::function<std::string(node_id_t)> group_by = [&](node_id_t id) {
-      return ctx->group_by()(entity_.get_key(id));
-    };
-
     for (size_t q = 0; q < count; ++q) {
       std::string sparse_query_buffer;
       SparseUtility::TransSparseFormat(
@@ -754,14 +750,15 @@ int HnswSparseStreamer::search_bf_impl(
       ctx->group_topk_heaps().clear();
 
       for (node_id_t id = 0; id < entity_.doc_cnt(); ++id) {
-        if (entity_.get_key(id) == kInvalidKey) {
-          continue;
-        }
+        key_t key;
+        const int key_status = entity_.read_key(id, &key);
+        if (key_status != 0) return key_status;
+        if (key == kInvalidKey) continue;
 
-        if (!ctx->filter().is_valid() || !ctx->filter()(entity_.get_key(id))) {
+        if (!ctx->filter().is_valid() || !ctx->filter()(key)) {
           dist_t dist = ctx->dist_calculator().dist(id);
 
-          std::string group_id = group_by(id);
+          std::string group_id = ctx->group_by()(key);
 
           auto &topk_heap = ctx->group_topk_heaps()[group_id];
           if (topk_heap.empty()) {
@@ -789,11 +786,12 @@ int HnswSparseStreamer::search_bf_impl(
       ctx->reset_query(sparse_query_buffer.data());
       topk.clear();
       for (node_id_t id = 0; id < entity_.doc_cnt(); ++id) {
-        if (entity_.get_key(id) == kInvalidKey) {
-          continue;
-        }
+        key_t key;
+        const int key_status = entity_.read_key(id, &key);
+        if (key_status != 0) return key_status;
+        if (key == kInvalidKey) continue;
 
-        if (!filter.is_valid() || !filter(entity_.get_key(id))) {
+        if (!filter.is_valid() || !filter(key)) {
           dist_t dist = ctx->dist_calculator().dist(id);
           topk.emplace(id, dist);
         }
@@ -864,10 +862,6 @@ int HnswSparseStreamer::search_bf_by_p_keys_impl(
       return IndexError_Runtime;
     }
 
-    std::function<std::string(node_id_t)> group_by = [&](node_id_t id) {
-      return ctx->group_by()(entity_.get_key(id));
-    };
-
     for (size_t q = 0; q < count; ++q) {
       std::string sparse_query_buffer;
       SparseUtility::TransSparseFormat(
@@ -879,14 +873,16 @@ int HnswSparseStreamer::search_bf_by_p_keys_impl(
 
       for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
         uint64_t pk = p_keys[q][idx];
-        const node_id_t id = entity_.get_id(pk);
+        node_id_t id;
+        const int key_status = entity_.get_id(pk, &id);
+        if (key_status != 0) return key_status;
         if (id == kInvalidNodeId ||
             (ctx->filter().is_valid() && ctx->filter()(pk))) {
           continue;
         }
         dist_t dist = ctx->dist_calculator().dist(id);
 
-        std::string group_id = group_by(id);
+        std::string group_id = ctx->group_by()(pk);
 
         auto &topk_heap = ctx->group_topk_heaps()[group_id];
         if (topk_heap.empty()) {
@@ -914,7 +910,9 @@ int HnswSparseStreamer::search_bf_by_p_keys_impl(
       topk.clear();
       for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
         key_t pk = p_keys[q][idx];
-        const node_id_t id = entity_.get_id(pk);
+        node_id_t id;
+        const int key_status = entity_.get_id(pk, &id);
+        if (key_status != 0) return key_status;
         if (id == kInvalidNodeId || (filter.is_valid() && filter(pk))) {
           continue;
         }

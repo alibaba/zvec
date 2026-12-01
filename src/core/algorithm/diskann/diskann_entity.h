@@ -15,6 +15,7 @@
 
 #include <utility>
 #include <zvec/core/framework/index_framework.h>
+#include "utility/document_slot_mapping.h"
 #include "diskann_read_memory.h"
 
 namespace zvec {
@@ -182,7 +183,8 @@ class DiskAnnEntity {
   virtual size_t slot_count() const {
     return doc_cnt();
   }
-  virtual int read_slot_id(size_t slot, diskann_id_t *id) const {
+  virtual int read_slot_id(size_t slot, diskann_id_t *id,
+                           LegacyDocumentSlotCursor &) const {
     if (!id) return IndexError_InvalidArgument;
     *id = kInvalidId;
     if (slot >= slot_count()) return IndexError_OutOfRange;

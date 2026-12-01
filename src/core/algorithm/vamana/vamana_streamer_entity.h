@@ -51,9 +51,14 @@ class VamanaStreamerEntity : public VamanaEntity {
   key_t get_key(node_id_t id) const override;
   int read_key(node_id_t id, key_t *key) const override;
 
+  size_t slot_count() const {
+    std::shared_lock lock(mutex_);
+    return VamanaEntity::slot_count();
+  }
+
   size_t vector_count() const {
     std::shared_lock lock(mutex_);
-    return vector_count_.get(*this);
+    return vector_count_.get(static_cast<const VamanaEntity &>(*this));
   }
 
   virtual key_t read_node_key(node_id_t id) const;
@@ -117,18 +122,20 @@ class VamanaStreamerEntity : public VamanaEntity {
 
   const void *get_vector_by_key(key_t key) const override {
     std::shared_lock lock(mutex_);
-    auto id = find_node(key);
-    return id == kInvalidNodeId ? nullptr : get_vector(id);
+    node_id_t id;
+    if (key_map_.lookup(*this, key, &id) != 0 || id == kInvalidNodeId)
+      return nullptr;
+    return get_vector(id);
   }
 
-  int get_vector_by_key(const key_t key,
+  int get_vector_by_key(key_t key,
                         IndexStorage::MemoryBlock &block) const override {
     std::shared_lock lock(mutex_);
-    auto id = find_node(key);
-    if (id != kInvalidNodeId) {
-      return get_vector(id, block);
-    }
-    return IndexError_InvalidArgument;
+    node_id_t id;
+    const int ret = key_map_.lookup(*this, key, &id);
+    if (ret != 0) return ret;
+    return id == kInvalidNodeId ? IndexError_InvalidArgument
+                                : get_vector(id, block);
   }
 
   const void *get_vector_by_id(node_id_t id) const {
@@ -174,20 +181,9 @@ class VamanaStreamerEntity : public VamanaEntity {
     get_vector_enabled_ = val;
   }
 
-  node_id_t find_node(key_t key) const {
-    if (key == kInvalidKey) return kInvalidNodeId;
-    if (key_map_.enabled()) {
-      const auto id = key_map_.find(key);
-      return id < doc_cnt() && get_key(id) == key ? id : kInvalidNodeId;
-    }
-    if (key >= doc_cnt()) return kInvalidNodeId;
-    const auto id = static_cast<node_id_t>(key);
-    return id < doc_cnt() && get_key(id) == key ? id : kInvalidNodeId;
-  }
-
-  inline node_id_t get_id(key_t key) const {
+  int get_id(key_t key, node_id_t *id) const {
     std::shared_lock lock(mutex_);
-    return find_node(key);
+    return key_map_.lookup(*this, key, id);
   }
 
   // --- Typed access methods for hot-path optimization ---

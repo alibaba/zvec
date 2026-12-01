@@ -65,6 +65,7 @@ class HnswSparseAlgorithm {
   //! Generate a random level
   //! return graph level
   uint32_t get_random_level() const {
+    std::lock_guard<ailego::SpinMutex> lock(spin_lock_);
     // gen rand float (0, 1)
     double f = mt_() / static_cast<float>(mt_.max());
     for (size_t level = 0; level < level_probas_.size(); level++) {

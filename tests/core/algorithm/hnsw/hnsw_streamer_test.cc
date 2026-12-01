@@ -117,6 +117,35 @@ TEST_F(HnswStreamerTest, FullSlotRangeAllowsBackfill) {
   ASSERT_EQ(0, storage->close());
 }
 
+TEST_F(HnswStreamerTest, CloneWhileReservingAcrossChunks) {
+  auto streamer = IndexFactory::CreateStreamer("HnswStreamer");
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ailego::Params params;
+  params.set(PARAM_HNSW_STREAMER_CHUNK_SIZE, 4096);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "clone_slots.index", true));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto writer = std::async(std::launch::async, [&]() {
+    for (uint32_t count = 1; count <= 512; ++count) {
+      const int ret = streamer->reserve_slots(count);
+      if (ret != 0) return ret;
+    }
+    return 0;
+  });
+  do {
+    auto provider = streamer->create_provider();
+    ASSERT_NE(nullptr, provider);
+    ASSERT_NE(nullptr, streamer->create_context());
+    EXPECT_EQ(0U, provider->count());
+  } while (writer.wait_for(std::chrono::milliseconds(0)) !=
+           std::future_status::ready);
+  ASSERT_EQ(0, writer.get());
+  EXPECT_EQ(512U, streamer->create_provider()->slot_count());
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+}
+
 TEST_F(HnswStreamerTest, ReadOnlyStreamerRejectsSlotReservation) {
   auto streamer = IndexFactory::CreateStreamer("HnswStreamer");
   auto storage = IndexFactory::CreateStorage("MMapFileStorage");
@@ -4061,6 +4090,15 @@ TEST_F(HnswStreamerTest, NullGapsStayOutOfGraphAndPaddedResults) {
     for (const auto &doc : context->result()) keys.insert(doc.key());
     EXPECT_EQ(keys, (std::set<uint64_t>{2, 5}));
   }
+  context = streamer->create_context();
+  context->set_topk(10);
+  ASSERT_EQ(0, streamer->search_bf_by_p_keys_impl(vector.data(), {{0, 1}}, meta,
+                                                  context));
+  EXPECT_TRUE(context->result().empty());
+  ASSERT_EQ(0, streamer->search_bf_by_p_keys_impl(vector.data(), {{1, 5}}, meta,
+                                                  context));
+  ASSERT_EQ(1U, context->result().size());
+  EXPECT_EQ(5U, context->result()[0].key());
   ASSERT_EQ(0, streamer->flush(0));
   ASSERT_EQ(0, streamer->cleanup());
 }

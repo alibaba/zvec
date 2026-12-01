@@ -276,6 +276,30 @@ void DiskAnnSearcherTest::TearDown() {
   std::filesystem::remove_all(_dir);
 }
 
+TEST(DiskAnnLegacyDocumentSlotCursor, ReadsEachLivePostingOnceAcrossGaps) {
+  LegacyDocumentSlotCursor cursor;
+  const uint64_t keys[] = {100, 8192, 65535};
+  size_t reads = 0;
+  for (size_t slot = 0; slot <= 65535; ++slot) {
+    uint32_t id;
+    ASSERT_EQ(0, cursor.read(
+                     slot, 3,
+                     [&](size_t rank, uint32_t *posting, uint64_t *key) {
+                       ++reads;
+                       *posting = 2 - rank;
+                       *key = keys[rank];
+                       return 0;
+                     },
+                     &id));
+    EXPECT_EQ(slot == 100     ? 2U
+              : slot == 8192  ? 1U
+              : slot == 65535 ? 0U
+                              : UINT32_MAX,
+              id);
+  }
+  EXPECT_EQ(3U, reads);
+}
+
 TEST_F(DiskAnnSearcherTest, LegacyCompactDocumentSlots) {
   struct Case {
     uint64_t base;

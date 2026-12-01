@@ -201,18 +201,9 @@ class HnswSparseStreamerEntity : public HnswSparseEntity {
     key_map_.set_enabled(enabled);
   }
 
-  node_id_t find_node(uint64_t key) const {
-    if (key == kInvalidKey) return kInvalidNodeId;
-    if (key_map_.enabled()) {
-      node_id_t id = key_map_.find(key);
-      return contains_node(id) && get_key(id) == key ? id : kInvalidNodeId;
-    }
-    if (key >= doc_cnt()) return kInvalidNodeId;
-    node_id_t id = static_cast<node_id_t>(key);
-    return contains_node(id) && get_key(id) == key ? id : kInvalidNodeId;
-  }
-  inline node_id_t get_id(key_t key) const {
-    return find_node(key);
+  int get_id(key_t key, node_id_t *id) const {
+    std::lock_guard lock(mutex_);
+    return key_map_.lookup(*this, key, id);
   }
 
   //! Get neighbors size

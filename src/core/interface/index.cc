@@ -761,16 +761,21 @@ int Index::open(const std::string &file_path, StorageOptions storage_options) {
       return core::IndexError_Unsupported;
   }
 
-  const core::IndexStorage::OpenOptions open_options{storage_options.create_new,
-                                                     storage_options.read_only};
-  int ret = storage_options.type == StorageOptions::StorageType::kBufferPool
-                ? storage_->open(file_path, open_options)
-                : storage_->open(file_path, storage_options.create_new);
+  ailego::File::Identity created;
+  const core::IndexStorage::OpenOptions open_options{
+      storage_options.create_new, storage_options.read_only, &created};
+  const bool mmap_reader =
+      storage_options.read_only &&
+      storage_options.type == StorageOptions::StorageType::kMMAP;
+  int ret = mmap_reader ? storage_->open(file_path, false)
+                        : storage_->open(file_path, open_options);
   if (ret != 0) {
     LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path.c_str(),
               core::IndexError::What(ret));
     return ret;
   }
+  // A create-if-missing open must restore an existing file's encoding.
+  storage_options.create_new = created.valid;
   ret = prepare_streamer_open(storage_options);
   if (ret != 0) {
     return ret;

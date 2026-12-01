@@ -1433,6 +1433,57 @@ TEST(HnswBulkMergeTest, PreparesAllContextsBeforeWritesAndPropagatesFailure) {
   }
 }
 
+TEST(HnswBulkMergeTest, ParallelNullableMergePersistsSlotsAndBackfill) {
+  namespace ailego = zvec::ailego;
+  const std::string source_path = "hnsw_parallel_nullable_source.index";
+  const std::string target_path = "hnsw_parallel_nullable_target.index";
+  AILEGO_DEFER([&]() {
+    zvec::test_util::RemoveTestFiles(source_path);
+    zvec::test_util::RemoveTestFiles(target_path);
+  });
+  auto param = MakeParam(MetricType::kL2sq, QuantizerType::kNone);
+  auto source = IndexFactory::CreateAndInitIndex(*param);
+  auto target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, source);
+  ASSERT_NE(nullptr, target);
+  const auto storage = StorageOptions::StorageType::kMMAP;
+  ASSERT_EQ(0, source->open(source_path, {storage, true}));
+  ASSERT_EQ(0, target->open(target_path, {storage, true}));
+
+  constexpr uint32_t slots = 257;
+  auto vectors = RandomVectors(slots);
+  ASSERT_EQ(0, source->add({NullVector{}}, slots - 1));
+  for (uint32_t id = 0; id < slots; id += 3) {
+    ASSERT_EQ(0, source->add({DenseVector{vectors[id].data()}}, id));
+  }
+  ailego::ThreadPool pool(4, false);
+  ASSERT_EQ(0, target->merge({source}, {}, {4, &pool}));
+  ASSERT_EQ(slots, target->get_slot_count());
+  ASSERT_EQ((slots + 2) / 3, target->get_vector_count());
+  ASSERT_EQ(0, source->close());
+  ASSERT_EQ(0, target->add({DenseVector{vectors[1].data()}}, 1));
+  ASSERT_EQ(0, target->close());
+
+  target = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_EQ(0, target->open(target_path, {storage, false}));
+  EXPECT_EQ(slots, target->get_doc_count());
+  EXPECT_EQ(slots, target->get_slot_count());
+  EXPECT_EQ((slots + 2) / 3 + 1, target->get_vector_count());
+  for (uint32_t id = 0; id < slots; ++id) {
+    SCOPED_TRACE(id);
+    VectorDataBuffer fetched;
+    if (id % 3 != 0 && id != 1) {
+      EXPECT_NE(0, target->fetch(id, &fetched));
+      continue;
+    }
+    ASSERT_EQ(0, target->fetch(id, &fetched));
+    const auto &bytes = std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+    ASSERT_EQ(kDimension * sizeof(float), bytes.size());
+    EXPECT_EQ(0, std::memcmp(bytes.data(), vectors[id].data(), bytes.size()));
+  }
+  ASSERT_EQ(0, target->close());
+}
+
 TEST(HnswBulkMergeTest, TaskAllocationFailureWaitsBeforeDestroyingContexts) {
   namespace ailego = zvec::ailego;
   BulkContextState state{0, false};
@@ -2553,8 +2604,8 @@ TEST(HnswTurboRabitq, RejectsCorruptOrUntrainedPersistedModel) {
       ASSERT_NE(nullptr, reopened);
       EXPECT_EQ(untrained ? zvec::core::IndexError_NoReady
                           : zvec::core::IndexError_InvalidChecksum,
-                reopened->open(
-                    path, {StorageOptions::StorageType::kMMAP, false, true}));
+                reopened->open(path, {StorageOptions::StorageType::kMMAP,
+                                      config == param, config != param}));
       const auto fresh = path + ".fresh";
       zvec::test_util::RemoveTestFiles(fresh);
       ASSERT_EQ(
@@ -2921,7 +2972,7 @@ TEST(HnswPqIndexTest, AllNullMergePersistsSlotsUntilTraining) {
     for (bool read_only : {true, false}) {
       ASSERT_EQ(0, idx->close());
       idx = IndexFactory::CreateAndInitIndex(*reopen_param);
-      ASSERT_EQ(0, idx->open(pq_path, {mode, false, read_only}));
+      ASSERT_EQ(0, idx->open(pq_path, {mode, !read_only, read_only}));
       EXPECT_EQ(8U, idx->get_slot_count());
       EXPECT_EQ(0U, idx->get_vector_count());
       ASSERT_NE(nullptr, idx->create_index_provider());
@@ -3074,9 +3125,9 @@ TEST_P(HnswPqLifecycleTest, TrainMergeReopenAndAppend) {
   EXPECT_EQ(graph_before, SearchRows(index.get(), vectors[11], false));
   EXPECT_NE(0, index->add(VectorData{DenseVector{vectors[0].data()}}, 300));
   ASSERT_EQ(0, index->close());
-  // A writable reopen must restore the SDC table before adding vectors.
+  // Create-if-missing must also restore the SDC table on a writable reopen.
   index = IndexFactory::CreateAndInitIndex(*param);
-  ASSERT_EQ(0, index->open(pq_path, {storage_type, false}));
+  ASSERT_EQ(0, index->open(pq_path, {storage_type, true}));
   EXPECT_EQ(before, SearchRows(index.get(), vectors[11], true));
   ASSERT_EQ(0, index->add(VectorData{DenseVector{vectors[0].data()}}, 300));
   EXPECT_EQ(301U, index->get_doc_count());

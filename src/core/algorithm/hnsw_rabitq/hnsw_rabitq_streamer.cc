@@ -498,9 +498,9 @@ IndexStreamer::Context::Pointer HnswRabitqStreamer::create_context() const {
   if (meta_.streamer_params().get(PARAM_HNSW_RABITQ_STREAMER_ESTIMATE_DOC_COUNT,
                                   &estimate_doc_count)) {
     LOG_DEBUG("HnswRabitqStreamer doc_count[%zu] estimate[%zu]",
-              (size_t)entity_.doc_cnt(), (size_t)estimate_doc_count);
+              (size_t)entity->doc_cnt(), (size_t)estimate_doc_count);
   }
-  ctx->check_need_adjuct_ctx(std::max(entity_.doc_cnt(), estimate_doc_count));
+  ctx->check_need_adjuct_ctx(std::max(entity->doc_cnt(), estimate_doc_count));
 
   return Context::Pointer(ctx);
 }
@@ -559,9 +559,9 @@ int HnswRabitqStreamer::add_with_id_impl(
     }
   }
 
-  const auto slots = entity_.doc_cnt();
+  const auto slots = entity_.slot_count();
   if (ailego_unlikely(id >= slots && slots >= docs_soft_limit_)) {
-    LOG_WARN("Current docs %zu exceed [%s]", static_cast<size_t>(slots),
+    LOG_WARN("Current docs %zu exceed [%s]", slots,
              PARAM_HNSW_RABITQ_STREAMER_DOCS_SOFT_LIMIT.c_str());
   }
   if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
@@ -574,7 +574,7 @@ int HnswRabitqStreamer::add_with_id_impl(
   ctx->clear();
   ctx->update_dist_caculator_distance(add_distance_, add_batch_distance_);
   ctx->reset_query(query);
-  ctx->check_need_adjuct_ctx(entity_.doc_cnt());
+  ctx->check_need_adjuct_ctx(slots);
   ctx->set_provider(provider_);
 
   if (metric_->support_train()) {
@@ -652,9 +652,9 @@ int HnswRabitqStreamer::add_impl(uint64_t pkey, const void *query,
     }
   }
 
-  const auto slots = entity_.doc_cnt();
+  const auto slots = entity_.slot_count();
   if (ailego_unlikely(slots >= docs_soft_limit_)) {
-    LOG_WARN("Current docs %zu exceed [%s]", static_cast<size_t>(slots),
+    LOG_WARN("Current docs %zu exceed [%s]", slots,
              PARAM_HNSW_RABITQ_STREAMER_DOCS_SOFT_LIMIT.c_str());
   }
   if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
@@ -667,7 +667,7 @@ int HnswRabitqStreamer::add_impl(uint64_t pkey, const void *query,
   ctx->clear();
   ctx->update_dist_caculator_distance(add_distance_, add_batch_distance_);
   ctx->reset_query(query);
-  ctx->check_need_adjuct_ctx(entity_.doc_cnt());
+  ctx->check_need_adjuct_ctx(slots);
   ctx->set_provider(provider_);
 
   if (metric_->support_train()) {
@@ -832,10 +832,6 @@ int HnswRabitqStreamer::search_bf_impl(
       return IndexError_InvalidArgument;
     }
 
-    std::function<std::string(node_id_t)> group_by = [&](node_id_t id) {
-      return ctx->group_by()(entity_.get_key(id));
-    };
-
     for (size_t q = 0; q < count; ++q) {
       HnswRabitqQueryEntity entity;
       ret = reformer_->transform_to_entity(query, &entity);
@@ -847,15 +843,16 @@ int HnswRabitqStreamer::search_bf_impl(
       ctx->group_topk_heaps().clear();
 
       for (node_id_t id = 0; id < entity_.doc_cnt(); ++id) {
-        if (!entity_.contains_node(id)) {
-          continue;
-        }
+        key_t key;
+        const int key_status = entity_.read_key(id, &key);
+        if (key_status != 0) return key_status;
+        if (key == kInvalidKey) continue;
 
-        if (!ctx->filter().is_valid() || !ctx->filter()(entity_.get_key(id))) {
+        if (!ctx->filter().is_valid() || !ctx->filter()(key)) {
           EstimateRecord dist;
           query_alg_->get_full_est(id, dist, entity);
 
-          std::string group_id = group_by(id);
+          std::string group_id = ctx->group_by()(key);
 
           auto &topk_heap = ctx->group_topk_heaps()[group_id];
           if (topk_heap.empty()) {
@@ -878,10 +875,11 @@ int HnswRabitqStreamer::search_bf_impl(
       ctx->reset_query(query);
       ctx->topk_heap().clear();
       for (node_id_t id = 0; id < entity_.doc_cnt(); ++id) {
-        if (!entity_.contains_node(id)) {
-          continue;
-        }
-        if (!ctx->filter().is_valid() || !ctx->filter()(entity_.get_key(id))) {
+        key_t key;
+        const int key_status = entity_.read_key(id, &key);
+        if (key_status != 0) return key_status;
+        if (key == kInvalidKey) continue;
+        if (!ctx->filter().is_valid() || !ctx->filter()(key)) {
           EstimateRecord dist;
           query_alg_->get_full_est(id, dist, entity);
           ctx->topk_heap().emplace(id, dist);
@@ -936,10 +934,6 @@ int HnswRabitqStreamer::search_bf_by_p_keys_impl(
       return IndexError_InvalidArgument;
     }
 
-    std::function<std::string(node_id_t)> group_by = [&](node_id_t id) {
-      return ctx->group_by()(entity_.get_key(id));
-    };
-
     for (size_t q = 0; q < count; ++q) {
       HnswRabitqQueryEntity entity;
       ret = reformer_->transform_to_entity(query, &entity);
@@ -952,14 +946,16 @@ int HnswRabitqStreamer::search_bf_by_p_keys_impl(
 
       for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
         uint64_t pk = p_keys[q][idx];
-        const node_id_t id = entity_.get_id(pk);
+        node_id_t id;
+        const int key_status = entity_.get_id(pk, &id);
+        if (key_status != 0) return key_status;
         if (id == kInvalidNodeId ||
             (ctx->filter().is_valid() && ctx->filter()(pk))) {
           continue;
         }
         EstimateRecord dist;
         query_alg_->get_full_est(id, dist, entity);
-        std::string group_id = group_by(id);
+        std::string group_id = ctx->group_by()(pk);
 
         auto &topk_heap = ctx->group_topk_heaps()[group_id];
         if (topk_heap.empty()) {
@@ -982,7 +978,9 @@ int HnswRabitqStreamer::search_bf_by_p_keys_impl(
       ctx->topk_heap().clear();
       for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
         key_t pk = p_keys[q][idx];
-        const node_id_t id = entity_.get_id(pk);
+        node_id_t id;
+        const int key_status = entity_.get_id(pk, &id);
+        if (key_status != 0) return key_status;
         if (id == kInvalidNodeId ||
             (ctx->filter().is_valid() && ctx->filter()(pk))) {
           continue;

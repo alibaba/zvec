@@ -58,6 +58,26 @@ int ReadCompactDocumentSpan(size_t count, bool document_ids,
   return 0;
 }
 
+// Slot iterators advance monotonically. Keep the next live legacy posting so
+// a long gap only compares against its key, without another storage read.
+class LegacyDocumentSlotCursor {
+ public:
+  template <class ReadOrderedKey>
+  int read(size_t slot, size_t live, ReadOrderedKey read_key, uint32_t *id) {
+    while (rank_ < live && (next_id_ == UINT32_MAX || next_key_ < slot)) {
+      int ret = read_key(rank_++, &next_id_, &next_key_);
+      if (ret != 0) return ret;
+    }
+    *id = next_key_ == slot ? next_id_ : UINT32_MAX;
+    return 0;
+  }
+
+ private:
+  size_t rank_{0};
+  uint32_t next_id_{UINT32_MAX};
+  uint64_t next_key_{UINT64_MAX};
+};
+
 // Every live slot must map back to its own document key exactly once.
 // Sequential reads keep long NULL tails cheap even with the page cache off.
 inline int ValidateDocumentSlotMapping(const IndexStorage::Segment &mapping,

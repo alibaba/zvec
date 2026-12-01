@@ -142,7 +142,7 @@ int VamanaAlgorithm<EntityType>::search(VamanaContext *ctx) const {
   }
 
   int ret = greedy_search(entry_point, ctx, /*use_pool=*/true);
-  if (ret == 0 && !ctx->error()) ctx->pad_search_results();
+  if (ret == 0 && !ctx->error()) ret = ctx->pad_search_results();
   return ret;
 }
 

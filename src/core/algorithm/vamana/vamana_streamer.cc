@@ -532,7 +532,7 @@ IndexStreamer::Context::Pointer VamanaStreamer::create_context() const {
     return Context::Pointer();
   }
 
-  ctx->check_need_adjuct_ctx(entity_->doc_cnt());
+  ctx->check_need_adjuct_ctx(entity->doc_cnt());
 
   return Context::Pointer(ctx);
 }
@@ -608,9 +608,9 @@ int VamanaStreamer::add_impl(uint64_t pkey, const void *query,
     if (ret != 0) return ret;
   }
 
-  const auto slots = entity_->doc_cnt();
+  const auto slots = entity_->slot_count();
   if (ailego_unlikely(slots >= docs_soft_limit_)) {
-    LOG_WARN("Current docs %u exceed soft limit", slots);
+    LOG_WARN("Current docs %zu exceed soft limit", slots);
   }
   if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
     LOG_ERROR("Cannot add vector while dumping index");
@@ -621,7 +621,7 @@ int VamanaStreamer::add_impl(uint64_t pkey, const void *query,
 
   ctx->clear();
   ctx->update_dist_calculator_distance(add_distance_, add_batch_distance_);
-  ctx->check_need_adjuct_ctx(entity_->doc_cnt());
+  ctx->check_need_adjuct_ctx(slots);
 
   if (metric_->support_train()) {
     const std::lock_guard<std::mutex> lk(mutex_);
@@ -676,9 +676,9 @@ int VamanaStreamer::add_with_id_impl(uint32_t id, const void *query,
     if (ret != 0) return ret;
   }
 
-  const auto slots = entity_->doc_cnt();
+  const auto slots = entity_->slot_count();
   if (ailego_unlikely(id >= slots && slots >= docs_soft_limit_)) {
-    LOG_WARN("Current docs %u exceed soft limit", slots);
+    LOG_WARN("Current docs %zu exceed soft limit", slots);
   }
   if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
     LOG_ERROR("Cannot add vector while dumping index");
@@ -689,7 +689,7 @@ int VamanaStreamer::add_with_id_impl(uint32_t id, const void *query,
 
   ctx->clear();
   ctx->update_dist_calculator_distance(add_distance_, add_batch_distance_);
-  ctx->check_need_adjuct_ctx(entity_->doc_cnt());
+  ctx->check_need_adjuct_ctx(slots);
 
   if (metric_->support_train()) {
     const std::lock_guard<std::mutex> lk(mutex_);
@@ -877,8 +877,11 @@ int VamanaStreamer::search_bf_impl(const void *query,
     ctx->reset_query(query);
     topk.clear();
     for (node_id_t id = 0; id < entity_->doc_cnt(); ++id) {
-      if (!entity_->contains_node(id)) continue;
-      if (!filter.is_valid() || !filter(entity_->get_key(id))) {
+      key_t key;
+      const int key_status = entity_->read_key(id, &key);
+      if (key_status != 0) return key_status;
+      if (key == kInvalidKey) continue;
+      if (!filter.is_valid() || !filter(key)) {
         dist_t dist = ctx->dist_calculator().batch_dist(id);
         topk.emplace(id, dist);
       }
@@ -921,7 +924,9 @@ int VamanaStreamer::search_bf_by_p_keys_impl(
     ctx->reset_query(query);
     topk.clear();
     for (auto key : p_keys[q]) {
-      const node_id_t id = entity_->get_id(key);
+      node_id_t id;
+      const int key_status = entity_->get_id(key, &id);
+      if (key_status != 0) return key_status;
       if (id == kInvalidNodeId || (filter.is_valid() && filter(key))) continue;
       dist_t dist = ctx->dist_calculator().batch_dist(id);
       topk.emplace(id, dist);

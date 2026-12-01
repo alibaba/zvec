@@ -232,8 +232,9 @@ void VamanaContext::topk_to_keys(std::vector<uint64_t> &keys,
   }
 }
 
-void VamanaContext::pad_search_results() {
-  if (!force_padding_topk_) return;
+int VamanaContext::pad_search_results() {
+  if (!force_padding_topk_) return 0;
+  int status = 0;
   search_heap_.dispatch([&](auto &heap) {
     const size_t capacity = SearchHeap::capacity(heap);
     if (static_cast<size_t>(heap.size()) >= capacity ||
@@ -250,14 +251,20 @@ void VamanaContext::pad_search_results() {
       ++attempts;
       if (visit_filter_.visited(random_id)) continue;
       visit_filter_.set_visited(random_id);
-      const auto key = entity_->get_key(random_id);
+      key_t key;
+      status = entity_->read_key(random_id, &key);
+      if (status != 0) return;
       if (key == kInvalidKey || (filter().is_valid() && filter()(key)))
         continue;
       const dist_t random_dist = dc_.batch_dist(random_id);
-      if (dc_.error()) return;
+      if (dc_.error()) {
+        status = IndexError_Runtime;
+        return;
+      }
       SearchHeap::emplace(heap, random_id, random_dist);
     }
   });
+  return status;
 }
 
 }  // namespace core

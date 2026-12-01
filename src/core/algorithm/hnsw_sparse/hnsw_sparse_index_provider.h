@@ -52,7 +52,10 @@ class HnswSparseIndexProvider : public IndexSparseProvider {
   }
 
   size_t total_sparse_count() const override {
-    return entity_->total_sparse_count();
+    return sparse_elements_.sparse_elements(
+        *entity_, [&](uint32_t id, auto &block) {
+          return entity_->get_sparse_data(id, block);
+        });
   }
 
   //! Retrieve type of vector
@@ -154,6 +157,7 @@ class HnswSparseIndexProvider : public IndexSparseProvider {
 
  private:
   mutable LiveVectorCount vector_count_;
+  mutable LiveVectorCount sparse_elements_;
   const IndexMeta &meta_;
   const HnswSparseEntity::Pointer entity_;
   const std::string owner_class_;

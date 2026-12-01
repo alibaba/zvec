@@ -111,11 +111,9 @@ int HNSWIndex::open(const std::string &file_path,
 #endif
   int ret = prepare_reopen(param_);
   if (ret != 0) return ret;
+  storage_options_ = storage_options;
   ret = Index::open(file_path, storage_options);
-  if (ret == 0) {
-    file_path_ = file_path;
-    storage_options_ = storage_options;
-  }
+  if (ret == 0) file_path_ = file_path;
   return ret;
 }
 
@@ -192,17 +190,8 @@ int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
 }
 
 int HNSWIndex::open_streamer(const StorageOptions &options) {
-  if (options.create_new) {
-    if (turbo_quantizer_ && turbo_quantizer_->requires_original_vectors() &&
-        param_.provider && param_.provider->count() == 0) {
-      uint32_t slots;
-      int ret = read_empty_slot_count(param_.provider, &slots);
-      if (ret != 0) return ret;
-      if (slots == 0) return core::IndexError_NoReady;
-      pending_quantizer_training_ = true;
-    }
-    return Index::open_streamer(options);
-  }
+  const bool create_if_missing = storage_options_.create_new;
+  storage_options_ = options;
   core::IndexMeta persisted_meta;
   int meta_status = core::IndexHelper::DeserializeFromStorage(storage_.get(),
                                                               &persisted_meta);
@@ -235,6 +224,18 @@ int HNSWIndex::open_streamer(const StorageOptions &options) {
       return 0;
     }
     if (ret != core::IndexError_NoExist) return ret;
+    // A previous untrained open can leave an empty storage container.
+    if (create_if_missing) {
+      if (turbo_quantizer_ && turbo_quantizer_->requires_original_vectors() &&
+          param_.provider && param_.provider->count() == 0) {
+        uint32_t slots;
+        int ret = read_empty_slot_count(param_.provider, &slots);
+        if (ret != 0) return ret;
+        if (slots == 0) return core::IndexError_NoReady;
+        pending_quantizer_training_ = true;
+      }
+      return Index::open_streamer(options);
+    }
 #if !RABITQ_SUPPORTED
     if (param_.quantizer_param &&
         param_.quantizer_param->type == QuantizerType::kRabitq) {

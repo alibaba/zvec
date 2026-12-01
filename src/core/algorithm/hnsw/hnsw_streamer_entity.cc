@@ -799,9 +799,11 @@ int HnswStreamerEntity::add_vector(level_t level, key_t key, const void *vec,
   AILEGO_DEFER(
       [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
   // duplicate check
-  if (ailego_unlikely(filter_same_key_ && get_id(key) != kInvalidNodeId)) {
-    LOG_WARN("Try to add duplicate key, ignore it");
-    return IndexError_Duplicate;
+  if (filter_same_key_) {
+    node_id_t existing;
+    const int ret = key_map_.lookup(*this, key, &existing);
+    if (ret != 0) return ret;
+    if (existing != kInvalidNodeId) return IndexError_Duplicate;
   }
 
   node_id_t local_id = static_cast<node_id_t>(doc_cnt());
@@ -964,6 +966,7 @@ int HnswStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
 }
 
 void HnswStreamerEntity::update_ep_and_level(node_id_t ep, level_t level) {
+  std::lock_guard<std::mutex> lock(mutex_);
   HnswEntity::update_ep_and_level(ep, level);
   flush_header();
 
@@ -971,6 +974,7 @@ void HnswStreamerEntity::update_ep_and_level(node_id_t ep, level_t level) {
 }
 
 const HnswEntity::Pointer HnswStreamerEntity::clone() const {
+  std::lock_guard<std::mutex> lock(mutex_);
   std::vector<Chunk::Pointer> node_chunks;
   node_chunks.reserve(node_chunks_.size());
   for (size_t i = 0UL; i < node_chunks_.size(); ++i) {
@@ -1005,6 +1009,7 @@ const HnswEntity::Pointer HnswStreamerEntity::clone() const {
 }
 
 const HnswEntity::Pointer HnswMmapStreamerEntity::clone() const {
+  std::lock_guard<std::mutex> lock(mutex_);
   std::vector<Chunk::Pointer> node_chunks;
   node_chunks.reserve(node_chunks_.size());
   for (size_t i = 0UL; i < node_chunks_.size(); ++i) {
@@ -1039,6 +1044,7 @@ const HnswEntity::Pointer HnswMmapStreamerEntity::clone() const {
 }
 
 const HnswEntity::Pointer HnswBufferPoolStreamerEntity::clone() const {
+  std::lock_guard<std::mutex> lock(mutex_);
   std::vector<Chunk::Pointer> node_chunks;
   node_chunks.reserve(node_chunks_.size());
   for (size_t i = 0UL; i < node_chunks_.size(); ++i) {
@@ -1073,6 +1079,7 @@ const HnswEntity::Pointer HnswBufferPoolStreamerEntity::clone() const {
 }
 
 const HnswEntity::Pointer HnswContiguousStreamerEntity::clone() const {
+  std::lock_guard<std::mutex> lock(mutex_);
   std::vector<Chunk::Pointer> node_chunks;
   node_chunks.reserve(node_chunks_.size());
   for (size_t i = 0UL; i < node_chunks_.size(); ++i) {
@@ -1119,6 +1126,7 @@ const HnswEntity::Pointer HnswContiguousStreamerEntity::clone() const {
 }
 
 const HnswEntity::Pointer HnswExternalStreamerEntity::clone() const {
+  std::lock_guard<std::mutex> lock(mutex_);
   std::vector<Chunk::Pointer> node_chunks;
   node_chunks.reserve(node_chunks_.size());
   for (size_t i = 0UL; i < node_chunks_.size(); ++i) {

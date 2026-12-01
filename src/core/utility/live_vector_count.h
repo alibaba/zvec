@@ -16,7 +16,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
+#include <zvec/core/framework/index_storage.h>
 
 namespace zvec::core {
 
@@ -25,21 +27,22 @@ class LiveVectorCount {
  public:
   template <typename Entity>
   size_t get(const Entity &entity) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    const uint64_t revision = entity.key_revision();
-    const size_t slots = entity.slot_count();
-    if (revision_ != revision || slots_ != slots) {
-      size_t count = 0;
-      for (size_t id = 0; id < slots; ++id) {
-        uint64_t key;
-        if (entity.read_key(id, &key) != 0) return 0;
-        if (key != UINT64_MAX) ++count;
-      }
-      count_ = count;
-      slots_ = slots;
-      revision_ = revision;
-    }
-    return count_;
+    return sum(entity, [](size_t, size_t *count) {
+      ++*count;
+      return true;
+    });
+  }
+
+  template <typename Entity, typename Read>
+  size_t sparse_elements(const Entity &entity, Read read) const {
+    return sum(entity, [&](uint32_t id, size_t *count) {
+      IndexStorage::MemoryBlock block;
+      if (read(id, block) != 0 || !block.data()) return false;
+      uint32_t nnz;
+      std::memcpy(&nnz, block.data(), sizeof(nnz));
+      *count += nnz;
+      return true;
+    });
   }
 
   void reset() {
@@ -48,6 +51,25 @@ class LiveVectorCount {
   }
 
  private:
+  template <typename Entity, typename Add>
+  size_t sum(const Entity &entity, Add add) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const uint64_t revision = entity.key_revision();
+    const size_t slots = entity.slot_count();
+    if (revision_ != revision || slots_ != slots) {
+      size_t count = 0;
+      for (size_t id = 0; id < slots; ++id) {
+        uint64_t key;
+        if (entity.read_key(id, &key) != 0) return 0;
+        if (key != UINT64_MAX && !add(id, &count)) return 0;
+      }
+      count_ = count;
+      slots_ = slots;
+      revision_ = revision;
+    }
+    return count_;
+  }
+
   mutable std::mutex mutex_;
   mutable uint64_t revision_{UINT64_MAX};
   mutable size_t slots_{0};

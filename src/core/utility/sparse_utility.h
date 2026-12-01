@@ -19,7 +19,9 @@
 #include <vector>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/core/framework/index_document.h>
+#include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_meta.h>
+#include <zvec/core/framework/index_provider.h>
 
 namespace zvec {
 namespace core {
@@ -80,8 +82,64 @@ struct SparseVectorItem {
         needs_convert_(needs_convert) {}
 };
 
+// Internal capability for converted holders that retain the source's holes.
+struct SparseSlotAccess {
+  virtual ~SparseSlotAccess() = default;
+  virtual size_t slot_count() const = 0;
+  virtual IndexSparseHolder::Iterator::Pointer create_slot_iterator() = 0;
+};
+
 class SparseUtility {
  public:
+  static size_t SlotCount(const IndexSparseHolder &holder) {
+    if (auto *provider = dynamic_cast<const IndexSparseProvider *>(&holder))
+      return provider->slot_count();
+    if (auto *access = dynamic_cast<const SparseSlotAccess *>(&holder))
+      return access->slot_count();
+    return holder.count();
+  }
+
+  static IndexSparseHolder::Iterator::Pointer CreateSlotIterator(
+      IndexSparseHolder &holder) {
+    if (auto *provider = dynamic_cast<IndexSparseProvider *>(&holder))
+      return provider->create_slot_iterator();
+    if (auto *access = dynamic_cast<SparseSlotAccess *>(&holder))
+      return access->create_slot_iterator();
+    return holder.create_iterator();
+  }
+
+  template <typename Visit>
+  static int VisitSlots(IndexSparseHolder &holder, Visit visit) {
+    const size_t slots = SlotCount(holder);
+    if (slots != size_t(-1) && slots > UINT32_MAX) return IndexError_Overflow;
+    auto iter = CreateSlotIterator(holder);
+    if (!iter) return IndexError_Runtime;
+    size_t rows = 0;
+    for (; iter->is_valid(); iter->next(), ++rows) {
+      if (rows == UINT32_MAX) return IndexError_Overflow;
+      const auto key = iter->key();
+      if (iter->status()) return iter->status();
+      uint32_t count = 0;
+      const uint32_t *indices = nullptr;
+      const void *values = nullptr;
+      if (key != UINT64_MAX) {
+        count = iter->sparse_count();
+        if (iter->status()) return iter->status();
+        if (count) {
+          indices = iter->sparse_indices();
+          if (iter->status()) return iter->status();
+          values = iter->sparse_data();
+          if (iter->status()) return iter->status();
+          if (!indices || !values) return IndexError_ReadData;
+        }
+      }
+      const int ret = visit(key, count, indices, values);
+      if (ret != 0) return ret;
+    }
+    if (iter->status()) return iter->status();
+    return slots == size_t(-1) || rows == slots ? 0 : IndexError_Mismatch;
+  }
+
   //! Check the arr is an arithmetic sequence,
   //! For example: 1,3,5,7,9,11...
   template <typename T>

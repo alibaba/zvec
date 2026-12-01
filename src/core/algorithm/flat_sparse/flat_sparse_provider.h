@@ -84,7 +84,10 @@ class FlatSparseIndexProvider : public IndexSparseProvider {
   }
 
   size_t total_sparse_count() const override {
-    return entity_->total_sparse_count();
+    return sparse_elements_.sparse_elements(
+        *entity_, [&](uint32_t id, auto &block) {
+          return entity_->get_sparse_vector(id, block);
+        });
   }
 
  private:
@@ -170,6 +173,7 @@ class FlatSparseIndexProvider : public IndexSparseProvider {
 
  private:
   mutable LiveVectorCount vector_count_;
+  mutable LiveVectorCount sparse_elements_;
   const std::shared_ptr<FlatSparseEntityType> entity_{nullptr};
   const IndexMeta &meta_;
   const std::string owner_class_;

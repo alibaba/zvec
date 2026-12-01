@@ -230,6 +230,42 @@ TEST_F(IVFBuilderTest, TwoPassHolderKeepsSuccessfulSecondPass) {
   }
 }
 
+TEST_F(IVFBuilderTest, LegacyTombstoneIsSkippedBeforeFiltering) {
+  auto source =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dimension_);
+  for (uint32_t i = 0; i < 16; ++i) {
+    ASSERT_TRUE(source->emplace(i == 8 ? UINT64_MAX : i,
+                                NumericalVector<float>(dimension_, i)));
+  }
+  auto builder = IndexFactory::CreateBuilder("IVFBuilder");
+  ASSERT_EQ(0, builder->init(index_meta_, params_));
+  auto dumper = IndexFactory::CreateDumper("MemoryDumper");
+  const std::string path = "ivf_filtered_legacy_tombstone";
+  ASSERT_EQ(0, dumper->create(path));
+  ASSERT_EQ(0, IndexBuilder::TrainBuildAndDump(builder, source, dumper));
+  ASSERT_EQ(0, dumper->close());
+  auto storage = IndexFactory::CreateStorage("MemoryReadStorage");
+  ASSERT_EQ(0, storage->open(path, false));
+  auto streamer = IndexFactory::CreateStreamer("IVFStreamer");
+  params_.set(PARAM_IVF_SEARCHER_DOCUMENT_IDS, true);
+  ASSERT_EQ(0, streamer->init(index_meta_, params_));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto ctx = streamer->create_context();
+  ctx->set_topk(16);
+  uint32_t calls = 0;
+  ctx->set_filter([&](uint64_t key) {
+    EXPECT_NE(UINT64_MAX, key);
+    ++calls;
+    return false;
+  });
+  NumericalVector<float> query(dimension_, 0);
+  ASSERT_EQ(0, streamer->search_bf_impl(
+                   query.data(), IndexQueryMeta(IndexMeta::DT_FP32, dimension_),
+                   1, ctx));
+  EXPECT_EQ(15U, calls);
+  EXPECT_EQ(15U, ctx->result().size());
+}
+
 TEST_F(IVFBuilderTest, OnePassBuildPersistsTrailingEmptySlots) {
   auto source =
       std::make_shared<OnePassIndexHolder<IndexMeta::DT_FP32>>(dimension_);

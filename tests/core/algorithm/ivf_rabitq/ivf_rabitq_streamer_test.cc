@@ -909,8 +909,7 @@ TEST_F(IvfRabitqStreamerTest, CompactLegacyDocumentSlots) {
       SCOPED_TRACE(key_base);
       SCOPED_TRACE(with_deleted);
       const uint32_t live = kCount - with_deleted;
-      auto holder =
-          make_shared<MultiPassIndexProvider<IndexMeta::DT_FP32>>(kDim);
+      auto holder = make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(kDim);
       for (uint32_t id = 0; id < kCount; ++id) {
         NumericalVector<float> vec(kDim);
         FillTestVector(id, &vec);

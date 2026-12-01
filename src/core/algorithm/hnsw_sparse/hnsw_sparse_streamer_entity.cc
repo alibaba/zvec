@@ -618,9 +618,11 @@ int HnswSparseStreamerEntity::add_vector(level_t level, key_t key,
   AILEGO_DEFER(
       [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
   // duplicate check
-  if (ailego_unlikely(filter_same_key_ && get_id(key) != kInvalidNodeId)) {
-    LOG_WARN("Try to add duplicate key, ignore it");
-    return IndexError_Duplicate;
+  if (filter_same_key_) {
+    node_id_t existing;
+    const int ret = key_map_.lookup(*this, key, &existing);
+    if (ret != 0) return ret;
+    if (existing != kInvalidNodeId) return IndexError_Duplicate;
   }
 
   node_id_t local_id = static_cast<node_id_t>(doc_cnt());
@@ -992,7 +994,9 @@ int HnswSparseStreamerEntity::get_sparse_vector_by_key(
     std::string *sparse_values_buffer) const {
   *sparse_count = 0;
 
-  auto id = get_id(key);
+  node_id_t id;
+  const int ret = get_id(key, &id);
+  if (ret != 0) return ret;
   if (id == kInvalidNodeId) {
     return IndexError_NoExist;
   }

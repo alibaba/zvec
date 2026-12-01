@@ -60,9 +60,14 @@ class HnswStreamerEntity : public HnswEntity {
   key_t get_key(node_id_t id) const override;
   int read_key(node_id_t id, key_t *key) const override;
 
+  size_t slot_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return HnswEntity::slot_count();
+  }
+
   size_t vector_count() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return vector_count_.get(*this);
+    return vector_count_.get(static_cast<const HnswEntity &>(*this));
   }
 
   virtual key_t read_node_key(node_id_t id) const;
@@ -143,18 +148,29 @@ class HnswStreamerEntity : public HnswEntity {
 
   //! Get vector feature data by key
   const void *get_vector_by_key(key_t key) const override {
-    auto id = get_id(key);
-    return id == kInvalidNodeId ? nullptr : get_vector(id);
+    std::lock_guard lock(mutex_);
+    node_id_t id;
+    if (key_map_.lookup(*this, key, &id) != 0 || id == kInvalidNodeId)
+      return nullptr;
+    return get_vector(id);
   }
 
-  int get_vector_by_key(const key_t key,
+  int get_vector_by_key(key_t key,
                         IndexStorage::MemoryBlock &block) const override {
-    auto id = get_id(key);
-    if (id != kInvalidNodeId) {
-      return get_vector(id, block);
-    } else {
-      return IndexError_NoExist;
-    }
+    std::lock_guard lock(mutex_);
+    node_id_t id;
+    const int ret = key_map_.lookup(*this, key, &id);
+    if (ret != 0) return ret;
+    return id == kInvalidNodeId ? IndexError_NoExist : get_vector(id, block);
+  }
+
+  int get_vector_by_id(node_id_t id, IndexStorage::MemoryBlock &block) const {
+    std::lock_guard lock(mutex_);
+    if (id >= doc_cnt()) return IndexError_NoExist;
+    key_t key;
+    const int ret = read_key(id, &key);
+    if (ret != 0) return ret;
+    return key == kInvalidKey ? IndexError_NoExist : get_vector(id, block);
   }
 
   //! Init entity
@@ -211,19 +227,9 @@ class HnswStreamerEntity : public HnswEntity {
   }
 
   //! Get vector local id by key
-  node_id_t find_node(key_t key) const {
-    if (key == kInvalidKey) return kInvalidNodeId;
-    if (key_map_.enabled()) {
-      const auto id = key_map_.find(key);
-      return id < doc_cnt() && get_key(id) == key ? id : kInvalidNodeId;
-    }
-    if (key >= doc_cnt()) return kInvalidNodeId;
-    const auto id = static_cast<node_id_t>(key);
-    return id < doc_cnt() && get_key(id) == key ? id : kInvalidNodeId;
-  }
-
-  inline node_id_t get_id(key_t key) const {
-    return find_node(key);
+  int get_id(key_t key, node_id_t *id) const {
+    std::lock_guard lock(mutex_);
+    return key_map_.lookup(*this, key, id);
   }
 
 

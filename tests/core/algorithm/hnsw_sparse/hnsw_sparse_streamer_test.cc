@@ -389,6 +389,7 @@ TEST_F(HnswSparseStreamerTest, TestLinearSearchByKeys) {
   params.set("proxima.hnsw.sparse_streamer.upper_neighbor_count", 8U);
   params.set("proxima.hnsw.sparse_streamer.scaling_factor", 5U);
   params.set("proxima.hnsw.sparse_streamer.get_vector_enable", true);
+  params.set("proxima.hnsw.sparse_streamer.force_padding_result_enable", true);
   ailego::Params stg_params;
   auto storage = IndexFactory::CreateStorage("MMapFileStorage");
   ASSERT_EQ(0, storage->init(stg_params));

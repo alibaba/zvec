@@ -123,7 +123,7 @@ class VamanaContext : public IndexContext {
 
   void topk_to_result(uint32_t idx);
 
-  void pad_search_results();
+  int pad_search_results();
 
   void topk_to_keys(std::vector<uint64_t> &keys,
                     std::vector<float> *scores = nullptr);

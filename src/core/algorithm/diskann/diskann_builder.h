@@ -133,6 +133,7 @@ class DiskAnnBuilder : public IndexBuilder {
   DiskAnnBuilderEntity entity_{};
 
   IndexHolder::Pointer holder_;
+  ExternalVectorSlots external_slots_;
 
   DiskAnnAlgorithm::UPointer algo_;
   DiskAnnQuantizer candidate_quantizer_;

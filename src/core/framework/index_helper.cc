@@ -73,7 +73,7 @@ int IndexHelper::DeserializeFromStorage(IndexStorage *storage,
                                         IndexMeta *out) {
   auto segment = storage->get(key);
   if (!segment) {
-    return IndexError_NoExist;
+    return storage->has(key) ? IndexError_ReadData : IndexError_NoExist;
   }
 
   uint32_t crc = segment->data_crc();

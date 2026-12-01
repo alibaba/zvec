@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "hnsw_rabitq_streamer.h"
+#include <map>
 #include <memory>
 #include <string>
 #include <gtest/gtest.h>
@@ -692,6 +693,9 @@ TEST_F(HnswRabitqStreamerTest, NullSlotsPersistWithoutBuildingGraphNodes) {
       ailego::Params params;
       params.set("proxima.hnsw_rabitq.general.dimension", dim);
       params.set("proxima.hnsw_rabitq.streamer.use_id_map", mapped);
+      params.set("proxima.hnsw_rabitq.streamer.force_padding_result_enable",
+                 true);
+      params.set("proxima.hnsw_rabitq.streamer.brute_force_threshold", 0U);
       auto storage = IndexFactory::CreateStorage(storage_name);
       ASSERT_EQ(0, storage->init({}));
       ASSERT_EQ(0, storage->open(
@@ -732,6 +736,11 @@ TEST_F(HnswRabitqStreamerTest, NullSlotsPersistWithoutBuildingGraphNodes) {
                 streamer->search_impl(holder->get_vector(2), meta, 1, context));
       ASSERT_EQ(1U, context->result(0).size());
       EXPECT_EQ(2U, context->result(0)[0].key());
+      context = streamer->create_context();
+      context->set_topk(8194);
+      ASSERT_EQ(0, streamer->search_bf_by_p_keys_impl(holder->get_vector(2),
+                                                      {{0, 1}}, meta, context));
+      EXPECT_TRUE(context->result().empty());
       if (mapped) {
         ASSERT_EQ(0,
                   streamer->add_impl(3, holder->get_vector(3), meta, context));
@@ -739,6 +748,28 @@ TEST_F(HnswRabitqStreamerTest, NullSlotsPersistWithoutBuildingGraphNodes) {
                   streamer->add_with_id_impl(3, holder->get_vector(2), meta,
                                              context));
         EXPECT_EQ(2U, streamer->create_provider()->count());
+      }
+      ASSERT_EQ(0, streamer->add_with_id_impl(4, holder->get_vector(4), meta,
+                                              context));
+      context = streamer->create_context();
+      context->set_topk(8194);
+      ASSERT_EQ(0, streamer->search_impl(holder->get_vector(2), meta, context));
+      std::map<uint64_t, float> scores;
+      for (const auto &doc : context->result()) scores[doc.key()] = doc.score();
+      ASSERT_EQ(mapped ? 3U : 2U, scores.size());
+
+      // Leave only the entry point for traversal, forcing every other score
+      // through padding with a fresh query context.
+      context = streamer->create_context();
+      context->set_topk(8194);
+      auto *query_ctx = dynamic_cast<HnswRabitqContext *>(context.get());
+      ASSERT_NE(nullptr, query_ctx);
+      query_ctx->set_max_scan_num(0);
+      ASSERT_EQ(0, streamer->search_impl(holder->get_vector(2), meta, context));
+      ASSERT_EQ(scores.size(), context->result().size());
+      for (const auto &doc : context->result()) {
+        ASSERT_EQ(1U, scores.count(doc.key()));
+        EXPECT_FLOAT_EQ(scores.at(doc.key()), doc.score());
       }
       context.reset();
       ASSERT_EQ(0, streamer->flush(0));

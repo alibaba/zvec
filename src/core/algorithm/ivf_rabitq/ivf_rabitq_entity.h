@@ -17,7 +17,9 @@
 #include <memory>
 #include <vector>
 #include <rabitqlib/utils/space.hpp>
+#include "utility/document_slot_mapping.h"
 #include "utility/legacy_read_buffer.h"
+#include "utility/physical_slot_mapping.h"
 #include "zvec/core/framework/index_document.h"
 #include "zvec/core/framework/index_filter.h"
 #include "zvec/core/framework/index_storage.h"
@@ -106,11 +108,23 @@ class IvfRabitqEntity {
   int key_to_id(uint64_t key, uint32_t *id) const;
   //! Addressable slots, including NULL gaps.
   size_t slot_count() const {
+    if (physical_slots_) return physical_slots_->data_size() / sizeof(uint32_t);
     return legacy_slot_count_ ? legacy_slot_count_ : mapping_count();
   }
-  int slot_to_id(size_t slot, uint32_t *id) const {
+  int slot_to_id(size_t slot, uint32_t *id,
+                 LegacyDocumentSlotCursor &cursor) const {
     if (slot >= slot_count()) return IndexError_OutOfRange;
-    return legacy_slot_count_ ? key_to_id(slot, id) : read_mapping(slot, id);
+    if (physical_slots_)
+      return ReadPhysicalVectorSlot(*physical_slots_, slot, id);
+    if (!legacy_slot_count_) return read_mapping(slot, id);
+    return cursor.read(
+        slot, live_vector_count(),
+        [this](size_t rank, uint32_t *local_id, uint64_t *key) {
+          int ret = read_mapping(rank, local_id);
+          if (ret == 0) *key = get_key(*local_id);
+          return ret;
+        },
+        id);
   }
 
   uint32_t get_cluster_id(uint32_t id) const;
@@ -137,6 +151,7 @@ class IvfRabitqEntity {
   IndexStorage::MemoryBlock ex_data_block_;
   IndexStorage::MemoryBlock keys_block_;
   IndexStorage::Segment::Pointer mapping_;
+  IndexStorage::Segment::Pointer physical_slots_;
   size_t legacy_slot_count_{0};
   size_t deleted_count_{0};
 

@@ -543,7 +543,7 @@ void CheckLegacyLayoutReopen(MetricType metric) {
   auto index = IndexFactory::CreateAndInitIndex(*param);
   ASSERT_NE(nullptr, index);
   ASSERT_EQ(
-      0, index->open(index_name, {StorageOptions::StorageType::kMMAP, false}));
+      0, index->open(index_name, {StorageOptions::StorageType::kMMAP, true}));
 
   auto got = RunSearch(index.get(), vectors[7]);
   ASSERT_EQ(kTopK, got.rows.size());

@@ -139,6 +139,7 @@ int DiskAnnBuilder::init(const IndexMeta &meta, const ailego::Params &params,
 
 int DiskAnnBuilder::cleanup() {
   holder_.reset();
+  external_slots_ = {};
   algo_.reset();
   candidate_quantizer_ = DiskAnnQuantizer{};
   data_quantizer_.reset();
@@ -639,8 +640,6 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
 
   auto start_time = ailego::Monotime::MilliSeconds();
 
-  holder_ = holder;
-
   if (!threads) {
     threads =
         std::make_shared<SingleQueueIndexThreads>(build_thread_count_, false);
@@ -658,14 +657,18 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
     return IndexError_Runtime;
   }
 
+  int ret = ReadExternalVectorSlots(holder, &external_slots_);
+  if (ret != 0) return ret;
+  holder_ = holder;
+
   // The graph may need an owned snapshot of temporary iterator buffers.
   // Keep holder_ as the original source for PQ encoding and deferred dump
   // reads.
   IndexHolder::Pointer graph_holder = holder;
   std::shared_ptr<const void> lifetime;
   auto *stable = dynamic_cast<StableVectorHolder *>(holder.get());
-  int ret = stable ? stable->retain_stable_data(&lifetime)
-                   : IndexError_NotImplemented;
+  ret = stable ? stable->retain_stable_data(&lifetime)
+               : IndexError_NotImplemented;
   if (ret == 0) {
     if (!lifetime) return IndexError_Runtime;
     LOG_INFO(
@@ -768,7 +771,7 @@ int DiskAnnBuilder::dump(const IndexDumper::Pointer &dumper) {
     return ret;
   }
 
-  ret = entity_.dump(holder_, raw_meta_, dumper);
+  ret = entity_.dump(holder_, raw_meta_, dumper, external_slots_);
   if (ret != 0) {
     LOG_ERROR("Index dump failed, ret: %d", ret);
     return ret;

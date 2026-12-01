@@ -48,6 +48,18 @@ class NodeKeyMap {
     return it == state_->nodes.end() ? UINT32_MAX : it->second;
   }
 
+  template <typename Entity>
+  int lookup(const Entity &entity, uint64_t key, uint32_t *id) const {
+    *id = UINT32_MAX;
+    if (key == UINT64_MAX) return 0;
+    const uint64_t slot = enabled_ ? find(key) : key;
+    if (slot >= entity.doc_cnt()) return 0;
+    uint64_t stored_key;
+    const int ret = entity.read_key(static_cast<uint32_t>(slot), &stored_key);
+    if (ret == 0 && stored_key == key) *id = static_cast<uint32_t>(slot);
+    return ret;
+  }
+
   void insert(uint64_t key, uint32_t id) {
     if (!enabled_ || key == UINT64_MAX) return;
     if (!state_) state_ = std::make_shared<State>();

@@ -117,7 +117,8 @@ int IVFDumper::dump_container_segment(const IndexStorage::Pointer &container,
   return 0;
 }
 
-int IVFDumper::dump_inverted_vector_finished(size_t slot_count) {
+int IVFDumper::dump_inverted_vector_finished(
+    size_t slot_count, const ExternalVectorSlots &external) {
   //! Dump Inverted Index Segment
   if (!block_.empty()) {
     int ret = this->dump_block();
@@ -179,21 +180,27 @@ int IVFDumper::dump_inverted_vector_finished(size_t slot_count) {
                            inverted_lists_meta_.data(), segment_size);
   ivf_check_error_code(ret);
 
+  //! Dump Mapping Segment
+  auto mapping = std::make_shared<std::vector<uint32_t>>();
+  if (slot_count > keys_.size() || !external.rows.empty()) {
+    ret = BuildPhysicalVectorSlots(keys_.data(), keys_.size(), slot_count,
+                                   external, mapping.get(), keys_.data());
+    ivf_check_error_code(ret);
+  }
   //! Dump Keys Segment
   ret = this->dump_segment(IVF_KEYS_SEG_ID, keys_.data(),
                            keys_.size() * sizeof(keys_[0]));
   ivf_check_error_code(ret);
 
-  //! Dump Mapping Segment
-  auto mapping = std::make_shared<std::vector<uint32_t>>();
-  if (slot_count > keys_.size()) {
-    mapping->assign(slot_count, UINT32_MAX);
-    for (uint32_t id = 0; id < keys_.size(); ++id) {
-      if (keys_[id] >= slot_count || (*mapping)[keys_[id]] != UINT32_MAX)
-        return IndexError_InvalidArgument;
-      (*mapping)[keys_[id]] = id;
-    }
-  } else {
+  if (!external.empty()) {
+    ret = external.in_key_order
+              ? dump_segment(kPhysicalVectorSlots, &kSlotsInKeyOrder,
+                             sizeof(kSlotsInKeyOrder))
+              : dump_segment(kPhysicalVectorSlots, mapping->data(),
+                             mapping->size() * sizeof(uint32_t));
+    ivf_check_error_code(ret);
+  }
+  if (slot_count <= keys_.size() || !external.empty()) {
     IVFUtility::Sort(keys_.data(), mapping.get(), keys_.size());
   }
   ret = this->dump_segment(IVF_MAPPING_SEG_ID, mapping->data(),

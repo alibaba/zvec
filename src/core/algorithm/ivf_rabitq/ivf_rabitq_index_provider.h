@@ -107,7 +107,7 @@ class IvfRabitqIndexProvider : public IndexProvider {
     uint64_t key() const override {
       uint32_t local_id = id_;
       if (include_empty_) {
-        status_ = entity_->slot_to_id(id_, &local_id);
+        status_ = entity_->slot_to_id(id_, &local_id, cursor_);
         if (status_ != 0 || local_id == UINT32_MAX) return UINT64_MAX;
       }
       return entity_->get_key(local_id);
@@ -136,6 +136,7 @@ class IvfRabitqIndexProvider : public IndexProvider {
     size_t id_{0};
     bool include_empty_{false};
     mutable int status_{0};
+    mutable LegacyDocumentSlotCursor cursor_;
   };
 
  private:

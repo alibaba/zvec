@@ -128,8 +128,7 @@ class HnswRabitqStreamer : public IndexStreamer {
 
   int get_vector_by_id(const uint32_t id,
                        IndexStorage::MemoryBlock &block) const override {
-    return entity_.contains_node(id) ? entity_.get_vector(id, block)
-                                     : IndexError_NoExist;
+    return entity_.get_vector_by_id(id, block);
   }
 
   //! Open index from file path

@@ -400,6 +400,8 @@ class ZVEC_CORE_API FlatIndex : public Index {
                           core::IndexContext::Pointer &context) override;
 
  private:
+  int prepare_streamer_open(const StorageOptions &options) override;
+
   //! Initialize the selected quantizer and synchronize encoding metadata.
   int create_and_init_turbo_quantizer(const std::string &name,
                                       const ailego::Params &params);
