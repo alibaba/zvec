@@ -43,8 +43,8 @@ namespace ailego {
 // constructed outside cache locks (e.g. immutable shared key storage).
 template <typename T, bool Reclaim = false>
 class CacheMetadataAllocator {
-  struct alignas(alignof(T) > alignof(size_t) ? alignof(T) : alignof(size_t))
-      Header {
+  struct alignas(alignof(T) > alignof(size_t) ? alignof(T)
+                                              : alignof(size_t)) Header {
     size_t charged;
   };
 
