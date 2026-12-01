@@ -143,6 +143,17 @@ struct VectorPageTableTestPeer {
   }
 };
 
+struct VecBufferPoolTestPeer {
+  static char *pin_writeback(VecBufferPool &pool, block_id_t id, bool *failed,
+                             bool wait = true) {
+    return pool.acquire_writeback_block(id, failed, wait);
+  }
+
+  static int writeback_error(const VecBufferPool &pool) {
+    return pool.writeback_error();
+  }
+};
+
 // Model a waiter descheduled between joining a load and consuming its result.
 // This makes eviction-before-wakeup deterministic, without sleeps or changing
 // production thread scheduling. The normal single-flight test covers cv wait.
@@ -1037,6 +1048,94 @@ TEST_F(BufferPoolTest, CompletedRangeWritebackKeepsPagesResident) {
     ASSERT_EQ(1u, persisted.read(page * kVectorPageSize, &value, 1));
     EXPECT_EQ('X', value);
   }
+}
+
+TEST_F(BufferPoolTest, WritebackPinRetriesRepeatedEvictionTransitions) {
+  init_vec_pool(/*capacity_pages=*/16, /*file_pages=*/1, /*writable=*/true);
+  QueueResidentSampleTestPeer::stop_background();
+  VecBufferPool pool(new_file(1), /*writable=*/true);
+  ASSERT_EQ(0, pool.init());
+  const char value = 'X';
+  ASSERT_EQ(0, pool.write_range(0, 1, &value));
+
+  std::atomic<bool> stop{false};
+  std::atomic<size_t> transitions{0};
+  std::thread reclaimer([&] {
+    while (!stop.load(std::memory_order_acquire)) {
+      if (VectorPageTableTestPeer::begin_clean_reclaim(pool.page_table_, 0)) {
+        transitions.fetch_add(1, std::memory_order_release);
+        std::this_thread::yield();
+        VectorPageTableTestPeer::abort_clean_reclaim(pool.page_table_, 0);
+      }
+      std::this_thread::yield();
+    }
+  });
+  auto join = ScopeGuard::Make([&] {
+    stop.store(true, std::memory_order_release);
+    reclaimer.join();
+  });
+  while (transitions.load(std::memory_order_acquire) == 0) {
+    std::this_thread::yield();
+  }
+
+  // Each wait can finish just before the next reclaim starts. There is no
+  // fixed retry count that can classify that competition as an I/O error.
+  for (size_t i = 0; i < 10000; ++i) {
+    bool failed = false;
+    char *buffer = VecBufferPoolTestPeer::pin_writeback(pool, 0, &failed);
+    ASSERT_FALSE(failed);
+    ASSERT_NE(nullptr, buffer);
+    EXPECT_EQ(value, buffer[0]);
+    pool.page_table_.release_block(0);
+  }
+  EXPECT_EQ(0u, pool.stats().writeback_failures);
+  EXPECT_EQ(0, VecBufferPoolTestPeer::writeback_error(pool));
+}
+
+TEST_F(BufferPoolTest, WritebackPinDefersBusyPageWhileBatchHoldsLatches) {
+  init_vec_pool(/*capacity_pages=*/16, /*file_pages=*/1, /*writable=*/true);
+  QueueResidentSampleTestPeer::stop_background();
+  VecBufferPool pool(new_file(1), /*writable=*/true);
+  ASSERT_EQ(0, pool.init());
+  const char value = 'X';
+  ASSERT_EQ(0, pool.write_range(0, 1, &value));
+  ASSERT_TRUE(
+      VectorPageTableTestPeer::begin_clean_reclaim(pool.page_table_, 0));
+  {
+    auto restore = ScopeGuard::Make([&] {
+      VectorPageTableTestPeer::abort_clean_reclaim(pool.page_table_, 0);
+    });
+    bool failed = false;
+    EXPECT_EQ(nullptr, VecBufferPoolTestPeer::pin_writeback(pool, 0, &failed,
+                                                            /*wait=*/false));
+    EXPECT_FALSE(failed);
+    EXPECT_TRUE(pool.page_table_.is_block_dirty(0));
+    EXPECT_EQ(0u, pool.stats().writeback_failures);
+    EXPECT_EQ(0, VecBufferPoolTestPeer::writeback_error(pool));
+  }
+  EXPECT_EQ(0, pool.flush_all());
+  EXPECT_FALSE(pool.page_table_.is_block_dirty(0));
+  EXPECT_EQ(1u, pool.stats().writeback_pages);
+}
+
+TEST_F(BufferPoolTest, WritebackPinReportsUnloadedDirtyPage) {
+  init_vec_pool(/*capacity_pages=*/16, /*file_pages=*/1, /*writable=*/true);
+  QueueResidentSampleTestPeer::stop_background();
+  VecBufferPool pool(new_file(1), /*writable=*/true);
+  ASSERT_EQ(0, pool.init());
+  // An unloaded dirty page is a real invariant violation, unlike a page
+  // temporarily owned by an evictor. Keep that error observable.
+  pool.page_table_.mark_dirty(0);
+  auto clear = ScopeGuard::Make([&] { pool.page_table_.clear_dirty(0); });
+  bool failed = false;
+  EXPECT_EQ(nullptr, VecBufferPoolTestPeer::pin_writeback(pool, 0, &failed));
+  EXPECT_TRUE(failed);
+  EXPECT_EQ(1u, pool.stats().writeback_failures);
+  EXPECT_EQ(EIO, VecBufferPoolTestPeer::writeback_error(pool));
+  // Diagnosing the error must not leave a load claim behind.
+  EXPECT_EQ(VectorPageTable::LoadClaimResult::kClaimed,
+            pool.page_table_.try_claim_block_load(0));
+  EXPECT_TRUE(pool.page_table_.cancel_block_load(0));
 }
 
 TEST_F(BufferPoolTest, ConcurrentWritablePressureUsesBackgroundWriteback) {
