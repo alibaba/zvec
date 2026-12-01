@@ -132,13 +132,26 @@ class VectorColumnIndexer {
   VectorColumnIndexer() = default;
 
  private:
+  struct SearchIndexes {
+    std::shared_lock<std::shared_mutex> primary_lock, reference_lock;
+    core_interface::Index::Pointer primary, reference;
+  };
+
+  Result<SearchIndexes> acquire_search_indexes(
+      const VectorColumnIndexer *reference,
+      std::vector<uint64_t> *candidates = nullptr) const;
   Status load_nulls(const vector_column_params::ReadOptions &options);
+  Status load_legacy_nulls(std::optional<uint32_t> manifest_rows);
+  Status pad_legacy_target();
   Status flush_nulls();
   Status ensure_empty_index();
   Status recreate_empty_index(bool use_empty_flat);
   bool has_vector(uint32_t row) const;
   bool all_null() const {
-    return !legacy_without_validity_ && null_rows_.cardinality() == row_count_;
+    return null_rows_.cardinality() == row_count_;
+  }
+  bool can_use_empty_flat() const {
+    return !legacy_without_validity_ && all_null();
   }
   // protected:
   //  virtual bool init_proxima_params() = 0;
@@ -159,6 +172,9 @@ class VectorColumnIndexer {
   std::string engine_name_ = "proxima";
   bool is_sparse_{false};  // TODO: eliminate the dynamic flag and make it
                            // static/template/seperate class
+  // Search callbacks can read the segment while an insert holds its write
+  // lock. Release the bitmap lock before callbacks and pin the backing here.
+  mutable std::shared_mutex search_mutex_;
   mutable std::shared_mutex nulls_mutex_;
   roaring::Roaring null_rows_;
   uint32_t row_count_{0};
@@ -166,9 +182,8 @@ class VectorColumnIndexer {
   bool read_only_{false};
   bool use_mmap_{true};
   bool empty_flat_index_{false};
-  // Legacy block opened without a NULL bitmap: nullness is unknown, so every
-  // stored slot is treated as present and the column is never degraded to an
-  // empty Flat backing.
+  // Open the declared index type for legacy blocks, including empty ones.
+  // Their recoverable NULLs stay in memory until the block is modified.
   bool legacy_without_validity_{false};
 };
 

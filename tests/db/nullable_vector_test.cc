@@ -131,6 +131,8 @@ class NullableVectorTest
     for (const auto &entry : {std::make_pair("vec", it->second.first),
                               std::make_pair("other", it->second.second)}) {
       auto actual = doc.get<std::vector<float>>(entry.first);
+      EXPECT_EQ(doc.is_null(entry.first), !entry.second.has_value())
+          << doc.pk() << ":" << entry.first;
       ASSERT_EQ(actual.has_value(), entry.second.has_value())
           << doc.pk() << ":" << entry.first;
       if (actual) {
@@ -638,17 +640,19 @@ TEST_F(NullableVectorStorageTest, AllNullBackingAcceptsLaterVectors) {
 
 TEST_F(NullableVectorStorageTest, LegacyNullableIndexesOpenWithWarning) {
   const std::string path = "test_nullable_legacy";
-  for (int kind : {0, 1, 2}) {
+  for (int kind : {0, 1, 2, 3, 4}) {
     for (bool mmap : {false, true}) {
       SCOPED_TRACE(kind);
       SCOPED_TRACE(mmap);
       FileHelper::RemoveDirectory(path);
       ASSERT_TRUE(FileHelper::CreateDirectory(path));
-      const bool sparse = kind == 1;
+      const bool sparse = kind == 1 || kind == 3;
       FieldSchema field(
           "vec", sparse ? DataType::SPARSE_VECTOR_FP32 : DataType::VECTOR_FP32,
           sparse ? 0 : 16, false,
-          std::make_shared<FlatIndexParams>(MetricType::IP));
+          std::make_shared<FlatIndexParams>(
+              MetricType::IP,
+              kind >= 3 ? QuantizeType::FP16 : QuantizeType::UNDEFINED));
       const auto file = path + "/index";
       // A non-nullable writer produces the old core-only format, without
       // validity metadata. Include intermediate padding and trailing NULLs.
@@ -684,6 +688,59 @@ TEST_F(NullableVectorStorageTest, LegacyNullableIndexesOpenWithWarning) {
         EXPECT_FALSE(FileHelper::FileExists(file + ".nulls"));
         ASSERT_TRUE(legacy.close().ok());
       }
+      auto legacy = std::make_shared<VectorColumnIndexer>(file, nullable);
+      ASSERT_TRUE(legacy->open({mmap, false, true, 4, false}).ok());
+      EXPECT_EQ(4U, legacy->row_count());
+      // The old file cannot store the fourth row. An identifiable interior
+      // gap is NULL too; a stored zero vector remains present.
+      EXPECT_EQ(StatusCode::NOT_FOUND, legacy->fetch(1).error().code());
+      EXPECT_EQ(StatusCode::NOT_FOUND, legacy->fetch(3).error().code());
+      auto live =
+          std::make_shared<VectorColumnIndexer>(path + "/live", nullable);
+      ASSERT_TRUE(live->open({mmap, true}).ok());
+      std::vector<float> dense(16, 1);
+      uint32_t dim = 1;
+      float value = 1;
+      vector_column_params::VectorData vector;
+      if (sparse)
+        vector.vector = vector_column_params::SparseVector{1, &dim, &value};
+      else
+        vector.vector = vector_column_params::DenseVector{dense.data()};
+      ASSERT_TRUE(live->insert(vector, 0).ok());
+      ASSERT_TRUE(live->insert(vector, 1).ok());
+      for (bool purge : {false, true}) {
+        auto output = path + (purge ? "/purged" : "/rebuilt");
+        VectorColumnIndexer rebuilt(output, nullable);
+        ASSERT_TRUE(rebuilt.open({mmap, true}).ok());
+        auto filter = purge ? EasyIndexFilter::Create([](uint64_t row) {
+          return row == 0 || row == 4;
+        })
+                            : nullptr;
+        auto status = rebuilt.merge({legacy, live}, filter);
+        ASSERT_TRUE(status.ok()) << status.message();
+        ASSERT_TRUE(rebuilt.close().ok());
+        const auto rows = purge ? 4U : 6U;
+        ASSERT_TRUE(rebuilt.open({mmap, false, true, rows, true}).ok());
+        const auto present =
+            purge ? std::vector<bool>{false, kind != 2, false, true}
+                  : std::vector<bool>{kind != 2, false, kind != 2,
+                                      false,     true,  true};
+        for (uint32_t row = 0; row < rows; ++row) {
+          auto result = rebuilt.fetch(row);
+          if (present[row]) {
+            EXPECT_TRUE(result) << row;
+          } else {
+            ASSERT_FALSE(result) << row;
+            EXPECT_EQ(StatusCode::NOT_FOUND, result.error().code());
+          }
+        }
+        ASSERT_TRUE(rebuilt.close().ok());
+      }
+      ASSERT_TRUE(live->close().ok());
+      EXPECT_FALSE(FileHelper::FileExists(file + ".nulls"));
+      EXPECT_EQ(kind == 2 ? 0U : 3U,
+                legacy->debug_get_index()->get_doc_count());
+      ASSERT_TRUE(legacy->close().ok());
       // Legacy non-nullable fields continue to use their existing read path.
       VectorColumnIndexer non_nullable(file, field);
       ASSERT_TRUE(non_nullable.open({mmap, false, true, 4, false}).ok());
@@ -692,6 +749,18 @@ TEST_F(NullableVectorStorageTest, LegacyNullableIndexesOpenWithWarning) {
         EXPECT_TRUE(non_nullable.fetch(2));
       }
       ASSERT_TRUE(non_nullable.close().ok());
+
+      // Filling an interior gap on a writable legacy block must reserve its
+      // missing tail before a sidecar covering all four rows is published.
+      ASSERT_TRUE(legacy->open({mmap, false, false, 4, false}).ok());
+      ASSERT_TRUE(legacy->insert(vector, 1).ok());
+      ASSERT_TRUE(legacy->close().ok());
+      ASSERT_TRUE(legacy->open({mmap, false, true, 4, true}).ok());
+      EXPECT_TRUE(legacy->fetch(1));
+      auto trailing = legacy->fetch(3);
+      ASSERT_FALSE(trailing);
+      EXPECT_EQ(StatusCode::NOT_FOUND, trailing.error().code());
+      ASSERT_TRUE(legacy->close().ok());
       FileHelper::RemoveDirectory(path);
     }
   }
@@ -760,7 +829,8 @@ TEST_F(NullableVectorStorageTest, SparseNullsSurviveReindexAndReopen) {
       doc.set<int32_t>("ordinal", i);
       pks.push_back(doc.pk());
       if (i % 2 == 1 && i != 7) {
-        Sparse value{{1, 3}, {float(i), float(i + 1)}};
+        Sparse value;
+        if (i != 5) value = {{1, 3}, {float(i), float(i + 1)}};
         doc.set("vec", value);
         vectors[doc.pk()] = value;
       } else if (i == 7)
@@ -792,9 +862,16 @@ TEST_F(NullableVectorStorageTest, SparseNullsSurviveReindexAndReopen) {
       auto rows = collection->query(scan);
       ASSERT_TRUE(rows) << rows.error().message();
       ASSERT_EQ(rows->size(), 8U);
-      for (const auto &doc : *rows)
+      for (const auto &doc : *rows) {
+        EXPECT_EQ(doc->is_null("vec"), vectors.count(doc->pk()) == 0);
         EXPECT_EQ(doc->get<Sparse>("vec").has_value(),
                   vectors.count(doc->pk()) != 0);
+      }
+      scan.include_vector_ = false;
+      rows = collection->query(scan);
+      ASSERT_TRUE(rows) << rows.error().message();
+      ASSERT_EQ(rows->size(), 8U);
+      for (const auto &doc : *rows) EXPECT_FALSE(doc->has("vec"));
       const uint32_t index = 1;
       const float one = 1;
       SearchQuery knn;

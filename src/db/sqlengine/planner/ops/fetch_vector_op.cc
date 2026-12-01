@@ -102,16 +102,11 @@ Result<std::shared_ptr<arrow::Array>> fetch_sparse_vector_helper(
     }
     const auto &data = std::get<vector_column_params::SparseVectorBuffer>(
         vector_res.value().vector_buffer);
-    if (data.indices.empty()) {
-      // will auto append to sub builder
-      CHECK_ARROW_STATUS("Append failed", sparse_builder->AppendNull());
-    } else {
-      CHECK_ARROW_STATUS("Append failed", sparse_builder->Append(true));
-      CHECK_ARROW_STATUS("Append failed",
-                         sparse_index_builder->Append(data.indices));
-      CHECK_ARROW_STATUS("Append failed",
-                         sparse_value_builder->Append(data.values));
-    }
+    CHECK_ARROW_STATUS("Append failed", sparse_builder->Append(true));
+    CHECK_ARROW_STATUS("Append failed",
+                       sparse_index_builder->Append(data.indices));
+    CHECK_ARROW_STATUS("Append failed",
+                       sparse_value_builder->Append(data.values));
   }
 
   auto vector_array_ret = sparse_builder->Finish();

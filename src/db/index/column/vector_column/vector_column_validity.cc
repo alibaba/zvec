@@ -52,7 +52,7 @@ Status VectorColumnIndexer::insert_null(uint32_t doc_id) {
     return Status::InvalidArgument("Vector row ID is out of range");
   if (doc_id < row_count_)
     return Status::InvalidArgument("Vector rows must be appended");
-  if (all_null() && !empty_flat_index_) {
+  if (can_use_empty_flat() && !empty_flat_index_) {
     auto status = recreate_empty_index(true);
     if (!status.ok()) return status;
   }
@@ -60,6 +60,7 @@ Status VectorColumnIndexer::insert_null(uint32_t doc_id) {
     return Status::InternalError("Failed to allocate NULL vector document");
   null_rows_.addRange(row_count_, uint64_t{doc_id} + 1);
   row_count_ = doc_id + 1;
+  legacy_without_validity_ = false;
   nulls_dirty_ = true;
   return Status::OK();
 }
@@ -80,10 +81,9 @@ Status VectorColumnIndexer::load_nulls(
           "Failed to remove stale vector NULL bitmap: ", path);
     return Status::OK();
   }
-  // A legacy block (manifest without validity metadata) never marked NULL
-  // rows, so the original data may already be lost. Open it best-effort with
-  // a warning rather than refusing: every stored slot is treated as present.
-  auto warn_legacy = [&] {
+  if (!FileHelper::FileExists(path)) {
+    if (options.require_validity)
+      return Status::InternalError("Missing vector NULL bitmap: ", path);
     LOG_WARN(
         "Legacy nullable vector field '%s' at %s has no NULL bitmap. NULL "
         "vectors inserted by an older version were not marked, so "
@@ -94,42 +94,69 @@ Status VectorColumnIndexer::load_nulls(
         "https://github.com/alibaba/zvec/issues.",
         field_schema_.name().c_str(), index_file_path_.c_str());
     legacy_without_validity_ = true;
-    null_rows_ = roaring::Roaring{};
-    row_count_ = index ? index->get_doc_count() : 0;
-    nulls_dirty_ = false;
-    return Status::OK();
-  };
-  if (FileHelper::FileExists(path)) {
-    std::ifstream in(ailego::FileHelper::PathFromUtf8(path), std::ios::binary);
-    if (!in)
-      return Status::InternalError("Failed to read vector NULL bitmap: ", path);
-    std::string bytes((std::istreambuf_iterator<char>(in)), {});
-    if (in.bad() || bytes.size() < 16 || bytes.compare(0, 8, "ZVECNL01") != 0 ||
-        Get32(bytes.data() + bytes.size() - 4) !=
-            ailego::Crc32c::Hash(bytes.data(), bytes.size() - 4)) {
-      return Status::InternalError("Invalid vector NULL bitmap: ", path);
-    }
-    row_count_ = Get32(bytes.data() + 8);
-    try {
-      null_rows_ =
-          roaring::Roaring::readSafe(bytes.data() + 12, bytes.size() - 16);
-    } catch (const std::exception &) {
-      return Status::InternalError("Corrupt vector NULL bitmap: ", path);
-    }
-    if ((!null_rows_.isEmpty() && null_rows_.maximum() >= row_count_) ||
-        (options.row_count && *options.row_count != row_count_) ||
-        (index && index->get_doc_count() != row_count_)) {
-      return Status::InternalError(
-          "Vector NULL bitmap disagrees with block/index: ", path,
-          " rows=", row_count_,
-          " index_rows=", index ? index->get_doc_count() : 0);
-    }
     return Status::OK();
   }
-  if (options.require_validity)
-    return Status::InternalError("Missing vector NULL bitmap: ", path);
+  std::ifstream in(ailego::FileHelper::PathFromUtf8(path), std::ios::binary);
+  if (!in)
+    return Status::InternalError("Failed to read vector NULL bitmap: ", path);
+  std::string bytes((std::istreambuf_iterator<char>(in)), {});
+  if (in.bad() || bytes.size() < 16 || bytes.compare(0, 8, "ZVECNL01") != 0 ||
+      Get32(bytes.data() + bytes.size() - 4) !=
+          ailego::Crc32c::Hash(bytes.data(), bytes.size() - 4)) {
+    return Status::InternalError("Invalid vector NULL bitmap: ", path);
+  }
+  row_count_ = Get32(bytes.data() + 8);
+  try {
+    null_rows_ =
+        roaring::Roaring::readSafe(bytes.data() + 12, bytes.size() - 16);
+  } catch (const std::exception &) {
+    return Status::InternalError("Corrupt vector NULL bitmap: ", path);
+  }
+  if ((!null_rows_.isEmpty() && null_rows_.maximum() >= row_count_) ||
+      (options.row_count && *options.row_count != row_count_)) {
+    return Status::InternalError("Vector NULL bitmap disagrees with block: ",
+                                 path, " rows=", row_count_);
+  }
+  return Status::OK();
+}
 
-  return warn_legacy();
+Status VectorColumnIndexer::load_legacy_nulls(
+    std::optional<uint32_t> manifest_rows) {
+  auto recover = [&](const auto &provider) -> Status {
+    if (!provider)
+      return Status::InternalError("Missing legacy vector provider");
+    const auto slots = provider->slot_count();
+    if (slots > manifest_rows.value_or(UINT32_MAX))
+      return Status::InternalError("Legacy vector range exceeds block: ",
+                                   index_file_path_);
+    row_count_ = manifest_rows.value_or(static_cast<uint32_t>(slots));
+    auto iter = provider->create_slot_iterator();
+    if (!iter) return Status::InternalError("Missing legacy vector iterator");
+    uint32_t row = 0;
+    for (; row < slots && iter->is_valid(); iter->next(), ++row) {
+      const auto key = iter->key();
+      if (iter->status() != 0)
+        return Status::InternalError("Cannot read legacy vector slot: ",
+                                     index_file_path_);
+      if (key == UINT64_MAX) null_rows_.add(row);
+    }
+    if (iter->status() != 0 || row != slots || iter->is_valid())
+      return Status::InternalError("Invalid legacy vector range: ",
+                                   index_file_path_);
+    null_rows_.addRange(row, row_count_);
+    return Status::OK();
+  };
+  if (is_sparse_)
+    return recover(index->index_searcher()->create_sparse_provider());
+  return recover(index->create_index_provider());
+}
+
+Status VectorColumnIndexer::pad_legacy_target() {
+  if (legacy_without_validity_ && index->get_doc_count() < row_count_ &&
+      index->add({core_interface::NullVector{}}, row_count_ - 1) != 0)
+    return Status::InternalError("Cannot extend writable legacy vector block: ",
+                                 index_file_path_);
+  return Status::OK();
 }
 
 Status VectorColumnIndexer::flush_nulls() {

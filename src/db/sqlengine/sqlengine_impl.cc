@@ -361,6 +361,7 @@ SQLEngineImpl::search_by_query_info(
 
 template <typename T>
 std::vector<T> to_vector(const char *data, size_t size) {
+  if (size == 0) return {};
   std::vector<T> vec(size);
   memcpy(vec.data(), data, size * sizeof(T));
   return vec;
@@ -375,6 +376,7 @@ Status fill_doc_sparse_vector(const arrow::StructArray *typed_arr,
   bool has_null = typed_arr->null_count() > 0;
   for (int64_t i = 0; i < typed_arr->length(); ++i, ++doc_it) {
     if (has_null && typed_arr->IsNull(i)) {
+      (*doc_it)->set_null(field_name);
       continue;
     }
     auto indice_data = indices->GetView(i);
@@ -411,6 +413,8 @@ Status fill_doc_vector(const arrow::BinaryArray *typed_arr,
       (*doc_it)->set(field_name, std::vector<VectorType>(
                                      (const VectorType *)&data[0],
                                      (const VectorType *)&data[0] + dimension));
+    } else {
+      (*doc_it)->set_null(field_name);
     }
   }
   return Status::OK();
