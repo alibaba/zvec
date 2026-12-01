@@ -26,6 +26,7 @@
 #include <sparsehash/dense_hash_set>
 #include <zvec/ailego/container/heap.h>
 #include <zvec/core/framework/index_framework.h>
+#include "utility/live_vector_count.h"
 #include "utility/node_key_map.h"
 #include "hnsw_chunk.h"
 #include "hnsw_entity.h"
@@ -58,7 +59,13 @@ class HnswStreamerEntity : public HnswEntity {
   //! Get primary key of the node id
   key_t get_key(node_id_t id) const override;
   int read_key(node_id_t id, key_t *key) const override;
-  virtual key_t read_stored_key(node_id_t id) const;
+
+  size_t vector_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return vector_count_.get(*this);
+  }
+
+  virtual key_t read_node_key(node_id_t id) const;
 
   //! Get vector feature data by key
   const void *get_vector(node_id_t id) const override;
@@ -120,11 +127,11 @@ class HnswStreamerEntity : public HnswEntity {
   }
 
   key_t key_of_existing_node(node_id_t id) const override {
-    return key_map_.enabled() ? read_stored_key(id) : id;
+    return key_map_.enabled() ? read_node_key(id) : id;
   }
 
   key_t key_of_existing_node_typed(node_id_t id) const {
-    return key_map_.enabled() ? read_stored_key(id) : id;
+    return key_map_.enabled() ? read_node_key(id) : id;
   }
 
  public:
@@ -618,7 +625,8 @@ class HnswStreamerEntity : public HnswEntity {
 
  protected:
   IndexStreamer::Stats &stats_;
-  std::mutex mutex_{};
+  mutable std::mutex mutex_{};
+  LiveVectorCount vector_count_;
   size_t docs_hard_limit_{UINT32_MAX};
   //! Guards upper_neighbor_index_ and upper_neighbor_chunks_ against
   //! concurrent reads (find) and writes (insert/emplace_back).

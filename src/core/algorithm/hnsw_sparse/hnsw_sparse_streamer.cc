@@ -879,21 +879,20 @@ int HnswSparseStreamer::search_bf_by_p_keys_impl(
 
       for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
         uint64_t pk = p_keys[q][idx];
-        if (pk == kInvalidKey) continue;
-        if (!ctx->filter().is_valid() || !ctx->filter()(pk)) {
-          node_id_t id = entity_.get_id(pk);
-          if (id != kInvalidNodeId) {
-            dist_t dist = ctx->dist_calculator().dist(id);
-
-            std::string group_id = group_by(id);
-
-            auto &topk_heap = ctx->group_topk_heaps()[group_id];
-            if (topk_heap.empty()) {
-              topk_heap.limit(ctx->group_topk());
-            }
-            topk_heap.emplace(id, dist);
-          }
+        const node_id_t id = entity_.get_id(pk);
+        if (id == kInvalidNodeId ||
+            (ctx->filter().is_valid() && ctx->filter()(pk))) {
+          continue;
         }
+        dist_t dist = ctx->dist_calculator().dist(id);
+
+        std::string group_id = group_by(id);
+
+        auto &topk_heap = ctx->group_topk_heaps()[group_id];
+        if (topk_heap.empty()) {
+          topk_heap.limit(ctx->group_topk());
+        }
+        topk_heap.emplace(id, dist);
       }
       ctx->topk_to_result(q);
 
@@ -915,14 +914,12 @@ int HnswSparseStreamer::search_bf_by_p_keys_impl(
       topk.clear();
       for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
         key_t pk = p_keys[q][idx];
-        if (pk == kInvalidKey) continue;
-        if (!filter.is_valid() || !filter(pk)) {
-          node_id_t id = entity_.get_id(pk);
-          if (id != kInvalidNodeId) {
-            dist_t dist = ctx->dist_calculator().dist(id);
-            topk.emplace(id, dist);
-          }
+        const node_id_t id = entity_.get_id(pk);
+        if (id == kInvalidNodeId || (filter.is_valid() && filter(pk))) {
+          continue;
         }
+        dist_t dist = ctx->dist_calculator().dist(id);
+        topk.emplace(id, dist);
       }
       ctx->topk_to_result(q);
 

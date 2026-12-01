@@ -1175,6 +1175,7 @@ TEST_F(HnswSparseStreamerTest, SearcherSkipsSentinelCandidatesBeforeCallbacks) {
   for (uint64_t key : {10, 20}) {
     ASSERT_EQ(0, streamer->add_impl(key, 1, &dimension, &value, qmeta, writer));
   }
+  ASSERT_EQ(0, streamer->reserve_slots(3));
   const auto path = dir_ + "SentinelSearcher";
   auto dumper = IndexFactory::CreateDumper("FileDumper");
   ASSERT_EQ(0, dumper->create(path));
@@ -1216,6 +1217,58 @@ TEST_F(HnswSparseStreamerTest, SearcherSkipsSentinelCandidatesBeforeCallbacks) {
       ASSERT_EQ(2U, context->result().size());
       for (const auto &doc : context->result())
         EXPECT_TRUE(doc.key() == 10 || doc.key() == 20);
+    }
+  }
+}
+
+TEST_F(HnswSparseStreamerTest, NativeDumpLoadsSparseSlotsWithoutNeighbors) {
+  const IndexQueryMeta qmeta(IndexMeta::MT_SPARSE, IndexMeta::DT_FP32);
+  const uint32_t dimension = 17;
+  const float value = 1;
+  for (size_t live : {0, 1}) {
+    SCOPED_TRACE(live);
+    const auto tag = std::to_string(live);
+    auto streamer = IndexFactory::CreateStreamer("HnswSparseStreamer");
+    auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(dir_ + "EdgelessSource" + tag, true));
+    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, {}));
+    ASSERT_EQ(0, streamer->open(storage));
+    if (live) {
+      auto context = streamer->create_context();
+      ASSERT_EQ(0,
+                streamer->add_impl(100, 1, &dimension, &value, qmeta, context));
+    }
+    ASSERT_EQ(0, streamer->reserve_slots(3));
+    const auto path = dir_ + "EdgelessSearcher" + tag;
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, dumper->create(path));
+    ASSERT_EQ(0, streamer->dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+
+    for (bool in_memory : {false, true}) {
+      SCOPED_TRACE(in_memory);
+      auto searcher = IndexFactory::CreateSearcher("HnswSparseSearcher");
+      auto reader = IndexFactory::CreateStorage("FileReadStorage");
+      ASSERT_EQ(0, reader->open(path, false));
+      Params params;
+      params.set(PARAM_HNSW_SPARSE_SEARCHER_NEIGHBORS_IN_MEMORY_ENABLE,
+                 in_memory);
+      params.set(PARAM_HNSW_SPARSE_SEARCHER_BRUTE_FORCE_THRESHOLD, 0U);
+      ASSERT_EQ(0, searcher->init(params));
+      ASSERT_EQ(0, searcher->load(reader, {}));
+      auto provider = searcher->create_sparse_provider();
+      ASSERT_NE(nullptr, provider);
+      EXPECT_EQ(3U, provider->slot_count());
+      EXPECT_EQ(live, provider->count());
+      auto context = searcher->create_context();
+      context->set_topk(2);
+      ASSERT_EQ(0,
+                searcher->search_impl(1, &dimension, &value, qmeta, context));
+      ASSERT_EQ(live, context->result().size());
+      if (live) EXPECT_EQ(100U, context->result()[0].key());
     }
   }
 }

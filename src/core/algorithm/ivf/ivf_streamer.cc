@@ -113,7 +113,9 @@ int IVFStreamer::open(IndexStorage::Pointer storage) {
   if (!entity_) {
     return IndexError_NoMemory;
   }
-  ret = entity_->load(storage);
+  bool document_ids = false;
+  params_.get(PARAM_IVF_SEARCHER_DOCUMENT_IDS, &document_ids);
+  ret = entity_->load(storage, document_ids);
   ivf_check_error_code(ret);
 
   // Restore from the persisted descriptor, including when an injected

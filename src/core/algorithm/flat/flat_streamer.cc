@@ -802,20 +802,19 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_p_keys_impl(
     bf_context->group_topk_heaps().clear();
     for (node_id_t idx = 0; idx < p_keys[q].size(); ++idx) {
       uint64_t key = p_keys[q][idx];
-      if (key == kInvalidKey) continue;
-      if (!bf_context->filter().is_valid() || !bf_context->filter()(key)) {
-        dist_t dist = 0;
-        IndexStorage::MemoryBlock block;
-        if (entity_->get_vector_by_key(key, block) != 0) continue;
-        entity_->row_major_distance(query, block.data(), 1, &dist);
-
-        std::string group_id = group_by(key);
-        auto &topk_heap = bf_context->group_topk_heaps()[group_id];
-        if (topk_heap.empty()) {
-          topk_heap.limit(bf_context->group_topk());
-        }
-        topk_heap.emplace(key, dist);
+      if (bf_context->filter().is_valid() &&
+          (!entity_->contains_key(key) || bf_context->filter()(key)))
+        continue;
+      IndexStorage::MemoryBlock block;
+      if (entity_->get_vector_by_key(key, block) != 0) continue;
+      dist_t dist = 0;
+      entity_->row_major_distance(query, block.data(), 1, &dist);
+      std::string group_id = group_by(key);
+      auto &topk_heap = bf_context->group_topk_heaps()[group_id];
+      if (topk_heap.empty()) {
+        topk_heap.limit(bf_context->group_topk());
       }
+      topk_heap.emplace(key, dist);
     }
     bf_context->topk_to_group_result(q);
     query = static_cast<const char *>(query) + qmeta.element_size();

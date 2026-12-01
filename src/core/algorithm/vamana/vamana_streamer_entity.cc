@@ -45,10 +45,10 @@ int VamanaStreamerEntity::init(size_t /*max_doc_cnt*/) {
 
 key_t VamanaStreamerEntity::get_key(node_id_t id) const {
   if (id >= doc_cnt()) return kInvalidKey;
-  return read_stored_key(id);
+  return read_node_key(id);
 }
 
-key_t VamanaStreamerEntity::read_stored_key(node_id_t id) const {
+key_t VamanaStreamerEntity::read_node_key(node_id_t id) const {
   key_t key = kInvalidKey;
   read_key(id, &key);
   return key;
@@ -71,7 +71,7 @@ int VamanaStreamerEntity::read_key(node_id_t id, key_t *key) const {
     LOG_ERROR("Read key failed, node_id=%u", id);
     return IndexError_ReadData;
   }
-  *key = *reinterpret_cast<const key_t *>(block.data());
+  *key = key_map_.key_for_slot(id, *static_cast<const key_t *>(block.data()));
   return 0;
 }
 
@@ -361,6 +361,7 @@ void VamanaStreamerEntity::update_entry_point(node_id_t ep) {
 int VamanaStreamerEntity::open(IndexStorage::Pointer stg,
                                uint64_t max_index_size, bool check_crc) {
   std::lock_guard<std::mutex> lock(mutex_);
+  vector_count_.reset();
   bool huge_page = stg->is_huge_page();
 
   int ret = broker_->open(std::move(stg), chunk_size_, check_crc);

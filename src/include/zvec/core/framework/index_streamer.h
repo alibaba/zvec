@@ -82,6 +82,13 @@ class IndexStreamer : public IndexRunner {
   //! Close index
   virtual int close() = 0;
 
+  //! Count stored vectors, excluding empty slots.
+  virtual size_t vector_count() const {
+    if (auto provider = create_provider()) return provider->count();
+    auto provider = create_sparse_provider();
+    return provider ? provider->count() : 0;
+  }
+
   // Append empty slots up to count. With require_growth, reject a count
   // within the current slot range.
   virtual int reserve_slots(uint32_t /*count*/,

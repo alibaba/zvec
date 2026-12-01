@@ -46,6 +46,12 @@ class VamanaStreamer : public IndexStreamer {
 
   IndexProvider::Pointer create_provider() const override;
 
+  size_t vector_count() const override {
+    // Count may read the contiguous keys while prepare_write replaces them.
+    std::lock_guard<std::mutex> lock(mutex_);
+    return state_ == STATE_OPENED ? entity_->vector_count() : 0;
+  }
+
   int add_impl(uint64_t pkey, const void *query, const IndexQueryMeta &qmeta,
                Context::Pointer &context) override;
 

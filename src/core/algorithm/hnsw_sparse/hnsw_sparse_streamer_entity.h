@@ -19,6 +19,7 @@
 #include <sparsehash/dense_hash_set>
 #include <zvec/ailego/container/heap.h>
 #include <zvec/core/framework/index_framework.h>
+#include "utility/live_vector_count.h"
 #include "utility/node_key_map.h"
 #include "hnsw_sparse_chunk.h"
 #include "hnsw_sparse_entity.h"
@@ -42,9 +43,15 @@ class HnswSparseStreamerEntity : public HnswSparseEntity {
   //! Get primary key of the node id
   key_t get_key(node_id_t id) const override;
   int read_key(node_id_t id, key_t *key) const override;
-  key_t read_stored_key(node_id_t id) const;
+
+  size_t vector_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return vector_count_.get(static_cast<const HnswSparseEntity &>(*this));
+  }
+
+  key_t read_node_key(node_id_t id) const;
   key_t key_of_existing_node(node_id_t id) const override {
-    return key_map_.enabled() ? read_stored_key(id) : id;
+    return key_map_.enabled() ? read_node_key(id) : id;
   }
 
 
@@ -520,6 +527,7 @@ class HnswSparseStreamerEntity : public HnswSparseEntity {
   IndexStreamer::Stats &stats_;
   HNSWSparseHeader header_{};
   mutable std::mutex mutex_{};
+  LiveVectorCount vector_count_;
   size_t docs_hard_limit_{UINT32_MAX};
   size_t max_index_size_{0UL};
   uint32_t chunk_size_{kDefaultChunkSize};

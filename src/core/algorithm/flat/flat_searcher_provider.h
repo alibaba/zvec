@@ -45,6 +45,14 @@ class FlatSearcherProvider : public IndexProvider {
         new (std::nothrow) FlatSearcherProvider::Iterator(owner_));
   }
 
+  IndexProvider::Iterator::Pointer create_slot_iterator() override {
+    return std::make_unique<Iterator>(owner_, true);
+  }
+
+  size_t slot_count() const override {
+    return owner_->slot_count();
+  }
+
   //! Retrieve count of vectors
   size_t count() const override {
     return total_vector_count_;
@@ -89,7 +97,8 @@ class FlatSearcherProvider : public IndexProvider {
   class Iterator : public IndexProvider::Iterator {
    public:
     //! Constructor
-    Iterator(const FlatSearcher<BATCH_SIZE> *owner) {
+    Iterator(const FlatSearcher<BATCH_SIZE> *owner, bool include_empty = false)
+        : include_empty_(include_empty) {
       block_buffer_.resize(BATCH_SIZE * owner->meta().element_size());
       feature_size_ = owner->meta().element_size();
       features_segment_ = owner->clone_features_segment();
@@ -105,21 +114,29 @@ class FlatSearcherProvider : public IndexProvider {
     //! NOTICE: the vec feature will be changed after iterating to next, so
     //! the caller need to keep a copy of it before iterator to next vector
     const void *data() const override {
-      return data_;
+      return has_value() ? data_ : nullptr;
     }
 
     //! Test if the iterator is valid
     bool is_valid() const override {
-      return (!invalid_ && cursor_index_ < total_vector_count_);
+      return !status_ && (include_empty_ ? slot_ < owner_->slot_count()
+                                         : cursor_index_ < total_vector_count_);
     }
 
     //! Retrieve primary key
     uint64_t key() const override {
-      return owner_->key(cursor_index_);
+      return has_value() ? owner_->key(cursor_index_) : kInvalidKey;
+    }
+
+    int status() const override {
+      return status_;
     }
 
     //! Next iterator
     void next() override {
+      const bool live = has_value();
+      ++slot_;
+      if (!live) return;
       ++cursor_index_;
 
       if ((cursor_index_ % BATCH_SIZE) != 0) {
@@ -130,12 +147,16 @@ class FlatSearcherProvider : public IndexProvider {
     }
 
    protected:
+    bool has_value() const {
+      return cursor_index_ < total_vector_count_ &&
+             (!include_empty_ || owner_->slot_position(cursor_index_) == slot_);
+    }
+
     //! Read a block of data
     void next_block() {
       size_t read_size = 0;
 
       if (cursor_index_ >= total_vector_count_) {
-        invalid_ = true;
         return;
       }
 
@@ -145,10 +166,11 @@ class FlatSearcherProvider : public IndexProvider {
         read_size = (total_vector_count_ - cursor_index_) * feature_size_;
       }
       if (features_segment_->read(offset_, read_block_, read_size) !=
-          read_size) {
+              read_size ||
+          !read_block_.data()) {
         LOG_ERROR("Failed to read data (%zu bytes) from features segment",
                   read_size);
-        invalid_ = true;
+        status_ = IndexError_ReadData;
         return;
       }
       offset_ += read_size;
@@ -177,7 +199,9 @@ class FlatSearcherProvider : public IndexProvider {
     const uint8_t *data_{nullptr};
     uint64_t offset_{0};
     uint32_t cursor_index_{0};
-    bool invalid_{false};
+    bool include_empty_{false};
+    size_t slot_{0};
+    int status_{0};
   };
 
   //! Retrieve a vector via local index

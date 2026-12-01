@@ -52,6 +52,7 @@ void DiskAnnSearcherEntity::clear() {
   pq_meta_ = {};
   legacy_pq_layout_ = false;
   slot_count_ = 0;
+  legacy_document_slots_ = false;
 }
 
 void DiskAnnSearcherEntity::release_storage() {
@@ -78,6 +79,7 @@ const DiskAnnEntity::Pointer DiskAnnSearcherEntity::clone() const {
   entity->meta_ = meta_;
   entity->legacy_pq_layout_ = legacy_pq_layout_;
   entity->slot_count_ = slot_count_;
+  entity->legacy_document_slots_ = legacy_document_slots_;
   entity->pq_codes_ = pq_codes_;
   if (!pq_codes_.data()) entity->pq_data_segment_ = pq_data_segment_;
   entity->key_buffer_ = key_buffer_;
@@ -91,7 +93,8 @@ const DiskAnnEntity::Pointer DiskAnnSearcherEntity::clone() const {
 }
 
 int DiskAnnSearcherEntity::load(const IndexMeta &meta,
-                                IndexStorage::Pointer storage) {
+                                IndexStorage::Pointer storage,
+                                bool document_ids) {
   meta_ = meta;
 
   storage_ = storage;
@@ -118,7 +121,7 @@ int DiskAnnSearcherEntity::load(const IndexMeta &meta,
     return ret;
   }
 
-  ret = load_key_mapping_segment();
+  ret = load_key_mapping_segment(document_ids);
   if (ret != 0) {
     LOG_ERROR("Load Key Segment Failed, ret = %d", ret);
 
@@ -375,7 +378,7 @@ int DiskAnnSearcherEntity::load_entrypoint_segment() {
 }
 
 
-int DiskAnnSearcherEntity::load_key_mapping_segment() {
+int DiskAnnSearcherEntity::load_key_mapping_segment(bool document_ids) {
   key_mapping_segment_ = storage_->get(kDiskAnnKeyMappingSegmentId);
   if (!key_mapping_segment_) {
     LOG_ERROR("Miss or invalid segment %s",
@@ -388,6 +391,7 @@ int DiskAnnSearcherEntity::load_key_mapping_segment() {
       slots > UINT32_MAX)
     return IndexError_InvalidFormat;
   slot_count_ = slots;
+  legacy_document_slots_ = false;
 
   if (storage_->vec_buffer_pool()) {
     key_mapping_buffer_.reset();
@@ -410,16 +414,32 @@ int DiskAnnSearcherEntity::load_key_mapping_segment() {
       ++values;
     }
     if (values != doc_cnt()) return IndexError_InvalidFormat;
+  } else if (document_ids && doc_cnt() != 0) {
+    // A legacy compact mapping is sorted by key. Only document IDs imply slots.
+    diskann_id_t id;
+    int ret = read_mapping_id(slots - 1, &id);
+    if (ret != 0) return ret;
+    diskann_key_t last_key;
+    ret = read_key(id, &last_key);
+    if (ret != 0) return ret;
+    if (last_key < UINT32_MAX && last_key >= slots) {
+      slot_count_ = last_key + 1;
+      legacy_document_slots_ = true;
+    }
   }
   return 0;
 }
 
-int DiskAnnSearcherEntity::read_slot_id(size_t slot, diskann_id_t *id) const
+int DiskAnnSearcherEntity::read_slot_id(size_t slot, diskann_id_t *id) const {
+  if (slot >= slot_count()) return IndexError_OutOfRange;
+  return legacy_document_slots_ ? find_id(slot, id) : read_mapping_id(slot, id);
+}
+
+int DiskAnnSearcherEntity::read_mapping_id(size_t rank, diskann_id_t *id) const
     try {
   if (!id) return IndexError_InvalidArgument;
   *id = kInvalidId;
-  if (slot >= slot_count()) return IndexError_OutOfRange;
-  const size_t offset = slot * sizeof(*id);
+  const size_t offset = rank * sizeof(*id);
   if (key_mapping_buffer_.data()) {
     std::memcpy(id,
                 static_cast<const char *>(key_mapping_buffer_.data()) + offset,
@@ -432,7 +452,8 @@ int DiskAnnSearcherEntity::read_slot_id(size_t slot, diskann_id_t *id) const
     if (!block.data()) return IndexError_ReadData;
     std::memcpy(id, block.data(), sizeof(*id));
   }
-  if (*id == kInvalidId && slot_count() > doc_cnt()) return 0;
+  if (*id == kInvalidId && !legacy_document_slots_ && slot_count() > doc_cnt())
+    return 0;
   return *id < doc_cnt() ? 0 : IndexError_InvalidFormat;
 } catch (const std::bad_alloc &) {
   return IndexError_NoMemory;
@@ -448,15 +469,15 @@ diskann_id_t DiskAnnSearcherEntity::get_id(diskann_key_t key) const {
 int DiskAnnSearcherEntity::find_id(diskann_key_t key, diskann_id_t *id) const {
   if (!id) return IndexError_InvalidArgument;
   *id = kInvalidId;
-  if (slot_count() > doc_cnt()) {
-    return key < slot_count() ? read_slot_id(key, id) : 0;
+  if (!legacy_document_slots_ && slot_count() > doc_cnt()) {
+    return key < slot_count() ? read_mapping_id(key, id) : 0;
   }
   diskann_id_t start = 0;
   diskann_id_t end = doc_cnt();
   while (start < end) {
     const diskann_id_t mid = start + (end - start) / 2;
     diskann_id_t local_id;
-    int ret = read_slot_id(mid, &local_id);
+    int ret = read_mapping_id(mid, &local_id);
     if (ret != 0) return ret;
     diskann_key_t local_key;
     ret = read_key(local_id, &local_key);

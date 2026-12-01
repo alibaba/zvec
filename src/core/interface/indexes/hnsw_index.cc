@@ -109,6 +109,7 @@ int HNSWIndex::open(const std::string &file_path,
     return core::IndexError_Unsupported;
   }
 #endif
+  if (is_open_) return core::IndexError_NoReady;
   int ret = Index::open(file_path, storage_options);
   if (ret == 0) {
     file_path_ = file_path;
@@ -197,8 +198,32 @@ int HNSWIndex::open_streamer(const StorageOptions &options) {
     return Index::open_streamer(options);
   }
   core::IndexMeta persisted_meta;
-  if (core::IndexHelper::DeserializeFromStorage(storage_.get(),
-                                                &persisted_meta) != 0) {
+  int meta_status = core::IndexHelper::DeserializeFromStorage(storage_.get(),
+                                                              &persisted_meta);
+  if (meta_status == core::IndexError_NoExist) {
+    int ret = open_empty_builder(storage_);
+    if (ret == 0) {
+      auto empty = std::move(empty_builder_);
+      const auto &meta = empty->meta();
+      const auto &name = meta.quantizer_name();
+      if (is_sparse_ || param_.use_external_vector || param_.provider ||
+          (name != "PqInt4Quantizer" && name != "PqInt8Quantizer"))
+        return core::IndexError_Mismatch;
+      auto quantizer = core::IndexFactory::CreateQuantizer(name);
+      if (!quantizer) return core::IndexError_NoExist;
+      ret = quantizer->init(meta, meta.quantizer_params());
+      if (ret != 0) return ret;
+      converter_.reset();
+      reformer_.reset();
+      metric_.reset();
+      turbo_quantizer_ = std::move(quantizer);
+      proxima_index_meta_ = turbo_quantizer_->meta();
+      pending_quantizer_training_ = true;
+      empty_builder_ = std::move(empty);
+      is_trained_ = true;
+      return 0;
+    }
+    if (ret != core::IndexError_NoExist) return ret;
 #if !RABITQ_SUPPORTED
     if (param_.quantizer_param &&
         param_.quantizer_param->type == QuantizerType::kRabitq) {
@@ -208,6 +233,7 @@ int HNSWIndex::open_streamer(const StorageOptions &options) {
     return pending_quantizer_training_ ? core::IndexError_InvalidFormat
                                        : Index::open_streamer(options);
   }
+  if (meta_status != 0) return meta_status;
 #if !RABITQ_SUPPORTED
   if (persisted_meta.quantizer_name() == "RabitqQuantizer") {
     return core::IndexError_Unsupported;
@@ -529,6 +555,8 @@ int HNSWIndex::_prepare_for_search(
         "ef_search must be greater than 0 and less than or equal to 2048.");
     return core::IndexError_Runtime;
   }
+
+  if (empty_builder_) return 0;
 
   // Set group state first so set_topk() derives the effective candidate count.
   _set_group_by_on_context(search_param, context);

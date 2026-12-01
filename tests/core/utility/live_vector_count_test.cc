@@ -27,13 +27,16 @@ TEST(LiveVectorCountTest, RescansOnlyWhenKeysOrSlotBoundsChange) {
     size_t slot_count() const {
       return slots;
     }
-    bool contains_node(uint32_t id) const {
+    int read_key(uint32_t id, uint64_t *key) const {
       ++reads;
-      return values[id];
+      if (id == unreadable) return -1;
+      *key = values[id] ? id : UINT64_MAX;
+      return 0;
     }
     std::array<bool, 4> values{true, false, false, true};
     uint64_t revision{0};
     size_t slots{3};
+    uint32_t unreadable{UINT32_MAX};
     mutable size_t reads{0};
   } entity;
   LiveVectorCount count;
@@ -51,6 +54,16 @@ TEST(LiveVectorCountTest, RescansOnlyWhenKeysOrSlotBoundsChange) {
   EXPECT_EQ(3U, count.get(entity));
   EXPECT_EQ(3U, count.get(entity));
   EXPECT_EQ(10U, entity.reads);
+
+  entity.unreadable = 1;
+  ++entity.revision;
+  EXPECT_EQ(0U, count.get(entity));
+  EXPECT_EQ(12U, entity.reads);
+
+  entity.unreadable = UINT32_MAX;
+  EXPECT_EQ(3U, count.get(entity));
+  EXPECT_EQ(3U, count.get(entity));
+  EXPECT_EQ(16U, entity.reads);
 }
 
 }  // namespace

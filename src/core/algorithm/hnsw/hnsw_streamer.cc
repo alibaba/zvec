@@ -571,6 +571,15 @@ int HnswStreamer::open(IndexStorage::Pointer stg, bool read_only) {
   ret = entity_->get_index_meta(&index_meta);
   const bool new_index = ret == IndexError_NoExist;
   if (new_index) {
+    // Once IndexMeta exists, reopen uses the native graph. Materialize its
+    // previously committed NULL prefix before publishing that metadata.
+    uint32_t initial_slots = 0;
+    if (meta_.streamer_params().get(PARAM_HNSW_STREAMER_INITIAL_EMPTY_SLOTS,
+                                    &initial_slots) &&
+        initial_slots != 0) {
+      ret = entity_->add_vector_with_id(0, initial_slots - 1, nullptr);
+      if (ret != 0) return ret;
+    }
     if (!quantizer_ && !meta_.quantizer_name().empty()) {
       ret = RestoreQuantizer(stg_ref, meta_, &quantizer_);
       if (ret != 0) return ret;
@@ -1524,24 +1533,23 @@ int HnswStreamer::search_bf_by_p_keys_impl(
 
       for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
         uint64_t pk = p_keys[q][idx];
-        if (pk == kInvalidKey) continue;
-        if (!ctx->filter().is_valid() || !ctx->filter()(pk)) {
-          node_id_t id = entity_->get_id(pk);
-          if (id != kInvalidNodeId) {
-            dist_t dist;
-            if (!ctx->try_batch_dist(id, dist, skip_missing_vectors)) {
-              if (ctx->error()) return IndexError_Runtime;
-              continue;
-            }
-            std::string group_id = group_by(id);
-
-            auto &topk_heap = ctx->group_topk_heaps()[group_id];
-            if (topk_heap.empty()) {
-              topk_heap.limit(ctx->group_topk());
-            }
-            topk_heap.emplace(id, dist);
-          }
+        const node_id_t id = entity_->get_id(pk);
+        if (id == kInvalidNodeId ||
+            (ctx->filter().is_valid() && ctx->filter()(pk))) {
+          continue;
         }
+        dist_t dist;
+        if (!ctx->try_batch_dist(id, dist, skip_missing_vectors)) {
+          if (ctx->error()) return IndexError_Runtime;
+          continue;
+        }
+        std::string group_id = group_by(id);
+
+        auto &topk_heap = ctx->group_topk_heaps()[group_id];
+        if (topk_heap.empty()) {
+          topk_heap.limit(ctx->group_topk());
+        }
+        topk_heap.emplace(id, dist);
       }
       ctx->topk_to_result(q);
       query = static_cast<const char *>(query) +
@@ -1557,18 +1565,16 @@ int HnswStreamer::search_bf_by_p_keys_impl(
       topk.clear();
       for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
         key_t pk = p_keys[q][idx];
-        if (pk == kInvalidKey) continue;
-        if (!filter.is_valid() || !filter(pk)) {
-          node_id_t id = entity_->get_id(pk);
-          if (id != kInvalidNodeId) {
-            dist_t dist;
-            if (!ctx->try_batch_dist(id, dist, skip_missing_vectors)) {
-              if (ctx->error()) return IndexError_Runtime;
-              continue;
-            }
-            topk.emplace(id, dist);
-          }
+        const node_id_t id = entity_->get_id(pk);
+        if (id == kInvalidNodeId || (filter.is_valid() && filter(pk))) {
+          continue;
         }
+        dist_t dist;
+        if (!ctx->try_batch_dist(id, dist, skip_missing_vectors)) {
+          if (ctx->error()) return IndexError_Runtime;
+          continue;
+        }
+        topk.emplace(id, dist);
       }
       ctx->topk_to_result(q);
       query = static_cast<const char *>(query) +

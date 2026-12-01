@@ -388,13 +388,13 @@ class HnswSparseEntity {
   //! dump vectors by dumper
   //! Return dump size if success, errno(<0) in failure
   int64_t dump_sparse_vector_meta(
-      const IndexDumper::Pointer &dumper,
+      const IndexDumper::Pointer &dumper, const key_t *keys,
       const std::vector<node_id_t> &reorder_mapping) const;
 
   //! dump sparse vectors by dumper
   //! Return dump size if success, errno(<0) in failure
   int64_t dump_sparse_vector(
-      const IndexDumper::Pointer &dumper,
+      const IndexDumper::Pointer &dumper, const key_t *keys,
       const std::vector<node_id_t> &reorder_mapping) const;
 
   //! dump hnsw neighbors by dumper

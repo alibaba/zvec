@@ -130,6 +130,10 @@ class DiskAnnStreamer : public IndexStreamer {
   //! vector held by this streamer.
   IndexSearcher::Provider::Pointer create_provider() const override;
 
+  size_t vector_count() const override {
+    return state_ == STATE_LOADED ? entity_.doc_cnt() : 0;
+  }
+
   //! Retrieve statistics
   const Stats &stats() const override {
     return stats_;

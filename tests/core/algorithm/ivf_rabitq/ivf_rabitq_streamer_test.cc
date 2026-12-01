@@ -25,6 +25,7 @@
 #include <rabitqlib/fastscan/data_layout.hpp>
 #include <rabitqlib/fastscan/query.hpp>
 #include "algorithm/hnsw_rabitq/rabitq_utils.h"
+#include "algorithm/ivf/ivf_params.h"
 #include "zvec/ailego/container/params.h"
 #include "zvec/ailego/logger/logger.h"
 #include "zvec/ailego/utility/file_helper.h"
@@ -864,6 +865,52 @@ TEST_F(IvfRabitqStreamerTest, TestL2ProbeCarriesCoarseResidualNorm) {
   }
   for (size_t i = 0; i < probes.size(); ++i) {
     EXPECT_EQ(expected[i].second, probes[i].id);
+  }
+}
+
+TEST_F(IvfRabitqStreamerTest, CompactLegacyDocumentSlots) {
+  constexpr uint32_t kCount = 16;
+  for (uint64_t key_base : {uint64_t{0}, uint64_t{1} << 48}) {
+    SCOPED_TRACE(key_base);
+    auto holder = make_shared<MultiPassIndexProvider<IndexMeta::DT_FP32>>(kDim);
+    for (uint32_t id = 0; id < kCount; ++id) {
+      NumericalVector<float> vec(kDim);
+      FillTestVector(id, &vec);
+      ASSERT_TRUE(holder->emplace(key_base + 2 * id, vec));
+    }
+    ASSERT_EQ(kCount, holder->slot_count());
+    ailego::Params params;
+    params.set(PARAM_IVF_RABITQ_NLIST, 2U);
+    params.set(PARAM_RABITQ_TOTAL_BITS, 7U);
+    const std::string path =
+        dir_ + "/CompactLegacyDocumentSlots_" + std::to_string(key_base);
+    BuildIndexFile(*index_meta_ptr_, holder, params, path);
+
+    for (bool document_ids : {false, true}) {
+      params.set(PARAM_IVF_SEARCHER_DOCUMENT_IDS, document_ids);
+      auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+      ASSERT_NE(nullptr, storage);
+      ASSERT_EQ(0, storage->init({}));
+      ASSERT_EQ(0, storage->open(path, false));
+      auto streamer = std::make_shared<IvfRabitqStreamer>();
+      ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+      ASSERT_EQ(0, streamer->open(storage));
+      auto provider = streamer->create_provider();
+      ASSERT_NE(nullptr, provider);
+      EXPECT_EQ(kCount, provider->count());
+      const bool infer_slots = document_ids && key_base == 0;
+      EXPECT_EQ(infer_slots ? 2 * kCount - 1 : kCount, provider->slot_count());
+      auto slots = provider->create_slot_iterator();
+      for (size_t slot = 0; slot < provider->slot_count(); ++slot) {
+        ASSERT_TRUE(slots->is_valid()) << slot;
+        const uint64_t key =
+            infer_slots ? (slot % 2 ? UINT64_MAX : slot) : key_base + 2 * slot;
+        EXPECT_EQ(key, slots->key()) << slot;
+        slots->next();
+      }
+      EXPECT_FALSE(slots->is_valid());
+      EXPECT_EQ(0, slots->status());
+    }
   }
 }
 

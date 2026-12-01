@@ -36,6 +36,10 @@ class NodeKeyMap {
     return enabled_;
   }
 
+  uint64_t key_for_slot(uint32_t slot, uint64_t stored_key) const {
+    return enabled_ || stored_key == UINT64_MAX ? stored_key : slot;
+  }
+
   uint32_t find(uint64_t key) const {
     if (!enabled_ || !state_ || key == UINT64_MAX) return UINT32_MAX;
     std::shared_lock lock(state_->mutex);

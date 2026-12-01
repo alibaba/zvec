@@ -25,6 +25,7 @@
 #include <zvec/core/framework/index_meta.h>
 #include <zvec/core/framework/index_storage.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "utility/live_vector_count.h"
 #include "utility/node_key_map.h"
 #include "flat_sparse_entity.h"
 #include "flat_sparse_index_format.h"
@@ -119,6 +120,11 @@ class FlatSparseStreamerEntity : public FlatSparseEntity {
   uint64_t get_key(node_id_t node_id) const override;
   int read_key(node_id_t id, uint64_t *key) const override;
 
+  size_t vector_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return vector_count_.get(*this);
+  }
+
   int get_sparse_vector_ptr_by_id(node_id_t id, const void **sparse_vector,
                                   uint32_t *sparse_vector_len) const override;
   int get_sparse_vector_ptr_by_id(
@@ -199,9 +205,6 @@ class FlatSparseStreamerEntity : public FlatSparseEntity {
   int write_sparse_vector_data(uint32_t chunk_index, uint64_t offset,
                                const void *data, uint32_t length);
 
-  const void *get_sparse_vector_data(uint32_t chunk_index, uint64_t offset,
-                                     uint32_t length) const;
-
   int get_sparse_vector_data(uint32_t chunk_index, uint64_t offset,
                              uint32_t length,
                              IndexStorage::MemoryBlock &block) const;
@@ -247,6 +250,7 @@ class FlatSparseStreamerEntity : public FlatSparseEntity {
   IndexMetric::MatrixSparseDistance search_sparse_distance_{};
 
   mutable std::mutex mutex_{};
+  LiveVectorCount vector_count_;
 
   // keys map
   NodeKeyMap key_map_;

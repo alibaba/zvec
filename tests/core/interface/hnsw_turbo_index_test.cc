@@ -2795,6 +2795,98 @@ TEST(HnswPqIndexTest, ReopenAndAddUsesDataCodes) {
   test_util::RemoveTestFiles(path);
 }
 
+TEST(HnswPqIndexTest, AllNullMergePersistsSlotsUntilTraining) {
+  using namespace zvec;
+  class LimitedHnsw : public HNSWIndex {
+   public:
+    using Index::init;
+    void set_limit(uint32_t slots) {
+      proxima_index_params_.set(core::PARAM_HNSW_STREAMER_DOCS_HARD_LIMIT,
+                                slots);
+      proxima_index_params_.set(core::PARAM_HNSW_STREAMER_DOCS_SOFT_LIMIT,
+                                slots);
+    }
+  };
+  ::zvec::ailego::PoolPayloadBudget::get_instance().init(256 * 1024 * 1024);
+  const std::string raw_path = "hnsw_pq_nullable_raw.index";
+  const std::string pq_path = "hnsw_pq_nullable.index";
+  const auto vectors = RandomVectors(32);
+  const auto raw_param = FlatIndexParamBuilder()
+                             .with_dimension(kDimension)
+                             .with_data_type(DataType::DT_FP32)
+                             .build();
+  const auto pq_param = MakeDefaultParam(MetricType::kL2sq);
+  pq_param->quantizer_param = PqQuantizerParam(4, 4).clone();
+  const auto reopen_param = MakeDefaultParam(MetricType::kL2sq);
+  for (auto mode : {StorageOptions::StorageType::kMMAP,
+                    StorageOptions::StorageType::kBufferPool}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    test_util::RemoveTestFiles(raw_path);
+    test_util::RemoveTestFiles(pq_path);
+    auto raw = IndexFactory::CreateAndInitIndex(*raw_param);
+    ASSERT_EQ(0, raw->open(raw_path, {mode, true}));
+    ASSERT_EQ(0, raw->add({NullVector{}}, 7));
+    auto idx = IndexFactory::CreateAndInitIndex(*pq_param);
+    ASSERT_EQ(0, idx->open(pq_path, {mode, true}));
+    ASSERT_EQ(0, idx->merge({raw}, {}));
+    ASSERT_EQ(0, idx->flush());
+    auto query = HNSWQueryParamBuilder().with_topk(1).build();
+    VectorDataBuffer fetched;
+    for (bool read_only : {true, false}) {
+      ASSERT_EQ(0, idx->close());
+      idx = IndexFactory::CreateAndInitIndex(*reopen_param);
+      ASSERT_EQ(0, idx->open(pq_path, {mode, false, read_only}));
+      EXPECT_EQ(8U, idx->get_slot_count());
+      EXPECT_EQ(0U, idx->get_vector_count());
+      ASSERT_NE(nullptr, idx->create_index_provider());
+      EXPECT_EQ(8U, idx->create_index_provider()->slot_count());
+      EXPECT_EQ(core::IndexError_NoExist, idx->fetch(3, &fetched));
+      SearchResult result;
+      ASSERT_EQ(0,
+                idx->search({DenseVector{vectors[0].data()}}, query, &result));
+      EXPECT_TRUE(result.doc_list_.empty());
+    }
+    ASSERT_EQ(0, idx->merge({raw}, {}));
+    EXPECT_EQ(16U, idx->get_slot_count());
+    ASSERT_EQ(0, idx->close());
+    auto limited = std::make_shared<LimitedHnsw>();
+    ASSERT_EQ(0, limited->init(*reopen_param));
+    idx = limited;
+    ASSERT_EQ(0, idx->open(pq_path, {mode, false}));
+    limited->set_limit(4);
+    AddVectors(raw.get(), vectors);
+    EXPECT_EQ(core::IndexError_IndexFull, idx->merge({raw}, {}));
+    EXPECT_EQ(16U, idx->get_slot_count());
+    if (mode == StorageOptions::StorageType::kBufferPool) {
+      ASSERT_EQ(0, idx->close());
+      idx = IndexFactory::CreateAndInitIndex(*reopen_param);
+      ASSERT_EQ(0, idx->open(pq_path, {mode, false, true}));
+      EXPECT_EQ(16U, idx->get_slot_count());
+      EXPECT_EQ(0U, idx->get_vector_count());
+      ASSERT_EQ(0, idx->close());
+      idx = IndexFactory::CreateAndInitIndex(*reopen_param);
+      ASSERT_EQ(0, idx->open(pq_path, {mode, false}));
+    } else {
+      limited->set_limit(128);
+    }
+    ASSERT_EQ(0, idx->merge({raw}, {}));
+    ASSERT_EQ(0, idx->close());
+    idx = IndexFactory::CreateAndInitIndex(*reopen_param);
+    ASSERT_EQ(0, idx->open(pq_path, {mode, false, true}));
+    EXPECT_EQ("PqInt4Quantizer",
+              idx->index_searcher()->meta().quantizer_name());
+    EXPECT_EQ(48U, idx->get_slot_count());
+    EXPECT_EQ(32U, idx->get_vector_count());
+    EXPECT_NE(0, idx->fetch(15, &fetched));
+    EXPECT_EQ(0, idx->fetch(16, &fetched));
+    EXPECT_EQ(0, idx->fetch(47, &fetched));
+    ASSERT_EQ(0, idx->close());
+    ASSERT_EQ(0, raw->close());
+    test_util::RemoveTestFiles(raw_path);
+    test_util::RemoveTestFiles(pq_path);
+  }
+}
+
 class HnswPqLifecycleTest
     : public testing::TestWithParam<
           std::tuple<int, bool, MetricType, StorageOptions::StorageType>> {};

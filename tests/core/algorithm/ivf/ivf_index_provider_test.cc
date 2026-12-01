@@ -104,7 +104,8 @@ class TestSegment : public IndexStorage::Segment {
 };
 
 struct MappingProvider {
-  explicit MappingProvider(bool column_major = false)
+  explicit MappingProvider(bool column_major = false, bool document_ids = false,
+                           uint64_t key_scale = 1)
       : mapping(std::make_shared<TestSegment<uint32_t>>(kVectorCount)),
         entity(std::make_shared<IVFEntity>()) {
     // IVFEntity contains a header with a flexible array member, so MSVC
@@ -136,7 +137,7 @@ struct MappingProvider {
     auto offsets = std::make_shared<TestSegment<uint8_t>>(
         kVectorCount * sizeof(InvertedVecLocation));
     for (size_t id = 0; id < kVectorCount; ++id) {
-      keys->values()[id] = kVectorCount - id;
+      keys->values()[id] = key_scale * (kVectorCount - id);
       for (size_t column = 0; column < kDimension; ++column) {
         features->values()[column_major ? column * kVectorCount + id
                                         : id * kDimension + column] =
@@ -163,7 +164,7 @@ struct MappingProvider {
     if (column_major) {
       storage->segments.erase(IVF_FEATURES_SEG_ID);
     }
-    load_status = entity->load(storage);
+    load_status = entity->load(storage, document_ids);
     if (load_status == 0) {
       provider = std::make_shared<IVFIndexProvider>(entity->meta(), entity,
                                                     "MappingProviderTest");
@@ -177,6 +178,38 @@ struct MappingProvider {
 };
 
 }  // namespace
+
+TEST(IVFIndexProviderTest, LegacyDocumentIdsRestoreOnlyInferableSlots) {
+  MappingProvider docs(/*column_major=*/false, /*document_ids=*/true,
+                       /*key_scale=*/2);
+  ASSERT_EQ(0, docs.load_status);
+  auto provider = docs.provider;
+  ASSERT_NE(nullptr, provider);
+  EXPECT_EQ(kVectorCount, provider->count());
+  EXPECT_EQ(2 * kVectorCount + 1, provider->slot_count());
+  auto slots = provider->create_slot_iterator();
+  for (size_t slot = 0; slot < provider->slot_count(); ++slot) {
+    ASSERT_TRUE(slots->is_valid()) << slot;
+    const bool live = slot != 0 && slot % 2 == 0;
+    EXPECT_EQ(live ? slot : UINT64_MAX, slots->key()) << slot;
+    EXPECT_EQ(live, slots->data() != nullptr) << slot;
+    slots->next();
+  }
+  EXPECT_FALSE(slots->is_valid());
+  EXPECT_EQ(0, slots->status());
+
+  constexpr uint64_t kLargeKeyScale = uint64_t{1} << 40;
+  MappingProvider native(/*column_major=*/false, /*document_ids=*/false,
+                         kLargeKeyScale);
+  ASSERT_EQ(0, native.load_status);
+  ASSERT_NE(nullptr, native.provider);
+  EXPECT_EQ(kVectorCount, native.provider->slot_count());
+  auto keys = native.provider->create_slot_iterator();
+  ASSERT_TRUE(keys->is_valid());
+  EXPECT_EQ(kLargeKeyScale, keys->key());
+  EXPECT_NE(nullptr, keys->data());
+  EXPECT_NE(nullptr, native.provider->get_vector(kLargeKeyScale));
+}
 
 TEST(IVFIndexProviderTest, MappingFetchFailuresAreStickyAndNotNormalEof) {
   for (size_t failed_rank : {size_t{0}, kMappingChunkEntries}) {

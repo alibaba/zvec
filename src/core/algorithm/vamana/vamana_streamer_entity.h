@@ -24,6 +24,7 @@
 #include <zvec/core/framework/index_framework.h>
 #include "algorithm/hnsw/hnsw_chunk.h"
 #include "algorithm/hnsw/hnsw_entity.h"  // MmapMemoryBlock, BufferPoolMemoryBlock, NeighborsT
+#include "utility/live_vector_count.h"
 #include "utility/node_key_map.h"
 #include "vamana_entity.h"
 #include "vamana_params.h"
@@ -48,7 +49,13 @@ class VamanaStreamerEntity : public VamanaEntity {
   const VamanaEntity::Pointer clone() const override;
   key_t get_key(node_id_t id) const override;
   int read_key(node_id_t id, key_t *key) const override;
-  virtual key_t read_stored_key(node_id_t id) const;
+
+  size_t vector_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return vector_count_.get(*this);
+  }
+
+  virtual key_t read_node_key(node_id_t id) const;
   const void *get_vector(node_id_t id) const override;
   const void *get_extra_values(node_id_t id) const override;
   int get_vector(const node_id_t id,
@@ -96,11 +103,11 @@ class VamanaStreamerEntity : public VamanaEntity {
   }
 
   key_t key_of_existing_node(node_id_t id) const override {
-    return key_map_.enabled() ? read_stored_key(id) : id;
+    return key_map_.enabled() ? read_node_key(id) : id;
   }
 
   key_t key_of_existing_node_typed(node_id_t id) const {
-    return key_map_.enabled() ? read_stored_key(id) : id;
+    return key_map_.enabled() ? read_node_key(id) : id;
   }
 
  public:
@@ -336,7 +343,8 @@ class VamanaStreamerEntity : public VamanaEntity {
 
  protected:
   IndexStreamer::Stats &stats_;
-  std::mutex mutex_{};
+  mutable std::mutex mutex_{};
+  LiveVectorCount vector_count_;
   size_t docs_hard_limit_{UINT32_MAX};
   size_t max_index_size_{0UL};
   uint32_t chunk_size_{kDefaultChunkSize};
@@ -661,7 +669,7 @@ class VamanaContiguousStreamerEntity : public VamanaMmapStreamerEntity {
   int read_key(node_id_t id, key_t *key) const override {
     *key = kInvalidKey;
     if (ailego_likely(graph_base_ != nullptr && id < graph_capacity_)) {
-      *key = packed_key(id);
+      *key = key_map_.key_for_slot(id, packed_key(id));
       return 0;
     }
     return VamanaMmapStreamerEntity::read_key(id, key);

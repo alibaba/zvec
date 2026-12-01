@@ -670,6 +670,27 @@ TEST_P(IVFRabitqIntegrationTest, TrainSearchAndReopen) {
       EXPECT_FLOAT_EQ(expected.docs()[i].score(), actual.docs()[i].score());
     }
   }
+  const std::vector<std::pair<Index::Pointer, BaseIndexQueryParam::Pointer>>
+      candidate_searches{{reopened, group_query}, {legacy, legacy_query}};
+  for (const auto &[source, params] : candidate_searches) {
+    params->bf_pks = std::make_shared<std::vector<uint64_t>>(
+        std::initializer_list<uint64_t>{1, 21, UINT64_MAX});
+    params->filter = std::make_shared<IndexFilter>();
+    params->filter->set([](uint64_t key) {
+      EXPECT_EQ(21U, key);
+      return false;
+    });
+    SearchResult results;
+    ASSERT_EQ(0, source->search(input, params, &results));
+    ASSERT_EQ(1U, results.group_doc_list_.size());
+    ASSERT_EQ(1U, results.group_doc_list_[0].docs().size());
+    EXPECT_EQ(21U, results.group_doc_list_[0].docs()[0].key());
+
+    params->group_by_param.reset();
+    ASSERT_EQ(0, source->search(input, params, &results));
+    ASSERT_EQ(1U, results.doc_list_.size());
+    EXPECT_EQ(21U, results.doc_list_[0].key());
+  }
   ASSERT_EQ(0, legacy->close());
   ASSERT_EQ(0, reopened->close());
   test_util::RemoveTestFiles(legacy_path);

@@ -541,7 +541,14 @@ IndexProvider::Pointer VamanaStreamer::create_provider() const {
   std::lock_guard<std::mutex> lock(mutex_);
   LOG_DEBUG("VamanaStreamer create provider");
 
-  auto entity = entity_->clone();
+  // Providers must observe writes to existing slots after the search
+  // contexts leave their contiguous snapshot.
+  const bool use_live_chunks =
+      entity_->storage_mode() == VamanaStorageMode::kContiguous;
+  auto entity = use_live_chunks
+                    ? static_cast<const VamanaMmapStreamerEntity &>(*entity_)
+                          .VamanaMmapStreamerEntity::clone()
+                    : entity_->clone();
   if (ailego_unlikely(!entity)) {
     LOG_ERROR("Clone VamanaEntity failed");
     return nullptr;
@@ -914,10 +921,8 @@ int VamanaStreamer::search_bf_by_p_keys_impl(
     ctx->reset_query(query);
     topk.clear();
     for (auto key : p_keys[q]) {
-      if (key == kInvalidKey) continue;
-      if (filter.is_valid() && filter(key)) continue;
-      node_id_t id = entity_->get_id(key);
-      if (id == kInvalidNodeId) continue;
+      const node_id_t id = entity_->get_id(key);
+      if (id == kInvalidNodeId || (filter.is_valid() && filter(key))) continue;
       dist_t dist = ctx->dist_calculator().batch_dist(id);
       topk.emplace(id, dist);
     }

@@ -80,6 +80,9 @@ class FlatSparseSearcherEntity : public FlatSparseEntity {
 
   int get_sparse_vector_ptr_by_id(node_id_t id, const void **sparse_vector,
                                   uint32_t *sparse_vector_len) const override;
+  int get_sparse_vector_ptr_by_id(node_id_t id,
+                                  IndexStorage::MemoryBlock &block,
+                                  uint32_t *sparse_vector_len) const override;
 
  private:
   int load_container(const IndexStorage::Pointer &container);
@@ -89,8 +92,6 @@ class FlatSparseSearcherEntity : public FlatSparseEntity {
   inline uint32_t offset_size_per_node() const {
     return sizeof(uint64_t) + sizeof(uint32_t);
   }
-
-  const void *get_sparse_vector_data(uint64_t offset, uint32_t length) const;
 
  private:
   FlatSparseSearcherEntity(const FlatSparseMeta &meta,

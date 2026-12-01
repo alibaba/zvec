@@ -66,12 +66,11 @@ class FlatSparseEntity {
                     const IndexFilter &filter, IndexDocumentHeap *heap) const {
     for (auto p_key : p_keys) {
       if (p_key == kInvalidKey) continue;
+      auto node_id = get_id(p_key);
+      if (node_id == kInvalidNodeId) continue;
       if (!filter.is_valid() || !filter(p_key)) {
-        auto node_id = get_id(p_key);
-        if (contains_node(node_id)) {
-          float dist = get_search_distance(sparse_vector, node_id);
-          heap->emplace(p_key, dist);
-        }
+        float dist = get_search_distance(sparse_vector, node_id);
+        heap->emplace(p_key, dist);
       }
     }
 
@@ -110,19 +109,18 @@ class FlatSparseEntity {
       std::unordered_map<std::string, IndexDocumentHeap> *heap) const {
     for (auto p_key : p_keys) {
       if (p_key == kInvalidKey) continue;
+      auto node_id = get_id(p_key);
+      if (node_id == kInvalidNodeId) continue;
       if (!filter.is_valid() || !filter(p_key)) {
-        auto node_id = get_id(p_key);
-        if (contains_node(node_id)) {
-          float dist = get_search_distance(sparse_vector, node_id);
+        float dist = get_search_distance(sparse_vector, node_id);
 
-          std::string group_id = group_by_func(p_key);
+        std::string group_id = group_by_func(p_key);
 
-          auto &group_heap = (*heap)[group_id];
-          if (group_heap.empty()) {
-            group_heap.limit(topk);
-          }
-          group_heap.emplace(p_key, dist);
+        auto &group_heap = (*heap)[group_id];
+        if (group_heap.empty()) {
+          group_heap.limit(topk);
         }
+        group_heap.emplace(p_key, dist);
       }
     }
 
@@ -200,18 +198,6 @@ class FlatSparseEntity {
     return get_sparse_vector_ptr_by_id(node_id, sparse_vector_block,
                                        sparse_vector_len_ptr);
   }
-
-  std::vector<uint64_t> get_keys() const {
-    std::vector<uint64_t> keys;
-    node_id_t doc_total_cnt = doc_cnt();
-    for (node_id_t node_id = 0; node_id < doc_total_cnt; ++node_id) {
-      uint64_t key = get_key(node_id);
-      if (key != kInvalidKey) keys.push_back(key);
-    }
-
-    return keys;
-  }
-
 
  public:
   virtual uint32_t doc_cnt() const = 0;

@@ -22,8 +22,8 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_set>
-#include <gtest/gtest.h>
 #include <ailego/pattern/scope_guard.h>
+#include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/core/framework/index_framework.h>
@@ -274,6 +274,54 @@ void DiskAnnSearcherTest::SetUp() {
 
 void DiskAnnSearcherTest::TearDown() {
   std::filesystem::remove_all(_dir);
+}
+
+TEST_F(DiskAnnSearcherTest, LegacyCompactDocumentSlots) {
+  for (uint64_t base : {uint64_t{0}, uint64_t{1} << 40}) {
+    auto holder = make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dim);
+    constexpr uint32_t count = 16;
+    for (uint32_t i = 0; i < count; ++i) {
+      ASSERT_TRUE(
+          holder->emplace(base + i * 2, NumericalVector<float>(dim, i)));
+    }
+    Params params;
+    params.set(PARAM_DISKANN_BUILDER_MAX_DEGREE, 8);
+    params.set(PARAM_DISKANN_BUILDER_LIST_SIZE, 16);
+    params.set(PARAM_DISKANN_BUILDER_MAX_PQ_CHUNK_NUM, 4);
+    auto builder = IndexFactory::CreateBuilder("DiskAnnBuilder");
+    ASSERT_EQ(0, builder->init(*_index_meta_ptr, params));
+    ASSERT_EQ(0, builder->train(holder));
+    ASSERT_EQ(0, builder->build(holder));
+    const auto path = _dir + "compact_" + std::to_string(base);
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, dumper->create(path));
+    ASSERT_EQ(0, builder->dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+    for (bool document_ids : {false, true}) {
+      auto input = IndexFactory::CreateStorage("FileReadStorage");
+      ASSERT_EQ(0, input->open(path, false));
+      params.set(PARAM_DISKANN_SEARCHER_DOCUMENT_IDS, document_ids);
+      auto searcher = IndexFactory::CreateStreamer("DiskAnnStreamer");
+      ASSERT_EQ(0, searcher->init(*_index_meta_ptr, params));
+      ASSERT_EQ(0, searcher->open(input));
+      auto provider = searcher->create_provider();
+      ASSERT_NE(nullptr, provider);
+      const bool expand = document_ids && base == 0;
+      const size_t slots = expand ? 2 * count - 1 : count;
+      EXPECT_EQ(count, provider->count());
+      EXPECT_EQ(slots, provider->slot_count());
+      auto rows = provider->create_slot_iterator();
+      for (size_t i = 0; i < slots; ++i) {
+        ASSERT_TRUE(rows->is_valid());
+        EXPECT_EQ(expand ? (i % 2 ? UINT64_MAX : i) : base + 2 * i,
+                  rows->key());
+        rows->next();
+      }
+      EXPECT_FALSE(rows->is_valid());
+      EXPECT_EQ(0, rows->status());
+      EXPECT_NE(nullptr, provider->get_vector(base + 30));
+    }
+  }
 }
 
 TEST_F(DiskAnnSearcherTest, TestGeneral) {

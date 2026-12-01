@@ -54,6 +54,10 @@ class FlatStreamer : public IndexStreamer {
   //! Create a new iterator
   IndexProvider::Pointer create_provider() const override;
 
+  size_t vector_count() const override {
+    return state_ == STATE_OPENED ? entity_->vector_count() : 0;
+  }
+
   //! Add a vector into index
   int add_impl(uint64_t pkey, const void *query, const IndexQueryMeta &qmeta,
                Context::UPointer &context) override;

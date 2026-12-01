@@ -189,7 +189,7 @@ class IVFIndexProvider : public IndexProvider {
           element_size_(element_size),
           include_empty_(include_empty) {
       std::lock_guard<std::mutex> lock(*read_mutex_);
-      count_ = entity_->slot_count();
+      count_ = entity_->key_order_mapping_count(include_empty_);
       use_mapping_ = entity_->has_key_order_mapping();
       if (!use_mapping_) {
         // Fallback: compute sorting if mapping segment is unavailable
@@ -283,8 +283,8 @@ class IVFIndexProvider : public IndexProvider {
         return false;
       }
       if (entity_->get_key_order_mapping(mapping_chunk_begin_,
-                                         mapping_chunk_.data(),
-                                         chunk_count) != chunk_count) {
+                                         mapping_chunk_.data(), chunk_count,
+                                         include_empty_) != chunk_count) {
         mapping_chunk_.clear();
         status_ = IndexError_ReadData;
         return false;
@@ -293,8 +293,7 @@ class IVFIndexProvider : public IndexProvider {
                       [this](uint32_t id) {
                         return id >= entity_->vector_count() &&
                                !(id == UINT32_MAX &&
-                                 entity_->slot_count() >
-                                     entity_->vector_count());
+                                 count_ > entity_->vector_count());
                       })) {
         mapping_chunk_.clear();
         status_ = IndexError_InvalidFormat;

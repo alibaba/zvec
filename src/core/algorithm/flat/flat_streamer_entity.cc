@@ -15,7 +15,6 @@
 #include "flat_streamer_entity.h"
 #include <cstdint>
 #include <numeric>
-#include <ailego/pattern/defer.h>
 #include <zvec/core/framework/index_error.h>
 #include "utility/legacy_read_buffer.h"
 #include "flat_utility.h"
@@ -134,13 +133,8 @@ int FlatContiguousStreamerEntity::evaluate_distances(
 
   if (p_keys) {
     for (uint64_t key : *p_keys) {
-      if (key == kInvalidKey) continue;
-      if (filter.is_valid() && filter(key)) {
-        continue;
-      }
-      if (const void *vector = get_vector_ptr_by_key(storage, key)) {
-        append(key, vector);
-      }
+      const void *vector = get_vector_ptr_by_key(storage, key);
+      if (vector && (!filter.is_valid() || !filter(key))) append(key, vector);
     }
   } else {
     for (size_t position = 0; position < storage.vector_count; ++position) {
@@ -186,6 +180,7 @@ int FlatStreamerEntity::open(IndexStorage::Pointer storage,
   key_info_map_lock_ = std::make_shared<ailego::SharedMutex>();
   key_info_map_.clear();
   id_key_vector_.clear();
+  live_vector_count_.store(0, std::memory_order_relaxed);
   withid_key_info_map_.clear();
   withid_key_map_.clear();
 
@@ -257,6 +252,7 @@ int FlatStreamerEntity::close() {
   withid_key_info_map_.clear();
   withid_key_map_.clear();
   id_key_vector_.clear();
+  live_vector_count_.store(0, std::memory_order_relaxed);
   meta_.create_time = 0;
   meta_.update_time = 0;
   meta_.segment_count = 0;
@@ -322,8 +318,6 @@ int FlatStreamerEntity::flush(uint64_t checkpoint) {
 
 int FlatStreamerEntity::add(uint64_t key, const void *vec, size_t size) {
   std::lock_guard<std::mutex> lock(mutex_);
-  AILEGO_DEFER(
-      [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
   if (filter_same_key_) {
     key_info_map_lock_->lock_shared();
     if (key_info_map_.find(key) != key_info_map_.end()) {
@@ -580,14 +574,9 @@ int FlatStreamerEntity::search_by_p_keys(const void *query,
                                          size_t /*batch_size*/) const {
   if (use_external_vector_) return IndexError_Unsupported;
   for (uint64_t key : p_keys) {
-    if (key == kInvalidKey) continue;
-    if (filter.is_valid() && filter(key)) {
-      continue;
-    }
+    if (filter.is_valid() && (!contains_key(key) || filter(key))) continue;
     IndexStorage::MemoryBlock block;
-    if (get_vector_by_key(key, block) != 0) {
-      continue;
-    }
+    if (get_vector_by_key(key, block) != 0) continue;
     dist_t distance = 0;
     row_major_distance(query, block.data(), 1, &distance);
     heap->emplace(key, distance);
@@ -699,7 +688,7 @@ FlatStreamerEntity::Pointer FlatStreamerEntity::clone() const {
   entity->filter_same_key_ = this->filter_same_key_;
   entity->vec_unit_size_ = this->vec_unit_size_;
   entity->vec_cols_ = this->vec_cols_;
-  if (entity) entity->key_revision_ = key_revision_;
+  entity->live_vector_count_.store(vector_count(), std::memory_order_relaxed);
   return FlatStreamerEntity::Pointer(entity);
 }
 
@@ -994,7 +983,7 @@ const void *FlatContiguousStreamerEntity::get_vector_ptr_by_key(
     }
     position = it->second;
   } else if (key >= storage.position_to_key.size() ||
-             storage.position_to_key[key] != key) {
+             storage.position_to_key[key] == kInvalidKey) {
     return nullptr;
   }
   return get_vector_ptr(storage, position);
@@ -1366,6 +1355,8 @@ int FlatStreamerEntity::load_segment_keys_to_vector() {
     uint64_t key =
         deleted->test(vector_index) ? kInvalidKey : keys[vector_index];
     id_key_vector_.push_back(key);
+    if (key != kInvalidKey)
+      live_vector_count_.fetch_add(1, std::memory_order_relaxed);
     if (use_key_info_map_ && key != kInvalidKey)
       key_info_map_[key] = withid_key_info_map_.back();
   }
@@ -1568,7 +1559,8 @@ int FlatStreamerEntity::alloc_block(const BlockLocation &next,
 int FlatStreamerEntity::add_to_block(const BlockLocation &block, uint64_t key,
                                      const void *data, size_t size) {
   IndexStorage::MemoryBlock block_header_block;
-  this->get_block_header(block, block_header_block);
+  if (get_block_header(block, block_header_block) != 0)
+    return IndexError_ReadData;
   const BlockHeader *header =
       reinterpret_cast<const BlockHeader *>(block_header_block.data());
   if (ailego_unlikely(header == nullptr)) {
@@ -1611,6 +1603,8 @@ int FlatStreamerEntity::add_to_block(const BlockLocation &block, uint64_t key,
   key_info_map_lock_->lock();
   if (use_key_info_map_ && key != kInvalidKey) key_info_map_[key] = loc;
   id_key_vector_.push_back(key);
+  if (key != kInvalidKey)
+    live_vector_count_.fetch_add(1, std::memory_order_relaxed);
   withid_key_info_map_.push_back(loc);
   withid_key_map_.push_back(key_off);
   key_info_map_lock_->unlock();
@@ -1647,8 +1641,6 @@ int FlatStreamerEntity::add_vector_with_id(const uint32_t id, const void *query,
   // NULL reservations must not change slots filled by another writer.
   if (!query && id < slot_count())
     return require_growth ? IndexError_InvalidArgument : 0;
-  AILEGO_DEFER(
-      [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
   const uint64_t written_key = query ? id : kInvalidKey;
   std::vector<char> empty;
   if (!query) {
@@ -1658,55 +1650,27 @@ int FlatStreamerEntity::add_vector_with_id(const uint32_t id, const void *query,
   meta_dirty_ = true;
   if (id >= slot_count()) {
     IndexStorage::MemoryBlock head_block;
-    this->get_head_block(head_block);
+    if (this->get_head_block(head_block) != 0 || !head_block.data())
+      return IndexError_ReadData;
     BlockLocation block =
         *reinterpret_cast<const BlockLocation *>(head_block.data());
-    // Release buffer-pool pin before any alloc_block() call that may trigger
-    // append_segment() and rebuild the pool (same reason as in add()).
+    // Release the page pin before allocating another segment.
     head_block.reset(nullptr);
-    if (!this->is_valid_block(block)) {
-      int ret = this->alloc_block(block, &block);
-      if (ailego_unlikely(ret != 0)) {
-        return ret;
-      }
-      ret = this->update_head_block(block);
-      if (ailego_unlikely(ret != 0)) {
-        return ret;
-      }
-    }
-    for (size_t start_id = slot_count(); start_id < id; ++start_id) {
-      std::vector<char> vec(size);
-      int ret = this->add_to_block(block, kInvalidKey, vec.data(), size);
+    std::vector<char> gap;
+    if (slot_count() < id) gap.resize(size);
+    for (size_t slot = slot_count(); slot <= id; ++slot) {
+      const uint64_t key = slot == id ? written_key : kInvalidKey;
+      const void *data = slot == id ? query : gap.data();
+      int ret = is_valid_block(block) ? add_to_block(block, key, data, size)
+                                      : IndexError_IndexFull;
       if (ret == IndexError_IndexFull) {
-        ret = this->alloc_block(block, &block);
-        if (ailego_unlikely(ret != 0)) {
-          return ret;
-        }
-        ret = this->update_head_block(block);
-        if (ailego_unlikely(ret != 0)) {
-          return ret;
-        }
-        ret = this->add_to_block(block, kInvalidKey, vec.data(), size);
-        if (ailego_unlikely(ret != 0)) {
-          return ret;
-        }
+        ret = alloc_block(block, &block);
+        if (ret != 0) return ret;
+        ret = update_head_block(block);
+        if (ret != 0) return ret;
+        ret = add_to_block(block, key, data, size);
       }
-    }
-
-    int ret = this->add_to_block(block, written_key, query, size);
-    if (ret == IndexError_IndexFull) {
-      ret = this->alloc_block(block, &block);
-      if (ailego_unlikely(ret != 0)) {
-        return ret;
-      }
-      ret = this->update_head_block(block);
-      if (ailego_unlikely(ret != 0)) {
-        return ret;
-      }
-      ret = this->add_to_block(block, written_key, query, size);
-      if (ailego_unlikely(ret != 0)) {
-        return ret;
-      }
+      if (ret != 0) return ret;
     }
   } else {
     VectorLocation vector_loc = withid_key_info_map_[id];
@@ -1724,6 +1688,8 @@ int FlatStreamerEntity::add_vector_with_id(const uint32_t id, const void *query,
     }
     key_info_map_lock_->lock();
     if (use_key_info_map_) key_info_map_[key] = vector_loc;
+    if (id_key_vector_[id] == kInvalidKey)
+      live_vector_count_.fetch_add(1, std::memory_order_relaxed);
     id_key_vector_[id] = key;
     key_info_map_lock_->unlock();
   }

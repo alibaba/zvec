@@ -106,7 +106,7 @@ inline int BuildMultiPassHolder(
   if (ret != 0) {
     return ret;
   }
-  if (converter) {
+  if (converter && (*holder)->count() != 0) {
     ret = core::IndexConverter::TrainAndTransform(converter, *holder);
     if (ret != 0) return ret;
     *holder = converter->result();

@@ -204,6 +204,7 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
       dedicated ? "IvfRabitqStreamer" : "IVFStreamer");
   if (!streamer) return core::IndexError_NoExist;
   auto params = proxima_index_params_;
+  params.set(core::PARAM_IVF_SEARCHER_DOCUMENT_IDS, true);
 #if RABITQ_SUPPORTED
   if (dedicated) {
     params.set(core::PARAM_RABITQ_GENERAL_DIMENSION,
@@ -248,6 +249,15 @@ int IVFIndex::open(const std::string &file_path,
     return core::IndexError_Unsupported;
   }
 #endif
+  if (is_open_) return core::IndexError_NoReady;
+  if (storage_) {
+    proxima_index_meta_ = {};
+    converter_.reset();
+    reformer_.reset();
+    ivf_quantizer_.reset();
+    int ret = Index::init(param_);
+    if (ret != 0) return ret;
+  }
   ailego::Params storage_params;
   const char *name;
   switch (storage_options.type) {
@@ -274,13 +284,24 @@ int IVFIndex::open(const std::string &file_path,
                 core::IndexError::What(ret));
       return core::IndexError_Runtime;
     }
-    ret = load_streamer(storage);
+    ret = open_empty_builder(storage);
+    if (ret == core::IndexError_NoExist) {
+      ret = load_streamer(storage);
+    } else if (ret == 0) {
+      const auto &attrs = empty_builder_->meta().attributes();
+      legacy_rabitq_ = attrs.get_as_int32("index_type") ==
+                       static_cast<int>(IndexType::kIVFRabitq);
+      use_rabitq_ = legacy_rabitq_ || attrs.get_as_bool("rabitq");
+    }
     if (ret != 0) return ret;
-    is_trained_ = true;
   }
   storage_ = std::move(storage);
   file_path_ = file_path;
   is_read_only_ = storage_options.read_only;
+  holder_.reset();
+  decltype(doc_cache_){}.swap(doc_cache_);
+  build_stage_ = BuildStage::kCollecting;
+  is_trained_ = !storage_options.create_new;
   is_open_ = true;
   return 0;
 }
@@ -337,6 +358,14 @@ int IVFIndex::train() {
   if (build_stage_ == BuildStage::kCollecting) {
     int ret = generate_holder();
     if (ret != 0) {
+      return ret;
+    }
+    if (holder_->count() == 0 && holder_->slot_count() != 0) {
+      ret = persist_empty_builder(holder_->slot_count());
+      if (ret == 0) {
+        holder_.reset();
+        decltype(doc_cache_)().swap(doc_cache_);
+      }
       return ret;
     }
     ret = builder_->train(holder_);
@@ -528,6 +557,7 @@ int IVFIndex::_prepare_for_search(
     return core::IndexError_Unsupported;
   }
 
+  if (empty_builder_) return 0;
   // The public IVF type shares one thread-local context slot across its
   // posting formats. Replace an incompatible context before applying options.
   auto *ivf_context = dynamic_cast<core::IVFSearcherContext *>(context.get());
@@ -606,6 +636,10 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
   int pre_ret = Index::merge(indexes, filter, options);
   if (pre_ret != 0) {
     return pre_ret;
+  }
+  if (empty_builder_) {
+    decltype(doc_cache_)().swap(doc_cache_);
+    return 0;
   }
   build_stage_ = BuildStage::kBuilt;
   // Index::merge marks the reduce phase complete. IVF is not usable until

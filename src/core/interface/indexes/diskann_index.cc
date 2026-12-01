@@ -102,6 +102,7 @@ int DiskAnnIndex::create_and_init_streamer(const BaseIndexParam &param) {
   param_.max_degree = std::min(100, param_.max_degree);
   param_.list_size = std::min(100, param_.list_size);
   param_.pq_chunk_num = std::min(1024, param_.pq_chunk_num);
+  proxima_index_params_.set(core::PARAM_DISKANN_SEARCHER_DOCUMENT_IDS, true);
   proxima_index_params_.set(core::PARAM_DISKANN_BUILDER_MAX_DEGREE,
                             param_.max_degree);
   proxima_index_params_.set(core::PARAM_DISKANN_BUILDER_LIST_SIZE,
@@ -230,7 +231,8 @@ int DiskAnnIndex::open(const std::string &file_path,
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
     if (!streamer_) return core::IndexError_Runtime;
-    ret = streamer_->open(storage);
+    ret = open_empty_builder(storage);
+    if (ret == core::IndexError_NoExist) ret = streamer_->open(storage);
     if (ret != 0) {
       LOG_ERROR("Failed to open streamer, path: %s", file_path_.c_str());
       if (ret == core::IndexError_Unsupported ||
@@ -303,6 +305,14 @@ int DiskAnnIndex::train() {
     if (ret != 0) return ret;
     ret = generate_holder();
     if (ret != 0) return ret;
+    if (holder_->count() == 0 && holder_->slot_count() != 0) {
+      ret = persist_empty_builder(holder_->slot_count());
+      if (ret == 0) {
+        holder_.reset();
+        decltype(doc_cache_)().swap(doc_cache_);
+      }
+      return ret;
+    }
     ret = builder_->train(holder_);
     if (ret != 0) return ret;
     build_stage_ = BuildStage::kTrained;
@@ -414,6 +424,7 @@ int DiskAnnIndex::_prepare_for_search(
     return core::IndexError_Unsupported;
   }
 
+  if (empty_builder_) return 0;
   context->set_topk(diskann_search_param->topk);
   context->set_fetch_vector(diskann_search_param->fetch_vector);
   if (diskann_search_param->filter) {
@@ -453,6 +464,10 @@ int DiskAnnIndex::merge(const std::vector<Index::Pointer> &indexes,
   build_stage_ = BuildStage::kCollecting;
   ret = Index::merge(indexes, filter, options);
   if (ret != 0) return ret;
+  if (empty_builder_) {
+    decltype(doc_cache_)().swap(doc_cache_);
+    return 0;
+  }
   build_stage_ = BuildStage::kBuilt;
   is_trained_ = false;
   return dump_and_open();

@@ -292,10 +292,10 @@ int HnswSparseStreamerEntity::get_sparse_data_from_vector(
 
 key_t HnswSparseStreamerEntity::get_key(node_id_t id) const {
   if (id >= doc_cnt()) return kInvalidKey;
-  return read_stored_key(id);
+  return read_node_key(id);
 }
 
-key_t HnswSparseStreamerEntity::read_stored_key(node_id_t id) const {
+key_t HnswSparseStreamerEntity::read_node_key(node_id_t id) const {
   key_t key = kInvalidKey;
   read_key(id, &key);
   return key;
@@ -318,7 +318,7 @@ int HnswSparseStreamerEntity::read_key(node_id_t id, key_t *key) const {
     LOG_ERROR("Read key failed, node_id=%u", id);
     return IndexError_ReadData;
   }
-  *key = *reinterpret_cast<const key_t *>(block.data());
+  *key = key_map_.key_for_slot(id, *static_cast<const key_t *>(block.data()));
   return 0;
 }
 
@@ -423,6 +423,7 @@ int HnswSparseStreamerEntity::init_chunks(
 
 int HnswSparseStreamerEntity::open(IndexStorage::Pointer stg, bool check_crc) {
   std::lock_guard<std::mutex> lock(mutex_);
+  vector_count_.reset();
   int ret =
       broker_->open(std::move(stg), max_index_size_, chunk_size_, check_crc);
   if (ailego_unlikely(ret != 0)) {
@@ -532,7 +533,8 @@ int HnswSparseStreamerEntity::dump(const IndexDumper::Pointer &dumper) {
   //! sort by keys, to support get_vector by key in searcher
   std::vector<key_t> keys(doc_cnt());
   for (node_id_t i = 0; i < doc_cnt(); ++i) {
-    keys[i] = get_key(i);
+    int ret = read_key(i, &keys[i]);
+    if (ret != 0) return ret;
   }
 
   //! dump neighbors

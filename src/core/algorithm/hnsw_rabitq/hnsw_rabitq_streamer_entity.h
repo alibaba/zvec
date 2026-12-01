@@ -20,6 +20,7 @@
 #include <sparsehash/dense_hash_map>
 #include <sparsehash/dense_hash_set>
 #include <zvec/ailego/container/heap.h>
+#include "utility/live_vector_count.h"
 #include "utility/node_key_map.h"
 #include "zvec/core/framework/index_framework.h"
 #include "hnsw_rabitq_chunk.h"
@@ -44,7 +45,13 @@ class HnswRabitqStreamerEntity : public HnswRabitqEntity {
   //! Get primary key of the node id
   key_t get_key(node_id_t id) const override;
   int read_key(node_id_t id, key_t *key) const override;
-  virtual key_t read_stored_key(node_id_t id) const;
+
+  size_t vector_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return vector_count_.get(*this);
+  }
+
+  virtual key_t read_node_key(node_id_t id) const;
 
   //! Get vector feature data by key
   const void *get_vector(node_id_t id) const override;
@@ -92,7 +99,7 @@ class HnswRabitqStreamerEntity : public HnswRabitqEntity {
   }
 
   key_t key_of_existing_node(node_id_t id) const override {
-    return key_map_.enabled() ? read_stored_key(id) : id;
+    return key_map_.enabled() ? read_node_key(id) : id;
   }
 
  public:
@@ -521,7 +528,8 @@ class HnswRabitqStreamerEntity : public HnswRabitqEntity {
   static constexpr uint64_t kUpperHashMemoryInflateRatio = 2.0f;
   IndexStreamer::Stats &stats_;
   HNSWHeader header_{};
-  std::mutex mutex_{};
+  mutable std::mutex mutex_{};
+  LiveVectorCount vector_count_;
   size_t docs_hard_limit_{UINT32_MAX};
   size_t max_index_size_{0UL};
   uint32_t chunk_size_{kDefaultChunkSize};

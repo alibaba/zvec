@@ -39,7 +39,7 @@ class IvfRabitqEntity {
   ~IvfRabitqEntity() = default;
 
   //! Load entity data from storage
-  int load(IndexStorage::Pointer storage);
+  int load(IndexStorage::Pointer storage, bool document_ids = false);
 
   //! Scan one cluster and insert qualifying candidates into heap.
   //! Uses 1-bit lower bound to prune before expensive extra-bit boosting.
@@ -100,20 +100,14 @@ class IvfRabitqEntity {
 
   int get_vector_by_key(uint64_t key, IndexStorage::MemoryBlock &block) const;
 
-  uint32_t key_to_id(uint64_t key) const;
-  //! Physical addressable slots, including NULL gaps (compact + mapping
-  //! layout).
+  int key_to_id(uint64_t key, uint32_t *id) const;
+  //! Addressable slots, including NULL gaps.
   size_t slot_count() const {
-    return mapping_ ? mapping_->data_size() / sizeof(uint32_t)
-                    : total_vector_count();
+    return legacy_slot_count_ ? legacy_slot_count_ : mapping_count();
   }
   int slot_to_id(size_t slot, uint32_t *id) const {
-    if (!mapping_ || slot >= slot_count()) return IndexError_OutOfRange;
-    if (mapping_->fetch(slot * sizeof(uint32_t), id, sizeof(*id)) !=
-        sizeof(*id))
-      return IndexError_ReadData;
-    if (*id == UINT32_MAX && slot_count() > total_vector_count()) return 0;
-    return *id < total_vector_count() ? 0 : IndexError_InvalidFormat;
+    if (slot >= slot_count()) return IndexError_OutOfRange;
+    return legacy_slot_count_ ? key_to_id(slot, id) : read_mapping(slot, id);
   }
 
   uint32_t get_cluster_id(uint32_t id) const;
@@ -140,6 +134,7 @@ class IvfRabitqEntity {
   IndexStorage::MemoryBlock ex_data_block_;
   IndexStorage::MemoryBlock keys_block_;
   IndexStorage::Segment::Pointer mapping_;
+  size_t legacy_slot_count_{0};
 
   const char *batch_data_{nullptr};
   const char *ex_data_{nullptr};
@@ -172,7 +167,12 @@ class IvfRabitqEntity {
 
   int validate_cluster_metas() const;
 
-  int load_key_order_mapping(IndexStorage::Pointer storage);
+  int load_key_order_mapping(IndexStorage::Pointer storage, bool document_ids);
+  size_t mapping_count() const {
+    return mapping_ ? mapping_->data_size() / sizeof(uint32_t)
+                    : total_vector_count();
+  }
+  int read_mapping(size_t rank, uint32_t *id) const;
 };
 
 }  // namespace core

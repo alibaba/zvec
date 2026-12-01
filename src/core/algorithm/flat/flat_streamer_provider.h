@@ -14,7 +14,6 @@
 
 #pragma once
 
-#include "utility/live_vector_count.h"
 #include "utility/stable_vector_holder.h"
 #include "flat_distance_matrix.h"
 #include "flat_searcher.h"
@@ -52,11 +51,11 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
 
   //! Retrieve count of vectors
   size_t count() const override {
-    return vector_count_.get(owner_->entity());
+    return owner_->entity().vector_count();
   }
 
   size_t slot_count() const override {
-    return owner_->entity().slot_count();
+    return owner_->entity().registered_key_count();
   }
 
   //! Retrieve dimension of vector
@@ -111,7 +110,6 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
   const FlatStreamer<BATCH_SIZE> *owner_{nullptr};
   IndexStorage::Segment::Pointer features_segment_{};
   uint32_t feature_size_{0};
-  mutable LiveVectorCount vector_count_;
   mutable std::vector<uint8_t> block_buffer_{};
 };
 

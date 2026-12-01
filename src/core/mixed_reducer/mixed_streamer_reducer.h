@@ -60,6 +60,16 @@ class MixedStreamerReducer : public IndexStreamerReducer {
                                   const std::shared_ptr<zvec::turbo::Quantizer>
                                       &quantizer = nullptr) override;
 
+  int feed_streamer(IndexStreamer::Pointer streamer,
+                    const IndexReformer::Pointer &reformer,
+                    const std::shared_ptr<zvec::turbo::Quantizer> &quantizer,
+                    bool slots_only);
+
+  int plan_builder_merge(const IndexFilter &filter);
+  const std::shared_ptr<MergedProviderIndexHolder> &merged_holder() const {
+    return merged_holder_;
+  }
+
   void set_output_base(uint32_t base) {
     output_base_ = base;
   }
@@ -114,6 +124,7 @@ class MixedStreamerReducer : public IndexStreamerReducer {
   bool is_target_and_source_same_reformer_{false};
   IndexQueryMeta original_query_meta_{};
 
+  IndexStreamer::Pointer last_layout_source_;
   std::vector<IndexStreamer::Pointer> streamers_;
   std::vector<IndexReformer::Pointer> source_streamers_reformers_;
   std::vector<std::shared_ptr<zvec::turbo::Quantizer>>

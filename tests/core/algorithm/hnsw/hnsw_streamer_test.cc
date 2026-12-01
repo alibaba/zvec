@@ -4051,6 +4051,56 @@ TEST_F(HnswStreamerTest, NullGapsStayOutOfGraphAndPaddedResults) {
   ASSERT_EQ(0, streamer->cleanup());
 }
 
+TEST_F(HnswStreamerTest, LegacyExternalKeyInIdentityMode) {
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "legacy_identity.index", true));
+  auto streamer = IndexFactory::CreateStreamer("HnswStreamer");
+  ASSERT_NE(nullptr, streamer);
+  IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+  std::vector<float> vec(dim, 1.0f);
+
+  ailego::Params params;
+  params.set(PARAM_HNSW_STREAMER_USE_ID_MAP, true);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto ctx = streamer->create_context();
+  ASSERT_NE(nullptr, ctx);
+  ASSERT_EQ(0, streamer->add_impl(42, vec.data(), qmeta, ctx));
+  ctx.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, streamer->cleanup());
+
+  params.set(PARAM_HNSW_STREAMER_USE_ID_MAP, false);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  ASSERT_EQ(0, streamer->open(storage));
+  ctx = streamer->create_context();
+  ASSERT_NE(nullptr, ctx);
+  ctx->set_topk(1);
+  ASSERT_EQ(0, streamer->search_impl(vec.data(), qmeta, ctx));
+  ASSERT_EQ(1U, ctx->result().size());
+  EXPECT_EQ(0U, ctx->result()[0].key());
+
+  auto provider = streamer->create_provider();
+  ASSERT_NE(nullptr, provider);
+  EXPECT_NE(nullptr, provider->get_vector(0));
+  EXPECT_EQ(nullptr, provider->get_vector(42));
+  for (bool include_gaps : {false, true}) {
+    auto iter = include_gaps ? provider->create_slot_iterator()
+                             : provider->create_iterator();
+    ASSERT_TRUE(iter->is_valid());
+    EXPECT_EQ(0U, iter->key());
+    EXPECT_NE(nullptr, iter->data());
+    iter->next();
+    EXPECT_FALSE(iter->is_valid());
+    EXPECT_EQ(0, iter->status());
+  }
+  provider.reset();
+  ctx.reset();
+  ASSERT_EQ(0, streamer->close());
+}
+
 TEST_F(HnswStreamerTest, TestAddAndSearchWithID) {
   IndexStreamer::Pointer streamer =
       IndexFactory::CreateStreamer("HnswStreamer");

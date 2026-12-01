@@ -67,6 +67,7 @@ class FlatSearcher : public IndexSearcher {
     legacy_quantizer_layout_ = false;
     features_segment_ = nullptr;
     keys_block_.reset();
+    slot_positions_.clear();
     keys_ = nullptr;
     key_id_mapping_.clear();
     mapping_.clear();
@@ -141,6 +142,15 @@ class FlatSearcher : public IndexSearcher {
   //! Retrieve primary key via index id
   uint64_t key(size_t i) const {
     return keys_[i];
+  }
+
+  size_t slot_count() const {
+    return slot_positions_.empty() ? stats_.loaded_count()
+                                   : slot_positions_.back();
+  }
+
+  size_t slot_position(size_t local_id) const {
+    return slot_positions_.empty() ? local_id : slot_positions_[local_id];
   }
 
   // Retrieve index id via primary key
@@ -222,6 +232,7 @@ class FlatSearcher : public IndexSearcher {
   turbo::Quantizer::Pointer quantizer_{};
   ailego::Params params_{};
   IndexStorage::Segment::Pointer features_segment_{};
+  std::vector<uint32_t> slot_positions_{};
   mutable std::vector<uint32_t> mapping_{};
   mutable std::mutex mapping_mutex_{};
   FlatDistanceMatrix<BATCH_SIZE> distance_matrix_{};

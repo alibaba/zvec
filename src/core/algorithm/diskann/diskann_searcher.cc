@@ -129,7 +129,8 @@ int DiskAnnSearcher::load(IndexStorage::Pointer storage,
     return ret;
   }
 
-  ret = entity_.load(meta_, storage);
+  ret = entity_.load(meta_, storage,
+                     params_.get_as_bool(PARAM_DISKANN_SEARCHER_DOCUMENT_IDS));
   if (ret != 0) {
     LOG_INFO("Searcher Entity Load Failed");
     return ret;

@@ -272,6 +272,11 @@ class ZVEC_CORE_API Index {
 
  protected:
   int add_null(uint32_t doc_id);
+  int open_empty_builder(const core::IndexStorage::Pointer &storage);
+  int persist_empty_builder(uint32_t slots);
+
+  std::string file_path_;
+  core::IndexStreamer::Pointer empty_builder_;
 
   bool init_context();
   core::IndexContext::Pointer &acquire_context();
@@ -461,7 +466,6 @@ class ZVEC_CORE_API IVFIndex : public Index {
   mutable std::mutex mutex_{};
   std::vector<std::pair<uint64_t, std::string>> doc_cache_;
   core::IndexHolder::Pointer holder_{};
-  std::string file_path_;
 };
 
 
@@ -580,7 +584,6 @@ class ZVEC_CORE_API IVFRabitqIndex : public Index {
   mutable std::mutex mutex_{};
   std::vector<std::pair<uint64_t, std::string>> doc_cache_;
   core::IndexHolder::Pointer holder_{};
-  std::string file_path_;
 };
 
 class ZVEC_CORE_API DiskAnnIndex : public Index {
@@ -622,7 +625,6 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
   mutable std::mutex mutex_{};
   std::vector<std::pair<uint64_t, std::string>> doc_cache_;
   core::IndexHolder::Pointer holder_{};
-  std::string file_path_;
 };
 
 }  // namespace zvec::core_interface

@@ -25,6 +25,7 @@
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_storage.h>
 #include <zvec/core/interface/index.h>
+#include "algorithm/hnsw/hnsw_params.h"
 #include "mixed_reducer/merged_provider_index_holder.h"
 #include "mixed_reducer/mixed_reducer_params.h"
 #include "mixed_reducer/mixed_streamer_reducer.h"
@@ -33,6 +34,91 @@
 namespace zvec::core_interface {
 
 namespace {
+
+constexpr char kEmptyBuilderMeta[] = "EmptyBuilderMeta.v1";
+
+// A builder with no vectors has no graph, centroids or quantizer to load.
+// Merge still needs an ordinary streamer source with one position per row.
+class EmptyBuilder final : public core::IndexStreamer,
+                           public core::IndexProvider,
+                           public std::enable_shared_from_this<EmptyBuilder> {
+ public:
+  EmptyBuilder(core::IndexMeta meta, uint32_t slots) : meta_(std::move(meta)) {
+    set_name("EmptyBuilder");
+    set_slot_count(slots);
+  }
+  Provider::Pointer create_provider() const override {
+    return std::const_pointer_cast<EmptyBuilder>(shared_from_this());
+  }
+  size_t count() const override {
+    return 0;
+  }
+  size_t dimension() const override {
+    return meta_.dimension();
+  }
+  size_t element_size() const override {
+    return meta_.element_size();
+  }
+  core::IndexMeta::DataType data_type() const override {
+    return meta_.data_type();
+  }
+  const core::IndexMeta &meta() const override {
+    return meta_;
+  }
+  const std::string &owner_class() const override {
+    return name();
+  }
+  const void *get_vector(uint64_t) const override {
+    return nullptr;
+  }
+  int get_vector(uint64_t, core::IndexStorage::MemoryBlock &) const override {
+    return core::IndexError_NoExist;
+  }
+  core::IndexHolder::Iterator::Pointer create_iterator() override {
+    return std::make_unique<Slots>(0);
+  }
+  core::IndexHolder::Iterator::Pointer create_slot_iterator() override {
+    return std::make_unique<Slots>(slot_count());
+  }
+  const Stats &stats() const override {
+    return stats_;
+  }
+  int open(core::IndexStorage::Pointer) override {
+    return core::IndexError_Unsupported;
+  }
+  int close() override {
+    return 0;
+  }
+  int cleanup() override {
+    return 0;
+  }
+  int flush(uint64_t) override {
+    return 0;
+  }
+
+ private:
+  class Slots final : public core::IndexHolder::Iterator {
+   public:
+    explicit Slots(size_t count) : remaining_(count) {}
+    const void *data() const override {
+      return nullptr;
+    }
+    bool is_valid() const override {
+      return remaining_ != 0;
+    }
+    uint64_t key() const override {
+      return UINT64_MAX;
+    }
+    void next() override {
+      if (remaining_) --remaining_;
+    }
+
+   private:
+    size_t remaining_;
+  };
+  core::IndexMeta meta_;
+  Stats stats_;
+};
 
 bool has_group_by_search(const BaseIndexQueryParam::Pointer &search_param) {
   return search_param->group_by_param && search_param->group_by_param->group_by;
@@ -146,7 +232,80 @@ Index::QueryContext::~QueryContext() {
   }
 }
 
+int Index::open_empty_builder(const core::IndexStorage::Pointer &storage) {
+  if (!storage->has(kEmptyBuilderMeta)) return core::IndexError_NoExist;
+  IndexMeta meta;
+  int ret = core::IndexHelper::DeserializeFromStorage(storage.get(),
+                                                      kEmptyBuilderMeta, &meta);
+  if (ret != 0)
+    return ret == core::IndexError_NoExist ? core::IndexError_ReadData : ret;
+  uint32_t slots = 0;
+  int index_type = 0;
+  if (!meta.attributes().get("slots", &slots) || slots == 0 ||
+      !meta.attributes().get("index_type", &index_type))
+    return core::IndexError_InvalidFormat;
+  const bool dedicated_ivf =
+      index_type == static_cast<int>(IndexType::kIVFRabitq);
+  const bool compatible_ivf =
+      dedicated_ivf && param_.index_type == IndexType::kIVF;
+#if !RABITQ_SUPPORTED
+  if (dedicated_ivf || meta.attributes().get_as_bool("rabitq"))
+    return core::IndexError_Unsupported;
+#endif
+  if ((!compatible_ivf && index_type != static_cast<int>(param_.index_type)) ||
+      meta.data_type() != input_vector_meta_.data_type() ||
+      meta.dimension() != input_vector_meta_.dimension() ||
+      meta.metric_name() != get_metric_name(param_.metric_type, false))
+    return core::IndexError_Mismatch;
+  empty_builder_ = std::make_shared<EmptyBuilder>(std::move(meta), slots);
+  return 0;
+}
+
+int Index::persist_empty_builder(uint32_t slots) {
+  IndexMeta meta(input_vector_meta_.data_type(),
+                 input_vector_meta_.dimension());
+  meta.set_metric(get_metric_name(param_.metric_type, false), 0,
+                  ailego::Params{});
+  meta.mutable_attributes()->set("index_type",
+                                 static_cast<int>(param_.index_type));
+  meta.mutable_attributes()->set("slots", slots);
+  if (param_.index_type == IndexType::kIVF && param_.quantizer_param &&
+      param_.quantizer_param->type == QuantizerType::kRabitq)
+    meta.mutable_attributes()->set("rabitq", true);
+  if (pending_quantizer_training_) {
+    // The mutable graph file stays open until a later merge supplies training
+    // vectors. Store the input schema and the model settings alongside it.
+    meta.set_quantizer(proxima_index_meta_.quantizer_name(), 0,
+                       proxima_index_meta_.quantizer_params());
+    int ret = core::IndexHelper::SerializeToStorage(meta, storage_.get(),
+                                                    kEmptyBuilderMeta);
+    if (ret != 0) return ret;
+    empty_builder_ = std::make_shared<EmptyBuilder>(std::move(meta), slots);
+    is_trained_ = true;
+    return 0;
+  }
+  auto dumper = core::IndexFactory::CreateDumper("FileDumper");
+  if (!dumper) return core::IndexError_NoExist;
+  int ret = dumper->create(file_path_);
+  if (ret != 0) return ret;
+  ret = core::IndexHelper::SerializeToDumper(meta, dumper.get(),
+                                             kEmptyBuilderMeta);
+  if (ret != 0) return ret;
+  ret = dumper->close();
+  if (ret != 0) return ret;
+  ret = storage_->open(file_path_, false);
+  if (ret != 0) return ret;
+  ret = open_empty_builder(storage_);
+  if (ret != 0) {
+    storage_->close();
+    return ret;
+  }
+  is_trained_ = true;
+  return 0;
+}
+
 int Index::train() {
+  if (empty_builder_) return 0;
   if (pending_quantizer_training_ ||
       (turbo_quantizer_ && turbo_quantizer_->requires_original_vectors() &&
        turbo_quantizer_->require_train()))
@@ -168,6 +327,7 @@ uint32_t Index::get_doc_count() const {
 }
 
 uint32_t Index::get_slot_count() const {
+  if (empty_builder_) return empty_builder_->create_provider()->slot_count();
   if (pending_quantizer_training_) return 0;
   if (!streamer_) return 0;
   uint32_t slots = 0;
@@ -182,20 +342,17 @@ uint32_t Index::get_slot_count() const {
 }
 
 uint32_t Index::get_vector_count() const {
-  if (!is_open_ || pending_quantizer_training_ || !streamer_) return 0;
-  if (is_sparse_) {
-    auto provider = streamer_->create_sparse_provider();
-    return provider ? provider->count() : 0;
-  }
-  auto provider = streamer_->create_provider();
-  return provider ? provider->count() : 0;
+  if (!is_open_ || empty_builder_ || pending_quantizer_training_ || !streamer_)
+    return 0;
+  return streamer_->vector_count();
 }
 
 core::IndexStreamer::Pointer Index::index_searcher() {
-  return streamer_;
+  return empty_builder_ ? empty_builder_ : streamer_;
 }
 
 core::IndexProvider::Pointer Index::create_index_provider() const {
+  if (empty_builder_) return empty_builder_->create_provider();
   if (pending_quantizer_training_) return nullptr;
   return streamer_->create_provider();
 }
@@ -658,13 +815,13 @@ int Index::close() {
     return core::IndexError_Runtime;
   }
 
-  if (!is_read_only_ && !pending_quantizer_training_) {
+  if (!is_read_only_ && (!pending_quantizer_training_ || empty_builder_)) {
     if (ailego_unlikely(flush() != 0)) {
       LOG_ERROR("Failed to cleanup streamer");
       return core::IndexError_Runtime;
     }
   }
-  if (ailego_unlikely(streamer_->cleanup() != 0)) {
+  if (ailego_unlikely(index_searcher()->cleanup() != 0)) {
     LOG_ERROR("Failed to cleanup streamer");
     return core::IndexError_Runtime;
   }
@@ -684,12 +841,17 @@ int Index::close() {
     LOG_ERROR("Failed to close storage");
     return core::IndexError_Runtime;
   }
+  if (empty_builder_) {
+    empty_builder_.reset();
+    is_trained_ = false;
+  }
   is_open_ = false;
   return 0;
 }
 
 int Index::flush() {
-  if (pending_quantizer_training_) return core::IndexError_NoReady;
+  if (pending_quantizer_training_ && !empty_builder_)
+    return core::IndexError_NoReady;
   if (!is_open_) {
     LOG_ERROR("Index is not open");
     return core::IndexError_Runtime;
@@ -699,7 +861,7 @@ int Index::flush() {
     LOG_ERROR("Cannot flush read-only index");
     return core::IndexError_Runtime;
   }
-  if (ailego_unlikely(streamer_->flush(0) != 0)) {
+  if (ailego_unlikely(index_searcher()->flush(0) != 0)) {
     LOG_ERROR("Failed to flush streamer");
     return core::IndexError_Runtime;
   }
@@ -719,11 +881,12 @@ bool Index::is_dirty() const {
 }
 
 int Index::fetch(const uint32_t doc_id, VectorDataBuffer *vector_data_buffer) {
-  if (pending_quantizer_training_) return core::IndexError_NoReady;
   if (!is_open_) {
     LOG_ERROR("Index is not open");
     return core::IndexError_Runtime;
   }
+  if (empty_builder_) return core::IndexError_NoExist;
+  if (pending_quantizer_training_) return core::IndexError_NoReady;
   if (is_sparse_) {
     return _sparse_fetch(doc_id, vector_data_buffer);
   }
@@ -802,6 +965,33 @@ int Index::search(const VectorData &vector_data,
     }
   }
 
+  auto validate_refiner = [&]() {
+    const auto &reference = search_param->refiner_param->reference_index;
+    if (!reference || (reference->param_.index_type != IndexType::kFlat &&
+                       reference->param_.index_type != IndexType::kIVF)) {
+      LOG_ERROR("Reference index must be Flat or IVF");
+      return int(core::IndexError_Runtime);
+    }
+    return _get_coarse_search_topk(search_param);
+  };
+  if (empty_builder_) {
+    if (!std::holds_alternative<DenseVector>(vector_data.vector))
+      return core::IndexError_InvalidArgument;
+    core::IndexContext::Pointer context;
+    int ret = _prepare_for_search(vector_data, search_param, context);
+    if (ret != 0) return ret;
+    if (search_param->refiner_param) {
+      int topk = validate_refiner();
+      if (topk < 0) return topk;
+      return search_param->refiner_param->reference_index
+          ->_refine_dense_candidates(vector_data, search_param,
+                                     std::vector<std::vector<uint64_t>>(1),
+                                     result);
+    }
+    *result = {};
+    return 0;
+  }
+
   QueryContext acquired(*this);
   auto &context = acquired.get();
   if (acquired.status() != 0 || !context) return acquired.status();
@@ -830,19 +1020,7 @@ int Index::search(const VectorData &vector_data,
     ret = _dense_search(vector_data, search_param, result, context);
   } else {
     auto &reference_index = search_param->refiner_param->reference_index;
-    if (reference_index == nullptr) {
-      LOG_ERROR("Reference index is not set");
-      context->reset();
-      return core::IndexError_Runtime;
-    }
-    if (reference_index->param_.index_type != IndexType::kFlat &&
-        reference_index->param_.index_type != IndexType::kIVF) {
-      LOG_ERROR("Reference index must be Flat or IVF");
-      context->reset();
-      return core::IndexError_Runtime;
-    }
-
-    const int coarse_topk = _get_coarse_search_topk(search_param);
+    const int coarse_topk = validate_refiner();
     if (coarse_topk < 0) {
       context->reset();
       return coarse_topk;
@@ -1166,6 +1344,10 @@ int Index::_refine_dense_candidates(
     return core::IndexError_Runtime;
   }
 
+  if (empty_builder_) {
+    *result = {};
+    return 0;
+  }
   auto &context = acquire_context();
   if (!context) return core::IndexError_Runtime;
   context->set_topk(search_param->topk);
@@ -1516,6 +1698,12 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
   }
   for (const auto &index : indexes) {
     if (!index || !index->is_open_) return core::IndexError_NoReady;
+    if (index->empty_builder_ && (index->is_sparse_ != is_sparse_ ||
+                                  index->input_vector_meta_.data_type() !=
+                                      input_vector_meta_.data_type() ||
+                                  index->input_vector_meta_.dimension() !=
+                                      input_vector_meta_.dimension()))
+      return core::IndexError_Mismatch;
     if (index->param_.index_type == IndexType::kFlat &&
         index->param_.use_external_vector) {
       return core::IndexError_Unsupported;
@@ -1571,7 +1759,7 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
         return core::IndexError_Mismatch;
       }
       // Preserve the stored layout, including packed dimensions and norm tails.
-      const auto &meta = index->streamer_->meta();
+      const auto &meta = index->index_searcher()->meta();
       core::IndexQueryMeta stored_meta{
           meta.meta_type(),
           provider->data_type(),
@@ -1581,9 +1769,13 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
               ? static_cast<uint32_t>(index->turbo_quantizer_->type())
               : 0,
           meta.extra_meta_size()};
-      sources.push_back({index->streamer_, index->reformer_,
-                         index->turbo_quantizer_, std::move(stored_meta),
-                         bool(index->reformer_ || index->turbo_quantizer_)});
+      sources.push_back(
+          {index->index_searcher(),
+           index->empty_builder_ ? nullptr : index->reformer_,
+           index->empty_builder_ ? nullptr : index->turbo_quantizer_,
+           std::move(stored_meta),
+           !index->empty_builder_ &&
+               (index->reformer_ || index->turbo_quantizer_)});
     }
     auto holder = std::make_shared<core::MergedProviderIndexHolder>(
         input_vector_meta_, std::move(sources), get_slot_count());
@@ -1591,6 +1783,9 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     if (init_ret != 0) return init_ret;
     reducer->set_merged_holder(holder);
     if (holder->count() == 0) {
+      if ((builder_ || pending_quantizer_training_) &&
+          holder->slot_count() != 0)
+        return persist_empty_builder(holder->slot_count());
       LOG_ERROR("No vectors available to train quantization");
       return core::IndexError_InvalidArgument;
     }
@@ -1609,11 +1804,15 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
           proxima_index_meta_.data_type(), proxima_index_meta_.dimension(),
           static_cast<uint32_t>(turbo_quantizer_->type()),
           proxima_index_meta_.extra_meta_size());
-      ret = streamer_->init(proxima_index_meta_, proxima_index_params_,
-                            turbo_quantizer_);
+      auto params = proxima_index_params_;
+      if (empty_builder_)
+        params.set(core::PARAM_HNSW_STREAMER_INITIAL_EMPTY_SLOTS,
+                   get_slot_count());
+      ret = streamer_->init(proxima_index_meta_, params, turbo_quantizer_);
       if (ret != 0) return ret;
       ret = streamer_->open(storage_);
       if (ret != 0) return ret;
+      empty_builder_.reset();
       pending_quantizer_training_ = false;
     } else {
       ret = CreateReformerFromConverterMeta(converter_, &proxima_index_meta_,
@@ -1630,11 +1829,21 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
   }
 
   for (const auto &index : indexes) {
-    if (reducer->feed_streamer_with_reformer(index->streamer_, index->reformer_,
-                                             index->turbo_quantizer_) != 0) {
+    if (reducer->feed_streamer(
+            index->index_searcher(),
+            index->empty_builder_ ? nullptr : index->reformer_,
+            index->empty_builder_ ? nullptr : index->turbo_quantizer_,
+            index->empty_builder_ != nullptr) != 0) {
       LOG_ERROR("Failed to feed streamer");
       return core::IndexError_Runtime;
     }
+  }
+  if (builder_) {
+    int ret = reducer->plan_builder_merge(filter);
+    if (ret != 0) return ret;
+    const auto &holder = reducer->merged_holder();
+    if (holder->slot_count() != 0 && holder->count() == 0)
+      return persist_empty_builder(holder->slot_count());
   }
   if (reducer->reduce(filter) != 0) {
     LOG_ERROR("Failed to reduce");

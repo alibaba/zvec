@@ -93,6 +93,7 @@ int MixedStreamerReducer::init(const ailego::Params &params) {
 }
 
 int MixedStreamerReducer::cleanup() {
+  last_layout_source_.reset();
   streamers_.clear();
   source_streamers_reformers_.clear();
   merged_holder_.reset();
@@ -138,6 +139,12 @@ int MixedStreamerReducer::set_target_streamer_wiht_info(
 int MixedStreamerReducer::feed_streamer_with_reformer(
     IndexStreamer::Pointer streamer, const IndexReformer::Pointer reformer,
     const std::shared_ptr<zvec::turbo::Quantizer> &quantizer) {
+  return feed_streamer(std::move(streamer), reformer, quantizer, false);
+}
+
+int MixedStreamerReducer::feed_streamer(
+    IndexStreamer::Pointer streamer, const IndexReformer::Pointer &reformer,
+    const std::shared_ptr<zvec::turbo::Quantizer> &quantizer, bool slots_only) {
   if (!(state_ == STATE_STREAMER_SET || state_ == STATE_FEED)) {
     LOG_ERROR("Set target streamer or feed before feed");
     return IndexError_Uninitialized;
@@ -156,8 +163,8 @@ int MixedStreamerReducer::feed_streamer_with_reformer(
       // Validate each decoded record against original_query_meta_ in read_vec.
       return true;
     }
-    if (!streamers_.empty()) {
-      auto &last_meta = streamers_.back()->meta();
+    if (!slots_only && last_layout_source_) {
+      const auto &last_meta = last_layout_source_->meta();
       // Quantizer-encoded sources are dequantized to the original format
       // before the target re-encodes them, so their stored layout may
       // legitimately differ from another source's.
@@ -186,7 +193,7 @@ int MixedStreamerReducer::feed_streamer_with_reformer(
     return IndexError_InvalidArgument;
   }
 
-  if (streamers_.empty()) {
+  if (!slots_only && !last_layout_source_) {
     is_target_and_source_same_reformer_ =
         target_streamer_->meta().reformer_name() ==
             streamer->meta().reformer_name() &&
@@ -194,6 +201,7 @@ int MixedStreamerReducer::feed_streamer_with_reformer(
             streamer->meta().quantizer_name();
   }
 
+  if (!slots_only) last_layout_source_ = streamer;
   streamers_.push_back(streamer);
   source_streamers_reformers_.push_back(reformer);
   source_streamers_quantizers_.push_back(quantizer);
@@ -747,7 +755,8 @@ int MixedStreamerReducer::read_sparse_vec(
   return ordinal == provider->slot_count() ? 0 : IndexError_Mismatch;
 }
 
-int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) {
+int MixedStreamerReducer::plan_builder_merge(const IndexFilter &filter) {
+  if (merged_holder_) return 0;
   std::vector<MergedProviderIndexHolder::Source> sources;
   sources.reserve(streamers_.size());
 
@@ -775,20 +784,18 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) {
     sources.emplace_back(std::move(source));
   }
 
-  auto holder = merged_holder_;
-  int ret = 0;
-  if (!holder) {
-    holder = std::make_shared<MergedProviderIndexHolder>(
-        original_query_meta_, std::move(sources), output_base_);
-    ret = holder->init(filter, stop_flag_);
-  }
-  if (ret != 0) {
-    LOG_ERROR("Failed to initialize merged provider holder, ret=%d", ret);
-    return ret;
-  }
+  auto holder = std::make_shared<MergedProviderIndexHolder>(
+      original_query_meta_, std::move(sources), output_base_);
+  int ret = holder->init(filter, stop_flag_);
+  if (ret == 0) merged_holder_ = std::move(holder);
+  return ret;
+}
 
+int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) {
+  int ret = plan_builder_merge(filter);
+  if (ret != 0) return ret;
+  const auto &holder = merged_holder_;
   stats_.set_filtered_count(holder->filtered_count());
-  merged_holder_ = holder;
 
   AILEGO_DEFER([&]() { holder->set_stop_flag(nullptr); });
   IndexHolder::Pointer target_holder = holder;

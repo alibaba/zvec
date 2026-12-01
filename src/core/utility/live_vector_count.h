@@ -30,13 +30,21 @@ class LiveVectorCount {
     const size_t slots = entity.slot_count();
     if (revision_ != revision || slots_ != slots) {
       size_t count = 0;
-      for (uint32_t id = 0; id < slots; ++id)
-        if (entity.contains_node(id)) ++count;
+      for (size_t id = 0; id < slots; ++id) {
+        uint64_t key;
+        if (entity.read_key(id, &key) != 0) return 0;
+        if (key != UINT64_MAX) ++count;
+      }
       count_ = count;
       slots_ = slots;
       revision_ = revision;
     }
     return count_;
+  }
+
+  void reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    revision_ = UINT64_MAX;
   }
 
  private:

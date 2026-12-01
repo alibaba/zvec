@@ -14,6 +14,7 @@
 
 #include "flat_sparse_streamer_entity.h"
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <numeric>
 #include <utility>
@@ -35,6 +36,7 @@ FlatSparseStreamerEntity::FlatSparseStreamerEntity(IndexStreamer::Stats &stats)
 
 int FlatSparseStreamerEntity::open(IndexStorage::Pointer storage,
                                    const IndexMeta &meta) {
+  vector_count_.reset();
   if (storage_) {
     LOG_ERROR("An storage instance is already opened");
     return IndexError_Duplicate;
@@ -358,7 +360,11 @@ int FlatSparseStreamerEntity::dump(const IndexDumper::Pointer &dumper) {
   auto duration_dump_offset_data = stamp.milli_seconds() - duration_dump_meta;
 
   // keys
-  std::vector<uint64_t> keys = get_keys();
+  std::vector<uint64_t> keys(doc_cnt());
+  for (node_id_t id = 0; id < keys.size(); ++id) {
+    ret = read_key(id, &keys[id]);
+    if (ret != 0) return ret;
+  }
   ret = dump_keys(keys, dumper.get());
   if (ret != 0) {
     return ret;
@@ -462,7 +468,7 @@ int FlatSparseStreamerEntity::dump_offset_data(IndexDumper *dumper) {
 int FlatSparseStreamerEntity::dump_sparse_vector_data(const void *data,
                                                       uint32_t length,
                                                       IndexDumper *dumper) {
-  if (dumper->write(data, length) != length) {
+  if (length != 0 && dumper->write(data, length) != length) {
     return IndexError_WriteData;
   }
   return 0;
@@ -488,10 +494,6 @@ int FlatSparseStreamerEntity::dump_meta(IndexDumper *dumper) {
 
 int FlatSparseStreamerEntity::dump_keys(const std::vector<uint64_t> &keys,
                                         IndexDumper *dumper) {
-  if (keys.size() == 1 && keys.back() == kInvalidKey) {
-    return IndexError_Runtime;
-  }
-
   size_t keys_size = keys.size() * sizeof(uint64_t);
   if (dumper->write(keys.data(), keys_size) != keys_size) {
     LOG_ERROR("Failed to write keys to dumper %s", dumper->name().c_str());
@@ -729,100 +731,44 @@ int FlatSparseStreamerEntity::read_key(node_id_t id, uint64_t *key) const {
 int FlatSparseStreamerEntity::get_sparse_vector_ptr_by_id(
     node_id_t node_id, const void **sparse_vector_ptr,
     uint32_t *sparse_vector_len_ptr) const {
-  uint32_t offset_chunk_index = node_id / get_offset_info_number_per_chunk();
-  uint32_t offset_chunk_offset =
-      node_id % get_offset_info_number_per_chunk() * offset_size_per_node();
-
-  // LOG_DEBUG("Read sparse vector, offset chunk=%u, offset=%u, len=%u",
-  //           offset_chunk_index, offset_chunk_offset, offset_size_per_node());
-
-  auto offset_chunk = sparse_offset_chunks_[offset_chunk_index];
-
-  IndexStorage::MemoryBlock offset_info;
-  size_t read_len = offset_chunk->read(offset_chunk_offset, offset_info,
-                                       offset_size_per_node());
-  if (ailego_unlikely(read_len != offset_size_per_node())) {
-    LOG_ERROR("Read offset info failed, offset=%u, read_len=%zu, expect=%u",
-              offset_chunk_offset, read_len, offset_size_per_node());
-    return IndexError_ReadData;
-  };
-
-  // sparse offset
-  uint64_t sparse_offset = *(uint64_t *)offset_info.data();
-  uint32_t sparse_vector_len =
-      *(uint32_t *)((uint8_t *)offset_info.data() + sizeof(uint64_t));
-
-  uint32_t sparse_data_chunk_index =
-      static_cast<uint32_t>((sparse_offset >> 32) & 0xFFFFFFFF);
-  uint32_t sparse_data_chunk_offset =
-      static_cast<uint32_t>(sparse_offset & 0xFFFFFFFF);
-
-  if (sparse_vector_len > 0) {
-    const void *sparse_data = get_sparse_vector_data(
-        sparse_data_chunk_index, sparse_data_chunk_offset, sparse_vector_len);
-    if (ailego_unlikely(sparse_data == nullptr)) {
-      LOG_ERROR("Get nullptr sparse, offset=%zu, len=%u", (size_t)sparse_offset,
-                sparse_vector_len);
-
-      return IndexError_ReadData;
-    }
-    *sparse_vector_ptr = sparse_data;
-    *sparse_vector_len_ptr = sparse_vector_len;
-  }
-
-  // LOG_DEBUG("Read sparse vector, data chunk=%u, offset=%u, len=%u",
-  //           sparse_data_chunk_index, sparse_data_chunk_offset,
-  //           sparse_vector_len);
-
-  return 0;
+  static thread_local LegacyReadBuffer buffer;
+  IndexStorage::MemoryBlock block;
+  const int ret =
+      get_sparse_vector_ptr_by_id(node_id, block, sparse_vector_len_ptr);
+  *sparse_vector_ptr =
+      ret == 0 ? buffer.assign(block, *sparse_vector_len_ptr) : nullptr;
+  return ret;
 }
 
 int FlatSparseStreamerEntity::get_sparse_vector_ptr_by_id(
     node_id_t node_id, IndexStorage::MemoryBlock &sparse_vector_block,
     uint32_t *sparse_vector_len_ptr) const {
-  uint32_t offset_chunk_index = node_id / get_offset_info_number_per_chunk();
-  uint32_t offset_chunk_offset =
-      node_id % get_offset_info_number_per_chunk() * offset_size_per_node();
-
-  // LOG_DEBUG("Read sparse vector, offset chunk=%u, offset=%u, len=%u",
-  //           offset_chunk_index, offset_chunk_offset, offset_size_per_node());
-
-  auto offset_chunk = sparse_offset_chunks_[offset_chunk_index];
-
-  const void *offset_info = nullptr;
-  IndexStorage::MemoryBlock offset_info_block;
-  size_t read_len = offset_chunk->read(offset_chunk_offset, offset_info_block,
-                                       offset_size_per_node());
-  if (ailego_unlikely(read_len != offset_size_per_node())) {
-    LOG_ERROR("Read offset info failed, offset=%u, read_len=%zu, expect=%u",
-              offset_chunk_offset, read_len, offset_size_per_node());
+  if (node_id >= doc_cnt()) return IndexError_OutOfRange;
+  const uint32_t per_chunk = get_offset_info_number_per_chunk();
+  const uint32_t chunk_index = node_id / per_chunk;
+  const size_t record_offset = (node_id % per_chunk) * offset_size_per_node();
+  IndexStorage::MemoryBlock offset_info;
+  if (chunk_index >= sparse_offset_chunks_.size() ||
+      sparse_offset_chunks_[chunk_index]->read(record_offset, offset_info,
+                                               offset_size_per_node()) !=
+          offset_size_per_node() ||
+      !offset_info.data()) {
     return IndexError_ReadData;
-  };
-  offset_info = offset_info_block.data();
-
-  // sparse offset
-  uint64_t sparse_offset = *(uint64_t *)offset_info;
-  uint32_t sparse_vector_len =
-      *(uint32_t *)((uint8_t *)offset_info + sizeof(uint64_t));
-
-  uint32_t sparse_data_chunk_index =
-      static_cast<uint32_t>((sparse_offset >> 32) & 0xFFFFFFFF);
-  uint32_t sparse_data_chunk_offset =
-      static_cast<uint32_t>(sparse_offset & 0xFFFFFFFF);
-
-  if (sparse_vector_len > 0) {
-    get_sparse_vector_data(sparse_data_chunk_index, sparse_data_chunk_offset,
-                           sparse_vector_len, sparse_vector_block);
-    if (ailego_unlikely(sparse_vector_block.data() == nullptr)) {
-      LOG_ERROR("Get nullptr sparse, offset=%zu, len=%u", (size_t)sparse_offset,
-                sparse_vector_len);
-
-      return IndexError_ReadData;
-    }
-    *sparse_vector_len_ptr = sparse_vector_len;
   }
-
-  return 0;
+  const auto *record = static_cast<const char *>(offset_info.data());
+  uint64_t sparse_offset;
+  std::memcpy(&sparse_offset, record, sizeof(sparse_offset));
+  std::memcpy(sparse_vector_len_ptr, record + sizeof(sparse_offset),
+              sizeof(*sparse_vector_len_ptr));
+  if (*sparse_vector_len_ptr == 0) {
+    sparse_vector_block.reset(nullptr);
+    return 0;
+  }
+  const uint32_t data_chunk = sparse_offset >> 32U;
+  if (data_chunk >= sparse_data_chunks_.size()) return IndexError_ReadData;
+  return get_sparse_vector_data(data_chunk,
+                                static_cast<uint32_t>(sparse_offset),
+                                *sparse_vector_len_ptr, sparse_vector_block);
 }
 
 int FlatSparseStreamerEntity::write_sparse_vector_data(uint32_t chunk_index,
@@ -845,31 +791,11 @@ int FlatSparseStreamerEntity::write_sparse_vector_data(uint32_t chunk_index,
   return 0;
 }
 
-const void *FlatSparseStreamerEntity::get_sparse_vector_data(
-    uint32_t chunk_index, uint64_t offset, uint32_t length) const {
-  // Keep the legacy pointer valid until the next call on this thread.
-  static thread_local LegacyReadBuffer buffer;
-  IndexStorage::MemoryBlock data;
-  auto size = sparse_data_chunks_[chunk_index]->read(offset, data, length);
-  if (size != length) {
-    LOG_ERROR(
-        "read sparse vector data failed: chunk_index=%u, offset=%zu, "
-        "length=%u, size=%zu",
-        chunk_index, (size_t)offset, length, size);
-    return nullptr;
-  }
-  // LOG_DEBUG(
-  //     "get_sparse_vector_data: chunk_index=%u, offset=%lu, length=%u, "
-  //     "data=%p",
-  //     chunk_index, offset, length, data);
-  return buffer.assign(data, length);
-}
-
 int FlatSparseStreamerEntity::get_sparse_vector_data(
     uint32_t chunk_index, uint64_t offset, uint32_t length,
     IndexStorage::MemoryBlock &block) const {
   auto size = sparse_data_chunks_[chunk_index]->read(offset, block, length);
-  if (size != length) {
+  if (size != length || !block.data()) {
     LOG_ERROR(
         "read sparse vector data failed: chunk_index=%u, offset=%zu, "
         "length=%u, size=%zu",

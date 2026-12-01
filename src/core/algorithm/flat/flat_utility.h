@@ -32,6 +32,9 @@ static const std::string FLAT_LINEAR_LIST_HEAD_SEG_ID = "flat.linear_list_head";
 static const std::string FLAT_SEGMENT_KEYS_SEG_ID("flat.keys");
 static const std::string FLAT_SEGMENT_FEATURES_SEG_ID("flat.features");
 static const std::string FLAT_SEGMENT_MAPPING_SEG_ID("flat.mapping");
+// Compact feature positions in document order, followed by the total slot
+// count.
+static const std::string FLAT_SEGMENT_SLOTS_SEG_ID("flat.slots");
 
 // index params
 static const std::string PARAM_FLAT_USE_EXTERNAL_VECTOR(
