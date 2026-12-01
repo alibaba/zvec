@@ -4,46 +4,38 @@
 #include <algorithm>
 #include <filesystem>
 #include <ailego/pattern/defer.h>
-#include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include "db/common/typedef.h"
 #include "db/index/common/manifest_codec.h"
 #include "fts_document_spill.h"
+#include "fts_encoder_pool.h"
 #include "fts_mutable_snapshot.h"
 #include "fts_writing_reader.h"
 
 namespace zvec::fts {
 
-// The writers own the pool. The last writer drains its jobs before releasing
-// the pool, so no producer can enqueue after shutdown begins.
-class FtsEncoderPool {
- public:
-  static std::shared_ptr<FtsEncoderPool> Acquire() {
-    static std::mutex mutex;
-    static std::weak_ptr<FtsEncoderPool> shared;
-    std::lock_guard lock(mutex);
-    auto pool = shared.lock();
-    if (!pool) {
-      pool = std::make_shared<FtsEncoderPool>();
-      shared = pool;
-    }
-    return pool;
+std::shared_ptr<FtsEncoderPool> FtsEncoderPool::Acquire() {
+  static std::mutex mutex;
+  static std::weak_ptr<FtsEncoderPool> shared;
+  std::lock_guard lock(mutex);
+  auto pool = shared.lock();
+  if (!pool) {
+    pool = std::make_shared<FtsEncoderPool>();
+    shared = pool;
   }
+  return pool;
+}
 
-  Status submit(std::function<void()> encode) {
-    std::lock_guard lock(mutex_);
-    // Bound immutable inputs pinned by queued jobs across all collections.
-    if (workers_.pending_count() >= 16) {
-      return {StatusCode::RESOURCE_EXHAUSTED, "FTS encoder queue is full"};
-    }
-    workers_.execute(std::move(encode));
-    return Status::OK();
-  }
-
- private:
-  std::mutex mutex_;
-  ailego::ThreadPool workers_{2, false};
-};
+void FtsEncoderPool::submit(std::function<void()> encode) {
+  // Bound immutable inputs pinned by queued jobs across all collections.
+  // Workers never acquire the submitting segment's lock or enqueue more work.
+  std::unique_lock slot(queue_slots_);
+  workers_.execute([this, encode = std::move(encode)] {
+    queue_slots_.unlock();
+    encode();
+  });
+  slot.release();
+}
 
 namespace {
 
@@ -308,12 +300,13 @@ Status FtsWritingIndex::encode(uint32_t begin, FtsRun::OpenField open_field,
     if (!encoder_pool_) {
       encoder_pool_ = FtsEncoderPool::Acquire();
     }
-    auto status = encoder_pool_->submit([task] { (*task)(); });
-    CHECK_RETURN_STATUS(status);
+    encoder_pool_->submit([task] { (*task)(); });
     *job = std::move(future);
   } catch (const std::system_error &error) {
     return {StatusCode::RESOURCE_EXHAUSTED,
             std::string("Cannot start FTS encoder: ") + error.what()};
+  } catch (const std::bad_alloc &) {
+    return {StatusCode::RESOURCE_EXHAUSTED, "Cannot allocate FTS encoder job"};
   }
   return Status::OK();
 }

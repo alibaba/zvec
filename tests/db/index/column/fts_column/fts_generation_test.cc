@@ -22,6 +22,7 @@
 #include <gtest/gtest.h>
 #include <zvec/core/framework/index_factory.h>
 #include "db/common/file_helper.h"
+#include "db/index/column/fts_column/fts_encoder_pool.h"
 #include "db/index/column/fts_column/fts_indexer.h"
 #include "db/index/column/fts_column/fts_merge.h"
 #include "db/index/column/fts_column/fts_mutable_snapshot.h"
@@ -32,6 +33,36 @@
 
 namespace zvec {
 namespace {
+
+TEST(FtsEncoderPoolTest, FullQueueWaitsForWorkerCapacity) {
+  using namespace std::chrono_literals;
+  auto pool = fts::FtsEncoderPool::Acquire();
+  std::promise<void> release, filling;
+  auto gate = release.get_future().share();
+  std::vector<std::future<void>> jobs;
+  auto producer = std::async(std::launch::async, [&] {
+    // Even with both workers running, all 16 queue slots fill before job 19.
+    for (unsigned i = 0; i < 19; ++i) {
+      if (i == 16) {
+        filling.set_value();
+      }
+      auto finished = std::make_shared<std::promise<void>>();
+      jobs.push_back(finished->get_future());
+      pool->submit([gate, finished] {
+        gate.wait();
+        finished->set_value();
+      });
+    }
+  });
+  filling.get_future().wait();
+  EXPECT_EQ(std::future_status::timeout, producer.wait_for(50ms));
+  release.set_value();
+  producer.get();
+  for (auto &job : jobs) {
+    ASSERT_EQ(std::future_status::ready, job.wait_for(5s));
+    EXPECT_NO_THROW(job.get());
+  }
+}
 
 class FtsGenerationTest : public fts::FtsWorkspaceTest {
  protected:

@@ -619,6 +619,50 @@ TEST_F(FtsQueryTest, DurableIndexDdlDiscardsFailedCandidatesAndReopens) {
   EXPECT_EQ("pk_1", found->front()->pk_ref());
 }
 
+TEST_F(FtsQueryTest, TransientRunEncodingFailureLeavesCheckpointRetryable) {
+  auto col = Collection::CreateAndOpen(kTestPath, *CreateFtsSchema(), {});
+  ASSERT_TRUE(col) << col.error().message();
+  std::vector<Doc> docs{MakeDoc(1, "first", "red")};
+  auto inserted = (*col)->insert(docs);
+  ASSERT_TRUE(inserted && inserted->front().ok());
+  const auto segment = FileHelper::MakeSegmentPath(kTestPath, 0);
+  const auto scratch = std::filesystem::path(segment) / ".fts-tmp";
+  std::filesystem::remove(scratch);
+  ASSERT_TRUE(std::ofstream(scratch) << "block the encoder workspace");
+  const auto failure = (*col)->flush();
+  ASSERT_EQ(StatusCode::UNAVAILABLE, failure.code()) << failure.message();
+  EXPECT_TRUE(
+      std::filesystem::exists(FileHelper::MakeWalEpochPath(segment, 1)));
+  EXPECT_FALSE(
+      std::filesystem::exists(FileHelper::MakeWalEpochPath(segment, 2)));
+
+  SearchQuery query;
+  query.target_.field_name_ = "content";
+  FtsClause clause;
+  clause.query_string_ = "red";
+  query.target_.clause_ = clause;
+  query.topk_ = 10;
+  auto found = (*col)->query(query);
+  ASSERT_TRUE(found) << found.error().message();
+  ASSERT_EQ(1u, found->size());
+  EXPECT_EQ("pk_1", found->front()->pk_ref());
+  docs = {MakeDoc(2, "second", "red")};
+  inserted = (*col)->insert(docs);
+  ASSERT_TRUE(inserted && inserted->front().ok());
+  ASSERT_TRUE(std::filesystem::remove(scratch));
+  const auto retried = (*col)->flush();
+  ASSERT_TRUE(retried.ok()) << retried.message();
+  ASSERT_TRUE((*col)->close().ok());
+  col->reset();
+  col = Collection::Open(kTestPath, {});
+  ASSERT_TRUE(col) << col.error().message();
+  found = (*col)->query(query);
+  ASSERT_TRUE(found) << found.error().message();
+  ASSERT_EQ(2u, found->size());
+  std::set<std::string> keys{found->at(0)->pk_ref(), found->at(1)->pk_ref()};
+  EXPECT_EQ((std::set<std::string>{"pk_1", "pk_2"}), keys);
+}
+
 TEST_F(FtsQueryTest, FlushMakesProgressWhileVectorOptimizeWorkersAreBusy) {
   auto col = Collection::CreateAndOpen(kTestPath, *CreateFtsSchema(), {});
   ASSERT_TRUE(col) << col.error().message();

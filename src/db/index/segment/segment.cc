@@ -2754,20 +2754,33 @@ Status SegmentImpl::flush_checkpoint(bool durable) {
 
   const auto *root = segment_meta_->writing_fts_checkpoint();
   const uint64_t epoch = root ? root->wal_epoch : 0;
-  uint64_t successor_epoch = 0;
+  fts::FtsFileOwner::Pointer next_owner, old_owner, delete_candidate;
+  WalFilePtr next_wal;
   if (epoch) {
     auto next = NextWalEpoch(seg_path_, epoch);
     if (!next) {
       return next.error();
     }
-    successor_epoch = *next;
+    const auto path = FileHelper::MakeWalEpochPath(seg_path_, *next);
+    WalOptions options;
+    options.epoch = *next;
+    options.create_new = true;
+    if (WalFile::CreateAndOpen(path, options, &next_wal) != 0) {
+      return Status::InternalError("Cannot create successor WAL epoch");
+    }
+    next_owner = version_manager_->fts_retirement()->track(path, false, true);
+    if (next_wal->flush() != 0) {
+      return Status::InternalError("Cannot sync successor WAL epoch");
+    }
+    // Run encoding retains its source rows on failure. Complete it while the
+    // current forward block, WAL and manifest still support reads and retries.
+    auto prepared = prepare_fts_checkpoint(*next);
+    CHECK_RETURN_STATUS(prepared);
   }
   bool committed = false;
-  fts::FtsFileOwner::Pointer next_owner, old_owner, delete_candidate;
-  WalFilePtr next_wal;
-  // Once forward components are being finalized, a failed V2 checkpoint
-  // cannot keep accepting writes against its partially advanced in-memory
-  // metadata. Reopen starts with the last committed descriptor and old WAL.
+  // Once the next descriptor is installed and forward components start
+  // flushing, a failed V2 checkpoint cannot keep accepting writes against
+  // partially advanced state. Reopen uses the committed descriptor and WAL.
   AILEGO_DEFER([&]() {
     if (epoch && !committed) {
       version_manager_->mark_requires_recovery();
@@ -2875,20 +2888,9 @@ Status SegmentImpl::flush_checkpoint(bool durable) {
   // its manifest can make WAL cleanup safe. FileDumper/Arrow close is not
   // fsync.
   if (epoch) {
-    const auto path = FileHelper::MakeWalEpochPath(seg_path_, successor_epoch);
     old_owner = version_manager_->fts_retirement()->track(
         FileHelper::MakeWalEpochPath(seg_path_, epoch), false, false);
     old_owner->register_bytes(wal_file_->size_bytes());
-    next_owner = version_manager_->fts_retirement()->track(path, false, true);
-    WalOptions options;
-    options.epoch = successor_epoch;
-    options.create_new = true;
-    if (WalFile::CreateAndOpen(path, options, &next_wal) != 0 ||
-        next_wal->flush() != 0) {
-      return Status::InternalError("Cannot prepare successor WAL epoch");
-    }
-    s = prepare_fts_checkpoint(options.epoch);
-    CHECK_RETURN_STATUS(s);
   }
   if (durable || epoch) {
     s = sync_checkpoint(delete_snapshot_path_suffix);
