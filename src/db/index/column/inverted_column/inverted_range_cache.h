@@ -39,6 +39,7 @@ struct RangeQueryPlan {
   size_t boundary_bucket{SIZE_MAX};
   bool left_inclusive{false};
   bool flip{false};
+  bool sparse_union{false};
   uint64_t estimated_work{0};
   // Optional prefix ending at the boundary bucket. The fields above describe
   // the original plan if the bounded correction cannot complete.
@@ -78,6 +79,11 @@ class InvertedRangeCache {
     BitmapPtr bitmap;
     uint64_t copy_bytes{0};
     std::vector<SuffixCheckpoint> suffix_checkpoints;
+    bool runs_only{false};
+    bool batch_subtractable{false};
+
+    // Derived from the loaded bitmap; no on-disk metadata change is needed.
+    void prepare_layout();
   };
 
   // Returns no cache when source buckets cannot safely support prefix plans.

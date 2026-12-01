@@ -18,9 +18,9 @@
 #include <optional>
 #include <random>
 #include <thread>
+#include <ailego/pattern/defer.h>
 #include <gtest/gtest.h>
 #include <rocksdb/utilities/stackable_db.h>
-#include <ailego/pattern/defer.h>
 #include "db/index/column/inverted_column/inverted_indexer.h"
 #include "db/index/column/inverted_column/inverted_rocksdb_merger.h"
 #include "tests/test_util.h"
@@ -136,13 +136,13 @@ class InvertedRangeCacheTest : public testing::Test {
     }
   }
   std::vector<std::optional<int32_t>> values(bool nulls = true,
-                                            bool hot = false,
-                                            int32_t count = 8000) {
+                                             bool hot = false,
+                                             int32_t count = 8000) {
     std::vector<std::optional<int32_t>> data;
     for (int32_t i = 0; i < count; ++i) {
       const auto value = hot && i > 1000 && i < 7000 ? 0 : i - count / 2;
       data.emplace_back(nulls && i % 97 == 0 ? std::nullopt
-                                            : std::optional<int32_t>(value));
+                                             : std::optional<int32_t>(value));
     }
     std::mt19937 random(881);
     std::shuffle(data.begin(), data.end(), random);
@@ -184,7 +184,8 @@ class InvertedRangeCacheTest : public testing::Test {
   InvertedColumnIndexer::Ptr column_;
 };
 
-TEST_F(InvertedRangeCacheTest, PersistsSixteenthsAndLoadsThemWhenReopenedReadOnly) {
+TEST_F(InvertedRangeCacheTest,
+       PersistsSixteenthsAndLoadsThemWhenReopenedReadOnly) {
   create();
   auto data = values();
   ASSERT_EQ(column_->range_cache(), nullptr);
@@ -203,14 +204,58 @@ TEST_F(InvertedRangeCacheTest, PersistsSixteenthsAndLoadsThemWhenReopenedReadOnl
                 data[id].has_value() && *data[id] <= bound);
   }
   std::string value;
-  ASSERT_TRUE(context_.db_->Get(context_.read_opts_,
-                                 "value$ZVEC$RANGE_PREFIX$a", &value).ok());
+  ASSERT_TRUE(
+      context_.db_
+          ->Get(context_.read_opts_, "value$ZVEC$RANGE_PREFIX$a", &value)
+          .ok());
   EXPECT_FALSE(value.empty());
   verify(data, bounds, Raw);
   reopen();
   ASSERT_NE(column_->range_cache(), nullptr);
   ASSERT_EQ(column_->range_cache()->prefixes.size(), 15);
   verify(data, bounds, Raw);
+}
+
+TEST_F(InvertedRangeCacheTest, CompactRunsSupportSubtractAndComplementPlans) {
+  create();
+  std::vector<std::optional<int32_t>> data;
+  for (int32_t id = 0; id < 100000; ++id) {
+    data.emplace_back(id);
+    ASSERT_TRUE(column_->insert(id, Raw(id)).ok());
+  }
+  ASSERT_TRUE(column_->seal().ok());
+  const auto *cache = column_->range_cache();
+  ASSERT_NE(cache, nullptr);
+  ASSERT_GT(cache->prefixes.size(), 1);
+  ASSERT_TRUE(cache->prefixes[1].runs_only);
+  const auto &bucket = cache->buckets[cache->prefixes[1].end_bucket - 8];
+  const auto bound = Decode(bucket.begin) + 1;
+  for (CompareOp op : {CompareOp::LT, CompareOp::GT}) {
+    const auto plan = column_->explain_range(Raw(bound), op);
+    EXPECT_EQ(plan.path, RangeQueryPath::PrefixSubtractAddBoundary);
+  }
+  verify(data, {bound - 1, bound, bound + 1, 90000}, Raw);
+  reopen();
+  ASSERT_TRUE(column_->range_cache()->prefixes[1].runs_only);
+  verify(data, {bound, 90000}, Raw);
+}
+
+TEST_F(InvertedRangeCacheTest,
+       CompleteSparseBucketsDoNotForceDenseTemporaries) {
+  create();
+  const auto data = values(false, false, 2 << 16);
+  ASSERT_TRUE(column_->seal().ok());
+  const auto *cache = column_->range_cache();
+  ASSERT_NE(cache, nullptr);
+  const auto bound = Decode(cache->buckets[2].end);
+  const auto plan = column_->explain_range(Raw(bound), CompareOp::LE);
+  EXPECT_EQ(plan.path, RangeQueryPath::ScanLeft);
+  EXPECT_EQ(plan.boundary_bucket, SIZE_MAX);
+  EXPECT_TRUE(plan.sparse_union);
+  verify(data, {bound - 1, bound, bound + 1}, Raw);
+  reopen();
+  EXPECT_TRUE(column_->explain_range(Raw(bound), CompareOp::LE).sparse_union);
+  verify(data, {bound}, Raw);
 }
 
 TEST_F(InvertedRangeCacheTest, LegacySealRebuildsOnReadOnlyOpen) {
@@ -225,8 +270,10 @@ TEST_F(InvertedRangeCacheTest, LegacySealRebuildsOnReadOnlyOpen) {
   ASSERT_NE(column_->range_cache(), nullptr);
   verify(data, {-4001, -1, 0, 1, 4001}, Raw);
   std::string marker;
-  ASSERT_TRUE(context_.db_->Get(context_.read_opts_, "value" + INVERT_KEY_SEALED,
-                                 &marker).ok());
+  ASSERT_TRUE(
+      context_.db_
+          ->Get(context_.read_opts_, "value" + INVERT_KEY_SEALED, &marker)
+          .ok());
   EXPECT_EQ(marker, "sealed");
 }
 
@@ -235,8 +282,10 @@ TEST_F(InvertedRangeCacheTest, InvalidPrefixFallsBackToRangeScans) {
   const auto data = values();
   ASSERT_TRUE(column_->seal().ok());
   ASSERT_NE(column_->range_cache(), nullptr);
-  ASSERT_TRUE(context_.db_->Put(context_.write_opts_,
-                                 "value$ZVEC$RANGE_PREFIX$b", "invalid").ok());
+  ASSERT_TRUE(
+      context_.db_
+          ->Put(context_.write_opts_, "value$ZVEC$RANGE_PREFIX$b", "invalid")
+          .ok());
   reopen();
   EXPECT_EQ(column_->range_cache(), nullptr);
   verify(data, {-4001, -1, 0, 1, 4001}, Raw);
@@ -494,11 +543,11 @@ TEST_F(InvertedRangeCacheTest, SubtractsFullBucketsAndRestoresBoundaryTerms) {
   verify(data, {first, middle, last}, Raw);
 }
 
-TEST_F(InvertedRangeCacheTest, MixedPrefixKeepsAdditiveBoundaryPlan) {
+TEST_F(InvertedRangeCacheTest, MixedPrefixDefersBoundaryRestoration) {
   create();
   constexpr int32_t kFirstBlock = 1 << 16;
   constexpr int32_t kCount = kFirstBlock + (1 << 14);
-  values(true, false, kCount);
+  const auto data = values(true, false, kCount);
   ASSERT_TRUE(column_->seal().ok());
   ASSERT_NE(column_->search(Raw(0), CompareOp::LE), nullptr);
   const auto *cache = column_->range_cache();
@@ -506,17 +555,20 @@ TEST_F(InvertedRangeCacheTest, MixedPrefixKeepsAdditiveBoundaryPlan) {
   ASSERT_GE(cache->prefixes.size(), 2);
   const auto &prefix = cache->prefixes[1];
   ASSERT_GT(prefix.end_bucket, cache->prefixes[0].end_bucket + 16);
-  EXPECT_GT(roaring_bitmap_range_cardinality(prefix.bitmap.get(), 0,
-                                              kFirstBlock),
-            4096);
-  const auto last_block =
-      roaring_bitmap_range_cardinality(prefix.bitmap.get(), kFirstBlock, kCount);
+  EXPECT_GT(
+      roaring_bitmap_range_cardinality(prefix.bitmap.get(), 0, kFirstBlock),
+      4096);
+  const auto last_block = roaring_bitmap_range_cardinality(prefix.bitmap.get(),
+                                                           kFirstBlock, kCount);
   ASSERT_GT(last_block, 0);
   ASSERT_LE(last_block, 4096);
 
   const auto first = Decode(cache->buckets[prefix.end_bucket - 8].begin);
   const auto plan = column_->explain_range(Raw(first), CompareOp::GT);
-  EXPECT_EQ(plan.path, RangeQueryPath::PrefixAdd);
+  EXPECT_EQ(plan.path, RangeQueryPath::PrefixSubtractAddBoundary);
+  verify(data, {first - 1, first, first + 1}, Raw);
+  reopen();
+  verify(data, {first}, Raw);
 }
 
 TEST_F(InvertedRangeCacheTest, NearPrefixSubtractUsesBoundedTermProbe) {

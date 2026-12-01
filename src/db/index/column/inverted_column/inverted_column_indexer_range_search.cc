@@ -119,6 +119,20 @@ RangeQueryPlan InvertedColumnIndexer::plan_range(
     candidate.left_inclusive = plan.left_inclusive;
     candidate.flip = flip;
     candidate.estimated_work = sum_work(begin, end) + boundary_work;
+    if (prefix_index == SIZE_MAX && boundary == SIZE_MAX && end > begin) {
+      const auto cardinality =
+          (end ? buckets[end - 1].cumulative_cardinality : 0) -
+          (begin ? buckets[begin - 1].cumulative_cardinality : 0);
+      const uint64_t containers =
+          index->prefixes.front().bitmap->high_low_container.size;
+      // Below Roaring's lazy array threshold, a short sequence of unions can
+      // stay sparse and avoid allocating/scanning dense temporary containers.
+      // Only complete buckets are eligible: an unmeasured TERM boundary may
+      // add many more unions than the full-bucket count suggests.
+      candidate.sparse_union =
+          cardinality <= containers * 1024 &&
+          cardinality * (end - begin + 1) < containers * 8192;
+    }
     if (prefix_index != SIZE_MAX) {
       candidate.estimated_work += index->prefixes[prefix_index].copy_bytes;
       candidate.estimated_work +=
@@ -127,7 +141,17 @@ RangeQueryPlan InvertedColumnIndexer::plan_range(
           InvertedRangeCache::kContainerSetupWork;
     }
     if (flip) {
-      candidate.estimated_work += flip_bytes;
+      // A run-only prefix with no NULLs can remain compact through the
+      // complement. Charge the prefix and correction payload instead of a
+      // dense pass over the entire DocID domain.
+      uint64_t complement_work = flip_bytes;
+      if (prefix_index != SIZE_MAX && index->prefixes[prefix_index].runs_only &&
+          index->total_cardinality == uint64_t(max_id_.load()) + 1) {
+        complement_work =
+            std::min(flip_bytes, index->prefixes[prefix_index].copy_bytes +
+                                     sum_work(begin, end) + boundary_work);
+      }
+      candidate.estimated_work += complement_work;
     }
     return candidate;
   };
@@ -221,10 +245,10 @@ RangeQueryPlan InvertedColumnIndexer::plan_range(
       const auto candidate =
           make_plan(RangeQueryPath::PrefixSubtractAddBoundary, boundary, end, i,
                     plan.flip);
-      // Keep the additive plan when the prefix layout would already reject
-      // the direct dense merge at the first bucket.
+      // Batched masks keep bounded arrays and bitsets stable until the
+      // boundary has been restored. Compact runs use Roaring directly.
       if (candidate.estimated_work < plan.estimated_work &&
-          zvec_inverted_bitmap_has_only_bitsets(prefix.bitmap.get())) {
+          (prefix.batch_subtractable || prefix.runs_only)) {
         plan = candidate;
       }
     }
@@ -258,8 +282,41 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
     return tl::make_unexpected(Status::InternalError());
   }
   bool needs_repair = false;
-  InvertedIndexCodec::MergeScratch scratch;
+  zvec_inverted_bitmap_subtract deferred{};
+  AILEGO_DEFER([&]() { roaring_aligned_free(deferred.array_words); });
+  bool defer_subtract =
+      subtract_ranges && plan.range_end - plan.range_begin > 1;
+  InvertedIndexCodec::MergeScratch scratch(plan.sparse_union);
   auto merge = [&](const rocksdb::Slice &value, bool subtract) {
+    if (defer_subtract) {
+      // Stay on the direct path while every destination remains dense. Start
+      // staging only when that path would shrink a container or reject the
+      // posting's layout; active masks must be finished before using Roaring.
+      if (!deferred.active && !value.empty() && value[0] == 0 &&
+          zvec_inverted_bitmap_try_merge_dense(bitmap.get(), value.data() + 1,
+                                               value.size() - 1, subtract,
+                                               false)) {
+        return Status::OK();
+      }
+      if (!value.empty() &&
+          (value[0] == 0 ? (subtract ? zvec_inverted_bitmap_defer_subtract(
+                                           &deferred, bitmap.get(),
+                                           value.data() + 1, value.size() - 1)
+                                     : zvec_inverted_bitmap_defer_restore(
+                                           &deferred, bitmap.get(),
+                                           value.data() + 1, value.size() - 1))
+                         : (static_cast<unsigned char>(value[0]) <=
+                                INVERT_ID_LIST_SIZE_THRESHOLD &&
+                            zvec_inverted_bitmap_defer_short(
+                                &deferred, bitmap.get(), value.data(),
+                                value.size(), subtract)))) {
+        return Status::OK();
+      }
+      if (!zvec_inverted_bitmap_finish_subtract(&deferred, bitmap.get())) {
+        return Status::InternalError();
+      }
+      defer_subtract = false;
+    }
     if (!subtract) {
       auto status = InvertedIndexCodec::merge_or(value.data(), value.size(),
                                                  true, bitmap.get(), &scratch);
@@ -271,11 +328,6 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
   };
 
   if (plan.range_begin < plan.range_end) {
-    zvec_inverted_bitmap_subtract deferred{};
-    AILEGO_DEFER([&]() { roaring_aligned_free(deferred.array_words); });
-    bool defer_subtract = subtract_boundary &&
-                          plan.range_end - plan.range_begin > 1 &&
-                          !zvec_inverted_bitmap_has_only_bitsets(bitmap.get());
     std::unique_ptr<rocksdb::Iterator> ranges(
         ctx_.db_->NewIterator(ctx_.read_opts_, cf_ranges_));
     ranges->Seek(index->buckets[plan.range_begin].key);
@@ -284,26 +336,13 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
         return tl::make_unexpected(Status::InternalError());
       }
       const auto value = ranges->value();
-      if (defer_subtract) {
-        if (!value.empty() && value[0] == 0 &&
-            zvec_inverted_bitmap_defer_subtract(
-                &deferred, bitmap.get(), value.data() + 1, value.size() - 1)) {
-          ranges->Next();
-          continue;
-        }
-        if (!zvec_inverted_bitmap_finish_subtract(&deferred, bitmap.get())) {
-          return tl::make_unexpected(Status::InternalError());
-        }
-        defer_subtract = false;
-      }
       auto status = merge(value, subtract_ranges);
       if (!status.ok()) {
         return tl::make_unexpected(status);
       }
       ranges->Next();
     }
-    if (!ranges->status().ok() ||
-        !zvec_inverted_bitmap_finish_subtract(&deferred, bitmap.get())) {
+    if (!ranges->status().ok()) {
       return tl::make_unexpected(Status::InternalError());
     }
   }
@@ -356,6 +395,9 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
 
   // An exact cached boundary needs only a bitmap copy. Repair cardinality
   // only when lazy OR was used.
+  if (!zvec_inverted_bitmap_finish_subtract(&deferred, bitmap.get())) {
+    return tl::make_unexpected(Status::InternalError());
+  }
   if (needs_repair) {
     roaring_bitmap_repair_after_lazy(bitmap.get());
   }

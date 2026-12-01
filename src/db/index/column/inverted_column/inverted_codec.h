@@ -50,7 +50,8 @@ class InvertedIndexCodec {
  public:
   class MergeScratch {
    public:
-    MergeScratch() = default;
+    explicit MergeScratch(bool sparse_union = false)
+        : sparse_union_(sparse_union) {}
     ~MergeScratch() {
       zvec_inverted_bitmap_view_clear(&view_);
     }
@@ -60,6 +61,7 @@ class InvertedIndexCodec {
    private:
     friend class InvertedIndexCodec;
     zvec_inverted_bitmap_view view_{};
+    bool sparse_union_{false};
   };
 
   static std::string Encode(const std::string &term, DataType type) {
@@ -315,7 +317,8 @@ class InvertedIndexCodec {
       } else if (op == MergeOp::And) {
         roaring_bitmap_and_inplace(bitmap, posting);
       } else if (lazy) {
-        roaring_bitmap_lazy_or_inplace(bitmap, posting, true);
+        roaring_bitmap_lazy_or_inplace(bitmap, posting,
+                                       !scratch || !scratch->sparse_union_);
       } else {
         roaring_bitmap_or_inplace(bitmap, posting);
       }

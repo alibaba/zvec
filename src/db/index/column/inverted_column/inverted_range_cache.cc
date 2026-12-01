@@ -110,6 +110,15 @@ std::vector<InvertedRangeCache::SuffixCheckpoint> build_suffix_checkpoints(
 
 }  // namespace
 
+void InvertedRangeCache::Prefix::prepare_layout() {
+  roaring_statistics_t statistics;
+  roaring_bitmap_statistics(bitmap.get(), &statistics);
+  runs_only = statistics.n_containers != 0 &&
+              statistics.n_run_containers == statistics.n_containers;
+  batch_subtractable =
+      statistics.n_run_containers == 0 && statistics.n_array_containers <= 256;
+}
+
 uint64_t InvertedRangeCache::short_term_work(const rocksdb::Slice &value) {
   if (value.empty()) return 0;
   const auto count = static_cast<unsigned char>(value[0]);
@@ -201,6 +210,7 @@ std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Build(
     const auto copy_bytes = roaring_bitmap_portable_size_in_bytes(prefix.get());
     cache->prefixes.push_back(
         {bucket_index + 1, std::move(prefix), copy_bytes, {}});
+    cache->prefixes.back().prepare_layout();
   }
   if (!iter->status().ok() || bucket_index != cache->buckets.size() ||
       cache->prefixes.empty() ||
@@ -346,6 +356,7 @@ std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Load(
         roaring_bitmap_maximum(prefix.bitmap.get()) > max_id)
       return nullptr;
     prefix.copy_bytes = value.size();
+    prefix.prepare_layout();
     cache->prefixes.push_back(std::move(prefix));
   }
   if (!input.empty()) return nullptr;

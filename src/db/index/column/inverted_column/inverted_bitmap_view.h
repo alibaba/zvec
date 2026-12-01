@@ -38,18 +38,18 @@ const roaring_bitmap_t *zvec_inverted_bitmap_view_load(
 
 void zvec_inverted_bitmap_view_clear(zvec_inverted_bitmap_view *view);
 
-// Check whether a cached prefix has the destination layout used by the
-// direct dense merge. The caller must still validate each portable posting.
-int zvec_inverted_bitmap_has_only_bitsets(const roaring_bitmap_t *bitmap);
-
-// Merge directly into matching, exclusively owned bitset containers. Returns
-// zero without changing the destination when the general view is needed.
+// Merge directly into matching, exclusively owned bitset containers. Source
+// keys may be a subset of the destination; untouched containers are preserved.
+// Returns zero without changing the destination when the general view is
+// needed.
 int zvec_inverted_bitmap_try_merge_dense(roaring_bitmap_t *bitmap,
                                          const char *data, size_t size,
                                          int subtract, int lazy);
 
 typedef struct ZvecInvertedBitmapSubtract {
   uint64_t *array_words;
+  size_t array_count;
+  int active;
 } zvec_inverted_bitmap_subtract;
 
 // For a query-owned mixed bitmap, defer shrinking containers across matching
@@ -59,6 +59,18 @@ typedef struct ZvecInvertedBitmapSubtract {
 int zvec_inverted_bitmap_defer_subtract(zvec_inverted_bitmap_subtract *scratch,
                                         roaring_bitmap_t *bitmap,
                                         const char *data, size_t size);
+
+// Restore postings removed from the original prefix before finishing the
+// batch. Restored values must belong to that prefix, including its arrays.
+int zvec_inverted_bitmap_defer_restore(zvec_inverted_bitmap_subtract *scratch,
+                                       roaring_bitmap_t *bitmap,
+                                       const char *data, size_t size);
+
+// Merge a short DocID list into an active batch, under the same restoration
+// precondition as defer_restore. Rejects an unknown container key atomically.
+int zvec_inverted_bitmap_defer_short(zvec_inverted_bitmap_subtract *scratch,
+                                     roaring_bitmap_t *bitmap, const char *data,
+                                     size_t size, int subtract);
 
 // Restore the portable container invariants and release the scratch. If
 // allocation fails, the bitmap is only safe to free.
