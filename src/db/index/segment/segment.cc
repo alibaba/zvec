@@ -380,6 +380,7 @@ class SegmentImpl : public Segment,
 
   Status recover(const std::function<void(uint64_t)> &on_replayed);
   Status open_wal_file();
+  Status check_writable() const;
   Status append_wal(const Doc &doc);
   Status update_version(uint32_t delete_snapshot_path_suffix);
   Status flush_checkpoint(bool durable);
@@ -714,7 +715,7 @@ Status SegmentImpl::close() {
   closed_ = true;
   persisted_read_state_.reset();
   Status result = Status::OK();
-  if (checkpoint_on_close_ &&
+  if (checkpoint_on_close_ && !need_destroyed_ &&
       !(version_manager_ && version_manager_->requires_recovery())) {
     result = flush_unsafe();
   }
@@ -1172,6 +1173,7 @@ Status SegmentImpl::apply_logged(Doc &doc) {
 
 Status SegmentImpl::insert(Doc &doc, PublicationLock *publication) {
   PublicationLock lock(seg_mtx_);
+  CHECK_RETURN_STATUS(check_writable());
 
   auto existing = id_map_->lookup(doc.pk_ref());
   if (!existing) {
@@ -1192,6 +1194,7 @@ Status SegmentImpl::insert(Doc &doc, PublicationLock *publication) {
 
 Status SegmentImpl::update(Doc &doc, PublicationLock *publication) {
   PublicationLock lock(seg_mtx_);
+  CHECK_RETURN_STATUS(check_writable());
   auto existing = id_map_->lookup(doc.pk_ref());
   if (!existing) {
     return existing.error();
@@ -1212,6 +1215,7 @@ Status SegmentImpl::update(Doc &doc, PublicationLock *publication) {
 
 Status SegmentImpl::upsert(Doc &doc, PublicationLock *publication) {
   PublicationLock lock(seg_mtx_);
+  CHECK_RETURN_STATUS(check_writable());
 
   // Resolve replacement once, under writer exclusion. Replay must not infer
   // the old document from an IDMap that could already contain later writes.
@@ -1235,6 +1239,7 @@ Status SegmentImpl::upsert(Doc &doc, PublicationLock *publication) {
 
 Status SegmentImpl::Delete(const std::string &pk) {
   std::lock_guard lock(seg_mtx_);
+  CHECK_RETURN_STATUS(check_writable());
 
   auto existing = id_map_->lookup(pk);
   if (!existing) {
@@ -1260,6 +1265,7 @@ Status SegmentImpl::Delete(const std::string &pk) {
 // Note: Here we have no way to determine if g_doc_id is valid
 Status SegmentImpl::Delete(uint64_t g_doc_id) {
   std::lock_guard lock(seg_mtx_);
+  CHECK_RETURN_STATUS(check_writable());
   if (delete_store_->is_deleted(g_doc_id)) {
     return Status::NotFound("g_doc_id:", g_doc_id, " already deleted");
   }
@@ -5461,12 +5467,17 @@ Status SegmentImpl::open_wal_file() {
   return Status::OK();
 }
 
-Status SegmentImpl::append_wal(const Doc &doc) {
-  if (sealed_ || options_.read_only_ ||
+Status SegmentImpl::check_writable() const {
+  if (closed_ || sealed_ || options_.read_only_ ||
       (version_manager_ && version_manager_->requires_recovery())) {
     return Status::FailedPrecondition(
         "Segment is immutable or its commit requires recovery");
   }
+  return Status::OK();
+}
+
+Status SegmentImpl::append_wal(const Doc &doc) {
+  CHECK_RETURN_STATUS(check_writable());
   if (finishing_memory_block_) {
     auto status = flush_checkpoint(true);
     CHECK_RETURN_STATUS(status);

@@ -89,6 +89,19 @@ TEST_P(FtsSegmentPublicationTest, DeleteCheckpointSkipsAnOccupiedSuffix) {
   EXPECT_EQ(12u, std::filesystem::file_size(occupied));
 }
 
+TEST_P(FtsSegmentPublicationTest, RecoveryFencePrecedesAllWritePreparation) {
+  versions_->mark_requires_recovery();
+  Doc doc;
+  doc.set_pk("a");
+  doc.set("text", std::string("replacement"));
+  EXPECT_EQ(segment_->insert(doc).code(), StatusCode::FAILED_PRECONDITION);
+  EXPECT_EQ(segment_->upsert(doc).code(), StatusCode::FAILED_PRECONDITION);
+  doc.set_pk("missing");
+  EXPECT_EQ(segment_->update(doc).code(), StatusCode::FAILED_PRECONDITION);
+  EXPECT_EQ(segment_->Delete("missing").code(), StatusCode::FAILED_PRECONDITION);
+  EXPECT_EQ(segment_->Delete(42).code(), StatusCode::FAILED_PRECONDITION);
+}
+
 TEST_P(FtsSegmentPublicationTest, FailedCreateRemovesOnlyOwnedDirectory) {
   auto invalid = schema_;
   invalid.get_field("text")->set_index_params(
