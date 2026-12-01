@@ -464,6 +464,33 @@ TEST_F(FtsQueryTest, RunFormatRebuildsAndDropsIndexesAcrossRollover) {
   EXPECT_EQ(one->front()->pk_ref(), "pk_0");
 }
 
+TEST_F(FtsQueryTest, FailedCompactionMoveReleasesItsTemporaryDirectories) {
+  auto col = Collection::CreateAndOpen(kTestPath, *CreateFtsSchema(), {});
+  ASSERT_TRUE(col);
+  std::vector<Doc> docs{MakeDoc(1, "one", "first")};
+  ASSERT_TRUE((*col)->insert(docs)->front().ok());
+  ASSERT_TRUE((*col)->optimize().ok());
+  auto versions = VersionManager::Recovery(kTestPath);
+  ASSERT_TRUE(versions);
+  const auto next = (*versions)->get_current_version().next_segment_id();
+  docs = {MakeDoc(2, "two", "second")};
+  ASSERT_TRUE((*col)->insert(docs)->front().ok());
+  // Sealing the second writer consumes 'next'; compaction owns the following
+  // ID.
+  auto occupied = FileHelper::MakeSegmentPath(kTestPath, next + 1);
+  ASSERT_TRUE(std::filesystem::create_directories(occupied + "/keep"));
+  EXPECT_FALSE((*col)->optimize().ok());
+  EXPECT_TRUE(std::filesystem::exists(occupied + "/keep"));
+  for (const auto &entry : std::filesystem::directory_iterator(kTestPath)) {
+    EXPECT_NE(entry.path().extension(), ".tmp") << entry.path();
+  }
+  auto found = (*col)->fetch({"pk_1", "pk_2"});
+  ASSERT_TRUE(found);
+  EXPECT_TRUE(found->at("pk_1") && found->at("pk_2"));
+  ASSERT_TRUE(FileHelper::RemoveDirectory(occupied));
+  EXPECT_TRUE((*col)->optimize().ok());
+}
+
 TEST_F(FtsQueryTest, DurableIndexDdlDiscardsFailedCandidatesAndReopens) {
   auto schema = CreateFtsSchema();
   schema->add_field(std::make_shared<FieldSchema>(

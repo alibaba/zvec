@@ -1289,25 +1289,36 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
       compact->published_segment_id_ = allocate_segment_id();
     }
   }
-  auto s = execute_compact_task(tasks);
-  CHECK_RETURN_STATUS(s);
-
   // End of phase 2 (still lock-free): move built tmp segments to their
   // final paths and open them before the manifest is persisted, so a
   // failure aborts cleanly without a version/disk mismatch.
   std::vector<Segment::Ptr> opened_segments;
   std::vector<std::string> moved_dirs;
-  auto cleanup_moved_dirs = [&]() {
+  auto discard_outputs = [&]() {
+    // On Windows the readers must drop every native handle before removal.
+    opened_segments.clear();
+    for (const auto &task : tasks) {
+      const auto *compact = std::get_if<CompactTask>(&task->task_info());
+      if (compact && compact->owns_temp_directory_) {
+        FileHelper::RemoveDirectory(FileHelper::MakeTempSegmentPath(
+            path_, compact->output_segment_id_));
+      }
+    }
     for (auto &dir : moved_dirs) {
       FileHelper::RemoveDirectory(dir);
     }
   };
+  auto s = execute_compact_task(tasks);
+  if (!s.ok()) {
+    discard_outputs();
+    return s;
+  }
   for (auto &task : tasks) {
-    auto task_info = task->task_info();
+    auto &task_info = task->task_info();
     if (!std::holds_alternative<CompactTask>(task_info)) {
       continue;
     }
-    auto compact_task = std::get<CompactTask>(task_info);
+    auto &compact_task = std::get<CompactTask>(task_info);
     if (!compact_task.output_segment_meta_) {
       continue;
     }
@@ -1317,10 +1328,12 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     auto new_segment_id = compact_task.published_segment_id_.value();
     auto new_segment_path = FileHelper::MakeSegmentPath(path_, new_segment_id);
 
-    if (!FileHelper::MoveDirectory(tmp_segment_path, new_segment_path)) {
-      cleanup_moved_dirs();
+    if (FileHelper::FileExists(new_segment_path) ||
+        !FileHelper::MoveDirectory(tmp_segment_path, new_segment_path)) {
+      discard_outputs();
       return Status::InternalError("move segment directory failed");
     }
+    compact_task.owns_temp_directory_ = false;
     moved_dirs.push_back(new_segment_path);
     compact_task.output_segment_meta_->set_id(new_segment_id);
 
@@ -1331,7 +1344,7 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     if (!new_segment.has_value()) {
       // best-effort cleanup: these directories are not referenced by any
       // manifest yet, so remove them rather than leaking them on disk
-      cleanup_moved_dirs();
+      discard_outputs();
       return new_segment.error();
     }
     opened_segments.push_back(new_segment.value());

@@ -84,6 +84,7 @@ struct CompactTask {
   // Allocated before building when the final path uses a different ID from
   // the temporary directory. Custom metadata binds this stable final ID.
   std::optional<SegmentID> published_segment_id_;
+  bool owns_temp_directory_{false};
   const IndexFilter::Ptr filter_;
   bool forward_use_parquet_;
   int concurrency_;

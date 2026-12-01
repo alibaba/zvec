@@ -14,6 +14,7 @@
 
 #include "segment_helper.h"
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <type_traits>
@@ -140,11 +141,14 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task) {
   // make segment path
   auto output_segment_path =
       FileHelper::MakeTempSegmentPath(collection_path, output_segment_id);
-  if (!FileHelper::CreateDirectory(output_segment_path)) {
-    LOG_ERROR("Create directory failed: %s", output_segment_path.c_str());
-    return Status::InternalError("Create directory failed: %s",
-                                 output_segment_path.c_str());
+  std::error_code error;
+  if (!std::filesystem::create_directory(
+          ailego::FileHelper::PathFromUtf8(output_segment_path), error)) {
+    return Status::InternalError(
+        "Cannot reserve compaction output ", output_segment_path,
+        error ? ": " + error.message() : ": already exists");
   }
+  task.owns_temp_directory_ = true;
 
   std::function<BlockID()> block_id_generator =
       [block_id = BlockID{0}]() mutable { return block_id++; };
@@ -162,7 +166,11 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task) {
   CHECK_RETURN_STATUS(s);
 
   if (doc_count == 0) {
-    FileHelper::RemoveDirectory(output_segment_path);
+    if (!FileHelper::RemoveDirectory(output_segment_path)) {
+      return Status::InternalError("Cannot remove empty compaction output ",
+                                   output_segment_path);
+    }
+    task.owns_temp_directory_ = false;
     return Status::OK();
   }
 
