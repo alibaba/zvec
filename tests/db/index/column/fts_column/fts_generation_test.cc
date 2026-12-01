@@ -13,9 +13,11 @@
 // limitations under the License.
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <thread>
 #include <gtest/gtest.h>
 #include <zvec/core/framework/index_factory.h>
@@ -97,6 +99,84 @@ TEST_F(FtsGenerationTest, RunDiskChargeFollowsPinsAndFailedDeletion) {
   allow_remove = true;
   EXPECT_EQ(1u, queue->retry());
   EXPECT_EQ(0u, queue->retired_bytes());
+}
+
+TEST_F(FtsGenerationTest, UnlinkReservesOnlyOverlappingPaths) {
+  using namespace std::chrono_literals;
+  const auto root = std::filesystem::path(path_);
+  const auto directory = root / "generation";
+  const auto file = directory / "postings";
+  for (const auto &kinds : {std::pair{false, false}, std::pair{true, false},
+                            std::pair{false, true}}) {
+    const bool remove_directory = kinds.first;
+    const bool adopt_directory = kinds.second;
+    SCOPED_TRACE(testing::Message() << "remove directory=" << remove_directory
+                                    << ", adopt directory=" << adopt_directory);
+    std::filesystem::create_directories(directory);
+    ASSERT_TRUE(std::ofstream(file) << "old");
+    std::promise<void> removing, resume, adopting;
+    auto resume_removal = resume.get_future();
+    auto queue = fts::FtsRetirementQueue::Create([&](const std::string &) {
+      removing.set_value();
+      resume_removal.wait();
+      return Status::OK();
+    });
+    auto old = queue->track((remove_directory ? directory : file).u8string(),
+                            remove_directory, false);
+    old->register_bytes(3);
+    old->retire();
+    auto cleanup =
+        std::async(std::launch::async,
+                   [owner = std::move(old)]() mutable { owner.reset(); });
+    removing.get_future().wait();
+    auto replacement = std::async(std::launch::async, [&] {
+      adopting.set_value();
+      auto pin = queue->track((adopt_directory ? directory : file).u8string(),
+                              adopt_directory, false);
+      std::filesystem::create_directories(directory);
+      std::ofstream(file) << "new";
+    });
+    adopting.get_future().wait();
+    // A sibling with the same string prefix must be usable during deletion.
+    auto sibling = std::async(std::launch::async, [&] {
+      auto pin =
+          queue->track((root / "generation.backup").u8string(), true, false);
+      return queue->pending();
+    });
+    EXPECT_EQ(std::future_status::ready, sibling.wait_for(5s));
+    EXPECT_EQ(std::future_status::timeout, replacement.wait_for(20ms));
+    EXPECT_EQ(3u, queue->retired_bytes());
+    resume.set_value();
+    EXPECT_EQ(1u, sibling.get());
+    cleanup.get();
+    replacement.get();
+    std::string contents;
+    std::ifstream(file) >> contents;
+    EXPECT_EQ("new", contents);
+    EXPECT_EQ(0u, queue->pending());
+    EXPECT_EQ(0u, queue->retired_bytes());
+  }
+}
+
+TEST_F(FtsGenerationTest, AdoptingChildCancelsDeferredDirectoryRemoval) {
+  bool occupied = true;
+  auto queue = fts::FtsRetirementQueue::Create([&](const std::string &) {
+    return occupied ? Status::InternalError("directory occupied")
+                    : Status::OK();
+  });
+  auto directory = queue->track(path_ + "/adopted", true, false);
+  std::filesystem::create_directory(path_ + "/adopted");
+  directory->register_bytes(3);
+  directory->retire();
+  directory.reset();
+  ASSERT_EQ(1u, queue->pending());
+  auto child = queue->track(path_ + "/adopted/data", false, false);
+  ASSERT_TRUE(std::ofstream(path_ + "/adopted/data") << "new");
+  child.reset();
+  occupied = false;
+  EXPECT_EQ(0u, queue->retry());
+  EXPECT_EQ(0u, queue->retired_bytes());
+  EXPECT_TRUE(std::filesystem::exists(path_ + "/adopted/data"));
 }
 
 TEST_F(FtsGenerationTest, WritingLayoutsPreserveLegacyScoresAndPhraseOrder) {

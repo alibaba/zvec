@@ -15,6 +15,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <list>
 #include <memory>
@@ -78,7 +79,8 @@ class FtsRetirementQueue
   // are removed on last release unless preserve() is called after commit (or
   // an uncertain commit). Existing committed files start preserved.
   // Reopens of a live generation share the same owner and retirement state.
-  // Tracking a new generation cancels outstanding deletion of the same path.
+  // Re-adopting a name cancels its deferred unlink, including removal of an
+  // enclosing directory. Wait for an overlapping unlink already in progress.
   // Acquire the pin before creating or replacing a file at a reusable name.
   // Register an enclosing directory before tracking any of its children.
   FtsFileOwner::Pointer track(std::string path, bool directory, bool candidate);
@@ -98,14 +100,17 @@ class FtsRetirementQueue
   friend class FtsFileOwner;
   explicit FtsRetirementQueue(Hook hook);
   void release(FtsFileOwner *owner);
+  bool removal_overlaps(const std::string &path, bool directory) const;
   struct Tracked {
     std::weak_ptr<FtsFileOwner> owner;
     FtsFileOwner *identity;
+    bool directory;
   };
   Hook hook_;
   const std::shared_ptr<FtsReadBudget> read_budget_;
   mutable std::mutex mutex_;
-  std::list<FtsFileOwner::Entry> pending_;
+  std::condition_variable removal_finished_;
+  std::list<FtsFileOwner::Entry> pending_, removing_;
   std::unordered_map<std::string, Tracked> owners_;
   std::atomic<uint64_t> uncheckpointed_bytes_{0}, retired_bytes_{0};
 };

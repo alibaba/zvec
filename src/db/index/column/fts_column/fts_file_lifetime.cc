@@ -13,11 +13,25 @@
 // limitations under the License.
 
 #include "fts_file_lifetime.h"
+#include <algorithm>
 #include <filesystem>
 #include <zvec/ailego/utility/file_helper.h>
 #include "fts_container.h"
 
 namespace zvec::fts {
+
+namespace {
+
+// Paths in the registry are canonical or lexically normalized. Compare at
+// component boundaries, including the trailing separator on a volume root.
+bool ContainsPath(const std::string &directory, const std::string &path) {
+  constexpr auto separator = std::filesystem::path::preferred_separator;
+  return path.size() > directory.size() && !directory.empty() &&
+         path.compare(0, directory.size(), directory) == 0 &&
+         (directory.back() == separator || path[directory.size()] == separator);
+}
+
+}  // namespace
 
 FtsRetirementQueue::FtsRetirementQueue(Hook hook)
     : hook_(std::move(hook)),
@@ -110,11 +124,16 @@ FtsFileOwner::Pointer FtsRetirementQueue::track(std::string path,
   std::error_code error;
   auto absolute = std::filesystem::weakly_canonical(
       ailego::FileHelper::PathFromUtf8(path), error);
-  path =
-      error
-          ? ailego::FileHelper::PathFromUtf8(path).lexically_normal().u8string()
-          : absolute.u8string();
-  std::lock_guard lock(mutex_);
+  if (error) {
+    absolute = ailego::FileHelper::PathFromUtf8(path).lexically_normal();
+  }
+  if (!absolute.has_filename() && absolute.has_relative_path()) {
+    absolute = absolute.parent_path();
+  }
+  path = absolute.make_preferred().u8string();
+  std::unique_lock lock(mutex_);
+  removal_finished_.wait(lock,
+                         [&] { return !removal_overlaps(path, directory); });
   auto existing = owners_.find(path);
   if (existing != owners_.end()) {
     if (auto owner = existing->second.owner.lock()) {
@@ -126,12 +145,14 @@ FtsFileOwner::Pointer FtsRetirementQueue::track(std::string path,
   auto parent_path = ailego::FileHelper::PathFromUtf8(path).parent_path();
   while (!parent_path.empty()) {
     auto parent = owners_.find(parent_path.u8string());
-    if (parent != owners_.end()) {
-      auto pin = parent->second.owner.lock();
-      if (pin && pin->entry_.front().directory) {
+    if (parent != owners_.end() && parent->second.directory) {
+      if (auto pin = parent->second.owner.lock()) {
         owner->parent_ = std::move(pin);
         break;
       }
+      // The directory's last release is waiting for this lock. A replacement
+      // child adopted before that release must survive recursive deletion.
+      owners_.erase(parent);
     }
     const auto ancestor = parent_path.parent_path();
     if (ancestor == parent_path) {
@@ -141,7 +162,7 @@ FtsFileOwner::Pointer FtsRetirementQueue::track(std::string path,
   }
   // Recovery can reclaim an orphan whose name is later adopted again.
   for (auto it = pending_.begin(); it != pending_.end();) {
-    if (it->path == path) {
+    if (it->path == path || (it->directory && ContainsPath(it->path, path))) {
       auto &account = it->retired ? retired_bytes_ : uncheckpointed_bytes_;
       account -= it->bytes;
       it = pending_.erase(it);
@@ -149,7 +170,7 @@ FtsFileOwner::Pointer FtsRetirementQueue::track(std::string path,
       ++it;
     }
   }
-  owners_[path] = {owner, owner.get()};
+  owners_[path] = {owner, owner.get(), directory};
   return owner;
 }
 
@@ -163,44 +184,74 @@ void FtsRetirementQueue::release(FtsFileOwner *owner) {
     }
   } else if (owner->remove_.load(std::memory_order_acquire)) {
     // The last strong reference expired before release acquired the lock.
-    // A concurrent track already installed a new owner for this name.
+    // A concurrent track already adopted this name or a path beneath it.
     const auto &entry = owner->entry_.front();
     (entry.retired ? retired_bytes_ : uncheckpointed_bytes_) -= entry.bytes;
   }
 }
 
+bool FtsRetirementQueue::removal_overlaps(const std::string &path,
+                                          bool directory) const {
+  return std::any_of(
+      removing_.begin(), removing_.end(), [&](const auto &entry) {
+        return entry.path == path ||
+               (entry.directory && ContainsPath(entry.path, path)) ||
+               (directory && ContainsPath(path, entry.path));
+      });
+}
+
 size_t FtsRetirementQueue::pending() const {
   std::lock_guard lock(mutex_);
-  return pending_.size();
+  return pending_.size() + removing_.size();
 }
 
 size_t FtsRetirementQueue::retry() {
+  std::unique_lock lock(mutex_);
+  const auto attempts = pending_.size();
   size_t removed = 0;
-  const auto attempts = pending();
   for (size_t i = 0; i < attempts; ++i) {
-    // Reconcile ownership and unlink as one operation. Release the lock
-    // between paths so a sweep cannot monopolize the registry.
-    std::lock_guard lock(mutex_);
-    if (pending_.empty()) {
+    auto it = pending_.end();
+    removal_finished_.wait(lock, [&] {
+      it = std::find_if(pending_.begin(), pending_.end(),
+                        [&](const auto &entry) {
+                          return !removal_overlaps(entry.path, entry.directory);
+                        });
+      return it != pending_.end() || pending_.empty();
+    });
+    if (it == pending_.end()) {
       break;
     }
-    auto it = pending_.begin();
-    std::error_code error;
-    if (!hook_ || hook_(it->path).ok()) {
-      const auto path = ailego::FileHelper::PathFromUtf8(it->path);
-      if (it->directory) {
-        std::filesystem::remove_all(path, error);
-      } else {
-        std::filesystem::remove(path, error);
+    // Reserve this path (and its subtree) while unlink runs, so unrelated
+    // trackers and removers can proceed. The list node owns the path and charge
+    // until success, and a failed removal can be requeued without allocating.
+    const auto &entry = *it;
+    removing_.splice(removing_.end(), pending_, it);
+    lock.unlock();
+    bool success = false;
+    try {
+      if (!hook_ || hook_(entry.path).ok()) {
+        const auto path = ailego::FileHelper::PathFromUtf8(entry.path);
+        std::error_code error;
+        if (entry.directory) {
+          std::filesystem::remove_all(path, error);
+        } else {
+          std::filesystem::remove(path, error);
+        }
+        success = !error;
       }
-      if (!error) {
-        (it->retired ? retired_bytes_ : uncheckpointed_bytes_) -= it->bytes;
-        pending_.erase(it);
-        ++removed;
-        continue;
-      }
+    } catch (...) {
+      // An allocation or hook failure must release waiting trackers. Keep the
+      // original entry and its disk charge for a later retry.
     }
-    pending_.splice(pending_.end(), pending_, it);
+    lock.lock();
+    if (success) {
+      (it->retired ? retired_bytes_ : uncheckpointed_bytes_) -= it->bytes;
+      removing_.erase(it);
+      ++removed;
+    } else {
+      pending_.splice(pending_.end(), removing_, it);
+    }
+    removal_finished_.notify_all();
   }
   return removed;
 }
