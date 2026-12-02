@@ -713,6 +713,12 @@ TEST_F(HnswRabitqStreamerTest, NullSlotsPersistWithoutBuildingGraphNodes) {
       ASSERT_EQ(0, streamer->flush(0));
       ASSERT_EQ(0, storage->flush());
       ASSERT_EQ(0, streamer->close());
+      auto opposite = params;
+      opposite.set("proxima.hnsw_rabitq.streamer.use_id_map", !mapped);
+      streamer = make_shared<HnswRabitqStreamer>(holder);
+      ASSERT_EQ(0, streamer->init(*index_meta_ptr_, opposite));
+      EXPECT_EQ(IndexError_Mismatch, streamer->open(storage));
+
       streamer = make_shared<HnswRabitqStreamer>(holder);
       ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
       ASSERT_EQ(0, streamer->open(storage));

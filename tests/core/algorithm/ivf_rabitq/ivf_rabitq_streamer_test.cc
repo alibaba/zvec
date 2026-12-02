@@ -41,6 +41,7 @@
 #include "ivf_rabitq_util.h"
 #include "rabitq_converter.h"
 #include "rabitq_params.h"
+#include "../legacy_document_slots.h"
 
 using namespace std;
 using namespace zvec::ailego;
@@ -923,7 +924,9 @@ TEST_F(IvfRabitqStreamerTest, CompactLegacyDocumentSlots) {
       const std::string path = dir_ + "/CompactLegacyDocumentSlots_" +
                                std::to_string(key_base) + "_" +
                                std::to_string(with_deleted);
-      BuildIndexFile(*index_meta_ptr_, holder, params, path);
+      BuildIndexFile(*index_meta_ptr_, holder, params, path + ".marked");
+      ASSERT_NO_FATAL_FAILURE(
+          test::WriteLegacyDocumentSlotsIndex(path + ".marked", path));
 
       for (bool document_ids : {false, true}) {
         params.set(PARAM_IVF_SEARCHER_DOCUMENT_IDS, document_ids);

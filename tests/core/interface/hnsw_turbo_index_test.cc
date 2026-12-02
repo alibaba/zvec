@@ -2198,7 +2198,9 @@ TEST(HnswModelPersistence, ReadOnlyReopenReadsModelOnce) {
   auto streamer = core::IndexFactory::CreateStreamer("HnswStreamer");
   auto storage = core::IndexFactory::CreateStorage("MMapFileStorage");
   ASSERT_TRUE(streamer && storage);
-  ASSERT_EQ(0, streamer->init(meta, {}, quantizer));
+  zvec::ailego::Params streamer_params;
+  streamer_params.set(core::PARAM_HNSW_STREAMER_USE_ID_MAP, false);
+  ASSERT_EQ(0, streamer->init(meta, streamer_params, quantizer));
   ASSERT_EQ(0, storage->init({}));
   ASSERT_EQ(0, storage->open(path, true));
   ASSERT_EQ(0, streamer->open(storage));

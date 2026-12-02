@@ -23,8 +23,19 @@
 namespace zvec::core {
 namespace {
 
+enum class ReadFailure {
+  MissingProvider,
+  OpenIterator,
+  Count,
+  Indices,
+  Values
+};
+
 class UnreadableSparseProvider : public IndexSparseProvider {
  public:
+  explicit UnreadableSparseProvider(
+      ReadFailure failure = ReadFailure::OpenIterator)
+      : failure_(failure) {}
   size_t count() const override {
     return 1;
   }
@@ -43,45 +54,65 @@ class UnreadableSparseProvider : public IndexSparseProvider {
     return IndexError_ReadData;
   }
   Iterator::Pointer create_iterator() override {
-    return std::make_unique<FailedIterator>();
+    return std::make_unique<FailedIterator>(failure_);
   }
 
  private:
+  ReadFailure failure_;
   class FailedIterator : public IndexSparseHolder::Iterator {
    public:
+    explicit FailedIterator(ReadFailure failure) : failure_(failure) {
+      if (failure_ == ReadFailure::OpenIterator) status_ = IndexError_ReadData;
+    }
     uint32_t sparse_count() const override {
-      return 0;
+      if (failure_ == ReadFailure::Count) {
+        status_ = IndexError_NoMemory;
+        return 0;
+      }
+      return 1;
     }
     const uint32_t *sparse_indices() const override {
-      return nullptr;
+      if (failure_ == ReadFailure::Indices) status_ = IndexError_NoMemory;
+      return &index_;
     }
     const void *sparse_data() const override {
-      return nullptr;
+      if (failure_ == ReadFailure::Values) status_ = IndexError_NoMemory;
+      return &value_;
     }
     bool is_valid() const override {
-      return false;
+      return !ended_ && status_ == 0;
     }
     int status() const override {
-      return IndexError_ReadData;
+      return status_;
     }
     uint64_t key() const override {
-      return UINT64_MAX;
+      return 0;
     }
-    void next() override {}
+    void next() override {
+      ended_ = true;
+    }
+
+   private:
+    ReadFailure failure_;
+    mutable int status_{0};
+    bool ended_{false};
+    uint32_t index_{1};
+    float value_{2};
   };
 };
 
 class FailingSparseStreamer : public FlatSparseStreamer {
  public:
-  explicit FailingSparseStreamer(bool missing) : missing_(missing) {}
+  explicit FailingSparseStreamer(ReadFailure failure) : failure_(failure) {}
   SparseProvider::Pointer create_sparse_provider() const override {
     ++provider_calls;
-    return missing_ ? nullptr : std::make_shared<UnreadableSparseProvider>();
+    if (failure_ == ReadFailure::MissingProvider) return nullptr;
+    return std::make_shared<UnreadableSparseProvider>(failure_);
   }
   mutable size_t provider_calls{0};
 
  private:
-  bool missing_;
+  ReadFailure failure_;
 };
 
 TEST(SparseMergeReadErrorTest, BuildersPropagateProviderReadFailure) {
@@ -194,17 +225,22 @@ TEST(SparseMergeReadErrorTest, StopsAtFirstFailureAndCreatesEachProviderOnce) {
   IndexMeta meta(IndexMeta::MT_SPARSE, IndexMeta::DT_FP32);
   meta.set_metric("InnerProductSparse", 0, ailego::Params());
   const IndexQueryMeta qmeta(IndexMeta::MT_SPARSE, IndexMeta::DT_FP32);
-  for (bool missing : {false, true}) {
-    SCOPED_TRACE(missing);
+  for (const auto failure :
+       {ReadFailure::MissingProvider, ReadFailure::OpenIterator,
+        ReadFailure::Count, ReadFailure::Indices, ReadFailure::Values}) {
+    SCOPED_TRACE(static_cast<int>(failure));
     std::filesystem::remove_all(path);
     auto target = IndexFactory::CreateStreamer("FlatSparseStreamer");
     auto storage = IndexFactory::CreateStorage("MMapFileStorage");
-    ASSERT_EQ(0, target->init(meta, ailego::Params()));
+    ailego::Params target_params;
+    target_params.set(PARAM_FLAT_SPARSE_USE_ID_MAP, false);
+    ASSERT_EQ(0, target->init(meta, target_params));
     ASSERT_EQ(0, storage->init(ailego::Params()));
     ASSERT_EQ(0, storage->open(path, true));
     ASSERT_EQ(0, target->open(storage));
-    auto first = std::make_shared<FailingSparseStreamer>(missing);
-    auto later = std::make_shared<FailingSparseStreamer>(false);
+    auto first = std::make_shared<FailingSparseStreamer>(failure);
+    auto later =
+        std::make_shared<FailingSparseStreamer>(ReadFailure::OpenIterator);
     ASSERT_EQ(0, first->init(meta, ailego::Params()));
     ASSERT_EQ(0, later->init(meta, ailego::Params()));
     ailego::ThreadPool pool(2, false);
@@ -217,8 +253,10 @@ TEST(SparseMergeReadErrorTest, StopsAtFirstFailureAndCreatesEachProviderOnce) {
                                                        nullptr, qmeta));
     ASSERT_EQ(0, reducer.feed_streamer_with_reformer(first, nullptr));
     ASSERT_EQ(0, reducer.feed_streamer_with_reformer(later, nullptr));
-    EXPECT_EQ(missing ? IndexError_Runtime : IndexError_ReadData,
-              reducer.reduce(IndexFilter()));
+    int expected = IndexError_NoMemory;
+    if (failure == ReadFailure::MissingProvider) expected = IndexError_Runtime;
+    if (failure == ReadFailure::OpenIterator) expected = IndexError_ReadData;
+    EXPECT_EQ(expected, reducer.reduce(IndexFilter()));
     EXPECT_EQ(1U, first->provider_calls);
     EXPECT_EQ(0U, later->provider_calls);
     EXPECT_EQ(0U, target->create_sparse_provider()->slot_count());

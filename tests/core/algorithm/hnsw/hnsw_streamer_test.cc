@@ -34,6 +34,7 @@
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/container/vector.h>
 #include "tests/test_util.h"
+#include "../legacy_document_slots.h"
 
 #if defined(__GNUC__) || defined(__GNUG__)
 #pragma GCC diagnostic push
@@ -4133,6 +4134,11 @@ TEST_F(HnswStreamerTest, LegacyExternalKeyInIdentityMode) {
 
   params.set(PARAM_HNSW_STREAMER_USE_ID_MAP, false);
   ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  ASSERT_EQ(IndexError_Mismatch, streamer->open(storage));
+  ASSERT_NO_FATAL_FAILURE(test::RemoveStoredStreamerKeyMode(
+      storage.get(), PARAM_HNSW_STREAMER_USE_ID_MAP));
+  ASSERT_EQ(0, storage->close());
+  ASSERT_EQ(0, storage->open(dir_ + "legacy_identity.index", false));
   ASSERT_EQ(0, streamer->open(storage));
   ctx = streamer->create_context();
   ASSERT_NE(nullptr, ctx);

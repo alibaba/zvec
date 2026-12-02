@@ -19,6 +19,7 @@
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
 #include "utility/sparse_utility.h"
+#include "utility/streamer_key_mode.h"
 #include "hnsw_algorithm.h"
 #include "hnsw_context.h"
 #include "hnsw_dist_calculator.h"
@@ -198,7 +199,9 @@ int HnswStreamer::check_params(const void *query, const IndexQueryMeta &qmeta,
 int HnswStreamer::init(const IndexMeta &imeta, const ailego::Params &params) {
   quantizer_.reset();
   meta_ = imeta;
-  meta_.set_streamer("HnswStreamer", HnswEntity::kRevision, params);
+  use_id_map_ =
+      SetStreamerKeyMode(&meta_, "HnswStreamer", HnswEntity::kRevision, params,
+                         PARAM_HNSW_STREAMER_USE_ID_MAP);
 
   params.get(PARAM_HNSW_STREAMER_MAX_INDEX_SIZE, &max_index_size_);
 
@@ -232,8 +235,6 @@ int HnswStreamer::init(const IndexMeta &imeta, const ailego::Params &params) {
   params.get(PARAM_HNSW_STREAMER_MIN_NEIGHBOR_COUNT, &min_neighbor_cnt_);
   params.get(PARAM_HNSW_STREAMER_FORCE_PADDING_RESULT_ENABLE,
              &force_padding_topk_enabled_);
-  use_id_map_ = true;
-  params.get(PARAM_HNSW_STREAMER_USE_ID_MAP, &use_id_map_);
   params.get(PARAM_HNSW_STREAMER_USE_CONTIGUOUS_MEMORY,
              &use_contiguous_memory_);
   params.get(PARAM_HNSW_STREAMER_USE_EXTERNAL_VECTOR, &use_external_vector_);
@@ -536,6 +537,13 @@ int HnswStreamer::open(IndexStorage::Pointer stg, bool read_only) {
     return IndexError_NoReady;
   }
 
+  IndexMeta index_meta;
+  bool new_index;
+  const int meta_error =
+      ReadStreamerMeta(stg.get(), PARAM_HNSW_STREAMER_USE_ID_MAP, use_id_map_,
+                       &index_meta, &new_index);
+  if (meta_error != 0) return meta_error;
+
   // Create entity based on storage type
   switch (stg->memory_block_type()) {
     case IndexStorage::MemoryBlock::MBT_BUFFERPOOL: {
@@ -568,9 +576,6 @@ int HnswStreamer::open(IndexStorage::Pointer stg, bool read_only) {
   if (ret != 0) {
     return ret;
   }
-  IndexMeta index_meta;
-  ret = entity_->get_index_meta(&index_meta);
-  const bool new_index = ret == IndexError_NoExist;
   if (new_index) {
     // Once IndexMeta exists, reopen uses the native graph. Materialize its
     // previously committed NULL prefix before publishing that metadata.
@@ -595,9 +600,6 @@ int HnswStreamer::open(IndexStorage::Pointer stg, bool read_only) {
       LOG_ERROR("Failed to set index meta for %s", IndexError::What(ret));
       return ret;
     }
-  } else if (ret != 0) {
-    LOG_ERROR("Failed to get index meta for %s", IndexError::What(ret));
-    return ret;
   } else {
     if (index_meta.dimension() != meta_.dimension() ||
         index_meta.element_size() != meta_.element_size() ||

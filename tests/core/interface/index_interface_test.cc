@@ -126,7 +126,7 @@ TEST(NativeBuilder, PostingReorderingPreservesExternalKeysAndVectors) {
     std::vector<uint64_t> expected;
     for (uint32_t i = 0; i < count; ++i) {
       uint64_t key = count - i;
-      if (i == 9) key = UINT64_C(1) << 48;
+      if (source_name == "Flat" && i == 9) key = UINT64_C(1) << 48;
       if (source_name == "Hnsw" && (i == 3 || i == 12)) key = 700;
       data[i] = 1;
       if (positional) {
@@ -189,6 +189,18 @@ TEST(NativeBuilder, PostingReorderingPreservesExternalKeysAndVectors) {
           [&] { test_util::RemoveTestFiles(target_path); });
       const auto mmap = StorageOptions::StorageType::kMMAP;
       ASSERT_EQ(0, batch->open(path, {mmap, false, true}));
+      ASSERT_EQ(document_ids ? document_slots : count, batch->get_slot_count());
+      auto batch_provider = batch->create_index_provider();
+      ASSERT_NE(nullptr, batch_provider);
+      auto slots = batch_provider->create_slot_iterator();
+      ASSERT_NE(nullptr, slots);
+      std::multiset<uint64_t> live_keys;
+      for (; slots->is_valid(); slots->next()) {
+        if (slots->key() != UINT64_MAX) live_keys.insert(slots->key());
+      }
+      EXPECT_EQ(0, slots->status());
+      EXPECT_EQ(std::multiset<uint64_t>(expected.begin(), expected.end()),
+                live_keys);
       ASSERT_EQ(0, target->open(target_path, {mmap, true}));
       size_t visited = 0;
       IndexFilter filter;
@@ -892,7 +904,7 @@ TEST(IndexInterface, ReopenRestoresUniformReformer) {
                         true);
     streamer_params.set(zvec::core::PARAM_HNSW_STREAMER_EF,
                         kDefaultHnswEfSearch);
-    streamer_params.set(zvec::core::PARAM_HNSW_STREAMER_USE_ID_MAP, true);
+    streamer_params.set(zvec::core::PARAM_HNSW_STREAMER_USE_ID_MAP, false);
     streamer_params.set(zvec::core::PARAM_HNSW_STREAMER_USE_CONTIGUOUS_MEMORY,
                         false);
     streamer_params.set(zvec::core::PARAM_HNSW_STREAMER_USE_EXTERNAL_VECTOR,

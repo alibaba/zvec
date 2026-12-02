@@ -16,6 +16,7 @@
 #include <ailego/internal/cpu_features.h>
 #include <ailego/pattern/defer.h>
 #include <ailego/utility/memory_helper.h>
+#include "utility/streamer_key_mode.h"
 #include "hnsw_sparse_algorithm.h"
 #include "hnsw_sparse_context.h"
 #include "hnsw_sparse_dist_calculator.h"
@@ -35,7 +36,9 @@ HnswSparseStreamer::~HnswSparseStreamer() {
 int HnswSparseStreamer::init(const IndexMeta &imeta,
                              const ailego::Params &params) {
   meta_ = imeta;
-  meta_.set_streamer("HnswSparseStreamer", HnswSparseEntity::kRevision, params);
+  use_id_map_ = SetStreamerKeyMode(&meta_, "HnswSparseStreamer",
+                                   HnswSparseEntity::kRevision, params,
+                                   PARAM_HNSW_SPARSE_STREAMER_USE_ID_MAP);
 
   params.get(PARAM_HNSW_SPARSE_STREAMER_MAX_INDEX_SIZE, &max_index_size_);
   params.get(PARAM_HNSW_SPARSE_STREAMER_MAX_NEIGHBOR_COUNT,
@@ -65,8 +68,6 @@ int HnswSparseStreamer::init(const IndexMeta &imeta,
   params.get(PARAM_HNSW_SPARSE_STREAMER_CHECK_CRC_ENABLE, &check_crc_enabled_);
 
   params.get(PARAM_HNSW_SPARSE_STREAMER_CHUNK_SIZE, &chunk_size_);
-  use_id_map_ = true;
-  params.get(PARAM_HNSW_SPARSE_STREAMER_USE_ID_MAP, &use_id_map_);
   params.get(PARAM_HNSW_SPARSE_STREAMER_FILTER_SAME_KEY, &filter_same_key_);
   params.get(PARAM_HNSW_SPARSE_STREAMER_GET_VECTOR_ENABLE,
              &get_vector_enabled_);
@@ -268,22 +269,24 @@ int HnswSparseStreamer::open(IndexStorage::Pointer stg) {
     LOG_ERROR("Open storage failed, init streamer first!");
     return IndexError_NoReady;
   }
+
+  IndexMeta index_meta;
+  bool new_index;
+  const int meta_error =
+      ReadStreamerMeta(stg.get(), PARAM_HNSW_SPARSE_STREAMER_USE_ID_MAP,
+                       use_id_map_, &index_meta, &new_index);
+  if (meta_error != 0) return meta_error;
   int ret = entity_.open(std::move(stg), check_crc_enabled_);
   if (ret != 0) {
     return ret;
   }
-  IndexMeta index_meta;
-  ret = entity_.get_index_meta(&index_meta);
-  if (ret == IndexError_NoExist) {
+  if (new_index) {
     // Set IndexMeta for the new index
     ret = entity_.set_index_meta(meta_);
     if (ret != 0) {
       LOG_ERROR("Failed to set index meta for %s", IndexError::What(ret));
       return ret;
     }
-  } else if (ret != 0) {
-    LOG_ERROR("Failed to get index meta for %s", IndexError::What(ret));
-    return ret;
   } else {
     if (index_meta.metric_name() != meta_.metric_name() ||
         index_meta.data_type() != meta_.data_type()) {

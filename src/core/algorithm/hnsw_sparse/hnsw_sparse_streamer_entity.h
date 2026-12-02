@@ -177,11 +177,6 @@ class HnswSparseStreamerEntity : public HnswSparseEntity {
     return IndexHelper::SerializeToStorage(meta, broker_->storage().get());
   }
 
-  //! Get meta information from entity
-  int get_index_meta(IndexMeta *meta) const {
-    return IndexHelper::DeserializeFromStorage(broker_->storage().get(), meta);
-  }
-
   //! Set params: chunk size
   inline void set_chunk_size(size_t val) {
     chunk_size_ = val;

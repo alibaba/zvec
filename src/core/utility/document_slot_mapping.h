@@ -21,6 +21,7 @@
 #include <exception>
 #include <new>
 #include <vector>
+#include <zvec/core/framework/index_helper.h>
 #include <zvec/core/framework/index_provider.h>
 #include <zvec/core/framework/index_storage.h>
 
@@ -59,7 +60,7 @@ inline int BuildDocumentSlotMapping(const uint64_t *keys, size_t count,
 
 // Compact legacy mappings sort deleted postings after all live keys.
 template <class ReadOrderedKey>
-int ReadCompactDocumentSpan(const IndexStorage &storage, size_t count,
+int ReadCompactDocumentSpan(IndexStorage &storage, size_t count,
                             bool document_ids, ReadOrderedKey read_key,
                             size_t *deleted_count, size_t *document_span) {
   *document_span = 0;
@@ -86,11 +87,15 @@ int ReadCompactDocumentSpan(const IndexStorage &storage, size_t count,
     ret = read_key(first - 1, &last);
     if (ret != 0) return ret;
   }
-  // Older keyed builders marked arbitrary keys with this segment. Their
-  // sorted mapping still contains every posting, including duplicate keys.
   if (document_ids && last < UINT32_MAX && (*deleted_count || last >= count) &&
-      !storage.has(kLegacyExternalKeySlots))
-    *document_span = std::max(count, static_cast<size_t>(last + 1));
+      !storage.has(kLegacyExternalKeySlots)) {
+    // Only infer missing rows when the writer did not declare external keys.
+    IndexMeta meta;
+    ret = IndexHelper::DeserializeFromStorage(&storage, &meta);
+    if (ret != 0 && ret != IndexError_NoExist) return ret;
+    if (!meta.attributes().get_as_bool(kExternalVectorKeys))
+      *document_span = std::max(count, static_cast<size_t>(last + 1));
+  }
   return 0;
 }
 

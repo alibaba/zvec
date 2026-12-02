@@ -36,6 +36,7 @@
 #include "diskann_quantizer.h"
 #include "diskann_streamer.h"
 #include "diskann_util.h"
+#include "../legacy_document_slots.h"
 
 namespace zvec {
 namespace core {
@@ -330,9 +331,11 @@ TEST_F(DiskAnnSearcherTest, LegacyCompactDocumentSlots) {
     const auto path = _dir + "compact_" + std::to_string(base) + "_" +
                       std::to_string(deleted);
     auto dumper = IndexFactory::CreateDumper("FileDumper");
-    ASSERT_EQ(0, dumper->create(path));
+    ASSERT_EQ(0, dumper->create(path + ".marked"));
     ASSERT_EQ(0, builder->dump(dumper));
     ASSERT_EQ(0, dumper->close());
+    ASSERT_NO_FATAL_FAILURE(
+        test::WriteLegacyDocumentSlotsIndex(path + ".marked", path));
     for (bool document_ids : {false, true}) {
       auto input = IndexFactory::CreateStorage("FileReadStorage");
       ASSERT_EQ(0, input->open(path, false));

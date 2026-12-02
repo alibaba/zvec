@@ -31,6 +31,7 @@
 #include "tests/test_util.h"
 #include "utility/sparse_utility.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
+#include "../legacy_document_slots.h"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -175,12 +176,15 @@ TEST_F(FlatSparseStreamerTest, LegacyUnmappedKeysUsePhysicalSlotsAfterReopen) {
                                 IndexQueryMeta(IndexMeta::DT_FP32), ctx));
   ASSERT_EQ(0, writer->flush(0));
   ASSERT_EQ(0, writer->close());
-  ASSERT_EQ(0, storage->close());
-  ASSERT_EQ(0, storage->open(path, false));
   auto reader = IndexFactory::CreateStreamer("FlatSparseStreamer");
   Params params;
   params.set(PARAM_FLAT_SPARSE_USE_ID_MAP, false);
   ASSERT_EQ(0, reader->init(*index_meta_ptr_, params));
+  ASSERT_EQ(IndexError_Mismatch, reader->open(storage));
+  ASSERT_NO_FATAL_FAILURE(test::RemoveStoredStreamerKeyMode(
+      storage.get(), PARAM_FLAT_SPARSE_USE_ID_MAP));
+  ASSERT_EQ(0, storage->close());
+  ASSERT_EQ(0, storage->open(path, false));
   ASSERT_EQ(0, reader->open(storage));
   auto provider = reader->create_sparse_provider();
   auto iter = provider->create_iterator();

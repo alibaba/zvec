@@ -170,10 +170,6 @@ class VamanaStreamerEntity : public VamanaEntity {
     return IndexHelper::SerializeToStorage(meta, broker_->storage().get());
   }
 
-  int get_index_meta(IndexMeta *meta) const {
-    return IndexHelper::DeserializeFromStorage(broker_->storage().get(), meta);
-  }
-
   inline void set_chunk_size(size_t val) {
     chunk_size_ = val;
   }

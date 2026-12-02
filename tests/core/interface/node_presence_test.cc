@@ -62,7 +62,23 @@ TEST(NativeInsertionModeTest, ReinitRestoresDefaultKeyMode) {
             streamer->add_with_id_impl(0, vector, query_meta, context));
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, storage->close());
+
+  auto reopened = core::IndexFactory::CreateStreamer("HnswStreamer");
+  ASSERT_EQ(0, reopened->init(meta, positional));
+  ASSERT_EQ(0, storage->open(path, false));
+  EXPECT_EQ(core::IndexError_Mismatch, reopened->open(storage));
+  ASSERT_EQ(0, storage->close());
   std::filesystem::remove_all(path);
+}
+
+void ExpectOppositeModeRejected(BaseIndexParam::Pointer param,
+                                const std::string &path, bool mmap) {
+  param->use_id_map = !param->use_id_map;
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  const auto storage = mmap ? StorageOptions::StorageType::kMMAP
+                            : StorageOptions::StorageType::kBufferPool;
+  EXPECT_EQ(core::IndexError_Mismatch, index->open(path, {storage, false}));
 }
 
 class NodePresenceTest : public testing::TestWithParam<Mode> {
@@ -369,6 +385,8 @@ TEST_P(NativeNodePresenceTest, KeyInsertionHonorsTheSelectedMapping) {
   EXPECT_NE(0, streamer->add_impl(UINT64_MAX, vector.data(), meta, context));
   ASSERT_EQ(0, index_->flush());
   ASSERT_EQ(0, index_->close());
+  ExpectOppositeModeRejected(param(), path_ + "/index",
+                             std::get<2>(GetParam()));
   open(false);
   check();
   ASSERT_EQ(0, index_->close());
@@ -631,7 +649,7 @@ class SparseNodePresenceTest
     index_.reset();
     std::filesystem::remove_all(path_);
   }
-  void open(bool create) {
+  BaseIndexParam::Pointer param() {
     const auto [graph, mapped, mmap] = GetParam();
     BaseIndexParam::Pointer param;
     if (graph)
@@ -650,8 +668,12 @@ class SparseNodePresenceTest
                   .with_metric_type(MetricType::kInnerProduct)
                   .with_use_id_map(mapped)
                   .build();
-    index_ = IndexFactory::CreateAndInitIndex(*param);
+    return param;
+  }
+  void open(bool create) {
+    index_ = IndexFactory::CreateAndInitIndex(*param());
     ASSERT_NE(index_, nullptr);
+    const bool mmap = std::get<2>(GetParam());
     auto storage = mmap ? StorageOptions::StorageType::kMMAP
                         : StorageOptions::StorageType::kBufferPool;
     ASSERT_EQ(0, index_->open(path_ + "/index", {storage, create}));
@@ -831,6 +853,8 @@ TEST_P(NativeSparseNodePresenceTest, NativeKeyInsertionHonorsMapping) {
   check(keys, mapped ? keys.size() : 6U, mapped);
   ASSERT_EQ(0, index_->flush());
   ASSERT_EQ(0, index_->close());
+  ExpectOppositeModeRejected(param(), path_ + "/index",
+                             std::get<2>(GetParam()));
   open(false);
   check(keys, mapped ? keys.size() : 6U, mapped);
   ASSERT_EQ(0, index_->close());

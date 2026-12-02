@@ -15,6 +15,7 @@
 #include "flat_streamer.h"
 #include <limits>
 #include <zvec/core/framework/index_factory.h>
+#include "utility/streamer_key_mode.h"
 #include "flat_streamer_context.h"
 #include "flat_streamer_dumper.h"
 #include "flat_streamer_provider.h"
@@ -44,7 +45,8 @@ template <size_t BATCH_SIZE>
 int FlatStreamer<BATCH_SIZE>::init(const IndexMeta &imeta,
                                    const ailego::Params &params) {
   meta_ = imeta;
-  meta_.set_streamer("FlatStreamer", 0U, params);
+  use_id_map_ = SetStreamerKeyMode(&meta_, "FlatStreamer", 0U, params,
+                                   PARAM_FLAT_USE_ID_MAP);
 
   // With a turbo quantizer the distances are computed by the quantizer's
   // SIMD kernels; the metric cannot describe the quantized layout
@@ -107,8 +109,6 @@ int FlatStreamer<BATCH_SIZE>::init(const IndexMeta &imeta,
 
   read_block_size_ = FLAT_DEFAULT_READ_BLOCK_SIZE;
   params.get(PARAM_FLAT_READ_BLOCK_SIZE, &read_block_size_);
-  use_id_map_ = true;
-  params.get(PARAM_FLAT_USE_ID_MAP, &use_id_map_);
   params.get(PARAM_FLAT_USE_CONTIGUOUS_MEMORY, &use_contiguous_memory_);
 
   use_external_vector_ = false;

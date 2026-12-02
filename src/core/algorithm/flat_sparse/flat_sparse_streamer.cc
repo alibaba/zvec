@@ -18,6 +18,7 @@
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_meta.h>
+#include "utility/streamer_key_mode.h"
 #include "flat_sparse_context.h"
 #include "flat_sparse_provider.h"
 #include "flat_sparse_search.h"
@@ -36,12 +37,10 @@ FlatSparseStreamer::~FlatSparseStreamer() {
 int FlatSparseStreamer::init(const IndexMeta &imeta,
                              const ailego::Params &params) {
   LOG_DEBUG("FlatSparseStreamer init");
-  use_id_map_ = true;
-  params.get(PARAM_FLAT_SPARSE_USE_ID_MAP, &use_id_map_);
-  entity_.set_use_id_map(use_id_map_);
-
   meta_ = imeta;
-  meta_.set_streamer("FlatSparseStreamer", VERSION, params);
+  use_id_map_ = SetStreamerKeyMode(&meta_, "FlatSparseStreamer", VERSION,
+                                   params, PARAM_FLAT_SPARSE_USE_ID_MAP);
+  entity_.set_use_id_map(use_id_map_);
 
   state_ = STATE_INITED;
 
@@ -66,15 +65,20 @@ int FlatSparseStreamer::open(IndexStorage::Pointer stg) {
     return IndexError_NoReady;
   }
 
+  IndexMeta index_meta;
+  bool new_index;
+  const int meta_error =
+      ReadStreamerMeta(stg.get(), PARAM_FLAT_SPARSE_USE_ID_MAP, use_id_map_,
+                       &index_meta, &new_index);
+  if (meta_error != 0) return meta_error;
+
   int ret = entity_.open(std::move(stg), meta_);
   if (ret != 0) {
     LOG_ERROR("FlatSparseStreamer entity failed to open storage");
     return ret;
   }
 
-  IndexMeta index_meta;
-  ret = entity_.get_index_sparse_meta(&index_meta);
-  if (ret == IndexError_NoExist) {
+  if (new_index) {
     // Set IndexMeta for the new index
     ret = entity_.set_index_sparse_meta(meta_);
     if (ret != 0) {

@@ -713,32 +713,31 @@ int MixedStreamerReducer::read_sparse_vec(
       continue;
     }
 
-    auto sparse_count = iterator->sparse_count();
-    std::vector<uint32_t> sparse_indices(sparse_count);
-    std::string sparse_values;
+    const auto sparse_count = iterator->sparse_count();
+    if (iterator->status() != 0) return iterator->status();
+    const auto *indices = sparse_count ? iterator->sparse_indices() : nullptr;
+    if (iterator->status() != 0) return iterator->status();
+    const auto *values = sparse_count ? iterator->sparse_data() : nullptr;
+    if (iterator->status() != 0) return iterator->status();
+    if (sparse_count && (!indices || !values)) return IndexError_ReadData;
 
+    std::vector<uint32_t> sparse_indices;
+    if (sparse_count) sparse_indices.assign(indices, indices + sparse_count);
+    std::string sparse_values;
     if (need_revert) {
-      std::string new_sparse_values;
-      if (reformer->revert(iterator->sparse_count(), iterator->sparse_indices(),
-                           iterator->sparse_data(),
+      if (reformer->revert(sparse_count, indices, values,
                            {
                                IndexMeta::MetaType::MT_SPARSE,
                                streamer->meta().data_type(),
                            },
-                           &new_sparse_values) != 0) {
+                           &sparse_values) != 0) {
         LOG_ERROR("Failed to revert the sparse vector");
         return IndexError_Runtime;
       }
-      sparse_values = std::move(new_sparse_values);
-    } else {
-      sparse_values.resize(sparse_count * streamer->meta().unit_size());
-      memcpy(sparse_values.data(), iterator->sparse_data(),
-             sparse_values.size());
+    } else if (sparse_count) {
+      sparse_values.assign(static_cast<const char *>(values),
+                           sparse_count * streamer->meta().unit_size());
     }
-
-    // TODO: eliminate the copy
-    memcpy(sparse_indices.data(), iterator->sparse_indices(),
-           sparse_indices.size() * sizeof(uint32_t));
 
     // TODO: use id instead of key
     if (!sparse_mt_list_.produce(

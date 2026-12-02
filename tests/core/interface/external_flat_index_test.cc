@@ -869,6 +869,12 @@ TEST_F(ExternalFlatTest, ReopenUpdatesAndRejectsWrongStorageMode) {
   EXPECT_EQ(89, index->get_doc_count());
   ASSERT_EQ(0, index->flush());
   close_index(index);
+  auto keyed =
+      IndexFactory::CreateAndInitIndex(*Param(true, MetricType::kL2sq, true));
+  ASSERT_NE(nullptr, keyed);
+  EXPECT_EQ(core::IndexError_Mismatch,
+            keyed->open(path, {StorageOptions::StorageType::kMMAP, false}));
+  keyed.reset();
   index = open_index(Param(true, MetricType::kL2sq, false), path, false);
   ASSERT_EQ(89, index->get_doc_count());
   auto qp = FlatQueryParamBuilder().with_topk(1).build();

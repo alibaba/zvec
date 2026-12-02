@@ -17,6 +17,7 @@
 #include <numeric>
 #include <zvec/core/framework/index_error.h>
 #include "utility/legacy_read_buffer.h"
+#include "utility/streamer_key_mode.h"
 #include "flat_utility.h"
 
 namespace zvec {
@@ -1305,6 +1306,13 @@ int FlatStreamerEntity::load_linear_meta(IndexStorage::Pointer storage) {
     LOG_ERROR("Failed to deserialize IndexMeta, size=%u",
               mt->header.index_meta_size);
     return IndexError_InvalidFormat;
+  }
+  // External registration always builds a lookup map, even for explicit-ID
+  // writes.
+  bool mapped = use_key_info_map_;
+  index_meta_.streamer_params().get(PARAM_FLAT_USE_ID_MAP, &mapped);
+  if (!StreamerKeyModeMatches(index_meta, PARAM_FLAT_USE_ID_MAP, mapped)) {
+    return IndexError_Mismatch;
   }
   if (!turbo::QuantizerStorageDataTypeMatches(index_meta, index_meta_)) {
     LOG_ERROR("Unmatched or invalid quantizer storage precision");
