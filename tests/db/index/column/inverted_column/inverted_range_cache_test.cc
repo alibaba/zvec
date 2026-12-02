@@ -383,44 +383,6 @@ TEST_F(InvertedRangeCacheTest, FailedSealMarkerDoesNotPublishAndCanBeRetried) {
   verify(data, {-1, 0, 42, 43}, Raw);
 }
 
-TEST_F(InvertedRangeCacheTest, SealedNullResultsSurviveCloseAndDetachOnWrite) {
-  create();
-  ASSERT_TRUE(column_->insert_null(0).ok());
-  ASSERT_TRUE(column_->insert(1, Raw(1)).ok());
-  auto unsealed = column_->search_null();
-  ASSERT_NE(unsealed, nullptr);
-  ASSERT_TRUE(column_->insert_null(2).ok());
-  EXPECT_EQ(unsealed->count(), 1);
-  ASSERT_TRUE(column_->seal().ok());
-  auto original = column_->search_null();
-  auto intersection = column_->search_null();
-  auto combination = column_->search_null();
-  auto non_null = column_->search_non_null();
-  ASSERT_NE(original, nullptr);
-  ASSERT_NE(intersection, nullptr);
-  ASSERT_NE(combination, nullptr);
-  ASSERT_NE(non_null, nullptr);
-  auto iterator = original->create_iterator();
-  column_.reset();
-  ASSERT_TRUE(context_.close().ok());
-  EXPECT_EQ(original->count(), 2);
-  EXPECT_TRUE(original->contains(0));
-  EXPECT_TRUE(original->contains(2));
-
-  intersection->AND(*non_null);
-  combination->OR(*non_null);
-  EXPECT_EQ(intersection->count(), 0);
-  EXPECT_EQ(combination->count(), 3);
-  std::vector<uint32_t> ids;
-  original->extract_ids(&ids);
-  EXPECT_EQ(ids, (std::vector<uint32_t>{0, 2}));
-  ASSERT_TRUE(iterator->valid());
-  EXPECT_EQ(iterator->doc_id(), 0);
-  iterator->next();
-  ASSERT_TRUE(iterator->valid());
-  EXPECT_EQ(iterator->doc_id(), 2);
-}
-
 TEST_F(InvertedRangeCacheTest, ExactPrefixQueriesAvoidRocksdbReads) {
   create();
   auto data = values(false);

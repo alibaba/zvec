@@ -185,7 +185,7 @@ Status InvertedColumnIndexer::insert_null(uint32_t id) {
   if (read_only_) {
     return Status::PermissionDenied();
   }
-  null_bitmap_->add(id);
+  null_bitmap_.add(id);
   update_max_id(id);
   return Status::OK();
 }
@@ -197,8 +197,8 @@ Status InvertedColumnIndexer::flush_special_values() {
   }
 
   std::string value;
-  if (null_bitmap_->cardinality() != 0) {
-    if (!null_bitmap_->serialize(&value).ok()) {
+  if (null_bitmap_.cardinality() != 0) {
+    if (!null_bitmap_.serialize(&value).ok()) {
       LOG_ERROR("Failed to serialize null bitmap");
       return Status::InternalError();
     }
@@ -455,7 +455,7 @@ Status InvertedColumnIndexer::seal() {
     }
     try {
       cache = InvertedRangeCache::Build(ctx_, cf_ranges_, max_id_.load(),
-                                        null_bitmap_->bitmap());
+                                        null_bitmap_.bitmap());
       if (!cache) {
         seal_value = InvertedRangeCache::kNoCacheSealValue;
       } else if (auto stored = cache->store(ctx_, field_.name(), seal_value);

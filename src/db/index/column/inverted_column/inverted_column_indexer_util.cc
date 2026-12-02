@@ -104,7 +104,7 @@ Status InvertedColumnIndexer::open() {
   // Get null bitmap if exists
   s = ctx_.db_->Get(ctx_.read_opts_, key_null(), &value);
   if (s.ok()) {
-    if (auto status = null_bitmap_->deserialize(value); !status.ok()) {
+    if (auto status = null_bitmap_.deserialize(value); !status.ok()) {
       LOG_ERROR("Failed to deserialize null bitmap from %s", id().c_str());
       return status;
     }
@@ -124,11 +124,11 @@ Status InvertedColumnIndexer::open() {
         if (value == "sealed") {
           // Legacy indexes lack prefix records, including on read-only opens.
           range_cache_ = InvertedRangeCache::Build(
-              ctx_, cf_ranges_, max_id_.load(), null_bitmap_->bitmap());
+              ctx_, cf_ranges_, max_id_.load(), null_bitmap_.bitmap());
         } else {
           range_cache_ =
               InvertedRangeCache::Load(ctx_, field_.name(), value,
-                                       max_id_.load(), null_bitmap_->bitmap());
+                                       max_id_.load(), null_bitmap_.bitmap());
           if (!range_cache_) {
             LOG_WARN("Could not load stored range prefixes for %s",
                      id().c_str());

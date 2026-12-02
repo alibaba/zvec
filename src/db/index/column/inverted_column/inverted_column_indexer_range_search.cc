@@ -228,9 +228,9 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
   const bool subtract = plan.path == RangeQueryPath::PrefixSubtract;
   const bool use_prefix = plan.prefix_index != SIZE_MAX;
   InvertedRangeCache::BitmapPtr bitmap(
-      use_prefix ? roaring_bitmap_copy(
-                       index->prefixes[plan.prefix_index].bitmap.get())
-                 : roaring_bitmap_create());
+      use_prefix
+          ? roaring_bitmap_copy(index->prefixes[plan.prefix_index].bitmap.get())
+          : roaring_bitmap_create());
   if (!bitmap) {
     return tl::make_unexpected(Status::InternalError());
   }
@@ -238,11 +238,10 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
   InvertedRangePostingReader reader;
   auto merge = [&](const rocksdb::Slice &value) {
     const auto status =
-        use_prefix ? reader.merge(value.data(), value.size(), bitmap.get(),
-                                  subtract)
-                   : InvertedIndexCodec::merge_or(value.data(), value.size(),
-                                                  true, bitmap.get(),
-                                                  !plan.sparse_union);
+        use_prefix
+            ? reader.merge(value.data(), value.size(), bitmap.get(), subtract)
+            : InvertedIndexCodec::merge_or(value.data(), value.size(), true,
+                                           bitmap.get(), !plan.sparse_union);
     if (status.ok() && !subtract && value[0] == 0) needs_repair = true;
     return status;
   };

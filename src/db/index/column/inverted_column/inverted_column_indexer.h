@@ -261,6 +261,7 @@ class InvertedColumnIndexer {
   Result<roaring_bitmap_t *> get_bitmap_gt_raw(const std::string &term,
                                                bool include_eq) const;
 
+
   inline std::string encode(const std::string &term) const {
     return InvertedIndexCodec::Encode(term, field_.element_data_type());
   }
@@ -364,6 +365,7 @@ class InvertedColumnIndexer {
 
   Result<roaring_bitmap_t *> get_bitmap_suffix(const std::string &term) const;
 
+  Result<roaring_bitmap_t *> get_bitmap_null() const;
   Result<roaring_bitmap_t *> get_bitmap_non_null() const;
 
   rocksdb::Status index_array_len(uint32_t id, uint32_t len);
@@ -448,8 +450,7 @@ class InvertedColumnIndexer {
   bool enable_range_optimization_{false};
   bool enable_extended_wildcard_{false};
   std::atomic<uint32_t> max_id_{0};
-  ConcurrentRoaringBitmap32::Ptr null_bitmap_{
-      std::make_shared<ConcurrentRoaringBitmap32>()};
+  ConcurrentRoaringBitmap32 null_bitmap_{};
   SegmentDocRangeStat::Ptr doc_range_stat_{nullptr};
   std::atomic<bool> range_cache_ready_{false};
   std::unique_ptr<InvertedRangeCache> range_cache_;

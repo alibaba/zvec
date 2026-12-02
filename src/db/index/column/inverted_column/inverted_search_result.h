@@ -16,7 +16,6 @@
 #pragma once
 
 
-#include <new>
 #include <roaring/roaring.h>
 #include "db/common/constants.h"
 #include "db/index/column/common/index_results.h"
@@ -47,7 +46,7 @@ class InvertedSearchResult
 
 
   const IndexFilter::Ptr make_filter() const {
-    return bitmap() ? std::make_shared<Filter>(shared_from_this()) : nullptr;
+    return bitmap_ ? std::make_shared<Filter>(shared_from_this()) : nullptr;
   }
 
 
@@ -69,14 +68,20 @@ class InvertedSearchResult
 
 
   bool contains(uint32_t id) const {
-    const auto *data = bitmap();
-    return data && roaring_bitmap_contains(data, id);
+    if (bitmap_) {
+      return roaring_bitmap_contains(bitmap_, id);
+    } else {
+      return false;
+    }
   }
 
 
   size_t count() const override {
-    const auto *data = bitmap();
-    return data ? roaring_bitmap_get_cardinality(data) : 0;
+    if (bitmap_) {
+      return roaring_bitmap_get_cardinality(bitmap_);
+    } else {
+      return 0;
+    }
   }
 
 
@@ -85,8 +90,8 @@ class InvertedSearchResult
     explicit InvertedIndexIterator(
         std::shared_ptr<const InvertedSearchResult> result)
         : result_(result) {
-      if (const auto *data = result_->bitmap()) {
-        iter_ = roaring_create_iterator(data);
+      if (result_->bitmap_) {
+        iter_ = roaring_create_iterator(result_->bitmap_);
       }
     }
 
@@ -137,13 +142,12 @@ class InvertedSearchResult
       LOG_ERROR("Failed to extract ids: ids pointer is null");
       return;
     }
-    const auto *data = bitmap();
-    if (!data) {
+    if (!bitmap_) {
       return;
     }
 
     ids->reserve(static_cast<size_t>(count()));
-    roaring_uint32_iterator_t *iter = roaring_create_iterator(data);
+    roaring_uint32_iterator_t *iter = roaring_create_iterator(bitmap_);
     while (iter->has_value) {
       ids->push_back(iter->current_value);
       roaring_advance_uint32_iterator(iter);
@@ -158,29 +162,21 @@ class InvertedSearchResult
   }
 
 
-  void set_shared_bitmap(std::shared_ptr<const roaring_bitmap_t> bitmap) {
-    destroy_bitmap();
-    shared_bitmap_ = std::move(bitmap);
-  }
-
-
   void destroy_bitmap() {
     if (bitmap_) {
       roaring_bitmap_free(bitmap_);
       bitmap_ = nullptr;
     }
-    shared_bitmap_.reset();
   }
 
 
   // Set-algebra op; 'and' is a C++ keyword so the method keeps an upper name.
   // NOLINTNEXTLINE(readability-identifier-naming)
   void AND(const InvertedSearchResult &other) {
-    const auto *right = other.bitmap();
-    if (!bitmap() || !right) {
+    if (!bitmap_ || !other.bitmap_) {
       destroy_bitmap();
-    } else if (this != &other) {
-      roaring_bitmap_and_inplace(mutable_bitmap(), right);
+    } else {
+      roaring_bitmap_and_inplace(bitmap_, other.bitmap_);
     }
   }
 
@@ -188,36 +184,19 @@ class InvertedSearchResult
   // Set-algebra op; 'or' is a C++ keyword so the method keeps an upper name.
   // NOLINTNEXTLINE(readability-identifier-naming)
   void OR(const InvertedSearchResult &other) {
-    const auto *right = other.bitmap();
-    if (!right || this == &other) {
+    if (!other.bitmap_) {
       return;
     }
-    if (!bitmap()) {
-      bitmap_ = roaring_bitmap_copy(right);
+    if (!bitmap_) {
+      bitmap_ = roaring_bitmap_copy(other.bitmap_);
       return;
     }
-    roaring_bitmap_or_inplace(mutable_bitmap(), right);
+    roaring_bitmap_or_inplace(bitmap_, other.bitmap_);
   }
 
 
  private:
-  const roaring_bitmap_t *bitmap() const {
-    return shared_bitmap_ ? shared_bitmap_.get() : bitmap_;
-  }
-
-  roaring_bitmap_t *mutable_bitmap() {
-    if (shared_bitmap_) {
-      auto *copy = roaring_bitmap_copy(shared_bitmap_.get());
-      if (!copy) {
-        throw std::bad_alloc();
-      }
-      set_and_own_bitmap(copy);
-    }
-    return bitmap_;
-  }
-
   roaring_bitmap_t *bitmap_{nullptr};
-  std::shared_ptr<const roaring_bitmap_t> shared_bitmap_;
 };
 
 
