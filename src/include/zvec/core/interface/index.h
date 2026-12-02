@@ -134,6 +134,8 @@ class ZVEC_CORE_API Index {
   virtual int train();
 
   // virtual int dump(const std::string &file_path) = 0;
+  // The filter receives document IDs in concatenated source order. Key-mapped
+  // streamers cannot be merged as document rows.
   virtual int merge(const std::vector<Index::Pointer> &indexes,
                     const IndexFilter &filter,
                     const MergeOptions &options = {});
@@ -252,6 +254,7 @@ class ZVEC_CORE_API Index {
   Index() = default;
   int init(const BaseIndexParam &param);
   int prepare_reopen(const BaseIndexParam &configured);
+  static int validate_merge_sources(const std::vector<Pointer> &indexes);
 
 
  protected:
@@ -332,6 +335,7 @@ class ZVEC_CORE_API Index {
   bool is_trained_{false};
   // Trained streaming quantizers open their empty target after merge training.
   bool pending_quantizer_training_{false};
+  bool uses_external_keys_{false};
 
   BaseIndexParam param_;
   ailego::Params proxima_index_params_{};

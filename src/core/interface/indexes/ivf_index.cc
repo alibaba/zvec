@@ -21,6 +21,7 @@
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf/ivf_streamer.h"
 #include "algorithm/ivf_rabitq/ivf_rabitq_params.h"
+#include "utility/document_slot_mapping.h"
 #include "utility/utility_params.h"
 #include "holder_builder.h"
 #if RABITQ_SUPPORTED
@@ -290,6 +291,8 @@ int IVFIndex::open(const std::string &file_path,
     }
     if (ret != 0) return ret;
   }
+  uses_external_keys_ = !storage_options.create_new &&
+                        storage->has(core::kLegacyExternalKeySlots);
   storage_ = std::move(storage);
   file_path_ = file_path;
   is_read_only_ = storage_options.read_only;
@@ -621,6 +624,8 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
     LOG_ERROR("Cannot merge into a builder with pending vectors");
     return core::IndexError_Unsupported;
   }
+  const int source_status = validate_merge_sources(indexes);
+  if (source_status != 0) return source_status;
   // A new merge (including a retry) rebuilds from its explicit inputs. Do not
   // reuse a partially trained builder or silently resume different inputs.
   int ret = reset_builder();

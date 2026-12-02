@@ -26,6 +26,7 @@
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf_rabitq/ivf_rabitq_params.h"
 #include "algorithm/ivf_rabitq/ivf_rabitq_streamer.h"
+#include "utility/document_slot_mapping.h"
 #endif
 
 namespace zvec::core_interface {
@@ -143,6 +144,8 @@ int IVFRabitqIndex::open(const std::string &file_path,
   }
   holder_.reset();
   decltype(doc_cache_){}.swap(doc_cache_);
+  uses_external_keys_ = !storage_options.create_new &&
+                        storage_->has(core::kLegacyExternalKeySlots);
   is_trained_ = !storage_options.create_new;
   is_open_ = true;
   return 0;

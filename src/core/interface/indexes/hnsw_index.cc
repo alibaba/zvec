@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <ailego/pattern/defer.h>
@@ -130,14 +131,18 @@ int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
     return Index::merge(indexes, filter, options);
   }
   if (options.write_concurrency == 0 ||
-      (options.pool && options.pool->count() == 0)) {
+      (options.pool && options.pool->count() == 0) ||
+      std::any_of(indexes.begin(), indexes.end(), [this](const auto &source) {
+        return !source || source.get() == this;
+      })) {
     return core::IndexError_InvalidArgument;
   }
 
+  const int source_status = validate_merge_sources(indexes);
+  if (source_status != 0) return source_status;
   core::HnswBulkBuilder builder(proxima_index_meta_, proxima_index_params_,
                                 turbo_quantizer_, streamer_vector_meta_);
   for (const auto &index : indexes) {
-    if (!index || index.get() == this) return core::IndexError_InvalidArgument;
     const auto &meta = index->index_searcher()->meta();
     // Borrow encoded records only when they mean exactly the same thing to
     // both indexes, including cosine's normalized values and norm tail.

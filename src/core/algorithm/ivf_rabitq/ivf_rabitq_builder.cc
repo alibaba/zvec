@@ -568,6 +568,9 @@ int IvfRabitqBuilder::dump(const IndexDumper::Pointer &dumper) {
   ailego::ElapsedTime timer;
 
   // Write meta
+  meta_.mutable_attributes()->set(
+      kExternalVectorKeys,
+      !params_.get_as_bool(PARAM_IVF_SEARCHER_DOCUMENT_IDS));
   int ret = IndexHelper::SerializeToDumper(meta_, dumper.get());
   if (ret != 0) {
     LOG_ERROR("Failed to serialize meta into dumper");

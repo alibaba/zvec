@@ -594,7 +594,10 @@ int IVFBuilder::dump(const IndexDumper::Pointer &dumper) {
   ailego::Params params;
   params.set(PARAM_IVF_SEARCHER_SCAN_RATIO, scan_ratio);
   meta_.set_searcher("IVFSearcher", 0, std::move(params));
-  meta_.set_builder("IVFBuilder", 0, std::move(params_));
+  meta_.mutable_attributes()->set(
+      kExternalVectorKeys,
+      !params_.get_as_bool(PARAM_IVF_SEARCHER_DOCUMENT_IDS));
+  meta_.set_builder("IVFBuilder", 0, params_);
 
   ret = IndexHelper::SerializeToDumper(meta_, dumper.get());
   if (ret != 0) {

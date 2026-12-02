@@ -79,12 +79,19 @@ TEST(NativeBuilder, PostingReorderingPreservesExternalKeysAndVectors) {
   IndexMeta meta(IndexMeta::DT_FP32, dim);
   meta.set_metric("SquaredEuclidean", 0, ailego::Params{});
   IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
-  std::vector<std::string> families{"IVF"};
+  std::vector<std::pair<std::string, BaseIndexParam::Pointer>> families{
+      {"IVF", IVFIndexParamBuilder().with_n_list(2).build()}};
 #if RABITQ_SUPPORTED
-  families.emplace_back("IvfRabitq");
+  families.emplace_back(
+      "IvfRabitq",
+      IVFRabitqIndexParamBuilder().with_n_list(2).with_total_bits(4).build());
 #endif
 #if DISKANN_SUPPORTED
-  families.emplace_back("DiskAnn");
+  families.emplace_back("DiskAnn", DiskAnnIndexParamBuilder()
+                                       .with_max_degree(8)
+                                       .with_list_size(16)
+                                       .with_pq_chunk_num(4)
+                                       .build());
 #endif
   // The positional provider includes gaps between vectors and after the last.
   constexpr uint32_t document_slots = 2 * count + 2;
@@ -132,7 +139,7 @@ TEST(NativeBuilder, PostingReorderingPreservesExternalKeysAndVectors) {
     }
     if (positional) ASSERT_EQ(0, writer->reserve_slots(document_slots));
     auto source = writer->create_provider();
-    for (const auto &family : families) {
+    for (const auto &[family, param] : families) {
       SCOPED_TRACE(family);
       const std::string path = "native_builder_physical_slots." + family;
       test_util::RemoveTestFiles(path);
@@ -158,6 +165,45 @@ TEST(NativeBuilder, PostingReorderingPreservesExternalKeysAndVectors) {
       ASSERT_EQ(0, dump->create(path));
       ASSERT_EQ(0, IndexBuilder::TrainBuildAndDump(builder, source, dump));
       ASSERT_EQ(0, dump->close());
+      if (family == "IVF" && document_ids) {
+        auto retry = IndexFactory::CreateDumper("FileDumper");
+        ASSERT_EQ(0, retry->create(path));
+        ASSERT_EQ(0, builder->dump(retry));
+        ASSERT_EQ(0, retry->close());
+      }
+
+      param->dimension = dim;
+      param->data_type = IndexMeta::DT_FP32;
+      auto batch = core_interface::IndexFactory::CreateAndInitIndex(*param);
+      auto flat_param = FlatIndexParamBuilder()
+                            .with_dimension(dim)
+                            .with_data_type(IndexMeta::DT_FP32)
+                            .build();
+      auto target =
+          core_interface::IndexFactory::CreateAndInitIndex(*flat_param);
+      ASSERT_NE(nullptr, batch);
+      ASSERT_NE(nullptr, target);
+      const auto target_path = path + ".merge";
+      test_util::RemoveTestFiles(target_path);
+      auto remove_target = ailego::ScopeGuard::Make(
+          [&] { test_util::RemoveTestFiles(target_path); });
+      const auto mmap = StorageOptions::StorageType::kMMAP;
+      ASSERT_EQ(0, batch->open(path, {mmap, false, true}));
+      ASSERT_EQ(0, target->open(target_path, {mmap, true}));
+      size_t visited = 0;
+      IndexFilter filter;
+      filter.set([&](uint64_t row) {
+        EXPECT_EQ(visited, row);
+        ++visited;
+        return true;
+      });
+      EXPECT_EQ(document_ids ? 0 : IndexError_Unsupported,
+                target->merge({batch}, filter));
+      EXPECT_EQ(document_ids ? document_slots : 0U, visited);
+      EXPECT_EQ(0U, target->get_slot_count());
+      ASSERT_EQ(0, target->close());
+      ASSERT_EQ(0, batch->close());
+
       auto storage = IndexFactory::CreateStorage(
           family == "DiskAnn" ? "FileReadStorage" : "MMapFileReadStorage");
       ASSERT_EQ(0, storage->init({}));

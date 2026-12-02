@@ -30,6 +30,7 @@
 #include "mixed_reducer/merged_provider_index_holder.h"
 #include "mixed_reducer/mixed_reducer_params.h"
 #include "mixed_reducer/mixed_streamer_reducer.h"
+#include "utility/document_slot_mapping.h"
 #include "utility/utility_params.h"
 
 namespace zvec::core_interface {
@@ -624,6 +625,7 @@ int Index::init(const BaseIndexParam &param) {
     }
   }
   param_ = param;  // will lose the original type info
+  uses_external_keys_ = param.use_id_map;
   if (param.index_type == IndexType::kDiskAnn && !diskann_contexts_) {
     try {
       diskann_contexts_ = std::make_shared<DiskAnnContextRegistry>();
@@ -1744,6 +1746,25 @@ int Index::_sparse_search(const VectorData &vector_data,
 }
 
 
+int Index::validate_merge_sources(const std::vector<Pointer> &indexes) {
+  for (const auto &source : indexes) {
+    if (!source || !source->is_open_ ||
+        (source->pending_quantizer_training_ &&
+         !source->current_empty_builder()))
+      return core::IndexError_NoReady;
+
+    const auto streamer = source->index_searcher();
+    if (!streamer) return core::IndexError_NoReady;
+    const auto &param = source->param_;
+    if (source->uses_external_keys_ ||
+        streamer->meta().attributes().get_as_bool(core::kExternalVectorKeys) ||
+        (param.index_type == IndexType::kFlat && param.use_external_vector)) {
+      return core::IndexError_Unsupported;
+    }
+  }
+  return 0;
+}
+
 int Index::merge(const std::vector<Index::Pointer> &indexes,
                  const IndexFilter &filter, const MergeOptions &options) {
   if (!is_open_ || is_read_only_) {
@@ -1758,14 +1779,13 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
   if (param_.index_type == IndexType::kFlat && param_.use_external_vector) {
     return core::IndexError_Unsupported;
   }
+  const int source_status = validate_merge_sources(indexes);
+  if (source_status != 0) return source_status;
   const bool external_originals = !builder_ && turbo_quantizer_ &&
                                   turbo_quantizer_->requires_original_vectors();
   std::vector<core::IndexStreamer::Pointer> source_streamers;
   source_streamers.reserve(indexes.size());
   for (const auto &index : indexes) {
-    if (!index || !index->is_open_ ||
-        (index->pending_quantizer_training_ && !index->current_empty_builder()))
-      return core::IndexError_NoReady;
     if ((external_originals || index->has_only_empty_slots()) &&
         (index->is_sparse_ != is_sparse_ ||
          index->input_vector_meta_.data_type() !=
@@ -1773,10 +1793,6 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
          index->input_vector_meta_.dimension() !=
              input_vector_meta_.dimension()))
       return core::IndexError_Mismatch;
-    if (index->param_.index_type == IndexType::kFlat &&
-        index->param_.use_external_vector) {
-      return core::IndexError_Unsupported;
-    }
     auto source = index->index_searcher();
     if (index->has_untrained_streamer_converter()) {
       uint32_t slots;

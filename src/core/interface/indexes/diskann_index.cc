@@ -19,6 +19,7 @@
 #include <zvec/core/interface/index.h>
 #if DISKANN_SUPPORTED
 #include "algorithm/diskann/diskann_params.h"
+#include "utility/document_slot_mapping.h"
 #include "utility/utility_params.h"
 #include "holder_builder.h"
 #endif
@@ -223,6 +224,7 @@ int DiskAnnIndex::open(const std::string &file_path,
     }
   }
 
+  uses_external_keys_ = false;
   if (!storage_options.create_new) {
     int ret = storage->open(file_path_, false);
     if (ret != 0) {
@@ -231,6 +233,8 @@ int DiskAnnIndex::open(const std::string &file_path,
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
     if (!streamer_) return core::IndexError_Runtime;
+    // DiskANN releases the storage directory when its direct reader takes over.
+    uses_external_keys_ = storage->has(core::kLegacyExternalKeySlots);
     ret = open_empty_builder(storage);
     if (ret == core::IndexError_NoExist) ret = streamer_->open(storage);
     if (ret != 0) {
@@ -459,6 +463,8 @@ int DiskAnnIndex::merge(const std::vector<Index::Pointer> &indexes,
     LOG_ERROR("Cannot merge into a builder with pending vectors");
     return core::IndexError_Unsupported;
   }
+  const int source_status = validate_merge_sources(indexes);
+  if (source_status != 0) return source_status;
   int ret = reset_builder();
   if (ret != 0) return ret;
   build_stage_ = BuildStage::kCollecting;

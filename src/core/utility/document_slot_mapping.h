@@ -26,6 +26,12 @@
 
 namespace zvec::core {
 
+// A batch index records whether its keys can be used as document IDs.
+inline constexpr char kExternalVectorKeys[] = "external_vector_keys";
+
+// Older native builders persisted this segment only for external keys.
+inline constexpr char kLegacyExternalKeySlots[] = "PhysicalVectorSlots.v1";
+
 // Native providers rebuild live postings. Document providers and holders that
 // explicitly declare a span retain the empty rows as well.
 inline size_t BuilderSlotCount(const IndexHolder &holder, bool document_ids) {
@@ -83,7 +89,7 @@ int ReadCompactDocumentSpan(const IndexStorage &storage, size_t count,
   // Older keyed builders marked arbitrary keys with this segment. Their
   // sorted mapping still contains every posting, including duplicate keys.
   if (document_ids && last < UINT32_MAX && (*deleted_count || last >= count) &&
-      !storage.has("PhysicalVectorSlots.v1"))
+      !storage.has(kLegacyExternalKeySlots))
     *document_span = std::max(count, static_cast<size_t>(last + 1));
   return 0;
 }

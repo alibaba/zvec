@@ -373,6 +373,53 @@ TEST_P(NativeNodePresenceTest, KeyInsertionHonorsTheSelectedMapping) {
   check();
   ASSERT_EQ(0, index_->close());
 }
+
+TEST_P(NodePresenceTest, MergeRejectsExternalKeysBeforeFilteringOrWriting) {
+  open(true);
+  auto rows = IndexFactory::CreateAndInitIndex(*param());
+  auto keyed_param = param();
+  keyed_param->use_id_map = true;
+  auto keyed = IndexFactory::CreateAndInitIndex(*keyed_param);
+  ASSERT_NE(nullptr, rows);
+  ASSERT_NE(nullptr, keyed);
+  const StorageOptions create{StorageOptions::StorageType::kMMAP, true};
+  ASSERT_EQ(0, rows->open(path_ + "/rows", create));
+  ASSERT_EQ(0, keyed->open(path_ + "/keys", create));
+  auto streamer = keyed->index_searcher();
+  auto context = streamer->create_context();
+  const core::IndexQueryMeta meta(core::IndexMeta::DT_FP32, kDimension);
+  float vector[kDimension]{};
+  for (uint32_t row = 0; row < 2; ++row) {
+    vector[0] = static_cast<float>(row + 1);
+    ASSERT_EQ(0, rows->add({DenseVector{vector}}, row));
+    ASSERT_EQ(0, streamer->add_impl(100 + row, vector, meta, context));
+  }
+
+  uint32_t calls = 0;
+  IndexFilter deleted;
+  deleted.set([&](uint64_t row) {
+    ++calls;
+    return row == 1;
+  });
+  EXPECT_EQ(core::IndexError_Unsupported,
+            index_->merge({rows, keyed}, deleted));
+  EXPECT_EQ(0U, calls);
+  EXPECT_EQ(0U, index_->get_slot_count());
+  ASSERT_EQ(0, index_->merge({rows}, deleted));
+  EXPECT_EQ(2U, calls);
+  EXPECT_EQ(1U, index_->get_slot_count());
+  VectorDataBuffer fetched;
+  ASSERT_EQ(0, index_->fetch(0, &fetched));
+  const auto &data = std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+  ASSERT_EQ(sizeof(vector), data.size());
+  float value;
+  std::memcpy(&value, data.data(), sizeof(value));
+  EXPECT_FLOAT_EQ(1.f, value);
+  EXPECT_EQ(0, index_->close());
+  EXPECT_EQ(0, keyed->close());
+  EXPECT_EQ(0, rows->close());
+}
+
 TEST_P(NodePresenceTest, MergeOffsetsAndAppendUseSlotSpans) {
   open(true);
   ASSERT_NE(index_, nullptr);

@@ -27,6 +27,7 @@
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/interface/index_factory.h>
 #include "algorithm/cluster/vector_mean.h"
+#include "utility/document_slot_mapping.h"
 #include "utility/owned_vector_holder.h"
 #include "utility/stable_vector_holder.h"
 #include "diskann_context.h"
@@ -761,6 +762,7 @@ int DiskAnnBuilder::dump(const IndexDumper::Pointer &dumper) {
   LOG_INFO("Begin DiskAnnBuilder::dump");
 
   raw_meta_.set_searcher("DiskAnnSearcher", 0, ailego::Params());
+  raw_meta_.mutable_attributes()->set(kExternalVectorKeys, !document_ids_);
   auto start_time = ailego::Monotime::MilliSeconds();
 
   int ret = IndexHelper::SerializeToDumper(raw_meta_, dumper.get());
