@@ -13,13 +13,10 @@
 // limitations under the License.
 #pragma once
 
-#include <atomic>
+#include <chrono>
 #include <condition_variable>
-#include <deque>
-#include <fstream>
 #include <mutex>
 #include <thread>
-#include <unordered_map>
 #include <zvec/ailego/io/file.h>
 #include "wal_file.h"
 
@@ -30,7 +27,7 @@ namespace zvec {
  */
 struct WalHeader {
   uint64_t wal_version{0U};
-  uint64_t reserved_[7];
+  uint64_t reserved_[7]{};
 };
 
 static_assert(sizeof(WalHeader) % 64 == 0,
@@ -76,9 +73,13 @@ class LocalWalFile : public WalFile {
     return file_.size() > sizeof(header_);
   }
 
+ protected:
+  virtual bool sync_contents();
+
  private:
   int write_record(WalRecord &record);
   int read_record(WalRecord &record);
+  void sync_loop();
 
  private:
   ailego::File file_;
@@ -89,7 +90,16 @@ class LocalWalFile : public WalFile {
   std::string wal_path_{};
   std::mutex file_mutex_;
   uint32_t max_docs_wal_flush_{0};
-  std::atomic<uint64_t> docs_count_{0UL};
+  uint64_t appended_{0};
+  uint64_t synced_{0};
+  bool sync_failed_{false};
+  std::chrono::milliseconds interval_{0};
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point deadline_{Clock::time_point::max()};
+  std::condition_variable wakeup_;
+  std::mutex sync_mutex_;
+  std::thread worker_;
+  bool stopping_{false};
   WalHeader header_;
 
   bool opened_{false};

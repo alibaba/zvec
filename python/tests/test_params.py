@@ -327,6 +327,23 @@ class TestCollectionOption:
         assert option is not None
         assert option.read_only == False
         assert option.enable_mmap == True
+        assert option.wal_sync_interval_ms == 1000
+
+    @pytest.mark.parametrize("interval", [0, 15, 2000])
+    def test_wal_interval_pickle(self, interval):
+        import pickle
+
+        option = CollectionOption(wal_sync_interval_ms=interval)
+        assert pickle.loads(pickle.dumps(option)).wal_sync_interval_ms == interval
+
+    def test_negative_wal_interval(self):
+        with pytest.raises(TypeError):
+            CollectionOption(wal_sync_interval_ms=-1)
+
+    def test_legacy_pickle_uses_default_wal_interval(self):
+        option = CollectionOption.__new__(CollectionOption)
+        option.__setstate__((False, True, 64 * 1024 * 1024))
+        assert option.wal_sync_interval_ms == 1000
 
     def test_custom(self):
         option = CollectionOption(read_only=True, enable_mmap=False)

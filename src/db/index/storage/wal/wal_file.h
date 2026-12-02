@@ -27,6 +27,7 @@ struct WalOptions {
   uint32_t max_docs_wal_flush{0};
   bool create_new{false};
   bool read_only{false};
+  uint32_t sync_interval_ms{0};
 };
 
 class WalFile {

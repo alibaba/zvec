@@ -24,9 +24,10 @@ WalFilePtr WalFile::Create(const std::string &wal_path) {
 int WalFile::CreateAndOpen(const std::string &wal_path,
                            const WalOptions &wal_options,
                            WalFilePtr *wal_file) {
-  *wal_file = std::make_shared<LocalWalFile>(wal_path);
-
-  return (*wal_file)->open(wal_options);
+  auto candidate = Create(wal_path);
+  int result = candidate->open(wal_options);
+  if (result == 0) *wal_file = std::move(candidate);
+  return result;
 }
 
 

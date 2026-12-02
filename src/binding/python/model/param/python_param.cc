@@ -2237,8 +2237,14 @@ Examples:
     >>> print(opt.read_only)
     True
 )pbdoc")
-      .def(py::init<bool, bool>(), py::arg("read_only") = false,
-           py::arg("enable_mmap") = true,
+      .def(py::init([](bool read_only, bool enable_mmap,
+                       uint32_t wal_sync_interval_ms) {
+             return CollectionOptions(read_only, enable_mmap,
+                                      DEFAULT_MAX_BUFFER_SIZE,
+                                      wal_sync_interval_ms);
+           }),
+           py::arg("read_only") = false, py::arg("enable_mmap") = true,
+           py::arg("wal_sync_interval_ms") = DEFAULT_WAL_SYNC_INTERVAL_MS,
            R"pbdoc(
 Constructs a CollectionOption instance.
 
@@ -2247,7 +2253,11 @@ Args:
         Defaults to False.
     enable_mmap (bool, optional): Enable memory-mapped I/O.
         Defaults to True.
+    wal_sync_interval_ms (int, optional): Periodic WAL sync interval in milliseconds.
+        Defaults to 1000. Zero disables periodic sync.
 )pbdoc")
+      .def_readonly("wal_sync_interval_ms",
+                    &CollectionOptions::wal_sync_interval_ms_)
       .def_property_readonly(
           "enable_mmap",
           [](const CollectionOptions &self) { return self.enable_mmap_; })
@@ -2264,16 +2274,19 @@ Args:
       .def(py::pickle(
           [](const CollectionOptions &self) {
             return py::make_tuple(self.read_only_, self.enable_mmap_,
-                                  self.max_buffer_size_);
+                                  self.max_buffer_size_,
+                                  self.wal_sync_interval_ms_);
           },
           [](py::tuple t) {
-            if (t.size() != 3)
+            if (t.size() != 3 && t.size() != 4)
               throw std::runtime_error(
                   "Invalid pickle data for CollectionOptions");
             CollectionOptions obj{};
             obj.read_only_ = t[0].cast<bool>();
             obj.enable_mmap_ = t[1].cast<bool>();
             obj.max_buffer_size_ = t[2].cast<uint32_t>();
+            if (t.size() == 4)
+              obj.wal_sync_interval_ms_ = t[3].cast<uint32_t>();
             return obj;
           }));
 

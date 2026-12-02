@@ -237,6 +237,7 @@ class Segment {
 
   // ---- Persistence and lifecycle -----------------------------------------
   virtual Status flush() = 0;
+  virtual Status sync_wal() = 0;
 
   virtual Status dump() = 0;
 

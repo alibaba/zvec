@@ -253,6 +253,7 @@ class SegmentImpl : public Segment,
   void remove_writing_forward_block() override;
 
   Status flush() override;
+  Status sync_wal() override;
 
   Status destroy() override;
 
@@ -2399,6 +2400,15 @@ void SegmentImpl::remove_writing_forward_block() {
 Status SegmentImpl::flush() {
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
   return flush_unsafe();
+}
+
+Status SegmentImpl::sync_wal() {
+  std::shared_lock lock(seg_mtx_);
+  CHECK_SEGMENT_READONLY_RETURN_STATUS;
+  if (wal_file_ && wal_file_->flush() != 0) {
+    return Status::InternalError("Failed to sync WAL for segment ", id());
+  }
+  return Status::OK();
 }
 
 Status SegmentImpl::flush_unsafe() {
@@ -5063,6 +5073,7 @@ Status SegmentImpl::open_wal_file() {
   } else {
     wal_option.create_new = true;
   }
+  wal_option.sync_interval_ms = options_.wal_sync_interval_ms_;
 
   if (WalFile::CreateAndOpen(wal_file_path, wal_option, &wal_file_) != 0) {
     LOG_ERROR("WAL open failed: unable to create/open WAL file [%s]",

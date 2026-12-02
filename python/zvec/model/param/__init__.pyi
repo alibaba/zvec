@@ -119,7 +119,12 @@ class CollectionOption:
     """
 
     def __getstate__(self) -> tuple: ...
-    def __init__(self, read_only: bool = False, enable_mmap: bool = True) -> None:
+    def __init__(
+        self,
+        read_only: bool = False,
+        enable_mmap: bool = True,
+        wal_sync_interval_ms: int = 1000,
+    ) -> None:
         """
         Constructs a CollectionOption instance.
 
@@ -128,6 +133,8 @@ class CollectionOption:
                 Defaults to False.
             enable_mmap (bool, optional): Enable memory-mapped I/O.
                 Defaults to True.
+            wal_sync_interval_ms (int, optional): Milliseconds between WAL syncs.
+                Defaults to 1000. Zero disables periodic sync.
         """
 
     def __repr__(self) -> str: ...
@@ -136,6 +143,8 @@ class CollectionOption:
     def enable_mmap(self) -> bool: ...
     @property
     def read_only(self) -> bool: ...
+    @property
+    def wal_sync_interval_ms(self) -> int: ...
 
 class DiskAnnIndexParam(VectorIndexParam):
     """

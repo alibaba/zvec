@@ -5067,6 +5067,7 @@ void test_group_by_query(void) {
     TEST_ASSERT(inserted == 1 && errors == 0);
     zvec_doc_destroy(doc);
   }
+  TEST_ASSERT(zvec_collection_sync_wal(collection) == ZVEC_OK);
   TEST_ASSERT(zvec_collection_flush(collection) == ZVEC_OK);
 
   TEST_ASSERT(zvec_group_by_vector_query_set_topk_per_group(query, 2) ==
@@ -6716,6 +6717,12 @@ void test_collection_options_getters(void) {
   TEST_ASSERT(err == ZVEC_OK);
   max_buffer_size = zvec_collection_options_get_max_buffer_size(options);
   TEST_ASSERT(max_buffer_size == 1024 * 1024);
+  TEST_ASSERT(zvec_collection_options_get_wal_sync_interval_ms(options) ==
+              1000);
+  TEST_ASSERT(zvec_collection_options_set_wal_sync_interval_ms(options, 0) ==
+              ZVEC_OK);
+  TEST_ASSERT(zvec_collection_options_get_wal_sync_interval_ms(options) == 0);
+  TEST_ASSERT(zvec_collection_sync_wal(NULL) == ZVEC_ERROR_INVALID_ARGUMENT);
 
   // Test NULL pointer handling - these return defaults, not 0
   TEST_ASSERT(zvec_collection_options_get_enable_mmap(NULL) ==

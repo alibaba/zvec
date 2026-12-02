@@ -25,13 +25,17 @@
 #include <sys/types.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <atomic>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <iterator>
 #include <gtest/gtest.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/ailego/utility/string_helper.h>
 #include <zvec/ailego/utility/time_helper.h>
 #include "db/common/file_helper.h"
+#include "db/index/storage/wal/local_wal_file.h"
 #include "tests/test_util.h"
 
 #if defined(__GNUC__) || defined(__GNUG__)
@@ -50,6 +54,96 @@ class WalFileTest : public testing::Test {
 
   void TearDown() override {}
 };
+
+namespace {
+class ObservedWal : public LocalWalFile {
+ public:
+  using LocalWalFile::LocalWalFile;
+  ~ObservedWal() override {
+    close();
+  }
+
+  bool wait_for_sync() {
+    std::unique_lock lock(mutex_);
+    return changed_.wait_for(lock, std::chrono::seconds(5),
+                             [&] { return calls > 0; });
+  }
+
+  std::atomic<size_t> calls{0};
+  bool fail{false};
+  std::function<void()> before_sync;
+
+ protected:
+  bool sync_contents() override {
+    if (before_sync) before_sync();
+    const bool ok = !fail && LocalWalFile::sync_contents();
+    std::lock_guard lock(mutex_);
+    ++calls;
+    changed_.notify_all();
+    return ok;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable changed_;
+};
+}  // namespace
+
+TEST_F(WalFileTest, IdleWriterSyncsOnceAndReusesDurablePrefix) {
+  ObservedWal wal("./data.wal.timer");
+  ASSERT_EQ(0, wal.open(WalOptions{0, true, false, 15}));
+  ASSERT_EQ(0, wal.append("first"));
+  ASSERT_TRUE(wal.wait_for_sync());
+  ASSERT_EQ(0, wal.flush());
+  EXPECT_EQ(1u, wal.calls.load());
+  ASSERT_EQ(0, wal.append("second"));
+  ASSERT_EQ(0, wal.flush());
+  EXPECT_EQ(2u, wal.calls.load());
+}
+
+TEST_F(WalFileTest, DisabledTimerStillAllowsExplicitSync) {
+  ObservedWal wal("./data.wal.manual");
+  ASSERT_EQ(0, wal.open(WalOptions{0, true, false, 0}));
+  ASSERT_EQ(0, wal.append("record"));
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  EXPECT_EQ(0u, wal.calls.load());
+  ASSERT_EQ(0, wal.flush());
+  ASSERT_EQ(0, wal.flush());
+  EXPECT_EQ(1u, wal.calls.load());
+}
+
+TEST_F(WalFileTest, BackgroundFailureStopsWritesAndExplicitSync) {
+  ObservedWal wal("./data.wal.failed");
+  wal.fail = true;
+  ASSERT_EQ(0, wal.open(WalOptions{0, true, false, 10}));
+  ASSERT_EQ(0, wal.append("record"));
+  ASSERT_TRUE(wal.wait_for_sync());
+  EXPECT_NE(0, wal.flush());
+  EXPECT_NE(0, wal.append("after failure"));
+  EXPECT_EQ(1u, wal.calls.load());
+}
+
+TEST_F(WalFileTest, AppendDuringSyncNeedsAnotherSync) {
+  std::promise<void> started;
+  std::promise<void> resume;
+  auto resume_signal = resume.get_future();
+  ObservedWal wal("./data.wal.inflight");
+  wal.before_sync = [&] {
+    if (wal.calls == 0) {
+      started.set_value();
+      EXPECT_EQ(resume_signal.wait_for(std::chrono::seconds(5)),
+                std::future_status::ready);
+    }
+  };
+  ASSERT_EQ(0, wal.open(WalOptions{0, true, false, 15}));
+  ASSERT_EQ(0, wal.append("first"));
+  ASSERT_EQ(started.get_future().wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+  EXPECT_EQ(0, wal.append("second"));
+  resume.set_value();
+  EXPECT_EQ(0, wal.flush());
+  EXPECT_EQ(2u, wal.calls.load());
+}
 
 TEST_F(WalFileTest, ReadOnlyRejectsWritesAndPreservesRecords) {
   const std::string path = "./data.wal.readonly";

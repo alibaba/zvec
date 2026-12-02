@@ -61,6 +61,9 @@ class ZVEC_API Collection {
 
   virtual Status flush() = 0;
 
+  //! Sync pending records in the active WAL file without creating a checkpoint.
+  virtual Status sync_wal() = 0;
+
   virtual Result<std::string> path() const = 0;
 
   virtual Result<CollectionStats> stats() const = 0;
