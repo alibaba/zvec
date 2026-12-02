@@ -1733,6 +1733,47 @@ TEST_F(BufferStorageWriteTest, ImmutableBatchReadUsesWritableCache) {
   EXPECT_EQ(0, storage->close());
 }
 
+TEST_F(BufferStorageWriteTest, ResidentMixedBatchNeedsOnlyCrossPageCopies) {
+  auto storage = open_writable();
+  ASSERT_TRUE(storage);
+  const size_t page = ailego::kVectorPageSize;
+  ASSERT_EQ(0, storage->append("mixed_resident", 5 * page));
+  auto segment = storage->get("mixed_resident");
+  ASSERT_TRUE(segment);
+  std::vector<char> payload(5 * page);
+  for (size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<char>(i % 251);
+  }
+  ASSERT_EQ(payload.size(), segment->write(0, payload.data(), payload.size()));
+
+  const size_t first = (page - segment->data_offset() % page) % page;
+  IndexStorage::MemoryBlock blocks[3];
+  IndexStorage::Segment::BorrowedRead reads[] = {
+      {segment.get(), first, 128, &blocks[0]},
+      {segment.get(), first + page - 32, 128, &blocks[1]},
+      {segment.get(), first + 2 * page - 32, page + 96, &blocks[2]},
+  };
+  auto &memory = ailego::PoolPayloadBudget::get_instance();
+  const size_t slack = page + page / 2;
+  ASSERT_GT(memory.available(), slack);
+  const size_t pressure = memory.available() - slack;
+  ASSERT_TRUE(memory.try_charge_external(pressure));
+  AILEGO_DEFER([&] { memory.release_external(pressure); });
+
+  ASSERT_TRUE(segment->read_borrowed_batch_immutable(reads, 3));
+  EXPECT_EQ(IndexStorage::MemoryBlock::MBT_BUFFERPOOL, blocks[0].type_);
+  EXPECT_EQ(IndexStorage::MemoryBlock::MBT_SHARED_SCRATCH, blocks[1].type_);
+  EXPECT_EQ(IndexStorage::MemoryBlock::MBT_SHARED_SCRATCH, blocks[2].type_);
+  for (const auto &read : reads) {
+    ASSERT_NE(nullptr, read.block->data());
+    EXPECT_EQ(0, std::memcmp(payload.data() + read.offset, read.block->data(),
+                             read.length));
+    read.block->reset();
+  }
+  EXPECT_EQ(slack, memory.available());
+  EXPECT_EQ(0, storage->close());
+}
+
 void BufferStorageWriteTest::check_resident_batch_budget(bool mixed) {
   constexpr size_t kCount = 65;
   const size_t page = ailego::kVectorPageSize;
