@@ -1,0 +1,80 @@
+name: Smoke-test published wheels
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+      runners:
+        description: JSON array of runner labels
+        type: string
+        default: '["windows-g9i", "windows-2025", "windows-2022", "windows-11-arm"]'
+      python_versions:
+        description: JSON array of Python versions
+        type: string
+        default: '["3.10", "3.11", "3.12", "3.13", "3.14"]'
+      testpypi:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  smoke_test:
+    name: Install zvec on ${{ matrix.runner }} (Python ${{ matrix.python }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        runner: ${{ fromJSON(inputs.runners) }}
+        python: ${{ fromJSON(inputs.python_versions) }}
+        exclude:
+          - runner: windows-11-arm
+            python: '3.10'
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install and import the published wheel
+        shell: python
+        env:
+          ZVEC_VERSION: ${{ inputs.version }}
+          WHEEL_INDEX: ${{ inputs.testpypi && 'https://test.pypi.org/simple/' || 'https://pypi.org/simple/' }}
+        run: |
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+          import time
+
+          version = os.environ['ZVEC_VERSION']
+          if not version:
+              sys.exit('Missing zvec wheel version')
+          requirement = f'zvec=={version}'
+          index = os.environ['WHEEL_INDEX']
+          with tempfile.TemporaryDirectory() as temp:
+              root = Path(temp)
+              env = root / 'venv'
+              subprocess.run([sys.executable, '-m', 'venv', env], check=True)
+              python = env / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+              pip = [python, '-m', 'pip', '--isolated', '--disable-pip-version-check']
+              install = [*pip, 'install', '--index-url', 'https://pypi.org/simple/']
+              subprocess.run([*install, '--upgrade', 'pip'], check=True)
+
+              # Fetch zvec from the selected index and resolve its dependencies from PyPI.
+              download = [*pip, 'download', '--only-binary=:all:', '--no-deps', '--no-cache-dir',
+                          '--index-url', index, '--dest', root, requirement]
+              deadline = time.monotonic() + 300
+              while subprocess.run(download).returncode:
+                  if time.monotonic() >= deadline:
+                      sys.exit(f'Timed out waiting for {requirement} at {index}')
+                  time.sleep(10)
+
+              wheel, = root.glob('zvec-*.whl')
+              subprocess.run([*install, wheel], check=True)
+              subprocess.run([python, '-c', "import zvec; print('Import OK:', zvec.__version__)"], check=True)

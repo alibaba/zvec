@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       pypi_repository_url:
-        description: "PyPI repository URL (empty string means official PyPI)"
+        description: "Set to https://test.pypi.org/legacy/ to upload to TestPyPI"
         required: false
         type: string
         default: ""
@@ -18,7 +18,7 @@ on:
         type: string
         default: ""
       publish:
-        description: "Publish wheels on workflow_dispatch"
+        description: "Allow uploading to TestPyPI on workflow_dispatch"
         required: false
         type: boolean
         default: true
@@ -28,10 +28,12 @@ on:
 
 jobs:
   build_publish_test:
-    name: Build / publish / smoke-test on ${{ inputs.runner }}
+    name: Build wheels on ${{ inputs.runner }}
     runs-on: ${{ inputs.runner }}
     permissions:
       contents: read
+    outputs:
+      testpypi_version: ${{ steps.publish_testpypi.outputs.version }}
 
     steps:
       - name: Checkout code
@@ -117,57 +119,26 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      - name: Publish to PyPI
-        if: success() && inputs.publish && github.event_name == 'workflow_dispatch'
+      - name: Publish to TestPyPI
+        id: publish_testpypi
+        if: inputs.publish && github.event_name == 'workflow_dispatch' && inputs.pypi_repository_url == 'https://test.pypi.org/legacy/'
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
-          TWINE_REPOSITORY_URL: ${{ inputs.pypi_repository_url }}
+          TWINE_REPOSITORY_URL: https://test.pypi.org/legacy/
         run: |
           pip install twine
           twine upload --skip-existing --verbose wheelhouse/*.whl
+          wheels=(wheelhouse/zvec-*.whl)
+          version=$(basename "${wheels[0]}" | cut -d- -f2)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Smoke test from PyPI
-        if: success() && inputs.publish && github.event_name == 'workflow_dispatch'
-        shell: bash
-        env:
-          PYPI_REPOSITORY_URL: ${{ inputs.pypi_repository_url }}
-        run: |
-          # Extract version from wheel filename (e.g. zvec-0.2.1.dev24-cp311-...whl -> 0.2.1.dev24)
-          WHEEL_FILE=$(ls wheelhouse/zvec-*.whl | head -1)
-          ZVEC_VERSION=$(basename "$WHEEL_FILE" | sed 's/zvec-\([^-]*\)-.*/\1/')
-
-          # Build index-url flags: use TestPyPI when repository URL is set, otherwise official PyPI
-          if [ -n "$PYPI_REPOSITORY_URL" ]; then
-            INDEX_FLAGS="--index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/"
-            echo "Waiting for zvec==$ZVEC_VERSION to become available on TestPyPI..."
-          else
-            INDEX_FLAGS=""
-            echo "Waiting for zvec==$ZVEC_VERSION to become available on PyPI..."
-          fi
-          # Poll until the version is available (max 5 minutes)
-          FOUND=0
-          for i in $(seq 1 30); do
-            if pip install $INDEX_FLAGS --dry-run "zvec==$ZVEC_VERSION" > /dev/null 2>&1; then
-              echo "Version $ZVEC_VERSION is available."
-              FOUND=1
-              break
-            fi
-            echo "Attempt $i/30: not yet available, retrying in 10s..."
-            sleep 10
-          done
-
-          if [ "$FOUND" -eq 0 ]; then
-            echo "ERROR: Timed out (5 min) waiting for zvec==$ZVEC_VERSION on PyPI. Aborting smoke test."
-            exit 1
-          fi
-
-          # Create a clean venv and install
-          python -m venv test_env
-          source test_env/bin/activate
-          pip install --upgrade pip
-          pip install $INDEX_FLAGS "zvec==$ZVEC_VERSION"
-          pip install --upgrade pip
-          pip install $INDEX_FLAGS "zvec==$ZVEC_VERSION"
-          # Run a simple smoke test
-          python -c "import zvec; print('Import OK:', zvec.__version__)"
+  smoke_test:
+    needs: build_publish_test
+    if: needs.build_publish_test.outputs.testpypi_version != ''
+    uses: ./.github/workflows/_smoke_test_wheels.yml
+    with:
+      runners: ${{ format('[{0}]', toJSON(inputs.runner)) }}
+      python_versions: '["3.11"]'
+      version: ${{ needs.build_publish_test.outputs.testpypi_version }}
+      testpypi: true

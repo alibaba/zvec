@@ -4,19 +4,19 @@ on:
   workflow_call:
     inputs:
       publish_target:
-        description: 'Publish Destination'
+        description: 'Build only or publish to TestPyPI'
         required: true
         type: string
   workflow_dispatch:
     inputs:
       publish_target:
-        description: 'Publish Destination'
+        description: 'Build only or publish to TestPyPI'
         required: true
         default: 'testpypi'
         type: choice
         options:
           - testpypi
-          - pypi
+          - build-only
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.head_ref || '' }}-${{ github.base_ref || '' }}-${{ github.ref != 'refs/heads/main' || github.sha }}
@@ -26,39 +26,6 @@ permissions:
   contents: read
 
 jobs:
-  compute_matrix:
-    name: Determine matrix to run on
-    runs-on: linux_x64
-    outputs:
-      matrix: ${{ steps.main.outputs.matrix }}
-    steps:
-      - id: main
-        shell: bash
-        run: |
-          PLATFORMS=("windows-g9i" "windows-2025" "windows-2022" "windows-11-arm")
-          PYTHON_VERSIONS=("3.10" "3.11" "3.12" "3.13" "3.14")
-          
-          JSON_ARRAY="["
-          for p in "${PLATFORMS[@]}"; do
-            ARCH="x64"
-            if [ "$p" = "windows-11-arm" ]; then
-              ARCH="arm64"
-            fi
-            for v in "${PYTHON_VERSIONS[@]}"; do
-              # CPython's Windows ARM64 builds start at Python 3.11.
-              if [ "$ARCH" = "arm64" ] && [ "$v" = "3.10" ]; then
-                continue
-              fi
-              JSON_ARRAY+="{\"platform\":\"$p\",\"python-version\":\"$v\",\"arch\":\"$ARCH\"},"
-            done
-          done
-          # Remove the trailing comma and close the bracket
-          JSON_ARRAY="${JSON_ARRAY%,}]"
-          
-          # Wrap in the "include" key and send to GITHUB_OUTPUT
-          RESULT="{\"include\":$JSON_ARRAY}"
-          echo "matrix=$RESULT" >> "$GITHUB_OUTPUT"
-
   build_wheels_windows:
     name: Build wheels on ${{ matrix.runner }} (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
@@ -195,7 +162,8 @@ jobs:
           if-no-files-found: error
 
   publish_wheels:
-    name: Publish wheels
+    name: Publish wheels to TestPyPI
+    if: inputs.publish_target == 'testpypi'
     runs-on: windows-g9i
     needs: build_wheels_windows
 
@@ -212,77 +180,18 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Publish to PyPI/TestPyPI
+      - name: Publish to TestPyPI
         env:
           TWINE_USERNAME: __token__
-          TWINE_PASSWORD: ${{ inputs.publish_target == 'pypi' && secrets.PYPI_API_TOKEN || secrets.TEST_PYPI_API_TOKEN }}
-          TWINE_REPOSITORY_URL: ${{ inputs.publish_target == 'pypi' && 'https://upload.pypi.org/legacy/' || 'https://test.pypi.org/legacy/' }}
+          TWINE_PASSWORD: ${{ secrets.TEST_PYPI_API_TOKEN }}
+          TWINE_REPOSITORY_URL: https://test.pypi.org/legacy/
         run: |
           pip install twine
           twine upload --skip-existing --verbose wheelhouse/*.whl
 
   smoke_test:
-    needs: [ publish_wheels, compute_matrix, build_wheels_windows ]
-    strategy:
-      fail-fast: false
-      max-parallel: 4
-      matrix: ${{ fromJson(needs.compute_matrix.outputs.matrix) }}
-    runs-on: ${{ matrix.platform }}
-
-    steps:
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: ${{ matrix.python-version }}
-          architecture: ${{ matrix.arch }}
-
-      - name: Smoke test from PyPI
-        shell: powershell
-        env:
-          PUBLISH_TARGET: ${{ inputs.publish_target || 'testpypi' }}
-          ZVEC_VERSION: ${{ needs.build_wheels_windows.outputs.zvec_version }}
-        run: |
-          # Check if version is empty
-          if ([string]::IsNullOrWhiteSpace($env:ZVEC_VERSION)) {
-            Write-Host "ERROR: ZVEC_VERSION is empty or not set. Cannot proceed with smoke test."
-            exit 1
-          }
-          
-          $version = $env:ZVEC_VERSION
-          Write-Host "Using zvec version from build job: $version"
-
-          if ($env:PUBLISH_TARGET -eq 'testpypi') {
-            $indexArgs = @("--index-url", "https://test.pypi.org/simple/", "--extra-index-url", "https://pypi.org/simple/")
-            Write-Host "Waiting for zvec==$version to become available on TestPyPI..."
-          } else {
-            $indexArgs = @()
-            Write-Host "Waiting for zvec==$version to become available on PyPI..."
-          }
-
-          $ErrorActionPreference = 'Continue'
-          $PSNativeCommandUseErrorActionPreference = $false
-          $found = $false
-          for ($i = 1; $i -le 30; $i++) {
-            python -m pip install --only-binary=zvec --force-reinstall @indexArgs --dry-run "zvec==$version"
-            if ($LASTEXITCODE -eq 0) {
-              Write-Host "Version $version is available."
-              $found = $true
-              break
-            }
-            Write-Host "Attempt $i/30: not yet available, retrying in 10s..."
-            Start-Sleep -Seconds 10
-          }
-
-          if (-not $found) {
-            Write-Host "ERROR: Timed out waiting for zvec==$version."
-            exit 1
-          }
-
-          python -m venv test_env
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $venvPython = "test_env/Scripts/python.exe"
-          & $venvPython -m pip install --upgrade pip
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $venvPython -m pip install --only-binary=zvec --force-reinstall @indexArgs "zvec==$version"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $venvPython -c "import zvec; print('Import OK:', zvec.__version__)"
+    needs: [publish_wheels, build_wheels_windows]
+    uses: ./.github/workflows/_smoke_test_wheels.yml
+    with:
+      version: ${{ needs.build_wheels_windows.outputs.zvec_version }}
+      testpypi: true
