@@ -106,6 +106,23 @@ class CollectionTest : public ::testing::Test {
     collection_ = std::move(result).value();
   }
 
+  void reopen_preferring_sealed_fts() {
+    ASSERT_TRUE(collection_->close().ok());
+    collection_.reset();
+    {
+      // A sealed-format collection predating writing runs retains its RocksDB
+      // writer even after its manifest starts preferring sealed generations.
+      auto versions = VersionManager::Recovery(col_path);
+      ASSERT_TRUE(versions) << versions.error().message();
+      auto version = (*versions)->get_current_version();
+      ASSERT_FALSE(version.use_fts_runs());
+      version.set_prefer_sealed_fts(true);
+      auto status = (*versions)->commit(version);
+      ASSERT_TRUE(status.ok()) << status.message();
+    }
+    ASSERT_NO_FATAL_FAILURE(reopen());
+  }
+
   Doc make_doc(const std::string &id, int32_t value,
                const std::string &field = "value") {
     Doc doc;
@@ -643,6 +660,74 @@ TEST_F(CollectionTest, FirstFtsBackfillUsesTheTargetWritersTokenBudget) {
   EXPECT_EQ("old", hits->front()->pk_ref());
 }
 
+TEST_F(CollectionTest, LegacyFtsIndexChangePreservesOptimizeAdmission) {
+  CollectionSchema schema("migratable");
+  constexpr size_t padding = (1u << 19) - 512;
+  auto params =
+      std::make_shared<FtsIndexParams>("standard", std::vector<std::string>{},
+                                       "{" + std::string(padding, ' ') + "}");
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "title", DataType::STRING, true, params))
+                  .ok());
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "body", DataType::STRING, true))
+                  .ok());
+  auto created =
+      internal::CreateLegacyFtsCollection(col_path, schema, options_);
+  ASSERT_TRUE(created) << created.error().message();
+  collection_ = std::move(*created);
+  auto oversized = std::make_shared<FtsIndexParams>(
+      "standard", std::vector<std::string>(17000, "lowercase"));
+  auto reject_index = [&] {
+    auto status = collection_->create_index("body", oversized);
+    ASSERT_EQ(StatusCode::RESOURCE_EXHAUSTED, status.code())
+        << status.message();
+    auto visible = collection_->schema();
+    ASSERT_TRUE(visible);
+    EXPECT_EQ(nullptr, visible->get_field("body")->index_params());
+    auto versions = VersionManager::Recovery(col_path);
+    ASSERT_TRUE(versions) << versions.error().message();
+    const auto version = (*versions)->get_current_version();
+    EXPECT_FALSE(version.use_fts_runs());
+    EXPECT_TRUE(version.persisted_segment_metas().empty());
+  };
+  // Each field fits alone, but both identities exceed the run metadata limit.
+  auto combined = collection_->create_index("body", params);
+  ASSERT_EQ(StatusCode::RESOURCE_EXHAUSTED, combined.code())
+      << combined.message();
+  ASSERT_NO_FATAL_FAILURE(reject_index());
+  ASSERT_NO_FATAL_FAILURE(reopen_preferring_sealed_fts());
+  ASSERT_NO_FATAL_FAILURE(reject_index());
+  std::vector<Doc> docs(1);
+  docs.front().set_pk("old");
+  ASSERT_TRUE(docs.front().set<std::string>("title", "needle"));
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 1));
+  ASSERT_NO_FATAL_FAILURE(reject_index());
+
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto reopened = collection_->schema();
+  ASSERT_TRUE(reopened);
+  ASSERT_EQ(nullptr, reopened->get_field("body")->index_params());
+  auto optimized = collection_->optimize();
+  ASSERT_TRUE(optimized.ok()) << optimized.message();
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto versions = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(versions) << versions.error().message();
+  EXPECT_TRUE((*versions)->get_current_version().use_fts_runs());
+  SearchQuery query;
+  query.target_.field_name_ = "title";
+  FtsClause clause;
+  clause.query_string_ = "needle";
+  query.target_.clause_ = clause;
+  query.topk_ = 1;
+  auto hits = collection_->query(query);
+  ASSERT_TRUE(hits) << hits.error().message();
+  ASSERT_EQ(1u, hits->size());
+  EXPECT_EQ("old", hits->front()->pk_ref());
+}
+
 TEST_F(CollectionTest, LegacyWriterBackfillsSecondFtsFieldBeforeReopen) {
   CollectionSchema schema("backfill");
   // This legacy pipeline fits sealed metadata but exceeds run analyzer
@@ -667,20 +752,7 @@ TEST_F(CollectionTest, LegacyWriterBackfillsSecondFtsFieldBeforeReopen) {
   ASSERT_TRUE(docs[0].set<std::string>(
       "body", std::string(256 * 1024, 'x') + " NEEDLE"));
   ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 1));
-  ASSERT_TRUE(collection_->close().ok());
-  collection_.reset();
-  {
-    // A sealed-format collection predating writing runs retains its RocksDB
-    // writer even after its manifest starts preferring sealed generations.
-    auto versions = VersionManager::Recovery(col_path);
-    ASSERT_TRUE(versions) << versions.error().message();
-    auto version = (*versions)->get_current_version();
-    ASSERT_FALSE(version.use_fts_runs());
-    version.set_prefer_sealed_fts(true);
-    auto status = (*versions)->commit(version);
-    ASSERT_TRUE(status.ok()) << status.message();
-  }
-  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(reopen_preferring_sealed_fts());
   auto oversized =
       std::make_shared<FtsIndexParams>("standard", std::vector<std::string>{},
                                        "{" + std::string(1u << 20, ' ') + "}");
@@ -720,6 +792,12 @@ TEST_F(CollectionTest, LegacyWriterBackfillsSecondFtsFieldBeforeReopen) {
                                 hits->back()->pk_ref()};
   std::sort(keys.begin(), keys.end());
   EXPECT_EQ((std::vector<std::string>{"new", "old"}), keys);
+  // Replacing the legacy-only analyzer makes the whole schema migratable.
+  status =
+      collection_->create_index("title", std::make_shared<FtsIndexParams>());
+  ASSERT_TRUE(status.ok()) << status.message();
+  status = collection_->optimize();
+  ASSERT_TRUE(status.ok()) << status.message();
 }
 
 TEST_F(CollectionTest, Feature_CreateAndOpen_Empty) {

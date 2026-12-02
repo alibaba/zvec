@@ -236,6 +236,8 @@ class CollectionImpl : public Collection {
   bool use_fts_runs_after_schema_change(const CollectionSchema &schema) const;
   Status admit_fts_schema(const FieldSchemaPtrList &fields,
                           fts::FtsWritingSchema::Ptr *analysis) const;
+  Status check_legacy_fts_index_change(const CollectionSchema &candidate,
+                                       const std::string &column) const;
   Status switch_to_new_segment_for_writing(
       const CollectionSchema::Ptr &schema = nullptr, bool upgrade_fts = false);
 
@@ -487,6 +489,32 @@ Status CollectionImpl::admit_fts_schema(
   }
   *analysis = std::move(*admitted);
   return Status::OK();
+}
+
+Status CollectionImpl::check_legacy_fts_index_change(
+    const CollectionSchema &candidate, const std::string &column) const {
+  const auto fields = candidate.fts_fields();
+  if (version_manager_->prefer_sealed_fts() ||
+      version_manager_->uses_commit_record()) {
+    auto sealed = fts::format::ValidateSchemaMetadata(fields, false);
+    CHECK_RETURN_STATUS(sealed);
+  }
+
+  // optimize() upgrades every legacy FTS writer, including collections that
+  // still prefer RocksDB for sealed segments.
+  fts::FtsWritingSchema::Ptr probe;
+  auto admission = admit_fts_schema(fields, &probe);
+  if (admission.ok() || !schema_->has_fts_field()) {
+    return admission;
+  }
+  auto existing = admit_fts_schema(schema_->fts_fields(), &probe);
+  if (existing.code() != StatusCode::RESOURCE_EXHAUSTED &&
+      existing.code() != StatusCode::NOT_SUPPORTED) {
+    return admission;
+  }
+  // A legacy-only configuration may already be stored on another field.
+  // Keep it usable, while requiring the changed field itself to fit.
+  return admit_fts_schema({candidate.get_field_ptr(column)}, &probe);
 }
 
 Status CollectionImpl::migrate_legacy_fts_writer() {
@@ -932,10 +960,8 @@ Status CollectionImpl::create_index(const std::string &column_name,
                            &rebuilt_field);
       CHECK_RETURN_STATUS(s);
     }
-  } else if (index_params->type() == IndexType::FTS &&
-             (version_manager_->prefer_sealed_fts() ||
-              version_manager_->uses_commit_record())) {
-    s = fts::format::ValidateSchemaMetadata(new_schema->fts_fields(), false);
+  } else if (index_params->type() == IndexType::FTS) {
+    s = check_legacy_fts_index_change(*new_schema, column_name);
     CHECK_RETURN_STATUS(s);
   }
 
