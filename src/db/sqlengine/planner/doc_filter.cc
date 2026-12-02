@@ -37,14 +37,7 @@ arrow::Result<row_interpreter::ColumnBinding::Ptr> BindForwardColumn(
   layout.stride = column->stride();
   layout.buckets = &column->chunk_buckets();
   layout.bucket_shift = column->bucket_shift();
-  if (column->layout() != ForwardColumn::Layout::kOpaque) {
-    layout.read_span = [](const void *owner, size_t chunk) {
-      const auto &span =
-          static_cast<const ForwardColumn *>(owner)->spans()[chunk];
-      return row_interpreter::ColumnBinding::Span{
-          span.validity, span.values, span.offsets, span.offset, span.length};
-    };
-  }
+  layout.spans = &column->spans();
   return row_interpreter::ColumnBinding::Bind(column->field(), column->data(),
                                               std::move(layout));
 }

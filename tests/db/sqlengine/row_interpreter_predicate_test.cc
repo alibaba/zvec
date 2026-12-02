@@ -270,11 +270,15 @@ TEST_F(RowInterpreterPredicateTest,
     borrowed.arrays = &column.arrays();
     borrowed.ends = &column.chunk_ends();
     borrowed.stride = layout.stride;
-    borrowed.read_span = [](const void *owner, size_t chunk) {
-      return static_cast<const ColumnBinding *>(owner)->span(chunk);
-    };
+    borrowed.spans = &column.spans();
     ASSERT_OK_AND_ASSIGN(auto without_buckets,
                          ColumnBinding::Bind(column.field(), chunks, borrowed));
+    EXPECT_EQ(&without_buckets->spans(), &column.spans());
+    const std::vector<ColumnBinding::Span> empty_spans;
+    borrowed.spans = &empty_spans;
+    EXPECT_TRUE(ColumnBinding::Bind(column.field(), chunks, borrowed)
+                    .status()
+                    .IsInvalid());
     int row = 0;
     for (size_t chunk = 0; chunk < layout.lengths.size(); ++chunk) {
       EXPECT_EQ(column.chunk_begin(chunk), row);

@@ -1335,6 +1335,7 @@ TEST_P(IpcForwardFilterReadTest, ConcurrentPredicatesBorrowForwardColumns) {
     ASSERT_NE(column, nullptr);
     EXPECT_EQ(&column->chunk_ends(), &view->column(0)->chunk_ends());
     EXPECT_EQ(&column->arrays(), &view->column(0)->arrays());
+    EXPECT_EQ(&column->spans(), &view->column(0)->spans());
     EXPECT_EQ(column->data(), view->column(0)->data());
     EXPECT_FALSE(candidates[i]->is_filtered(i + 1));
     EXPECT_TRUE(candidates[i]->is_filtered(i + 2));
@@ -1669,6 +1670,62 @@ TEST_P(IpcForwardFilterReadTest, ViewLocatesIndependentEmptyAndSlicedChunks) {
   EXPECT_EQ(empty->num_rows(), 0);
   EXPECT_EQ(empty->read_row(0), nullptr);
   EXPECT_FALSE(empty->locate(0, 0).has_value());
+}
+
+TEST_P(IpcForwardFilterReadTest, BorrowedAndOwnedPredicatesReadSlicedBuffers) {
+  auto check = [&](const std::shared_ptr<arrow::Array> &array) {
+    SCOPED_TRACE(array->type()->ToString());
+    // Both slices start on non-byte boundaries for Boolean and validity bits.
+    auto chunks = std::make_shared<arrow::ChunkedArray>(arrow::ArrayVector{
+        array->Slice(3, 4), array->Slice(7, 0), array->Slice(9, 6)});
+    auto schema = arrow::schema({arrow::field("v", array->type())});
+    auto table = arrow::Table::Make(schema, {chunks});
+    auto view = make_owned_view(table);
+    ASSERT_NE(view, nullptr);
+    auto literal = array->GetScalar(3).ValueOrDie();
+    auto bound = cp::equal(cp::field_ref("v"), cp::literal(literal))
+                     .Bind(*schema)
+                     .ValueOrDie();
+    auto borrowed = try_compile_row_predicate(bound, *view).ValueOrDie();
+    ASSERT_NE(borrowed, nullptr);
+    auto binding =
+        row_interpreter::TableBinding::Make(table, true).ValueOrDie();
+    auto owned = row_interpreter::CompiledPredicate::Compile(bound, binding)
+                     .ValueOrDie();
+    for (int64_t row = 0; row < chunks->length(); ++row) {
+      const auto value = chunks->GetScalar(row).ValueOrDie();
+      using row_interpreter::Truth;
+      const Truth expected = !value->is_valid          ? Truth::kNull
+                             : value->Equals(*literal) ? Truth::kTrue
+                                                       : Truth::kFalse;
+      EXPECT_EQ(borrowed->evaluate(row), expected) << row;
+      EXPECT_EQ(owned->evaluate(row), expected) << row;
+    }
+  };
+
+  arrow::Int32Builder numbers;
+  arrow::BooleanBuilder flags;
+  arrow::StringBuilder strings;
+  for (int i = 0; i < 16; ++i) {
+    if (i == 5 || i == 11) {
+      ASSERT_TRUE(numbers.AppendNull().ok());
+      ASSERT_TRUE(flags.AppendNull().ok());
+      ASSERT_TRUE(strings.AppendNull().ok());
+    } else {
+      ASSERT_TRUE(numbers.Append(i % 4).ok());
+      ASSERT_TRUE(flags.Append(i % 3 == 0).ok());
+      ASSERT_TRUE(
+          strings.Append(i % 3 == 0 ? std::string("a\0b", 3) : "").ok());
+    }
+  }
+  ASSERT_NO_FATAL_FAILURE(check(numbers.Finish().ValueOrDie()));
+  ASSERT_NO_FATAL_FAILURE(check(flags.Finish().ValueOrDie()));
+  auto words = strings.Finish().ValueOrDie();
+  for (const auto &type : {arrow::utf8(), arrow::large_utf8(), arrow::binary(),
+                           arrow::large_binary()}) {
+    auto array = cp::Cast(words, type).ValueOrDie().make_array();
+    ASSERT_NO_FATAL_FAILURE(check(array));
+  }
 }
 
 TEST_P(IpcForwardFilterReadTest, MisalignedBuffersFallBackToArrow) {

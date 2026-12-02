@@ -16,6 +16,7 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 #include <arrow/array.h>
 #include <arrow/scalar.h>
 #include <arrow/type_traits.h>
@@ -46,32 +47,25 @@ using NodeResult = arrow::Result<NodePtr>;
 
 arrow::Status Unsupported(const std::string &what);
 
-// Resolves rows of one column, or uses the shared location in Row.
+// Index immutable per-chunk metadata using the shared or per-column location.
+template <typename Chunk>
 class Rows {
  public:
-  explicit Rows(const ColumnBinding &column)
-      : column_(&column), arrays_(column.arrays().data()) {}
-  ZVEC_ROW_INTERPRETER_INLINE size_t chunk(const Row &row,
-                                           int64_t *local) const {
+  Rows(const ColumnBinding &column, const std::vector<Chunk> &chunks)
+      : column_(&column), chunks_(chunks.data()) {}
+  ZVEC_ROW_INTERPRETER_INLINE const Chunk &get(const Row &row,
+                                               int64_t *local) const {
     if (row.chunk != Row::kUnresolved) {
       *local = row.local;
-      return row.chunk;
+      return chunks_[row.chunk];
     }
-    return column_->locate(row.id, local);
-  }
-  ZVEC_ROW_INTERPRETER_INLINE Span span(const Row &row, int64_t *local) const {
-    return column_->span(chunk(row, local));
-  }
-  template <typename ArrayT>
-  ZVEC_ROW_INTERPRETER_INLINE const ArrayT &array(const Row &row,
-                                                  int64_t *local) const {
-    return static_cast<const ArrayT &>(*arrays_[chunk(row, local)]);
+    return chunks_[column_->locate(row.id, local)];
   }
 
  private:
   const ColumnBinding *column_;
-  // Owned by the column, which the predicate's table keeps alive.
-  const arrow::Array *const *arrays_;
+  // The predicate's table keeps the column and its metadata alive.
+  const Chunk *chunks_;
 };
 
 ZVEC_ROW_INTERPRETER_INLINE bool ValidAt(const Span &span, int64_t local) {
@@ -92,12 +86,12 @@ struct FixedAccess {
   using Literal = T;
   static constexpr bool kUnconditional = true;
   ZVEC_ROW_INTERPRETER_INLINE static T Get(const Span &span, int64_t local) {
-    return reinterpret_cast<const T *>(span.values)[span.offset + local];
+    return reinterpret_cast<const T *>(span.row_data)[local];
   }
   ZVEC_ROW_INTERPRETER_INLINE static void prefetch(const Span &span,
                                                    int64_t local) {
-    ZVEC_ROW_INTERPRETER_PREFETCH(reinterpret_cast<const T *>(span.values) +
-                                  (span.offset + local));
+    ZVEC_ROW_INTERPRETER_PREFETCH(reinterpret_cast<const T *>(span.row_data) +
+                                  local);
   }
 };
 
@@ -125,12 +119,11 @@ struct BinaryAccess {
   ZVEC_ROW_INTERPRETER_INLINE static void prefetch(const Span &span,
                                                    int64_t local) {
     ZVEC_ROW_INTERPRETER_PREFETCH(
-        reinterpret_cast<const Offset *>(span.offsets) + (span.offset + local));
+        reinterpret_cast<const Offset *>(span.row_data) + local);
   }
   ZVEC_ROW_INTERPRETER_INLINE static std::string_view Get(const Span &span,
                                                           int64_t local) {
-    const auto *offsets =
-        reinterpret_cast<const Offset *>(span.offsets) + span.offset;
+    const auto *offsets = reinterpret_cast<const Offset *>(span.row_data);
     return std::string_view(
         reinterpret_cast<const char *>(span.values) + offsets[local],
         static_cast<size_t>(offsets[local + 1] - offsets[local]));
@@ -144,15 +137,16 @@ class SpanColumn {
   using Access = AccessT;
   using Value = typename Access::Value;
   using Literal = typename Access::Literal;
-  explicit SpanColumn(const ColumnBinding &column) : rows_(column) {}
+  explicit SpanColumn(const ColumnBinding &column)
+      : rows_(column, column.spans()) {}
   ZVEC_ROW_INTERPRETER_INLINE bool valid(const Row &row) const {
     int64_t local;
-    const Span &span = rows_.span(row, &local);
+    const Span &span = rows_.get(row, &local);
     return ValidAt(span, local);
   }
   ZVEC_ROW_INTERPRETER_INLINE bool read(const Row &row, Value *value) const {
     int64_t local;
-    const Span &span = rows_.span(row, &local);
+    const Span &span = rows_.get(row, &local);
     if (!ValidAt(span, local)) return false;
     *value = Access::Get(span, local);
     return true;
@@ -160,7 +154,7 @@ class SpanColumn {
   ZVEC_ROW_INTERPRETER_INLINE bool load(const Row &row, Value *value) const {
     if constexpr (Access::kUnconditional) {
       int64_t local;
-      const Span &span = rows_.span(row, &local);
+      const Span &span = rows_.get(row, &local);
       *value = Access::Get(span, local);
       return ValidAt(span, local);
     } else {
@@ -169,13 +163,13 @@ class SpanColumn {
   }
   ZVEC_ROW_INTERPRETER_INLINE void prefetch(const Row &row) const {
     int64_t local;
-    const Span &span = rows_.span(row, &local);
+    const Span &span = rows_.get(row, &local);
     Access::prefetch(span, local);
     PrefetchValidity(span, local);
   }
 
  private:
-  Rows rows_;
+  Rows<Span> rows_;
 };
 
 // Virtual row numbers: the value is the row, never NULL.
@@ -202,20 +196,21 @@ class ListColumn {
  public:
   using Array = ListArrayT;
   using Value = std::nullptr_t;
-  explicit ListColumn(const ColumnBinding &column) : rows_(column) {}
+  explicit ListColumn(const ColumnBinding &column)
+      : rows_(column, column.arrays()) {}
   ZVEC_ROW_INTERPRETER_INLINE bool valid(const Row &row) const {
     int64_t local;
-    return rows_.array<ListArrayT>(row, &local).IsValid(local);
+    return array(row, &local).IsValid(local);
   }
   // The row's list array and its position there, or null for a NULL list.
   ZVEC_ROW_INTERPRETER_INLINE const ListArrayT *list(const Row &row,
                                                      int64_t *local) const {
-    const auto &list = rows_.array<ListArrayT>(row, local);
+    const auto &list = array(row, local);
     return list.IsValid(*local) ? &list : nullptr;
   }
   ZVEC_ROW_INTERPRETER_INLINE void prefetch(const Row &row) const {
     int64_t local;
-    const auto &list = rows_.array<ListArrayT>(row, &local);
+    const auto &list = array(row, &local);
     ZVEC_ROW_INTERPRETER_PREFETCH(list.raw_value_offsets() + local);
     if (const uint8_t *validity = list.null_bitmap_data()) {
       ZVEC_ROW_INTERPRETER_PREFETCH(validity + ((list.offset() + local) >> 3));
@@ -223,7 +218,11 @@ class ListColumn {
   }
 
  private:
-  Rows rows_;
+  ZVEC_ROW_INTERPRETER_INLINE const ListArrayT &array(const Row &row,
+                                                      int64_t *local) const {
+    return static_cast<const ListArrayT &>(*rows_.get(row, local));
+  }
+  Rows<const arrow::Array *> rows_;
 };
 
 // list_value_length: NULL for a NULL list.

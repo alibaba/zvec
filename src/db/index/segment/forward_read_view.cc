@@ -53,10 +53,6 @@ ForwardColumn::Layout LayoutOf(const arrow::DataType &type, int *byte_width) {
   return Layout::kOpaque;
 }
 
-const uint8_t *CpuData(const std::shared_ptr<arrow::Buffer> &buffer) {
-  return buffer && buffer->is_cpu() ? buffer->data() : nullptr;
-}
-
 // Check every buffer before a consumer dereferences it as a typed CPU value.
 arrow::Status CheckCpuBuffers(const arrow::ArrayData &data, unsigned depth,
                               bool *cpu_readable) {
@@ -146,7 +142,6 @@ arrow::Result<ForwardColumn::Ptr> ForwardColumn::Make(
   if (column->layout_ != Layout::kOpaque) {
     column->spans_.reserve(data->num_chunks());
   }
-  static const uint8_t kEmptyValues = 0;
   int64_t end = 0;
   for (const auto &chunk : data->chunks()) {
     ARROW_RETURN_NOT_OK(
@@ -161,26 +156,8 @@ arrow::Result<ForwardColumn::Ptr> ForwardColumn::Make(
     chunks->ends.push_back(end);
     if (column->layout_ == Layout::kOpaque) continue;
 
-    const auto &array = *chunk->data();
-    const bool variable = column->layout_ == Layout::kBinary ||
-                          column->layout_ == Layout::kLargeBinary;
-    Span span{CpuData(array.buffers[0]), nullptr, nullptr, array.offset,
-              array.length};
-    bool usable = !array.buffers[0] || span.validity;
-    if (variable) {
-      span.offsets =
-          array.buffers.size() > 2 ? CpuData(array.buffers[1]) : nullptr;
-      // An all-empty string chunk may have no value bytes at all.
-      const auto &bytes = array.buffers.size() > 2 ? array.buffers[2] : nullptr;
-      span.values =
-          !bytes || bytes->size() == 0 ? &kEmptyValues : CpuData(bytes);
-      usable = usable && span.offsets && span.values;
-    } else {
-      span.values =
-          array.buffers.size() > 1 ? CpuData(array.buffers[1]) : nullptr;
-      usable = usable && span.values;
-    }
-    if (!usable) {
+    auto span = Span::Make(*chunk->data(), column->byte_width_);
+    if (!span) {
       // Non-CPU or unexpected buffers: keep Arrow access, publish no spans.
       column->layout_ = Layout::kOpaque;
       column->byte_width_ = 0;
@@ -188,7 +165,7 @@ arrow::Result<ForwardColumn::Ptr> ForwardColumn::Make(
       column->spans_.shrink_to_fit();
       continue;
     }
-    column->spans_.push_back(span);
+    column->spans_.push_back(*span);
   }
 
   auto [it, inserted] = layouts.insert(chunks);

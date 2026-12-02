@@ -27,6 +27,7 @@
 #include <arrow/result.h>
 #include <arrow/table.h>
 #include <arrow/type.h>
+#include "db/common/arrow_chunk_span.h"
 
 namespace zvec {
 
@@ -64,16 +65,7 @@ class ForwardColumn final {
     kOpaque,       // nested or other types: Arrow access only; no spans
   };
 
-  // Raw Arrow buffers of one non-empty chunk, resolved once per column. Valid
-  // while this column is alive. Every index is relative to Arrow's array
-  // offset: row r of the span is element (offset + r) of each buffer.
-  struct Span {
-    const uint8_t *validity;  // Null when the chunk has no validity bitmap.
-    const uint8_t *values;
-    const uint8_t *offsets;  // Variable-width layouts only, else null.
-    int64_t offset;
-    int64_t length;
-  };
+  using Span = ArrowChunkSpan;
 
   struct Location {
     int chunk_index;  // Index into spans() and arrays(); empty chunks skipped.

@@ -50,10 +50,6 @@ bool HasSpans(Layout layout) {
          layout == Layout::kBinary || layout == Layout::kLargeBinary;
 }
 
-const uint8_t *CpuData(const std::shared_ptr<arrow::Buffer> &buffer) {
-  return buffer && buffer->is_cpu() ? buffer->data() : nullptr;
-}
-
 struct OwnedChunks {
   std::vector<const arrow::Array *> arrays;
   std::vector<int64_t> ends;
@@ -126,8 +122,9 @@ arrow::Result<ColumnBinding::Ptr> ColumnBinding::Bind(
   auto column = std::shared_ptr<ColumnBinding>(new ColumnBinding);
   if (layout.cpu_accessible) {
     column->layout_ = LayoutOf(*field->type(), &column->byte_width_);
-    if (HasSpans(column->layout_) && !ends.empty() && !layout.read_span) {
-      return arrow::Status::Invalid("Missing borrowed Arrow span reader");
+    if (HasSpans(column->layout_) &&
+        (layout.spans ? layout.spans->size() : 0) != ends.size()) {
+      return arrow::Status::Invalid("Inconsistent borrowed Arrow spans");
     }
   }
   column->cpu_accessible_ = layout.cpu_accessible;
@@ -157,7 +154,6 @@ arrow::Result<ColumnBinding::Ptr> ColumnBinding::Make(
   owned->arrays.reserve(static_cast<size_t>(data->num_chunks()));
   owned->ends.reserve(static_cast<size_t>(data->num_chunks()));
   if (HasSpans(column->layout_)) owned->spans.reserve(data->num_chunks());
-  static const uint8_t kEmptyValues = 0;
   int64_t end = 0;
   for (const auto &chunk : data->chunks()) {
     if (!chunk || !chunk->type() || !chunk->type()->Equals(*field->type()))
@@ -182,31 +178,15 @@ arrow::Result<ColumnBinding::Ptr> ColumnBinding::Make(
     owned->arrays.push_back(chunk.get());
     owned->ends.push_back(end);
     if (!HasSpans(column->layout_)) continue;
-    const auto &array = *chunk->data();
-    const bool variable = column->layout_ == Layout::kBinary ||
-                          column->layout_ == Layout::kLargeBinary;
-    Span span{CpuData(array.buffers[0]), nullptr, nullptr, array.offset,
-              array.length};
-    bool usable = !array.buffers[0] || span.validity;
-    if (variable) {
-      span.offsets = CpuData(array.buffers[1]);
-      // An all-empty binary chunk may have no value bytes at all.
-      const auto &bytes = array.buffers[2];
-      span.values =
-          !bytes || bytes->size() == 0 ? &kEmptyValues : CpuData(bytes);
-      usable = usable && span.offsets && span.values;
-    } else {
-      span.values = CpuData(array.buffers[1]);
-      usable = usable && span.values;
-    }
-    if (!usable) {
+    auto span = Span::Make(*chunk->data(), column->byte_width_);
+    if (!span) {
       // Non-CPU memory: no spans, Arrow access only.
       column->layout_ = Layout::kOpaque;
       column->byte_width_ = 0;
       owned->spans.clear();
       continue;
     }
-    owned->spans.push_back(span);
+    owned->spans.push_back(*span);
   }
   const auto &ends = owned->ends;
   const int64_t length = data->length();
@@ -245,7 +225,7 @@ arrow::Result<ColumnBinding::Ptr> ColumnBinding::Make(
   layout.arrays = &owned->arrays;
   layout.ends = &owned->ends;
   layout.buckets = &owned->buckets;
-  column->owned_spans_ = owned->spans.data();
+  layout.spans = &owned->spans;
   layout.owner = std::move(owned);
   column->set_layout(std::move(layout));
   return Ptr(std::move(column));
