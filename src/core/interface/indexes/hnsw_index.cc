@@ -229,7 +229,7 @@ int HNSWIndex::open_streamer(const StorageOptions &options) {
       if (turbo_quantizer_ && turbo_quantizer_->requires_original_vectors() &&
           param_.provider && param_.provider->count() == 0) {
         uint32_t slots;
-        int ret = read_empty_slot_count(param_.provider, &slots);
+        ret = read_empty_slot_count(param_.provider, &slots);
         if (ret != 0) return ret;
         if (slots == 0) return core::IndexError_NoReady;
         pending_quantizer_training_ = true;
