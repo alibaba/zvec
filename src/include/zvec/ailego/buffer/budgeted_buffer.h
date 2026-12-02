@@ -191,24 +191,27 @@ class BudgetedAlignedBuffer {
                               ? MemoryLimitPool::retained_block_size(
                                     size_ + alignment_padding(alignment_))
                               : memory_.bytes();
-      if (WaitForReclaim && bytes >= kRetainedThreshold && pool.capacity()) {
-        // Retained blocks provide 64-byte alignment. Larger alignments need
-        // room for an interior pointer; release the original base below.
-        const size_t padding = alignment_padding(alignment);
-        if (bytes > std::numeric_limits<size_t>::max() - padding)
-          throw std::bad_alloc();
-        const size_t charge =
-            MemoryLimitPool::retained_block_size(bytes + padding);
-        if (!charge || (held && charge > pool.native_allocation_limit(held)))
-          throw std::bad_alloc();
-        replacement.retained_base_ =
-            pool.acquire_retained_block(bytes + padding);
-        if (!replacement.retained_base_) throw std::bad_alloc();
-        const auto address =
-            reinterpret_cast<uintptr_t>(replacement.retained_base_);
-        replacement.data_ = reinterpret_cast<void *>(
-            (address + alignment - 1) & ~(uintptr_t{alignment} - 1));
-      } else {
+      if constexpr (WaitForReclaim) {
+        if (bytes >= kRetainedThreshold && pool.capacity()) {
+          // Retained blocks provide 64-byte alignment. Larger alignments need
+          // room for an interior pointer; release the original base below.
+          const size_t padding = alignment_padding(alignment);
+          if (bytes > std::numeric_limits<size_t>::max() - padding)
+            throw std::bad_alloc();
+          const size_t charge =
+              MemoryLimitPool::retained_block_size(bytes + padding);
+          if (!charge || (held && charge > pool.native_allocation_limit(held)))
+            throw std::bad_alloc();
+          replacement.retained_base_ =
+              pool.acquire_retained_block(bytes + padding);
+          if (!replacement.retained_base_) throw std::bad_alloc();
+          const auto address =
+              reinterpret_cast<uintptr_t>(replacement.retained_base_);
+          replacement.data_ = reinterpret_cast<void *>(
+              (address + alignment - 1) & ~(uintptr_t{alignment} - 1));
+        }
+      }
+      if (!replacement.retained_base_) {
         if (held && bytes > pool.native_allocation_limit(held))
           throw std::bad_alloc();
         replacement.memory_.add_for_allocation<WaitForReclaim>(bytes, [&] {
