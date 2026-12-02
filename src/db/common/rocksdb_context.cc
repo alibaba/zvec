@@ -556,7 +556,8 @@ rocksdb::Status collect_compaction_ranges(
     return rocksdb::Status::OK();
   }
 
-  const auto small_file_limit = db.GetOptions(cf).target_file_size_base / 4;
+  const auto target = db.GetOptions(cf).target_file_size_base;
+  const auto small_file_limit = target / 4;
   const auto should_combine = [small_file_limit](const auto &left,
                                                  const auto &right) {
     // Require a comparable neighbor so appending a single tiny SST cannot
@@ -565,17 +566,50 @@ rocksdb::Status collect_compaction_ranges(
     return larger < small_file_limit && smaller >= larger / 4;
   };
 
+  if (!for_seal) {
+    constexpr size_t kMinFiles = 2;
+    constexpr size_t kMaxFiles = 10;
+    constexpr size_t kMaxGroups = 3;
+    const auto level =
+        std::find_if(meta.levels.rbegin(), meta.levels.rend(),
+                     [](const auto &l) { return !l.files.empty(); });
+    if (level == meta.levels.rend() || level->level == 0) {
+      return rocksdb::Status::OK();
+    }
+
+    // Pick bounded runs from the deepest occupied level. CompactRange may
+    // also include SSTs from other levels that overlap the selected keys.
+    const auto &files = level->files;
+    for (size_t begin = 0;
+         begin < files.size() && ranges->size() < kMaxGroups;) {
+      const auto &first = files[begin];
+      size_t end = begin + 1;
+      uint64_t bytes = first.size;
+      if (!first.being_compacted && first.size < small_file_limit) {
+        while (end < files.size() && end - begin < kMaxFiles &&
+               !files[end].being_compacted &&
+               should_combine(files[end - 1], files[end]) &&
+               files[end].size <= target - bytes) {
+          bytes += files[end].size;
+          ++end;
+        }
+        if (end - begin >= kMinFiles) {
+          ranges->push_back({first.smallestkey, files[end - 1].largestkey});
+        }
+      }
+      begin = end;
+    }
+    return rocksdb::Status::OK();
+  }
+
   for (const auto &level : meta.levels) {
     const auto &files = level.files;
     bool extend_range = false;
     for (size_t i = 0; i < files.size(); ++i) {
       const auto &file = files[i];
-      bool selected = false;
-      if (for_seal) {
-        auto it =
-            properties.find(file.directory + "/" + file.relative_filename);
-        selected = it == properties.end() || it->second->num_merge_operands > 0;
-      }
+      auto it = properties.find(file.directory + "/" + file.relative_filename);
+      bool selected =
+          it == properties.end() || it->second->num_merge_operands > 0;
       if (level.level > 0) {
         selected = selected || (i > 0 && should_combine(files[i - 1], file)) ||
                    (i + 1 < files.size() && should_combine(file, files[i + 1]));
