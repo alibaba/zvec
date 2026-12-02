@@ -111,6 +111,12 @@ class IoUringRing {
   // the ring is quiesced (the old pool is freed here).  In iouring_loader.cc.
   bool ensure_staging(size_t bytes);
 
+  // Keep admitted read backing across batches of one bounded search.
+  void set_read_workspace_size(size_t bytes) {
+    read_workspace_size_ = bytes;
+  }
+  void release_read_workspace();
+
   // Take ownership of an existing metadata reservation for writeback staging.
   // Must be called before staging allocation. No second charge is taken.
   void adopt_staging_reservation(size_t bytes);
@@ -167,6 +173,10 @@ class IoUringRing {
                    const IoUringWrite *write_reqs, size_t count);
   struct AsyncReads;
   std::unique_ptr<AsyncReads> async_reads_;
+  std::unique_ptr<AsyncReads> idle_reads_;
+  size_t read_workspace_size_{0};
+  void finish_read_batch();
+  bool prepare_read_staging(size_t bytes);
   int reap_reads(size_t minimum, uint32_t *indices, size_t capacity,
                  bool deliver);
   int enter(unsigned submit, unsigned minimum, unsigned flags);

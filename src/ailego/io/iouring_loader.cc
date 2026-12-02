@@ -61,16 +61,45 @@ bool IoUringRing::has_pending_reads() const {
   return async_reads_ != nullptr;
 }
 
+bool IoUringRing::prepare_read_staging(size_t bytes) {
+  if (!staging_ && read_workspace_size_ > bytes &&
+      ensure_staging(read_workspace_size_)) {
+    return true;
+  }
+  return ensure_staging(bytes);
+}
+
+void IoUringRing::finish_read_batch() {
+  if (read_workspace_size_) {
+    async_reads_->slots.clear();
+    async_reads_->submitted = async_reads_->completed = 0;
+    idle_reads_ = std::move(async_reads_);
+  } else {
+    async_reads_.reset();
+    release_staging();
+  }
+}
+
+void IoUringRing::release_read_workspace() {
+  if (!read_workspace_size_) return;
+  read_workspace_size_ = 0;
+  cancel_reads();
+  idle_reads_.reset();
+  release_staging();
+}
+
 int IoUringRing::submit_reads(int fd, const IoUringRead *reads, size_t count) {
   if (async_reads_ || !is_valid() || !reads || count == 0 ||
       count > std::min<size_t>(sq_entries_, kIoUringMaxBatch))
     return -1;
   try {
-    MemoryReservation memory;
-    std::unique_ptr<AsyncReads> state;
-    memory.add_for_allocation<false>(
-        sizeof(AsyncReads), [&] { state = std::make_unique<AsyncReads>(); });
-    state->memory.swap(memory);
+    auto state = std::move(idle_reads_);
+    if (!state) {
+      MemoryReservation memory;
+      memory.add_for_allocation<false>(
+          sizeof(AsyncReads), [&] { state = std::make_unique<AsyncReads>(); });
+      state->memory.swap(memory);
+    }
     state->slots.reserve(count);
     size_t bytes = 0;
     for (size_t i = 0; i < count; ++i) {
@@ -86,7 +115,7 @@ int IoUringRing::submit_reads(int fd, const IoUringRead *reads, size_t count) {
       state->slots.push_back({read, bytes, false});
       bytes += size;
     }
-    if (!ensure_staging(bytes)) return -1;
+    if (!prepare_read_staging(bytes)) return -1;
     const unsigned tail = __atomic_load_n(sq_tail_, __ATOMIC_ACQUIRE);
     const unsigned mask = *sq_ring_mask_;
     for (size_t i = 0; i < count; ++i) {
@@ -168,8 +197,7 @@ int IoUringRing::reap_reads(size_t minimum, uint32_t *indices, size_t capacity,
       indices[count++] = id;
     }
     if (state.completed == state.submitted) {
-      async_reads_.reset();
-      release_staging();
+      finish_read_batch();
       return static_cast<int>(count);
     }
     if (count >= minimum) return static_cast<int>(count);
@@ -194,8 +222,7 @@ void IoUringRing::cancel_reads() {
   size_t retries = 0;
   while (async_reads_) {
     if (async_reads_->completed == async_reads_->submitted) {
-      async_reads_.reset();
-      release_staging();
+      finish_read_batch();
       break;
     }
     if (reap_reads(1, discarded.data(), discarded.size(), false) >= 0) continue;
@@ -387,7 +414,9 @@ IoUringRing::SetupResult IoUringRing::map_control_regions(
 }
 
 void IoUringRing::teardown() {
+  read_workspace_size_ = 0;
   cancel_reads();
+  idle_reads_.reset();
   const auto release_region = [](void *region, size_t size,
                                  ProcessRssBudget::MaterializationStamp stamp) {
     if (!region) return;
@@ -419,7 +448,6 @@ void IoUringRing::teardown() {
   }
 
   release_staging();
-
   sq_entries_ = 0;
   cq_entries_ = 0;
 }
@@ -493,9 +521,9 @@ bool IoUringRing::ensure_staging(size_t bytes) {
 
 int IoUringRing::execute(int fd, const IoUringRead *read_reqs, size_t count) {
   if (async_reads_) return -1;
-  // Reuse across batches of this blocking call, not across a TLS ring's
-  // lifetime. execute_impl drains or quarantines all outstanding I/O first.
-  auto release = ScopeGuard::Make([&] { release_staging(); });
+  auto release = ScopeGuard::Make([&] {
+    if (!read_workspace_size_) release_staging();
+  });
   return execute_impl(fd, read_reqs, nullptr, count) == 0 ? 0 : -1;
 }
 
@@ -561,7 +589,8 @@ int IoUringRing::execute_impl(int fd, const IoUringRead *read_reqs,
       slot_offsets[j] = staging_bytes;
       staging_bytes += aligned_len;
     }
-    if (!ensure_staging(staging_bytes)) {
+    if (!(is_write ? ensure_staging(staging_bytes)
+                   : prepare_read_staging(staging_bytes))) {
       return -1;
     }
 

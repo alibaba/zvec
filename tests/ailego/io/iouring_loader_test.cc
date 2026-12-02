@@ -76,7 +76,7 @@ class IoUringStagingTestPeer {
           self.sqes_[self.duplicate_ ? 0 : i].user_data;
       self.cqes_[i].res = sqe.len;
     }
-    self.cq_tail_ = submitted;
+    self.cq_tail_ += submitted;
     return static_cast<int>(submitted);
   }
 
@@ -199,6 +199,51 @@ TEST(IoUringStagingTest, CancellationAfterPartialReapReleasesAsyncReadBacking) {
   EXPECT_FALSE(fake.ring.has_pending_reads());
   EXPECT_TRUE(std::all_of(output.begin() + kBlockSize, output.end(),
                           [](char value) { return value == 0; }));
+  EXPECT_EQ(before, pool.external_used());
+}
+
+TEST_F(IoUringLoaderTest, SearchReusesAdmittedReadsUntilWorkspaceRelease) {
+  TemporaryFile file;
+  ASSERT_GE(file.fd(), 0);
+  IoUringStagingTestPeer fake(file.fd(), /*duplicate=*/false);
+  alignas(kBlockSize) std::array<char, 2 * kBlockSize> output{};
+  fake.destinations = {output.data(), output.data() + kBlockSize};
+  const std::array<IoUringRead, 2> reads{{
+      {0, kBlockSize, fake.destinations[0]},
+      {kBlockSize, kBlockSize, fake.destinations[1]},
+  }};
+  auto &ring = fake.ring;
+  auto &pool = MemoryLimitPool::get_instance();
+  const size_t before = pool.external_used();
+  ring.set_read_workspace_size(2 * kIoUringStagingAlign);
+  EXPECT_EQ(before, pool.external_used());
+  using Pending = MemoryLimitPool::PendingAllocation;
+  const auto room = [&] {
+    return pool.capacity() - std::max(pool.used(), pool.committed());
+  };
+  {
+    Pending pressure(pool, Pending::Kind::kLockedExternal);
+    ASSERT_TRUE(pressure.reserve(room()));
+    EXPECT_NE(0, ring.execute(file.fd(), reads.data(), reads.size()));
+    EXPECT_NE(0, ring.submit_reads(file.fd(), reads.data(), reads.size()));
+    EXPECT_FALSE(ring.has_pending_reads());
+  }
+  ASSERT_EQ(0, ring.submit_reads(file.fd(), reads.data(), reads.size()));
+  uint32_t indices[2]{};
+  ASSERT_EQ(2, ring.get_completed_reads(2, indices, 2));
+  EXPECT_GT(pool.external_used(), before);
+  {
+    Pending pressure(pool, Pending::Kind::kLockedExternal);
+    ASSERT_TRUE(pressure.reserve(room()));
+    ASSERT_EQ(0, ring.execute(file.fd(), reads.data(), reads.size()));
+    output.fill(0);
+    ASSERT_EQ(0, ring.submit_reads(file.fd(), reads.data(), reads.size()));
+    ASSERT_EQ(1, ring.get_completed_reads(1, indices, 1));
+    ring.release_read_workspace();
+    EXPECT_FALSE(ring.has_pending_reads());
+    EXPECT_EQ(0x51, output.front());
+    EXPECT_EQ(0, output.back());
+  }
   EXPECT_EQ(before, pool.external_used());
 }
 
