@@ -177,7 +177,7 @@ jobs:
           env["SIMCTL_CHILD_GTEST_COLOR"] = "no"
           try:
               result = subprocess.run(
-                  ["xcrun", "simctl", "launch", "--console", device_id, bundle_id],
+                  ["xcrun", "simctl", "launch", "--console-pty", device_id, bundle_id],
                   env=env,
                   stdout=subprocess.PIPE,
                   stderr=subprocess.STDOUT,
@@ -240,7 +240,7 @@ jobs:
             EXPECTED_COUNT=""
             case "$TEST_NAME" in
               diskann_mobile_compat_test)
-                EXPECTED_COUNT=7
+                EXPECTED_COUNT=10
                 ;;
               diskann_mobile_collection_test)
                 EXPECTED_COUNT=4

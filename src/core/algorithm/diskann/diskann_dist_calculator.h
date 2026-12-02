@@ -17,6 +17,7 @@
 #include <memory>
 #include <vector>
 #include <ailego/pattern/scope_guard.h>
+#include <turbo/quantizer/pq_int8_quantizer/pq_int8_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/utility/float_helper.h>
 #include <zvec/core/framework/index_context.h>
@@ -56,6 +57,7 @@ class DistCalculator {
 
   inline void update_distance(const IndexMetric::MatrixDistance &distance) {
     distance_ = distance;
+    cosine_metric_ = false;
   }
 
   //! Reset query vector data
@@ -126,7 +128,9 @@ class DistCalculator {
   void bind_quantizer(const turbo::Quantizer *quantizer, const uint8_t *codes,
                       uint32_t code_size,
                       IndexStorage::Segment::Pointer paged_codes = nullptr,
-                      ailego::VecBufferPool *pool = nullptr) {
+                      ailego::VecBufferPool *pool = nullptr,
+                      const float *inverse_norms = nullptr) {
+    inverse_norms_ = inverse_norms;
     quantizer_ = quantizer;
     quant_codes_ = codes;
     quant_code_size_ = code_size;
@@ -138,7 +142,17 @@ class DistCalculator {
     if (!quantizer_ || !query_rotated) return IndexError_InvalidArgument;
     const size_t bytes = quantizer_->quantized_query_vector_length();
     if (!bytes) return IndexError_Unsupported;
-    quant_query_scratch_.resize(bytes);
+    cosine_pq_ = cosine_metric_
+                     ? dynamic_cast<const turbo::PqInt8Quantizer *>(quantizer_)
+                     : nullptr;
+    quant_query_scratch_.resize(bytes *
+                                (cosine_pq_ && !inverse_norms_ ? 2 : 1));
+    if (cosine_pq_ &&
+        cosine_pq_->quantize_cosine_query(
+            query_rotated, quant_query_scratch_.data(), !inverse_norms_)) {
+      return 0;
+    }
+    cosine_pq_ = nullptr;
     quantizer_->quantize_query(query_rotated, quant_query_scratch_.data());
     return 0;
   } catch (const std::bad_alloc &) {
@@ -170,11 +184,21 @@ class DistCalculator {
                                   quant_code_scratch_, quant_dp_list_.data());
       if (status != 0) return status;
     }
-    // The LUT is already owned by this RSS-accounted context. Use it
-    // directly so a second copy does not consume the page-cache budget.
-    quantizer_->calc_distance_dp_query_batch(
-        quant_dp_list_.data(), static_cast<int>(n), quant_query_scratch_.data(),
-        dists);
+    if (cosine_pq_ && inverse_norms_) {
+      cosine_pq_->calc_distance_dp_query_batch(
+          quant_dp_list_.data(), n, quant_query_scratch_.data(), dists);
+      for (uint32_t i = 0; i < n; ++i)
+        dists[i] = 1.0f + dists[i] * inverse_norms_[ids[i]];
+    } else if (cosine_pq_) {
+      cosine_pq_->cosine_distance_batch(quant_dp_list_.data(),
+                                        quant_query_scratch_.data(), n, dists);
+    } else {
+      // The LUT is already owned by this RSS-accounted context. Use it
+      // directly so a second copy does not consume the page-cache budget.
+      quantizer_->calc_distance_dp_query_batch(
+          quant_dp_list_.data(), static_cast<int>(n),
+          quant_query_scratch_.data(), dists);
+    }
     return 0;
   } catch (const std::bad_alloc &) {
     return IndexError_NoMemory;
@@ -228,6 +252,8 @@ class DistCalculator {
   void bind_distance(const IndexMeta &meta, const IndexMetric::Pointer &measure,
                      const turbo::Quantizer::Pointer &external_quantizer) {
     data_quantizer_.reset();
+    cosine_metric_ =
+        meta.metric_name() == "Cosine" && measure->name() == "Cosine";
 
     // load(storage, metric) and IndexFlow can override the persisted metric.
     // A quantizer chosen for that persisted metric must not replace the
@@ -299,6 +325,9 @@ class DistCalculator {
   bool error_{false};
 
   const turbo::Quantizer *quantizer_{nullptr};
+  const turbo::PqInt8Quantizer *cosine_pq_{nullptr};
+  bool cosine_metric_{false};
+  const float *inverse_norms_{nullptr};
   const uint8_t *quant_codes_{nullptr};
   uint32_t quant_code_size_{0};
 
