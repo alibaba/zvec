@@ -409,14 +409,16 @@ class FlatStreamerEntity {
     }
     //! Retrieve pointer of data
     const void *data() const override {
-      if (!is_valid_) return nullptr;
-      if (entity_->storage_->vec_buffer_pool()) return row_.data();
+      if (!is_valid()) return nullptr;
+      if (entity_->storage_->vec_buffer_pool()) {
+        return data_ ? data_ : read_vector();
+      }
       return reinterpret_cast<const char *>(data_) +
              block_vector_index_ * entity_->index_meta_.element_size();
     }
     //! Test if the iterator is valid
     bool is_valid() const override {
-      return is_valid_;
+      return remaining_ != 0 && status_ == 0;
     }
     int status() const override {
       return status_;
@@ -428,39 +430,35 @@ class FlatStreamerEntity {
     }
     //! Next iterator
     void next() override {
-      if (!is_valid_) return;
-      if (--remaining_ == 0) {
-        is_valid_ = false;
-        return;
-      }
+      if (!is_valid() || --remaining_ == 0) return;
       if (++block_vector_index_ == block_vector_count_) {
         ++block_index_;
         this->read_next_block();
       } else if (entity_->storage_->vec_buffer_pool()) {
-        read_row();
+        read_key();
       }
     }
 
    private:
     //! Read next non-empty block
     void read_next_block();
-    void read_row();
+    void read_key();
+    const void *read_vector() const;
 
     //! Members
     std::string buffer_{};
-    std::vector<char, ailego::BudgetedAllocator<char>> row_;
+    mutable std::vector<char, ailego::BudgetedAllocator<char>> row_;
     uint64_t key_{0};
     const FlatStreamerEntity::Pointer entity_;
     IndexStorage::MemoryBlock block_;
-    const void *data_{nullptr};
+    mutable const void *data_{nullptr};
     const uint64_t *keys_{nullptr};
     uint32_t segment_id_{1u};  // The first segment is header info
     uint32_t block_index_{0u};
     uint32_t block_vector_index_{0u};
     uint32_t block_vector_count_{0u};
-    bool is_valid_{true};
     size_t remaining_{0};
-    int status_{0};
+    mutable int status_{0};
   };
 
   //! Retrive storage segment by index

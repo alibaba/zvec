@@ -629,6 +629,7 @@ struct FlatStorageFailure {
   size_t remaining_writes{0};
   size_t failure_count{0};
   size_t remaining_fetches{0};
+  size_t fetch_count{0};
 };
 
 class FailingFlatSegment : public IndexStorage::Segment {
@@ -650,6 +651,7 @@ class FailingFlatSegment : public IndexStorage::Segment {
     return segment_->capacity();
   }
   size_t fetch(size_t offset, void *data, size_t length) const override {
+    ++failure_->fetch_count;
     fail_read_ =
         failure_->remaining_fetches != 0 && --failure_->remaining_fetches == 0;
     if (fail_read_) return 0;
@@ -740,6 +742,9 @@ class FailingFlatStorage : public IndexStorage {
   }
   void fail_fetch(size_t ordinal) {
     failure_->remaining_fetches = ordinal;
+  }
+  size_t fetch_count() const {
+    return failure_->fetch_count;
   }
   size_t failure_count() const {
     return failure_->failure_count;
@@ -856,29 +861,61 @@ TEST_F(FlatStreamerStorageFailureTest,
   }
 }
 
+TEST_F(FlatStreamerStorageFailureTest, PagedIteratorFetchesVectorsOnDemand) {
+  const uint32_t block_rows = entity_->block_vector_count();
+  const uint32_t rows = block_rows + 2;
+  for (uint32_t id = 0; id < rows; ++id) {
+    const float values[] = {static_cast<float>(id), 1.0f, 2.0f, 3.0f};
+    ASSERT_EQ(0, entity_->add_vector_with_id(id, values, sizeof(values)));
+  }
+
+  const size_t before = storage_->fetch_count();
+  auto iter = entity_->creater_iterator();
+  ASSERT_NE(nullptr, iter);
+  for (uint32_t id = 0; id < rows; ++id, iter->next()) {
+    ASSERT_TRUE(iter->is_valid());
+    EXPECT_EQ(id, iter->key());
+    if (id == block_rows - 1 || id == block_rows) {
+      const auto *data = static_cast<const float *>(iter->data());
+      ASSERT_NE(nullptr, data);
+      EXPECT_FLOAT_EQ(static_cast<float>(id), data[0]);
+      EXPECT_EQ(data, iter->data());
+    }
+  }
+  EXPECT_FALSE(iter->is_valid());
+  EXPECT_EQ(0, iter->status());
+  EXPECT_EQ(nullptr, iter->data());
+  // One key per row, two block headers, and only the two requested vectors.
+  EXPECT_EQ(rows + 2u + 2u, storage_->fetch_count() - before);
+}
+
 TEST_F(FlatStreamerStorageFailureTest, PagedIteratorReportsRowAndKeyRefusal) {
   const float values[] = {1.0f, 2.0f, 3.0f, 4.0f};
   ASSERT_EQ(0, entity_->add_vector_with_id(0, values, sizeof(values)));
   ASSERT_NE(nullptr, storage_->vec_buffer_pool());
 
-  // Fetches 1/2/3 read the block header, row payload and key respectively.
-  for (size_t ordinal : {2u, 3u}) {
-    SCOPED_TRACE(ordinal);
-    storage_->fail_fetch(ordinal);
-    auto refused = entity_->creater_iterator();
-    ASSERT_NE(nullptr, refused);
-    EXPECT_FALSE(refused->is_valid());
-    EXPECT_EQ(IndexError_NoMemory, refused->status());
-    EXPECT_EQ(nullptr, refused->data());
+  storage_->fail_fetch(2);  // First key, after the block header.
+  auto iter = entity_->creater_iterator();
+  ASSERT_NE(nullptr, iter);
+  EXPECT_FALSE(iter->is_valid());
+  EXPECT_EQ(IndexError_NoMemory, iter->status());
+  EXPECT_EQ(nullptr, iter->data());
 
-    auto retry = entity_->creater_iterator();
-    ASSERT_NE(nullptr, retry);
-    ASSERT_TRUE(retry->is_valid());
-    EXPECT_EQ(0, retry->status());
-    EXPECT_EQ(0u, retry->key());
-    ASSERT_NE(nullptr, retry->data());
-    EXPECT_EQ(0, std::memcmp(values, retry->data(), sizeof(values)));
-  }
+  iter = entity_->creater_iterator();
+  ASSERT_NE(nullptr, iter);
+  storage_->fail_fetch(1);
+  ASSERT_TRUE(iter->is_valid());
+  EXPECT_EQ(0u, iter->key());
+  EXPECT_EQ(nullptr, iter->data());
+  EXPECT_EQ(IndexError_NoMemory, iter->status());
+  iter->next();
+  EXPECT_FALSE(iter->is_valid());
+  EXPECT_EQ(nullptr, iter->data());
+
+  auto retry = entity_->creater_iterator();
+  ASSERT_NE(nullptr, retry);
+  ASSERT_NE(nullptr, retry->data());
+  EXPECT_EQ(0, std::memcmp(values, retry->data(), sizeof(values)));
 }
 
 }  // namespace

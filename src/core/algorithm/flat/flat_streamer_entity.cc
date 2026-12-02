@@ -1399,10 +1399,7 @@ IndexProvider::Iterator::Pointer FlatStreamerEntity::creater_iterator() const {
 }
 
 void FlatStreamerEntity::Iterator::read_next_block() {
-  if (remaining_ == 0) {
-    is_valid_ = false;
-    return;
-  }
+  if (remaining_ == 0) return;
   auto block_size = entity_->linear_block_size();
   while (segment_id_ < entity_->segments_.size()) {
     auto &segment = entity_->segments_[segment_id_];
@@ -1443,7 +1440,7 @@ void FlatStreamerEntity::Iterator::read_next_block() {
     block_vector_count_ = std::min<size_t>(hd->vector_count, remaining_);
     block_vector_index_ = 0;
     if (entity_->storage_->vec_buffer_pool()) {
-      read_row();
+      read_key();
       return;
     }
     size_t elemsize = entity_->index_meta_.element_size();
@@ -1454,26 +1451,35 @@ void FlatStreamerEntity::Iterator::read_next_block() {
   }
 
   if (status_ == 0) status_ = IndexError_ReadData;
-  is_valid_ = false;
 }
 
-void FlatStreamerEntity::Iterator::read_row() try {
-  const size_t element_size = entity_->index_meta_.element_size();
-  row_.resize(element_size);
+void FlatStreamerEntity::Iterator::read_key() try {
+  data_ = nullptr;
   const auto &segment = entity_->segments_[segment_id_];
-  const size_t offset = size_t{block_index_} * entity_->linear_block_size();
-  const size_t key_offset = offset +
-                            element_size * entity_->block_vector_count() +
-                            size_t{block_vector_index_} * sizeof(key_);
-  if (segment->fetch(offset + size_t{block_vector_index_} * element_size,
-                     row_.data(), element_size) != element_size ||
-      segment->fetch(key_offset, &key_, sizeof(key_)) != sizeof(key_)) {
+  const size_t offset =
+      entity_->get_block_key_offset(block_index_, block_vector_index_);
+  if (segment->fetch(offset, &key_, sizeof(key_)) != sizeof(key_)) {
     status_ = segment->read_error();
-    is_valid_ = false;
   }
 } catch (const std::bad_alloc &) {
   status_ = IndexError_NoMemory;
-  is_valid_ = false;
+}
+
+const void *FlatStreamerEntity::Iterator::read_vector() const try {
+  const size_t element_size = entity_->index_meta_.element_size();
+  row_.resize(element_size);
+  const auto &segment = entity_->segments_[segment_id_];
+  const size_t offset =
+      entity_->get_block_vector_offset(block_index_, block_vector_index_);
+  if (segment->fetch(offset, row_.data(), element_size) != element_size) {
+    status_ = segment->read_error();
+    return nullptr;
+  }
+  data_ = row_.data();
+  return data_;
+} catch (const std::bad_alloc &) {
+  status_ = IndexError_NoMemory;
+  return nullptr;
 }
 
 int FlatStreamerEntity::init_storage(IndexStorage::Pointer storage) {
