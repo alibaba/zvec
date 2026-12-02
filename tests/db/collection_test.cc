@@ -4823,6 +4823,51 @@ TEST_F(CollectionTest, Feature_Query_MaximumLengthFieldNames) {
   ASSERT_NO_FATAL_FAILURE(check(false));
 }
 
+TEST_F(CollectionTest, Feature_Query_ReadOnlyDefaultTopk) {
+  constexpr int kDocCount = 1024;
+  auto schema = make_schema();
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "vector", DataType::VECTOR_FP32, 4, false,
+                      std::make_shared<HnswIndexParams>(MetricType::L2)))
+                  .ok());
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+
+  std::vector<Doc> docs;
+  docs.reserve(kDocCount);
+  for (int i = 0; i < kDocCount; ++i) {
+    Doc doc = make_doc(std::to_string(i), i);
+    ASSERT_TRUE(doc.set<std::vector<float>>(
+        "vector", {static_cast<float>(i), 0.0f, 0.0f, 0.0f}));
+    docs.push_back(std::move(doc));
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), docs.size()));
+  auto status = collection_->optimize();
+  ASSERT_TRUE(status.ok()) << status.message();
+  options_.read_only_ = true;
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  SearchQuery query;
+  query.target_.field_name_ = "vector";
+  const std::vector<float> vector(4, 0.0f);
+  query.target_.set_vector(
+      std::string(reinterpret_cast<const char *>(vector.data()),
+                  vector.size() * sizeof(float)));
+  query.output_fields_ = std::vector<std::string>{"value"};
+  auto projected = collection_->query(query);
+  ASSERT_TRUE(projected.has_value()) << projected.error().message();
+  ASSERT_EQ(projected->size(), 20u);
+
+  query.output_fields_ = std::vector<std::string>{};
+  auto unprojected = collection_->query(query);
+  ASSERT_TRUE(unprojected.has_value()) << unprojected.error().message();
+  ASSERT_EQ(unprojected->size(), projected->size());
+  for (size_t i = 0; i < projected->size(); ++i) {
+    EXPECT_EQ((*unprojected)[i]->pk(), (*projected)[i]->pk());
+    EXPECT_FLOAT_EQ((*unprojected)[i]->score(), (*projected)[i]->score());
+  }
+}
+
 TEST_F(CollectionTest, Feature_Query_General) {
   auto func = [&](bool enable_mmap, std::string field_name) {
     FileHelper::RemoveDirectory(col_path);
