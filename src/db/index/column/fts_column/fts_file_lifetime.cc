@@ -15,6 +15,7 @@
 #include "fts_file_lifetime.h"
 #include <algorithm>
 #include <filesystem>
+#include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include "fts_container.h"
 
@@ -51,11 +52,16 @@ FtsFileOwner::~FtsFileOwner() {
 
 // Only regular files beneath an owned directory contribute to its charge.
 // Recovery never follows links outside the retired tree.
-uint64_t FtsFileOwner::DirectoryBytes(const std::filesystem::path &directory,
-                                      std::error_code &error) {
+uint64_t FtsFileOwner::DirectoryBytes(
+    const std::filesystem::path &directory, std::error_code &error,
+    const std::unordered_set<std::string> &excluded) {
   uint64_t total = 0;
   for (std::filesystem::recursive_directory_iterator it(directory, error), end;
        !error && it != end; it.increment(error)) {
+    if (!excluded.empty() && excluded.count(it->path().u8string())) {
+      it.disable_recursion_pending();
+      continue;
+    }
     const auto type = it->symlink_status(error);
     if (error == std::errc::no_such_file_or_directory) {
       // Background compaction can release files from a live RocksDB source.
@@ -116,6 +122,50 @@ void FtsFileOwner::preserve() noexcept {
 void FtsFileOwner::retire() noexcept {
   std::lock_guard lock(queue_->mutex_);
   retire_locked();
+}
+
+void FtsFileOwner::retire_from_disk() {
+  const auto &entry = entry_.front();
+  std::unordered_set<std::string> excluded;
+  {
+    std::lock_guard lock(queue_->mutex_);
+    if (file_bytes_ != 0) {
+      retire_locked();
+      return;
+    }
+    if (entry.directory) {
+      // A pinned or pending child may already be charged independently.
+      // Leave its charge in place until that child's own unlink succeeds.
+      auto exclude = [&](const Entry &child) {
+        if (child.bytes && ContainsPath(entry.path, child.path)) {
+          excluded.insert(child.path);
+        }
+      };
+      for (const auto &item : queue_->owners_) {
+        const auto *owner = item.second.identity;
+        if (owner->remove_.load()) {
+          exclude(owner->entry_.front());
+        }
+      }
+      for (const auto &child : queue_->pending_) {
+        exclude(child);
+      }
+      for (const auto &child : queue_->removing_) {
+        exclude(child);
+      }
+    }
+  }
+  const auto path = ailego::FileHelper::PathFromUtf8(entry.path);
+  std::error_code error;
+  const auto bytes = entry.directory ? DirectoryBytes(path, error, excluded)
+                                     : std::filesystem::file_size(path, error);
+  if (!error) {
+    register_bytes(bytes, Charge::kRetiredOnly);
+  } else if (error != std::errc::no_such_file_or_directory) {
+    LOG_WARN("Cannot measure retired path %s: %s", entry.path.c_str(),
+             error.message().c_str());
+  }
+  retire();
 }
 
 void FtsFileOwner::retire_locked() noexcept {

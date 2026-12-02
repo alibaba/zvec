@@ -260,8 +260,11 @@ Result<FtsRun::Ptr> FtsRun::WriteFields(
   }
   descriptor.metadata_digest = published->reader->metadata_digest();
   auto run = OpenFile(path, std::move(published->reader), segment_id, block_id,
-                      descriptor, std::move(published->owner));
+                      descriptor, published->owner);
   if (!run) {
+    published->owner->register_bytes(descriptor.file_size,
+                                     FtsFileOwner::Charge::kRetiredOnly);
+    published->owner.reset();
     retirement->retry();
     return run;
   }

@@ -397,6 +397,15 @@ Result<FtsIndexer::Ptr> FtsIndexer::AttachCustomReader(
     const CustomTarget &target, const FieldSchemaPtrList &fields,
     const std::string &path, fts::FtsFileOwner::Pointer owner,
     fts::FtsContainerReader::Pointer container, bool candidate) {
+  std::error_code error;
+  const auto bytes =
+      std::filesystem::file_size(ailego::FileHelper::PathFromUtf8(path), error);
+  if (error) {
+    return tl::make_unexpected(Status{
+        StatusCode::UNAVAILABLE,
+        "Cannot stat sealed FTS file: " + path + ": " + error.message()});
+  }
+  owner->register_bytes(bytes, fts::FtsFileOwner::Charge::kRetiredOnly);
   const auto &base = *target.block.fts_base_;
   const auto &metadata = container->metadata();
   if (metadata.parent_row_begin || base.generation == 0 ||
@@ -441,16 +450,6 @@ Result<FtsIndexer::Ptr> FtsIndexer::AttachCustomReader(
     }
     result->indexers_.emplace(persisted.name, std::move(indexer));
   }
-  std::error_code error;
-  const auto bytes =
-      std::filesystem::file_size(ailego::FileHelper::PathFromUtf8(path), error);
-  if (error) {
-    return tl::make_unexpected(Status{
-        StatusCode::UNAVAILABLE,
-        "Cannot stat sealed FTS file: " + path + ": " + error.message()});
-  }
-  result->file_owner_->register_bytes(bytes,
-                                      fts::FtsFileOwner::Charge::kRetiredOnly);
   return result;
 }
 

@@ -163,6 +163,40 @@ TEST_F(FtsReaderTest, ReopenedMinimumLengthStillCoversOlderRows) {
   EXPECT_GE((*term)->max_score(1), scorer->score(1, 1, 1));
 }
 
+TEST_F(FtsReaderTest, OnlyPackedPostingsRetainTheRocksDbValue) {
+  ASSERT_TRUE(legacy_->insert("text", 0, "word other word").ok());
+  ASSERT_TRUE(legacy_->insert("text", 2, "word").ok());
+  ASSERT_TRUE(legacy_->flush().ok());
+  auto column = legacy_->get("text");
+  auto *ctx = column->ctx();
+  auto reader = LegacyFtsReader::Create(
+      {ctx, nullptr, column->postings_cf(), column->positions_cf()},
+      std::make_shared<BM25Scorer>());
+  ASSERT_TRUE(reader);
+  for (bool packed : {false, true}) {
+    SCOPED_TRACE(packed);
+    if (packed) {
+      ASSERT_TRUE(legacy_->seal("text").ok());
+    }
+    auto value = std::make_shared<rocksdb::PinnableSlice>();
+    ASSERT_TRUE(
+        ctx->db_
+            ->Get(ctx->read_opts_, column->postings_cf(), "word", value.get())
+            .ok());
+    std::weak_ptr<rocksdb::PinnableSlice> pin = value;
+    auto term = (*reader)->decode("word", std::move(value));
+    ASSERT_TRUE(term && *term);
+    EXPECT_EQ(!packed, pin.expired());
+    auto posting = (*term)->postings();
+    ASSERT_TRUE(posting);
+    term->reset();
+    EXPECT_EQ(0u, (*posting)->next().value());
+    EXPECT_EQ(2u, (*posting)->next().value());
+    posting->reset();
+    EXPECT_TRUE(pin.expired());
+  }
+}
+
 TEST_F(FtsReaderTest, RepeatedPhraseTermsShareStorageAndAdvanceIndependently) {
   auto column = legacy_->get("text");
   // A valid 128 KiB posting fits on its own, but charging it per occurrence

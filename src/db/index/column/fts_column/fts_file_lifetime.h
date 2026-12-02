@@ -23,6 +23,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <zvec/db/status.h>
 
 namespace zvec::fts {
@@ -44,13 +45,16 @@ class FtsFileOwner {
   // Only call after a new authoritative version no longer references this
   // generation. Actual removal waits for every reader/range/snapshot pin.
   void retire() noexcept;
+  // Measure abandoned output on the maintenance thread before queuing removal.
+  void retire_from_disk();
   // Register once the immutable file size is known, including on reopen.
   // A sealed generation can only release disk space through retirement.
   enum class Charge { kIncludeUncheckpointed, kRetiredOnly };
   void register_bytes(uint64_t bytes,
                       Charge charge = Charge::kIncludeUncheckpointed);
-  static uint64_t DirectoryBytes(const std::filesystem::path &directory,
-                                 std::error_code &error);
+  static uint64_t DirectoryBytes(
+      const std::filesystem::path &directory, std::error_code &error,
+      const std::unordered_set<std::string> &excluded = {});
 
  private:
   friend class FtsRetirementQueue;

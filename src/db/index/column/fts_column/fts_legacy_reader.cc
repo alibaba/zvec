@@ -365,25 +365,24 @@ Result<FtsReadTerm::Ptr> LegacyFtsReader::decode(
   auto term = std::make_shared<Term>();
   term->owner_ = shared_from_this();
   term->key_ = make_doc_term_key(key, 0);
-  term->value_ = std::move(value);
-  if (BitPackedPostingList::is_bitpacked_format(term->value_->data(),
-                                                term->value_->size())) {
+  if (BitPackedPostingList::is_bitpacked_format(value->data(), value->size())) {
     // The historical iterator trusts block offsets and bit widths. Validate
     // those bounds before exposing any cursor to its unchecked SIMD decoder.
-    auto status = ValidatePacked(
-        std::string_view(term->value_->data(), term->value_->size()));
+    auto status =
+        ValidatePacked(std::string_view(value->data(), value->size()));
     if (!status.ok()) {
       return tl::make_unexpected(status);
     }
     BitPackedPostingIterator iterator;
-    if (iterator.open(term->value_->data(), term->value_->size()) != 0) {
+    if (iterator.open(value->data(), value->size()) != 0) {
       return tl::make_unexpected(Corrupt());
     }
     term->df_ = iterator.cost();
     term->maximum_ = iterator.max_score();
+    term->value_ = std::move(value);
   } else {
-    auto *bitmap = roaring_bitmap_portable_deserialize_safe(
-        term->value_->data(), term->value_->size());
+    auto *bitmap =
+        roaring_bitmap_portable_deserialize_safe(value->data(), value->size());
     if (!bitmap) {
       return tl::make_unexpected(Corrupt());
     }

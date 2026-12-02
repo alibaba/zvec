@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/db/collection.h>
@@ -39,10 +40,13 @@ TEST(FtsRecoveryCleanupTest, ReadOnlyPreservesAndWritableRetiresKnownOrphans) {
   collection->reset();
   auto manager = VersionManager::Recovery(root);
   ASSERT_TRUE(manager.has_value());
-  auto committed = (*manager)->get_current_version();
-  ASSERT_TRUE((*manager)->commit(committed).ok());
-  const auto segment =
-      FileHelper::MakeSegmentPath(root, committed.writing_segment_meta()->id());
+  std::string segment;
+  {
+    auto committed = (*manager)->get_current_version();
+    ASSERT_TRUE((*manager)->commit(committed).ok());
+    segment = FileHelper::MakeSegmentPath(
+        root, committed.writing_segment_meta()->id());
+  }
   const auto custom = FileHelper::MakeCustomFtsPath(segment, 999, 1, {});
   const auto scratch = segment + "/.fts-tmp/interrupted-job";
   ASSERT_TRUE(std::filesystem::create_directories(scratch));
@@ -73,9 +77,19 @@ TEST(FtsRecoveryCleanupTest, ReadOnlyPreservesAndWritableRetiresKnownOrphans) {
   // A reader from an earlier manager keeps its file alive across reopen.
   auto pinned = (*manager)->fts_retirement()->track(custom, false, false);
   const auto retired_segment = root + "/999";
-  ASSERT_TRUE(std::filesystem::create_directory(retired_segment));
+  ASSERT_TRUE(std::filesystem::create_directories(retired_segment + "/nested"));
+  const auto sealed = FileHelper::MakeCustomFtsPath(retired_segment, 42, 1, {});
+  ASSERT_TRUE(std::ofstream(sealed).put('a'));
+  std::filesystem::resize_file(sealed, 4096);
+  ASSERT_TRUE(std::ofstream(retired_segment + "/nested/other").put('b'));
   auto directory_pin =
       (*manager)->fts_retirement()->track(retired_segment, true, false);
+  auto files_queue = (*manager)->fts_retirement();
+  const auto baseline = files_queue->retired_bytes();
+  // A previous optimize already retired the sealed file held by a query.
+  auto sealed_pin = files_queue->track(sealed, false, false);
+  sealed_pin->register_bytes(4096, fts::FtsFileOwner::Charge::kRetiredOnly);
+  sealed_pin->retire();
   auto readonly = Collection::Open(root, CollectionOptions{true, true});
   ASSERT_TRUE(readonly.has_value()) << readonly.error().message();
   ASSERT_TRUE((*readonly)->close().ok());
@@ -98,8 +112,13 @@ TEST(FtsRecoveryCleanupTest, ReadOnlyPreservesAndWritableRetiresKnownOrphans) {
     EXPECT_TRUE(std::filesystem::exists(path)) << path;
   }
   EXPECT_TRUE(std::filesystem::exists(retired_segment));
+  EXPECT_EQ(baseline + 4097, files_queue->retired_bytes());
+  sealed_pin.reset();
+  files_queue->retry();
+  EXPECT_EQ(baseline + 1, files_queue->retired_bytes());
   directory_pin.reset();
   ASSERT_TRUE((*writable)->flush().ok());
+  EXPECT_EQ(baseline, files_queue->retired_bytes());
   EXPECT_FALSE(std::filesystem::exists(retired_segment));
   pinned.reset();
   ASSERT_TRUE((*writable)->close().ok());

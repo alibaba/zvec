@@ -2296,27 +2296,34 @@ Status CollectionImpl::commit_column_change(
   const auto old_version = version_manager_->get_current_version();
   Version candidate = old_version;
   std::vector<Segment::PreparedColumnChange> prepared;
+  bool preserve_outputs = false;
+  auto finish = ailego::ScopeGuard::Make([&] {
+    for (const auto &copy : prepared) {
+      if (preserve_outputs) {
+        copy.files->preserve();
+      } else {
+        copy.files->retire_from_disk();
+      }
+    }
+  });
   for (const auto &source : segment_manager_->get_segments()) {
     auto copy = source->prepare_column_change(allocate_segment_id(), change);
     if (!copy) {
       return copy.error();
     }
+    prepared.push_back(std::move(*copy));
     auto status = candidate.remove_persisted_segment_meta(source->id());
     CHECK_RETURN_STATUS(status);
-    status = candidate.add_persisted_segment_meta(copy->segment->meta());
+    status =
+        candidate.add_persisted_segment_meta(prepared.back().segment->meta());
     CHECK_RETURN_STATUS(status);
-    prepared.push_back(std::move(*copy));
   }
   candidate.set_schema(*new_schema);
   auto old_writer = writing_segment_;
   auto status = commit_schema_change_with_new_writing_segment(
       new_schema, old_writer, old_version, &candidate,
       old_writer->meta()->min_doc_id());
-  if (status.ok() || version_manager_->requires_recovery()) {
-    for (const auto &copy : prepared) {
-      copy.files->preserve();
-    }
-  }
+  preserve_outputs = status.ok() || version_manager_->requires_recovery();
   return status;
 }
 
@@ -3289,7 +3296,7 @@ void CollectionImpl::cleanup_orphan_segment_dirs(const Version &version) {
     auto orphan_path = ailego::FileHelper::PathJoin(path_, name);
     auto owner =
         version_manager_->fts_retirement()->track(orphan_path, true, true);
-    owner->retire();
+    owner->retire_from_disk();
     LOG_WARN("Recovery retired unreferenced segment directory: path=%s",
              orphan_path.c_str());
   }

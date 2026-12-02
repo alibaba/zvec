@@ -52,6 +52,7 @@ Result<PublishedFtsContainer> PublishFtsContainer(
   auto owner = retirement->track(path, false, true);
   // A preparation failure must discard its private output on the writer.
   auto discard = [&](const Status &error) {
+    owner->retire_from_disk();
     owner.reset();
     retirement->retry();
     return tl::make_unexpected(error);

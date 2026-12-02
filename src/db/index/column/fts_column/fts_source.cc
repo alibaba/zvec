@@ -521,8 +521,9 @@ Result<std::optional<FtsSourceTerm>> LegacyTerms::next() {
   if (!packed && (!key.empty() || !positions_)) {
     return tl::make_unexpected(status_ = Corrupt());
   }
-  // Both the streamed dictionary key and decoded posting pin this iterator.
-  // next() leaves its slices in place if either outlives the current head.
+  // The streamed dictionary key and any zero-copy packed posting pin this
+  // iterator. next() leaves its slices in place if either outlives the current
+  // head.
   pin_->value.PinSlice(iterator->value(), nullptr);
   auto value = std::shared_ptr<rocksdb::PinnableSlice>(pin_, &pin_->value);
   auto reader = source_->reader_->decode(

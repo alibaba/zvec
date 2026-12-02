@@ -304,6 +304,23 @@ TEST_P(FtsSegmentPublicationTest, ColumnChangeCopiesLegacyFtsFieldNames) {
   auto hits = copy->segment->fts_search("text", fts::TermNode("beta"), {});
   ASSERT_TRUE(hits) << hits.error().message();
   EXPECT_EQ(hits->size(), 2u);
+
+  const auto failed_path = FileHelper::MakeSegmentPath(path_, 72);
+  auto retirement = versions_->fts_retirement();
+  const auto before = retirement->retired_bytes();
+  auto failed = segment_->prepare_column_change(72, [](Segment *) {
+    return Status::InternalError("injected column-change failure");
+  });
+  ASSERT_FALSE(failed);
+  ASSERT_EQ("injected column-change failure", failed.error().message());
+  std::error_code error;
+  const auto bytes = fts::FtsFileOwner::DirectoryBytes(failed_path, error);
+  ASSERT_FALSE(error) << error.message();
+  ASSERT_GT(bytes, 0u);
+  EXPECT_EQ(before + bytes, retirement->retired_bytes());
+  retirement->retry();
+  EXPECT_EQ(before, retirement->retired_bytes());
+  EXPECT_FALSE(std::filesystem::exists(failed_path));
 }
 
 TEST_P(FtsSegmentPublicationTest,

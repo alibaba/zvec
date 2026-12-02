@@ -553,6 +553,10 @@ TEST_F(FtsGenerationTest, RunSealChecksTemporaryBudgetAndSourceOrder) {
   auto second = fts::FtsRun::Write(path_, false, 3, 7, 3, sources, retirement,
                                    read_budget, writer);
   ASSERT_TRUE(first && second);
+  EXPECT_EQ(
+      (*first)->descriptor().file_size + (*second)->descriptor().file_size,
+      retirement->uncheckpointed_bytes());
+  EXPECT_EQ(0u, retirement->retired_bytes());
   auto single = FtsIndexer::PrepareRunSeal(target(), fields_, **first, writer,
                                            retirement, {}, 1);
   ASSERT_FALSE(single);
@@ -728,12 +732,61 @@ TEST_F(FtsGenerationTest, FailedPublicationKeepsSourceWritableAndRetryable) {
   }
 }
 
+TEST_F(FtsGenerationTest, FailedPublishedContainerIsChargedUntilUnlink) {
+  for (bool fail_sync : {false, true}) {
+    SCOPED_TRACE(fail_sync);
+    bool allow_remove = false;
+    auto files = fts::FtsRetirementQueue::Create([&](const std::string &) {
+      return allow_remove ? Status::OK()
+                          : Status::InternalError("unlink failed");
+    });
+    std::string output;
+    auto candidate = source_->prepare_custom(
+        target(), fields_, files, [&](auto stage, const std::string &path) {
+          if (stage == DurableFile::Stage::kDirectorySync) {
+            output = path;
+            if (fail_sync) {
+              return Status::InternalError("directory sync failed");
+            }
+            // Force the subsequent container open to fail after rename.
+            std::ofstream(path, std::ios::binary) << "invalid container";
+          }
+          return Status::OK();
+        });
+    ASSERT_FALSE(candidate);
+    ASSERT_TRUE(std::filesystem::exists(output));
+    auto bytes = std::filesystem::file_size(output);
+    ASSERT_GT(bytes, 0u);
+    EXPECT_EQ(bytes, files->retired_bytes());
+    EXPECT_EQ(0u, files->uncheckpointed_bytes());
+    EXPECT_EQ(0u, files->retry());
+    EXPECT_EQ(bytes, files->retired_bytes());
+    allow_remove = true;
+    EXPECT_EQ(1u, files->retry());
+    EXPECT_EQ(0u, files->retired_bytes());
+    EXPECT_FALSE(std::filesystem::exists(output));
+  }
+}
+
 TEST_F(FtsGenerationTest, ReaderSetupFailureDiscardsPublishedOutput) {
   std::vector<std::string> removed;
+  bool allow_remove = false;
   auto files = fts::FtsRetirementQueue::Create([&](const std::string &path) {
     removed.push_back(path);
-    return Status::OK();
+    return allow_remove ? Status::OK() : Status::InternalError("unlink failed");
   });
+  auto check_cleanup = [&] {
+    ASSERT_EQ(1u, removed.size());
+    const auto path = removed.front();
+    EXPECT_EQ(std::filesystem::file_size(path), files->retired_bytes());
+    EXPECT_EQ(0u, files->uncheckpointed_bytes());
+    allow_remove = true;
+    EXPECT_EQ(1u, files->retry());
+    EXPECT_EQ(0u, files->retired_bytes());
+    EXPECT_FALSE(std::filesystem::exists(path));
+    removed.clear();
+    allow_remove = false;
+  };
   auto sealed = source_->prepare_custom(target(), fields_, files);
   ASSERT_TRUE(sealed);
   auto source = (*sealed)->open_source("title", 3, {}, workspace_);
@@ -748,8 +801,7 @@ TEST_F(FtsGenerationTest, ReaderSetupFailureDiscardsPublishedOutput) {
       },
       files, files->read_budget(), UINT64_MAX);
   ASSERT_FALSE(bad_run);
-  ASSERT_EQ(1u, removed.size());
-  EXPECT_FALSE(std::filesystem::exists(removed.back()));
+  ASSERT_NO_FATAL_FAILURE(check_cleanup());
 
   auto snapshot = source_->capture_mutable(target(), fields_);
   ASSERT_TRUE(snapshot);
@@ -763,8 +815,7 @@ TEST_F(FtsGenerationTest, ReaderSetupFailureDiscardsPublishedOutput) {
       },
       {});
   ASSERT_FALSE(bad_generation);
-  ASSERT_EQ(2u, removed.size());
-  EXPECT_FALSE(std::filesystem::exists(removed.back()));
+  ASSERT_NO_FATAL_FAILURE(check_cleanup());
   EXPECT_EQ(0u, files->pending());
 }
 

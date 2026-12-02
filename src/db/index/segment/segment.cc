@@ -4049,6 +4049,11 @@ Result<Segment::PreparedColumnChange> SegmentImpl::prepare_column_change(
   }
   auto owner =
       version_manager_->fts_retirement()->track(destination, true, true);
+  AILEGO_DEFER([&] {
+    if (owner) {
+      owner->retire_from_disk();
+    }
+  });
   auto metadata = std::make_shared<SegmentMeta>(*segment_meta_);
   metadata->set_id(target);
   metadata->remove_writing_forward_block();
