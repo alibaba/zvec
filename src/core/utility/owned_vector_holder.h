@@ -13,11 +13,11 @@
 // limitations under the License.
 #pragma once
 
+#include <cstring>
 #include <limits>
 #include <memory>
-#include <string>
-#include <vector>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
+#include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_holder.h>
 #include "stable_vector_holder.h"
@@ -43,7 +43,7 @@ class OwnedVectorHolder final : public IndexHolder, public StableVectorHolder {
     auto snapshot =
         std::shared_ptr<OwnedVectorHolder>(new OwnedVectorHolder(*source));
     auto &storage = *snapshot->storage_;
-    storage.values.reserve(count * bytes);
+    storage.values.resize_or_throw(count * bytes);
     storage.keys.reserve(count);
     auto iter = source->create_iterator();
     if (!iter) return IndexError_Runtime;
@@ -55,7 +55,8 @@ class OwnedVectorHolder final : public IndexHolder, public StableVectorHolder {
       const void *data = iter->data();
       if (iter->status() != 0) return iter->status();
       if (!data) return IndexError_ReadData;
-      storage.values.append(static_cast<const char *>(data), bytes);
+      std::memcpy(storage.values.data() + storage.keys.size() * bytes, data,
+                  bytes);
       storage.keys.push_back(key);
     }
     if (iter->status() != 0) return iter->status();
@@ -92,7 +93,8 @@ class OwnedVectorHolder final : public IndexHolder, public StableVectorHolder {
 
  private:
   struct Storage {
-    ailego::BudgetedString values;
+    // Register the snapshot so its resident pages can be reconciled with RSS.
+    ailego::BudgetedMappedBuffer values;
     ailego::BudgetedVector<uint64_t> keys;
   };
 
@@ -101,7 +103,8 @@ class OwnedVectorHolder final : public IndexHolder, public StableVectorHolder {
     Iterator(std::shared_ptr<const Storage> storage, size_t element_size)
         : storage_(std::move(storage)), element_size_(element_size) {}
     const void *data() const override {
-      return storage_->values.data() + position_ * element_size_;
+      return is_valid() ? storage_->values.data() + position_ * element_size_
+                        : nullptr;
     }
     bool is_valid() const override {
       return position_ < storage_->keys.size();
