@@ -138,7 +138,12 @@ Status IDMap::multi_get(const std::vector<std::string> &keys,
                         std::vector<uint64_t> *doc_ids) const {
   if (keys.empty()) {
     doc_ids->clear();
-    return Status::InvalidArgument();
+    return Status::OK();
+  }
+  if (keys.size() == 1) {
+    doc_ids->resize(1);
+    has(keys.front(), &doc_ids->front());
+    return Status::OK();
   }
 
   std::vector<rocksdb::Slice> slice_keys(keys.begin(), keys.end());
@@ -163,7 +168,12 @@ Status IDMap::multi_get(const std::vector<std::string> &keys,
       LOG_ERROR("Failed to get key[%s] from IDMap[%s], code[%d], reason[%s]",
                 keys[i].c_str(), working_dir_.c_str(), statuses[i].code(),
                 statuses[i].ToString().c_str());
-      return Status::InternalError();
+      // Fetch treats failed point reads as missing and keeps the other keys.
+      // Retry all keys because a failed batch can leave a partial result.
+      for (size_t j = 0; j < keys.size(); ++j) {
+        has(keys[j], &(*doc_ids)[j]);
+      }
+      return Status::OK();
     }
   }
 

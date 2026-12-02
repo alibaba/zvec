@@ -356,7 +356,6 @@ class SegmentImpl : public Segment,
   struct FetchProjection {
     std::vector<std::string> columns;
     std::shared_ptr<arrow::Schema> schema;
-    uint64_t generation{0};
   };
   bool build_fetch_projection(
       const std::optional<std::vector<std::string>> &output_fields,
@@ -453,7 +452,6 @@ class SegmentImpl : public Segment,
   std::string seg_path_;
   CollectionSchema::Ptr collection_schema_;
   mutable std::shared_ptr<const FetchProjection> default_fetch_projection_;
-  std::atomic<uint64_t> fetch_projection_generation_{0};
   SegmentMeta::Ptr segment_meta_;
   VersionManager::Ptr version_manager_;
   SegmentOptions options_;
@@ -1204,25 +1202,20 @@ bool SegmentImpl::build_fetch_projection(
 
 std::shared_ptr<const SegmentImpl::FetchProjection>
 SegmentImpl::default_fetch_projection() const {
-  const auto generation =
-      fetch_projection_generation_.load(std::memory_order_acquire);
+  // Fetch holds seg_mtx_ shared and schema changes invalidate under its
+  // exclusive lock. Concurrent readers can publish equivalent projections.
   auto cached = std::atomic_load_explicit(&default_fetch_projection_,
                                           std::memory_order_acquire);
-  if (cached && cached->generation == generation) return cached;
+  if (cached) return cached;
   auto built = std::make_shared<FetchProjection>();
   if (!build_fetch_projection(std::nullopt, *built)) return nullptr;
-  built->generation = generation;
   std::shared_ptr<const FetchProjection> result = std::move(built);
-  if (generation ==
-      fetch_projection_generation_.load(std::memory_order_acquire)) {
-    std::atomic_store_explicit(&default_fetch_projection_, result,
-                               std::memory_order_release);
-  }
+  std::atomic_store_explicit(&default_fetch_projection_, result,
+                             std::memory_order_release);
   return result;
 }
 
 void SegmentImpl::invalidate_fetch_projection() {
-  fetch_projection_generation_.fetch_add(1, std::memory_order_acq_rel);
   std::atomic_store_explicit(&default_fetch_projection_,
                              std::shared_ptr<const FetchProjection>{},
                              std::memory_order_release);

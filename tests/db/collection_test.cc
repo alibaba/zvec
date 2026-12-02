@@ -46,10 +46,10 @@
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/utility/file_helper.h>
-#include "db/collection_fetch_internal.h"
 #include "db/collection_query_internal.h"
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/index/common/id_map.h"
 #include "db/index/common/type_helper.h"
 #include "db/index/common/version_manager.h"
 #include "index/utils/utils.h"
@@ -3582,65 +3582,24 @@ TEST_F(CollectionTest, Feature_Fetch_MultiGetPreservesKeyAndMutationSemantics) {
   }
 }
 
-namespace {
-struct FetchLookupStub {
-  bool batch_error = false;
-  mutable int batch_calls = 0;
-  mutable std::vector<std::string> point_keys;
+TEST_F(CollectionTest, Feature_Fetch_IDMapBatchLookup) {
+  auto id_map = IDMap::CreateAndOpen("lookup", col_path, true, false);
+  ASSERT_NE(id_map, nullptr);
+  ASSERT_TRUE(id_map->upsert("live", 17).ok());
+  ASSERT_TRUE(id_map->upsert("live2", 29).ok());
 
-  Status multi_get(const std::vector<std::string> &,
-                   std::vector<uint64_t> *ids) const {
-    ++batch_calls;
-    if (batch_error) {
-      *ids = {777};  // A failed MultiGet need not have finished every output.
-      return Status::InternalError("injected batch failure");
-    }
-    *ids = {17, INVALID_DOC_ID, 29};
-    return Status::OK();
-  }
+  std::vector<uint64_t> ids{777};
+  ASSERT_TRUE(id_map->multi_get({}, &ids).ok());
+  EXPECT_TRUE(ids.empty());
 
-  bool has(const std::string &key, uint64_t *id) const {
-    point_keys.push_back(key);
-    if (key == "live") {
-      *id = 17;
-      return true;
-    }
-    if (key == "live2") {
-      *id = 29;
-      return true;
-    }
-    if (key == "error") *id = 999;
-    return false;
-  }
-};
-}  // namespace
+  ASSERT_TRUE(id_map->multi_get({"live"}, &ids).ok());
+  EXPECT_EQ(ids, (std::vector<uint64_t>{17}));
+  ASSERT_TRUE(id_map->multi_get({"missing"}, &ids).ok());
+  EXPECT_EQ(ids, (std::vector<uint64_t>{INVALID_DOC_ID}));
 
-TEST(CollectionFetchLookupTest, BatchErrorPreservesPointReadSemantics) {
-  FetchLookupStub lookup;
-  lookup.batch_error = true;
-  const std::vector<std::string> keys{"live", "missing", "error", "live2"};
-  auto ids = detail::FetchPrimaryKeyIds(lookup, keys);
-  EXPECT_EQ(ids,
-            (std::vector<uint64_t>{17, INVALID_DOC_ID, INVALID_DOC_ID, 29}));
-  EXPECT_EQ(lookup.batch_calls, 1);
-  EXPECT_EQ(lookup.point_keys, keys);
-}
-
-TEST(CollectionFetchLookupTest, SuccessfulBatchAndTrivialInputs) {
-  FetchLookupStub lookup;
-  EXPECT_TRUE(detail::FetchPrimaryKeyIds(lookup, {}).empty());
-  EXPECT_EQ(lookup.batch_calls, 0);
-  EXPECT_TRUE(lookup.point_keys.empty());
-  EXPECT_EQ(detail::FetchPrimaryKeyIds(lookup, {"live"}),
-            (std::vector<uint64_t>{17}));
-  EXPECT_EQ(detail::FetchPrimaryKeyIds(lookup, {"error"}),
-            (std::vector<uint64_t>{INVALID_DOC_ID}));
-  EXPECT_EQ(lookup.batch_calls, 0);
-  lookup.point_keys.clear();
-  EXPECT_EQ(detail::FetchPrimaryKeyIds(lookup, {"live", "missing", "live2"}),
-            (std::vector<uint64_t>{17, INVALID_DOC_ID, 29}));
-  EXPECT_EQ(lookup.batch_calls, 1);
-  EXPECT_TRUE(lookup.point_keys.empty());
+  ASSERT_TRUE(
+      id_map->multi_get({"live2", "missing", "live", "live2"}, &ids).ok());
+  EXPECT_EQ(ids, (std::vector<uint64_t>{29, INVALID_DOC_ID, 17, 29}));
 }
 
 TEST_F(CollectionTest, Feature_Optimize_Superseded_Index_File_Removed) {

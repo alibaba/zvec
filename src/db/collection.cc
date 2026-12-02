@@ -38,7 +38,6 @@
 #include <zvec/db/reranker.h>
 #include <zvec/db/schema.h>
 #include <zvec/db/status.h>
-#include "db/collection_fetch_internal.h"
 #include "db/collection_query_internal.h"
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
@@ -2233,7 +2232,8 @@ Result<DocPtrMap> CollectionImpl::fetch(
       for (const auto *entry : entries) unique_keys.push_back(entry->first);
       lookup_keys = &unique_keys;
     }
-    const auto doc_ids = detail::FetchPrimaryKeyIds(*id_map_, *lookup_keys);
+    std::vector<uint64_t> doc_ids;
+    CHECK_RETURN_STATUS_EXPECTED(id_map_->multi_get(*lookup_keys, &doc_ids));
     for (size_t i = 0; i < entries.size(); ++i) {
       const uint64_t doc_id = doc_ids[i];
       if (doc_id == INVALID_DOC_ID || delete_store_->is_deleted(doc_id)) {
