@@ -599,13 +599,15 @@ rocksdb::Status collect_compaction_ranges(
 rocksdb::Status RocksdbContext::compact_cf(rocksdb::ColumnFamilyHandle *cf,
                                            bool for_seal) {
   rocksdb::CompactRangeOptions options;
-  auto s = db_->CompactRange(options, cf, nullptr, nullptr);
-  if (!s.ok()) {
-    return s;
+  if (for_seal) {
+    auto s = db_->CompactRange(options, cf, nullptr, nullptr);
+    if (!s.ok()) {
+      return s;
+    }
   }
 
   std::vector<CompactionRange> ranges;
-  s = collect_compaction_ranges(*db_, cf, for_seal, &ranges);
+  auto s = collect_compaction_ranges(*db_, cf, for_seal, &ranges);
   if (!s.ok() || ranges.empty()) {
     return s;
   }
