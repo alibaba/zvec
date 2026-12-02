@@ -6,6 +6,7 @@
 #include <atomic>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/core/framework/index_storage.h>
@@ -30,7 +31,9 @@ class ReusableReadScratch {
   ReusableReadScratch(const ReusableReadScratch &) = delete;
   ReusableReadScratch &operator=(const ReusableReadScratch &) = delete;
 
-  template <typename Allocate>
+  // Callers that already own page pins use optional admission for the cache
+  // bookkeeping as well as for their backing allocation.
+  template <bool CanReclaim = true, typename Allocate>
   Block acquire(size_t bytes, size_t alignment, bool deep_copy,
                 Allocate allocate) try {
     if (bytes > kMaxBytes) return allocate();
@@ -44,8 +47,8 @@ class ReusableReadScratch {
     static thread_local size_t next = 0;
     for (const auto &hit : recent) {
       if (hit.generation == generation_) {
-        return hit.entry->worker->acquire(hit.entry->worker, bytes, alignment,
-                                          deep_copy, allocate);
+        return hit.entry->worker->template acquire<CanReclaim>(
+            hit.entry->worker, bytes, alignment, deep_copy, allocate);
       }
     }
 
@@ -56,8 +59,8 @@ class ReusableReadScratch {
       if (entry.worker && entry.thread == thread) {
         recent[next++ % recent.size()] = {generation_, &entry};
         lock.unlock();
-        return entry.worker->acquire(entry.worker, bytes, alignment, deep_copy,
-                                     allocate);
+        return entry.worker->acquire<CanReclaim>(entry.worker, bytes, alignment,
+                                                 deep_copy, allocate);
       }
       if (!entry.worker && !empty) empty = &entry;
     }
@@ -71,9 +74,15 @@ class ReusableReadScratch {
     Block backing = allocate();
     const bool first = metadata_.bytes() == 0;
     try {
-      if (first) metadata_.add(sizeof(entries_));
+      if (first) {
+        if constexpr (CanReclaim) {
+          metadata_.add(sizeof(entries_));
+        } else {
+          metadata_.add_for_allocation<false>(sizeof(entries_), [] {});
+        }
+      }
       auto worker =
-          std::allocate_shared<Worker>(ailego::BudgetedAllocator<Worker>{});
+          std::allocate_shared<Worker>(ScratchAllocator<Worker, CanReclaim>{});
       // Optional owner registration may allocate. Keep the required backing
       // outside the worker until construction succeeds so refusal can return
       // it.
@@ -112,6 +121,11 @@ class ReusableReadScratch {
   }
 
  private:
+  template <typename T, bool CanReclaim>
+  using ScratchAllocator =
+      std::conditional_t<CanReclaim, ailego::BudgetedAllocator<T>,
+                         ailego::OptionalBudgetedAllocator<T>>;
+
   friend struct ReusableReadScratchTestPeer;
   class Worker : public ailego::EvictableBlockOwner {
     friend struct ReusableReadScratchTestPeer;
@@ -142,7 +156,7 @@ class ReusableReadScratch {
       return true;
     }
 
-    template <typename Allocate>
+    template <bool CanReclaim, typename Allocate>
     Block acquire(const std::shared_ptr<Worker> &self, size_t bytes,
                   size_t alignment, bool deep_copy, Allocate allocate) {
       std::unique_lock<std::mutex> lock(mutex_);
@@ -193,7 +207,7 @@ class ReusableReadScratch {
       if (index && !overflow_) {
         try {
           overflow_ = std::allocate_shared<Overflow>(
-              ailego::BudgetedAllocator<Overflow>{}, this);
+              ScratchAllocator<Overflow, CanReclaim>{}, this);
         } catch (const std::bad_alloc &) {
           // Required data already fits; optional pooling must not reject it.
           return replacement;

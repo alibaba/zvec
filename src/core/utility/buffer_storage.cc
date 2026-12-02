@@ -372,17 +372,25 @@ class BufferStorage : public IndexStorage {
 
       // Reserve only copied bytes. Optional admission avoids waiting for
       // reclaim while this chunk or earlier output blocks hold page pins.
-      std::shared_ptr<BatchArena> copy;
+      MemoryBlock copy;
       if (copy_bytes != 0) {
         if (page_refs > kResidentPages) return false;
-        copy = std::allocate_shared<BatchArena>(
-            ailego::OptionalBudgetedAllocator<BatchArena>{});
-        copy->resize_optional(copy_bytes, kArenaAlign);
+        const auto allocate = [&] {
+          auto arena = std::allocate_shared<BatchArena>(
+              ailego::OptionalBudgetedAllocator<BatchArena>{});
+          arena->resize_optional(copy_bytes, kArenaAlign);
+          return MemoryBlock::MakeSharedView(arena->data(), arena);
+        };
+        copy = ailego::MemoryLimitPool::get_instance().capacity()
+                   ? owner_->read_scratch_.acquire<false>(
+                         copy_bytes, kArenaAlign, /*deep_copy=*/false, allocate)
+                   : allocate();
+        copy.scratch_size_ = copy_bytes;
         for (size_t i = 0; i < count; ++i) {
           const size_t length = reads[i].length;
           auto &range = ranges[i];
           if (length == 0 || range.copy_offset == kMaxArenaBytes) continue;
-          range.data = static_cast<char *>(copy->data()) + range.copy_offset;
+          range.data = static_cast<char *>(copy.data_) + range.copy_offset;
           auto id = range.first_page;
           size_t offset = range.page_offset;
           for (size_t copied = 0; copied < length; ++id) {
@@ -403,7 +411,8 @@ class BufferStorage : public IndexStorage {
         }
         const auto &range = ranges[i];
         if (range.copy_offset != kMaxArenaBytes) {
-          *reads[i].block = MemoryBlock::MakeSharedView(range.data, copy);
+          *reads[i].block = copy.share_scratch_slice(
+              range.copy_offset, reads[i].length, /*deep_copy=*/false);
           continue;
         }
         owner_->buffer_pool_handle_->acquire_one(range.first_page);
