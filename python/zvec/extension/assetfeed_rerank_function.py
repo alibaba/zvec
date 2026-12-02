@@ -23,6 +23,9 @@ if TYPE_CHECKING:
     from ..model.schema import FieldSchema, VectorSchema
 
 
+_MAX_DOCUMENTS = 100
+
+
 class AssetFeedReRanker(AssetFeedFunctionBase, RerankFunction):
     """Re-ranker using the AssetFeed rerank API.
 
@@ -128,7 +131,11 @@ class AssetFeedReRanker(AssetFeedFunctionBase, RerankFunction):
         if not contents:
             raise ValueError("No documents to rerank")
 
-        items = self._call_rerank_api(query=self.query, documents=contents, top_n=topn)
+        # The API takes at most 100 documents per request; keep the first 100 retrieved.
+        contents = contents[:_MAX_DOCUMENTS]
+        items = self._call_rerank_api(
+            query=self.query, documents=contents, top_n=min(topn, len(contents))
+        )
         return [
             id_to_doc[doc_ids[item["index"]]]._replace(score=item["relevance_score"])
             for item in items

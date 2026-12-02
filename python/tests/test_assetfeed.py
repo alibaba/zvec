@@ -149,6 +149,20 @@ class TestAssetFeedReRanker:
         }
 
     @patch(URLOPEN)
+    def test_rerank_caps_documents_and_top_n(self, mock_urlopen):
+        mock_urlopen.return_value = _response(
+            {"results": [{"index": 99, "relevance_score": 0.5}]}
+        )
+        r = AssetFeedReRanker(query="q", rerank_field="content", api_key="k")
+        docs = [Doc(id=str(i), fields={"content": f"doc {i}"}) for i in range(150)]
+        results = r.rerank([docs], topn=500)
+
+        body = json.loads(mock_urlopen.call_args[0][0].data)
+        assert len(body["documents"]) == 100
+        assert body["top_n"] == 100
+        assert [d.id for d in results] == ["99"]
+
+    @patch(URLOPEN)
     def test_rerank_malformed_response(self, mock_urlopen):
         mock_urlopen.return_value = _response({"oops": 1})
         r = AssetFeedReRanker(query="q", rerank_field="content", api_key="k")
