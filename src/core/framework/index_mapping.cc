@@ -326,6 +326,7 @@ void IndexMapping::swap(IndexMapping &rhs) noexcept {
   swap(segments_, rhs.segments_);
   swap(index_size_, rhs.index_size_);
   swap(backing_file_size_, rhs.backing_file_size_);
+  swap(retry_footer_offset_, rhs.retry_footer_offset_);
   swap(retry_footer_, rhs.retry_footer_);
   swap(pending_truncate_size_, rhs.pending_truncate_size_);
   swap(file_, rhs.file_);
@@ -364,7 +365,7 @@ void IndexMapping::reset_mappings() {
   footer_ = nullptr;
   index_size_ = 0u;
   backing_file_size_ = 0u;
-  retry_footer_ = {};
+  retry_footer_offset_ = 0;
   segments_.clear();
   current_header_start_offset_ = 0;
   seg_meta_capacity_ = 0;
@@ -384,17 +385,14 @@ bool IndexMapping::read_footer(size_t offset, IndexFormat::MetaFooter *footer) {
   return file_.read(offset, footer, sizeof(*footer)) == sizeof(*footer);
 }
 
-void IndexMapping::capture_retry_footer() {
-  retry_footer_.capture(
-      current_header_start_offset_ + header_->meta_footer_offset,
-      [&](size_t offset, auto *footer) { return read_footer(offset, footer); });
-}
-
 int IndexMapping::check_backing_file() {
-  if (!retry_footer_.matches([&](size_t offset, auto *footer) {
-        return read_footer(offset, footer);
-      })) {
-    return IndexError_Busy;
+  if (retry_footer_offset_) {
+    IndexFormat::MetaFooter current;
+    if (!read_footer(retry_footer_offset_, &current))
+      return IndexError_ReadData;
+    if (std::memcmp(&current, &retry_footer_, sizeof(current)) != 0) {
+      return IndexError_Busy;
+    }
   }
   const size_t file_size = file_.size();
   if (file_size == backing_file_size_ ||
@@ -538,7 +536,7 @@ int IndexMapping::append_impl(const std::string &id, size_t size,
         });
         ret = flush_locked(true);
         published = ret == 0;
-        if (published) retry_footer_ = {};
+        if (published) retry_footer_offset_ = 0;
       }
     } catch (const std::bad_alloc &) {
       ret = IndexError_NoMemory;
@@ -560,7 +558,6 @@ int IndexMapping::append_impl(const std::string &id, size_t size,
       // as the logical cursor, which may be ahead of EOF in copy-on-write mode.
       pending_truncate_size_ = old_file_size;
       const int cleanup = discard_unpublished_tail();
-      if (retry_footer_.offset) capture_retry_footer();
       return cleanup == 0 ? ret : cleanup;
     }
   }
@@ -700,23 +697,78 @@ int IndexMapping::flush() {
   AILEGO_DEFER([&] {
     if (writable) backing_file_size_ = file_.size();
   });
-  // An interrupted private write can leave the file at the final size
-  // without publishing its directory. Another writer can reuse that tail.
-  const bool growing =
-      full_mode_ && copy_on_write_ &&
-      (retry_footer_.offset || backing_file_size_ < index_size_);
-  bool committed = false;
-  AILEGO_DEFER([&] {
-    if (growing && !committed) {
-      capture_retry_footer();
-    }
-  });
-  const int ret = flush_locked();
-  if (ret == 0) {
-    retry_footer_ = {};
-    committed = true;
+  // Capture the committed footer before extending or writing the file. Track
+  // our own writes below, including short writes, while we still hold the lock.
+  if (full_mode_ && copy_on_write_ && !retry_footer_offset_ &&
+      backing_file_size_ < index_size_) {
+    const size_t offset =
+        current_header_start_offset_ + header_->meta_footer_offset;
+    if (!read_footer(offset, &retry_footer_)) return IndexError_ReadData;
+    retry_footer_offset_ = offset;
   }
+  const int ret = flush_locked();
+  if (ret == 0) retry_footer_offset_ = 0;
   return ret;
+}
+
+size_t IndexMapping::write_directory_bytes(size_t offset, const void *data,
+                                           size_t length) {
+  const size_t written = file_.write(offset, data, length);
+  if (retry_footer_offset_ && offset <= retry_footer_offset_) {
+    const size_t prefix = retry_footer_offset_ - offset;
+    if (prefix < written) {
+      std::memcpy(&retry_footer_, static_cast<const uint8_t *>(data) + prefix,
+                  (std::min)(written - prefix, sizeof(retry_footer_)));
+    }
+  }
+  return written;
+}
+
+int IndexMapping::write_private_directory(size_t offset,
+                                          const MetaMapping &mapping,
+                                          bool expanding) {
+  const auto *data = reinterpret_cast<const uint8_t *>(mapping.header);
+  size_t length = mapping.length;
+  IndexFormat::MetaFooter old_footer;
+  ailego::BudgetedVector<uint8_t> backup;
+  const void *original = nullptr;
+  if (expanding) {
+    // A clean directory needs only its footer published. A private caller can
+    // also edit existing SegmentMeta in place, so compare the table itself.
+    const size_t footer_pos = mapping.header->meta_footer_offset;
+    uint8_t block[4096];
+    size_t pos = 0;
+    while (pos < footer_pos) {
+      const size_t n = (std::min)(sizeof(block), footer_pos - pos);
+      if (file_.read(offset + pos, block, n) != n) return IndexError_ReadData;
+      if (std::memcmp(data + pos, block, n) != 0) break;
+      pos += n;
+    }
+    offset += pos;
+    data += pos;
+    length -= pos;
+    if (pos == footer_pos) {
+      if (!read_footer(offset, &old_footer)) return IndexError_ReadData;
+      length = sizeof(old_footer);
+      original = &old_footer;
+    } else {
+      backup.resize(length);
+      if (file_.read(offset, backup.data(), length) != length) {
+        return IndexError_ReadData;
+      }
+      original = backup.data();
+    }
+  }
+
+  const size_t written = write_directory_bytes(offset, data, length);
+  if (written == length) return 0;
+  if (original && written &&
+      write_directory_bytes(offset, original, written) != written) {
+    LOG_ERROR("Failed to restore index directory at %zu", offset);
+  }
+  LOG_ERROR("Short write at index directory %zu: %zu of %zu bytes", offset,
+            written, length);
+  return IndexError_WriteData;
 }
 
 int IndexMapping::flush_locked(bool expanding) {
@@ -728,6 +780,7 @@ int IndexMapping::flush_locked(bool expanding) {
     return IndexError_TruncateFile;
   }
 
+  const bool defer_clean = expanding || (full_mode_ && copy_on_write_);
   for (auto iter = segments_.begin(); iter != segments_.end(); ++iter) {
     SegmentInfo &segment_info = iter->second;
     Segment *item = &segment_info.segment;
@@ -750,37 +803,15 @@ int IndexMapping::flush_locked(bool expanding) {
                 ailego::FileHelper::GetLastErrorString().c_str());
       return IndexError_WriteData;
     }
-    if (!expanding) item->reset_dirty();
+    if (!defer_clean) item->reset_dirty();
   }
 
   if (header_dirty_ && full_mode_ && copy_on_write_) {
-    ailego::BudgetedVector<uint8_t> original;
-    for (auto item : header_addr_map_) {
-      auto header_start_offset = item.first;
-      auto header = item.second.header;
-      if (expanding && header == header_) continue;
-      const size_t length = header->content_offset;
-      if (expanding) {
-        original.resize(length);
-        if (file_.read(header_start_offset, original.data(), length) !=
-            length) {
-          return IndexError_ReadData;
-        }
-      }
-      const size_t written = file_.write(header_start_offset, header, length);
-      if (written != length) {
-        // Undo just the written prefix before logging or unwinding.
-        const bool restored = !expanding || !written ||
-                              file_.write(header_start_offset, original.data(),
-                                          written) == written;
-        LOG_ERROR("Short write at index directory %zu: %zu of %zu bytes",
-                  static_cast<size_t>(header_start_offset), written, length);
-        if (!restored) {
-          LOG_ERROR("Failed to restore index directory at %zu",
-                    static_cast<size_t>(header_start_offset));
-        }
-        return IndexError_WriteData;
-      }
+    for (const auto &item : header_addr_map_) {
+      if (expanding && item.second.header == header_) continue;
+      const int status =
+          write_private_directory(item.first, item.second, expanding);
+      if (status != 0) return status;
     }
   } else if (header_dirty_) {
     for (auto item : header_addr_map_) {
@@ -794,10 +825,13 @@ int IndexMapping::flush_locked(bool expanding) {
       }
     }
   }
-  if (expanding) {
-    // An aborted expansion can discard the tail containing these writes.
-    // Keep the flags set until the directory link has been published.
-    for (auto &entry : segments_) entry.second.segment.reset_dirty();
+  // Until publication succeeds another opener can reclaim the tail. Retain
+  // private data for replay even if its first write completed successfully.
+  if (defer_clean) {
+    for (auto &entry : segments_) {
+      auto &segment = entry.second.segment;
+      if (segment.data()) segment.reset_dirty();
+    }
   }
   header_dirty_ = false;
   return 0;

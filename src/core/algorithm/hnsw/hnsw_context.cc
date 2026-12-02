@@ -88,6 +88,28 @@ int HnswContext::init(ContextType type) {
   return 0;
 }
 
+int HnswContext::prepare_insertion(bool replayable) try {
+  if (insertion_slot_.empty()) insertion_slot_.emplace_back();
+  insertion_slot_.front().replayable = replayable;
+  return prepare_neighbor_write();
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+}
+
+int HnswContext::prepare_neighbor_write() try {
+  if (neighbor_write_slot_.empty()) {
+    PendingNeighbors scratch;
+    neighbor_write_slot_ =
+        scratch.extract(scratch.try_emplace(NeighborKey{}).first);
+  }
+  // A full replacement may originate at any level of this context's graph.
+  neighbor_write_slot_.mapped().reserve(
+      std::max(entity_->l0_neighbor_cnt(), entity_->upper_neighbor_cnt()));
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+}
+
 int HnswContext::update(const ailego::Params &params) {
   auto update_visit_filter_param = [&]() {
     bool need_update = false;

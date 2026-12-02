@@ -2410,8 +2410,14 @@ bool VecBufferPool::read_range_bypass(size_t file_offset, size_t length,
     // F_NOCACHE (macOS) and ordinary file handles do not impose O_DIRECT's
     // alignment restriction. They can copy even partial pages straight out.
     const bool needs_alignment = requires_aligned_io();
+    // A borrowed batch already owns its destination page. A clipped final
+    // page can use buffered I/O directly without reserving another page
+    // while other batch pages are pinned.
+    const bool buffered_tail = needs_alignment && within_page == 0 &&
+                               copy_size < kVectorPageSize &&
+                               page_offset + copy_size == readable_file_end();
     bool direct_destination =
-        !needs_alignment ||
+        !needs_alignment || buffered_tail ||
         (within_page == 0 && copy_size == kVectorPageSize &&
          reinterpret_cast<uintptr_t>(buffer + copied) % kVectorPageSize == 0);
     bool claimed = false;
@@ -2445,7 +2451,7 @@ bool VecBufferPool::read_range_bypass(size_t file_offset, size_t length,
         continue;
       }
     }
-    int read_fd = fd_;
+    int read_fd = buffered_tail ? meta_fd_ : fd_;
     if (!writable_ && !direct_destination &&
         (!cache_enabled() || PrepareReadScratch(scratch, 1) == 0)) {
       // The buffered descriptor was verified against the data descriptor

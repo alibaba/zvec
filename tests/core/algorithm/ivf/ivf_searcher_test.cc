@@ -14,9 +14,11 @@
 #include "ivf_searcher.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <iostream>
+#include <new>
 #include <random>
 #include <string>
 #include <tuple>
@@ -37,6 +39,25 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-result"
 #endif
+
+namespace {
+thread_local bool fail_query_update_allocations = false;
+}  // namespace
+
+void *operator new(std::size_t size) {
+  if (!fail_query_update_allocations) {
+    if (void *ptr = std::malloc(size ? size : 1)) return ptr;
+  }
+  throw std::bad_alloc();
+}
+
+void operator delete(void *ptr) noexcept {
+  std::free(ptr);
+}
+
+void operator delete(void *ptr, std::size_t) noexcept {
+  std::free(ptr);
+}
 
 using namespace zvec::core;
 using namespace zvec::ailego;
@@ -4226,6 +4247,18 @@ TEST_F(IVFSearcherTest, QueryNprobeSurvivesContextRebind) {
   ASSERT_NE(nullptr, ivf);
   std::vector<float> query(dimension_, 0.0f);
   IndexQueryMeta qmeta(IndexMeta::DT_FP32, dimension_);
+  // The centroid heap already holds one probe. Remembering the first query's
+  // overrides should succeed even when no more memory is available.
+  Params first_query;
+  first_query.set(PARAM_IVF_SEARCHER_NPROBE, 1U);
+  int first_update = IndexError_Runtime;
+  ASSERT_NO_THROW({
+    auto reset =
+        ScopeGuard::Make([]() { fail_query_update_allocations = false; });
+    fail_query_update_allocations = true;
+    first_update = context->update(first_query);
+  });
+  ASSERT_EQ(0, first_update);
   for (uint32_t nprobe : {2U, 4U, 1U, 0U, 64U, 2U}) {
     Params query_params;
     query_params.set(PARAM_IVF_SEARCHER_NPROBE, nprobe);

@@ -16,7 +16,6 @@
 #include <stdint.h>
 #include <atomic>
 #include <chrono>
-#include <map>
 #include <type_traits>
 #include <vector>
 #include <ailego/parallel/lock.h>
@@ -39,7 +38,8 @@ class HnswAlgorithmBase {
     return pending_neighbors_.load(std::memory_order_acquire);
   }
 
-  virtual int flush_neighbors() = 0;
+  using MakeBuildContext = std::function<IndexContext::Pointer()>;
+  virtual int flush_neighbors(const MakeBuildContext &make_context) = 0;
   virtual int cleanup() = 0;
   virtual int add_node(node_id_t id, level_t level, HnswContext *ctx) = 0;
   virtual int search(HnswContext *ctx) const = 0;
@@ -77,7 +77,7 @@ class HnswAlgorithm : public HnswAlgorithmBase {
   //! return 0 on success, or errCode in failure
   int add_node(node_id_t id, level_t level, HnswContext *ctx) override;
 
-  int flush_neighbors() override;
+  int flush_neighbors(const MakeBuildContext &make_context) override;
 
   //! do knn search in graph
   //! return 0 on success, or errCode in failure. results saved in ctx
@@ -122,9 +122,8 @@ class HnswAlgorithm : public HnswAlgorithmBase {
   void select_entry_point(level_t level, node_id_t *entry_point, dist_t *dist,
                           HnswContext *ctx) const;
 
-  //! update node id neighbors from topkHeap, and reverse link is also updated
-  int add_neighbors(node_id_t id, level_t level, TopkHeap &topk_heap,
-                    HnswContext *ctx);
+  int finish_insertion(HnswContext::PendingInsertion &insertion,
+                       HnswContext *ctx);
 
   //! Dispatch the prepared level-0 pool and visit-filter view to the concrete
   //! mmap/contiguous or page-pinned BufferStorage search kernel.
@@ -137,11 +136,11 @@ class HnswAlgorithm : public HnswAlgorithmBase {
   void search_neighbors(level_t level, node_id_t *entry_point, dist_t *dist,
                         TopkHeap &topk, HnswContext *ctx) const;
 
-  using NeighborList = std::vector<std::pair<node_id_t, dist_t>>;
-  using NeighborKey = std::pair<level_t, node_id_t>;
-  int write_neighbors(level_t level, node_id_t id, const NeighborList &list);
-  void retain_neighbors(NeighborKey key, NeighborList list);
-  int mark_neighbors_unrecoverable();
+  using NeighborList = HnswContext::NeighborList;
+  using NeighborKey = HnswContext::NeighborKey;
+  int write_neighbors(level_t level, node_id_t id, const NeighborList &list,
+                      HnswContext *ctx);
+  void retain_neighbors(NeighborKey key, HnswContext *ctx);
 
   //! Update the node's neighbors
   int update_neighbors(HnswDistCalculator &dc, node_id_t id, level_t level,
@@ -173,8 +172,8 @@ class HnswAlgorithm : public HnswAlgorithmBase {
   // A failed adjacency write follows publication of the node and key. Keep
   // the complete desired list so later pruning and writeback see that update.
   std::mutex pending_mutex_;
-  std::map<NeighborKey, NeighborList> pending_lists_;
-  bool lost_pending_list_{false};
+  HnswContext::PendingNeighbors pending_lists_;
+  std::list<HnswContext::PendingInsertion> pending_insertions_;
 
   EntityType &entity_;
   const bool read_only_;

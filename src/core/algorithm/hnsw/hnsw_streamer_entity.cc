@@ -290,6 +290,13 @@ int HnswStreamerEntity::update_neighbors(
 
 const Neighbors HnswStreamerEntity::get_neighbors(level_t level,
                                                   node_id_t id) const {
+  Neighbors result;
+  read_neighbors(level, id, &result);
+  return result;
+}
+
+int HnswStreamerEntity::read_neighbors(level_t level, node_id_t id,
+                                       Neighbors *neighbors) const {
   size_t offset = 0UL;
   size_t neighbor_size = neighbor_size_;
   IndexStorage::MemoryBlock neighbor_block;
@@ -312,9 +319,8 @@ const Neighbors HnswStreamerEntity::get_neighbors(level_t level,
       size_t size = chunk->read(offset, neighbor_block, neighbor_size);
       if (ailego_unlikely(size != neighbor_size)) {
         LOG_ERROR("Read neighbor header failed, ret=%zu", size);
-        return Neighbors();
+        return chunk->read_error();
       }
-      return Neighbors(neighbor_block);
     }
   } else {
     auto p = get_upper_neighbor_chunk_loc(level, id);
@@ -334,13 +340,13 @@ const Neighbors HnswStreamerEntity::get_neighbors(level_t level,
       size_t size = chunk->read(offset, neighbor_block, neighbor_size);
       if (ailego_unlikely(size != neighbor_size)) {
         LOG_ERROR("Read neighbor header failed, ret=%zu", size);
-        return Neighbors();
+        return chunk->read_error();
       }
-      return Neighbors(neighbor_block);
     }
   }
 
-  return Neighbors(neighbor_block);
+  *neighbors = Neighbors(neighbor_block);
+  return 0;
 }
 
 //! Get vector data by key

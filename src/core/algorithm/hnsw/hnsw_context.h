@@ -13,6 +13,8 @@
 // limitations under the License.
 #pragma once
 
+#include <list>
+#include <map>
 #include <zvec/core/framework/index_context.h>
 #include "utility/search_heap.h"
 #include "utility/sparse_utility.h"
@@ -374,6 +376,39 @@ class HnswContext : public IndexContext {
     return !dc_.error();
   }
 
+  using NeighborList = std::vector<std::pair<node_id_t, dist_t>>;
+  using NeighborKey = std::pair<level_t, node_id_t>;
+  using PendingNeighbors = std::map<NeighborKey, NeighborList>;
+
+  struct PendingInsertion {
+    node_id_t id{};
+    level_t level{};
+    level_t max_level{};
+    bool may_promote{};
+    bool replayable{};
+    bool forward_done{};
+    size_t reverse_index{};
+    std::vector<TopkHeap> candidates;
+  };
+
+  int prepare_insertion(bool replayable = true);
+
+  std::list<PendingInsertion> &insertion_slot() {
+    return insertion_slot_;
+  }
+
+  void swap_build_candidates(std::vector<TopkHeap> &candidates) {
+    level_topks_.swap(candidates);
+  }
+
+  // Reserve before publishing a node or touching its adjacency. A failed write
+  // can then transfer both its list and its map node without allocating.
+  int prepare_neighbor_write();
+
+  PendingNeighbors::node_type &neighbor_write_slot() {
+    return neighbor_write_slot_;
+  }
+
   inline TopkHeap &update_heap() {
     return update_heap_;
   }
@@ -683,6 +718,8 @@ class HnswContext : public IndexContext {
   std::vector<IndexGroupDocumentList> group_results_{};
   SearchHeap search_heap_{};
   TopkHeap update_heap_{};
+  PendingNeighbors::node_type neighbor_write_slot_{};
+  std::list<PendingInsertion> insertion_slot_;
   std::vector<node_id_t> prune_ids_{};
   std::vector<IndexStorage::MemoryBlock> prune_blocks_{};
   std::vector<size_t> prune_selected_indices_{};

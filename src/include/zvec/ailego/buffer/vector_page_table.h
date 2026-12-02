@@ -862,6 +862,9 @@ class ZVEC_AILEGO_API VecBufferPool {
     return file_size_;
   }
 
+  //! End of readable data, excluding removable host-page padding.
+  size_t readable_file_end() const;
+
   //! The backing file remains available when the budget cannot fit a cache.
   bool cache_enabled() const {
     return initialized_;
@@ -938,7 +941,6 @@ class ZVEC_AILEGO_API VecBufferPool {
 
  private:
   bool shrink_unused_tail(size_t new_size, bool already_truncated);
-  size_t readable_file_end() const;
 
   friend class VecBufferPoolHandle;
   friend struct VecBufferPoolAioTestPeer;

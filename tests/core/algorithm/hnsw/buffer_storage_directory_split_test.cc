@@ -38,6 +38,7 @@
 #elif defined(__APPLE__) && TARGET_OS_OSX
 #include "buffer_storage_directory_pwrite.h"
 #endif
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/budgeted_allocator.h>
 #include <zvec/ailego/buffer/vector_page_table.h>
@@ -1094,6 +1095,88 @@ void CreateFormatPageLayoutIndex(const std::string &path,
   ASSERT_TRUE(out);
 }
 
+TEST_F(BufferStorageDirectorySplitTest,
+       ColdBatchReadsCommittedTailAfterMMapTrim) {
+  // A subpage format leaves real file padding even on a 4 KiB CI host.
+  const size_t format_page = page_size_ / 4;
+  ASSERT_EQ(0, writer_->close());
+  auto &budget = zvec::ailego::PoolPayloadBudget::get_instance();
+  ASSERT_EQ(0, budget.init(256UL << 20));
+  auto restore_budget = zvec::ailego::ScopeGuard::Make([&] {
+    writer_->close();
+    EXPECT_EQ(0, budget.init(64UL << 20));
+  });
+  ASSERT_NO_FATAL_FAILURE(CreateFormatPageLayoutIndex(path_, format_page));
+  ASSERT_EQ(0, writer_->open(path_, IndexStorage::OpenOptions{false, false}));
+  ASSERT_EQ(0, writer_->append("first", 2 * page_size_));
+  auto first = writer_->get("first");
+  ASSERT_NE(nullptr, first);
+  const size_t tail = first->capacity() - kNewData.size();
+  ASSERT_EQ(kOldData.size(),
+            first->write(page_size_, kOldData.data(), kOldData.size()));
+  ASSERT_EQ(kNewData.size(),
+            first->write(tail, kNewData.data(), kNewData.size()));
+  ASSERT_EQ(0, writer_->flush());
+
+  auto reader = IndexFactory::CreateStorage("BufferStorage");
+  ASSERT_NE(nullptr, reader);
+  ASSERT_EQ(0, reader->init({}));
+  ASSERT_EQ(0, reader->open(path_, IndexStorage::OpenOptions{false, true}));
+  auto segment = reader->get("first");
+  auto pool = reader->vec_buffer_pool();
+  ASSERT_NE(nullptr, segment);
+  ASSERT_NE(nullptr, pool);
+  const size_t committed_end = first->data_offset() + first->capacity();
+  ASSERT_GT(pool->file_size(), committed_end);
+
+  auto mmap = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_NE(nullptr, mmap);
+  ASSERT_EQ(0, mmap->init({}));
+  ASSERT_EQ(0, mmap->open(path_, false));
+  ASSERT_EQ(0, mmap->close());
+  zvec::ailego::File file;
+  ASSERT_TRUE(file.open(path_, false));
+  ASSERT_EQ(committed_end, file.size());
+
+  // An eviction enables multi-page bypass. Leave enough reserved workspace
+  // for the batch descriptors while preventing admission of cold pages.
+  const zvec::ailego::block_id_t header_page = 0;
+  char *page = nullptr;
+  ASSERT_TRUE(pool->acquire_pages(&header_page, 1, &page));
+  pool->release_pages(&header_page, 1);
+  for (int i = 0; i < 64 && !pool->has_evicted(); ++i) {
+    zvec::ailego::BlockEvictionQueue::get_instance().batch_recycle(64);
+  }
+  ASSERT_TRUE(pool->has_evicted());
+  const size_t workspace = 1UL << 20;
+  ASSERT_GT(budget.page_admission_reserve(), workspace);
+  ASSERT_GT(budget.available(), workspace);
+  const size_t charge = budget.available() - workspace;
+  ASSERT_TRUE(budget.try_charge_metadata(charge));
+  auto release =
+      zvec::ailego::ScopeGuard::Make([&] { budget.release_metadata(charge); });
+
+  std::array<IndexStorage::MemoryBlock, 2> blocks;
+  std::array<IndexStorage::Segment::BorrowedRead, 2> reads{{
+      {segment.get(), page_size_, kOldData.size(), &blocks[0]},
+      {segment.get(), tail, kNewData.size(), &blocks[1]},
+  }};
+  const auto before = pool->stats().bypass_io_requests;
+  ASSERT_TRUE(
+      segment->read_borrowed_batch_immutable(reads.data(), reads.size()));
+  EXPECT_EQ(0, std::memcmp(kOldData.data(), blocks[0].data(), kOldData.size()));
+  EXPECT_EQ(0, std::memcmp(kNewData.data(), blocks[1].data(), kNewData.size()));
+  EXPECT_GT(pool->stats().bypass_io_requests, before);
+  EXPECT_FALSE(pool->is_page_resident((committed_end - 1) / page_size_));
+
+  ASSERT_TRUE(file.truncate(committed_end - 1));
+  EXPECT_FALSE(
+      segment->read_borrowed_batch_immutable(reads.data(), reads.size()));
+  EXPECT_EQ(nullptr, blocks[0].data());
+  EXPECT_EQ(nullptr, blocks[1].data());
+  ASSERT_TRUE(file.truncate(committed_end));
+}
+
 TEST_F(BufferStorageDirectorySplitTest, WriterCanContinueAfterMMapTrimsSlack) {
   constexpr size_t format_page = 4096;
   if (page_size_ <= format_page) {
@@ -1584,7 +1667,7 @@ TEST_F(BufferStorageDirectorySplitTest, FailedSplitCannotReclaimReusedTail) {
   repeated_fail_remaining = 2;
   ASSERT_EQ(IndexError_WriteData, writer_->append("abandoned", page_size_));
   ASSERT_EQ(0, repeated_fail_remaining);
-  struct stat abandoned{};
+  struct stat abandoned {};
   ASSERT_EQ(0, ::stat(path_.c_str(), &abandoned));
 
   auto peer = IndexFactory::CreateStorage("BufferStorage");
@@ -1598,7 +1681,7 @@ TEST_F(BufferStorageDirectorySplitTest, FailedSplitCannotReclaimReusedTail) {
             segment->write(0, kNewData.data(), kNewData.size()));
   segment.reset();
   ASSERT_EQ(0, peer->close());
-  struct stat committed{};
+  struct stat committed {};
   ASSERT_EQ(0, ::stat(path_.c_str(), &committed));
   ASSERT_EQ(abandoned.st_size, committed.st_size);
 

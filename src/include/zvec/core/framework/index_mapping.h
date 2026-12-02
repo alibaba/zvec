@@ -201,7 +201,6 @@ class IndexMapping {
                   bool exclusive);
   void reset_mappings();
   static void unmap_segment(SegmentInfo &segment_info);
-  void capture_retry_footer();
   int check_backing_file();
   bool read_footer(size_t offset, IndexFormat::MetaFooter *footer);
   int discard_unpublished_tail(bool *mapped_tail = nullptr);
@@ -215,6 +214,9 @@ class IndexMapping {
     size_t charge;
     ailego::ProcessRssBudget::MaterializationStamp projection{};
   };
+  size_t write_directory_bytes(size_t offset, const void *data, size_t length);
+  int write_private_directory(size_t offset, const MetaMapping &mapping,
+                              bool expanding);
   using HeaderMap = std::map<
       uint64_t, MetaMapping, std::less<uint64_t>,
       ailego::BudgetedAllocator<std::pair<const uint64_t, MetaMapping>>>;
@@ -237,7 +239,8 @@ class IndexMapping {
   ailego::LazyMap<SegmentMap> segments_{};
   size_t index_size_{0u};
   size_t backing_file_size_{0u};
-  IndexFormat::FooterSnapshot retry_footer_{};
+  size_t retry_footer_offset_{0};
+  IndexFormat::MetaFooter retry_footer_{};
   size_t pending_truncate_size_{0u};
   ailego::File file_{};
   std::string path_;

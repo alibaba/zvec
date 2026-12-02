@@ -781,13 +781,17 @@ class BufferStorage : public IndexStorage {
           if (source == nullptr) {
             const size_t page_offset =
                 scratch.unique_page_ids[unique_index] * ailego::kVectorPageSize;
-            // F_NOCACHE needs only requested fragments. O_DIRECT retains
-            // whole-page-aligned ranges, including when batch AIO is used.
+            // For O_DIRECT, start at the page boundary and read its
+            // committed bytes. Another opener may have trimmed the padding.
             if (owner_->buffer_pool_->requires_aligned_io()) {
+              const size_t readable_end =
+                  owner_->buffer_pool_->readable_file_end();
+              if (page_offset >= readable_end ||
+                  end_byte > readable_end - page_offset)
+                return fail();
               first_byte = 0;
               end_byte =
-                  std::min(ailego::kVectorPageSize,
-                           owner_->buffer_pool_->file_size() - page_offset);
+                  std::min(ailego::kVectorPageSize, readable_end - page_offset);
             }
             char *destination = scratch.bypass_page.data() +
                                 range_count * ailego::kVectorPageSize;

@@ -42,6 +42,9 @@ thread_local std::function<void()> after_truncate;
 thread_local size_t short_directory_write = 0;
 thread_local off_t fail_write_at = 0;
 thread_local bool fail_directory_restore = false;
+thread_local off_t directory_write_start = 0;
+thread_local bool fail_read_after_write_error = false;
+thread_local bool fail_next_read = false;
 }  // namespace
 
 // The File implementation is linked into this test. Fail one native file
@@ -74,23 +77,41 @@ extern "C" int ftruncate(int fd, off_t len) {
   return ret;
 }
 
+extern "C" ssize_t pread(int fd, void *data, size_t size, off_t offset) {
+  static const auto read =
+      reinterpret_cast<decltype(&pread)>(dlsym(RTLD_NEXT, "pread"));
+  if (fail_next_read) {
+    fail_next_read = false;
+    errno = EIO;
+    return -1;
+  }
+  return read(fd, data, size, offset);
+}
+
 extern "C" ssize_t pwrite(int fd, const void *data, size_t size, off_t offset) {
   static const auto write =
       reinterpret_cast<decltype(&pwrite)>(dlsym(RTLD_NEXT, "pwrite"));
-  if (fail_directory_restore && offset == 0 && !short_directory_write) {
+  if (fail_directory_restore && offset == directory_write_start &&
+      !short_directory_write) {
     fail_directory_restore = false;
     errno = EIO;
     return -1;
   }
-  if (short_directory_write && offset == 0 && size > short_directory_write) {
-    const size_t prefix = short_directory_write;
+  if (offset >= 0 && static_cast<size_t>(offset) < short_directory_write &&
+      size > short_directory_write - static_cast<size_t>(offset)) {
+    directory_write_start = offset;
+    const size_t prefix = short_directory_write - offset;
     short_directory_write = 0;
     const ssize_t written = write(fd, data, prefix, offset);
-    if (written > 0) fail_write_at = written;
+    if (written > 0) fail_write_at = offset + written;
     return written;
   }
   if (fail_write_at && offset == fail_write_at) {
     fail_write_at = 0;
+    if (fail_read_after_write_error) {
+      fail_read_after_write_error = false;
+      fail_next_read = true;
+    }
     errno = EIO;
     return -1;
   }
@@ -496,6 +517,105 @@ TEST(IndexMappingPortability, PublishedTailFailureLogsReopenGuidance) {
   EXPECT_EQ(kValue, *static_cast<const uint64_t *>(second->data()));
 }
 
+TEST(IndexMappingPortability,
+     PrivateFlushRecoversAfterTransientWriteAndReadErrors) {
+  constexpr size_t page = 4096;
+  const std::string path = "index_mapping_retry_transient.tmp";
+  ASSERT_NO_FATAL_FAILURE(WriteForeignIndex(path, page, 200));
+  const auto cleanup = ailego::ScopeGuard::Make([&] {
+    fail_write_at = 0;
+    fail_read_after_write_error = false;
+    fail_next_read = false;
+    EXPECT_TRUE(ailego::File::Delete(path));
+  });
+  IndexMapping writer;
+  ASSERT_EQ(0, writer.open(path, true, true));
+  ASSERT_EQ(0, writer.append("pending", page));
+  auto *pending = writer.map("pending", false, false);
+  ASSERT_NE(nullptr, pending);
+  *static_cast<char *>(pending->data()) = 'A';
+  pending->set_dirty();
+  fail_write_at = 2 * page;
+  fail_read_after_write_error = true;
+  ASSERT_EQ(IndexError_WriteData, writer.flush());
+  ASSERT_FALSE(fail_read_after_write_error);
+  // The next footer read may occur during failure cleanup or at retry.
+  if (fail_next_read) EXPECT_NE(0, writer.flush());
+  EXPECT_FALSE(fail_next_read);
+  ASSERT_EQ(0, writer.flush());
+  writer.close();
+  ASSERT_EQ(0, writer.open(path, true, false));
+  pending = writer.map("pending", false, false);
+  ASSERT_NE(nullptr, pending);
+  EXPECT_EQ('A', *static_cast<const char *>(pending->data()));
+}
+
+TEST(IndexMappingPortability, PrivateFlushRetriesAfterWritingOnlyPartOfFooter) {
+  constexpr size_t page = 4096;
+  const std::string path = "index_mapping_torn_private_footer.tmp";
+  ASSERT_NO_FATAL_FAILURE(WriteForeignIndex(path, page, 200));
+  const auto cleanup = ailego::ScopeGuard::Make([&] {
+    short_directory_write = 0;
+    fail_write_at = 0;
+    EXPECT_TRUE(ailego::File::Delete(path));
+  });
+  IndexMapping writer;
+  ASSERT_EQ(0, writer.open(path, true, true));
+  ASSERT_EQ(0, writer.append("pending", page));
+  auto *segment = writer.map("pending", false, false);
+  ASSERT_NE(nullptr, segment);
+  *static_cast<char *>(segment->data()) = 'A';
+  segment->set_dirty();
+  short_directory_write = page - sizeof(IndexFormat::MetaFooter) +
+                          offsetof(IndexFormat::MetaFooter, segment_count);
+  ASSERT_EQ(IndexError_WriteData, writer.flush());
+  ASSERT_EQ(0u, short_directory_write);
+  ASSERT_EQ(0, fail_write_at);
+  ASSERT_EQ(0, writer.flush());
+  writer.close();
+  ASSERT_EQ(0, writer.open(path, true, false));
+  segment = writer.map("pending", false, false);
+  ASSERT_NE(nullptr, segment);
+  EXPECT_EQ('A', *static_cast<const char *>(segment->data()));
+}
+
+TEST(IndexMappingPortability,
+     PrivateFlushRewritesDataAfterUnpublishedPeerWrite) {
+  constexpr size_t page = 4096;
+  const std::string path = "index_mapping_retry_unpublished_peer.tmp";
+  ASSERT_NO_FATAL_FAILURE(WriteForeignIndex(path, page, 200));
+  const auto cleanup = ailego::ScopeGuard::Make([&] {
+    short_directory_write = 0;
+    fail_write_at = 0;
+    EXPECT_TRUE(ailego::File::Delete(path));
+  });
+  IndexMapping writer, peer;
+  auto stage = [&](IndexMapping &mapping, const char *name, char value) {
+    ASSERT_EQ(0, mapping.open(path, true, true));
+    ASSERT_EQ(0, mapping.append(name, page));
+    auto *segment = mapping.map(name, false, false);
+    ASSERT_NE(nullptr, segment);
+    *static_cast<char *>(segment->data()) = value;
+    segment->set_dirty();
+    // Payload pwrite succeeds, then stop before publishing the directory.
+    short_directory_write = 1;
+    ASSERT_EQ(IndexError_WriteData, mapping.flush());
+    ASSERT_EQ(0u, short_directory_write);
+    ASSERT_EQ(0, fail_write_at);
+  };
+  ASSERT_NO_FATAL_FAILURE(stage(writer, "first-pending", 'A'));
+  ASSERT_NO_FATAL_FAILURE(stage(peer, "second-pending", 'B'));
+  peer.close();
+  ASSERT_EQ(0, writer.flush());
+  writer.close();
+
+  ASSERT_EQ(0, peer.open(path, true, false));
+  EXPECT_FALSE(peer.has("second-pending"));
+  auto *segment = peer.map("first-pending", false, false);
+  ASSERT_NE(nullptr, segment);
+  EXPECT_EQ('A', *static_cast<const char *>(segment->data()));
+}
+
 TEST(IndexMappingPortability, FailedPrivateFlushCannotOverwriteReusedTail) {
   constexpr size_t page = 4096;
   const std::string path = "index_mapping_private_retry.tmp";
@@ -667,6 +787,38 @@ TEST(IndexMappingPortability,
   CheckMetadataMapRecovery(TailRecovery::kSameMapping);
 }
 #endif
+
+TEST(IndexMappingPortability, PrivateSplitOfCleanDirectoryFitsOneNewMapping) {
+  constexpr size_t writer_page = 65536;
+  const std::string path = "index_mapping_clean_split_budget.tmp";
+  ASSERT_NO_FATAL_FAILURE(WriteForeignIndex(path, writer_page));
+  const auto cleanup = ailego::ScopeGuard::Make(
+      [&] { EXPECT_TRUE(ailego::File::Delete(path)); });
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  ASSERT_EQ(0, pool.init(128UL << 20));
+  const auto reset_pool =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(0)); });
+  IndexMapping mapping;
+  ASSERT_EQ(0, mapping.open(path, true, true));
+  const size_t extent =
+      MappedExtent(2 * writer_page, ailego::MemoryHelper::PageSize());
+  const size_t remaining = extent + 4096;
+  ASSERT_GT(pool.available(), remaining);
+  const size_t held = pool.available() - remaining;
+  ASSERT_TRUE(pool.try_charge_external(held));
+  {
+    const auto release =
+        ailego::ScopeGuard::Make([&] { pool.release_external(held); });
+    ASSERT_EQ(0, mapping.append("second", writer_page));
+  }
+  ASSERT_EQ(0, mapping.flush());
+  mapping.close();
+  ASSERT_EQ(0, mapping.open(path, true, false));
+  EXPECT_TRUE(mapping.has("second"));
+  auto *first = mapping.map("first", false, false);
+  ASSERT_NE(nullptr, first);
+  EXPECT_EQ(kOriginal, *static_cast<const uint64_t *>(first->data()));
+}
 
 TEST(IndexMappingPortability, MetadataBudgetUsesNativeMappingExtent) {
   constexpr size_t kWriterPage = 4096;

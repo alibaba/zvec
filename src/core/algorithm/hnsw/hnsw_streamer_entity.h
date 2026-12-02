@@ -78,6 +78,7 @@ class HnswStreamerEntity : public HnswEntity {
   //! Note: the neighbors cannot be modified, using the following
   //! method to get WritableNeighbors if want to
   const Neighbors get_neighbors(level_t level, node_id_t id) const override;
+  int read_neighbors(level_t level, node_id_t id, Neighbors *neighbors) const;
 
   //! Add vector and key to hnsw entity, and local id will be saved in id
   int add_vector(level_t level, key_t key, const void *vec,

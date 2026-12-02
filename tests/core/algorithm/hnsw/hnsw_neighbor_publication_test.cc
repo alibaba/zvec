@@ -12,13 +12,35 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cstdlib>
 #include <functional>
+#include <future>
+#include <new>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/vector_page_table.h>
 #include "hnsw_params.h"
 #include "hnsw_streamer.h"
 #include "hnsw_streamer_entity.h"
 #include "../streamer_layout_test_helper.h"
+
+namespace {
+thread_local bool fail_neighbor_allocations = false;
+}
+
+void *operator new(std::size_t size) {
+  if (!fail_neighbor_allocations) {
+    if (void *ptr = std::malloc(size ? size : 1)) return ptr;
+  }
+  throw std::bad_alloc();
+}
+
+void operator delete(void *ptr) noexcept {
+  std::free(ptr);
+}
+
+void operator delete(void *ptr, std::size_t) noexcept {
+  std::free(ptr);
+}
 
 namespace zvec::core {
 namespace {
@@ -40,6 +62,15 @@ class ObservedNeighborSegment : public LayoutTestSegment {
     return batch_error_ == 0 ? IndexError_WriteData : batch_error_;
   }
 
+  size_t read(size_t offset, IndexStorage::MemoryBlock &block,
+              size_t len) override {
+    if (read_failure && read_failure(offset)) {
+      block.reset();
+      return 0;
+    }
+    return LayoutTestSegment::read(offset, block, len);
+  }
+
   size_t write(size_t offset, const void *data, size_t len) override {
     if (!observe || len <= sizeof(uint32_t)) {
       auto written = LayoutTestSegment::write(offset, data, len);
@@ -58,6 +89,7 @@ class ObservedNeighborSegment : public LayoutTestSegment {
   }
 
   std::function<void()> observe;
+  std::function<bool(size_t)> read_failure;
   std::function<int()> batch_failure;
   size_t file_offset{0};
 
@@ -253,6 +285,105 @@ TEST(HnswNeighborPublication, FailedEdgesAreRepairedBeforeClose) {
   ASSERT_NE(nullptr, ctx);
   ASSERT_NO_FATAL_FAILURE(check_search());
   ASSERT_EQ(0, streamer->close());
+}
+
+TEST(HnswNeighborPublication,
+     PublishedInsertionResumesAfterRecoveryAllocationFails) {
+  auto storage = std::make_shared<ObservedNeighborStorage>("HnswT3S0");
+  auto streamer = IndexFactory::CreateStreamer("HnswStreamer");
+  IndexMeta meta(IndexMeta::DT_FP32, 4);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params{});
+  ailego::Params params;
+  params.set(PARAM_HNSW_STREAMER_BRUTE_FORCE_THRESHOLD, 0u);
+  ASSERT_EQ(0, streamer->init(meta, params));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto ctx = streamer->create_context();
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, 4);
+  const float vectors[][4] = {{1}, {2}};
+  ASSERT_EQ(0, streamer->add_impl(0, vectors[0], qmeta, ctx));
+  storage->segment->batch_failure = [] {
+    // The forward write failed after publication. Its saved list and the
+    // remaining reverse edges must survive even if another slot cannot grow.
+    fail_neighbor_allocations = true;
+    return IndexError_WriteData;
+  };
+  int status;
+  {
+    AILEGO_DEFER([&] { fail_neighbor_allocations = false; });
+    status = streamer->add_impl(1, vectors[1], qmeta, ctx);
+  }
+  ASSERT_EQ(0, status);
+  storage->segment->batch_failure = nullptr;
+  ctx->set_topk(2);
+  ASSERT_EQ(0, streamer->search_impl(vectors[1], qmeta, ctx));
+  ASSERT_EQ(2u, ctx->result().size());
+  ctx.reset();
+  ASSERT_EQ(0, std::async(std::launch::async, [&] {
+                 return streamer->flush(1);
+               }).get());
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, streamer->open(storage));
+  ctx = streamer->create_context();
+  ctx->set_topk(2);
+  ASSERT_EQ(0, streamer->search_impl(vectors[1], qmeta, ctx));
+  ASSERT_EQ(2u, ctx->result().size());
+  EXPECT_EQ(1u, ctx->result()[0].key());
+  EXPECT_EQ(0, streamer->close());
+}
+
+TEST(HnswNeighborPublication, UnreadableReverseListPreservesCommittedEdges) {
+  auto storage = std::make_shared<ObservedNeighborStorage>("HnswT3S0");
+  auto streamer = IndexFactory::CreateStreamer("HnswStreamer");
+  IndexMeta meta(IndexMeta::DT_FP32, 4);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params{});
+  ailego::Params params;
+  params.set(PARAM_HNSW_STREAMER_BRUTE_FORCE_THRESHOLD, 0u);
+  params.set(PARAM_HNSW_STREAMER_NEIGHBOR_PRUNE_MULTIPLIER, 0.03f);
+  params.set(PARAM_HNSW_STREAMER_MIN_NEIGHBOR_COUNT, 0u);
+  ASSERT_EQ(0, streamer->init(meta, params));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto ctx = streamer->create_context();
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, 4);
+  const float vectors[][4] = {{0}, {10}, {-1}};
+  ASSERT_EQ(0, streamer->add_impl(0, vectors[0], qmeta, ctx));
+  ASSERT_EQ(0, streamer->add_impl(1, vectors[1], qmeta, ctx));
+  constexpr size_t first_list = sizeof(vectors[0]) + sizeof(uint64_t);
+  auto first_edges = [&] {
+    uint32_t count{};
+    storage->segment->fetch(first_list, &count, sizeof(count));
+    std::vector<uint32_t> ids(count);
+    storage->segment->fetch(first_list + sizeof(count), ids.data(),
+                            count * sizeof(uint32_t));
+    return ids;
+  };
+  ASSERT_EQ((std::vector<uint32_t>{1}), first_edges());
+
+  bool forward_written = false, read_failed = false;
+  storage->segment->batch_failure = [&] {
+    forward_written = true;
+    return read_failed ? IndexError_WriteData : 0;
+  };
+  storage->segment->read_failure = [&](size_t offset) {
+    if (forward_written && offset == first_list) read_failed = true;
+    return forward_written && offset == first_list;
+  };
+  ASSERT_EQ(0, streamer->add_impl(2, vectors[2], qmeta, ctx));
+  ASSERT_TRUE(read_failed);
+  ASSERT_EQ(IndexError_ReadData, streamer->flush(1));
+  ASSERT_EQ((std::vector<uint32_t>{1}), first_edges());
+  ctx.reset();
+  storage->segment->read_failure = nullptr;
+  ASSERT_EQ(IndexError_WriteData, streamer->flush(1));
+  storage->segment->batch_failure = nullptr;
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, streamer->open(storage));
+  EXPECT_EQ((std::vector<uint32_t>{1, 2}), first_edges());
+  ctx = streamer->create_context();
+  ctx->set_topk(1);
+  ASSERT_EQ(0, streamer->search_impl(vectors[1], qmeta, ctx));
+  ASSERT_EQ(1u, ctx->result().size());
+  EXPECT_EQ(1u, ctx->result()[0].key());
+  EXPECT_EQ(0, streamer->close());
 }
 
 TEST(HnswNeighborPublication, CloseFailureKeepsIndexOpenForRetry) {
