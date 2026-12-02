@@ -702,7 +702,8 @@ int HnswStreamerEntity::close() {
   LOG_DEBUG("close index");
 
   std::lock_guard<std::mutex> lock(mutex_);
-  flush_header();
+  const int header_status = flush_header();
+  if (header_status != 0) return header_status;
   // Keep storage alive until every chunk handle has been released.
   const auto storage = broker_->storage();
   const int ret = broker_->close();
@@ -723,7 +724,8 @@ int HnswStreamerEntity::flush(uint64_t checkpoint) {
   LOG_INFO("Flush index, curDocs=%u", doc_cnt());
 
   std::lock_guard<std::mutex> lock(mutex_);
-  flush_header();
+  const int header_status = flush_header();
+  if (header_status != 0) return header_status;
   int ret = broker_->flush(checkpoint);
   if (ret != 0) {
     return ret;

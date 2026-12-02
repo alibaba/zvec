@@ -229,12 +229,7 @@ int HnswAlgorithm<EntityType>::add_neighbors(node_id_t id, level_t level,
   {
     std::lock_guard<std::mutex> node_lock(lock_pool_[id & kLockMask]);
     const int ret = update_neighbors(dc, id, level, topk_heap, ctx);
-    if (ctx->error()) return ret;
-    if (ret != 0) {
-      // The Streamer has already published the vector and key. A storage
-      // failure in graph maintenance cannot turn that insert into a retry.
-      LOG_ERROR("Failed to write HNSW neighbors for node %u: %d", id, ret);
-    }
+    if (ret != 0) return ret;
   }
 
   // reverse update neighbors
@@ -242,11 +237,7 @@ int HnswAlgorithm<EntityType>::add_neighbors(node_id_t id, level_t level,
     const int ret =
         reverse_update_neighbors(dc, topk_heap[i].first, level, id,
                                  topk_heap[i].second, ctx->update_heap(), ctx);
-    if (ctx->error()) return ret;
-    if (ret != 0) {
-      LOG_ERROR("Failed to write HNSW reverse neighbor for node %u: %d",
-                topk_heap[i].first, ret);
-    }
+    if (ret != 0) return ret;
   }
 
   return 0;
@@ -811,6 +802,78 @@ void HnswAlgorithm<EntityType>::expand_neighbors_by_group(
 }
 
 template <typename EntityType>
+void HnswAlgorithm<EntityType>::retain_neighbors(NeighborKey key,
+                                                 NeighborList list) {
+  std::lock_guard<std::mutex> lock(pending_mutex_);
+  pending_lists_.insert_or_assign(key, std::move(list));
+  pending_neighbors_.store(true, std::memory_order_release);
+}
+
+template <typename EntityType>
+int HnswAlgorithm<EntityType>::mark_neighbors_unrecoverable() {
+  std::lock_guard<std::mutex> lock(pending_mutex_);
+  lost_pending_list_ = true;
+  pending_neighbors_.store(true, std::memory_order_release);
+  return IndexError_NoMemory;
+}
+
+template <typename EntityType>
+int HnswAlgorithm<EntityType>::write_neighbors(level_t level, node_id_t id,
+                                               const NeighborList &list) {
+  const int ret = entity_.update_neighbors(level, id, list);
+  if (ret != 0) {
+    try {
+      retain_neighbors({level, id}, list);
+    } catch (const std::bad_alloc &) {
+      return mark_neighbors_unrecoverable();
+    }
+  } else if (ailego_unlikely(has_pending_neighbors())) {
+    std::lock_guard<std::mutex> lock(pending_mutex_);
+    pending_lists_.erase({level, id});
+    pending_neighbors_.store(!pending_lists_.empty() || lost_pending_list_,
+                             std::memory_order_release);
+  }
+  return 0;
+}
+
+template <typename EntityType>
+int HnswAlgorithm<EntityType>::flush_neighbors() try {
+  while (has_pending_neighbors()) {
+    NeighborKey key;
+    {
+      std::lock_guard<std::mutex> lock(pending_mutex_);
+      if (lost_pending_list_) return IndexError_NoMemory;
+      if (pending_lists_.empty()) {
+        pending_neighbors_.store(false, std::memory_order_release);
+        break;
+      }
+      key = pending_lists_.begin()->first;
+    }
+    // Concurrent inserts can replace this list. Take its node stripe first,
+    // as the insert path does, then replay the most recent version.
+    const auto [level, id] = key;
+    std::lock_guard<std::mutex> node_lock(lock_pool_[id & kLockMask]);
+    const NeighborList *list;
+    {
+      std::lock_guard<std::mutex> lock(pending_mutex_);
+      auto it = pending_lists_.find(key);
+      if (it == pending_lists_.end()) continue;
+      list = &it->second;
+    }
+    // The node stripe keeps this map element alive during storage I/O.
+    const int ret = entity_.update_neighbors(level, id, *list);
+    if (ret != 0) return ret;
+    std::lock_guard<std::mutex> lock(pending_mutex_);
+    pending_lists_.erase(key);
+  }
+  return 0;
+} catch (const std::bad_alloc &) {
+  // Replaying a full list needs a temporary write buffer. Keep the list for
+  // the next flush if that allocation fails.
+  return IndexError_NoMemory;
+}
+
+template <typename EntityType>
 int HnswAlgorithm<EntityType>::update_neighbors(HnswDistCalculator &dc,
                                                 node_id_t id, level_t level,
                                                 TopkHeap &topk_heap,
@@ -820,7 +883,7 @@ int HnswAlgorithm<EntityType>::update_neighbors(HnswDistCalculator &dc,
   uint32_t max_neighbor_cnt = entity_.neighbor_cnt(level);
   if (topk_heap.size() <= static_cast<size_t>(entity_.prune_cnt())) {
     if (topk_heap.size() <= static_cast<size_t>(max_neighbor_cnt)) {
-      return entity_.update_neighbors(level, id, topk_heap.container());
+      return write_neighbors(level, id, topk_heap.container());
     }
   }
 
@@ -922,9 +985,8 @@ int HnswAlgorithm<EntityType>::update_neighbors(HnswDistCalculator &dc,
   }
 
   topk_heap.truncate(cur_size);
-  return dc.error()
-             ? IndexError_Runtime
-             : entity_.update_neighbors(level, id, topk_heap.container());
+  return dc.error() ? IndexError_Runtime
+                    : write_neighbors(level, id, topk_heap.container());
 }
 
 template <typename EntityType>
@@ -935,11 +997,40 @@ int HnswAlgorithm<EntityType>::reverse_update_neighbors(
 
   const uint32_t lock_idx = id & kLockMask;
   std::unique_lock<std::mutex> node_lock(lock_pool_[lock_idx]);
-  const Neighbors neighbors = entity_.get_neighbors(level, id);
+  // The node stripe makes this snapshot and the following update one mutation.
+  std::vector<node_id_t> pending_ids;
+  bool pending = false;
+  if (ailego_unlikely(has_pending_neighbors())) {
+    std::lock_guard<std::mutex> lock(pending_mutex_);
+    auto it = pending_lists_.find({level, id});
+    if (it != pending_lists_.end()) {
+      pending = true;
+      pending_ids.reserve(it->second.size());
+      for (const auto &entry : it->second) pending_ids.push_back(entry.first);
+    }
+  }
+  const Neighbors neighbors =
+      pending ? Neighbors(pending_ids.size(), pending_ids.data())
+              : entity_.get_neighbors(level, id);
   const size_t size = neighbors.size();
   ailego_assert_with(size <= max_neighbor_cnt, "invalid neighbor size");
   if (size < max_neighbor_cnt) {
-    return entity_.add_neighbor(level, id, size, link_id);
+    if (!pending && entity_.add_neighbor(level, id, size, link_id) == 0) {
+      return 0;
+    }
+    // A failed append only touches the next slot and count. The prior IDs
+    // are still available to reconstruct the complete list for writeback.
+    try {
+      NeighborList list;
+      list.reserve(size + 1);
+      for (size_t i = 0; i < size; ++i) list.emplace_back(neighbors[i], 0);
+      list.emplace_back(link_id, dist);
+      if (pending) return write_neighbors(level, id, list);
+      retain_neighbors({level, id}, std::move(list));
+      return 0;
+    } catch (const std::bad_alloc &) {
+      return mark_neighbors_unrecoverable();
+    }
   }
 
   if constexpr (std::is_same_v<EntityType, HnswBufferPoolStreamerEntity>) {
@@ -1056,7 +1147,7 @@ int HnswAlgorithm<EntityType>::reverse_update_neighbors(
 
   const int write_status =
       dc.error() ? IndexError_Runtime
-                 : entity_.update_neighbors(level, id, update_heap.container());
+                 : write_neighbors(level, id, update_heap.container());
   node_lock.unlock();
   update_heap.clear();
   return write_status;

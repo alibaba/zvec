@@ -14,7 +14,9 @@
 #pragma once
 
 #include <stdint.h>
+#include <atomic>
 #include <chrono>
+#include <map>
 #include <type_traits>
 #include <vector>
 #include <ailego/parallel/lock.h>
@@ -33,11 +35,19 @@ class HnswAlgorithmBase {
 
   virtual ~HnswAlgorithmBase() = default;
 
+  bool has_pending_neighbors() const {
+    return pending_neighbors_.load(std::memory_order_acquire);
+  }
+
+  virtual int flush_neighbors() = 0;
   virtual int cleanup() = 0;
   virtual int add_node(node_id_t id, level_t level, HnswContext *ctx) = 0;
   virtual int search(HnswContext *ctx) const = 0;
   virtual int init() = 0;
   virtual uint32_t get_random_level() const = 0;
+
+ protected:
+  std::atomic<bool> pending_neighbors_{false};
 };
 
 //! hnsw graph algorithm implement, templated on EntityType
@@ -66,6 +76,8 @@ class HnswAlgorithm : public HnswAlgorithmBase {
   //! @level:  a node will be add to graph in each level [0, level]
   //! return 0 on success, or errCode in failure
   int add_node(node_id_t id, level_t level, HnswContext *ctx) override;
+
+  int flush_neighbors() override;
 
   //! do knn search in graph
   //! return 0 on success, or errCode in failure. results saved in ctx
@@ -125,6 +137,12 @@ class HnswAlgorithm : public HnswAlgorithmBase {
   void search_neighbors(level_t level, node_id_t *entry_point, dist_t *dist,
                         TopkHeap &topk, HnswContext *ctx) const;
 
+  using NeighborList = std::vector<std::pair<node_id_t, dist_t>>;
+  using NeighborKey = std::pair<level_t, node_id_t>;
+  int write_neighbors(level_t level, node_id_t id, const NeighborList &list);
+  void retain_neighbors(NeighborKey key, NeighborList list);
+  int mark_neighbors_unrecoverable();
+
   //! Update the node's neighbors
   int update_neighbors(HnswDistCalculator &dc, node_id_t id, level_t level,
                        TopkHeap &topk_heap, HnswContext *ctx);
@@ -151,6 +169,12 @@ class HnswAlgorithm : public HnswAlgorithmBase {
       std::is_same_v<EntityType, HnswBufferPoolStreamerEntity> ? 1U << 12
                                                                : 1U << 8};
   static constexpr uint32_t kLockMask{kLockCnt - 1U};
+
+  // A failed adjacency write follows publication of the node and key. Keep
+  // the complete desired list so later pruning and writeback see that update.
+  std::mutex pending_mutex_;
+  std::map<NeighborKey, NeighborList> pending_lists_;
+  bool lost_pending_list_{false};
 
   EntityType &entity_;
   const bool read_only_;

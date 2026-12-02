@@ -213,6 +213,48 @@ TEST(HnswNeighborPublication, AdjacencyFailureDoesNotRejectPublishedKey) {
   }
 }
 
+TEST(HnswNeighborPublication, FailedEdgesAreRepairedBeforeClose) {
+  auto storage = std::make_shared<ObservedNeighborStorage>("HnswT3S0");
+  auto streamer = IndexFactory::CreateStreamer("HnswStreamer");
+  ASSERT_NE(nullptr, streamer);
+  const auto type = IndexMeta::DataType::DT_FP32;
+  IndexMeta meta(type, 4);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params{});
+  ailego::Params params;
+  params.set(PARAM_HNSW_STREAMER_BRUTE_FORCE_THRESHOLD, 0u);
+  params.set(PARAM_HNSW_STREAMER_USE_ID_MAP, true);
+  ASSERT_EQ(0, streamer->init(meta, params));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto ctx = streamer->create_context();
+  ASSERT_NE(nullptr, ctx);
+  const IndexQueryMeta qmeta(type, 4);
+  const float vectors[][4] = {{1}, {2}, {3}};
+  ASSERT_EQ(0, streamer->add_impl(0, vectors[0], qmeta, ctx));
+  ASSERT_NE(nullptr, storage->segment);
+  storage->segment->batch_failure = [] { return IndexError_WriteData; };
+  ASSERT_EQ(0, streamer->add_impl(1, vectors[1], qmeta, ctx));
+  ASSERT_EQ(0, streamer->add_impl(2, vectors[2], qmeta, ctx));
+  auto check_search = [&] {
+    ctx->set_topk(3);
+    ASSERT_EQ(0, streamer->search_impl(vectors[2], qmeta, ctx));
+    ASSERT_EQ(3u, ctx->result().size());
+    EXPECT_EQ(2u, ctx->result()[0].key());
+  };
+  ASSERT_NO_FATAL_FAILURE(check_search());
+  storage->segment->batch_failure = []() -> int { throw std::bad_alloc(); };
+  EXPECT_EQ(IndexError_NoMemory, streamer->flush(0));
+  storage->segment->batch_failure = [] { return IndexError_WriteData; };
+  EXPECT_EQ(IndexError_WriteData, streamer->flush(0));
+  EXPECT_EQ(IndexError_WriteData, streamer->close());
+  storage->segment->batch_failure = nullptr;
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, streamer->open(storage));
+  ctx = streamer->create_context();
+  ASSERT_NE(nullptr, ctx);
+  ASSERT_NO_FATAL_FAILURE(check_search());
+  ASSERT_EQ(0, streamer->close());
+}
+
 TEST(HnswNeighborPublication, CloseFailureKeepsIndexOpenForRetry) {
   auto storage = std::make_shared<LayoutTestStorage>();
   auto streamer = IndexFactory::CreateStreamer("HnswStreamer");
@@ -232,6 +274,11 @@ TEST(HnswNeighborPublication, CloseFailureKeepsIndexOpenForRetry) {
   ASSERT_EQ(0, streamer->add_impl(0, vector, qmeta, ctx));
   ctx.reset();
 
+  auto header = storage->segments.at("HnswT1S0");
+  header->fail_write = true;
+  EXPECT_EQ(IndexError_WriteData, streamer->flush(0));
+  EXPECT_EQ(IndexError_WriteData, streamer->close());
+  header->fail_write = false;
   auto metadata = storage->segments.at("HnswT2S0");
   metadata->fail_write = true;
   EXPECT_EQ(IndexError_WriteData, streamer->close());

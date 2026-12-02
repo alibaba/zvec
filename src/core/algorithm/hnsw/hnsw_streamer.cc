@@ -521,6 +521,11 @@ int HnswStreamer::dump_with_vectors(const IndexDumper::Pointer &dumper) {
   if (state_ != STATE_OPENED || !build_vector_source_) {
     return IndexError_NoReady;
   }
+  std::lock_guard<ailego::SharedMutex> lock(shared_mutex_);
+  if (alg_) {
+    const int ret = alg_->flush_neighbors();
+    if (ret != 0) return ret;
+  }
   int ret = IndexHelper::SerializeToDumper(meta_, dumper.get());
   return ret != 0 ? ret
                   : entity_->dump_with_vectors(dumper, *build_vector_source_,
@@ -846,6 +851,11 @@ int HnswStreamer::open(IndexStorage::Pointer stg, bool read_only) {
 
 int HnswStreamer::close() {
   LOG_INFO("HnswStreamer close");
+  std::lock_guard<ailego::SharedMutex> lock(shared_mutex_);
+  if (alg_) {
+    const int ret = alg_->flush_neighbors();
+    if (ret != 0) return ret;
+  }
 
   if (metric_) {
     meta_.set_metric(metric_->name(), 0, metric_->params());
@@ -866,6 +876,10 @@ int HnswStreamer::close() {
 
 int HnswStreamer::flush(uint64_t checkpoint) {
   LOG_INFO("HnswStreamer flush checkpoint=%zu", (size_t)checkpoint);
+  if (alg_) {
+    const int ret = alg_->flush_neighbors();
+    if (ret != 0) return ret;
+  }
 
   if (metric_) {
     meta_.set_metric(metric_->name(), 0, metric_->params());
@@ -879,6 +893,10 @@ int HnswStreamer::dump(const IndexDumper::Pointer &dumper) {
 
   shared_mutex_.lock();
   AILEGO_DEFER([&]() { shared_mutex_.unlock(); });
+  if (alg_) {
+    const int ret = alg_->flush_neighbors();
+    if (ret != 0) return ret;
+  }
 
   int ret = IndexHelper::SerializeToDumper(meta_, dumper.get());
   if (ret != 0) {
@@ -1236,7 +1254,8 @@ int HnswStreamer::search_impl(const void *query, const IndexQueryMeta &qmeta,
     return IndexError_Cast;
   }
 
-  if (entity_->doc_cnt() <= ctx->get_bruteforce_threshold()) {
+  if (entity_->doc_cnt() <= ctx->get_bruteforce_threshold() ||
+      ailego_unlikely(alg_->has_pending_neighbors())) {
     return search_bf_impl(query, qmeta, count, context);
   }
 
@@ -1300,7 +1319,8 @@ int HnswStreamer::search_candidates_impl(
     return IndexError_InvalidArgument;
   }
 
-  if (entity_->doc_cnt() <= ctx->get_bruteforce_threshold()) {
+  if (entity_->doc_cnt() <= ctx->get_bruteforce_threshold() ||
+      ailego_unlikely(alg_->has_pending_neighbors())) {
     return IndexRunner::search_candidates_impl(query, qmeta, keys, context,
                                                scores);
   }

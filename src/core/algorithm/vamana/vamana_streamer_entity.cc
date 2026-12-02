@@ -455,7 +455,8 @@ int VamanaStreamerEntity::init_chunks(const Chunk::Pointer &header_chunk) {
 int VamanaStreamerEntity::close() {
   LOG_DEBUG("close Vamana index");
   std::lock_guard<std::mutex> lock(mutex_);
-  flush_header();
+  const int header_status = flush_header();
+  if (header_status != 0) return header_status;
   // Keep storage alive until every chunk handle has been released.
   const auto storage = broker_->storage();
   const int ret = broker_->close();
@@ -472,7 +473,8 @@ int VamanaStreamerEntity::close() {
 int VamanaStreamerEntity::flush(uint64_t checkpoint) {
   LOG_INFO("Flush Vamana index, curDocs=%u", doc_cnt());
   std::lock_guard<std::mutex> lock(mutex_);
-  flush_header();
+  const int header_status = flush_header();
+  if (header_status != 0) return header_status;
   return broker_->flush(checkpoint);
 }
 
