@@ -603,6 +603,41 @@ TEST_F(CollectionTest, Feature_CreateAndOpen_MultiThread) {
   ASSERT_FALSE(has_error.load());
 }
 
+TEST_F(CollectionTest, UpsertsRecoverWhenIdMapIsAheadOfManifest) {
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  std::vector<Doc> initial{make_doc("existing", 1)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(initial), 1));
+  ASSERT_TRUE(collection_->flush().ok());
+
+  std::vector<Doc> upserts{make_doc("fresh", 2), make_doc("existing", 3),
+                           make_doc("fresh", 4)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->upsert(upserts), 3));
+
+  // Stop the flush after the ID map reaches disk and before the manifest
+  // advances, leaving the upserts in the WAL for the next open.
+  auto manifest = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manifest.has_value()) << manifest.error().message();
+  auto next_snapshot = FileHelper::MakeFilePath(
+      col_path, FileID::DELETE_FILE,
+      manifest.value()->delete_snapshot_path_suffix() + 1);
+  ASSERT_TRUE(FileHelper::CreateDirectory(next_snapshot));
+  auto status = collection_->close();
+  ASSERT_FALSE(status.ok());
+  ASSERT_NE(status.message().find(next_snapshot), std::string::npos)
+      << status.message();
+  ASSERT_TRUE(FileHelper::RemoveDirectory(next_snapshot));
+
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("existing", 3));
+  ASSERT_NO_FATAL_FAILURE(expect_value("fresh", 4));
+  SearchQuery query;
+  query.topk_ = 10;
+  query.filter_ = "value < 3";
+  auto stale = collection_->query(query);
+  ASSERT_TRUE(stale.has_value()) << stale.error().message();
+  EXPECT_TRUE(stale.value().empty());
+}
+
 TEST_F(CollectionTest, Feature_Write_InvalidIdRejectsWholeBatch) {
   ASSERT_NO_FATAL_FAILURE(create(make_schema()));
   std::vector<Doc> initial{make_doc("existing", 1)};

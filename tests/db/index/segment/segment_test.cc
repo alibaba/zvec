@@ -136,7 +136,10 @@ TEST_P(SegmentTest, TokenizerFailureBeforeWrite) {
   const auto old_id = existing.doc_id();
   existing.set<std::string>("content", "replacement");
   EXPECT_FALSE(segment->update(existing).ok());
+  existing.set_doc_id(old_id + 1);
   EXPECT_FALSE(segment->upsert(existing).ok());
+  EXPECT_EQ(existing.doc_id(), old_id + 1);
+  EXPECT_EQ(existing.get_operator(), Operator::UPSERT);
   EXPECT_FALSE(FileHelper::FileExists(wal_path));
   uint64_t mapped_id;
   ASSERT_TRUE(id_map_->has(existing.pk_ref(), &mapped_id));

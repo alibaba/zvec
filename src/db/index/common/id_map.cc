@@ -118,6 +118,11 @@ void IDMap::remove(const std::string &key) {
 
 
 bool IDMap::has(const std::string &key, uint64_t *doc_id) const {
+  return lookup(key, doc_id).value_or(false);
+}
+
+
+Result<bool> IDMap::lookup(const std::string &key, uint64_t *doc_id) const {
   std::string value;
   auto s = rocksdb_context_.db_->Get(rocksdb_context_.read_opts_, key, &value);
   if (s.ok()) {
@@ -129,7 +134,13 @@ bool IDMap::has(const std::string &key, uint64_t *doc_id) const {
     if (doc_id) {
       *doc_id = INVALID_DOC_ID;
     }
-    return false;
+    if (s.IsNotFound()) {
+      return false;
+    }
+    LOG_ERROR("Failed to get key[%s] from IDMap[%s], code[%d], reason[%s]",
+              key.c_str(), working_dir_.c_str(), s.code(),
+              s.ToString().c_str());
+    return tl::make_unexpected(Status::InternalError());
   }
 }
 
