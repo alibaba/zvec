@@ -447,8 +447,9 @@ class BufferStorage : public IndexStorage {
       }
 
       if ((immutable || !owner_->buffer_pool_->writable()) &&
-          try_read_resident_immutable(reads, count))
+          try_read_resident_immutable(reads, count)) {
         return true;
+      }
 
       // Copied results share one bounded allocation. Only returned slices
       // retain its budget; an idle thread must not keep result bytes alive.
