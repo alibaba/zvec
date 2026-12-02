@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -21,6 +22,7 @@
 #include <string>
 #include <tuple>
 #include <vector>
+#include <ailego/pattern/defer.h>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
@@ -314,6 +316,55 @@ TEST(IVFTurboCompatibility, ReopensLegacyFp32File) {
     ASSERT_EQ(0, index->close());
   }
   test_util::RemoveTestFiles(path);
+}
+
+TEST(IVFTurboCompatibility, RotatedInt8TrainsAndSearchesThroughCentroids) {
+  constexpr uint32_t dim = 64;
+  constexpr uint32_t count = 32;
+  const std::string path = "ivf_legacy_rotated_int8.index";
+  test_util::RemoveTestFiles(path);
+  AILEGO_DEFER([&]() { test_util::RemoveTestFiles(path); });
+
+  class CentroidSearchIndex : public IVFIndex {
+   public:
+    int init(const BaseIndexParam &param) {
+      proxima_index_params_.set(core::PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD,
+                                0u);
+      return Index::init(param);
+    }
+  };
+
+  const auto param =
+      IVFIndexParamBuilder()
+          .with_dimension(dim)
+          .with_data_type(DataType::DT_FP32)
+          .with_n_list(1)
+          .with_quantizer_param(QuantizerParam(QuantizerType::kInt8, true))
+          .build();
+  auto writer = std::make_shared<CentroidSearchIndex>();
+  ASSERT_EQ(0, writer->init(*param));
+  Index::Pointer index = writer;
+  ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+  std::array<float, dim> row;
+  for (uint32_t id = 0; id < count; ++id) {
+    for (uint32_t j = 0; j < dim; ++j) row[j] = id + j;
+    ASSERT_EQ(0, index->add({DenseVector{row.data()}}, id));
+  }
+  ASSERT_EQ(0, index->train());
+  EXPECT_EQ(count, index->get_doc_count());
+  ASSERT_EQ(0, index->close());
+
+  auto reader = std::make_shared<CentroidSearchIndex>();
+  ASSERT_EQ(0, reader->init(*param));
+  index = reader;
+  ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, false}));
+  const auto query = IVFQueryParamBuilder().with_topk(1).with_nprobe(1).build();
+  SearchResult result;
+  ASSERT_EQ(0, index->search({DenseVector{row.data()}}, query, &result));
+  ASSERT_EQ(1u, result.doc_list_.size());
+  EXPECT_EQ(count - 1, result.doc_list_.front().key());
+  EXPECT_TRUE(std::isfinite(result.doc_list_.front().score()));
+  ASSERT_EQ(0, index->close());
 }
 
 // Force the old public pipeline to produce a genuine converter-based artifact.
