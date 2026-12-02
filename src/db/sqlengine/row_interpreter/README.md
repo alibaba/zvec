@@ -35,10 +35,12 @@ metadata already held by each `ForwardColumn`. It reads the column's cached
 CPU-readability and alignment flag once at binding time. Columns can share
 chunk boundaries while keeping their own values and validity buffers.
 
-Regular chunks use a stride. Nearly regular chunks use a position estimate
-checked against the chunk ends. Highly irregular chunks use a bucket table
-to narrow the search. Empty chunks, different chunk boundaries across
-columns, and sliced arrays with nonzero offsets are supported.
+Regular chunks use a stride, including a possibly shorter final chunk.
+For irregular chunks, the sealed view builds one bucket table per distinct
+set of chunk boundaries. Columns and queries sharing that layout reuse the
+table. Each bucket identifies the chunk containing its first row.
+Empty chunks, different chunk boundaries across columns, and sliced arrays
+with nonzero offsets are supported.
 `ColumnBinding::MakeRowNumberChecked()` exposes a virtual `uint64` row number
 without allocating a value per row.
 

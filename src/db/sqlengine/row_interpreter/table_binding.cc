@@ -85,8 +85,6 @@ void ColumnBinding::set_layout(BorrowedLayout layout) {
     local_mask_ = chunks_.stride - 1;
   } else if (chunks_.buckets && !chunks_.buckets->empty()) {
     bucket_chunks_ = chunks_.buckets->data();
-  } else if (length_ > 0) {
-    chunks_per_row_ = static_cast<double>(ends.size()) / length_;
   }
 }
 

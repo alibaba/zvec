@@ -1487,7 +1487,7 @@ void ForwardFilterReadTest::expect_independent_chunk_boundaries(bool skewed) {
     EXPECT_NE(view->column(0)->data()->num_chunks(),
               view->column(1)->data()->num_chunks());
     EXPECT_EQ(view->column(0)->stride(), 0);
-    EXPECT_EQ(view->column(0)->chunk_buckets().empty(), !skewed);
+    EXPECT_FALSE(view->column(0)->chunk_buckets().empty());
     EXPECT_NE(&view->column(0)->chunk_ends(), &view->column(1)->chunk_ends());
   }
   constexpr int kMinOther = 10;
@@ -1755,7 +1755,9 @@ TEST_P(IpcForwardFilterReadTest, SharesBoundariesAndBucketsByLayout) {
   const auto &c = *view->column(2);
   const auto &d = *view->column(3);
   EXPECT_EQ(a.stride(), 0);
-  EXPECT_TRUE(a.chunk_buckets().empty());
+  EXPECT_FALSE(a.chunk_buckets().empty());
+  EXPECT_EQ(&a.chunk_buckets(), &b.chunk_buckets());
+  EXPECT_NE(&a.chunk_buckets(), &c.chunk_buckets());
   EXPECT_EQ(&a.chunk_ends(), &b.chunk_ends());
   EXPECT_NE(&a.chunk_ends(), &c.chunk_ends());
   EXPECT_FALSE(c.chunk_buckets().empty());
@@ -1781,6 +1783,7 @@ TEST_P(IpcForwardFilterReadTest, UniformChunksLocateByStride) {
   ASSERT_NE(uniform, nullptr);
   const auto &column = *uniform->column(0);
   EXPECT_EQ(column.stride(), 3);  // Empty chunks do not break uniformity.
+  EXPECT_TRUE(column.chunk_buckets().empty());
   for (uint64_t row = 0; row < 8; ++row) {
     auto location = column.locate(row);
     ASSERT_TRUE(location.has_value());

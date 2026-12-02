@@ -263,6 +263,18 @@ TEST_F(RowInterpreterPredicateTest,
     ASSERT_OK_AND_ASSIGN(auto binding, TableBinding::Make(table_, true));
     const auto &column = *binding->column(0);
     ASSERT_EQ(column.stride(), layout.stride);
+    // A column owner may supply just the chunk ends for row lookup.
+    using row_interpreter::ColumnBinding;
+    ColumnBinding::BorrowedLayout borrowed;
+    borrowed.owner = binding->column(0);
+    borrowed.arrays = &column.arrays();
+    borrowed.ends = &column.chunk_ends();
+    borrowed.stride = layout.stride;
+    borrowed.read_span = [](const void *owner, size_t chunk) {
+      return static_cast<const ColumnBinding *>(owner)->span(chunk);
+    };
+    ASSERT_OK_AND_ASSIGN(auto without_buckets,
+                         ColumnBinding::Bind(column.field(), chunks, borrowed));
     int row = 0;
     for (size_t chunk = 0; chunk < layout.lengths.size(); ++chunk) {
       EXPECT_EQ(column.chunk_begin(chunk), row);
@@ -271,6 +283,9 @@ TEST_F(RowInterpreterPredicateTest,
       for (int i = 0; i < layout.lengths[chunk]; ++i, ++row) {
         int64_t local = -1;
         EXPECT_EQ(column.locate(row, &local), chunk) << row;
+        EXPECT_EQ(local, i) << row;
+        local = -1;
+        EXPECT_EQ(without_buckets->locate(row, &local), chunk) << row;
         EXPECT_EQ(local, i) << row;
       }
     }

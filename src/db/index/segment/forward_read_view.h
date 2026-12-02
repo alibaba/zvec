@@ -118,7 +118,8 @@ class ForwardColumn final {
     return chunks_->stride;
   }
 
-  // Optional coarse row-to-chunk lookup for highly uneven chunk lengths.
+  // Coarse row-to-chunk lookup shared by columns with the same irregular
+  // boundaries. Empty for regular layouts and columns with no chunks.
   // Entry b contains the chunk holding row b << bucket_shift().
   const std::vector<uint32_t> &chunk_buckets() const {
     return chunks_->buckets;
@@ -149,7 +150,6 @@ class ForwardColumn final {
 
     std::vector<int64_t> ends;
     int64_t stride{0};
-    double chunks_per_row{0};
     std::vector<uint32_t> buckets;
     int bucket_shift{0};
   };

@@ -19,9 +19,9 @@ namespace zvec::row_interpreter {
 // An Arrow column bound for row-by-row access.
 //
 // The binding retains the column's buffers through `data()`. Regular chunk
-// layouts use direct lookup. Irregular layouts use an estimate or a bucket
-// and verify the result against the actual chunk ends. The binding is
-// immutable and safe to share across threads and predicates.
+// layouts use direct lookup. Irregular layouts search the chunk ends,
+// narrowed by a bucket table when available. The binding is immutable
+// and safe to share across threads and predicates.
 class ColumnBinding final {
  public:
   using Ptr = std::shared_ptr<const ColumnBinding>;
@@ -170,29 +170,9 @@ class ColumnBinding final {
       }
       return chunk;
     }
-    // Nearly equal chunks: estimate once, then check the actual boundaries.
-    const size_t count = chunks_.ends->size();
-    size_t chunk =
-        std::min(count - 1, static_cast<size_t>(row * chunks_per_row_));
-    if (row >= end_rows_[chunk]) {
-      ++chunk;
-      if (row < end_rows_[chunk]) return chunk;
-      ++chunk;
-      if (row >= end_rows_[chunk]) {
-        chunk = static_cast<size_t>(
-            std::upper_bound(end_rows_ + chunk + 1, end_rows_ + count, row) -
-            end_rows_);
-      }
-    } else if (chunk && row < end_rows_[chunk - 1]) {
-      --chunk;
-      if (chunk == 0 || row >= end_rows_[chunk - 1]) return chunk;
-      --chunk;
-      if (chunk && row < end_rows_[chunk - 1]) {
-        chunk = static_cast<size_t>(
-            std::upper_bound(end_rows_, end_rows_ + chunk, row) - end_rows_);
-      }
-    }
-    return chunk;
+    const auto &ends = *chunks_.ends;
+    return static_cast<size_t>(std::upper_bound(ends.begin(), ends.end(), row) -
+                               ends.begin());
   }
 
   std::shared_ptr<arrow::Field> field_;
@@ -206,7 +186,6 @@ class ColumnBinding final {
   const int64_t *end_rows_ = nullptr;
   const uint32_t *bucket_chunks_ = nullptr;
   bool borrowed_ = false;
-  double chunks_per_row_ = 0;
   int stride_shift_ = -1;
   int64_t local_mask_ = 0;
 };

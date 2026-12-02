@@ -99,42 +99,22 @@ void ForwardColumn::ChunkLayout::prepare() {
   if (stride) return;
 
   const int64_t length = ends.back();
-  chunks_per_row = static_cast<double>(ends.size()) / length;
-  // The estimate increases monotonically, so checking both endpoints bounds
-  // its error for every row. Near-regular layouts need no per-bucket storage.
-  int64_t begin = 0;
-  for (size_t i = 0; i < ends.size(); ++i) {
-    const auto first = static_cast<int64_t>(begin * chunks_per_row);
-    const auto last = static_cast<int64_t>((ends[i] - 1) * chunks_per_row);
-    constexpr int64_t kMaxChunkError = 2;
-    if (first < static_cast<int64_t>(i) - kMaxChunkError ||
-        last > static_cast<int64_t>(i) + kMaxChunkError) {
-      const int64_t average = length / static_cast<int64_t>(ends.size());
-      while ((int64_t{1} << bucket_shift) <= average / 2) ++bucket_shift;
-      const int64_t count = ((length - 1) >> bucket_shift) + 1;
-      buckets.resize(static_cast<size_t>(count) + 1);
-      size_t chunk = 0;
-      for (int64_t b = 0; b < count; ++b) {
-        while (ends[chunk] <= (b << bucket_shift)) ++chunk;
-        buckets[b] = static_cast<uint32_t>(chunk);
-      }
-      buckets.back() = static_cast<uint32_t>(ends.size() - 1);
-      return;
-    }
-    begin = ends[i];
+  // Round the average chunk length down to a power of two so the number
+  // of buckets stays proportional to the number of chunks.
+  const int64_t average = length / static_cast<int64_t>(ends.size());
+  while ((int64_t{1} << bucket_shift) <= average / 2) ++bucket_shift;
+  const int64_t count = ((length - 1) >> bucket_shift) + 1;
+  buckets.resize(static_cast<size_t>(count) + 1);
+  size_t chunk = 0;
+  for (int64_t b = 0; b < count; ++b) {
+    while (ends[chunk] <= (b << bucket_shift)) ++chunk;
+    buckets[b] = static_cast<uint32_t>(chunk);
   }
+  buckets.back() = static_cast<uint32_t>(ends.size() - 1);
 }
 
 size_t ForwardColumn::ChunkLayout::locate(int64_t row) const {
   if (stride) return static_cast<size_t>(row / stride);
-  if (buckets.empty()) {
-    size_t chunk =
-        std::min(static_cast<size_t>(row * chunks_per_row), ends.size() - 1);
-    // prepare() bounds the distance from the true chunk for this layout.
-    while (row >= ends[chunk]) ++chunk;
-    while (chunk && row < ends[chunk - 1]) --chunk;
-    return chunk;
-  }
   const auto bucket = static_cast<size_t>(row >> bucket_shift);
   const auto first = buckets[bucket];
   if (row < ends[first]) return first;
