@@ -330,8 +330,6 @@ int zvec_inverted_bitmap_try_merge_dense(roaring_bitmap_t *bitmap,
   return 1;
 }
 
-constexpr size_t kBitsetWords = 1024;
-
 typedef struct PortablePosting {
   const char *headers;
   uint32_t count;
