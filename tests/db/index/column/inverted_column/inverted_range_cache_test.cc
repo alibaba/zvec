@@ -467,6 +467,33 @@ TEST_F(InvertedRangeCacheTest, PlannerReducesOwnedRangeDecoding) {
   verify(data, {bound - 1, bound, bound + 1}, Raw);
 }
 
+TEST_F(InvertedRangeCacheTest, PlannerComplementsShortCompleteBucketScan) {
+  create();
+  constexpr int32_t kDocuments = 256000;
+  std::vector<std::optional<int32_t>> data;
+  data.reserve(kDocuments);
+  for (int32_t id = 0; id < kDocuments; ++id) {
+    data.emplace_back(id);
+    ASSERT_TRUE(column_->insert(id, Raw(id)).ok());
+  }
+  ASSERT_TRUE(column_->seal().ok());
+  reopen();
+
+  const auto *cache = column_->range_cache();
+  ASSERT_NE(cache, nullptr);
+  constexpr size_t kTailBuckets = 19;
+  ASSERT_GT(cache->buckets.size(), kTailBuckets);
+  const size_t tail_begin = cache->buckets.size() - kTailBuckets;
+  const auto bound = Decode(cache->buckets[tail_begin - 1].end);
+  const auto plan = column_->explain_range(Raw(bound), CompareOp::LE);
+  EXPECT_EQ(plan.path, RangeQueryPath::ScanRight);
+  EXPECT_EQ(plan.range_begin, tail_begin);
+  EXPECT_EQ(plan.range_end, cache->buckets.size());
+  EXPECT_EQ(plan.boundary_bucket, SIZE_MAX);
+  EXPECT_TRUE(plan.flip);
+  verify(data, {bound}, Raw);
+}
+
 TEST_F(InvertedRangeCacheTest, SubtractsFullBucketsAndRestoresBoundaryTerms) {
   create();
   auto data = values(true, false, 2 << 16);

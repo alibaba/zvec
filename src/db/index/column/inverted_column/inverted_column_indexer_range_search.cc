@@ -101,8 +101,9 @@ RangeQueryPlan InvertedColumnIndexer::plan_range(
   // zero would spuriously favor scanning a bucket containing a large term.
   const uint64_t boundary_work =
       boundary != SIZE_MAX ? sum_work(boundary, boundary + 1) : 0;
-  const uint64_t flip_bytes =
-      ((static_cast<uint64_t>(max_id_.load()) + 64) / 64) * sizeof(uint64_t);
+  const uint64_t doc_id_domain = static_cast<uint64_t>(max_id_.load()) + 1;
+  const bool covers_full_domain = index->total_cardinality == doc_id_domain;
+  const uint64_t flip_bytes = ((doc_id_domain + 63) / 64) * sizeof(uint64_t);
   auto make_plan = [&](RangeQueryPath path, size_t begin, size_t end,
                        size_t prefix_index, bool flip) {
     RangeQueryPlan candidate;
@@ -113,7 +114,8 @@ RangeQueryPlan InvertedColumnIndexer::plan_range(
     candidate.boundary_bucket = boundary;
     candidate.left_inclusive = plan.left_inclusive;
     candidate.flip = flip;
-    candidate.estimated_work = sum_work(begin, end) + boundary_work;
+    const uint64_t bucket_work = sum_work(begin, end);
+    candidate.estimated_work = bucket_work + boundary_work;
     if (prefix_index == SIZE_MAX && boundary == SIZE_MAX && end > begin) {
       const auto cardinality =
           (end ? buckets[end - 1].cumulative_cardinality : 0) -
@@ -134,15 +136,24 @@ RangeQueryPlan InvertedColumnIndexer::plan_range(
           InvertedRangeCache::kContainerSetupWork;
     }
     if (flip) {
-      // A run-only prefix with no NULLs can remain compact through the
-      // complement. Charge the prefix and correction payload instead of a
-      // dense pass over the entire DocID domain.
       uint64_t complement_work = flip_bytes;
-      if (prefix_index != SIZE_MAX && index->prefixes[prefix_index].runs_only &&
-          index->total_cardinality == uint64_t(max_id_.load()) + 1) {
+      if (covers_full_domain && prefix_index == SIZE_MAX &&
+          boundary == SIZE_MAX) {
+        // Roaring creates full runs for absent containers. Use the scanned
+        // bucket work as a proxy for flipping occupied containers.
+        constexpr uint64_t kDocIdsPerContainer = uint64_t{1} << 16;
+        const uint64_t containers =
+            (doc_id_domain + kDocIdsPerContainer - 1) / kDocIdsPerContainer;
+        complement_work = std::min(
+            flip_bytes,
+            containers * InvertedRangeCache::kContainerSetupWork + bucket_work);
+      } else if (covers_full_domain && prefix_index != SIZE_MAX &&
+                 index->prefixes[prefix_index].runs_only) {
+        // A run-only prefix with no NULLs can remain compact through the
+        // complement. Charge the prefix and correction payload.
         complement_work =
             std::min(flip_bytes, index->prefixes[prefix_index].copy_bytes +
-                                     sum_work(begin, end) + boundary_work);
+                                     bucket_work + boundary_work);
       }
       candidate.estimated_work += complement_work;
     }
