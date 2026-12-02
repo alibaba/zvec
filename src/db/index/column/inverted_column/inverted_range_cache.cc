@@ -16,12 +16,12 @@
 #include <cstring>
 #include <string_view>
 #include "inverted_codec.h"
+#include "inverted_range_posting_reader.h"
 
 namespace zvec {
 namespace {
 
 constexpr std::string_view kMetadataVersion = "zvec-range-prefix-v1";
-constexpr size_t kMaxBoundaryTermBytes = 128;
 constexpr size_t kMaxSuffixCheckpoints = 13;
 
 std::string prefix_key(const std::string &field, size_t index) {
@@ -76,63 +76,19 @@ bool decode_bucket(std::string_view key, InvertedRangeCache::Bucket &bucket) {
                                  bucket.end.data(), bucket.end.size()) <= 0;
 }
 
-// Record upper bounds on work for suffixes of this bucket. Keep only powers
-// of two and the final eligible suffix to bound memory per prefix.
-std::vector<InvertedRangeCache::SuffixCheckpoint> build_suffix_checkpoints(
-    rocksdb::Iterator &terms, const InvertedRangeCache::Bucket &bucket) {
-  std::vector<InvertedRangeCache::SuffixCheckpoint> checkpoints;
-  std::string first_term;
-  uint64_t work = 0;
-  terms.SeekForPrev(bucket.end);
-  for (size_t n = 1;
-       n <= InvertedRangeCache::kMaxBoundaryProbeTerms && terms.Valid();
-       ++n, terms.Prev()) {
-    const auto key = terms.key();
-    // The optional metadata should stay small even for long string keys.
-    if (key.size() > kMaxBoundaryTermBytes ||
-        InvertedIndexCodec::CMP(key.data(), key.size(), bucket.begin.data(),
-                                bucket.begin.size()) < 0) {
-      break;
-    }
-    const uint64_t term_work =
-        InvertedRangeCache::short_term_work(terms.value());
-    if (term_work == 0) break;
-    work += term_work;
-    first_term.assign(key.data(), key.size());
-    if ((n & (n - 1)) == 0) checkpoints.push_back({first_term, work});
-  }
-  if (!terms.status().ok()) return {};
-  if (work && checkpoints.back().work != work) {
-    checkpoints.push_back({std::move(first_term), work});
-  }
-  return checkpoints;
-}
-
 }  // namespace
 
 void InvertedRangeCache::Prefix::prepare_layout() {
   roaring_statistics_t statistics;
   roaring_bitmap_statistics(bitmap.get(), &statistics);
-  runs_only = statistics.n_containers != 0 &&
-              statistics.n_run_containers == statistics.n_containers;
-  batch_subtractable =
-      statistics.n_run_containers == 0 && statistics.n_array_containers <= 256;
-}
-
-uint64_t InvertedRangeCache::short_term_work(const rocksdb::Slice &value) {
-  if (value.empty()) return 0;
-  const auto count = static_cast<unsigned char>(value[0]);
-  if (count == 0 || count > INVERT_ID_LIST_SIZE_THRESHOLD ||
-      value.size() != 1 + count * sizeof(uint32_t)) {
-    return 0;
-  }
-  return kContainerSetupWork + 2 * value.size();
+  container_count = statistics.n_containers;
+  runs_only =
+      container_count != 0 && statistics.n_run_containers == container_count;
 }
 
 std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Build(
     RocksdbContext &context, rocksdb::ColumnFamilyHandle *ranges,
-    rocksdb::ColumnFamilyHandle *terms, uint32_t max_id,
-    const roaring_bitmap_t *null_bitmap) {
+    uint32_t max_id, const roaring_bitmap_t *null_bitmap) {
   if (!ranges) return nullptr;
   const uint64_t domain = uint64_t(max_id) + 1;
   const uint64_t null_count =
@@ -146,24 +102,22 @@ std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Build(
   std::unique_ptr<rocksdb::Iterator> iter(
       context.db_->NewIterator(options, ranges));
   uint64_t decode_work = 0;
+  InvertedRangePostingReader reader;
   for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
     Bucket bucket;
     if (!decode_bucket(iter->key().ToString(), bucket) ||
         (!cache->buckets.empty() &&
          !before(cache->buckets.back().end, bucket.begin)))
       return nullptr;
-    roaring_bitmap_t *raw = nullptr;
-    auto status = InvertedIndexCodec::Deserialize(iter->value().data(),
-                                                  iter->value().size(), &raw);
-    BitmapPtr bitmap(raw);
-    if (!status.ok() || !bitmap) return nullptr;
+    const auto value = iter->value();
+    BitmapPtr bitmap(reader.deserialize(value.data(), value.size()));
+    if (!bitmap) return nullptr;
     const uint64_t cardinality = roaring_bitmap_get_cardinality(bitmap.get());
     if (cardinality > domain - null_count - cache->total_cardinality)
       return nullptr;
     cache->total_cardinality += cardinality;
     bucket.cumulative_cardinality = cache->total_cardinality;
-    // Conservative byte-work bound: an unaligned view copies its payload
-    // before merging. Keep descriptor setup separate from those data passes.
+    // Estimate the cost of decoding and merging the serialized posting.
     decode_work +=
         uint64_t(iter->value().size()) * 2 +
         uint64_t(bitmap->high_low_container.size) * kContainerSetupWork;
@@ -188,11 +142,9 @@ std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Build(
     if (bucket_index >= cache->buckets.size() ||
         iter->key() != cache->buckets[bucket_index].key)
       return nullptr;
-    roaring_bitmap_t *raw = nullptr;
-    auto status = InvertedIndexCodec::Deserialize(iter->value().data(),
-                                                  iter->value().size(), &raw);
-    BitmapPtr bitmap(raw);
-    if (!status.ok() || !bitmap) return nullptr;
+    const auto value = iter->value();
+    BitmapPtr bitmap(reader.deserialize(value.data(), value.size()));
+    if (!bitmap) return nullptr;
     roaring_bitmap_or_inplace(cumulative.get(), bitmap.get());
     const uint64_t cardinality =
         cache->buckets[bucket_index].cumulative_cardinality;
@@ -209,7 +161,7 @@ std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Build(
     roaring_bitmap_shrink_to_fit(prefix.get());
     const auto copy_bytes = roaring_bitmap_portable_size_in_bytes(prefix.get());
     cache->prefixes.push_back(
-        {bucket_index + 1, std::move(prefix), copy_bytes, {}});
+        {bucket_index + 1, std::move(prefix), copy_bytes});
     cache->prefixes.back().prepare_layout();
   }
   if (!iter->status().ok() || bucket_index != cache->buckets.size() ||
@@ -219,18 +171,6 @@ std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Build(
       roaring_bitmap_maximum(cumulative.get()) > max_id ||
       (null_count && roaring_bitmap_intersect(cumulative.get(), null_bitmap)))
     return nullptr;
-  if (terms) {
-    try {
-      std::unique_ptr<rocksdb::Iterator> term_iter(
-          context.db_->NewIterator(options, terms));
-      for (auto &prefix : cache->prefixes) {
-        prefix.suffix_checkpoints = build_suffix_checkpoints(
-            *term_iter, cache->buckets[prefix.end_bucket - 1]);
-      }
-    } catch (const std::bad_alloc &) {
-      // The prefix cache is usable without the optional suffix checkpoints.
-    }
-  }
   return cache;
 }
 
@@ -250,11 +190,8 @@ rocksdb::Status InvertedRangeCache::store(RocksdbContext &context,
   for (unsigned i = 0; i < prefixes.size(); ++i) {
     const auto &prefix = prefixes[i];
     append_number(encoded, uint64_t(prefix.end_bucket));
-    append_number(encoded, uint32_t(prefix.suffix_checkpoints.size()));
-    for (const auto &checkpoint : prefix.suffix_checkpoints) {
-      append_key(encoded, checkpoint.first_term);
-      append_number(encoded, checkpoint.work);
-    }
+    // Earlier branch builds may have stored optional boundary checkpoints.
+    append_number(encoded, uint32_t{0});
     value.resize(prefix.copy_bytes);
     roaring_bitmap_portable_serialize(prefix.bitmap.get(), value.data());
     auto status =
@@ -314,7 +251,7 @@ std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Load(
   rocksdb::ReadOptions options = context.read_opts_;
   options.fill_cache = false;
   uint64_t previous_end = 0;
-  InvertedIndexCodec::MergeScratch decode_scratch;
+  InvertedRangePostingReader reader;
   for (unsigned i = 0; i < prefix_count; ++i) {
     uint64_t end;
     uint32_t checkpoint_count;
@@ -326,25 +263,20 @@ std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Load(
     const auto &bucket = cache->buckets[end - 1];
     Prefix prefix;
     prefix.end_bucket = end;
-    prefix.suffix_checkpoints.reserve(checkpoint_count);
-    for (unsigned j = 0; j < checkpoint_count; ++j) {
-      std::string_view term;
+    for (uint32_t j = 0; j < checkpoint_count; ++j) {
+      std::string_view checkpoint_term;
       uint64_t work;
-      if (!take_key(input, term) || term.size() > kMaxBoundaryTermBytes ||
-          !take_number(input, work) || !work || before(term, bucket.begin) ||
-          before(bucket.end, term) ||
-          (j && (work <= prefix.suffix_checkpoints.back().work ||
-                 !before(term, prefix.suffix_checkpoints.back().first_term))))
+      if (!take_key(input, checkpoint_term) || !take_number(input, work)) {
         return nullptr;
-      prefix.suffix_checkpoints.push_back({std::string(term), work});
+      }
     }
     rocksdb::PinnableSlice value;
     const auto status =
         context.db_->Get(options, context.db_->DefaultColumnFamily(),
                          prefix_key(field, i), &value);
     if (!status.ok() || !value.size()) return nullptr;
-    prefix.bitmap.reset(InvertedIndexCodec::deserialize_portable_bitmap(
-        value.data(), value.size(), decode_scratch, true));
+    prefix.bitmap.reset(
+        reader.deserialize_portable(value.data(), value.size(), true));
     const char *validation_error = nullptr;
     if (!prefix.bitmap ||
         !roaring_bitmap_internal_validate(prefix.bitmap.get(),

@@ -28,7 +28,6 @@ enum class RangeQueryPath {
   ScanRight,
   PrefixAdd,
   PrefixSubtract,
-  PrefixSubtractAddBoundary,
 };
 
 struct RangeQueryPlan {
@@ -41,10 +40,6 @@ struct RangeQueryPlan {
   bool flip{false};
   bool sparse_union{false};
   uint64_t estimated_work{0};
-  // Optional prefix ending at the boundary bucket. The fields above describe
-  // the original plan if the bounded correction cannot complete.
-  size_t boundary_subtract_prefix{SIZE_MAX};
-  uint64_t boundary_subtract_budget{0};
 };
 
 // Immutable cumulative bitmaps built from sealed RANGES. The fixed sixteenth
@@ -53,10 +48,8 @@ class InvertedRangeCache {
  public:
   // Byte-work proxy for setting up an owned container and its payload.
   static constexpr uint64_t kContainerSetupWork = 128;
-  static constexpr size_t kMaxBoundaryProbeTerms = 2048;
   static constexpr unsigned kQuantiles = 16;
   static constexpr const char *kNoCacheSealValue = "sealed-no-range-prefix-v1";
-  static uint64_t short_term_work(const rocksdb::Slice &value);
   struct BitmapDeleter {
     void operator()(roaring_bitmap_t *bitmap) const {
       roaring_bitmap_free(bitmap);
@@ -70,17 +63,12 @@ class InvertedRangeCache {
     uint64_t cumulative_cardinality{0};
     uint64_t cumulative_decode_work{0};
   };
-  struct SuffixCheckpoint {
-    std::string first_term;
-    uint64_t work;
-  };
   struct Prefix {
     size_t end_bucket{0};
     BitmapPtr bitmap;
     uint64_t copy_bytes{0};
-    std::vector<SuffixCheckpoint> suffix_checkpoints;
+    uint64_t container_count{0};
     bool runs_only{false};
-    bool batch_subtractable{false};
 
     // Derived from the loaded bitmap; no on-disk metadata change is needed.
     void prepare_layout();
@@ -89,8 +77,7 @@ class InvertedRangeCache {
   // Returns no cache when source buckets cannot safely support prefix plans.
   static std::unique_ptr<InvertedRangeCache> Build(
       RocksdbContext &context, rocksdb::ColumnFamilyHandle *ranges,
-      rocksdb::ColumnFamilyHandle *terms, uint32_t max_id,
-      const roaring_bitmap_t *null_bitmap);
+      uint32_t max_id, const roaring_bitmap_t *null_bitmap);
 
   // Store the bitmaps separately to avoid assembling a single large value.
   // The caller publishes the resulting metadata as the column's seal value.

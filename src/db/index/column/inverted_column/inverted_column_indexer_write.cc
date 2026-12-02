@@ -454,8 +454,8 @@ Status InvertedColumnIndexer::seal() {
       return status;
     }
     try {
-      cache = InvertedRangeCache::Build(ctx_, cf_ranges_, cf_terms_,
-                                        max_id_.load(), null_bitmap_->bitmap());
+      cache = InvertedRangeCache::Build(ctx_, cf_ranges_, max_id_.load(),
+                                        null_bitmap_->bitmap());
       if (!cache) {
         seal_value = InvertedRangeCache::kNoCacheSealValue;
       } else if (auto stored = cache->store(ctx_, field_.name(), seal_value);

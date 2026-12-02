@@ -56,10 +56,6 @@ class ReadCounter : public rocksdb::StackableDB {
     ++reads;
     if (cf && cf->GetName() == "value$TERMS") {
       ++term_iters;
-      if (fail_next_term_iterator.exchange(false)) {
-        return rocksdb::NewErrorIterator(
-            rocksdb::Status::IOError("injected TERM iterator failure"));
-      }
     }
     if (cf && cf->GetName() == "value$RANGES") ++range_iters;
     return StackableDB::NewIterator(options, cf);
@@ -86,7 +82,6 @@ class ReadCounter : public rocksdb::StackableDB {
   std::atomic<size_t> term_gets{0};
   std::atomic<size_t> term_iters{0};
   std::atomic<size_t> range_iters{0};
-  std::atomic<bool> fail_next_term_iterator{false};
 };
 
 class InvertedRangeCacheTest : public testing::Test {
@@ -228,11 +223,11 @@ TEST_F(InvertedRangeCacheTest, CompactRunsSupportSubtractAndComplementPlans) {
   ASSERT_NE(cache, nullptr);
   ASSERT_GT(cache->prefixes.size(), 1);
   ASSERT_TRUE(cache->prefixes[1].runs_only);
-  const auto &bucket = cache->buckets[cache->prefixes[1].end_bucket - 8];
-  const auto bound = Decode(bucket.begin) + 1;
-  for (CompareOp op : {CompareOp::LT, CompareOp::GT}) {
+  const auto &bucket = cache->buckets[cache->prefixes[1].end_bucket - 2];
+  const auto bound = Decode(bucket.end);
+  for (CompareOp op : {CompareOp::LE, CompareOp::GT}) {
     const auto plan = column_->explain_range(Raw(bound), op);
-    EXPECT_EQ(plan.path, RangeQueryPath::PrefixSubtractAddBoundary);
+    EXPECT_EQ(plan.path, RangeQueryPath::PrefixSubtract);
   }
   verify(data, {bound - 1, bound, bound + 1, 90000}, Raw);
   reopen();
@@ -508,119 +503,6 @@ TEST_F(InvertedRangeCacheTest, PlannerReducesOwnedRangeDecoding) {
   EXPECT_LT(plan.range_end - plan.range_begin,
             cache->buckets.size() - boundary);
   verify(data, {bound - 1, bound, bound + 1}, Raw);
-}
-
-TEST_F(InvertedRangeCacheTest, SubtractsFullBucketsAndRestoresBoundaryTerms) {
-  create();
-  auto data = values(true, false, 2 << 16);
-  ASSERT_TRUE(column_->seal().ok());
-  ASSERT_NE(column_->search(Raw(0), CompareOp::LE), nullptr);
-  const auto *cache = column_->range_cache();
-  ASSERT_NE(cache, nullptr);
-  ASSERT_GE(cache->prefixes.size(), 2);
-  const size_t end = cache->prefixes[1].end_bucket;
-  ASSERT_GT(end, cache->prefixes[0].end_bucket + 16);
-  const size_t boundary = end - 8;
-  const auto &bucket = cache->buckets[boundary];
-  const auto first = Decode(bucket.begin);
-  const auto last = Decode(bucket.end);
-  const auto middle = first + (last - first) / 2;
-  ASSERT_LT(first, middle);
-  ASSERT_LT(middle, last);
-
-  const auto at_begin = column_->explain_range(Raw(first), CompareOp::GT);
-  const auto in_bucket = column_->explain_range(Raw(middle), CompareOp::LT);
-  for (const auto &plan : {at_begin, in_bucket}) {
-    EXPECT_EQ(plan.path, RangeQueryPath::PrefixSubtractAddBoundary);
-    EXPECT_EQ(plan.boundary_bucket, boundary);
-    EXPECT_EQ(plan.range_begin, boundary);
-    EXPECT_EQ(plan.range_end, end);
-  }
-  EXPECT_TRUE(at_begin.flip);
-  EXPECT_FALSE(in_bucket.flip);
-  verify(data, {first, middle, last}, Raw);
-  reopen();
-  verify(data, {first, middle, last}, Raw);
-}
-
-TEST_F(InvertedRangeCacheTest, MixedPrefixDefersBoundaryRestoration) {
-  create();
-  constexpr int32_t kFirstBlock = 1 << 16;
-  constexpr int32_t kCount = kFirstBlock + (1 << 14);
-  const auto data = values(true, false, kCount);
-  ASSERT_TRUE(column_->seal().ok());
-  ASSERT_NE(column_->search(Raw(0), CompareOp::LE), nullptr);
-  const auto *cache = column_->range_cache();
-  ASSERT_NE(cache, nullptr);
-  ASSERT_GE(cache->prefixes.size(), 2);
-  const auto &prefix = cache->prefixes[1];
-  ASSERT_GT(prefix.end_bucket, cache->prefixes[0].end_bucket + 16);
-  EXPECT_GT(
-      roaring_bitmap_range_cardinality(prefix.bitmap.get(), 0, kFirstBlock),
-      4096);
-  const auto last_block = roaring_bitmap_range_cardinality(prefix.bitmap.get(),
-                                                           kFirstBlock, kCount);
-  ASSERT_GT(last_block, 0);
-  ASSERT_LE(last_block, 4096);
-
-  const auto first = Decode(cache->buckets[prefix.end_bucket - 8].begin);
-  const auto plan = column_->explain_range(Raw(first), CompareOp::GT);
-  EXPECT_EQ(plan.path, RangeQueryPath::PrefixSubtractAddBoundary);
-  verify(data, {first - 1, first, first + 1}, Raw);
-  reopen();
-  verify(data, {first}, Raw);
-}
-
-TEST_F(InvertedRangeCacheTest, NearPrefixSubtractUsesBoundedTermProbe) {
-  create();
-  std::vector<std::optional<int32_t>> data;
-  for (int32_t i = 0; i < 160000; ++i) data.emplace_back(i);
-  std::mt19937 random(881);
-  std::shuffle(data.begin(), data.end(), random);
-  for (uint32_t id = 0; id < data.size(); ++id) {
-    ASSERT_TRUE(column_->insert(id, Raw(*data[id])).ok());
-  }
-  ASSERT_TRUE(column_->seal().ok());
-  ASSERT_NE(column_->search(Raw(0), CompareOp::LE), nullptr);
-  const auto *cache = column_->range_cache();
-  ASSERT_NE(cache, nullptr);
-  ASSERT_GT(cache->prefixes.size(), 3);
-  const auto &bucket = cache->buckets[cache->prefixes[3].end_bucket - 1];
-  const auto near_end = Decode(bucket.end) - 2;
-  const auto near_begin = Decode(bucket.begin) + 1;
-  const auto fast = column_->explain_range(Raw(near_end), CompareOp::GT);
-  ASSERT_EQ(fast.path, RangeQueryPath::PrefixAdd);
-  ASSERT_EQ(fast.boundary_subtract_prefix, 3);
-  ASSERT_GT(fast.boundary_subtract_budget, 0);
-  const auto fallback = column_->explain_range(Raw(near_begin), CompareOp::GT);
-  ASSERT_EQ(fallback.path, RangeQueryPath::PrefixSubtractAddBoundary);
-  ASSERT_EQ(fallback.boundary_subtract_prefix, SIZE_MAX);
-
-  auto original = std::move(context_.db_);
-  context_.db_ = std::make_unique<ReadCounter>(original.get());
-  auto *counter = static_cast<ReadCounter *>(context_.db_.get());
-  auto result = column_->search(Raw(near_end), CompareOp::GT);
-  EXPECT_NE(result, nullptr);
-  EXPECT_EQ(counter->term_iters.load(), 1);
-  EXPECT_EQ(counter->range_iters.load(), 0);
-
-  result = column_->search(Raw(near_begin), CompareOp::GT);
-  EXPECT_NE(result, nullptr);
-  // The larger suffix is excluded before opening a second TERM iterator.
-  EXPECT_EQ(counter->term_iters.load(), 2);
-  EXPECT_EQ(counter->range_iters.load(), 1);
-
-  counter->fail_next_term_iterator = true;
-  result = column_->search(Raw(near_end), CompareOp::GT);
-  EXPECT_NE(result, nullptr);
-  if (result) {
-    EXPECT_EQ(result->count(), data.size() - near_end - 1);
-  }
-  EXPECT_EQ(counter->term_iters.load(), 4);
-  EXPECT_EQ(counter->range_iters.load(), 2);
-  context_.db_ = std::move(original);
-
-  verify(data, {near_end, near_begin}, Raw);
 }
 
 TEST_F(InvertedRangeCacheTest, RepeatedValuesAndNullsKeepUniqueBoundaries) {

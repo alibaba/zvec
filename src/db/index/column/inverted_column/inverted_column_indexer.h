@@ -256,9 +256,6 @@ class InvertedColumnIndexer {
   Result<roaring_bitmap_t *> execute_range_plan(
       const std::string &term, const RangeQueryPlan &plan,
       const InvertedRangeCache *cache) const;
-  InvertedRangeCache::BitmapPtr try_subtract_boundary(
-      const std::string &term, const RangeQueryPlan &plan,
-      const InvertedRangeCache &cache) const;
   Result<roaring_bitmap_t *> get_bitmap_lt_raw(const std::string &term,
                                                bool include_eq) const;
   Result<roaring_bitmap_t *> get_bitmap_gt_raw(const std::string &term,

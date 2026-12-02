@@ -14,17 +14,10 @@
 
 #include <algorithm>
 #include <memory>
-#include <ailego/pattern/defer.h>
 #include "inverted_column_indexer.h"
+#include "inverted_range_posting_reader.h"
 
 namespace zvec {
-namespace {
-
-constexpr uint64_t kMinBoundaryProbeWork =
-    16 * InvertedRangeCache::kContainerSetupWork;
-
-}  // namespace
-
 RangeQueryPlan InvertedColumnIndexer::explain_range(const std::string &value,
                                                     CompareOp op) const {
   switch (op) {
@@ -82,7 +75,7 @@ RangeQueryPlan InvertedColumnIndexer::plan_range(
   // either side of a boundary. Even a small change in the number of complete
   // buckets can otherwise select thousands more point seeks/merges. Preserve
   // the existing physical boundary side for the fallback plan, except at exact
-  // endpoints below. A bounded probe can admit a prefix ending at this bucket.
+  // endpoints below.
   const bool legacy_build_left =
       query_left != range_covers_most_values(
                         term, query_left ? CompareOp::LT : CompareOp::GT);
@@ -123,8 +116,7 @@ RangeQueryPlan InvertedColumnIndexer::plan_range(
       const auto cardinality =
           (end ? buckets[end - 1].cumulative_cardinality : 0) -
           (begin ? buckets[begin - 1].cumulative_cardinality : 0);
-      const uint64_t containers =
-          index->prefixes.front().bitmap->high_low_container.size;
+      const uint64_t containers = index->prefixes.front().container_count;
       // Below Roaring's lazy array threshold, a short sequence of unions can
       // stay sparse and avoid allocating/scanning dense temporary containers.
       // Only complete buckets are eligible: an unmeasured TERM boundary may
@@ -136,8 +128,7 @@ RangeQueryPlan InvertedColumnIndexer::plan_range(
     if (prefix_index != SIZE_MAX) {
       candidate.estimated_work += index->prefixes[prefix_index].copy_bytes;
       candidate.estimated_work +=
-          uint64_t(
-              index->prefixes[prefix_index].bitmap->high_low_container.size) *
+          index->prefixes[prefix_index].container_count *
           InvertedRangeCache::kContainerSetupWork;
     }
     if (flip) {
@@ -164,15 +155,15 @@ RangeQueryPlan InvertedColumnIndexer::plan_range(
                                         SIZE_MAX, !query_left)
                             : make_plan(RangeQueryPath::ScanRight, right_begin,
                                         buckets.size(), SIZE_MAX, query_left);
-  size_t boundary_subtract_prefix = SIZE_MAX;
-  uint64_t boundary_subtract_work = 0;
+  // For an interior term, only plans walking the same boundary side as the
+  // original scan are eligible. At the ends there may be no such prefix.
+  if (boundary != SIZE_MAX && !single_left && !single_right &&
+      (legacy_build_left ? index->prefixes.front().end_bucket > left_end
+                         : index->prefixes.back().end_bucket < right_begin)) {
+    return plan;
+  }
   auto consider = [&](RangeQueryPlan candidate) {
     if (!boundary_side_allowed(candidate)) {
-      if (candidate.path == RangeQueryPath::PrefixSubtract &&
-          candidate.range_begin == candidate.range_end) {
-        boundary_subtract_prefix = candidate.prefix_index;
-        boundary_subtract_work = candidate.estimated_work;
-      }
       return;
     }
     const auto penalty = [](const RangeQueryPlan &p) {
@@ -190,68 +181,21 @@ RangeQueryPlan InvertedColumnIndexer::plan_range(
   consider(make_plan(RangeQueryPath::ScanRight, right_begin, buckets.size(),
                      SIZE_MAX, query_left));
 
-  // The prefix set is bounded. Considering all eligible prefixes also
-  // accounts for a farther but substantially smaller run-compressed prefix.
-  for (size_t i = 0; i < index->prefixes.size(); ++i) {
-    const size_t end = index->prefixes[i].end_bucket;
-    if (end <= left_end) {
-      consider(
-          make_plan(RangeQueryPath::PrefixAdd, end, left_end, i, !query_left));
-    }
+  // Try the closest prefixes first. Farther prefixes can still win when
+  // they are cheaper to copy, until the correction alone exceeds the best plan.
+  for (size_t i = index->prefixes.size(); i > 0; --i) {
+    const size_t end = index->prefixes[i - 1].end_bucket;
+    if (end > left_end) continue;
+    if (sum_work(end, left_end) + boundary_work > plan.estimated_work) break;
+    consider(make_plan(RangeQueryPath::PrefixAdd, end, left_end, i - 1,
+                       !query_left));
   }
   for (size_t i = 0; i < index->prefixes.size(); ++i) {
     const size_t end = index->prefixes[i].end_bucket;
-    if (end >= right_begin) {
-      consider(make_plan(RangeQueryPath::PrefixSubtract, right_begin, end, i,
-                         !query_left));
-    }
-  }
-  if (boundary_subtract_prefix != SIZE_MAX &&
-      boundary_subtract_work < plan.estimated_work) {
-    // Reserve at most a quarter of the savings for the boundary correction.
-    // Only savings from eliminating complete buckets count toward the budget.
-    const uint64_t saved_work =
-        std::min(sum_work(plan.range_begin, plan.range_end),
-                 plan.estimated_work - boundary_subtract_work);
-    const uint64_t budget = saved_work / 4;
-    if (budget >= kMinBoundaryProbeWork) {
-      const auto &checkpoints =
-          index->prefixes[boundary_subtract_prefix].suffix_checkpoints;
-      const auto limit = std::upper_bound(
-          checkpoints.begin(), checkpoints.end(), budget,
-          [](uint64_t work, const InvertedRangeCache::SuffixCheckpoint &point) {
-            return work < point.work;
-          });
-      if (limit != checkpoints.begin() &&
-          cmp(term.data(), term.size(), (limit - 1)->first_term.data(),
-              (limit - 1)->first_term.size()) >= 0) {
-        plan.boundary_subtract_prefix = boundary_subtract_prefix;
-        plan.boundary_subtract_budget = budget;
-      }
-    }
-  }
-
-  if (boundary != SIZE_MAX && plan.path == RangeQueryPath::PrefixAdd &&
-      !plan.boundary_subtract_budget && plan.range_end - plan.range_begin > 1) {
-    // A later prefix can build the same left side by removing the entire
-    // boundary bucket along with the excess full buckets, then adding back
-    // the same TERM postings as the original additive plan.
-    const size_t additive_buckets = plan.range_end - plan.range_begin;
-    for (size_t i = 0; i < index->prefixes.size(); ++i) {
-      const auto &prefix = index->prefixes[i];
-      const size_t end = prefix.end_bucket;
-      if (end < right_begin) continue;
-      if (end - boundary >= additive_buckets) break;
-      const auto candidate =
-          make_plan(RangeQueryPath::PrefixSubtractAddBoundary, boundary, end, i,
-                    plan.flip);
-      // Batched masks keep bounded arrays and bitsets stable until the
-      // boundary has been restored. Compact runs use Roaring directly.
-      if (candidate.estimated_work < plan.estimated_work &&
-          (prefix.batch_subtractable || prefix.runs_only)) {
-        plan = candidate;
-      }
-    }
+    if (end < right_begin) continue;
+    if (sum_work(right_begin, end) + boundary_work > plan.estimated_work) break;
+    consider(make_plan(RangeQueryPath::PrefixSubtract, right_begin, end, i,
+                       !query_left));
   }
   return plan;
 }
@@ -259,72 +203,48 @@ RangeQueryPlan InvertedColumnIndexer::plan_range(
 Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
     const std::string &term, const RangeQueryPlan &plan,
     const InvertedRangeCache *index) const {
-  if (!index) {
-    auto result = plan.path == RangeQueryPath::ScanLeft
-                      ? get_bitmap_lt_raw(term, plan.left_inclusive)
-                      : get_bitmap_gt_raw(term, !plan.left_inclusive);
+  const bool scan_left = plan.path == RangeQueryPath::ScanLeft;
+  bool scan_partial_bucket = false;
+  if (index && plan.prefix_index == SIZE_MAX &&
+      plan.boundary_bucket != SIZE_MAX) {
+    const auto &bucket = index->buckets[plan.boundary_bucket];
+    const bool single_term = scan_left
+                                 ? plan.left_inclusive && term == bucket.begin
+                                 : !plan.left_inclusive && term == bucket.end;
+    scan_partial_bucket = !single_term;
+  }
+
+  // The traditional scan already walks both iterators to a partial boundary.
+  // Keep using it when the planner did not find a cheaper prefix.
+  if (!index || scan_partial_bucket) {
+    auto result = scan_left ? get_bitmap_lt_raw(term, plan.left_inclusive)
+                            : get_bitmap_gt_raw(term, !plan.left_inclusive);
     if (result && plan.flip) {
       result = flip_bitmap(result.value());
     }
     return result;
   }
 
-  const bool subtract_boundary = plan.path == RangeQueryPath::PrefixSubtract;
-  const bool subtract_ranges =
-      subtract_boundary ||
-      plan.path == RangeQueryPath::PrefixSubtractAddBoundary;
-  InvertedRangeCache::BitmapPtr bitmap;
-  bitmap.reset(plan.prefix_index == SIZE_MAX
-                   ? roaring_bitmap_create()
-                   : roaring_bitmap_copy(
-                         index->prefixes[plan.prefix_index].bitmap.get()));
+  const bool subtract = plan.path == RangeQueryPath::PrefixSubtract;
+  const bool use_prefix = plan.prefix_index != SIZE_MAX;
+  InvertedRangeCache::BitmapPtr bitmap(
+      use_prefix ? roaring_bitmap_copy(
+                       index->prefixes[plan.prefix_index].bitmap.get())
+                 : roaring_bitmap_create());
   if (!bitmap) {
     return tl::make_unexpected(Status::InternalError());
   }
   bool needs_repair = false;
-  zvec_inverted_bitmap_subtract deferred{};
-  AILEGO_DEFER([&]() { roaring_aligned_free(deferred.array_words); });
-  bool defer_subtract =
-      subtract_ranges && plan.range_end - plan.range_begin > 1;
-  InvertedIndexCodec::MergeScratch scratch(plan.sparse_union);
-  auto merge = [&](const rocksdb::Slice &value, bool subtract) {
-    if (defer_subtract) {
-      // Stay on the direct path while every destination remains dense. Start
-      // staging only when that path would shrink a container or reject the
-      // posting's layout; active masks must be finished before using Roaring.
-      if (!deferred.active && !value.empty() && value[0] == 0 &&
-          zvec_inverted_bitmap_try_merge_dense(bitmap.get(), value.data() + 1,
-                                               value.size() - 1, subtract,
-                                               false)) {
-        return Status::OK();
-      }
-      if (!value.empty() &&
-          (value[0] == 0 ? (subtract ? zvec_inverted_bitmap_defer_subtract(
-                                           &deferred, bitmap.get(),
-                                           value.data() + 1, value.size() - 1)
-                                     : zvec_inverted_bitmap_defer_restore(
-                                           &deferred, bitmap.get(),
-                                           value.data() + 1, value.size() - 1))
-                         : (static_cast<unsigned char>(value[0]) <=
-                                INVERT_ID_LIST_SIZE_THRESHOLD &&
-                            zvec_inverted_bitmap_defer_short(
-                                &deferred, bitmap.get(), value.data(),
-                                value.size(), subtract)))) {
-        return Status::OK();
-      }
-      if (!zvec_inverted_bitmap_finish_subtract(&deferred, bitmap.get())) {
-        return Status::InternalError();
-      }
-      defer_subtract = false;
-    }
-    if (!subtract) {
-      auto status = InvertedIndexCodec::merge_or(value.data(), value.size(),
-                                                 true, bitmap.get(), &scratch);
-      if (status.ok() && value[0] == 0) needs_repair = true;
-      return status;
-    }
-    return InvertedIndexCodec::merge_andnot(value.data(), value.size(),
-                                            bitmap.get(), &scratch);
+  InvertedRangePostingReader reader;
+  auto merge = [&](const rocksdb::Slice &value) {
+    const auto status =
+        use_prefix ? reader.merge(value.data(), value.size(), bitmap.get(),
+                                  subtract)
+                   : InvertedIndexCodec::merge_or(value.data(), value.size(),
+                                                  true, bitmap.get(),
+                                                  !plan.sparse_union);
+    if (status.ok() && !subtract && value[0] == 0) needs_repair = true;
+    return status;
   };
 
   if (plan.range_begin < plan.range_end) {
@@ -336,7 +256,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
         return tl::make_unexpected(Status::InternalError());
       }
       const auto value = ranges->value();
-      auto status = merge(value, subtract_ranges);
+      auto status = merge(value);
       if (!status.ok()) {
         return tl::make_unexpected(status);
       }
@@ -350,7 +270,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
   if (plan.boundary_bucket != SIZE_MAX) {
     const auto &bucket = index->buckets[plan.boundary_bucket];
     const bool boundary_left =
-        plan.path != RangeQueryPath::ScanRight && !subtract_boundary;
+        plan.path != RangeQueryPath::ScanRight && !subtract;
     const bool single_term = boundary_left
                                  ? plan.left_inclusive && term == bucket.begin
                                  : !plan.left_inclusive && term == bucket.end;
@@ -360,7 +280,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
           ctx_.db_->Get(ctx_.read_opts_, cf_terms_, term, &value);
       if (!read_status.ok())
         return tl::make_unexpected(Status::InternalError());
-      const auto status = merge(rocksdb::Slice(value), subtract_boundary);
+      const auto status = merge(rocksdb::Slice(value));
       if (!status.ok()) return tl::make_unexpected(status);
     } else {
       std::unique_ptr<rocksdb::Iterator> terms(
@@ -381,7 +301,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
                                       term.size(), plan.left_inclusive))) {
           break;
         }
-        auto status = merge(terms->value(), subtract_boundary);
+        auto status = merge(terms->value());
         if (!status.ok()) {
           return tl::make_unexpected(status);
         }
@@ -395,9 +315,6 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
 
   // An exact cached boundary needs only a bitmap copy. Repair cardinality
   // only when lazy OR was used.
-  if (!zvec_inverted_bitmap_finish_subtract(&deferred, bitmap.get())) {
-    return tl::make_unexpected(Status::InternalError());
-  }
   if (needs_repair) {
     roaring_bitmap_repair_after_lazy(bitmap.get());
   }
@@ -405,6 +322,13 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
     flip_bitmap(bitmap.get());
   }
   return bitmap.release();
+}
+
+Result<roaring_bitmap_t *> InvertedColumnIndexer::search_range(
+    const std::string &term, bool query_left, bool include_eq) const {
+  const auto *cache = range_cache();
+  return execute_range_plan(
+      term, plan_range(term, query_left, include_eq, cache), cache);
 }
 
 Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_lt(
