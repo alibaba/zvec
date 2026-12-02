@@ -130,7 +130,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_contain(
 
 Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_ne(
     const std::string &term) const {
-  if (sealed_) {
+  if (is_sealed()) {
     auto ret = get_bitmap_eq(term);
     if (ret) {
       ret = flip_bitmap(ret.value());
@@ -229,7 +229,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_lt_raw(
   iter_point = ctx_.db_->NewIterator(ctx_.read_opts_, cf_terms_);
   iter_point->SeekToFirst();
   AILEGO_DEFER([&]() { delete iter_point; });
-  if (sealed_ && cf_ranges_) {
+  if (is_sealed() && cf_ranges_) {
     iter_range = ctx_.db_->NewIterator(ctx_.read_opts_, cf_ranges_);
     iter_range->SeekToFirst();
   } else {
@@ -327,7 +327,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_gt_raw(
   rocksdb::Iterator *iter_point, *iter_range;
   iter_point = ctx_.db_->NewIterator(ctx_.read_opts_, cf_terms_);
   AILEGO_DEFER([&]() { delete iter_point; });
-  if (sealed_ && cf_ranges_) {
+  if (is_sealed() && cf_ranges_) {
     iter_range = ctx_.db_->NewIterator(ctx_.read_opts_, cf_ranges_);
   } else {
     iter_range = nullptr;
@@ -669,7 +669,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_null() const {
 
 
 Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_non_null() const {
-  if (sealed_) {
+  if (is_sealed()) {
     roaring_bitmap_t *bitmap = null_bitmap_.copy();
     roaring_bitmap_flip_inplace(bitmap, 0, max_id_ + 1);
     return bitmap;
@@ -896,7 +896,7 @@ Status InvertedColumnIndexer::evaluate_ratio(const std::string &value,
     return Status::PermissionDenied();
   }
 
-  if (sealed_ && doc_range_stat_) {
+  if (is_sealed() && doc_range_stat_) {
     std::string encoded_value = encode(value);
     doc_range_stat_->evaluate_ratio(encoded_value, op, total_size, range_size);
   } else {
@@ -916,7 +916,7 @@ inline Status InvertedColumnIndexer::estimate_range_ratio(
     return Status::PermissionDenied();
   }
 
-  if (sealed_ && doc_range_stat_) {
+  if (is_sealed() && doc_range_stat_) {
     doc_range_stat_->evaluate_ratio(term, op, total_count, matching_count);
   } else {
     *matching_count = 0;
@@ -932,7 +932,7 @@ bool InvertedColumnIndexer::range_covers_most_values(const std::string &term,
 
   // Estimation is only available for sealed indexes as they have the cumulative
   // distribution index.
-  if (!sealed_) {
+  if (!is_sealed()) {
     return false;
   }
 

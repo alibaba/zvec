@@ -115,7 +115,6 @@ Status InvertedColumnIndexer::open() {
   // Get indexer state
   s = ctx_.db_->Get(ctx_.read_opts_, key_sealed(), &value);
   if (s.ok()) {
-    sealed_ = true;
     read_only_ = true;
     if (enable_range_optimization_ &&
         value != InvertedRangeCache::kNoCacheSealValue) {
@@ -131,13 +130,9 @@ Status InvertedColumnIndexer::open() {
           LOG_WARN("Could not load stored range prefixes for %s", id().c_str());
         }
       }
-      if (range_cache_) {
-        range_cache_ready_.store(true, std::memory_order_release);
-      }
     }
-  } else if (s.code() == rocksdb::Status::kNotFound) {
-    sealed_ = false;
-  } else {
+    sealed_.store(true, std::memory_order_release);
+  } else if (!s.IsNotFound()) {
     LOG_ERROR("Failed to retrieve indexer state from %s", id().c_str());
     return Status::InternalError();
   }

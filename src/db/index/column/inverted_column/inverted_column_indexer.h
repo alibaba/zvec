@@ -83,9 +83,7 @@ class InvertedColumnIndexer {
  public:
   // Read-only diagnostics for sealed scalar range acceleration.
   const InvertedRangeCache *range_cache() const {
-    return range_cache_ready_.load(std::memory_order_acquire)
-               ? range_cache_.get()
-               : nullptr;
+    return is_sealed() ? range_cache_.get() : nullptr;
   }
 
   RangeQueryPlan explain_range(const std::string &value, CompareOp op) const;
@@ -214,7 +212,7 @@ class InvertedColumnIndexer {
    * \return True if the index is sealed, false otherwise
    */
   inline bool is_sealed() const {
-    return sealed_;
+    return sealed_.load(std::memory_order_acquire);
   }
 
 
@@ -447,13 +445,13 @@ class InvertedColumnIndexer {
 
 
   bool read_only_{false};
-  bool sealed_{false};
+  // Publishes the range buckets, CDF statistics and prefix cache to readers.
+  std::atomic<bool> sealed_{false};
   bool enable_range_optimization_{false};
   bool enable_extended_wildcard_{false};
   std::atomic<uint32_t> max_id_{0};
   ConcurrentRoaringBitmap32 null_bitmap_{};
   SegmentDocRangeStat::Ptr doc_range_stat_{nullptr};
-  std::atomic<bool> range_cache_ready_{false};
   std::unique_ptr<InvertedRangeCache> range_cache_;
 };
 

@@ -485,12 +485,9 @@ Status InvertedColumnIndexer::seal() {
     LOG_ERROR("Failed to seal %s", id().c_str());
     return Status::InternalError();
   }
-  sealed_ = true;
   read_only_ = true;
   range_cache_ = std::move(cache);
-  if (range_cache_) {
-    range_cache_ready_.store(true, std::memory_order_release);
-  }
+  sealed_.store(true, std::memory_order_release);
 
   return Status::OK();
 }
