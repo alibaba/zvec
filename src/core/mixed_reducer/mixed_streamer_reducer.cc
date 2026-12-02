@@ -184,7 +184,7 @@ int MixedStreamerReducer::feed_streamer(
     if (target_builder_ && !is_sparse_) {
       // Builders consume decoded vectors. Legacy and Turbo postings can
       // describe different stored types for the same original input type.
-      // Validate each decoded record against original_query_meta_ in read_vec.
+      // The merged holder checks the decoded vector layout.
       return true;
     }
     if (!slots_only && last_layout_source_) {
@@ -265,17 +265,9 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
   // append new docs after the existing ones instead of overwriting from 0.
   uint64_t id_offset = 0;
   uint32_t next_id = 0;
-  if (target_builder_ == nullptr) {
-    if (is_sparse_) {
-      auto provider = target_streamer_->create_sparse_provider();
-      if (provider) next_id = provider->slot_count();
-    } else {
-      auto provider = target_streamer_->create_provider();
-      if (provider) next_id = provider->slot_count();
-    }
-  }
-
   if (is_sparse_) {
+    if (auto target = target_streamer_->create_sparse_provider())
+      next_id = target->slot_count();
     for (size_t i = 0; i < num_of_add_threads_; i++) {
       add_group->submit(ailego::Closure::New(
           this, &MixedStreamerReducer::add_sparse_vec, &add_results[i]));
@@ -296,6 +288,8 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
 
     sparse_mt_list_.done();
   } else {
+    if (auto target = target_streamer_->create_provider())
+      next_id = target->slot_count();
     for (size_t i = 0; i < num_of_add_threads_; i++) {
       add_group->submit(ailego::Closure::New(
           this, &MixedStreamerReducer::add_vec, &add_results[i]));
@@ -400,8 +394,7 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
 
   const bool need_revert =
       reformer &&
-      (target_builder_ ||
-       !CanCopyReformedVectors(streamer->meta(), target_streamer_->meta()));
+      !CanCopyReformedVectors(streamer->meta(), target_streamer_->meta());
 
   // Whether the bytes handed to add_vec are still in the original input
   // format and must be re-encoded (quantized/converted) by the target.
@@ -412,14 +405,14 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
   if (quantizer != nullptr) {
     // Quantizer-encoded records can be copied raw only into an identical
     // target layout, including the metric: INT4 IP and L2 tails have the
-    // same size but different meanings. Otherwise (or when a builder consumes
-    // original vectors), dequantize back to the original format.
+    // same size but different meanings. Otherwise dequantize to the original
+    // format.
     const auto &source_meta = streamer->meta();
     const auto &target_meta = target_streamer_->meta();
     // A trained RaBitQ model still owns the rotation and centroids for its
     // codes.
     const bool same_layout =
-        target_builder_ == nullptr && !quantizer->require_train() &&
+        !quantizer->require_train() &&
         !quantizer->requires_original_vectors() &&
         turbo::QuantizerStorageDataTypeMatches(target_meta, source_meta) &&
         target_meta.quantizer_name() == source_meta.quantizer_name() &&
@@ -444,7 +437,7 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
 
   size_t ordinal = 0;
   const auto originals =
-      !target_builder_ && target_streamer_quantizer_ &&
+      target_streamer_quantizer_ &&
               target_streamer_quantizer_->requires_original_vectors()
           ? target_streamer_->original_provider()
           : nullptr;
@@ -529,16 +522,6 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
       needs_convert = need_encode;
     }
 
-    if (target_builder_ &&
-        (bytes.size() != original_query_meta_.element_size() ||
-         (!need_revert &&
-          (provider->data_type() != original_query_meta_.data_type() ||
-           provider->dimension() != original_query_meta_.dimension())))) {
-      LOG_ERROR("Decoded source vector does not match the builder input");
-      return IndexError_Mismatch;
-    }
-
-    // TODO: use id instead of key
     if (!mt_list_.produce(
             VectorItem(output_id, std::move(bytes), needs_convert))) {
       LOG_ERROR("Produce vector to queue failed. key[%lu]",

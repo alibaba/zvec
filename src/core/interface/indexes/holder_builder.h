@@ -18,19 +18,44 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/core/framework/index_converter.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_holder.h>
-#include <zvec/core/interface/index_param.h>
+#include <zvec/core/interface/index.h>
 #include "utility/stable_vector_holder.h"
 
 namespace zvec::core_interface {
 
 inline constexpr uint64_t kInvalidKey = std::numeric_limits<uint64_t>::max();
+
+inline int AddCachedVector(
+    const VectorData &vector, uint32_t doc_id, const core::IndexQueryMeta &meta,
+    std::mutex &mutex, std::vector<std::pair<uint64_t, std::string>> &docs) {
+  if (doc_id == UINT32_MAX) return core::IndexError_InvalidArgument;
+  if (std::holds_alternative<NullVector>(vector.vector)) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (doc_id < docs.size()) return core::IndexError_InvalidArgument;
+    docs.resize(doc_id + 1, {kInvalidKey, {}});
+    return 0;
+  }
+  const auto *dense = std::get_if<DenseVector>(&vector.vector);
+  if (!dense) {
+    LOG_ERROR("Invalid vector data");
+    return core::IndexError_Runtime;
+  }
+  std::string bytes(static_cast<const char *>(dense->data),
+                    meta.dimension() * meta.unit_size());
+  std::lock_guard<std::mutex> lock(mutex);
+  if (doc_id >= docs.size()) docs.resize(doc_id + 1, {kInvalidKey, {}});
+  docs[doc_id] = {doc_id, std::move(bytes)};
+  return 0;
+}
 
 inline uint32_t CountCachedVectors(
     const std::vector<std::pair<uint64_t, std::string>> &docs) {

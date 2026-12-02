@@ -322,30 +322,8 @@ int IVFIndex::add(const VectorData &vector, uint32_t doc_id) {
     LOG_ERROR("this IVF index is trained or has a pending build");
     return core::IndexError_Runtime;
   }
-  if (std::holds_alternative<NullVector>(vector.vector)) {
-    if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
-    if (doc_id == UINT32_MAX) return core::IndexError_InvalidArgument;
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (doc_id < doc_cache_.size()) return core::IndexError_InvalidArgument;
-    doc_cache_.resize(doc_id + 1, {kInvalidKey, {}});
-    return 0;
-  }
-  if (!is_open_ || is_read_only_ || doc_id == UINT32_MAX)
-    return core::IndexError_InvalidArgument;
-  if (!std::holds_alternative<DenseVector>(vector.vector)) {
-    LOG_ERROR("Invalid vector data");
-    return core::IndexError_Runtime;
-  }
-  const DenseVector &dense_vector = std::get<DenseVector>(vector.vector);
-  std::string out_vector_buffer = std::string(
-      static_cast<const char *>(dense_vector.data),
-      input_vector_meta_.dimension() * input_vector_meta_.unit_size());
-
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (doc_cache_.size() <= doc_id)
-    doc_cache_.resize(doc_id + 1, {kInvalidKey, {}});
-  doc_cache_[doc_id] = std::make_pair(doc_id, out_vector_buffer);
-  return 0;
+  return AddCachedVector(vector, doc_id, input_vector_meta_, mutex_,
+                         doc_cache_);
 }
 
 int IVFIndex::train() {
