@@ -43,12 +43,14 @@
 #endif
 #include <gtest/gtest.h>
 #include <magic_enum/magic_enum.hpp>
+#include <rocksdb/db.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include "db/collection_query_internal.h"
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/index/common/id_map.h"
 #include "db/index/common/type_helper.h"
 #include "db/index/common/version_manager.h"
 #include "index/utils/utils.h"
@@ -2754,6 +2756,60 @@ TEST_F(CollectionTest, Feature_DropIndex_Vector) {
   func("sparse_fp32");
 }
 
+TEST_F(CollectionTest, DroppedQuantizedIndexReopensWithBothVectorColumns) {
+  CollectionSchema schema("vectors");
+  auto quantized = std::make_shared<HnswIndexParams>(MetricType::IP, 16, 200,
+                                                     QuantizeType::FP16);
+  for (const auto *name : {"target", "other"}) {
+    ASSERT_TRUE(
+        schema
+            .add_field(std::make_shared<FieldSchema>(
+                name, DataType::VECTOR_FP32, uint32_t{2}, false, quantized))
+            .ok());
+  }
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+  const std::vector<float> a{1, 0}, b{0, 1};
+  Doc first, second;
+  first.set_pk("first");
+  first.set("target", a);
+  first.set("other", b);
+  second.set_pk("second");
+  second.set("target", b);
+  second.set("other", a);
+  std::vector<Doc> docs{first, second};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 2));
+  ASSERT_TRUE(collection_->optimize().ok());
+
+  auto manager = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manager.has_value());
+  const auto version = manager.value()->get_current_version();
+  ASSERT_EQ(1u, version.persisted_segment_metas().size());
+  const auto &blocks =
+      version.persisted_segment_metas().front()->persisted_blocks();
+  for (auto type :
+       {BlockType::VECTOR_INDEX, BlockType::VECTOR_INDEX_QUANTIZE}) {
+    ASSERT_TRUE(
+        std::any_of(blocks.begin(), blocks.end(), [&](const auto &block) {
+          return block.type() == type && block.contain_column("target");
+        }));
+  }
+  ASSERT_TRUE(collection_->drop_index("target").ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  SearchQuery query;
+  query.topk_ = 1;
+  query.target_.set_vector(std::string(reinterpret_cast<const char *>(a.data()),
+                                       a.size() * sizeof(float)));
+  for (const auto *column : {"target", "other"}) {
+    query.target_.field_name_ = column;
+    auto hits = collection_->query(query);
+    ASSERT_TRUE(hits.has_value()) << hits.error().message();
+    ASSERT_EQ(1u, hits->size());
+    EXPECT_EQ(query.target_.field_name_ == "target" ? "first" : "second",
+              hits->front()->pk());
+  }
+}
+
 TEST_F(CollectionTest, Feature_DropIndex_Scalar) {
 #ifdef __ANDROID__
   GTEST_SKIP() << "Skipped on Android: emulator filesystem lacks hardlink "
@@ -3307,6 +3363,304 @@ TEST_F(CollectionTest, Feature_Optimize_Concurrent_ReadWrite_NonBlocking) {
     ASSERT_NE(doc, nullptr);
     ASSERT_EQ(*doc, expect_doc);
   }
+}
+
+TEST_F(CollectionTest, Feature_Fetch_BatchScalarsPreserveLookupAndProjection) {
+  for (bool mmap : {false, true}) {
+    collection_.reset();
+    FileHelper::RemoveDirectory(col_path);
+    options_ = CollectionOptions{false, mmap, 64 * 1024 * 1024};
+    auto schema = make_schema();
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        "text", DataType::STRING, true))
+                    .ok());
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        "bytes", DataType::BINARY, true))
+                    .ok());
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        "items", DataType::ARRAY_INT32, true))
+                    .ok());
+    create(schema);
+    for (int begin : {0, 6}) {
+      std::vector<Doc> docs;
+      for (int i = begin; i < begin + 6; ++i) {
+        auto doc = make_doc("batch_" + std::to_string(i), i);
+        if (i % 3) {
+          doc.set("text", std::string("x\0y", 3) + std::string(256, 'a' + i));
+        }
+        if (i % 2) doc.set("bytes", std::string("\0\xff\0", 3));
+        if (i % 4) {
+          doc.set("items", i == 5 ? std::vector<int32_t>{}
+                                  : std::vector<int32_t>{i, -i});
+        }
+        docs.push_back(std::move(doc));
+      }
+      expect_write(collection_->insert(docs), docs.size());
+      if (begin == 0) {
+        ASSERT_TRUE(collection_->flush().ok());
+        ASSERT_TRUE(collection_->optimize().ok());
+      }
+    }
+    const std::vector<std::string> keys{"batch_11", "missing", "batch_5",
+                                        "batch_9",  "batch_1", "batch_9",
+                                        "batch_3",  ""};
+    bool deleted = false;
+    auto check = [&]() {
+      const std::vector<std::optional<std::vector<std::string>>> projections{
+          std::nullopt,
+          std::vector<std::string>{"items", "bytes", "value", "unknown",
+                                   "value"},
+          std::vector<std::string>{}};
+      for (const auto &projection : projections) {
+        auto batch = collection_->fetch(keys, projection, false);
+        ASSERT_TRUE(batch.has_value()) << batch.error().message();
+        ASSERT_EQ(batch->size(), 7u);
+        for (const auto &key : keys) {
+          auto single = collection_->fetch({key}, projection, false);
+          ASSERT_TRUE(single.has_value());
+          auto expected = single->at(key);
+          auto actual = batch->at(key);
+          EXPECT_EQ(expected == nullptr, key.empty() || key == "missing" ||
+                                             (deleted && key == "batch_3"));
+          ASSERT_EQ(actual == nullptr, expected == nullptr) << key;
+          if (!expected) continue;
+          EXPECT_EQ(actual->pk(), expected->pk());
+          EXPECT_EQ(actual->doc_id(), expected->doc_id());
+          for (const auto &field :
+               {"value", "text", "bytes", "items", "extra"}) {
+            EXPECT_EQ(actual->has(field), expected->has(field)) << field;
+          }
+          if (expected->has("value"))
+            EXPECT_EQ(actual->get<int32_t>("value"),
+                      expected->get<int32_t>("value"));
+          if (expected->has("text"))
+            EXPECT_EQ(actual->get<std::string>("text"),
+                      expected->get<std::string>("text"));
+          if (expected->has("bytes"))
+            EXPECT_EQ(actual->get<std::string>("bytes"),
+                      expected->get<std::string>("bytes"));
+          if (expected->has("items"))
+            EXPECT_EQ(actual->get<std::vector<int32_t>>("items"),
+                      expected->get<std::vector<int32_t>>("items"));
+          if (expected->has("extra"))
+            EXPECT_EQ(actual->get<int64_t>("extra"),
+                      expected->get<int64_t>("extra"));
+        }
+      }
+    };
+    check();
+    ASSERT_TRUE(collection_->flush().ok());
+    check();
+    expect_write(collection_->delete_({"batch_3"}), 1);
+    deleted = true;
+    ASSERT_TRUE(collection_->flush().ok());
+    ASSERT_TRUE(collection_->optimize().ok());
+    check();
+    ASSERT_TRUE(collection_
+                    ->add_column(std::make_shared<FieldSchema>(
+                                     "extra", DataType::INT64, true),
+                                 "value + 7", AddColumnOptions())
+                    .ok());
+    check();
+    options_.read_only_ = true;
+    reopen();
+    check();
+  }
+}
+
+TEST_F(CollectionTest, Feature_Fetch_BatchAllScalarTypesMatchSingleReads) {
+  auto normal = TestHelper::CreateNormalSchema(false);
+  CollectionSchema scalar_schema("batch_scalar_types");
+  for (const auto &field : normal->forward_fields()) {
+    ASSERT_TRUE(scalar_schema.add_field(field).ok());
+  }
+  for (bool mmap : {false, true}) {
+    collection_.reset();
+    FileHelper::RemoveDirectory(col_path);
+    options_ = CollectionOptions{false, mmap, 64 * 1024 * 1024};
+    collection_ = TestHelper::CreateCollectionWithDoc(col_path, scalar_schema,
+                                                      options_, 0, 12, false);
+    ASSERT_NE(collection_, nullptr);
+    std::vector<std::string> keys;
+    for (int row : {11, 2, 7, 2, 0}) {
+      keys.push_back(TestHelper::CreateDoc(row, scalar_schema).pk());
+    }
+    auto check = [&]() {
+      auto batch = collection_->fetch(keys, std::nullopt, false);
+      ASSERT_TRUE(batch.has_value());
+      EXPECT_EQ(batch->size(), 4u);
+      for (const auto &key : keys) {
+        auto single = collection_->fetch({key}, std::nullopt, false);
+        ASSERT_TRUE(single.has_value());
+        ASSERT_NE(batch->at(key), nullptr);
+        ASSERT_NE(single->at(key), nullptr);
+        EXPECT_EQ(*batch->at(key), *single->at(key));
+        EXPECT_EQ(batch->at(key)->doc_id(), single->at(key)->doc_id());
+      }
+    };
+    check();
+    ASSERT_TRUE(collection_->flush().ok());
+    check();
+    options_.read_only_ = true;
+    reopen();
+    check();
+  }
+}
+
+TEST_F(CollectionTest, Feature_Fetch_MultiGetPreservesKeyAndMutationSemantics) {
+  for (bool mmap : {false, true}) {
+    collection_.reset();
+    FileHelper::RemoveDirectory(col_path);
+    options_ = CollectionOptions{false, mmap, 64 * 1024 * 1024};
+    create(make_schema());
+    for (int begin : {0, 20}) {
+      std::vector<Doc> docs;
+      for (int row = begin; row < begin + 20; ++row) {
+        docs.push_back(make_doc("lookup_" + std::to_string(row), row));
+      }
+      expect_write(collection_->insert(docs), docs.size());
+      if (begin == 0) ASSERT_TRUE(collection_->flush().ok());
+    }
+    std::vector<std::string> mixed;
+    for (int row = 39; row >= 0; --row) {
+      mixed.push_back("lookup_" + std::to_string(row));
+      if (row % 5 == 0) mixed.push_back("lookup_1");
+      if (row % 7 == 0) mixed.push_back("missing");
+    }
+    mixed.push_back("");
+    const std::vector<std::vector<std::string>> batches{
+        {},
+        {"lookup_1", "lookup_1", "lookup_1"},
+        {"missing", "missing"},
+        {"missing", "missing2", "", "missing"},
+        mixed};
+    auto check = [&]() {
+      for (const auto &keys : batches) {
+        // Including vectors retains the point-lookup path and provides an
+        // independent reference even for batches with the same projections.
+        for (bool include_vector : {false, true}) {
+          for (const auto &projection :
+               {std::optional<std::vector<std::string>>{},
+                std::optional<std::vector<std::string>>(
+                    std::vector<std::string>{})}) {
+            auto batch = collection_->fetch(keys, projection, include_vector);
+            ASSERT_TRUE(batch.has_value()) << batch.error().message();
+            std::vector<std::string> distinct = keys;
+            std::sort(distinct.begin(), distinct.end());
+            distinct.erase(std::unique(distinct.begin(), distinct.end()),
+                           distinct.end());
+            ASSERT_EQ(batch->size(), distinct.size());
+            for (const auto &key : distinct) {
+              auto single =
+                  collection_->fetch({key}, projection, include_vector);
+              ASSERT_TRUE(single.has_value());
+              auto expected = single->at(key);
+              auto actual = batch->at(key);
+              ASSERT_EQ(actual == nullptr, expected == nullptr) << key;
+              if (!expected) continue;
+              EXPECT_EQ(*actual, *expected) << key;
+              EXPECT_EQ(actual->doc_id(), expected->doc_id()) << key;
+            }
+          }
+        }
+      }
+    };
+    check();
+    expect_write(collection_->delete_({"lookup_4", "lookup_35"}), 2);
+    check();
+    std::vector<Doc> updates{make_doc("lookup_1", 999),
+                             make_doc("lookup_35", 355)};
+    expect_write(collection_->upsert(updates), updates.size());
+    check();
+    ASSERT_TRUE(collection_->flush().ok());
+    ASSERT_TRUE(collection_->optimize().ok());
+    options_.read_only_ = true;
+    reopen();
+    check();
+  }
+}
+
+TEST_F(CollectionTest, Feature_Fetch_IDMapBatchLookup) {
+  auto id_map = IDMap::CreateAndOpen("lookup", col_path, true, false);
+  ASSERT_NE(id_map, nullptr);
+  ASSERT_TRUE(id_map->upsert("live", 17).ok());
+  ASSERT_TRUE(id_map->upsert("live2", 29).ok());
+
+  std::vector<uint64_t> ids{777};
+  ASSERT_TRUE(id_map->multi_get({}, &ids).ok());
+  EXPECT_TRUE(ids.empty());
+
+  ASSERT_TRUE(id_map->multi_get({"live"}, &ids).ok());
+  EXPECT_EQ(ids, (std::vector<uint64_t>{17}));
+  ASSERT_TRUE(id_map->multi_get({"missing"}, &ids).ok());
+  EXPECT_EQ(ids, (std::vector<uint64_t>{INVALID_DOC_ID}));
+
+  ASSERT_TRUE(
+      id_map->multi_get({"live2", "missing", "live", "live2"}, &ids).ok());
+  EXPECT_EQ(ids, (std::vector<uint64_t>{29, INVALID_DOC_ID, 17, 29}));
+}
+
+TEST_F(CollectionTest, Feature_Fetch_PropagatesIDMapReadError) {
+  namespace fs = std::filesystem;
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  std::vector<Doc> docs{make_doc("live", 1), make_doc("unreadable", 2)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), docs.size()));
+  ASSERT_TRUE(collection_->flush().ok());
+  collection_.reset();
+
+  // Put just one existing ID in a blob file so its read can fail while
+  // other keys in the same MultiGet still produce hits and misses.
+  auto path = FileHelper::MakeFilePath(col_path, FileID::ID_FILE, 0);
+  rocksdb::Options options;
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  rocksdb::DB *raw_db = nullptr;
+  auto opened = rocksdb::DB::Open(options, path, &raw_db);
+  ASSERT_TRUE(opened.ok()) << opened.ToString();
+  std::unique_ptr<rocksdb::DB> db(raw_db);
+  std::string id;
+  ASSERT_TRUE(db->Get({}, "unreadable", &id).ok());
+  ASSERT_TRUE(db->Put({}, "unreadable", id).ok());
+  ASSERT_TRUE(db->Flush({}).ok());
+  rocksdb::ColumnFamilyMetaData metadata;
+  db->GetColumnFamilyMetaData(&metadata);
+  ASSERT_EQ(metadata.blob_files.size(), 1u);
+  const auto blob_name = fs::path(metadata.blob_files[0].blob_file_name);
+  const fs::path blob = fs::path(path) / blob_name.filename();
+  db.reset();
+
+  options_.read_only_ = true;
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto saved_blob = blob.string() + ".saved";
+  fs::rename(blob, saved_blob);
+
+  const std::vector<std::vector<std::string>> requests{
+      {"unreadable"},
+      {"unreadable", "unreadable"},
+      {"live", "missing", "unreadable"}};
+  for (const auto &keys : requests) {
+    for (bool include_vector : {false, true}) {
+      SCOPED_TRACE(::testing::PrintToString(keys));
+      SCOPED_TRACE(include_vector);
+      auto result = collection_->fetch(keys, std::nullopt, include_vector);
+      EXPECT_FALSE(result.has_value());
+      if (!result) {
+        EXPECT_EQ(result.error().code(), StatusCode::INTERNAL_ERROR);
+        EXPECT_NE(result.error().message().find("IO error"), std::string::npos)
+            << result.error().message();
+      }
+    }
+  }
+
+  fs::rename(saved_blob, blob);
+  auto recovered = collection_->fetch({"live", "missing", "unreadable"});
+  ASSERT_TRUE(recovered.has_value()) << recovered.error().message();
+  EXPECT_NE(recovered->at("live"), nullptr);
+  EXPECT_EQ(recovered->at("missing"), nullptr);
+  EXPECT_NE(recovered->at("unreadable"), nullptr);
 }
 
 TEST_F(CollectionTest, Feature_Optimize_Superseded_Index_File_Removed) {
@@ -4767,6 +5121,51 @@ TEST_F(CollectionTest, Feature_Query_MaximumLengthFieldNames) {
   };
   ASSERT_NO_FATAL_FAILURE(check(true));
   ASSERT_NO_FATAL_FAILURE(check(false));
+}
+
+TEST_F(CollectionTest, Feature_Query_ReadOnlyDefaultTopk) {
+  constexpr int kDocCount = 1024;
+  auto schema = make_schema();
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "vector", DataType::VECTOR_FP32, 4, false,
+                      std::make_shared<HnswIndexParams>(MetricType::L2)))
+                  .ok());
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+
+  std::vector<Doc> docs;
+  docs.reserve(kDocCount);
+  for (int i = 0; i < kDocCount; ++i) {
+    Doc doc = make_doc(std::to_string(i), i);
+    ASSERT_TRUE(doc.set<std::vector<float>>(
+        "vector", {static_cast<float>(i), 0.0f, 0.0f, 0.0f}));
+    docs.push_back(std::move(doc));
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), docs.size()));
+  auto status = collection_->optimize();
+  ASSERT_TRUE(status.ok()) << status.message();
+  options_.read_only_ = true;
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  SearchQuery query;
+  query.target_.field_name_ = "vector";
+  const std::vector<float> vector(4, 0.0f);
+  query.target_.set_vector(
+      std::string(reinterpret_cast<const char *>(vector.data()),
+                  vector.size() * sizeof(float)));
+  query.output_fields_ = std::vector<std::string>{"value"};
+  auto projected = collection_->query(query);
+  ASSERT_TRUE(projected.has_value()) << projected.error().message();
+  ASSERT_EQ(projected->size(), 20u);
+
+  query.output_fields_ = std::vector<std::string>{};
+  auto unprojected = collection_->query(query);
+  ASSERT_TRUE(unprojected.has_value()) << unprojected.error().message();
+  ASSERT_EQ(unprojected->size(), projected->size());
+  for (size_t i = 0; i < projected->size(); ++i) {
+    EXPECT_EQ((*unprojected)[i]->pk(), (*projected)[i]->pk());
+    EXPECT_FLOAT_EQ((*unprojected)[i]->score(), (*projected)[i]->score());
+  }
 }
 
 TEST_F(CollectionTest, Feature_Query_General) {
