@@ -4,33 +4,71 @@ on:
   workflow_call:
     inputs:
       version:
+        description: Version of the uploaded wheels
         required: true
         type: string
-      runners:
-        description: JSON array of runner labels
-        type: string
-        default: '["windows-g9i", "windows-2025", "windows-2022", "windows-11-arm"]'
-      python_versions:
-        description: JSON array of Python versions
-        type: string
-        default: '["3.10", "3.11", "3.12", "3.13", "3.14"]'
       testpypi:
+        description: Install from TestPyPI with PyPI available for dependencies
         type: boolean
         default: false
 
 permissions:
   contents: read
 
+env:
+  ZVEC_VERSION: ${{ inputs.version }}
+  PUBLISH_TARGET: ${{ inputs.testpypi && 'testpypi' || 'pypi' }}
+
 jobs:
-  smoke_test:
-    name: Install zvec on ${{ matrix.runner }} (Python ${{ matrix.python }})
+  unix:
+    name: Install on ${{ matrix.runner }} (Python 3.11)
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Install and import zvec
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          INDEX_FLAGS=()
+          if [ "$PUBLISH_TARGET" = testpypi ]; then
+            INDEX_FLAGS=(--index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/)
+          fi
+
+          echo "Waiting for zvec==$ZVEC_VERSION on $PUBLISH_TARGET..."
+          for i in $(seq 1 30); do
+            if pip install "${INDEX_FLAGS[@]}" --dry-run "zvec==$ZVEC_VERSION" > /dev/null 2>&1; then
+              break
+            fi
+            if [ "$i" = 30 ]; then
+              echo "Timed out waiting for zvec==$ZVEC_VERSION on $PUBLISH_TARGET"
+              exit 1
+            fi
+            echo "Attempt $i/30: not yet available, retrying in 10s..."
+            sleep 10
+          done
+
+          python -m venv test_env
+          source test_env/bin/activate
+          pip install --upgrade pip
+          pip install "${INDEX_FLAGS[@]}" "zvec==$ZVEC_VERSION"
+          python -c "import zvec; print('Import OK:', zvec.__version__)"
+
+  windows:
+    name: Install on ${{ matrix.runner }} (Python ${{ matrix.python }})
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
-        runner: ${{ fromJSON(inputs.runners) }}
-        python: ${{ fromJSON(inputs.python_versions) }}
+        runner: [windows-g9i, windows-2025, windows-2022, windows-11-arm]
+        python: ['3.10', '3.11', '3.12', '3.13', '3.14']
         exclude:
           - runner: windows-11-arm
             python: '3.10'
@@ -38,43 +76,47 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
+          architecture: ${{ matrix.runner == 'windows-11-arm' && 'arm64' || 'x64' }}
 
-      - name: Install and import the published wheel
-        shell: python
-        env:
-          ZVEC_VERSION: ${{ inputs.version }}
-          WHEEL_INDEX: ${{ inputs.testpypi && 'https://test.pypi.org/simple/' || 'https://pypi.org/simple/' }}
+      - name: Install and import zvec
+        shell: powershell
+        working-directory: ${{ runner.temp }}
         run: |
-          import os
-          from pathlib import Path
-          import subprocess
-          import sys
-          import tempfile
-          import time
+          if ([string]::IsNullOrWhiteSpace($env:ZVEC_VERSION)) {
+            Write-Host "ERROR: ZVEC_VERSION is empty or not set. Cannot proceed with smoke test."
+            exit 1
+          }
 
-          version = os.environ['ZVEC_VERSION']
-          if not version:
-              sys.exit('Missing zvec wheel version')
-          requirement = f'zvec=={version}'
-          index = os.environ['WHEEL_INDEX']
-          with tempfile.TemporaryDirectory() as temp:
-              root = Path(temp)
-              env = root / 'venv'
-              subprocess.run([sys.executable, '-m', 'venv', env], check=True)
-              python = env / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
-              pip = [python, '-m', 'pip', '--isolated', '--disable-pip-version-check']
-              install = [*pip, 'install', '--index-url', 'https://pypi.org/simple/']
-              subprocess.run([*install, '--upgrade', 'pip'], check=True)
+          $version = $env:ZVEC_VERSION
+          if ($env:PUBLISH_TARGET -eq 'testpypi') {
+            $indexArgs = @("--index-url", "https://test.pypi.org/simple/", "--extra-index-url", "https://pypi.org/simple/")
+          } else {
+            $indexArgs = @()
+          }
+          Write-Host "Waiting for zvec==$version on $env:PUBLISH_TARGET..."
 
-              # Fetch zvec from the selected index and resolve its dependencies from PyPI.
-              download = [*pip, 'download', '--only-binary=:all:', '--no-deps', '--no-cache-dir',
-                          '--index-url', index, '--dest', root, requirement]
-              deadline = time.monotonic() + 300
-              while subprocess.run(download).returncode:
-                  if time.monotonic() >= deadline:
-                      sys.exit(f'Timed out waiting for {requirement} at {index}')
-                  time.sleep(10)
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $found = $false
+          for ($i = 1; $i -le 30; $i++) {
+            python -m pip install --only-binary=zvec --force-reinstall @indexArgs --dry-run "zvec==$version"
+            if ($LASTEXITCODE -eq 0) {
+              $found = $true
+              break
+            }
+            Write-Host "Attempt $i/30: not yet available, retrying in 10s..."
+            Start-Sleep -Seconds 10
+          }
+          if (-not $found) {
+            Write-Host "ERROR: Timed out waiting for zvec==$version."
+            exit 1
+          }
 
-              wheel, = root.glob('zvec-*.whl')
-              subprocess.run([*install, wheel], check=True)
-              subprocess.run([python, '-c', "import zvec; print('Import OK:', zvec.__version__)"], check=True)
+          python -m venv test_env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $venvPython = "test_env/Scripts/python.exe"
+          & $venvPython -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $venvPython -m pip install --only-binary=zvec --force-reinstall @indexArgs "zvec==$version"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $venvPython -c "import zvec; print('Import OK:', zvec.__version__)"

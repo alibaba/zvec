@@ -87,7 +87,6 @@ jobs:
     with:
       runner: macos-15-intel
       build_identifier: cp311-macosx_x86_64
-      publish: false
 
   build-and-test-linux-arm64:
     if: github.event_name != 'push' || github.ref != 'refs/heads/main'

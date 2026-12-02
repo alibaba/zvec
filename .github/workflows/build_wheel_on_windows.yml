@@ -1,22 +1,8 @@
-name: Build and Test PyPi Wheels on Windows
+name: Build Wheels on Windows
 
 on:
   workflow_call:
-    inputs:
-      publish_target:
-        description: 'Build only or publish to TestPyPI'
-        required: true
-        type: string
   workflow_dispatch:
-    inputs:
-      publish_target:
-        description: 'Build only or publish to TestPyPI'
-        required: true
-        default: 'testpypi'
-        type: choice
-        options:
-          - testpypi
-          - build-only
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.head_ref || '' }}-${{ github.base_ref || '' }}-${{ github.ref != 'refs/heads/main' || github.sha }}
@@ -43,8 +29,6 @@ jobs:
             msvc_arch: arm64
             wheel_arch: ARM64
             wheel_platform: win_arm64
-    outputs:
-      zvec_version: ${{ steps.log_vars.outputs.zvec_version }}
 
     steps:
       - name: Show env info
@@ -130,29 +114,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $venvPython -c "import zvec; print('Import OK:', zvec.__version__)"
 
-      - name: Log wheel variables
-        id: log_vars
+      - name: List built wheels
         shell: powershell
         run: |
-          $wheels = Get-ChildItem wheelhouse/*.whl | Select-Object -ExpandProperty FullName
-          
-          # Extract zvec version from wheel filename
-          $wheel = Get-ChildItem wheelhouse/zvec-*.whl | Select-Object -First 1
-          $filename = $wheel.Name
-          $version = [regex]::Match($filename, '^zvec-([^-]+)-').Groups[1].Value
-          
-          Write-Host "Detected zvec version: $version"
-          
-          # Output version for job outputs
-          "zvec_version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          
-          if ($env:GITHUB_STEP_SUMMARY) {
-            "Wheel files:" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
-            $wheels | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
-            "zvec version: $version" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
-          }
-          
-          "wheels=$($wheels -join ' ')" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "Wheel files:" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          Get-ChildItem wheelhouse/*.whl -Name | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
 
       - name: Upload built wheels
         uses: actions/upload-artifact@v7
@@ -160,38 +126,3 @@ jobs:
           name: windows-wheels-${{ matrix.arch }}
           path: wheelhouse/*.whl
           if-no-files-found: error
-
-  publish_wheels:
-    name: Publish wheels to TestPyPI
-    if: inputs.publish_target == 'testpypi'
-    runs-on: windows-g9i
-    needs: build_wheels_windows
-
-    steps:
-      - name: Download built wheels
-        uses: actions/download-artifact@v8
-        with:
-          pattern: windows-wheels-*
-          merge-multiple: true
-          path: wheelhouse/
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.11'
-
-      - name: Publish to TestPyPI
-        env:
-          TWINE_USERNAME: __token__
-          TWINE_PASSWORD: ${{ secrets.TEST_PYPI_API_TOKEN }}
-          TWINE_REPOSITORY_URL: https://test.pypi.org/legacy/
-        run: |
-          pip install twine
-          twine upload --skip-existing --verbose wheelhouse/*.whl
-
-  smoke_test:
-    needs: [publish_wheels, build_wheels_windows]
-    uses: ./.github/workflows/_smoke_test_wheels.yml
-    with:
-      version: ${{ needs.build_wheels_windows.outputs.zvec_version }}
-      testpypi: true

@@ -2,54 +2,54 @@ name: Build Wheels
 
 on:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      testpypi:
+        description: Publish to TestPyPI
+        type: boolean
+        required: true
 
 permissions:
   contents: read
 
 jobs:
   build_wheels_linux_x64:
-    name: Build wheels on ubuntu-24.04 (x64) for PyPi
+    name: Build wheels on ubuntu-24.04 (x64)
     uses: ./.github/workflows/_build_wheel_job.yml
     with:
       runner: ubuntu-24.04
-      publish: false
 
   build_wheels_linux_arm64:
-    name: Build wheels on ubuntu-24.04-arm (arm64) for PyPi
+    name: Build wheels on ubuntu-24.04-arm (arm64)
     uses: ./.github/workflows/_build_wheel_job.yml
     with:
       runner: ubuntu-24.04-arm
-      publish: false
 
   build_wheels_macos_arm64:
-    name: Build wheels on macos-15 (arm64) for PyPi
+    name: Build wheels on macos-15 (arm64)
     uses: ./.github/workflows/_build_wheel_job.yml
     with:
       runner: macos-15
-      publish: false
 
   build_wheels_macos_x64:
-    name: Build wheels on macos-15-intel (x64) for PyPi
+    name: Build wheels on macos-15-intel (x64)
     uses: ./.github/workflows/_build_wheel_job.yml
     with:
       runner: macos-15-intel
-      publish: false
 
   build_wheels_windows:
-    name: Build wheels on Windows (amd64 / arm64) for PyPi
+    name: Build wheels on Windows (amd64 / arm64)
     uses: ./.github/workflows/build_wheel_on_windows.yml
-    with:
-      publish_target: build-only
 
-  publish_pypi:
-    name: Publish all wheels to PyPI
+  publish_wheels:
+    name: Publish all wheels to ${{ inputs.testpypi && 'TestPyPI' || 'PyPI' }}
     needs:
       - build_wheels_linux_x64
       - build_wheels_linux_arm64
       - build_wheels_macos_arm64
       - build_wheels_macos_x64
       - build_wheels_windows
-    environment: pypi
+    environment: ${{ inputs.testpypi && 'testpypi' || 'pypi' }}
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.collect.outputs.version }}
@@ -97,23 +97,16 @@ jobs:
           python -m pip install twine
           python -m twine check dist/*.whl
 
-      - name: Upload to PyPI
+      - name: Upload wheels
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_RELEASE_TOKEN }}
-          TWINE_REPOSITORY_URL: https://upload.pypi.org/legacy/
+          TWINE_REPOSITORY_URL: ${{ inputs.testpypi && 'https://test.pypi.org/legacy/' || 'https://upload.pypi.org/legacy/' }}
         run: python -m twine upload --non-interactive --skip-existing dist/*.whl
 
-  smoke_test_unix:
-    needs: publish_pypi
+  smoke_test:
+    needs: publish_wheels
     uses: ./.github/workflows/_smoke_test_wheels.yml
     with:
-      version: ${{ needs.publish_pypi.outputs.version }}
-      runners: '["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15", "macos-15-intel"]'
-      python_versions: '["3.11"]'
-
-  smoke_test_windows:
-    needs: publish_pypi
-    uses: ./.github/workflows/_smoke_test_wheels.yml
-    with:
-      version: ${{ needs.publish_pypi.outputs.version }}
+      version: ${{ needs.publish_wheels.outputs.version }}
+      testpypi: ${{ inputs.testpypi == true }}
