@@ -244,8 +244,6 @@ Status RocksdbContext::validate_and_set_db_path(const std::string &db_path,
 
 void RocksdbContext::prepare_options(
     std::shared_ptr<rocksdb::MergeOperator> merge_op) {
-  create_opts_.max_open_files = 256;
-
   // Increase parallelism with default thread count (typically 16)
   create_opts_.IncreaseParallelism();
 
