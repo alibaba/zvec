@@ -101,11 +101,13 @@ class IVFSearcherContext : public IndexSearcher::Context {
 
   //! Update the parameters of context
   int update(const ailego::Params &params) override {
-    return apply_params(params, /*remember_query=*/true);
+    return apply_params(params, ParamUpdate::Query);
   }
 
  private:
-  int apply_params(const ailego::Params &params, bool remember_query) {
+  enum class ParamUpdate { Init, Query, Rebind };
+
+  int apply_params(const ailego::Params &params, ParamUpdate update) {
     float scan_ratio = scan_ratio_;
     uint32_t threshold = bruteforce_threshold_;
     const bool has_ratio =
@@ -120,10 +122,17 @@ class IVFSearcherContext : public IndexSearcher::Context {
       return IndexError_InvalidArgument;
     }
 
+    if (update == ParamUpdate::Rebind) {
+      // A nested IVF centroid searcher reserves its heap when topk is set.
+      // Resolve the query overrides before applying the destination's limits.
+      scan_ratio = query_scan_ratio_.value_or(scan_ratio);
+      threshold = query_bruteforce_threshold_.value_or(threshold);
+      nprobe = query_nprobe_.value_or(nprobe);
+    }
     scan_ratio_ = scan_ratio;
     bruteforce_threshold_ = threshold;
     set_search_limits(nprobe);
-    if (remember_query) {
+    if (update == ParamUpdate::Query) {
       if (has_ratio) query_scan_ratio_ = scan_ratio;
       if (has_threshold) query_bruteforce_threshold_ = threshold;
       // An omitted nprobe selects scan-ratio mode, including after a rebind.
@@ -166,7 +175,7 @@ class IVFSearcherContext : public IndexSearcher::Context {
  public:
   //! Initialize the context
   int init(const ailego::Params &params) {
-    return apply_params(params, /*remember_query=*/false);
+    return apply_params(params, ParamUpdate::Init);
   }
 
   //! Update the magic number
@@ -234,17 +243,8 @@ class IVFSearcherContext : public IndexSearcher::Context {
     centroid_searcher_ctx_ = std::move(centroid_ctx);
     scan_ratio_ = kDefaultScanRatio;
     bruteforce_threshold_ = kDefaultBfThreshold;
-    int ret = init(params);
+    int ret = apply_params(params, ParamUpdate::Rebind);
     ivf_check_error_code(ret);
-    // Reapply explicit requests, including the unclamped nprobe, against the
-    // new entity without retaining the previous index's defaults.
-    if (query_nprobe_) {
-      scan_ratio_ = query_scan_ratio_.value_or(scan_ratio_);
-      bruteforce_threshold_ =
-          query_bruteforce_threshold_.value_or(bruteforce_threshold_);
-      set_search_limits(*query_nprobe_);
-    }
-
     magic_ = magic_num;
 
     return 0;

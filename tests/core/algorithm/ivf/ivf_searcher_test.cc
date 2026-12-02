@@ -4218,6 +4218,11 @@ TEST_F(IVFSearcherTest, QueryNprobeSurvivesContextRebind) {
   IVFBuilder builder;
   Params build_params;
   build_params.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "4");
+  build_params.set(PARAM_IVF_BUILDER_OPTIMIZER_CLASS,
+                   std::string("IVFBuilder"));
+  Params centroid_params;
+  centroid_params.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "2");
+  build_params.set(PARAM_IVF_BUILDER_OPTIMIZER_PARAMS, centroid_params);
   ASSERT_EQ(0, builder.init(index_meta_, build_params));
   ASSERT_EQ(0, builder.train(CreateFixedCentroidTrainer(
                    index_meta_, {50.0f, 150.0f, 250.0f, 350.0f})));
@@ -4238,6 +4243,7 @@ TEST_F(IVFSearcherTest, QueryNprobeSurvivesContextRebind) {
   IVFStreamer streamer;
   ASSERT_EQ(0, searcher.init(defaults));
   ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+  defaults.set(PARAM_IVF_SEARCHER_NPROBE, 3U);
   ASSERT_EQ(0, streamer.init(index_meta_, defaults));
   ASSERT_EQ(0, streamer.open(storage));
   auto context = searcher.create_context();
@@ -4259,6 +4265,21 @@ TEST_F(IVFSearcherTest, QueryNprobeSurvivesContextRebind) {
     first_update = context->update(first_query);
   });
   ASSERT_EQ(0, first_update);
+
+  auto *source =
+      dynamic_cast<IVFSearcherContext *>(ivf->centroid_searcher_ctx().get());
+  ASSERT_NE(nullptr, source);
+  const size_t one_probe_capacity =
+      source->result_heap()->container().capacity();
+  ASSERT_EQ(0, streamer.search_impl(query.data(), qmeta, context));
+  auto *destination =
+      dynamic_cast<IVFSearcherContext *>(ivf->centroid_searcher_ctx().get());
+  ASSERT_NE(nullptr, destination);
+  ASSERT_EQ(1U, destination->result().size());
+  // Rebinding must reserve the nested IVF heap for the query's single probe.
+  EXPECT_EQ(one_probe_capacity,
+            destination->result_heap()->container().capacity());
+
   for (uint32_t nprobe : {2U, 4U, 1U, 0U, 64U, 2U}) {
     Params query_params;
     query_params.set(PARAM_IVF_SEARCHER_NPROBE, nprobe);
@@ -4378,6 +4399,12 @@ TEST_F(IVFSearcherTest, PartialQueryUpdatesSurviveContextRebind) {
   default_context->set_topk(4000);
   auto *default_ivf = dynamic_cast<IVFSearcherContext *>(default_context.get());
   ASSERT_NE(nullptr, default_ivf);
+  ASSERT_EQ(0, streamer.search_impl(query.data(), qmeta, default_context));
+  EXPECT_EQ(1000U, default_ivf->max_scan_count());
+  ASSERT_EQ(0, searcher.search_impl(query.data(), qmeta, default_context));
+  EXPECT_EQ(3U, default_ivf->centroid_searcher_ctx()->result().size());
+  EXPECT_EQ(4000U, default_ivf->max_scan_count());
+
   ASSERT_EQ(0, default_context->update(Params()));
   ASSERT_EQ(0, streamer.search_impl(query.data(), qmeta, default_context));
   EXPECT_FLOAT_EQ(0.1f, default_ivf->scan_ratio());

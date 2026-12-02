@@ -88,7 +88,13 @@ int HnswContext::init(ContextType type) {
   return 0;
 }
 
-int HnswContext::prepare_insertion(bool replayable) try {
+int HnswContext::prepare_insertion(level_t level, bool replayable) try {
+  level_topk(level);
+  // A per-call external vector source cannot be retained for recovery.
+  if (!replayable) {
+    prune_selected_indices_.reserve(
+        (std::max)(entity_->l0_neighbor_cnt(), entity_->upper_neighbor_cnt()));
+  }
   if (insertion_slot_.empty()) insertion_slot_.emplace_back();
   insertion_slot_.front().replayable = replayable;
   return prepare_neighbor_write();

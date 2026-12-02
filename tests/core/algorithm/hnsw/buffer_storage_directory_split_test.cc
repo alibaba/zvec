@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -29,6 +30,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <thread>
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
@@ -180,6 +182,9 @@ struct RefreshOnFooterWrite {
 };
 thread_local RefreshOnFooterWrite *refresh_on_footer_write = nullptr;
 
+thread_local off_t failed_read_offset = -1;
+thread_local bool failed_read_hit = false;
+
 class ScopedWriteFailure;
 thread_local ScopedWriteFailure *write_failure = nullptr;
 
@@ -193,6 +198,7 @@ class ScopedWriteFailure {
   }
 
   const off_t offset;
+  off_t fail_next_read_at{-1};
   bool hit{false};
 };
 
@@ -248,6 +254,8 @@ ssize_t InjectPwrite(decltype(&::pwrite) write_at, int fd, const void *buffer,
       pause.cv.notify_all();
       pause.cv.wait(lock, [&]() { return pause.resume; });
     }
+    if (write_failure->fail_next_read_at >= 0)
+      failed_read_offset = write_failure->fail_next_read_at;
     write_failure->hit = true;
     write_failure = nullptr;
     errno = EIO;
@@ -281,8 +289,6 @@ ssize_t InjectPwrite(decltype(&::pwrite) write_at, int fd, const void *buffer,
   return write_at(fd, buffer, count, offset);
 }
 
-thread_local off_t failed_read_offset = -1;
-thread_local bool failed_read_hit = false;
 
 ssize_t InjectPread(decltype(&::pread) read_at, int fd, void *buffer,
                     size_t count, off_t offset) {
@@ -1177,6 +1183,50 @@ TEST_F(BufferStorageDirectorySplitTest,
   ASSERT_TRUE(file.truncate(committed_end));
 }
 
+TEST_F(BufferStorageDirectorySplitTest, FetchDuringTailReconciliation) {
+  ASSERT_EQ(0, writer_->close());
+  ASSERT_NO_FATAL_FAILURE(CreateFormatPageLayoutIndex(path_, page_size_ / 4));
+  ASSERT_EQ(0, writer_->open(path_, IndexStorage::OpenOptions{false, false}));
+  ASSERT_EQ(0, writer_->append("first", page_size_));
+  auto segment = writer_->get("first");
+  ASSERT_NE(nullptr, segment);
+  const size_t offset = segment->capacity() - kOldData.size();
+  ASSERT_EQ(kOldData.size(),
+            segment->write(offset, kOldData.data(), kOldData.size()));
+  ASSERT_EQ(0, writer_->flush());
+  const auto pool = writer_->vec_buffer_pool();
+  const size_t end = segment->data_offset() + segment->capacity();
+  ASSERT_GT(pool->file_size(), end);
+
+  auto peer = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_NE(nullptr, peer);
+  ASSERT_EQ(0, peer->init({}));
+  ASSERT_EQ(0, peer->open(path_, false));
+  ASSERT_EQ(0, peer->close());
+
+  std::atomic<bool> reading{false};
+  std::atomic<bool> done{false};
+  auto reader = std::async(std::launch::async, [&] {
+    bool valid = true;
+    do {
+      std::array<char, kOldData.size()> bytes{};
+      valid &=
+          segment->fetch(offset, bytes.data(), bytes.size()) == bytes.size() &&
+          bytes == kOldData;
+      reading.store(true, std::memory_order_relaxed);
+    } while (!done.load(std::memory_order_relaxed));
+    return valid;
+  });
+  while (!reading.load(std::memory_order_relaxed)) std::this_thread::yield();
+  writer_->refresh(kCheckpoint);
+  const int status = writer_->flush();
+  done.store(true, std::memory_order_relaxed);
+  EXPECT_TRUE(reader.get());
+  EXPECT_EQ(0, status);
+  EXPECT_EQ(end, pool->file_size());
+  EXPECT_EQ(kCheckpoint, writer_->check_point());
+}
+
 TEST_F(BufferStorageDirectorySplitTest, WriterCanContinueAfterMMapTrimsSlack) {
   constexpr size_t format_page = 4096;
   if (page_size_ <= format_page) {
@@ -1657,6 +1707,50 @@ TEST_F(BufferStorageDirectorySplitTest,
   // The same segment can be appended again afterwards.
   ASSERT_EQ(0, writer_->append(name, page_size_));
   ASSERT_EQ(0, writer_->close());
+}
+
+TEST_F(BufferStorageDirectorySplitTest,
+       FailedSplitCanRetryTransientFooterRead) {
+  ASSERT_NO_FATAL_FAILURE(fill_first_chain());
+  Directory root{};
+  ASSERT_TRUE(ReadDirectory(path_, &root));
+  const auto child_footer = root.footer.total_size + root.footer_offset;
+  for (bool throws : {false, true}) {
+    SCOPED_TRACE(throws);
+    // Leave an actual torn link. The second iteration also loses the prefix
+    // count when the failing write throws after changing the file.
+    ShortFooterWrite fault{static_cast<off_t>(root.footer_offset),
+                           sizeof(root.footer.footer_crc), throws};
+    short_footer_write = &fault;
+    ScopedWriteFailure restore(root.footer_offset);
+    restore.fail_next_read_at = throws ? child_footer : root.footer_offset;
+    failed_read_hit = false;
+    const int status = writer_->append("retry_split", page_size_);
+    short_footer_write = nullptr;
+    ASSERT_EQ(throws ? IndexError_NoMemory : IndexError_WriteData, status);
+    ASSERT_EQ(static_cast<ssize_t>(fault.prefix), fault.written);
+    ASSERT_TRUE(restore.hit);
+    ASSERT_EQ(IndexError_ReadData, writer_->flush());
+    ASSERT_TRUE(failed_read_hit);
+    ASSERT_FALSE(writer_->has("retry_split"));
+
+    // Interrupt a second repair after it modifies a different prefix.
+    writer_->refresh(throws ? kCheckpoint + 1 : kCheckpoint);
+    ShortFooterWrite repair{static_cast<off_t>(root.footer_offset),
+                            kShortFooterBytes};
+    short_footer_write = &repair;
+    repeated_fail_offset = root.footer_offset;
+    repeated_fail_remaining = 2;
+    EXPECT_EQ(IndexError_WriteData, writer_->flush());
+    short_footer_write = nullptr;
+    ASSERT_EQ(0, repeated_fail_remaining);
+    ASSERT_EQ(0, writer_->flush());
+    ASSERT_TRUE(ReadDirectory(path_, &root));
+    EXPECT_EQ(0u, root.footer.next_meta_header_offset);
+    EXPECT_EQ(throws ? kCheckpoint + 1 : kCheckpoint, root.footer.check_point);
+  }
+  ASSERT_EQ(0, writer_->append("retry_split", page_size_));
+  ASSERT_NO_FATAL_FAILURE(write_and_verify_reopen("retry_split", 0));
 }
 
 TEST_F(BufferStorageDirectorySplitTest, FailedSplitCannotReclaimReusedTail) {

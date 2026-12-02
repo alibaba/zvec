@@ -126,6 +126,51 @@ class BufferStorage : public IndexStorage {
     std::atomic<bool> active{true};
   };
 
+  // A failed split can leave its parent partly linked. Record what our writes
+  // could have changed while we hold the file lock. Retrying never needs a
+  // successful read during rollback, even when a peer later reuses the tail.
+  struct SplitRecovery {
+    using Footer = IndexFormat::MetaFooter;
+    struct Write {
+      Footer footer;
+      size_t bytes;
+    };
+
+    size_t parent_offset{0};
+    size_t child_offset{0};
+    Footer parent{};
+    Footer child{};
+    // A flush can publish a checkpoint and attempt to restore it twice.
+    std::array<Write, 3> writes{};
+    size_t count{0};
+
+    size_t *record(size_t offset, const Footer &footer) {
+      if (offset != parent_offset) return nullptr;
+      assert(count < writes.size());
+      auto &write = writes[count++];
+      write.footer = footer;
+      return &write.bytes;
+    }
+
+    bool matches_parent(const Footer &current) const {
+      const auto *actual = reinterpret_cast<const char *>(&current);
+      size_t matched = 0;
+      // A later pwrite supersedes every earlier byte up to its prefix. If
+      // the syscall threw without a count, accept only a prefix that agrees
+      // with its source bytes and leave the suffix to the preceding write.
+      for (size_t i = count; i > 0; --i) {
+        const auto &write = writes[i - 1];
+        const auto *data = reinterpret_cast<const char *>(&write.footer);
+        const size_t end = std::min(write.bytes, sizeof(Footer));
+        while (matched < end && actual[matched] == data[matched]) ++matched;
+        if (matched < end && write.bytes <= sizeof(Footer)) return false;
+      }
+      const auto *original = reinterpret_cast<const char *>(&parent);
+      return std::memcmp(actual + matched, original + matched,
+                         sizeof(Footer) - matched) == 0;
+    }
+  };
+
   struct PreparedWriteState {
     explicit PreparedWriteState(BufferStorage *storage) : owner(storage) {}
     std::mutex lifetime_mutex;
@@ -2030,14 +2075,6 @@ class BufferStorage : public IndexStorage {
       const int directory_status = check_backing_directory();
       if (directory_status != 0) return directory_status;
     }
-    // A retry can itself stop part-way through repairing the parent footer.
-    AILEGO_DEFER([&] {
-      if (retry_parent_.offset) {
-        retry_parent_.capture(retry_parent_.offset, [&](size_t pos, auto *out) {
-          return read_disk_footer(pos, out);
-        });
-      }
-    });
     // Flush dirty data blocks first.
     if (buffer_pool_handle_->flush_all() != 0) {
       LOG_ERROR("flush_all data blocks failed: file[%s]", file_name_.c_str());
@@ -2083,12 +2120,8 @@ class BufferStorage : public IndexStorage {
         // Retry the restore once with the retained old footer. If the disk
         // still rejects it, the checkpoint outcome is uncertain and must be
         // reported instead of silently dropping the restore result.
-        if (!restore_metadata(mchain.footer_file_offset(),
-                              sizeof(mchain.footer),
-                              reinterpret_cast<const char *>(&mchain.footer)) &&
-            !restore_metadata(mchain.footer_file_offset(),
-                              sizeof(mchain.footer),
-                              reinterpret_cast<const char *>(&mchain.footer))) {
+        if (!restore_footer(mchain.footer_file_offset(), mchain.footer) &&
+            !restore_footer(mchain.footer_file_offset(), mchain.footer)) {
           schedule_metadata_writeback();
           try {
             LOG_ERROR(
@@ -2100,9 +2133,7 @@ class BufferStorage : public IndexStorage {
           }
         }
       });
-      if (buffer_pool_handle_->write_meta(
-              mchain.footer_file_offset(), sizeof(footer),
-              reinterpret_cast<const char *>(&footer)) != 0) {
+      if (write_footer(mchain.footer_file_offset(), footer) != 0) {
         LOG_ERROR("Failed to write footer: file[%s], chain[%zu]",
                   file_name_.c_str(), ci);
         return IndexError_WriteData;
@@ -2111,8 +2142,7 @@ class BufferStorage : public IndexStorage {
       mchain.footer = footer;
     }
     metadata_writeback_incomplete_ = false;
-    retry_parent_ = {};
-    retry_child_ = {};
+    split_recovery_.parent_offset = 0;
     // Every on-disk link now matches the live chains. Ranges retained by a
     // failed link rollback are unreachable and can be dropped safely.
     for (const size_t start : stale_metadata_ranges_) {
@@ -2183,8 +2213,7 @@ class BufferStorage : public IndexStorage {
     metadata_writeback_incomplete_ = false;
     decltype(stale_metadata_ranges_){}.swap(stale_metadata_ranges_);
     pending_tail_truncation_.reset();
-    retry_parent_ = {};
-    retry_child_ = {};
+    split_recovery_.parent_offset = 0;
     corrupted_.store(false, std::memory_order_relaxed);
     return status;
   }
@@ -2199,6 +2228,21 @@ class BufferStorage : public IndexStorage {
   bool restore_metadata(size_t offset, size_t size, const char *data) noexcept {
     try {
       return buffer_pool_handle_->write_meta(offset, size, data) == 0;
+    } catch (...) {
+      return false;
+    }
+  }
+
+  int write_footer(size_t offset, const IndexFormat::MetaFooter &footer) {
+    return buffer_pool_->write_meta(offset, sizeof(footer),
+                                    reinterpret_cast<const char *>(&footer),
+                                    split_recovery_.record(offset, footer));
+  }
+
+  bool restore_footer(size_t offset,
+                      const IndexFormat::MetaFooter &footer) noexcept {
+    try {
+      return write_footer(offset, footer) == 0;
     } catch (...) {
       return false;
     }
@@ -2221,14 +2265,22 @@ class BufferStorage : public IndexStorage {
             meta_chains_.back().allocated_file_end())) {
       return IndexError_Busy;
     }
-    auto read = [&](size_t offset, auto *footer) {
-      return read_disk_footer(offset, footer);
-    };
-    if (!retry_parent_.matches(read)) return IndexError_Busy;
+    if (!split_recovery_.parent_offset) return 0;
+    IndexFormat::MetaFooter parent;
+    if (!read_disk_footer(split_recovery_.parent_offset, &parent))
+      return IndexError_ReadData;
+    if (!split_recovery_.matches_parent(parent)) return IndexError_Busy;
     // Recovery may simply have trimmed the unpublished directory away.
-    if (retry_child_.offset < buffer_pool_->file_size() &&
-        !retry_child_.matches(read))
-      return IndexError_Busy;
+    if (split_recovery_.child_offset < buffer_pool_->file_size()) {
+      IndexFormat::MetaFooter child;
+      if (!read_disk_footer(split_recovery_.child_offset, &child))
+        return IndexError_ReadData;
+      if (std::memcmp(&child, &split_recovery_.child, sizeof(child)) != 0)
+        return IndexError_Busy;
+    }
+    // This verified image is the baseline for any partial repair below.
+    split_recovery_.parent = parent;
+    split_recovery_.count = 0;
     return 0;
   }
 
@@ -2406,24 +2458,17 @@ class BufferStorage : public IndexStorage {
 
     AILEGO_DEFER([&]() {
       if (committed || !chain_split) return;
-      const size_t child_footer_offset =
-          meta_chains_.back().footer_file_offset();
       meta_chains_.pop_back();
       // Once the old chain's link is repaired, the grown tail beyond the
       // original EOF and its page-table entries can be reclaimed.
       pending_tail_truncation_ = original_file_size;
       const auto &old_chain = meta_chains_.back();
-      if (link_attempted &&
-          !restore_metadata(
-              old_chain.footer_file_offset(), sizeof(old_chain.footer),
-              reinterpret_cast<const char *>(&old_chain.footer))) {
+      if (!link_attempted) return;
+      if (restore_footer(old_chain.footer_file_offset(), old_chain.footer)) {
+        split_recovery_.parent_offset = 0;
+      } else {
         // The on-disk link may still reference the new chain. Keep its range
         // protected until a successful writeback unlinks it, then clean up.
-        auto read = [&](size_t pos, auto *out) {
-          return read_disk_footer(pos, out);
-        };
-        retry_parent_.capture(old_chain.footer_file_offset(), read);
-        retry_child_.capture(child_footer_offset, read);
         stale_metadata_ranges_.push_back(unpublished_directory_start);
         unpublished_directory_start = 0;
         schedule_metadata_writeback();
@@ -2526,10 +2571,15 @@ class BufferStorage : public IndexStorage {
       auto linked_footer = old_chain.footer;
       linked_footer.next_meta_header_offset = chain->header_start_offset;
       IndexFormat::UpdateMetaFooter(&linked_footer, 0);
+      if (!read_disk_footer(old_chain.footer_file_offset(),
+                            &split_recovery_.parent))
+        return IndexError_ReadData;
+      split_recovery_.count = 0;
+      split_recovery_.parent_offset = old_chain.footer_file_offset();
+      split_recovery_.child_offset = chain->footer_file_offset();
+      split_recovery_.child = footer;
       link_attempted = true;
-      if (buffer_pool_handle_->write_meta(
-              old_chain.footer_file_offset(), sizeof(linked_footer),
-              reinterpret_cast<const char *>(&linked_footer)) != 0) {
+      if (write_footer(old_chain.footer_file_offset(), linked_footer) != 0) {
         return IndexError_WriteData;
       }
       old_chain.footer = linked_footer;
@@ -2561,6 +2611,7 @@ class BufferStorage : public IndexStorage {
     pending_tail_truncation_.reset();
     buffer_pool_->set_committed_end(new_file_size);
     committed = true;
+    split_recovery_.parent_offset = 0;
     return 0;
   } catch (const std::bad_alloc &) {
     return IndexError_NoMemory;
@@ -2621,8 +2672,7 @@ class BufferStorage : public IndexStorage {
   // Original EOF recorded by a rolled-back split, reclaimed after the old
   // chain's link is repaired. Optional keeps the record allocation-free.
   std::optional<size_t> pending_tail_truncation_{};
-  IndexFormat::FooterSnapshot retry_parent_{};
-  IndexFormat::FooterSnapshot retry_child_{};
+  SplitRecovery split_recovery_;
   // A failed file-growth rollback blocks further writes.
   std::atomic<bool> corrupted_{false};
 

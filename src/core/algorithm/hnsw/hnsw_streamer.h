@@ -336,6 +336,7 @@ class HnswStreamer : public IndexStreamer {
   const VectorSource *build_vector_source_{nullptr};
 
   //! avoid add vector while dumping index
+  std::atomic<unsigned> exclusive_operations_{0};
   std::mutex checkpoint_mutex_;
   ailego::SharedMutex shared_mutex_{};
 };

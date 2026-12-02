@@ -72,28 +72,6 @@ struct IndexFormat {
   static_assert(sizeof(MetaFooter) % 32 == 0,
                 "MetaFooter must be aligned with 32 bytes");
 
-  // Compare the bytes actually left by a failed writer, including a torn
-  // footer. Callers hold the backing file's write lock for both operations.
-  struct FooterSnapshot {
-    size_t offset{0};
-    MetaFooter footer{};
-    bool readable{false};
-
-    template <typename Read>
-    void capture(size_t pos, Read read) {
-      offset = pos;
-      readable = read(pos, &footer);
-    }
-
-    template <typename Read>
-    bool matches(Read read) const {
-      if (offset == 0) return true;
-      MetaFooter current;
-      return readable && read(offset, &current) &&
-             std::memcmp(&current, &footer, sizeof(current)) == 0;
-    }
-  };
-
   /*! Index Format Segment Meta
    */
   struct SegmentMeta {

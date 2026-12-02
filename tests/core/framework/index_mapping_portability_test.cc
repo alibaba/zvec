@@ -616,6 +616,50 @@ TEST(IndexMappingPortability,
   EXPECT_EQ('A', *static_cast<const char *>(segment->data()));
 }
 
+TEST(IndexMappingPortability,
+     PrivateFlushInitializesResizedSegmentAfterPeerWrite) {
+  constexpr size_t page = 4096;
+  const std::string path = "index_mapping_resize_unpublished_peer.tmp";
+  ASSERT_NO_FATAL_FAILURE(WriteForeignIndex(path, page, 200));
+  const auto cleanup = ailego::ScopeGuard::Make([&] {
+    short_directory_write = 0;
+    fail_write_at = 0;
+    EXPECT_TRUE(ailego::File::Delete(path));
+  });
+  IndexMapping writer, peer;
+  auto stage = [&](IndexMapping &mapping, const char *name, char value) {
+    ASSERT_EQ(0, mapping.open(path, true, true));
+    ASSERT_EQ(0, mapping.append(name, page));
+    auto *segment = mapping.map(name, false, false);
+    ASSERT_NE(nullptr, segment);
+    if (value) {
+      *static_cast<char *>(segment->data()) = value;
+      segment->set_dirty();
+    } else {
+      segment->meta()->data_size = 1;
+      --segment->meta()->padding_size;
+      mapping.refresh(0);
+      EXPECT_EQ(0, *static_cast<const char *>(segment->data()));
+    }
+    // Payload pwrite succeeds, then stop before publishing the directory.
+    short_directory_write = 1;
+    ASSERT_EQ(IndexError_WriteData, mapping.flush());
+    ASSERT_EQ(0u, short_directory_write);
+    ASSERT_EQ(0, fail_write_at);
+  };
+  ASSERT_NO_FATAL_FAILURE(stage(writer, "first-pending", 0));
+  ASSERT_NO_FATAL_FAILURE(stage(peer, "second-pending", 'B'));
+  peer.close();
+  ASSERT_EQ(0, writer.flush());
+  writer.close();
+
+  ASSERT_EQ(0, peer.open(path, true, false));
+  EXPECT_FALSE(peer.has("second-pending"));
+  auto *segment = peer.map("first-pending", false, false);
+  ASSERT_NE(nullptr, segment);
+  EXPECT_EQ(0, *static_cast<const char *>(segment->data()));
+}
+
 TEST(IndexMappingPortability, FailedPrivateFlushCannotOverwriteReusedTail) {
   constexpr size_t page = 4096;
   const std::string path = "index_mapping_private_retry.tmp";
@@ -818,6 +862,97 @@ TEST(IndexMappingPortability, PrivateSplitOfCleanDirectoryFitsOneNewMapping) {
   auto *first = mapping.map("first", false, false);
   ASSERT_NE(nullptr, first);
   EXPECT_EQ(kOriginal, *static_cast<const uint64_t *>(first->data()));
+}
+
+TEST(IndexMappingPortability, PrivateSplitOfDirtyDirectoryFitsOneNewMapping) {
+  constexpr size_t writer_page = 65536;
+  const std::string path = "index_mapping_dirty_split_budget.tmp";
+  ASSERT_NO_FATAL_FAILURE(WriteForeignIndex(path, writer_page));
+  const auto cleanup = ailego::ScopeGuard::Make(
+      [&] { EXPECT_TRUE(ailego::File::Delete(path)); });
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  ASSERT_EQ(0, pool.init(128UL << 20));
+  const auto reset_pool =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(0)); });
+  IndexMapping mapping;
+  ASSERT_EQ(0, mapping.open(path, true, true));
+  auto *first = mapping.map("first", false, false);
+  ASSERT_NE(nullptr, first);
+  constexpr char extra = 'X';
+  static_cast<char *>(first->data())[sizeof(kOriginal)] = extra;
+  ++first->meta()->data_size;
+  --first->meta()->padding_size;
+  first->set_dirty();
+  mapping.refresh(0);
+  const size_t extent =
+      MappedExtent(2 * writer_page, ailego::MemoryHelper::PageSize());
+  const size_t remaining = extent + 4096;
+  ASSERT_GT(pool.available(), remaining);
+  const size_t held = pool.available() - remaining;
+  ASSERT_TRUE(pool.try_charge_external(held));
+  {
+    const auto release =
+        ailego::ScopeGuard::Make([&] { pool.release_external(held); });
+    ASSERT_EQ(0, mapping.append("second", writer_page));
+  }
+  ASSERT_EQ(0, mapping.flush());
+  mapping.close();
+  ASSERT_EQ(0, mapping.open(path, true, false));
+  EXPECT_TRUE(mapping.has("second"));
+  first = mapping.map("first", false, false);
+  ASSERT_NE(nullptr, first);
+  EXPECT_EQ(kOriginal, *static_cast<const uint64_t *>(first->data()));
+  ASSERT_EQ(sizeof(kOriginal) + 1, first->meta()->data_size);
+  EXPECT_EQ(extra, static_cast<const char *>(first->data())[sizeof(kOriginal)]);
+}
+
+TEST(IndexMappingPortability,
+     PrivateSplitWithDenseEditsFitsOneDirectoryBackup) {
+  const std::string path = "index_mapping_dense_split_budget.tmp";
+  const auto cleanup = ailego::ScopeGuard::Make(
+      [&] { EXPECT_TRUE(ailego::File::Delete(path)); });
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  ASSERT_EQ(0, pool.init(128UL << 20));
+  const auto reset_pool =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(0)); });
+  const auto page = ailego::MemoryHelper::PageSize();
+  IndexMapping mapping;
+  ASSERT_EQ(0, mapping.create(path, page / 2));
+  constexpr size_t segment_entry_size = sizeof(IndexFormat::SegmentMeta) + 5;
+  const size_t count = mapping.footer().segments_meta_size / segment_entry_size;
+  for (size_t i = 0; i < count; ++i) {
+    ASSERT_EQ(0, mapping.append(std::to_string(1000 + i), page));
+  }
+  ASSERT_EQ(0, mapping.flush());
+  mapping.close();
+
+  ASSERT_EQ(0, mapping.open(path, true, true));
+  for (size_t i = 0; i < count; ++i) {
+    auto *segment = mapping.map(std::to_string(1000 + i), false, false);
+    ASSERT_NE(nullptr, segment);
+    segment->meta()->data_size = 1;
+    --segment->meta()->padding_size;
+  }
+  const size_t directory_size = mapping.header().content_offset;
+  const size_t extent = MappedExtent(mapping.index_size(), directory_size);
+  const size_t remaining = extent + directory_size + 3072;
+  ASSERT_GT(pool.available(), remaining);
+  const size_t held = pool.available() - remaining;
+  ASSERT_TRUE(pool.try_charge_external(held));
+  {
+    const auto release =
+        ailego::ScopeGuard::Make([&] { pool.release_external(held); });
+    ASSERT_EQ(0, mapping.append("next", page));
+  }
+  ASSERT_EQ(0, mapping.flush());
+  mapping.close();
+  ASSERT_EQ(0, mapping.open(path, true, false));
+  EXPECT_TRUE(mapping.has("next"));
+  for (const auto &id : {std::to_string(1000), std::to_string(999 + count)}) {
+    auto *segment = mapping.map(id, false, false);
+    ASSERT_NE(nullptr, segment);
+    EXPECT_EQ(1u, segment->meta()->data_size);
+  }
 }
 
 TEST(IndexMappingPortability, MetadataBudgetUsesNativeMappingExtent) {

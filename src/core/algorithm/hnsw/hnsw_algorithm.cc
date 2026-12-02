@@ -56,11 +56,12 @@ int HnswAlgorithm<EntityType>::add_node(node_id_t id, level_t level,
 
   // Keep the selected candidates until every reverse link is handled. The
   // queue node is reserved before the vector/key becomes visible.
-  ctx->level_topk(level);
   auto &slot = ctx->insertion_slot();
   if (slot.empty()) {
-    const int ready = ctx->prepare_insertion();
+    const int ready = ctx->prepare_insertion(level, true);
     if (ready != 0) return ready;
+  } else {
+    ctx->level_topk(level);
   }
   auto &insertion = slot.front();
   insertion.id = id;

@@ -823,6 +823,10 @@ class ZVEC_AILEGO_API VecBufferPool {
 
   //! Write metadata without cache admission.
   int write_meta(size_t offset, size_t length, const char *buffer);
+  //! Report the persisted prefix, even when subsequent error logging throws.
+  //! SIZE_MAX means the underlying write threw before returning a byte count.
+  int write_meta(size_t offset, size_t length, const char *buffer,
+                 size_t *written);
 
   //! Exclude an unaligned directory from data writeback. Register before
   //! exposing its data pages, and remove only an unpublished directory.
@@ -859,7 +863,7 @@ class ZVEC_AILEGO_API VecBufferPool {
   }
 
   size_t file_size() const {
-    return file_size_;
+    return file_size_.load(std::memory_order_acquire);
   }
 
   //! End of readable data, excluding removable host-page padding.
@@ -1007,10 +1011,10 @@ class ZVEC_AILEGO_API VecBufferPool {
 
   int fd_;       // page-data channel: O_DIRECT or F_NOCACHE when supported
   int meta_fd_;  // metadata channel: always buffered IO
-  size_t file_size_;
+  std::atomic<size_t> file_size_{0};
   std::atomic<size_t> committed_end_{(std::numeric_limits<size_t>::max)()};
-  size_t initial_file_size_;  // Newly extended pages without metadata can
-                              // skip pread on first load (content is zeros).
+  // Newly extended pages without metadata can skip pread on first load.
+  std::atomic<size_t> initial_file_size_{0};
   std::string file_name_;
   bool writable_{false};
   bool direct_io_enabled_{false};

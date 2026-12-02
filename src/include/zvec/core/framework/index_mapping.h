@@ -84,6 +84,7 @@ class IndexMapping {
     void *data_{nullptr};
     mutable bool dirty_{false};
     bool file_backed_{false};
+    bool unpublished_{false};
   };
 
   struct SegmentInfo {
@@ -206,7 +207,7 @@ class IndexMapping {
   int discard_unpublished_tail(bool *mapped_tail = nullptr);
   int append_impl(const std::string &id, size_t size,
                   bool holds_file_lock = false);
-  int flush_locked(bool expanding = false);
+  int flush_locked(bool expanding = false, size_t pre_expansion_size = 0);
   void swap(IndexMapping &rhs) noexcept;
   struct MetaMapping {
     IndexFormat::MetaHeader *header;

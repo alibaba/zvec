@@ -391,7 +391,7 @@ class HnswContext : public IndexContext {
     std::vector<TopkHeap> candidates;
   };
 
-  int prepare_insertion(bool replayable = true);
+  int prepare_insertion(level_t level, bool replayable);
 
   std::list<PendingInsertion> &insertion_slot() {
     return insertion_slot_;
@@ -531,14 +531,19 @@ class HnswContext : public IndexContext {
 
   inline TopkHeap &level_topk(int level) {
     if (ailego_unlikely(level_topks_.size() <= static_cast<size_t>(level))) {
-      int cur_level = level_topks_.size();
-      level_topks_.resize(level + 1);
-      for (; cur_level <= level; ++cur_level) {
-        size_t heap_size = std::max(entity_->neighbor_cnt(cur_level),
-                                    entity_->ef_construction());
-        level_topks_[cur_level].clear();
-        level_topks_[cur_level].limit(heap_size);
+      const size_t previous_levels = level_topks_.size();
+      std::vector<TopkHeap> heaps;
+      heaps.reserve(static_cast<size_t>(level) + 1);
+      heaps.resize(previous_levels);
+      for (size_t i = previous_levels; i <= static_cast<size_t>(level); ++i) {
+        heaps.emplace_back(
+            std::max(entity_->neighbor_cnt(i), entity_->ef_construction()));
       }
+      // An empty heap's copy would lose its reserved element capacity.
+      for (size_t i = 0; i < previous_levels; ++i) {
+        heaps[i].swap(level_topks_[i]);
+      }
+      heaps.swap(level_topks_);
     }
 
     return level_topks_[level];

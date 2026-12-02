@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <chrono>
 #include <cstdlib>
 #include <functional>
 #include <future>
@@ -25,10 +26,12 @@
 
 namespace {
 thread_local bool fail_neighbor_allocations = false;
-}
+thread_local size_t fail_neighbor_allocation_size = 0;
+}  // namespace
 
 void *operator new(std::size_t size) {
-  if (!fail_neighbor_allocations) {
+  if (!fail_neighbor_allocations && (!fail_neighbor_allocation_size ||
+                                     size != fail_neighbor_allocation_size)) {
     if (void *ptr = std::malloc(size ? size : 1)) return ptr;
   }
   throw std::bad_alloc();
@@ -383,6 +386,126 @@ TEST(HnswNeighborPublication, UnreadableReverseListPreservesCommittedEdges) {
   ASSERT_EQ(0, streamer->search_impl(vectors[1], qmeta, ctx));
   ASSERT_EQ(1u, ctx->result().size());
   EXPECT_EQ(1u, ctx->result()[0].key());
+  EXPECT_EQ(0, streamer->close());
+}
+
+TEST(HnswNeighborPublication, InsertionHeapAdmissionCanBeRetried) {
+  for (bool by_id : {false, true}) {
+    SCOPED_TRACE(by_id);
+    auto storage = std::make_shared<LayoutTestStorage>();
+    auto streamer = IndexFactory::CreateStreamer("HnswStreamer");
+    ASSERT_NE(nullptr, streamer);
+    IndexMeta meta(IndexMeta::DT_FP32, 4);
+    meta.set_metric("SquaredEuclidean", 0, ailego::Params{});
+    ailego::Params params;
+    constexpr size_t construction = 137;
+    params.set(PARAM_HNSW_STREAMER_EFCONSTRUCTION, construction);
+    params.set(PARAM_HNSW_STREAMER_USE_ID_MAP, true);
+    params.set(PARAM_HNSW_STREAMER_GET_VECTOR_ENABLE, true);
+    ASSERT_EQ(0, streamer->init(meta, params));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto context = streamer->create_context();
+    ASSERT_NE(nullptr, context);
+    const IndexQueryMeta qmeta(IndexMeta::DT_FP32, 4);
+    const float vector[4]{42};
+    auto add = [&] {
+      return by_id ? streamer->add_with_id_impl(0, vector, qmeta, context)
+                   : streamer->add_impl(0, vector, qmeta, context);
+    };
+    int status = IndexError_Runtime;
+    ASSERT_NO_THROW({
+      AILEGO_DEFER([&] { fail_neighbor_allocation_size = 0; });
+      fail_neighbor_allocation_size =
+          construction * sizeof(std::pair<node_id_t, dist_t>);
+      status = add();
+    });
+    ASSERT_EQ(IndexError_NoMemory, status);
+    EXPECT_EQ(nullptr, streamer->get_vector(0));
+    ASSERT_EQ(0, add());
+    EXPECT_NE(nullptr, streamer->get_vector(0));
+    EXPECT_EQ(0, streamer->close());
+  }
+}
+
+class PausedDumper : public IndexDumper {
+ public:
+  int init(const ailego::Params &) override {
+    return 0;
+  }
+  int cleanup() override {
+    return 0;
+  }
+  int create(const std::string &) override {
+    return 0;
+  }
+  int close() override {
+    return 0;
+  }
+  uint32_t magic() const override {
+    return 0;
+  }
+  int append(const std::string &, size_t, size_t, uint32_t) override {
+    return 0;
+  }
+  size_t write(const void *, size_t length) override {
+    if (!waiting_) {
+      waiting_ = true;
+      entered.set_value();
+      release.get_future().wait();
+    }
+    return length;
+  }
+
+  std::promise<void> entered, release;
+
+ private:
+  bool waiting_{false};
+};
+
+TEST(HnswNeighborPublication, DumpRejectsInsertWhileCheckpointIsQueued) {
+  using namespace std::chrono_literals;
+  auto storage = std::make_shared<LayoutTestStorage>();
+  auto streamer = IndexFactory::CreateStreamer("HnswStreamer");
+  ASSERT_NE(nullptr, streamer);
+  IndexMeta meta(IndexMeta::DT_FP32, 4);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params{});
+  ailego::Params params;
+  params.set(PARAM_HNSW_STREAMER_USE_ID_MAP, true);
+  params.set(PARAM_HNSW_STREAMER_GET_VECTOR_ENABLE, true);
+  ASSERT_EQ(0, streamer->init(meta, params));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, 4);
+  const float vectors[][4] = {{1}, {2}};
+  ASSERT_EQ(0, streamer->add_impl(0, vectors[0], qmeta, context));
+
+  auto dumper = std::make_shared<PausedDumper>();
+  auto entered = dumper->entered.get_future();
+  auto dump =
+      std::async(std::launch::async, [&] { return streamer->dump(dumper); });
+  if (entered.wait_for(2s) != std::future_status::ready) {
+    dumper->release.set_value();
+    FAIL() << "dump did not reach its first write";
+  }
+  std::promise<void> checkpoint_started;
+  auto started = checkpoint_started.get_future();
+  auto checkpoint = std::async(std::launch::async, [&] {
+    checkpoint_started.set_value();
+    return streamer->flush(3);
+  });
+  started.wait();
+  EXPECT_EQ(std::future_status::timeout, checkpoint.wait_for(100ms));
+  auto insert = std::async(std::launch::async, [&] {
+    return streamer->add_impl(1, vectors[1], qmeta, context);
+  });
+  const auto insert_state = insert.wait_for(2s);
+  dumper->release.set_value();
+  EXPECT_EQ(std::future_status::ready, insert_state);
+  EXPECT_EQ(IndexError_Unsupported, insert.get());
+  EXPECT_EQ(0, dump.get());
+  EXPECT_EQ(0, checkpoint.get());
+  EXPECT_EQ(nullptr, streamer->get_vector(1));
   EXPECT_EQ(0, streamer->close());
 }
 

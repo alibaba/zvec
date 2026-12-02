@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <array>
 #include <ailego/pattern/defer.h>
 #include <zvec/ailego/io/mmap_file.h>
 #include <zvec/ailego/logger/logger.h>
@@ -534,7 +535,7 @@ int IndexMapping::append_impl(const std::string &id, size_t size,
         AILEGO_DEFER([&] {
           if (!published) *old_footer = unlinked_footer;
         });
-        ret = flush_locked(true);
+        ret = flush_locked(true, old_file_size);
         published = ret == 0;
         if (published) retry_footer_offset_ = 0;
       }
@@ -593,6 +594,7 @@ int IndexMapping::append_impl(const std::string &id, size_t size,
       id_size - 1);
   pending_node.mapped() =
       SegmentInfo{Segment{segment}, current_header_start_offset_, header_};
+  pending_node.mapped().segment.unpublished_ = copy_on_write_;
   segments_.insert(std::move(pending_node));
   header_dirty_ = true;
   return 0;
@@ -630,7 +632,7 @@ IndexMapping::Segment *IndexMapping::map(const std::string &id, bool warmup,
       if (huge_page_) {
         opts |= ailego::File::MMAP_HUGE_PAGE;
       }
-      if (offset < file_size) {
+      if (!item->unpublished_ && offset < file_size) {
         ailego_assert(offset + mapping_size <= file_size);
         addr = ailego::File::MemoryMap(file_.native_handle(), offset,
                                        mapping_size, opts);
@@ -728,53 +730,125 @@ int IndexMapping::write_private_directory(size_t offset,
                                           const MetaMapping &mapping,
                                           bool expanding) {
   const auto *data = reinterpret_cast<const uint8_t *>(mapping.header);
-  size_t length = mapping.length;
-  IndexFormat::MetaFooter old_footer;
-  ailego::BudgetedVector<uint8_t> backup;
-  const void *original = nullptr;
-  if (expanding) {
-    // A clean directory needs only its footer published. A private caller can
-    // also edit existing SegmentMeta in place, so compare the table itself.
-    const size_t footer_pos = mapping.header->meta_footer_offset;
-    uint8_t block[4096];
-    size_t pos = 0;
-    while (pos < footer_pos) {
-      const size_t n = (std::min)(sizeof(block), footer_pos - pos);
-      if (file_.read(offset + pos, block, n) != n) return IndexError_ReadData;
-      if (std::memcmp(data + pos, block, n) != 0) break;
-      pos += n;
+  const auto report_write_failure = [&](size_t pos, size_t written,
+                                        size_t length, bool restored) {
+    LOG_ERROR("Short write at index directory %zu: %zu of %zu bytes",
+              offset + pos, written, length);
+    if (!restored) {
+      LOG_ERROR("Failed to restore index directory at %zu", offset);
     }
-    offset += pos;
-    data += pos;
-    length -= pos;
-    if (pos == footer_pos) {
-      if (!read_footer(offset, &old_footer)) return IndexError_ReadData;
-      length = sizeof(old_footer);
-      original = &old_footer;
-    } else {
-      backup.resize(length);
-      if (file_.read(offset, backup.data(), length) != length) {
-        return IndexError_ReadData;
-      }
-      original = backup.data();
-    }
+    return IndexError_WriteData;
+  };
+  if (!expanding) {
+    const size_t written = write_directory_bytes(offset, data, mapping.length);
+    if (written == mapping.length) return 0;
+    return report_write_failure(0, written, mapping.length, true);
   }
 
-  const size_t written = write_directory_bytes(offset, data, length);
-  if (written == length) return 0;
-  if (original && written &&
-      write_directory_bytes(offset, original, written) != written) {
-    LOG_ERROR("Failed to restore index directory at %zu", offset);
+  // Back up changed table blocks only. The footer publishes the link last.
+  constexpr size_t kBlockSize = 256;
+  struct Backup {
+    size_t pos;
+    size_t size;
+    std::array<uint8_t, kBlockSize> bytes;
+  };
+  const size_t footer_pos = mapping.header->meta_footer_offset;
+  auto visit_changed_blocks = [&](auto visit) {
+    std::array<uint8_t, 4096> read_buffer;
+    for (size_t page = 0; page < footer_pos; page += read_buffer.size()) {
+      const size_t length = (std::min)(read_buffer.size(), footer_pos - page);
+      if (file_.read(offset + page, read_buffer.data(), length) != length) {
+        return false;
+      }
+      for (size_t pos = 0; pos < length; pos += kBlockSize) {
+        const size_t size = (std::min)(kBlockSize, length - pos);
+        const auto *original = read_buffer.data() + pos;
+        if (std::memcmp(data + page + pos, original, size) != 0) {
+          visit(page + pos, original, size);
+        }
+      }
+    }
+    return true;
+  };
+  size_t changed_blocks = 0;
+  if (!visit_changed_blocks(
+          [&](size_t, const uint8_t *, size_t) { ++changed_blocks; })) {
+    return IndexError_ReadData;
   }
-  LOG_ERROR("Short write at index directory %zu: %zu of %zu bytes", offset,
-            written, length);
-  return IndexError_WriteData;
+
+  ailego::BudgetedVector<Backup> patches;
+  ailego::BudgetedVector<uint8_t> full_backup;
+  if (changed_blocks > footer_pos / sizeof(Backup)) {
+    // Dense edits use one allocation with no per-block overhead.
+    full_backup.resize(footer_pos);
+    if (file_.read(offset, full_backup.data(), footer_pos) != footer_pos) {
+      return IndexError_ReadData;
+    }
+  } else if (changed_blocks) {
+    patches.reserve(changed_blocks);
+    if (!visit_changed_blocks(
+            [&](size_t pos, const uint8_t *original, size_t size) {
+              auto &block = patches.emplace_back(Backup{pos, size, {}});
+              std::memcpy(block.bytes.data(), original, size);
+            })) {
+      return IndexError_ReadData;
+    }
+  }
+  IndexFormat::MetaFooter old_footer;
+  if (!read_footer(offset + footer_pos, &old_footer))
+    return IndexError_ReadData;
+  const auto restore = [&](size_t pos, const void *original, size_t length) {
+    return write_directory_bytes(offset + pos, original, length) == length;
+  };
+  bool restored = true;
+  size_t failed_pos = footer_pos;
+  size_t failed_size = sizeof(old_footer);
+  size_t written = 0;
+  if (!full_backup.empty()) {
+    written = write_directory_bytes(offset, data, footer_pos);
+    if (written != footer_pos) {
+      restored = restore(0, full_backup.data(), written);
+      return report_write_failure(0, written, footer_pos, restored);
+    }
+  }
+  auto patch = patches.begin();
+  for (; patch != patches.end(); ++patch) {
+    written = write_directory_bytes(offset + patch->pos, data + patch->pos,
+                                    patch->size);
+    if (written != patch->size) {
+      failed_pos = patch->pos;
+      failed_size = patch->size;
+      restored = restore(patch->pos, patch->bytes.data(), written);
+      break;
+    }
+  }
+  if (patch == patches.end()) {
+    written = write_directory_bytes(offset + footer_pos, data + footer_pos,
+                                    sizeof(old_footer));
+    if (written == sizeof(old_footer)) return 0;
+    // If the footer cannot be rolled back, it may already link the new
+    // directory. Preserve the table that it describes in that case.
+    if (!restore(footer_pos, &old_footer, written)) {
+      return report_write_failure(failed_pos, written, failed_size, false);
+    }
+  }
+  if (!full_backup.empty()) {
+    restored = restore(0, full_backup.data(), footer_pos);
+  }
+  while (patch != patches.begin()) {
+    --patch;
+    restored =
+        restore(patch->pos, patch->bytes.data(), patch->size) && restored;
+  }
+  return report_write_failure(failed_pos, written, failed_size, restored);
 }
 
-int IndexMapping::flush_locked(bool expanding) {
+int IndexMapping::flush_locked(bool expanding, size_t pre_expansion_size) {
   const int cleanup = discard_unpublished_tail();
   if (cleanup != 0) return cleanup;
-  if ((file_.size() < index_size_) && !file_.truncate(index_size_)) {
+  const size_t physical_size = file_.size();
+  const size_t existing_size = expanding ? pre_expansion_size : physical_size;
+  if (physical_size < index_size_ && !file_.truncate(index_size_)) {
     LOG_ERROR("Failed to truncate file size %zu, %s", index_size_,
               ailego::FileHelper::GetLastErrorString().c_str());
     return IndexError_TruncateFile;
@@ -784,20 +858,34 @@ int IndexMapping::flush_locked(bool expanding) {
   for (auto iter = segments_.begin(); iter != segments_.end(); ++iter) {
     SegmentInfo &segment_info = iter->second;
     Segment *item = &segment_info.segment;
-    if (!item->data() || !item->dirty()) {
-      continue;
-    }
-
-    size_t segment_size = item->meta()->data_size + item->meta()->padding_size;
+    const size_t segment_size =
+        item->meta()->data_size + item->meta()->padding_size;
     if (full_mode_ && copy_on_write_) {
-      size_t off = segment_info.segment_header_start_offset +
-                   segment_info.segment_header->content_offset +
-                   item->meta()->data_index;
-      if (file_.write(off, item->data(), segment_size) != segment_size) {
-        LOG_ERROR("Failed to write segment, size %zu, %s", segment_size,
-                  ailego::FileHelper::GetLastErrorString().c_str());
-        return IndexError_WriteData;
+      const size_t off = segment_info.segment_header_start_offset +
+                         segment_info.segment_header->content_offset +
+                         item->meta()->data_index;
+      if (item->data() && item->dirty()) {
+        if (file_.write(off, item->data(), segment_size) != segment_size) {
+          LOG_ERROR("Failed to write segment, size %zu, %s", segment_size,
+                    ailego::FileHelper::GetLastErrorString().c_str());
+          return IndexError_WriteData;
+        }
+      } else if (item->unpublished_ && off < existing_size) {
+        // A failed flush can leave the same physical tail available to
+        // another writer. An untouched private segment must still read zero.
+        constexpr std::array<uint8_t, 4096> zeros{};
+        const size_t reused = (std::min)(segment_size, existing_size - off);
+        for (size_t pos = 0; pos < reused;) {
+          const size_t length = (std::min)(zeros.size(), reused - pos);
+          if (file_.write(off + pos, zeros.data(), length) != length) {
+            LOG_ERROR("Failed to initialize private segment at %zu", off + pos);
+            return IndexError_WriteData;
+          }
+          pos += length;
+        }
       }
+    } else if (!item->data() || !item->dirty()) {
+      continue;
     } else if (!ailego::File::MemoryFlush(item->data(), segment_size)) {
       LOG_ERROR("Failed to flush mapped segment, size %zu, %s", segment_size,
                 ailego::FileHelper::GetLastErrorString().c_str());
@@ -831,6 +919,7 @@ int IndexMapping::flush_locked(bool expanding) {
     for (auto &entry : segments_) {
       auto &segment = entry.second.segment;
       if (segment.data()) segment.reset_dirty();
+      if (full_mode_ && copy_on_write_) segment.unpublished_ = false;
     }
   }
   header_dirty_ = false;

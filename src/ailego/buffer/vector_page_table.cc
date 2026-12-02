@@ -1231,8 +1231,8 @@ VecBufferPool::VecBufferPool(const std::string &filename, bool writable,
     throw std::runtime_error("Backing file changed while opening: " + filename);
   }
 #endif
-  file_size_ = st.st_size;
-  initial_file_size_ = file_size_;
+  initial_file_size_.store(st.st_size, std::memory_order_relaxed);
+  file_size_.store(st.st_size, std::memory_order_release);
 #if defined(__linux__) && !defined(__ANDROID__)
   // Select the process-wide backend; thread-local contexts are created lazily.
   io_backend_type_ = direct_io_enabled_ ? IOBackend::Instance().available()
@@ -1287,8 +1287,8 @@ int VecBufferPool::init() {
     }
   }
 
-  const size_t block_num =
-      file_size_ == 0 ? 0 : (file_size_ - 1) / kVectorPageSize + 1;
+  const size_t physical_end = file_size();
+  const size_t block_num = CachePageCount(physical_end);
   if (block_num > VectorPageTable::kMaxEntries) {
     LOG_ERROR(
         "VecBufferPool::init: file[%s] needs %zu entries, exceeding "
@@ -1368,7 +1368,7 @@ int VecBufferPool::init() {
     LOG_ERROR(
         "VecBufferPool::init: page_table_ init failed for file[%s], "
         "file_size=%zu, block_num=%zu, required_metadata=%zu",
-        file_name_.c_str(), file_size_, block_num,
+        file_name_.c_str(), physical_end, block_num,
         metadata_bytes_for_page_count(block_num, writable_));
     return -1;
   }
@@ -1399,7 +1399,7 @@ int VecBufferPool::init() {
   }
 #endif
   LOG_DEBUG("entry num: %zu, file_size: %zu", page_table_.entry_num(),
-            file_size_);
+            physical_end);
 
   initialized_ = true;
   if (writable_) {
@@ -1587,7 +1587,7 @@ char *VecBufferPool::acquire_writeback_block(block_id_t page_id, bool *failed) {
 }
 
 void VecBufferPool::register_metadata_range(size_t offset, size_t length) {
-  assert(length > 0 && offset <= file_size_ && length <= file_size_ - offset);
+  assert(length > 0 && CacheReadBytes(file_size(), offset, length) == length);
   const size_t end = offset + length;
   if (offset % kVectorPageSize == 0 && end % kVectorPageSize == 0) {
     return;
@@ -1648,7 +1648,7 @@ int VecBufferPool::writeback_page(size_t offset, size_t length,
   // Never grow the physical file past its recorded size: an index written
   // with a smaller format page size ends inside the final host page, and a
   // full-page writeback must not push the physical EOF beyond it.
-  const size_t physical_end = std::min(offset + length, file_size_);
+  const size_t physical_end = std::min(offset + length, file_size());
   const size_t end =
       std::min(physical_end, committed_end_.load(std::memory_order_acquire));
   const auto write = [&](int fd, size_t begin, size_t limit) {
@@ -1723,7 +1723,8 @@ bool VecBufferPool::flush_writeback_batch(std::vector<block_id_t> &page_ids,
   page_ids.erase(std::unique(page_ids.begin(), page_ids.end()), page_ids.end());
 
   const size_t writeback_end = committed_end_.load(std::memory_order_acquire);
-  if (writeback_end >= file_size_ &&
+  const size_t physical_end = file_size();
+  if (writeback_end >= physical_end &&
       !has_unaligned_metadata_.load(std::memory_order_acquire)) {
     return flush_whole_pages(page_ids.data(), page_ids.size(), staging);
   }
@@ -1733,7 +1734,7 @@ bool VecBufferPool::flush_writeback_batch(std::vector<block_id_t> &page_ids,
   size_t first = 0;
   for (size_t i = 0; i < page_ids.size(); ++i) {
     const size_t offset = page_ids[i] * kVectorPageSize;
-    if (std::min(offset + kVectorPageSize, file_size_) <= writeback_end &&
+    if (std::min(offset + kVectorPageSize, physical_end) <= writeback_end &&
         !page_overlaps_metadata(offset)) {
       continue;
     }
@@ -1755,6 +1756,7 @@ bool VecBufferPool::flush_writeback_batch(std::vector<block_id_t> &page_ids,
 bool VecBufferPool::flush_whole_pages(const block_id_t *page_ids, size_t count,
                                       char *staging) {
   if (writeback_quarantined()) return false;
+  const size_t physical_end = file_size();
 #if defined(__linux__) && !defined(__ANDROID__)
   if (writeback_io_uring_ && writeback_io_uring_->is_valid()) {
     bool all_ok = true;
@@ -1828,8 +1830,9 @@ bool VecBufferPool::flush_whole_pages(const block_id_t *page_ids, size_t count,
       for (size_t i = 0; i < selected; ++i) {
         // A format page smaller than the host page ends inside the last
         // host page: cap the writeback at the recorded file size.
-        const size_t write_size = std::min(
-            kVectorPageSize, file_size_ - selected_pages[i] * kVectorPageSize);
+        const size_t write_size =
+            std::min(kVectorPageSize,
+                     physical_end - selected_pages[i] * kVectorPageSize);
         requests[i] = IoUringWrite(selected_pages[i] * kVectorPageSize,
                                    write_size, buffers[i]);
       }
@@ -1859,7 +1862,7 @@ bool VecBufferPool::flush_whole_pages(const block_id_t *page_ids, size_t count,
           errno = 0;
           const size_t write_size =
               std::min(kVectorPageSize,
-                       file_size_ - selected_pages[i] * kVectorPageSize);
+                       physical_end - selected_pages[i] * kVectorPageSize);
           const ssize_t written = zvec_pwrite(
               fd_, buffers[i], write_size, selected_pages[i] * kVectorPageSize);
           page_ok = written == static_cast<ssize_t>(write_size);
@@ -1962,7 +1965,7 @@ bool VecBufferPool::flush_whole_pages(const block_id_t *page_ids, size_t count,
     // the physical EOF past it.
     const size_t submitted_size =
         std::min(submitted_pages * kVectorPageSize,
-                 file_size_ - run_start * kVectorPageSize);
+                 physical_end - run_start * kVectorPageSize);
     writeback_batches_.fetch_add(1, std::memory_order_relaxed);
     const ssize_t written = zvec_pwrite(fd_, write_buffer, submitted_size,
                                         run_start * kVectorPageSize);
@@ -2149,7 +2152,8 @@ char *VecBufferPool::acquire_buffer(block_id_t page_id, int retry,
     miss_count_.fetch_add(1, std::memory_order_relaxed);
     // Newly extended data pages start zeroed. Shared pages can already
     // contain a directory, and evicted pages can contain persisted data.
-    if (writable_ && page_offset >= initial_file_size_ &&
+    if (writable_ &&
+        page_offset >= initial_file_size_.load(std::memory_order_acquire) &&
         !page_table_.is_ever_loaded(page_id) &&
         !page_overlaps_metadata(page_offset)) {
       std::memset(buffer, 0, kVectorPageSize);
@@ -2322,7 +2326,7 @@ bool VecBufferPool::should_admit_page(block_id_t page_id) {
   // passes. Otherwise pressure clearing briefly admits the entire cold scan
   // again, displacing useful pages and repeatedly materializing new backing.
   const bool oversized_scan =
-      budget.page_admission_reserve() != 0 && file_size_ > budget.capacity();
+      budget.page_admission_reserve() != 0 && file_size() > budget.capacity();
   if (writable_ || (!oversized_scan && !budget.under_cache_pressure())) {
     return true;
   }
@@ -2352,8 +2356,9 @@ int VecBufferPool::get_meta(size_t offset, size_t length, char *buffer) {
   if (length == 0) {
     return 0;
   }
-  if (buffer == nullptr || offset > file_size_ ||
-      length > file_size_ - offset) {
+  const size_t physical_end = file_size();
+  if (buffer == nullptr || offset > physical_end ||
+      length > physical_end - offset) {
     return -1;
   }
   ssize_t read_bytes = zvec_pread(meta_fd_, buffer, length, offset);
@@ -2387,11 +2392,14 @@ bool VecBufferPool::read_range_bypass(size_t file_offset, size_t length,
   if (length == 0) {
     return true;
   }
-  if (buffer == nullptr || file_offset > file_size_ ||
-      length > file_size_ - file_offset) {
+  const size_t physical_end = file_size();
+  if (buffer == nullptr || file_offset > physical_end ||
+      length > physical_end - file_offset) {
     return false;
   }
 
+  const size_t readable_end =
+      std::min(physical_end, committed_end_.load(std::memory_order_acquire));
   BudgetedMappedBuffer scratch;
 
   size_t copied = 0;
@@ -2415,7 +2423,7 @@ bool VecBufferPool::read_range_bypass(size_t file_offset, size_t length,
     // while other batch pages are pinned.
     const bool buffered_tail = needs_alignment && within_page == 0 &&
                                copy_size < kVectorPageSize &&
-                               page_offset + copy_size == readable_file_end();
+                               page_offset + copy_size == readable_end;
     bool direct_destination =
         !needs_alignment || buffered_tail ||
         (within_page == 0 && copy_size == kVectorPageSize &&
@@ -2460,7 +2468,7 @@ bool VecBufferPool::read_range_bypass(size_t file_offset, size_t length,
       direct_destination = true;
     }
     char *page = direct_destination ? buffer + copied : scratch.data();
-    const size_t available = file_size_ - page_offset;
+    const size_t available = physical_end - page_offset;
     // Cancel this iteration's load claim (if any) on every exit, including
     // an exception from the read below.
     auto claim_cleanup = ScopeGuard::Make([&] {
@@ -2500,9 +2508,11 @@ bool VecBufferPool::read_range_bypass(size_t file_offset, size_t length,
 bool VecBufferPool::read_ranges_bypass(const ReadRange *ranges, size_t count) {
   if (count == 0) return true;
   if (!ranges) return false;
+  const size_t physical_end = file_size();
   for (size_t i = 0; i < count; ++i) {
     const auto &range = ranges[i];
-    if (range.offset > file_size_ || range.length > file_size_ - range.offset ||
+    if (range.offset > physical_end ||
+        range.length > physical_end - range.offset ||
         (range.length != 0 && !range.buffer))
       return false;
   }
@@ -2594,12 +2604,13 @@ PageWriteStatus VecBufferPool::write_range_status(size_t file_offset,
   if (length == 0) {
     return PageWriteStatus::kOk;
   }
-  if (src == nullptr || file_offset > file_size_ ||
-      length > file_size_ - file_offset) {
+  const size_t physical_end = file_size();
+  if (src == nullptr || file_offset > physical_end ||
+      length > physical_end - file_offset) {
     LOG_ERROR(
         "write_range exceeds file bounds: file[%s], offset[%zu], "
         "length[%zu], file_size[%zu]",
-        file_name_.c_str(), file_offset, length, file_size_);
+        file_name_.c_str(), file_offset, length, physical_end);
     return PageWriteStatus::kError;
   }
   size_t first_page = file_offset / kVectorPageSize;
@@ -2645,11 +2656,12 @@ bool VecBufferPool::validate_write_fragments(
     WriteFragmentLayout &layout) const {
   if (writeback_quarantined() || !writable_ || (count && !fragments))
     return false;
+  const size_t physical_end = file_size();
   for (size_t i = 0; i < count; ++i) {
     const auto &fragment = fragments[i];
     if (!fragment.length) continue;
-    if (fragment.src == nullptr || fragment.file_offset > file_size_ ||
-        fragment.length > file_size_ - fragment.file_offset)
+    if (fragment.src == nullptr || fragment.file_offset > physical_end ||
+        fragment.length > physical_end - fragment.file_offset)
       return false;
     const size_t fragment_page = fragment.file_offset / kVectorPageSize;
     const size_t offset_in_page = fragment.file_offset % kVectorPageSize;
@@ -2777,6 +2789,12 @@ PageWriteStatus VecBufferPool::write_fragments_status(
 
 int VecBufferPool::write_meta(size_t offset, size_t length,
                               const char *buffer) {
+  return write_meta(offset, length, buffer, nullptr);
+}
+
+int VecBufferPool::write_meta(size_t offset, size_t length, const char *buffer,
+                              size_t *written) {
+  if (written) *written = 0;
   if (writeback_quarantined()) return -1;
   if (!writable_) {
     LOG_ERROR("write_meta called on read-only pool: file[%s]",
@@ -2786,11 +2804,14 @@ int VecBufferPool::write_meta(size_t offset, size_t length,
   if (length == 0) {
     return 0;
   }
-  if (buffer == nullptr || offset > file_size_ ||
-      length > file_size_ - offset) {
+  const size_t physical_end = file_size();
+  if (buffer == nullptr || offset > physical_end ||
+      length > physical_end - offset) {
     return -1;
   }
-  ssize_t w = zvec_pwrite(meta_fd_, buffer, length, offset);
+  if (written) *written = (std::numeric_limits<size_t>::max)();
+  const ssize_t w = zvec_pwrite(meta_fd_, buffer, length, offset);
+  if (written) *written = w > 0 ? static_cast<size_t>(w) : 0;
   if (w != static_cast<ssize_t>(length)) {
     LOG_ERROR(
         "Buffer pool failed to write meta: file[%s], offset[%zu], "
@@ -2859,7 +2880,7 @@ bool VecBufferPool::extend_file(size_t new_size) {
               file_name_.c_str());
     return false;
   }
-  if (new_size <= file_size_) {
+  if (new_size <= file_size()) {
     return true;
   }
   // O_DIRECT requires page-aligned backing-file growth. An index written
@@ -2907,7 +2928,7 @@ bool VecBufferPool::extend_file(size_t new_size) {
     }
     return false;
   }
-  file_size_ = new_size;
+  file_size_.store(new_size, std::memory_order_release);
   return true;
 }
 
@@ -2916,7 +2937,7 @@ bool VecBufferPool::truncate_unused_tail(size_t new_size) {
 }
 
 size_t VecBufferPool::readable_file_end() const {
-  return std::min(file_size_, committed_end_.load(std::memory_order_acquire));
+  return std::min(file_size(), committed_end_.load(std::memory_order_acquire));
 }
 
 bool VecBufferPool::sync_backing_file_tail(size_t committed_end) {
@@ -2929,7 +2950,7 @@ bool VecBufferPool::sync_backing_file_tail(size_t committed_end) {
 #endif
   if (size < 0 || static_cast<uint64_t>(size) < committed_end) return false;
   const auto actual_size = static_cast<uint64_t>(size);
-  if (actual_size == file_size_) return true;
+  if (actual_size == file_size()) return true;
   // Recovery trims to exactly the directory's extent. A different EOF can
   // include a new committed append and requires a fresh open.
   return actual_size == committed_end &&
@@ -2938,12 +2959,11 @@ bool VecBufferPool::sync_backing_file_tail(size_t committed_end) {
 
 bool VecBufferPool::shrink_unused_tail(size_t new_size,
                                        bool already_truncated) {
-  if (writeback_quarantined()) return false;
-  if (!writable_ || new_size > file_size_) return false;
-  if (new_size == file_size_) return true;
-
   std::lock_guard<std::mutex> lock(writeback_flush_mutex_);
   if (writeback_quarantined()) return false;
+  const size_t physical_end = file_size();
+  if (!writable_ || new_size > physical_end) return false;
+  if (new_size == physical_end) return true;
   const size_t new_entry_num =
       new_size == 0 ? 0 : (new_size - 1) / kVectorPageSize + 1;
   const bool discard_pages = new_entry_num < page_table_.entry_num();
@@ -2955,14 +2975,16 @@ bool VecBufferPool::shrink_unused_tail(size_t new_size,
     return false;
   }
   if (discard_pages) page_table_.discard_unused_tail(new_entry_num);
-  file_size_ = new_size;
-  if (new_size < initial_file_size_) initial_file_size_ = new_size;
+  if (new_size < initial_file_size_.load(std::memory_order_relaxed))
+    initial_file_size_.store(new_size, std::memory_order_release);
+  file_size_.store(new_size, std::memory_order_release);
   return true;
 }
 
 char *VecBufferPoolHandle::get_single_page(size_t file_offset, size_t len,
                                            size_t &out_page_id) {
-  if (file_offset >= pool_.file_size_ || len > pool_.file_size_ - file_offset) {
+  const size_t physical_end = pool_.file_size();
+  if (file_offset >= physical_end || len > physical_end - file_offset) {
     return nullptr;
   }
   size_t first_page = file_offset / kVectorPageSize;
@@ -3015,8 +3037,9 @@ bool VecBufferPoolHandle::read_range(size_t file_offset, size_t len, char *out,
   if (len == 0) {
     return true;
   }
-  if (out == nullptr || file_offset > pool_.file_size_ ||
-      len > pool_.file_size_ - file_offset) {
+  const size_t physical_end = pool_.file_size();
+  if (out == nullptr || file_offset > physical_end ||
+      len > physical_end - file_offset) {
     return false;
   }
   size_t first_page = file_offset / kVectorPageSize;
@@ -3216,7 +3239,7 @@ bool VecBufferPoolHandle::read_range(size_t file_offset, size_t len, char *out,
         // Admission is optional for immutable scans. Let background reclaim
         // make room instead of cycling one victim for every scanned page.
         const bool oversized_scan = budget.page_admission_reserve() != 0 &&
-                                    pool_.file_size_ > budget.capacity();
+                                    physical_end > budget.capacity();
         if (!found && !oversized_scan) {
           BlockEvictionQueue::get_instance().recycle();
           found = MemoryLimitPool::get_instance().try_acquire_buffer(
@@ -3244,8 +3267,9 @@ bool VecBufferPoolHandle::read_range_immutable(size_t file_offset, size_t len,
   if (len == 0) {
     return true;
   }
-  if (out == nullptr || file_offset > pool_.file_size_ ||
-      len > pool_.file_size_ - file_offset) {
+  const size_t physical_end = pool_.file_size();
+  if (out == nullptr || file_offset > physical_end ||
+      len > physical_end - file_offset) {
     return false;
   }
 
@@ -3614,8 +3638,9 @@ void VecBufferPool::prefetch_pages_sync(block_id_t first_page,
 
 void VecBufferPoolHandle::prefetch_range(size_t file_offset, size_t len,
                                          uint8_t priority) {
-  if (len == 0 || file_offset >= pool_.file_size_) return;
-  len = std::min(len, pool_.file_size_ - file_offset);
+  const size_t physical_end = pool_.file_size();
+  if (len == 0 || file_offset >= physical_end) return;
+  len = std::min(len, physical_end - file_offset);
   size_t first_page = file_offset / kVectorPageSize;
   size_t last_page = (file_offset + len - 1) / kVectorPageSize;
   pool_.prefetch_pages(static_cast<block_id_t>(first_page),
@@ -3980,7 +4005,7 @@ bool VecBufferPool::load_pages_aio(const block_id_t *page_ids, size_t count,
   return true;
 #elif defined(__linux__) && !defined(__ANDROID__)
   if (!aio_enabled_) return false;
-  const size_t physical_end = file_size_;
+  const size_t physical_end = file_size();
   const size_t readable_end =
       std::min(physical_end, committed_end_.load(std::memory_order_acquire));
   bool use_io_uring = io_backend_type_ == IOBackendType::kIoUring &&

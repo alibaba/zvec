@@ -521,6 +521,9 @@ int HnswStreamer::dump_with_vectors(const IndexDumper::Pointer &dumper) {
   if (state_ != STATE_OPENED || !build_vector_source_) {
     return IndexError_NoReady;
   }
+  exclusive_operations_.fetch_add(1, std::memory_order_acq_rel);
+  AILEGO_DEFER(
+      [&] { exclusive_operations_.fetch_sub(1, std::memory_order_release); });
   std::lock_guard<ailego::SharedMutex> lock(shared_mutex_);
   const int neighbor_status = flush_neighbor_updates();
   if (neighbor_status != 0) return neighbor_status;
@@ -851,8 +854,10 @@ bool HnswStreamer::lock_for_add() {
   if (shared_mutex_.try_lock_shared()) return true;
   // A checkpoint can finish while the insert waits. Dumps still reject
   // concurrent inserts instead of admitting them into a snapshot.
+  if (exclusive_operations_.load(std::memory_order_acquire)) return false;
   std::lock_guard<std::mutex> lock(checkpoint_mutex_);
-  return shared_mutex_.try_lock_shared();
+  return !exclusive_operations_.load(std::memory_order_acquire) &&
+         shared_mutex_.try_lock_shared();
 }
 
 int HnswStreamer::flush_neighbor_updates() {
@@ -866,6 +871,9 @@ int HnswStreamer::flush_neighbor_updates() {
 
 int HnswStreamer::close() {
   LOG_INFO("HnswStreamer close");
+  exclusive_operations_.fetch_add(1, std::memory_order_acq_rel);
+  AILEGO_DEFER(
+      [&] { exclusive_operations_.fetch_sub(1, std::memory_order_release); });
   std::lock_guard<ailego::SharedMutex> lock(shared_mutex_);
   const int neighbor_status = flush_neighbor_updates();
   if (neighbor_status != 0) return neighbor_status;
@@ -904,6 +912,9 @@ int HnswStreamer::flush(uint64_t checkpoint) {
 int HnswStreamer::dump(const IndexDumper::Pointer &dumper) {
   LOG_INFO("HnswStreamer dump");
 
+  exclusive_operations_.fetch_add(1, std::memory_order_acq_rel);
+  AILEGO_DEFER(
+      [&] { exclusive_operations_.fetch_sub(1, std::memory_order_release); });
   shared_mutex_.lock();
   AILEGO_DEFER([&]() { shared_mutex_.unlock(); });
   const int neighbor_status = flush_neighbor_updates();
@@ -1120,10 +1131,9 @@ int HnswStreamer::add_with_id_impl(uint32_t id, const void *query,
   // Per-call external sources are borrowed only until this add returns.
   const bool replayable = storage_mode() != HnswStorageMode::kExternal ||
                           build_vector_source_ || provider_;
-  ret = ctx->prepare_insertion(replayable);
+  const level_t level = alg_->get_random_level();
+  ret = ctx->prepare_insertion(level, replayable);
   if (ret != 0) return ret;
-  level_t level = alg_->get_random_level();
-  ctx->level_topk(level);
   ret = entity_->add_vector_with_id(level, id, query);
   if (ailego_unlikely(ret != 0)) {
     LOG_ERROR("Hnsw streamer add vector failed");
@@ -1228,10 +1238,9 @@ int HnswStreamer::add_impl(uint64_t pkey, const void *query,
   // Per-call external sources are borrowed only until this add returns.
   const bool replayable = storage_mode() != HnswStorageMode::kExternal ||
                           build_vector_source_ || provider_;
-  ret = ctx->prepare_insertion(replayable);
+  const level_t level = alg_->get_random_level();
+  ret = ctx->prepare_insertion(level, replayable);
   if (ret != 0) return ret;
-  level_t level = alg_->get_random_level();
-  ctx->level_topk(level);
   node_id_t id;
   ret = entity_->add_vector(level, pkey, query, &id);
   if (ailego_unlikely(ret != 0)) {
