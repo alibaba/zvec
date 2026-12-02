@@ -2233,7 +2233,8 @@ Result<DocPtrMap> CollectionImpl::fetch(
       lookup_keys = &unique_keys;
     }
     std::vector<uint64_t> doc_ids;
-    CHECK_RETURN_STATUS_EXPECTED(id_map_->multi_get(*lookup_keys, &doc_ids));
+    auto status = id_map_->multi_get(*lookup_keys, &doc_ids);
+    CHECK_RETURN_STATUS_EXPECTED(status);
     for (size_t i = 0; i < entries.size(); ++i) {
       const uint64_t doc_id = doc_ids[i];
       if (doc_id == INVALID_DOC_ID || delete_store_->is_deleted(doc_id)) {
@@ -2263,12 +2264,9 @@ Result<DocPtrMap> CollectionImpl::fetch(
 
   for (auto &pk : pks) {
     uint64_t doc_id;
-    bool has = id_map_->has(pk, &doc_id);
-    if (!has) {
-      results.insert({pk, nullptr});
-      continue;
-    }
-    if (delete_store_->is_deleted(doc_id)) {
+    auto status = id_map_->get(pk, &doc_id);
+    CHECK_RETURN_STATUS_EXPECTED(status);
+    if (doc_id == INVALID_DOC_ID || delete_store_->is_deleted(doc_id)) {
       results.insert({pk, nullptr});
       continue;
     }

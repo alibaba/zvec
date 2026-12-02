@@ -43,6 +43,7 @@
 #endif
 #include <gtest/gtest.h>
 #include <magic_enum/magic_enum.hpp>
+#include <rocksdb/db.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/utility/file_helper.h>
@@ -3600,6 +3601,66 @@ TEST_F(CollectionTest, Feature_Fetch_IDMapBatchLookup) {
   ASSERT_TRUE(
       id_map->multi_get({"live2", "missing", "live", "live2"}, &ids).ok());
   EXPECT_EQ(ids, (std::vector<uint64_t>{29, INVALID_DOC_ID, 17, 29}));
+}
+
+TEST_F(CollectionTest, Feature_Fetch_PropagatesIDMapReadError) {
+  namespace fs = std::filesystem;
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  std::vector<Doc> docs{make_doc("live", 1), make_doc("unreadable", 2)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), docs.size()));
+  ASSERT_TRUE(collection_->flush().ok());
+  collection_.reset();
+
+  // Put just one existing ID in a blob file so its read can fail while
+  // other keys in the same MultiGet still produce hits and misses.
+  auto path = FileHelper::MakeFilePath(col_path, FileID::ID_FILE, 0);
+  rocksdb::Options options;
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  rocksdb::DB *raw_db = nullptr;
+  auto opened = rocksdb::DB::Open(options, path, &raw_db);
+  ASSERT_TRUE(opened.ok()) << opened.ToString();
+  std::unique_ptr<rocksdb::DB> db(raw_db);
+  std::string id;
+  ASSERT_TRUE(db->Get({}, "unreadable", &id).ok());
+  ASSERT_TRUE(db->Put({}, "unreadable", id).ok());
+  ASSERT_TRUE(db->Flush({}).ok());
+  rocksdb::ColumnFamilyMetaData metadata;
+  db->GetColumnFamilyMetaData(&metadata);
+  ASSERT_EQ(metadata.blob_files.size(), 1u);
+  const auto blob_name = fs::path(metadata.blob_files[0].blob_file_name);
+  const fs::path blob = fs::path(path) / blob_name.filename();
+  db.reset();
+
+  options_.read_only_ = true;
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto saved_blob = blob.string() + ".saved";
+  fs::rename(blob, saved_blob);
+
+  const std::vector<std::vector<std::string>> requests{
+      {"unreadable"},
+      {"unreadable", "unreadable"},
+      {"live", "missing", "unreadable"}};
+  for (const auto &keys : requests) {
+    for (bool include_vector : {false, true}) {
+      SCOPED_TRACE(::testing::PrintToString(keys));
+      SCOPED_TRACE(include_vector);
+      auto result = collection_->fetch(keys, std::nullopt, include_vector);
+      EXPECT_FALSE(result.has_value());
+      if (!result) {
+        EXPECT_EQ(result.error().code(), StatusCode::INTERNAL_ERROR);
+        EXPECT_NE(result.error().message().find("IO error"), std::string::npos)
+            << result.error().message();
+      }
+    }
+  }
+
+  fs::rename(saved_blob, blob);
+  auto recovered = collection_->fetch({"live", "missing", "unreadable"});
+  ASSERT_TRUE(recovered.has_value()) << recovered.error().message();
+  EXPECT_NE(recovered->at("live"), nullptr);
+  EXPECT_EQ(recovered->at("missing"), nullptr);
+  EXPECT_NE(recovered->at("unreadable"), nullptr);
 }
 
 TEST_F(CollectionTest, Feature_Optimize_Superseded_Index_File_Removed) {

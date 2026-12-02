@@ -13,12 +13,34 @@
 // limitations under the License.
 
 #include "id_map.h"
+#include <cstring>
 #include <zvec/ailego/logger/logger.h>
 #include "db/common/constants.h"
 
 
 namespace zvec {
 
+namespace {
+
+Status decode_doc_id(const rocksdb::Status &status, const rocksdb::Slice &value,
+                     const std::string &key, uint64_t *doc_id) {
+  if (status.IsNotFound()) {
+    *doc_id = INVALID_DOC_ID;
+    return Status::OK();
+  }
+  if (!status.ok()) {
+    return Status::InternalError("Failed to read IDMap key [", key,
+                                 "]: ", status.ToString());
+  }
+  if (value.size() != sizeof(*doc_id)) {
+    return Status::InternalError("Invalid document ID size for IDMap key [",
+                                 key, "]");
+  }
+  std::memcpy(doc_id, value.data(), sizeof(*doc_id));
+  return Status::OK();
+}
+
+}  // namespace
 
 Status IDMap::open(const std::string &working_dir, bool create_if_missing,
                    bool read_only) {
@@ -134,6 +156,15 @@ bool IDMap::has(const std::string &key, uint64_t *doc_id) const {
 }
 
 
+Status IDMap::get(const std::string &key, uint64_t *doc_id) const {
+  auto *db = rocksdb_context_.db_.get();
+  rocksdb::PinnableSlice value;
+  auto status = db->Get(rocksdb_context_.read_opts_, db->DefaultColumnFamily(),
+                        key, &value);
+  return decode_doc_id(status, value, key, doc_id);
+}
+
+
 Status IDMap::multi_get(const std::vector<std::string> &keys,
                         std::vector<uint64_t> *doc_ids) const {
   if (keys.empty()) {
@@ -142,8 +173,9 @@ Status IDMap::multi_get(const std::vector<std::string> &keys,
   }
   if (keys.size() == 1) {
     doc_ids->resize(1);
-    has(keys.front(), &doc_ids->front());
-    return Status::OK();
+    auto status = get(keys.front(), &doc_ids->front());
+    if (!status.ok()) doc_ids->clear();
+    return status;
   }
 
   std::vector<rocksdb::Slice> slice_keys(keys.begin(), keys.end());
@@ -160,20 +192,11 @@ Status IDMap::multi_get(const std::vector<std::string> &keys,
 
   doc_ids->resize(keys.size());
   for (size_t i = 0; i < keys.size(); i++) {
-    if (statuses[i].ok()) {
-      (*doc_ids)[i] = *(uint64_t *)(pinnable_values[i].data());
-    } else if (statuses[i].code() == rocksdb::Status::kNotFound) {
-      (*doc_ids)[i] = INVALID_DOC_ID;
-    } else {
-      LOG_ERROR("Failed to get key[%s] from IDMap[%s], code[%d], reason[%s]",
-                keys[i].c_str(), working_dir_.c_str(), statuses[i].code(),
-                statuses[i].ToString().c_str());
-      // Fetch treats failed point reads as missing and keeps the other keys.
-      // Retry all keys because a failed batch can leave a partial result.
-      for (size_t j = 0; j < keys.size(); ++j) {
-        has(keys[j], &(*doc_ids)[j]);
-      }
-      return Status::OK();
+    auto status =
+        decode_doc_id(statuses[i], pinnable_values[i], keys[i], &(*doc_ids)[i]);
+    if (!status.ok()) {
+      doc_ids->clear();
+      return status;
     }
   }
 
