@@ -46,6 +46,9 @@ class WalRecord {
 
 class LocalWalFile : public WalFile {
  public:
+  // Stored after the payload in version 2 epoch frames.
+  static constexpr std::string_view kFrameEnd = "WEND";
+
   LocalWalFile(const LocalWalFile &) = delete;
   LocalWalFile &operator=(const LocalWalFile &) = delete;
 
@@ -99,6 +102,8 @@ class LocalWalFile : public WalFile {
   std::atomic<uint64_t> bytes_{0};
   WalHeader header_{};
   uint64_t epoch_{0};
+  bool frame_end_{false};
+  bool write_failed_{false};
   std::optional<size_t> truncated_at_;
 
   bool opened_{false};

@@ -292,11 +292,14 @@ class VersionManager {
   const std::shared_ptr<fts::FtsWriteBudget> &fts_write_budget() const {
     return fts_write_budget_;
   }
-  // Set once during exclusive creation or recovery, before segment opens.
+  // The writer is selected on create/open and can change during DDL or
+  // migration to a new writing segment.
   void select_fts_runs(bool enabled) {
+    std::lock_guard lock(mtx_);
     use_fts_runs_ = enabled;
   }
   bool use_fts_runs() const {
+    std::lock_guard lock(mtx_);
     return use_fts_runs_;
   }
 

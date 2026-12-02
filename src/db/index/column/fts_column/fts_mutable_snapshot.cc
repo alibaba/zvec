@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 #include "db/common/constants.h"
+#include "fts_doc_term_scan.h"
 #include "fts_types.h"
 #include "fts_utils.h"
 
@@ -248,36 +249,22 @@ Status WriteTerms(RocksdbContext *context, const rocksdb::ReadOptions &options,
     if (!status.ok()) {
       return WriterStatus(status);
     }
-    // $MAX_TF supplies the canonical term order. A raw $TF scan cannot group
-    // binary terms by decoded key: NUL-containing terms can interleave with
-    // a shorter term's doc suffixes. Seek using the borrowed term, then match
-    // the NUL delimiter and exact suffix length without building another key.
-    for (postings->Seek(term);
-         postings->Valid() && postings->key().starts_with(term);
-         postings->Next()) {
-      const auto key = postings->key();
-      if (key.size() > term.size() && key[term.size()] != '\0') {
-        break;
-      }
-      if (key.size() - term.size() != 1 + sizeof(uint32_t)) {
-        continue;
-      }
-      if (postings->value().size() != 4) {
-        return Corrupt();
-      }
-      uint32_t tf;
-      std::memcpy(&tf, postings->value().data(), 4);
-      if (tf == 0 || tf > maximum) {
-        return Corrupt();
-      }
-      const uint32_t row =
-          decode_uint32_big_endian(key.data() + term.size() + 1);
-      status = WritePosting(position_values.get(), key, row, tf, writer);
-      if (!status.ok()) {
-        return status;
-      }
-    }
-    status = ReadStatus(postings->status());
+    // $MAX_TF supplies the canonical term order. Binary $TF keys can
+    // interleave, so use the same exact-key scan as legacy sealing.
+    status = VisitDocTermValues(
+        postings.get(), term,
+        [&](uint32_t row, const rocksdb::Slice &value, bool) -> Status {
+          if (value.size() != sizeof(uint32_t)) {
+            return Corrupt();
+          }
+          uint32_t tf;
+          std::memcpy(&tf, value.data(), sizeof(tf));
+          if (tf == 0 || tf > maximum) {
+            return Corrupt();
+          }
+          return WritePosting(position_values.get(), postings->key(), row, tf,
+                              writer);
+        });
     if (!status.ok()) {
       return status;
     }

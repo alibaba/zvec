@@ -31,6 +31,7 @@
 #include "iterator/fts_phrase_iterator.h"
 #include "iterator/fts_term_iterator.h"
 #include "posting/bitpacked_posting_list.h"
+#include "fts_doc_term_scan.h"
 #include "fts_pipeline.h"
 #include "fts_utils.h"
 
@@ -933,9 +934,9 @@ Result<void> FtsColumnIndexer::convert_postings_to_bitpacked() {
       std::memcpy(&local_doc_id, key.data(), sizeof(uint32_t));
       std::memcpy(&doc_len, value.data(), sizeof(uint32_t));
       if (local_doc_id >= doc_lens.size()) {
-        // Resize with default 1 to avoid divide-by-zero / log(0) downstream
-        // if a stray doc_id ever shows up without a doc_len entry.
-        doc_lens.resize(local_doc_id + 1, 1);
+        // Gaps cannot contribute postings. A positive frequency below will
+        // fail the length check if its document has no length entry.
+        doc_lens.resize(size_t{local_doc_id} + 1);
       }
       doc_lens[local_doc_id] = doc_len;
       iter->Next();
@@ -948,99 +949,62 @@ Result<void> FtsColumnIndexer::convert_postings_to_bitpacked() {
   }
 
   // ---------------------------------------------------------------
-  // 2) Streaming scan of term_freq_cf, grouped by term.
-  //    RocksDB BytewiseComparator + big-endian doc_id encoding guarantees
-  //    that within a term, doc_ids appear in ascending order — exactly what
-  //    BitPackedPostingList::encode() requires.
+  // 2) Enumerate $MAX_TF, then read each term's exact $TF keys in big-endian
+  //    document order. Binary terms can interleave in a linear $TF scan,
+  //    and the empty string is a valid dictionary key. The side CFs survive
+  //    until conversion is durable, so a retry can reproduce packed terms.
   // ---------------------------------------------------------------
-  std::string current_term;
-  std::vector<uint32_t> doc_ids;
-  std::vector<uint32_t> tfs;
-  std::vector<uint32_t> term_doc_lens;  // reused buffer
-
-  auto flush_current_term = [&]() -> Result<void> {
-    if (current_term.empty() || doc_ids.empty()) {
-      return {};
+  auto *dictionary = ctx_->get_cf(field_name_ + kFtsMaxTfSuffix);
+  std::unique_ptr<rocksdb::Iterator> terms(ctx_->db_->NewIterator(
+      ctx_->read_opts_, dictionary ? dictionary : postings_cf_));
+  std::unique_ptr<rocksdb::Iterator> frequencies(
+      ctx_->db_->NewIterator(ctx_->read_opts_, term_freq_cf));
+  std::vector<uint32_t> doc_ids, tfs, term_doc_lens;
+  for (terms->SeekToFirst(); terms->Valid(); terms->Next()) {
+    // If only the postings dictionary is available, skip completed terms.
+    if (!dictionary && BitPackedPostingList::is_bitpacked_format(
+                           terms->value().data(), terms->value().size())) {
+      continue;
     }
-    // Idempotency: skip if this term's postings are already BitPacked.
-    // Important for crash-recovery — a re-run of dump after a partial
-    // conversion must not double-encode.
-    std::string existing;
-    auto get_ret =
-        ctx_->db_->Get(ctx_->read_opts_, postings_cf_, current_term, &existing);
-    if (!get_ret.ok() && !get_ret.IsNotFound()) {
-      return tl::make_unexpected(Status::InternalError(
-          "Failed checking existing FTS posting: ", get_ret.ToString()));
+    const auto term = terms->key();
+    doc_ids.clear();
+    tfs.clear();
+    term_doc_lens.clear();
+    auto status = VisitDocTermValues(
+        frequencies.get(), term,
+        [&](uint32_t doc, const rocksdb::Slice &value, bool) -> Status {
+          if (value.size() != sizeof(uint32_t) || doc >= doc_lens.size()) {
+            return Status::InternalError("Invalid FTS term frequency record");
+          }
+          uint32_t tf;
+          std::memcpy(&tf, value.data(), sizeof(tf));
+          if (tf == 0 || tf > doc_lens[doc]) {
+            return Status::InternalError("Invalid FTS posting length");
+          }
+          doc_ids.push_back(doc);
+          tfs.push_back(tf);
+          term_doc_lens.push_back(doc_lens[doc]);
+          return Status::OK();
+        });
+    if (!status.ok()) {
+      return tl::make_unexpected(status);
     }
-    if (get_ret.ok() && !existing.empty() &&
-        BitPackedPostingList::is_bitpacked_format(existing.data(),
-                                                  existing.size())) {
-      return {};
-    }
-
-    term_doc_lens.assign(doc_ids.size(), 1);
-    for (size_t i = 0; i < doc_ids.size(); ++i) {
-      const uint32_t did = doc_ids[i];
-      if (did < doc_lens.size() && doc_lens[did] > 0) {
-        term_doc_lens[i] = doc_lens[did];
-      }
+    if (doc_ids.empty()) {
+      return tl::make_unexpected(
+          Status::InternalError("Missing FTS term frequencies"));
     }
     std::string packed = BitPackedPostingList::encode(
         doc_ids.data(), tfs.data(), term_doc_lens.data(), doc_ids.size(),
         /*df=*/doc_ids.size(), *scorer_);
-    if (!ctx_->db_->Put(ctx_->write_opts_, postings_cf_, current_term, packed)
-             .ok()) {
+    auto put = ctx_->db_->Put(ctx_->write_opts_, postings_cf_, term, packed);
+    if (!put.ok()) {
       return tl::make_unexpected(Status::InternalError(
-          "FtsColumnIndexer::convert_postings_to_bitpacked: put failed. field=",
-          field_name_, " term=", current_term));
-    }
-    return {};
-  };
-
-  {
-    std::unique_ptr<rocksdb::Iterator> iter(
-        ctx_->db_->NewIterator(ctx_->read_opts_, term_freq_cf));
-    iter->SeekToFirst();
-    while (iter->Valid()) {
-      const std::string key = iter->key().ToString();
-      const std::string value = iter->value().ToString();
-      std::string term;
-      uint32_t local_doc_id = 0;
-      if (!parse_doc_term_key(key, &term, &local_doc_id) ||
-          value.size() != sizeof(uint32_t)) {
-        LOG_WARN(
-            "FtsColumnIndexer::convert_postings_to_bitpacked: malformed "
-            "term_freq entry. field[%s] key_size[%zu] value_size[%zu]",
-            field_name_.c_str(), key.size(), value.size());
-        iter->Next();
-        continue;
-      }
-      uint32_t tf = 0;
-      std::memcpy(&tf, value.data(), sizeof(uint32_t));
-
-      if (term != current_term) {
-        auto ret = flush_current_term();
-        if (!ret) {
-          return ret;
-        }
-        current_term = std::move(term);
-        doc_ids.clear();
-        tfs.clear();
-      }
-      doc_ids.push_back(local_doc_id);
-      tfs.push_back(tf);
-      iter->Next();
-    }
-    if (!iter->status().ok()) {
-      return tl::make_unexpected(
-          Status::InternalError("Failed scanning FTS term frequency values: ",
-                                iter->status().ToString()));
+          "Failed writing BitPacked FTS posting: ", put.ToString()));
     }
   }
-  // Flush the last term.
-  auto ret = flush_current_term();
-  if (!ret) {
-    return ret;
+  if (!terms->status().ok()) {
+    return tl::make_unexpected(Status::InternalError(
+        "Failed scanning FTS postings: ", terms->status().ToString()));
   }
 
   // Postings writes bypass the RocksDB WAL. Make the converted data durable

@@ -32,8 +32,8 @@ size_t RecordLimit(uint64_t epoch) {
   return epoch == 0 ? 4ULL << 20 : 64ULL << 20;
 }
 
-std::string EpochHeader(uint64_t epoch) {
-  std::string bytes("ZVWALE01", 8);
+std::string EpochHeader(uint64_t epoch, bool frame_end) {
+  std::string bytes(frame_end ? "ZVWALE02" : "ZVWALE01", 8);
   fts::format::AppendU64(epoch, &bytes);
   bytes.resize(32, '\0');
   fts::format::Sha256 hash;
@@ -57,7 +57,17 @@ int LocalWalFile::append(std::string &&data) {
   record.content_ = std::forward<std::string>(data);
 
   std::lock_guard<std::mutex> lock(file_mutex_);
+  if (!opened_ || write_failed_) {
+    return -1;
+  }
   if (write_record(record) < 0) {
+    write_failed_ = true;
+    // A partial write can leave a valid length followed by a short payload.
+    // Restore the last complete boundary before the next open.
+    if (!file_.truncate(bytes_.load()) || !file_.flush()) {
+      WLOG_ERROR("Cannot roll back incomplete WAL record [%s]",
+                 wal_path_.c_str());
+    }
     WLOG_ERROR("Wal write record error. record.length_[%zu]",
                (size_t)record.length_);
     return -1;
@@ -65,6 +75,7 @@ int LocalWalFile::append(std::string &&data) {
   // if max_docs_wal_flush_ is 0, no need flush
   if (max_docs_wal_flush_ != 0 && docs_count_ >= max_docs_wal_flush_) {
     if (!file_.flush()) {
+      write_failed_ = true;
       WLOG_ERROR("Wal flush error. docs_count_[%zu] max_docs_wal_flush_[%zu]",
                  (size_t)docs_count_, (size_t)max_docs_wal_flush_);
       return -1;
@@ -85,6 +96,7 @@ std::string LocalWalFile::next() {
 int LocalWalFile::open(const WalOptions &wal_option) {
   CHECK_STATUS(opened_, false);
   epoch_ = wal_option.epoch;
+  frame_end_ = epoch_ != 0;
   truncated_at_.reset();
   if (wal_option.read_only && wal_option.create_new) {
     WLOG_ERROR("Cannot create a read-only WAL file");
@@ -98,7 +110,7 @@ int LocalWalFile::open(const WalOptions &wal_option) {
 
     // write wal header
     const auto bytes =
-        epoch_ ? EpochHeader(epoch_)
+        epoch_ ? EpochHeader(epoch_, frame_end_)
                : std::string(reinterpret_cast<const char *>(&header_),
                              sizeof(header_));
     int write_size = file_.write(bytes.data(), bytes.size());
@@ -127,10 +139,13 @@ int LocalWalFile::open(const WalOptions &wal_option) {
 
     // Appends start at the end; prepare_for_read() rewinds readers.
     if (epoch_) {
-      const auto expected = EpochHeader(epoch_);
-      std::string bytes(expected.size(), '\0');
-      if (file_.read(0, bytes.data(), bytes.size()) != bytes.size() ||
-          bytes != expected) {
+      std::string bytes(sizeof(header_), '\0');
+      if (file_.read(0, bytes.data(), bytes.size()) != bytes.size()) {
+        file_.close();
+        return -1;
+      }
+      frame_end_ = bytes.compare(0, 8, "ZVWALE02") == 0;
+      if (bytes != EpochHeader(epoch_, frame_end_)) {
         file_.close();
         return -1;
       }
@@ -145,6 +160,7 @@ int LocalWalFile::open(const WalOptions &wal_option) {
   docs_count_ = 0;
   bytes_ = file_.size();
   read_only_ = wal_option.read_only;
+  write_failed_ = false;
   opened_ = true;
 
   WLOG_INFO("Wal open success. create_new[%d]", wal_option.create_new);
@@ -177,7 +193,8 @@ int LocalWalFile::flush() {
   std::lock_guard<std::mutex> lock(file_mutex_);
   CHECK_STATUS(opened_, true);
   CHECK_STATUS(read_only_, false);
-  if (!file_.flush()) {
+  if (write_failed_ || !file_.flush()) {
+    write_failed_ = true;
     WLOG_ERROR("Wal flush error.");
     return -1;
   }
@@ -199,7 +216,7 @@ int LocalWalFile::prepare_for_read() {
   if (epoch_) {
     const auto bytes = std::string_view(reinterpret_cast<const char *>(&header),
                                         sizeof(header));
-    return bytes == EpochHeader(epoch_) ? 0 : -1;
+    return bytes == EpochHeader(epoch_, frame_end_) ? 0 : -1;
   }
   if (header.wal_version != 0UL) {
     WLOG_ERROR("Wal version not support error.");
@@ -220,12 +237,16 @@ int LocalWalFile::write_record(WalRecord &record) {
     fts::format::AppendU32(record.length_, &frame);
     fts::format::AppendU32(~record.length_, &frame);
     fts::format::AppendU32(record.crc_, &frame);
+    if (frame_end_) {
+      record.content_.append(kFrameEnd);
+    }
     if (file_.write(frame.data(), frame.size()) != frame.size() ||
-        file_.write(record.content_.data(), record.length_) != record.length_) {
+        file_.write(record.content_.data(), record.content_.size()) !=
+            record.content_.size()) {
       return -1;
     }
     ++docs_count_;
-    bytes_ += frame.size() + static_cast<uint64_t>(record.length_);
+    bytes_ += frame.size() + record.content_.size();
     return 1;
   }
   do {
@@ -324,14 +345,35 @@ Result<WalReadResult> LocalWalFile::next_checked() {
     return tl::make_unexpected(
         Status::InternalError("Invalid WAL record length"));
   }
-  if (length > remaining - header_size) {
+  const size_t body_size = length + (frame_end_ ? kFrameEnd.size() : 0);
+  if (body_size > remaining - header_size) {
     return truncated();
   }
-  std::string record(length, '\0');
-  if (file_.read(record.data(), length) != length) {
+  std::string record(body_size, '\0');
+  if (file_.read(record.data(), body_size) != body_size) {
     return tl::make_unexpected(Status::InternalError("Short WAL record read"));
   }
-  if (ailego::Crc32c::Hash(record.data(), length, 0) != checksum) {
+  const bool valid_crc =
+      ailego::Crc32c::Hash(record.data(), length, 0) == checksum;
+  if (frame_end_) {
+    const auto end = std::string_view(record).substr(length);
+    if (end != kFrameEnd) {
+      // A file can reach its final size before its last dirty page reaches
+      // disk. Only an unfinished marker at EOF can identify a torn payload.
+      const auto zero = end.find('\0');
+      if (zero == end.npos ||
+          end.substr(0, zero) != kFrameEnd.substr(0, zero) ||
+          end.find_first_not_of('\0', zero) != end.npos) {
+        return tl::make_unexpected(
+            Status::InternalError("Invalid WAL frame trailer"));
+      }
+      if (!valid_crc && body_size == remaining - header_size) {
+        return truncated();
+      }
+    }
+    record.resize(length);
+  }
+  if (!valid_crc) {
     return tl::make_unexpected(
         Status::InternalError("WAL record checksum mismatch"));
   }

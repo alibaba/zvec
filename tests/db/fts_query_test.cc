@@ -124,6 +124,25 @@ TEST_F(FtsQueryTest,
   }));
 }
 
+TEST_F(FtsQueryTest, GroupByRejectsFtsTargetOnWritingSegment) {
+  auto collection =
+      Collection::CreateAndOpen(kTestPath, *CreateFtsSchema(), {});
+  ASSERT_TRUE(collection) << collection.error().message();
+  std::vector<Doc> batch{MakeDoc(0, "group", "searchable")};
+  auto inserted = (*collection)->insert(batch);
+  ASSERT_TRUE(inserted && inserted->front().ok());
+
+  GroupByVectorQuery query;
+  query.group_by_field_name_ = "title";
+  query.target_.field_name_ = "content";
+  FtsClause clause;
+  clause.match_string_ = "searchable";
+  query.target_.clause_ = std::move(clause);
+  auto groups = (*collection)->group_by_query(query);
+  ASSERT_FALSE(groups);
+  EXPECT_EQ(StatusCode::INVALID_ARGUMENT, groups.error().code());
+}
+
 TEST_F(FtsQueryTest, MatchStringFindsLongTokenBeforeAndAfterSeal) {
   CollectionSchema schema("long_token");
   ASSERT_TRUE(schema

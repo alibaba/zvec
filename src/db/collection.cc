@@ -2957,6 +2957,10 @@ Result<GroupResults> CollectionImpl::group_by_query(
         query.group_by_field_name_, "', group_count=", query.group_count_,
         ", group_topk=", query.topk_per_group_));
   }
+  if (query.target_.get_fts_clause()) {
+    return tl::make_unexpected(
+        Status::InvalidArgument("Group-by search requires a vector target"));
+  }
 
   // Determine vector data source (zero-copy for dense, copy+sort for sparse)
   const FieldSchema *field_schema =

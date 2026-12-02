@@ -30,7 +30,9 @@
 #include "db/index/column/fts_column/fts_mutable_snapshot.h"
 #include "db/index/column/fts_column/fts_run.h"
 #include "db/index/column/fts_column/fts_source.h"
+#include "db/index/column/fts_column/fts_utils.h"
 #include "db/index/column/fts_column/fts_writing_index.h"
+#include "db/index/column/fts_column/posting/bitpacked_posting_list.h"
 #include "fts_workspace_test.h"
 
 namespace zvec {
@@ -863,6 +865,126 @@ TEST_F(FtsGenerationTest, LegacySourceExportsExactLengthsPresenceAndTerms) {
     ASSERT_TRUE(tail) << tail.error().message();
     EXPECT_EQ("lpha", *tail);
   }
+}
+
+TEST_F(FtsGenerationTest, MigratesEmptyAndInterleavedBinaryLegacyTerms) {
+  auto params = std::make_shared<FtsIndexParams>(
+      "whitespace", std::vector<std::string>{"stemmer"});
+  auto field =
+      std::make_shared<FieldSchema>("text", DataType::STRING, true, params);
+  auto index = FtsIndexer::CreateAndOpen(path_ + "/binary", {field}, true);
+  ASSERT_TRUE(index);
+  const std::string binary("a\0", 2);
+  ASSERT_TRUE(index->insert("text", 0, "''s ''s a " + binary).ok());
+  ASSERT_TRUE(index->insert("text", 1, "a").ok());
+  ASSERT_TRUE(index->insert("text", 2, "''s").ok());
+  ASSERT_TRUE(index->flush().ok());
+  auto column = index->get("text");
+  auto &ctx = *column->ctx();
+  auto *cf = column->postings_cf();
+  std::string empty_bitmap;
+  ASSERT_TRUE(ctx.db_->Get(ctx.read_opts_, cf, "", &empty_bitmap).ok());
+  ASSERT_TRUE(index->seal_all().ok());
+  std::string empty_packed;
+  ASSERT_TRUE(ctx.db_->Get(ctx.read_opts_, cf, "", &empty_packed).ok());
+  ASSERT_TRUE(fts::BitPackedPostingList::is_bitpacked_format(
+      empty_packed.data(), empty_packed.size()));
+  fts::BM25Scorer scorer;
+  scorer.update_stats(3, 6);
+  uint32_t doc = 0, tf = 1, len = 4;
+  const auto truncated =
+      fts::BitPackedPostingList::encode(&doc, &tf, &len, 1, 1, scorer);
+  std::string complete;
+  ASSERT_TRUE(ctx.db_->Get(ctx.read_opts_, cf, "a", &complete).ok());
+  for (bool historical_empty : {false, true}) {
+    for (bool historical_binary : {false, true}) {
+      SCOPED_TRACE(testing::Message()
+                   << historical_empty << " " << historical_binary);
+      ASSERT_TRUE(ctx.db_
+                      ->Put(ctx.write_opts_, cf, "",
+                            historical_empty ? empty_bitmap : empty_packed)
+                      .ok());
+      ASSERT_TRUE(ctx.db_
+                      ->Put(ctx.write_opts_, cf, "a",
+                            historical_binary ? truncated : complete)
+                      .ok());
+      uint32_t row = 0;
+      auto input = fts::OpenLegacyFtsFieldSource(
+          column, 3,
+          [&]() -> Result<std::optional<bool>> {
+            return row++ < 3 ? std::optional<bool>{true} : std::nullopt;
+          },
+          fts::kFtsLegacyValueBudget, workspace_);
+      ASSERT_TRUE(input) << input.error().message();
+      FtsIndexer::CustomTarget output{
+          path_, 3, {7, BlockType::FTS_INDEX, 100, 102, 3, {"text"}}, false};
+      auto migrated = FtsIndexer::PrepareGeneration(
+          output, {field}, fts::FtsRetirementQueue::Create(),
+          [&](fts::format::FieldMetadata identity,
+              fts::FtsContainerWriter *writer, uint32_t ordinal) {
+            return FtsIndexer::RewriteField(*input, 3, std::move(identity),
+                                            writer, ordinal);
+          },
+          {});
+      ASSERT_TRUE(migrated) << migrated.error().message();
+      input = (*migrated)->open_source("text", 3, {}, workspace_);
+      ASSERT_TRUE(input) << input.error().message();
+      auto terms = (*input)->terms();
+      ASSERT_TRUE(terms);
+      for (const auto &name : {std::string{}, std::string{"a"}, binary}) {
+        auto head = (*terms)->next();
+        ASSERT_TRUE(head && head->has_value());
+        auto key = (**head).bytes(0, (**head).length);
+        ASSERT_TRUE(key);
+        EXPECT_EQ(name, *key);
+        auto postings = (**head).reader->postings();
+        ASSERT_TRUE(postings);
+        auto check = [&](uint32_t want_row, uint32_t length,
+                         std::vector<uint32_t> positions) {
+          auto found = (*postings)->next();
+          ASSERT_TRUE(found);
+          ASSERT_EQ(want_row, *found);
+          auto payload = (*postings)->payload();
+          ASSERT_TRUE(payload);
+          EXPECT_EQ(length, payload->length);
+          EXPECT_EQ(positions.size(), payload->tf);
+          auto it = (**head).reader->positions(*found);
+          ASSERT_TRUE(it);
+          for (auto expected : positions) {
+            auto pos = (*it)->next();
+            ASSERT_TRUE(pos && pos->has_value());
+            EXPECT_EQ(expected, **pos);
+          }
+        };
+        if (name.empty()) {
+          ASSERT_NO_FATAL_FAILURE(check(0, 4, {0, 1}));
+          ASSERT_NO_FATAL_FAILURE(check(2, 1, {0}));
+        } else if (name == "a") {
+          ASSERT_NO_FATAL_FAILURE(check(0, 4, {2}));
+          ASSERT_NO_FATAL_FAILURE(check(1, 1, {0}));
+        } else {
+          ASSERT_NO_FATAL_FAILURE(check(0, 4, {3}));
+        }
+        auto end = (*postings)->next();
+        ASSERT_TRUE(end);
+        EXPECT_EQ(UINT32_MAX, *end);
+      }
+    }
+  }
+  // With a missing original position record, neither source can reproduce
+  // the stored token total. Migration must fail without publishing a repair.
+  ASSERT_TRUE(ctx.db_
+                  ->Delete(ctx.write_opts_, column->positions_cf(),
+                           fts::make_doc_term_key("a", 1))
+                  .ok());
+  uint32_t row = 0;
+  auto damaged = fts::OpenLegacyFtsFieldSource(
+      column, 3,
+      [&]() -> Result<std::optional<bool>> {
+        return row++ < 3 ? std::optional<bool>{true} : std::nullopt;
+      },
+      fts::kFtsLegacyValueBudget, workspace_);
+  EXPECT_FALSE(damaged);
 }
 
 TEST_F(FtsGenerationTest, MixedMergeUsesForwardRowRankAndPhysicalScoringCount) {

@@ -38,6 +38,7 @@
 #include <zvec/ailego/utility/string_helper.h>
 #include <zvec/ailego/utility/time_helper.h>
 #include "db/common/file_helper.h"
+#include "db/index/column/fts_column/fts_format.h"
 #include "tests/test_util.h"
 
 #if defined(__GNUC__) || defined(__GNUG__)
@@ -136,6 +137,44 @@ TEST_F(WalFileTest, IncompleteEpochHeaderCanBeRetriedAtTheSamePath) {
   EXPECT_NE(0, WalFile::Create(path)->open(options));
   ASSERT_EQ(0, wal->prepare_for_read());
   EXPECT_EQ("first", wal->next());
+  EXPECT_EQ(0, wal->remove());
+}
+
+TEST_F(WalFileTest, ShortEpochAppendRollsBackAndStopsFurtherWrites) {
+  const std::string path = "./data.wal.short_append";
+  WalOptions options;
+  options.create_new = true;
+  options.epoch = 1;
+  testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(
+      {
+        WalFilePtr wal;
+        struct rlimit limit {};
+        if (WalFile::CreateAndOpen(path, options, &wal) != 0 ||
+            wal->append("first") != 0 || wal->flush() != 0 ||
+            getrlimit(RLIMIT_FSIZE, &limit) != 0 ||
+            std::signal(SIGXFSZ, SIG_IGN) == SIG_ERR) {
+          std::_Exit(2);
+        }
+        const auto original = limit;
+        limit.rlim_cur = wal->size_bytes() + 13;
+        if (setrlimit(RLIMIT_FSIZE, &limit) != 0 ||
+            wal->append("partial") == 0 ||
+            setrlimit(RLIMIT_FSIZE, &original) != 0) {
+          std::_Exit(2);
+        }
+        std::_Exit(wal->append("later") != 0 && wal->flush() != 0 ? 0 : 1);
+      },
+      ::testing::ExitedWithCode(0), "");
+  options.create_new = false;
+  WalFilePtr wal;
+  ASSERT_EQ(0, WalFile::CreateAndOpen(path, options, &wal));
+  ASSERT_EQ(0, wal->prepare_for_read());
+  EXPECT_EQ("first", wal->next());
+  auto end = wal->next_checked();
+  ASSERT_TRUE(end);
+  EXPECT_EQ(WalReadResult::State::kEnd, end->state);
+  EXPECT_EQ(0, wal->append("later"));
   EXPECT_EQ(0, wal->remove());
 }
 #endif
@@ -258,6 +297,85 @@ TEST_F(WalFileTest, EpochReaderRepairsOnlyAnEntirelyZeroSuffix) {
   EXPECT_EQ(WalReadResult::State::kTruncatedTail, tail->state);
   EXPECT_TRUE(wal->discard_truncated_tail().ok());
   EXPECT_EQ(valid_size, wal->size_bytes());
+  EXPECT_EQ(0, wal->remove());
+}
+
+TEST_F(WalFileTest, CrossPageEpochTailRequiresAnUnfinishedTrailer) {
+  enum class Damage { kTornTail, kTornInterior, kIntactTrailer };
+  for (auto damage :
+       {Damage::kTornTail, Damage::kTornInterior, Damage::kIntactTrailer}) {
+    const std::string path = "./data.wal.page_tail";
+    WalOptions options;
+    options.create_new = true;
+    options.epoch = 9;
+    WalFilePtr wal;
+    ASSERT_EQ(0, WalFile::CreateAndOpen(path, options, &wal));
+    constexpr size_t page = 16384;
+    // Place the second frame header at the end of a page and its entire
+    // payload on the following page.
+    const std::string first(page - wal->size_bytes() - 12 - 4 - 12, 'f');
+    ASSERT_EQ(0, wal->append(std::string(first)));
+    ASSERT_EQ(0, wal->flush());
+    const size_t second = wal->size_bytes();
+    ASSERT_EQ(page, second + 12);
+    ASSERT_EQ(0, wal->append(std::string(4096, 's')));
+    const auto size = wal->size_bytes();
+    if (damage == Damage::kTornInterior) {
+      ASSERT_EQ(0, wal->append("later"));
+    }
+    const auto file_size = wal->size_bytes();
+    ASSERT_EQ(0, wal->close());
+    ailego::File file;
+    ASSERT_TRUE(file.open(path, false));
+    // Model a partial last sector or a corrupt payload with an intact marker.
+    const auto keep = damage == Damage::kIntactTrailer ? 4 : 0;
+    const std::string zeros(size - page - 128 - keep, '\0');
+    ASSERT_EQ(zeros.size(), file.write(page + 128, zeros.data(), zeros.size()));
+    file.close();
+    options.create_new = false;
+    ASSERT_EQ(0, wal->open(options));
+    ASSERT_EQ(0, wal->prepare_for_read());
+    ASSERT_EQ(first, wal->next());
+    auto result = wal->next_checked();
+    if (damage == Damage::kTornTail) {
+      ASSERT_TRUE(result);
+      EXPECT_EQ(WalReadResult::State::kTruncatedTail, result->state);
+      ASSERT_TRUE(wal->discard_truncated_tail().ok());
+      EXPECT_EQ(second, wal->size_bytes());
+      ASSERT_EQ(0, wal->append("replacement"));
+      ASSERT_EQ(0, wal->prepare_for_read());
+      EXPECT_EQ(first, wal->next());
+      EXPECT_EQ("replacement", wal->next());
+    } else {
+      EXPECT_FALSE(result);
+      EXPECT_FALSE(wal->discard_truncated_tail().ok());
+      EXPECT_EQ(file_size, wal->size_bytes());
+    }
+    ASSERT_EQ(0, wal->remove());
+  }
+}
+
+TEST_F(WalFileTest, ReopenedVersionOneEpochKeepsItsOriginalFrameLayout) {
+  const std::string path = "./data.wal.epoch_v1";
+  WalOptions options;
+  options.epoch = 11;
+  std::string header("ZVWALE01");
+  fts::format::AppendU64(options.epoch, &header);
+  header.resize(32, '\0');
+  fts::format::Sha256 hash;
+  hash.update(header);
+  const auto digest = hash.digest();
+  header.append(reinterpret_cast<const char *>(digest.data()), digest.size());
+  ailego::File file;
+  ASSERT_TRUE(file.create_exclusive(path.c_str()));
+  ASSERT_EQ(header.size(), file.write(header.data(), header.size()));
+  file.close();
+  WalFilePtr wal;
+  ASSERT_EQ(0, WalFile::CreateAndOpen(path, options, &wal));
+  ASSERT_EQ(0, wal->append("record"));
+  EXPECT_EQ(header.size() + 12 + 6, wal->size_bytes());
+  ASSERT_EQ(0, wal->prepare_for_read());
+  EXPECT_EQ("record", wal->next());
   EXPECT_EQ(0, wal->remove());
 }
 

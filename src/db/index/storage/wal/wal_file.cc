@@ -43,7 +43,9 @@ Result<std::string> WalOperation::encode() const {
         Status::InvalidArgument("Invalid WAL operation"));
   }
   std::string bytes;
-  bytes.reserve(kOperationHeader + payload.size());
+  // The epoch writer appends the frame trailer to this same buffer.
+  bytes.reserve(kOperationHeader + payload.size() +
+                LocalWalFile::kFrameEnd.size());
   bytes.append(kOperationMagic);
   fts::format::AppendU64(epoch, &bytes);
   fts::format::AppendU64(sequence, &bytes);
