@@ -1,0 +1,43 @@
+// Copyright 2025-present the zvec project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#pragma once
+
+#include <stddef.h>
+#include <roaring/roaring.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Merge directly into matching, exclusively owned bitset containers. Source
+// keys may be a subset of the destination; untouched containers are preserved.
+// Returns zero without changing the destination when the general posting merge
+// is needed.
+int zvec_inverted_bitmap_try_merge_dense(roaring_bitmap_t *bitmap,
+                                         const char *data, size_t size,
+                                         int subtract, int lazy);
+
+// Merge a bounded portable posting directly into a query-owned bitmap.
+// Return 1 on success, 0 for a layout requiring the owning decoder, or -1 on
+// allocation failure. On failure after a write the caller discards the bitmap.
+int zvec_inverted_bitmap_try_or_bytes(roaring_bitmap_t *bitmap,
+                                      const char *data, size_t length,
+                                      int promote_arrays);
+int zvec_inverted_bitmap_try_andnot_bytes(roaring_bitmap_t *bitmap,
+                                          const char *data, size_t length);
+
+#ifdef __cplusplus
+}
+#endif

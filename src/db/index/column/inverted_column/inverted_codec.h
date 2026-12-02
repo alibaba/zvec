@@ -24,7 +24,7 @@
 #include <zvec/db/status.h>
 #include <zvec/db/type.h>
 #include "db/common/constants.h"
-
+#include "inverted_bitmap_ops.h"
 
 namespace zvec {
 
@@ -338,7 +338,23 @@ class InvertedIndexCodec {
       return Status::InternalError();
     }
     if (header == 0) {
+      if (op != MergeOp::And &&
+          zvec_inverted_bitmap_try_merge_dense(bitmap, data + 1, size - 1,
+                                               op == MergeOp::AndNot, lazy)) {
+        return Status::OK();
+      }
       const bool promote_arrays = !scratch || !scratch->sparse_union_;
+      int merged = 0;
+      if (op == MergeOp::Or && lazy) {
+        merged = zvec_inverted_bitmap_try_or_bytes(bitmap, data + 1, size - 1,
+                                                   promote_arrays);
+      } else if (op == MergeOp::AndNot) {
+        merged =
+            zvec_inverted_bitmap_try_andnot_bytes(bitmap, data + 1, size - 1);
+      }
+      if (merged < 0) return Status::InternalError();
+      if (merged > 0) return Status::OK();
+
       MergeScratch local_scratch;
       auto *query_scratch = scratch ? scratch : &local_scratch;
       std::unique_ptr<roaring_bitmap_t, decltype(&roaring_bitmap_free)> owned(
