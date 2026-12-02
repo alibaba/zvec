@@ -5249,6 +5249,158 @@ TEST_F(HnswStreamerTest, PqPersistenceAndIncrementalBuild) {
   }
 }
 
+// A node id outside the graph must not be turned into `base + offset`. When the
+// chunk cannot be resolved, the mmap accessors have to report failure instead
+// of returning a pointer that is non-null but unmapped: the HNSW distance
+// calculator dereferences whatever it is given, so a synthesised pointer from a
+// null base used to fault the whole process (SIGSEGV) instead of degrading.
+TEST_F(HnswStreamerTest, TestOutOfRangeNodeIdIsRejected) {
+  IndexStreamer::Pointer streamer =
+      IndexFactory::CreateStreamer("HnswStreamer");
+  ASSERT_TRUE(streamer != nullptr);
+
+  ailego::Params params;
+  params.set(PARAM_HNSW_STREAMER_MAX_NEIGHBOR_COUNT, 10);
+  params.set(PARAM_HNSW_STREAMER_SCALING_FACTOR, 5);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_NE(nullptr, storage);
+  ailego::Params stg_params;
+  ASSERT_EQ(0, storage->init(stg_params));
+  ASSERT_EQ(0, storage->open(dir_ + "TestOutOfRangeNodeId.index", true));
+  ASSERT_EQ(0, streamer->open(storage));
+
+  constexpr size_t kDocCnt = 200;
+  IndexQueryMeta qmeta(IndexMeta::DataType::DT_FP32, dim);
+  auto ctx = streamer->create_context();
+  ASSERT_TRUE(!!ctx);
+  for (size_t i = 0; i < kDocCnt; ++i) {
+    NumericalVector<float> vec(dim);
+    for (size_t j = 0; j < dim; ++j) {
+      vec[j] = static_cast<float>(i);
+    }
+    ASSERT_EQ(0, streamer->add_impl(i, vec.data(), qmeta, ctx));
+  }
+  ASSERT_EQ(0, streamer->flush(0UL));
+
+  // Sanity: an in-range id still resolves to its stored vector.
+  IndexStorage::MemoryBlock in_range;
+  ASSERT_EQ(0, streamer->get_vector_by_id(0, in_range));
+  ASSERT_NE(nullptr, in_range.data());
+  ASSERT_NE(nullptr, streamer->get_vector_by_id(0));
+
+  // Clearly beyond the graph: must fail, not fault.
+  constexpr uint32_t kFarId = 1U << 20;
+  IndexStorage::MemoryBlock far_block;
+  EXPECT_NE(0, streamer->get_vector_by_id(kFarId, far_block));
+  EXPECT_EQ(nullptr, far_block.data());
+  EXPECT_EQ(nullptr, streamer->get_vector_by_id(kFarId));
+
+  // Same lookup twice to make sure a failed resolve is not cached as a usable
+  // base address on the second attempt.
+  EXPECT_NE(0, streamer->get_vector_by_id(kFarId, far_block));
+  EXPECT_EQ(nullptr, streamer->get_vector_by_id(kFarId));
+
+  // The streamer must still serve valid traffic after the rejected lookups.
+  IndexStorage::MemoryBlock still_valid;
+  ASSERT_EQ(0, streamer->get_vector_by_id(1, still_valid));
+  ASSERT_NE(nullptr, still_valid.data());
+
+  streamer->close();
+}
+
+// Exposes the protected chunk-base accessor used by the mmap search hot path,
+// so the out-of-range behaviour can be asserted without a full graph search.
+class HnswStreamerTestProbe : public HnswMmapStreamerEntity {
+ public:
+  using HnswMmapStreamerEntity::HnswMmapStreamerEntity;
+
+  const char *ProbeChunkBase(uint32_t chunk_idx) const {
+    return get_node_chunk_base(chunk_idx);
+  }
+  const void *ProbeVectorPtr(node_id_t id) const {
+    return get_vector_ptr(id);
+  }
+  const Neighbors ProbeNeighbors(level_t level, node_id_t id) const {
+    return HnswStreamerEntity::get_neighbors(level, id);
+  }
+  int ProbeUpdateNeighbors(
+      level_t level, node_id_t id,
+      const std::vector<std::pair<node_id_t, dist_t>> &neighbors) {
+    return update_neighbors(level, id, neighbors);
+  }
+  size_t ProbeChunkCount() const {
+    return node_chunks_.size();
+  }
+};
+
+// The chunk-base cache is filled by sync_*_chunk_bases(), which must stay
+// bounded by the chunks that actually exist. sync_chunks() refuses an
+// out-of-range index without extending the chunk vector, so iterating to the
+// requested index used to read past the vector end and fault in the middle of
+// the search path -- the same class of crash this change set out to remove.
+TEST_F(HnswStreamerTest, TestChunkBaseCacheRejectsOutOfRangeIndex) {
+  IndexStreamer::Stats stats;
+  auto *entity = new (std::nothrow) HnswStreamerTestProbe(stats);
+  ASSERT_NE(nullptr, entity);
+
+  entity->set_scaling_factor(5);
+  entity->set_l0_neighbor_cnt(10);
+  entity->set_upper_neighbor_cnt(8);
+  entity->set_vector_size(dim * sizeof(float));
+  entity->set_min_neighbor_cnt(5);
+  entity->set_ef_construction(100);
+  ASSERT_EQ(0, entity->init(1000));
+
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, storage->init(ailego::Params()));
+  ASSERT_EQ(0, storage->open(dir_ + "TestChunkBaseCache.index", true));
+  ASSERT_EQ(0, entity->open(storage, 1UL << 30, false));
+
+  constexpr size_t kDocCnt = 200;
+  NumericalVector<float> vec(dim);
+  for (size_t i = 0; i < kDocCnt; ++i) {
+    for (size_t j = 0; j < dim; ++j) {
+      vec[j] = static_cast<float>(i);
+    }
+    node_id_t id = 0;
+    ASSERT_EQ(0, entity->add_vector(0, i, vec.data(), &id));
+  }
+  ASSERT_EQ(0, entity->flush(0UL));
+
+  // All 200 documents fit in the first chunk, so a larger index is invalid.
+  const size_t chunks = entity->ProbeChunkCount();
+  ASSERT_LT(chunks, 64U);
+
+  // Must report "unavailable" instead of dereferencing a missing chunk.
+  EXPECT_EQ(nullptr, entity->ProbeChunkBase(static_cast<uint32_t>(64)));
+  EXPECT_EQ(nullptr, entity->ProbeVectorPtr(1U << 20));
+
+  // An in-range chunk still resolves, and the rejected lookup did not poison
+  // the cache for it.
+  EXPECT_NE(nullptr, entity->ProbeChunkBase(0));
+  EXPECT_NE(nullptr, entity->ProbeVectorPtr(0));
+
+  // Read paths that resolve a chunk through get_neighbor_chunk_loc() must
+  // degrade to an empty result rather than dereferencing the null it returns.
+  const Neighbors far_neighbors = entity->ProbeNeighbors(0, 1U << 20);
+  EXPECT_EQ(0U, far_neighbors.size());
+  EXPECT_NE(0, entity->ProbeUpdateNeighbors(
+                   0, 1U << 20, std::vector<std::pair<node_id_t, dist_t>>()));
+
+  // Valid traffic still works after the rejected lookups: an in-range node
+  // resolves through the same neighbour path without reporting an error.
+  EXPECT_EQ(nullptr, entity->ProbeChunkBase(1));
+  EXPECT_EQ(0, entity->ProbeUpdateNeighbors(
+                   0, 1, std::vector<std::pair<node_id_t, dist_t>>()));
+  EXPECT_EQ(0U, entity->ProbeNeighbors(1, 1).size());
+
+  entity->close();
+  delete entity;
+}
+
 }  // namespace core
 }  // namespace zvec
 
