@@ -566,10 +566,41 @@ Result<uint32_t> FtsPostingCursor::doc_length() {
   return length->length;
 }
 
-Result<format::ByteRange> FtsPostingCursor::position_range() {
+Result<format::ByteRange> FtsPostingCursor::position_range(bool sequential) {
   const auto &term = term_.metadata();
   if (term.posting_tag == format::PostingTag::kInline) {
     return term.positions;
+  }
+  if (sequential) {
+    if (position_offsets_block_ != block_ordinal_) {
+      auto bytes = position_index_->read(
+          skip_.position_index.offset,
+          static_cast<size_t>(skip_.position_index.length));
+      if (!bytes) {
+        return tl::make_unexpected(bytes.error());
+      }
+      auto block = format::DecodePositionIndex(*bytes);
+      if (!block) {
+        return tl::make_unexpected(block.error());
+      }
+      if (block->count != block_.count ||
+          !Contains(term.positions, block->positions)) {
+        return tl::make_unexpected(Corrupt());
+      }
+      if (!position_offsets_) {
+        position_offsets_ =
+            std::make_unique<std::array<uint64_t, format::kBlockDocs + 1>>();
+      }
+      auto &offsets = *position_offsets_;
+      offsets[0] = block->positions.offset;
+      for (uint32_t i = 0; i < block->count; ++i) {
+        offsets[i + 1] = offsets[i] + block->lengths[i];
+      }
+      position_offsets_block_ = block_ordinal_;
+    }
+    const auto &offsets = *position_offsets_;
+    return format::ByteRange{offsets[within_],
+                             offsets[within_ + 1] - offsets[within_]};
   }
   auto bytes =
       position_index_->read(skip_.position_index.offset,
@@ -593,7 +624,8 @@ Result<format::ByteRange> FtsPostingCursor::position_range() {
   return range;
 }
 
-Result<std::unique_ptr<FtsPositionCursor>> FtsPostingCursor::positions() {
+Result<std::unique_ptr<FtsPositionCursor>> FtsPostingCursor::positions(
+    bool sequential) {
   if (!status_.ok()) {
     return tl::make_unexpected(status_);
   }
@@ -605,7 +637,7 @@ Result<std::unique_ptr<FtsPositionCursor>> FtsPostingCursor::positions() {
     return FtsPositionCursor::Inline(owner_->container_,
                                      term_.metadata().inline_position);
   }
-  auto range = position_range();
+  auto range = position_range(sequential);
   if (!range) {
     return tl::make_unexpected(status_ = range.error());
   }
@@ -825,20 +857,7 @@ Status FtsFieldReader::verify(
         return status;
       }
       if (term_meta.position_tag == format::PositionTag::kExternal) {
-        if ((*cursor)->within_ == 0 &&
-            term_meta.posting_tag != format::PostingTag::kInline) {
-          const auto range = (*cursor)->skip_.position_index;
-          auto bytes = (*cursor)->position_index_->read(
-              range.offset, static_cast<size_t>(range.length));
-          if (!bytes) {
-            return bytes.error();
-          }
-          auto index = format::DecodePositionIndex(*bytes);
-          if (!index || index->count != (*cursor)->block_.count) {
-            return index ? Corrupt() : index.error();
-          }
-        }
-        auto range = (*cursor)->position_range();
+        auto range = (*cursor)->position_range(/*sequential=*/true);
         if (!range) {
           return range.error();
         }
@@ -847,7 +866,7 @@ Status FtsFieldReader::verify(
         }
         position_end += range->length;
       }
-      auto positions = (*cursor)->positions();
+      auto positions = (*cursor)->positions(/*sequential=*/true);
       if (!positions) {
         return positions.error();
       }

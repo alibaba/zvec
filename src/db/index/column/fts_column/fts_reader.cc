@@ -59,7 +59,7 @@ class CustomPosting final : public FtsReadPosting {
   }
   Result<FtsReadPosition::Ptr> current_positions(const FtsReadTerm &, uint32_t,
                                                  bool retain_windows) override {
-    auto positions = cursor_->positions();
+    auto positions = cursor_->positions(retain_windows);
     if (!retain_windows) {
       cursor_->release_position_windows();
     }

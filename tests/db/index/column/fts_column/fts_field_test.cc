@@ -1011,6 +1011,37 @@ TEST_F(FtsFieldTest, MillionPositionsUseBoundedCursorAndPreserveGeneration) {
   }
 }
 
+TEST_F(FtsFieldTest, SequentialPositionsFollowPostingAcrossBlocksAndGaps) {
+  build({{"a", 129, 1}});
+  rewrite("field.0.positions", [](std::string *bytes) {
+    // Each document has a four-byte count followed by a one-byte position.
+    ASSERT_EQ(129u * 5, bytes->size());
+    for (size_t i = 0; i < 129; ++i) {
+      (*bytes)[5 * i + 4] = static_cast<char>(i % 127);
+    }
+  });
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(path_, mmap);
+    ASSERT_TRUE(file);
+    auto field = FtsFieldReader::Open((*file)->scan_view(), 0);
+    ASSERT_TRUE(field);
+    auto term = (*field)->lookup("a");
+    ASSERT_TRUE(term);
+    auto cursor = (*field)->postings(*term);
+    ASSERT_TRUE(cursor);
+    for (uint32_t i : {0u, 1u, 31u, 32u, 126u, 127u, 128u}) {
+      auto doc = (*cursor)->advance(2 * i);
+      ASSERT_TRUE(doc && *doc);
+      ASSERT_EQ(2 * i, (**doc).doc);
+      auto positions = (*cursor)->positions(/*sequential=*/true);
+      ASSERT_TRUE(positions);
+      auto first = (*positions)->next();
+      ASSERT_TRUE(first && *first);
+      EXPECT_EQ(i % 127, **first);
+    }
+  }
+}
+
 TEST_F(FtsFieldTest, CorruptPositionIndexIsAnErrorNotEof) {
   build({{"a", 2, 1}});
   rewrite("field.0.position_index", [](std::string *bytes) {

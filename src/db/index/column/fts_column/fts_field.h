@@ -168,7 +168,7 @@ class FtsPostingCursor {
   Result<std::optional<FtsPosting>> advance(uint32_t target);
   Result<FtsPostingBatch> next_batch();
   Result<uint32_t> doc_length();
-  Result<std::unique_ptr<FtsPositionCursor>> positions();
+  Result<std::unique_ptr<FtsPositionCursor>> positions(bool sequential = false);
   void release_position_windows();
   uint32_t block_last_doc() const;
   float block_max_score(float boost = 1.0f) const;
@@ -179,7 +179,7 @@ class FtsPostingCursor {
   friend class FtsFieldReader;
   FtsPostingCursor() = default;
   Result<format::PostingSkip> skip(uint64_t ordinal);
-  Result<format::ByteRange> position_range();
+  Result<format::ByteRange> position_range(bool sequential);
   Status decode(uint64_t ordinal, format::PostingBlock *block,
                 format::PostingSkip *skip);
   Status load(uint64_t ordinal);
@@ -191,6 +191,11 @@ class FtsPostingCursor {
   format::PostingBlock block_;
   std::array<uint32_t, FtsPostingBatch::kCapacity> batch_lengths_{};
   format::PostingSkip skip_;
+  // A merge visits every posting. Keep its validated position offsets until
+  // it leaves the block. Isolated phrase lookups need only one checkpoint.
+  std::unique_ptr<std::array<uint64_t, format::kBlockDocs + 1>>
+      position_offsets_;
+  uint64_t position_offsets_block_{UINT64_MAX};
   // The dedicated lengths_ reader pins the immutable bytes for this view.
   format::DocLengthBlockView length_block_;
   uint64_t length_block_ordinal_{UINT64_MAX};
