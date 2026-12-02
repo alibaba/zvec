@@ -58,8 +58,6 @@ class IDMap {
 
   Status flush();
 
-  Status compact();
-
   Status upsert(const std::string &key, uint64_t doc_id);
 
   void remove(const std::string &key);

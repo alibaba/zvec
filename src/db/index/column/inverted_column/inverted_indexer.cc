@@ -173,7 +173,7 @@ Status InvertedIndexer::seal(const std::vector<std::string> &field_names) {
     return s;
   }
 
-  s = rocksdb_context_.compact(true, column_families);
+  s = rocksdb_context_.compact(column_families);
   if (s.ok()) {
     LOG_INFO("Sealed %s", id().c_str());
   } else {

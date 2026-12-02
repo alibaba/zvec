@@ -107,8 +107,7 @@ struct RocksdbContext {
 
 
   // Compact the database to improve read performance.
-  Status compact(bool for_seal = false,
-                 const std::vector<std::string> &column_names = {});
+  Status compact(const std::vector<std::string> &column_names = {});
 
 
   // Get the size of the SST files
@@ -142,7 +141,7 @@ struct RocksdbContext {
 
   Status flush_unlocked();
 
-  rocksdb::Status compact_cf(rocksdb::ColumnFamilyHandle *cf, bool for_seal);
+  rocksdb::Status compact_cf(rocksdb::ColumnFamilyHandle *cf);
 
   void delete_cf_handles();
 };

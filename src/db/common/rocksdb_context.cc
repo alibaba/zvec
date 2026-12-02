@@ -244,6 +244,8 @@ Status RocksdbContext::validate_and_set_db_path(const std::string &db_path,
 
 void RocksdbContext::prepare_options(
     std::shared_ptr<rocksdb::MergeOperator> merge_op) {
+  create_opts_.max_open_files = 256;
+
   // Increase parallelism with default thread count (typically 16)
   create_opts_.IncreaseParallelism();
 
@@ -540,24 +542,21 @@ struct CompactionRange {
 };
 
 rocksdb::Status collect_compaction_ranges(
-    rocksdb::DB &db, rocksdb::ColumnFamilyHandle *cf, bool for_seal,
+    rocksdb::DB &db, rocksdb::ColumnFamilyHandle *cf,
     std::vector<CompactionRange> *ranges) {
   rocksdb::TablePropertiesCollection properties;
-  if (for_seal) {
-    auto s = db.GetPropertiesOfAllTables(cf, &properties);
-    if (!s.ok()) {
-      return s;
-    }
+  auto s = db.GetPropertiesOfAllTables(cf, &properties);
+  if (!s.ok()) {
+    return s;
   }
 
   rocksdb::ColumnFamilyMetaData meta;
   db.GetColumnFamilyMetaData(cf, &meta);
-  if (meta.file_count == 0 || (!for_seal && meta.file_count == 1)) {
+  if (meta.file_count == 0) {
     return rocksdb::Status::OK();
   }
 
-  const auto target = db.GetOptions(cf).target_file_size_base;
-  const auto small_file_limit = target / 4;
+  const auto small_file_limit = db.GetOptions(cf).target_file_size_base / 4;
   const auto should_combine = [small_file_limit](const auto &left,
                                                  const auto &right) {
     // Require a comparable neighbor so appending a single tiny SST cannot
@@ -565,42 +564,6 @@ rocksdb::Status collect_compaction_ranges(
     const auto [smaller, larger] = std::minmax(left.size, right.size);
     return larger < small_file_limit && smaller >= larger / 4;
   };
-
-  if (!for_seal) {
-    constexpr size_t kMinFiles = 2;
-    constexpr size_t kMaxFiles = 10;
-    constexpr size_t kMaxGroups = 3;
-    const auto level =
-        std::find_if(meta.levels.rbegin(), meta.levels.rend(),
-                     [](const auto &l) { return !l.files.empty(); });
-    if (level == meta.levels.rend() || level->level == 0) {
-      return rocksdb::Status::OK();
-    }
-
-    // Pick bounded runs from the deepest occupied level. CompactRange may
-    // also include SSTs from other levels that overlap the selected keys.
-    const auto &files = level->files;
-    for (size_t begin = 0;
-         begin < files.size() && ranges->size() < kMaxGroups;) {
-      const auto &first = files[begin];
-      size_t end = begin + 1;
-      uint64_t bytes = first.size;
-      if (!first.being_compacted && first.size < small_file_limit) {
-        while (end < files.size() && end - begin < kMaxFiles &&
-               !files[end].being_compacted &&
-               should_combine(files[end - 1], files[end]) &&
-               files[end].size <= target - bytes) {
-          bytes += files[end].size;
-          ++end;
-        }
-        if (end - begin >= kMinFiles) {
-          ranges->push_back({first.smallestkey, files[end - 1].largestkey});
-        }
-      }
-      begin = end;
-    }
-    return rocksdb::Status::OK();
-  }
 
   for (const auto &level : meta.levels) {
     const auto &files = level.files;
@@ -630,18 +593,15 @@ rocksdb::Status collect_compaction_ranges(
 }  // namespace
 
 
-rocksdb::Status RocksdbContext::compact_cf(rocksdb::ColumnFamilyHandle *cf,
-                                           bool for_seal) {
+rocksdb::Status RocksdbContext::compact_cf(rocksdb::ColumnFamilyHandle *cf) {
   rocksdb::CompactRangeOptions options;
-  if (for_seal) {
-    auto s = db_->CompactRange(options, cf, nullptr, nullptr);
-    if (!s.ok()) {
-      return s;
-    }
+  auto s = db_->CompactRange(options, cf, nullptr, nullptr);
+  if (!s.ok()) {
+    return s;
   }
 
   std::vector<CompactionRange> ranges;
-  auto s = collect_compaction_ranges(*db_, cf, for_seal, &ranges);
+  s = collect_compaction_ranges(*db_, cf, &ranges);
   if (!s.ok() || ranges.empty()) {
     return s;
   }
@@ -679,8 +639,7 @@ void RocksdbContext::delete_cf_handles() {
 }
 
 
-Status RocksdbContext::compact(bool for_seal,
-                               const std::vector<std::string> &column_names) {
+Status RocksdbContext::compact(const std::vector<std::string> &column_names) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (read_only_) {
     LOG_ERROR("Cannot compact RocksDB[%s] in read-only mode", db_path_.c_str());
@@ -707,7 +666,7 @@ Status RocksdbContext::compact(bool for_seal,
   }
 
   for (auto *cf : selected) {
-    if (auto s = compact_cf(cf, for_seal); !s.ok()) {
+    if (auto s = compact_cf(cf); !s.ok()) {
       LOG_ERROR("Failed to compact cf[%s] of RocksDB[%s], code[%d], reason[%s]",
                 cf->GetName().c_str(), db_path_.c_str(), s.code(),
                 s.ToString().c_str());
