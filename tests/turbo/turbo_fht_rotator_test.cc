@@ -17,8 +17,10 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 #include <gtest/gtest.h>
 #include <zvec/turbo/turbo.h>
@@ -181,6 +183,75 @@ TEST(FhtRotator, SavedSignsMatchInPlaceForwardRotation) {
     }
     std::fill(input.begin(), input.end(), std::numeric_limits<float>::max());
     check_both();
+  }
+}
+
+// Separate and in-place calls can share the AVX-512 fast path, so compare
+// every SIMD kernel with the scalar rotation. All kernels apply the same
+// butterflies in the same order and must match bit for bit. Only NaN payloads
+// may differ, because compilers can commute additions.
+TEST(FhtRotator, KernelsMatchScalarForwardRotation) {
+  std::mt19937 gen(2718);
+  const auto reference =
+      get_rotator_kernels(RotateType::kFht, CpuArchType::kScalar);
+  for (size_t dim : {512, 513, 544, 960, 992, 1023}) {
+    SCOPED_TRACE(::testing::Message() << "dim=" << dim);
+    const size_t flip_offset = (dim + 7) / 8;
+    size_t trunc_dim = 1;
+    while (trunc_dim * 2 <= dim) trunc_dim *= 2;
+    std::vector<uint64_t> storage(
+        (sizeof(FhtCtx) + 4 * flip_offset + sizeof(uint64_t) - 1) /
+        sizeof(uint64_t));
+    auto *ctx = new (storage.data()) FhtCtx{};
+    ctx->flip_offset = flip_offset;
+    ctx->trunc_dim = trunc_dim;
+    ctx->fac = 1.0F / std::sqrt(static_cast<float>(trunc_dim));
+    for (size_t i = 0; i < 4 * flip_offset; ++i) {
+      ctx->flip()[i] = static_cast<uint8_t>(gen());
+    }
+
+    std::vector<float> input(dim), expected(dim), separate(dim), in_place;
+    auto check = [&](const char *sample) {
+      SCOPED_TRACE(sample);
+      reference.rotate(input.data(), expected.data(), dim, dim, ctx);
+      for (const auto arch : {CpuArchType::kSSE2, CpuArchType::kAVX2,
+                              CpuArchType::kAVX512, CpuArchType::kNEON}) {
+        SCOPED_TRACE(::testing::Message() << "arch=" << static_cast<int>(arch));
+        const auto kernels = get_rotator_kernels(RotateType::kFht, arch);
+        kernels.rotate(input.data(), separate.data(), dim, dim, ctx);
+        in_place = input;
+        kernels.rotate(in_place.data(), in_place.data(), dim, dim, ctx);
+        for (size_t i = 0; i < dim; ++i) {
+          if (std::isnan(expected[i])) {
+            ASSERT_TRUE(std::isnan(separate[i])) << i;
+            ASSERT_TRUE(std::isnan(in_place[i])) << i;
+          } else {
+            ASSERT_EQ(0, std::memcmp(&separate[i], &expected[i], sizeof(float)))
+                << i;
+            ASSERT_EQ(0, std::memcmp(&in_place[i], &expected[i], sizeof(float)))
+                << i;
+          }
+        }
+      }
+    };
+
+    fill_random(input.data(), dim, gen);
+    check("ordinary");
+    for (float &x : input) x = std::copysign(0.0F, x);
+    input.front() = std::numeric_limits<float>::denorm_min();
+    check("signed zero and subnormal");
+    // The AVX-512 path accepts magnitudes below 2^100 and falls back at
+    // 2^100, for NaNs and for overflowing inputs.
+    const std::pair<uint32_t, const char *> edges[] = {
+        {0x717fffffU, "below 2^100"},
+        {0x71800000U, "2^100"},
+        {0x7f812345U, "signaling NaN"}};
+    for (const auto &edge : edges) {
+      std::memcpy(&input.back(), &edge.first, sizeof(edge.first));
+      check(edge.second);
+    }
+    std::fill(input.begin(), input.end(), std::numeric_limits<float>::max());
+    check("overflow");
   }
 }
 
