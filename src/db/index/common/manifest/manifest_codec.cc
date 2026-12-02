@@ -1423,11 +1423,27 @@ Status ManifestCodec::Encode(const ManifestData &data, std::string *out) {
   return Status::OK();
 }
 
-Result<std::string> ManifestCodec::GateLegacyBaseline(std::string_view bytes) {
+Result<std::string> ManifestCodec::GateLegacyBaseline(std::string_view bytes,
+                                                      size_t limit) {
   ManifestData legacy;
   if (bytes.empty() || bytes.front() == '\0' || !Decode(bytes, &legacy).ok()) {
     return tl::make_unexpected(
         Status::FailedPrecondition("Bootstrap requires a legacy checkpoint"));
+  }
+  constexpr size_t overhead = kWritingManifestPrefix.size() + sizeof(uint64_t) +
+                              fts::format::Digest{}.size() + 1;
+  const size_t max_bytes = limit > overhead ? limit - overhead : 0;
+  std::string canonical;
+  if (bytes.size() > max_bytes) {
+    auto status = Encode(legacy, &canonical);
+    if (!status.ok()) {
+      return tl::make_unexpected(status);
+    }
+    if (canonical.size() > max_bytes) {
+      return tl::make_unexpected(Status{StatusCode::RESOURCE_EXHAUSTED,
+                                        "Bootstrap exceeds manifest budget"});
+    }
+    bytes = canonical;
   }
   std::string payload(1, '\1');
   payload.append(bytes);

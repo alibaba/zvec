@@ -106,6 +106,29 @@ TEST(FtsManifestTest, LegacyManifestBytesRemainUnchanged) {
   EXPECT_EQ(std::string(golden, sizeof(golden)), bytes);
 }
 
+TEST(FtsManifestTest, BootstrapBudgetIncludesEnvelopeAndPreservesFittingBytes) {
+  ManifestData source;
+  source.schema = std::make_shared<CollectionSchema>("legacy");
+  std::string bytes;
+  ASSERT_TRUE(ManifestCodec::Encode(source, &bytes).ok());
+  auto canonical = ManifestCodec::GateLegacyBaseline(bytes, 1024);
+  ASSERT_TRUE(canonical);
+  pbwire::Writer(&bytes).put_message(100, "unknown");
+  auto exact = ManifestCodec::GateLegacyBaseline(bytes, 1024);
+  ASSERT_TRUE(exact);
+  ASSERT_GT(exact->size(), canonical->size());
+  auto fits = ManifestCodec::GateLegacyBaseline(bytes, exact->size());
+  ASSERT_TRUE(fits);
+  EXPECT_EQ(*exact, *fits);
+  auto compact = ManifestCodec::GateLegacyBaseline(bytes, canonical->size());
+  ASSERT_TRUE(compact);
+  EXPECT_EQ(*canonical, *compact);
+  auto too_large =
+      ManifestCodec::GateLegacyBaseline(bytes, canonical->size() - 1);
+  ASSERT_FALSE(too_large);
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, too_large.error().code());
+}
+
 TEST(FtsManifestTest, CorruptEnvelopeDoesNotPublishPartialMetadata) {
   std::string bytes;
   ASSERT_TRUE(ManifestCodec::Encode(CustomManifest(), &bytes).ok());

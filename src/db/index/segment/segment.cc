@@ -626,7 +626,7 @@ bool SegmentImpl::SegmentIndexFilter::is_filtered(uint64_t id) const {
 Status SegmentImpl::Open(const SegmentOptions &options,
                          const WalReplayHooks &hooks) {
   options_ = options;
-  options_.enable_mmap_ = version_manager_->get_current_version().enable_mmap();
+  options_.enable_mmap_ = version_manager_->enable_mmap();
 
   filter_ =
       std::make_shared<SegmentIndexFilter>(delete_store_, shared_from_this());

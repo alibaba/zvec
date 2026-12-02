@@ -173,21 +173,23 @@ class CollectionImpl : public Collection {
   Result<std::string> debug_get_hnsw_storage_mode(
       const std::string &column_name) const override;
 
-  // Execute a query and capture the docs together with a shared_ptr snapshot of
-  // schema_, all within a single shared lock on schema_handle_mtx_. Used by the
-  // internal query_result_snapshot() free functions below. Public because those
-  // free functions are not members/friends, but CollectionImpl itself is not
-  // exposed in any public header, so this stays internal to this .cc.
-  template <typename Query>
+  // Capture the docs and their schema under one shared lock on
+  // schema_handle_mtx_. Reranking uses these snapshots after recall. Used by
+  // the internal query_result_snapshot() free functions below. Public because
+  // those free functions are not members/friends, but CollectionImpl itself is
+  // not exposed in any public header, so this stays internal to this .cc.
   Result<internal::QueryResultSnapshot> query_result_snapshot_impl(
-      const Query &query) const;
+      const SearchQuery &query) const;
+  Result<internal::QueryResultSnapshot> query_result_snapshot_impl(
+      const MultiQuery &query) const;
 
  private:
   // Query bodies without locking; the caller must hold schema_handle_mtx_
   // (at least shared) for the whole duration.
   Result<DocPtrList> query_unsafe(const SearchQuery &query) const;
 
-  Result<DocPtrList> query_unsafe(const MultiQuery &query) const;
+  Result<std::vector<DocPtrList>> collect_subquery_results(
+      const MultiQuery &query, std::vector<FieldSchema::Ptr> &fields) const;
 
   Result<InternalIdsQueryResult> query_internal_ids_fallback(
       const SearchQuery &query, bool return_scores) const;
@@ -219,7 +221,7 @@ class CollectionImpl : public Collection {
 
   Status create_idmap_and_delete_store();
 
-  Status recover_idmap_and_delete_store();
+  Status recover_idmap_and_delete_store(const Version &version);
 
   void reclaim_before_wal_replay(const Version &version);
   void cleanup_orphan_segment_dirs(const Version &version);
@@ -2786,17 +2788,15 @@ CollectionImpl::resolve_internal_ids(const std::vector<int64_t> &ids) const {
 }
 
 Result<DocPtrList> CollectionImpl::query(const MultiQuery &query) const {
-  std::shared_lock lock(schema_handle_mtx_);
-
-  CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
-  CHECK_CLOSED_RETURN_STATUS_EXPECTED(closed_, false);
-
-  return query_unsafe(query);
+  auto snapshot = query_result_snapshot_impl(query);
+  if (!snapshot) {
+    return tl::make_unexpected(snapshot.error());
+  }
+  return std::move(snapshot->docs);
 }
 
-template <typename Query>
 Result<internal::QueryResultSnapshot>
-CollectionImpl::query_result_snapshot_impl(const Query &query) const {
+CollectionImpl::query_result_snapshot_impl(const SearchQuery &query) const {
   std::shared_lock lock(schema_handle_mtx_);
 
   CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
@@ -2848,7 +2848,34 @@ Result<DocPtrList> CollectionImpl::query_unsafe(
   return sql_engine_->execute(schema_, std::move(sanitized_query), segments);
 }
 
-Result<DocPtrList> CollectionImpl::query_unsafe(const MultiQuery &query) const {
+Result<internal::QueryResultSnapshot>
+CollectionImpl::query_result_snapshot_impl(const MultiQuery &query) const {
+  std::shared_lock lock(schema_handle_mtx_);
+  CHECK_DESTROY_RETURN_STATUS_EXPECTED(destroyed_, false);
+  CHECK_CLOSED_RETURN_STATUS_EXPECTED(closed_, false);
+
+  auto schema = schema_;
+  std::vector<FieldSchema::Ptr> fields;
+  auto results = collect_subquery_results(query, fields);
+  lock.unlock();
+  if (!results) {
+    return tl::make_unexpected(results.error());
+  }
+  if (results->empty()) {
+    return internal::QueryResultSnapshot{{}, std::move(schema)};
+  }
+  // A user reranker can write to this collection. The docs and field schemas
+  // belong to the completed recall and need neither collection lock.
+  auto docs = reranker::rerank(query.rerank, *results, fields, query.topk);
+  if (!docs) {
+    return tl::make_unexpected(docs.error());
+  }
+  return internal::QueryResultSnapshot{std::move(*docs), std::move(schema)};
+}
+
+Result<std::vector<DocPtrList>> CollectionImpl::collect_subquery_results(
+    const MultiQuery &query,
+    std::vector<FieldSchema::Ptr> &field_schemas) const {
   std::shared_lock write_lock(write_mtx_);
   CHECK_RETURN_STATUS_EXPECTED(check_write_state());
   if (query.queries.size() < 2) {
@@ -2864,7 +2891,6 @@ Result<DocPtrList> CollectionImpl::query_unsafe(const MultiQuery &query) const {
 
   // Convert each SubQuery to a SearchQuery and validate.
   std::vector<SearchQuery> pending_queries;
-  std::vector<FieldSchema::Ptr> field_schemas;
   pending_queries.reserve(query.queries.size());
   field_schemas.reserve(query.queries.size());
 
@@ -2904,7 +2930,7 @@ Result<DocPtrList> CollectionImpl::query_unsafe(const MultiQuery &query) const {
     write_lock.unlock();
   }
   if (segments.empty()) {
-    return DocPtrList();
+    return std::vector<DocPtrList>{};
   }
 
   auto execute_query = [&](SearchQuery &pending) -> Result<DocPtrList> {
@@ -2938,9 +2964,7 @@ Result<DocPtrList> CollectionImpl::query_unsafe(const MultiQuery &query) const {
     query_results.push_back(std::move(results[i].value()));
   }
 
-  // Dispatch rerank — schema info injected via field_schemas
-  return reranker::rerank(query.rerank, query_results, field_schemas,
-                          query.topk);
+  return query_results;
 }
 
 Result<GroupResults> CollectionImpl::group_by_query(
@@ -3094,7 +3118,7 @@ Status CollectionImpl::recovery(
   schema_ = std::make_shared<CollectionSchema>(v.schema());
   options_.enable_mmap_ = v.enable_mmap();
   // Recover the ID map and delete store before opening their segments.
-  s = recover_idmap_and_delete_store();
+  s = recover_idmap_and_delete_store(v);
   CHECK_RETURN_STATUS(s);
 
   // recover persist segments
@@ -3138,9 +3162,7 @@ Status CollectionImpl::recovery(
   return Status::OK();
 }
 
-Status CollectionImpl::recover_idmap_and_delete_store() {
-  const auto v = version_manager_->get_current_version();
-
+Status CollectionImpl::recover_idmap_and_delete_store(const Version &v) {
   // idmap
   std::string idmap_path =
       FileHelper::MakeFilePath(path_, FileID::ID_FILE, v.id_map_path_suffix());

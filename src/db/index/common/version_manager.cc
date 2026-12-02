@@ -48,19 +48,29 @@ std::string AuthorityPath(const std::string &path) {
   return ailego::FileHelper::PathJoin(path, "manifest.current");
 }
 
-Result<std::string> ReadBytes(const std::string &path, size_t limit) {
+// Without an authority record, the first byte distinguishes a legacy
+// numbered protobuf from a bounded, gated envelope.
+Result<std::string> ReadBytes(const std::string &path,
+                              std::optional<size_t> limit = std::nullopt) {
   ailego::File file;
   if (!file.open(path, true)) {
     return tl::make_unexpected(
         Status{StatusCode::UNAVAILABLE, "Cannot read " + path});
   }
   const size_t size = file.size();
-  if (size > limit) {
-    return tl::make_unexpected(
-        Status{StatusCode::RESOURCE_EXHAUSTED, "Manifest exceeds read budget"});
+  if (size > limit.value_or(kManifestLimit)) {
+    char first = '\0';
+    if (!limit && file.read(0, &first, 1) != 1) {
+      return tl::make_unexpected(
+          Status{StatusCode::UNAVAILABLE, "Short read of " + path});
+    }
+    if (limit || first == '\0') {
+      return tl::make_unexpected(Status{StatusCode::RESOURCE_EXHAUSTED,
+                                        "Manifest exceeds read budget"});
+    }
   }
   std::string bytes(size, '\0');
-  if (file.read(bytes.data(), bytes.size()) != bytes.size()) {
+  if (file.read(0, bytes.data(), bytes.size()) != bytes.size()) {
     return tl::make_unexpected(
         Status{StatusCode::UNAVAILABLE, "Short read of " + path});
   }
@@ -85,7 +95,7 @@ Result<std::string> EncodeVersion(const Version &version, bool gated = false) {
   if (!status.ok()) {
     return tl::make_unexpected(status);
   }
-  if (bytes.size() > kManifestLimit) {
+  if (bytes.size() > kManifestLimit && bytes.front() == '\0') {
     return tl::make_unexpected(Status{StatusCode::RESOURCE_EXHAUSTED,
                                       "Manifest exceeds write budget"});
   }
@@ -172,8 +182,7 @@ Version Version::clone() const {
 }
 
 Status Version::Load(const std::string &path, Version *version) {
-  // Manifests are small (usually kilobytes); bound a corrupt file's allocation.
-  auto encoded = ReadBytes(path, kManifestLimit);
+  auto encoded = ReadBytes(path);
   if (!encoded) {
     return encoded.error();
   }
@@ -616,7 +625,7 @@ Status VersionManager::commit_locked(const Version &candidate,
     // pre-authority binary can still modify that source after a failed upgrade.
     const auto source_path =
         FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, *committed_id_);
-    auto baseline = ReadBytes(source_path, kManifestLimit);
+    auto baseline = ReadBytes(source_path);
     if (!baseline) {
       return baseline.error();
     }
@@ -624,13 +633,9 @@ Status VersionManager::commit_locked(const Version &candidate,
     auto status = ManifestCodec::Decode(*baseline, &source);
     CHECK_RETURN_STATUS(status);
     if (!source.bootstrap_baseline) {
-      baseline = ManifestCodec::GateLegacyBaseline(*baseline);
+      baseline = ManifestCodec::GateLegacyBaseline(*baseline, kManifestLimit);
       if (!baseline) {
         return baseline.error();
-      }
-      if (baseline->size() > kManifestLimit) {
-        return {StatusCode::RESOURCE_EXHAUSTED,
-                "Bootstrap exceeds manifest budget"};
       }
       auto gated = DurableFile::Replace(source_path, *baseline, hook);
       if (!gated.status.ok()) {

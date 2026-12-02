@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <cstdlib>
+#include <filesystem>
 #include <tuple>
 #include <gtest/gtest.h>
 #include "db/common/file_helper.h"
@@ -258,6 +259,29 @@ TEST(VersionPublicationTest, GatedManifestRequiresAuthorityAndRemainsGated) {
   EXPECT_TRUE(committed.requires_commit_record());
   EXPECT_TRUE(FileHelper::RemoveFile(path + "/manifest.current"));
   EXPECT_FALSE(VersionManager::Recovery(path).has_value());
+  EXPECT_TRUE(FileHelper::RemoveDirectory(path));
+}
+
+TEST(VersionPublicationTest,
+     GatedManifestSizeLimitAppliesWithOrWithoutAuthority) {
+  const std::string path = "version_gate_size.fixture";
+  FileHelper::RemoveDirectory(path);
+  ASSERT_TRUE(FileHelper::CreateDirectory(path));
+  Version initial;
+  initial.set_schema(CollectionSchema("bounded"));
+  auto created = VersionManager::Create(path, initial);
+  ASSERT_TRUE(created);
+  ASSERT_TRUE((*created)->flush().ok());
+  ASSERT_TRUE((*created)->commit(initial).ok());
+  std::filesystem::resize_file(path + "/manifest.1", (64u << 20) + 1);
+  auto check_limit = [&] {
+    auto reopened = VersionManager::Recovery(path);
+    ASSERT_FALSE(reopened);
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, reopened.error().code());
+  };
+  ASSERT_NO_FATAL_FAILURE(check_limit());
+  ASSERT_TRUE(FileHelper::RemoveFile(path + "/manifest.current"));
+  ASSERT_NO_FATAL_FAILURE(check_limit());
   EXPECT_TRUE(FileHelper::RemoveDirectory(path));
 }
 

@@ -28,8 +28,28 @@ namespace {
 
 // Legacy readers accept up to 4 MiB. Epoch readers reserve up to 64 MiB
 // including the operation envelope and serialized document.
+constexpr size_t kEpochRecordLimit = 64ULL << 20;
 size_t RecordLimit(uint64_t epoch) {
-  return epoch == 0 ? 4ULL << 20 : 64ULL << 20;
+  return epoch == 0 ? 4ULL << 20 : kEpochRecordLimit;
+}
+
+// All valid epoch lengths have a nonzero high byte in their complement.
+// A shorter persisted prefix may end in either the length or its complement.
+bool IsTornLengthPrefix(std::string_view header, uint32_t length) {
+  const auto last = header.find_last_not_of('\0');
+  if (last == header.npos) {
+    return true;
+  }
+  if (last >= 7 || length == 0 || length > kEpochRecordLimit) {
+    return false;
+  }
+  for (size_t i = sizeof(length); i <= last; ++i) {
+    if (static_cast<uint8_t>(header[i]) !=
+        static_cast<uint8_t>(~length >> (8 * (i - sizeof(length))))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 std::string EpochHeader(uint64_t epoch, bool frame_end) {
@@ -297,6 +317,25 @@ Result<WalReadResult> LocalWalFile::next_checked() {
     truncated_at_ = static_cast<size_t>(offset);
     return WalReadResult{State::kTruncatedTail, {}};
   };
+  // A persisted file size can cover several unwritten frames. A nonzero
+  // byte after the damaged frame rules out a zero-filled crash tail.
+  auto check_zero_tail = [&](size_t left,
+                             const char *error) -> Result<WalReadResult> {
+    char tail[4096];
+    while (left) {
+      const size_t count = std::min(left, sizeof(tail));
+      if (file_.read(tail, count) != count) {
+        return tl::make_unexpected(
+            Status::InternalError("Short WAL tail read"));
+      }
+      if (std::string_view(tail, count).find_first_not_of('\0') !=
+          std::string_view::npos) {
+        return tl::make_unexpected(Status::InternalError(error));
+      }
+      left -= count;
+    }
+    return truncated();
+  };
   const size_t header_size = epoch_ ? 12 : 8;
   if (remaining < header_size) {
     return truncated();
@@ -310,28 +349,9 @@ Result<WalReadResult> LocalWalFile::next_checked() {
     fts::format::Decoder decoder(std::string_view(bytes, header_size));
     length = decoder.u32();
     if (decoder.u32() != ~length) {
-      // A crash can persist an extended file size before the appended sector.
-      // Check the entire suffix so a zero hole before a later frame stays
-      // fatal.
-      if (std::string_view(bytes, header_size).find_first_not_of('\0') ==
-          std::string_view::npos) {
-        char tail[4096];
-        size_t left = remaining - header_size;
-        while (left) {
-          const size_t count = std::min(left, sizeof(tail));
-          if (file_.read(tail, count) != count) {
-            return tl::make_unexpected(
-                Status::InternalError("Short WAL tail read"));
-          }
-          if (std::string_view(tail, count).find_first_not_of('\0') !=
-              std::string_view::npos) {
-            break;
-          }
-          left -= count;
-        }
-        if (!left) {
-          return truncated();
-        }
+      if (IsTornLengthPrefix(std::string_view(bytes, header_size), length)) {
+        return check_zero_tail(remaining - header_size,
+                               "Invalid WAL frame length");
       }
       return tl::make_unexpected(
           Status::InternalError("Invalid WAL frame length"));
@@ -353,13 +373,10 @@ Result<WalReadResult> LocalWalFile::next_checked() {
   if (file_.read(record.data(), body_size) != body_size) {
     return tl::make_unexpected(Status::InternalError("Short WAL record read"));
   }
-  const bool valid_crc =
-      ailego::Crc32c::Hash(record.data(), length, 0) == checksum;
   if (frame_end_) {
     const auto end = std::string_view(record).substr(length);
     if (end != kFrameEnd) {
-      // A file can reach its final size before its last dirty page reaches
-      // disk. Only an unfinished marker at EOF can identify a torn payload.
+      // The trailer completes the frame even when the payload's CRC matches.
       const auto zero = end.find('\0');
       if (zero == end.npos ||
           end.substr(0, zero) != kFrameEnd.substr(0, zero) ||
@@ -367,13 +384,12 @@ Result<WalReadResult> LocalWalFile::next_checked() {
         return tl::make_unexpected(
             Status::InternalError("Invalid WAL frame trailer"));
       }
-      if (!valid_crc && body_size == remaining - header_size) {
-        return truncated();
-      }
+      return check_zero_tail(remaining - header_size - body_size,
+                             "Invalid WAL frame trailer");
     }
     record.resize(length);
   }
-  if (!valid_crc) {
+  if (ailego::Crc32c::Hash(record.data(), length, 0) != checksum) {
     return tl::make_unexpected(
         Status::InternalError("WAL record checksum mismatch"));
   }

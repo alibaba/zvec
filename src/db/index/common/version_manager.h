@@ -273,6 +273,10 @@ class VersionManager {
   // Callers must retain all files and refuse dependent writes until reopen.
   bool requires_recovery() const;
   void mark_requires_recovery();
+  bool enable_mmap() const {
+    std::lock_guard lock(mtx_);
+    return current_version_.enable_mmap();
+  }
   bool prefer_sealed_fts() const {
     std::lock_guard lock(mtx_);
     return current_version_.prefer_sealed_fts();

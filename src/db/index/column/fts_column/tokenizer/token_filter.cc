@@ -43,13 +43,14 @@ Status LowercaseTokenFilter::analyze_one(std::string_view text, uint32_t offset,
                            : utf8proc_tolower(cp);
     if (lower != cp) {
       if (!copied) {
-        // Reserve for four encoded bytes per input byte and the old
-        // allocation while growing. Subsequent appends never reallocate.
-        if (budget < 1024 || text.size() > (budget - 1024) / 16) {
+        // ASCII lowercases to ASCII. Each non-ASCII input uses at least two
+        // bytes and lowercases to at most four; invalid bytes are preserved.
+        // Leave room for capacity growth and the previous scratch allocation.
+        if (budget < 1024 || text.size() > (budget - 1024) / 8) {
           return {StatusCode::RESOURCE_EXHAUSTED,
                   "FTS lowercase workspace exhausted"};
         }
-        scratch->reserve(4 * text.size());
+        scratch->reserve(2 * text.size());
       }
       scratch->append(text.data() + copied, i - copied);
       utf8proc_uint8_t bytes[4];

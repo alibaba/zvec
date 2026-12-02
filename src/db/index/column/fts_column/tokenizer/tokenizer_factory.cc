@@ -234,7 +234,10 @@ Status TokenizerPipeline::analyze_to(std::string_view text,
             dynamic_cast<const LowercaseTokenFilter *>(filters_[0].get())) {
       // Unchanged lowercase tokens borrow the input. Preserve the larger
       // tokenizer reservation for DAG-based Jieba analysis.
-      const auto lowercase_bytes = std::min<size_t>(filter_bytes, 1u << 20);
+      const auto lowercase_bytes =
+          dynamic_cast<const JiebaTokenizer *>(tokenizer_.get())
+              ? std::min<size_t>(filter_bytes, 1u << 20)
+              : filter_bytes;
       std::string scratch;
       return tokenizer_->analyze_to(
           text,

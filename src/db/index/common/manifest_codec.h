@@ -69,9 +69,11 @@ struct ManifestCodec {
   //! Parses a manifest. Returns an error for malformed input.
   static Status Decode(std::string_view buf, ManifestData *data);
 
-  // Wrap the exact bytes of a committed legacy checkpoint, preserving unknown
+  // Wrap the exact bytes of a committed legacy checkpoint when they fit.
+  // Otherwise re-encode the decoded version to omit unknown or redundant
   // protobuf fields. Only the bootstrap path may assign the baseline role.
-  static Result<std::string> GateLegacyBaseline(std::string_view bytes);
+  static Result<std::string> GateLegacyBaseline(std::string_view bytes,
+                                                size_t limit);
 
   // The helpers below are exposed for unit testing so that each message can
   // be checked against the format independently.

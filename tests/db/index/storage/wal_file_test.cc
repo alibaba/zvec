@@ -355,6 +355,73 @@ TEST_F(WalFileTest, CrossPageEpochTailRequiresAnUnfinishedTrailer) {
   }
 }
 
+TEST_F(WalFileTest, TornEpochHeaderAndTrailerRequireAZeroSuffix) {
+  constexpr size_t page = 16384;
+  constexpr size_t header = 12, trailer = 4, payload = 513;
+  const std::string path = "./data.wal.zero_suffix";
+  auto check = [&](size_t persisted, bool later_record, bool invalid_prefix) {
+    SCOPED_TRACE(testing::Message()
+                 << persisted << " " << later_record << " " << invalid_prefix);
+    WalOptions options;
+    options.epoch = 1;
+    options.create_new = true;
+    WalFilePtr wal;
+    ASSERT_EQ(0, WalFile::CreateAndOpen(path, options, &wal));
+    const std::string first(
+        page - wal->size_bytes() - header - trailer - persisted, 'f');
+    ASSERT_EQ(0, wal->append(std::string(first)));
+    ASSERT_EQ(0, wal->flush());
+    const auto boundary = wal->size_bytes();
+    ASSERT_EQ(page, boundary + persisted);
+    ASSERT_EQ(0, wal->append(std::string(payload, 'x')));
+    const auto frame_end = wal->size_bytes();
+    if (later_record || persisted < header) {
+      ASSERT_EQ(0, wal->append(std::string(page, 'y')));
+    }
+    const auto end = wal->size_bytes();
+    ASSERT_EQ(0, wal->close());
+
+    ailego::File file;
+    ASSERT_TRUE(file.open(path, false));
+    const std::string zeros((later_record ? frame_end : end) - page, '\0');
+    ASSERT_EQ(zeros.size(), file.write(page, zeros.data(), zeros.size()));
+    if (invalid_prefix) {
+      ASSERT_EQ(1u, file.write(page - 1, "!", 1));
+    }
+    file.close();
+    options.create_new = false;
+    ASSERT_EQ(0, wal->open(options));
+    ASSERT_EQ(0, wal->prepare_for_read());
+    ASSERT_EQ(first, wal->next());
+    auto result = wal->next_checked();
+    if (later_record || invalid_prefix) {
+      EXPECT_FALSE(result);
+      EXPECT_FALSE(wal->discard_truncated_tail().ok());
+      EXPECT_EQ(end, wal->size_bytes());
+    } else {
+      ASSERT_TRUE(result) << result.error().message();
+      ASSERT_EQ(WalReadResult::State::kTruncatedTail, result->state);
+      ASSERT_TRUE(wal->discard_truncated_tail().ok());
+      EXPECT_EQ(boundary, wal->size_bytes());
+      ASSERT_EQ(0, wal->append("replacement"));
+      ASSERT_EQ(0, wal->prepare_for_read());
+      EXPECT_EQ(first, wal->next());
+      EXPECT_EQ("replacement", wal->next());
+    }
+    ASSERT_EQ(0, wal->remove());
+  };
+  for (size_t n = 1; n < header; ++n) {
+    ASSERT_NO_FATAL_FAILURE(check(n, false, false));
+    ASSERT_NO_FATAL_FAILURE(check(n, true, false));
+  }
+  for (size_t n = 0; n < trailer; ++n) {
+    ASSERT_NO_FATAL_FAILURE(check(header + payload + n, false, false));
+    ASSERT_NO_FATAL_FAILURE(check(header + payload + n, true, false));
+  }
+  ASSERT_NO_FATAL_FAILURE(check(5, false, true));
+  ASSERT_NO_FATAL_FAILURE(check(header + payload + 2, false, true));
+}
+
 TEST_F(WalFileTest, ReopenedVersionOneEpochKeepsItsOriginalFrameLayout) {
   const std::string path = "./data.wal.epoch_v1";
   WalOptions options;

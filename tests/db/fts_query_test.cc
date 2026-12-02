@@ -124,6 +124,93 @@ TEST_F(FtsQueryTest,
   }));
 }
 
+TEST_F(FtsQueryTest, HybridRerankerCanWaitForInsertAndFlush) {
+  auto collection =
+      Collection::CreateAndOpen(kTestPath, *CreateFtsSchema(), {});
+  ASSERT_TRUE(collection) << collection.error().message();
+  std::vector<Doc> batch{MakeDoc(0, "before", "searchable")};
+  auto inserted = (*collection)->insert(batch);
+  ASSERT_TRUE(inserted && inserted->front().ok());
+
+  MultiQuery query;
+  query.queries.resize(2);
+  auto &text = query.queries[0].target_;
+  text.field_name_ = "content";
+  text.clause_ = FtsClause{"", "searchable"};
+  auto &vector = query.queries[1].target_;
+  vector.field_name_ = "vec";
+  const std::vector<float> values(4, 1.0f);
+  vector.set_vector(std::string(reinterpret_cast<const char *>(values.data()),
+                                values.size() * sizeof(float)));
+
+  std::future<Status> write;
+  query.rerank =
+      reranker::CallbackParams{[&](const std::vector<DocPtrList> &results,
+                                   const std::vector<FieldSchema::Ptr> &, int) {
+        write = std::async(std::launch::async, [&]() -> Status {
+          std::vector<Doc> next{MakeDoc(1, "after", "searchable")};
+          auto result = (*collection)->insert(next);
+          if (!result || !result->front().ok()) {
+            return result ? result->front() : result.error();
+          }
+          return (*collection)->flush();
+        });
+        EXPECT_EQ(std::future_status::ready,
+                  write.wait_for(std::chrono::seconds(10)));
+        return results.front();
+      }};
+  auto hits = (*collection)->query(query);
+  ASSERT_TRUE(hits) << hits.error().message();
+  ASSERT_TRUE(write.valid());
+  ASSERT_TRUE(write.get().ok());
+  ASSERT_EQ(1u, hits->size());
+  EXPECT_EQ("pk_0", hits->front()->pk_ref());
+}
+
+TEST_F(FtsQueryTest, ReopenRecoversZeroFilledEpochTailAfterLength) {
+  auto collection =
+      Collection::CreateAndOpen(kTestPath, *CreateFtsSchema(), {});
+  ASSERT_TRUE(collection);
+  std::vector<Doc> batch{MakeDoc(0, "before", "searchable")};
+  auto inserted = (*collection)->insert(batch);
+  ASSERT_TRUE(inserted && inserted->front().ok());
+  ASSERT_TRUE((*collection)->close().ok());
+  collection->reset();
+  {
+    auto manager = VersionManager::Recovery(kTestPath);
+    ASSERT_TRUE(manager);
+    auto writing = (*manager)->get_current_version().writing_segment_meta();
+    ASSERT_TRUE(writing && writing->writing_fts_checkpoint());
+    auto path = FileHelper::MakeWalEpochPath(
+        FileHelper::MakeSegmentPath(kTestPath, writing->id()),
+        writing->writing_fts_checkpoint()->wal_epoch);
+    std::ofstream out(path, std::ios::app | std::ios::binary);
+    out.write("\x00\x02\x00\x00", 4);
+    out.close();
+    ASSERT_TRUE(out);
+    std::filesystem::resize_file(path, std::filesystem::file_size(path) + 8192);
+  }
+  collection = Collection::Open(kTestPath, {});
+  ASSERT_TRUE(collection) << collection.error().message();
+  batch = {MakeDoc(1, "after", "searchable")};
+  inserted = (*collection)->insert(batch);
+  ASSERT_TRUE(inserted && inserted->front().ok());
+  ASSERT_TRUE((*collection)->close().ok());
+  collection->reset();
+  collection = Collection::Open(kTestPath, {});
+  ASSERT_TRUE(collection) << collection.error().message();
+  SearchQuery query;
+  query.target_.field_name_ = "content";
+  query.target_.clause_ = FtsClause{"", "searchable"};
+  auto hits = (*collection)->query(query);
+  ASSERT_TRUE(hits) << hits.error().message();
+  std::set<std::string> keys;
+  for (const auto &hit : *hits) {
+    keys.insert(hit->pk());
+  }
+  EXPECT_EQ((std::set<std::string>{"pk_0", "pk_1"}), keys);
+}
+
 TEST_F(FtsQueryTest, GroupByRejectsFtsTargetOnWritingSegment) {
   auto collection =
       Collection::CreateAndOpen(kTestPath, *CreateFtsSchema(), {});
@@ -141,6 +228,48 @@ TEST_F(FtsQueryTest, GroupByRejectsFtsTargetOnWritingSegment) {
   auto groups = (*collection)->group_by_query(query);
   ASSERT_FALSE(groups);
   EXPECT_EQ(StatusCode::INVALID_ARGUMENT, groups.error().code());
+}
+
+TEST_F(FtsQueryTest, LowercasesLongWordsBeforeAndAfterFlush) {
+  CollectionSchema schema("long_lowercase");
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "body", DataType::STRING, false,
+                      std::make_shared<FtsIndexParams>(
+                          "whitespace", std::vector<std::string>{"lowercase"})))
+                  .ok());
+  auto collection = Collection::CreateAndOpen(kTestPath, schema, {});
+  ASSERT_TRUE(collection) << collection.error().message();
+  std::vector<Doc> docs;
+  for (size_t size : {64u << 10, 128u << 10}) {
+    Doc doc;
+    doc.set_pk(std::to_string(size));
+    doc.set("body", std::string(size, 'A'));
+    docs.push_back(std::move(doc));
+  }
+  auto inserted = (*collection)->insert(docs);
+  ASSERT_TRUE(inserted) << inserted.error().message();
+  ASSERT_EQ(2u, inserted->size());
+  for (const auto &status : *inserted) {
+    ASSERT_TRUE(status.ok()) << status.message();
+  }
+  auto check = [&] {
+    for (size_t size : {64u << 10, 128u << 10}) {
+      for (char letter : {'a', 'A'}) {
+        SearchQuery query;
+        query.target_.field_name_ = "body";
+        query.target_.clause_ = FtsClause{"", std::string(size, letter)};
+        query.topk_ = 2;
+        auto hits = (*collection)->query(query);
+        ASSERT_TRUE(hits) << hits.error().message();
+        ASSERT_EQ(1u, hits->size());
+        EXPECT_EQ(std::to_string(size), hits->front()->pk_ref());
+      }
+    }
+  };
+  ASSERT_NO_FATAL_FAILURE(check());
+  ASSERT_TRUE((*collection)->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(check());
 }
 
 TEST_F(FtsQueryTest, MatchStringFindsLongTokenBeforeAndAfterSeal) {
@@ -383,6 +512,71 @@ TEST_F(FtsQueryTest, RunWriterCheckpointReplacementAndSeal) {
     EXPECT_TRUE(sealed);
     FileHelper::RemoveDirectory(kTestPath);
   }
+}
+
+TEST_F(FtsQueryTest, ReopensAndOptimizesLegacyManifestOver64MiB) {
+  auto schema = CreateFtsSchema();
+  schema->set_max_doc_count_per_segment(1000);
+  auto collection = internal::CreateLegacyFtsCollection(kTestPath, *schema, {});
+  ASSERT_TRUE(collection) << collection.error().message();
+  std::vector<Doc> docs;
+  std::vector<std::string> deleted;
+  for (size_t i = 0; i <= 1000; ++i) {
+    docs.push_back(MakeDoc(i, "old", i == 0 ? "searchable" : "other"));
+    if (i > 0 && i <= 600) {
+      deleted.push_back(docs.back().pk());
+    }
+  }
+  auto inserted = (*collection)->insert(docs);
+  ASSERT_TRUE(inserted);
+  for (const auto &status : *inserted) {
+    ASSERT_TRUE(status.ok()) << status.message();
+  }
+  auto removed = (*collection)->delete_(deleted);
+  ASSERT_TRUE(removed);
+  for (const auto &status : *removed) {
+    ASSERT_TRUE(status.ok()) << status.message();
+  }
+  ASSERT_TRUE((*collection)->close().ok());
+  collection->reset();
+
+  const auto manifest = kTestPath + "/manifest.999";
+  {
+    auto manager = VersionManager::Recovery(kTestPath);
+    ASSERT_TRUE(manager);
+    ASSERT_TRUE(
+        Version::Save(manifest, (*manager)->get_current_version()).ok());
+    // A valid unknown length-delimited protobuf field containing 64 MiB.
+    std::ofstream out(manifest, std::ios::binary | std::ios::app);
+    out.write("\xA2\x06\x80\x80\x80\x20", 6);
+    out.close();
+    ASSERT_TRUE(out);
+    std::filesystem::resize_file(
+        manifest, std::filesystem::file_size(manifest) + (64u << 20));
+  }
+  ASSERT_FALSE(std::filesystem::exists(kTestPath + "/manifest.current"));
+  SearchQuery query;
+  query.target_.field_name_ = "content";
+  query.target_.clause_ = FtsClause{"", "searchable"};
+  for (bool read_only : {true, false}) {
+    collection = Collection::Open(kTestPath, {read_only, true});
+    ASSERT_TRUE(collection) << collection.error().message();
+    if (!read_only) {
+      auto status = (*collection)->optimize();
+      ASSERT_TRUE(status.ok()) << status.message();
+    }
+    auto hits = (*collection)->query(query);
+    ASSERT_TRUE(hits) << hits.error().message();
+    ASSERT_EQ(1u, hits->size());
+    EXPECT_EQ("pk_0", hits->front()->pk_ref());
+    ASSERT_TRUE((*collection)->close().ok());
+    collection->reset();
+  }
+  EXPECT_TRUE(std::filesystem::exists(kTestPath + "/manifest.current"));
+  auto manager = VersionManager::Recovery(kTestPath);
+  ASSERT_TRUE(manager);
+  EXPECT_EQ(1u,
+            (*manager)->get_current_version().persisted_segment_metas().size());
 }
 
 TEST_F(FtsQueryTest, ExplicitMigrationIncludesPersistedLegacySegments) {
