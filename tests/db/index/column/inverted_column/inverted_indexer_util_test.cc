@@ -15,6 +15,7 @@
 
 #include <fstream>
 #include <gtest/gtest.h>
+#include <ailego/pattern/defer.h>
 #include "tests/test_util.h"
 #define private public
 #define protected public
@@ -113,6 +114,84 @@ TEST(InvertedIndexerOpenTest, PreservesRocksdbFailureDetails) {
 TEST_F(InvertedIndexTest, COLLECTION_NAME) {
   ASSERT_TRUE(indexer_);
   ASSERT_EQ(indexer_->collection(), collection_name);
+}
+
+
+TEST(InvertedIndexerNullTest, SharesOnlySealedBitmapsAndDetachesOnWrite) {
+  const std::string path = "./inverted_indexer_null_bitmap/";
+  test_util::RemoveTestPath(path);
+  AILEGO_DEFER([&]() { test_util::RemoveTestPath(path); });
+
+  const FieldSchema field{"value", DataType::INT32, true,
+                          std::make_shared<InvertIndexParams>(false, false)};
+  auto index = InvertedIndexer::CreateAndOpen(collection_name, path, true,
+                                              {field}, false);
+  ASSERT_NE(index, nullptr);
+  auto column = (*index)[field.name()];
+  ASSERT_NE(column, nullptr);
+  ASSERT_TRUE(column->insert_null(0).ok());
+  int32_t value = 1;
+  ASSERT_TRUE(
+      column
+          ->insert(1, std::string(reinterpret_cast<const char *>(&value),
+                                  sizeof(value)))
+          .ok());
+  auto unsealed = column->search_null();
+  ASSERT_NE(unsealed, nullptr);
+  EXPECT_NE(unsealed->bitmap(), column->null_bitmap_->bitmap());
+  ASSERT_TRUE(column->insert_null(2).ok());
+  EXPECT_EQ(unsealed->count(), 1);
+
+  ASSERT_TRUE(index->seal().ok());
+  auto sealed = column->search_null();
+  ASSERT_NE(sealed, nullptr);
+  EXPECT_EQ(sealed->bitmap(), column->null_bitmap_->bitmap());
+  column.reset();
+  index.reset();
+
+  index = InvertedIndexer::CreateAndOpen(collection_name, path, false, {field},
+                                         true);
+  ASSERT_NE(index, nullptr);
+  column = (*index)[field.name()];
+  ASSERT_NE(column, nullptr);
+  auto original = column->search_null();
+  auto intersection = column->search_null();
+  auto combination = column->search_null();
+  auto non_null = column->search_non_null();
+  ASSERT_NE(original, nullptr);
+  ASSERT_NE(intersection, nullptr);
+  ASSERT_NE(combination, nullptr);
+  ASSERT_NE(non_null, nullptr);
+  ASSERT_EQ(original->bitmap(), column->null_bitmap_->bitmap());
+  EXPECT_EQ(intersection->bitmap(), original->bitmap());
+  EXPECT_EQ(combination->bitmap(), original->bitmap());
+  auto iterator = original->create_iterator();
+  auto filter = original->make_filter();
+  ASSERT_NE(filter, nullptr);
+  column.reset();
+  index.reset();
+
+  EXPECT_EQ(sealed->count(), 2);
+  EXPECT_EQ(original->count(), 2);
+  EXPECT_FALSE(filter->is_filtered(0));
+  EXPECT_TRUE(filter->is_filtered(1));
+  EXPECT_FALSE(filter->is_filtered(2));
+  intersection->AND(*non_null);
+  combination->OR(*non_null);
+  EXPECT_NE(intersection->bitmap(), original->bitmap());
+  EXPECT_NE(combination->bitmap(), original->bitmap());
+  EXPECT_EQ(intersection->count(), 0);
+  EXPECT_EQ(combination->count(), 3);
+  std::vector<uint32_t> ids;
+  original->extract_ids(&ids);
+  EXPECT_EQ(ids, (std::vector<uint32_t>{0, 2}));
+  ASSERT_TRUE(iterator->valid());
+  EXPECT_EQ(iterator->doc_id(), 0);
+  iterator->next();
+  ASSERT_TRUE(iterator->valid());
+  EXPECT_EQ(iterator->doc_id(), 2);
+  iterator->next();
+  EXPECT_FALSE(iterator->valid());
 }
 
 

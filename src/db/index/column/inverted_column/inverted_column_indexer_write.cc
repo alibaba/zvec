@@ -184,7 +184,7 @@ Status InvertedColumnIndexer::insert_null(uint32_t id) {
   if (read_only_) {
     return Status::PermissionDenied();
   }
-  null_bitmap_.add(id);
+  null_bitmap_->add(id);
   update_max_id(id);
   return Status::OK();
 }
@@ -196,8 +196,8 @@ Status InvertedColumnIndexer::flush_special_values() {
   }
 
   std::string value;
-  if (null_bitmap_.cardinality() != 0) {
-    if (!null_bitmap_.serialize(&value).ok()) {
+  if (null_bitmap_->cardinality() != 0) {
+    if (!null_bitmap_->serialize(&value).ok()) {
       LOG_ERROR("Failed to serialize null bitmap");
       return Status::InternalError();
     }

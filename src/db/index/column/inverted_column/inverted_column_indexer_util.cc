@@ -103,7 +103,7 @@ Status InvertedColumnIndexer::open() {
   // Get null bitmap if exists
   s = ctx_.db_->Get(ctx_.read_opts_, key_null(), &value);
   if (s.ok()) {
-    if (auto status = null_bitmap_.deserialize(value); !status.ok()) {
+    if (auto status = null_bitmap_->deserialize(value); !status.ok()) {
       LOG_ERROR("Failed to deserialize null bitmap from %s", id().c_str());
       return status;
     }
