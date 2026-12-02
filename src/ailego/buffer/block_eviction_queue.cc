@@ -755,6 +755,17 @@ ProcessRssBudget::ResidentSample
 MemoryLimitPool::read_background_resident_sample() {
 #if (defined(__linux__) && !defined(__ANDROID__)) || \
     (defined(__APPLE__) && TARGET_OS_OSX)
+#if defined(__APPLE__)
+  // A large per-slab Mach walk can outlast the 100 ms publication window.
+  // Stop gathering evidence early enough to publish the verified subset.
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(70);
+  const auto scan_time_left = [&] {
+    return std::chrono::steady_clock::now() < deadline;
+  };
+#else
+  const auto scan_time_left = [] { return true; };
+#endif
   // Copy addresses and charged-page masks under short mapping locks. Native
   // queries use values only, never descriptors that an allocator may retire.
   // The budget token separately removes all retirement/cancellation credit.
@@ -791,7 +802,7 @@ MemoryLimitPool::read_background_resident_sample() {
             bytes > std::numeric_limits<uintptr_t>::max() - address)
           return size_t{0};
         size_t resident = 0;
-        for (size_t offset = 0; offset < bytes;) {
+        for (size_t offset = 0; offset < bytes && scan_time_left();) {
           const size_t count =
               std::min((bytes - offset) / page, entries.size());
 #if defined(__linux__)
@@ -840,7 +851,7 @@ MemoryLimitPool::read_background_resident_sample() {
   // discards payloads but keeps their header/list nodes alive. Follow the
   // initial list once instead of searching the whole list for each address.
   // Concurrently prepended slabs supply no credit in this conservative scan.
-  while (next_slab) {
+  while (next_slab && scan_time_left()) {
     uintptr_t address = 0;
     size_t logical_page = 0, bytes = 0;
     std::array<bool, kMaxSlabDataPages + 1> charged{};
@@ -884,21 +895,22 @@ MemoryLimitPool::read_background_resident_sample() {
     std::unique_lock<std::mutex> lock(pool.cache_mapping_mutex_,
                                       std::try_to_lock);
     if (lock)
-      for (auto *mapping = pool.cache_mappings_; mapping;
+      for (auto *mapping = pool.cache_mappings_; mapping && scan_time_left();
            mapping = mapping->mapped_next)
         ++mappings_left;
   }
-  while (mappings_left != 0) {
+  while (mappings_left != 0 && scan_time_left()) {
     size_t count = 0;
     {
       std::unique_lock<std::mutex> lock(pool.cache_mapping_mutex_,
                                         std::try_to_lock);
       if (!lock) break;
       auto *mapping = pool.cache_mappings_;
-      while (mapping && reinterpret_cast<uintptr_t>(mapping->data) < cursor)
+      while (mapping && reinterpret_cast<uintptr_t>(mapping->data) < cursor &&
+             scan_time_left())
         mapping = mapping->mapped_next;
-      for (size_t copied = 0;
-           mapping && mappings_left && copied < ranges.size();
+      for (size_t copied = 0; mapping && mappings_left &&
+                              copied < ranges.size() && scan_time_left();
            ++copied, --mappings_left) {
         const auto address = reinterpret_cast<uintptr_t>(mapping->data);
         if (mapping->bytes > std::numeric_limits<uintptr_t>::max() - address)
@@ -924,19 +936,21 @@ MemoryLimitPool::read_background_resident_sample() {
   {
     std::unique_lock<std::mutex> lock(pool.retained_mutex_, std::try_to_lock);
     if (lock)
-      for (auto *block = pool.retained_mappings_; block;
+      for (auto *block = pool.retained_mappings_; block && scan_time_left();
            block = block->mapped_next)
         ++retained_left;
   }
-  while (retained_left != 0) {
+  while (retained_left != 0 && scan_time_left()) {
     size_t count = 0;
     {
       std::unique_lock<std::mutex> lock(pool.retained_mutex_, std::try_to_lock);
       if (!lock) break;
       auto *block = pool.retained_mappings_;
-      while (block && reinterpret_cast<uintptr_t>(block) < cursor)
+      while (block && reinterpret_cast<uintptr_t>(block) < cursor &&
+             scan_time_left())
         block = block->mapped_next;
-      for (size_t copied = 0; block && retained_left && copied < ranges.size();
+      for (size_t copied = 0;
+           block && retained_left && copied < ranges.size() && scan_time_left();
            ++copied, --retained_left) {
         const uintptr_t address = reinterpret_cast<uintptr_t>(block);
         const size_t bytes = block->bytes();
@@ -961,20 +975,22 @@ MemoryLimitPool::read_background_resident_sample() {
     std::unique_lock<std::mutex> lock(pool.queue_memory_mutex_,
                                       std::try_to_lock);
     if (lock)
-      for (auto *mapping = pool.queue_mappings_; mapping;
+      for (auto *mapping = pool.queue_mappings_; mapping && scan_time_left();
            mapping = mapping->next)
         ++queue_left;
   }
-  while (queue_left != 0) {
+  while (queue_left != 0 && scan_time_left()) {
     size_t count = 0;
     {
       std::unique_lock<std::mutex> lock(pool.queue_memory_mutex_,
                                         std::try_to_lock);
       if (!lock) break;
       auto *mapping = pool.queue_mappings_;
-      while (mapping && reinterpret_cast<uintptr_t>(mapping->data) < cursor)
+      while (mapping && reinterpret_cast<uintptr_t>(mapping->data) < cursor &&
+             scan_time_left())
         mapping = mapping->next;
-      for (size_t copied = 0; mapping && queue_left && copied < ranges.size();
+      for (size_t copied = 0;
+           mapping && queue_left && copied < ranges.size() && scan_time_left();
            ++copied, --queue_left) {
         const auto address = reinterpret_cast<uintptr_t>(mapping->data);
         if (mapping->bytes > std::numeric_limits<uintptr_t>::max() - address)
