@@ -574,6 +574,37 @@ TEST_F(CacheMappingRssTest, QueueSlotsSpendTheirExistingMappingReservation) {
 }
 
 #if (defined(__linux__) && !defined(__ANDROID__)) || \
+    (defined(__APPLE__) && TARGET_OS_OSX) || defined(_WIN32)
+TEST_F(CacheMappingRssTest, ProcessWorkspaceFitsBesideResidentPoolPages) {
+  BudgetedMappedBuffer mapping;
+  constexpr size_t bytes = 32 * kMiB;
+  ASSERT_EQ(0, mapping.resize(bytes));
+  std::memset(mapping.data(), 0x55, bytes);
+  const auto sample = MemoryLimitPoolTestPeer::sample(true);
+  ASSERT_GE(sample.owned_resident, bytes);
+  ASSERT_TRUE(pool_.configure_process_rss_limit(sample.rss + bytes / 2));
+  auto cleanup = ScopeGuard::Make([&] {
+    MemoryLimitPoolTestPeer::stop_background(pool_);
+    pool_.configure_process_rss_limit(0);
+  });
+  // A cheap RSS observation counts the mapping in both RSS and backing.
+  // Fresh ownership proof must make room even when the query pins that data.
+  ASSERT_EQ(0u, MemoryLimitPoolTestPeer::rss_room(pool_));
+  MemoryLimitPoolTestPeer::start_background(pool_);
+  BudgetedAlignedBuffer workspace;
+  ASSERT_NO_THROW(workspace.resize_process_rss(2048, alignof(void *)));
+  ASSERT_NE(nullptr, workspace.data());
+  EXPECT_EQ(0x55, mapping.data()[bytes - 1]);
+
+  ASSERT_TRUE(pool_.configure_process_rss_limit(bytes / 2));
+  ASSERT_GT(pool_.process_rss(), bytes / 2);
+  EXPECT_THROW(workspace.resize_process_rss(4096, alignof(void *)),
+               std::bad_alloc);
+  EXPECT_EQ(2048u, workspace.size());
+}
+#endif
+
+#if (defined(__linux__) && !defined(__ANDROID__)) || \
     (defined(__APPLE__) && TARGET_OS_OSX)
 TEST_F(CacheMappingRssTest, PermanentNativeAllowanceKeepsQueueBackingCharged) {
   ASSERT_EXIT(

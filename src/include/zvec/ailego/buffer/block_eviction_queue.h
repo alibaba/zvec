@@ -320,6 +320,12 @@ class ZVEC_AILEGO_API MemoryLimitPool {
   bool try_reserve_process_backing(size_t bytes) {
     return process_rss_.try_reserve(bytes);
   }
+  // A required workspace may be allocated while graph pages are pinned.
+  // Under uncertain RSS pressure let maintenance verify residency and reclaim.
+  bool reserve_process_backing(size_t bytes) {
+    return try_reserve_process_backing(bytes) ||
+           recover_process_reservation(bytes);
+  }
   bool try_charge_process_backing(size_t bytes, size_t materialization,
                                   bool pending_copy);
   // For separately budgeted backing, e.g. the RocksDB cache allocator.
@@ -750,8 +756,10 @@ class ZVEC_AILEGO_API MemoryLimitPool {
   size_t admission_shortfall(AdmissionRequest request) const;
   size_t queue_lifetime_bytes() const;
   size_t rss_allocation_limit() const;
+  bool recover_process_reservation(size_t bytes);
   template <typename Admit>
-  bool try_admit(AdmissionRequest request, Admit &&admit, bool wait);
+  bool try_admit(AdmissionRequest request, Admit &&admit, bool wait,
+                 bool reclaim_inline = true);
   size_t page_admission_limit() const {
     const size_t capacity = pool_size_.load(std::memory_order_relaxed);
     const size_t reserve = page_admission_reserve();

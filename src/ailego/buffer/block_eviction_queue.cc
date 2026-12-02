@@ -33,7 +33,8 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <windows.h>
+#include <Windows.h>
+#include <psapi.h>
 #else
 #include <sys/mman.h>
 #include <unistd.h>
@@ -754,31 +755,26 @@ ProcessRssBudget::ResidentSample MemoryLimitPool::read_slab_resident_sample() {
 ProcessRssBudget::ResidentSample
 MemoryLimitPool::read_background_resident_sample() {
 #if (defined(__linux__) && !defined(__ANDROID__)) || \
-    (defined(__APPLE__) && TARGET_OS_OSX)
-#if defined(__APPLE__)
-  // A large per-slab Mach walk can outlast the 100 ms publication window.
+    (defined(__APPLE__) && TARGET_OS_OSX) || defined(_WIN32)
+  // A large working-set scan can outlast the 100 ms publication window.
   // Stop gathering evidence early enough to publish the verified subset.
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(70);
   const auto scan_time_left = [&] {
     return std::chrono::steady_clock::now() < deadline;
   };
-#else
-  const auto scan_time_left = [] { return true; };
-#endif
   // Copy addresses and charged-page masks under short mapping locks. Native
   // queries use values only, never descriptors that an allocator may retire.
   // The budget token separately removes all retirement/cancellation credit.
   const int saved_errno = errno;
   auto restore_errno = ScopeGuard::Make([&] { errno = saved_errno; });
   auto &pool = get_instance();
-  const size_t page = static_cast<size_t>(::getpagesize());
+  const size_t page = MemoryHelper::PageSize();
   if (page < kMinimumPageBytes || page > kSlabBytes || kSlabBytes % page)
     return {MemoryHelper::SelfRSS(), 0};
   const size_t before = MemoryHelper::SelfRSS();
   if (!before) return {};
-  // A fixed 32 KiB Linux / 16 KiB Mach buffer amortizes queries of large
-  // registered workspaces without allocating on the pressure path.
+  // Batch native page queries without allocating on the pressure path.
   constexpr size_t kQueryPages = 4096;
 #if defined(__linux__)
   const int fd = ::open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
@@ -787,6 +783,8 @@ MemoryLimitPool::read_background_resident_sample() {
   std::array<uint64_t, kQueryPages> entries;
   constexpr uint64_t present = (uint64_t{1} << 63) | (uint64_t{1} << 56);
   constexpr uint64_t excluded = 0;
+#elif defined(_WIN32)
+  std::array<PSAPI_WORKING_SET_EX_INFORMATION, kQueryPages> entries{};
 #else
   std::array<int, kQueryPages> entries;
   constexpr int present = VM_PAGE_QUERY_PAGE_PRESENT | VM_PAGE_QUERY_PAGE_DIRTY;
@@ -822,6 +820,14 @@ MemoryLimitPool::read_background_resident_sample() {
             if (got <= 0) return size_t{0};
             done += static_cast<size_t>(got);
           }
+#elif defined(_WIN32)
+          for (size_t i = 0; i < count; ++i)
+            entries[i].VirtualAddress =
+                reinterpret_cast<void *>(address + offset + i * page);
+          const auto length = static_cast<DWORD>(count * sizeof(entries[0]));
+          if (!::QueryWorkingSetEx(::GetCurrentProcess(), entries.data(),
+                                   length))
+            return size_t{0};
 #else
           mach_vm_size_t returned = count;
           if (::mach_vm_page_range_query(
@@ -831,10 +837,17 @@ MemoryLimitPool::read_background_resident_sample() {
               returned != count)
             return size_t{0};
 #endif
-          for (size_t i = 0; i < count; ++i)
-            if ((!charged || (*charged)[(offset + i * page) / logical_page]) &&
-                (entries[i] & present) == present && !(entries[i] & excluded))
+          for (size_t i = 0; i < count; ++i) {
+            if (charged && !(*charged)[(offset + i * page) / logical_page])
+              continue;
+#if defined(_WIN32)
+            const auto &attributes = entries[i].VirtualAttributes;
+            if (attributes.Valid && !attributes.Shared) resident += page;
+#else
+            if ((entries[i] & present) == present && !(entries[i] & excluded))
               resident += page;
+#endif
+          }
           offset += count * page;
         }
         return resident;
@@ -2208,8 +2221,8 @@ void MemoryLimitPool::background_evict_loop() {
   bool reclaim_to_low = false;
   auto last_process_reclaim = std::chrono::steady_clock::time_point{};
 #if (defined(__linux__) && !defined(__ANDROID__)) || \
-    (defined(__APPLE__) && TARGET_OS_OSX)
-#if defined(__linux__)
+    (defined(__APPLE__) && TARGET_OS_OSX) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32)
   // This proves overlap, rather than observing RSS or admitting allocations.
   // Foreground RSS checks keep their 20 ms cadence; retirement-driven pressure
   // still requests an immediate proof. Avoid page-table walks on a steady
@@ -2271,7 +2284,7 @@ void MemoryLimitPool::background_evict_loop() {
         cache_reclaim_requested_.exchange(0, std::memory_order_relaxed);
     process_rss_.refresh();
 #if (defined(__linux__) && !defined(__ANDROID__)) || \
-    (defined(__APPLE__) && TARGET_OS_OSX)
+    (defined(__APPLE__) && TARGET_OS_OSX) || defined(_WIN32)
     refresh_owned_sample();
 #endif
     if (requested && (used() > low_watermark() || process_rss_.pressure())) {
@@ -2290,7 +2303,7 @@ void MemoryLimitPool::background_evict_loop() {
       reclaim_process_cache([&] {
         process_rss_.refresh(true);
 #if (defined(__linux__) && !defined(__ANDROID__)) || \
-    (defined(__APPLE__) && TARGET_OS_OSX)
+    (defined(__APPLE__) && TARGET_OS_OSX) || defined(_WIN32)
         refresh_owned_sample();
 #endif
       });
@@ -2349,7 +2362,7 @@ void MemoryLimitPool::background_evict_loop() {
         trim_idle_buffers();
         process_rss_.refresh(true);
 #if (defined(__linux__) && !defined(__ANDROID__)) || \
-    (defined(__APPLE__) && TARGET_OS_OSX)
+    (defined(__APPLE__) && TARGET_OS_OSX) || defined(_WIN32)
         refresh_owned_sample();
 #endif
       }
@@ -2517,6 +2530,18 @@ bool MemoryLimitPool::try_charge_workspace(size_t buffer_size,
   std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
   return try_charge_fixed_with_wait(buffer_size, &external_used_size_,
                                     Backing::kLive, materialization);
+}
+
+bool MemoryLimitPool::recover_process_reservation(size_t bytes) {
+  if (!process_rss_.has_resident_uncertainty() ||
+      !bg_running_.load(std::memory_order_acquire))
+    return process_rss_.available() >= bytes && process_rss_.try_reserve(bytes);
+  std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
+  const auto admit = [&](AdmissionDenials *denials) {
+    return process_rss_.try_reserve(bytes, denials ? &denials->rss : nullptr,
+                                    denials ? &denials->rss_watch : nullptr);
+  };
+  return try_admit({0, bytes}, admit, true, /*reclaim_inline=*/false);
 }
 
 bool MemoryLimitPool::try_charge_process_backing(size_t bytes,
@@ -2736,7 +2761,7 @@ size_t MemoryLimitPool::admission_shortfall(AdmissionRequest request) const {
 
 template <typename Admit>
 bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
-                                bool wait) {
+                                bool wait, bool reclaim_inline) {
   using Clock = std::chrono::steady_clock;
   using std::chrono::milliseconds;
   const bool reuse = request.native_bytes == 0 && request.rss_bytes == 0;
@@ -2830,7 +2855,7 @@ bool MemoryLimitPool::try_admit(AdmissionRequest request, Admit &&admit,
     const size_t shortfall = admission_shortfall(request);
     // Retry inline only after useful reclamation. A failed combined RSS gate
     // must never retry merely because either component would fit by itself.
-    if (shortfall && shortfall < previous_shortfall) {
+    if (reclaim_inline && shortfall && shortfall < previous_shortfall) {
       previous_shortfall = shortfall;
       if (trim_free_buffers(shortfall) != 0) {
         refresh_after_reclaim();

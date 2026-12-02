@@ -173,7 +173,7 @@ class BudgetedAlignedBuffer {
     if (bytes) {
       auto &pool = MemoryLimitPool::get_instance();
       if (process_only) {
-        if (!pool.try_reserve_process_backing(bytes)) throw std::bad_alloc();
+        if (!pool.reserve_process_backing(bytes)) throw std::bad_alloc();
         try {
           replacement.data_ =
               ::operator new(bytes, std::align_val_t{alignment});

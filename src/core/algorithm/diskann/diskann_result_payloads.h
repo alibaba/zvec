@@ -108,7 +108,7 @@ class DiskAnnResultPayloads {
     }
     slot_bytes_ = bytes;
     if (count_ > (std::numeric_limits<size_t>::max)() / bytes ||
-        !Pool::get_instance().try_reserve_process_backing(count_ * bytes))
+        !Pool::get_instance().reserve_process_backing(count_ * bytes))
       throw std::bad_alloc();
     pending_bytes_ = count_ * bytes;
   }
