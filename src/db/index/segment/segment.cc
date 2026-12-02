@@ -3212,7 +3212,8 @@ class SealedDeletionFilter final : public IndexFilter {
 
   // Requires a fixed-width uint64 column with one raw span per chunk.
   static bool Supports(const ForwardColumn &doc_ids) {
-    return doc_ids.layout() == ForwardColumn::Layout::kFixedWidth &&
+    return doc_ids.supports_typed_cpu_reads() &&
+           doc_ids.layout() == ForwardColumn::Layout::kFixedWidth &&
            doc_ids.type()->id() == arrow::Type::UINT64 &&
            doc_ids.spans().size() == doc_ids.arrays().size();
   }
@@ -4346,6 +4347,7 @@ SegmentImpl::build_persisted_read_state() const {
   auto next = std::make_shared<PersistedReadState>();
   next->owning_views = sealed;
   next->num_rows = static_cast<int64_t>(doc_ids_.size());
+  ForwardColumn::ChunkLayouts forward_layouts;
   std::map<std::vector<uint64_t>, size_t> layouts;
   size_t fetchable = 0;
   for (size_t i = 0; i < fields.size(); ++i) {
@@ -4358,8 +4360,8 @@ SegmentImpl::build_persisted_read_state() const {
                                                         fields[i]->type());
     if (sealed) {
       // Keep field errors local to projections that actually request them.
-      column.forward =
-          ForwardColumn::Make(fields[i], column.data, next->num_rows);
+      column.forward = ForwardColumn::Make(fields[i], column.data,
+                                           next->num_rows, forward_layouts);
     }
     if (!options_.read_only_ || !column.forward.ok() ||
         column.data->num_chunks() == 0 ||

@@ -14,6 +14,7 @@
 
 #include "db/sqlengine/sqlengine_impl.h"
 #include <unordered_map>
+#include <arrow/compute/initialize.h>
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/doc.h>
@@ -30,6 +31,7 @@
 #include "db/sqlengine/parser/zvec_parser.h"
 #include "db/sqlengine/planner/op_register.h"
 #include "db/sqlengine/planner/query_planner.h"
+#include "db/sqlengine/row_interpreter/predicate.h"
 
 namespace zvec::sqlengine {
 
@@ -40,6 +42,12 @@ void global_init() {
     auto status = arrow::compute::Initialize();
     if (!status.ok()) {
       LOG_ERROR("arrow compute init failed: [%s]", status.ToString().c_str());
+      abort();
+    }
+    status = row_interpreter::Initialize();
+    if (!status.ok()) {
+      LOG_ERROR("Row interpreter initialization failed: [%s]",
+                status.ToString().c_str());
       abort();
     }
     status = OpRegister::register_ops();

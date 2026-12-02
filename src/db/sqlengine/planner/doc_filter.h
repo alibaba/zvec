@@ -23,6 +23,7 @@
 #include "db/index/segment/segment.h"
 #include "db/sqlengine/analyzer/query_info.h"
 #include "db/sqlengine/analyzer/query_node.h"
+#include "db/sqlengine/row_interpreter/predicate.h"
 
 namespace zvec::sqlengine {
 
@@ -55,6 +56,9 @@ class DocFilter : public IndexFilter {
  private:
   friend class zvec::test::ForwardFilterReadTest;
 
+  static arrow::Result<std::unique_ptr<row_interpreter::CompiledPredicate>>
+  TryCompileRowPredicate(const arrow::compute::Expression &bound,
+                         const ForwardReadView &view);
   std::optional<bool> get_forward_bit(uint64_t id) const;
   std::optional<bool> is_matched_by_forward_filter(uint64_t id) const;
 
@@ -76,6 +80,7 @@ class DocFilter : public IndexFilter {
   // segment is sealed later; an owning view rejects candidates beyond it.
   uint64_t forward_rows_{0};
   ForwardReadView::Ptr forward_view_;
+  std::unique_ptr<row_interpreter::CompiledPredicate> interpreted_predicate_;
   // Sealed IPC replacement for delete_filter_: same results without a
   // per-candidate segment lock. Null keeps delete_filter_.
   IndexFilter::Ptr sealed_deletion_;
