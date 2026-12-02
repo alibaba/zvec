@@ -1576,6 +1576,41 @@ TEST_F(BufferStorageDirectorySplitTest,
   ASSERT_EQ(0, writer_->close());
 }
 
+TEST_F(BufferStorageDirectorySplitTest, FailedSplitCannotReclaimReusedTail) {
+  ASSERT_NO_FATAL_FAILURE(fill_first_chain());
+  Directory root{};
+  ASSERT_TRUE(ReadDirectory(path_, &root));
+  repeated_fail_offset = root.footer_offset;
+  repeated_fail_remaining = 2;
+  ASSERT_EQ(IndexError_WriteData, writer_->append("abandoned", page_size_));
+  ASSERT_EQ(0, repeated_fail_remaining);
+  struct stat abandoned{};
+  ASSERT_EQ(0, ::stat(path_.c_str(), &abandoned));
+
+  auto peer = IndexFactory::CreateStorage("BufferStorage");
+  ASSERT_NE(nullptr, peer);
+  ASSERT_EQ(0, peer->init(zvec::ailego::Params{}));
+  ASSERT_EQ(0, peer->open(path_, IndexStorage::OpenOptions{false, false}));
+  ASSERT_EQ(0, peer->append("committed", page_size_));
+  auto segment = peer->get("committed");
+  ASSERT_NE(nullptr, segment);
+  ASSERT_EQ(kNewData.size(),
+            segment->write(0, kNewData.data(), kNewData.size()));
+  segment.reset();
+  ASSERT_EQ(0, peer->close());
+  struct stat committed{};
+  ASSERT_EQ(0, ::stat(path_.c_str(), &committed));
+  ASSERT_EQ(abandoned.st_size, committed.st_size);
+
+  EXPECT_EQ(IndexError_Busy, writer_->flush());
+  EXPECT_EQ(IndexError_Busy, writer_->append("another", page_size_));
+  writer_.reset();
+  ASSERT_EQ(0, peer->open(path_, false));
+  EXPECT_FALSE(peer->has("abandoned"));
+  ASSERT_NO_FATAL_FAILURE(verify_segment(*peer, "committed", kNewData));
+  EXPECT_EQ(0, peer->close());
+}
+
 TEST_F(BufferStorageDirectorySplitTest, RollbackBookkeepingDoesNotAllocate) {
   // Grow the rollback reserve once on a fallible path, then force an
   // allocation failure: the rollback's push_back must not allocate.

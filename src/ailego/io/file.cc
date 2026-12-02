@@ -885,19 +885,17 @@ void *File::MemoryMap(NativeHandle handle, ssize_t off, size_t len, int opts) {
   LARGE_INTEGER max_size;
   max_size.QuadPart = off + len;
 
-  HANDLE file_mapping = CreateFileMapping(
-      handle, nullptr,
-      ((opts & File::MMAP_READONLY) ? PAGE_READONLY : PAGE_READWRITE),
-      max_size.HighPart, max_size.LowPart, nullptr);
-  ailego_null_if_false(file_mapping != nullptr);
-
+  DWORD protection = PAGE_READONLY;
   DWORD desired_access = FILE_MAP_READ;
   if (!(opts & File::MMAP_READONLY)) {
-    // Writable private views must use copy-on-write without FILE_MAP_WRITE,
-    // otherwise writes can reach the backing file.
-    desired_access =
-        (opts & File::MMAP_SHARED) ? FILE_MAP_WRITE : FILE_MAP_COPY;
+    const bool shared = (opts & File::MMAP_SHARED) != 0;
+    protection = shared ? PAGE_READWRITE : PAGE_WRITECOPY;
+    desired_access = shared ? FILE_MAP_WRITE : FILE_MAP_COPY;
   }
+  HANDLE file_mapping =
+      CreateFileMapping(handle, nullptr, protection, max_size.HighPart,
+                        max_size.LowPart, nullptr);
+  ailego_null_if_false(file_mapping != nullptr);
 
   LARGE_INTEGER view_offset;
   view_offset.QuadPart = aligned_off;

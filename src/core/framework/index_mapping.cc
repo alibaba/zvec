@@ -326,6 +326,7 @@ void IndexMapping::swap(IndexMapping &rhs) noexcept {
   swap(segments_, rhs.segments_);
   swap(index_size_, rhs.index_size_);
   swap(backing_file_size_, rhs.backing_file_size_);
+  swap(retry_footer_, rhs.retry_footer_);
   swap(pending_truncate_size_, rhs.pending_truncate_size_);
   swap(file_, rhs.file_);
   swap(path_, rhs.path_);
@@ -363,6 +364,7 @@ void IndexMapping::reset_mappings() {
   footer_ = nullptr;
   index_size_ = 0u;
   backing_file_size_ = 0u;
+  retry_footer_ = {};
   segments_.clear();
   current_header_start_offset_ = 0;
   seg_meta_capacity_ = 0;
@@ -378,7 +380,22 @@ void IndexMapping::close() {
   huge_page_ = false;
 }
 
-int IndexMapping::check_backing_file() const {
+bool IndexMapping::read_footer(size_t offset, IndexFormat::MetaFooter *footer) {
+  return file_.read(offset, footer, sizeof(*footer)) == sizeof(*footer);
+}
+
+void IndexMapping::capture_retry_footer() {
+  retry_footer_.capture(
+      current_header_start_offset_ + header_->meta_footer_offset,
+      [&](size_t offset, auto *footer) { return read_footer(offset, footer); });
+}
+
+int IndexMapping::check_backing_file() {
+  if (!retry_footer_.matches([&](size_t offset, auto *footer) {
+        return read_footer(offset, footer);
+      })) {
+    return IndexError_Busy;
+  }
   const size_t file_size = file_.size();
   if (file_size == backing_file_size_ ||
       (pending_truncate_size_ && file_size == pending_truncate_size_)) {
@@ -521,6 +538,7 @@ int IndexMapping::append_impl(const std::string &id, size_t size,
         });
         ret = flush_locked(true);
         published = ret == 0;
+        if (published) retry_footer_ = {};
       }
     } catch (const std::bad_alloc &) {
       ret = IndexError_NoMemory;
@@ -542,6 +560,7 @@ int IndexMapping::append_impl(const std::string &id, size_t size,
       // as the logical cursor, which may be ahead of EOF in copy-on-write mode.
       pending_truncate_size_ = old_file_size;
       const int cleanup = discard_unpublished_tail();
+      if (retry_footer_.offset) capture_retry_footer();
       return cleanup == 0 ? ret : cleanup;
     }
   }
@@ -681,7 +700,23 @@ int IndexMapping::flush() {
   AILEGO_DEFER([&] {
     if (writable) backing_file_size_ = file_.size();
   });
-  return flush_locked();
+  // An interrupted private write can leave the file at the final size
+  // without publishing its directory. Another writer can reuse that tail.
+  const bool growing =
+      full_mode_ && copy_on_write_ &&
+      (retry_footer_.offset || backing_file_size_ < index_size_);
+  bool committed = false;
+  AILEGO_DEFER([&] {
+    if (growing && !committed) {
+      capture_retry_footer();
+    }
+  });
+  const int ret = flush_locked();
+  if (ret == 0) {
+    retry_footer_ = {};
+    committed = true;
+  }
+  return ret;
 }
 
 int IndexMapping::flush_locked(bool expanding) {

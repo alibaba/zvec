@@ -201,7 +201,9 @@ class IndexMapping {
                   bool exclusive);
   void reset_mappings();
   static void unmap_segment(SegmentInfo &segment_info);
-  int check_backing_file() const;
+  void capture_retry_footer();
+  int check_backing_file();
+  bool read_footer(size_t offset, IndexFormat::MetaFooter *footer);
   int discard_unpublished_tail(bool *mapped_tail = nullptr);
   int append_impl(const std::string &id, size_t size,
                   bool holds_file_lock = false);
@@ -235,6 +237,7 @@ class IndexMapping {
   ailego::LazyMap<SegmentMap> segments_{};
   size_t index_size_{0u};
   size_t backing_file_size_{0u};
+  IndexFormat::FooterSnapshot retry_footer_{};
   size_t pending_truncate_size_{0u};
   ailego::File file_{};
   std::string path_;

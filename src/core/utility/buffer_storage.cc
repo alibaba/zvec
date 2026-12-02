@@ -2023,11 +2023,17 @@ class BufferStorage : public IndexStorage {
     if (!holds_file_lock) {
       const int status = file_lock.try_lock();
       if (status != 0) return status;
-      if (!buffer_pool_->sync_backing_file_tail(
-              meta_chains_.back().allocated_file_end())) {
-        return IndexError_Busy;
-      }
+      const int directory_status = check_backing_directory();
+      if (directory_status != 0) return directory_status;
     }
+    // A retry can itself stop part-way through repairing the parent footer.
+    AILEGO_DEFER([&] {
+      if (retry_parent_.offset) {
+        retry_parent_.capture(retry_parent_.offset, [&](size_t pos, auto *out) {
+          return read_disk_footer(pos, out);
+        });
+      }
+    });
     // Flush dirty data blocks first.
     if (buffer_pool_handle_->flush_all() != 0) {
       LOG_ERROR("flush_all data blocks failed: file[%s]", file_name_.c_str());
@@ -2101,6 +2107,8 @@ class BufferStorage : public IndexStorage {
       mchain.footer = footer;
     }
     metadata_writeback_incomplete_ = false;
+    retry_parent_ = {};
+    retry_child_ = {};
     // Every on-disk link now matches the live chains. Ranges retained by a
     // failed link rollback are unreachable and can be dropped safely.
     for (const size_t start : stale_metadata_ranges_) {
@@ -2171,6 +2179,8 @@ class BufferStorage : public IndexStorage {
     metadata_writeback_incomplete_ = false;
     decltype(stale_metadata_ranges_){}.swap(stale_metadata_ranges_);
     pending_tail_truncation_.reset();
+    retry_parent_ = {};
+    retry_child_ = {};
     corrupted_.store(false, std::memory_order_relaxed);
     return status;
   }
@@ -2188,6 +2198,34 @@ class BufferStorage : public IndexStorage {
     } catch (...) {
       return false;
     }
+  }
+
+  bool read_disk_footer(size_t offset,
+                        IndexFormat::MetaFooter *footer) noexcept {
+    try {
+      return buffer_pool_handle_->get_meta(offset, sizeof(*footer),
+                                           reinterpret_cast<char *>(footer)) ==
+             0;
+    } catch (...) {
+      // Rollback can run while another I/O exception is unwinding.
+      return false;
+    }
+  }
+
+  int check_backing_directory() {
+    if (!buffer_pool_->sync_backing_file_tail(
+            meta_chains_.back().allocated_file_end())) {
+      return IndexError_Busy;
+    }
+    auto read = [&](size_t offset, auto *footer) {
+      return read_disk_footer(offset, footer);
+    };
+    if (!retry_parent_.matches(read)) return IndexError_Busy;
+    // Recovery may simply have trimmed the unpublished directory away.
+    if (retry_child_.offset < buffer_pool_->file_size() &&
+        !retry_child_.matches(read))
+      return IndexError_Busy;
+    return 0;
   }
 
   //! Append a segment into storage.
@@ -2226,10 +2264,8 @@ class BufferStorage : public IndexStorage {
     IndexFileWriteLock file_lock(BackingFileHandle(fd));
     const int file_status = file_lock.try_lock();
     if (file_status != 0) return file_status;
-    if (!buffer_pool_->sync_backing_file_tail(
-            meta_chains_.back().allocated_file_end())) {
-      return IndexError_Busy;
-    }
+    const int directory_status = check_backing_directory();
+    if (directory_status != 0) return directory_status;
 
     // Page-aligned padded size; matches IndexMapping::CalcPageAlignedSize().
     const size_t page_size = ailego::kVectorPageSize;
@@ -2366,6 +2402,8 @@ class BufferStorage : public IndexStorage {
 
     AILEGO_DEFER([&]() {
       if (committed || !chain_split) return;
+      const size_t child_footer_offset =
+          meta_chains_.back().footer_file_offset();
       meta_chains_.pop_back();
       // Once the old chain's link is repaired, the grown tail beyond the
       // original EOF and its page-table entries can be reclaimed.
@@ -2377,6 +2415,11 @@ class BufferStorage : public IndexStorage {
               reinterpret_cast<const char *>(&old_chain.footer))) {
         // The on-disk link may still reference the new chain. Keep its range
         // protected until a successful writeback unlinks it, then clean up.
+        auto read = [&](size_t pos, auto *out) {
+          return read_disk_footer(pos, out);
+        };
+        retry_parent_.capture(old_chain.footer_file_offset(), read);
+        retry_child_.capture(child_footer_offset, read);
         stale_metadata_ranges_.push_back(unpublished_directory_start);
         unpublished_directory_start = 0;
         schedule_metadata_writeback();
@@ -2574,6 +2617,8 @@ class BufferStorage : public IndexStorage {
   // Original EOF recorded by a rolled-back split, reclaimed after the old
   // chain's link is repaired. Optional keeps the record allocation-free.
   std::optional<size_t> pending_tail_truncation_{};
+  IndexFormat::FooterSnapshot retry_parent_{};
+  IndexFormat::FooterSnapshot retry_child_{};
   // A failed file-growth rollback blocks further writes.
   std::atomic<bool> corrupted_{false};
 

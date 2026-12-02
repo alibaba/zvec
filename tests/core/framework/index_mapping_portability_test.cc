@@ -153,6 +153,23 @@ size_t MappedExtent(size_t offset, size_t len) {
 
 }  // namespace
 
+TEST(IndexMappingPortability, WritablePrivateViewOfReadOnlyFile) {
+  const std::string path = "index_mapping_private_readonly.tmp";
+  ASSERT_NO_FATAL_FAILURE(WriteForeignIndex(path, 4096));
+  const auto cleanup = ailego::ScopeGuard::Make(
+      [&] { EXPECT_TRUE(ailego::File::Delete(path)); });
+  IndexMapping mapping;
+  ASSERT_EQ(0, mapping.open(path, true, false));
+  auto *segment = mapping.map("first", false, false);
+  ASSERT_NE(nullptr, segment);
+  *static_cast<uint64_t *>(segment->data()) = kOriginal + 1;
+  mapping.close();
+  ASSERT_EQ(0, mapping.open(path, true, false));
+  segment = mapping.map("first", false, false);
+  ASSERT_NE(nullptr, segment);
+  EXPECT_EQ(kOriginal, *static_cast<const uint64_t *>(segment->data()));
+}
+
 TEST(IndexMappingPortability, ForeignPageAppendMetadataChainAndReopen) {
   for (size_t writer_page : {4096u, 65536u}) {
     const std::string path =
@@ -477,6 +494,42 @@ TEST(IndexMappingPortability, PublishedTailFailureLogsReopenGuidance) {
   ASSERT_NE(nullptr, second);
   EXPECT_EQ(kOriginal, *static_cast<const uint64_t *>(first->data()));
   EXPECT_EQ(kValue, *static_cast<const uint64_t *>(second->data()));
+}
+
+TEST(IndexMappingPortability, FailedPrivateFlushCannotOverwriteReusedTail) {
+  constexpr size_t page = 4096;
+  const std::string path = "index_mapping_private_retry.tmp";
+  ASSERT_NO_FATAL_FAILURE(WriteForeignIndex(path, page, 200));
+  const auto cleanup = ailego::ScopeGuard::Make(
+      [&] { EXPECT_TRUE(ailego::File::Delete(path)); });
+  IndexMapping writer, peer;
+  ASSERT_EQ(0, writer.open(path, true, true));
+  ASSERT_EQ(0, writer.append("pending", page));
+  auto *pending = writer.map("pending", false, false);
+  ASSERT_NE(nullptr, pending);
+  *static_cast<char *>(pending->data()) = 'A';
+  pending->set_dirty();
+  fail_write_at = 2 * page;
+  ASSERT_EQ(IndexError_WriteData, writer.flush());
+  ASSERT_EQ(0, fail_write_at);
+
+  ASSERT_EQ(0, peer.open(path, false, false));
+  ASSERT_EQ(0, peer.append("committed", page));
+  auto *committed = peer.map("committed", false, false);
+  ASSERT_NE(nullptr, committed);
+  *static_cast<char *>(committed->data()) = 'B';
+  committed->set_dirty();
+  ASSERT_EQ(0, peer.flush());
+  peer.close();
+  EXPECT_EQ(IndexError_Busy, writer.flush());
+  EXPECT_EQ(IndexError_Busy, writer.append("another", page));
+  writer.close();
+
+  ASSERT_EQ(0, peer.open(path, true, false));
+  EXPECT_FALSE(peer.has("pending"));
+  committed = peer.map("committed", false, false);
+  ASSERT_NE(nullptr, committed);
+  EXPECT_EQ('B', *static_cast<const char *>(committed->data()));
 }
 
 TEST(IndexMappingPortability, TailRecoveryCannotTruncateReusedSpace) {
