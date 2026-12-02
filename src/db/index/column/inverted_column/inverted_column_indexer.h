@@ -428,11 +428,12 @@ class InvertedColumnIndexer {
   // 2. cf_reversed_terms_:     Inverted index for reversed terms
   // 3. cf_array_len_:          Inverted index for array length
   // 4. cf_ranges_:             Range index
-  // 5. cf_cdf_:                Cumulative distribution function
+  // 5. cf_cdf_:                Cumulative distribution function and range
+  // prefixes
   // 6. default cf:             Stores special values
   //                              - null-value bitmap
   //                              - max id
-  //                              - seal metadata and persisted range prefixes
+  //                              - seal marker
   //
   // Some column families are optional and may be nullptr.
   // For example, cf_ranges_ is nullptr when the indexer is not sealed (range

@@ -51,6 +51,7 @@ class InvertedRangeCache {
   static constexpr uint64_t kContainerSetupWork = 128;
   static constexpr unsigned kQuantiles = 16;
   static constexpr const char *kNoCacheSealValue = "sealed-no-range-prefix-v1";
+  static constexpr const char *kStoredSealValue = "sealed-range-prefix-cdf-v1";
   struct BitmapDeleter {
     void operator()(roaring_bitmap_t *bitmap) const {
       roaring_bitmap_free(bitmap);
@@ -81,16 +82,20 @@ class InvertedRangeCache {
       RocksdbContext &context, rocksdb::ColumnFamilyHandle *ranges,
       uint32_t max_id, const roaring_bitmap_t *null_bitmap);
 
-  // Store the bitmaps separately to avoid assembling a single large value.
-  // The caller publishes the resulting metadata as the column's seal value.
-  rocksdb::Status store(RocksdbContext &context, const std::string &field,
-                        std::string &metadata) const;
+  // Persist the cache in CDF under keys reserved for this field's prefixes.
+  // The caller publishes kStoredSealValue after the cache has been stored.
+  rocksdb::Status store(RocksdbContext &context,
+                        rocksdb::ColumnFamilyHandle *cdf,
+                        const std::string &field) const;
   static std::unique_ptr<InvertedRangeCache> Load(
-      RocksdbContext &context, const std::string &field,
-      const std::string &metadata, uint32_t max_id,
+      RocksdbContext &context, rocksdb::ColumnFamilyHandle *cdf,
+      const std::string &field, const std::string &seal_value, uint32_t max_id,
       const roaring_bitmap_t *null_bitmap);
   static rocksdb::Status Delete(rocksdb::WriteBatch &batch,
+                                rocksdb::ColumnFamilyHandle *cdf,
                                 const std::string &field, size_t keep = 0);
+  static rocksdb::Status DeleteLegacy(rocksdb::WriteBatch &batch,
+                                      const std::string &field);
 
   std::vector<Bucket> buckets;
   std::vector<Prefix> prefixes;

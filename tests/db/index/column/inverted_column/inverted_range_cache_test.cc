@@ -46,7 +46,8 @@ class ReadCounter : public rocksdb::StackableDB {
       : StackableDB(std::shared_ptr<rocksdb::DB>(db, [](rocksdb::DB *) {})) {}
   rocksdb::Status Get(const rocksdb::ReadOptions &options,
                       rocksdb::ColumnFamilyHandle *cf,
-                      const rocksdb::Slice &key, std::string *value) override {
+                      const rocksdb::Slice &key,
+                      rocksdb::PinnableSlice *value) override {
     ++reads;
     if (cf && cf->GetName() == "value$TERMS") ++term_gets;
     return StackableDB::Get(options, cf, key, value);
@@ -199,11 +200,16 @@ TEST_F(InvertedRangeCacheTest,
                 data[id].has_value() && *data[id] <= bound);
   }
   std::string value;
-  ASSERT_TRUE(
-      context_.db_
-          ->Get(context_.read_opts_, "value$ZVEC$RANGE_PREFIX$a", &value)
-          .ok());
+  auto *cdf = context_.get_cf(INVERT_CDF);
+  ASSERT_NE(cdf, nullptr);
+  ASSERT_TRUE(context_.db_->Get({}, cdf, "value", &value).ok());
+  ASSERT_NE(SegmentDocRangeStat::Create(value), nullptr);
+  ASSERT_TRUE(context_.db_->Get({}, cdf, "value$PREFIX$a", &value).ok());
   EXPECT_FALSE(value.empty());
+  EXPECT_TRUE(context_.db_->Get({}, cdf, "value$PREFIX$o", &value).ok());
+  EXPECT_TRUE(context_.db_->Get({}, cdf, "value$PREFIX$meta", &value).ok());
+  EXPECT_TRUE(
+      context_.db_->Get({}, "value$ZVEC$RANGE_PREFIX$a", &value).IsNotFound());
   verify(data, bounds, Raw);
   reopen();
   ASSERT_NE(column_->range_cache(), nullptr);
@@ -258,7 +264,9 @@ TEST_F(InvertedRangeCacheTest, LegacySealRebuildsOnReadOnlyOpen) {
   const auto data = values();
   ASSERT_TRUE(column_->seal().ok());
   rocksdb::WriteBatch batch;
-  ASSERT_TRUE(InvertedRangeCache::Delete(batch, "value").ok());
+  ASSERT_TRUE(
+      InvertedRangeCache::Delete(batch, context_.get_cf(INVERT_CDF), "value")
+          .ok());
   ASSERT_TRUE(batch.Put("value" + INVERT_KEY_SEALED, "sealed").ok());
   ASSERT_TRUE(context_.db_->Write(context_.write_opts_, &batch).ok());
   reopen(/*expect_rebuild=*/true);
@@ -272,15 +280,38 @@ TEST_F(InvertedRangeCacheTest, LegacySealRebuildsOnReadOnlyOpen) {
   EXPECT_EQ(marker, "sealed");
 }
 
+TEST_F(InvertedRangeCacheTest, LoadsPreviouslyPersistedDefaultPrefixes) {
+  create();
+  const auto data = values();
+  ASSERT_TRUE(column_->seal().ok());
+  const auto *cache = column_->range_cache();
+  ASSERT_NE(cache, nullptr);
+  auto *cdf = context_.get_cf(INVERT_CDF);
+  ASSERT_NE(cdf, nullptr);
+  std::string value;
+  rocksdb::WriteBatch batch;
+  for (size_t i = 0; i < cache->prefixes.size(); ++i) {
+    const std::string key(1, static_cast<char>('a' + i));
+    ASSERT_TRUE(context_.db_->Get({}, cdf, "value$PREFIX$" + key, &value).ok());
+    ASSERT_TRUE(batch.Put("value$ZVEC$RANGE_PREFIX$" + key, value).ok());
+  }
+  ASSERT_TRUE(context_.db_->Get({}, cdf, "value$PREFIX$meta", &value).ok());
+  ASSERT_TRUE(batch.Put("value" + INVERT_KEY_SEALED, value).ok());
+  ASSERT_TRUE(InvertedRangeCache::Delete(batch, cdf, "value").ok());
+  ASSERT_TRUE(context_.db_->Write(context_.write_opts_, &batch).ok());
+  reopen();
+  ASSERT_NE(column_->range_cache(), nullptr);
+  verify(data, {-4001, -1, 0, 1, 4001}, Raw);
+}
+
 TEST_F(InvertedRangeCacheTest, InvalidPrefixFallsBackToRangeScans) {
   create();
   const auto data = values();
   ASSERT_TRUE(column_->seal().ok());
   ASSERT_NE(column_->range_cache(), nullptr);
-  ASSERT_TRUE(
-      context_.db_
-          ->Put(context_.write_opts_, "value$ZVEC$RANGE_PREFIX$b", "invalid")
-          .ok());
+  auto *cdf = context_.get_cf(INVERT_CDF);
+  ASSERT_NE(cdf, nullptr);
+  ASSERT_TRUE(context_.db_->Put({}, cdf, "value$PREFIX$b", "invalid").ok());
   reopen();
   EXPECT_EQ(column_->range_cache(), nullptr);
   verify(data, {-4001, -1, 0, 1, 4001}, Raw);
@@ -292,7 +323,7 @@ TEST_F(InvertedRangeCacheTest, FailedPrefixWriteSealsAndRebuildsOnReopen) {
   {
     auto original = std::move(context_.db_);
     auto writer = std::make_unique<ReadCounter>(original.get());
-    writer->fail_put_key = "value$ZVEC$RANGE_PREFIX$b";
+    writer->fail_put_key = "value$PREFIX$b";
     context_.db_ = std::move(writer);
     AILEGO_DEFER([&]() { context_.db_ = std::move(original); });
     ASSERT_TRUE(column_->seal().ok());
@@ -304,10 +335,13 @@ TEST_F(InvertedRangeCacheTest, FailedPrefixWriteSealsAndRebuildsOnReopen) {
           ->Get(context_.read_opts_, "value" + INVERT_KEY_SEALED, &value)
           .ok());
   EXPECT_EQ(value, "sealed");
+  auto *cdf = context_.get_cf(INVERT_CDF);
+  ASSERT_NE(cdf, nullptr);
   EXPECT_TRUE(
-      context_.db_
-          ->Get(context_.read_opts_, "value$ZVEC$RANGE_PREFIX$a", &value)
-          .IsNotFound());
+      context_.db_->Get({}, cdf, "value$PREFIX$a", &value).IsNotFound());
+  EXPECT_TRUE(
+      context_.db_->Get({}, cdf, "value$PREFIX$meta", &value).IsNotFound());
+  EXPECT_TRUE(context_.db_->Get({}, cdf, "value", &value).ok());
   EXPECT_TRUE(column_->is_sealed());
   ASSERT_NE(column_->range_cache(), nullptr);
   verify(data, {-1, 0, 42, 43}, Raw);
@@ -322,7 +356,7 @@ TEST_F(InvertedRangeCacheTest, FailedPrefixCleanupDoesNotPublishPartialCache) {
   {
     auto original = std::move(context_.db_);
     auto writer = std::make_unique<ReadCounter>(original.get());
-    writer->fail_put_key = "value$ZVEC$RANGE_PREFIX$b";
+    writer->fail_put_key = "value$PREFIX$b";
     writer->fail_next_write = true;
     auto *probe = writer.get();
     context_.db_ = std::move(writer);
@@ -337,10 +371,9 @@ TEST_F(InvertedRangeCacheTest, FailedPrefixCleanupDoesNotPublishPartialCache) {
           ->Get(context_.read_opts_, "value" + INVERT_KEY_SEALED, &value)
           .ok());
   EXPECT_EQ(value, "sealed");
-  EXPECT_TRUE(
-      context_.db_
-          ->Get(context_.read_opts_, "value$ZVEC$RANGE_PREFIX$a", &value)
-          .ok());
+  auto *cdf = context_.get_cf(INVERT_CDF);
+  ASSERT_NE(cdf, nullptr);
+  EXPECT_TRUE(context_.db_->Get({}, cdf, "value$PREFIX$a", &value).ok());
   reopen(/*expect_rebuild=*/true);
   ASSERT_NE(column_->range_cache(), nullptr);
   verify(data, {-1, 0, 42, 43}, Raw);
@@ -363,10 +396,9 @@ TEST_F(InvertedRangeCacheTest, FailedSealMarkerDoesNotPublishAndCanBeRetried) {
       context_.db_
           ->Get(context_.read_opts_, "value" + INVERT_KEY_SEALED, &value)
           .IsNotFound());
-  ASSERT_TRUE(
-      context_.db_
-          ->Get(context_.read_opts_, "value$ZVEC$RANGE_PREFIX$a", &value)
-          .ok());
+  auto *cdf = context_.get_cf(INVERT_CDF);
+  ASSERT_NE(cdf, nullptr);
+  ASSERT_TRUE(context_.db_->Get({}, cdf, "value$PREFIX$a", &value).ok());
   EXPECT_FALSE(column_->is_sealed());
   EXPECT_EQ(column_->range_cache(), nullptr);
   column_.reset();

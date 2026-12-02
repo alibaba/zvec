@@ -124,8 +124,9 @@ Status InvertedColumnIndexer::open() {
         range_cache_ = InvertedRangeCache::Build(
             ctx_, cf_ranges_, max_id_.load(), null_bitmap_.bitmap());
       } else {
-        range_cache_ = InvertedRangeCache::Load(
-            ctx_, field_.name(), value, max_id_.load(), null_bitmap_.bitmap());
+        range_cache_ =
+            InvertedRangeCache::Load(ctx_, cf_cdf_, field_.name(), value,
+                                     max_id_.load(), null_bitmap_.bitmap());
         if (!range_cache_) {
           LOG_WARN("Could not load stored range prefixes for %s", id().c_str());
         }
@@ -183,12 +184,6 @@ Status InvertedColumnIndexer::drop_storage() {
     if (s = ctx_.drop_cf(cf_name_ranges()); !s.ok()) {
       return s;
     }
-    rs = ctx_.db_->Delete(ctx_.write_opts_, cf_cdf_, field_.name());
-    if (!rs.ok()) {
-      LOG_ERROR("Failed to delete cdf of %s", id().c_str());
-      s = Status::InternalError();
-      return s;
-    }
   }
   if (enable_extended_wildcard_) {
     if (s = ctx_.drop_cf(cf_name_reversed_terms()); !s.ok()) {
@@ -213,7 +208,13 @@ Status InvertedColumnIndexer::drop_storage() {
   rocksdb::WriteBatch batch;
   rs = batch.Delete(key_sealed());
   if (rs.ok() && enable_range_optimization_) {
-    rs = InvertedRangeCache::Delete(batch, field_.name());
+    rs = batch.Delete(cf_cdf_, field_.name());
+    if (rs.ok()) {
+      rs = InvertedRangeCache::Delete(batch, cf_cdf_, field_.name());
+    }
+    if (rs.ok()) {
+      rs = InvertedRangeCache::DeleteLegacy(batch, field_.name());
+    }
   }
   if (rs.ok()) {
     rs = ctx_.db_->Write(ctx_.write_opts_, &batch);

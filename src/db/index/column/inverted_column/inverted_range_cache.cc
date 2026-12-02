@@ -23,10 +23,14 @@ namespace zvec {
 namespace {
 
 constexpr std::string_view kMetadataVersion = "zvec-range-prefix-v1";
+// Schema field names cannot contain '$', so these keys cannot shadow CDF stats.
+constexpr char kPrefixNamespace[] = "$PREFIX$";
+constexpr char kLegacyPrefixNamespace[] = "$ZVEC$RANGE_PREFIX$";
+constexpr char kMetadataSuffix[] = "meta";
 constexpr size_t kMaxSuffixCheckpoints = 13;
 
-std::string prefix_key(const std::string &field, size_t index) {
-  return field + "$ZVEC$RANGE_PREFIX$" + static_cast<char>('a' + index);
+std::string prefix_key(const std::string &key_prefix, size_t index) {
+  return key_prefix + static_cast<char>('a' + index);
 }
 
 template <class T>
@@ -179,8 +183,9 @@ std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Build(
 }
 
 rocksdb::Status InvertedRangeCache::store(RocksdbContext &context,
-                                          const std::string &field,
-                                          std::string &metadata) const {
+                                          rocksdb::ColumnFamilyHandle *cdf,
+                                          const std::string &field) const {
+  const auto key_prefix = field + kPrefixNamespace;
   std::string encoded(kMetadataVersion);
   append_number(encoded, uint64_t(buckets.size()));
   for (const auto &bucket : buckets) {
@@ -198,19 +203,33 @@ rocksdb::Status InvertedRangeCache::store(RocksdbContext &context,
     append_number(encoded, uint32_t{0});
     value.resize(prefix.copy_bytes);
     roaring_bitmap_portable_serialize(prefix.bitmap.get(), value.data());
-    auto status =
-        context.db_->Put(context.write_opts_, prefix_key(field, i), value);
+    auto status = context.db_->Put(context.write_opts_, cdf,
+                                   prefix_key(key_prefix, i), value);
     if (!status.ok()) return status;
   }
-  metadata = std::move(encoded);
-  return rocksdb::Status::OK();
+  return context.db_->Put(context.write_opts_, cdf,
+                          key_prefix + kMetadataSuffix, encoded);
 }
 
 std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Load(
-    RocksdbContext &context, const std::string &field,
-    const std::string &metadata, uint32_t max_id,
+    RocksdbContext &context, rocksdb::ColumnFamilyHandle *cdf,
+    const std::string &field, const std::string &seal_value, uint32_t max_id,
     const roaring_bitmap_t *null_bitmap) {
-  std::string_view input(metadata);
+  rocksdb::ReadOptions options = context.read_opts_;
+  options.fill_cache = false;
+  const bool legacy = seal_value != kStoredSealValue;
+  const auto key_prefix =
+      field + (legacy ? kLegacyPrefixNamespace : kPrefixNamespace);
+  auto *bitmap_cf = legacy ? context.db_->DefaultColumnFamily() : cdf;
+  rocksdb::PinnableSlice metadata;
+  std::string_view input(seal_value);
+  if (!legacy) {
+    if (!context.db_->Get(options, cdf, key_prefix + kMetadataSuffix, &metadata)
+             .ok()) {
+      return nullptr;
+    }
+    input = std::string_view(metadata.data(), metadata.size());
+  }
   if (input.substr(0, kMetadataVersion.size()) != kMetadataVersion)
     return nullptr;
   input.remove_prefix(kMetadataVersion.size());
@@ -252,8 +271,6 @@ std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Load(
       prefix_count >= kQuantiles)
     return nullptr;
   cache->prefixes.reserve(prefix_count);
-  rocksdb::ReadOptions options = context.read_opts_;
-  options.fill_cache = false;
   uint64_t previous_end = 0;
   InvertedRangePostingReader reader;
   for (unsigned i = 0; i < prefix_count; ++i) {
@@ -276,8 +293,7 @@ std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Load(
     }
     rocksdb::PinnableSlice value;
     const auto status =
-        context.db_->Get(options, context.db_->DefaultColumnFamily(),
-                         prefix_key(field, i), &value);
+        context.db_->Get(options, bitmap_cf, prefix_key(key_prefix, i), &value);
     if (!status.ok() || !value.size()) return nullptr;
     prefix.bitmap.reset(
         reader.deserialize_portable(value.data(), value.size(), true));
@@ -298,10 +314,26 @@ std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Load(
 }
 
 rocksdb::Status InvertedRangeCache::Delete(rocksdb::WriteBatch &batch,
+                                           rocksdb::ColumnFamilyHandle *cdf,
                                            const std::string &field,
                                            size_t keep) {
+  const auto key_prefix = field + kPrefixNamespace;
+  if (keep == 0) {
+    auto status = batch.Delete(cdf, key_prefix + kMetadataSuffix);
+    if (!status.ok()) return status;
+  }
   for (size_t i = keep; i < kQuantiles - 1; ++i) {
-    auto status = batch.Delete(prefix_key(field, i));
+    auto status = batch.Delete(cdf, prefix_key(key_prefix, i));
+    if (!status.ok()) return status;
+  }
+  return rocksdb::Status::OK();
+}
+
+rocksdb::Status InvertedRangeCache::DeleteLegacy(rocksdb::WriteBatch &batch,
+                                                 const std::string &field) {
+  const auto key_prefix = field + kLegacyPrefixNamespace;
+  for (size_t i = 0; i < kQuantiles - 1; ++i) {
+    auto status = batch.Delete(prefix_key(key_prefix, i));
     if (!status.ok()) return status;
   }
   return rocksdb::Status::OK();

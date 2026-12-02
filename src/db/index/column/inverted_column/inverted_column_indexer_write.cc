@@ -456,9 +456,10 @@ Status InvertedColumnIndexer::seal() {
                                       null_bitmap_.bitmap());
     if (!cache) {
       seal_value = InvertedRangeCache::kNoCacheSealValue;
-    } else if (auto stored = cache->store(ctx_, field_.name(), seal_value);
+    } else if (auto stored = cache->store(ctx_, cf_cdf_, field_.name());
                stored.ok()) {
       stored_prefixes = cache->prefixes.size();
+      seal_value = InvertedRangeCache::kStoredSealValue;
     } else {
       LOG_WARN("Could not persist range prefixes for %s: %s", id().c_str(),
                stored.ToString().c_str());
@@ -467,8 +468,8 @@ Status InvertedColumnIndexer::seal() {
     // Remove unused prefixes before publishing the seal marker.
     if (stored_prefixes < InvertedRangeCache::kQuantiles - 1) {
       rocksdb::WriteBatch batch;
-      auto cleanup =
-          InvertedRangeCache::Delete(batch, field_.name(), stored_prefixes);
+      auto cleanup = InvertedRangeCache::Delete(batch, cf_cdf_, field_.name(),
+                                                stored_prefixes);
       if (cleanup.ok()) cleanup = ctx_.db_->Write(ctx_.write_opts_, &batch);
       if (!cleanup.ok()) {
         LOG_WARN("Could not remove unused range prefixes for %s: %s",

@@ -280,6 +280,15 @@ TEST_F(InvertedIndexTest, COLUMN_MANIPULATION_INT32) {
   std::string value;
   ASSERT_TRUE(indexer_->rocksdb_context_.db_->Get({}, key_max_id, &value).ok());
   ASSERT_TRUE(indexer_->rocksdb_context_.db_->Get({}, key_sealed, &value).ok());
+  auto *cdf = indexer_->rocksdb_context_.get_cf(cf_name_cdf);
+  ASSERT_NE(cdf, nullptr);
+  const auto prefix_namespace = field.name() + "$PREFIX$";
+  ASSERT_TRUE(indexer_->rocksdb_context_.db_
+                  ->Get({}, cdf, prefix_namespace + "a", &value)
+                  .ok());
+  ASSERT_TRUE(indexer_->rocksdb_context_.db_
+                  ->Get({}, cdf, prefix_namespace + "meta", &value)
+                  .ok());
 
   // Remove column indexer
   ASSERT_TRUE(indexer_->remove_column_indexer("field_int32").ok());
@@ -289,11 +298,18 @@ TEST_F(InvertedIndexTest, COLUMN_MANIPULATION_INT32) {
   // No garbage left
   ASSERT_EQ(indexer_->rocksdb_context_.get_cf(cf_name_terms), nullptr);
   ASSERT_EQ(indexer_->rocksdb_context_.get_cf(cf_name_ranges), nullptr);
-  auto cdf = indexer_->rocksdb_context_.get_cf(cf_name_cdf);
-  ASSERT_NE(cdf, nullptr);
+  ASSERT_EQ(indexer_->rocksdb_context_.get_cf(cf_name_cdf), cdf);
   ASSERT_EQ(
       indexer_->rocksdb_context_.db_->Get({}, cdf, field.name(), &value).code(),
       rocksdb::Status::kNotFound);
+  EXPECT_TRUE(indexer_->rocksdb_context_.db_
+                  ->Get({}, cdf, prefix_namespace + "meta", &value)
+                  .IsNotFound());
+  for (char index = 'a'; index <= 'o'; ++index) {
+    EXPECT_TRUE(indexer_->rocksdb_context_.db_
+                    ->Get({}, cdf, prefix_namespace + index, &value)
+                    .IsNotFound());
+  }
   ASSERT_EQ(indexer_->rocksdb_context_.db_->Get({}, key_max_id, &value).code(),
             rocksdb::Status::kNotFound);
   ASSERT_EQ(indexer_->rocksdb_context_.db_->Get({}, key_null, &value).code(),
