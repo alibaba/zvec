@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <filesystem>
 #include <set>
 #include "db/common/file_helper.h"
 #include "db/common/typedef.h"
@@ -440,6 +441,16 @@ Result<FtsIndexer::Ptr> FtsIndexer::AttachCustomReader(
     }
     result->indexers_.emplace(persisted.name, std::move(indexer));
   }
+  std::error_code error;
+  const auto bytes =
+      std::filesystem::file_size(ailego::FileHelper::PathFromUtf8(path), error);
+  if (error) {
+    return tl::make_unexpected(Status{
+        StatusCode::UNAVAILABLE,
+        "Cannot stat sealed FTS file: " + path + ": " + error.message()});
+  }
+  result->file_owner_->register_bytes(bytes,
+                                      fts::FtsFileOwner::Charge::kRetiredOnly);
   return result;
 }
 

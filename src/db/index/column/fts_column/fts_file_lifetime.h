@@ -45,7 +45,10 @@ class FtsFileOwner {
   // generation. Actual removal waits for every reader/range/snapshot pin.
   void retire() noexcept;
   // Register once the immutable file size is known, including on reopen.
-  void register_bytes(uint64_t bytes);
+  // A sealed generation can only release disk space through retirement.
+  enum class Charge { kIncludeUncheckpointed, kRetiredOnly };
+  void register_bytes(uint64_t bytes,
+                      Charge charge = Charge::kIncludeUncheckpointed);
   static uint64_t DirectoryBytes(const std::filesystem::path &directory,
                                  std::error_code &error);
 
@@ -59,12 +62,15 @@ class FtsFileOwner {
   };
   FtsFileOwner(std::shared_ptr<FtsRetirementQueue> queue, std::string path,
                bool directory, bool candidate);
+  void retire_locked() noexcept;
   std::shared_ptr<FtsRetirementQueue> queue_;
   // A child file/context also pins its registered enclosing directory. This
   // prevents whole-segment retirement from bypassing query-owned files.
   Pointer parent_;
   // Preallocate the queue node before commit; retirement only splices it.
   std::list<Entry> entry_;
+  // A sealed candidate records its size before its queue entry incurs a charge.
+  uint64_t file_bytes_{0};
   std::atomic<bool> remove_;
 };
 

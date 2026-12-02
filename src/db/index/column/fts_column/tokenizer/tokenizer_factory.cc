@@ -237,7 +237,7 @@ Status TokenizerPipeline::analyze_to(std::string_view text,
       const auto lowercase_bytes =
           dynamic_cast<const JiebaTokenizer *>(tokenizer_.get())
               ? std::min<size_t>(filter_bytes, 1u << 20)
-              : filter_bytes;
+              : workspace_bytes - tokenizer_->minimum_workspace();
       std::string scratch;
       return tokenizer_->analyze_to(
           text,

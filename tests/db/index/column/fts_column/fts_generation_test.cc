@@ -1547,18 +1547,44 @@ TEST_F(FtsGenerationTest, RejectsOversizedConfigurationBeforeCreatingFiles) {
 }
 
 TEST_F(FtsGenerationTest, RetirementWaitsForReopenedAndQueryOwners) {
-  auto retirement = fts::FtsRetirementQueue::Create();
+  bool allow_remove = false;
+  auto retirement = fts::FtsRetirementQueue::Create([&](const std::string &) {
+    return allow_remove ? Status::OK() : Status::InternalError("unlink failed");
+  });
+  CollectionSchema schema("writing");
+  ASSERT_TRUE(schema.add_field(fields_.front()).ok());
   for (bool mmap : {false, true}) {
+    SCOPED_TRACE(mmap);
+    allow_remove = false;
     auto prepared = source_->prepare_custom(target(mmap), fields_, retirement);
     ASSERT_TRUE(prepared.has_value()) << prepared.error().message();
     auto reference = target(mmap);
     reference.block = *(*prepared)->custom_block();
-    (*prepared)->preserve_files();
+    const auto path = (*prepared)->working_dir();
+    const auto bytes = std::filesystem::file_size(path);
+    ASSERT_GT(bytes, 0u);
+    fts::FtsWritingOptions limits;
+    limits.max_uncheckpointed_bytes = limits.max_retired_bytes = bytes;
+    auto writer =
+        fts::FtsWritingIndex::Open(path_, 9, 1, mmap, schema, retirement,
+                                   retirement->read_budget(), limits);
+    ASSERT_TRUE(writer) << writer.error().message();
     auto reopened = FtsIndexer::OpenCustom(reference, fields_, retirement);
     ASSERT_TRUE(reopened.has_value());
+    EXPECT_FALSE((*writer)->needs_checkpoint(0));
+    EXPECT_EQ(0u, retirement->retired_bytes());
+    (*prepared)->preserve_files();
+    if (mmap) {
+      // Recreate the file owner as on collection reopen.
+      prepared->reset();
+      reopened->reset();
+      reopened = FtsIndexer::OpenCustom(reference, fields_, retirement);
+      ASSERT_TRUE(reopened);
+    }
     auto query_owner = (*reopened)->get("title");
-    const auto path = (*prepared)->working_dir();
-    (*prepared)->retire_files();
+    (*reopened)->retire_files();
+    EXPECT_EQ(bytes, retirement->retired_bytes());
+    EXPECT_EQ(0u, retirement->uncheckpointed_bytes());
     prepared->reset();
     EXPECT_TRUE(std::filesystem::exists(path));
     reopened->reset();
@@ -1566,10 +1592,38 @@ TEST_F(FtsGenerationTest, RetirementWaitsForReopenedAndQueryOwners) {
     auto found = query_owner->search(fts::TermNode("beta"), {});
     ASSERT_TRUE(found.has_value());
     EXPECT_EQ(2, found->size());
+    auto blocked = (*writer)->prepare({"next"});
+    ASSERT_FALSE(blocked);
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, blocked.error().code());
     query_owner.reset();
+    EXPECT_EQ(0u, retirement->retry());
+    EXPECT_EQ(bytes, retirement->retired_bytes());
+    allow_remove = true;
     retirement->retry();
+    EXPECT_EQ(0u, retirement->retired_bytes());
+    EXPECT_TRUE((*writer)->prepare({"next"}));
     EXPECT_FALSE(std::filesystem::exists(path));
   }
+}
+
+TEST_F(FtsGenerationTest, AbandonedSealedFileIsChargedUntilDeletion) {
+  bool allow_remove = false;
+  auto queue = fts::FtsRetirementQueue::Create([&](const std::string &) {
+    return allow_remove ? Status::OK() : Status::InternalError("unlink failed");
+  });
+  auto candidate = source_->prepare_custom(target(), fields_, queue);
+  ASSERT_TRUE(candidate);
+  const auto path = (*candidate)->working_dir();
+  const auto bytes = std::filesystem::file_size(path);
+  EXPECT_EQ(0u, queue->uncheckpointed_bytes());
+  EXPECT_EQ(0u, queue->retired_bytes());
+  candidate->reset();
+  EXPECT_EQ(0u, queue->retry());
+  EXPECT_EQ(bytes, queue->retired_bytes());
+  allow_remove = true;
+  EXPECT_EQ(1u, queue->retry());
+  EXPECT_EQ(0u, queue->retired_bytes());
+  EXPECT_FALSE(std::filesystem::exists(path));
 }
 
 TEST_F(FtsGenerationTest, LegacyRetirementWaitsForContextHeldByQuery) {

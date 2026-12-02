@@ -448,6 +448,9 @@ TEST_P(FtsSegmentPublicationTest, CollectionOptimizeCommitsCustomReplacement) {
     insert("extra-" + std::to_string(i), "beta");
     ASSERT_TRUE(switch_writer().ok());
   }
+  auto pinned = manager->get_segments().front()->get_fts_indexer("text");
+  ASSERT_TRUE(pinned);
+  auto retirement = versions_->fts_retirement();
   segment_.reset();
   manager.reset();
   ids_.reset();
@@ -466,6 +469,14 @@ TEST_P(FtsSegmentPublicationTest, CollectionOptimizeCommitsCustomReplacement) {
   ASSERT_EQ(130, before->size());
   auto status = (*collection)->optimize();
   ASSERT_TRUE(status.ok()) << status.message();
+  retirement->retry();
+  EXPECT_GT(retirement->retired_bytes(), 0u);
+  auto pinned_hits = pinned->search(fts::TermNode("beta"), {});
+  ASSERT_TRUE(pinned_hits);
+  EXPECT_EQ(2u, pinned_hits->size());
+  pinned.reset();
+  retirement->retry();
+  EXPECT_EQ(0u, retirement->retired_bytes());
   auto after = (*collection)->query(query);
   ASSERT_TRUE(after.has_value()) << after.error().message();
   ASSERT_EQ(130, after->size());
@@ -1081,7 +1092,11 @@ TEST_P(FtsSegmentPublicationTest, MultiFieldDdlKeepsOtherFieldAndOldReader) {
   candidate.set_schema(schema);
   ASSERT_TRUE(candidate.update_persisted_segment_meta(changed).ok());
   ASSERT_TRUE((*versions)->commit(candidate).ok());
+  const auto retirement = (*versions)->fts_retirement();
+  const auto before = retirement->retired_bytes();
   ASSERT_TRUE((*segment)->reload_fts_index(schema, changed, indexer).ok());
+  EXPECT_EQ(before + std::filesystem::file_size(old_path),
+            retirement->retired_bytes());
   indexer.reset();
   auto title = (*segment)->open_fts_source("title", workspace_);
   ASSERT_TRUE(title.has_value());

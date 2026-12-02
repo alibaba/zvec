@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <array>
 #include <atomic>
 #include <filesystem>
 #include <fstream>
@@ -232,38 +233,46 @@ TEST_F(FtsQueryTest, GroupByRejectsFtsTargetOnWritingSegment) {
 
 TEST_F(FtsQueryTest, LowercasesLongWordsBeforeAndAfterFlush) {
   CollectionSchema schema("long_lowercase");
-  ASSERT_TRUE(schema
-                  .add_field(std::make_shared<FieldSchema>(
-                      "body", DataType::STRING, false,
-                      std::make_shared<FtsIndexParams>(
-                          "whitespace", std::vector<std::string>{"lowercase"})))
-                  .ok());
+  for (const auto *name : {"whitespace", "standard"}) {
+    auto params = std::make_shared<FtsIndexParams>(
+        name, std::vector<std::string>{"lowercase"},
+        std::string_view(name) == "standard" ? R"({"max_token_length":1048576})"
+                                             : "");
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        name, DataType::STRING, false, params))
+                    .ok());
+  }
   auto collection = Collection::CreateAndOpen(kTestPath, schema, {});
   ASSERT_TRUE(collection) << collection.error().message();
   std::vector<Doc> docs;
-  for (size_t size : {64u << 10, 128u << 10}) {
+  const std::array<size_t, 3> sizes{64u << 10, 128u << 10, 1u << 20};
+  for (size_t size : sizes) {
     Doc doc;
     doc.set_pk(std::to_string(size));
-    doc.set("body", std::string(size, 'A'));
+    doc.set("whitespace", std::string(size, 'A'));
+    doc.set("standard", std::string(size, 'A'));
     docs.push_back(std::move(doc));
   }
   auto inserted = (*collection)->insert(docs);
   ASSERT_TRUE(inserted) << inserted.error().message();
-  ASSERT_EQ(2u, inserted->size());
+  ASSERT_EQ(sizes.size(), inserted->size());
   for (const auto &status : *inserted) {
     ASSERT_TRUE(status.ok()) << status.message();
   }
   auto check = [&] {
-    for (size_t size : {64u << 10, 128u << 10}) {
-      for (char letter : {'a', 'A'}) {
-        SearchQuery query;
-        query.target_.field_name_ = "body";
-        query.target_.clause_ = FtsClause{"", std::string(size, letter)};
-        query.topk_ = 2;
-        auto hits = (*collection)->query(query);
-        ASSERT_TRUE(hits) << hits.error().message();
-        ASSERT_EQ(1u, hits->size());
-        EXPECT_EQ(std::to_string(size), hits->front()->pk_ref());
+    for (const auto *field : {"whitespace", "standard"}) {
+      for (size_t size : sizes) {
+        for (char letter : {'a', 'A'}) {
+          SearchQuery query;
+          query.target_.field_name_ = field;
+          query.target_.clause_ = FtsClause{"", std::string(size, letter)};
+          query.topk_ = 2;
+          auto hits = (*collection)->query(query);
+          ASSERT_TRUE(hits) << hits.error().message();
+          ASSERT_EQ(1u, hits->size());
+          EXPECT_EQ(std::to_string(size), hits->front()->pk_ref());
+        }
       }
     }
   };

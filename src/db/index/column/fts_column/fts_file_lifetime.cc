@@ -85,10 +85,14 @@ uint64_t FtsFileOwner::DirectoryBytes(const std::filesystem::path &directory,
   return total;
 }
 
-void FtsFileOwner::register_bytes(uint64_t bytes) {
+void FtsFileOwner::register_bytes(uint64_t bytes, Charge charge) {
   std::lock_guard lock(queue_->mutex_);
   auto &entry = entry_.front();
-  if (entry.bytes == 0) {
+  if (file_bytes_ == 0) {
+    file_bytes_ = bytes;
+    if (charge == Charge::kRetiredOnly && !entry.retired) {
+      return;
+    }
     entry.bytes = bytes;
     if (remove_.load()) {
       auto &account = entry.retired ? queue_->retired_bytes_
@@ -111,11 +115,16 @@ void FtsFileOwner::preserve() noexcept {
 
 void FtsFileOwner::retire() noexcept {
   std::lock_guard lock(queue_->mutex_);
+  retire_locked();
+}
+
+void FtsFileOwner::retire_locked() noexcept {
   auto &entry = entry_.front();
   if (!entry.retired) {
     if (remove_.exchange(true)) {
       queue_->uncheckpointed_bytes_ -= entry.bytes;
     }
+    entry.bytes = file_bytes_;
     queue_->retired_bytes_ += entry.bytes;
     entry.retired = true;
   }
@@ -215,6 +224,10 @@ void FtsRetirementQueue::release(FtsFileOwner *owner) {
   if (tracked != owners_.end() && tracked->second.identity == owner) {
     owners_.erase(tracked);
     if (owner->remove_.load(std::memory_order_acquire)) {
+      if (owner->entry_.front().bytes != owner->file_bytes_) {
+        // An abandoned sealed candidate is now eligible for deletion.
+        owner->retire_locked();
+      }
       pending_.splice(pending_.end(), owner->entry_);
     }
   } else if (owner->remove_.load(std::memory_order_acquire)) {

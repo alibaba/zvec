@@ -6192,6 +6192,11 @@ Status SegmentImpl::close_fts_indexers() {
   prepared_fts_.reset();
   writing_fts_.reset();
   if (fts_indexer_) {
+    if (need_destroyed_ && fts_indexer_->custom_block()) {
+      // Compaction retires the whole segment while queries can still pin its
+      // sealed file. Charge that file before dropping the segment's reader.
+      fts_indexer_->retire_files();
+    }
     fts_indexer_.reset();
   }
   return Status::OK();
