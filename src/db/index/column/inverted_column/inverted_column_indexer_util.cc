@@ -13,7 +13,6 @@
 // limitations under the License.
 
 
-#include <new>
 #include <ailego/pattern/defer.h>
 #include "inverted_column_indexer.h"
 
@@ -120,26 +119,19 @@ Status InvertedColumnIndexer::open() {
     read_only_ = true;
     if (enable_range_optimization_ &&
         value != InvertedRangeCache::kNoCacheSealValue) {
-      try {
-        if (value == "sealed") {
-          // Legacy indexes lack prefix records, including on read-only opens.
-          range_cache_ = InvertedRangeCache::Build(
-              ctx_, cf_ranges_, max_id_.load(), null_bitmap_.bitmap());
-        } else {
-          range_cache_ =
-              InvertedRangeCache::Load(ctx_, field_.name(), value,
-                                       max_id_.load(), null_bitmap_.bitmap());
-          if (!range_cache_) {
-            LOG_WARN("Could not load stored range prefixes for %s",
-                     id().c_str());
-          }
+      if (value == "sealed") {
+        // Legacy indexes lack prefix records, including on read-only opens.
+        range_cache_ = InvertedRangeCache::Build(
+            ctx_, cf_ranges_, max_id_.load(), null_bitmap_.bitmap());
+      } else {
+        range_cache_ = InvertedRangeCache::Load(
+            ctx_, field_.name(), value, max_id_.load(), null_bitmap_.bitmap());
+        if (!range_cache_) {
+          LOG_WARN("Could not load stored range prefixes for %s", id().c_str());
         }
-        if (range_cache_) {
-          range_cache_ready_.store(true, std::memory_order_release);
-        }
-      } catch (const std::bad_alloc &) {
-        LOG_WARN("Skipping range prefixes for %s: insufficient memory",
-                 id().c_str());
+      }
+      if (range_cache_) {
+        range_cache_ready_.store(true, std::memory_order_release);
       }
     }
   } else if (s.code() == rocksdb::Status::kNotFound) {

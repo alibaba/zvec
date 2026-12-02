@@ -13,7 +13,6 @@
 // limitations under the License.
 
 
-#include <new>
 #include <ailego/pattern/defer.h>
 #include <zvec/ailego/encoding/json.h>
 #include "inverted_codec.h"
@@ -446,28 +445,35 @@ Status InvertedColumnIndexer::seal() {
 
   std::unique_ptr<InvertedRangeCache> cache;
   std::string seal_value = "sealed";
-  size_t stored_prefixes = 0;
   if (enable_range_optimization_) {
     status = generate_statistical_indexes();
     if (!status.ok()) {
       LOG_ERROR("Failed to generate statistical indexes in %s", id().c_str());
       return status;
     }
-    try {
-      cache = InvertedRangeCache::Build(ctx_, cf_ranges_, max_id_.load(),
-                                        null_bitmap_.bitmap());
-      if (!cache) {
-        seal_value = InvertedRangeCache::kNoCacheSealValue;
-      } else if (auto stored = cache->store(ctx_, field_.name(), seal_value);
-                 stored.ok()) {
-        stored_prefixes = cache->prefixes.size();
-      } else {
-        LOG_WARN("Could not persist range prefixes for %s: %s", id().c_str(),
-                 stored.ToString().c_str());
+    size_t stored_prefixes = 0;
+    cache = InvertedRangeCache::Build(ctx_, cf_ranges_, max_id_.load(),
+                                      null_bitmap_.bitmap());
+    if (!cache) {
+      seal_value = InvertedRangeCache::kNoCacheSealValue;
+    } else if (auto stored = cache->store(ctx_, field_.name(), seal_value);
+               stored.ok()) {
+      stored_prefixes = cache->prefixes.size();
+    } else {
+      LOG_WARN("Could not persist range prefixes for %s: %s", id().c_str(),
+               stored.ToString().c_str());
+    }
+
+    // Remove unused prefixes before publishing the seal marker.
+    if (stored_prefixes < InvertedRangeCache::kQuantiles - 1) {
+      rocksdb::WriteBatch batch;
+      auto cleanup =
+          InvertedRangeCache::Delete(batch, field_.name(), stored_prefixes);
+      if (cleanup.ok()) cleanup = ctx_.db_->Write(ctx_.write_opts_, &batch);
+      if (!cleanup.ok()) {
+        LOG_WARN("Could not remove unused range prefixes for %s: %s",
+                 id().c_str(), cleanup.ToString().c_str());
       }
-    } catch (const std::bad_alloc &) {
-      LOG_WARN("Could not prepare range prefixes for %s: insufficient memory",
-               id().c_str());
     }
   }
 
@@ -485,23 +491,6 @@ Status InvertedColumnIndexer::seal() {
     range_cache_ready_.store(true, std::memory_order_release);
   }
 
-  if (enable_range_optimization_ &&
-      stored_prefixes < InvertedRangeCache::kQuantiles - 1) {
-    try {
-      rocksdb::WriteBatch batch;
-      auto cleanup =
-          InvertedRangeCache::Delete(batch, field_.name(), stored_prefixes);
-      if (cleanup.ok()) cleanup = ctx_.db_->Write(ctx_.write_opts_, &batch);
-      if (!cleanup.ok()) {
-        LOG_WARN("Could not remove unused range prefixes for %s: %s",
-                 id().c_str(), cleanup.ToString().c_str());
-      }
-    } catch (const std::bad_alloc &) {
-      LOG_WARN(
-          "Could not remove unused range prefixes for %s: insufficient memory",
-          id().c_str());
-    }
-  }
   return Status::OK();
 }
 
