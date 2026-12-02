@@ -16,6 +16,7 @@
 #include <cstring>
 #include <string_view>
 #include "inverted_codec.h"
+#include "inverted_prefix_correction.h"
 #include "inverted_range_posting_reader.h"
 
 namespace zvec {
@@ -84,6 +85,9 @@ void InvertedRangeCache::Prefix::prepare_layout() {
   container_count = statistics.n_containers;
   runs_only =
       container_count != 0 && statistics.n_run_containers == container_count;
+  batch_subtractable = statistics.n_run_containers == 0 &&
+                       statistics.n_array_containers <=
+                           InvertedPrefixCorrection::kMaxArrayContainers;
 }
 
 std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Build(

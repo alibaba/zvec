@@ -28,6 +28,7 @@ enum class RangeQueryPath {
   ScanRight,
   PrefixAdd,
   PrefixSubtract,
+  PrefixSubtractAddBoundary,
 };
 
 struct RangeQueryPlan {
@@ -69,6 +70,7 @@ class InvertedRangeCache {
     uint64_t copy_bytes{0};
     uint64_t container_count{0};
     bool runs_only{false};
+    bool batch_subtractable{false};
 
     // Derived from the loaded bitmap; no on-disk metadata change is needed.
     void prepare_layout();

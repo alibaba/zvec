@@ -14,7 +14,9 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include "inverted_column_indexer.h"
+#include "inverted_prefix_correction.h"
 #include "inverted_range_posting_reader.h"
 
 namespace zvec {
@@ -197,6 +199,24 @@ RangeQueryPlan InvertedColumnIndexer::plan_range(
     consider(make_plan(RangeQueryPath::PrefixSubtract, right_begin, end, i,
                        !query_left));
   }
+
+  if (boundary != SIZE_MAX && plan.path == RangeQueryPath::PrefixAdd) {
+    // A later prefix can use fewer buckets when it drops the entire boundary
+    // bucket and adds back the matching TERMS, just as the additive plan does.
+    const size_t add_buckets = plan.range_end - plan.range_begin;
+    for (size_t i = 0; i < index->prefixes.size(); ++i) {
+      const size_t end = index->prefixes[i].end_bucket;
+      if (end < right_begin) continue;
+      if (end - boundary >= add_buckets) break;
+      auto candidate = make_plan(RangeQueryPath::PrefixSubtractAddBoundary,
+                                 boundary, end, i, plan.flip);
+      const auto &prefix = index->prefixes[i];
+      if (candidate.estimated_work < plan.estimated_work &&
+          (prefix.batch_subtractable || prefix.runs_only)) {
+        plan = candidate;
+      }
+    }
+  }
   return plan;
 }
 
@@ -225,7 +245,9 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
     return result;
   }
 
-  const bool subtract = plan.path == RangeQueryPath::PrefixSubtract;
+  const bool subtract_terms = plan.path == RangeQueryPath::PrefixSubtract;
+  const bool subtract_ranges =
+      subtract_terms || plan.path == RangeQueryPath::PrefixSubtractAddBoundary;
   const bool use_prefix = plan.prefix_index != SIZE_MAX;
   InvertedRangeCache::BitmapPtr bitmap(
       use_prefix
@@ -234,9 +256,26 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
   if (!bitmap) {
     return tl::make_unexpected(Status::InternalError());
   }
+  std::optional<InvertedPrefixCorrection> correction;
+  if (subtract_ranges && plan.range_end - plan.range_begin > 1 &&
+      index->prefixes[plan.prefix_index].batch_subtractable) {
+    correction.emplace(bitmap.get());
+  }
   bool needs_repair = false;
   InvertedRangePostingReader reader;
-  auto merge = [&](const rocksdb::Slice &value) {
+  auto merge = [&](const rocksdb::Slice &value, bool subtract) {
+    if (correction) {
+      if (correction->merge(value.data(), value.size(), subtract)) {
+        return Status::OK();
+      }
+      if (!correction->finish()) return Status::InternalError();
+      correction.reset();
+    }
+    if (use_prefix && needs_repair && !value.empty() && value[0] != 0) {
+      // Point additions require repaired bitset cardinalities.
+      roaring_bitmap_repair_after_lazy(bitmap.get());
+      needs_repair = false;
+    }
     const auto status =
         use_prefix
             ? reader.merge(value.data(), value.size(), bitmap.get(), subtract)
@@ -255,7 +294,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
         return tl::make_unexpected(Status::InternalError());
       }
       const auto value = ranges->value();
-      auto status = merge(value);
+      auto status = merge(value, subtract_ranges);
       if (!status.ok()) {
         return tl::make_unexpected(status);
       }
@@ -269,7 +308,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
   if (plan.boundary_bucket != SIZE_MAX) {
     const auto &bucket = index->buckets[plan.boundary_bucket];
     const bool boundary_left =
-        plan.path != RangeQueryPath::ScanRight && !subtract;
+        plan.path != RangeQueryPath::ScanRight && !subtract_terms;
     const bool single_term = boundary_left
                                  ? plan.left_inclusive && term == bucket.begin
                                  : !plan.left_inclusive && term == bucket.end;
@@ -279,7 +318,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
           ctx_.db_->Get(ctx_.read_opts_, cf_terms_, term, &value);
       if (!read_status.ok())
         return tl::make_unexpected(Status::InternalError());
-      const auto status = merge(rocksdb::Slice(value));
+      const auto status = merge(rocksdb::Slice(value), subtract_terms);
       if (!status.ok()) return tl::make_unexpected(status);
     } else {
       std::unique_ptr<rocksdb::Iterator> terms(
@@ -300,7 +339,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
                                       term.size(), plan.left_inclusive))) {
           break;
         }
-        auto status = merge(terms->value());
+        auto status = merge(terms->value(), subtract_terms);
         if (!status.ok()) {
           return tl::make_unexpected(status);
         }
@@ -312,6 +351,9 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
     }
   }
 
+  if (correction && !correction->finish()) {
+    return tl::make_unexpected(Status::InternalError());
+  }
   // An exact cached boundary needs only a bitmap copy. Repair cardinality
   // only when lazy OR was used.
   if (needs_repair) {
