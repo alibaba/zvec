@@ -479,8 +479,7 @@ TEST_F(FtsContainerTest, SectionWindowsReuseNativePagesAcrossChecksumChunks) {
         ASSERT_TRUE(bytes);
         EXPECT_EQ(payload_.substr(range.offset, range.length), *bytes);
         if (range.length == 65536) {
-          // Buffer alignment may retain more than the request limit. A hit
-          // must still reject an oversized request without discarding its view.
+          // Reject an oversized request without discarding the retained view.
           const auto reads = (*owner)->read_stats().range_reads;
           auto oversized = (*reader)->read(0, 65537);
           ASSERT_FALSE(oversized);
@@ -575,6 +574,12 @@ TEST_F(FtsContainerTest, CrossPageRangeRetainsOneContiguousCopy) {
     auto held = (*file)->read("field.0.postings", boundary - 1, 2);
     ASSERT_FALSE(held);
     EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, held.error().code());
+    *read = FtsReadRange();
+    auto window = FtsSectionReader::Open(*file, "field.0.postings");
+    ASSERT_TRUE(window);
+    auto record = (*window)->read(boundary - 1, 2);
+    ASSERT_TRUE(record);
+    EXPECT_EQ(*record, std::string_view(payload_).substr(boundary - 1, 2));
     auto tight = FtsContainerReader::Open(path_, false, charge - 1);
     ASSERT_TRUE(tight);
     auto denied = (*tight)->read("field.0.postings", boundary - 1, 2);

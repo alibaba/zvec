@@ -330,22 +330,22 @@ Result<std::string_view> FtsSectionReader::refill(uint64_t offset,
   // section. Mapped views need no page pins or cross-page copies and keep
   // their section-relative layout windows.
   const uint64_t page = window_granule_;
-  cache_start_ = offset - offset % page;
-  uint64_t end = offset + length;
-  uint64_t tail = end % page;
-  if (section_page_offset_ != 0) {
-    uint64_t within = offset - cache_start_ + section_page_offset_;
-    if (within >= page) {
-      within -= page;
-    }
-    cache_start_ = offset - std::min(offset, within);
-    tail += section_page_offset_;
-    if (tail >= page) {
-      tail -= page;
-    }
+  uint64_t within = offset % page + section_page_offset_;
+  if (within >= page) {
+    within -= page;
   }
-  if (tail != 0) {
-    end += std::min<uint64_t>(page - tail, size_ - end);
+  cache_start_ = offset - std::min(offset, within);
+  uint64_t end = offset + length;
+  if (owner_->paged_queries() && length > page - within) {
+    // A straddling record cannot borrow one native page. Copy just the
+    // requested bytes; rounding both ends can allocate a two-page mapping
+    // for a short record. The next single-page read can borrow its own pin.
+    cache_start_ = offset;
+  } else {
+    const auto tail = (within + length) % page;
+    if (tail != 0) {
+      end += std::min<uint64_t>(page - tail, size_ - end);
+    }
   }
   auto range = owner_->read(name_, cache_start_, end - cache_start_);
   if (!range) {
