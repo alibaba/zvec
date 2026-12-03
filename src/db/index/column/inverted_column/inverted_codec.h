@@ -239,7 +239,7 @@ class InvertedIndexCodec {
 
 
   static Status merge_or(const char *data, size_t size, bool lazy,
-                         roaring_bitmap_t *bitmap) {
+                         roaring_bitmap_t *bitmap, bool promote_arrays = true) {
     if (!data || size == 0) {
       LOG_ERROR("Input data is invalid");
       return Status::InvalidArgument();
@@ -258,7 +258,7 @@ class InvertedIndexCodec {
         return Status::InternalError();
       }
       if (lazy) {
-        roaring_bitmap_lazy_or_inplace(bitmap, bitmap_other, true);
+        roaring_bitmap_lazy_or_inplace(bitmap, bitmap_other, promote_arrays);
       } else {
         roaring_bitmap_or_inplace(bitmap, bitmap_other);
       }

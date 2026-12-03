@@ -13,11 +13,15 @@
 // limitations under the License.
 
 
+#include <algorithm>
+#include <memory>
 #include <optional>
 #include <ailego/pattern/defer.h>
 #include <zvec/ailego/pattern/expected.hpp>
 #include "inverted_codec.h"
 #include "inverted_column_indexer.h"
+#include "inverted_prefix_correction.h"
+#include "inverted_range_posting_reader.h"
 
 
 namespace zvec {
@@ -130,7 +134,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_contain(
 
 Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_ne(
     const std::string &term) const {
-  if (sealed_) {
+  if (is_sealed()) {
     auto ret = get_bitmap_eq(term);
     if (ret) {
       ret = flip_bitmap(ret.value());
@@ -206,31 +210,402 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_not_contain(
 }
 
 
-Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_lt(
-    const std::string &term, bool include_eq) const {
+Result<roaring_bitmap_t *> InvertedColumnIndexer::search_range(
+    const std::string &term, CompareOp op) const {
   if (field_.element_data_type() == DataType::BOOL) {
     LOG_ERROR("Bool type is not supported for range query");
     return tl::make_unexpected(Status::InternalError());
   }
+  const auto *cache = range_cache();
+  const auto plan = plan_range(term, op, cache);
+  return execute_range_plan(term, plan, cache);
+}
 
-  // For range queries that match most values, it's more efficient to compute
-  // the result by getting the complement and flipping bits.
-  if (range_covers_most_values(term, CompareOp::LT)) {
-    auto ret = get_bitmap_gt(term, !include_eq);
-    if (ret) {
-      ret = flip_bitmap(ret.value());
-    } else {
-      LOG_ERROR("Failed to retrieve range bitmap for term[%s] from %s",
-                term.c_str(), id().c_str());
-    }
-    return ret;
+
+RangeQueryPlan InvertedColumnIndexer::plan_range(
+    const std::string &term, CompareOp op,
+    const InvertedRangeCache *index) const {
+  const bool query_left = op == CompareOp::LT || op == CompareOp::LE;
+  const bool include_eq = op == CompareOp::LE || op == CompareOp::GE;
+  RangeQueryPlan plan;
+  // Every candidate builds either L or its complement R. GT is the complement
+  // of LE, and GE is the complement of LT, including at a repeated value.
+  plan.left_inclusive = query_left ? include_eq : !include_eq;
+  if (!index) {
+    const bool complement = range_covers_most_values(
+        term, query_left ? CompareOp::LT : CompareOp::GT);
+    const bool build_left = query_left != complement;
+    plan.path =
+        build_left ? RangeQueryPath::ScanLeft : RangeQueryPath::ScanRight;
+    plan.flip = complement;
+    return plan;
   }
 
+  const auto &buckets = index->buckets;
+  const auto matches_left = [&](const std::string &value) {
+    return cmp_lt(value.data(), value.size(), term.data(), term.size(),
+                  plan.left_inclusive);
+  };
+  // [0,left_end) consists of complete left buckets; [right_begin,n) of
+  // complete right buckets. At most one bucket needs exact term processing.
+  const size_t left_end =
+      std::partition_point(buckets.begin(), buckets.end(),
+                           [&](const InvertedRangeCache::Bucket &bucket) {
+                             return matches_left(bucket.end);
+                           }) -
+      buckets.begin();
+  const size_t right_begin =
+      std::partition_point(buckets.begin(), buckets.end(),
+                           [&](const InvertedRangeCache::Bucket &bucket) {
+                             return matches_left(bucket.begin);
+                           }) -
+      buckets.begin();
+  const size_t boundary = left_end < right_begin ? left_end : SIZE_MAX;
+  // A range bitmap does not tell us how many distinct point postings lie on
+  // either side of a boundary. Even a small change in the number of complete
+  // buckets can otherwise select thousands more point seeks/merges. Preserve
+  // the existing physical boundary side for the fallback plan, except at exact
+  // endpoints below.
+  const bool legacy_build_left =
+      query_left != range_covers_most_values(
+                        term, query_left ? CompareOp::LT : CompareOp::GT);
+  const bool single_left = boundary != SIZE_MAX && plan.left_inclusive &&
+                           term == buckets[boundary].begin;
+  const bool single_right = boundary != SIZE_MAX && !plan.left_inclusive &&
+                            term == buckets[boundary].end;
+  const auto boundary_side_allowed = [&](const RangeQueryPlan &candidate) {
+    const bool builds_left_boundary =
+        candidate.path == RangeQueryPath::ScanLeft ||
+        candidate.path == RangeQueryPath::PrefixAdd;
+    return boundary == SIZE_MAX || builds_left_boundary == legacy_build_left ||
+           (builds_left_boundary ? single_left : single_right);
+  };
+  const auto sum_work = [&](size_t begin, size_t end) {
+    return (end ? buckets[end - 1].cumulative_decode_work : 0) -
+           (begin ? buckets[begin - 1].cumulative_decode_work : 0);
+  };
+  // This is a deterministic byte-work proxy, not a calibrated latency model.
+  // A boundary is conservatively charged as its complete source bucket; using
+  // zero would spuriously favor scanning a bucket containing a large term.
+  const uint64_t boundary_work =
+      boundary != SIZE_MAX ? sum_work(boundary, boundary + 1) : 0;
+  const uint64_t doc_id_domain = static_cast<uint64_t>(max_id_.load()) + 1;
+  const bool covers_full_domain = index->total_cardinality == doc_id_domain;
+  const uint64_t flip_bytes = ((doc_id_domain + 63) / 64) * sizeof(uint64_t);
+  auto make_plan = [&](RangeQueryPath path, size_t begin, size_t end,
+                       size_t prefix_index, bool flip) {
+    RangeQueryPlan candidate;
+    candidate.path = path;
+    candidate.prefix_index = prefix_index;
+    candidate.range_begin = begin;
+    candidate.range_end = end;
+    candidate.boundary_bucket = boundary;
+    candidate.left_inclusive = plan.left_inclusive;
+    candidate.flip = flip;
+    const uint64_t bucket_work = sum_work(begin, end);
+    candidate.estimated_work = bucket_work + boundary_work;
+    if (prefix_index == SIZE_MAX && boundary == SIZE_MAX && end > begin) {
+      const auto cardinality =
+          (end ? buckets[end - 1].cumulative_cardinality : 0) -
+          (begin ? buckets[begin - 1].cumulative_cardinality : 0);
+      const uint64_t containers = index->prefixes.front().container_count;
+      // Below Roaring's lazy array threshold, a short sequence of unions can
+      // stay sparse and avoid allocating/scanning dense temporary containers.
+      // Only complete buckets are eligible: an unmeasured TERM boundary may
+      // add many more unions than the full-bucket count suggests.
+      candidate.sparse_union =
+          cardinality <= containers * 1024 &&
+          cardinality * (end - begin + 1) < containers * 8192;
+    }
+    if (prefix_index != SIZE_MAX) {
+      candidate.estimated_work += index->prefixes[prefix_index].copy_bytes;
+      candidate.estimated_work +=
+          index->prefixes[prefix_index].container_count *
+          InvertedRangeCache::kContainerSetupWork;
+    }
+    if (flip) {
+      uint64_t complement_work = flip_bytes;
+      if (covers_full_domain && prefix_index == SIZE_MAX &&
+          boundary == SIZE_MAX) {
+        // Roaring creates full runs for absent containers. Use the scanned
+        // bucket work as a proxy for flipping occupied containers.
+        constexpr uint64_t kDocIdsPerContainer = uint64_t{1} << 16;
+        const uint64_t containers =
+            (doc_id_domain + kDocIdsPerContainer - 1) / kDocIdsPerContainer;
+        complement_work = std::min(
+            flip_bytes,
+            containers * InvertedRangeCache::kContainerSetupWork + bucket_work);
+      } else if (covers_full_domain && prefix_index != SIZE_MAX &&
+                 index->prefixes[prefix_index].runs_only) {
+        // A run-only prefix with no NULLs can remain compact through the
+        // complement. Charge the prefix and correction payload.
+        complement_work =
+            std::min(flip_bytes, index->prefixes[prefix_index].copy_bytes +
+                                     bucket_work + boundary_work);
+      }
+      candidate.estimated_work += complement_work;
+    }
+    return candidate;
+  };
+
+  // Start from direct execution. Equal-cost ties prefer no final flip and no
+  // subtraction; the proxy intentionally does not assign fitted weights.
+  const bool initial_build_left =
+      boundary == SIZE_MAX ? query_left : legacy_build_left;
+  plan = initial_build_left ? make_plan(RangeQueryPath::ScanLeft, 0, left_end,
+                                        SIZE_MAX, !query_left)
+                            : make_plan(RangeQueryPath::ScanRight, right_begin,
+                                        buckets.size(), SIZE_MAX, query_left);
+  // For an interior term, only plans walking the same boundary side as the
+  // original scan are eligible. At the ends there may be no such prefix.
+  if (boundary != SIZE_MAX && !single_left && !single_right &&
+      (legacy_build_left ? index->prefixes.front().end_bucket > left_end
+                         : index->prefixes.back().end_bucket < right_begin)) {
+    return plan;
+  }
+  auto consider = [&](RangeQueryPlan candidate) {
+    if (!boundary_side_allowed(candidate)) {
+      return;
+    }
+    const auto penalty = [](const RangeQueryPlan &p) {
+      return static_cast<unsigned>(p.flip) +
+             static_cast<unsigned>(p.path == RangeQueryPath::PrefixSubtract);
+    };
+    if (candidate.estimated_work < plan.estimated_work ||
+        (candidate.estimated_work == plan.estimated_work &&
+         penalty(candidate) < penalty(plan))) {
+      plan = candidate;
+    }
+  };
+  consider(
+      make_plan(RangeQueryPath::ScanLeft, 0, left_end, SIZE_MAX, !query_left));
+  consider(make_plan(RangeQueryPath::ScanRight, right_begin, buckets.size(),
+                     SIZE_MAX, query_left));
+
+  // Try the closest prefixes first. Farther prefixes can still win when
+  // they are cheaper to copy, until the correction alone exceeds the best plan.
+  for (size_t i = index->prefixes.size(); i > 0; --i) {
+    const size_t end = index->prefixes[i - 1].end_bucket;
+    if (end > left_end) {
+      continue;
+    }
+    if (sum_work(end, left_end) + boundary_work > plan.estimated_work) {
+      break;
+    }
+    consider(make_plan(RangeQueryPath::PrefixAdd, end, left_end, i - 1,
+                       !query_left));
+  }
+  for (size_t i = 0; i < index->prefixes.size(); ++i) {
+    const size_t end = index->prefixes[i].end_bucket;
+    if (end < right_begin) {
+      continue;
+    }
+    if (sum_work(right_begin, end) + boundary_work > plan.estimated_work) {
+      break;
+    }
+    consider(make_plan(RangeQueryPath::PrefixSubtract, right_begin, end, i,
+                       !query_left));
+  }
+
+  if (boundary != SIZE_MAX && plan.path == RangeQueryPath::PrefixAdd) {
+    // A later prefix can use fewer buckets when it drops the entire boundary
+    // bucket and adds back the matching TERMS, just as the additive plan does.
+    const size_t add_buckets = plan.range_end - plan.range_begin;
+    for (size_t i = 0; i < index->prefixes.size(); ++i) {
+      const size_t end = index->prefixes[i].end_bucket;
+      if (end < right_begin) {
+        continue;
+      }
+      if (end - boundary >= add_buckets) {
+        break;
+      }
+      auto candidate = make_plan(RangeQueryPath::PrefixSubtractAddBoundary,
+                                 boundary, end, i, plan.flip);
+      const auto &prefix = index->prefixes[i];
+      if (candidate.estimated_work < plan.estimated_work &&
+          (prefix.batch_subtractable || prefix.runs_only)) {
+        plan = candidate;
+      }
+    }
+  }
+  return plan;
+}
+
+
+Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
+    const std::string &term, const RangeQueryPlan &plan,
+    const InvertedRangeCache *index) const {
+  const bool scan_left = plan.path == RangeQueryPath::ScanLeft;
+  bool scan_partial_bucket = false;
+  if (index && plan.prefix_index == SIZE_MAX &&
+      plan.boundary_bucket != SIZE_MAX) {
+    const auto &bucket = index->buckets[plan.boundary_bucket];
+    const bool single_term = scan_left
+                                 ? plan.left_inclusive && term == bucket.begin
+                                 : !plan.left_inclusive && term == bucket.end;
+    scan_partial_bucket = !single_term;
+  }
+
+  // The traditional scan already walks both iterators to a partial boundary.
+  // Keep using it when the planner did not find a cheaper prefix.
+  if (!index || scan_partial_bucket) {
+    auto result = scan_left ? scan_bitmap_lt(term, plan.left_inclusive)
+                            : scan_bitmap_gt(term, !plan.left_inclusive);
+    if (!result || !plan.flip) {
+      return result;
+    }
+    return flip_bitmap(result.value());
+  }
+
+  const bool subtract_terms = plan.path == RangeQueryPath::PrefixSubtract;
+  const bool subtract_ranges =
+      subtract_terms || plan.path == RangeQueryPath::PrefixSubtractAddBoundary;
+  const bool use_prefix = plan.prefix_index != SIZE_MAX;
+  InvertedRangeCache::BitmapPtr bitmap(
+      use_prefix
+          ? roaring_bitmap_copy(index->prefixes[plan.prefix_index].bitmap.get())
+          : roaring_bitmap_create());
+  if (!bitmap) {
+    return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                      "Failed to allocate range query bitmap"));
+  }
+  std::optional<InvertedPrefixCorrection> correction;
+  if (subtract_ranges && plan.range_end - plan.range_begin > 1 &&
+      index->prefixes[plan.prefix_index].batch_subtractable) {
+    correction.emplace(bitmap.get());
+  }
+  bool needs_repair = false;
+  InvertedRangePostingReader reader;
+  auto merge = [&](const rocksdb::Slice &value, bool subtract) {
+    if (correction) {
+      if (correction->merge(value.data(), value.size(), subtract)) {
+        return Status::OK();
+      }
+      if (auto status = correction->finish(); !status.ok()) {
+        return status;
+      }
+      correction.reset();
+    }
+    if (use_prefix && needs_repair && !value.empty() && value[0] != 0) {
+      // Point additions require repaired bitset cardinalities.
+      roaring_bitmap_repair_after_lazy(bitmap.get());
+      needs_repair = false;
+    }
+    const auto status =
+        use_prefix
+            ? reader.merge(value.data(), value.size(), bitmap.get(), subtract)
+            : InvertedIndexCodec::merge_or(value.data(), value.size(), true,
+                                           bitmap.get(), !plan.sparse_union);
+    if (!status.ok()) {
+      return status;
+    }
+    if (!subtract && value[0] == 0) {
+      needs_repair = true;
+    }
+    return status;
+  };
+
+  if (plan.range_begin < plan.range_end) {
+    std::unique_ptr<rocksdb::Iterator> ranges(
+        ctx_.db_->NewIterator(ctx_.read_opts_, cf_ranges_));
+    ranges->Seek(index->buckets[plan.range_begin].key);
+    for (size_t i = plan.range_begin; i < plan.range_end; ++i) {
+      if (!ranges->Valid() || ranges->key() != index->buckets[i].key) {
+        const auto read_status = ranges->status();
+        return tl::make_unexpected(
+            Status::InternalError("Failed to find expected range bucket: ",
+                                  read_status.ok() ? "unexpected end or key"
+                                                   : read_status.ToString()));
+      }
+      const auto value = ranges->value();
+      auto status = merge(value, subtract_ranges);
+      if (!status.ok()) {
+        return tl::make_unexpected(status);
+      }
+      ranges->Next();
+    }
+    if (auto read_status = ranges->status(); !read_status.ok()) {
+      return tl::make_unexpected(Status::InternalError(
+          "Failed to read range buckets: ", read_status.ToString()));
+    }
+  }
+
+  if (plan.boundary_bucket != SIZE_MAX) {
+    const auto &bucket = index->buckets[plan.boundary_bucket];
+    const bool boundary_left =
+        plan.path != RangeQueryPath::ScanRight && !subtract_terms;
+    const bool single_term = boundary_left
+                                 ? plan.left_inclusive && term == bucket.begin
+                                 : !plan.left_inclusive && term == bucket.end;
+    if (single_term) {
+      std::string value;
+      const auto read_status =
+          ctx_.db_->Get(ctx_.read_opts_, cf_terms_, term, &value);
+      if (!read_status.ok()) {
+        return tl::make_unexpected(Status::InternalError(
+            "Failed to read range boundary term: ", read_status.ToString()));
+      }
+      const auto status = merge(rocksdb::Slice(value), subtract_terms);
+      if (!status.ok()) {
+        return tl::make_unexpected(status);
+      }
+    } else {
+      std::unique_ptr<rocksdb::Iterator> terms(
+          ctx_.db_->NewIterator(ctx_.read_opts_, cf_terms_));
+      if (boundary_left) {
+        terms->Seek(bucket.begin);
+      } else {
+        terms->Seek(term);
+        if (plan.left_inclusive && terms->Valid() && terms->key() == term) {
+          terms->Next();
+        }
+      }
+      while (terms->Valid()) {
+        const auto key = terms->key();
+        if (cmp(key.data(), key.size(), bucket.end.data(), bucket.end.size()) >
+                0 ||
+            (boundary_left && !cmp_lt(key.data(), key.size(), term.data(),
+                                      term.size(), plan.left_inclusive))) {
+          break;
+        }
+        auto status = merge(terms->value(), subtract_terms);
+        if (!status.ok()) {
+          return tl::make_unexpected(status);
+        }
+        terms->Next();
+      }
+      if (auto read_status = terms->status(); !read_status.ok()) {
+        return tl::make_unexpected(Status::InternalError(
+            "Failed to read range boundary terms: ", read_status.ToString()));
+      }
+    }
+  }
+
+  if (correction) {
+    if (auto status = correction->finish(); !status.ok()) {
+      return tl::make_unexpected(status);
+    }
+  }
+  // An exact cached boundary needs only a bitmap copy. Repair cardinality
+  // only when lazy OR was used.
+  if (needs_repair) {
+    roaring_bitmap_repair_after_lazy(bitmap.get());
+  }
+  if (plan.flip) {
+    flip_bitmap(bitmap.get());
+  }
+  return bitmap.release();
+}
+
+
+Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_lt(
+    const std::string &term, bool include_eq) const {
   Status s = Status::OK();
   roaring_bitmap_t *bitmap = roaring_bitmap_create();
   if (!bitmap) {
     LOG_ERROR("Failed to create bitmap");
-    return tl::make_unexpected(Status::InternalError());
+    return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                      "Failed to allocate range scan bitmap"));
   }
   AILEGO_DEFER([&]() {
     if (!s.ok()) {
@@ -242,7 +617,12 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_lt(
   iter_point = ctx_.db_->NewIterator(ctx_.read_opts_, cf_terms_);
   iter_point->SeekToFirst();
   AILEGO_DEFER([&]() { delete iter_point; });
-  if (sealed_ && cf_ranges_) {
+  if (auto read_status = iter_point->status(); !read_status.ok()) {
+    s = Status::InternalError("Failed to seek to the first term: ",
+                              read_status.ToString());
+    return tl::make_unexpected(s);
+  }
+  if (is_sealed() && cf_ranges_) {
     iter_range = ctx_.db_->NewIterator(ctx_.read_opts_, cf_ranges_);
     iter_range->SeekToFirst();
   } else {
@@ -257,7 +637,8 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_lt(
   bool lt;  // True if the current range or term is "less than" the search term
 
   // Process pre-aggregated range entries and merge matching bitmaps
-  if (iter_range && iter_range->Valid()) {
+  if (iter_range) {
+    const bool has_ranges = iter_range->Valid();
     std::optional<std::string> point_seek_start_pos;
     // 1. Merge ranges where the end boundary is less than the search term
     while (iter_range->Valid()) {
@@ -280,6 +661,11 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_lt(
       }
       iter_range->Next();
     }
+    if (auto read_status = iter_range->status(); !read_status.ok()) {
+      s = Status::InternalError("Failed to read range buckets: ",
+                                read_status.ToString());
+      return tl::make_unexpected(s);
+    }
     // 2. Change the start position of the point iterator
     if (point_seek_start_pos) {
       iter_point->Seek(*point_seek_start_pos);
@@ -292,7 +678,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_lt(
         s = Status::InternalError();
         return tl::make_unexpected(s);
       }
-    } else {
+    } else if (has_ranges) {
       iter_point->SeekToLast();
     }
   }
@@ -313,36 +699,24 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_lt(
     iter_point->Next();
   }
 
+  if (auto read_status = iter_point->status(); !read_status.ok()) {
+    s = Status::InternalError("Failed to read range terms: ",
+                              read_status.ToString());
+    return tl::make_unexpected(s);
+  }
   roaring_bitmap_repair_after_lazy(bitmap);
   return bitmap;
 }
 
 
-Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_gt(
+Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_gt(
     const std::string &term, bool include_eq) const {
-  if (field_.element_data_type() == DataType::BOOL) {
-    LOG_ERROR("Bool type is not supported for range query");
-    return tl::make_unexpected(Status::InternalError());
-  }
-
-  // For range queries that match most values, it's more efficient to compute
-  // the result by getting the complement and flipping bits.
-  if (range_covers_most_values(term, CompareOp::GT)) {
-    auto ret = get_bitmap_lt(term, !include_eq);
-    if (ret) {
-      ret = flip_bitmap(ret.value());
-    } else {
-      LOG_ERROR("Failed to retrieve range bitmap for term[%s] from %s",
-                term.c_str(), id().c_str());
-    }
-    return ret;
-  }
-
   Status s = Status::OK();
   roaring_bitmap_t *bitmap = roaring_bitmap_create();
   if (!bitmap) {
     LOG_ERROR("Failed to create bitmap");
-    return tl::make_unexpected(Status::InternalError());
+    return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                      "Failed to allocate range scan bitmap"));
   }
   AILEGO_DEFER([&]() {
     if (!s.ok()) {
@@ -353,7 +727,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_gt(
   rocksdb::Iterator *iter_point, *iter_range;
   iter_point = ctx_.db_->NewIterator(ctx_.read_opts_, cf_terms_);
   AILEGO_DEFER([&]() { delete iter_point; });
-  if (sealed_ && cf_ranges_) {
+  if (is_sealed() && cf_ranges_) {
     iter_range = ctx_.db_->NewIterator(ctx_.read_opts_, cf_ranges_);
   } else {
     iter_range = nullptr;
@@ -400,6 +774,11 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_gt(
       }
       iter_range->Next();
     }
+    if (auto read_status = iter_range->status(); !read_status.ok()) {
+      s = Status::InternalError("Failed to read range buckets: ",
+                                read_status.ToString());
+      return tl::make_unexpected(s);
+    }
   }
 
   // Process individual point entries
@@ -424,6 +803,11 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_gt(
     iter_point->Next();
   }
 
+  if (auto read_status = iter_point->status(); !read_status.ok()) {
+    s = Status::InternalError("Failed to read range terms: ",
+                              read_status.ToString());
+    return tl::make_unexpected(s);
+  }
   roaring_bitmap_repair_after_lazy(bitmap);
   return bitmap;
 }
@@ -695,7 +1079,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_null() const {
 
 
 Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_non_null() const {
-  if (sealed_) {
+  if (is_sealed()) {
     roaring_bitmap_t *bitmap = null_bitmap_.copy();
     roaring_bitmap_flip_inplace(bitmap, 0, max_id_ + 1);
     return bitmap;
@@ -749,20 +1133,11 @@ InvertedSearchResult::Ptr InvertedColumnIndexer::search(
       bitmap_res = get_bitmap_ne(encoded_value);
       break;
     }
-    case CompareOp::LT: {
-      bitmap_res = get_bitmap_lt(encoded_value, false);
-      break;
-    }
-    case CompareOp::LE: {
-      bitmap_res = get_bitmap_lt(encoded_value, true);
-      break;
-    }
-    case CompareOp::GT: {
-      bitmap_res = get_bitmap_gt(encoded_value, false);
-      break;
-    }
+    case CompareOp::LT:
+    case CompareOp::LE:
+    case CompareOp::GT:
     case CompareOp::GE: {
-      bitmap_res = get_bitmap_gt(encoded_value, true);
+      bitmap_res = search_range(encoded_value, op);
       break;
     }
     case CompareOp::LIKE: {
@@ -922,7 +1297,7 @@ Status InvertedColumnIndexer::evaluate_ratio(const std::string &value,
     return Status::PermissionDenied();
   }
 
-  if (sealed_ && doc_range_stat_) {
+  if (is_sealed() && doc_range_stat_) {
     std::string encoded_value = encode(value);
     doc_range_stat_->evaluate_ratio(encoded_value, op, total_size, range_size);
   } else {
@@ -942,7 +1317,7 @@ inline Status InvertedColumnIndexer::estimate_range_ratio(
     return Status::PermissionDenied();
   }
 
-  if (sealed_ && doc_range_stat_) {
+  if (is_sealed() && doc_range_stat_) {
     doc_range_stat_->evaluate_ratio(term, op, total_count, matching_count);
   } else {
     *matching_count = 0;
@@ -958,7 +1333,7 @@ inline bool InvertedColumnIndexer::range_covers_most_values(
 
   // Estimation is only available for sealed indexes as they have the cumulative
   // distribution index.
-  if (!sealed_) {
+  if (!is_sealed()) {
     return false;
   }
 
