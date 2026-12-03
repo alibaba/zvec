@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -24,12 +25,68 @@
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/cluster/holder_cluster.h"
 #include "algorithm/cluster/turbo_kmeans_context.h"
+#include "metric/metric_params.h"
+#include "quantizer/record_quantizer.h"
 #include "zvec/core/framework/index_framework.h"
 
 using namespace zvec::core;
 using namespace zvec::ailego;
 
 namespace {
+
+TEST(OptKmeansCluster, RotatedInt8CentroidUsesDecodedCoordinates) {
+  constexpr size_t dim = 64;
+  constexpr size_t count = 32;
+  constexpr size_t record_size = dim + 4 * sizeof(float) + sizeof(int32_t);
+  IndexMeta meta(IndexMeta::DT_INT8, record_size);
+  Params metric_params;
+  metric_params.set(QUANTIZED_INTEGER_METRIC_ORIGIN_METRIC_NAME,
+                    "SquaredEuclidean");
+  meta.set_metric("QuantizedInteger", 0, metric_params);
+  auto features = std::make_shared<CompactIndexFeatures>(meta);
+  std::array<double, dim> sum{};
+  for (size_t id = 0; id < count; ++id) {
+    std::array<float, dim> row;
+    for (size_t j = 0; j < dim; ++j) row[j] = id + j;
+    // A fixed quarter-turn keeps the original input reproducible.
+    std::swap(row[0], row[32]);
+    row[0] = -row[0];
+    std::array<int8_t, record_size> record;
+    RecordQuantizer::quantize_record(row.data(), dim, meta.data_type(), true,
+                                     record.data());
+    features->emplace(record.data());
+    RecordQuantizer::unquantize_record(record.data(), dim, meta.data_type(),
+                                       row.data());
+    for (size_t j = 0; j < dim; ++j) sum[j] += row[j];
+  }
+
+  auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
+  ASSERT_NE(nullptr, cluster);
+  ASSERT_EQ(0, cluster->init(meta, {}));
+  ASSERT_EQ(0, cluster->mount(features));
+  cluster->suggest(1);
+  IndexCluster::CentroidList centroids;
+  ASSERT_EQ(0, cluster->cluster(centroids));
+  ASSERT_EQ(1u, centroids.size());
+  ASSERT_EQ(meta.element_size(), centroids.front().size());
+  ASSERT_EQ(count, centroids.front().follows());
+
+  auto metric = IndexFactory::CreateMetric(meta.metric_name());
+  ASSERT_NE(nullptr, metric);
+  ASSERT_EQ(0, metric->init(meta, metric_params));
+  std::array<float, dim> mean;
+  for (size_t j = 0; j < dim; ++j) mean[j] = sum[j] / count;
+  std::array<int8_t, record_size> expected;
+  RecordQuantizer::quantize_record(mean.data(), dim, meta.data_type(), true,
+                                   expected.data());
+  float expected_score, score;
+  const auto distance = metric->distance();
+  distance(expected.data(), features->element(0), meta.dimension(),
+           &expected_score);
+  distance(centroids.front().feature(), features->element(0), meta.dimension(),
+           &score);
+  EXPECT_NEAR(expected_score, score, 1e-2f);
+}
 
 // Generate vectors on demand in one reused, deliberately unaligned buffer.
 // There is no backing full corpus whose pointers the streaming path can retain.

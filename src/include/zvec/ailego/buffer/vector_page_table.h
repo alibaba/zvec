@@ -824,6 +824,10 @@ class ZVEC_AILEGO_API VecBufferPool {
 
   //! Write metadata without cache admission.
   int write_meta(size_t offset, size_t length, const char *buffer);
+  //! Report the persisted prefix, even when subsequent error logging throws.
+  //! SIZE_MAX means the underlying write threw before returning a byte count.
+  int write_meta(size_t offset, size_t length, const char *buffer,
+                 size_t *written);
 
   //! Exclude an unaligned directory from data writeback. Register before
   //! exposing its data pages, and remove only an unpublished directory.
@@ -843,6 +847,14 @@ class ZVEC_AILEGO_API VecBufferPool {
   //! The caller must keep the removed range inaccessible to page users.
   bool truncate_unused_tail(size_t new_size);
 
+  //! Reconcile a tail already trimmed by another opener under the file lock.
+  bool sync_backing_file_tail(size_t committed_end);
+
+  //! Publish the directory's extent, excluding physical host-page padding.
+  void set_committed_end(size_t end) {
+    committed_end_.store(end, std::memory_order_release);
+  }
+
   bool writable() const {
     return writable_;
   }
@@ -852,8 +864,11 @@ class ZVEC_AILEGO_API VecBufferPool {
   }
 
   size_t file_size() const {
-    return file_size_;
+    return file_size_.load(std::memory_order_acquire);
   }
+
+  //! End of readable data, excluding removable host-page padding.
+  size_t readable_file_end() const;
 
   //! The backing file remains available when the budget cannot fit a cache.
   bool cache_enabled() const {
@@ -930,6 +945,8 @@ class ZVEC_AILEGO_API VecBufferPool {
   }
 
  private:
+  bool shrink_unused_tail(size_t new_size, bool already_truncated);
+
   friend class VecBufferPoolHandle;
   friend struct VecBufferPoolAioTestPeer;
   friend struct VecBufferPoolTestPeer;
@@ -995,9 +1012,10 @@ class ZVEC_AILEGO_API VecBufferPool {
 
   int fd_;       // page-data channel: O_DIRECT or F_NOCACHE when supported
   int meta_fd_;  // metadata channel: always buffered IO
-  size_t file_size_;
-  size_t initial_file_size_;  // Newly extended pages without metadata can
-                              // skip pread on first load (content is zeros).
+  std::atomic<size_t> file_size_{0};
+  std::atomic<size_t> committed_end_{(std::numeric_limits<size_t>::max)()};
+  // Newly extended pages without metadata can skip pread on first load.
+  std::atomic<size_t> initial_file_size_{0};
   std::string file_name_;
   bool writable_{false};
   bool direct_io_enabled_{false};

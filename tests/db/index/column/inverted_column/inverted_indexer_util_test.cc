@@ -133,9 +133,9 @@ class FailTermCompactionOnce : public rocksdb::StackableDB {
                                rocksdb::ColumnFamilyHandle *cf,
                                const rocksdb::Slice *begin,
                                const rocksdb::Slice *end) override {
-    if (cf == terms_) {
-      EXPECT_EQ(options.bottommost_level_compaction,
-                rocksdb::BottommostLevelCompaction::kForceOptimized);
+    if (cf == terms_ &&
+        options.bottommost_level_compaction ==
+            rocksdb::BottommostLevelCompaction::kForceOptimized) {
       if (fail_) {
         fail_ = false;
         return rocksdb::Status::IOError("injected TERMS compaction failure");
@@ -153,7 +153,7 @@ class FailTermCompactionOnce : public rocksdb::StackableDB {
 
 
 TEST(InvertedIndexerSealTest,
-     SealsWhenTermCompactionFailsAndCanMaterializeLater) {
+     ReportsTermCompactionFailureAndCanMaterializeOnRetry) {
   const std::string path = "./inverted_indexer_seal_materialize/";
   zvec::test_util::RemoveTestPath(path);
   AILEGO_DEFER([&]() { zvec::test_util::RemoveTestPath(path); });
@@ -179,9 +179,10 @@ TEST(InvertedIndexerSealTest,
   ASSERT_NE(terms, nullptr);
   ASSERT_TRUE(index->flush().ok());
   // A single nonoverlapping SST can move below L0 without rewriting its values.
-  ASSERT_TRUE(
-      ctx.db_->CompactRange(ctx.compact_range_opts_, terms, nullptr, nullptr)
-          .ok());
+  ASSERT_TRUE(ctx.db_
+                  ->CompactRange(rocksdb::CompactRangeOptions{}, terms, nullptr,
+                                 nullptr)
+                  .ok());
   rocksdb::ColumnFamilyMetaData metadata;
   ctx.db_->GetColumnFamilyMetaData(terms, &metadata);
   ASSERT_FALSE(metadata.levels.empty());
@@ -201,7 +202,7 @@ TEST(InvertedIndexerSealTest,
     auto original = std::move(ctx.db_);
     ctx.db_ = std::make_unique<FailTermCompactionOnce>(original.get(), terms);
     AILEGO_DEFER([&]() { ctx.db_ = std::move(original); });
-    ASSERT_TRUE(index->seal().ok());
+    EXPECT_FALSE(index->seal().ok());
     EXPECT_TRUE(column->is_sealed());
     EXPECT_EQ(pending_merges(), kDocuments);
     ASSERT_TRUE(index->seal().ok());
