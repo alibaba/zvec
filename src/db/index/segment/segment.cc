@@ -2403,9 +2403,18 @@ Status SegmentImpl::flush() {
 }
 
 Status SegmentImpl::sync_wal() {
-  std::shared_lock lock(seg_mtx_);
   CHECK_SEGMENT_READONLY_RETURN_STATUS;
-  if (wal_file_ && wal_file_->flush() != 0) {
+  WalFilePtr wal;
+  uint64_t target;
+  {
+    std::shared_lock lock(seg_mtx_);
+    wal = wal_file_;
+    if (!wal) {
+      return Status::OK();
+    }
+    target = wal->last_sequence();
+  }
+  if (wal->sync(target) != 0) {
     return Status::InternalError("Failed to sync WAL for segment ", id());
   }
   return Status::OK();

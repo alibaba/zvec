@@ -555,8 +555,12 @@ Status CollectionImpl::sync_wal() {
   std::shared_lock schema_lock(schema_handle_mtx_);
   CHECK_DESTROY_RETURN_STATUS(destroyed_, false);
   CHECK_CLOSED_RETURN_STATUS(closed_, false);
-  std::shared_lock write_lock(write_mtx_);
-  return writing_segment_->sync_wal();
+  Segment::Ptr segment;
+  {
+    std::shared_lock write_lock(write_mtx_);
+    segment = writing_segment_;
+  }
+  return segment->sync_wal();
 }
 
 Status CollectionImpl::flush_unsafe() {

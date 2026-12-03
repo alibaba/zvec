@@ -288,13 +288,19 @@ TEST_F(CrashRecoveryTest, OptimizeAfterCrashRecoveryPersistsReplayedData) {
         writer_options.wal_sync_interval_ms_ = 0;
         auto created = Collection::CreateAndOpen(
             dir_path, *CreateTestSchema(collection_name), writer_options);
-        if (!created) std::_Exit(1);
+        if (!created) {
+          std::_Exit(1);
+        }
         // Leave one manually synced record and one pending record in the WAL.
         for (int i = 0; i < 2; ++i) {
           std::vector<Doc> docs{CreateTestDoc(i, 0)};
           auto written = (*created)->insert(docs);
-          if (!written || !written->at(0).ok()) std::_Exit(2);
-          if (i == 0 && !(*created)->sync_wal().ok()) std::_Exit(3);
+          if (!written || !written->at(0).ok()) {
+            std::_Exit(2);
+          }
+          if (i == 0 && !(*created)->sync_wal().ok()) {
+            std::_Exit(3);
+          }
         }
         std::_Exit(0);
       },

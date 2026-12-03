@@ -111,6 +111,9 @@ class CollectionOption:
             Default is False.
         enable_mmap (bool): Whether to use memory-mapped I/O for data files.
             Default is True.
+        wal_sync_interval_ms (int): Periodic WAL fsync interval in milliseconds.
+            Zero disables periodic fsync. Positive values enable it. Ignored when
+            read_only=True. Default is 1000 (1 second).
 
     Examples:
         >>> opt = CollectionOption(read_only=True, enable_mmap=False)
@@ -133,8 +136,8 @@ class CollectionOption:
                 Defaults to False.
             enable_mmap (bool, optional): Enable memory-mapped I/O.
                 Defaults to True.
-            wal_sync_interval_ms (int, optional): Milliseconds between WAL syncs.
-                Defaults to 1000. Zero disables periodic sync.
+            wal_sync_interval_ms (int, optional): Periodic WAL fsync interval in
+                milliseconds. 0 disables periodic fsync. Defaults to 1000.
         """
 
     def __repr__(self) -> str: ...
@@ -1427,6 +1430,10 @@ class SegmentOption:
         """
         bool: Whether the segment is read-only.
         """
+
+    @property
+    def wal_sync_interval_ms(self) -> int:
+        """WAL sync interval inherited from the collection."""
 
 class QuantizerParam:
     """

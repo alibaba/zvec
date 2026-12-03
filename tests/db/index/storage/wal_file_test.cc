@@ -75,7 +75,9 @@ class ObservedWal : public LocalWalFile {
 
  protected:
   bool sync_contents() override {
-    if (before_sync) before_sync();
+    if (before_sync) {
+      before_sync();
+    }
     const bool ok = !fail && LocalWalFile::sync_contents();
     std::lock_guard lock(mutex_);
     ++calls;
@@ -143,6 +145,75 @@ TEST_F(WalFileTest, AppendDuringSyncNeedsAnotherSync) {
   resume.set_value();
   EXPECT_EQ(0, wal.flush());
   EXPECT_EQ(2u, wal.calls.load());
+}
+
+TEST_F(WalFileTest, WaiterDoesNotSyncWritesAfterItsTarget) {
+  std::promise<void> started;
+  std::promise<void> resume;
+  auto resume_signal = resume.get_future();
+  ObservedWal wal("./data.wal.group");
+  wal.before_sync = [&] {
+    if (wal.calls == 0) {
+      started.set_value();
+      EXPECT_EQ(resume_signal.wait_for(std::chrono::seconds(5)),
+                std::future_status::ready);
+    }
+  };
+  ASSERT_EQ(0, wal.open(WalOptions{0, true, false, 0}));
+  ASSERT_EQ(0, wal.append("first"));
+  auto leader = std::async(std::launch::async, [&] { return wal.flush(); });
+  ASSERT_EQ(started.get_future().wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+  const auto target = wal.last_sequence();
+  auto waiter = std::async(std::launch::async,
+                           [&wal, target] { return wal.sync(target); });
+  EXPECT_EQ(0, wal.append("second"));
+  resume.set_value();
+  EXPECT_EQ(0, leader.get());
+  EXPECT_EQ(0, waiter.get());
+  EXPECT_EQ(1u, wal.calls.load());
+  EXPECT_EQ(0, wal.flush());
+  EXPECT_EQ(2u, wal.calls.load());
+}
+
+TEST_F(WalFileTest, PinnedWalAcknowledgesOnlySuccessfullySyncedRecords) {
+  const std::string path = "./data.wal.retired";
+  auto writer = WalFile::Create(path);
+  ASSERT_EQ(0, writer->open(WalOptions{0, true}));
+  ASSERT_EQ(0, writer->append("old"));
+  // Pause a caller after it releases the segment lock with this WAL and target.
+  auto pinned = writer;
+  const auto target = pinned->last_sequence();
+  ASSERT_EQ(0, writer->flush());
+  ASSERT_EQ(0, writer->remove());
+  writer = WalFile::Create(path);
+  ASSERT_EQ(0, writer->open(WalOptions{0, true}));
+  ASSERT_EQ(0, writer->append("new"));
+  const auto before = LocalWalFile::TotalSyncCount();
+  EXPECT_EQ(0, pinned->sync(target));
+  EXPECT_EQ(before, LocalWalFile::TotalSyncCount());
+  ASSERT_EQ(0, writer->flush());
+  EXPECT_EQ(before + 1, LocalWalFile::TotalSyncCount());
+
+  ObservedWal failed("./data.wal.retire_failure");
+  ASSERT_EQ(0, failed.open(WalOptions{1, true}));
+  failed.fail = true;
+  EXPECT_NE(0, failed.append("threshold sync fails"));
+  const auto failed_target = failed.last_sequence();
+  EXPECT_NE(0, failed.remove());
+  EXPECT_NE(0, failed.sync(failed_target));
+  EXPECT_TRUE(FileHelper::FileExists("./data.wal.retire_failure"));
+}
+
+TEST_F(WalFileTest, ReopenedDirtyWalCanSyncWithTimerDisabled) {
+  ObservedWal wal("./data.wal.reopen_manual");
+  ASSERT_EQ(0, wal.open(WalOptions{0, true}));
+  ASSERT_EQ(0, wal.append("record"));
+  ASSERT_EQ(0, wal.close());
+  ASSERT_EQ(0, wal.open(WalOptions{}));
+  EXPECT_EQ(0u, wal.calls.load());
+  EXPECT_EQ(0, wal.sync(wal.last_sequence()));
+  EXPECT_EQ(1u, wal.calls.load());
 }
 
 TEST_F(WalFileTest, ReadOnlyRejectsWritesAndPreservesRecords) {

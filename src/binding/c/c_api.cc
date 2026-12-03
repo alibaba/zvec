@@ -1228,7 +1228,9 @@ zvec_error_code_t zvec_collection_options_set_wal_sync_interval_ms(
 
 uint32_t zvec_collection_options_get_wal_sync_interval_ms(
     const zvec_collection_options_t *options) {
-  if (!options) return zvec::DEFAULT_WAL_SYNC_INTERVAL_MS;
+  if (!options) {
+    return zvec::DEFAULT_WAL_SYNC_INTERVAL_MS;
+  }
   auto *ptr = reinterpret_cast<const zvec::CollectionOptions *>(options);
   return ptr->wal_sync_interval_ms_;
 }

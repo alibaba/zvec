@@ -27,6 +27,8 @@
 
 namespace zvec {
 
+std::atomic<uint64_t> LocalWalFile::total_sync_count_{0};
+
 int LocalWalFile::append(std::string &&data) {
   WalRecord record;
   record.length_ = data.size();
@@ -36,7 +38,9 @@ int LocalWalFile::append(std::string &&data) {
 
   std::unique_lock lock(file_mutex_);
   CHECK_STATUS(read_only_, false);
-  if (sync_failed_ || stopping_) return -1;
+  if (sync_failed_ || stopping_) {
+    return -1;
+  }
   if (write_record(record) < 0) {
     sync_failed_ = true;
     wakeup_.notify_all();
@@ -47,12 +51,13 @@ int LocalWalFile::append(std::string &&data) {
   ++appended_;
   if (interval_.count() && deadline_ == Clock::time_point::max()) {
     deadline_ = Clock::now() + interval_;
-    wakeup_.notify_one();
+    wakeup_.notify_all();
   }
   // A zero document threshold disables count-based sync.
   if (max_docs_wal_flush_ && appended_ - synced_ >= max_docs_wal_flush_) {
+    const auto target = appended_;
     lock.unlock();
-    return flush();
+    return sync(target);
   }
   return 0;
 }
@@ -123,8 +128,11 @@ int LocalWalFile::open(const WalOptions &wal_option) {
   appended_ = !wal_option.create_new && has_record() ? 1 : 0;
   synced_ = 0;
   stopping_ = false;
+  removed_ = false;
   sync_failed_ = false;
-  deadline_ = appended_ ? Clock::now() + interval_ : Clock::time_point::max();
+  deadline_ = !read_only_ && interval_.count() && appended_
+                  ? Clock::now() + interval_
+                  : Clock::time_point::max();
   opened_ = true;
   if (!read_only_ && interval_.count()) {
     try {
@@ -141,28 +149,45 @@ int LocalWalFile::open(const WalOptions &wal_option) {
 }
 
 int LocalWalFile::close() {
-  {
-    std::lock_guard lock(file_mutex_);
-    CHECK_STATUS(opened_, true);
-    if (stopping_) return -1;
-    stopping_ = true;
-    wakeup_.notify_all();
-  }
-  if (worker_.joinable()) worker_.join();
-  std::lock_guard sync_lock(sync_mutex_);
-  std::lock_guard lock(file_mutex_);
-  file_.close();
-  WLOG_INFO("Wal close success");
-  opened_ = false;
-  return sync_failed_ ? -1 : 0;
+  return close_file(false);
 }
 
 int LocalWalFile::remove() {
-  CHECK_STATUS(read_only_, false);
-  if (opened_ && close() != 0) return -1;
-  if (sync_failed_) return -1;
-  if (FileHelper::FileExists(wal_path_)) {
-    if (!FileHelper::RemoveFile(wal_path_)) return -1;
+  return close_file(true);
+}
+
+int LocalWalFile::close_file(bool remove_file) {
+  {
+    std::lock_guard lock(file_mutex_);
+    if (remove_file && removed_) {
+      return 0;
+    }
+    if ((remove_file && read_only_) || (!remove_file && !opened_) ||
+        (opened_ && stopping_)) {
+      return -1;
+    }
+    stopping_ = true;
+    wakeup_.notify_all();
+  }
+  if (worker_.joinable()) {
+    worker_.join();
+  }
+  std::unique_lock lock(file_mutex_);
+  wakeup_.wait(lock, [this] { return !syncing_; });
+  if (opened_) {
+    file_.close();
+    opened_ = false;
+    WLOG_INFO("Wal close success");
+  }
+  if (sync_failed_) {
+    return -1;
+  }
+  if (remove_file) {
+    if (FileHelper::FileExists(wal_path_) &&
+        !FileHelper::RemoveFile(wal_path_)) {
+      return -1;
+    }
+    removed_ = true;
     WLOG_INFO("Wal remove success.");
   }
   return 0;
@@ -171,7 +196,9 @@ int LocalWalFile::remove() {
 bool LocalWalFile::sync_contents() {
   while (!file_.flush()) {
 #ifndef _WIN32
-    if (errno == EINTR) continue;
+    if (errno == EINTR) {
+      continue;
+    }
 #endif
     return false;
   }
@@ -179,25 +206,43 @@ bool LocalWalFile::sync_contents() {
 }
 
 int LocalWalFile::flush() {
-  std::lock_guard sync_lock(sync_mutex_);
   std::unique_lock lock(file_mutex_);
   CHECK_STATUS(opened_, true);
-  CHECK_STATUS(read_only_, false);
-  if (sync_failed_) return -1;
   const auto target = appended_;
-  if (target == synced_) return 0;
+  lock.unlock();
+  return sync(target);
+}
+
+int LocalWalFile::sync(uint64_t target) {
+  std::unique_lock lock(file_mutex_);
+  wakeup_.wait(lock,
+               [&] { return !syncing_ || synced_ >= target || sync_failed_; });
+  if (sync_failed_ || read_only_ || (!opened_ && !removed_)) {
+    return -1;
+  }
+  // A pinned, retired handle can still acknowledge a previously synced prefix.
+  if (synced_ >= target) {
+    return 0;
+  }
+  if (!opened_ || target > appended_) {
+    return -1;
+  }
+  const auto before_sync = appended_;
+  syncing_ = true;
   // Appends during I/O start their own deadline. Only acknowledge this prefix.
   deadline_ = Clock::time_point::max();
   lock.unlock();
   const bool ok = sync_contents();
   lock.lock();
+  syncing_ = false;
+  wakeup_.notify_all();
   if (!ok || sync_failed_) {
     sync_failed_ = true;
-    wakeup_.notify_all();
     WLOG_ERROR("WAL sync failed: %s", wal_path_.c_str());
     return -1;
   }
-  synced_ = target;
+  synced_ = before_sync;
+  total_sync_count_.fetch_add(1, std::memory_order_relaxed);
   return 0;
 }
 
@@ -210,8 +255,9 @@ void LocalWalFile::sync_loop() {
       const auto deadline = deadline_;
       wakeup_.wait_until(lock, deadline);
     } else {
+      const auto target = appended_;
       lock.unlock();
-      flush();
+      sync(target);
       lock.lock();
     }
   }

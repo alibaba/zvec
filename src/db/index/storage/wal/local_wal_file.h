@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -67,6 +68,16 @@ class LocalWalFile : public WalFile {
 
   int flush() override;
 
+  uint64_t last_sequence() const override {
+    std::lock_guard lock(file_mutex_);
+    return appended_;
+  }
+  int sync(uint64_t target) override;
+
+  static uint64_t TotalSyncCount() {
+    return total_sync_count_.load(std::memory_order_relaxed);
+  }
+
   int remove() override;
 
   bool has_record() override {
@@ -80,6 +91,7 @@ class LocalWalFile : public WalFile {
   int write_record(WalRecord &record);
   int read_record(WalRecord &record);
   void sync_loop();
+  int close_file(bool remove_file);
 
  private:
   ailego::File file_;
@@ -88,7 +100,7 @@ class LocalWalFile : public WalFile {
 
  private:
   std::string wal_path_{};
-  std::mutex file_mutex_;
+  mutable std::mutex file_mutex_;
   uint32_t max_docs_wal_flush_{0};
   uint64_t appended_{0};
   uint64_t synced_{0};
@@ -97,7 +109,9 @@ class LocalWalFile : public WalFile {
   using Clock = std::chrono::steady_clock;
   Clock::time_point deadline_{Clock::time_point::max()};
   std::condition_variable wakeup_;
-  std::mutex sync_mutex_;
+  static std::atomic<uint64_t> total_sync_count_;
+  bool syncing_{false};
+  bool removed_{false};
   std::thread worker_;
   bool stopping_{false};
   WalHeader header_;
