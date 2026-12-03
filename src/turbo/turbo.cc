@@ -33,8 +33,6 @@
 #include "avx2/record_quantized_int8/cosine.h"
 #include "avx2/record_quantized_int8/inner_product.h"
 #include "avx2/record_quantized_int8/squared_euclidean.h"
-#include "avx2/rotate/fht/fht.h"
-#include "avx2/rotate/opq/opq.h"
 #include "avx512/fp16/cosine.h"
 #include "avx512/fp16/inner_product.h"
 #include "avx512/fp16/squared_euclidean.h"
@@ -52,8 +50,6 @@
 #include "avx512/record_quantized_int8/cosine.h"
 #include "avx512/record_quantized_int8/inner_product.h"
 #include "avx512/record_quantized_int8/squared_euclidean.h"
-#include "avx512/rotate/fht/fht.h"
-#include "avx512/rotate/opq/opq.h"
 #include "avx512_fp16/fp16/inner_product.h"
 #include "avx512_vnni/fp16/squared_euclidean.h"
 #include "avx512_vnni/raw_uint8/squared_euclidean.h"
@@ -84,7 +80,6 @@
 #include "neon/record_quantized_int8/cosine.h"
 #include "neon/record_quantized_int8/inner_product.h"
 #include "neon/record_quantized_int8/squared_euclidean.h"
-#include "neon/rotate/fht/fht.h"
 #include "neon_fp16/fp16/cosine.h"
 #include "neon_fp16/fp16/inner_product.h"
 #include "neon_fp16/fp16/squared_euclidean.h"
@@ -105,14 +100,19 @@
 #include "scalar/record_quantized_int8/cosine.h"
 #include "scalar/record_quantized_int8/inner_product.h"
 #include "scalar/record_quantized_int8/squared_euclidean.h"
-#include "scalar/rotate/fht/fht.h"
-#include "scalar/rotate/opq/opq.h"
 #include "sse2/fp16/distance.h"
 #include "sse2/fp32/distance.h"
 #include "sse2/raw_int8/distance.h"
 #include "sse2/record_quantized_int4/distance.h"
 #include "sse2/record_quantized_int8/distance.h"
-#include "sse2/rotate/fht/fht.h"
+#include "turbo/rotate/avx2/fht/fht.h"
+#include "turbo/rotate/avx2/opq/opq.h"
+#include "turbo/rotate/avx512/fht/fht.h"
+#include "turbo/rotate/avx512/opq/opq.h"
+#include "turbo/rotate/neon/fht/fht.h"
+#include "turbo/rotate/scalar/fht/fht.h"
+#include "turbo/rotate/scalar/opq/opq.h"
+#include "turbo/rotate/sse2/fht/fht.h"
 
 namespace zvec::turbo {
 
@@ -136,10 +136,7 @@ static bool CpuSupports(CpuArchType arch) {
     case CpuArchType::kAVX512VNNI:
       return flags.AVX512_VNNI;
     case CpuArchType::kAVX512FP16:
-      // CPUID says the CPU can run FP16 instructions; the extra call checks
-      // that the FP16 kernels were actually compiled in (needs GCC >= 12 /
-      // Clang >= 14), otherwise they are no-op stubs. See
-      // avx512_fp16/fp16/inner_product.h.
+      // Check runtime FP16 support and whether this build includes the kernels.
       return flags.AVX512F && flags.AVX512_FP16 &&
              avx512_fp16::fp16_distance_kernels_available();
     case CpuArchType::kNEON:
@@ -872,14 +869,17 @@ CodebookKernels get_pq_kernels(DataType data_type, QuantizeType quantize_type,
 
 RotatorKernels get_rotator_kernels(RotateType rotate_type,
                                    CpuArchType cpu_arch_type) {
+  const auto &flags = ailego::internal::CpuFeatures::static_flags_;
+  const bool use_avx512 = IsArchMatch(cpu_arch_type, CpuArchType::kAVX512) &&
+                          flags.supports_avx512_target();
+  const bool use_avx2 = IsArchMatch(cpu_arch_type, CpuArchType::kAVX2) &&
+                        flags.supports_avx2_target() && flags.FMA && flags.F16C;
   switch (rotate_type) {
     case RotateType::kFht: {
-      if (CpuSupports(CpuArchType::kAVX512) &&
-          IsArchMatch(cpu_arch_type, CpuArchType::kAVX512)) {
+      if (use_avx512) {
         return {avx512::fht_rotate_avx512, avx512::fht_unrotate_avx512};
       }
-      if (CpuSupports(CpuArchType::kAVX2) &&
-          IsArchMatch(cpu_arch_type, CpuArchType::kAVX2)) {
+      if (use_avx2) {
         return {avx2::fht_rotate_avx2, avx2::fht_unrotate_avx2};
       }
       if (CpuSupports(CpuArchType::kSSE2) &&
@@ -896,12 +896,10 @@ RotatorKernels get_rotator_kernels(RotateType rotate_type,
     case RotateType::kOpq: {
       // Dense orthogonal matrix: rotate = R * x, unrotate = R^T * x; ctx is
       // the matrix itself.
-      if (CpuSupports(CpuArchType::kAVX512) &&
-          IsArchMatch(cpu_arch_type, CpuArchType::kAVX512)) {
+      if (use_avx512) {
         return {avx512::opq_rotate_avx512, avx512::opq_unrotate_avx512};
       }
-      if (CpuSupports(CpuArchType::kAVX2) &&
-          IsArchMatch(cpu_arch_type, CpuArchType::kAVX2)) {
+      if (use_avx2) {
         return {avx2::opq_rotate_avx2, avx2::opq_unrotate_avx2};
       }
       return {scalar::opq_rotate, scalar::opq_unrotate};

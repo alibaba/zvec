@@ -12,12 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <limits>
+#include <new>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 #include <gtest/gtest.h>
+#include <zvec/turbo/turbo.h>
 #include "preprocessor/fht_rotator/fht_rotator.h"
 
 using namespace zvec::turbo;
@@ -52,9 +58,33 @@ void check_round_trip(const FhtRotator &rot, const std::vector<float> &input,
 // Power-of-2 dimensions
 // ---------------------------------------------------------------------------
 
+TEST(FhtRotator, KernelsReadRotatorSignMasks) {
+  struct {
+    FhtCtx header{};
+    uint8_t signs[4]{};
+  } ctx;
+  ctx.header.flip_offset = 1;
+  ctx.header.trunc_dim = 1;
+  ctx.header.fac = 1.f;
+  ASSERT_EQ(ctx.header.flip(), ctx.signs);
+  ctx.signs[3] = 1;
+  const float input = 3.f;
+  for (const auto arch :
+       {CpuArchType::kAuto, CpuArchType::kScalar, CpuArchType::kSSE2,
+        CpuArchType::kAVX2, CpuArchType::kAVX512, CpuArchType::kNEON}) {
+    const auto kernels = get_rotator_kernels(RotateType::kFht, arch);
+    ASSERT_TRUE(kernels.rotate && kernels.unrotate);
+    float output = 0.f;
+    kernels.rotate(&input, &output, 1, 1, &ctx.header);
+    EXPECT_EQ(output, -input);
+    kernels.unrotate(&output, &output, 1, 1, &ctx.header);
+    EXPECT_EQ(output, input);
+  }
+}
+
 TEST(FhtRotator, PowerOf2RoundTrip) {
   std::mt19937 gen(42);
-  for (int dim : {1, 2, 4, 8, 16, 32, 64, 128, 256}) {
+  for (int dim : {1, 2, 4, 8, 16, 32, 64, 128, 256, 512}) {
     auto rot = FhtRotator::create(dim);
     ASSERT_TRUE(rot) << "create failed for dim=" << dim;
 
@@ -70,7 +100,7 @@ TEST(FhtRotator, PowerOf2RoundTrip) {
 
 TEST(FhtRotator, NonPowerOf2RoundTrip) {
   std::mt19937 gen(123);
-  for (int dim : {3, 5, 7, 10, 13, 31, 50, 97, 100, 127, 192, 320}) {
+  for (int dim : {3, 5, 7, 10, 13, 31, 50, 97, 100, 127, 192, 320, 513, 960}) {
     auto rot = FhtRotator::create(dim);
     ASSERT_TRUE(rot) << "create failed for dim=" << dim;
 
@@ -118,6 +148,110 @@ TEST(FhtRotator, SerializeDeserialize) {
 
     // Inverse via restored rotator must recover the input.
     check_round_trip(*rot2, input);
+  }
+}
+
+// The same saved signs must give identical bits for separate buffers and
+// in-place rotation, including inputs that require the magnitude fallback.
+TEST(FhtRotator, SavedSignsMatchInPlaceForwardRotation) {
+  std::mt19937 gen(1709);
+  for (int dim : {512, 513, 544, 960, 992, 1023}) {
+    auto rotator = FhtRotator::create(dim);
+    ASSERT_TRUE(rotator);
+    std::string saved;
+    ASSERT_EQ(0, rotator->serialize(&saved));
+    auto restored = FhtRotator::from_blob(saved.data(), saved.size());
+    ASSERT_TRUE(restored);
+    std::vector<float> input(dim), output(dim);
+    fill_random(input.data(), dim, gen);
+    auto check_both = [&] {
+      auto in_place = input;
+      rotator->apply(in_place.data(), in_place.data());
+      restored->apply(input.data(), output.data());
+      EXPECT_EQ(0, std::memcmp(in_place.data(), output.data(),
+                               input.size() * sizeof(float)))
+          << "dim=" << dim;
+    };
+    check_both();
+    for (float &x : input) x = std::copysign(0.0F, x);
+    check_both();
+    input.front() = std::numeric_limits<float>::denorm_min();
+    for (uint32_t bits : {0x717fffffU, 0x71800000U, 0xffc12345U, 0x7f812345U}) {
+      // Floats immediately below and at 2^100, then quiet and signaling NaNs.
+      std::memcpy(&input.back(), &bits, sizeof(bits));
+      check_both();
+    }
+    std::fill(input.begin(), input.end(), std::numeric_limits<float>::max());
+    check_both();
+  }
+}
+
+// Separate and in-place calls can share the AVX-512 fast path, so compare
+// every SIMD kernel with the scalar rotation. All kernels apply the same
+// butterflies in the same order and must match bit for bit. Only NaN payloads
+// may differ, because compilers can commute additions.
+TEST(FhtRotator, KernelsMatchScalarForwardRotation) {
+  std::mt19937 gen(2718);
+  const auto reference =
+      get_rotator_kernels(RotateType::kFht, CpuArchType::kScalar);
+  for (size_t dim : {512, 513, 544, 960, 992, 1023}) {
+    SCOPED_TRACE(::testing::Message() << "dim=" << dim);
+    const size_t flip_offset = (dim + 7) / 8;
+    size_t trunc_dim = 1;
+    while (trunc_dim * 2 <= dim) trunc_dim *= 2;
+    std::vector<uint64_t> storage(
+        (sizeof(FhtCtx) + 4 * flip_offset + sizeof(uint64_t) - 1) /
+        sizeof(uint64_t));
+    auto *ctx = new (storage.data()) FhtCtx{};
+    ctx->flip_offset = flip_offset;
+    ctx->trunc_dim = trunc_dim;
+    ctx->fac = 1.0F / std::sqrt(static_cast<float>(trunc_dim));
+    for (size_t i = 0; i < 4 * flip_offset; ++i) {
+      ctx->flip()[i] = static_cast<uint8_t>(gen());
+    }
+
+    std::vector<float> input(dim), expected(dim), separate(dim), in_place;
+    auto check = [&](const char *sample) {
+      SCOPED_TRACE(sample);
+      reference.rotate(input.data(), expected.data(), dim, dim, ctx);
+      for (const auto arch : {CpuArchType::kSSE2, CpuArchType::kAVX2,
+                              CpuArchType::kAVX512, CpuArchType::kNEON}) {
+        SCOPED_TRACE(::testing::Message() << "arch=" << static_cast<int>(arch));
+        const auto kernels = get_rotator_kernels(RotateType::kFht, arch);
+        kernels.rotate(input.data(), separate.data(), dim, dim, ctx);
+        in_place = input;
+        kernels.rotate(in_place.data(), in_place.data(), dim, dim, ctx);
+        for (size_t i = 0; i < dim; ++i) {
+          if (std::isnan(expected[i])) {
+            ASSERT_TRUE(std::isnan(separate[i])) << i;
+            ASSERT_TRUE(std::isnan(in_place[i])) << i;
+          } else {
+            ASSERT_EQ(0, std::memcmp(&separate[i], &expected[i], sizeof(float)))
+                << i;
+            ASSERT_EQ(0, std::memcmp(&in_place[i], &expected[i], sizeof(float)))
+                << i;
+          }
+        }
+      }
+    };
+
+    fill_random(input.data(), dim, gen);
+    check("ordinary");
+    for (float &x : input) x = std::copysign(0.0F, x);
+    input.front() = std::numeric_limits<float>::denorm_min();
+    check("signed zero and subnormal");
+    // The AVX-512 path accepts magnitudes below 2^100 and falls back at
+    // 2^100, for NaNs and for overflowing inputs.
+    const std::pair<uint32_t, const char *> edges[] = {
+        {0x717fffffU, "below 2^100"},
+        {0x71800000U, "2^100"},
+        {0x7f812345U, "signaling NaN"}};
+    for (const auto &edge : edges) {
+      std::memcpy(&input.back(), &edge.first, sizeof(edge.first));
+      check(edge.second);
+    }
+    std::fill(input.begin(), input.end(), std::numeric_limits<float>::max());
+    check("overflow");
   }
 }
 

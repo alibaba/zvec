@@ -12,11 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// This file is compiled with per-file -march=core-avx2 (set in CMakeLists.txt)
-// so that AVX2 intrinsics are available. When the build toolchain cannot emit
-// AVX2 code, each function falls back to a no-op stub guarded by
-// #if defined(__AVX2__).
-
 #include "fht.h"
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -25,7 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include "common/fht_common.h"
+#include "turbo/rotate/common/fht_common.h"
 
 namespace zvec::turbo::avx2 {
 

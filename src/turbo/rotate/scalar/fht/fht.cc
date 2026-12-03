@@ -16,7 +16,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include "common/fht_common.h"
+#include "turbo/rotate/common/fht_common.h"
 
 namespace zvec::turbo::scalar {
 

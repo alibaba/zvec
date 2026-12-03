@@ -21,9 +21,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include "common/fht_common.h"
-#include "scalar/rotate/fht/fht.h"
 #include "sse2/simd.h"
+#include "turbo/rotate/common/fht_common.h"
+#include "turbo/rotate/scalar/fht/fht.h"
 
 namespace zvec::turbo::sse2 {
 
