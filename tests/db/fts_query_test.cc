@@ -242,6 +242,123 @@ TEST_F(FtsQueryTest, CodeFilterCompactedOriginalsMatchString) {
   check("gethttpresponse", {"pk_0", "pk_1"});
 }
 
+TEST_F(FtsQueryTest, CodeFilterRejectsPhraseQueries) {
+  auto schema = CreateFtsSchema();
+  auto params = std::dynamic_pointer_cast<FtsIndexParams>(
+      schema->get_field("content")->index_params());
+  ASSERT_NE(params, nullptr);
+  params->set_filters({"code", "lowercase"});
+  CollectionOptions options;
+  options.read_only_ = false;
+  auto opened = Collection::CreateAndOpen(kTestPath, *schema, options);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  auto col = std::move(opened.value());
+
+  auto check = [&]() {
+    // The first query previously matched start@0 after bar@UINT32_MAX wrapped.
+    // Reject phrase syntax even when the phrase is a single word, empty after
+    // analysis, negated, or removable by a later AST rewrite.
+    for (const auto &text :
+         {R"("bar start")", R"("start foobar")", R"("bar")", R"("fooBar")",
+          R"("")", R"("!!!")", R"(start OR "bar start")",
+          R"(start AND "bar start")", R"(start NOT "bar start")",
+          R"(-"bar start")", R"(+"bar start")",
+          R"(start AND (foobar OR (bar AND "bar start")))",
+          R"(start AND -start AND "bar start")"}) {
+      SCOPED_TRACE(text);
+      SearchQuery query;
+      query.target_.field_name_ = "content";
+      query.topk_ = 10;
+      FtsClause clause;
+      clause.query_string_ = text;
+      query.target_.clause_ = clause;
+      auto expect_error = [](const auto &result) {
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error().code(), StatusCode::INVALID_ARGUMENT);
+        EXPECT_EQ(result.error().message(),
+                  "Phrase queries are not supported on field 'content' with "
+                  "the 'code' token filter.");
+      };
+      ASSERT_NO_FATAL_FAILURE(expect_error(col->query(query)));
+
+      GroupByVectorQuery grouped;
+      grouped.target_ = query.target_;
+      grouped.group_by_field_name_ = "title";
+      ASSERT_NO_FATAL_FAILURE(expect_error(col->group_by_query(grouped)));
+
+      SubQuery ordinary;
+      ordinary.target_.field_name_ = "content";
+      FtsClause ordinary_clause;
+      ordinary_clause.match_string_ = "start";
+      ordinary.target_.clause_ = ordinary_clause;
+      SubQuery phrase;
+      phrase.target_ = query.target_;
+      MultiQuery multi;
+      multi.queries = {ordinary, phrase};
+      ASSERT_NO_FATAL_FAILURE(expect_error(col->query(multi)));
+    }
+  };
+  ASSERT_NO_FATAL_FAILURE(check());
+  std::vector<Doc> docs{MakeDoc(0, "", "start fooBar")};
+  ASSERT_TRUE(col->insert(docs).has_value());
+  ASSERT_NO_FATAL_FAILURE(check());
+  ASSERT_TRUE(col->flush().ok());
+  col.reset();
+  auto reopened = Collection::Open(kTestPath, options);
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  col = std::move(reopened.value());
+  ASSERT_NO_FATAL_FAILURE(check());
+}
+
+TEST_F(FtsQueryTest, CodeFilterPhraseRestrictionIsFieldAndQuerySpecific) {
+  auto schema = CreateFtsSchema();
+  auto params = std::dynamic_pointer_cast<FtsIndexParams>(
+      schema->get_field("content")->index_params());
+  ASSERT_NE(params, nullptr);
+  params->set_filters({"code", "lowercase"});
+  schema->add_field(std::make_shared<FieldSchema>(
+      "plain", DataType::STRING, false, std::make_shared<FtsIndexParams>()));
+  CollectionOptions options;
+  options.read_only_ = false;
+  auto opened = Collection::CreateAndOpen(kTestPath, *schema, options);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  auto col = std::move(opened.value());
+
+  auto check = [&](const std::string &field, const std::string &text,
+                   bool structured, size_t expected_count) {
+    SCOPED_TRACE(field + ": " + text);
+    SearchQuery query;
+    query.target_.field_name_ = field;
+    query.topk_ = 10;
+    FtsClause clause;
+    if (structured) {
+      clause.query_string_ = text;
+    } else {
+      clause.match_string_ = text;
+    }
+    query.target_.clause_ = clause;
+    auto hits = col->query(query);
+    ASSERT_TRUE(hits.has_value()) << hits.error().message();
+    ASSERT_EQ(hits.value().size(), expected_count);
+    if (expected_count != 0) {
+      EXPECT_EQ(hits.value().front()->pk(), "pk_0");
+    }
+  };
+  ASSERT_NO_FATAL_FAILURE(check("content", "bar AND start", true, 0));
+  ASSERT_NO_FATAL_FAILURE(check("content", R"("bar start")", false, 0));
+  ASSERT_NO_FATAL_FAILURE(check("plain", R"("bar start")", true, 0));
+  auto doc = MakeDoc(0, "", "start fooBar");
+  doc.set<std::string>("plain", "bar start");
+  std::vector<Doc> docs{std::move(doc)};
+  ASSERT_TRUE(col->insert(docs).has_value());
+  ASSERT_NO_FATAL_FAILURE(check("content", "bar AND start", true, 1));
+  ASSERT_NO_FATAL_FAILURE(check("content", "foobar", true, 1));
+  ASSERT_NO_FATAL_FAILURE(check("content", R"(bar\" AND start)", true, 1));
+  ASSERT_NO_FATAL_FAILURE(check("content", R"("bar start")", false, 1));
+  ASSERT_NO_FATAL_FAILURE(check("plain", R"("bar start")", true, 1));
+  ASSERT_NO_FATAL_FAILURE(check("plain", R"("start bar")", true, 0));
+}
+
 TEST_F(FtsQueryTest, NGramConfigErrorIsReturnedByCreateCollection) {
   auto schema = CreateNGramFtsSchema();
   auto field = schema->get_field("content");

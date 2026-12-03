@@ -317,8 +317,9 @@ Attributes:
         complete identifiers with underscore delimiters removed, plus subwords.
         With tokenizer_name="standard" and filters=["code", "lowercase"],
         "getHTTP_response" produces "gethttpresponse", "get", "http", "response".
-        Upstream tokenizer boundaries are preserved. Phrase queries with the
-        "code" filter are not yet supported; phrase handling is deferred.
+        Upstream tokenizer boundaries are preserved. With the "code" filter,
+        query_string expressions containing phrases are rejected with an
+        InvalidArgument error; ordinary terms and match_string remain supported.
         Default is ["lowercase"].
     extra_params (str): Additional tokenizer/filter parameters as an empty
         string or JSON object string. Supported keys are grouped by component:
