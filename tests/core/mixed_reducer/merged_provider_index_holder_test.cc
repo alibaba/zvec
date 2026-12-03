@@ -1141,12 +1141,9 @@ TEST(MergedProviderIndexHolderTest, OrdinalReadsDoNotAccumulatePagePins) {
     const std::string path{"merged_provider_ordinal_read_test.bin"};
   } backing;
   constexpr size_t kPageCount = 2;
-  // Fit both data pages and the slab header so the pin assertions do not
-  // depend on eviction between reads.
-  ASSERT_EQ(
-      0, ::zvec::ailego::PoolPayloadBudget::get_instance().init(
-             (kPageCount + 1) * ailego::kVectorPageSize +
-             ailego::VecBufferPool::metadata_bytes_for_page_count(kPageCount)));
+  // The reader's ordinal map shares the pool with the cached pages. Give
+  // both room so eviction cannot hide a pin that survived the next read.
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(2UL << 20));
   {
     ailego::File file;
     ASSERT_TRUE(
@@ -1159,6 +1156,7 @@ TEST(MergedProviderIndexHolderTest, OrdinalReadsDoNotAccumulatePagePins) {
   }
   auto pool = std::make_shared<ailego::VecBufferPool>(backing.path);
   ASSERT_EQ(0, pool->init());
+  ASSERT_EQ(kPageCount * ailego::kVectorPageSize, pool->file_size());
   auto stats = std::make_shared<BlockReadStats>();
   auto lifetime = std::make_shared<ProviderLifetimeStats>();
   MergedProviderIndexHolder holder(
@@ -1185,6 +1183,7 @@ TEST(MergedProviderIndexHolderTest, OrdinalReadsDoNotAccumulatePagePins) {
   ASSERT_EQ(0, reader->read(1, &key, &data));
   reader.reset();
   EXPECT_TRUE(pool->page_table_.is_released(1));
+  EXPECT_FALSE(pool->has_evicted());
   EXPECT_EQ(0u, stats->pointer_reads);
   EXPECT_EQ(0u, lifetime->live_count);
 }
