@@ -583,7 +583,7 @@ class ZVEC_CORE_API IVFRabitqIndex : public Index {
  private:
   enum class BuildStage { kCollecting, kTrained, kBuilt, kDumped };
   int reset_builder();
-  BuildStage build_stage_{BuildStage::kCollecting};
+  [[maybe_unused]] BuildStage build_stage_{BuildStage::kCollecting};
   IVFRabitqIndexParam param_{};
   std::mutex mutex_{};
   std::vector<std::pair<uint64_t, std::string>> doc_cache_;
