@@ -313,13 +313,6 @@ Attributes:
         Default is "standard".
     filters (list[str]): List of token filter names applied after tokenization.
         Supported filters are "code", "lowercase", "ascii_folding", and "stemmer".
-        Place "code" before "lowercase" to recognize case boundaries. It emits
-        complete identifiers with underscore delimiters removed, plus subwords.
-        With tokenizer_name="standard" and filters=["code", "lowercase"],
-        "getHTTP_response" produces "gethttpresponse", "get", "http", "response".
-        Upstream tokenizer boundaries are preserved. With the "code" filter,
-        query_string expressions containing phrases are rejected with an
-        InvalidArgument error; ordinary terms and match_string remain supported.
         Default is ["lowercase"].
     extra_params (str): Additional tokenizer/filter parameters as an empty
         string or JSON object string. Supported keys are grouped by component:

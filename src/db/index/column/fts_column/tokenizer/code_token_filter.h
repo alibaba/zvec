@@ -20,9 +20,15 @@ namespace zvec::fts {
 
 class CodeTokenFilter : public TokenFilter {
  public:
-  // Complete identifiers always omit underscore delimiters. Primary terms
-  // have consecutive positions; auxiliary subwords use UINT32_MAX.
-  // Phrase-query support for this sentinel is deferred.
+  // Emits complete identifiers without underscore/connector delimiters, plus
+  // camelCase, acronym and snake_case subwords. Preserves upstream token
+  // boundaries. Apply before lowercase to recognize case boundaries:
+  // standard + [code, lowercase] maps getHTTP_response to gethttpresponse,
+  // get, http and response. Primary terms have consecutive positions;
+  // auxiliary subwords use UINT32_MAX and do not advance the primary sequence.
+  // Fields using this filter reject phrase expressions in query_string with
+  // InvalidArgument until phrase support is implemented. Ordinary terms and
+  // match_string remain supported.
   std::vector<Token> filter(std::vector<Token> tokens) const override;
 
   const char *name() const override {

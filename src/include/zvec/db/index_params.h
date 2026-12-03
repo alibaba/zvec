@@ -1063,12 +1063,7 @@ class ZVEC_API VamanaIndexParams : public VectorIndexParams {
  *       - no extra_params.
  *   Filters:
  *     code:
- *       - no extra_params. Always emits complete identifiers with underscore
- *         delimiters removed, plus camelCase/snake_case subwords. Apply before
- *         lowercase. Primary terms have consecutive positions; auxiliary
- *         subwords use UINT32_MAX. query_string expressions containing phrases
- *         are rejected with InvalidArgument; ordinary terms and match_string
- *         remain supported. Phrase support for this marker is deferred.
+ *       - no extra_params.
  *     lowercase:
  *       - no extra_params.
  *     ascii_folding:
