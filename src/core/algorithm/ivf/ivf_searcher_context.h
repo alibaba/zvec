@@ -14,6 +14,7 @@
 #pragma once
 
 #include <map>
+#include <optional>
 #include <zvec/ailego/container/heap.h>
 #include "ivf_entity.h"
 #include "ivf_utility.h"
@@ -100,22 +101,52 @@ class IVFSearcherContext : public IndexSearcher::Context {
 
   //! Update the parameters of context
   int update(const ailego::Params &params) override {
-    params.get(PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD,
-               &bruteforce_threshold_);
-    params.get(PARAM_IVF_SEARCHER_SCAN_RATIO, &scan_ratio_);
-    if (scan_ratio_ <= 0.0) {
+    return apply_params(params, ParamUpdate::Query);
+  }
+
+ private:
+  enum class ParamUpdate { Init, Query, Rebind };
+
+  int apply_params(const ailego::Params &params, ParamUpdate update) {
+    float scan_ratio = scan_ratio_;
+    uint32_t threshold = bruteforce_threshold_;
+    const bool has_ratio =
+        params.get(PARAM_IVF_SEARCHER_SCAN_RATIO, &scan_ratio);
+    const bool has_threshold =
+        params.get(PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, &threshold);
+    uint32_t nprobe = 0;
+    params.get(PARAM_IVF_SEARCHER_NPROBE, &nprobe);
+    if (scan_ratio <= 0.0f) {
       LOG_ERROR("Invalid params %s=%f", PARAM_IVF_SEARCHER_SCAN_RATIO.c_str(),
-                scan_ratio_);
+                scan_ratio);
       return IndexError_InvalidArgument;
     }
+
+    if (update == ParamUpdate::Rebind) {
+      // A nested IVF centroid searcher reserves its heap when topk is set.
+      // Resolve the query overrides before applying the destination's limits.
+      scan_ratio = query_scan_ratio_.value_or(scan_ratio);
+      threshold = query_bruteforce_threshold_.value_or(threshold);
+      nprobe = query_nprobe_.value_or(nprobe);
+    }
+    scan_ratio_ = scan_ratio;
+    bruteforce_threshold_ = threshold;
+    set_search_limits(nprobe);
+    if (update == ParamUpdate::Query) {
+      if (has_ratio) query_scan_ratio_ = scan_ratio;
+      if (has_threshold) query_bruteforce_threshold_ = threshold;
+      // An omitted nprobe selects scan-ratio mode, including after a rebind.
+      query_nprobe_ = nprobe;
+    }
+    return 0;
+  }
+
+  void set_search_limits(uint32_t nprobe) {
     size_t topk_val =
         std::max(static_cast<uint32_t>(
                      std::round(entity_->inverted_list_count() * scan_ratio_)),
                  1u);
 
-    requested_nprobe_ = 0;
-    params.get(PARAM_IVF_SEARCHER_NPROBE, &requested_nprobe_);
-    uint32_t nprobe = requested_nprobe_;
     if (nprobe > 0) {
       nprobe = std::min(nprobe,
                         static_cast<uint32_t>(entity_->inverted_list_count()));
@@ -133,9 +164,9 @@ class IVFSearcherContext : public IndexSearcher::Context {
           std::ceil(entity_->vector_count() * scan_ratio_));
     }
     max_scan_count_ = std::max(bruteforce_threshold_, max_scan_count_);
-    return 0;
   }
 
+ public:
   //! Retrieve magic number
   uint32_t magic() const override {
     return magic_;
@@ -144,7 +175,7 @@ class IVFSearcherContext : public IndexSearcher::Context {
  public:
   //! Initialize the context
   int init(const ailego::Params &params) {
-    return this->update(params);
+    return apply_params(params, ParamUpdate::Init);
   }
 
   //! Update the magic number
@@ -210,13 +241,10 @@ class IVFSearcherContext : public IndexSearcher::Context {
                      const ailego::Params &params, uint32_t magic_num) {
     entity_ = new_entity;
     centroid_searcher_ctx_ = std::move(centroid_ctx);
-    // Public indexes share a per-thread context. Preserve the request made
-    // before rebinding, and clamp it against the new entity's list count.
-    ailego::Params rebound_params = params;
-    rebound_params.set(PARAM_IVF_SEARCHER_NPROBE, requested_nprobe_);
-    int ret = this->update(rebound_params);
+    scan_ratio_ = kDefaultScanRatio;
+    bruteforce_threshold_ = kDefaultBfThreshold;
+    int ret = apply_params(params, ParamUpdate::Rebind);
     ivf_check_error_code(ret);
-
     magic_ = magic_num;
 
     return 0;
@@ -293,6 +321,9 @@ class IVFSearcherContext : public IndexSearcher::Context {
 
   //! Members
   IVFEntity::Pointer entity_{};
+  std::optional<float> query_scan_ratio_;
+  std::optional<uint32_t> query_bruteforce_threshold_;
+  std::optional<uint32_t> query_nprobe_;
   IndexSearcher::Context::Pointer centroid_searcher_ctx_{};
   IndexDocumentHeap result_heap_;
   uint32_t group_count_{0};
@@ -305,7 +336,6 @@ class IVFSearcherContext : public IndexSearcher::Context {
   bool fetch_vector_{false};
   uint32_t topk_{0};
   uint32_t magic_{0};
-  uint32_t requested_nprobe_{0};
   float scan_ratio_{kDefaultScanRatio};
   uint32_t max_scan_count_{0};
   uint32_t bruteforce_threshold_{kDefaultBfThreshold};

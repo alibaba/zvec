@@ -17,6 +17,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <future>
 #include <limits>
@@ -76,8 +77,17 @@ class ForwardFilterReadTest : public testing::TestWithParam<bool> {
     ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_WARN);
     ailego::MemoryLimitPool::get_instance().init(MIN_MEMORY_LIMIT_BYTES);
     ASSERT_TRUE(cp::Initialize().ok());
-    FileHelper::RemoveDirectory(path_);
-    FileHelper::CreateDirectory(path_);
+
+    // Keep the path relative so the IPC store exercises the mmap path.
+    static std::atomic<uint64_t> sequence{0};
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch();
+    const auto path = "./forward_filter_read_" + std::to_string(stamp.count()) +
+                      "_" + std::to_string(sequence.fetch_add(1));
+    std::error_code error;
+    ASSERT_TRUE(std::filesystem::create_directory(path, error))
+        << path << ": " << error.message();
+    path_ = path;
+
     schema_ = std::make_shared<CollectionSchema>("forward_reader");
     const std::vector<std::pair<std::string, DataType>> fields = {
         {"i32", DataType::INT32},        {"i64", DataType::INT64},
@@ -108,7 +118,18 @@ class ForwardFilterReadTest : public testing::TestWithParam<bool> {
     versions_.reset();
     deletes_.reset();
     id_map_.reset();
-    FileHelper::RemoveDirectory(path_);
+    if (!path_.empty()) {
+      std::error_code error;
+      std::filesystem::remove_all(path_, error);
+#ifdef _WIN32
+      // A transient file lock can delay cleanup after the segment closes.
+      for (int retry = 0; error && retry < 5; ++retry) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        std::filesystem::remove_all(path_, error);
+      }
+#endif
+      EXPECT_FALSE(error) << path_ << ": " << error.message();
+    }
   }
 
   ForwardReadView::Ptr capture(const std::vector<std::string> &columns) {
@@ -230,7 +251,7 @@ class ForwardFilterReadTest : public testing::TestWithParam<bool> {
     return {};
   }
 
-  const std::string path_{"./forward_filter_read_test_collection"};
+  std::string path_;
   CollectionSchema::Ptr schema_;
   IDMap::Ptr id_map_;
   DeleteStore::Ptr deletes_;
