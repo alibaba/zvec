@@ -17,15 +17,21 @@
 #include <numeric>
 #include <string>
 #include <vector>
+#include <ailego/pattern/scope_guard.h>
 #include <ailego/utility/math_helper.h>
 #include <ailego/utility/memory_helper.h>
 #include <algorithm/flat_sparse/flat_sparse_utility.h>
 #include <gtest/gtest.h>
 #include <turbo/norm/norm2_matrix.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "algorithm/flat_sparse/flat_sparse_streamer_entity.h"
 #include "tests/test_util.h"
+#include "utility/sparse_utility.h"
+#include "../../../ailego/buffer/pool_payload_budget.h"
+#include "../legacy_document_slots.h"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -117,6 +123,244 @@ class GuardedQueryBuffer {
 };
 
 }  // namespace
+
+TEST_F(FlatSparseStreamerTest, RetainedProviderReadsGapFilledInNewChunk) {
+  ::zvec::ailego::PoolPayloadBudget::get_instance().init(64UL * 1024 * 1024);
+  for (const char *backend : {"MMapFileStorage", "BufferStorage"}) {
+    SCOPED_TRACE(backend);
+    auto storage = IndexFactory::CreateStorage(backend);
+    auto streamer = IndexFactory::CreateStreamer("FlatSparseStreamer");
+    Params params;
+    params.set(PARAM_FLAT_SPARSE_USE_ID_MAP, false);
+    params.set(PARAM_FLAT_SPARSE_STREAMER_DATA_CHUNK_SIZE, uint32_t{32});
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(dir_ + backend, true));
+    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto ctx = streamer->create_context();
+    const IndexQueryMeta qmeta(IndexMeta::DT_FP32);
+    uint32_t dim = 17;
+    float value = 1;
+    ASSERT_EQ(0, streamer->add_with_id_impl(1, 1, &dim, &value, qmeta, ctx));
+    auto provider = streamer->create_sparse_provider();
+    ASSERT_NE(nullptr, provider);
+    ASSERT_EQ(1U, provider->count());
+    ASSERT_EQ(0, streamer->add_with_id_impl(0, 1, &dim, &value, qmeta, ctx));
+    EXPECT_EQ(2U, provider->count());
+    auto iter = provider->create_iterator();
+    for (uint32_t id : {0U, 1U}) {
+      ASSERT_TRUE(iter->is_valid());
+      EXPECT_EQ(id, iter->key());
+      EXPECT_EQ(1U, iter->sparse_count());
+      EXPECT_EQ(dim, iter->sparse_indices()[0]);
+      iter->next();
+    }
+    EXPECT_FALSE(iter->is_valid());
+    EXPECT_EQ(0, iter->status());
+  }
+}
+
+TEST_F(FlatSparseStreamerTest, LegacyUnmappedKeysUsePhysicalSlotsAfterReopen) {
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  const auto path = dir_ + "legacy_key";
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path, true));
+  auto writer = IndexFactory::CreateStreamer("FlatSparseStreamer");
+  ASSERT_EQ(0, writer->init(*index_meta_ptr_, {}));
+  ASSERT_EQ(0, writer->open(storage));
+  auto ctx = writer->create_context();
+  uint32_t dim = 17;
+  float value = 1;
+  // Old writers appended arbitrary primary keys even in identity mode.
+  ASSERT_EQ(0, writer->add_impl(42, 1, &dim, &value,
+                                IndexQueryMeta(IndexMeta::DT_FP32), ctx));
+  ASSERT_EQ(0, writer->flush(0));
+  ASSERT_EQ(0, writer->close());
+  auto reader = IndexFactory::CreateStreamer("FlatSparseStreamer");
+  Params params;
+  params.set(PARAM_FLAT_SPARSE_USE_ID_MAP, false);
+  ASSERT_EQ(0, reader->init(*index_meta_ptr_, params));
+  ASSERT_EQ(IndexError_Mismatch, reader->open(storage));
+  ASSERT_NO_FATAL_FAILURE(test::RemoveStoredStreamerKeyMode(
+      storage.get(), PARAM_FLAT_SPARSE_USE_ID_MAP));
+  ASSERT_EQ(0, storage->close());
+  ASSERT_EQ(0, storage->open(path, false));
+  ASSERT_EQ(0, reader->open(storage));
+  auto provider = reader->create_sparse_provider();
+  auto iter = provider->create_iterator();
+  ASSERT_TRUE(iter->is_valid());
+  EXPECT_EQ(0U, iter->key());
+  uint32_t count = 0;
+  std::string dims, values;
+  EXPECT_EQ(0,
+            provider->get_sparse_vector(iter->key(), &count, &dims, &values));
+  EXPECT_EQ(1U, count);
+}
+
+TEST_F(FlatSparseStreamerTest, StaleNullReservationPreservesExistingSlots) {
+  ::zvec::ailego::PoolPayloadBudget::get_instance().init(64UL * 1024 * 1024);
+  for (const char *backend : {"MMapFileStorage", "BufferStorage"}) {
+    SCOPED_TRACE(backend);
+    auto storage = IndexFactory::CreateStorage(backend);
+    ASSERT_NE(nullptr, storage);
+    ASSERT_EQ(0, storage->init(Params()));
+    ASSERT_EQ(0, storage->open(dir_ + backend, true));
+    IndexStreamer::Stats stats;
+    FlatSparseStreamerEntity entity(stats);
+    entity.set_use_id_map(false);
+    ASSERT_EQ(0, entity.open(storage, *index_meta_ptr_));
+    uint32_t sparse_index = 3;
+    float value = 2.0f;
+    std::string vector;
+    SparseUtility::TransSparseFormat(1, &sparse_index, &value, sizeof(float),
+                                     vector);
+    for (uint32_t id : {9U, 20U}) {
+      ASSERT_EQ(0, entity.add_vector_with_id(id, vector, 1));
+    }
+    ASSERT_EQ(0, entity.add_vector_with_id(9, {}, 0, true));
+    ASSERT_EQ(0, entity.add_vector_with_id(5, {}, 0, true));
+    EXPECT_EQ(21U, entity.slot_count());
+    for (uint32_t id : {9U, 20U}) {
+      EXPECT_EQ(id, entity.get_key(id));
+      const void *stored = entity.get_sparse_vector(id);
+      ASSERT_NE(nullptr, stored);
+      EXPECT_EQ(0, std::memcmp(stored, vector.data(), vector.size()));
+    }
+    ASSERT_EQ(0, entity.close());
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
+TEST_F(FlatSparseStreamerTest, UnmappedWritesFillAndReplaceSlots) {
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "duplicate", true));
+  auto streamer = IndexFactory::CreateStreamer("FlatSparseStreamer");
+  Params params;
+  params.set(PARAM_FLAT_SPARSE_USE_ID_MAP, false);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  ASSERT_EQ(0, streamer->open(storage));
+  ASSERT_EQ(0, streamer->reserve_slots(2));
+  auto ctx = streamer->create_context();
+  const IndexQueryMeta meta(IndexMeta::DT_FP32);
+  uint32_t index = 0;
+  float value = 1.0f;
+  std::atomic<int> ready{0};
+  auto insert = [&](IndexContext::Pointer &writer) {
+    ++ready;
+    while (ready.load() != 2) std::this_thread::yield();
+    return streamer->add_with_id_impl(1, 1, &index, &value, meta, writer);
+  };
+  auto peer = streamer->create_context();
+  auto concurrent =
+      std::async(std::launch::async, [&] { return insert(peer); });
+  const int first = insert(ctx);
+  const int second = concurrent.get();
+  ASSERT_EQ(0, first);
+  ASSERT_EQ(0, second);
+  value = 9.0f;
+  EXPECT_EQ(IndexError_Unsupported,
+            streamer->add_impl(1, 1, &index, &value, meta, ctx));
+  auto check_value = [&](float expected) {
+    uint32_t count = 0;
+    std::string indices, values;
+    ASSERT_EQ(0,
+              streamer->get_sparse_vector_by_id(1, &count, &indices, &values));
+    ASSERT_EQ(1U, count);
+    EXPECT_EQ(std::string(reinterpret_cast<const char *>(&expected),
+                          sizeof(expected)),
+              values);
+  };
+  check_value(1.0f);
+  ASSERT_EQ(0, streamer->add_with_id_impl(1, 1, &index, &value, meta, ctx));
+  check_value(9.0f);
+}
+
+TEST_F(FlatSparseStreamerTest,
+       CandidateAndPointLookupsPropagateKeyReadFailure) {
+  for (bool mapped : {false, true}) {
+    auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(dir_ + std::to_string(mapped), true));
+    auto streamer = IndexFactory::CreateStreamer("FlatSparseStreamer");
+    Params params;
+    params.set(PARAM_FLAT_SPARSE_USE_ID_MAP, mapped);
+    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto ctx = streamer->create_context();
+    const IndexQueryMeta meta(IndexMeta::DT_FP32);
+    const uint32_t index = 0;
+    const float value = 1.0f;
+    ASSERT_EQ(0, mapped ? streamer->add_impl(0, 1, &index, &value, meta, ctx)
+                        : streamer->add_with_id_impl(0, 1, &index, &value, meta,
+                                                     ctx));
+    auto segment = storage->get(PARAM_FLAT_SPARSE_OFFSET_SEG_ID_PREFIX + "0");
+    ASSERT_TRUE(segment);
+    const auto length = segment->data_size();
+    ASSERT_GT(length, 0U);
+    ASSERT_EQ(length - 1, segment->resize(length - 1));
+    const uint32_t nonzeros = 1;
+    uint32_t count;
+    std::string indices, values;
+    EXPECT_EQ(IndexError_ReadData,
+              streamer->get_sparse_vector(0, &count, &indices, &values));
+    EXPECT_EQ(IndexError_NoExist,
+              streamer->get_sparse_vector(1, &count, &indices, &values));
+    for (bool grouped : {false, true}) {
+      if (grouped) {
+        ctx->set_group_params(1, 1);
+        ctx->set_group_by([](uint64_t key) { return std::to_string(key); });
+      }
+      EXPECT_EQ(IndexError_ReadData,
+                streamer->search_bf_by_p_keys_impl(&nonzeros, &index, &value,
+                                                   {{0}}, meta, 1, ctx));
+    }
+  }
+}
+
+TEST_F(FlatSparseStreamerTest, FailedReservationCanRetrySameSlot) {
+  auto &payload = PoolPayloadBudget::get_instance();
+  auto &rss = MemoryLimitPool::get_instance();
+  const auto original_capacity = payload.capacity();
+  const auto original_rss_limit = rss.process_rss_limit();
+  const auto restore_budget = ScopeGuard::Make([&]() {
+    EXPECT_TRUE(rss.configure_process_rss_limit(original_rss_limit));
+    EXPECT_EQ(0, payload.init(original_capacity));
+  });
+  ASSERT_EQ(0, payload.init(64UL << 20));
+  auto storage = IndexFactory::CreateStorage("BufferStorage");
+  auto streamer = IndexFactory::CreateStreamer("FlatSparseStreamer");
+  ASSERT_TRUE(storage && streamer);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "failed_reserve.index", true));
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, {}));
+  ASSERT_EQ(0, streamer->open(storage));
+  ASSERT_EQ(0, streamer->reserve_slots(1));
+  ASSERT_EQ(0, streamer->flush(0));
+  for (int i = 0; i < 64; ++i) {
+    BlockEvictionQueue::get_instance().batch_recycle(64, true);
+  }
+  ASSERT_TRUE(rss.configure_process_rss_limit(1));
+  EXPECT_EQ(IndexError_NoMemory, streamer->reserve_slots(2));
+  EXPECT_EQ(1U, streamer->create_sparse_provider()->slot_count());
+  ASSERT_TRUE(rss.configure_process_rss_limit(original_rss_limit));
+  ASSERT_EQ(0, streamer->reserve_slots(2));
+  auto provider = streamer->create_sparse_provider();
+  ASSERT_NE(nullptr, provider);
+  EXPECT_EQ(2U, provider->slot_count());
+  auto slots = provider->create_slot_iterator();
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_TRUE(slots->is_valid());
+    EXPECT_EQ(UINT64_MAX, slots->key());
+    slots->next();
+  }
+  EXPECT_EQ(0, slots->status());
+  EXPECT_FALSE(slots->is_valid());
+  slots.reset();
+  provider.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+}
 
 TEST_F(FlatSparseStreamerTest, Fp16QueryDoesNotReadPastBuffer) {
   auto storage = IndexFactory::CreateStorage("MMapFileStorage");
@@ -1743,6 +1987,8 @@ TEST_F(FlatSparseStreamerTest, TestAddAndSearchWithID) {
   ASSERT_NE(streamer, nullptr);
 
   Params params;
+
+  params.set(PARAM_FLAT_SPARSE_USE_ID_MAP, false);
   Params stg_params;
   auto storage = IndexFactory::CreateStorage("MMapFileStorage");
   ASSERT_EQ(0, storage->init(stg_params));

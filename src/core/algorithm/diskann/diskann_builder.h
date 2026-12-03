@@ -17,6 +17,7 @@
 #include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/core/framework/index_builder.h>
 #include <zvec/core/framework/index_factory.h>
+#include "utility/document_slot_mapping.h"
 #include "diskann_algorithm.h"
 #include "diskann_builder_entity.h"
 #include "diskann_quantizer.h"
@@ -26,6 +27,10 @@ namespace core {
 
 class DiskAnnBuilder : public IndexBuilder {
  public:
+  size_t slot_count() const override {
+    return holder_ ? BuilderSlotCount(*holder_, document_ids_) : 0;
+  }
+
   //! Constructor
   DiskAnnBuilder() = default;
 
@@ -129,6 +134,7 @@ class DiskAnnBuilder : public IndexBuilder {
   DiskAnnBuilderEntity entity_{};
 
   IndexHolder::Pointer holder_;
+  bool document_ids_{false};
 
   DiskAnnAlgorithm::UPointer algo_;
   DiskAnnQuantizer candidate_quantizer_;

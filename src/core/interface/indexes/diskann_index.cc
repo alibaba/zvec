@@ -19,6 +19,7 @@
 #include <zvec/core/interface/index.h>
 #if DISKANN_SUPPORTED
 #include "algorithm/diskann/diskann_params.h"
+#include "utility/document_slot_mapping.h"
 #include "utility/utility_params.h"
 #include "holder_builder.h"
 #endif
@@ -39,6 +40,10 @@ int DiskAnnIndex::open(const std::string &file_path,
   (void)storage_options;
   LOG_ERROR("DiskAnn is not supported on this platform");
   return core::IndexError_Unsupported;
+}
+
+uint32_t DiskAnnIndex::get_vector_count() const {
+  return 0;
 }
 
 int DiskAnnIndex::generate_holder() {
@@ -98,6 +103,7 @@ int DiskAnnIndex::create_and_init_streamer(const BaseIndexParam &param) {
   param_.max_degree = std::min(100, param_.max_degree);
   param_.list_size = std::min(100, param_.list_size);
   param_.pq_chunk_num = std::min(1024, param_.pq_chunk_num);
+  proxima_index_params_.set(core::PARAM_DISKANN_SEARCHER_DOCUMENT_IDS, true);
   proxima_index_params_.set(core::PARAM_DISKANN_BUILDER_MAX_DEGREE,
                             param_.max_degree);
   proxima_index_params_.set(core::PARAM_DISKANN_BUILDER_LIST_SIZE,
@@ -171,7 +177,7 @@ int DiskAnnIndex::open(const std::string &file_path,
     // A completed build releases its converter. A new database needs the
     // original input conversion and fresh builder/streamer state again.
     const int ret = storage_options.create_new
-                        ? Index::init(param_)
+                        ? prepare_reopen(param_)
                         : streamer_->init(meta, proxima_index_params_);
     if (ret != 0) return ret;
   }
@@ -218,6 +224,7 @@ int DiskAnnIndex::open(const std::string &file_path,
     }
   }
 
+  uses_external_keys_ = false;
   if (!storage_options.create_new) {
     int ret = storage->open(file_path_, false);
     if (ret != 0) {
@@ -226,7 +233,10 @@ int DiskAnnIndex::open(const std::string &file_path,
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
     if (!streamer_) return core::IndexError_Runtime;
-    ret = streamer_->open(storage);
+    // DiskANN releases the storage directory when its direct reader takes over.
+    uses_external_keys_ = storage->has(core::kLegacyExternalKeySlots);
+    ret = open_empty_builder(storage);
+    if (ret == core::IndexError_NoExist) ret = streamer_->open(storage);
     if (ret != 0) {
       LOG_ERROR("Failed to open streamer, path: %s", file_path_.c_str());
       if (ret == core::IndexError_Unsupported ||
@@ -246,6 +256,13 @@ int DiskAnnIndex::open(const std::string &file_path,
   return core::IndexError_NoMemory;
 }
 
+uint32_t DiskAnnIndex::get_vector_count() const {
+  if (!is_open_) return 0;
+  std::lock_guard<std::mutex> lock(mutex_);
+  return is_trained_ ? Index::get_vector_count()
+                     : CountCachedVectors(doc_cache_);
+}
+
 int DiskAnnIndex::generate_holder() {
   return BuildMultiPassHolder(param_.data_type, param_.dimension, doc_cache_,
                               converter_, &holder_);
@@ -257,21 +274,8 @@ int DiskAnnIndex::add(const VectorData &vector, uint32_t doc_id) {
     LOG_ERROR("this diskann index is trained or has a pending build");
     return core::IndexError_Runtime;
   }
-  if (!std::holds_alternative<DenseVector>(vector.vector)) {
-    LOG_ERROR("Invalid vector data");
-    return core::IndexError_Runtime;
-  }
-  const DenseVector &dense_vector = std::get<DenseVector>(vector.vector);
-  std::string out_vector_buffer = std::string(
-      static_cast<const char *>(dense_vector.data),
-      input_vector_meta_.dimension() * input_vector_meta_.unit_size());
-
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (doc_cache_.size() <= doc_id) {
-    doc_cache_.resize(doc_id + 1, std::make_pair(kInvalidKey, std::string{}));
-  }
-  doc_cache_[doc_id] = std::make_pair(doc_id, std::move(out_vector_buffer));
-  return 0;
+  return AddCachedVector(vector, doc_id, input_vector_meta_, mutex_,
+                         doc_cache_);
 }
 
 int DiskAnnIndex::train() {
@@ -282,6 +286,14 @@ int DiskAnnIndex::train() {
     if (ret != 0) return ret;
     ret = generate_holder();
     if (ret != 0) return ret;
+    if (holder_->count() == 0 && holder_->slot_count() != 0) {
+      ret = persist_empty_builder(holder_->slot_count());
+      if (ret == 0) {
+        holder_.reset();
+        decltype(doc_cache_)().swap(doc_cache_);
+      }
+      return ret;
+    }
     ret = builder_->train(holder_);
     if (ret != 0) return ret;
     build_stage_ = BuildStage::kTrained;
@@ -358,7 +370,10 @@ int DiskAnnIndex::dump_and_open() {
 int DiskAnnIndex::_dense_fetch(const uint32_t doc_id,
                                VectorDataBuffer *vector_data_buffer) try {
   if (is_trained_) {
-    return Index::_dense_fetch(doc_id, vector_data_buffer);
+    core::IndexStorage::MemoryBlock block;
+    int ret = streamer_->get_vector_by_key(doc_id, block);
+    if (ret != 0) return ret;
+    return _decode_dense_vector(block.data(), vector_data_buffer);
   } else {
     std::lock_guard<std::mutex> lock(mutex_);
     if (doc_id >= doc_cache_.size()) return core::IndexError_OutOfRange;
@@ -390,6 +405,7 @@ int DiskAnnIndex::_prepare_for_search(
     return core::IndexError_Unsupported;
   }
 
+  if (empty_builder_) return 0;
   context->set_topk(diskann_search_param->topk);
   context->set_fetch_vector(diskann_search_param->fetch_vector);
   if (diskann_search_param->filter) {
@@ -419,11 +435,22 @@ int DiskAnnIndex::merge(const std::vector<Index::Pointer> &indexes,
                         const MergeOptions &options) {
   if (indexes.empty()) return 0;
   if (is_trained_) return core::IndexError_Unsupported;
+  if (std::any_of(doc_cache_.begin(), doc_cache_.end(),
+                  [](const auto &doc) { return doc.first != kInvalidKey; })) {
+    LOG_ERROR("Cannot merge into a builder with pending vectors");
+    return core::IndexError_Unsupported;
+  }
+  const int source_status = validate_merge_sources(indexes);
+  if (source_status != 0) return source_status;
   int ret = reset_builder();
   if (ret != 0) return ret;
   build_stage_ = BuildStage::kCollecting;
   ret = Index::merge(indexes, filter, options);
   if (ret != 0) return ret;
+  if (empty_builder_) {
+    decltype(doc_cache_)().swap(doc_cache_);
+    return 0;
+  }
   build_stage_ = BuildStage::kBuilt;
   is_trained_ = false;
   return dump_and_open();

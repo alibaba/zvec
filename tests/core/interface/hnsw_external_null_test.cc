@@ -51,6 +51,36 @@ class NullableVectorSource : public zvec::core::VectorSource {
   std::vector<bool> missing;
 };
 
+class InspectableHnswIndex : public HNSWIndex {
+ public:
+  using Index::acquire_context;
+  using Index::init;
+};
+
+TEST(HnswExternalSourceTest, NullAddLeavesSourceUnbound) {
+  const std::string path = "hnsw_external_null_reservation.index";
+  zvec::test_util::RemoveTestFiles(path);
+  const auto param = HNSWIndexParamBuilder()
+                         .with_dimension(NullableVectorSource::kDimension)
+                         .with_data_type(DataType::DT_FP32)
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_use_external_vector(true)
+                         .build();
+  InspectableHnswIndex index;
+  ASSERT_EQ(0, index.init(*param));
+  ASSERT_EQ(0, index.open(path, {StorageOptions::StorageType::kMMAP, true}));
+  NullableVectorSource source(1);
+  ASSERT_EQ(0, index.add_with_source({NullVector{}}, 0, source));
+  const auto *ctx =
+      dynamic_cast<zvec::core::HnswContext *>(index.acquire_context().get());
+  ASSERT_NE(nullptr, ctx);
+  EXPECT_EQ(nullptr, ctx->vector_source());
+  EXPECT_EQ(1U, index.get_slot_count());
+  EXPECT_EQ(0U, index.get_vector_count());
+  ASSERT_EQ(0, index.close());
+  zvec::test_util::RemoveTestFiles(path);
+}
+
 class HnswExternalNullTest
     : public testing::TestWithParam<std::tuple<uint32_t, bool>> {
  protected:

@@ -400,7 +400,7 @@ TEST(HnswNeighborPublication, InsertionHeapAdmissionCanBeRetried) {
     ailego::Params params;
     constexpr size_t construction = 137;
     params.set(PARAM_HNSW_STREAMER_EFCONSTRUCTION, construction);
-    params.set(PARAM_HNSW_STREAMER_USE_ID_MAP, true);
+    params.set(PARAM_HNSW_STREAMER_USE_ID_MAP, !by_id);
     params.set(PARAM_HNSW_STREAMER_GET_VECTOR_ENABLE, true);
     ASSERT_EQ(0, streamer->init(meta, params));
     ASSERT_EQ(0, streamer->open(storage));
@@ -506,6 +506,43 @@ TEST(HnswNeighborPublication, DumpRejectsInsertWhileCheckpointIsQueued) {
   EXPECT_EQ(0, dump.get());
   EXPECT_EQ(0, checkpoint.get());
   EXPECT_EQ(nullptr, streamer->get_vector(1));
+  EXPECT_EQ(0, streamer->close());
+}
+
+TEST(HnswNeighborPublication, NullReservationWaitsForCheckpoint) {
+  using namespace std::chrono_literals;
+  auto storage = std::make_shared<ObservedNeighborStorage>("HnswT1S0");
+  auto streamer = IndexFactory::CreateStreamer("HnswStreamer");
+  IndexMeta meta(IndexMeta::DT_FP32, 4);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params{});
+  ailego::Params params;
+  params.set(PARAM_HNSW_STREAMER_USE_ID_MAP, false);
+  ASSERT_EQ(0, streamer->init(meta, params));
+  ASSERT_EQ(0, streamer->open(storage));
+  ASSERT_EQ(0, streamer->reserve_slots(1));
+  ASSERT_NE(nullptr, storage->segment);
+
+  std::promise<void> header_write, resume;
+  auto paused = header_write.get_future();
+  storage->segment->observe = [&] {
+    header_write.set_value();
+    resume.get_future().wait();
+  };
+  auto checkpoint =
+      std::async(std::launch::async, [&] { return streamer->flush(1); });
+  if (paused.wait_for(2s) != std::future_status::ready) {
+    resume.set_value();
+    FAIL() << "checkpoint did not write the header";
+  }
+  auto reserve = std::async(std::launch::async,
+                            [&] { return streamer->reserve_slots(3); });
+  EXPECT_EQ(std::future_status::timeout, reserve.wait_for(100ms));
+  resume.set_value();
+  EXPECT_EQ(0, checkpoint.get());
+  EXPECT_EQ(0, reserve.get());
+  storage->segment->observe = nullptr;
+  EXPECT_EQ(3u, streamer->create_provider()->slot_count());
+  EXPECT_EQ(0u, streamer->vector_count());
   EXPECT_EQ(0, streamer->close());
 }
 

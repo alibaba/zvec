@@ -17,6 +17,7 @@
 #include <memory>
 #include <vector>
 #include <rabitqlib/utils/space.hpp>
+#include "utility/document_slot_mapping.h"
 #include "utility/legacy_read_buffer.h"
 #include "zvec/core/framework/index_document.h"
 #include "zvec/core/framework/index_filter.h"
@@ -39,7 +40,7 @@ class IvfRabitqEntity {
   ~IvfRabitqEntity() = default;
 
   //! Load entity data from storage
-  int load(IndexStorage::Pointer storage);
+  int load(IndexStorage::Pointer storage, bool document_ids = false);
 
   //! Scan one cluster and insert qualifying candidates into heap.
   //! Uses 1-bit lower bound to prune before expensive extra-bit boosting.
@@ -76,8 +77,12 @@ class IvfRabitqEntity {
   uint32_t cluster_count() const {
     return header_.cluster_count;
   }
+  //! Real vectors stored compactly (excludes NULL gaps); not an ID bound.
   uint32_t total_vector_count() const {
     return header_.total_vector_count;
+  }
+  size_t live_vector_count() const {
+    return total_vector_count() - deleted_count_;
   }
   uint32_t padded_dim() const {
     return header_.padded_dim;
@@ -99,7 +104,24 @@ class IvfRabitqEntity {
 
   int get_vector_by_key(uint64_t key, IndexStorage::MemoryBlock &block) const;
 
-  uint32_t key_to_id(uint64_t key) const;
+  int key_to_id(uint64_t key, uint32_t *id) const;
+  //! Addressable slots, including NULL gaps.
+  size_t slot_count() const {
+    return legacy_slot_count_ ? legacy_slot_count_ : mapping_count();
+  }
+  int slot_to_id(size_t slot, uint32_t *id,
+                 LegacyDocumentSlotCursor &cursor) const {
+    if (slot >= slot_count()) return IndexError_OutOfRange;
+    if (!legacy_slot_count_) return read_mapping(slot, id);
+    return cursor.read(
+        slot, live_vector_count(),
+        [this](size_t rank, uint32_t *local_id, uint64_t *key) {
+          int ret = read_mapping(rank, local_id);
+          if (ret == 0) *key = get_key(*local_id);
+          return ret;
+        },
+        id);
+  }
 
   uint32_t get_cluster_id(uint32_t id) const;
 
@@ -125,6 +147,8 @@ class IvfRabitqEntity {
   IndexStorage::MemoryBlock ex_data_block_;
   IndexStorage::MemoryBlock keys_block_;
   IndexStorage::Segment::Pointer mapping_;
+  size_t legacy_slot_count_{0};
+  size_t deleted_count_{0};
 
   const char *batch_data_{nullptr};
   const char *ex_data_{nullptr};
@@ -157,7 +181,12 @@ class IvfRabitqEntity {
 
   int validate_cluster_metas() const;
 
-  int load_key_order_mapping(IndexStorage::Pointer storage);
+  int load_key_order_mapping(IndexStorage::Pointer storage, bool document_ids);
+  size_t mapping_count() const {
+    return mapping_ ? mapping_->data_size() / sizeof(uint32_t)
+                    : total_vector_count();
+  }
+  int read_mapping(size_t rank, uint32_t *id) const;
 };
 
 }  // namespace core

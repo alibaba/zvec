@@ -110,7 +110,8 @@ class DiskAnnReadBudgetTest : public ::testing::TestWithParam<StorageType> {
     auto &pool = ailego::MemoryLimitPool::get_instance();
     EXPECT_TRUE(pool.configure_process_rss_limit(previous_rss_));
     EXPECT_EQ(0u, ailego::PoolPayloadBudget::get_instance().used());
-    EXPECT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(previous_capacity_));
+    EXPECT_EQ(
+        0, ailego::PoolPayloadBudget::get_instance().init(previous_capacity_));
     std::filesystem::remove_all(directory_);
   }
 
@@ -275,8 +276,9 @@ TEST_P(DiskAnnReadBudgetTest, SearchAndFetchWith4095ByteCache) {
   ASSERT_NO_FATAL_FAILURE(build_index(path, *param, &rows, 317));
   auto &pool = ailego::PoolPayloadBudget::get_instance();
   ASSERT_EQ(0, pool.init(4095));
-  ASSERT_TRUE(ailego::MemoryLimitPool::get_instance()
-                  .configure_process_rss_limit(kHighRss));
+  ASSERT_TRUE(
+      ailego::MemoryLimitPool::get_instance().configure_process_rss_limit(
+          kHighRss));
 
   auto index = IndexFactory::CreateAndInitIndex(*param);
   ASSERT_NE(nullptr, index);
@@ -301,7 +303,8 @@ TEST_P(DiskAnnReadBudgetTest, SearchAndFetchWith4095ByteCache) {
         kDimension * sizeof(ailego::Float16));
     VectorDataBuffer fetched;
     ASSERT_EQ(0, index->fetch(id, &fetched));
-    EXPECT_EQ(expected, std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+    EXPECT_EQ(expected,
+              std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
     EXPECT_EQ(expected, result.doc_list_.front().vector_string());
     EXPECT_EQ(0u, pool.stats().page_used);
   }
@@ -335,7 +338,8 @@ TEST(DiskAnnVisitBitmapBudgetTest, RejectsAndRetriesWith4095ByteCache) {
   // will cover 16 Mi IDs without building an index of that size.
   *entity->mutable_doc_cnt() = uint64_t{1} << 24;
   const auto create_context = [&](std::unique_ptr<core::DiskAnnContext> &out) {
-    auto context = std::make_unique<core::DiskAnnContext>(meta, measure, entity);
+    auto context =
+        std::make_unique<core::DiskAnnContext>(meta, measure, entity);
     const int status = context->init(core::DiskAnnContext::kSearcherContext, 16,
                                      4, meta.element_size(), false);
     if (status == 0) out = std::move(context);
@@ -837,8 +841,8 @@ TEST_P(DiskAnnReadBudgetTest, LargeVectorSearchReleasesIdleCandidateSlots) {
     EXPECT_EQ(kDimension * sizeof(float),
               result.doc_list_.front().vector_string().size());
   }
-  ASSERT_TRUE(Budget::configure_fixed_rss(
-      rss, used_without_vectors + kFetchAllowance));
+  ASSERT_TRUE(
+      Budget::configure_fixed_rss(rss, used_without_vectors + kFetchAllowance));
   VectorDataBuffer fetched;
   EXPECT_EQ(0, index->fetch(7, &fetched));
   EXPECT_EQ(0, index->fetch(8, &fetched));
@@ -928,7 +932,8 @@ TEST_P(DiskAnnReadBudgetTest, SameThreadSwitchRssRefusalAndRetry) {
   query->list_size = 48;
   query->fetch_vector = true;
   const VectorData first_input{DenseVector{first_rows.data() + kDimension}};
-  const VectorData second_input{DenseVector{second_rows.data() + 2 * kDimension}};
+  const VectorData second_input{
+      DenseVector{second_rows.data() + 2 * kDimension}};
 
   SearchResult result;
   ASSERT_EQ(0, second->search(second_input, query, &result));
@@ -953,7 +958,8 @@ TEST_P(DiskAnnReadBudgetTest, SameThreadSwitchRssRefusalAndRetry) {
   std::array<int64_t, 2> ids{-42, -42};
   std::array<float, 2> scores{-42.0f, -42.0f};
   EXPECT_EQ(core::IndexError_NoMemory,
-            second->search_internal_ids(second_input, query, ids.data(), scores.data()));
+            second->search_internal_ids(second_input, query, ids.data(),
+                                        scores.data()));
   EXPECT_EQ(-42, ids.front());
   EXPECT_EQ(-42.0f, scores.front());
   VectorDataBuffer fetched;
@@ -970,7 +976,7 @@ TEST_P(DiskAnnReadBudgetTest, SameThreadSwitchRssRefusalAndRetry) {
   EXPECT_EQ("standalone", assigned.vector_string());
   EXPECT_EQ(vector_data, saved.vector_string().data());
   ASSERT_EQ(0, second->search_internal_ids(second_input, query, ids.data(),
-                                            scores.data()));
+                                           scores.data()));
   EXPECT_EQ(static_cast<int64_t>(second_key), ids.front());
   ASSERT_EQ(0, second->fetch(2, &fetched));
   const auto previous = std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
@@ -1017,19 +1023,27 @@ TEST_P(DiskAnnReadBudgetTest, ProviderReportsKeyReadFailure) {
   auto &rss = ailego::MemoryLimitPool::get_instance();
   ASSERT_TRUE(rss.configure_process_rss_limit(1));
   ASSERT_GT(rss.process_rss(), rss.process_rss_limit());
-  auto iter = provider->create_iterator();
-  ASSERT_NE(nullptr, iter);
+  for (bool include_empty : {false, true}) {
+    SCOPED_TRACE(include_empty);
+    auto iter = include_empty ? provider->create_slot_iterator()
+                              : provider->create_iterator();
+    ASSERT_NE(nullptr, iter);
+    if (GetParam() == StorageType::kBufferPool) {
+      EXPECT_FALSE(iter->is_valid());
+      EXPECT_EQ(core::IndexError_NoMemory, iter->status());
+      iter->next();
+      EXPECT_EQ(core::IndexError_NoMemory, iter->status());
+    } else {
+      ASSERT_TRUE(iter->is_valid());
+      EXPECT_EQ(0u, iter->key());
+    }
+  }
   if (GetParam() == StorageType::kBufferPool) {
-    EXPECT_FALSE(iter->is_valid());
-    EXPECT_EQ(core::IndexError_NoMemory, iter->status());
-    iter->next();
-    EXPECT_EQ(core::IndexError_NoMemory, iter->status());
-  } else {
-    ASSERT_TRUE(iter->is_valid());
-    EXPECT_EQ(0u, iter->key());
+    VectorDataBuffer fetched;
+    EXPECT_EQ(core::IndexError_NoMemory, index->fetch(0, &fetched));
   }
   ASSERT_TRUE(rss.configure_process_rss_limit(0));
-  iter = provider->create_iterator();
+  auto iter = provider->create_iterator();
   for (uint32_t key = 0; key < kDocs; ++key) {
     ASSERT_TRUE(iter->is_valid());
     EXPECT_EQ(key, iter->key());
@@ -1059,8 +1073,10 @@ TEST_P(DiskAnnReadBudgetTest, NestedInternalIdsStayIsolated) {
   const VectorData second_input{DenseVector{inner.data() + 40 * kDimension}};
   int64_t expected = -1, expected_inner = -1;
   float expected_score = -1, expected_inner_score = -1;
-  ASSERT_EQ(0, first->search_internal_ids(first_input, query, &expected, &expected_score));
-  ASSERT_EQ(0, second->search_internal_ids(second_input, query, &expected_inner, &expected_inner_score));
+  ASSERT_EQ(0, first->search_internal_ids(first_input, query, &expected,
+                                          &expected_score));
+  ASSERT_EQ(0, second->search_internal_ids(second_input, query, &expected_inner,
+                                           &expected_inner_score));
   ASSERT_GE(expected, 0);
   ASSERT_GE(expected_inner, 0);
   ASSERT_NE(expected, expected_inner);
@@ -1073,13 +1089,15 @@ TEST_P(DiskAnnReadBudgetTest, NestedInternalIdsStayIsolated) {
   outer_query->filter->set([&](uint64_t) {
     if (!invoked) {
       invoked = true;
-      nested_status = second->search_internal_ids(second_input, query, &nested, &nested_score);
+      nested_status = second->search_internal_ids(second_input, query, &nested,
+                                                  &nested_score);
     }
     return false;
   });
   int64_t result = -1;
   float score = -1;
-  EXPECT_EQ(0, first->search_internal_ids(first_input, outer_query, &result, &score));
+  EXPECT_EQ(
+      0, first->search_internal_ids(first_input, outer_query, &result, &score));
   EXPECT_TRUE(invoked);
   EXPECT_EQ(0, nested_status);
   EXPECT_EQ(expected_inner, nested);

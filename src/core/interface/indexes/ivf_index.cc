@@ -21,6 +21,7 @@
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf/ivf_streamer.h"
 #include "algorithm/ivf_rabitq/ivf_rabitq_params.h"
+#include "utility/document_slot_mapping.h"
 #include "utility/utility_params.h"
 #include "holder_builder.h"
 #if RABITQ_SUPPORTED
@@ -110,6 +111,7 @@ int IVFIndex::create_and_init_streamer(const BaseIndexParam &param) {
     param_.niters = std::max(1, std::min(1024, param_.niters));
   }
 
+  proxima_index_params_.set(core::PARAM_IVF_SEARCHER_DOCUMENT_IDS, true);
   proxima_index_params_.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT,
                             param_.nlist);
   ailego::Params cluster_params;
@@ -204,6 +206,7 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
       dedicated ? "IvfRabitqStreamer" : "IVFStreamer");
   if (!streamer) return core::IndexError_NoExist;
   auto params = proxima_index_params_;
+  params.set(core::PARAM_IVF_SEARCHER_DOCUMENT_IDS, true);
 #if RABITQ_SUPPORTED
   if (dedicated) {
     params.set(core::PARAM_RABITQ_GENERAL_DIMENSION,
@@ -248,6 +251,9 @@ int IVFIndex::open(const std::string &file_path,
     return core::IndexError_Unsupported;
   }
 #endif
+  if (storage_ && !is_open_) ivf_quantizer_.reset();
+  int reopen_status = prepare_reopen(param_);
+  if (reopen_status != 0) return reopen_status;
   ailego::Params storage_params;
   const char *name;
   switch (storage_options.type) {
@@ -274,15 +280,35 @@ int IVFIndex::open(const std::string &file_path,
                 core::IndexError::What(ret));
       return core::IndexError_Runtime;
     }
-    ret = load_streamer(storage);
+    ret = open_empty_builder(storage);
+    if (ret == core::IndexError_NoExist) {
+      ret = load_streamer(storage);
+    } else if (ret == 0) {
+      const auto &attrs = empty_builder_->meta().attributes();
+      legacy_rabitq_ = attrs.get_as_int32("index_type") ==
+                       static_cast<int>(IndexType::kIVFRabitq);
+      use_rabitq_ = legacy_rabitq_ || attrs.get_as_bool("rabitq");
+    }
     if (ret != 0) return ret;
-    is_trained_ = true;
   }
+  uses_external_keys_ = !storage_options.create_new &&
+                        storage->has(core::kLegacyExternalKeySlots);
   storage_ = std::move(storage);
   file_path_ = file_path;
   is_read_only_ = storage_options.read_only;
+  holder_.reset();
+  decltype(doc_cache_){}.swap(doc_cache_);
+  build_stage_ = BuildStage::kCollecting;
+  is_trained_ = !storage_options.create_new;
   is_open_ = true;
   return 0;
+}
+
+uint32_t IVFIndex::get_vector_count() const {
+  if (!is_open_) return 0;
+  std::lock_guard<std::mutex> lock(mutex_);
+  return is_trained_ ? Index::get_vector_count()
+                     : CountCachedVectors(doc_cache_);
 }
 
 int IVFIndex::generate_holder() {
@@ -296,23 +322,8 @@ int IVFIndex::add(const VectorData &vector, uint32_t doc_id) {
     LOG_ERROR("this IVF index is trained or has a pending build");
     return core::IndexError_Runtime;
   }
-  if (!std::holds_alternative<DenseVector>(vector.vector)) {
-    LOG_ERROR("Invalid vector data");
-    return core::IndexError_Runtime;
-  }
-  const DenseVector &dense_vector = std::get<DenseVector>(vector.vector);
-  std::string out_vector_buffer = std::string(
-      static_cast<const char *>(dense_vector.data),
-      input_vector_meta_.dimension() * input_vector_meta_.unit_size());
-
-  std::lock_guard<std::mutex> lock(mutex_);
-  while (doc_cache_.size() <= doc_id) {
-    std::string fake_data(
-        input_vector_meta_.dimension() * input_vector_meta_.unit_size(), 0);
-    doc_cache_.push_back(std::make_pair(kInvalidKey, fake_data));
-  }
-  doc_cache_[doc_id] = std::make_pair(doc_id, out_vector_buffer);
-  return 0;
+  return AddCachedVector(vector, doc_id, input_vector_meta_, mutex_,
+                         doc_cache_);
 }
 
 int IVFIndex::train() {
@@ -323,6 +334,14 @@ int IVFIndex::train() {
   if (build_stage_ == BuildStage::kCollecting) {
     int ret = generate_holder();
     if (ret != 0) {
+      return ret;
+    }
+    if (holder_->count() == 0 && holder_->slot_count() != 0) {
+      ret = persist_empty_builder(holder_->slot_count());
+      if (ret == 0) {
+        holder_.reset();
+        decltype(doc_cache_)().swap(doc_cache_);
+      }
       return ret;
     }
     ret = builder_->train(holder_);
@@ -514,6 +533,7 @@ int IVFIndex::_prepare_for_search(
     return core::IndexError_Unsupported;
   }
 
+  if (empty_builder_) return 0;
   // The public IVF type shares one thread-local context slot across its
   // posting formats. Replace an incompatible context before applying options.
   auto *ivf_context = dynamic_cast<core::IVFSearcherContext *>(context.get());
@@ -575,6 +595,13 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
     LOG_ERROR("Cannot merge into a trained IVF index; use a new target");
     return core::IndexError_Unsupported;
   }
+  if (std::any_of(doc_cache_.begin(), doc_cache_.end(),
+                  [](const auto &doc) { return doc.first != kInvalidKey; })) {
+    LOG_ERROR("Cannot merge into a builder with pending vectors");
+    return core::IndexError_Unsupported;
+  }
+  const int source_status = validate_merge_sources(indexes);
+  if (source_status != 0) return source_status;
   // A new merge (including a retry) rebuilds from its explicit inputs. Do not
   // reuse a partially trained builder or silently resume different inputs.
   int ret = reset_builder();
@@ -585,6 +612,10 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
   int pre_ret = Index::merge(indexes, filter, options);
   if (pre_ret != 0) {
     return pre_ret;
+  }
+  if (empty_builder_) {
+    decltype(doc_cache_)().swap(doc_cache_);
+    return 0;
   }
   build_stage_ = BuildStage::kBuilt;
   // Index::merge marks the reduce phase complete. IVF is not usable until

@@ -25,6 +25,7 @@
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "tests/core/algorithm/ivf/ivf_test_segment_storage.h"
 #include "tests/test_util.h"
 
 #if defined(__GNUC__) || defined(__GNUG__)
@@ -83,6 +84,209 @@ void build_process(IndexBuilder::Pointer &builder,
   auto &stats = builder->stats();
   ASSERT_EQ(0UL, stats.trained_count());
   ASSERT_EQ(0UL, stats.discarded_count());
+}
+
+TEST_F(FlatBuilderTest, BuildPreservesDeclaredSlotsAndProviderPositions) {
+  constexpr uint32_t dim = 16, slots = 6;
+  for (auto order : {IndexMeta::MO_ROW, IndexMeta::MO_COLUMN}) {
+    IndexMeta meta(IndexMeta::DT_FP32, dim);
+    meta.set_major_order(order);
+    meta.set_metric("SquaredEuclidean", 0, Params{});
+    for (const auto &rows : std::vector<std::vector<uint64_t>>{
+             {},
+             {2},
+             {4, 1},
+             {UINT64_MAX, 40, UINT64_MAX, 70, UINT64_MAX, UINT64_MAX}}) {
+      SCOPED_TRACE(testing::PrintToString(rows));
+      auto input =
+          std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dim);
+      std::vector<uint64_t> expected(slots, UINT64_MAX);
+      for (size_t i = 0; i < rows.size(); ++i) {
+        const auto key = rows[i];
+        ASSERT_TRUE(input->emplace(
+            key, NumericalVector<float>(dim, key == UINT64_MAX ? 0 : key)));
+        if (key != UINT64_MAX) expected[rows.size() == slots ? i : key] = key;
+      }
+      input->set_slot_count(slots);
+      IndexHolder::Pointer holder = input;
+      IndexSearcher::Pointer previous;
+      for (int pass = 0; pass < 2; ++pass) {
+        SCOPED_TRACE(pass);
+        const auto path = dir_ + "nullable." + std::to_string(pass);
+        auto builder = IndexFactory::CreateBuilder("FlatBuilder");
+        auto dumper = IndexFactory::CreateDumper("FileDumper");
+        ASSERT_EQ(0, builder->init(meta, {}));
+        ASSERT_EQ(0, dumper->create(path));
+        ASSERT_EQ(0, IndexBuilder::TrainBuildAndDump(builder, holder, dumper));
+        ASSERT_EQ(slots, builder->slot_count());
+        ASSERT_EQ(0, dumper->close());
+        auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+        auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
+        ASSERT_EQ(0, storage->open(path, false));
+        ASSERT_EQ(0, searcher->init({}));
+        if (rows.size() == 1) {
+          auto unreadable = std::make_shared<test::TestSegmentStorage>();
+          unreadable->segments = storage->get_all();
+          ASSERT_TRUE(unreadable->has(FLAT_SEGMENT_SLOTS_SEG_ID));
+          unreadable->segments.at(FLAT_SEGMENT_SLOTS_SEG_ID).reset();
+          EXPECT_EQ(IndexError_ReadData, searcher->load(unreadable, {}));
+        }
+        ASSERT_EQ(0, searcher->load(storage, {}));
+        auto provider = searcher->create_provider();
+        ASSERT_EQ(slots, provider->slot_count());
+        ASSERT_EQ(
+            slots - std::count(expected.begin(), expected.end(), UINT64_MAX),
+            provider->count());
+        auto iter = provider->create_slot_iterator();
+        for (auto key : expected) {
+          ASSERT_TRUE(iter->is_valid());
+          EXPECT_EQ(key, iter->key());
+          if (key == UINT64_MAX) {
+            EXPECT_EQ(nullptr, iter->data());
+          } else {
+            ASSERT_NE(nullptr, iter->data());
+            EXPECT_FLOAT_EQ(key, *static_cast<const float *>(iter->data()));
+          }
+          iter->next();
+        }
+        EXPECT_FALSE(iter->is_valid());
+        EXPECT_EQ(0, iter->status());
+        holder = provider;
+        previous = std::move(searcher);
+      }
+    }
+  }
+}
+
+TEST_F(FlatBuilderTest, DenseProviderKeepsPhysicalOrderWithoutSlotSegment) {
+  struct Provider : MultiPassIndexProvider<IndexMeta::DT_FP32> {
+    explicit Provider(size_t dim)
+        : MultiPassIndexProvider(dim), physical(dim) {}
+    Iterator::Pointer create_slot_iterator() override {
+      return physical.create_iterator();
+    }
+    MultiPassIndexHolder<IndexMeta::DT_FP32> physical;
+  };
+
+  auto source = std::make_shared<Provider>(DIMENSION);
+  for (uint64_t key : {40U, 70U}) {
+    ASSERT_TRUE(source->emplace(key, NumericalVector<float>(DIMENSION, key)));
+  }
+  for (uint64_t key : {70U, 40U}) {
+    ASSERT_TRUE(
+        source->physical.emplace(key, NumericalVector<float>(DIMENSION, key)));
+  }
+  ASSERT_EQ(source->count(), source->slot_count());
+  auto builder = IndexFactory::CreateBuilder("FlatBuilder");
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  const auto path = dir_ + "dense_provider";
+  ASSERT_EQ(0, builder->init(meta_, {}));
+  ASSERT_EQ(0, dumper->create(path));
+  ASSERT_EQ(0, IndexBuilder::TrainBuildAndDump(builder, source, dumper));
+  ASSERT_EQ(0, dumper->close());
+  auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+  auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
+  ASSERT_EQ(0, storage->open(path, false));
+  EXPECT_EQ(nullptr, storage->get(FLAT_SEGMENT_SLOTS_SEG_ID));
+  ASSERT_EQ(0, searcher->init({}));
+  ASSERT_EQ(0, searcher->load(storage, {}));
+  auto provider = searcher->create_provider();
+  ASSERT_EQ(2U, provider->slot_count());
+  auto iter = provider->create_slot_iterator();
+  for (uint64_t key : {70U, 40U}) {
+    ASSERT_TRUE(iter->is_valid());
+    EXPECT_EQ(key, iter->key());
+    ASSERT_NE(nullptr, iter->data());
+    EXPECT_FLOAT_EQ(key, *static_cast<const float *>(iter->data()));
+    iter->next();
+  }
+  EXPECT_FALSE(iter->is_valid());
+  EXPECT_EQ(0, iter->status());
+}
+
+TEST_F(FlatBuilderTest, LegacyDumpKeepsHolesOutOfSearchAndValueIteration) {
+  constexpr uint32_t dim = 16, slots = 34;
+  const IndexQueryMeta query_meta(IndexMeta::DT_FP32, dim);
+  float queries[2 * dim]{};
+  // Legacy dumps include zero feature rows with invalid keys for holes.
+  auto holder = std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dim);
+  for (uint32_t id = 0; id < slots; ++id) {
+    const bool live = id == 1 || id == 32;
+    ASSERT_TRUE(holder->emplace(live ? id : UINT64_MAX,
+                                NumericalVector<float>(dim, live ? 1 : 0)));
+  }
+  for (auto order : {IndexMeta::MO_ROW, IndexMeta::MO_COLUMN}) {
+    IndexMeta meta(IndexMeta::DT_FP32, dim);
+    meta.set_major_order(order);
+    meta.set_metric("SquaredEuclidean", 0, Params{});
+    const auto path = dir_ + "legacy_gaps." + std::to_string(order);
+    auto builder = IndexFactory::CreateBuilder("FlatBuilder");
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, builder->init(meta, {}));
+    ASSERT_EQ(0, dumper->create(path));
+    ASSERT_EQ(0, IndexBuilder::TrainBuildAndDump(builder, holder, dumper));
+    ASSERT_EQ(0, dumper->close());
+    auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
+    auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+    ASSERT_EQ(0, storage->open(path, false));
+    ASSERT_EQ(0, searcher->init({}));
+    ASSERT_EQ(0, searcher->load(storage, {}));
+    auto provider = searcher->create_provider();
+    ASSERT_NE(nullptr, provider);
+    EXPECT_EQ(2U, provider->count());
+    EXPECT_EQ(slots, provider->slot_count());
+    EXPECT_EQ(nullptr, provider->get_vector(UINT64_MAX));
+    auto values = provider->create_iterator();
+    auto all = provider->create_slot_iterator();
+    for (uint32_t id = 0; id < slots; ++id) {
+      ASSERT_TRUE(all->is_valid());
+      if (id == 1 || id == 32) {
+        ASSERT_TRUE(values->is_valid());
+        EXPECT_EQ(id, values->key());
+        EXPECT_EQ(id, all->key());
+        values->next();
+      } else {
+        EXPECT_EQ(UINT64_MAX, all->key());
+        EXPECT_EQ(nullptr, all->data());
+      }
+      all->next();
+    }
+    EXPECT_FALSE(values->is_valid());
+    EXPECT_FALSE(all->is_valid());
+    EXPECT_EQ(0, values->status());
+    EXPECT_EQ(0, all->status());
+
+    auto ctx = searcher->create_context();
+    for (bool filtered : {false, true}) {
+      if (filtered)
+        ctx->set_filter([](uint64_t key) {
+          EXPECT_NE(UINT64_MAX, key);
+          return false;
+        });
+      for (uint32_t topk : {1U, slots}) {
+        ctx->set_topk(topk);
+        for (uint32_t count : {1U, 2U}) {
+          const int ret =
+              count == 1
+                  ? searcher->search_impl(queries, query_meta, ctx)
+                  : searcher->search_impl(queries, query_meta, count, ctx);
+          ASSERT_EQ(0, ret);
+          for (uint32_t q = 0; q < count; ++q) {
+            ASSERT_EQ(std::min(topk, 2U), ctx->result(q).size());
+            for (const auto &doc : ctx->result(q))
+              EXPECT_TRUE(doc.key() == 1 || doc.key() == 32);
+          }
+        }
+      }
+    }
+    ctx->set_group_params(2, 1);
+    ctx->set_group_by([](uint64_t key) {
+      EXPECT_NE(UINT64_MAX, key);
+      return std::to_string(key);
+    });
+    ASSERT_EQ(0, searcher->search_impl(queries, query_meta, ctx));
+    EXPECT_EQ(2U, ctx->group_result().size());
+  }
 }
 
 TEST_F(FlatBuilderTest, TestInitSuccess) {
@@ -541,6 +745,58 @@ TEST_F(FlatBuilderTest, ThresholdBackendRebinding) {
   context.reset_threshold();
   context.update_index_metric(ip_metric);
   EXPECT_FLOAT_EQ(std::numeric_limits<float>::max(), context.threshold());
+}
+
+TEST_F(FlatBuilderTest, MissingCandidatesNeverReachCallbacks) {
+  constexpr size_t dimension = 2;
+  const uint64_t high_key = (uint64_t{1} << 40) + 7;
+  IndexMeta meta(IndexMeta::DT_FP32, dimension);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  for (auto order : {IndexMeta::MO_ROW, IndexMeta::MO_COLUMN}) {
+    SCOPED_TRACE(static_cast<int>(order));
+    meta.set_major_order(order);
+    auto holder =
+        std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dimension);
+    NumericalVector<float> vector(dimension, 0.0f);
+    ASSERT_TRUE(holder->emplace(high_key, vector));
+    ASSERT_TRUE(holder->emplace(3, vector));
+    const auto path = dir_ + "MissingCandidates";
+    BuildIndex(meta, holder, path);
+    IndexSearcher::Pointer searcher;
+    LoadIndex(path, searcher);
+    ASSERT_NE(nullptr, searcher);
+    const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dimension);
+    const std::vector<std::vector<uint64_t>> keys{
+        {high_key, UINT64_MAX, 999, 3}};
+    for (bool grouped : {false, true}) {
+      auto context = searcher->create_context();
+      context->set_topk(10);
+      context->set_filter([&](uint64_t key) {
+        EXPECT_TRUE(key == high_key || key == 3) << key;
+        return false;
+      });
+      if (grouped) {
+        context->set_group_params(2, 1);
+        context->set_group_by([&](uint64_t key) {
+          EXPECT_TRUE(key == high_key || key == 3) << key;
+          return std::to_string(key);
+        });
+      }
+      ASSERT_EQ(0, searcher->search_bf_by_p_keys_impl(vector.data(), keys,
+                                                      qmeta, context));
+      if (grouped) {
+        ASSERT_EQ(2U, context->group_result().size());
+        for (const auto &group : context->group_result()) {
+          ASSERT_EQ(1U, group.docs().size());
+          EXPECT_EQ(std::to_string(group.docs()[0].key()), group.group_id());
+        }
+      } else {
+        ASSERT_EQ(2U, context->result().size());
+        for (const auto &doc : context->result())
+          EXPECT_TRUE(doc.key() == high_key || doc.key() == 3);
+      }
+    }
+  }
 }
 
 TEST_F(FlatBuilderTest, RadiusAcrossFlatBackendsAndQueryModes) {

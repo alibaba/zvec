@@ -32,6 +32,29 @@ static const std::string FLAT_LINEAR_LIST_HEAD_SEG_ID = "flat.linear_list_head";
 static const std::string FLAT_SEGMENT_KEYS_SEG_ID("flat.keys");
 static const std::string FLAT_SEGMENT_FEATURES_SEG_ID("flat.features");
 static const std::string FLAT_SEGMENT_MAPPING_SEG_ID("flat.mapping");
+// Compact feature positions in document order, followed by the total slot
+// count.
+static const std::string FLAT_SEGMENT_SLOTS_SEG_ID("flat.slots");
+
+inline int FinishFlatSegment(IndexDumper &dumper, const std::string &name,
+                             size_t bytes, size_t *written = nullptr) {
+  const size_t padding = ailego_align(bytes, 32) - bytes;
+  const char zeros[32]{};
+  if (padding && dumper.write(zeros, padding) != padding)
+    return IndexError_WriteData;
+  if (written) *written += padding;
+  return dumper.append(name, bytes, padding, 0);
+}
+
+template <typename T>
+int WriteFlatArray(IndexDumper &dumper, const std::string &name,
+                   const std::vector<T> &values, size_t *written = nullptr) {
+  const size_t bytes = values.size() * sizeof(T);
+  if (bytes && dumper.write(values.data(), bytes) != bytes)
+    return IndexError_WriteData;
+  if (written) *written += bytes;
+  return FinishFlatSegment(dumper, name, bytes, written);
+}
 
 // index params
 static const std::string PARAM_FLAT_USE_EXTERNAL_VECTOR(

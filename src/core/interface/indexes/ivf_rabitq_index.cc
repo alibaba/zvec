@@ -23,8 +23,10 @@
 
 #if RABITQ_SUPPORTED
 #include "algorithm/hnsw_rabitq/hnsw_rabitq_params.h"
+#include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf_rabitq/ivf_rabitq_params.h"
 #include "algorithm/ivf_rabitq/ivf_rabitq_streamer.h"
+#include "utility/document_slot_mapping.h"
 #endif
 
 namespace zvec::core_interface {
@@ -59,6 +61,7 @@ int IVFRabitqIndex::create_and_init_streamer(const BaseIndexParam &param) {
     return core::IndexError_Unsupported;
   }
 
+  proxima_index_params_.set(core::PARAM_IVF_SEARCHER_DOCUMENT_IDS, true);
   proxima_index_params_.set(core::PARAM_IVF_RABITQ_NLIST, param_.nlist);
   proxima_index_params_.set(core::PARAM_RABITQ_TOTAL_BITS, param_.total_bits);
   proxima_index_params_.set(core::PARAM_RABITQ_SAMPLE_COUNT,
@@ -107,6 +110,8 @@ int IVFRabitqIndex::open(const std::string &file_path,
     LOG_ERROR("Cannot create storage for a read-only index");
     return core::IndexError_Runtime;
   }
+  int reopen_status = prepare_reopen(param_);
+  if (reopen_status != 0) return reopen_status;
   ailego::Params storage_params;
   file_path_ = file_path;
   is_read_only_ = storage_options.read_only;
@@ -132,15 +137,26 @@ int IVFRabitqIndex::open(const std::string &file_path,
                 core::IndexError::What(ret));
       return core::IndexError_Runtime;
     }
-    if (streamer_ == nullptr || streamer_->open(storage_) != 0) {
-      LOG_ERROR("Failed to open streamer, path: %s", file_path_.c_str());
-      return core::IndexError_Runtime;
-    }
-    is_trained_ = true;
+    ret = open_empty_builder(storage_);
+    if (ret == core::IndexError_NoExist)
+      ret = streamer_ ? streamer_->open(storage_) : core::IndexError_NoReady;
+    if (ret != 0) return ret;
   }
+  holder_.reset();
+  decltype(doc_cache_){}.swap(doc_cache_);
+  uses_external_keys_ = !storage_options.create_new &&
+                        storage_->has(core::kLegacyExternalKeySlots);
+  is_trained_ = !storage_options.create_new;
   is_open_ = true;
   return 0;
 #endif  // RABITQ_SUPPORTED
+}
+
+uint32_t IVFRabitqIndex::get_vector_count() const {
+  if (!is_open_) return 0;
+  std::lock_guard<std::mutex> lock(mutex_);
+  return is_trained_ ? Index::get_vector_count()
+                     : CountCachedVectors(doc_cache_);
 }
 
 int IVFRabitqIndex::generate_holder() {
@@ -165,23 +181,8 @@ int IVFRabitqIndex::add(const VectorData &vector, uint32_t doc_id) {
     LOG_ERROR("this IVF RaBitQ index is trained");
     return core::IndexError_Runtime;
   }
-  if (!std::holds_alternative<DenseVector>(vector.vector)) {
-    LOG_ERROR("Invalid vector data");
-    return core::IndexError_Runtime;
-  }
-  const DenseVector &dense_vector = std::get<DenseVector>(vector.vector);
-  std::string out_vector_buffer = std::string(
-      static_cast<const char *>(dense_vector.data),
-      input_vector_meta_.dimension() * input_vector_meta_.unit_size());
-
-  std::lock_guard<std::mutex> lock(mutex_);
-  while (doc_cache_.size() <= doc_id) {
-    std::string fake_data(
-        input_vector_meta_.dimension() * input_vector_meta_.unit_size(), 0);
-    doc_cache_.push_back(std::make_pair(kInvalidKey, fake_data));
-  }
-  doc_cache_[doc_id] = std::make_pair(doc_id, out_vector_buffer);
-  return 0;
+  return AddCachedVector(vector, doc_id, input_vector_meta_, mutex_,
+                         doc_cache_);
 #endif  // RABITQ_SUPPORTED
 }
 
@@ -200,6 +201,14 @@ int IVFRabitqIndex::train() {
   }
 
   // Train centroids + rotator
+  if (holder_->count() == 0 && holder_->slot_count() != 0) {
+    ret = persist_empty_builder(holder_->slot_count());
+    if (ret == 0) {
+      holder_.reset();
+      decltype(doc_cache_)().swap(doc_cache_);
+    }
+    return ret;
+  }
   ret = builder_->train(holder_);
   if (ret != 0) {
     LOG_ERROR("Failed to train IVF RaBitQ index, ret=%d", ret);
@@ -258,11 +267,22 @@ int IVFRabitqIndex::merge(const std::vector<Index::Pointer> &indexes,
   LOG_ERROR("%s", core::kRabitqUnsupportedPlatform);
   return core::IndexError_Unsupported;
 #else
+  if (indexes.empty()) return 0;
+  if (is_trained_) return core::IndexError_Unsupported;
+  if (std::any_of(doc_cache_.begin(), doc_cache_.end(),
+                  [](const auto &doc) { return doc.first != kInvalidKey; })) {
+    LOG_ERROR("Cannot merge into a builder with pending vectors");
+    return core::IndexError_Unsupported;
+  }
   int ret = Index::merge(indexes, filter, options);
   if (ret != 0) {
     return ret;
   }
 
+  if (empty_builder_) {
+    decltype(doc_cache_)().swap(doc_cache_);
+    return 0;
+  }
   auto dumper = core::IndexFactory::CreateDumper("FileDumper");
   if (!dumper) {
     LOG_ERROR("Failed to create FileDumper");
@@ -329,6 +349,7 @@ int IVFRabitqIndex::_prepare_for_search(
     LOG_ERROR("nprobe must be greater than 0");
     return core::IndexError_InvalidArgument;
   }
+  if (empty_builder_) return 0;
   _set_group_by_on_context(search_param, context);
   context->set_topk(search_param->topk);
   context->set_fetch_vector(false);

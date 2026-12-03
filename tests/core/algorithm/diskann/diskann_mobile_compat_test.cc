@@ -501,12 +501,41 @@ TEST(DiskAnnMobileCompatTest, CompactKeysAndFallbackSurviveCloneAndReload) {
     ASSERT_NE(clone, nullptr);
     entity.clear();
     storage.reset();
+    EXPECT_EQ(clone->slot_count(), keys.size());
+    EXPECT_EQ(clone->vector_count(),
+              keys.size() - std::count(keys.begin(), keys.end(), kInvalidKey));
     for (size_t i = 0; i < keys.size(); ++i) {
       EXPECT_EQ(clone->get_key(i), keys[i]);
-      EXPECT_EQ(clone->get_id(keys[i]), i);
+      EXPECT_EQ(clone->get_id(keys[i]),
+                keys[i] == kInvalidKey ? kInvalidId : i);
     }
     EXPECT_EQ(clone->get_id(3), kInvalidId);
     EXPECT_EQ(clone->get_id(99), kInvalidId);
+  }
+}
+
+TEST(DiskAnnMobileCompatTest, IdentityPrefixPreservesTrailingDocumentSlots) {
+  IndexMeta meta(IndexMeta::DataType::DT_FP32, 4);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  for (diskann_id_t tail : {kInvalidId, diskann_id_t{0}}) {
+    TemporaryFile file;
+    ASSERT_TRUE(write_key_fixture(file.path(), {0, 1}, {0, 1, tail}, 2));
+    auto storage = IndexFactory::CreateStorage("FileReadStorage");
+    ASSERT_EQ(0, storage->open(file.path(), false));
+    DiskAnnSearcherEntity entity;
+    const int ret = entity.load(meta, storage, true);
+    if (tail != kInvalidId) {
+      EXPECT_EQ(IndexError_InvalidFormat, ret);
+      continue;
+    }
+    ASSERT_EQ(0, ret);
+    auto clone = entity.clone();
+    ASSERT_NE(nullptr, clone);
+    EXPECT_EQ(3U, clone->slot_count());
+    LegacyDocumentSlotCursor cursor;
+    diskann_id_t id = 0;
+    ASSERT_EQ(0, clone->read_slot_id(2, &id, cursor));
+    EXPECT_EQ(kInvalidId, id);
   }
 }
 
