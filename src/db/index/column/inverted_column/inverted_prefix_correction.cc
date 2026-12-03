@@ -314,8 +314,8 @@ Status InvertedPrefixCorrection::finish() {
       array_container_s *target =
           array_container_create_given_capacity(cardinality);
       if (!target) {
-        return Status::InternalError(
-            "Failed to allocate prefix array container");
+        return Status(StatusCode::RESOURCE_EXHAUSTED,
+                      "Failed to allocate prefix array container");
       }
       target->cardinality = static_cast<int32_t>(bitset_extract_setbits_uint16(
           bits->words, kBitsetWords, target->array, 0));

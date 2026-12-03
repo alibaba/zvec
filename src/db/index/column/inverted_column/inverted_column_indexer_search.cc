@@ -451,10 +451,10 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
   if (!index || scan_partial_bucket) {
     auto result = scan_left ? scan_bitmap_lt(term, plan.left_inclusive)
                             : scan_bitmap_gt(term, !plan.left_inclusive);
-    if (result && plan.flip) {
-      result = flip_bitmap(result.value());
+    if (!result || !plan.flip) {
+      return result;
     }
-    return result;
+    return flip_bitmap(result.value());
   }
 
   const bool subtract_terms = plan.path == RangeQueryPath::PrefixSubtract;
@@ -466,7 +466,8 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
           ? roaring_bitmap_copy(index->prefixes[plan.prefix_index].bitmap.get())
           : roaring_bitmap_create());
   if (!bitmap) {
-    return tl::make_unexpected(Status::InternalError());
+    return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                      "Failed to allocate range query bitmap"));
   }
   std::optional<InvertedPrefixCorrection> correction;
   if (subtract_ranges && plan.range_end - plan.range_begin > 1 &&
@@ -495,7 +496,10 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
             ? reader.merge(value.data(), value.size(), bitmap.get(), subtract)
             : InvertedIndexCodec::merge_or(value.data(), value.size(), true,
                                            bitmap.get(), !plan.sparse_union);
-    if (status.ok() && !subtract && value[0] == 0) {
+    if (!status.ok()) {
+      return status;
+    }
+    if (!subtract && value[0] == 0) {
       needs_repair = true;
     }
     return status;
@@ -507,7 +511,11 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
     ranges->Seek(index->buckets[plan.range_begin].key);
     for (size_t i = plan.range_begin; i < plan.range_end; ++i) {
       if (!ranges->Valid() || ranges->key() != index->buckets[i].key) {
-        return tl::make_unexpected(Status::InternalError());
+        const auto read_status = ranges->status();
+        return tl::make_unexpected(
+            Status::InternalError("Failed to find expected range bucket: ",
+                                  read_status.ok() ? "unexpected end or key"
+                                                   : read_status.ToString()));
       }
       const auto value = ranges->value();
       auto status = merge(value, subtract_ranges);
@@ -516,8 +524,9 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
       }
       ranges->Next();
     }
-    if (!ranges->status().ok()) {
-      return tl::make_unexpected(Status::InternalError());
+    if (auto read_status = ranges->status(); !read_status.ok()) {
+      return tl::make_unexpected(Status::InternalError(
+          "Failed to read range buckets: ", read_status.ToString()));
     }
   }
 
@@ -533,7 +542,8 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
       const auto read_status =
           ctx_.db_->Get(ctx_.read_opts_, cf_terms_, term, &value);
       if (!read_status.ok()) {
-        return tl::make_unexpected(Status::InternalError());
+        return tl::make_unexpected(Status::InternalError(
+            "Failed to read range boundary term: ", read_status.ToString()));
       }
       const auto status = merge(rocksdb::Slice(value), subtract_terms);
       if (!status.ok()) {
@@ -564,8 +574,9 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
         }
         terms->Next();
       }
-      if (!terms->status().ok()) {
-        return tl::make_unexpected(Status::InternalError());
+      if (auto read_status = terms->status(); !read_status.ok()) {
+        return tl::make_unexpected(Status::InternalError(
+            "Failed to read range boundary terms: ", read_status.ToString()));
       }
     }
   }
@@ -593,7 +604,8 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_lt(
   roaring_bitmap_t *bitmap = roaring_bitmap_create();
   if (!bitmap) {
     LOG_ERROR("Failed to create bitmap");
-    return tl::make_unexpected(Status::InternalError());
+    return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                      "Failed to allocate range scan bitmap"));
   }
   AILEGO_DEFER([&]() {
     if (!s.ok()) {
@@ -605,6 +617,11 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_lt(
   iter_point = ctx_.db_->NewIterator(ctx_.read_opts_, cf_terms_);
   iter_point->SeekToFirst();
   AILEGO_DEFER([&]() { delete iter_point; });
+  if (auto read_status = iter_point->status(); !read_status.ok()) {
+    s = Status::InternalError("Failed to seek to the first term: ",
+                              read_status.ToString());
+    return tl::make_unexpected(s);
+  }
   if (is_sealed() && cf_ranges_) {
     iter_range = ctx_.db_->NewIterator(ctx_.read_opts_, cf_ranges_);
     iter_range->SeekToFirst();
@@ -620,7 +637,8 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_lt(
   bool lt;  // True if the current range or term is "less than" the search term
 
   // Process pre-aggregated range entries and merge matching bitmaps
-  if (iter_range && iter_range->Valid()) {
+  if (iter_range) {
+    const bool has_ranges = iter_range->Valid();
     std::optional<std::string> point_seek_start_pos;
     // 1. Merge ranges where the end boundary is less than the search term
     while (iter_range->Valid()) {
@@ -643,6 +661,11 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_lt(
       }
       iter_range->Next();
     }
+    if (auto read_status = iter_range->status(); !read_status.ok()) {
+      s = Status::InternalError("Failed to read range buckets: ",
+                                read_status.ToString());
+      return tl::make_unexpected(s);
+    }
     // 2. Change the start position of the point iterator
     if (point_seek_start_pos) {
       iter_point->Seek(*point_seek_start_pos);
@@ -655,7 +678,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_lt(
         s = Status::InternalError();
         return tl::make_unexpected(s);
       }
-    } else {
+    } else if (has_ranges) {
       iter_point->SeekToLast();
     }
   }
@@ -676,6 +699,11 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_lt(
     iter_point->Next();
   }
 
+  if (auto read_status = iter_point->status(); !read_status.ok()) {
+    s = Status::InternalError("Failed to read range terms: ",
+                              read_status.ToString());
+    return tl::make_unexpected(s);
+  }
   roaring_bitmap_repair_after_lazy(bitmap);
   return bitmap;
 }
@@ -687,7 +715,8 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_gt(
   roaring_bitmap_t *bitmap = roaring_bitmap_create();
   if (!bitmap) {
     LOG_ERROR("Failed to create bitmap");
-    return tl::make_unexpected(Status::InternalError());
+    return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                      "Failed to allocate range scan bitmap"));
   }
   AILEGO_DEFER([&]() {
     if (!s.ok()) {
@@ -745,6 +774,11 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_gt(
       }
       iter_range->Next();
     }
+    if (auto read_status = iter_range->status(); !read_status.ok()) {
+      s = Status::InternalError("Failed to read range buckets: ",
+                                read_status.ToString());
+      return tl::make_unexpected(s);
+    }
   }
 
   // Process individual point entries
@@ -769,6 +803,11 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_gt(
     iter_point->Next();
   }
 
+  if (auto read_status = iter_point->status(); !read_status.ok()) {
+    s = Status::InternalError("Failed to read range terms: ",
+                              read_status.ToString());
+    return tl::make_unexpected(s);
+  }
   roaring_bitmap_repair_after_lazy(bitmap);
   return bitmap;
 }

@@ -20,6 +20,7 @@
 #include <thread>
 #include <ailego/pattern/defer.h>
 #include <gtest/gtest.h>
+#include <rocksdb/iterator.h>
 #include <rocksdb/utilities/stackable_db.h>
 #include "db/index/column/inverted_column/inverted_indexer.h"
 #include "db/index/column/inverted_column/inverted_rocksdb_merger.h"
@@ -61,6 +62,9 @@ class ReadCounter : public rocksdb::StackableDB {
     if (cf && cf->GetName() == "value$TERMS") {
       ++term_gets;
     }
+    if (fail_get_key && key == *fail_get_key) {
+      return rocksdb::Status::IOError("injected Get failure");
+    }
     return StackableDB::Get(options, cf, key, value);
   }
 
@@ -74,20 +78,26 @@ class ReadCounter : public rocksdb::StackableDB {
     if (cf && cf->GetName() == "value$RANGES") {
       ++range_iters;
     }
+    if (cf && cf->GetName() == fail_iterator_cf) {
+      return rocksdb::NewErrorIterator(
+          rocksdb::Status::IOError("injected iterator read failure"));
+    }
     return StackableDB::NewIterator(options, cf);
   }
 
 
   rocksdb::Status Write(const rocksdb::WriteOptions &options,
                         rocksdb::WriteBatch *batch) override {
-    if (writes_to_fail > 0) {
-      --writes_to_fail;
+    if (fail_next_write) {
+      fail_next_write = false;
       return rocksdb::Status::IOError("injected write batch failure");
     }
     return StackableDB::Write(options, batch);
   }
 
-  size_t writes_to_fail{0};
+  std::optional<std::string> fail_get_key;
+  std::string fail_iterator_cf;
+  bool fail_next_write{false};
   std::atomic<size_t> reads{0};
   std::atomic<size_t> term_gets{0};
   std::atomic<size_t> term_iters{0};
@@ -149,15 +159,15 @@ class InvertedRangeCacheTest : public testing::Test {
   }
 
 
-  Status seal_with_failed_writes(size_t count) {
+  Status seal_with_failed_write() {
     auto original = std::move(context_.db_);
     auto writer = std::make_unique<ReadCounter>(original.get());
     auto *probe = writer.get();
-    probe->writes_to_fail = count;
+    probe->fail_next_write = true;
     context_.db_ = std::move(writer);
     AILEGO_DEFER([&]() { context_.db_ = std::move(original); });
     auto status = column_->seal();
-    EXPECT_EQ(probe->writes_to_fail, 0);
+    EXPECT_FALSE(probe->fail_next_write);
     return status;
   }
 
@@ -328,6 +338,12 @@ TEST_F(InvertedRangeCacheTest, LegacySealUsesRangeScansOnReadOnlyOpen) {
       InvertedRangeCache::Delete(batch, context_.get_cf(INVERT_CDF), "value")
           .ok());
   ASSERT_TRUE(context_.db_->Write(context_.write_opts_, &batch).ok());
+  auto cache = std::make_unique<InvertedRangeCache>();
+  ASSERT_TRUE(InvertedRangeCache::Load(
+                  context_, context_.get_cf(INVERT_CDF), "value",
+                  static_cast<uint32_t>(data.size() - 1), nullptr, &cache)
+                  .ok());
+  EXPECT_EQ(cache, nullptr);
   reopen();
   EXPECT_TRUE(column_->is_sealed());
   EXPECT_EQ(cached_range(column_), nullptr);
@@ -341,76 +357,93 @@ TEST_F(InvertedRangeCacheTest, LegacySealUsesRangeScansOnReadOnlyOpen) {
 }
 
 
-TEST_F(InvertedRangeCacheTest, InvalidPrefixFallsBackToRangeScans) {
+TEST_F(InvertedRangeCacheTest, LegacyRangeScansRejectIteratorErrors) {
   create();
-  const auto data = values();
+  values();
   ASSERT_TRUE(column_->seal().ok());
-  const auto *cache = cached_range(column_);
-  ASSERT_NE(cache, nullptr);
-  ASSERT_GE(cache->prefixes.size(), 4);
-  const auto bound =
-      Decode(cache->buckets[cache->prefixes[3].end_bucket - 1].end);
-  const std::vector<int32_t> bounds{-4001, -1, 0, 1, bound, 4001};
-  ASSERT_NE(range_plan(bound, CompareOp::LE).prefix_index, SIZE_MAX);
-  verify(data, bounds, Raw);
-  auto *cdf = context_.get_cf(INVERT_CDF);
-  ASSERT_NE(cdf, nullptr);
-  ASSERT_TRUE(context_.db_->Put({}, cdf, "value$PREFIX$b", "invalid").ok());
+  rocksdb::WriteBatch batch;
+  ASSERT_TRUE(
+      InvertedRangeCache::Delete(batch, context_.get_cf(INVERT_CDF), "value")
+          .ok());
+  ASSERT_TRUE(context_.db_->Write(context_.write_opts_, &batch).ok());
   reopen();
-  EXPECT_EQ(cached_range(column_), nullptr);
-  verify(data, bounds, Raw);
+  ASSERT_EQ(cached_range(column_), nullptr);
+
+  auto original = std::move(context_.db_);
+  auto counter = std::make_unique<ReadCounter>(original.get());
+  auto *reader = counter.get();
+  context_.db_ = std::move(counter);
+  AILEGO_DEFER([&]() { context_.db_ = std::move(original); });
+  for (const char *cf : {"value$TERMS", "value$RANGES"}) {
+    SCOPED_TRACE(cf);
+    reader->fail_iterator_cf = cf;
+    EXPECT_EQ(column_->search(Raw(0), CompareOp::LT), nullptr);
+    EXPECT_EQ(column_->search(Raw(0), CompareOp::GT), nullptr);
+  }
 }
 
 
-TEST_F(InvertedRangeCacheTest, FailedPrefixWriteUsesRangeScansOnReopen) {
+TEST_F(InvertedRangeCacheTest, InvalidOrUnreadablePrefixPreventsReadOnlyOpen) {
   create();
-  auto data = values();
-  ASSERT_TRUE(seal_with_failed_writes(1).ok());
-
-  std::string value;
-  ASSERT_TRUE(
-      context_.db_
-          ->Get(context_.read_opts_, "value" + INVERT_KEY_SEALED, &value)
-          .ok());
-  EXPECT_EQ(value, "sealed");
+  const auto data = values();
+  ASSERT_TRUE(column_->seal().ok());
   auto *cdf = context_.get_cf(INVERT_CDF);
   ASSERT_NE(cdf, nullptr);
-  EXPECT_TRUE(
-      context_.db_->Get({}, cdf, "value$PREFIX$a", &value).IsNotFound());
-  EXPECT_TRUE(
-      context_.db_->Get({}, cdf, "value$PREFIX$meta", &value).IsNotFound());
-  EXPECT_TRUE(context_.db_->Get({}, cdf, "value", &value).ok());
-  EXPECT_TRUE(column_->is_sealed());
-  ASSERT_NE(cached_range(column_), nullptr);
-  verify(data, {-1, 0, 42, 43}, Raw);
+  const char *prefix_key = "value$PREFIX$b";
+  std::string prefix;
+  ASSERT_TRUE(context_.db_->Get({}, cdf, prefix_key, &prefix).ok());
+
+  {
+    auto original = std::move(context_.db_);
+    auto counter = std::make_unique<ReadCounter>(original.get());
+    auto *reader = counter.get();
+    context_.db_ = std::move(counter);
+    AILEGO_DEFER([&]() { context_.db_ = std::move(original); });
+    for (const char *key : {"value$PREFIX$meta", prefix_key}) {
+      SCOPED_TRACE(key);
+      reader->fail_get_key = key;
+      EXPECT_EQ(InvertedColumnIndexer::CreateAndOpen("prefix_test", field_,
+                                                     context_, true),
+                nullptr);
+    }
+  }
+
+  ASSERT_TRUE(context_.db_->Put({}, cdf, prefix_key, "invalid").ok());
+  EXPECT_EQ(InvertedColumnIndexer::CreateAndOpen("prefix_test", field_,
+                                                 context_, true),
+            nullptr);
+  ASSERT_TRUE(context_.db_->Delete({}, cdf, prefix_key).ok());
+  EXPECT_EQ(InvertedColumnIndexer::CreateAndOpen("prefix_test", field_,
+                                                 context_, true),
+            nullptr);
+
+  ASSERT_TRUE(context_.db_->Put({}, cdf, prefix_key, prefix).ok());
   reopen();
-  EXPECT_EQ(cached_range(column_), nullptr);
-  verify(data, {-1, 0, 42, 43}, Raw);
+  ASSERT_NE(cached_range(column_), nullptr);
+  verify(data, {-4001, -1, 0, 1, 4001}, Raw);
 }
 
 
 TEST_F(InvertedRangeCacheTest, SealWithoutPrefixesRemovesStaleCache) {
   create();
-  auto data = values();
-  ASSERT_TRUE(column_->seal().ok());
+  const auto data = values(false, false, 1);
+  auto *cdf = context_.get_cf(INVERT_CDF);
+  ASSERT_NE(cdf, nullptr);
+  ASSERT_TRUE(context_.db_->Put({}, cdf, "value$PREFIX$meta", "stale").ok());
+  ASSERT_TRUE(context_.db_->Put({}, cdf, "value$PREFIX$a", "stale").ok());
   const auto seal_key = "value" + INVERT_KEY_SEALED;
-  ASSERT_TRUE(context_.db_->Delete({}, seal_key).ok());
-  column_.reset();
-  column_ = InvertedColumnIndexer::CreateAndOpen("prefix_test", field_,
-                                                 context_, false);
-  ASSERT_NE(column_, nullptr);
-  ASSERT_FALSE(column_->is_sealed());
 
-  EXPECT_FALSE(seal_with_failed_writes(2).ok());
+  EXPECT_FALSE(seal_with_failed_write().ok());
   EXPECT_FALSE(column_->is_sealed());
 
   std::string value;
   EXPECT_TRUE(context_.db_->Get({}, seal_key, &value).IsNotFound());
-  auto *cdf = context_.get_cf(INVERT_CDF);
-  ASSERT_NE(cdf, nullptr);
-  ASSERT_TRUE(context_.db_->Get({}, cdf, "value$PREFIX$meta", &value).ok());
+  EXPECT_TRUE(context_.db_->Get({}, cdf, "value$PREFIX$meta", &value).ok());
+  EXPECT_TRUE(context_.db_->Get({}, cdf, "value$PREFIX$a", &value).ok());
 
-  ASSERT_TRUE(seal_with_failed_writes(1).ok());
+  ASSERT_TRUE(column_->seal().ok());
+  EXPECT_TRUE(column_->is_sealed());
+  EXPECT_EQ(cached_range(column_), nullptr);
   ASSERT_TRUE(context_.db_->Get({}, seal_key, &value).ok());
   EXPECT_EQ(value, "sealed");
   EXPECT_TRUE(
@@ -419,14 +452,17 @@ TEST_F(InvertedRangeCacheTest, SealWithoutPrefixesRemovesStaleCache) {
       context_.db_->Get({}, cdf, "value$PREFIX$a", &value).IsNotFound());
   reopen();
   EXPECT_EQ(cached_range(column_), nullptr);
-  verify(data, {-1, 0, 42, 43}, Raw);
+  verify(data, {-1, 0, 1}, Raw);
 }
 
 
 TEST_F(InvertedRangeCacheTest, FailedSealWriteDoesNotPublishAndCanBeRetried) {
   create();
   auto data = values();
-  EXPECT_FALSE(seal_with_failed_writes(2).ok());
+  const auto status = seal_with_failed_write();
+  EXPECT_EQ(status.code(), StatusCode::INTERNAL_ERROR);
+  EXPECT_NE(status.message().find("injected write batch failure"),
+            std::string::npos);
 
   std::string value;
   EXPECT_TRUE(
@@ -453,6 +489,35 @@ TEST_F(InvertedRangeCacheTest, FailedSealWriteDoesNotPublishAndCanBeRetried) {
   reopen();
   ASSERT_NE(cached_range(column_), nullptr);
   verify(data, {-1, 0, 42, 43}, Raw);
+}
+
+
+TEST_F(InvertedRangeCacheTest, RangeInputReadFailureStopsSeal) {
+  create();
+  const auto data = values();
+  {
+    auto original = std::move(context_.db_);
+    auto counter = std::make_unique<ReadCounter>(original.get());
+    auto *reader = counter.get();
+    context_.db_ = std::move(counter);
+    AILEGO_DEFER([&]() { context_.db_ = std::move(original); });
+    for (const char *cf : {"value$TERMS", "value$RANGES"}) {
+      SCOPED_TRACE(cf);
+      reader->fail_iterator_cf = cf;
+      const auto status = column_->seal();
+      EXPECT_EQ(status.code(), StatusCode::INTERNAL_ERROR);
+      EXPECT_NE(status.message().find("injected iterator read failure"),
+                std::string::npos);
+      EXPECT_FALSE(column_->is_sealed());
+      std::string marker;
+      EXPECT_TRUE(context_.db_->Get({}, "value" + INVERT_KEY_SEALED, &marker)
+                      .IsNotFound());
+    }
+  }
+  ASSERT_TRUE(column_->seal().ok());
+  reopen();
+  ASSERT_NE(cached_range(column_), nullptr);
+  verify(data, {-1, 0, 1}, Raw);
 }
 
 
@@ -705,6 +770,15 @@ TEST_F(InvertedRangeCacheTest, BinaryStringsKeepRangeSemantics) {
 }
 
 
+TEST_F(InvertedRangeCacheTest, BuildRejectsNullRangeColumnFamily) {
+  std::unique_ptr<InvertedRangeCache> cache;
+  const auto status =
+      InvertedRangeCache::Build(context_, nullptr, 0, nullptr, &cache);
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(cache, nullptr);
+}
+
+
 TEST_F(InvertedRangeCacheTest, SparseDocidsDoNotEnableNewComplementPlans) {
   create();
   constexpr int32_t kMaxDocId = 7998;
@@ -713,10 +787,10 @@ TEST_F(InvertedRangeCacheTest, SparseDocidsDoNotEnableNewComplementPlans) {
   }
   ASSERT_TRUE(column_->seal().ok());
   EXPECT_EQ(cached_range(column_), nullptr);
-  std::unique_ptr<InvertedRangeCache> cache;
+  auto cache = std::make_unique<InvertedRangeCache>();
   const auto status = InvertedRangeCache::Build(
       context_, context_.get_cf("value$RANGES"), kMaxDocId, nullptr, &cache);
-  EXPECT_EQ(status.code(), StatusCode::NOT_SUPPORTED);
+  EXPECT_TRUE(status.ok()) << status;
   EXPECT_EQ(cache, nullptr);
   auto result = column_->search(Raw(1000), CompareOp::LT);
   ASSERT_NE(result, nullptr);

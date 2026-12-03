@@ -81,7 +81,7 @@ class InvertedRangeCache {
     void prepare_layout();
   };
 
-  // Returns NotSupported when source buckets cannot support prefix plans.
+  // Returns OK with a null output when the buckets cannot support prefix plans.
   static Status Build(RocksdbContext &context,
                       rocksdb::ColumnFamilyHandle *ranges, uint32_t max_id,
                       const roaring_bitmap_t *null_bitmap,
@@ -94,6 +94,7 @@ class InvertedRangeCache {
                         const std::string &field) const;
 
 
+  // Returns OK with a null output when prefix metadata is absent.
   static Status Load(RocksdbContext &context, rocksdb::ColumnFamilyHandle *cdf,
                      const std::string &field, uint32_t max_id,
                      const roaring_bitmap_t *null_bitmap,

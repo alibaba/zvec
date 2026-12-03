@@ -91,8 +91,7 @@ bool decode_bucket(std::string_view key, InvertedRangeCache::Bucket &bucket) {
   bucket.key = key;
   bucket.begin.assign(key.data(), size);
   bucket.end.assign(key.data() + size + 1, key.size() - size - 9);
-  return InvertedIndexCodec::CMP(bucket.begin.data(), bucket.begin.size(),
-                                 bucket.end.data(), bucket.end.size()) <= 0;
+  return true;
 }
 
 }  // namespace
@@ -116,7 +115,10 @@ Status InvertedRangeCache::Build(RocksdbContext &context,
                                  const roaring_bitmap_t *null_bitmap,
                                  std::unique_ptr<InvertedRangeCache> *out) {
   if (!ranges) {
-    return Status::NotSupported("Range column family is unavailable");
+    return Status::InvalidArgument("Range column family handle is null");
+  }
+  if (!out) {
+    return Status::InvalidArgument("Range cache output is null");
   }
   const uint64_t domain = uint64_t(max_id) + 1;
   const uint64_t null_count =
@@ -137,9 +139,11 @@ Status InvertedRangeCache::Build(RocksdbContext &context,
     if (!decode_bucket(iter->key().ToString(), bucket)) {
       return Status::InternalError("Invalid range bucket key");
     }
-    if (!cache->buckets.empty() &&
-        !before(cache->buckets.back().end, bucket.begin)) {
-      return Status::NotSupported("Range buckets are out of order");
+    if (before(bucket.end, bucket.begin) ||
+        (!cache->buckets.empty() &&
+         !before(cache->buckets.back().end, bucket.begin))) {
+      out->reset();
+      return Status::OK();
     }
     const auto value = iter->value();
     roaring_bitmap_t *decoded = nullptr;
@@ -149,6 +153,9 @@ Status InvertedRangeCache::Build(RocksdbContext &context,
     }
     BitmapPtr bitmap(decoded);
     const uint64_t cardinality = roaring_bitmap_get_cardinality(bitmap.get());
+    if (!cardinality) {
+      return Status::InternalError("Empty range bucket bitmap");
+    }
     if (cardinality > domain - null_count - cache->total_cardinality) {
       return Status::InternalError("Range postings exceed the DocID domain");
     }
@@ -166,15 +173,17 @@ Status InvertedRangeCache::Build(RocksdbContext &context,
                                  status.ToString());
   }
   // Complement plans require a complete DocID domain with NULLs excluded.
-  if (cache->buckets.size() < 2 || !cache->total_cardinality ||
+  if (cache->buckets.size() < 2 ||
       cache->total_cardinality + null_count != domain) {
-    return Status::NotSupported("Range buckets do not cover the DocID domain");
+    out->reset();
+    return Status::OK();
   }
 
   cache->prefixes.reserve(kQuantiles - 1);
   BitmapPtr cumulative(roaring_bitmap_create());
   if (!cumulative) {
-    return Status::InternalError("Failed to allocate cumulative range bitmap");
+    return Status(StatusCode::RESOURCE_EXHAUSTED,
+                  "Failed to allocate cumulative range bitmap");
   }
   size_t bucket_index = 0;
   unsigned quantile = 1;
@@ -209,7 +218,8 @@ Status InvertedRangeCache::Build(RocksdbContext &context,
     }
     BitmapPtr prefix(roaring_bitmap_copy(cumulative.get()));
     if (!prefix) {
-      return Status::InternalError("Failed to copy range prefix bitmap");
+      return Status(StatusCode::RESOURCE_EXHAUSTED,
+                    "Failed to copy range prefix bitmap");
     }
     roaring_bitmap_run_optimize(prefix.get());
     roaring_bitmap_shrink_to_fit(prefix.get());
@@ -231,7 +241,8 @@ Status InvertedRangeCache::Build(RocksdbContext &context,
         "Range postings do not match the DocID domain");
   }
   if (cache->prefixes.empty()) {
-    return Status::NotSupported("Range buckets have no cacheable prefix");
+    out->reset();
+    return Status::OK();
   }
   *out = std::move(cache);
   return Status::OK();
@@ -275,6 +286,12 @@ Status InvertedRangeCache::Load(RocksdbContext &context,
                                 const std::string &field, uint32_t max_id,
                                 const roaring_bitmap_t *null_bitmap,
                                 std::unique_ptr<InvertedRangeCache> *out) {
+  if (!cdf) {
+    return Status::InvalidArgument("CDF column family handle is null");
+  }
+  if (!out) {
+    return Status::InvalidArgument("Range cache output is null");
+  }
   rocksdb::ReadOptions options = context.read_opts_;
   options.fill_cache = false;
   const auto key_prefix = field + kPrefixNamespace;
@@ -282,7 +299,8 @@ Status InvertedRangeCache::Load(RocksdbContext &context,
   auto read_status =
       context.db_->Get(options, cdf, key_prefix + kMetadataSuffix, &metadata);
   if (read_status.IsNotFound()) {
-    return Status::NotFound();
+    out->reset();
+    return Status::OK();
   }
   if (!read_status.ok()) {
     return Status::InternalError("Failed to read range prefix metadata: ",
@@ -300,7 +318,8 @@ Status InvertedRangeCache::Load(RocksdbContext &context,
   }
 
   const uint64_t domain = uint64_t(max_id) + 1;
-  const uint64_t null_count = roaring_bitmap_get_cardinality(null_bitmap);
+  const uint64_t null_count =
+      null_bitmap ? roaring_bitmap_get_cardinality(null_bitmap) : 0;
   if (null_count >= domain ||
       (null_count && roaring_bitmap_maximum(null_bitmap) > max_id)) {
     return Status::InternalError(
@@ -314,6 +333,7 @@ Status InvertedRangeCache::Load(RocksdbContext &context,
     Bucket bucket;
     std::string_view key;
     if (!take_key(input, key) || !decode_bucket(key, bucket) ||
+        before(bucket.end, bucket.begin) ||
         (!cache->buckets.empty() &&
          !before(cache->buckets.back().end, bucket.begin)) ||
         !take_number(input, bucket.cumulative_cardinality) ||

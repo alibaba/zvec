@@ -115,16 +115,17 @@ Status InvertedColumnIndexer::open() {
   // Get indexer state
   s = ctx_.db_->Get(ctx_.read_opts_, key_sealed(), &value);
   if (s.ok()) {
-    read_only_ = true;
     if (enable_range_optimization_) {
       auto status =
           InvertedRangeCache::Load(ctx_, cf_cdf_, field_.name(), max_id_.load(),
                                    null_bitmap_.bitmap(), &range_cache_);
-      if (!status.ok() && status.code() != StatusCode::NOT_FOUND) {
-        LOG_WARN("Failed to load stored range prefixes for %s: %s",
-                 id().c_str(), status.c_str());
+      if (!status.ok()) {
+        LOG_ERROR("Failed to load stored range prefixes for %s: %s",
+                  id().c_str(), status.c_str());
+        return status;
       }
     }
+    read_only_ = true;
     sealed_.store(true, std::memory_order_release);
   } else if (!s.IsNotFound()) {
     LOG_ERROR("Failed to retrieve indexer state from %s", id().c_str());
@@ -207,7 +208,8 @@ Status InvertedColumnIndexer::drop_storage() {
   }
   if (!rs.ok()) {
     LOG_ERROR("Failed to delete indexer state of %s", id().c_str());
-    s = Status::InternalError();
+    s = Status::InternalError("Failed to delete indexer state: ",
+                              rs.ToString());
     return s;
   }
 

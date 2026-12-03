@@ -46,7 +46,10 @@ class InvertedRangePostingReader {
   Status deserialize_portable(const char *data, size_t size,
                               roaring_bitmap_t **bitmap,
                               bool require_exact_size = false) {
-    if (!data || size < sizeof(uint32_t)) {
+    if (!data || !bitmap || size == SIZE_MAX) {
+      return Status::InvalidArgument("Invalid portable range bitmap input");
+    }
+    if (size < sizeof(uint32_t)) {
       return Status::InternalError("Incomplete portable range bitmap");
     }
     uint32_t cookie;
@@ -59,15 +62,12 @@ class InvertedRangePostingReader {
       return Status::InternalError("Invalid portable range bitmap header");
     }
     if (reinterpret_cast<uintptr_t>(data + keys_offset) % alignof(uint16_t)) {
-      if (size == SIZE_MAX) {
-        return Status::InvalidArgument("Range bitmap size overflows");
-      }
       if (aligned_capacity_ < size + 1) {
         auto *buffer =
             static_cast<char *>(roaring_realloc(aligned_buffer_, size + 1));
         if (!buffer) {
-          return Status::InternalError(
-              "Failed to allocate range bitmap buffer");
+          return Status(StatusCode::RESOURCE_EXHAUSTED,
+                        "Failed to allocate range bitmap buffer");
         }
         aligned_buffer_ = buffer;
         aligned_capacity_ = size + 1;
@@ -91,8 +91,11 @@ class InvertedRangePostingReader {
 
 
   Status deserialize(const char *data, size_t size, roaring_bitmap_t **bitmap) {
-    if (!data || !size) {
-      return Status::InvalidArgument("Empty range posting");
+    if (!data || !bitmap) {
+      return Status::InvalidArgument("Invalid range posting input");
+    }
+    if (!size) {
+      return Status::InternalError("Empty range posting");
     }
     const auto header = static_cast<unsigned char>(data[0]);
     if (!header) {
@@ -104,7 +107,8 @@ class InvertedRangePostingReader {
 
     auto *decoded = roaring_bitmap_create();
     if (!decoded) {
-      return Status::InternalError("Failed to allocate range posting bitmap");
+      return Status(StatusCode::RESOURCE_EXHAUSTED,
+                    "Failed to allocate range posting bitmap");
     }
     merge_docid_list(data, header, decoded, false);
     *bitmap = decoded;
@@ -114,13 +118,16 @@ class InvertedRangePostingReader {
 
   Status merge(const char *data, size_t size, roaring_bitmap_t *bitmap,
                bool subtract) {
-    if (!data || !size) {
-      return Status::InvalidArgument();
+    if (!data || !bitmap) {
+      return Status::InvalidArgument("Invalid range posting input");
+    }
+    if (!size) {
+      return Status::InternalError("Empty range posting");
     }
     const auto header = static_cast<unsigned char>(data[0]);
     if (header) {
       if (!valid_docid_list(header, size)) {
-        return Status::InternalError();
+        return Status::InternalError("Invalid range posting DocID list");
       }
       merge_docid_list(data, header, bitmap, subtract);
       return Status::OK();
