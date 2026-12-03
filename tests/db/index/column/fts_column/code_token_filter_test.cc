@@ -104,6 +104,28 @@ std::vector<std::string> terms(const std::vector<Token> &tokens) {
   return result;
 }
 
+TEST(CodeTokenFilterTest, AsciiPathMatchesUnicodeFallback) {
+  CodeTokenFilter filter;
+  std::vector<std::string> inputs{
+      "getHTTP_response XMLParser base64Encode SHA256",
+      "__deepcopy__ ___ foo_bar__ HTTP2Server getGet",
+      "Win32's packed_data_'s model'S SHA256'sMore",
+      "std::vector a/b\\c foo.bar x-y 3.14",
+      "aB1C2D ABCd A1b2C _a__B_",
+      "",
+      " 's "};
+  std::string ascii_bytes;
+  for (int ch = 0; ch < 128; ++ch) ascii_bytes.push_back(ch);
+  inputs.push_back(ascii_bytes);
+  for (const auto &input : inputs) {
+    SCOPED_TRACE(input);
+    auto expected = filter.filter({{input, 17, 0}});
+    // A Unicode delimiter selects the decoded path without adding a term.
+    for (auto &token : expected) token.offset += 3;
+    check_tokens(filter.filter({{"。" + input, 17, 0}}), expected);
+  }
+}
+
 TEST(CodeTokenFilterTest, DelimitersAndPossessives) {
   FtsIndexParams params;
   params.tokenizer_name = "whitespace";
