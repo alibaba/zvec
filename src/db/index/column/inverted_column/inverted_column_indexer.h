@@ -81,9 +81,6 @@ class InvertedColumnIndexer {
 
 
  public:
-  RangeQueryPlan explain_range(const std::string &value, CompareOp op) const;
-
-
   /*!
    * \brief Search for documents matching the given value and operation
    * \param value The value to compare against (e.g., "5", "10")
@@ -243,33 +240,6 @@ class InvertedColumnIndexer {
 
   Status open();
 
-
-  const InvertedRangeCache *range_cache() const {
-    return is_sealed() ? range_cache_.get() : nullptr;
-  }
-
-
-  Result<roaring_bitmap_t *> search_range(const std::string &term,
-                                          CompareOp op) const;
-
-
-  RangeQueryPlan plan_range(const std::string &term, CompareOp op,
-                            const InvertedRangeCache *cache) const;
-
-
-  Result<roaring_bitmap_t *> execute_range_plan(
-      const std::string &term, const RangeQueryPlan &plan,
-      const InvertedRangeCache *cache) const;
-
-
-  Result<roaring_bitmap_t *> scan_bitmap_lt(const std::string &term,
-                                            bool include_eq) const;
-
-
-  Result<roaring_bitmap_t *> scan_bitmap_gt(const std::string &term,
-                                            bool include_eq) const;
-
-
   inline std::string encode(const std::string &term) const {
     return InvertedIndexCodec::Encode(term, field_.element_data_type());
   }
@@ -336,9 +306,10 @@ class InvertedColumnIndexer {
                                      uint64_t *total_count,
                                      uint64_t *matching_count) const;
 
-  bool range_covers_most_values(const std::string &term, CompareOp op) const;
+  inline bool range_covers_most_values(const std::string &term,
+                                       CompareOp op) const;
 
-  roaring_bitmap_t *flip_bitmap(roaring_bitmap_t *bitmap) const;
+  inline roaring_bitmap_t *flip_bitmap(roaring_bitmap_t *bitmap) const;
 
   Result<roaring_bitmap_t *> get_bitmap_eq(const std::string &term) const;
 
@@ -349,6 +320,26 @@ class InvertedColumnIndexer {
 
   Result<roaring_bitmap_t *> get_bitmap_not_contain(
       const std::vector<std::string> &terms, bool is_any) const;
+
+  const InvertedRangeCache *range_cache() const {
+    return is_sealed() ? range_cache_.get() : nullptr;
+  }
+
+  Result<roaring_bitmap_t *> search_range(const std::string &term,
+                                          CompareOp op) const;
+
+  RangeQueryPlan plan_range(const std::string &term, CompareOp op,
+                            const InvertedRangeCache *cache) const;
+
+  Result<roaring_bitmap_t *> execute_range_plan(
+      const std::string &term, const RangeQueryPlan &plan,
+      const InvertedRangeCache *cache) const;
+
+  Result<roaring_bitmap_t *> scan_bitmap_lt(const std::string &term,
+                                            bool include_eq) const;
+
+  Result<roaring_bitmap_t *> scan_bitmap_gt(const std::string &term,
+                                            bool include_eq) const;
 
   Result<roaring_bitmap_t *> get_bitmap_array_len_eq(uint32_t len) const;
 

@@ -216,6 +216,13 @@ class InvertedRangeCacheTest : public testing::Test {
     }
   }
 
+
+  RangeQueryPlan range_plan(int32_t bound, CompareOp op) const {
+    return column_->plan_range(column_->encode(Raw(bound)), op,
+                               cached_range(column_));
+  }
+
+
   const InvertedRangeCache *cached_range(
       const InvertedColumnIndexer::Ptr &column) const {
     return column->range_cache();
@@ -283,7 +290,7 @@ TEST_F(InvertedRangeCacheTest, CompactRunsSupportSubtractAndComplementPlans) {
   const auto &bucket = cache->buckets[cache->prefixes[1].end_bucket - 2];
   const auto bound = Decode(bucket.end);
   for (CompareOp op : {CompareOp::LE, CompareOp::GT}) {
-    const auto plan = column_->explain_range(Raw(bound), op);
+    const auto plan = range_plan(bound, op);
     EXPECT_EQ(plan.path, RangeQueryPath::PrefixSubtract);
   }
   verify(data, {bound - 1, bound, bound + 1, 90000}, Raw);
@@ -301,13 +308,13 @@ TEST_F(InvertedRangeCacheTest,
   const auto *cache = cached_range(column_);
   ASSERT_NE(cache, nullptr);
   const auto bound = Decode(cache->buckets[2].end);
-  const auto plan = column_->explain_range(Raw(bound), CompareOp::LE);
+  const auto plan = range_plan(bound, CompareOp::LE);
   EXPECT_EQ(plan.path, RangeQueryPath::ScanLeft);
   EXPECT_EQ(plan.boundary_bucket, SIZE_MAX);
   EXPECT_TRUE(plan.sparse_union);
   verify(data, {bound - 1, bound, bound + 1}, Raw);
   reopen();
-  EXPECT_TRUE(column_->explain_range(Raw(bound), CompareOp::LE).sparse_union);
+  EXPECT_TRUE(range_plan(bound, CompareOp::LE).sparse_union);
   verify(data, {bound}, Raw);
 }
 
@@ -344,8 +351,7 @@ TEST_F(InvertedRangeCacheTest, InvalidPrefixFallsBackToRangeScans) {
   const auto bound =
       Decode(cache->buckets[cache->prefixes[3].end_bucket - 1].end);
   const std::vector<int32_t> bounds{-4001, -1, 0, 1, bound, 4001};
-  ASSERT_NE(column_->explain_range(Raw(bound), CompareOp::LE).prefix_index,
-            SIZE_MAX);
+  ASSERT_NE(range_plan(bound, CompareOp::LE).prefix_index, SIZE_MAX);
   verify(data, bounds, Raw);
   auto *cdf = context_.get_cf(INVERT_CDF);
   ASSERT_NE(cdf, nullptr);
@@ -466,7 +472,7 @@ TEST_F(InvertedRangeCacheTest, ExactPrefixQueriesAvoidRocksdbReads) {
   ASSERT_NE(cache, nullptr);
   const auto &prefix = cache->prefixes[3];
   const auto bound = Decode(cache->buckets[prefix.end_bucket - 1].end);
-  const auto plan = column_->explain_range(Raw(bound), CompareOp::LE);
+  const auto plan = range_plan(bound, CompareOp::LE);
   ASSERT_EQ(plan.path, RangeQueryPath::PrefixAdd);
   ASSERT_EQ(plan.range_begin, plan.range_end);
   ASSERT_EQ(plan.boundary_bucket, SIZE_MAX);
@@ -504,8 +510,8 @@ TEST_F(InvertedRangeCacheTest, ExactBucketEndpointsUseOneTermGet) {
   ASSERT_LT(end, cache->buckets.size());
   const auto upper = Decode(cache->buckets[end - 1].end);
   const auto lower = Decode(cache->buckets[end].begin);
-  const auto lt = column_->explain_range(Raw(upper), CompareOp::LT);
-  const auto le = column_->explain_range(Raw(lower), CompareOp::LE);
+  const auto lt = range_plan(upper, CompareOp::LT);
+  const auto le = range_plan(lower, CompareOp::LE);
   EXPECT_EQ(lt.path, RangeQueryPath::PrefixSubtract);
   EXPECT_EQ(le.path, RangeQueryPath::PrefixAdd);
   EXPECT_EQ(lt.range_begin, lt.range_end);
@@ -534,7 +540,7 @@ TEST_F(InvertedRangeCacheTest, PlannerReducesOwnedRangeDecoding) {
   const size_t boundary = cache->buckets.size() * 9 / 10;
   ASSERT_GT(boundary, 0);
   const auto bound = Decode(cache->buckets[boundary - 1].end);
-  const auto plan = column_->explain_range(Raw(bound), CompareOp::GT);
+  const auto plan = range_plan(bound, CompareOp::GT);
   ASSERT_NE(plan.prefix_index, SIZE_MAX);
   EXPECT_LT(plan.range_end - plan.range_begin,
             cache->buckets.size() - boundary);
@@ -560,7 +566,7 @@ TEST_F(InvertedRangeCacheTest, PlannerComplementsShortCompleteBucketScan) {
   ASSERT_GT(cache->buckets.size(), kTailBuckets);
   const size_t tail_begin = cache->buckets.size() - kTailBuckets;
   const auto bound = Decode(cache->buckets[tail_begin - 1].end);
-  const auto plan = column_->explain_range(Raw(bound), CompareOp::LE);
+  const auto plan = range_plan(bound, CompareOp::LE);
   EXPECT_EQ(plan.path, RangeQueryPath::ScanRight);
   EXPECT_EQ(plan.range_begin, tail_begin);
   EXPECT_EQ(plan.range_end, cache->buckets.size());
@@ -587,8 +593,8 @@ TEST_F(InvertedRangeCacheTest, SubtractsFullBucketsAndRestoresBoundaryTerms) {
   ASSERT_LT(first, middle);
   ASSERT_LT(middle, last);
 
-  const auto at_begin = column_->explain_range(Raw(first), CompareOp::GT);
-  const auto in_bucket = column_->explain_range(Raw(middle), CompareOp::LT);
+  const auto at_begin = range_plan(first, CompareOp::GT);
+  const auto in_bucket = range_plan(middle, CompareOp::LT);
   for (const auto &plan : {at_begin, in_bucket}) {
     EXPECT_EQ(plan.path, RangeQueryPath::PrefixSubtractAddBoundary);
     EXPECT_EQ(plan.boundary_bucket, boundary);
@@ -623,7 +629,7 @@ TEST_F(InvertedRangeCacheTest, MixedPrefixRestoresBoundaryTerms) {
   ASSERT_LE(last_block, 4096);
 
   const auto first = Decode(cache->buckets[prefix.end_bucket - 8].begin);
-  const auto plan = column_->explain_range(Raw(first), CompareOp::GT);
+  const auto plan = range_plan(first, CompareOp::GT);
   EXPECT_EQ(plan.path, RangeQueryPath::PrefixSubtractAddBoundary);
   verify(data, {first - 1, first, first + 1}, Raw);
   reopen();
