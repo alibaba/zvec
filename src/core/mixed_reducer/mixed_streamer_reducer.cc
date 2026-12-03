@@ -13,9 +13,11 @@
 // limitations under the License.
 #include "mixed_streamer_reducer.h"
 #include <cstring>
+#include <new>
 #include <ailego/pattern/defer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <utility/sparse_utility.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/ailego/utility/string_helper.h>
@@ -699,13 +701,28 @@ int MixedStreamerReducer::read_sparse_vec(size_t source_streamer_index,
   return 0;
 }
 
-int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) {
+int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
+  const bool reads_during_dump = target_builder_->name() == "IVFBuilder" ||
+                                 target_builder_->name() == "DiskAnnBuilder";
+  std::vector<uint8_t> snapshot_sources;
+  if (params_.get(PARAM_MIXED_STREAMER_REDUCER_SNAPSHOT_SOURCES,
+                  &snapshot_sources) &&
+      snapshot_sources.size() != streamers_.size()) {
+    return IndexError_InvalidArgument;
+  }
+  ailego::MemoryReservation source_memory;
+  source_memory.add_array(streamers_.size(),
+                          sizeof(MergedProviderIndexHolder::Source));
   std::vector<MergedProviderIndexHolder::Source> sources;
   sources.reserve(streamers_.size());
 
   for (size_t i = 0; i < streamers_.size(); ++i) {
     MergedProviderIndexHolder::Source source;
     source.owner = streamers_[i];
+    // A caller must identify stable source sessions before retaining them for
+    // a later dump. Core reducer callers without that information copy rows.
+    source.snapshot_required =
+        reads_during_dump && (snapshot_sources.empty() || snapshot_sources[i]);
     source.reformer = source_streamers_reformers_[i];
     source.quantizer = source_streamers_quantizers_[i];
     const auto &meta = streamers_[i]->meta();
@@ -728,7 +745,10 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) {
   }
 
   auto holder = std::make_shared<MergedProviderIndexHolder>(
-      original_query_meta_, std::move(sources));
+      original_query_meta_, std::move(sources), std::move(source_memory),
+      params_.get_as_bool(PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT) &&
+          ailego::MemoryLimitPool::get_instance().capacity() != 0 &&
+          reads_during_dump);
   int ret = holder->init(filter, stop_flag_);
   if (ret != 0) {
     LOG_ERROR("Failed to initialize merged provider holder, ret=%d", ret);
@@ -743,8 +763,7 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) {
   // IVF and DiskAnn propagate source read failures during dump.
   // Other builders retain an owned multipass snapshot, as before, so their
   // dump paths never depend on a source provider or its deferred error state.
-  if (target_builder_->name() != "IVFBuilder" &&
-      target_builder_->name() != "DiskAnnBuilder") {
+  if (!reads_during_dump) {
     switch (holder->data_type()) {
       case IndexMeta::DataType::DT_FP32:
         ret = MaterializeMergedInput<IndexMeta::DataType::DT_FP32, float>(
@@ -767,6 +786,8 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) {
     }
   }
   return this->index_build(std::move(target_holder));
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int MixedStreamerReducer::index_build(IndexHolder::Pointer target_holder) {
@@ -775,11 +796,12 @@ int MixedStreamerReducer::index_build(IndexHolder::Pointer target_holder) {
   if (target_builder_converter_) {
     int ret = core::IndexConverter::TrainAndTransform(target_builder_converter_,
                                                       target_holder, threads);
+    if (merged_holder_ && merged_holder_->status() != 0) {
+      return merged_holder_->status();
+    }
     if (ret != 0) {
       LOG_ERROR("Failed to convert target holder, ret=%d", ret);
-      return merged_holder_ && merged_holder_->status() != 0
-                 ? merged_holder_->status()
-                 : ret;
+      return ret;
     }
     target_holder = target_builder_converter_->result();
     if (!target_holder) {

@@ -199,12 +199,11 @@ VecBufferPool::~VecBufferPool() {
   // Finish queued writes before page buffers, latches, and descriptors go
   // away. The synchronous pass below catches any prior writeback error.
   stop_writeback();
-  // Flush dirty pages before releasing memory and descriptors.
-  (void)this->flush_all();
-  // Preserve final cache and writeback statistics after both persistence
-  // paths have drained.
-  log_stats();
-  page_table_.force_evict_all_loaded();
+  if (!discard_on_close_) {
+    (void)this->flush_all();
+    log_stats();
+  }
+  page_table_.force_evict_all_loaded(discard_on_close_);
   size_t writable_metadata_bytes = writeback_io_staging_charge_;
 #if defined(__linux__) && !defined(__ANDROID__)
   // A live ring owns this reservation, including any quarantined staging.
@@ -871,10 +870,15 @@ bool VectorPageTable::reclaim_clean_block(block_id_t block_id) {
 }
 
 void VectorPageTable::force_evict_all_loaded() {
+  force_evict_all_loaded(false);
+}
+
+void VectorPageTable::force_evict_all_loaded(bool discard_dirty) {
   size_t block_id = loaded_head_.load(std::memory_order_acquire);
   while (block_id != kInvalidLoadedBlock) {
     const size_t next = next_loaded_block(block_id);
     assert(is_released(block_id));
+    if (discard_dirty) clear_dirty(block_id);
     (void)force_evict_block(block_id);
     block_id = next;
   }
@@ -1481,6 +1485,15 @@ void VecBufferPool::stop_writeback() {
       return;
     }
     writeback_stopping_ = true;
+    if (discard_on_close_) {
+      // In-flight batches own their pins until join(). Drop only queued work.
+      writeback_pending_.fetch_sub(writeback_queue_.size(),
+                                   std::memory_order_relaxed);
+      for (const auto id : writeback_queue_) {
+        page_table_.clear_writeback_pending(id);
+      }
+      writeback_queue_.clear();
+    }
   }
   writeback_cv_.notify_all();
   writeback_thread_.join();

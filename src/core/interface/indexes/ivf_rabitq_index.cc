@@ -14,11 +14,15 @@
 
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
+#include <ailego/pattern/defer.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/core/interface/index.h>
 #include "algorithm/hnsw_rabitq/rabitq_params.h"
 #include "zvec/ailego/io/file.h"
 #include "zvec/core/framework/index_error.h"
+#include "buffered_input.h"
 #include "holder_builder.h"
 
 #if RABITQ_SUPPORTED
@@ -96,7 +100,7 @@ int IVFRabitqIndex::create_and_init_streamer(const BaseIndexParam &param) {
 }
 
 int IVFRabitqIndex::open(const std::string &file_path,
-                         StorageOptions storage_options) {
+                         StorageOptions storage_options) try {
 #if !RABITQ_SUPPORTED
   (void)file_path;
   (void)storage_options;
@@ -107,40 +111,49 @@ int IVFRabitqIndex::open(const std::string &file_path,
     LOG_ERROR("Cannot create storage for a read-only index");
     return core::IndexError_Runtime;
   }
-  ailego::Params storage_params;
-  file_path_ = file_path;
-  is_read_only_ = storage_options.read_only;
-
-  // Use MMapFileReadStorage (consistent with IVFIndex, read-only after builder
-  // dump)
-  storage_ = core::IndexFactory::CreateStorage("MMapFileReadStorage");
-  if (storage_ == nullptr) {
-    LOG_ERROR("Failed to create MMapFileReadStorage");
-    return core::IndexError_Runtime;
+  if (is_open_ && buffered_input_) return core::IndexError_NoReady;
+  if (const int ret = restore_merge_source(param_); ret != 0) return ret;
+  if (storage_options.create_new && !builder_) {
+    const IVFRabitqIndexParam configured(param_);
+    const int ret = reset_build_pipeline(configured);
+    if (ret != 0) return ret;
   }
-  int ret = storage_->init(storage_params);
-  if (ret != 0) {
-    LOG_ERROR("Failed to init MMapFileReadStorage, path: %s, err: %s",
-              file_path_.c_str(), core::IndexError::What(ret));
-    return ret;
-  }
+  const bool buffered =
+      storage_options.type == StorageOptions::StorageType::kBufferPool &&
+      ailego::MemoryLimitPool::get_instance().capacity() != 0;
+  // The dedicated reader holds contiguous posting spans. Storage mode
+  // selects the build input; keep the existing mapped output reader.
+  auto storage = core::IndexFactory::CreateStorage("MMapFileReadStorage");
+  if (!storage) return core::IndexError_NoExist;
+  int ret = storage->init(ailego::Params{});
+  if (ret != 0) return ret;
 
-  if (is_read_only_ || !storage_options.create_new) {
-    ret = storage_->open(file_path_, false);
-    if (ret != 0) {
-      LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path_.c_str(),
-                core::IndexError::What(ret));
-      return core::IndexError_Runtime;
-    }
-    if (streamer_ == nullptr || streamer_->open(storage_) != 0) {
-      LOG_ERROR("Failed to open streamer, path: %s", file_path_.c_str());
-      return core::IndexError_Runtime;
-    }
+  std::string next_path(file_path);
+  std::shared_ptr<BufferedInput> input;
+  if (!storage_options.create_new) {
+    ret = storage->open(next_path, false);
+    if (ret != 0) return ret;
+    if (!streamer_) return core::IndexError_NoReady;
+    ret = streamer_->open(storage);
+    if (ret != 0) return ret;
     is_trained_ = true;
+  } else {
+    if (buffered) {
+      input = std::make_shared<BufferedInput>(input_vector_meta_,
+                                              next_path + ".input");
+    }
+    build_stage_ = BuildStage::kCollecting;
+    is_trained_ = false;
   }
+  storage_ = std::move(storage);
+  buffered_input_ = std::move(input);
+  file_path_ = std::move(next_path);
+  is_read_only_ = storage_options.read_only;
   is_open_ = true;
   return 0;
 #endif  // RABITQ_SUPPORTED
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int IVFRabitqIndex::generate_holder() {
@@ -148,12 +161,27 @@ int IVFRabitqIndex::generate_holder() {
   LOG_ERROR("%s", core::kRabitqUnsupportedPlatform);
   return core::IndexError_Unsupported;
 #else
-  return BuildMultiPassHolder(param_.data_type, param_.dimension, doc_cache_,
-                              converter_, &holder_);
+  if (!buffered_input_) {
+    return BuildMultiPassHolder(param_.data_type, param_.dimension, doc_cache_,
+                                converter_, &holder_);
+  }
+  int ret = buffered_input_->prepare();
+  if (ret != 0) return ret;
+  core::IndexHolder::Pointer input = buffered_input_;
+  if (converter_) {
+    ret = core::IndexConverter::TrainAndTransform(converter_, input);
+    if (const int status = buffered_input_->status(); status != 0)
+      return status;
+    if (ret != 0) return ret;
+    input = converter_->result();
+    if (!input) return core::IndexError_Runtime;
+  }
+  holder_ = std::move(input);
+  return 0;
 #endif  // RABITQ_SUPPORTED
 }
 
-int IVFRabitqIndex::add(const VectorData &vector, uint32_t doc_id) {
+int IVFRabitqIndex::add(const VectorData &vector, uint32_t doc_id) try {
 #if !RABITQ_SUPPORTED
   (void)vector;
   (void)doc_id;
@@ -161,8 +189,8 @@ int IVFRabitqIndex::add(const VectorData &vector, uint32_t doc_id) {
   return core::IndexError_Unsupported;
 #else
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
-  if (is_trained_) {
-    LOG_ERROR("this IVF RaBitQ index is trained");
+  if (is_trained_ || build_stage_ != BuildStage::kCollecting) {
+    LOG_ERROR("this IVF RaBitQ index is trained or has a pending build");
     return core::IndexError_Runtime;
   }
   if (!std::holds_alternative<DenseVector>(vector.vector)) {
@@ -170,87 +198,110 @@ int IVFRabitqIndex::add(const VectorData &vector, uint32_t doc_id) {
     return core::IndexError_Runtime;
   }
   const DenseVector &dense_vector = std::get<DenseVector>(vector.vector);
-  std::string out_vector_buffer = std::string(
-      static_cast<const char *>(dense_vector.data),
-      input_vector_meta_.dimension() * input_vector_meta_.unit_size());
-
+  if (!dense_vector.data) return core::IndexError_InvalidArgument;
   std::lock_guard<std::mutex> lock(mutex_);
+  if (buffered_input_) return buffered_input_->add(doc_id, dense_vector.data);
+  std::string out_vector_buffer(static_cast<const char *>(dense_vector.data),
+                                input_vector_meta_.element_size());
   while (doc_cache_.size() <= doc_id) {
-    std::string fake_data(
-        input_vector_meta_.dimension() * input_vector_meta_.unit_size(), 0);
-    doc_cache_.push_back(std::make_pair(kInvalidKey, fake_data));
+    std::string fake_data(input_vector_meta_.element_size(), 0);
+    doc_cache_.push_back(std::make_pair(kInvalidKey, std::move(fake_data)));
   }
-  doc_cache_[doc_id] = std::make_pair(doc_id, out_vector_buffer);
+  doc_cache_[doc_id] = std::make_pair(doc_id, std::move(out_vector_buffer));
   return 0;
 #endif  // RABITQ_SUPPORTED
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
-int IVFRabitqIndex::train() {
+int IVFRabitqIndex::reset_builder() {
+  auto builder = core::IndexFactory::CreateBuilder("IvfRabitqBuilder");
+  if (!builder) return core::IndexError_NoExist;
+  const int ret = builder->init(proxima_index_meta_, proxima_index_params_);
+  if (ret != 0) return ret;
+  builder_ = std::move(builder);
+  return 0;
+}
+
+int IVFRabitqIndex::train() try {
 #if !RABITQ_SUPPORTED
   LOG_ERROR("%s", core::kRabitqUnsupportedPlatform);
   return core::IndexError_Unsupported;
 #else
   if (is_trained_) return 0;
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
-
-  int ret = generate_holder();
-  if (ret != 0) {
-    LOG_ERROR("Failed to generate holder");
-    return core::IndexError_Runtime;
+  if (buffered_input_) buffered_input_->reset_status();
+  if (build_stage_ == BuildStage::kCollecting) {
+    if (!builder_) {
+      const int ret = reset_builder();
+      if (ret != 0) return ret;
+    }
+    int ret = generate_holder();
+    if (ret != 0) return ret;
+    ret = builder_->train(holder_);
+    if (const int status = buffered_input_ ? buffered_input_->status() : 0;
+        status != 0) {
+      builder_.reset();
+      return status;
+    }
+    if (ret != 0) return ret;
+    build_stage_ = BuildStage::kTrained;
   }
 
-  // Train centroids + rotator
-  ret = builder_->train(holder_);
-  if (ret != 0) {
-    LOG_ERROR("Failed to train IVF RaBitQ index, ret=%d", ret);
-    return core::IndexError_Runtime;
+  if (build_stage_ == BuildStage::kTrained) {
+    const int ret = builder_->build(holder_);
+    if (const int status = buffered_input_ ? buffered_input_->status() : 0;
+        status != 0) {
+      builder_.reset();
+      build_stage_ = BuildStage::kCollecting;
+      return status;
+    }
+    if (ret != 0) return ret;
+    build_stage_ = BuildStage::kBuilt;
+    // The builder owns the packed output once build completes. Keep the
+    // input count and lifecycle until the file is published or abandoned.
+    holder_.reset();
+    decltype(doc_cache_)().swap(doc_cache_);
+    converter_.reset();
   }
 
-  // Build index (assign vectors to centroids, quantize)
-  ret = builder_->build(holder_);
-  if (ret != 0) {
-    LOG_ERROR("Failed to build IVF RaBitQ index, ret=%d", ret);
-    return core::IndexError_Runtime;
+  if (build_stage_ == BuildStage::kBuilt) {
+    auto dumper = core::IndexFactory::CreateDumper("FileDumper");
+    if (!dumper) return core::IndexError_NoExist;
+    int ret = dumper->create(file_path_);
+    if (ret != 0) return ret;
+    AILEGO_DEFER([&] {
+      if (dumper) dumper->close();
+    });
+    ret = builder_->dump(dumper);
+    if (ret != 0) return ret;
+    ret = dumper->close();
+    if (ret != 0) return ret;
+    dumper.reset();
+    builder_.reset();
+    build_stage_ = BuildStage::kDumped;
   }
 
-  // Dump to file
-  auto dumper = core::IndexFactory::CreateDumper("FileDumper");
-  if (!dumper) {
-    LOG_ERROR("Failed to create FileDumper");
-    return core::IndexError_Runtime;
-  }
-  ret = dumper->create(file_path_);
+  if (!streamer_) return core::IndexError_NoReady;
+  int ret = storage_->open(file_path_, false);
+  if (ret != 0) return ret;
+  ret = streamer_->open(storage_);
   if (ret != 0) {
-    LOG_ERROR("Failed to create dumper at path: %s", file_path_.c_str());
-    return core::IndexError_Runtime;
+    streamer_->close();
+    storage_->close();
+    return ret;
   }
-  ret = builder_->dump(dumper);
-  if (ret != 0) {
-    LOG_ERROR("Failed to dump IVF RaBitQ index, ret=%d", ret);
-    return core::IndexError_Runtime;
-  }
-  dumper->close();
-
-  // Reopen storage + streamer
-  ret = storage_->open(file_path_, false);
-  if (ret != 0) {
-    LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path_.c_str(),
-              core::IndexError::What(ret));
-    return core::IndexError_Runtime;
-  }
-  if (streamer_ == nullptr || streamer_->open(storage_) != 0) {
-    LOG_ERROR("Failed to open streamer, path: %s", file_path_.c_str());
-    return core::IndexError_Runtime;
-  }
-
   is_trained_ = true;
+  buffered_input_.reset();
   return 0;
 #endif  // RABITQ_SUPPORTED
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int IVFRabitqIndex::merge(const std::vector<Index::Pointer> &indexes,
                           const IndexFilter &filter,
-                          const MergeOptions &options) {
+                          const MergeOptions &options) try {
 #if !RABITQ_SUPPORTED
   (void)indexes;
   (void)filter;
@@ -258,46 +309,23 @@ int IVFRabitqIndex::merge(const std::vector<Index::Pointer> &indexes,
   LOG_ERROR("%s", core::kRabitqUnsupportedPlatform);
   return core::IndexError_Unsupported;
 #else
-  int ret = Index::merge(indexes, filter, options);
-  if (ret != 0) {
-    return ret;
-  }
-
-  auto dumper = core::IndexFactory::CreateDumper("FileDumper");
-  if (!dumper) {
-    LOG_ERROR("Failed to create FileDumper");
-    return core::IndexError_Runtime;
-  }
-  ret = dumper->create(file_path_);
-  if (ret != 0) {
-    LOG_ERROR("Failed to create dumper at path: %s", file_path_.c_str());
-    return core::IndexError_Runtime;
-  }
-  ret = builder_->dump(dumper);
-  if (ret != 0) {
-    LOG_ERROR("Failed to dump IVF RaBitQ index, ret=%d", ret);
-    return core::IndexError_Runtime;
-  }
-  ret = dumper->close();
-  if (ret != 0) {
-    LOG_ERROR("Failed to close dumper at path: %s", file_path_.c_str());
-    return core::IndexError_Runtime;
-  }
-
-  ret = storage_->open(file_path_, false);
-  if (ret != 0) {
-    LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path_.c_str(),
-              core::IndexError::What(ret));
-    return core::IndexError_Runtime;
-  }
-  if (streamer_ == nullptr || streamer_->open(storage_) != 0) {
-    LOG_ERROR("Failed to open streamer, path: %s", file_path_.c_str());
-    return core::IndexError_Runtime;
-  }
-
-  is_trained_ = true;
-  return 0;
+  if (indexes.empty()) return 0;
+  if (is_trained_) return core::IndexError_Unsupported;
+  if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
+  int ret = reset_builder();
+  if (ret != 0) return ret;
+  build_stage_ = BuildStage::kCollecting;
+  ret = Index::merge(indexes, filter, options);
+  if (ret != 0) return ret;
+  is_trained_ = false;
+  build_stage_ = BuildStage::kBuilt;
+  holder_.reset();
+  if (buffered_input_) buffered_input_->clear();
+  decltype(doc_cache_)().swap(doc_cache_);
+  return train();
 #endif  // RABITQ_SUPPORTED
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int IVFRabitqIndex::_dense_fetch(const uint32_t doc_id,

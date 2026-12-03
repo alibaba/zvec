@@ -102,6 +102,7 @@ const char *ResolveTurboQuantizerName(const QuantizerParam &quantizer_param,
 
 int HNSWIndex::open(const std::string &file_path,
                     StorageOptions storage_options) {
+  if (int ret = restore_merge_source(param_); ret != 0) return ret;
 #if !RABITQ_SUPPORTED
   if (storage_options.create_new && param_.quantizer_param &&
       param_.quantizer_param->type == QuantizerType::kRabitq) {

@@ -196,6 +196,7 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
 
   //! Reclaim loaded entries without scanning untouched file pages.
   void force_evict_all_loaded();
+  void force_evict_all_loaded(bool discard_dirty);
 
   void set_evict_priority(block_id_t block_id, uint8_t priority) {
     assert(block_id < entry_num_.load(std::memory_order_acquire));
@@ -838,6 +839,11 @@ class ZVEC_AILEGO_API VecBufferPool {
   //! repeatedly; no-op in read-only mode.
   int flush_all();
 
+  //! Mark an exclusively owned temporary file for disposal at final release.
+  void discard_on_close() noexcept {
+    discard_on_close_ = true;
+  }
+
   //! Extend the backing file and page table to at least `new_size`, rounding
   //! the physical size up to the host page size. Callers only need to align
   //! their requests to the index format's own page size.
@@ -1097,6 +1103,7 @@ class ZVEC_AILEGO_API VecBufferPool {
   std::mutex writeback_flush_mutex_{};
   size_t writeback_inflight_{0};
   bool writeback_stopping_{false};
+  bool discard_on_close_{false};
 };
 
 class ZVEC_AILEGO_API VecBufferPoolHandle {
