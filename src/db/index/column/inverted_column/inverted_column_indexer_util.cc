@@ -116,12 +116,11 @@ Status InvertedColumnIndexer::open() {
   s = ctx_.db_->Get(ctx_.read_opts_, key_sealed(), &value);
   if (s.ok()) {
     read_only_ = true;
-    if (enable_range_optimization_ &&
-        value == InvertedRangeCache::kStoredSealValue) {
+    if (enable_range_optimization_) {
       auto status =
           InvertedRangeCache::Load(ctx_, cf_cdf_, field_.name(), max_id_.load(),
                                    null_bitmap_.bitmap(), &range_cache_);
-      if (!status.ok()) {
+      if (!status.ok() && status.code() != StatusCode::NOT_FOUND) {
         LOG_WARN("Failed to load stored range prefixes for %s: %s",
                  id().c_str(), status.c_str());
       }

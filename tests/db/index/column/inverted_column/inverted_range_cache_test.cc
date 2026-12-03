@@ -78,27 +78,16 @@ class ReadCounter : public rocksdb::StackableDB {
   }
 
 
-  rocksdb::Status Put(const rocksdb::WriteOptions &options,
-                      rocksdb::ColumnFamilyHandle *cf,
-                      const rocksdb::Slice &key,
-                      const rocksdb::Slice &value) override {
-    if (key == fail_put_key) {
-      return rocksdb::Status::IOError("injected metadata write failure");
-    }
-    return StackableDB::Put(options, cf, key, value);
-  }
-
-
   rocksdb::Status Write(const rocksdb::WriteOptions &options,
                         rocksdb::WriteBatch *batch) override {
-    if (fail_next_write.exchange(false)) {
+    if (writes_to_fail > 0) {
+      --writes_to_fail;
       return rocksdb::Status::IOError("injected write batch failure");
     }
     return StackableDB::Write(options, batch);
   }
 
-  std::string fail_put_key;
-  std::atomic<bool> fail_next_write{false};
+  size_t writes_to_fail{0};
   std::atomic<size_t> reads{0};
   std::atomic<size_t> term_gets{0};
   std::atomic<size_t> term_iters{0};
@@ -157,6 +146,19 @@ class InvertedRangeCacheTest : public testing::Test {
     ASSERT_NE(column_, nullptr);
     EXPECT_EQ(reader->range_iters.load(), 0);
     EXPECT_EQ(reader->term_iters.load(), 0);
+  }
+
+
+  Status seal_with_failed_writes(size_t count) {
+    auto original = std::move(context_.db_);
+    auto writer = std::make_unique<ReadCounter>(original.get());
+    auto *probe = writer.get();
+    probe->writes_to_fail = count;
+    context_.db_ = std::move(writer);
+    AILEGO_DEFER([&]() { context_.db_ = std::move(original); });
+    auto status = column_->seal();
+    EXPECT_EQ(probe->writes_to_fail, 0);
+    return status;
   }
 
 
@@ -255,6 +257,8 @@ TEST_F(InvertedRangeCacheTest,
     }
   }
   std::string value;
+  ASSERT_TRUE(context_.db_->Get({}, "value" + INVERT_KEY_SEALED, &value).ok());
+  EXPECT_EQ(value, "sealed");
   auto *cdf = context_.get_cf(INVERT_CDF);
   ASSERT_NE(cdf, nullptr);
   ASSERT_TRUE(context_.db_->Get({}, cdf, "value", &value).ok());
@@ -323,7 +327,6 @@ TEST_F(InvertedRangeCacheTest, LegacySealUsesRangeScansOnReadOnlyOpen) {
   ASSERT_TRUE(
       InvertedRangeCache::Delete(batch, context_.get_cf(INVERT_CDF), "value")
           .ok());
-  ASSERT_TRUE(batch.Put("value" + INVERT_KEY_SEALED, "sealed").ok());
   ASSERT_TRUE(context_.db_->Write(context_.write_opts_, &batch).ok());
   reopen();
   EXPECT_TRUE(column_->is_sealed());
@@ -362,14 +365,7 @@ TEST_F(InvertedRangeCacheTest, InvalidPrefixFallsBackToRangeScans) {
 TEST_F(InvertedRangeCacheTest, FailedPrefixWriteUsesRangeScansOnReopen) {
   create();
   auto data = values();
-  {
-    auto original = std::move(context_.db_);
-    auto writer = std::make_unique<ReadCounter>(original.get());
-    writer->fail_put_key = "value$PREFIX$b";
-    context_.db_ = std::move(writer);
-    AILEGO_DEFER([&]() { context_.db_ = std::move(original); });
-    ASSERT_TRUE(column_->seal().ok());
-  }
+  ASSERT_TRUE(seal_with_failed_writes(1).ok());
 
   std::string value;
   ASSERT_TRUE(
@@ -393,47 +389,44 @@ TEST_F(InvertedRangeCacheTest, FailedPrefixWriteUsesRangeScansOnReopen) {
 }
 
 
-TEST_F(InvertedRangeCacheTest, FailedPrefixCleanupDoesNotPublishPartialCache) {
+TEST_F(InvertedRangeCacheTest, SealWithoutPrefixesRemovesStaleCache) {
   create();
   auto data = values();
-  {
-    auto original = std::move(context_.db_);
-    auto writer = std::make_unique<ReadCounter>(original.get());
-    writer->fail_put_key = "value$PREFIX$b";
-    writer->fail_next_write = true;
-    auto *probe = writer.get();
-    context_.db_ = std::move(writer);
-    AILEGO_DEFER([&]() { context_.db_ = std::move(original); });
-    ASSERT_TRUE(column_->seal().ok());
-    EXPECT_FALSE(probe->fail_next_write.load());
-  }
+  ASSERT_TRUE(column_->seal().ok());
+  const auto seal_key = "value" + INVERT_KEY_SEALED;
+  ASSERT_TRUE(context_.db_->Delete({}, seal_key).ok());
+  column_.reset();
+  column_ = InvertedColumnIndexer::CreateAndOpen("prefix_test", field_,
+                                                 context_, false);
+  ASSERT_NE(column_, nullptr);
+  ASSERT_FALSE(column_->is_sealed());
+
+  EXPECT_FALSE(seal_with_failed_writes(2).ok());
+  EXPECT_FALSE(column_->is_sealed());
 
   std::string value;
-  ASSERT_TRUE(
-      context_.db_
-          ->Get(context_.read_opts_, "value" + INVERT_KEY_SEALED, &value)
-          .ok());
-  EXPECT_EQ(value, "sealed");
+  EXPECT_TRUE(context_.db_->Get({}, seal_key, &value).IsNotFound());
   auto *cdf = context_.get_cf(INVERT_CDF);
   ASSERT_NE(cdf, nullptr);
-  EXPECT_TRUE(context_.db_->Get({}, cdf, "value$PREFIX$a", &value).ok());
+  ASSERT_TRUE(context_.db_->Get({}, cdf, "value$PREFIX$meta", &value).ok());
+
+  ASSERT_TRUE(seal_with_failed_writes(1).ok());
+  ASSERT_TRUE(context_.db_->Get({}, seal_key, &value).ok());
+  EXPECT_EQ(value, "sealed");
+  EXPECT_TRUE(
+      context_.db_->Get({}, cdf, "value$PREFIX$meta", &value).IsNotFound());
+  EXPECT_TRUE(
+      context_.db_->Get({}, cdf, "value$PREFIX$a", &value).IsNotFound());
   reopen();
   EXPECT_EQ(cached_range(column_), nullptr);
   verify(data, {-1, 0, 42, 43}, Raw);
 }
 
 
-TEST_F(InvertedRangeCacheTest, FailedSealMarkerDoesNotPublishAndCanBeRetried) {
+TEST_F(InvertedRangeCacheTest, FailedSealWriteDoesNotPublishAndCanBeRetried) {
   create();
   auto data = values();
-  {
-    auto original = std::move(context_.db_);
-    auto writer = std::make_unique<ReadCounter>(original.get());
-    writer->fail_put_key = "value" + INVERT_KEY_SEALED;
-    context_.db_ = std::move(writer);
-    AILEGO_DEFER([&]() { context_.db_ = std::move(original); });
-    EXPECT_FALSE(column_->seal().ok());
-  }
+  EXPECT_FALSE(seal_with_failed_writes(2).ok());
 
   std::string value;
   EXPECT_TRUE(
@@ -442,7 +435,10 @@ TEST_F(InvertedRangeCacheTest, FailedSealMarkerDoesNotPublishAndCanBeRetried) {
           .IsNotFound());
   auto *cdf = context_.get_cf(INVERT_CDF);
   ASSERT_NE(cdf, nullptr);
-  ASSERT_TRUE(context_.db_->Get({}, cdf, "value$PREFIX$a", &value).ok());
+  EXPECT_TRUE(
+      context_.db_->Get({}, cdf, "value$PREFIX$a", &value).IsNotFound());
+  EXPECT_TRUE(
+      context_.db_->Get({}, cdf, "value$PREFIX$meta", &value).IsNotFound());
   EXPECT_FALSE(column_->is_sealed());
   EXPECT_EQ(cached_range(column_), nullptr);
   column_.reset();

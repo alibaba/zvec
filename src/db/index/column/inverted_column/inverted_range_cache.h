@@ -53,7 +53,6 @@ class InvertedRangeCache {
   // Byte-work proxy for setting up an owned container and its payload.
   static constexpr uint64_t kContainerSetupWork = 128;
   static constexpr unsigned kQuantiles = 16;
-  static constexpr const char *kStoredSealValue = "sealed-range-prefix-cdf-v1";
 
   struct BitmapDeleter {
     void operator()(roaring_bitmap_t *bitmap) const {
@@ -89,9 +88,8 @@ class InvertedRangeCache {
                       std::unique_ptr<InvertedRangeCache> *out);
 
 
-  // Persist the cache in CDF under keys reserved for this field's prefixes.
-  // The caller publishes kStoredSealValue after the cache has been stored.
-  rocksdb::Status store(RocksdbContext &context,
+  // Add the complete cache and stale-prefix cleanup to the seal batch.
+  rocksdb::Status store(rocksdb::WriteBatch &batch,
                         rocksdb::ColumnFamilyHandle *cdf,
                         const std::string &field) const;
 

@@ -444,49 +444,42 @@ Status InvertedColumnIndexer::seal() {
   }
 
   std::unique_ptr<InvertedRangeCache> cache;
-  std::string seal_value = "sealed";
   if (enable_range_optimization_) {
     status = generate_statistical_indexes();
     if (!status.ok()) {
       LOG_ERROR("Failed to generate statistical indexes in %s", id().c_str());
       return status;
     }
-    size_t stored_prefixes = 0;
     status = InvertedRangeCache::Build(ctx_, cf_ranges_, max_id_.load(),
                                        null_bitmap_.bitmap(), &cache);
-    if (!status.ok()) {
-      if (status.code() != StatusCode::NOT_SUPPORTED) {
-        LOG_WARN("Failed to build range prefixes for %s: %s", id().c_str(),
-                 status.c_str());
-      }
-    } else if (auto stored = cache->store(ctx_, cf_cdf_, field_.name());
-               stored.ok()) {
-      stored_prefixes = cache->prefixes.size();
-      seal_value = InvertedRangeCache::kStoredSealValue;
-    } else {
-      LOG_WARN("Could not persist range prefixes for %s: %s", id().c_str(),
-               stored.ToString().c_str());
-    }
-
-    // Remove unused prefixes before publishing the seal marker.
-    if (stored_prefixes < InvertedRangeCache::kQuantiles - 1) {
-      rocksdb::WriteBatch batch;
-      auto cleanup = InvertedRangeCache::Delete(batch, cf_cdf_, field_.name(),
-                                                stored_prefixes);
-      if (cleanup.ok()) {
-        cleanup = ctx_.db_->Write(ctx_.write_opts_, &batch);
-      }
-      if (!cleanup.ok()) {
-        LOG_WARN("Could not remove unused range prefixes for %s: %s",
-                 id().c_str(), cleanup.ToString().c_str());
-      }
+    if (!status.ok() && status.code() != StatusCode::NOT_SUPPORTED) {
+      LOG_WARN("Failed to build range prefixes for %s: %s", id().c_str(),
+               status.c_str());
     }
   }
 
-  // Only a complete persisted cache gets the prefix cache marker.
-  auto rs = ctx_.db_->Put(ctx_.write_opts_, key_sealed(), seal_value);
+  auto persist_seal = [&](const InvertedRangeCache *prefix_cache) {
+    rocksdb::WriteBatch batch;
+    auto rs = batch.Put(key_sealed(), "sealed");
+    if (rs.ok() && enable_range_optimization_) {
+      rs = prefix_cache
+               ? prefix_cache->store(batch, cf_cdf_, field_.name())
+               : InvertedRangeCache::Delete(batch, cf_cdf_, field_.name());
+    }
+    if (!rs.ok()) {
+      return rs;
+    }
+    return ctx_.db_->Write(ctx_.write_opts_, &batch);
+  };
+  auto rs = persist_seal(cache.get());
+  if (!rs.ok() && cache) {
+    LOG_WARN("Could not persist range prefixes for %s: %s", id().c_str(),
+             rs.ToString().c_str());
+    // Clear stale cache records in the same batch as the fallback seal marker.
+    rs = persist_seal(nullptr);
+  }
   if (!rs.ok()) {
-    LOG_ERROR("Failed to seal %s", id().c_str());
+    LOG_ERROR("Failed to seal %s: %s", id().c_str(), rs.ToString().c_str());
     return Status::InternalError();
   }
   read_only_ = true;

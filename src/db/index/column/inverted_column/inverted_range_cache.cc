@@ -238,7 +238,7 @@ Status InvertedRangeCache::Build(RocksdbContext &context,
 }
 
 
-rocksdb::Status InvertedRangeCache::store(RocksdbContext &context,
+rocksdb::Status InvertedRangeCache::store(rocksdb::WriteBatch &batch,
                                           rocksdb::ColumnFamilyHandle *cdf,
                                           const std::string &field) const {
   const auto key_prefix = field + kPrefixNamespace;
@@ -257,14 +257,16 @@ rocksdb::Status InvertedRangeCache::store(RocksdbContext &context,
     append_number(encoded, uint64_t(prefix.end_bucket));
     value.resize(prefix.copy_bytes);
     roaring_bitmap_portable_serialize(prefix.bitmap.get(), value.data());
-    auto status = context.db_->Put(context.write_opts_, cdf,
-                                   prefix_key(key_prefix, i), value);
+    auto status = batch.Put(cdf, prefix_key(key_prefix, i), value);
     if (!status.ok()) {
       return status;
     }
   }
-  return context.db_->Put(context.write_opts_, cdf,
-                          key_prefix + kMetadataSuffix, encoded);
+  auto status = batch.Put(cdf, key_prefix + kMetadataSuffix, encoded);
+  if (!status.ok()) {
+    return status;
+  }
+  return Delete(batch, cdf, field, prefixes.size());
 }
 
 
@@ -279,6 +281,9 @@ Status InvertedRangeCache::Load(RocksdbContext &context,
   rocksdb::PinnableSlice metadata;
   auto read_status =
       context.db_->Get(options, cdf, key_prefix + kMetadataSuffix, &metadata);
+  if (read_status.IsNotFound()) {
+    return Status::NotFound();
+  }
   if (!read_status.ok()) {
     return Status::InternalError("Failed to read range prefix metadata: ",
                                  read_status.ToString());
