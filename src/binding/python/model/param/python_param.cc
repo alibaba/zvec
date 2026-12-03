@@ -2341,9 +2341,10 @@ Examples:
           "max_buffer_size",
           [](const SegmentOptions &self) { return self.max_buffer_size_; },
           "int: Maximum buffer size in bytes (internal use).")
-      .def_readonly("wal_sync_interval_ms",
-                    &SegmentOptions::wal_sync_interval_ms_,
-                    "int: WAL sync interval inherited from the collection.")
+      .def_property_readonly(
+          "wal_sync_interval_ms",
+          [](const SegmentOptions &self) { return self.wal_sync_interval_ms_; },
+          "int: WAL sync interval inherited from the collection.")
       .def("__repr__",
            [](const SegmentOptions &self) -> std::string {
              return "{"

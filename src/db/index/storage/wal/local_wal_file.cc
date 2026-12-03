@@ -13,10 +13,10 @@
 // limitations under the License.
 
 #include "local_wal_file.h"
-#ifndef _MSC_VER
-#include <unistd.h>
+#ifndef _WIN32
 #include <cerrno>
 #endif
+#include <filesystem>
 #include <zvec/ailego/hash/crc32c.h>
 #include <zvec/ailego/logger/logger.h>
 #include "db/common/error_code.h"
@@ -139,7 +139,7 @@ int LocalWalFile::open(const WalOptions &wal_option) {
       worker_ = std::thread(&LocalWalFile::sync_loop, this);
     } catch (const std::system_error &e) {
       WLOG_ERROR("Cannot start WAL sync worker: %s", e.what());
-      close();
+      close_file(wal_option.create_new);
       return -1;
     }
   }
@@ -183,9 +183,14 @@ int LocalWalFile::close_file(bool remove_file) {
     return -1;
   }
   if (remove_file) {
-    if (FileHelper::FileExists(wal_path_) &&
-        !FileHelper::RemoveFile(wal_path_)) {
-      return -1;
+    if (!FileHelper::RemoveFile(wal_path_)) {
+      std::error_code ec;
+      const auto path = ailego::FileHelper::PathFromUtf8(wal_path_);
+      if (std::filesystem::symlink_status(path, ec).type() !=
+          std::filesystem::file_type::not_found) {
+        WLOG_ERROR("Failed to remove WAL: %s", wal_path_.c_str());
+        return -1;
+      }
     }
     removed_ = true;
     WLOG_INFO("Wal remove success.");
@@ -194,15 +199,17 @@ int LocalWalFile::close_file(bool remove_file) {
 }
 
 bool LocalWalFile::sync_contents() {
-  while (!file_.flush()) {
-#ifndef _WIN32
-    if (errno == EINTR) {
-      continue;
+#ifdef _WIN32
+  return file_.flush();
+#else
+  do {
+    errno = 0;
+    if (file_.flush()) {
+      return true;
     }
+  } while (errno == EINTR);
+  return false;
 #endif
-    return false;
-  }
-  return true;
 }
 
 int LocalWalFile::flush() {
@@ -215,8 +222,9 @@ int LocalWalFile::flush() {
 
 int LocalWalFile::sync(uint64_t target) {
   std::unique_lock lock(file_mutex_);
-  wakeup_.wait(lock,
-               [&] { return !syncing_ || synced_ >= target || sync_failed_; });
+  wakeup_.wait(lock, [&] {
+    return !syncing_ || synced_ >= target || sync_failed_ || stopping_;
+  });
   if (sync_failed_ || read_only_ || (!opened_ && !removed_)) {
     return -1;
   }
@@ -224,7 +232,7 @@ int LocalWalFile::sync(uint64_t target) {
   if (synced_ >= target) {
     return 0;
   }
-  if (!opened_ || target > appended_) {
+  if (!opened_ || stopping_ || target > appended_) {
     return -1;
   }
   const auto before_sync = appended_;
@@ -235,14 +243,19 @@ int LocalWalFile::sync(uint64_t target) {
   const bool ok = sync_contents();
   lock.lock();
   syncing_ = false;
-  wakeup_.notify_all();
-  if (!ok || sync_failed_) {
+  const bool success = ok && !sync_failed_;
+  if (success) {
+    synced_ = before_sync;
+    total_sync_count_.fetch_add(1, std::memory_order_relaxed);
+  } else {
     sync_failed_ = true;
+  }
+  lock.unlock();
+  wakeup_.notify_all();
+  if (!success) {
     WLOG_ERROR("WAL sync failed: %s", wal_path_.c_str());
     return -1;
   }
-  synced_ = before_sync;
-  total_sync_count_.fetch_add(1, std::memory_order_relaxed);
   return 0;
 }
 

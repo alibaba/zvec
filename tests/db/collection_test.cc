@@ -3448,8 +3448,8 @@ TEST_F(CollectionTest, WalSyncPeriodicEnabled) {
   EXPECT_EQ(LocalWalFile::TotalSyncCount(), idle_baseline);
 
   // Insert triggers periodic fsync.
-  std::vector<Doc> docs{make_doc("p1", 1), make_doc("p2", 2)};
-  expect_write(collection_->insert(docs), 2);
+  std::vector<Doc> docs{make_doc("p1", 1)};
+  expect_write(collection_->insert(docs), 1);
   ASSERT_TRUE(wait_for_sync_gt(idle_baseline));
 
   // Once synced and idle, no further periodic fsyncs occur.
@@ -3470,7 +3470,7 @@ TEST_F(CollectionTest, WalSyncPeriodicEnabled) {
 
   // Delete by pk triggers periodic fsync.
   const uint64_t after_upsert = LocalWalFile::TotalSyncCount();
-  expect_write(collection_->delete_({"p2"}), 1);
+  expect_write(collection_->delete_({"p1"}), 1);
   ASSERT_TRUE(wait_for_sync_gt(after_upsert));
 
   // Delete by filter triggers periodic fsync.

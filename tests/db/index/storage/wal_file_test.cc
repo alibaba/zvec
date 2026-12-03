@@ -176,6 +176,39 @@ TEST_F(WalFileTest, WaiterDoesNotSyncWritesAfterItsTarget) {
   EXPECT_EQ(2u, wal.calls.load());
 }
 
+TEST_F(WalFileTest, ClosingRejectsNewSyncWhileWorkerFinishes) {
+  std::promise<void> started;
+  std::promise<void> resume;
+  auto resume_signal = resume.get_future();
+  ObservedWal wal("./data.wal.closing");
+  wal.before_sync = [&] {
+    if (wal.calls == 1) {
+      started.set_value();
+      EXPECT_EQ(resume_signal.wait_for(std::chrono::seconds(10)),
+                std::future_status::ready);
+    }
+  };
+  ASSERT_EQ(0, wal.open(WalOptions{0, true, false, 10}));
+  ASSERT_EQ(0, wal.append("durable"));
+  ASSERT_EQ(0, wal.flush());
+  const auto durable = wal.last_sequence();
+  ASSERT_EQ(0, wal.append("first"));
+  ASSERT_EQ(started.get_future().wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+  ASSERT_EQ(0, wal.append("second"));
+  const auto target = wal.last_sequence();
+  auto waiter =
+      std::async(std::launch::async, [&] { return wal.sync(target); });
+  auto closing = std::async(std::launch::async, [&] { return wal.close(); });
+  EXPECT_EQ(waiter.wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+  EXPECT_EQ(0, wal.sync(durable));
+  resume.set_value();
+  EXPECT_NE(0, waiter.get());
+  EXPECT_EQ(0, closing.get());
+  EXPECT_EQ(2u, wal.calls.load());
+}
+
 TEST_F(WalFileTest, PinnedWalAcknowledgesOnlySuccessfullySyncedRecords) {
   const std::string path = "./data.wal.retired";
   auto writer = WalFile::Create(path);

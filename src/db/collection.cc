@@ -485,12 +485,11 @@ Status CollectionImpl::close_locked() {
   if (closed_) {
     return Status::OK();
   }
-  closed_ = true;
-
   return close_unsafe();
 }
 
 Status CollectionImpl::close_unsafe() {
+  closed_ = true;
   Status result = Status::OK();
 
   // flush
@@ -559,6 +558,9 @@ Status CollectionImpl::sync_wal() {
   {
     std::shared_lock write_lock(write_mtx_);
     segment = writing_segment_;
+  }
+  if (!segment) {
+    return Status::InternalError("Cannot sync WAL without a writing segment");
   }
   return segment->sync_wal();
 }

@@ -4957,7 +4957,8 @@ zvec_error_code_t zvec_collection_flush(zvec_collection_t *collection) {
 
 zvec_error_code_t zvec_collection_sync_wal(zvec_collection_t *collection) {
   if (!collection) {
-    set_last_error("Invalid argument: collection cannot be null");
+    SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT,
+                   "Invalid argument: collection cannot be null");
     return ZVEC_ERROR_INVALID_ARGUMENT;
   }
   ZVEC_TRY_RETURN_ERROR(

@@ -7454,6 +7454,7 @@ void test_collection_sync_wal(void) {
 
   // NULL handle rejected
   TEST_ASSERT(zvec_collection_sync_wal(NULL) == ZVEC_ERROR_INVALID_ARGUMENT);
+  check_last_error(ZVEC_ERROR_INVALID_ARGUMENT, "collection cannot be null");
 
   zvec_collection_schema_t *schema = zvec_test_create_temp_schema();
   TEST_ASSERT(schema != NULL);
