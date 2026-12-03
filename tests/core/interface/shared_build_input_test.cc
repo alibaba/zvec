@@ -23,6 +23,7 @@
 #include <vector>
 #include <gtest/gtest.h>
 #include <zvec/ailego/utility/file_helper.h>
+#include <zvec/core/interface/index.h>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/core/interface/index_param_builders.h>
 #include "interface/indexes/buffered_input.h"
@@ -222,6 +223,87 @@ TEST_F(SharedBuildInputTest, TemporaryScratchIsDiscardedWithoutPublishing) {
   EXPECT_FALSE(std::filesystem::exists(output));
   EXPECT_TRUE(std::filesystem::is_directory(directory_));
 }
+
+TEST_F(SharedBuildInputTest, ScratchNameDoesNotDependOnOutputNameLength) {
+  const auto output = directory_ / std::string(255, 'x');
+  const auto prefix = ailego::FileHelper::PathToUtf8(output) + ".input";
+  core::TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, core::TemporaryBufferStorage::CreateEmpty(prefix, &scratch));
+  const auto private_file = ailego::FileHelper::PathFromUtf8(scratch->path());
+  EXPECT_EQ(directory_, private_file.parent_path().parent_path());
+  EXPECT_TRUE(std::filesystem::is_regular_file(private_file));
+  scratch.reset();
+  EXPECT_TRUE(std::filesystem::is_empty(directory_));
+}
+
+#if DISKANN_SUPPORTED
+TEST_F(SharedBuildInputTest, DiskAnnMergeIgnoresEarlierDirectInputReadError) {
+  using namespace core_interface;
+  class TestDiskAnnIndex : public DiskAnnIndex {
+   public:
+    using Index::init;
+
+    BufferedInput &input() {
+      return *buffered_input_;
+    }
+  };
+
+  constexpr uint32_t kDimension = 64;
+  constexpr uint32_t kSourceCount = 32;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  const auto flat_param = FlatIndexParamBuilder()
+                              .with_metric_type(MetricType::kL2sq)
+                              .with_data_type(DataType::DT_FP32)
+                              .with_dimension(kDimension)
+                              .build();
+  auto source = IndexFactory::CreateAndInitIndex(*flat_param);
+  ASSERT_NE(nullptr, source);
+  ASSERT_EQ(0,
+            source->open(ailego::FileHelper::PathToUtf8(directory_ / "source"),
+                         {bp, true}));
+  std::array<float, kDimension> row;
+  for (uint32_t id = 0; id < kSourceCount; ++id) {
+    row.fill(static_cast<float>(id + 1));
+    ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
+  }
+
+  const auto target_param = DiskAnnIndexParamBuilder()
+                                .with_metric_type(MetricType::kL2sq)
+                                .with_data_type(DataType::DT_FP32)
+                                .with_dimension(kDimension)
+                                .with_max_degree(8)
+                                .with_list_size(16)
+                                .with_pq_chunk_num(4)
+                                .build();
+  TestDiskAnnIndex target;
+  Index &index = target;
+  ASSERT_EQ(0, target.init(*target_param));
+  ASSERT_EQ(0, index.open(ailego::FileHelper::PathToUtf8(directory_ / "target"),
+                          {bp, true}));
+  row.fill(-7.0F);
+  ASSERT_EQ(0, index.add(VectorData{DenseVector{row.data()}}, 0));
+  ASSERT_EQ(0, target.input().prepare());
+  core::OrdinalAccessHolder::Reader::Pointer reader;
+  ASSERT_EQ(0, target.input().create_ordinal_reader(&reader));
+  ASSERT_EQ(0, index.add(VectorData{DenseVector{row.data()}}, 1));
+  uint64_t key = 0;
+  const void *data = nullptr;
+  ASSERT_EQ(core::IndexError_NoReady, reader->read(0, &key, &data));
+  EXPECT_EQ(core::IndexError_NoReady, target.input().status());
+  reader.reset();
+
+  ASSERT_EQ(0, index.merge({source}, {}));
+  ASSERT_EQ(kSourceCount, index.get_doc_count());
+  VectorDataBuffer fetched;
+  ASSERT_EQ(0, index.fetch(0, &fetched));
+  row.fill(1.0F);
+  EXPECT_EQ(
+      std::string(reinterpret_cast<const char *>(row.data()), sizeof(row)),
+      std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+  EXPECT_EQ(0, index.close());
+  EXPECT_EQ(0, source->close());
+}
+#endif
 
 TEST_F(SharedBuildInputTest, FailedScratchAdmissionCleansUpBeforeRetry) {
   auto &pool = ailego::PoolPayloadBudget::get_instance();

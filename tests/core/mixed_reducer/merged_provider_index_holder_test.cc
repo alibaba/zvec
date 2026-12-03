@@ -1011,7 +1011,8 @@ TEST(MergedProviderIndexHolderTest, FailedReadKeepsRepeatedDataCallsSafe) {
   EXPECT_EQ(nullptr, holder.create_iterator());
 }
 
-TEST(MergedProviderIndexHolderTest, UniformUint4RejectsFailedVectorReads) {
+void CheckConverterRejectsFailedVectorReads(
+    const char *name, const char *metric = "SquaredEuclidean") {
   // A failure on the last record must not train successfully from zeros.
   for (float failed_value : {0.0F, 2.0F}) {
     SCOPED_TRACE(failed_value);
@@ -1023,10 +1024,10 @@ TEST(MergedProviderIndexHolderTest, UniformUint4RejectsFailedVectorReads) {
         IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
         std::vector<MergedProviderIndexHolder::Source>{source});
     ASSERT_EQ(0, holder->init({}));
-    auto converter = IndexFactory::CreateConverter("UniformUint4Converter");
+    auto converter = IndexFactory::CreateConverter(name);
     ASSERT_NE(nullptr, converter);
     IndexMeta meta(IndexMeta::DataType::DT_FP32, kDimension);
-    meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+    meta.set_metric(metric, 0, ailego::Params());
     ASSERT_EQ(0, converter->init(meta, {}));
     reformer->failed_value = failed_value;
     reformer->fail = true;
@@ -1034,6 +1035,21 @@ TEST(MergedProviderIndexHolderTest, UniformUint4RejectsFailedVectorReads) {
     EXPECT_EQ(IndexError_ReadData, holder->status());
     EXPECT_EQ(0u, converter->stats().trained_count());
   }
+}
+
+TEST(MergedProviderIndexHolderTest, UniformUint4RejectsFailedVectorReads) {
+  CheckConverterRejectsFailedVectorReads("UniformUint4Converter");
+}
+
+TEST(MergedProviderIndexHolderTest, UniformUint7And8RejectFailedVectorReads) {
+  for (const char *name : {"UniformUint7Converter", "UniformUint8Converter"}) {
+    SCOPED_TRACE(name);
+    CheckConverterRejectsFailedVectorReads(name);
+  }
+}
+
+TEST(MergedProviderIndexHolderTest, MipsRejectsFailedVectorReads) {
+  CheckConverterRejectsFailedVectorReads("MipsConverter", "InnerProduct");
 }
 
 TEST(MergedProviderIndexHolderTest, FiltersRewritesIdsAndSupportsMultiPass) {

@@ -167,9 +167,9 @@ class TemporaryBufferStorage {
     const auto stamp =
         std::chrono::steady_clock::now().time_since_epoch().count();
     for (size_t attempt = 0; attempt < 64; ++attempt) {
-      auto directory = ailego::FileHelper::PathFromUtf8(
-          prefix + ".buffer-build-" + std::to_string(stamp) + "-" +
-          std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)));
+      const auto unique = sequence.fetch_add(1, std::memory_order_relaxed);
+      auto directory = parent / (".zvec-buffer-build-" + std::to_string(stamp) +
+                                 "-" + std::to_string(unique));
       auto native_path = directory / "data";
       std::string path = ailego::FileHelper::PathToUtf8(native_path);
 #if defined(_WIN32)

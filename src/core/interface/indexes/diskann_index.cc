@@ -477,6 +477,10 @@ int DiskAnnIndex::merge(const std::vector<Index::Pointer> &indexes,
   ret = Index::merge(indexes, filter, options);
   if (ret != 0) return ret;
   build_stage_ = BuildStage::kBuilt;
+  holder_.reset();
+  // The merge reads its supplied sources. Retain accepted direct input
+  // until publication succeeds, but ignore its previous read status.
+  if (buffered_input_) buffered_input_->reset_status();
   is_trained_ = false;
   return dump_and_open();
 } catch (const std::bad_alloc &) {
