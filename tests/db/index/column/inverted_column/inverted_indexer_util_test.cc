@@ -128,6 +128,7 @@ class FailTermCompactionOnce : public rocksdb::StackableDB {
       : StackableDB(std::shared_ptr<rocksdb::DB>(db, [](rocksdb::DB *) {})),
         terms_(terms) {}
 
+
   rocksdb::Status CompactRange(const rocksdb::CompactRangeOptions &options,
                                rocksdb::ColumnFamilyHandle *cf,
                                const rocksdb::Slice *begin,

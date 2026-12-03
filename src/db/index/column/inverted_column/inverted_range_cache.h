@@ -106,6 +106,7 @@ class InvertedRangeCache {
                                 rocksdb::ColumnFamilyHandle *cdf,
                                 const std::string &field, size_t keep = 0);
 
+
   static rocksdb::Status DeleteLegacy(rocksdb::WriteBatch &batch,
                                       const std::string &field);
 

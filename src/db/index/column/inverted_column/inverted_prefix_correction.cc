@@ -46,9 +46,13 @@ using roaring::internal::bitset_container_s;
 
 extern "C" {
 int bitset_container_compute_cardinality(const bitset_container_s *);
+
 void bitset_container_free(bitset_container_s *);
+
 array_container_s *array_container_create_given_capacity(int32_t);
+
 void array_container_free(array_container_s *);
+
 size_t bitset_extract_setbits_uint16(const uint64_t *, size_t, uint16_t *,
                                      uint16_t);
 }

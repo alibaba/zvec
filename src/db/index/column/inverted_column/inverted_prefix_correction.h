@@ -31,18 +31,26 @@ class InvertedPrefixCorrection {
 
   explicit InvertedPrefixCorrection(roaring_bitmap_t *bitmap)
       : bitmap_(bitmap) {}
+
+
   ~InvertedPrefixCorrection();
+
+
   InvertedPrefixCorrection(const InvertedPrefixCorrection &) = delete;
   InvertedPrefixCorrection &operator=(const InvertedPrefixCorrection &) =
       delete;
 
+
   // A false return leaves this posting unapplied. Finish prior corrections
   // before switching to ordinary Roaring operations.
   bool merge(const char *data, size_t size, bool subtract);
+
+
   bool finish();
 
  private:
   bool merge_portable(const char *data, size_t size, bool subtract);
+
   bool merge_docids(const char *data, size_t size, bool subtract);
 
   roaring_bitmap_t *bitmap_;

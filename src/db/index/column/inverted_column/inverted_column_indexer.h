@@ -250,17 +250,20 @@ class InvertedColumnIndexer {
   RangeQueryPlan plan_range(const std::string &term, bool query_left,
                             bool include_eq,
                             const InvertedRangeCache *cache) const;
+
   Result<roaring_bitmap_t *> search_range(const std::string &term,
                                           bool query_left,
                                           bool include_eq) const;
+
   Result<roaring_bitmap_t *> execute_range_plan(
       const std::string &term, const RangeQueryPlan &plan,
       const InvertedRangeCache *cache) const;
+
   Result<roaring_bitmap_t *> get_bitmap_lt_raw(const std::string &term,
                                                bool include_eq) const;
+
   Result<roaring_bitmap_t *> get_bitmap_gt_raw(const std::string &term,
                                                bool include_eq) const;
-
 
   inline std::string encode(const std::string &term) const {
     return InvertedIndexCodec::Encode(term, field_.element_data_type());

@@ -51,6 +51,8 @@ class ReadCounter : public rocksdb::StackableDB {
  public:
   explicit ReadCounter(rocksdb::DB *db)
       : StackableDB(std::shared_ptr<rocksdb::DB>(db, [](rocksdb::DB *) {})) {}
+
+
   rocksdb::Status Get(const rocksdb::ReadOptions &options,
                       rocksdb::ColumnFamilyHandle *cf,
                       const rocksdb::Slice &key,
@@ -61,6 +63,7 @@ class ReadCounter : public rocksdb::StackableDB {
     }
     return StackableDB::Get(options, cf, key, value);
   }
+
 
   rocksdb::Iterator *NewIterator(const rocksdb::ReadOptions &options,
                                  rocksdb::ColumnFamilyHandle *cf) override {
@@ -74,6 +77,7 @@ class ReadCounter : public rocksdb::StackableDB {
     return StackableDB::NewIterator(options, cf);
   }
 
+
   rocksdb::Status Put(const rocksdb::WriteOptions &options,
                       rocksdb::ColumnFamilyHandle *cf,
                       const rocksdb::Slice &key,
@@ -84,6 +88,7 @@ class ReadCounter : public rocksdb::StackableDB {
     return StackableDB::Put(options, cf, key, value);
   }
 
+
   rocksdb::Status Write(const rocksdb::WriteOptions &options,
                         rocksdb::WriteBatch *batch) override {
     if (fail_next_write.exchange(false)) {
@@ -91,6 +96,7 @@ class ReadCounter : public rocksdb::StackableDB {
     }
     return StackableDB::Write(options, batch);
   }
+
   std::string fail_put_key;
   std::atomic<bool> fail_next_write{false};
   std::atomic<size_t> reads{0};
@@ -116,6 +122,7 @@ class InvertedRangeCacheTest : public testing::Test {
     test_util::RemoveTestPath(path_);
   }
 
+
   void create(DataType type = DataType::INT32) {
     field_ = FieldSchema("value", type, true,
                          std::make_shared<InvertIndexParams>(true, false));
@@ -127,6 +134,7 @@ class InvertedRangeCacheTest : public testing::Test {
                                                    context_, false);
     ASSERT_NE(column_, nullptr);
   }
+
 
   void reopen(bool expect_rebuild = false) {
     column_.reset();
@@ -152,6 +160,7 @@ class InvertedRangeCacheTest : public testing::Test {
     }
   }
 
+
   std::vector<std::optional<int32_t>> values(bool nulls = true,
                                              bool hot = false,
                                              int32_t count = 8000) {
@@ -170,6 +179,7 @@ class InvertedRangeCacheTest : public testing::Test {
     }
     return data;
   }
+
 
   template <class T, class Encode>
   void verify(const std::vector<std::optional<T>> &data,
@@ -202,6 +212,7 @@ class InvertedRangeCacheTest : public testing::Test {
       }
     }
   }
+
   std::string path_;
   FieldSchema field_;
   RocksdbContext context_;

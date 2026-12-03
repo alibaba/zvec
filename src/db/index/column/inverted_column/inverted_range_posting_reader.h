@@ -29,11 +29,15 @@ namespace zvec {
 class InvertedRangePostingReader {
  public:
   InvertedRangePostingReader() = default;
+
+
   ~InvertedRangePostingReader() {
     if (aligned_buffer_) {
       roaring_free(aligned_buffer_);
     }
   }
+
+
   InvertedRangePostingReader(const InvertedRangePostingReader &) = delete;
   InvertedRangePostingReader &operator=(const InvertedRangePostingReader &) =
       delete;
