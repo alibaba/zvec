@@ -34,6 +34,10 @@ bool is_number(utf8proc_category_t type) {
   return type >= UTF8PROC_CATEGORY_ND && type <= UTF8PROC_CATEGORY_NO;
 }
 
+bool can_end_possessive_base(utf8proc_category_t type) {
+  return is_letter(type) || is_number(type) || type == UTF8PROC_CATEGORY_PC;
+}
+
 bool is_ignorable(utf8proc_category_t type) {
   return (type >= UTF8PROC_CATEGORY_MN && type <= UTF8PROC_CATEGORY_ME) ||
          type == UTF8PROC_CATEGORY_CF;
@@ -158,7 +162,7 @@ bool is_possessive(const std::vector<UnicodeCodepoint> &chars, size_t begin,
   do {
     --previous;
   } while (previous > begin && is_ignorable(category(chars[previous])));
-  return is_letter(category(chars[previous])) &&
+  return can_end_possessive_base(category(chars[previous])) &&
          (i + 2 == chars.size() || !is_identifier_char(chars[i + 2]));
 }
 
@@ -183,7 +187,8 @@ std::vector<Token> CodeTokenFilter::filter(std::vector<Token> tokens) const {
       while (last > 0 && is_ignorable(category(previous_chars[last - 1]))) {
         --last;
       }
-      if (last > 0 && is_letter(category(previous_chars[last - 1])) &&
+      if (last > 0 &&
+          can_end_possessive_base(category(previous_chars[last - 1])) &&
           static_cast<uint64_t>(previous.offset) + previous.text.size() ==
               token.offset) {
         size_t suffix_end = token_index;

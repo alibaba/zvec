@@ -29,6 +29,9 @@ class CodeTokenFilter : public TokenFilter {
   // Fields using this filter reject phrase expressions in query_string with
   // InvalidArgument until phrase support is implemented. Ordinary terms and
   // match_string remain supported.
+  // Possessive suffixes after letters, numbers or connectors are removed only
+  // when the upstream tokenizer preserves the apostrophe; discarded punctuation
+  // cannot be inferred from gaps between tokens.
   std::vector<Token> filter(std::vector<Token> tokens) const override;
 
   const char *name() const override {

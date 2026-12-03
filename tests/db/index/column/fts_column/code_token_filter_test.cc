@@ -158,6 +158,66 @@ TEST(CodeTokenFilterTest, PossessivesAcrossUpstreamTokens) {
   }
 }
 
+TEST(CodeTokenFilterTest, PossessivesAfterDigitsAndConnectors) {
+  FtsIndexParams params;
+  params.tokenizer_name = "whitespace";
+  params.filters = {"code", "lowercase"};
+  auto pipeline = TokenizerFactory::create(params);
+  ASSERT_TRUE(pipeline.has_value());
+  EXPECT_EQ(terms(pipeline.value()->process(
+                "Win32's SHA256’s packed_data_'s SHA256‘S SHA256＇s")),
+            (std::vector<std::string>{"win32", "sha256", "packeddata", "packed",
+                                      "data", "sha256", "sha256"}));
+  EXPECT_EQ(
+      terms(pipeline.value()->process("Win32 ' s SHA256'sMore")),
+      (std::vector<std::string>{"win32", "s", "sha256", "smore", "s", "more"}));
+  check_tokens(pipeline.value()->process("SHA256’s next"),
+               {{"sha256", 0, 0}, {"next", 11, 1}});
+}
+
+TEST(CodeTokenFilterTest, NumericAndConnectorPossessivesAcrossTokens) {
+  CodeTokenFilter filter;
+  for (const auto &body : {std::string("Win32"), std::string("SHA256"),
+                           std::string("packed_data_")}) {
+    SCOPED_TRACE(body);
+    const auto expected =
+        body == "packed_data_"
+            ? std::vector<std::string>{"packeddata", "packed", "data"}
+            : std::vector<std::string>{body};
+    const auto offset = static_cast<uint32_t>(body.size());
+    for (const auto &quote : {std::string("'"), std::string("’"),
+                              std::string("‘"), std::string("＇")}) {
+      SCOPED_TRACE(quote);
+      EXPECT_EQ(terms(filter.filter({{body, 0, 0}, {quote + "s", offset, 1}})),
+                expected);
+      EXPECT_EQ(terms(filter.filter(
+                    {{body, 0, 0},
+                     {quote, offset, 1},
+                     {"S", offset + static_cast<uint32_t>(quote.size()), 2}})),
+                expected);
+    }
+  }
+  // A gap or a continuing identifier must not be mistaken for a suffix.
+  EXPECT_EQ(terms(filter.filter({{"SHA256", 0, 0}, {"'s", 7, 1}})),
+            (std::vector<std::string>{"SHA256", "s"}));
+  EXPECT_EQ(
+      terms(filter.filter({{"SHA256", 0, 0}, {"'s", 6, 1}, {"More", 8, 2}})),
+      (std::vector<std::string>{"SHA256", "s", "More"}));
+}
+
+TEST(CodeTokenFilterTest, DoesNotInferDiscardedPossessivePunctuation) {
+  CodeTokenFilter filter;
+  EXPECT_EQ(terms(filter.filter({{"SHA256", 0, 0}, {"s", 9, 1}})),
+            (std::vector<std::string>{"SHA256", "s"}));
+  FtsIndexParams params;
+  params.tokenizer_name = "standard";
+  params.filters = {"code", "lowercase"};
+  auto pipeline = TokenizerFactory::create(params);
+  ASSERT_TRUE(pipeline.has_value());
+  EXPECT_EQ(terms(pipeline.value()->process("SHA256’s")),
+            (std::vector<std::string>{"sha256", "s"}));
+}
+
 TEST(CodeTokenFilterTest, StandardBoundaryByteOffsets) {
   FtsIndexParams params;
   params.filters = {"code", "lowercase"};

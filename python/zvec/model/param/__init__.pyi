@@ -1010,7 +1010,7 @@ class FtsIndexParam(IndexParam):
         tokenizer_name (str): Name of the tokenizer (one of "standard", "ngram",
             "jieba", "whitespace").
             Default is "standard".
-        filters (list[str]): List of token filter names applied after tokenization.
+        filters (list[str]): List of token filter names applied in order after tokenization.
             Supported filters are "code", "lowercase", "ascii_folding", and "stemmer".
             Default is ["lowercase"].
         extra_params (str): Additional tokenizer/filter parameters as an empty

@@ -15,6 +15,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 #include <gtest/gtest.h>
 #include <zvec/ailego/io/file.h>
@@ -240,6 +241,52 @@ TEST_F(FtsQueryTest, CodeFilterCompactedOriginalsMatchString) {
   ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
   col = std::move(reopened.value());
   check("gethttpresponse", {"pk_0", "pk_1"});
+}
+
+TEST_F(FtsQueryTest, CodeFilterPossessivesMatchWithAndOperator) {
+  auto schema = CreateFtsSchema();
+  auto params = std::dynamic_pointer_cast<FtsIndexParams>(
+      schema->get_field("content")->index_params());
+  ASSERT_NE(params, nullptr);
+  // Keep apostrophes so this test exercises the filter's suffix handling.
+  params->set_tokenizer_name("whitespace");
+  params->set_filters({"code", "lowercase"});
+  CollectionOptions options;
+  options.read_only_ = false;
+  auto opened = Collection::CreateAndOpen(kTestPath, *schema, options);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  auto col = std::move(opened.value());
+  std::vector<Doc> docs{MakeDoc(0, "", "SHA256"), MakeDoc(1, "", "Win32"),
+                        MakeDoc(2, "", "packed_data_")};
+  ASSERT_TRUE(col->insert(docs).has_value());
+  auto check = [&]() {
+    for (const auto &test :
+         {std::pair<std::string, std::string>{"SHA256’s", "pk_0"},
+          {"Win32's", "pk_1"},
+          {"packed_data_'s", "pk_2"}}) {
+      SCOPED_TRACE(test.first);
+      SearchQuery query;
+      query.target_.field_name_ = "content";
+      query.topk_ = 10;
+      FtsClause clause;
+      clause.match_string_ = test.first;
+      query.target_.clause_ = clause;
+      auto qp = std::make_shared<FtsQueryParams>();
+      qp->set_default_operator("and");
+      query.target_.query_params_ = qp;
+      auto hits = col->query(query);
+      ASSERT_TRUE(hits.has_value()) << hits.error().message();
+      ASSERT_EQ(hits.value().size(), 1u);
+      EXPECT_EQ(hits.value().front()->pk(), test.second);
+    }
+  };
+  ASSERT_NO_FATAL_FAILURE(check());
+  ASSERT_TRUE(col->flush().ok());
+  col.reset();
+  auto reopened = Collection::Open(kTestPath, options);
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  col = std::move(reopened.value());
+  ASSERT_NO_FATAL_FAILURE(check());
 }
 
 TEST_F(FtsQueryTest, CodeFilterRejectsPhraseQueries) {
