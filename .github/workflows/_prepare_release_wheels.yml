@@ -1,0 +1,108 @@
+name: Prepare release wheels
+
+on:
+  workflow_call:
+    outputs:
+      version:
+        description: Version of the collected wheels
+        value: ${{ jobs.collect_wheels.outputs.version }}
+      artifact_id:
+        description: Artifact ID of the verified release wheels
+        value: ${{ jobs.collect_wheels.outputs.artifact_id }}
+
+permissions:
+  contents: read
+
+jobs:
+  build_wheels_linux_x64:
+    name: Build wheels on ubuntu-24.04 (x64)
+    uses: ./.github/workflows/_build_wheel_job.yml
+    with:
+      runner: ubuntu-24.04
+
+  build_wheels_linux_arm64:
+    name: Build wheels on ubuntu-24.04-arm (arm64)
+    uses: ./.github/workflows/_build_wheel_job.yml
+    with:
+      runner: ubuntu-24.04-arm
+
+  build_wheels_macos_arm64:
+    name: Build wheels on macos-15 (arm64)
+    uses: ./.github/workflows/_build_wheel_job.yml
+    with:
+      runner: macos-15
+
+  build_wheels_macos_x64:
+    name: Build wheels on macos-15-intel (x64)
+    uses: ./.github/workflows/_build_wheel_job.yml
+    with:
+      runner: macos-15-intel
+
+  build_wheels_windows:
+    name: Build wheels on Windows (amd64 / arm64)
+    uses: ./.github/workflows/build_wheel_on_windows.yml
+
+  collect_wheels:
+    name: Prepare release wheels
+    needs:
+      - build_wheels_linux_x64
+      - build_wheels_linux_arm64
+      - build_wheels_macos_arm64
+      - build_wheels_macos_x64
+      - build_wheels_windows
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.collect.outputs.version }}
+      artifact_id: ${{ steps.stage.outputs.artifact-id }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: '{wheels-*,windows-wheels-*}'
+          path: artifacts
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Collect one release from all six builds
+        id: collect
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+
+          dist = Path("dist")
+          dist.mkdir()
+          versions = set()
+          for group in (
+              "wheels-ubuntu-24.04", "wheels-ubuntu-24.04-arm",
+              "wheels-macos-15", "wheels-macos-15-intel",
+              "windows-wheels-amd64", "windows-wheels-arm64",
+          ):
+              wheels = sorted((Path("artifacts") / group).glob("zvec-*.whl"))
+              if not wheels:
+                  raise SystemExit(f"No zvec wheels in {group}")
+              for wheel in wheels:
+                  target = dist / wheel.name
+                  if target.exists():
+                      raise SystemExit(f"Duplicate wheel: {wheel.name}")
+                  versions.add(wheel.name.split("-")[1])
+                  wheel.rename(target)
+          if len(versions) != 1:
+              raise SystemExit(f"Inconsistent wheel versions: {sorted(versions)}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"version={versions.pop()}", file=output)
+
+      - name: Check wheel metadata
+        run: |
+          python -m pip install twine
+          python -m twine check dist/*.whl
+
+      - name: Save verified wheels for publishing
+        id: stage
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-wheels-${{ github.run_attempt }}
+          path: dist/*.whl
+          compression-level: 0
+          if-no-files-found: error

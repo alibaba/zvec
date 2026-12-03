@@ -2,111 +2,37 @@ name: Build Wheels
 
 on:
   workflow_dispatch:
-  workflow_call:
-    inputs:
-      testpypi:
-        description: Publish to TestPyPI
-        type: boolean
-        required: true
 
 permissions:
   contents: read
 
 jobs:
-  build_wheels_linux_x64:
-    name: Build wheels on ubuntu-24.04 (x64)
-    uses: ./.github/workflows/_build_wheel_job.yml
-    with:
-      runner: ubuntu-24.04
-
-  build_wheels_linux_arm64:
-    name: Build wheels on ubuntu-24.04-arm (arm64)
-    uses: ./.github/workflows/_build_wheel_job.yml
-    with:
-      runner: ubuntu-24.04-arm
-
-  build_wheels_macos_arm64:
-    name: Build wheels on macos-15 (arm64)
-    uses: ./.github/workflows/_build_wheel_job.yml
-    with:
-      runner: macos-15
-
-  build_wheels_macos_x64:
-    name: Build wheels on macos-15-intel (x64)
-    uses: ./.github/workflows/_build_wheel_job.yml
-    with:
-      runner: macos-15-intel
-
-  build_wheels_windows:
-    name: Build wheels on Windows (amd64 / arm64)
-    uses: ./.github/workflows/build_wheel_on_windows.yml
+  prepare:
+    uses: ./.github/workflows/_prepare_release_wheels.yml
 
   publish_wheels:
-    name: Publish all wheels to ${{ inputs.testpypi && 'TestPyPI' || 'PyPI' }}
-    needs:
-      - build_wheels_linux_x64
-      - build_wheels_linux_arm64
-      - build_wheels_macos_arm64
-      - build_wheels_macos_x64
-      - build_wheels_windows
-    environment: ${{ inputs.testpypi && 'testpypi' || 'pypi' }}
+    name: Publish all wheels to PyPI
+    needs: prepare
     runs-on: ubuntu-24.04
-    outputs:
-      version: ${{ steps.collect.outputs.version }}
+    environment: pypi
+    permissions:
+      id-token: write
     steps:
-      - uses: actions/download-artifact@v8
+      - name: Download verified wheels
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: '*wheels-*'
-          path: artifacts
+          # An empty ID would make download-artifact fetch every artifact in the run.
+          artifact-ids: ${{ needs.prepare.outputs.artifact_id || 'missing' }}
+          merge-multiple: true
+          path: dist
 
-      - uses: actions/setup-python@v7
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
-          python-version: '3.11'
-
-      - name: Collect one release from all six builds
-        id: collect
-        shell: python
-        run: |
-          import os
-          from pathlib import Path
-
-          dist = Path("dist")
-          dist.mkdir()
-          versions = set()
-          for group in (
-              "wheels-ubuntu-24.04", "wheels-ubuntu-24.04-arm",
-              "wheels-macos-15", "wheels-macos-15-intel",
-              "windows-wheels-amd64", "windows-wheels-arm64",
-          ):
-              wheels = sorted((Path("artifacts") / group).glob("zvec-*.whl"))
-              if not wheels:
-                  raise SystemExit(f"No zvec wheels in {group}")
-              for wheel in wheels:
-                  target = dist / wheel.name
-                  if target.exists():
-                      raise SystemExit(f"Duplicate wheel: {wheel.name}")
-                  versions.add(wheel.name.split("-")[1])
-                  wheel.rename(target)
-          if len(versions) != 1:
-              raise SystemExit(f"Inconsistent wheel versions: {sorted(versions)}")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              print(f"version={versions.pop()}", file=output)
-
-      - name: Check wheel metadata
-        run: |
-          python -m pip install twine
-          python -m twine check dist/*.whl
-
-      - name: Upload wheels
-        env:
-          TWINE_USERNAME: __token__
-          TWINE_PASSWORD: ${{ secrets.PYPI_RELEASE_TOKEN }}
-          TWINE_REPOSITORY_URL: ${{ inputs.testpypi && 'https://test.pypi.org/legacy/' || 'https://upload.pypi.org/legacy/' }}
-        run: python -m twine upload --non-interactive --skip-existing dist/*.whl
+          skip-existing: true
 
   smoke_test:
-    needs: publish_wheels
+    needs: [prepare, publish_wheels]
     uses: ./.github/workflows/_smoke_test_wheels.yml
     with:
-      version: ${{ needs.publish_wheels.outputs.version }}
-      testpypi: ${{ inputs.testpypi == true }}
+      version: ${{ needs.prepare.outputs.version }}
