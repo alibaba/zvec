@@ -459,7 +459,6 @@ Status InvertedColumnIndexer::seal() {
         LOG_WARN("Failed to build range prefixes for %s: %s", id().c_str(),
                  status.c_str());
       }
-      seal_value = InvertedRangeCache::kNoCacheSealValue;
     } else if (auto stored = cache->store(ctx_, cf_cdf_, field_.name());
                stored.ok()) {
       stored_prefixes = cache->prefixes.size();
@@ -484,8 +483,7 @@ Status InvertedColumnIndexer::seal() {
     }
   }
 
-  // The legacy marker allows a reopen to rebuild the cache when storing it
-  // failed. A cache marker is written only after all its records are present.
+  // Only a complete persisted cache gets the prefix cache marker.
   auto rs = ctx_.db_->Put(ctx_.write_opts_, key_sealed(), seal_value);
   if (!rs.ok()) {
     LOG_ERROR("Failed to seal %s", id().c_str());

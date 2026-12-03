@@ -116,24 +116,14 @@ Status InvertedColumnIndexer::open() {
   s = ctx_.db_->Get(ctx_.read_opts_, key_sealed(), &value);
   if (s.ok()) {
     read_only_ = true;
-    if (enable_range_optimization_) {
-      if (value == "sealed") {
-        // Legacy indexes lack prefix records, including on read-only opens.
-        auto status =
-            InvertedRangeCache::Build(ctx_, cf_ranges_, max_id_.load(),
-                                      null_bitmap_.bitmap(), &range_cache_);
-        if (!status.ok() && status.code() != StatusCode::NOT_SUPPORTED) {
-          LOG_WARN("Failed to rebuild range prefixes for %s: %s", id().c_str(),
-                   status.c_str());
-        }
-      } else if (value == InvertedRangeCache::kStoredSealValue) {
-        auto status = InvertedRangeCache::Load(
-            ctx_, cf_cdf_, field_.name(), max_id_.load(), null_bitmap_.bitmap(),
-            &range_cache_);
-        if (!status.ok()) {
-          LOG_WARN("Failed to load stored range prefixes for %s: %s",
-                   id().c_str(), status.c_str());
-        }
+    if (enable_range_optimization_ &&
+        value == InvertedRangeCache::kStoredSealValue) {
+      auto status =
+          InvertedRangeCache::Load(ctx_, cf_cdf_, field_.name(), max_id_.load(),
+                                   null_bitmap_.bitmap(), &range_cache_);
+      if (!status.ok()) {
+        LOG_WARN("Failed to load stored range prefixes for %s: %s",
+                 id().c_str(), status.c_str());
       }
     }
     sealed_.store(true, std::memory_order_release);

@@ -139,7 +139,7 @@ class InvertedRangeCacheTest : public testing::Test {
   }
 
 
-  void reopen(bool expect_rebuild = false) {
+  void reopen() {
     column_.reset();
     ASSERT_TRUE(context_.flush().ok());
     ASSERT_TRUE(context_.close().ok());
@@ -155,12 +155,8 @@ class InvertedRangeCacheTest : public testing::Test {
     column_ = InvertedColumnIndexer::CreateAndOpen("prefix_test", field_,
                                                    context_, true);
     ASSERT_NE(column_, nullptr);
-    if (expect_rebuild) {
-      EXPECT_GT(reader->range_iters.load(), 0);
-    } else {
-      EXPECT_EQ(reader->range_iters.load(), 0);
-      EXPECT_EQ(reader->term_iters.load(), 0);
-    }
+    EXPECT_EQ(reader->range_iters.load(), 0);
+    EXPECT_EQ(reader->term_iters.load(), 0);
   }
 
 
@@ -319,7 +315,7 @@ TEST_F(InvertedRangeCacheTest,
 }
 
 
-TEST_F(InvertedRangeCacheTest, LegacySealRebuildsOnReadOnlyOpen) {
+TEST_F(InvertedRangeCacheTest, LegacySealUsesRangeScansOnReadOnlyOpen) {
   create();
   const auto data = values();
   ASSERT_TRUE(column_->seal().ok());
@@ -329,8 +325,9 @@ TEST_F(InvertedRangeCacheTest, LegacySealRebuildsOnReadOnlyOpen) {
           .ok());
   ASSERT_TRUE(batch.Put("value" + INVERT_KEY_SEALED, "sealed").ok());
   ASSERT_TRUE(context_.db_->Write(context_.write_opts_, &batch).ok());
-  reopen(/*expect_rebuild=*/true);
-  ASSERT_NE(cached_range(column_), nullptr);
+  reopen();
+  EXPECT_TRUE(column_->is_sealed());
+  EXPECT_EQ(cached_range(column_), nullptr);
   verify(data, {-4001, -1, 0, 1, 4001}, Raw);
   std::string marker;
   ASSERT_TRUE(
@@ -362,7 +359,7 @@ TEST_F(InvertedRangeCacheTest, InvalidPrefixFallsBackToRangeScans) {
 }
 
 
-TEST_F(InvertedRangeCacheTest, FailedPrefixWriteSealsAndRebuildsOnReopen) {
+TEST_F(InvertedRangeCacheTest, FailedPrefixWriteUsesRangeScansOnReopen) {
   create();
   auto data = values();
   {
@@ -390,8 +387,8 @@ TEST_F(InvertedRangeCacheTest, FailedPrefixWriteSealsAndRebuildsOnReopen) {
   EXPECT_TRUE(column_->is_sealed());
   ASSERT_NE(cached_range(column_), nullptr);
   verify(data, {-1, 0, 42, 43}, Raw);
-  reopen(/*expect_rebuild=*/true);
-  ASSERT_NE(cached_range(column_), nullptr);
+  reopen();
+  EXPECT_EQ(cached_range(column_), nullptr);
   verify(data, {-1, 0, 42, 43}, Raw);
 }
 
@@ -420,8 +417,8 @@ TEST_F(InvertedRangeCacheTest, FailedPrefixCleanupDoesNotPublishPartialCache) {
   auto *cdf = context_.get_cf(INVERT_CDF);
   ASSERT_NE(cdf, nullptr);
   EXPECT_TRUE(context_.db_->Get({}, cdf, "value$PREFIX$a", &value).ok());
-  reopen(/*expect_rebuild=*/true);
-  ASSERT_NE(cached_range(column_), nullptr);
+  reopen();
+  EXPECT_EQ(cached_range(column_), nullptr);
   verify(data, {-1, 0, 42, 43}, Raw);
 }
 
