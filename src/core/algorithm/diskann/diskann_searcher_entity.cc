@@ -17,7 +17,6 @@
 #include <limits>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/buffer/vector_page_table.h>
-#include "diskann_quantizer.h"
 #include "diskann_util.h"
 
 namespace zvec {
@@ -178,13 +177,14 @@ int DiskAnnSearcherEntity::load_pq_segment() {
   offset += read_size;
 
   int ret =
-      DiskAnnQuantizer::normalize_pq_meta(meta_, &pq_meta_, &legacy_pq_layout_);
+      DiskAnnUtil::normalize_pq_meta(meta_, &pq_meta_, &legacy_pq_layout_);
   if (ret != 0) {
     return ret;
   }
 
   if (pq_meta_.chunk_num == 0 || meta_header_.doc_cnt == 0 ||
-      pq_meta_.quantizer_meta_buffer_size == 0) {
+      pq_meta_.quantizer_meta_buffer_size == 0 ||
+      pq_meta_.chunk_num > meta_.dimension()) {
     LOG_ERROR("Invalid empty DiskAnn PQ metadata");
     return IndexError_InvalidFormat;
   }
