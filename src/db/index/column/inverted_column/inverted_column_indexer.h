@@ -364,6 +364,7 @@ class InvertedColumnIndexer {
   Result<roaring_bitmap_t *> get_bitmap_suffix(const std::string &term) const;
 
   Result<roaring_bitmap_t *> get_bitmap_null() const;
+
   Result<roaring_bitmap_t *> get_bitmap_non_null() const;
 
   rocksdb::Status index_array_len(uint32_t id, uint32_t len);
@@ -426,8 +427,7 @@ class InvertedColumnIndexer {
   // 2. cf_reversed_terms_:     Inverted index for reversed terms
   // 3. cf_array_len_:          Inverted index for array length
   // 4. cf_ranges_:             Range index
-  // 5. cf_cdf_:                Cumulative distribution function and range
-  // prefixes
+  // 5. cf_cdf_:                CDF statistics and range prefixes
   // 6. default cf:             Stores special values
   //                              - null-value bitmap
   //                              - max id
@@ -445,7 +445,6 @@ class InvertedColumnIndexer {
 
 
   bool read_only_{false};
-  // Publishes the range buckets, CDF statistics and prefix cache to readers.
   std::atomic<bool> sealed_{false};
   bool enable_range_optimization_{false};
   bool enable_extended_wildcard_{false};
