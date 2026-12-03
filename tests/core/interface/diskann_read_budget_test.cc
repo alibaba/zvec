@@ -750,8 +750,11 @@ TEST_P(DiskAnnReadBudgetTest, InternalIdsPreserveNoMemoryFromAutoTrain) {
 
   const auto param = parameters(false);
   auto &rss = ailego::MemoryLimitPool::get_instance();
-  ASSERT_TRUE(rss.configure_process_rss_limit(kHighRss));
   for (bool refine : {false, true}) {
+    // The RSS fault targets the medoid read during auto-training. Stage the
+    // inputs with RSS accounting disabled, since a writeback worker would
+    // retain its native stack allowance for the lifetime of this process.
+    ASSERT_TRUE(rss.configure_process_rss_limit(0));
     SCOPED_TRACE(refine);
     auto index = IndexFactory::CreateAndInitIndex(*param);
     ASSERT_NE(nullptr, index);
@@ -792,6 +795,7 @@ TEST_P(DiskAnnReadBudgetTest, InternalIdsPreserveNoMemoryFromAutoTrain) {
     EXPECT_LT(id, kDocs);
     EXPECT_TRUE(std::isfinite(score));
     ASSERT_EQ(0, index->close());
+    ASSERT_TRUE(rss.configure_process_rss_limit(0));
   }
   ASSERT_EQ(0, fine->close());
 }
