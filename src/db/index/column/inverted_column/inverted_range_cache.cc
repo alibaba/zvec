@@ -29,6 +29,11 @@ constexpr std::string_view kMetadataVersion = "zvec-range-prefix-v1";
 constexpr char kPrefixNamespace[] = "$PREFIX$";
 constexpr char kMetadataSuffix[] = "meta";
 
+// Type codes from the pinned CRoaring amalgamation.
+constexpr uint8_t kArrayContainer = 2;
+constexpr uint8_t kRunContainer = 3;
+constexpr uint8_t kSharedContainer = 4;
+
 std::string prefix_key(const std::string &key_prefix, size_t index) {
   return key_prefix + static_cast<char>('a' + index);
 }
@@ -98,14 +103,28 @@ bool decode_bucket(std::string_view key, InvertedRangeCache::Bucket &bucket) {
 
 
 void InvertedRangeCache::Prefix::prepare_layout() {
-  roaring_statistics_t statistics;
-  roaring_bitmap_statistics(bitmap.get(), &statistics);
-  container_count = statistics.n_containers;
-  runs_only =
-      container_count != 0 && statistics.n_run_containers == container_count;
-  batch_subtractable = statistics.n_run_containers == 0 &&
-                       statistics.n_array_containers <=
-                           InvertedPrefixCorrection::kMaxArrayContainers;
+  const auto &containers = bitmap->high_low_container;
+  container_count = containers.size;
+  uint32_t run_count = 0;
+  uint32_t array_count = 0;
+  for (int32_t i = 0; i < containers.size; ++i) {
+    const uint8_t type = containers.typecodes[i];
+    // Prefixes own their containers. Use CRoaring to unwrap shared containers
+    // if a copy-on-write bitmap is supplied.
+    if (type == kSharedContainer) {
+      roaring_statistics_t statistics;
+      roaring_bitmap_statistics(bitmap.get(), &statistics);
+      run_count = statistics.n_run_containers;
+      array_count = statistics.n_array_containers;
+      break;
+    }
+    run_count += type == kRunContainer;
+    array_count += type == kArrayContainer;
+  }
+  runs_only = container_count != 0 && run_count == container_count;
+  batch_subtractable =
+      run_count == 0 &&
+      array_count <= InvertedPrefixCorrection::kMaxArrayContainers;
 }
 
 
