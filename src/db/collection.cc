@@ -2125,7 +2125,8 @@ Result<DocPtrList> CollectionImpl::query_unsafe(
   }
 
   auto segments = get_all_segments();
-  if (segments.empty()) {
+  // FTS expressions still require validation when the collection is empty.
+  if (segments.empty() && !query.target_.get_fts_clause()) {
     return DocPtrList();
   }
 
@@ -2188,9 +2189,6 @@ Result<DocPtrList> CollectionImpl::query_unsafe(const MultiQuery &query) const {
   }
 
   auto segments = get_all_segments();
-  if (segments.empty()) {
-    return DocPtrList();
-  }
 
   auto execute_query = [&](SearchQuery &pending) -> Result<DocPtrList> {
     auto engine = sqlengine::SQLEngine::create(std::make_shared<Profiler>());
@@ -2223,6 +2221,11 @@ Result<DocPtrList> CollectionImpl::query_unsafe(const MultiQuery &query) const {
     query_results.push_back(std::move(results[i].value()));
   }
 
+  // Execute each sub-query's validation before the empty-result fast path.
+  if (segments.empty()) {
+    return DocPtrList();
+  }
+
   // Dispatch rerank — schema info injected via field_schemas
   return reranker::rerank(query.rerank, query_results, field_schemas,
                           query.topk);
@@ -2251,7 +2254,8 @@ Result<GroupResults> CollectionImpl::group_by_query(
   CHECK_RETURN_STATUS_EXPECTED(s);
 
   auto segments = get_all_segments();
-  if (segments.empty()) {
+  // Keep FTS capability checks consistent with ordinary and multi queries.
+  if (segments.empty() && !query.target_.get_fts_clause()) {
     return GroupResults();
   }
 
