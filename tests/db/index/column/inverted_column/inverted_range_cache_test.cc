@@ -18,6 +18,7 @@
 #include <optional>
 #include <random>
 #include <thread>
+#include <utility>
 #include <ailego/pattern/defer.h>
 #include <gtest/gtest.h>
 #include <rocksdb/iterator.h>
@@ -809,6 +810,47 @@ TEST_F(InvertedRangeCacheTest, AllNullValuesUseLegacySearch) {
   verify(data, {-1, 0, 1}, Raw);
   reopen();
   verify(data, {-1, 0, 1}, Raw);
+}
+
+
+TEST_F(InvertedRangeCacheTest, FailedDropPreservesFieldKeysAndCanBeRetried) {
+  create();
+  values();
+  ASSERT_TRUE(column_->seal().ok());
+  auto *default_cf = context_.db_->DefaultColumnFamily();
+  auto *cdf = context_.get_cf(INVERT_CDF);
+  ASSERT_NE(cdf, nullptr);
+  const std::pair<rocksdb::ColumnFamilyHandle *, std::string> keys[] = {
+      {default_cf, "value" + INVERT_KEY_MAX_ID},
+      {default_cf, "value" + INVERT_KEY_NULL},
+      {default_cf, "value" + INVERT_KEY_SEALED},
+      {cdf, "value"},
+      {cdf, "value$PREFIX$meta"},
+      {cdf, "value$PREFIX$a"},
+  };
+
+  {
+    auto original = std::move(context_.db_);
+    auto db = std::make_unique<ReadCounter>(original.get());
+    db->fail_next_write = true;
+    context_.db_ = std::move(db);
+    AILEGO_DEFER([&]() { context_.db_ = std::move(original); });
+    const auto status = column_->drop_storage();
+    EXPECT_EQ(status.code(), StatusCode::INTERNAL_ERROR);
+    EXPECT_NE(status.message().find("injected write batch failure"),
+              std::string::npos);
+  }
+
+  std::string value;
+  for (const auto &[cf, key] : keys) {
+    SCOPED_TRACE(key);
+    EXPECT_TRUE(context_.db_->Get({}, cf, key, &value).ok());
+  }
+  ASSERT_TRUE(column_->drop_storage().ok());
+  for (const auto &[cf, key] : keys) {
+    SCOPED_TRACE(key);
+    EXPECT_TRUE(context_.db_->Get({}, cf, key, &value).IsNotFound());
+  }
 }
 
 

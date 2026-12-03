@@ -453,6 +453,7 @@ Status InvertedColumnIndexer::seal() {
     return status;
   }
 
+  rocksdb::WriteBatch batch;
   std::unique_ptr<InvertedRangeCache> cache;
   if (enable_range_optimization_) {
     status = generate_statistical_indexes();
@@ -467,20 +468,17 @@ Status InvertedColumnIndexer::seal() {
                 status.c_str());
       return status;
     }
-  }
-
-  rocksdb::WriteBatch batch;
-  auto rs = batch.Put(key_sealed(), "sealed");
-  if (!rs.ok()) {
-    return Status::InternalError("Failed to add seal marker: ", rs.ToString());
-  }
-  if (enable_range_optimization_) {
-    rs = cache ? cache->store(batch, cf_cdf_, field_.name())
-               : InvertedRangeCache::Delete(batch, cf_cdf_, field_.name());
+    auto rs = cache ? cache->store(batch, cf_cdf_, field_.name())
+                    : InvertedRangeCache::Delete(batch, cf_cdf_, field_.name());
     if (!rs.ok()) {
       return Status::InternalError("Failed to update range prefixes: ",
                                    rs.ToString());
     }
+  }
+
+  auto rs = batch.Put(key_sealed(), "sealed");
+  if (!rs.ok()) {
+    return Status::InternalError("Failed to add seal marker: ", rs.ToString());
   }
   rs = ctx_.db_->Write(ctx_.write_opts_, &batch);
   if (!rs.ok()) {
