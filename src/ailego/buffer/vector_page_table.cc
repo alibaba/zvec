@@ -869,10 +869,6 @@ bool VectorPageTable::reclaim_clean_block(block_id_t block_id) {
   return true;
 }
 
-void VectorPageTable::force_evict_all_loaded() {
-  force_evict_all_loaded(false);
-}
-
 void VectorPageTable::force_evict_all_loaded(bool discard_dirty) {
   size_t block_id = loaded_head_.load(std::memory_order_acquire);
   while (block_id != kInvalidLoadedBlock) {

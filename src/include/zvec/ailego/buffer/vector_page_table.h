@@ -194,10 +194,6 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
   //! eviction this never persists or discards a dirty page.
   bool reclaim_clean_block(block_id_t block_id);
 
-  //! Reclaim loaded entries without scanning untouched file pages.
-  void force_evict_all_loaded();
-  void force_evict_all_loaded(bool discard_dirty);
-
   void set_evict_priority(block_id_t block_id, uint8_t priority) {
     assert(block_id < entry_num_.load(std::memory_order_acquire));
     Entry &e = entry_at(block_id);
@@ -426,6 +422,9 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
  private:
   friend struct VectorPageTableTestPeer;
   friend class VecBufferPool;
+
+  //! Reclaim loaded entries during teardown without scanning untouched pages.
+  void force_evict_all_loaded(bool discard_dirty);
 
   bool extend_with_retained_metadata(size_t new_entry_num,
                                      size_t retained_metadata);
