@@ -115,6 +115,13 @@ class IoUringRing {
   void set_read_workspace_size(size_t bytes) {
     read_workspace_size_ = bytes;
   }
+  bool prepare_search_read(size_t workspace_bytes, size_t batch_bytes) {
+    set_read_workspace_size(workspace_bytes);
+    return prepare_read_staging(batch_bytes);
+  }
+  bool has_read_workspace() const {
+    return read_workspace_size_ != 0;
+  }
   void release_read_workspace();
 
   // Take ownership of an existing metadata reservation for writeback staging.
@@ -139,9 +146,11 @@ class IoUringRing {
   }
 
   // Execute a batch of aligned reads via io_uring. Returns 0 on success and
-  // -1 on failure. The caller may always fall back to pread because the
+  // kReadWorkspaceUnavailable if the next search read cannot fit, or -1
+  // on other failures. The caller may always fall back to pread because the
   // kernel only writes into the ring-owned staging pool.
-  int execute(int fd, const IoUringRead *read_reqs, size_t count);
+  int execute(int fd, const IoUringRead *read_reqs, size_t count,
+              size_t *completed_prefix = nullptr);
 
   int execute(int fd, const std::vector<IoUringRead> &read_reqs) {
     return execute(fd, read_reqs.data(), read_reqs.size());
@@ -159,6 +168,8 @@ class IoUringRing {
   // accepted requests have completed, but the requests execute concurrently
   // in the kernel. A quarantined write can still modify the file after return.
   static constexpr int kQuarantined = -2;
+  // No SQE was published for the uncompleted suffix.
+  static constexpr int kReadWorkspaceUnavailable = -3;
   int execute_writes(int fd, const IoUringWrite *write_reqs, size_t count);
 
   int execute_writes(int fd, const std::vector<IoUringWrite> &write_reqs) {
@@ -170,7 +181,8 @@ class IoUringRing {
   SetupResult map_control_regions(const io_uring_params &params);
   bool release_staging();
   int execute_impl(int fd, const IoUringRead *read_reqs,
-                   const IoUringWrite *write_reqs, size_t count);
+                   const IoUringWrite *write_reqs, size_t count,
+                   size_t *completed_prefix = nullptr);
   struct AsyncReads;
   std::unique_ptr<AsyncReads> async_reads_;
   std::unique_ptr<AsyncReads> idle_reads_;
