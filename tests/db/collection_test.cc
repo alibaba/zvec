@@ -43,13 +43,14 @@
 #endif
 #include <gtest/gtest.h>
 #include <magic_enum/magic_enum.hpp>
+#include <rocksdb/db.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/utility/file_helper.h>
-#include "db/collection_fetch_internal.h"
 #include "db/collection_query_internal.h"
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/index/common/id_map.h"
 #include "db/index/common/type_helper.h"
 #include "db/index/common/version_manager.h"
 #include "index/utils/utils.h"
@@ -3582,65 +3583,84 @@ TEST_F(CollectionTest, Feature_Fetch_MultiGetPreservesKeyAndMutationSemantics) {
   }
 }
 
-namespace {
-struct FetchLookupStub {
-  bool batch_error = false;
-  mutable int batch_calls = 0;
-  mutable std::vector<std::string> point_keys;
+TEST_F(CollectionTest, Feature_Fetch_IDMapBatchLookup) {
+  auto id_map = IDMap::CreateAndOpen("lookup", col_path, true, false);
+  ASSERT_NE(id_map, nullptr);
+  ASSERT_TRUE(id_map->upsert("live", 17).ok());
+  ASSERT_TRUE(id_map->upsert("live2", 29).ok());
 
-  Status multi_get(const std::vector<std::string> &,
-                   std::vector<uint64_t> *ids) const {
-    ++batch_calls;
-    if (batch_error) {
-      *ids = {777};  // A failed MultiGet need not have finished every output.
-      return Status::InternalError("injected batch failure");
-    }
-    *ids = {17, INVALID_DOC_ID, 29};
-    return Status::OK();
-  }
+  std::vector<uint64_t> ids{777};
+  ASSERT_TRUE(id_map->multi_get({}, &ids).ok());
+  EXPECT_TRUE(ids.empty());
 
-  bool has(const std::string &key, uint64_t *id) const {
-    point_keys.push_back(key);
-    if (key == "live") {
-      *id = 17;
-      return true;
-    }
-    if (key == "live2") {
-      *id = 29;
-      return true;
-    }
-    if (key == "error") *id = 999;
-    return false;
-  }
-};
-}  // namespace
+  ASSERT_TRUE(id_map->multi_get({"live"}, &ids).ok());
+  EXPECT_EQ(ids, (std::vector<uint64_t>{17}));
+  ASSERT_TRUE(id_map->multi_get({"missing"}, &ids).ok());
+  EXPECT_EQ(ids, (std::vector<uint64_t>{INVALID_DOC_ID}));
 
-TEST(CollectionFetchLookupTest, BatchErrorPreservesPointReadSemantics) {
-  FetchLookupStub lookup;
-  lookup.batch_error = true;
-  const std::vector<std::string> keys{"live", "missing", "error", "live2"};
-  auto ids = detail::FetchPrimaryKeyIds(lookup, keys);
-  EXPECT_EQ(ids,
-            (std::vector<uint64_t>{17, INVALID_DOC_ID, INVALID_DOC_ID, 29}));
-  EXPECT_EQ(lookup.batch_calls, 1);
-  EXPECT_EQ(lookup.point_keys, keys);
+  ASSERT_TRUE(
+      id_map->multi_get({"live2", "missing", "live", "live2"}, &ids).ok());
+  EXPECT_EQ(ids, (std::vector<uint64_t>{29, INVALID_DOC_ID, 17, 29}));
 }
 
-TEST(CollectionFetchLookupTest, SuccessfulBatchAndTrivialInputs) {
-  FetchLookupStub lookup;
-  EXPECT_TRUE(detail::FetchPrimaryKeyIds(lookup, {}).empty());
-  EXPECT_EQ(lookup.batch_calls, 0);
-  EXPECT_TRUE(lookup.point_keys.empty());
-  EXPECT_EQ(detail::FetchPrimaryKeyIds(lookup, {"live"}),
-            (std::vector<uint64_t>{17}));
-  EXPECT_EQ(detail::FetchPrimaryKeyIds(lookup, {"error"}),
-            (std::vector<uint64_t>{INVALID_DOC_ID}));
-  EXPECT_EQ(lookup.batch_calls, 0);
-  lookup.point_keys.clear();
-  EXPECT_EQ(detail::FetchPrimaryKeyIds(lookup, {"live", "missing", "live2"}),
-            (std::vector<uint64_t>{17, INVALID_DOC_ID, 29}));
-  EXPECT_EQ(lookup.batch_calls, 1);
-  EXPECT_TRUE(lookup.point_keys.empty());
+TEST_F(CollectionTest, Feature_Fetch_PropagatesIDMapReadError) {
+  namespace fs = std::filesystem;
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  std::vector<Doc> docs{make_doc("live", 1), make_doc("unreadable", 2)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), docs.size()));
+  ASSERT_TRUE(collection_->flush().ok());
+  collection_.reset();
+
+  // Put just one existing ID in a blob file so its read can fail while
+  // other keys in the same MultiGet still produce hits and misses.
+  auto path = FileHelper::MakeFilePath(col_path, FileID::ID_FILE, 0);
+  rocksdb::Options options;
+  options.enable_blob_files = true;
+  options.min_blob_size = 0;
+  rocksdb::DB *raw_db = nullptr;
+  auto opened = rocksdb::DB::Open(options, path, &raw_db);
+  ASSERT_TRUE(opened.ok()) << opened.ToString();
+  std::unique_ptr<rocksdb::DB> db(raw_db);
+  std::string id;
+  ASSERT_TRUE(db->Get({}, "unreadable", &id).ok());
+  ASSERT_TRUE(db->Put({}, "unreadable", id).ok());
+  ASSERT_TRUE(db->Flush({}).ok());
+  rocksdb::ColumnFamilyMetaData metadata;
+  db->GetColumnFamilyMetaData(&metadata);
+  ASSERT_EQ(metadata.blob_files.size(), 1u);
+  const auto blob_name = fs::path(metadata.blob_files[0].blob_file_name);
+  const fs::path blob = fs::path(path) / blob_name.filename();
+  db.reset();
+
+  options_.read_only_ = true;
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto saved_blob = blob.string() + ".saved";
+  fs::rename(blob, saved_blob);
+
+  const std::vector<std::vector<std::string>> requests{
+      {"unreadable"},
+      {"unreadable", "unreadable"},
+      {"live", "missing", "unreadable"}};
+  for (const auto &keys : requests) {
+    for (bool include_vector : {false, true}) {
+      SCOPED_TRACE(::testing::PrintToString(keys));
+      SCOPED_TRACE(include_vector);
+      auto result = collection_->fetch(keys, std::nullopt, include_vector);
+      EXPECT_FALSE(result.has_value());
+      if (!result) {
+        EXPECT_EQ(result.error().code(), StatusCode::INTERNAL_ERROR);
+        EXPECT_NE(result.error().message().find("IO error"), std::string::npos)
+            << result.error().message();
+      }
+    }
+  }
+
+  fs::rename(saved_blob, blob);
+  auto recovered = collection_->fetch({"live", "missing", "unreadable"});
+  ASSERT_TRUE(recovered.has_value()) << recovered.error().message();
+  EXPECT_NE(recovered->at("live"), nullptr);
+  EXPECT_EQ(recovered->at("missing"), nullptr);
+  EXPECT_NE(recovered->at("unreadable"), nullptr);
 }
 
 TEST_F(CollectionTest, Feature_Optimize_Superseded_Index_File_Removed) {
@@ -5101,6 +5121,51 @@ TEST_F(CollectionTest, Feature_Query_MaximumLengthFieldNames) {
   };
   ASSERT_NO_FATAL_FAILURE(check(true));
   ASSERT_NO_FATAL_FAILURE(check(false));
+}
+
+TEST_F(CollectionTest, Feature_Query_ReadOnlyDefaultTopk) {
+  constexpr int kDocCount = 1024;
+  auto schema = make_schema();
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "vector", DataType::VECTOR_FP32, 4, false,
+                      std::make_shared<HnswIndexParams>(MetricType::L2)))
+                  .ok());
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+
+  std::vector<Doc> docs;
+  docs.reserve(kDocCount);
+  for (int i = 0; i < kDocCount; ++i) {
+    Doc doc = make_doc(std::to_string(i), i);
+    ASSERT_TRUE(doc.set<std::vector<float>>(
+        "vector", {static_cast<float>(i), 0.0f, 0.0f, 0.0f}));
+    docs.push_back(std::move(doc));
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), docs.size()));
+  auto status = collection_->optimize();
+  ASSERT_TRUE(status.ok()) << status.message();
+  options_.read_only_ = true;
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  SearchQuery query;
+  query.target_.field_name_ = "vector";
+  const std::vector<float> vector(4, 0.0f);
+  query.target_.set_vector(
+      std::string(reinterpret_cast<const char *>(vector.data()),
+                  vector.size() * sizeof(float)));
+  query.output_fields_ = std::vector<std::string>{"value"};
+  auto projected = collection_->query(query);
+  ASSERT_TRUE(projected.has_value()) << projected.error().message();
+  ASSERT_EQ(projected->size(), 20u);
+
+  query.output_fields_ = std::vector<std::string>{};
+  auto unprojected = collection_->query(query);
+  ASSERT_TRUE(unprojected.has_value()) << unprojected.error().message();
+  ASSERT_EQ(unprojected->size(), projected->size());
+  for (size_t i = 0; i < projected->size(); ++i) {
+    EXPECT_EQ((*unprojected)[i]->pk(), (*projected)[i]->pk());
+    EXPECT_FLOAT_EQ((*unprojected)[i]->score(), (*projected)[i]->score());
+  }
 }
 
 TEST_F(CollectionTest, Feature_Query_General) {

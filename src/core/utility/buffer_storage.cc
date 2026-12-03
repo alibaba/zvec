@@ -38,6 +38,7 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_mapping.h>
 #include <zvec/core/framework/index_version.h>
+#include "core/framework/index_file_write_lock.h"
 #include "reusable_read_scratch.h"
 #include "utility_params.h"
 
@@ -68,12 +69,16 @@ inline bool AlignBufferSize(size_t size, size_t *aligned_size,
   return true;
 }
 
-ailego::File::Identity FileIdentity(int fd) {
+ailego::File::NativeHandle BackingFileHandle(int fd) {
 #if defined(_MSC_VER)
-  return ailego::File::Identify(reinterpret_cast<HANDLE>(_get_osfhandle(fd)));
+  return reinterpret_cast<HANDLE>(_get_osfhandle(fd));
 #else
-  return ailego::File::Identify(fd);
+  return fd;
 #endif
+}
+
+ailego::File::Identity FileIdentity(int fd) {
+  return ailego::File::Identify(BackingFileHandle(fd));
 }
 
 // C++17-compatible atomic access to serialized uint64_t fields.
@@ -119,6 +124,51 @@ inline void bs_store_relaxed(uint64_t *p, uint64_t v) {
 class BufferStorage : public IndexStorage {
   struct DirectoryGeneration {
     std::atomic<bool> active{true};
+  };
+
+  // A failed split can leave its parent partly linked. Record what our writes
+  // could have changed while we hold the file lock. Retrying never needs a
+  // successful read during rollback, even when a peer later reuses the tail.
+  struct SplitRecovery {
+    using Footer = IndexFormat::MetaFooter;
+    struct Write {
+      Footer footer;
+      size_t bytes;
+    };
+
+    size_t parent_offset{0};
+    size_t child_offset{0};
+    Footer parent{};
+    Footer child{};
+    // A flush can publish a checkpoint and attempt to restore it twice.
+    std::array<Write, 3> writes{};
+    size_t count{0};
+
+    size_t *record(size_t offset, const Footer &footer) {
+      if (offset != parent_offset) return nullptr;
+      assert(count < writes.size());
+      auto &write = writes[count++];
+      write.footer = footer;
+      return &write.bytes;
+    }
+
+    bool matches_parent(const Footer &current) const {
+      const auto *actual = reinterpret_cast<const char *>(&current);
+      size_t matched = 0;
+      // A later pwrite supersedes every earlier byte up to its prefix. If
+      // the syscall threw without a count, accept only a prefix that agrees
+      // with its source bytes and leave the suffix to the preceding write.
+      for (size_t i = count; i > 0; --i) {
+        const auto &write = writes[i - 1];
+        const auto *data = reinterpret_cast<const char *>(&write.footer);
+        const size_t end = std::min(write.bytes, sizeof(Footer));
+        while (matched < end && actual[matched] == data[matched]) ++matched;
+        if (matched < end && write.bytes <= sizeof(Footer)) return false;
+      }
+      const auto *original = reinterpret_cast<const char *>(&parent);
+      return std::memcmp(actual + matched, original + matched,
+                         sizeof(Footer) - matched) == 0;
+    }
   };
 
   struct PreparedWriteState {
@@ -776,13 +826,17 @@ class BufferStorage : public IndexStorage {
           if (source == nullptr) {
             const size_t page_offset =
                 scratch.unique_page_ids[unique_index] * ailego::kVectorPageSize;
-            // F_NOCACHE needs only requested fragments. O_DIRECT retains
-            // whole-page-aligned ranges, including when batch AIO is used.
+            // For O_DIRECT, start at the page boundary and read its
+            // committed bytes. Another opener may have trimmed the padding.
             if (owner_->buffer_pool_->requires_aligned_io()) {
+              const size_t readable_end =
+                  owner_->buffer_pool_->readable_file_end();
+              if (page_offset >= readable_end ||
+                  end_byte > readable_end - page_offset)
+                return fail();
               first_byte = 0;
               end_byte =
-                  std::min(ailego::kVectorPageSize,
-                           owner_->buffer_pool_->file_size() - page_offset);
+                  std::min(ailego::kVectorPageSize, readable_end - page_offset);
             }
             char *destination = scratch.bypass_page.data() +
                                 range_count * ailego::kVectorPageSize;
@@ -1511,13 +1565,23 @@ class BufferStorage : public IndexStorage {
       }
     }
 
+    const auto &io_path = staged_file_ ? staged_file_->path() : path;
+    ailego::File locked_file;
+    if (writable && !locked_file.open(io_path.c_str(), false, false)) {
+      return IndexError_OpenFile;
+    }
+    IndexFileWriteLock file_lock(locked_file.native_handle());
+    if (writable) {
+      const int status = file_lock.try_lock();
+      if (status != 0) return status;
+    }
     try {
-      const auto &io_path = staged_file_ ? staged_file_->path() : path;
       auto candidate_pool = std::make_shared<ailego::VecBufferPool>(
           io_path, writable, staged_file_ != nullptr);
-      if (created_file->valid &&
-          !(FileIdentity(candidate_pool->file_descriptor()) == *created_file)) {
-        LOG_ERROR("Index file was replaced during creation %s", path.c_str());
+      const auto identity = FileIdentity(candidate_pool->file_descriptor());
+      if ((created_file->valid && !(identity == *created_file)) ||
+          (writable && !(identity == locked_file.identity()))) {
+        LOG_ERROR("Index file was replaced during open %s", path.c_str());
         return IndexError_OpenFile;
       }
       auto candidate_handle =
@@ -1553,8 +1617,9 @@ class BufferStorage : public IndexStorage {
       return ret;
     }
     // Parsing bounds every non-tail chain by the start of the following
-    // chain. Only bytes past the tail's allocation can be discarded.
+    // chain. Readers also need this bound when another handle trims padding.
     const uint64_t used_end = meta_chains_.back().allocated_file_end();
+    buffer_pool_->set_committed_end(used_end);
     if (writable && used_end < buffer_pool_->file_size() &&
         !buffer_pool_->truncate_unused_tail(used_end)) {
       this->close_index(/*force=*/true, /*flush_pending=*/false);
@@ -1964,7 +2029,7 @@ class BufferStorage : public IndexStorage {
 
   //! PRECONDITION: caller holds AllShardsExclusiveLatch. Used by explicit
   //! flush, append and close.
-  int flush_index_locked() try {
+  int flush_index_locked(bool holds_file_lock = false) try {
     // No-op on never-opened / already-closed storage: close_index()
     // unconditionally calls us during teardown.
     if (!buffer_pool_ || !buffer_pool_handle_) {
@@ -2002,6 +2067,14 @@ class BufferStorage : public IndexStorage {
         pending_checkpoint_ = checkpoint;
       }
     });
+    const int fd = buffer_pool_->file_descriptor();
+    IndexFileWriteLock file_lock(BackingFileHandle(fd));
+    if (!holds_file_lock) {
+      const int status = file_lock.try_lock();
+      if (status != 0) return status;
+      const int directory_status = check_backing_directory();
+      if (directory_status != 0) return directory_status;
+    }
     // Flush dirty data blocks first.
     if (buffer_pool_handle_->flush_all() != 0) {
       LOG_ERROR("flush_all data blocks failed: file[%s]", file_name_.c_str());
@@ -2047,12 +2120,8 @@ class BufferStorage : public IndexStorage {
         // Retry the restore once with the retained old footer. If the disk
         // still rejects it, the checkpoint outcome is uncertain and must be
         // reported instead of silently dropping the restore result.
-        if (!restore_metadata(mchain.footer_file_offset(),
-                              sizeof(mchain.footer),
-                              reinterpret_cast<const char *>(&mchain.footer)) &&
-            !restore_metadata(mchain.footer_file_offset(),
-                              sizeof(mchain.footer),
-                              reinterpret_cast<const char *>(&mchain.footer))) {
+        if (!restore_footer(mchain.footer_file_offset(), mchain.footer) &&
+            !restore_footer(mchain.footer_file_offset(), mchain.footer)) {
           schedule_metadata_writeback();
           try {
             LOG_ERROR(
@@ -2064,9 +2133,7 @@ class BufferStorage : public IndexStorage {
           }
         }
       });
-      if (buffer_pool_handle_->write_meta(
-              mchain.footer_file_offset(), sizeof(footer),
-              reinterpret_cast<const char *>(&footer)) != 0) {
+      if (write_footer(mchain.footer_file_offset(), footer) != 0) {
         LOG_ERROR("Failed to write footer: file[%s], chain[%zu]",
                   file_name_.c_str(), ci);
         return IndexError_WriteData;
@@ -2075,6 +2142,7 @@ class BufferStorage : public IndexStorage {
       mchain.footer = footer;
     }
     metadata_writeback_incomplete_ = false;
+    split_recovery_.parent_offset = 0;
     // Every on-disk link now matches the live chains. Ranges retained by a
     // failed link rollback are unreachable and can be dropped safely.
     for (const size_t start : stale_metadata_ranges_) {
@@ -2145,6 +2213,7 @@ class BufferStorage : public IndexStorage {
     metadata_writeback_incomplete_ = false;
     decltype(stale_metadata_ranges_){}.swap(stale_metadata_ranges_);
     pending_tail_truncation_.reset();
+    split_recovery_.parent_offset = 0;
     corrupted_.store(false, std::memory_order_relaxed);
     return status;
   }
@@ -2162,6 +2231,57 @@ class BufferStorage : public IndexStorage {
     } catch (...) {
       return false;
     }
+  }
+
+  int write_footer(size_t offset, const IndexFormat::MetaFooter &footer) {
+    return buffer_pool_->write_meta(offset, sizeof(footer),
+                                    reinterpret_cast<const char *>(&footer),
+                                    split_recovery_.record(offset, footer));
+  }
+
+  bool restore_footer(size_t offset,
+                      const IndexFormat::MetaFooter &footer) noexcept {
+    try {
+      return write_footer(offset, footer) == 0;
+    } catch (...) {
+      return false;
+    }
+  }
+
+  bool read_disk_footer(size_t offset,
+                        IndexFormat::MetaFooter *footer) noexcept {
+    try {
+      return buffer_pool_handle_->get_meta(offset, sizeof(*footer),
+                                           reinterpret_cast<char *>(footer)) ==
+             0;
+    } catch (...) {
+      // Rollback can run while another I/O exception is unwinding.
+      return false;
+    }
+  }
+
+  int check_backing_directory() {
+    if (!buffer_pool_->sync_backing_file_tail(
+            meta_chains_.back().allocated_file_end())) {
+      return IndexError_Busy;
+    }
+    if (!split_recovery_.parent_offset) return 0;
+    IndexFormat::MetaFooter parent;
+    if (!read_disk_footer(split_recovery_.parent_offset, &parent))
+      return IndexError_ReadData;
+    if (!split_recovery_.matches_parent(parent)) return IndexError_Busy;
+    // Recovery may simply have trimmed the unpublished directory away.
+    if (split_recovery_.child_offset < buffer_pool_->file_size()) {
+      IndexFormat::MetaFooter child;
+      if (!read_disk_footer(split_recovery_.child_offset, &child))
+        return IndexError_ReadData;
+      if (std::memcmp(&child, &split_recovery_.child, sizeof(child)) != 0)
+        return IndexError_Busy;
+    }
+    // This verified image is the baseline for any partial repair below.
+    split_recovery_.parent = parent;
+    split_recovery_.count = 0;
+    return 0;
   }
 
   //! Append a segment into storage.
@@ -2195,6 +2315,13 @@ class BufferStorage : public IndexStorage {
       LOG_ERROR("append_segment: invalid state, file[%s]", file_name_.c_str());
       return IndexError_Runtime;
     }
+
+    const int fd = buffer_pool_->file_descriptor();
+    IndexFileWriteLock file_lock(BackingFileHandle(fd));
+    const int file_status = file_lock.try_lock();
+    if (file_status != 0) return file_status;
+    const int directory_status = check_backing_directory();
+    if (directory_status != 0) return directory_status;
 
     // Page-aligned padded size; matches IndexMapping::CalcPageAlignedSize().
     const size_t page_size = ailego::kVectorPageSize;
@@ -2293,7 +2420,7 @@ class BufferStorage : public IndexStorage {
 
       // A reader can follow the new link as soon as it is written. Persist
       // the existing chains and their checkpoint before exposing that link.
-      const int status = flush_index_locked();
+      const int status = flush_index_locked(/*holds_file_lock=*/true);
       if (status != 0) return status;
       original_file_size = buffer_pool_->file_size();
 
@@ -2324,7 +2451,7 @@ class BufferStorage : public IndexStorage {
     } else if (metadata_writeback_incomplete_) {
       // An in-place append only writes the tail. Finish interrupted metadata
       // writeback before publishing it, including any affected older chain.
-      const int status = flush_index_locked();
+      const int status = flush_index_locked(/*holds_file_lock=*/true);
       if (status != 0) return status;
       original_file_size = buffer_pool_->file_size();
     }
@@ -2336,10 +2463,10 @@ class BufferStorage : public IndexStorage {
       // original EOF and its page-table entries can be reclaimed.
       pending_tail_truncation_ = original_file_size;
       const auto &old_chain = meta_chains_.back();
-      if (link_attempted &&
-          !restore_metadata(
-              old_chain.footer_file_offset(), sizeof(old_chain.footer),
-              reinterpret_cast<const char *>(&old_chain.footer))) {
+      if (!link_attempted) return;
+      if (restore_footer(old_chain.footer_file_offset(), old_chain.footer)) {
+        split_recovery_.parent_offset = 0;
+      } else {
         // The on-disk link may still reference the new chain. Keep its range
         // protected until a successful writeback unlinks it, then clean up.
         stale_metadata_ranges_.push_back(unpublished_directory_start);
@@ -2444,10 +2571,15 @@ class BufferStorage : public IndexStorage {
       auto linked_footer = old_chain.footer;
       linked_footer.next_meta_header_offset = chain->header_start_offset;
       IndexFormat::UpdateMetaFooter(&linked_footer, 0);
+      if (!read_disk_footer(old_chain.footer_file_offset(),
+                            &split_recovery_.parent))
+        return IndexError_ReadData;
+      split_recovery_.count = 0;
+      split_recovery_.parent_offset = old_chain.footer_file_offset();
+      split_recovery_.child_offset = chain->footer_file_offset();
+      split_recovery_.child = footer;
       link_attempted = true;
-      if (buffer_pool_handle_->write_meta(
-              old_chain.footer_file_offset(), sizeof(linked_footer),
-              reinterpret_cast<const char *>(&linked_footer)) != 0) {
+      if (write_footer(old_chain.footer_file_offset(), linked_footer) != 0) {
         return IndexError_WriteData;
       }
       old_chain.footer = linked_footer;
@@ -2477,7 +2609,9 @@ class BufferStorage : public IndexStorage {
     // A committed append makes any earlier rollback's tail record
     // obsolete: truncating now would cut the freshly committed chain.
     pending_tail_truncation_.reset();
+    buffer_pool_->set_committed_end(new_file_size);
     committed = true;
+    split_recovery_.parent_offset = 0;
     return 0;
   } catch (const std::bad_alloc &) {
     return IndexError_NoMemory;
@@ -2538,6 +2672,7 @@ class BufferStorage : public IndexStorage {
   // Original EOF recorded by a rolled-back split, reclaimed after the old
   // chain's link is repaired. Optional keeps the record allocation-free.
   std::optional<size_t> pending_tail_truncation_{};
+  SplitRecovery split_recovery_;
   // A failed file-growth rollback blocks further writes.
   std::atomic<bool> corrupted_{false};
 

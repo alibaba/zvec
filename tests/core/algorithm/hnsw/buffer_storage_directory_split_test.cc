@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -23,11 +24,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <limits>
 #include <mutex>
 #include <new>
 #include <string>
+#include <thread>
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
@@ -37,6 +40,7 @@
 #elif defined(__APPLE__) && TARGET_OS_OSX
 #include "buffer_storage_directory_pwrite.h"
 #endif
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/budgeted_allocator.h>
 #include <zvec/ailego/buffer/vector_page_table.h>
@@ -167,6 +171,7 @@ struct PausedFooterWrite {
   bool resume{false};
 };
 thread_local PausedFooterWrite *paused_footer_write = nullptr;
+thread_local std::function<void()> *before_next_write = nullptr;
 
 struct RefreshOnFooterWrite {
   off_t offset;
@@ -176,6 +181,9 @@ struct RefreshOnFooterWrite {
   uint64_t visible_checkpoint{0};
 };
 thread_local RefreshOnFooterWrite *refresh_on_footer_write = nullptr;
+
+thread_local off_t failed_read_offset = -1;
+thread_local bool failed_read_hit = false;
 
 class ScopedWriteFailure;
 thread_local ScopedWriteFailure *write_failure = nullptr;
@@ -190,6 +198,7 @@ class ScopedWriteFailure {
   }
 
   const off_t offset;
+  off_t fail_next_read_at{-1};
   bool hit{false};
 };
 
@@ -216,6 +225,11 @@ thread_local PausedDataWrite *paused_data_write = nullptr;
 // Write a real prefix of the footer. Each fault is armed for one write.
 ssize_t InjectPwrite(decltype(&::pwrite) write_at, int fd, const void *buffer,
                      size_t count, off_t offset) {
+  if (before_next_write) {
+    auto &callback = *before_next_write;
+    before_next_write = nullptr;
+    callback();
+  }
   if (refresh_on_footer_write && refresh_on_footer_write->offset == offset) {
     auto &request = *refresh_on_footer_write;
     refresh_on_footer_write = nullptr;
@@ -240,6 +254,8 @@ ssize_t InjectPwrite(decltype(&::pwrite) write_at, int fd, const void *buffer,
       pause.cv.notify_all();
       pause.cv.wait(lock, [&]() { return pause.resume; });
     }
+    if (write_failure->fail_next_read_at >= 0)
+      failed_read_offset = write_failure->fail_next_read_at;
     write_failure->hit = true;
     write_failure = nullptr;
     errno = EIO;
@@ -273,8 +289,6 @@ ssize_t InjectPwrite(decltype(&::pwrite) write_at, int fd, const void *buffer,
   return write_at(fd, buffer, count, offset);
 }
 
-thread_local off_t failed_read_offset = -1;
-thread_local bool failed_read_hit = false;
 
 ssize_t InjectPread(decltype(&::pread) read_at, int fd, void *buffer,
                     size_t count, off_t offset) {
@@ -671,6 +685,35 @@ TEST_F(BufferStorageDirectorySplitTest, InPlaceAppendFailureRemovesMapping) {
   ASSERT_NO_FATAL_FAILURE(verify_retry(name));
 }
 
+TEST_F(BufferStorageDirectorySplitTest, MMapOpenCannotTrimLiveBufferAppend) {
+  auto mmap = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_NE(nullptr, mmap);
+  ASSERT_EQ(0, mmap->init({}));
+  zvec::ailego::File file;
+  ASSERT_TRUE(file.open(path_.c_str(), true));
+  const size_t original_size = file.size();
+
+  bool reached_publication = false;
+  std::function<void()> open_during_append = [&] {
+    reached_publication = true;
+    EXPECT_EQ(original_size + page_size_, file.size());
+    const int status = mmap->open(path_, false);
+    EXPECT_EQ(IndexError_Busy, status);
+    if (status == 0) mmap->close();
+    EXPECT_EQ(original_size + page_size_, file.size());
+  };
+  before_next_write = &open_during_append;
+  const int status = writer_->append("new_segment", page_size_);
+  before_next_write = nullptr;
+  ASSERT_EQ(0, status);
+  ASSERT_TRUE(reached_publication);
+  ASSERT_EQ(0, writer_->close());
+  ASSERT_EQ(0, mmap->open(path_, false));
+  EXPECT_TRUE(mmap->has("new_segment"));
+  EXPECT_EQ(original_size + page_size_, file.size());
+  EXPECT_EQ(0, mmap->close());
+}
+
 TEST_F(BufferStorageDirectorySplitTest, MMapAppendAfterFailedInPlaceAppend) {
   ASSERT_NO_FATAL_FAILURE(append_old_segment());
   ASSERT_EQ(0, writer_->flush());
@@ -1058,6 +1101,268 @@ void CreateFormatPageLayoutIndex(const std::string &path,
   ASSERT_TRUE(out);
 }
 
+TEST_F(BufferStorageDirectorySplitTest,
+       ColdBatchReadsCommittedTailAfterMMapTrim) {
+  // A subpage format leaves real file padding even on a 4 KiB CI host.
+  const size_t format_page = page_size_ / 4;
+  ASSERT_EQ(0, writer_->close());
+  auto &budget = zvec::ailego::PoolPayloadBudget::get_instance();
+  ASSERT_EQ(0, budget.init(256UL << 20));
+  auto restore_budget = zvec::ailego::ScopeGuard::Make([&] {
+    writer_->close();
+    EXPECT_EQ(0, budget.init(64UL << 20));
+  });
+  ASSERT_NO_FATAL_FAILURE(CreateFormatPageLayoutIndex(path_, format_page));
+  ASSERT_EQ(0, writer_->open(path_, IndexStorage::OpenOptions{false, false}));
+  ASSERT_EQ(0, writer_->append("first", 2 * page_size_));
+  auto first = writer_->get("first");
+  ASSERT_NE(nullptr, first);
+  const size_t tail = first->capacity() - kNewData.size();
+  ASSERT_EQ(kOldData.size(),
+            first->write(page_size_, kOldData.data(), kOldData.size()));
+  ASSERT_EQ(kNewData.size(),
+            first->write(tail, kNewData.data(), kNewData.size()));
+  ASSERT_EQ(0, writer_->flush());
+
+  auto reader = IndexFactory::CreateStorage("BufferStorage");
+  ASSERT_NE(nullptr, reader);
+  ASSERT_EQ(0, reader->init({}));
+  ASSERT_EQ(0, reader->open(path_, IndexStorage::OpenOptions{false, true}));
+  auto segment = reader->get("first");
+  auto pool = reader->vec_buffer_pool();
+  ASSERT_NE(nullptr, segment);
+  ASSERT_NE(nullptr, pool);
+  const size_t committed_end = first->data_offset() + first->capacity();
+  ASSERT_GT(pool->file_size(), committed_end);
+
+  auto mmap = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_NE(nullptr, mmap);
+  ASSERT_EQ(0, mmap->init({}));
+  ASSERT_EQ(0, mmap->open(path_, false));
+  ASSERT_EQ(0, mmap->close());
+  zvec::ailego::File file;
+  ASSERT_TRUE(file.open(path_, false));
+  ASSERT_EQ(committed_end, file.size());
+
+  // An eviction enables multi-page bypass. Leave enough reserved workspace
+  // for the batch descriptors while preventing admission of cold pages.
+  const zvec::ailego::block_id_t header_page = 0;
+  char *page = nullptr;
+  ASSERT_TRUE(pool->acquire_pages(&header_page, 1, &page));
+  pool->release_pages(&header_page, 1);
+  for (int i = 0; i < 64 && !pool->has_evicted(); ++i) {
+    zvec::ailego::BlockEvictionQueue::get_instance().batch_recycle(64);
+  }
+  ASSERT_TRUE(pool->has_evicted());
+  const size_t workspace = 1UL << 20;
+  ASSERT_GT(budget.page_admission_reserve(), workspace);
+  ASSERT_GT(budget.available(), workspace);
+  const size_t charge = budget.available() - workspace;
+  ASSERT_TRUE(budget.try_charge_metadata(charge));
+  auto release =
+      zvec::ailego::ScopeGuard::Make([&] { budget.release_metadata(charge); });
+
+  std::array<IndexStorage::MemoryBlock, 2> blocks;
+  std::array<IndexStorage::Segment::BorrowedRead, 2> reads{{
+      {segment.get(), page_size_, kOldData.size(), &blocks[0]},
+      {segment.get(), tail, kNewData.size(), &blocks[1]},
+  }};
+  const auto before = pool->stats().bypass_io_requests;
+  ASSERT_TRUE(
+      segment->read_borrowed_batch_immutable(reads.data(), reads.size()));
+  EXPECT_EQ(0, std::memcmp(kOldData.data(), blocks[0].data(), kOldData.size()));
+  EXPECT_EQ(0, std::memcmp(kNewData.data(), blocks[1].data(), kNewData.size()));
+  EXPECT_GT(pool->stats().bypass_io_requests, before);
+  EXPECT_FALSE(pool->is_page_resident((committed_end - 1) / page_size_));
+
+  ASSERT_TRUE(file.truncate(committed_end - 1));
+  EXPECT_FALSE(
+      segment->read_borrowed_batch_immutable(reads.data(), reads.size()));
+  EXPECT_EQ(nullptr, blocks[0].data());
+  EXPECT_EQ(nullptr, blocks[1].data());
+  ASSERT_TRUE(file.truncate(committed_end));
+}
+
+TEST_F(BufferStorageDirectorySplitTest, FetchDuringTailReconciliation) {
+  ASSERT_EQ(0, writer_->close());
+  ASSERT_NO_FATAL_FAILURE(CreateFormatPageLayoutIndex(path_, page_size_ / 4));
+  ASSERT_EQ(0, writer_->open(path_, IndexStorage::OpenOptions{false, false}));
+  ASSERT_EQ(0, writer_->append("first", page_size_));
+  auto segment = writer_->get("first");
+  ASSERT_NE(nullptr, segment);
+  const size_t offset = segment->capacity() - kOldData.size();
+  ASSERT_EQ(kOldData.size(),
+            segment->write(offset, kOldData.data(), kOldData.size()));
+  ASSERT_EQ(0, writer_->flush());
+  const auto pool = writer_->vec_buffer_pool();
+  const size_t end = segment->data_offset() + segment->capacity();
+  ASSERT_GT(pool->file_size(), end);
+
+  auto peer = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_NE(nullptr, peer);
+  ASSERT_EQ(0, peer->init({}));
+  ASSERT_EQ(0, peer->open(path_, false));
+  ASSERT_EQ(0, peer->close());
+
+  std::atomic<bool> reading{false};
+  std::atomic<bool> done{false};
+  auto reader = std::async(std::launch::async, [&] {
+    bool valid = true;
+    do {
+      std::array<char, kOldData.size()> bytes{};
+      valid &=
+          segment->fetch(offset, bytes.data(), bytes.size()) == bytes.size() &&
+          bytes == kOldData;
+      reading.store(true, std::memory_order_relaxed);
+    } while (!done.load(std::memory_order_relaxed));
+    return valid;
+  });
+  while (!reading.load(std::memory_order_relaxed)) std::this_thread::yield();
+  writer_->refresh(kCheckpoint);
+  const int status = writer_->flush();
+  done.store(true, std::memory_order_relaxed);
+  EXPECT_TRUE(reader.get());
+  EXPECT_EQ(0, status);
+  EXPECT_EQ(end, pool->file_size());
+  EXPECT_EQ(kCheckpoint, writer_->check_point());
+}
+
+TEST_F(BufferStorageDirectorySplitTest, WriterCanContinueAfterMMapTrimsSlack) {
+  constexpr size_t format_page = 4096;
+  if (page_size_ <= format_page) {
+    GTEST_SKIP() << "requires a host page larger than the file layout";
+  }
+  ASSERT_EQ(0, writer_->close());
+  ASSERT_NO_FATAL_FAILURE(CreateFormatPageLayoutIndex(path_, format_page));
+  ASSERT_EQ(0, writer_->open(path_, IndexStorage::OpenOptions{false, false}));
+  ASSERT_EQ(0, writer_->append("first", page_size_));
+  auto first = writer_->get("first");
+  ASSERT_NE(nullptr, first);
+  const size_t last_page_offset = page_size_ - format_page;
+  const zvec::ailego::block_id_t page_id =
+      (first->data_offset() + last_page_offset) / page_size_;
+  auto pool = writer_->vec_buffer_pool();
+  auto evict_tail = [&](const zvec::ailego::VecBufferPool &target) {
+    for (int i = 0; i < 64 && target.is_page_resident(page_id); ++i) {
+      zvec::ailego::BlockEvictionQueue::get_instance().batch_recycle(64);
+    }
+    ASSERT_FALSE(target.is_page_resident(page_id));
+  };
+  ASSERT_EQ(kOldData.size(),
+            first->write(last_page_offset, kOldData.data(), kOldData.size()));
+  ASSERT_EQ(0, writer_->flush());
+  ASSERT_NO_FATAL_FAILURE(evict_tail(*pool));
+  const size_t committed_end = first->data_offset() + first->capacity();
+  ASSERT_GT(pool->file_size(), committed_end);
+
+  auto reader = IndexFactory::CreateStorage("BufferStorage");
+  ASSERT_NE(nullptr, reader);
+  ASSERT_EQ(0, reader->init({}));
+  ASSERT_EQ(0, reader->open(path_, IndexStorage::OpenOptions{false, true}));
+  auto reader_first = reader->get("first");
+  ASSERT_NE(nullptr, reader_first);
+  auto reader_pool = reader->vec_buffer_pool();
+  ASSERT_NE(nullptr, reader_pool);
+  ASSERT_GT(reader_pool->file_size(), committed_end);
+  ASSERT_NO_FATAL_FAILURE(evict_tail(*reader_pool));
+
+  auto mmap = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_NE(nullptr, mmap);
+  ASSERT_EQ(0, mmap->init({}));
+  ASSERT_EQ(0, mmap->open(path_, false));
+  ASSERT_EQ(0, mmap->close());
+  zvec::ailego::File file;
+  ASSERT_TRUE(file.open(path_.c_str(), false));
+  ASSERT_EQ(committed_end, file.size());
+
+  std::array<char, kOldData.size()> actual{};
+  ASSERT_EQ(actual.size(),
+            first->fetch(last_page_offset, actual.data(), actual.size()));
+  EXPECT_EQ(kOldData, actual);
+  ASSERT_NO_FATAL_FAILURE(evict_tail(*pool));
+
+  const auto reader_stats = reader_pool->stats();
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    IndexStorage::MemoryBlock block;
+    ASSERT_EQ(kOldData.size(), reader_first->read_immutable(
+                                   last_page_offset, block, kOldData.size()));
+    EXPECT_EQ(0, std::memcmp(block.data(), kOldData.data(), kOldData.size()));
+    EXPECT_TRUE(reader_pool->is_page_resident(page_id));
+  }
+  EXPECT_EQ(reader_stats.miss + 1, reader_pool->stats().miss);
+  EXPECT_EQ(reader_stats.bypass_io_requests,
+            reader_pool->stats().bypass_io_requests);
+  ASSERT_NO_FATAL_FAILURE(evict_tail(*reader_pool));
+
+  reader_first->prefetch(last_page_offset, kOldData.size());
+  EXPECT_TRUE(reader_pool->is_page_resident(page_id));
+  ASSERT_NO_FATAL_FAILURE(evict_tail(*reader_pool));
+
+  const auto prepared = reader_pool->prepare_pages_if_fits(page_id, 1);
+  EXPECT_EQ(zvec::ailego::VecBufferPool::PrepareStatus::kComplete,
+            prepared.status);
+  EXPECT_EQ(1u, prepared.pages_loaded);
+  ASSERT_NO_FATAL_FAILURE(evict_tail(*reader_pool));
+
+  const size_t page_offset = page_id * page_size_;
+  const size_t offset_in_page =
+      first->data_offset() + last_page_offset - page_offset;
+  auto check_batch = [&](zvec::ailego::VecBufferPool &target) {
+    char *page = nullptr;
+#if defined(__APPLE__) && TARGET_OS_OSX
+    // The native batch must accept the short tail without fallback to pread.
+    failed_read_hit = false;
+    failed_read_offset = static_cast<off_t>(page_offset);
+#endif
+    const bool acquired = target.acquire_pages(&page_id, 1, &page);
+#if defined(__APPLE__) && TARGET_OS_OSX
+    failed_read_offset = -1;
+    EXPECT_FALSE(failed_read_hit);
+#endif
+    EXPECT_TRUE(acquired);
+    if (acquired) {
+      EXPECT_NE(nullptr, page);
+      if (page)
+        EXPECT_EQ(0, std::memcmp(page + offset_in_page, kOldData.data(),
+                                 kOldData.size()));
+      target.release_pages(&page_id, 1);
+    }
+  };
+  check_batch(*reader_pool);
+  check_batch(*pool);
+  ASSERT_NO_FATAL_FAILURE(evict_tail(*reader_pool));
+  ASSERT_NO_FATAL_FAILURE(evict_tail(*pool));
+
+  ASSERT_TRUE(file.truncate(committed_end - 1));
+  EXPECT_EQ(0u, first->fetch(last_page_offset, actual.data(), actual.size()));
+  EXPECT_FALSE(pool->is_page_resident(page_id));
+  EXPECT_EQ(zvec::ailego::VecBufferPool::PrepareStatus::kReadError,
+            reader_pool->prepare_pages_if_fits(page_id, 1).status);
+  reader_first->prefetch(last_page_offset, kOldData.size());
+  EXPECT_FALSE(reader_pool->is_page_resident(page_id));
+  ASSERT_TRUE(file.truncate(committed_end));
+  ASSERT_EQ(0, reader->close());
+
+  ASSERT_EQ(kNewData.size(),
+            first->write(last_page_offset, kNewData.data(), kNewData.size()));
+  // The cache still remembers the larger EOF until storage synchronizes it.
+  // Even a data-only writeback must stay inside the committed extent.
+  ASSERT_EQ(0, writer_->vec_buffer_pool()->flush_all());
+  EXPECT_EQ(committed_end, file.size());
+  ASSERT_EQ(0, writer_->flush());
+  EXPECT_EQ(committed_end, writer_->vec_buffer_pool()->file_size());
+  ASSERT_EQ(0, writer_->append("second", page_size_));
+  ASSERT_EQ(0, writer_->close());
+  ASSERT_EQ(0, mmap->open(path_, false));
+  EXPECT_TRUE(mmap->has("second"));
+  auto reopened = mmap->get("first");
+  ASSERT_NE(nullptr, reopened);
+  EXPECT_EQ(actual.size(),
+            reopened->fetch(last_page_offset, actual.data(), actual.size()));
+  EXPECT_EQ(kNewData, actual);
+  EXPECT_EQ(0, mmap->close());
+}
+
 TEST_F(BufferStorageDirectorySplitTest, SplitOnLegacyFormatPageKeepsDirectory) {
   if (page_size_ <= 4096) {
     GTEST_SKIP() << "requires a host page larger than the 4 KiB layout";
@@ -1402,6 +1707,85 @@ TEST_F(BufferStorageDirectorySplitTest,
   // The same segment can be appended again afterwards.
   ASSERT_EQ(0, writer_->append(name, page_size_));
   ASSERT_EQ(0, writer_->close());
+}
+
+TEST_F(BufferStorageDirectorySplitTest,
+       FailedSplitCanRetryTransientFooterRead) {
+  ASSERT_NO_FATAL_FAILURE(fill_first_chain());
+  Directory root{};
+  ASSERT_TRUE(ReadDirectory(path_, &root));
+  const auto child_footer = root.footer.total_size + root.footer_offset;
+  for (bool throws : {false, true}) {
+    SCOPED_TRACE(throws);
+    // Leave an actual torn link. The second iteration also loses the prefix
+    // count when the failing write throws after changing the file.
+    ShortFooterWrite fault{static_cast<off_t>(root.footer_offset),
+                           sizeof(root.footer.footer_crc), throws};
+    short_footer_write = &fault;
+    ScopedWriteFailure restore(root.footer_offset);
+    restore.fail_next_read_at = throws ? child_footer : root.footer_offset;
+    failed_read_hit = false;
+    const int status = writer_->append("retry_split", page_size_);
+    short_footer_write = nullptr;
+    ASSERT_EQ(throws ? IndexError_NoMemory : IndexError_WriteData, status);
+    ASSERT_EQ(static_cast<ssize_t>(fault.prefix), fault.written);
+    ASSERT_TRUE(restore.hit);
+    ASSERT_EQ(IndexError_ReadData, writer_->flush());
+    ASSERT_TRUE(failed_read_hit);
+    ASSERT_FALSE(writer_->has("retry_split"));
+
+    // Interrupt a second repair after it modifies a different prefix.
+    writer_->refresh(throws ? kCheckpoint + 1 : kCheckpoint);
+    ShortFooterWrite repair{static_cast<off_t>(root.footer_offset),
+                            kShortFooterBytes};
+    short_footer_write = &repair;
+    repeated_fail_offset = root.footer_offset;
+    repeated_fail_remaining = 2;
+    EXPECT_EQ(IndexError_WriteData, writer_->flush());
+    short_footer_write = nullptr;
+    ASSERT_EQ(0, repeated_fail_remaining);
+    ASSERT_EQ(0, writer_->flush());
+    ASSERT_TRUE(ReadDirectory(path_, &root));
+    EXPECT_EQ(0u, root.footer.next_meta_header_offset);
+    EXPECT_EQ(throws ? kCheckpoint + 1 : kCheckpoint, root.footer.check_point);
+  }
+  ASSERT_EQ(0, writer_->append("retry_split", page_size_));
+  ASSERT_NO_FATAL_FAILURE(write_and_verify_reopen("retry_split", 0));
+}
+
+TEST_F(BufferStorageDirectorySplitTest, FailedSplitCannotReclaimReusedTail) {
+  ASSERT_NO_FATAL_FAILURE(fill_first_chain());
+  Directory root{};
+  ASSERT_TRUE(ReadDirectory(path_, &root));
+  repeated_fail_offset = root.footer_offset;
+  repeated_fail_remaining = 2;
+  ASSERT_EQ(IndexError_WriteData, writer_->append("abandoned", page_size_));
+  ASSERT_EQ(0, repeated_fail_remaining);
+  struct stat abandoned {};
+  ASSERT_EQ(0, ::stat(path_.c_str(), &abandoned));
+
+  auto peer = IndexFactory::CreateStorage("BufferStorage");
+  ASSERT_NE(nullptr, peer);
+  ASSERT_EQ(0, peer->init(zvec::ailego::Params{}));
+  ASSERT_EQ(0, peer->open(path_, IndexStorage::OpenOptions{false, false}));
+  ASSERT_EQ(0, peer->append("committed", page_size_));
+  auto segment = peer->get("committed");
+  ASSERT_NE(nullptr, segment);
+  ASSERT_EQ(kNewData.size(),
+            segment->write(0, kNewData.data(), kNewData.size()));
+  segment.reset();
+  ASSERT_EQ(0, peer->close());
+  struct stat committed {};
+  ASSERT_EQ(0, ::stat(path_.c_str(), &committed));
+  ASSERT_EQ(abandoned.st_size, committed.st_size);
+
+  EXPECT_EQ(IndexError_Busy, writer_->flush());
+  EXPECT_EQ(IndexError_Busy, writer_->append("another", page_size_));
+  writer_.reset();
+  ASSERT_EQ(0, peer->open(path_, false));
+  EXPECT_FALSE(peer->has("abandoned"));
+  ASSERT_NO_FATAL_FAILURE(verify_segment(*peer, "committed", kNewData));
+  EXPECT_EQ(0, peer->close());
 }
 
 TEST_F(BufferStorageDirectorySplitTest, RollbackBookkeepingDoesNotAllocate) {
