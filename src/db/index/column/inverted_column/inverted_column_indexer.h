@@ -81,12 +81,14 @@ class InvertedColumnIndexer {
 
 
  public:
-  // Read-only diagnostics for sealed scalar range acceleration.
+  // Return cached prefixes for sealed scalar indexes.
   const InvertedRangeCache *range_cache() const {
     return is_sealed() ? range_cache_.get() : nullptr;
   }
 
+
   RangeQueryPlan explain_range(const std::string &value, CompareOp op) const;
+
 
   /*!
    * \brief Search for documents matching the given value and operation

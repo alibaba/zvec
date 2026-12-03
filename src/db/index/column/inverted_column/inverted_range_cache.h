@@ -14,6 +14,7 @@
 
 #pragma once
 
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -21,7 +22,9 @@
 #include <roaring/roaring.h>
 #include "db/common/rocksdb_context.h"
 
+
 namespace zvec {
+
 
 enum class RangeQueryPath {
   ScanLeft,
@@ -52,12 +55,14 @@ class InvertedRangeCache {
   static constexpr unsigned kQuantiles = 16;
   static constexpr const char *kNoCacheSealValue = "sealed-no-range-prefix-v1";
   static constexpr const char *kStoredSealValue = "sealed-range-prefix-cdf-v1";
+
   struct BitmapDeleter {
     void operator()(roaring_bitmap_t *bitmap) const {
       roaring_bitmap_free(bitmap);
     }
   };
   using BitmapPtr = std::unique_ptr<roaring_bitmap_t, BitmapDeleter>;
+
   struct Bucket {
     std::string key;
     std::string begin;
@@ -65,6 +70,7 @@ class InvertedRangeCache {
     uint64_t cumulative_cardinality{0};
     uint64_t cumulative_decode_work{0};
   };
+
   struct Prefix {
     size_t end_bucket{0};
     BitmapPtr bitmap;
@@ -82,18 +88,24 @@ class InvertedRangeCache {
       RocksdbContext &context, rocksdb::ColumnFamilyHandle *ranges,
       uint32_t max_id, const roaring_bitmap_t *null_bitmap);
 
+
   // Persist the cache in CDF under keys reserved for this field's prefixes.
   // The caller publishes kStoredSealValue after the cache has been stored.
   rocksdb::Status store(RocksdbContext &context,
                         rocksdb::ColumnFamilyHandle *cdf,
                         const std::string &field) const;
+
+
   static std::unique_ptr<InvertedRangeCache> Load(
       RocksdbContext &context, rocksdb::ColumnFamilyHandle *cdf,
       const std::string &field, const std::string &seal_value, uint32_t max_id,
       const roaring_bitmap_t *null_bitmap);
+
+
   static rocksdb::Status Delete(rocksdb::WriteBatch &batch,
                                 rocksdb::ColumnFamilyHandle *cdf,
                                 const std::string &field, size_t keep = 0);
+
   static rocksdb::Status DeleteLegacy(rocksdb::WriteBatch &batch,
                                       const std::string &field);
 
@@ -101,5 +113,6 @@ class InvertedRangeCache {
   std::vector<Prefix> prefixes;
   uint64_t total_cardinality{0};
 };
+
 
 }  // namespace zvec

@@ -19,7 +19,10 @@
 #include "inverted_prefix_correction.h"
 #include "inverted_range_posting_reader.h"
 
+
 namespace zvec {
+
+
 RangeQueryPlan InvertedColumnIndexer::explain_range(const std::string &value,
                                                     CompareOp op) const {
   switch (op) {
@@ -35,6 +38,7 @@ RangeQueryPlan InvertedColumnIndexer::explain_range(const std::string &value,
       return {};
   }
 }
+
 
 RangeQueryPlan InvertedColumnIndexer::plan_range(
     const std::string &term, bool query_left, bool include_eq,
@@ -198,15 +202,23 @@ RangeQueryPlan InvertedColumnIndexer::plan_range(
   // they are cheaper to copy, until the correction alone exceeds the best plan.
   for (size_t i = index->prefixes.size(); i > 0; --i) {
     const size_t end = index->prefixes[i - 1].end_bucket;
-    if (end > left_end) continue;
-    if (sum_work(end, left_end) + boundary_work > plan.estimated_work) break;
+    if (end > left_end) {
+      continue;
+    }
+    if (sum_work(end, left_end) + boundary_work > plan.estimated_work) {
+      break;
+    }
     consider(make_plan(RangeQueryPath::PrefixAdd, end, left_end, i - 1,
                        !query_left));
   }
   for (size_t i = 0; i < index->prefixes.size(); ++i) {
     const size_t end = index->prefixes[i].end_bucket;
-    if (end < right_begin) continue;
-    if (sum_work(right_begin, end) + boundary_work > plan.estimated_work) break;
+    if (end < right_begin) {
+      continue;
+    }
+    if (sum_work(right_begin, end) + boundary_work > plan.estimated_work) {
+      break;
+    }
     consider(make_plan(RangeQueryPath::PrefixSubtract, right_begin, end, i,
                        !query_left));
   }
@@ -217,8 +229,12 @@ RangeQueryPlan InvertedColumnIndexer::plan_range(
     const size_t add_buckets = plan.range_end - plan.range_begin;
     for (size_t i = 0; i < index->prefixes.size(); ++i) {
       const size_t end = index->prefixes[i].end_bucket;
-      if (end < right_begin) continue;
-      if (end - boundary >= add_buckets) break;
+      if (end < right_begin) {
+        continue;
+      }
+      if (end - boundary >= add_buckets) {
+        break;
+      }
       auto candidate = make_plan(RangeQueryPath::PrefixSubtractAddBoundary,
                                  boundary, end, i, plan.flip);
       const auto &prefix = index->prefixes[i];
@@ -230,6 +246,7 @@ RangeQueryPlan InvertedColumnIndexer::plan_range(
   }
   return plan;
 }
+
 
 Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
     const std::string &term, const RangeQueryPlan &plan,
@@ -279,7 +296,9 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
       if (correction->merge(value.data(), value.size(), subtract)) {
         return Status::OK();
       }
-      if (!correction->finish()) return Status::InternalError();
+      if (!correction->finish()) {
+        return Status::InternalError();
+      }
       correction.reset();
     }
     if (use_prefix && needs_repair && !value.empty() && value[0] != 0) {
@@ -292,7 +311,9 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
             ? reader.merge(value.data(), value.size(), bitmap.get(), subtract)
             : InvertedIndexCodec::merge_or(value.data(), value.size(), true,
                                            bitmap.get(), !plan.sparse_union);
-    if (status.ok() && !subtract && value[0] == 0) needs_repair = true;
+    if (status.ok() && !subtract && value[0] == 0) {
+      needs_repair = true;
+    }
     return status;
   };
 
@@ -327,10 +348,13 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
       std::string value;
       const auto read_status =
           ctx_.db_->Get(ctx_.read_opts_, cf_terms_, term, &value);
-      if (!read_status.ok())
+      if (!read_status.ok()) {
         return tl::make_unexpected(Status::InternalError());
+      }
       const auto status = merge(rocksdb::Slice(value), subtract_terms);
-      if (!status.ok()) return tl::make_unexpected(status);
+      if (!status.ok()) {
+        return tl::make_unexpected(status);
+      }
     } else {
       std::unique_ptr<rocksdb::Iterator> terms(
           ctx_.db_->NewIterator(ctx_.read_opts_, cf_terms_));
@@ -376,12 +400,14 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
   return bitmap.release();
 }
 
+
 Result<roaring_bitmap_t *> InvertedColumnIndexer::search_range(
     const std::string &term, bool query_left, bool include_eq) const {
   const auto *cache = range_cache();
   return execute_range_plan(
       term, plan_range(term, query_left, include_eq, cache), cache);
 }
+
 
 Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_lt(
     const std::string &term, bool include_eq) const {
@@ -391,6 +417,7 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_lt(
   return search_range(term, true, include_eq);
 }
 
+
 Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_gt(
     const std::string &term, bool include_eq) const {
   if (field_.element_data_type() == DataType::BOOL) {
@@ -398,5 +425,6 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_gt(
   }
   return search_range(term, false, include_eq);
 }
+
 
 }  // namespace zvec

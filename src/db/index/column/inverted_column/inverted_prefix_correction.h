@@ -14,11 +14,14 @@
 
 #pragma once
 
+
 #include <cstddef>
 #include <cstdint>
 #include <roaring/roaring.h>
 
+
 namespace zvec {
+
 
 // Batches corrections on a query-owned prefix. Additions restore postings
 // from an already removed bucket and must be subsets of the original prefix.
@@ -46,5 +49,6 @@ class InvertedPrefixCorrection {
   uint64_t *array_words_{nullptr};
   bool active_{false};
 };
+
 
 }  // namespace zvec

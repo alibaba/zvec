@@ -25,20 +25,27 @@
 #include "db/index/column/inverted_column/inverted_rocksdb_merger.h"
 #include "tests/test_util.h"
 
+
 namespace zvec {
+
 namespace {
 
 std::string Raw(int32_t value) {
   return std::string(reinterpret_cast<const char *>(&value), sizeof(value));
 }
+
+
 int32_t Decode(const std::string &value) {
   uint32_t bits = 0;
-  for (unsigned char c : value) bits = (bits << 8) | c;
+  for (unsigned char c : value) {
+    bits = (bits << 8) | c;
+  }
   bits ^= uint32_t{1} << 31;
   int32_t number;
   std::memcpy(&number, &bits, sizeof(number));
   return number;
 }
+
 
 class ReadCounter : public rocksdb::StackableDB {
  public:
@@ -49,18 +56,24 @@ class ReadCounter : public rocksdb::StackableDB {
                       const rocksdb::Slice &key,
                       rocksdb::PinnableSlice *value) override {
     ++reads;
-    if (cf && cf->GetName() == "value$TERMS") ++term_gets;
+    if (cf && cf->GetName() == "value$TERMS") {
+      ++term_gets;
+    }
     return StackableDB::Get(options, cf, key, value);
   }
+
   rocksdb::Iterator *NewIterator(const rocksdb::ReadOptions &options,
                                  rocksdb::ColumnFamilyHandle *cf) override {
     ++reads;
     if (cf && cf->GetName() == "value$TERMS") {
       ++term_iters;
     }
-    if (cf && cf->GetName() == "value$RANGES") ++range_iters;
+    if (cf && cf->GetName() == "value$RANGES") {
+      ++range_iters;
+    }
     return StackableDB::NewIterator(options, cf);
   }
+
   rocksdb::Status Put(const rocksdb::WriteOptions &options,
                       rocksdb::ColumnFamilyHandle *cf,
                       const rocksdb::Slice &key,
@@ -70,6 +83,7 @@ class ReadCounter : public rocksdb::StackableDB {
     }
     return StackableDB::Put(options, cf, key, value);
   }
+
   rocksdb::Status Write(const rocksdb::WriteOptions &options,
                         rocksdb::WriteBatch *batch) override {
     if (fail_next_write.exchange(false)) {
@@ -85,6 +99,7 @@ class ReadCounter : public rocksdb::StackableDB {
   std::atomic<size_t> range_iters{0};
 };
 
+
 class InvertedRangeCacheTest : public testing::Test {
  protected:
   void SetUp() override {
@@ -92,11 +107,15 @@ class InvertedRangeCacheTest : public testing::Test {
             testing::UnitTest::GetInstance()->current_test_info()->name();
     test_util::RemoveTestPath(path_);
   }
+
   void TearDown() override {
     column_.reset();
-    if (context_.db_) context_.close();
+    if (context_.db_) {
+      context_.close();
+    }
     test_util::RemoveTestPath(path_);
   }
+
   void create(DataType type = DataType::INT32) {
     field_ = FieldSchema("value", type, true,
                          std::make_shared<InvertIndexParams>(true, false));
@@ -108,6 +127,7 @@ class InvertedRangeCacheTest : public testing::Test {
                                                    context_, false);
     ASSERT_NE(column_, nullptr);
   }
+
   void reopen(bool expect_rebuild = false) {
     column_.reset();
     ASSERT_TRUE(context_.flush().ok());
@@ -131,6 +151,7 @@ class InvertedRangeCacheTest : public testing::Test {
       EXPECT_EQ(reader->term_iters.load(), 0);
     }
   }
+
   std::vector<std::optional<int32_t>> values(bool nulls = true,
                                              bool hot = false,
                                              int32_t count = 8000) {
@@ -142,16 +163,18 @@ class InvertedRangeCacheTest : public testing::Test {
     }
     std::mt19937 random(881);
     std::shuffle(data.begin(), data.end(), random);
-    for (uint32_t i = 0; i < data.size(); ++i)
+    for (uint32_t i = 0; i < data.size(); ++i) {
       EXPECT_TRUE((data[i] ? column_->insert(i, Raw(*data[i]))
                            : column_->insert_null(i))
                       .ok());
+    }
     return data;
   }
+
   template <class T, class Encode>
   void verify(const std::vector<std::optional<T>> &data,
               const std::vector<T> &bounds, Encode encode) {
-    for (const auto &bound : bounds)
+    for (const auto &bound : bounds) {
       for (CompareOp op :
            {CompareOp::LT, CompareOp::LE, CompareOp::GT, CompareOp::GE}) {
         auto result = column_->search(encode(bound), op);
@@ -159,12 +182,16 @@ class InvertedRangeCacheTest : public testing::Test {
         auto it = result->create_iterator();
         size_t count = 0;
         for (uint32_t id = 0; id < data.size(); ++id) {
-          if (!data[id]) continue;
+          if (!data[id]) {
+            continue;
+          }
           bool match = op == CompareOp::LT   ? *data[id] < bound
                        : op == CompareOp::LE ? *data[id] <= bound
                        : op == CompareOp::GT ? *data[id] > bound
                                              : *data[id] >= bound;
-          if (!match) continue;
+          if (!match) {
+            continue;
+          }
           ASSERT_TRUE(it->valid());
           ASSERT_EQ(it->doc_id(), id);
           it->next();
@@ -173,12 +200,14 @@ class InvertedRangeCacheTest : public testing::Test {
         EXPECT_FALSE(it->valid());
         EXPECT_EQ(result->count(), count);
       }
+    }
   }
   std::string path_;
   FieldSchema field_;
   RocksdbContext context_;
   InvertedColumnIndexer::Ptr column_;
 };
+
 
 TEST_F(InvertedRangeCacheTest,
        PersistsSixteenthsAndLoadsThemWhenReopenedReadOnly) {
@@ -195,9 +224,10 @@ TEST_F(InvertedRangeCacheTest,
     bounds.insert(bounds.end(), {bound - 1, bound, bound + 1});
     EXPECT_EQ(roaring_bitmap_get_cardinality(prefix.bitmap.get()),
               cache->buckets[prefix.end_bucket - 1].cumulative_cardinality);
-    for (uint32_t id = 0; id < data.size(); ++id)
+    for (uint32_t id = 0; id < data.size(); ++id) {
       ASSERT_EQ(roaring_bitmap_contains(prefix.bitmap.get(), id),
                 data[id].has_value() && *data[id] <= bound);
+    }
   }
   std::string value;
   auto *cdf = context_.get_cf(INVERT_CDF);
@@ -216,6 +246,7 @@ TEST_F(InvertedRangeCacheTest,
   ASSERT_EQ(column_->range_cache()->prefixes.size(), 15);
   verify(data, bounds, Raw);
 }
+
 
 TEST_F(InvertedRangeCacheTest, CompactRunsSupportSubtractAndComplementPlans) {
   create();
@@ -241,6 +272,7 @@ TEST_F(InvertedRangeCacheTest, CompactRunsSupportSubtractAndComplementPlans) {
   verify(data, {bound, 90000}, Raw);
 }
 
+
 TEST_F(InvertedRangeCacheTest,
        CompleteSparseBucketsDoNotForceDenseTemporaries) {
   create();
@@ -258,6 +290,7 @@ TEST_F(InvertedRangeCacheTest,
   EXPECT_TRUE(column_->explain_range(Raw(bound), CompareOp::LE).sparse_union);
   verify(data, {bound}, Raw);
 }
+
 
 TEST_F(InvertedRangeCacheTest, LegacySealRebuildsOnReadOnlyOpen) {
   create();
@@ -279,6 +312,7 @@ TEST_F(InvertedRangeCacheTest, LegacySealRebuildsOnReadOnlyOpen) {
           .ok());
   EXPECT_EQ(marker, "sealed");
 }
+
 
 TEST_F(InvertedRangeCacheTest, LoadsPreviouslyPersistedDefaultPrefixes) {
   create();
@@ -304,6 +338,7 @@ TEST_F(InvertedRangeCacheTest, LoadsPreviouslyPersistedDefaultPrefixes) {
   verify(data, {-4001, -1, 0, 1, 4001}, Raw);
 }
 
+
 TEST_F(InvertedRangeCacheTest, InvalidPrefixFallsBackToRangeScans) {
   create();
   const auto data = values();
@@ -316,6 +351,7 @@ TEST_F(InvertedRangeCacheTest, InvalidPrefixFallsBackToRangeScans) {
   EXPECT_EQ(column_->range_cache(), nullptr);
   verify(data, {-4001, -1, 0, 1, 4001}, Raw);
 }
+
 
 TEST_F(InvertedRangeCacheTest, FailedPrefixWriteSealsAndRebuildsOnReopen) {
   create();
@@ -350,6 +386,7 @@ TEST_F(InvertedRangeCacheTest, FailedPrefixWriteSealsAndRebuildsOnReopen) {
   verify(data, {-1, 0, 42, 43}, Raw);
 }
 
+
 TEST_F(InvertedRangeCacheTest, FailedPrefixCleanupDoesNotPublishPartialCache) {
   create();
   auto data = values();
@@ -378,6 +415,7 @@ TEST_F(InvertedRangeCacheTest, FailedPrefixCleanupDoesNotPublishPartialCache) {
   ASSERT_NE(column_->range_cache(), nullptr);
   verify(data, {-1, 0, 42, 43}, Raw);
 }
+
 
 TEST_F(InvertedRangeCacheTest, FailedSealMarkerDoesNotPublishAndCanBeRetried) {
   create();
@@ -415,6 +453,7 @@ TEST_F(InvertedRangeCacheTest, FailedSealMarkerDoesNotPublishAndCanBeRetried) {
   verify(data, {-1, 0, 42, 43}, Raw);
 }
 
+
 TEST_F(InvertedRangeCacheTest, ExactPrefixQueriesAvoidRocksdbReads) {
   create();
   auto data = values(false);
@@ -451,6 +490,7 @@ TEST_F(InvertedRangeCacheTest, ExactPrefixQueriesAvoidRocksdbReads) {
   verify(data, {bound - 1, bound, bound + 1}, Raw);
 }
 
+
 TEST_F(InvertedRangeCacheTest, ExactBucketEndpointsUseOneTermGet) {
   create();
   auto data = values();
@@ -482,6 +522,7 @@ TEST_F(InvertedRangeCacheTest, ExactBucketEndpointsUseOneTermGet) {
   verify(data, {upper - 1, upper, upper + 1, lower - 1, lower, lower + 1}, Raw);
 }
 
+
 TEST_F(InvertedRangeCacheTest, PlannerReducesOwnedRangeDecoding) {
   create();
   auto data = values(false);
@@ -498,6 +539,7 @@ TEST_F(InvertedRangeCacheTest, PlannerReducesOwnedRangeDecoding) {
             cache->buckets.size() - boundary);
   verify(data, {bound - 1, bound, bound + 1}, Raw);
 }
+
 
 TEST_F(InvertedRangeCacheTest, PlannerComplementsShortCompleteBucketScan) {
   create();
@@ -525,6 +567,7 @@ TEST_F(InvertedRangeCacheTest, PlannerComplementsShortCompleteBucketScan) {
   EXPECT_TRUE(plan.flip);
   verify(data, {bound}, Raw);
 }
+
 
 TEST_F(InvertedRangeCacheTest, SubtractsFullBucketsAndRestoresBoundaryTerms) {
   create();
@@ -559,6 +602,7 @@ TEST_F(InvertedRangeCacheTest, SubtractsFullBucketsAndRestoresBoundaryTerms) {
   verify(data, {first, middle, last}, Raw);
 }
 
+
 TEST_F(InvertedRangeCacheTest, MixedPrefixRestoresBoundaryTerms) {
   create();
   constexpr int32_t kFirstBlock = 1 << 16;
@@ -587,6 +631,7 @@ TEST_F(InvertedRangeCacheTest, MixedPrefixRestoresBoundaryTerms) {
   verify(data, {first}, Raw);
 }
 
+
 TEST_F(InvertedRangeCacheTest, RepeatedValuesAndNullsKeepUniqueBoundaries) {
   create();
   auto data = values(true, true);
@@ -605,6 +650,7 @@ TEST_F(InvertedRangeCacheTest, RepeatedValuesAndNullsKeepUniqueBoundaries) {
   verify(data, {-1, 0, 1}, Raw);
 }
 
+
 TEST_F(InvertedRangeCacheTest, ConcurrentQueriesDoNotMutateSharedPrefixes) {
   create();
   auto data = values();
@@ -619,12 +665,16 @@ TEST_F(InvertedRangeCacheTest, ConcurrentQueriesDoNotMutateSharedPrefixes) {
         InvertedIndexCodec::Serialize(prefix.bitmap.get(), &value).ok());
     snapshots.push_back(std::move(value));
   }
+
   std::vector<std::thread> threads;
-  for (unsigned i = 0; i < 8; ++i)
+  for (unsigned i = 0; i < 8; ++i) {
     threads.emplace_back([&, i] {
       verify(data, {-3001 + int(i), -1 + int(i), 2001 + int(i)}, Raw);
     });
-  for (auto &thread : threads) thread.join();
+  }
+  for (auto &thread : threads) {
+    thread.join();
+  }
   for (size_t i = 0; i < snapshots.size(); ++i) {
     std::string value;
     ASSERT_TRUE(
@@ -634,16 +684,19 @@ TEST_F(InvertedRangeCacheTest, ConcurrentQueriesDoNotMutateSharedPrefixes) {
   }
 }
 
+
 TEST_F(InvertedRangeCacheTest, BinaryStringsKeepRangeSemantics) {
   create(DataType::STRING);
   std::vector<std::optional<std::string>> data;
-  for (size_t i = 0; i < 8000; ++i)
+  for (size_t i = 0; i < 8000; ++i) {
     data.emplace_back(std::string(1, char(i % 256)) + std::to_string(i) +
                       std::string("\0end", 4));
+  }
   std::mt19937 random(881);
   std::shuffle(data.begin(), data.end(), random);
-  for (uint32_t i = 0; i < data.size(); ++i)
+  for (uint32_t i = 0; i < data.size(); ++i) {
     ASSERT_TRUE(column_->insert(i, *data[i]).ok());
+  }
   ASSERT_TRUE(column_->seal().ok());
   ASSERT_NE(column_->search("", CompareOp::LE), nullptr);
   ASSERT_NE(column_->range_cache(), nullptr);
@@ -656,10 +709,12 @@ TEST_F(InvertedRangeCacheTest, BinaryStringsKeepRangeSemantics) {
   verify(data, bounds, encode);
 }
 
+
 TEST_F(InvertedRangeCacheTest, SparseDocidsDoNotEnableNewComplementPlans) {
   create();
-  for (int32_t id = 0; id < 8000; id += 2)
+  for (int32_t id = 0; id < 8000; id += 2) {
     ASSERT_TRUE(column_->insert(id, Raw(id)).ok());
+  }
   ASSERT_TRUE(column_->seal().ok());
   EXPECT_EQ(column_->range_cache(), nullptr);
   auto result = column_->search(Raw(1000), CompareOp::LT);
@@ -668,11 +723,13 @@ TEST_F(InvertedRangeCacheTest, SparseDocidsDoNotEnableNewComplementPlans) {
   EXPECT_EQ(column_->range_cache(), nullptr);
 }
 
+
 TEST_F(InvertedRangeCacheTest, AllNullValuesUseLegacySearch) {
   create();
   std::vector<std::optional<int32_t>> data(8000);
-  for (uint32_t id = 0; id < data.size(); ++id)
+  for (uint32_t id = 0; id < data.size(); ++id) {
     ASSERT_TRUE(column_->insert_null(id).ok());
+  }
   ASSERT_TRUE(column_->seal().ok());
   EXPECT_EQ(column_->range_cache(), nullptr);
   verify(data, {-1, 0, 1}, Raw);
@@ -681,6 +738,7 @@ TEST_F(InvertedRangeCacheTest, AllNullValuesUseLegacySearch) {
   verify(data, {-1, 0, 1}, Raw);
 }
 
+
 TEST_F(InvertedRangeCacheTest, RecreatedFieldDoesNotReuseOldCache) {
   FieldSchema field("value", DataType::INT32, true,
                     std::make_shared<InvertIndexParams>(true, false));
@@ -688,8 +746,9 @@ TEST_F(InvertedRangeCacheTest, RecreatedFieldDoesNotReuseOldCache) {
                                               {field}, false);
   ASSERT_NE(index, nullptr);
   auto column = (*index)["value"];
-  for (int32_t i = 0; i < 8000; ++i)
+  for (int32_t i = 0; i < 8000; ++i) {
     ASSERT_TRUE(column->insert(i, Raw(i)).ok());
+  }
   ASSERT_TRUE(index->seal().ok());
   ASSERT_NE(column->search(Raw(0), CompareOp::LE), nullptr);
   ASSERT_NE(column->range_cache(), nullptr);
@@ -705,6 +764,7 @@ TEST_F(InvertedRangeCacheTest, RecreatedFieldDoesNotReuseOldCache) {
   ASSERT_NE(result, nullptr);
   EXPECT_EQ(result->count(), 1);
 }
+
 
 TEST_F(InvertedRangeCacheTest, UnsupportedBucketOrderKeepsSealCompatible) {
   create(DataType::STRING);

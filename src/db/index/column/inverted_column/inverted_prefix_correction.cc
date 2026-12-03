@@ -54,7 +54,9 @@ size_t bitset_extract_setbits_uint16(const uint64_t *, size_t, uint16_t *,
 }
 
 namespace zvec {
+
 namespace {
+
 constexpr size_t kBitsetWords = 1024;
 constexpr uint8_t kBitsetContainer = 1;
 constexpr uint8_t kArrayContainer = 2;
@@ -68,11 +70,13 @@ T read_number(const char *bytes) {
   return value;
 }
 
+
 void update_word(uint64_t *words, uint16_t value, bool subtract) {
   const uint64_t mask = UINT64_C(1) << (value % 64);
   auto &word = words[value / 64];
   word = subtract ? word & ~mask : word | mask;
 }
+
 
 void merge_words(uint64_t *words, const char *bytes, bool subtract) {
   if (subtract) {
@@ -87,20 +91,29 @@ void merge_words(uint64_t *words, const char *bytes, bool subtract) {
 }
 }  // namespace
 
+
 InvertedPrefixCorrection::~InvertedPrefixCorrection() {
-  if (array_words_) roaring_aligned_free(array_words_);
+  if (array_words_) {
+    roaring_aligned_free(array_words_);
+  }
 }
+
 
 bool InvertedPrefixCorrection::merge(const char *data, size_t size,
                                      bool subtract) {
-  if (!data || size == 0) return false;
+  if (!data || size == 0) {
+    return false;
+  }
   return data[0] == 0 ? merge_portable(data + 1, size - 1, subtract)
                       : merge_docids(data, size, subtract);
 }
 
+
 bool InvertedPrefixCorrection::merge_portable(const char *data, size_t size,
                                               bool subtract) {
-  if (size < 8 || read_number<uint32_t>(data) != kPortableCookie) return false;
+  if (size < 8 || read_number<uint32_t>(data) != kPortableCookie) {
+    return false;
+  }
   roaring_array_t *array = &bitmap_->high_low_container;
   const uint32_t count = read_number<uint32_t>(data + 4);
   if (!count || count > static_cast<uint32_t>(array->size) ||
@@ -109,7 +122,9 @@ bool InvertedPrefixCorrection::merge_portable(const char *data, size_t size,
   }
 
   const size_t payload_begin = 8 + static_cast<size_t>(count) * 8;
-  if (payload_begin > size) return false;
+  if (payload_begin > size) {
+    return false;
+  }
   size_t position = payload_begin;
   size_t array_count = 0;
   if (!active_) {
@@ -118,10 +133,14 @@ bool InvertedPrefixCorrection::merge_portable(const char *data, size_t size,
       if (type == kArrayContainer) {
         ++array_count;
       } else {
-        if (type != kBitsetContainer) return false;
+        if (type != kBitsetContainer) {
+          return false;
+        }
         auto *target =
             static_cast<const bitset_container_s *>(array->containers[i]);
-        if (target->cardinality < 0) return false;
+        if (target->cardinality < 0) {
+          return false;
+        }
       }
     }
   }
@@ -130,10 +149,12 @@ bool InvertedPrefixCorrection::merge_portable(const char *data, size_t size,
   int32_t destination = 0;
   for (uint32_t i = 0; i < count; ++i) {
     const uint16_t key = read_number<uint16_t>(data + 8 + i * 4);
-    while (destination < array->size && array->keys[destination] < key)
+    while (destination < array->size && array->keys[destination] < key) {
       ++destination;
-    if (destination == array->size || array->keys[destination] != key)
+    }
+    if (destination == array->size || array->keys[destination] != key) {
       return false;
+    }
     ++destination;
     const uint32_t cardinality = read_number<uint16_t>(data + 10 + i * 4) + 1u;
     const size_t bytes = cardinality > kArrayCapacity
@@ -154,11 +175,15 @@ bool InvertedPrefixCorrection::merge_portable(const char *data, size_t size,
   if (array_count) {
     const size_t bytes = array_count * kBitsetWords * sizeof(uint64_t);
     array_words_ = static_cast<uint64_t *>(roaring_aligned_malloc(64, bytes));
-    if (!array_words_) return false;
+    if (!array_words_) {
+      return false;
+    }
     std::memset(array_words_, 0, bytes);
     uint64_t *words = array_words_;
     for (int32_t i = 0; i < array->size; ++i) {
-      if (array->typecodes[i] != kArrayContainer) continue;
+      if (array->typecodes[i] != kArrayContainer) {
+        continue;
+      }
       auto *source =
           static_cast<const array_container_s *>(array->containers[i]);
       for (int32_t j = 0; j < source->cardinality; ++j) {
@@ -206,9 +231,12 @@ bool InvertedPrefixCorrection::merge_portable(const char *data, size_t size,
   return true;
 }
 
+
 bool InvertedPrefixCorrection::merge_docids(const char *data, size_t size,
                                             bool subtract) {
-  if (!active_) return false;
+  if (!active_) {
+    return false;
+  }
   const uint32_t count = static_cast<unsigned char>(data[0]);
   if (count > INVERT_ID_LIST_SIZE_THRESHOLD ||
       size != 1 + count * sizeof(uint32_t)) {
@@ -222,7 +250,9 @@ bool InvertedPrefixCorrection::merge_docids(const char *data, size_t size,
     const auto doc_id = read_number<uint32_t>(data + 1 + i * sizeof(uint32_t));
     const auto key = static_cast<uint16_t>(doc_id >> 16);
     const auto *match = std::lower_bound(keys, end, key);
-    if (match == end || *match != key) return false;
+    if (match == end || *match != key) {
+      return false;
+    }
     positions[i] = static_cast<int32_t>(match - keys);
   }
   for (uint32_t i = 0; i < count; ++i) {
@@ -233,21 +263,27 @@ bool InvertedPrefixCorrection::merge_docids(const char *data, size_t size,
     bitset_container_s *bits = nullptr;
     if (array->typecodes[position] == kArrayContainer) {
       size_t arrays_before = 0;
-      for (int32_t j = 0; j < position; ++j)
+      for (int32_t j = 0; j < position; ++j) {
         arrays_before += array->typecodes[j] == kArrayContainer;
+      }
       words = array_words_ + arrays_before * kBitsetWords;
     } else {
       bits = static_cast<bitset_container_s *>(array->containers[position]);
       words = bits->words;
     }
     update_word(words, value, subtract);
-    if (bits) bits->cardinality = -1;
+    if (bits) {
+      bits->cardinality = -1;
+    }
   }
   return true;
 }
 
+
 bool InvertedPrefixCorrection::finish() {
-  if (!active_) return true;
+  if (!active_) {
+    return true;
+  }
   roaring_array_t *array = &bitmap_->high_low_container;
   const uint64_t *words = array_words_;
   for (int32_t i = 0; i < array->size; ++i) {
@@ -268,11 +304,14 @@ bool InvertedPrefixCorrection::finish() {
       }
       const int32_t cardinality = bits->cardinality;
       if (cardinality == 0 ||
-          cardinality > static_cast<int32_t>(kArrayCapacity))
+          cardinality > static_cast<int32_t>(kArrayCapacity)) {
         continue;
+      }
       array_container_s *target =
           array_container_create_given_capacity(cardinality);
-      if (!target) return false;
+      if (!target) {
+        return false;
+      }
       target->cardinality = static_cast<int32_t>(bitset_extract_setbits_uint16(
           bits->words, kBitsetWords, target->array, 0));
       bitset_container_free(bits);
@@ -304,10 +343,13 @@ bool InvertedPrefixCorrection::finish() {
     ++out;
   }
   array->size = out;
-  if (array_words_) roaring_aligned_free(array_words_);
+  if (array_words_) {
+    roaring_aligned_free(array_words_);
+  }
   array_words_ = nullptr;
   active_ = false;
   return true;
 }
+
 
 }  // namespace zvec

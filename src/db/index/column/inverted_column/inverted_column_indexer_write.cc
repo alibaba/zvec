@@ -470,7 +470,9 @@ Status InvertedColumnIndexer::seal() {
       rocksdb::WriteBatch batch;
       auto cleanup = InvertedRangeCache::Delete(batch, cf_cdf_, field_.name(),
                                                 stored_prefixes);
-      if (cleanup.ok()) cleanup = ctx_.db_->Write(ctx_.write_opts_, &batch);
+      if (cleanup.ok()) {
+        cleanup = ctx_.db_->Write(ctx_.write_opts_, &batch);
+      }
       if (!cleanup.ok()) {
         LOG_WARN("Could not remove unused range prefixes for %s: %s",
                  id().c_str(), cleanup.ToString().c_str());
