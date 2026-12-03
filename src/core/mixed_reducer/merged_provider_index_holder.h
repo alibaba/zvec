@@ -51,6 +51,7 @@ class MergedProviderIndexHolder final : public IndexHolder,
     // Providers are created lazily so the holder does not retain one provider
     // (and its source-specific buffers) for every source at the same time.
     IndexStreamer::Pointer owner{};
+    IndexProvider::Pointer version{};
     IndexReformer::Pointer reformer{};
     std::shared_ptr<turbo::Quantizer> quantizer{};
     IndexQueryMeta provider_meta{};

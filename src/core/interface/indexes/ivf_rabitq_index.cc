@@ -320,7 +320,6 @@ int IVFRabitqIndex::merge(const std::vector<Index::Pointer> &indexes,
   is_trained_ = false;
   build_stage_ = BuildStage::kBuilt;
   holder_.reset();
-  if (buffered_input_) buffered_input_->clear();
   decltype(doc_cache_)().swap(doc_cache_);
   return train();
 #endif  // RABITQ_SUPPORTED

@@ -17,11 +17,14 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <numeric>
 #include <string>
 #include <vector>
 #include <gtest/gtest.h>
 #include <zvec/ailego/utility/file_helper.h>
+#include <zvec/core/interface/index_factory.h>
+#include <zvec/core/interface/index_param_builders.h>
 #include "interface/indexes/buffered_input.h"
 #include "utility/paged_record_sort.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
@@ -100,6 +103,96 @@ TEST_F(SharedBuildInputTest, BufferedInputOrdersSparseKeysAndKeepsLatestValue) {
   input->clear();
   EXPECT_EQ(0u, input->count());
   EXPECT_TRUE(std::filesystem::is_empty(directory_));
+}
+
+TEST_F(SharedBuildInputTest,
+       FailedMergeRetainsAcceptedInputUntilRetryPublishes) {
+  using namespace core_interface;
+  constexpr uint32_t kDimension = 64;
+  constexpr uint32_t kSourceCount = 8;
+  constexpr uint32_t kDirectId = 100;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+
+  auto source_param = FlatIndexParamBuilder()
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_data_type(DataType::DT_FP32)
+                          .with_dimension(kDimension)
+                          .build();
+  auto source = IndexFactory::CreateAndInitIndex(*source_param);
+  ASSERT_NE(nullptr, source);
+  const auto source_path =
+      ailego::FileHelper::PathToUtf8(directory_ / "source");
+  ASSERT_EQ(0, source->open(source_path, {bp, true}));
+  std::array<float, kDimension> row;
+  for (uint32_t id = 0; id < kSourceCount; ++id) {
+    row.fill(static_cast<float>(id + 1));
+    ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
+  }
+  ASSERT_EQ(0, source->close());
+  ASSERT_EQ(0, source->open(source_path, {bp, false, true}));
+
+  const auto target_path = directory_ / "target";
+  std::vector<BaseIndexParam::Pointer> params{
+      IVFIndexParamBuilder()
+          .with_metric_type(MetricType::kL2sq)
+          .with_data_type(DataType::DT_FP32)
+          .with_dimension(kDimension)
+          .with_n_list(1)
+          .build()};
+#if RABITQ_SUPPORTED
+  params.push_back(IVFRabitqIndexParamBuilder()
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_data_type(DataType::DT_FP32)
+                       .with_dimension(kDimension)
+                       .with_n_list(1)
+                       .build());
+#endif
+  for (const auto &param : params) {
+    SCOPED_TRACE(static_cast<int>(param->index_type));
+    const bool supports_fetch = param->index_type == IndexType::kIVF;
+    // A directory at the output path blocks publication, while the input
+    // scratch directory can still be created alongside it.
+    ASSERT_TRUE(std::filesystem::create_directory(target_path));
+    auto target = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(target_path),
+                              {bp, true}));
+    row.fill(99.0F);
+    ASSERT_EQ(0, target->add(VectorData{DenseVector{row.data()}}, kDirectId));
+    ASSERT_EQ(1u, target->get_doc_count());
+    EXPECT_EQ(core::IndexError_CreateFile, target->merge({source}, {}));
+    EXPECT_FALSE(target->is_trained());
+    EXPECT_EQ(1u, target->get_doc_count());
+    VectorDataBuffer fetched;
+    if (supports_fetch) {
+      const int ret = target->fetch(kDirectId, &fetched);
+      EXPECT_EQ(0, ret);
+      if (ret == 0) {
+        EXPECT_EQ(std::string(reinterpret_cast<const char *>(row.data()),
+                              sizeof(row)),
+                  std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+      }
+    }
+
+    ASSERT_TRUE(std::filesystem::remove(target_path));
+    ASSERT_EQ(0, target->train());
+    EXPECT_TRUE(target->is_trained());
+    ASSERT_EQ(kSourceCount, target->get_doc_count());
+    if (supports_fetch) {
+      for (uint32_t id = 0; id < kSourceCount; ++id) {
+        row.fill(static_cast<float>(id + 1));
+        ASSERT_EQ(0, target->fetch(id, &fetched));
+        EXPECT_EQ(std::string(reinterpret_cast<const char *>(row.data()),
+                              sizeof(row)),
+                  std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+      }
+    }
+    EXPECT_EQ(2, std::distance(std::filesystem::directory_iterator(directory_),
+                               std::filesystem::directory_iterator{}));
+    ASSERT_EQ(0, target->close());
+    ASSERT_TRUE(std::filesystem::remove(target_path));
+  }
+  ASSERT_EQ(0, source->close());
 }
 
 TEST_F(SharedBuildInputTest, TemporaryScratchIsDiscardedWithoutPublishing) {

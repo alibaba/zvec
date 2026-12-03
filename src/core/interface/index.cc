@@ -27,6 +27,7 @@
 #include <zvec/core/interface/index.h>
 #include "indexes/buffered_input.h"
 #include "mixed_reducer/mixed_reducer_params.h"
+#include "utility/merge_source_snapshot.h"
 #include "utility/utility_params.h"
 
 namespace zvec::core_interface {
@@ -1747,25 +1748,38 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
   const bool reads_during_dump =
       builder_ && (builder_->name() == "IVFBuilder" ||
                    builder_->name() == "DiskAnnBuilder");
-  std::vector<uint8_t> snapshot_sources;
+  const bool prefer_ordinal_input =
+      storage_ &&
+      (storage_->name() == "BufferStorage" ||
+       storage_->name() == "BufferReadStorage") &&
+      ailego::MemoryLimitPool::get_instance().capacity() != 0;
+  std::vector<uint8_t> source_modes;
   if (reads_during_dump) {
-    snapshot_sources.reserve(indexes.size());
+    source_modes.reserve(indexes.size());
     for (const auto &index : indexes) {
-      // Trained IVF and DiskANN indexes reject updates and merges.
+      // Read-only is only a permission on this handle. A mutable algorithm
+      // may still get updates from a different handle to the same file.
       const bool sealed = index->is_trained_ &&
                           (index->param_.index_type == IndexType::kIVF ||
                            index->param_.index_type == IndexType::kDiskAnn);
-      snapshot_sources.push_back(!index->is_read_only_ && !sealed);
+      auto mode = core::MergeInputSourceMode::kLegacy;
+      if (sealed) {
+        mode = core::MergeInputSourceMode::kImmutable;
+      } else if (prefer_ordinal_input &&
+                 dynamic_cast<const core::MergeSourceSnapshot *>(
+                     index->streamer_.get())) {
+        mode = core::MergeInputSourceMode::kVersioned;
+      }
+      source_modes.push_back(static_cast<uint8_t>(mode));
     }
   }
   ailego::Params reducer_params;
   if (reads_during_dump) {
-    reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_SNAPSHOT_SOURCES,
-                       snapshot_sources);
+    reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_INPUT_SOURCE_MODES,
+                       source_modes);
   }
   reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT,
-                     storage_ && (storage_->name() == "BufferStorage" ||
-                                  storage_->name() == "BufferReadStorage"));
+                     prefer_ordinal_input);
   reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_ENABLE_PK_REWRITE,
                      true);
   reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_NUM_OF_ADD_THREADS,
@@ -1850,9 +1864,12 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
 
   for (size_t i = 0; i < indexes.size(); ++i) {
     const auto &index = indexes[i];
-    auto source = reads_during_dump && !snapshot_sources[i]
-                      ? index->borrow_merge_source()
-                      : index->streamer_;
+    const bool retain_source =
+        reads_during_dump &&
+        source_modes[i] !=
+            static_cast<uint8_t>(core::MergeInputSourceMode::kLegacy);
+    auto source =
+        retain_source ? index->borrow_merge_source() : index->streamer_;
     if (reducer->feed_streamer_with_reformer(source, index->reformer_,
                                              index->turbo_quantizer_) != 0) {
       LOG_ERROR("Failed to feed streamer");

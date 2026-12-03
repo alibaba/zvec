@@ -412,7 +412,10 @@ class MergedProviderIndexHolder::OrdinalReader final
   }
 
   int read(size_t ordinal, uint64_t *key, const void **data) override try {
-    block_ = {};
+    if (source_index_ >= owner_->sources_.size() ||
+        !owner_->sources_[source_index_].version) {
+      block_ = {};
+    }
     if (data) *data = nullptr;
     if (!key || !data) return IndexError_InvalidArgument;
     if (ordinal >= owner_->count()) return IndexError_OutOfRange;
@@ -825,7 +828,8 @@ IndexProvider::Pointer MergedProviderIndexHolder::acquire_provider(
     return nullptr;
   }
 
-  auto provider = source.owner->create_provider();
+  auto provider =
+      source.version ? source.version : source.owner->create_provider();
   if (!provider) {
     LOG_ERROR("Failed to create source provider, source=%zu", source_index);
     this->set_status(IndexError_Runtime);

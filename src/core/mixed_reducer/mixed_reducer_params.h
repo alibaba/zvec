@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 namespace zvec {
@@ -25,6 +26,10 @@ inline const std::string PARAM_MIXED_STREAMER_REDUCER_NUM_OF_ADD_THREADS(
     "proxima.mixed.reducer.num_of_add_threads");
 inline const std::string PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT(
     "proxima.mixed.reducer.prefer_ordinal_input");
+enum class MergeInputSourceMode : uint8_t { kLegacy, kImmutable, kVersioned };
+
+inline const std::string PARAM_MIXED_STREAMER_REDUCER_INPUT_SOURCE_MODES(
+    "proxima.mixed.reducer.input_source_modes");
 inline const std::string PARAM_MIXED_STREAMER_REDUCER_SNAPSHOT_SOURCES(
     "proxima.mixed.reducer.snapshot_sources");
 

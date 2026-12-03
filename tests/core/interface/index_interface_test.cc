@@ -2307,7 +2307,7 @@ TEST(IndexInterface, DumpRetryReadsOriginalBufferPoolSourceAfterReopen) {
                      .with_list_size(16)
                      .with_pq_chunk_num(2)
                      .build();
-  cases.emplace_back(flat, diskann);
+  cases.emplace_back(ivf, diskann);
 #endif
   for (const auto &[param, output_param] : cases) {
     SCOPED_TRACE(::testing::Message()
@@ -2378,7 +2378,7 @@ TEST(IndexInterface, DumpRetryReadsOriginalBufferPoolSourceAfterReopen) {
   }
 }
 
-TEST(IndexInterface, IvfDumpRetryUsesSnapshotOfWritableFlat) {
+TEST(IndexInterface, IvfDumpRetryRetainsDecodedFlatInput) {
   const auto bp = StorageOptions::StorageType::kBufferPool;
   auto &budget = ::zvec::ailego::PoolPayloadBudget::get_instance();
   const auto old_budget = budget.capacity();
@@ -2416,10 +2416,20 @@ TEST(IndexInterface, IvfDumpRetryUsesSnapshotOfWritableFlat) {
       ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
     }
 
+    Index::Pointer read_only_source;
     Index::Pointer stable_source;
     std::vector<Index::Pointer> sources{source};
     IndexFilter filter;
     if (append) {
+      // The read-only handle can still observe writes from the original
+      // writer. Its decoded rows must use the same owned fallback.
+      ASSERT_EQ(0, source->flush());
+      read_only_source = IndexFactory::CreateAndInitIndex(*flat);
+      ASSERT_NE(nullptr, read_only_source);
+      ASSERT_EQ(0, read_only_source->open(
+                       source_path,
+                       {StorageOptions::StorageType::kMMAP, false, true}));
+      sources.front() = read_only_source;
       stable_source = IndexFactory::CreateAndInitIndex(*ivf);
       ASSERT_NE(nullptr, stable_source);
       ASSERT_EQ(0, stable_source->open(root + "/stable", {bp, true}));
@@ -2452,6 +2462,7 @@ TEST(IndexInterface, IvfDumpRetryUsesSnapshotOfWritableFlat) {
     ASSERT_EQ(0, target->train());
     ASSERT_EQ(0, target->close());
     ASSERT_EQ(0, source->close());
+    if (read_only_source) ASSERT_EQ(0, read_only_source->close());
     if (stable_source) ASSERT_EQ(0, stable_source->close());
 
     auto reopened = IndexFactory::CreateAndInitIndex(*ivf);
@@ -2472,12 +2483,14 @@ TEST(IndexInterface, IvfDumpRetryUsesSnapshotOfWritableFlat) {
   }
 }
 
-TEST(IndexInterface, IvfFilteredWritableFlatSnapshotFitsBudget) {
+TEST(IndexInterface, IvfFilteredWritableFlatInputFitsBelowSourceSize) {
   constexpr uint32_t kDimension = 512;
   constexpr uint32_t kRowCount = 8193;
   constexpr uint32_t kSparseStride = 31;
   constexpr size_t kBudget = 96UL << 20;
-  constexpr size_t kReserved = 56UL << 20;
+  constexpr size_t kHeadroom = 14UL << 20;
+  constexpr size_t kReserved = kBudget - kHeadroom;
+  static_assert(kHeadroom < size_t{kRowCount} * kDimension * sizeof(float));
   const auto bp = StorageOptions::StorageType::kBufferPool;
   auto &budget = ::zvec::ailego::PoolPayloadBudget::get_instance();
   const auto old_budget = budget.capacity();
@@ -2485,7 +2498,7 @@ TEST(IndexInterface, IvfFilteredWritableFlatSnapshotFitsBudget) {
   auto restore = zvec::ailego::ScopeGuard::Make(
       [&] { EXPECT_EQ(0, budget.init(old_budget)); });
 
-  const std::string root = "ivf_filtered_writable_flat_snapshot";
+  const std::string root = "ivf_filtered_writable_flat_legacy";
   const auto source_path = root + "/source";
   const auto target_path = root + "/target";
   zvec::test_util::RemoveTestFiles(root);
@@ -2519,8 +2532,8 @@ TEST(IndexInterface, IvfFilteredWritableFlatSnapshotFitsBudget) {
   ASSERT_EQ(0, source->flush());
   ASSERT_EQ(kRowCount, source->get_doc_count());
 
-  // Growing a contiguous copy of the last row would require the previous
-  // 16 MiB block and a new 32 MiB block under the same 40 MiB headroom.
+  // The mutable source has no version provider in this split. Its existing
+  // raw ordinal path must fit a budget below the total source payload.
   ASSERT_TRUE(budget.try_charge_workspace(kReserved));
   auto release = zvec::ailego::ScopeGuard::Make(
       [&] { budget.release_external(kReserved); });
@@ -2651,6 +2664,7 @@ TEST(IndexInterface, IvfDirectReopenUsesNewSessionForLaterMerge) {
     ASSERT_EQ(0, first_target->open(blocker_path + "/index", {bp, true}));
     ASSERT_NE(0, first_target->merge({source}, {}));
 
+    ASSERT_EQ(0, source->close());
     ASSERT_EQ(0, source->open(second, {bp, false, true}));
     check_rows(source, false);
     ASSERT_EQ(0, second_target->open(root + "/output", {bp, true}));

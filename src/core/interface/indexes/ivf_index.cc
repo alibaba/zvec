@@ -668,7 +668,7 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
   }
   build_stage_ = BuildStage::kBuilt;
   holder_.reset();
-  if (buffered_input_) buffered_input_->clear();
+  if (buffered_input_) buffered_input_->reset_status();
   // Index::merge marks the reduce phase complete. IVF is not usable until
   // dump/open finishes; train() may resume that phase if it fails.
   is_trained_ = false;
