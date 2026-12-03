@@ -85,7 +85,7 @@ class LocalWalFile : public WalFile {
   }
 
  protected:
-  virtual bool sync_contents();
+  virtual bool sync_file(ailego::File &file);
 
  private:
   int write_record(WalRecord &record);
@@ -95,6 +95,8 @@ class LocalWalFile : public WalFile {
 
  private:
   ailego::File file_;
+  // Held until the first POSIX sync or close.
+  ailego::File parent_directory_;
   const static int32_t LENGTH_SIZE{4};
   const static int32_t CRC_SIZE{4};
 

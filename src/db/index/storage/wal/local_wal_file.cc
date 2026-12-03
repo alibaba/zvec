@@ -17,6 +17,7 @@
 #include <cerrno>
 #endif
 #include <filesystem>
+#include <utility>
 #include <zvec/ailego/hash/crc32c.h>
 #include <zvec/ailego/logger/logger.h>
 #include "db/common/error_code.h"
@@ -86,6 +87,19 @@ int LocalWalFile::open(const WalOptions &wal_option) {
     WLOG_ERROR("Cannot create a read-only WAL file");
     return -1;
   }
+#ifndef _WIN32
+  // Keep the original directory even if a relative WAL path later resolves
+  // elsewhere. A reopened WAL may have survived a process exit before syncing.
+  ailego::File directory;
+  if (!wal_option.read_only) {
+    const auto parent =
+        ailego::FileHelper::PathFromUtf8(wal_path_).parent_path();
+    if (!directory.open(parent.empty() ? "." : parent.c_str(), true)) {
+      WLOG_ERROR("Cannot open WAL parent directory");
+      return -1;
+    }
+  }
+#endif
   if (wal_option.create_new) {
     if (FileHelper::FileExists(wal_path_)) {
       WLOG_ERROR("Wal open error. file already exist create_new[%d]",
@@ -122,6 +136,9 @@ int LocalWalFile::open(const WalOptions &wal_option) {
     file_.seek(0, ailego::File::Origin::End);
   }
 
+#ifndef _WIN32
+  parent_directory_ = std::move(directory);
+#endif
   max_docs_wal_flush_ = wal_option.max_docs_wal_flush;
   read_only_ = wal_option.read_only;
   interval_ = std::chrono::milliseconds(wal_option.sync_interval_ms);
@@ -176,6 +193,7 @@ int LocalWalFile::close_file(bool remove_file) {
   wakeup_.wait(lock, [this] { return !syncing_; });
   if (opened_) {
     file_.close();
+    parent_directory_.close();
     opened_ = false;
     WLOG_INFO("Wal close success");
   }
@@ -198,13 +216,13 @@ int LocalWalFile::close_file(bool remove_file) {
   return 0;
 }
 
-bool LocalWalFile::sync_contents() {
+bool LocalWalFile::sync_file(ailego::File &file) {
 #ifdef _WIN32
-  return file_.flush();
+  return file.flush();
 #else
   do {
     errno = 0;
-    if (file_.flush()) {
+    if (file.flush()) {
       return true;
     }
   } while (errno == EINTR);
@@ -240,10 +258,16 @@ int LocalWalFile::sync(uint64_t target) {
   // Appends during I/O start their own deadline. Only acknowledge this prefix.
   deadline_ = Clock::time_point::max();
   lock.unlock();
-  const bool ok = sync_contents();
+  const bool file_synced = sync_file(file_);
+  bool directory_synced = true;
+  if (file_synced && parent_directory_.is_valid()) {
+    // A file fsync alone does not persist its entry in the directory.
+    directory_synced = sync_file(parent_directory_);
+    parent_directory_.close();
+  }
   lock.lock();
   syncing_ = false;
-  const bool success = ok && !sync_failed_;
+  const bool success = file_synced && directory_synced && !sync_failed_;
   if (success) {
     synced_ = before_sync;
     total_sync_count_.fetch_add(1, std::memory_order_relaxed);
@@ -253,7 +277,8 @@ int LocalWalFile::sync(uint64_t target) {
   lock.unlock();
   wakeup_.notify_all();
   if (!success) {
-    WLOG_ERROR("WAL sync failed: %s", wal_path_.c_str());
+    WLOG_ERROR("%s sync failed",
+               directory_synced ? "WAL" : "WAL parent directory");
     return -1;
   }
   return 0;

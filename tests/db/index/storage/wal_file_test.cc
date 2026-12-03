@@ -71,14 +71,22 @@ class ObservedWal : public LocalWalFile {
 
   std::atomic<size_t> calls{0};
   bool fail{false};
+  size_t directory_calls{0};
+  ailego::File::Identity synced_directory;
+  bool fail_directory{false};
   std::function<void()> before_sync;
 
  protected:
-  bool sync_contents() override {
+  bool sync_file(ailego::File &file) override {
+    if (file.read_only()) {
+      synced_directory = file.identity();
+      ++directory_calls;
+      return !fail_directory && LocalWalFile::sync_file(file);
+    }
     if (before_sync) {
       before_sync();
     }
-    const bool ok = !fail && LocalWalFile::sync_contents();
+    const bool ok = !fail && LocalWalFile::sync_file(file);
     std::lock_guard lock(mutex_);
     ++calls;
     changed_.notify_all();
@@ -90,6 +98,46 @@ class ObservedWal : public LocalWalFile {
   std::condition_variable changed_;
 };
 }  // namespace
+
+#ifndef _WIN32
+TEST_F(WalFileTest, FirstSyncPersistsOriginalParentDirectoryOnce) {
+  const std::string parent = "./data.wal.parent";
+  ASSERT_TRUE(FileHelper::CreateDirectory(parent));
+  const auto original = ailego::File::IdentifyPath(parent);
+  ObservedWal wal(parent + "/records.wal");
+  ASSERT_EQ(0, wal.open(WalOptions{0, true}));
+  ASSERT_EQ(0, wal.flush());
+  EXPECT_EQ(0u, wal.directory_calls);
+
+  // A later lookup by path would sync the replacement directory.
+  ASSERT_TRUE(FileHelper::MoveFile(parent, parent + ".moved"));
+  ASSERT_TRUE(FileHelper::CreateDirectory(parent));
+  ASSERT_EQ(0, wal.append("first"));
+  ASSERT_EQ(0, wal.flush());
+  EXPECT_EQ(original, wal.synced_directory);
+  ASSERT_EQ(0, wal.append("second"));
+  ASSERT_EQ(0, wal.flush());
+  EXPECT_EQ(2u, wal.calls.load());
+  EXPECT_EQ(1u, wal.directory_calls);
+}
+
+TEST_F(WalFileTest, BackgroundDirectorySyncFailureLeavesPrefixUnconfirmed) {
+  ObservedWal wal("data.wal.failed_directory");
+  wal.fail_directory = true;
+  const auto before = LocalWalFile::TotalSyncCount();
+  ASSERT_EQ(0, wal.open(WalOptions{0, true, false, 10}));
+  ASSERT_EQ(0, wal.append("record"));
+  ASSERT_TRUE(wal.wait_for_sync());
+  EXPECT_NE(0, wal.sync(wal.last_sequence()));
+  EXPECT_EQ(1u, wal.calls.load());
+  EXPECT_EQ(1u, wal.directory_calls);
+  EXPECT_EQ(ailego::File::IdentifyPath("."), wal.synced_directory);
+  EXPECT_EQ(before, LocalWalFile::TotalSyncCount());
+  EXPECT_NE(0, wal.append("after failure"));
+  EXPECT_NE(0, wal.remove());
+  EXPECT_TRUE(FileHelper::FileExists("data.wal.failed_directory"));
+}
+#endif
 
 TEST_F(WalFileTest, IdleWriterSyncsOnceAndReusesDurablePrefix) {
   ObservedWal wal("./data.wal.timer");
@@ -245,8 +293,12 @@ TEST_F(WalFileTest, ReopenedDirtyWalCanSyncWithTimerDisabled) {
   ASSERT_EQ(0, wal.close());
   ASSERT_EQ(0, wal.open(WalOptions{}));
   EXPECT_EQ(0u, wal.calls.load());
+  EXPECT_EQ(0u, wal.directory_calls);
   EXPECT_EQ(0, wal.sync(wal.last_sequence()));
   EXPECT_EQ(1u, wal.calls.load());
+#ifndef _WIN32
+  EXPECT_EQ(1u, wal.directory_calls);
+#endif
 }
 
 TEST_F(WalFileTest, ReadOnlyRejectsWritesAndPreservesRecords) {
