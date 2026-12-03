@@ -502,11 +502,10 @@ int IvfRabitqBuilder::build(IndexThreads::Pointer threads,
       return IndexError_NoMemory;
     }
   }
+  const bool document_ids =
+      params_.get_as_bool(PARAM_IVF_SEARCHER_DOCUMENT_IDS);
   const size_t slot_count =
-      holder
-          ? BuilderSlotCount(
-                *holder, params_.get_as_bool(PARAM_IVF_SEARCHER_DOCUMENT_IDS))
-          : 0;
+      holder ? BuilderSlotCount(*holder, document_ids) : 0;
   if (slot_count > UINT32_MAX) return IndexError_Overflow;
   IvfRabitqBuildData build_data;
   int ret = BuildIvfRabitqData(reformer_, holder, threads, {}, &build_data);
@@ -514,9 +513,11 @@ int IvfRabitqBuilder::build(IndexThreads::Pointer threads,
     return ret;
   }
 
-  if (slot_count > build_data.keys_buf.size()) {
-    ret = BuildDocumentSlotMapping(build_data.keys_buf.data(),
-                                   build_data.keys_buf.size(), slot_count,
+  const size_t count = build_data.keys_buf.size();
+  if (document_ids || slot_count > count) {
+    // A streaming holder may only reveal its count after iteration.
+    ret = BuildDocumentSlotMapping(build_data.keys_buf.data(), count,
+                                   slot_count ? slot_count : count,
                                    &build_data.mapping_buf);
     if (ret != 0) return ret;
   } else {

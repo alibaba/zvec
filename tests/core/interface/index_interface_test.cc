@@ -74,6 +74,82 @@ using namespace zvec::core_interface;
 
 namespace zvec::core {
 
+static ailego::Params NativeBuilderOptions(bool document_ids) {
+  ailego::Params options;
+  options.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "2");
+  options.set(PARAM_IVF_SEARCHER_DOCUMENT_IDS, document_ids);
+#if RABITQ_SUPPORTED
+  options.set(PARAM_IVF_RABITQ_NLIST, 2U);
+  options.set(PARAM_RABITQ_TOTAL_BITS, 4U);
+#endif
+#if DISKANN_SUPPORTED
+  options.set(PARAM_DISKANN_SEARCHER_DOCUMENT_IDS, document_ids);
+  options.set(PARAM_DISKANN_BUILDER_MAX_DEGREE, 8);
+  options.set(PARAM_DISKANN_BUILDER_LIST_SIZE, 16);
+  options.set(PARAM_DISKANN_BUILDER_MAX_PQ_CHUNK_NUM, 4);
+#endif
+  return options;
+}
+
+TEST(NativeBuilder, CompactDocumentKeysMustBeAPermutation) {
+  constexpr uint32_t dim = 64, count = 16;
+  IndexMeta meta(IndexMeta::DT_FP32, dim);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params{});
+  const auto options = NativeBuilderOptions(true);
+  std::vector<std::string> families{"IVF"};
+#if RABITQ_SUPPORTED
+  families.emplace_back("IvfRabitq");
+#endif
+#if DISKANN_SUPPORTED
+  families.emplace_back("DiskAnn");
+#endif
+  for (const auto &family : families) {
+    SCOPED_TRACE(family);
+    for (uint64_t first_key : {count - 1, 0U, count}) {
+      SCOPED_TRACE(first_key);
+      auto source =
+          std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dim);
+      for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t key = i ? count - 1 - i : first_key;
+        ASSERT_TRUE(
+            source->emplace(key, ailego::NumericalVector<float>(dim, i)));
+      }
+      const std::string path = "compact_document_keys." + family;
+      auto remove =
+          ailego::ScopeGuard::Make([&] { test_util::RemoveTestFiles(path); });
+      auto builder = IndexFactory::CreateBuilder(family + "Builder");
+      ASSERT_NE(nullptr, builder);
+      ASSERT_EQ(0, builder->init(meta, options));
+      auto dump = IndexFactory::CreateDumper("FileDumper");
+      ASSERT_EQ(0, dump->create(path));
+      const int ret = IndexBuilder::TrainBuildAndDump(builder, source, dump);
+      ASSERT_EQ(0, dump->close());
+      if (first_key != count - 1) {
+        EXPECT_EQ(IndexError_InvalidArgument, ret);
+        continue;
+      }
+      ASSERT_EQ(0, ret);
+      auto storage = IndexFactory::CreateStorage(
+          family == "DiskAnn" ? "FileReadStorage" : "MMapFileReadStorage");
+      ASSERT_EQ(0, storage->open(path, false));
+      auto reader = IndexFactory::CreateStreamer(family + "Streamer");
+      ASSERT_EQ(0, reader->init(meta, options));
+      ASSERT_EQ(0, reader->open(storage));
+      auto provider = reader->create_provider();
+      ASSERT_NE(nullptr, provider);
+      auto slots = provider->create_slot_iterator();
+      ASSERT_NE(nullptr, slots);
+      for (uint32_t row = 0; row < count; ++row) {
+        ASSERT_TRUE(slots->is_valid());
+        EXPECT_EQ(row, slots->key());
+        slots->next();
+      }
+      EXPECT_FALSE(slots->is_valid());
+      EXPECT_EQ(0, slots->status());
+    }
+  }
+}
+
 TEST(NativeBuilder, PostingReorderingPreservesExternalKeysAndVectors) {
   constexpr uint32_t dim = 64, count = 16;
   IndexMeta meta(IndexMeta::DT_FP32, dim);
@@ -147,19 +223,7 @@ TEST(NativeBuilder, PostingReorderingPreservesExternalKeysAndVectors) {
           ailego::ScopeGuard::Make([&] { test_util::RemoveTestFiles(path); });
       auto builder = IndexFactory::CreateBuilder(family + "Builder");
       ASSERT_NE(nullptr, builder);
-      ailego::Params options;
-      options.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "2");
-      options.set(PARAM_IVF_SEARCHER_DOCUMENT_IDS, document_ids);
-#if RABITQ_SUPPORTED
-      options.set(PARAM_IVF_RABITQ_NLIST, 2U);
-      options.set(PARAM_RABITQ_TOTAL_BITS, 4U);
-#endif
-#if DISKANN_SUPPORTED
-      options.set(PARAM_DISKANN_SEARCHER_DOCUMENT_IDS, document_ids);
-      options.set(PARAM_DISKANN_BUILDER_MAX_DEGREE, 8);
-      options.set(PARAM_DISKANN_BUILDER_LIST_SIZE, 16);
-      options.set(PARAM_DISKANN_BUILDER_MAX_PQ_CHUNK_NUM, 4);
-#endif
+      const auto options = NativeBuilderOptions(document_ids);
       ASSERT_EQ(0, builder->init(meta, options));
       auto dump = IndexFactory::CreateDumper("FileDumper");
       ASSERT_EQ(0, dump->create(path));

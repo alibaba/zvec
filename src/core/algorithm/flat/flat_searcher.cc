@@ -193,12 +193,14 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
     slot_positions_.resize(keys_count + 1);
     if (slots->fetch(0, slot_positions_.data(), slots->data_size()) !=
         slots->data_size())
-      return IndexError_ReadData;
+      return slots->read_error();
     if (slot_positions_.back() <= keys_count ||
         std::adjacent_find(slot_positions_.begin(), slot_positions_.end(),
                            std::greater_equal<uint32_t>()) !=
             slot_positions_.end())
       return IndexError_InvalidFormat;
+  } else if (cntr->has(FLAT_SEGMENT_SLOTS_SEG_ID)) {
+    return IndexError_ReadData;
   }
 
   keys_block_.reset();

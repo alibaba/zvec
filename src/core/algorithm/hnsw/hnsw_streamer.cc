@@ -1648,7 +1648,7 @@ int HnswStreamer::reserve_slots(uint32_t count, bool require_growth) {
   if (state_ != STATE_OPENED) return IndexError_NoReady;
   if (read_only_) return IndexError_Unsupported;
   prepare_write();
-  if (!shared_mutex_.try_lock_shared()) return IndexError_Unsupported;
+  if (!lock_for_add()) return IndexError_Unsupported;
   AILEGO_DEFER([&]() { shared_mutex_.unlock_shared(); });
   if (count == 0) return require_growth ? IndexError_InvalidArgument : 0;
   return entity_->add_vector_with_id(0, count - 1, nullptr, require_growth);

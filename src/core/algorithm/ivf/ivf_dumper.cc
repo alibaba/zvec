@@ -118,7 +118,8 @@ int IVFDumper::dump_container_segment(const IndexStorage::Pointer &container,
   return 0;
 }
 
-int IVFDumper::dump_inverted_vector_finished(size_t slot_count) {
+int IVFDumper::dump_inverted_vector_finished(size_t slot_count,
+                                             bool document_ids) {
   //! Dump Inverted Index Segment
   if (!block_.empty()) {
     int ret = this->dump_block();
@@ -188,7 +189,7 @@ int IVFDumper::dump_inverted_vector_finished(size_t slot_count) {
   //! Dump Mapping Segment
   {
     std::vector<uint32_t> mapping;
-    if (slot_count > keys_.size()) {
+    if (document_ids || slot_count > keys_.size()) {
       ret = BuildDocumentSlotMapping(keys_.data(), keys_.size(), slot_count,
                                      &mapping);
       ivf_check_error_code(ret);

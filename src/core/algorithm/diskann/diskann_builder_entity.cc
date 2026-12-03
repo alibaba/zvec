@@ -301,12 +301,13 @@ int DiskAnnBuilderEntity::dump_dummy_segment(
 }
 
 int DiskAnnBuilderEntity::dump_keys(const IndexDumper::Pointer &dumper,
-                                    size_t slot_count) const try {
+                                    size_t slot_count, bool document_ids) const
+    try {
   if (slot_count > UINT32_MAX) return IndexError_Overflow;
   std::vector<diskann_id_t> mapping;
   const auto *keys =
       reinterpret_cast<const diskann_key_t *>(keys_buffer_.data());
-  if (slot_count > doc_cnt()) {
+  if (document_ids || slot_count > doc_cnt()) {
     int ret = BuildDocumentSlotMapping(keys, doc_cnt(), slot_count, &mapping);
     if (ret != 0) return ret;
   } else {
@@ -609,7 +610,8 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
     return ret;
   }
 
-  ret = dump_keys(dumper, BuilderSlotCount(*holder, document_ids));
+  ret =
+      dump_keys(dumper, BuilderSlotCount(*holder, document_ids), document_ids);
   if (ret != 0) {
     LOG_ERROR("Dump key mapping segment failed");
 

@@ -60,7 +60,8 @@ class DiskAnnBuilderEntity : public DiskAnnEntity {
   int dump_dummy_segment(const IndexDumper::Pointer &dumper) const;
   int dump_pq_meta_segment(const IndexDumper::Pointer &dumper) const;
   int dump_pq_data_segment(const IndexDumper::Pointer &dumper) const;
-  int dump_keys(const IndexDumper::Pointer &dumper, size_t slot_count) const;
+  int dump_keys(const IndexDumper::Pointer &dumper, size_t slot_count,
+                bool document_ids) const;
   int dump_entrypoint_segment(const IndexDumper::Pointer &dumper) const;
 
   // Keeps the storage behind borrowed vector pointers alive until

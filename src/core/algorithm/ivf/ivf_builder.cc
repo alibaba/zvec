@@ -976,7 +976,8 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
     }
   }
 
-  ret = ivf_dumper->dump_inverted_vector_finished(slot_count());
+  ret = ivf_dumper->dump_inverted_vector_finished(
+      slot_count(), params_.get_as_bool(PARAM_IVF_SEARCHER_DOCUMENT_IDS));
   ivf_check_error_code(ret);
 
   ret = ivf_dumper->dump_quantizer_params(quantizers_);

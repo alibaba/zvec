@@ -38,9 +38,13 @@ inline bool StreamerKeyModeMatches(const IndexMeta &meta,
   // Older files may carry no record of the addressing mode.
   if (!params.has(option)) return true;
   bool stored;
-  if (params.get(option, &stored) && stored == mapped) return true;
-  LOG_ERROR("Stored streamer mode does not match %s=%d", option.c_str(),
-            mapped);
+  if (!params.get(option, &stored)) {
+    LOG_ERROR("Invalid stored streamer option %s", option.c_str());
+    return false;
+  }
+  if (stored == mapped) return true;
+  LOG_ERROR("Reopen this index with %s=%s (requested %s)", option.c_str(),
+            stored ? "true" : "false", mapped ? "true" : "false");
   return false;
 }
 
