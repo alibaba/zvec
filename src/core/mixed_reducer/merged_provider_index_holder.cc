@@ -132,15 +132,12 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
   }
 
   const void *data() const override {
-    // Consumers may read one record more than once before next(). Keep the
-    // failure placeholder stable too, even though fail() invalidates us.
+    // A valid row remains readable until next(), even if a different
+    // iterator reports an error in the meantime.
     if (data_prepared_) {
       return data_;
     }
-    if (!this->is_valid()) {
-      return nullptr;
-    }
-    return data_prepared_ ? data_ : prepare_data();
+    return this->is_valid() ? data_ : nullptr;
   }
 
   bool is_valid() const override {
@@ -155,9 +152,8 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
       data_prepared_ = true;
       return true;
     }
-    // The BP path can exhaust its workspace while reading or decoding a row.
-    // Resolve those errors before declaring the row valid for training.
-    return !owner_->prefer_ordinal_reads_ || prepare_data() != nullptr;
+    // Read and decode before reporting a valid row in either storage mode.
+    return prepare_data() != nullptr;
   }
 
   int status() const override {
@@ -294,20 +290,7 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
     LOG_ERROR("%s, source=%zu ordinal=%zu ret=%d", message, source_index_,
               source_ordinal_, status);
     owner_->set_status(status);
-    if (owner_->prefer_ordinal_reads_) return nullptr;
-
-    // Existing IndexHolder consumers expect a valid pointer after data(). Give
-    // them one safe value for the current call; the shared status makes all
-    // subsequent is_valid() checks false and the reducer returns the error.
-    try {
-      reverted_.reserve(owner_->element_size());
-      reverted_.value.assign(owner_->element_size(), 0);
-      data_ = reverted_.value.data();
-    } catch (const std::bad_alloc &) {
-      data_ = nullptr;
-    }
-    data_prepared_ = true;
-    return data_;
+    return nullptr;
   }
 
   MergedProviderIndexHolder *owner_{nullptr};

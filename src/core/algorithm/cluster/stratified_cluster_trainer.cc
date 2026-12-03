@@ -201,6 +201,8 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
   // must propagate, rather than retrying an already consumed holder.
   if (result == IndexError_NotImplemented) {
     IndexFeatures::Pointer features;
+    auto iter = holder->create_iterator();
+    if (!iter) return IndexError_Runtime;
     if (train_sample_count > 0) {
       LOG_INFO(
           "Train sampling, SampleCount=%u, SampleRatio=%f, HolderCount=%lu, "
@@ -214,9 +216,11 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
                                ? train_sample_count
                                : holder->count();
       sampler->reserve(pre_reserve);
-      for (auto iter = holder->create_iterator(); iter && iter->is_valid();
-           iter->next()) {
-        sampler->emplace(iter->data());
+      for (; iter->is_valid(); iter->next()) {
+        const void *data = iter->data();
+        if (int status = iter->status(); status != 0) return status;
+        if (!data) return IndexError_ReadData;
+        sampler->emplace(data);
       }
       features = sampler;
     } else {
@@ -231,13 +235,18 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
       if (holder->count() != static_cast<size_t>(-1)) {
         no_sampler->reserve(holder->count());
       }
-      for (auto iter = holder->create_iterator(); iter && iter->is_valid();
-           iter->next()) {
-        no_sampler->emplace(iter->data());
+      for (; iter->is_valid(); iter->next()) {
+        const void *data = iter->data();
+        if (int status = iter->status(); status != 0) return status;
+        if (!data) return IndexError_ReadData;
+        no_sampler->emplace(data);
       }
 
       features = no_sampler;
     }
+
+    if (int status = iter->status(); status != 0) return status;
+    iter.reset();
 
     // A requested sample may exceed the corpus, and an iterator's size may be
     // unknown until it has been consumed. Report the actual training input.

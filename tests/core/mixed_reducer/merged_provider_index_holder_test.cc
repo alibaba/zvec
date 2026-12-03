@@ -876,9 +876,7 @@ TEST(MergedProviderIndexHolderTest,
                      IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension)));
     ASSERT_EQ(0, reducer.feed_streamer_with_reformer(source, nullptr));
     EXPECT_EQ(IndexError_ReadData, reducer.reduce({}));
-    // Optimized input rejects the failed row during validity checks. The
-    // ordinary path keeps its existing placeholder for the same failure.
-    EXPECT_EQ(prefer_ordinal_reads ? 1u : 2u, converter->rows_seen);
+    EXPECT_EQ(1u, converter->rows_seen);
     EXPECT_EQ(0u, builder->train_calls);
   }
 }
@@ -961,10 +959,9 @@ TEST(MergedProviderIndexHolderTest, QuantizerDecodeFailuresPropagate) {
         quantizer->fail = !short_output;
         quantizer->short_output = short_output;
         iter->next();
-        const void *placeholder = iter->data();
-        ASSERT_NE(nullptr, placeholder);
-        EXPECT_EQ(placeholder, iter->data());
         EXPECT_FALSE(iter->is_valid());
+        EXPECT_EQ(nullptr, iter->data());
+        EXPECT_EQ(error, iter->status());
       }
       EXPECT_EQ(error, holder.status());
     }
@@ -985,7 +982,7 @@ TEST(MergedProviderIndexHolderTest, RejectsQuantizerMetaMismatch) {
   }
 }
 
-TEST(MergedProviderIndexHolderTest, FailedReadKeepsRepeatedDataCallsSafe) {
+TEST(MergedProviderIndexHolderTest, ExposesOnlySuccessfullyReadRows) {
   auto source = MakeSource(MakeStreamer({{0, 0.0F}, {1, 1.0F}}));
   auto reformer = std::make_shared<ReadFailureReformer>();
   source.reformer = reformer;
@@ -996,16 +993,15 @@ TEST(MergedProviderIndexHolderTest, FailedReadKeepsRepeatedDataCallsSafe) {
   auto iter = holder.create_iterator();
   ASSERT_NE(nullptr, iter);
   ASSERT_TRUE(iter->is_valid());
-  reformer->fail = true;
   const void *data = iter->data();
   ASSERT_NE(nullptr, data);
+  reformer->fail = true;
+  reformer->failed_value = 1.0F;
+  EXPECT_EQ(data, iter->data());
+  iter->next();
   EXPECT_FALSE(iter->is_valid());
   EXPECT_EQ(IndexError_ReadData, holder.status());
-  EXPECT_EQ(
-      std::string(holder.element_size(), 0),
-      std::string(static_cast<const char *>(data), holder.element_size()));
-  EXPECT_EQ(data, iter->data());
-  // An error remains terminal even though the current pointer stays safe.
+  EXPECT_EQ(nullptr, iter->data());
   iter->next();
   EXPECT_FALSE(iter->is_valid());
   EXPECT_EQ(nullptr, holder.create_iterator());
