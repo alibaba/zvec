@@ -452,9 +452,13 @@ Status InvertedColumnIndexer::seal() {
       return status;
     }
     size_t stored_prefixes = 0;
-    cache = InvertedRangeCache::Build(ctx_, cf_ranges_, max_id_.load(),
-                                      null_bitmap_.bitmap());
-    if (!cache) {
+    status = InvertedRangeCache::Build(ctx_, cf_ranges_, max_id_.load(),
+                                       null_bitmap_.bitmap(), &cache);
+    if (!status.ok()) {
+      if (status.code() != StatusCode::NOT_SUPPORTED) {
+        LOG_WARN("Failed to build range prefixes for %s: %s", id().c_str(),
+                 status.c_str());
+      }
       seal_value = InvertedRangeCache::kNoCacheSealValue;
     } else if (auto stored = cache->store(ctx_, cf_cdf_, field_.name());
                stored.ok()) {

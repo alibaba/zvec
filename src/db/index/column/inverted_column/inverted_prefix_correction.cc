@@ -284,9 +284,9 @@ bool InvertedPrefixCorrection::merge_docids(const char *data, size_t size,
 }
 
 
-bool InvertedPrefixCorrection::finish() {
+Status InvertedPrefixCorrection::finish() {
   if (!active_) {
-    return true;
+    return Status::OK();
   }
   roaring_array_t *array = &bitmap_->high_low_container;
   const uint64_t *words = array_words_;
@@ -314,7 +314,8 @@ bool InvertedPrefixCorrection::finish() {
       array_container_s *target =
           array_container_create_given_capacity(cardinality);
       if (!target) {
-        return false;
+        return Status::InternalError(
+            "Failed to allocate prefix array container");
       }
       target->cardinality = static_cast<int32_t>(bitset_extract_setbits_uint16(
           bits->words, kBitsetWords, target->array, 0));
@@ -352,7 +353,7 @@ bool InvertedPrefixCorrection::finish() {
   }
   array_words_ = nullptr;
   active_ = false;
-  return true;
+  return Status::OK();
 }
 
 

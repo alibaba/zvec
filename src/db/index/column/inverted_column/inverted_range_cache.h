@@ -83,10 +83,11 @@ class InvertedRangeCache {
     void prepare_layout();
   };
 
-  // Returns no cache when source buckets cannot safely support prefix plans.
-  static std::unique_ptr<InvertedRangeCache> Build(
-      RocksdbContext &context, rocksdb::ColumnFamilyHandle *ranges,
-      uint32_t max_id, const roaring_bitmap_t *null_bitmap);
+  // Returns NotSupported when source buckets cannot support prefix plans.
+  static Status Build(RocksdbContext &context,
+                      rocksdb::ColumnFamilyHandle *ranges, uint32_t max_id,
+                      const roaring_bitmap_t *null_bitmap,
+                      std::unique_ptr<InvertedRangeCache> *out);
 
 
   // Persist the cache in CDF under keys reserved for this field's prefixes.
@@ -96,10 +97,10 @@ class InvertedRangeCache {
                         const std::string &field) const;
 
 
-  static std::unique_ptr<InvertedRangeCache> Load(
-      RocksdbContext &context, rocksdb::ColumnFamilyHandle *cdf,
-      const std::string &field, uint32_t max_id,
-      const roaring_bitmap_t *null_bitmap);
+  static Status Load(RocksdbContext &context, rocksdb::ColumnFamilyHandle *cdf,
+                     const std::string &field, uint32_t max_id,
+                     const roaring_bitmap_t *null_bitmap,
+                     std::unique_ptr<InvertedRangeCache> *out);
 
 
   static rocksdb::Status Delete(rocksdb::WriteBatch &batch,

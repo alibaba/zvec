@@ -480,8 +480,8 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
       if (correction->merge(value.data(), value.size(), subtract)) {
         return Status::OK();
       }
-      if (!correction->finish()) {
-        return Status::InternalError();
+      if (auto status = correction->finish(); !status.ok()) {
+        return status;
       }
       correction.reset();
     }
@@ -570,8 +570,10 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
     }
   }
 
-  if (correction && !correction->finish()) {
-    return tl::make_unexpected(Status::InternalError());
+  if (correction) {
+    if (auto status = correction->finish(); !status.ok()) {
+      return tl::make_unexpected(status);
+    }
   }
   // An exact cached boundary needs only a bitmap copy. Repair cardinality
   // only when lazy OR was used.

@@ -110,18 +110,20 @@ void InvertedRangeCache::Prefix::prepare_layout() {
 }
 
 
-std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Build(
-    RocksdbContext &context, rocksdb::ColumnFamilyHandle *ranges,
-    uint32_t max_id, const roaring_bitmap_t *null_bitmap) {
+Status InvertedRangeCache::Build(RocksdbContext &context,
+                                 rocksdb::ColumnFamilyHandle *ranges,
+                                 uint32_t max_id,
+                                 const roaring_bitmap_t *null_bitmap,
+                                 std::unique_ptr<InvertedRangeCache> *out) {
   if (!ranges) {
-    return nullptr;
+    return Status::NotSupported("Range column family is unavailable");
   }
   const uint64_t domain = uint64_t(max_id) + 1;
   const uint64_t null_count =
       null_bitmap ? roaring_bitmap_get_cardinality(null_bitmap) : 0;
   if (null_count > domain ||
       (null_count && roaring_bitmap_maximum(null_bitmap) > max_id)) {
-    return nullptr;
+    return Status::InternalError("NULL DocIDs exceed the range cache domain");
   }
   auto cache = std::make_unique<InvertedRangeCache>();
   rocksdb::ReadOptions options = context.read_opts_;
@@ -132,19 +134,23 @@ std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Build(
   InvertedRangePostingReader reader;
   for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
     Bucket bucket;
-    if (!decode_bucket(iter->key().ToString(), bucket) ||
-        (!cache->buckets.empty() &&
-         !before(cache->buckets.back().end, bucket.begin))) {
-      return nullptr;
+    if (!decode_bucket(iter->key().ToString(), bucket)) {
+      return Status::InternalError("Invalid range bucket key");
+    }
+    if (!cache->buckets.empty() &&
+        !before(cache->buckets.back().end, bucket.begin)) {
+      return Status::NotSupported("Range buckets are out of order");
     }
     const auto value = iter->value();
-    BitmapPtr bitmap(reader.deserialize(value.data(), value.size()));
-    if (!bitmap) {
-      return nullptr;
+    roaring_bitmap_t *decoded = nullptr;
+    auto status = reader.deserialize(value.data(), value.size(), &decoded);
+    if (!status.ok()) {
+      return status;
     }
+    BitmapPtr bitmap(decoded);
     const uint64_t cardinality = roaring_bitmap_get_cardinality(bitmap.get());
     if (cardinality > domain - null_count - cache->total_cardinality) {
-      return nullptr;
+      return Status::InternalError("Range postings exceed the DocID domain");
     }
     cache->total_cardinality += cardinality;
     bucket.cumulative_cardinality = cache->total_cardinality;
@@ -155,17 +161,20 @@ std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Build(
     bucket.cumulative_decode_work = decode_work;
     cache->buckets.push_back(std::move(bucket));
   }
+  if (auto status = iter->status(); !status.ok()) {
+    return Status::InternalError("Failed to read range buckets: ",
+                                 status.ToString());
+  }
   // Complement plans require a complete DocID domain with NULLs excluded.
-  if (!iter->status().ok() || cache->buckets.size() < 2 ||
-      !cache->total_cardinality ||
+  if (cache->buckets.size() < 2 || !cache->total_cardinality ||
       cache->total_cardinality + null_count != domain) {
-    return nullptr;
+    return Status::NotSupported("Range buckets do not cover the DocID domain");
   }
 
   cache->prefixes.reserve(kQuantiles - 1);
   BitmapPtr cumulative(roaring_bitmap_create());
   if (!cumulative) {
-    return nullptr;
+    return Status::InternalError("Failed to allocate cumulative range bitmap");
   }
   size_t bucket_index = 0;
   unsigned quantile = 1;
@@ -175,13 +184,15 @@ std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Build(
   for (iter->SeekToFirst(); iter->Valid(); iter->Next(), ++bucket_index) {
     if (bucket_index >= cache->buckets.size() ||
         iter->key() != cache->buckets[bucket_index].key) {
-      return nullptr;
+      return Status::InternalError("Range bucket changed during prefix build");
     }
     const auto value = iter->value();
-    BitmapPtr bitmap(reader.deserialize(value.data(), value.size()));
-    if (!bitmap) {
-      return nullptr;
+    roaring_bitmap_t *decoded = nullptr;
+    auto status = reader.deserialize(value.data(), value.size(), &decoded);
+    if (!status.ok()) {
+      return status;
     }
+    BitmapPtr bitmap(decoded);
     roaring_bitmap_or_inplace(cumulative.get(), bitmap.get());
     const uint64_t cardinality =
         cache->buckets[bucket_index].cumulative_cardinality;
@@ -198,7 +209,7 @@ std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Build(
     }
     BitmapPtr prefix(roaring_bitmap_copy(cumulative.get()));
     if (!prefix) {
-      return nullptr;
+      return Status::InternalError("Failed to copy range prefix bitmap");
     }
     roaring_bitmap_run_optimize(prefix.get());
     roaring_bitmap_shrink_to_fit(prefix.get());
@@ -207,15 +218,23 @@ std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Build(
         {bucket_index + 1, std::move(prefix), copy_bytes});
     cache->prefixes.back().prepare_layout();
   }
-  if (!iter->status().ok() || bucket_index != cache->buckets.size() ||
-      cache->prefixes.empty() ||
+  if (auto status = iter->status(); !status.ok()) {
+    return Status::InternalError("Failed to read range buckets: ",
+                                 status.ToString());
+  }
+  if (bucket_index != cache->buckets.size() ||
       roaring_bitmap_get_cardinality(cumulative.get()) !=
           cache->total_cardinality ||
       roaring_bitmap_maximum(cumulative.get()) > max_id ||
       (null_count && roaring_bitmap_intersect(cumulative.get(), null_bitmap))) {
-    return nullptr;
+    return Status::InternalError(
+        "Range postings do not match the DocID domain");
   }
-  return cache;
+  if (cache->prefixes.empty()) {
+    return Status::NotSupported("Range buckets have no cacheable prefix");
+  }
+  *out = std::move(cache);
+  return Status::OK();
 }
 
 
@@ -249,34 +268,38 @@ rocksdb::Status InvertedRangeCache::store(RocksdbContext &context,
 }
 
 
-std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Load(
-    RocksdbContext &context, rocksdb::ColumnFamilyHandle *cdf,
-    const std::string &field, uint32_t max_id,
-    const roaring_bitmap_t *null_bitmap) {
+Status InvertedRangeCache::Load(RocksdbContext &context,
+                                rocksdb::ColumnFamilyHandle *cdf,
+                                const std::string &field, uint32_t max_id,
+                                const roaring_bitmap_t *null_bitmap,
+                                std::unique_ptr<InvertedRangeCache> *out) {
   rocksdb::ReadOptions options = context.read_opts_;
   options.fill_cache = false;
   const auto key_prefix = field + kPrefixNamespace;
   rocksdb::PinnableSlice metadata;
-  if (!context.db_->Get(options, cdf, key_prefix + kMetadataSuffix, &metadata)
-           .ok()) {
-    return nullptr;
+  auto read_status =
+      context.db_->Get(options, cdf, key_prefix + kMetadataSuffix, &metadata);
+  if (!read_status.ok()) {
+    return Status::InternalError("Failed to read range prefix metadata: ",
+                                 read_status.ToString());
   }
   std::string_view input(metadata.data(), metadata.size());
   if (input.substr(0, kMetadataVersion.size()) != kMetadataVersion) {
-    return nullptr;
+    return Status::InternalError("Invalid range prefix metadata version");
   }
   input.remove_prefix(kMetadataVersion.size());
   uint64_t bucket_count;
   if (!take_number(input, bucket_count) || bucket_count < 2 ||
       bucket_count > input.size() / (3 * sizeof(uint64_t))) {
-    return nullptr;
+    return Status::InternalError("Invalid range prefix bucket count");
   }
 
   const uint64_t domain = uint64_t(max_id) + 1;
   const uint64_t null_count = roaring_bitmap_get_cardinality(null_bitmap);
   if (null_count >= domain ||
       (null_count && roaring_bitmap_maximum(null_bitmap) > max_id)) {
-    return nullptr;
+    return Status::InternalError(
+        "Invalid DocID domain for stored range prefixes");
   }
   auto cache = std::make_unique<InvertedRangeCache>();
   cache->buckets.reserve(bucket_count);
@@ -293,21 +316,22 @@ std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Load(
         bucket.cumulative_cardinality <= previous_cardinality ||
         bucket.cumulative_cardinality > domain - null_count ||
         bucket.cumulative_decode_work <= previous_work) {
-      return nullptr;
+      return Status::InternalError("Invalid range prefix bucket metadata");
     }
     previous_cardinality = bucket.cumulative_cardinality;
     previous_work = bucket.cumulative_decode_work;
     cache->buckets.push_back(std::move(bucket));
   }
   if (previous_cardinality != domain - null_count) {
-    return nullptr;
+    return Status::InternalError(
+        "Stored range buckets do not cover the DocID domain");
   }
   cache->total_cardinality = previous_cardinality;
 
   uint32_t prefix_count;
   if (!take_number(input, prefix_count) || !prefix_count ||
       prefix_count >= kQuantiles) {
-    return nullptr;
+    return Status::InternalError("Invalid range prefix count");
   }
   cache->prefixes.reserve(prefix_count);
   uint64_t previous_end = 0;
@@ -316,37 +340,43 @@ std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Load(
     uint64_t end;
     if (!take_number(input, end) || end <= previous_end ||
         end >= bucket_count) {
-      return nullptr;
+      return Status::InternalError("Invalid range prefix boundary");
     }
     previous_end = end;
     const auto &bucket = cache->buckets[end - 1];
     Prefix prefix;
     prefix.end_bucket = end;
     rocksdb::PinnableSlice value;
-    const auto status =
+    read_status =
         context.db_->Get(options, cdf, prefix_key(key_prefix, i), &value);
-    if (!status.ok() || !value.size()) {
-      return nullptr;
+    if (!read_status.ok()) {
+      return Status::InternalError("Failed to read range prefix bitmap: ",
+                                   read_status.ToString());
     }
-    prefix.bitmap.reset(
-        reader.deserialize_portable(value.data(), value.size(), true));
+    roaring_bitmap_t *decoded = nullptr;
+    auto status =
+        reader.deserialize_portable(value.data(), value.size(), &decoded, true);
+    if (!status.ok()) {
+      return status;
+    }
+    prefix.bitmap.reset(decoded);
     const char *validation_error = nullptr;
-    if (!prefix.bitmap ||
-        !roaring_bitmap_internal_validate(prefix.bitmap.get(),
+    if (!roaring_bitmap_internal_validate(prefix.bitmap.get(),
                                           &validation_error) ||
         roaring_bitmap_get_cardinality(prefix.bitmap.get()) !=
             bucket.cumulative_cardinality ||
         roaring_bitmap_maximum(prefix.bitmap.get()) > max_id) {
-      return nullptr;
+      return Status::InternalError("Invalid stored range prefix bitmap");
     }
     prefix.copy_bytes = value.size();
     prefix.prepare_layout();
     cache->prefixes.push_back(std::move(prefix));
   }
   if (!input.empty()) {
-    return nullptr;
+    return Status::InternalError("Trailing data in range prefix metadata");
   }
-  return cache;
+  *out = std::move(cache);
+  return Status::OK();
 }
 
 

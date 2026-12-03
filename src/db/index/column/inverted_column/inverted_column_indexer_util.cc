@@ -119,14 +119,20 @@ Status InvertedColumnIndexer::open() {
     if (enable_range_optimization_) {
       if (value == "sealed") {
         // Legacy indexes lack prefix records, including on read-only opens.
-        range_cache_ = InvertedRangeCache::Build(
-            ctx_, cf_ranges_, max_id_.load(), null_bitmap_.bitmap());
+        auto status =
+            InvertedRangeCache::Build(ctx_, cf_ranges_, max_id_.load(),
+                                      null_bitmap_.bitmap(), &range_cache_);
+        if (!status.ok() && status.code() != StatusCode::NOT_SUPPORTED) {
+          LOG_WARN("Failed to rebuild range prefixes for %s: %s", id().c_str(),
+                   status.c_str());
+        }
       } else if (value == InvertedRangeCache::kStoredSealValue) {
-        range_cache_ =
-            InvertedRangeCache::Load(ctx_, cf_cdf_, field_.name(),
-                                     max_id_.load(), null_bitmap_.bitmap());
-        if (!range_cache_) {
-          LOG_WARN("Could not load stored range prefixes for %s", id().c_str());
+        auto status = InvertedRangeCache::Load(
+            ctx_, cf_cdf_, field_.name(), max_id_.load(), null_bitmap_.bitmap(),
+            &range_cache_);
+        if (!status.ok()) {
+          LOG_WARN("Failed to load stored range prefixes for %s: %s",
+                   id().c_str(), status.c_str());
         }
       }
     }

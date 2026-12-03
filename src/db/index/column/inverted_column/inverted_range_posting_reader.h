@@ -43,10 +43,11 @@ class InvertedRangePostingReader {
       delete;
 
 
-  roaring_bitmap_t *deserialize_portable(const char *data, size_t size,
-                                         bool require_exact_size = false) {
+  Status deserialize_portable(const char *data, size_t size,
+                              roaring_bitmap_t **bitmap,
+                              bool require_exact_size = false) {
     if (!data || size < sizeof(uint32_t)) {
-      return nullptr;
+      return Status::InternalError("Incomplete portable range bitmap");
     }
     uint32_t cookie;
     std::memcpy(&cookie, data, sizeof(cookie));
@@ -55,17 +56,18 @@ class InvertedRangePostingReader {
     const size_t keys_offset =
         (cookie & 0xffff) == 12347 ? 4 + ((cookie >> 16) + 8) / 8 : 8;
     if (keys_offset > size) {
-      return nullptr;
+      return Status::InternalError("Invalid portable range bitmap header");
     }
     if (reinterpret_cast<uintptr_t>(data + keys_offset) % alignof(uint16_t)) {
       if (size == SIZE_MAX) {
-        return nullptr;
+        return Status::InvalidArgument("Range bitmap size overflows");
       }
       if (aligned_capacity_ < size + 1) {
         auto *buffer =
             static_cast<char *>(roaring_realloc(aligned_buffer_, size + 1));
         if (!buffer) {
-          return nullptr;
+          return Status::InternalError(
+              "Failed to allocate range bitmap buffer");
         }
         aligned_buffer_ = buffer;
         aligned_capacity_ = size + 1;
@@ -76,29 +78,37 @@ class InvertedRangePostingReader {
     }
     if (require_exact_size &&
         roaring_bitmap_portable_deserialize_size(data, size) != size) {
-      return nullptr;
+      return Status::InternalError("Invalid portable range bitmap size");
     }
-    return roaring_bitmap_portable_deserialize_safe(data, size);
+    auto *decoded = roaring_bitmap_portable_deserialize_safe(data, size);
+    if (!decoded) {
+      return Status::InternalError(
+          "Failed to deserialize portable range bitmap");
+    }
+    *bitmap = decoded;
+    return Status::OK();
   }
 
 
-  roaring_bitmap_t *deserialize(const char *data, size_t size) {
+  Status deserialize(const char *data, size_t size, roaring_bitmap_t **bitmap) {
     if (!data || !size) {
-      return nullptr;
+      return Status::InvalidArgument("Empty range posting");
     }
     const auto header = static_cast<unsigned char>(data[0]);
     if (!header) {
-      return deserialize_portable(data + 1, size - 1);
+      return deserialize_portable(data + 1, size - 1, bitmap);
     }
     if (!valid_docid_list(header, size)) {
-      return nullptr;
+      return Status::InternalError("Invalid range posting DocID list");
     }
 
-    auto *bitmap = roaring_bitmap_create();
-    if (bitmap) {
-      merge_docid_list(data, header, bitmap, false);
+    auto *decoded = roaring_bitmap_create();
+    if (!decoded) {
+      return Status::InternalError("Failed to allocate range posting bitmap");
     }
-    return bitmap;
+    merge_docid_list(data, header, decoded, false);
+    *bitmap = decoded;
+    return Status::OK();
   }
 
 
@@ -116,11 +126,13 @@ class InvertedRangePostingReader {
       return Status::OK();
     }
 
-    std::unique_ptr<roaring_bitmap_t, decltype(&roaring_bitmap_free)> posting(
-        deserialize_portable(data + 1, size - 1), roaring_bitmap_free);
-    if (!posting) {
-      return Status::InternalError();
+    roaring_bitmap_t *decoded = nullptr;
+    auto status = deserialize_portable(data + 1, size - 1, &decoded);
+    if (!status.ok()) {
+      return status;
     }
+    std::unique_ptr<roaring_bitmap_t, decltype(&roaring_bitmap_free)> posting(
+        decoded, roaring_bitmap_free);
     if (subtract) {
       roaring_bitmap_andnot_inplace(bitmap, posting.get());
     } else {

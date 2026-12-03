@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <roaring/roaring.h>
+#include <zvec/db/status.h>
 
 
 namespace zvec {
@@ -46,7 +47,7 @@ class InvertedPrefixCorrection {
   bool merge(const char *data, size_t size, bool subtract);
 
 
-  bool finish();
+  Status finish();
 
  private:
   bool merge_portable(const char *data, size_t size, bool subtract);

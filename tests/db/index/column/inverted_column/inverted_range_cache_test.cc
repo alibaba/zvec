@@ -714,11 +714,17 @@ TEST_F(InvertedRangeCacheTest, BinaryStringsKeepRangeSemantics) {
 
 TEST_F(InvertedRangeCacheTest, SparseDocidsDoNotEnableNewComplementPlans) {
   create();
-  for (int32_t id = 0; id < 8000; id += 2) {
+  constexpr int32_t kMaxDocId = 7998;
+  for (int32_t id = 0; id <= kMaxDocId; id += 2) {
     ASSERT_TRUE(column_->insert(id, Raw(id)).ok());
   }
   ASSERT_TRUE(column_->seal().ok());
   EXPECT_EQ(cached_range(column_), nullptr);
+  std::unique_ptr<InvertedRangeCache> cache;
+  const auto status = InvertedRangeCache::Build(
+      context_, context_.get_cf("value$RANGES"), kMaxDocId, nullptr, &cache);
+  EXPECT_EQ(status.code(), StatusCode::NOT_SUPPORTED);
+  EXPECT_EQ(cache, nullptr);
   auto result = column_->search(Raw(1000), CompareOp::LT);
   ASSERT_NE(result, nullptr);
   EXPECT_EQ(result->count(), 500);
