@@ -116,15 +116,14 @@ Status InvertedColumnIndexer::open() {
   s = ctx_.db_->Get(ctx_.read_opts_, key_sealed(), &value);
   if (s.ok()) {
     read_only_ = true;
-    if (enable_range_optimization_ &&
-        value != InvertedRangeCache::kNoCacheSealValue) {
+    if (enable_range_optimization_) {
       if (value == "sealed") {
         // Legacy indexes lack prefix records, including on read-only opens.
         range_cache_ = InvertedRangeCache::Build(
             ctx_, cf_ranges_, max_id_.load(), null_bitmap_.bitmap());
-      } else {
+      } else if (value == InvertedRangeCache::kStoredSealValue) {
         range_cache_ =
-            InvertedRangeCache::Load(ctx_, cf_cdf_, field_.name(), value,
+            InvertedRangeCache::Load(ctx_, cf_cdf_, field_.name(),
                                      max_id_.load(), null_bitmap_.bitmap());
         if (!range_cache_) {
           LOG_WARN("Could not load stored range prefixes for %s", id().c_str());
@@ -206,9 +205,6 @@ Status InvertedColumnIndexer::drop_storage() {
     rs = batch.Delete(cf_cdf_, field_.name());
     if (rs.ok()) {
       rs = InvertedRangeCache::Delete(batch, cf_cdf_, field_.name());
-    }
-    if (rs.ok()) {
-      rs = InvertedRangeCache::DeleteLegacy(batch, field_.name());
     }
   }
   if (rs.ok()) {

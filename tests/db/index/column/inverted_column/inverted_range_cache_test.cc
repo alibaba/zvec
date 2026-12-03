@@ -106,6 +106,9 @@ class ReadCounter : public rocksdb::StackableDB {
 };
 
 
+}  // namespace
+
+
 class InvertedRangeCacheTest : public testing::Test {
  protected:
   void SetUp() override {
@@ -213,6 +216,12 @@ class InvertedRangeCacheTest : public testing::Test {
     }
   }
 
+  const InvertedRangeCache *cached_range(
+      const InvertedColumnIndexer::Ptr &column) const {
+    return column->range_cache();
+  }
+
+
   std::string path_;
   FieldSchema field_;
   RocksdbContext context_;
@@ -220,13 +229,15 @@ class InvertedRangeCacheTest : public testing::Test {
 };
 
 
+namespace {
+
 TEST_F(InvertedRangeCacheTest,
        PersistsSixteenthsAndLoadsThemWhenReopenedReadOnly) {
   create();
   auto data = values();
-  ASSERT_EQ(column_->range_cache(), nullptr);
+  ASSERT_EQ(cached_range(column_), nullptr);
   ASSERT_TRUE(column_->seal().ok());
-  const auto *cache = column_->range_cache();
+  const auto *cache = cached_range(column_);
   ASSERT_NE(cache, nullptr);
   ASSERT_EQ(cache->prefixes.size(), 15);
   std::vector<int32_t> bounds{-5000, -1, 0, 1, 5000};
@@ -249,12 +260,10 @@ TEST_F(InvertedRangeCacheTest,
   EXPECT_FALSE(value.empty());
   EXPECT_TRUE(context_.db_->Get({}, cdf, "value$PREFIX$o", &value).ok());
   EXPECT_TRUE(context_.db_->Get({}, cdf, "value$PREFIX$meta", &value).ok());
-  EXPECT_TRUE(
-      context_.db_->Get({}, "value$ZVEC$RANGE_PREFIX$a", &value).IsNotFound());
   verify(data, bounds, Raw);
   reopen();
-  ASSERT_NE(column_->range_cache(), nullptr);
-  ASSERT_EQ(column_->range_cache()->prefixes.size(), 15);
+  ASSERT_NE(cached_range(column_), nullptr);
+  ASSERT_EQ(cached_range(column_)->prefixes.size(), 15);
   verify(data, bounds, Raw);
 }
 
@@ -267,7 +276,7 @@ TEST_F(InvertedRangeCacheTest, CompactRunsSupportSubtractAndComplementPlans) {
     ASSERT_TRUE(column_->insert(id, Raw(id)).ok());
   }
   ASSERT_TRUE(column_->seal().ok());
-  const auto *cache = column_->range_cache();
+  const auto *cache = cached_range(column_);
   ASSERT_NE(cache, nullptr);
   ASSERT_GT(cache->prefixes.size(), 1);
   ASSERT_TRUE(cache->prefixes[1].runs_only);
@@ -279,7 +288,7 @@ TEST_F(InvertedRangeCacheTest, CompactRunsSupportSubtractAndComplementPlans) {
   }
   verify(data, {bound - 1, bound, bound + 1, 90000}, Raw);
   reopen();
-  ASSERT_TRUE(column_->range_cache()->prefixes[1].runs_only);
+  ASSERT_TRUE(cached_range(column_)->prefixes[1].runs_only);
   verify(data, {bound, 90000}, Raw);
 }
 
@@ -289,7 +298,7 @@ TEST_F(InvertedRangeCacheTest,
   create();
   const auto data = values(false, false, 2 << 16);
   ASSERT_TRUE(column_->seal().ok());
-  const auto *cache = column_->range_cache();
+  const auto *cache = cached_range(column_);
   ASSERT_NE(cache, nullptr);
   const auto bound = Decode(cache->buckets[2].end);
   const auto plan = column_->explain_range(Raw(bound), CompareOp::LE);
@@ -314,7 +323,7 @@ TEST_F(InvertedRangeCacheTest, LegacySealRebuildsOnReadOnlyOpen) {
   ASSERT_TRUE(batch.Put("value" + INVERT_KEY_SEALED, "sealed").ok());
   ASSERT_TRUE(context_.db_->Write(context_.write_opts_, &batch).ok());
   reopen(/*expect_rebuild=*/true);
-  ASSERT_NE(column_->range_cache(), nullptr);
+  ASSERT_NE(cached_range(column_), nullptr);
   verify(data, {-4001, -1, 0, 1, 4001}, Raw);
   std::string marker;
   ASSERT_TRUE(
@@ -325,42 +334,25 @@ TEST_F(InvertedRangeCacheTest, LegacySealRebuildsOnReadOnlyOpen) {
 }
 
 
-TEST_F(InvertedRangeCacheTest, LoadsPreviouslyPersistedDefaultPrefixes) {
-  create();
-  const auto data = values();
-  ASSERT_TRUE(column_->seal().ok());
-  const auto *cache = column_->range_cache();
-  ASSERT_NE(cache, nullptr);
-  auto *cdf = context_.get_cf(INVERT_CDF);
-  ASSERT_NE(cdf, nullptr);
-  std::string value;
-  rocksdb::WriteBatch batch;
-  for (size_t i = 0; i < cache->prefixes.size(); ++i) {
-    const std::string key(1, static_cast<char>('a' + i));
-    ASSERT_TRUE(context_.db_->Get({}, cdf, "value$PREFIX$" + key, &value).ok());
-    ASSERT_TRUE(batch.Put("value$ZVEC$RANGE_PREFIX$" + key, value).ok());
-  }
-  ASSERT_TRUE(context_.db_->Get({}, cdf, "value$PREFIX$meta", &value).ok());
-  ASSERT_TRUE(batch.Put("value" + INVERT_KEY_SEALED, value).ok());
-  ASSERT_TRUE(InvertedRangeCache::Delete(batch, cdf, "value").ok());
-  ASSERT_TRUE(context_.db_->Write(context_.write_opts_, &batch).ok());
-  reopen();
-  ASSERT_NE(column_->range_cache(), nullptr);
-  verify(data, {-4001, -1, 0, 1, 4001}, Raw);
-}
-
-
 TEST_F(InvertedRangeCacheTest, InvalidPrefixFallsBackToRangeScans) {
   create();
   const auto data = values();
   ASSERT_TRUE(column_->seal().ok());
-  ASSERT_NE(column_->range_cache(), nullptr);
+  const auto *cache = cached_range(column_);
+  ASSERT_NE(cache, nullptr);
+  ASSERT_GE(cache->prefixes.size(), 4);
+  const auto bound =
+      Decode(cache->buckets[cache->prefixes[3].end_bucket - 1].end);
+  const std::vector<int32_t> bounds{-4001, -1, 0, 1, bound, 4001};
+  ASSERT_NE(column_->explain_range(Raw(bound), CompareOp::LE).prefix_index,
+            SIZE_MAX);
+  verify(data, bounds, Raw);
   auto *cdf = context_.get_cf(INVERT_CDF);
   ASSERT_NE(cdf, nullptr);
   ASSERT_TRUE(context_.db_->Put({}, cdf, "value$PREFIX$b", "invalid").ok());
   reopen();
-  EXPECT_EQ(column_->range_cache(), nullptr);
-  verify(data, {-4001, -1, 0, 1, 4001}, Raw);
+  EXPECT_EQ(cached_range(column_), nullptr);
+  verify(data, bounds, Raw);
 }
 
 
@@ -390,10 +382,10 @@ TEST_F(InvertedRangeCacheTest, FailedPrefixWriteSealsAndRebuildsOnReopen) {
       context_.db_->Get({}, cdf, "value$PREFIX$meta", &value).IsNotFound());
   EXPECT_TRUE(context_.db_->Get({}, cdf, "value", &value).ok());
   EXPECT_TRUE(column_->is_sealed());
-  ASSERT_NE(column_->range_cache(), nullptr);
+  ASSERT_NE(cached_range(column_), nullptr);
   verify(data, {-1, 0, 42, 43}, Raw);
   reopen(/*expect_rebuild=*/true);
-  ASSERT_NE(column_->range_cache(), nullptr);
+  ASSERT_NE(cached_range(column_), nullptr);
   verify(data, {-1, 0, 42, 43}, Raw);
 }
 
@@ -423,7 +415,7 @@ TEST_F(InvertedRangeCacheTest, FailedPrefixCleanupDoesNotPublishPartialCache) {
   ASSERT_NE(cdf, nullptr);
   EXPECT_TRUE(context_.db_->Get({}, cdf, "value$PREFIX$a", &value).ok());
   reopen(/*expect_rebuild=*/true);
-  ASSERT_NE(column_->range_cache(), nullptr);
+  ASSERT_NE(cached_range(column_), nullptr);
   verify(data, {-1, 0, 42, 43}, Raw);
 }
 
@@ -449,18 +441,18 @@ TEST_F(InvertedRangeCacheTest, FailedSealMarkerDoesNotPublishAndCanBeRetried) {
   ASSERT_NE(cdf, nullptr);
   ASSERT_TRUE(context_.db_->Get({}, cdf, "value$PREFIX$a", &value).ok());
   EXPECT_FALSE(column_->is_sealed());
-  EXPECT_EQ(column_->range_cache(), nullptr);
+  EXPECT_EQ(cached_range(column_), nullptr);
   column_.reset();
   column_ = InvertedColumnIndexer::CreateAndOpen("prefix_test", field_,
                                                  context_, false);
   ASSERT_NE(column_, nullptr);
   EXPECT_FALSE(column_->is_sealed());
-  EXPECT_EQ(column_->range_cache(), nullptr);
+  EXPECT_EQ(cached_range(column_), nullptr);
   ASSERT_TRUE(column_->insert(data.size(), Raw(42)).ok());
   data.emplace_back(42);
   ASSERT_TRUE(column_->seal().ok());
   reopen();
-  ASSERT_NE(column_->range_cache(), nullptr);
+  ASSERT_NE(cached_range(column_), nullptr);
   verify(data, {-1, 0, 42, 43}, Raw);
 }
 
@@ -470,7 +462,7 @@ TEST_F(InvertedRangeCacheTest, ExactPrefixQueriesAvoidRocksdbReads) {
   auto data = values(false);
   ASSERT_TRUE(column_->seal().ok());
   reopen();
-  const auto *cache = column_->range_cache();
+  const auto *cache = cached_range(column_);
   ASSERT_NE(cache, nullptr);
   const auto &prefix = cache->prefixes[3];
   const auto bound = Decode(cache->buckets[prefix.end_bucket - 1].end);
@@ -506,8 +498,7 @@ TEST_F(InvertedRangeCacheTest, ExactBucketEndpointsUseOneTermGet) {
   create();
   auto data = values();
   ASSERT_TRUE(column_->seal().ok());
-  ASSERT_NE(column_->search(Raw(0), CompareOp::LE), nullptr);
-  const auto *cache = column_->range_cache();
+  const auto *cache = cached_range(column_);
   ASSERT_NE(cache, nullptr);
   const size_t end = cache->prefixes[3].end_bucket;
   ASSERT_LT(end, cache->buckets.size());
@@ -538,8 +529,7 @@ TEST_F(InvertedRangeCacheTest, PlannerReducesOwnedRangeDecoding) {
   create();
   auto data = values(false);
   ASSERT_TRUE(column_->seal().ok());
-  ASSERT_NE(column_->search(Raw(0), CompareOp::LE), nullptr);
-  const auto *cache = column_->range_cache();
+  const auto *cache = cached_range(column_);
   ASSERT_NE(cache, nullptr);
   const size_t boundary = cache->buckets.size() * 9 / 10;
   ASSERT_GT(boundary, 0);
@@ -564,7 +554,7 @@ TEST_F(InvertedRangeCacheTest, PlannerComplementsShortCompleteBucketScan) {
   ASSERT_TRUE(column_->seal().ok());
   reopen();
 
-  const auto *cache = column_->range_cache();
+  const auto *cache = cached_range(column_);
   ASSERT_NE(cache, nullptr);
   constexpr size_t kTailBuckets = 19;
   ASSERT_GT(cache->buckets.size(), kTailBuckets);
@@ -584,8 +574,7 @@ TEST_F(InvertedRangeCacheTest, SubtractsFullBucketsAndRestoresBoundaryTerms) {
   create();
   auto data = values(true, false, 2 << 16);
   ASSERT_TRUE(column_->seal().ok());
-  ASSERT_NE(column_->search(Raw(0), CompareOp::LE), nullptr);
-  const auto *cache = column_->range_cache();
+  const auto *cache = cached_range(column_);
   ASSERT_NE(cache, nullptr);
   ASSERT_GE(cache->prefixes.size(), 2);
   const size_t end = cache->prefixes[1].end_bucket;
@@ -620,8 +609,7 @@ TEST_F(InvertedRangeCacheTest, MixedPrefixRestoresBoundaryTerms) {
   constexpr int32_t kCount = kFirstBlock + (1 << 14);
   const auto data = values(true, false, kCount);
   ASSERT_TRUE(column_->seal().ok());
-  ASSERT_NE(column_->search(Raw(0), CompareOp::LE), nullptr);
-  const auto *cache = column_->range_cache();
+  const auto *cache = cached_range(column_);
   ASSERT_NE(cache, nullptr);
   ASSERT_GE(cache->prefixes.size(), 2);
   const auto &prefix = cache->prefixes[1];
@@ -647,8 +635,7 @@ TEST_F(InvertedRangeCacheTest, RepeatedValuesAndNullsKeepUniqueBoundaries) {
   create();
   auto data = values(true, true);
   ASSERT_TRUE(column_->seal().ok());
-  ASSERT_NE(column_->search(Raw(0), CompareOp::LE), nullptr);
-  const auto *cache = column_->range_cache();
+  const auto *cache = cached_range(column_);
   ASSERT_NE(cache, nullptr);
   EXPECT_LT(cache->prefixes.size(), 15);
   size_t previous = 0;
@@ -666,8 +653,7 @@ TEST_F(InvertedRangeCacheTest, ConcurrentQueriesDoNotMutateSharedPrefixes) {
   create();
   auto data = values();
   ASSERT_TRUE(column_->seal().ok());
-  ASSERT_NE(column_->search(Raw(0), CompareOp::LE), nullptr);
-  const auto *cache = column_->range_cache();
+  const auto *cache = cached_range(column_);
   ASSERT_NE(cache, nullptr);
   std::vector<std::string> snapshots;
   for (const auto &prefix : cache->prefixes) {
@@ -709,8 +695,7 @@ TEST_F(InvertedRangeCacheTest, BinaryStringsKeepRangeSemantics) {
     ASSERT_TRUE(column_->insert(i, *data[i]).ok());
   }
   ASSERT_TRUE(column_->seal().ok());
-  ASSERT_NE(column_->search("", CompareOp::LE), nullptr);
-  ASSERT_NE(column_->range_cache(), nullptr);
+  ASSERT_NE(cached_range(column_), nullptr);
   std::vector<std::string> bounds{"", std::string(1, '\0'),
                                   std::string(1, char(255)), *data[23],
                                   *data[5000]};
@@ -727,11 +712,10 @@ TEST_F(InvertedRangeCacheTest, SparseDocidsDoNotEnableNewComplementPlans) {
     ASSERT_TRUE(column_->insert(id, Raw(id)).ok());
   }
   ASSERT_TRUE(column_->seal().ok());
-  EXPECT_EQ(column_->range_cache(), nullptr);
+  EXPECT_EQ(cached_range(column_), nullptr);
   auto result = column_->search(Raw(1000), CompareOp::LT);
   ASSERT_NE(result, nullptr);
   EXPECT_EQ(result->count(), 500);
-  EXPECT_EQ(column_->range_cache(), nullptr);
 }
 
 
@@ -742,9 +726,8 @@ TEST_F(InvertedRangeCacheTest, AllNullValuesUseLegacySearch) {
     ASSERT_TRUE(column_->insert_null(id).ok());
   }
   ASSERT_TRUE(column_->seal().ok());
-  EXPECT_EQ(column_->range_cache(), nullptr);
+  EXPECT_EQ(cached_range(column_), nullptr);
   verify(data, {-1, 0, 1}, Raw);
-  EXPECT_EQ(column_->range_cache(), nullptr);
   reopen();
   verify(data, {-1, 0, 1}, Raw);
 }
@@ -761,16 +744,15 @@ TEST_F(InvertedRangeCacheTest, RecreatedFieldDoesNotReuseOldCache) {
     ASSERT_TRUE(column->insert(i, Raw(i)).ok());
   }
   ASSERT_TRUE(index->seal().ok());
-  ASSERT_NE(column->search(Raw(0), CompareOp::LE), nullptr);
-  ASSERT_NE(column->range_cache(), nullptr);
+  ASSERT_NE(cached_range(column), nullptr);
   column.reset();
   ASSERT_TRUE(index->remove_column_indexer("value").ok());
   ASSERT_TRUE(index->create_column_indexer(field).ok());
   column = (*index)["value"];
-  ASSERT_EQ(column->range_cache(), nullptr);
+  ASSERT_EQ(cached_range(column), nullptr);
   ASSERT_TRUE(column->insert(0, Raw(7)).ok());
   ASSERT_TRUE(index->seal().ok());
-  EXPECT_EQ(column->range_cache(), nullptr);
+  EXPECT_EQ(cached_range(column), nullptr);
   auto result = column->search(Raw(100), CompareOp::LT);
   ASSERT_NE(result, nullptr);
   EXPECT_EQ(result->count(), 1);
@@ -785,11 +767,10 @@ TEST_F(InvertedRangeCacheTest, UnsupportedBucketOrderKeepsSealCompatible) {
     ASSERT_TRUE(column_->insert(id, value).ok());
   }
   ASSERT_TRUE(column_->seal().ok());
-  EXPECT_EQ(column_->range_cache(), nullptr);
+  EXPECT_EQ(cached_range(column_), nullptr);
   auto range = column_->search("z", CompareOp::LT);
   ASSERT_NE(range, nullptr);
   EXPECT_EQ(range->count(), 16);
-  EXPECT_EQ(column_->range_cache(), nullptr);
   reopen();
   auto result = column_->search("a", CompareOp::EQ);
   ASSERT_NE(result, nullptr);

@@ -27,9 +27,7 @@ namespace {
 constexpr std::string_view kMetadataVersion = "zvec-range-prefix-v1";
 // Schema field names cannot contain '$', so these keys cannot shadow CDF stats.
 constexpr char kPrefixNamespace[] = "$PREFIX$";
-constexpr char kLegacyPrefixNamespace[] = "$ZVEC$RANGE_PREFIX$";
 constexpr char kMetadataSuffix[] = "meta";
-constexpr size_t kMaxSuffixCheckpoints = 13;
 
 std::string prefix_key(const std::string &key_prefix, size_t index) {
   return key_prefix + static_cast<char>('a' + index);
@@ -238,8 +236,6 @@ rocksdb::Status InvertedRangeCache::store(RocksdbContext &context,
   for (unsigned i = 0; i < prefixes.size(); ++i) {
     const auto &prefix = prefixes[i];
     append_number(encoded, uint64_t(prefix.end_bucket));
-    // Earlier branch builds may have stored optional boundary checkpoints.
-    append_number(encoded, uint32_t{0});
     value.resize(prefix.copy_bytes);
     roaring_bitmap_portable_serialize(prefix.bitmap.get(), value.data());
     auto status = context.db_->Put(context.write_opts_, cdf,
@@ -255,23 +251,17 @@ rocksdb::Status InvertedRangeCache::store(RocksdbContext &context,
 
 std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Load(
     RocksdbContext &context, rocksdb::ColumnFamilyHandle *cdf,
-    const std::string &field, const std::string &seal_value, uint32_t max_id,
+    const std::string &field, uint32_t max_id,
     const roaring_bitmap_t *null_bitmap) {
   rocksdb::ReadOptions options = context.read_opts_;
   options.fill_cache = false;
-  const bool legacy = seal_value != kStoredSealValue;
-  const auto key_prefix =
-      field + (legacy ? kLegacyPrefixNamespace : kPrefixNamespace);
-  auto *bitmap_cf = legacy ? context.db_->DefaultColumnFamily() : cdf;
+  const auto key_prefix = field + kPrefixNamespace;
   rocksdb::PinnableSlice metadata;
-  std::string_view input(seal_value);
-  if (!legacy) {
-    if (!context.db_->Get(options, cdf, key_prefix + kMetadataSuffix, &metadata)
-             .ok()) {
-      return nullptr;
-    }
-    input = std::string_view(metadata.data(), metadata.size());
+  if (!context.db_->Get(options, cdf, key_prefix + kMetadataSuffix, &metadata)
+           .ok()) {
+    return nullptr;
   }
+  std::string_view input(metadata.data(), metadata.size());
   if (input.substr(0, kMetadataVersion.size()) != kMetadataVersion) {
     return nullptr;
   }
@@ -324,26 +314,17 @@ std::unique_ptr<InvertedRangeCache> InvertedRangeCache::Load(
   InvertedRangePostingReader reader;
   for (unsigned i = 0; i < prefix_count; ++i) {
     uint64_t end;
-    uint32_t checkpoint_count;
     if (!take_number(input, end) || end <= previous_end ||
-        end >= bucket_count || !take_number(input, checkpoint_count) ||
-        checkpoint_count > kMaxSuffixCheckpoints) {
+        end >= bucket_count) {
       return nullptr;
     }
     previous_end = end;
     const auto &bucket = cache->buckets[end - 1];
     Prefix prefix;
     prefix.end_bucket = end;
-    for (uint32_t j = 0; j < checkpoint_count; ++j) {
-      std::string_view checkpoint_term;
-      uint64_t work;
-      if (!take_key(input, checkpoint_term) || !take_number(input, work)) {
-        return nullptr;
-      }
-    }
     rocksdb::PinnableSlice value;
     const auto status =
-        context.db_->Get(options, bitmap_cf, prefix_key(key_prefix, i), &value);
+        context.db_->Get(options, cdf, prefix_key(key_prefix, i), &value);
     if (!status.ok() || !value.size()) {
       return nullptr;
     }
@@ -382,19 +363,6 @@ rocksdb::Status InvertedRangeCache::Delete(rocksdb::WriteBatch &batch,
   }
   for (size_t i = keep; i < kQuantiles - 1; ++i) {
     auto status = batch.Delete(cdf, prefix_key(key_prefix, i));
-    if (!status.ok()) {
-      return status;
-    }
-  }
-  return rocksdb::Status::OK();
-}
-
-
-rocksdb::Status InvertedRangeCache::DeleteLegacy(rocksdb::WriteBatch &batch,
-                                                 const std::string &field) {
-  const auto key_prefix = field + kLegacyPrefixNamespace;
-  for (size_t i = 0; i < kQuantiles - 1; ++i) {
-    auto status = batch.Delete(prefix_key(key_prefix, i));
     if (!status.ok()) {
       return status;
     }

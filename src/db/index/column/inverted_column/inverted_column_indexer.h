@@ -81,12 +81,6 @@ class InvertedColumnIndexer {
 
 
  public:
-  // Return cached prefixes for sealed scalar indexes.
-  const InvertedRangeCache *range_cache() const {
-    return is_sealed() ? range_cache_.get() : nullptr;
-  }
-
-
   RangeQueryPlan explain_range(const std::string &value, CompareOp op) const;
 
 
@@ -241,29 +235,40 @@ class InvertedColumnIndexer {
 
 
  private:
+  friend class InvertedRangeCacheTest;
+
   using Slice = rocksdb::Slice;
   using PinnableSlice = rocksdb::PinnableSlice;
 
 
   Status open();
 
-  RangeQueryPlan plan_range(const std::string &term, bool query_left,
-                            bool include_eq,
-                            const InvertedRangeCache *cache) const;
+
+  const InvertedRangeCache *range_cache() const {
+    return is_sealed() ? range_cache_.get() : nullptr;
+  }
+
 
   Result<roaring_bitmap_t *> search_range(const std::string &term,
-                                          bool query_left,
-                                          bool include_eq) const;
+                                          CompareOp op) const;
+
+
+  RangeQueryPlan plan_range(const std::string &term, CompareOp op,
+                            const InvertedRangeCache *cache) const;
+
 
   Result<roaring_bitmap_t *> execute_range_plan(
       const std::string &term, const RangeQueryPlan &plan,
       const InvertedRangeCache *cache) const;
 
-  Result<roaring_bitmap_t *> get_bitmap_lt_raw(const std::string &term,
-                                               bool include_eq) const;
 
-  Result<roaring_bitmap_t *> get_bitmap_gt_raw(const std::string &term,
-                                               bool include_eq) const;
+  Result<roaring_bitmap_t *> scan_bitmap_lt(const std::string &term,
+                                            bool include_eq) const;
+
+
+  Result<roaring_bitmap_t *> scan_bitmap_gt(const std::string &term,
+                                            bool include_eq) const;
+
 
   inline std::string encode(const std::string &term) const {
     return InvertedIndexCodec::Encode(term, field_.element_data_type());
@@ -344,12 +349,6 @@ class InvertedColumnIndexer {
 
   Result<roaring_bitmap_t *> get_bitmap_not_contain(
       const std::vector<std::string> &terms, bool is_any) const;
-
-  Result<roaring_bitmap_t *> get_bitmap_lt(const std::string &term,
-                                           bool include_eq) const;
-
-  Result<roaring_bitmap_t *> get_bitmap_gt(const std::string &term,
-                                           bool include_eq) const;
 
   Result<roaring_bitmap_t *> get_bitmap_array_len_eq(uint32_t len) const;
 

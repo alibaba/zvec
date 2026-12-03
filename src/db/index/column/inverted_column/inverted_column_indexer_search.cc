@@ -206,13 +206,8 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_not_contain(
 }
 
 
-Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_lt_raw(
+Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_lt(
     const std::string &term, bool include_eq) const {
-  if (field_.element_data_type() == DataType::BOOL) {
-    LOG_ERROR("Bool type is not supported for range query");
-    return tl::make_unexpected(Status::InternalError());
-  }
-
   Status s = Status::OK();
   roaring_bitmap_t *bitmap = roaring_bitmap_create();
   if (!bitmap) {
@@ -305,13 +300,8 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_lt_raw(
 }
 
 
-Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_gt_raw(
+Result<roaring_bitmap_t *> InvertedColumnIndexer::scan_bitmap_gt(
     const std::string &term, bool include_eq) const {
-  if (field_.element_data_type() == DataType::BOOL) {
-    LOG_ERROR("Bool type is not supported for range query");
-    return tl::make_unexpected(Status::InternalError());
-  }
-
   Status s = Status::OK();
   roaring_bitmap_t *bitmap = roaring_bitmap_create();
   if (!bitmap) {
@@ -723,20 +713,11 @@ InvertedSearchResult::Ptr InvertedColumnIndexer::search(
       bitmap_res = get_bitmap_ne(encoded_value);
       break;
     }
-    case CompareOp::LT: {
-      bitmap_res = get_bitmap_lt(encoded_value, false);
-      break;
-    }
-    case CompareOp::LE: {
-      bitmap_res = get_bitmap_lt(encoded_value, true);
-      break;
-    }
-    case CompareOp::GT: {
-      bitmap_res = get_bitmap_gt(encoded_value, false);
-      break;
-    }
+    case CompareOp::LT:
+    case CompareOp::LE:
+    case CompareOp::GT:
     case CompareOp::GE: {
-      bitmap_res = get_bitmap_gt(encoded_value, true);
+      bitmap_res = search_range(encoded_value, op);
       break;
     }
     case CompareOp::LIKE: {

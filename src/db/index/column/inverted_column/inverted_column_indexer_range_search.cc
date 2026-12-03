@@ -27,13 +27,10 @@ RangeQueryPlan InvertedColumnIndexer::explain_range(const std::string &value,
                                                     CompareOp op) const {
   switch (op) {
     case CompareOp::LT:
-      return plan_range(encode(value), true, false, range_cache());
     case CompareOp::LE:
-      return plan_range(encode(value), true, true, range_cache());
     case CompareOp::GT:
-      return plan_range(encode(value), false, false, range_cache());
     case CompareOp::GE:
-      return plan_range(encode(value), false, true, range_cache());
+      return plan_range(encode(value), op, range_cache());
     default:
       return {};
   }
@@ -41,8 +38,10 @@ RangeQueryPlan InvertedColumnIndexer::explain_range(const std::string &value,
 
 
 RangeQueryPlan InvertedColumnIndexer::plan_range(
-    const std::string &term, bool query_left, bool include_eq,
+    const std::string &term, CompareOp op,
     const InvertedRangeCache *index) const {
+  const bool query_left = op == CompareOp::LT || op == CompareOp::LE;
+  const bool include_eq = op == CompareOp::LE || op == CompareOp::GE;
   RangeQueryPlan plan;
   // Every candidate builds either L or its complement R. GT is the complement
   // of LE, and GE is the complement of LT, including at a repeated value.
@@ -265,8 +264,8 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
   // The traditional scan already walks both iterators to a partial boundary.
   // Keep using it when the planner did not find a cheaper prefix.
   if (!index || scan_partial_bucket) {
-    auto result = scan_left ? get_bitmap_lt_raw(term, plan.left_inclusive)
-                            : get_bitmap_gt_raw(term, !plan.left_inclusive);
+    auto result = scan_left ? scan_bitmap_lt(term, plan.left_inclusive)
+                            : scan_bitmap_gt(term, !plan.left_inclusive);
     if (result && plan.flip) {
       result = flip_bitmap(result.value());
     }
@@ -402,28 +401,14 @@ Result<roaring_bitmap_t *> InvertedColumnIndexer::execute_range_plan(
 
 
 Result<roaring_bitmap_t *> InvertedColumnIndexer::search_range(
-    const std::string &term, bool query_left, bool include_eq) const {
+    const std::string &term, CompareOp op) const {
+  if (field_.element_data_type() == DataType::BOOL) {
+    LOG_ERROR("Bool type is not supported for range query");
+    return tl::make_unexpected(Status::InternalError());
+  }
   const auto *cache = range_cache();
-  return execute_range_plan(
-      term, plan_range(term, query_left, include_eq, cache), cache);
-}
-
-
-Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_lt(
-    const std::string &term, bool include_eq) const {
-  if (field_.element_data_type() == DataType::BOOL) {
-    return tl::make_unexpected(Status::InternalError());
-  }
-  return search_range(term, true, include_eq);
-}
-
-
-Result<roaring_bitmap_t *> InvertedColumnIndexer::get_bitmap_gt(
-    const std::string &term, bool include_eq) const {
-  if (field_.element_data_type() == DataType::BOOL) {
-    return tl::make_unexpected(Status::InternalError());
-  }
-  return search_range(term, false, include_eq);
+  const auto plan = plan_range(term, op, cache);
+  return execute_range_plan(term, plan, cache);
 }
 
 

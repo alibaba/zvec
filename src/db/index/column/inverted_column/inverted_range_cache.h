@@ -98,7 +98,7 @@ class InvertedRangeCache {
 
   static std::unique_ptr<InvertedRangeCache> Load(
       RocksdbContext &context, rocksdb::ColumnFamilyHandle *cdf,
-      const std::string &field, const std::string &seal_value, uint32_t max_id,
+      const std::string &field, uint32_t max_id,
       const roaring_bitmap_t *null_bitmap);
 
 
@@ -106,9 +106,6 @@ class InvertedRangeCache {
                                 rocksdb::ColumnFamilyHandle *cdf,
                                 const std::string &field, size_t keep = 0);
 
-
-  static rocksdb::Status DeleteLegacy(rocksdb::WriteBatch &batch,
-                                      const std::string &field);
 
   std::vector<Bucket> buckets;
   std::vector<Prefix> prefixes;
