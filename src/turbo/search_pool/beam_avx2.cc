@@ -3,7 +3,7 @@
 
 #include "beam_avx2.h"
 
-#if defined(ZVEC_TURBO_HAVE_AVX2)
+#if defined(__AVX2__)
 #include <immintrin.h>
 #include <array>
 
@@ -360,4 +360,4 @@ void BlockBeamAvx2::push_filtered_block(const float *scores,
 }
 
 }  // namespace zvec::turbo
-#endif  // ZVEC_TURBO_HAVE_AVX2
+#endif  // __AVX2__

@@ -13,9 +13,6 @@
 // limitations under the License.
 #pragma once
 
-#include "turbo_simd_config.h"
-
-#if defined(ZVEC_TURBO_HAVE_AVX2)
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -148,4 +145,3 @@ struct BlockHeap {
 
 }  // namespace turbo
 }  // namespace zvec
-#endif  // ZVEC_TURBO_HAVE_AVX2

@@ -3,6 +3,7 @@
 
 #include "beam.h"
 #include <stdexcept>
+#include "turbo_simd_config.h"
 
 namespace zvec::turbo {
 

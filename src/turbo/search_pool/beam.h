@@ -12,7 +12,6 @@
 #include <utility>
 #include <vector>
 #include <zvec/ailego/internal/platform.h>
-#include "turbo_simd_config.h"
 
 namespace zvec::turbo {
 

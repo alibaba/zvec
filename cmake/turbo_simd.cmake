@@ -59,6 +59,11 @@ function(zvec_configure_turbo_kernels baseline_sources avx2_sources avx512_sourc
         set_source_files_properties(${${_lower}_sources}
           PROPERTIES COMPILE_OPTIONS "${_${_lower}}")
         list(APPEND _enabled "${_lower}")
+      else()
+        # The source glob also picks up rejected kernels. Exclude them even
+        # when a global compiler flag defines their per-file ISA macro.
+        set_source_files_properties(${${_lower}_sources}
+          PROPERTIES HEADER_FILE_ONLY TRUE)
       endif()
     endforeach()
   else()
@@ -67,8 +72,8 @@ function(zvec_configure_turbo_kernels baseline_sources avx2_sources avx512_sourc
     endforeach()
   endif()
 
-  # All consumers, including the header-defined SearchHeap variant, must see
-  # the same compiled kernels regardless of their own translation unit's ISA.
+  # Kernel implementations use the compiler's ISA macros. Dispatchers and
+  # SearchHeap's variant need the kernels linked into their architecture slice.
   file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/turbo_simd_config.h"
     CONTENT [=[#pragma once
 #if @_x86_guard@

@@ -3,7 +3,7 @@
 
 #include "beam_avx512.h"
 
-#if defined(ZVEC_TURBO_HAVE_AVX512)
+#if defined(__AVX512F__)
 #include <immintrin.h>
 
 namespace zvec::turbo {
@@ -278,4 +278,4 @@ void BlockBeam::push_filtered_block(const float *scores, const uint32_t *ids,
 }
 
 }  // namespace zvec::turbo
-#endif  // ZVEC_TURBO_HAVE_AVX512
+#endif  // __AVX512F__

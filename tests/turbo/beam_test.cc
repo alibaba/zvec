@@ -25,6 +25,7 @@
 #include "turbo/search_pool/beam_avx2.h"
 #include "turbo/search_pool/beam_avx512.h"
 #include "turbo/search_pool/beam_neon.h"
+#include "turbo_simd_config.h"
 
 #if defined(ZVEC_TURBO_HAVE_AVX2) || defined(ZVEC_TURBO_HAVE_AVX512) || \
     defined(AILEGO_ARM64_GNU_LIKE)

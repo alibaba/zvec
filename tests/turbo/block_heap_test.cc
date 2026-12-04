@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "turbo/search_pool/block_heap.h"
+#include "turbo_simd_config.h"
 
 #if defined(ZVEC_TURBO_HAVE_AVX2)
 #include <algorithm>

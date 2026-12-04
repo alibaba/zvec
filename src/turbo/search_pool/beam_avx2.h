@@ -5,8 +5,6 @@
 
 #include "beam.h"
 
-#if defined(ZVEC_TURBO_HAVE_AVX2)
-
 namespace zvec::turbo {
 
 class FlatBeamAvx2 : public BeamOperations<FlatBeamAvx2>,
@@ -38,4 +36,3 @@ class BlockBeamAvx2 : public BeamOperations<BlockBeamAvx2>,
 };
 
 }  // namespace zvec::turbo
-#endif  // ZVEC_TURBO_HAVE_AVX2

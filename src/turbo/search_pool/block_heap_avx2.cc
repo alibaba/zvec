@@ -14,7 +14,7 @@
 //
 #include "block_heap.h"
 
-#if defined(ZVEC_TURBO_HAVE_AVX2)
+#if defined(__AVX2__)
 #include <immintrin.h>
 #include <algorithm>
 #include <cstddef>
@@ -199,4 +199,4 @@ void BlockHeap::push_block(const float *distances, const uint32_t *nodes,
 
 }  // namespace turbo
 }  // namespace zvec
-#endif  // ZVEC_TURBO_HAVE_AVX2
+#endif  // __AVX2__
