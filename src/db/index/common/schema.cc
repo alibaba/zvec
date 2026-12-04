@@ -340,12 +340,14 @@ Status CollectionSchema::validate() const {
         "]: scalar field count must be <= ", kMaxScalarFieldSize, "; got ",
         forward_fields().size());
   }
-  if (max_doc_count_per_segment_ < MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD) {
-    return Status::InvalidArgument("Invalid schema for collection[",
-                                   format_name(name_),
-                                   "]: max_doc_count_per_segment must be >= ",
-                                   MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD,
-                                   "; got ", max_doc_count_per_segment_);
+  if (max_doc_count_per_segment_ < MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD ||
+      max_doc_count_per_segment_ > MAX_DOC_COUNT_PER_SEGMENT_MAX_THRESHOLD) {
+    return Status::InvalidArgument(
+        "Invalid schema for collection[", format_name(name_),
+        "]: max_doc_count_per_segment must be in [",
+        MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD, ", ",
+        MAX_DOC_COUNT_PER_SEGMENT_MAX_THRESHOLD, "]; got ",
+        max_doc_count_per_segment_);
   }
   if (fields_.empty()) {
     return Status::InvalidArgument("Invalid schema for collection[",

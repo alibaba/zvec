@@ -188,13 +188,14 @@ class TestCollectionSchema:
         with closing(zvec.open(path)) as collection:
             assert collection.schema.max_doc_count_per_segment == 1_000
 
-    def test_max_doc_count_per_segment_below_minimum(self, tmp_path):
+    @pytest.mark.parametrize("limit", [999, 2_000_000_001])
+    def test_max_doc_count_per_segment_out_of_range(self, tmp_path, limit):
+        schema = CollectionSchema(
+            "test_collection",
+            fields=FieldSchema("value", DataType.INT64),
+            max_doc_count_per_segment=limit,
+        )
         with pytest.raises(ValueError, match="max_doc_count_per_segment"):
-            schema = CollectionSchema(
-                "test_collection",
-                fields=FieldSchema("value", DataType.INT64),
-                max_doc_count_per_segment=999,
-            )
             zvec.create_and_open(str(tmp_path / "collection"), schema)
 
     def test_collection_schema_with_multi_fields(self):
