@@ -14,12 +14,10 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
-#include <deque>
-#include <fstream>
 #include <mutex>
 #include <thread>
-#include <unordered_map>
 #include <zvec/ailego/io/file.h>
 #include "wal_file.h"
 
@@ -30,7 +28,7 @@ namespace zvec {
  */
 struct WalHeader {
   uint64_t wal_version{0U};
-  uint64_t reserved_[7];
+  uint64_t reserved_[7]{};
 };
 
 static_assert(sizeof(WalHeader) % 64 == 0,
@@ -70,26 +68,54 @@ class LocalWalFile : public WalFile {
 
   int flush() override;
 
+  uint64_t last_sequence() const override {
+    std::lock_guard lock(file_mutex_);
+    return appended_;
+  }
+  int sync(uint64_t target) override;
+
+  static uint64_t TotalSyncCount() {
+    return total_sync_count_.load(std::memory_order_relaxed);
+  }
+
   int remove() override;
 
   bool has_record() override {
     return file_.size() > sizeof(header_);
   }
 
+ protected:
+  virtual bool sync_file(ailego::File &file);
+
  private:
   int write_record(WalRecord &record);
   int read_record(WalRecord &record);
+  void sync_loop();
+  int close_file(bool remove_file);
 
  private:
   ailego::File file_;
+  // Held until the first POSIX sync or close.
+  ailego::File parent_directory_;
   const static int32_t LENGTH_SIZE{4};
   const static int32_t CRC_SIZE{4};
 
  private:
   std::string wal_path_{};
-  std::mutex file_mutex_;
+  mutable std::mutex file_mutex_;
   uint32_t max_docs_wal_flush_{0};
-  std::atomic<uint64_t> docs_count_{0UL};
+  uint64_t appended_{0};
+  uint64_t synced_{0};
+  bool sync_failed_{false};
+  std::chrono::milliseconds interval_{0};
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point deadline_{Clock::time_point::max()};
+  std::condition_variable wakeup_;
+  static std::atomic<uint64_t> total_sync_count_;
+  bool syncing_{false};
+  bool removed_{false};
+  std::thread worker_;
+  bool stopping_{false};
   WalHeader header_;
 
   bool opened_{false};

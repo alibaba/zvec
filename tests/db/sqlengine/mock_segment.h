@@ -571,6 +571,10 @@ class MockSegment : public Segment {
     return Status::OK();
   }
 
+  Status sync_wal() override {
+    return Status::OK();
+  }
+
   Status dump() override {
     return Status::OK();
   }
