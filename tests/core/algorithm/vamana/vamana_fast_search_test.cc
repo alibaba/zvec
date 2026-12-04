@@ -211,7 +211,8 @@ TEST_F(VamanaFastSearchTest, DuplicateNeighborsAndReusedContextMatchFresh) {
   ASSERT_EQ(4U, expected.size());
   EXPECT_EQ(9U, context_->get_scan_num());
   const auto first_trace = evaluated_;
-  for (uint32_t capacity : {1U, 4U, 2U, 4U}) {
+  // Reuse the context across both flat and block beam capacities.
+  for (uint32_t capacity : {1U, 4U, 129U, 2U, 4U}) {
     search(12, capacity);
     const auto reused_result = results();
     const auto reused_trace = evaluated_;
