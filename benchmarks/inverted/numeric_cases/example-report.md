@@ -1,10 +1,8 @@
 # Numeric inverted-index benchmark report
 
-- Run: `zvec-main938-replay.IDKaZD`
+- Run: `20261204T031441Z-40d31ada`
 - Status: passed
-- Started: 2026-12-03T18:59:17.097061+00:00
-
-- Revision: `3a3cd8e5b59475d75277fa3df64b30561068c9d6`
+- Started: 2026-12-04T03:14:41.799915+00:00
 
 ## Environment
 
