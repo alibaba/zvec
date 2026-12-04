@@ -33,7 +33,6 @@ function(zvec_configure_turbo_kernels baseline_sources avx2_sources avx512_sourc
         list(TRANSFORM _${_variant} PREPEND "-Xarch_x86_64;")
       endforeach()
     endif()
-    set(TURBO_X86_BASELINE_OPTIONS "${_baseline}" PARENT_SCOPE)
     set_source_files_properties(${baseline_sources}
       PROPERTIES COMPILE_OPTIONS "${_baseline}")
 
@@ -62,9 +61,6 @@ function(zvec_configure_turbo_kernels baseline_sources avx2_sources avx512_sourc
         list(APPEND _enabled "${_lower}")
       endif()
     endforeach()
-    if(ZVEC_TURBO_HAVE_AVX2)
-      set(TURBO_AVX2_OPTIONS "${_avx2}" PARENT_SCOPE)
-    endif()
   else()
     foreach(_isa SSE2 AVX2 AVX512)
       unset(ZVEC_TURBO_HAVE_${_isa} CACHE)

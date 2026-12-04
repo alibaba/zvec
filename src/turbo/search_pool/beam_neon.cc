@@ -1,8 +1,8 @@
 // Copyright 2026-present the zvec project
 // SPDX-License-Identifier: Apache-2.0
-#include "graph_beam_neon.h"
+#include "beam_neon.h"
 
-#if defined(ZVEC_GRAPH_BEAM_NEON)
+#if defined(AILEGO_ARM64_GNU_LIKE)
 #include <arm_neon.h>
 
 namespace zvec::turbo {
@@ -160,4 +160,4 @@ void BlockBeamNeon::push_filtered_block(const float *scores,
 }
 
 }  // namespace zvec::turbo
-#endif  // ZVEC_GRAPH_BEAM_NEON
+#endif  // AILEGO_ARM64_GNU_LIKE

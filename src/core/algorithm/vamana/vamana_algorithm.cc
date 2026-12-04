@@ -195,7 +195,7 @@ void fast_greedy_search(const EntityType &entity, HeapType &pool,
   }
 
   const auto insert_candidates = [&](uint32_t count) {
-    if constexpr (std::is_same_v<HeapType, LinearPool<float>>) {
+    if constexpr (std::is_same_v<HeapType, turbo::LinearPool<float>>) {
       for (uint32_t i = 0; i < count; ++i) {
         if constexpr (kPrefetchGraph) {
           bool rewound = false;

@@ -34,12 +34,12 @@ the requested top-k or refinement top-k.
 
 | Selected kernel | FlatBeam window | BlockBeam window | Larger supported windows |
 | --- | --- | --- | --- |
-| x86 AVX-512F | 1–128 | 129–98,304 | BlockHeap |
+| x86 AVX-512F | 1–128 | 129–98,304 | BlockHeap if AVX2 is available, otherwise LinearPool |
 | x86 AVX2 | 1–64 | 65–98,304 | BlockHeap |
 | AArch64 NEON | 1–128 | 129–98,304 | LinearPool |
 
-If no SIMD beam is available, queries use BlockHeap on AVX2-capable x86
-processors and LinearPool elsewhere. The NEON cutoff was measured with
+BlockHeap uses the same AVX2 build and runtime checks as the AVX2 beam
+kernels. LinearPool is the scalar fallback. The NEON cutoff was measured with
 unfiltered contiguous Vamana queries on an Apple M5 Pro. The x86 cutoffs
 were measured on an Intel Xeon.
 

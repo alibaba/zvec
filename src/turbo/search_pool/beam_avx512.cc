@@ -1,7 +1,7 @@
 // Copyright 2026-present the zvec project
 // SPDX-License-Identifier: Apache-2.0
 
-#include "graph_beam_avx512.h"
+#include "beam_avx512.h"
 
 #if defined(ZVEC_TURBO_HAVE_AVX512)
 #include <immintrin.h>

@@ -1,7 +1,7 @@
 // Copyright 2026-present the zvec project
 // SPDX-License-Identifier: Apache-2.0
 
-#include "graph_beam.h"
+#include "beam.h"
 #include <stdexcept>
 
 namespace zvec::turbo {

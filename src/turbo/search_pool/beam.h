@@ -25,7 +25,7 @@ namespace zvec::turbo {
 // Both layouts retain expanded records and insert new equal scores first.
 // Ordered comparison drops NaNs and accepts infinities as distances.
 template <typename Derived>
-class GraphBeamOperations {
+class BeamOperations {
  public:
   void push_block(const float *scores, const uint32_t *ids, int32_t count) {
     Derived &pool = static_cast<Derived &>(*this);

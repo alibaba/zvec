@@ -13,18 +13,16 @@
 // limitations under the License.
 //
 #include "block_heap.h"
+
+#if defined(ZVEC_TURBO_HAVE_AVX2)
+#include <immintrin.h>
 #include <algorithm>
 #include <cstddef>
 #include <type_traits>
 
-#if defined(__AVX2__)
-#include <immintrin.h>
-#endif
-
 namespace zvec {
-namespace core {
+namespace turbo {
 
-#if defined(__AVX2__)
 namespace {
 // Small retained windows use the scalar merge below.
 constexpr int kMinRunMergeSize = 192;
@@ -64,7 +62,6 @@ size_t merge_sorted_runs(Candidate *rows, const Candidate *incoming,
   return static_cast<size_t>(output_end);
 }
 }  // namespace
-#endif
 
 void BlockHeap::reset(int32_t capacity, int32_t block_size) {
   ef_ = capacity;
@@ -95,7 +92,6 @@ void BlockHeap::push_block(const float *distances, const uint32_t *nodes,
   // Phase 1: collect candidates with dist < current threshold into tmp_.
   if (static_cast<int32_t>(data_.size()) == ef_) {
     const float max_dist = data_.back().distance;
-#if defined(__AVX2__)
     const __m256 threshold_vec = _mm256_set1_ps(max_dist);
     int32_t i = 0;
     for (; i + 8 <= block_size; i += 8) {
@@ -116,13 +112,6 @@ void BlockHeap::push_block(const float *distances, const uint32_t *nodes,
         tmp_.emplace_back(nodes[i], distances[i]);
       }
     }
-#else
-    for (int32_t i = 0; i < block_size; ++i) {
-      if (distances[i] < max_dist) {
-        tmp_.emplace_back(nodes[i], distances[i]);
-      }
-    }
-#endif
   } else {
     for (int32_t i = 0; i < block_size; ++i) {
       tmp_.emplace_back(nodes[i], distances[i]);
@@ -176,7 +165,6 @@ void BlockHeap::push_block(const float *distances, const uint32_t *nodes,
     }
     --write_pos;
   }
-#if defined(__AVX2__)
   if (old_data_size >= kMinRunMergeSize) {
     const size_t first = merge_sorted_runs(data_.data(), tmp_.data(), i + 1,
                                            j + 1, write_pos + 1);
@@ -184,7 +172,6 @@ void BlockHeap::push_block(const float *distances, const uint32_t *nodes,
     tmp_.clear();
     return;
   }
-#endif
   // Merge phase: consume the larger of data_[i]/tmp_[j] into data_[write_pos].
   while (i >= 0 && j >= 0) {
     if (data_[i].distance > tmp_[j].distance) {
@@ -210,5 +197,6 @@ void BlockHeap::push_block(const float *distances, const uint32_t *nodes,
   tmp_.clear();
 }
 
-}  // namespace core
+}  // namespace turbo
 }  // namespace zvec
+#endif  // ZVEC_TURBO_HAVE_AVX2

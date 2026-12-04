@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "turbo/graph_beam/graph_beam.h"
+#include "turbo/search_pool/beam.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -22,12 +22,12 @@
 #include <vector>
 #include <ailego/internal/cpu_features.h>
 #include <gtest/gtest.h>
-#include "turbo/graph_beam/graph_beam_avx2.h"
-#include "turbo/graph_beam/graph_beam_avx512.h"
-#include "turbo/graph_beam/graph_beam_neon.h"
+#include "turbo/search_pool/beam_avx2.h"
+#include "turbo/search_pool/beam_avx512.h"
+#include "turbo/search_pool/beam_neon.h"
 
-#if defined(ZVEC_TURBO_HAVE_AVX2) || \
-    defined(ZVEC_TURBO_HAVE_AVX512) || defined(ZVEC_GRAPH_BEAM_NEON)
+#if defined(ZVEC_TURBO_HAVE_AVX2) || defined(ZVEC_TURBO_HAVE_AVX512) || \
+    defined(AILEGO_ARM64_GNU_LIKE)
 namespace zvec {
 namespace turbo {
 namespace {
@@ -200,36 +200,36 @@ constexpr std::initializer_list<int> kFlatCapacities = {
 constexpr std::initializer_list<int> kBlockCapacities = {0,    16,   65,   129,
                                                          1023, 1024, 4096, 2};
 #if defined(ZVEC_TURBO_HAVE_AVX512)
-TEST(GraphBeam, Flat) {
+TEST(Beam, Flat) {
   if (!CpuFeatures::static_flags_.supports_avx512_target()) GTEST_SKIP();
   check_simd_pool<FlatBeam>(kFlatCapacities);
 }
 
-TEST(GraphBeam, Block) {
+TEST(Beam, Block) {
   if (!CpuFeatures::static_flags_.supports_avx512_target()) GTEST_SKIP();
   check_simd_pool<BlockBeam>(kBlockCapacities);
 }
 #endif
 
 #if defined(ZVEC_TURBO_HAVE_AVX2)
-TEST(GraphBeam, FlatAvx2) {
+TEST(Beam, FlatAvx2) {
   if (!CpuFeatures::static_flags_.supports_avx2_target()) GTEST_SKIP();
   check_simd_pool<FlatBeamAvx2>(kFlatCapacities);
 }
 
-TEST(GraphBeam, BlockAvx2) {
+TEST(Beam, BlockAvx2) {
   if (!CpuFeatures::static_flags_.supports_avx2_target()) GTEST_SKIP();
   check_simd_pool<BlockBeamAvx2>(kBlockCapacities);
 }
 #endif
 
-#if defined(ZVEC_GRAPH_BEAM_NEON)
-TEST(GraphBeam, FlatNeon) {
+#if defined(AILEGO_ARM64_GNU_LIKE)
+TEST(Beam, FlatNeon) {
   if (!CpuFeatures::static_flags_.NEON) GTEST_SKIP();
   check_simd_pool<FlatBeamNeon>(kFlatCapacities);
 }
 
-TEST(GraphBeam, BlockNeon) {
+TEST(Beam, BlockNeon) {
   if (!CpuFeatures::static_flags_.NEON) GTEST_SKIP();
   check_simd_pool<BlockBeamNeon>(kBlockCapacities);
 }

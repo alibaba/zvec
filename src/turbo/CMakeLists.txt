@@ -6,13 +6,15 @@ include(${PROJECT_ROOT_DIR}/cmake/turbo_simd.cmake)
 # Batch top-k and graph queries use the same ailego target checks.
 set(TURBO_BASELINE_KERNELS
     topk/batch_topk.cc
-    graph_beam/graph_beam.cc)
+    search_pool/beam.cc
+    search_pool/search_pool_policy.cc)
 set(TURBO_AVX2_KERNELS
     topk/batch_topk_avx2.cc
-    graph_beam/graph_beam_avx2.cc)
+    search_pool/beam_avx2.cc
+    search_pool/block_heap_avx2.cc)
 set(TURBO_AVX512_KERNELS
     topk/batch_topk_avx512.cc
-    graph_beam/graph_beam_avx512.cc)
+    search_pool/beam_avx512.cc)
 zvec_configure_turbo_kernels("${TURBO_BASELINE_KERNELS}"
     "${TURBO_AVX2_KERNELS}" "${TURBO_AVX512_KERNELS}")
 

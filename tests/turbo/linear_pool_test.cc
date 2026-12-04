@@ -11,14 +11,25 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-#include "utility/linear_pool.h"
+#include "turbo/search_pool/linear_pool.h"
 #include <algorithm>
 #include <random>
 #include <unordered_set>
 #include <vector>
 #include <gtest/gtest.h>
 
-using zvec::core::LinearPool;
+using zvec::turbo::LinearPool;
+
+TEST(LinearPool, ZeroCapacityRetainsNoCandidates) {
+  LinearPool<float> pool;
+  pool.reset(0, 4);
+  const float scores[] = {1.0f, 0.0f};
+  const uint32_t ids[] = {1, 2};
+  pool.push_block(scores, ids, 2);
+  EXPECT_FALSE(pool.insert(3, -1.0f));
+  EXPECT_EQ(0, pool.size());
+  EXPECT_FALSE(pool.has_next());
+}
 
 TEST(LinearPool, InsertImmediatelyExposesAndRewindsNextCandidate) {
   LinearPool<float> pool;

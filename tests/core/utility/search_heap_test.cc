@@ -22,6 +22,8 @@ namespace zvec::core {
 namespace {
 
 using TopkHeap = SearchHeap::TopkHeap;
+using Backend = turbo::SearchPoolBackend;
+using turbo::select_search_pool;
 
 TEST(SearchHeap, ReusesSelectedTopkAndExportsInDistanceOrder) {
   SearchHeap heap;
@@ -47,7 +49,7 @@ TEST(SearchHeap, ReusesSelectedTopkAndExportsInDistanceOrder) {
 
 TEST(SearchHeap, ExportsLinearPoolWithoutMaterializingTopk) {
   SearchHeap heap;
-  auto &pool = heap.reset<LinearPool<float>>(3, 4);
+  auto &pool = heap.reset<turbo::LinearPool<float>>(3, 4);
   const uint32_t input_ids[] = {30, 10, 20, 40};
   const float distances[] = {3.0f, 1.0f, 2.0f, 4.0f};
   pool.push_block(distances, input_ids, 4);
@@ -60,40 +62,40 @@ TEST(SearchHeap, ExportsLinearPoolWithoutMaterializingTopk) {
   EXPECT_EQ((std::vector<uint32_t>{10, 20, 30}), ids);
 
   heap.dispatch([&](auto &active) {
-    EXPECT_TRUE(
-        (std::is_same_v<std::decay_t<decltype(active)>, LinearPool<float>>));
+    using Pool = std::decay_t<decltype(active)>;
+    EXPECT_TRUE((std::is_same_v<Pool, turbo::LinearPool<float>>));
     EXPECT_EQ(static_cast<void *>(&pool), static_cast<void *>(&active));
   });
 }
 
-TEST(SearchHeap, SelectsGraphPoolAtWindowBoundaries) {
+TEST(SearchHeap, SelectsSearchPoolAtWindowBoundaries) {
   SearchHeap heap;
-  for (size_t capacity : {4, 64, 65, 128, 129, 98304, 98305}) {
+  for (size_t capacity : {0, 4, 64, 65, 128, 129, 98304, 98305}) {
     SCOPED_TRACE(capacity);
     heap.reset_pool(capacity, 8);
-    const auto backend = select_graph_beam(capacity);
+    const auto backend = select_search_pool(capacity);
     heap.dispatch([&](auto &active) {
       using Heap = std::decay_t<decltype(active)>;
-      EXPECT_EQ(backend == GraphBeamBackend::LinearPool,
-                (std::is_same_v<Heap, LinearPool<float>>));
-      EXPECT_EQ(backend == GraphBeamBackend::BlockHeap,
-                (std::is_same_v<Heap, BlockHeap>));
+      EXPECT_EQ(backend == Backend::LinearPool,
+                (std::is_same_v<Heap, turbo::LinearPool<float>>));
 #if defined(ZVEC_TURBO_HAVE_AVX512)
-      EXPECT_EQ(backend == GraphBeamBackend::Flat,
+      EXPECT_EQ(backend == Backend::FlatBeamAvx512,
                 (std::is_same_v<Heap, turbo::FlatBeam>));
-      EXPECT_EQ(backend == GraphBeamBackend::Block,
+      EXPECT_EQ(backend == Backend::BlockBeamAvx512,
                 (std::is_same_v<Heap, turbo::BlockBeam>));
 #endif
 #if defined(ZVEC_TURBO_HAVE_AVX2)
-      EXPECT_EQ(backend == GraphBeamBackend::FlatAvx2,
+      EXPECT_EQ(backend == Backend::BlockHeapAvx2,
+                (std::is_same_v<Heap, turbo::BlockHeap>));
+      EXPECT_EQ(backend == Backend::FlatBeamAvx2,
                 (std::is_same_v<Heap, turbo::FlatBeamAvx2>));
-      EXPECT_EQ(backend == GraphBeamBackend::BlockAvx2,
+      EXPECT_EQ(backend == Backend::BlockBeamAvx2,
                 (std::is_same_v<Heap, turbo::BlockBeamAvx2>));
 #endif
-#if defined(ZVEC_GRAPH_BEAM_NEON)
-      EXPECT_EQ(backend == GraphBeamBackend::FlatNeon,
+#if defined(AILEGO_ARM64_GNU_LIKE)
+      EXPECT_EQ(backend == Backend::FlatBeamNeon,
                 (std::is_same_v<Heap, turbo::FlatBeamNeon>));
-      EXPECT_EQ(backend == GraphBeamBackend::BlockNeon,
+      EXPECT_EQ(backend == Backend::BlockBeamNeon,
                 (std::is_same_v<Heap, turbo::BlockBeamNeon>));
 #endif
       EXPECT_EQ(capacity, SearchHeap::capacity(active));
@@ -103,10 +105,9 @@ TEST(SearchHeap, SelectsGraphPoolAtWindowBoundaries) {
 }
 
 TEST(SearchHeap, SimdPolicyUsesLayoutWithinItsWindow) {
-  using Backend = GraphBeamBackend;
-  const auto &cpu = ailego::internal::CpuFeatures::static_flags_;
-  const Backend fallback =
-      cpu.supports_avx2_target() ? Backend::BlockHeap : Backend::LinearPool;
+  [[maybe_unused]] const auto &cpu =
+      ailego::internal::CpuFeatures::static_flags_;
+  Backend fallback = Backend::LinearPool;
 
   struct Layout {
     Backend flat;
@@ -115,23 +116,27 @@ TEST(SearchHeap, SimdPolicyUsesLayoutWithinItsWindow) {
   };
   Layout expected{fallback, fallback, 128};
 #if defined(ZVEC_TURBO_HAVE_AVX2)
-  if (cpu.supports_avx2_target())
-    expected = {Backend::FlatAvx2, Backend::BlockAvx2, 64};
-#endif
-#if defined(ZVEC_TURBO_HAVE_AVX512)
-  if (cpu.supports_avx512_target()) expected = {Backend::Flat, Backend::Block, 128};
-#endif
-#if defined(ZVEC_GRAPH_BEAM_NEON)
-  if (ailego::internal::CpuFeatures::static_flags_.NEON) {
-    expected = {Backend::FlatNeon, Backend::BlockNeon, 128};
+  if (cpu.supports_avx2_target()) {
+    fallback = Backend::BlockHeapAvx2;
+    expected = {Backend::FlatBeamAvx2, Backend::BlockBeamAvx2, 64};
   }
 #endif
-  EXPECT_EQ(fallback, select_graph_beam(0));
-  EXPECT_EQ(expected.flat, select_graph_beam(1));
-  EXPECT_EQ(expected.flat, select_graph_beam(expected.max_flat));
-  EXPECT_EQ(expected.block, select_graph_beam(expected.max_flat + 1));
-  EXPECT_EQ(expected.block, select_graph_beam(98304));
-  EXPECT_EQ(fallback, select_graph_beam(98305));
+#if defined(ZVEC_TURBO_HAVE_AVX512)
+  if (cpu.supports_avx512_target()) {
+    expected = {Backend::FlatBeamAvx512, Backend::BlockBeamAvx512, 128};
+  }
+#endif
+#if defined(AILEGO_ARM64_GNU_LIKE)
+  if (cpu.NEON) {
+    expected = {Backend::FlatBeamNeon, Backend::BlockBeamNeon, 128};
+  }
+#endif
+  EXPECT_EQ(fallback, select_search_pool(0));
+  EXPECT_EQ(expected.flat, select_search_pool(1));
+  EXPECT_EQ(expected.flat, select_search_pool(expected.max_flat));
+  EXPECT_EQ(expected.block, select_search_pool(expected.max_flat + 1));
+  EXPECT_EQ(expected.block, select_search_pool(98304));
+  EXPECT_EQ(fallback, select_search_pool(98305));
 }
 
 TEST(SearchHeap, ExportsExpandedGraphCandidatesAndStopsAtCallbackLimit) {
@@ -180,8 +185,12 @@ TEST(SearchHeap, WideFallbackRetainsBestCandidatesAfterExpansion) {
   heap.reset_pool(kEf, 8);
   heap.dispatch([&](auto &pool) {
     using Pool = std::decay_t<decltype(pool)>;
-    if constexpr (std::is_same_v<Pool, BlockHeap> ||
-                  std::is_same_v<Pool, LinearPool<float>>) {
+    constexpr bool is_wide_pool =
+#if defined(ZVEC_TURBO_HAVE_AVX2)
+        std::is_same_v<Pool, turbo::BlockHeap> ||
+#endif
+        std::is_same_v<Pool, turbo::LinearPool<float>>;
+    if constexpr (is_wide_pool) {
       pool.push_block(scores.data(), ids.data(), kEf);
       ASSERT_EQ(kEf, static_cast<uint32_t>(pool.size()));
       EXPECT_EQ(0U, static_cast<uint32_t>(pool.pop()));
@@ -195,7 +204,7 @@ TEST(SearchHeap, WideFallbackRetainsBestCandidatesAfterExpansion) {
       EXPECT_EQ(kEf + 6, static_cast<uint32_t>(pool.pop_with_next(&next)));
       EXPECT_EQ(kEf + 4, next);
     } else {
-      FAIL() << "Expected a legacy pool for this window";
+      FAIL() << "Expected a wide-window fallback pool";
     }
   });
 
