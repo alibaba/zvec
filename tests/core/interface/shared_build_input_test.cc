@@ -14,8 +14,10 @@
 
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <string>
 #include <vector>
@@ -278,6 +280,87 @@ TEST_F(SharedBuildInputTest, ClosingAfterChangingDirectoryDiscardsInput) {
 }
 
 #if !defined(_WIN32)
+TEST_F(SharedBuildInputTest, BuildOverwritesFileInReadOnlyDirectory) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr uint32_t kDimension = 64;
+  constexpr uint32_t kCount = 64;
+  const auto output_directory = directory_ / "output";
+  const auto scratch_directory = fs::absolute(directory_ / "scratch");
+  ASSERT_TRUE(fs::create_directory(output_directory));
+  ASSERT_TRUE(fs::create_directory(scratch_directory));
+  const auto output = output_directory / "index";
+  ASSERT_TRUE(std::ofstream(output).good());
+  fs::permissions(output, fs::perms::owner_read | fs::perms::owner_write);
+  const auto permissions = fs::status(output_directory).permissions();
+  const auto restore_permissions = ailego::ScopeGuard::Make([&] {
+    std::error_code error;
+    fs::permissions(output_directory, permissions, error);
+    EXPECT_FALSE(error);
+  });
+  fs::permissions(output_directory, static_cast<fs::perms>(0555));
+  std::error_code error;
+  if (fs::create_directory(output_directory / "permission-probe", error)) {
+    GTEST_SKIP() << "Directory write permissions are not enforced";
+  }
+  ASSERT_EQ(std::errc::permission_denied, error);
+
+  const char *previous_tmpdir = std::getenv("TMPDIR");
+  const bool had_tmpdir = previous_tmpdir != nullptr;
+  const std::string saved_tmpdir = had_tmpdir ? previous_tmpdir : "";
+  const auto restore_tmpdir = ailego::ScopeGuard::Make([&] {
+    EXPECT_EQ(0, had_tmpdir ? setenv("TMPDIR", saved_tmpdir.c_str(), 1)
+                            : unsetenv("TMPDIR"));
+  });
+  ASSERT_EQ(0, setenv("TMPDIR", scratch_directory.c_str(), 1));
+
+  std::vector<BaseIndexParam::Pointer> params{
+      IVFIndexParamBuilder()
+          .with_data_type(DataType::DT_FP32)
+          .with_metric_type(MetricType::kL2sq)
+          .with_dimension(kDimension)
+          .with_n_list(2)
+          .build()};
+#if RABITQ_SUPPORTED
+  params.push_back(IVFRabitqIndexParamBuilder()
+                       .with_data_type(DataType::DT_FP32)
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_dimension(kDimension)
+                       .with_n_list(2)
+                       .build());
+#endif
+#if DISKANN_SUPPORTED
+  params.push_back(DiskAnnIndexParamBuilder()
+                       .with_data_type(DataType::DT_FP32)
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_dimension(kDimension)
+                       .with_max_degree(8)
+                       .with_list_size(16)
+                       .with_pq_chunk_num(4)
+                       .build());
+#endif
+  const auto path = ailego::FileHelper::PathToUtf8(output);
+  for (const auto &param : params) {
+    SCOPED_TRACE(static_cast<int>(param->index_type));
+    auto index = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, index);
+    ASSERT_EQ(0, index->open(path, {bp, true}));
+    std::array<float, kDimension> row;
+    for (uint32_t id = 0; id < kCount; ++id) {
+      row.fill(static_cast<float>(id + 1));
+      ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, id));
+    }
+    EXPECT_FALSE(fs::is_empty(scratch_directory));
+    ASSERT_EQ(0, index->train());
+    ASSERT_EQ(0, index->close());
+    EXPECT_TRUE(fs::is_empty(scratch_directory));
+    ASSERT_EQ(0, index->open(path, {bp, false, true}));
+    EXPECT_EQ(kCount, index->get_doc_count());
+    ASSERT_EQ(0, index->close());
+  }
+}
+
 TEST_F(SharedBuildInputTest, ClosingAfterRenamingOutputParentDiscardsInput) {
   using namespace core_interface;
   namespace fs = std::filesystem;
