@@ -14,40 +14,40 @@
 
 ## Comparison with main
 
-Apple Clang 21 Release on macOS ARM64. Pre-merge main is `d0e3124db`. The re-run revision is `3a3cd8e5b59475d75277fa3df64b30561068c9d6`.
+Apple Clang 21 Release on macOS ARM64. Main is `d0e3124db`. The PR revision is `7224ee4194c1b1c7f2c7f2cc18a8f2fe3733701e`.
 
-Completed 72 of 72 workloads. Each workload used a fresh index and the same 10,000,000-document input as the archived run. All current indexes passed full DocID verification for every query input. The screen compares the median of three 100 ms samples per revision. Cases above 10% received alternating 450 ms rechecks. Candidates still above 10% received six 900 ms pairs.
+Completed 72 of 72 workloads. For each workload both revisions built fresh indexes from the same 10,000,000-document input. Both indexes passed full DocID verification for every input. Every query received three alternating pairs of 100 ms samples. Queries flagged above 10%, the four endpoint cases, and previously confirmed regressions received six 220 ms pairs. Candidates still above 10% received six 450 ms pairs.
 
 ### Query results
 
-| Query path | Comparisons | Median latency change | Geometric mean speedup | More than 10% faster | Screened above 10% slower |
+| Query path | Comparisons | Median paired latency change | Geometric mean speedup | More than 10% faster | Screened above 10% slower |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| All queries | 1464 | -19.4% | 2.324× | 791 | 189 |
-| All range queries | 1008 | -60.5% | 3.469× | 745 | 42 |
-| Prefix add or subtract | 668 | -76.7% | 5.854× | 661 | 0 |
-| Direct scan with sparse union | 34 | -28.0% | 1.327× | 25 | 1 |
-| Other direct scan | 306 | +3.5% | 1.232× | 59 | 41 |
-| Non-range | 456 | +4.2% | 0.958× | 46 | 147 |
+| All queries | 1464 | -16.2% | 2.405× | 755 | 39 |
+| All range queries | 1008 | -62.4% | 3.529× | 730 | 18 |
+| Prefix add or subtract | 675 | -77.2% | 5.862× | 666 | 7 |
+| Direct scan with sparse union | 34 | -28.6% | 1.356× | 25 | 0 |
+| Other direct scan | 299 | -0.0% | 1.251× | 39 | 11 |
+| Non-range | 456 | -0.6% | 1.030× | 25 | 21 |
 
 ### Confirmed query regressions
 
-| Workload | Query | Pre-merge main (µs) | Current main (µs) | Wall time | Thread CPU | Query plan | Evidence |
+| Workload | Query | Main (µs) | #938 (µs) | Wall time | Thread CPU | PR plan | Evidence |
 | --- | --- | ---: | ---: | ---: | ---: | --- | --- |
-| W06 | `is_null` | 28.30 | 31.53 | +12.8% | +12.8% | Non-range | Loading prefixes increased latency by 8.7% on the same index. |
-| W18 | `is_null` | 28.15 | 31.58 | +12.0% | +12.0% | Non-range | Loading prefixes increased latency by 8.0% on the same index. |
-| W30 | `is_null` | 28.13 | 32.12 | +12.9% | +12.8% | Non-range | Loading prefixes increased latency by 9.3% on the same index. |
-| W36 | `is_null` | 27.97 | 31.31 | +11.9% | +11.9% | Non-range | Loading prefixes increased latency by 9.5% on the same index. |
-| W39 | `is_null` | 28.07 | 31.90 | +13.0% | +12.9% | Non-range | Loading prefixes increased latency by 9.8% on the same index. |
-| W45 | `is_null` | 28.76 | 31.95 | +10.3% | +10.9% | Non-range | Loading prefixes increased latency by 10.5% on the same index. |
-| W48 | `is_null` | 28.35 | 31.19 | +11.1% | +11.1% | Non-range | Loading prefixes increased latency by 7.7% on the same index. |
-| W60 | `is_null` | 28.19 | 31.67 | +11.5% | +11.5% | Non-range | Loading prefixes increased latency by 9.4% on the same index. |
-| W69 | `is_null` | 28.19 | 31.31 | +10.5% | +10.5% | Non-range | Loading prefixes increased latency by 9.7% on the same index. |
+| W21 | `is_null` | 43.50 | 47.65 | +15.7% | +9.2% | Non-range | The follow-up on the retained PR index measured +1.3% against the baseline copy path. |
+| W25 | `gt_q01` | 16.39 | 60.90 | +243.1% | +250.7% | Prefix subtract | The selected prefix plan adds work. Removing prefix candidates reduced latency by 70.1% on the same index. |
+| W25 | `lt_q99` | 20.20 | 73.39 | +253.0% | +266.1% | Prefix add | The selected prefix plan adds work. Removing prefix candidates reduced latency by 75.3% on the same index. |
+| W31 | `lt_q99` | 20.24 | 52.35 | +150.9% | +151.0% | Prefix add | The selected prefix plan adds work. Removing prefix candidates reduced latency by 60.4% on the same index. |
+| W43 | `lt_q99` | 27.49 | 85.94 | +213.1% | +213.5% | Prefix add | The selected prefix plan adds work. Removing prefix candidates reduced latency by 72.3% on the same index. |
+| W57 | `is_null` | 28.16 | 30.91 | +11.4% | +11.4% | Non-range | The follow-up on the retained PR index measured +6.8% against the baseline copy path. |
+| W61 | `gt_q01` | 12.93 | 45.52 | +250.9% | +250.7% | Prefix subtract | The selected prefix plan adds work. Removing prefix candidates reduced latency by 73.3% on the same index. |
+| W61 | `lt_q99` | 13.12 | 51.81 | +295.9% | +295.6% | Prefix add | The selected prefix plan adds work. Removing prefix candidates reduced latency by 75.7% on the same index. |
+| W67 | `gt_q01` | 17.25 | 51.33 | +200.9% | +201.5% | Prefix subtract | The selected prefix plan adds work. Removing prefix candidates reduced latency by 68.6% on the same index. |
 
-Nine queries exceeded 10% during the 900 ms confirmation. All nine were `IS NULL` and received a same-index prefix-load control.
+Nine queries exceeded 10% during the 450 ms confirmation. Seven were attributed to prefix plan selection. The remaining two `IS NULL` cases received a same-index follow-up.
 
 ### Previous regression recheck
 
-All seven endpoint regressions attributed to prefix selection on `7224ee419` came in under the 10% threshold in the re-run. Against `7224ee419`, two `IS NULL` cases remained above 10% in nine 1,200 ms rounds (W30 +11.49% and W60 +10.44%). With prefix loading disabled on the same indexes, the changes were +1.27% and +1.17%, respectively.
+All 24 cases above 10% on `3c25250ca` were rerun on `7224ee419`. 17 came in under the threshold on recheck. The 7 that persisted are the prefix-selection cases in the confirmation table. W43 `lt_q99` is the only confirmed query regression from W37 through W54.
 
 ### Direct-scan complement cost follow-up
 
@@ -80,13 +80,13 @@ Both follow-up ratios were below 10%. Loading prefixes at open increased the med
 
 ### Build costs
 
-| Metric | Median change | Pre-merge main median | Current main median | Workloads above 10% |
+| Metric | Median paired change | Main median | #938 median | Workloads above 10% |
 | --- | ---: | ---: | ---: | ---: |
-| Build time | +7.0% | 11.17 s | 12.03 s | 26 |
-| Insert time | +6.0% | 8.57 s | 9.27 s | 19 |
-| Seal and optimize | +17.9% | 0.97 s | 1.14 s | 43 |
+| Build time | +1.6% | 11.17 s | 11.47 s | 15 |
+| Insert time | -0.2% | 8.57 s | 8.61 s | 5 |
+| Seal and optimize | +39.0% | 0.97 s | 1.13 s | 56 |
 | Index size | +26.8% | 49.08 MiB | 65.54 MiB | 50 |
-| Peak build RSS | — | 60.13 MiB | — | — |
+| Peak build RSS | +38.6% | 60.13 MiB | 97.38 MiB | 62 |
 
 ### W07 seal-time compaction control
 
