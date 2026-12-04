@@ -157,12 +157,16 @@ class TemporaryBufferStorage {
     // FileDumper normally creates the output's parent directories. Scratch is
     // needed before dump, so preserve that behavior here, including UTF-8
     // paths on Windows. These caller-owned parents are never removed by us.
-    const auto parent = ailego::FileHelper::PathFromUtf8(prefix).parent_path();
-    if (!parent.empty()) {
-      std::error_code error;
-      std::filesystem::create_directories(parent, error);
+    auto parent = ailego::FileHelper::PathFromUtf8(prefix).parent_path();
+    std::error_code error;
+    // Keep cleanup tied to the creation directory even if the process moves.
+    if (!parent.is_absolute()) {
+      parent = parent.empty() ? std::filesystem::current_path(error)
+                              : std::filesystem::absolute(parent, error);
       if (error) return IndexError_OpenFile;
     }
+    std::filesystem::create_directories(parent, error);
+    if (error) return IndexError_OpenFile;
     static std::atomic<uint64_t> sequence{0};
     const auto stamp =
         std::chrono::steady_clock::now().time_since_epoch().count();
@@ -173,7 +177,6 @@ class TemporaryBufferStorage {
       auto native_path = directory / "data";
       std::string path = ailego::FileHelper::PathToUtf8(native_path);
 #if defined(_WIN32)
-      std::error_code error;
       const bool created = std::filesystem::create_directory(directory, error);
       if (!created && error && error != std::errc::file_exists)
         return IndexError_OpenFile;

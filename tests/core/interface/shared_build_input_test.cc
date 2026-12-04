@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 #include <gtest/gtest.h>
+#include <ailego/pattern/scope_guard.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/interface/index.h>
 #include <zvec/core/interface/index_factory.h>
@@ -224,13 +225,48 @@ TEST_F(SharedBuildInputTest, TemporaryScratchIsDiscardedWithoutPublishing) {
   EXPECT_TRUE(std::filesystem::is_directory(directory_));
 }
 
+TEST_F(SharedBuildInputTest, ClosingAfterChangingDirectoryDiscardsInput) {
+  using namespace core_interface;
+  constexpr uint32_t kDimension = 64;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  const auto input_directory = directory_ / "input";
+  const auto other_directory = directory_ / "other";
+  ASSERT_TRUE(std::filesystem::create_directory(input_directory));
+  ASSERT_TRUE(std::filesystem::create_directory(other_directory));
+
+  const auto param = IVFIndexParamBuilder()
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_data_type(DataType::DT_FP32)
+                         .with_dimension(kDimension)
+                         .with_n_list(1)
+                         .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  const auto path = ailego::FileHelper::PathToUtf8(input_directory / "index");
+  ASSERT_EQ(0, index->open(path, {bp, true}));
+  const std::array<float, kDimension> row{};
+  ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, 0));
+  ASSERT_FALSE(std::filesystem::is_empty(input_directory));
+
+  const auto original_directory = std::filesystem::current_path();
+  const auto restore_directory = ailego::ScopeGuard::Make([&] {
+    std::error_code error;
+    std::filesystem::current_path(original_directory, error);
+    EXPECT_FALSE(error);
+  });
+  std::filesystem::current_path(other_directory);
+  ASSERT_EQ(0, index->close());
+  EXPECT_TRUE(std::filesystem::is_empty(original_directory / input_directory));
+}
+
 TEST_F(SharedBuildInputTest, ScratchNameDoesNotDependOnOutputNameLength) {
   const auto output = directory_ / std::string(255, 'x');
   const auto prefix = ailego::FileHelper::PathToUtf8(output) + ".input";
   core::TemporaryBufferStorage::Pointer scratch;
   ASSERT_EQ(0, core::TemporaryBufferStorage::CreateEmpty(prefix, &scratch));
   const auto private_file = ailego::FileHelper::PathFromUtf8(scratch->path());
-  EXPECT_EQ(directory_, private_file.parent_path().parent_path());
+  EXPECT_EQ(std::filesystem::absolute(directory_),
+            private_file.parent_path().parent_path());
   EXPECT_TRUE(std::filesystem::is_regular_file(private_file));
   scratch.reset();
   EXPECT_TRUE(std::filesystem::is_empty(directory_));

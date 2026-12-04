@@ -261,12 +261,6 @@ int IVFIndex::open(const std::string &file_path,
   }
 #endif
   if (is_open_ && buffered_input_) return core::IndexError_NoReady;
-  if (const int ret = restore_merge_source(param_); ret != 0) return ret;
-  if (storage_options.create_new && !builder_) {
-    const IVFIndexParam configured(param_);
-    const int ret = reset_build_pipeline(configured);
-    if (ret != 0) return ret;
-  }
   ailego::Params storage_params;
   const char *name;
   switch (storage_options.type) {
@@ -287,6 +281,7 @@ int IVFIndex::open(const std::string &file_path,
   int ret = storage->init(storage_params);
   if (ret != 0) return ret;
   std::string next_path(file_path);
+  if (const int ret = restore_merge_source(param_); ret != 0) return ret;
   std::shared_ptr<BufferedInput> input;
   if (!storage_options.create_new) {
     ret = storage->open(next_path, false);
@@ -303,6 +298,23 @@ int IVFIndex::open(const std::string &file_path,
         ailego::MemoryLimitPool::get_instance().capacity() != 0) {
       input = std::make_shared<BufferedInput>(input_vector_meta_,
                                               next_path + ".input");
+    }
+    if (!builder_) {
+      // Keep the current reader available until the new build is initialized.
+      IVFIndex fresh;
+      ret = fresh.init(param_);
+      if (ret != 0) return ret;
+      builder_ = std::move(fresh.builder_);
+      streamer_ = std::move(fresh.streamer_);
+      converter_ = std::move(fresh.converter_);
+      reformer_ = std::move(fresh.reformer_);
+      metric_ = std::move(fresh.metric_);
+      proxima_index_meta_ = std::move(fresh.proxima_index_meta_);
+      proxima_index_params_ = std::move(fresh.proxima_index_params_);
+      streamer_vector_meta_ = fresh.streamer_vector_meta_;
+      ivf_quantizer_ = std::move(fresh.ivf_quantizer_);
+      legacy_rabitq_ = fresh.legacy_rabitq_;
+      use_rabitq_ = fresh.use_rabitq_;
     }
     build_stage_ = BuildStage::kCollecting;
     is_trained_ = false;

@@ -416,7 +416,7 @@ class MergedProviderIndexHolder::OrdinalReader final
                                 : map_->keys[source.key_offset + rank];
     const void *raw = nullptr;
     int ret = provider_->get_vector(source_key, block_);
-    if (ret == IndexError_NotImplemented) {
+    if (ret == IndexError_NotImplemented && !source.need_revert) {
       block_ = {};
       raw = provider_->get_vector(source_key);
       ret = raw ? 0 : IndexError_Runtime;
@@ -494,9 +494,9 @@ int MergedProviderIndexHolder::create_ordinal_reader(
   if (status() != 0) {
     return status();
   }
-  // Builders on the ordinary path retain their established conversion policy.
+  // Decoded rows must be owned by the builder or read from a fixed version.
   for (const auto &source : sources_) {
-    if (source.need_revert && !source.snapshot_rows && !prefer_ordinal_reads_) {
+    if (source.need_revert && !source.snapshot_rows && !source.version) {
       return IndexError_NotImplemented;
     }
   }

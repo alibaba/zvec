@@ -564,13 +564,14 @@ class ReadFailureReformer : public IndexReformer {
   int revert(const void *in, const IndexQueryMeta &meta,
              std::string *out) const override {
     if (fail && *static_cast<const float *>(in) == failed_value) {
-      return IndexError_ReadData;
+      return error;
     }
     out->assign(static_cast<const char *>(in), meta.element_size());
     return 0;
   }
   bool fail{false};
   float failed_value{0.0F};
+  int error{IndexError_ReadData};
 };
 
 class RetainingTestBuilder : public IndexBuilder {
@@ -1510,7 +1511,7 @@ TEST(MergedProviderIndexHolderTest,
 }
 
 TEST(MergedProviderIndexHolderTest,
-     OrdinalReaderDeclinesReformationBeforeAnyPass) {
+     OrdinalReaderDeclinesReformationWithoutSourceVersion) {
   class CopyReformer : public IndexReformer {
    public:
     int init(const ailego::Params &) override {
@@ -1539,7 +1540,8 @@ TEST(MergedProviderIndexHolderTest,
   source.need_revert = true;
   source.reformer = reformer;
   MergedProviderIndexHolder holder(
-      IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension), {source});
+      IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension), {source}, {},
+      /*prefer_ordinal_reads=*/true);
   ASSERT_EQ(0, holder.init(IndexFilter()));
   OrdinalAccessHolder::Reader::Pointer reader;
   EXPECT_EQ(IndexError_NotImplemented, holder.create_ordinal_reader(&reader));
@@ -1556,6 +1558,7 @@ TEST(MergedProviderIndexHolderTest, OrdinalReadsPropagateReformerErrors) {
   auto reformer = std::make_shared<ReadFailureReformer>();
   source.reformer = reformer;
   source.need_revert = true;
+  source.version = MakeProvider({{0, 0.0F}, {3, 1.0F}});
   MergedProviderIndexHolder holder(source.provider_meta, {source}, {},
                                    /*prefer_ordinal_reads=*/true);
   ASSERT_EQ(0, holder.init({}));
@@ -1569,6 +1572,17 @@ TEST(MergedProviderIndexHolderTest, OrdinalReadsPropagateReformerErrors) {
   EXPECT_FLOAT_EQ(1.0F, static_cast<const float *>(data)[0]);
   reformer->fail = true;
   reformer->failed_value = 1.0F;
+  reformer->error = IndexError_NoMemory;
+  EXPECT_EQ(IndexError_NoMemory, reader->read(1, &key, &data));
+  EXPECT_EQ(nullptr, data);
+  EXPECT_EQ(0, holder.status());
+  reformer->fail = false;
+  ASSERT_EQ(0, reader->read(1, &key, &data));
+  ASSERT_NE(nullptr, data);
+  EXPECT_FLOAT_EQ(1.0F, static_cast<const float *>(data)[0]);
+
+  reformer->fail = true;
+  reformer->error = IndexError_ReadData;
   EXPECT_EQ(IndexError_ReadData, reader->read(1, &key, &data));
   EXPECT_EQ(nullptr, data);
   EXPECT_EQ(IndexError_ReadData, holder.status());

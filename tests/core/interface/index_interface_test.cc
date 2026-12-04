@@ -1819,6 +1819,48 @@ TEST(IndexInterface, IvfCacheFetchRejectsMissingDocuments) {
   }
 }
 
+TEST(IndexInterface, IvfRejectedOpenPreservesTrainedIndex) {
+  const std::string root = "ivf_rejected_open";
+  const auto path = root + "/index";
+  zvec::test_util::RemoveTestFiles(root);
+  auto cleanup = zvec::ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(root); });
+  auto param = IVFIndexParamBuilder()
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_data_type(DataType::DT_FP32)
+                   .with_dimension(16)
+                   .with_n_list(1)
+                   .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+  const std::array<float, 16> row{1.0F};
+  const VectorData data{DenseVector{row.data()}};
+  ASSERT_EQ(0, index->add(data, 0));
+  ASSERT_EQ(0, index->train());
+  auto query = IVFQueryParamBuilder().with_topk(1).with_nprobe(1).build();
+  for (bool reopen : {false, true}) {
+    SCOPED_TRACE(reopen);
+    if (reopen) {
+      ASSERT_EQ(zvec::core::IndexError_Unsupported,
+                index->open(root + "/rejected",
+                            {StorageOptions::StorageType::kMemory, true}));
+    }
+    ASSERT_TRUE(index->is_trained());
+    VectorDataBuffer fetched;
+    ASSERT_EQ(0, index->fetch(0, &fetched));
+    EXPECT_EQ(
+        std::string(reinterpret_cast<const char *>(row.data()), sizeof(row)),
+        std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+    SearchResult result;
+    ASSERT_EQ(0, index->search(data, query, &result));
+    ASSERT_EQ(1u, result.doc_list_.size());
+    EXPECT_EQ(0u, result.doc_list_.front().key());
+    EXPECT_FLOAT_EQ(0.0F, result.doc_list_.front().score());
+  }
+  ASSERT_EQ(0, index->close());
+}
+
 TEST(IndexInterface, IvfRejectsMergeIntoReadyIndexWithoutChangingFile) {
   const std::string path = "ivf_ready_merge.index";
   const std::string source_path = "ivf_ready_merge_source.index";
@@ -2483,8 +2525,95 @@ TEST(IndexInterface, IvfDumpRetryRetainsDecodedFlatInput) {
   }
 }
 
+#if DISKANN_SUPPORTED && !defined(_WIN32)
+TEST(IndexInterface, IvfDumpRetryRetainsDecodedDiskAnnInputAfterRebuild) {
+  static constexpr uint32_t kDimension = 16;
+  constexpr uint32_t kCount = 64;
+  const auto mmap = StorageOptions::StorageType::kMMAP;
+  const auto bp = StorageOptions::StorageType::kBufferPool;
+  auto &budget = zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto old_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(old_budget)); });
+
+  const std::string root = "ivf_retry_decoded_diskann";
+  const auto source_path = root + "/source";
+  const auto target_path = root + "/blocked";
+  zvec::test_util::RemoveTestFiles(root);
+  auto cleanup = zvec::ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(root); });
+  const auto diskann =
+      DiskAnnIndexParamBuilder()
+          .with_metric_type(MetricType::kL2sq)
+          .with_data_type(DataType::DT_FP32)
+          .with_quantizer_param(QuantizerParam(QuantizerType::kFP16))
+          .with_dimension(kDimension)
+          .with_max_degree(8)
+          .with_list_size(16)
+          .with_pq_chunk_num(2)
+          .build();
+  const auto ivf = IVFIndexParamBuilder()
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_data_type(DataType::DT_FP32)
+                       .with_dimension(kDimension)
+                       .with_n_list(2)
+                       .build();
+  const auto row_at = [](uint32_t id, bool replacement) {
+    std::array<float, kDimension> row;
+    row.fill(static_cast<float>(id + 1 + (replacement ? 512 : 0)));
+    return row;
+  };
+  const auto write_source = [&](const Index::Pointer &source,
+                                bool replacement) {
+    ASSERT_NE(nullptr, source);
+    ASSERT_EQ(0, source->open(source_path, {mmap, true}));
+    for (uint32_t id = 0; id < kCount; ++id) {
+      const auto row = row_at(id, replacement);
+      ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
+    }
+    ASSERT_EQ(0, source->train());
+    VectorDataBuffer fetched;
+    ASSERT_EQ(0, source->fetch(0, &fetched));
+    const auto row = row_at(0, replacement);
+    ASSERT_EQ(
+        std::string(reinterpret_cast<const char *>(row.data()), sizeof(row)),
+        std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+  };
+  auto source = IndexFactory::CreateAndInitIndex(*diskann);
+  ASSERT_NO_FATAL_FAILURE(write_source(source, false));
+  ASSERT_TRUE(std::filesystem::create_directory(target_path));
+  auto target = IndexFactory::CreateAndInitIndex(*ivf);
+  ASSERT_NE(nullptr, target);
+  ASSERT_EQ(0, target->open(target_path, {bp, true}));
+  ASSERT_EQ(zvec::core::IndexError_CreateFile, target->merge({source}, {}));
+  EXPECT_FALSE(target->is_trained());
+  ASSERT_EQ(0, source->close());
+
+  // Rebuild over the same file so any deferred read sees different bytes.
+  auto replacement = IndexFactory::CreateAndInitIndex(*diskann);
+  ASSERT_NO_FATAL_FAILURE(write_source(replacement, true));
+  ASSERT_EQ(0, replacement->close());
+  ASSERT_TRUE(std::filesystem::remove(target_path));
+  ASSERT_EQ(0, target->train());
+  ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, target->open(target_path, {bp, false, true}));
+  ASSERT_EQ(kCount, target->get_doc_count());
+  for (uint32_t id = 0; id < kCount; ++id) {
+    VectorDataBuffer fetched;
+    ASSERT_EQ(0, target->fetch(id, &fetched)) << id;
+    const auto row = row_at(id, false);
+    EXPECT_EQ(
+        std::string(reinterpret_cast<const char *>(row.data()), sizeof(row)),
+        std::get<DenseVectorBuffer>(fetched.vector_buffer).data)
+        << id;
+  }
+  ASSERT_EQ(0, target->close());
+}
+#endif
+
 TEST(IndexInterface, IvfFilteredWritableFlatInputFitsBelowSourceSize) {
-  constexpr uint32_t kDimension = 512;
+  static constexpr uint32_t kDimension = 512;
   constexpr uint32_t kRowCount = 8193;
   constexpr uint32_t kSparseStride = 31;
   constexpr size_t kBudget = 96UL << 20;
