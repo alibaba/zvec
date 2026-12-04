@@ -455,7 +455,7 @@ class ZVEC_CORE_API IVFIndex : public Index {
 
   std::shared_ptr<zvec::turbo::Quantizer> ivf_quantizer_{};
 
-  enum class BuildStage { kCollecting, kTrained, kBuilt, kDumped };
+  enum class BuildStage { kCollecting, kTrained, kBuilt, kDumped, kMergeFailed };
 
   int reset_builder();
   int dump_and_open();
@@ -615,7 +615,7 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
   int generate_holder();
 
  private:
-  enum class BuildStage { kCollecting, kTrained, kBuilt, kDumped };
+  enum class BuildStage { kCollecting, kTrained, kBuilt, kDumped, kMergeFailed };
   int reset_builder();
   int dump_and_open();
   BuildStage build_stage_{BuildStage::kCollecting};

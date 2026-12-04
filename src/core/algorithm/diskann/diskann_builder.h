@@ -56,6 +56,13 @@ class DiskAnnBuilder : public IndexBuilder {
   //! Dump index into storage
   int dump(const IndexDumper::Pointer &dumper) override;
 
+  const IndexHolder::Pointer &merge_input() const {
+    return holder_;
+  }
+  void replace_merge_input(IndexHolder::Pointer holder) {
+    holder_ = std::move(holder);
+  }
+
   //! Retrieve statistics
   const Stats &stats() const override {
     return stats_;

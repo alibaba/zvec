@@ -31,6 +31,8 @@ class BufferedInput final : public core::IndexHolder,
  public:
   BufferedInput(core::IndexQueryMeta meta, std::string prefix);
   ~BufferedInput() override;
+  static int CopyForRetry(core::IndexHolder &source, const std::string &path,
+                          std::shared_ptr<BufferedInput> *out);
   int add(uint32_t key, const void *data);
   int fetch(uint32_t key, std::string *out) const;
   int fetch(uint32_t key, ailego::BudgetedStringBuffer *out) const;

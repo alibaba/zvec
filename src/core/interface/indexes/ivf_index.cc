@@ -20,6 +20,7 @@
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/core/interface/index.h>
 #include "algorithm/cluster/cluster_params.h"
+#include "algorithm/ivf/ivf_builder.h"
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf/ivf_streamer.h"
 #include "algorithm/ivf_rabitq/ivf_rabitq_params.h"
@@ -684,6 +685,28 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
   // Index::merge marks the reduce phase complete. IVF is not usable until
   // dump/open finishes; train() may resume that phase if it fails.
   is_trained_ = false;
-  return dump_and_open();
+  bool retry_ready = false;
+  AILEGO_DEFER([&]() {
+    if (!retry_ready && build_stage_ == BuildStage::kBuilt) {
+      build_stage_ = BuildStage::kMergeFailed;
+      builder_.reset();
+    }
+  });
+  const int dump_status = dump_and_open();
+  if (build_stage_ != BuildStage::kBuilt) return dump_status;
+  auto &builder = static_cast<core::IVFBuilder &>(*builder_);
+  if (!builder.merge_input()) {
+    retry_ready = true;
+    return dump_status;
+  }
+
+  // Before handing control back to the caller, detach the pending build from
+  // source files that can be rewritten in place.
+  std::shared_ptr<BufferedInput> input;
+  ret = BufferedInput::CopyForRetry(*builder.merge_input(), file_path_, &input);
+  if (ret == 0) ret = builder.replace_merge_input(std::move(input));
+  retry_ready = ret == 0;
+  if (!retry_ready) LOG_ERROR("Failed to retain IVF merge input, ret=%d", ret);
+  return dump_status;
 }
 }  // namespace zvec::core_interface

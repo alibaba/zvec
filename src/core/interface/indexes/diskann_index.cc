@@ -19,6 +19,7 @@
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/core/interface/index.h>
 #if DISKANN_SUPPORTED
+#include "algorithm/diskann/diskann_builder.h"
 #include "algorithm/diskann/diskann_params.h"
 #include "utility/utility_params.h"
 #include "buffered_input.h"
@@ -482,7 +483,25 @@ int DiskAnnIndex::merge(const std::vector<Index::Pointer> &indexes,
   // until publication succeeds, but ignore its previous read status.
   if (buffered_input_) buffered_input_->reset_status();
   is_trained_ = false;
-  return dump_and_open();
+  bool retry_ready = false;
+  AILEGO_DEFER([&]() {
+    if (!retry_ready && build_stage_ == BuildStage::kBuilt) {
+      build_stage_ = BuildStage::kMergeFailed;
+      builder_.reset();
+    }
+  });
+  const int dump_status = dump_and_open();
+  if (build_stage_ != BuildStage::kBuilt) return dump_status;
+  auto &builder = static_cast<core::DiskAnnBuilder &>(*builder_);
+  std::shared_ptr<BufferedInput> input;
+  ret = BufferedInput::CopyForRetry(*builder.merge_input(), file_path_, &input);
+  if (ret == 0) {
+    builder.replace_merge_input(std::move(input));
+    retry_ready = true;
+  } else {
+    LOG_ERROR("Failed to retain DiskANN merge input, ret=%d", ret);
+  }
+  return dump_status;
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
 }

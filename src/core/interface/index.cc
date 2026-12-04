@@ -1764,7 +1764,7 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
                            index->param_.index_type == IndexType::kDiskAnn);
       auto mode = core::MergeInputSourceMode::kLegacy;
       if (sealed) {
-        mode = core::MergeInputSourceMode::kImmutable;
+        mode = core::MergeInputSourceMode::kSealed;
       } else if (prefer_ordinal_input &&
                  dynamic_cast<const core::MergeSourceSnapshot *>(
                      index->streamer_.get())) {

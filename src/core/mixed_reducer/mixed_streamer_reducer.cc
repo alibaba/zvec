@@ -737,7 +737,7 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
         reads_during_dump && !snapshot_sources.empty() && snapshot_sources[i];
     if (prefer_ordinal_input && have_source_modes) {
       switch (static_cast<MergeInputSourceMode>(source_modes[i])) {
-        case MergeInputSourceMode::kImmutable:
+        case MergeInputSourceMode::kSealed:
           break;
         case MergeInputSourceMode::kVersioned: {
           auto *versioned =

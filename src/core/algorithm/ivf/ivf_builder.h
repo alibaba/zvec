@@ -64,6 +64,11 @@ class IVFBuilder : public IndexBuilder {
   //! Dump index into file system
   int dump(const IndexDumper::Pointer &dumper) override;
 
+  const IndexHolder::Pointer &merge_input() const {
+    return source_holder_;
+  }
+  int replace_merge_input(IndexHolder::Pointer holder);
+
   //! Retrieve statistics
   const Stats &stats() const override {
     return stats_;

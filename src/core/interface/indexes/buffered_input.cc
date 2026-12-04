@@ -117,6 +117,48 @@ BufferedInput::BufferedInput(core::IndexQueryMeta meta, std::string prefix)
 }
 BufferedInput::~BufferedInput() = default;
 
+int BufferedInput::CopyForRetry(core::IndexHolder &source,
+                                const std::string &path,
+                                std::shared_ptr<BufferedInput> *out) try {
+  const core::IndexQueryMeta meta(source.data_type(), source.dimension());
+  if (meta.element_size() != source.element_size() ||
+      source.count() > std::numeric_limits<uint32_t>::max()) {
+    return core::IndexError_Mismatch;
+  }
+  auto input = std::make_shared<BufferedInput>(meta, path + ".retry");
+  auto iter = source.create_iterator();
+  if (!iter) return core::IndexError_NoReady;
+  size_t ordinal = 0;
+  for (; iter->is_valid(); iter->next(), ++ordinal) {
+    if (iter->status() != 0) return iter->status();
+    const uint64_t key = iter->key();
+    const void *data = iter->data();
+    if (iter->status() != 0) return iter->status();
+    if (ordinal >= source.count() || key != ordinal)
+      return core::IndexError_Mismatch;
+    if (!data) return core::IndexError_ReadData;
+    int ret = input->add(static_cast<uint32_t>(key), data);
+    if (ret == core::IndexError_OpenFile && ordinal == 0) {
+      // The destination's parent may be what blocked the original output.
+      std::string prefix;
+      ret = core::TemporaryBufferStorage::DefaultPrefix("zvec-merge-retry",
+                                                         &prefix);
+      if (ret != 0) return ret;
+      input = std::make_shared<BufferedInput>(meta, std::move(prefix));
+      ret = input->add(static_cast<uint32_t>(key), data);
+    }
+    if (ret != 0) return ret;
+  }
+  if (iter->status() != 0) return iter->status();
+  if (ordinal != source.count()) return core::IndexError_Mismatch;
+  const int ret = input->prepare();
+  if (ret != 0) return ret;
+  *out = std::move(input);
+  return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
+}
+
 int BufferedInput::add(uint32_t key, const void *data) {
   auto &s = *state_;
   if (!data || element_size() == 0) return core::IndexError_InvalidArgument;
