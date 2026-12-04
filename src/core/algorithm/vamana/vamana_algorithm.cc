@@ -154,9 +154,7 @@ int VamanaAlgorithm<EntityType>::search(VamanaContext *ctx) const {
 //   dual_heap_greedy_search:  Construction, filtered queries and BufferPool.
 //                             Uses get_vector_typed with MemBlock wrappers.
 //
-// The fast path accepts either BlockHeap or LinearPool as `HeapType`.
-// Both expose reset(capacity, block_size) / push_block(dists, ids, n);
-// LinearPool adapts via push_block and ignores the block_size hint.
+// The fast path expands the nearest pending candidate in the selected pool.
 // ============================================================================
 
 // Prefetch all cache lines covering a packed contiguous graph row.
@@ -541,9 +539,7 @@ int VamanaAlgorithm<EntityType>::greedy_search(node_id_t entry_point,
     }
   } else {
     // Fast pool-based path for mmap/contiguous entities that support
-    // direct pointer access. BlockHeap (AVX2) or LinearPool (scalar)
-    // are used for top-k tracking. BufferPool entities fall back to
-    // dual_heap_greedy_search since they lack direct pointer access.
+    // direct pointer access. BufferPool entities use dual_heap_greedy_search.
     if constexpr (std::is_same_v<MemBlockType, MmapMemoryBlock>) {
       const bool dispatched =
           dispatch_visit_filter(ctx->visit_filter(), [&](auto visit) {

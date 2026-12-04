@@ -12,22 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-// This translation unit hosts the AVX2-accelerated push_block implementation
-// for BlockHeap. The build system compiles this .cc with an AVX2-capable
-// `-march` when the toolchain/host supports it (see src/core/CMakeLists.txt
-// and src/core/utility/CMakeLists.txt); otherwise the scalar fallback below
-// is used. Callers must still runtime-gate invocation on CpuFeatures::AVX2
-// because a binary compiled on an AVX2 host may be deployed on a lower-arch
-// machine, in which case the AVX2 code here would fault.
-
-// linear_pool.h (pulled in by block_heap.h) uses printf but does not
-// #include <cstdio>; include it here before block_heap.h so the template
-// non-dependent name lookup at definition time succeeds.
 #include "block_heap.h"
 #include <algorithm>
 #include <cstddef>
-#include <cstdio>
-#include "zvec/ailego/internal/platform.h"
+#include <type_traits>
 
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -35,6 +23,48 @@
 
 namespace zvec {
 namespace core {
+
+#if defined(__AVX2__)
+namespace {
+// Small retained windows use the scalar merge below.
+constexpr int kMinRunMergeSize = 192;
+
+// Merge backwards into the retained window. When the first old distance of a
+// group exceeds the incoming distance, all records in that group can move
+// together. Copy groups from the end because the ranges usually overlap.
+template <typename Candidate>
+size_t merge_sorted_runs(Candidate *rows, const Candidate *incoming,
+                         int old_end, int new_end, int output_end) {
+  static_assert(sizeof(Candidate) == 8 &&
+                std::is_trivially_copyable_v<Candidate>);
+  auto copy_four = [&](int src, int dst) {
+    auto value =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i *>(rows + src));
+    _mm256_storeu_si256(reinterpret_cast<__m256i *>(rows + dst), value);
+  };
+  while (new_end) {
+    const Candidate item = incoming[--new_end];
+    while (old_end >= 16 && rows[old_end - 16].distance > item.distance) {
+      old_end -= 16;
+      output_end -= 16;
+      for (int offset = 12; offset >= 0; offset -= 4) {
+        copy_four(old_end + offset, output_end + offset);
+      }
+    }
+    while (old_end >= 4 && rows[old_end - 4].distance > item.distance) {
+      old_end -= 4;
+      output_end -= 4;
+      copy_four(old_end, output_end);
+    }
+    while (old_end && rows[old_end - 1].distance > item.distance) {
+      rows[--output_end] = rows[--old_end];
+    }
+    rows[--output_end] = item;
+  }
+  return static_cast<size_t>(output_end);
+}
+}  // namespace
+#endif
 
 void BlockHeap::reset(int32_t capacity, int32_t block_size) {
   ef_ = capacity;
@@ -52,18 +82,19 @@ void BlockHeap::reset(int32_t capacity, int32_t block_size) {
 void BlockHeap::to_sorted(uint32_t *ids, float *scores, int32_t length) const {
   const int32_t n = std::min(length, static_cast<int32_t>(data_.size()));
   for (int32_t i = 0; i < n; ++i) {
-    ids[i] = get_id(data_[i].first);
+    ids[i] = get_id(data_[i].id);
     if (scores != nullptr) {
-      scores[i] = data_[i].second;
+      scores[i] = data_[i].distance;
     }
   }
 }
 
 void BlockHeap::push_block(const float *distances, const uint32_t *nodes,
                            int32_t block_size) {
+  if (ef_ == 0 || block_size <= 0) return;
   // Phase 1: collect candidates with dist < current threshold into tmp_.
   if (static_cast<int32_t>(data_.size()) == ef_) {
-    const float max_dist = data_.back().second;
+    const float max_dist = data_.back().distance;
 #if defined(__AVX2__)
     const __m256 threshold_vec = _mm256_set1_ps(max_dist);
     int32_t i = 0;
@@ -102,9 +133,8 @@ void BlockHeap::push_block(const float *distances, const uint32_t *nodes,
   }
 
   // Phase 2: sort tmp_ ascending by distance (with ef truncation).
-  auto cmp = [](const std::pair<uint32_t, float> &a,
-                const std::pair<uint32_t, float> &b) {
-    return a.second < b.second;
+  auto cmp = [](const Candidate &a, const Candidate &b) {
+    return a.distance < b.distance;
   };
   if (static_cast<int32_t>(tmp_.size()) > ef_) {
     // nth_element + sort of the top-ef slice is O(n) + O(k log k), which is
@@ -118,7 +148,7 @@ void BlockHeap::push_block(const float *distances, const uint32_t *nodes,
     for (size_t i = 1; i < tmp_.size(); ++i) {
       auto key = tmp_[i];
       int32_t j = static_cast<int32_t>(i) - 1;
-      while (j >= 0 && tmp_[j].second > key.second) {
+      while (j >= 0 && tmp_[j].distance > key.distance) {
         tmp_[j + 1] = tmp_[j];
         --j;
       }
@@ -139,16 +169,25 @@ void BlockHeap::push_block(const float *distances, const uint32_t *nodes,
   // Drop the overflow tail (entries past ef_): advance i/j without writing,
   // since data_[write_pos] would be out of bounds.
   while (write_pos >= ef_) {
-    if (data_[i].second > tmp_[j].second) {
+    if (data_[i].distance > tmp_[j].distance) {
       --i;
     } else {
       --j;
     }
     --write_pos;
   }
+#if defined(__AVX2__)
+  if (old_data_size >= kMinRunMergeSize) {
+    const size_t first = merge_sorted_runs(data_.data(), tmp_.data(), i + 1,
+                                           j + 1, write_pos + 1);
+    cur_ = std::min(cur_, first);
+    tmp_.clear();
+    return;
+  }
+#endif
   // Merge phase: consume the larger of data_[i]/tmp_[j] into data_[write_pos].
   while (i >= 0 && j >= 0) {
-    if (data_[i].second > tmp_[j].second) {
+    if (data_[i].distance > tmp_[j].distance) {
       data_[write_pos--] = data_[i--];
     } else {
       data_[write_pos--] = tmp_[j--];

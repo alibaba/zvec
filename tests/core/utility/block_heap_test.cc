@@ -99,7 +99,7 @@ TEST(BlockHeap, MixedPopInterfacesSkipCheckedEntriesAfterRewind) {
 TEST(BlockHeap, NewPopMatchesLegacyAcrossTruncationRewindAndReset) {
   BlockHeap legacy, rich;
   std::mt19937 rng(701);
-  for (int capacity : {1, 2, 7, 8, 16, 33}) {
+  for (int capacity : {0, 1, 2, 7, 8, 16, 33, 191, 192, 256}) {
     SCOPED_TRACE(capacity);
     legacy.reset(capacity, 2);
     rich.reset(capacity, 2);

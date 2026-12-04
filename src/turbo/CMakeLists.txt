@@ -1,8 +1,20 @@
 include(${PROJECT_ROOT_DIR}/cmake/bazel.cmake)
 include(${PROJECT_ROOT_DIR}/cmake/option.cmake)
 include(CheckCXXSourceCompiles)
-include(${PROJECT_ROOT_DIR}/cmake/batch_topk.cmake)
-zvec_configure_batch_topk()
+include(${PROJECT_ROOT_DIR}/cmake/turbo_simd.cmake)
+
+# Batch top-k and graph queries use the same ailego target checks.
+set(TURBO_BASELINE_KERNELS
+    topk/batch_topk.cc
+    graph_beam/graph_beam.cc)
+set(TURBO_AVX2_KERNELS
+    topk/batch_topk_avx2.cc
+    graph_beam/graph_beam_avx2.cc)
+set(TURBO_AVX512_KERNELS
+    topk/batch_topk_avx512.cc
+    graph_beam/graph_beam_avx512.cc)
+zvec_configure_turbo_kernels("${TURBO_BASELINE_KERNELS}"
+    "${TURBO_AVX2_KERNELS}" "${TURBO_AVX512_KERNELS}")
 
 # HOST_ARCH is only populated by the shared AUTO_DETECT_ARCH path. Resolve the
 # CMake target locally as well so Turbo's ARM dispatch also works for Android
@@ -329,6 +341,8 @@ set(TURBO_EIGEN_INC
     ${PROJECT_ROOT_DIR}/thirdparty/RaBitQ-Library/RaBitQ-Library-0.7.0/include)
 foreach(_turbo_tgt zvec_turbo zvec_turbo_objects zvec_turbo_export_objects)
   if(TARGET ${_turbo_tgt})
+    target_include_directories(${_turbo_tgt} PUBLIC
+      "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated>")
     target_include_directories(${_turbo_tgt} SYSTEM PRIVATE ${TURBO_EIGEN_INC})
   endif()
 endforeach()

@@ -58,10 +58,32 @@ include(CheckCCompilerFlag)
 include(CheckCXXCompilerFlag)
 include(CheckCXXSourceCompiles)
 
-# Configure one runtime-dispatched kernel in the target's source directory.
-# The probe must match the kernel's feature guard; accepting a compiler flag
-# alone does not establish that the implementation was compiled.
-function(configure_simd_kernel source dispatcher flags probe definition)
+# Keep the dispatcher at the baseline ISA and specialize only the kernel sources.
+function(x86_kernel_compile_options baseline sse2 avx2 avx512)
+  if(MSVC)
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+      set(_baseline /arch:SSE2)
+    else()
+      set(_baseline /arch:IA32)
+    endif()
+    set(${sse2} /arch:SSE2 PARENT_SCOPE)
+    set(${avx2} /arch:AVX2 PARENT_SCOPE)
+    set(${avx512} /arch:AVX512 PARENT_SCOPE)
+  else()
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+      set(_baseline -march=x86-64)
+    else()
+      set(_baseline -march=i686)
+    endif()
+    set(${sse2} "${_baseline};-msse2" PARENT_SCOPE)
+    set(${avx2} "${_baseline};-mavx2" PARENT_SCOPE)
+    set(${avx512} "${_baseline};-mavx512f" PARENT_SCOPE)
+  endif()
+  set(${baseline} "${_baseline}" PARENT_SCOPE)
+endfunction()
+
+# Check the implementation's feature guard and intrinsics as well as its flags.
+function(check_simd_kernel flags probe definition)
   string(REPLACE ";" " " _flags "${flags}")
   list(APPEND CMAKE_REQUIRED_INCLUDES "${PROJECT_ROOT_DIR}/src/include")
   string(SHA256 _signature
@@ -79,7 +101,12 @@ function(configure_simd_kernel source dispatcher flags probe definition)
   else()
     set(${definition} FALSE CACHE INTERNAL "SIMD kernel unavailable" FORCE)
   endif()
+endfunction()
 
+# Configure one runtime-dispatched kernel in the target's source directory.
+function(configure_simd_kernel source dispatcher flags probe definition)
+  check_simd_kernel("${flags}" "${probe}" ${definition})
+  string(REPLACE ";" " " _flags "${flags}")
   # Repeated calls must neither duplicate HAVE macros nor retain a failed one.
   get_source_file_property(_definitions "${dispatcher}" COMPILE_DEFINITIONS)
   if(NOT _definitions)

@@ -270,16 +270,15 @@ int HnswAlgorithm<EntityType>::finish_insertion(
 //
 //   fast_search_neighbors:       mmap/contiguous with direct vector pointers.
 //   fast_search_neighbors_buffer: BufferStorage with page-backed MemoryBlocks.
-//                                Both use BlockHeap (AVX2) or LinearPool
-//                                (scalar) plus a concrete VisitFilterView.
+//                                Both use the selected graph candidate pool
+//                                and a concrete VisitFilterView.
 //   dual_heap_search_neighbors:  CandidateHeap + TopkHeap + VisitFilter.
 //                                Used for add_node, filtered
 //                                search and upper levels for every backend.
 // ============================================================================
 
-// mmap/contiguous variant: resolve vectors via get_vector_ptr and use
-// LinearPool or BlockHeap for top-k maintenance, with a concrete visit view.
-// HeapType must expose push_block/has_next/pop; callers reset it before search.
+// The mmap/contiguous variant resolves vectors with get_vector_ptr and
+// submits each neighbor batch to the selected pool in traversal order.
 template <typename EntityType, typename HeapType, typename Visit>
 void fast_search_neighbors(const EntityType &entity, HeapType &pool,
                            Visit visit, HnswDistCalculator &dc,

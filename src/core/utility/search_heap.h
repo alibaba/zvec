@@ -20,9 +20,12 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
-#include <ailego/internal/cpu_features.h>
+#include <turbo/graph_beam/graph_beam_avx2.h>
+#include <turbo/graph_beam/graph_beam_avx512.h>
+#include <turbo/graph_beam/graph_beam_neon.h>
 #include <zvec/ailego/container/heap.h>
 #include "block_heap.h"
+#include "graph_beam_policy.h"
 #include "linear_pool.h"
 
 namespace zvec {
@@ -65,10 +68,37 @@ class SearchHeap {
   // Keep the runtime feature check at the query boundary. Repeated queries
   // using the same backend retain that backend's allocated storage.
   ailego_force_inline void reset_pool(size_t capacity, int32_t block_size) {
-    if (ailego::internal::CpuFeatures::static_flags_.AVX2) {
-      reset<BlockHeap>(capacity, block_size);
-    } else {
-      reset<LinearPool<float>>(capacity, block_size);
+    switch (select_graph_beam(capacity)) {
+#if defined(ZVEC_TURBO_HAVE_AVX512)
+      case GraphBeamBackend::Flat:
+        reset<turbo::FlatBeam>(capacity, block_size);
+        break;
+      case GraphBeamBackend::Block:
+        reset<turbo::BlockBeam>(capacity, block_size);
+        break;
+#endif
+#if defined(ZVEC_TURBO_HAVE_AVX2)
+      case GraphBeamBackend::FlatAvx2:
+        reset<turbo::FlatBeamAvx2>(capacity, block_size);
+        break;
+      case GraphBeamBackend::BlockAvx2:
+        reset<turbo::BlockBeamAvx2>(capacity, block_size);
+        break;
+#endif
+#if defined(ZVEC_GRAPH_BEAM_NEON)
+      case GraphBeamBackend::FlatNeon:
+        reset<turbo::FlatBeamNeon>(capacity, block_size);
+        break;
+      case GraphBeamBackend::BlockNeon:
+        reset<turbo::BlockBeamNeon>(capacity, block_size);
+        break;
+#endif
+      case GraphBeamBackend::BlockHeap:
+        reset<BlockHeap>(capacity, block_size);
+        break;
+      default:
+        reset<LinearPool<float>>(capacity, block_size);
+        break;
     }
   }
 
@@ -106,8 +136,7 @@ class SearchHeap {
     dispatch([&](const auto &heap) { visit(heap, limit_, fn); });
   }
 
-  // TopkHeap needs a terminal sort; LinearPool and BlockHeap are already
-  // distance-sorted. Result export therefore does not materialize another heap.
+  // Export the retained candidates, including nodes already expanded.
   template <typename Fn>
   void for_each_sorted(size_t count, Fn &&fn) {
     if (count == 0) {
@@ -152,19 +181,33 @@ class SearchHeap {
   template <typename Heap, typename Fn>
   static void visit(const Heap &heap, size_t count, Fn &fn) {
     count = (std::min)(count, static_cast<size_t>(heap.size()));
-    for (size_t i = 0; i < count; ++i) {
-      if constexpr (std::is_same_v<Heap, TopkHeap>) {
-        if (!fn(heap[i].first, heap[i].second)) {
-          break;
-        }
-      } else if (!fn(heap.id(static_cast<int32_t>(i)),
-                     heap.dist(static_cast<int32_t>(i)))) {
-        break;
+    if constexpr (std::is_same_v<Heap, TopkHeap>) {
+      for (size_t i = 0; i < count; ++i) {
+        if (!fn(heap[i].first, heap[i].second)) break;
       }
+    } else if constexpr (std::is_same_v<Heap, LinearPool<float>> ||
+                         std::is_same_v<Heap, BlockHeap>) {
+      for (size_t i = 0; i < count; ++i) {
+        const auto index = static_cast<int32_t>(i);
+        if (!fn(heap.id(index), heap.dist(index))) break;
+      }
+    } else {
+      heap.for_each_sorted(count, fn);
     }
   }
 
-  std::variant<TopkHeap, LinearPool<float>, BlockHeap> heap_;
+  std::variant<TopkHeap, LinearPool<float>,
+#if defined(ZVEC_TURBO_HAVE_AVX512)
+               turbo::FlatBeam, turbo::BlockBeam,
+#endif
+#if defined(ZVEC_TURBO_HAVE_AVX2)
+               turbo::FlatBeamAvx2, turbo::BlockBeamAvx2,
+#endif
+#if defined(ZVEC_GRAPH_BEAM_NEON)
+               turbo::FlatBeamNeon, turbo::BlockBeamNeon,
+#endif
+               BlockHeap>
+      heap_;
   size_t limit_{std::numeric_limits<size_t>::max()};
 };
 

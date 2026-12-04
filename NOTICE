@@ -79,7 +79,7 @@ pyglass
 Project: pyglass — Graph Library for Approximate Similarity Search
 Homepage: https://github.com/zilliztech/pyglass
 License:  MIT License
-Used in:  src/core/utility/linear_pool.h
+Used in:  src/core/utility/linear_pool.h and src/core/utility/block_heap.{h,cc}
 
 The LinearPool implementation (and the accompanying Neighbor / Bitset helpers)
 in src/core/utility/linear_pool.h is adapted from pyglass, with modifications
