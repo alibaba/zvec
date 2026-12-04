@@ -741,9 +741,9 @@ TEST(CollectionSchemaTest, MaxDocCountPerSegment) {
   schema.set_max_doc_count_per_segment(500000);
   EXPECT_EQ(schema.max_doc_count_per_segment(), 500000u);
 
-  schema.set_max_doc_count_per_segment(2'000'000'000);
+  schema.set_max_doc_count_per_segment(INT32_MAX);
   EXPECT_TRUE(schema.validate().ok());
-  schema.set_max_doc_count_per_segment(2'000'000'001);
+  schema.set_max_doc_count_per_segment(static_cast<uint64_t>(INT32_MAX) + 1);
   EXPECT_EQ(schema.validate().code(), StatusCode::INVALID_ARGUMENT);
 }
 
