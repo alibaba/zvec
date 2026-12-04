@@ -30,6 +30,8 @@ jobs:
   build_publish_test:
     name: Build / publish / smoke-test on ${{ inputs.runner }}
     runs-on: ${{ inputs.runner }}
+    permissions:
+      contents: read
     env:
       PYPI_INDEX_URL: ${{ inputs.pypi_repository_url != '' && 'https://test.pypi.org/simple/' || 'https://pypi.org/simple/' }}
       WHEEL_ARTIFACT: wheels-${{ inputs.runner }}
@@ -51,24 +53,34 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install cibuildwheel==3.4.0 'setuptools-scm>=8.0'
 
-      - name: Check for published or previously built wheels
+      - name: Check for published wheels
         if: inputs.publish && github.event_name == 'workflow_dispatch'
-        id: release
-        uses: ./.github/actions/prepare-wheel-release
+        id: registry
+        env:
+          BUILD_IDENTIFIER: ${{ inputs.build_identifier }}
+        run: python .github/scripts/wheel_release.py --index-url "$PYPI_INDEX_URL" --only "$BUILD_IDENTIFIER"
+
+      - name: Restore wheel cache
+        if: steps.registry.outcome == 'success' && steps.registry.outputs.published != 'true'
+        id: wheel_cache
+        continue-on-error: true
+        uses: actions/cache/restore@v6
         with:
-          index-url: ${{ env.PYPI_INDEX_URL }}
-          artifact-name: ${{ env.WHEEL_ARTIFACT }}
-          build-identifier: ${{ inputs.build_identifier }}
+          path: wheelhouse
+          key: wheelhouse-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.runner }}-${{ inputs.build_identifier || 'all' }}-${{ github.sha }}-${{ steps.registry.outputs.version }}
 
       - name: Initialize submodules
-        if: steps.release.outputs.published != 'true' && steps.release.outputs.restored != 'true'
+        if: steps.registry.outputs.published != 'true' && steps.wheel_cache.outputs.cache-hit != 'true'
         run: git submodule update --init --recursive
 
       - name: Build wheels using cibuildwheel
-        if: steps.release.outputs.published != 'true' && steps.release.outputs.restored != 'true'
+        if: steps.registry.outputs.published != 'true' && steps.wheel_cache.outputs.cache-hit != 'true'
+        id: build
         env:
           CIBW_ONLY: ${{ inputs.build_identifier }}
         run: |
+          rm -rf wheelhouse
+
           # The Intel runner has limited scratch space after compiling zvec and
           # its vendored dependencies.  Exercise the installed x86_64 wheel
           # with a focused database lifecycle test instead of duplicating the
@@ -85,11 +97,11 @@ jobs:
           fi
 
       - name: List wheel files
-        if: steps.release.outputs.published != 'true'
+        if: steps.registry.outputs.published != 'true'
         run: ls wheelhouse/*.whl | tee "$GITHUB_STEP_SUMMARY"
 
       - name: Verify native macOS wheel tags
-        if: runner.os == 'macOS' && steps.release.outputs.published != 'true'
+        if: runner.os == 'macOS' && steps.registry.outputs.published != 'true'
         shell: bash
         run: |
           EXPECTED_ARCH=$(uname -m)
@@ -124,8 +136,16 @@ jobs:
             exit 1
           fi
 
+      - name: Save wheel cache before publishing
+        if: steps.build.outcome == 'success' && steps.wheel_cache.outputs.cache-primary-key != ''
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: wheelhouse
+          key: ${{ steps.wheel_cache.outputs.cache-primary-key }}
+
       - name: Upload wheel artifacts
-        if: steps.release.outputs.published != 'true'
+        if: steps.registry.outputs.published != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: ${{ env.WHEEL_ARTIFACT }}${{ github.run_attempt > 1 && format('-attempt-{0}', github.run_attempt) || '' }}
@@ -134,7 +154,7 @@ jobs:
           retention-days: 7
 
       - name: Publish to PyPI
-        if: inputs.publish && github.event_name == 'workflow_dispatch' && steps.release.outputs.published != 'true'
+        if: inputs.publish && github.event_name == 'workflow_dispatch' && steps.registry.outputs.published != 'true'
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
@@ -147,7 +167,7 @@ jobs:
         if: inputs.publish && github.event_name == 'workflow_dispatch'
         shell: bash
         env:
-          ZVEC_VERSION: ${{ steps.release.outputs.version }}
+          ZVEC_VERSION: ${{ steps.registry.outputs.version }}
           PIP_CONFIG_FILE: /dev/null
         run: |
           : "${ZVEC_VERSION:?Missing release version}"

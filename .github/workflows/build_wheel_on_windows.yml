@@ -85,7 +85,7 @@ jobs:
       CIBW_SKIP: cp310-win_arm64
       WHEEL_ARTIFACT: windows-wheels-${{ matrix.arch }}
     outputs:
-      zvec_version: ${{ matrix.arch == 'amd64' && steps.release.outputs.version || '' }}
+      zvec_version: ${{ matrix.arch == 'amd64' && steps.registry.outputs.version || '' }}
       amd64_artifact: ${{ matrix.arch == 'amd64' && steps.upload.outputs.artifact-id || '' }}
       arm64_artifact: ${{ matrix.arch == 'arm64' && steps.upload.outputs.artifact-id || '' }}
 
@@ -113,15 +113,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install cibuildwheel==3.4.0 'setuptools-scm>=8.0'
 
-      - name: Check for published or previously built wheels
-        id: release
-        uses: ./.github/actions/prepare-wheel-release
+      - name: Check for published wheels
+        id: registry
+        shell: powershell
+        run: python .github/scripts/wheel_release.py --index-url $env:PYPI_INDEX_URL
+
+      - name: Restore wheel cache
+        if: steps.registry.outputs.published != 'true'
+        id: wheel_cache
+        continue-on-error: true
+        uses: actions/cache/restore@v6
         with:
-          index-url: ${{ env.PYPI_INDEX_URL }}
-          artifact-name: ${{ env.WHEEL_ARTIFACT }}
+          path: wheelhouse
+          key: wheelhouse-v1-Windows-${{ matrix.arch }}-${{ matrix.runner }}-all-${{ github.sha }}-${{ steps.registry.outputs.version }}
 
       - name: Show env info
-        if: steps.release.outputs.published != 'true' && steps.release.outputs.restored != 'true'
+        if: steps.registry.outputs.published != 'true' && steps.wheel_cache.outputs.cache-hit != 'true'
         shell: powershell
         run: |
           Get-CimInstance -ClassName Win32_Processor
@@ -129,7 +136,7 @@ jobs:
           & "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -all -products * -prerelease -format json
 
       - name: Initialize and clean submodules
-        if: steps.release.outputs.published != 'true' && steps.release.outputs.restored != 'true'
+        if: steps.registry.outputs.published != 'true' && steps.wheel_cache.outputs.cache-hit != 'true'
         shell: powershell
         run: |
           git submodule update --init --recursive
@@ -137,25 +144,36 @@ jobs:
           git submodule foreach --recursive 'git reset --hard && git clean -ffdx'
 
       - name: Set up MSVC environment
-        if: steps.release.outputs.published != 'true' && steps.release.outputs.restored != 'true'
+        if: steps.registry.outputs.published != 'true' && steps.wheel_cache.outputs.cache-hit != 'true'
         uses: ilammy/msvc-dev-cmd@v1.13.0
         with:
           arch: ${{ matrix.msvc_arch }}
 
       - name: Add Git bin to PATH
-        if: steps.release.outputs.published != 'true' && steps.release.outputs.restored != 'true'
+        if: steps.registry.outputs.published != 'true' && steps.wheel_cache.outputs.cache-hit != 'true'
         run: echo "C:\Program Files\Git\usr\bin" >> $env:GITHUB_PATH
         shell: powershell
 
       - name: Build wheels using cibuildwheel
-        if: steps.release.outputs.published != 'true' && steps.release.outputs.restored != 'true'
+        if: steps.registry.outputs.published != 'true' && steps.wheel_cache.outputs.cache-hit != 'true'
+        id: build
         shell: powershell
         env:
-          SETUPTOOLS_SCM_PRETEND_VERSION: ${{ steps.release.outputs.version }}
-        run: python -m cibuildwheel --output-dir wheelhouse
+          SETUPTOOLS_SCM_PRETEND_VERSION: ${{ steps.registry.outputs.version }}
+        run: |
+          if (Test-Path wheelhouse) { Remove-Item -LiteralPath wheelhouse -Recurse -Force }
+          python -m cibuildwheel --output-dir wheelhouse
+
+      - name: Save wheel cache before publishing
+        if: steps.build.outcome == 'success' && steps.wheel_cache.outputs.cache-primary-key != ''
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: wheelhouse
+          key: ${{ steps.wheel_cache.outputs.cache-primary-key }}
 
       - name: Install and test wheel
-        if: steps.release.outputs.published != 'true'
+        if: steps.registry.outputs.published != 'true'
         shell: powershell
         run: |
           # Both architectures build cp311; select it explicitly rather than
@@ -174,12 +192,12 @@ jobs:
           & $venvPython -c "import zvec; print('Import OK:', zvec.__version__)"
 
       - name: List wheel files
-        if: steps.release.outputs.published != 'true'
+        if: steps.registry.outputs.published != 'true'
         shell: powershell
         run: Get-ChildItem wheelhouse/*.whl | Select-Object -ExpandProperty Name | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Upload built wheels
-        if: steps.release.outputs.published != 'true'
+        if: steps.registry.outputs.published != 'true'
         id: upload
         uses: actions/upload-artifact@v7
         with:
