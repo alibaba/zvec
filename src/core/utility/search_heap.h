@@ -28,6 +28,13 @@
 #include "block_heap.h"
 #include "linear_pool.h"
 
+// The variant below lists only the beams this build compiled, so every
+// translation unit must see the same ZVEC_BEAM_* definitions. They come from
+// linking zvec_turbo. A missing set would silently change SearchHeap's layout.
+#if !defined(ZVEC_BEAM_CONFIGURED)
+#error "search_heap.h requires the beam definitions exported by zvec_turbo"
+#endif
+
 namespace zvec {
 namespace core {
 

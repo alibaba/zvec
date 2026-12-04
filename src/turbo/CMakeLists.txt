@@ -293,6 +293,8 @@ endif()
 # Only the kernel sources get ISA flags. SearchHeap also needs to know which
 # implementations were built, since it visits their concrete types in callers.
 add_library(zvec_beam_config INTERFACE)
+# SearchHeap rejects translation units that did not receive these definitions.
+target_compile_definitions(zvec_beam_config INTERFACE ZVEC_BEAM_CONFIGURED=1)
 get_source_file_property(_beam_baseline topk/batch_topk.cc COMPILE_OPTIONS)
 if(_beam_baseline)
   set_source_files_properties(search_pool/beam.cc
