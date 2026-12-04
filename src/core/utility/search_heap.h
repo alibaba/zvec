@@ -93,7 +93,8 @@ class SearchHeap {
     }
 #endif
 #if defined(AILEGO_ARM64_NEON)
-    if (capacity && capacity <= turbo::BlockBeamNeon::kMaxCapacity && cpu.NEON) {
+    if (capacity && capacity <= turbo::BlockBeamNeon::kMaxCapacity &&
+        cpu.NEON) {
       if (capacity <= turbo::FlatBeamNeon::kMaxCapacity) {
         reset<turbo::FlatBeamNeon>(capacity, block_size);
       } else {
