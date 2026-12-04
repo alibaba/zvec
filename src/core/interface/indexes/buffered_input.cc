@@ -16,12 +16,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <utility>
 #include <vector>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
+#include <zvec/ailego/utility/file_helper.h>
 #include "utility/temporary_buffer_storage.h"
 
 namespace zvec::core_interface {
@@ -68,6 +70,27 @@ class InputAllocator {
 
 template <class T>
 using InputVector = std::vector<T, InputAllocator<T>>;
+
+std::string RetryPrefixInAncestor(const std::string &path) {
+  namespace fs = std::filesystem;
+  std::error_code error;
+  const auto target =
+      fs::absolute(ailego::FileHelper::PathFromUtf8(path), error);
+  if (error) return {};
+  const auto parent = target.parent_path();
+  auto directory = parent;
+  while (!fs::is_directory(directory, error)) {
+    if (error && error != std::errc::no_such_file_or_directory &&
+        error != std::errc::not_a_directory) {
+      return {};
+    }
+    const auto ancestor = directory.parent_path();
+    if (ancestor.empty() || ancestor == directory) return {};
+    directory = ancestor;
+  }
+  if (directory == parent) return {};
+  return ailego::FileHelper::PathToUtf8(directory / "zvec-merge-retry");
+}
 
 }  // namespace
 
@@ -139,7 +162,14 @@ int BufferedInput::CopyForRetry(core::IndexHolder &source,
     if (!data) return core::IndexError_ReadData;
     int ret = input->add(static_cast<uint32_t>(key), data);
     if (ret == core::IndexError_OpenFile && ordinal == 0) {
-      // The destination's parent may be what blocked the original output.
+      // A blocked parent must not make retry staging depend on system temp.
+      auto prefix = RetryPrefixInAncestor(path);
+      if (!prefix.empty()) {
+        input = std::make_shared<BufferedInput>(meta, std::move(prefix));
+        ret = input->add(static_cast<uint32_t>(key), data);
+      }
+    }
+    if (ret == core::IndexError_OpenFile && ordinal == 0) {
       std::string prefix;
       ret = core::TemporaryBufferStorage::DefaultPrefix("zvec-merge-retry",
                                                          &prefix);

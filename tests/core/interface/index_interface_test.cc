@@ -2338,8 +2338,12 @@ TEST(IndexInterface, DumpRetryReadsOriginalBufferPoolSourceAfterReopen) {
                  .with_dimension(16)
                  .with_n_list(1)
                  .build();
-  std::vector<std::pair<BaseIndexParam::Pointer, BaseIndexParam::Pointer>>
-      cases{{flat, ivf}, {ivf, ivf}};
+  struct RetryCase {
+    BaseIndexParam::Pointer source;
+    BaseIndexParam::Pointer target;
+    bool block_parent{false};
+  };
+  std::vector<RetryCase> cases{{flat, ivf}, {ivf, ivf}, {ivf, ivf, true}};
 #if DISKANN_SUPPORTED
   auto diskann = DiskAnnIndexParamBuilder()
                      .with_metric_type(MetricType::kL2sq)
@@ -2349,12 +2353,14 @@ TEST(IndexInterface, DumpRetryReadsOriginalBufferPoolSourceAfterReopen) {
                      .with_list_size(16)
                      .with_pq_chunk_num(2)
                      .build();
-  cases.emplace_back(ivf, diskann);
+  cases.push_back({ivf, diskann});
+  cases.push_back({ivf, diskann, true});
 #endif
-  for (const auto &[param, output_param] : cases) {
+  for (const auto &[param, output_param, block_parent] : cases) {
     SCOPED_TRACE(::testing::Message()
                  << "source=" << static_cast<int>(param->index_type)
-                 << " target=" << static_cast<int>(output_param->index_type));
+                 << " target=" << static_cast<int>(output_param->index_type)
+                 << " block_parent=" << block_parent);
     const bool flat_source = param->index_type == IndexType::kFlat;
     cleanup();
     auto source = IndexFactory::CreateAndInitIndex(*param);
@@ -2373,11 +2379,16 @@ TEST(IndexInterface, DumpRetryReadsOriginalBufferPoolSourceAfterReopen) {
       if (!original) ASSERT_EQ(0, writer->close());
     }
 
-    // Block the final file while leaving its sibling build workspaces usable.
-    ASSERT_TRUE(std::filesystem::create_directory(parent));
+    const auto target_path = block_parent ? parent + "/target" : parent;
+    if (block_parent) {
+      std::ofstream blocker(parent);
+      ASSERT_TRUE(blocker.is_open());
+    } else {
+      ASSERT_TRUE(std::filesystem::create_directory(parent));
+    }
     auto target = IndexFactory::CreateAndInitIndex(*output_param);
     ASSERT_NE(nullptr, target);
-    ASSERT_EQ(0, target->open(parent, {bp, true}));
+    ASSERT_EQ(0, target->open(target_path, {bp, true}));
     // The existing index is a regular file, so scratch creation would fail.
 #ifdef _WIN32
     static constexpr char kTempEnv[] = "TMP";
@@ -2396,17 +2407,28 @@ TEST(IndexInterface, DumpRetryReadsOriginalBufferPoolSourceAfterReopen) {
     auto restore_temp = zvec::ailego::ScopeGuard::Make(
         [&] { EXPECT_EQ(0, set_temp(had_previous ? saved.c_str() : nullptr)); });
     ASSERT_EQ(0, set_temp(std::filesystem::absolute(first).string().c_str()));
-    EXPECT_NE(0, target->merge({source}, {}));
-    ASSERT_EQ(0, source->close());
-    EXPECT_EQ(nullptr, source->create_index_provider());
-    ASSERT_EQ(0, source->open(second, {bp, false, true}));
+    std::error_code temp_error;
+    std::filesystem::temp_directory_path(temp_error);
+    ASSERT_TRUE(temp_error);
+    EXPECT_EQ(zvec::core::IndexError_CreateFile, target->merge({source}, {}));
+    if (block_parent) {
+      // The source remains open while both output obstacles are removed.
+      ASSERT_EQ(0, set_temp(had_previous ? saved.c_str() : nullptr));
+    } else {
+      ASSERT_EQ(0, source->close());
+      EXPECT_EQ(nullptr, source->create_index_provider());
+      ASSERT_EQ(0, source->open(second, {bp, false, true}));
+    }
     zvec::test_util::RemoveTestFiles(parent);
     ASSERT_EQ(0, target->train());
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, target->open(target_path, {bp, false, true}));
+    ASSERT_EQ(64u, target->get_doc_count());
 
     for (uint32_t i = 0; i < 64; ++i) {
       for (bool original : {true, false}) {
         std::array<float, 16> expected;
-        expected.fill(float(i + (original ? 1 : 1001)));
+        expected.fill(float(i + (original || block_parent ? 1 : 1001)));
         VectorDataBuffer fetched;
         ASSERT_EQ(0, (original ? target : source)->fetch(i, &fetched));
         EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
