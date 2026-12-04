@@ -1,6 +1,8 @@
 // Copyright 2025-present the zvec project
 // SPDX-License-Identifier: Apache-2.0
 #include "fts_container_publication.h"
+#include <filesystem>
+#include <new>
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_factory.h>
 
@@ -13,9 +15,9 @@ Result<PublishedFtsContainer> PublishFtsContainer(
     uint32_t max_spools,
     const std::function<Status(FtsContainerWriter *)> &encode,
     const DurableFile::Hook &hook) {
+  const auto final_path = ailego::FileHelper::PathFromUtf8(path);
   auto workspace = FtsSpoolWorkspace::Create(
-      ailego::FileHelper::PathFromUtf8(path).parent_path().u8string(),
-      temporary_bytes, max_spools);
+      final_path.parent_path().u8string(), temporary_bytes, max_spools);
   if (!workspace) {
     return tl::make_unexpected(workspace.error());
   }
@@ -49,7 +51,15 @@ Result<PublishedFtsContainer> PublishFtsContainer(
   }
   // Even an uncertain directory sync leaves a private, unreferenced file.
   // Acquire ownership only after exclusive publication has claimed the name.
-  auto owner = retirement->track(path, false, true);
+  FtsFileOwner::Pointer owner;
+  try {
+    owner = retirement->track(path, false, true);
+  } catch (const std::bad_alloc &) {
+    std::error_code error;
+    std::filesystem::remove(final_path, error);
+    return tl::make_unexpected(
+        Status{StatusCode::RESOURCE_EXHAUSTED, "FTS owner OOM"});
+  }
   // A preparation failure must discard its private output on the writer.
   auto discard = [&](const Status &error) {
     owner->retire_from_disk();

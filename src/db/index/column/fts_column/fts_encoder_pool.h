@@ -15,6 +15,12 @@ class FtsEncoderPool {
  public:
   static std::shared_ptr<FtsEncoderPool> Acquire();
   void submit(std::function<void()> encode);
+  size_t pending_count() const {
+    return workers_.pending_count();
+  }
+  size_t worker_count() const {
+    return workers_.count();
+  }
 
  private:
   ailego::Semaphore queue_slots_{16};

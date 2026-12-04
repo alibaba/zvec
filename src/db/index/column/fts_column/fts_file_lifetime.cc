@@ -15,6 +15,7 @@
 #include "fts_file_lifetime.h"
 #include <algorithm>
 #include <filesystem>
+#include <vector>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include "fts_container.h"
@@ -38,16 +39,15 @@ FtsRetirementQueue::FtsRetirementQueue(Hook hook)
     : hook_(std::move(hook)),
       read_budget_(std::make_shared<FtsReadBudget>(64u << 20)) {}
 
-FtsFileOwner::FtsFileOwner(std::shared_ptr<FtsRetirementQueue> queue,
-                           std::string path, bool directory, bool candidate)
-    : queue_(std::move(queue)),
-      entry_{{std::move(path), directory}},
-      remove_(candidate) {}
+FtsFileOwner::FtsFileOwner(std::string path, bool directory, bool candidate)
+    : entry_{{std::move(path), directory}}, remove_(candidate) {}
 
 FtsFileOwner::~FtsFileOwner() {
   // The last pin can belong to a query. Only hand off the preallocated
   // entry here; writer maintenance performs any filesystem operations.
-  queue_->release(this);
+  if (queue_) {
+    queue_->release(this);
+  }
 }
 
 // Only regular files beneath an owned directory contribute to its charge.
@@ -225,17 +225,18 @@ FtsFileOwner::Pointer FtsRetirementQueue::track(std::string path,
     absolute = absolute.parent_path();
   }
   path = absolute.make_preferred().u8string();
+  FtsFileOwner::Pointer owner;
   std::unique_lock lock(mutex_);
   removal_finished_.wait(lock,
                          [&] { return !removal_overlaps(path, directory); });
   auto existing = owners_.find(path);
   if (existing != owners_.end()) {
-    if (auto owner = existing->second.owner.lock()) {
-      return owner;
+    if (auto registered = existing->second.owner.lock()) {
+      return registered;
     }
   }
-  auto owner = FtsFileOwner::Pointer(
-      new FtsFileOwner(shared_from_this(), path, directory, candidate));
+  owner.reset(new FtsFileOwner(path, directory, candidate));
+  std::vector<std::string> expired_parents;
   auto parent_path = ailego::FileHelper::PathFromUtf8(path).parent_path();
   while (!parent_path.empty()) {
     auto parent = owners_.find(parent_path.u8string());
@@ -246,13 +247,18 @@ FtsFileOwner::Pointer FtsRetirementQueue::track(std::string path,
       }
       // The directory's last release is waiting for this lock. A replacement
       // child adopted before that release must survive recursive deletion.
-      owners_.erase(parent);
+      expired_parents.push_back(parent->first);
     }
     const auto ancestor = parent_path.parent_path();
     if (ancestor == parent_path) {
       break;
     }
     parent_path = ancestor;
+  }
+  owners_[path] = {owner, owner.get(), directory};
+  owner->queue_ = shared_from_this();
+  for (const auto &expired : expired_parents) {
+    owners_.erase(expired);
   }
   // Recovery can reclaim an orphan whose name is later adopted again.
   for (auto it = pending_.begin(); it != pending_.end();) {
@@ -264,7 +270,6 @@ FtsFileOwner::Pointer FtsRetirementQueue::track(std::string path,
       ++it;
     }
   }
-  owners_[path] = {owner, owner.get(), directory};
   return owner;
 }
 

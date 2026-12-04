@@ -208,7 +208,7 @@ Result<FtsRun::Ptr> FtsRun::WriteFields(
     const WriteField &write_field,
     const FtsRetirementQueue::Pointer &retirement,
     const std::shared_ptr<FtsReadBudget> &read_budget,
-    uint64_t temporary_bytes) {
+    uint64_t temporary_bytes) try {
   if (!retirement || !read_budget || segment_path.empty()) {
     return tl::make_unexpected(
         Status::InvalidArgument("Missing run workspace"));
@@ -274,6 +274,9 @@ Result<FtsRun::Ptr> FtsRun::WriteFields(
   }
   (*run)->spool_stats_ = published->stats;
   return run;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(
+      Status{StatusCode::RESOURCE_EXHAUSTED, "FTS encoder OOM"});
 }
 
 Result<FtsRun::Ptr> FtsRun::Open(

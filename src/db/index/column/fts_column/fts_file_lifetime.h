@@ -64,8 +64,7 @@ class FtsFileOwner {
     uint64_t bytes{0};
     bool retired{false};
   };
-  FtsFileOwner(std::shared_ptr<FtsRetirementQueue> queue, std::string path,
-               bool directory, bool candidate);
+  FtsFileOwner(std::string path, bool directory, bool candidate);
   void retire_locked() noexcept;
   std::shared_ptr<FtsRetirementQueue> queue_;
   // A child file/context also pins its registered enclosing directory. This

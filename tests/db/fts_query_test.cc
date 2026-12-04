@@ -1106,14 +1106,26 @@ TEST_F(FtsQueryTest, QueryReadsFullWriterWhileRolloverWaitsForEncoding) {
   auto pool = fts::FtsEncoderPool::Acquire();
   std::promise<void> release;
   auto gate = release.get_future().share();
-  pool->submit([gate] { gate.wait(); });
-  pool->submit([gate] { gate.wait(); });
+  std::vector<std::promise<void>> started(pool->worker_count());
+  for (auto &signal : started) {
+    pool->submit([gate, &signal] {
+      signal.set_value();
+      gate.wait();
+    });
+  }
+  for (auto &signal : started) {
+    signal.get_future().wait();
+  }
   auto write = std::async(std::launch::async, [&] {
     std::vector<Doc> next{MakeDoc(1000, "new", "needle")};
     return (*col)->insert(next);
   });
-  EXPECT_EQ(std::future_status::timeout,
-            write.wait_for(std::chrono::milliseconds(100)));
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!pool->pending_count() &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  EXPECT_GT(pool->pending_count(), 0u);
   auto read = std::async(std::launch::async, [&] {
     SearchQuery query;
     query.target_.field_name_ = "content";

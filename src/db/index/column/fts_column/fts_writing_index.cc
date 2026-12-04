@@ -390,7 +390,7 @@ Status FtsWritingIndex::freeze() {
   return start_flush();
 }
 
-Status FtsWritingIndex::schedule_merge() {
+Status FtsWritingIndex::schedule_merge() try {
   if (merge_job_.valid()) {
     if (merge_job_.wait_for(std::chrono::seconds(0)) !=
         std::future_status::ready) {
@@ -439,6 +439,8 @@ Status FtsWritingIndex::schedule_merge() {
         return sources;
       },
       FtsWriteBudget::Part::Merge, &merge_job_, *disk_budget);
+} catch (const std::bad_alloc &) {
+  return {StatusCode::RESOURCE_EXHAUSTED, "FTS merge OOM"};
 }
 
 Status FtsWritingIndex::publish_merge() {
