@@ -26,6 +26,11 @@ function(zvec_configure_turbo_kernels baseline_sources avx2_sources avx512_sourc
     set(_x86_guard "defined(__x86_64__)")
   endif()
 
+  # The source glob includes all kernels. Compile each x86 group only after
+  # its probe passes, even if global flags already define the ISA macro.
+  set(sse2_sources "${_dir}/batch_topk_sse2.cc")
+  set_source_files_properties(${sse2_sources} ${avx2_sources} ${avx512_sources}
+    PROPERTIES HEADER_FILE_ONLY TRUE)
   if(ZVEC_TOPK_TARGET_X86 OR _fat_x86)
     x86_kernel_compile_options(_baseline _sse2 _avx2 _avx512)
     if(_fat_x86)
@@ -36,7 +41,6 @@ function(zvec_configure_turbo_kernels baseline_sources avx2_sources avx512_sourc
     set_source_files_properties(${baseline_sources}
       PROPERTIES COMPILE_OPTIONS "${_baseline}")
 
-    set(sse2_sources "${_dir}/batch_topk_sse2.cc")
     set(_sse2_feature __SSE2__)
     set(_avx2_feature __AVX2__)
     set(_avx512_feature __AVX512F__)
@@ -57,13 +61,8 @@ function(zvec_configure_turbo_kernels baseline_sources avx2_sources avx512_sourc
         int main() { return 0; }" ZVEC_TURBO_HAVE_${_isa})
       if(ZVEC_TURBO_HAVE_${_isa})
         set_source_files_properties(${${_lower}_sources}
-          PROPERTIES COMPILE_OPTIONS "${_${_lower}}")
+          PROPERTIES HEADER_FILE_ONLY FALSE COMPILE_OPTIONS "${_${_lower}}")
         list(APPEND _enabled "${_lower}")
-      else()
-        # The source glob also picks up rejected kernels. Exclude them even
-        # when a global compiler flag defines their per-file ISA macro.
-        set_source_files_properties(${${_lower}_sources}
-          PROPERTIES HEADER_FILE_ONLY TRUE)
       endif()
     endforeach()
   else()
