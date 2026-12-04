@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #include "beam.h"
+
+#if defined(ZVEC_BEAM_AVX512) || defined(ZVEC_BEAM_NEON)
 #include <stdexcept>
 
 namespace zvec::turbo {
@@ -78,3 +80,5 @@ template void BlockBeamStorage<4>::reset(int32_t, int32_t);
 #endif
 
 }  // namespace zvec::turbo
+
+#endif  // defined(ZVEC_BEAM_AVX512) || defined(ZVEC_BEAM_NEON)

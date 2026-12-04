@@ -14,6 +14,8 @@
 
 #pragma once
 
+#if defined(ZVEC_BEAM_AVX512) || defined(ZVEC_BEAM_NEON)
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -25,9 +27,9 @@
 #include <vector>
 #include <zvec/ailego/internal/platform.h>
 
-// Unused lanes hold NaN and NaN distances are dropped. Both rely on IEEE
-// comparisons, which -ffinite-math-only does not preserve.
-#if defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
+// Beam kernels use NaN for empty lanes and map incoming NaNs to +infinity.
+#if (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__) || \
+    defined(_M_FP_FAST)
 #error "The graph beams require IEEE NaN comparisons"
 #endif
 
@@ -39,13 +41,14 @@ namespace zvec::turbo {
 // pyglass) and BlockHeap provided comparison baselines.
 // https://github.com/VectorDB-NTU/RaBitQ-Library/blob/de793e8a978a51a7031efefe96573043e8251bb7/include/rabitqlib/index/detail/buffer.hpp
 //
-// Both layouts retain expanded records. Equal distances behave as in
-// LinearPool: they keep their insertion order, and a full pool rejects a
-// distance equal to its worst. A NaN distance counts as +infinity, so a pool
-// that is still filling keeps it after every finite distance and a full pool
-// rejects it. Lanes that never held a record contain NaN, which no ordered
-// comparison places before a candidate. In a full FlatBeam the lanes past its
-// capacity hold evicted records, which are never below the worst retained one.
+// Both layouts retain expanded records and follow LinearPool's tie rule for
+// non-NaN distances. Equal distances keep their insertion order, and a full
+// pool rejects a distance equal to its worst. Beams treat NaN as +infinity.
+// A pool that is still filling keeps it after every finite distance, and a
+// full pool rejects it. Lanes that never held a record contain NaN, which no
+// ordered comparison places before a candidate. In a full FlatBeam the lanes
+// past its capacity hold evicted records, which are never below the worst
+// retained one.
 template <typename Derived>
 class BeamOperations {
  public:
@@ -307,3 +310,13 @@ class BlockBeamStorage {
 };
 
 }  // namespace zvec::turbo
+
+#else
+
+namespace zvec::turbo {
+// SearchHeap names this base in its type check even in fallback-only builds.
+template <typename Derived>
+class BeamOperations;
+}  // namespace zvec::turbo
+
+#endif  // defined(ZVEC_BEAM_AVX512) || defined(ZVEC_BEAM_NEON)

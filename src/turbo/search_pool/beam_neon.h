@@ -16,6 +16,7 @@
 
 #include "beam.h"
 
+#if defined(ZVEC_BEAM_NEON)
 namespace zvec::turbo {
 
 class FlatBeamNeon : public BeamOperations<FlatBeamNeon>,
@@ -46,3 +47,5 @@ class BlockBeamNeon : public BeamOperations<BlockBeamNeon>,
 };
 
 }  // namespace zvec::turbo
+
+#endif  // defined(ZVEC_BEAM_NEON)
