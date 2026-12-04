@@ -23,9 +23,7 @@
 #include "distance/neon/fp32/inner_product.h"
 #include "distance/neon/fp32/squared_euclidean.h"
 #include "distance/scalar/fp32/inner_product.h"
-#include "turbo_simd_config.h"
 
-#if defined(ZVEC_TURBO_HAVE_NEON)
 namespace zvec::turbo {
 namespace {
 
@@ -56,6 +54,7 @@ double ReferenceTolerance(const Metric &metric, size_t dim, double reference,
   if (metric.squared_euclidean) {
     return relative_tolerance;
   }
+  // On non-NEON hosts these entry points use sequential scalar FP32 sums.
   // Cancellation can make the final dot arbitrarily small without reducing
   // rounding error. Use the forward-error bound gamma_k * sum(abs(a[i]*b[i])),
   // with k covering the products, accumulation and final cosine subtraction.
@@ -196,4 +195,3 @@ TEST(NeonFp32Batch, NormalizedCosineWithRepeatedCandidates) {
 
 }  // namespace
 }  // namespace zvec::turbo
-#endif  // ZVEC_TURBO_HAVE_NEON

@@ -25,30 +25,6 @@ The COHERE example below uses the `_original` tools. Its search YAML is not
 interchangeable with the `IndexCommon`/`QueryConfig` format used by `recall` and
 `bench`. Run all local commands from the repository root.
 
-## Comparing HNSW and Vamana candidate pools
-
-The unfiltered HNSW and mmap Vamana search paths select a candidate pool at
-query setup using the available CPU kernels and a window of `max(topk, ef)`.
-The query interface caps `ef_search` at 2048, so large windows can come from
-the requested top-k or refinement top-k.
-
-| Selected kernel | FlatBeam window | BlockBeam window | Larger supported windows |
-| --- | --- | --- | --- |
-| x86 AVX-512F | 1–128 | 129–98,304 | BlockHeap if AVX2 is available, otherwise LinearPool |
-| x86 AVX2 | 1–64 | 65–98,304 | BlockHeap |
-| AArch64 NEON | 1–128 | 129–98,304 | LinearPool |
-
-BlockHeap uses the same AVX2 build and runtime checks as the AVX2 beam
-kernels. LinearPool is the scalar fallback. The NEON cutoff was measured with
-unfiltered contiguous Vamana queries on an Apple M5 Pro. The x86 cutoffs
-were measured on an Intel Xeon.
-
-To compare with the previous candidate pools, build the same Release benchmarks
-at both revisions. Run `bench` and `recall` on the same host with the same saved
-index, queries, thread count, and top-k. Include windows on both sides of the
-FlatBeam cutoff for that host. Equal distances can change expansion order, so
-compare recall alongside throughput.
-
 ## COHERE experiments
 
 ### Getting COHERE Data

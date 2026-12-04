@@ -13,15 +13,15 @@
 // limitations under the License.
 
 #include "avx512/fp32/inner_product.h"
-#include "turbo_simd_config.h"
-
-#if defined(ZVEC_TURBO_HAVE_AVX512)
+#if defined(__AVX512F__)
 #include <immintrin.h>
 #include <array>
 #include <zvec/ailego/internal/platform.h>
+#endif
 
 namespace zvec::turbo::avx512 {
 
+#if defined(__AVX512F__)
 namespace {
 
 float dot_product(const float *a, const float *b, size_t dim) {
@@ -117,18 +117,33 @@ void inner_product_batch(const void *const *vectors, const void *query,
 }
 
 }  // namespace
+#endif
 
 void inner_product_fp32_distance_avx512(const void *a, const void *b,
                                         size_t dim, float *distance) {
+#if defined(__AVX512F__)
   *distance = -dot_product(static_cast<const float *>(a),
                            static_cast<const float *>(b), dim);
+#else
+  (void)a;
+  (void)b;
+  (void)dim;
+  (void)distance;
+#endif
 }
 
 void inner_product_fp32_batch_distance_avx512(
     const void *const *vectors, const void *query, size_t n, size_t dim,
     float *distances, const void *const * /*extra_values*/) {
+#if defined(__AVX512F__)
   inner_product_batch(vectors, query, n, dim, distances);
+#else
+  (void)vectors;
+  (void)query;
+  (void)n;
+  (void)dim;
+  (void)distances;
+#endif
 }
 
 }  // namespace zvec::turbo::avx512
-#endif  // ZVEC_TURBO_HAVE_AVX512

@@ -13,16 +13,20 @@
 // limitations under the License.
 
 #include "neon/fp32/squared_euclidean.h"
-#include "turbo_simd_config.h"
-
-#if defined(ZVEC_TURBO_HAVE_NEON)
-#include <arm_neon.h>
+#include <zvec/ailego/internal/platform.h>
 #include "neon/one_to_many.h"
+
+#if defined(AILEGO_ARM64_NEON)
+#include <arm_neon.h>
+#else
+#include "scalar/fp32/squared_euclidean.h"
+#endif
 
 namespace zvec::turbo::neon {
 
 void squared_euclidean_fp32_distance(const void *a, const void *b, size_t dim,
                                      float *distance) {
+#if defined(AILEGO_ARM64_NEON)
   const float *lhs = reinterpret_cast<const float *>(a);
   const float *rhs = reinterpret_cast<const float *>(b);
   const float *last = lhs + dim;
@@ -50,6 +54,9 @@ void squared_euclidean_fp32_distance(const void *a, const void *b, size_t dim,
     result += diff * diff;
   }
   *distance = result;
+#else
+  scalar::squared_euclidean_fp32_distance(a, b, dim, distance);
+#endif
 }
 
 void squared_euclidean_fp32_batch_distance(
@@ -61,12 +68,13 @@ void squared_euclidean_fp32_batch_distance(
     }
     return;
   }
-  size_t i =
-      detail::batch_groups<float, true>(vectors, query, n, dim, distances);
+  size_t i = 0;
+#if defined(AILEGO_ARM64_NEON)
+  i = detail::batch_groups<float, true>(vectors, query, n, dim, distances);
+#endif
   for (; i < n; ++i) {
     squared_euclidean_fp32_distance(vectors[i], query, dim, &distances[i]);
   }
 }
 
 }  // namespace zvec::turbo::neon
-#endif  // ZVEC_TURBO_HAVE_NEON

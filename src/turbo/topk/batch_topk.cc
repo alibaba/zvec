@@ -15,7 +15,7 @@
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
-#include "turbo/simd.h"
+#include <ailego/internal/cpu_features.h>
 #include "batch_topk_internal.h"
 
 namespace zvec {
@@ -25,10 +25,26 @@ namespace {
 struct Capabilities {
   bool sse2{false}, avx2{false}, avx512{false}, neon{false};
 };
+Capabilities Detect() {
+  [[maybe_unused]] const auto &flags =
+      ailego::internal::CpuFeatures::static_flags_;
+  Capabilities out;
+#if defined(ZVEC_BATCH_TOPK_HAVE_SSE2)
+  out.sse2 = flags.SSE2;
+#endif
+#if defined(ZVEC_BATCH_TOPK_HAVE_AVX2)
+  out.avx2 = flags.supports_avx2_target();
+#endif
+#if defined(ZVEC_BATCH_TOPK_HAVE_AVX512)
+  out.avx512 = flags.supports_avx512_target();
+#endif
+#if defined(ZVEC_BATCH_TOPK_HAVE_NEON)
+  out.neon = flags.NEON;
+#endif
+  return out;
+}
 const Capabilities &RuntimeCapabilities() {
-  static const Capabilities caps{
-      simd::supports(simd::Target::Sse2), simd::supports(simd::Target::Avx2),
-      simd::supports(simd::Target::Avx512), simd::supports(simd::Target::Neon)};
+  static const Capabilities caps = Detect();
   return caps;
 }
 struct Scalar {
@@ -83,19 +99,19 @@ Isa RuntimeIsa() {
 }
 const Ops &GetOps(Isa isa, bool small) {
   switch (isa) {
-#if defined(ZVEC_TURBO_HAVE_SSE2)
+#if defined(ZVEC_BATCH_TOPK_HAVE_SSE2)
     case Isa::kSSE2:
       return Sse2Ops(small);
 #endif
-#if defined(ZVEC_TURBO_HAVE_AVX2)
+#if defined(ZVEC_BATCH_TOPK_HAVE_AVX2)
     case Isa::kAVX2:
       return Avx2Ops(small);
 #endif
-#if defined(ZVEC_TURBO_HAVE_AVX512)
+#if defined(ZVEC_BATCH_TOPK_HAVE_AVX512)
     case Isa::kAVX512:
       return Avx512Ops(small);
 #endif
-#if defined(ZVEC_TURBO_HAVE_NEON)
+#if defined(ZVEC_BATCH_TOPK_HAVE_NEON)
     case Isa::kNEON:
       return NeonOps(small);
 #endif

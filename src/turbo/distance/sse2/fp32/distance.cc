@@ -13,15 +13,16 @@
 // limitations under the License.
 
 #include "sse2/fp32/distance.h"
-#include "turbo_simd_config.h"
+#include "sse2/simd.h"
 
-#if defined(ZVEC_TURBO_HAVE_SSE2)
+#if ZVEC_TURBO_SSE2
 #include <array>
 #include <zvec/ailego/internal/platform.h>
-#include "sse2/simd.h"
+#endif
 
 namespace zvec::turbo::sse2 {
 
+#if ZVEC_TURBO_SSE2
 namespace {
 
 template <bool kSquaredEuclidean>
@@ -127,11 +128,19 @@ void distance_batch(const void *const *vectors, const void *query, size_t n,
 }
 
 }  // namespace
+#endif
 
 void squared_euclidean_fp32_distance_sse2(const void *a, const void *b,
                                           size_t dim, float *distance) {
+#if ZVEC_TURBO_SSE2
   *distance = distance_impl<true>(static_cast<const float *>(a),
                                   static_cast<const float *>(b), dim);
+#else
+  (void)a;
+  (void)b;
+  (void)dim;
+  (void)distance;
+#endif
 }
 
 void squared_euclidean_fp32_batch_distance_sse2(const void *const *vectors,
@@ -139,13 +148,28 @@ void squared_euclidean_fp32_batch_distance_sse2(const void *const *vectors,
                                                 size_t dim, float *distances,
                                                 const void *const *
                                                 /*extra_values*/) {
+#if ZVEC_TURBO_SSE2
   distance_batch<true>(vectors, query, n, dim, distances);
+#else
+  (void)vectors;
+  (void)query;
+  (void)n;
+  (void)dim;
+  (void)distances;
+#endif
 }
 
 void inner_product_fp32_distance_sse2(const void *a, const void *b, size_t dim,
                                       float *distance) {
+#if ZVEC_TURBO_SSE2
   *distance = distance_impl<false>(static_cast<const float *>(a),
                                    static_cast<const float *>(b), dim);
+#else
+  (void)a;
+  (void)b;
+  (void)dim;
+  (void)distance;
+#endif
 }
 
 void inner_product_fp32_batch_distance_sse2(const void *const *vectors,
@@ -153,13 +177,23 @@ void inner_product_fp32_batch_distance_sse2(const void *const *vectors,
                                             size_t dim, float *distances,
                                             const void *const *
                                             /*extra_values*/) {
+#if ZVEC_TURBO_SSE2
   distance_batch<false>(vectors, query, n, dim, distances);
+#else
+  (void)vectors;
+  (void)query;
+  (void)n;
+  (void)dim;
+  (void)distances;
+#endif
 }
 
 void cosine_fp32_distance_sse2(const void *a, const void *b, size_t dim,
                                float *distance) {
   inner_product_fp32_distance_sse2(a, b, dim, distance);
+#if ZVEC_TURBO_SSE2
   *distance += 1.0f;
+#endif
 }
 
 void cosine_fp32_batch_distance_sse2(const void *const *vectors,
@@ -168,10 +202,11 @@ void cosine_fp32_batch_distance_sse2(const void *const *vectors,
                                      const void *const *extra_values) {
   inner_product_fp32_batch_distance_sse2(vectors, query, n, dim, distances,
                                          extra_values);
+#if ZVEC_TURBO_SSE2
   for (size_t i = 0; i < n; ++i) {
     distances[i] += 1.0f;
   }
+#endif
 }
 
 }  // namespace zvec::turbo::sse2
-#endif  // ZVEC_TURBO_HAVE_SSE2

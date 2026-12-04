@@ -2,9 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "beam_avx512.h"
-#include "turbo_simd_config.h"
 
-#if defined(ZVEC_TURBO_HAVE_AVX512)
+#if defined(ZVEC_GRAPH_BEAM_AVX512)
 #include <immintrin.h>
 
 namespace zvec::turbo {
@@ -279,4 +278,4 @@ void BlockBeam::push_filtered_block(const float *scores, const uint32_t *ids,
 }
 
 }  // namespace zvec::turbo
-#endif  // ZVEC_TURBO_HAVE_AVX512
+#endif  // ZVEC_GRAPH_BEAM_AVX512

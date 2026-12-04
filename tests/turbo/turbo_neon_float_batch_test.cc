@@ -31,7 +31,6 @@
 #include "distance/neon/fp32/cosine.h"
 #include "distance/neon/fp32/inner_product.h"
 #include "distance/neon/fp32/squared_euclidean.h"
-#include "turbo_simd_config.h"
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/mman.h>
 #include <unistd.h>
@@ -246,29 +245,25 @@ size_t test_guard_pages() {
 #endif
 }  // namespace
 
-#if defined(ZVEC_TURBO_HAVE_NEON)
 TEST(NeonBatch, Fp32PaddedAndDisjointRows) {
   EXPECT_NO_THROW(test_padded_and_disjoint<float>());
 }
-#if defined(__unix__) || defined(__APPLE__)
-TEST(NeonBatch, Fp32GuardPages) {
-  EXPECT_NO_THROW(test_guard_pages<float>());
-}
-#endif
-#endif
 
 TEST(NeonBatch, Fp16PaddedAndDisjointRows) {
   EXPECT_NO_THROW(test_padded_and_disjoint<uint16_t>());
 }
 
 #if defined(__unix__) || defined(__APPLE__)
+TEST(NeonBatch, Fp32GuardPages) {
+  EXPECT_NO_THROW(test_guard_pages<float>());
+}
+
 TEST(NeonBatch, Fp16GuardPages) {
   EXPECT_NO_THROW(test_guard_pages<uint16_t>());
 }
 #endif
 
 TEST(NeonBatch, EmptyInputs) {
-#if defined(ZVEC_TURBO_HAVE_NEON)
   for (const auto &test : kernel_cases<float>()) {
     test.run(nullptr, nullptr, 0, 257, nullptr, nullptr);
     std::vector<const void *> rows(33, nullptr);
@@ -278,7 +273,6 @@ TEST(NeonBatch, EmptyInputs) {
       EXPECT_EQ(value, test.metric == Metric::Cosine ? 1.f : 0.f);
     }
   }
-#endif
   for (const auto &test : kernel_cases<uint16_t>()) {
     test.run(nullptr, nullptr, 0, 257, nullptr, nullptr);
     std::vector<const void *> rows(33, nullptr);

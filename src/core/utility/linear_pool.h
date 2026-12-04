@@ -50,7 +50,6 @@
 // ===========================================================================
 #pragma once
 
-#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -158,8 +157,7 @@ struct LinearPool {
   }
 
   ailego_force_inline bool insert(int u, dist_t dist) {
-    if (size_ == capacity_ &&
-        (size_ == 0 || dist >= data_[size_ - 1].distance)) {
+    if (size_ == capacity_ && dist >= data_[size_ - 1].distance) {
       return false;
     }
     int lo = find_bsearch(dist);
@@ -237,14 +235,6 @@ struct LinearPool {
   }
   bool is_checked(int id) const {
     return id >> 31 & 1;
-  }
-
-  template <typename Fn>
-  void for_each_sorted(size_t limit, Fn &&fn) const {
-    const auto end = static_cast<int32_t>(std::min<size_t>(limit, size()));
-    for (int32_t i = 0; i < end; ++i) {
-      if (!fn(id(i), dist(i))) break;
-    }
   }
 
   void to_sorted(int32_t *ids, float *scores, int32_t length) const {

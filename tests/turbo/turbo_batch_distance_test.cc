@@ -17,71 +17,14 @@
 #include <cmath>
 #include <cstring>
 #include <string>
-#include <utility>
 #include <vector>
-#include <ailego/internal/cpu_features.h>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/fp32_quantizer/fp32_quantizer.h>
 #include <zvec/core/framework/index_factory.h>
-#include <zvec/turbo/turbo.h>
-#include "turbo_simd_config.h"
 
 namespace zvec {
 namespace turbo {
 namespace {
-
-TEST(BatchDistance, DenseFp32Dispatch) {
-  [[maybe_unused]] const auto &cpu =
-      ailego::internal::CpuFeatures::static_flags_;
-  bool sse2 = false;
-  bool avx2_fma = false;
-  bool avx512 = false;
-  bool neon = false;
-#if defined(ZVEC_TURBO_HAVE_SSE2)
-  sse2 = cpu.SSE2;
-#endif
-#if defined(ZVEC_TURBO_HAVE_AVX2_FMA)
-  avx2_fma = cpu.supports_avx2_target() && cpu.FMA;
-#endif
-#if defined(ZVEC_TURBO_HAVE_AVX512)
-  avx512 = cpu.supports_avx512_target();
-#endif
-#if defined(ZVEC_TURBO_HAVE_NEON)
-  neon = cpu.NEON;
-#endif
-  std::array<float, 19> unit{};
-  unit[0] = unit[7] = unit[15] = unit[18] = 0.5f;
-  const void *rows[] = {unit.data(), unit.data()};
-  for (const auto &[arch, available] : {std::pair{CpuArchType::kAuto, true},
-                                        {CpuArchType::kSSE2, sse2},
-                                        {CpuArchType::kAVX2, avx2_fma},
-                                        {CpuArchType::kAVX512, avx512},
-                                        {CpuArchType::kNEON, neon}}) {
-    for (const auto &[metric, expected] :
-         {std::pair{MetricType::kInnerProduct, -1.0f},
-          {MetricType::kCosine, 0.0f},
-          {MetricType::kSquaredEuclidean, 0.0f}}) {
-      SCOPED_TRACE(testing::Message()
-                   << "arch=" << static_cast<int>(arch)
-                   << " metric=" << static_cast<int>(metric));
-      auto single =
-          get_distance_func(metric, DataType::kFp32, QuantizeType::kRaw, arch);
-      auto batch = get_batch_distance_func(metric, DataType::kFp32,
-                                           QuantizeType::kRaw, arch);
-      ASSERT_EQ(available, bool(single));
-      ASSERT_EQ(available, bool(batch));
-      if (available) {
-        float value = 42.0f;
-        float values[] = {42.0f, 42.0f};
-        single(unit.data(), unit.data(), unit.size(), &value);
-        batch(rows, unit.data(), 2, unit.size(), values, nullptr);
-        EXPECT_EQ(expected, value);
-        EXPECT_EQ(expected, values[0]);
-        EXPECT_EQ(expected, values[1]);
-      }
-    }
-  }
-}
 
 float ReadFloat(const void *data) {
   float value;

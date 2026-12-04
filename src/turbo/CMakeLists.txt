@@ -1,9 +1,8 @@
 include(${PROJECT_ROOT_DIR}/cmake/bazel.cmake)
 include(${PROJECT_ROOT_DIR}/cmake/option.cmake)
 include(CheckCXXSourceCompiles)
-include(${PROJECT_ROOT_DIR}/cmake/turbo_simd.cmake)
-
-zvec_configure_turbo_kernels()
+include(${PROJECT_ROOT_DIR}/cmake/batch_topk.cmake)
+zvec_configure_batch_topk()
 
 # HOST_ARCH is only populated by the shared AUTO_DETECT_ARCH path. Resolve the
 # CMake target locally as well so Turbo's ARM dispatch also works for Android
@@ -133,18 +132,31 @@ if(NOT ANDROID AND AUTO_DETECT_ARCH AND
     # SSE2
     file(GLOB_RECURSE SSE2_SRCS
         ${CMAKE_CURRENT_SOURCE_DIR}/distance/sse2/*.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/rotate/sse2/*.cc
     )
-    set_legacy_simd_flags("${TURBO_MARCH_FLAG_SSE2}" ${SSE2_SRCS})
+    set_source_files_properties(
+        ${SSE2_SRCS}
+        PROPERTIES
+        COMPILE_FLAGS "${TURBO_MARCH_FLAG_SSE2}"
+    )
 
     # AVX2
     file(GLOB_RECURSE AVX2_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/distance/avx2/*.cc)
-    set_legacy_simd_flags("${TURBO_MARCH_FLAG_AVX2}" ${AVX2_SRCS})
+    set_source_files_properties(
+        ${AVX2_SRCS}
+        PROPERTIES
+        COMPILE_FLAGS "${TURBO_MARCH_FLAG_AVX2}"
+    )
 
     # AVX512-FP16
     file(GLOB_RECURSE AVX512FP16_SRCS
         ${CMAKE_CURRENT_SOURCE_DIR}/distance/avx512_fp16/*.cc
     )
-    set_legacy_simd_flags("${TURBO_MARCH_FLAG_AVX512FP16}" ${AVX512FP16_SRCS})
+    set_source_files_properties(
+        ${AVX512FP16_SRCS}
+        PROPERTIES
+        COMPILE_FLAGS "${TURBO_MARCH_FLAG_AVX512FP16}"
+    )
 
     # AVX512
     file(GLOB_RECURSE AVX512_SRCS
@@ -152,7 +164,11 @@ if(NOT ANDROID AND AUTO_DETECT_ARCH AND
         ${CMAKE_CURRENT_SOURCE_DIR}/distance/avx512_vnni/*.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/distance/avx512/*.cc
     )
-    set_legacy_simd_flags("${TURBO_MARCH_FLAG_AVX512}" ${AVX512_SRCS})
+    set_source_files_properties(
+        ${AVX512_SRCS}
+        PROPERTIES
+        COMPILE_FLAGS "${TURBO_MARCH_FLAG_AVX512}"
+    )
 
     # These INT8 kernels promise AVX2 or AVX512F+BW, not the full feature set of
     # the CPU model selected above. In particular, icelake-server lets Clang
@@ -166,10 +182,12 @@ if(NOT ANDROID AND AUTO_DETECT_ARCH AND
           ${CMAKE_CURRENT_SOURCE_DIR}/distance/avx2/record_quantized_int8/*.cc)
       file(GLOB AVX512_RECORD_INT8_SRCS
           ${CMAKE_CURRENT_SOURCE_DIR}/distance/avx512/record_quantized_int8/*.cc)
-      set_legacy_simd_flags("${_TURBO_INT8_BASE} -mavx2"
-          distance/avx2/raw_int8/distance.cc ${AVX2_RECORD_INT8_SRCS})
-      set_legacy_simd_flags("${_TURBO_INT8_BASE} -mavx512f -mavx512bw"
-          distance/avx512/raw_int8/distance.cc ${AVX512_RECORD_INT8_SRCS})
+      set_source_files_properties(distance/avx2/raw_int8/distance.cc
+          ${AVX2_RECORD_INT8_SRCS}
+          PROPERTIES COMPILE_FLAGS "${_TURBO_INT8_BASE} -mavx2")
+      set_source_files_properties(distance/avx512/raw_int8/distance.cc
+          ${AVX512_RECORD_INT8_SRCS}
+          PROPERTIES COMPILE_FLAGS "${_TURBO_INT8_BASE} -mavx512f -mavx512bw")
     endif()
 endif()
 
@@ -177,12 +195,16 @@ if(NOT IOS AND NOT MSVC AND (AUTO_DETECT_ARCH OR ANDROID) AND
    _TURBO_TARGET_ARCH MATCHES "^(arm|arm64)$")
     file(GLOB_RECURSE NEON_FP16_SRCS
         ${CMAKE_CURRENT_SOURCE_DIR}/distance/neon_fp16/*.cc)
-    set_legacy_simd_flags("${TURBO_MARCH_FLAG_NEON_FP16}" ${NEON_FP16_SRCS})
+    set_source_files_properties(
+        ${NEON_FP16_SRCS}
+        PROPERTIES
+        COMPILE_FLAGS "${TURBO_MARCH_FLAG_NEON_FP16}"
+    )
 endif()
 
 # Use the compiler-target probe, including macOS cross builds. These kernels
 # must not inherit extra ISA features from a host CPU model flag.
-if(ZVEC_TURBO_TARGET_X86)
+if(ZVEC_TOPK_TARGET_X86)
     if(MSVC)
         set(_TURBO_INTERLEAVED_AVX2_FLAGS "/arch:AVX2")
     elseif(CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -190,12 +212,15 @@ if(ZVEC_TURBO_TARGET_X86)
     else()
         set(_TURBO_INTERLEAVED_AVX2_FLAGS "-march=i686 -mavx2 -mfma -mf16c")
     endif()
-    set_legacy_simd_flags("${_TURBO_INTERLEAVED_AVX2_FLAGS}"
-        distance/avx2/interleaved_many_to_many.cc)
+    set_source_files_properties(
+        distance/avx2/interleaved_many_to_many.cc
+        rotate/avx2/fht/fht.cc
+        rotate/avx2/opq/opq.cc
+        PROPERTIES COMPILE_FLAGS "${_TURBO_INTERLEAVED_AVX2_FLAGS}")
 endif()
 
 # Keep the AVX-512 kernels within the ISA promised by their dispatch gates.
-if(ZVEC_TURBO_TARGET_X86)
+if(ZVEC_TOPK_TARGET_X86)
     if(MSVC)
         set(_TURBO_INTERLEAVED_AVX512_FLAGS "/arch:AVX512")
     elseif(CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -203,14 +228,22 @@ if(ZVEC_TURBO_TARGET_X86)
     else()
         set(_TURBO_INTERLEAVED_AVX512_FLAGS "-march=i686 -mavx512f -mf16c")
     endif()
-    set_legacy_simd_flags("${_TURBO_INTERLEAVED_AVX512_FLAGS}"
-        distance/avx512/interleaved_many_to_many.cc)
+    set_source_files_properties(
+        distance/avx512/interleaved_many_to_many.cc
+        rotate/avx512/fht/fht.cc
+        rotate/avx512/opq/opq.cc
+        PROPERTIES COMPILE_FLAGS "${_TURBO_INTERLEAVED_AVX512_FLAGS}")
+    if(NOT MSVC)
+        # Match the original FMA contraction on OPQ's scalar tail.
+        set_property(SOURCE rotate/avx512/opq/opq.cc
+            APPEND PROPERTY COMPILE_OPTIONS -mfma)
+    endif()
 endif()
 
 # The AVX2 and AVX-512 rotation kernels above use a baseline -march. Preserve
 # the scheduling of the probed CPU models without enabling their additional
 # instructions.
-if(ZVEC_TURBO_TARGET_X86 AND NOT MSVC)
+if(ZVEC_TOPK_TARGET_X86 AND NOT MSVC)
     foreach(_isa AVX2 AVX512)
         if(TURBO_MARCH_FLAG_${_isa} MATCHES "^-march=(.+)$")
             set(_rotate_tune "-mtune=${CMAKE_MATCH_1}")
@@ -227,7 +260,7 @@ endif()
 # a wider ISA in these two files must not silently fuse a multiply and add
 # that the baseline rounds separately. With an FMA baseline, inherit its FP
 # contraction policy for the equivalent multiply/add expressions.
-if(ZVEC_TURBO_TARGET_X86)
+if(ZVEC_TOPK_TARGET_X86)
     unset(ZVEC_MATRIX_BASELINE_HAS_FMA CACHE)
     check_cxx_source_compiles([=[
         #if !defined(__FMA__) && !(defined(_MSC_VER) && defined(__AVX2__))
@@ -252,8 +285,45 @@ endif()
 # Keep this translation unit at the ISA promised by its runtime dispatch gate.
 if(NOT MSVC AND _TURBO_TARGET_ARCH STREQUAL "arm64" AND
    (NOT CMAKE_OSX_ARCHITECTURES OR CMAKE_OSX_ARCHITECTURES STREQUAL "arm64"))
-    set_legacy_simd_flags("-march=armv8-a" distance/neon/interleaved_many_to_many.cc)
+    set_source_files_properties(distance/neon/interleaved_many_to_many.cc
+        PROPERTIES COMPILE_FLAGS "-march=armv8-a")
 endif()
+
+# Graph beams have the same ISA requirements as the BatchTopK kernels.
+# Only the kernel sources get ISA flags. SearchHeap also needs to know which
+# implementations were built, since it visits their concrete types in callers.
+add_library(zvec_graph_beam_config INTERFACE)
+get_source_file_property(_beam_baseline topk/batch_topk.cc COMPILE_OPTIONS)
+if(_beam_baseline)
+  set_source_files_properties(search_pool/beam.cc search_pool/beam_neon.cc
+    PROPERTIES COMPILE_OPTIONS "${_beam_baseline}")
+endif()
+foreach(_isa AVX2 AVX512)
+  string(TOLOWER "${_isa}" _lower)
+  if(ZVEC_TOPK_TARGET_X86 AND ZVEC_BATCH_TOPK_HAVE_${_isa})
+    get_source_file_property(_flags topk/batch_topk_${_lower}.cc COMPILE_FLAGS)
+    target_compile_definitions(zvec_graph_beam_config INTERFACE ZVEC_GRAPH_BEAM_${_isa}=1)
+  elseif(APPLE AND "x86_64" IN_LIST CMAKE_OSX_ARCHITECTURES AND
+         NOT CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
+    # A universal build compiles the same translation unit for both slices.
+    # Scope the ISA and the matching availability definition to x86_64.
+    set(_feature "${_lower}")
+    if(_isa STREQUAL "AVX512")
+      set(_feature avx512f)
+    endif()
+    set(_flags "-Xarch_x86_64 -march=x86-64 -Xarch_x86_64 -m${_feature}")
+    check_cxx_compiler_flag("${_flags}" ZVEC_GRAPH_BEAM_UNIVERSAL_${_isa})
+    if(NOT ZVEC_GRAPH_BEAM_UNIVERSAL_${_isa})
+      continue()
+    endif()
+    target_compile_options(zvec_graph_beam_config INTERFACE
+      "SHELL:-Xarch_x86_64 -DZVEC_GRAPH_BEAM_${_isa}=1")
+  else()
+    continue()
+  endif()
+  set_source_files_properties(search_pool/beam_${_lower}.cc
+    PROPERTIES COMPILE_FLAGS "${_flags}")
+endforeach()
 
 set(ZVEC_TURBO_DEFS)
 if(ZVEC_ON_MUSL)
@@ -284,7 +354,7 @@ cc_library(
     ${ZVEC_TURBO_LIBRARY_OPTIONS}
     SRCS ${ALL_SRCS}
     DEFS ${ZVEC_TURBO_DEFS}
-    LIBS zvec_ailego ${ZVEC_TURBO_RABITQ_LIBS}
+    LIBS zvec_ailego zvec_graph_beam_config ${ZVEC_TURBO_RABITQ_LIBS}
     INCS ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/distance ${PROJECT_ROOT_DIR}/src/include
 )
 
@@ -295,8 +365,6 @@ set(TURBO_EIGEN_INC
     ${PROJECT_ROOT_DIR}/thirdparty/RaBitQ-Library/RaBitQ-Library-0.7.0/include)
 foreach(_turbo_tgt zvec_turbo zvec_turbo_objects zvec_turbo_export_objects)
   if(TARGET ${_turbo_tgt})
-    target_include_directories(${_turbo_tgt} PUBLIC
-      "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated>")
     target_include_directories(${_turbo_tgt} SYSTEM PRIVATE ${TURBO_EIGEN_INC})
   endif()
 endforeach()

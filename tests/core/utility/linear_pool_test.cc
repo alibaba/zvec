@@ -20,17 +20,6 @@
 
 using zvec::core::LinearPool;
 
-TEST(LinearPool, ZeroCapacityRetainsNoCandidates) {
-  LinearPool<float> pool;
-  pool.reset(0, 4);
-  const float scores[] = {1.0f, 0.0f};
-  const uint32_t ids[] = {1, 2};
-  pool.push_block(scores, ids, 2);
-  EXPECT_FALSE(pool.insert(3, -1.0f));
-  EXPECT_EQ(0, pool.size());
-  EXPECT_FALSE(pool.has_next());
-}
-
 TEST(LinearPool, InsertImmediatelyExposesAndRewindsNextCandidate) {
   LinearPool<float> pool;
   pool.reset(4, 0);

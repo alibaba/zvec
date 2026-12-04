@@ -13,7 +13,6 @@
 // limitations under the License.
 #pragma once
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -21,7 +20,7 @@
 #include <zvec/ailego/internal/platform.h>
 
 namespace zvec {
-namespace turbo {
+namespace core {
 
 // BlockHeap is a block-insert optimized alternative to LinearPool for graph
 // search. It receives candidates in batches (push_block) and maintains a
@@ -29,11 +28,20 @@ namespace turbo {
 // batch, replacing LinearPool's one-by-one sorted insert.
 //
 // Derived from pyglass' BlockHeap (https://github.com/zilliztech/pyglass,
-// MIT License; see the NOTICE file for the full attribution).
+// MIT License; see the NOTICE file and linear_pool.h for the full attribution).
 // Graph prefetch remains a call-site policy. Callers that need to overlap the
 // current and next neighbor-row fetches can explicitly use pop_with_next().
 //
-// The AVX2 kernel is selected once per query by the search pool policy.
+// AVX2 requirement
+// ----------------
+// The implementation uses AVX2 intrinsics in push_block for the common case
+// where the pool is full and we need to filter a block of candidates against
+// the current distance threshold. The intrinsics are confined to
+// block_heap.cc and guarded with `#if defined(__AVX2__)`, so this header is
+// always safe to include. Callers MUST gate the invocation of BlockHeap-based
+// code paths on a runtime CpuFeatures::AVX2 check to avoid illegal
+// instructions when running on a low-arch machine with a binary built on a
+// higher-arch host.
 struct BlockHeap {
   BlockHeap() = default;
   ~BlockHeap() = default;
@@ -67,11 +75,11 @@ struct BlockHeap {
   // Keep cursor advancement visible to the search loop without requiring LTO.
   ailego_force_inline uint32_t pop() {
     size_t ret_idx = cur_;
-    set_checked(data_[cur_].id);
-    while (cur_ < data_.size() && is_checked(data_[cur_].id)) {
+    set_checked(data_[cur_].first);
+    while (cur_ < data_.size() && is_checked(data_[cur_].first)) {
       ++cur_;
     }
-    return get_id(data_[ret_idx].id);
+    return get_id(data_[ret_idx].first);
   }
 
   // Pop the closest unpopped candidate and expose the next unexpanded id.
@@ -79,7 +87,7 @@ struct BlockHeap {
   ailego_force_inline uint32_t pop_with_next(uint32_t *next_id) {
     const uint32_t id = pop();
     if (next_id != nullptr) {
-      *next_id = cur_ < data_.size() ? get_id(data_[cur_].id) : UINT32_MAX;
+      *next_id = cur_ < data_.size() ? get_id(data_[cur_].first) : UINT32_MAX;
     }
     return id;
   }
@@ -99,18 +107,10 @@ struct BlockHeap {
 
   // Direct sorted accessors (used by search result copy-out).
   uint32_t id(int32_t i) const {
-    return get_id(data_[i].id);
+    return get_id(data_[i].first);
   }
   float dist(int32_t i) const {
-    return data_[i].distance;
-  }
-
-  template <typename Fn>
-  void for_each_sorted(size_t limit, Fn &&fn) const {
-    const auto end = static_cast<int32_t>(std::min<size_t>(limit, size()));
-    for (int32_t i = 0; i < end; ++i) {
-      if (!fn(id(i), dist(i))) break;
-    }
+    return data_[i].second;
   }
 
   // Internal check-bit helpers (high bit marks a popped entry).
@@ -128,20 +128,12 @@ struct BlockHeap {
   }
 
  private:
-  // The AVX2 merge copies four records per 32-byte load. This requires a
-  // trivially copyable record, which C++17 does not guarantee for std::pair.
-  struct Candidate {
-    uint32_t id;
-    float distance;
-    Candidate() = default;
-    Candidate(uint32_t id, float distance) : id(id), distance(distance) {}
-  };
-  std::vector<Candidate> data_;
-  std::vector<Candidate> tmp_;
+  std::vector<std::pair<uint32_t, float>> data_;
+  std::vector<std::pair<uint32_t, float>> tmp_;
   int32_t ef_{0};
   int32_t block_size_{0};
   size_t cur_{0};
 };
 
-}  // namespace turbo
+}  // namespace core
 }  // namespace zvec

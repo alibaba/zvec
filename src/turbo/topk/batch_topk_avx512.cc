@@ -13,9 +13,8 @@
 // limitations under the License.
 
 #include "batch_topk_internal.h"
-#include "turbo_simd_config.h"
 
-#if defined(ZVEC_TURBO_HAVE_AVX512)
+#if defined(__AVX512F__)
 namespace zvec {
 namespace turbo {
 namespace batch_topk_internal {

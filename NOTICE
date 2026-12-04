@@ -80,12 +80,12 @@ Project: pyglass — Graph Library for Approximate Similarity Search
 Homepage: https://github.com/zilliztech/pyglass
 License:  MIT License
 Used in:  src/core/utility/linear_pool.h
-          src/turbo/search_pool/block_heap.h
-          src/turbo/search_pool/block_heap_avx2.cc
 
-The LinearPool implementation and its Neighbor helper in linear_pool.h are
-adapted from pyglass, with modifications to support the BlockHeap-compatible
-reset()/push_block() interface. BlockHeap is also derived from pyglass.
+The LinearPool implementation (and the accompanying Neighbor / Bitset helpers)
+in src/core/utility/linear_pool.h is adapted from pyglass, with modifications
+(a BlockHeap-compatible reset()/push_block() interface and the use of
+MemoryHelper for huge-page-backed allocation). The related BlockHeap design in
+src/core/utility/block_heap.{h,cc} is also derived from pyglass.
 
 Original license text:
 

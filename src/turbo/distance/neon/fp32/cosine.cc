@@ -13,9 +13,6 @@
 // limitations under the License.
 
 #include "neon/fp32/cosine.h"
-#include "turbo_simd_config.h"
-
-#if defined(ZVEC_TURBO_HAVE_NEON)
 #include "neon/fp32/inner_product.h"
 
 namespace zvec::turbo::neon {
@@ -37,4 +34,3 @@ void cosine_fp32_batch_distance(const void *const *vectors, const void *query,
 }
 
 }  // namespace zvec::turbo::neon
-#endif  // ZVEC_TURBO_HAVE_NEON

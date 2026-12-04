@@ -3,7 +3,6 @@
 
 #include "beam.h"
 #include <stdexcept>
-#include "turbo_simd_config.h"
 
 namespace zvec::turbo {
 
@@ -60,15 +59,15 @@ void BlockBeamStorage<DirectoryWidth>::reset(int32_t capacity,
   maxima_[0] = std::numeric_limits<float>::infinity();
 }
 
-#if defined(ZVEC_TURBO_HAVE_AVX2)
+#if defined(ZVEC_GRAPH_BEAM_AVX2)
 template void FlatBeamStorage<8>::reset(int32_t, int32_t);
 template void BlockBeamStorage<8>::reset(int32_t, int32_t);
 #endif
-#if defined(ZVEC_TURBO_HAVE_AVX512)
+#if defined(ZVEC_GRAPH_BEAM_AVX512)
 template void FlatBeamStorage<16>::reset(int32_t, int32_t);
 template void BlockBeamStorage<16>::reset(int32_t, int32_t);
 #endif
-#if defined(ZVEC_TURBO_HAVE_NEON)
+#if defined(AILEGO_ARM64_NEON)
 template void FlatBeamStorage<4>::reset(int32_t, int32_t);
 template void BlockBeamStorage<4>::reset(int32_t, int32_t);
 #endif

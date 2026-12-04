@@ -13,9 +13,6 @@
 // limitations under the License.
 
 #include "avx2/fp32/cosine.h"
-#include "turbo_simd_config.h"
-
-#if defined(ZVEC_TURBO_HAVE_AVX2_FMA)
 #include "avx2/fp32/inner_product.h"
 
 namespace zvec::turbo::avx2 {
@@ -38,4 +35,3 @@ void cosine_fp32_batch_distance_avx2(const void *const *vectors,
 }
 
 }  // namespace zvec::turbo::avx2
-#endif  // ZVEC_TURBO_HAVE_AVX2_FMA
