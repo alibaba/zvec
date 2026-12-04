@@ -20,49 +20,31 @@
 #include <map>
 #include <utility>
 #include <vector>
-#include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <zvec/ailego/buffer/budgeted_allocator.h>
 #include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
 #include "utility/temporary_buffer_storage.h"
 
 namespace zvec::core_interface {
 namespace {
 
-// Charge before allocating, including container reallocation peaks and the
-// implementation's map node size. These are live bytes, not an RSS promise.
+// Input metadata uses bounded admission while scratch pages are reclaimed.
 template <class T>
-class InputAllocator {
+class InputAllocator : public ailego::BudgetedAllocator<T> {
  public:
-  using value_type = T;
+  template <class U>
+  // The allocator protocol requires this exact spelling.
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  struct rebind {
+    using other = InputAllocator<U>;
+  };
+
   InputAllocator() = default;
   template <class U>
   InputAllocator(const InputAllocator<U> &) {}
   T *allocate(size_t n) {
-    if (n > std::numeric_limits<size_t>::max() / sizeof(T))
-      throw std::bad_alloc();
-    const size_t bytes = n * sizeof(T);
-    auto &pool = ailego::MemoryLimitPool::get_instance();
-    using Pending = ailego::MemoryLimitPool::PendingAllocation;
-    Pending pending(pool, Pending::Kind::kExternal);
-    if (!pending.reserve(bytes) &&
-        !(pool.wait_for_available(bytes, std::chrono::milliseconds(100)) &&
-          pending.reserve(bytes))) {
-      throw std::bad_alloc();
-    }
-    T *data = std::allocator<T>{}.allocate(n);
-    pending.commit();
-    return data;
-  }
-  void deallocate(T *p, size_t n) {
-    std::allocator<T>{}.deallocate(p, n);
-    ailego::MemoryLimitPool::get_instance().release_external(n * sizeof(T));
-  }
-  template <class U>
-  bool operator==(const InputAllocator<U> &) const {
-    return true;
-  }
-  template <class U>
-  bool operator!=(const InputAllocator<U> &) const {
-    return false;
+    return this->allocate_with_policy(
+        n, ailego::MemoryLimitPool::PendingAllocation::Kind::kExternal,
+        std::chrono::milliseconds(100));
   }
 };
 

@@ -27,6 +27,7 @@
 #include <zvec/core/framework/index_storage.h>
 
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -81,9 +82,15 @@ class TemporaryBufferStorage {
     if (!native_path_.empty()) std::filesystem::remove(native_path_, error);
     if (!directory_.empty()) std::filesystem::remove(directory_, error);
 #else
-    // Native paths are prepared before mkdir. Cleanup also runs during OOM.
-    if (!native_path_.empty()) ::unlink(native_path_.c_str());
-    if (!directory_.empty()) ::rmdir(directory_.c_str());
+    // Resolve these names relative to the parent we opened at creation,
+    // even if that directory has moved. Cleanup also runs during OOM.
+    if (parent_fd_ != -1) {
+      if (!relative_path_.empty())
+        ::unlinkat(parent_fd_, relative_path_.c_str(), 0);
+      if (!directory_name_.empty())
+        ::unlinkat(parent_fd_, directory_name_.c_str(), AT_REMOVEDIR);
+      ::close(parent_fd_);
+    }
 #endif
   }
 
@@ -167,13 +174,26 @@ class TemporaryBufferStorage {
     }
     std::filesystem::create_directories(parent, error);
     if (error) return IndexError_OpenFile;
+#if !defined(_WIN32)
+    // Search permission is sufficient when the platform supports it.
+#if defined(O_SEARCH)
+    constexpr int kAccess = O_SEARCH;
+#elif defined(O_PATH)
+    constexpr int kAccess = O_PATH;
+#else
+    constexpr int kAccess = O_RDONLY;
+#endif
+    parent_fd_ = ::open(parent.c_str(), kAccess | O_DIRECTORY | O_CLOEXEC);
+    if (parent_fd_ == -1) return IndexError_OpenFile;
+#endif
     static std::atomic<uint64_t> sequence{0};
     const auto stamp =
         std::chrono::steady_clock::now().time_since_epoch().count();
     for (size_t attempt = 0; attempt < 64; ++attempt) {
       const auto unique = sequence.fetch_add(1, std::memory_order_relaxed);
-      auto directory = parent / (".zvec-buffer-build-" + std::to_string(stamp) +
-                                 "-" + std::to_string(unique));
+      auto name = ".zvec-buffer-build-" + std::to_string(stamp) + "-" +
+                  std::to_string(unique);
+      auto directory = parent / name;
       auto native_path = directory / "data";
       std::string path = ailego::FileHelper::PathToUtf8(native_path);
 #if defined(_WIN32)
@@ -181,17 +201,23 @@ class TemporaryBufferStorage {
       if (!created && error && error != std::errc::file_exists)
         return IndexError_OpenFile;
 #else
-      const bool created = ::mkdir(directory.c_str(), S_IRWXU) == 0;
+      auto relative_path = name + "/data";
+      const bool created = ::mkdirat(parent_fd_, name.c_str(), S_IRWXU) == 0;
       if (!created && errno != EEXIST) return IndexError_OpenFile;
 #endif
       if (created) {
+#if defined(_WIN32)
         directory_ = std::move(directory);
         native_path_ = std::move(native_path);
+#else
+        directory_name_ = std::move(name);
+        relative_path_ = std::move(relative_path);
+#endif
         path_ = std::move(path);
         break;
       }
     }
-    if (directory_.empty()) return IndexError_OpenFile;
+    if (path_.empty()) return IndexError_OpenFile;
 
     storage_ = IndexFactory::CreateStorage("BufferStorage");
     if (!storage_) return IndexError_NoExist;
@@ -208,8 +234,14 @@ class TemporaryBufferStorage {
     return 0;
   }
 
+#if defined(_WIN32)
   std::filesystem::path directory_;
   std::filesystem::path native_path_;
+#else
+  int parent_fd_{-1};
+  std::string directory_name_;
+  std::string relative_path_;
+#endif
   std::string path_;
   IndexStorage::Pointer storage_;
   IndexStorage::Segment::Pointer segment_;

@@ -281,7 +281,8 @@ int IVFIndex::open(const std::string &file_path,
   int ret = storage->init(storage_params);
   if (ret != 0) return ret;
   std::string next_path(file_path);
-  if (const int ret = restore_build_pipeline(param_); ret != 0) return ret;
+  ret = restore_build_pipeline(param_);
+  if (ret != 0) return ret;
   std::shared_ptr<BufferedInput> input;
   if (!storage_options.create_new) {
     ret = storage->open(next_path, false);

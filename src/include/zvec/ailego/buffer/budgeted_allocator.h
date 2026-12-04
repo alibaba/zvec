@@ -1,6 +1,7 @@
 // Copyright 2025-present the zvec project
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <chrono>
 #include <limits>
 #include <memory>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
@@ -69,8 +70,9 @@ class BudgetedAllocator {
   }
 
  protected:
-  T *allocate_with_policy(size_t n,
-                          MemoryLimitPool::PendingAllocation::Kind kind) {
+  T *allocate_with_policy(
+      size_t n, MemoryLimitPool::PendingAllocation::Kind kind,
+      std::chrono::milliseconds wait = {}) {
     if (n > max_size()) throw std::bad_alloc();
     // Count T slots even when T itself is a pointer.
     // NOLINTNEXTLINE(bugprone-sizeof-expression)
@@ -79,7 +81,11 @@ class BudgetedAllocator {
     const size_t charge = pool.capacity() ? bytes : 0;
     using Pending = MemoryLimitPool::PendingAllocation;
     Pending pending(pool, kind);
-    if (!pending.reserve(charge)) throw std::bad_alloc();
+    if (!pending.reserve(charge) &&
+        !(wait.count() != 0 && pool.wait_for_available(charge, wait) &&
+          pending.reserve(charge))) {
+      throw std::bad_alloc();
+    }
     void *raw = ::operator new(bytes, std::align_val_t{alignof(Header)});
     const auto creation = pending.commit();
     auto *header = new (raw) Header{charge, creation};

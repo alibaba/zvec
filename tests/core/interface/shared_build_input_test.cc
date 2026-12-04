@@ -259,6 +259,46 @@ TEST_F(SharedBuildInputTest, ClosingAfterChangingDirectoryDiscardsInput) {
   EXPECT_TRUE(std::filesystem::is_empty(original_directory / input_directory));
 }
 
+#if !defined(_WIN32)
+TEST_F(SharedBuildInputTest, ClosingAfterRenamingOutputParentDiscardsInput) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  const auto input_directory = directory_ / "input";
+  const auto moved_directory = directory_ / "moved";
+  ASSERT_TRUE(fs::create_directory(input_directory));
+
+  const auto param = IVFIndexParamBuilder()
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_data_type(DataType::DT_FP32)
+                         .with_dimension(4)
+                         .with_n_list(1)
+                         .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  const auto path = ailego::FileHelper::PathToUtf8(input_directory / "index");
+  ASSERT_EQ(0, index->open(path, {bp, true}));
+  const std::array<float, 4> row{1.0F, 2.0F, 3.0F, 4.0F};
+  ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, 0));
+  ASSERT_FALSE(fs::is_empty(input_directory));
+  const auto scratch_name =
+      fs::directory_iterator(input_directory)->path().filename();
+
+  fs::rename(input_directory, moved_directory);
+  const auto unrelated_directory = input_directory / scratch_name;
+  ASSERT_TRUE(fs::create_directories(unrelated_directory));
+
+  VectorDataBuffer fetched;
+  ASSERT_EQ(0, index->fetch(0, &fetched));
+  EXPECT_EQ(
+      std::string(reinterpret_cast<const char *>(row.data()), sizeof(row)),
+      std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+  ASSERT_EQ(0, index->close());
+  EXPECT_TRUE(fs::is_empty(moved_directory));
+  EXPECT_TRUE(fs::is_directory(unrelated_directory));
+}
+#endif
+
 TEST_F(SharedBuildInputTest, ScratchNameDoesNotDependOnOutputNameLength) {
   const auto output = directory_ / std::string(255, 'x');
   const auto prefix = ailego::FileHelper::PathToUtf8(output) + ".input";
