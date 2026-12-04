@@ -28,8 +28,8 @@ namespace zvec::turbo {
 
 // Acknowledgement
 // The bounded search pool and its expanded-candidate semantics follow
-// RaBitQ-Library's SymphonyQG SearchBuffer. zvec's
-// pyglass-derived LinearPool and BlockHeap provided comparison baselines.
+// RaBitQ-Library's SymphonyQG SearchBuffer. zvec's LinearPool (adapted from
+// pyglass) and BlockHeap provided comparison baselines.
 // https://github.com/VectorDB-NTU/RaBitQ-Library/blob/de793e8a978a51a7031efefe96573043e8251bb7/include/rabitqlib/index/detail/buffer.hpp
 //
 // Both layouts retain expanded records and insert new equal scores first.
