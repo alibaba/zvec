@@ -564,14 +564,13 @@ class ReadFailureReformer : public IndexReformer {
   int revert(const void *in, const IndexQueryMeta &meta,
              std::string *out) const override {
     if (fail && *static_cast<const float *>(in) == failed_value) {
-      return error;
+      return IndexError_ReadData;
     }
     out->assign(static_cast<const char *>(in), meta.element_size());
     return 0;
   }
   bool fail{false};
   float failed_value{0.0F};
-  int error{IndexError_ReadData};
 };
 
 class RetainingTestBuilder : public IndexBuilder {
@@ -866,8 +865,6 @@ TEST(MergedProviderIndexHolderTest,
     MixedStreamerReducer reducer;
     ailego::Params params;
     params.set(PARAM_MIXED_STREAMER_REDUCER_NUM_OF_ADD_THREADS, 1);
-    params.set(PARAM_MIXED_STREAMER_REDUCER_SNAPSHOT_SOURCES,
-               std::vector<uint8_t>{0});
     params.set(PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT,
                prefer_ordinal_reads);
     ASSERT_EQ(0, reducer.init(params));
@@ -891,8 +888,6 @@ TEST(MergedProviderIndexHolderTest, PlainTurboFp32KeepsOrdinalReads) {
   MixedStreamerReducer reducer;
   ailego::Params params;
   params.set(PARAM_MIXED_STREAMER_REDUCER_NUM_OF_ADD_THREADS, 1);
-  params.set(PARAM_MIXED_STREAMER_REDUCER_SNAPSHOT_SOURCES,
-             std::vector<uint8_t>{0});
   ASSERT_EQ(0, reducer.init(params));
   reducer.set_thread_pool(&pool);
   ASSERT_EQ(0, reducer.set_target_streamer_wiht_info(
@@ -1152,50 +1147,6 @@ TEST(MergedProviderIndexHolderTest, OrdinalReadsReuseFilterAndOneProvider) {
   EXPECT_EQ(1u, lifetime->peak_live_count);
   EXPECT_EQ(5u, filter_calls);
   EXPECT_EQ(0, holder.status());
-}
-
-TEST(MergedProviderIndexHolderTest, SnapshotRowsSurviveSourceChanges) {
-  auto lifetime = std::make_shared<ProviderLifetimeStats>();
-  auto source = MakeSource(std::make_shared<TestStreamer>(
-      [](size_t create_count) {
-        if (create_count != 0) return MakeProvider({{2, 99.0F}, {6, 98.0F}});
-        return MakeProvider({{2, 10.0F}, {6, 11.0F}});
-      },
-      lifetime));
-  source.snapshot_required = true;
-  auto empty = MakeSource(MakeStreamer({{0, 30.0F}}));
-  empty.snapshot_required = true;
-  auto stable = MakeSource(MakeStreamer({{0, 20.0F}, {1, 21.0F}}));
-  MergedProviderIndexHolder holder(source.provider_meta,
-                                   {source, empty, stable}, {},
-                                   /*prefer_ordinal_reads=*/true);
-  IndexFilter filter;
-  size_t filter_calls = 0;
-  filter.set([&](uint64_t key) {
-    ++filter_calls;
-    return key == 2;  // Discard the first mutable row and all of empty.
-  });
-  ASSERT_EQ(0, holder.init(filter));
-  ASSERT_EQ(2u, holder.filtered_count());
-  ASSERT_EQ(3u, holder.count());
-  const std::vector<std::pair<uint64_t, float>> expected = {
-      {0, 11.0F}, {1, 20.0F}, {2, 21.0F}};
-  EXPECT_EQ(expected, ReadAll(&holder));
-  EXPECT_EQ(expected, ReadAll(&holder));
-
-  OrdinalAccessHolder::Reader::Pointer reader;
-  ASSERT_EQ(0, holder.create_ordinal_reader(&reader));
-  for (size_t ordinal : {2u, 0u, 1u, 0u}) {
-    uint64_t key = 99;
-    const void *data = nullptr;
-    ASSERT_EQ(0, reader->read(ordinal, &key, &data));
-    ASSERT_NE(nullptr, data);
-    EXPECT_EQ(ordinal, key);
-    EXPECT_FLOAT_EQ(expected[ordinal].second,
-                    static_cast<const float *>(data)[0]);
-  }
-  EXPECT_EQ(5u, filter_calls);
-  EXPECT_EQ(1u, lifetime->created_count);
 }
 
 TEST(MergedProviderIndexHolderTest, OrdinalMapAdmissionRejectsOverBudgetKeys) {
@@ -1511,7 +1462,7 @@ TEST(MergedProviderIndexHolderTest,
 }
 
 TEST(MergedProviderIndexHolderTest,
-     OrdinalReaderDeclinesReformationWithoutSourceVersion) {
+     OrdinalReaderDeclinesReformationBeforeAnyPass) {
   class CopyReformer : public IndexReformer {
    public:
     int init(const ailego::Params &) override {
@@ -1551,41 +1502,6 @@ TEST(MergedProviderIndexHolderTest,
   EXPECT_EQ(0, holder.status());
   EXPECT_EQ((std::vector<std::pair<uint64_t, float>>{{0, 10.0f}}),
             ReadAll(&holder));
-}
-
-TEST(MergedProviderIndexHolderTest, OrdinalReadsPropagateReformerErrors) {
-  auto source = MakeSource(MakeStreamer({{0, 0.0F}, {3, 1.0F}}));
-  auto reformer = std::make_shared<ReadFailureReformer>();
-  source.reformer = reformer;
-  source.need_revert = true;
-  source.version = MakeProvider({{0, 0.0F}, {3, 1.0F}});
-  MergedProviderIndexHolder holder(source.provider_meta, {source}, {},
-                                   /*prefer_ordinal_reads=*/true);
-  ASSERT_EQ(0, holder.init({}));
-  OrdinalAccessHolder::Reader::Pointer reader;
-  ASSERT_EQ(0, holder.create_ordinal_reader(&reader));
-  uint64_t key = 99;
-  const void *data = nullptr;
-  ASSERT_EQ(0, reader->read(1, &key, &data));
-  EXPECT_EQ(1u, key);
-  ASSERT_NE(nullptr, data);
-  EXPECT_FLOAT_EQ(1.0F, static_cast<const float *>(data)[0]);
-  reformer->fail = true;
-  reformer->failed_value = 1.0F;
-  reformer->error = IndexError_NoMemory;
-  EXPECT_EQ(IndexError_NoMemory, reader->read(1, &key, &data));
-  EXPECT_EQ(nullptr, data);
-  EXPECT_EQ(0, holder.status());
-  reformer->fail = false;
-  ASSERT_EQ(0, reader->read(1, &key, &data));
-  ASSERT_NE(nullptr, data);
-  EXPECT_FLOAT_EQ(1.0F, static_cast<const float *>(data)[0]);
-
-  reformer->fail = true;
-  reformer->error = IndexError_ReadData;
-  EXPECT_EQ(IndexError_ReadData, reader->read(1, &key, &data));
-  EXPECT_EQ(nullptr, data);
-  EXPECT_EQ(IndexError_ReadData, holder.status());
 }
 
 TEST(MergedProviderIndexHolderTest, StopsDuringFilterPlanning) {

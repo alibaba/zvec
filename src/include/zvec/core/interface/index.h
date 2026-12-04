@@ -291,9 +291,6 @@ class ZVEC_CORE_API Index {
   };
 
  private:
-  struct MergeSourceSession;
-  core::IndexStreamer::Pointer borrow_merge_source();
-  std::weak_ptr<MergeSourceSession> merge_source_;
   bool restore_before_open_{false};
 
   struct DiskAnnContextRegistry;
@@ -304,10 +301,10 @@ class ZVEC_CORE_API Index {
  protected:
   int reset_build_pipeline(const BaseIndexParam &param);
 
-  // A closed source may still be needed by a target waiting to retry dump.
-  // Reopen with a fresh pipeline so the old session remains readable.
+  // Reinitialize after abandoning buffered input or cleaning up the
+  // dedicated IVF RaBitQ streamer.
   template <typename Param>
-  int restore_merge_source(const Param &param) {
+  int restore_build_pipeline(const Param &param) {
     if (!restore_before_open_) return 0;
     const Param config(param);
     const int ret = reset_build_pipeline(config);
@@ -455,7 +452,7 @@ class ZVEC_CORE_API IVFIndex : public Index {
 
   std::shared_ptr<zvec::turbo::Quantizer> ivf_quantizer_{};
 
-  enum class BuildStage { kCollecting, kTrained, kBuilt, kDumped, kMergeFailed };
+  enum class BuildStage { kCollecting, kTrained, kBuilt, kDumped };
 
   int reset_builder();
   int dump_and_open();
@@ -516,10 +513,6 @@ class ZVEC_CORE_API HNSWIndex : public Index {
 class ZVEC_CORE_API VamanaIndex : public Index {
  public:
   VamanaIndex() = default;
-  int open(const std::string &path, StorageOptions options) override {
-    if (int ret = restore_merge_source(param_); ret != 0) return ret;
-    return Index::open(path, options);
-  }
 
   int merge(const std::vector<Index::Pointer> &indexes,
             const IndexFilter &filter,
@@ -541,10 +534,6 @@ class ZVEC_CORE_API VamanaIndex : public Index {
 class ZVEC_CORE_API HNSWRabitqIndex : public Index {
  public:
   HNSWRabitqIndex() = default;
-  int open(const std::string &path, StorageOptions options) override {
-    if (int ret = restore_merge_source(param_); ret != 0) return ret;
-    return Index::open(path, options);
-  }
 
  protected:
   int create_and_init_streamer(const BaseIndexParam &param) override;
@@ -615,7 +604,7 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
   int generate_holder();
 
  private:
-  enum class BuildStage { kCollecting, kTrained, kBuilt, kDumped, kMergeFailed };
+  enum class BuildStage { kCollecting, kTrained, kBuilt, kDumped };
   int reset_builder();
   int dump_and_open();
   BuildStage build_stage_{BuildStage::kCollecting};

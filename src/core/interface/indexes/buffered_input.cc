@@ -16,14 +16,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <filesystem>
 #include <limits>
 #include <map>
 #include <utility>
 #include <vector>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
-#include <zvec/ailego/utility/file_helper.h>
 #include "utility/temporary_buffer_storage.h"
 
 namespace zvec::core_interface {
@@ -70,27 +68,6 @@ class InputAllocator {
 
 template <class T>
 using InputVector = std::vector<T, InputAllocator<T>>;
-
-std::string RetryPrefixInAncestor(const std::string &path) {
-  namespace fs = std::filesystem;
-  std::error_code error;
-  const auto target =
-      fs::absolute(ailego::FileHelper::PathFromUtf8(path), error);
-  if (error) return {};
-  const auto parent = target.parent_path();
-  auto directory = parent;
-  while (!fs::is_directory(directory, error)) {
-    if (error && error != std::errc::no_such_file_or_directory &&
-        error != std::errc::not_a_directory) {
-      return {};
-    }
-    const auto ancestor = directory.parent_path();
-    if (ancestor.empty() || ancestor == directory) return {};
-    directory = ancestor;
-  }
-  if (directory == parent) return {};
-  return ailego::FileHelper::PathToUtf8(directory / "zvec-merge-retry");
-}
 
 }  // namespace
 
@@ -139,55 +116,6 @@ BufferedInput::BufferedInput(core::IndexQueryMeta meta, std::string prefix)
     state_->rows_per_segment = std::max<size_t>(1, (4U << 20) / element_size());
 }
 BufferedInput::~BufferedInput() = default;
-
-int BufferedInput::CopyForRetry(core::IndexHolder &source,
-                                const std::string &path,
-                                std::shared_ptr<BufferedInput> *out) try {
-  const core::IndexQueryMeta meta(source.data_type(), source.dimension());
-  if (meta.element_size() != source.element_size() ||
-      source.count() > std::numeric_limits<uint32_t>::max()) {
-    return core::IndexError_Mismatch;
-  }
-  auto input = std::make_shared<BufferedInput>(meta, path + ".retry");
-  auto iter = source.create_iterator();
-  if (!iter) return core::IndexError_NoReady;
-  size_t ordinal = 0;
-  for (; iter->is_valid(); iter->next(), ++ordinal) {
-    if (iter->status() != 0) return iter->status();
-    const uint64_t key = iter->key();
-    const void *data = iter->data();
-    if (iter->status() != 0) return iter->status();
-    if (ordinal >= source.count() || key != ordinal)
-      return core::IndexError_Mismatch;
-    if (!data) return core::IndexError_ReadData;
-    int ret = input->add(static_cast<uint32_t>(key), data);
-    if (ret == core::IndexError_OpenFile && ordinal == 0) {
-      // A blocked parent must not make retry staging depend on system temp.
-      auto prefix = RetryPrefixInAncestor(path);
-      if (!prefix.empty()) {
-        input = std::make_shared<BufferedInput>(meta, std::move(prefix));
-        ret = input->add(static_cast<uint32_t>(key), data);
-      }
-    }
-    if (ret == core::IndexError_OpenFile && ordinal == 0) {
-      std::string prefix;
-      ret = core::TemporaryBufferStorage::DefaultPrefix("zvec-merge-retry",
-                                                         &prefix);
-      if (ret != 0) return ret;
-      input = std::make_shared<BufferedInput>(meta, std::move(prefix));
-      ret = input->add(static_cast<uint32_t>(key), data);
-    }
-    if (ret != 0) return ret;
-  }
-  if (iter->status() != 0) return iter->status();
-  if (ordinal != source.count()) return core::IndexError_Mismatch;
-  const int ret = input->prepare();
-  if (ret != 0) return ret;
-  *out = std::move(input);
-  return 0;
-} catch (const std::bad_alloc &) {
-  return core::IndexError_NoMemory;
-}
 
 int BufferedInput::add(uint32_t key, const void *data) {
   auto &s = *state_;

@@ -27,7 +27,6 @@
 #include <zvec/core/framework/index_holder.h>
 #include "mixed_reducer/merged_provider_index_holder.h"
 #include "mixed_reducer/mixed_reducer_params.h"
-#include "utility/merge_source_snapshot.h"
 
 namespace zvec {
 namespace core {
@@ -709,19 +708,6 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
       reads_during_dump &&
       params_.get_as_bool(PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT) &&
       ailego::MemoryLimitPool::get_instance().capacity() != 0;
-  std::vector<uint8_t> source_modes;
-  const bool have_source_modes = params_.get(
-      PARAM_MIXED_STREAMER_REDUCER_INPUT_SOURCE_MODES, &source_modes);
-  if (have_source_modes && source_modes.size() != streamers_.size()) {
-    return IndexError_InvalidArgument;
-  }
-  bool all_sources_stable = true;
-  std::vector<uint8_t> snapshot_sources;
-  if (params_.get(PARAM_MIXED_STREAMER_REDUCER_SNAPSHOT_SOURCES,
-                  &snapshot_sources) &&
-      snapshot_sources.size() != streamers_.size()) {
-    return IndexError_InvalidArgument;
-  }
   ailego::MemoryReservation source_memory;
   source_memory.add_array(streamers_.size(),
                           sizeof(MergedProviderIndexHolder::Source));
@@ -731,32 +717,6 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
   for (size_t i = 0; i < streamers_.size(); ++i) {
     MergedProviderIndexHolder::Source source;
     source.owner = streamers_[i];
-    // Full copies are only made at the request of the input owner. The
-    // legacy path for a mutable source already supports raw ordinal reads.
-    source.snapshot_required =
-        reads_during_dump && !snapshot_sources.empty() && snapshot_sources[i];
-    if (prefer_ordinal_input && have_source_modes) {
-      switch (static_cast<MergeInputSourceMode>(source_modes[i])) {
-        case MergeInputSourceMode::kSealed:
-          break;
-        case MergeInputSourceMode::kVersioned: {
-          auto *versioned =
-              dynamic_cast<const MergeSourceSnapshot *>(source.owner.get());
-          if (!versioned) return IndexError_InvalidArgument;
-          const int ret =
-              versioned->create_merge_source_snapshot(&source.version);
-          if (ret != 0 && ret != IndexError_NotImplemented) return ret;
-          if (ret == 0 && !source.version) return IndexError_Runtime;
-          all_sources_stable &= source.version != nullptr;
-          break;
-        }
-        case MergeInputSourceMode::kLegacy:
-          all_sources_stable &= source.snapshot_required;
-          break;
-        default:
-          return IndexError_InvalidArgument;
-      }
-    }
     source.reformer = source_streamers_reformers_[i];
     source.quantizer = source_streamers_quantizers_[i];
     const auto &meta = streamers_[i]->meta();
@@ -780,7 +740,7 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
 
   auto holder = std::make_shared<MergedProviderIndexHolder>(
       original_query_meta_, std::move(sources), std::move(source_memory),
-      prefer_ordinal_input && all_sources_stable);
+      prefer_ordinal_input);
   int ret = holder->init(filter, stop_flag_);
   if (ret != 0) {
     LOG_ERROR("Failed to initialize merged provider holder, ret=%d", ret);

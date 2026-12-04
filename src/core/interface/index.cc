@@ -27,17 +27,11 @@
 #include <zvec/core/interface/index.h>
 #include "indexes/buffered_input.h"
 #include "mixed_reducer/mixed_reducer_params.h"
-#include "utility/merge_source_snapshot.h"
 #include "utility/utility_params.h"
 
 namespace zvec::core_interface {
 
 namespace {
-
-std::mutex &MergeSourceMutex() {
-  static std::mutex mutex;
-  return mutex;
-}
 
 bool has_group_by_search(const BaseIndexQueryParam::Pointer &search_param) {
   return search_param->group_by_param && search_param->group_by_param->group_by;
@@ -647,9 +641,6 @@ int Index::open(const std::string &file_path, StorageOptions storage_options) {
     LOG_ERROR("Cannot create storage for a read-only index");
     return core::IndexError_Runtime;
   }
-  if (restore_before_open_) {
-    if (int ret = restore_merge_source(*get_param()); ret != 0) return ret;
-  }
   ailego::Params storage_params;
   if (storage_options.create_new &&
       storage_options.type == StorageOptions::StorageType::kMMAP &&
@@ -789,25 +780,6 @@ int Index::finish_streamer_open(const StorageOptions &storage_options) {
   return 0;
 }
 
-struct Index::MergeSourceSession {
-  core::IndexStorage::Pointer storage;
-  core::IndexStreamer::Pointer streamer;
-};
-
-core::IndexStreamer::Pointer Index::borrow_merge_source() {
-  // Independent builds of the same immutable source share its open session.
-  std::lock_guard<std::mutex> lock(MergeSourceMutex());
-  auto session = merge_source_.lock();
-  if (!session || session->streamer != streamer_ ||
-      session->storage != storage_) {
-    session = std::make_shared<MergeSourceSession>();
-    session->storage = storage_;
-    session->streamer = streamer_;
-    merge_source_ = session;
-  }
-  return core::IndexStreamer::Pointer(session, session->streamer.get());
-}
-
 int Index::reset_build_pipeline(const BaseIndexParam &param) {
   builder_.reset();
   streamer_.reset();
@@ -834,17 +806,7 @@ int Index::close() {
       return core::IndexError_Runtime;
     }
   }
-  std::shared_ptr<MergeSourceSession> borrowed;
-  {
-    std::lock_guard<std::mutex> lock(MergeSourceMutex());
-    borrowed = merge_source_.lock();
-    if (borrowed && borrowed->streamer != streamer_ &&
-        borrowed->storage != storage_) {
-      borrowed.reset();
-    }
-    if (borrowed) merge_source_.reset();
-  }
-  if (!borrowed && streamer_ && ailego_unlikely(streamer_->cleanup() != 0)) {
+  if (streamer_ && ailego_unlikely(streamer_->cleanup() != 0)) {
     LOG_ERROR("Failed to cleanup streamer");
     return core::IndexError_Runtime;
   }
@@ -860,15 +822,7 @@ int Index::close() {
     std::lock_guard<std::mutex> lock(diskann_contexts_->mutex);
     diskann_contexts_->idle.clear();
   }
-  if (borrowed) {
-    // A pending dump can still use this session after a close and reopen.
-    restore_before_open_ = true;
-    streamer_.reset();
-    storage_.reset();
-    reformer_.reset();
-    converter_.reset();
-    turbo_quantizer_.reset();
-  } else if (storage_ && ailego_unlikely(storage_->close() != 0)) {
+  if (storage_ && ailego_unlikely(storage_->close() != 0)) {
     LOG_ERROR("Failed to close storage");
     return core::IndexError_Runtime;
   }
@@ -1745,39 +1699,12 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
         static_cast<uint32_t>(local_thread_pool->count());
   }
 
-  const bool reads_during_dump =
-      builder_ && (builder_->name() == "IVFBuilder" ||
-                   builder_->name() == "DiskAnnBuilder");
   const bool prefer_ordinal_input =
       storage_ &&
       (storage_->name() == "BufferStorage" ||
        storage_->name() == "BufferReadStorage") &&
       ailego::MemoryLimitPool::get_instance().capacity() != 0;
-  std::vector<uint8_t> source_modes;
-  if (reads_during_dump) {
-    source_modes.reserve(indexes.size());
-    for (const auto &index : indexes) {
-      // Read-only is only a permission on this handle. A mutable algorithm
-      // may still get updates from a different handle to the same file.
-      const bool sealed = index->is_trained_ &&
-                          (index->param_.index_type == IndexType::kIVF ||
-                           index->param_.index_type == IndexType::kDiskAnn);
-      auto mode = core::MergeInputSourceMode::kLegacy;
-      if (sealed) {
-        mode = core::MergeInputSourceMode::kSealed;
-      } else if (prefer_ordinal_input &&
-                 dynamic_cast<const core::MergeSourceSnapshot *>(
-                     index->streamer_.get())) {
-        mode = core::MergeInputSourceMode::kVersioned;
-      }
-      source_modes.push_back(static_cast<uint8_t>(mode));
-    }
-  }
   ailego::Params reducer_params;
-  if (reads_during_dump) {
-    reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_INPUT_SOURCE_MODES,
-                       source_modes);
-  }
   reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT,
                      prefer_ordinal_input);
   reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_ENABLE_PK_REWRITE,
@@ -1862,15 +1789,8 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     return core::IndexError_Runtime;
   }
 
-  for (size_t i = 0; i < indexes.size(); ++i) {
-    const auto &index = indexes[i];
-    const bool retain_source =
-        reads_during_dump &&
-        source_modes[i] !=
-            static_cast<uint8_t>(core::MergeInputSourceMode::kLegacy);
-    auto source =
-        retain_source ? index->borrow_merge_source() : index->streamer_;
-    if (reducer->feed_streamer_with_reformer(source, index->reformer_,
+  for (const auto &index : indexes) {
+    if (reducer->feed_streamer_with_reformer(index->streamer_, index->reformer_,
                                              index->turbo_quantizer_) != 0) {
       LOG_ERROR("Failed to feed streamer");
       return core::IndexError_Runtime;

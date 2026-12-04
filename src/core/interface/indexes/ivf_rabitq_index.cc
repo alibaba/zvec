@@ -112,7 +112,7 @@ int IVFRabitqIndex::open(const std::string &file_path,
     return core::IndexError_Runtime;
   }
   if (is_open_ && buffered_input_) return core::IndexError_NoReady;
-  if (const int ret = restore_merge_source(param_); ret != 0) return ret;
+  if (const int ret = restore_build_pipeline(param_); ret != 0) return ret;
   if (storage_options.create_new && !builder_) {
     const IVFRabitqIndexParam configured(param_);
     const int ret = reset_build_pipeline(configured);

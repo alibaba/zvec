@@ -559,22 +559,6 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   return 0;
 }
 
-int IVFBuilder::replace_merge_input(IndexHolder::Pointer holder) {
-  auto *ordinal = dynamic_cast<OrdinalAccessHolder *>(holder.get());
-  if (!source_holder_ || !ordinal ||
-      source_holder_->count() != holder->count() ||
-      source_holder_->element_size() != holder->element_size()) {
-    return IndexError_Mismatch;
-  }
-  OrdinalAccessHolder::Reader::Pointer reader;
-  const int ret = ordinal->create_ordinal_reader(&reader);
-  if (ret != 0) return ret;
-  if (!reader) return IndexError_Runtime;
-  source_reader_ = std::move(reader);
-  source_holder_ = std::move(holder);
-  return 0;
-}
-
 int IVFBuilder::dump(const IndexDumper::Pointer &dumper) {
   LOG_INFO("Begin IVFBuilder::dump");
 

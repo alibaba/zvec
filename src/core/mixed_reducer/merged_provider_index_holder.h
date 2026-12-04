@@ -41,8 +41,6 @@ namespace core {
 class MergedProviderIndexHolder final : public IndexHolder,
                                         public OrdinalAccessHolder,
                                         public StableVectorHolder {
-  class SnapshotRows;
-
  public:
   typedef std::shared_ptr<MergedProviderIndexHolder> Pointer;
 
@@ -51,15 +49,11 @@ class MergedProviderIndexHolder final : public IndexHolder,
     // Providers are created lazily so the holder does not retain one provider
     // (and its source-specific buffers) for every source at the same time.
     IndexStreamer::Pointer owner{};
-    IndexProvider::Pointer version{};
     IndexReformer::Pointer reformer{};
     std::shared_ptr<turbo::Quantizer> quantizer{};
     IndexQueryMeta provider_meta{};
     // Decode with the quantizer (preferred) or the legacy reformer.
     bool need_revert{false};
-    bool snapshot_required{false};
-    // Decoded, retained rows in merged ordinal order for a mutable source.
-    std::shared_ptr<const SnapshotRows> snapshot_rows;
 
     // Filled by init() and consumed by each merged iterator.
     uint64_t logical_id_base{0};
@@ -122,7 +116,7 @@ class MergedProviderIndexHolder final : public IndexHolder,
   bool has_filter_{false};
   bool initialized_{false};
   bool prefer_ordinal_reads_{false};
-  // Snapshots and consecutive keys do not need a key map.
+  // Consecutive keys do not need a key map.
   size_t key_count_{0};
   std::mutex ordinal_mutex_;
   std::shared_ptr<OrdinalMap> ordinal_map_;
