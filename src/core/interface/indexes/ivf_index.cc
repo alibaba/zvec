@@ -22,45 +22,15 @@
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf/ivf_streamer.h"
-#include "algorithm/ivf_rabitq/ivf_rabitq_params.h"
 #include "utility/utility_params.h"
 #include "buffered_input.h"
 #include "holder_builder.h"
-#if RABITQ_SUPPORTED
-#include "algorithm/hnsw_rabitq/rabitq_params.h"
-#include "algorithm/ivf_rabitq/ivf_rabitq_context.h"
-#endif
 
 namespace zvec::core_interface {
 
 int IVFIndex::create_and_init_converter_reformer(
     const QuantizerParam &param, const BaseIndexParam &index_param) {
   ivf_quantizer_.reset();
-  if (param.type == QuantizerType::kRabitq) {
-#if !RABITQ_SUPPORTED
-    return Index::create_and_init_converter_reformer(param, index_param);
-#else
-    const auto &ivf = dynamic_cast<const IVFIndexParam &>(index_param);
-    if (index_param.is_sparse || index_param.data_type != DataType::DT_FP32 ||
-        (index_param.metric_type != MetricType::kL2sq &&
-         index_param.metric_type != MetricType::kInnerProduct &&
-         index_param.metric_type != MetricType::kCosine)) {
-      return core::IndexError_Unsupported;
-    }
-    if (ivf.nlist <= 0 || ivf.niters <= 0 || ivf.use_soar)
-      return core::IndexError_InvalidArgument;
-    const auto *typed = dynamic_cast<const RabitqQuantizerParam *>(&param);
-    const RabitqQuantizerParam config = typed ? *typed : RabitqQuantizerParam{};
-    ivf_quantizer_ = core::IndexFactory::CreateQuantizer("RabitqQuantizer");
-    if (!ivf_quantizer_) return core::IndexError_NoExist;
-    const auto params = config.to_params();
-    const int ret = ivf_quantizer_->init(proxima_index_meta_, params);
-    if (ret != 0) return ret;
-    // IVF retains raw metadata for clustering; the builder owns code metadata.
-    proxima_index_meta_.set_quantizer("RabitqQuantizer", 0, params);
-    return 0;
-#endif
-  }
   // Clustering and centroid selection use the input vectors. Only the
   // inverted lists are encoded, after their centroid assignments are known.
   if (index_param.is_sparse ||
@@ -106,13 +76,8 @@ int IVFIndex::create_and_init_streamer(const BaseIndexParam &param) {
   }
 
   param_ = dynamic_cast<const IVFIndexParam &>(param);
-  use_rabitq_ = param_.quantizer_param &&
-                param_.quantizer_param->type == QuantizerType::kRabitq;
-  legacy_rabitq_ = false;
-  if (!use_rabitq_) {
-    param_.nlist = std::max(1, std::min(1024, param_.nlist));
-    param_.niters = std::max(1, std::min(1024, param_.niters));
-  }
+  param_.nlist = std::max(1, std::min(1024, param_.nlist));
+  param_.niters = std::max(1, std::min(1024, param_.niters));
 
   proxima_index_params_.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT,
                             param_.nlist);
@@ -156,22 +121,16 @@ int IVFIndex::create_and_init_streamer(const BaseIndexParam &param) {
 }
 
 int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
-  const bool dedicated =
-      storage->get(core::IVF_RABITQ_HEADER_SEG_ID) != nullptr;
   IndexMeta persisted;
   int ret =
       core::IndexHelper::DeserializeFromStorage(storage.get(), &persisted);
   if (ret != 0) return ret;
-#if !RABITQ_SUPPORTED
-  if (dedicated || persisted.quantizer_name() == "RabitqQuantizer")
-    return core::IndexError_Unsupported;
-#endif
 
   // Prepare a read pipeline without disturbing a build that may be retried.
   IVFIndex loaded;
   loaded.streamer_vector_meta_ = input_vector_meta_;
-  if (dedicated || persisted.quantizer_name().empty()) {
-    if (!dedicated && !legacy_rabitq_ && !ivf_quantizer_) {
+  if (persisted.quantizer_name().empty()) {
+    if (!ivf_quantizer_) {
       // A legacy builder can supply a trained converter and reformer.
       loaded.proxima_index_meta_ = proxima_index_meta_;
       loaded.streamer_vector_meta_ = streamer_vector_meta_;
@@ -189,11 +148,9 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
       loaded.proxima_index_meta_.set_meta(param_.data_type, param_.dimension);
       ret = loaded.parse_metric_name(param_);
       if (ret != 0) return ret;
-      const QuantizerParam fallback(dedicated ? QuantizerType::kRabitq
-                                              : QuantizerType::kNone);
-      const auto &quantizer = !dedicated && param_.quantizer_param
-                                  ? *param_.quantizer_param
-                                  : fallback;
+      const QuantizerParam fallback;
+      const auto &quantizer =
+          param_.quantizer_param ? *param_.quantizer_param : fallback;
       ret = loaded.Index::create_and_init_converter_reformer(quantizer, param_);
       if (ret != 0) return ret;
     }
@@ -212,17 +169,9 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
   }
   ret = loaded.create_and_init_metric(param_);
   if (ret != 0) return ret;
-  auto streamer = core::IndexFactory::CreateStreamer(
-      dedicated ? "IvfRabitqStreamer" : "IVFStreamer");
+  auto streamer = core::IndexFactory::CreateStreamer("IVFStreamer");
   if (!streamer) return core::IndexError_NoExist;
-  auto params = proxima_index_params_;
-#if RABITQ_SUPPORTED
-  if (dedicated) {
-    params.set(core::PARAM_RABITQ_GENERAL_DIMENSION,
-               input_vector_meta_.dimension());
-  }
-#endif
-  ret = streamer->init(persisted, params);
+  ret = streamer->init(persisted, proxima_index_params_);
   if (ret != 0) return ret;
   ret = streamer->open(storage);
   if (ret != 0) return ret;
@@ -231,20 +180,15 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
     if (ret != 0) return ret;
   }
   ivf_quantizer_ =
-      dedicated
-          ? nullptr
-          : std::static_pointer_cast<core::IVFStreamer>(streamer)->quantizer();
-  legacy_rabitq_ = dedicated;
-  use_rabitq_ =
-      dedicated ||
-      (ivf_quantizer_ && ivf_quantizer_->type() == turbo::QuantizeType::kRabit);
+      std::static_pointer_cast<core::IVFStreamer>(streamer)->quantizer();
   streamer_ = std::move(streamer);
   proxima_index_meta_ = std::move(loaded.proxima_index_meta_);
   streamer_vector_meta_ = loaded.streamer_vector_meta_;
   converter_ = std::move(loaded.converter_);
   reformer_ = std::move(loaded.reformer_);
   metric_ = std::move(loaded.metric_);
-  builder_.reset();
+  // A dump already replaced the trained builder before reopening its output.
+  if (storage != storage_) builder_.reset();
   return 0;
 }
 
@@ -254,12 +198,6 @@ int IVFIndex::open(const std::string &file_path,
     LOG_ERROR("Cannot create storage for a read-only index");
     return core::IndexError_Runtime;
   }
-#if !RABITQ_SUPPORTED
-  if (storage_options.create_new && param_.quantizer_param &&
-      param_.quantizer_param->type == QuantizerType::kRabitq) {
-    return core::IndexError_Unsupported;
-  }
-#endif
   ailego::Params storage_params;
   const char *name;
   switch (storage_options.type) {
@@ -303,7 +241,7 @@ int IVFIndex::open(const std::string &file_path,
       input = std::make_shared<BufferedInput>(input_vector_meta_,
                                               next_path + ".input");
     }
-    if (!builder_) {
+    if (!builder_ || is_trained_) {
       // Keep the current reader available until the new build is initialized.
       IVFIndex fresh;
       ret = fresh.init(param_);
@@ -317,8 +255,6 @@ int IVFIndex::open(const std::string &file_path,
       proxima_index_params_ = std::move(fresh.proxima_index_params_);
       streamer_vector_meta_ = fresh.streamer_vector_meta_;
       ivf_quantizer_ = std::move(fresh.ivf_quantizer_);
-      legacy_rabitq_ = fresh.legacy_rabitq_;
-      use_rabitq_ = fresh.use_rabitq_;
     }
     build_stage_ = BuildStage::kCollecting;
     is_trained_ = false;
@@ -430,24 +366,12 @@ int IVFIndex::reset_builder() {
   if (!next_builder) {
     return core::IndexError_NoExist;
   }
-  auto quantizer = ivf_quantizer_;
-  if (quantizer && quantizer->type() == turbo::QuantizeType::kRabit &&
-      !quantizer->require_train()) {
-    // Explicit merge inputs start a new training run, even after a failed dump.
-    quantizer = core::IndexFactory::CreateQuantizer(
-        proxima_index_meta_.quantizer_name());
-    if (!quantizer) return core::IndexError_NoExist;
-    int ret = quantizer->init(proxima_index_meta_,
-                              proxima_index_meta_.quantizer_params());
-    if (ret != 0) return ret;
-  }
   int ret =
       next_builder->init(converter_ ? converter_->meta() : proxima_index_meta_,
-                         proxima_index_params_, quantizer);
+                         proxima_index_params_, ivf_quantizer_);
   if (ret != 0) {
     return ret;
   }
-  ivf_quantizer_ = std::move(quantizer);
   builder_ = std::move(next_builder);
   return 0;
 }
@@ -484,8 +408,12 @@ int IVFIndex::dump_and_open() {
     }
     dumper.reset();
 
-    // A retry at kDumped only reopens the file.
-    builder_.reset();
+    // Release the full builder state before opening the persisted index.
+    // If opening fails, retry only open: the replacement builder is empty.
+    ret = reset_builder();
+    if (ret != 0) {
+      return ret;
+    }
     build_stage_ = BuildStage::kDumped;
   } else if (build_stage_ != BuildStage::kDumped) {
     return core::IndexError_NoReady;
@@ -519,7 +447,6 @@ int IVFIndex::dump_and_open() {
 int IVFIndex::_dense_fetch(const uint32_t doc_id,
                            VectorDataBuffer *vector_data_buffer) try {
   if (is_trained_) {
-    if (use_rabitq_) return core::IndexError_Unsupported;
     if (ivf_quantizer_) {
       auto provider = streamer_->create_provider();
       if (!provider) return core::IndexError_NoReady;
@@ -588,53 +515,13 @@ int IVFIndex::_prepare_for_search(
     LOG_ERROR("Invalid search param type, expected IVFQueryParam");
     return core::IndexError_InvalidArgument;
   }
-  // Pruning controls the base scan; dot reuse also supports the kFlat refiner.
-  const bool disable_pruning = !ivf_search_param->rabitq_pruning;
-  const bool reuse = ivf_search_param->rabitq_reuse_coarse_dot;
-  if ((reuse || disable_pruning) &&
-      (!use_rabitq_ || legacy_rabitq_ || search_param->bf_pks)) {
-    LOG_ERROR("RaBitQ scan options require Turbo IVF without bf_pks");
-    return core::IndexError_Unsupported;
-  }
-  if (disable_pruning && search_param->refiner_param) {
-    LOG_ERROR("Disabling RaBitQ pruning requires Turbo IVF without refiner");
-    return core::IndexError_Unsupported;
-  }
-  if (use_rabitq_ &&
-      (ivf_search_param->fetch_vector || ivf_search_param->nprobe <= 0)) {
-    return core::IndexError_InvalidArgument;
-  }
-  if (!supports_group_by() && search_param->group_by_param &&
-      search_param->group_by_param->group_by) {
+
+  if (search_param->group_by_param && search_param->group_by_param->group_by) {
     LOG_ERROR("group_by search is not supported for IVF index");
     return core::IndexError_Unsupported;
   }
 
-  // The public IVF type shares one thread-local context slot across its
-  // posting formats. Replace an incompatible context before applying options.
-  auto *ivf_context = dynamic_cast<core::IVFSearcherContext *>(context.get());
-  auto *ivf_streamer = dynamic_cast<core::IVFStreamer *>(streamer_.get());
-  // Bind the current entity before applying nprobe. A later entity switch in
-  // search_impl would otherwise replace query options with index defaults.
-  bool compatible =
-      ivf_context && ivf_streamer && ivf_streamer->owns_context(*ivf_context);
-#if RABITQ_SUPPORTED
-  if (legacy_rabitq_) {
-    compatible = dynamic_cast<core::IvfRabitqContext *>(context.get());
-  }
-#endif
-  if (!compatible) {
-    auto replacement = streamer_->create_context();
-    if (!replacement) return core::IndexError_NoReady;
-    context = std::move(replacement);
-  }
-  // Always reapply defaults as well: pooled contexts must not leak A/B modes.
-  if (auto *ctx = dynamic_cast<core::IVFSearcherContext *>(context.get())) {
-    ctx->entity()->set_packed_scan_pruning(ivf_search_param->rabitq_pruning);
-    ctx->entity()->set_packed_scan_reuse_dot(
-        ivf_search_param->rabitq_reuse_coarse_dot);
-  }
-  _set_group_by_on_context(search_param, context);
+  context->reset_threshold();
   context->set_topk(ivf_search_param->topk);
   context->set_fetch_vector(ivf_search_param->fetch_vector);
   if (ivf_search_param->filter && ivf_search_param->filter->is_valid()) {
@@ -648,14 +535,11 @@ int IVFIndex::_prepare_for_search(
       metric_->denormalize(&threshold);
     }
     context->set_threshold(threshold);
-  } else {
-    context->reset_threshold();
   }
 
   ailego::Params params;
   // Zero explicitly restores scan_ratio instead of retaining a previous query.
-  params.set(legacy_rabitq_ ? core::PARAM_IVF_RABITQ_NPROBE
-                            : core::PARAM_IVF_SEARCHER_NPROBE,
+  params.set(core::PARAM_IVF_SEARCHER_NPROBE,
              static_cast<uint32_t>(std::max(0, ivf_search_param->nprobe)));
   return context->update(params);
 }
