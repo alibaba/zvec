@@ -30,28 +30,42 @@ jobs:
   build_publish_test:
     name: Build / publish / smoke-test on ${{ inputs.runner }}
     runs-on: ${{ inputs.runner }}
-    permissions:
-      contents: read
+    env:
+      PYPI_INDEX_URL: ${{ inputs.pypi_repository_url != '' && 'https://test.pypi.org/simple/' || 'https://pypi.org/simple/' }}
+      WHEEL_ARTIFACT: wheels-${{ inputs.runner }}
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
-          submodules: recursive
           fetch-tags: true
           fetch-depth: 0
-      
+
       - name: Set up Python (for cibuildwheel controller)
         uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
-      - name: Install cibuildwheel
+      - name: Install wheel build tools
         run: |
-          pip install --upgrade pip
-          pip install cibuildwheel==3.4.0
+          python -m pip install --upgrade pip
+          python -m pip install cibuildwheel==3.4.0 'setuptools-scm>=8.0'
+
+      - name: Check for published or previously built wheels
+        if: inputs.publish && github.event_name == 'workflow_dispatch'
+        id: release
+        uses: ./.github/actions/prepare-wheel-release
+        with:
+          index-url: ${{ env.PYPI_INDEX_URL }}
+          artifact-name: ${{ env.WHEEL_ARTIFACT }}
+          build-identifier: ${{ inputs.build_identifier }}
+
+      - name: Initialize submodules
+        if: steps.release.outputs.published != 'true' && steps.release.outputs.restored != 'true'
+        run: git submodule update --init --recursive
 
       - name: Build wheels using cibuildwheel
+        if: steps.release.outputs.published != 'true' && steps.release.outputs.restored != 'true'
         env:
           CIBW_ONLY: ${{ inputs.build_identifier }}
         run: |
@@ -69,12 +83,13 @@ jobs:
           else
             python -m cibuildwheel --output-dir wheelhouse
           fi
-          # Save list of built wheels for publishing
-          ls wheelhouse/*.whl | tee $GITHUB_STEP_SUMMARY
-          echo "wheels=$(ls wheelhouse/*.whl | tr '\n' ' ')" >> $GITHUB_ENV
+
+      - name: List wheel files
+        if: steps.release.outputs.published != 'true'
+        run: ls wheelhouse/*.whl | tee "$GITHUB_STEP_SUMMARY"
 
       - name: Verify native macOS wheel tags
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && steps.release.outputs.published != 'true'
         shell: bash
         run: |
           EXPECTED_ARCH=$(uname -m)
@@ -110,15 +125,16 @@ jobs:
           fi
 
       - name: Upload wheel artifacts
+        if: steps.release.outputs.published != 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: wheels-${{ inputs.runner }}
+          name: ${{ env.WHEEL_ARTIFACT }}${{ github.run_attempt > 1 && format('-attempt-{0}', github.run_attempt) || '' }}
           path: wheelhouse/*.whl
           if-no-files-found: error
           retention-days: 7
 
       - name: Publish to PyPI
-        if: success() && inputs.publish && github.event_name == 'workflow_dispatch'
+        if: inputs.publish && github.event_name == 'workflow_dispatch' && steps.release.outputs.published != 'true'
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
@@ -128,46 +144,30 @@ jobs:
           twine upload --skip-existing --verbose wheelhouse/*.whl
 
       - name: Smoke test from PyPI
-        if: success() && inputs.publish && github.event_name == 'workflow_dispatch'
+        if: inputs.publish && github.event_name == 'workflow_dispatch'
         shell: bash
         env:
-          PYPI_REPOSITORY_URL: ${{ inputs.pypi_repository_url }}
+          ZVEC_VERSION: ${{ steps.release.outputs.version }}
+          PIP_CONFIG_FILE: /dev/null
         run: |
-          # Extract version from wheel filename (e.g. zvec-0.2.1.dev24-cp311-...whl -> 0.2.1.dev24)
-          WHEEL_FILE=$(ls wheelhouse/zvec-*.whl | head -1)
-          ZVEC_VERSION=$(basename "$WHEEL_FILE" | sed 's/zvec-\([^-]*\)-.*/\1/')
-
-          # Build index-url flags: use TestPyPI when repository URL is set, otherwise official PyPI
-          if [ -n "$PYPI_REPOSITORY_URL" ]; then
-            INDEX_FLAGS="--index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/"
-            echo "Waiting for zvec==$ZVEC_VERSION to become available on TestPyPI..."
-          else
-            INDEX_FLAGS=""
-            echo "Waiting for zvec==$ZVEC_VERSION to become available on PyPI..."
-          fi
-          # Poll until the version is available (max 5 minutes)
-          FOUND=0
+          : "${ZVEC_VERSION:?Missing release version}"
+          wheel_dir=$(mktemp -d)
+          echo "Waiting for zvec==$ZVEC_VERSION on $PYPI_INDEX_URL"
           for i in $(seq 1 30); do
-            if pip install $INDEX_FLAGS --dry-run "zvec==$ZVEC_VERSION" > /dev/null 2>&1; then
-              echo "Version $ZVEC_VERSION is available."
-              FOUND=1
+            if python -m pip --isolated download --index-url "$PYPI_INDEX_URL" \
+                --only-binary=:all: --no-deps --no-cache-dir --retries 0 --timeout 10 \
+                --dest "$wheel_dir" "zvec==$ZVEC_VERSION"; then
               break
             fi
-            echo "Attempt $i/30: not yet available, retrying in 10s..."
+            if [ "$i" -eq 30 ]; then
+              echo "::error::Timed out waiting for zvec==$ZVEC_VERSION on $PYPI_INDEX_URL"
+              exit 1
+            fi
+            echo "Attempt $i/30 failed, retrying in 10s..."
             sleep 10
           done
 
-          if [ "$FOUND" -eq 0 ]; then
-            echo "ERROR: Timed out (5 min) waiting for zvec==$ZVEC_VERSION on PyPI. Aborting smoke test."
-            exit 1
-          fi
-
-          # Create a clean venv and install
-          python -m venv test_env
-          source test_env/bin/activate
-          pip install --upgrade pip
-          pip install $INDEX_FLAGS "zvec==$ZVEC_VERSION"
-          pip install --upgrade pip
-          pip install $INDEX_FLAGS "zvec==$ZVEC_VERSION"
-          # Run a simple smoke test
-          python -c "import zvec; print('Import OK:', zvec.__version__)"
+          python -m venv "$RUNNER_TEMP/zvec-smoke"
+          smoke_python="$RUNNER_TEMP/zvec-smoke/bin/python"
+          "$smoke_python" -m pip --isolated install --index-url https://pypi.org/simple/ "$wheel_dir"/zvec-*.whl
+          "$smoke_python" -c "import zvec; print('Import OK:', zvec.__version__)"

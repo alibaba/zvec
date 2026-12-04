@@ -1,0 +1,95 @@
+name: Prepare wheel release
+description: Check the target index and restore wheels from an earlier build if needed.
+inputs:
+  index-url:
+    description: Simple index URL for the release destination
+    required: true
+  artifact-name:
+    description: Base artifact name for the current platform
+    required: true
+  build-identifier:
+    description: Optional cibuildwheel identifier used for a single-wheel build
+    default: ''
+outputs:
+  version:
+    description: Version resolved from the current checkout
+    value: ${{ steps.registry.outputs.version }}
+  published:
+    description: Whether the target index has every expected wheel
+    value: ${{ steps.registry.outputs.published }}
+  restored:
+    description: Whether a complete wheel artifact was restored
+    value: ${{ steps.restore.outputs.restored }}
+runs:
+  using: composite
+  steps:
+    - name: Check the target package index
+      id: registry
+      shell: bash
+      env:
+        INDEX_URL: ${{ inputs.index-url }}
+        BUILD_IDENTIFIER: ${{ inputs.build-identifier }}
+      run: python .github/scripts/wheel_release.py --index-url "$INDEX_URL" --only "$BUILD_IDENTIFIER"
+
+    - name: Find a previous wheel artifact for this commit
+      if: steps.registry.outputs.published != 'true'
+      id: artifact
+      continue-on-error: true
+      uses: actions/github-script@v9
+      env:
+        ARTIFACT_NAME: ${{ inputs.artifact-name }}
+      with:
+        script: |
+          const name = process.env.ARTIFACT_NAME;
+          const findArtifact = async runId => {
+            const pages = github.paginate.iterator(github.rest.actions.listWorkflowRunArtifacts, {
+              ...context.repo, run_id: runId, per_page: 100,
+            });
+            for await (const {data: artifacts} of pages) {
+              const artifact = artifacts.find(a => !a.expired &&
+                (a.name === name || a.name.startsWith(`${name}-attempt-`)));
+              if (artifact) {
+                core.setOutput('id', artifact.id);
+                core.setOutput('run-id', runId);
+                return true;
+              }
+            }
+            return false;
+          };
+
+          if (await findArtifact(context.runId)) return;
+
+          const {data: currentRun} = await github.rest.actions.getWorkflowRun({
+            ...context.repo, run_id: context.runId,
+          });
+          const pages = github.paginate.iterator(github.rest.actions.listWorkflowRuns, {
+            ...context.repo, workflow_id: currentRun.workflow_id,
+            head_sha: context.sha, event: context.eventName, per_page: 100,
+          });
+          for await (const {data: runs} of pages) {
+            for (const run of runs) {
+              if (run.id !== context.runId &&
+                  run.head_repository?.id === currentRun.repository.id &&
+                  await findArtifact(run.id)) return;
+            }
+          }
+
+    - name: Download the previous wheel artifact
+      if: steps.artifact.outputs.id != ''
+      id: download
+      continue-on-error: true
+      uses: actions/download-artifact@v8
+      with:
+        artifact-ids: ${{ steps.artifact.outputs.id }}
+        github-token: ${{ github.token }}
+        run-id: ${{ steps.artifact.outputs.run-id }}
+        path: ${{ runner.temp }}/zvec-wheel-artifact
+
+    - name: Restore the wheelhouse
+      if: steps.download.outcome == 'success'
+      id: restore
+      shell: bash
+      env:
+        ARTIFACT_DIR: ${{ steps.download.outputs.download-path }}
+        BUILD_IDENTIFIER: ${{ inputs.build-identifier }}
+      run: python .github/scripts/wheel_release.py --restore "$ARTIFACT_DIR" --only "$BUILD_IDENTIFIER"
