@@ -30,6 +30,7 @@
 #include "db/common/file_helper.h"
 #include "db/common/global_resource.h"
 #include "db/fts_writing_collection.h"
+#include "db/index/column/fts_column/fts_encoder_pool.h"
 #include "db/index/column/fts_column/fts_file_lifetime.h"
 #include "db/index/common/version_manager.h"
 #include "db/index/storage/wal/wal_file.h"
@@ -1085,6 +1086,49 @@ TEST_F(FtsQueryTest, FlushMakesProgressWhileVectorOptimizeWorkersAreBusy) {
   jobs->wait_finish();
   EXPECT_EQ(progress, std::future_status::ready);
   EXPECT_TRUE(flush.get().ok());
+}
+
+TEST_F(FtsQueryTest, QueryReadsFullWriterWhileRolloverWaitsForEncoding) {
+  auto schema = CreateFtsSchema();
+  schema->set_max_doc_count_per_segment(1000);
+  auto col = Collection::CreateAndOpen(kTestPath, *schema, {});
+  ASSERT_TRUE(col) << col.error().message();
+  std::vector<Doc> docs;
+  for (size_t id = 0; id < 1000; ++id) {
+    docs.push_back(MakeDoc(id, "title", id == 0 ? "needle" : "other"));
+  }
+  auto inserted = (*col)->insert(docs);
+  ASSERT_TRUE(inserted);
+  for (const auto &status : *inserted) {
+    ASSERT_TRUE(status.ok()) << status.message();
+  }
+
+  auto pool = fts::FtsEncoderPool::Acquire();
+  std::promise<void> release;
+  auto gate = release.get_future().share();
+  pool->submit([gate] { gate.wait(); });
+  pool->submit([gate] { gate.wait(); });
+  auto write = std::async(std::launch::async, [&] {
+    std::vector<Doc> next{MakeDoc(1000, "new", "needle")};
+    return (*col)->insert(next);
+  });
+  EXPECT_EQ(std::future_status::timeout,
+            write.wait_for(std::chrono::milliseconds(100)));
+  auto read = std::async(std::launch::async, [&] {
+    SearchQuery query;
+    query.target_.field_name_ = "content";
+    query.target_.clause_ = FtsClause{"", "needle"};
+    return (*col)->query(query);
+  });
+  auto progress = read.wait_for(std::chrono::seconds(5));
+  release.set_value();
+  EXPECT_EQ(std::future_status::ready, progress);
+  auto hits = read.get();
+  ASSERT_TRUE(hits) << hits.error().message();
+  ASSERT_EQ(1u, hits->size());
+  EXPECT_EQ("pk_0", hits->front()->pk_ref());
+  auto result = write.get();
+  ASSERT_TRUE(result && result->front().ok());
 }
 
 TEST_F(FtsQueryTest, ConcurrentReadsNeverObserveAPartialReplacement) {

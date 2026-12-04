@@ -93,6 +93,7 @@ class SegmentImpl : public Segment,
       const DurableFile::Hook &hook) override;
   void publish_fts_seal(PreparedFtsSeal prepared) override;
   Status checkpoint_for_fts() override;
+  Status drain_fts_before_switch(PublicationLock &publication) override;
   Result<PreparedColumnChange> prepare_column_change(
       SegmentID target,
       const std::function<Status(Segment *)> &change) override;
@@ -2725,6 +2726,15 @@ Result<Segment::PreparedFtsSeal> SegmentImpl::prepare_fts_seal(
     return result;
   }
   return tl::make_unexpected(Status::InternalError("Missing source FTS block"));
+}
+
+Status SegmentImpl::drain_fts_before_switch(PublicationLock &publication) {
+  if (!writing_fts_) {
+    return Status::OK();
+  }
+  publication.unlock();
+  AILEGO_DEFER([&] { publication.lock(); });
+  return writing_fts_->flush();
 }
 
 Status SegmentImpl::checkpoint_for_fts() {

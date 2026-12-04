@@ -2257,7 +2257,9 @@ Result<WriteResults> CollectionImpl::write_impl(std::vector<Doc> &docs,
   for (auto &&doc : docs) {
     Segment::PublicationLock publication(write_mtx_);
     if (need_switch_to_new_segment()) {
-      auto s = switch_to_new_segment_for_writing();
+      auto s = writing_segment_->drain_fts_before_switch(publication);
+      CHECK_RETURN_STATUS_EXPECTED(s);
+      s = switch_to_new_segment_for_writing();
       CHECK_RETURN_STATUS_EXPECTED(s);
     }
 

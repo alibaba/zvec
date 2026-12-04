@@ -206,6 +206,9 @@ class Segment {
   // When supplied, the publication lock can be released during that work and
   // reacquired before WAL, deletion, PK and row publication.
   using PublicationLock = std::unique_lock<std::shared_mutex>;
+  virtual Status drain_fts_before_switch(PublicationLock &) {
+    return Status::OK();
+  }
   virtual Status insert(Doc &doc, PublicationLock *publication = nullptr) = 0;
 
   virtual Status upsert(Doc &doc, PublicationLock *publication = nullptr) = 0;
