@@ -310,31 +310,16 @@ if(ZVEC_TOPK_COMPILE_NEON AND ZVEC_BATCH_TOPK_HAVE_NEON)
     PROPERTIES COMPILE_FLAGS "${_flags}")
   target_compile_definitions(zvec_beam_config INTERFACE ZVEC_BEAM_NEON=1)
 endif()
+# The same holds for each x86 ISA. Universal macOS builds have no BatchTopK
+# SIMD kernels, so neither of their slices uses the beams.
 foreach(_isa AVX2 AVX512)
   string(TOLOWER "${_isa}" _lower)
   if(ZVEC_TOPK_TARGET_X86 AND ZVEC_BATCH_TOPK_HAVE_${_isa})
     get_source_file_property(_flags topk/batch_topk_${_lower}.cc COMPILE_FLAGS)
+    set_source_files_properties(search_pool/beam_${_lower}.cc
+      PROPERTIES COMPILE_FLAGS "${_flags}")
     target_compile_definitions(zvec_beam_config INTERFACE ZVEC_BEAM_${_isa}=1)
-  elseif(APPLE AND "x86_64" IN_LIST CMAKE_OSX_ARCHITECTURES AND
-         NOT CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
-    # A universal build compiles the same translation unit for both slices.
-    # Scope the ISA and the matching availability definition to x86_64.
-    set(_feature "${_lower}")
-    if(_isa STREQUAL "AVX512")
-      set(_feature avx512f)
-    endif()
-    set(_flags "-Xarch_x86_64 -march=x86-64 -Xarch_x86_64 -m${_feature}")
-    check_cxx_compiler_flag("${_flags}" ZVEC_BEAM_UNIVERSAL_${_isa})
-    if(NOT ZVEC_BEAM_UNIVERSAL_${_isa})
-      continue()
-    endif()
-    target_compile_options(zvec_beam_config INTERFACE
-      "SHELL:-Xarch_x86_64 -DZVEC_BEAM_${_isa}=1")
-  else()
-    continue()
   endif()
-  set_source_files_properties(search_pool/beam_${_lower}.cc
-    PROPERTIES COMPILE_FLAGS "${_flags}")
 endforeach()
 
 set(ZVEC_TURBO_DEFS)
