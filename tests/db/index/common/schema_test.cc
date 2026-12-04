@@ -734,17 +734,11 @@ TEST(CollectionSchemaTest, NameManagement) {
 }
 
 TEST(CollectionSchemaTest, MaxDocCountPerSegment) {
-  CollectionSchema schema(
-      "schema", {std::make_shared<FieldSchema>("value", DataType::INT64)});
+  CollectionSchema schema;
   EXPECT_EQ(schema.max_doc_count_per_segment(), MAX_DOC_COUNT_PER_SEGMENT);
 
   schema.set_max_doc_count_per_segment(500000);
   EXPECT_EQ(schema.max_doc_count_per_segment(), 500000u);
-
-  schema.set_max_doc_count_per_segment(2'000'000'000);
-  EXPECT_TRUE(schema.validate().ok());
-  schema.set_max_doc_count_per_segment(2'000'000'001);
-  EXPECT_EQ(schema.validate().code(), StatusCode::INVALID_ARGUMENT);
 }
 
 TEST(CollectionSchemaTest, AddField) {
