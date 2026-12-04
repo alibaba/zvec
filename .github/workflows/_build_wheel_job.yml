@@ -48,17 +48,23 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install wheel build tools
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install cibuildwheel==3.4.0 'setuptools-scm>=8.0'
-
-      - name: Check for published wheels
+      - name: Check for a published wheel
         if: inputs.publish && github.event_name == 'workflow_dispatch'
         id: registry
+        shell: bash
         env:
           BUILD_IDENTIFIER: ${{ inputs.build_identifier }}
-        run: python .github/scripts/wheel_release.py --index-url "$PYPI_INDEX_URL" --only "$BUILD_IDENTIFIER"
+        run: |
+          python -m pip install --upgrade pip 'setuptools-scm>=8.0'
+          version=$(python -m setuptools_scm)
+          : "${version:?Missing release version}"
+          published=false
+          if [ -z "$BUILD_IDENTIFIER" ] && PIP_CONFIG_FILE=/dev/null python -m pip --isolated install \
+              --dry-run --ignore-installed --no-deps --only-binary=:all: \
+              --no-cache-dir --retries 0 --timeout 10 --index-url "$PYPI_INDEX_URL" "zvec==$version"; then
+            published=true
+          fi
+          printf 'version=%s\npublished=%s\n' "$version" "$published" >> "$GITHUB_OUTPUT"
 
       - name: Restore wheel cache
         if: steps.registry.outcome == 'success' && steps.registry.outputs.published != 'true'
@@ -80,6 +86,7 @@ jobs:
           CIBW_ONLY: ${{ inputs.build_identifier }}
         run: |
           rm -rf wheelhouse
+          python -m pip install cibuildwheel==3.4.0
 
           # The Intel runner has limited scratch space after compiling zvec and
           # its vendored dependencies.  Exercise the installed x86_64 wheel

@@ -106,17 +106,22 @@ jobs:
           python-version: '3.11'
           architecture: ${{ matrix.msvc_arch }}
 
-      - name: Install wheel build tools
-        shell: powershell
-        run: |
-          python -m pip install --upgrade pip
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m pip install cibuildwheel==3.4.0 'setuptools-scm>=8.0'
-
-      - name: Check for published wheels
+      - name: Check for a published wheel
         id: registry
         shell: powershell
-        run: python .github/scripts/wheel_release.py --index-url $env:PYPI_INDEX_URL
+        run: |
+          python -m pip install --upgrade pip 'setuptools-scm>=8.0'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = python -m setuptools_scm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ([string]::IsNullOrWhiteSpace($version)) { throw 'Missing release version' }
+
+          $env:PIP_CONFIG_FILE = 'nul'
+          python -m pip --isolated install --dry-run --ignore-installed --no-deps --only-binary=:all: `
+            --no-cache-dir --retries 0 --timeout 10 --index-url $env:PYPI_INDEX_URL "zvec==$version"
+          $published = if ($LASTEXITCODE -eq 0) { 'true' } else { 'false' }
+          "version=$version", "published=$published" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          exit 0
 
       - name: Restore wheel cache
         if: steps.registry.outputs.published != 'true'
@@ -162,6 +167,8 @@ jobs:
           SETUPTOOLS_SCM_PRETEND_VERSION: ${{ steps.registry.outputs.version }}
         run: |
           if (Test-Path wheelhouse) { Remove-Item -LiteralPath wheelhouse -Recurse -Force }
+          python -m pip install cibuildwheel==3.4.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m cibuildwheel --output-dir wheelhouse
 
       - name: Save wheel cache before publishing
