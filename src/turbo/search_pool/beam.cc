@@ -27,8 +27,7 @@ void FlatBeamStorage<Lanes>::reset(int32_t capacity, int32_t /*block_size*/) {
   state_.size = state_.cursor = 0;
   state_.blocks = (state_.capacity + Lanes - 1) / Lanes;
   if (!state_.capacity) return;
-  std::fill_n(state_.storage->scores, state_.blocks * Lanes,
-              std::numeric_limits<float>::infinity());
+  std::fill_n(state_.storage->scores, state_.blocks * Lanes, kUnused);
   std::fill_n(state_.storage->ids, state_.blocks * Lanes, kChecked);
 }
 
@@ -64,9 +63,8 @@ void BlockBeamStorage<DirectoryWidth>::reset(int32_t capacity,
   count_ = 1;
   cursor_ = 1;
   order_[0]->size = order_[0]->pending = 0;
-  // Unused lanes sort after any finite score.
-  std::fill_n(order_[0]->scores, kWidth,
-              std::numeric_limits<float>::infinity());
+  std::fill_n(order_[0]->scores, kWidth, kUnused);
+  // An empty first leaf accepts every key.
   maxima_[0] = std::numeric_limits<float>::infinity();
 }
 

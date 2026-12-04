@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "utility/search_heap.h"
+#include <cmath>
+#include <limits>
+#include <random>
 #include <type_traits>
 #include <typeinfo>
 #include <vector>
@@ -124,6 +127,81 @@ TEST(SearchHeap, SelectsAndExecutesPoolAtWindowBoundaries) {
   check(max_flat + 1, *block);
   check(98304, *block);
   check(98305, fallback);
+}
+
+// Equal distances must not change the expansion order or results relative to
+// LinearPool. BlockHeap is excluded because it sorts wide batches unstably.
+TEST(SearchHeap, GraphPoolsMatchLinearPoolOnEqualDistances) {
+  constexpr float kInfinity = std::numeric_limits<float>::infinity();
+  std::mt19937 rng(962);
+  for (size_t capacity : {1, 2, 7, 16, 17, 64, 65, 128, 129, 1024, 4096}) {
+    SCOPED_TRACE(capacity);
+    SearchHeap heap;
+    heap.reset_pool(capacity, 32);
+    bool comparable = true;
+    heap.dispatch([&](auto &pool) {
+      using Pool = std::decay_t<decltype(pool)>;
+      comparable = !std::is_same_v<Pool, BlockHeap>;
+    });
+    if (!comparable) continue;
+
+    LinearPool<float> expected;
+    expected.reset(static_cast<int32_t>(capacity), 32);
+    uint32_t next_id = 0;
+    const size_t rounds = 64 + capacity / 4;
+    for (size_t round = 0; round < rounds; ++round) {
+      SCOPED_TRACE(round);
+      // Few distinct values, both zeros and infinity produce many ties.
+      const size_t count = 1 + rng() % 32;
+      std::vector<float> scores(count);
+      std::vector<uint32_t> ids(count);
+      for (size_t i = 0; i < count; ++i) {
+        ids[i] = next_id++;
+        const uint32_t pick = rng() % 40;
+        scores[i] = pick == 0   ? -0.0f
+                    : pick == 1 ? kInfinity
+                                : static_cast<float>(pick % 24);
+      }
+      expected.push_block(scores.data(), ids.data(),
+                          static_cast<int32_t>(count));
+      heap.dispatch([&](auto &pool) {
+        using Pool = std::decay_t<decltype(pool)>;
+        if constexpr (!std::is_same_v<Pool, SearchHeap::TopkHeap>) {
+          pool.push_block(scores.data(), ids.data(),
+                          static_cast<int32_t>(count));
+          ASSERT_EQ(expected.size(), static_cast<int>(pool.size()));
+          ASSERT_EQ(expected.has_next(), pool.has_next());
+          if (round % 3 != 0 && pool.has_next()) {
+            uint32_t want = 0, got = 0;
+            EXPECT_EQ(static_cast<uint32_t>(expected.pop_with_next(&want)),
+                      static_cast<uint32_t>(pool.pop_with_next(&got)));
+            EXPECT_EQ(want, got);
+          }
+        }
+      });
+    }
+
+    int rank = 0;
+    heap.for_each_sorted(capacity, [&](uint32_t id, float score) {
+      EXPECT_EQ(static_cast<uint32_t>(expected.id(rank)), id) << rank;
+      EXPECT_EQ(expected.dist(rank), score) << rank;
+      EXPECT_EQ(std::signbit(expected.dist(rank)), std::signbit(score)) << rank;
+      ++rank;
+      return true;
+    });
+    EXPECT_EQ(expected.size(), rank);
+    heap.dispatch([&](auto &pool) {
+      using Pool = std::decay_t<decltype(pool)>;
+      if constexpr (!std::is_same_v<Pool, SearchHeap::TopkHeap>) {
+        while (expected.has_next()) {
+          ASSERT_TRUE(pool.has_next());
+          EXPECT_EQ(static_cast<uint32_t>(expected.pop()),
+                    static_cast<uint32_t>(pool.pop()));
+        }
+        EXPECT_FALSE(pool.has_next());
+      }
+    });
+  }
 }
 
 }  // namespace

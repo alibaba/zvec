@@ -19,13 +19,13 @@
 
 namespace zvec::turbo {
 namespace {
-// Scores before the insertion position are strictly smaller. Expanding the old
-// lanes around one hole inserts the new pair and shifts the suffix to the
-// right.
+// Scores before the insertion position are no greater, so equal scores keep
+// their insertion order. Expanding the old lanes around one hole inserts the
+// new pair and shifts the suffix to the right.
 unsigned insert_lanes(float *scores, uint32_t *ids, float score, uint32_t id) {
   const __m512 old_scores = _mm512_load_ps(scores);
   const __m512 value = _mm512_set1_ps(score);
-  const unsigned lower = _mm512_cmp_ps_mask(old_scores, value, _CMP_LT_OQ);
+  const unsigned lower = _mm512_cmp_ps_mask(old_scores, value, _CMP_LE_OQ);
   const unsigned hole = lower + 1;
   const __mmask16 keep = static_cast<__mmask16>(~hole);
   _mm512_store_ps(scores, _mm512_mask_expand_ps(value, keep, old_scores));
@@ -41,7 +41,7 @@ void FlatBeam::insert_qualified(uint32_t id, float score) {
   auto *scores = state_.storage->scores;
   auto *ids = state_.storage->ids;
   unsigned block = 0;
-  while (block + 1 < state_.blocks && scores[16 * block + 15] < score) ++block;
+  while (block + 1 < state_.blocks && scores[16 * block + 15] <= score) ++block;
   // Copy from the preceding lane before it is overwritten. All loads, even
   // those spanning two blocks, stay inside the initialized arrays.
   for (unsigned b = state_.blocks - 1; b > block; --b) {
@@ -55,11 +55,17 @@ void FlatBeam::insert_qualified(uint32_t id, float score) {
 }
 
 namespace {
+// A full pool admits distances below its worst. Until then any number fits.
+template <bool Full>
 inline unsigned qualifying_lanes(const float *scores, unsigned count,
                                  __m512 bound) {
-  const unsigned valid = (1u << count) - 1;
-  return _mm512_mask_cmp_ps_mask(valid, _mm512_maskz_loadu_ps(valid, scores),
-                                 bound, _CMP_LE_OQ);
+  const __mmask16 valid = static_cast<__mmask16>((1u << count) - 1);
+  const __m512 values = _mm512_maskz_loadu_ps(valid, scores);
+  if constexpr (Full) {
+    return _mm512_mask_cmp_ps_mask(valid, values, bound, _CMP_LT_OQ);
+  } else {
+    return _mm512_mask_cmp_ps_mask(valid, values, values, _CMP_ORD_Q);
+  }
 }
 
 // The group index stays constant at each expansion so the compiler can keep
@@ -68,7 +74,7 @@ template <unsigned Index, unsigned Groups>
 ailego_force_inline unsigned insert_group(__m512 (&values)[Groups],
                                           __m512i (&keys)[Groups], __m512 v,
                                           __m512i id) {
-  const unsigned lower = _mm512_cmp_ps_mask(values[Index], v, _CMP_LT_OQ);
+  const unsigned lower = _mm512_cmp_ps_mask(values[Index], v, _CMP_LE_OQ);
   if (lower == 0xffff) {
     if constexpr (Index + 1 < Groups)
       return insert_group<Index + 1, Groups>(values, keys, v, id);
@@ -91,17 +97,18 @@ ailego_force_inline unsigned insert_group(__m512 (&values)[Groups],
 }  // namespace
 
 // For small windows the entire sorted pool fits in a few register pairs.
-template <unsigned Groups>
+// Full selects the admission test in effect when the call starts.
+template <unsigned Groups, bool Full>
 void FlatBeam::push_registers(const float *scores, const uint32_t *ids,
                               int32_t count) {
   auto &base = *state_.storage;
-  const __m512 bound = _mm512_set1_ps(top_dist());
+  const __m512 bound = _mm512_set1_ps(Full ? top_dist() : 0.0f);
 
   // Empty packets are common. Load the pool only after the first survivor.
   unsigned n = 0, mask = 0;
   while (count > 0) {
     n = std::min(16, count);
-    mask = qualifying_lanes(scores, n, bound);
+    mask = qualifying_lanes<Full>(scores, n, bound);
     if (mask) break;
     scores += n;
     ids += n;
@@ -135,7 +142,7 @@ void FlatBeam::push_registers(const float *scores, const uint32_t *ids,
     count -= n;
     if (!count) break;
     n = std::min(16, count);
-    mask = qualifying_lanes(scores, n, bound);
+    mask = qualifying_lanes<Full>(scores, n, bound);
   }
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC unroll 8
@@ -165,26 +172,36 @@ void FlatBeam::push_filtered_block(const float *scores, const uint32_t *ids,
 
 void FlatBeam::push_window(const float *scores, const uint32_t *ids,
                            int32_t count) {
-  if (state_.blocks == 1) return push_registers<1>(scores, ids, count);
-  if (state_.blocks == 2) return push_registers<2>(scores, ids, count);
-  if (state_.blocks == 3) return push_registers<3>(scores, ids, count);
-  if (state_.blocks == 4) return push_registers<4>(scores, ids, count);
-  if (state_.blocks == 5) return push_registers<5>(scores, ids, count);
-  if (state_.blocks == 6) return push_registers<6>(scores, ids, count);
-  if (state_.blocks == 7) return push_registers<7>(scores, ids, count);
-  return push_registers<8>(scores, ids, count);
+  // The pool never shrinks, so most windows see a full pool.
+  if (full()) return push_groups<true>(scores, ids, count);
+  push_groups<false>(scores, ids, count);
+}
+
+template <bool Full>
+void FlatBeam::push_groups(const float *scores, const uint32_t *ids,
+                           int32_t count) {
+  if (state_.blocks == 1) return push_registers<1, Full>(scores, ids, count);
+  if (state_.blocks == 2) return push_registers<2, Full>(scores, ids, count);
+  if (state_.blocks == 3) return push_registers<3, Full>(scores, ids, count);
+  if (state_.blocks == 4) return push_registers<4, Full>(scores, ids, count);
+  if (state_.blocks == 5) return push_registers<5, Full>(scores, ids, count);
+  if (state_.blocks == 6) return push_registers<6, Full>(scores, ids, count);
+  if (state_.blocks == 7) return push_registers<7, Full>(scores, ids, count);
+  return push_registers<8, Full>(scores, ids, count);
 }
 
 unsigned BlockBeam::find_block(float score) const {
-  // The last block also receives scores greater than every existing key
-  // while the window is still filling.
+  // Find the first block whose maximum exceeds the score. The last block also
+  // receives scores no less than every existing key.
   unsigned first_group = 0;
   unsigned groups = (count_ + kWidth - 1) / kWidth;
   const unsigned limit = capacity_ >= kGroupedLookupMinCapacity ? kWidth : 1;
   while (groups > limit) {
     const unsigned half = groups / 2;
     groups -= half;
-    if (maxima_[(first_group + half) * kWidth - 1] < score) first_group += half;
+    if (maxima_[(first_group + half) * kWidth - 1] <= score) {
+      first_group += half;
+    }
   }
   if (groups > 1) {
     // The last group is the fallback. Its maximum may still be changing
@@ -192,13 +209,13 @@ unsigned BlockBeam::find_block(float score) const {
     const unsigned valid = (1u << (groups - 1)) - 1;
     const __m512 keys = _mm512_loadu_ps(group_maxima_.data() + first_group);
     const unsigned lower =
-        _mm512_cmp_ps_mask(keys, _mm512_set1_ps(score), _CMP_LT_OQ) & valid;
+        _mm512_cmp_ps_mask(keys, _mm512_set1_ps(score), _CMP_LE_OQ) & valid;
     first_group += ailego_ctz32(~lower);
   }
   const unsigned first = first_group * kWidth;
   const __m512 maxima = _mm512_loadu_ps(maxima_.data() + first);
   const unsigned lower =
-      _mm512_cmp_ps_mask(maxima, _mm512_set1_ps(score), _CMP_LT_OQ);
+      _mm512_cmp_ps_mask(maxima, _mm512_set1_ps(score), _CMP_LE_OQ);
   const unsigned slot = ailego_ctz32(~lower);
   return std::min(first + slot, count_ - 1);
 }
@@ -216,7 +233,7 @@ unsigned BlockBeam::insert_slot(float score) {
   unsigned index = find_block(score);
   if (order_[index]->size == kWidth) {
     split(index);
-    if (maxima_[index] < score) ++index;
+    if (maxima_[index] <= score) ++index;
   }
   return index;
 }
@@ -230,12 +247,29 @@ void BlockBeam::insert_at(unsigned index, uint32_t id, float score) {
 void BlockBeam::push_filtered_block(const float *scores, const uint32_t *ids,
                                     int32_t count) {
   if (!capacity_ || count <= 0) return;
-  for (int32_t first = 0; first < count;) {
+  // The pool never shrinks, so the admission test changes at most once.
+  const int32_t first = full() ? 0 : push_packets<false>(scores, ids, count, 0);
+  push_packets<true>(scores, ids, count, first);
+}
+
+// Full selects the admission test. The fill phase stops once the pool is full.
+template <bool Full>
+int32_t BlockBeam::push_packets(const float *scores, const uint32_t *ids,
+                                int32_t count, int32_t first) {
+  while (first < count) {
+    if constexpr (!Full) {
+      if (full()) break;
+    }
     const unsigned width = std::min<int32_t>(kWidth, count - first);
-    const __mmask16 live = (1u << width) - 1;
+    const __mmask16 live = static_cast<__mmask16>((1u << width) - 1);
     const __m512 distances = _mm512_maskz_loadu_ps(live, scores + first);
-    unsigned mask = _mm512_mask_cmp_ps_mask(
-        live, distances, _mm512_set1_ps(top_dist()), _CMP_LE_OQ);
+    unsigned mask;
+    if constexpr (Full) {
+      mask = _mm512_mask_cmp_ps_mask(live, distances,
+                                     _mm512_set1_ps(top_dist()), _CMP_LT_OQ);
+    } else {
+      mask = _mm512_mask_cmp_ps_mask(live, distances, distances, _CMP_ORD_Q);
+    }
     if (mask) {
       // No pop or export observes this packet before the cutoff is restored.
       // The best capacity_ of (old + all admitted lanes) are exactly the
@@ -270,13 +304,14 @@ void BlockBeam::push_filtered_block(const float *scores, const uint32_t *ids,
             const __mmask16 after = _mm512_cmpgt_epi32_mask(where, split_index);
             const __mmask16 same = _mm512_cmpeq_epi32_mask(where, split_index);
             const __mmask16 right = _mm512_cmp_ps_mask(
-                packet_keys, _mm512_set1_ps(pivot), _CMP_GT_OQ);
+                packet_keys, _mm512_set1_ps(pivot), _CMP_GE_OQ);
             // Existing slots after the split shift by one. Requests for the
-            // split leaf move right only on a strictly greater key.
+            // split leaf move right unless the key is below its new left
+            // maximum, as an equal key follows that record.
             const __m512i updated = _mm512_mask_add_epi32(
                 where, after | (same & right), where, _mm512_set1_epi32(1));
             _mm512_mask_store_epi32(slots, valid, updated);
-            if (pivot < keys[j]) ++index;
+            if (pivot <= keys[j]) ++index;
           }
           insert_at(index, nodes[j], keys[j]);
         }
@@ -286,6 +321,7 @@ void BlockBeam::push_filtered_block(const float *scores, const uint32_t *ids,
     }
     first += width;
   }
+  return first;
 }
 
 }  // namespace zvec::turbo

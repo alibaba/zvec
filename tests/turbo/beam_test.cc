@@ -44,11 +44,13 @@ class ReferencePool {
  public:
   explicit ReferencePool(size_t capacity) : capacity_(capacity) {}
 
+  // Matches LinearPool: equal scores keep their insertion order, so a full
+  // pool drops a score equal to its worst.
   void insert(uint32_t id, float score) {
     if (std::isnan(score)) return;
-    auto pos = std::lower_bound(
+    auto pos = std::upper_bound(
         rows_.begin(), rows_.end(), score,
-        [](const Candidate &row, float key) { return row.score < key; });
+        [](float key, const Candidate &row) { return key < row.score; });
     rows_.insert(pos, {id, score, false});
     if (rows_.size() > capacity_) rows_.pop_back();
   }

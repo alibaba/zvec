@@ -37,6 +37,9 @@ class BlockBeamNeon : public BeamOperations<BlockBeamNeon>,
 
  private:
   friend class BeamOperations<BlockBeamNeon>;
+  template <bool Full>
+  int32_t push_packets(const float *scores, const uint32_t *ids, int32_t count,
+                       int32_t first);
   unsigned find_block(float score) const;
   void insert_in_leaf(uint32_t id, float score);
   void insert_qualified(uint32_t id, float score);

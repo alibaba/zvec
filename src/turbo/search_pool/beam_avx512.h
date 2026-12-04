@@ -27,9 +27,11 @@ class FlatBeam : public BeamOperations<FlatBeam>, public FlatBeamStorage<16> {
   friend class BeamOperations<FlatBeam>;
   void insert_qualified(uint32_t id, float score);
 
-  template <unsigned Groups>
+  template <unsigned Groups, bool Full>
   void push_registers(const float *scores, const uint32_t *ids, int32_t count);
   void push_window(const float *scores, const uint32_t *ids, int32_t count);
+  template <bool Full>
+  void push_groups(const float *scores, const uint32_t *ids, int32_t count);
 };
 
 class BlockBeam : public BeamOperations<BlockBeam>,
@@ -41,6 +43,9 @@ class BlockBeam : public BeamOperations<BlockBeam>,
  private:
   friend class BeamOperations<BlockBeam>;
   void insert_qualified(uint32_t id, float score);
+  template <bool Full>
+  int32_t push_packets(const float *scores, const uint32_t *ids, int32_t count,
+                       int32_t first);
   unsigned insert_slot(float score);
   void insert_at(unsigned index, uint32_t id, float score);
   unsigned find_block(float score) const;

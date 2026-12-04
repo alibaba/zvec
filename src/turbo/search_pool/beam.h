@@ -15,6 +15,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -24,6 +25,12 @@
 #include <vector>
 #include <zvec/ailego/internal/platform.h>
 
+// Unused lanes hold NaN and NaN distances are dropped. Both rely on IEEE
+// comparisons, which -ffinite-math-only does not preserve.
+#if defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
+#error "The graph beams require IEEE NaN comparisons"
+#endif
+
 namespace zvec::turbo {
 
 // Acknowledgement
@@ -32,15 +39,18 @@ namespace zvec::turbo {
 // pyglass) and BlockHeap provided comparison baselines.
 // https://github.com/VectorDB-NTU/RaBitQ-Library/blob/de793e8a978a51a7031efefe96573043e8251bb7/include/rabitqlib/index/detail/buffer.hpp
 //
-// Both layouts retain expanded records and insert new equal scores first.
-// Ordered comparison drops NaNs and accepts infinities as distances.
+// Both layouts retain expanded records. Equal distances behave as in
+// LinearPool and BlockHeap: they keep their insertion order, and a full pool
+// rejects a distance equal to its worst. NaN distances are dropped, while
+// infinities are ordinary distances. Unused lanes hold NaN, which no ordered
+// comparison places before a candidate.
 template <typename Derived>
 class BeamOperations {
  public:
   void push_block(const float *scores, const uint32_t *ids, int32_t count) {
     Derived &pool = static_cast<Derived &>(*this);
     if (count == 1) {
-      if (pool.capacity() && *scores <= pool.top_dist()) {
+      if (pool.capacity() && pool.admits(*scores)) {
         pool.insert_qualified(*ids, *scores);
       }
     } else {
@@ -102,8 +112,16 @@ class FlatBeamStorage {
 
  protected:
   static constexpr uint32_t kChecked = uint32_t{1} << 31;
+  static constexpr float kUnused = std::numeric_limits<float>::quiet_NaN();
+  bool full() const {
+    return state_.size == state_.capacity;
+  }
+  // Valid only when the pool is full.
   float top_dist() const {
     return state_.storage->scores[state_.capacity - 1];
+  }
+  bool admits(float score) const {
+    return full() ? score < top_dist() : !std::isnan(score);
   }
   // The SIMD rows have their own alignment so contexts embedding this pool
   // retain their natural alignment. Reuse the allocation between queries.
@@ -122,6 +140,7 @@ class BlockBeamStorage {
  protected:
   static constexpr unsigned kWidth = 16;
   static constexpr unsigned kGroupedLookupMinCapacity = 1024;
+  static constexpr float kUnused = std::numeric_limits<float>::quiet_NaN();
 
   struct Block {
     alignas(DirectoryWidth * sizeof(float)) float scores[kWidth]{};
@@ -179,16 +198,22 @@ class BlockBeamStorage {
   }
 
  protected:
+  bool full() const {
+    return size_ == capacity_;
+  }
+  // Valid only when the pool is full.
   float top_dist() const {
-    return size_ == capacity_ ? maxima_[count_ - 1]
-                              : std::numeric_limits<float>::infinity();
+    return maxima_[count_ - 1];
+  }
+  bool admits(float score) const {
+    return full() ? score < top_dist() : !std::isnan(score);
   }
   void record_insert(Block &b, unsigned index, unsigned hole, float score) {
     const unsigned before = b.pending & (hole - 1);
     b.pending = before | hole | ((b.pending ^ before) << 1);
-    // Equal scores are inserted before the old ones, so the previous
-    // maximum also preserves the last record's sign bit on a zero tie.
-    if (!b.size || maxima_[index] < score) maxima_[index] = score;
+    // A score equal to the maximum is inserted after it and becomes the last
+    // record, so the maximum also keeps that record's sign bit on a zero tie.
+    if (!b.size || maxima_[index] <= score) maxima_[index] = score;
     ++b.size;
     cursor_ = std::min(cursor_, index);
   }
@@ -207,8 +232,7 @@ class BlockBeamStorage {
         --count_;
         continue;
       }
-      std::fill_n(tail.scores + tail.size, drop,
-                  std::numeric_limits<float>::infinity());
+      std::fill_n(tail.scores + tail.size, drop, kUnused);
       tail.pending &= (1u << tail.size) - 1;
       maxima_[count_ - 1] = tail.scores[tail.size - 1];
     }
@@ -219,7 +243,7 @@ class BlockBeamStorage {
   void remove_worst() {
     Block &tail = *order_[count_ - 1];
     --tail.size;
-    tail.scores[tail.size] = std::numeric_limits<float>::infinity();
+    tail.scores[tail.size] = kUnused;
     tail.pending &= (1u << tail.size) - 1;
     if (tail.size) {
       maxima_[count_ - 1] = tail.scores[tail.size - 1];
@@ -234,10 +258,8 @@ class BlockBeamStorage {
     Block *right = order_[count_];
     std::copy_n(left.scores + half, half, right->scores);
     std::copy_n(left.ids + half, half, right->ids);
-    std::fill_n(left.scores + half, half,
-                std::numeric_limits<float>::infinity());
-    std::fill_n(right->scores + half, half,
-                std::numeric_limits<float>::infinity());
+    std::fill_n(left.scores + half, half, kUnused);
+    std::fill_n(right->scores + half, half, kUnused);
     left.size = right->size = half;
     right->pending = left.pending >> half;
     left.pending &= (1u << half) - 1;
