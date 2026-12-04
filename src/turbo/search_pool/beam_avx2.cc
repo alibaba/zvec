@@ -126,9 +126,11 @@ void FlatBeamAvx2::insert_qualified(uint32_t id, float score) {
   const unsigned offset = group * kLanes;
   __m256 values = _mm256_load_ps(storage.scores + offset);
   const __m256 incoming = _mm256_set1_ps(score);
-  // Both callers check the current cutoff, so this group has an insertion slot.
   const unsigned lower =
       _mm256_movemask_ps(_mm256_cmp_ps(values, incoming, _CMP_LT_OQ));
+  // Filtering a packet uses its starting cutoff. A previous lane can tighten
+  // it.
+  if (lower == 0xff) return;
   for (unsigned end = (state_.blocks - 1) * kLanes; end > offset;
        end -= kLanes) {
     _mm256_store_ps(storage.scores + end,
@@ -227,6 +229,18 @@ void FlatBeamAvx2::push_filtered_block(const float *scores, const uint32_t *ids,
       count -= kBatchSize;
     }
     return push_window(scores, ids, count);
+  }
+  while (count >= static_cast<int32_t>(kLanes)) {
+    unsigned mask =
+        qualifying_lanes(scores, kLanes, _mm256_set1_ps(top_dist()));
+    while (mask) {
+      const unsigned lane = ailego_ctz32(mask);
+      mask &= mask - 1;
+      insert_qualified(ids[lane], scores[lane]);
+    }
+    scores += kLanes;
+    ids += kLanes;
+    count -= kLanes;
   }
   for (int32_t i = 0; i < count; ++i) {
     if (scores[i] <= top_dist()) insert_qualified(ids[i], scores[i]);

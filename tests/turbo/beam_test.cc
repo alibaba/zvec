@@ -96,9 +96,8 @@ void check_results(const Pool &pool, const ReferencePool &ref, size_t count) {
   EXPECT_EQ(std::min(count, ref.rows().size()), seen);
 }
 
-template <typename Pool>
-void check_pool(std::initializer_list<int> capacities) {
-  Pool pool;
+template <typename Pool, typename Push>
+void check_pool(Pool &pool, std::initializer_list<int> capacities, Push push) {
   constexpr auto infinity = std::numeric_limits<float>::infinity();
   std::mt19937 rng(934);
   for (int capacity : capacities) {
@@ -151,7 +150,7 @@ void check_pool(std::initializer_list<int> capacities) {
         ids.push_back(id);
         ref.insert(id, score);
       }
-      pool.push_block(scores.data(), ids.data(), static_cast<int>(count));
+      push(pool, scores.data(), ids.data(), static_cast<int>(count));
       ASSERT_EQ(ref.rows().size(), static_cast<size_t>(pool.size()));
       check_results(pool, ref, 9);
       for (int i = 0; i < 3; ++i) {
@@ -182,6 +181,19 @@ void check_pool(std::initializer_list<int> capacities) {
   }
 }
 
+const auto push_batch = [](auto &pool, const float *scores, const uint32_t *ids,
+                           int count) { pool.push_block(scores, ids, count); };
+
+template <typename Pool>
+void check_simd_pool(std::initializer_list<int> capacities) {
+  Pool pool;
+  check_pool(pool, capacities, push_batch);
+  check_pool(pool, capacities,
+             [](auto &p, const float *scores, const uint32_t *ids, int count) {
+               p.push_filtered_block(scores, ids, count);
+             });
+}
+
 constexpr std::initializer_list<int> kFlatCapacities = {
     0,  1,  3,  4,  5,  7,  8,  9,  15,  16,  17,  31,
     32, 33, 47, 48, 49, 63, 64, 65, 100, 127, 128, 2};
@@ -190,36 +202,36 @@ constexpr std::initializer_list<int> kBlockCapacities = {0,    16,   65,   129,
 #if defined(ZVEC_BEAM_AVX512)
 TEST(Beam, Flat) {
   if (!CpuFeatures::static_flags_.supports_avx512_target()) GTEST_SKIP();
-  check_pool<FlatBeam>(kFlatCapacities);
+  check_simd_pool<FlatBeam>(kFlatCapacities);
 }
 
 TEST(Beam, Block) {
   if (!CpuFeatures::static_flags_.supports_avx512_target()) GTEST_SKIP();
-  check_pool<BlockBeam>(kBlockCapacities);
+  check_simd_pool<BlockBeam>(kBlockCapacities);
 }
 #endif
 
 #if defined(ZVEC_BEAM_AVX2)
 TEST(Beam, FlatAvx2) {
   if (!CpuFeatures::static_flags_.supports_avx2_target()) GTEST_SKIP();
-  check_pool<FlatBeamAvx2>(kFlatCapacities);
+  check_simd_pool<FlatBeamAvx2>(kFlatCapacities);
 }
 
 TEST(Beam, BlockAvx2) {
   if (!CpuFeatures::static_flags_.supports_avx2_target()) GTEST_SKIP();
-  check_pool<BlockBeamAvx2>(kBlockCapacities);
+  check_simd_pool<BlockBeamAvx2>(kBlockCapacities);
 }
 #endif
 
 #if defined(AILEGO_ARM64_NEON)
 TEST(Beam, FlatNeon) {
   if (!CpuFeatures::static_flags_.NEON) GTEST_SKIP();
-  check_pool<FlatBeamNeon>(kFlatCapacities);
+  check_simd_pool<FlatBeamNeon>(kFlatCapacities);
 }
 
 TEST(Beam, BlockNeon) {
   if (!CpuFeatures::static_flags_.NEON) GTEST_SKIP();
-  check_pool<BlockBeamNeon>(kBlockCapacities);
+  check_simd_pool<BlockBeamNeon>(kBlockCapacities);
 }
 #endif
 

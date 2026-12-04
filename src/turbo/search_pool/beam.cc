@@ -50,10 +50,11 @@ void BlockBeamStorage<DirectoryWidth>::reset(int32_t capacity,
     // Growing storage invalidates block pointers. Rebuild the directory
     // before starting a new query, including after a failed allocation.
     order_.resize(needed);
-    const size_t group_count = (needed + DirectoryWidth - 1) / DirectoryWidth;
-    maxima_.resize(group_count * DirectoryWidth);
+    maxima_.resize((needed + DirectoryWidth - 1) / DirectoryWidth *
+                   DirectoryWidth);
     // An unaligned SIMD load of consecutive group keys may start in the
     // last group. Pad past the final key even for the widest window.
+    const size_t group_count = (needed + DirectoryWidth - 1) / DirectoryWidth;
     group_maxima_.resize(group_count + DirectoryWidth);
     storage_.resize(needed);
     for (size_t i = 0; i < needed; ++i) order_[i] = &storage_[i];

@@ -20,9 +20,12 @@ namespace zvec::turbo {
 
 class FlatBeamAvx2 : public BeamOperations<FlatBeamAvx2>,
                      public FlatBeamStorage<8> {
-  friend class BeamOperations<FlatBeamAvx2>;
+ public:
   void push_filtered_block(const float *scores, const uint32_t *ids,
                            int32_t count);
+
+ private:
+  friend class BeamOperations<FlatBeamAvx2>;
   void insert_qualified(uint32_t id, float score);
   template <unsigned Groups>
   void push_registers(const float *scores, const uint32_t *ids, int32_t count);
@@ -31,9 +34,12 @@ class FlatBeamAvx2 : public BeamOperations<FlatBeamAvx2>,
 
 class BlockBeamAvx2 : public BeamOperations<BlockBeamAvx2>,
                       public BlockBeamStorage<8> {
-  friend class BeamOperations<BlockBeamAvx2>;
+ public:
   void push_filtered_block(const float *scores, const uint32_t *ids,
                            int32_t count);
+
+ private:
+  friend class BeamOperations<BlockBeamAvx2>;
   void insert_qualified(uint32_t id, float score);
   unsigned find_block(float score) const;
   unsigned insert_slot(float score);

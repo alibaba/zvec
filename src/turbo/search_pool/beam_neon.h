@@ -20,17 +20,23 @@ namespace zvec::turbo {
 
 class FlatBeamNeon : public BeamOperations<FlatBeamNeon>,
                      public FlatBeamStorage<4> {
-  friend class BeamOperations<FlatBeamNeon>;
+ public:
   void push_filtered_block(const float *scores, const uint32_t *ids,
                            int32_t count);
+
+ private:
+  friend class BeamOperations<FlatBeamNeon>;
   void insert_qualified(uint32_t id, float score);
 };
 
 class BlockBeamNeon : public BeamOperations<BlockBeamNeon>,
                       public BlockBeamStorage<4> {
-  friend class BeamOperations<BlockBeamNeon>;
+ public:
   void push_filtered_block(const float *scores, const uint32_t *ids,
                            int32_t count);
+
+ private:
+  friend class BeamOperations<BlockBeamNeon>;
   unsigned find_block(float score) const;
   void insert_in_leaf(uint32_t id, float score);
   void insert_qualified(uint32_t id, float score);
