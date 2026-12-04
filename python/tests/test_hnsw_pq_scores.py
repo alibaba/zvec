@@ -61,8 +61,8 @@ def test_hnsw_pq_inner_product_scores_and_radius(
         before = writer.query(query, topk=topk, output_fields=[])
         # Positive inputs have positive approximate inner products. Comparing
         # two query routes alone would miss a score-sign error shared by both.
-        # PQ + IP 图遍历的可达候选可能少于 topk，增大 ef 不保证补齐。
-        # 显式线性扫描和默认阈值内的自动暴力扫描仍必须返回完整结果。
+        # Graph search can return fewer than topk results even with a large ef.
+        # Explicit and automatic linear scans must return topk results here.
         assert 0 < len(before) <= topk
         if is_linear or count <= 1000:
             assert len(before) == topk
