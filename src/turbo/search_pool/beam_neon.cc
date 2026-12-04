@@ -14,7 +14,7 @@
 
 #include "beam_neon.h"
 
-#if defined(AILEGO_ARM64_NEON)
+#if defined(ZVEC_BEAM_NEON)
 #include <arm_neon.h>
 
 namespace zvec::turbo {
@@ -172,4 +172,4 @@ void BlockBeamNeon::push_filtered_block(const float *scores,
 }
 
 }  // namespace zvec::turbo
-#endif  // AILEGO_ARM64_NEON
+#endif  // ZVEC_BEAM_NEON

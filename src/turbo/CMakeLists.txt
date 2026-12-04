@@ -295,8 +295,18 @@ endif()
 add_library(zvec_beam_config INTERFACE)
 get_source_file_property(_beam_baseline topk/batch_topk.cc COMPILE_OPTIONS)
 if(_beam_baseline)
-  set_source_files_properties(search_pool/beam.cc search_pool/beam_neon.cc
+  set_source_files_properties(search_pool/beam.cc
     PROPERTIES COMPILE_OPTIONS "${_beam_baseline}")
+endif()
+# Without the BatchTopK NEON kernel, ARM queries keep main's scalar pool.
+if(ZVEC_TOPK_COMPILE_NEON AND ZVEC_BATCH_TOPK_HAVE_NEON)
+  get_source_file_property(_flags topk/batch_topk_neon.cc COMPILE_FLAGS)
+  if(NOT _flags)
+    set(_flags "")
+  endif()
+  set_source_files_properties(search_pool/beam_neon.cc
+    PROPERTIES COMPILE_FLAGS "${_flags}")
+  target_compile_definitions(zvec_beam_config INTERFACE ZVEC_BEAM_NEON=1)
 endif()
 foreach(_isa AVX2 AVX512)
   string(TOLOWER "${_isa}" _lower)

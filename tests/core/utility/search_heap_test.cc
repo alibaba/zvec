@@ -87,7 +87,7 @@ TEST(SearchHeap, SelectsAndExecutesPoolAtWindowBoundaries) {
     max_flat = 128;
   }
 #endif
-#if defined(AILEGO_ARM64_NEON)
+#if defined(ZVEC_BEAM_NEON)
   if (cpu.NEON) {
     flat = &typeid(turbo::FlatBeamNeon);
     block = &typeid(turbo::BlockBeamNeon);

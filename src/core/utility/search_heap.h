@@ -92,7 +92,7 @@ class SearchHeap {
       return;
     }
 #endif
-#if defined(AILEGO_ARM64_NEON)
+#if defined(ZVEC_BEAM_NEON)
     if (capacity && capacity <= turbo::BlockBeamNeon::kMaxCapacity &&
         cpu.NEON) {
       if (capacity <= turbo::FlatBeamNeon::kMaxCapacity) {
@@ -212,7 +212,7 @@ class SearchHeap {
 #if defined(ZVEC_BEAM_AVX2)
                turbo::FlatBeamAvx2, turbo::BlockBeamAvx2,
 #endif
-#if defined(AILEGO_ARM64_NEON)
+#if defined(ZVEC_BEAM_NEON)
                turbo::FlatBeamNeon, turbo::BlockBeamNeon,
 #endif
                BlockHeap>
