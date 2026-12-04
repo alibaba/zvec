@@ -200,9 +200,16 @@ TEST_F(SharedBuildInputTest, TemporaryScratchIsDiscardedWithoutPublishing) {
   core::TemporaryBufferStorage::Pointer scratch;
   ASSERT_EQ(0, core::TemporaryBufferStorage::CreateEmpty(
                    ailego::FileHelper::PathToUtf8(output), &scratch));
-  const auto private_file = ailego::FileHelper::PathFromUtf8(scratch->path());
-  const auto private_directory = private_file.parent_path();
-  ASSERT_TRUE(std::filesystem::is_regular_file(private_file));
+  const std::filesystem::directory_iterator end;
+  auto entry = std::filesystem::directory_iterator(directory_);
+  ASSERT_NE(end, entry);
+  ASSERT_TRUE(entry->is_directory());
+  const auto private_directory = entry->path();
+  ASSERT_EQ(end, ++entry);
+  auto file = std::filesystem::directory_iterator(private_directory);
+  ASSERT_NE(end, file);
+  ASSERT_TRUE(file->is_regular_file());
+  ASSERT_EQ(end, ++file);
   EXPECT_FALSE(std::filesystem::exists(output));
   ASSERT_EQ(0, scratch->storage()->append("rows", ailego::kVectorPageSize));
   auto segment = scratch->storage()->get("rows");
@@ -315,10 +322,15 @@ TEST_F(SharedBuildInputTest, ScratchNameDoesNotDependOnOutputNameLength) {
   const auto prefix = ailego::FileHelper::PathToUtf8(output) + ".input";
   core::TemporaryBufferStorage::Pointer scratch;
   ASSERT_EQ(0, core::TemporaryBufferStorage::CreateEmpty(prefix, &scratch));
-  const auto private_file = ailego::FileHelper::PathFromUtf8(scratch->path());
-  EXPECT_EQ(std::filesystem::absolute(directory_),
-            private_file.parent_path().parent_path());
-  EXPECT_TRUE(std::filesystem::is_regular_file(private_file));
+  const std::filesystem::directory_iterator end;
+  auto entry = std::filesystem::directory_iterator(directory_);
+  ASSERT_NE(end, entry);
+  ASSERT_TRUE(entry->is_directory());
+  auto file = std::filesystem::directory_iterator(entry->path());
+  ASSERT_EQ(end, ++entry);
+  ASSERT_NE(end, file);
+  ASSERT_TRUE(file->is_regular_file());
+  ASSERT_EQ(end, ++file);
   scratch.reset();
   EXPECT_TRUE(std::filesystem::is_empty(directory_));
 }

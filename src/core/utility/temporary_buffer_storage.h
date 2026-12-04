@@ -94,10 +94,6 @@ class TemporaryBufferStorage {
     }
   }
 
-  const std::string &path() const {
-    return path_;
-  }
-
  private:
   TemporaryBufferStorage() = default;
 
@@ -136,7 +132,7 @@ class TemporaryBufferStorage {
                   std::to_string(unique);
       auto directory = parent / name;
       auto native_path = directory / "data";
-      std::string path = ailego::FileHelper::PathToUtf8(native_path);
+      const std::string path = ailego::FileHelper::PathToUtf8(native_path);
 #if defined(_WIN32)
       const bool created = std::filesystem::create_directory(directory, error);
       if (!created && error && error != std::errc::file_exists)
@@ -146,25 +142,21 @@ class TemporaryBufferStorage {
       const bool created = ::mkdirat(parent_fd_, name.c_str(), S_IRWXU) == 0;
       if (!created && errno != EEXIST) return IndexError_OpenFile;
 #endif
-      if (created) {
+      if (!created) continue;
 #if defined(_WIN32)
-        directory_ = std::move(directory);
-        native_path_ = std::move(native_path);
+      directory_ = std::move(directory);
+      native_path_ = std::move(native_path);
 #else
-        directory_name_ = std::move(name);
-        relative_path_ = std::move(relative_path);
+      directory_name_ = std::move(name);
+      relative_path_ = std::move(relative_path);
 #endif
-        path_ = std::move(path);
-        break;
-      }
+      storage_ = IndexFactory::CreateStorage("BufferStorage");
+      if (!storage_) return IndexError_NoExist;
+      int ret = storage_->init(ailego::Params{});
+      if (ret != 0) return ret;
+      return storage_->open_temporary(path);
     }
-    if (path_.empty()) return IndexError_OpenFile;
-
-    storage_ = IndexFactory::CreateStorage("BufferStorage");
-    if (!storage_) return IndexError_NoExist;
-    int ret = storage_->init(ailego::Params{});
-    if (ret != 0) return ret;
-    return storage_->open_temporary(path_);
+    return IndexError_OpenFile;
   }
 
 #if defined(_WIN32)
@@ -175,7 +167,6 @@ class TemporaryBufferStorage {
   std::string directory_name_;
   std::string relative_path_;
 #endif
-  std::string path_;
   IndexStorage::Pointer storage_;
 };
 
