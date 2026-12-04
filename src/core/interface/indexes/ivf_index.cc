@@ -260,9 +260,6 @@ int IVFIndex::open(const std::string &file_path,
     return core::IndexError_Unsupported;
   }
 #endif
-  if (is_open_ && (!is_trained_ || buffered_input_)) {
-    return core::IndexError_NoReady;
-  }
   ailego::Params storage_params;
   const char *name;
   switch (storage_options.type) {
@@ -277,6 +274,10 @@ int IVFIndex::open(const std::string &file_path,
       break;
     default:
       return core::IndexError_Unsupported;
+  }
+  if (is_open_ &&
+      (!is_trained_ || buffered_input_ || storage_options.create_new)) {
+    return core::IndexError_NoReady;
   }
   auto storage = core::IndexFactory::CreateStorage(name);
   if (!storage) return core::IndexError_NoExist;

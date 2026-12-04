@@ -313,13 +313,14 @@ TEST(IndexInterface, IvfNewBuildDiscardsAbandonedDocuments) {
   const std::string existing_path = "ivf_existing_documents.index";
   std::vector<std::pair<BaseIndexParam::Pointer, BaseIndexQueryParam::Pointer>>
       cases;
-  cases.emplace_back(IVFIndexParamBuilder()
-                         .with_metric_type(MetricType::kL2sq)
-                         .with_data_type(DataType::DT_FP32)
-                         .with_dimension(kDimension)
-                         .with_n_list(1)
-                         .build(),
-                     IVFQueryParamBuilder().with_topk(2).with_nprobe(1).build());
+  cases.emplace_back(
+      IVFIndexParamBuilder()
+          .with_metric_type(MetricType::kL2sq)
+          .with_data_type(DataType::DT_FP32)
+          .with_dimension(kDimension)
+          .with_n_list(1)
+          .build(),
+      IVFQueryParamBuilder().with_topk(2).with_nprobe(1).build());
 #if RABITQ_SUPPORTED
   auto rabitq_query = std::make_shared<IVFRabitqQueryParam>();
   rabitq_query->topk = 2;
@@ -353,9 +354,9 @@ TEST(IndexInterface, IvfNewBuildDiscardsAbandonedDocuments) {
 
     for (auto storage : {StorageType::kMMAP, StorageType::kBufferPool}) {
       SCOPED_TRACE(static_cast<int>(storage));
-      for (auto before_close : {BeforeClose::kCollecting,
-                               BeforeClose::kDumpFailed,
-                               BeforeClose::kSwitchRejected}) {
+      for (auto before_close :
+           {BeforeClose::kCollecting, BeforeClose::kDumpFailed,
+            BeforeClose::kSwitchRejected}) {
         if (before_close == BeforeClose::kSwitchRejected &&
             storage != StorageType::kMMAP) {
           continue;
@@ -382,6 +383,9 @@ TEST(IndexInterface, IvfNewBuildDiscardsAbandonedDocuments) {
                     index->open(existing_path, {storage, false, true}));
           ASSERT_FALSE(index->is_trained());
           ASSERT_EQ(0, index->train());
+          ASSERT_EQ(zvec::core::IndexError_NoReady,
+                    index->open(new_path, {storage, true}));
+          EXPECT_EQ(1u, index->get_doc_count());
           SearchResult result;
           ASSERT_EQ(0, index->search(old_data, query_param, &result));
           ASSERT_EQ(1u, result.doc_list_.size());
@@ -393,10 +397,8 @@ TEST(IndexInterface, IvfNewBuildDiscardsAbandonedDocuments) {
         VectorData query{DenseVector{new_row.data()}};
         ASSERT_EQ(0, index->add(query, 2));
         ASSERT_EQ(0, index->train());
-        if (param->index_type == IndexType::kIVFRabitq) {
-          EXPECT_EQ(zvec::core::IndexError_NoReady,
-                    index->open(old_path, {storage, true}));
-        }
+        ASSERT_EQ(zvec::core::IndexError_NoReady,
+                  index->open(old_path, {storage, true}));
         EXPECT_EQ(1u, index->get_doc_count());
         SearchResult result;
         ASSERT_EQ(0, index->search(query, query_param, &result));
