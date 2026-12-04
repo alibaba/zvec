@@ -27,8 +27,8 @@
 #include <zvec/core/framework/index_storage.h>
 
 #if !defined(_WIN32)
-#include <fcntl.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -175,7 +175,7 @@ class TemporaryBufferStorage {
     std::filesystem::create_directories(parent, error);
     if (error) return IndexError_OpenFile;
 #if !defined(_WIN32)
-    // Search permission is sufficient when the platform supports it.
+      // Search permission is sufficient when the platform supports it.
 #if defined(O_SEARCH)
     constexpr int kAccess = O_SEARCH;
 #elif defined(O_PATH)

@@ -70,9 +70,9 @@ class BudgetedAllocator {
   }
 
  protected:
-  T *allocate_with_policy(
-      size_t n, MemoryLimitPool::PendingAllocation::Kind kind,
-      std::chrono::milliseconds wait = {}) {
+  T *allocate_with_policy(size_t n,
+                          MemoryLimitPool::PendingAllocation::Kind kind,
+                          std::chrono::milliseconds wait = {}) {
     if (n > max_size()) throw std::bad_alloc();
     // Count T slots even when T itself is a pointer.
     // NOLINTNEXTLINE(bugprone-sizeof-expression)

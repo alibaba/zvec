@@ -300,8 +300,9 @@ class ZVEC_CORE_API Index {
 
  protected:
   int reset_build_pipeline(const BaseIndexParam &param);
+  virtual void release_build_input() {}
 
-  // Reinitialize after abandoning buffered input or cleaning up the
+  // Reinitialize after abandoning a build or cleaning up the
   // dedicated IVF RaBitQ streamer.
   template <typename Param>
   int restore_build_pipeline(const Param &param) {
@@ -413,6 +414,10 @@ class ZVEC_CORE_API IVFIndex : public Index {
   IVFIndex() = default;
 
  protected:
+  void release_build_input() override {
+    decltype(doc_cache_)().swap(doc_cache_);
+  }
+
   bool supports_group_by() const override {
     return use_rabitq_;
   }
@@ -553,6 +558,10 @@ class ZVEC_CORE_API IVFRabitqIndex : public Index {
   IVFRabitqIndex() = default;
 
  protected:
+  void release_build_input() override {
+    decltype(doc_cache_)().swap(doc_cache_);
+  }
+
   int create_and_init_streamer(const BaseIndexParam &param) override;
 
   int _prepare_for_search(const VectorData &query,
@@ -584,6 +593,10 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
   DiskAnnIndex() = default;
 
  protected:
+  void release_build_input() override {
+    decltype(doc_cache_)().swap(doc_cache_);
+  }
+
   int create_and_init_streamer(const BaseIndexParam &param) override;
 
   int _prepare_for_search(const VectorData &query,

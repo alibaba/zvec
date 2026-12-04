@@ -300,6 +300,86 @@ TEST(IndexInterface, IvfRabitqSearchIgnoresFetchVector) {
 }
 #endif
 
+TEST(IndexInterface, IvfNewBuildDiscardsAbandonedDocuments) {
+  constexpr uint32_t kDimension = 64;
+  auto &budget = zvec::ailego::PoolPayloadBudget::get_instance();
+  const auto old_budget = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(old_budget)); });
+
+  const std::string old_path = "ivf_abandoned_documents.index";
+  const std::string new_path = "ivf_reopened_documents.index";
+  std::vector<std::pair<BaseIndexParam::Pointer, BaseIndexQueryParam::Pointer>>
+      cases;
+  cases.emplace_back(IVFIndexParamBuilder()
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_data_type(DataType::DT_FP32)
+                         .with_dimension(kDimension)
+                         .with_n_list(1)
+                         .build(),
+                     IVFQueryParamBuilder().with_topk(2).with_nprobe(1).build());
+#if RABITQ_SUPPORTED
+  auto rabitq_query = std::make_shared<IVFRabitqQueryParam>();
+  rabitq_query->topk = 2;
+  rabitq_query->nprobe = 1;
+  cases.emplace_back(IVFRabitqIndexParamBuilder()
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_data_type(DataType::DT_FP32)
+                         .with_dimension(kDimension)
+                         .with_n_list(1)
+                         .build(),
+                     std::move(rabitq_query));
+#endif
+
+  using StorageType = StorageOptions::StorageType;
+  std::array<float, kDimension> old_row;
+  std::array<float, kDimension> new_row;
+  old_row.fill(1.0f);
+  new_row.fill(2.0f);
+  for (const auto &[param, query_param] : cases) {
+    SCOPED_TRACE(static_cast<int>(param->index_type));
+    for (auto storage : {StorageType::kMMAP, StorageType::kBufferPool}) {
+      SCOPED_TRACE(static_cast<int>(storage));
+      for (bool fail_dump : {false, true}) {
+        SCOPED_TRACE(fail_dump);
+        zvec::test_util::RemoveTestFiles(old_path);
+        zvec::test_util::RemoveTestFiles(new_path);
+        auto cleanup = zvec::ailego::ScopeGuard::Make([&] {
+          zvec::test_util::RemoveTestFiles(old_path);
+          zvec::test_util::RemoveTestFiles(new_path);
+        });
+        auto index = IndexFactory::CreateAndInitIndex(*param);
+        ASSERT_NE(nullptr, index);
+        if (fail_dump) {
+          ASSERT_TRUE(std::filesystem::create_directory(old_path));
+        }
+        ASSERT_EQ(0, index->open(old_path, {storage, true}));
+        ASSERT_EQ(0, index->add(VectorData{DenseVector{old_row.data()}}, 99));
+        if (fail_dump) {
+          ASSERT_EQ(zvec::core::IndexError_CreateFile, index->train());
+        }
+        ASSERT_EQ(0, index->close());
+
+        ASSERT_EQ(0, index->open(new_path, {storage, true}));
+        VectorData query{DenseVector{new_row.data()}};
+        ASSERT_EQ(0, index->add(query, 2));
+        ASSERT_EQ(0, index->train());
+        if (param->index_type == IndexType::kIVFRabitq) {
+          EXPECT_EQ(zvec::core::IndexError_NoReady,
+                    index->open(old_path, {storage, true}));
+        }
+        EXPECT_EQ(1u, index->get_doc_count());
+        SearchResult result;
+        ASSERT_EQ(0, index->search(query, query_param, &result));
+        ASSERT_EQ(1u, result.doc_list_.size());
+        EXPECT_EQ(2u, result.doc_list_[0].key());
+        ASSERT_EQ(0, index->close());
+      }
+    }
+  }
+}
+
 class ReformerInspectableHNSWIndex : public HNSWIndex {
  public:
   int init_for_test(const BaseIndexParam &param) {

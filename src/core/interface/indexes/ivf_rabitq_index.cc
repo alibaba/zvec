@@ -111,7 +111,9 @@ int IVFRabitqIndex::open(const std::string &file_path,
     LOG_ERROR("Cannot create storage for a read-only index");
     return core::IndexError_Runtime;
   }
-  if (is_open_ && buffered_input_) return core::IndexError_NoReady;
+  if (is_open_ && (buffered_input_ || storage_options.create_new)) {
+    return core::IndexError_NoReady;
+  }
   if (const int ret = restore_build_pipeline(param_); ret != 0) return ret;
   if (storage_options.create_new && !builder_) {
     const IVFRabitqIndexParam configured(param_);

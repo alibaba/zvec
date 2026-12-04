@@ -799,7 +799,11 @@ int Index::close() {
     return core::IndexError_Runtime;
   }
 
-  const bool abandon_build = buffered_input_ && !is_trained_;
+  const bool abandon_build =
+      !is_trained_ &&
+      (buffered_input_ || param_.index_type == IndexType::kIVF ||
+       param_.index_type == IndexType::kIVFRabitq ||
+       param_.index_type == IndexType::kDiskAnn);
   if (!is_read_only_ && !pending_quantizer_training_ && !abandon_build) {
     if (ailego_unlikely(flush() != 0)) {
       LOG_ERROR("Failed to cleanup streamer");
@@ -830,7 +834,8 @@ int Index::close() {
     builder_.reset();
     converter_.reset();
     holder_.reset();
-    buffered_input_->clear();
+    release_build_input();
+    if (buffered_input_) buffered_input_->clear();
     buffered_input_.reset();
     restore_before_open_ = true;
   }
