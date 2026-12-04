@@ -12,6 +12,63 @@
 | --- | --- | --- | --- | --- |
 | macOS | arm64 | Clang 21.0.0 (clang-2100.3.34.2) | 201703 | 11 |
 
+## Main re-run on 2026-12-04
+
+Re-ran the complete numeric suite on main at `3a3cd8e5b` after #938
+merged, using Apple Clang 21 Release on macOS arm64. All 72 workloads used
+the same 10,000,000-document inputs as the archived run and passed full
+DocID verification for every query input.
+
+### Query latency
+
+The screen compared the median of three 100 ms windows with the archived
+timings. Cases more than 10% slower were re-run on the same machine in
+alternating 450 ms windows. Cases whose median paired slowdown still
+exceeded 10% received six pairs of 900 ms windows.
+
+| Reference | Query cases | Range latency change in the screen (median) | Cases re-run at 450 ms | Cases re-run at 900 ms | Cases more than 10% slower at 900 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Report revision `7224ee419` | 1,464 | +4.3% | 291 | 4 | 4 |
+| Pre-merge main `d0e3124db` | 1,464 | -60.5% | 189 | 10 | 9 |
+
+All cases above 10% after the 900 ms re-run were `is_null`. None of the
+1,008 range query cases had a confirmed slowdown above 10% against either
+reference. The seven endpoint regressions attributed to prefix selection
+in the original report stayed below the threshold.
+
+### IS NULL follow-up against the report revision
+
+Each of the four cases above 10% against `7224ee419` was measured in nine
+interleaved 1,200 ms rounds. Each round measured the report build on its
+index, main with prefixes loaded, and main with prefix metadata absent
+from a copy of the same index. Values are median paired wall-time changes
+against the report build.
+
+| Workload | 900 ms change | 1,200 ms with prefixes | 1,200 ms with metadata absent | 1,200 ms rounds above 10% with prefixes |
+| --- | ---: | ---: | ---: | ---: |
+| W30 | +11.0% | +11.49% | +1.27% | 5/9 |
+| W60 | +11.5% | +10.44% | +1.17% | 6/9 |
+| W62 | +10.2% | +9.45% | -0.07% | 3/9 |
+| W66 | +10.9% | +9.96% | +0.70% | 4/9 |
+
+The two main configurations used the same binary and byte-identical SSTs.
+Hiding `value$PREFIX$meta` reduced the number of loaded prefixes from 15
+to zero. Full DocID verification passed in both configurations.
+`search_null()` still copies the NULL bitmap. The measured difference in
+this path tracks whether the prefixes were loaded when the index opened.
+
+### Build time
+
+Relative to the archived report, the median per-workload change was
++2.9% for total build time, +6.0% for insertion, and -16.7% for seal and
+optimize. Index size had a 0.0% median change. The 21 workloads with a
+build phase above the 10% threshold were checked with fresh same-machine
+builds, including additional alternating pairs for W09, W18, W20, and W57.
+The 13 workloads flagged for total build time were at most 7.8% slower
+after rechecking. Every flagged build phase came back within the
+slowdown threshold. The current driver reused a process, so its peak
+RSS includes allocations from earlier runs.
+
 ## Comparison with main
 
 Apple Clang 21 Release on macOS ARM64. Main is `d0e3124db`. The PR revision is `7224ee4194c1b1c7f2c7f2cc18a8f2fe3733701e`.
