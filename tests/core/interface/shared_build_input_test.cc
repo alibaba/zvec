@@ -207,8 +207,21 @@ TEST_F(SharedBuildInputTest, TemporaryScratchIsDiscardedWithoutPublishing) {
   ASSERT_EQ(0, scratch->storage()->append("rows", ailego::kVectorPageSize));
   auto segment = scratch->storage()->get("rows");
   ASSERT_NE(nullptr, segment);
-  std::vector<char> row(ailego::kVectorPageSize, 'x');
+  const std::vector<char> row(ailego::kVectorPageSize, 'x');
+  {
+    auto &budget = ailego::PoolPayloadBudget::get_instance();
+    const size_t held = budget.available();
+    ASSERT_TRUE(budget.try_charge_external(held));
+    const auto release =
+        ailego::ScopeGuard::Make([&] { budget.release_external(held); });
+    EXPECT_EQ(0u, segment->write(0, row.data(), row.size()));
+    EXPECT_EQ(core::IndexError_NoMemory, segment->write_error());
+    EXPECT_EQ(0u, segment->data_size());
+  }
   ASSERT_EQ(row.size(), segment->write(0, row.data(), row.size()));
+  std::vector<char> fetched(row.size());
+  ASSERT_EQ(fetched.size(), segment->fetch(0, fetched.data(), fetched.size()));
+  EXPECT_EQ(row, fetched);
   segment.reset();
 
   auto pool = scratch->storage()->vec_buffer_pool();
