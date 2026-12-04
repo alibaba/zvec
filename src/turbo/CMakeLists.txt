@@ -289,10 +289,10 @@ if(NOT MSVC AND _TURBO_TARGET_ARCH STREQUAL "arm64" AND
         PROPERTIES COMPILE_FLAGS "-march=armv8-a")
 endif()
 
-# Graph beams have the same ISA requirements as the BatchTopK kernels.
+# Beams have the same ISA requirements as the BatchTopK kernels.
 # Only the kernel sources get ISA flags. SearchHeap also needs to know which
 # implementations were built, since it visits their concrete types in callers.
-add_library(zvec_graph_beam_config INTERFACE)
+add_library(zvec_beam_config INTERFACE)
 get_source_file_property(_beam_baseline topk/batch_topk.cc COMPILE_OPTIONS)
 if(_beam_baseline)
   set_source_files_properties(search_pool/beam.cc search_pool/beam_neon.cc
@@ -302,7 +302,7 @@ foreach(_isa AVX2 AVX512)
   string(TOLOWER "${_isa}" _lower)
   if(ZVEC_TOPK_TARGET_X86 AND ZVEC_BATCH_TOPK_HAVE_${_isa})
     get_source_file_property(_flags topk/batch_topk_${_lower}.cc COMPILE_FLAGS)
-    target_compile_definitions(zvec_graph_beam_config INTERFACE ZVEC_GRAPH_BEAM_${_isa}=1)
+    target_compile_definitions(zvec_beam_config INTERFACE ZVEC_BEAM_${_isa}=1)
   elseif(APPLE AND "x86_64" IN_LIST CMAKE_OSX_ARCHITECTURES AND
          NOT CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
     # A universal build compiles the same translation unit for both slices.
@@ -312,12 +312,12 @@ foreach(_isa AVX2 AVX512)
       set(_feature avx512f)
     endif()
     set(_flags "-Xarch_x86_64 -march=x86-64 -Xarch_x86_64 -m${_feature}")
-    check_cxx_compiler_flag("${_flags}" ZVEC_GRAPH_BEAM_UNIVERSAL_${_isa})
-    if(NOT ZVEC_GRAPH_BEAM_UNIVERSAL_${_isa})
+    check_cxx_compiler_flag("${_flags}" ZVEC_BEAM_UNIVERSAL_${_isa})
+    if(NOT ZVEC_BEAM_UNIVERSAL_${_isa})
       continue()
     endif()
-    target_compile_options(zvec_graph_beam_config INTERFACE
-      "SHELL:-Xarch_x86_64 -DZVEC_GRAPH_BEAM_${_isa}=1")
+    target_compile_options(zvec_beam_config INTERFACE
+      "SHELL:-Xarch_x86_64 -DZVEC_BEAM_${_isa}=1")
   else()
     continue()
   endif()
@@ -354,7 +354,7 @@ cc_library(
     ${ZVEC_TURBO_LIBRARY_OPTIONS}
     SRCS ${ALL_SRCS}
     DEFS ${ZVEC_TURBO_DEFS}
-    LIBS zvec_ailego zvec_graph_beam_config ${ZVEC_TURBO_RABITQ_LIBS}
+    LIBS zvec_ailego zvec_beam_config ${ZVEC_TURBO_RABITQ_LIBS}
     INCS ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/distance ${PROJECT_ROOT_DIR}/src/include
 )
 

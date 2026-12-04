@@ -69,7 +69,7 @@ class SearchHeap {
   // using the same backend retain that backend's allocated storage.
   ailego_force_inline void reset_pool(size_t capacity, int32_t block_size) {
     const auto &cpu = ailego::internal::CpuFeatures::static_flags_;
-#if defined(ZVEC_GRAPH_BEAM_AVX512)
+#if defined(ZVEC_BEAM_AVX512)
     if (capacity && capacity <= turbo::BlockBeam::kMaxCapacity &&
         cpu.supports_avx512_target()) {
       if (capacity <= turbo::FlatBeam::kMaxCapacity) {
@@ -80,7 +80,7 @@ class SearchHeap {
       return;
     }
 #endif
-#if defined(ZVEC_GRAPH_BEAM_AVX2)
+#if defined(ZVEC_BEAM_AVX2)
     if (capacity && capacity <= turbo::BlockBeamAvx2::kMaxCapacity &&
         cpu.supports_avx2_target()) {
       // BlockBeam overtakes FlatBeam above 64 on AVX2 graph queries.
@@ -206,10 +206,10 @@ class SearchHeap {
   }
 
   std::variant<TopkHeap, LinearPool<float>,
-#if defined(ZVEC_GRAPH_BEAM_AVX512)
+#if defined(ZVEC_BEAM_AVX512)
                turbo::FlatBeam, turbo::BlockBeam,
 #endif
-#if defined(ZVEC_GRAPH_BEAM_AVX2)
+#if defined(ZVEC_BEAM_AVX2)
                turbo::FlatBeamAvx2, turbo::BlockBeamAvx2,
 #endif
 #if defined(AILEGO_ARM64_NEON)
