@@ -22,12 +22,10 @@
 #include <vector>
 #include <ailego/internal/cpu_features.h>
 #include <gtest/gtest.h>
-#include "turbo/search_pool/beam_avx2.h"
 #include "turbo/search_pool/beam_avx512.h"
 #include "turbo/search_pool/beam_neon.h"
 
-#if defined(ZVEC_BEAM_AVX2) || defined(ZVEC_BEAM_AVX512) || \
-    defined(ZVEC_BEAM_NEON)
+#if defined(ZVEC_BEAM_AVX512) || defined(ZVEC_BEAM_NEON)
 namespace zvec {
 namespace turbo {
 namespace {
@@ -213,17 +211,6 @@ TEST(Beam, Block) {
 }
 #endif
 
-#if defined(ZVEC_BEAM_AVX2)
-TEST(Beam, FlatAvx2) {
-  if (!CpuFeatures::static_flags_.supports_avx2_target()) GTEST_SKIP();
-  check_simd_pool<FlatBeamAvx2>(kFlatCapacities);
-}
-
-TEST(Beam, BlockAvx2) {
-  if (!CpuFeatures::static_flags_.supports_avx2_target()) GTEST_SKIP();
-  check_simd_pool<BlockBeamAvx2>(kBlockCapacities);
-}
-#endif
 
 #if defined(ZVEC_BEAM_NEON)
 TEST(Beam, FlatNeon) {

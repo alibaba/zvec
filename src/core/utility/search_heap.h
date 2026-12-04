@@ -21,7 +21,6 @@
 #include <utility>
 #include <variant>
 #include <ailego/internal/cpu_features.h>
-#include <turbo/search_pool/beam_avx2.h>
 #include <turbo/search_pool/beam_avx512.h>
 #include <turbo/search_pool/beam_neon.h>
 #include <zvec/ailego/container/heap.h>
@@ -83,18 +82,6 @@ class SearchHeap {
         reset<turbo::FlatBeam>(capacity, block_size);
       } else {
         reset<turbo::BlockBeam>(capacity, block_size);
-      }
-      return;
-    }
-#endif
-#if defined(ZVEC_BEAM_AVX2)
-    if (capacity && capacity <= turbo::BlockBeamAvx2::kMaxCapacity &&
-        cpu.supports_avx2_target()) {
-      // BlockBeam overtakes FlatBeam above 64 on AVX2 graph queries.
-      if (capacity <= 64) {
-        reset<turbo::FlatBeamAvx2>(capacity, block_size);
-      } else {
-        reset<turbo::BlockBeamAvx2>(capacity, block_size);
       }
       return;
     }
@@ -215,9 +202,6 @@ class SearchHeap {
   std::variant<TopkHeap, LinearPool<float>,
 #if defined(ZVEC_BEAM_AVX512)
                turbo::FlatBeam, turbo::BlockBeam,
-#endif
-#if defined(ZVEC_BEAM_AVX2)
-               turbo::FlatBeamAvx2, turbo::BlockBeamAvx2,
 #endif
 #if defined(ZVEC_BEAM_NEON)
                turbo::FlatBeamNeon, turbo::BlockBeamNeon,

@@ -313,18 +313,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND ZVEC_TOPK_COMPILE_NEON AND
     PROPERTIES COMPILE_FLAGS "${_flags}")
   target_compile_definitions(zvec_beam_config INTERFACE ZVEC_BEAM_NEON=1)
 endif()
-# Without the BatchTopK kernel for an x86 ISA, its CPUs keep main's pools.
-# Universal macOS builds have no BatchTopK SIMD kernels, so neither of their
-# slices uses the beams.
-foreach(_isa AVX2 AVX512)
-  string(TOLOWER "${_isa}" _lower)
-  if(ZVEC_TOPK_TARGET_X86 AND ZVEC_BATCH_TOPK_HAVE_${_isa})
-    get_source_file_property(_flags topk/batch_topk_${_lower}.cc COMPILE_FLAGS)
-    set_source_files_properties(search_pool/beam_${_lower}.cc
-      PROPERTIES COMPILE_FLAGS "${_flags}")
-    target_compile_definitions(zvec_beam_config INTERFACE ZVEC_BEAM_${_isa}=1)
-  endif()
-endforeach()
+# x86 beams use AVX-512 only. CPUs without it, builds without the BatchTopK
+# AVX-512 kernel and universal macOS builds keep main's pools.
+if(ZVEC_TOPK_TARGET_X86 AND ZVEC_BATCH_TOPK_HAVE_AVX512)
+  get_source_file_property(_flags topk/batch_topk_avx512.cc COMPILE_FLAGS)
+  set_source_files_properties(search_pool/beam_avx512.cc
+    PROPERTIES COMPILE_FLAGS "${_flags}")
+  target_compile_definitions(zvec_beam_config INTERFACE ZVEC_BEAM_AVX512=1)
+endif()
 
 set(ZVEC_TURBO_DEFS)
 if(ZVEC_ON_MUSL)

@@ -75,19 +75,13 @@ TEST(SearchHeap, SelectsAndExecutesPoolAtWindowBoundaries) {
       cpu.AVX2 ? typeid(BlockHeap) : typeid(LinearPool<float>);
   const std::type_info *flat = &fallback;
   const std::type_info *block = &fallback;
-  size_t max_flat = 128;
-#if defined(ZVEC_BEAM_AVX2)
-  if (cpu.supports_avx2_target()) {
-    flat = &typeid(turbo::FlatBeamAvx2);
-    block = &typeid(turbo::BlockBeamAvx2);
-    max_flat = 64;
-  }
-#endif
+  // Both FlatBeam layouts cover windows up to 128. AVX2-only x86 CPUs keep
+  // the fallback.
+  constexpr size_t max_flat = 128;
 #if defined(ZVEC_BEAM_AVX512)
   if (cpu.supports_avx512_target()) {
     flat = &typeid(turbo::FlatBeam);
     block = &typeid(turbo::BlockBeam);
-    max_flat = 128;
   }
 #endif
 #if defined(ZVEC_BEAM_NEON)
