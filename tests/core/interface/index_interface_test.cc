@@ -310,6 +310,7 @@ TEST(IndexInterface, IvfNewBuildDiscardsAbandonedDocuments) {
 
   const std::string old_path = "ivf_abandoned_documents.index";
   const std::string new_path = "ivf_reopened_documents.index";
+  const std::string existing_path = "ivf_existing_documents.index";
   std::vector<std::pair<BaseIndexParam::Pointer, BaseIndexQueryParam::Pointer>>
       cases;
   cases.emplace_back(IVFIndexParamBuilder()
@@ -337,12 +338,29 @@ TEST(IndexInterface, IvfNewBuildDiscardsAbandonedDocuments) {
   std::array<float, kDimension> new_row;
   old_row.fill(1.0f);
   new_row.fill(2.0f);
+  enum class BeforeClose { kCollecting, kDumpFailed, kSwitchRejected };
   for (const auto &[param, query_param] : cases) {
     SCOPED_TRACE(static_cast<int>(param->index_type));
+    zvec::test_util::RemoveTestFiles(existing_path);
+    auto cleanup_existing = zvec::ailego::ScopeGuard::Make(
+        [&] { zvec::test_util::RemoveTestFiles(existing_path); });
+    auto existing = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, existing);
+    ASSERT_EQ(0, existing->open(existing_path, {StorageType::kMMAP, true}));
+    ASSERT_EQ(0, existing->add(VectorData{DenseVector{new_row.data()}}, 88));
+    ASSERT_EQ(0, existing->train());
+    ASSERT_EQ(0, existing->close());
+
     for (auto storage : {StorageType::kMMAP, StorageType::kBufferPool}) {
       SCOPED_TRACE(static_cast<int>(storage));
-      for (bool fail_dump : {false, true}) {
-        SCOPED_TRACE(fail_dump);
+      for (auto before_close : {BeforeClose::kCollecting,
+                               BeforeClose::kDumpFailed,
+                               BeforeClose::kSwitchRejected}) {
+        if (before_close == BeforeClose::kSwitchRejected &&
+            storage != StorageType::kMMAP) {
+          continue;
+        }
+        SCOPED_TRACE(static_cast<int>(before_close));
         zvec::test_util::RemoveTestFiles(old_path);
         zvec::test_util::RemoveTestFiles(new_path);
         auto cleanup = zvec::ailego::ScopeGuard::Make([&] {
@@ -351,13 +369,23 @@ TEST(IndexInterface, IvfNewBuildDiscardsAbandonedDocuments) {
         });
         auto index = IndexFactory::CreateAndInitIndex(*param);
         ASSERT_NE(nullptr, index);
-        if (fail_dump) {
+        if (before_close == BeforeClose::kDumpFailed) {
           ASSERT_TRUE(std::filesystem::create_directory(old_path));
         }
         ASSERT_EQ(0, index->open(old_path, {storage, true}));
-        ASSERT_EQ(0, index->add(VectorData{DenseVector{old_row.data()}}, 99));
-        if (fail_dump) {
+        const VectorData old_data{DenseVector{old_row.data()}};
+        ASSERT_EQ(0, index->add(old_data, 99));
+        if (before_close == BeforeClose::kDumpFailed) {
           ASSERT_EQ(zvec::core::IndexError_CreateFile, index->train());
+        } else if (before_close == BeforeClose::kSwitchRejected) {
+          ASSERT_EQ(zvec::core::IndexError_NoReady,
+                    index->open(existing_path, {storage, false, true}));
+          ASSERT_FALSE(index->is_trained());
+          ASSERT_EQ(0, index->train());
+          SearchResult result;
+          ASSERT_EQ(0, index->search(old_data, query_param, &result));
+          ASSERT_EQ(1u, result.doc_list_.size());
+          EXPECT_EQ(99u, result.doc_list_[0].key());
         }
         ASSERT_EQ(0, index->close());
 
