@@ -300,8 +300,11 @@ if(_beam_baseline)
   set_source_files_properties(search_pool/beam.cc
     PROPERTIES COMPILE_OPTIONS "${_beam_baseline}")
 endif()
-# Without the BatchTopK NEON kernel, ARM queries keep main's scalar pool.
-if(ZVEC_TOPK_COMPILE_NEON AND ZVEC_BATCH_TOPK_HAVE_NEON)
+# The NEON beams have been measured only on Apple silicon Macs. Other ARM
+# targets, and builds without the BatchTopK NEON kernel, keep main's scalar
+# pool.
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND ZVEC_TOPK_COMPILE_NEON AND
+   ZVEC_BATCH_TOPK_HAVE_NEON)
   get_source_file_property(_flags topk/batch_topk_neon.cc COMPILE_FLAGS)
   if(NOT _flags)
     set(_flags "")
@@ -310,8 +313,9 @@ if(ZVEC_TOPK_COMPILE_NEON AND ZVEC_BATCH_TOPK_HAVE_NEON)
     PROPERTIES COMPILE_FLAGS "${_flags}")
   target_compile_definitions(zvec_beam_config INTERFACE ZVEC_BEAM_NEON=1)
 endif()
-# The same holds for each x86 ISA. Universal macOS builds have no BatchTopK
-# SIMD kernels, so neither of their slices uses the beams.
+# Without the BatchTopK kernel for an x86 ISA, its CPUs keep main's pools.
+# Universal macOS builds have no BatchTopK SIMD kernels, so neither of their
+# slices uses the beams.
 foreach(_isa AVX2 AVX512)
   string(TOLOWER "${_isa}" _lower)
   if(ZVEC_TOPK_TARGET_X86 AND ZVEC_BATCH_TOPK_HAVE_${_isa})
