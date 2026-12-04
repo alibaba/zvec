@@ -39,6 +39,12 @@ class CollectionSchema:
             One or more scalar field definitions. Defaults to None.
         vectors (Optional[Union[VectorSchema, list[VectorSchema]]], optional):
             One or more vector field definitions. Defaults to None.
+        max_doc_count_per_segment (Optional[int], optional):
+            Maximum number of documents per segment (an internal storage unit).
+            Adjust this advanced setting only if you understand the trade-offs.
+            Smaller segments allow more parallel search and may lower latency at
+            the cost of throughput. Larger segments may improve throughput but
+            take longer to index.
 
     Raises:
         TypeError: If `fields` or `vectors` are of unsupported types.
