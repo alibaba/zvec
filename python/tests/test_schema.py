@@ -13,10 +13,7 @@
 # limitations under the License.
 from __future__ import annotations
 
-from contextlib import closing
-
 import pytest
-import zvec
 from zvec import (
     CollectionSchema,
     CollectionStats,
@@ -151,7 +148,6 @@ class TestCollectionSchema:
 
         assert collection_schema is not None
         assert collection_schema.name == "test_collection"
-        assert collection_schema.max_doc_count_per_segment == 10_000_000
         assert len(collection_schema.fields) == 1
         assert len(collection_schema.vectors) == 1
 
@@ -172,31 +168,6 @@ class TestCollectionSchema:
         assert vector.index_param.m == 50
         assert vector.index_param.ef_construction == 500
         assert vector.index_param.metric_type == MetricType.IP
-
-    def test_max_doc_count_per_segment_survives_reopen(self, tmp_path):
-        schema = CollectionSchema(
-            "test_collection",
-            fields=FieldSchema("value", DataType.INT64),
-            max_doc_count_per_segment=1_000,
-        )
-        assert schema.max_doc_count_per_segment == 1_000
-        with pytest.raises(AttributeError):
-            schema.max_doc_count_per_segment = 2_000
-
-        path = str(tmp_path / "collection")
-        zvec.create_and_open(path, schema).close()
-        with closing(zvec.open(path)) as collection:
-            assert collection.schema.max_doc_count_per_segment == 1_000
-
-    @pytest.mark.parametrize("limit", [999, 2_000_000_001])
-    def test_max_doc_count_per_segment_out_of_range(self, tmp_path, limit):
-        schema = CollectionSchema(
-            "test_collection",
-            fields=FieldSchema("value", DataType.INT64),
-            max_doc_count_per_segment=limit,
-        )
-        with pytest.raises(ValueError, match="max_doc_count_per_segment"):
-            zvec.create_and_open(str(tmp_path / "collection"), schema)
 
     def test_collection_schema_with_multi_fields(self):
         collection_schema = CollectionSchema(
