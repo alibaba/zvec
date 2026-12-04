@@ -15,6 +15,7 @@
 #include "fts_run.h"
 #include <algorithm>
 #include <filesystem>
+#include <new>
 #include <rocksdb/env.h>
 #include "db/common/durable_file.h"
 #include "db/common/file_helper.h"
@@ -152,7 +153,7 @@ Result<FtsRun::Ptr> FtsRun::Write(
     uint32_t block_id, uint32_t parent_begin, size_t field_count,
     const OpenField &open_field, const FtsRetirementQueue::Pointer &retirement,
     const std::shared_ptr<FtsReadBudget> &read_budget,
-    const format::Identity &writer_id, uint64_t temporary_bytes) {
+    const format::Identity &writer_id, uint64_t temporary_bytes) try {
   if (!open_field) {
     return tl::make_unexpected(Status::InvalidArgument("Missing run source"));
   }
@@ -190,6 +191,9 @@ Result<FtsRun::Ptr> FtsRun::Write(
                                    std::move(field), writer, f);
       },
       retirement, read_budget, temporary_bytes);
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(
+      Status{StatusCode::RESOURCE_EXHAUSTED, "FTS encoder OOM"});
 }
 
 void FtsRun::BindField(format::FieldMetadata *field,

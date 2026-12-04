@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <new>
 #include <thread>
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
@@ -110,6 +111,18 @@ class FtsGenerationTest : public fts::FtsWorkspaceTest {
         mmap};
   }
 };
+
+TEST_F(FtsGenerationTest, RunEncoderReturnsAllocationFailure) {
+  auto run = fts::FtsRun::Write(
+      path_, true, 1, 1, 0, 1,
+      [](uint32_t) -> Result<fts::FtsRun::FieldSources> {
+        throw std::bad_alloc{};
+      },
+      fts::FtsRetirementQueue::Create(),
+      std::make_shared<fts::FtsReadBudget>(4u << 20));
+  ASSERT_FALSE(run);
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, run.error().code());
+}
 
 TEST_F(FtsGenerationTest, RunDiskChargeFollowsPinsAndFailedDeletion) {
   bool allow_remove = false;
