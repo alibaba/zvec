@@ -34,23 +34,16 @@ unsigned first_greater(const float *keys, float32x4_t key) {
       vorrq_u32(vcleq_f32(vld1q_f32(keys), key), vld1q_u32(lanes)));
 }
 
-// A full pool admits distances below its worst. Until then any number fits.
-template <bool Full>
-uint32x4_t admitted(float32x4_t values, float32x4_t bound) {
-  if constexpr (Full) {
-    return vcltq_f32(values, bound);
-  } else {
-    return vceqq_f32(values, values);
-  }
-}
-
+// A full pool admits distances below its worst, which also rejects NaN. Until
+// then every distance fits.
 template <bool Full>
 unsigned qualifying_lanes(const float *scores, unsigned count, float cutoff) {
+  if constexpr (!Full) return (1u << count) - 1;
   const float32x4_t bound = vdupq_n_f32(cutoff);
   if (count > kLanes) {
-    const uint32x4_t first = admitted<Full>(vld1q_f32(scores), bound);
+    const uint32x4_t first = vcltq_f32(vld1q_f32(scores), bound);
     const uint32x4_t last =
-        admitted<Full>(vld1q_f32(scores + count - kLanes), bound);
+        vcltq_f32(vld1q_f32(scores + count - kLanes), bound);
     const uint16x8_t hits =
         vuzp1q_u16(vreinterpretq_u16_u32(first), vreinterpretq_u16_u32(last));
     constexpr uint8_t bits[] = {1, 2, 4, 8, 16, 32, 64, 128};
@@ -58,13 +51,10 @@ unsigned qualifying_lanes(const float *scores, unsigned count, float cutoff) {
     // Short packets overlap the two loads. Keep one bit per original lane.
     return (mask & 15u) | ((mask >> 4) << (count - kLanes));
   }
-  if (count == kLanes)
-    return lane_mask(admitted<Full>(vld1q_f32(scores), bound));
+  if (count == kLanes) return lane_mask(vcltq_f32(vld1q_f32(scores), bound));
   unsigned mask = 0;
-  for (unsigned i = 0; i < count; ++i) {
-    const bool admit = Full ? scores[i] < cutoff : !std::isnan(scores[i]);
-    mask |= static_cast<unsigned>(admit) << i;
-  }
+  for (unsigned i = 0; i < count; ++i)
+    mask |= static_cast<unsigned>(scores[i] < cutoff) << i;
   return mask;
 }
 
@@ -112,11 +102,13 @@ void FlatBeamNeon::insert_qualified(uint32_t id, float score) {
 void FlatBeamNeon::push_filtered_block(const float *scores, const uint32_t *ids,
                                        int32_t count) {
   if (!capacity()) return;
-  const auto insert = [&](unsigned mask, unsigned n) {
+  const auto insert = [&](unsigned mask, unsigned n, bool filling) {
     while (mask) {
       const unsigned lane = ailego_ctz32(mask);
       mask &= mask - 1;
-      insert_qualified(ids[lane], scores[lane]);
+      // The fill phase inserts NaN as +infinity.
+      insert_qualified(ids[lane],
+                       filling ? nan_as_infinity(scores[lane]) : scores[lane]);
     }
     scores += n;
     ids += n;
@@ -125,11 +117,11 @@ void FlatBeamNeon::push_filtered_block(const float *scores, const uint32_t *ids,
   // The pool never shrinks. Once full it admits only scores below its worst.
   while (count > 0 && !full()) {
     const unsigned n = std::min<unsigned>(count, 2 * kLanes);
-    insert(qualifying_lanes<false>(scores, n, 0.0f), n);
+    insert(qualifying_lanes<false>(scores, n, 0.0f), n, true);
   }
   while (count > 0) {
     const unsigned n = std::min<unsigned>(count, 2 * kLanes);
-    insert(qualifying_lanes<true>(scores, n, top_dist()), n);
+    insert(qualifying_lanes<true>(scores, n, top_dist()), n, false);
   }
 }
 
@@ -196,7 +188,9 @@ int32_t BlockBeamNeon::push_packets(const float *scores, const uint32_t *ids,
       do {
         const unsigned lane = first + ailego_ctz32(mask);
         mask &= mask - 1;
-        insert_in_leaf(ids[lane], scores[lane]);
+        // The fill phase inserts NaN as +infinity.
+        insert_in_leaf(ids[lane],
+                       Full ? scores[lane] : nan_as_infinity(scores[lane]));
       } while (mask);
       if (size_ > capacity_) trim_tail();
     }

@@ -43,9 +43,9 @@ class ReferencePool {
   explicit ReferencePool(size_t capacity) : capacity_(capacity) {}
 
   // Matches LinearPool: equal scores keep their insertion order, so a full
-  // pool drops a score equal to its worst.
+  // pool drops a score equal to its worst. A NaN score counts as +infinity.
   void insert(uint32_t id, float score) {
-    if (std::isnan(score)) return;
+    if (std::isnan(score)) score = std::numeric_limits<float>::infinity();
     auto pos = std::upper_bound(
         rows_.begin(), rows_.end(), score,
         [](float key, const Candidate &row) { return key < row.score; });
@@ -111,7 +111,7 @@ void check_pool(Pool &pool, std::initializer_list<int> capacities, Push push) {
     for (int round = 0; round < rounds; ++round) {
       SCOPED_TRACE(round);
       // After some pops, exercise input-window boundaries, the scalar
-      // single-candidate entry point and tails on 4- and 8-lane SIMD.
+      // single-candidate entry point and tails on 4- and 16-lane SIMD.
       constexpr size_t batch_sizes[] = {129, 256, 257, 1, 3, 4, 5, 7, 8, 9};
       const size_t count = round >= 8 && round < 18
                                ? batch_sizes[round - 8]

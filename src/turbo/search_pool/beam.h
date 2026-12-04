@@ -40,18 +40,21 @@ namespace zvec::turbo {
 // https://github.com/VectorDB-NTU/RaBitQ-Library/blob/de793e8a978a51a7031efefe96573043e8251bb7/include/rabitqlib/index/detail/buffer.hpp
 //
 // Both layouts retain expanded records. Equal distances behave as in
-// LinearPool and BlockHeap: they keep their insertion order, and a full pool
-// rejects a distance equal to its worst. NaN distances are dropped, while
-// infinities are ordinary distances. Unused lanes hold NaN, which no ordered
-// comparison places before a candidate.
+// LinearPool: they keep their insertion order, and a full pool rejects a
+// distance equal to its worst. A NaN distance counts as +infinity, so a pool
+// that is still filling keeps it after every finite distance and a full pool
+// rejects it. Lanes that never held a record contain NaN, which no ordered
+// comparison places before a candidate. In a full FlatBeam the lanes past its
+// capacity hold evicted records, which are never below the worst retained one.
 template <typename Derived>
 class BeamOperations {
  public:
   void push_block(const float *scores, const uint32_t *ids, int32_t count) {
     Derived &pool = static_cast<Derived &>(*this);
     if (count == 1) {
-      if (pool.capacity() && pool.admits(*scores)) {
-        pool.insert_qualified(*ids, *scores);
+      const float score = nan_as_infinity(*scores);
+      if (pool.capacity() && pool.admits(score)) {
+        pool.insert_qualified(*ids, score);
       }
     } else {
       pool.push_filtered_block(scores, ids, count);
@@ -63,6 +66,11 @@ class BeamOperations {
     const uint32_t id = pool.pop();
     if (next) *next = pool.has_next() ? pool.next_id() : UINT32_MAX;
     return id;
+  }
+
+ protected:
+  static float nan_as_infinity(float score) {
+    return std::isnan(score) ? std::numeric_limits<float>::infinity() : score;
   }
 };
 
@@ -120,8 +128,9 @@ class FlatBeamStorage {
   float top_dist() const {
     return state_.storage->scores[state_.capacity - 1];
   }
+  // The score must not be NaN.
   bool admits(float score) const {
-    return full() ? score < top_dist() : !std::isnan(score);
+    return !full() || score < top_dist();
   }
   // The SIMD rows have their own alignment so contexts embedding this pool
   // retain their natural alignment. Reuse the allocation between queries.
@@ -140,6 +149,8 @@ class BlockBeamStorage {
  protected:
   static constexpr unsigned kWidth = 16;
   static constexpr unsigned kGroupedLookupMinCapacity = 1024;
+  // Leaves per directory group, which is also the SIMD width of a group lookup.
+  static constexpr unsigned kDirectoryWidth = DirectoryWidth;
   static constexpr float kUnused = std::numeric_limits<float>::quiet_NaN();
 
   struct Block {
@@ -205,8 +216,9 @@ class BlockBeamStorage {
   float top_dist() const {
     return maxima_[count_ - 1];
   }
+  // The score must not be NaN.
   bool admits(float score) const {
-    return full() ? score < top_dist() : !std::isnan(score);
+    return !full() || score < top_dist();
   }
   void record_insert(Block &b, unsigned index, unsigned hole, float score) {
     const unsigned before = b.pending & (hole - 1);

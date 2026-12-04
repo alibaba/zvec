@@ -17,6 +17,7 @@
 #include <random>
 #include <type_traits>
 #include <typeinfo>
+#include <utility>
 #include <vector>
 #include <ailego/internal/cpu_features.h>
 #include <gtest/gtest.h>
@@ -123,21 +124,29 @@ TEST(SearchHeap, SelectsAndExecutesPoolAtWindowBoundaries) {
   check(98305, fallback);
 }
 
+// Whether this build and CPU select a graph beam for the window.
+bool SelectsBeam(size_t capacity) {
+  SearchHeap heap;
+  heap.reset_pool(capacity, 32);
+  bool beam = false;
+  heap.dispatch([&](auto &pool) {
+    using Pool = std::decay_t<decltype(pool)>;
+    beam = std::is_base_of_v<turbo::BeamOperations<Pool>, Pool>;
+  });
+  return beam;
+}
+
 // Equal distances must not change the expansion order or results relative to
-// LinearPool. BlockHeap is excluded because it sorts wide batches unstably.
+// LinearPool. A NaN distance must behave as +infinity does in LinearPool.
 TEST(SearchHeap, GraphPoolsMatchLinearPoolOnEqualDistances) {
+  if (!SelectsBeam(1)) GTEST_SKIP() << "No graph beam on this build and CPU";
   constexpr float kInfinity = std::numeric_limits<float>::infinity();
   std::mt19937 rng(962);
   for (size_t capacity : {1, 2, 7, 16, 17, 64, 65, 128, 129, 1024, 4096}) {
     SCOPED_TRACE(capacity);
+    ASSERT_TRUE(SelectsBeam(capacity));
     SearchHeap heap;
     heap.reset_pool(capacity, 32);
-    bool comparable = true;
-    heap.dispatch([&](auto &pool) {
-      using Pool = std::decay_t<decltype(pool)>;
-      comparable = !std::is_same_v<Pool, BlockHeap>;
-    });
-    if (!comparable) continue;
 
     LinearPool<float> expected;
     expected.reset(static_cast<int32_t>(capacity), 32);
@@ -147,16 +156,18 @@ TEST(SearchHeap, GraphPoolsMatchLinearPoolOnEqualDistances) {
       SCOPED_TRACE(round);
       // Few distinct values, both zeros and infinity produce many ties.
       const size_t count = 1 + rng() % 32;
-      std::vector<float> scores(count);
+      std::vector<float> scores(count), reference(count);
       std::vector<uint32_t> ids(count);
       for (size_t i = 0; i < count; ++i) {
         ids[i] = next_id++;
         const uint32_t pick = rng() % 40;
         scores[i] = pick == 0   ? -0.0f
                     : pick == 1 ? kInfinity
+                    : pick == 2 ? std::numeric_limits<float>::quiet_NaN()
                                 : static_cast<float>(pick % 24);
+        reference[i] = std::isnan(scores[i]) ? kInfinity : scores[i];
       }
-      expected.push_block(scores.data(), ids.data(),
+      expected.push_block(reference.data(), ids.data(),
                           static_cast<int32_t>(count));
       heap.dispatch([&](auto &pool) {
         using Pool = std::decay_t<decltype(pool)>;
@@ -195,6 +206,46 @@ TEST(SearchHeap, GraphPoolsMatchLinearPoolOnEqualDistances) {
         EXPECT_FALSE(pool.has_next());
       }
     });
+  }
+}
+
+// HNSW seeds layer 0 with only its entry point. A NaN entry distance must not
+// leave the pool empty, or the search would return nothing.
+TEST(SearchHeap, GraphPoolsExpandNaNEntryPoint) {
+  if (!SelectsBeam(1)) GTEST_SKIP() << "No graph beam on this build and CPU";
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const uint32_t entry = 7;
+  for (size_t capacity : {1, 64, 129}) {
+    SCOPED_TRACE(capacity);
+    SearchHeap heap;
+    heap.reset_pool(capacity, 32);
+    heap.dispatch([&](auto &pool) {
+      using Pool = std::decay_t<decltype(pool)>;
+      if constexpr (!std::is_same_v<Pool, SearchHeap::TopkHeap>) {
+        pool.push_block(&nan, &entry, 1);
+        ASSERT_TRUE(pool.has_next());
+        EXPECT_EQ(entry, static_cast<uint32_t>(pool.pop()));
+        // A neighbor closer than the NaN entry sorts before it.
+        const uint32_t neighbor = 8;
+        const float distance = 1.0f;
+        pool.push_block(&distance, &neighbor, 1);
+      }
+    });
+    std::vector<std::pair<uint32_t, float>> exported;
+    heap.for_each_sorted(capacity, [&](uint32_t id, float score) {
+      exported.emplace_back(id, score);
+      return true;
+    });
+    if (capacity == 1) {
+      // A full single-slot pool keeps the finite neighbor.
+      ASSERT_EQ(1U, exported.size());
+      EXPECT_EQ(8U, exported[0].first);
+    } else {
+      ASSERT_EQ(2U, exported.size());
+      EXPECT_EQ(8U, exported[0].first);
+      EXPECT_EQ(7U, exported[1].first);
+      EXPECT_EQ(std::numeric_limits<float>::infinity(), exported[1].second);
+    }
   }
 }
 

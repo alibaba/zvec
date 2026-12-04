@@ -55,17 +55,25 @@ void FlatBeam::insert_qualified(uint32_t id, float score) {
 }
 
 namespace {
-// A full pool admits distances below its worst. Until then any number fits.
+// A full pool admits distances below its worst, which also rejects NaN. Until
+// then every distance fits.
 template <bool Full>
 inline unsigned qualifying_lanes(const float *scores, unsigned count,
                                  __m512 bound) {
   const __mmask16 valid = static_cast<__mmask16>((1u << count) - 1);
-  const __m512 values = _mm512_maskz_loadu_ps(valid, scores);
   if constexpr (Full) {
-    return _mm512_mask_cmp_ps_mask(valid, values, bound, _CMP_LT_OQ);
+    return _mm512_mask_cmp_ps_mask(valid, _mm512_maskz_loadu_ps(valid, scores),
+                                   bound, _CMP_LT_OQ);
   } else {
-    return _mm512_mask_cmp_ps_mask(valid, values, values, _CMP_ORD_Q);
+    return valid;
   }
+}
+
+// The fill phase inserts NaN as +infinity.
+inline __m512 nan_lanes_as_infinity(__m512 values) {
+  const __mmask16 nan = _mm512_cmp_ps_mask(values, values, _CMP_UNORD_Q);
+  return _mm512_mask_mov_ps(
+      values, nan, _mm512_set1_ps(std::numeric_limits<float>::infinity()));
 }
 
 // The group index stays constant at each expansion so the compiler can keep
@@ -133,9 +141,10 @@ void FlatBeam::push_registers(const float *scores, const uint32_t *ids,
     while (mask) {
       const unsigned lane = ailego_ctz32(mask);
       mask &= mask - 1;
-      cursor = std::min(cursor, insert_group<0, Groups>(
-                                    values, keys, _mm512_set1_ps(scores[lane]),
-                                    _mm512_set1_epi32(ids[lane])));
+      const float score = Full ? scores[lane] : nan_as_infinity(scores[lane]);
+      cursor = std::min(
+          cursor, insert_group<0, Groups>(values, keys, _mm512_set1_ps(score),
+                                          _mm512_set1_epi32(ids[lane])));
     }
     scores += n;
     ids += n;
@@ -194,12 +203,13 @@ unsigned BlockBeam::find_block(float score) const {
   // Find the first block whose maximum exceeds the score. The last block also
   // receives scores no less than every existing key.
   unsigned first_group = 0;
-  unsigned groups = (count_ + kWidth - 1) / kWidth;
-  const unsigned limit = capacity_ >= kGroupedLookupMinCapacity ? kWidth : 1;
+  unsigned groups = (count_ + kDirectoryWidth - 1) / kDirectoryWidth;
+  const unsigned limit =
+      capacity_ >= kGroupedLookupMinCapacity ? kDirectoryWidth : 1;
   while (groups > limit) {
     const unsigned half = groups / 2;
     groups -= half;
-    if (maxima_[(first_group + half) * kWidth - 1] <= score) {
+    if (maxima_[(first_group + half) * kDirectoryWidth - 1] <= score) {
       first_group += half;
     }
   }
@@ -212,7 +222,7 @@ unsigned BlockBeam::find_block(float score) const {
         _mm512_cmp_ps_mask(keys, _mm512_set1_ps(score), _CMP_LE_OQ) & valid;
     first_group += ailego_ctz32(~lower);
   }
-  const unsigned first = first_group * kWidth;
+  const unsigned first = first_group * kDirectoryWidth;
   const __m512 maxima = _mm512_loadu_ps(maxima_.data() + first);
   const unsigned lower =
       _mm512_cmp_ps_mask(maxima, _mm512_set1_ps(score), _CMP_LE_OQ);
@@ -262,13 +272,14 @@ int32_t BlockBeam::push_packets(const float *scores, const uint32_t *ids,
     }
     const unsigned width = std::min<int32_t>(kWidth, count - first);
     const __mmask16 live = static_cast<__mmask16>((1u << width) - 1);
-    const __m512 distances = _mm512_maskz_loadu_ps(live, scores + first);
+    __m512 distances = _mm512_maskz_loadu_ps(live, scores + first);
     unsigned mask;
     if constexpr (Full) {
       mask = _mm512_mask_cmp_ps_mask(live, distances,
                                      _mm512_set1_ps(top_dist()), _CMP_LT_OQ);
     } else {
-      mask = _mm512_mask_cmp_ps_mask(live, distances, distances, _CMP_ORD_Q);
+      distances = nan_lanes_as_infinity(distances);
+      mask = live;
     }
     if (mask) {
       // No pop or export observes this packet before the cutoff is restored.
@@ -278,7 +289,8 @@ int32_t BlockBeam::push_packets(const float *scores, const uint32_t *ids,
       if (admitted < 3) {
         do {
           const unsigned lane = ailego_ctz32(mask);
-          const float score = scores[first + lane];
+          const float score = Full ? scores[first + lane]
+                                   : nan_as_infinity(scores[first + lane]);
           insert_at(insert_slot(score), ids[first + lane], score);
           mask &= mask - 1;
         } while (mask);
