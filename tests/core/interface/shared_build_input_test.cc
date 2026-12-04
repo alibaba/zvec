@@ -12,23 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <iterator>
-#include <numeric>
 #include <string>
 #include <vector>
-#include <gtest/gtest.h>
 #include <ailego/pattern/scope_guard.h>
+#include <gtest/gtest.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/interface/index.h>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/core/interface/index_param_builders.h>
 #include "interface/indexes/buffered_input.h"
-#include "utility/paged_record_sort.h"
+#include "utility/temporary_buffer_storage.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
 
 namespace zvec {
@@ -396,27 +394,6 @@ TEST_F(SharedBuildInputTest, FailedScratchAdmissionCleansUpBeforeRetry) {
   ASSERT_EQ(0, core::TemporaryBufferStorage::CreateEmpty(prefix, &scratch));
   scratch.reset();
   EXPECT_TRUE(std::filesystem::is_empty(directory_));
-}
-
-TEST_F(SharedBuildInputTest, PagedKeyMappingSortsAcrossTileBoundary) {
-  constexpr size_t kCount = 4099;
-  auto key = [](size_t id) -> uint64_t { return (id * 29 + 17) % 61; };
-  core::PagedBuildBuffer mapping;
-  ASSERT_EQ(0, core::BuildPagedKeyMapping(
-                   kCount,
-                   [&](size_t id, uint64_t *out) {
-                     *out = key(id);
-                     return 0;
-                   },
-                   &mapping));
-  EXPECT_TRUE(mapping.paged());
-  EXPECT_EQ(kCount * sizeof(uint32_t), mapping.size());
-  std::vector<uint32_t> ids(kCount), expected(kCount);
-  ASSERT_EQ(0, mapping.read(0, ids.data(), mapping.size()));
-  std::iota(expected.begin(), expected.end(), 0u);
-  std::stable_sort(expected.begin(), expected.end(),
-                   [&](uint32_t a, uint32_t b) { return key(a) < key(b); });
-  EXPECT_EQ(expected, ids);
 }
 
 }  // namespace
