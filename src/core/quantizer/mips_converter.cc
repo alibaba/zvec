@@ -561,44 +561,35 @@ class MipsConverter : public IndexConverter {
       return IndexError_Runtime;
     }
 
-    size_t dim = holder->dimension();
-    switch (holder->data_type()) {
-      case IndexMeta::DataType::DT_FP16:
-        for (; iter->is_valid(); iter->next()) {
-          float score = 0.0f;
-          turbo::Norm2Matrix<ailego::Float16, 1>::Compute(
-              reinterpret_cast<const ailego::Float16 *>(iter->data()), dim,
-              &score);
-
-          if (score > l2_norm_) {
-            l2_norm_ = score;
-            if (l2_norm_ < 1.0 && l2_norm_ > u_value_) {
-              u_value_ = l2_norm_;
-            }
-          }
-          (*stats_.mutable_trained_count())++;
-        }
-        break;
-
-      case IndexMeta::DataType::DT_FP32:
-        for (; iter->is_valid(); iter->next()) {
-          float score = 0.0f;
-          turbo::Norm2Matrix<float, 1>::Compute(
-              reinterpret_cast<const float *>(iter->data()), dim, &score);
-
-          if (score > l2_norm_) {
-            l2_norm_ = score;
-            if (l2_norm_ < 1.0 && l2_norm_ > u_value_) {
-              u_value_ = l2_norm_;
-            }
-          }
-          (*stats_.mutable_trained_count())++;
-        }
-        break;
-
-      default:
-        return IndexError_Mismatch;
+    const auto type = holder->data_type();
+    if (type != IndexMeta::DT_FP16 && type != IndexMeta::DT_FP32)
+      return IndexError_Mismatch;
+    const size_t dim = holder->dimension();
+    float l2_norm = l2_norm_;
+    float u_value = u_value_;
+    size_t trained_count = 0;
+    for (; iter->is_valid(); iter->next()) {
+      const void *row = iter->data();
+      if (int ret = iter->status()) return ret;
+      if (!row) return IndexError_ReadData;
+      float score = 0.0f;
+      if (type == IndexMeta::DT_FP16) {
+        turbo::Norm2Matrix<ailego::Float16, 1>::Compute(
+            static_cast<const ailego::Float16 *>(row), dim, &score);
+      } else {
+        turbo::Norm2Matrix<float, 1>::Compute(static_cast<const float *>(row),
+                                              dim, &score);
+      }
+      if (score > l2_norm) {
+        l2_norm = score;
+        if (l2_norm < 1.0 && l2_norm > u_value) u_value = l2_norm;
+      }
+      ++trained_count;
     }
+    if (int ret = iter->status()) return ret;
+    l2_norm_ = l2_norm;
+    u_value_ = u_value;
+    *stats_.mutable_trained_count() += trained_count;
 
     // Setting of MIPS Reformer
     ailego::Params reformer_params;

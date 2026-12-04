@@ -43,6 +43,8 @@ class Quantizer;
 
 namespace zvec::core_interface {
 
+class BufferedInput;
+
 class ZVEC_CORE_API IndexFactory;
 
 struct DenseVector {
@@ -283,12 +285,28 @@ class ZVEC_CORE_API Index {
   };
 
  private:
+  bool restore_before_open_{false};
+
   struct DiskAnnContextRegistry;
   struct ThreadDiskAnnContexts;
   static ThreadDiskAnnContexts &thread_diskann_contexts();
   std::shared_ptr<DiskAnnContextRegistry> diskann_contexts_;
 
  protected:
+  int reset_build_pipeline(const BaseIndexParam &param);
+  virtual void release_build_input() {}
+
+  // Reinitialize after abandoning a build or cleaning up the
+  // dedicated IVF RaBitQ streamer.
+  template <typename Param>
+  int restore_build_pipeline(const Param &param) {
+    if (!restore_before_open_) return 0;
+    const Param config(param);
+    const int ret = reset_build_pipeline(config);
+    if (ret == 0) restore_before_open_ = false;
+    return ret;
+  }
+
   bool is_trained_{false};
   // Trained streaming quantizers open their empty target after merge training.
   bool pending_quantizer_training_{false};
@@ -310,6 +328,9 @@ class ZVEC_CORE_API Index {
 
   size_t context_index_{std::numeric_limits<size_t>::max()};
   core::IndexStorage::Pointer storage_{};
+  // Direct add() inputs are owned by the target pending a successful build.
+  std::shared_ptr<BufferedInput> buffered_input_{};
+  core::IndexHolder::Pointer holder_{};
 
   bool is_open_{false};
   bool is_sparse_{false};
@@ -387,6 +408,10 @@ class ZVEC_CORE_API IVFIndex : public Index {
   IVFIndex() = default;
 
  protected:
+  void release_build_input() override {
+    decltype(doc_cache_)().swap(doc_cache_);
+  }
+
   int create_and_init_converter_reformer(
       const QuantizerParam &param, const BaseIndexParam &index_param) override;
   int create_and_init_streamer(const BaseIndexParam &param) override;
@@ -415,8 +440,7 @@ class ZVEC_CORE_API IVFIndex : public Index {
   int generate_holder();
 
  private:
-  int load_streamer();
-  int restore_legacy_pipeline();
+  int load_streamer(const core::IndexStorage::Pointer &storage);
 
   std::shared_ptr<zvec::turbo::Quantizer> ivf_quantizer_{};
 
@@ -429,7 +453,6 @@ class ZVEC_CORE_API IVFIndex : public Index {
   IVFIndexParam param_{};
   std::mutex mutex_{};
   std::vector<std::pair<uint64_t, std::string>> doc_cache_;
-  core::IndexHolder::Pointer holder_{};
   std::string file_path_;
 };
 
@@ -522,6 +545,10 @@ class ZVEC_CORE_API IVFRabitqIndex : public Index {
   IVFRabitqIndex() = default;
 
  protected:
+  void release_build_input() override {
+    decltype(doc_cache_)().swap(doc_cache_);
+  }
+
   int create_and_init_streamer(const BaseIndexParam &param) override;
 
   int _prepare_for_search(const VectorData &query,
@@ -539,10 +566,12 @@ class ZVEC_CORE_API IVFRabitqIndex : public Index {
   int generate_holder();
 
  private:
+  enum class BuildStage { kCollecting, kTrained, kBuilt, kDumped };
+  int reset_builder();
+  [[maybe_unused]] BuildStage build_stage_{BuildStage::kCollecting};
   IVFRabitqIndexParam param_{};
   std::mutex mutex_{};
   std::vector<std::pair<uint64_t, std::string>> doc_cache_;
-  core::IndexHolder::Pointer holder_{};
   std::string file_path_;
 };
 
@@ -551,6 +580,10 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
   DiskAnnIndex() = default;
 
  protected:
+  void release_build_input() override {
+    decltype(doc_cache_)().swap(doc_cache_);
+  }
+
   int create_and_init_streamer(const BaseIndexParam &param) override;
 
   int _prepare_for_search(const VectorData &query,
@@ -578,7 +611,6 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
   DiskAnnIndexParam param_{};
   std::mutex mutex_{};
   std::vector<std::pair<uint64_t, std::string>> doc_cache_;
-  core::IndexHolder::Pointer holder_{};
   std::string file_path_;
 };
 

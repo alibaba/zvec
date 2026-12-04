@@ -112,10 +112,41 @@ class TrainerTestHolder : public MultiPassIndexHolder<IndexMeta::DT_FP32> {
   }
   IndexHolder::Iterator::Pointer create_iterator() override {
     ++iterator_calls;
-    return MultiPassIndexHolder::create_iterator();
+    auto source = MultiPassIndexHolder::create_iterator();
+    if (failed_row == std::numeric_limits<size_t>::max()) return source;
+    return std::make_unique<ReadErrorIterator>(std::move(source), failed_row);
   }
   size_t reported_count{16};
   size_t iterator_calls{0};
+  size_t failed_row{std::numeric_limits<size_t>::max()};
+
+ private:
+  class ReadErrorIterator : public IndexHolder::Iterator {
+   public:
+    ReadErrorIterator(Pointer source, size_t failed_row)
+        : source_(std::move(source)), failed_row_(failed_row) {}
+    const void *data() const override {
+      return source_->data();
+    }
+    bool is_valid() const override {
+      return status() == 0 && source_->is_valid();
+    }
+    int status() const override {
+      return row_ == failed_row_ ? IndexError_ReadData : 0;
+    }
+    uint64_t key() const override {
+      return source_->key();
+    }
+    void next() override {
+      ++row_;
+      source_->next();
+    }
+
+   private:
+    Pointer source_;
+    const size_t failed_row_;
+    size_t row_{0};
+  };
 };
 
 class StratifiedTrainerInputTest : public ::testing::Test {
@@ -181,6 +212,24 @@ TEST_F(StratifiedTrainerInputTest, SamplingKeepsTheReservoirSequence) {
       float value = 0.0f;
       std::memcpy(&value, expected.element(i), sizeof(value));
       EXPECT_FLOAT_EQ(value, calls.values[i]);
+    }
+  }
+}
+
+TEST_F(StratifiedTrainerInputTest, MaterializationPropagatesReadErrors) {
+  for (uint32_t sample_count : {0u, 4u}) {
+    for (size_t failed_row : {0u, 15u}) {
+      SCOPED_TRACE(sample_count);
+      SCOPED_TRACE(failed_row);
+      calls = {};
+      auto trainer = make_trainer(sample_count);
+      ASSERT_NE(nullptr, trainer);
+      auto holder = std::make_shared<TrainerTestHolder>();
+      holder->reported_count = std::numeric_limits<size_t>::max();
+      holder->failed_row = failed_row;
+      EXPECT_EQ(IndexError_ReadData, trainer->train(threads, holder));
+      EXPECT_EQ(0u, calls.mount_calls);
+      EXPECT_EQ(0u, trainer->stats().trained_count());
     }
   }
 }

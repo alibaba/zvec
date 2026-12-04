@@ -25,6 +25,7 @@
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_storage.h>
 #include <zvec/core/interface/index.h>
+#include "indexes/buffered_input.h"
 #include "mixed_reducer/mixed_reducer_params.h"
 #include "utility/utility_params.h"
 
@@ -308,6 +309,7 @@ bool Index::is_trained() const {
 }
 
 uint32_t Index::get_doc_count() const {
+  if (buffered_input_ && !is_trained_) return buffered_input_->count();
   if (pending_quantizer_training_) return 0;
   if (streamer_ == nullptr) {
     return -1;
@@ -323,7 +325,10 @@ core::IndexStreamer::Pointer Index::index_searcher() {
 }
 
 core::IndexProvider::Pointer Index::create_index_provider() const {
-  if (pending_quantizer_training_) return nullptr;
+  if (!is_open_ || !streamer_ || pending_quantizer_training_ ||
+      (buffered_input_ && !is_trained_)) {
+    return nullptr;
+  }
   return streamer_->create_provider();
 }
 
@@ -740,19 +745,37 @@ int Index::open(const std::string &file_path, StorageOptions storage_options) {
   return 0;
 }
 
+int Index::reset_build_pipeline(const BaseIndexParam &param) {
+  builder_.reset();
+  streamer_.reset();
+  converter_.reset();
+  reformer_.reset();
+  metric_.reset();
+  turbo_quantizer_.reset();
+  pending_quantizer_training_ = false;
+  proxima_index_meta_.clear();
+  proxima_index_params_.clear();
+  return init(param);
+}
+
 int Index::close() {
   if (!is_open_) {
     LOG_ERROR("Index is not open");
     return core::IndexError_Runtime;
   }
 
-  if (!is_read_only_ && !pending_quantizer_training_) {
+  const bool abandon_build =
+      !is_trained_ &&
+      (buffered_input_ || param_.index_type == IndexType::kIVF ||
+       param_.index_type == IndexType::kIVFRabitq ||
+       param_.index_type == IndexType::kDiskAnn);
+  if (!is_read_only_ && !pending_quantizer_training_ && !abandon_build) {
     if (ailego_unlikely(flush() != 0)) {
       LOG_ERROR("Failed to cleanup streamer");
       return core::IndexError_Runtime;
     }
   }
-  if (ailego_unlikely(streamer_->cleanup() != 0)) {
+  if (streamer_ && ailego_unlikely(streamer_->cleanup() != 0)) {
     LOG_ERROR("Failed to cleanup streamer");
     return core::IndexError_Runtime;
   }
@@ -768,10 +791,21 @@ int Index::close() {
     std::lock_guard<std::mutex> lock(diskann_contexts_->mutex);
     diskann_contexts_->idle.clear();
   }
-  if (ailego_unlikely(storage_->close() != 0)) {
+  if (storage_ && ailego_unlikely(storage_->close() != 0)) {
     LOG_ERROR("Failed to close storage");
     return core::IndexError_Runtime;
   }
+  if (abandon_build) {
+    builder_.reset();
+    converter_.reset();
+    holder_.reset();
+    release_build_input();
+    if (buffered_input_) buffered_input_->clear();
+    buffered_input_.reset();
+    restore_before_open_ = true;
+  }
+  // The dedicated streamer returns to its uninitialized state on cleanup.
+  if (param_.index_type == IndexType::kIVFRabitq) restore_before_open_ = true;
   is_open_ = false;
   return 0;
 }
@@ -787,6 +821,7 @@ int Index::flush() {
     LOG_ERROR("Cannot flush read-only index");
     return core::IndexError_Runtime;
   }
+  if (buffered_input_ && !is_trained_) return buffered_input_->flush();
   if (ailego_unlikely(streamer_->flush(0) != 0)) {
     LOG_ERROR("Failed to flush streamer");
     return core::IndexError_Runtime;
@@ -1573,7 +1608,7 @@ int Index::_sparse_search(const VectorData &vector_data,
 
 
 int Index::merge(const std::vector<Index::Pointer> &indexes,
-                 const IndexFilter &filter, const MergeOptions &options) {
+                 const IndexFilter &filter, const MergeOptions &options) try {
   if (!is_open_ || is_read_only_) {
     LOG_ERROR("Cannot merge into an index that is closed or read-only");
     return core::IndexError_Runtime;
@@ -1586,7 +1621,12 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     return core::IndexError_Unsupported;
   }
   for (const auto &index : indexes) {
-    if (index && index->param_.index_type == IndexType::kFlat &&
+    if (!index) return core::IndexError_InvalidArgument;
+    if (!index->is_open_ || !index->streamer_ ||
+        (index->buffered_input_ && !index->is_trained_)) {
+      return core::IndexError_NoReady;
+    }
+    if (index->param_.index_type == IndexType::kFlat &&
         index->param_.use_external_vector) {
       return core::IndexError_Unsupported;
     }
@@ -1618,7 +1658,14 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
         static_cast<uint32_t>(local_thread_pool->count());
   }
 
+  const bool prefer_ordinal_input =
+      storage_ &&
+      (storage_->name() == "BufferStorage" ||
+       storage_->name() == "BufferReadStorage") &&
+      ailego::MemoryLimitPool::get_instance().capacity() != 0;
   ailego::Params reducer_params;
+  reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT,
+                     prefer_ordinal_input);
   reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_ENABLE_PK_REWRITE,
                      true);
   reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_NUM_OF_ADD_THREADS,
@@ -1708,12 +1755,14 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
       return core::IndexError_Runtime;
     }
   }
-  if (reducer->reduce(filter) != 0) {
-    LOG_ERROR("Failed to reduce");
-    return core::IndexError_Runtime;
+  if (const int ret = reducer->reduce(filter); ret != 0) {
+    LOG_ERROR("Failed to reduce, ret=%d: %s", ret, core::IndexError::What(ret));
+    return ret;
   }
   is_trained_ = true;
   return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int Index::_get_coarse_search_topk(

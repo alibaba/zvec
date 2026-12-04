@@ -879,6 +879,13 @@ class IndexStorage : public IndexModule {
   virtual bool automatic_warmup_enabled() const {
     return false;
   }
+
+ private:
+  friend class TemporaryBufferStorage;
+  // The owner of an exclusively created scratch directory can discard its data.
+  virtual int open_temporary(const std::string &) {
+    return IndexError_Unsupported;
+  }
 };
 
 }  // namespace core

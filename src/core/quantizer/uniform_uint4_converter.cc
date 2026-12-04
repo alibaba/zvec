@@ -205,6 +205,7 @@ class UniformUint4Converter : public IndexConverter {
         size_t actual_records = 0;
         for (; iter->is_valid(); iter->next(), ++actual_records) {
           const void *record = iter->data();
+          if (int status = iter->status(); status != 0) return status;
           if (!record || !iter->is_valid()) {
             return IndexError_ReadData;
           }
@@ -223,6 +224,7 @@ class UniformUint4Converter : public IndexConverter {
             if ((key & prefix_mask) == upper.prefix) ++upper_hist[bucket];
           }
         }
+        if (int status = iter->status(); status != 0) return status;
         if (actual_records != record_count ||
             !ChooseBucket(shift, lower_hist, &lower) ||
             !ChooseBucket(shift, upper_hist, &upper)) {
@@ -247,6 +249,7 @@ class UniformUint4Converter : public IndexConverter {
       record_count = 0;
       for (; iter->is_valid(); iter->next(), ++record_count) {
         const void *record = iter->data();
+        if (int status = iter->status(); status != 0) return status;
         if (!record || !iter->is_valid()) {
           return IndexError_ReadData;
         }
@@ -257,6 +260,7 @@ class UniformUint4Converter : public IndexConverter {
           maximum = std::max(maximum, value);
         }
       }
+      if (int status = iter->status(); status != 0) return status;
       range_ = maximum - minimum_;
     }
 

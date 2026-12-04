@@ -13,20 +13,24 @@
 // limitations under the License.
 
 #include <memory>
+#include <new>
 #include <string>
 #include <ailego/pattern/defer.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/core/interface/index.h>
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf/ivf_streamer.h"
 #include "utility/utility_params.h"
+#include "buffered_input.h"
 #include "holder_builder.h"
 
 namespace zvec::core_interface {
 
 int IVFIndex::create_and_init_converter_reformer(
     const QuantizerParam &param, const BaseIndexParam &index_param) {
+  ivf_quantizer_.reset();
   // Clustering and centroid selection use the input vectors. Only the
   // inverted lists are encoded, after their centroid assignments are known.
   if (index_param.is_sparse ||
@@ -116,137 +120,176 @@ int IVFIndex::create_and_init_streamer(const BaseIndexParam &param) {
   return 0;
 }
 
-int IVFIndex::restore_legacy_pipeline() {
-  ivf_quantizer_.reset();
-  converter_.reset();
-  reformer_.reset();
-  proxima_index_meta_ = IndexMeta{};
-  proxima_index_meta_.set_meta(param_.data_type, param_.dimension);
-  int ret = parse_metric_name(param_);
+int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
+  IndexMeta persisted;
+  int ret =
+      core::IndexHelper::DeserializeFromStorage(storage.get(), &persisted);
   if (ret != 0) return ret;
-  const auto quantizer_param =
-      param_.quantizer_param ? *param_.quantizer_param : QuantizerParam{};
-  ret = Index::create_and_init_converter_reformer(quantizer_param, param_);
-  if (ret != 0) return ret;
-  ret = create_and_init_metric(param_);
-  if (ret != 0) return ret;
-  return create_and_init_streamer(param_);
-}
 
-int IVFIndex::load_streamer() {
-  IndexMeta persisted_meta;
-  int ret = core::IndexHelper::DeserializeFromStorage(storage_.get(),
-                                                      &persisted_meta);
-  if (ret != 0) return ret;
-  if (persisted_meta.quantizer_name().empty()) {
-    if (ivf_quantizer_) {
-      ret = restore_legacy_pipeline();
+  // Prepare a read pipeline without disturbing a build that may be retried.
+  IVFIndex loaded;
+  loaded.streamer_vector_meta_ = input_vector_meta_;
+  if (persisted.quantizer_name().empty()) {
+    if (!ivf_quantizer_) {
+      // A legacy builder can supply a trained converter and reformer.
+      loaded.proxima_index_meta_ = proxima_index_meta_;
+      loaded.streamer_vector_meta_ = streamer_vector_meta_;
+      loaded.converter_ = converter_;
+      loaded.reformer_ = reformer_;
+      // Loading a candidate must leave the current decoder unchanged.
+      if (is_open_ && reformer_ && storage != storage_) {
+        loaded.reformer_ =
+            core::IndexFactory::CreateReformer(reformer_->name());
+        if (!loaded.reformer_) return core::IndexError_NoExist;
+        ret = loaded.reformer_->init(proxima_index_meta_.reformer_params());
+        if (ret != 0) return ret;
+      }
+    } else {
+      loaded.proxima_index_meta_.set_meta(param_.data_type, param_.dimension);
+      ret = loaded.parse_metric_name(param_);
+      if (ret != 0) return ret;
+      const QuantizerParam fallback;
+      const auto &quantizer =
+          param_.quantizer_param ? *param_.quantizer_param : fallback;
+      ret = loaded.Index::create_and_init_converter_reformer(quantizer, param_);
       if (ret != 0) return ret;
     }
-  } else {
-    // Persisted descriptors decide the posting format, including when a
-    // caller reopens an index with the default quantizer configuration.
-    if (persisted_meta.data_type() != input_vector_meta_.data_type() ||
-        persisted_meta.dimension() != input_vector_meta_.dimension() ||
-        persisted_meta.metric_name() !=
-            get_metric_name(param_.metric_type, false)) {
+    if (persisted.data_type() != loaded.proxima_index_meta_.data_type() ||
+        persisted.dimension() != loaded.proxima_index_meta_.dimension() ||
+        persisted.metric_name() != loaded.proxima_index_meta_.metric_name()) {
       return core::IndexError_Mismatch;
     }
-    converter_.reset();
-    reformer_.reset();
-    proxima_index_meta_ = persisted_meta;
-    ret = create_and_init_metric(param_);
+  } else {
+    if (persisted.data_type() != input_vector_meta_.data_type() ||
+        persisted.dimension() != input_vector_meta_.dimension() ||
+        persisted.metric_name() != get_metric_name(param_.metric_type, false)) {
+      return core::IndexError_Mismatch;
+    }
+    loaded.proxima_index_meta_ = persisted;
+  }
+  ret = loaded.create_and_init_metric(param_);
+  if (ret != 0) return ret;
+  auto streamer = core::IndexFactory::CreateStreamer("IVFStreamer");
+  if (!streamer) return core::IndexError_NoExist;
+  ret = streamer->init(persisted, proxima_index_params_);
+  if (ret != 0) return ret;
+  ret = streamer->open(storage);
+  if (ret != 0) return ret;
+  if (loaded.reformer_) {
+    ret = loaded.reformer_->load(storage);
     if (ret != 0) return ret;
   }
-  // close() cleans up the streamer; reinitialize it before each load so
-  // reopening the same public Index instance follows the same lifecycle.
-  ret = streamer_->init(proxima_index_meta_, proxima_index_params_);
-  if (ret != 0) return ret;
-  ret = streamer_->open(storage_);
-  if (ret != 0) return ret;
-  auto ivf_streamer = std::dynamic_pointer_cast<core::IVFStreamer>(streamer_);
-  ivf_quantizer_ = ivf_streamer->quantizer();
-  if (reformer_) {
-    ret = reformer_->load(storage_);
-  }
-  return ret;
+  ivf_quantizer_ =
+      std::static_pointer_cast<core::IVFStreamer>(streamer)->quantizer();
+  streamer_ = std::move(streamer);
+  proxima_index_meta_ = std::move(loaded.proxima_index_meta_);
+  streamer_vector_meta_ = loaded.streamer_vector_meta_;
+  converter_ = std::move(loaded.converter_);
+  reformer_ = std::move(loaded.reformer_);
+  metric_ = std::move(loaded.metric_);
+  // A dump already replaced the trained builder before reopening its output.
+  if (storage != storage_) builder_.reset();
+  return 0;
 }
 
 int IVFIndex::open(const std::string &file_path,
-                   StorageOptions storage_options) {
+                   StorageOptions storage_options) try {
   if (storage_options.read_only && storage_options.create_new) {
     LOG_ERROR("Cannot create storage for a read-only index");
     return core::IndexError_Runtime;
   }
   ailego::Params storage_params;
-  file_path_ = file_path;
-  is_read_only_ = storage_options.read_only;
+  const char *name;
   switch (storage_options.type) {
-    case StorageOptions::StorageType::kMMAP: {
-      storage_ = core::IndexFactory::CreateStorage("MMapFileReadStorage");
-      if (storage_ == nullptr) {
-        LOG_ERROR("Failed to create MMapFileStorage");
-        return core::IndexError_Runtime;
-      }
-      int ret = storage_->init(storage_params);
-      if (ret != 0) {
-        LOG_ERROR("Failed to init MMapFileStorage, path: %s, err: %s",
-                  file_path_.c_str(), core::IndexError::What(ret));
-        return ret;
-      }
+    case StorageOptions::StorageType::kMMAP:
+      name = "MMapFileReadStorage";
       break;
-    }
-    case StorageOptions::StorageType::kBufferPool: {
-      // IVF is immutable after training and FileDumper already emits the
-      // IndexFormat consumed by BufferReadStorage. Keep construction on the
-      // FileDumper path and use the bounded page cache after dump/reopen.
-      // Opening an index must not prewarm the entire file or displace other
-      // collections' cached pages. Populate the cache on demand instead.
+    case StorageOptions::StorageType::kBufferPool:
+      // Populate the bounded page cache on demand after dump/reopen.
+      name = "BufferReadStorage";
       storage_params.set(core::BUFFER_READ_STORAGE_WARMUP_MODE,
                          core::BUFFER_READ_STORAGE_WARMUP_NONE);
-      storage_ = core::IndexFactory::CreateStorage("BufferReadStorage");
-      if (storage_ == nullptr) {
-        LOG_ERROR("Failed to create BufferReadStorage for IVF");
-        return core::IndexError_Runtime;
-      }
-      int ret = storage_->init(storage_params);
-      if (ret != 0) {
-        LOG_ERROR(
-            "Failed to init BufferReadStorage for IVF, path: %s, "
-            "err: %s",
-            file_path_.c_str(), core::IndexError::What(ret));
-        return ret;
-      }
       break;
-    }
-    default: {
-      LOG_ERROR("Unsupported storage type");
+    default:
       return core::IndexError_Unsupported;
-    }
   }
-
-  if (is_read_only_ || !storage_options.create_new) {
-    // read_options.create_new
-    int ret = storage_->open(file_path_, false);
+  if (is_open_ &&
+      (!is_trained_ || buffered_input_ || storage_options.create_new)) {
+    return core::IndexError_NoReady;
+  }
+  auto storage = core::IndexFactory::CreateStorage(name);
+  if (!storage) return core::IndexError_NoExist;
+  int ret = storage->init(storage_params);
+  if (ret != 0) return ret;
+  std::string next_path(file_path);
+  ret = restore_build_pipeline(param_);
+  if (ret != 0) return ret;
+  std::shared_ptr<BufferedInput> input;
+  if (!storage_options.create_new) {
+    ret = storage->open(next_path, false);
     if (ret != 0) {
-      LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path_.c_str(),
+      LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path.c_str(),
                 core::IndexError::What(ret));
       return core::IndexError_Runtime;
     }
-    ret = load_streamer();
+    ret = load_streamer(storage);
     if (ret != 0) return ret;
     is_trained_ = true;
+  } else {
+    if (storage_options.type == StorageOptions::StorageType::kBufferPool &&
+        ailego::MemoryLimitPool::get_instance().capacity() != 0) {
+      input = std::make_shared<BufferedInput>(input_vector_meta_,
+                                              next_path + ".input");
+    }
+    if (!builder_ || is_trained_) {
+      // Keep the current reader available until the new build is initialized.
+      IVFIndex fresh;
+      ret = fresh.init(param_);
+      if (ret != 0) return ret;
+      builder_ = std::move(fresh.builder_);
+      streamer_ = std::move(fresh.streamer_);
+      converter_ = std::move(fresh.converter_);
+      reformer_ = std::move(fresh.reformer_);
+      metric_ = std::move(fresh.metric_);
+      proxima_index_meta_ = std::move(fresh.proxima_index_meta_);
+      proxima_index_params_ = std::move(fresh.proxima_index_params_);
+      streamer_vector_meta_ = fresh.streamer_vector_meta_;
+      ivf_quantizer_ = std::move(fresh.ivf_quantizer_);
+    }
+    build_stage_ = BuildStage::kCollecting;
+    is_trained_ = false;
   }
+  storage_ = std::move(storage);
+  buffered_input_ = std::move(input);
+  file_path_ = std::move(next_path);
+  is_read_only_ = storage_options.read_only;
   is_open_ = true;
   return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int IVFIndex::generate_holder() {
-  return BuildMultiPassHolder(param_.data_type, param_.dimension, doc_cache_,
-                              converter_, &holder_);
+  if (!buffered_input_) {
+    return BuildMultiPassHolder(param_.data_type, param_.dimension, doc_cache_,
+                                converter_, &holder_);
+  }
+  int ret = buffered_input_->prepare();
+  if (ret != 0) return ret;
+  core::IndexHolder::Pointer input = buffered_input_;
+  if (converter_) {
+    ret = core::IndexConverter::TrainAndTransform(converter_, input);
+    if (const int status = buffered_input_->status(); status != 0)
+      return status;
+    if (ret != 0) return ret;
+    input = converter_->result();
+    if (!input) return core::IndexError_Runtime;
+  }
+  holder_ = std::move(input);
+  return 0;
 }
 
-int IVFIndex::add(const VectorData &vector, uint32_t doc_id) {
+int IVFIndex::add(const VectorData &vector, uint32_t doc_id) try {
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
   if (is_trained_ || build_stage_ != BuildStage::kCollecting) {
     LOG_ERROR("this IVF index is trained or has a pending build");
@@ -257,31 +300,44 @@ int IVFIndex::add(const VectorData &vector, uint32_t doc_id) {
     return core::IndexError_Runtime;
   }
   const DenseVector &dense_vector = std::get<DenseVector>(vector.vector);
-  std::string out_vector_buffer = std::string(
-      static_cast<const char *>(dense_vector.data),
-      input_vector_meta_.dimension() * input_vector_meta_.unit_size());
-
+  if (!dense_vector.data) return core::IndexError_InvalidArgument;
   std::lock_guard<std::mutex> lock(mutex_);
+  if (buffered_input_) return buffered_input_->add(doc_id, dense_vector.data);
+  std::string out_vector_buffer(static_cast<const char *>(dense_vector.data),
+                                input_vector_meta_.element_size());
   while (doc_cache_.size() <= doc_id) {
     std::string fake_data(
         input_vector_meta_.dimension() * input_vector_meta_.unit_size(), 0);
     doc_cache_.push_back(std::make_pair(kInvalidKey, fake_data));
   }
-  doc_cache_[doc_id] = std::make_pair(doc_id, out_vector_buffer);
+  doc_cache_[doc_id] = std::make_pair(doc_id, std::move(out_vector_buffer));
   return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
-int IVFIndex::train() {
+int IVFIndex::train() try {
   if (is_trained_) {
     return 0;
   }
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
+  if (buffered_input_) buffered_input_->reset_status();
   if (build_stage_ == BuildStage::kCollecting) {
+    if (!builder_) {
+      const int ret = reset_builder();
+      if (ret != 0) return ret;
+    }
     int ret = generate_holder();
     if (ret != 0) {
       return ret;
     }
     ret = builder_->train(holder_);
+    if (const int status = buffered_input_ ? buffered_input_->status() : 0;
+        status != 0) {
+      // A trainer can accept a partial pass. Rebuild on retry with every row.
+      builder_.reset();
+      return status;
+    }
     if (ret != 0) {
       return ret;
     }
@@ -289,12 +345,20 @@ int IVFIndex::train() {
   }
   if (build_stage_ == BuildStage::kTrained) {
     int ret = builder_->build(holder_);
+    if (const int status = buffered_input_ ? buffered_input_->status() : 0;
+        status != 0) {
+      builder_.reset();
+      build_stage_ = BuildStage::kCollecting;
+      return status;
+    }
     if (ret != 0) {
       return ret;
     }
     build_stage_ = BuildStage::kBuilt;
   }
   return dump_and_open();
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int IVFIndex::reset_builder() {
@@ -327,6 +391,9 @@ int IVFIndex::dump_and_open() {
       if (dumper) dumper->close();
     });
     ret = builder_->dump(dumper);
+    if (const int status = buffered_input_ ? buffered_input_->status() : 0;
+        status != 0)
+      return status;
     if (ret != 0) {
       return ret;
     }
@@ -364,7 +431,7 @@ int IVFIndex::dump_and_open() {
               core::IndexError::What(ret));
     return core::IndexError_Runtime;
   }
-  ret = load_streamer();
+  ret = load_streamer(storage_);
   if (ret != 0) return ret;
   is_trained_ = true;
   // Only the reformer is needed after the persisted index is ready. Destroy
@@ -372,12 +439,13 @@ int IVFIndex::dump_and_open() {
   // every failure path so dump/open can be retried with the trained state.
   converter_.reset();
   holder_.reset();
+  buffered_input_.reset();
   decltype(doc_cache_)().swap(doc_cache_);
   return 0;
 }
 
 int IVFIndex::_dense_fetch(const uint32_t doc_id,
-                           VectorDataBuffer *vector_data_buffer) {
+                           VectorDataBuffer *vector_data_buffer) try {
   if (is_trained_) {
     if (ivf_quantizer_) {
       auto provider = streamer_->create_provider();
@@ -393,6 +461,12 @@ int IVFIndex::_dense_fetch(const uint32_t doc_id,
     return Index::_dense_fetch(doc_id, vector_data_buffer);
   } else {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (buffered_input_) {
+      DenseVectorBuffer result;
+      const int ret = buffered_input_->fetch(doc_id, &result.data);
+      if (ret == 0) vector_data_buffer->vector_buffer = std::move(result);
+      return ret;
+    }
     // A failed merge has no cached input; sparse doc IDs also leave holes.
     if (doc_id >= doc_cache_.size()) {
       return core::IndexError_OutOfRange;
@@ -406,6 +480,8 @@ int IVFIndex::_dense_fetch(const uint32_t doc_id,
     vector_data_buffer->vector_buffer = std::move(dense_vector_buffer);
     return 0;
   }
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int IVFIndex::_collect_dense_result(
@@ -491,6 +567,8 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
     return pre_ret;
   }
   build_stage_ = BuildStage::kBuilt;
+  holder_.reset();
+  if (buffered_input_) buffered_input_->reset_status();
   // Index::merge marks the reduce phase complete. IVF is not usable until
   // dump/open finishes; train() may resume that phase if it fails.
   is_trained_ = false;
