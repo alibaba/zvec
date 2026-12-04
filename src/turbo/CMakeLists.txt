@@ -3,20 +3,7 @@ include(${PROJECT_ROOT_DIR}/cmake/option.cmake)
 include(CheckCXXSourceCompiles)
 include(${PROJECT_ROOT_DIR}/cmake/turbo_simd.cmake)
 
-# Batch top-k and graph queries use the same ailego target checks.
-set(TURBO_BASELINE_KERNELS
-    topk/batch_topk.cc
-    search_pool/beam.cc
-    search_pool/search_pool_policy.cc)
-set(TURBO_AVX2_KERNELS
-    topk/batch_topk_avx2.cc
-    search_pool/beam_avx2.cc
-    search_pool/block_heap_avx2.cc)
-set(TURBO_AVX512_KERNELS
-    topk/batch_topk_avx512.cc
-    search_pool/beam_avx512.cc)
-zvec_configure_turbo_kernels("${TURBO_BASELINE_KERNELS}"
-    "${TURBO_AVX2_KERNELS}" "${TURBO_AVX512_KERNELS}")
+zvec_configure_turbo_kernels()
 
 # HOST_ARCH is only populated by the shared AUTO_DETECT_ARCH path. Resolve the
 # CMake target locally as well so Turbo's ARM dispatch also works for Android
@@ -146,8 +133,8 @@ if(NOT ANDROID AND AUTO_DETECT_ARCH AND
     # SSE2
     file(GLOB_RECURSE SSE2_SRCS
         ${CMAKE_CURRENT_SOURCE_DIR}/distance/sse2/*.cc
-        ${CMAKE_CURRENT_SOURCE_DIR}/rotate/sse2/*.cc
     )
+    list(FILTER SSE2_SRCS EXCLUDE REGEX "/sse2/fp32/")
     set_source_files_properties(
         ${SSE2_SRCS}
         PROPERTIES
@@ -156,6 +143,7 @@ if(NOT ANDROID AND AUTO_DETECT_ARCH AND
 
     # AVX2
     file(GLOB_RECURSE AVX2_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/distance/avx2/*.cc)
+    list(FILTER AVX2_SRCS EXCLUDE REGEX "/avx2/fp32/")
     set_source_files_properties(
         ${AVX2_SRCS}
         PROPERTIES
@@ -178,6 +166,7 @@ if(NOT ANDROID AND AUTO_DETECT_ARCH AND
         ${CMAKE_CURRENT_SOURCE_DIR}/distance/avx512_vnni/*.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/distance/avx512/*.cc
     )
+    list(FILTER AVX512_SRCS EXCLUDE REGEX "/avx512/fp32/")
     set_source_files_properties(
         ${AVX512_SRCS}
         PROPERTIES
@@ -218,7 +207,7 @@ endif()
 
 # Use the compiler-target probe, including macOS cross builds. These kernels
 # must not inherit extra ISA features from a host CPU model flag.
-if(ZVEC_TOPK_TARGET_X86)
+if(ZVEC_TURBO_TARGET_X86)
     if(MSVC)
         set(_TURBO_INTERLEAVED_AVX2_FLAGS "/arch:AVX2")
     elseif(CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -228,13 +217,11 @@ if(ZVEC_TOPK_TARGET_X86)
     endif()
     set_source_files_properties(
         distance/avx2/interleaved_many_to_many.cc
-        rotate/avx2/fht/fht.cc
-        rotate/avx2/opq/opq.cc
         PROPERTIES COMPILE_FLAGS "${_TURBO_INTERLEAVED_AVX2_FLAGS}")
 endif()
 
 # Keep the AVX-512 kernels within the ISA promised by their dispatch gates.
-if(ZVEC_TOPK_TARGET_X86)
+if(ZVEC_TURBO_TARGET_X86)
     if(MSVC)
         set(_TURBO_INTERLEAVED_AVX512_FLAGS "/arch:AVX512")
     elseif(CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -244,20 +231,13 @@ if(ZVEC_TOPK_TARGET_X86)
     endif()
     set_source_files_properties(
         distance/avx512/interleaved_many_to_many.cc
-        rotate/avx512/fht/fht.cc
-        rotate/avx512/opq/opq.cc
         PROPERTIES COMPILE_FLAGS "${_TURBO_INTERLEAVED_AVX512_FLAGS}")
-    if(NOT MSVC)
-        # Match the original FMA contraction on OPQ's scalar tail.
-        set_property(SOURCE rotate/avx512/opq/opq.cc
-            APPEND PROPERTY COMPILE_OPTIONS -mfma)
-    endif()
 endif()
 
 # The AVX2 and AVX-512 rotation kernels above use a baseline -march. Preserve
 # the scheduling of the probed CPU models without enabling their additional
 # instructions.
-if(ZVEC_TOPK_TARGET_X86 AND NOT MSVC)
+if(ZVEC_TURBO_TARGET_X86 AND NOT MSVC)
     foreach(_isa AVX2 AVX512)
         if(TURBO_MARCH_FLAG_${_isa} MATCHES "^-march=(.+)$")
             set(_rotate_tune "-mtune=${CMAKE_MATCH_1}")
@@ -274,7 +254,7 @@ endif()
 # a wider ISA in these two files must not silently fuse a multiply and add
 # that the baseline rounds separately. With an FMA baseline, inherit its FP
 # contraction policy for the equivalent multiply/add expressions.
-if(ZVEC_TOPK_TARGET_X86)
+if(ZVEC_TURBO_TARGET_X86)
     unset(ZVEC_MATRIX_BASELINE_HAS_FMA CACHE)
     check_cxx_source_compiles([=[
         #if !defined(__FMA__) && !(defined(_MSC_VER) && defined(__AVX2__))

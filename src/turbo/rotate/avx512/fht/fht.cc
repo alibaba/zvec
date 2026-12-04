@@ -13,20 +13,20 @@
 // limitations under the License.
 
 #include "fht.h"
-#if defined(__AVX512F__)
+#include "turbo_simd_config.h"
+
+#if defined(ZVEC_TURBO_HAVE_AVX512)
 #include <immintrin.h>
-#include "fht_rotate_512.h"
-#endif
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include "turbo/rotate/common/fht_common.h"
+#include "fht_rotate_512.h"
 
 namespace zvec::turbo::avx512 {
 
 void fht_flip_sign_avx512(const uint8_t *flip, float *data, size_t dim) {
-#if defined(__AVX512F__)
   size_t simd_end = dim & ~63u;
   constexpr size_t kChunk = 64;
   // Sign-flip is a pure bitwise op (x ^ 0x80000000), done in the integer
@@ -59,15 +59,9 @@ void fht_flip_sign_avx512(const uint8_t *flip, float *data, size_t dim) {
       data[i] = -data[i];
     }
   }
-#else
-  (void)flip;
-  (void)data;
-  (void)dim;
-#endif
 }
 
 void fht_kacs_walk_avx512(float *data, size_t len) {
-#if defined(__AVX512F__)
   size_t half = len / 2;
   size_t base = len % 2;
   size_t offset = base + half;
@@ -88,14 +82,9 @@ void fht_kacs_walk_avx512(float *data, size_t len) {
   if (base != 0) {
     data[half] *= std::sqrt(2.0f);
   }
-#else
-  (void)data;
-  (void)len;
-#endif
 }
 
 void fht_inv_kacs_walk_avx512(float *data, size_t len) {
-#if defined(__AVX512F__)
   size_t half = len / 2;
   size_t base = len % 2;
   size_t offset = base + half;
@@ -118,14 +107,9 @@ void fht_inv_kacs_walk_avx512(float *data, size_t len) {
     data[i] = (a + b) * 0.5f;
     data[i + offset] = (a - b) * 0.5f;
   }
-#else
-  (void)data;
-  (void)len;
-#endif
 }
 
 void fht_inplace_avx512(float *data, size_t n) {
-#if defined(__AVX512F__)
   // Nine butterfly stages grow any input by at most 512-fold.
   if (n == 512 && (_mm_getcsr() & _MM_MASK_MASK) == _MM_MASK_MASK &&
       detail::fht_check_magnitudes(data, n, 0x1p118F, [](__m512, size_t) {})) {
@@ -150,14 +134,9 @@ void fht_inplace_avx512(float *data, size_t n) {
       }
     }
   }
-#else
-  (void)data;
-  (void)n;
-#endif
 }
 
 void fht_vec_rescale_avx512(float *data, size_t n, float factor) {
-#if defined(__AVX512F__)
   const __m512 fac = _mm512_set1_ps(factor);
   size_t simd_end = n & ~15u;
   for (size_t i = 0; i < simd_end; i += 16) {
@@ -168,16 +147,10 @@ void fht_vec_rescale_avx512(float *data, size_t n, float factor) {
   for (size_t i = simd_end; i < n; ++i) {
     data[i] *= factor;
   }
-#else
-  (void)data;
-  (void)n;
-  (void)factor;
-#endif
 }
 
 void fht_rotate_avx512(const float *in, float *out, size_t in_dim,
                        size_t /*out_dim*/, void *ctx) {
-#if defined(__AVX512F__)
   static constexpr FhtPrimitives kPrim = {
       fht_flip_sign_avx512, fht_inplace_avx512, fht_kacs_walk_avx512,
       fht_inv_kacs_walk_avx512, fht_vec_rescale_avx512};
@@ -188,27 +161,16 @@ void fht_rotate_avx512(const float *in, float *out, size_t in_dim,
     return;
   }
   fht_rotate_impl(in, out, in_dim, ctx, kPrim);
-#else
-  (void)in;
-  (void)out;
-  (void)in_dim;
-  (void)ctx;
-#endif
 }
 
 void fht_unrotate_avx512(const float *in, float *out, size_t in_dim,
                          size_t /*out_dim*/, void *ctx) {
-#if defined(__AVX512F__)
   static constexpr FhtPrimitives kPrim = {
       fht_flip_sign_avx512, fht_inplace_avx512, fht_kacs_walk_avx512,
       fht_inv_kacs_walk_avx512, fht_vec_rescale_avx512};
   fht_unrotate_impl(in, out, in_dim, ctx, kPrim);
-#else
-  (void)in;
-  (void)out;
-  (void)in_dim;
-  (void)ctx;
-#endif
 }
 
 }  // namespace zvec::turbo::avx512
+
+#endif  // ZVEC_TURBO_HAVE_AVX512

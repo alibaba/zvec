@@ -13,15 +13,15 @@
 // limitations under the License.
 
 #include "avx2/fp32/inner_product.h"
-#if defined(__AVX2__)
+#include "turbo_simd_config.h"
+
+#if defined(ZVEC_TURBO_HAVE_AVX2_FMA)
 #include <immintrin.h>
 #include <array>
 #include <zvec/ailego/internal/platform.h>
-#endif
 
 namespace zvec::turbo::avx2 {
 
-#if defined(__AVX2__)
 namespace {
 
 inline float horizontal_sum(__m256 value) {
@@ -127,33 +127,18 @@ void inner_product_batch(const void *const *vectors, const void *query,
 }
 
 }  // namespace
-#endif
 
 void inner_product_fp32_distance_avx2(const void *a, const void *b, size_t dim,
                                       float *distance) {
-#if defined(__AVX2__)
   *distance = -dot_product(static_cast<const float *>(a),
                            static_cast<const float *>(b), dim);
-#else
-  (void)a;
-  (void)b;
-  (void)dim;
-  (void)distance;
-#endif
 }
 
 void inner_product_fp32_batch_distance_avx2(
     const void *const *vectors, const void *query, size_t n, size_t dim,
     float *distances, const void *const * /*extra_values*/) {
-#if defined(__AVX2__)
   inner_product_batch(vectors, query, n, dim, distances);
-#else
-  (void)vectors;
-  (void)query;
-  (void)n;
-  (void)dim;
-  (void)distances;
-#endif
 }
 
 }  // namespace zvec::turbo::avx2
+#endif  // ZVEC_TURBO_HAVE_AVX2_FMA

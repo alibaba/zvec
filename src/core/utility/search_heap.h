@@ -89,7 +89,7 @@ class SearchHeap {
         reset<turbo::BlockHeap>(capacity, block_size);
         break;
 #endif
-#if defined(AILEGO_ARM64_GNU_LIKE)
+#if defined(ZVEC_TURBO_HAVE_NEON)
       case Backend::FlatBeamNeon:
         reset<turbo::FlatBeamNeon>(capacity, block_size);
         break;
@@ -198,7 +198,7 @@ class SearchHeap {
 #if defined(ZVEC_TURBO_HAVE_AVX2)
                turbo::FlatBeamAvx2, turbo::BlockBeamAvx2, turbo::BlockHeap,
 #endif
-#if defined(AILEGO_ARM64_GNU_LIKE)
+#if defined(ZVEC_TURBO_HAVE_NEON)
                turbo::FlatBeamNeon, turbo::BlockBeamNeon,
 #endif
                turbo::LinearPool<float>>

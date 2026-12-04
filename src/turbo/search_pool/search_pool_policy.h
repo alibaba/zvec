@@ -3,7 +3,6 @@
 #pragma once
 
 #include <cstddef>
-#include <zvec/ailego/internal/platform.h>
 #include "turbo_simd_config.h"
 
 namespace zvec::turbo {
@@ -19,7 +18,7 @@ enum class SearchPoolBackend {
   FlatBeamAvx512,
   BlockBeamAvx512,
 #endif
-#if defined(AILEGO_ARM64_GNU_LIKE)
+#if defined(ZVEC_TURBO_HAVE_NEON)
   FlatBeamNeon,
   BlockBeamNeon,
 #endif

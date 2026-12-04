@@ -34,6 +34,7 @@
 #include "distance/scalar/fp32/squared_euclidean.h"
 #include "distance/scalar/record_quantized_int4/common.h"
 #include "distance/scalar/record_quantized_int8/common.h"
+#include "turbo_simd_config.h"
 
 namespace zvec::turbo {
 namespace {
@@ -53,8 +54,8 @@ using RawDistanceFn = void (*)(const void *, const void *, size_t, float *);
 }
 
 TEST(NeonDistance, Fp32MatchesScalarForRemainders) {
-#if !defined(AILEGO_ARM64_NEON)
-  GTEST_SKIP() << "NEON distance kernels require AArch64";
+#if !defined(ZVEC_TURBO_HAVE_NEON)
+  GTEST_SKIP() << "Build has no NEON FP32 kernels";
 #else
   std::vector<float> a(33);
   std::vector<float> b(33);

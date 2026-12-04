@@ -92,7 +92,7 @@ TEST(SearchHeap, SelectsSearchPoolAtWindowBoundaries) {
       EXPECT_EQ(backend == Backend::BlockBeamAvx2,
                 (std::is_same_v<Heap, turbo::BlockBeamAvx2>));
 #endif
-#if defined(AILEGO_ARM64_GNU_LIKE)
+#if defined(ZVEC_TURBO_HAVE_NEON)
       EXPECT_EQ(backend == Backend::FlatBeamNeon,
                 (std::is_same_v<Heap, turbo::FlatBeamNeon>));
       EXPECT_EQ(backend == Backend::BlockBeamNeon,
@@ -126,7 +126,7 @@ TEST(SearchHeap, SimdPolicyUsesLayoutWithinItsWindow) {
     expected = {Backend::FlatBeamAvx512, Backend::BlockBeamAvx512, 128};
   }
 #endif
-#if defined(AILEGO_ARM64_GNU_LIKE)
+#if defined(ZVEC_TURBO_HAVE_NEON)
   if (cpu.NEON) {
     expected = {Backend::FlatBeamNeon, Backend::BlockBeamNeon, 128};
   }

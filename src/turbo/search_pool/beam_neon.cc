@@ -1,8 +1,9 @@
 // Copyright 2026-present the zvec project
 // SPDX-License-Identifier: Apache-2.0
 #include "beam_neon.h"
+#include "turbo_simd_config.h"
 
-#if defined(AILEGO_ARM64_GNU_LIKE)
+#if defined(ZVEC_TURBO_HAVE_NEON)
 #include <arm_neon.h>
 
 namespace zvec::turbo {
@@ -10,14 +11,15 @@ namespace {
 constexpr unsigned kLanes = 4;
 
 unsigned lane_mask(uint32x4_t matches) {
-  const uint32x4_t bits = {1, 2, 4, 8};
-  return vaddvq_u32(vandq_u32(matches, bits));
+  constexpr uint32_t bits[] = {1, 2, 4, 8};
+  return vaddvq_u32(vandq_u32(matches, vld1q_u32(bits)));
 }
 
 // Lanes below the key become UINT_MAX. The other lanes retain their indices.
 unsigned first_at_least(const float *keys, float32x4_t key) {
-  const uint32x4_t lanes = {0, 1, 2, 3};
-  return vminvq_u32(vorrq_u32(vcltq_f32(vld1q_f32(keys), key), lanes));
+  constexpr uint32_t lanes[] = {0, 1, 2, 3};
+  return vminvq_u32(
+      vorrq_u32(vcltq_f32(vld1q_f32(keys), key), vld1q_u32(lanes)));
 }
 
 unsigned qualifying_lanes(const float *scores, unsigned count, float cutoff) {
@@ -28,8 +30,8 @@ unsigned qualifying_lanes(const float *scores, unsigned count, float cutoff) {
         vcleq_f32(vld1q_f32(scores + count - kLanes), bound);
     const uint16x8_t hits =
         vuzp1q_u16(vreinterpretq_u16_u32(first), vreinterpretq_u16_u32(last));
-    const uint8x8_t bits = {1, 2, 4, 8, 16, 32, 64, 128};
-    const unsigned mask = vaddv_u8(vand_u8(vmovn_u16(hits), bits));
+    constexpr uint8_t bits[] = {1, 2, 4, 8, 16, 32, 64, 128};
+    const unsigned mask = vaddv_u8(vand_u8(vmovn_u16(hits), vld1_u8(bits)));
     // Short packets overlap the two loads. Keep one bit per original lane.
     return (mask & 15u) | ((mask >> 4) << (count - kLanes));
   }
@@ -66,7 +68,6 @@ unsigned insert_sorted(float *scores, uint32_t *ids, unsigned rows, float score,
   vst1q_u32(ids + offset,
             vbslq_u32(through, vbslq_u32(before, keys, vdupq_n_u32(id)),
                       vextq_u32(keys, keys, 3)));
-  // Each true comparison contributes -1 to the unsigned sum.
   // Each true comparison contributes -1 to the unsigned sum.
   return offset - vaddvq_u32(before);
 }
@@ -145,7 +146,7 @@ void BlockBeamNeon::push_filtered_block(const float *scores,
     const unsigned n = std::min<unsigned>(count, 2 * kLanes);
     unsigned mask = qualifying_lanes(scores, n, top_dist());
     if (mask) {
-      size_ += ailego_popcount32(mask);
+      size_ += vaddv_u8(vcnt_u8(vcreate_u8(mask)));
       do {
         const unsigned lane = ailego_ctz32(mask);
         mask &= mask - 1;
@@ -160,4 +161,4 @@ void BlockBeamNeon::push_filtered_block(const float *scores,
 }
 
 }  // namespace zvec::turbo
-#endif  // AILEGO_ARM64_GNU_LIKE
+#endif  // ZVEC_TURBO_HAVE_NEON

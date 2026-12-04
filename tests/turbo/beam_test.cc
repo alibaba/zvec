@@ -28,7 +28,7 @@
 #include "turbo_simd_config.h"
 
 #if defined(ZVEC_TURBO_HAVE_AVX2) || defined(ZVEC_TURBO_HAVE_AVX512) || \
-    defined(AILEGO_ARM64_GNU_LIKE)
+    defined(ZVEC_TURBO_HAVE_NEON)
 namespace zvec {
 namespace turbo {
 namespace {
@@ -224,7 +224,7 @@ TEST(Beam, BlockAvx2) {
 }
 #endif
 
-#if defined(AILEGO_ARM64_GNU_LIKE)
+#if defined(ZVEC_TURBO_HAVE_NEON)
 TEST(Beam, FlatNeon) {
   if (!CpuFeatures::static_flags_.NEON) GTEST_SKIP();
   check_simd_pool<FlatBeamNeon>(kFlatCapacities);

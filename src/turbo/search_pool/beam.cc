@@ -68,7 +68,7 @@ template void BlockBeamStorage<8>::reset(int32_t, int32_t);
 template void FlatBeamStorage<16>::reset(int32_t, int32_t);
 template void BlockBeamStorage<16>::reset(int32_t, int32_t);
 #endif
-#if defined(AILEGO_ARM64_GNU_LIKE)
+#if defined(ZVEC_TURBO_HAVE_NEON)
 template void FlatBeamStorage<4>::reset(int32_t, int32_t);
 template void BlockBeamStorage<4>::reset(int32_t, int32_t);
 #endif

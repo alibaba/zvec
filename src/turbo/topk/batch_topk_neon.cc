@@ -13,8 +13,9 @@
 // limitations under the License.
 
 #include "batch_topk_internal.h"
+#include "turbo_simd_config.h"
 
-#if defined(AILEGO_ARM64_NEON)
+#if defined(ZVEC_TURBO_HAVE_NEON)
 namespace zvec {
 namespace turbo {
 namespace batch_topk_internal {

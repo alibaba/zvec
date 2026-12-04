@@ -13,8 +13,9 @@
 // limitations under the License.
 //
 #include "block_heap.h"
+#include "turbo_simd_config.h"
 
-#if defined(__AVX2__)
+#if defined(ZVEC_TURBO_HAVE_AVX2)
 #include <immintrin.h>
 #include <algorithm>
 #include <cstddef>
@@ -199,4 +200,4 @@ void BlockHeap::push_block(const float *distances, const uint32_t *nodes,
 
 }  // namespace turbo
 }  // namespace zvec
-#endif  // __AVX2__
+#endif  // ZVEC_TURBO_HAVE_AVX2

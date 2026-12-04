@@ -12,23 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// This file is compiled with the per-file SSE2 baseline set in CMakeLists.txt.
-// When the build toolchain cannot emit SSE2 code, each function falls back to
-// a no-op stub guarded by ZVEC_TURBO_SSE2.
-
 #include "fht.h"
+#include "turbo_simd_config.h"
+
+#if defined(ZVEC_TURBO_HAVE_SSE2)
+#include <emmintrin.h>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include "sse2/simd.h"
 #include "turbo/rotate/common/fht_common.h"
 #include "turbo/rotate/scalar/fht/fht.h"
 
 namespace zvec::turbo::sse2 {
 
 void fht_flip_sign_sse2(const uint8_t *flip, float *data, size_t dim) {
-#if ZVEC_TURBO_SSE2
   size_t simd_end = dim & ~3u;
   size_t flip_bytes = (dim + 7) / 8;
   for (size_t i = 0; i < simd_end; i += 4) {
@@ -56,15 +54,9 @@ void fht_flip_sign_sse2(const uint8_t *flip, float *data, size_t dim) {
       data[i] = -data[i];
     }
   }
-#else
-  (void)flip;
-  (void)data;
-  (void)dim;
-#endif
 }
 
 void fht_kacs_walk_sse2(float *data, size_t len) {
-#if ZVEC_TURBO_SSE2
   size_t half = len / 2;
   size_t base = len % 2;
   size_t offset = base + half;
@@ -85,14 +77,9 @@ void fht_kacs_walk_sse2(float *data, size_t len) {
   if (base != 0) {
     data[half] *= std::sqrt(2.0f);
   }
-#else
-  (void)data;
-  (void)len;
-#endif
 }
 
 void fht_inv_kacs_walk_sse2(float *data, size_t len) {
-#if ZVEC_TURBO_SSE2
   size_t half = len / 2;
   size_t base = len % 2;
   size_t offset = base + half;
@@ -114,14 +101,9 @@ void fht_inv_kacs_walk_sse2(float *data, size_t len) {
     data[i] = (a + b) * 0.5f;
     data[i + offset] = (a - b) * 0.5f;
   }
-#else
-  (void)data;
-  (void)len;
-#endif
 }
 
 void fht_vec_rescale_sse2(float *data, size_t n, float factor) {
-#if ZVEC_TURBO_SSE2
   const __m128 fac = _mm_set1_ps(factor);
   size_t simd_end = n & ~3u;
   for (size_t i = 0; i < simd_end; i += 4) {
@@ -132,41 +114,24 @@ void fht_vec_rescale_sse2(float *data, size_t n, float factor) {
   for (size_t i = simd_end; i < n; ++i) {
     data[i] *= factor;
   }
-#else
-  (void)data;
-  (void)n;
-  (void)factor;
-#endif
 }
 
 void fht_rotate_sse2(const float *in, float *out, size_t in_dim,
                      size_t /*out_dim*/, void *ctx) {
-#if ZVEC_TURBO_SSE2
   static constexpr FhtPrimitives kPrim = {
       fht_flip_sign_sse2, scalar::fht_inplace, fht_kacs_walk_sse2,
       fht_inv_kacs_walk_sse2, fht_vec_rescale_sse2};
   fht_rotate_impl(in, out, in_dim, ctx, kPrim);
-#else
-  (void)in;
-  (void)out;
-  (void)in_dim;
-  (void)ctx;
-#endif
 }
 
 void fht_unrotate_sse2(const float *in, float *out, size_t in_dim,
                        size_t /*out_dim*/, void *ctx) {
-#if ZVEC_TURBO_SSE2
   static constexpr FhtPrimitives kPrim = {
       fht_flip_sign_sse2, scalar::fht_inplace, fht_kacs_walk_sse2,
       fht_inv_kacs_walk_sse2, fht_vec_rescale_sse2};
   fht_unrotate_impl(in, out, in_dim, ctx, kPrim);
-#else
-  (void)in;
-  (void)out;
-  (void)in_dim;
-  (void)ctx;
-#endif
 }
 
 }  // namespace zvec::turbo::sse2
+
+#endif  // ZVEC_TURBO_HAVE_SSE2

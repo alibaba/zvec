@@ -13,18 +13,15 @@
 // limitations under the License.
 
 #include "opq.h"
+#include "turbo_simd_config.h"
 
-#if defined(__AVX512F__)
+#if defined(ZVEC_TURBO_HAVE_AVX512)
 #include <immintrin.h>
-#else
-#include "turbo/rotate/scalar/opq/opq.h"
-#endif
 
 namespace zvec::turbo::avx512 {
 
 void opq_rotate_avx512(const float *in, float *out, size_t in_dim,
                        size_t /*out_dim*/, void *ctx) {
-#if defined(__AVX512F__)
   // out = R * in; four independent FMA chains hide the add latency.
   const float *matrix = reinterpret_cast<const float *>(ctx);
   constexpr size_t kChunk = 64;
@@ -52,14 +49,10 @@ void opq_rotate_avx512(const float *in, float *out, size_t in_dim,
     }
     out[r] = sum;
   }
-#else
-  scalar::opq_rotate(in, out, in_dim, in_dim, ctx);
-#endif
 }
 
 void opq_unrotate_avx512(const float *in, float *out, size_t in_dim,
                          size_t /*out_dim*/, void *ctx) {
-#if defined(__AVX512F__)
   // out = R^T * in via broadcast outer-product accumulation.
   const float *matrix = reinterpret_cast<const float *>(ctx);
   constexpr size_t kChunk = 64;
@@ -87,9 +80,8 @@ void opq_unrotate_avx512(const float *in, float *out, size_t in_dim,
       out[r] += row[r] * in[c];
     }
   }
-#else
-  scalar::opq_unrotate(in, out, in_dim, in_dim, ctx);
-#endif
 }
 
 }  // namespace zvec::turbo::avx512
+
+#endif  // ZVEC_TURBO_HAVE_AVX512

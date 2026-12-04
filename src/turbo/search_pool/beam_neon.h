@@ -4,8 +4,6 @@
 
 #include "beam.h"
 
-#if defined(AILEGO_ARM64_GNU_LIKE)
-
 namespace zvec::turbo {
 
 class FlatBeamNeon : public BeamOperations<FlatBeamNeon>,
@@ -33,4 +31,3 @@ class BlockBeamNeon : public BeamOperations<BlockBeamNeon>,
 };
 
 }  // namespace zvec::turbo
-#endif  // AILEGO_ARM64_GNU_LIKE

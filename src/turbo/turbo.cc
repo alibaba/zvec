@@ -113,6 +113,8 @@
 #include "turbo/rotate/scalar/fht/fht.h"
 #include "turbo/rotate/scalar/opq/opq.h"
 #include "turbo/rotate/sse2/fht/fht.h"
+#include "turbo/simd.h"
+#include "turbo_simd_config.h"
 
 namespace zvec::turbo {
 
@@ -163,6 +165,8 @@ constexpr CpuFeatureMask kCpuFeatureF16c = 1U << 2;
 // ARM FEAT_FP16 (half-precision vector arithmetic, armv8.2-a+fp16).
 constexpr CpuFeatureMask kCpuFeatureNeonFp16 = 1U << 3;
 constexpr CpuFeatureMask kCpuFeatureFma = 1U << 4;
+constexpr CpuFeatureMask kCpuFeatureAvx2FmaTarget = 1U << 5;
+constexpr CpuFeatureMask kCpuFeatureAvx512Target = 1U << 6;
 
 bool HasRequiredCpuFeatures(CpuFeatureMask required) {
   const auto &flags = zvec::ailego::internal::CpuFeatures::static_flags_;
@@ -170,7 +174,11 @@ bool HasRequiredCpuFeatures(CpuFeatureMask required) {
          ((required & kCpuFeatureAvx512Dq) == 0 || flags.AVX512DQ) &&
          ((required & kCpuFeatureF16c) == 0 || flags.F16C) &&
          ((required & kCpuFeatureNeonFp16) == 0 || flags.FP16) &&
-         ((required & kCpuFeatureFma) == 0 || flags.FMA);
+         ((required & kCpuFeatureFma) == 0 || flags.FMA) &&
+         ((required & kCpuFeatureAvx2FmaTarget) == 0 ||
+          simd::supports(simd::Target::Avx2Fma)) &&
+         ((required & kCpuFeatureAvx512Target) == 0 ||
+          simd::supports(simd::Target::Avx512));
 }
 
 bool CanUseKernel(CpuArchType requested_arch, CpuArchType kernel_arch,
@@ -507,26 +515,36 @@ constexpr KernelSet kKernelTable[] = {
      MetricType::kInnerProduct, scalar::inner_product_fp16_distance,
      scalar::inner_product_fp16_batch_distance, nullptr},
 
-    // --- fp32 (AVX512, AVX2, SSE2, NEON, scalar) ---
+// --- fp32 (AVX512, AVX2, SSE2, NEON, scalar) ---
+#if defined(ZVEC_TURBO_HAVE_AVX512)
     {QuantizeType::kFp32, DataType::kFp32, CpuArchType::kAVX512,
      MetricType::kSquaredEuclidean,
      avx512::squared_euclidean_fp32_distance_avx512,
-     avx512::squared_euclidean_fp32_batch_distance_avx512, nullptr},
+     avx512::squared_euclidean_fp32_batch_distance_avx512, nullptr,
+     kCpuFeatureAvx512Target},
     {QuantizeType::kFp32, DataType::kFp32, CpuArchType::kAVX512,
      MetricType::kCosine, avx512::cosine_fp32_distance_avx512,
-     avx512::cosine_fp32_batch_distance_avx512, nullptr},
+     avx512::cosine_fp32_batch_distance_avx512, nullptr,
+     kCpuFeatureAvx512Target},
     {QuantizeType::kFp32, DataType::kFp32, CpuArchType::kAVX512,
      MetricType::kInnerProduct, avx512::inner_product_fp32_distance_avx512,
-     avx512::inner_product_fp32_batch_distance_avx512, nullptr},
+     avx512::inner_product_fp32_batch_distance_avx512, nullptr,
+     kCpuFeatureAvx512Target},
+#endif
+#if defined(ZVEC_TURBO_HAVE_AVX2_FMA)
     {QuantizeType::kFp32, DataType::kFp32, CpuArchType::kAVX2,
      MetricType::kSquaredEuclidean, avx2::squared_euclidean_fp32_distance_avx2,
-     avx2::squared_euclidean_fp32_batch_distance_avx2, nullptr},
+     avx2::squared_euclidean_fp32_batch_distance_avx2, nullptr,
+     kCpuFeatureAvx2FmaTarget},
     {QuantizeType::kFp32, DataType::kFp32, CpuArchType::kAVX2,
      MetricType::kCosine, avx2::cosine_fp32_distance_avx2,
-     avx2::cosine_fp32_batch_distance_avx2, nullptr},
+     avx2::cosine_fp32_batch_distance_avx2, nullptr, kCpuFeatureAvx2FmaTarget},
     {QuantizeType::kFp32, DataType::kFp32, CpuArchType::kAVX2,
      MetricType::kInnerProduct, avx2::inner_product_fp32_distance_avx2,
-     avx2::inner_product_fp32_batch_distance_avx2, nullptr},
+     avx2::inner_product_fp32_batch_distance_avx2, nullptr,
+     kCpuFeatureAvx2FmaTarget},
+#endif
+#if defined(ZVEC_TURBO_HAVE_SSE2)
     {QuantizeType::kFp32, DataType::kFp32, CpuArchType::kSSE2,
      MetricType::kSquaredEuclidean, sse2::squared_euclidean_fp32_distance_sse2,
      sse2::squared_euclidean_fp32_batch_distance_sse2, nullptr},
@@ -536,6 +554,8 @@ constexpr KernelSet kKernelTable[] = {
     {QuantizeType::kFp32, DataType::kFp32, CpuArchType::kSSE2,
      MetricType::kInnerProduct, sse2::inner_product_fp32_distance_sse2,
      sse2::inner_product_fp32_batch_distance_sse2, nullptr},
+#endif
+#if defined(ZVEC_TURBO_HAVE_NEON)
     {QuantizeType::kFp32, DataType::kFp32, CpuArchType::kNEON,
      MetricType::kSquaredEuclidean, neon::squared_euclidean_fp32_distance,
      neon::squared_euclidean_fp32_batch_distance, nullptr},
@@ -545,6 +565,7 @@ constexpr KernelSet kKernelTable[] = {
     {QuantizeType::kFp32, DataType::kFp32, CpuArchType::kNEON,
      MetricType::kInnerProduct, neon::inner_product_fp32_distance,
      neon::inner_product_fp32_batch_distance, nullptr},
+#endif
     {QuantizeType::kFp32, DataType::kFp32, CpuArchType::kScalar,
      MetricType::kSquaredEuclidean, scalar::squared_euclidean_fp32_distance,
      scalar::squared_euclidean_fp32_batch_distance, nullptr},
@@ -869,40 +890,48 @@ CodebookKernels get_pq_kernels(DataType data_type, QuantizeType quantize_type,
 
 RotatorKernels get_rotator_kernels(RotateType rotate_type,
                                    CpuArchType cpu_arch_type) {
-  const auto &flags = ailego::internal::CpuFeatures::static_flags_;
-  const bool use_avx512 = IsArchMatch(cpu_arch_type, CpuArchType::kAVX512) &&
-                          flags.supports_avx512_target();
-  const bool use_avx2 = IsArchMatch(cpu_arch_type, CpuArchType::kAVX2) &&
-                        flags.supports_avx2_target() && flags.FMA && flags.F16C;
-  switch (rotate_type) {
-    case RotateType::kFht: {
-      if (use_avx512) {
-        return {avx512::fht_rotate_avx512, avx512::fht_unrotate_avx512};
-      }
-      if (use_avx2) {
-        return {avx2::fht_rotate_avx2, avx2::fht_unrotate_avx2};
-      }
-      if (CpuSupports(CpuArchType::kSSE2) &&
-          IsArchMatch(cpu_arch_type, CpuArchType::kSSE2)) {
-        return {sse2::fht_rotate_sse2, sse2::fht_unrotate_sse2};
-      }
-      if (CpuSupports(CpuArchType::kNEON) &&
-          IsArchMatch(cpu_arch_type, CpuArchType::kNEON)) {
-        return {neon::fht_rotate_neon, neon::fht_unrotate_neon};
-      }
-      return {scalar::fht_rotate, scalar::fht_unrotate};
-    }
-
-    case RotateType::kOpq: {
-      // Dense orthogonal matrix: rotate = R * x, unrotate = R^T * x; ctx is
-      // the matrix itself.
-      if (use_avx512) {
-        return {avx512::opq_rotate_avx512, avx512::opq_unrotate_avx512};
-      }
-      if (use_avx2) {
-        return {avx2::opq_rotate_avx2, avx2::opq_unrotate_avx2};
-      }
-      return {scalar::opq_rotate, scalar::opq_unrotate};
+  using simd::Target;
+  struct Entry {
+    RotateType type;
+    CpuArchType arch;
+    Target target;
+    RotateFunc rotate;
+    UnrotateFunc unrotate;
+  };
+  static constexpr Entry entries[] = {
+#if defined(ZVEC_TURBO_HAVE_AVX512)
+      {RotateType::kFht, CpuArchType::kAVX512, Target::Avx512,
+       avx512::fht_rotate_avx512, avx512::fht_unrotate_avx512},
+      {RotateType::kOpq, CpuArchType::kAVX512, Target::Avx512,
+       avx512::opq_rotate_avx512, avx512::opq_unrotate_avx512},
+#endif
+#if defined(ZVEC_TURBO_HAVE_AVX2)
+      {RotateType::kFht, CpuArchType::kAVX2, Target::Avx2,
+       avx2::fht_rotate_avx2, avx2::fht_unrotate_avx2},
+#endif
+#if defined(ZVEC_TURBO_HAVE_AVX2_FMA)
+      {RotateType::kOpq, CpuArchType::kAVX2, Target::Avx2Fma,
+       avx2::opq_rotate_avx2, avx2::opq_unrotate_avx2},
+#endif
+#if defined(ZVEC_TURBO_HAVE_SSE2)
+      {RotateType::kFht, CpuArchType::kSSE2, Target::Sse2,
+       sse2::fht_rotate_sse2, sse2::fht_unrotate_sse2},
+#endif
+#if defined(ZVEC_TURBO_HAVE_NEON)
+      {RotateType::kFht, CpuArchType::kNEON, Target::Neon,
+       neon::fht_rotate_neon, neon::fht_unrotate_neon},
+#endif
+      {RotateType::kFht, CpuArchType::kScalar, Target::Scalar,
+       scalar::fht_rotate, scalar::fht_unrotate},
+      {RotateType::kOpq, CpuArchType::kScalar, Target::Scalar,
+       scalar::opq_rotate, scalar::opq_unrotate},
+  };
+  for (const auto &entry : entries) {
+    if (rotate_type == entry.type &&
+        (entry.arch == CpuArchType::kScalar ||
+         IsArchMatch(cpu_arch_type, entry.arch)) &&
+        simd::supports(entry.target)) {
+      return {entry.rotate, entry.unrotate};
     }
   }
 

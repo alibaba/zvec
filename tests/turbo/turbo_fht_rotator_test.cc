@@ -25,6 +25,7 @@
 #include <gtest/gtest.h>
 #include <zvec/turbo/turbo.h>
 #include "preprocessor/fht_rotator/fht_rotator.h"
+#include "turbo/simd.h"
 
 using namespace zvec::turbo;
 
@@ -57,6 +58,24 @@ void check_round_trip(const FhtRotator &rot, const std::vector<float> &input,
 // ---------------------------------------------------------------------------
 // Power-of-2 dimensions
 // ---------------------------------------------------------------------------
+
+TEST(RotatorDispatch, ExplicitRequestsUseAvailableKernels) {
+  using simd::Target;
+  auto check = [](RotateType type, CpuArchType arch, Target target) {
+    SCOPED_TRACE(testing::Message() << "rotate=" << static_cast<int>(type)
+                                    << " arch=" << static_cast<int>(arch));
+    const auto scalar = get_rotator_kernels(type, CpuArchType::kScalar);
+    const auto selected = get_rotator_kernels(type, arch);
+    EXPECT_EQ(simd::supports(target), selected.rotate != scalar.rotate);
+    EXPECT_EQ(simd::supports(target), selected.unrotate != scalar.unrotate);
+  };
+  check(RotateType::kFht, CpuArchType::kAVX512, Target::Avx512);
+  check(RotateType::kOpq, CpuArchType::kAVX512, Target::Avx512);
+  check(RotateType::kFht, CpuArchType::kAVX2, Target::Avx2);
+  check(RotateType::kOpq, CpuArchType::kAVX2, Target::Avx2Fma);
+  check(RotateType::kFht, CpuArchType::kSSE2, Target::Sse2);
+  check(RotateType::kFht, CpuArchType::kNEON, Target::Neon);
+}
 
 TEST(FhtRotator, KernelsReadRotatorSignMasks) {
   struct {
