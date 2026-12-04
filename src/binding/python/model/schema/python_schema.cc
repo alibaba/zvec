@@ -89,6 +89,9 @@ void ZVecPySchemas::bind_collection_schema(py::module_ &m) {
            py::arg("name"), py::arg("fields"),
            "Construct with name and list of fields")
       .def_property_readonly("name", &CollectionSchema::name)
+      .def_property("max_doc_count_per_segment",
+                    &CollectionSchema::max_doc_count_per_segment,
+                    &CollectionSchema::set_max_doc_count_per_segment)
       .def("has_field", &CollectionSchema::has_field, py::arg("field_name"),
            "Check if a field exists.")
       .def(

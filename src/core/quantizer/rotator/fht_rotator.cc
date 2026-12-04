@@ -59,7 +59,7 @@ int FhtRotator::init_impl(size_t dim) {
   std::mt19937 gen(rd());
   std::uniform_int_distribution<int> dist(0, 255);
   for (size_t i = 0; i < blob_bytes(); ++i) {
-    context_->flip[i] = static_cast<uint8_t>(dist(gen));
+    context_->flip()[i] = static_cast<uint8_t>(dist(gen));
   }
   return 0;
 }
@@ -77,12 +77,12 @@ RotatorType FhtRotator::rotator_type() const {
 }
 
 void FhtRotator::save_blob(char *data) const {
-  std::memcpy(data, context_->flip, blob_bytes());
+  std::memcpy(data, context_->flip(), blob_bytes());
 }
 
 void FhtRotator::load_blob(const char *data) {
   init_context(dimension_);
-  std::memcpy(context_->flip, data, blob_bytes());
+  std::memcpy(context_->flip(), data, blob_bytes());
 }
 
 size_t FhtRotator::blob_bytes() const {

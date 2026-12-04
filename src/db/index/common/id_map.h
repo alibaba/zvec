@@ -66,6 +66,9 @@ class IDMap {
   // INVALID_DOC_ID is a missing key. Storage and decoding errors propagate.
   Result<uint64_t> lookup(const std::string &key) const;
 
+  // A missing key yields INVALID_DOC_ID. Other read failures return an error.
+  Status get(const std::string &key, uint64_t *doc_id) const;
+
   Status multi_get(const std::vector<std::string> &keys,
                    std::vector<uint64_t> *doc_ids) const;
 

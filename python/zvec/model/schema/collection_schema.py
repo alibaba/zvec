@@ -39,6 +39,12 @@ class CollectionSchema:
             One or more scalar field definitions. Defaults to None.
         vectors (Optional[Union[VectorSchema, list[VectorSchema]]], optional):
             One or more vector field definitions. Defaults to None.
+        max_doc_count_per_segment (Optional[int], optional):
+            Maximum number of documents per segment (an internal storage unit).
+            Adjust this advanced setting only if you understand the trade-offs.
+            Smaller segments allow more parallel search and may lower latency at
+            the cost of throughput. Larger segments may improve throughput but
+            take longer to index.
 
     Raises:
         TypeError: If `fields` or `vectors` are of unsupported types.
@@ -62,6 +68,8 @@ class CollectionSchema:
         name: str,
         fields: Optional[Union[FieldSchema, list[FieldSchema]]] = None,
         vectors: Optional[Union[VectorSchema, list[VectorSchema]]] = None,
+        *,
+        max_doc_count_per_segment: Optional[int] = None,
     ):
         if name is None or not isinstance(name, str):
             raise ValueError(
@@ -84,6 +92,9 @@ class CollectionSchema:
         except TypeError:
             explain_utf8_conversion_error(name, "Invalid schema: collection name")
             raise
+
+        if max_doc_count_per_segment is not None:
+            self._cpp_obj.max_doc_count_per_segment = max_doc_count_per_segment
 
     def _check_fields(
         self,
@@ -165,6 +176,10 @@ class CollectionSchema:
     def name(self) -> str:
         """str: The name of the collection."""
         return self._cpp_obj.name
+
+    @property
+    def max_doc_count_per_segment(self) -> int:
+        return self._cpp_obj.max_doc_count_per_segment
 
     def field(self, name: str) -> Optional[FieldSchema]:
         """Retrieve a scalar field by name.

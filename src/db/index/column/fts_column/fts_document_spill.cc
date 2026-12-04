@@ -92,7 +92,7 @@ struct Store {
   }
 };
 
-// Two-way stable merges preserve analyzer emission order for equal keys.
+// Merge by term, then position so auxiliary positions follow primary hits.
 // Every sorted fragment except the tail contains exactly width records, so
 // fragment locations are arithmetic and need no growing directory.
 class Sorter {
@@ -160,7 +160,7 @@ class Sorter {
             if (!cmp) {
               return cmp.error();
             }
-            use_left = *cmp <= 0;
+            use_left = *cmp < 0 || (*cmp == 0 && l.position <= r.position);
           }
           status = (*output)->append(Bytes(use_left ? l : r));
           CHECK_RETURN_STATUS(status);
@@ -225,7 +225,8 @@ class Sorter {
             if (!cmp) {
               return cmp.error();
             }
-            use_left = *cmp <= 0;
+            use_left =
+                *cmp < 0 || (*cmp == 0 && from[a].position <= from[b].position);
           }
           to[out] = use_left ? from[a++] : from[b++];
         }

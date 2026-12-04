@@ -13,9 +13,11 @@
 // limitations under the License.
 
 #include "tokenizer_factory.h"
+#include <algorithm>
 #include <zvec/ailego/encoding/json/mod_json_plus.h>
 #include <zvec/ailego/logger/logger.h>
 #include "ascii_folding_token_filter.h"
+#include "code_token_filter.h"
 #include "jieba_tokenizer.h"
 #include "ngram_tokenizer.h"
 #include "standard_tokenizer.h"
@@ -168,6 +170,7 @@ Result<size_t> TokenizerPipeline::stream_stage_workspace(
         Status::NotSupported("Unbounded FTS tokenizer: ", tokenizer_->name()));
   }
   size_t stemmers = 0;
+  bool expands = false;
   for (const auto &filter : filters_) {
     auto status = filter->validate_streaming();
     if (!status.ok()) {
@@ -175,6 +178,7 @@ Result<size_t> TokenizerPipeline::stream_stage_workspace(
     }
     stemmers +=
         dynamic_cast<const StemmerTokenFilter *>(filter.get()) != nullptr;
+    expands |= dynamic_cast<const CodeTokenFilter *>(filter.get()) != nullptr;
   }
   const size_t filter_bytes =
       filters_.empty()
@@ -189,6 +193,14 @@ Result<size_t> TokenizerPipeline::stream_stage_workspace(
   }
   if (filters_.empty()) {
     return 0;
+  }
+  if (expands) {
+    const size_t per_stage = filter_bytes / filters_.size();
+    if (filters_.size() > 64 || per_stage < 16384) {
+      return tl::make_unexpected(Status{StatusCode::RESOURCE_EXHAUSTED,
+                                        "Code filter chain exceeds workspace"});
+    }
+    return per_stage;
   }
   // Persistent stemmer environments live together until the document ends.
   // Other stages reuse the temporary token workspace between calls.
@@ -229,6 +241,48 @@ Status TokenizerPipeline::analyze_to(std::string_view text,
   // and fixed utf8proc scratch for decoding a single code point.
   const size_t filter_bytes =
       filter_workspace(workspace_bytes, tokenizer_->minimum_workspace());
+  if (std::any_of(filters_.begin(), filters_.end(), [](const auto &filter) {
+        return dynamic_cast<const CodeTokenFilter *>(filter.get()) != nullptr;
+      })) {
+    const size_t stage_bytes = *stage_workspace;
+    CodeTokenFilter::Producer produce = [&](const TokenSink &next) {
+      return tokenizer_->analyze_to(text, next, workspace_bytes - filter_bytes);
+    };
+    for (const auto &filter : filters_) {
+      if (const auto *code =
+              dynamic_cast<const CodeTokenFilter *>(filter.get())) {
+        produce = [source = std::move(produce), code,
+                   stage_bytes](const TokenSink &next) {
+          return code->analyze_to(source, next, stage_bytes);
+        };
+      } else {
+        auto opened = filter->open_stream(stage_bytes / 2);
+        if (!opened) {
+          return opened.error();
+        }
+        produce = [source = std::move(produce), stream = std::move(*opened),
+                   stage_bytes](const TokenSink &next) {
+          std::vector<Token> one;
+          return source(
+              [&](std::string_view word, uint32_t offset, uint32_t pos) {
+                if (word.size() > (stage_bytes / 2 - 4096) / 64) {
+                  return Status{StatusCode::RESOURCE_EXHAUSTED,
+                                "FTS filter token exceeds workspace"};
+                }
+                one.push_back({std::string(word), offset, pos});
+                auto status = stream(&one);
+                if (status.ok() && !one.empty()) {
+                  status = next(one.front().text, one.front().offset,
+                                one.front().position);
+                }
+                one.clear();
+                return status;
+              });
+        };
+      }
+    }
+    return produce(sink);
+  }
   if (filters_.size() == 1) {
     if (const auto *lower =
             dynamic_cast<const LowercaseTokenFilter *>(filters_[0].get())) {
@@ -311,7 +365,9 @@ Status TokenizerFactory::create_tokenizer(const std::string &tokenizer_name,
 }
 
 TokenFilterPtr TokenizerFactory::create_filter(const std::string &filter_name) {
-  if (filter_name == "lowercase") {
+  if (filter_name == "code") {
+    return std::make_shared<CodeTokenFilter>();
+  } else if (filter_name == "lowercase") {
     return std::make_shared<LowercaseTokenFilter>();
   } else if (filter_name == "ascii_folding") {
     return std::make_shared<AsciiFoldingTokenFilter>();

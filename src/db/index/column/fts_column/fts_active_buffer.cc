@@ -40,12 +40,13 @@ class Arena {
     const size_t padding = (0 - used) & (alignof(T) - 1);
     const size_t sort_padding = sort_bytes ? alignof(void *) - 1 : 0;
     const size_t available = size_ - used - sort_bytes - sort_padding;
-    if (padding > available || count > (available - padding) / sizeof(T)) {
+    constexpr size_t stride = sizeof(T[1]);
+    if (padding > available || count > (available - padding) / stride) {
       return nullptr;
     }
     T *out = reinterpret_cast<T *>(data_.get() + used + padding);
     std::uninitialized_value_construct_n(out, count);
-    used += padding + count * sizeof(T);
+    used += padding + count * stride;
     return out;
   }
   // Reserve the pointer to be sorted at freeze, including final alignment.
@@ -71,7 +72,7 @@ struct Positions {
 struct Posting {
   Posting *next{nullptr};
   Positions *extra{nullptr};
-  uint32_t row{0}, tf{0}, first{0};
+  uint32_t row{0}, tf{0}, first{0}, auxiliary{0};
 };
 
 struct Entry {
@@ -189,6 +190,9 @@ class PositionCursor final : public FtsReadPosition {
   Result<std::optional<uint32_t>> next() override {
     if (count_ == posting_->tf) {
       current_.reset();
+    } else if (count_ >= posting_->tf - posting_->auxiliary) {
+      ++count_;
+      current_ = UINT32_MAX;
     } else if (count_++ == 0) {
       current_ = posting_->first;
     } else {
@@ -605,15 +609,17 @@ Status PreparedFtsDocument::Impl::add(uint32_t field, std::string_view key,
   if (length == UINT32_MAX) {
     return Status::InvalidArgument("FTS field length exceeds uint32");
   }
-  if (p.posting->tf == 0) {
+  const uint32_t primary = p.posting->tf - p.posting->auxiliary;
+  if (position == UINT32_MAX) {
+    ++p.posting->auxiliary;
+  } else if (primary == 0) {
     p.posting->first = position;
   } else {
-    size_t slot = (p.posting->tf - 1) % Positions{}.values.size();
+    size_t slot = (primary - 1) % Positions{}.values.size();
     const auto previous =
-        p.posting->tf == 1
-            ? p.posting->first
-            : p.last_positions
-                  ->values[(p.posting->tf - 2) % Positions{}.values.size()];
+        primary == 1 ? p.posting->first
+                     : p.last_positions
+                           ->values[(primary - 2) % Positions{}.values.size()];
     if (position < previous) {
       return Status::InvalidArgument(
           "FTS term positions must be nondecreasing");

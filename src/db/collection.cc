@@ -30,6 +30,7 @@
 #include <vector>
 #include <ailego/io/file_lock.h>
 #include <ailego/pattern/scope_guard.h>
+#include <arrow/api.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/pattern/expected.hpp>
@@ -190,6 +191,10 @@ class CollectionImpl : public Collection {
 
   Result<std::vector<DocPtrList>> collect_subquery_results(
       const MultiQuery &query, std::vector<FieldSchema::Ptr> &fields) const;
+
+  Result<InternalIdsQueryResult> query_internal_ids_unsafe(
+      const SearchQuery &query, bool return_scores,
+      bool preserve_refine_order = false) const;
 
   Result<InternalIdsQueryResult> query_internal_ids_fallback(
       const SearchQuery &query, bool return_scores) const;
@@ -367,6 +372,7 @@ class CollectionImpl : public Collection {
     // single-segment/block collections with identity document IDs.
     const VectorColumnIndexer *primary{nullptr};
     const VectorColumnIndexer *reference{nullptr};
+    MetricType metric_type{MetricType::L2};
   };
 
   // Prepared during open and immutable until close. Queries hold
@@ -2583,6 +2589,7 @@ void CollectionImpl::prepare_query_internal_ids() {
     const auto *index_params =
         dynamic_cast<const VectorIndexParams *>(field->index_params().get());
     QueryInternalIdsField resolved{field.get(), {}};
+    if (index_params) resolved.metric_type = index_params->metric_type();
     resolved.indexers.reserve(read_only_segments_.size());
     for (const auto &segment : read_only_segments_) {
       CombinedVectorColumnIndexer::Ptr indexer;
@@ -2648,7 +2655,12 @@ Result<InternalIdsQueryResult> CollectionImpl::query_internal_ids(
     return tl::make_unexpected(Status::InvalidArgument(
         "query_internal_ids does not support result-field materialization"));
   }
+  return query_internal_ids_unsafe(query, return_scores);
+}
 
+Result<InternalIdsQueryResult> CollectionImpl::query_internal_ids_unsafe(
+    const SearchQuery &query, bool return_scores,
+    bool preserve_refine_order) const {
   const auto &field_name = query.target_.field_name_;
   const auto field = query_internal_ids_fields_.find(field_name);
   if (!query.filter_.empty() || field == query_internal_ids_fields_.end()) {
@@ -2684,7 +2696,8 @@ Result<InternalIdsQueryResult> CollectionImpl::query_internal_ids(
         *field->second.primary, vector, query_params,
         static_cast<uint32_t>(topk), nullptr,
         refine ? field->second.reference : nullptr, out.ids.data(),
-        out.scores.empty() ? nullptr : out.scores.data());
+        out.scores.empty() ? nullptr : out.scores.data(),
+        preserve_refine_order);
     CHECK_RETURN_STATUS_EXPECTED(status);
     return out;
   }
@@ -2838,11 +2851,76 @@ Result<DocPtrList> CollectionImpl::query_unsafe(
   auto s = query.validate(field_schema, &need_sanitize);
   CHECK_RETURN_STATUS_EXPECTED(s);
 
+  // The immutable single-block dense route already implements search,
+  // refinement and score normalization. Reuse it for ordinary Query when no
+  // fields/vectors are requested, then materialize the public document result
+  // in one batch. Keep topk == 0 on the general engine for its default limit.
+  const bool no_fields = query.output_fields_.has_value()
+                             ? query.output_fields_->empty()
+                             : schema_->forward_fields().empty();
+  if (options_.read_only_ && query.topk_ > 0 && !need_sanitize &&
+      query.filter_.empty() && !query.include_vector_ && no_fields &&
+      field_schema && field_schema->is_dense_vector() &&
+      (field_schema->index_type() == IndexType::HNSW ||
+       field_schema->index_type() == IndexType::VAMANA)) {
+    const auto it = query_internal_ids_fields_.find(field_name);
+    const bool refine = query.target_.query_params_ &&
+                        query.target_.query_params_->is_using_refiner();
+    if (it != query_internal_ids_fields_.end() && it->second.primary &&
+        (!refine || it->second.reference)) {
+      write_lock.unlock();
+      auto result = query_internal_ids_unsafe(query, true, true);
+      if (!result) {
+        return tl::make_unexpected(result.error());
+      }
+      CombinedVectorColumnIndexer::sort_query_results(
+          it->second.metric_type, result->ids.data(), result->scores.data(),
+          result->ids.size());
+      std::vector<int> rows;
+      rows.reserve(result->ids.size());
+      for (const auto id : result->ids) {
+        if (id == -1) {
+          break;
+        }
+        if (id < 0 || id > std::numeric_limits<int>::max()) {
+          return tl::make_unexpected(
+              Status::InternalError("Invalid dense query row ID"));
+        }
+        rows.push_back(static_cast<int>(id));
+      }
+      DocPtrList docs;
+      if (rows.empty()) {
+        return docs;
+      }
+      auto table = read_only_segments_[0]->fetch({USER_ID}, rows);
+      if (!table || table->num_rows() != static_cast<int64_t>(rows.size())) {
+        return tl::make_unexpected(
+            Status::InternalError("Failed to fetch dense query primary keys"));
+      }
+      docs.reserve(rows.size());
+      size_t offset = 0;
+      for (const auto &chunk : table->column(0)->chunks()) {
+        const auto &keys = static_cast<const arrow::StringArray &>(*chunk);
+        for (int64_t i = 0; i < keys.length(); ++i, ++offset) {
+          auto doc = std::make_shared<Doc>();
+          doc->set_pk(keys.GetString(i));
+          doc->set_score(result->scores[offset]);
+          if (query.include_doc_id_) {
+            doc->set_doc_id(static_cast<uint64_t>(result->ids[offset]));
+          }
+          docs.push_back(std::move(doc));
+        }
+      }
+      return docs;
+    }
+  }
+
   auto segments = get_all_segments_unsafe();
   if (!query.target_.get_fts_clause()) {
     write_lock.unlock();
   }
-  if (segments.empty()) {
+  // FTS expressions still require validation when the collection is empty.
+  if (segments.empty() && !query.target_.get_fts_clause()) {
     return DocPtrList();
   }
 
@@ -2938,9 +3016,6 @@ Result<std::vector<DocPtrList>> CollectionImpl::collect_subquery_results(
           [](const auto &sub) { return sub.target_.get_fts_clause(); })) {
     write_lock.unlock();
   }
-  if (segments.empty()) {
-    return std::vector<DocPtrList>{};
-  }
 
   auto execute_query = [&](SearchQuery &pending) -> Result<DocPtrList> {
     auto engine = sqlengine::SQLEngine::create(std::make_shared<Profiler>());
@@ -2973,6 +3048,11 @@ Result<std::vector<DocPtrList>> CollectionImpl::collect_subquery_results(
     query_results.push_back(std::move(results[i].value()));
   }
 
+  // Execute each sub-query's validation before the empty-result fast path.
+  if (segments.empty()) {
+    return std::vector<DocPtrList>{};
+  }
+
   return query_results;
 }
 
@@ -2990,11 +3070,6 @@ Result<GroupResults> CollectionImpl::group_by_query(
         query.group_by_field_name_, "', group_count=", query.group_count_,
         ", group_topk=", query.topk_per_group_));
   }
-  if (query.target_.get_fts_clause()) {
-    return tl::make_unexpected(
-        Status::InvalidArgument("Group-by search requires a vector target"));
-  }
-
   // Determine vector data source (zero-copy for dense, copy+sort for sparse)
   const FieldSchema *field_schema =
       schema_->get_field(query.target_.field_name_);
@@ -3006,7 +3081,7 @@ Result<GroupResults> CollectionImpl::group_by_query(
   CHECK_RETURN_STATUS_EXPECTED(check_write_state());
   auto segments = get_all_segments_unsafe();
   write_lock.unlock();
-  if (segments.empty()) {
+  if (segments.empty() && !query.target_.get_fts_clause()) {
     return GroupResults();
   }
 
@@ -3035,12 +3110,76 @@ Result<DocPtrMap> CollectionImpl::fetch(
   auto segments = get_all_segments_unsafe();
   // Resolve IDs and owning segments at one publication point. Replacements
   // append a new row, so these immutable old IDs can be fetched afterwards.
+  DocPtrMap results;
+  if (!include_vector && pks.size() > 1) {
+    struct Batch {
+      Segment::Ptr segment;
+      std::vector<uint64_t> ids;
+      std::vector<Doc::Ptr *> output;
+    };
+    std::vector<Batch> batches;
+    std::unordered_map<Segment *, size_t> batch_index;
+    std::vector<DocPtrMap::value_type *> entries;
+    entries.reserve(pks.size());
+    for (const auto &pk : pks) {
+      auto [output, inserted] = results.emplace(pk, nullptr);
+      if (!inserted) {
+        continue;
+      }
+      entries.push_back(&*output);
+    }
+    // The usual all-distinct batch can use the caller's keys directly. Only
+    // duplicate inputs need a compact key vector, in first-occurrence order.
+    std::vector<std::string> unique_keys;
+    const auto *lookup_keys = &pks;
+    if (entries.size() != pks.size()) {
+      unique_keys.reserve(entries.size());
+      for (const auto *entry : entries) {
+        unique_keys.push_back(entry->first);
+      }
+      lookup_keys = &unique_keys;
+    }
+    std::vector<uint64_t> doc_ids;
+    auto status = id_map_->multi_get(*lookup_keys, &doc_ids);
+    CHECK_RETURN_STATUS_EXPECTED(status);
+    for (size_t i = 0; i < entries.size(); ++i) {
+      const uint64_t doc_id = doc_ids[i];
+      if (doc_id == INVALID_DOC_ID || delete_store_->is_deleted(doc_id)) {
+        continue;
+      }
+      auto segment = local_segment_by_doc_id(doc_id, segments);
+      if (!segment) {
+        LOG_WARN("doc_id: %zu segment not found", (size_t)doc_id);
+        continue;
+      }
+      auto [index, new_batch] =
+          batch_index.emplace(segment.get(), batches.size());
+      if (new_batch) {
+        batches.push_back(Batch{segment, {}, {}});
+      }
+      auto &batch = batches[index->second];
+      batch.ids.push_back(doc_id);
+      // unordered_map rehash preserves references to its mapped values.
+      batch.output.push_back(&entries[i]->second);
+    }
+    write_lock.unlock();
+    for (auto &batch : batches) {
+      auto docs = batch.segment->fetch_batch(batch.ids, output_fields, false);
+      for (size_t row = 0; row < batch.ids.size(); ++row) {
+        *batch.output[row] = std::move(docs[row]);
+      }
+    }
+    return results;
+  }
+
   std::vector<std::pair<Segment::Ptr, uint64_t>> resolved;
   resolved.reserve(pks.size());
   for (const auto &pk : pks) {
-    uint64_t doc_id = 0;
+    uint64_t doc_id;
+    auto status = id_map_->get(pk, &doc_id);
+    CHECK_RETURN_STATUS_EXPECTED(status);
     Segment::Ptr segment;
-    if (id_map_->has(pk, &doc_id) && !delete_store_->is_deleted(doc_id)) {
+    if (doc_id != INVALID_DOC_ID && !delete_store_->is_deleted(doc_id)) {
       segment = local_segment_by_doc_id(doc_id, segments);
       if (!segment) {
         LOG_WARN("doc_id: %zu segment not found", (size_t)doc_id);
@@ -3049,8 +3188,6 @@ Result<DocPtrMap> CollectionImpl::fetch(
     resolved.emplace_back(std::move(segment), doc_id);
   }
   write_lock.unlock();
-
-  DocPtrMap results;
   for (size_t i = 0; i < pks.size(); ++i) {
     auto &[segment, doc_id] = resolved[i];
     results.emplace(

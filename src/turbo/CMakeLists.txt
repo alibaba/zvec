@@ -89,20 +89,6 @@ endif()
 
 file(GLOB_RECURSE ALL_SRCS *.cc *.c *.h)
 
-# Match the platform gate used by the dedicated RaBitQ indexes.
-if(NOT RABITQ_SUPPORTED)
-  list(FILTER ALL_SRCS EXCLUDE REGEX ".*/quantizer/rabitq_quantizer/.*")
-endif()
-
-# Keep pruning available on AVX2-baseline builds. Use the same target flags
-# and runtime CPU/OS guard as rabitqlib; the top-level gate probes these flags.
-if(RABITQ_SUPPORTED AND RABITQ_TARGET_PROCESSOR MATCHES "^(x86_64|amd64)$")
-  set_property(SOURCE quantizer/rabitq_quantizer/rabitq_scan_avx512.cc
-    APPEND PROPERTY COMPILE_OPTIONS ${RABITQ_AVX512_FLAGS})
-  set_property(SOURCE quantizer/rabitq_quantizer/rabitq_quantizer.cc
-    APPEND PROPERTY COMPILE_DEFINITIONS ZVEC_RABITQ_HAVE_AVX512=1)
-endif()
-
 # Set per-file compile flags for SIMD sources.
 # set_source_files_properties is directory-scoped, so it must be called in the
 # same directory that adds the sources to a target (i.e. here, not in a
@@ -144,7 +130,10 @@ if(NOT ANDROID AND AUTO_DETECT_ARCH AND
         ZVEC_TURBO_SPARSE_HAVE_AVX512FP16)
 
     # SSE2
-    file(GLOB_RECURSE SSE2_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/distance/sse2/*.cc)
+    file(GLOB_RECURSE SSE2_SRCS
+        ${CMAKE_CURRENT_SOURCE_DIR}/distance/sse2/*.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/rotate/sse2/*.cc
+    )
     set_source_files_properties(
         ${SSE2_SRCS}
         PROPERTIES
@@ -213,8 +202,8 @@ if(NOT IOS AND NOT MSVC AND (AUTO_DETECT_ARCH OR ANDROID) AND
     )
 endif()
 
-# Use the compiler-target probe, including macOS cross builds. The joint
-# AVX2 TU must not inherit extra ISA features from a host CPU model flag.
+# Use the compiler-target probe, including macOS cross builds. These kernels
+# must not inherit extra ISA features from a host CPU model flag.
 if(ZVEC_TOPK_TARGET_X86)
     if(MSVC)
         set(_TURBO_INTERLEAVED_AVX2_FLAGS "/arch:AVX2")
@@ -223,11 +212,14 @@ if(ZVEC_TOPK_TARGET_X86)
     else()
         set(_TURBO_INTERLEAVED_AVX2_FLAGS "-march=i686 -mavx2 -mfma -mf16c")
     endif()
-    set_source_files_properties(distance/avx2/interleaved_many_to_many.cc
+    set_source_files_properties(
+        distance/avx2/interleaved_many_to_many.cc
+        rotate/avx2/fht/fht.cc
+        rotate/avx2/opq/opq.cc
         PROPERTIES COMPILE_FLAGS "${_TURBO_INTERLEAVED_AVX2_FLAGS}")
 endif()
 
-# AVX512 joint kernels need AVX512F and FP16 conversion, not BW/DQ/VL/VNNI.
+# Keep the AVX-512 kernels within the ISA promised by their dispatch gates.
 if(ZVEC_TOPK_TARGET_X86)
     if(MSVC)
         set(_TURBO_INTERLEAVED_AVX512_FLAGS "/arch:AVX512")
@@ -236,8 +228,32 @@ if(ZVEC_TOPK_TARGET_X86)
     else()
         set(_TURBO_INTERLEAVED_AVX512_FLAGS "-march=i686 -mavx512f -mf16c")
     endif()
-    set_source_files_properties(distance/avx512/interleaved_many_to_many.cc
+    set_source_files_properties(
+        distance/avx512/interleaved_many_to_many.cc
+        rotate/avx512/fht/fht.cc
+        rotate/avx512/opq/opq.cc
         PROPERTIES COMPILE_FLAGS "${_TURBO_INTERLEAVED_AVX512_FLAGS}")
+    if(NOT MSVC)
+        # Match the original FMA contraction on OPQ's scalar tail.
+        set_property(SOURCE rotate/avx512/opq/opq.cc
+            APPEND PROPERTY COMPILE_OPTIONS -mfma)
+    endif()
+endif()
+
+# The AVX2 and AVX-512 rotation kernels above use a baseline -march. Preserve
+# the scheduling of the probed CPU models without enabling their additional
+# instructions.
+if(ZVEC_TOPK_TARGET_X86 AND NOT MSVC)
+    foreach(_isa AVX2 AVX512)
+        if(TURBO_MARCH_FLAG_${_isa} MATCHES "^-march=(.+)$")
+            set(_rotate_tune "-mtune=${CMAKE_MATCH_1}")
+            string(TOLOWER "${_isa}" _rotate_dir)
+            set_property(SOURCE
+                rotate/${_rotate_dir}/fht/fht.cc
+                rotate/${_rotate_dir}/opq/opq.cc
+                APPEND PROPERTY COMPILE_OPTIONS "${_rotate_tune}")
+        endif()
+    endforeach()
 endif()
 
 # The generic matrix kernel is compiled for the project's baseline. Enabling
@@ -294,7 +310,7 @@ endif()
 set(ZVEC_TURBO_RABITQ_LIBS "")
 if(RABITQ_SUPPORTED)
   # Share Eigen's ABI settings with RaBitQ when both are linked into zvec.
-  list(APPEND ZVEC_TURBO_RABITQ_LIBS rabitqlib::fastscan)
+  list(APPEND ZVEC_TURBO_RABITQ_LIBS rabitqlib::core)
 endif()
 
 cc_library(
@@ -307,8 +323,8 @@ cc_library(
 )
 
 # Eigen (header-only, shipped inside the RaBitQ third-party tree) backs the OPQ
-# rotator and scalar RaBitQ encoder. Keep third-party headers SYSTEM so
-# their warnings do not become errors under STRICT.
+# rotator only. It must be a SYSTEM include: INCS above maps to a plain
+# target_include_directories, and STRICT turns Eigen's own warnings into errors.
 set(TURBO_EIGEN_INC
     ${PROJECT_ROOT_DIR}/thirdparty/RaBitQ-Library/RaBitQ-Library-0.7.0/include)
 foreach(_turbo_tgt zvec_turbo zvec_turbo_objects zvec_turbo_export_objects)

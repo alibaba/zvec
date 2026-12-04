@@ -48,6 +48,26 @@ void BindTurboDistances(TurboQuantizer::Pointer quantizer,
 
 const std::string HNSW_TURBO_QUANTIZER_SEG_ID = "hnsw.turbo_quantizer";
 
+int DumpTurboQuantizerSegment(const IndexStorage::Pointer &storage,
+                              const zvec::turbo::Quantizer &quantizer) {
+  if (!quantizer.require_train()) return 0;
+  std::string state;
+  int ret = quantizer.serialize(&state);
+  if (ret != 0) return ret;
+  if (state.empty()) return IndexError_InvalidFormat;
+  ret = storage->append(HNSW_TURBO_QUANTIZER_SEG_ID,
+                        (state.size() + 31u) & ~size_t(31u));
+  if (ret != 0) return ret;
+  auto segment = storage->get(HNSW_TURBO_QUANTIZER_SEG_ID);
+  if (!segment ||
+      segment->write(0, state.data(), state.size()) != state.size() ||
+      segment->resize(state.size()) != state.size()) {
+    return IndexError_WriteData;
+  }
+  segment->update_data_crc(ailego::Crc32c::Hash(state.data(), state.size(), 0));
+  return 0;
+}
+
 }  // namespace
 
 int HnswStreamer::RestoreQuantizer(
@@ -91,12 +111,8 @@ int HnswStreamer::RestoreQuantizer(
     return ret;
   }
 
-  // Keep the existing RaBitQ segment name so persisted indexes remain readable.
-  auto segment = storage->get(quantizer->requires_original_vectors()
-                                  ? "hnsw.quantizer"
-                                  : HNSW_TURBO_QUANTIZER_SEG_ID);
-  if ((quantizer->requires_original_vectors() || quantizer->require_train()) &&
-      (!segment || !segment->data_size())) {
+  auto segment = storage->get(HNSW_TURBO_QUANTIZER_SEG_ID);
+  if (quantizer->require_train() && (!segment || !segment->data_size())) {
     LOG_ERROR("Missing trained HNSW quantizer state");
     return IndexError_InvalidFormat;
   }
@@ -106,14 +122,12 @@ int HnswStreamer::RestoreQuantizer(
     if (segment->read(0, block, size) != size) {
       return IndexError_ReadData;
     }
-    if ((quantizer->requires_original_vectors() || segment->data_crc()) &&
+    if (segment->data_crc() &&
         ailego::Crc32c::Hash(block.data(), size, 0) != segment->data_crc()) {
       return IndexError_InvalidChecksum;
     }
     ret = quantizer->deserialize(block.data(), size);
     if (ret != 0) return ret;
-    if (quantizer->requires_original_vectors() && quantizer->require_train())
-      return IndexError_NoReady;
   }
   // Deserialization may change the layout; validate the restored state.
   const IndexMeta &rebuilt = quantizer->meta();
@@ -158,24 +172,6 @@ int HnswStreamer::check_params(const void *query, const IndexQueryMeta &qmeta,
     LOG_ERROR("null query");
     return IndexError_InvalidArgument;
   }
-  if (quantizer_ && quantizer_->requires_original_vectors() &&
-      quantizer_->require_train())
-    return IndexError_NoReady;
-  if (!search && quantizer_ && quantizer_->requires_original_vectors() &&
-      !provider_) {
-    LOG_ERROR(
-        "This quantizer requires an original-vector provider for graph "
-        "construction");
-    return IndexError_Unsupported;
-  }
-  if (search && quantizer_ && quantizer_->requires_original_vectors()) {
-    const auto expected = quantizer_->quantized_query_meta();
-    return qmeta.dimension() == expected.dimension() &&
-                   qmeta.data_type() == expected.data_type() &&
-                   qmeta.element_size() == expected.element_size()
-               ? 0
-               : IndexError_Mismatch;
-  }
   if (ailego_unlikely(qmeta.dimension() != meta_.dimension() ||
                       qmeta.data_type() != meta_.data_type() ||
                       qmeta.element_size() != meta_.element_size())) {
@@ -196,7 +192,6 @@ int HnswStreamer::check_params(const void *query, const IndexQueryMeta &qmeta,
 }
 
 int HnswStreamer::init(const IndexMeta &imeta, const ailego::Params &params) {
-  quantizer_.reset();
   meta_ = imeta;
   meta_.set_streamer("HnswStreamer", HnswEntity::kRevision, params);
 
@@ -347,16 +342,11 @@ int HnswStreamer::init(
     return this->init(imeta, params);
   }
 
-  if (quantizer->requires_original_vectors() &&
-      !valid_original_provider(quantizer->dim())) {
-    LOG_ERROR("Invalid original-vector provider for quantizer");
-    return IndexError_InvalidArgument;
-  }
-
   if (dynamic_cast<turbo::PackedCodeQuantizer *>(quantizer.get()) ||
       (quantizer->require_train() && imeta.quantizer_name().empty())) {
     return IndexError_Unsupported;
   }
+  quantizer_ = quantizer;
   IndexMeta meta = imeta;
   auto qparams = meta.quantizer_params();
   qparams.set("input_dimension", static_cast<int64_t>(quantizer->dim()));
@@ -367,18 +357,16 @@ int HnswStreamer::init(
                                        : IndexMeta::DT_FP32));
   meta.set_quantizer(meta.quantizer_name(), meta.quantizer_revision(), qparams);
   int ret = this->init(meta, params);
-  if (ret == 0 && quantizer->requires_original_vectors() &&
-      use_external_vector_) {
-    LOG_ERROR("This quantizer requires in-index vector storage");
-    ret = IndexError_Unsupported;
+  if (ret != 0) {
+    quantizer_.reset();
   }
-  if (ret == 0) quantizer_ = quantizer;
   return ret;
 }
 
 int HnswStreamer::cleanup() {
   if (state_ == STATE_OPENED) {
-    this->close();
+    const int ret = this->close();
+    if (ret != 0) return ret;
   }
 
   LOG_INFO("HnswStreamer cleanup");
@@ -454,48 +442,6 @@ int HnswStreamer::setup_entity() {
   return ret;
 }
 
-bool HnswStreamer::valid_original_provider(int dimension) const {
-  return !provider_ ||
-         (provider_meta_.data_type() == IndexMeta::DT_FP32 &&
-          provider_meta_.dimension() == static_cast<uint32_t>(dimension) &&
-          provider_meta_.element_size() ==
-              static_cast<size_t>(dimension) * sizeof(float));
-}
-
-int HnswStreamer::create_quantizer_segment(
-    const IndexStorage::Pointer &storage) {
-  const bool original_vectors = quantizer_->requires_original_vectors();
-  if (!original_vectors && !quantizer_->require_train()) return 0;
-  if (original_vectors && quantizer_->require_train()) {
-    if (!provider_ || provider_->count() == 0) {
-      LOG_ERROR(
-          "Training this quantizer requires a non-empty original-vector "
-          "provider before creating HNSW");
-      return IndexError_NoReady;
-    }
-    const int ret = quantizer_->train(provider_);
-    if (ret != 0) return ret;
-    if (quantizer_->require_train()) return IndexError_NoReady;
-  }
-  std::string state;
-  int ret = quantizer_->serialize(&state);
-  if (ret != 0) return ret;
-  if (state.empty()) return IndexError_InvalidFormat;
-  const std::string segment_id =
-      original_vectors ? "hnsw.quantizer" : HNSW_TURBO_QUANTIZER_SEG_ID;
-  const size_t capacity =
-      original_vectors ? state.size() : (state.size() + 31u) & ~size_t(31u);
-  ret = storage->append(segment_id, capacity);
-  if (ret != 0) return ret;
-  auto segment = storage->get(segment_id);
-  if (!segment ||
-      segment->write(0, state.data(), state.size()) != state.size() ||
-      segment->resize(state.size()) != state.size())
-    return IndexError_WriteData;
-  segment->update_data_crc(ailego::Crc32c::Hash(state.data(), state.size(), 0));
-  return 0;
-}
-
 int HnswStreamer::open(IndexStorage::Pointer stg) {
   return open(std::move(stg), false);
 }
@@ -520,6 +466,12 @@ int HnswStreamer::dump_with_vectors(const IndexDumper::Pointer &dumper) {
   if (state_ != STATE_OPENED || !build_vector_source_) {
     return IndexError_NoReady;
   }
+  exclusive_operations_.fetch_add(1, std::memory_order_acq_rel);
+  AILEGO_DEFER(
+      [&] { exclusive_operations_.fetch_sub(1, std::memory_order_release); });
+  std::lock_guard<ailego::SharedMutex> lock(shared_mutex_);
+  const int neighbor_status = flush_neighbor_updates();
+  if (neighbor_status != 0) return neighbor_status;
   int ret = IndexHelper::SerializeToDumper(meta_, dumper.get());
   return ret != 0 ? ret
                   : entity_->dump_with_vectors(dumper, *build_vector_source_,
@@ -568,14 +520,13 @@ int HnswStreamer::open(IndexStorage::Pointer stg, bool read_only) {
   }
   IndexMeta index_meta;
   ret = entity_->get_index_meta(&index_meta);
-  const bool new_index = ret == IndexError_NoExist;
-  if (new_index) {
+  if (ret == IndexError_NoExist) {
     if (!quantizer_ && !meta_.quantizer_name().empty()) {
       ret = RestoreQuantizer(stg_ref, meta_, &quantizer_);
       if (ret != 0) return ret;
     }
     if (quantizer_) {
-      ret = create_quantizer_segment(stg_ref);
+      ret = DumpTurboQuantizerSegment(stg_ref, *quantizer_);
       if (ret != 0) return ret;
     }
     // Set IndexMeta for the new index
@@ -600,8 +551,7 @@ int HnswStreamer::open(IndexStorage::Pointer stg, bool read_only) {
       meta_.set_quantizer(index_meta.quantizer_name(),
                           index_meta.quantizer_revision(),
                           index_meta.quantizer_params());
-      if (!quantizer_ || quantizer_->require_train() ||
-          quantizer_->requires_original_vectors()) {
+      if (!quantizer_ || quantizer_->require_train()) {
         ret = RestoreQuantizer(stg_ref, meta_, &quantizer_);
         if (ret != 0) return ret;
       }
@@ -622,11 +572,6 @@ int HnswStreamer::open(IndexStorage::Pointer stg, bool read_only) {
                           index_meta.converter_revision(),
                           index_meta.converter_params());
     }
-  }
-
-  if (!new_index && quantizer_ && quantizer_->requires_original_vectors() &&
-      (use_external_vector_ || !valid_original_provider(quantizer_->dim()))) {
-    return IndexError_Mismatch;
   }
 
   auto valid_vector_layout = [](size_t vector_size, size_t extra_values_size) {
@@ -804,7 +749,8 @@ int HnswStreamer::open(IndexStorage::Pointer stg, bool read_only) {
     case HnswStorageMode::kBufferPool:
       alg_ = HnswAlgorithmBase::UPointer(
           new HnswAlgorithm<HnswBufferPoolStreamerEntity>(
-              static_cast<HnswBufferPoolStreamerEntity &>(*entity_)));
+              static_cast<HnswBufferPoolStreamerEntity &>(*entity_),
+              read_only));
       break;
     case HnswStorageMode::kContiguous: {
       auto &contiguous_entity =
@@ -815,18 +761,19 @@ int HnswStreamer::open(IndexStorage::Pointer stg, bool read_only) {
         return build_ret;
       }
       alg_ = HnswAlgorithmBase::UPointer(
-          new HnswAlgorithm<HnswContiguousStreamerEntity>(contiguous_entity));
+          new HnswAlgorithm<HnswContiguousStreamerEntity>(contiguous_entity,
+                                                          read_only));
       break;
     }
     case HnswStorageMode::kExternal:
       alg_ = HnswAlgorithmBase::UPointer(
           new HnswAlgorithm<HnswExternalStreamerEntity>(
-              static_cast<HnswExternalStreamerEntity &>(*entity_)));
+              static_cast<HnswExternalStreamerEntity &>(*entity_), read_only));
       break;
     default:
       alg_ =
           HnswAlgorithmBase::UPointer(new HnswAlgorithm<HnswMmapStreamerEntity>(
-              static_cast<HnswMmapStreamerEntity &>(*entity_)));
+              static_cast<HnswMmapStreamerEntity &>(*entity_), read_only));
       break;
   }
   ret = alg_->init();
@@ -841,10 +788,34 @@ int HnswStreamer::open(IndexStorage::Pointer stg, bool read_only) {
   return 0;
 }
 
+bool HnswStreamer::lock_for_add() {
+  if (shared_mutex_.try_lock_shared()) return true;
+  // A checkpoint can finish while the insert waits. Dumps still reject
+  // concurrent inserts instead of admitting them into a snapshot.
+  if (exclusive_operations_.load(std::memory_order_acquire)) return false;
+  std::lock_guard<std::mutex> lock(checkpoint_mutex_);
+  return !exclusive_operations_.load(std::memory_order_acquire) &&
+         shared_mutex_.try_lock_shared();
+}
+
+int HnswStreamer::flush_neighbor_updates() {
+  if (!alg_ || !alg_->has_pending_neighbors()) return 0;
+  return alg_->flush_neighbors([this]() {
+    auto context = create_context();
+    if (context) bind_add_dist_space(static_cast<HnswContext *>(context.get()));
+    return context;
+  });
+}
+
 int HnswStreamer::close() {
   LOG_INFO("HnswStreamer close");
+  exclusive_operations_.fetch_add(1, std::memory_order_acq_rel);
+  AILEGO_DEFER(
+      [&] { exclusive_operations_.fetch_sub(1, std::memory_order_release); });
+  std::lock_guard<ailego::SharedMutex> lock(shared_mutex_);
+  const int neighbor_status = flush_neighbor_updates();
+  if (neighbor_status != 0) return neighbor_status;
 
-  stats_.clear();
   if (metric_) {
     meta_.set_metric(metric_->name(), 0, metric_->params());
   }
@@ -856,6 +827,7 @@ int HnswStreamer::close() {
   if (ret != 0) {
     return ret;
   }
+  stats_.clear();
   state_ = STATE_INITED;
 
   return 0;
@@ -863,6 +835,10 @@ int HnswStreamer::close() {
 
 int HnswStreamer::flush(uint64_t checkpoint) {
   LOG_INFO("HnswStreamer flush checkpoint=%zu", (size_t)checkpoint);
+  std::lock_guard<std::mutex> checkpoint_lock(checkpoint_mutex_);
+  std::lock_guard<ailego::SharedMutex> lock(shared_mutex_);
+  const int neighbor_status = flush_neighbor_updates();
+  if (neighbor_status != 0) return neighbor_status;
 
   if (metric_) {
     meta_.set_metric(metric_->name(), 0, metric_->params());
@@ -874,16 +850,20 @@ int HnswStreamer::flush(uint64_t checkpoint) {
 int HnswStreamer::dump(const IndexDumper::Pointer &dumper) {
   LOG_INFO("HnswStreamer dump");
 
+  exclusive_operations_.fetch_add(1, std::memory_order_acq_rel);
+  AILEGO_DEFER(
+      [&] { exclusive_operations_.fetch_sub(1, std::memory_order_release); });
   shared_mutex_.lock();
   AILEGO_DEFER([&]() { shared_mutex_.unlock(); });
+  const int neighbor_status = flush_neighbor_updates();
+  if (neighbor_status != 0) return neighbor_status;
 
   int ret = IndexHelper::SerializeToDumper(meta_, dumper.get());
   if (ret != 0) {
     LOG_ERROR("Failed to serialize meta into dumper.");
     return ret;
   }
-  if (quantizer_ && (quantizer_->require_train() ||
-                     quantizer_->requires_original_vectors())) {
+  if (quantizer_ && quantizer_->require_train()) {
     std::string state;
     ret = quantizer_->serialize(&state);
     if (ret != 0) return ret;
@@ -894,10 +874,8 @@ int HnswStreamer::dump(const IndexDumper::Pointer &dumper) {
     if (dumper->write(state.data(), state.size()) != state.size()) {
       return IndexError_WriteData;
     }
-    ret = dumper->append(quantizer_->requires_original_vectors()
-                             ? "hnsw.quantizer"
-                             : HNSW_TURBO_QUANTIZER_SEG_ID,
-                         size, state.size() - size, crc);
+    ret = dumper->append(HNSW_TURBO_QUANTIZER_SEG_ID, size, state.size() - size,
+                         crc);
     if (ret != 0) return ret;
   }
   return entity_->dump(dumper);
@@ -914,8 +892,8 @@ IndexStreamer::Context::Pointer HnswStreamer::create_context() const {
     LOG_ERROR("CreateContext clone init failed");
     return Context::Pointer();
   }
-  HnswContext *ctx =
-      new (std::nothrow) HnswContext(meta_.dimension(), metric_, entity);
+  std::unique_ptr<HnswContext> ctx(
+      new (std::nothrow) HnswContext(meta_.dimension(), metric_, entity));
   if (ailego_unlikely(ctx == nullptr)) {
     LOG_ERROR("Failed to new HnswContext");
     return Context::Pointer();
@@ -935,7 +913,6 @@ IndexStreamer::Context::Pointer HnswStreamer::create_context() const {
 
   if (ailego_unlikely(ctx->init(HnswContext::kStreamerContext)) != 0) {
     LOG_ERROR("Init HnswContext failed");
-    delete ctx;
     return Context::Pointer();
   }
   uint32_t estimate_doc_count = 0;
@@ -948,7 +925,7 @@ IndexStreamer::Context::Pointer HnswStreamer::create_context() const {
 
   if (build_vector_source_) ctx->set_vector_source(build_vector_source_);
 
-  return Context::Pointer(ctx);
+  return Context::Pointer(std::move(ctx));
 }
 
 IndexProvider::Pointer HnswStreamer::create_provider() const {
@@ -996,15 +973,6 @@ void HnswStreamer::bind_search_dist_space(HnswContext *ctx) const {
       metric_ ? metric_->extra_values_size_per_vector() : 0;
   ctx->bind_dist_space(search_distance_, search_batch_distance_, nullptr,
                        meta_.element_size(), extra_values_size);
-  if (quantizer_ && quantizer_->supports_distance_refinement()) {
-    ctx->dist_calculator().set_estimate_distance(
-        [quantizer = quantizer_](const void *dp, const void *q, float *score,
-                                 float *lower) {
-          const auto estimate = quantizer->estimate_distance_dp_query(dp, q);
-          *score = estimate.distance;
-          *lower = estimate.lower_bound;
-        });
-  }
 }
 
 //! Add a vector with id into index
@@ -1042,7 +1010,7 @@ int HnswStreamer::add_with_id_impl(uint32_t id, const void *query,
                PARAM_HNSW_STREAMER_DOCS_SOFT_LIMIT.c_str());
     }
   }
-  if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
+  if (ailego_unlikely(!lock_for_add())) {
     LOG_ERROR("Cannot add vector while dumping index");
     (*stats_.mutable_discarded_count())++;
     return IndexError_Unsupported;
@@ -1086,7 +1054,12 @@ int HnswStreamer::add_with_id_impl(uint32_t id, const void *query,
     }
   }
 
-  level_t level = alg_->get_random_level();
+  // Per-call external sources are borrowed only until this add returns.
+  const bool replayable = storage_mode() != HnswStorageMode::kExternal ||
+                          build_vector_source_ || provider_;
+  const level_t level = alg_->get_random_level();
+  ret = ctx->prepare_insertion(level, replayable);
+  if (ret != 0) return ret;
   ret = entity_->add_vector_with_id(level, id, query);
   if (ailego_unlikely(ret != 0)) {
     LOG_ERROR("Hnsw streamer add vector failed");
@@ -1145,7 +1118,7 @@ int HnswStreamer::add_impl(uint64_t pkey, const void *query,
                PARAM_HNSW_STREAMER_DOCS_SOFT_LIMIT.c_str());
     }
   }
-  if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
+  if (ailego_unlikely(!lock_for_add())) {
     LOG_ERROR("Cannot add vector while dumping index");
     (*stats_.mutable_discarded_count())++;
     return IndexError_Unsupported;
@@ -1188,7 +1161,12 @@ int HnswStreamer::add_impl(uint64_t pkey, const void *query,
     }
   }
 
-  level_t level = alg_->get_random_level();
+  // Per-call external sources are borrowed only until this add returns.
+  const bool replayable = storage_mode() != HnswStorageMode::kExternal ||
+                          build_vector_source_ || provider_;
+  const level_t level = alg_->get_random_level();
+  ret = ctx->prepare_insertion(level, replayable);
+  if (ret != 0) return ret;
   node_id_t id;
   ret = entity_->add_vector(level, pkey, query, &id);
   if (ailego_unlikely(ret != 0)) {
@@ -1233,7 +1211,8 @@ int HnswStreamer::search_impl(const void *query, const IndexQueryMeta &qmeta,
     return IndexError_Cast;
   }
 
-  if (entity_->doc_cnt() <= ctx->get_bruteforce_threshold()) {
+  if (entity_->doc_cnt() <= ctx->get_bruteforce_threshold() ||
+      ailego_unlikely(alg_->has_pending_neighbors())) {
     return search_bf_impl(query, qmeta, count, context);
   }
 
@@ -1297,7 +1276,8 @@ int HnswStreamer::search_candidates_impl(
     return IndexError_InvalidArgument;
   }
 
-  if (entity_->doc_cnt() <= ctx->get_bruteforce_threshold()) {
+  if (entity_->doc_cnt() <= ctx->get_bruteforce_threshold() ||
+      ailego_unlikely(alg_->has_pending_neighbors())) {
     return IndexRunner::search_candidates_impl(query, qmeta, keys, context,
                                                scores);
   }

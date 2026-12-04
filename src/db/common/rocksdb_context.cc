@@ -14,11 +14,14 @@
 
 
 #include "rocksdb_context.h"
+#include <algorithm>
+#include <rocksdb/comparator.h>
 #include <rocksdb/filter_policy.h>
 #include <rocksdb/memtablerep.h>
 #include <rocksdb/slice_transform.h>
 #include <rocksdb/statistics.h>
 #include <rocksdb/table.h>
+#include <rocksdb/table_properties.h>
 #include <rocksdb/utilities/checkpoint.h>
 #include <zvec/ailego/logger/logger.h>
 
@@ -60,30 +63,57 @@ Status RocksdbContext::create(Args args) {
   }
   db_.reset(db);
 
-  bool has_default = false;
+  // Create every column family with one CreateColumnFamilies() call, which
+  // writes and syncs the OPTIONS file once instead of once per family.
+  std::vector<rocksdb::ColumnFamilyDescriptor> cf_descriptors;
   for (const auto &column_name : args.column_names) {
     if (column_name == rocksdb::kDefaultColumnFamilyName) {
-      cf_handles_.push_back(db->DefaultColumnFamily());
-      has_default = true;
       continue;
     }
-    rocksdb::ColumnFamilyHandle *cf_handle{nullptr};
     rocksdb::ColumnFamilyOptions cf_options(create_opts_);
     auto it = per_cf_merge_ops_.find(column_name);
     if (it != per_cf_merge_ops_.end() && it->second) {
       cf_options.merge_operator = it->second;
     }
-    s = db->CreateColumnFamily(cf_options, column_name, &cf_handle);
+    cf_descriptors.emplace_back(column_name, cf_options);
+  }
+  std::vector<rocksdb::ColumnFamilyHandle *> created;
+  if (!cf_descriptors.empty()) {
+    s = db->CreateColumnFamilies(cf_descriptors, &created);
     if (!s.ok()) {
-      LOG_ERROR("Failed to create cf[%s] in RocksDB[%s], code[%d], reason[%s]",
-                column_name.c_str(), args.db_path.c_str(), s.code(),
-                s.ToString().c_str());
-      delete_cf_handles();
+      // RocksDB stops at the first family it cannot create and returns the
+      // handles it created before it. If it created them all, writing the
+      // OPTIONS file failed.
+      if (created.size() < cf_descriptors.size()) {
+        LOG_ERROR(
+            "Failed to create cf[%s] in RocksDB[%s], code[%d], reason[%s]",
+            cf_descriptors[created.size()].name.c_str(), args.db_path.c_str(),
+            s.code(), s.ToString().c_str());
+      } else {
+        LOG_ERROR(
+            "Failed to write OPTIONS of RocksDB[%s], code[%d], reason[%s]",
+            args.db_path.c_str(), s.code(), s.ToString().c_str());
+      }
+      for (auto *handle : created) {
+        db->DestroyColumnFamilyHandle(handle);
+      }
       db->Close();
       db_.reset();
       return Status::InternalError();
     }
-    cf_handles_.push_back(cf_handle);
+  }
+
+  // Same handle order as creating one family at a time: column_names order,
+  // with the default family where it is listed, else last.
+  bool has_default = false;
+  size_t next = 0;
+  for (const auto &column_name : args.column_names) {
+    if (column_name == rocksdb::kDefaultColumnFamilyName) {
+      cf_handles_.push_back(db->DefaultColumnFamily());
+      has_default = true;
+    } else {
+      cf_handles_.push_back(created[next++]);
+    }
   }
   if (!has_default) {
     cf_handles_.push_back(db->DefaultColumnFamily());
@@ -427,7 +457,6 @@ Status RocksdbContext::create_cf(const std::string &cf_name) {
 
   rocksdb::ColumnFamilyHandle *cf_handle{nullptr};
   rocksdb::ColumnFamilyOptions cf_options(create_opts_);
-  // Apply per-CF merge operator if one was registered for this CF name
   auto it = per_cf_merge_ops_.find(cf_name);
   if (it != per_cf_merge_ops_.end() && it->second) {
     cf_options.merge_operator = it->second;
@@ -521,11 +550,109 @@ Status RocksdbContext::reset_cf(const std::string &cf_name) {
     LOG_DEBUG("Reset cf[%s] in RocksDB[%s]", cf_name.c_str(), db_path_.c_str());
     return Status::OK();
   } else {
+    cf_handles_.erase(cf_handles_.begin() + index);
     LOG_ERROR("Failed to create cf[%s] in RocksDB[%s], code[%d], reason[%s]",
               cf_name.c_str(), db_path_.c_str(), s.code(),
               s.ToString().c_str());
     return Status::InternalError();
   }
+}
+
+
+namespace {
+
+struct CompactionRange {
+  std::string begin;
+  std::string end;
+};
+
+rocksdb::Status collect_compaction_ranges(
+    rocksdb::DB &db, rocksdb::ColumnFamilyHandle *cf,
+    std::vector<CompactionRange> *ranges) {
+  rocksdb::TablePropertiesCollection properties;
+  auto s = db.GetPropertiesOfAllTables(cf, &properties);
+  if (!s.ok()) {
+    return s;
+  }
+
+  rocksdb::ColumnFamilyMetaData meta;
+  db.GetColumnFamilyMetaData(cf, &meta);
+  if (meta.file_count == 0) {
+    return rocksdb::Status::OK();
+  }
+
+  const auto small_file_limit = db.GetOptions(cf).target_file_size_base / 4;
+  const auto should_combine = [small_file_limit](const auto &left,
+                                                 const auto &right) {
+    // Require a comparable neighbor so appending a single tiny SST cannot
+    // repeatedly rewrite a much larger accumulated file.
+    const auto [smaller, larger] = std::minmax(left.size, right.size);
+    return larger < small_file_limit && smaller >= larger / 4;
+  };
+
+  for (const auto &level : meta.levels) {
+    const auto &files = level.files;
+    bool extend_range = false;
+    for (size_t i = 0; i < files.size(); ++i) {
+      const auto &file = files[i];
+      auto it = properties.find(file.directory + "/" + file.relative_filename);
+      bool selected =
+          it == properties.end() || it->second->num_merge_operands > 0;
+      if (level.level > 0) {
+        selected = selected || (i > 0 && should_combine(files[i - 1], file)) ||
+                   (i + 1 < files.size() && should_combine(file, files[i + 1]));
+      }
+      if (selected) {
+        if (extend_range) {
+          ranges->back().end = file.largestkey;
+        } else {
+          ranges->push_back({file.smallestkey, file.largestkey});
+        }
+      }
+      extend_range = selected && level.level > 0;
+    }
+  }
+  return rocksdb::Status::OK();
+}
+
+}  // namespace
+
+
+rocksdb::Status RocksdbContext::compact_cf(rocksdb::ColumnFamilyHandle *cf) {
+  rocksdb::CompactRangeOptions options;
+  auto s = db_->CompactRange(options, cf, nullptr, nullptr);
+  if (!s.ok()) {
+    return s;
+  }
+
+  std::vector<CompactionRange> ranges;
+  s = collect_compaction_ranges(*db_, cf, &ranges);
+  if (!s.ok() || ranges.empty()) {
+    return s;
+  }
+
+  options.bottommost_level_compaction =
+      rocksdb::BottommostLevelCompaction::kForceOptimized;
+  const auto *comparator = cf->GetComparator();
+  std::sort(ranges.begin(), ranges.end(), [&](const auto &a, const auto &b) {
+    return comparator->Compare(a.begin, b.begin) < 0;
+  });
+  for (size_t i = 0; i < ranges.size();) {
+    auto &range = ranges[i++];
+    while (i < ranges.size() &&
+           comparator->Compare(ranges[i].begin, range.end) <= 0) {
+      if (comparator->Compare(range.end, ranges[i].end) < 0) {
+        range.end = ranges[i].end;
+      }
+      ++i;
+    }
+    rocksdb::Slice begin(range.begin), end(range.end);
+    s = db_->CompactRange(options, cf, &begin, &end);
+    if (!s.ok()) {
+      return s;
+    }
+  }
+  return rocksdb::Status::OK();
 }
 
 
@@ -537,26 +664,41 @@ void RocksdbContext::delete_cf_handles() {
 }
 
 
-Status RocksdbContext::compact() {
+Status RocksdbContext::compact(const std::vector<std::string> &column_names) {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (read_only_) {
+    LOG_ERROR("Cannot compact RocksDB[%s] in read-only mode", db_path_.c_str());
+    return Status::PermissionDenied();
+  }
 
-  for (auto cf : cf_handles_) {
-    auto s = db_->CompactRange(compact_range_opts_, cf, nullptr, nullptr);
-    if (!s.ok()) {
-      LOG_ERROR("Failed to compact cf[%s] in RocksDB[%s], code[%d], reason[%s]",
-                cf->GetName().c_str(), db_path_.c_str(), s.code(),
-                s.ToString().c_str());
+  std::vector<rocksdb::ColumnFamilyHandle *> selected;
+  if (column_names.empty()) {
+    selected = cf_handles_;
+  } else {
+    for (const auto &name : column_names) {
+      auto it =
+          std::find_if(cf_handles_.begin(), cf_handles_.end(),
+                       [&name](auto *cf) { return cf->GetName() == name; });
+      if (it == cf_handles_.end()) {
+        LOG_ERROR("Column family[%s] does not exist in RocksDB[%s]",
+                  name.c_str(), db_path_.c_str());
+        return Status::InvalidArgument();
+      }
+      if (std::find(selected.begin(), selected.end(), *it) == selected.end()) {
+        selected.push_back(*it);
+      }
     }
   }
-  auto s = db_->CompactRange(compact_range_opts_, nullptr, nullptr);
-  if (s.ok()) {
-    LOG_DEBUG("Compacted RocksDB[%s]", db_path_.c_str());
-    return Status::OK();
-  } else {
-    LOG_ERROR("Failed to compact RocksDB[%s], code[%d], reason[%s]",
-              db_path_.c_str(), s.code(), s.ToString().c_str());
-    return Status::InternalError();
+
+  for (auto *cf : selected) {
+    if (auto s = compact_cf(cf); !s.ok()) {
+      LOG_ERROR("Failed to compact cf[%s] of RocksDB[%s], code[%d], reason[%s]",
+                cf->GetName().c_str(), db_path_.c_str(), s.code(),
+                s.ToString().c_str());
+      return Status::InternalError();
+    }
   }
+  return Status::OK();
 }
 
 

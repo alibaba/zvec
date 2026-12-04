@@ -53,7 +53,7 @@ class InvertedIndexer {
     Ptr indexer =
         std::make_shared<InvertedIndexer>(collection_name, working_dir, fields);
     auto status = indexer->open(create_dir_if_missing, read_only);
-    if (open_status != nullptr) {
+    if (open_status) {
       *open_status = status;
     }
     if (status.ok()) {
@@ -81,7 +81,7 @@ class InvertedIndexer {
 
   Status create_snapshot(const std::string &snapshot_dir);
 
-  Status seal();
+  Status seal(const std::vector<std::string> &field_names = {});
 
   // Readers can retain this context after its segment installs another
   // generation. Release the directory only after the native DB is closed.
@@ -111,6 +111,9 @@ class InvertedIndexer {
   using FILE = ailego::File;
 
   Status open(bool create_dir_if_missing, bool read_only);
+
+  void append_column_families(const FieldSchema &field,
+                              std::vector<std::string> &names) const;
 
   inline bool allow_range_optimization(const FieldSchema &field) const {
     bool not_allowed =
