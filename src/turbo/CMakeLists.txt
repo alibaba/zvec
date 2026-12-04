@@ -134,31 +134,17 @@ if(NOT ANDROID AND AUTO_DETECT_ARCH AND
     file(GLOB_RECURSE SSE2_SRCS
         ${CMAKE_CURRENT_SOURCE_DIR}/distance/sse2/*.cc
     )
-    list(FILTER SSE2_SRCS EXCLUDE REGEX "/sse2/fp32/")
-    set_source_files_properties(
-        ${SSE2_SRCS}
-        PROPERTIES
-        COMPILE_FLAGS "${TURBO_MARCH_FLAG_SSE2}"
-    )
+    set_legacy_simd_flags("${TURBO_MARCH_FLAG_SSE2}" ${SSE2_SRCS})
 
     # AVX2
     file(GLOB_RECURSE AVX2_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/distance/avx2/*.cc)
-    list(FILTER AVX2_SRCS EXCLUDE REGEX "/avx2/fp32/")
-    set_source_files_properties(
-        ${AVX2_SRCS}
-        PROPERTIES
-        COMPILE_FLAGS "${TURBO_MARCH_FLAG_AVX2}"
-    )
+    set_legacy_simd_flags("${TURBO_MARCH_FLAG_AVX2}" ${AVX2_SRCS})
 
     # AVX512-FP16
     file(GLOB_RECURSE AVX512FP16_SRCS
         ${CMAKE_CURRENT_SOURCE_DIR}/distance/avx512_fp16/*.cc
     )
-    set_source_files_properties(
-        ${AVX512FP16_SRCS}
-        PROPERTIES
-        COMPILE_FLAGS "${TURBO_MARCH_FLAG_AVX512FP16}"
-    )
+    set_legacy_simd_flags("${TURBO_MARCH_FLAG_AVX512FP16}" ${AVX512FP16_SRCS})
 
     # AVX512
     file(GLOB_RECURSE AVX512_SRCS
@@ -166,12 +152,7 @@ if(NOT ANDROID AND AUTO_DETECT_ARCH AND
         ${CMAKE_CURRENT_SOURCE_DIR}/distance/avx512_vnni/*.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/distance/avx512/*.cc
     )
-    list(FILTER AVX512_SRCS EXCLUDE REGEX "/avx512/fp32/")
-    set_source_files_properties(
-        ${AVX512_SRCS}
-        PROPERTIES
-        COMPILE_FLAGS "${TURBO_MARCH_FLAG_AVX512}"
-    )
+    set_legacy_simd_flags("${TURBO_MARCH_FLAG_AVX512}" ${AVX512_SRCS})
 
     # These INT8 kernels promise AVX2 or AVX512F+BW, not the full feature set of
     # the CPU model selected above. In particular, icelake-server lets Clang
@@ -185,12 +166,10 @@ if(NOT ANDROID AND AUTO_DETECT_ARCH AND
           ${CMAKE_CURRENT_SOURCE_DIR}/distance/avx2/record_quantized_int8/*.cc)
       file(GLOB AVX512_RECORD_INT8_SRCS
           ${CMAKE_CURRENT_SOURCE_DIR}/distance/avx512/record_quantized_int8/*.cc)
-      set_source_files_properties(distance/avx2/raw_int8/distance.cc
-          ${AVX2_RECORD_INT8_SRCS}
-          PROPERTIES COMPILE_FLAGS "${_TURBO_INT8_BASE} -mavx2")
-      set_source_files_properties(distance/avx512/raw_int8/distance.cc
-          ${AVX512_RECORD_INT8_SRCS}
-          PROPERTIES COMPILE_FLAGS "${_TURBO_INT8_BASE} -mavx512f -mavx512bw")
+      set_legacy_simd_flags("${_TURBO_INT8_BASE} -mavx2"
+          distance/avx2/raw_int8/distance.cc ${AVX2_RECORD_INT8_SRCS})
+      set_legacy_simd_flags("${_TURBO_INT8_BASE} -mavx512f -mavx512bw"
+          distance/avx512/raw_int8/distance.cc ${AVX512_RECORD_INT8_SRCS})
     endif()
 endif()
 
@@ -198,11 +177,7 @@ if(NOT IOS AND NOT MSVC AND (AUTO_DETECT_ARCH OR ANDROID) AND
    _TURBO_TARGET_ARCH MATCHES "^(arm|arm64)$")
     file(GLOB_RECURSE NEON_FP16_SRCS
         ${CMAKE_CURRENT_SOURCE_DIR}/distance/neon_fp16/*.cc)
-    set_source_files_properties(
-        ${NEON_FP16_SRCS}
-        PROPERTIES
-        COMPILE_FLAGS "${TURBO_MARCH_FLAG_NEON_FP16}"
-    )
+    set_legacy_simd_flags("${TURBO_MARCH_FLAG_NEON_FP16}" ${NEON_FP16_SRCS})
 endif()
 
 # Use the compiler-target probe, including macOS cross builds. These kernels
@@ -215,9 +190,8 @@ if(ZVEC_TURBO_TARGET_X86)
     else()
         set(_TURBO_INTERLEAVED_AVX2_FLAGS "-march=i686 -mavx2 -mfma -mf16c")
     endif()
-    set_source_files_properties(
-        distance/avx2/interleaved_many_to_many.cc
-        PROPERTIES COMPILE_FLAGS "${_TURBO_INTERLEAVED_AVX2_FLAGS}")
+    set_legacy_simd_flags("${_TURBO_INTERLEAVED_AVX2_FLAGS}"
+        distance/avx2/interleaved_many_to_many.cc)
 endif()
 
 # Keep the AVX-512 kernels within the ISA promised by their dispatch gates.
@@ -229,9 +203,8 @@ if(ZVEC_TURBO_TARGET_X86)
     else()
         set(_TURBO_INTERLEAVED_AVX512_FLAGS "-march=i686 -mavx512f -mf16c")
     endif()
-    set_source_files_properties(
-        distance/avx512/interleaved_many_to_many.cc
-        PROPERTIES COMPILE_FLAGS "${_TURBO_INTERLEAVED_AVX512_FLAGS}")
+    set_legacy_simd_flags("${_TURBO_INTERLEAVED_AVX512_FLAGS}"
+        distance/avx512/interleaved_many_to_many.cc)
 endif()
 
 # The AVX2 and AVX-512 rotation kernels above use a baseline -march. Preserve
@@ -279,8 +252,7 @@ endif()
 # Keep this translation unit at the ISA promised by its runtime dispatch gate.
 if(NOT MSVC AND _TURBO_TARGET_ARCH STREQUAL "arm64" AND
    (NOT CMAKE_OSX_ARCHITECTURES OR CMAKE_OSX_ARCHITECTURES STREQUAL "arm64"))
-    set_source_files_properties(distance/neon/interleaved_many_to_many.cc
-        PROPERTIES COMPILE_FLAGS "-march=armv8-a")
+    set_legacy_simd_flags("-march=armv8-a" distance/neon/interleaved_many_to_many.cc)
 endif()
 
 set(ZVEC_TURBO_DEFS)
