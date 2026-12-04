@@ -35,7 +35,7 @@ SearchPoolBackend select_search_pool([[maybe_unused]] size_t capacity) {
     return SearchPoolBackend::BlockHeapAvx2;
   }
 #endif
-  return SearchPoolBackend::LinearPool;
+  return SearchPoolBackend::Scalar;
 }
 
 }  // namespace zvec::turbo

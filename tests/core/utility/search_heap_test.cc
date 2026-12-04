@@ -49,7 +49,7 @@ TEST(SearchHeap, ReusesSelectedTopkAndExportsInDistanceOrder) {
 
 TEST(SearchHeap, ExportsLinearPoolWithoutMaterializingTopk) {
   SearchHeap heap;
-  auto &pool = heap.reset<turbo::LinearPool<float>>(3, 4);
+  auto &pool = heap.reset<LinearPool<float>>(3, 4);
   const uint32_t input_ids[] = {30, 10, 20, 40};
   const float distances[] = {3.0f, 1.0f, 2.0f, 4.0f};
   pool.push_block(distances, input_ids, 4);
@@ -63,7 +63,7 @@ TEST(SearchHeap, ExportsLinearPoolWithoutMaterializingTopk) {
 
   heap.dispatch([&](auto &active) {
     using Pool = std::decay_t<decltype(active)>;
-    EXPECT_TRUE((std::is_same_v<Pool, turbo::LinearPool<float>>));
+    EXPECT_TRUE((std::is_same_v<Pool, LinearPool<float>>));
     EXPECT_EQ(static_cast<void *>(&pool), static_cast<void *>(&active));
   });
 }
@@ -76,8 +76,8 @@ TEST(SearchHeap, SelectsSearchPoolAtWindowBoundaries) {
     const auto backend = select_search_pool(capacity);
     heap.dispatch([&](auto &active) {
       using Heap = std::decay_t<decltype(active)>;
-      EXPECT_EQ(backend == Backend::LinearPool,
-                (std::is_same_v<Heap, turbo::LinearPool<float>>));
+      EXPECT_EQ(backend == Backend::Scalar,
+                (std::is_same_v<Heap, LinearPool<float>>));
 #if defined(ZVEC_TURBO_HAVE_AVX512)
       EXPECT_EQ(backend == Backend::FlatBeamAvx512,
                 (std::is_same_v<Heap, turbo::FlatBeam>));
@@ -107,7 +107,7 @@ TEST(SearchHeap, SelectsSearchPoolAtWindowBoundaries) {
 TEST(SearchHeap, SimdPolicyUsesLayoutWithinItsWindow) {
   [[maybe_unused]] const auto &cpu =
       ailego::internal::CpuFeatures::static_flags_;
-  Backend fallback = Backend::LinearPool;
+  Backend fallback = Backend::Scalar;
 
   struct Layout {
     Backend flat;
@@ -189,7 +189,7 @@ TEST(SearchHeap, WideFallbackRetainsBestCandidatesAfterExpansion) {
 #if defined(ZVEC_TURBO_HAVE_AVX2)
         std::is_same_v<Pool, turbo::BlockHeap> ||
 #endif
-        std::is_same_v<Pool, turbo::LinearPool<float>>;
+        std::is_same_v<Pool, LinearPool<float>>;
     if constexpr (is_wide_pool) {
       pool.push_block(scores.data(), ids.data(), kEf);
       ASSERT_EQ(kEf, static_cast<uint32_t>(pool.size()));

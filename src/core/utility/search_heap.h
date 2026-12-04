@@ -24,9 +24,9 @@
 #include <turbo/search_pool/beam_avx512.h>
 #include <turbo/search_pool/beam_neon.h>
 #include <turbo/search_pool/block_heap.h>
-#include <turbo/search_pool/linear_pool.h>
 #include <turbo/search_pool/search_pool_policy.h>
 #include <zvec/ailego/container/heap.h>
+#include "linear_pool.h"
 
 namespace zvec {
 namespace core {
@@ -97,8 +97,8 @@ class SearchHeap {
         reset<turbo::BlockBeamNeon>(capacity, block_size);
         break;
 #endif
-      case Backend::LinearPool:
-        reset<turbo::LinearPool<float>>(capacity, block_size);
+      case Backend::Scalar:
+        reset<LinearPool<float>>(capacity, block_size);
         break;
     }
   }
@@ -201,7 +201,7 @@ class SearchHeap {
 #if defined(ZVEC_TURBO_HAVE_NEON)
                turbo::FlatBeamNeon, turbo::BlockBeamNeon,
 #endif
-               turbo::LinearPool<float>>
+               LinearPool<float>>
       heap_;
   size_t limit_{std::numeric_limits<size_t>::max()};
 };

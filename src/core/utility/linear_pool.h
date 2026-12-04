@@ -57,7 +57,7 @@
 #include <zvec/ailego/internal/platform.h>
 
 namespace zvec {
-namespace turbo {
+namespace core {
 
 namespace linear_pool_impl {
 
@@ -272,5 +272,5 @@ void copy_pool_to_topk(const PoolType &pool, TopkType &topk) {
   }
 }
 
-}  // namespace turbo
+}  // namespace core
 }  // namespace zvec

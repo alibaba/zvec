@@ -29,7 +29,7 @@ namespace turbo {
 // batch, replacing LinearPool's one-by-one sorted insert.
 //
 // Derived from pyglass' BlockHeap (https://github.com/zilliztech/pyglass,
-// MIT License; see the NOTICE file and linear_pool.h for the full attribution).
+// MIT License; see the NOTICE file for the full attribution).
 // Graph prefetch remains a call-site policy. Callers that need to overlap the
 // current and next neighbor-row fetches can explicitly use pop_with_next().
 //

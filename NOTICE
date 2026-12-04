@@ -79,7 +79,7 @@ pyglass
 Project: pyglass — Graph Library for Approximate Similarity Search
 Homepage: https://github.com/zilliztech/pyglass
 License:  MIT License
-Used in:  src/turbo/search_pool/linear_pool.h
+Used in:  src/core/utility/linear_pool.h
           src/turbo/search_pool/block_heap.h
           src/turbo/search_pool/block_heap_avx2.cc
 

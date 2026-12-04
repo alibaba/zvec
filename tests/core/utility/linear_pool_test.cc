@@ -11,14 +11,14 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-#include "turbo/search_pool/linear_pool.h"
+#include "utility/linear_pool.h"
 #include <algorithm>
 #include <random>
 #include <unordered_set>
 #include <vector>
 #include <gtest/gtest.h>
 
-using zvec::turbo::LinearPool;
+using zvec::core::LinearPool;
 
 TEST(LinearPool, ZeroCapacityRetainsNoCandidates) {
   LinearPool<float> pool;

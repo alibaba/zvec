@@ -8,7 +8,7 @@
 namespace zvec::turbo {
 
 enum class SearchPoolBackend {
-  LinearPool,
+  Scalar,
 #if defined(ZVEC_TURBO_HAVE_AVX2)
   BlockHeapAvx2,
   FlatBeamAvx2,
