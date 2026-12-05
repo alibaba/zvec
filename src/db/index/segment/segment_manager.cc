@@ -51,7 +51,7 @@ Status SegmentManager::switch_fts_writer(
   // those files durable before upgrading the collection's commit protocol.
   if (!versions->uses_commit_record()) {
     for (const auto &entry : prepared_segments) {
-      CHECK_RETURN_STATUS(entry.second->checkpoint_for_fts());
+      CHECK_RETURN_STATUS(entry.second->checkpoint_for_fts(hook));
     }
   }
   auto prepared = (*writing)->prepare_fts_seal(hook);

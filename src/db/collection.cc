@@ -2260,8 +2260,10 @@ Result<WriteResults> CollectionImpl::write_impl(std::vector<Doc> &docs,
         kMaxWriteBatchSize));
   }
 
+  // Keep a batch together under reader contention. FTS preparation releases
+  // the publication lock while encoding private rows or draining a writer.
+  Segment::PublicationLock publication(write_mtx_);
   for (auto &&doc : docs) {
-    Segment::PublicationLock publication(write_mtx_);
     if (need_switch_to_new_segment()) {
       auto s = writing_segment_->drain_fts_before_switch(publication);
       CHECK_RETURN_STATUS_EXPECTED(s);

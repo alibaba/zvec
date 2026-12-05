@@ -2023,7 +2023,7 @@ TEST_P(FtsSegmentPublicationTest, SuccessorFailureAndRepeatedSwitch) {
   insert("d", "beta");
   ASSERT_TRUE(segment_->Delete("a").ok());
   // The authority already covers this immutable file. A second switch must
-  // not reopen it for sync. Restore the name before verifying the new version.
+  // not reopen it for sync.
   const auto old = segments.get_segments().front();
   std::string forward;
   for (const auto &block : old->meta()->persisted_blocks()) {
@@ -2034,9 +2034,16 @@ TEST_P(FtsSegmentPublicationTest, SuccessorFailureAndRepeatedSwitch) {
     }
   }
   ASSERT_FALSE(forward.empty());
-  std::filesystem::rename(forward, forward + ".held");
-  status = segments.switch_fts_writer(&segment_, versions_, create);
-  std::filesystem::rename(forward + ".held", forward);
+  auto reject_old_sync = [&](auto stage, const auto &path) {
+    return stage == DurableFile::Stage::kFileSync && path == forward
+               ? Status::InternalError("already published block synced again")
+               : Status::OK();
+  };
+  auto rejected = old->checkpoint_for_fts(reject_old_sync);
+  ASSERT_FALSE(rejected.ok());
+  EXPECT_EQ("already published block synced again", rejected.message());
+  status =
+      segments.switch_fts_writer(&segment_, versions_, create, reject_old_sync);
   ASSERT_TRUE(status.ok()) << status.message();
   EXPECT_EQ(2, segments.segment_count());
   EXPECT_EQ(2, segment_->id());

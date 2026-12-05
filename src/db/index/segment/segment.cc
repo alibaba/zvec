@@ -93,7 +93,7 @@ class SegmentImpl : public Segment,
   Result<PreparedFtsSeal> prepare_fts_seal(
       const DurableFile::Hook &hook) override;
   void publish_fts_seal(PreparedFtsSeal prepared) override;
-  Status checkpoint_for_fts() override;
+  Status checkpoint_for_fts(const DurableFile::Hook &hook = {}) override;
   Status drain_fts_before_switch(PublicationLock &publication) override;
   Result<PreparedColumnChange> prepare_column_change(
       SegmentID target,
@@ -2903,13 +2903,13 @@ Status SegmentImpl::drain_fts_before_switch(PublicationLock &publication) {
   return writing_fts_->flush();
 }
 
-Status SegmentImpl::checkpoint_for_fts() {
+Status SegmentImpl::checkpoint_for_fts(const DurableFile::Hook &hook) {
   std::lock_guard lock(seg_mtx_);
   if (sealed_ || options_.read_only_ ||
       !segment_meta_->has_writing_forward_block()) {
-    return sync_checkpoint(UINT32_MAX, true);
+    return sync_checkpoint(UINT32_MAX, true, hook);
   }
-  return flush_checkpoint(true);
+  return flush_checkpoint(true, hook);
 }
 
 Result<fts::FtsFieldSource::Ptr> SegmentImpl::open_fts_source(

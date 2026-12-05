@@ -280,7 +280,7 @@ class Segment {
 
   // Full checkpoint for a writing segment; file durability only for an
   // immutable source. The caller excludes collection writes and schema edits.
-  virtual Status checkpoint_for_fts() = 0;
+  virtual Status checkpoint_for_fts(const DurableFile::Hook &hook = {}) = 0;
 
   struct PreparedFtsSeal {
     SegmentMeta::Ptr metadata;

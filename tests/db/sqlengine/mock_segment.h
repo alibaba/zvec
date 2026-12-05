@@ -513,7 +513,7 @@ class MockSegment : public Segment {
     return tl::make_unexpected(Status::NotSupported("Mock segment DDL"));
   }
 
-  Status checkpoint_for_fts() override {
+  Status checkpoint_for_fts(const DurableFile::Hook & = {}) override {
     return Status::NotSupported("Mock segment checkpoint");
   }
 
