@@ -726,7 +726,8 @@ TEST_F(FtsQueryTest, EmptyWritingSnapshotCanAcceptTheFirstRow) {
       **source, snapshot,
       [&](DurableFile::Stage stage, const std::string &path) {
         if (stage == DurableFile::Stage::kWrite &&
-            path == snapshot + "/manifest.current") {
+            path ==
+                ailego::FileHelper::PathJoin(snapshot, "manifest.current")) {
           reached_manifest = true;
           return Status::InternalError("injected snapshot manifest failure");
         }

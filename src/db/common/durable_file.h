@@ -26,7 +26,7 @@ namespace zvec {
 // No callback may start another publication to the same destination.
 class DurableFile {
  public:
-  enum class Stage { kWrite, kFileSync, kRename, kDirectorySync };
+  enum class Stage { kWrite, kFileSync, kRename, kDirectorySync, kOpenReader };
   using Hook = std::function<Status(Stage, const std::string &)>;
   struct Outcome {
     Status status;

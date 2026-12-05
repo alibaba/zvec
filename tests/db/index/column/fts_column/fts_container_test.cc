@@ -528,6 +528,15 @@ TEST_F(FtsContainerTest, BypassAndConcurrentRangeBudgetAreBounded) {
   }
 }
 
+TEST_F(FtsContainerTest, RetirementQueueSurvivesCollectionDirectoryCreation) {
+  const auto name = path_ + ".collection";
+  const auto absolute = std::filesystem::absolute(name);
+  auto queue = FtsRetirementQueue::ForDirectory(name);
+  ASSERT_TRUE(std::filesystem::create_directory(absolute));
+  EXPECT_EQ(queue, FtsRetirementQueue::ForDirectory(absolute.u8string()));
+  ASSERT_TRUE(std::filesystem::remove(absolute));
+}
+
 TEST_F(FtsContainerTest, RunRangeBudgetIsSharedAcrossContainers) {
   for (bool mmap : {false, true}) {
     auto directory = FtsRetirementQueue::ForDirectory(path_);

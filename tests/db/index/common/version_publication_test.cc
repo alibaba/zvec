@@ -179,7 +179,8 @@ TEST(VersionPublicationTest, PublicationFailuresRecoverOnlyCompleteVersions) {
       candidate.set_schema(CollectionSchema("new"));
       unsigned injected = 0;
       auto hook = [&](DurableFile::Stage stage, const std::string &target) {
-        const bool authority = target == path + "/manifest.current";
+        const bool authority =
+            target == ailego::FileHelper::PathJoin(path, "manifest.current");
         if (stage == failure && authority == fail_authority) {
           ++injected;
           return Status::InternalError("Injected publication failure");
@@ -300,7 +301,7 @@ TEST(VersionPublicationTest, BootstrapUncertaintyKeepsRecoverableSource) {
   candidate.set_schema(CollectionSchema("candidate"));
   auto hook = [&](DurableFile::Stage stage, const std::string &target) {
     if (stage == DurableFile::Stage::kDirectorySync &&
-        target == path + "/manifest.current") {
+        target == ailego::FileHelper::PathJoin(path, "manifest.current")) {
       return Status::InternalError("Bootstrap directory sync failed");
     }
     return Status::OK();
@@ -334,7 +335,8 @@ TEST(VersionPublicationTest, BootstrapGatePrecedesAuthorityAndEveryCandidate) {
       Version candidate = initial.clone();
       candidate.set_schema(CollectionSchema("candidate"));
       auto fail = [&](auto point, const auto &target) {
-        return point == stage && target == path + "/" + file
+        return point == stage &&
+                       target == ailego::FileHelper::PathJoin(path, file)
                    ? Status::InternalError("injected")
                    : Status::OK();
       };
@@ -366,7 +368,8 @@ TEST(VersionPublicationTest, FreshRunDatabaseRequiresAuthoritativeFirstCommit) {
   ASSERT_TRUE(manager.has_value());
   auto fail_authority = [&](auto stage, const auto &target) {
     return stage == DurableFile::Stage::kRename &&
-                   target == path + "/manifest.current"
+                   target ==
+                       ailego::FileHelper::PathJoin(path, "manifest.current")
                ? Status::InternalError("injected")
                : Status::OK();
   };

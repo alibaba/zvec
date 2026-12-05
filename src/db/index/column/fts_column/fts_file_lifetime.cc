@@ -24,6 +24,25 @@ namespace zvec::fts {
 
 namespace {
 
+std::string RegistryPath(const std::string &path) {
+  const auto native = ailego::FileHelper::PathFromUtf8(path);
+  std::error_code error;
+  // A writer registers the collection before creating it. Anchor the missing
+  // suffix to the same absolute parent used by readers after creation.
+  auto absolute = std::filesystem::absolute(native, error);
+  if (error) {
+    absolute = native;
+  }
+  auto key = std::filesystem::weakly_canonical(absolute, error);
+  if (error) {
+    key = absolute.lexically_normal();
+  }
+  if (!key.has_filename() && key.has_relative_path()) {
+    key = key.parent_path();
+  }
+  return key.make_preferred().u8string();
+}
+
 // Paths in the registry are canonical or lexically normalized. Compare at
 // component boundaries, including the trailing separator on a volume root.
 bool ContainsPath(const std::string &directory, const std::string &path) {
@@ -189,10 +208,7 @@ FtsRetirementQueue::Pointer FtsRetirementQueue::ForDirectory(
   static std::mutex mutex;
   static std::unordered_map<std::string, std::weak_ptr<FtsRetirementQueue>>
       queues;
-  std::error_code error;
-  auto absolute = std::filesystem::weakly_canonical(
-      ailego::FileHelper::PathFromUtf8(path), error);
-  const auto key = error ? path : absolute.u8string();
+  const auto key = RegistryPath(path);
   std::lock_guard lock(mutex);
   auto existing = queues.find(key);
   if (existing != queues.end()) {
@@ -215,16 +231,7 @@ FtsRetirementQueue::Pointer FtsRetirementQueue::ForDirectory(
 FtsFileOwner::Pointer FtsRetirementQueue::track(std::string path,
                                                 bool directory,
                                                 bool candidate) {
-  std::error_code error;
-  auto absolute = std::filesystem::weakly_canonical(
-      ailego::FileHelper::PathFromUtf8(path), error);
-  if (error) {
-    absolute = ailego::FileHelper::PathFromUtf8(path).lexically_normal();
-  }
-  if (!absolute.has_filename() && absolute.has_relative_path()) {
-    absolute = absolute.parent_path();
-  }
-  path = absolute.make_preferred().u8string();
+  path = RegistryPath(path);
   FtsFileOwner::Pointer owner;
   std::unique_lock lock(mutex_);
   removal_finished_.wait(lock,

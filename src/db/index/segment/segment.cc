@@ -346,7 +346,7 @@ class SegmentImpl : public Segment,
   Status load_scalar_index_blocks(bool create = false);
   Status load_vector_index_blocks();
   Status init_memory_components();
-  Status finish_memory_components();
+  Status finish_memory_components(const DurableFile::Hook &hook = {});
 
   void fresh_persist_block_offset(bool appended_blocks = false);
   void calculate_block_offsets();
@@ -408,9 +408,10 @@ class SegmentImpl : public Segment,
   Status update_version(uint32_t delete_snapshot_path_suffix,
                         std::optional<FtsWritingDescriptor> next_checkpoint);
   Status flush_checkpoint_indexes();
-  Status flush_checkpoint(bool durable);
+  Status flush_checkpoint(bool durable, const DurableFile::Hook &hook = {});
   Status sync_checkpoint(uint32_t delete_suffix = UINT32_MAX,
-                         bool immutable = false);
+                         bool immutable = false,
+                         const DurableFile::Hook &hook = {});
 
   Result<uint64_t> get_global_doc_id(uint32_t segment_doc_id) const;
 
@@ -2838,7 +2839,7 @@ Result<Segment::PreparedFtsSeal> SegmentImpl::prepare_fts_seal(
     return tl::make_unexpected(
         Status::FailedPrecondition("FTS seal requires a writable segment"));
   }
-  auto status = flush_checkpoint(true);
+  auto status = flush_checkpoint(true, hook);
   if (!status.ok()) {
     return tl::make_unexpected(status);
   }
@@ -3075,7 +3076,8 @@ static Result<uint64_t> NextWalEpoch(const std::string &dir, uint64_t current) {
       Status{StatusCode::RESOURCE_EXHAUSTED, "WAL epoch space exhausted"});
 }
 
-Status SegmentImpl::flush_checkpoint(bool durable) {
+Status SegmentImpl::flush_checkpoint(bool durable,
+                                     const DurableFile::Hook &hook) {
   // The caller holds seg_mtx_ exclusively across the checkpoint.
   CHECK_SEGMENT_READONLY_RETURN_STATUS;
   if (version_manager_ && version_manager_->requires_recovery()) {
@@ -3090,7 +3092,7 @@ Status SegmentImpl::flush_checkpoint(bool durable) {
     if (durable) {
       auto status = flush_checkpoint_indexes();
       CHECK_RETURN_STATUS(status);
-      status = sync_checkpoint();
+      status = sync_checkpoint(UINT32_MAX, false, hook);
       if (status.ok()) {
         synced_block_count_ = segment_meta_->persisted_blocks().size();
       }
@@ -3223,7 +3225,7 @@ Status SegmentImpl::flush_checkpoint(bool durable) {
   if (has_forward_rows) {
     // update segment meta with memory components
     finishing_memory_block_ = true;
-    s = finish_memory_components();
+    s = finish_memory_components(hook);
     CHECK_RETURN_STATUS(s);
 
     // set a new mem block
@@ -3242,7 +3244,7 @@ Status SegmentImpl::flush_checkpoint(bool durable) {
         FileHelper::MakeWalEpochPath(seg_path_, epoch), false, false);
   }
   if (durable || epoch) {
-    s = sync_checkpoint(delete_snapshot_path_suffix);
+    s = sync_checkpoint(delete_snapshot_path_suffix, false, hook);
     CHECK_RETURN_STATUS(s);
   }
 
@@ -6238,7 +6240,7 @@ Status SegmentImpl::append_wal(const Doc &doc) {
   return Status::OK();
 }
 
-Status SegmentImpl::finish_memory_components() {
+Status SegmentImpl::finish_memory_components(const DurableFile::Hook &hook) {
   // Caller holds seg_mtx_ exclusively (flush_unsafe(), reached from the
   // public flush(), insert, dump and close).
 
@@ -6252,6 +6254,10 @@ Status SegmentImpl::finish_memory_components() {
   auto persist_forward_store_path = FileHelper::MakeForwardBlockPath(
       path_, segment_meta_->id(), block.id_, !options_.enable_mmap_);
 
+  if (hook) {
+    s = hook(DurableFile::Stage::kOpenReader, persist_forward_store_path);
+    CHECK_RETURN_STATUS(s);
+  }
   BaseForwardStore::Ptr persist_store;
   if (options_.enable_mmap_) {
     persist_store =
@@ -6331,7 +6337,8 @@ Status SegmentImpl::flush_checkpoint_indexes() {
   return Status::OK();
 }
 
-Status SegmentImpl::sync_checkpoint(uint32_t delete_suffix, bool immutable) {
+Status SegmentImpl::sync_checkpoint(uint32_t delete_suffix, bool immutable,
+                                    const DurableFile::Hook &hook) {
   const auto &blocks = segment_meta_->persisted_blocks();
   // Sealed/DDL candidates may have rewritten any block. The current writer
   // can reuse its durable prefix once authority exists. Replay starts with
@@ -6359,6 +6366,10 @@ Status SegmentImpl::sync_checkpoint(uint32_t delete_suffix, bool immutable) {
     // Run files are immutable. PublishPrepared already synced their data
     // and parent directory before allowing a descriptor to reference them.
     if (!file.empty()) {
+      if (hook) {
+        auto status = hook(DurableFile::Stage::kFileSync, file);
+        CHECK_RETURN_STATUS(status);
+      }
       auto status = DurableFile::Sync(file);
       CHECK_RETURN_STATUS(status);
     }

@@ -1018,7 +1018,7 @@ TEST_P(FtsSegmentPublicationTest,
         version.update_persisted_segment_meta(built.output_segment_meta_).ok());
     auto status = versions_->checkpoint(
         version, [&](auto stage, const std::string &path) {
-          if (path == path_ + "/manifest.current" &&
+          if (path == ailego::FileHelper::PathJoin(path_, "manifest.current") &&
               stage == (uncertain ? DurableFile::Stage::kDirectorySync
                                   : DurableFile::Stage::kWrite)) {
             return Status::InternalError("injected vector commit failure");
@@ -1519,7 +1519,8 @@ TEST_P(FtsSegmentPublicationTest,
   auto status =
       versions_->commit(candidate, [&](auto stage, const std::string &path) {
         if (stage == DurableFile::Stage::kDirectorySync &&
-            path == path_ + "/manifest.current" && ++authority_syncs == 2) {
+            path == ailego::FileHelper::PathJoin(path_, "manifest.current") &&
+            ++authority_syncs == 2) {
           return Status::InternalError("injected uncertain authority");
         }
         return Status::OK();
@@ -1565,13 +1566,13 @@ TEST_P(FtsSegmentPublicationTest,
   ASSERT_TRUE(segment_->Delete("a").ok());
   // Keep the native reader open, but make the checkpoint's required file sync
   // fail after the new deletion snapshot has been written.
-  std::error_code error;
-  std::filesystem::rename(forward, forward + ".held", error);
-  ASSERT_FALSE(error);
-  auto failed = segment_->prepare_fts_seal();
-  std::filesystem::rename(forward + ".held", forward, error);
-  ASSERT_FALSE(error);
+  auto failed = segment_->prepare_fts_seal([&](auto stage, const auto &path) {
+    return stage == DurableFile::Stage::kFileSync && path == forward
+               ? Status::InternalError("injected forward sync failure")
+               : Status::OK();
+  });
   ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ("injected forward sync failure", failed.error().message());
   EXPECT_FALSE(std::filesystem::exists(
       FileHelper::MakeFilePath(path_, FileID::DELETE_FILE, 1)));
   auto retry = segment_->prepare_fts_seal();
@@ -1629,17 +1630,15 @@ TEST_P(FtsSegmentPublicationTest,
   const auto block = *segment_->meta()->writing_forward_block();
   const auto forward =
       FileHelper::MakeForwardBlockPath(path_, 0, block.id(), !GetParam());
-  // Let the open writer finish its existing inode, then fail opening the
-  // immutable reader. Restore the file before retrying the checkpoint.
-  std::error_code error;
-  std::filesystem::rename(forward, forward + ".held", error);
-  ASSERT_FALSE(error);
-  ASSERT_TRUE(std::filesystem::create_directory(forward));
-  auto failed = segment_->prepare_fts_seal();
-  ASSERT_TRUE(std::filesystem::remove(forward));
-  std::filesystem::rename(forward + ".held", forward, error);
-  ASSERT_FALSE(error);
+  // Let the writer finish its file, then fail opening the immutable reader.
+  // Retry against the same completed file.
+  auto failed = segment_->prepare_fts_seal([&](auto stage, const auto &path) {
+    return stage == DurableFile::Stage::kOpenReader && path == forward
+               ? Status::InternalError("injected forward reopen failure")
+               : Status::OK();
+  });
   ASSERT_FALSE(failed.has_value());
+  EXPECT_EQ("injected forward reopen failure", failed.error().message());
   auto retry = segment_->prepare_fts_seal();
   ASSERT_TRUE(retry.has_value()) << retry.error().message();
   insert("c", "beta");
@@ -1715,7 +1714,8 @@ TEST_P(FtsSegmentPublicationTest, FailedSwitchDiscardsSuccessorAndCanRetry) {
   auto failed = segments.switch_fts_writer(
       &segment_, versions_, create, [&](auto stage, const std::string &path) {
         return stage == DurableFile::Stage::kRename &&
-                       path == path_ + "/manifest.current"
+                       path == ailego::FileHelper::PathJoin(path_,
+                                                            "manifest.current")
                    ? Status::InternalError("injected authority failure")
                    : Status::OK();
       });
@@ -1754,7 +1754,8 @@ TEST_P(FtsSegmentPublicationTest,
           custom_path = path;
         }
         if (stage == DurableFile::Stage::kDirectorySync &&
-            path == path_ + "/manifest.current" && ++authority_syncs == 2) {
+            path == ailego::FileHelper::PathJoin(path_, "manifest.current") &&
+            ++authority_syncs == 2) {
           return Status::InternalError("injected uncertain switch");
         }
         return Status::OK();
@@ -1835,7 +1836,8 @@ TEST_P(FtsSegmentPublicationTest,
   auto status = manager.switch_fts_writer(
       &writing, *versions, successor, [&](auto stage, const std::string &path) {
         return stage == DurableFile::Stage::kRename &&
-                       path == root + "/manifest.current"
+                       path == ailego::FileHelper::PathJoin(root,
+                                                            "manifest.current")
                    ? Status::InternalError("injected authority failure")
                    : Status::OK();
       });
@@ -1862,7 +1864,8 @@ TEST_P(FtsSegmentPublicationTest,
   status = manager.switch_fts_writer(
       &writing, *versions, successor, [&](auto stage, const std::string &path) {
         return stage == DurableFile::Stage::kDirectorySync &&
-                       path == root + "/manifest.current"
+                       path == ailego::FileHelper::PathJoin(root,
+                                                            "manifest.current")
                    ? Status::InternalError("injected uncertain authority")
                    : Status::OK();
       });
