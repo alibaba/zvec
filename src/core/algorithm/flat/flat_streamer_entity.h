@@ -18,6 +18,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <vector>
 #include <ailego/parallel/lock.h>
@@ -338,6 +339,9 @@ class FlatStreamerEntity {
     bool is_valid() const override {
       return is_valid_;
     }
+    int status() const override {
+      return status_;
+    }
     //! Retrieve primary key
     uint64_t key() const override {
       return keys_[block_vector_index_];
@@ -365,13 +369,18 @@ class FlatStreamerEntity {
     uint32_t block_vector_index_{0u};
     uint32_t block_vector_count_{0u};
     bool is_valid_{true};
+    int status_{0};
   };
 
   //! Retrive storage segment by index
   IndexStorage::Segment::Pointer get_segment(size_t index) const {
-    // Copy the shared_ptr before unlocking: append may reallocate the cache.
-    // Readers can also mutate the cache through the lazy fill below.
-    std::lock_guard<std::mutex> lock(segments_mutex_);
+    // Existing segments are immutable directory entries. Copy their owner
+    // under a read lock; lazy loading rechecks under an exclusive lock.
+    {
+      std::shared_lock<ailego::SharedMutex> lock(segments_mutex_);
+      if (index < segments_.size()) return segments_[index];
+    }
+    std::lock_guard<ailego::SharedMutex> lock(segments_mutex_);
     for (size_t i = segments_.size(); i <= index; ++i) {
       auto segment_id =
           ailego::StringHelper::Concat(FLAT_SEGMENT_FEATURES_SEG_ID, i);
@@ -549,7 +558,7 @@ class FlatStreamerEntity {
   std::mutex mutex_{};
   // Protects the segment cache, independently of the serialized add path.
   // Open/close and initial loading require external lifecycle exclusion.
-  mutable std::mutex segments_mutex_{};
+  mutable ailego::SharedMutex segments_mutex_{};
   // Distance loops repeatedly read this metadata. Keep it off the cache line
   // written by segment-cache locking in concurrent queries.
   alignas(AILEGO_CACHE_LINE_SIZE) IndexMeta index_meta_{};

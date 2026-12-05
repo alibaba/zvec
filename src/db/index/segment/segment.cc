@@ -42,6 +42,7 @@
 #if RABITQ_SUPPORTED
 #include "core/algorithm/hnsw_rabitq/rabitq_params.h"
 #endif
+#include "core/utility/immutable_build_provider.h"
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/common/global_resource.h"
@@ -1850,6 +1851,7 @@ Status SegmentImpl::create_vector_index(
             : configured_flat_data_type;
 
     core::IndexProvider::Pointer raw_vector_provider;
+    bool private_raw_source = false;
 
     const auto current_flat_params =
         vector_indexers_[column].size() == 1
@@ -1903,12 +1905,29 @@ Status SegmentImpl::create_vector_index(
       new_segment_meta->add_persisted_block(block);
       if (vector_index_params->type() == IndexType::HNSW_RABITQ) {
         raw_vector_provider = vector_indexer.value()->create_index_provider();
+        private_raw_source = true;
       }
     } else if (vector_index_params->type() == IndexType::HNSW_RABITQ) {
       raw_vector_provider =
           vector_indexers_[column][0]->create_index_provider();
     }
 
+    std::shared_ptr<core::ImmutableBuildVectorProvider> build_vectors;
+    auto release_build_vectors = ailego::ScopeGuard::Make([&] {
+      if (build_vectors) build_vectors->deactivate();
+    });
+    // create/optimize consumes sealed sources or the private Flat index just
+    // written above. Keep mutable writing segments on the snapshot path.
+    if (raw_vector_provider &&
+        (private_raw_source || sealed_ ||
+         (!memory_store_ && !segment_meta_->has_writing_forward_block()))) {
+      const int ret = core::ImmutableBuildVectorProvider::TryCreate(
+          raw_vector_provider, &build_vectors);
+      if (ret != 0 && ret != core::IndexError_NotImplemented)
+        return Status::InternalError(
+            "Failed to prepare immutable build vectors: ", ret);
+      if (build_vectors) raw_vector_provider = build_vectors;
+    }
     auto field_with_new_index_params = std::make_shared<FieldSchema>(*field);
     field_with_new_index_params->set_index_params(index_params);
 

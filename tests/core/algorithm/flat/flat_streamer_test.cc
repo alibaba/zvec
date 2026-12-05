@@ -33,8 +33,10 @@
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/framework/index_streamer.h>
 #include "algorithm/flat/flat_streamer_context.h"
+#include "algorithm/flat/flat_streamer_provider.h"
 #include "algorithm/flat/flat_utility.h"
 #include "tests/test_util.h"
+#include "utility/immutable_build_provider.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
 #if defined(__GNUC__) || defined(__GNUG__)
@@ -1507,6 +1509,13 @@ TEST_F(FlatStreamerTest, TestConcurrentSegmentGrowthAndFetch) {
               if (data[d] != static_cast<float>(key)) return false;
             }
           }
+          const uint64_t keys[] = {newest, 0, newest};
+          std::vector<IndexStorage::MemoryBlock> blocks;
+          if (entity.get_vectors_by_key(keys, 3, blocks) != 0) return false;
+          for (size_t i = 0; i < 3; ++i) {
+            const auto *data = static_cast<const float *>(blocks[i].data());
+            if (!data || data[0] != float(keys[i])) return false;
+          }
           ++rounds;
         } while (!done.load() || rounds < 64);
         return true;
@@ -1536,6 +1545,87 @@ TEST_F(FlatStreamerTest, TestConcurrentSegmentGrowthAndFetch) {
       const auto *data = static_cast<const float *>(block.data());
       for (size_t d = 0; d < dim; ++d) {
         ASSERT_FLOAT_EQ(static_cast<float>(key), data[d]);
+      }
+    }
+    ASSERT_EQ(0, entity.flush(0));
+    ASSERT_EQ(0, entity.close());
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
+TEST_F(FlatStreamerTest, ImmutableBuildViewRejectsPermutedPositionalKeys) {
+  for (bool keyed : {false, true}) {
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_TRUE(streamer);
+    Params params;
+    params.set(PARAM_FLAT_USE_ID_MAP, keyed);
+    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+    auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+    ASSERT_TRUE(storage);
+    ASSERT_EQ(0, storage->init(Params()));
+    ASSERT_EQ(0, storage->open(
+                     dir_ + (keyed ? "view-keyed" : "view-positional"), true));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto context = streamer->create_context();
+    IndexQueryMeta meta(IndexMeta::DT_FP32, dim);
+    std::vector<float> row(dim, 10.0f);
+    ASSERT_EQ(0, streamer->add_impl(1, row.data(), meta, context));
+    std::fill(row.begin(), row.end(), 20.0f);
+    ASSERT_EQ(0, streamer->add_impl(0, row.data(), meta, context));
+    auto provider = streamer->create_provider();
+    IndexStorage::MemoryBlock block;
+    ASSERT_EQ(0, provider->get_vector(0, block));
+    const float expected = keyed ? 20.0f : 10.0f;
+    ASSERT_FLOAT_EQ(expected, static_cast<const float *>(block.data())[0]);
+    block.reset();
+    std::shared_ptr<ImmutableBuildVectorProvider> view;
+    EXPECT_EQ(IndexError_NotImplemented,
+              ImmutableBuildVectorProvider::TryCreate(provider, &view));
+    EXPECT_FALSE(view);
+    // Rejecting the optional optimization preserves single and batch reads.
+    const uint64_t keys[] = {0, 1, 0};
+    std::vector<IndexStorage::MemoryBlock> blocks;
+    ASSERT_EQ(0, provider->get_vectors(keys, 3, blocks));
+    EXPECT_FLOAT_EQ(expected, static_cast<const float *>(blocks[0].data())[0]);
+    EXPECT_FLOAT_EQ(expected, static_cast<const float *>(blocks[2].data())[0]);
+    blocks.clear();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
+TEST_F(FlatStreamerTest, BatchReadsPreserveOrderAcrossOwnerCollisions) {
+  for (bool keyed : {false, true}) {
+    auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+    ASSERT_TRUE(storage);
+    ASSERT_EQ(0, storage->init(Params()));
+    ASSERT_EQ(0, storage->open(dir_ + (keyed ? "keyed" : "positional"), true));
+    IndexStreamer::Stats stats;
+    FlatStreamerEntity entity(stats);
+    *entity.mutable_meta() = *index_meta_ptr_;
+    entity.set_use_key_info_map(keyed);
+    entity.set_block_vector_count(32);
+    entity.set_linear_list_count(1);
+    entity.set_segment_size(MemoryHelper::PageSize());
+    ASSERT_EQ(0, entity.open(storage, *index_meta_ptr_));
+    std::vector<float> vector(dim);
+    for (uint32_t key = 0; key < 4096; ++key) {
+      std::fill(vector.begin(), vector.end(), float(key));
+      ASSERT_EQ(0,
+                entity.add(key, vector.data(), vector.size() * sizeof(float)));
+    }
+    for (size_t count : {size_t{0}, size_t{128}, size_t{129}, size_t{300}}) {
+      std::vector<uint64_t> keys(count);
+      for (size_t i = 0; i < count; ++i) keys[i] = (i * 97) % 4096;
+      if (count > 7) keys[7] = keys[0];
+      std::vector<IndexStorage::MemoryBlock> blocks;
+      ASSERT_EQ(0, entity.get_vectors_by_key(keys.data(), count, blocks));
+      ASSERT_EQ(count, blocks.size());
+      for (size_t i = 0; i < count; ++i) {
+        ASSERT_NE(nullptr, blocks[i].data());
+        const auto *data = static_cast<const float *>(blocks[i].data());
+        for (size_t d = 0; d < dim; ++d)
+          EXPECT_FLOAT_EQ(float(keys[i]), data[d]);
       }
     }
     ASSERT_EQ(0, entity.flush(0));

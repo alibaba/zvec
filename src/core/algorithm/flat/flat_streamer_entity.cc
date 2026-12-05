@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "flat_streamer_entity.h"
+#include <array>
 #include <cstdint>
 #include <numeric>
 #include <zvec/core/framework/index_error.h>
@@ -664,7 +665,7 @@ int FlatStreamerEntity::search_bf(const void *query, const IndexFilter &filter,
 FlatStreamerEntity::Pointer FlatStreamerEntity::clone() const {
   std::vector<IndexStorage::Segment::Pointer> segments;
   {
-    std::lock_guard<std::mutex> lock(segments_mutex_);
+    std::shared_lock<ailego::SharedMutex> lock(segments_mutex_);
     segments = segments_;
   }
   // Storage operations do not need to hold the cache lock.
@@ -1032,56 +1033,78 @@ int FlatStreamerEntity::get_vectors_by_key(
     const uint64_t *keys, uint32_t count,
     std::vector<IndexStorage::MemoryBlock> &blocks) const {
   if (use_external_vector_) return IndexError_Unsupported;
-  std::vector<VectorLocation> locations(count);
-  key_info_map_lock_->lock_shared();
-  if (use_key_info_map_) {
+  constexpr size_t kInlineBatch = 128;
+  std::array<VectorLocation, kInlineBatch> inline_locations;
+  std::vector<VectorLocation> overflow_locations;
+  auto *locations = inline_locations.data();
+  if (count > kInlineBatch) {
+    overflow_locations.resize(count);
+    locations = overflow_locations.data();
+  }
+  {
+    std::shared_lock<ailego::SharedMutex> lock(*key_info_map_lock_);
     for (uint32_t i = 0; i < count; ++i) {
-      auto iterator = key_info_map_.find(keys[i]);
-      if (iterator == key_info_map_.end()) {
-        key_info_map_lock_->unlock_shared();
-        return -1;
+      if (use_key_info_map_) {
+        auto it = key_info_map_.find(keys[i]);
+        if (it == key_info_map_.end()) return -1;
+        locations[i] = it->second;
+      } else {
+        if (keys[i] >= withid_key_info_map_.size()) return -1;
+        locations[i] = withid_key_info_map_[keys[i]];
       }
-      locations[i] = iterator->second;
-    }
-  } else {
-    for (uint32_t i = 0; i < count; ++i) {
-      if (keys[i] >= withid_key_info_map_.size()) {
-        key_info_map_lock_->unlock_shared();
-        return -1;
-      }
-      locations[i] = withid_key_info_map_[keys[i]];
     }
   }
-  key_info_map_lock_->unlock_shared();
 
-  std::vector<IndexStorage::Segment::Pointer> segments(count);
+  std::array<IndexStorage::Segment::Pointer, kInlineBatch> inline_segments;
+  std::vector<IndexStorage::Segment::Pointer> overflow_segments;
+  auto *segments = inline_segments.data();
+  if (count > kInlineBatch) {
+    overflow_segments.resize(count);
+    segments = overflow_segments.data();
+  }
+  constexpr size_t kOwnerSlots = 32;
+  std::array<uint32_t, kOwnerSlots> cached_ids, cached_owners;
+  uint32_t cached = 0, owner_count = 0;
   {
-    std::lock_guard<std::mutex> lock(segments_mutex_);
+    std::shared_lock<ailego::SharedMutex> read_lock(segments_mutex_);
+    std::unique_lock<ailego::SharedMutex> write_lock(segments_mutex_,
+                                                     std::defer_lock);
     for (uint32_t i = 0; i < count; ++i) {
       const size_t segment_index = locations[i].segment_id;
+      if (segment_index >= segments_.size() && !write_lock.owns_lock()) {
+        read_lock.unlock();
+        write_lock.lock();
+      }
+      // Recheck after acquiring the write lock: another reader may have filled
+      // the append-only directory while the read lock was released.
       for (size_t j = segments_.size(); j <= segment_index; ++j) {
         auto segment_id =
             ailego::StringHelper::Concat(FLAT_SEGMENT_FEATURES_SEG_ID, j);
         auto segment = storage_->get(segment_id);
-        if (!segment) {
-          LOG_ERROR("Failed to get segment %s", segment_id.c_str());
-          return -1;
-        }
+        if (!segment) return IndexError_ReadData;
         segments_.emplace_back(std::move(segment));
       }
-      segments[i] = segments_[segment_index];
+      const size_t slot = segment_index & (kOwnerSlots - 1);
+      const uint32_t mask = uint32_t{1} << slot;
+      if (!(cached & mask) || cached_ids[slot] != segment_index) {
+        cached_ids[slot] = static_cast<uint32_t>(segment_index);
+        cached_owners[slot] = owner_count;
+        segments[owner_count++] = segments_[segment_index];
+        cached |= mask;
+      }
+      // Remap only the batch-local location. The retained owners protect all
+      // payload reads after unlocking, including direct-mapped collisions.
+      locations[i].segment_id = cached_owners[slot];
     }
   }
-
   blocks.resize(count);
   for (uint32_t i = 0; i < count; ++i) {
-    const VectorLocation &loc = locations[i];
-    const auto &segment = segments[i];
+    const auto &loc = locations[i];
+    const auto &segment = segments[loc.segment_id];
     if (!segment ||
         segment->read(loc.offset, blocks[i], index_meta_.element_size()) !=
             index_meta_.element_size()) {
-      LOG_ERROR("Failed to read segment, size=%u", index_meta_.element_size());
-      return -1;
+      return segment ? segment->read_error() : IndexError_ReadData;
     }
   }
   return 0;
@@ -1125,6 +1148,8 @@ void FlatStreamerEntity::Iterator::read_next_block() {
     }
     if (segment->read(off, block_, block_size) != block_size) {
       LOG_ERROR("Failed to read block, off=%zu", off);
+      status_ = segment->read_error();
+      if (status_ == 0) status_ = IndexError_ReadData;
       break;
     }
     data_ = block_.data();
@@ -1454,7 +1479,7 @@ int FlatStreamerEntity::alloc_segment() {
   // cache lock out of storage allocation, which may wait for reader pins.
   size_t index;
   {
-    std::lock_guard<std::mutex> lock(segments_mutex_);
+    std::lock_guard<ailego::SharedMutex> lock(segments_mutex_);
     index = segments_.size();
   }
   if (index == kMaxSegmentId) {
@@ -1494,7 +1519,7 @@ int FlatStreamerEntity::alloc_segment() {
   meta_.segment_count += 1;
   meta_.header.linear_body_size += size;
   {
-    std::lock_guard<std::mutex> lock(segments_mutex_);
+    std::lock_guard<ailego::SharedMutex> lock(segments_mutex_);
     segments_.emplace_back(std::move(segment));
   }
   *stats_.mutable_index_size() += size;
@@ -1518,7 +1543,7 @@ int FlatStreamerEntity::alloc_block(const BlockLocation &next,
   IndexStorage::Segment::Pointer segment;
   size_t segment_id;
   {
-    std::lock_guard<std::mutex> lock(segments_mutex_);
+    std::shared_lock<ailego::SharedMutex> lock(segments_mutex_);
     segment_id = segments_.size() - 1;
     segment = segments_.back();
   }
@@ -1527,7 +1552,7 @@ int FlatStreamerEntity::alloc_block(const BlockLocation &next,
     if (ailego_unlikely(ret != 0)) {
       return ret;
     }
-    std::lock_guard<std::mutex> lock(segments_mutex_);
+    std::shared_lock<ailego::SharedMutex> lock(segments_mutex_);
     segment_id = segments_.size() - 1;
     segment = segments_.back();
   }

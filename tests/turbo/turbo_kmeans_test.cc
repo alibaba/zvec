@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <array>
 #include <cmath>
+#include <limits>
 #include <random>
 #include <gtest/gtest.h>
 #include <zvec/ailego/container/vector.h>
@@ -32,6 +34,43 @@ using SmallInnerProductKmeans =
                          ailego::NumericalVectorArray<float>>;
 using SmallInnerProductKmc2Generator =
     turbo::Kmc2CentroidsGenerator<SmallInnerProductKmeans, ailego::ThreadPool>;
+
+TEST(NumericalKmeans, MatrixAssignmentsMatchScalarWithNanAndTies) {
+  using Context = turbo::NumericalKmeansContext<float, 4>;
+  using Algorithm = ailego::LloydCluster<float, ailego::ThreadPool, Context,
+                                         ailego::NumericalVectorArray<float>>;
+  ailego::ThreadPool pool(1, false);
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  // Duplicate centers occur within and across centroid blocks. The final
+  // center also exercises the non-transposed trailing-center path.
+  const float centers[] = {nan, 0.0f, 0.0f, 2.0f, nan, 2.0f, 4.0f, nan, 8.0f};
+  const float features[] = {
+      0.0f, 1.0f, nan,  3.0f, -0.0f, 2.0f,
+      5.0f, 8.0f, 9.0f, inf,  -inf,  std::numeric_limits<float>::max(),
+      0.0f};
+  std::array<size_t, 9> expected{};
+  double expected_cost = 0.0;
+  for (float feature : features) {
+    Algorithm scalar(9, 1);
+    for (float center : centers) scalar.mutable_centroids()->append(&center, 1);
+    scalar.append(&feature, 1);
+    double cost = 0.0;
+    ASSERT_TRUE(scalar.cluster_once(pool, &cost));
+    expected_cost += cost;
+    for (size_t i = 0; i < expected.size(); ++i)
+      expected[i] += scalar.context()[i].count();
+  }
+  EXPECT_EQ((std::array<size_t, 9>{4, 4, 0, 2, 0, 0, 1, 0, 2}), expected);
+  Algorithm matrix(9, 1);
+  for (float center : centers) matrix.mutable_centroids()->append(&center, 1);
+  for (float feature : features) matrix.append(&feature, 1);
+  double cost = 0.0;
+  ASSERT_TRUE(matrix.cluster_once(pool, &cost));
+  EXPECT_DOUBLE_EQ(expected_cost, cost);
+  for (size_t i = 0; i < expected.size(); ++i)
+    EXPECT_EQ(expected[i], matrix.context()[i].count()) << "centroid=" << i;
+}
 
 TEST(NumericalInnerProductKmeans, Kmc2UsesCosineWeightForNormalizedVectors) {
   SmallInnerProductKmeans kmeans(1, 2, true);
