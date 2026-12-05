@@ -33,6 +33,12 @@ class CodeTokenFilter : public TokenFilter {
   // when the upstream tokenizer preserves the apostrophe; discarded punctuation
   // cannot be inferred from gaps between tokens.
   std::vector<Token> filter(std::vector<Token> tokens) const override;
+  using Producer = std::function<Status(const TokenSink &)>;
+  Status validate_streaming() const override {
+    return Status::OK();
+  }
+  Status analyze_to(const Producer &produce, const TokenSink &sink,
+                    size_t workspace) const;
 
   const char *name() const override {
     return "code";

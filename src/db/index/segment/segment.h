@@ -14,7 +14,10 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -72,7 +75,15 @@ class Segment {
                                    const IDMap::Ptr &id_map,
                                    const DeleteStore::Ptr &delete_store,
                                    const VersionManager::Ptr &version_manager,
-                                   const SegmentOptions &options);
+                                   const SegmentOptions &options,
+                                   bool first_fts = false);
+
+  struct WalReplayHooks {
+    // Writable collection recovery may reclaim abandoned outputs after all
+    // committed stores and WAL frames validate, before replay starts writers.
+    std::function<void()> before_replay;
+    std::function<void(uint64_t)> after_record;
+  };
 
   static Result<Ptr> Open(const std::string &path,
                           const CollectionSchema &schema,
@@ -80,7 +91,8 @@ class Segment {
                           const IDMap::Ptr &id_map,
                           const DeleteStore::Ptr &delete_store,
                           const VersionManager::Ptr &version_manager,
-                          const SegmentOptions &options);
+                          const SegmentOptions &options,
+                          const WalReplayHooks &hooks = {});
 
   virtual SegmentID id() const = 0;
 
@@ -110,6 +122,16 @@ class Segment {
 
   virtual Status drop_column(const std::string &column_name) = 0;
 
+  struct PreparedColumnChange {
+    Ptr segment;
+    fts::FtsFileOwner::Pointer files;
+  };
+
+  // Run legacy numeric-column mutation only on a private, durable segment.
+  // The caller preserves files after commit (also on uncertain publication).
+  virtual Result<PreparedColumnChange> prepare_column_change(
+      SegmentID target, const std::function<Status(Segment *)> &change) = 0;
+
   virtual Status create_all_vector_indexes(
       int concurrency, SegmentMeta::Ptr *new_segment_meta,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
@@ -128,7 +150,8 @@ class Segment {
   virtual Status drop_vector_index(
       const std::string &column, SegmentMeta::Ptr *new_segment_meta,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *vector_indexers) = 0;
+          *vector_indexers,
+      fts::FtsFileOwner::Pointer *candidate = nullptr) = 0;
 
   virtual Status reload_vector_index(
       const CollectionSchema &schema, const SegmentMeta::Ptr &segment_meta,
@@ -136,6 +159,11 @@ class Segment {
           &vector_indexers,
       const std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           &quant_vector_indexers = {}) = 0;
+
+  // Prepare preserved file pins for a same-directory replacement. The caller
+  // retires the returned owners only after the replacement is committed.
+  virtual Result<std::vector<fts::FtsFileOwner::Pointer>>
+  prepare_index_retirement(const SegmentMeta &replacement) = 0;
 
   virtual bool vector_index_ready(
       const std::string &column,
@@ -146,12 +174,14 @@ class Segment {
   virtual Status create_scalar_index(
       const std::vector<std::string> &columns,
       const IndexParams::Ptr &index_params, SegmentMeta::Ptr *new_segment_meta,
-      InvertedIndexer::Ptr *new_scalar_indexer) = 0;
+      InvertedIndexer::Ptr *new_scalar_indexer,
+      fts::FtsFileOwner::Pointer *candidate = nullptr) = 0;
 
   virtual Status drop_scalar_index(
       const std::vector<std::string> &columns,
       SegmentMeta::Ptr *new_segment_meta,
-      InvertedIndexer::Ptr *new_scalar_indexer) = 0;
+      InvertedIndexer::Ptr *new_scalar_indexer,
+      fts::FtsFileOwner::Pointer *candidate = nullptr) = 0;
 
   virtual Status reload_scalar_index(
       const CollectionSchema &schema, const SegmentMeta::Ptr &segment_meta,
@@ -159,6 +189,7 @@ class Segment {
 
   virtual Status create_fts_index(const std::string &column,
                                   const IndexParams::Ptr &index_params,
+                                  bool use_run_writer,
                                   SegmentMeta::Ptr *new_segment_meta,
                                   FtsIndexer::Ptr *output_fts_indexer) = 0;
 
@@ -171,11 +202,18 @@ class Segment {
                                   const FtsIndexer::Ptr &new_fts_indexer) = 0;
 
   // ---- Data operations ----------------------------------------------------
-  virtual Status insert(Doc &doc) = 0;
+  // Collection writers remain serialized while FTS prepares an invisible row.
+  // When supplied, the publication lock can be released during that work and
+  // reacquired before WAL, deletion, PK and row publication.
+  using PublicationLock = std::unique_lock<std::shared_mutex>;
+  virtual Status drain_fts_before_switch(PublicationLock &) {
+    return Status::OK();
+  }
+  virtual Status insert(Doc &doc, PublicationLock *publication = nullptr) = 0;
 
-  virtual Status upsert(Doc &doc) = 0;
+  virtual Status upsert(Doc &doc, PublicationLock *publication = nullptr) = 0;
 
-  virtual Status update(Doc &doc) = 0;
+  virtual Status update(Doc &doc, PublicationLock *publication = nullptr) = 0;
 
   // NOLINTNEXTLINE(readability-identifier-naming): 'delete' is a keyword
   virtual Status Delete(const std::string &pk) = 0;
@@ -240,6 +278,49 @@ class Segment {
 
   virtual Status dump() = 0;
 
+  // Full checkpoint for a writing segment; file durability only for an
+  // immutable source. The caller excludes collection writes and schema edits.
+  virtual Status checkpoint_for_fts(const DurableFile::Hook &hook = {}) = 0;
+
+  struct PreparedFtsSeal {
+    SegmentMeta::Ptr metadata;
+    // Null after the collection has dropped its last FTS index; explicit
+    // authority still requires durable switching for its remaining stores.
+    FtsIndexer::Ptr indexer;
+    fts::FtsFileOwner::Pointer retired_wal{};
+    struct ScalarSeal {
+      fts::FtsFileOwner::Pointer candidate, source;
+      InvertedIndexer::Ptr reader;
+      uint64_t source_bytes;
+      std::string source_directory;
+    };
+    std::optional<ScalarSeal> scalar{};
+
+    void preserve_files() const {
+      if (indexer) {
+        indexer->preserve_files();
+      }
+      if (scalar) {
+        scalar->candidate->preserve();
+      }
+    }
+  };
+
+  // The collection holds write/schema exclusion across preparation, version
+  // commit and publication. A failed/uncommitted candidate leaves the mutable
+  // FTS source intact. Preserve its files when a commit result is uncertain.
+  virtual Result<PreparedFtsSeal> prepare_fts_seal(
+      const DurableFile::Hook &hook = {}) = 0;
+  virtual Status migrate_fts_writer() {
+    return Status::NotSupported(
+        "FTS writing migration requires a local segment");
+  }
+  virtual Status copy_checkpoint(const std::string &) {
+    return Status::NotSupported("Snapshot requires a local segment");
+  }
+  // Only after a successful durable version commit; consumes prepared state.
+  virtual void publish_fts_seal(PreparedFtsSeal prepared) = 0;
+
   // Drops the writing forward block under the exclusive segment lock. Callers
   // must use this instead of meta()->remove_writing_forward_block(): readers
   // copy that block out of the meta, so an unlocked reset can free it mid-copy.
@@ -247,6 +328,21 @@ class Segment {
   virtual void remove_writing_forward_block() = 0;
 
   virtual Status destroy() = 0;
+
+  // Caller pins this immutable segment and excludes schema changes. Legacy
+  // presence is recovered from forward scan order without re-tokenization.
+  virtual Result<fts::FtsFieldSource::Ptr> open_fts_source(
+      const std::string &field_name,
+      const std::shared_ptr<fts::FtsSpoolWorkspace> &workspace) const = 0;
+
+  // Pure format conversion: no purge, row remapping or statistics change.
+  virtual Result<PreparedFtsSeal> prepare_fts_rewrite(
+      const DurableFile::Hook &hook = {}) = 0;
+
+  // Schema and generation resources are allocated before the version commit.
+  // A null indexer represents dropping the final FTS field.
+  virtual void publish_fts_index(CollectionSchema::Ptr schema,
+                                 PreparedFtsSeal prepared) = 0;
 
   // Results correspond to input global IDs, including duplicates and missing
   // rows. Implementations may retain the single-row path for other layouts.

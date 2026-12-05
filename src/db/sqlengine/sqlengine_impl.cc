@@ -27,6 +27,7 @@
 #include "db/index/column/fts_column/fts_query_ast.h"
 #include "db/index/common/doc_field_converter.h"
 #include "db/sqlengine/analyzer/query_analyzer.h"
+#include "db/sqlengine/common/util.h"
 #include "db/sqlengine/parser/select_info.h"
 #include "db/sqlengine/parser/sql_info_helper.h"
 #include "db/sqlengine/parser/zvec_parser.h"
@@ -134,8 +135,7 @@ Result<DocPtrList> SQLEngineImpl::execute(
   }
   auto reader = search_by_query_info(collection, segments, &query_infos);
   if (!reader) {
-    return tl::make_unexpected(Status::InternalError(
-        "Execute plan failed (query): ", reader.error().c_str()));
+    return tl::make_unexpected(reader.error());
   }
   return fill_result(select_item_meta_ptrs, reader.value().get());
 }
@@ -153,14 +153,19 @@ SearchQuery from_group_by(const GroupByVectorQuery &gq) {
 Result<GroupResults> SQLEngineImpl::execute_group_by(
     CollectionSchema::Ptr collection, const GroupByVectorQuery &group_by_query,
     const std::vector<Segment::Ptr> &segments) {
-  if (segments.empty()) {
-    // Apply the same FTS validation as ordinary queries on empty collections.
-    if (const auto *fts_clause = group_by_query.target_.get_fts_clause()) {
-      auto parsed =
-          parse_fts_query(collection, group_by_query.target_.field_name_,
-                          *fts_clause, group_by_query.target_.query_params_);
-      if (!parsed) return tl::make_unexpected(parsed.error());
+  // Apply the same FTS validation as ordinary queries, even on empty
+  // collections.
+  if (const auto *fts_clause = group_by_query.target_.get_fts_clause()) {
+    auto parsed =
+        parse_fts_query(collection, group_by_query.target_.field_name_,
+                        *fts_clause, group_by_query.target_.query_params_);
+    if (!parsed) {
+      return tl::make_unexpected(parsed.error());
     }
+    return tl::make_unexpected(
+        Status::InvalidArgument("Group-by search requires a vector target"));
+  }
+  if (segments.empty()) {
     return GroupResults{};
   }
 
@@ -203,8 +208,7 @@ Result<GroupResults> SQLEngineImpl::execute_group_by(
   }
   auto reader = search_by_query_info(collection, segments, &query_infos);
   if (!reader) {
-    return tl::make_unexpected(Status::InternalError(
-        "Execute plan failed (group_by): ", reader.error().c_str()));
+    return tl::make_unexpected(reader.error());
   }
   return fill_group_by_result(*group_by_query_info, reader.value().get());
 }
@@ -598,9 +602,8 @@ Result<DocPtrList> SQLEngineImpl::fill_result(
   while (true) {
     auto read_res = reader->ReadNext(&record_batch);
     if (!read_res.ok()) {
-      return tl::make_unexpected(
-          Status::InternalError("Read next record batch failed (fill_result): ",
-                                read_res.ToString()));
+      return tl::make_unexpected(FromArrowError(
+          read_res, "Read next record batch failed (fill_result): "));
     }
     if (record_batch == nullptr) {
       break;
@@ -631,8 +634,8 @@ Result<GroupResults> SQLEngineImpl::fill_group_by_result(
   while (true) {
     auto read_res = reader->ReadNext(&record_batch);
     if (!read_res.ok()) {
-      return tl::make_unexpected(Status::InternalError(
-          "Read next record batch failed (group_by): ", read_res.ToString()));
+      return tl::make_unexpected(FromArrowError(
+          read_res, "Read next record batch failed (group_by): "));
     }
     if (record_batch == nullptr) {
       break;

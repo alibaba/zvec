@@ -48,8 +48,19 @@ class JiebaTokenizer : public Tokenizer {
   // embedded defaults when no external directory is configured.
   // Stop-word filtering belongs to a TokenFilter, not here.
   Status init(const ailego::JsonObject &config) override;
+  static Status validate_config(const ailego::JsonObject &config);
+  static Result<std::shared_ptr<void>> reserve_model(
+      const std::string &key, const ailego::JsonObject &config);
 
   std::vector<Token> tokenize(const std::string &text) const override;
+  bool supports_streaming() const override {
+    return true;
+  }
+  size_t minimum_workspace() const override {
+    return 8192;
+  }
+  Status analyze_to(std::string_view text, const TokenSink &sink,
+                    size_t workspace_bytes) const override;
 
   const char *name() const override {
     return "jieba";
@@ -69,9 +80,9 @@ class JiebaTokenizer : public Tokenizer {
 
   // Bind external files at configuration time. With only embedded resources,
   // leave the segmenter uninitialized until the pipeline is first used.
-  Status configure(const ailego::JsonObject &config);
+  Status configure(const ailego::JsonObject &config, bool load = true);
   Status load_resources(const std::string &dict_dir,
-                        const std::string &user_dict_path);
+                        const std::string &user_dict_path, bool load = true);
 
   // Release segmenters first (they hold raw pointers into dict_trie_ /
   // hmm_model_), then release the underlying dict/model.
@@ -87,6 +98,7 @@ class JiebaTokenizer : public Tokenizer {
   std::unique_ptr<cppjieba::HMMSegment> hmm_seg_;
 
   CutMode cut_mode_{CutMode::kSearch};
+  size_t longest_word_{cppjieba::MAX_WORD_LENGTH};
   bool initialized_{false};
 };
 

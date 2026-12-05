@@ -25,9 +25,35 @@
 #include <rocksdb/utilities/checkpoint.h>
 #include <zvec/ailego/logger/logger.h>
 
+#ifdef __ANDROID__
+#include <rocksdb/file_system.h>
+#endif
 
 namespace zvec {
 
+#ifdef __ANDROID__
+namespace {
+
+class AndroidCheckpointFileSystem : public rocksdb::FileSystemWrapper {
+ public:
+  AndroidCheckpointFileSystem()
+      : FileSystemWrapper(rocksdb::FileSystem::Default()) {}
+
+  const char *Name() const override {
+    return "AndroidCheckpointFileSystem";
+  }
+
+  rocksdb::IOStatus LinkFile(const std::string &, const std::string &,
+                             const rocksdb::IOOptions &,
+                             rocksdb::IODebugContext *) override {
+    // Android can deny hard links between files the app owns. NotSupported
+    // selects RocksDB's consistent checkpoint copy path.
+    return rocksdb::IOStatus::NotSupported("Use checkpoint file copies");
+  }
+};
+
+}  // namespace
+#endif
 
 Status RocksdbContext::create(
     const std::string &db_path,
@@ -271,6 +297,11 @@ Status RocksdbContext::validate_and_set_db_path(const std::string &db_path,
 
 void RocksdbContext::prepare_options(
     std::shared_ptr<rocksdb::MergeOperator> merge_op) {
+#ifdef __ANDROID__
+  static const auto env =
+      rocksdb::NewCompositeEnv(std::make_shared<AndroidCheckpointFileSystem>());
+  create_opts_.env = env.get();
+#endif
   // Increase parallelism with default thread count (typically 16)
   create_opts_.IncreaseParallelism();
 

@@ -115,6 +115,12 @@ Status IDMap::flush() {
   return s;
 }
 
+Status IDMap::create_snapshot(const std::string &directory) {
+  return opened_
+             ? rocksdb_context_.create_checkpoint(directory)
+             : Status::FailedPrecondition("Cannot snapshot a closed ID map");
+}
+
 
 Status IDMap::upsert(const std::string &key, uint64_t doc_id) {
   if (!opened_) {
@@ -134,25 +140,34 @@ Status IDMap::upsert(const std::string &key, uint64_t doc_id) {
 }
 
 
-void IDMap::remove(const std::string &key) {
-  rocksdb_context_.db_->Delete(rocksdb_context_.write_opts_, key);
+Status IDMap::remove(const std::string &key) {
+  auto status = rocksdb_context_.db_->Delete(rocksdb_context_.write_opts_, key);
+  return status.ok() ? Status::OK() : Status::InternalError(status.ToString());
 }
 
 
 bool IDMap::has(const std::string &key, uint64_t *doc_id) const {
+  auto result = lookup(key);
+  if (doc_id) {
+    *doc_id = result.value_or(INVALID_DOC_ID);
+  }
+  return result && *result != INVALID_DOC_ID;
+}
+
+
+Result<uint64_t> IDMap::lookup(const std::string &key) const {
   std::string value;
   auto s = rocksdb_context_.db_->Get(rocksdb_context_.read_opts_, key, &value);
-  if (s.ok()) {
-    if (doc_id) {
-      *doc_id = *(uint64_t *)(value.data());
-    }
-    return true;
-  } else {
-    if (doc_id) {
-      *doc_id = INVALID_DOC_ID;
-    }
-    return false;
+  if (s.IsNotFound()) {
+    return INVALID_DOC_ID;
   }
+  if (!s.ok() || value.size() != sizeof(uint64_t)) {
+    return tl::make_unexpected(
+        Status::InternalError("Invalid ID map read: ", s.ToString()));
+  }
+  uint64_t id;
+  std::memcpy(&id, value.data(), sizeof(id));
+  return id;
 }
 
 

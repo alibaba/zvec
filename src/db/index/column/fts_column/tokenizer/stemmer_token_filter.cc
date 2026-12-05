@@ -13,8 +13,10 @@
 // limitations under the License.
 
 #include "stemmer_token_filter.h"
+#include <climits>
 #include <unordered_map>
 #include <zvec/ailego/logger/logger.h>
+#include "snowball_workspace.h"
 
 extern "C" {
 #include <libstemmer.h>
@@ -75,6 +77,78 @@ std::vector<Token> StemmerTokenFilter::filter(std::vector<Token> tokens) const {
     }
   }
   return tokens;
+}
+
+Status StemmerTokenFilter::validate_streaming() const {
+  return Status::OK();
+}
+
+namespace {
+
+class SnowballBudgetScope {
+ public:
+  explicit SnowballBudgetScope(size_t *remaining)
+      : previous_(zvec_fts_set_snowball_budget(remaining)) {}
+  ~SnowballBudgetScope() {
+    zvec_fts_set_snowball_budget(previous_);
+  }
+
+ private:
+  size_t *previous_;
+};
+
+}  // namespace
+
+Result<TokenFilter::Stream> StemmerTokenFilter::open_stream(
+    size_t budget) const {
+  // Each 3.1.1 algorithm creates a fixed scalar environment and at most
+  // two tiny initial strings. All subsequent string growth (including the
+  // auxiliary string in Danish, Dutch and Finnish) uses increase_size().
+  if (budget < 4096) {
+    return tl::make_unexpected(Status{StatusCode::RESOURCE_EXHAUSTED,
+                                      "Cannot reserve Snowball workspace"});
+  }
+  const size_t limit = budget - 4096;
+  return Stream([this, limit, budget, remaining = limit,
+                 stemmer = std::shared_ptr<sb_stemmer>()](
+                    std::vector<Token> *tokens) mutable {
+    auto &token = tokens->front();
+    if (token.text.size() > INT_MAX) {
+      return Status{StatusCode::RESOURCE_EXHAUSTED,
+                    "Snowball token exceeds workspace"};
+    }
+    SnowballBudgetScope scope(&remaining);
+    auto run = [&]() -> const sb_symbol * {
+      if (!stemmer) {
+        stemmer.reset(sb_stemmer_new(language_.c_str(), nullptr),
+                      sb_stemmer_delete);
+      }
+      return stemmer ? sb_stemmer_stem(stemmer.get(),
+                                       reinterpret_cast<const unsigned char *>(
+                                           token.text.data()),
+                                       static_cast<int>(token.text.size()))
+                     : nullptr;
+    };
+    const auto *word = run();
+    if (!word && remaining != limit) {
+      // Allocation charges include replaced Snowball buffers. A fresh
+      // environment lets a later, larger token use the full reservation.
+      stemmer.reset();
+      remaining = limit;
+      word = run();
+    }
+    if (!word) {
+      return Status{StatusCode::RESOURCE_EXHAUSTED,
+                    "Snowball workspace exhausted"};
+    }
+    const auto length = static_cast<size_t>(sb_stemmer_length(stemmer.get()));
+    if (length > budget / 4) {
+      return Status{StatusCode::RESOURCE_EXHAUSTED,
+                    "Snowball output exceeds filter workspace"};
+    }
+    token.text.assign(reinterpret_cast<const char *>(word), length);
+    return Status::OK();
+  });
 }
 
 }  // namespace zvec::fts

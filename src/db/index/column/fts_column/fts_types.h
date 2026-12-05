@@ -22,6 +22,10 @@
 
 namespace zvec::fts {
 
+// The writing analyzer and spill records address tokens with uint32 lengths.
+inline constexpr uint32_t kMaxTokenBytes = UINT32_MAX;
+inline constexpr size_t kMaxQueryTerms = 1024;
+
 /*! FTS query parameters passed to FtsColumnIndexer::search(). */
 struct FtsQueryParams {
   uint32_t topk{10};

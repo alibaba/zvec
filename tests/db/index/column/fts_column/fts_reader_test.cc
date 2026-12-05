@@ -1,0 +1,617 @@
+// Copyright 2025-present the zvec project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include <future>
+#include <map>
+#include <queue>
+#include <sstream>
+#include <gtest/gtest.h>
+#include <zvec/core/framework/index_factory.h>
+#include "db/common/constants.h"
+#include "db/common/file_helper.h"
+#include "db/index/column/fts_column/fts_ast_rewriter.h"
+#include "db/index/column/fts_column/fts_field.h"
+#include "db/index/column/fts_column/fts_indexer.h"
+#include "db/index/column/fts_column/fts_writing_reader.h"
+#include "db/index/column/fts_column/iterator/fts_batch_disjunction_iterator.h"
+#include "db/index/column/fts_column/parser/fts_query_parser.h"
+#include "fts_workspace_test.h"
+
+namespace zvec::fts {
+namespace {
+
+class FtsReaderTest : public FtsWorkspaceTest {
+ protected:
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(FtsWorkspaceTest::SetUp());
+    ASSERT_EQ(0,
+              ailego::MemoryLimitPool::get_instance().init(32 * 1024 * 1024));
+    FileHelper::RemoveDirectory(legacy_path_);
+    auto params = std::make_shared<zvec::FtsIndexParams>("whitespace");
+    auto field =
+        std::make_shared<FieldSchema>("text", DataType::STRING, false, params);
+    legacy_ = FtsIndexer::CreateAndOpen(legacy_path_, {field}, true);
+    ASSERT_TRUE(legacy_);
+    FtsIndexParams pipeline_params;
+    pipeline_params.tokenizer_name = "whitespace";
+    auto pipeline = TokenizerFactory::create(pipeline_params);
+    ASSERT_TRUE(pipeline);
+    pipeline_ = *pipeline;
+  }
+  void TearDown() override {
+    legacy_.reset();
+    FileHelper::RemoveDirectory(legacy_path_);
+    std::remove(custom_path_.c_str());
+  }
+
+  void build(uint32_t rows = 300) {
+    // Independent text input for both formats. The test's small in-memory
+    // oracle is not a production conversion path.
+    std::map<std::string, std::map<uint32_t, std::vector<uint32_t>>> terms;
+    std::vector<std::optional<uint32_t>> lengths(rows);
+    uint64_t tokens = 0, present = 0;
+    for (uint32_t row = 0; row < lengths.size(); ++row) {
+      if (row % 17 == 1) {
+        continue;  // Missing field differs from present zero-token text.
+      }
+      std::string text;
+      if (row != 0) {
+        const char *patterns[] = {"alpha beta alpha", "beta gamma",
+                                  "alpha alpha beta", "gamma alpha",
+                                  "alpha beta gamma"};
+        text = patterns[row % 5];
+        for (uint32_t i = 0; i < row % 7; ++i) {
+          text += " delta";
+        }
+        if (row + 1 == rows) {
+          text += " unique";
+        }
+      }
+      ASSERT_TRUE(legacy_->insert("text", row, text).ok());
+      std::istringstream input(text);
+      std::string word;
+      uint32_t position = 0;
+      while (input >> word) {
+        terms[word][row].push_back(position++);
+      }
+      lengths[row] = position;
+      tokens += position;
+      ++present;
+    }
+    ASSERT_TRUE(legacy_->flush().ok());
+    format::FieldMetadata field;
+    field.name = "text";
+    field.id[0] = 1;
+    field.incarnation[0] = 2;
+    field.present_count = field.scoring_document_count = present;
+    field.total_tokens = tokens;
+    auto writer = FtsFieldWriter::Create(lengths.size(), field, {}, workspace_);
+    ASSERT_TRUE(writer);
+    for (uint32_t row = 0; row < lengths.size(); ++row) {
+      ASSERT_TRUE((*writer)
+                      ->add_document(row, lengths[row].has_value(),
+                                     lengths[row].value_or(0))
+                      .ok());
+    }
+    ASSERT_TRUE((*writer)->finish_documents().ok());
+    for (const auto &[term, documents] : terms) {
+      ASSERT_TRUE((*writer)->begin_term(term).ok());
+      for (const auto &[doc, positions] : documents) {
+        const auto &positions_view = positions;
+        size_t offset = 0;
+        ASSERT_TRUE((*writer)
+                        ->add_posting(doc, positions.size(),
+                                      [&]() -> Result<std::optional<uint32_t>> {
+                                        if (offset == positions_view.size()) {
+                                          return std::optional<uint32_t>{};
+                                        }
+                                        return std::optional<uint32_t>{
+                                            positions_view[offset++]};
+                                      })
+                        .ok());
+      }
+      ASSERT_TRUE((*writer)->end_term().ok());
+    }
+    auto dumper = core::IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, dumper->create(custom_path_));
+    auto container = FtsContainerWriter::Create(dumper, 4096, workspace_);
+    ASSERT_TRUE(container);
+    auto completed = (*writer)->finish(container->get(), 0);
+    ASSERT_TRUE(completed);
+    format::Metadata metadata;
+    metadata.base_id[0] = 3;
+    metadata.base_generation = 1;
+    metadata.row_count = lengths.size();
+    metadata.fields.push_back(*completed);
+    ASSERT_TRUE((*container)->finish(metadata).ok());
+  }
+
+  std::string legacy_path_{"fts_reader_legacy"};
+  std::string custom_path_{"fts_reader_custom.zfts"};
+  FtsIndexer::Ptr legacy_;
+  TokenizerPipelinePtr pipeline_;
+};
+
+TEST_F(FtsReaderTest, ReopenedMinimumLengthStillCoversOlderRows) {
+  ASSERT_TRUE(legacy_->insert("text", 0, "needle").ok());
+  auto column = legacy_->get("text");
+  auto *ctx = column->ctx();
+  auto scorer = std::make_shared<BM25Scorer>();
+  scorer->update_stats(1, 1);
+  auto reader = LegacyFtsReader::Create(
+      {ctx, nullptr, column->postings_cf(), column->positions_cf(),
+       ctx->get_cf(std::string("text") + kFtsTfSuffix),
+       ctx->get_cf(std::string("text") + kFtsMaxTfSuffix),
+       ctx->get_cf(std::string("text") + kFtsDocLenSuffix)},
+      scorer);
+  ASSERT_TRUE(reader);
+  (*reader)->observe_length(100);
+  scorer->update_stats(2, 101);
+  auto term = (*reader)->lookup("needle");
+  ASSERT_TRUE(term && *term);
+  EXPECT_GE((*term)->max_score(1), scorer->score(1, 1, 1));
+}
+
+TEST_F(FtsReaderTest, OnlyPackedPostingsRetainTheRocksDbValue) {
+  ASSERT_TRUE(legacy_->insert("text", 0, "word other word").ok());
+  ASSERT_TRUE(legacy_->insert("text", 2, "word").ok());
+  ASSERT_TRUE(legacy_->flush().ok());
+  auto column = legacy_->get("text");
+  auto *ctx = column->ctx();
+  auto reader = LegacyFtsReader::Create(
+      {ctx, nullptr, column->postings_cf(), column->positions_cf()},
+      std::make_shared<BM25Scorer>());
+  ASSERT_TRUE(reader);
+  for (bool packed : {false, true}) {
+    SCOPED_TRACE(packed);
+    if (packed) {
+      ASSERT_TRUE(legacy_->seal("text").ok());
+    }
+    auto value = std::make_shared<rocksdb::PinnableSlice>();
+    ASSERT_TRUE(
+        ctx->db_
+            ->Get(ctx->read_opts_, column->postings_cf(), "word", value.get())
+            .ok());
+    std::weak_ptr<rocksdb::PinnableSlice> pin = value;
+    auto term = (*reader)->decode("word", std::move(value));
+    ASSERT_TRUE(term && *term);
+    EXPECT_EQ(!packed, pin.expired());
+    auto posting = (*term)->postings();
+    ASSERT_TRUE(posting);
+    term->reset();
+    EXPECT_EQ(0u, (*posting)->next().value());
+    EXPECT_EQ(2u, (*posting)->next().value());
+    posting->reset();
+    EXPECT_TRUE(pin.expired());
+  }
+}
+
+TEST_F(FtsReaderTest, RepeatedPhraseTermsShareStorageAndAdvanceIndependently) {
+  auto column = legacy_->get("text");
+  // A valid 128 KiB posting fits on its own, but charging it per occurrence
+  // would exceed the 64 MiB read budget for this legal phrase.
+  roaring::Roaring bitmap;
+  for (uint32_t id = 0; id < (1u << 20); id += 2) {
+    bitmap.add(id);
+  }
+  std::string encoded(bitmap.getSizeInBytes(), '\0');
+  bitmap.write(encoded.data());
+  ASSERT_GT(encoded.size() * 512, 64u * 1024 * 1024);
+  ASSERT_TRUE(
+      column->ctx()
+          ->db_
+          ->Put(rocksdb::WriteOptions{}, column->postings_cf(), "word", encoded)
+          .ok());
+  auto reader = LegacyFtsReader::Create(
+      {column->ctx(), nullptr, column->postings_cf(), column->positions_cf()},
+      std::make_shared<BM25Scorer>());
+  ASSERT_TRUE(reader);
+  std::vector<std::string_view> phrase(513, "word");
+  phrase[1] = "missing";
+  auto terms = (*reader)->lookup_many(phrase);
+  ASSERT_TRUE(terms);
+  ASSERT_EQ(phrase.size(), terms->size());
+  ASSERT_NE(nullptr, (*terms)[0]);
+  EXPECT_EQ(nullptr, (*terms)[1]);
+  ASSERT_EQ((*terms)[0], (*terms)[2]);
+  auto first = (*terms)[0]->postings();
+  auto last = (*terms)[2]->postings();
+  ASSERT_TRUE(first && last);
+  EXPECT_EQ(0u, (*first)->next().value());
+  EXPECT_EQ(2u, (*first)->next().value());
+  EXPECT_EQ(0u, (*last)->next().value());
+}
+
+TEST_F(FtsReaderTest, LongLegacyKeysRetainTheirPrefixAcrossPositionReads) {
+  const std::string long_key((1u << 20) + 1, 'q');
+  ASSERT_TRUE(legacy_->insert("text", 0, long_key + " word " + long_key).ok());
+  ASSERT_TRUE(legacy_->insert("text", 1, "word " + long_key).ok());
+  ASSERT_TRUE(legacy_->flush().ok());
+  auto column = legacy_->get("text");
+  auto *ctx = column->ctx();
+  auto reader = LegacyFtsReader::Create(
+      {ctx, nullptr, column->postings_cf(), column->positions_cf(),
+       ctx->get_cf(std::string("text") + kFtsTfSuffix), nullptr,
+       ctx->get_cf(std::string("text") + kFtsDocLenSuffix)},
+      std::make_shared<BM25Scorer>());
+  ASSERT_TRUE(reader);
+  auto terms = (*reader)->lookup_many({long_key, "word", long_key});
+  ASSERT_TRUE(terms);
+  ASSERT_EQ((*terms)[0], (*terms)[2]);
+  auto read_row = [&](uint32_t row) {
+    auto posting = (*terms)[0]->postings();
+    if (!posting) {
+      return false;
+    }
+    auto found = (*posting)->advance(row);
+    if (!found || *found != row) {
+      return false;
+    }
+    std::vector<FtsPhraseTerm> phrase{{(*terms)[row], nullptr},
+                                      {(*terms)[1 - row], nullptr},
+                                      {(*terms)[0], nullptr}};
+    for (int i = 0; i < 12; ++i) {
+      auto payload = (*posting)->payload();
+      auto positions = (*reader)->positions(phrase, row);
+      if (!payload || payload->tf != 2 - row || payload->length != 3 - row ||
+          !positions) {
+        return false;
+      }
+      for (size_t j = 0; j < phrase.size(); ++j) {
+        bool is_long = phrase[j].term == (*terms)[0];
+        auto first = (*positions)[j]->next();
+        if (!first || *first != (is_long ? row : 1 - row)) {
+          return false;
+        }
+        auto next = (*positions)[j]->next();
+        if (!next || *next != (is_long && row == 0 ? std::optional<uint32_t>{2}
+                                                   : std::nullopt)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  // Two overlapping phrases use the same term handles in opposite orders.
+  auto first = std::async(std::launch::async, read_row, 0u);
+  EXPECT_TRUE(read_row(1));
+  EXPECT_TRUE(first.get());
+
+  auto posting = std::make_shared<rocksdb::PinnableSlice>();
+  ASSERT_TRUE(
+      ctx->db_
+          ->Get(ctx->read_opts_, column->postings_cf(), "word", posting.get())
+          .ok());
+  // The value fits on its own; its retained composite key crosses the cap.
+  std::string oversized(kFtsLegacyValueBudget - posting->size(), 'x');
+  auto rejected = (*reader)->decode(oversized, std::move(posting));
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, rejected.error().code());
+}
+
+TEST_F(FtsReaderTest, WritingPhraseReusesPositionedPostings) {
+  build(64);
+  FtsQueryParser parser;
+  auto phrase = parser.parse("\"alpha beta\"", pipeline_);
+  ASSERT_TRUE(phrase);
+  for (bool mmap : {true, false}) {
+    uint64_t direct_reads = 0;
+    std::vector<FtsResult> expected;
+    for (bool joined : {false, true}) {
+      auto file = FtsContainerReader::Open(custom_path_, mmap, 16u << 20);
+      ASSERT_TRUE(file);
+      auto field = FtsFieldReader::Open(*file, 0);
+      ASSERT_TRUE(field);
+      auto reader = OpenCustomFtsReader(*field);
+      ASSERT_TRUE(reader);
+      if (joined) {
+        reader = OpenWritingFtsReader({*reader}, {64});
+        ASSERT_TRUE(reader);
+      }
+      FtsColumnIndexer column;
+      ASSERT_TRUE(column.open_reader("text", *reader));
+      FtsQueryParams params;
+      params.topk = 64;
+      const auto before = (*file)->read_stats().range_reads;
+      auto hits = column.search(*phrase, params);
+      ASSERT_TRUE(hits && !hits->empty());
+      const auto reads = (*file)->read_stats().range_reads - before;
+      if (!joined) {
+        expected = *hits;
+        direct_reads = reads;
+        continue;
+      }
+      ASSERT_EQ(expected.size(), hits->size());
+      for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(expected[i].doc_id, (*hits)[i].doc_id);
+        EXPECT_EQ(expected[i].score, (*hits)[i].score);
+      }
+      EXPECT_LE(reads, direct_reads);
+    }
+  }
+}
+
+TEST_F(FtsReaderTest, DifferentialQueriesPreserveResultsScoresAndTies) {
+  build();
+  const std::vector<std::string> queries{"alpha",
+                                         "unique",
+                                         "absent",
+                                         "alpha OR beta",
+                                         "alpha OR beta OR gamma OR delta",
+                                         "alpha AND beta",
+                                         "alpha beta gamma",
+                                         "alpha alpha alpha",
+                                         "\"alpha beta\"",
+                                         "\"alpha alpha\"",
+                                         "\"alpha beta alpha\"",
+                                         "\"beta alpha\" OR gamma",
+                                         "+alpha beta",
+                                         "alpha -gamma",
+                                         "alpha -\"beta gamma\"",
+                                         "(alpha OR beta) AND delta",
+                                         "alpha AND (beta OR gamma)",
+                                         "+alpha \"beta gamma\""};
+  struct Case {
+    FtsAstNodePtr ast;
+    FtsQueryParams params;
+    std::vector<FtsResult> reference;
+  };
+  std::vector<Case> cases;
+  auto legacy = legacy_->get("text");
+  for (const auto &query : queries) {
+    for (uint32_t topk : {1u, 7u, 500u}) {
+      for (int selection = 0; selection < 3; ++selection) {
+        FtsQueryParser parser;
+        auto ast = parser.parse(query, pipeline_);
+        ASSERT_TRUE(ast) << query;
+        simplify(ast);
+        FtsQueryParams params;
+        params.topk = topk;
+        if (selection > 0) {
+          params.filter = EasyIndexFilter::Create(
+              [](uint64_t row) { return row % 3 == 0; });
+        }
+        if (selection == 2) {
+          params.candidate_ids.emplace();
+          for (uint64_t row = 0; row < 300; row += 5) {
+            params.candidate_ids->push_back(row);
+          }
+        }
+        // More than all 300 rows: the heap never fills, so this reference
+        // cannot prune regardless of the term/block bound implementation.
+        auto reference_params = params;
+        reference_params.topk = 500;
+        auto result = legacy->search(*ast, reference_params);
+        ASSERT_TRUE(result) << query << " " << result.error();
+        // Heap size affects equal-score extraction order. Replay all scored
+        // rows in DocID order through the existing score-only TopK contract,
+        // instead of truncating the differently-sized reference heap.
+        std::sort(
+            result->begin(), result->end(),
+            [](const auto &a, const auto &b) { return a.doc_id < b.doc_id; });
+        std::priority_queue<FtsResult, std::vector<FtsResult>,
+                            std::greater<FtsResult>>
+            heap;
+        for (const auto &scored : *result) {
+          if (heap.size() < topk) {
+            heap.push(scored);
+          } else if (scored.score > heap.top().score) {
+            heap.pop();
+            heap.push(scored);
+          }
+        }
+        result->resize(heap.size());
+        for (auto it = result->rbegin(); it != result->rend(); ++it) {
+          *it = heap.top();
+          heap.pop();
+        }
+        cases.push_back({std::move(ast), params, std::move(*result)});
+      }
+    }
+  }
+  auto compare = [&](FtsColumnIndexer &reader) {
+    for (const auto &test : cases) {
+      SCOPED_TRACE(test.ast->text() +
+                   " topk=" + std::to_string(test.params.topk));
+      auto actual = reader.search(*test.ast, test.params);
+      ASSERT_TRUE(actual) << actual.error();
+      ASSERT_EQ(test.reference.size(), actual->size());
+      for (size_t i = 0; i < actual->size(); ++i) {
+        EXPECT_EQ(test.reference[i].doc_id, (*actual)[i].doc_id);
+        EXPECT_EQ(test.reference[i].score, (*actual)[i].score);
+      }
+    }
+  };
+  ASSERT_TRUE(legacy_->seal_all().ok());
+  compare(*legacy);
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(custom_path_, mmap);
+    ASSERT_TRUE(file);
+    auto field = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(field);
+    FtsColumnIndexer reader;
+    ASSERT_TRUE(reader.open_reader(*field));
+    compare(reader);  // Reopened: conservative runtime bounds, no full scan.
+    ASSERT_TRUE((*field)->verify(workspace_).ok());
+    compare(reader);  // Validated finite bounds: same documents and scores.
+  }
+}
+
+TEST_F(FtsReaderTest,
+       FlatDisjunctionPreservesScoresAndTiesAcrossLargeRowRanges) {
+  constexpr uint32_t rows = 8449;
+  build(rows);
+  ASSERT_TRUE(legacy_->seal_all().ok());
+  for (const std::vector<float> &boosts :
+       {std::vector<float>{1, 1, 1, 1, 1},
+        std::vector<float>{1.0e8f, 1, 3, 1, 0},
+        std::vector<float>{0, 0, 0, 0, 0}}) {
+    OrNode query;
+    const char *names[] = {"alpha", "gamma", "alpha", "absent", "beta"};
+    for (size_t i = 0; i < boosts.size(); ++i) {
+      auto term = std::make_unique<TermNode>(names[i]);
+      term->boost = boosts[i];
+      query.children.push_back(std::move(term));
+    }
+    FtsQueryParams all;
+    all.topk = rows + 1;  // Independent legacy OR without competitive pruning.
+    auto reference = legacy_->get("text")->search(query, all);
+    ASSERT_TRUE(reference);
+    std::sort(reference->begin(), reference->end(),
+              [](const auto &a, const auto &b) { return a.doc_id < b.doc_id; });
+    for (uint32_t topk : {1u, 17u, 200u}) {
+      std::priority_queue<FtsResult, std::vector<FtsResult>,
+                          std::greater<FtsResult>>
+          heap;
+      for (const auto &row : *reference) {
+        if (heap.size() < topk) {
+          heap.push(row);
+        } else if (row.score > heap.top().score) {
+          heap.pop();
+          heap.push(row);
+        }
+      }
+      std::vector<FtsResult> expected(heap.size());
+      for (auto it = expected.rbegin(); it != expected.rend(); ++it) {
+        *it = heap.top();
+        heap.pop();
+      }
+      for (bool mmap : {false, true}) {
+        auto file = FtsContainerReader::Open(custom_path_, mmap);
+        ASSERT_TRUE(file);
+        auto field = FtsFieldReader::Open(*file, 0);
+        ASSERT_TRUE(field);
+        FtsColumnIndexer reader;
+        ASSERT_TRUE(reader.open_reader(*field));
+        FtsQueryParams params;
+        params.topk = topk;
+        auto actual = reader.search(query, params);
+        ASSERT_TRUE(actual) << actual.error();
+        ASSERT_EQ(expected.size(), actual->size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+          EXPECT_EQ(expected[i].doc_id, (*actual)[i].doc_id);
+          EXPECT_EQ(expected[i].score, (*actual)[i].score);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(FtsReaderTest, CompetitiveBatchSkipsRangesBeforeTheRarePosting) {
+  constexpr uint32_t rows = 16000;
+  build(rows);
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(custom_path_, mmap);
+    ASSERT_TRUE(file);
+    auto field = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(field);
+    auto sealed = OpenCustomFtsReader(*field);
+    ASSERT_TRUE(sealed);
+    auto writing = OpenWritingFtsReader({*sealed, *sealed}, {rows, rows});
+    ASSERT_TRUE(writing);
+    for (const auto &reader : {*sealed, *writing}) {
+      auto common = reader->lookup("alpha");
+      auto rare = reader->lookup("unique");
+      ASSERT_TRUE(common && *common && rare && *rare);
+      const auto threshold = (*common)->max_score(1);
+      auto make = [&] {
+        return CreateBatchDisjunction({{*common, 1}, {*rare, 1}},
+                                      reader->scorer());
+      };
+      auto full = make();
+      ASSERT_TRUE(full);
+      std::vector<std::pair<uint32_t, float>> expected, actual;
+      auto before = (*file)->read_stats().range_reads;
+      for (auto doc = (*full)->next_doc(); doc != UINT32_MAX;
+           doc = (*full)->next_doc()) {
+        if ((*full)->score() > threshold) {
+          expected.emplace_back(doc, (*full)->score());
+        }
+      }
+      ASSERT_TRUE((*full)->status().ok());
+      const auto full_reads = (*file)->read_stats().range_reads - before;
+      ASSERT_EQ(reader == *sealed ? 1u : 2u, expected.size());
+      auto pruned = make();
+      ASSERT_TRUE(pruned);
+      (*pruned)->set_min_competitive_score(threshold);
+      before = (*file)->read_stats().range_reads;
+      for (auto doc = (*pruned)->next_doc(); doc != UINT32_MAX;
+           doc = (*pruned)->next_doc()) {
+        actual.emplace_back(doc, (*pruned)->score());
+      }
+      ASSERT_TRUE((*pruned)->status().ok());
+      EXPECT_EQ(expected, actual);
+      EXPECT_LT((*file)->read_stats().range_reads - before, full_reads);
+    }
+  }
+}
+
+TEST_F(FtsReaderTest, BatchAdvancePreservesTheLandingPostingAndItsScore) {
+  build(10000);
+  for (bool mmap : {true, false}) {
+    auto file = FtsContainerReader::Open(custom_path_, mmap);
+    ASSERT_TRUE(file);
+    auto field = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(field);
+    auto reader = OpenCustomFtsReader(*field);
+    ASSERT_TRUE(reader);
+    auto term = (*reader)->lookup("alpha");
+    ASSERT_TRUE(term && *term);
+    auto make = [&] {
+      return CreateBatchDisjunction({{*term, 1}, {*term, 1}},
+                                    (*reader)->scorer());
+    };
+    auto oracle = make();
+    auto jumping = make();
+    ASSERT_TRUE(oracle && jumping);
+    uint32_t expected = (*oracle)->next_doc();
+    for (uint32_t target : {0u, 3u, 127u, 4095u, 8449u, 9000u, UINT32_MAX}) {
+      while (expected < target) {
+        expected = (*oracle)->next_doc();
+      }
+      EXPECT_EQ(expected, (*jumping)->advance(target));
+      EXPECT_EQ((*oracle)->score(), (*jumping)->score());
+      if (expected != UINT32_MAX) {
+        EXPECT_LE((*jumping)->score(), (*jumping)->max_score());
+      }
+    }
+    EXPECT_TRUE((*jumping)->status().ok());
+  }
+}
+
+TEST_F(FtsReaderTest, NegatedPhraseChecksPositionsBeforeExcluding) {
+  ASSERT_TRUE(legacy_->insert("text", 0, "alpha beta gamma").ok());
+  ASSERT_TRUE(legacy_->insert("text", 1, "alpha beta x gamma").ok());
+  ASSERT_TRUE(legacy_->insert("text", 2, "alpha gamma beta").ok());
+  ASSERT_TRUE(legacy_->flush().ok());
+  FtsQueryParser parser;
+  auto ast = parser.parse("alpha -\"beta gamma\"", pipeline_);
+  ASSERT_TRUE(ast);
+  simplify(ast);
+  FtsQueryParams params;
+  params.topk = 10;
+  for (bool sealed : {false, true}) {
+    if (sealed) {
+      ASSERT_TRUE(legacy_->seal_all().ok());
+    }
+    auto result = legacy_->get("text")->search(*ast, params);
+    ASSERT_TRUE(result);
+    ASSERT_EQ(2u, result->size());
+    EXPECT_EQ(2u, (*result)[0].doc_id);
+    EXPECT_EQ(1u, (*result)[1].doc_id);
+  }
+}
+
+}  // namespace
+}  // namespace zvec::fts
