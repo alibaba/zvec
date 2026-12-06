@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <array>
+#include <limits>
 #include <optional>
 #include <unordered_map>
 #include <vector>
@@ -171,6 +172,24 @@ TEST_F(VamanaFastSearchTest, LocalOptimumReusesRowThenPoolFindsBetterPoint) {
   const std::vector<std::pair<uint64_t, float>> expected_results = {
       {3, 1}, {1, 4}, {2, 9}, {0, 100}};
   EXPECT_EQ(expected_results, results());
+}
+
+TEST_F(VamanaFastSearchTest, NaNEntryCanReachFiniteNeighbors) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  create_graph({nan, 2, 1, inf}, {{1}, {0, 2, 3}, {1}, {}});
+  const std::vector<std::pair<uint64_t, float>> expected = {{2, 1}, {1, 4}};
+  context_->set_threshold(inf);
+  search(0, 4);
+  EXPECT_EQ(expected, results());
+
+  // A valid filter selects the dual-heap path. The entry is still needed
+  // for traversal even when it is excluded from the result heap.
+  context_->set_filter([](uint64_t key) { return key == 0; });
+  search(0, 4);
+  EXPECT_EQ(expected, results());
+  search(nan, 4);
+  EXPECT_TRUE(results().empty());
 }
 
 TEST_F(VamanaFastSearchTest, HundredStepCapRecomputesLandingRow) {

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "utility/search_heap.h"
+#include <limits>
 #include <type_traits>
 #include <vector>
 #include <gtest/gtest.h>
@@ -20,6 +21,23 @@ namespace zvec::core {
 namespace {
 
 using TopkHeap = SearchHeap::TopkHeap;
+
+TEST(SearchHeap, TopkKeepsOrderedDistancesWhileFillingAndReplacing) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  const float max = std::numeric_limits<float>::max();
+  SearchHeap heap;
+  auto &topk = heap.reset<TopkHeap>(2);
+  SearchHeap::emplace(topk, 0, nan);
+  SearchHeap::emplace(topk, 1, -inf);
+  EXPECT_EQ(inf, topk[0].second);
+  SearchHeap::emplace(topk, 2, max);
+  SearchHeap::emplace(topk, 3, nan);
+  SearchHeap::emplace(topk, 4, inf);
+  ASSERT_EQ(2u, topk.size());
+  EXPECT_EQ(max, topk[0].second);
+  EXPECT_EQ(-inf, topk[1].second);
+}
 
 TEST(SearchHeap, ReusesSelectedTopkAndExportsInDistanceOrder) {
   SearchHeap heap;

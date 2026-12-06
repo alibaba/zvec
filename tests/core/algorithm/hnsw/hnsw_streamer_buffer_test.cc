@@ -1,4 +1,5 @@
 #include <future>
+#include <limits>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -219,6 +220,81 @@ TEST_F(HnswStreamerTest, BufferPruningUsesOriginalProviderVectors) {
   ctx.reset();
   ASSERT_EQ(0, entity->close());
   entity.reset();
+  ASSERT_EQ(0, storage->close());
+}
+
+TEST_F(HnswStreamerTest, NaNEntryCanReachValidNeighborsWithoutBecomingAHit) {
+  ::zvec::ailego::PoolPayloadBudget::get_instance().init(64UL * 1024 * 1024);
+  auto storage = IndexFactory::CreateStorage("BufferStorage");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, storage->init(Params()));
+  ASSERT_EQ(0, storage->open(dir_ + "NaNEntry", true));
+
+  IndexStreamer::Stats stats;
+  auto entity = std::make_shared<HnswBufferPoolStreamerEntity>(stats);
+  entity->set_vector_size(dim * sizeof(float));
+  entity->set_l0_neighbor_cnt(2);
+  entity->set_upper_neighbor_cnt(2);
+  entity->set_scaling_factor(5);
+  ASSERT_EQ(0, entity->init(3));
+  ASSERT_EQ(0, entity->open(storage, 8UL * 1024 * 1024, false));
+
+  // The only way out of node 0 is the upper-layer edge. At level 0 the
+  // search encounters the NaN again, this time in a batch with a valid hit.
+  const float values[] = {std::numeric_limits<float>::quiet_NaN(), 2, 1};
+  for (node_id_t id = 0; id < 3; ++id) {
+    float vector[dim] = {values[id]};
+    node_id_t inserted;
+    ASSERT_EQ(0,
+              entity->add_vector(id < 2 ? 1 : 0, 100 + id, vector, &inserted));
+    ASSERT_EQ(id, inserted);
+  }
+  ASSERT_EQ(0, entity->update_neighbors(1, 0, {{1, 0.0f}}));
+  ASSERT_EQ(0, entity->update_neighbors(0, 1, {{0, 0.0f}, {2, 0.0f}}));
+  entity->update_ep_and_level(0, 1);
+
+  auto metric = IndexFactory::CreateMetric("SquaredEuclidean");
+  ASSERT_NE(nullptr, metric);
+  ASSERT_EQ(0, metric->init(*index_meta_ptr_, Params()));
+  HnswAlgorithm<HnswBufferPoolStreamerEntity> algorithm(*entity);
+  for (bool filtered : {false, true}) {
+    SCOPED_TRACE(filtered);
+    HnswContext ctx(dim, metric, entity);
+    ctx.set_max_scan_num(16);
+    ASSERT_EQ(0, ctx.init(HnswContext::kSearcherContext));
+    ctx.set_topk(3);
+    ctx.set_threshold(std::numeric_limits<float>::infinity());
+    if (filtered) ctx.set_filter([](uint64_t key) { return key == 101; });
+    float query[dim] = {};
+    ctx.resize_results(1);
+    ctx.reset_query_raw(query, *index_meta_ptr_);
+    ASSERT_EQ(0, algorithm.search(&ctx));
+    ctx.topk_to_result();
+    ASSERT_EQ(filtered ? 1U : 2U, ctx.result().size());
+    EXPECT_EQ(102U, ctx.result()[0].key());
+    EXPECT_FLOAT_EQ(1.0f, ctx.result()[0].score());
+    if (!filtered) EXPECT_EQ(101U, ctx.result()[1].key());
+
+    ctx.set_group_params(3, 1);
+    ctx.set_group_by([](uint64_t key) { return std::to_string(key); });
+    ctx.resize_results(1);
+    ctx.reset_query_raw(query, *index_meta_ptr_);
+    ASSERT_EQ(0, algorithm.search(&ctx));
+    ctx.topk_to_result();
+    ASSERT_EQ(filtered ? 1U : 2U, ctx.group_result().size());
+    for (const auto &group : ctx.group_result()) {
+      ASSERT_EQ(1U, group.docs().size());
+      EXPECT_NE(100U, group.docs()[0].key());
+    }
+
+    // A subsequent query with no valid hits must not reuse earlier groups.
+    query[0] = std::numeric_limits<float>::quiet_NaN();
+    ctx.reset_query_raw(query, *index_meta_ptr_);
+    ASSERT_EQ(0, algorithm.search(&ctx));
+    ctx.topk_to_result();
+    EXPECT_TRUE(ctx.group_result().empty());
+  }
+  ASSERT_EQ(0, entity->close());
   ASSERT_EQ(0, storage->close());
 }
 

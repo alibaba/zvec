@@ -1394,6 +1394,7 @@ int HnswStreamer::search_bf_impl(
             continue;
           }
 
+          if (!is_graph_hit(dist)) continue;
           std::string group_id = group_by(id);
 
           auto &topk_heap = ctx->group_topk_heaps()[group_id];
@@ -1426,7 +1427,7 @@ int HnswStreamer::search_bf_impl(
             if (ctx->error()) return IndexError_Runtime;
             continue;
           }
-          topk.emplace(id, dist);
+          SearchHeap::emplace(topk, id, dist);
         }
       }
       ctx->topk_to_result(q);
@@ -1501,6 +1502,7 @@ int HnswStreamer::search_bf_by_p_keys_impl(
               if (ctx->error()) return IndexError_Runtime;
               continue;
             }
+            if (!is_graph_hit(dist)) continue;
             std::string group_id = group_by(id);
 
             auto &topk_heap = ctx->group_topk_heaps()[group_id];
@@ -1533,7 +1535,7 @@ int HnswStreamer::search_bf_by_p_keys_impl(
               if (ctx->error()) return IndexError_Runtime;
               continue;
             }
-            topk.emplace(id, dist);
+            SearchHeap::emplace(topk, id, dist);
           }
         }
       }

@@ -13,12 +13,40 @@
 // limitations under the License.
 #include "utility/block_heap.h"
 #include <algorithm>
+#include <limits>
 #include <random>
 #include <unordered_set>
 #include <vector>
 #include <gtest/gtest.h>
 
 using zvec::core::BlockHeap;
+
+TEST(BlockHeap, NaNsAreWorstAcrossFillTruncationAndFullBatches) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  const uint32_t ids[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+  BlockHeap pool;
+  pool.reset(3, 10);
+  const float initial[] = {nan, 5.0f, -nan};
+  pool.push_block(initial, ids, 3);
+  ASSERT_EQ(3, pool.size());
+  EXPECT_EQ(5.0f, pool.dist(0));
+  EXPECT_EQ(inf, pool.dist(1));
+  EXPECT_EQ(inf, pool.dist(2));
+
+  // Exercise both the eight-lane comparison and the scalar tail on AVX2.
+  const float batch[] = {nan, 4, 6, inf, nan, 8, 9, 3, nan, 2};
+  pool.push_block(batch, ids, 10);
+  EXPECT_EQ(2.0f, pool.dist(0));
+  EXPECT_EQ(3.0f, pool.dist(1));
+  EXPECT_EQ(4.0f, pool.dist(2));
+
+  pool.reset(3, 10);
+  pool.push_block(batch, ids, 10);
+  EXPECT_EQ(2.0f, pool.dist(0));
+  EXPECT_EQ(3.0f, pool.dist(1));
+  EXPECT_EQ(4.0f, pool.dist(2));
+}
 
 TEST(BlockHeap, PopExposesNextUnexpandedCandidate) {
   BlockHeap pool;

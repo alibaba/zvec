@@ -862,7 +862,7 @@ int VamanaStreamer::search_bf_impl(const void *query,
       if (entity_->get_key(id) == kInvalidKey) continue;
       if (!filter.is_valid() || !filter(entity_->get_key(id))) {
         dist_t dist = ctx->dist_calculator().batch_dist(id);
-        topk.emplace(id, dist);
+        SearchHeap::emplace(topk, id, dist);
       }
     }
     ctx->topk_to_result(q);
@@ -907,7 +907,7 @@ int VamanaStreamer::search_bf_by_p_keys_impl(
         node_id_t id = entity_->get_id(key);
         if (id == kInvalidNodeId) continue;
         dist_t dist = ctx->dist_calculator().batch_dist(id);
-        topk.emplace(id, dist);
+        SearchHeap::emplace(topk, id, dist);
       }
     }
     ctx->topk_to_result(q);

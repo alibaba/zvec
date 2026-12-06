@@ -247,7 +247,7 @@ void fast_greedy_search(const EntityType &entity, HeapType &pool,
   // the last row's distances. Do not mark descent nodes visited: the pool
   // phase must still be able to explore their other neighbors.
   node_id_t start = entry_point;
-  dist_t start_dist = dc.batch_dist(start);
+  dist_t start_dist = canonical_graph_distance(dc.batch_dist(start));
   if (ailego_unlikely(dc.error())) {
     return;
   }
@@ -417,7 +417,7 @@ void dual_heap_greedy_search(const EntityType &entity, VamanaContext *ctx,
   // expects two raw int8 inputs), but query_ has been preprocessed by
   // reset_query (+128 shift to uint8). batch_dist() correctly calls
   // batch_distance_() which expects the preprocessed uint8 query.
-  dist_t entry_dist = dc.batch_dist(entry_point);
+  dist_t entry_dist = canonical_graph_distance(dc.batch_dist(entry_point));
   if (ailego_unlikely(dc.error())) {
     return;
   }
@@ -490,7 +490,7 @@ void dual_heap_greedy_search(const EntityType &entity, VamanaContext *ctx,
     for (uint32_t i = 0; i < unvisited_count; ++i) {
       node_id_t node = neighbor_ids[i];
       dist_t node_dist = dists[i];
-      if ((!topk_heap.full()) || node_dist < topk_heap[0].second) {
+      if (SearchHeap::admit_candidate(topk_heap, node_dist)) {
         candidates.emplace(node, node_dist);
         if (!filter(node)) {
           topk_heap.emplace(node, node_dist);

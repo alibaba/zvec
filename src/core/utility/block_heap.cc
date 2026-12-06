@@ -28,6 +28,7 @@
 #include <cstddef>
 #include <cstdio>
 #include "zvec/ailego/internal/platform.h"
+#include "graph_distance.h"
 
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -69,7 +70,7 @@ void BlockHeap::push_block(const float *distances, const uint32_t *nodes,
     int32_t i = 0;
     for (; i + 8 <= block_size; i += 8) {
       __m256 d = _mm256_loadu_ps(distances + i);
-      __m256 mask = _mm256_cmp_ps(d, threshold_vec, _CMP_LT_OS);
+      __m256 mask = _mm256_cmp_ps(d, threshold_vec, _CMP_LT_OQ);
       int bitmask = _mm256_movemask_ps(mask);
       if (bitmask == 0) {
         continue;
@@ -94,7 +95,7 @@ void BlockHeap::push_block(const float *distances, const uint32_t *nodes,
 #endif
   } else {
     for (int32_t i = 0; i < block_size; ++i) {
-      tmp_.emplace_back(nodes[i], distances[i]);
+      tmp_.emplace_back(nodes[i], canonical_graph_distance(distances[i]));
     }
   }
   if (tmp_.empty()) {

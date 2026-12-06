@@ -44,7 +44,7 @@ int HnswAlgorithm<EntityType>::add_node(node_id_t id, level_t level,
   }
 
   level_t cur_level = cur_max_level;
-  dist_t dist = ctx->batch_dist(entry_point);
+  dist_t dist = canonical_graph_distance(ctx->batch_dist(entry_point));
   for (; cur_level > level; --cur_level) {
     select_entry_point(cur_level, &entry_point, &dist, ctx);
   }
@@ -100,7 +100,8 @@ int HnswAlgorithm<EntityType>::search(HnswContext *ctx) const {
     return 0;
   }
 
-  dist_t dist = ctx->dist_calculator().dist(entry_point);
+  dist_t dist =
+      canonical_graph_distance(ctx->dist_calculator().dist(entry_point));
   if (ailego_unlikely(ctx->error())) return IndexError_Runtime;
   for (level_t cur_level = max_level; cur_level >= 1; --cur_level) {
     select_entry_point(cur_level, &entry_point, &dist, ctx);
@@ -595,7 +596,7 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
       node_id_t node = neighbor_ids[i];
       dist_t cur_dist = dists[i];
 
-      if ((!topk.full()) || cur_dist < topk[0].second) {
+      if (SearchHeap::admit_candidate(topk, cur_dist)) {
         candidates.emplace(node, cur_dist);
         // update entry_point for next level scan
         if (cur_dist < *dist) {
@@ -684,9 +685,11 @@ void HnswAlgorithm<EntityType>::expand_neighbors_by_group(
     return ctx->group_by()(entity.get_key_typed(id));
   };
 
-  // devide into groups
-  std::map<std::string, TopkHeap> &group_topk_heaps = ctx->group_topk_heaps();
+  // A reused context may have no valid groups for this query.
+  auto &group_topk_heaps = ctx->group_topk_heaps();
+  group_topk_heaps.clear();
   ctx->search_heap().for_each([&](node_id_t id, dist_t score) {
+    if (!is_graph_hit(score)) return true;
     std::string group_id = group_by(id);
 
     auto &topk_heap = group_topk_heaps[group_id];
@@ -782,9 +785,9 @@ void HnswAlgorithm<EntityType>::expand_neighbors_by_group(
 
       for (uint32_t i = 0; i < size; ++i) {
         node_id_t node = neighbor_ids[i];
-        dist_t cur_dist = dists[i];
+        dist_t cur_dist = canonical_graph_distance(dists[i]);
 
-        if (!filter(node)) {
+        if (is_graph_hit(cur_dist) && !filter(node)) {
           std::string group_id = group_by(node);
 
           auto &topk_heap = group_topk_heaps[group_id];

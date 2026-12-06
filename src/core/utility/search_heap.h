@@ -23,6 +23,7 @@
 #include <ailego/internal/cpu_features.h>
 #include <zvec/ailego/container/heap.h>
 #include "block_heap.h"
+#include "graph_distance.h"
 #include "linear_pool.h"
 
 namespace zvec {
@@ -131,10 +132,18 @@ class SearchHeap {
     }
   }
 
+  // Dual-heap searches also put filtered nodes into the traversal heap.
+  // Prepare the distance for both heaps before applying the result filter.
+  static bool admit_candidate(const TopkHeap &topk, float &distance) {
+    if (topk.full()) return distance < topk[0].second;
+    distance = canonical_graph_distance(distance);
+    return true;
+  }
+
   template <typename Heap>
   static void emplace(Heap &heap, uint32_t id, float distance) {
     if constexpr (std::is_same_v<Heap, TopkHeap>) {
-      heap.emplace(id, distance);
+      if (admit_candidate(heap, distance)) heap.emplace(id, distance);
     } else {
       heap.push_block(&distance, &id, 1);
     }

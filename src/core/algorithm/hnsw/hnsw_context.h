@@ -204,7 +204,7 @@ class HnswContext : public IndexContext {
     std::vector<std::pair<node_id_t, dist_t>> recalculated;
     recalculated.reserve(search_heap_.size());
     search_heap_.for_each([&](node_id_t id, dist_t) {
-      recalculated.emplace_back(id, dc_.dist(id));
+      recalculated.emplace_back(id, canonical_graph_distance(dc_.dist(id)));
       return true;
     });
     auto &topk = search_heap_.reset<TopkHeap>(std::max(topk_, ef_));
@@ -233,8 +233,9 @@ class HnswContext : public IndexContext {
     if (force_padding_topk_) {
       fill_random_to_topk_full();
     }
+    const float threshold = graph_result_threshold(this->threshold());
     search_heap_.for_each_sorted(topk_, [&](node_id_t id, dist_t score) {
-      if (score > this->threshold()) {
+      if (score > threshold) {
         return false;
       }
       fn(id, score);
