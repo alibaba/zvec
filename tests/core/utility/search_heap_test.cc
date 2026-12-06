@@ -48,7 +48,10 @@ TEST(SearchHeap, ReusesSelectedTopkAndExportsInDistanceOrder) {
   const void *storage = topk.container().data();
 
   std::vector<uint32_t> ids;
-  heap.for_each_result(2, 3.0f, [&](uint32_t id, float) { ids.push_back(id); });
+  heap.for_each_sorted(2, [&](uint32_t id, float) {
+    ids.push_back(id);
+    return true;
+  });
   EXPECT_EQ((std::vector<uint32_t>{10, 20}), ids);
 
   auto &reset = heap.reset<TopkHeap>(2);
@@ -66,7 +69,10 @@ TEST(SearchHeap, ExportsLinearPoolWithoutMaterializingTopk) {
   pool.push_block(distances, input_ids, 4);
 
   std::vector<uint32_t> ids;
-  heap.for_each_result(3, 3.0f, [&](uint32_t id, float) { ids.push_back(id); });
+  heap.for_each_sorted(3, [&](uint32_t id, float) {
+    ids.push_back(id);
+    return true;
+  });
   EXPECT_EQ((std::vector<uint32_t>{10, 20, 30}), ids);
 
   heap.dispatch([&](auto &active) {
@@ -95,11 +101,17 @@ TEST(SearchHeap, TraversalRetainsNodesThatResultExportSkips) {
     EXPECT_EQ(2u, traversal_only);
 
     std::vector<uint32_t> ids;
-    auto collect = [&](uint32_t id, float) { ids.push_back(id); };
-    heap.for_each_result(5, inf, collect);
+    heap.for_each_sorted(5, [&](uint32_t id, float) {
+      ids.push_back(id);
+      return true;
+    });
     EXPECT_EQ((std::vector<uint32_t>{4, 3, 2}), ids);
     ids.clear();
-    heap.for_each_result(5, 1.0f, collect);
+    heap.for_each_sorted(4, [&](uint32_t id, float score) {
+      if (score > 1.0f) return false;
+      ids.push_back(id);
+      return true;
+    });
     EXPECT_EQ((std::vector<uint32_t>{4, 3}), ids);
   };
   check(heap.reset<LinearPool<float>>(5));

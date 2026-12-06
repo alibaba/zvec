@@ -1374,7 +1374,9 @@ int HnswStreamer::search_bf_impl(
       return IndexError_InvalidArgument;
     }
 
-    auto get_key = [&](node_id_t id) { return entity_->get_key(id); };
+    std::function<std::string(node_id_t)> group_by = [&](node_id_t id) {
+      return ctx->group_by()(entity_->get_key(id));
+    };
 
     for (size_t q = 0; q < count; ++q) {
       ctx->reset_query(query, meta_);
@@ -1392,7 +1394,14 @@ int HnswStreamer::search_bf_impl(
             continue;
           }
 
-          ctx->add_to_group(id, dist, get_key);
+          if (!SearchHeap::is_result(dist)) continue;
+          std::string group_id = group_by(id);
+
+          auto &topk_heap = ctx->group_topk_heaps()[group_id];
+          if (topk_heap.empty()) {
+            topk_heap.limit(ctx->group_topk());
+          }
+          topk_heap.emplace(id, dist);
         }
       }
       ctx->topk_to_result(q);
@@ -1475,7 +1484,9 @@ int HnswStreamer::search_bf_by_p_keys_impl(
       return IndexError_InvalidArgument;
     }
 
-    auto get_key = [&](node_id_t id) { return entity_->get_key(id); };
+    std::function<std::string(node_id_t)> group_by = [&](node_id_t id) {
+      return ctx->group_by()(entity_->get_key(id));
+    };
 
     for (size_t q = 0; q < count; ++q) {
       ctx->reset_query(query, meta_);
@@ -1491,7 +1502,14 @@ int HnswStreamer::search_bf_by_p_keys_impl(
               if (ctx->error()) return IndexError_Runtime;
               continue;
             }
-            ctx->add_to_group(id, dist, get_key);
+            if (!SearchHeap::is_result(dist)) continue;
+            std::string group_id = group_by(id);
+
+            auto &topk_heap = ctx->group_topk_heaps()[group_id];
+            if (topk_heap.empty()) {
+              topk_heap.limit(ctx->group_topk());
+            }
+            topk_heap.emplace(id, dist);
           }
         }
       }

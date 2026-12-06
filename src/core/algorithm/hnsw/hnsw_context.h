@@ -208,8 +208,8 @@ class HnswContext : public IndexContext {
       return true;
     });
     auto &topk = search_heap_.reset<TopkHeap>(std::max(topk_, ef_));
-    for (const auto &[id, distance] : recalculated) {
-      SearchHeap::emplace(topk, id, distance);
+    for (const auto &item : recalculated) {
+      SearchHeap::emplace(topk, item.first, item.second);
     }
   }
 
@@ -233,7 +233,13 @@ class HnswContext : public IndexContext {
     if (force_padding_topk_) {
       fill_random_to_topk_full();
     }
-    search_heap_.for_each_result(topk_, this->threshold(), fn);
+    search_heap_.for_each_sorted(topk_, [&](node_id_t id, dist_t score) {
+      if (score > this->threshold()) {
+        return false;
+      }
+      fn(id, score);
+      return true;
+    });
   }
 
  public:
@@ -323,15 +329,6 @@ class HnswContext : public IndexContext {
 
   inline HnswDistCalculator &dist_calculator() {
     return dc_;
-  }
-
-  // Upper-layer descent compares the seed before any pool is populated.
-  inline dist_t entry_distance(node_id_t id) {
-    return SearchHeap::traversal_distance(dc_.dist(id));
-  }
-
-  inline dist_t build_entry_distance(node_id_t id) {
-    return SearchHeap::traversal_distance(batch_dist(id));
   }
 
   //! Retrieve framework-managed extra values from an inline HNSW record.
@@ -530,20 +527,6 @@ class HnswContext : public IndexContext {
 
   inline std::map<std::string, TopkHeap> &group_topk_heaps() {
     return group_topk_heaps_;
-  }
-
-  // Initial results have already been filtered. During group expansion,
-  // apply the filter only to eligible hits and reuse the key for grouping.
-  template <typename GetKey>
-  bool add_to_group(node_id_t id, dist_t distance, GetKey &&get_key,
-                    const IndexFilter *filter = nullptr) {
-    if (!SearchHeap::is_result(distance)) return false;
-    const auto key = get_key(id);
-    if (filter && (*filter)(key)) return false;
-    auto &heap = group_topk_heaps_[group_by()(key)];
-    if (heap.empty()) heap.limit(group_topk_);
-    heap.emplace(id, distance);
-    return true;
   }
 
   inline TopkHeap &level_topk(int level) {

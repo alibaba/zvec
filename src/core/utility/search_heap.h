@@ -112,30 +112,29 @@ class SearchHeap {
     dispatch([&](const auto &heap) { visit(heap, limit_, fn); });
   }
 
-  // A group must have a valid hit before it can count towards the quota.
+  // Traversal-only nodes must not be exported or consume a group quota.
   static bool is_result(float distance) {
-    return distance <= kMaxResultDistance;
+    return distance <= std::numeric_limits<float>::max();
   }
 
   // TopkHeap needs a terminal sort; LinearPool and BlockHeap are already
-  // sorted. Clamp even an infinite threshold once, outside the export loop.
+  // sorted. Invalid hits form a suffix, so the common case only needs one
+  // check at the end of the requested prefix.
   template <typename Fn>
-  void for_each_result(size_t count, float threshold, Fn &&fn) {
+  void for_each_sorted(size_t count, Fn &&fn) {
     if (count == 0) {
       return;
     }
-    const float cutoff = (std::min)(kMaxResultDistance, threshold);
-    auto emit = [&](uint32_t id, float score) {
-      if (!(score <= cutoff)) return false;
-      fn(id, score);
-      return true;
-    };
     dispatch([&](auto &heap) {
       using Heap = std::decay_t<decltype(heap)>;
+      size_t n = (std::min)({count, limit_, static_cast<size_t>(heap.size())});
       if constexpr (std::is_same_v<Heap, TopkHeap>) {
         heap.sort();
+        while (n && !is_result(heap[n - 1].second)) --n;
+      } else {
+        while (n && !is_result(heap.dist(static_cast<int32_t>(n - 1)))) --n;
       }
-      visit(heap, (std::min)(count, limit_), emit);
+      visit(heap, n, fn);
     });
   }
 
@@ -173,8 +172,6 @@ class SearchHeap {
   }
 
  private:
-  static constexpr float kMaxResultDistance = std::numeric_limits<float>::max();
-
   void apply_limit(TopkHeap &heap) const {
     if (limit_ == std::numeric_limits<size_t>::max()) {
       heap.unlimit();

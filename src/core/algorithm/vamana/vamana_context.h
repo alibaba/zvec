@@ -142,13 +142,6 @@ class VamanaContext : public IndexContext {
   inline VamanaDistCalculator &dist_calculator() {
     return dc_;
   }
-
-  // Use the batch kernel for the seed too. The query may already have been
-  // shifted from int8 to uint8 by reset_query().
-  inline dist_t entry_distance(node_id_t id) {
-    return SearchHeap::traversal_distance(dc_.batch_dist(id));
-  }
-
   inline void update_dist_calculator_distance(
       const IndexMetric::MatrixDistance &distance,
       const IndexMetric::MatrixBatchDistance &batch_distance) {
@@ -342,7 +335,13 @@ class VamanaContext : public IndexContext {
     if (force_padding_topk_) {
       fill_random_to_topk_full();
     }
-    search_heap_.for_each_result(topk_, this->threshold(), fn);
+    search_heap_.for_each_sorted(topk_, [&](node_id_t id, dist_t score) {
+      if (score > this->threshold()) {
+        return false;
+      }
+      fn(id, score);
+      return true;
+    });
   }
 
   void fill_random_to_topk_full();
