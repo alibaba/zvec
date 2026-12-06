@@ -44,7 +44,7 @@ int HnswAlgorithm<EntityType>::add_node(node_id_t id, level_t level,
   }
 
   level_t cur_level = cur_max_level;
-  dist_t dist = SearchHeap::ranked_distance(ctx->batch_dist(entry_point));
+  dist_t dist = SearchHeap::traversal_distance(ctx->batch_dist(entry_point));
   for (; cur_level > level; --cur_level) {
     select_entry_point(cur_level, &entry_point, &dist, ctx);
   }
@@ -101,7 +101,7 @@ int HnswAlgorithm<EntityType>::search(HnswContext *ctx) const {
   }
 
   dist_t dist =
-      SearchHeap::ranked_distance(ctx->dist_calculator().dist(entry_point));
+      SearchHeap::traversal_distance(ctx->dist_calculator().dist(entry_point));
   if (ailego_unlikely(ctx->error())) return IndexError_Runtime;
   for (level_t cur_level = max_level; cur_level >= 1; --cur_level) {
     select_entry_point(cur_level, &entry_point, &dist, ctx);
@@ -498,7 +498,7 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
   candidates.clear();
   visit.clear();
   visit.set_visited(*entry_point);
-  if (auto score = candidates.admit(*entry_point, *dist, topk);
+  if (auto score = candidates.try_emplace(*entry_point, *dist, topk);
       score && !filter(*entry_point)) {
     topk.push({*entry_point, *score});
   }
@@ -594,7 +594,7 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
 
     for (uint32_t i = 0; i < size; ++i) {
       node_id_t node = neighbor_ids[i];
-      auto score = candidates.admit(node, dists[i], topk);
+      auto score = candidates.try_emplace(node, dists[i], topk);
       if (!score) continue;
 
       // Filtered nodes can still be entry points for the next level.

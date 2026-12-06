@@ -28,7 +28,7 @@
 #include <cstddef>
 #include <cstdio>
 #include "zvec/ailego/internal/platform.h"
-#include "search_heap_detail.h"
+#include "graph_distance.h"
 
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -63,8 +63,6 @@ void BlockHeap::to_sorted(uint32_t *ids, float *scores, int32_t length) const {
 void BlockHeap::push_block(const float *distances, const uint32_t *nodes,
                            int32_t block_size) {
   // Phase 1: collect candidates with dist < current threshold into tmp_.
-  // Under the SearchHeap distance contract, a full pool's strict comparison
-  // also rejects NaN, and a filling pool ranks NaN as +infinity.
   if (static_cast<int32_t>(data_.size()) == ef_) {
     const float max_dist = data_.back().second;
 #if defined(__AVX2__)
@@ -97,8 +95,7 @@ void BlockHeap::push_block(const float *distances, const uint32_t *nodes,
 #endif
   } else {
     for (int32_t i = 0; i < block_size; ++i) {
-      tmp_.emplace_back(nodes[i],
-                        search_heap_detail::rank_distance(distances[i]));
+      tmp_.emplace_back(nodes[i], canonical_graph_distance(distances[i]));
     }
   }
   if (tmp_.empty()) {

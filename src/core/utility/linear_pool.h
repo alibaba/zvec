@@ -54,7 +54,7 @@
 #include <cstring>
 #include <vector>
 #include <zvec/ailego/internal/platform.h>
-#include "search_heap_detail.h"
+#include "graph_distance.h"
 
 namespace zvec {
 namespace core {
@@ -157,14 +157,11 @@ struct LinearPool {
     }
   }
 
-  // Follows the SearchHeap distance contract. A full pool keeps its strict
-  // comparison, which also rejects NaN. Inserting after equal distances keeps
-  // ties in insertion order.
   ailego_force_inline bool insert(int u, dist_t dist) {
     if (size_ == capacity_) {
       if (!(dist < data_[size_ - 1].distance)) return false;
     } else {
-      dist = search_heap_detail::rank_distance(dist);
+      dist = canonical_graph_distance(dist);
     }
     int lo = find_bsearch(dist);
     std::memmove(&data_[lo + 1], &data_[lo],

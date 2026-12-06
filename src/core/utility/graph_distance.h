@@ -16,21 +16,14 @@
 #include <cmath>
 #include <limits>
 
-// The SearchHeap distance contract compares NaN and infinity with IEEE
-// semantics. Finite-only math lets the compiler remove those checks.
-#if (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__) || \
-    defined(_M_FP_FAST)
-#error "SearchHeap requires IEEE NaN and infinity semantics"
-#endif
+namespace zvec::core {
 
-namespace zvec::core::search_heap_detail {
-
-// Rule 1 of the SearchHeap distance contract (see search_heap.h) for the
-// pools that search_heap.h includes. Search algorithms use
-// SearchHeap::ranked_distance instead.
+// Graph search minimizes distance. Keep a NaN entry traversable, but rank it
+// last so it cannot poison the heap order or prevent a finite improvement.
+// Once full, the existing strict distance < worst test rejects NaN directly.
 template <typename T>
-inline T rank_distance(T distance) {
+inline T canonical_graph_distance(T distance) {
   return std::isnan(distance) ? std::numeric_limits<T>::infinity() : distance;
 }
 
-}  // namespace zvec::core::search_heap_detail
+}  // namespace zvec::core
