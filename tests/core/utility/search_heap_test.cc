@@ -48,10 +48,7 @@ TEST(SearchHeap, ReusesSelectedTopkAndExportsInDistanceOrder) {
   const void *storage = topk.container().data();
 
   std::vector<uint32_t> ids;
-  heap.for_each_sorted(2, [&](uint32_t id, float) {
-    ids.push_back(id);
-    return true;
-  });
+  heap.for_each_result(2, 3.0f, [&](uint32_t id, float) { ids.push_back(id); });
   EXPECT_EQ((std::vector<uint32_t>{10, 20}), ids);
 
   auto &reset = heap.reset<TopkHeap>(2);
@@ -69,10 +66,7 @@ TEST(SearchHeap, ExportsLinearPoolWithoutMaterializingTopk) {
   pool.push_block(distances, input_ids, 4);
 
   std::vector<uint32_t> ids;
-  heap.for_each_sorted(3, [&](uint32_t id, float) {
-    ids.push_back(id);
-    return true;
-  });
+  heap.for_each_result(3, 3.0f, [&](uint32_t id, float) { ids.push_back(id); });
   EXPECT_EQ((std::vector<uint32_t>{10, 20, 30}), ids);
 
   heap.dispatch([&](auto &active) {
@@ -80,6 +74,48 @@ TEST(SearchHeap, ExportsLinearPoolWithoutMaterializingTopk) {
         (std::is_same_v<std::decay_t<decltype(active)>, LinearPool<float>>));
     EXPECT_EQ(static_cast<void *>(&pool), static_cast<void *>(&active));
   });
+}
+
+TEST(SearchHeap, TraversalRetainsNodesThatResultExportSkips) {
+  const float inf = std::numeric_limits<float>::infinity();
+  const float max = std::numeric_limits<float>::max();
+  SearchHeap heap;
+  auto check = [&](auto &pool) {
+    SearchHeap::emplace(pool, 0, std::numeric_limits<float>::quiet_NaN());
+    SearchHeap::emplace(pool, 1, inf);
+    SearchHeap::emplace(pool, 2, max);
+    SearchHeap::emplace(pool, 3, 1.0f);
+    SearchHeap::emplace(pool, 4, -inf);
+
+    size_t traversal_only = 0;
+    heap.for_each([&](uint32_t, float score) {
+      if (score == inf) ++traversal_only;
+      return true;
+    });
+    EXPECT_EQ(2u, traversal_only);
+
+    std::vector<uint32_t> ids;
+    auto collect = [&](uint32_t id, float) { ids.push_back(id); };
+    heap.for_each_result(5, inf, collect);
+    EXPECT_EQ((std::vector<uint32_t>{4, 3, 2}), ids);
+    ids.clear();
+    heap.for_each_result(5, 1.0f, collect);
+    EXPECT_EQ((std::vector<uint32_t>{4, 3}), ids);
+  };
+  check(heap.reset<LinearPool<float>>(5));
+  check(heap.reset<BlockHeap>(5, 1));
+  check(heap.reset<TopkHeap>(5));
+}
+
+TEST(SearchHeap, UnboundedTraversalExpandsNaNLast) {
+  SearchHeap::CandidateHeap candidates;
+  SearchHeap::emplace(candidates, 0, std::numeric_limits<float>::quiet_NaN());
+  SearchHeap::emplace(candidates, 1, 2.0f);
+  ASSERT_EQ(2u, candidates.size());
+  EXPECT_EQ(1u, candidates[0].first);
+  candidates.pop();
+  EXPECT_EQ(0u, candidates[0].first);
+  EXPECT_EQ(std::numeric_limits<float>::infinity(), candidates[0].second);
 }
 
 TEST(SearchHeap, SelectsPoolBackendFromCpuFeatures) {

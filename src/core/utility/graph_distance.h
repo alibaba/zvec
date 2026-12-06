@@ -13,7 +13,6 @@
 // limitations under the License.
 #pragma once
 
-#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -25,17 +24,6 @@ namespace zvec::core {
 template <typename T>
 inline T canonical_graph_distance(T distance) {
   return std::isnan(distance) ? std::numeric_limits<T>::infinity() : distance;
-}
-
-// A traversal-only node must not create a group or consume its quota.
-inline bool is_graph_hit(float distance) {
-  return distance < std::numeric_limits<float>::infinity();
-}
-
-// Even an unbounded query must not export +infinity as a match. Clamp once
-// per result set so the sorted export loop still needs just one comparison.
-inline float graph_result_threshold(float threshold) {
-  return (std::min)(std::numeric_limits<float>::max(), threshold);
 }
 
 }  // namespace zvec::core

@@ -44,7 +44,7 @@ int HnswAlgorithm<EntityType>::add_node(node_id_t id, level_t level,
   }
 
   level_t cur_level = cur_max_level;
-  dist_t dist = canonical_graph_distance(ctx->batch_dist(entry_point));
+  dist_t dist = ctx->build_entry_distance(entry_point);
   for (; cur_level > level; --cur_level) {
     select_entry_point(cur_level, &entry_point, &dist, ctx);
   }
@@ -100,8 +100,7 @@ int HnswAlgorithm<EntityType>::search(HnswContext *ctx) const {
     return 0;
   }
 
-  dist_t dist =
-      canonical_graph_distance(ctx->dist_calculator().dist(entry_point));
+  dist_t dist = ctx->entry_distance(entry_point);
   if (ailego_unlikely(ctx->error())) return IndexError_Runtime;
   for (level_t cur_level = max_level; cur_level >= 1; --cur_level) {
     select_entry_point(cur_level, &entry_point, &dist, ctx);
@@ -681,22 +680,13 @@ void HnswAlgorithm<EntityType>::expand_neighbors_by_group(
   }
 
   const auto &entity = static_cast<const EntityType &>(ctx->get_entity());
-  std::function<std::string(node_id_t)> group_by = [&](node_id_t id) {
-    return ctx->group_by()(entity.get_key_typed(id));
-  };
+  auto get_key = [&](node_id_t id) { return entity.get_key_typed(id); };
 
   // A reused context may have no valid groups for this query.
   auto &group_topk_heaps = ctx->group_topk_heaps();
   group_topk_heaps.clear();
   ctx->search_heap().for_each([&](node_id_t id, dist_t score) {
-    if (!is_graph_hit(score)) return true;
-    std::string group_id = group_by(id);
-
-    auto &topk_heap = group_topk_heaps[group_id];
-    if (topk_heap.empty()) {
-      topk_heap.limit(ctx->group_topk());
-    }
-    topk_heap.emplace(id, score);
+    ctx->add_to_group(id, score, get_key);
     return true;
   });
 
@@ -706,12 +696,7 @@ void HnswAlgorithm<EntityType>::expand_neighbors_by_group(
     CandidateHeap &candidates = ctx->candidates();
     HnswDistCalculator &dc = ctx->dist_calculator();
 
-    std::function<bool(node_id_t)> filter = [](node_id_t) { return false; };
-    if (ctx->filter().is_valid()) {
-      filter = [&](node_id_t id) {
-        return ctx->filter()(entity.get_key_typed(id));
-      };
-    }
+    const auto *filter = ctx->filter().is_valid() ? &ctx->filter() : nullptr;
 
     // refill to get enough groups
     candidates.clear();
@@ -785,23 +770,11 @@ void HnswAlgorithm<EntityType>::expand_neighbors_by_group(
 
       for (uint32_t i = 0; i < size; ++i) {
         node_id_t node = neighbor_ids[i];
-        dist_t cur_dist = canonical_graph_distance(dists[i]);
-
-        if (is_graph_hit(cur_dist) && !filter(node)) {
-          std::string group_id = group_by(node);
-
-          auto &topk_heap = group_topk_heaps[group_id];
-          if (topk_heap.empty()) {
-            topk_heap.limit(ctx->group_topk());
-          }
-          topk_heap.emplace(node, cur_dist);
-
-          if (group_topk_heaps.size() >= ctx->group_num()) {
-            break;
-          }
+        if (ctx->add_to_group(node, dists[i], get_key, filter) &&
+            group_topk_heaps.size() >= ctx->group_num()) {
+          break;
         }
-
-        candidates.emplace(node, cur_dist);
+        SearchHeap::emplace(candidates, node, dists[i]);
       }
     }
   }

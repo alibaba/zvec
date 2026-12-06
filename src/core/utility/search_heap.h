@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <type_traits>
 #include <utility>
@@ -34,6 +35,8 @@ namespace core {
 class SearchHeap {
  public:
   using TopkHeap = ailego::KeyValueHeap<uint32_t, float>;
+  using CandidateHeap =
+      ailego::KeyValueHeap<uint32_t, float, std::greater<float>>;
 
   template <typename Heap>
   Heap &select() {
@@ -102,24 +105,37 @@ class SearchHeap {
     std::visit(std::forward<Fn>(fn), heap_);
   }
 
+  // Traversal and rescoring need all retained candidates, including nodes
+  // that cannot be exported as hits.
   template <typename Fn>
   void for_each(Fn &&fn) {
     dispatch([&](const auto &heap) { visit(heap, limit_, fn); });
   }
 
+  // A group must have a valid hit before it can count towards the quota.
+  static bool is_result(float distance) {
+    return distance <= kMaxResultDistance;
+  }
+
   // TopkHeap needs a terminal sort; LinearPool and BlockHeap are already
-  // distance-sorted. Result export therefore does not materialize another heap.
+  // sorted. Clamp even an infinite threshold once, outside the export loop.
   template <typename Fn>
-  void for_each_sorted(size_t count, Fn &&fn) {
+  void for_each_result(size_t count, float threshold, Fn &&fn) {
     if (count == 0) {
       return;
     }
+    const float cutoff = (std::min)(kMaxResultDistance, threshold);
+    auto emit = [&](uint32_t id, float score) {
+      if (!(score <= cutoff)) return false;
+      fn(id, score);
+      return true;
+    };
     dispatch([&](auto &heap) {
       using Heap = std::decay_t<decltype(heap)>;
       if constexpr (std::is_same_v<Heap, TopkHeap>) {
         heap.sort();
       }
-      visit(heap, (std::min)(count, limit_), fn);
+      visit(heap, (std::min)(count, limit_), emit);
     });
   }
 
@@ -132,11 +148,16 @@ class SearchHeap {
     }
   }
 
+  // Entry points and traversal queues have no result cutoff.
+  static float traversal_distance(float distance) {
+    return canonical_graph_distance(distance);
+  }
+
   // Dual-heap searches also put filtered nodes into the traversal heap.
   // Prepare the distance for both heaps before applying the result filter.
   static bool admit_candidate(const TopkHeap &topk, float &distance) {
     if (topk.full()) return distance < topk[0].second;
-    distance = canonical_graph_distance(distance);
+    distance = traversal_distance(distance);
     return true;
   }
 
@@ -144,12 +165,16 @@ class SearchHeap {
   static void emplace(Heap &heap, uint32_t id, float distance) {
     if constexpr (std::is_same_v<Heap, TopkHeap>) {
       if (admit_candidate(heap, distance)) heap.emplace(id, distance);
+    } else if constexpr (std::is_same_v<Heap, CandidateHeap>) {
+      heap.emplace(id, traversal_distance(distance));
     } else {
       heap.push_block(&distance, &id, 1);
     }
   }
 
  private:
+  static constexpr float kMaxResultDistance = std::numeric_limits<float>::max();
+
   void apply_limit(TopkHeap &heap) const {
     if (limit_ == std::numeric_limits<size_t>::max()) {
       heap.unlimit();
