@@ -19,13 +19,22 @@
 
 namespace zvec::turbo {
 namespace {
+// Clang can otherwise lower _CMP_LE_OQ to a signaling comparison, even
+// though the input includes quiet NaNs in the unused lanes.
+ailego_force_inline unsigned le_mask(__m512 a, __m512 b) {
+#if defined(__clang__)
+#pragma clang fp exceptions(maytrap)
+#endif
+  return _mm512_cmp_ps_mask(a, b, _CMP_LE_OQ);
+}
+
 // Scores before the insertion position are no greater, so equal scores keep
 // their insertion order. Expanding the old lanes around one hole inserts the
 // new pair and shifts the suffix to the right.
 unsigned insert_lanes(float *scores, uint32_t *ids, float score, uint32_t id) {
   const __m512 old_scores = _mm512_load_ps(scores);
   const __m512 value = _mm512_set1_ps(score);
-  const unsigned lower = _mm512_cmp_ps_mask(old_scores, value, _CMP_LE_OQ);
+  const unsigned lower = le_mask(old_scores, value);
   const unsigned hole = lower + 1;
   const __mmask16 keep = static_cast<__mmask16>(~hole);
   _mm512_store_ps(scores, _mm512_mask_expand_ps(value, keep, old_scores));
@@ -41,7 +50,10 @@ void FlatBeam::insert_qualified(uint32_t id, float score) {
   auto *scores = state_.storage->scores;
   auto *ids = state_.storage->ids;
   unsigned block = 0;
-  while (block + 1 < state_.blocks && scores[16 * block + 15] <= score) ++block;
+  while (block + 1 < state_.blocks &&
+         std::islessequal(scores[16 * block + 15], score)) {
+    ++block;
+  }
   // Copy from the preceding lane before it is overwritten. All loads, even
   // those spanning two blocks, stay inside the initialized arrays.
   for (unsigned b = state_.blocks - 1; b > block; --b) {
@@ -82,7 +94,7 @@ template <unsigned Index, unsigned Groups>
 ailego_force_inline unsigned insert_group(__m512 (&values)[Groups],
                                           __m512i (&keys)[Groups], __m512 v,
                                           __m512i id) {
-  const unsigned lower = _mm512_cmp_ps_mask(values[Index], v, _CMP_LE_OQ);
+  const unsigned lower = le_mask(values[Index], v);
   if (lower == 0xffff) {
     if constexpr (Index + 1 < Groups)
       return insert_group<Index + 1, Groups>(values, keys, v, id);

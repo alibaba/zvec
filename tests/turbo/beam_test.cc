@@ -14,6 +14,7 @@
 
 #include "turbo/search_pool/beam.h"
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
@@ -187,6 +188,21 @@ const auto push_batch = [](auto &pool, const float *scores, const uint32_t *ids,
 template <typename Pool>
 void check_simd_pool(std::initializer_list<int> capacities) {
   Pool pool;
+#if defined(FE_INVALID)
+  // Inserting into an empty pool compares finite scores with SIMD padding.
+  for (int count : {1, 4}) {
+    pool.reset(std::min(129u, Pool::kMaxCapacity), 32);
+    const float scores[] = {1.0f, 2.0f, 3.0f, 4.0f};
+    const uint32_t ids[] = {1, 2, 3, 4};
+    std::fenv_t saved;
+    ASSERT_EQ(0, std::feholdexcept(&saved));
+    pool.push_block(scores, ids, count);
+    const int invalid = std::fetestexcept(FE_INVALID);
+    ASSERT_EQ(0, std::fesetenv(&saved));
+    EXPECT_EQ(0, invalid) << "count=" << count;
+    EXPECT_EQ(static_cast<unsigned>(count), pool.size());
+  }
+#endif
   check_pool(pool, capacities, push_batch);
   check_pool(pool, capacities,
              [](auto &p, const float *scores, const uint32_t *ids, int count) {

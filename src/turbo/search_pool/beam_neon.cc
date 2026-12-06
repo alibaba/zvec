@@ -58,15 +58,22 @@ unsigned qualifying_lanes(const float *scores, unsigned count, float cutoff) {
   return mask;
 }
 
-// Each row holds four sorted pairs, padded with NaN. Locate the first greater
-// lane, so equal scores keep their insertion order. Move the following rows
+// Each row holds four sorted pairs padded with +infinity. Find the first
+// greater lane to preserve insertion order on ties. Move the following rows
 // back to front, then open a slot in the insertion row with a lane shift and a
 // pair of selects.
-unsigned insert_sorted(float *scores, uint32_t *ids, unsigned rows, float score,
-                       uint32_t id) {
+unsigned insert_sorted(float *scores, uint32_t *ids, unsigned rows,
+                       unsigned size, float score, uint32_t id) {
   unsigned row = 0;
   while (row < rows && scores[kLanes * row + kLanes - 1] <= score) ++row;
-  if (row == rows) return rows * kLanes;
+  if (row == rows) {
+    // A real +infinity sorts after existing +infinities but before padding.
+    if (size < rows * kLanes) {
+      scores[size] = score;
+      ids[size] = id;
+    }
+    return size;
+  }
   for (unsigned r = rows - 1; r > row; --r) {
     const unsigned offset = kLanes * r;
     vst1q_f32(scores + offset, vld1q_f32(scores + offset - 1));
@@ -94,7 +101,7 @@ void FlatBeamNeon::insert_qualified(uint32_t id, float score) {
   const unsigned rows = std::min(state_.blocks, state_.size / kLanes + 1);
   auto &storage = *state_.storage;
   const unsigned pos =
-      insert_sorted(storage.scores, storage.ids, rows, score, id);
+      insert_sorted(storage.scores, storage.ids, rows, state_.size, score, id);
   state_.size += state_.size < state_.capacity;
   state_.cursor = std::min(state_.cursor, pos);
 }
@@ -151,8 +158,8 @@ void BlockBeamNeon::insert_in_leaf(uint32_t id, float score) {
     if (maxima_[index] <= score) ++index;
   }
   Block &block = *order_[index];
-  const unsigned pos = insert_sorted(block.scores, block.ids,
-                                     block.size / kLanes + 1, score, id);
+  const unsigned pos = insert_sorted(
+      block.scores, block.ids, block.size / kLanes + 1, block.size, score, id);
   record_insert(block, index, 1u << pos, score);
 }
 

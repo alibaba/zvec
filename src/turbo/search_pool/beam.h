@@ -27,7 +27,7 @@
 #include <vector>
 #include <zvec/ailego/internal/platform.h>
 
-// Beam kernels use NaN for empty lanes and map incoming NaNs to +infinity.
+// Both kernels map incoming NaNs to +infinity. AVX-512 also pads with NaN.
 #if (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__) || \
     defined(_M_FP_FAST)
 #error "The graph beams require IEEE NaN comparisons"
@@ -45,10 +45,8 @@ namespace zvec::turbo {
 // non-NaN distances. Equal distances keep their insertion order, and a full
 // pool rejects a distance equal to its worst. Beams treat NaN as +infinity.
 // A pool that is still filling keeps it after every finite distance, and a
-// full pool rejects it. Lanes that never held a record contain NaN, which no
-// ordered comparison places before a candidate. In a full FlatBeam the lanes
-// past its capacity hold evicted records, which are never below the worst
-// retained one.
+// full pool rejects it. In a full FlatBeam, evicted records past the logical
+// capacity are never below the worst retained score.
 template <typename Derived>
 class BeamOperations {
  public:
@@ -76,6 +74,14 @@ class BeamOperations {
     return std::isnan(score) ? std::numeric_limits<float>::infinity() : score;
   }
 };
+
+// AVX-512 uses quiet ordered comparisons to skip NaN padding. NEON ordered
+// comparisons signal invalid on a quiet NaN, so its four-lane rows use
+// +infinity and distinguish real infinities by the number of live records.
+template <unsigned Lanes>
+inline constexpr float kBeamPadding =
+    Lanes == 4 ? std::numeric_limits<float>::infinity()
+               : std::numeric_limits<float>::quiet_NaN();
 
 template <unsigned Lanes>
 class FlatBeamStorage {
@@ -123,7 +129,7 @@ class FlatBeamStorage {
 
  protected:
   static constexpr uint32_t kChecked = uint32_t{1} << 31;
-  static constexpr float kUnused = std::numeric_limits<float>::quiet_NaN();
+  static constexpr float kUnused = kBeamPadding<Lanes>;
   bool full() const {
     return state_.size == state_.capacity;
   }
@@ -154,7 +160,7 @@ class BlockBeamStorage {
   static constexpr unsigned kGroupedLookupMinCapacity = 1024;
   // Leaves per directory group, which is also the SIMD width of a group lookup.
   static constexpr unsigned kDirectoryWidth = DirectoryWidth;
-  static constexpr float kUnused = std::numeric_limits<float>::quiet_NaN();
+  static constexpr float kUnused = kBeamPadding<DirectoryWidth>;
 
   struct Block {
     alignas(DirectoryWidth * sizeof(float)) float scores[kWidth]{};
