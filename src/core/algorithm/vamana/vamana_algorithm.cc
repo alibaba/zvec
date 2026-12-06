@@ -247,7 +247,7 @@ void fast_greedy_search(const EntityType &entity, HeapType &pool,
   // the last row's distances. Do not mark descent nodes visited: the pool
   // phase must still be able to explore their other neighbors.
   node_id_t start = entry_point;
-  dist_t start_dist = dc.batch_dist(start);
+  dist_t start_dist = SearchHeap::traversal_distance(dc.batch_dist(start));
   if (ailego_unlikely(dc.error())) {
     return;
   }
@@ -406,7 +406,7 @@ void dual_heap_greedy_search(const EntityType &entity, VamanaContext *ctx,
   std::vector<const void *> extra_values(has_extra_values ? buf_capacity : 0);
 
   VisitFilter &visit = ctx->visit_filter();
-  CandidateHeap &candidates = ctx->candidates();
+  auto &candidates = ctx->candidates();
   auto &topk_heap = ctx->search_heap().topk();
   candidates.clear();
   visit.clear();
@@ -422,10 +422,10 @@ void dual_heap_greedy_search(const EntityType &entity, VamanaContext *ctx,
     return;
   }
   visit.set_visited(entry_point);
-  if (!filter(entry_point)) {
-    topk_heap.emplace(entry_point, entry_dist);
+  if (auto score = candidates.try_emplace(entry_point, entry_dist, topk_heap);
+      score && !filter(entry_point)) {
+    topk_heap.push({entry_point, *score});
   }
-  candidates.emplace(entry_point, entry_dist);
 
   while (!candidates.empty() && !ctx->reach_scan_limit()) {
     auto top = candidates.begin();
@@ -489,12 +489,9 @@ void dual_heap_greedy_search(const EntityType &entity, VamanaContext *ctx,
 
     for (uint32_t i = 0; i < unvisited_count; ++i) {
       node_id_t node = neighbor_ids[i];
-      dist_t node_dist = dists[i];
-      if ((!topk_heap.full()) || node_dist < topk_heap[0].second) {
-        candidates.emplace(node, node_dist);
-        if (!filter(node)) {
-          topk_heap.emplace(node, node_dist);
-        }
+      auto score = candidates.try_emplace(node, dists[i], topk_heap);
+      if (score && !filter(node)) {
+        topk_heap.push({node, *score});
       }
     }
   }

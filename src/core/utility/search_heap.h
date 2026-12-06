@@ -16,13 +16,18 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
+#include <map>
+#include <optional>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <variant>
 #include <ailego/internal/cpu_features.h>
 #include <zvec/ailego/container/heap.h>
 #include "block_heap.h"
+#include "graph_distance.h"
 #include "linear_pool.h"
 
 namespace zvec {
@@ -30,9 +35,94 @@ namespace core {
 
 // Owns the concrete result container selected for one graph search. Backend
 // selection and variant dispatch happen outside the candidate-expansion loop.
+//
+// Distance contract
+// -----------------
+// reset_pool() selects a pool at run time, and callers cannot observe that
+// choice. Every pool, including any added later, must therefore retain,
+// expand and export the same nodes in the same order for the same pushes and
+// pops. Distances are lower-is-better.
+//
+// 1. Ranking. A NaN distance ranks as +infinity. Other values keep their IEEE
+//    order, so -0 and +0 are equal.
+// 2. Admission. A pool that is still filling admits every candidate. A full
+//    pool admits a candidate only when its distance is strictly below the
+//    worst retained distance. That comparison also rejects NaN.
+// 3. Ties. Equal ranked distances keep their insertion order. When one of
+//    them must leave a full pool, the most recently inserted one leaves.
+// 4. Expansion. pop() returns the first unexpanded entry in ranked order and
+//    keeps it retained. Node ids must be below 2^31 because pools store the
+//    expansion state in the high bit.
+// 5. Hits. Only a ranked distance no greater than FLT_MAX is a hit. An entry
+//    at +infinity, whether computed or ranked from NaN, can still be expanded
+//    to reach other nodes. It is never exported and never creates a group.
+//    Hits therefore form a prefix of the ranked order.
+//
+// Pools apply rules 1 to 4 in their own insertion paths, so a full pool keeps
+// its single strict comparison. SearchHeap applies rule 5 when it exports
+// results. TopkHeap and CandidateHeap, used by the dual-heap search, the
+// brute-force fallbacks and rescoring, follow rules 1, 2 and 5.
 class SearchHeap {
+  using CandidateQueue =
+      ailego::KeyValueHeap<uint32_t, float, std::greater<float>>;
+
  public:
   using TopkHeap = ailego::KeyValueHeap<uint32_t, float>;
+
+  // Only expose insertion paths that preserve the traversal order.
+  class CandidateHeap : private CandidateQueue {
+   public:
+    using CandidateQueue::begin;
+    using CandidateQueue::clear;
+    using CandidateQueue::empty;
+    using CandidateQueue::limit;
+    using CandidateQueue::pop;
+    using CandidateQueue::size;
+
+    void emplace(uint32_t id, float distance) {
+      CandidateQueue::emplace(id, traversal_distance(distance));
+    }
+
+    // Return the traversal distance for reuse by the caller. The result
+    // heap supplies only the cutoff and is never modified here.
+    [[nodiscard]] std::optional<float> try_emplace(uint32_t id, float distance,
+                                                   const TopkHeap &results) {
+      if (!admit_candidate(results, distance)) return std::nullopt;
+      CandidateQueue::emplace(id, distance);
+      return distance;
+    }
+  };
+
+  // Own group creation as well as insertion. An empty group would count
+  // against the requested number of groups and stop expansion too early.
+  class GroupTopkHeaps {
+   public:
+    void reset(size_t group_topk) {
+      groups_.clear();
+      group_topk_ = group_topk;
+    }
+
+    size_t size() const {
+      return groups_.size();
+    }
+
+    template <typename GroupBy>
+    bool emplace(uint32_t id, float distance, GroupBy &&group_by) {
+      if (!is_result(distance)) return false;
+      auto it = groups_.try_emplace(group_by(id), group_topk_).first;
+      it->second.emplace(id, distance);
+      return true;
+    }
+
+    const auto &sorted_groups() {
+      for (auto &group : groups_) group.second.sort();
+      return groups_;
+    }
+
+   private:
+    std::map<std::string, TopkHeap> groups_;
+    size_t group_topk_{0};
+  };
 
   template <typename Heap>
   Heap &select() {
@@ -101,24 +191,31 @@ class SearchHeap {
     std::visit(std::forward<Fn>(fn), heap_);
   }
 
+  // Traversal and rescoring need all retained candidates, including nodes
+  // that cannot be exported as hits.
   template <typename Fn>
   void for_each(Fn &&fn) {
     dispatch([&](const auto &heap) { visit(heap, limit_, fn); });
   }
 
-  // TopkHeap needs a terminal sort; LinearPool and BlockHeap are already
-  // distance-sorted. Result export therefore does not materialize another heap.
+  // Export up to `count` hits in ranked order (rule 5). TopkHeap needs a
+  // terminal sort; the pools are already sorted. Hits form a prefix, so the
+  // export stops at the first entry that is not a hit. Checking in the
+  // visitor needs no random access, which not every pool provides.
   template <typename Fn>
   void for_each_sorted(size_t count, Fn &&fn) {
     if (count == 0) {
       return;
     }
+    auto hits = [&](uint32_t id, float distance) {
+      return is_result(distance) && fn(id, distance);
+    };
     dispatch([&](auto &heap) {
       using Heap = std::decay_t<decltype(heap)>;
       if constexpr (std::is_same_v<Heap, TopkHeap>) {
         heap.sort();
       }
-      visit(heap, (std::min)(count, limit_), fn);
+      visit(heap, (std::min)(count, limit_), hits);
     });
   }
 
@@ -131,16 +228,31 @@ class SearchHeap {
     }
   }
 
+  // Entry points and traversal queues have no result cutoff.
+  static float traversal_distance(float distance) {
+    return canonical_graph_distance(distance);
+  }
+
   template <typename Heap>
   static void emplace(Heap &heap, uint32_t id, float distance) {
     if constexpr (std::is_same_v<Heap, TopkHeap>) {
-      heap.emplace(id, distance);
+      if (admit_candidate(heap, distance)) heap.emplace(id, distance);
     } else {
       heap.push_block(&distance, &id, 1);
     }
   }
 
  private:
+  static bool is_result(float distance) {
+    return distance <= std::numeric_limits<float>::max();
+  }
+
+  static bool admit_candidate(const TopkHeap &topk, float &distance) {
+    if (topk.full()) return distance < topk[0].second;
+    distance = traversal_distance(distance);
+    return true;
+  }
+
   void apply_limit(TopkHeap &heap) const {
     if (limit_ == std::numeric_limits<size_t>::max()) {
       heap.unlimit();

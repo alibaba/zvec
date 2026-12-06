@@ -685,5 +685,84 @@ TEST_F(HnswRabitqStreamerTest, TestExBitsMismatch) {
   ASSERT_EQ(IndexError_Mismatch, streamer->open(storage));
 }
 
+// A context is reused across queries. Groups found for one query must not
+// appear in the results of the next.
+TEST_F(HnswRabitqStreamerTest, TestGroupResultsDoNotCarryOverBetweenQueries) {
+  auto holder =
+      make_shared<MultiPassIndexProvider<IndexMeta::DataType::DT_FP32>>(dim);
+  constexpr size_t kCount = 2000;
+  for (size_t i = 0; i < kCount; ++i) {
+    NumericalVector<float> vec(dim);
+    for (size_t j = 0; j < dim; ++j) vec[j] = static_cast<float>(i);
+    ASSERT_TRUE(holder->emplace(i, vec));
+  }
+  RabitqConverter converter;
+  converter.init(*index_meta_ptr_, ailego::Params());
+  ASSERT_EQ(converter.train(holder), 0);
+  std::shared_ptr<IndexReformer> index_reformer;
+  ASSERT_EQ(converter.to_reformer(&index_reformer), 0);
+  auto reformer = std::dynamic_pointer_cast<RabitqReformer>(index_reformer);
+  IndexStreamer::Pointer streamer =
+      std::make_shared<HnswRabitqStreamer>(holder, reformer);
+  ailego::Params params;
+  params.set("proxima.hnsw_rabitq.streamer.max_neighbor_count", 16U);
+  params.set("proxima.hnsw_rabitq.streamer.upper_neighbor_count", 8U);
+  params.set("proxima.hnsw_rabitq.streamer.scaling_factor", 10U);
+  params.set("proxima.hnsw_rabitq.streamer.efconstruction", 100U);
+  params.set("proxima.hnsw_rabitq.streamer.ef", 50U);
+  params.set("proxima.hnsw_rabitq.general.dimension", dim);
+  // Search the graph. The brute-force path already clears groups per query.
+  params.set("proxima.hnsw_rabitq.streamer.brute_force_threshold", 0U);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, storage->init(ailego::Params()));
+  ASSERT_EQ(0, storage->open(dir_ + "/TestGroupCarryOver", true));
+  ASSERT_EQ(0, streamer->open(storage));
+  IndexQueryMeta query_meta(IndexMeta::DataType::DT_FP32, dim);
+  auto add_ctx = streamer->create_context();
+  for (auto it = holder->create_iterator(); it->is_valid(); it->next()) {
+    ASSERT_EQ(0,
+              streamer->add_impl(it->key(), it->data(), query_meta, add_ctx));
+  }
+
+  using Groups = std::vector<
+      std::pair<std::string, std::vector<std::pair<uint64_t, float>>>>;
+  auto make_context = [&] {
+    auto ctx = streamer->create_context();
+    ctx->set_group_params(2, 3);
+    ctx->set_group_by([](uint64_t key) { return std::to_string(key / 200); });
+    return ctx;
+  };
+  // The two queries sit at opposite ends of the data and select disjoint
+  // groups.
+  auto search = [&](IndexStreamer::Context::Pointer &ctx, float value) {
+    NumericalVector<float> query(dim);
+    for (size_t j = 0; j < dim; ++j) query[j] = value;
+    EXPECT_EQ(0, streamer->search_impl(query.data(), query_meta, 1, ctx));
+    Groups groups;
+    for (const auto &group : ctx->group_result()) {
+      groups.push_back({group.group_id(), {}});
+      for (const auto &doc : group.docs()) {
+        groups.back().second.emplace_back(doc.key(), doc.score());
+      }
+    }
+    return groups;
+  };
+
+  auto reused = make_context();
+  const Groups first = search(reused, 1900.1f);
+  const Groups second = search(reused, 100.1f);
+  auto fresh = make_context();
+  const Groups expected = search(fresh, 100.1f);
+
+  ASSERT_EQ(2U, first.size());
+  ASSERT_EQ(2U, expected.size());
+  for (const auto &group : expected) {
+    for (const auto &earlier : first) EXPECT_NE(earlier.first, group.first);
+  }
+  EXPECT_EQ(expected, second);
+}
+
 }  // namespace core
 }  // namespace zvec

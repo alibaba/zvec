@@ -14,7 +14,9 @@
 #include "hnsw_sparse_streamer.h"
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <array>
 #include <atomic>
+#include <cmath>
 #ifndef _MSC_VER
 #include <fcntl.h>
 #include <unistd.h>
@@ -2481,6 +2483,82 @@ TEST_F(HnswSparseStreamerTest, TestAddAndSearchWithID) {
   EXPECT_GT(recall, 0.80f);
   EXPECT_GT(topk1_recall, 0.80f);
   // EXPECT_GT(cost, 2.0f);
+}
+
+// A context is reused across queries. Groups found for one query must not
+// appear in the results of the next.
+TEST_F(HnswSparseStreamerTest, TestGroupResultsDoNotCarryOverBetweenQueries) {
+  IndexStreamer::Pointer streamer =
+      IndexFactory::CreateStreamer("HnswSparseStreamer");
+  ASSERT_TRUE(streamer != nullptr);
+  ailego::Params params;
+  params.set(PARAM_HNSW_SPARSE_STREAMER_MAX_NEIGHBOR_COUNT, 16);
+  params.set(PARAM_HNSW_SPARSE_STREAMER_EFCONSTRUCTION, 100);
+  params.set(PARAM_HNSW_SPARSE_STREAMER_EF, 50);
+  // Search the graph. The brute-force path already clears groups per query.
+  params.set(PARAM_HNSW_SPARSE_STREAMER_BRUTE_FORCE_THRESHOLD, 0U);
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, storage->init(ailego::Params()));
+  ASSERT_EQ(0, storage->open(dir_ + "TestGroupCarryOver", true));
+  ASSERT_EQ(0, streamer->open(storage));
+
+  IndexQueryMeta qmeta(IndexMeta::MetaType::MT_SPARSE,
+                       IndexMeta::DataType::DT_FP32);
+  // Place key i at angle 2*pi*i/kCount on the unit circle. The inner product
+  // then orders keys by angle, and each group of 100 keys is one arc. Static,
+  // so that the lambda below can use it without a capture on MSVC.
+  static constexpr size_t kCount = 1000;
+  const uint32_t indices[] = {0, 20};
+  auto point = [](double key) {
+    constexpr double kPi = 3.14159265358979323846;
+    const double angle = 2.0 * kPi * key / static_cast<double>(kCount);
+    return std::array<float, 2>{static_cast<float>(std::cos(angle)),
+                                static_cast<float>(std::sin(angle))};
+  };
+  auto add_ctx = streamer->create_context();
+  for (size_t i = 0; i < kCount; ++i) {
+    const auto values = point(static_cast<double>(i));
+    ASSERT_EQ(0,
+              streamer->add_impl(i, 2, indices, values.data(), qmeta, add_ctx));
+  }
+
+  using Groups = std::vector<
+      std::pair<std::string, std::vector<std::pair<uint64_t, float>>>>;
+  auto make_context = [&] {
+    auto ctx = streamer->create_context();
+    ctx->set_group_params(2, 3);
+    ctx->set_group_by([](uint64_t key) { return std::to_string(key / 100); });
+    return ctx;
+  };
+  // The two queries sit on opposite sides of the circle and select disjoint
+  // groups.
+  auto search = [&](IndexStreamer::Context::Pointer &ctx, double key) {
+    const auto query = point(key);
+    EXPECT_EQ(0, streamer->search_impl(2, indices, query.data(), qmeta, ctx));
+    Groups groups;
+    for (const auto &group : ctx->group_result()) {
+      groups.push_back({group.group_id(), {}});
+      for (const auto &doc : group.docs()) {
+        groups.back().second.emplace_back(doc.key(), doc.score());
+      }
+    }
+    return groups;
+  };
+
+  auto reused = make_context();
+  const Groups first = search(reused, 950.5);
+  const Groups second = search(reused, 450.5);
+  auto fresh = make_context();
+  const Groups expected = search(fresh, 450.5);
+
+  ASSERT_EQ(2U, first.size());
+  ASSERT_EQ(2U, expected.size());
+  for (const auto &group : expected) {
+    for (const auto &earlier : first) EXPECT_NE(earlier.first, group.first);
+  }
+  EXPECT_EQ(expected, second);
 }
 
 }  // namespace core

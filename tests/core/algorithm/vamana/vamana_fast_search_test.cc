@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <array>
+#include <limits>
 #include <optional>
 #include <unordered_map>
 #include <vector>
@@ -171,6 +172,39 @@ TEST_F(VamanaFastSearchTest, LocalOptimumReusesRowThenPoolFindsBetterPoint) {
   const std::vector<std::pair<uint64_t, float>> expected_results = {
       {3, 1}, {1, 4}, {2, 9}, {0, 100}};
   EXPECT_EQ(expected_results, results());
+}
+
+TEST_F(VamanaFastSearchTest, NaNEntryCanReachFiniteNeighbors) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  create_graph({nan, 2, 1, inf}, {{1}, {0, 2, 3}, {1}, {}});
+  const std::vector<std::pair<uint64_t, float>> expected = {{2, 1}, {1, 4}};
+  context_->set_threshold(inf);
+  search(0, 4);
+  EXPECT_EQ(expected, results());
+
+  // A valid filter selects the dual-heap path. The entry is still needed
+  // for traversal even when it is excluded from the result heap.
+  context_->set_filter([](uint64_t key) { return key == 0; });
+  search(0, 4);
+  EXPECT_EQ(expected, results());
+  search(nan, 4);
+  EXPECT_TRUE(results().empty());
+}
+
+TEST_F(VamanaFastSearchTest, DualHeapFiltersOnlyAfterDistancePruning) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  // Only the filtered node 1 leads to the best hit. Nodes 2 and 3 fail
+  // the full heap's cutoff and must not trigger the query filter.
+  create_graph({3, 2, 4, nan, 0}, {{1, 2, 3}, {4}, {}, {}, {}});
+  std::vector<uint64_t> checked;
+  context_->set_filter([&](uint64_t key) {
+    checked.push_back(key);
+    return key == 1;
+  });
+  search(0, 1);
+  EXPECT_EQ((std::vector<uint64_t>{0, 1, 4}), checked);
+  EXPECT_EQ((std::vector<std::pair<uint64_t, float>>{{4, 0}}), results());
 }
 
 TEST_F(VamanaFastSearchTest, HundredStepCapRecomputesLandingRow) {

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "utility/search_heap.h"
+#include <limits>
 #include <type_traits>
 #include <vector>
 #include <gtest/gtest.h>
@@ -20,6 +21,23 @@ namespace zvec::core {
 namespace {
 
 using TopkHeap = SearchHeap::TopkHeap;
+
+TEST(SearchHeap, TopkKeepsOrderedDistancesWhileFillingAndReplacing) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  const float max = std::numeric_limits<float>::max();
+  SearchHeap heap;
+  auto &topk = heap.reset<TopkHeap>(2);
+  SearchHeap::emplace(topk, 0, nan);
+  SearchHeap::emplace(topk, 1, -inf);
+  EXPECT_EQ(inf, topk[0].second);
+  SearchHeap::emplace(topk, 2, max);
+  SearchHeap::emplace(topk, 3, nan);
+  SearchHeap::emplace(topk, 4, inf);
+  ASSERT_EQ(2u, topk.size());
+  EXPECT_EQ(max, topk[0].second);
+  EXPECT_EQ(-inf, topk[1].second);
+}
 
 TEST(SearchHeap, ReusesSelectedTopkAndExportsInDistanceOrder) {
   SearchHeap heap;
@@ -62,6 +80,96 @@ TEST(SearchHeap, ExportsLinearPoolWithoutMaterializingTopk) {
         (std::is_same_v<std::decay_t<decltype(active)>, LinearPool<float>>));
     EXPECT_EQ(static_cast<void *>(&pool), static_cast<void *>(&active));
   });
+}
+
+TEST(SearchHeap, TraversalRetainsNodesThatResultExportSkips) {
+  const float inf = std::numeric_limits<float>::infinity();
+  const float max = std::numeric_limits<float>::max();
+  SearchHeap heap;
+  auto check = [&](auto &pool) {
+    SearchHeap::emplace(pool, 0, std::numeric_limits<float>::quiet_NaN());
+    SearchHeap::emplace(pool, 1, inf);
+    SearchHeap::emplace(pool, 2, max);
+    SearchHeap::emplace(pool, 3, 1.0f);
+    SearchHeap::emplace(pool, 4, -inf);
+
+    size_t traversal_only = 0;
+    heap.for_each([&](uint32_t, float score) {
+      if (score == inf) ++traversal_only;
+      return true;
+    });
+    EXPECT_EQ(2u, traversal_only);
+
+    std::vector<uint32_t> ids;
+    heap.for_each_sorted(5, [&](uint32_t id, float) {
+      ids.push_back(id);
+      return true;
+    });
+    EXPECT_EQ((std::vector<uint32_t>{4, 3, 2}), ids);
+    ids.clear();
+    heap.for_each_sorted(4, [&](uint32_t id, float score) {
+      if (score > 1.0f) return false;
+      ids.push_back(id);
+      return true;
+    });
+    EXPECT_EQ((std::vector<uint32_t>{4, 3}), ids);
+  };
+  check(heap.reset<LinearPool<float>>(5));
+  check(heap.reset<BlockHeap>(5, 1));
+  check(heap.reset<TopkHeap>(5));
+}
+
+TEST(SearchHeap, UnboundedTraversalExpandsNaNLast) {
+  SearchHeap::CandidateHeap candidates;
+  candidates.emplace(0, std::numeric_limits<float>::quiet_NaN());
+  candidates.emplace(1, 2.0f);
+  ASSERT_EQ(2u, candidates.size());
+  EXPECT_EQ(1u, candidates.begin()->first);
+  candidates.pop();
+  EXPECT_EQ(0u, candidates.begin()->first);
+  EXPECT_EQ(std::numeric_limits<float>::infinity(), candidates.begin()->second);
+}
+
+TEST(SearchHeap, CandidateHeapUsesResultCutoffWithoutUpdatingResults) {
+  SearchHeap::CandidateHeap candidates;
+  TopkHeap results(1);
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  auto score = candidates.try_emplace(0, nan, results);
+  ASSERT_TRUE(score);
+  EXPECT_EQ(std::numeric_limits<float>::infinity(), *score);
+  EXPECT_EQ(*score, candidates.begin()->second);
+  EXPECT_TRUE(results.empty());
+
+  results.emplace(0, *score);
+  score = candidates.try_emplace(1, 1.0f, results);
+  ASSERT_TRUE(score);
+  EXPECT_EQ(1.0f, *score);
+  EXPECT_EQ(0u, results[0].first);
+  results.emplace(1, *score);
+  EXPECT_FALSE(candidates.try_emplace(2, nan, results));
+  EXPECT_FALSE(candidates.try_emplace(3, 1.0f, results));
+  EXPECT_EQ(2u, candidates.size());
+  EXPECT_EQ(1u, results[0].first);
+}
+
+TEST(SearchHeap, GroupCreationRequiresAnEligibleHit) {
+  SearchHeap::GroupTopkHeaps groups;
+  groups.reset(1);
+  auto group_by = [](uint32_t id) {
+    EXPECT_GE(id, 2u);
+    return "group";
+  };
+  EXPECT_FALSE(
+      groups.emplace(0, std::numeric_limits<float>::quiet_NaN(), group_by));
+  EXPECT_FALSE(
+      groups.emplace(1, std::numeric_limits<float>::infinity(), group_by));
+  EXPECT_EQ(0u, groups.size());
+  groups.emplace(2, 2.0f, group_by);
+  groups.emplace(3, 1.0f, group_by);
+  ASSERT_EQ(1u, groups.size());
+  const auto &heap = groups.sorted_groups().at("group");
+  ASSERT_EQ(1u, heap.size());
+  EXPECT_EQ(3u, heap[0].first);
 }
 
 TEST(SearchHeap, SelectsPoolBackendFromCpuFeatures) {

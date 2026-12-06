@@ -44,7 +44,7 @@ int HnswAlgorithm<EntityType>::add_node(node_id_t id, level_t level,
   }
 
   level_t cur_level = cur_max_level;
-  dist_t dist = ctx->batch_dist(entry_point);
+  dist_t dist = SearchHeap::traversal_distance(ctx->batch_dist(entry_point));
   for (; cur_level > level; --cur_level) {
     select_entry_point(cur_level, &entry_point, &dist, ctx);
   }
@@ -100,7 +100,8 @@ int HnswAlgorithm<EntityType>::search(HnswContext *ctx) const {
     return 0;
   }
 
-  dist_t dist = ctx->dist_calculator().dist(entry_point);
+  dist_t dist =
+      SearchHeap::traversal_distance(ctx->dist_calculator().dist(entry_point));
   if (ailego_unlikely(ctx->error())) return IndexError_Runtime;
   for (level_t cur_level = max_level; cur_level >= 1; --cur_level) {
     select_entry_point(cur_level, &entry_point, &dist, ctx);
@@ -492,16 +493,16 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
   }
 
   VisitFilter &visit = ctx->visit_filter();
-  CandidateHeap &candidates = ctx->candidates();
+  auto &candidates = ctx->candidates();
 
   candidates.clear();
   visit.clear();
   visit.set_visited(*entry_point);
-  if (!filter(*entry_point)) {
-    topk.emplace(*entry_point, *dist);
+  if (auto score = candidates.try_emplace(*entry_point, *dist, topk);
+      score && !filter(*entry_point)) {
+    topk.push({*entry_point, *score});
   }
 
-  candidates.emplace(*entry_point, *dist);
   while (!candidates.empty() && !ctx->reach_scan_limit()) {
     auto top = candidates.begin();
     node_id_t main_node = top->first;
@@ -593,18 +594,16 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
 
     for (uint32_t i = 0; i < size; ++i) {
       node_id_t node = neighbor_ids[i];
-      dist_t cur_dist = dists[i];
+      auto score = candidates.try_emplace(node, dists[i], topk);
+      if (!score) continue;
 
-      if ((!topk.full()) || cur_dist < topk[0].second) {
-        candidates.emplace(node, cur_dist);
-        // update entry_point for next level scan
-        if (cur_dist < *dist) {
-          *entry_point = node;
-          *dist = cur_dist;
-        }
-        if (!filter(node)) {
-          topk.emplace(node, cur_dist);
-        }
+      // Filtered nodes can still be entry points for the next level.
+      if (*score < *dist) {
+        *entry_point = node;
+        *dist = *score;
+      }
+      if (!filter(node)) {
+        topk.push({node, *score});
       }
     }
   }
@@ -684,23 +683,16 @@ void HnswAlgorithm<EntityType>::expand_neighbors_by_group(
     return ctx->group_by()(entity.get_key_typed(id));
   };
 
-  // devide into groups
-  std::map<std::string, TopkHeap> &group_topk_heaps = ctx->group_topk_heaps();
+  auto &group_topk_heaps = ctx->reset_group_topk_heaps();
   ctx->search_heap().for_each([&](node_id_t id, dist_t score) {
-    std::string group_id = group_by(id);
-
-    auto &topk_heap = group_topk_heaps[group_id];
-    if (topk_heap.empty()) {
-      topk_heap.limit(ctx->group_topk());
-    }
-    topk_heap.emplace(id, score);
+    group_topk_heaps.emplace(id, score, group_by);
     return true;
   });
 
   // stage 2, expand to reach group num as possible
   if (group_topk_heaps.size() < ctx->group_num()) {
     VisitFilter &visit = ctx->visit_filter();
-    CandidateHeap &candidates = ctx->candidates();
+    auto &candidates = ctx->candidates();
     HnswDistCalculator &dc = ctx->dist_calculator();
 
     std::function<bool(node_id_t)> filter = [](node_id_t) { return false; };
@@ -784,20 +776,11 @@ void HnswAlgorithm<EntityType>::expand_neighbors_by_group(
         node_id_t node = neighbor_ids[i];
         dist_t cur_dist = dists[i];
 
-        if (!filter(node)) {
-          std::string group_id = group_by(node);
-
-          auto &topk_heap = group_topk_heaps[group_id];
-          if (topk_heap.empty()) {
-            topk_heap.limit(ctx->group_topk());
-          }
-          topk_heap.emplace(node, cur_dist);
-
-          if (group_topk_heaps.size() >= ctx->group_num()) {
-            break;
-          }
+        if (!filter(node) &&
+            group_topk_heaps.emplace(node, cur_dist, group_by) &&
+            group_topk_heaps.size() >= ctx->group_num()) {
+          break;
         }
-
         candidates.emplace(node, cur_dist);
       }
     }

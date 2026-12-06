@@ -13,12 +13,29 @@
 // limitations under the License.
 #include "utility/linear_pool.h"
 #include <algorithm>
+#include <limits>
 #include <random>
 #include <unordered_set>
 #include <vector>
 #include <gtest/gtest.h>
 
 using zvec::core::LinearPool;
+
+TEST(LinearPool, NaNCanBeExpandedButCannotDisplaceABetterCandidate) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  LinearPool<float> pool;
+  pool.reset(2, 0);
+  ASSERT_TRUE(pool.insert(10, nan));
+  EXPECT_EQ(std::numeric_limits<float>::infinity(), pool.dist(0));
+  EXPECT_EQ(10, pool.pop());
+
+  ASSERT_TRUE(pool.insert(11, 1.0f));
+  EXPECT_FALSE(pool.insert(13, nan));
+  ASSERT_TRUE(pool.insert(12, 2.0f));
+  EXPECT_FALSE(pool.insert(14, 2.0f));
+  EXPECT_EQ(11, pool.id(0));
+  EXPECT_EQ(12, pool.id(1));
+}
 
 TEST(LinearPool, InsertImmediatelyExposesAndRewindsNextCandidate) {
   LinearPool<float> pool;

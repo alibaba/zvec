@@ -1380,7 +1380,7 @@ int HnswStreamer::search_bf_impl(
 
     for (size_t q = 0; q < count; ++q) {
       ctx->reset_query(query, meta_);
-      ctx->group_topk_heaps().clear();
+      auto &groups = ctx->reset_group_topk_heaps();
 
       for (node_id_t id = 0; id < entity_->doc_cnt(); ++id) {
         if (entity_->get_key(id) == kInvalidKey) {
@@ -1394,13 +1394,7 @@ int HnswStreamer::search_bf_impl(
             continue;
           }
 
-          std::string group_id = group_by(id);
-
-          auto &topk_heap = ctx->group_topk_heaps()[group_id];
-          if (topk_heap.empty()) {
-            topk_heap.limit(ctx->group_topk());
-          }
-          topk_heap.emplace(id, dist);
+          groups.emplace(id, dist, group_by);
         }
       }
       ctx->topk_to_result(q);
@@ -1426,7 +1420,7 @@ int HnswStreamer::search_bf_impl(
             if (ctx->error()) return IndexError_Runtime;
             continue;
           }
-          topk.emplace(id, dist);
+          SearchHeap::emplace(topk, id, dist);
         }
       }
       ctx->topk_to_result(q);
@@ -1489,7 +1483,7 @@ int HnswStreamer::search_bf_by_p_keys_impl(
 
     for (size_t q = 0; q < count; ++q) {
       ctx->reset_query(query, meta_);
-      ctx->group_topk_heaps().clear();
+      auto &groups = ctx->reset_group_topk_heaps();
 
       for (size_t idx = 0; idx < p_keys[q].size(); ++idx) {
         uint64_t pk = p_keys[q][idx];
@@ -1501,13 +1495,7 @@ int HnswStreamer::search_bf_by_p_keys_impl(
               if (ctx->error()) return IndexError_Runtime;
               continue;
             }
-            std::string group_id = group_by(id);
-
-            auto &topk_heap = ctx->group_topk_heaps()[group_id];
-            if (topk_heap.empty()) {
-              topk_heap.limit(ctx->group_topk());
-            }
-            topk_heap.emplace(id, dist);
+            groups.emplace(id, dist, group_by);
           }
         }
       }
@@ -1533,7 +1521,7 @@ int HnswStreamer::search_bf_by_p_keys_impl(
               if (ctx->error()) return IndexError_Runtime;
               continue;
             }
-            topk.emplace(id, dist);
+            SearchHeap::emplace(topk, id, dist);
           }
         }
       }

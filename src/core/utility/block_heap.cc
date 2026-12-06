@@ -27,7 +27,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include "zvec/ailego/internal/platform.h"
+#include "graph_distance.h"
 
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -35,6 +37,19 @@
 
 namespace zvec {
 namespace core {
+
+namespace {
+
+// Map a ranked distance, which is never NaN, to an unsigned value with the
+// same order. -0 and +0 are equal distances, so both map to +0.
+inline uint32_t distance_order(float distance) {
+  if (distance == 0.0f) distance = 0.0f;
+  uint32_t bits;
+  std::memcpy(&bits, &distance, sizeof(bits));
+  return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+}
+
+}  // namespace
 
 void BlockHeap::reset(int32_t capacity, int32_t block_size) {
   ef_ = capacity;
@@ -46,6 +61,8 @@ void BlockHeap::reset(int32_t capacity, int32_t block_size) {
   data_.reserve(reserve_cnt);
   tmp_.clear();
   tmp_.reserve(static_cast<size_t>(block_size));
+  keys_.reserve(static_cast<size_t>(block_size));
+  sorted_.reserve(static_cast<size_t>(block_size));
   cur_ = 0;
 }
 
@@ -69,7 +86,7 @@ void BlockHeap::push_block(const float *distances, const uint32_t *nodes,
     int32_t i = 0;
     for (; i + 8 <= block_size; i += 8) {
       __m256 d = _mm256_loadu_ps(distances + i);
-      __m256 mask = _mm256_cmp_ps(d, threshold_vec, _CMP_LT_OS);
+      __m256 mask = _mm256_cmp_ps(d, threshold_vec, _CMP_LT_OQ);
       int bitmask = _mm256_movemask_ps(mask);
       if (bitmask == 0) {
         continue;
@@ -94,27 +111,20 @@ void BlockHeap::push_block(const float *distances, const uint32_t *nodes,
 #endif
   } else {
     for (int32_t i = 0; i < block_size; ++i) {
-      tmp_.emplace_back(nodes[i], distances[i]);
+      tmp_.emplace_back(nodes[i], canonical_graph_distance(distances[i]));
     }
   }
   if (tmp_.empty()) {
     return;
   }
 
-  // Phase 2: sort tmp_ ascending by distance (with ef truncation).
-  auto cmp = [](const std::pair<uint32_t, float> &a,
-                const std::pair<uint32_t, float> &b) {
-    return a.second < b.second;
-  };
-  if (static_cast<int32_t>(tmp_.size()) > ef_) {
-    // nth_element + sort of the top-ef slice is O(n) + O(k log k), which is
-    // faster than partial_sort's O(n log k) for the hot path.
-    std::nth_element(tmp_.begin(), tmp_.begin() + ef_, tmp_.end(), cmp);
-    tmp_.resize(static_cast<size_t>(ef_));
-  }
-  if (tmp_.size() <= 32) {
-    // Insertion sort for small arrays — branch-predictor friendly and has
-    // lower overhead than std::sort for tiny inputs.
+  // Phase 2: sort tmp_ ascending by distance (with ef truncation). tmp_ is in
+  // insertion order, and equal distances must keep that order (rule 3 of the
+  // SearchHeap distance contract).
+  const size_t ef = static_cast<size_t>(ef_);
+  if (tmp_.size() <= 32 && tmp_.size() <= ef) {
+    // Insertion sort for small arrays — stable, branch-predictor friendly
+    // and lower overhead than std::sort for tiny inputs.
     for (size_t i = 1; i < tmp_.size(); ++i) {
       auto key = tmp_[i];
       int32_t j = static_cast<int32_t>(i) - 1;
@@ -125,7 +135,26 @@ void BlockHeap::push_block(const float *distances, const uint32_t *nodes,
       tmp_[j + 1] = key;
     }
   } else {
-    std::sort(tmp_.begin(), tmp_.end(), cmp);
+    // std::nth_element and std::sort are not stable, so order unique keys
+    // that break ties by position in tmp_. nth_element + sort of the top-ef
+    // slice is O(n) + O(k log k), which is faster than partial_sort's
+    // O(n log k) for the hot path.
+    const size_t n = tmp_.size();
+    keys_.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+      keys_[i] = static_cast<uint64_t>(distance_order(tmp_[i].second)) << 32 |
+                 static_cast<uint64_t>(i);
+    }
+    if (n > ef) {
+      std::nth_element(keys_.begin(), keys_.begin() + ef, keys_.end());
+      keys_.resize(ef);
+    }
+    std::sort(keys_.begin(), keys_.end());
+    sorted_.resize(keys_.size());
+    for (size_t i = 0; i < keys_.size(); ++i) {
+      sorted_[i] = tmp_[static_cast<uint32_t>(keys_[i])];
+    }
+    tmp_.swap(sorted_);
   }
 
   // Phase 3: in-place merge (tail-write) data_ and tmp_, truncated at ef_.
@@ -137,7 +166,8 @@ void BlockHeap::push_block(const float *distances, const uint32_t *nodes,
   data_.resize(std::min(static_cast<size_t>(old_data_size + tmp_size),
                         static_cast<size_t>(ef_)));
   // Drop the overflow tail (entries past ef_): advance i/j without writing,
-  // since data_[write_pos] would be out of bounds.
+  // since data_[write_pos] would be out of bounds. On equal distances the
+  // new entry, which was inserted last, is dropped first.
   while (write_pos >= ef_) {
     if (data_[i].second > tmp_[j].second) {
       --i;
@@ -147,6 +177,7 @@ void BlockHeap::push_block(const float *distances, const uint32_t *nodes,
     --write_pos;
   }
   // Merge phase: consume the larger of data_[i]/tmp_[j] into data_[write_pos].
+  // On equal distances the new entry lands after the retained one.
   while (i >= 0 && j >= 0) {
     if (data_[i].second > tmp_[j].second) {
       data_[write_pos--] = data_[i--];
