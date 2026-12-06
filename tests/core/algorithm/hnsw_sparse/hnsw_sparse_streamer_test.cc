@@ -2507,8 +2507,9 @@ TEST_F(HnswSparseStreamerTest, TestGroupResultsDoNotCarryOverBetweenQueries) {
   IndexQueryMeta qmeta(IndexMeta::MetaType::MT_SPARSE,
                        IndexMeta::DataType::DT_FP32);
   // Place key i at angle 2*pi*i/kCount on the unit circle. The inner product
-  // then orders keys by angle, and each group of 100 keys is one arc.
-  constexpr size_t kCount = 1000;
+  // then orders keys by angle, and each group of 100 keys is one arc. Static,
+  // so that the lambda below can use it without a capture on MSVC.
+  static constexpr size_t kCount = 1000;
   const uint32_t indices[] = {0, 20};
   auto point = [](double key) {
     constexpr double kPi = 3.14159265358979323846;
