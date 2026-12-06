@@ -85,7 +85,9 @@ TEST(SearchHeap, SelectsAndExecutesPoolAtWindowBoundaries) {
     block = &typeid(turbo::BlockBeam);
   }
 #endif
-#if defined(ZVEC_BEAM_NEON)
+  // Other ARM targets must keep LinearPool even if a build accidentally
+  // enables the NEON beams there.
+#if defined(ZVEC_BEAM_NEON) && defined(__APPLE__) && TARGET_OS_OSX
   if (cpu.NEON) {
     flat = &typeid(turbo::FlatBeamNeon);
     block = &typeid(turbo::BlockBeamNeon);
