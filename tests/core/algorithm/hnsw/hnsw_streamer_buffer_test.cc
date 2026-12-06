@@ -315,6 +315,18 @@ TEST_F(HnswStreamerTest, NaNEntryCanReachValidNeighborsWithoutBecomingAHit) {
   ASSERT_EQ(2U, ctx.group_result().size());
   ASSERT_EQ(1U, ctx.group_result()[1].docs().size());
   EXPECT_EQ(103U, ctx.group_result()[1].docs()[0].key());
+
+  // The same expansion must respect the query filter before grouping.
+  ctx.set_filter([](uint64_t key) { return key == 103; });
+  ctx.set_group_by([](uint64_t key) {
+    EXPECT_NE(100U, key);
+    EXPECT_NE(103U, key);
+    return "first";
+  });
+  ctx.reset_query_raw(query, *index_meta_ptr_);
+  ASSERT_EQ(0, algorithm.search(&ctx));
+  ctx.topk_to_result();
+  ASSERT_EQ(1U, ctx.group_result().size());
   ASSERT_EQ(0, entity->close());
   ASSERT_EQ(0, storage->close());
 }

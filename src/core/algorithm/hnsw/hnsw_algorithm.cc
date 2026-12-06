@@ -498,7 +498,11 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
   candidates.clear();
   visit.clear();
   visit.set_visited(*entry_point);
-  candidates.try_emplace(*entry_point, *dist, topk, filter);
+  if (auto score = candidates.try_emplace(*entry_point, *dist, topk);
+      score && !filter(*entry_point)) {
+    topk.push({*entry_point, *score});
+  }
+
   while (!candidates.empty() && !ctx->reach_scan_limit()) {
     auto top = candidates.begin();
     node_id_t main_node = top->first;
@@ -590,13 +594,16 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
 
     for (uint32_t i = 0; i < size; ++i) {
       node_id_t node = neighbor_ids[i];
-      dist_t cur_dist = dists[i];
+      auto score = candidates.try_emplace(node, dists[i], topk);
+      if (!score) continue;
 
-      if (candidates.try_emplace(node, cur_dist, topk, filter) &&
-          cur_dist < *dist) {
-        // Update the entry point for the next level.
+      // Filtered nodes can still be entry points for the next level.
+      if (*score < *dist) {
         *entry_point = node;
-        *dist = cur_dist;
+        *dist = *score;
+      }
+      if (!filter(node)) {
+        topk.push({node, *score});
       }
     }
   }
@@ -769,7 +776,8 @@ void HnswAlgorithm<EntityType>::expand_neighbors_by_group(
         node_id_t node = neighbor_ids[i];
         dist_t cur_dist = dists[i];
 
-        if (group_topk_heaps.emplace(node, cur_dist, group_by, filter) &&
+        if (!filter(node) &&
+            group_topk_heaps.emplace(node, cur_dist, group_by) &&
             group_topk_heaps.size() >= ctx->group_num()) {
           break;
         }

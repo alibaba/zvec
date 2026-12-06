@@ -19,6 +19,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -55,15 +56,13 @@ class SearchHeap {
       CandidateQueue::emplace(id, traversal_distance(distance));
     }
 
-    // Both heaps use the same distance. Filtered nodes can still be expanded.
-    // A full result heap rejects unordered distances with its usual cutoff.
-    template <typename Filter>
-    bool try_emplace(uint32_t id, float distance, TopkHeap &results,
-                     Filter &&filter) {
-      if (!admit_candidate(results, distance)) return false;
+    // Return the traversal distance for reuse by the caller. The result
+    // heap supplies only the cutoff and is never modified here.
+    [[nodiscard]] std::optional<float> try_emplace(uint32_t id, float distance,
+                                                   const TopkHeap &results) {
+      if (!admit_candidate(results, distance)) return std::nullopt;
       CandidateQueue::emplace(id, distance);
-      if (!filter(id)) results.emplace(id, distance);
-      return true;
+      return distance;
     }
   };
 
@@ -80,18 +79,12 @@ class SearchHeap {
       return groups_.size();
     }
 
-    template <typename GroupBy, typename Filter>
-    bool emplace(uint32_t id, float distance, GroupBy &&group_by,
-                 Filter &&filter) {
-      if (!is_result(distance) || filter(id)) return false;
+    template <typename GroupBy>
+    bool emplace(uint32_t id, float distance, GroupBy &&group_by) {
+      if (!is_result(distance)) return false;
       auto it = groups_.try_emplace(group_by(id), group_topk_).first;
       it->second.emplace(id, distance);
       return true;
-    }
-
-    template <typename GroupBy>
-    void emplace(uint32_t id, float distance, GroupBy &&group_by) {
-      emplace(id, distance, group_by, [](uint32_t) { return false; });
     }
 
     const auto &sorted_groups() {

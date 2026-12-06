@@ -422,7 +422,10 @@ void dual_heap_greedy_search(const EntityType &entity, VamanaContext *ctx,
     return;
   }
   visit.set_visited(entry_point);
-  candidates.try_emplace(entry_point, entry_dist, topk_heap, filter);
+  if (auto score = candidates.try_emplace(entry_point, entry_dist, topk_heap);
+      score && !filter(entry_point)) {
+    topk_heap.push({entry_point, *score});
+  }
 
   while (!candidates.empty() && !ctx->reach_scan_limit()) {
     auto top = candidates.begin();
@@ -485,7 +488,11 @@ void dual_heap_greedy_search(const EntityType &entity, VamanaContext *ctx,
                   has_extra_values ? extra_values.data() : nullptr);
 
     for (uint32_t i = 0; i < unvisited_count; ++i) {
-      candidates.try_emplace(neighbor_ids[i], dists[i], topk_heap, filter);
+      node_id_t node = neighbor_ids[i];
+      auto score = candidates.try_emplace(node, dists[i], topk_heap);
+      if (score && !filter(node)) {
+        topk_heap.push({node, *score});
+      }
     }
   }
 }

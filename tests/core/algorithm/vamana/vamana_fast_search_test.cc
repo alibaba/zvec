@@ -192,6 +192,21 @@ TEST_F(VamanaFastSearchTest, NaNEntryCanReachFiniteNeighbors) {
   EXPECT_TRUE(results().empty());
 }
 
+TEST_F(VamanaFastSearchTest, DualHeapFiltersOnlyAfterDistancePruning) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  // Only the filtered node 1 leads to the best hit. Nodes 2 and 3 fail
+  // the full heap's cutoff and must not trigger the query filter.
+  create_graph({3, 2, 4, nan, 0}, {{1, 2, 3}, {4}, {}, {}, {}});
+  std::vector<uint64_t> checked;
+  context_->set_filter([&](uint64_t key) {
+    checked.push_back(key);
+    return key == 1;
+  });
+  search(0, 1);
+  EXPECT_EQ((std::vector<uint64_t>{0, 1, 4}), checked);
+  EXPECT_EQ((std::vector<std::pair<uint64_t, float>>{{4, 0}}), results());
+}
+
 TEST_F(VamanaFastSearchTest, HundredStepCapRecomputesLandingRow) {
   constexpr node_id_t kCount = 104;
   std::vector<float> values(kCount);
