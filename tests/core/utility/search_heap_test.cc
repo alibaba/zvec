@@ -134,20 +134,20 @@ TEST(SearchHeap, CandidateHeapUsesResultCutoffWithoutUpdatingResults) {
   SearchHeap::CandidateHeap candidates;
   TopkHeap results(1);
   const float nan = std::numeric_limits<float>::quiet_NaN();
-  auto score = candidates.try_emplace(0, nan, results);
+  auto score = candidates.admit(0, nan, results);
   ASSERT_TRUE(score);
   EXPECT_EQ(std::numeric_limits<float>::infinity(), *score);
   EXPECT_EQ(*score, candidates.begin()->second);
   EXPECT_TRUE(results.empty());
 
   results.emplace(0, *score);
-  score = candidates.try_emplace(1, 1.0f, results);
+  score = candidates.admit(1, 1.0f, results);
   ASSERT_TRUE(score);
   EXPECT_EQ(1.0f, *score);
   EXPECT_EQ(0u, results[0].first);
   results.emplace(1, *score);
-  EXPECT_FALSE(candidates.try_emplace(2, nan, results));
-  EXPECT_FALSE(candidates.try_emplace(3, 1.0f, results));
+  EXPECT_FALSE(candidates.admit(2, nan, results));
+  EXPECT_FALSE(candidates.admit(3, 1.0f, results));
   EXPECT_EQ(2u, candidates.size());
   EXPECT_EQ(1u, results[0].first);
 }
