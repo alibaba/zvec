@@ -217,8 +217,10 @@ void HnswRabitqQueryAlgorithm::expand_neighbors_by_group(
     return ctx->group_by()(entity.get_key(id));
   };
 
-  // devide into groups
+  // devide into groups. The context is reused across queries, so start from
+  // no groups.
   std::map<std::string, TopkHeap> &group_topk_heaps = ctx->group_topk_heaps();
+  group_topk_heaps.clear();
   for (uint32_t i = 0; i < topk.size(); ++i) {
     node_id_t id = topk[i].first;
     auto score = topk[i].second;
