@@ -130,6 +130,11 @@ struct BlockHeap {
  private:
   std::vector<std::pair<uint32_t, float>> data_;
   std::vector<std::pair<uint32_t, float>> tmp_;
+  // Scratch for batches that need std::nth_element or std::sort. Each key
+  // holds the distance order in its high half and the position in tmp_ in
+  // its low half, so equal distances keep their insertion order.
+  std::vector<uint64_t> keys_;
+  std::vector<std::pair<uint32_t, float>> sorted_;
   int32_t ef_{0};
   int32_t block_size_{0};
   size_t cur_{0};

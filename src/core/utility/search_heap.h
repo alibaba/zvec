@@ -62,10 +62,6 @@ namespace core {
 // its single strict comparison. SearchHeap applies rule 5 when it exports
 // results. TopkHeap and CandidateHeap, used by the dual-heap search, the
 // brute-force fallbacks and rescoring, follow rules 1, 2 and 5.
-//
-// Known gap in rule 3: BlockHeap can keep a different tied id when it
-// truncates a batch with std::nth_element or sorts more than 32 admitted
-// candidates with std::sort.
 class SearchHeap {
   using CandidateQueue =
       ailego::KeyValueHeap<uint32_t, float, std::greater<float>>;
