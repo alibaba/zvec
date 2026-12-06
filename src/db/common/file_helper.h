@@ -90,6 +90,13 @@ class FileHelper {
     return MakeSegmentPath(path, id, "tmp");
   }
 
+  static constexpr const char *kColumnStageMarkerSuffix = ".ddl.tmp";
+
+  static std::string MakeColumnStageMarkerPath(
+      const std::string &artifact_path) {
+    return artifact_path + kColumnStageMarkerSuffix;
+  }
+
   // e.g.: **/seg1/scalar.block.1.ipc, **/seg1/scalar.block.1.parquet
   static const std::string MakeForwardBlockPath(const std::string &path,
                                                 uint32_t seg_id,

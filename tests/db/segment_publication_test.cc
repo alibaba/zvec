@@ -1,0 +1,908 @@
+// Copyright 2025-present the zvec project
+// SPDX-License-Identifier: Apache-2.0
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <ailego/pattern/scope_guard.h>
+#include <gtest/gtest.h>
+#include <zvec/ailego/logger/logger.h>
+#include <zvec/db/collection.h>
+#include "../ailego/buffer/pool_payload_budget.h"
+#include "db/common/file_helper.h"
+#include "db/index/segment/segment_helper.h"
+
+namespace zvec {
+namespace {
+
+class SegmentPublicationTest : public testing::TestWithParam<bool> {
+ protected:
+  void SetUp() override {
+    ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(256UL << 20));
+    std::filesystem::remove_all(path_);
+    CollectionSchema schema("publication");
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        "value", DataType::INT32, false))
+                    .ok());
+    auto opened = Collection::CreateAndOpen(path_, schema, {false, GetParam()});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    collection_ = std::move(*opened);
+    ASSERT_NO_FATAL_FAILURE(insert("key"));
+  }
+
+  void insert(const char *key) {
+    std::vector<Doc> docs(1);
+    docs.front().set_pk(key);
+    ASSERT_TRUE(docs.front().set<int32_t>("value", 7));
+    auto inserted = collection_->insert(docs);
+    ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+    ASSERT_TRUE(inserted->front().ok());
+  }
+
+  void TearDown() override {
+    collection_.reset();
+    std::filesystem::remove_all(path_);
+  }
+
+  void block_next_manifest() {
+    constexpr char prefix[] = "manifest.";
+    uint64_t version = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(path_)) {
+      const auto name = entry.path().filename().string();
+      if (entry.is_regular_file() &&
+          name.compare(0, sizeof(prefix) - 1, prefix) == 0) {
+        version = std::max<uint64_t>(
+            version, std::stoull(name.substr(sizeof(prefix) - 1)));
+      }
+    }
+    blocked_ =
+        std::filesystem::path(path_) / (prefix + std::to_string(version + 1));
+    ASSERT_TRUE(std::filesystem::create_directory(blocked_));
+  }
+
+  void unblock() {
+    ASSERT_TRUE(std::filesystem::remove(blocked_));
+  }
+
+  void reopen() {
+    collection_.reset();
+    auto opened = Collection::Open(path_, {false, GetParam()});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    collection_ = std::move(*opened);
+  }
+
+  void expect_value(const std::string &field, int32_t expected = 7) {
+    auto result =
+        collection_->fetch({"key"}, std::vector<std::string>{field}, false);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    ASSERT_NE(nullptr, result->at("key"));
+    EXPECT_EQ(expected, result->at("key")->get<int32_t>(field));
+  }
+
+  std::string path_ = GetParam() ? "publication_mmap" : "publication_buffer";
+  std::filesystem::path blocked_;
+  Collection::Ptr collection_;
+};
+
+TEST_P(SegmentPublicationTest, FailedFlushCanReadAndRetry) {
+  ASSERT_NO_FATAL_FAILURE(block_next_manifest());
+  EXPECT_FALSE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(unblock());
+  ASSERT_NO_FATAL_FAILURE(expect_value("value"));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("value"));
+}
+
+TEST_P(SegmentPublicationTest, RetryPublishesTheDeletionSnapshotWithTheBlock) {
+  ASSERT_TRUE(collection_->flush().ok());
+  auto deleted = collection_->delete_({"key"});
+  ASSERT_TRUE(deleted.has_value());
+  ASSERT_TRUE(deleted->front().ok());
+  ASSERT_NO_FATAL_FAILURE(insert("kept"));
+  ASSERT_NO_FATAL_FAILURE(block_next_manifest());
+  EXPECT_FALSE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(unblock());
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  SearchQuery query;
+  query.filter_ = "value = 7";
+  query.topk_ = 10;
+  auto rows = collection_->query(query);
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  ASSERT_EQ(1u, rows->size());
+  EXPECT_EQ("kept", rows->front()->pk_ref());
+}
+
+TEST_P(SegmentPublicationTest, FailedColumnChangePreservesSealedBlocks) {
+  ASSERT_TRUE(collection_->optimize().ok());
+  auto column =
+      std::make_shared<FieldSchema>("original", DataType::INT32, false);
+  ASSERT_TRUE(collection_->add_column(column, "value").ok());
+  ASSERT_NO_FATAL_FAILURE(block_next_manifest());
+  EXPECT_FALSE(collection_->alter_column("original", "renamed").ok());
+  ASSERT_NO_FATAL_FAILURE(unblock());
+  ASSERT_NO_FATAL_FAILURE(expect_value("original"));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("original"));
+  ASSERT_TRUE(collection_->alter_column("original", "renamed").ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("renamed"));
+}
+
+class CrashAfterColumnReaderOpen final : public ailego::Logger {
+ public:
+  int init(const ailego::Params &) override {
+    return 0;
+  }
+  int cleanup() override {
+    return 0;
+  }
+  void log(int, const char *, int, const char *format, va_list args) override {
+    char text[1024];
+    vsnprintf(text, sizeof(text), format, args);
+    const std::string message(text);
+    if (message.find("Opened Parquet with ") != std::string::npos ||
+        message.find("Opened IPC with ") != std::string::npos) {
+      std::_Exit(99);
+    }
+  }
+};
+
+void SetChildMarkerEnv(bool enable) {
+#if defined(_WIN32)
+  _putenv_s("ZVEC_TEST_DDL_CRASH_CHILD", enable ? "1" : "");
+#else
+  if (enable) {
+    setenv("ZVEC_TEST_DDL_CRASH_CHILD", "1", 1);
+  } else {
+    unsetenv("ZVEC_TEST_DDL_CRASH_CHILD");
+  }
+#endif
+}
+
+size_t CountColumnFiles(const std::string &path, bool enable_mmap) {
+  const std::string ext = enable_mmap ? ".ipc" : ".parquet";
+  size_t count = 0;
+  for (const auto &entry :
+       std::filesystem::recursive_directory_iterator(path)) {
+    if (entry.is_regular_file() && entry.path().extension() == ext) ++count;
+  }
+  return count;
+}
+
+size_t CountStageMarkers(const std::string &path) {
+  const std::string suffix(FileHelper::kColumnStageMarkerSuffix);
+  size_t count = 0;
+  for (const auto &entry :
+       std::filesystem::recursive_directory_iterator(path)) {
+    if (!entry.is_regular_file()) continue;
+    const auto name = entry.path().filename().string();
+    if (name.size() > suffix.size() &&
+        name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+void RunInterruptedAddColumn(const std::string &path, bool enable_mmap) {
+  if (ailego::PoolPayloadBudget::get_instance().init(256UL << 20) != 0) {
+    std::_Exit(1);
+  }
+  auto opened = Collection::Open(path, {false, enable_mmap});
+  if (!opened.has_value()) std::_Exit(2);
+  auto col = std::move(*opened);
+  auto crasher = std::make_shared<CrashAfterColumnReaderOpen>();
+  ailego::LoggerBroker::Register(crasher);
+  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
+  auto added = std::make_shared<FieldSchema>("added", DataType::INT32, false);
+  (void)col->add_column(added, "42");
+  std::_Exit(3);
+}
+
+class SegmentPublicationDeathTest : public testing::TestWithParam<bool> {};
+
+TEST_P(SegmentPublicationDeathTest,
+       InterruptedAddColumnReclaimsUnpublishedFiles) {
+  const bool enable_mmap = GetParam();
+  const char *env_val = std::getenv("ZVEC_TEST_DDL_CRASH_CHILD");
+  const bool in_child = env_val != nullptr && env_val[0] != '\0';
+  const std::string path =
+      enable_mmap ? "publication_interrupt_mmap" : "publication_interrupt_bp";
+
+  auto clean = ailego::ScopeGuard::Make([&] {
+    if (!in_child) {
+      SetChildMarkerEnv(false);
+      std::filesystem::remove_all(path);
+    }
+  });
+
+  if (!in_child) {
+    ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(256UL << 20));
+    std::filesystem::remove_all(path);
+    CollectionSchema schema("publication_interrupt");
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        "value", DataType::INT32, false))
+                    .ok());
+    auto opened = Collection::CreateAndOpen(path, schema, {false, enable_mmap});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    auto col = std::move(*opened);
+    std::vector<Doc> docs(1);
+    docs.front().set_pk("key");
+    ASSERT_TRUE(docs.front().set<int32_t>("value", 7));
+    auto inserted = col->insert(docs);
+    ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+    ASSERT_TRUE(inserted->front().ok());
+    ASSERT_TRUE(col->optimize().ok());
+    ASSERT_TRUE(col->close().ok());
+    col.reset();
+    ASSERT_EQ(1u, CountColumnFiles(path, enable_mmap));
+    ASSERT_EQ(0u, CountStageMarkers(path));
+    SetChildMarkerEnv(true);
+  }
+
+  const auto previous_style = ::testing::FLAGS_gtest_death_test_style;
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  auto restore_style = ailego::ScopeGuard::Make(
+      [&] { ::testing::FLAGS_gtest_death_test_style = previous_style; });
+
+  auto verify_post_crash = [&] {
+    ASSERT_EQ(2u, CountColumnFiles(path, enable_mmap));
+    ASSERT_EQ(1u, CountStageMarkers(path));
+    // Read-only open observes the committed state and must not modify disk.
+    auto ro_opened = Collection::Open(path, {true, enable_mmap});
+    ASSERT_TRUE(ro_opened.has_value()) << ro_opened.error().message();
+    auto ro = std::move(*ro_opened);
+    ASSERT_TRUE(ro->schema().has_value());
+    EXPECT_TRUE(ro->schema().value().has_field("value"));
+    EXPECT_FALSE(ro->schema().value().has_field("added"));
+    auto fetched =
+        ro->fetch({"key"}, std::vector<std::string>{"value"}, false);
+    ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+    ASSERT_NE(nullptr, fetched->at("key"));
+    EXPECT_EQ(7, fetched->at("key")->get<int32_t>("value"));
+    ro.reset();
+    ASSERT_EQ(2u, CountColumnFiles(path, enable_mmap));
+    ASSERT_EQ(1u, CountStageMarkers(path));
+  };
+
+  EXPECT_EXIT({ RunInterruptedAddColumn(path, enable_mmap); },
+              ::testing::ExitedWithCode(99), "");
+  if (!in_child) ASSERT_NO_FATAL_FAILURE(verify_post_crash());
+
+  EXPECT_EXIT({ RunInterruptedAddColumn(path, enable_mmap); },
+              ::testing::ExitedWithCode(99), "");
+  if (!in_child) ASSERT_NO_FATAL_FAILURE(verify_post_crash());
+
+  if (in_child) return;
+
+  SetChildMarkerEnv(false);
+  auto opened = Collection::Open(path, {false, enable_mmap});
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  auto col = std::move(*opened);
+  ASSERT_EQ(1u, CountColumnFiles(path, enable_mmap));
+  ASSERT_EQ(0u, CountStageMarkers(path));
+  ASSERT_TRUE(col->schema().has_value());
+  EXPECT_TRUE(col->schema().value().has_field("value"));
+  EXPECT_FALSE(col->schema().value().has_field("added"));
+
+  auto added = std::make_shared<FieldSchema>("added", DataType::INT32, false);
+  ASSERT_TRUE(col->add_column(added, "42").ok());
+  ASSERT_EQ(2u, CountColumnFiles(path, enable_mmap));
+  ASSERT_EQ(0u, CountStageMarkers(path));
+  ASSERT_TRUE(col->close().ok());
+  col.reset();
+
+  auto reopened = Collection::Open(path, {true, enable_mmap});
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  auto ro = std::move(*reopened);
+  ASSERT_TRUE(ro->schema().has_value());
+  EXPECT_TRUE(ro->schema().value().has_field("value"));
+  EXPECT_TRUE(ro->schema().value().has_field("added"));
+  auto fetched =
+      ro->fetch({"key"}, std::vector<std::string>{"value", "added"}, false);
+  ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+  ASSERT_NE(nullptr, fetched->at("key"));
+  EXPECT_EQ(7, fetched->at("key")->get<int32_t>("value"));
+  EXPECT_EQ(42, fetched->at("key")->get<int32_t>("added"));
+  EXPECT_EQ(2u, CountColumnFiles(path, enable_mmap));
+  EXPECT_EQ(0u, CountStageMarkers(path));
+}
+
+class CrashAfterSnapshotCreated final : public ailego::Logger {
+ public:
+  int init(const ailego::Params &) override {
+    return 0;
+  }
+  int cleanup() override {
+    return 0;
+  }
+  void log(int, const char *, int, const char *format, va_list args) override {
+    char text[1024];
+    vsnprintf(text, sizeof(text), format, args);
+    const std::string message(text);
+    if (message.find("Created snapshot[") != std::string::npos) {
+      std::_Exit(98);
+    }
+  }
+};
+
+size_t CountDirsWithSuffix(const std::string &path, const std::string &suffix) {
+  size_t count = 0;
+  for (const auto &entry :
+       std::filesystem::recursive_directory_iterator(path)) {
+    if (!entry.is_directory()) continue;
+    const auto name = entry.path().filename().string();
+    if (name.size() > suffix.size() &&
+        name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+void RunInterruptedIndexedAddColumn(const std::string &path, bool enable_mmap) {
+  if (ailego::PoolPayloadBudget::get_instance().init(256UL << 20) != 0) {
+    std::_Exit(1);
+  }
+  auto opened = Collection::Open(path, {false, enable_mmap});
+  if (!opened.has_value()) std::_Exit(2);
+  auto col = std::move(*opened);
+  auto crasher = std::make_shared<CrashAfterSnapshotCreated>();
+  ailego::LoggerBroker::Register(crasher);
+  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
+  auto added = std::make_shared<FieldSchema>(
+      "added_idx", DataType::INT32, false,
+      std::make_shared<InvertIndexParams>(true));
+  (void)col->add_column(added, "42");
+  std::_Exit(3);
+}
+
+TEST_P(SegmentPublicationDeathTest,
+       InterruptedIndexedAddColumnReclaimsCheckpointTmp) {
+  const bool enable_mmap = GetParam();
+  const char *env_val = std::getenv("ZVEC_TEST_DDL_CRASH_CHILD");
+  const bool in_child = env_val != nullptr && env_val[0] != '\0';
+  const std::string path = enable_mmap ? "publication_idx_interrupt_mmap"
+                                       : "publication_idx_interrupt_bp";
+
+  auto clean = ailego::ScopeGuard::Make([&] {
+    if (!in_child) {
+      SetChildMarkerEnv(false);
+      std::filesystem::remove_all(path);
+    }
+  });
+
+  size_t base_rocksdb_dirs = 0;
+  if (!in_child) {
+    ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(256UL << 20));
+    std::filesystem::remove_all(path);
+    CollectionSchema schema("publication_idx_interrupt");
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        "value", DataType::INT32, false,
+                        std::make_shared<InvertIndexParams>(true)))
+                    .ok());
+    auto opened = Collection::CreateAndOpen(path, schema, {false, enable_mmap});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    auto col = std::move(*opened);
+    std::vector<Doc> docs(1);
+    docs.front().set_pk("key");
+    ASSERT_TRUE(docs.front().set<int32_t>("value", 7));
+    auto inserted = col->insert(docs);
+    ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
+    ASSERT_TRUE(inserted->front().ok());
+    ASSERT_TRUE(col->optimize().ok());
+    ASSERT_TRUE(col->close().ok());
+    col.reset();
+    ASSERT_EQ(1u, CountColumnFiles(path, enable_mmap));
+    base_rocksdb_dirs = CountDirsWithSuffix(path, ".rocksdb");
+    ASSERT_GE(base_rocksdb_dirs, 1u);
+    ASSERT_EQ(0u, CountDirsWithSuffix(path, ".rocksdb.tmp"));
+    ASSERT_EQ(0u, CountStageMarkers(path));
+    SetChildMarkerEnv(true);
+  }
+
+  const auto previous_style = ::testing::FLAGS_gtest_death_test_style;
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  auto restore_style = ailego::ScopeGuard::Make(
+      [&] { ::testing::FLAGS_gtest_death_test_style = previous_style; });
+
+  // Interrupt 1: place disk in the exact pre-rename RocksDB checkpoint window
+  // (scalar.index.<id>.rocksdb.tmp + scalar.index.<id>.rocksdb.ddl.tmp).
+  EXPECT_EXIT({ RunInterruptedIndexedAddColumn(path, enable_mmap); },
+              ::testing::ExitedWithCode(98), "");
+  if (!in_child) {
+    ASSERT_EQ(2u, CountColumnFiles(path, enable_mmap));
+    ASSERT_EQ(base_rocksdb_dirs + 1, CountDirsWithSuffix(path, ".rocksdb"));
+    ASSERT_EQ(2u, CountStageMarkers(path));
+    const std::string suffix(FileHelper::kColumnStageMarkerSuffix);
+    std::filesystem::path staged_index;
+    for (const auto &entry :
+         std::filesystem::recursive_directory_iterator(path)) {
+      if (!entry.is_regular_file()) continue;
+      const auto name = entry.path().filename().string();
+      if (name.find("scalar.index.") == 0 &&
+          name.size() > suffix.size() &&
+          name.compare(name.size() - suffix.size(), suffix.size(), suffix) ==
+              0) {
+        staged_index =
+            entry.path().parent_path() /
+            name.substr(0, name.size() - suffix.size());
+        break;
+      }
+    }
+    ASSERT_FALSE(staged_index.empty());
+    ASSERT_TRUE(std::filesystem::is_directory(staged_index));
+    const auto checkpoint_tmp =
+        std::filesystem::path(staged_index.string() + ".tmp");
+    std::filesystem::rename(staged_index, checkpoint_tmp);
+    ASSERT_EQ(base_rocksdb_dirs, CountDirsWithSuffix(path, ".rocksdb"));
+    ASSERT_EQ(1u, CountDirsWithSuffix(path, ".rocksdb.tmp"));
+    ASSERT_FALSE(std::filesystem::is_empty(checkpoint_tmp));
+
+    // Read-only open must keep serving the original indexed column without
+    // modifying disk.
+    auto ro_opened = Collection::Open(path, {true, enable_mmap});
+    ASSERT_TRUE(ro_opened.has_value()) << ro_opened.error().message();
+    SearchQuery query;
+    query.topk_ = 1;
+    query.filter_ = "value = 7";
+    auto rows = (*ro_opened)->query(query);
+    ASSERT_TRUE(rows.has_value()) << rows.error().message();
+    ASSERT_EQ(1u, rows->size());
+    EXPECT_EQ("key", rows->front()->pk_ref());
+    ro_opened->reset();
+    ASSERT_EQ(1u, CountDirsWithSuffix(path, ".rocksdb.tmp"));
+  }
+
+  // Interrupt 2: writable open in child #2 reclaims .rocksdb.tmp from
+  // interrupt 1, then crashes again right after creating the new checkpoint.
+  EXPECT_EXIT({ RunInterruptedIndexedAddColumn(path, enable_mmap); },
+              ::testing::ExitedWithCode(98), "");
+  if (!in_child) {
+    ASSERT_EQ(2u, CountColumnFiles(path, enable_mmap));
+    ASSERT_EQ(base_rocksdb_dirs + 1, CountDirsWithSuffix(path, ".rocksdb"));
+    ASSERT_EQ(0u, CountDirsWithSuffix(path, ".rocksdb.tmp"));
+    ASSERT_EQ(2u, CountStageMarkers(path));
+  }
+
+  if (in_child) return;
+
+  SetChildMarkerEnv(false);
+  auto opened = Collection::Open(path, {false, enable_mmap});
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  auto col = std::move(*opened);
+  ASSERT_EQ(1u, CountColumnFiles(path, enable_mmap));
+  ASSERT_EQ(base_rocksdb_dirs, CountDirsWithSuffix(path, ".rocksdb"));
+  ASSERT_EQ(0u, CountDirsWithSuffix(path, ".rocksdb.tmp"));
+  ASSERT_EQ(0u, CountStageMarkers(path));
+
+  auto added = std::make_shared<FieldSchema>(
+      "added_idx", DataType::INT32, false,
+      std::make_shared<InvertIndexParams>(true));
+  ASSERT_TRUE(col->add_column(added, "42").ok());
+  ASSERT_TRUE(col->close().ok());
+  col.reset();
+
+  auto reopened = Collection::Open(path, {true, enable_mmap});
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  auto ro = std::move(*reopened);
+  for (const auto *filter : {"value = 7", "added_idx = 42"}) {
+    SearchQuery query;
+    query.topk_ = 1;
+    query.filter_ = filter;
+    auto rows = ro->query(query);
+    ASSERT_TRUE(rows.has_value()) << rows.error().message();
+    ASSERT_EQ(1u, rows->size());
+    EXPECT_EQ("key", rows->front()->pk_ref());
+  }
+  EXPECT_EQ(2u, CountColumnFiles(path, enable_mmap));
+  EXPECT_EQ(base_rocksdb_dirs, CountDirsWithSuffix(path, ".rocksdb"));
+  EXPECT_EQ(0u, CountDirsWithSuffix(path, ".rocksdb.tmp"));
+  EXPECT_EQ(0u, CountStageMarkers(path));
+}
+
+TEST_P(SegmentPublicationTest, AlterColumnDoesNotResetMemoryLimitPoolCapacity) {
+  ASSERT_TRUE(collection_->optimize().ok());
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t capacity_before = pool.capacity();
+  ASSERT_GT(capacity_before, 0u);
+  auto status = collection_->alter_column("value", "renamed_value", nullptr);
+  ASSERT_TRUE(status.ok()) << status.message();
+  EXPECT_EQ(capacity_before, pool.capacity());
+  ASSERT_NO_FATAL_FAILURE(expect_value("renamed_value"));
+}
+
+TEST_P(SegmentPublicationTest,
+       FailedOptimizeManifestPreservesPublishedSegments) {
+  ASSERT_TRUE(collection_->optimize().ok());
+  ASSERT_NO_FATAL_FAILURE(insert("key2"));
+  {
+    auto iter = collection_->create_iterator();
+    ASSERT_TRUE(iter.has_value()) << iter.error().message();
+  }
+
+  ASSERT_NO_FATAL_FAILURE(block_next_manifest());
+  EXPECT_FALSE(collection_->optimize().ok());
+  ASSERT_NO_FATAL_FAILURE(unblock());
+
+  ASSERT_NO_FATAL_FAILURE(insert("key3"));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  auto fetched = collection_->fetch({"key", "key2", "key3"},
+                                    std::vector<std::string>{"value"}, false);
+  ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+  ASSERT_EQ(3u, fetched->size());
+  for (const auto *k : {"key", "key2", "key3"}) {
+    ASSERT_NE(nullptr, fetched->at(k));
+    EXPECT_EQ(7, fetched->at(k)->get<int32_t>("value"));
+  }
+}
+
+TEST_P(SegmentPublicationTest, FailedSwitchToNewSegmentManifestPreservesState) {
+  ASSERT_NO_FATAL_FAILURE(block_next_manifest());
+  auto iter = collection_->create_iterator();
+  EXPECT_FALSE(iter.has_value());
+  ASSERT_NO_FATAL_FAILURE(unblock());
+
+  SearchQuery query;
+  query.filter_ = "value = 7";
+  query.topk_ = 10;
+  auto rows = collection_->query(query);
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  ASSERT_EQ(1u, rows->size());
+  EXPECT_EQ("key", rows->front()->pk_ref());
+
+  // Retrying deletes, writes, or segment switches after the manifest error
+  // clears must recover cleanly without losing deletes or wedging.
+  auto deleted = collection_->delete_({"key"});
+  ASSERT_TRUE(deleted.has_value()) << deleted.error().message();
+  ASSERT_EQ(1u, deleted->size());
+  ASSERT_TRUE(deleted->front().ok()) << deleted->front().message();
+  ASSERT_NO_FATAL_FAILURE(insert("key_after"));
+  ASSERT_TRUE(collection_->flush().ok());
+  {
+    auto retry_iter = collection_->create_iterator();
+    ASSERT_TRUE(retry_iter.has_value()) << retry_iter.error().message();
+  }
+
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto fetched = collection_->fetch({"key", "key_after"},
+                                    std::vector<std::string>{"value"}, false);
+  ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+  EXPECT_EQ(nullptr, fetched->at("key"));
+  ASSERT_NE(nullptr, fetched->at("key_after"));
+  EXPECT_EQ(7, fetched->at("key_after")->get<int32_t>("value"));
+}
+
+TEST_P(SegmentPublicationTest,
+       ReopenAfterFailedSwitchWithInvertIndexRecoversCleanly) {
+  const std::string idx_path =
+      GetParam() ? "publication_switch_idx_mmap" : "publication_switch_idx_bp";
+  std::filesystem::remove_all(idx_path);
+  auto clean =
+      ailego::ScopeGuard::Make([&] { std::filesystem::remove_all(idx_path); });
+
+  CollectionSchema schema("publication_switch_idx");
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "value", DataType::INT32, false,
+                      std::make_shared<InvertIndexParams>(true)))
+                  .ok());
+  auto opened =
+      Collection::CreateAndOpen(idx_path, schema, {false, GetParam()});
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  auto col = std::move(*opened);
+
+  auto insert_key = [&](const char *pk, int32_t v) {
+    std::vector<Doc> docs(1);
+    docs.front().set_pk(pk);
+    ASSERT_TRUE(docs.front().set<int32_t>("value", v));
+    auto res = col->insert(docs);
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    ASSERT_TRUE(res->front().ok()) << res->front().message();
+  };
+
+  ASSERT_NO_FATAL_FAILURE(insert_key("k1", 7));
+  ASSERT_TRUE(col->flush().ok());
+
+  // Block the next manifest so create_iterator() runs writing_segment_->dump()
+  // (sealing the on-disk inverted index) and then fails at publish().
+  uint64_t manifest_ver = 0;
+  constexpr char kPrefix[] = "manifest.";
+  for (const auto &entry : std::filesystem::directory_iterator(idx_path)) {
+    const auto name = entry.path().filename().string();
+    if (entry.is_regular_file() &&
+        name.compare(0, sizeof(kPrefix) - 1, kPrefix) == 0) {
+      manifest_ver = std::max<uint64_t>(
+          manifest_ver, std::stoull(name.substr(sizeof(kPrefix) - 1)));
+    }
+  }
+  const auto blocked_manifest =
+      std::filesystem::path(idx_path) /
+      (std::string(kPrefix) + std::to_string(manifest_ver + 1));
+  ASSERT_TRUE(std::filesystem::create_directory(blocked_manifest));
+  auto iter = col->create_iterator();
+  EXPECT_FALSE(iter.has_value());
+  ASSERT_TRUE(std::filesystem::remove(blocked_manifest));
+
+  // Reopen with the sealed inverted index still on the writing segment.
+  // Subsequent inserts must switch segments cleanly instead of failing with
+  // PermissionDenied or bricking WAL recovery on reopen.
+  col.reset();
+  auto reopened1 = Collection::Open(idx_path, {false, GetParam()});
+  ASSERT_TRUE(reopened1.has_value()) << reopened1.error().message();
+  col = std::move(*reopened1);
+
+  ASSERT_NO_FATAL_FAILURE(insert_key("k2", 7));
+  ASSERT_TRUE(col->flush().ok());
+
+  col.reset();
+  auto reopened2 = Collection::Open(idx_path, {false, GetParam()});
+  ASSERT_TRUE(reopened2.has_value()) << reopened2.error().message();
+  col = std::move(*reopened2);
+
+  SearchQuery query;
+  query.filter_ = "value = 7";
+  query.topk_ = 10;
+  auto rows = col->query(query);
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  ASSERT_EQ(2u, rows->size());
+}
+
+TEST_P(SegmentPublicationTest,
+       UpsertRecoveryAfterIdMapFlushAndManifestFailure) {
+  auto count_delete_snapshots = [&]() {
+    size_t count = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(path_)) {
+      const auto name = entry.path().filename().string();
+      if (entry.is_regular_file() && name.compare(0, 4, "del.") == 0) {
+        ++count;
+      }
+    }
+    return count;
+  };
+  auto upsert_doc = [&](const char *pk, int32_t value) {
+    std::vector<Doc> docs(1);
+    docs.front().set_pk(pk);
+    ASSERT_TRUE(docs.front().set<int32_t>("value", value));
+    auto res = collection_->upsert(docs);
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    ASSERT_TRUE(res->front().ok()) << res->front().message();
+  };
+  auto assert_latest_state = [&]() {
+    auto fetched = collection_->fetch({"key", "upserted_new"},
+                                      std::vector<std::string>{"value"}, false);
+    ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+    ASSERT_NE(nullptr, fetched->at("key"));
+    ASSERT_NE(nullptr, fetched->at("upserted_new"));
+    EXPECT_EQ(23, fetched->at("key")->get<int32_t>("value"));
+    EXPECT_EQ(31, fetched->at("upserted_new")->get<int32_t>("value"));
+
+    SearchQuery query;
+    query.filter_ = "value >= 0";
+    query.topk_ = 10;
+    query.output_fields_ = std::vector<std::string>{"value"};
+    auto rows = collection_->query(query);
+    ASSERT_TRUE(rows.has_value()) << rows.error().message();
+    ASSERT_EQ(2u, rows->size());
+  };
+
+  // Publish initial value=7 for "key" (doc_id=0).
+  ASSERT_TRUE(collection_->flush().ok());
+  const size_t initial_del_files = count_delete_snapshots();
+
+  // Upsert "key" twice (7 -> 11 -> 23) and insert a new key via upsert (31).
+  ASSERT_NO_FATAL_FAILURE(upsert_doc("key", 11));
+  ASSERT_NO_FATAL_FAILURE(upsert_doc("key", 23));
+  ASSERT_NO_FATAL_FAILURE(upsert_doc("upserted_new", 31));
+
+  // Block manifest publication so flush() flushes IDMap on disk and then fails
+  // at manifest publish. Unpublished delete snapshots must be cleaned up.
+  ASSERT_NO_FATAL_FAILURE(block_next_manifest());
+  EXPECT_FALSE(collection_->flush().ok());
+  EXPECT_EQ(initial_del_files, count_delete_snapshots());
+
+  // Reopen #1 while manifest is still blocked: WAL replay must restore the
+  // latest values without letting the flushed IDMap delete the new doc_id or
+  // resurrect value=7 / value=11.
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(assert_latest_state());
+  EXPECT_FALSE(collection_->flush().ok());
+  EXPECT_EQ(initial_del_files, count_delete_snapshots());
+
+  // Reopen #2: repeated WAL recovery must remain idempotent.
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(assert_latest_state());
+
+  // Unblock manifest and verify retry succeeds cleanly.
+  ASSERT_NO_FATAL_FAILURE(unblock());
+  ASSERT_TRUE(collection_->flush().ok());
+  EXPECT_EQ(1u, count_delete_snapshots());
+
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(assert_latest_state());
+  EXPECT_EQ(1u, count_delete_snapshots());
+}
+
+TEST_P(SegmentPublicationTest, FailedCompactionCleansUpTempSegmentDirectories) {
+  auto count_tmp_dirs = [&]() {
+    size_t count = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(path_)) {
+      const auto name = entry.path().filename().string();
+      if (entry.is_directory() && name.size() > 4 &&
+          name.compare(name.size() - 4, 4, ".tmp") == 0) {
+        ++count;
+      }
+    }
+    return count;
+  };
+  auto count_numeric_dirs = [&]() {
+    size_t count = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(path_)) {
+      const auto name = entry.path().filename().string();
+      if (entry.is_directory() && !name.empty() &&
+          std::all_of(name.begin(), name.end(),
+                      [](unsigned char c) { return std::isdigit(c); })) {
+        ++count;
+      }
+    }
+    return count;
+  };
+
+  ASSERT_TRUE(collection_->optimize().ok());
+  ASSERT_NO_FATAL_FAILURE(insert("key2"));
+  {
+    auto iter = collection_->create_iterator();
+    ASSERT_TRUE(iter.has_value()) << iter.error().message();
+  }
+  const size_t seg_dirs_before = count_numeric_dirs();
+
+  // 1. Mid-compaction failure in ExecuteCompactTask must clean up its *.tmp
+  // output directory immediately.
+  {
+    const std::string scratch = path_ + "_compact_err";
+    std::filesystem::remove_all(scratch);
+    auto clean_scratch =
+        ailego::ScopeGuard::Make([&] { std::filesystem::remove_all(scratch); });
+    std::filesystem::create_directories(scratch);
+
+    CollectionSchema seg_schema("compact_err");
+    ASSERT_TRUE(seg_schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        "value", DataType::INT32, false))
+                    .ok());
+    auto id_map = std::make_shared<IDMap>("compact_err");
+    ASSERT_TRUE(id_map->open(scratch + "/idmap.0", true, false).ok());
+    auto del_store = std::make_shared<DeleteStore>("compact_err");
+    auto seg = Segment::CreateAndOpen(scratch, seg_schema, /*segment_id=*/0,
+                                      /*min_doc_id=*/0, id_map, del_store,
+                                      nullptr, {false, GetParam()});
+    ASSERT_TRUE(seg.has_value()) << seg.error().message();
+    Doc doc;
+    doc.set_pk("k");
+    ASSERT_TRUE(doc.set<int32_t>("value", 1));
+    ASSERT_TRUE((*seg)->insert(doc).ok());
+    ASSERT_TRUE((*seg)->dump().ok());
+
+    auto bad_schema = std::make_shared<CollectionSchema>("bad_compact");
+    ASSERT_TRUE(bad_schema
+                    ->add_field(std::make_shared<FieldSchema>(
+                        "missing_col", DataType::INT32, false))
+                    .ok());
+    std::vector<Segment::Ptr> inputs{*seg};
+    auto task = SegmentTask::CreateCompactTask(
+        CompactTask(path_, bad_schema, inputs, /*output_segment_id=*/999,
+                    nullptr, /*forward_use_parquet=*/!GetParam(),
+                    /*concurrency=*/1));
+    auto failed = SegmentHelper::Execute(task);
+    EXPECT_FALSE(failed.ok());
+    EXPECT_EQ(0u, count_tmp_dirs());
+  }
+
+  // 2. Manifest failure in optimize() Phase 3 must leave zero temp or orphan
+  // moved segment directories behind.
+  ASSERT_NO_FATAL_FAILURE(block_next_manifest());
+  EXPECT_FALSE(collection_->optimize().ok());
+  ASSERT_NO_FATAL_FAILURE(unblock());
+  EXPECT_EQ(0u, count_tmp_dirs());
+  EXPECT_EQ(seg_dirs_before, count_numeric_dirs());
+
+  // 3. Retry optimize() succeeds cleanly and preserves all rows.
+  ASSERT_TRUE(collection_->optimize().ok());
+  EXPECT_EQ(0u, count_tmp_dirs());
+
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto fetched = collection_->fetch({"key", "key2"},
+                                    std::vector<std::string>{"value"}, false);
+  ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+  ASSERT_NE(nullptr, fetched->at("key"));
+  ASSERT_NE(nullptr, fetched->at("key2"));
+  EXPECT_EQ(7, fetched->at("key")->get<int32_t>("value"));
+  EXPECT_EQ(7, fetched->at("key2")->get<int32_t>("value"));
+
+  // 4. Single-segment vector index rebuild inside optimize() must also clean up
+  // unpublished .proxima files if manifest publication fails.
+  {
+    const std::string vec_path = path_ + "_vec_opt";
+    std::filesystem::remove_all(vec_path);
+    auto clean_vec = ailego::ScopeGuard::Make(
+        [&] { std::filesystem::remove_all(vec_path); });
+
+    CollectionSchema vec_schema("vec_opt");
+    ASSERT_TRUE(vec_schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        "vec", DataType::VECTOR_FP32, 4, false,
+                        std::make_shared<HnswIndexParams>(MetricType::L2)))
+                    .ok());
+    auto opened =
+        Collection::CreateAndOpen(vec_path, vec_schema, {false, GetParam()});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    auto vec_col = std::move(*opened);
+
+    std::vector<Doc> docs(1);
+    docs.front().set_pk("v1");
+    ASSERT_TRUE(
+        docs.front().set<std::vector<float>>("vec", {1.0f, 0.0f, 0.0f, 0.0f}));
+    auto ins = vec_col->insert(docs);
+    ASSERT_TRUE(ins.has_value()) << ins.error().message();
+    ASSERT_TRUE(ins->front().ok());
+    // Roll writing segment into a single persisted unindexed segment.
+    {
+      auto iter = vec_col->create_iterator();
+      ASSERT_TRUE(iter.has_value()) << iter.error().message();
+    }
+
+    auto count_proxima_files = [&]() {
+      size_t count = 0;
+      for (const auto &entry :
+           std::filesystem::recursive_directory_iterator(vec_path)) {
+        if (entry.is_regular_file() &&
+            entry.path().extension().string() == ".proxima") {
+          ++count;
+        }
+      }
+      return count;
+    };
+    const size_t proxima_before = count_proxima_files();
+    ASSERT_GT(proxima_before, 0u);
+
+    constexpr char kManifestPrefix[] = "manifest.";
+    uint64_t version = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(vec_path)) {
+      const auto name = entry.path().filename().string();
+      if (entry.is_regular_file() &&
+          name.compare(0, sizeof(kManifestPrefix) - 1, kManifestPrefix) == 0) {
+        version = std::max<uint64_t>(
+            version, std::stoull(name.substr(sizeof(kManifestPrefix) - 1)));
+      }
+    }
+    const auto blocked_manifest =
+        std::filesystem::path(vec_path) /
+        (kManifestPrefix + std::to_string(version + 1));
+    ASSERT_TRUE(std::filesystem::create_directory(blocked_manifest));
+    EXPECT_FALSE(vec_col->optimize().ok());
+    ASSERT_TRUE(std::filesystem::remove(blocked_manifest));
+
+    EXPECT_EQ(proxima_before, count_proxima_files());
+    ASSERT_TRUE(vec_col->optimize().ok());
+    EXPECT_EQ(proxima_before, count_proxima_files());
+    vec_col.reset();
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(StorageModes, SegmentPublicationDeathTest,
+                         testing::Bool());
+
+INSTANTIATE_TEST_SUITE_P(StorageModes, SegmentPublicationTest, testing::Bool());
+
+}  // namespace
+}  // namespace zvec

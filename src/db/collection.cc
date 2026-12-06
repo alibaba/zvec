@@ -27,6 +27,7 @@
 #include <variant>
 #include <vector>
 #include <ailego/io/file_lock.h>
+#include <ailego/pattern/scope_guard.h>
 #include <arrow/api.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
@@ -199,6 +200,7 @@ class CollectionImpl : public Collection {
   Status recover_idmap_and_delete_store();
 
   void cleanup_orphan_segment_dirs(const Version &version);
+  void cleanup_orphan_column_artifacts(const Version &version);
 
   Status acquire_file_lock(bool create = false);
 
@@ -211,10 +213,14 @@ class CollectionImpl : public Collection {
   Status switch_to_new_segment_for_writing(
       const CollectionSchema::Ptr &schema = nullptr);
 
+  Result<SegmentManager::Ptr> stage_column_segments() const;
+  Status commit_column_segments(const CollectionSchema::Ptr &schema,
+                                SegmentManager::Ptr staged);
+
   Status commit_schema_change_with_new_writing_segment(
       const CollectionSchema::Ptr &new_schema,
-      const Segment::Ptr &old_writing_segment, const Version &old_version,
-      Version *new_version, uint64_t writing_min_doc_id);
+      const Segment::Ptr &old_writing_segment, Version *new_version,
+      uint64_t writing_min_doc_id);
 
   Result<WriteResults> write_impl(std::vector<Doc> &docs, WriteMode mode);
 
@@ -494,7 +500,9 @@ Status CollectionImpl::close_unsafe() {
 
   // flush
   if (!options_.read_only_) {
-    auto s = flush_unsafe();
+    auto s = writing_segment_
+                 ? Segment::FlushForClose(writing_segment_)
+                 : Status::InternalError("Closing collection has no writer");
     if (!s.ok()) {
       result = s;
     }
@@ -734,8 +742,7 @@ Status CollectionImpl::create_index(const std::string &column_name,
   }
 
   s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, old_version, &new_version,
-      writing_min_doc_id);
+      new_schema, old_writing_segment, &new_version, writing_min_doc_id);
   CHECK_RETURN_STATUS(s);
 
   // 4. remove old segments or block
@@ -906,8 +913,7 @@ Status CollectionImpl::drop_index(const std::string &column_name) {
   }
 
   s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, old_version, &new_version,
-      writing_min_doc_id);
+      new_schema, old_writing_segment, &new_version, writing_min_doc_id);
   CHECK_RETURN_STATUS(s);
 
   // 4. remove old segments or block
@@ -995,19 +1001,62 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
   auto tasks =
       build_compact_task(schema_, persist_segments, options.concurrency_,
                          delete_store_clone->make_filter());
+
+  // Own every temporary and moved compaction directory from task launch until
+  // manifest publication succeeds, so failures never accumulate orphan dirs.
+  std::vector<Segment::Ptr> opened_segments;
+  std::vector<std::string> moved_dirs;
+  bool published = false;
+  auto cleanup_unpublished = [&]() {
+    opened_segments.clear();
+    for (auto &dir : moved_dirs) {
+      FileHelper::RemoveDirectory(dir);
+    }
+    moved_dirs.clear();
+    for (const auto &task : tasks) {
+      auto task_info = task->task_info();
+      if (std::holds_alternative<CompactTask>(task_info)) {
+        const auto &compact_task = std::get<CompactTask>(task_info);
+        auto tmp_segment_path = FileHelper::MakeTempSegmentPath(
+            path_, compact_task.output_segment_id_);
+        if (FileHelper::DirectoryExists(tmp_segment_path)) {
+          FileHelper::RemoveDirectory(tmp_segment_path);
+        }
+      } else if (std::holds_alternative<CreateVectorIndexTask>(task_info)) {
+        const auto &create_index_task =
+            std::get<CreateVectorIndexTask>(task_info);
+        for (const auto &[_, indexer] :
+             create_index_task.output_vector_indexers_) {
+          if (indexer) {
+            (void)indexer->destroy();
+          }
+        }
+        for (const auto &[_, indexer] :
+             create_index_task.output_quant_vector_indexers_) {
+          if (indexer) {
+            (void)indexer->destroy();
+          }
+        }
+      }
+    }
+  };
+  auto rollback_unpublished = ailego::ScopeGuard::Make([&]() {
+    if (published) {
+      return;
+    }
+    try {
+      cleanup_unpublished();
+    } catch (...) {
+      // Never allow cleanup to throw out of a ScopeGuard destructor.
+    }
+  });
+
   auto s = execute_compact_task(tasks);
   CHECK_RETURN_STATUS(s);
 
   // End of phase 2 (still lock-free): move built tmp segments to their
   // final paths and open them before the manifest is persisted, so a
   // failure aborts cleanly without a version/disk mismatch.
-  std::vector<Segment::Ptr> opened_segments;
-  std::vector<std::string> moved_dirs;
-  auto cleanup_moved_dirs = [&]() {
-    for (auto &dir : moved_dirs) {
-      FileHelper::RemoveDirectory(dir);
-    }
-  };
   for (auto &task : tasks) {
     auto task_info = task->task_info();
     if (!std::holds_alternative<CompactTask>(task_info)) {
@@ -1024,7 +1073,6 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     auto new_segment_path = FileHelper::MakeSegmentPath(path_, new_segment_id);
 
     if (!FileHelper::MoveDirectory(tmp_segment_path, new_segment_path)) {
-      cleanup_moved_dirs();
       return Status::InternalError("move segment directory failed");
     }
     moved_dirs.push_back(new_segment_path);
@@ -1035,9 +1083,6 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
                       id_map_, delete_store_, version_manager_,
                       SegmentOptions{true, options_.enable_mmap_});
     if (!new_segment.has_value()) {
-      // best-effort cleanup: these directories are not referenced by any
-      // manifest yet, so remove them rather than leaking them on disk
-      cleanup_moved_dirs();
       return new_segment.error();
     }
     opened_segments.push_back(new_segment.value());
@@ -1080,11 +1125,9 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
       }
     }
 
-    s = version_manager_->apply(new_version);
+    s = version_manager_->publish(std::move(new_version));
     CHECK_RETURN_STATUS(s);
-
-    s = version_manager_->flush();
-    CHECK_RETURN_STATUS(s);
+    published = true;
 
     // publish new segments, retire compacted inputs and reload rebuilt
     // vector indexes
@@ -1386,31 +1429,11 @@ Status CollectionImpl::add_column(const FieldSchema::Ptr &column_schema,
     CHECK_RETURN_STATUS(s);
   }
 
-  auto old_writing_segment = writing_segment_;
-  Version old_version = version_manager_->get_current_version();
-  Version new_version = old_version;
-
-  // add column on segment manager
-  s = segment_manager_->add_column(field_copy, expression,
-                                   options.concurrency_);
+  auto staged = stage_column_segments();
+  if (!staged) return staged.error();
+  s = (*staged)->add_column(field_copy, expression, options.concurrency_);
   CHECK_RETURN_STATUS(s);
-
-  auto min_doc_id = writing_segment_->meta()->min_doc_id();
-
-  // update new version
-  new_version.set_schema(*new_schema);
-
-  auto new_segment_metas = segment_manager_->get_segments_meta();
-  for (auto meta : new_segment_metas) {
-    s = new_version.update_persisted_segment_meta(meta);
-    CHECK_RETURN_STATUS(s);
-  }
-
-  s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, old_version, &new_version, min_doc_id);
-  CHECK_RETURN_STATUS(s);
-
-  return Status::OK();
+  return commit_column_segments(new_schema, std::move(*staged));
 }
 
 Status CollectionImpl::drop_column(const std::string &column_name) {
@@ -1440,30 +1463,11 @@ Status CollectionImpl::drop_column(const std::string &column_name) {
     CHECK_RETURN_STATUS(s);
   }
 
-  auto old_writing_segment = writing_segment_;
-  Version old_version = version_manager_->get_current_version();
-  Version new_version = old_version;
-
-  // drop column on segment manager
-  s = segment_manager_->drop_column(column_name);
+  auto staged = stage_column_segments();
+  if (!staged) return staged.error();
+  s = (*staged)->drop_column(column_name);
   CHECK_RETURN_STATUS(s);
-
-  auto min_doc_id = writing_segment_->meta()->min_doc_id();
-
-  // update new version
-  new_version.set_schema(*new_schema);
-
-  auto new_segment_metas = segment_manager_->get_segments_meta();
-  for (auto meta : new_segment_metas) {
-    s = new_version.update_persisted_segment_meta(meta);
-    CHECK_RETURN_STATUS(s);
-  }
-
-  s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, old_version, &new_version, min_doc_id);
-  CHECK_RETURN_STATUS(s);
-
-  return Status::OK();
+  return commit_column_segments(new_schema, std::move(*staged));
 }
 
 Status CollectionImpl::alter_column(const std::string &column_name,
@@ -1504,31 +1508,11 @@ Status CollectionImpl::alter_column(const std::string &column_name,
     CHECK_RETURN_STATUS(s);
   }
 
-  auto old_writing_segment = writing_segment_;
-  Version old_version = version_manager_->get_current_version();
-  Version new_version = old_version;
-
-  // alter column on segment manager
-  s = segment_manager_->alter_column(column_name, field_copy,
-                                     options.concurrency_);
+  auto staged = stage_column_segments();
+  if (!staged) return staged.error();
+  s = (*staged)->alter_column(column_name, field_copy, options.concurrency_);
   CHECK_RETURN_STATUS(s);
-
-  auto min_doc_id = writing_segment_->meta()->min_doc_id();
-
-  // update new version
-  new_version.set_schema(*new_schema);
-
-  auto new_segment_metas = segment_manager_->get_segments_meta();
-  for (auto meta : new_segment_metas) {
-    s = new_version.update_persisted_segment_meta(meta);
-    CHECK_RETURN_STATUS(s);
-  }
-
-  s = commit_schema_change_with_new_writing_segment(
-      new_schema, old_writing_segment, old_version, &new_version, min_doc_id);
-  CHECK_RETURN_STATUS(s);
-
-  return Status::OK();
+  return commit_column_segments(new_schema, std::move(*staged));
 }
 
 Result<WriteResults> CollectionImpl::insert(std::vector<Doc> &docs) {
@@ -1642,13 +1626,53 @@ Result<WriteResults> CollectionImpl::write_impl(std::vector<Doc> &docs,
 }
 
 bool CollectionImpl::need_switch_to_new_segment() const {
-  return writing_segment_->doc_count() >= schema_->max_doc_count_per_segment();
+  return !writing_segment_->writable() ||
+         writing_segment_->doc_count() >= schema_->max_doc_count_per_segment();
+}
+
+Result<SegmentManager::Ptr> CollectionImpl::stage_column_segments() const try {
+  auto staged = std::make_shared<SegmentManager>();
+  for (const auto &segment : get_all_persist_segments()) {
+    auto replacement = Segment::StageColumnChange(segment);
+    if (!replacement) return tl::make_unexpected(replacement.error());
+    const auto added = staged->add_segment(std::move(*replacement));
+    CHECK_RETURN_STATUS_EXPECTED(added);
+  }
+  return staged;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(
+      Status(StatusCode::RESOURCE_EXHAUSTED,
+             "Insufficient memory to stage column changes"));
+}
+
+Status CollectionImpl::commit_column_segments(
+    const CollectionSchema::Ptr &schema, SegmentManager::Ptr staged) try {
+  auto next_version = version_manager_->get_current_version();
+  next_version.set_schema(*schema);
+  auto replacements = staged->get_segments();
+  for (const auto &segment : replacements) {
+    const auto updated =
+        next_version.update_persisted_segment_meta(segment->meta());
+    CHECK_RETURN_STATUS(updated);
+    const auto prepared = Segment::PrepareColumnCommit(segment);
+    CHECK_RETURN_STATUS(prepared);
+  }
+  const auto old_writer = writing_segment_;
+  auto committed = commit_schema_change_with_new_writing_segment(
+      schema, old_writer, &next_version, old_writer->meta()->min_doc_id());
+  CHECK_RETURN_STATUS(committed);
+  segment_manager_ = std::move(staged);
+  for (const auto &segment : replacements) Segment::CommitColumnChange(segment);
+  return Status::OK();
+} catch (const std::bad_alloc &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED,
+                "Insufficient memory to publish column changes");
 }
 
 Status CollectionImpl::commit_schema_change_with_new_writing_segment(
     const CollectionSchema::Ptr &new_schema,
-    const Segment::Ptr &old_writing_segment, const Version &old_version,
-    Version *new_version, uint64_t writing_min_doc_id) {
+    const Segment::Ptr &old_writing_segment, Version *new_version,
+    uint64_t writing_min_doc_id) {
   if (new_version == nullptr) {
     return Status::InvalidArgument("new_version is null");
   }
@@ -1664,25 +1688,21 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
   new_version->reset_writing_segment_meta(new_writing_segment.value()->meta());
   new_version->set_next_segment_id(segment_id_allocator_.load());
 
-  auto s = version_manager_->apply(*new_version);
+  auto s = version_manager_->publish(std::move(*new_version));
   if (!s.ok()) {
     new_writing_segment.value()->destroy();
-    return s;
-  }
-
-  s = version_manager_->flush();
-  if (!s.ok()) {
-    new_writing_segment.value()->destroy();
-    auto rollback_status = version_manager_->apply(old_version);
-    CHECK_RETURN_STATUS(rollback_status);
     return s;
   }
 
   schema_ = new_schema;
   writing_segment_ = new_writing_segment.value();
-  s = old_writing_segment->destroy();
-  if (!s.ok()) {
-    LOG_WARN("Failed to retire old writing segment: %s", s.message().c_str());
+  try {
+    s = old_writing_segment->destroy();
+    if (!s.ok()) {
+      LOG_WARN("Failed to retire old writing segment: %s", s.message().c_str());
+    }
+  } catch (const std::bad_alloc &) {
+    // An already-published schema change must survive cleanup failure.
   }
 
   return Status::OK();
@@ -1690,18 +1710,12 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
 
 Status CollectionImpl::switch_to_new_segment_for_writing(
     const CollectionSchema::Ptr &schema) {
-  if (writing_segment_->doc_count() == 0) {
+  if (writing_segment_->doc_count() == 0 && writing_segment_->writable()) {
     return writing_segment_->flush();
   }
 
-  auto s = writing_segment_->dump();
-  CHECK_RETURN_STATUS(s);
-
-  s = segment_manager_->add_segment(writing_segment_);
-  CHECK_RETURN_STATUS(s);
-
-  // when create new segment, segment meta should create a first new block
-  // meta
+  // Create the replacement segment before sealing writing_segment_ so a
+  // creation failure never leaves writing_segment_ sealed.
   auto new_segment = Segment::CreateAndOpen(
       path_, schema == nullptr ? *schema_ : *schema, allocate_segment_id(),
       writing_segment_->meta()->max_doc_id() + 1, id_map_, delete_store_,
@@ -1710,21 +1724,36 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
   if (!new_segment) {
     return new_segment.error();
   }
+  bool published = false;
+  auto cleanup_new_segment = ailego::ScopeGuard::Make([&]() {
+    if (!published) {
+      new_segment.value()->destroy();
+    }
+  });
+
+  if (!writing_segment_->sealed()) {
+    auto s = writing_segment_->dump();
+    CHECK_RETURN_STATUS(s);
+  }
 
   Version version = version_manager_->get_current_version();
-  auto writing_segment_meta = writing_segment_->meta();
-  writing_segment_->remove_writing_forward_block();
-  s = version.add_persisted_segment_meta(writing_segment_meta);
+  auto persisted_meta =
+      std::make_shared<SegmentMeta>(*writing_segment_->meta());
+  persisted_meta->remove_writing_forward_block();
+  auto s = version.add_persisted_segment_meta(persisted_meta);
   CHECK_RETURN_STATUS(s);
 
-  writing_segment_ = new_segment.value();
-  version.reset_writing_segment_meta(writing_segment_->meta());
+  version.reset_writing_segment_meta(new_segment.value()->meta());
   version.set_next_segment_id(segment_id_allocator_.load());
 
-  s = version_manager_->apply(version);
+  s = version_manager_->publish(std::move(version));
   CHECK_RETURN_STATUS(s);
-  s = version_manager_->flush();
+  published = true;
+
+  writing_segment_->remove_writing_forward_block();
+  s = segment_manager_->add_segment(writing_segment_);
   CHECK_RETURN_STATUS(s);
+  writing_segment_ = new_segment.value();
 
   return Status::OK();
 }
@@ -1740,6 +1769,10 @@ Result<WriteResults> CollectionImpl::delete_(
 
   // TODO: The granularity of the write_lock is too coarse.
   std::lock_guard write_lock(write_mtx_);
+  if (!pks.empty() && !writing_segment_->writable()) {
+    auto s = switch_to_new_segment_for_writing();
+    CHECK_RETURN_STATUS_EXPECTED(s);
+  }
   WriteResults results;
   for (auto &&pk : pks) {
     Status s = writing_segment_->Delete(pk);
@@ -1778,6 +1811,10 @@ Status CollectionImpl::delete_by_filter(const std::string &filter) {
 
   // TODO: The granularity of the write_lock is too coarse.
   std::lock_guard write_lock(write_mtx_);
+  if (!ret.value().empty() && !writing_segment_->writable()) {
+    auto s = switch_to_new_segment_for_writing();
+    CHECK_RETURN_STATUS(s);
+  }
   for (auto &doc : ret.value()) {
     Status s = writing_segment_->Delete(doc->doc_id());
     if (!s.ok()) {
@@ -2428,11 +2465,12 @@ Status CollectionImpl::recovery() {
 
   auto segment_metas = v.persisted_segment_metas();
 
-  // Remove crash-leftover segment dirs before opening segments; safe
-  // under the exclusive file lock held above. Read-only opens hold only
-  // a shared lock and must not modify the collection.
+  // Remove crash-leftover segment dirs and DDL-staged column artifacts before
+  // opening segments; safe under the exclusive file lock held above. Read-only
+  // opens hold only a shared lock and must not modify the collection.
   if (!options_.read_only_) {
     cleanup_orphan_segment_dirs(v);
+    cleanup_orphan_column_artifacts(v);
   }
 
   SegmentOptions seg_options;
@@ -2535,6 +2573,10 @@ void CollectionImpl::cleanup_orphan_segment_dirs(const Version &version) {
   // entry while iterating a directory is implementation-defined, and this
   // matches the CleanupDirectory precedent.
   std::vector<std::string> orphan_names;
+  std::vector<std::string> orphan_delete_files;
+  const std::string delete_prefix =
+      std::string(GetFileName(FileID::DELETE_FILE)) + ".";
+  const uint32_t active_delete_suffix = version.delete_snapshot_path_suffix();
   std::error_code ec;
   std::filesystem::directory_iterator it(
       ailego::FileHelper::PathFromUtf8(path_), ec);
@@ -2556,6 +2598,17 @@ void CollectionImpl::cleanup_orphan_segment_dirs(const Version &version) {
       if (parse_segment_id(stem, &segment_id) &&
           (is_tmp || referenced_ids.count(segment_id) == 0)) {
         orphan_names.push_back(name);
+      }
+    } else if (it->is_regular_file(entry_ec) && !entry_ec) {
+      const std::string name =
+          ailego::FileHelper::PathToUtf8(it->path().filename());
+      if (name.size() > delete_prefix.size() &&
+          name.compare(0, delete_prefix.size(), delete_prefix) == 0) {
+        SegmentID suffix = 0;
+        if (parse_segment_id(name.substr(delete_prefix.size()), &suffix) &&
+            suffix != active_delete_suffix) {
+          orphan_delete_files.push_back(name);
+        }
       }
     }
     it.increment(ec);
@@ -2579,6 +2632,188 @@ void CollectionImpl::cleanup_orphan_segment_dirs(const Version &version) {
           "Recovery failed to remove orphan segment directory not referenced "
           "by manifest: path=%s, error=%s",
           orphan_path.c_str(), error.c_str());
+    }
+  }
+  for (const auto &name : orphan_delete_files) {
+    auto orphan_path = ailego::FileHelper::PathJoin(path_, name);
+    if (FileHelper::RemoveFile(orphan_path)) {
+      LOG_WARN(
+          "Recovery removed orphan delete snapshot not referenced by "
+          "manifest: path=%s",
+          orphan_path.c_str());
+    } else {
+      const auto error = ailego::FileHelper::GetLastErrorString();
+      LOG_WARN(
+          "Recovery failed to remove orphan delete snapshot not referenced "
+          "by manifest: path=%s, error=%s",
+          orphan_path.c_str(), error.c_str());
+    }
+  }
+}
+
+// Reclaims DDL-staged column artifacts left behind by an interrupted schema
+// change. Only files carrying a `.ddl.tmp` ownership marker are inspected:
+// artifacts referenced by the active manifest keep their data and drop the
+// stale marker; unreferenced artifacts are removed along with their marker.
+// Must be called with the exclusive collection file lock held before opening
+// segments.
+void CollectionImpl::cleanup_orphan_column_artifacts(const Version &version) {
+  auto parse_block_id = [](const std::string &text, BlockID *id) {
+    if (text.empty() || text.size() > 10) return false;
+    uint64_t value = 0;
+    for (char c : text) {
+      if (c < '0' || c > '9') return false;
+      value = value * 10 + (c - '0');
+    }
+    if (value > std::numeric_limits<BlockID>::max() ||
+        std::to_string(value) != text) {
+      return false;
+    }
+    *id = static_cast<BlockID>(value);
+    return true;
+  };
+
+  struct StagedArtifact {
+    std::string marker_name;
+    std::string artifact_name;
+    BlockType type;
+    BlockID block_id;
+    bool is_dir;
+    bool is_parquet;
+  };
+
+  const std::string marker_suffix(FileHelper::kColumnStageMarkerSuffix);
+  auto parse_artifact = [&](const std::string &marker_name,
+                            StagedArtifact *out) -> bool {
+    if (marker_name.size() <= marker_suffix.size() ||
+        marker_name.compare(marker_name.size() - marker_suffix.size(),
+                            marker_suffix.size(), marker_suffix) != 0) {
+      return false;
+    }
+    const std::string artifact =
+        marker_name.substr(0, marker_name.size() - marker_suffix.size());
+    constexpr char kIndexPrefix[] = "scalar.index.";
+    constexpr char kIndexSuffix[] = ".rocksdb";
+    constexpr char kScalarPrefix[] = "scalar.";
+    constexpr char kParquetSuffix[] = ".parquet";
+    constexpr char kIpcSuffix[] = ".ipc";
+    auto match = [&](const char *prefix, size_t prefix_len, const char *suffix,
+                     size_t suffix_len, BlockType type, bool is_dir,
+                     bool is_parquet) -> bool {
+      if (artifact.size() <= prefix_len + suffix_len ||
+          artifact.compare(0, prefix_len, prefix) != 0 ||
+          artifact.compare(artifact.size() - suffix_len, suffix_len, suffix) !=
+              0) {
+        return false;
+      }
+      BlockID block_id = 0;
+      if (!parse_block_id(
+              artifact.substr(prefix_len,
+                              artifact.size() - prefix_len - suffix_len),
+              &block_id)) {
+        return false;
+      }
+      *out = {marker_name, artifact, type, block_id, is_dir, is_parquet};
+      return true;
+    };
+    return match(kIndexPrefix, sizeof(kIndexPrefix) - 1, kIndexSuffix,
+                 sizeof(kIndexSuffix) - 1, BlockType::SCALAR_INDEX, true,
+                 false) ||
+           match(kScalarPrefix, sizeof(kScalarPrefix) - 1, kParquetSuffix,
+                 sizeof(kParquetSuffix) - 1, BlockType::SCALAR, false, true) ||
+           match(kScalarPrefix, sizeof(kScalarPrefix) - 1, kIpcSuffix,
+                 sizeof(kIpcSuffix) - 1, BlockType::SCALAR, false, false);
+  };
+
+  for (const auto &meta : version.persisted_segment_metas()) {
+    const std::string seg_dir = FileHelper::MakeSegmentPath(path_, meta->id());
+    std::vector<StagedArtifact> staged;
+    std::error_code ec;
+    std::filesystem::directory_iterator it(
+        ailego::FileHelper::PathFromUtf8(seg_dir), ec);
+    std::filesystem::directory_iterator end;
+    while (!ec && it != end) {
+      std::error_code entry_ec;
+      if (it->is_regular_file(entry_ec) && !entry_ec) {
+        StagedArtifact item;
+        if (parse_artifact(
+                ailego::FileHelper::PathToUtf8(it->path().filename()), &item)) {
+          staged.push_back(std::move(item));
+        }
+      }
+      it.increment(ec);
+    }
+    if (ec) {
+      LOG_WARN(
+          "Failed to list segment directory for DDL artifact cleanup: "
+          "path=%s, error=%s",
+          seg_dir.c_str(), ec.message().c_str());
+      continue;
+    }
+
+    const auto &blocks = meta->persisted_blocks();
+    for (const auto &item : staged) {
+      const auto marker_path =
+          ailego::FileHelper::PathJoin(seg_dir, item.marker_name);
+      const auto artifact_path =
+          ailego::FileHelper::PathJoin(seg_dir, item.artifact_name);
+      const bool format_matches = (item.type != BlockType::SCALAR) ||
+                                  (item.is_parquet == !version.enable_mmap());
+      const bool referenced =
+          format_matches &&
+          std::any_of(blocks.begin(), blocks.end(), [&](const auto &block) {
+            return block.type() == item.type && block.id() == item.block_id;
+          });
+      const auto checkpoint_tmp = artifact_path + ".tmp";
+      if (item.type == BlockType::SCALAR_INDEX &&
+          ailego::FileHelper::IsExist(checkpoint_tmp.c_str())) {
+        if (FileHelper::RemoveDirectory(checkpoint_tmp)) {
+          LOG_WARN(
+              "Recovery removed incomplete RocksDB checkpoint directory: "
+              "path=%s",
+              checkpoint_tmp.c_str());
+        } else {
+          const auto error = ailego::FileHelper::GetLastErrorString();
+          LOG_WARN(
+              "Recovery failed to remove incomplete RocksDB checkpoint "
+              "directory: path=%s, error=%s",
+              checkpoint_tmp.c_str(), error.c_str());
+        }
+      }
+      const bool checkpoint_tmp_exists =
+          item.type == BlockType::SCALAR_INDEX &&
+          ailego::FileHelper::IsExist(checkpoint_tmp.c_str());
+      if (referenced) {
+        if (!checkpoint_tmp_exists && !FileHelper::RemoveFile(marker_path)) {
+          LOG_WARN("Recovery failed to remove committed DDL marker: path=%s",
+                   marker_path.c_str());
+        }
+        continue;
+      }
+      if (ailego::FileHelper::IsExist(artifact_path.c_str())) {
+        const bool removed = item.is_dir
+                                 ? FileHelper::RemoveDirectory(artifact_path)
+                                 : FileHelper::RemoveFile(artifact_path);
+        if (removed) {
+          LOG_WARN(
+              "Recovery removed unpublished DDL column artifact not referenced "
+              "by manifest: path=%s",
+              artifact_path.c_str());
+        } else {
+          const auto error = ailego::FileHelper::GetLastErrorString();
+          LOG_WARN(
+              "Recovery failed to remove unpublished DDL column artifact: "
+              "path=%s, error=%s",
+              artifact_path.c_str(), error.c_str());
+        }
+      }
+      if (!ailego::FileHelper::IsExist(artifact_path.c_str()) &&
+          !checkpoint_tmp_exists) {
+        if (!FileHelper::RemoveFile(marker_path)) {
+          LOG_WARN("Recovery failed to remove unpublished DDL marker: path=%s",
+                   marker_path.c_str());
+        }
+      }
     }
   }
 }

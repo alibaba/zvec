@@ -189,6 +189,10 @@ class FtsColumnIndexer {
     return positions_cf_;
   }
 
+  bool is_sealed() const {
+    return cf_dropped_.load(std::memory_order_acquire);
+  }
+
  private:
   // --- Iterator tree construction (search internals) ---
   Result<DocIteratorPtr> build_iterator(const FtsAstNode &node) const;
