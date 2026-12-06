@@ -493,16 +493,12 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
   }
 
   VisitFilter &visit = ctx->visit_filter();
-  CandidateHeap &candidates = ctx->candidates();
+  auto &candidates = ctx->candidates();
 
   candidates.clear();
   visit.clear();
   visit.set_visited(*entry_point);
-  if (!filter(*entry_point)) {
-    topk.emplace(*entry_point, *dist);
-  }
-
-  candidates.emplace(*entry_point, *dist);
+  candidates.try_emplace(*entry_point, *dist, topk, filter);
   while (!candidates.empty() && !ctx->reach_scan_limit()) {
     auto top = candidates.begin();
     node_id_t main_node = top->first;
@@ -596,16 +592,11 @@ void dual_heap_search_neighbors(const EntityType &entity, level_t level,
       node_id_t node = neighbor_ids[i];
       dist_t cur_dist = dists[i];
 
-      if (SearchHeap::admit_candidate(topk, cur_dist)) {
-        candidates.emplace(node, cur_dist);
-        // update entry_point for next level scan
-        if (cur_dist < *dist) {
-          *entry_point = node;
-          *dist = cur_dist;
-        }
-        if (!filter(node)) {
-          topk.emplace(node, cur_dist);
-        }
+      if (candidates.try_emplace(node, cur_dist, topk, filter) &&
+          cur_dist < *dist) {
+        // Update the entry point for the next level.
+        *entry_point = node;
+        *dist = cur_dist;
       }
     }
   }
@@ -685,25 +676,16 @@ void HnswAlgorithm<EntityType>::expand_neighbors_by_group(
     return ctx->group_by()(entity.get_key_typed(id));
   };
 
-  // devide into groups
-  std::map<std::string, TopkHeap> &group_topk_heaps = ctx->group_topk_heaps();
-  group_topk_heaps.clear();
+  auto &group_topk_heaps = ctx->reset_group_topk_heaps();
   ctx->search_heap().for_each([&](node_id_t id, dist_t score) {
-    if (!SearchHeap::is_result(score)) return true;
-    std::string group_id = group_by(id);
-
-    auto &topk_heap = group_topk_heaps[group_id];
-    if (topk_heap.empty()) {
-      topk_heap.limit(ctx->group_topk());
-    }
-    topk_heap.emplace(id, score);
+    group_topk_heaps.emplace(id, score, group_by);
     return true;
   });
 
   // stage 2, expand to reach group num as possible
   if (group_topk_heaps.size() < ctx->group_num()) {
     VisitFilter &visit = ctx->visit_filter();
-    CandidateHeap &candidates = ctx->candidates();
+    auto &candidates = ctx->candidates();
     HnswDistCalculator &dc = ctx->dist_calculator();
 
     std::function<bool(node_id_t)> filter = [](node_id_t) { return false; };
@@ -787,21 +769,11 @@ void HnswAlgorithm<EntityType>::expand_neighbors_by_group(
         node_id_t node = neighbor_ids[i];
         dist_t cur_dist = dists[i];
 
-        if (SearchHeap::is_result(cur_dist) && !filter(node)) {
-          std::string group_id = group_by(node);
-
-          auto &topk_heap = group_topk_heaps[group_id];
-          if (topk_heap.empty()) {
-            topk_heap.limit(ctx->group_topk());
-          }
-          topk_heap.emplace(node, cur_dist);
-
-          if (group_topk_heaps.size() >= ctx->group_num()) {
-            break;
-          }
+        if (group_topk_heaps.emplace(node, cur_dist, group_by, filter) &&
+            group_topk_heaps.size() >= ctx->group_num()) {
+          break;
         }
-
-        SearchHeap::emplace(candidates, node, cur_dist);
+        candidates.emplace(node, cur_dist);
       }
     }
   }

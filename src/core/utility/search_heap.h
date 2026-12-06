@@ -18,6 +18,8 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <map>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -33,10 +35,74 @@ namespace core {
 // Owns the concrete result container selected for one graph search. Backend
 // selection and variant dispatch happen outside the candidate-expansion loop.
 class SearchHeap {
+  using CandidateQueue =
+      ailego::KeyValueHeap<uint32_t, float, std::greater<float>>;
+
  public:
   using TopkHeap = ailego::KeyValueHeap<uint32_t, float>;
-  using CandidateHeap =
-      ailego::KeyValueHeap<uint32_t, float, std::greater<float>>;
+
+  // Only expose insertion paths that preserve the traversal order.
+  class CandidateHeap : private CandidateQueue {
+   public:
+    using CandidateQueue::begin;
+    using CandidateQueue::clear;
+    using CandidateQueue::empty;
+    using CandidateQueue::limit;
+    using CandidateQueue::pop;
+    using CandidateQueue::size;
+
+    void emplace(uint32_t id, float distance) {
+      CandidateQueue::emplace(id, traversal_distance(distance));
+    }
+
+    // Both heaps use the same distance. Filtered nodes can still be expanded.
+    // A full result heap rejects unordered distances with its usual cutoff.
+    template <typename Filter>
+    bool try_emplace(uint32_t id, float distance, TopkHeap &results,
+                     Filter &&filter) {
+      if (!admit_candidate(results, distance)) return false;
+      CandidateQueue::emplace(id, distance);
+      if (!filter(id)) results.emplace(id, distance);
+      return true;
+    }
+  };
+
+  // Own group creation as well as insertion. An empty group would count
+  // against the requested number of groups and stop expansion too early.
+  class GroupTopkHeaps {
+   public:
+    void reset(size_t group_topk) {
+      groups_.clear();
+      group_topk_ = group_topk;
+    }
+
+    size_t size() const {
+      return groups_.size();
+    }
+
+    template <typename GroupBy, typename Filter>
+    bool emplace(uint32_t id, float distance, GroupBy &&group_by,
+                 Filter &&filter) {
+      if (!is_result(distance) || filter(id)) return false;
+      auto it = groups_.try_emplace(group_by(id), group_topk_).first;
+      it->second.emplace(id, distance);
+      return true;
+    }
+
+    template <typename GroupBy>
+    void emplace(uint32_t id, float distance, GroupBy &&group_by) {
+      emplace(id, distance, group_by, [](uint32_t) { return false; });
+    }
+
+    const auto &sorted_groups() {
+      for (auto &group : groups_) group.second.sort();
+      return groups_;
+    }
+
+   private:
+    std::map<std::string, TopkHeap> groups_;
+    size_t group_topk_{0};
+  };
 
   template <typename Heap>
   Heap &select() {
@@ -112,11 +178,6 @@ class SearchHeap {
     dispatch([&](const auto &heap) { visit(heap, limit_, fn); });
   }
 
-  // Traversal-only nodes must not be exported or consume a group quota.
-  static bool is_result(float distance) {
-    return distance <= std::numeric_limits<float>::max();
-  }
-
   // TopkHeap needs a terminal sort; LinearPool and BlockHeap are already
   // sorted. Invalid hits form a suffix, so the common case only needs one
   // check at the end of the requested prefix.
@@ -152,26 +213,26 @@ class SearchHeap {
     return canonical_graph_distance(distance);
   }
 
-  // Dual-heap searches also put filtered nodes into the traversal heap.
-  // Prepare the distance for both heaps before applying the result filter.
-  static bool admit_candidate(const TopkHeap &topk, float &distance) {
-    if (topk.full()) return distance < topk[0].second;
-    distance = traversal_distance(distance);
-    return true;
-  }
-
   template <typename Heap>
   static void emplace(Heap &heap, uint32_t id, float distance) {
     if constexpr (std::is_same_v<Heap, TopkHeap>) {
       if (admit_candidate(heap, distance)) heap.emplace(id, distance);
-    } else if constexpr (std::is_same_v<Heap, CandidateHeap>) {
-      heap.emplace(id, traversal_distance(distance));
     } else {
       heap.push_block(&distance, &id, 1);
     }
   }
 
  private:
+  static bool is_result(float distance) {
+    return distance <= std::numeric_limits<float>::max();
+  }
+
+  static bool admit_candidate(const TopkHeap &topk, float &distance) {
+    if (topk.full()) return distance < topk[0].second;
+    distance = traversal_distance(distance);
+    return true;
+  }
+
   void apply_limit(TopkHeap &heap) const {
     if (limit_ == std::numeric_limits<size_t>::max()) {
       heap.unlimit();

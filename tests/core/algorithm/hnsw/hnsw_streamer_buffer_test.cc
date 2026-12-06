@@ -236,13 +236,13 @@ TEST_F(HnswStreamerTest, NaNEntryCanReachValidNeighborsWithoutBecomingAHit) {
   entity->set_l0_neighbor_cnt(2);
   entity->set_upper_neighbor_cnt(2);
   entity->set_scaling_factor(5);
-  ASSERT_EQ(0, entity->init(3));
+  ASSERT_EQ(0, entity->init(4));
   ASSERT_EQ(0, entity->open(storage, 8UL * 1024 * 1024, false));
 
   // The only way out of node 0 is the upper-layer edge. At level 0 the
   // search encounters the NaN again, this time in a batch with a valid hit.
-  const float values[] = {std::numeric_limits<float>::quiet_NaN(), 2, 1};
-  for (node_id_t id = 0; id < 3; ++id) {
+  const float values[] = {std::numeric_limits<float>::quiet_NaN(), 2, 1, 3};
+  for (node_id_t id = 0; id < 4; ++id) {
     float vector[dim] = {values[id]};
     node_id_t inserted;
     ASSERT_EQ(0,
@@ -294,6 +294,27 @@ TEST_F(HnswStreamerTest, NaNEntryCanReachValidNeighborsWithoutBecomingAHit) {
     ctx.topk_to_result();
     EXPECT_TRUE(ctx.group_result().empty());
   }
+
+  // With ef=2 the initial pool retains nodes 1 and 2 in the same group.
+  // Group expansion can reach the other group only via 1 -> 0 (NaN) -> 3.
+  ASSERT_EQ(0, entity->update_neighbors(0, 0, {{3, 0.0f}}));
+  HnswContext ctx(dim, metric, entity);
+  ctx.set_max_scan_num(16);
+  ASSERT_EQ(0, ctx.init(HnswContext::kSearcherContext));
+  ctx.set_ef(2);
+  ctx.set_group_params(2, 1);
+  ctx.set_group_by([](uint64_t key) {
+    EXPECT_NE(100U, key);
+    return key == 103 ? "second" : "first";
+  });
+  ctx.resize_results(1);
+  float query[dim] = {};
+  ctx.reset_query_raw(query, *index_meta_ptr_);
+  ASSERT_EQ(0, algorithm.search(&ctx));
+  ctx.topk_to_result();
+  ASSERT_EQ(2U, ctx.group_result().size());
+  ASSERT_EQ(1U, ctx.group_result()[1].docs().size());
+  EXPECT_EQ(103U, ctx.group_result()[1].docs()[0].key());
   ASSERT_EQ(0, entity->close());
   ASSERT_EQ(0, storage->close());
 }

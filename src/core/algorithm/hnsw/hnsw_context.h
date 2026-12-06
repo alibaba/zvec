@@ -251,16 +251,9 @@ class HnswContext : public IndexContext {
 
     std::vector<std::pair<std::string, TopkHeap>> group_topk_list;
     std::vector<std::pair<std::string, float>> best_score_in_groups;
-    for (auto itr = group_topk_heaps_.begin(); itr != group_topk_heaps_.end();
-         itr++) {
-      const std::string &group_id = (*itr).first;
-      auto &heap = (*itr).second;
-      heap.sort();
-
-      if (heap.size() > 0) {
-        float best_score = heap[0].second;
-        best_score_in_groups.push_back(std::make_pair(group_id, best_score));
-      }
+    const auto &groups = group_topk_heaps_.sorted_groups();
+    for (const auto &[group_id, heap] : groups) {
+      best_score_in_groups.emplace_back(group_id, heap[0].second);
     }
 
     std::sort(best_score_in_groups.begin(), best_score_in_groups.end(),
@@ -274,8 +267,7 @@ class HnswContext : public IndexContext {
          ++i) {
       const std::string &group_id = best_score_in_groups[i].first;
 
-      group_topk_list.emplace_back(
-          std::make_pair(group_id, group_topk_heaps_[group_id]));
+      group_topk_list.emplace_back(group_id, groups.at(group_id));
     }
 
     group_results_[idx].resize(group_topk_list.size());
@@ -436,7 +428,7 @@ class HnswContext : public IndexContext {
     return visit_filter_;
   }
 
-  inline CandidateHeap &candidates() {
+  inline SearchHeap::CandidateHeap &candidates() {
     return candidates_;
   }
 
@@ -525,7 +517,8 @@ class HnswContext : public IndexContext {
     dc_.set_provider(nullptr);
   }
 
-  inline std::map<std::string, TopkHeap> &group_topk_heaps() {
+  inline SearchHeap::GroupTopkHeaps &reset_group_topk_heaps() {
+    group_topk_heaps_.reset(group_topk_);
     return group_topk_heaps_;
   }
 
@@ -680,7 +673,7 @@ class HnswContext : public IndexContext {
   void set_group_params(uint32_t group_num, uint32_t group_topk) override {
     group_num_ = group_num;
     group_topk_ = group_topk;
-    group_topk_heaps_.clear();
+    group_topk_heaps_.reset(group_topk);
 
     set_topk(group_topk_ * group_num_);
   }
@@ -728,13 +721,13 @@ class HnswContext : public IndexContext {
   std::vector<IndexStorage::MemoryBlock> prune_blocks_{};
   std::vector<size_t> prune_selected_indices_{};
   std::vector<TopkHeap> level_topks_{};
-  CandidateHeap candidates_{};
+  SearchHeap::CandidateHeap candidates_{};
   VisitFilter visit_filter_{};
   uint32_t bruteforce_threshold_{};
   bool fetch_vector_{false};
 
   uint32_t group_num_{0};
-  std::map<std::string, TopkHeap> group_topk_heaps_{};
+  SearchHeap::GroupTopkHeaps group_topk_heaps_{};
 
   uint32_t type_{kUnknownContext};
   //! debug stats info

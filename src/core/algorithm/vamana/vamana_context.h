@@ -156,7 +156,7 @@ class VamanaContext : public IndexContext {
   inline VisitFilter &visit_filter() {
     return visit_filter_;
   }
-  inline CandidateHeap &candidates() {
+  inline SearchHeap::CandidateHeap &candidates() {
     return candidates_;
   }
 
@@ -387,7 +387,7 @@ class VamanaContext : public IndexContext {
   std::vector<IndexDocumentList> results_{};
   SearchHeap search_heap_{};
   TopkHeap update_heap_{};
-  CandidateHeap candidates_{};
+  SearchHeap::CandidateHeap candidates_{};
   VisitFilter visit_filter_{};
   uint32_t bruteforce_threshold_{};
   bool fetch_vector_{false};
