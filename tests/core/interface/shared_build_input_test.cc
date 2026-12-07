@@ -4971,15 +4971,15 @@ TEST_F(SharedBuildInputTest,
 #endif
 
 TEST_F(SharedBuildInputTest,
-       IvfMmapSparseToBitmapPromotionFallsBackUnderTightBudget) {
+       IvfMmapChunkedFilterPromotionSucceedsUnderTightBudget) {
   using namespace core_interface;
   constexpr auto mmap = StorageOptions::StorageType::kMMAP;
   constexpr size_t kDimension = 4;
   constexpr uint32_t kTotalCount = 262144;
-  // 262,144 rows -> 4,096 bitmap words (32,768 B), sparse_promote_limit = 1,024
-  // (8,192 B). Holding both simultaneously needs 40,960 B > 39,500 B.
+  // A flat 262,144-bit bitmap is 32,768 B; chunked per-block sparse->bitmap
+  // promotion must keep peak dual-representation memory well inside 39,500 B
+  // across sparse, mixed, and full-bitmap kept counts.
   constexpr size_t kRemainingBudget = 39500;
-  constexpr uint32_t kStride = 255;
 
   auto make_row = [](uint32_t id) {
     std::array<float, kDimension> row;
@@ -5014,17 +5014,34 @@ TEST_F(SharedBuildInputTest,
                        .with_n_iters(2)
                        .build();
 
-  for (uint32_t kept_count : {1024u, 1025u}) {
-    SCOPED_TRACE(kept_count);
-    ASSERT_LT(kept_count * kStride, kTotalCount);
+  struct CaseSpec {
+    const char *tag;
+    uint32_t kept_count;
+    uint32_t stride;
+  };
+  const std::vector<CaseSpec> cases = {
+      {"spread_1025", 1025u, kTotalCount / 1025u},
+      {"spread_2048", 2048u, kTotalCount / 2048u},
+      {"spread_2049", 2049u, kTotalCount / 2049u},
+      {"spread_8192", 8192u, kTotalCount / 8192u},
+      // 1,024 kept per 16,384-row chunk forces every chunk to promote to bitmap.
+      {"all_bitmap_16384", 16384u, kTotalCount / 16384u},
+      // First 8,192 rows kept (chunk 0 bitmap, remaining chunks empty sparse).
+      {"clustered_8192", 8192u, 1u},
+  };
+
+  for (const auto &c : cases) {
+    SCOPED_TRACE(c.tag);
+    ASSERT_LE(static_cast<uint64_t>(c.kept_count - 1) * c.stride,
+              static_cast<uint64_t>(kTotalCount - 1));
     const auto dst_path =
-        directory_ / ("sparse_promote_" + std::to_string(kept_count) + ".ivf");
+        directory_ / (std::string("chunked_filter_") + c.tag + ".ivf");
     std::atomic<uint64_t> filter_calls{0};
     IndexFilter filter;
-    filter.set([&, kept_count](uint64_t key) {
+    filter.set([&, kept_count = c.kept_count, stride = c.stride](uint64_t key) {
       filter_calls.fetch_add(1, std::memory_order_relaxed);
-      return !(key < static_cast<uint64_t>(kept_count) * kStride &&
-               (key % kStride) == 0);
+      return !(key < static_cast<uint64_t>(kept_count) * stride &&
+               (key % stride) == 0);
     });
 
     {
@@ -5040,7 +5057,7 @@ TEST_F(SharedBuildInputTest,
                                 {mmap, true}));
       ASSERT_EQ(0, target->merge({source}, filter));
       EXPECT_TRUE(target->is_trained());
-      ASSERT_EQ(kept_count, target->get_doc_count());
+      ASSERT_EQ(c.kept_count, target->get_doc_count());
       ASSERT_EQ(0, target->close());
     }
     EXPECT_EQ(kTotalCount, filter_calls.load());
@@ -5049,11 +5066,11 @@ TEST_F(SharedBuildInputTest,
     ASSERT_NE(nullptr, reopened);
     ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(dst_path),
                                 {mmap, false, true}));
-    ASSERT_EQ(kept_count, reopened->get_doc_count());
-    for (uint32_t i = 0; i < kept_count; ++i) {
+    ASSERT_EQ(c.kept_count, reopened->get_doc_count());
+    for (uint32_t i = 0; i < c.kept_count; ++i) {
       VectorDataBuffer fetched;
       ASSERT_EQ(0, reopened->fetch(i, &fetched)) << "out_id=" << i;
-      const auto expected = make_row(i * kStride);
+      const auto expected = make_row(i * c.stride);
       EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
                             sizeof(expected)),
                 std::get<DenseVectorBuffer>(fetched.vector_buffer).data)

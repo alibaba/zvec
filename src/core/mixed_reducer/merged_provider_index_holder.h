@@ -58,15 +58,29 @@ class MergedProviderIndexHolder final : public IndexHolder,
     // Decode with the quantizer (preferred) or the legacy reformer.
     bool need_revert{false};
 
+    struct FilterChunk {
+      ailego::BudgetedVector<uint16_t> sparse{};
+      ailego::BudgetedVector<uint64_t> bits{};
+      // Inclusive running count of kept rows across chunks [0..chunk_index].
+      size_t cumulative_kept{0};
+      bool use_bits{false};
+
+      FilterChunk() = default;
+      FilterChunk(const FilterChunk &) = default;
+      FilterChunk &operator=(const FilterChunk &) = default;
+      FilterChunk(FilterChunk &&) noexcept = default;
+      FilterChunk &operator=(FilterChunk &&) noexcept = default;
+    };
+
     // Filled by init() and consumed by each merged iterator.
     uint64_t logical_id_base{0};
     size_t provider_count{0};
     size_t iterated_count{0};
-    ailego::BudgetedVector<uint64_t> keep_bits{};
-    // Compact list of kept ordinals used until the kept fraction crosses the
-    // bitmap break-even point, avoiding upfront full-source bitmap allocation.
-    ailego::BudgetedVector<size_t> kept_ordinals{};
-    bool use_keep_bits{false};
+    // Per-chunk filter decisions. Each chunk starts as a sorted uint16_t sparse
+    // offset list and independently promotes to a bounded bitmap once dense,
+    // keeping transient dual-representation memory bounded to a single chunk.
+    ailego::BudgetedVector<FilterChunk> filter_chunks{};
+    bool has_bitmap_chunk{false};
     // Exclusive merged end. Consecutive keys use the unfiltered rank.
     size_t output_end{0};
     bool consecutive_keys{false};
