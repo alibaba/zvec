@@ -5078,6 +5078,64 @@ TEST_F(SharedBuildInputTest,
     }
     ASSERT_EQ(0, reopened->close());
   }
+  // Also verify tight 5,000 B budget on 262,144 rows keeping first 513 rows
+  // (and 513 spread rows), ensuring flat sparse doubling does not exhaust the
+  // 5,000 B budget at item #257 before switching to non-empty chunks.
+  {
+    constexpr size_t kFiveKbBudget = 5000;
+    const std::vector<CaseSpec> five_kb_cases = {
+        {"first_513_5kb", 513u, 1u},
+        {"spread_513_5kb", 513u, kTotalCount / 513u},
+    };
+    for (const auto &c : five_kb_cases) {
+      SCOPED_TRACE(c.tag);
+      const auto dst_path =
+          directory_ / (std::string("chunked_filter_") + c.tag + ".ivf");
+      std::atomic<uint64_t> filter_calls{0};
+      IndexFilter filter;
+      filter.set(
+          [&, kept_count = c.kept_count, stride = c.stride](uint64_t key) {
+            filter_calls.fetch_add(1, std::memory_order_relaxed);
+            return !(key < static_cast<uint64_t>(kept_count) * stride &&
+                     (key % stride) == 0);
+          });
+
+      {
+        auto &pool = ailego::MemoryLimitPool::get_instance();
+        ASSERT_GT(pool.capacity(), pool.used() + kFiveKbBudget);
+        ailego::MemoryReservation filler;
+        ASSERT_NO_THROW(
+            filler.add(pool.capacity() - pool.used() - kFiveKbBudget));
+
+        auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+        ASSERT_NE(nullptr, target);
+        ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(dst_path),
+                                  {mmap, true}));
+        ASSERT_EQ(0, target->merge({source}, filter))
+            << "filter_calls=" << filter_calls.load();
+        EXPECT_TRUE(target->is_trained());
+        ASSERT_EQ(c.kept_count, target->get_doc_count());
+        ASSERT_EQ(0, target->close());
+      }
+      EXPECT_EQ(kTotalCount, filter_calls.load());
+
+      auto reopened = IndexFactory::CreateAndInitIndex(*ivf_param);
+      ASSERT_NE(nullptr, reopened);
+      ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(dst_path),
+                                  {mmap, false, true}));
+      ASSERT_EQ(c.kept_count, reopened->get_doc_count());
+      for (uint32_t i = 0; i < c.kept_count; ++i) {
+        VectorDataBuffer fetched;
+        ASSERT_EQ(0, reopened->fetch(i, &fetched)) << "out_id=" << i;
+        const auto expected = make_row(i * c.stride);
+        EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                              sizeof(expected)),
+                  std::get<DenseVectorBuffer>(fetched.vector_buffer).data)
+            << "out_id=" << i;
+      }
+      ASSERT_EQ(0, reopened->close());
+    }
+  }
   ASSERT_EQ(0, source->close());
 }
 

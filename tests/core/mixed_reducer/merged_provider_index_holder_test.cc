@@ -1913,7 +1913,7 @@ TEST(MergedProviderIndexHolderTest,
 TEST(MergedProviderIndexHolderTest,
      HighFilterRateSkipsEmptyChunkEntriesAtMultiMillionScale) {
   static constexpr size_t kTotalCount = 2621440;  // 2.62M rows (80 chunks).
-  static constexpr size_t kTightBudget = 12000;   // Tighter than 80/160 chunks.
+  static constexpr size_t kTightBudget = 5000;    // Tighter than 80/160 chunks.
 
   class SyntheticProvider final : public IndexProvider {
    public:

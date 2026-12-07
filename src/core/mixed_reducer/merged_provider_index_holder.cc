@@ -52,10 +52,13 @@ namespace {
 
 constexpr size_t kBitsPerWord = sizeof(uint64_t) * 8;
 constexpr size_t kRankGroupSize = 256;
-constexpr size_t kFilterChunkOrdinals = 32768;
+constexpr size_t kFilterChunkOrdinals = 16384;
 constexpr size_t kGroupsPerChunk = kFilterChunkOrdinals / kRankGroupSize;
 constexpr size_t kWordsPerGroup = kRankGroupSize / kBitsPerWord;
-constexpr size_t kFlatSparseThreshold = 512;
+// Keep up to 128 ordinals (1,024 B steady, 1,536 B peak) in a flat list before
+// switching to non-empty chunks, avoiding both empty-chunk directories on large
+// high-filter inputs and large flat-vector doubling spikes under tight budgets.
+constexpr size_t kFlatSparseThreshold = 128;
 
 static_assert(kFilterChunkOrdinals <=
               static_cast<size_t>(std::numeric_limits<uint16_t>::max()) + 1);
@@ -522,7 +525,29 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map) {
       total_groups > map.kept_per_group.max_size()) {
     return IndexError_Overflow;
   }
-  if (total_keys > 0) map.keys.reserve(total_keys);
+  if (total_keys > 0) {
+    bool all_key_slices_consecutive = true;
+    for (size_t i = 0; i < sources_.size(); ++i) {
+      if (map.sources[i].use_keys && !sources_[i].consecutive_keys) {
+        all_key_slices_consecutive = false;
+        break;
+      }
+    }
+    try {
+      map.keys.reserve(total_keys);
+    } catch (const std::bad_alloc &) {
+      if (!all_key_slices_consecutive) {
+        throw;
+      }
+      // Consecutive-key sources can resolve ranks directly via filter_chunks
+      // without the optional per-row key table.
+      for (auto &slice : map.sources) {
+        slice.use_keys = false;
+        slice.key_offset = 0;
+      }
+      total_keys = 0;
+    }
+  }
   if (total_groups > 0) {
     try {
       map.kept_per_group.reserve(total_groups);
@@ -779,7 +804,7 @@ int MergedProviderIndexHolder::create_ordinal_reader(
 }
 
 int MergedProviderIndexHolder::retain_stable_data(
-    std::shared_ptr<const void> *lifetime) {
+    std::shared_ptr<const void> *lifetime) try {
   if (!lifetime || !initialized_) return IndexError_InvalidArgument;
   if (status() != 0) return status();
   for (const auto &source : sources_) {
@@ -812,6 +837,8 @@ int MergedProviderIndexHolder::retain_stable_data(
   }
   *lifetime = std::move(owners);
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int MergedProviderIndexHolder::validate_stable_data(bool check_layout) {
@@ -965,9 +992,10 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
       active_chunk_bitmap_words = chunk_ordinals / kBitsPerWord +
                                   (chunk_ordinals % kBitsPerWord != 0);
       // Promote once packed uint16_t offsets reach 1/4 of the chunk's bitmap
-      // bytes (at most 1,024 B for a 4,096 B chunk bitmap), capping transient
-      // dual-representation overlap to one chunk.
-      active_chunk_sparse_limit = active_chunk_bitmap_words;
+      // bytes (512 B for a 2,048 B chunk bitmap), capping transient
+      // dual-representation overlap to 512 B + 2,048 B = 2,560 B.
+      active_chunk_sparse_limit =
+          std::max<size_t>(16, active_chunk_bitmap_words);
       active_chunk_promote_blocked = false;
     };
 
