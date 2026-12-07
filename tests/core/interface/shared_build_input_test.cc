@@ -57,6 +57,9 @@ namespace core_interface::testing {
 int &open_session_alloc_failures();
 int &buffered_ordinal_read_skip();
 int &buffered_ordinal_read_failures();
+int &builder_reset_skip();
+int &builder_reset_failures();
+int &post_publish_open_failures();
 }  // namespace core_interface::testing
 
 namespace {
@@ -3470,6 +3473,157 @@ TEST_F(SharedBuildInputTest, IvfMmapMergeHighFilterRateUnderTightBudget) {
   }
 
   ASSERT_EQ(0, source->close());
+}
+
+TEST_F(SharedBuildInputTest,
+       PublishCommitsDumpedStageWithoutResettingBuilderBeforeReopen) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr size_t kDimension = 16;
+  constexpr uint32_t kCount = 32;
+
+  struct ResetFaultGuard {
+    ~ResetFaultGuard() {
+      core_interface::testing::builder_reset_skip() = 0;
+      core_interface::testing::builder_reset_failures() = 0;
+      core_interface::testing::post_publish_open_failures() = 0;
+    }
+  } reset_faults;
+
+  auto make_row = [](uint32_t id, float base) {
+    std::array<float, kDimension> row;
+    for (size_t d = 0; d < kDimension; ++d) {
+      row[d] = base + static_cast<float>(id) * 0.5F +
+               static_cast<float>(d) * 0.125F;
+    }
+    return row;
+  };
+
+  auto flat_param = FlatIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_dimension(kDimension)
+                        .build();
+
+  struct TargetSpec {
+    const char *name;
+    const char *dump_log;
+    BaseIndexParam::Pointer param;
+  };
+  std::vector<TargetSpec> specs;
+  specs.push_back({"ivf", "Begin IVFBuilder::dump",
+                   IVFIndexParamBuilder()
+                       .with_data_type(DataType::DT_FP32)
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_dimension(kDimension)
+                       .with_n_list(2)
+                       .build()});
+#if DISKANN_SUPPORTED
+  specs.push_back({"diskann", "Begin DiskAnnBuilder::dump",
+                   DiskAnnIndexParamBuilder()
+                       .with_data_type(DataType::DT_FP32)
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_dimension(kDimension)
+                       .with_max_degree(8)
+                       .with_list_size(16)
+                       .with_pq_chunk_num(4)
+                       .build()});
+#endif
+
+  ScopedLogCapture logs;
+  for (const auto &spec : specs) {
+    for (auto storage_type : {mmap, bp}) {
+      SCOPED_TRACE(spec.name);
+      SCOPED_TRACE(storage_type == mmap ? "mmap" : "buffer_pool");
+      const std::string tag =
+          std::string(spec.name) + (storage_type == mmap ? "_mmap" : "_bp");
+
+      const auto src_path = directory_ / ("commit_src_" + tag + ".flat");
+      auto source = IndexFactory::CreateAndInitIndex(*flat_param);
+      ASSERT_NE(nullptr, source);
+      ASSERT_EQ(0, source->open(ailego::FileHelper::PathToUtf8(src_path),
+                                {mmap, true}));
+      for (uint32_t id = 0; id < kCount; ++id) {
+        const auto row = make_row(id, 100.0F);
+        ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
+      }
+      ASSERT_EQ(0, source->train());
+
+      const auto target_path = directory_ / ("commit_dst_" + tag);
+      auto target = IndexFactory::CreateAndInitIndex(*spec.param);
+      ASSERT_NE(nullptr, target);
+      ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(target_path),
+                                {storage_type, true}));
+
+      // Allow the pre-merge reset_builder() (skip=1), then arm a fault that
+      // fails if dump_and_open() initializes a fresh builder after publishing
+      // and before reopening. Also inject a one-shot reopen failure.
+      logs.clear();
+      core_interface::testing::builder_reset_skip() = 1;
+      core_interface::testing::builder_reset_failures() = 1;
+      core_interface::testing::post_publish_open_failures() = 1;
+
+      EXPECT_EQ(core::IndexError_NoMemory, target->merge({source}, {}));
+      EXPECT_FALSE(target->is_trained());
+      EXPECT_TRUE(fs::exists(target_path));
+      EXPECT_TRUE(logs.contains(spec.dump_log));
+
+      // On the old implementation, dump_and_open() called reset_builder() right
+      // after PublishDumpedIndex() and before storage_->open(), consuming
+      // builder_reset_failures (0) and never reaching post_publish_open_failures
+      // (still 1) or kDumped.
+      EXPECT_EQ(0, core_interface::testing::builder_reset_skip());
+      EXPECT_EQ(1, core_interface::testing::builder_reset_failures());
+      EXPECT_EQ(0, core_interface::testing::post_publish_open_failures());
+
+      // Close the merge source so any re-dump attempt would fail with NoReady.
+      ASSERT_EQ(0, source->close());
+
+      // Retry train() with builder_reset_failures still armed: must only reopen
+      // the already-published file without dumping or initializing a builder.
+      logs.clear();
+      ASSERT_EQ(0, target->train());
+      EXPECT_TRUE(target->is_trained());
+      EXPECT_FALSE(logs.contains(spec.dump_log));
+      EXPECT_EQ(1, core_interface::testing::builder_reset_failures());
+      core_interface::testing::builder_reset_failures() = 0;
+
+      ASSERT_EQ(kCount, target->get_doc_count());
+      for (uint32_t id : {0u, kCount / 2, kCount - 1}) {
+        VectorDataBuffer fetched;
+        ASSERT_EQ(0, target->fetch(id, &fetched)) << "doc_id=" << id;
+        const auto row = make_row(id, 100.0F);
+        EXPECT_EQ(std::string(reinterpret_cast<const char *>(row.data()),
+                              sizeof(row)),
+                  std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+      }
+      ASSERT_EQ(0, target->close());
+
+      // Verify a subsequent fresh build on the same Index object lazily
+      // creates a new builder and succeeds.
+      const auto next_path = directory_ / ("commit_next_" + tag);
+      ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(next_path),
+                                {storage_type, true}));
+      for (uint32_t id = 0; id < kCount; ++id) {
+        const auto row = make_row(id, 200.0F);
+        ASSERT_EQ(0, target->add(VectorData{DenseVector{row.data()}}, id));
+      }
+      ASSERT_EQ(0, target->train());
+      EXPECT_TRUE(target->is_trained());
+      ASSERT_EQ(kCount, target->get_doc_count());
+      {
+        VectorDataBuffer fetched;
+        ASSERT_EQ(0, target->fetch(0u, &fetched));
+        const auto row = make_row(0u, 200.0F);
+        EXPECT_EQ(std::string(reinterpret_cast<const char *>(row.data()),
+                              sizeof(row)),
+                  std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+      }
+      ASSERT_EQ(0, target->close());
+    }
+  }
 }
 
 }  // namespace

@@ -370,6 +370,14 @@ int IVFIndex::train() try {
 }
 
 int IVFIndex::reset_builder() {
+  if (int &remaining = testing::builder_reset_failures(); remaining > 0) {
+    if (int &skip = testing::builder_reset_skip(); skip > 0) {
+      --skip;
+    } else {
+      --remaining;
+      return core::IndexError_NoMemory;
+    }
+  }
   auto next_builder = core::IndexFactory::CreateBuilder("IVFBuilder");
   if (!next_builder) {
     return core::IndexError_NoExist;
@@ -411,13 +419,11 @@ int IVFIndex::dump_and_open() {
       return ret;
     }
 
-    // Release the full builder state before opening the persisted index.
-    // If opening fails, retry only open: the replacement builder is empty.
-    ret = reset_builder();
-    if (ret != 0) {
-      return ret;
-    }
+    // The new index is now published on disk. Advance to kDumped and release
+    // the built state immediately; a fresh builder is created only when a
+    // subsequent build or merge actually starts.
     build_stage_ = BuildStage::kDumped;
+    builder_.reset();
   } else if (build_stage_ != BuildStage::kDumped) {
     return core::IndexError_NoReady;
   }
@@ -428,6 +434,10 @@ int IVFIndex::dump_and_open() {
       storage_->close();
     }
   });
+  if (int &remaining = testing::post_publish_open_failures(); remaining > 0) {
+    --remaining;
+    return core::IndexError_NoMemory;
+  }
   int ret = storage_->open(file_path_, false);
   if (ret != 0) {
     LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path_.c_str(),

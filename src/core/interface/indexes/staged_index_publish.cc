@@ -27,6 +27,23 @@
 
 namespace zvec::core_interface {
 
+namespace testing {
+int &builder_reset_skip() {
+  thread_local int skip = 0;
+  return skip;
+}
+
+int &builder_reset_failures() {
+  thread_local int remaining = 0;
+  return remaining;
+}
+
+int &post_publish_open_failures() {
+  thread_local int remaining = 0;
+  return remaining;
+}
+}  // namespace testing
+
 namespace {
 
 namespace fs = std::filesystem;

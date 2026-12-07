@@ -19,6 +19,12 @@
 
 namespace zvec::core_interface {
 
+namespace testing {
+int &builder_reset_skip();
+int &builder_reset_failures();
+int &post_publish_open_failures();
+}  // namespace testing
+
 // Publish an index dump to target_path:
 // - If the resolved target (after following symlinks) does not exist, or if
 //   dump() no longer reads an external paged input / borrowed merge source,

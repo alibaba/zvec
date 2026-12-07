@@ -330,6 +330,14 @@ int DiskAnnIndex::train() try {
 }
 
 int DiskAnnIndex::reset_builder() {
+  if (int &remaining = testing::builder_reset_failures(); remaining > 0) {
+    if (int &skip = testing::builder_reset_skip(); skip > 0) {
+      --skip;
+    } else {
+      --remaining;
+      return core::IndexError_NoMemory;
+    }
+  }
   auto next = core::IndexFactory::CreateBuilder("DiskAnnBuilder");
   if (!next) return core::IndexError_NoExist;
   int ret = next->init(converter_ ? converter_->meta() : proxima_index_meta_,
@@ -358,9 +366,11 @@ int DiskAnnIndex::dump_and_open() {
           return 0;
         });
     if (ret != 0) return ret;
-    ret = reset_builder();
-    if (ret != 0) return ret;
+    // The new index is now published on disk. Advance to kDumped and release
+    // the built state immediately; a fresh builder is created only when a
+    // subsequent build or merge actually starts.
     build_stage_ = BuildStage::kDumped;
+    builder_.reset();
   } else if (build_stage_ != BuildStage::kDumped) {
     return core::IndexError_NoReady;
   }
@@ -370,6 +380,10 @@ int DiskAnnIndex::dump_and_open() {
       storage_->close();
     }
   });
+  if (int &remaining = testing::post_publish_open_failures(); remaining > 0) {
+    --remaining;
+    return core::IndexError_NoMemory;
+  }
   int ret = storage_->open(file_path_, false);
   if (ret != 0) return ret;
   if (!streamer_) return core::IndexError_NoReady;
