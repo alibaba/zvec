@@ -109,11 +109,10 @@ int HnswAlgorithm<EntityType>::search(HnswContext *ctx) const {
 
   const uint32_t capacity = std::max(ctx->topk(), ctx->ef());
   if (!ctx->filter().is_valid()) {
-    ctx->search_heap().reset_pool(capacity, entity_.max_degree(0));
-    const int ret = dispatch_search_neighbors(entry_point, dist, ctx);
+    const int ret = dispatch_search_neighbors(entry_point, dist, capacity, ctx);
     if (ailego_unlikely(ret != 0)) return ret;
   } else {
-    auto &topk = ctx->search_heap().reset<TopkHeap>(capacity);
+    auto &topk = ctx->search_result().reset_topk(capacity);
     search_neighbors(0, &entry_point, &dist, topk, ctx);
   }
 
@@ -639,27 +638,25 @@ void HnswAlgorithm<EntityType>::search_neighbors(level_t level,
 
 template <typename EntityType>
 int HnswAlgorithm<EntityType>::dispatch_search_neighbors(
-    node_id_t entry_point, dist_t entry_dist, HnswContext *ctx) const {
+    node_id_t entry_point, dist_t entry_dist, uint32_t capacity,
+    HnswContext *ctx) const {
   const auto &entity = static_cast<const EntityType &>(ctx->get_entity());
   const size_t vector_lines = ailego_cache_line_count(entity.vector_size());
   const uint32_t prefetch_lines =
       ctx->pl() > 0 ? std::min<size_t>(ctx->pl(), vector_lines) : vector_lines;
-  const bool dispatched =
-      dispatch_visit_filter(ctx->visit_filter(), [&](auto visit) {
-        visit.clear();
-        ctx->search_heap().dispatch([&](auto &pool) {
-          using Heap = std::decay_t<decltype(pool)>;
-          if constexpr (!std::is_same_v<Heap, TopkHeap>) {
-            if constexpr (std::is_same_v<MemBlockType, MmapMemoryBlock>) {
-              fast_search_neighbors(
-                  entity, pool, visit, ctx->dist_calculator(), ctx, entry_point,
-                  entry_dist, prefetch_lines, ctx->po(),
-                  read_only_ ? nullptr : lock_pool_.data(), kLockMask);
-            } else {
-              fast_search_neighbors_buffer(
-                  entity, pool, visit, ctx->dist_calculator(), ctx, entry_point,
-                  entry_dist, prefetch_lines, ctx->po());
-            }
+  const bool dispatched = ctx->search_result().reset_pool(
+      capacity, entity_.max_degree(0), [&](auto &pool) {
+        return dispatch_visit_filter(ctx->visit_filter(), [&](auto visit) {
+          visit.clear();
+          if constexpr (std::is_same_v<MemBlockType, MmapMemoryBlock>) {
+            fast_search_neighbors(
+                entity, pool, visit, ctx->dist_calculator(), ctx, entry_point,
+                entry_dist, prefetch_lines, ctx->po(),
+                read_only_ ? nullptr : lock_pool_.data(), kLockMask);
+          } else {
+            fast_search_neighbors_buffer(
+                entity, pool, visit, ctx->dist_calculator(), ctx, entry_point,
+                entry_dist, prefetch_lines, ctx->po());
           }
         });
       });
@@ -685,7 +682,7 @@ void HnswAlgorithm<EntityType>::expand_neighbors_by_group(
 
   // devide into groups
   std::map<std::string, TopkHeap> &group_topk_heaps = ctx->group_topk_heaps();
-  ctx->search_heap().for_each([&](node_id_t id, dist_t score) {
+  ctx->search_result().for_each([&](node_id_t id, dist_t score) {
     std::string group_id = group_by(id);
 
     auto &topk_heap = group_topk_heaps[group_id];
@@ -712,7 +709,7 @@ void HnswAlgorithm<EntityType>::expand_neighbors_by_group(
     // refill to get enough groups
     candidates.clear();
     visit.clear();
-    ctx->search_heap().for_each([&](node_id_t id, dist_t score) {
+    ctx->search_result().for_each([&](node_id_t id, dist_t score) {
       visit.set_visited(id);
       candidates.emplace(id, score);
       return true;

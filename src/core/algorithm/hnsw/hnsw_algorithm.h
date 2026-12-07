@@ -125,10 +125,10 @@ class HnswAlgorithm : public HnswAlgorithmBase {
   int finish_insertion(HnswContext::PendingInsertion &insertion,
                        HnswContext *ctx);
 
-  //! Dispatch the prepared level-0 pool and visit-filter view to the concrete
+  //! Select the level-0 pool and visit-filter view once before entering the
   //! mmap/contiguous or page-pinned BufferStorage search kernel.
   int dispatch_search_neighbors(node_id_t entry_point, dist_t entry_dist,
-                                HnswContext *ctx) const;
+                                uint32_t capacity, HnswContext *ctx) const;
 
   //! Search with the fallback CandidateHeap + TopkHeap implementation used by
   //! add_node, filtered queries, and upper levels for every backend.

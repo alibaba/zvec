@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -20,7 +21,7 @@
 #include <zvec/ailego/internal/platform.h>
 
 namespace zvec {
-namespace core {
+namespace turbo {
 
 // BlockHeap is a block-insert optimized alternative to LinearPool for graph
 // search. It receives candidates in batches (push_block) and maintains a
@@ -113,6 +114,15 @@ struct BlockHeap {
     return data_[i].second;
   }
 
+  template <typename Fn>
+  void for_each_sorted(size_t count, Fn &&fn) const {
+    const size_t end = (std::min)(count, static_cast<size_t>(size()));
+    for (size_t i = 0; i < end; ++i) {
+      const auto index = static_cast<int32_t>(i);
+      if (!fn(id(index), dist(index))) break;
+    }
+  }
+
   // Internal check-bit helpers (high bit marks a popped entry).
   static constexpr uint32_t kCheckedBit = 0x80000000u;
   static constexpr uint32_t kIdMask = 0x7FFFFFFFu;
@@ -135,5 +145,5 @@ struct BlockHeap {
   size_t cur_{0};
 };
 
-}  // namespace core
+}  // namespace turbo
 }  // namespace zvec

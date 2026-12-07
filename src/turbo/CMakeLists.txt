@@ -148,6 +148,15 @@ if(NOT ANDROID AND AUTO_DETECT_ARCH AND
         COMPILE_FLAGS "${TURBO_MARCH_FLAG_AVX2}"
     )
 
+    # BlockHeap is selected by AVX2 alone. A Haswell target can also emit BMI.
+    if(MSVC)
+      set_source_files_properties(search_pool/block_heap.cc
+          PROPERTIES COMPILE_FLAGS "${TURBO_MARCH_FLAG_AVX2}")
+    else()
+      set_source_files_properties(search_pool/block_heap.cc
+          PROPERTIES COMPILE_FLAGS "${TURBO_MARCH_FLAG_SSE2} -mavx2")
+    endif()
+
     # AVX512-FP16
     file(GLOB_RECURSE AVX512FP16_SRCS
         ${CMAKE_CURRENT_SOURCE_DIR}/distance/avx512_fp16/*.cc
@@ -290,11 +299,10 @@ if(NOT MSVC AND _TURBO_TARGET_ARCH STREQUAL "arm64" AND
 endif()
 
 # Beams have the same ISA requirements as the BatchTopK kernels.
-# Only the kernel sources get ISA flags. SearchHeap also needs to know which
-# implementations were built, since it visits their concrete types in callers.
-add_library(zvec_beam_config INTERFACE)
-# SearchHeap rejects translation units that did not receive these definitions.
-target_compile_definitions(zvec_beam_config INTERFACE ZVEC_BEAM_CONFIGURED=1)
+# Only kernel sources get ISA flags. SearchPool's type list must be identical
+# in all translation units, including consumers compiled for the baseline.
+set(ZVEC_BEAM_AVX512 OFF)
+set(ZVEC_BEAM_NEON OFF)
 get_source_file_property(_beam_baseline topk/batch_topk.cc COMPILE_OPTIONS)
 if(_beam_baseline)
   set_source_files_properties(search_pool/beam.cc
@@ -311,7 +319,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND ZVEC_TOPK_COMPILE_NEON AND
   endif()
   set_source_files_properties(search_pool/beam_neon.cc
     PROPERTIES COMPILE_FLAGS "${_flags}")
-  target_compile_definitions(zvec_beam_config INTERFACE ZVEC_BEAM_NEON=1)
+  set(ZVEC_BEAM_NEON ON)
 endif()
 # x86 beams use AVX-512 only. CPUs without it, builds without the BatchTopK
 # AVX-512 kernel and universal macOS builds keep main's pools.
@@ -319,8 +327,11 @@ if(ZVEC_TOPK_TARGET_X86 AND ZVEC_BATCH_TOPK_HAVE_AVX512)
   get_source_file_property(_flags topk/batch_topk_avx512.cc COMPILE_FLAGS)
   set_source_files_properties(search_pool/beam_avx512.cc
     PROPERTIES COMPILE_FLAGS "${_flags}")
-  target_compile_definitions(zvec_beam_config INTERFACE ZVEC_BEAM_AVX512=1)
+  set(ZVEC_BEAM_AVX512 ON)
 endif()
+
+configure_file(search_pool/config.h.in
+  "${CMAKE_CURRENT_BINARY_DIR}/generated/turbo/search_pool/config.h" @ONLY)
 
 set(ZVEC_TURBO_DEFS)
 if(ZVEC_ON_MUSL)
@@ -351,9 +362,13 @@ cc_library(
     ${ZVEC_TURBO_LIBRARY_OPTIONS}
     SRCS ${ALL_SRCS}
     DEFS ${ZVEC_TURBO_DEFS}
-    LIBS zvec_ailego zvec_beam_config ${ZVEC_TURBO_RABITQ_LIBS}
+    LIBS zvec_ailego ${ZVEC_TURBO_RABITQ_LIBS}
     INCS ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/distance ${PROJECT_ROOT_DIR}/src/include
 )
+
+if(ZVEC_BEAM_AVX512 OR ZVEC_BEAM_NEON)
+  set_property(TARGET zvec_turbo PROPERTY ZVEC_HAS_BEAMS ON)
+endif()
 
 # Eigen (header-only, shipped inside the RaBitQ third-party tree) backs the OPQ
 # rotator only. It must be a SYSTEM include: INCS above maps to a plain
@@ -362,6 +377,8 @@ set(TURBO_EIGEN_INC
     ${PROJECT_ROOT_DIR}/thirdparty/RaBitQ-Library/RaBitQ-Library-0.7.0/include)
 foreach(_turbo_tgt zvec_turbo zvec_turbo_objects zvec_turbo_export_objects)
   if(TARGET ${_turbo_tgt})
+    target_include_directories(${_turbo_tgt} PUBLIC
+      "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated>")
     target_include_directories(${_turbo_tgt} SYSTEM PRIVATE ${TURBO_EIGEN_INC})
   endif()
 endforeach()

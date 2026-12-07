@@ -50,13 +50,15 @@
 // ===========================================================================
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <vector>
 #include <zvec/ailego/internal/platform.h>
 
 namespace zvec {
-namespace core {
+namespace turbo {
 
 namespace linear_pool_impl {
 
@@ -226,6 +228,15 @@ struct LinearPool {
     return capacity_;
   }
 
+  template <typename Fn>
+  void for_each_sorted(size_t count, Fn &&fn) const {
+    const size_t end = (std::min)(count, static_cast<size_t>(size()));
+    for (size_t i = 0; i < end; ++i) {
+      const auto index = static_cast<int32_t>(i);
+      if (!fn(id(index), dist(index))) break;
+    }
+  }
+
   constexpr static int kMask = 2147483647;
   int get_id(int id) const {
     return id & kMask;
@@ -250,17 +261,5 @@ struct LinearPool {
   std::vector<linear_pool_impl::Neighbor<dist_t>> data_;
 };
 
-// Copy a single-heap pool's (LinearPool/BlockHeap) distance-sorted retained
-// results into a topk heap. Both the pool and the topk heap are template
-// parameters so this helper is independent of any per-algorithm TopkHeap alias
-// and can be shared by Vamana and HNSW greedy search.
-template <typename PoolType, typename TopkType>
-void copy_pool_to_topk(const PoolType &pool, TopkType &topk) {
-  const int32_t n = static_cast<int32_t>(pool.size());
-  for (int32_t i = 0; i < n; ++i) {
-    topk.emplace(pool.id(i), pool.dist(i));
-  }
-}
-
-}  // namespace core
+}  // namespace turbo
 }  // namespace zvec

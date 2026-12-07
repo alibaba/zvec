@@ -11,16 +11,29 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-#include "utility/block_heap.h"
+#include "turbo/search_pool/block_heap.h"
 #include <algorithm>
 #include <random>
 #include <unordered_set>
 #include <vector>
+#include <ailego/internal/cpu_features.h>
 #include <gtest/gtest.h>
 
-using zvec::core::BlockHeap;
+using zvec::turbo::BlockHeap;
 
-TEST(BlockHeap, PopExposesNextUnexpandedCandidate) {
+class BlockHeapTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || \
+    defined(_M_IX86)
+    if (!zvec::ailego::internal::CpuFeatures::static_flags_.AVX2) {
+      GTEST_SKIP() << "Direct BlockHeap tests require AVX2 on x86";
+    }
+#endif
+  }
+};
+
+TEST_F(BlockHeapTest, PopExposesNextUnexpandedCandidate) {
   BlockHeap pool;
   pool.reset(4, 4);
 
@@ -40,7 +53,7 @@ TEST(BlockHeap, PopExposesNextUnexpandedCandidate) {
   EXPECT_FALSE(pool.has_next());
 }
 
-TEST(BlockHeap, RewindIsVisibleThroughNextCandidate) {
+TEST_F(BlockHeapTest, RewindIsVisibleThroughNextCandidate) {
   BlockHeap pool;
   pool.reset(4, 2);
 
@@ -60,7 +73,7 @@ TEST(BlockHeap, RewindIsVisibleThroughNextCandidate) {
   EXPECT_EQ(20u, next);
 }
 
-TEST(BlockHeap, ExistingPopInterfaceIsPreserved) {
+TEST_F(BlockHeapTest, ExistingPopInterfaceIsPreserved) {
   BlockHeap pool;
   pool.reset(2, 2);
 
@@ -73,7 +86,7 @@ TEST(BlockHeap, ExistingPopInterfaceIsPreserved) {
   EXPECT_FALSE(pool.has_next());
 }
 
-TEST(BlockHeap, MixedPopInterfacesSkipCheckedEntriesAfterRewind) {
+TEST_F(BlockHeapTest, MixedPopInterfacesSkipCheckedEntriesAfterRewind) {
   BlockHeap pool;
   pool.reset(5, 4);
   const float distances[] = {1.0f, 2.0f, 3.0f, 4.0f};
@@ -96,7 +109,7 @@ TEST(BlockHeap, MixedPopInterfacesSkipCheckedEntriesAfterRewind) {
   EXPECT_FALSE(pool.has_next());
 }
 
-TEST(BlockHeap, NewPopMatchesLegacyAcrossTruncationRewindAndReset) {
+TEST_F(BlockHeapTest, NewPopMatchesLegacyAcrossTruncationRewindAndReset) {
   BlockHeap legacy, rich;
   std::mt19937 rng(701);
   for (int capacity : {1, 2, 7, 8, 16, 33}) {

@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <turbo/search_pool/config.h>
+
 #if defined(ZVEC_BEAM_AVX512) || defined(ZVEC_BEAM_NEON)
 
 #include <algorithm>
@@ -315,14 +317,6 @@ class BlockBeamStorage {
   unsigned capacity_{0}, size_{0}, count_{0}, cursor_{0};
 };
 
-}  // namespace zvec::turbo
-
-#else
-
-namespace zvec::turbo {
-// SearchHeap names this base in its type check even in fallback-only builds.
-template <typename Derived>
-class BeamOperations;
 }  // namespace zvec::turbo
 
 #endif  // defined(ZVEC_BEAM_AVX512) || defined(ZVEC_BEAM_NEON)
