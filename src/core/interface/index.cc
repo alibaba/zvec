@@ -316,9 +316,11 @@ uint32_t Index::get_doc_count() const {
     return -1;
   }
   if (is_sparse_) {
-    return streamer_->create_sparse_provider()->count();
+    auto provider = streamer_->create_sparse_provider();
+    return provider ? provider->count() : 0;
   }
-  return streamer_->create_provider()->count();
+  auto provider = streamer_->create_provider();
+  return provider ? provider->count() : 0;
 }
 
 core::IndexStreamer::Pointer Index::index_searcher() {
@@ -1899,10 +1901,17 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     return core::IndexError_Runtime;
   }
 
+  auto *session_reducer =
+      dynamic_cast<core::SourceSessionStreamerReducer *>(reducer.get());
   for (const auto &index : indexes) {
-    if (reducer->feed_streamer_with_reformer(
-            index->streamer_, index->reformer_, index->turbo_quantizer_,
-            index->open_session_) != 0) {
+    const int feed_ret =
+        session_reducer
+            ? session_reducer->feed_streamer_with_reformer_session(
+                  index->streamer_, index->reformer_, index->turbo_quantizer_,
+                  index->open_session_)
+            : reducer->feed_streamer_with_reformer(
+                  index->streamer_, index->reformer_, index->turbo_quantizer_);
+    if (feed_ret != 0) {
       LOG_ERROR("Failed to feed streamer");
       return core::IndexError_Runtime;
     }

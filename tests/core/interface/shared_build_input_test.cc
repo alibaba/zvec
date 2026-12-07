@@ -3725,5 +3725,308 @@ TEST_F(SharedBuildInputTest,
   }
 }
 
+TEST_F(SharedBuildInputTest, HnswRabitqDocCountBeforeOpenAndAfterCloseReturnsZero) {
+  using namespace core_interface;
+  constexpr size_t kDimension = 64;
+  constexpr uint32_t kSeedCount = 16;
+
+  auto flat_param = FlatIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_dimension(kDimension)
+                        .build();
+  auto source = IndexFactory::CreateAndInitIndex(*flat_param);
+  ASSERT_NE(nullptr, source);
+  ASSERT_EQ(0, source->open(ailego::FileHelper::PathToUtf8(
+                                directory_ / "rabitq_seed.flat"),
+                            {StorageOptions::StorageType::kMMAP, true}));
+  auto make_vec = [](uint32_t id) {
+    std::array<float, kDimension> row;
+    for (size_t d = 0; d < kDimension; ++d) {
+      row[d] = static_cast<float>(id + 1) + static_cast<float>(d) * 0.125F;
+    }
+    return row;
+  };
+  for (uint32_t i = 0; i < kSeedCount; ++i) {
+    const auto row = make_vec(i);
+    ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, i));
+  }
+  auto provider = source->create_index_provider();
+  ASSERT_NE(nullptr, provider);
+
+  core::IndexMeta meta(core::IndexMeta::DataType::DT_FP32, kDimension);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  auto converter = core::IndexFactory::CreateConverter("RabitqConverter");
+  ASSERT_NE(nullptr, converter);
+  ASSERT_EQ(0, converter->init(meta, ailego::Params()));
+  ASSERT_EQ(0, converter->train(provider));
+  core::IndexReformer::Pointer reformer;
+  ASSERT_EQ(0, converter->to_reformer(&reformer));
+  ASSERT_NE(nullptr, reformer);
+
+  auto param = HNSWRabitqIndexParamBuilder()
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_data_type(DataType::DT_FP32)
+                   .with_dimension(kDimension)
+                   .with_is_sparse(false)
+                   .with_ef_construction(32)
+                   .with_provider(provider)
+                   .with_reformer(reformer)
+                   .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+
+  // Before open(): must return 0 without crashing.
+  EXPECT_EQ(0u, index->get_doc_count());
+
+  const auto path = directory_ / "hnsw_rabitq_count.index";
+  ASSERT_EQ(0, index->open(ailego::FileHelper::PathToUtf8(path),
+                           {StorageOptions::StorageType::kMMAP, true}));
+  EXPECT_EQ(0u, index->get_doc_count());
+  for (uint32_t i = 0; i < 4; ++i) {
+    const auto row = make_vec(i);
+    ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, i));
+  }
+  EXPECT_EQ(4u, index->get_doc_count());
+  ASSERT_EQ(0, index->close());
+
+  // After close(): must return 0 without crashing.
+  EXPECT_EQ(0u, index->get_doc_count());
+  ASSERT_EQ(0, source->close());
+}
+
+#if !defined(_WIN32)
+TEST_F(SharedBuildInputTest, StagedPublishPreservesGroupOwnershipAndMode) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+  constexpr size_t kDimension = 16;
+  constexpr uint32_t kCount = 24;
+
+  // Determine a supplementary group distinct from a newly created file's GID.
+  const fs::path probe_path = directory_ / "gid_probe";
+  {
+    std::ofstream probe(probe_path);
+    ASSERT_TRUE(probe.good());
+  }
+  struct stat probe_st {};
+  ASSERT_EQ(0, ::stat(probe_path.c_str(), &probe_st));
+  fs::remove(probe_path);
+
+  const int ngroups = ::getgroups(0, nullptr);
+  gid_t alt_gid = probe_st.st_gid;
+  if (ngroups > 0) {
+    std::vector<gid_t> groups(static_cast<size_t>(ngroups));
+    const int n = ::getgroups(ngroups, groups.data());
+    for (int i = 0; i < n; ++i) {
+      if (groups[i] != probe_st.st_gid) {
+        alt_gid = groups[i];
+        break;
+      }
+    }
+  }
+  if (alt_gid == probe_st.st_gid) {
+    GTEST_SKIP() << "Process has no distinct supplementary group for GID test";
+  }
+
+  auto make_row = [](uint32_t id, float offset) {
+    std::array<float, kDimension> row;
+    for (size_t d = 0; d < kDimension; ++d) {
+      row[d] = offset + static_cast<float>(id + 1) +
+               static_cast<float>(d) * 0.25F;
+    }
+    return row;
+  };
+
+  struct TargetSpec {
+    const char *name;
+    BaseIndexParam::Pointer param;
+  };
+  const std::vector<TargetSpec> specs = {
+      {"ivf", IVFIndexParamBuilder()
+                  .with_data_type(DataType::DT_FP32)
+                  .with_metric_type(MetricType::kL2sq)
+                  .with_dimension(kDimension)
+                  .with_n_list(2)
+                  .with_n_iters(2)
+                  .build()},
+      {"diskann", DiskAnnIndexParamBuilder()
+                      .with_data_type(DataType::DT_FP32)
+                      .with_metric_type(MetricType::kL2sq)
+                      .with_dimension(kDimension)
+                      .with_max_degree(8)
+                      .with_list_size(16)
+                      .with_pq_chunk_num(4)
+                      .build()},
+  };
+
+  for (const auto &spec : specs) {
+    SCOPED_TRACE(spec.name);
+    const fs::path target_path =
+        directory_ / (std::string("gid_") + spec.name + ".index");
+    const std::string target_utf8 =
+        ailego::FileHelper::PathToUtf8(target_path);
+
+    // Create initial index and assign distinct GID + 0640 mode.
+    {
+      auto initial = IndexFactory::CreateAndInitIndex(*spec.param);
+      ASSERT_NE(nullptr, initial);
+      ASSERT_EQ(0, initial->open(target_utf8,
+                                 {StorageOptions::StorageType::kBufferPool,
+                                  true}));
+      for (uint32_t i = 0; i < kCount; ++i) {
+        const auto row = make_row(i, 0.0F);
+        ASSERT_EQ(0, initial->add(VectorData{DenseVector{row.data()}}, i));
+      }
+      ASSERT_EQ(0, initial->train());
+      ASSERT_EQ(0, initial->close());
+    }
+    if (::chown(target_path.c_str(), static_cast<uid_t>(-1), alt_gid) != 0) {
+      GTEST_SKIP() << "chown to supplementary group rejected by filesystem";
+    }
+    ASSERT_EQ(0, ::chmod(target_path.c_str(), 0640));
+    struct stat before_st {};
+    ASSERT_EQ(0, ::stat(target_path.c_str(), &before_st));
+    ASSERT_EQ(alt_gid, before_st.st_gid);
+    ASSERT_EQ(mode_t{0640}, before_st.st_mode & 0777);
+
+    // Overwrite via BufferPool direct build (staged publish path).
+    auto overwrite = IndexFactory::CreateAndInitIndex(*spec.param);
+    ASSERT_NE(nullptr, overwrite);
+    ASSERT_EQ(0, overwrite->open(target_utf8,
+                                 {StorageOptions::StorageType::kBufferPool,
+                                  true}));
+    for (uint32_t i = 0; i < kCount; ++i) {
+      const auto row = make_row(i, 100.0F);
+      ASSERT_EQ(0, overwrite->add(VectorData{DenseVector{row.data()}}, i));
+    }
+    ASSERT_EQ(0, overwrite->train());
+    ASSERT_EQ(0, overwrite->close());
+
+    struct stat after_st {};
+    ASSERT_EQ(0, ::stat(target_path.c_str(), &after_st));
+    EXPECT_EQ(alt_gid, after_st.st_gid);
+    EXPECT_EQ(mode_t{0640}, after_st.st_mode & 0777);
+  }
+}
+
+TEST_F(SharedBuildInputTest, BufferedInputPrivateTempDescriptorsSetCloseOnExec) {
+  using namespace core_interface;
+  constexpr size_t kDimension = 16;
+
+  auto list_open_fds = []() {
+    std::vector<int> fds;
+    for (int fd = 3; fd < 512; ++fd) {
+      if (::fcntl(fd, F_GETFD) != -1) {
+        fds.push_back(fd);
+      }
+    }
+    return fds;
+  };
+
+  auto ivf_param = IVFIndexParamBuilder()
+                       .with_data_type(DataType::DT_FP32)
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_dimension(kDimension)
+                       .with_n_list(2)
+                       .with_n_iters(2)
+                       .build();
+  const auto target_path = directory_ / "cloexec_temp.ivf";
+  auto index = IndexFactory::CreateAndInitIndex(*ivf_param);
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(ailego::FileHelper::PathToUtf8(target_path),
+                           {StorageOptions::StorageType::kBufferPool, true}));
+
+  const auto before_fds = list_open_fds();
+  std::array<float, kDimension> row{};
+  row.fill(1.0F);
+  ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, 0));
+
+  const auto after_fds = list_open_fds();
+  std::vector<int> newly_opened;
+  for (int fd : after_fds) {
+    if (std::find(before_fds.begin(), before_fds.end(), fd) ==
+        before_fds.end()) {
+      newly_opened.push_back(fd);
+      const int flags = ::fcntl(fd, F_GETFD);
+      ASSERT_NE(-1, flags) << "fd=" << fd;
+      EXPECT_NE(0, flags & FD_CLOEXEC) << "fd=" << fd << " missing FD_CLOEXEC";
+    }
+  }
+  EXPECT_GE(newly_opened.size(), 2u);
+
+  ASSERT_EQ(0, index->close());
+  for (int fd : newly_opened) {
+    EXPECT_EQ(-1, ::fcntl(fd, F_GETFD)) << "fd=" << fd << " leaked after close";
+  }
+}
+#endif
+
+TEST_F(SharedBuildInputTest,
+       HnswFirstOpenPathAllocationFailureLeavesIndexClosedAndRetryable) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+  constexpr size_t kDimension = 4;
+  const std::array<float, kDimension> row0 = {3.0F, 4.0F, 5.0F, 6.0F};
+  const std::string expected0(reinterpret_cast<const char *>(row0.data()),
+                              sizeof(row0));
+
+  auto hnsw_param = HNSWIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_dimension(kDimension)
+                        .with_m(8)
+                        .with_ef_construction(16)
+                        .build();
+
+  // Make the file path long enough to exceed std::string SSO on all platforms.
+  const fs::path long_path =
+      directory_ /
+      "hnsw_first_open_long_path_to_force_heap_allocation_0123456789abcdef.idx";
+  const std::string long_utf8 = ailego::FileHelper::PathToUtf8(long_path);
+  {
+    auto seed = IndexFactory::CreateAndInitIndex(*hnsw_param);
+    ASSERT_NE(nullptr, seed);
+    ASSERT_EQ(0, seed->open(long_utf8,
+                            {StorageOptions::StorageType::kBufferPool, true}));
+    ASSERT_EQ(0, seed->add(VectorData{DenseVector{row0.data()}}, 0));
+    ASSERT_EQ(0, seed->close());
+  }
+
+  // Sweep early allocation failure points on first-time open (including
+  // next_file_path copy before open_with_session) and verify none leave a
+  // partially opened index when open() returns an error.
+  int no_memory_failures = 0;
+  for (int fail_at = 0; fail_at < 6; ++fail_at) {
+    auto index = IndexFactory::CreateAndInitIndex(*hnsw_param);
+    ASSERT_NE(nullptr, index);
+    int open_ret = 0;
+    {
+      ScopedNewFailure fail_new(fail_at);
+      open_ret = index->open(
+          long_utf8, {StorageOptions::StorageType::kBufferPool, false, true});
+    }
+    if (open_ret == 0) {
+      ASSERT_EQ(0, index->close());
+      break;
+    }
+    if (open_ret == core::IndexError_NoMemory) {
+      ++no_memory_failures;
+    }
+    VectorDataBuffer fetched;
+    EXPECT_NE(0, index->fetch(0, &fetched)) << "fail_at=" << fail_at;
+
+    // After fault clears, the same object can open and serve reads cleanly.
+    ASSERT_EQ(0, index->open(
+                     long_utf8,
+                     {StorageOptions::StorageType::kBufferPool, false, true}))
+        << "fail_at=" << fail_at;
+    ASSERT_EQ(0, index->fetch(0, &fetched));
+    EXPECT_EQ(expected0,
+              std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+    ASSERT_EQ(0, index->close());
+  }
+  EXPECT_GT(no_memory_failures, 0);
+}
+
 }  // namespace
 }  // namespace zvec

@@ -114,10 +114,11 @@ int HNSWIndex::open(const std::string &file_path,
     return session_ret;
   }
   if (!is_open_) {
+    std::string next_file_path(file_path);
     int ret = Index::open_with_session(file_path, storage_options,
                                        std::move(next_session));
     if (ret == 0) {
-      file_path_ = file_path;
+      file_path_ = std::move(next_file_path);
       storage_options_ = storage_options;
     }
     return ret;

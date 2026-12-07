@@ -29,6 +29,7 @@
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
 #if !defined(_WIN32) && !defined(_WIN64)
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #if defined(__APPLE__)
@@ -473,8 +474,11 @@ int PublishDumpedIndex(
   if (ret != 0) return ret;
 
   // Re-verify via a writable handle that the target is still the exact same
-  // single-link regular file before committing, and capture its extended
-  // attributes while the single verification handle is open.
+  // single-link regular file before committing, and capture its ownership,
+  // mode, and extended attributes while the single verification handle is open.
+#if !defined(_WIN32) && !defined(_WIN64)
+  struct stat target_stat {};
+#endif
 #if defined(__APPLE__) || defined(__linux__)
   std::vector<ExtendedAttribute> existing_xattrs;
 #endif
@@ -486,6 +490,14 @@ int PublishDumpedIndex(
                 target_path.c_str());
       return core::IndexError_CreateFile;
     }
+#if !defined(_WIN32) && !defined(_WIN64)
+    if (::fstat(target_handle.native_handle(), &target_stat) != 0) {
+      LOG_ERROR("Failed to stat existing target %s: %s", target_path.c_str(),
+                std::strerror(errno));
+      target_handle.close();
+      return core::IndexError_CreateFile;
+    }
+#endif
 #if defined(__APPLE__) || defined(__linux__)
     const bool xattrs_ok =
         ReadExtendedAttributes(target_handle.native_handle(), &existing_xattrs);
@@ -514,6 +526,49 @@ int PublishDumpedIndex(
     return core::IndexError_Unsupported;
   }
 
+#if !defined(_WIN32) && !defined(_WIN64)
+  (void)existing_perms;
+  {
+    int staged_fd =
+        ::open(staged->path().c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (staged_fd < 0) {
+      LOG_ERROR("Failed to open staged file %s to restore attributes: %s",
+                staged->path().c_str(), std::strerror(errno));
+      return core::IndexError_CreateFile;
+    }
+    AILEGO_DEFER([&] { ::close(staged_fd); });
+    struct stat staged_stat {};
+    if (::fstat(staged_fd, &staged_stat) != 0) {
+      LOG_ERROR("Failed to stat staged file %s: %s", staged->path().c_str(),
+                std::strerror(errno));
+      return core::IndexError_CreateFile;
+    }
+    if (staged_stat.st_uid != target_stat.st_uid ||
+        staged_stat.st_gid != target_stat.st_gid) {
+      const uid_t next_uid = staged_stat.st_uid == target_stat.st_uid
+                                 ? static_cast<uid_t>(-1)
+                                 : target_stat.st_uid;
+      const gid_t next_gid = staged_stat.st_gid == target_stat.st_gid
+                                 ? static_cast<gid_t>(-1)
+                                 : target_stat.st_gid;
+      if (::fchown(staged_fd, next_uid, next_gid) != 0) {
+        LOG_ERROR(
+            "Failed to preserve ownership (uid=%u gid=%u) on staged file %s: "
+            "%s; leaving existing target intact",
+            static_cast<unsigned>(target_stat.st_uid),
+            static_cast<unsigned>(target_stat.st_gid), staged->path().c_str(),
+            std::strerror(errno));
+        return core::IndexError_CreateFile;
+      }
+    }
+    const mode_t target_mode = target_stat.st_mode & 07777;
+    if (::fchmod(staged_fd, target_mode) != 0) {
+      LOG_ERROR("Failed to restore permissions on staged file %s: %s",
+                staged->path().c_str(), std::strerror(errno));
+      return core::IndexError_CreateFile;
+    }
+  }
+#else
   std::error_code restore_ec;
   fs::permissions(ailego::FileHelper::PathFromUtf8(staged->path()),
                   existing_perms, fs::perm_options::replace, restore_ec);
@@ -522,6 +577,7 @@ int PublishDumpedIndex(
               staged->path().c_str(), restore_ec.message().c_str());
     return core::IndexError_CreateFile;
   }
+#endif
 #if defined(__APPLE__) || defined(__linux__)
   if (!existing_xattrs.empty() &&
       !ApplyExtendedAttributes(staged->path(), existing_xattrs)) {

@@ -22,13 +22,15 @@
 #include <zvec/core/framework/index_reformer.h>
 #include <zvec/core/framework/index_searcher.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "mixed_reducer_params.h"
 
 namespace zvec {
 namespace core {
 
 class MergedProviderIndexHolder;
 
-class MixedStreamerReducer : public IndexStreamerReducer {
+class MixedStreamerReducer : public IndexStreamerReducer,
+                             public SourceSessionStreamerReducer {
  public:
   //! Constructor
   MixedStreamerReducer() = default;
@@ -57,9 +59,12 @@ class MixedStreamerReducer : public IndexStreamerReducer {
   // feed_streamer
   int feed_streamer_with_reformer(
       IndexStreamer::Pointer streamer, const IndexReformer::Pointer reformer,
-      const std::shared_ptr<zvec::turbo::Quantizer> &quantizer = nullptr,
-      const std::shared_ptr<const std::atomic<bool>> &session_active =
+      const std::shared_ptr<zvec::turbo::Quantizer> &quantizer =
           nullptr) override;
+  int feed_streamer_with_reformer_session(
+      IndexStreamer::Pointer streamer, const IndexReformer::Pointer &reformer,
+      const std::shared_ptr<zvec::turbo::Quantizer> &quantizer,
+      const std::shared_ptr<const std::atomic<bool>> &session_active) override;
 
  private:
   int reduce_with_builder(const IndexFilter &filter);

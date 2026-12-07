@@ -141,6 +141,13 @@ int MixedStreamerReducer::set_target_streamer_wiht_info(
 
 int MixedStreamerReducer::feed_streamer_with_reformer(
     IndexStreamer::Pointer streamer, const IndexReformer::Pointer reformer,
+    const std::shared_ptr<zvec::turbo::Quantizer> &quantizer) {
+  return feed_streamer_with_reformer_session(std::move(streamer), reformer,
+                                             quantizer, nullptr);
+}
+
+int MixedStreamerReducer::feed_streamer_with_reformer_session(
+    IndexStreamer::Pointer streamer, const IndexReformer::Pointer &reformer,
     const std::shared_ptr<zvec::turbo::Quantizer> &quantizer,
     const std::shared_ptr<const std::atomic<bool>> &session_active) {
   if (!(state_ == STATE_STREAMER_SET || state_ == STATE_FEED)) {

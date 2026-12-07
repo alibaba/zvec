@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 #include <gtest/gtest.h>
+#include <turbo/quantizer/common/pq_training_samples.h>
 #include <turbo/quantizer/fp32_quantizer/fp32_quantizer.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/core/framework/index_error.h>
@@ -851,7 +852,7 @@ TEST(MergedProviderIndexHolderTest,
       auto iter = input->create_iterator();
       EXPECT_NE(nullptr, iter);
       for (; iter && iter->is_valid(); iter->next()) {
-        EXPECT_NE(nullptr, iter->data());
+        if (!iter->data() || iter->status() != 0) break;
         ++rows_seen;
       }
       return 0;
@@ -963,8 +964,8 @@ TEST(MergedProviderIndexHolderTest, QuantizerDecodeFailuresPropagate) {
         quantizer->fail = !short_output;
         quantizer->short_output = short_output;
         iter->next();
-        EXPECT_FALSE(iter->is_valid());
         EXPECT_EQ(nullptr, iter->data());
+        EXPECT_FALSE(iter->is_valid());
         EXPECT_EQ(error, iter->status());
       }
       EXPECT_EQ(error, holder.status());
@@ -1003,9 +1004,9 @@ TEST(MergedProviderIndexHolderTest, ExposesOnlySuccessfullyReadRows) {
   reformer->failed_value = 1.0F;
   EXPECT_EQ(data, iter->data());
   iter->next();
+  EXPECT_EQ(nullptr, iter->data());
   EXPECT_FALSE(iter->is_valid());
   EXPECT_EQ(IndexError_ReadData, holder.status());
-  EXPECT_EQ(nullptr, iter->data());
   iter->next();
   EXPECT_FALSE(iter->is_valid());
   EXPECT_EQ(nullptr, holder.create_iterator());
@@ -1697,6 +1698,7 @@ TEST(MergedProviderIndexHolderTest, SequentialIteratorNoMemoryDoesNotPoisonRetry
     ASSERT_TRUE(iter->is_valid());
     EXPECT_NE(nullptr, iter->data());
     iter->next();
+    EXPECT_EQ(nullptr, iter->data());
     EXPECT_FALSE(iter->is_valid());
     EXPECT_EQ(IndexError_NoMemory, iter->status());
   }
@@ -1720,6 +1722,192 @@ TEST(MergedProviderIndexHolderTest, SequentialIteratorNoMemoryDoesNotPoisonRetry
                     *static_cast<const float *>(data));
   }
   EXPECT_EQ(0, holder.status());
+}
+
+TEST(MergedProviderIndexHolderTest,
+     PqSamplingSkipsUnselectedVectorReadsAndPropagatesSelectedError) {
+  struct ReadTracker {
+    size_t data_reads{0};
+    bool fail_enabled{false};
+    size_t fail_ordinal{0};
+    int fail_code{IndexError_ReadData};
+  };
+
+  class CountingProvider final : public IndexProvider {
+   public:
+    CountingProvider(size_t count, std::shared_ptr<ReadTracker> tracker)
+        : count_(count), tracker_(std::move(tracker)) {}
+
+    class Iter final : public IndexProvider::Iterator {
+     public:
+      Iter(size_t count, std::shared_ptr<ReadTracker> tracker)
+          : count_(count), tracker_(std::move(tracker)) {}
+
+      const void *data() const override {
+        ++tracker_->data_reads;
+        if (tracker_->fail_enabled && pos_ == tracker_->fail_ordinal) {
+          status_ = tracker_->fail_code;
+          return nullptr;
+        }
+        buf_[0] = static_cast<float>(pos_ + 1);
+        buf_[1] = static_cast<float>(pos_ * 2);
+        return buf_.data();
+      }
+      bool is_valid() const override {
+        return status_ == 0 && pos_ < count_;
+      }
+      int status() const override {
+        return status_;
+      }
+      uint64_t key() const override {
+        return pos_;
+      }
+      void next() override {
+        ++pos_;
+      }
+
+     private:
+      size_t count_;
+      size_t pos_{0};
+      mutable int status_{0};
+      mutable std::array<float, kDimension> buf_{};
+      std::shared_ptr<ReadTracker> tracker_;
+    };
+
+    IndexProvider::Iterator::Pointer create_iterator() override {
+      return IndexProvider::Iterator::Pointer(new Iter(count_, tracker_));
+    }
+    size_t count() const override {
+      return count_;
+    }
+    size_t dimension() const override {
+      return kDimension;
+    }
+    IndexMeta::DataType data_type() const override {
+      return IndexMeta::DataType::DT_FP32;
+    }
+    size_t element_size() const override {
+      return kDimension * sizeof(float);
+    }
+    const void *get_vector(uint64_t) const override {
+      return nullptr;
+    }
+    int get_vector(uint64_t, IndexStorage::MemoryBlock &) const override {
+      return IndexError_Unsupported;
+    }
+    const std::string &owner_class() const override {
+      static const std::string kName = "CountingProvider";
+      return kName;
+    }
+
+   private:
+    size_t count_;
+    std::shared_ptr<ReadTracker> tracker_;
+  };
+
+  constexpr size_t kTotal = 200;
+  constexpr size_t kLimit = 16;
+  constexpr size_t kVecBytes = kDimension * sizeof(float);
+
+  auto tracker = std::make_shared<ReadTracker>();
+  auto streamer = std::make_shared<TestStreamer>(
+      [tracker, kTotal](size_t) {
+        return std::make_shared<CountingProvider>(kTotal, tracker);
+      },
+      std::make_shared<ProviderLifetimeStats>());
+  auto source = MakeSource(streamer);
+  auto holder = std::make_shared<MergedProviderIndexHolder>(
+      source.provider_meta, std::vector<MergedProviderIndexHolder::Source>{source});
+  ASSERT_EQ(0, holder->init({}));
+  // init() validates only 1 row.
+  EXPECT_EQ(1u, tracker->data_reads);
+  tracker->data_reads = 0;
+
+  std::vector<uint8_t> sampled;
+  ASSERT_EQ(0, turbo::CollectPqTrainingSamplesStatus(holder, kLimit, kVecBytes,
+                                                     &sampled));
+  // Only the kLimit selected rows should be read, not all kTotal candidates.
+  EXPECT_EQ(kLimit, tracker->data_reads);
+  ASSERT_EQ(kLimit * kVecBytes, sampled.size());
+
+  // Verify the sampled order matches deterministic Fisher-Yates (seed 42).
+  std::vector<float> sampled_first_dims;
+  sampled_first_dims.reserve(kLimit);
+  for (size_t i = 0; i < kLimit; ++i) {
+    float v[kDimension] = {};
+    std::memcpy(v, sampled.data() + i * kVecBytes, kVecBytes);
+    sampled_first_dims.push_back(v[0]);
+    EXPECT_FLOAT_EQ((v[0] - 1.0F) * 2.0F, v[1]);
+  }
+  const size_t selected_ordinal =
+      static_cast<size_t>(sampled_first_dims[kLimit / 2]) - 1;
+
+  // Inject a read failure on a selected row and verify error propagation.
+  tracker->data_reads = 0;
+  tracker->fail_enabled = true;
+  tracker->fail_ordinal = selected_ordinal;
+  tracker->fail_code = IndexError_ReadData;
+  std::vector<uint8_t> failed_samples;
+  EXPECT_EQ(IndexError_ReadData,
+            turbo::CollectPqTrainingSamplesStatus(holder, kLimit, kVecBytes,
+                                                  &failed_samples));
+  EXPECT_TRUE(failed_samples.empty());
+  EXPECT_LE(tracker->data_reads, kLimit);
+}
+
+class LegacyThreeArgStreamerReducer final : public IndexStreamerReducer {
+ public:
+  int init(const ailego::Params &) override {
+    return 0;
+  }
+  int cleanup() override {
+    return 0;
+  }
+  int reduce(const IndexFilter &) override {
+    return 0;
+  }
+  int dump(const IndexDumper::Pointer &) override {
+    return 0;
+  }
+  const Stats &stats() const override {
+    return stats_;
+  }
+  int set_target_streamer_wiht_info(
+      const IndexBuilder::Pointer, const IndexStreamer::Pointer,
+      const IndexConverter::Pointer, const IndexReformer::Pointer = nullptr,
+      const IndexQueryMeta & = IndexQueryMeta(),
+      const std::shared_ptr<zvec::turbo::Quantizer> & = nullptr) override {
+    return 0;
+  }
+  int feed_streamer_with_reformer(
+      IndexStreamer::Pointer, const IndexReformer::Pointer,
+      const std::shared_ptr<zvec::turbo::Quantizer> & = nullptr) override {
+    ++fed_count_;
+    return 0;
+  }
+
+  size_t fed_count() const {
+    return fed_count_;
+  }
+
+ private:
+  Stats stats_{};
+  size_t fed_count_{0};
+};
+
+INDEX_FACTORY_REGISTER_STREAMER_REDUCER(LegacyThreeArgStreamerReducer);
+
+TEST(MergedProviderIndexHolderTest,
+     LegacyThreeArgStreamerReducerCompilesAndRegistersWithFactory) {
+  auto reducer =
+      IndexFactory::CreateStreamerReducer("LegacyThreeArgStreamerReducer");
+  ASSERT_NE(nullptr, reducer);
+  auto source = MakeStreamer({{0, 1.0F}});
+  ASSERT_EQ(0, reducer->feed_streamer_with_reformer(source, nullptr));
+  auto *typed =
+      dynamic_cast<LegacyThreeArgStreamerReducer *>(reducer.get());
+  ASSERT_NE(nullptr, typed);
+  EXPECT_EQ(1u, typed->fed_count());
 }
 
 }  // namespace

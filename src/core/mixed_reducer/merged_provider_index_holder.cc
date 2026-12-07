@@ -99,7 +99,10 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
     if (data_prepared_) {
       return data_;
     }
-    return this->is_valid() ? data_ : nullptr;
+    if (!this->is_valid()) {
+      return nullptr;
+    }
+    return prepare_data();
   }
 
   bool is_valid() const override {
@@ -108,9 +111,15 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
       return false;
     }
     if (!source_iter_->is_valid() || this->status() != 0) return false;
-    if (data_prepared_) return true;
-    // Read and decode before reporting a valid row.
-    return prepare_data() != nullptr;
+    if (owner_->canceled()) {
+      this->fail(IndexError_Canceled, "Read vector canceled");
+      return false;
+    }
+    if (!owner_->source_session_active(source_index_)) {
+      this->fail(IndexError_NoReady, "Source index session closed or reopened");
+      return false;
+    }
+    return true;
   }
 
   int status() const override {

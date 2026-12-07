@@ -1156,6 +1156,9 @@ VecBufferPool::VecBufferPool(const std::string &filename, bool writable,
                        : ::open(filename.c_str(), flags, 0644);
   };
   int base_flags = writable_ ? O_RDWR : O_RDONLY;
+#ifdef O_CLOEXEC
+  base_flags |= O_CLOEXEC;
+#endif
   // Buffered channel for unaligned metadata I/O.
   meta_fd_ = open_fd(base_flags);
   // Keep metadata buffered, but bypass the kernel page cache for page data.
