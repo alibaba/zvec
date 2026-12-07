@@ -993,11 +993,6 @@ Status SegmentImpl::internal_insert(Doc &doc) {
   uint64_t g_doc_id = doc_id_allocator_.fetch_add(1);
   doc.set_doc_id(g_doc_id);
 
-  if (ready_for_dump_block()) {
-    auto s = flush_unsafe();
-    CHECK_RETURN_STATUS(s);
-  }
-
   // init writing memory components
   if (!memory_store_) {
     auto s = init_memory_components();
@@ -1093,13 +1088,25 @@ Status SegmentImpl::update(Doc &doc) {
 Status SegmentImpl::upsert(Doc &doc) {
   std::lock_guard lock(seg_mtx_);
 
-  doc.set_operator(Operator::UPSERT);
-
-  // append WAL
-  auto s = append_wal(doc);
+  uint64_t previous_id;
+  auto s = id_map_->get(doc.pk_ref(), &previous_id);
   CHECK_RETURN_STATUS(s);
 
-  return internal_upsert(doc);
+  // The ID map may already contain the new ID when this WAL is replayed.
+  const bool replacing = previous_id != INVALID_DOC_ID;
+  const auto input_id = doc.doc_id();
+  if (replacing) {
+    doc.set_doc_id(previous_id);
+  }
+  doc.set_operator(replacing ? Operator::UPDATE : Operator::INSERT);
+  s = append_wal(doc);
+  doc.set_operator(Operator::UPSERT);
+  if (!s.ok()) {
+    doc.set_doc_id(input_id);
+    return s;
+  }
+
+  return replacing ? internal_update(doc) : internal_insert(doc);
 }
 
 Status SegmentImpl::Delete(const std::string &pk) {
@@ -2481,12 +2488,15 @@ Status SegmentImpl::flush_unsafe() {
     // update segment meta with memory components
     s = finish_memory_components();
     CHECK_RETURN_STATUS(s);
+  }
 
-    // set a new mem block
-    auto block_id = allocate_block_id();
-    segment_meta_->set_writing_forward_block({block_id, BlockType::SCALAR,
-                                              block.max_doc_id_ + 1, 0, 0,
-                                              block.columns_});
+  // Failed writes can consume IDs too. Start replay at the same ID the
+  // writer will use for the first row after this checkpoint.
+  const auto next_doc_id = doc_id_allocator_.load();
+  if (next_doc_id != block.min_doc_id_) {
+    const auto block_id = allocate_block_id();
+    segment_meta_->set_writing_forward_block(
+        {block_id, BlockType::SCALAR, next_doc_id, 0, 0, block.columns_});
   }
 
   // update version and flush
@@ -4957,6 +4967,7 @@ Status SegmentImpl::recover() {
            id());
 
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
+  std::unordered_map<std::string, uint64_t> replayed_rows;
 
   while (true) {
     std::string buf = recover_wal_file->next();
@@ -4980,20 +4991,33 @@ Status SegmentImpl::recover() {
     }
 
     Status status;
-    switch (doc->get_operator()) {
-      case Operator::INSERT: {
-        status = internal_insert(*doc);
-        break;
-      }
-      case Operator::UPDATE: {
-        status = internal_update(*doc);
-        break;
-      }
+    const auto op = doc->get_operator();
+    switch (op) {
+      case Operator::INSERT:
+      case Operator::UPDATE:
       case Operator::UPSERT: {
-        status = internal_upsert(*doc);
+        auto [row, first] = replayed_rows.try_emplace(doc->pk_ref(), 0);
+        // A write can reach the WAL and fail before updating the ID map.
+        // Its retry must replace the row replay just rebuilt for this key.
+        if (!first) {
+          doc->set_doc_id(row->second);
+        }
+        if (!first || op == Operator::UPDATE) {
+          status = internal_update(*doc);
+        } else if (op == Operator::INSERT) {
+          status = internal_insert(*doc);
+        } else {
+          status = internal_upsert(*doc);  // Legacy WAL without a predecessor.
+        }
+        row->second = doc->doc_id();
         break;
       }
       case Operator::DELETE: {
+        auto row = replayed_rows.find(doc->pk_ref());
+        if (row != replayed_rows.end()) {
+          doc->set_doc_id(row->second);
+          replayed_rows.erase(row);
+        }
         status = internal_delete(*doc);
         break;
       }
@@ -5016,13 +5040,8 @@ Status SegmentImpl::recover() {
       return status;
     }
 
-    recovered_doc_count[static_cast<size_t>(doc->get_operator())]++;
+    recovered_doc_count[static_cast<size_t>(op)]++;
   }
-
-  const auto added_docs = recovered_doc_count[0] +  // INSERT
-                          recovered_doc_count[1] +  // UPSERT
-                          recovered_doc_count[2];   // UPDATE
-  mem_block.max_doc_id_ += added_docs;
 
   ret = recover_wal_file->close();
   if (ret != 0) {
@@ -5078,6 +5097,12 @@ Status SegmentImpl::open_wal_file() {
 Status SegmentImpl::append_wal(const Doc &doc) {
   if (fts_indexer_) {
     auto s = fts_indexer_->prepare_write(doc);
+    CHECK_RETURN_STATUS(s);
+  }
+  // A checkpoint removes the full block's WAL. Log the next row in the new
+  // block before applying it or marking its predecessor deleted.
+  if (doc.get_operator() != Operator::DELETE && ready_for_dump_block()) {
+    auto s = flush_unsafe();
     CHECK_RETURN_STATUS(s);
   }
   std::vector<uint8_t> buf = doc.serialize();
