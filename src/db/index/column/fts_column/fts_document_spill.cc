@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cstring>
 #include "db/common/typedef.h"
-#include "tokenizer/tokenizer_factory.h"
 #include "fts_stream.h"
 #include "fts_types.h"
 
@@ -441,16 +440,16 @@ Result<std::vector<std::vector<FtsFieldSource::Ptr>>> PrepareSpilledFtsDocument(
         Status::InvalidArgument("Invalid FTS document spill configuration"));
   }
   // Two cached inputs and key comparison windows, stdio buffers, per-field
-  // capture and one analyzer reserve. The remaining space holds both arrays.
+  // capture. The remaining space holds both sort arrays.
   const size_t overhead =
       65536 + fields.size() * 1024 + 2 * schema.identity_bytes();
-  if (prepare_bytes / 2 <= overhead + 2 * sizeof(TokenRef)) {
+  if (prepare_bytes <= overhead + 2 * sizeof(TokenRef)) {
     return tl::make_unexpected(Status{StatusCode::RESOURCE_EXHAUSTED,
                                       "FTS spill workspace too small"});
   }
   const size_t capacity = std::min<size_t>(
-      UINT32_MAX, (prepare_bytes / 2 - overhead) / (2 * sizeof(TokenRef)));
-  // The analyzer and sort buffers already occupy the prepare reservation.
+      UINT32_MAX, (prepare_bytes - overhead) / (2 * sizeof(TokenRef)));
+  // The sort buffers already occupy the prepare reservation.
   auto workspace = FtsSpoolWorkspace::Create(segment_path, disk_bytes, 4, 0);
   if (!workspace) {
     return tl::make_unexpected(workspace.error());
@@ -474,14 +473,17 @@ Result<std::vector<std::vector<FtsFieldSource::Ptr>>> PrepareSpilledFtsDocument(
         return tl::make_unexpected(initial.error());
       }
       Sorter sorter(*store, capacity, std::move(*initial));
-      auto status = fields[i].analyzer->pipeline->analyze_to(
-          *text[i],
-          [&](std::string_view key, uint32_t, uint32_t pos) {
-            return sorter.add(key, pos);
-          },
-          prepare_bytes / 2);
-      CHECK_RETURN_STATUS_EXPECTED(status);
-      status = sorter.finish();
+      {
+        auto tokens = fields[i].analyzer->analyze(*text[i]);
+        if (!tokens) {
+          return tl::make_unexpected(tokens.error());
+        }
+        for (const auto &token : *tokens) {
+          auto status = sorter.add(token.text, token.position);
+          CHECK_RETURN_STATUS_EXPECTED(status);
+        }
+      }
+      auto status = sorter.finish();
       CHECK_RETURN_STATUS_EXPECTED(status);
       length = sorter.count();
     }

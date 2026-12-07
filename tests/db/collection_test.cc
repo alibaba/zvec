@@ -553,34 +553,6 @@ TEST_F(CollectionTest, RejectsUnflushableFtsSchemaBeforeCreateOrIndexChange) {
   EXPECT_EQ(1u, current->fts_fields().size());
 }
 
-TEST_F(CollectionTest,
-       RejectsUnwritableFilterChainBeforeCreatingOrRollingOver) {
-  auto params = std::make_shared<FtsIndexParams>(
-      "standard", std::vector<std::string>(17000, "lowercase"));
-  CollectionSchema schema("filters");
-  ASSERT_TRUE(schema
-                  .add_field(std::make_shared<FieldSchema>(
-                      "body", DataType::STRING, true, params))
-                  .ok());
-  auto created = Collection::CreateAndOpen(col_path, schema, options_);
-  ASSERT_FALSE(created);
-  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, created.error().code());
-  EXPECT_FALSE(ailego::FileHelper::IsExist(col_path.c_str()));
-  ASSERT_TRUE(schema.drop_index("body").ok());
-  ASSERT_NO_FATAL_FAILURE(create(schema));
-  Doc doc;
-  doc.set_pk("id");
-  ASSERT_TRUE(doc.set<std::string>("body", "searchable"));
-  std::vector<Doc> docs{doc};
-  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 1));
-  auto status = collection_->create_index("body", params);
-  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, status.code());
-  auto published = VersionManager::Recovery(col_path);
-  ASSERT_TRUE(published);
-  EXPECT_TRUE(
-      (*published)->get_current_version().persisted_segment_metas().empty());
-}
-
 TEST_F(CollectionTest, RepeatedAnalyzerConfigurationCanFlushReindexAndClose) {
   CollectionSchema schema("repeated");
   auto params = std::make_shared<FtsIndexParams>(
@@ -622,50 +594,46 @@ TEST_F(CollectionTest, RepeatedAnalyzerConfigurationCanFlushReindexAndClose) {
   EXPECT_EQ("id", hits->front()->pk_ref());
 }
 
-TEST_F(CollectionTest, FirstFtsBackfillUsesTheTargetWritersTokenBudget) {
-  CollectionSchema schema("backfill");
+TEST_F(CollectionTest, DirectWritesAndFirstFtsBackfillUseTheSameFilters) {
   auto filters = std::make_shared<FtsIndexParams>(
       "whitespace", std::vector<std::string>{"ascii_folding", "lowercase"});
-  ASSERT_TRUE(schema
-                  .add_field(std::make_shared<FieldSchema>(
-                      "body", DataType::STRING, true, filters))
-                  .ok());
-  std::vector<Doc> docs(1);
-  docs[0].set_pk("old");
-  docs[0].set("body", std::string(256 * 1024, 'x') + " needle");
-  // A single token exceeds the two filters' shared transformation workspace.
-  ASSERT_NO_FATAL_FAILURE(create(schema));
-  auto direct = collection_->insert(docs);
-  ASSERT_TRUE(direct && direct->size() == 1);
-  ASSERT_EQ(StatusCode::RESOURCE_EXHAUSTED, direct->front().code());
-  ASSERT_TRUE(collection_->destroy().ok());
-  collection_.reset();
-
-  ASSERT_TRUE(schema.drop_index("body").ok());
-  ASSERT_NO_FATAL_FAILURE(create(schema));
-  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 1));
-  auto backfill = collection_->create_index("body", filters);
-  ASSERT_EQ(direct->front().code(), backfill.code()) << backfill.message();
-  ASSERT_NO_FATAL_FAILURE(reopen());
-  auto reopened_schema = collection_->schema();
-  ASSERT_TRUE(reopened_schema && !reopened_schema->has_fts_field());
-
-  // A tokenizer that can borrow the long token can index the same stored row.
-  backfill = collection_->create_index(
-      "body", std::make_shared<FtsIndexParams>("whitespace",
-                                               std::vector<std::string>{}));
-  ASSERT_TRUE(backfill.ok()) << backfill.message();
-  ASSERT_NO_FATAL_FAILURE(reopen());
-  SearchQuery query;
-  query.target_.field_name_ = "body";
-  FtsClause clause;
-  clause.query_string_ = "needle";
-  query.target_.clause_ = clause;
-  query.topk_ = 1;
-  auto hits = collection_->query(query);
-  ASSERT_TRUE(hits) << hits.error().message();
-  ASSERT_EQ(1u, hits->size());
-  EXPECT_EQ("old", hits->front()->pk_ref());
+  std::string word(256 * 1024, 'X');
+  word += "É";
+  for (bool backfill : {false, true}) {
+    SCOPED_TRACE(backfill);
+    CollectionSchema schema("backfill");
+    ASSERT_TRUE(
+        schema
+            .add_field(std::make_shared<FieldSchema>(
+                "body", DataType::STRING, true, backfill ? nullptr : filters))
+            .ok());
+    ASSERT_NO_FATAL_FAILURE(create(schema));
+    std::vector<Doc> docs(1);
+    docs[0].set_pk("old");
+    ASSERT_TRUE(docs[0].set("body", word));
+    ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), 1));
+    if (backfill) {
+      auto status = collection_->create_index("body", filters);
+      ASSERT_TRUE(status.ok()) << status.message();
+    }
+    SearchQuery query;
+    query.target_.field_name_ = "body";
+    FtsClause clause;
+    clause.query_string_ = std::string(256 * 1024, 'x') + "e";
+    query.target_.clause_ = clause;
+    query.topk_ = 1;
+    auto expect_hit = [&] {
+      auto hits = collection_->query(query);
+      ASSERT_TRUE(hits) << hits.error().message();
+      ASSERT_EQ(1u, hits->size());
+      EXPECT_EQ("old", hits->front()->pk_ref());
+    };
+    ASSERT_NO_FATAL_FAILURE(expect_hit());
+    ASSERT_NO_FATAL_FAILURE(reopen());
+    ASSERT_NO_FATAL_FAILURE(expect_hit());
+    ASSERT_TRUE(collection_->destroy().ok());
+    collection_.reset();
+  }
 }
 
 TEST_F(CollectionTest, LegacyFtsIndexChangePreservesOptimizeAdmission) {
@@ -686,8 +654,9 @@ TEST_F(CollectionTest, LegacyFtsIndexChangePreservesOptimizeAdmission) {
       internal::CreateLegacyFtsCollection(col_path, schema, options_);
   ASSERT_TRUE(created) << created.error().message();
   collection_ = std::move(*created);
-  auto oversized = std::make_shared<FtsIndexParams>(
-      "standard", std::vector<std::string>(17000, "lowercase"));
+  auto oversized =
+      std::make_shared<FtsIndexParams>("standard", std::vector<std::string>{},
+                                       "{" + std::string(1u << 20, ' ') + "}");
   auto reject_index = [&] {
     auto status = collection_->create_index("body", oversized);
     ASSERT_EQ(StatusCode::RESOURCE_EXHAUSTED, status.code())
@@ -738,8 +707,7 @@ TEST_F(CollectionTest, LegacyFtsIndexChangePreservesOptimizeAdmission) {
 
 TEST_F(CollectionTest, LegacyWriterBackfillsSecondFtsFieldBeforeReopen) {
   CollectionSchema schema("backfill");
-  // This legacy pipeline fits sealed metadata but exceeds run analyzer
-  // admission.
+  // A long chain supported by the shared analyzer can also migrate to runs.
   auto original_filters = std::make_shared<FtsIndexParams>(
       "standard", std::vector<std::string>(17000, "lowercase"));
   ASSERT_TRUE(schema
@@ -800,10 +768,6 @@ TEST_F(CollectionTest, LegacyWriterBackfillsSecondFtsFieldBeforeReopen) {
                                 hits->back()->pk_ref()};
   std::sort(keys.begin(), keys.end());
   EXPECT_EQ((std::vector<std::string>{"new", "old"}), keys);
-  // Replacing the legacy-only analyzer makes the whole schema migratable.
-  status =
-      collection_->create_index("title", std::make_shared<FtsIndexParams>());
-  ASSERT_TRUE(status.ok()) << status.message();
   status = collection_->optimize();
   ASSERT_TRUE(status.ok()) << status.message();
 }

@@ -48,36 +48,6 @@ class StandardTokenizerTest : public ::testing::Test {
 
 // --- ASCII basics (existing behavior preserved) ---
 
-TEST_F(StandardTokenizerTest, StreamsLongNaturalWordsAtMaxTokenLength) {
-  for (std::string unit : {"A", "한", "ท"}) {
-    std::string word;
-    for (unsigned n = 0; n < 80000; ++n) {
-      word += unit;
-    }
-    auto input = "中 " + word;
-    uint32_t count = 0;
-    auto status = pipeline_->analyze_to(
-        input,
-        [&](std::string_view term, uint32_t off, uint32_t pos) {
-          EXPECT_EQ(count, pos);
-          if (count == 0) {
-            EXPECT_EQ("中", term);
-            EXPECT_EQ(0u, off);
-          } else {
-            size_t index = (count - 1) * 255 * unit.size();
-            EXPECT_EQ(4 + index, off);
-            EXPECT_EQ(std::string_view(word).substr(index, 255 * unit.size()),
-                      term);
-          }
-          ++count;
-          return zvec::Status::OK();
-        },
-        64u << 10);
-    ASSERT_TRUE(status.ok()) << status.message();
-    EXPECT_EQ(count, 1u + (80000 + 254) / 255);
-  }
-}
-
 TEST_F(StandardTokenizerTest, SimpleAsciiWords) {
   auto tokens = tokenize("hello world");
   ASSERT_EQ(tokens.size(), 2u);

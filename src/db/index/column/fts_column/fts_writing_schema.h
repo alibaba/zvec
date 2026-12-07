@@ -2,19 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <string_view>
 #include <zvec/db/schema.h>
+#include "tokenizer/tokenizer_factory.h"
 #include "fts_write_budget.h"
 
 namespace zvec::fts {
-
-class TokenizerPipeline;
 
 struct FtsWritingAnalyzer {
   FtsWriteBudget::Lease lease;
   // Own the pipeline-manager reference for exactly the lifetime of its lease.
   std::shared_ptr<const zvec::FtsIndexParams> params;
   std::string identity;
-  std::shared_ptr<TokenizerPipeline> pipeline;
+  PreparedTokenizerPipeline pipeline;
+  Result<std::vector<Token>> analyze(std::string_view text) const;
 };
 
 // A collection shares the admitted pipelines and field bindings across writer
@@ -27,7 +28,6 @@ class FtsWritingSchema {
     std::shared_ptr<const FtsWritingAnalyzer> analyzer;
   };
   static Result<Ptr> Open(const FieldSchemaPtrList &fields,
-                          size_t prepare_bytes,
                           const std::shared_ptr<FtsWriteBudget> &budget);
   const std::vector<Field> &fields() const {
     return fields_;
@@ -40,7 +40,6 @@ class FtsWritingSchema {
   FtsWriteBudget::Lease lease_;
   std::vector<Field> fields_;
   size_t identity_bytes_{0};
-  size_t prepare_bytes_{0};
 };
 
 }  // namespace zvec::fts

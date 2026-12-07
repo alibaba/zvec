@@ -397,29 +397,6 @@ TEST_F(FtsQueryTest, BasicFtsQuery) {
   ASSERT_LE(results.size(), 3u);
 }
 
-TEST_F(FtsQueryTest, OversizedJiebaModelIsRejectedBeforeLoading) {
-  const auto dir = kTestPath + ".dict";
-  std::filesystem::create_directories(dir);
-  AILEGO_DEFER([&] { FileHelper::RemoveDirectory(dir); });
-  const auto file = dir + "/jieba.dict.utf8";
-  {
-    std::ofstream dict(file);
-    ASSERT_TRUE(dict << "中国 1 n\n");
-  }
-  std::filesystem::resize_file(file, (64u << 20) + 1);
-  CollectionSchema schema("oversized_model");
-  auto params = std::make_shared<FtsIndexParams>(
-      "jieba", std::vector<std::string>{},
-      R"({"cut_mode":"full","jieba_dict_dir":")" + dir + R"("})");
-  ASSERT_TRUE(schema
-                  .add_field(std::make_shared<FieldSchema>(
-                      "content", DataType::STRING, true, params))
-                  .ok());
-  auto refused = Collection::CreateAndOpen(kTestPath, schema, {});
-  ASSERT_FALSE(refused);
-  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, refused.error().code());
-}
-
 TEST_F(FtsQueryTest, RunWriterCheckpointReplacementAndSeal) {
   for (bool mmap : {false, true}) {
     SCOPED_TRACE(mmap);

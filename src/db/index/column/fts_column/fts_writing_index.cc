@@ -103,8 +103,7 @@ Result<FtsWritingIndex::Ptr> FtsWritingIndex::Open(
     options.memory = std::make_shared<FtsWriteBudget>(options.active_bytes,
                                                       options.prepare_bytes);
   }
-  auto analysis =
-      FtsWritingSchema::Open(fields, options.prepare_bytes, options.memory);
+  auto analysis = FtsWritingSchema::Open(fields, options.memory);
   if (!analysis) {
     return tl::make_unexpected(analysis.error());
   }

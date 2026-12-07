@@ -294,20 +294,6 @@ bool filter_token(const std::vector<Token> &tokens, size_t *index,
   return true;
 }
 
-bool expand_token(const std::vector<Token> &tokens, size_t *index,
-                  uint32_t *position, std::vector<Token> *output,
-                  std::vector<std::pair<size_t, size_t>> *parts) {
-  const auto &text = tokens[*index].text;
-  const bool ascii = std::all_of(text.begin(), text.end(),
-                                 [](unsigned char ch) { return ch < 0x80; });
-  if (ascii) {
-    return filter_token(tokens, index, AsciiCodepoints(text), position, output,
-                        parts);
-  }
-  return filter_token(tokens, index, decode_utf8_codepoints(text), position,
-                      output, parts);
-}
-
 }  // namespace
 
 std::vector<Token> CodeTokenFilter::filter(std::vector<Token> tokens) const {
@@ -317,50 +303,23 @@ std::vector<Token> CodeTokenFilter::filter(std::vector<Token> tokens) const {
   std::vector<std::pair<size_t, size_t>> scratch_parts;
   uint32_t next_position = 0;
   for (size_t token_index = 0; token_index < tokens.size(); ++token_index) {
-    if (!expand_token(tokens, &token_index, &next_position, &output,
-                      &scratch_parts)) {
-      return output;
+    const auto &text = tokens[token_index].text;
+    const bool ascii = std::all_of(text.begin(), text.end(),
+                                   [](unsigned char ch) { return ch < 0x80; });
+    if (ascii) {
+      if (!filter_token(tokens, &token_index, AsciiCodepoints(text),
+                        &next_position, &output, &scratch_parts)) {
+        return output;
+      }
+    } else {
+      const auto chars = decode_utf8_codepoints(text);
+      if (!filter_token(tokens, &token_index, chars, &next_position, &output,
+                        &scratch_parts)) {
+        return output;
+      }
     }
   }
   return output;
-}
-
-Status CodeTokenFilter::analyze_to(const Producer &produce,
-                                   const TokenSink &sink,
-                                   size_t workspace) const {
-  std::vector<Token> window, output;
-  std::vector<std::pair<size_t, size_t>> parts;
-  window.reserve(4);
-  size_t current = 0;
-  uint32_t position = 0;
-  auto emit = [&]() {
-    output.clear();
-    if (!expand_token(window, &current, &position, &output, &parts)) {
-      return Status::InvalidArgument("Code token position exceeds uint32");
-    }
-    for (const auto &token : output) {
-      auto status = sink(token.text, token.offset, token.position);
-      if (!status.ok()) {
-        return status;
-      }
-    }
-    window.erase(window.begin(), window.begin() + current);
-    current = 1;
-    return Status::OK();
-  };
-  auto status =
-      produce([&](std::string_view word, uint32_t offset, uint32_t pos) {
-        if (workspace <= 4096 || word.size() > (workspace - 4096) / 256) {
-          return Status{StatusCode::RESOURCE_EXHAUSTED,
-                        "Code token exceeds workspace"};
-        }
-        window.push_back({std::string(word), offset, pos});
-        return window.size() == current + 3 ? emit() : Status::OK();
-      });
-  while (status.ok() && current < window.size()) {
-    status = emit();
-  }
-  return status;
 }
 
 }  // namespace zvec::fts

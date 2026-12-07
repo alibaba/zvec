@@ -6,6 +6,7 @@
 #include <array>
 #include <cstring>
 #include <new>
+#include <stdexcept>
 #include <zvec/ailego/internal/platform.h>
 #include "db/common/typedef.h"
 #include "db/index/common/manifest_codec.h"
@@ -667,12 +668,12 @@ Status PreparedFtsDocument::Impl::add(uint32_t field, std::string_view key,
   if (!id) {
     if (postings.size() >= buckets.size()) {
       // Budget for simultaneous old/new vectors, allocator rounding and per-
-      // field state. The other half belongs to the analyzer.
+      // field state.
       size_t capacity = buckets.empty() ? 8 : buckets.size() * 2;
       if (capacity > UINT32_MAX ||
-          capacity > (data->prepare_limit / 2 -
-                      fields.capacity() * sizeof(PendingField)) /
-                         (3 * (sizeof(PendingPosting) + sizeof(uint32_t)))) {
+          capacity >
+              (data->prepare_limit - fields.capacity() * sizeof(PendingField)) /
+                  (3 * (sizeof(PendingPosting) + sizeof(uint32_t)))) {
         return Full();
       }
       postings.reserve(capacity);
@@ -729,8 +730,29 @@ FtsActiveBuffer::FtsActiveBuffer(std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)) {}
 FtsActiveBuffer::~FtsActiveBuffer() = default;
 
+Result<std::vector<Token>> FtsWritingAnalyzer::analyze(
+    std::string_view text) const {
+  if (text.size() > UINT32_MAX) {
+    return tl::make_unexpected(
+        Status::InvalidArgument("FTS field exceeds the token offset range"));
+  }
+  try {
+    const auto &ready = pipeline.get();
+    if (!ready) {
+      return tl::make_unexpected(ready.error());
+    }
+    return (*ready)->process(std::string(text));
+  } catch (const std::bad_alloc &) {
+    return tl::make_unexpected(Status{StatusCode::RESOURCE_EXHAUSTED,
+                                      "Cannot allocate FTS analysis buffer"});
+  } catch (const std::length_error &) {
+    return tl::make_unexpected(Status{StatusCode::RESOURCE_EXHAUSTED,
+                                      "FTS analysis buffer exceeds capacity"});
+  }
+}
+
 Result<FtsWritingSchema::Ptr> FtsWritingSchema::Open(
-    const FieldSchemaPtrList &fields, size_t prepare_bytes,
+    const FieldSchemaPtrList &fields,
     const std::shared_ptr<FtsWriteBudget> &budget) {
   if (!budget) {
     return tl::make_unexpected(
@@ -756,13 +778,6 @@ Result<FtsWritingSchema::Ptr> FtsWritingSchema::Open(
                      return a.name == b->name() &&
                             *a.analyzer->params == *b->index_params();
                    })) {
-      if (prepare_bytes < existing->prepare_bytes_) {
-        for (const auto &field : existing->fields_) {
-          status =
-              field.analyzer->pipeline->validate_streaming(prepare_bytes / 2);
-          CHECK_RETURN_STATUS_EXPECTED(status);
-        }
-      }
       return existing;
     }
   }
@@ -777,7 +792,6 @@ Result<FtsWritingSchema::Ptr> FtsWritingSchema::Open(
   }
   auto schema = std::make_shared<FtsWritingSchema>();
   schema->lease_ = std::move(*schema_lease);
-  schema->prepare_bytes_ = prepare_bytes;
   schema->fields_.reserve(fields.size());
   for (const auto &field : fields) {
     auto params =
@@ -802,7 +816,7 @@ Result<FtsWritingSchema::Ptr> FtsWritingSchema::Open(
       }
       auto owner =
           std::static_pointer_cast<zvec::FtsIndexParams>(params->clone());
-      auto pipeline = detail::AcquireFtsWritingPipeline(*owner);
+      auto pipeline = detail::PrepareFtsPipeline(*owner);
       if (!pipeline) {
         return tl::make_unexpected(pipeline.error());
       }
@@ -813,8 +827,6 @@ Result<FtsWritingSchema::Ptr> FtsWritingSchema::Open(
                              std::move(identity), std::move(*pipeline)});
       budget->analyzers_.push_back(analyzer);
     }
-    status = analyzer->pipeline->validate_streaming(prepare_bytes / 2);
-    CHECK_RETURN_STATUS_EXPECTED(status);
     schema->identity_bytes_ += analyzer->identity.size() + field->name().size();
     schema->fields_.push_back({field->name(), std::move(analyzer)});
   }
@@ -829,7 +841,7 @@ Result<std::shared_ptr<FtsActiveBuffer>> FtsActiveBuffer::Create(
   if (!budget) {
     budget = std::make_shared<FtsWriteBudget>(active_bytes, prepare_bytes);
   }
-  auto schema = FtsWritingSchema::Open(fields, prepare_bytes, budget);
+  auto schema = FtsWritingSchema::Open(fields, budget);
   if (!schema) {
     return tl::make_unexpected(schema.error());
   }
@@ -841,7 +853,7 @@ Result<std::shared_ptr<FtsActiveBuffer>> FtsActiveBuffer::Create(
     const std::shared_ptr<FtsWriteBudget> &budget,
     const std::shared_ptr<FtsReadBudget> &read_budget) {
   const auto count = schema->fields().size();
-  if (!count || prepare_bytes / 2 < count * sizeof(PendingField) + 1024) {
+  if (!count || prepare_bytes < count * sizeof(PendingField) + 1024) {
     return tl::make_unexpected(
         Status::InvalidArgument("Invalid FTS active configuration"));
   }
@@ -923,14 +935,13 @@ Result<std::unique_ptr<PreparedFtsDocument>> FtsActiveBuffer::prepare(
     }
     if (fields[i]) {
       pending.document.present = true;
-      status = data.schema->fields()[i].analyzer->pipeline->analyze_to(
-          *fields[i],
-          [&](std::string_view key, uint32_t, uint32_t pos) {
-            return doc->add(i, key, pos);
-          },
-          data.prepare_limit / 2);
-      if (!status.ok()) {
-        return tl::make_unexpected(status);
+      auto tokens = data.schema->fields()[i].analyzer->analyze(*fields[i]);
+      if (!tokens) {
+        return tl::make_unexpected(tokens.error());
+      }
+      for (const auto &token : *tokens) {
+        status = doc->add(i, token.text, token.position);
+        CHECK_RETURN_STATUS_EXPECTED(status);
       }
     }
   }

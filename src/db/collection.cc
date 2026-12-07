@@ -489,9 +489,8 @@ bool CollectionImpl::use_fts_runs_after_schema_change(
 Status CollectionImpl::admit_fts_schema(
     const FieldSchemaPtrList &fields,
     fts::FtsWritingSchema::Ptr *analysis) const {
-  auto admitted = fts::FtsWritingSchema::Open(
-      fields, fts::FtsWritingOptions{}.prepare_bytes,
-      version_manager_->fts_write_budget());
+  auto admitted =
+      fts::FtsWritingSchema::Open(fields, version_manager_->fts_write_budget());
   if (!admitted) {
     return admitted.error();
   }

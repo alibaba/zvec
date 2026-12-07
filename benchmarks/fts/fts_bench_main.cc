@@ -2259,9 +2259,7 @@ static Status index_build(bool search_writing) {
                 << "\nMETRIC\twriting_active_arena_used_peak_bytes\t"
                 << usage.peak_active_used
                 << "\nMETRIC\twriting_frozen_arena_used_peak_bytes\t"
-                << usage.peak_frozen_used
-                << "\nMETRIC\tjieba_model_admitted_input_peak_bytes\t"
-                << zvec::fts::JiebaModelPeakInputBytes() << '\n';
+                << usage.peak_frozen_used << '\n';
       writer.reset();
       retirement->retry();
     } else {

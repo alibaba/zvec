@@ -61,8 +61,7 @@ enum class WordBreakClass : uint8_t {
   ExtendedPictographic,
 };
 
-struct StandardCodepoint {
-  int32_t cp{0};
+struct StandardCodepoint : UnicodeCodepoint {
   WordBreakClass cls{WordBreakClass::Other};
   bool extended_pictographic{false};
   bool emoji_modifier_base{false};
@@ -141,6 +140,10 @@ size_t estimate_token_capacity(size_t byte_size) {
     return kMaxInitialTokenCapacity;
   }
   return capacity;
+}
+
+size_t estimate_codepoint_capacity(size_t byte_size) {
+  return byte_size / 2 + 1;
 }
 
 template <typename Range, size_t N>
@@ -281,6 +284,11 @@ bool is_extend_or_format(WordBreakClass cls) {
   return cls == WordBreakClass::Extend || cls == WordBreakClass::Format;
 }
 
+bool previous_is_zwj(const std::vector<StandardCodepoint> &codepoints,
+                     size_t index) {
+  return index > 0 && codepoints[index - 1].cls == WordBreakClass::ZWJ;
+}
+
 bool is_extended_pictographic_codepoint(const StandardCodepoint &codepoint) {
   return codepoint.cls == WordBreakClass::ExtendedPictographic ||
          codepoint.extended_pictographic;
@@ -398,62 +406,48 @@ std::array<CodepointCacheEntry, kCodepointCacheSize> *codepoint_cache() {
   return &cache;
 }
 
-// Scanner positions are byte offsets into the caller's input. Rewind and
-// lookahead only decode the codepoints they visit, independent of word length.
-class StandardText {
- public:
-  explicit StandardText(std::string_view text) : text_(text) {}
-  size_t size() const {
-    return text_.size();
-  }
-  size_t next(size_t offset) const {
-    int32_t cp;
-    size_t bytes;
-    return offset + (decode_utf8_codepoint(data(), size(), offset, &cp, &bytes)
-                         ? bytes
-                         : 1);
-  }
-  size_t previous(size_t offset) const {
-    size_t first = offset - 1;
-    if ((data()[first] & 0xc0) == 0x80) {
-      while (first && offset - first < 4 && (data()[first] & 0xc0) == 0x80) {
-        --first;
-      }
-      if (next(first) == offset) {
-        return first;
-      }
-    }
-    // Malformed bytes are individual scanner positions.
-    return offset - 1;
-  }
-  StandardCodepoint operator[](size_t offset) const {
-    StandardCodepoint point;
-    size_t bytes = 1;
-    if (decode_utf8_codepoint(data(), size(), offset, &point.cp, &bytes)) {
-      const auto props = get_codepoint_properties(point.cp, codepoint_cache());
-      point.cls = props.cls;
-      point.extended_pictographic = props.extended_pictographic;
-      point.emoji_modifier_base = props.emoji_modifier_base;
-      point.emoji_modifier = props.emoji_modifier;
-    }
-    return point;
-  }
+std::vector<StandardCodepoint> decode_standard_utf8(const std::string &text) {
+  std::vector<StandardCodepoint> codepoints;
+  codepoints.reserve(estimate_codepoint_capacity(text.size()));
+  auto *cache = codepoint_cache();
+  const auto *data = reinterpret_cast<const uint8_t *>(text.data());
+  size_t len = text.size();
+  size_t index = 0;
 
- private:
-  const uint8_t *data() const {
-    return reinterpret_cast<const uint8_t *>(text_.data());
-  }
-  std::string_view text_;
-};
+  while (index < len) {
+    int32_t cp = 0;
+    size_t bytes = 0;
+    if (!decode_utf8_codepoint(data, len, index, &cp, &bytes)) {
+      StandardCodepoint item;
+      item.start = static_cast<uint32_t>(index);
+      item.end = static_cast<uint32_t>(index + 1);
+      item.cls = WordBreakClass::Other;
+      codepoints.push_back(item);
+      ++index;
+      continue;
+    }
 
-bool previous_is_zwj(const StandardText &codepoints, size_t index) {
-  return index != 0 &&
-         codepoints[codepoints.previous(index)].cls == WordBreakClass::ZWJ;
+    StandardCodepoint item;
+    item.cp = cp;
+    item.start = static_cast<uint32_t>(index);
+    item.end = static_cast<uint32_t>(index + bytes);
+    item.valid = true;
+    uint32_t codepoint = static_cast<uint32_t>(cp);
+    CodepointProperties props = get_codepoint_properties(codepoint, cache);
+    item.cls = props.cls;
+    item.extended_pictographic = props.extended_pictographic;
+    item.emoji_modifier_base = props.emoji_modifier_base;
+    item.emoji_modifier = props.emoji_modifier;
+    codepoints.push_back(item);
+    index += bytes;
+  }
+  return codepoints;
 }
 
-size_t next_significant(const StandardText &codepoints, size_t index) {
+size_t next_significant(const std::vector<StandardCodepoint> &codepoints,
+                        size_t index) {
   while (index < codepoints.size() && is_ignored(codepoints[index].cls)) {
-    index = codepoints.next(index);
+    ++index;
   }
   return index;
 }
@@ -518,90 +512,94 @@ bool is_keycap_base(const StandardCodepoint &codepoint) {
          codepoint.cp == '*';
 }
 
-size_t consume_extend_or_format(const StandardText &codepoints, size_t index) {
+size_t consume_extend_or_format(
+    const std::vector<StandardCodepoint> &codepoints, size_t index) {
   while (index < codepoints.size() &&
          is_extend_or_format(codepoints[index].cls)) {
-    index = codepoints.next(index);
+    ++index;
   }
   return index;
 }
 
-size_t consume_extend_format_and_modifier(const StandardText &codepoints,
-                                          size_t index) {
+size_t consume_extend_format_and_modifier(
+    const std::vector<StandardCodepoint> &codepoints, size_t index) {
   while (index < codepoints.size() &&
          is_extend_or_format(codepoints[index].cls)) {
-    index = codepoints.next(index);
+    ++index;
   }
   if (index < codepoints.size() && codepoints[index].emoji_modifier) {
-    index = consume_extend_or_format(codepoints, codepoints.next(index));
+    index = consume_extend_or_format(codepoints, index + 1);
   }
   return index;
 }
 
-size_t scan_keycap_token(const StandardText &codepoints, size_t start) {
+size_t scan_keycap_token(const std::vector<StandardCodepoint> &codepoints,
+                         size_t start) {
   if (!is_keycap_base(codepoints[start])) {
     return start;
   }
 
-  size_t index = codepoints.next(start);
+  size_t index = start + 1;
   if (index < codepoints.size() &&
       static_cast<uint32_t>(codepoints[index].cp) == kVariationSelector16) {
-    index = codepoints.next(index);
+    ++index;
   }
   if (index >= codepoints.size() ||
       static_cast<uint32_t>(codepoints[index].cp) != kKeycap) {
     return start;
   }
 
-  return consume_extend_or_format(codepoints, codepoints.next(index));
+  return consume_extend_or_format(codepoints, index + 1);
 }
 
-size_t scan_emoji_modifier_token(const StandardText &codepoints, size_t start) {
+size_t scan_emoji_modifier_token(
+    const std::vector<StandardCodepoint> &codepoints, size_t start) {
   if (codepoints[start].emoji_modifier) {
-    return consume_extend_or_format(codepoints, codepoints.next(start));
+    return consume_extend_or_format(codepoints, start + 1);
   }
   if (!codepoints[start].emoji_modifier_base) {
     return start;
   }
 
-  size_t index = codepoints.next(start);
+  size_t index = start + 1;
   while (index < codepoints.size() &&
          is_extend_or_format(codepoints[index].cls) &&
          !codepoints[index].emoji_modifier) {
-    index = codepoints.next(index);
+    ++index;
   }
   if (index >= codepoints.size() || !codepoints[index].emoji_modifier) {
     return start;
   }
 
-  return consume_extend_or_format(codepoints, codepoints.next(index));
+  return consume_extend_or_format(codepoints, index + 1);
 }
 
-size_t scan_emoji_token(const StandardText &codepoints, size_t start) {
-  size_t index =
-      consume_extend_format_and_modifier(codepoints, codepoints.next(start));
+size_t scan_emoji_token(const std::vector<StandardCodepoint> &codepoints,
+                        size_t start) {
+  size_t index = consume_extend_format_and_modifier(codepoints, start + 1);
 
   while (index < codepoints.size()) {
     if (codepoints[index].cls != WordBreakClass::ZWJ) {
       break;
     }
-    index = codepoints.next(index);
+    ++index;
     while (index < codepoints.size() &&
            is_extend_or_format(codepoints[index].cls)) {
-      index = codepoints.next(index);
+      ++index;
     }
     if (index >= codepoints.size() ||
         !is_extended_pictographic_codepoint(codepoints[index])) {
       break;
     }
-    index = codepoints.next(index);
+    ++index;
     index = consume_extend_format_and_modifier(codepoints, index);
   }
   return index;
 }
 
-size_t scan_zwj_ext_pict_token(const StandardText &codepoints, size_t start) {
-  size_t index = codepoints.next(start);
+size_t scan_zwj_ext_pict_token(const std::vector<StandardCodepoint> &codepoints,
+                               size_t start) {
+  size_t index = start + 1;
   if (index >= codepoints.size() ||
       !is_extended_pictographic_codepoint(codepoints[index])) {
     return start;
@@ -609,38 +607,40 @@ size_t scan_zwj_ext_pict_token(const StandardText &codepoints, size_t start) {
   return scan_emoji_token(codepoints, index);
 }
 
-size_t scan_regional_indicator_token(const StandardText &codepoints,
-                                     size_t start) {
-  size_t index = codepoints.next(start);
+size_t scan_regional_indicator_token(
+    const std::vector<StandardCodepoint> &codepoints, size_t start) {
+  size_t index = start + 1;
   while (index < codepoints.size() && is_ignored(codepoints[index].cls)) {
-    index = codepoints.next(index);
+    ++index;
   }
   if (index < codepoints.size() &&
       codepoints[index].cls == WordBreakClass::RegionalIndicator) {
-    index = codepoints.next(index);
+    ++index;
     while (index < codepoints.size() && is_ignored(codepoints[index].cls)) {
-      index = codepoints.next(index);
+      ++index;
     }
   }
   return index;
 }
 
-size_t scan_single_token(const StandardText &codepoints, size_t start) {
-  size_t index = codepoints.next(start);
+size_t scan_single_token(const std::vector<StandardCodepoint> &codepoints,
+                         size_t start) {
+  size_t index = start + 1;
   while (index < codepoints.size() && is_ignored(codepoints[index].cls)) {
-    index = codepoints.next(index);
+    ++index;
   }
   return index;
 }
 
-size_t scan_word_token(const StandardText &codepoints, size_t start) {
-  size_t end = codepoints.next(start);
+size_t scan_word_token(const std::vector<StandardCodepoint> &codepoints,
+                       size_t start) {
+  size_t end = start + 1;
   size_t last_sig = start;
 
   while (end < codepoints.size()) {
     WordBreakClass cls = codepoints[end].cls;
     if (is_ignored(cls)) {
-      end = codepoints.next(end);
+      ++end;
       continue;
     }
     if (cls == WordBreakClass::ExtendNumLet) {
@@ -648,29 +648,29 @@ size_t scan_word_token(const StandardText &codepoints, size_t start) {
         break;
       }
       last_sig = end;
-      end = codepoints.next(end);
+      ++end;
       continue;
     }
     if (cls == WordBreakClass::SingleQuote &&
         codepoints[last_sig].cls == WordBreakClass::HebrewLetter) {
       last_sig = end;
-      end = codepoints.next(end);
+      ++end;
       continue;
     }
     if (is_extended_pictographic_codepoint(codepoints[end]) &&
         previous_is_zwj(codepoints, end)) {
       end = scan_emoji_token(codepoints, end);
-      last_sig = codepoints.previous(end);
+      last_sig = end - 1;
       continue;
     }
     if (cls == WordBreakClass::Ideographic ||
         cls == WordBreakClass::ExtendedPictographic ||
         cls == WordBreakClass::RegionalIndicator || !is_token_start(cls)) {
-      size_t right = next_significant(codepoints, codepoints.next(end));
+      size_t right = next_significant(codepoints, end + 1);
       if (right < codepoints.size() &&
           punctuation_connects(codepoints[last_sig].cls, cls,
                                codepoints[right].cls)) {
-        end = codepoints.next(right);
+        end = right + 1;
         last_sig = right;
         continue;
       }
@@ -681,14 +681,14 @@ size_t scan_word_token(const StandardText &codepoints, size_t start) {
       break;
     }
     last_sig = end;
-    end = codepoints.next(end);
+    ++end;
   }
   return end;
 }
 
-bool span_has_core_token(const StandardText &codepoints, size_t start,
-                         size_t end) {
-  for (size_t index = start; index < end; index = codepoints.next(index)) {
+bool span_has_core_token(const std::vector<StandardCodepoint> &codepoints,
+                         size_t start, size_t end) {
+  for (size_t index = start; index < end; ++index) {
     WordBreakClass cls = codepoints[index].cls;
     if (is_token_start(cls)) {
       return true;
@@ -697,49 +697,71 @@ bool span_has_core_token(const StandardText &codepoints, size_t start,
   return false;
 }
 
-size_t trim_non_core_suffix(const StandardText &codepoints, size_t start,
-                            size_t end) {
+size_t trim_non_core_suffix(const std::vector<StandardCodepoint> &codepoints,
+                            size_t start, size_t end) {
   size_t trimmed = end;
   while (trimmed > start) {
-    WordBreakClass cls = codepoints[codepoints.previous(trimmed)].cls;
+    WordBreakClass cls = codepoints[trimmed - 1].cls;
     if (is_token_start(cls) || is_ignored(cls)) {
       break;
     }
-    trimmed = codepoints.previous(trimmed);
+    --trimmed;
   }
   return trimmed;
 }
 
-Status emit_token_span(std::string_view text, const StandardText &points,
-                       size_t start, size_t end, uint32_t max_length,
-                       uint32_t *position, const TokenSink &sink) {
-  auto emit = [&](size_t first, size_t last) {
-    return sink(text.substr(first, last - first), static_cast<uint32_t>(first),
-                (*position)++);
-  };
-  size_t first = start;
-  uint32_t count = 0;
-  for (size_t index = start; index < end; index = points.next(index)) {
-    if (count >= max_length && is_token_start(points[index].cls)) {
-      const auto trimmed = trim_non_core_suffix(points, first, index);
-      if (span_has_core_token(points, first, trimmed)) {
-        auto status = emit(first, trimmed);
-        if (!status.ok()) {
-          return status;
-        }
-      }
-      first = index;
-      count = 0;
+void emit_non_empty_core_span(const std::string &text,
+                              const std::vector<StandardCodepoint> &codepoints,
+                              size_t start, size_t end, uint32_t *position,
+                              std::vector<Token> *tokens) {
+  if (start >= end || !span_has_core_token(codepoints, start, end)) {
+    return;
+  }
+  Token token;
+  token.text = text.substr(codepoints[start].start,
+                           codepoints[end - 1].end - codepoints[start].start);
+  token.offset = codepoints[start].start;
+  token.position = (*position)++;
+  tokens->push_back(std::move(token));
+}
+
+void emit_token_span(const std::string &text,
+                     const std::vector<StandardCodepoint> &codepoints,
+                     size_t start, size_t end, uint32_t max_token_length,
+                     uint32_t *position, std::vector<Token> *tokens) {
+  if (end - start <= max_token_length) {
+    Token token;
+    token.text = text.substr(codepoints[start].start,
+                             codepoints[end - 1].end - codepoints[start].start);
+    token.offset = codepoints[start].start;
+    token.position = (*position)++;
+    tokens->push_back(std::move(token));
+    return;
+  }
+
+  size_t token_start = start;
+  uint32_t codepoint_count = 0;
+  size_t index = start;
+  while (index < end) {
+    if (codepoint_count >= max_token_length &&
+        is_token_start(codepoints[index].cls)) {
+      size_t emit_end = trim_non_core_suffix(codepoints, token_start, index);
+      emit_non_empty_core_span(text, codepoints, token_start, emit_end,
+                               position, tokens);
+      token_start = index;
+      codepoint_count = 0;
+      continue;
     }
-    ++count;
+    ++codepoint_count;
+    ++index;
   }
-  if (first == start && count <= max_length) {
-    return emit(first, end);
+
+  size_t token_end = end;
+  if (end - token_start > max_token_length) {
+    token_end = trim_non_core_suffix(codepoints, token_start, end);
   }
-  const auto trimmed =
-      count > max_length ? trim_non_core_suffix(points, first, end) : end;
-  return span_has_core_token(points, first, trimmed) ? emit(first, trimmed)
-                                                     : Status::OK();
+  emit_non_empty_core_span(text, codepoints, token_start, token_end, position,
+                           tokens);
 }
 
 bool is_ascii_text(const std::string &text) {
@@ -751,7 +773,7 @@ bool is_ascii_text(const std::string &text) {
   return true;
 }
 
-size_t scan_ascii_word_token(std::string_view text, size_t start) {
+size_t scan_ascii_word_token(const std::string &text, size_t start) {
   size_t end = start + 1;
   size_t last_sig = start;
 
@@ -801,7 +823,7 @@ size_t scan_ascii_word_token(std::string_view text, size_t start) {
   return end;
 }
 
-bool ascii_span_has_core_token(std::string_view text, size_t start,
+bool ascii_span_has_core_token(const std::string &text, size_t start,
                                size_t end) {
   for (size_t index = start; index < end; ++index) {
     auto ch = static_cast<unsigned char>(text[index]);
@@ -812,7 +834,7 @@ bool ascii_span_has_core_token(std::string_view text, size_t start,
   return false;
 }
 
-size_t trim_ascii_non_core_suffix(std::string_view text, size_t start,
+size_t trim_ascii_non_core_suffix(const std::string &text, size_t start,
                                   size_t end) {
   size_t trimmed = end;
   while (trimmed > start) {
@@ -825,22 +847,29 @@ size_t trim_ascii_non_core_suffix(std::string_view text, size_t start,
   return trimmed;
 }
 
-Status emit_non_empty_ascii_core_span(std::string_view text, size_t start,
-                                      size_t end, uint32_t *position,
-                                      const TokenSink &sink) {
+void emit_non_empty_ascii_core_span(const std::string &text, size_t start,
+                                    size_t end, uint32_t *position,
+                                    std::vector<Token> *tokens) {
   if (start >= end || !ascii_span_has_core_token(text, start, end)) {
-    return Status::OK();
+    return;
   }
-  return sink(text.substr(start, end - start), static_cast<uint32_t>(start),
-              (*position)++);
+  Token token;
+  token.text = text.substr(start, end - start);
+  token.offset = static_cast<uint32_t>(start);
+  token.position = (*position)++;
+  tokens->push_back(std::move(token));
 }
 
-Status emit_ascii_token_span(std::string_view text, size_t start, size_t end,
-                             uint32_t max_token_length, uint32_t *position,
-                             const TokenSink &sink) {
+void emit_ascii_token_span(const std::string &text, size_t start, size_t end,
+                           uint32_t max_token_length, uint32_t *position,
+                           std::vector<Token> *tokens) {
   if (end - start <= max_token_length) {
-    return sink(text.substr(start, end - start), static_cast<uint32_t>(start),
-                (*position)++);
+    Token token;
+    token.text = text.substr(start, end - start);
+    token.offset = static_cast<uint32_t>(start);
+    token.position = (*position)++;
+    tokens->push_back(std::move(token));
+    return;
   }
 
   size_t token_start = start;
@@ -850,11 +879,8 @@ Status emit_ascii_token_span(std::string_view text, size_t start, size_t end,
     auto ch = static_cast<unsigned char>(text[index]);
     if (codepoint_count >= max_token_length && is_ascii_letter_or_digit(ch)) {
       size_t emit_end = trim_ascii_non_core_suffix(text, token_start, index);
-      auto status = emit_non_empty_ascii_core_span(text, token_start, emit_end,
-                                                   position, sink);
-      if (!status.ok()) {
-        return status;
-      }
+      emit_non_empty_ascii_core_span(text, token_start, emit_end, position,
+                                     tokens);
       token_start = index;
       codepoint_count = 0;
       continue;
@@ -867,23 +893,22 @@ Status emit_ascii_token_span(std::string_view text, size_t start, size_t end,
   if (end - token_start > max_token_length) {
     token_end = trim_ascii_non_core_suffix(text, token_start, end);
   }
-  return emit_non_empty_ascii_core_span(text, token_start, token_end, position,
-                                        sink);
+  emit_non_empty_ascii_core_span(text, token_start, token_end, position,
+                                 tokens);
 }
 
-Status analyze_ascii(std::string_view text, uint32_t max_token_length,
-                     const TokenSink &sink) {
+std::vector<Token> tokenize_ascii(const std::string &text,
+                                  uint32_t max_token_length) {
+  std::vector<Token> tokens;
+  tokens.reserve(estimate_token_capacity(text.size()));
   uint32_t position = 0;
   size_t index = 0;
   while (index < text.size()) {
     auto ch = static_cast<unsigned char>(text[index]);
     if (is_ascii_letter_or_digit(ch)) {
       size_t end = scan_ascii_word_token(text, index);
-      auto status = emit_ascii_token_span(text, index, end, max_token_length,
-                                          &position, sink);
-      if (!status.ok()) {
-        return status;
-      }
+      emit_ascii_token_span(text, index, end, max_token_length, &position,
+                            &tokens);
       index = end;
       continue;
     }
@@ -892,82 +917,15 @@ Status analyze_ascii(std::string_view text, uint32_t max_token_length,
     if (cls == WordBreakClass::ExtendNumLet) {
       size_t end = scan_ascii_word_token(text, index);
       if (ascii_span_has_core_token(text, index, end)) {
-        auto status = emit_ascii_token_span(text, index, end, max_token_length,
-                                            &position, sink);
-        if (!status.ok()) {
-          return status;
-        }
+        emit_ascii_token_span(text, index, end, max_token_length, &position,
+                              &tokens);
       }
       index = end;
       continue;
     }
     ++index;
   }
-  return Status::OK();
-}
-
-// One scanner step, including ignored spans. Both complete and bounded
-// tokenization must agree on the natural boundary before max_token_length
-// splits the span into emitted tokens.
-struct UnicodeSpan {
-  size_t end;
-  bool emit;
-};
-
-UnicodeSpan scan_unicode_span(const StandardText &points, size_t start) {
-  const auto cls = points[start].cls;
-  if (cls == WordBreakClass::Ideographic || cls == WordBreakClass::Hiragana) {
-    return {scan_single_token(points, start), true};
-  }
-  if (cls == WordBreakClass::Hangul || cls == WordBreakClass::SoutheastAsian) {
-    return {scan_word_token(points, start), true};
-  }
-  if (cls == WordBreakClass::RegionalIndicator) {
-    return {scan_regional_indicator_token(points, start), true};
-  }
-  auto end = scan_keycap_token(points, start);
-  if (end > start) {
-    return {end, true};
-  }
-  if (cls == WordBreakClass::ExtendedPictographic) {
-    return {scan_emoji_token(points, start), true};
-  }
-  if (cls == WordBreakClass::ZWJ) {
-    end = scan_zwj_ext_pict_token(points, start);
-    if (end > start) {
-      return {end, true};
-    }
-  }
-  end = scan_emoji_modifier_token(points, start);
-  if (end > start) {
-    return {end, true};
-  }
-  if (cls == WordBreakClass::ExtendNumLet) {
-    end = scan_word_token(points, start);
-    return {end, span_has_core_token(points, start, end)};
-  }
-  if (is_token_start(cls)) {
-    return {scan_word_token(points, start), true};
-  }
-  return {points.next(start), false};
-}
-
-Status analyze_unicode(std::string_view text, uint32_t max_length,
-                       const TokenSink &sink) {
-  StandardText points(text);
-  uint32_t position = 0;
-  for (size_t start = 0; start < text.size();) {
-    const auto span = scan_unicode_span(points, start);
-    if (span.emit) {
-      auto status = emit_token_span(text, points, start, span.end, max_length,
-                                    &position, sink);
-      if (!status.ok()) {
-        return status;
-      }
-    }
-    start = span.end;
-  }
-  return Status::OK();
+  return tokens;
 }
 
 }  // namespace
@@ -994,45 +952,90 @@ Status StandardTokenizer::init(const ailego::JsonObject &config) {
 
 std::vector<Token> StandardTokenizer::tokenize(const std::string &text) const {
   if (is_ascii_text(text)) {
-    std::vector<Token> tokens;
-    tokens.reserve(estimate_token_capacity(text.size()));
-    analyze_ascii(
-        text, max_token_length_,
-        [&](std::string_view word, uint32_t offset, uint32_t position) {
-          tokens.push_back({std::string(word), offset, position});
-          return Status::OK();
-        });
-    return tokens;
+    return tokenize_ascii(text, max_token_length_);
   }
-  return tokenize_unicode(text);
-}
 
-std::vector<Token> StandardTokenizer::tokenize_unicode(
-    const std::string &text) const {
   std::vector<Token> tokens;
   tokens.reserve(estimate_token_capacity(text.size()));
-  analyze_unicode(
-      text, max_token_length_,
-      [&](std::string_view word, uint32_t offset, uint32_t position) {
-        tokens.push_back({std::string(word), offset, position});
-        return Status::OK();
-      });
-  return tokens;
-}
+  uint32_t position = 0;
+  std::vector<StandardCodepoint> codepoints = decode_standard_utf8(text);
 
-Status StandardTokenizer::analyze_to(std::string_view text,
-                                     const TokenSink &sink,
-                                     size_t workspace_bytes) const {
-  // Mixed documents use Unicode word boundaries even in their ASCII runs.
-  if (std::all_of(text.begin(), text.end(),
-                  [](unsigned char c) { return c < 128; })) {
-    return analyze_ascii(text, max_token_length_, sink);
+  size_t index = 0;
+  while (index < codepoints.size()) {
+    WordBreakClass cls = codepoints[index].cls;
+    if (cls == WordBreakClass::Ideographic || cls == WordBreakClass::Hiragana) {
+      size_t end = scan_single_token(codepoints, index);
+      emit_token_span(text, codepoints, index, end, max_token_length_,
+                      &position, &tokens);
+      index = end;
+      continue;
+    }
+    if (cls == WordBreakClass::Hangul ||
+        cls == WordBreakClass::SoutheastAsian) {
+      size_t end = scan_word_token(codepoints, index);
+      emit_token_span(text, codepoints, index, end, max_token_length_,
+                      &position, &tokens);
+      index = end;
+      continue;
+    }
+    if (cls == WordBreakClass::RegionalIndicator) {
+      size_t end = scan_regional_indicator_token(codepoints, index);
+      emit_token_span(text, codepoints, index, end, max_token_length_,
+                      &position, &tokens);
+      index = end;
+      continue;
+    }
+    size_t end = scan_keycap_token(codepoints, index);
+    if (end > index) {
+      emit_token_span(text, codepoints, index, end, max_token_length_,
+                      &position, &tokens);
+      index = end;
+      continue;
+    }
+    if (cls == WordBreakClass::ExtendedPictographic) {
+      end = scan_emoji_token(codepoints, index);
+      emit_token_span(text, codepoints, index, end, max_token_length_,
+                      &position, &tokens);
+      index = end;
+      continue;
+    }
+    if (cls == WordBreakClass::ZWJ) {
+      end = scan_zwj_ext_pict_token(codepoints, index);
+      if (end > index) {
+        emit_token_span(text, codepoints, index, end, max_token_length_,
+                        &position, &tokens);
+        index = end;
+        continue;
+      }
+    }
+    end = scan_emoji_modifier_token(codepoints, index);
+    if (end > index) {
+      emit_token_span(text, codepoints, index, end, max_token_length_,
+                      &position, &tokens);
+      index = end;
+      continue;
+    }
+    if (cls == WordBreakClass::ExtendNumLet) {
+      end = scan_word_token(codepoints, index);
+      if (span_has_core_token(codepoints, index, end)) {
+        emit_token_span(text, codepoints, index, end, max_token_length_,
+                        &position, &tokens);
+      }
+      index = end;
+      continue;
+    }
+    if (!is_token_start(cls)) {
+      ++index;
+      continue;
+    }
+
+    end = scan_word_token(codepoints, index);
+    emit_token_span(text, codepoints, index, end, max_token_length_, &position,
+                    &tokens);
+    index = end;
   }
-  if (workspace_bytes < minimum_workspace()) {
-    return {StatusCode::RESOURCE_EXHAUSTED,
-            "Insufficient standard analyzer workspace"};
-  }
-  return analyze_unicode(text, max_token_length_, sink);
+
+  return tokens;
 }
 
 }  // namespace zvec::fts

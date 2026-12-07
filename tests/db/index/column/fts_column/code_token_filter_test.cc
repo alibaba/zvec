@@ -85,31 +85,6 @@ TEST(CodeTokenFilterTest, SplitsBeforeLowercasing) {
                         {"14", 62, 8}});
 }
 
-TEST(CodeTokenFilterTest, StreamingMatchesBatchAcrossTokenBoundaries) {
-  CodeTokenFilter filter;
-  const std::vector<Token> input{
-      {"Win32", 0, 0}, {"'", 5, 1},  {"s", 6, 2},     {"getValue", 8, 3},
-      {"'", 16, 4},    {"s", 17, 5}, {"HTTP", 18, 6}, {"caféValue", 23, 7}};
-  std::vector<Token> actual;
-  auto status = filter.analyze_to(
-      [&](const TokenSink &sink) {
-        for (const auto &token : input) {
-          auto result = sink(token.text, token.offset, token.position);
-          if (!result.ok()) {
-            return result;
-          }
-        }
-        return Status::OK();
-      },
-      [&](std::string_view text, uint32_t offset, uint32_t position) {
-        actual.push_back({std::string(text), offset, position});
-        return Status::OK();
-      },
-      1u << 20);
-  ASSERT_TRUE(status.ok()) << status.message();
-  check_tokens(actual, filter.filter(input));
-}
-
 TEST(CodeTokenFilterTest, ExpandsIdentifiersFromJieba) {
   FtsIndexParams params;
   params.tokenizer_name = "jieba";

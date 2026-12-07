@@ -222,10 +222,10 @@ static fts::FtsIndexParams to_internal(const FtsIndexParams &params) {
 }
 
 Status FtsIndexParams::validate() const {
-  auto status = fts::TokenizerFactory::validate(to_internal(*this));
-  if (!status.ok()) {
+  auto pipeline = fts::TokenizerFactory::prepare(to_internal(*this));
+  if (!pipeline.has_value()) {
     return Status::InvalidArgument("invalid FTS index params: ",
-                                   status.message());
+                                   pipeline.error().message());
   }
   return Status::OK();
 }
@@ -304,22 +304,6 @@ Result<std::shared_ptr<fts::TokenizerPipeline>> AcquireFtsPipeline(
     return tl::make_unexpected(prepared.error());
   }
   return prepared->get();
-}
-
-Result<std::shared_ptr<fts::TokenizerPipeline>> AcquireFtsWritingPipeline(
-    FtsIndexParams &params) {
-  if (params.tokenizer_name() != "jieba") {
-    return AcquireFtsPipeline(params);
-  }
-  auto lease = fts::TokenizerFactory::reserve_model(to_internal(params));
-  if (!lease) {
-    return tl::make_unexpected(lease.error());
-  }
-  auto pipeline = AcquireFtsPipeline(params);
-  if (pipeline) {
-    (*pipeline)->retain_model(std::move(*lease));
-  }
-  return pipeline;
 }
 
 Result<size_t> FtsAnalysisMetadataBytes(const FtsIndexParams &params,

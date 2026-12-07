@@ -2,92 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "db/index/column/fts_column/fts_active_buffer.h"
-#include <libstemmer.h>
 #include <ailego/pattern/defer.h>
 #include <gtest/gtest.h>
 #include "db/common/file_helper.h"
 #include "db/index/column/fts_column/fts_document_spill.h"
 #include "db/index/column/fts_column/fts_writing_index.h"
 #include "db/index/column/fts_column/fts_writing_reader.h"
-#include "db/index/column/fts_column/tokenizer/stemmer_token_filter.h"
-#include "db/index/column/fts_column/tokenizer/tokenizer_factory.h"
 
 namespace zvec::fts {
 namespace {
-
-void ExpectAnalysis(const FtsIndexParams &params, const std::string &input,
-                    size_t budget) {
-  auto pipeline = TokenizerFactory::create(params);
-  ASSERT_TRUE(pipeline);
-  const auto expected = (*pipeline)->process(input);
-  std::vector<Token> actual;
-  auto status = (*pipeline)->analyze_to(
-      input,
-      [&](std::string_view word, uint32_t off, uint32_t pos) {
-        actual.push_back({std::string(word), off, pos});
-        return Status::OK();
-      },
-      budget);
-  ASSERT_TRUE(status.ok()) << status.message();
-  ASSERT_EQ(actual.size(), expected.size());
-  for (size_t i = 0; i < actual.size(); ++i) {
-    EXPECT_EQ(actual[i].text, expected[i].text);
-    EXPECT_EQ(actual[i].offset, expected[i].offset);
-    EXPECT_EQ(actual[i].position, expected[i].position);
-  }
-}
-
-TEST(ActiveBufferTest, ChunkedAnalyzerMatchesExistingTokenSequence) {
-  std::string input;
-  for (size_t i = 0; i < 400; ++i) {
-    input.append("Hello __A.B__ 22,111 世界 🌎 Straße café.\t");
-  }
-  input.append(1, static_cast<char>(0xfe));
-  for (const auto *name : {"standard", "whitespace", "ngram"}) {
-    SCOPED_TRACE(name);
-    FtsIndexParams params{name, {"ascii_folding", "lowercase"}, ""};
-    if (params.tokenizer_name == "ngram") {
-      params.extra_params =
-          R"({"ngram_min":2,"ngram_max":3,"token_chars":["letter","digit"]})";
-    }
-    ExpectAnalysis(params, input, 128 * 1024);
-  }
-}
-
-TEST(ActiveBufferTest, StreamingSkipsLongNonTokenPrefixes) {
-  std::string accents;
-  for (size_t i = 0; i < 24000; ++i) {
-    accents += "\u0301";
-  }
-  FtsIndexParams params{"standard", {}, ""};
-  ExpectAnalysis(params, accents + " " + accents + " finé", 16u << 20);
-  ExpectAnalysis(params, accents + accents + "finé", 16u << 20);
-  // A joiner can start an emoji, but its span cannot cross a space.
-  std::string joiners;
-  for (size_t i = 0; i < 16000; ++i) {
-    joiners += "\u200d";
-  }
-  ExpectAnalysis(params, joiners + " " + joiners + " finé", 16u << 20);
-}
-
-TEST(ActiveBufferTest, LongUnicodeTextMatchesTermPositionsAndByteOffsets) {
-  std::string input;
-  for (size_t i = 0; i < 22000; ++i) {
-    input += "中";
-  }
-  FtsIndexParams params{"standard", {"lowercase"}, ""};
-  ExpectAnalysis(params, input, 128 * 1024);
-  input.clear();
-  for (size_t i = 0; i < 1000; ++i) {
-    input += "中\u0301あA.B12,456👨‍👩‍👧‍👦";
-  }
-  ExpectAnalysis(params, input, 128 * 1024);
-  input.clear();
-  for (size_t i = 0; i < 1500; ++i) {
-    input += "α,β。👨‍👩‍👧‍👦🇨🇳3️⃣";
-  }
-  ExpectAnalysis(params, input, 128 * 1024);
-}
 
 TEST(ActiveBufferTest, LongCjkDocumentCanBeAppliedInMemoryAndThroughSpill) {
   const std::string path{"fts_cjk_spill.fixture"};
@@ -165,77 +88,6 @@ TEST(ActiveBufferTest, CancellingASpilledRowReleasesItsDiskCharge) {
   ASSERT_TRUE(next);
   (*writer)->apply(**next);
   EXPECT_EQ(1u, (*writer)->rows());
-}
-
-TEST(ActiveBufferTest, JiebaNaturalUnitsAndMalformedTail) {
-  std::string input = "我爱中华人民共和国，南京市长江大桥。Java SDK\tword ";
-  input.append(1, '\0');
-  input.append(" 计算机语言\n\rCoding!");
-  for (const auto *mode : {"mix", "search", "full", "hmm"}) {
-    SCOPED_TRACE(mode);
-    FtsIndexParams params{
-        "jieba", {"lowercase"}, std::string("{\"cut_mode\":\"") + mode + "\"}"};
-    ExpectAnalysis(params, input, 128 * 1024);
-    ExpectAnalysis(params, input + static_cast<char>(0xff), 128 * 1024);
-  }
-}
-
-TEST(ActiveBufferTest, LowercaseStreamsUnchangedMultiByteAndLongTokens) {
-  FtsIndexParams params{"whitespace", {"lowercase"}, ""};
-  std::string input = "A_WORLD ПрИвЕт İKΣ straße ẞ ";
-  input.push_back(static_cast<char>(0xff));
-  input += "A";
-  ExpectAnalysis(params, input, 128 * 1024);
-  ExpectAnalysis(params, std::string(100000, 'a'), 128 * 1024);
-}
-
-TEST(ActiveBufferTest, BoundedSnowballMatchesAllInstalledLanguages) {
-  for (auto language = sb_stemmer_list(); *language; ++language) {
-    SCOPED_TRACE(*language);
-    FtsIndexParams params{
-        "whitespace",
-        {"lowercase", "stemmer"},
-        std::string("{\"stemmer_lang\":\"") + *language + "\"}"};
-    ExpectAnalysis(params,
-                   "Runners Bücher größer singing käyttäminen запустить "
-                   "کتاب‌ها",
-                   128 * 1024);
-  }
-  StemmerTokenFilter filter;
-  ASSERT_TRUE(filter.init({}));
-  std::vector<Token> one{{std::string(8192, 'a'), 0, 0}};
-  auto small = filter.open_stream(4097);
-  ASSERT_TRUE(small);
-  EXPECT_EQ((*small)(&one).code(), StatusCode::RESOURCE_EXHAUSTED);
-  auto large = filter.open_stream(65536);
-  ASSERT_TRUE(large);
-  EXPECT_TRUE((*large)(&one).ok());
-  FtsIndexParams params{"whitespace", {"lowercase", "stemmer"}, ""};
-  ExpectAnalysis(params, std::string(32000, 'A') + " runners", 16u << 20);
-}
-
-TEST(ActiveBufferTest,
-     ModelInputAdmissionSharesConfigurationAndReleasesLiveTries) {
-  FtsIndexParams params{"jieba", {"lowercase"}, ""};
-  auto first = TokenizerFactory::reserve_model(params);
-  ASSERT_TRUE(first && *first);
-  auto same = TokenizerFactory::reserve_model(params);
-  ASSERT_TRUE(same);
-  EXPECT_EQ(*first, *same);
-  std::vector<std::shared_ptr<void>> leases;
-  for (unsigned i = 0; i < 1024; ++i) {
-    params.extra_params = R"({"distinct":)" + std::to_string(i) + "}";
-    auto lease = TokenizerFactory::reserve_model(params);
-    if (!lease) {
-      EXPECT_EQ(lease.error().code(), StatusCode::RESOURCE_EXHAUSTED);
-      break;
-    }
-    leases.push_back(std::move(*lease));
-  }
-  EXPECT_GE(leases.size(), 32u);
-  EXPECT_LT(leases.size(), 1024u);
-  leases.clear();
-  EXPECT_TRUE(TokenizerFactory::reserve_model(params));
 }
 
 std::shared_ptr<FtsActiveBuffer> MakeBuffer(
@@ -470,12 +322,12 @@ TEST(ActiveBufferTest, AnalyzerMetadataSurvivesWriterRotationAndPinnedReaders) {
         FtsWriteBudget::Part::Metadata,
         budget->limit(FtsWriteBudget::Part::Metadata) - schema_bytes);
     ASSERT_TRUE(held);
-    auto denied = FtsWritingSchema::Open(changed, 32u << 20, budget);
+    auto denied = FtsWritingSchema::Open(changed, budget);
     ASSERT_FALSE(denied);
     EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, denied.error().code());
     EXPECT_TRUE(open(3));
   }
-  EXPECT_TRUE(FtsWritingSchema::Open(changed, 32u << 20, budget));
+  EXPECT_TRUE(FtsWritingSchema::Open(changed, budget));
   doc = (*successor)->prepare(values);
   ASSERT_TRUE(doc) << doc.error().message();
   (*successor)->apply(**doc);
@@ -487,8 +339,7 @@ TEST(ActiveBufferTest, AnalyzerMetadataSurvivesWriterRotationAndPinnedReaders) {
     // admitted analyzers even when the prepare budget is smaller than the
     // aggregate size of all repeated filter configurations.
     const size_t prepare_bytes = 4u << 20;
-    auto analysis =
-        FtsWritingSchema::Open(schema.fts_fields(), prepare_bytes, budget);
+    auto analysis = FtsWritingSchema::Open(schema.fts_fields(), budget);
     ASSERT_TRUE(analysis);
     auto spilled = PrepareSpilledFtsDocument(**analysis, values, path,
                                              prepare_bytes, 1u << 20);
@@ -515,17 +366,6 @@ TEST(ActiveBufferTest, EmptyTermCursorOutlivesFrozenSourceAndBuffer) {
   auto next = (*terms)->next();
   ASSERT_TRUE(next);
   EXPECT_FALSE(*next);
-}
-
-TEST(ActiveBufferTest, PersistentStemmerWorkspacesAreCheckedAtAdmission) {
-  FtsIndexParams filters{"whitespace", std::vector<std::string>(8, "stemmer"),
-                         ""};
-  auto pipeline = TokenizerFactory::create(filters);
-  ASSERT_TRUE(pipeline);
-  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED,
-            (*pipeline)->validate_streaming(65536).code());
-  EXPECT_TRUE((*pipeline)->validate_streaming(131072).ok());
-  ExpectAnalysis(filters, "running test", 131072);
 }
 
 TEST(ActiveBufferTest, CollectionAdmissionFollowsPrepareAndPinnedFrozenOwner) {
@@ -757,8 +597,8 @@ TEST(ActiveBufferTest, SpilledDocumentUsesExternalSortAndPreservesPositions) {
              : i == 6            ? prefix + "y "
                                  : (i % 2 ? "b " : "a ");
   }
-  auto analysis = FtsWritingSchema::Open({schema}, 192 * 1024,
-                                         std::make_shared<FtsWriteBudget>());
+  auto analysis =
+      FtsWritingSchema::Open({schema}, std::make_shared<FtsWriteBudget>());
   ASSERT_TRUE(analysis);
   auto result = PrepareSpilledFtsDocument(**analysis, {input}, path, 192 * 1024,
                                           1024 * 1024);
