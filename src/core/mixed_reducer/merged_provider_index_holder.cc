@@ -652,13 +652,73 @@ int MergedProviderIndexHolder::retain_stable_data(
 int MergedProviderIndexHolder::validate_stable_data(bool check_layout) {
   if (status() != 0) return status();
   for (size_t i = 0; i < sources_.size(); ++i) {
+    const auto &source = sources_[i];
+    if (!source.owner) {
+      set_status(IndexError_InvalidArgument);
+      return status();
+    }
     if (!source_session_active(i)) {
       LOG_ERROR("Source index session is no longer active, source=%zu", i);
+      set_status(IndexError_NoReady);
       return IndexError_NoReady;
     }
-    if (check_layout) {
-      auto provider = acquire_provider(i, /*validate_planned_count=*/true);
-      if (!provider) return status();
+    if (!check_layout) continue;
+
+    IndexProvider::Pointer provider;
+    try {
+      provider = source.owner->create_provider();
+    } catch (const std::bad_alloc &) {
+      return IndexError_NoMemory;
+    }
+    if (!provider) {
+      if (!source_session_active(i)) {
+        LOG_ERROR("Source index session is no longer active, source=%zu", i);
+        set_status(IndexError_NoReady);
+        return IndexError_NoReady;
+      }
+      if (source.session_active) {
+        // The owning Index session is still active; treat a null provider from
+        // create_provider() (e.g. new (std::nothrow) OOM) as retryable instead
+        // of permanently poisoning the holder status.
+        return IndexError_NoMemory;
+      }
+      LOG_ERROR("Failed to create source provider, source=%zu", i);
+      set_status(IndexError_Runtime);
+      return status();
+    }
+    if (provider->data_type() != source.provider_meta.data_type() ||
+        provider->dimension() != source.provider_meta.dimension() ||
+        provider->element_size() != source.provider_meta.element_size()) {
+      LOG_ERROR("Source provider meta changed, source=%zu", i);
+      set_status(IndexError_Mismatch);
+      return status();
+    }
+    if (source.quantizer &&
+        (provider->data_type() != source.quantizer->meta().data_type() ||
+         provider->dimension() != source.quantizer->meta().dimension() ||
+         provider->element_size() != source.quantizer->meta().element_size())) {
+      LOG_ERROR("Source provider meta does not match quantizer, source=%zu", i);
+      set_status(IndexError_Mismatch);
+      return status();
+    }
+    if (!source.need_revert &&
+        (provider->data_type() != output_meta_.data_type() ||
+         provider->dimension() != output_meta_.dimension() ||
+         provider->element_size() != output_meta_.element_size())) {
+      LOG_ERROR(
+          "Source provider meta does not match merged holder output, "
+          "source=%zu",
+          i);
+      set_status(IndexError_Mismatch);
+      return status();
+    }
+    if (provider->count() != source.provider_count) {
+      LOG_ERROR(
+          "Source provider count changed after filter planning, "
+          "source=%zu expected=%zu actual=%zu",
+          i, source.provider_count, provider->count());
+      set_status(IndexError_Mismatch);
+      return status();
     }
   }
   return 0;
@@ -728,6 +788,7 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
                        (source.provider_count % kBitsPerWord != 0))
                     : 0;
     const size_t sparse_promote_limit = bitmap_words / 4;
+    bool bitmap_promote_blocked = false;
 
     auto iter = provider->create_iterator();
     if (!iter) {
@@ -770,21 +831,36 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
         if (source.use_keep_bits) {
           AppendBit(&source.keep_bits, ordinal, keep_item);
         } else if (keep_item) {
-          if (source.kept_ordinals.size() < sparse_promote_limit) {
+          if (bitmap_promote_blocked ||
+              source.kept_ordinals.size() < sparse_promote_limit) {
             source.kept_ordinals.push_back(ordinal);
           } else {
-            const size_t needed_words =
-                std::max(bitmap_words, ordinal / kBitsPerWord + 1);
-            source.keep_bits.reserve(needed_words);
-            source.keep_bits.resize(ordinal / kBitsPerWord + 1, 0);
-            for (const size_t kept_ord : source.kept_ordinals) {
-              source.keep_bits[kept_ord / kBitsPerWord] |=
-                  uint64_t{1} << (kept_ord % kBitsPerWord);
+            bool promoted = false;
+            try {
+              const size_t needed_words =
+                  std::max(bitmap_words, ordinal / kBitsPerWord + 1);
+              ailego::BudgetedVector<uint64_t> bits;
+              bits.reserve(needed_words);
+              bits.resize(ordinal / kBitsPerWord + 1, 0);
+              for (const size_t kept_ord : source.kept_ordinals) {
+                bits[kept_ord / kBitsPerWord] |=
+                    uint64_t{1} << (kept_ord % kBitsPerWord);
+              }
+              bits[ordinal / kBitsPerWord] |=
+                  uint64_t{1} << (ordinal % kBitsPerWord);
+              source.keep_bits = std::move(bits);
+              ailego::BudgetedVector<size_t>().swap(source.kept_ordinals);
+              source.use_keep_bits = true;
+              promoted = true;
+            } catch (const std::bad_alloc &) {
+              // Transient headroom is insufficient to hold both representations
+              // simultaneously; keep recording in the sorted sparse list within
+              // budget instead of failing the merge.
+              bitmap_promote_blocked = true;
             }
-            source.keep_bits[ordinal / kBitsPerWord] |=
-                uint64_t{1} << (ordinal % kBitsPerWord);
-            ailego::BudgetedVector<size_t>().swap(source.kept_ordinals);
-            source.use_keep_bits = true;
+            if (!promoted) {
+              source.kept_ordinals.push_back(ordinal);
+            }
           }
         }
       }

@@ -4846,7 +4846,408 @@ TEST_F(SharedBuildInputTest,
     }
   }
 }
+
+TEST_F(SharedBuildInputTest,
+       SetgidParentDirectoryPreservesGroupOnCreateNewIndex) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+
+  // Find a supplementary group distinct from a newly created file's default GID.
+  const fs::path default_probe = directory_ / "default_gid_probe";
+  {
+    std::ofstream out(default_probe);
+    ASSERT_TRUE(out.good());
+  }
+  struct stat default_st {};
+  ASSERT_EQ(0, ::stat(default_probe.c_str(), &default_st));
+  fs::remove(default_probe);
+
+  const fs::path setgid_dir = directory_ / "setgid_parent";
+  ASSERT_TRUE(fs::create_directories(setgid_dir));
+
+  gid_t alt_gid = default_st.st_gid;
+  const int ngroups = ::getgroups(0, nullptr);
+  if (ngroups > 0) {
+    std::vector<gid_t> groups(static_cast<size_t>(ngroups));
+    const int n = ::getgroups(ngroups, groups.data());
+    for (int i = 0; i < n; ++i) {
+      if (groups[i] != default_st.st_gid &&
+          ::chown(setgid_dir.c_str(), static_cast<uid_t>(-1), groups[i]) == 0) {
+        alt_gid = groups[i];
+        break;
+      }
+    }
+  }
+  if (alt_gid == default_st.st_gid) {
+    GTEST_SKIP() << "Process has no distinct supplementary group to chown";
+  }
+
+  // Attempt to enable S_ISGID on setgid_dir (required for group inheritance on
+  // Linux; on macOS BSD semantics inherit parent GID even when sandbox policy
+  // disallows setting S_ISGID).
+  const bool chmod_setgid_ok =
+      (::chmod(setgid_dir.c_str(), S_ISGID | 0755) == 0);
+  struct stat parent_st {};
+  ASSERT_EQ(0, ::stat(setgid_dir.c_str(), &parent_st));
+  ASSERT_EQ(alt_gid, parent_st.st_gid);
+  const bool parent_has_setgid =
+      chmod_setgid_ok && ((parent_st.st_mode & S_ISGID) != 0);
+
+  // Check whether a direct file in setgid_dir inherits alt_gid.
+  bool direct_file_inherits_gid = false;
+  {
+    const fs::path file_probe = setgid_dir / "direct_file_probe";
+    {
+      std::ofstream out(file_probe);
+      ASSERT_TRUE(out.good());
+    }
+    struct stat file_probe_st {};
+    ASSERT_EQ(0, ::stat(file_probe.c_str(), &file_probe_st));
+    direct_file_inherits_gid = (file_probe_st.st_gid == alt_gid);
+    fs::remove(file_probe);
+  }
+  if (!parent_has_setgid && !direct_file_inherits_gid) {
+    GTEST_SKIP() << "Filesystem/environment does not support setgid or parent "
+                    "GID inheritance";
+  }
+
+  // Probe whether this OS/FS propagates S_ISGID to subdirectories created via
+  // mkdir() (Linux ext4/tmpfs does; BSD/macOS inherits GID directly).
+  bool os_propagates_setgid = false;
+  {
+    const fs::path probe = setgid_dir / "mkdir_probe";
+    ASSERT_EQ(0, ::mkdir(probe.c_str(), S_IRWXU));
+    struct stat probe_st {};
+    ASSERT_EQ(0, ::stat(probe.c_str(), &probe_st));
+    os_propagates_setgid = (probe_st.st_mode & S_ISGID) != 0;
+    ASSERT_EQ(0, ::rmdir(probe.c_str()));
+  }
+
+  // Direct check: StagedPath must preserve inherited S_ISGID and group on its
+  // private staging directory so files created inside inherit alt_gid.
+  {
+    ailego::StagedPath staged;
+    ASSERT_TRUE(
+        staged.prepare_in_directory(ailego::FileHelper::PathToUtf8(setgid_dir)));
+    const fs::path staging_dir =
+        ailego::FileHelper::PathFromUtf8(staged.path()).parent_path();
+    struct stat staged_st {};
+    ASSERT_EQ(0, ::stat(staging_dir.c_str(), &staged_st));
+    EXPECT_EQ(alt_gid, staged_st.st_gid);
+    EXPECT_EQ(static_cast<mode_t>(S_IRWXU), staged_st.st_mode & S_IRWXU);
+    if (os_propagates_setgid) {
+      EXPECT_NE(0u, staged_st.st_mode & S_ISGID);
+    }
+  }
+
+  // End-to-end: creating new Flat indexes with MMapFileStorage and
+  // BufferStorage inside the setgid directory must preserve alt_gid.
+  constexpr size_t kDimension = 8;
+  auto flat_param = FlatIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_dimension(kDimension)
+                        .build();
+  const std::array<float, kDimension> row{1.0F, 2.0F, 3.0F, 4.0F,
+                                          5.0F, 6.0F, 7.0F, 8.0F};
+  for (auto storage_type : {StorageOptions::StorageType::kMMAP,
+                            StorageOptions::StorageType::kBufferPool}) {
+    const std::string tag =
+        storage_type == StorageOptions::StorageType::kMMAP ? "mmap" : "bp";
+    SCOPED_TRACE(tag);
+    const fs::path idx_path = setgid_dir / ("flat_new_" + tag + ".index");
+    auto idx = IndexFactory::CreateAndInitIndex(*flat_param);
+    ASSERT_NE(nullptr, idx);
+    ASSERT_EQ(0, idx->open(ailego::FileHelper::PathToUtf8(idx_path),
+                           {storage_type, true}));
+    ASSERT_EQ(0, idx->add(VectorData{DenseVector{row.data()}}, 0));
+    ASSERT_EQ(0, idx->close());
+
+    struct stat file_st {};
+    ASSERT_EQ(0, ::stat(idx_path.c_str(), &file_st));
+    EXPECT_EQ(alt_gid, file_st.st_gid);
+  }
+}
 #endif
+
+TEST_F(SharedBuildInputTest,
+       IvfMmapSparseToBitmapPromotionFallsBackUnderTightBudget) {
+  using namespace core_interface;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr size_t kDimension = 4;
+  constexpr uint32_t kTotalCount = 262144;
+  // 262,144 rows -> 4,096 bitmap words (32,768 B), sparse_promote_limit = 1,024
+  // (8,192 B). Holding both simultaneously needs 40,960 B > 39,500 B.
+  constexpr size_t kRemainingBudget = 39500;
+  constexpr uint32_t kStride = 255;
+
+  auto make_row = [](uint32_t id) {
+    std::array<float, kDimension> row;
+    row[0] = static_cast<float>(id + 1);
+    for (size_t d = 1; d < kDimension; ++d) {
+      row[d] = static_cast<float>((id % 113) + 1) + static_cast<float>(d) * 0.25F;
+    }
+    return row;
+  };
+
+  auto flat_param = FlatIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_dimension(kDimension)
+                        .build();
+  const auto src_path = directory_ / "sparse_promote_src.flat";
+  auto source = IndexFactory::CreateAndInitIndex(*flat_param);
+  ASSERT_NE(nullptr, source);
+  ASSERT_EQ(0, source->open(ailego::FileHelper::PathToUtf8(src_path),
+                            {mmap, true}));
+  for (uint32_t id = 0; id < kTotalCount; ++id) {
+    const auto row = make_row(id);
+    ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
+  }
+  ASSERT_EQ(0, source->flush());
+
+  auto ivf_param = IVFIndexParamBuilder()
+                       .with_data_type(DataType::DT_FP32)
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_dimension(kDimension)
+                       .with_n_list(4)
+                       .with_n_iters(2)
+                       .build();
+
+  for (uint32_t kept_count : {1024u, 1025u}) {
+    SCOPED_TRACE(kept_count);
+    ASSERT_LT(kept_count * kStride, kTotalCount);
+    const auto dst_path =
+        directory_ / ("sparse_promote_" + std::to_string(kept_count) + ".ivf");
+    std::atomic<uint64_t> filter_calls{0};
+    IndexFilter filter;
+    filter.set([&, kept_count](uint64_t key) {
+      filter_calls.fetch_add(1, std::memory_order_relaxed);
+      return !(key < static_cast<uint64_t>(kept_count) * kStride &&
+               (key % kStride) == 0);
+    });
+
+    {
+      auto &pool = ailego::MemoryLimitPool::get_instance();
+      ASSERT_GT(pool.capacity(), pool.used() + kRemainingBudget);
+      ailego::MemoryReservation filler;
+      ASSERT_NO_THROW(
+          filler.add(pool.capacity() - pool.used() - kRemainingBudget));
+
+      auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+      ASSERT_NE(nullptr, target);
+      ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(dst_path),
+                                {mmap, true}));
+      ASSERT_EQ(0, target->merge({source}, filter));
+      EXPECT_TRUE(target->is_trained());
+      ASSERT_EQ(kept_count, target->get_doc_count());
+      ASSERT_EQ(0, target->close());
+    }
+    EXPECT_EQ(kTotalCount, filter_calls.load());
+
+    auto reopened = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, reopened);
+    ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(dst_path),
+                                {mmap, false, true}));
+    ASSERT_EQ(kept_count, reopened->get_doc_count());
+    for (uint32_t i = 0; i < kept_count; ++i) {
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, reopened->fetch(i, &fetched)) << "out_id=" << i;
+      const auto expected = make_row(i * kStride);
+      EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                            sizeof(expected)),
+                std::get<DenseVectorBuffer>(fetched.vector_buffer).data)
+          << "out_id=" << i;
+    }
+    ASSERT_EQ(0, reopened->close());
+  }
+  ASSERT_EQ(0, source->close());
+}
+
+TEST_F(SharedBuildInputTest,
+       IvfMmapStableFallbackProviderAllocFailureIsRetryable) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr size_t kDimension = 4;
+  constexpr uint32_t kCount = 32768;
+  // Sparse keys (0, 2, 4, ...) need 256 KiB for an ordinal key map, so 192 KiB
+  // forces IVFBuilder::build() into the stable mmap fallback path.
+  constexpr size_t kTightBudget = 192UL << 10;
+
+  // Non-allocating logger hook that arms a single operator-new failure right
+  // after "Begin IVFBuilder::dump", deterministically targeting
+  // validate_stable_data(true) -> FlatStreamer::create_provider().
+  class DumpProviderAllocInjector : public ailego::Logger {
+   public:
+    int init(const ailego::Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    void log(int, const char *, int, const char *format, va_list) override {
+      if (!format) return;
+      if (std::strstr(format, "Begin IVFBuilder::build") != nullptr) {
+        build_begins_.fetch_add(1, std::memory_order_relaxed);
+      }
+      if (std::strstr(format, "Begin IVFBuilder::dump") != nullptr) {
+        dump_begins_.fetch_add(1, std::memory_order_relaxed);
+        const int skip = arm_skip_.exchange(-1, std::memory_order_relaxed);
+        if (skip >= 0) {
+          g_fail_new_countdown = skip;
+        }
+      }
+    }
+
+    void arm(int skip_after_dump_begin) {
+      arm_skip_.store(skip_after_dump_begin, std::memory_order_relaxed);
+    }
+    int build_begins() const {
+      return build_begins_.load(std::memory_order_relaxed);
+    }
+    int dump_begins() const {
+      return dump_begins_.load(std::memory_order_relaxed);
+    }
+    void reset_counts() {
+      build_begins_.store(0, std::memory_order_relaxed);
+      dump_begins_.store(0, std::memory_order_relaxed);
+    }
+
+   private:
+    std::atomic<int> arm_skip_{-1};
+    std::atomic<int> build_begins_{0};
+    std::atomic<int> dump_begins_{0};
+  };
+
+  auto make_row = [](uint32_t id) {
+    std::array<float, kDimension> row;
+    row[0] = static_cast<float>(id + 1);
+    for (size_t d = 1; d < kDimension; ++d) {
+      row[d] = static_cast<float>((id % 67) + 1) + static_cast<float>(d) * 0.25F;
+    }
+    return row;
+  };
+
+  auto flat_param = FlatIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_dimension(kDimension)
+                        .with_use_id_map(true)
+                        .build();
+  const fs::path src_path = directory_ / "stable_retry_src.flat";
+  auto source = IndexFactory::CreateAndInitIndex(*flat_param);
+  ASSERT_NE(nullptr, source);
+  ASSERT_EQ(0, source->open(ailego::FileHelper::PathToUtf8(src_path),
+                            {mmap, true}));
+  const core::IndexQueryMeta qmeta(core::IndexMeta::DataType::DT_FP32,
+                                   kDimension);
+  auto streamer = source->index_searcher();
+  ASSERT_NE(nullptr, streamer);
+  auto ctx = streamer->create_context();
+  ASSERT_NE(nullptr, ctx);
+  for (uint32_t i = 0; i < kCount; ++i) {
+    const auto row = make_row(i);
+    ASSERT_EQ(0, streamer->add_impl(static_cast<uint64_t>(i) * 2, row.data(),
+                                    qmeta, ctx));
+  }
+  ASSERT_EQ(0, source->flush());
+  ASSERT_EQ(kCount, source->get_doc_count());
+
+  auto ivf_param = IVFIndexParamBuilder()
+                       .with_data_type(DataType::DT_FP32)
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_dimension(kDimension)
+                       .with_n_list(4)
+                       .with_n_iters(2)
+                       .build();
+
+  const fs::path dst_path = directory_ / "stable_retry_dst.ivf";
+  // Block the first publish with a directory at dst_path so merge() builds in
+  // stable mmap fallback mode and preserves builder_ for retry via train().
+  ASSERT_TRUE(fs::create_directory(dst_path));
+
+  auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+  ASSERT_NE(nullptr, target);
+  ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(dst_path),
+                            {mmap, true}));
+  {
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    ASSERT_GT(pool.capacity(), pool.used() + kTightBudget);
+    ailego::MemoryReservation filler;
+    ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - kTightBudget));
+    EXPECT_EQ(core::IndexError_CreateFile, target->merge({source}, {}));
+  }
+  EXPECT_FALSE(target->is_trained());
+
+  // Unblock dst_path while keeping source intact.
+  ASSERT_TRUE(fs::remove(dst_path));
+
+  auto injector = std::make_shared<DumpProviderAllocInjector>();
+  int previous_level = ailego::Logger::LEVEL_DEBUG;
+  while (previous_level < ailego::Logger::LEVEL_FATAL &&
+         !ailego::LoggerBroker::IsLevelEnabled(previous_level)) {
+    ++previous_level;
+  }
+  auto previous_logger = ailego::LoggerBroker::Register(injector);
+  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
+  struct LoggerGuard {
+    int level;
+    ailego::Logger::Pointer prev;
+    ~LoggerGuard() {
+      g_fail_new_countdown = -1;
+      ailego::LoggerBroker::SetLevel(level);
+      ailego::LoggerBroker::Register(std::move(prev));
+    }
+  } logger_guard{previous_level, std::move(previous_logger)};
+
+  // Fail each allocation inside validate_stable_data(true) ->
+  // FlatStreamer::create_provider() (skip 0: nothrow provider object; skip 1:
+  // provider block_buffer_ resize; skip 2: shared_ptr control block). Every
+  // transient OOM must return retryable NoMemory without poisoning the holder.
+  for (int skip_after_dump_begin : {0, 1, 2}) {
+    SCOPED_TRACE(skip_after_dump_begin);
+    injector->reset_counts();
+    injector->arm(skip_after_dump_begin);
+    const int ret = target->train();
+    const bool triggered = (g_fail_new_countdown < 0);
+    g_fail_new_countdown = -1;
+
+    EXPECT_TRUE(triggered);
+    EXPECT_EQ(0, injector->build_begins());
+    EXPECT_EQ(1, injector->dump_begins());
+    EXPECT_EQ(core::IndexError_NoMemory, ret);
+    EXPECT_FALSE(target->is_trained());
+    EXPECT_FALSE(fs::exists(dst_path));
+  }
+
+  // With the fault cleared, the next train() must succeed using the original
+  // build without rebuilding and publish all 32,768 vectors.
+  injector->reset_counts();
+  ASSERT_EQ(0, target->train());
+  EXPECT_EQ(0, injector->build_begins());
+  EXPECT_EQ(1, injector->dump_begins());
+  EXPECT_TRUE(target->is_trained());
+  ASSERT_EQ(kCount, target->get_doc_count());
+  ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, source->close());
+
+  auto reopened = IndexFactory::CreateAndInitIndex(*ivf_param);
+  ASSERT_NE(nullptr, reopened);
+  ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(dst_path),
+                              {mmap, false, true}));
+  ASSERT_EQ(kCount, reopened->get_doc_count());
+  for (uint32_t sample : {0u, 1024u, kCount - 1}) {
+    VectorDataBuffer fetched;
+    ASSERT_EQ(0, reopened->fetch(sample, &fetched)) << "sample=" << sample;
+    const auto expected = make_row(sample);
+    EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                          sizeof(expected)),
+              std::get<DenseVectorBuffer>(fetched.vector_buffer).data)
+        << "sample=" << sample;
+  }
+  ASSERT_EQ(0, reopened->close());
+}
 
 }  // namespace
 }  // namespace zvec

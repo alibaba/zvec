@@ -392,16 +392,26 @@ bool CreatePrivateStagingDirectory(const fs::path &parent,
     const bool created = ::mkdir(directory.c_str(), S_IRWXU) == 0;
     if (!created && errno != EEXIST) return false;
     if (created) {
-      // Ensure the private staging directory has 0700 permissions regardless of
-      // the process umask (e.g. umask 0200 strips owner write on mkdir).
+      // Ensure owner rwx on the private staging directory regardless of
+      // process umask (e.g. umask 0200), while preserving any inherited
+      // S_ISGID bit from a setgid parent directory.
+      struct stat dir_st {};
       bool dir_chmod_ok = false;
       const int dir_fd = ::open(
           directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
       if (dir_fd >= 0) {
-        dir_chmod_ok = (::fchmod(dir_fd, S_IRWXU) == 0);
+        if (::fstat(dir_fd, &dir_st) == 0) {
+          const mode_t desired = (dir_st.st_mode & S_ISGID) | S_IRWXU;
+          dir_chmod_ok = ((dir_st.st_mode & S_IRWXU) == S_IRWXU) ||
+                         (::fchmod(dir_fd, desired) == 0);
+        }
         ::close(dir_fd);
       } else if (errno == EACCES) {
-        dir_chmod_ok = (::chmod(directory.c_str(), S_IRWXU) == 0);
+        if (::lstat(directory.c_str(), &dir_st) == 0 &&
+            S_ISDIR(dir_st.st_mode)) {
+          const mode_t desired = (dir_st.st_mode & S_ISGID) | S_IRWXU;
+          dir_chmod_ok = (::chmod(directory.c_str(), desired) == 0);
+        }
       }
       if (!dir_chmod_ok) {
         const int err = errno;
