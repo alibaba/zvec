@@ -184,6 +184,20 @@ int FlatIndex::search_with_source(
 
 int FlatIndex::open(const std::string &file_path,
                     StorageOptions storage_options) {
+  if (storage_options.read_only && storage_options.create_new) {
+    LOG_ERROR("Cannot create storage for a read-only index");
+    return core::IndexError_Runtime;
+  }
+  if (storage_options.type != StorageOptions::StorageType::kMMAP &&
+      storage_options.type != StorageOptions::StorageType::kBufferPool) {
+    LOG_ERROR("Unsupported storage type");
+    return core::IndexError_Unsupported;
+  }
+  std::shared_ptr<std::atomic<bool>> next_session;
+  if (const int session_ret = allocate_open_session(&next_session);
+      session_ret != 0) {
+    return session_ret;
+  }
   // Restore the persisted encoding while keeping the configured structural
   // meta for the streamer's open-time compatibility checks.
   if (turbo_quantizer_ != nullptr) {
@@ -224,7 +238,8 @@ int FlatIndex::open(const std::string &file_path,
       }
     }
   }
-  return Index::open(file_path, storage_options);
+  return Index::open_with_session(file_path, storage_options,
+                                  std::move(next_session));
 }
 
 int FlatIndex::fallback_to_legacy_pipeline() {

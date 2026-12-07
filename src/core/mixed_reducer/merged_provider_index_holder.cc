@@ -92,8 +92,16 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
   }
 
   int status() const override {
+    if (iter_status_ != 0) {
+      return iter_status_;
+    }
     if (source_iter_) {
-      owner_->set_status(source_iter_->status());
+      const int err = source_iter_->status();
+      if (err != 0) {
+        iter_status_ = err;
+        if (err != IndexError_NoMemory) owner_->set_status(err);
+        return err;
+      }
     }
     return owner_->status();
   }
@@ -149,7 +157,7 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
   }
 
   void seek_to_kept() {
-    while (owner_->status() == 0 && source_index_ < owner_->sources_.size()) {
+    while (this->status() == 0 && source_index_ < owner_->sources_.size()) {
       if (owner_->canceled()) {
         owner_->set_status(IndexError_Canceled);
         return;
@@ -209,7 +217,8 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
   const void *fail(int status, const char *message) const {
     LOG_ERROR("%s, source=%zu ordinal=%zu ret=%d", message, source_index_,
               source_ordinal_, status);
-    owner_->set_status(status);
+    iter_status_ = status;
+    if (status != IndexError_NoMemory) owner_->set_status(status);
     return nullptr;
   }
 
@@ -222,6 +231,7 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
   mutable ailego::BudgetedStringWorkspace reverted_;
   mutable const void *data_{nullptr};
   mutable bool data_prepared_{false};
+  mutable int iter_status_{0};
 };
 
 size_t MergedProviderIndexHolder::Source::iterator_rank(size_t rank) const {
@@ -663,12 +673,8 @@ IndexHolder::Iterator::Pointer
 MergedProviderIndexHolder::create_iterator() try {
   if (!initialized_) return nullptr;
   if (status() != 0 && !prefer_ordinal_reads_) return nullptr;
-  auto result =
-      IndexHolder::Iterator::Pointer(new (std::nothrow) Iterator(this));
-  if (!result) set_status(IndexError_NoMemory);
-  return result;
+  return IndexHolder::Iterator::Pointer(new (std::nothrow) Iterator(this));
 } catch (const std::bad_alloc &) {
-  set_status(IndexError_NoMemory);
   return nullptr;
 }
 

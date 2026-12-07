@@ -144,6 +144,17 @@ int DiskAnnIndex::open(const std::string &file_path,
     return core::IndexError_Runtime;
   }
   if (is_open_) return core::IndexError_NoReady;
+  if (storage_options.type != StorageOptions::StorageType::kMMAP &&
+      storage_options.type != StorageOptions::StorageType::kBufferPool) {
+    LOG_ERROR("Unsupported storage type");
+    return core::IndexError_Unsupported;
+  }
+  std::shared_ptr<std::atomic<bool>> next_session;
+  if (const int session_ret = allocate_open_session(&next_session);
+      session_ret != 0) {
+    return session_ret;
+  }
+  std::string next_path(file_path);
   bool restored = false;
   if (const int ret = restore_build_pipeline(param_, &restored); ret != 0)
     return ret;
@@ -158,8 +169,6 @@ int DiskAnnIndex::open(const std::string &file_path,
   }
   core::IndexStorage::Pointer storage;
   ailego::Params storage_params;
-  file_path_ = file_path;
-  is_read_only_ = storage_options.read_only;
   switch (storage_options.type) {
     case StorageOptions::StorageType::kMMAP: {
       storage_params.set(core::FILE_READ_STORAGE_PROCESS_RSS_SCRATCH, true);
@@ -171,7 +180,7 @@ int DiskAnnIndex::open(const std::string &file_path,
       int ret = storage->init(storage_params);
       if (ret != 0) {
         LOG_ERROR("Failed to init FileReadStorage, path: %s, err: %s",
-                  file_path_.c_str(), core::IndexError::What(ret));
+                  next_path.c_str(), core::IndexError::What(ret));
         return ret;
       }
       break;
@@ -188,7 +197,7 @@ int DiskAnnIndex::open(const std::string &file_path,
       int ret = storage->init(storage_params);
       if (ret != 0) {
         LOG_ERROR("Failed to init BufferReadStorage, path: %s, err: %s",
-                  file_path_.c_str(), core::IndexError::What(ret));
+                  next_path.c_str(), core::IndexError::What(ret));
         return ret;
       }
       break;
@@ -199,29 +208,28 @@ int DiskAnnIndex::open(const std::string &file_path,
     }
   }
 
+  std::shared_ptr<BufferedInput> input;
   if (!storage_options.create_new) {
-    int ret = storage->open(file_path_, false);
+    int ret = storage->open(next_path, false);
     if (ret != 0) {
-      LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path_.c_str(),
+      LOG_ERROR("Failed to open storage, path: %s, err: %s", next_path.c_str(),
                 core::IndexError::What(ret));
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
     if (!streamer_) return core::IndexError_Runtime;
     ret = streamer_->open(storage);
     if (ret != 0) {
-      LOG_ERROR("Failed to open streamer, path: %s", file_path_.c_str());
+      LOG_ERROR("Failed to open streamer, path: %s", next_path.c_str());
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
-  }
-  std::shared_ptr<BufferedInput> input;
-  if (storage_options.create_new &&
-      storage_options.type == StorageOptions::StorageType::kBufferPool &&
-      ailego::MemoryLimitPool::get_instance().capacity() != 0) {
+  } else if (storage_options.type == StorageOptions::StorageType::kBufferPool &&
+             ailego::MemoryLimitPool::get_instance().capacity() != 0) {
     input = std::make_shared<BufferedInput>(input_vector_meta_,
-                                            file_path_ + ".input");
+                                            next_path + ".input");
   }
-  auto next_session = std::make_shared<std::atomic<bool>>(true);
   storage_ = std::move(storage);
+  file_path_ = std::move(next_path);
+  is_read_only_ = storage_options.read_only;
   is_trained_ = !storage_options.create_new;
   build_stage_ = BuildStage::kCollecting;
   holder_.reset();

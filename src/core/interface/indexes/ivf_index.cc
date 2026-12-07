@@ -217,6 +217,11 @@ int IVFIndex::open(const std::string &file_path,
       (!is_trained_ || buffered_input_ || storage_options.create_new)) {
     return core::IndexError_NoReady;
   }
+  std::shared_ptr<std::atomic<bool>> next_session;
+  if (const int session_ret = allocate_open_session(&next_session);
+      session_ret != 0) {
+    return session_ret;
+  }
   auto storage = core::IndexFactory::CreateStorage(name);
   if (!storage) return core::IndexError_NoExist;
   int ret = storage->init(storage_params);
@@ -259,7 +264,6 @@ int IVFIndex::open(const std::string &file_path,
     build_stage_ = BuildStage::kCollecting;
     is_trained_ = false;
   }
-  auto next_session = std::make_shared<std::atomic<bool>>(true);
   storage_ = std::move(storage);
   buffered_input_ = std::move(input);
   file_path_ = std::move(next_path);

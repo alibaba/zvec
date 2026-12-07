@@ -606,10 +606,48 @@ int Index::init(const BaseIndexParam &param) {
 }
 
 
+namespace testing {
+ZVEC_CORE_API std::atomic<int> &open_session_alloc_failures() {
+  static std::atomic<int> remaining{0};
+  return remaining;
+}
+}  // namespace testing
+
 int Index::open(const std::string &file_path, StorageOptions storage_options) {
   if (storage_options.read_only && storage_options.create_new) {
     LOG_ERROR("Cannot create storage for a read-only index");
     return core::IndexError_Runtime;
+  }
+  if (storage_options.type != StorageOptions::StorageType::kMMAP &&
+      storage_options.type != StorageOptions::StorageType::kBufferPool) {
+    LOG_ERROR("Unsupported storage type");
+    return core::IndexError_Unsupported;
+  }
+  std::shared_ptr<std::atomic<bool>> next_session;
+  if (const int session_ret = allocate_open_session(&next_session);
+      session_ret != 0) {
+    return session_ret;
+  }
+  return open_with_session(file_path, storage_options, std::move(next_session));
+}
+
+int Index::open_with_session(const std::string &file_path,
+                             StorageOptions storage_options,
+                             std::shared_ptr<std::atomic<bool>> next_session) {
+  if (storage_options.read_only && storage_options.create_new) {
+    LOG_ERROR("Cannot create storage for a read-only index");
+    return core::IndexError_Runtime;
+  }
+  if (storage_options.type != StorageOptions::StorageType::kMMAP &&
+      storage_options.type != StorageOptions::StorageType::kBufferPool) {
+    LOG_ERROR("Unsupported storage type");
+    return core::IndexError_Unsupported;
+  }
+  if (!next_session) {
+    if (const int session_ret = allocate_open_session(&next_session);
+        session_ret != 0) {
+      return session_ret;
+    }
   }
   ailego::Params storage_params;
   if (storage_options.create_new &&
@@ -742,12 +780,6 @@ int Index::open(const std::string &file_path, StorageOptions storage_options) {
     return core::IndexError_Runtime;
   }
 
-  std::shared_ptr<std::atomic<bool>> next_session;
-  try {
-    next_session = std::make_shared<std::atomic<bool>>(true);
-  } catch (const std::bad_alloc &) {
-    return core::IndexError_NoMemory;
-  }
   commit_open_session(std::move(next_session));
   is_open_ = true;
   is_read_only_ = storage_options.read_only;
@@ -756,6 +788,25 @@ int Index::open(const std::string &file_path, StorageOptions storage_options) {
 
 Index::~Index() {
   end_open_session();
+}
+
+int Index::allocate_open_session(
+    std::shared_ptr<std::atomic<bool>> *out) noexcept {
+  if (!out) return core::IndexError_InvalidArgument;
+  auto &failures = testing::open_session_alloc_failures();
+  int remaining = failures.load(std::memory_order_relaxed);
+  while (remaining > 0) {
+    if (failures.compare_exchange_weak(remaining, remaining - 1,
+                                       std::memory_order_relaxed)) {
+      return core::IndexError_NoMemory;
+    }
+  }
+  try {
+    *out = std::make_shared<std::atomic<bool>>(true);
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return core::IndexError_NoMemory;
+  }
 }
 
 void Index::commit_open_session(

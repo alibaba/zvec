@@ -302,6 +302,11 @@ class ZVEC_CORE_API Index {
  protected:
   int reset_build_pipeline(const BaseIndexParam &param);
   virtual void release_build_input() {}
+  int open_with_session(const std::string &file_path,
+                        StorageOptions storage_options,
+                        std::shared_ptr<std::atomic<bool>> next_session);
+  static int allocate_open_session(
+      std::shared_ptr<std::atomic<bool>> *out) noexcept;
   void commit_open_session(
       std::shared_ptr<std::atomic<bool>> next_session) noexcept;
   void end_open_session() noexcept;

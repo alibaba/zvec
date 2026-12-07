@@ -115,6 +115,11 @@ int IVFRabitqIndex::open(const std::string &file_path,
       (!is_trained_ || buffered_input_ || storage_options.create_new)) {
     return core::IndexError_NoReady;
   }
+  std::shared_ptr<std::atomic<bool>> next_session;
+  if (const int session_ret = allocate_open_session(&next_session);
+      session_ret != 0) {
+    return session_ret;
+  }
   if (const int ret = restore_build_pipeline(param_); ret != 0) return ret;
   if (storage_options.create_new && !builder_) {
     const IVFRabitqIndexParam configured(param_);
@@ -132,29 +137,32 @@ int IVFRabitqIndex::open(const std::string &file_path,
   if (ret != 0) return ret;
 
   std::string next_path(file_path);
+  std::shared_ptr<core::IvfRabitqStreamer> next_streamer;
   std::shared_ptr<BufferedInput> input;
   if (!storage_options.create_new) {
     ret = storage->open(next_path, false);
     if (ret != 0) return ret;
-    auto streamer = std::make_shared<core::IvfRabitqStreamer>();
-    ret = streamer->init(proxima_index_meta_, proxima_index_params_);
+    next_streamer = std::make_shared<core::IvfRabitqStreamer>();
+    ret = next_streamer->init(proxima_index_meta_, proxima_index_params_);
     if (ret != 0) return ret;
-    ret = streamer->open(storage);
+    ret = next_streamer->open(storage);
     if (ret != 0) {
-      streamer->close();
+      next_streamer->close();
       return ret;
     }
-    streamer_ = std::move(streamer);
-    is_trained_ = true;
   } else {
     if (buffered) {
       input = std::make_shared<BufferedInput>(input_vector_meta_,
                                               next_path + ".input");
     }
+  }
+  if (!storage_options.create_new) {
+    streamer_ = std::move(next_streamer);
+    is_trained_ = true;
+  } else {
     build_stage_ = BuildStage::kCollecting;
     is_trained_ = false;
   }
-  auto next_session = std::make_shared<std::atomic<bool>>(true);
   storage_ = std::move(storage);
   buffered_input_ = std::move(input);
   file_path_ = std::move(next_path);

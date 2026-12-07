@@ -40,6 +40,10 @@
 #endif
 
 namespace zvec {
+namespace core_interface::testing {
+ZVEC_CORE_API std::atomic<int> &open_session_alloc_failures();
+}  // namespace core_interface::testing
+
 namespace {
 
 class SharedBuildInputTest : public ::testing::Test {
@@ -1169,6 +1173,199 @@ TEST_F(SharedBuildInputTest,
         ASSERT_EQ(0, source->close());
       }
     }
+  }
+}
+
+TEST_F(SharedBuildInputTest,
+       OpenSessionAllocationFailurePreservesOpenReaderAndAllowsRetry) {
+  using core_interface::BaseIndexParam;
+  using core_interface::DataType;
+  using core_interface::DenseVector;
+  using core_interface::DenseVectorBuffer;
+  using core_interface::DiskAnnIndexParamBuilder;
+  using core_interface::FlatIndexParamBuilder;
+  using core_interface::Index;
+  using core_interface::IndexFactory;
+  using core_interface::IVFIndexParamBuilder;
+  using core_interface::IVFRabitqIndexParamBuilder;
+  using core_interface::MetricType;
+  using core_interface::StorageOptions;
+  using core_interface::VectorData;
+  using core_interface::VectorDataBuffer;
+  namespace fs = std::filesystem;
+
+  struct ResetAllocFailureGuard {
+    ~ResetAllocFailureGuard() {
+      core_interface::testing::open_session_alloc_failures().store(
+          0, std::memory_order_relaxed);
+    }
+  } reset_guard;
+
+  constexpr size_t kDimension = 64;
+  auto fetch_first = [](const Index::Pointer &index, float *value) -> int {
+    VectorDataBuffer buffer;
+    int ret = index->fetch(0, &buffer);
+    if (ret != 0) return ret;
+    const auto &dense = std::get<DenseVectorBuffer>(buffer.vector_buffer);
+    if (dense.data.size() < sizeof(float)) return core::IndexError_Mismatch;
+    std::memcpy(value, dense.data.data(), sizeof(float));
+    return 0;
+  };
+  auto build_index = [&](const BaseIndexParam &param, const fs::path &path,
+                         uint32_t count, float base_value) {
+    auto index = IndexFactory::CreateAndInitIndex(param);
+    ASSERT_NE(nullptr, index);
+    ASSERT_EQ(0, index->open(ailego::FileHelper::PathToUtf8(path),
+                             {StorageOptions::StorageType::kMMAP, true}));
+    std::array<float, kDimension> row;
+    for (uint32_t id = 0; id < count; ++id) {
+      row.fill(base_value + static_cast<float>(id));
+      ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, id));
+    }
+    ASSERT_EQ(0, index->train());
+    ASSERT_EQ(0, index->close());
+  };
+
+  const StorageOptions kReadOnlyMmap{StorageOptions::StorageType::kMMAP, false,
+                                     true};
+
+  // 1. IVF: switching open(B) fails with NoMemory -> still reads A, then retry
+  // succeeds and reads B.
+  {
+    auto ivf_param = IVFIndexParamBuilder()
+                         .with_data_type(DataType::DT_FP32)
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_dimension(kDimension)
+                         .with_n_list(2)
+                         .build();
+    const auto path_a = directory_ / "ivf_a";
+    const auto path_b = directory_ / "ivf_b";
+    build_index(*ivf_param, path_a, 16, 11.0F);
+    build_index(*ivf_param, path_b, 16, 22.0F);
+
+    auto reader = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, reader);
+    ASSERT_EQ(0,
+              reader->open(ailego::FileHelper::PathToUtf8(path_a), kReadOnlyMmap));
+    float value = 0.0F;
+    ASSERT_EQ(0, fetch_first(reader, &value));
+    EXPECT_FLOAT_EQ(11.0F, value);
+
+    core_interface::testing::open_session_alloc_failures().store(
+        1, std::memory_order_relaxed);
+    EXPECT_EQ(
+        core::IndexError_NoMemory,
+        reader->open(ailego::FileHelper::PathToUtf8(path_b), kReadOnlyMmap));
+    ASSERT_EQ(0, fetch_first(reader, &value));
+    EXPECT_FLOAT_EQ(11.0F, value);
+
+    ASSERT_EQ(0,
+              reader->open(ailego::FileHelper::PathToUtf8(path_b), kReadOnlyMmap));
+    ASSERT_EQ(0, fetch_first(reader, &value));
+    EXPECT_FLOAT_EQ(22.0F, value);
+    ASSERT_EQ(0, reader->close());
+  }
+
+  // 2. IVF-RaBitQ: switching open(B) fails with NoMemory -> still reports A's
+  // doc count, then retry succeeds and reports B's doc count.
+#if RABITQ_SUPPORTED
+  {
+    auto rabitq_param = IVFRabitqIndexParamBuilder()
+                            .with_data_type(DataType::DT_FP32)
+                            .with_metric_type(MetricType::kL2sq)
+                            .with_dimension(kDimension)
+                            .with_n_list(2)
+                            .build();
+    const auto path_a = directory_ / "rabitq_a";
+    const auto path_b = directory_ / "rabitq_b";
+    build_index(*rabitq_param, path_a, 48, 11.0F);
+    build_index(*rabitq_param, path_b, 64, 22.0F);
+
+    auto reader = IndexFactory::CreateAndInitIndex(*rabitq_param);
+    ASSERT_NE(nullptr, reader);
+    ASSERT_EQ(0,
+              reader->open(ailego::FileHelper::PathToUtf8(path_a), kReadOnlyMmap));
+    EXPECT_EQ(48u, reader->get_doc_count());
+
+    core_interface::testing::open_session_alloc_failures().store(
+        1, std::memory_order_relaxed);
+    EXPECT_EQ(
+        core::IndexError_NoMemory,
+        reader->open(ailego::FileHelper::PathToUtf8(path_b), kReadOnlyMmap));
+    EXPECT_EQ(48u, reader->get_doc_count());
+
+    ASSERT_EQ(0,
+              reader->open(ailego::FileHelper::PathToUtf8(path_b), kReadOnlyMmap));
+    EXPECT_EQ(64u, reader->get_doc_count());
+    ASSERT_EQ(0, reader->close());
+  }
+#endif
+
+  // 3. DiskANN: first open() fails with NoMemory -> retrying open() on the same
+  // object succeeds without tripping STATE_LOADED.
+#if DISKANN_SUPPORTED
+  {
+    auto diskann_param = DiskAnnIndexParamBuilder()
+                             .with_data_type(DataType::DT_FP32)
+                             .with_metric_type(MetricType::kL2sq)
+                             .with_dimension(kDimension)
+                             .with_max_degree(8)
+                             .with_list_size(16)
+                             .with_pq_chunk_num(4)
+                             .build();
+    const auto path_a = directory_ / "diskann_a";
+    build_index(*diskann_param, path_a, 48, 33.0F);
+
+    auto reader = IndexFactory::CreateAndInitIndex(*diskann_param);
+    ASSERT_NE(nullptr, reader);
+    core_interface::testing::open_session_alloc_failures().store(
+        1, std::memory_order_relaxed);
+    EXPECT_EQ(
+        core::IndexError_NoMemory,
+        reader->open(ailego::FileHelper::PathToUtf8(path_a), kReadOnlyMmap));
+    ASSERT_EQ(0,
+              reader->open(ailego::FileHelper::PathToUtf8(path_a), kReadOnlyMmap));
+    float value = 0.0F;
+    ASSERT_EQ(0, fetch_first(reader, &value));
+    EXPECT_FLOAT_EQ(33.0F, value);
+    ASSERT_EQ(0, reader->close());
+  }
+#endif
+
+  // 4. Generic Index::open() (Flat): first open() failure retries on the same
+  // object, and a failed open(B) while serving A leaves A readable.
+  {
+    auto flat_param = FlatIndexParamBuilder()
+                          .with_data_type(DataType::DT_FP32)
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_dimension(kDimension)
+                          .build();
+    const auto path_a = directory_ / "flat_a";
+    const auto path_b = directory_ / "flat_b";
+    build_index(*flat_param, path_a, 16, 11.0F);
+    build_index(*flat_param, path_b, 16, 22.0F);
+
+    auto reader = IndexFactory::CreateAndInitIndex(*flat_param);
+    ASSERT_NE(nullptr, reader);
+    core_interface::testing::open_session_alloc_failures().store(
+        1, std::memory_order_relaxed);
+    EXPECT_EQ(
+        core::IndexError_NoMemory,
+        reader->open(ailego::FileHelper::PathToUtf8(path_a), kReadOnlyMmap));
+    ASSERT_EQ(0,
+              reader->open(ailego::FileHelper::PathToUtf8(path_a), kReadOnlyMmap));
+    float value = 0.0F;
+    ASSERT_EQ(0, fetch_first(reader, &value));
+    EXPECT_FLOAT_EQ(11.0F, value);
+
+    core_interface::testing::open_session_alloc_failures().store(
+        1, std::memory_order_relaxed);
+    EXPECT_EQ(
+        core::IndexError_NoMemory,
+        reader->open(ailego::FileHelper::PathToUtf8(path_b), kReadOnlyMmap));
+    ASSERT_EQ(0, fetch_first(reader, &value));
+    EXPECT_FLOAT_EQ(11.0F, value);
+    ASSERT_EQ(0, reader->close());
   }
 }
 

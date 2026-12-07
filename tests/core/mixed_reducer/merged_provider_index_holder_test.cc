@@ -300,6 +300,7 @@ struct IteratorReadFailure {
   IteratorFailureOperation operation{IteratorFailureOperation::kValidity};
   size_t ordinal{0};
   bool enabled{true};
+  int error{IndexError_ReadData};
 };
 
 class FailingIteratorProvider final
@@ -353,7 +354,7 @@ class FailingIteratorProvider final
     bool failed(IteratorFailureOperation operation) const {
       if (failure_->enabled && failure_->operation == operation &&
           failure_->ordinal == ordinal_) {
-        status_ = IndexError_ReadData;
+        status_ = failure_->error;
       }
       return status_ != 0;
     }
@@ -1645,6 +1646,52 @@ TEST(MergedProviderIndexHolderTest,
   }
 }
 
+TEST(MergedProviderIndexHolderTest, SequentialIteratorNoMemoryDoesNotPoisonRetry) {
+  auto failure = std::make_shared<IteratorReadFailure>();
+  failure->operation = IteratorFailureOperation::kData;
+  failure->ordinal = 1;
+  failure->enabled = false;
+  failure->error = IndexError_NoMemory;
+
+  MergedProviderIndexHolder holder(
+      IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+      {MakeSource(MakeFailingIteratorStreamer(failure, 3))}, {},
+      /*prefer_ordinal_reads=*/true);
+  ASSERT_EQ(0, holder.init(IndexFilter()));
+
+  // Transient NoMemory on a sequential read must be reported by that iterator
+  // without poisoning the holder for later retries after budget frees up.
+  failure->enabled = true;
+  {
+    auto iter = holder.create_iterator();
+    ASSERT_NE(nullptr, iter);
+    ASSERT_TRUE(iter->is_valid());
+    EXPECT_NE(nullptr, iter->data());
+    iter->next();
+    EXPECT_FALSE(iter->is_valid());
+    EXPECT_EQ(IndexError_NoMemory, iter->status());
+  }
+  EXPECT_EQ(0, holder.status());
+
+  failure->enabled = false;
+  EXPECT_EQ(
+      (std::vector<std::pair<uint64_t, float>>{{0, 0.0F}, {1, 1.0F}, {2, 2.0F}}),
+      ReadAll(&holder));
+  EXPECT_EQ(0, holder.status());
+
+  OrdinalAccessHolder::Reader::Pointer reader;
+  ASSERT_EQ(0, holder.create_ordinal_reader(&reader));
+  for (size_t ordinal = 0; ordinal < 3; ++ordinal) {
+    uint64_t key = 0;
+    const void *data = nullptr;
+    ASSERT_EQ(0, reader->read(ordinal, &key, &data));
+    EXPECT_EQ(ordinal, key);
+    ASSERT_NE(nullptr, data);
+    EXPECT_FLOAT_EQ(static_cast<float>(ordinal),
+                    *static_cast<const float *>(data));
+  }
+  EXPECT_EQ(0, holder.status());
+}
 
 }  // namespace
 }  // namespace core
