@@ -281,6 +281,7 @@ int IVFBuilder::cleanup() {
   cluster_auto_tuning_ = false;
   store_original_features_ = false;
   quantize_by_centroid_ = false;
+  dump_reads_external_source_ = false;
   block_vector_count_ = kDefaultBlockCount;
 
   LOG_INFO("End IVFBuilder::cleanup");
@@ -454,10 +455,13 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   holder_.reset();
   source_reader_.reset();
   source_holder_.reset();
+  dump_reads_external_source_ = false;
   labels_.clear();
   quantizers_.clear();
   error_ = false;
   err_code_ = 0;
+
+  const bool input_reads_external = HolderReadsExternalSource(holder.get());
 
   // Borrow only a holder with explicit ordinal-read semantics. Sequential
   // iterator pointers may be transient, so merely retaining them is unsafe.
@@ -474,6 +478,7 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
         return IndexError_Runtime;
       }
       source_holder_ = holder;
+      dump_reads_external_source_ = input_reads_external;
     }
   }
 
@@ -491,6 +496,7 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     } else if (ret != IndexError_NotImplemented) {
       return ret;
     }
+    const bool borrows_source = (lifetime != nullptr);
     holder_ =
         std::make_shared<RandomAccessIndexHolder>(meta_, std::move(lifetime));
     if (!holder_) {
@@ -525,6 +531,7 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     }
     if (holder_->count() != holder->count()) return IndexError_Mismatch;
     converted_holder = holder_;
+    dump_reads_external_source_ = borrows_source && input_reads_external;
   }
 
   holder.reset();
@@ -581,7 +588,9 @@ int IVFBuilder::dump(const IndexDumper::Pointer &dumper) {
   ailego::Params params;
   params.set(PARAM_IVF_SEARCHER_SCAN_RATIO, scan_ratio);
   meta_.set_searcher("IVFSearcher", 0, std::move(params));
-  meta_.set_builder("IVFBuilder", 0, std::move(params_));
+  // Copy params_ so retrying dump() after a publish failure preserves the
+  // serialized builder parameters.
+  meta_.set_builder("IVFBuilder", 0, params_);
 
   ret = IndexHelper::SerializeToDumper(meta_, dumper.get());
   if (ret != 0) {
@@ -988,7 +997,7 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
     }
   }
 
-  stats_.set_dumped_count(stats_.dumped_count() + ivf_dumper->dumped_count());
+  stats_.set_dumped_count(ivf_dumper->dumped_count());
 
   return 0;
 }

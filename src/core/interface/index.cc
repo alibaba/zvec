@@ -634,7 +634,7 @@ int Index::open(const std::string &file_path, StorageOptions storage_options) {
 
 int Index::open_with_session(const std::string &file_path,
                              StorageOptions storage_options,
-                             std::shared_ptr<std::atomic<bool>> next_session) {
+                             std::shared_ptr<std::atomic<bool>> next_session) try {
   if (storage_options.read_only && storage_options.create_new) {
     LOG_ERROR("Cannot create storage for a read-only index");
     return core::IndexError_Runtime;
@@ -643,6 +643,15 @@ int Index::open_with_session(const std::string &file_path,
       storage_options.type != StorageOptions::StorageType::kBufferPool) {
     LOG_ERROR("Unsupported storage type");
     return core::IndexError_Unsupported;
+  }
+  // Subclasses that support reopening a live reader isolate a fresh candidate
+  // streamer and clear is_open_ before calling open_with_session(). Reject any
+  // direct reopen on an already-open streamer without touching the live reader
+  // or its open session.
+  if (is_open_) {
+    LOG_ERROR("Index is already open; close before reopening, path: %s",
+              file_path.c_str());
+    return core::IndexError_Runtime;
   }
   // Callers must allocate the session token before mutating any index state.
   if (!next_session) {
@@ -716,21 +725,21 @@ int Index::open_with_session(const std::string &file_path,
   }
 
   // Keep the live reader and open session intact until the candidate streamer,
-  // reformer, and query context all succeed. Only commit_open_session() retires
-  // the old session once the replacement reader is ready.
+  // reformer, and query context all succeed. Copy allocating metadata before
+  // moving storage_ out, and only commit_open_session() retires the old session
+  // once the replacement reader is ready.
+  core::IndexMeta saved_proxima_meta(proxima_index_meta_);
   auto saved_storage = std::move(storage_);
   auto saved_streamer = streamer_;
   auto saved_reformer = reformer_;
   auto saved_converter = converter_;
   auto saved_metric = metric_;
   auto saved_turbo_quantizer = turbo_quantizer_;
-  auto saved_proxima_meta = proxima_index_meta_;
   auto saved_input_meta = input_vector_meta_;
   auto saved_streamer_meta = streamer_vector_meta_;
   const bool saved_pending_quantizer_training = pending_quantizer_training_;
   const size_t saved_context_index = context_index_;
   bool committed = false;
-  bool mutated_live_streamer = false;
   AILEGO_DEFER([&] {
     if (committed) return;
     if (streamer_ && streamer_ != saved_streamer) {
@@ -750,9 +759,6 @@ int Index::open_with_session(const std::string &file_path,
     streamer_vector_meta_ = saved_streamer_meta;
     pending_quantizer_training_ = saved_pending_quantizer_training;
     context_index_ = saved_context_index;
-    if (mutated_live_streamer) {
-      end_open_session();
-    }
   });
 
   storage_ = next_storage;
@@ -764,9 +770,6 @@ int Index::open_with_session(const std::string &file_path,
     if (streamer_ == nullptr) {
       LOG_ERROR("Failed to open streamer, path: %s", file_path.c_str());
       return core::IndexError_Runtime;
-    }
-    if (is_open_ && streamer_ == saved_streamer) {
-      mutated_live_streamer = true;
     }
     if (streamer_->open(storage_, storage_options.read_only) != 0) {
       LOG_ERROR("Failed to open streamer, path: %s", file_path.c_str());
@@ -832,6 +835,8 @@ int Index::open_with_session(const std::string &file_path,
   is_open_ = true;
   is_read_only_ = storage_options.read_only;
   return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 Index::~Index() = default;

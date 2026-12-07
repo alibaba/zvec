@@ -155,6 +155,10 @@ class IntegerQuantizerConverterHolder : public IndexHolder,
     }
   }
 
+  bool reads_external_source() const override {
+    return HolderReadsExternalSource(front_.get());
+  }
+
  private:
   //! Members
   IndexHolder::Pointer front_{};
@@ -676,6 +680,10 @@ class IntegerStreamingConverter : public IndexConverter {
       } catch (const std::bad_alloc &) {
         return IndexError_NoMemory;
       }
+    }
+
+    bool reads_external_source() const override {
+      return HolderReadsExternalSource(front_.get());
     }
 
    private:

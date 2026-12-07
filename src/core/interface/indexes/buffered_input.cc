@@ -284,16 +284,41 @@ size_t BufferedInput::element_size() const {
   return state_->meta.element_size();
 }
 
+namespace testing {
+int &buffered_ordinal_read_skip() {
+  thread_local int skip = 0;
+  return skip;
+}
+int &buffered_ordinal_read_failures() {
+  thread_local int remaining = 0;
+  return remaining;
+}
+}  // namespace testing
+
 class BufferedInput::Reader : public core::OrdinalAccessHolder::Reader {
  public:
-  explicit Reader(std::shared_ptr<BufferedInput> owner)
-      : owner_(std::move(owner)) {}
+  explicit Reader(std::shared_ptr<BufferedInput> owner,
+                  bool direct_ordinal_reader = false)
+      : owner_(std::move(owner)),
+        direct_ordinal_reader_(direct_ordinal_reader) {}
   int read(size_t ordinal, uint64_t *key, const void **data) override {
     if (!key || !data) return core::IndexError_InvalidArgument;
     *data = nullptr;
     auto &s = *owner_->state_;
     if (!s.prepared) return s.fail_read(core::IndexError_NoReady);
     if (ordinal >= s.ordinals.size()) return core::IndexError_OutOfRange;
+    if (direct_ordinal_reader_) {
+      int &failures = testing::buffered_ordinal_read_failures();
+      if (failures > 0) {
+        int &skip = testing::buffered_ordinal_read_skip();
+        if (skip > 0) {
+          --skip;
+        } else {
+          --failures;
+          return s.fail_read(core::IndexError_NoMemory);
+        }
+      }
+    }
     try {
       row_.resize_or_throw(owner_->element_size());
       const auto &entry = s.ordinals[ordinal];
@@ -314,6 +339,7 @@ class BufferedInput::Reader : public core::OrdinalAccessHolder::Reader {
 
  private:
   std::shared_ptr<BufferedInput> owner_;
+  bool direct_ordinal_reader_{false};
   ailego::BudgetedMappedBuffer row_;
 };
 
@@ -370,7 +396,8 @@ int BufferedInput::create_ordinal_reader(
   if (!out) return core::IndexError_InvalidArgument;
   if (!state_->prepared) return core::IndexError_NoReady;
   try {
-    *out = std::make_unique<Reader>(shared_from_this());
+    *out = std::make_unique<Reader>(shared_from_this(),
+                                    /*direct_ordinal_reader=*/true);
     return 0;
   } catch (const std::bad_alloc &) {
     return core::IndexError_NoMemory;

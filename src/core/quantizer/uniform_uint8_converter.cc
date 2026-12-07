@@ -337,6 +337,10 @@ class UniformUint8Converter : public IndexConverter {
       }
     }
 
+    bool reads_external_source() const override {
+      return HolderReadsExternalSource(holder_.get());
+    }
+
    private:
     IndexHolder::Pointer holder_;
     size_t original_dimension_;

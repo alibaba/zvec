@@ -271,6 +271,10 @@ class CosineConverterHolder : public IndexHolder,
     }
   }
 
+  bool reads_external_source() const override {
+    return HolderReadsExternalSource(front_.get());
+  }
+
   static size_t ExtraDimension(IndexMeta::DataType type) {
     // The extra quantized params storage size to save for each vector
     if (type == IndexMeta::DataType::DT_INT4)

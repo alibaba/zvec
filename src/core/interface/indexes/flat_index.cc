@@ -184,7 +184,7 @@ int FlatIndex::search_with_source(
 }
 
 int FlatIndex::open(const std::string &file_path,
-                    StorageOptions storage_options) {
+                    StorageOptions storage_options) try {
   if (storage_options.read_only && storage_options.create_new) {
     LOG_ERROR("Cannot create storage for a read-only index");
     return core::IndexError_Runtime;
@@ -200,6 +200,12 @@ int FlatIndex::open(const std::string &file_path,
     return session_ret;
   }
 
+  // Copy all allocating metadata before moving storage_ or any live handle so
+  // an allocation failure leaves the active reader completely intact.
+  ailego::Params saved_proxima_params(proxima_index_params_);
+  core::IndexMeta saved_proxima_meta(proxima_index_meta_);
+  const FlatIndexParam configured(param_);
+
   // Isolate candidate pipeline objects when reopening a live reader so any
   // failure in quantizer/streamer/storage/reformer setup leaves the existing
   // reader and open session intact.
@@ -209,8 +215,6 @@ int FlatIndex::open(const std::string &file_path,
   auto saved_converter = converter_;
   auto saved_metric = metric_;
   auto saved_turbo_quantizer = turbo_quantizer_;
-  auto saved_proxima_params = proxima_index_params_;
-  auto saved_proxima_meta = proxima_index_meta_;
   auto saved_input_meta = input_vector_meta_;
   auto saved_streamer_meta = streamer_vector_meta_;
   const bool saved_pending_quantizer_training = pending_quantizer_training_;
@@ -240,7 +244,6 @@ int FlatIndex::open(const std::string &file_path,
 
   if (saved_is_open) {
     is_open_ = false;
-    const FlatIndexParam configured(param_);
     int ret = reset_build_pipeline(configured);
     if (ret != 0) {
       return ret;
@@ -293,6 +296,8 @@ int FlatIndex::open(const std::string &file_path,
   }
   committed = true;
   return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int FlatIndex::fallback_to_legacy_pipeline() {

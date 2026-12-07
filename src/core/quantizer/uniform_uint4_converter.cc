@@ -438,6 +438,10 @@ class UniformUint4Converter : public IndexConverter {
       }
     }
 
+    bool reads_external_source() const override {
+      return HolderReadsExternalSource(front_.get());
+    }
+
    private:
     IndexHolder::Pointer front_{};
     IndexMeta::DataType source_type_{IndexMeta::DataType::DT_UNDEFINED};

@@ -98,7 +98,7 @@ const char *ResolveTurboQuantizerName(const QuantizerParam &quantizer_param,
 }  // namespace
 
 int HNSWIndex::open(const std::string &file_path,
-                    StorageOptions storage_options) {
+                    StorageOptions storage_options) try {
   if (storage_options.read_only && storage_options.create_new) {
     LOG_ERROR("Cannot create storage for a read-only index");
     return core::IndexError_Runtime;
@@ -122,6 +122,11 @@ int HNSWIndex::open(const std::string &file_path,
     }
     return ret;
   }
+
+  // Copy allocating config/path before moving live handles out so any
+  // allocation failure leaves the active reader untouched.
+  const HNSWIndexParam configured(param_);
+  std::string next_file_path(file_path);
 
   // Isolate candidate pipeline objects when reopening a live reader so a failed
   // open() at storage, streamer, reformer, or context setup leaves the old
@@ -165,7 +170,6 @@ int HNSWIndex::open(const std::string &file_path,
 
   is_open_ = false;
   use_legacy_pipeline_ = false;
-  const HNSWIndexParam configured(param_);
   int ret = reset_build_pipeline(configured);
   if (ret != 0) {
     return ret;
@@ -176,9 +180,11 @@ int HNSWIndex::open(const std::string &file_path,
     return ret;
   }
   committed = true;
-  file_path_ = file_path;
+  file_path_ = std::move(next_file_path);
   storage_options_ = storage_options;
   return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,

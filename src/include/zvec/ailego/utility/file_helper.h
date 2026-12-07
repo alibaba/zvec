@@ -36,7 +36,12 @@ class ZVEC_AILEGO_API StagedPath {
 
   static bool supported();
   bool prepare(const std::string &destination);
+  // Creates a private staging directory (0700 on POSIX) inside parent_directory
+  // without resolving relative paths or requiring no-replace rename support.
+  bool prepare_in_directory(const std::string &parent_directory);
   bool publish();
+  // Atomically replaces destination with the staged file (allowing overwrite).
+  bool replace(const std::string &destination);
 
   const std::string &path() const {
     return path_;

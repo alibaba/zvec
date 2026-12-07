@@ -20,9 +20,11 @@
 #include <zvec/core/interface/index.h>
 #if DISKANN_SUPPORTED
 #include "algorithm/diskann/diskann_params.h"
+#include "utility/ordinal_access_holder.h"
 #include "utility/utility_params.h"
 #include "buffered_input.h"
 #include "holder_builder.h"
+#include "staged_index_publish.h"
 #endif
 
 namespace zvec::core_interface {
@@ -339,31 +341,23 @@ int DiskAnnIndex::reset_builder() {
 
 int DiskAnnIndex::dump_and_open() {
   if (build_stage_ == BuildStage::kBuilt) {
-    auto dumper = core::IndexFactory::CreateDumper("FileDumper");
-    if (!dumper) return core::IndexError_NoExist;
-    const bool existed_before_dump =
-        ailego::FileHelper::IsExist(file_path_.c_str());
-    int ret = dumper->create(file_path_);
+    const bool dump_reads_external =
+        core::BuilderDumpReadsExternalSource(builder_.get());
+    int ret = PublishDumpedIndex(
+        file_path_, dump_reads_external,
+        [&](const core::IndexDumper::Pointer &dumper) -> int {
+          int dump_ret = builder_->dump(dumper);
+          const int read_status =
+              buffered_input_ ? buffered_input_->status() : 0;
+          if (read_status != 0) return read_status;
+          if (dump_ret != 0) return dump_ret;
+          if (converter_) {
+            dump_ret = converter_->dump(dumper);
+            if (dump_ret != 0) return dump_ret;
+          }
+          return 0;
+        });
     if (ret != 0) return ret;
-    AILEGO_DEFER([&]() {
-      if (dumper) {
-        dumper->close();
-        if (!existed_before_dump) {
-          ailego::FileHelper::DeleteFile(file_path_.c_str());
-        }
-      }
-    });
-    ret = builder_->dump(dumper);
-    const int read_status = buffered_input_ ? buffered_input_->status() : 0;
-    if (read_status != 0) return read_status;
-    if (ret != 0) return ret;
-    if (converter_) {
-      ret = converter_->dump(dumper);
-      if (ret != 0) return ret;
-    }
-    ret = dumper->close();
-    if (ret != 0) return ret;
-    dumper.reset();
     // The new index is now published on disk. Advance to kDumped and release
     // the built state immediately; a fresh builder is created only when a
     // subsequent build or merge actually starts.
