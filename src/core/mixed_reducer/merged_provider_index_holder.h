@@ -58,37 +58,38 @@ class MergedProviderIndexHolder final : public IndexHolder,
     // Decode with the quantizer (preferred) or the legacy reformer.
     bool need_revert{false};
 
-    struct FilterChunk {
-      size_t chunk_index{0};
-      // Inclusive running count of kept rows across stored chunks [0..this].
+    struct FilterBlock {
+      // Exclusive ordinal upper bound covered by this block:
+      // - sparse block: last_kept_ordinal + 1
+      // - bitmap block: (chunk_index + 1) * kFilterChunkOrdinals
+      size_t end_ordinal{0};
+      // Inclusive running count of kept rows across blocks [0..this].
       size_t cumulative_kept{0};
-      // When use_bits is true, holds chunk bitmap words; otherwise holds
-      // packed sorted uint16_t local offsets (4 per uint64_t word).
+      // For bitmap blocks: chunk bitmap words.
+      // For sparse blocks: packed sorted global ordinals (2 uint32_t per word
+      // when !wide_ordinals, or 1 uint64_t per word when wide_ordinals).
       ailego::BudgetedVector<uint64_t> data{};
-      uint16_t sparse_count{0};
-      bool use_bits{false};
+      uint16_t count{0};
+      bool is_bitmap{false};
 
-      FilterChunk() = default;
-      FilterChunk(const FilterChunk &) = default;
-      FilterChunk &operator=(const FilterChunk &) = default;
-      FilterChunk(FilterChunk &&) noexcept = default;
-      FilterChunk &operator=(FilterChunk &&) noexcept = default;
+      FilterBlock() = default;
+      FilterBlock(const FilterBlock &) = default;
+      FilterBlock &operator=(const FilterBlock &) = default;
+      FilterBlock(FilterBlock &&) noexcept = default;
+      FilterBlock &operator=(FilterBlock &&) noexcept = default;
     };
 
     // Filled by init() and consumed by each merged iterator.
     uint64_t logical_id_base{0};
     size_t provider_count{0};
     size_t iterated_count{0};
-    // Flat sorted list of kept ordinals while total kept rows stay small
-    // (avoids any per-chunk directory overhead on large high-filter inputs).
-    ailego::BudgetedVector<size_t> sparse_ordinals{};
-    // Non-empty per-chunk filter decisions once kept rows exceed the flat
-    // threshold. Completely filtered chunks allocate no directory entry, and
-    // each stored chunk independently promotes from packed uint16_t offsets to
-    // a bounded bitmap, capping dual-representation overlap to one chunk.
-    ailego::BudgetedVector<FilterChunk> filter_chunks{};
-    bool use_filter_chunks{false};
-    bool has_bitmap_chunk{false};
+    // Unified sequence of fixed-cap sparse ordinal pages (each holding up to
+    // 128 uint32_t ordinals across any number of source chunks) and aligned
+    // bitmap blocks (created only when a single chunk becomes dense). Avoids
+    // both empty-chunk directories and large contiguous vector doublings.
+    ailego::BudgetedVector<FilterBlock> filter_blocks{};
+    bool wide_ordinals{false};
+    bool has_bitmap_block{false};
     // Exclusive merged end. Consecutive keys use the unfiltered rank.
     size_t output_end{0};
     bool consecutive_keys{false};

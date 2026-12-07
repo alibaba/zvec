@@ -2004,7 +2004,7 @@ TEST(MergedProviderIndexHolderTest,
   // 1. 0 kept rows across 2.62M rows: zero directory entries allocated.
   subcases.push_back({"keep_0", [](uint64_t) { return false; }, {}});
 
-  // 2. 128 kept rows spread across 2.62M rows (flat sparse, zero chunks).
+  // 2. 128 kept rows spread across 2.62M rows.
   {
     constexpr uint64_t kStride = kTotalCount / 128;
     std::vector<uint64_t> keys;
@@ -2014,9 +2014,45 @@ TEST(MergedProviderIndexHolderTest,
                         std::move(keys)});
   }
 
-  // 3. Mixed bitmap chunk 0 (600 kept) + 78 skipped empty chunks + sparse
-  //    chunk 79 (10 kept) -> exercises non-empty chunk skipping, bitmap+sparse
-  //    mixing, and chunk-direct rank resolution under tight 12 KB budget.
+  // 3. 513 kept rows spread across all 160 chunks of 2.62M rows under 5,000 B:
+  //    would have exceeded 5,000 B when a per-chunk directory doubled 32 -> 64.
+  {
+    constexpr uint64_t kStride = kTotalCount / 513;
+    std::vector<uint64_t> keys;
+    for (uint64_t i = 0; i < 513; ++i) keys.push_back(i * kStride);
+    subcases.push_back(
+        {"spread_513_across_160_chunks",
+         [](uint64_t k) { return k < 513 * kStride && (k % kStride) == 0; },
+         std::move(keys)});
+  }
+
+  // 4. Partial sparse block split during bitmap promotion: 50 kept in chunk 0
+  //    + 300 kept in chunk 1 (triggers chunk 1 promotion while splitting the
+  //    shared sparse block) + 10 kept in last chunk under 5,000 B.
+  {
+    constexpr uint64_t kChunk1Base = 16384;
+    constexpr uint64_t kTailBase = kTotalCount - 100;
+    std::vector<uint64_t> keys;
+    for (uint64_t i = 0; i < 50; ++i) keys.push_back(i * 10);
+    for (uint64_t i = 0; i < 300; ++i) keys.push_back(kChunk1Base + i * 2);
+    for (uint64_t i = 0; i < 10; ++i) keys.push_back(kTailBase + i * 3);
+    subcases.push_back(
+        {"partial_sparse_split_into_bitmap_and_tail_sparse",
+         [](uint64_t k) {
+           constexpr uint64_t kC1 = 16384;
+           constexpr uint64_t kTail = kTotalCount - 100;
+           if (k < 500 && (k % 10) == 0) return true;
+           if (k >= kC1 && k < kC1 + 600 && ((k - kC1) % 2) == 0) return true;
+           if (k >= kTail && k < kTail + 30 && ((k - kTail) % 3) == 0) {
+             return true;
+           }
+           return false;
+         },
+         std::move(keys)});
+  }
+
+  // 5. Mixed bitmap chunk 0 (600 kept) + empty middle chunks + sparse tail
+  //    chunk (10 kept) under 5,000 B budget.
   {
     std::vector<uint64_t> keys;
     for (uint64_t i = 0; i < 600; ++i) keys.push_back(i * 2);

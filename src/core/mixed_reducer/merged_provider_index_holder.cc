@@ -53,66 +53,57 @@ namespace {
 constexpr size_t kBitsPerWord = sizeof(uint64_t) * 8;
 constexpr size_t kRankGroupSize = 256;
 constexpr size_t kFilterChunkOrdinals = 16384;
-constexpr size_t kGroupsPerChunk = kFilterChunkOrdinals / kRankGroupSize;
 constexpr size_t kWordsPerGroup = kRankGroupSize / kBitsPerWord;
-// Keep up to 128 ordinals (1,024 B steady, 1,536 B peak) in a flat list before
-// switching to non-empty chunks, avoiding both empty-chunk directories on large
-// high-filter inputs and large flat-vector doubling spikes under tight budgets.
-constexpr size_t kFlatSparseThreshold = 128;
+constexpr size_t kSparseBlockWords = 64;  // 512 B per full sparse page.
+constexpr size_t kSparseBlockNarrowMax = kSparseBlockWords * 2;  // 128 uint32_t.
+constexpr size_t kSparseBlockWideMax = kSparseBlockWords;        // 64 uint64_t.
 
-static_assert(kFilterChunkOrdinals <=
-              static_cast<size_t>(std::numeric_limits<uint16_t>::max()) + 1);
 static_assert(kFilterChunkOrdinals % kRankGroupSize == 0);
 static_assert(kRankGroupSize % kBitsPerWord == 0);
 static_assert(std::is_nothrow_move_constructible_v<
-              MergedProviderIndexHolder::Source::FilterChunk>);
+              MergedProviderIndexHolder::Source::FilterBlock>);
 
-uint16_t SparseOffsetAt(
-    const MergedProviderIndexHolder::Source::FilterChunk &chunk, size_t index) {
-  const uint64_t word = chunk.data[index / 4];
-  return static_cast<uint16_t>((word >> ((index % 4) * 16)) & 0xFFFFu);
-}
-
-void PushSparseOffset(MergedProviderIndexHolder::Source::FilterChunk *chunk,
-                      uint16_t local_ordinal) {
-  const size_t idx = chunk->sparse_count;
-  if (idx % 4 == 0) {
-    chunk->data.push_back(static_cast<uint64_t>(local_ordinal));
-  } else {
-    chunk->data.back() |= static_cast<uint64_t>(local_ordinal)
-                          << ((idx % 4) * 16);
+size_t SparseBlockOrdinalAt(
+    const MergedProviderIndexHolder::Source::FilterBlock &block, bool wide,
+    size_t index) {
+  if (wide) {
+    return static_cast<size_t>(block.data[index]);
   }
-  ++chunk->sparse_count;
+  const uint64_t word = block.data[index / 2];
+  return static_cast<size_t>((index % 2 == 0) ? (word & 0xFFFFFFFFULL)
+                                              : (word >> 32));
 }
 
-size_t SparseLowerBound(
-    const MergedProviderIndexHolder::Source::FilterChunk &chunk,
-    uint16_t target) {
+void PushSparseBlockOrdinal(
+    MergedProviderIndexHolder::Source::FilterBlock *block, bool wide,
+    size_t ordinal) {
+  if (wide) {
+    block->data.push_back(static_cast<uint64_t>(ordinal));
+  } else {
+    const size_t idx = block->count;
+    if (idx % 2 == 0) {
+      block->data.push_back(static_cast<uint64_t>(ordinal));
+    } else {
+      block->data.back() |= static_cast<uint64_t>(ordinal) << 32;
+    }
+  }
+  ++block->count;
+}
+
+size_t SparseBlockLowerBound(
+    const MergedProviderIndexHolder::Source::FilterBlock &block, bool wide,
+    size_t target) {
   size_t lo = 0;
-  size_t hi = chunk.sparse_count;
+  size_t hi = block.count;
   while (lo < hi) {
     const size_t mid = lo + (hi - lo) / 2;
-    if (SparseOffsetAt(chunk, mid) < target) {
+    if (SparseBlockOrdinalAt(block, wide, mid) < target) {
       lo = mid + 1;
     } else {
       hi = mid;
     }
   }
   return lo;
-}
-
-const MergedProviderIndexHolder::Source::FilterChunk *FindFilterChunk(
-    const ailego::BudgetedVector<MergedProviderIndexHolder::Source::FilterChunk>
-        &chunks,
-    size_t chunk_index) {
-  const auto it = std::lower_bound(
-      chunks.begin(), chunks.end(), chunk_index,
-      [](const MergedProviderIndexHolder::Source::FilterChunk &chunk,
-         size_t target) { return chunk.chunk_index < target; });
-  if (it == chunks.end() || it->chunk_index != chunk_index) {
-    return nullptr;
-  }
-  return &(*it);
 }
 
 void AppendBit(ailego::BudgetedVector<uint64_t> *bits, size_t ordinal,
@@ -355,34 +346,29 @@ struct MergedProviderIndexHolder::OrdinalMap {
                        size_t rank) const {
     const auto &slice = sources[source_index];
     if (slice.group_count == 0) {
-      if (!source.use_filter_chunks) {
-        if (!source.sparse_ordinals.empty()) {
-          return rank < source.sparse_ordinals.size()
-                     ? source.sparse_ordinals[rank]
-                     : source.iterated_count;
-        }
+      if (source.filter_blocks.empty()) {
         return rank;
       }
-      const auto chunk_it = std::upper_bound(
-          source.filter_chunks.begin(), source.filter_chunks.end(), rank,
-          [](size_t r, const Source::FilterChunk &c) {
-            return r < c.cumulative_kept;
+      const auto it = std::upper_bound(
+          source.filter_blocks.begin(), source.filter_blocks.end(), rank,
+          [](size_t r, const Source::FilterBlock &b) {
+            return r < b.cumulative_kept;
           });
-      if (chunk_it == source.filter_chunks.end()) {
+      if (it == source.filter_blocks.end()) {
         return source.iterated_count;
       }
       const size_t pos =
-          static_cast<size_t>(chunk_it - source.filter_chunks.begin());
+          static_cast<size_t>(it - source.filter_blocks.begin());
       size_t local_rank =
-          pos == 0 ? rank : rank - source.filter_chunks[pos - 1].cumulative_kept;
-      const size_t chunk_base = chunk_it->chunk_index * kFilterChunkOrdinals;
-      if (!chunk_it->use_bits) {
-        return local_rank < chunk_it->sparse_count
-                   ? chunk_base + SparseOffsetAt(*chunk_it, local_rank)
+          pos == 0 ? rank : rank - source.filter_blocks[pos - 1].cumulative_kept;
+      if (!it->is_bitmap) {
+        return local_rank < it->count
+                   ? SparseBlockOrdinalAt(*it, source.wide_ordinals, local_rank)
                    : source.iterated_count;
       }
-      for (size_t word = 0; word < chunk_it->data.size(); ++word) {
-        uint64_t bits = chunk_it->data[word];
+      const size_t chunk_begin = it->end_ordinal - kFilterChunkOrdinals;
+      for (size_t word = 0; word < it->data.size(); ++word) {
+        uint64_t bits = it->data[word];
         const size_t count =
             ailego_popcount32(static_cast<uint32_t>(bits)) +
             ailego_popcount32(static_cast<uint32_t>(bits >> 32));
@@ -391,50 +377,62 @@ struct MergedProviderIndexHolder::OrdinalMap {
             bits &= bits - 1;
             --local_rank;
           }
-          return chunk_base + word * kBitsPerWord + ailego_ctz64(bits);
+          return chunk_begin + word * kBitsPerWord + ailego_ctz64(bits);
         }
         local_rank -= count;
       }
       return source.iterated_count;
     }
-    const auto group_begin = kept_per_group.begin() + slice.group_offset;
-    const auto group_end = group_begin + slice.group_count;
-    const auto group = std::upper_bound(group_begin, group_end, rank);
-    if (group == group_end) {
+    const auto group_begin_it = kept_per_group.begin() + slice.group_offset;
+    const auto group_end_it = group_begin_it + slice.group_count;
+    const auto group = std::upper_bound(group_begin_it, group_end_it, rank);
+    if (group == group_end_it) {
       return source.iterated_count;
     }
-    const size_t group_index = static_cast<size_t>(group - group_begin);
-    if (group_index != 0) rank -= group_begin[group_index - 1];
-    const size_t chunk_index = group_index / kGroupsPerChunk;
-    const auto *chunk = FindFilterChunk(source.filter_chunks, chunk_index);
-    if (!chunk) {
+    const size_t group_index = static_cast<size_t>(group - group_begin_it);
+    if (group_index != 0) rank -= group_begin_it[group_index - 1];
+    const size_t group_begin = group_index * kRankGroupSize;
+    auto it = std::upper_bound(
+        source.filter_blocks.begin(), source.filter_blocks.end(), group_begin,
+        [](size_t ord, const Source::FilterBlock &b) {
+          return ord < b.end_ordinal;
+        });
+    if (it == source.filter_blocks.end()) {
       return source.iterated_count;
     }
-    const size_t local_group = group_index % kGroupsPerChunk;
-    const size_t chunk_base = chunk_index * kFilterChunkOrdinals;
-    if (!chunk->use_bits) {
-      const uint16_t lo = static_cast<uint16_t>(local_group * kRankGroupSize);
-      const size_t pos = SparseLowerBound(*chunk, lo);
-      if (pos >= chunk->sparse_count ||
-          rank >= static_cast<size_t>(chunk->sparse_count - pos)) {
+    if (it->is_bitmap) {
+      const size_t chunk_begin = it->end_ordinal - kFilterChunkOrdinals;
+      if (group_begin < chunk_begin) {
         return source.iterated_count;
       }
-      return chunk_base + SparseOffsetAt(*chunk, pos + rank);
-    }
-    size_t word = local_group * kWordsPerGroup;
-    while (word < chunk->data.size()) {
-      uint64_t bits = chunk->data[word];
-      const size_t count = ailego_popcount32(static_cast<uint32_t>(bits)) +
-                           ailego_popcount32(static_cast<uint32_t>(bits >> 32));
-      if (rank < count) {
-        while (rank != 0) {
-          bits &= bits - 1;
-          --rank;
+      size_t word = (group_begin - chunk_begin) / kBitsPerWord;
+      while (word < it->data.size()) {
+        uint64_t bits = it->data[word];
+        const size_t count =
+            ailego_popcount32(static_cast<uint32_t>(bits)) +
+            ailego_popcount32(static_cast<uint32_t>(bits >> 32));
+        if (rank < count) {
+          while (rank != 0) {
+            bits &= bits - 1;
+            --rank;
+          }
+          return chunk_begin + word * kBitsPerWord + ailego_ctz64(bits);
         }
-        return chunk_base + word * kBitsPerWord + ailego_ctz64(bits);
+        rank -= count;
+        ++word;
       }
-      rank -= count;
-      ++word;
+      return source.iterated_count;
+    }
+    size_t pos = SparseBlockLowerBound(*it, source.wide_ordinals, group_begin);
+    while (it != source.filter_blocks.end() && !it->is_bitmap) {
+      const size_t avail = pos < it->count ? static_cast<size_t>(it->count - pos)
+                                           : 0;
+      if (rank < avail) {
+        return SparseBlockOrdinalAt(*it, source.wide_ordinals, pos + rank);
+      }
+      rank -= avail;
+      ++it;
+      pos = 0;
     }
     return source.iterated_count;
   }
@@ -487,9 +485,9 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map) {
       slice.key_offset = total_keys;
       total_keys += retained;
     } else if (retained < source.iterated_count) {
-      if (!source.use_filter_chunks || !source.has_bitmap_chunk) {
-        // Flat sparse ordinals or chunked sparse offsets already map
-        // rank -> ordinal without allocating an additional key or rank table.
+      if (!source.has_bitmap_block) {
+        // Paged sparse ordinal blocks already map rank -> ordinal without
+        // allocating an additional key or rank table.
       } else {
         const size_t num_groups =
             source.iterated_count / kRankGroupSize +
@@ -539,7 +537,7 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map) {
       if (!all_key_slices_consecutive) {
         throw;
       }
-      // Consecutive-key sources can resolve ranks directly via filter_chunks
+      // Consecutive-key sources can resolve ranks directly via filter_blocks
       // without the optional per-row key table.
       for (auto &slice : map.sources) {
         slice.use_keys = false;
@@ -553,7 +551,7 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map) {
       map.kept_per_group.reserve(total_groups);
     } catch (const std::bad_alloc &) {
       // Consecutive-key sources can still resolve ranks directly through
-      // filter_chunks without the optional group acceleration table.
+      // filter_blocks without the optional group acceleration table.
       for (auto &slice : map.sources) {
         slice.group_offset = 0;
         slice.group_count = 0;
@@ -571,11 +569,11 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map) {
 
     if (slice.use_keys && source.consecutive_keys) {
       size_t pushed = 0;
-      for (const auto &chunk : source.filter_chunks) {
-        const size_t chunk_base = chunk.chunk_index * kFilterChunkOrdinals;
-        if (!chunk.use_bits) {
-          for (size_t k = 0; k < chunk.sparse_count; ++k) {
-            const size_t ordinal = chunk_base + SparseOffsetAt(chunk, k);
+      for (const auto &block : source.filter_blocks) {
+        if (!block.is_bitmap) {
+          for (size_t k = 0; k < block.count; ++k) {
+            const size_t ordinal =
+                SparseBlockOrdinalAt(block, source.wide_ordinals, k);
             if (ordinal >= source.iterated_count ||
                 map.keys.size() >= total_keys) {
               return IndexError_Mismatch;
@@ -584,11 +582,12 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map) {
             ++pushed;
           }
         } else {
-          for (size_t word = 0; word < chunk.data.size(); ++word) {
-            uint64_t bits = chunk.data[word];
+          const size_t chunk_begin = block.end_ordinal - kFilterChunkOrdinals;
+          for (size_t word = 0; word < block.data.size(); ++word) {
+            uint64_t bits = block.data[word];
             while (bits != 0) {
               const size_t ordinal =
-                  chunk_base + word * kBitsPerWord + ailego_ctz64(bits);
+                  chunk_begin + word * kBitsPerWord + ailego_ctz64(bits);
               if (ordinal >= source.iterated_count ||
                   map.keys.size() >= total_keys) {
                 return IndexError_Mismatch;
@@ -626,37 +625,45 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map) {
       }
     } else if (slice.group_count > 0) {
       size_t running_kept = 0;
-      size_t chunk_pos = 0;
+      size_t block_pos = 0;
+      size_t item_pos = 0;
       for (size_t group = 0; group < slice.group_count; ++group) {
-        const size_t chunk_index = group / kGroupsPerChunk;
-        const size_t local_group = group % kGroupsPerChunk;
-        while (chunk_pos < source.filter_chunks.size() &&
-               source.filter_chunks[chunk_pos].chunk_index < chunk_index) {
-          ++chunk_pos;
-        }
-        if (chunk_pos < source.filter_chunks.size() &&
-            source.filter_chunks[chunk_pos].chunk_index == chunk_index) {
-          const auto &chunk = source.filter_chunks[chunk_pos];
-          if (chunk.use_bits) {
-            const size_t word_begin = local_group * kWordsPerGroup;
+        const size_t group_begin = group * kRankGroupSize;
+        const size_t group_end = group_begin + kRankGroupSize;
+        while (block_pos < source.filter_blocks.size()) {
+          const auto &block = source.filter_blocks[block_pos];
+          if (block.is_bitmap) {
+            const size_t chunk_begin = block.end_ordinal - kFilterChunkOrdinals;
+            if (chunk_begin >= group_end) {
+              break;
+            }
+            const size_t word_begin =
+                (group_begin - chunk_begin) / kBitsPerWord;
             const size_t word_end =
-                std::min(word_begin + kWordsPerGroup, chunk.data.size());
+                std::min(word_begin + kWordsPerGroup, block.data.size());
             for (size_t word = word_begin; word < word_end; ++word) {
-              const uint64_t bits = chunk.data[word];
+              const uint64_t bits = block.data[word];
               running_kept +=
                   ailego_popcount32(static_cast<uint32_t>(bits)) +
                   ailego_popcount32(static_cast<uint32_t>(bits >> 32));
             }
-          } else {
-            const uint16_t lo =
-                static_cast<uint16_t>(local_group * kRankGroupSize);
-            const size_t hi = (local_group + 1) * kRankGroupSize;
-            size_t pos = SparseLowerBound(chunk, lo);
-            while (pos < chunk.sparse_count &&
-                   static_cast<size_t>(SparseOffsetAt(chunk, pos)) < hi) {
-              ++running_kept;
-              ++pos;
+            if (block.end_ordinal <= group_end) {
+              ++block_pos;
+              item_pos = 0;
             }
+            break;
+          }
+          while (item_pos < block.count &&
+                 SparseBlockOrdinalAt(block, source.wide_ordinals, item_pos) <
+                     group_end) {
+            ++running_kept;
+            ++item_pos;
+          }
+          if (item_pos >= block.count) {
+            ++block_pos;
+            item_pos = 0;
+          } else {
+            break;
           }
         }
         map.kept_per_group.push_back(running_kept);
@@ -972,32 +979,19 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
     }
 
     source.logical_id_base = logical_id_base;
-    source.sparse_ordinals.clear();
-    source.filter_chunks.clear();
-    source.use_filter_chunks = false;
-    source.has_bitmap_chunk = false;
+    source.filter_blocks.clear();
+    source.wide_ordinals =
+        source.provider_count > std::numeric_limits<uint32_t>::max();
+    source.has_bitmap_block = false;
+    const size_t max_sparse_per_block =
+        source.wide_ordinals ? kSparseBlockWideMax : kSparseBlockNarrowMax;
     size_t source_kept = 0;
+    size_t active_chunk_index = std::numeric_limits<size_t>::max();
+    size_t active_chunk_kept = 0;
     size_t active_chunk_bitmap_words = 0;
     size_t active_chunk_sparse_limit = 0;
+    bool active_chunk_is_bitmap = false;
     bool active_chunk_promote_blocked = false;
-    bool chunk_switch_blocked = false;
-
-    auto configure_active_chunk = [&](size_t chunk_index) {
-      const size_t chunk_begin = chunk_index * kFilterChunkOrdinals;
-      const size_t chunk_ordinals =
-          source.provider_count > chunk_begin
-              ? std::min(kFilterChunkOrdinals,
-                         source.provider_count - chunk_begin)
-              : kFilterChunkOrdinals;
-      active_chunk_bitmap_words = chunk_ordinals / kBitsPerWord +
-                                  (chunk_ordinals % kBitsPerWord != 0);
-      // Promote once packed uint16_t offsets reach 1/4 of the chunk's bitmap
-      // bytes (512 B for a 2,048 B chunk bitmap), capping transient
-      // dual-representation overlap to 512 B + 2,048 B = 2,560 B.
-      active_chunk_sparse_limit =
-          std::max<size_t>(16, active_chunk_bitmap_words);
-      active_chunk_promote_blocked = false;
-    };
 
     auto iter = provider->create_iterator();
     if (!iter) {
@@ -1037,94 +1031,127 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
       }
       bool keep_item = !has_filter_ || !filter(source.logical_id_base + key);
       if (has_filter_) {
-        if (!source.use_filter_chunks) {
+        if (!source.wide_ordinals &&
+            ordinal > std::numeric_limits<uint32_t>::max()) {
+          this->set_status(IndexError_Mismatch);
+          return this->status();
+        }
+        const size_t chunk_index = ordinal / kFilterChunkOrdinals;
+        const size_t local_ordinal = ordinal % kFilterChunkOrdinals;
+        if (chunk_index != active_chunk_index) {
+          active_chunk_index = chunk_index;
+          active_chunk_kept = 0;
+          active_chunk_is_bitmap = false;
+          active_chunk_promote_blocked = false;
+          const size_t chunk_begin = chunk_index * kFilterChunkOrdinals;
+          const size_t chunk_ordinals =
+              source.provider_count > chunk_begin
+                  ? std::min(kFilterChunkOrdinals,
+                             source.provider_count - chunk_begin)
+                  : kFilterChunkOrdinals;
+          active_chunk_bitmap_words = chunk_ordinals / kBitsPerWord +
+                                      (chunk_ordinals % kBitsPerWord != 0);
+          // Promote a chunk once its kept rows occupy half of a chunk bitmap
+          // in sparse uint32_t pages (256 rows = 1,024 B vs 2,048 B bitmap).
+          active_chunk_sparse_limit =
+              std::max<size_t>(16, active_chunk_bitmap_words);
+        }
+        if (active_chunk_is_bitmap) {
+          auto &bm = source.filter_blocks.back();
+          AppendBit(&bm.data, local_ordinal, keep_item);
           if (keep_item) {
-            if (!chunk_switch_blocked &&
-                source.sparse_ordinals.size() >= kFlatSparseThreshold) {
-              try {
-                ailego::BudgetedVector<Source::FilterChunk> chunks;
-                size_t migrated = 0;
-                for (const size_t kept_ord : source.sparse_ordinals) {
-                  const size_t c = kept_ord / kFilterChunkOrdinals;
-                  const uint16_t loc =
-                      static_cast<uint16_t>(kept_ord % kFilterChunkOrdinals);
-                  if (chunks.empty() || chunks.back().chunk_index != c) {
-                    if (!chunks.empty()) {
-                      chunks.back().cumulative_kept = migrated;
-                    }
-                    chunks.emplace_back();
-                    chunks.back().chunk_index = c;
-                  }
-                  PushSparseOffset(&chunks.back(), loc);
-                  ++migrated;
-                }
-                if (!chunks.empty()) {
-                  chunks.back().cumulative_kept = migrated;
-                  configure_active_chunk(chunks.back().chunk_index);
-                }
-                source.filter_chunks = std::move(chunks);
-                ailego::BudgetedVector<size_t>().swap(source.sparse_ordinals);
-                source.use_filter_chunks = true;
-              } catch (const std::bad_alloc &) {
-                chunk_switch_blocked = true;
+            bm.cumulative_kept = source_kept + 1;
+          }
+        } else if (keep_item) {
+          bool promoted = false;
+          if (!active_chunk_promote_blocked &&
+              active_chunk_kept >= active_chunk_sparse_limit) {
+            const size_t chunk_begin = chunk_index * kFilterChunkOrdinals;
+            size_t first_touched = source.filter_blocks.size();
+            size_t split_index = 0;
+            for (size_t b = source.filter_blocks.size(); b > 0; --b) {
+              const auto &blk = source.filter_blocks[b - 1];
+              if (blk.is_bitmap || blk.end_ordinal <= chunk_begin) {
+                break;
+              }
+              first_touched = b - 1;
+              const size_t pos = SparseBlockLowerBound(
+                  blk, source.wide_ordinals, chunk_begin);
+              if (pos > 0) {
+                split_index = pos;
+                break;
               }
             }
-            if (!source.use_filter_chunks) {
-              source.sparse_ordinals.push_back(ordinal);
+            const size_t keep_blocks =
+                first_touched + (split_index > 0 ? 1 : 0);
+            try {
+              const size_t needed_words = std::max(
+                  active_chunk_bitmap_words, local_ordinal / kBitsPerWord + 1);
+              ailego::BudgetedVector<uint64_t> bits;
+              bits.reserve(needed_words);
+              bits.resize(local_ordinal / kBitsPerWord + 1, 0);
+              for (size_t b = first_touched; b < source.filter_blocks.size();
+                   ++b) {
+                const auto &blk = source.filter_blocks[b];
+                const size_t start_k = (b == first_touched) ? split_index : 0;
+                for (size_t k = start_k; k < blk.count; ++k) {
+                  const size_t ord =
+                      SparseBlockOrdinalAt(blk, source.wide_ordinals, k);
+                  const size_t loc = ord - chunk_begin;
+                  bits[loc / kBitsPerWord] |=
+                      uint64_t{1} << (loc % kBitsPerWord);
+                }
+              }
+              bits[local_ordinal / kBitsPerWord] |=
+                  uint64_t{1} << (local_ordinal % kBitsPerWord);
+              if (keep_blocks + 1 > source.filter_blocks.capacity()) {
+                source.filter_blocks.reserve(keep_blocks + 1);
+              }
+              // Non-throwing commit: release trailing sparse pages and replace
+              // with the single aligned bitmap block for active_chunk_index.
+              while (source.filter_blocks.size() > keep_blocks) {
+                source.filter_blocks.pop_back();
+              }
+              if (split_index > 0) {
+                auto &trimmed = source.filter_blocks.back();
+                trimmed.count = static_cast<uint16_t>(split_index);
+                trimmed.data.resize(source.wide_ordinals
+                                        ? split_index
+                                        : (split_index + 1) / 2);
+                if (!source.wide_ordinals && (split_index % 2 == 1)) {
+                  trimmed.data.back() &= 0xFFFFFFFFULL;
+                }
+                trimmed.end_ordinal =
+                    SparseBlockOrdinalAt(trimmed, source.wide_ordinals,
+                                         split_index - 1) +
+                    1;
+                trimmed.cumulative_kept = source_kept - active_chunk_kept;
+              }
+              source.filter_blocks.emplace_back();
+              auto &bm = source.filter_blocks.back();
+              bm.is_bitmap = true;
+              bm.end_ordinal = (chunk_index + 1) * kFilterChunkOrdinals;
+              bm.cumulative_kept = source_kept + 1;
+              bm.data = std::move(bits);
+              active_chunk_is_bitmap = true;
+              source.has_bitmap_block = true;
+              promoted = true;
+            } catch (const std::bad_alloc &) {
+              active_chunk_promote_blocked = true;
             }
           }
-        }
-        if (source.use_filter_chunks) {
-          const size_t chunk_index = ordinal / kFilterChunkOrdinals;
-          const size_t local_ordinal = ordinal % kFilterChunkOrdinals;
-          if (keep_item) {
-            if (source.filter_chunks.empty() ||
-                source.filter_chunks.back().chunk_index != chunk_index) {
-              if (!source.filter_chunks.empty()) {
-                source.filter_chunks.back().cumulative_kept = source_kept;
-              }
-              source.filter_chunks.emplace_back();
-              source.filter_chunks.back().chunk_index = chunk_index;
-              configure_active_chunk(chunk_index);
+          if (!promoted) {
+            if (source.filter_blocks.empty() ||
+                source.filter_blocks.back().is_bitmap ||
+                source.filter_blocks.back().count >= max_sparse_per_block) {
+              source.filter_blocks.emplace_back();
+              source.filter_blocks.back().is_bitmap = false;
             }
-            auto &chunk = source.filter_chunks.back();
-            if (chunk.use_bits) {
-              AppendBit(&chunk.data, local_ordinal, true);
-            } else if (active_chunk_promote_blocked ||
-                       chunk.sparse_count < active_chunk_sparse_limit) {
-              PushSparseOffset(&chunk, static_cast<uint16_t>(local_ordinal));
-            } else {
-              bool promoted = false;
-              try {
-                const size_t needed_words =
-                    std::max(active_chunk_bitmap_words,
-                             local_ordinal / kBitsPerWord + 1);
-                ailego::BudgetedVector<uint64_t> bits;
-                bits.reserve(needed_words);
-                bits.resize(local_ordinal / kBitsPerWord + 1, 0);
-                for (size_t k = 0; k < chunk.sparse_count; ++k) {
-                  const uint16_t kept_local = SparseOffsetAt(chunk, k);
-                  bits[kept_local / kBitsPerWord] |=
-                      uint64_t{1} << (kept_local % kBitsPerWord);
-                }
-                bits[local_ordinal / kBitsPerWord] |=
-                    uint64_t{1} << (local_ordinal % kBitsPerWord);
-                chunk.data = std::move(bits);
-                chunk.sparse_count = 0;
-                chunk.use_bits = true;
-                source.has_bitmap_chunk = true;
-                promoted = true;
-              } catch (const std::bad_alloc &) {
-                active_chunk_promote_blocked = true;
-              }
-              if (!promoted) {
-                PushSparseOffset(&chunk, static_cast<uint16_t>(local_ordinal));
-              }
-            }
-          } else if (!source.filter_chunks.empty() &&
-                     source.filter_chunks.back().chunk_index == chunk_index &&
-                     source.filter_chunks.back().use_bits) {
-            AppendBit(&source.filter_chunks.back().data, local_ordinal, false);
+            auto &blk = source.filter_blocks.back();
+            PushSparseBlockOrdinal(&blk, source.wide_ordinals, ordinal);
+            blk.end_ordinal = ordinal + 1;
+            blk.cumulative_kept = source_kept + 1;
+            ++active_chunk_kept;
           }
         }
       }
@@ -1165,10 +1192,6 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
     if (iter->status() != 0) {
       this->set_status(iter->status());
       return this->status();
-    }
-    if (has_filter_ && source.use_filter_chunks &&
-        !source.filter_chunks.empty()) {
-      source.filter_chunks.back().cumulative_kept = source_kept;
     }
     source.iterated_count = ordinal;
     source.output_end = count_;
@@ -1319,25 +1342,28 @@ bool MergedProviderIndexHolder::keep(size_t source_index,
     return true;
   }
   const auto &source = sources_[source_index];
-  if (!source.use_filter_chunks) {
-    return std::binary_search(source.sparse_ordinals.begin(),
-                              source.sparse_ordinals.end(), ordinal);
-  }
-  const size_t chunk_index = ordinal / kFilterChunkOrdinals;
-  const auto *chunk = FindFilterChunk(source.filter_chunks, chunk_index);
-  if (!chunk) {
+  const auto it = std::upper_bound(
+      source.filter_blocks.begin(), source.filter_blocks.end(), ordinal,
+      [](size_t ord, const Source::FilterBlock &b) {
+        return ord < b.end_ordinal;
+      });
+  if (it == source.filter_blocks.end()) {
     return false;
   }
-  const size_t local_ordinal = ordinal % kFilterChunkOrdinals;
-  if (!chunk->use_bits) {
-    const uint16_t target = static_cast<uint16_t>(local_ordinal);
-    const size_t pos = SparseLowerBound(*chunk, target);
-    return pos < chunk->sparse_count && SparseOffsetAt(*chunk, pos) == target;
+  if (!it->is_bitmap) {
+    const size_t pos =
+        SparseBlockLowerBound(*it, source.wide_ordinals, ordinal);
+    return pos < it->count &&
+           SparseBlockOrdinalAt(*it, source.wide_ordinals, pos) == ordinal;
   }
-  const size_t word = local_ordinal / kBitsPerWord;
-  return word < chunk->data.size() &&
-         ((chunk->data[word] >> (local_ordinal % kBitsPerWord)) &
-          uint64_t{1}) != 0;
+  const size_t chunk_begin = it->end_ordinal - kFilterChunkOrdinals;
+  if (ordinal < chunk_begin) {
+    return false;
+  }
+  const size_t local = ordinal - chunk_begin;
+  const size_t word = local / kBitsPerWord;
+  return word < it->data.size() &&
+         ((it->data[word] >> (local % kBitsPerWord)) & uint64_t{1}) != 0;
 }
 
 bool MergedProviderIndexHolder::source_session_active(
