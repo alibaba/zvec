@@ -33,8 +33,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
 #include <sys/unistd.h>
 #include <sys/xattr.h>
+#if !defined(TARGET_OS_IPHONE) || !TARGET_OS_IPHONE
+#include <sys/acl.h>
+#define ZVEC_STAGED_PUBLISH_MACOS_ACL 1
+#endif
 #elif defined(__linux__)
 #include <sys/xattr.h>
 #endif
@@ -396,7 +401,7 @@ int DumpToPath(const std::string &output_utf8,
 int PublishDumpedIndex(
     const std::string &target_path, bool dump_reads_external_source,
     const std::function<int(const core::IndexDumper::Pointer &)>
-        &write_contents) {
+        &write_contents) try {
   if (target_path.empty() || !write_contents) {
     return core::IndexError_InvalidArgument;
   }
@@ -479,6 +484,15 @@ int PublishDumpedIndex(
 #if !defined(_WIN32) && !defined(_WIN64)
   struct stat target_stat {};
 #endif
+#if defined(ZVEC_STAGED_PUBLISH_MACOS_ACL)
+  acl_t existing_acl = nullptr;
+  AILEGO_DEFER([&] {
+    if (existing_acl != nullptr) {
+      ::acl_free(existing_acl);
+      existing_acl = nullptr;
+    }
+  });
+#endif
 #if defined(__APPLE__) || defined(__linux__)
   std::vector<ExtendedAttribute> existing_xattrs;
 #endif
@@ -493,6 +507,18 @@ int PublishDumpedIndex(
 #if !defined(_WIN32) && !defined(_WIN64)
     if (::fstat(target_handle.native_handle(), &target_stat) != 0) {
       LOG_ERROR("Failed to stat existing target %s: %s", target_path.c_str(),
+                std::strerror(errno));
+      target_handle.close();
+      return core::IndexError_CreateFile;
+    }
+#endif
+#if defined(ZVEC_STAGED_PUBLISH_MACOS_ACL)
+    errno = 0;
+    existing_acl =
+        ::acl_get_fd_np(target_handle.native_handle(), ACL_TYPE_EXTENDED);
+    if (existing_acl == nullptr && errno != 0 && errno != ENOENT &&
+        errno != ENOTSUP && errno != EOPNOTSUPP) {
+      LOG_ERROR("Failed to read ACL from %s: %s", target_path.c_str(),
                 std::strerror(errno));
       target_handle.close();
       return core::IndexError_CreateFile;
@@ -567,6 +593,16 @@ int PublishDumpedIndex(
                 staged->path().c_str(), std::strerror(errno));
       return core::IndexError_CreateFile;
     }
+#if defined(ZVEC_STAGED_PUBLISH_MACOS_ACL)
+    if (existing_acl != nullptr &&
+        ::acl_set_fd_np(staged_fd, existing_acl, ACL_TYPE_EXTENDED) != 0) {
+      LOG_ERROR(
+          "Failed to restore ACL on staged file %s: %s; leaving existing "
+          "target intact",
+          staged->path().c_str(), std::strerror(errno));
+      return core::IndexError_CreateFile;
+    }
+#endif
   }
 #else
   std::error_code restore_ec;
@@ -600,6 +636,8 @@ int PublishDumpedIndex(
             target_path.c_str(), staged->path().c_str(),
             ailego::FileHelper::GetLastErrorString().c_str());
   return core::IndexError_CreateFile;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 }  // namespace zvec::core_interface

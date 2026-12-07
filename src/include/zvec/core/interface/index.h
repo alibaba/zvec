@@ -120,7 +120,11 @@ class ZVEC_CORE_API Index {
   typedef std::shared_ptr<Index> Pointer;
   virtual ~Index();
 
-  // static Index::Pointer Create(const BaseIndexParam &param); // IndexFactory
+  // Open an index file. On index types that support reopening an active
+  // instance (FlatIndex, HNSWIndex), the live reader and its open session stay
+  // intact until the replacement opens cleanly, which requires descriptor
+  // headroom for the candidate handle; callers at a hard FD limit can call
+  // close() before open().
   virtual int open(const std::string &file_path,
                    StorageOptions storage_options);
   int close();

@@ -258,6 +258,7 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
 
   //! Read one original vector; the returned data is consumed before next read.
   int read_vector(size_t id, uint64_t *key, const void **data);
+  int validate_borrowed_source() const;
 
   //! Prepare the quantizer for inverted index
   int prepare_quantizer(IndexThreads *threads);
@@ -332,6 +333,9 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
   // Keep the immutable source alive through dump, including repeated dumps.
   // The reader owns only a key map and at most one provider, never all vectors.
   IndexHolder::Pointer source_holder_{};
+  // Keep borrowed stable-mmap sources alive and validate their open sessions
+  // before deferred dump reads dereference borrowed pointers.
+  IndexHolder::Pointer stable_source_holder_{};
   OrdinalAccessHolder::Reader::Pointer source_reader_{};
   IndexMeta converted_meta_{};
   IndexConverter::Pointer converter_{};

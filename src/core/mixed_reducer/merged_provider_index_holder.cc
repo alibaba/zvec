@@ -638,6 +638,17 @@ int MergedProviderIndexHolder::retain_stable_data(
   return 0;
 }
 
+int MergedProviderIndexHolder::validate_stable_data() const {
+  if (status() != 0) return status();
+  for (size_t i = 0; i < sources_.size(); ++i) {
+    if (!source_session_active(i)) {
+      LOG_ERROR("Source index session is no longer active, source=%zu", i);
+      return IndexError_NoReady;
+    }
+  }
+  return 0;
+}
+
 MergedProviderIndexHolder::MergedProviderIndexHolder(
     IndexQueryMeta output_meta, std::vector<Source> sources,
     ailego::MemoryReservation source_memory, bool prefer_ordinal_reads)

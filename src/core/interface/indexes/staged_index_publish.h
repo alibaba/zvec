@@ -39,8 +39,10 @@ int &staged_replace_failures();
 //     * Single-link writable regular file (following symlinks so the symlink
 //       itself is preserved): writes the full dump to the sibling staged file,
 //       re-verifies the target identity and single-link status, restores target
-//       permissions and POSIX extended attributes (Windows uses ReplaceFileW),
-//       and atomically replaces the resolved target.
+//       ownership (UID/GID), permissions, POSIX extended attributes, and macOS
+//       extended ACLs (Windows uses ReplaceFileW), and atomically replaces the
+//       resolved target. Allocation failures return IndexError_NoMemory without
+//       modifying the existing target.
 //     * Hard-linked target (link_count > 1): returns IndexError_Unsupported
 //       without modifying the target or any hard-link alias.
 //     * Unwritable or non-cleanable parent directory, path-length overflow,

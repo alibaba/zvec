@@ -546,7 +546,7 @@ int IVFIndex::_prepare_for_search(
 }
 
 int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
-                    const IndexFilter &filter, const MergeOptions &options) {
+                    const IndexFilter &filter, const MergeOptions &options) try {
   if (indexes.empty()) {
     return 0;
   }
@@ -586,5 +586,7 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
   // dump/open finishes; train() may resume that phase if it fails.
   is_trained_ = false;
   return dump_and_open();
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 }  // namespace zvec::core_interface

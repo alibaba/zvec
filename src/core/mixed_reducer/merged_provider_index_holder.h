@@ -91,6 +91,7 @@ class MergedProviderIndexHolder final : public IndexHolder,
   int create_ordinal_reader(
       OrdinalAccessHolder::Reader::Pointer *reader) override;
   int retain_stable_data(std::shared_ptr<const void> *lifetime) override;
+  int validate_stable_data() const override;
 
   size_t filtered_count() const;
   int status() const;

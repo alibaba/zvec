@@ -267,9 +267,10 @@ int IVFBuilder::cleanup() {
   holder_.reset();
   source_reader_.reset();
   source_holder_.reset();
-  converted_meta_ = meta_;
+  stable_source_holder_.reset();
+  converted_meta_.clear();
   converter_.reset();
-  quantized_meta_ = meta_;
+  quantized_meta_.clear();
   quantizers_.clear();
   turbo_quantizer_.reset();
 
@@ -455,6 +456,7 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   holder_.reset();
   source_reader_.reset();
   source_holder_.reset();
+  stable_source_holder_.reset();
   dump_reads_external_source_ = false;
   labels_.clear();
   quantizers_.clear();
@@ -536,6 +538,9 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
       return iter->status();
     }
     if (holder_->count() != holder->count()) return IndexError_Mismatch;
+    if (borrows_source) {
+      stable_source_holder_ = holder;
+    }
     converted_holder = holder_;
     dump_reads_external_source_ = borrows_source && input_reads_external;
   }
@@ -868,9 +873,23 @@ int IVFBuilder::build_label_index(IndexThreads *threads,
   return err_code_;
 }
 
+int IVFBuilder::validate_borrowed_source() const {
+  if (!stable_source_holder_) {
+    return 0;
+  }
+  if (const auto *stable =
+          dynamic_cast<const StableVectorHolder *>(stable_source_holder_.get())) {
+    return stable->validate_stable_data();
+  }
+  return 0;
+}
+
 int IVFBuilder::read_vector(size_t id, uint64_t *key, const void **data) {
   if (source_reader_) {
     return source_reader_->read(id, key, data);
+  }
+  if (const int valid_ret = validate_borrowed_source(); valid_ret != 0) {
+    return valid_ret;
   }
   *key = holder_->key(id);
   *data = holder_->element(id);
@@ -883,6 +902,9 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
       source_reader_->reset();
     }
   });
+  if (const int valid_ret = validate_borrowed_source(); valid_ret != 0) {
+    return valid_ret;
+  }
   int ret = 0;
   if (!turbo_quantizer_) {
     ret = check_and_update_major_order(quantized_meta_);
@@ -954,6 +976,9 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
 
       auto iter = quantizer->result()->create_iterator();
       for (; iter->is_valid(); iter->next()) {
+        if (const int valid_ret = validate_borrowed_source(); valid_ret != 0) {
+          return valid_ret;
+        }
         uint32_t id = iter->key();
         if (iter->status() != 0) {
           return iter->status();
