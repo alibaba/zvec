@@ -275,8 +275,17 @@ bool File::create_exclusive_at(int dir_fd, const char *path) {
   ailego_false_if_false(native_handle_ == File::InvalidHandle && dir_fd >= 0 &&
                         path);
   int fd = ::openat(dir_fd, path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC,
-                    S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+                    S_IRUSR | S_IWUSR);
   ailego_false_if_lt_zero(fd);
+  // Restore 0600 on the exclusive handle so reopening the private file with
+  // O_RDWR succeeds even under restrictive process umasks (e.g. umask 0200).
+  if (::fchmod(fd, S_IRUSR | S_IWUSR) != 0) {
+    const int err = errno;
+    ::close(fd);
+    ::unlinkat(dir_fd, path, 0);
+    errno = err;
+    return false;
+  }
   read_only_ = false;
   native_handle_ = fd;
   return true;

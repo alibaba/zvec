@@ -31,9 +31,10 @@ class StableVectorHolder {
   virtual ~StableVectorHolder() = default;
   virtual int retain_stable_data(std::shared_ptr<const void> *lifetime) = 0;
 
-  // Return 0 if all borrowed source sessions remain active, or an error
-  // (such as IndexError_NoReady) once a borrowed source is closed or reopened.
-  virtual int validate_stable_data() const {
+  // Return 0 if all borrowed source sessions remain active (and, when
+  // check_layout is true, source counts and layouts still match the planned
+  // build), or an error (such as IndexError_NoReady / IndexError_Mismatch).
+  virtual int validate_stable_data(bool /*check_layout*/ = true) {
     return 0;
   }
 };

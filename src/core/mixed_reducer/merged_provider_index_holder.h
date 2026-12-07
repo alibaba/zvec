@@ -63,6 +63,10 @@ class MergedProviderIndexHolder final : public IndexHolder,
     size_t provider_count{0};
     size_t iterated_count{0};
     ailego::BudgetedVector<uint64_t> keep_bits{};
+    // Compact list of kept ordinals used until the kept fraction crosses the
+    // bitmap break-even point, avoiding upfront full-source bitmap allocation.
+    ailego::BudgetedVector<size_t> kept_ordinals{};
+    bool use_keep_bits{false};
     // Exclusive merged end. Consecutive keys use the unfiltered rank.
     size_t output_end{0};
     bool consecutive_keys{false};
@@ -91,7 +95,7 @@ class MergedProviderIndexHolder final : public IndexHolder,
   int create_ordinal_reader(
       OrdinalAccessHolder::Reader::Pointer *reader) override;
   int retain_stable_data(std::shared_ptr<const void> *lifetime) override;
-  int validate_stable_data() const override;
+  int validate_stable_data(bool check_layout = true) override;
 
   size_t filtered_count() const;
   int status() const;

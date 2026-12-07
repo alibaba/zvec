@@ -215,6 +215,24 @@ class TemporaryBufferStorage {
       }
 #endif
       if (!created) continue;
+#if !defined(_WIN32)
+      // Ensure the private staging directory has 0700 permissions regardless of
+      // the process umask (e.g. umask 0200 strips owner write on mkdirat).
+      bool dir_chmod_ok = false;
+      const int dir_fd =
+          ::openat(parent_fd_, name.c_str(),
+                   O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      if (dir_fd >= 0) {
+        dir_chmod_ok = (::fchmod(dir_fd, S_IRWXU) == 0);
+        ::close(dir_fd);
+      } else if (errno == EACCES) {
+        dir_chmod_ok = (::fchmodat(parent_fd_, name.c_str(), S_IRWXU, 0) == 0);
+      }
+      if (!dir_chmod_ok) {
+        ::unlinkat(parent_fd_, name.c_str(), AT_REMOVEDIR);
+        return IndexError_CreateFile;
+      }
+#endif
 #if defined(_WIN32)
       directory_ = std::move(directory);
       native_path_ = std::move(native_path);

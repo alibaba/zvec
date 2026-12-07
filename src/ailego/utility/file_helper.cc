@@ -391,6 +391,25 @@ bool CreatePrivateStagingDirectory(const fs::path &parent,
 #else
     const bool created = ::mkdir(directory.c_str(), S_IRWXU) == 0;
     if (!created && errno != EEXIST) return false;
+    if (created) {
+      // Ensure the private staging directory has 0700 permissions regardless of
+      // the process umask (e.g. umask 0200 strips owner write on mkdir).
+      bool dir_chmod_ok = false;
+      const int dir_fd = ::open(
+          directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      if (dir_fd >= 0) {
+        dir_chmod_ok = (::fchmod(dir_fd, S_IRWXU) == 0);
+        ::close(dir_fd);
+      } else if (errno == EACCES) {
+        dir_chmod_ok = (::chmod(directory.c_str(), S_IRWXU) == 0);
+      }
+      if (!dir_chmod_ok) {
+        const int err = errno;
+        ::rmdir(directory.c_str());
+        errno = err;
+        return false;
+      }
+    }
 #endif
     if (created) {
       out_directory->swap(private_directory);

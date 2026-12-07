@@ -258,7 +258,7 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
 
   //! Read one original vector; the returned data is consumed before next read.
   int read_vector(size_t id, uint64_t *key, const void **data);
-  int validate_borrowed_source() const;
+  int validate_borrowed_source(bool check_layout = true) const;
 
   //! Prepare the quantizer for inverted index
   int prepare_quantizer(IndexThreads *threads);

@@ -873,13 +873,13 @@ int IVFBuilder::build_label_index(IndexThreads *threads,
   return err_code_;
 }
 
-int IVFBuilder::validate_borrowed_source() const {
+int IVFBuilder::validate_borrowed_source(bool check_layout) const {
   if (!stable_source_holder_) {
     return 0;
   }
-  if (const auto *stable =
-          dynamic_cast<const StableVectorHolder *>(stable_source_holder_.get())) {
-    return stable->validate_stable_data();
+  if (auto *stable =
+          dynamic_cast<StableVectorHolder *>(stable_source_holder_.get())) {
+    return stable->validate_stable_data(check_layout);
   }
   return 0;
 }
@@ -888,7 +888,8 @@ int IVFBuilder::read_vector(size_t id, uint64_t *key, const void **data) {
   if (source_reader_) {
     return source_reader_->read(id, key, data);
   }
-  if (const int valid_ret = validate_borrowed_source(); valid_ret != 0) {
+  if (const int valid_ret = validate_borrowed_source(/*check_layout=*/false);
+      valid_ret != 0) {
     return valid_ret;
   }
   *key = holder_->key(id);
@@ -902,7 +903,8 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
       source_reader_->reset();
     }
   });
-  if (const int valid_ret = validate_borrowed_source(); valid_ret != 0) {
+  if (const int valid_ret = validate_borrowed_source(/*check_layout=*/true);
+      valid_ret != 0) {
     return valid_ret;
   }
   int ret = 0;
@@ -976,7 +978,9 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
 
       auto iter = quantizer->result()->create_iterator();
       for (; iter->is_valid(); iter->next()) {
-        if (const int valid_ret = validate_borrowed_source(); valid_ret != 0) {
+        if (const int valid_ret =
+                validate_borrowed_source(/*check_layout=*/false);
+            valid_ret != 0) {
           return valid_ret;
         }
         uint32_t id = iter->key();

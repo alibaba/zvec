@@ -292,7 +292,13 @@ struct MergedProviderIndexHolder::OrdinalMap {
   size_t iterator_rank(const Source &source, size_t source_index,
                        size_t rank) const {
     const auto &slice = sources[source_index];
-    if (slice.group_count == 0) return rank;
+    if (slice.group_count == 0) {
+      if (!source.use_keep_bits && !source.kept_ordinals.empty()) {
+        return rank < source.kept_ordinals.size() ? source.kept_ordinals[rank]
+                                                  : source.iterated_count;
+      }
+      return rank;
+    }
     const auto group_begin = kept_per_group.begin() + slice.group_offset;
     const auto group_end = group_begin + slice.group_count;
     const auto group = std::upper_bound(group_begin, group_end, rank);
@@ -364,30 +370,35 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map) {
       slice.key_offset = total_keys;
       total_keys += retained;
     } else if (retained < source.iterated_count) {
-      const size_t num_groups =
-          source.iterated_count / kRankGroupSize +
-          (source.iterated_count % kRankGroupSize != 0);
-      // Pick the smaller representation now that the filtered count is known:
-      // per-row keys win under high filter rates, group rank tables win under
-      // low filter rates.
-      const bool keys_not_larger =
-          retained <= std::numeric_limits<size_t>::max() / sizeof(uint64_t) &&
-          num_groups <= std::numeric_limits<size_t>::max() / sizeof(size_t) &&
-          retained * sizeof(uint64_t) <= num_groups * sizeof(size_t);
-      if (keys_not_larger) {
-        if (retained > std::numeric_limits<size_t>::max() - total_keys) {
-          return IndexError_Overflow;
-        }
-        slice.use_keys = true;
-        slice.key_offset = total_keys;
-        total_keys += retained;
+      if (!source.use_keep_bits) {
+        // source.kept_ordinals already maps rank -> ordinal in O(1) without
+        // allocating an additional key or rank table.
       } else {
-        if (num_groups > std::numeric_limits<size_t>::max() - total_groups) {
-          return IndexError_Overflow;
+        const size_t num_groups =
+            source.iterated_count / kRankGroupSize +
+            (source.iterated_count % kRankGroupSize != 0);
+        // Pick the smaller representation now that the filtered count is known:
+        // per-row keys win under high filter rates, group rank tables win under
+        // low filter rates.
+        const bool keys_not_larger =
+            retained <= std::numeric_limits<size_t>::max() / sizeof(uint64_t) &&
+            num_groups <= std::numeric_limits<size_t>::max() / sizeof(size_t) &&
+            retained * sizeof(uint64_t) <= num_groups * sizeof(size_t);
+        if (keys_not_larger) {
+          if (retained > std::numeric_limits<size_t>::max() - total_keys) {
+            return IndexError_Overflow;
+          }
+          slice.use_keys = true;
+          slice.key_offset = total_keys;
+          total_keys += retained;
+        } else {
+          if (num_groups > std::numeric_limits<size_t>::max() - total_groups) {
+            return IndexError_Overflow;
+          }
+          slice.group_offset = total_groups;
+          slice.group_count = num_groups;
+          total_groups += num_groups;
         }
-        slice.group_offset = total_groups;
-        slice.group_count = num_groups;
-        total_groups += num_groups;
       }
     }
     map.sources.push_back(slice);
@@ -638,12 +649,16 @@ int MergedProviderIndexHolder::retain_stable_data(
   return 0;
 }
 
-int MergedProviderIndexHolder::validate_stable_data() const {
+int MergedProviderIndexHolder::validate_stable_data(bool check_layout) {
   if (status() != 0) return status();
   for (size_t i = 0; i < sources_.size(); ++i) {
     if (!source_session_active(i)) {
       LOG_ERROR("Source index session is no longer active, source=%zu", i);
       return IndexError_NoReady;
+    }
+    if (check_layout) {
+      auto provider = acquire_provider(i, /*validate_planned_count=*/true);
+      if (!provider) return status();
     }
   }
   return 0;
@@ -706,11 +721,13 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
 
     source.logical_id_base = logical_id_base;
     source.keep_bits.clear();
-    if (has_filter_) {
-      const size_t provider_count = source.provider_count;
-      source.keep_bits.reserve(provider_count / kBitsPerWord +
-                               (provider_count % kBitsPerWord != 0));
-    }
+    source.kept_ordinals.clear();
+    source.use_keep_bits = false;
+    const size_t bitmap_words =
+        has_filter_ ? (source.provider_count / kBitsPerWord +
+                       (source.provider_count % kBitsPerWord != 0))
+                    : 0;
+    const size_t sparse_promote_limit = bitmap_words / 4;
 
     auto iter = provider->create_iterator();
     if (!iter) {
@@ -750,7 +767,26 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
       }
       bool keep_item = !has_filter_ || !filter(source.logical_id_base + key);
       if (has_filter_) {
-        AppendBit(&source.keep_bits, ordinal, keep_item);
+        if (source.use_keep_bits) {
+          AppendBit(&source.keep_bits, ordinal, keep_item);
+        } else if (keep_item) {
+          if (source.kept_ordinals.size() < sparse_promote_limit) {
+            source.kept_ordinals.push_back(ordinal);
+          } else {
+            const size_t needed_words =
+                std::max(bitmap_words, ordinal / kBitsPerWord + 1);
+            source.keep_bits.reserve(needed_words);
+            source.keep_bits.resize(ordinal / kBitsPerWord + 1, 0);
+            for (const size_t kept_ord : source.kept_ordinals) {
+              source.keep_bits[kept_ord / kBitsPerWord] |=
+                  uint64_t{1} << (kept_ord % kBitsPerWord);
+            }
+            source.keep_bits[ordinal / kBitsPerWord] |=
+                uint64_t{1} << (ordinal % kBitsPerWord);
+            ailego::BudgetedVector<size_t>().swap(source.kept_ordinals);
+            source.use_keep_bits = true;
+          }
+        }
       }
       if (keep_item) {
         if (!data_validated) {
@@ -937,7 +973,12 @@ bool MergedProviderIndexHolder::keep(size_t source_index,
   if (!has_filter_) {
     return true;
   }
-  const auto &bits = sources_[source_index].keep_bits;
+  const auto &source = sources_[source_index];
+  if (!source.use_keep_bits) {
+    return std::binary_search(source.kept_ordinals.begin(),
+                              source.kept_ordinals.end(), ordinal);
+  }
+  const auto &bits = source.keep_bits;
   size_t word = ordinal / kBitsPerWord;
   return word < bits.size() &&
          ((bits[word] >> (ordinal % kBitsPerWord)) & uint64_t{1}) != 0;

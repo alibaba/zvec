@@ -342,8 +342,19 @@ int PrecreateRestrictedStagingFile(const std::string &staging_utf8) {
               ailego::FileHelper::GetLastErrorString().c_str());
     return core::IndexError_CreateFile;
   }
+#if !defined(_WIN32) && !defined(_WIN64)
+  // Ensure 0600 on the exclusive fd regardless of process umask (e.g. 0200).
+  const bool chmod_ok =
+      (::fchmod(file.native_handle(), S_IRUSR | S_IWUSR) == 0);
+  const int chmod_err = errno;
   file.close();
-
+  if (!chmod_ok) {
+    LOG_ERROR("Failed to set 0600 permissions on staged file %s: %s",
+              staging_utf8.c_str(), std::strerror(chmod_err));
+    return core::IndexError_CreateFile;
+  }
+#else
+  file.close();
   std::error_code perm_ec;
   fs::permissions(ailego::FileHelper::PathFromUtf8(staging_utf8),
                   fs::perms::owner_read | fs::perms::owner_write,
@@ -353,6 +364,7 @@ int PrecreateRestrictedStagingFile(const std::string &staging_utf8) {
               staging_utf8.c_str(), perm_ec.message().c_str());
     return core::IndexError_CreateFile;
   }
+#endif
   return 0;
 }
 
@@ -375,13 +387,16 @@ bool PrepareRestrictedStagingTarget(
 int DumpToPath(const std::string &output_utf8,
                const std::function<int(const core::IndexDumper::Pointer &)>
                    &write_contents,
+               const std::string *identity_path_utf8 = nullptr,
                ailego::File::Identity *created_identity = nullptr) {
   auto dumper = core::IndexFactory::CreateDumper("FileDumper");
   if (!dumper) return core::IndexError_NoExist;
   int ret = dumper->create(output_utf8);
   if (ret != 0) return ret;
   if (created_identity) {
-    *created_identity = ailego::File::IdentifyPath(output_utf8);
+    const std::string &id_path =
+        identity_path_utf8 ? *identity_path_utf8 : output_utf8;
+    *created_identity = ailego::File::IdentifyPath(id_path);
   }
   AILEGO_DEFER([&] {
     if (dumper) dumper->close();
@@ -423,10 +438,14 @@ int PublishDumpedIndex(
   const bool dest_exists = !status_ec && fs::exists(existing_status);
   const std::string dest_utf8 = ailego::FileHelper::PathToUtf8(dest);
   if (!dest_exists) {
-    // Write to the resolved destination so failure cleanup removes only the
-    // newly created file (verified by identity) and never deletes a symlink.
+    // Pass the caller's original path to FileDumper so directory creation stays
+    // scoped to target_path (never auto-creating missing parent directories
+    // behind a dangling symlink), while recording the resolved file's identity
+    // so failure cleanup deletes only the newly created target and preserves
+    // any caller-owned symlink.
     ailego::File::Identity created_identity{};
-    const int ret = DumpToPath(dest_utf8, write_contents, &created_identity);
+    const int ret =
+        DumpToPath(target_path, write_contents, &dest_utf8, &created_identity);
     if (ret != 0 && created_identity.valid) {
       ailego::File::DeleteIfSame(dest_utf8, created_identity);
     }
