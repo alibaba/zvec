@@ -142,7 +142,7 @@ class SegmentImpl : public Segment,
 
   Status insert(Doc &doc) override;
 
-  Status update(Doc &doc) override;
+  Status update(Doc &doc, uint64_t previous_id) override;
 
   Status upsert(Doc &doc) override;
 
@@ -1037,8 +1037,9 @@ Status SegmentImpl::internal_update(Doc &doc) {
 
 Status SegmentImpl::internal_upsert(Doc &doc) {
   uint64_t g_doc_id;
-  bool exist = id_map_->has(doc.pk_ref(), &g_doc_id);
-  if (exist) {
+  auto s = id_map_->get(doc.pk_ref(), &g_doc_id);
+  CHECK_RETURN_STATUS(s);
+  if (g_doc_id != INVALID_DOC_ID) {
     delete_store_->mark_deleted(g_doc_id);
   }
   return internal_insert(doc);
@@ -1053,7 +1054,10 @@ Status SegmentImpl::internal_delete(const Doc &doc) {
 Status SegmentImpl::insert(Doc &doc) {
   std::lock_guard lock(seg_mtx_);
 
-  if (id_map_ && id_map_->has(doc.pk_ref())) {
+  uint64_t existing_id;
+  auto s = id_map_->get(doc.pk_ref(), &existing_id);
+  CHECK_RETURN_STATUS(s);
+  if (existing_id != INVALID_DOC_ID) {
     return Status::AlreadyExists("insert failed: doc_id[", doc.pk_ref(),
                                  "] already exists in collection");
   }
@@ -1061,21 +1065,24 @@ Status SegmentImpl::insert(Doc &doc) {
   doc.set_operator(Operator::INSERT);
 
   // append WAL
-  auto s = append_wal(doc);
+  s = append_wal(doc);
   CHECK_RETURN_STATUS(s);
 
   return internal_insert(doc);
 }
 
-Status SegmentImpl::update(Doc &doc) {
+Status SegmentImpl::update(Doc &doc, uint64_t previous_id) {
   std::lock_guard lock(seg_mtx_);
-  uint64_t g_doc_id;
-  if (!id_map_->has(doc.pk_ref(), &g_doc_id)) {
-    return Status::NotFound("update failed: doc_id[", doc.pk_ref(),
-                            "] not found in collection");
+  if (previous_id == INVALID_DOC_ID) {
+    auto s = id_map_->get(doc.pk_ref(), &previous_id);
+    CHECK_RETURN_STATUS(s);
+    if (previous_id == INVALID_DOC_ID) {
+      return Status::NotFound("update failed: doc_id[", doc.pk_ref(),
+                              "] not found in collection");
+    }
   }
 
-  doc.set_doc_id(g_doc_id);
+  doc.set_doc_id(previous_id);
   doc.set_operator(Operator::UPDATE);
 
   // append WAL
@@ -1113,7 +1120,9 @@ Status SegmentImpl::Delete(const std::string &pk) {
   std::lock_guard lock(seg_mtx_);
 
   uint64_t g_doc_id;
-  if (!id_map_->has(pk, &g_doc_id)) {
+  auto s = id_map_->get(pk, &g_doc_id);
+  CHECK_RETURN_STATUS(s);
+  if (g_doc_id == INVALID_DOC_ID) {
     return Status::NotFound("primary key: ", pk, " not found");
   }
   if (delete_store_->is_deleted(g_doc_id)) {
@@ -1127,7 +1136,7 @@ Status SegmentImpl::Delete(const std::string &pk) {
   mutable_doc.set_operator(Operator::DELETE);
 
   // append WAL
-  auto s = append_wal(mutable_doc);
+  s = append_wal(mutable_doc);
   CHECK_RETURN_STATUS(s);
 
   return internal_delete(mutable_doc);

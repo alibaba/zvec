@@ -302,8 +302,6 @@ class CollectionImpl : public Collection {
 
   Status handle_insert(Doc &doc);
 
-  Status internal_fetch_by_doc(const Doc &doc, Doc::Ptr *doc_out);
-
  private:
   // Helper functions for add/alter/drop column
   Status validate(const std::string &column, const FieldSchema::Ptr &schema,
@@ -1543,20 +1541,23 @@ Result<WriteResults> CollectionImpl::upsert(std::vector<Doc> &docs) {
   return write_impl(docs, WriteMode::UPSERT);
 }
 
-Status CollectionImpl::internal_fetch_by_doc(const Doc &doc,
-                                             Doc::Ptr *doc_out) {
-  // Called from handle_update(), i.e. under write_impl()'s write_mtx_.
-  auto segments = get_all_segments_unsafe();
+Status CollectionImpl::handle_upsert(Doc &doc) {
+  return writing_segment_->upsert(doc);
+}
+
+Status CollectionImpl::handle_update(Doc &doc) {
+  // write_impl holds write_mtx_ until the replacement is written.
   uint64_t doc_id;
-  bool has = id_map_->has(doc.pk_ref(), &doc_id);
-  if (!has) {
+  auto s = id_map_->get(doc.pk_ref(), &doc_id);
+  CHECK_RETURN_STATUS(s);
+  if (doc_id == INVALID_DOC_ID) {
     return Status::NotFound("Document not found");
   }
   if (delete_store_->is_deleted(doc_id)) {
     return Status::NotFound("Document already deleted");
   }
 
-  auto segment = local_segment_by_doc_id(doc_id, segments);
+  auto segment = local_segment_by_doc_id(doc_id, get_all_segments_unsafe());
   if (!segment) {
     LOG_WARN("doc_id: %zu segment not found", (size_t)doc_id);
     return Status::InternalError("Segment not found");
@@ -1567,21 +1568,8 @@ Status CollectionImpl::internal_fetch_by_doc(const Doc &doc,
     LOG_WARN("doc_id: %zu fetch doc failed", (size_t)doc_id);
     return Status::InternalError("Fetch doc failed");
   }
-  *doc_out = old_doc;
-  return Status::OK();
-}
-
-Status CollectionImpl::handle_upsert(Doc &doc) {
-  return writing_segment_->upsert(doc);
-}
-
-Status CollectionImpl::handle_update(Doc &doc) {
-  Doc::Ptr old_doc{nullptr};
-  auto s = internal_fetch_by_doc(doc, &old_doc);
-  CHECK_RETURN_STATUS(s);
-
   old_doc->merge(doc);
-  return writing_segment_->update(*old_doc);
+  return writing_segment_->update(*old_doc, doc_id);
 }
 
 Status CollectionImpl::handle_insert(Doc &doc) {

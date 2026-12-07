@@ -527,7 +527,7 @@ class MockSegment : public Segment {
     return Status::OK();
   }
 
-  Status update(Doc &doc) override {
+  Status update(Doc &doc, uint64_t previous_id) override {
     return Status::OK();
   }
 
