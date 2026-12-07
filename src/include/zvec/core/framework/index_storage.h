@@ -883,7 +883,7 @@ class IndexStorage : public IndexModule {
  private:
   friend class TemporaryBufferStorage;
   // The owner of an exclusively created scratch directory can discard its data.
-  virtual int open_temporary(const std::string &) {
+  virtual int open_temporary(const std::string &, int /*parent_fd*/ = -1) {
     return IndexError_Unsupported;
   }
 };

@@ -1124,11 +1124,12 @@ VecBufferPool::VecBufferPool(const std::string &filename, bool writable)
     : VecBufferPool(filename, writable, false) {}
 
 VecBufferPool::VecBufferPool(const std::string &filename, bool writable,
-                             bool share_delete_for_publish) {
+                             bool share_delete_for_publish, int dir_fd) {
   file_name_ = filename;
   writable_ = writable;
   page_table_.set_adaptive_priority(!writable_);
 #if defined(_MSC_VER)
+  (void)dir_fd;
   int flags = writable_ ? (O_RDWR | _O_BINARY) : (O_RDONLY | _O_BINARY);
   const std::wstring wide_filename = FileHelper::Utf8ToWide(filename);
   const auto open_descriptor = [&]() {
@@ -1150,23 +1151,27 @@ VecBufferPool::VecBufferPool(const std::string &filename, bool writable,
   meta_fd_ = open_descriptor();
 #else
   (void)share_delete_for_publish;
+  auto open_fd = [&](int flags) {
+    return dir_fd >= 0 ? ::openat(dir_fd, filename.c_str(), flags, 0644)
+                       : ::open(filename.c_str(), flags, 0644);
+  };
   int base_flags = writable_ ? O_RDWR : O_RDONLY;
   // Buffered channel for unaligned metadata I/O.
-  meta_fd_ = ::open(filename.c_str(), base_flags, 0644);
+  meta_fd_ = open_fd(base_flags);
   // Keep metadata buffered, but bypass the kernel page cache for page data.
   // Linux uses O_DIRECT; Darwin provides the equivalent through F_NOCACHE.
   int data_flags = base_flags;
 #ifdef O_DIRECT
   data_flags |= O_DIRECT;
 #endif
-  fd_ = ::open(filename.c_str(), data_flags, 0644);
+  fd_ = open_fd(data_flags);
 #ifdef O_DIRECT
   if (fd_ < 0) {
     LOG_WARN(
         "VecBufferPool: open with O_DIRECT failed for file[%s] (errno=%d), "
         "falling back to buffered IO",
         filename.c_str(), errno);
-    fd_ = ::open(filename.c_str(), base_flags, 0644);
+    fd_ = open_fd(base_flags);
     direct_io_enabled_ = false;
   } else {
     direct_io_enabled_ = true;

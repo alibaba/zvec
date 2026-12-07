@@ -407,8 +407,15 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
   OrdinalAccessHolder::Reader::Pointer reader;
   if (auto *source = dynamic_cast<OrdinalAccessHolder *>(holder.get())) {
     ret = source->create_ordinal_reader(&reader);
-    if (ret != 0 && ret != IndexError_NotImplemented) return ret;
-    if (ret == 0 && !reader) return IndexError_Runtime;
+    if (ret == IndexError_NoMemory) {
+      // Ordinal lookup is optional for sequential dump. Fall back to the same
+      // holder's sequential iterator before consuming any row.
+      reader.reset();
+    } else if (ret != 0 && ret != IndexError_NotImplemented) {
+      return ret;
+    } else if (ret == 0 && !reader) {
+      return IndexError_Runtime;
+    }
   }
   auto iter = reader ? nullptr : holder->create_iterator();
   if (!reader && !iter) return IndexError_Runtime;

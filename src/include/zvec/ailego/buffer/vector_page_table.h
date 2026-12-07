@@ -608,7 +608,7 @@ class ZVEC_AILEGO_API VecBufferPool {
 
   VecBufferPool(const std::string &filename, bool writable = false);
   VecBufferPool(const std::string &filename, bool writable,
-                bool share_delete_for_publish);
+                bool share_delete_for_publish, int dir_fd = -1);
   ~VecBufferPool();
 
   int init();

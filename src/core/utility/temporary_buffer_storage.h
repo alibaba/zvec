@@ -65,6 +65,17 @@ class TemporaryBufferStorage {
     return storage_;
   }
 
+#if !defined(_WIN32)
+  // Test-only hook invoked after open_temporary() and before the early unlink.
+  using BeforeEarlyUnlinkHook = void (*)(int parent_fd,
+                                         const std::string &directory_name,
+                                         const std::string &relative_path);
+  static BeforeEarlyUnlinkHook &before_early_unlink_hook() {
+    static BeforeEarlyUnlinkHook hook = nullptr;
+    return hook;
+  }
+#endif
+
   ~TemporaryBufferStorage() {
     if (storage_) storage_->close();
     storage_.reset();
@@ -75,7 +86,7 @@ class TemporaryBufferStorage {
     if (!native_path_.empty()) std::filesystem::remove(native_path_, error);
     if (!directory_.empty()) std::filesystem::remove(directory_, error);
 #else
-    unlink_posix();
+    unlink_posix(/*final_attempt=*/true);
 #endif
   }
 
@@ -93,18 +104,25 @@ class TemporaryBufferStorage {
   TemporaryBufferStorage() = default;
 
 #if !defined(_WIN32)
-  void unlink_posix() noexcept {
+  void unlink_posix(bool final_attempt) noexcept {
     // Resolve these names relative to the parent we opened at creation,
-    // even if that directory has moved. Cleanup also runs during OOM.
-    if (parent_fd_ != -1) {
-      if (!relative_path_.empty()) {
-        ::unlinkat(parent_fd_, relative_path_.c_str(), 0);
+    // even if that directory has moved. Only clear a target after removal
+    // succeeds or confirms ENOENT; otherwise retain parent_fd_ so teardown can
+    // retry once permissions or transient errors clear.
+    if (parent_fd_ == -1) return;
+    if (!relative_path_.empty()) {
+      if (::unlinkat(parent_fd_, relative_path_.c_str(), 0) == 0 ||
+          errno == ENOENT) {
         relative_path_.clear();
       }
-      if (!directory_name_.empty()) {
-        ::unlinkat(parent_fd_, directory_name_.c_str(), AT_REMOVEDIR);
+    }
+    if (relative_path_.empty() && !directory_name_.empty()) {
+      if (::unlinkat(parent_fd_, directory_name_.c_str(), AT_REMOVEDIR) == 0 ||
+          errno == ENOENT) {
         directory_name_.clear();
       }
+    }
+    if (final_attempt || (relative_path_.empty() && directory_name_.empty())) {
       ::close(parent_fd_);
       parent_fd_ = -1;
     }
@@ -117,6 +135,7 @@ class TemporaryBufferStorage {
     // paths on Windows. These caller-owned parents are never removed by us.
     auto parent = ailego::FileHelper::PathFromUtf8(prefix).parent_path();
     std::error_code error;
+#if defined(_WIN32)
     // Keep cleanup tied to the creation directory even if the process moves.
     if (!parent.is_absolute()) {
       parent = parent.empty() ? std::filesystem::current_path(error)
@@ -132,8 +151,22 @@ class TemporaryBufferStorage {
       }
       return IndexError_OpenFile;
     }
-#if !defined(_WIN32)
-      // Search permission is sufficient when the platform supports it.
+#else
+    // Keep relative parents relative on POSIX so deeply nested working
+    // directories (> PATH_MAX) do not fail with ENAMETOOLONG. All scratch
+    // operations use parent_fd_ directly.
+    if (!parent.empty()) {
+      std::filesystem::create_directories(parent, error);
+      if (error) {
+        if (directory_unwritable &&
+            (error == std::errc::permission_denied ||
+             error == std::errc::read_only_file_system)) {
+          *directory_unwritable = true;
+        }
+        return IndexError_OpenFile;
+      }
+    }
+    // Search permission is sufficient when the platform supports it.
 #if defined(O_SEARCH)
     constexpr int kAccess = O_SEARCH;
 #elif defined(O_PATH)
@@ -141,7 +174,8 @@ class TemporaryBufferStorage {
 #else
     constexpr int kAccess = O_RDONLY;
 #endif
-    parent_fd_ = ::open(parent.c_str(), kAccess | O_DIRECTORY | O_CLOEXEC);
+    const char *open_parent = parent.empty() ? "." : parent.c_str();
+    parent_fd_ = ::open(open_parent, kAccess | O_DIRECTORY | O_CLOEXEC);
     if (parent_fd_ == -1) {
       if (directory_unwritable && (errno == EACCES || errno == EPERM)) {
         *directory_unwritable = true;
@@ -156,10 +190,10 @@ class TemporaryBufferStorage {
       const auto unique = sequence.fetch_add(1, std::memory_order_relaxed);
       auto name = ".zvec-buffer-build-" + std::to_string(stamp) + "-" +
                   std::to_string(unique);
+#if defined(_WIN32)
       auto directory = parent / name;
       auto native_path = directory / "data";
       const std::string path = ailego::FileHelper::PathToUtf8(native_path);
-#if defined(_WIN32)
       const bool created = std::filesystem::create_directory(directory, error);
       if (!created && error && error != std::errc::file_exists) {
         if (directory_unwritable &&
@@ -192,14 +226,19 @@ class TemporaryBufferStorage {
       if (!storage_) return IndexError_NoExist;
       int ret = storage_->init(ailego::Params{});
       if (ret != 0) return ret;
-      ret = storage_->open_temporary(path);
+#if defined(_WIN32)
+      return storage_->open_temporary(path);
+#else
+      ret = storage_->open_temporary(relative_path_, parent_fd_);
       if (ret != 0) return ret;
-#if !defined(_WIN32)
+      if (auto *hook = before_early_unlink_hook()) {
+        hook(parent_fd_, directory_name_, relative_path_);
+      }
       // Unlink while the BufferStorage descriptors are open so abnormal exit
       // cannot leave scratch files behind. BufferStorage never reopens by path.
-      unlink_posix();
-#endif
+      unlink_posix(/*final_attempt=*/false);
       return 0;
+#endif
     }
     return IndexError_OpenFile;
   }
