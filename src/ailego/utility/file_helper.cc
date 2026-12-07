@@ -367,28 +367,11 @@ bool StagedPath::supported() {
 #endif
 }
 
-bool StagedPath::prepare(const std::string &destination) {
-  ClearFsError();
-  if (!directory_.empty() || !supported()) return false;
-  std::error_code absolute_error;
-  auto target =
-      fs::absolute(FileHelper::PathFromUtf8(destination), absolute_error);
-  if (absolute_error) {
-    SetFsError(absolute_error);
-    return false;
-  }
-  while (target.has_relative_path() &&
-         (!target.has_filename() || target.filename() == ".")) {
-    target = target.parent_path();
-  }
-  if (!target.has_filename() || target.filename() == "..") {
-    SetFsError(std::make_error_code(std::errc::invalid_argument));
-    return false;
-  }
-  auto parent = target.parent_path();
-  if (parent.empty()) parent = ".";
-  if (!MakePathImpl(parent)) return false;
-  destination_ = FileHelper::PathToUtf8(target);
+namespace {
+
+bool CreatePrivateStagingDirectory(const fs::path &parent,
+                                   std::string *out_directory,
+                                   std::string *out_path) {
   static std::atomic<uint64_t> sequence{0};
   const auto stamp =
       std::chrono::steady_clock::now().time_since_epoch().count();
@@ -410,8 +393,8 @@ bool StagedPath::prepare(const std::string &destination) {
     if (!created && errno != EEXIST) return false;
 #endif
     if (created) {
-      directory_.swap(private_directory);
-      path_.swap(private_path);
+      out_directory->swap(private_directory);
+      out_path->swap(private_path);
       return true;
     }
   }
@@ -419,9 +402,48 @@ bool StagedPath::prepare(const std::string &destination) {
   return false;
 }
 
+}  // namespace
+
+bool StagedPath::prepare(const std::string &destination) {
+  ClearFsError();
+  if (!directory_.empty() || !supported()) return false;
+  std::error_code absolute_error;
+  auto target =
+      fs::absolute(FileHelper::PathFromUtf8(destination), absolute_error);
+  if (absolute_error) {
+    SetFsError(absolute_error);
+    return false;
+  }
+  while (target.has_relative_path() &&
+         (!target.has_filename() || target.filename() == ".")) {
+    target = target.parent_path();
+  }
+  if (!target.has_filename() || target.filename() == "..") {
+    SetFsError(std::make_error_code(std::errc::invalid_argument));
+    return false;
+  }
+  auto parent = target.parent_path();
+  if (parent.empty()) parent = ".";
+  if (!MakePathImpl(parent)) return false;
+  if (!CreatePrivateStagingDirectory(parent, &directory_, &path_)) {
+    return false;
+  }
+  destination_ = FileHelper::PathToUtf8(target);
+  return true;
+}
+
+bool StagedPath::prepare_in_directory(const std::string &parent_directory) {
+  ClearFsError();
+  if (!directory_.empty()) return false;
+  const fs::path parent = parent_directory.empty()
+                              ? fs::path(".")
+                              : FileHelper::PathFromUtf8(parent_directory);
+  return CreatePrivateStagingDirectory(parent, &directory_, &path_);
+}
+
 bool StagedPath::publish() {
   ClearFsError();
-  if (path_.empty()) return false;
+  if (path_.empty() || destination_.empty()) return false;
 #if defined(_WIN32) || defined(_WIN64)
   const auto source = FileHelper::PathFromUtf8(path_);
   const auto target = FileHelper::PathFromUtf8(destination_);
@@ -435,6 +457,12 @@ bool StagedPath::publish() {
   SetFsError(std::make_error_code(std::errc::operation_not_supported));
   return false;
 #endif
+}
+
+bool StagedPath::replace(const std::string &destination) {
+  ClearFsError();
+  if (path_.empty() || destination.empty()) return false;
+  return FileHelper::RenameFile(path_.c_str(), destination.c_str());
 }
 
 bool FileHelper::RemoveDirectory(const char *path) {

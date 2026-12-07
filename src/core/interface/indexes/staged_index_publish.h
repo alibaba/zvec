@@ -19,18 +19,23 @@
 
 namespace zvec::core_interface {
 
-// Stage an index dump to a temporary file before replacing target_path.
-// - Follows symlinks so the symlink itself is preserved and its target file is
-//   updated.
-// - Writable parent directory: writes and closes a sibling staging file,
-//   preserves existing regular file permissions, and atomically renames over
-//   the resolved target. Any failure before rename leaves the target untouched.
-// - Read-only parent directory with an existing writable regular target:
-//   stages the complete dump in the system temp directory so all paged input
-//   reads finish before overwriting the target in place; if no writable temp
-//   directory is available, falls back to direct writing for compatibility.
+// Publish an index dump to target_path:
+// - If the resolved target (after following symlinks) does not exist, or if
+//   dump() no longer reads an external paged input / borrowed merge source,
+//   writes directly via FileDumper::create(target_path), preserving baseline
+//   symlink, permission, and read-only-parent behavior.
+// - If the resolved target already exists and dump() still reads an external
+//   source, stages the dump inside a 0700 private directory (with the staged
+//   file pre-created at 0600 before any index bytes are written):
+//     * Writable parent directory: verifies target writability, restores
+//       existing permissions, and atomically replaces the resolved target
+//       (keeping symlinks intact).
+//     * Unwritable parent directory: stages under the system temp directory so
+//       all external reads complete before overwriting the target in place.
+//     * Both parent and temp directories unavailable: returns CreateFile
+//       without truncating or modifying the existing target file.
 int PublishDumpedIndex(
-    const std::string &target_path,
+    const std::string &target_path, bool dump_reads_external_source,
     const std::function<int(const core::IndexDumper::Pointer &)>
         &write_contents);
 

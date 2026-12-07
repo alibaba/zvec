@@ -213,6 +213,10 @@ class HalfFloatHolder : public IndexHolder, public OrdinalAccessHolder {
     }
   }
 
+  bool reads_external_source() const override {
+    return HolderReadsExternalSource(front_.get());
+  }
+
   int create_ordinal_reader(
       OrdinalAccessHolder::Reader::Pointer *reader) override {
     if (!reader) {

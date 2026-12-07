@@ -20,6 +20,7 @@
 #include <zvec/core/interface/index.h>
 #if DISKANN_SUPPORTED
 #include "algorithm/diskann/diskann_params.h"
+#include "utility/ordinal_access_holder.h"
 #include "utility/utility_params.h"
 #include "buffered_input.h"
 #include "holder_builder.h"
@@ -340,8 +341,11 @@ int DiskAnnIndex::reset_builder() {
 
 int DiskAnnIndex::dump_and_open() {
   if (build_stage_ == BuildStage::kBuilt) {
+    const bool dump_reads_external =
+        core::BuilderDumpReadsExternalSource(builder_.get());
     int ret = PublishDumpedIndex(
-        file_path_, [&](const core::IndexDumper::Pointer &dumper) -> int {
+        file_path_, dump_reads_external,
+        [&](const core::IndexDumper::Pointer &dumper) -> int {
           int dump_ret = builder_->dump(dumper);
           const int read_status =
               buffered_input_ ? buffered_input_->status() : 0;

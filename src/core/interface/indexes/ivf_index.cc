@@ -22,6 +22,7 @@
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf/ivf_streamer.h"
+#include "utility/ordinal_access_holder.h"
 #include "utility/utility_params.h"
 #include "buffered_input.h"
 #include "holder_builder.h"
@@ -385,8 +386,11 @@ int IVFIndex::reset_builder() {
 
 int IVFIndex::dump_and_open() {
   if (build_stage_ == BuildStage::kBuilt) {
+    const bool dump_reads_external =
+        core::BuilderDumpReadsExternalSource(builder_.get());
     int ret = PublishDumpedIndex(
-        file_path_, [&](const core::IndexDumper::Pointer &dumper) -> int {
+        file_path_, dump_reads_external,
+        [&](const core::IndexDumper::Pointer &dumper) -> int {
           int dump_ret = builder_->dump(dumper);
           if (const int status =
                   buffered_input_ ? buffered_input_->status() : 0;

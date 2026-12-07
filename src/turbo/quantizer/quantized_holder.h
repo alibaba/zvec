@@ -89,6 +89,10 @@ class QuantizedIndexHolder : public core::IndexHolder,
     }
   }
 
+  bool reads_external_source() const override {
+    return core::HolderReadsExternalSource(front_.get());
+  }
+
  private:
   class Iterator : public core::IndexHolder::Iterator {
    public:

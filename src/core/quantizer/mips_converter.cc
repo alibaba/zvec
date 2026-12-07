@@ -205,6 +205,10 @@ class MipsConverterHolder : public IndexHolder,
     }
   }
 
+  bool reads_external_source() const override {
+    return HolderReadsExternalSource(front_.get());
+  }
+
  public:
   //! Disable them
   MipsConverterHolder() = delete;
@@ -361,6 +365,10 @@ class MipsConverterForcedHalfHolder : public IndexHolder,
     }
   }
 
+  bool reads_external_source() const override {
+    return HolderReadsExternalSource(front_.get());
+  }
+
  public:
   //! Disable them
   MipsConverterForcedHalfHolder() = delete;
@@ -515,6 +523,10 @@ class MipsConverterHalfHolder : public IndexHolder,
     } catch (const std::bad_alloc &) {
       return IndexError_NoMemory;
     }
+  }
+
+  bool reads_external_source() const override {
+    return HolderReadsExternalSource(front_.get());
   }
 
  public:

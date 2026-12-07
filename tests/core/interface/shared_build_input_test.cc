@@ -2550,6 +2550,135 @@ TEST_F(SharedBuildInputTest,
   constexpr size_t kDimension = 16;
   constexpr uint32_t kOldCount = 16;
   constexpr uint32_t kNewCount = 32;
+  const fs::perms mode_0400 = fs::perms::owner_read;
+  const fs::perms mode_0600 = fs::perms::owner_read | fs::perms::owner_write;
+  const fs::perms mode_0700 = fs::perms::owner_all;
+
+  struct ResetFaultGuard {
+    ~ResetFaultGuard() {
+      core_interface::testing::buffered_ordinal_read_skip() = 0;
+      core_interface::testing::buffered_ordinal_read_failures() = 0;
+    }
+  } reset_faults;
+
+  // Observes staged directories/files during builder::dump() (before publish)
+  // to verify the private directory is 0700 and the staged file is 0600 before
+  // and after index bytes are written.
+  class StagingPermissionObserver {
+   public:
+    explicit StagingPermissionObserver(fs::path watch_dir)
+        : logger_(std::make_shared<ObserverLogger>(std::move(watch_dir))) {
+      previous_level_ = ailego::Logger::LEVEL_DEBUG;
+      while (previous_level_ < ailego::Logger::LEVEL_FATAL &&
+             !ailego::LoggerBroker::IsLevelEnabled(previous_level_)) {
+        ++previous_level_;
+      }
+      previous_ = ailego::LoggerBroker::Register(logger_);
+      ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
+    }
+
+    ~StagingPermissionObserver() {
+      ailego::LoggerBroker::SetLevel(previous_level_);
+      ailego::LoggerBroker::Register(std::move(previous_));
+    }
+
+    size_t observed_checks() const {
+      return logger_->observed_checks();
+    }
+    bool observed_nonzero_0600_file() const {
+      return logger_->observed_nonzero_0600_file();
+    }
+    bool all_dirs_0700() const {
+      return logger_->all_dirs_0700();
+    }
+    bool all_files_0600() const {
+      return logger_->all_files_0600();
+    }
+
+   private:
+    class ObserverLogger : public ailego::Logger {
+     public:
+      explicit ObserverLogger(fs::path watch_dir)
+          : watch_dir_(std::move(watch_dir)) {}
+      int init(const ailego::Params &) override {
+        return 0;
+      }
+      int cleanup() override {
+        return 0;
+      }
+      void log(int, const char *, int, const char *format,
+               va_list args) override {
+        char buf[256];
+        va_list copy;
+        va_copy(copy, args);
+        const int n = std::vsnprintf(buf, sizeof(buf), format, copy);
+        va_end(copy);
+        const std::string_view msg(
+            buf, n > 0 ? std::min<size_t>(static_cast<size_t>(n), sizeof(buf) - 1)
+                       : 0);
+        if (msg.find("Begin IVFBuilder::dump") == std::string_view::npos &&
+            msg.find("End IVFBuilder::dump") == std::string_view::npos &&
+            msg.find("Begin DiskAnnBuilder::dump") == std::string_view::npos &&
+            msg != "DiskAnnBuilder::dump") {
+          return;
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        std::error_code ec;
+        for (const auto &entry : fs::directory_iterator(watch_dir_, ec)) {
+          if (ec) break;
+          const auto name = entry.path().filename().string();
+          if (name.rfind(".zvec-create-", 0) != 0) continue;
+          const auto dir_mode =
+              fs::status(entry.path(), ec).permissions() & fs::perms::mask;
+          if (ec || dir_mode != fs::perms::owner_all) {
+            all_dirs_0700_ = false;
+          }
+          const fs::path data_path = entry.path() / "data";
+          const auto file_status = fs::status(data_path, ec);
+          if (ec || !fs::is_regular_file(file_status)) continue;
+          ++observed_checks_;
+          const auto file_mode = file_status.permissions() & fs::perms::mask;
+          if (file_mode != (fs::perms::owner_read | fs::perms::owner_write)) {
+            all_files_0600_ = false;
+          }
+          const auto sz = fs::file_size(data_path, ec);
+          if (!ec && sz > 0 &&
+              file_mode == (fs::perms::owner_read | fs::perms::owner_write)) {
+            observed_nonzero_0600_file_ = true;
+          }
+        }
+      }
+
+      size_t observed_checks() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return observed_checks_;
+      }
+      bool observed_nonzero_0600_file() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return observed_nonzero_0600_file_;
+      }
+      bool all_dirs_0700() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return all_dirs_0700_;
+      }
+      bool all_files_0600() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return all_files_0600_;
+      }
+
+     private:
+      fs::path watch_dir_;
+      mutable std::mutex mu_;
+      size_t observed_checks_{0};
+      bool observed_nonzero_0600_file_{false};
+      bool all_dirs_0700_{true};
+      bool all_files_0600_{true};
+    };
+
+    std::shared_ptr<ObserverLogger> logger_;
+    ailego::Logger::Pointer previous_;
+    int previous_level_{ailego::Logger::LEVEL_WARN};
+  };
 
   auto make_row = [](uint32_t id, float base) {
     std::array<float, kDimension> row;
@@ -2559,19 +2688,48 @@ TEST_F(SharedBuildInputTest,
     }
     return row;
   };
+  auto read_file_bytes = [](const fs::path &path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in),
+                       std::istreambuf_iterator<char>());
+  };
   auto build_direct = [&](const BaseIndexParam &param, const fs::path &path,
                           StorageOptions::StorageType storage_type,
-                          uint32_t count, float base) {
+                          uint32_t count, float base) -> int {
     auto idx = IndexFactory::CreateAndInitIndex(param);
-    ASSERT_NE(nullptr, idx);
-    ASSERT_EQ(0, idx->open(ailego::FileHelper::PathToUtf8(path),
-                           {storage_type, true}));
+    if (!idx) return core::IndexError_Runtime;
+    int ret = idx->open(ailego::FileHelper::PathToUtf8(path),
+                        {storage_type, true});
+    if (ret != 0) return ret;
     for (uint32_t id = 0; id < count; ++id) {
       const auto row = make_row(id, base);
-      ASSERT_EQ(0, idx->add(VectorData{DenseVector{row.data()}}, id));
+      ret = idx->add(VectorData{DenseVector{row.data()}}, id);
+      if (ret != 0) {
+        idx->close();
+        return ret;
+      }
     }
-    ASSERT_EQ(0, idx->train());
-    ASSERT_EQ(0, idx->close());
+    ret = idx->train();
+    const int close_ret = idx->close();
+    return ret != 0 ? ret : close_ret;
+  };
+  auto build_flat_source = [&](MetricType metric, const fs::path &path,
+                               uint32_t count, float base) -> Index::Pointer {
+    auto flat_param = FlatIndexParamBuilder()
+                          .with_data_type(DataType::DT_FP32)
+                          .with_metric_type(metric)
+                          .with_dimension(kDimension)
+                          .build();
+    auto src = IndexFactory::CreateAndInitIndex(*flat_param);
+    EXPECT_NE(nullptr, src);
+    EXPECT_EQ(0,
+              src->open(ailego::FileHelper::PathToUtf8(path), {mmap, true}));
+    for (uint32_t id = 0; id < count; ++id) {
+      const auto row = make_row(id, base);
+      EXPECT_EQ(0, src->add(VectorData{DenseVector{row.data()}}, id));
+    }
+    EXPECT_EQ(0, src->train());
+    return src;
   };
   auto verify_vectors = [&](const BaseIndexParam &param, const fs::path &path,
                             uint32_t count, float base) {
@@ -2584,105 +2742,345 @@ TEST_F(SharedBuildInputTest,
       VectorDataBuffer fetched;
       ASSERT_EQ(0, idx->fetch(id, &fetched)) << "doc_id=" << id;
       const auto row = make_row(id, base);
-      EXPECT_EQ(
-          std::string(reinterpret_cast<const char *>(row.data()), sizeof(row)),
-          std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+      const auto &raw = std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+      ASSERT_EQ(sizeof(row), raw.size());
+      std::array<float, kDimension> actual;
+      std::memcpy(actual.data(), raw.data(), sizeof(actual));
+      for (size_t d = 0; d < kDimension; ++d) {
+        EXPECT_NEAR(row[d], actual[d], 1e-3F) << "doc_id=" << id << " d=" << d;
+      }
     }
     ASSERT_EQ(0, idx->close());
   };
 
-  std::vector<BaseIndexParam::Pointer> params{
-      IVFIndexParamBuilder()
-          .with_data_type(DataType::DT_FP32)
-          .with_metric_type(MetricType::kL2sq)
-          .with_dimension(kDimension)
-          .with_n_list(2)
-          .build()};
+  // 0. StagedPath::prepare_in_directory preserves short relative paths, creates
+  // a 0700 private directory, replaces an existing file, and cleans up on exit.
+  {
+    const auto rel_case = directory_ / "staged_rel_case";
+    ASSERT_TRUE(fs::create_directories(rel_case));
+    const fs::path saved_cwd = fs::current_path();
+    const auto restore_cwd = ailego::ScopeGuard::Make([&] {
+      std::error_code ec;
+      fs::current_path(saved_cwd, ec);
+      EXPECT_FALSE(ec);
+    });
+    fs::current_path(rel_case);
+    ASSERT_TRUE(fs::create_directories("sub"));
+    {
+      std::ofstream out("sub/target.bin", std::ios::binary);
+      out << "old";
+    }
+    std::string staged_dir;
+    {
+      ailego::StagedPath staged;
+      ASSERT_TRUE(staged.prepare_in_directory("sub"));
+      EXPECT_FALSE(fs::path(staged.path()).is_absolute());
+      EXPECT_EQ(0u, staged.path().rfind("sub/.zvec-create-", 0));
+      const fs::path dir_path = fs::path(staged.path()).parent_path();
+      staged_dir = dir_path.string();
+      EXPECT_EQ(mode_0700, fs::status(dir_path).permissions() & fs::perms::mask);
+      {
+        std::ofstream out(staged.path(), std::ios::binary);
+        out << "new-payload";
+      }
+      ASSERT_TRUE(staged.replace("sub/target.bin"));
+    }
+    EXPECT_FALSE(fs::exists(staged_dir));
+    EXPECT_EQ("new-payload", read_file_bytes("sub/target.bin"));
+  }
+
+  struct IndexSpec {
+    const char *name;
+    MetricType metric;
+    bool bp_direct_reads_external;
+    bool bp_dump_uses_ordinal_reader;
+    bool mmap_merge_reads_external;
+    BaseIndexParam::Pointer param;
+  };
+  std::vector<IndexSpec> specs;
+  specs.push_back(
+      {"ivf_l2", MetricType::kL2sq, /*bp_direct_reads_external=*/true,
+       /*bp_dump_uses_ordinal_reader=*/true,
+       /*mmap_merge_reads_external=*/true,
+       IVFIndexParamBuilder()
+           .with_data_type(DataType::DT_FP32)
+           .with_metric_type(MetricType::kL2sq)
+           .with_dimension(kDimension)
+           .with_n_list(2)
+           .build()});
+  // IVF IP merge borrows source mmap vectors via RandomAccessIndexHolder
+  // (MipsConverter skips source_reader_, while IP Flat source needs no revert).
+  specs.push_back(
+      {"ivf_ip", MetricType::kInnerProduct, /*bp_direct_reads_external=*/false,
+       /*bp_dump_uses_ordinal_reader=*/false,
+       /*mmap_merge_reads_external=*/true,
+       IVFIndexParamBuilder()
+           .with_data_type(DataType::DT_FP32)
+           .with_metric_type(MetricType::kInnerProduct)
+           .with_dimension(kDimension)
+           .with_n_list(2)
+           .build()});
+  // IVF Cosine direct MMAP overwrite is pure in-memory; Cosine Flat -> Cosine
+  // IVF merge reverts vectors into owned RandomAccessIndexHolder RAM.
+  specs.push_back(
+      {"ivf_cosine", MetricType::kCosine, /*bp_direct_reads_external=*/false,
+       /*bp_dump_uses_ordinal_reader=*/false,
+       /*mmap_merge_reads_external=*/false,
+       IVFIndexParamBuilder()
+           .with_data_type(DataType::DT_FP32)
+           .with_metric_type(MetricType::kCosine)
+           .with_dimension(kDimension)
+           .with_n_list(2)
+           .build()});
 #if DISKANN_SUPPORTED
-  params.push_back(DiskAnnIndexParamBuilder()
-                       .with_data_type(DataType::DT_FP32)
-                       .with_metric_type(MetricType::kL2sq)
-                       .with_dimension(kDimension)
-                       .with_max_degree(8)
-                       .with_list_size(16)
-                       .with_pq_chunk_num(4)
-                       .build());
+  specs.push_back(
+      {"diskann_l2", MetricType::kL2sq, /*bp_direct_reads_external=*/true,
+       /*bp_dump_uses_ordinal_reader=*/true,
+       /*mmap_merge_reads_external=*/true,
+       DiskAnnIndexParamBuilder()
+           .with_data_type(DataType::DT_FP32)
+           .with_metric_type(MetricType::kL2sq)
+           .with_dimension(kDimension)
+           .with_max_degree(8)
+           .with_list_size(16)
+           .with_pq_chunk_num(4)
+           .build()});
+  specs.push_back(
+      {"diskann_cosine", MetricType::kCosine, /*bp_direct_reads_external=*/true,
+       /*bp_dump_uses_ordinal_reader=*/false,
+       /*mmap_merge_reads_external=*/true,
+       DiskAnnIndexParamBuilder()
+           .with_data_type(DataType::DT_FP32)
+           .with_metric_type(MetricType::kCosine)
+           .with_dimension(kDimension)
+           .with_max_degree(8)
+           .with_list_size(16)
+           .with_pq_chunk_num(4)
+           .build()});
 #endif
 
-  for (size_t i = 0; i < params.size(); ++i) {
-    const auto &param = *params[i];
-    SCOPED_TRACE(static_cast<int>(param.index_type));
-    const auto case_dir = directory_ / ("publish_sem_" + std::to_string(i));
+  for (size_t i = 0; i < specs.size(); ++i) {
+    const auto &spec = specs[i];
+    const auto &param = *spec.param;
+    SCOPED_TRACE(spec.name);
+    const auto case_dir = directory_ / ("publish_sem_" + std::string(spec.name));
     ASSERT_TRUE(fs::create_directories(case_dir));
 
     // 1. Symlink target: preserve the symlink and update the underlying file.
     {
       const auto real_path = case_dir / "real.index";
       const auto link_path = case_dir / "link.index";
-      build_direct(param, real_path, bp, kOldCount, 10.0F);
+      ASSERT_EQ(0, build_direct(param, real_path, bp, kOldCount, 10.0F));
       fs::create_symlink(real_path.filename(), link_path);
       ASSERT_TRUE(fs::is_symlink(fs::symlink_status(link_path)));
 
-      build_direct(param, link_path, bp, kNewCount, 200.0F);
+      ASSERT_EQ(0, build_direct(param, link_path, bp, kNewCount, 200.0F));
       EXPECT_TRUE(fs::is_symlink(fs::symlink_status(link_path)));
       EXPECT_EQ(real_path.filename(), fs::read_symlink(link_path));
       verify_vectors(param, real_path, kNewCount, 200.0F);
       verify_vectors(param, link_path, kNewCount, 200.0F);
     }
 
-    // 2. Existing regular file with 0600 permissions: preserve 0600 on replace.
-    {
-      const auto perm_path = case_dir / "secret.index";
-      build_direct(param, perm_path, bp, kOldCount, 10.0F);
-      const fs::perms mode_0600 =
-          fs::perms::owner_read | fs::perms::owner_write;
+    // 2. Existing regular file with 0600 permissions: staging directory is 0700
+    // and staging file is 0600 before/during dump; final file stays 0600.
+    if (spec.bp_direct_reads_external) {
+      const auto perm_dir = case_dir / "sibling_perm";
+      ASSERT_TRUE(fs::create_directories(perm_dir));
+      const auto perm_path = perm_dir / "secret.index";
+      ASSERT_EQ(0, build_direct(param, perm_path, bp, kOldCount, 10.0F));
       fs::permissions(perm_path, mode_0600, fs::perm_options::replace);
-      ASSERT_EQ(mode_0600, fs::status(perm_path).permissions() & fs::perms::mask);
+      ASSERT_EQ(mode_0600,
+                fs::status(perm_path).permissions() & fs::perms::mask);
 
-      build_direct(param, perm_path, bp, kNewCount, 300.0F);
-      EXPECT_EQ(mode_0600, fs::status(perm_path).permissions() & fs::perms::mask);
+      {
+        StagingPermissionObserver observer(perm_dir);
+        ASSERT_EQ(0, build_direct(param, perm_path, bp, kNewCount, 300.0F));
+        EXPECT_GE(observer.observed_checks(), 2u);
+        EXPECT_TRUE(observer.observed_nonzero_0600_file());
+        EXPECT_TRUE(observer.all_dirs_0700());
+        EXPECT_TRUE(observer.all_files_0600());
+      }
+      EXPECT_EQ(mode_0600,
+                fs::status(perm_path).permissions() & fs::perms::mask);
       verify_vectors(param, perm_path, kNewCount, 300.0F);
+
+      // Read-only (0400) existing file in writable directory must fail with
+      // CreateFile instead of replacing it via rename.
+      const std::string ro_file_bytes = read_file_bytes(perm_path);
+      fs::permissions(perm_path, mode_0400, fs::perm_options::replace);
+      const auto restore_file_perms = ailego::ScopeGuard::Make([&] {
+        std::error_code ec;
+        fs::permissions(perm_path, mode_0600, fs::perm_options::replace, ec);
+      });
+      EXPECT_EQ(core::IndexError_CreateFile,
+                build_direct(param, perm_path, bp, kOldCount, 50.0F));
+      EXPECT_EQ(ro_file_bytes, read_file_bytes(perm_path));
     }
 
-    // 3. Read-only parent directory + existing writable file + unavailable
-    // TMPDIR: falls back to direct writing and preserves permissions.
-    {
-      const auto ro_dir = case_dir / "ro_no_tmp";
-      ASSERT_TRUE(fs::create_directories(ro_dir));
-      const auto target_path = ro_dir / "index";
-      build_direct(param, target_path, mmap, kOldCount, 10.0F);
-      const fs::perms mode_0600 =
-          fs::perms::owner_read | fs::perms::owner_write;
-      fs::permissions(target_path, mode_0600, fs::perm_options::replace);
+    // 3. Read-only parent directory contrast (unavailable TMPDIR vs available
+    // TMPDIR). Skip permission assertions only if running as root.
+    const auto ro_dir = case_dir / "ro_parent";
+    ASSERT_TRUE(fs::create_directories(ro_dir));
+    const auto mmap_direct_path = ro_dir / "mmap_direct.index";
+    const auto bp_direct_path = ro_dir / "bp_direct.index";
+    const auto mmap_merge_path = ro_dir / "mmap_merge.index";
+    ASSERT_EQ(0, build_direct(param, mmap_direct_path, mmap, kOldCount, 10.0F));
+    ASSERT_EQ(0, build_direct(param, bp_direct_path, mmap, kOldCount, 10.0F));
+    ASSERT_EQ(0, build_direct(param, mmap_merge_path, mmap, kOldCount, 10.0F));
+    fs::permissions(mmap_direct_path, mode_0600, fs::perm_options::replace);
+    fs::permissions(bp_direct_path, mode_0600, fs::perm_options::replace);
+    fs::permissions(mmap_merge_path, mode_0600, fs::perm_options::replace);
+    const std::string bp_old_bytes = read_file_bytes(bp_direct_path);
+    const std::string merge_old_bytes = read_file_bytes(mmap_merge_path);
 
-      const auto saved_dir_perms = fs::status(ro_dir).permissions();
-      const auto restore_dir = ailego::ScopeGuard::Make([&] {
-        std::error_code ec;
-        fs::permissions(ro_dir, saved_dir_perms, ec);
-        EXPECT_FALSE(ec);
-      });
-      fs::permissions(ro_dir, static_cast<fs::perms>(0555));
-      std::error_code probe_ec;
-      if (fs::create_directory(ro_dir / "perm-probe", probe_ec)) {
-        fs::remove(ro_dir / "perm-probe", probe_ec);
-        continue;
+    auto merge_source = build_flat_source(
+        spec.metric, case_dir / "merge_src.flat", kNewCount, 500.0F);
+    ASSERT_NE(nullptr, merge_source);
+    const auto close_source = ailego::ScopeGuard::Make([&] {
+      if (merge_source) merge_source->close();
+    });
+
+    const auto saved_dir_perms = fs::status(ro_dir).permissions();
+    const auto restore_dir = ailego::ScopeGuard::Make([&] {
+      std::error_code ec;
+      fs::permissions(ro_dir, saved_dir_perms, ec);
+      EXPECT_FALSE(ec);
+    });
+    fs::permissions(ro_dir, static_cast<fs::perms>(0555));
+    std::error_code probe_ec;
+    if (fs::create_directory(ro_dir / "perm-probe", probe_ec)) {
+      fs::remove(ro_dir / "perm-probe", probe_ec);
+      continue;
+    }
+    ASSERT_EQ(std::errc::permission_denied, probe_ec);
+
+    const char *prev_tmpdir = std::getenv("TMPDIR");
+    const bool had_tmpdir = prev_tmpdir != nullptr;
+    const std::string saved_tmpdir = had_tmpdir ? prev_tmpdir : "";
+    const auto restore_tmpdir = ailego::ScopeGuard::Make([&] {
+      EXPECT_EQ(0, had_tmpdir ? setenv("TMPDIR", saved_tmpdir.c_str(), 1)
+                              : unsetenv("TMPDIR"));
+    });
+
+    const auto writable_tmp = fs::absolute(case_dir / "writable_tmp");
+    ASSERT_TRUE(fs::create_directories(writable_tmp));
+
+    // Prepare the BP paged build while TMPDIR is writable so BufferedInput's
+    // scratch file is created, then switch TMPDIR to an unwritable path before
+    // train() to verify PublishDumpedIndex refuses to truncate the old file.
+    Index::Pointer bp_target;
+    if (spec.bp_direct_reads_external) {
+      ASSERT_EQ(0, setenv("TMPDIR", writable_tmp.c_str(), 1));
+      bp_target = IndexFactory::CreateAndInitIndex(param);
+      ASSERT_NE(nullptr, bp_target);
+      ASSERT_EQ(0, bp_target->open(
+                       ailego::FileHelper::PathToUtf8(bp_direct_path),
+                       {bp, true}));
+      for (uint32_t id = 0; id < kNewCount; ++id) {
+        const auto row = make_row(id, 450.0F);
+        ASSERT_EQ(0, bp_target->add(VectorData{DenseVector{row.data()}}, id));
       }
-      ASSERT_EQ(std::errc::permission_denied, probe_ec);
+    }
+    const auto close_bp_target = ailego::ScopeGuard::Make([&] {
+      if (bp_target) bp_target->close();
+    });
 
-      const char *prev_tmpdir = std::getenv("TMPDIR");
-      const bool had_tmpdir = prev_tmpdir != nullptr;
-      const std::string saved_tmpdir = had_tmpdir ? prev_tmpdir : "";
-      const auto restore_tmpdir = ailego::ScopeGuard::Make([&] {
-        EXPECT_EQ(0, had_tmpdir ? setenv("TMPDIR", saved_tmpdir.c_str(), 1)
-                                : unsetenv("TMPDIR"));
-      });
-      const auto missing_tmp = fs::absolute(ro_dir / "unwritable_tmp");
-      ASSERT_EQ(0, setenv("TMPDIR", missing_tmp.c_str(), 1));
+    // 3a. Unavailable TMPDIR:
+    // - Pure in-memory MMAP direct overwrite (including COSINE) still succeeds.
+    // - Buffer Pool paged direct overwrite (when dump reads external input)
+    //   returns CreateFile and leaves old file byte-for-byte intact.
+    // - MMAP deferred merge (IVF ordinal-read L2, IVF RandomAccess-borrowing
+    //   IP, and DiskANN L2/COSINE) returns CreateFile and leaves old file
+    //   byte-for-byte intact.
+    const auto missing_tmp = fs::absolute(ro_dir / "unwritable_tmp");
+    ASSERT_EQ(0, setenv("TMPDIR", missing_tmp.c_str(), 1));
 
-      build_direct(param, target_path, mmap, kNewCount, 400.0F);
-      EXPECT_EQ(mode_0600,
-                fs::status(target_path).permissions() & fs::perms::mask);
-      verify_vectors(param, target_path, kNewCount, 400.0F);
+    ASSERT_EQ(0, build_direct(param, mmap_direct_path, mmap, kNewCount, 400.0F));
+    EXPECT_EQ(mode_0600,
+              fs::status(mmap_direct_path).permissions() & fs::perms::mask);
+    verify_vectors(param, mmap_direct_path, kNewCount, 400.0F);
+
+    if (spec.bp_direct_reads_external) {
+      EXPECT_EQ(core::IndexError_CreateFile, bp_target->train());
+      EXPECT_FALSE(bp_target->is_trained());
+      EXPECT_EQ(bp_old_bytes, read_file_bytes(bp_direct_path));
+      verify_vectors(param, bp_direct_path, kOldCount, 10.0F);
+    }
+
+    {
+      auto merge_target = IndexFactory::CreateAndInitIndex(param);
+      ASSERT_NE(nullptr, merge_target);
+      ASSERT_EQ(0, merge_target->open(
+                       ailego::FileHelper::PathToUtf8(mmap_merge_path),
+                       {mmap, true}));
+      if (spec.mmap_merge_reads_external) {
+        EXPECT_EQ(core::IndexError_CreateFile,
+                  merge_target->merge({merge_source}, {}));
+        EXPECT_FALSE(merge_target->is_trained());
+        EXPECT_EQ(merge_old_bytes, read_file_bytes(mmap_merge_path));
+        verify_vectors(param, mmap_merge_path, kOldCount, 10.0F);
+
+        // 3b. Make TMPDIR available: retry publish on the same deferred merge
+        // target -> stages in 0700 dir / 0600 file inside TMPDIR, overwrites in
+        // place, preserves 0600, updates vectors, and cleans up TMPDIR.
+        ASSERT_EQ(0, setenv("TMPDIR", writable_tmp.c_str(), 1));
+        {
+          StagingPermissionObserver observer(writable_tmp);
+          ASSERT_EQ(0, merge_target->train());
+          EXPECT_TRUE(merge_target->is_trained());
+          EXPECT_GE(observer.observed_checks(), 2u);
+          EXPECT_TRUE(observer.observed_nonzero_0600_file());
+          EXPECT_TRUE(observer.all_dirs_0700());
+          EXPECT_TRUE(observer.all_files_0600());
+        }
+        ASSERT_EQ(0, merge_target->close());
+        EXPECT_EQ(mode_0600,
+                  fs::status(mmap_merge_path).permissions() & fs::perms::mask);
+        verify_vectors(param, mmap_merge_path, kNewCount, 500.0F);
+      } else {
+        // Materialized merge does not read external sources during dump and
+        // succeeds directly even without TMPDIR.
+        ASSERT_EQ(0, merge_target->merge({merge_source}, {}));
+        EXPECT_TRUE(merge_target->is_trained());
+        ASSERT_EQ(0, merge_target->close());
+        EXPECT_EQ(mode_0600,
+                  fs::status(mmap_merge_path).permissions() & fs::perms::mask);
+        verify_vectors(param, mmap_merge_path, kNewCount, 500.0F);
+      }
+
+      // 3c. With TMPDIR available, BP paged direct build dump read failure
+      // preserves old file byte-for-byte, cleans up staged dir, and retry
+      // succeeds with in-place overwrite.
+      if (spec.bp_direct_reads_external) {
+        ASSERT_EQ(0, setenv("TMPDIR", writable_tmp.c_str(), 1));
+        if (spec.bp_dump_uses_ordinal_reader) {
+          core_interface::testing::buffered_ordinal_read_skip() = 0;
+          core_interface::testing::buffered_ordinal_read_failures() = 1;
+          EXPECT_EQ(core::IndexError_NoMemory, bp_target->train());
+          EXPECT_FALSE(bp_target->is_trained());
+          EXPECT_EQ(bp_old_bytes, read_file_bytes(bp_direct_path));
+          verify_vectors(param, bp_direct_path, kOldCount, 10.0F);
+        }
+
+        {
+          StagingPermissionObserver observer(writable_tmp);
+          ASSERT_EQ(0, bp_target->train());
+          EXPECT_TRUE(bp_target->is_trained());
+          EXPECT_GE(observer.observed_checks(), 2u);
+          EXPECT_TRUE(observer.observed_nonzero_0600_file());
+          EXPECT_TRUE(observer.all_dirs_0700());
+          EXPECT_TRUE(observer.all_files_0600());
+        }
+        ASSERT_EQ(0, bp_target->close());
+        bp_target.reset();
+        EXPECT_TRUE(fs::is_empty(writable_tmp));
+        EXPECT_EQ(mode_0600,
+                  fs::status(bp_direct_path).permissions() & fs::perms::mask);
+        verify_vectors(param, bp_direct_path, kNewCount, 450.0F);
+      }
+      if (!bp_target) {
+        EXPECT_TRUE(fs::is_empty(writable_tmp));
+      }
     }
   }
 }

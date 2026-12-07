@@ -281,6 +281,7 @@ int IVFBuilder::cleanup() {
   cluster_auto_tuning_ = false;
   store_original_features_ = false;
   quantize_by_centroid_ = false;
+  dump_reads_external_source_ = false;
   block_vector_count_ = kDefaultBlockCount;
 
   LOG_INFO("End IVFBuilder::cleanup");
@@ -454,10 +455,13 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   holder_.reset();
   source_reader_.reset();
   source_holder_.reset();
+  dump_reads_external_source_ = false;
   labels_.clear();
   quantizers_.clear();
   error_ = false;
   err_code_ = 0;
+
+  const bool input_reads_external = HolderReadsExternalSource(holder.get());
 
   // Borrow only a holder with explicit ordinal-read semantics. Sequential
   // iterator pointers may be transient, so merely retaining them is unsafe.
@@ -474,6 +478,7 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
         return IndexError_Runtime;
       }
       source_holder_ = holder;
+      dump_reads_external_source_ = input_reads_external;
     }
   }
 
@@ -491,6 +496,7 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     } else if (ret != IndexError_NotImplemented) {
       return ret;
     }
+    const bool borrows_source = (lifetime != nullptr);
     holder_ =
         std::make_shared<RandomAccessIndexHolder>(meta_, std::move(lifetime));
     if (!holder_) {
@@ -525,6 +531,7 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     }
     if (holder_->count() != holder->count()) return IndexError_Mismatch;
     converted_holder = holder_;
+    dump_reads_external_source_ = borrows_source && input_reads_external;
   }
 
   holder.reset();

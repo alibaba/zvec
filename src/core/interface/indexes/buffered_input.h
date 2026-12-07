@@ -51,6 +51,9 @@ class BufferedInput final : public core::IndexHolder,
   core::IndexHolder::Iterator::Pointer create_iterator() override;
   int create_sequential_iterator(
       core::IndexHolder::Iterator::Pointer *out) override;
+  bool reads_external_source() const override {
+    return true;
+  }
   int create_ordinal_reader(
       core::OrdinalAccessHolder::Reader::Pointer *out) override;
 

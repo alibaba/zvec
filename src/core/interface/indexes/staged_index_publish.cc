@@ -14,8 +14,6 @@
 
 #include "staged_index_publish.h"
 #include <algorithm>
-#include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -31,15 +29,6 @@ namespace zvec::core_interface {
 namespace {
 
 namespace fs = std::filesystem;
-
-std::string MakeStagedOutputName() {
-  static std::atomic<uint64_t> counter{0};
-  const auto stamp = static_cast<uint64_t>(
-      std::chrono::steady_clock::now().time_since_epoch().count());
-  const uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed);
-  return ".zvec-publish-" + std::to_string(stamp) + "-" + std::to_string(seq) +
-         ".tmp";
-}
 
 bool ResolveSymlinkTarget(const fs::path &input, fs::path *resolved) {
   fs::path current = input;
@@ -59,36 +48,39 @@ bool ResolveSymlinkTarget(const fs::path &input, fs::path *resolved) {
   return false;
 }
 
-bool CreateUniqueStagingFile(const fs::path &directory, fs::path *out_path,
-                             std::string *out_utf8) {
-  if (!out_path || !out_utf8) return false;
-  for (int attempt = 0; attempt < 64; ++attempt) {
-    const fs::path candidate = directory / MakeStagedOutputName();
-    const std::string candidate_utf8 = ailego::FileHelper::PathToUtf8(candidate);
-    ailego::File file;
-    if (file.create_exclusive(candidate_utf8.c_str())) {
-      file.close();
-      *out_path = candidate;
-      *out_utf8 = candidate_utf8;
-      return true;
-    }
-    if (ailego::FileHelper::IsExist(candidate_utf8.c_str())) {
-      continue;
-    }
-    return false;
-  }
-  return false;
-}
-
-bool IsExistingWritableRegularFile(const std::string &path_utf8,
-                                   bool exists_regular) {
-  if (!exists_regular) return false;
+bool IsExistingWritableRegularFile(const fs::path &path,
+                                   const std::string &path_utf8) {
+  std::error_code ec;
+  const fs::file_status st = fs::status(path, ec);
+  if (ec || !fs::is_regular_file(st)) return false;
   ailego::File probe;
   if (!probe.open(path_utf8.c_str(), /*rdonly=*/false, /*direct=*/false)) {
     return false;
   }
   probe.close();
   return true;
+}
+
+int PrecreateRestrictedStagingFile(const std::string &staging_utf8) {
+  ailego::File file;
+  if (!file.create_exclusive(staging_utf8.c_str())) {
+    LOG_ERROR("Failed to create staged output file %s: %s",
+              staging_utf8.c_str(),
+              ailego::FileHelper::GetLastErrorString().c_str());
+    return core::IndexError_CreateFile;
+  }
+  file.close();
+
+  std::error_code perm_ec;
+  fs::permissions(ailego::FileHelper::PathFromUtf8(staging_utf8),
+                  fs::perms::owner_read | fs::perms::owner_write,
+                  fs::perm_options::replace, perm_ec);
+  if (perm_ec) {
+    LOG_ERROR("Failed to set 0600 permissions on staged file %s: %s",
+              staging_utf8.c_str(), perm_ec.message().c_str());
+    return core::IndexError_CreateFile;
+  }
+  return 0;
 }
 
 int DumpToPath(const std::string &output_utf8,
@@ -150,7 +142,7 @@ int OverwriteExistingFileFromStaging(const std::string &staging_utf8,
 }  // namespace
 
 int PublishDumpedIndex(
-    const std::string &target_path,
+    const std::string &target_path, bool dump_reads_external_source,
     const std::function<int(const core::IndexDumper::Pointer &)>
         &write_contents) {
   if (target_path.empty() || !write_contents) {
@@ -169,83 +161,83 @@ int PublishDumpedIndex(
     return core::IndexError_CreateFile;
   }
 
-  const std::string dest_utf8 = ailego::FileHelper::PathToUtf8(dest);
   std::error_code status_ec;
   const fs::file_status existing_status = fs::status(dest, status_ec);
-  const bool dest_exists_regular =
-      !status_ec && fs::is_regular_file(existing_status);
+  const bool dest_exists = !status_ec && fs::exists(existing_status);
+  const std::string dest_utf8 = ailego::FileHelper::PathToUtf8(dest);
+  if (!dest_exists) {
+    const int ret = DumpToPath(target_path, write_contents);
+    if (ret != 0) {
+      ailego::FileHelper::DeleteFile(dest_utf8.c_str());
+    }
+    return ret;
+  }
+  if (!dump_reads_external_source) {
+    return DumpToPath(target_path, write_contents);
+  }
+
+  if (!IsExistingWritableRegularFile(dest, dest_utf8)) {
+    LOG_ERROR("Existing target %s is not a writable regular file",
+              target_path.c_str());
+    return core::IndexError_CreateFile;
+  }
   const fs::perms existing_perms =
-      dest_exists_regular ? existing_status.permissions() : fs::perms::none;
+      existing_status.permissions() & fs::perms::all;
 
   const fs::path parent =
       dest.has_parent_path() ? dest.parent_path() : fs::path(".");
-  if (dest.has_parent_path()) {
-    std::error_code exists_ec;
-    if (!fs::exists(parent, exists_ec)) {
-      std::error_code mkdir_ec;
-      fs::create_directories(parent, mkdir_ec);
-      if (mkdir_ec && !fs::is_directory(parent, exists_ec)) {
-        LOG_ERROR("Failed to create parent directory for %s: %s",
-                  target_path.c_str(), mkdir_ec.message().c_str());
-        return core::IndexError_CreateFile;
-      }
-    }
-  }
+  const std::string parent_utf8 = ailego::FileHelper::PathToUtf8(parent);
 
-  enum class PublishMode { kSiblingRename, kTempOverwrite, kDirectFallback };
-  PublishMode mode = PublishMode::kSiblingRename;
-  fs::path staging_path;
-  std::string staging_utf8;
-
-  if (!CreateUniqueStagingFile(parent, &staging_path, &staging_utf8)) {
-    if (!IsExistingWritableRegularFile(dest_utf8, dest_exists_regular)) {
-      LOG_ERROR("Failed to create staged output for %s", target_path.c_str());
-      return core::IndexError_CreateFile;
-    }
+  ailego::StagedPath staged;
+  bool overwrite_in_place = false;
+  if (!staged.prepare_in_directory(parent_utf8)) {
     std::error_code tmp_ec;
     const fs::path temp_dir = fs::temp_directory_path(tmp_ec);
-    if (!tmp_ec &&
-        CreateUniqueStagingFile(temp_dir, &staging_path, &staging_utf8)) {
-      mode = PublishMode::kTempOverwrite;
-    } else {
-      // Neither the target's parent directory nor the system temp directory is
-      // writable, while the existing target file itself is writable. Preserve
-      // baseline behavior by dumping directly into the resolved target file.
-      mode = PublishMode::kDirectFallback;
+    const std::string temp_dir_utf8 =
+        tmp_ec ? std::string() : ailego::FileHelper::PathToUtf8(temp_dir);
+    if (tmp_ec || temp_dir_utf8.empty() ||
+        !staged.prepare_in_directory(temp_dir_utf8)) {
+      LOG_ERROR(
+          "Failed to create staged output directory in parent or temp dir for "
+          "%s; leaving existing target intact",
+          target_path.c_str());
+      return core::IndexError_CreateFile;
     }
+    overwrite_in_place = true;
   }
 
-  if (mode == PublishMode::kDirectFallback) {
-    return DumpToPath(dest_utf8, write_contents);
-  }
-
-  bool renamed_to_dest = false;
-  AILEGO_DEFER([&] {
-    if (!renamed_to_dest && !staging_utf8.empty()) {
-      ailego::FileHelper::DeleteFile(staging_utf8.c_str());
-    }
-  });
-
-  int ret = DumpToPath(staging_utf8, write_contents);
+  int ret = PrecreateRestrictedStagingFile(staged.path());
   if (ret != 0) return ret;
 
-  if (mode == PublishMode::kTempOverwrite) {
-    return OverwriteExistingFileFromStaging(staging_utf8, dest_utf8);
+  ret = DumpToPath(staged.path(), write_contents);
+  if (ret != 0) return ret;
+
+  // Re-verify target writability immediately before publishing.
+  if (!IsExistingWritableRegularFile(dest, dest_utf8)) {
+    LOG_ERROR("Target %s is no longer a writable regular file",
+              target_path.c_str());
+    return core::IndexError_CreateFile;
   }
 
-  if (dest_exists_regular) {
-    std::error_code perm_ec;
-    fs::permissions(staging_path, existing_perms, fs::perm_options::replace,
-                    perm_ec);
+  if (overwrite_in_place) {
+    return OverwriteExistingFileFromStaging(staged.path(), dest_utf8);
   }
-  if (!ailego::FileHelper::RenameFile(staging_utf8.c_str(),
-                                      dest_utf8.c_str())) {
+
+  std::error_code restore_ec;
+  fs::permissions(ailego::FileHelper::PathFromUtf8(staged.path()),
+                  existing_perms, fs::perm_options::replace, restore_ec);
+  if (restore_ec) {
+    LOG_ERROR("Failed to restore permissions on staged file %s: %s",
+              staged.path().c_str(), restore_ec.message().c_str());
+    return core::IndexError_CreateFile;
+  }
+
+  if (!staged.replace(dest_utf8)) {
     LOG_ERROR("Failed to publish index %s from %s: %s", target_path.c_str(),
-              staging_utf8.c_str(),
+              staged.path().c_str(),
               ailego::FileHelper::GetLastErrorString().c_str());
     return core::IndexError_CreateFile;
   }
-  renamed_to_dest = true;
   return 0;
 }
 
