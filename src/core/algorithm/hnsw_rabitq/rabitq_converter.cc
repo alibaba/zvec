@@ -29,6 +29,7 @@
 #include "zvec/core/framework/index_holder.h"
 #include "zvec/core/framework/index_memory.h"
 #include "zvec/core/framework/index_meta.h"
+#include "utility/ordinal_access_holder.h"
 #include "rabitq_params.h"
 #include "rabitq_utils.h"
 
@@ -146,10 +147,11 @@ int RabitqConverter::train(IndexHolder::Pointer holder,
            vector_count);
   auto sampler = std::make_shared<SampleIndexFeatures<CompactIndexFeatures>>(
       meta_, sample_count);
-  auto iter = holder->create_iterator();
-  if (!iter) {
-    LOG_ERROR("Create iterator error");
-    return IndexError_Runtime;
+  IndexHolder::Iterator::Pointer iter;
+  if (const int iter_ret = CreateHolderIterator(holder.get(), &iter);
+      iter_ret != 0) {
+    LOG_ERROR("Create iterator error, ret=%d", iter_ret);
+    return iter_ret;
   }
   for (; iter->is_valid(); iter->next()) {
     const void *data = iter->data();

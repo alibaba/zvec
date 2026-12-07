@@ -26,9 +26,19 @@ namespace zvec {
 namespace core {
 
 namespace testing {
+int &merged_iterator_create_skip() {
+  thread_local int skip = 0;
+  return skip;
+}
+
 int &merged_iterator_create_failures() {
   thread_local int remaining = 0;
   return remaining;
+}
+
+int &merged_iterator_read_skip() {
+  thread_local int skip = 0;
+  return skip;
 }
 
 int &merged_iterator_read_failures() {
@@ -146,8 +156,13 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
     }
     int &fail_read = testing::merged_iterator_read_failures();
     if (fail_read > 0) {
-      --fail_read;
-      return this->fail(IndexError_NoMemory, "Failed to read source vector");
+      int &skip_read = testing::merged_iterator_read_skip();
+      if (skip_read > 0) {
+        --skip_read;
+      } else {
+        --fail_read;
+        return this->fail(IndexError_NoMemory, "Failed to read source vector");
+      }
     }
 
     const auto &source = owner_->sources_[source_index_];
@@ -703,8 +718,13 @@ int MergedProviderIndexHolder::create_sequential_iterator(
   if (status() != 0) return status();
   int &fail_create = testing::merged_iterator_create_failures();
   if (fail_create > 0) {
-    --fail_create;
-    return IndexError_NoMemory;
+    int &skip_create = testing::merged_iterator_create_skip();
+    if (skip_create > 0) {
+      --skip_create;
+    } else {
+      --fail_create;
+      return IndexError_NoMemory;
+    }
   }
   IndexHolder::Iterator::Pointer result(new (std::nothrow) Iterator(this));
   if (!result) return IndexError_NoMemory;

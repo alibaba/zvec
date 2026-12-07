@@ -16,13 +16,16 @@
 #include <algorithm>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_holder.h>
+#include "ordinal_access_holder.h"
 #include "stable_vector_holder.h"
 
 namespace zvec {
 namespace core {
 
 // A bounded view, preserving the source's iteration order and capabilities.
-class PrefixIndexHolder : public IndexHolder, public StableVectorHolder {
+class PrefixIndexHolder : public IndexHolder,
+                          public SequentialIteratorHolder,
+                          public StableVectorHolder {
  public:
   PrefixIndexHolder(IndexHolder::Pointer source, size_t limit, IndexMeta meta)
       : source_(std::move(source)),
@@ -56,6 +59,20 @@ class PrefixIndexHolder : public IndexHolder, public StableVectorHolder {
     auto iter = source_->create_iterator();
     if (!iter) return nullptr;
     return std::make_unique<Iterator>(source_, std::move(iter), count_);
+  }
+
+  int create_sequential_iterator(
+      IndexHolder::Iterator::Pointer *out) override {
+    if (!out) return IndexError_InvalidArgument;
+    IndexHolder::Iterator::Pointer iter;
+    const int ret = CreateHolderIterator(source_.get(), &iter);
+    if (ret != 0) return ret;
+    try {
+      *out = std::make_unique<Iterator>(source_, std::move(iter), count_);
+      return 0;
+    } catch (const std::bad_alloc &) {
+      return IndexError_NoMemory;
+    }
   }
 
  private:

@@ -22,6 +22,7 @@
 #include <core/quantizer/quantizer_params.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/interface/index_param.h>
+#include "utility/ordinal_access_holder.h"
 #include "../metric/metric_params.h"
 
 namespace zvec {
@@ -101,10 +102,12 @@ class UniformUint8Converter : public IndexConverter {
     float global_max = std::numeric_limits<float>::lowest();
     bool all_integer = true;
 
-    auto iterator = holder->create_iterator();
-    if (!iterator) {
-      LOG_ERROR("UniformUint8Converter: failed to create iterator");
-      return IndexError_Runtime;
+    IndexHolder::Iterator::Pointer iterator;
+    if (const int iter_ret = CreateHolderIterator(holder.get(), &iterator);
+        iter_ret != 0) {
+      LOG_ERROR("UniformUint8Converter: failed to create iterator, ret=%d",
+                iter_ret);
+      return iter_ret;
     }
 
     for (; iterator->is_valid(); iterator->next()) {
@@ -230,7 +233,8 @@ class UniformUint8Converter : public IndexConverter {
     std::memcpy(output + dimension, &tail, sizeof(tail));
   }
 
-  class UniformUint8Holder : public IndexHolder {
+  class UniformUint8Holder : public IndexHolder,
+                             public SequentialIteratorHolder {
    public:
     class Iterator : public IndexHolder::Iterator {
      public:
@@ -317,6 +321,20 @@ class UniformUint8Converter : public IndexConverter {
       auto iterator = holder_->create_iterator();
       return iterator ? std::make_unique<Iterator>(this, std::move(iterator))
                       : nullptr;
+    }
+
+    int create_sequential_iterator(
+        IndexHolder::Iterator::Pointer *out) override {
+      if (!out) return IndexError_InvalidArgument;
+      IndexHolder::Iterator::Pointer iterator;
+      const int ret = CreateHolderIterator(holder_.get(), &iterator);
+      if (ret != 0) return ret;
+      try {
+        *out = std::make_unique<Iterator>(this, std::move(iterator));
+        return 0;
+      } catch (const std::bad_alloc &) {
+        return IndexError_NoMemory;
+      }
     }
 
    private:

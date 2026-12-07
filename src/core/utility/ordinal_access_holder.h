@@ -23,9 +23,21 @@ namespace zvec {
 namespace core {
 
 // Internal, optional capability; does not change the public IndexHolder ABI.
+// Allows holders and wrapper views to propagate explicit sequential iterator
+// creation errors (such as transient IndexError_NoMemory) without poisoning
+// shared holder status. All errors must leave iter unchanged.
+class SequentialIteratorHolder {
+ public:
+  virtual ~SequentialIteratorHolder() = default;
+
+  virtual int create_sequential_iterator(
+      IndexHolder::Iterator::Pointer *iter) = 0;
+};
+
+// Internal, optional capability; does not change the public IndexHolder ABI.
 // The source must remain immutable and outlive its readers. Ordinals refer to
 // the holder's iteration order, not its keys. Each reader is single-threaded.
-class OrdinalAccessHolder {
+class OrdinalAccessHolder : public SequentialIteratorHolder {
  public:
   class Reader {
    public:
@@ -42,18 +54,15 @@ class OrdinalAccessHolder {
     virtual void reset() = 0;
   };
 
-  virtual ~OrdinalAccessHolder() = default;
+  ~OrdinalAccessHolder() override = default;
 
   // All errors must leave reader unchanged. NotImplemented must consume no
   // source data; other errors are not a request to fall back to
   // materialization.
   virtual int create_ordinal_reader(Reader::Pointer *reader) = 0;
 
-  // Optional status-returning sequential iterator entrypoint. Allows holders
-  // to propagate transient creation errors (such as IndexError_NoMemory)
-  // without poisoning shared holder status. All errors leave iter unchanged.
-  virtual int create_sequential_iterator(
-      IndexHolder::Iterator::Pointer * /*iter*/) {
+  int create_sequential_iterator(
+      IndexHolder::Iterator::Pointer * /*iter*/) override {
     return IndexError_NotImplemented;
   }
 };
@@ -61,9 +70,9 @@ class OrdinalAccessHolder {
 inline int CreateHolderIterator(IndexHolder *holder,
                                 IndexHolder::Iterator::Pointer *out) {
   if (!holder || !out) return IndexError_InvalidArgument;
-  if (auto *ordinal = dynamic_cast<OrdinalAccessHolder *>(holder)) {
+  if (auto *sequential = dynamic_cast<SequentialIteratorHolder *>(holder)) {
     IndexHolder::Iterator::Pointer candidate;
-    const int ret = ordinal->create_sequential_iterator(&candidate);
+    const int ret = sequential->create_sequential_iterator(&candidate);
     if (ret != IndexError_NotImplemented) {
       if (ret != 0) return ret;
       if (!candidate) return IndexError_Runtime;

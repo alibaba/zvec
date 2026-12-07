@@ -25,6 +25,7 @@
 #include <turbo/norm/normalizer.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_threads.h>
+#include "core/utility/ordinal_access_holder.h"
 #include "common/fast_scan_common.h"
 
 namespace zvec {
@@ -251,13 +252,24 @@ int PqFastQuantizer::train(IndexHolder::Pointer holder, int thread_count) {
   const uint32_t elem_size = element_size();
 
   // Collect all data into a contiguous byte buffer (original data type).
-  auto iter = holder->create_iterator();
-  std::vector<uint8_t> all_data(num * original_dim_ * elem_size);
+  core::IndexHolder::Iterator::Pointer iter;
+  if (const int ret = core::CreateHolderIterator(holder.get(), &iter);
+      ret != 0) {
+    return ret;
+  }
+  const size_t vec_bytes = static_cast<size_t>(original_dim_) * elem_size;
+  std::vector<uint8_t> all_data(num * vec_bytes);
   size_t row = 0;
   for (; iter->is_valid(); iter->next(), ++row) {
-    std::memcpy(all_data.data() + row * original_dim_ * elem_size, iter->data(),
-                original_dim_ * elem_size);
+    if (const int status = iter->status(); status != 0) return status;
+    if (row >= num) return core::IndexError_Mismatch;
+    const void *data = iter->data();
+    if (const int status = iter->status(); status != 0) return status;
+    if (!data) return core::IndexError_ReadData;
+    std::memcpy(all_data.data() + row * vec_bytes, data, vec_bytes);
   }
+  if (const int status = iter->status(); status != 0) return status;
+  if (row != num) return core::IndexError_Mismatch;
 
   // Subsample if the dataset exceeds the training limit.
   if (num > kMaxTrainVectors) {
@@ -269,7 +281,6 @@ int PqFastQuantizer::train(IndexHolder::Pointer holder, int thread_count) {
       size_t j = dist(rng);
       if (i != j) {
         // Swap full vectors (dim-sized chunks in bytes).
-        size_t vec_bytes = original_dim_ * elem_size;
         for (size_t b = 0; b < vec_bytes; ++b) {
           std::swap(all_data[i * vec_bytes + b], all_data[j * vec_bytes + b]);
         }

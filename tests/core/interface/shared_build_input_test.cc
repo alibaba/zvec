@@ -41,7 +41,9 @@
 
 namespace zvec {
 namespace core::testing {
+int &merged_iterator_create_skip();
 int &merged_iterator_create_failures();
+int &merged_iterator_read_skip();
 int &merged_iterator_read_failures();
 }  // namespace core::testing
 namespace core_interface::testing {
@@ -1605,6 +1607,390 @@ TEST_F(SharedBuildInputTest, MergeSequentialIteratorNoMemoryPropagatesAndRetries
   }
 #endif
 }
+
+TEST_F(SharedBuildInputTest,
+       MergeSequentialIteratorNoMemoryCoversGraphCopyPqSamplingAndMips) {
+  using core_interface::DataType;
+  using core_interface::DenseVector;
+  using core_interface::DenseVectorBuffer;
+  using core_interface::DiskAnnIndexParamBuilder;
+  using core_interface::FlatIndexParamBuilder;
+  using core_interface::Index;
+  using core_interface::IndexFactory;
+  using core_interface::IVFIndexParamBuilder;
+  using core_interface::MetricType;
+  using core_interface::StorageOptions;
+  using core_interface::VectorData;
+  using core_interface::VectorDataBuffer;
+
+  struct ResetFaultGuard {
+    ~ResetFaultGuard() {
+      core::testing::merged_iterator_create_skip() = 0;
+      core::testing::merged_iterator_create_failures() = 0;
+      core::testing::merged_iterator_read_skip() = 0;
+      core::testing::merged_iterator_read_failures() = 0;
+    }
+  } reset_guard;
+
+  constexpr size_t kDimension = 16;
+  constexpr uint32_t kCount = 64;
+  const auto bp = StorageOptions::StorageType::kBufferPool;
+  const auto mmap = StorageOptions::StorageType::kMMAP;
+
+  auto expected_fp32 = [](uint32_t id) {
+    std::array<float, kDimension> row;
+    for (size_t d = 0; d < kDimension; ++d) {
+      row[d] = static_cast<float>((id + 1) * 0.25F + static_cast<float>(d) * 0.05F);
+    }
+    return row;
+  };
+  auto expected_fp16 = [&](uint32_t id) {
+    std::array<ailego::Float16, kDimension> row;
+    const auto fp32 = expected_fp32(id);
+    for (size_t d = 0; d < kDimension; ++d) {
+      row[d] = ailego::Float16(fp32[d]);
+    }
+    return row;
+  };
+
+#if DISKANN_SUPPORTED
+  // 1. DiskANN PQ borrowed sampling (FP32 mmap source) via PrefixIndexHolder
+  // and BorrowPqTrainingSamples().
+  {
+    auto flat_param = FlatIndexParamBuilder()
+                          .with_data_type(DataType::DT_FP32)
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_dimension(kDimension)
+                          .build();
+    auto source = IndexFactory::CreateAndInitIndex(*flat_param);
+    ASSERT_NE(nullptr, source);
+    ASSERT_EQ(0, source->open(
+                     ailego::FileHelper::PathToUtf8(directory_ / "da_fp32_src"),
+                     {mmap, true}));
+    for (uint32_t id = 0; id < kCount; ++id) {
+      const auto row = expected_fp32(id);
+      ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
+    }
+    ASSERT_EQ(0, source->train());
+
+    auto diskann_param = DiskAnnIndexParamBuilder()
+                             .with_data_type(DataType::DT_FP32)
+                             .with_metric_type(MetricType::kL2sq)
+                             .with_dimension(kDimension)
+                             .with_max_degree(8)
+                             .with_list_size(16)
+                             .with_pq_chunk_num(4)
+                             .build();
+    const auto target_path = directory_ / "da_fp32_borrowed_pq";
+    auto target = IndexFactory::CreateAndInitIndex(*diskann_param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(target_path),
+                              {bp, true}));
+
+    core::testing::merged_iterator_create_skip() = 0;
+    core::testing::merged_iterator_create_failures() = 1;
+    EXPECT_EQ(core::IndexError_NoMemory, target->merge({source}, {}));
+    EXPECT_EQ(0, core::testing::merged_iterator_create_failures());
+    EXPECT_FALSE(target->is_trained());
+
+    ASSERT_EQ(0, target->merge({source}, {}));
+    EXPECT_TRUE(target->is_trained());
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, source->close());
+
+    auto reopened = IndexFactory::CreateAndInitIndex(*diskann_param);
+    ASSERT_NE(nullptr, reopened);
+    ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(target_path),
+                                {bp, false, true}));
+    ASSERT_EQ(kCount, reopened->get_doc_count());
+    for (uint32_t id = 0; id < kCount; ++id) {
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, reopened->fetch(id, &fetched));
+      const auto row = expected_fp32(id);
+      EXPECT_EQ(
+          std::string(reinterpret_cast<const char *>(row.data()), sizeof(row)),
+          std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+    }
+    ASSERT_EQ(0, reopened->close());
+  }
+
+  // 2 & 3. DiskANN FP16 Flat source:
+  //   - skip=0 hits copied PQ sampling (CollectPqTrainingSamplesStatus)
+  //   - skip=2 hits pre-graph copy (OwnedVectorHolder::CopyFrom)
+  {
+    auto flat_param = FlatIndexParamBuilder()
+                          .with_data_type(DataType::DT_FP16)
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_dimension(kDimension)
+                          .build();
+    auto source = IndexFactory::CreateAndInitIndex(*flat_param);
+    ASSERT_NE(nullptr, source);
+    ASSERT_EQ(0, source->open(
+                     ailego::FileHelper::PathToUtf8(directory_ / "da_fp16_src"),
+                     {mmap, true}));
+    for (uint32_t id = 0; id < kCount; ++id) {
+      const auto row = expected_fp16(id);
+      ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
+    }
+    ASSERT_EQ(0, source->train());
+
+    auto diskann_param = DiskAnnIndexParamBuilder()
+                             .with_data_type(DataType::DT_FP16)
+                             .with_metric_type(MetricType::kL2sq)
+                             .with_dimension(kDimension)
+                             .with_max_degree(8)
+                             .with_list_size(16)
+                             .with_pq_chunk_num(4)
+                             .build();
+    for (int skip_calls : {0, 2}) {
+      SCOPED_TRACE(skip_calls == 0 ? "diskann_fp16_copied_pq"
+                                   : "diskann_fp16_owned_copy");
+      const auto target_path =
+          directory_ /
+          (skip_calls == 0 ? "da_fp16_copied_pq" : "da_fp16_owned_copy");
+      auto target = IndexFactory::CreateAndInitIndex(*diskann_param);
+      ASSERT_NE(nullptr, target);
+      ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(target_path),
+                                {bp, true}));
+
+      core::testing::merged_iterator_create_skip() = skip_calls;
+      core::testing::merged_iterator_create_failures() = 1;
+      EXPECT_EQ(core::IndexError_NoMemory, target->merge({source}, {}));
+      EXPECT_EQ(0, core::testing::merged_iterator_create_skip());
+      EXPECT_EQ(0, core::testing::merged_iterator_create_failures());
+      EXPECT_FALSE(target->is_trained());
+
+      ASSERT_EQ(0, target->merge({source}, {}));
+      EXPECT_TRUE(target->is_trained());
+      ASSERT_EQ(0, target->close());
+
+      auto reopened = IndexFactory::CreateAndInitIndex(*diskann_param);
+      ASSERT_NE(nullptr, reopened);
+      ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(target_path),
+                                  {bp, false, true}));
+      ASSERT_EQ(kCount, reopened->get_doc_count());
+      for (uint32_t id = 0; id < kCount; ++id) {
+        VectorDataBuffer fetched;
+        ASSERT_EQ(0, reopened->fetch(id, &fetched));
+        const auto row = expected_fp16(id);
+        EXPECT_EQ(std::string(reinterpret_cast<const char *>(row.data()),
+                              sizeof(row)),
+                  std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+      }
+      ASSERT_EQ(0, reopened->close());
+    }
+    ASSERT_EQ(0, source->close());
+  }
+#endif
+
+  // 4. IVF InnerProduct merge: MipsConverter::train() propagates NoMemory and
+  // retries cleanly on the same target.
+  {
+    auto flat_param = FlatIndexParamBuilder()
+                          .with_data_type(DataType::DT_FP32)
+                          .with_metric_type(MetricType::kInnerProduct)
+                          .with_dimension(kDimension)
+                          .build();
+    auto source = IndexFactory::CreateAndInitIndex(*flat_param);
+    ASSERT_NE(nullptr, source);
+    ASSERT_EQ(0, source->open(
+                     ailego::FileHelper::PathToUtf8(directory_ / "ivf_ip_src"),
+                     {mmap, true}));
+    for (uint32_t id = 0; id < kCount; ++id) {
+      const auto row = expected_fp32(id);
+      ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
+    }
+    ASSERT_EQ(0, source->train());
+
+    auto ivf_param = IVFIndexParamBuilder()
+                         .with_data_type(DataType::DT_FP32)
+                         .with_metric_type(MetricType::kInnerProduct)
+                         .with_dimension(kDimension)
+                         .with_n_list(2)
+                         .build();
+    const auto target_path = directory_ / "ivf_ip_target";
+    auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(target_path),
+                              {bp, true}));
+
+    core::testing::merged_iterator_create_skip() = 0;
+    core::testing::merged_iterator_create_failures() = 1;
+    EXPECT_EQ(core::IndexError_NoMemory, target->merge({source}, {}));
+    EXPECT_EQ(0, core::testing::merged_iterator_create_failures());
+    EXPECT_FALSE(target->is_trained());
+
+    ASSERT_EQ(0, target->merge({source}, {}));
+    EXPECT_TRUE(target->is_trained());
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, source->close());
+
+    auto reopened = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, reopened);
+    ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(target_path),
+                                {bp, false, true}));
+    ASSERT_EQ(kCount, reopened->get_doc_count());
+    for (uint32_t id = 0; id < kCount; ++id) {
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, reopened->fetch(id, &fetched));
+      const auto row = expected_fp32(id);
+      const auto &actual =
+          std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+      ASSERT_EQ(sizeof(row), actual.size());
+      std::array<float, kDimension> got{};
+      std::memcpy(got.data(), actual.data(), sizeof(got));
+      for (size_t d = 0; d < kDimension; ++d) {
+        EXPECT_NEAR(row[d], got[d], 1e-4F);
+      }
+    }
+    ASSERT_EQ(0, reopened->close());
+  }
+}
+
+class IvfTurboPqNoMemoryTest
+    : public SharedBuildInputTest,
+      public ::testing::WithParamInterface<std::tuple<bool, bool>> {};
+
+TEST_P(IvfTurboPqNoMemoryTest, PropagatesNoMemoryAndRetriesOnSameTarget) {
+  using core_interface::DataType;
+  using core_interface::DenseVector;
+  using core_interface::DenseVectorBuffer;
+  using core_interface::FlatIndexParamBuilder;
+  using core_interface::IndexFactory;
+  using core_interface::IVFIndexParamBuilder;
+  using core_interface::IVFQueryParam;
+  using core_interface::MetricType;
+  using core_interface::PqQuantizerParam;
+  using core_interface::SearchResult;
+  using core_interface::StorageOptions;
+  using core_interface::VectorData;
+  using core_interface::VectorDataBuffer;
+
+  struct ResetFaultGuard {
+    ~ResetFaultGuard() {
+      core::testing::merged_iterator_create_skip() = 0;
+      core::testing::merged_iterator_create_failures() = 0;
+      core::testing::merged_iterator_read_skip() = 0;
+      core::testing::merged_iterator_read_failures() = 0;
+    }
+  } reset_guard;
+
+  const bool fast_scan = std::get<0>(GetParam());
+  const bool fail_create = std::get<1>(GetParam());
+  constexpr size_t kDimension = 16;
+  constexpr uint32_t kCount = 64;
+  const auto bp = StorageOptions::StorageType::kBufferPool;
+
+  auto make_row = [](uint32_t id) {
+    std::array<float, kDimension> row;
+    for (size_t d = 0; d < kDimension; ++d) {
+      const size_t sub = d / 4;
+      float base = 0.0F;
+      if (sub == 0) {
+        base = static_cast<float>(id & 3u) * 2.0F;
+      } else if (sub == 1) {
+        base = static_cast<float>((id >> 2u) & 3u) * 2.0F;
+      } else if (sub == 2) {
+        base = static_cast<float>((id >> 4u) & 3u) * 2.0F;
+      } else {
+        base = static_cast<float>(id) * 0.1F;
+      }
+      row[d] = base + static_cast<float>(d % 4) * 0.05F;
+    }
+    return row;
+  };
+
+  auto flat_param = FlatIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_dimension(kDimension)
+                        .build();
+  auto source = IndexFactory::CreateAndInitIndex(*flat_param);
+  ASSERT_NE(nullptr, source);
+  ASSERT_EQ(0, source->open(
+                   ailego::FileHelper::PathToUtf8(directory_ / "pq_src"),
+                   {StorageOptions::StorageType::kMMAP, true}));
+  for (uint32_t id = 0; id < kCount; ++id) {
+    const auto row = make_row(id);
+    ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
+  }
+  ASSERT_EQ(0, source->train());
+
+  PqQuantizerParam pq(4, 4, false);
+  pq.fast_scan = fast_scan;
+  auto ivf_param = IVFIndexParamBuilder()
+                       .with_data_type(DataType::DT_FP32)
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_dimension(kDimension)
+                       .with_n_list(2)
+                       .with_quantizer_param(pq)
+                       .build();
+
+  const auto target_path = directory_ / "pq_target";
+  auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+  ASSERT_NE(nullptr, target);
+  ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(target_path),
+                            {bp, true}));
+
+  // Calls #1 (OptKmeansCluster) and #2 (IVFBuilder::build_label_index) pass;
+  // call #3 enters prepare_quantizer() -> PqInt4Quantizer / PqFastQuantizer.
+  if (fail_create) {
+    core::testing::merged_iterator_create_skip() = 2;
+    core::testing::merged_iterator_create_failures() = 1;
+  } else {
+    core::testing::merged_iterator_read_skip() = static_cast<int>(2 * kCount);
+    core::testing::merged_iterator_read_failures() = 1;
+  }
+  EXPECT_EQ(core::IndexError_NoMemory, target->merge({source}, {}));
+  EXPECT_EQ(0, core::testing::merged_iterator_create_skip());
+  EXPECT_EQ(0, core::testing::merged_iterator_create_failures());
+  EXPECT_EQ(0, core::testing::merged_iterator_read_skip());
+  EXPECT_EQ(0, core::testing::merged_iterator_read_failures());
+  EXPECT_FALSE(target->is_trained());
+
+  ASSERT_EQ(0, target->merge({source}, {}));
+  EXPECT_TRUE(target->is_trained());
+  ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, source->close());
+
+  auto reopened = IndexFactory::CreateAndInitIndex(*ivf_param);
+  ASSERT_NE(nullptr, reopened);
+  ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(target_path),
+                              {bp, false, true}));
+  ASSERT_EQ(kCount, reopened->get_doc_count());
+  for (uint32_t id = 0; id < kCount; ++id) {
+    VectorDataBuffer fetched;
+    ASSERT_EQ(0, reopened->fetch(id, &fetched));
+    const auto &actual =
+        std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+    ASSERT_EQ(kDimension * sizeof(float), actual.size());
+    std::array<float, kDimension> got{};
+    std::memcpy(got.data(), actual.data(), sizeof(got));
+    const auto expected = make_row(id);
+    for (size_t d = 0; d < kDimension; ++d) {
+      EXPECT_NEAR(expected[d], got[d], 2.5F);
+    }
+  }
+  auto query_param = std::make_shared<IVFQueryParam>();
+  query_param->topk = 5;
+  query_param->nprobe = 2;
+  for (uint32_t id : {0u, kCount / 2, kCount - 1}) {
+    const auto row = make_row(id);
+    SearchResult result;
+    ASSERT_EQ(0, reopened->search(VectorData{DenseVector{row.data()}},
+                                  query_param, &result));
+    bool found = false;
+    for (const auto &doc : result.doc_list_) {
+      if (doc.key() == id) found = true;
+    }
+    EXPECT_TRUE(found) << "Missing doc_id " << id;
+  }
+  ASSERT_EQ(0, reopened->close());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Pq4AndFastScan, IvfTurboPqNoMemoryTest,
+    ::testing::Combine(::testing::Bool(), ::testing::Bool()));
 
 }  // namespace
 }  // namespace zvec
