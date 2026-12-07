@@ -19,6 +19,7 @@
 #include <map>
 #include <new>
 #include <thread>
+#include <ailego/pattern/defer.h>
 #include <magic_enum/magic_enum.hpp>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/core/framework/index_error.h>
@@ -666,17 +667,17 @@ int Index::open_with_session(const std::string &file_path,
   storage_params.set(core::MMAPFILE_STORAGE_FORCE_FLUSH,
                      storage_options.copy_on_write);
 
+  core::IndexStorage::Pointer next_storage;
   switch (storage_options.type) {
     case StorageOptions::StorageType::kMMAP: {
-      end_open_session();
       const char *storage_name =
           storage_options.read_only ? "MMapFileReadStorage" : "MMapFileStorage";
-      storage_ = core::IndexFactory::CreateStorage(storage_name);
-      if (storage_ == nullptr) {
+      next_storage = core::IndexFactory::CreateStorage(storage_name);
+      if (next_storage == nullptr) {
         LOG_ERROR("Failed to create %s", storage_name);
         return core::IndexError_Runtime;
       }
-      int ret = storage_->init(storage_params);
+      int ret = next_storage->init(storage_params);
       if (ret != 0) {
         LOG_ERROR("Failed to init %s, path: %s, err: %s", storage_name,
                   file_path.c_str(), core::IndexError::What(ret));
@@ -685,13 +686,12 @@ int Index::open_with_session(const std::string &file_path,
       break;
     }
     case StorageOptions::StorageType::kBufferPool: {
-      end_open_session();
-      storage_ = core::IndexFactory::CreateStorage("BufferStorage");
-      if (storage_ == nullptr) {
+      next_storage = core::IndexFactory::CreateStorage("BufferStorage");
+      if (next_storage == nullptr) {
         LOG_ERROR("Failed to create BufferStorage");
         return core::IndexError_Runtime;
       }
-      int ret = storage_->init(storage_params);
+      int ret = next_storage->init(storage_params);
       if (ret != 0) {
         LOG_ERROR("Failed to init BufferStorage, path: %s, err: %s",
                   file_path.c_str(), core::IndexError::What(ret));
@@ -707,22 +707,71 @@ int Index::open_with_session(const std::string &file_path,
   const core::IndexStorage::OpenOptions open_options{storage_options.create_new,
                                                      storage_options.read_only};
   int ret = storage_options.type == StorageOptions::StorageType::kBufferPool
-                ? storage_->open(file_path, open_options)
-                : storage_->open(file_path, storage_options.create_new);
+                ? next_storage->open(file_path, open_options)
+                : next_storage->open(file_path, storage_options.create_new);
   if (ret != 0) {
     LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path.c_str(),
               core::IndexError::What(ret));
     return ret;
   }
+
+  // Keep the live reader and open session intact until the candidate streamer,
+  // reformer, and query context all succeed. Only commit_open_session() retires
+  // the old session once the replacement reader is ready.
+  auto saved_storage = std::move(storage_);
+  auto saved_streamer = streamer_;
+  auto saved_reformer = reformer_;
+  auto saved_converter = converter_;
+  auto saved_metric = metric_;
+  auto saved_turbo_quantizer = turbo_quantizer_;
+  auto saved_proxima_meta = proxima_index_meta_;
+  auto saved_input_meta = input_vector_meta_;
+  auto saved_streamer_meta = streamer_vector_meta_;
+  const bool saved_pending_quantizer_training = pending_quantizer_training_;
+  const size_t saved_context_index = context_index_;
+  bool committed = false;
+  bool mutated_live_streamer = false;
+  AILEGO_DEFER([&] {
+    if (committed) return;
+    if (streamer_ && streamer_ != saved_streamer) {
+      streamer_->close();
+    }
+    if (next_storage) {
+      next_storage->close();
+    }
+    storage_ = std::move(saved_storage);
+    streamer_ = std::move(saved_streamer);
+    reformer_ = std::move(saved_reformer);
+    converter_ = std::move(saved_converter);
+    metric_ = std::move(saved_metric);
+    turbo_quantizer_ = std::move(saved_turbo_quantizer);
+    proxima_index_meta_ = std::move(saved_proxima_meta);
+    input_vector_meta_ = saved_input_meta;
+    streamer_vector_meta_ = saved_streamer_meta;
+    pending_quantizer_training_ = saved_pending_quantizer_training;
+    context_index_ = saved_context_index;
+    if (mutated_live_streamer) {
+      end_open_session();
+    }
+  });
+
+  storage_ = next_storage;
   ret = prepare_streamer_open(storage_options);
   if (ret != 0) {
     return ret;
   }
-  if (!pending_quantizer_training_ &&
-      (streamer_ == nullptr ||
-       streamer_->open(storage_, storage_options.read_only) != 0)) {
-    LOG_ERROR("Failed to open streamer, path: %s", file_path.c_str());
-    return core::IndexError_Runtime;
+  if (!pending_quantizer_training_) {
+    if (streamer_ == nullptr) {
+      LOG_ERROR("Failed to open streamer, path: %s", file_path.c_str());
+      return core::IndexError_Runtime;
+    }
+    if (is_open_ && streamer_ == saved_streamer) {
+      mutated_live_streamer = true;
+    }
+    if (streamer_->open(storage_, storage_options.read_only) != 0) {
+      LOG_ERROR("Failed to open streamer, path: %s", file_path.c_str());
+      return core::IndexError_Runtime;
+    }
   }
 
   // If a converter exists but reformer was not created during init() because
@@ -778,15 +827,14 @@ int Index::open_with_session(const std::string &file_path,
     return core::IndexError_Runtime;
   }
 
+  committed = true;
   commit_open_session(std::move(next_session));
   is_open_ = true;
   is_read_only_ = storage_options.read_only;
   return 0;
 }
 
-Index::~Index() {
-  end_open_session();
-}
+Index::~Index() = default;
 
 int Index::allocate_open_session(
     std::shared_ptr<std::atomic<bool>> *out) noexcept {

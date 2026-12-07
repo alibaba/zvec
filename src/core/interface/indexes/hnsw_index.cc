@@ -14,6 +14,7 @@
 
 #include <memory>
 #include <string>
+#include <ailego/pattern/defer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/core/framework/index_helper.h>
 #include <zvec/core/interface/index.h>
@@ -98,12 +99,86 @@ const char *ResolveTurboQuantizerName(const QuantizerParam &quantizer_param,
 
 int HNSWIndex::open(const std::string &file_path,
                     StorageOptions storage_options) {
-  int ret = Index::open(file_path, storage_options);
-  if (ret == 0) {
-    file_path_ = file_path;
-    storage_options_ = storage_options;
+  if (storage_options.read_only && storage_options.create_new) {
+    LOG_ERROR("Cannot create storage for a read-only index");
+    return core::IndexError_Runtime;
   }
-  return ret;
+  if (storage_options.type != StorageOptions::StorageType::kMMAP &&
+      storage_options.type != StorageOptions::StorageType::kBufferPool) {
+    LOG_ERROR("Unsupported storage type");
+    return core::IndexError_Unsupported;
+  }
+  std::shared_ptr<std::atomic<bool>> next_session;
+  if (const int session_ret = allocate_open_session(&next_session);
+      session_ret != 0) {
+    return session_ret;
+  }
+  if (!is_open_) {
+    int ret = Index::open_with_session(file_path, storage_options,
+                                       std::move(next_session));
+    if (ret == 0) {
+      file_path_ = file_path;
+      storage_options_ = storage_options;
+    }
+    return ret;
+  }
+
+  // Isolate candidate pipeline objects when reopening a live reader so a failed
+  // open() at storage, streamer, reformer, or context setup leaves the old
+  // reader and its open session intact.
+  auto saved_storage = std::move(storage_);
+  auto saved_streamer = std::move(streamer_);
+  auto saved_reformer = std::move(reformer_);
+  auto saved_converter = std::move(converter_);
+  auto saved_metric = std::move(metric_);
+  auto saved_turbo_quantizer = std::move(turbo_quantizer_);
+  auto saved_proxima_params = std::move(proxima_index_params_);
+  auto saved_proxima_meta = std::move(proxima_index_meta_);
+  auto saved_input_meta = input_vector_meta_;
+  auto saved_streamer_meta = streamer_vector_meta_;
+  const bool saved_pending_quantizer_training = pending_quantizer_training_;
+  const size_t saved_context_index = context_index_;
+  const bool saved_use_legacy_pipeline = use_legacy_pipeline_;
+  const bool saved_is_open = is_open_;
+  const bool saved_is_read_only = is_read_only_;
+  const bool saved_is_trained = is_trained_;
+  bool committed = false;
+  AILEGO_DEFER([&] {
+    if (committed) return;
+    storage_ = std::move(saved_storage);
+    streamer_ = std::move(saved_streamer);
+    reformer_ = std::move(saved_reformer);
+    converter_ = std::move(saved_converter);
+    metric_ = std::move(saved_metric);
+    turbo_quantizer_ = std::move(saved_turbo_quantizer);
+    proxima_index_params_ = std::move(saved_proxima_params);
+    proxima_index_meta_ = std::move(saved_proxima_meta);
+    input_vector_meta_ = saved_input_meta;
+    streamer_vector_meta_ = saved_streamer_meta;
+    pending_quantizer_training_ = saved_pending_quantizer_training;
+    context_index_ = saved_context_index;
+    use_legacy_pipeline_ = saved_use_legacy_pipeline;
+    is_open_ = saved_is_open;
+    is_read_only_ = saved_is_read_only;
+    is_trained_ = saved_is_trained;
+  });
+
+  is_open_ = false;
+  use_legacy_pipeline_ = false;
+  const HNSWIndexParam configured(param_);
+  int ret = reset_build_pipeline(configured);
+  if (ret != 0) {
+    return ret;
+  }
+  ret = Index::open_with_session(file_path, storage_options,
+                                 std::move(next_session));
+  if (ret != 0) {
+    return ret;
+  }
+  committed = true;
+  file_path_ = file_path;
+  storage_options_ = storage_options;
+  return 0;
 }
 
 int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,

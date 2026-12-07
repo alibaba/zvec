@@ -2141,11 +2141,16 @@ TEST_F(SharedBuildInputTest,
     }
   } reset_guard;
 
-  auto make_row = [](uint32_t id, float base) {
+  auto make_row = [](uint32_t id, uint32_t version) {
     std::array<float, kDimension> row;
+    uint32_t state = version * 2654435761u + (id + 1u) * 2246822519u;
     for (size_t d = 0; d < kDimension; ++d) {
-      row[d] = base + static_cast<float>(id) * 1.5F +
-               static_cast<float>(d) * 0.0625F;
+      state ^= state << 13;
+      state ^= state >> 17;
+      state ^= state << 5;
+      row[d] = static_cast<float>(static_cast<int32_t>(state % 2001u) - 1000) /
+                   500.0F +
+               static_cast<float>(version) * 0.25F;
     }
     return row;
   };
@@ -2163,11 +2168,11 @@ TEST_F(SharedBuildInputTest,
     }
     auto qp = std::make_shared<DiskAnnQueryParam>();
     qp->topk = 5;
-    qp->list_size = 16;
+    qp->list_size = 64;
     return qp;
   };
   auto verify_queryable = [&](const BaseIndexParam &param, const fs::path &path,
-                              uint32_t count, float base) {
+                              uint32_t count, uint32_t version) {
     auto reader = IndexFactory::CreateAndInitIndex(param);
     ASSERT_NE(nullptr, reader);
     ASSERT_EQ(0, reader->open(ailego::FileHelper::PathToUtf8(path),
@@ -2176,7 +2181,7 @@ TEST_F(SharedBuildInputTest,
     for (uint32_t id : {0u, count / 2, count - 1}) {
       VectorDataBuffer fetched;
       ASSERT_EQ(0, reader->fetch(id, &fetched)) << "doc_id=" << id;
-      const auto row = make_row(id, base);
+      const auto row = make_row(id, version);
       EXPECT_EQ(
           std::string(reinterpret_cast<const char *>(row.data()), sizeof(row)),
           std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
@@ -2205,8 +2210,8 @@ TEST_F(SharedBuildInputTest,
                        .with_data_type(DataType::DT_FP32)
                        .with_metric_type(MetricType::kL2sq)
                        .with_dimension(kDimension)
-                       .with_max_degree(8)
-                       .with_list_size(16)
+                       .with_max_degree(16)
+                       .with_list_size(32)
                        .with_pq_chunk_num(4)
                        .build(),
                    "Begin DiskAnnBuilder::dump"});
@@ -2240,13 +2245,13 @@ TEST_F(SharedBuildInputTest,
         ASSERT_NE(nullptr, existing);
         ASSERT_EQ(0, existing->open(target_utf8, {bp, true}));
         for (uint32_t id = 0; id < kOldCount; ++id) {
-          const auto row = make_row(id, 100.0F);
+          const auto row = make_row(id, 1u);
           ASSERT_EQ(0, existing->add(VectorData{DenseVector{row.data()}}, id));
         }
         ASSERT_EQ(0, existing->train());
         ASSERT_EQ(0, existing->close());
       }
-      verify_queryable(param, target_path, kOldCount, 100.0F);
+      verify_queryable(param, target_path, kOldCount, 1u);
       const std::string original_bytes = read_file_bytes(target_path);
       ASSERT_FALSE(original_bytes.empty());
 
@@ -2291,7 +2296,7 @@ TEST_F(SharedBuildInputTest,
       ASSERT_NE(nullptr, target);
       ASSERT_EQ(0, target->open(target_utf8, {bp, true}));
       for (uint32_t id = 0; id < kNewCount; ++id) {
-        const auto row = make_row(id, 1000.0F);
+        const auto row = make_row(id, 2u);
         ASSERT_EQ(0, target->add(VectorData{DenseVector{row.data()}}, id));
       }
 
@@ -2310,7 +2315,7 @@ TEST_F(SharedBuildInputTest,
         EXPECT_TRUE(logs.contains(dump_log));
 
         EXPECT_EQ(original_bytes, read_file_bytes(target_path));
-        verify_queryable(param, target_path, kOldCount, 100.0F);
+        verify_queryable(param, target_path, kOldCount, 1u);
 
         size_t entry_count = 0;
         for (const auto &entry : fs::directory_iterator(out_dir)) {
@@ -2327,7 +2332,210 @@ TEST_F(SharedBuildInputTest,
       ASSERT_EQ(0, target->close());
       EXPECT_TRUE(fs::is_empty(tmp_dir));
 
-      verify_queryable(param, target_path, kNewCount, 1000.0F);
+      verify_queryable(param, target_path, kNewCount, 2u);
+    }
+  }
+}
+
+TEST_F(SharedBuildInputTest, DeferredMergeSourceSessionCommitAndLifetime) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr size_t kDimension = 32;
+  constexpr uint32_t kCount = 64;
+
+  auto make_row = [](uint32_t id, float base) {
+    std::array<float, kDimension> row;
+    for (size_t d = 0; d < kDimension; ++d) {
+      row[d] = base + static_cast<float>(id) * 1.0F +
+               static_cast<float>(d) * 0.125F;
+    }
+    return row;
+  };
+  auto fetch_first = [](const Index::Pointer &index, float *value) -> int {
+    VectorDataBuffer buf;
+    const int ret = index->fetch(0, &buf);
+    if (ret != 0) return ret;
+    const auto &dense = std::get<DenseVectorBuffer>(buf.vector_buffer);
+    if (dense.data.size() < sizeof(float)) return core::IndexError_Mismatch;
+    std::memcpy(value, dense.data.data(), sizeof(float));
+    return 0;
+  };
+  auto build_source_file = [&](const BaseIndexParam &param,
+                               const fs::path &path, float base) {
+    auto idx = IndexFactory::CreateAndInitIndex(param);
+    ASSERT_NE(nullptr, idx);
+    ASSERT_EQ(0, idx->open(ailego::FileHelper::PathToUtf8(path), {mmap, true}));
+    for (uint32_t id = 0; id < kCount; ++id) {
+      const auto row = make_row(id, base);
+      ASSERT_EQ(0, idx->add(VectorData{DenseVector{row.data()}}, id));
+    }
+    ASSERT_EQ(0, idx->train());
+    ASSERT_EQ(0, idx->close());
+  };
+
+  auto hnsw_param = HNSWIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_dimension(kDimension)
+                        .with_m(8)
+                        .with_ef_construction(16)
+                        .build();
+  auto flat_param = FlatIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_dimension(kDimension)
+                        .build();
+
+  // Build alternate same-layout (different data) files and wrong-dimension
+  // files (valid storage so storage->open() succeeds, streamer->open() fails).
+  const auto alt_hnsw_path = directory_ / "alt_same_layout.hnsw";
+  const auto alt_flat_path = directory_ / "alt_same_layout.flat";
+  build_source_file(*hnsw_param, alt_hnsw_path, 500.0F);
+  build_source_file(*flat_param, alt_flat_path, 500.0F);
+
+  // Build an empty valid MMapFileStorage file: next_storage->open() succeeds,
+  // then streamer_->open() fails (missing index segments).
+  const auto empty_storage_path = directory_ / "empty_valid_storage";
+  {
+    auto stg = core::IndexFactory::CreateStorage("MMapFileStorage");
+    ASSERT_NE(nullptr, stg);
+    ASSERT_EQ(0, stg->init(ailego::Params{}));
+    ASSERT_EQ(
+        0, stg->open(ailego::FileHelper::PathToUtf8(empty_storage_path), true));
+    ASSERT_EQ(0, stg->close());
+  }
+
+  std::vector<BaseIndexParam::Pointer> target_params{
+      IVFIndexParamBuilder()
+          .with_data_type(DataType::DT_FP32)
+          .with_metric_type(MetricType::kL2sq)
+          .with_dimension(kDimension)
+          .with_n_list(2)
+          .build()};
+#if DISKANN_SUPPORTED
+  target_params.push_back(DiskAnnIndexParamBuilder()
+                              .with_data_type(DataType::DT_FP32)
+                              .with_metric_type(MetricType::kL2sq)
+                              .with_dimension(kDimension)
+                              .with_max_degree(8)
+                              .with_list_size(16)
+                              .with_pq_chunk_num(4)
+                              .build());
+#endif
+
+  enum class SourceEvent {
+    kFailedReopenMissing,
+    kFailedReopenBadStreamer,
+    kDropCallerHandle,
+    kSwitchSameLayout,
+  };
+
+  struct SourceSpec {
+    const char *name;
+    BaseIndexParam::Pointer param;
+    fs::path alt_path;
+  };
+  const SourceSpec sources[] = {
+      {"hnsw", hnsw_param, alt_hnsw_path},
+      {"flat", flat_param, alt_flat_path},
+  };
+
+  ScopedLogCapture logs;
+  size_t case_id = 0;
+  for (const auto &src_spec : sources) {
+    for (const auto &target_param : target_params) {
+      for (SourceEvent event :
+           {SourceEvent::kFailedReopenMissing,
+            SourceEvent::kFailedReopenBadStreamer,
+            SourceEvent::kDropCallerHandle, SourceEvent::kSwitchSameLayout}) {
+        SCOPED_TRACE(src_spec.name);
+        SCOPED_TRACE(static_cast<int>(target_param->index_type));
+        SCOPED_TRACE(static_cast<int>(event));
+        const std::string tag = std::to_string(++case_id);
+        const auto src_path = directory_ / ("p2_src_" + tag);
+        build_source_file(*src_spec.param, src_path, 10.0F);
+
+        auto source = IndexFactory::CreateAndInitIndex(*src_spec.param);
+        ASSERT_NE(nullptr, source);
+        ASSERT_EQ(0, source->open(ailego::FileHelper::PathToUtf8(src_path),
+                                  {mmap, false, true}));
+
+        const auto target_path = directory_ / ("p2_target_" + tag);
+        ASSERT_TRUE(fs::create_directory(target_path));
+        auto target = IndexFactory::CreateAndInitIndex(*target_param);
+        ASSERT_NE(nullptr, target);
+        ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(target_path),
+                                  {bp, true}));
+        EXPECT_EQ(core::IndexError_CreateFile, target->merge({source}, {}));
+        EXPECT_FALSE(target->is_trained());
+        ASSERT_TRUE(fs::remove(target_path));
+
+        if (event == SourceEvent::kFailedReopenMissing) {
+          logs.clear();
+          EXPECT_NE(0, source->open(ailego::FileHelper::PathToUtf8(
+                                        directory_ / ("missing_" + tag)),
+                                    {mmap, false, true}));
+          EXPECT_TRUE(logs.contains("Failed to open storage"));
+          float first = 0.0F;
+          ASSERT_EQ(0, fetch_first(source, &first));
+          EXPECT_FLOAT_EQ(10.0F, first);
+          ASSERT_EQ(0, target->train());
+          EXPECT_TRUE(target->is_trained());
+        } else if (event == SourceEvent::kFailedReopenBadStreamer) {
+          logs.clear();
+          EXPECT_NE(0, source->open(
+                           ailego::FileHelper::PathToUtf8(empty_storage_path),
+                           {mmap, false, true}));
+          EXPECT_FALSE(logs.contains("Failed to open storage, path:"));
+          EXPECT_TRUE(logs.contains("Failed to open streamer"));
+          float first = 0.0F;
+          ASSERT_EQ(0, fetch_first(source, &first));
+          EXPECT_FLOAT_EQ(10.0F, first);
+          ASSERT_EQ(0, target->train());
+          EXPECT_TRUE(target->is_trained());
+        } else if (event == SourceEvent::kDropCallerHandle) {
+          std::weak_ptr<Index> weak_source = source;
+          source.reset();
+          EXPECT_TRUE(weak_source.expired());
+          ASSERT_EQ(0, target->train());
+          EXPECT_TRUE(target->is_trained());
+        } else {
+          ASSERT_EQ(0, source->open(
+                           ailego::FileHelper::PathToUtf8(src_spec.alt_path),
+                           {mmap, false, true}));
+          float first = 0.0F;
+          ASSERT_EQ(0, fetch_first(source, &first));
+          EXPECT_FLOAT_EQ(500.0F, first);
+          EXPECT_EQ(core::IndexError_NoReady, target->train());
+          EXPECT_FALSE(target->is_trained());
+          EXPECT_FALSE(fs::exists(target_path));
+        }
+
+        ASSERT_EQ(0, target->close());
+        if (source) {
+          ASSERT_EQ(0, source->close());
+        }
+
+        if (event != SourceEvent::kSwitchSameLayout) {
+          auto reopened = IndexFactory::CreateAndInitIndex(*target_param);
+          ASSERT_NE(nullptr, reopened);
+          ASSERT_EQ(0,
+                    reopened->open(ailego::FileHelper::PathToUtf8(target_path),
+                                   {bp, false, true}));
+          ASSERT_EQ(kCount, reopened->get_doc_count());
+          for (uint32_t id = 0; id < kCount; ++id) {
+            VectorDataBuffer fetched;
+            ASSERT_EQ(0, reopened->fetch(id, &fetched)) << "doc_id=" << id;
+            const auto row = make_row(id, 10.0F);
+            EXPECT_EQ(std::string(reinterpret_cast<const char *>(row.data()),
+                                  sizeof(row)),
+                      std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+          }
+          ASSERT_EQ(0, reopened->close());
+        }
+      }
     }
   }
 }

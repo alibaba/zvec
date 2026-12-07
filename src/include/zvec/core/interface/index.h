@@ -133,11 +133,14 @@ class ZVEC_CORE_API Index {
 
   // Merge source indexes into this index.
   // Source borrowing contract for deferred-dump indexes (IVF, DiskANN): every
-  // source must stay open in the same open session with unmodified data from
-  // merge() until publication completes (including across train() retries after
-  // a failed dump) or the target is closed. Closing or reopening a source
-  // invalidates its session and rejects deferred reads; count or layout changes
-  // fail with IndexError_Mismatch.
+  // source must stay unmodified in the same open session from merge() until
+  // publication completes (including across train() retries after a failed
+  // dump) or the target is closed. Explicitly closing a source or successfully
+  // reopening it invalidates its session and rejects deferred reads; count or
+  // layout changes fail with IndexError_Mismatch. A failed open() preserves
+  // the existing readable session, and dropping the caller's Index::Pointer
+  // without closing leaves the borrowed streamer resources alive until the
+  // pending merge finishes or is abandoned.
   virtual int merge(const std::vector<Index::Pointer> &indexes,
                     const IndexFilter &filter,
                     const MergeOptions &options = {});
@@ -347,8 +350,10 @@ class ZVEC_CORE_API Index {
 
   size_t context_index_{std::numeric_limits<size_t>::max()};
   core::IndexStorage::Pointer storage_{};
-  // Active for the lifetime of one open() session; invalidated on close,
-  // reopen, or destruction so deferred merge dumps reject stale sources.
+  // Active for the lifetime of one open() session; invalidated on explicit
+  // close() or a successful open() switch so deferred merge dumps reject stale
+  // or closed sources without breaking failed reopen attempts or caller handle
+  // release.
   std::shared_ptr<std::atomic<bool>> open_session_{};
   // Direct add() inputs are owned by the target pending a successful build.
   std::shared_ptr<BufferedInput> buffered_input_{};

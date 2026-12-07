@@ -14,6 +14,7 @@
 
 #include <memory>
 #include <string>
+#include <ailego/pattern/defer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/core/framework/index_storage.h>
 #include <zvec/core/interface/index.h>
@@ -198,6 +199,53 @@ int FlatIndex::open(const std::string &file_path,
       session_ret != 0) {
     return session_ret;
   }
+
+  // Isolate candidate pipeline objects when reopening a live reader so any
+  // failure in quantizer/streamer/storage/reformer setup leaves the existing
+  // reader and open session intact.
+  auto saved_storage = std::move(storage_);
+  auto saved_streamer = streamer_;
+  auto saved_reformer = reformer_;
+  auto saved_converter = converter_;
+  auto saved_metric = metric_;
+  auto saved_turbo_quantizer = turbo_quantizer_;
+  auto saved_proxima_params = proxima_index_params_;
+  auto saved_proxima_meta = proxima_index_meta_;
+  auto saved_input_meta = input_vector_meta_;
+  auto saved_streamer_meta = streamer_vector_meta_;
+  const bool saved_pending_quantizer_training = pending_quantizer_training_;
+  const size_t saved_context_index = context_index_;
+  const bool saved_is_open = is_open_;
+  const bool saved_is_read_only = is_read_only_;
+  const bool saved_is_trained = is_trained_;
+  bool committed = false;
+  AILEGO_DEFER([&] {
+    if (committed) return;
+    storage_ = std::move(saved_storage);
+    streamer_ = std::move(saved_streamer);
+    reformer_ = std::move(saved_reformer);
+    converter_ = std::move(saved_converter);
+    metric_ = std::move(saved_metric);
+    turbo_quantizer_ = std::move(saved_turbo_quantizer);
+    proxima_index_params_ = std::move(saved_proxima_params);
+    proxima_index_meta_ = std::move(saved_proxima_meta);
+    input_vector_meta_ = saved_input_meta;
+    streamer_vector_meta_ = saved_streamer_meta;
+    pending_quantizer_training_ = saved_pending_quantizer_training;
+    context_index_ = saved_context_index;
+    is_open_ = saved_is_open;
+    is_read_only_ = saved_is_read_only;
+    is_trained_ = saved_is_trained;
+  });
+
+  if (saved_is_open) {
+    is_open_ = false;
+    const FlatIndexParam configured(param_);
+    int ret = reset_build_pipeline(configured);
+    if (ret != 0) {
+      return ret;
+    }
+  }
   // Restore the persisted encoding while keeping the configured structural
   // meta for the streamer's open-time compatibility checks.
   if (turbo_quantizer_ != nullptr) {
@@ -238,8 +286,13 @@ int FlatIndex::open(const std::string &file_path,
       }
     }
   }
-  return Index::open_with_session(file_path, storage_options,
-                                  std::move(next_session));
+  int ret = Index::open_with_session(file_path, storage_options,
+                                     std::move(next_session));
+  if (ret != 0) {
+    return ret;
+  }
+  committed = true;
+  return 0;
 }
 
 int FlatIndex::fallback_to_legacy_pipeline() {
