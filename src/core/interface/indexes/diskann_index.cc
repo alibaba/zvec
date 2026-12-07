@@ -23,6 +23,7 @@
 #include "utility/utility_params.h"
 #include "buffered_input.h"
 #include "holder_builder.h"
+#include "staged_index_publish.h"
 #endif
 
 namespace zvec::core_interface {
@@ -339,24 +340,20 @@ int DiskAnnIndex::reset_builder() {
 
 int DiskAnnIndex::dump_and_open() {
   if (build_stage_ == BuildStage::kBuilt) {
-    auto dumper = core::IndexFactory::CreateDumper("FileDumper");
-    if (!dumper) return core::IndexError_NoExist;
-    int ret = dumper->create(file_path_);
+    int ret = PublishDumpedIndex(
+        file_path_, [&](const core::IndexDumper::Pointer &dumper) -> int {
+          int dump_ret = builder_->dump(dumper);
+          const int read_status =
+              buffered_input_ ? buffered_input_->status() : 0;
+          if (read_status != 0) return read_status;
+          if (dump_ret != 0) return dump_ret;
+          if (converter_) {
+            dump_ret = converter_->dump(dumper);
+            if (dump_ret != 0) return dump_ret;
+          }
+          return 0;
+        });
     if (ret != 0) return ret;
-    AILEGO_DEFER([&]() {
-      if (dumper) dumper->close();
-    });
-    ret = builder_->dump(dumper);
-    const int read_status = buffered_input_ ? buffered_input_->status() : 0;
-    if (read_status != 0) return read_status;
-    if (ret != 0) return ret;
-    if (converter_) {
-      ret = converter_->dump(dumper);
-      if (ret != 0) return ret;
-    }
-    ret = dumper->close();
-    if (ret != 0) return ret;
-    dumper.reset();
     ret = reset_builder();
     if (ret != 0) return ret;
     build_stage_ = BuildStage::kDumped;

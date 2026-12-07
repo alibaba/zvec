@@ -53,6 +53,8 @@ int &merged_iterator_read_failures();
 }  // namespace core::testing
 namespace core_interface::testing {
 int &open_session_alloc_failures();
+int &buffered_ordinal_read_skip();
+int &buffered_ordinal_read_failures();
 }  // namespace core_interface::testing
 
 namespace {
@@ -2122,6 +2124,213 @@ TEST_P(IvfTurboPqNoMemoryTest, PropagatesNoMemoryAndRetriesOnSameTarget) {
 INSTANTIATE_TEST_SUITE_P(
     Pq4AndFastScan, IvfTurboPqNoMemoryTest,
     ::testing::Combine(::testing::Bool(), ::testing::Bool()));
+
+TEST_F(SharedBuildInputTest,
+       DumpReadFailurePreservesExistingIndexAndAllowsRetry) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr size_t kDimension = 32;
+  constexpr uint32_t kOldCount = 32;
+  constexpr uint32_t kNewCount = 64;
+
+  struct ResetFaultGuard {
+    ~ResetFaultGuard() {
+      core_interface::testing::buffered_ordinal_read_skip() = 0;
+      core_interface::testing::buffered_ordinal_read_failures() = 0;
+    }
+  } reset_guard;
+
+  auto make_row = [](uint32_t id, float base) {
+    std::array<float, kDimension> row;
+    for (size_t d = 0; d < kDimension; ++d) {
+      row[d] = base + static_cast<float>(id) * 1.5F +
+               static_cast<float>(d) * 0.0625F;
+    }
+    return row;
+  };
+  auto read_file_bytes = [](const fs::path &path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in),
+                       std::istreambuf_iterator<char>());
+  };
+  auto make_query_param = [](IndexType type) -> BaseIndexQueryParam::Pointer {
+    if (type == IndexType::kIVF) {
+      auto qp = std::make_shared<IVFQueryParam>();
+      qp->topk = 5;
+      qp->nprobe = 2;
+      return qp;
+    }
+    auto qp = std::make_shared<DiskAnnQueryParam>();
+    qp->topk = 5;
+    qp->list_size = 16;
+    return qp;
+  };
+  auto verify_queryable = [&](const BaseIndexParam &param, const fs::path &path,
+                              uint32_t count, float base) {
+    auto reader = IndexFactory::CreateAndInitIndex(param);
+    ASSERT_NE(nullptr, reader);
+    ASSERT_EQ(0, reader->open(ailego::FileHelper::PathToUtf8(path),
+                              {bp, false, true}));
+    ASSERT_EQ(count, reader->get_doc_count());
+    for (uint32_t id : {0u, count / 2, count - 1}) {
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, reader->fetch(id, &fetched)) << "doc_id=" << id;
+      const auto row = make_row(id, base);
+      EXPECT_EQ(
+          std::string(reinterpret_cast<const char *>(row.data()), sizeof(row)),
+          std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+      SearchResult result;
+      ASSERT_EQ(0, reader->search(VectorData{DenseVector{row.data()}},
+                                  make_query_param(param.index_type), &result));
+      bool found = false;
+      for (const auto &doc : result.doc_list_) {
+        if (doc.key() == id) found = true;
+      }
+      EXPECT_TRUE(found) << "Missing doc_id " << id;
+    }
+    ASSERT_EQ(0, reader->close());
+  };
+
+  std::vector<std::pair<BaseIndexParam::Pointer, const char *>> specs{
+      {IVFIndexParamBuilder()
+           .with_data_type(DataType::DT_FP32)
+           .with_metric_type(MetricType::kL2sq)
+           .with_dimension(kDimension)
+           .with_n_list(2)
+           .build(),
+       "Begin IVFBuilder::dump"}};
+#if DISKANN_SUPPORTED
+  specs.push_back({DiskAnnIndexParamBuilder()
+                       .with_data_type(DataType::DT_FP32)
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_dimension(kDimension)
+                       .with_max_degree(8)
+                       .with_list_size(16)
+                       .with_pq_chunk_num(4)
+                       .build(),
+                   "Begin DiskAnnBuilder::dump"});
+#endif
+
+  ScopedLogCapture logs;
+  for (bool readonly_parent : {false, true}) {
+#if defined(_WIN32)
+    if (readonly_parent) continue;
+#endif
+    for (size_t i = 0; i < specs.size(); ++i) {
+      const auto &param = *specs[i].first;
+      const char *dump_log = specs[i].second;
+      SCOPED_TRACE(readonly_parent ? "readonly_parent" : "writable_parent");
+      SCOPED_TRACE(static_cast<int>(param.index_type));
+
+      const auto case_dir =
+          directory_ /
+          ("dump_preserve_" + std::to_string(readonly_parent ? 1 : 0) + "_" +
+           std::to_string(i));
+      const auto out_dir = case_dir / "out";
+      const auto tmp_dir = fs::absolute(case_dir / "tmp");
+      ASSERT_TRUE(fs::create_directories(out_dir));
+      ASSERT_TRUE(fs::create_directories(tmp_dir));
+      const auto target_path = out_dir / "index";
+      const auto target_utf8 = ailego::FileHelper::PathToUtf8(target_path);
+
+      // 1. Build and verify an existing queryable index on disk.
+      {
+        auto existing = IndexFactory::CreateAndInitIndex(param);
+        ASSERT_NE(nullptr, existing);
+        ASSERT_EQ(0, existing->open(target_utf8, {bp, true}));
+        for (uint32_t id = 0; id < kOldCount; ++id) {
+          const auto row = make_row(id, 100.0F);
+          ASSERT_EQ(0, existing->add(VectorData{DenseVector{row.data()}}, id));
+        }
+        ASSERT_EQ(0, existing->train());
+        ASSERT_EQ(0, existing->close());
+      }
+      verify_queryable(param, target_path, kOldCount, 100.0F);
+      const std::string original_bytes = read_file_bytes(target_path);
+      ASSERT_FALSE(original_bytes.empty());
+
+      // Optionally lock parent directory (keeping the existing file writable)
+      // to exercise the temp-dir staging + overwrite fallback path.
+      auto saved_perms = fs::status(out_dir).permissions();
+      bool locked_parent = false;
+      const auto unlock_parent = ailego::ScopeGuard::Make([&] {
+        if (locked_parent) {
+          std::error_code ec;
+          fs::permissions(out_dir, saved_perms, ec);
+          EXPECT_FALSE(ec);
+        }
+      });
+#if !defined(_WIN32)
+      const char *prev_tmpdir = std::getenv("TMPDIR");
+      const bool had_tmpdir = prev_tmpdir != nullptr;
+      const std::string saved_tmpdir = had_tmpdir ? prev_tmpdir : "";
+      const auto restore_tmpdir = ailego::ScopeGuard::Make([&] {
+        if (readonly_parent) {
+          EXPECT_EQ(0, had_tmpdir ? setenv("TMPDIR", saved_tmpdir.c_str(), 1)
+                                  : unsetenv("TMPDIR"));
+        }
+      });
+      if (readonly_parent) {
+        fs::permissions(target_path,
+                        fs::perms::owner_read | fs::perms::owner_write);
+        fs::permissions(out_dir, static_cast<fs::perms>(0555));
+        locked_parent = true;
+        std::error_code probe_ec;
+        if (fs::create_directory(out_dir / "perm-probe", probe_ec)) {
+          fs::remove(out_dir / "perm-probe", probe_ec);
+          continue;
+        }
+        ASSERT_EQ(std::errc::permission_denied, probe_ec);
+        ASSERT_EQ(0, setenv("TMPDIR", tmp_dir.c_str(), 1));
+      }
+#endif
+
+      // 2. Build a replacement index targeting the same file path.
+      auto target = IndexFactory::CreateAndInitIndex(param);
+      ASSERT_NE(nullptr, target);
+      ASSERT_EQ(0, target->open(target_utf8, {bp, true}));
+      for (uint32_t id = 0; id < kNewCount; ++id) {
+        const auto row = make_row(id, 1000.0F);
+        ASSERT_EQ(0, target->add(VectorData{DenseVector{row.data()}}, id));
+      }
+
+      // 3. Fail on first row and last row of dump(): existing index file must
+      // stay byte-for-byte intact and queryable; staging must be cleaned up.
+      for (int fail_skip : {0, static_cast<int>(kNewCount - 1)}) {
+        SCOPED_TRACE(fail_skip == 0 ? "first_row_dump_oom"
+                                    : "last_row_dump_oom");
+        logs.clear();
+        core_interface::testing::buffered_ordinal_read_skip() = fail_skip;
+        core_interface::testing::buffered_ordinal_read_failures() = 1;
+        EXPECT_EQ(core::IndexError_NoMemory, target->train());
+        EXPECT_EQ(0, core_interface::testing::buffered_ordinal_read_skip());
+        EXPECT_EQ(0, core_interface::testing::buffered_ordinal_read_failures());
+        EXPECT_FALSE(target->is_trained());
+        EXPECT_TRUE(logs.contains(dump_log));
+
+        EXPECT_EQ(original_bytes, read_file_bytes(target_path));
+        verify_queryable(param, target_path, kOldCount, 100.0F);
+
+        size_t entry_count = 0;
+        for (const auto &entry : fs::directory_iterator(out_dir)) {
+          (void)entry;
+          ++entry_count;
+        }
+        EXPECT_EQ(1u, entry_count);
+        EXPECT_TRUE(fs::is_empty(tmp_dir));
+      }
+
+      // 4. Retry on the same target after budget recovers: publishes new index.
+      ASSERT_EQ(0, target->train());
+      EXPECT_TRUE(target->is_trained());
+      ASSERT_EQ(0, target->close());
+      EXPECT_TRUE(fs::is_empty(tmp_dir));
+
+      verify_queryable(param, target_path, kNewCount, 1000.0F);
+    }
+  }
+}
 
 }  // namespace
 }  // namespace zvec

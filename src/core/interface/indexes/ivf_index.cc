@@ -25,6 +25,7 @@
 #include "utility/utility_params.h"
 #include "buffered_input.h"
 #include "holder_builder.h"
+#include "staged_index_publish.h"
 
 namespace zvec::core_interface {
 
@@ -384,35 +385,27 @@ int IVFIndex::reset_builder() {
 
 int IVFIndex::dump_and_open() {
   if (build_stage_ == BuildStage::kBuilt) {
-    auto dumper = core::IndexFactory::CreateDumper("FileDumper");
-    if (!dumper) {
-      return core::IndexError_NoExist;
-    }
-
-    int ret = dumper->create(file_path_);
+    int ret = PublishDumpedIndex(
+        file_path_, [&](const core::IndexDumper::Pointer &dumper) -> int {
+          int dump_ret = builder_->dump(dumper);
+          if (const int status =
+                  buffered_input_ ? buffered_input_->status() : 0;
+              status != 0) {
+            return status;
+          }
+          if (dump_ret != 0) {
+            return dump_ret;
+          }
+          // Dump converter state (e.g., rotator for INT8+rotate) to dumper
+          if (converter_ && converter_->dump(dumper) != 0) {
+            LOG_ERROR("Failed to dump converter, path: %s", file_path_.c_str());
+            return core::IndexError_Runtime;
+          }
+          return 0;
+        });
     if (ret != 0) {
       return ret;
     }
-    AILEGO_DEFER([&]() {
-      if (dumper) dumper->close();
-    });
-    ret = builder_->dump(dumper);
-    if (const int status = buffered_input_ ? buffered_input_->status() : 0;
-        status != 0)
-      return status;
-    if (ret != 0) {
-      return ret;
-    }
-    // Dump converter state (e.g., rotator for INT8+rotate) to dumper
-    if (converter_ && converter_->dump(dumper) != 0) {
-      LOG_ERROR("Failed to dump converter, path: %s", file_path_.c_str());
-      return core::IndexError_Runtime;
-    }
-    ret = dumper->close();
-    if (ret != 0) {
-      return ret;
-    }
-    dumper.reset();
 
     // Release the full builder state before opening the persisted index.
     // If opening fails, retry only open: the replacement builder is empty.
