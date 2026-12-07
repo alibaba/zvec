@@ -276,8 +276,11 @@ class FtsFieldReader : public std::enable_shared_from_this<FtsFieldReader> {
   std::atomic<bool> bounds_verified_{false};
   // Optional direct-mapped cache of maxima learned by scoring this immutable
   // field. One atomic publishes both the physical skip ordinal and FP32 norm.
+  struct ScoreSlot {
+    std::atomic<uint64_t> value{0};
+  };
   std::once_flag score_cache_once_;
-  std::unique_ptr<std::atomic<uint64_t>[]> score_cache_;
+  std::unique_ptr<ScoreSlot[]> score_cache_;
   size_t score_cache_size_{0};
 };
 

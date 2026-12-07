@@ -456,13 +456,15 @@ Result<FtsContainerReader::Pointer> FtsContainerReader::Open(
     if (!physical || physical->data_size() != section.length) {
       return tl::make_unexpected(Corrupt());
     }
-    const auto suffix = std::string_view(section.name)
-                            .substr(section.name.find_last_of('.') + 1);
+    const auto dot = section.name.rfind('.');
+    const bool doc_lengths =
+        dot != std::string::npos &&
+        section.name.compare(dot, std::string::npos, ".doclen") == 0;
     reader->section_by_name_.emplace(
-        section.name, Section{&section, physical->base_data(),
-                              physical->data_offset() % ailego::kVectorPageSize,
-                              suffix == "doclen" &&
-                                  section.length > ailego::kVectorPageSize});
+        section.name,
+        Section{&section, physical->base_data(),
+                physical->data_offset() % ailego::kVectorPageSize,
+                doc_lengths && section.length > ailego::kVectorPageSize});
     checksum_count += section.length / reader->metadata_.layout_granule +
                       (section.length % reader->metadata_.layout_granule != 0);
   }
@@ -530,6 +532,12 @@ Status FtsContainerReader::refill_window(const Section &section, size_t offset,
       }
     }
     if (window->segment_) {
+      if (length > section.page_remaining(offset)) {
+        // Both pages are already needed. Include the next record without
+        // copying a full native page for a sparse access.
+        length = std::min<uint64_t>(std::min(page, 2 * length),
+                                    section.metadata->length - offset);
+      }
       count_range();
       if (window->segment_->fetch(offset, window->block_.data_, length) !=
           length) {

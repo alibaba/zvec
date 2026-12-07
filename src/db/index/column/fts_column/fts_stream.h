@@ -159,6 +159,11 @@ class FtsSectionWindow {
     return refill(offset, length);
   }
 
+ protected:
+  FtsSectionWindow(FtsSectionWindow &&) = default;
+  FtsSectionWindow &operator=(FtsSectionWindow &&) = default;
+  ~FtsSectionWindow() = default;
+
  private:
   friend class FtsPostingCursor;
   friend class FtsSectionReader;

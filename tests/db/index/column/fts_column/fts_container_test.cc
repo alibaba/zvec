@@ -616,6 +616,26 @@ TEST_F(FtsContainerTest, DocumentLengthWindowsReuseAChargedPageAcrossRecords) {
     EXPECT_FALSE((*other)->read(offset, 17));
   }
   (*reader)->release_window();
+  const auto reads = (*file)->start_read_stats().range_reads;
+  constexpr size_t record_bytes = 532;
+  const size_t cross = boundary + page - 1;
+  for (size_t offset : {cross, cross + record_bytes}) {
+    auto bytes = (*reader)->read(offset, record_bytes);
+    ASSERT_TRUE(bytes);
+    EXPECT_EQ(payload_.substr(offset, record_bytes), *bytes);
+  }
+  EXPECT_EQ(reads + 1, (*file)->read_stats().range_reads);
+  const size_t last_boundary =
+      boundary + (payload_.size() - 1 - boundary) / page * page;
+  const auto from = last_boundary - 1;
+  auto tail = (*reader)->read(from, payload_.size() - from);
+  ASSERT_TRUE(tail);
+  EXPECT_EQ(payload_.substr(from), *tail);
+  auto last = (*reader)->read(payload_.size() - 1, 1);
+  ASSERT_TRUE(last);
+  EXPECT_EQ(payload_.back(), last->front());
+  EXPECT_EQ(reads + 2, (*file)->read_stats().range_reads);
+  (*reader)->release_window();
   ASSERT_TRUE((*other)->read(boundary, 17));
 
   // A straddling record can still use the smaller ordinary range if a

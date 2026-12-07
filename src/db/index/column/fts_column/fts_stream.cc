@@ -391,9 +391,9 @@ Result<std::string_view> FtsSectionWindow::refill(uint64_t offset,
   cache_start_ = offset - std::min(offset, within);
   uint64_t end = offset + length;
   if (container_->paged_queries() && length > page - within) {
-    // A straddling record cannot borrow one native page. Copy just the
-    // requested bytes; rounding both ends can allocate a two-page mapping
-    // for a short record. The next single-page read can borrow its own pin.
+    // A straddling record cannot borrow one native page. Request only its
+    // bytes so the fallback needs no two-page mapping. A doc-length reader
+    // with a charged scratch page can extend its copy from this offset.
     cache_start_ = offset;
   } else {
     const auto tail = (within + length) % page;

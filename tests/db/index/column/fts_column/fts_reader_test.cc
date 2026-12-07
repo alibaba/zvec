@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
+#include <array>
 #include <future>
 #include <map>
 #include <queue>
@@ -598,6 +600,131 @@ TEST_F(FtsReaderTest, EssentialTermSeeksInsideEveryPopulatedWindow) {
   EXPECT_TRUE((*pruned)->status().ok());
   EXPECT_EQ(actual, expected);
   EXPECT_LT((*file)->read_stats().range_reads - before, full_reads);
+}
+
+// A fixed-length posting list that exposes seeks and can fail on the read
+// following its last batch, including when all remaining scores are pruned.
+class BatchTestTerm final : public FtsReadTerm {
+ public:
+  explicit BatchTestTerm(std::vector<uint32_t> docs) : docs_(std::move(docs)) {}
+
+  uint64_t df() const override {
+    return docs_.size();
+  }
+  float max_score(float boost) const override {
+    return 100 * boost;
+  }
+  Result<FtsReadPosting::Ptr> postings() const override {
+    return std::make_unique<Posting>(*this);
+  }
+  Result<FtsReadPosition::Ptr> positions(uint32_t) const override {
+    return tl::make_unexpected(Status::NotSupported("No test positions"));
+  }
+
+  mutable size_t seeks{0};
+  bool fail_at_end{false};
+
+ private:
+  class Posting final : public FtsReadPosting {
+   public:
+    explicit Posting(const BatchTestTerm &term) : term_(term) {
+      ones_.fill(1);
+    }
+    Result<uint32_t> next() override {
+      return next_ == term_.df() ? UINT32_MAX : term_.docs_[next_++];
+    }
+    Result<uint32_t> advance(uint32_t target) override {
+      ++term_.seeks;
+      auto it = std::lower_bound(term_.docs_.begin() + next_, term_.docs_.end(),
+                                 target);
+      next_ = it - term_.docs_.begin();
+      return next();
+    }
+    Result<FtsReadPayload> payload() override {
+      return FtsReadPayload{1, 1};
+    }
+    Result<FtsPostingBatch> next_batch() override {
+      if (next_ == term_.df()) {
+        if (term_.fail_at_end) {
+          return tl::make_unexpected(Status::InternalError("Test tail error"));
+        }
+        return FtsPostingBatch{};
+      }
+      const auto count = static_cast<uint32_t>(
+          std::min<size_t>(ones_.size(), term_.docs_.size() - next_));
+      const auto *docs = term_.docs_.data() + next_;
+      next_ += count;
+      return FtsPostingBatch{count, docs, ones_.data(), ones_.data()};
+    }
+    Result<Bound> bound(uint32_t, float) override {
+      return tl::make_unexpected(Status::NotSupported("No test bounds"));
+    }
+
+   private:
+    const BatchTestTerm &term_;
+    size_t next_{0};
+    std::array<uint32_t, FtsPostingBatch::kCapacity> ones_;
+  };
+  std::vector<uint32_t> docs_;
+};
+
+TEST_F(FtsReaderTest, CompetitiveDriversIncludeBothRareTermsAndValidateTail) {
+  std::vector<uint32_t> docs;
+  for (uint32_t i = 0; i < 10000; ++i) {
+    docs.push_back(i);
+  }
+  auto scorer = std::make_shared<BM25Scorer>();
+  scorer->update_stats(docs.size(), docs.size());
+  auto term = [](std::vector<uint32_t> rows) {
+    return std::make_shared<BatchTestTerm>(std::move(rows));
+  };
+  auto dense = term(std::move(docs));
+  auto left = term({303, 4030, 6002});
+  auto right = term({505, 4030, 6890});
+  auto zero = term({901});
+  auto make = [&] {
+    return CreateBatchDisjunction(
+        {{zero, 0}, {left, 1}, {dense, 0.01f}, {right, 2}}, scorer);
+  };
+  const float threshold = dense->max_score(0.01f);
+  auto full = make();
+  ASSERT_TRUE(full);
+  std::vector<std::pair<uint32_t, float>> expected;
+  for (auto doc = (*full)->next_doc(); doc != UINT32_MAX;
+       doc = (*full)->next_doc()) {
+    if ((*full)->score() > threshold) {
+      expected.emplace_back(doc, (*full)->score());
+    }
+  }
+  ASSERT_TRUE((*full)->status().ok());
+  ASSERT_EQ(5u, expected.size());
+  for (bool fail : {false, true}) {
+    dense->fail_at_end = fail;
+    dense->seeks = 0;
+    auto pruned = make();
+    ASSERT_TRUE(pruned);
+    (*pruned)->set_min_competitive_score(threshold);
+    for (const auto &[doc, score] : expected) {
+      ASSERT_EQ(doc, (*pruned)->next_doc());
+      EXPECT_EQ(score, (*pruned)->score());
+    }
+    EXPECT_GT(dense->seeks, 1u);
+    EXPECT_EQ(UINT32_MAX, (*pruned)->next_doc());
+    EXPECT_EQ(!fail, (*pruned)->status().ok());
+    if (fail) {
+      EXPECT_EQ("Test tail error", (*pruned)->status().message());
+    }
+  }
+  dense->fail_at_end = false;
+  auto conjunction_child = make();
+  ASSERT_TRUE(conjunction_child);
+  (*conjunction_child)->set_min_competitive_score(threshold);
+  ASSERT_EQ(expected.front().first, (*conjunction_child)->next_doc());
+  // An enclosing conjunction can explicitly seek a noncompetitive OR row.
+  EXPECT_EQ(450u, (*conjunction_child)->advance(450));
+  EXPECT_LE((*conjunction_child)->score(), threshold);
+  EXPECT_EQ(expected[1].first, (*conjunction_child)->next_doc());
+  EXPECT_EQ(expected[1].second, (*conjunction_child)->score());
 }
 
 TEST_F(FtsReaderTest, BatchAdvancePreservesTheLandingPostingAndItsScore) {

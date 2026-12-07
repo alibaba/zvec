@@ -183,7 +183,7 @@ Result<FtsFieldReader::Pointer> FtsFieldReader::Open(
 
 FtsFieldReader::~FtsFieldReader() {
   if (score_cache_) {
-    const size_t bytes = score_cache_size_ * sizeof(std::atomic<uint64_t>);
+    const size_t bytes = score_cache_size_ * sizeof(ScoreSlot);
     score_cache_.reset();
     ailego::MemoryLimitPool::get_instance().release_metadata(bytes);
     score_cache_bytes.fetch_sub(bytes, std::memory_order_relaxed);
@@ -192,13 +192,12 @@ FtsFieldReader::~FtsFieldReader() {
 
 void FtsFieldReader::prepare_score_cache() {
   std::call_once(score_cache_once_, [this] {
-    using Slot = std::atomic<uint64_t>;
     auto &pool = ailego::MemoryLimitPool::get_instance();
     const size_t capacity = pool.capacity();
     const size_t limit = std::min<size_t>(64u << 10, capacity / 64);
     const uint64_t records = skips_.size() / format::kPostingSkipBytes;
-    const size_t slots = std::min<uint64_t>(records, limit / sizeof(Slot));
-    const size_t bytes = slots * sizeof(Slot);
+    const size_t slots = std::min<uint64_t>(records, limit / sizeof(ScoreSlot));
+    const size_t bytes = slots * sizeof(ScoreSlot);
     if (bytes == 0) {
       return;
     }
@@ -213,14 +212,11 @@ void FtsFieldReader::prepare_score_cache() {
       score_cache_bytes.fetch_sub(bytes, std::memory_order_relaxed);
       return;
     }
-    score_cache_.reset(new (std::nothrow) Slot[slots]);
+    score_cache_.reset(new (std::nothrow) ScoreSlot[slots]);
     if (!score_cache_) {
       pool.release_metadata(bytes);
       score_cache_bytes.fetch_sub(bytes, std::memory_order_relaxed);
       return;
-    }
-    for (size_t i = 0; i < slots; ++i) {
-      std::atomic_init(&score_cache_[i], uint64_t{0});
     }
     score_cache_size_ = slots;
   });
@@ -661,17 +657,25 @@ Status FtsFieldReader::collect_topk(const FtsDictionaryEntry &term,
       same_norm && !stored_bounds &&
       term.metadata().skips.offset % format::kPostingSkipBytes == 0 &&
       first_skip < UINT32_MAX && cursor.block_count_ <= UINT32_MAX - first_skip;
-  // Reuse the first block's slot as a seen-term tag. A cold or displaced
-  // term pays for one tag, then scores normally until a second visit.
+  // The first slot gates new writes. A different term may have displaced
+  // this tag while leaving useful bounds in the rest of the posting list.
   constexpr uint32_t seen_only = UINT32_MAX;  // A NaN, never a saved maximum.
   bool repeated = false;
+  size_t cacheable_blocks = 0;
+  size_t first_slot = 0;
   if (learn) {
     prepare_score_cache();
     if (score_cache_) {
       const uint64_t tag = (first_skip + 1) << 32;
-      auto &first = score_cache_[first_skip % score_cache_size_];
-      repeated =
-          (first.load(std::memory_order_relaxed) >> 32) == first_skip + 1;
+      first_slot = first_skip % score_cache_size_;
+      auto &first = score_cache_[first_slot].value;
+      const uint64_t previous = first.load(std::memory_order_relaxed);
+      repeated = (previous >> 32) == first_skip + 1;
+      // An empty first slot means we have never learned this term. Otherwise
+      // probe at most one cycle, so a long posting cannot evict its own prefix.
+      if (previous != 0) {
+        cacheable_blocks = score_cache_size_;
+      }
       if (!repeated) {
         first.store(tag | seen_only, std::memory_order_relaxed);
       }
@@ -681,9 +685,13 @@ Status FtsFieldReader::collect_topk(const FtsDictionaryEntry &term,
   for (uint64_t ordinal = 0; ordinal < cursor.block_count_; ++ordinal) {
     const float threshold = out.topk.threshold();
     const uint32_t key = static_cast<uint32_t>(first_skip + ordinal + 1);
-    auto *slot = repeated
-                     ? &score_cache_[(first_skip + ordinal) % score_cache_size_]
-                     : nullptr;
+    std::atomic<uint64_t> *slot = nullptr;
+    if (ordinal < cacheable_blocks) {
+      const size_t index = first_slot + static_cast<size_t>(ordinal);
+      const size_t wrapped =
+          index < cacheable_blocks ? index : index - cacheable_blocks;
+      slot = &score_cache_[wrapped].value;
+    }
     const uint64_t cached = slot ? slot->load(std::memory_order_relaxed) : 0;
     const bool learned = slot && static_cast<uint32_t>(cached >> 32) == key &&
                          static_cast<uint32_t>(cached) != seen_only;
@@ -724,7 +732,7 @@ Status FtsFieldReader::collect_topk(const FtsDictionaryEntry &term,
     if (!batch) {
       return batch.error();
     }
-    const bool fill_cache = slot && !learned;
+    const bool fill_cache = repeated && slot && !learned;
     BM25Scorer::score_payload_batch(fill_cache ? 1.0f : out.weight, batch->tfs,
                                     batch->lengths, batch->count, out.params,
                                     out.avg_dl, scores.data());

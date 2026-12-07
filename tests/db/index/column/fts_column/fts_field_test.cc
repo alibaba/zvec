@@ -1133,6 +1133,49 @@ TEST_F(FtsFieldTest, ReopenedSingleTermLearnsBoundsFromActualDocumentLengths) {
   }
 }
 
+TEST_F(FtsFieldTest, LongPostingKeepsBoundsAfterFirstSlotIsDisplaced) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t capacity = pool.queue_metadata_used() + (128u << 10);
+  ASSERT_EQ(0, pool.init(capacity));
+  const uint32_t slots =
+      static_cast<uint32_t>(std::min<size_t>(64u << 10, capacity / 64) /
+                            sizeof(std::atomic<uint64_t>));
+  const uint32_t short_df = slots * format::kBlockDocs;
+  const uint32_t long_df = short_df + format::kBlockDocs;
+  const uint32_t rows = 2 * long_df;
+  build({{"a", short_df, 1}, {"z", long_df, 1}}, 1, rows);
+  auto file = FtsContainerReader::Open(path_, true);
+  ASSERT_TRUE(file);
+  auto field = FtsFieldReader::Open(*file, 0);
+  ASSERT_TRUE(field);
+  auto shorter = (*field)->lookup("a");
+  auto longer = (*field)->lookup("z");
+  ASSERT_TRUE(shorter && longer);
+  const float avg = static_cast<float>(short_df + long_df) / rows;
+  auto search = [&](const FtsDictionaryEntry &term, uint32_t doc, uint32_t dl) {
+    const auto before = (*file)->start_read_stats().range_reads;
+    FtsTopK top(1);
+    auto status =
+        (*field)->collect_topk(term, {top, nullptr, 1, {}, avg}, 0, rows);
+    EXPECT_TRUE(status.ok());
+    auto hits = top.drain();
+    EXPECT_EQ(1u, hits.size());
+    if (!hits.empty()) {
+      EXPECT_EQ(doc, hits[0].doc_id);
+      EXPECT_EQ(BM25Scorer::score_payload(1, 1, dl, {}, avg), hits[0].score);
+    }
+    return (*file)->read_stats().range_reads - before;
+  };
+  // The extra block has the winning document and maps to the first slot.
+  const auto cold = search(*longer, 2 * short_df, 1);
+  search(*longer, 2 * short_df, 1);
+  EXPECT_LT(search(*longer, 2 * short_df, 1), cold);
+  // Both terms start at the same slot. Displacing only the first tag must
+  // leave the other previously learned bounds usable on this very visit.
+  search(*shorter, 0, 2);
+  EXPECT_LT(search(*longer, 2 * short_df, 1), cold);
+}
+
 TEST_F(FtsFieldTest, LearnedBoundsShareCapacityAcrossOpenReaders) {
   constexpr uint32_t hits = 16384, rows = 2 * hits + 2;
   build({{"a", hits, 1}, {"z", hits, 3}}, 1, rows);
