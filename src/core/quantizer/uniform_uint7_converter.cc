@@ -370,10 +370,6 @@ class UniformUint7Converter : public IndexConverter {
       }
     }
 
-    bool reads_external_source() const override {
-      return HolderReadsExternalSource(front_.get());
-    }
-
    private:
     IndexHolder::Pointer front_{};
     size_t original_dim_{0};

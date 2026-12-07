@@ -75,10 +75,6 @@ class PrefixIndexHolder : public IndexHolder,
     }
   }
 
-  bool reads_external_source() const override {
-    return HolderReadsExternalSource(source_.get());
-  }
-
  private:
   class Iterator : public IndexHolder::Iterator {
    public:

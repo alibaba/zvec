@@ -16,10 +16,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <zvec/core/framework/index_builder.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_holder.h>
-#include <zvec/core/framework/index_provider.h>
 
 namespace zvec {
 namespace core {
@@ -34,13 +32,6 @@ class SequentialIteratorHolder {
 
   virtual int create_sequential_iterator(
       IndexHolder::Iterator::Pointer *iter) = 0;
-
-  // True when reading vectors from this holder still depends on an external
-  // paged file or borrowed merge source (as opposed to materialized in-memory
-  // vectors). Wrappers forward their underlying holder's dependency.
-  virtual bool reads_external_source() const {
-    return false;
-  }
 };
 
 // Internal, optional capability; does not change the public IndexHolder ABI.
@@ -93,30 +84,6 @@ inline int CreateHolderIterator(IndexHolder *holder,
   if (!candidate) return IndexError_Runtime;
   *out = std::move(candidate);
   return 0;
-}
-
-inline bool HolderReadsExternalSource(const IndexHolder *holder) {
-  if (!holder) return false;
-  if (const auto *sequential =
-          dynamic_cast<const SequentialIteratorHolder *>(holder)) {
-    return sequential->reads_external_source();
-  }
-  return dynamic_cast<const IndexProvider *>(holder) != nullptr;
-}
-
-// Internal, optional capability; does not change the public IndexBuilder ABI.
-// Reports whether dump() still reads a paged input or borrowed merge source
-// rather than already-materialized in-memory vectors.
-class DeferredDumpBuilder {
- public:
-  virtual ~DeferredDumpBuilder() = default;
-
-  virtual bool dump_reads_external_source() const = 0;
-};
-
-inline bool BuilderDumpReadsExternalSource(const IndexBuilder *builder) {
-  const auto *deferred = dynamic_cast<const DeferredDumpBuilder *>(builder);
-  return deferred != nullptr && deferred->dump_reads_external_source();
 }
 
 }  // namespace core

@@ -367,43 +367,6 @@ bool StagedPath::supported() {
 #endif
 }
 
-namespace {
-
-bool CreatePrivateStagingDirectory(const fs::path &parent,
-                                   std::string *out_directory,
-                                   std::string *out_path) {
-  static std::atomic<uint64_t> sequence{0};
-  const auto stamp =
-      std::chrono::steady_clock::now().time_since_epoch().count();
-  for (unsigned attempt = 0; attempt != 64; ++attempt) {
-    const auto unique = sequence.fetch_add(1, std::memory_order_relaxed);
-    auto directory = parent / (".zvec-create-" + std::to_string(stamp) + "-" +
-                               std::to_string(unique));
-    auto private_directory = FileHelper::PathToUtf8(directory);
-    auto private_path = FileHelper::PathToUtf8(directory / "data");
-#if defined(_WIN32) || defined(_WIN64)
-    std::error_code error;
-    const bool created = fs::create_directory(directory, error);
-    if (!created && error && error != std::errc::file_exists) {
-      SetFsError(error);
-      return false;
-    }
-#else
-    const bool created = ::mkdir(directory.c_str(), S_IRWXU) == 0;
-    if (!created && errno != EEXIST) return false;
-#endif
-    if (created) {
-      out_directory->swap(private_directory);
-      out_path->swap(private_path);
-      return true;
-    }
-  }
-  SetFsError(std::make_error_code(std::errc::file_exists));
-  return false;
-}
-
-}  // namespace
-
 bool StagedPath::prepare(const std::string &destination) {
   ClearFsError();
   if (!directory_.empty() || !supported()) return false;
@@ -425,25 +388,40 @@ bool StagedPath::prepare(const std::string &destination) {
   auto parent = target.parent_path();
   if (parent.empty()) parent = ".";
   if (!MakePathImpl(parent)) return false;
-  if (!CreatePrivateStagingDirectory(parent, &directory_, &path_)) {
-    return false;
-  }
   destination_ = FileHelper::PathToUtf8(target);
-  return true;
-}
-
-bool StagedPath::prepare_in_directory(const std::string &parent_directory) {
-  ClearFsError();
-  if (!directory_.empty()) return false;
-  const fs::path parent = parent_directory.empty()
-                              ? fs::path(".")
-                              : FileHelper::PathFromUtf8(parent_directory);
-  return CreatePrivateStagingDirectory(parent, &directory_, &path_);
+  static std::atomic<uint64_t> sequence{0};
+  const auto stamp =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  for (unsigned attempt = 0; attempt != 64; ++attempt) {
+    const auto unique = sequence.fetch_add(1, std::memory_order_relaxed);
+    auto directory = parent / (".zvec-create-" + std::to_string(stamp) + "-" +
+                               std::to_string(unique));
+    auto private_directory = FileHelper::PathToUtf8(directory);
+    auto private_path = FileHelper::PathToUtf8(directory / "data");
+#if defined(_WIN32) || defined(_WIN64)
+    std::error_code error;
+    const bool created = fs::create_directory(directory, error);
+    if (!created && error && error != std::errc::file_exists) {
+      SetFsError(error);
+      return false;
+    }
+#else
+    const bool created = ::mkdir(directory.c_str(), S_IRWXU) == 0;
+    if (!created && errno != EEXIST) return false;
+#endif
+    if (created) {
+      directory_.swap(private_directory);
+      path_.swap(private_path);
+      return true;
+    }
+  }
+  SetFsError(std::make_error_code(std::errc::file_exists));
+  return false;
 }
 
 bool StagedPath::publish() {
   ClearFsError();
-  if (path_.empty() || destination_.empty()) return false;
+  if (path_.empty()) return false;
 #if defined(_WIN32) || defined(_WIN64)
   const auto source = FileHelper::PathFromUtf8(path_);
   const auto target = FileHelper::PathFromUtf8(destination_);
@@ -457,12 +435,6 @@ bool StagedPath::publish() {
   SetFsError(std::make_error_code(std::errc::operation_not_supported));
   return false;
 #endif
-}
-
-bool StagedPath::replace(const std::string &destination) {
-  ClearFsError();
-  if (path_.empty() || destination.empty()) return false;
-  return FileHelper::RenameFile(path_.c_str(), destination.c_str());
 }
 
 bool FileHelper::RemoveDirectory(const char *path) {

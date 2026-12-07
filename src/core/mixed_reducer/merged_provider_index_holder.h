@@ -85,9 +85,6 @@ class MergedProviderIndexHolder final : public IndexHolder,
   IndexHolder::Iterator::Pointer create_iterator() override;
   int create_sequential_iterator(
       IndexHolder::Iterator::Pointer *iter) override;
-  bool reads_external_source() const override {
-    return true;
-  }
   int create_ordinal_reader(
       OrdinalAccessHolder::Reader::Pointer *reader) override;
   int retain_stable_data(std::shared_ptr<const void> *lifetime) override;

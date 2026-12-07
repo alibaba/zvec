@@ -22,11 +22,9 @@
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf/ivf_streamer.h"
-#include "utility/ordinal_access_holder.h"
 #include "utility/utility_params.h"
 #include "buffered_input.h"
 #include "holder_builder.h"
-#include "staged_index_publish.h"
 
 namespace zvec::core_interface {
 
@@ -370,14 +368,6 @@ int IVFIndex::train() try {
 }
 
 int IVFIndex::reset_builder() {
-  if (int &remaining = testing::builder_reset_failures(); remaining > 0) {
-    if (int &skip = testing::builder_reset_skip(); skip > 0) {
-      --skip;
-    } else {
-      --remaining;
-      return core::IndexError_NoMemory;
-    }
-  }
   auto next_builder = core::IndexFactory::CreateBuilder("IVFBuilder");
   if (!next_builder) {
     return core::IndexError_NoExist;
@@ -394,30 +384,42 @@ int IVFIndex::reset_builder() {
 
 int IVFIndex::dump_and_open() {
   if (build_stage_ == BuildStage::kBuilt) {
-    const bool dump_reads_external =
-        core::BuilderDumpReadsExternalSource(builder_.get());
-    int ret = PublishDumpedIndex(
-        file_path_, dump_reads_external,
-        [&](const core::IndexDumper::Pointer &dumper) -> int {
-          int dump_ret = builder_->dump(dumper);
-          if (const int status =
-                  buffered_input_ ? buffered_input_->status() : 0;
-              status != 0) {
-            return status;
-          }
-          if (dump_ret != 0) {
-            return dump_ret;
-          }
-          // Dump converter state (e.g., rotator for INT8+rotate) to dumper
-          if (converter_ && converter_->dump(dumper) != 0) {
-            LOG_ERROR("Failed to dump converter, path: %s", file_path_.c_str());
-            return core::IndexError_Runtime;
-          }
-          return 0;
-        });
+    auto dumper = core::IndexFactory::CreateDumper("FileDumper");
+    if (!dumper) {
+      return core::IndexError_NoExist;
+    }
+
+    const bool existed_before_dump =
+        ailego::FileHelper::IsExist(file_path_.c_str());
+    int ret = dumper->create(file_path_);
     if (ret != 0) {
       return ret;
     }
+    AILEGO_DEFER([&]() {
+      if (dumper) {
+        dumper->close();
+        if (!existed_before_dump) {
+          ailego::FileHelper::DeleteFile(file_path_.c_str());
+        }
+      }
+    });
+    ret = builder_->dump(dumper);
+    if (const int status = buffered_input_ ? buffered_input_->status() : 0;
+        status != 0)
+      return status;
+    if (ret != 0) {
+      return ret;
+    }
+    // Dump converter state (e.g., rotator for INT8+rotate) to dumper
+    if (converter_ && converter_->dump(dumper) != 0) {
+      LOG_ERROR("Failed to dump converter, path: %s", file_path_.c_str());
+      return core::IndexError_Runtime;
+    }
+    ret = dumper->close();
+    if (ret != 0) {
+      return ret;
+    }
+    dumper.reset();
 
     // The new index is now published on disk. Advance to kDumped and release
     // the built state immediately; a fresh builder is created only when a
@@ -434,10 +436,6 @@ int IVFIndex::dump_and_open() {
       storage_->close();
     }
   });
-  if (int &remaining = testing::post_publish_open_failures(); remaining > 0) {
-    --remaining;
-    return core::IndexError_NoMemory;
-  }
   int ret = storage_->open(file_path_, false);
   if (ret != 0) {
     LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path_.c_str(),

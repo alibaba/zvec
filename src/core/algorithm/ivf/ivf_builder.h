@@ -24,7 +24,7 @@ namespace core {
 
 /*! IVF Builder
  */
-class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
+class IVFBuilder : public IndexBuilder {
  public:
   //! Constructor
   IVFBuilder();
@@ -63,10 +63,6 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
 
   //! Dump index into file system
   int dump(const IndexDumper::Pointer &dumper) override;
-
-  bool dump_reads_external_source() const override {
-    return state_ == BUILT && dump_reads_external_source_;
-  }
 
   //! Retrieve statistics
   const Stats &stats() const override {
@@ -349,7 +345,6 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
   bool cluster_auto_tuning_{false};
   bool store_original_features_{false};
   bool quantize_by_centroid_{false};
-  bool dump_reads_external_source_{false};
 };
 
 }  // namespace core
