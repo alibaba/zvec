@@ -17,9 +17,10 @@
 #include "block_heap.h"
 #include <algorithm>
 #include <cstddef>
+#include <turbo/isa.h>
 #include "zvec/ailego/internal/platform.h"
 
-#if defined(__AVX2__)
+#if defined(ZVEC_TURBO_HAVE_AVX2)
 #include <immintrin.h>
 #endif
 
@@ -54,7 +55,7 @@ void BlockHeap::push_block(const float *distances, const uint32_t *nodes,
   // Phase 1: collect candidates with dist < current threshold into tmp_.
   if (static_cast<int32_t>(data_.size()) == ef_) {
     const float max_dist = data_.back().second;
-#if defined(__AVX2__)
+#if defined(ZVEC_TURBO_HAVE_AVX2)
     const __m256 threshold_vec = _mm256_set1_ps(max_dist);
     int32_t i = 0;
     for (; i + 8 <= block_size; i += 8) {

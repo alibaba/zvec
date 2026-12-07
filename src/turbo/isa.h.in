@@ -14,11 +14,14 @@
 
 #pragma once
 
-// SearchPool's layout is shared by Turbo and its callers. Only CMake's
-// target probes may select which concrete pool types are available.
-#if defined(ZVEC_BEAM_AVX512) || defined(ZVEC_BEAM_NEON)
-#error "ZVEC_BEAM_AVX512 and ZVEC_BEAM_NEON are defined by Turbo configuration"
+// Compiled kernels, shared by baseline dispatchers, ISA-specific translation
+// units and callers. Check ailego CPU features separately before execution.
+#if defined(ZVEC_TURBO_HAVE_SSE2) || defined(ZVEC_TURBO_HAVE_AVX2) || \
+    defined(ZVEC_TURBO_HAVE_AVX512) || defined(ZVEC_TURBO_HAVE_NEON)
+#error "Turbo ISA availability is defined by the generated configuration"
 #endif
 
-#cmakedefine ZVEC_BEAM_AVX512 1
-#cmakedefine ZVEC_BEAM_NEON 1
+#cmakedefine ZVEC_TURBO_HAVE_SSE2 1
+#cmakedefine ZVEC_TURBO_HAVE_AVX2 1
+#cmakedefine ZVEC_TURBO_HAVE_AVX512 1
+#cmakedefine ZVEC_TURBO_HAVE_NEON 1

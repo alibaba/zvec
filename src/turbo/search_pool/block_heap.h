@@ -33,16 +33,8 @@ namespace turbo {
 // Graph prefetch remains a call-site policy. Callers that need to overlap the
 // current and next neighbor-row fetches can explicitly use pop_with_next().
 //
-// AVX2 requirement
-// ----------------
-// The implementation uses AVX2 intrinsics in push_block for the common case
-// where the pool is full and we need to filter a block of candidates against
-// the current distance threshold. The intrinsics are confined to
-// block_heap.cc and guarded with `#if defined(__AVX2__)`, so this header is
-// always safe to include. Callers MUST gate the invocation of BlockHeap-based
-// code paths on a runtime CpuFeatures::AVX2 check to avoid illegal
-// instructions when running on a low-arch machine with a binary built on a
-// higher-arch host.
+// AVX2 intrinsics stay in block_heap.cc. When the AVX2 kernel is built,
+// callers must check CpuFeatures::supports_avx2_target() before using it.
 struct BlockHeap {
   BlockHeap() = default;
   ~BlockHeap() = default;

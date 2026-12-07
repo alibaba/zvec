@@ -25,15 +25,20 @@ namespace zvec::turbo {
 namespace {
 
 TEST(SearchPool, SelectsAndExecutesPoolAtWindowBoundaries) {
-  const auto &cpu = ailego::internal::CpuFeatures::static_flags_;
-  const auto &fallback =
-      cpu.AVX2 ? typeid(BlockHeap) : typeid(LinearPool<float>);
+  [[maybe_unused]] const auto &cpu =
+      ailego::internal::CpuFeatures::static_flags_;
+#if defined(ZVEC_TURBO_HAVE_AVX2)
+  const auto &fallback = cpu.supports_avx2_target() ? typeid(BlockHeap)
+                                                    : typeid(LinearPool<float>);
+#else
+  const auto &fallback = typeid(LinearPool<float>);
+#endif
   const std::type_info *flat = &fallback;
   const std::type_info *block = &fallback;
   // Both FlatBeam layouts cover windows up to 128. AVX2-only x86 CPUs keep
   // the fallback.
   constexpr size_t max_flat = 128;
-#if defined(ZVEC_BEAM_AVX512)
+#if defined(ZVEC_TURBO_HAVE_AVX512)
   if (cpu.supports_avx512_target()) {
     flat = &typeid(FlatBeam);
     block = &typeid(BlockBeam);
@@ -41,7 +46,7 @@ TEST(SearchPool, SelectsAndExecutesPoolAtWindowBoundaries) {
 #endif
   // Other ARM targets must keep LinearPool even if a build accidentally
   // enables the NEON beams there.
-#if defined(ZVEC_BEAM_NEON) && defined(__APPLE__) && TARGET_OS_OSX
+#if defined(ZVEC_TURBO_HAVE_NEON) && defined(__APPLE__) && TARGET_OS_OSX
   if (cpu.NEON) {
     flat = &typeid(FlatBeamNeon);
     block = &typeid(BlockBeamNeon);

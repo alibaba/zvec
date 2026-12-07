@@ -14,9 +14,11 @@
 
 #pragma once
 
-#include <turbo/search_pool/config.h>
+#include <turbo/isa.h>
+#include <zvec/ailego/internal/platform.h>
 
-#if defined(ZVEC_BEAM_AVX512) || defined(ZVEC_BEAM_NEON)
+#if defined(ZVEC_TURBO_HAVE_AVX512) || \
+    (defined(ZVEC_TURBO_HAVE_NEON) && defined(__APPLE__) && TARGET_OS_OSX)
 
 #include <algorithm>
 #include <cmath>
@@ -27,7 +29,6 @@
 #include <memory>
 #include <utility>
 #include <vector>
-#include <zvec/ailego/internal/platform.h>
 
 // Both kernels map incoming NaNs to +infinity. AVX-512 also pads with NaN.
 #if (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__) || \
@@ -319,4 +320,4 @@ class BlockBeamStorage {
 
 }  // namespace zvec::turbo
 
-#endif  // defined(ZVEC_BEAM_AVX512) || defined(ZVEC_BEAM_NEON)
+#endif  // AVX-512 or macOS NEON

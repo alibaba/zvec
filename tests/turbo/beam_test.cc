@@ -26,7 +26,8 @@
 #include "turbo/search_pool/beam_avx512.h"
 #include "turbo/search_pool/beam_neon.h"
 
-#if defined(ZVEC_BEAM_AVX512) || defined(ZVEC_BEAM_NEON)
+#if defined(ZVEC_TURBO_HAVE_AVX512) || \
+    (defined(ZVEC_TURBO_HAVE_NEON) && defined(__APPLE__) && TARGET_OS_OSX)
 namespace zvec {
 namespace turbo {
 namespace {
@@ -215,7 +216,7 @@ constexpr std::initializer_list<int> kFlatCapacities = {
     32, 33, 47, 48, 49, 63, 64, 65, 100, 127, 128, 2};
 constexpr std::initializer_list<int> kBlockCapacities = {0,    16,   65,   129,
                                                          1023, 1024, 4096, 2};
-#if defined(ZVEC_BEAM_AVX512)
+#if defined(ZVEC_TURBO_HAVE_AVX512)
 TEST(Beam, Flat) {
   if (!CpuFeatures::static_flags_.supports_avx512_target()) GTEST_SKIP();
   check_simd_pool<FlatBeam>(kFlatCapacities);
@@ -228,7 +229,7 @@ TEST(Beam, Block) {
 #endif
 
 
-#if defined(ZVEC_BEAM_NEON)
+#if defined(ZVEC_TURBO_HAVE_NEON) && defined(__APPLE__) && TARGET_OS_OSX
 TEST(Beam, FlatNeon) {
   if (!CpuFeatures::static_flags_.NEON) GTEST_SKIP();
   check_simd_pool<FlatBeamNeon>(kFlatCapacities);

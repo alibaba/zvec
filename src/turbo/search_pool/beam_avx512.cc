@@ -14,7 +14,7 @@
 
 #include "beam_avx512.h"
 
-#if defined(ZVEC_BEAM_AVX512)
+#if defined(ZVEC_TURBO_HAVE_AVX512)
 #include <immintrin.h>
 
 namespace zvec::turbo {
@@ -349,4 +349,4 @@ int32_t BlockBeam::push_packets(const float *scores, const uint32_t *ids,
 }
 
 }  // namespace zvec::turbo
-#endif  // ZVEC_BEAM_AVX512
+#endif  // ZVEC_TURBO_HAVE_AVX512

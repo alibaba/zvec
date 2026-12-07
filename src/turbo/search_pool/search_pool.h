@@ -19,6 +19,7 @@
 #include <utility>
 #include <variant>
 #include <ailego/internal/cpu_features.h>
+#include <turbo/isa.h>
 #include "beam_avx512.h"
 #include "beam_neon.h"
 #include "block_heap.h"
@@ -31,8 +32,9 @@ namespace zvec::turbo {
 class SearchPool {
  public:
   void reset(size_t capacity, int32_t block_size) {
-    const auto &cpu = ailego::internal::CpuFeatures::static_flags_;
-#if defined(ZVEC_BEAM_AVX512)
+    [[maybe_unused]] const auto &cpu =
+        ailego::internal::CpuFeatures::static_flags_;
+#if defined(ZVEC_TURBO_HAVE_AVX512)
     if (capacity && capacity <= BlockBeam::kMaxCapacity &&
         cpu.supports_avx512_target()) {
       if (capacity <= FlatBeam::kMaxCapacity) {
@@ -41,7 +43,7 @@ class SearchPool {
       return prepare<BlockBeam>(capacity, block_size);
     }
 #endif
-#if defined(ZVEC_BEAM_NEON)
+#if defined(ZVEC_TURBO_HAVE_NEON) && defined(__APPLE__) && TARGET_OS_OSX
     if (capacity && capacity <= BlockBeamNeon::kMaxCapacity && cpu.NEON) {
       if (capacity <= FlatBeamNeon::kMaxCapacity) {
         return prepare<FlatBeamNeon>(capacity, block_size);
@@ -49,9 +51,11 @@ class SearchPool {
       return prepare<BlockBeamNeon>(capacity, block_size);
     }
 #endif
-    if (cpu.AVX2) {
+#if defined(ZVEC_TURBO_HAVE_AVX2)
+    if (cpu.supports_avx2_target()) {
       return prepare<BlockHeap>(capacity, block_size);
     }
+#endif
     prepare<LinearPool<float>>(capacity, block_size);
   }
 
@@ -74,15 +78,18 @@ class SearchPool {
     pool->reset(static_cast<int32_t>(capacity), block_size);
   }
 
-  std::variant<LinearPool<float>,
-#if defined(ZVEC_BEAM_AVX512)
-               FlatBeam, BlockBeam,
+  std::variant<
+#if defined(ZVEC_TURBO_HAVE_AVX512)
+      FlatBeam, BlockBeam,
 #endif
-#if defined(ZVEC_BEAM_NEON)
-               FlatBeamNeon, BlockBeamNeon,
+#if defined(ZVEC_TURBO_HAVE_NEON) && defined(__APPLE__) && TARGET_OS_OSX
+      FlatBeamNeon, BlockBeamNeon,
 #endif
-               BlockHeap>
-      pool_;
+#if defined(ZVEC_TURBO_HAVE_AVX2)
+      BlockHeap,
+#endif
+      LinearPool<float>>
+      pool_{std::in_place_type<LinearPool<float>>};
 };
 
 // Only scalar insertion exposes intermediate cursor rewinds. Batch kernels

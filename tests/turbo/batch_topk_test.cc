@@ -11,7 +11,6 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-#include <zvec/turbo/batch_topk.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -30,7 +29,10 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include <ailego/internal/cpu_features.h>
 #include <gtest/gtest.h>
+#include <turbo/isa.h>
+#include <zvec/turbo/batch_topk.h>
 #include "topk/batch_topk_internal.h"
 
 namespace zvec {
@@ -370,6 +372,28 @@ TEST(BatchTopK, DuplicateIdsRemainIndependentCandidateOccurrences) {
     std::sort(actual.begin(), actual.end());
     EXPECT_EQ(expected, actual);
   }
+}
+
+// A missing kernel must not silently turn the per-ISA oracle tests into
+// scalar-only tests on a machine that supports the compiled SIMD kernels.
+TEST(BatchTopK, DispatchUsesBestCompiledIsaSupportedByCpu) {
+  using internal::Isa;
+  [[maybe_unused]] const auto &cpu =
+      zvec::ailego::internal::CpuFeatures::static_flags_;
+  Isa expected = Isa::kScalar;
+#if defined(ZVEC_TURBO_HAVE_NEON)
+  if (cpu.NEON) expected = Isa::kNEON;
+#endif
+#if defined(ZVEC_TURBO_HAVE_SSE2)
+  if (cpu.SSE2) expected = Isa::kSSE2;
+#endif
+#if defined(ZVEC_TURBO_HAVE_AVX2)
+  if (cpu.supports_avx2_target()) expected = Isa::kAVX2;
+#endif
+#if defined(ZVEC_TURBO_HAVE_AVX512)
+  if (cpu.supports_avx512_target()) expected = Isa::kAVX512;
+#endif
+  EXPECT_EQ(expected, internal::RuntimeIsa());
 }
 
 TEST(BatchTopK, AvailableIsaAndBothPoliciesMatchTheSameOracle) {

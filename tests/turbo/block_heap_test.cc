@@ -18,16 +18,17 @@
 #include <vector>
 #include <ailego/internal/cpu_features.h>
 #include <gtest/gtest.h>
+#include <turbo/isa.h>
 
 using zvec::turbo::BlockHeap;
 
 class BlockHeapTest : public ::testing::Test {
  protected:
   void SetUp() override {
-#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || \
-    defined(_M_IX86)
-    if (!zvec::ailego::internal::CpuFeatures::static_flags_.AVX2) {
-      GTEST_SKIP() << "Direct BlockHeap tests require AVX2 on x86";
+#if defined(ZVEC_TURBO_HAVE_AVX2)
+    if (!zvec::ailego::internal::CpuFeatures::static_flags_
+             .supports_avx2_target()) {
+      GTEST_SKIP() << "This BlockHeap build requires AVX2";
     }
 #endif
   }

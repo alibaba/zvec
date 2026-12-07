@@ -14,7 +14,7 @@
 
 #include "batch_topk_internal.h"
 
-#if defined(AILEGO_ARM64_NEON)
+#if defined(ZVEC_TURBO_HAVE_NEON)
 namespace zvec {
 namespace turbo {
 namespace batch_topk_internal {

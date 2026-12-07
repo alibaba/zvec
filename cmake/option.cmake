@@ -58,11 +58,9 @@ include(CheckCCompilerFlag)
 include(CheckCXXCompilerFlag)
 include(CheckCXXSourceCompiles)
 
-# Configure one runtime-dispatched kernel in the target's source directory.
-# The probe must match the kernel's feature guard; accepting a compiler flag
-# alone does not establish that the implementation was compiled.
-function(configure_simd_kernel source dispatcher flags probe definition)
-  string(REPLACE ";" " " _flags "${flags}")
+# Check both compiler flags and the kernel's feature guard. Multiple kernels
+# can share the result without depending on each other's source properties.
+function(check_simd_kernel _flags probe definition)
   list(APPEND CMAKE_REQUIRED_INCLUDES "${PROJECT_ROOT_DIR}/src/include")
   string(SHA256 _signature
     "${CMAKE_CXX_COMPILER}|${CMAKE_CXX_COMPILER_VERSION}|${CMAKE_CXX_COMPILER_TARGET}|${CMAKE_SYSTEM_NAME}|${CMAKE_SYSTEM_PROCESSOR}|${CMAKE_OSX_ARCHITECTURES}|${CMAKE_SYSROOT}|${CMAKE_OSX_SYSROOT}|${CMAKE_CXX_STANDARD}|${CMAKE_CXX_FLAGS}|${CMAKE_CXX_FLAGS_DEBUG}|${CMAKE_CXX_FLAGS_RELEASE}|${CMAKE_CXX_FLAGS_RELWITHDEBINFO}|${CMAKE_CXX_FLAGS_MINSIZEREL}|${CMAKE_TRY_COMPILE_CONFIGURATION}|${CMAKE_TRY_COMPILE_TARGET_TYPE}|${CMAKE_REQUIRED_FLAGS}|${CMAKE_REQUIRED_DEFINITIONS}|${CMAKE_REQUIRED_INCLUDES}|${CMAKE_REQUIRED_LIBRARIES}|${CMAKE_REQUIRED_LINK_OPTIONS}|${_flags}|${probe}")
@@ -79,6 +77,12 @@ function(configure_simd_kernel source dispatcher flags probe definition)
   else()
     set(${definition} FALSE CACHE INTERNAL "SIMD kernel unavailable" FORCE)
   endif()
+endfunction()
+
+# Configure one runtime-dispatched kernel in the target's source directory.
+function(configure_simd_kernel source dispatcher flags probe definition)
+  string(REPLACE ";" " " _flags "${flags}")
+  check_simd_kernel("${_flags}" "${probe}" "${definition}")
 
   # Repeated calls must neither duplicate HAVE macros nor retain a failed one.
   get_source_file_property(_definitions "${dispatcher}" COMPILE_DEFINITIONS)
