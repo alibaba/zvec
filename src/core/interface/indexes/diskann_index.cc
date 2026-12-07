@@ -144,8 +144,10 @@ int DiskAnnIndex::open(const std::string &file_path,
     return core::IndexError_Runtime;
   }
   if (is_open_) return core::IndexError_NoReady;
-  if (const int ret = restore_build_pipeline(param_); ret != 0) return ret;
-  if (storage_ && streamer_) {
+  bool restored = false;
+  if (const int ret = restore_build_pipeline(param_, &restored); ret != 0)
+    return ret;
+  if (!restored && storage_ && streamer_) {
     const auto &meta = converter_ ? converter_->meta() : proxima_index_meta_;
     // A completed build releases its converter. A new database needs the
     // original input conversion and fresh builder/streamer state again.
@@ -444,11 +446,22 @@ int DiskAnnIndex::merge(const std::vector<Index::Pointer> &indexes,
                         const MergeOptions &options) try {
   if (indexes.empty()) return 0;
   if (is_trained_) return core::IndexError_Unsupported;
+  auto previous_builder = std::move(builder_);
+  const auto previous_stage = build_stage_;
+  bool committed = false;
+  AILEGO_DEFER([&] {
+    if (!committed) {
+      builder_ = std::move(previous_builder);
+      build_stage_ = previous_stage;
+    }
+  });
   int ret = reset_builder();
   if (ret != 0) return ret;
   build_stage_ = BuildStage::kCollecting;
   ret = Index::merge(indexes, filter, options);
   if (ret != 0) return ret;
+  committed = true;
+  previous_builder.reset();
   build_stage_ = BuildStage::kBuilt;
   holder_.reset();
   // The merge reads its supplied sources. Retain accepted direct input

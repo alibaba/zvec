@@ -256,13 +256,14 @@ int MergedProviderIndexHolder::prepare_ordinal_map() {
     auto map = std::make_shared<OrdinalMap>();
     const int ret = build_ordinal_map(*map);
     if (ret != 0 || canceled()) {
-      set_status(ret != 0 ? ret : IndexError_Canceled);
-      return status();
+      const int error = ret != 0 ? ret : IndexError_Canceled;
+      if (error != IndexError_NoMemory) set_status(error);
+      return error;
     }
     ordinal_map_ = std::move(map);
     return 0;
   } catch (const std::bad_alloc &) {
-    set_status(IndexError_NoMemory);
+    return IndexError_NoMemory;
   } catch (const std::exception &) {
     set_status(IndexError_Runtime);
   }
@@ -402,19 +403,23 @@ int MergedProviderIndexHolder::create_ordinal_reader(
   }
   int ret = prepare_ordinal_map();
   if (ret != 0) {
-    set_status(ret);
+    if (ret != IndexError_NoMemory) set_status(ret);
     return ret;
   }
-  std::unique_ptr<OrdinalReader> result(new (std::nothrow)
-                                            OrdinalReader(this, ordinal_map_));
+  std::shared_ptr<const OrdinalMap> map;
+  {
+    std::lock_guard<std::mutex> lock(ordinal_mutex_);
+    map = ordinal_map_;
+  }
+  std::unique_ptr<OrdinalReader> result(
+      new (std::nothrow) OrdinalReader(this, std::move(map)));
   if (!result) {
     return IndexError_NoMemory;
   }
   *reader = std::move(result);
   return 0;
 } catch (const std::bad_alloc &) {
-  set_status(IndexError_NoMemory);
-  return status();
+  return IndexError_NoMemory;
 } catch (const std::exception &) {
   set_status(IndexError_Runtime);
   return status();

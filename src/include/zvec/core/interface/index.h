@@ -299,11 +299,15 @@ class ZVEC_CORE_API Index {
   // Reinitialize after abandoning a build or cleaning up the
   // dedicated IVF RaBitQ streamer.
   template <typename Param>
-  int restore_build_pipeline(const Param &param) {
+  int restore_build_pipeline(const Param &param, bool *restored = nullptr) {
+    if (restored) *restored = false;
     if (!restore_before_open_) return 0;
     const Param config(param);
     const int ret = reset_build_pipeline(config);
-    if (ret == 0) restore_before_open_ = false;
+    if (ret == 0) {
+      restore_before_open_ = false;
+      if (restored) *restored = true;
+    }
     return ret;
   }
 

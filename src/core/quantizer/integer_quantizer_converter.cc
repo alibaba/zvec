@@ -238,11 +238,14 @@ class IntegerQuantizerConverter : public IndexConverter {
         float min = std::numeric_limits<float>::max();
         for (; iter->is_valid(); iter->next()) {
           const float *vec = reinterpret_cast<const float *>(iter->data());
+          if (int status = iter->status(); status != 0) return status;
+          if (!vec) return IndexError_ReadData;
           for (size_t i = 0; i < meta_.dimension(); ++i) {
             max = std::max(max, vec[i]);
             min = std::min(min, vec[i]);
           }
         }
+        if (int status = iter->status(); status != 0) return status;
         quantizer_->set_max(max);
         quantizer_->set_min(min);
 
@@ -252,11 +255,16 @@ class IntegerQuantizerConverter : public IndexConverter {
           LOG_ERROR("Failed to create iterator of holder");
           return IndexError_Runtime;
         }
+        size_t trained_count = 0;
         for (; iter->is_valid(); iter->next()) {
-          (*stats_.mutable_trained_count())++;
-          quantizer_->feed(reinterpret_cast<const float *>(iter->data()),
-                           meta_.dimension());
+          const float *vec = reinterpret_cast<const float *>(iter->data());
+          if (int status = iter->status(); status != 0) return status;
+          if (!vec) return IndexError_ReadData;
+          quantizer_->feed(vec, meta_.dimension());
+          ++trained_count;
         }
+        if (int status = iter->status(); status != 0) return status;
+        *stats_.mutable_trained_count() += trained_count;
       }
     } else {
       //! step1: compute max/min value
@@ -270,12 +278,15 @@ class IntegerQuantizerConverter : public IndexConverter {
       float min = std::numeric_limits<float>::max();
       for (; iter->is_valid(); iter->next()) {
         const float *vec = reinterpret_cast<const float *>(iter->data());
+        if (int status = iter->status(); status != 0) return status;
+        if (!vec) return IndexError_ReadData;
         for (size_t i = 0; i < meta_.dimension(); ++i) {
           max = std::max(max, vec[i]);
           min = std::min(min, vec[i]);
           features.emplace_back(vec[i]);
         }
       }
+      if (int status = iter->status(); status != 0) return status;
       quantizer_->set_max(max);
       quantizer_->set_min(min);
 

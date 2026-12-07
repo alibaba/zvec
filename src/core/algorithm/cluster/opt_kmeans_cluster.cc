@@ -157,11 +157,21 @@ class OptKmeansAlgorithm : public IndexCluster {
         if (loaded == count) {
           return IndexError_InvalidArgument;
         }
-        int ret = append(iter->data());
+        const void *data = iter->data();
+        if (int status = iter->status(); status != 0) {
+          return status;
+        }
+        if (!data) {
+          return IndexError_ReadData;
+        }
+        int ret = append(data);
         if (ret != 0) {
           return ret;
         }
         ++loaded;
+      }
+      if (int status = iter->status(); status != 0) {
+        return status;
       }
       return loaded == count ? 0 : IndexError_InvalidArgument;
     }

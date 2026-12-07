@@ -136,9 +136,15 @@ int IVFRabitqIndex::open(const std::string &file_path,
   if (!storage_options.create_new) {
     ret = storage->open(next_path, false);
     if (ret != 0) return ret;
-    if (!streamer_) return core::IndexError_NoReady;
-    ret = streamer_->open(storage);
+    auto streamer = std::make_shared<core::IvfRabitqStreamer>();
+    ret = streamer->init(proxima_index_meta_, proxima_index_params_);
     if (ret != 0) return ret;
+    ret = streamer->open(storage);
+    if (ret != 0) {
+      streamer->close();
+      return ret;
+    }
+    streamer_ = std::move(streamer);
     is_trained_ = true;
   } else {
     if (buffered) {
@@ -315,11 +321,22 @@ int IVFRabitqIndex::merge(const std::vector<Index::Pointer> &indexes,
   if (indexes.empty()) return 0;
   if (is_trained_) return core::IndexError_Unsupported;
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
+  auto previous_builder = std::move(builder_);
+  const auto previous_stage = build_stage_;
+  bool committed = false;
+  AILEGO_DEFER([&] {
+    if (!committed) {
+      builder_ = std::move(previous_builder);
+      build_stage_ = previous_stage;
+    }
+  });
   int ret = reset_builder();
   if (ret != 0) return ret;
   build_stage_ = BuildStage::kCollecting;
   ret = Index::merge(indexes, filter, options);
   if (ret != 0) return ret;
+  committed = true;
+  previous_builder.reset();
   is_trained_ = false;
   build_stage_ = BuildStage::kBuilt;
   holder_.reset();

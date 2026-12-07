@@ -88,15 +88,22 @@ int BuildIvfRabitqData(const std::shared_ptr<IvfRabitqReformer> &reformer,
       return IndexError_Mismatch;
     }
     auto iter = holder->create_iterator();
-    while (iter && iter->is_valid()) {
+    if (!iter) {
+      LOG_ERROR("Failed to create iterator of holder");
+      return IndexError_Runtime;
+    }
+    while (iter->is_valid()) {
+      const uint64_t key = iter->key();
+      const auto *data = static_cast<const float *>(iter->data());
+      if (int status = iter->status(); status != 0) return status;
+      if (!data) return IndexError_ReadData;
       IvfRabitqVectorEntry entry;
-      entry.key = iter->key();
-      entry.owned_data.assign(
-          static_cast<const float *>(iter->data()),
-          static_cast<const float *>(iter->data()) + dimension);
+      entry.key = key;
+      entry.owned_data.assign(data, data + dimension);
       all_vectors.push_back(std::move(entry));
       iter->next();
     }
+    if (int status = iter->status(); status != 0) return status;
   }
 
   all_vectors.reserve(all_vectors.size() + extra_vectors.size());

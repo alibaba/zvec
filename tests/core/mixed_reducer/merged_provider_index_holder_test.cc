@@ -1044,6 +1044,14 @@ TEST(MergedProviderIndexHolderTest, MipsRejectsFailedVectorReads) {
   CheckConverterRejectsFailedVectorReads("MipsConverter", "InnerProduct");
 }
 
+TEST(MergedProviderIndexHolderTest, IntegerQuantizersRejectFailedVectorReads) {
+  for (const char *name :
+       {"Int8QuantizerConverter", "Int4QuantizerConverter"}) {
+    SCOPED_TRACE(name);
+    CheckConverterRejectsFailedVectorReads(name);
+  }
+}
+
 TEST(MergedProviderIndexHolderTest, FiltersRewritesIdsAndSupportsMultiPass) {
   auto lifetime = std::make_shared<ProviderLifetimeStats>();
   auto first = MakeStreamer({{0, 10.0f}, {1, 11.0f}}, lifetime);
@@ -1189,7 +1197,21 @@ TEST(MergedProviderIndexHolderTest, OrdinalMapAdmissionRejectsOverBudgetKeys) {
   reader.reset();
   EXPECT_EQ(IndexError_NoMemory, sparse_holder.create_ordinal_reader(&reader));
   EXPECT_EQ(nullptr, reader);
+  EXPECT_EQ(0, sparse_holder.status());
   EXPECT_EQ(1u, lifetime->created_count);
+
+  // Transient admission failure must not permanently poison ordinal reader
+  // creation once memory is released.
+  filler = {};
+  ASSERT_EQ(0, sparse_holder.create_ordinal_reader(&reader));
+  ASSERT_NE(nullptr, reader);
+  key = 0;
+  data = nullptr;
+  ASSERT_EQ(0, reader->read(kCount - 1, &key, &data));
+  ASSERT_NE(nullptr, data);
+  EXPECT_EQ(kCount - 1, key);
+  EXPECT_FLOAT_EQ(static_cast<float>(kCount - 1),
+                  static_cast<const float *>(data)[0]);
 }
 
 TEST(MergedProviderIndexHolderTest, OrdinalReadsReleaseBlocksBeforeNextRead) {

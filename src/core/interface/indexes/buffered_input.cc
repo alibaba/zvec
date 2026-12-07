@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <utility>
 #include <vector>
 #include <zvec/ailego/buffer/budgeted_allocator.h>
@@ -59,6 +60,7 @@ struct BufferedInput::State {
   using Entry = std::pair<uint32_t, size_t>;
   using Map = std::map<uint32_t, size_t, std::less<uint32_t>,
                        InputAllocator<std::pair<const uint32_t, size_t>>>;
+  mutable std::mutex mutex;
   core::IndexQueryMeta meta;
   std::string prefix;
   core::TemporaryBufferStorage::Pointer file;
@@ -69,6 +71,7 @@ struct BufferedInput::State {
   size_t allocated_slots{0};
   size_t spare{std::numeric_limits<size_t>::max()};
   bool prepared{false};
+  std::atomic<size_t> doc_count{0};
   std::atomic<int> read_status{0};
 
   int fail_read(int error) {
@@ -104,10 +107,13 @@ BufferedInput::~BufferedInput() = default;
 int BufferedInput::add(uint32_t key, const void *data) {
   auto &s = *state_;
   if (!data || element_size() == 0) return core::IndexError_InvalidArgument;
+  std::lock_guard<std::mutex> lock(s.mutex);
   try {
     if (!s.file) {
-      int ret = core::TemporaryBufferStorage::CreateEmpty(s.prefix, &s.file);
-      if (ret == core::IndexError_OpenFile) {
+      bool directory_unwritable = false;
+      int ret = core::TemporaryBufferStorage::CreateEmpty(
+          s.prefix, &s.file, &directory_unwritable);
+      if (ret == core::IndexError_OpenFile && directory_unwritable) {
         // An existing output file may be writable in a read-only directory.
         std::error_code error;
         const auto directory = std::filesystem::temp_directory_path(error);
@@ -160,6 +166,9 @@ int BufferedInput::add(uint32_t key, const void *data) {
     s.spare = inserted.second ? std::numeric_limits<size_t>::max() : old;
     s.prepared = false;
     InputVector<State::Entry>().swap(s.ordinals);
+    if (inserted.second) {
+      s.doc_count.store(s.slots.size(), std::memory_order_release);
+    }
     return 0;
   } catch (const std::bad_alloc &) {
     return core::IndexError_NoMemory;
@@ -180,6 +189,7 @@ int BufferedInput::fetch(uint32_t key,
                          ailego::BudgetedStringBuffer *out) const {
   if (!out) return core::IndexError_InvalidArgument;
   const auto &s = *state_;
+  std::lock_guard<std::mutex> lock(s.mutex);
   const auto it = s.slots.find(key);
   if (it == s.slots.end()) {
     return s.slots.empty() || key > s.slots.rbegin()->first
@@ -205,11 +215,20 @@ int BufferedInput::fetch(uint32_t key,
 int BufferedInput::prepare() {
   auto &s = *state_;
   reset_status();
-  if (s.prepared) return 0;
+  core::TemporaryBufferStorage::Pointer file;
+  {
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.prepared) return 0;
+    file = s.file;
+  }
   // Make ingestion pages reclaimable before competing with training scratch.
   // A failed flush leaves the accepted documents available for retry.
-  const int ret = flush();
-  if (ret != 0) return ret;
+  if (file) {
+    const int ret = file->flush();
+    if (ret != 0) return ret;
+  }
+  std::lock_guard<std::mutex> lock(s.mutex);
+  if (s.prepared) return 0;
   try {
     InputVector<State::Entry> next;
     next.reserve(s.slots.size());
@@ -232,10 +251,16 @@ void BufferedInput::reset_status() {
 }
 
 int BufferedInput::flush() {
-  return state_->file ? state_->file->flush() : 0;
+  core::TemporaryBufferStorage::Pointer file;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    file = state_->file;
+  }
+  return file ? file->flush() : 0;
 }
 void BufferedInput::clear() {
   auto &s = *state_;
+  std::lock_guard<std::mutex> lock(s.mutex);
   InputVector<State::Entry>().swap(s.ordinals);
   State::Map().swap(s.slots);
   InputVector<core::IndexStorage::Segment::Pointer>().swap(s.segments);
@@ -243,10 +268,11 @@ void BufferedInput::clear() {
   s.allocated_slots = 0;
   s.spare = std::numeric_limits<size_t>::max();
   s.prepared = false;
+  s.doc_count.store(0, std::memory_order_release);
   reset_status();
 }
 size_t BufferedInput::count() const {
-  return state_->slots.size();
+  return state_->doc_count.load(std::memory_order_acquire);
 }
 size_t BufferedInput::dimension() const {
   return state_->meta.dimension();

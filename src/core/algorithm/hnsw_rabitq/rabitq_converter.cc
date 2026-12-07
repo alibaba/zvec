@@ -152,8 +152,12 @@ int RabitqConverter::train(IndexHolder::Pointer holder,
     return IndexError_Runtime;
   }
   for (; iter->is_valid(); iter->next()) {
-    sampler->emplace(iter->data());
+    const void *data = iter->data();
+    if (int status = iter->status(); status != 0) return status;
+    if (!data) return IndexError_ReadData;
+    sampler->emplace(data);
   }
+  if (int status = iter->status(); status != 0) return status;
 
   // Holder is not needed, cleanup it.
   holder.reset();

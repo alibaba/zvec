@@ -303,6 +303,23 @@ TEST_F(StratifiedTrainerInputTest, InvalidRatiosDoNotConsumeInput) {
   EXPECT_EQ(0u, calls.mount_calls);
 }
 
+TEST_F(StratifiedTrainerInputTest, OptKmeansHolderClusterPropagatesReadErrors) {
+  IndexMeta meta(IndexMeta::DT_FP32, 1);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  ailego::Params params;
+  params.set(STRATIFIED_TRAINER_CLUSTER_COUNT, "2");
+  params.set(STRATIFIED_TRAINER_CLASS_NAME, "OptKmeansCluster");
+  for (size_t failed_row : {0u, 15u}) {
+    SCOPED_TRACE(failed_row);
+    auto trainer = IndexFactory::CreateTrainer("StratifiedClusterTrainer");
+    ASSERT_NE(nullptr, trainer);
+    ASSERT_EQ(0, trainer->init(meta, params));
+    auto holder = std::make_shared<TrainerTestHolder>();
+    holder->failed_row = failed_row;
+    EXPECT_EQ(IndexError_ReadData, trainer->train(threads, holder));
+  }
+}
+
 }  // namespace
 }  // namespace core
 }  // namespace zvec

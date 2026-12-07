@@ -555,8 +555,18 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
     LOG_ERROR("Cannot merge into a trained IVF index; use a new target");
     return core::IndexError_Unsupported;
   }
-  // A new merge (including a retry) rebuilds from its explicit inputs. Do not
-  // reuse a partially trained builder or silently resume different inputs.
+  // A new merge (including a retry) rebuilds from its explicit inputs. Keep any
+  // previously built output intact if the replacement merge fails before build
+  // completes.
+  auto previous_builder = std::move(builder_);
+  const auto previous_stage = build_stage_;
+  bool committed = false;
+  AILEGO_DEFER([&] {
+    if (!committed) {
+      builder_ = std::move(previous_builder);
+      build_stage_ = previous_stage;
+    }
+  });
   int ret = reset_builder();
   if (ret != 0) {
     return ret;
@@ -566,6 +576,8 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
   if (pre_ret != 0) {
     return pre_ret;
   }
+  committed = true;
+  previous_builder.reset();
   build_stage_ = BuildStage::kBuilt;
   holder_.reset();
   if (buffered_input_) buffered_input_->reset_status();
