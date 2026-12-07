@@ -15,17 +15,22 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
+#include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/interface/index.h>
 #include <zvec/core/interface/index_factory.h>
@@ -1608,6 +1613,77 @@ TEST_F(SharedBuildInputTest, MergeSequentialIteratorNoMemoryPropagatesAndRetries
 #endif
 }
 
+class ScopedLogCapture {
+ public:
+  ScopedLogCapture() : logger_(std::make_shared<CaptureLogger>()) {
+    previous_level_ = ailego::Logger::LEVEL_DEBUG;
+    while (previous_level_ < ailego::Logger::LEVEL_FATAL &&
+           !ailego::LoggerBroker::IsLevelEnabled(previous_level_)) {
+      ++previous_level_;
+    }
+    previous_ = ailego::LoggerBroker::Register(logger_);
+    ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
+  }
+
+  ~ScopedLogCapture() {
+    ailego::LoggerBroker::SetLevel(previous_level_);
+    ailego::LoggerBroker::Register(std::move(previous_));
+  }
+
+  void clear() {
+    logger_->clear();
+  }
+
+  bool contains(std::string_view needle) const {
+    return logger_->contains(needle);
+  }
+
+ private:
+  class CaptureLogger : public ailego::Logger {
+   public:
+    int init(const ailego::Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    void log(int, const char *, int, const char *format,
+             va_list args) override {
+      char buf[512];
+      va_list copy;
+      va_copy(copy, args);
+      const int n = std::vsnprintf(buf, sizeof(buf), format, copy);
+      va_end(copy);
+      std::lock_guard<std::mutex> lk(mu_);
+      if (n > 0) {
+        messages_.emplace_back(
+            buf, std::min<size_t>(static_cast<size_t>(n), sizeof(buf) - 1));
+      } else if (format) {
+        messages_.emplace_back(format);
+      }
+    }
+    void clear() {
+      std::lock_guard<std::mutex> lk(mu_);
+      messages_.clear();
+    }
+    bool contains(std::string_view needle) const {
+      std::lock_guard<std::mutex> lk(mu_);
+      for (const auto &msg : messages_) {
+        if (msg.find(needle) != std::string::npos) return true;
+      }
+      return false;
+    }
+
+   private:
+    mutable std::mutex mu_;
+    std::vector<std::string> messages_;
+  };
+
+  std::shared_ptr<CaptureLogger> logger_;
+  ailego::Logger::Pointer previous_;
+  int previous_level_{ailego::Logger::LEVEL_WARN};
+};
+
 TEST_F(SharedBuildInputTest,
        MergeSequentialIteratorNoMemoryCoversGraphCopyPqSamplingAndMips) {
   using core_interface::DataType;
@@ -1619,6 +1695,8 @@ TEST_F(SharedBuildInputTest,
   using core_interface::IndexFactory;
   using core_interface::IVFIndexParamBuilder;
   using core_interface::MetricType;
+  using core_interface::QuantizerParam;
+  using core_interface::QuantizerType;
   using core_interface::StorageOptions;
   using core_interface::VectorData;
   using core_interface::VectorDataBuffer;
@@ -1632,23 +1710,19 @@ TEST_F(SharedBuildInputTest,
     }
   } reset_guard;
 
+  ScopedLogCapture logs;
   constexpr size_t kDimension = 16;
   constexpr uint32_t kCount = 64;
   const auto bp = StorageOptions::StorageType::kBufferPool;
   const auto mmap = StorageOptions::StorageType::kMMAP;
 
+  // Exact in IEEE-754 FP16 so FP32 -> FP16 quantized Flat -> FP32 DiskANN
+  // round-trips bit-for-bit.
   auto expected_fp32 = [](uint32_t id) {
     std::array<float, kDimension> row;
     for (size_t d = 0; d < kDimension; ++d) {
-      row[d] = static_cast<float>((id + 1) * 0.25F + static_cast<float>(d) * 0.05F);
-    }
-    return row;
-  };
-  auto expected_fp16 = [&](uint32_t id) {
-    std::array<ailego::Float16, kDimension> row;
-    const auto fp32 = expected_fp32(id);
-    for (size_t d = 0; d < kDimension; ++d) {
-      row[d] = ailego::Float16(fp32[d]);
+      row[d] = static_cast<float>(id + 1) * 0.25F +
+               static_cast<float>(d) * 0.125F;
     }
     return row;
   };
@@ -1687,14 +1761,21 @@ TEST_F(SharedBuildInputTest,
     ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(target_path),
                               {bp, true}));
 
+    logs.clear();
     core::testing::merged_iterator_create_skip() = 0;
     core::testing::merged_iterator_create_failures() = 1;
     EXPECT_EQ(core::IndexError_NoMemory, target->merge({source}, {}));
     EXPECT_EQ(0, core::testing::merged_iterator_create_failures());
     EXPECT_FALSE(target->is_trained());
+    EXPECT_TRUE(logs.contains("Begin DiskAnnBuilder::train"));
+    EXPECT_TRUE(logs.contains("PqInt8Quantizer train failed, ret=-19"));
+    EXPECT_FALSE(logs.contains("Start DiskAnnBuilder::build"));
 
+    logs.clear();
     ASSERT_EQ(0, target->merge({source}, {}));
     EXPECT_TRUE(target->is_trained());
+    EXPECT_TRUE(logs.contains("Using stable source vectors for graph"));
+    EXPECT_FALSE(logs.contains("Copied source vectors into owned graph holder"));
     ASSERT_EQ(0, target->close());
     ASSERT_EQ(0, source->close());
 
@@ -1714,14 +1795,17 @@ TEST_F(SharedBuildInputTest,
     ASSERT_EQ(0, reopened->close());
   }
 
-  // 2 & 3. DiskANN FP16 Flat source:
-  //   - skip=0 hits copied PQ sampling (CollectPqTrainingSamplesStatus)
-  //   - skip=2 hits pre-graph copy (OwnedVectorHolder::CopyFrom)
+  // 2 & 3. FP32 input stored with FP16 quantization in Flat -> FP32 DiskANN.
+  // Decoding requires revert (non-stable pointers), so:
+  //   - skip=0 / read_skip=0 hits copied PQ sampling (CollectPqTrainingSamplesStatus)
+  //   - skip=1 / read_skip=kCount hits pre-graph copy (OwnedVectorHolder::CopyFrom)
   {
     auto flat_param = FlatIndexParamBuilder()
-                          .with_data_type(DataType::DT_FP16)
+                          .with_data_type(DataType::DT_FP32)
                           .with_metric_type(MetricType::kL2sq)
                           .with_dimension(kDimension)
+                          .with_quantizer_param(
+                              QuantizerParam(QuantizerType::kFP16))
                           .build();
     auto source = IndexFactory::CreateAndInitIndex(*flat_param);
     ASSERT_NE(nullptr, source);
@@ -1729,39 +1813,77 @@ TEST_F(SharedBuildInputTest,
                      ailego::FileHelper::PathToUtf8(directory_ / "da_fp16_src"),
                      {mmap, true}));
     for (uint32_t id = 0; id < kCount; ++id) {
-      const auto row = expected_fp16(id);
+      const auto row = expected_fp32(id);
       ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
     }
     ASSERT_EQ(0, source->train());
 
     auto diskann_param = DiskAnnIndexParamBuilder()
-                             .with_data_type(DataType::DT_FP16)
+                             .with_data_type(DataType::DT_FP32)
                              .with_metric_type(MetricType::kL2sq)
                              .with_dimension(kDimension)
                              .with_max_degree(8)
                              .with_list_size(16)
                              .with_pq_chunk_num(4)
                              .build();
-    for (int skip_calls : {0, 2}) {
-      SCOPED_TRACE(skip_calls == 0 ? "diskann_fp16_copied_pq"
-                                   : "diskann_fp16_owned_copy");
-      const auto target_path =
-          directory_ /
-          (skip_calls == 0 ? "da_fp16_copied_pq" : "da_fp16_owned_copy");
+    struct Fp16FaultCase {
+      const char *name;
+      bool expect_copy_stage;
+      int create_skip;
+      int create_failures;
+      int read_skip;
+      int read_failures;
+    };
+    const Fp16FaultCase cases[] = {
+        {"diskann_fp16_copied_pq_create_oom", false, 0, 1, 0, 0},
+        {"diskann_fp16_copied_pq_read_oom", false, 0, 0, 0, 1},
+        {"diskann_fp16_owned_copy_create_oom", true, 1, 1, 0, 0},
+        {"diskann_fp16_owned_copy_read_oom", true, 0, 0,
+         static_cast<int>(kCount), 1},
+    };
+    for (const auto &tc : cases) {
+      SCOPED_TRACE(tc.name);
+      const auto target_path = directory_ / tc.name;
       auto target = IndexFactory::CreateAndInitIndex(*diskann_param);
       ASSERT_NE(nullptr, target);
       ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(target_path),
                                 {bp, true}));
 
-      core::testing::merged_iterator_create_skip() = skip_calls;
-      core::testing::merged_iterator_create_failures() = 1;
+      logs.clear();
+      core::testing::merged_iterator_create_skip() = tc.create_skip;
+      core::testing::merged_iterator_create_failures() = tc.create_failures;
+      core::testing::merged_iterator_read_skip() = tc.read_skip;
+      core::testing::merged_iterator_read_failures() = tc.read_failures;
       EXPECT_EQ(core::IndexError_NoMemory, target->merge({source}, {}));
       EXPECT_EQ(0, core::testing::merged_iterator_create_skip());
       EXPECT_EQ(0, core::testing::merged_iterator_create_failures());
+      EXPECT_EQ(0, core::testing::merged_iterator_read_skip());
+      EXPECT_EQ(0, core::testing::merged_iterator_read_failures());
       EXPECT_FALSE(target->is_trained());
+      if (tc.read_failures > 0) {
+        EXPECT_TRUE(logs.contains("Failed to read source vector"));
+      }
+      if (!tc.expect_copy_stage) {
+        EXPECT_TRUE(logs.contains("Begin DiskAnnBuilder::train"));
+        EXPECT_TRUE(logs.contains("PqInt8Quantizer train failed, ret=-19"));
+        EXPECT_FALSE(logs.contains("Start DiskAnnBuilder::build"));
+      } else {
+        EXPECT_TRUE(logs.contains("End DiskAnnBuilder::train"));
+        EXPECT_TRUE(logs.contains("Start DiskAnnBuilder::build"));
+        EXPECT_FALSE(logs.contains("Using stable source vectors for graph"));
+        EXPECT_FALSE(
+            logs.contains("Copied source vectors into owned graph holder"));
+        EXPECT_FALSE(logs.contains("Finished saving vector"));
+        EXPECT_FALSE(logs.contains("Start to generate quantized data"));
+        EXPECT_FALSE(logs.contains("Create iterator for holder failed"));
+      }
 
+      logs.clear();
       ASSERT_EQ(0, target->merge({source}, {}));
       EXPECT_TRUE(target->is_trained());
+      EXPECT_TRUE(
+          logs.contains("Copied source vectors into owned graph holder"));
+      EXPECT_FALSE(logs.contains("Using stable source vectors for graph"));
       ASSERT_EQ(0, target->close());
 
       auto reopened = IndexFactory::CreateAndInitIndex(*diskann_param);
@@ -1772,7 +1894,7 @@ TEST_F(SharedBuildInputTest,
       for (uint32_t id = 0; id < kCount; ++id) {
         VectorDataBuffer fetched;
         ASSERT_EQ(0, reopened->fetch(id, &fetched));
-        const auto row = expected_fp16(id);
+        const auto row = expected_fp32(id);
         EXPECT_EQ(std::string(reinterpret_cast<const char *>(row.data()),
                               sizeof(row)),
                   std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
@@ -1814,11 +1936,15 @@ TEST_F(SharedBuildInputTest,
     ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(target_path),
                               {bp, true}));
 
+    logs.clear();
     core::testing::merged_iterator_create_skip() = 0;
     core::testing::merged_iterator_create_failures() = 1;
     EXPECT_EQ(core::IndexError_NoMemory, target->merge({source}, {}));
     EXPECT_EQ(0, core::testing::merged_iterator_create_failures());
     EXPECT_FALSE(target->is_trained());
+    EXPECT_TRUE(logs.contains("Failed to create iterator of holder, ret=-19"));
+    EXPECT_TRUE(
+        logs.contains("Failed to train or transform by converter MipsConverter"));
 
     ASSERT_EQ(0, target->merge({source}, {}));
     EXPECT_TRUE(target->is_trained());
@@ -1934,6 +2060,7 @@ TEST_P(IvfTurboPqNoMemoryTest, PropagatesNoMemoryAndRetriesOnSameTarget) {
 
   // Calls #1 (OptKmeansCluster) and #2 (IVFBuilder::build_label_index) pass;
   // call #3 enters prepare_quantizer() -> PqInt4Quantizer / PqFastQuantizer.
+  ScopedLogCapture logs;
   if (fail_create) {
     core::testing::merged_iterator_create_skip() = 2;
     core::testing::merged_iterator_create_failures() = 1;
@@ -1947,6 +2074,10 @@ TEST_P(IvfTurboPqNoMemoryTest, PropagatesNoMemoryAndRetriesOnSameTarget) {
   EXPECT_EQ(0, core::testing::merged_iterator_read_skip());
   EXPECT_EQ(0, core::testing::merged_iterator_read_failures());
   EXPECT_FALSE(target->is_trained());
+  EXPECT_TRUE(logs.contains("Failed to train Turbo IVF posting quantizer"));
+  if (!fail_create) {
+    EXPECT_TRUE(logs.contains("Failed to read source vector"));
+  }
 
   ASSERT_EQ(0, target->merge({source}, {}));
   EXPECT_TRUE(target->is_trained());
