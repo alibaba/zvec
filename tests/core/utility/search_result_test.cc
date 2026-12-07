@@ -53,7 +53,9 @@ TEST(SearchResult, DispatchesOnceAndExportsTheSamePool) {
     SCOPED_TRACE(capacity);
     const void *selected = nullptr;
     unsigned calls = 0;
-    const bool ran = result.reset_pool(capacity, 4, [&](auto &pool) {
+    turbo::SearchPool &selected_pool = result.reset_pool(capacity, 4);
+    EXPECT_EQ(0u, selected_pool.size());
+    const bool ran = selected_pool.dispatch([&](auto &pool) {
       ++calls;
       selected = &pool;
       EXPECT_EQ(0U, static_cast<unsigned>(pool.size()));
@@ -85,7 +87,7 @@ TEST(SearchResult, DispatchesOnceAndExportsTheSamePool) {
 TEST(SearchResult, SwitchesModesAndReusesTheRequestedLimit) {
   SearchResult result;
   result.reset_topk(8).emplace(9, 7.0f);
-  result.reset_pool(129, 8, [](auto &pool) {
+  result.reset_pool(129, 8).dispatch([](auto &pool) {
     EXPECT_FALSE(pool.has_next());
     SearchResult::emplace(pool, 5, 3.0f);
     SearchResult::emplace(pool, 3, 2.0f);
@@ -106,7 +108,7 @@ TEST(SearchResult, SwitchesModesAndReusesTheRequestedLimit) {
   EXPECT_EQ(1u, result.size());
   result.clear();
   EXPECT_EQ(0u, result.size());
-  result.reset_pool(3, 8, [](auto &pool) {
+  result.reset_pool(3, 8).dispatch([](auto &pool) {
     EXPECT_FALSE(pool.has_next());
     SearchResult::emplace(pool, 7, 1.0f);
   });

@@ -277,8 +277,8 @@ TEST_F(HnswStreamerTest, BufferSearchDispatchReusesContextAcrossVisitModes) {
   }
 
   zvec::turbo::SearchPool expected_pool;
-  const auto &expected_type = expected_pool.reset(
-      kDocCount, 16,
+  expected_pool.reset(kDocCount, 16);
+  const auto &expected_type = expected_pool.dispatch(
       [](auto &pool) -> const std::type_info & { return typeid(pool); });
   for (const auto mode :
        {VisitFilter::ByteMap, VisitFilter::BitMap, VisitFilter::BloomFilter}) {

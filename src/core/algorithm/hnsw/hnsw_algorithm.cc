@@ -109,7 +109,9 @@ int HnswAlgorithm<EntityType>::search(HnswContext *ctx) const {
 
   const uint32_t capacity = std::max(ctx->topk(), ctx->ef());
   if (!ctx->filter().is_valid()) {
-    const int ret = dispatch_search_neighbors(entry_point, dist, capacity, ctx);
+    auto &pool =
+        ctx->search_result().reset_pool(capacity, entity_.max_degree(0));
+    const int ret = dispatch_search_neighbors(entry_point, dist, pool, ctx);
     if (ailego_unlikely(ret != 0)) return ret;
   } else {
     auto &topk = ctx->search_result().reset_topk(capacity);
@@ -638,28 +640,27 @@ void HnswAlgorithm<EntityType>::search_neighbors(level_t level,
 
 template <typename EntityType>
 int HnswAlgorithm<EntityType>::dispatch_search_neighbors(
-    node_id_t entry_point, dist_t entry_dist, uint32_t capacity,
+    node_id_t entry_point, dist_t entry_dist, turbo::SearchPool &search_pool,
     HnswContext *ctx) const {
   const auto &entity = static_cast<const EntityType &>(ctx->get_entity());
   const size_t vector_lines = ailego_cache_line_count(entity.vector_size());
   const uint32_t prefetch_lines =
       ctx->pl() > 0 ? std::min<size_t>(ctx->pl(), vector_lines) : vector_lines;
-  const bool dispatched = ctx->search_result().reset_pool(
-      capacity, entity_.max_degree(0), [&](auto &pool) {
-        return dispatch_visit_filter(ctx->visit_filter(), [&](auto visit) {
-          visit.clear();
-          if constexpr (std::is_same_v<MemBlockType, MmapMemoryBlock>) {
-            fast_search_neighbors(
-                entity, pool, visit, ctx->dist_calculator(), ctx, entry_point,
-                entry_dist, prefetch_lines, ctx->po(),
-                read_only_ ? nullptr : lock_pool_.data(), kLockMask);
-          } else {
-            fast_search_neighbors_buffer(
-                entity, pool, visit, ctx->dist_calculator(), ctx, entry_point,
-                entry_dist, prefetch_lines, ctx->po());
-          }
-        });
-      });
+  const bool dispatched = search_pool.dispatch([&](auto &pool) {
+    return dispatch_visit_filter(ctx->visit_filter(), [&](auto visit) {
+      visit.clear();
+      if constexpr (std::is_same_v<MemBlockType, MmapMemoryBlock>) {
+        fast_search_neighbors(
+            entity, pool, visit, ctx->dist_calculator(), ctx, entry_point,
+            entry_dist, prefetch_lines, ctx->po(),
+            read_only_ ? nullptr : lock_pool_.data(), kLockMask);
+      } else {
+        fast_search_neighbors_buffer(entity, pool, visit,
+                                     ctx->dist_calculator(), ctx, entry_point,
+                                     entry_dist, prefetch_lines, ctx->po());
+      }
+    });
+  });
   if (ailego_unlikely(!dispatched)) {
     LOG_ERROR("Failed to dispatch HNSW visit filter, mode %d",
               ctx->visit_filter().get_mode());

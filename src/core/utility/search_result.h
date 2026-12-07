@@ -46,12 +46,12 @@ class SearchResult {
     return *heap;
   }
 
-  template <typename Fn>
-  decltype(auto) reset_pool(size_t capacity, int32_t block_size, Fn &&search) {
+  turbo::SearchPool &reset_pool(size_t capacity, int32_t block_size) {
     limit_ = (std::max)(capacity, size_t{1});
     auto *pool = std::get_if<turbo::SearchPool>(&result_);
     if (!pool) pool = &result_.emplace<turbo::SearchPool>();
-    return pool->reset(capacity, block_size, std::forward<Fn>(search));
+    pool->reset(capacity, block_size);
+    return *pool;
   }
 
   void limit(size_t capacity) {

@@ -52,7 +52,8 @@ TEST(SearchPool, SelectsAndExecutesPoolAtWindowBoundaries) {
   auto check = [&](size_t capacity, const std::type_info &expected) {
     SCOPED_TRACE(capacity);
     unsigned calls = 0;
-    selected.reset(capacity, 8, [&](auto &active) {
+    selected.reset(capacity, 8);
+    selected.dispatch([&](auto &active) {
       ++calls;
       EXPECT_EQ(expected, typeid(active));
       EXPECT_EQ(capacity, static_cast<size_t>(active.capacity()));
@@ -102,7 +103,8 @@ TEST(SearchPool, ScalarPrefetchFollowsCursorRewinds) {
 
 bool SelectsBeam(size_t capacity) {
   SearchPool selected;
-  return selected.reset(capacity, 32, [](auto &pool) {
+  selected.reset(capacity, 32);
+  return selected.dispatch([](auto &pool) {
     using Pool = std::decay_t<decltype(pool)>;
     return !std::is_same_v<Pool, LinearPool<float>> &&
            !std::is_same_v<Pool, BlockHeap>;
@@ -119,7 +121,8 @@ TEST(SearchPool, GraphPoolsMatchLinearPoolOnEqualDistances) {
     SCOPED_TRACE(capacity);
     ASSERT_TRUE(SelectsBeam(capacity));
     SearchPool selected;
-    selected.reset(capacity, 32, [&](auto &pool) {
+    selected.reset(capacity, 32);
+    selected.dispatch([&](auto &pool) {
       LinearPool<float> expected;
       expected.reset(static_cast<int32_t>(capacity), 32);
       uint32_t next_id = 0;
@@ -181,7 +184,8 @@ TEST(SearchPool, GraphPoolsExpandNaNEntryPoint) {
   for (size_t capacity : {1, 64, 129}) {
     SCOPED_TRACE(capacity);
     SearchPool selected;
-    selected.reset(capacity, 32, [&](auto &pool) {
+    selected.reset(capacity, 32);
+    selected.dispatch([&](auto &pool) {
       pool.push_block(&nan, &entry, 1);
       ASSERT_TRUE(pool.has_next());
       EXPECT_EQ(entry, static_cast<uint32_t>(pool.pop()));

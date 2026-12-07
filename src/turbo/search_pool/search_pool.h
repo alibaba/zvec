@@ -26,35 +26,33 @@
 
 namespace zvec::turbo {
 
-// Own the selected pool across queries. Resolve the backend while resetting it
-// and pass a concrete reference to the whole search, including all pushes and
-// pops. Only operations on the retained results need to revisit the variant.
+// Reset selects and prepares the backend for a query. Dispatch once around
+// the search loop so each push and pop operates on the concrete pool.
 class SearchPool {
  public:
-  template <typename Fn>
-  decltype(auto) reset(size_t capacity, int32_t block_size, Fn &&search) {
+  void reset(size_t capacity, int32_t block_size) {
     const auto &cpu = ailego::internal::CpuFeatures::static_flags_;
 #if defined(ZVEC_BEAM_AVX512)
     if (capacity && capacity <= BlockBeam::kMaxCapacity &&
         cpu.supports_avx512_target()) {
       if (capacity <= FlatBeam::kMaxCapacity) {
-        return search(prepare<FlatBeam>(capacity, block_size));
+        return prepare<FlatBeam>(capacity, block_size);
       }
-      return search(prepare<BlockBeam>(capacity, block_size));
+      return prepare<BlockBeam>(capacity, block_size);
     }
 #endif
 #if defined(ZVEC_BEAM_NEON)
     if (capacity && capacity <= BlockBeamNeon::kMaxCapacity && cpu.NEON) {
       if (capacity <= FlatBeamNeon::kMaxCapacity) {
-        return search(prepare<FlatBeamNeon>(capacity, block_size));
+        return prepare<FlatBeamNeon>(capacity, block_size);
       }
-      return search(prepare<BlockBeamNeon>(capacity, block_size));
+      return prepare<BlockBeamNeon>(capacity, block_size);
     }
 #endif
     if (cpu.AVX2) {
-      return search(prepare<BlockHeap>(capacity, block_size));
+      return prepare<BlockHeap>(capacity, block_size);
     }
-    return search(prepare<LinearPool<float>>(capacity, block_size));
+    prepare<LinearPool<float>>(capacity, block_size);
   }
 
   template <typename Fn>
@@ -70,11 +68,10 @@ class SearchPool {
 
  private:
   template <typename Pool>
-  Pool &prepare(size_t capacity, int32_t block_size) {
+  void prepare(size_t capacity, int32_t block_size) {
     Pool *pool = std::get_if<Pool>(&pool_);
     if (!pool) pool = &pool_.emplace<Pool>();
     pool->reset(static_cast<int32_t>(capacity), block_size);
-    return *pool;
   }
 
   std::variant<LinearPool<float>,
