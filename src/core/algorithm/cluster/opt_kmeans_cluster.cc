@@ -13,11 +13,14 @@
 // limitations under the License.
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 #include <ailego/container/reservoir.h>
 #include <turbo/algorithm/kmeans.h>
 #include <zvec/core/framework/index_cluster.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
+#include "metric/metric_params.h"
+#include "quantizer/record_quantizer.h"
 #include "cluster_params.h"
 #include "holder_cluster.h"
 #include "turbo_kmeans_context.h"
@@ -78,29 +81,68 @@ class OptKmeansAlgorithm : public IndexCluster {
 
   int check_dimension() const;
 
+  size_t cluster_dimension() const {
+    return record_dimension_ ? record_dimension_ : meta_.dimension();
+  }
+
+  template <typename T>
+  const T *training_feature(const void *data, std::vector<T> &scratch) const {
+    if constexpr (std::is_same_v<T, float>) {
+      if (record_dimension_) {
+        scratch.resize(record_dimension_);
+        RecordQuantizer::unquantize_record(data, record_dimension_,
+                                           meta_.data_type(), scratch.data());
+        return scratch.data();
+      }
+    }
+    if (reinterpret_cast<uintptr_t>(data) % alignof(T) != 0) {
+      const size_t bytes = meta_.element_size();
+      scratch.resize(bytes / sizeof(T) + (bytes % sizeof(T) != 0));
+      std::memcpy(scratch.data(), data, bytes);
+      return scratch.data();
+    }
+    return static_cast<const T *>(data);
+  }
+
+  template <typename T>
+  void set_centroid_feature(const T *data, IndexCluster::Centroid &centroid) {
+    if constexpr (std::is_same_v<T, float>) {
+      if (record_dimension_) {
+        // Lloyd stores NaNs for empty clusters. Retained empty lists still
+        // need a valid record for centroid search.
+        std::vector<float> zero;
+        if (centroid.follows() == 0) {
+          zero.resize(record_dimension_);
+          data = zero.data();
+        }
+        std::string &record = *centroid.mutable_buffer();
+        record.resize(meta_.element_size());
+        RecordQuantizer::quantize_record(data, record_dimension_,
+                                         meta_.data_type(), record_euclidean_,
+                                         record.data());
+        if (record_cosine_) {
+          const float norm = 1.0f;
+          std::memcpy(record.data() + record.size() - sizeof(norm), &norm,
+                      sizeof(norm));
+        }
+        return;
+      }
+    }
+    centroid.set_feature(data, meta_.dimension() * sizeof(T));
+  }
+
   // All kernels own their training matrix. Consume each input before advancing
   // its iterator; never materialize a second, full IndexFeatures corpus.
   template <typename Algorithm>
   int load_features(Algorithm &algorithm, const IndexHolder::Pointer &holder) {
     using StoreType = typename Algorithm::StoreType;
     const size_t count = holder ? holder->count() : features_->count();
-    const size_t bytes = meta_.element_size();
-    std::vector<StoreType> aligned;
+    std::vector<StoreType> scratch;
     auto append = [&](const void *data) -> int {
       if (!data) {
         return IndexError_InvalidArgument;
       }
-      // Providers may return packed or unaligned, reusable storage. At most one
-      // row of scratch is needed; preserve the kernel's physical
-      // representation.
-      if (reinterpret_cast<uintptr_t>(data) % alignof(StoreType) != 0) {
-        aligned.resize(bytes / sizeof(StoreType) +
-                       (bytes % sizeof(StoreType) != 0));
-        std::memcpy(aligned.data(), data, bytes);
-        data = aligned.data();
-      }
-      algorithm.append(reinterpret_cast<const StoreType *>(data),
-                       meta_.dimension());
+      algorithm.append(training_feature(data, scratch), cluster_dimension());
       return 0;
     };
 
@@ -188,6 +230,9 @@ class OptKmeansAlgorithm : public IndexCluster {
   bool assumption_free_{false};
   uint32_t markov_chain_length_{32};
   IndexMeta meta_{};
+  size_t record_dimension_{0u};
+  bool record_euclidean_{false};
+  bool record_cosine_{false};
   IndexFeatures::Pointer features_{};
   std::vector<std::vector<const void *>> shard_cluster_features_{};
   IndexMetric::MatrixDistance distance_func_{nullptr};
@@ -436,6 +481,26 @@ static inline void PurgeCentroids(IndexCluster::CentroidList &cents,
 int OptKmeansAlgorithm::init(const IndexMeta &meta,
                              const ailego::Params &params) {
   meta_ = meta;
+  record_dimension_ = 0;
+  if (meta.metric_name() == "QuantizedInteger") {
+    const bool int8 = meta.data_type() == IndexMeta::DT_INT8;
+    if (!int8 && meta.data_type() != IndexMeta::DT_INT4) {
+      return IndexError_Unsupported;
+    }
+    const auto metric_name = meta.metric_params().get_as_string(
+        QUANTIZED_INTEGER_METRIC_ORIGIN_METRIC_NAME);
+    record_cosine_ = metric_name == "Cosine";
+    // The encoded dimension includes affine parameters and code moments.
+    const size_t float_bytes = (record_cosine_ ? 5 : 4) * sizeof(float);
+    const size_t extra = int8 ? float_bytes + sizeof(int32_t) : 2 * float_bytes;
+    if (meta.dimension() <= extra ||
+        meta.unit_size() != IndexMeta::UnitSizeof(meta.data_type())) {
+      return IndexError_Mismatch;
+    }
+    record_dimension_ = meta.dimension() - extra;
+    record_euclidean_ = metric_name == "SquaredEuclidean" ||
+                        metric_name == "MipsSquaredEuclidean";
+  }
   this->update_params(params);
 
   return init_distance_func();
@@ -627,8 +692,7 @@ void NumericalKmeansAlgorithm<T, Context>::update_centroids(
     IndexCluster::Centroid *centroid = &(cents.at(i));
     centroid->set_score(algorithm.context().clusters()[i].cost());
     centroid->set_follows(algorithm.context().clusters()[i].count());
-    centroid->set_feature(algorithm.centroids()[i],
-                          meta_.dimension() * sizeof(T));
+    set_centroid_feature(algorithm.centroids()[i], *centroid);
   }
 }
 
@@ -664,8 +728,8 @@ int NumericalKmeansAlgorithm<T, Context>::cluster_impl(
     LOG_ERROR("The count of cluster is unknown.");
     return IndexError_NoReady;
   }
-  turbo::NumericalKmeans<T, IndexThreads, Context> algorithm(centroid_count,
-                                                             meta_.dimension());
+  turbo::NumericalKmeans<T, IndexThreads, Context> algorithm(
+      centroid_count, cluster_dimension());
 
   // Mount directly into the algorithm's matrix.
   int ret = load_features(algorithm, holder);
@@ -677,9 +741,10 @@ int NumericalKmeansAlgorithm<T, Context>::cluster_impl(
   if (!cents.empty()) {
     auto centroids = algorithm.mutable_centroids();
     centroids->reserve(cents.size());
+    std::vector<T> scratch;
     for (const auto &it : cents) {
-      centroids->append(reinterpret_cast<const T *>(it.feature()),
-                        meta_.dimension());
+      centroids->append(training_feature(it.feature(), scratch),
+                        cluster_dimension());
     }
   } else {
     turbo::Kmc2CentroidsGenerator<
@@ -892,8 +957,7 @@ void NumericalInnerProductKmeansAlgorithm<T, Context>::update_centroids(
     IndexCluster::Centroid *centroid = &(cents.at(i));
     centroid->set_score(algorithm.context().clusters()[i].cost());
     centroid->set_follows(algorithm.context().clusters()[i].count());
-    centroid->set_feature(algorithm.centroids()[i],
-                          meta_.dimension() * sizeof(T));
+    set_centroid_feature(algorithm.centroids()[i], *centroid);
   }
 }
 
@@ -930,7 +994,7 @@ int NumericalInnerProductKmeansAlgorithm<T, Context>::cluster_impl(
     return IndexError_NoReady;
   }
   turbo::NumericalInnerProductKmeans<T, IndexThreads, Context> algorithm(
-      centroid_count, meta_.dimension(), true);
+      centroid_count, cluster_dimension(), true);
 
   int ret = load_features(algorithm, holder);
   if (ret != 0) {
@@ -941,9 +1005,10 @@ int NumericalInnerProductKmeansAlgorithm<T, Context>::cluster_impl(
   if (!cents.empty()) {
     auto centroids = algorithm.mutable_centroids();
     centroids->reserve(cents.size());
+    std::vector<T> scratch;
     for (const auto &it : cents) {
-      centroids->append(reinterpret_cast<const T *>(it.feature()),
-                        meta_.dimension());
+      centroids->append(training_feature(it.feature(), scratch),
+                        cluster_dimension());
     }
   } else {
     turbo::Kmc2CentroidsGenerator<
@@ -1216,12 +1281,19 @@ int OptKmeansCluster::mount(IndexFeatures::Pointer feats) {
 
 int OptKmeansCluster::init(const IndexMeta &meta,
                            const ailego::Params &params) {
-  auto type = meta.data_type();
-
-  const bool inner_product = meta.metric_name() == "InnerProduct";
-  if ((inner_product || meta.metric_name() == "SquaredEuclidean") &&
-      (type == IndexMeta::DataType::DT_FP32 ||
-       type == IndexMeta::DataType::DT_FP16)) {
+  const bool record_quantized = meta.metric_name() == "QuantizedInteger";
+  const auto type = record_quantized ? IndexMeta::DT_FP32 : meta.data_type();
+  const std::string metric_name =
+      record_quantized ? meta.metric_params().get_as_string(
+                             QUANTIZED_INTEGER_METRIC_ORIGIN_METRIC_NAME)
+                       : meta.metric_name();
+  const bool inner_product =
+      metric_name == "InnerProduct" ||
+      (record_quantized &&
+       (metric_name == "Cosine" || metric_name == "NormalizedCosine"));
+  if ((inner_product || metric_name == "SquaredEuclidean" ||
+       record_quantized) &&
+      (type == IndexMeta::DT_FP32 || type == IndexMeta::DT_FP16)) {
     if (type == IndexMeta::DataType::DT_FP32) {
       if (inner_product) {
         algorithm_ = std::make_shared<NumericalInnerProductKmeansAlgorithm<

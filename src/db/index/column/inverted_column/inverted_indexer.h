@@ -70,7 +70,7 @@ class InvertedIndexer {
 
   Status create_snapshot(const std::string &snapshot_dir);
 
-  Status seal();
+  Status seal(const std::vector<std::string> &field_names = {});
 
   Status create_column_indexer(const FieldSchema &field);
 
@@ -94,6 +94,9 @@ class InvertedIndexer {
   using FILE = ailego::File;
 
   Status open(bool create_dir_if_missing, bool read_only);
+
+  void append_column_families(const FieldSchema &field,
+                              std::vector<std::string> &names) const;
 
   inline bool allow_range_optimization(const FieldSchema &field) const {
     bool not_allowed =

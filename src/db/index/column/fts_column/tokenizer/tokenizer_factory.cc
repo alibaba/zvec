@@ -16,6 +16,7 @@
 #include <zvec/ailego/encoding/json/mod_json_plus.h>
 #include <zvec/ailego/logger/logger.h>
 #include "ascii_folding_token_filter.h"
+#include "code_token_filter.h"
 #include "jieba_tokenizer.h"
 #include "ngram_tokenizer.h"
 #include "standard_tokenizer.h"
@@ -25,6 +26,15 @@
 namespace zvec::fts {
 
 Result<TokenizerPipelinePtr> TokenizerFactory::create(
+    const FtsIndexParams &params) {
+  auto prepared = prepare(params);
+  if (!prepared) {
+    return tl::make_unexpected(prepared.error());
+  }
+  return prepared->get();
+}
+
+Result<PreparedTokenizerPipeline> TokenizerFactory::prepare(
     const FtsIndexParams &params) {
   // Parse extra_params JSON string into a JsonObject.
   // Empty string is treated as an empty object; malformed JSON fails.
@@ -45,7 +55,15 @@ Result<TokenizerPipelinePtr> TokenizerFactory::create(
   }
 
   TokenizerPtr tokenizer;
-  auto status = create_tokenizer(params.tokenizer_name, extra_json, &tokenizer);
+  std::shared_ptr<JiebaTokenizer> jieba;
+  Status status;
+  if (params.tokenizer_name == "jieba") {
+    jieba = std::make_shared<JiebaTokenizer>();
+    status = jieba->configure(extra_json);
+    tokenizer = jieba;
+  } else {
+    status = create_tokenizer(params.tokenizer_name, extra_json, &tokenizer);
+  }
   if (!status.ok()) {
     return tl::make_unexpected(std::move(status));
   }
@@ -64,8 +82,22 @@ Result<TokenizerPipelinePtr> TokenizerFactory::create(
     filters.push_back(std::move(filter));
   }
 
-  return std::make_shared<TokenizerPipeline>(std::move(tokenizer),
-                                             std::move(filters));
+  auto pipeline = std::make_shared<TokenizerPipeline>(std::move(tokenizer),
+                                                      std::move(filters));
+  if (jieba && !jieba->is_valid()) {
+    return std::async(std::launch::deferred,
+                      [jieba, pipeline]() -> Result<TokenizerPipelinePtr> {
+                        auto load_status = jieba->load_resources({}, {});
+                        if (!load_status.ok()) {
+                          return tl::make_unexpected(std::move(load_status));
+                        }
+                        return pipeline;
+                      })
+        .share();
+  }
+  std::promise<Result<TokenizerPipelinePtr>> ready;
+  ready.set_value(std::move(pipeline));
+  return ready.get_future().share();
 }
 
 std::vector<Token> TokenizerPipeline::process(const std::string &text) const {
@@ -83,8 +115,6 @@ Status TokenizerFactory::create_tokenizer(const std::string &tokenizer_name,
     *tokenizer = std::make_shared<StandardTokenizer>();
   } else if (tokenizer_name == "ngram") {
     *tokenizer = std::make_shared<NGramTokenizer>();
-  } else if (tokenizer_name == "jieba") {
-    *tokenizer = std::make_shared<JiebaTokenizer>();
   } else if (tokenizer_name == "whitespace") {
     *tokenizer = std::make_shared<WhitespaceTokenizer>();
   } else {
@@ -101,7 +131,9 @@ Status TokenizerFactory::create_tokenizer(const std::string &tokenizer_name,
 }
 
 TokenFilterPtr TokenizerFactory::create_filter(const std::string &filter_name) {
-  if (filter_name == "lowercase") {
+  if (filter_name == "code") {
+    return std::make_shared<CodeTokenFilter>();
+  } else if (filter_name == "lowercase") {
     return std::make_shared<LowercaseTokenFilter>();
   } else if (filter_name == "ascii_folding") {
     return std::make_shared<AsciiFoldingTokenFilter>();

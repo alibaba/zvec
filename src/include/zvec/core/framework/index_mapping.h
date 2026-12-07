@@ -14,6 +14,9 @@
 #pragma once
 
 #include <map>
+#include <string_view>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
+#include <zvec/ailego/container/lazy_map.h>
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/core/framework/index_format.h>
@@ -80,6 +83,8 @@ class IndexMapping {
     IndexFormat::SegmentMeta *meta_{nullptr};
     void *data_{nullptr};
     mutable bool dirty_{false};
+    bool file_backed_{false};
+    bool unpublished_{false};
   };
 
   struct SegmentInfo {
@@ -91,33 +96,16 @@ class IndexMapping {
   //! Constructor
   IndexMapping() = default;
 
-  //! Constructor
-  IndexMapping(IndexMapping &&rhs)
-      : segment_ids_offset_(rhs.segment_ids_offset_),
-        segment_start_(rhs.segment_start_),
-        header_(rhs.header_),
-        footer_(rhs.footer_),
-        segments_(std::move(rhs.segments_)),
-        file_(std::move(rhs.file_)) {
-    rhs.segment_ids_offset_ = 0;
-    rhs.segment_start_ = nullptr;
-    rhs.header_ = nullptr;
-    rhs.footer_ = nullptr;
+  IndexMapping(IndexMapping &&rhs) noexcept {
+    swap(rhs);
   }
-
-  //! Assignment
-  IndexMapping &operator=(IndexMapping &&rhs) {
-    segment_ids_offset_ = rhs.segment_ids_offset_;
-    segment_start_ = rhs.segment_start_;
-    header_ = rhs.header_;
-    footer_ = rhs.footer_;
-    segments_ = std::move(rhs.segments_);
-    file_ = std::move(rhs.file_);
-    rhs.segment_ids_offset_ = 0;
-    rhs.segment_start_ = nullptr;
-    rhs.header_ = nullptr;
-    rhs.footer_ = nullptr;
+  IndexMapping &operator=(IndexMapping &&rhs) noexcept {
+    IndexMapping replacement(std::move(rhs));
+    swap(replacement);
     return *this;
+  }
+  ~IndexMapping() {
+    close();
   }
 
   //! Open a index file
@@ -125,6 +113,13 @@ class IndexMapping {
 
   //! Create a index file
   int create(const std::string &path, size_t segs_size);
+
+  //! Create a new index file without replacing an existing path.
+  int create_exclusive(const std::string &path, size_t segs_size);
+
+  ailego::File::Identity file_identity() const {
+    return file_.identity();
+  }
 
   //! Close the index
   void close();
@@ -201,14 +196,53 @@ class IndexMapping {
   IndexMapping &operator=(const IndexMapping &) = delete;
 
  private:
+  friend class HnswBuildDumper;
+
+  int create_impl(const std::string &path, size_t seg_meta_capacity,
+                  bool exclusive);
+  void reset_mappings();
+  static void unmap_segment(SegmentInfo &segment_info);
+  int check_backing_file();
+  bool read_footer(size_t offset, IndexFormat::MetaFooter *footer);
+  int discard_unpublished_tail(bool *mapped_tail = nullptr);
+  int append_impl(const std::string &id, size_t size,
+                  bool holds_file_lock = false);
+  int flush_locked(bool expanding = false, size_t pre_expansion_size = 0);
+  void swap(IndexMapping &rhs) noexcept;
+  struct MetaMapping {
+    IndexFormat::MetaHeader *header;
+    size_t length;
+    size_t charge;
+    ailego::ProcessRssBudget::MaterializationStamp projection{};
+  };
+  size_t write_directory_bytes(size_t offset, const void *data, size_t length);
+  int write_private_directory(size_t offset, const MetaMapping &mapping,
+                              bool expanding);
+  using HeaderMap = std::map<
+      uint64_t, MetaMapping, std::less<uint64_t>,
+      ailego::BudgetedAllocator<std::pair<const uint64_t, MetaMapping>>>;
+  // Names borrow NUL-terminated bytes in the owned metadata mappings.
+  using SegmentMap =
+      std::map<std::string_view, SegmentInfo, std::less<>,
+               ailego::BudgetedAllocator<
+                   std::pair<const std::string_view, SegmentInfo>>>;
+  HeaderMap::node_type stage_header_mapping(size_t len, size_t charge);
+  int init_index_mapping_admitted(
+      size_t len, HeaderMap::node_type node,
+      ailego::MemoryLimitPool::PendingAllocation &memory);
+  static void release_meta_mapping(size_t offset, const MetaMapping &mapping);
   //! Members
   uint32_t segment_ids_offset_{0};
   IndexFormat::SegmentMeta *segment_start_{nullptr};
   IndexFormat::MetaHeader *header_{nullptr};
-  std::map<uint64_t, IndexFormat::MetaHeader *> header_addr_map_{};
+  ailego::LazyMap<HeaderMap> header_addr_map_{};
   IndexFormat::MetaFooter *footer_{nullptr};
-  std::map<std::string, SegmentInfo> segments_{};
+  ailego::LazyMap<SegmentMap> segments_{};
   size_t index_size_{0u};
+  size_t backing_file_size_{0u};
+  size_t retry_footer_offset_{0};
+  IndexFormat::MetaFooter retry_footer_{};
+  size_t pending_truncate_size_{0u};
   ailego::File file_{};
   std::string path_;
   bool copy_on_write_{false};

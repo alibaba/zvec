@@ -247,10 +247,9 @@ Status InvertedColumnIndexer::generate_statistical_indexes() {
     return Status::PermissionDenied();
   }
 
-  if (!ctx_.reset_cf(cf_name_ranges()).ok()) {
-    // Reset the range index in case it is corrupted
-    LOG_ERROR("Failed to reset range index");
-    return Status::InternalError();
+  if (auto status = ctx_.reset_cf(cf_name_ranges()); !status.ok()) {
+    LOG_ERROR("Failed to reset range index: %s", status.c_str());
+    return status;
   }
   cf_ranges_ = ctx_.get_cf(cf_name_ranges());
   if (!cf_ranges_) {
@@ -296,13 +295,14 @@ Status InvertedColumnIndexer::generate_statistical_indexes() {
     s = InvertedIndexCodec::Serialize(bitmap_range, &range_value_str);
     if (!s.ok()) {
       LOG_ERROR("Failed to serialize bitmap");
-      return Status::InternalError();
+      return s;
     }
     rs =
         ctx_.db_->Put(ctx_.write_opts_, cf_ranges_, range_key, range_value_str);
     if (!rs.ok()) {
       LOG_ERROR("Failed to put range slot: %s", rs.ToString().c_str());
-      return Status::InternalError();
+      return Status::InternalError("Failed to write range bucket: ",
+                                   rs.ToString());
     }
     num_range_slot_created++;
     return Status::OK();
@@ -341,7 +341,7 @@ Status InvertedColumnIndexer::generate_statistical_indexes() {
     if (!s.ok()) {
       LOG_ERROR("Failed to deserialize bitmap for term[%s] from %s",
                 iter_term->key().ToString().c_str(), id().c_str());
-      return Status::InternalError();
+      return s;
     }
     // The count of documents for the current term
     auto term_doc_count = roaring_bitmap_get_cardinality(bitmap_cur);
@@ -358,11 +358,10 @@ Status InvertedColumnIndexer::generate_statistical_indexes() {
     range_slot_doc_count += term_doc_count;
     roaring_bitmap_or_inplace(bitmap_range, bitmap_cur);
     if (range_slot_doc_count >= num_doc_per_range_slot) {
-      if (create_range_slot().ok()) {
-        range_slot_initialized = false;
-      } else {
-        return Status::InternalError();
+      if (auto status = create_range_slot(); !status.ok()) {
+        return status;
       }
+      range_slot_initialized = false;
     }
 
     // CDF
@@ -381,20 +380,24 @@ Status InvertedColumnIndexer::generate_statistical_indexes() {
     iter_term->Next();
   }
 
+  if (auto read_status = iter_term->status(); !read_status.ok()) {
+    return Status::InternalError("Failed to read terms while sealing: ",
+                                 read_status.ToString());
+  }
 
   // Finalize
   if (range_slot_initialized) {
-    if (!create_range_slot().ok()) {
-      return Status::InternalError();
+    if (auto status = create_range_slot(); !status.ok()) {
+      return status;
     }
   }
   if (num_range_slot_created >= term_count) {
     LOG_DEBUG(
         "Drop range index in %s, range_slot_count[%ld] vs term_count[%ld].",
         id().c_str(), num_range_slot_created, term_count);
-    if (!ctx_.reset_cf(cf_name_ranges()).ok()) {
-      LOG_ERROR("Failed to drop range index");
-      return Status::InternalError();
+    if (auto status = ctx_.reset_cf(cf_name_ranges()); !status.ok()) {
+      LOG_ERROR("Failed to drop range index: %s", status.c_str());
+      return status;
     }
     cf_ranges_ = ctx_.get_cf(cf_name_ranges());
     if (!cf_ranges_) {
@@ -405,6 +408,12 @@ Status InvertedColumnIndexer::generate_statistical_indexes() {
 
   if (cdf_slot_initialized) {
     iter_term->SeekToLast();
+    if (!iter_term->Valid()) {
+      const auto read_status = iter_term->status();
+      return Status::InternalError(
+          "Failed to read the last term for CDF: ",
+          read_status.ok() ? "term is missing" : read_status.ToString());
+    }
     create_cdf_slot();
   }
   ailego::JsonObject cdf_json_obj;
@@ -417,7 +426,8 @@ Status InvertedColumnIndexer::generate_statistical_indexes() {
     LOG_ERROR("Failed to insert CDF of field[%s] to %s, code[%d], reason[%s]",
               field_.name().c_str(), id().c_str(), rs.code(),
               rs.ToString().c_str());
-    return Status::InternalError();
+    return Status::InternalError("Failed to write the field CDF: ",
+                                 rs.ToString());
   }
 
   doc_range_stat_ =
@@ -443,23 +453,44 @@ Status InvertedColumnIndexer::seal() {
     return status;
   }
 
+  rocksdb::WriteBatch batch;
+  std::unique_ptr<InvertedRangeCache> cache;
   if (enable_range_optimization_) {
     status = generate_statistical_indexes();
     if (!status.ok()) {
       LOG_ERROR("Failed to generate statistical indexes in %s", id().c_str());
       return status;
     }
+    status = InvertedRangeCache::Build(ctx_, cf_ranges_, max_id_.load(),
+                                       null_bitmap_.bitmap(), &cache);
+    if (!status.ok()) {
+      LOG_ERROR("Failed to build range prefixes for %s: %s", id().c_str(),
+                status.c_str());
+      return status;
+    }
+    auto rs = cache ? cache->store(batch, cf_cdf_, field_.name())
+                    : InvertedRangeCache::Delete(batch, cf_cdf_, field_.name());
+    if (!rs.ok()) {
+      return Status::InternalError("Failed to update range prefixes: ",
+                                   rs.ToString());
+    }
   }
 
-  auto rs = ctx_.db_->Put(ctx_.write_opts_, key_sealed(), "sealed");
-  if (rs.ok()) {
-    sealed_ = true;
-    read_only_ = true;
-    return Status::OK();
-  } else {
-    LOG_ERROR("Failed to seal %s", id().c_str());
-    return Status::InternalError();
+  auto rs = batch.Put(key_sealed(), "sealed");
+  if (!rs.ok()) {
+    return Status::InternalError("Failed to add seal marker: ", rs.ToString());
   }
+  rs = ctx_.db_->Write(ctx_.write_opts_, &batch);
+  if (!rs.ok()) {
+    LOG_ERROR("Failed to seal %s: %s", id().c_str(), rs.ToString().c_str());
+    return Status::InternalError("Failed to persist sealed index: ",
+                                 rs.ToString());
+  }
+  read_only_ = true;
+  range_cache_ = std::move(cache);
+  sealed_.store(true, std::memory_order_release);
+
+  return Status::OK();
 }
 
 

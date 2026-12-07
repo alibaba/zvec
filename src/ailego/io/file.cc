@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <limits>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/ailego/io/file.h>
 #if !defined(_WIN64) && !defined(_WIN32)
@@ -31,7 +33,97 @@
 namespace zvec {
 namespace ailego {
 
+namespace {
+
+size_t FileMappingOffsetAlignment() {
+#if defined(_WIN32)
+  static const size_t granularity = [] {
+    SYSTEM_INFO info{};
+    ::GetSystemInfo(&info);
+    return info.dwAllocationGranularity;
+  }();
+  return granularity;
+#else
+  return MemoryLimitPool::page_buffer_size();
+#endif
+}
+
+size_t MappedPageBytes(size_t bytes, size_t prefix) {
+  const size_t page = MemoryLimitPool::page_buffer_size();
+  if (!bytes ||
+      bytes > (std::numeric_limits<size_t>::max)() - prefix - (page - 1)) {
+    return 0;
+  }
+  return ((prefix + bytes + page - 1) / page) * page;
+}
+
+size_t ReserveMappedPages(size_t bytes, size_t page_offset = 0) {
+  const size_t rounded = MappedPageBytes(bytes, page_offset);
+  if (!rounded) return 0;
+  auto &pool = MemoryLimitPool::get_instance();
+  return pool.try_reserve_materialization(rounded) ? rounded : 0;
+}
+
+size_t ReserveMappedPages(const void *addr, size_t bytes) {
+  return ReserveMappedPages(bytes, reinterpret_cast<uintptr_t>(addr) %
+                                       MemoryLimitPool::page_buffer_size());
+}
+
+void FinishMappedPages(size_t bytes, bool materialized) {
+  if (!bytes) return;
+#if defined(_WIN64) || defined(_WIN32)
+  const auto error = ::GetLastError();
+#else
+  const int error = errno;
+#endif
+  MemoryLimitPool::get_instance().finish_materialization(bytes, materialized);
+#if defined(_WIN64) || defined(_WIN32)
+  ::SetLastError(error);
+#else
+  errno = error;
+#endif
+}
+
+}  // namespace
+
+size_t File::MemoryMapFootprint(size_t offset, size_t len) {
+  return MappedPageBytes(len, offset % FileMappingOffsetAlignment());
+}
+
+bool File::TryMemoryUnmapFile(void *addr, size_t len, size_t offset) {
+  const size_t alignment = FileMappingOffsetAlignment();
+  const size_t excess = offset % alignment;
+  if (!addr || !len ||
+      reinterpret_cast<uintptr_t>(addr) % alignment != excess ||
+      len > (std::numeric_limits<size_t>::max)() - excess) {
+    return false;
+  }
+  return TryMemoryUnmap(static_cast<char *>(addr) - excess, len + excess);
+}
+
 #if !defined(_WIN64) && !defined(_WIN32)
+
+File::Identity File::Identify(NativeHandle handle) {
+  struct stat st {};
+  if (::fstat(handle, &st) != 0) return {};
+  return {static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino),
+          true};
+}
+
+File::Identity File::IdentifyPath(const std::string &path) {
+  struct stat st {};
+  if (::lstat(path.c_str(), &st) != 0) return {};
+  return {static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino),
+          true};
+}
+
+bool File::DeleteIfSame(const std::string &path, const Identity &identity) {
+  if (!identity.valid) return false;
+  const auto current = IdentifyPath(path);
+  if (!current.valid) return errno == ENOENT;
+  if (!(current == identity)) return true;
+  return ::unlink(path.c_str()) == 0 || errno == ENOENT;
+}
 
 static inline int OpenSafely(const char *path, int flags) {
   // Set close-on-exec atomically with open: a later fcntl can race with a
@@ -165,6 +257,15 @@ bool File::create(const char *path, size_t len, bool direct) {
     return false;
   }
 
+  read_only_ = false;
+  native_handle_ = fd;
+  return true;
+}
+
+bool File::create_exclusive(const char *path) {
+  ailego_false_if_false(native_handle_ == File::InvalidHandle && path);
+  int fd = OpenSafely(path, O_RDWR | O_CREAT | O_EXCL);
+  ailego_false_if_lt_zero(fd);
   read_only_ = false;
   native_handle_ = fd;
   return true;
@@ -313,12 +414,28 @@ ssize_t File::offset() const {
 }
 
 void *File::MemoryMap(NativeHandle handle, ssize_t off, size_t len, int opts) {
+  if (off < 0 || len == 0) {
+    errno = EINVAL;
+    return nullptr;
+  }
+  // A file can have been written on a machine with a smaller page size.
+  // Keep the logical offset independent of the OS mapping boundary.
+  const size_t excess = static_cast<size_t>(off) % FileMappingOffsetAlignment();
+  if (len > std::numeric_limits<size_t>::max() - excess ||
+      ((opts & File::MMAP_HUGE_PAGE) && excess != 0)) {
+    errno = EINVAL;
+    return nullptr;
+  }
   int prot =
       ((opts & File::MMAP_READONLY) ? PROT_READ : PROT_READ | PROT_WRITE);
   int flags = (opts & File::MMAP_SHARED) ? MAP_SHARED : MAP_PRIVATE;
 
 #if defined(MAP_POPULATE)
-  if (opts & File::MMAP_POPULATE) {
+  // Populating the mapping is optional. Keep lazy access available when
+  // process pressure leaves no room to fault in the whole extent.
+  const size_t populate =
+      (opts & File::MMAP_POPULATE) ? ReserveMappedPages(len + excess) : 0;
+  if (populate) {
     flags |= MAP_POPULATE;
   }
 #endif
@@ -329,13 +446,15 @@ void *File::MemoryMap(NativeHandle handle, ssize_t off, size_t len, int opts) {
   }
 #endif
 
-  void *addr = mmap(nullptr, len, prot, flags, handle, off);
-  ailego_null_if_false(addr != MAP_FAILED);
+  void *base = mmap(nullptr, len + excess, prot, flags, handle, off - excess);
+#if defined(MAP_POPULATE)
+  FinishMappedPages(populate, base != MAP_FAILED);
+#endif
+  ailego_null_if_false(base != MAP_FAILED);
+  void *addr = static_cast<char *>(base) + excess;
 
-  if (opts & File::MMAP_LOCKED) {
-    mlock(addr, len);
-  }
-  if (opts & File::MMAP_WARMUP) {
+  const bool locked = (opts & File::MMAP_LOCKED) && MemoryLock(addr, len);
+  if (!locked && (opts & File::MMAP_WARMUP)) {
     File::MemoryWarmup(addr, len);
   }
   return addr;
@@ -352,7 +471,9 @@ void *File::MemoryMap(size_t len, int opts) {
   int flags = (opts & File::MMAP_SHARED) ? MAP_SHARED | MAP_ANONYMOUS
                                          : MAP_PRIVATE | MAP_ANONYMOUS;
 #if defined(MAP_POPULATE)
-  if (opts & File::MMAP_POPULATE) {
+  const size_t populate =
+      (opts & File::MMAP_POPULATE) ? ReserveMappedPages(len) : 0;
+  if (populate) {
     flags |= MAP_POPULATE;
   }
 #endif
@@ -362,6 +483,9 @@ void *File::MemoryMap(size_t len, int opts) {
   }
 #endif
   void *addr = mmap(nullptr, len, prot, flags, -1, 0);
+#if defined(MAP_POPULATE)
+  FinishMappedPages(populate, addr != MAP_FAILED);
+#endif
   ailego_null_if_false(addr != MAP_FAILED);
   return addr;
 #else
@@ -373,12 +497,33 @@ void *File::MemoryMap(size_t len, int opts) {
 
 void *File::MemoryRemap(void *oldptr, size_t oldsize, void *newptr,
                         size_t newsize) {
+#if defined(__linux__) || defined(__linux) || defined(__NetBSD__)
+  const size_t page_size = getpagesize();
+  const size_t excess = reinterpret_cast<uintptr_t>(oldptr) % page_size;
+  if (!oldptr || oldsize == 0 || newsize == 0 ||
+      oldsize > std::numeric_limits<size_t>::max() - excess ||
+      newsize > std::numeric_limits<size_t>::max() - excess ||
+      (newptr && reinterpret_cast<uintptr_t>(newptr) % page_size != excess)) {
+    errno = EINVAL;
+    return nullptr;
+  }
+  void *oldbase = static_cast<char *>(oldptr) - excess;
+  void *newbase = newptr ? static_cast<char *>(newptr) - excess : nullptr;
+  void *base;
 #if defined(__linux) || defined(__linux__)
-  return newptr ? mremap(oldptr, oldsize, newsize, MREMAP_FIXED, newptr)
-                : mremap(oldptr, oldsize, newsize, MREMAP_MAYMOVE);
+  if (newbase == oldbase) {
+    base = mremap(oldbase, oldsize + excess, newsize + excess, 0);
+  } else if (newbase) {
+    base = mremap(oldbase, oldsize + excess, newsize + excess,
+                  MREMAP_FIXED | MREMAP_MAYMOVE, newbase);
+  } else {
+    base = mremap(oldbase, oldsize + excess, newsize + excess, MREMAP_MAYMOVE);
+  }
 #elif defined(__NetBSD__)
-  return newptr ? mremap(oldptr, oldsize, newptr, newsize, MAP_FIXED)
-                : mremap(oldptr, oldsize, nullptr, newsize, 0);
+  base = mremap(oldbase, oldsize + excess, newbase, newsize + excess,
+                newbase ? MAP_FIXED : 0);
+#endif
+  return base == MAP_FAILED ? nullptr : static_cast<char *>(base) + excess;
 #else
   (void)oldptr;
   (void)oldsize;
@@ -394,17 +539,14 @@ void File::MemoryUnmap(void *addr, size_t len) {
 }
 
 bool File::TryMemoryUnmap(void *addr, size_t len) {
-  return addr && ::munmap(addr, len) == 0;
+  return addr && len && ::munmap(addr, len) == 0;
 }
 
 bool File::MemoryFlush(void *addr, size_t len) {
   ailego_false_if_false(addr);
-  return (msync(addr, len, MS_ASYNC) == 0);
-}
-
-bool File::MemoryLock(void *addr, size_t len) {
-  ailego_false_if_false(addr && len);
-  return (mlock(addr, len) == 0);
+  const size_t excess = reinterpret_cast<uintptr_t>(addr) % getpagesize();
+  return (msync(static_cast<char *>(addr) - excess, len + excess, MS_ASYNC) ==
+          0);
 }
 
 bool File::MemoryUnlock(void *addr, size_t len) {
@@ -464,6 +606,65 @@ bool File::create(const char *path, size_t len, bool direct) {
   read_only_ = false;
   native_handle_ = file_handle;
   return true;
+}
+
+bool File::create_exclusive(const char *path) {
+  ailego_false_if_false(native_handle_ == File::InvalidHandle && path);
+  const std::wstring wpath = FileHelper::Utf8ToWide(path);
+  ailego_false_if_false(Utf8PathOk(path, wpath));
+  HANDLE file_handle =
+      ::CreateFileW(wpath.c_str(), GENERIC_WRITE | GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+  ailego_false_if_false(file_handle != INVALID_HANDLE_VALUE);
+  read_only_ = false;
+  native_handle_ = file_handle;
+  return true;
+}
+
+File::Identity File::Identify(NativeHandle handle) {
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!::GetFileInformationByHandle(handle, &info)) return {};
+  const uint64_t index =
+      (static_cast<uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+  return {info.dwVolumeSerialNumber, index, true};
+}
+
+File::Identity File::IdentifyPath(const std::string &path) {
+  const auto wpath = FileHelper::Utf8ToWide(path);
+  if (!Utf8PathOk(path.c_str(), wpath)) return {};
+  const HANDLE handle = ::CreateFileW(
+      wpath.c_str(), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+      nullptr);
+  if (handle == INVALID_HANDLE_VALUE) return {};
+  const auto identity = Identify(handle);
+  ::CloseHandle(handle);
+  return identity;
+}
+
+bool File::DeleteIfSame(const std::string &path, const Identity &identity) {
+  if (!identity.valid) return false;
+  const auto wpath = FileHelper::Utf8ToWide(path);
+  if (!Utf8PathOk(path.c_str(), wpath)) return false;
+  const HANDLE handle = ::CreateFileW(
+      wpath.c_str(), DELETE | FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    const auto error = ::GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+  }
+  const auto current = Identify(handle);
+  bool ok = current.valid;
+  if (current == identity) {
+    FILE_DISPOSITION_INFO disposition{TRUE};
+    ok = ::SetFileInformationByHandle(handle, FileDispositionInfo, &disposition,
+                                      sizeof(disposition));
+  }
+  ::CloseHandle(handle);
+  return ok;
 }
 
 //! Open a local file
@@ -677,28 +878,24 @@ void *File::MemoryMap(NativeHandle handle, ssize_t off, size_t len, int opts) {
   // length, and return base + excess. MemoryUnmap recovers the base by rounding
   // down to granularity.
 
-  SYSTEM_INFO si;
-  GetSystemInfo(&si);
-  DWORD granularity = si.dwAllocationGranularity;
-  ssize_t aligned_off = (off / (ssize_t)granularity) * (ssize_t)granularity;
-  size_t excess = (size_t)(off - aligned_off);
+  const auto granularity = static_cast<ssize_t>(FileMappingOffsetAlignment());
+  const ssize_t aligned_off = (off / granularity) * granularity;
+  const size_t excess = static_cast<size_t>(off - aligned_off);
 
   LARGE_INTEGER max_size;
   max_size.QuadPart = off + len;
 
-  HANDLE file_mapping = CreateFileMapping(
-      handle, nullptr,
-      ((opts & File::MMAP_READONLY) ? PAGE_READONLY : PAGE_READWRITE),
-      max_size.HighPart, max_size.LowPart, nullptr);
-  ailego_null_if_false(file_mapping != nullptr);
-
+  DWORD protection = PAGE_READONLY;
   DWORD desired_access = FILE_MAP_READ;
   if (!(opts & File::MMAP_READONLY)) {
-    desired_access |= FILE_MAP_WRITE;
+    const bool shared = (opts & File::MMAP_SHARED) != 0;
+    protection = shared ? PAGE_READWRITE : PAGE_WRITECOPY;
+    desired_access = shared ? FILE_MAP_WRITE : FILE_MAP_COPY;
   }
-  if (!(opts & File::MMAP_SHARED)) {
-    desired_access |= FILE_MAP_COPY;
-  }
+  HANDLE file_mapping =
+      CreateFileMapping(handle, nullptr, protection, max_size.HighPart,
+                        max_size.LowPart, nullptr);
+  ailego_null_if_false(file_mapping != nullptr);
 
   LARGE_INTEGER view_offset;
   view_offset.QuadPart = aligned_off;
@@ -710,10 +907,8 @@ void *File::MemoryMap(NativeHandle handle, ssize_t off, size_t len, int opts) {
 
   ailego_null_if_false(base);
   void *addr = (char *)base + excess;
-  if (opts & File::MMAP_LOCKED) {
-    VirtualLock(addr, len);
-  }
-  if (opts & File::MMAP_WARMUP) {
+  const bool locked = (opts & File::MMAP_LOCKED) && MemoryLock(addr, len);
+  if (!locked && (opts & File::MMAP_WARMUP)) {
     File::MemoryWarmup(addr, len);
   }
   return addr;
@@ -723,10 +918,8 @@ void *File::MemoryMap(size_t len, int opts) {
   void *addr =
       VirtualAlloc(nullptr, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
   ailego_null_if_false(addr);
-  if (opts & File::MMAP_LOCKED) {
-    VirtualLock(addr, len);
-  }
-  if (opts & File::MMAP_WARMUP) {
+  const bool locked = (opts & File::MMAP_LOCKED) && MemoryLock(addr, len);
+  if (!locked && (opts & File::MMAP_WARMUP)) {
     File::MemoryWarmup(addr, len);
   }
   return addr;
@@ -752,36 +945,40 @@ bool File::MemoryFlush(void *addr, size_t /*len*/) {
   return (!!FlushViewOfFile(addr, 0));
 }
 
-bool File::MemoryLock(void *addr, size_t len) {
-  ailego_false_if_false(addr && len);
-  return (!!VirtualLock(addr, len));
-}
-
 bool File::MemoryUnlock(void *addr, size_t len) {
   ailego_false_if_false(addr && len);
   return (!!VirtualUnlock(addr, len));
 }
 
-static inline int getpagesize() {
-  SYSTEM_INFO info;
-  GetSystemInfo(&info);
-  return info.dwPageSize;
-}
 #endif
 
+bool File::MemoryLock(void *addr, size_t len) {
+  const size_t reserved = addr ? ReserveMappedPages(addr, len) : 0;
+  if (!reserved) return false;
+#if defined(_WIN64) || defined(_WIN32)
+  const bool locked = ::VirtualLock(addr, len) != 0;
+#else
+  const bool locked = ::mlock(addr, len) == 0;
+#endif
+  // A failed lock need not leave the working set unchanged.
+  FinishMappedPages(reserved, true);
+  return locked;
+}
+
 void File::MemoryWarmup(void *addr, size_t len) {
-  static int page_size = getpagesize();
+  const size_t reserved = addr ? ReserveMappedPages(addr, len) : 0;
+  if (!reserved) return;
 
-  if (addr && len) {
-    uint8_t *p = reinterpret_cast<uint8_t *>(addr);
-    uint8_t *end = p + len;
-    volatile uint8_t tmp = 0;
-
-    while (p < end) {
-      tmp ^= *p;
-      p += page_size;
-    }
+  const size_t page = MemoryLimitPool::page_buffer_size();
+  const auto *bytes = static_cast<const uint8_t *>(addr);
+  size_t step = page - reinterpret_cast<uintptr_t>(addr) % page;
+  volatile uint8_t touched = 0;
+  for (size_t offset = 0;; step = page) {
+    touched ^= bytes[offset];
+    if (len - offset <= step) break;
+    offset += step;
   }
+  FinishMappedPages(reserved, true);
 }
 
 }  // namespace ailego

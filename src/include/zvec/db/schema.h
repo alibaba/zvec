@@ -25,6 +25,7 @@ namespace zvec {
 
 const uint64_t MAX_DOC_COUNT_PER_SEGMENT = 10000000;
 const uint64_t MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD = 1000;
+const uint64_t MAX_DOC_COUNT_PER_SEGMENT_MAX_THRESHOLD = INT32_MAX;
 
 /*
  * Field schema

@@ -365,7 +365,8 @@ int HnswStreamer::init(
 
 int HnswStreamer::cleanup() {
   if (state_ == STATE_OPENED) {
-    this->close();
+    const int ret = this->close();
+    if (ret != 0) return ret;
   }
 
   LOG_INFO("HnswStreamer cleanup");
@@ -465,6 +466,12 @@ int HnswStreamer::dump_with_vectors(const IndexDumper::Pointer &dumper) {
   if (state_ != STATE_OPENED || !build_vector_source_) {
     return IndexError_NoReady;
   }
+  exclusive_operations_.fetch_add(1, std::memory_order_acq_rel);
+  AILEGO_DEFER(
+      [&] { exclusive_operations_.fetch_sub(1, std::memory_order_release); });
+  std::lock_guard<ailego::SharedMutex> lock(shared_mutex_);
+  const int neighbor_status = flush_neighbor_updates();
+  if (neighbor_status != 0) return neighbor_status;
   int ret = IndexHelper::SerializeToDumper(meta_, dumper.get());
   return ret != 0 ? ret
                   : entity_->dump_with_vectors(dumper, *build_vector_source_,
@@ -742,7 +749,8 @@ int HnswStreamer::open(IndexStorage::Pointer stg, bool read_only) {
     case HnswStorageMode::kBufferPool:
       alg_ = HnswAlgorithmBase::UPointer(
           new HnswAlgorithm<HnswBufferPoolStreamerEntity>(
-              static_cast<HnswBufferPoolStreamerEntity &>(*entity_)));
+              static_cast<HnswBufferPoolStreamerEntity &>(*entity_),
+              read_only));
       break;
     case HnswStorageMode::kContiguous: {
       auto &contiguous_entity =
@@ -753,18 +761,19 @@ int HnswStreamer::open(IndexStorage::Pointer stg, bool read_only) {
         return build_ret;
       }
       alg_ = HnswAlgorithmBase::UPointer(
-          new HnswAlgorithm<HnswContiguousStreamerEntity>(contiguous_entity));
+          new HnswAlgorithm<HnswContiguousStreamerEntity>(contiguous_entity,
+                                                          read_only));
       break;
     }
     case HnswStorageMode::kExternal:
       alg_ = HnswAlgorithmBase::UPointer(
           new HnswAlgorithm<HnswExternalStreamerEntity>(
-              static_cast<HnswExternalStreamerEntity &>(*entity_)));
+              static_cast<HnswExternalStreamerEntity &>(*entity_), read_only));
       break;
     default:
       alg_ =
           HnswAlgorithmBase::UPointer(new HnswAlgorithm<HnswMmapStreamerEntity>(
-              static_cast<HnswMmapStreamerEntity &>(*entity_)));
+              static_cast<HnswMmapStreamerEntity &>(*entity_), read_only));
       break;
   }
   ret = alg_->init();
@@ -779,10 +788,34 @@ int HnswStreamer::open(IndexStorage::Pointer stg, bool read_only) {
   return 0;
 }
 
+bool HnswStreamer::lock_for_add() {
+  if (shared_mutex_.try_lock_shared()) return true;
+  // A checkpoint can finish while the insert waits. Dumps still reject
+  // concurrent inserts instead of admitting them into a snapshot.
+  if (exclusive_operations_.load(std::memory_order_acquire)) return false;
+  std::lock_guard<std::mutex> lock(checkpoint_mutex_);
+  return !exclusive_operations_.load(std::memory_order_acquire) &&
+         shared_mutex_.try_lock_shared();
+}
+
+int HnswStreamer::flush_neighbor_updates() {
+  if (!alg_ || !alg_->has_pending_neighbors()) return 0;
+  return alg_->flush_neighbors([this]() {
+    auto context = create_context();
+    if (context) bind_add_dist_space(static_cast<HnswContext *>(context.get()));
+    return context;
+  });
+}
+
 int HnswStreamer::close() {
   LOG_INFO("HnswStreamer close");
+  exclusive_operations_.fetch_add(1, std::memory_order_acq_rel);
+  AILEGO_DEFER(
+      [&] { exclusive_operations_.fetch_sub(1, std::memory_order_release); });
+  std::lock_guard<ailego::SharedMutex> lock(shared_mutex_);
+  const int neighbor_status = flush_neighbor_updates();
+  if (neighbor_status != 0) return neighbor_status;
 
-  stats_.clear();
   if (metric_) {
     meta_.set_metric(metric_->name(), 0, metric_->params());
   }
@@ -794,6 +827,7 @@ int HnswStreamer::close() {
   if (ret != 0) {
     return ret;
   }
+  stats_.clear();
   state_ = STATE_INITED;
 
   return 0;
@@ -801,6 +835,10 @@ int HnswStreamer::close() {
 
 int HnswStreamer::flush(uint64_t checkpoint) {
   LOG_INFO("HnswStreamer flush checkpoint=%zu", (size_t)checkpoint);
+  std::lock_guard<std::mutex> checkpoint_lock(checkpoint_mutex_);
+  std::lock_guard<ailego::SharedMutex> lock(shared_mutex_);
+  const int neighbor_status = flush_neighbor_updates();
+  if (neighbor_status != 0) return neighbor_status;
 
   if (metric_) {
     meta_.set_metric(metric_->name(), 0, metric_->params());
@@ -812,8 +850,13 @@ int HnswStreamer::flush(uint64_t checkpoint) {
 int HnswStreamer::dump(const IndexDumper::Pointer &dumper) {
   LOG_INFO("HnswStreamer dump");
 
+  exclusive_operations_.fetch_add(1, std::memory_order_acq_rel);
+  AILEGO_DEFER(
+      [&] { exclusive_operations_.fetch_sub(1, std::memory_order_release); });
   shared_mutex_.lock();
   AILEGO_DEFER([&]() { shared_mutex_.unlock(); });
+  const int neighbor_status = flush_neighbor_updates();
+  if (neighbor_status != 0) return neighbor_status;
 
   int ret = IndexHelper::SerializeToDumper(meta_, dumper.get());
   if (ret != 0) {
@@ -849,8 +892,8 @@ IndexStreamer::Context::Pointer HnswStreamer::create_context() const {
     LOG_ERROR("CreateContext clone init failed");
     return Context::Pointer();
   }
-  HnswContext *ctx =
-      new (std::nothrow) HnswContext(meta_.dimension(), metric_, entity);
+  std::unique_ptr<HnswContext> ctx(
+      new (std::nothrow) HnswContext(meta_.dimension(), metric_, entity));
   if (ailego_unlikely(ctx == nullptr)) {
     LOG_ERROR("Failed to new HnswContext");
     return Context::Pointer();
@@ -870,7 +913,6 @@ IndexStreamer::Context::Pointer HnswStreamer::create_context() const {
 
   if (ailego_unlikely(ctx->init(HnswContext::kStreamerContext)) != 0) {
     LOG_ERROR("Init HnswContext failed");
-    delete ctx;
     return Context::Pointer();
   }
   uint32_t estimate_doc_count = 0;
@@ -883,7 +925,7 @@ IndexStreamer::Context::Pointer HnswStreamer::create_context() const {
 
   if (build_vector_source_) ctx->set_vector_source(build_vector_source_);
 
-  return Context::Pointer(ctx);
+  return Context::Pointer(std::move(ctx));
 }
 
 IndexProvider::Pointer HnswStreamer::create_provider() const {
@@ -968,7 +1010,7 @@ int HnswStreamer::add_with_id_impl(uint32_t id, const void *query,
                PARAM_HNSW_STREAMER_DOCS_SOFT_LIMIT.c_str());
     }
   }
-  if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
+  if (ailego_unlikely(!lock_for_add())) {
     LOG_ERROR("Cannot add vector while dumping index");
     (*stats_.mutable_discarded_count())++;
     return IndexError_Unsupported;
@@ -1012,7 +1054,12 @@ int HnswStreamer::add_with_id_impl(uint32_t id, const void *query,
     }
   }
 
-  level_t level = alg_->get_random_level();
+  // Per-call external sources are borrowed only until this add returns.
+  const bool replayable = storage_mode() != HnswStorageMode::kExternal ||
+                          build_vector_source_ || provider_;
+  const level_t level = alg_->get_random_level();
+  ret = ctx->prepare_insertion(level, replayable);
+  if (ret != 0) return ret;
   ret = entity_->add_vector_with_id(level, id, query);
   if (ailego_unlikely(ret != 0)) {
     LOG_ERROR("Hnsw streamer add vector failed");
@@ -1071,7 +1118,7 @@ int HnswStreamer::add_impl(uint64_t pkey, const void *query,
                PARAM_HNSW_STREAMER_DOCS_SOFT_LIMIT.c_str());
     }
   }
-  if (ailego_unlikely(!shared_mutex_.try_lock_shared())) {
+  if (ailego_unlikely(!lock_for_add())) {
     LOG_ERROR("Cannot add vector while dumping index");
     (*stats_.mutable_discarded_count())++;
     return IndexError_Unsupported;
@@ -1114,7 +1161,12 @@ int HnswStreamer::add_impl(uint64_t pkey, const void *query,
     }
   }
 
-  level_t level = alg_->get_random_level();
+  // Per-call external sources are borrowed only until this add returns.
+  const bool replayable = storage_mode() != HnswStorageMode::kExternal ||
+                          build_vector_source_ || provider_;
+  const level_t level = alg_->get_random_level();
+  ret = ctx->prepare_insertion(level, replayable);
+  if (ret != 0) return ret;
   node_id_t id;
   ret = entity_->add_vector(level, pkey, query, &id);
   if (ailego_unlikely(ret != 0)) {
@@ -1159,7 +1211,8 @@ int HnswStreamer::search_impl(const void *query, const IndexQueryMeta &qmeta,
     return IndexError_Cast;
   }
 
-  if (entity_->doc_cnt() <= ctx->get_bruteforce_threshold()) {
+  if (entity_->doc_cnt() <= ctx->get_bruteforce_threshold() ||
+      ailego_unlikely(alg_->has_pending_neighbors())) {
     return search_bf_impl(query, qmeta, count, context);
   }
 
@@ -1223,7 +1276,8 @@ int HnswStreamer::search_candidates_impl(
     return IndexError_InvalidArgument;
   }
 
-  if (entity_->doc_cnt() <= ctx->get_bruteforce_threshold()) {
+  if (entity_->doc_cnt() <= ctx->get_bruteforce_threshold() ||
+      ailego_unlikely(alg_->has_pending_neighbors())) {
     return IndexRunner::search_candidates_impl(query, qmeta, keys, context,
                                                scores);
   }

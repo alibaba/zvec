@@ -15,12 +15,17 @@
 
 #include <memory>
 #include <vector>
+#include <ailego/pattern/scope_guard.h>
+#include <turbo/quantizer/pq_int8_quantizer/pq_int8_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/utility/float_helper.h>
 #include <zvec/core/framework/index_context.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_meta.h>
 #include "diskann_entity.h"
+#include "diskann_pq_read_batch.h"
+#include "diskann_resident_pq_batch.h"
+#include "diskann_visit_filter.h"
 
 namespace zvec {
 namespace core {
@@ -51,6 +56,7 @@ class DistCalculator {
 
   inline void update_distance(const IndexMetric::MatrixDistance &distance) {
     distance_ = distance;
+    cosine_metric_ = false;
   }
 
   //! Reset query vector data
@@ -118,27 +124,96 @@ class DistCalculator {
     return dist(vec);
   }
 
-  inline void bind_quantizer(const turbo::Quantizer *quantizer,
-                             const uint8_t *codes, uint32_t code_size) {
+  void bind_quantizer(const turbo::Quantizer *quantizer, const uint8_t *codes,
+                      uint32_t code_size,
+                      IndexStorage::Segment::Pointer paged_codes = nullptr,
+                      ailego::VecBufferPool *pool = nullptr,
+                      const float *inverse_norms = nullptr) {
+    inverse_norms_ = inverse_norms;
     quantizer_ = quantizer;
     quant_codes_ = codes;
     quant_code_size_ = code_size;
+    paged_codes_ = std::move(paged_codes);
+    pq_pool_ = pool;
   }
 
-  void quantize_query(const void *query_rotated) {
-    quant_query_scratch_.resize(quantizer_->quantized_query_vector_length());
+  int quantize_query(const void *query_rotated) try {
+    if (!quantizer_ || !query_rotated) return IndexError_InvalidArgument;
+    cosine_pq_ = cosine_metric_
+                     ? dynamic_cast<const turbo::PqInt8Quantizer *>(quantizer_)
+                     : nullptr;
+    quant_query_scratch_.resize(quantizer_->quantized_query_vector_length() *
+                                (cosine_pq_ && !inverse_norms_ ? 2 : 1));
+    if (cosine_pq_ &&
+        cosine_pq_->quantize_cosine_query(
+            query_rotated, quant_query_scratch_.data(), !inverse_norms_)) {
+      return 0;
+    }
+    cosine_pq_ = nullptr;
     quantizer_->quantize_query(query_rotated, quant_query_scratch_.data());
     quant_dist_impl_ =
         quantizer_->distance(quant_query_scratch_.data(), IndexQueryMeta());
+    return quant_dist_impl_.valid() ? 0 : IndexError_Unsupported;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
   }
 
-  void quantized_dist(const diskann_id_t *ids, uint32_t n, float *dists) {
+  int quantized_dist(const diskann_id_t *ids, uint32_t n, float *dists) try {
+    if (n == 0) return 0;
+    auto release =
+        ailego::ScopeGuard::Make([&] { resident_pq_batch_.release(); });
     quant_dp_list_.resize(n);
     for (uint32_t i = 0; i < n; ++i) {
-      quant_dp_list_[i] =
-          quant_codes_ + static_cast<size_t>(ids[i]) * quant_code_size_;
+      if (entity_ && ids[i] >= entity_->doc_cnt())
+        return IndexError_InvalidFormat;
+      if (!paged_codes_) {
+        if (!quant_codes_) return IndexError_NoReady;
+        quant_dp_list_[i] =
+            quant_codes_ + static_cast<size_t>(ids[i]) * quant_code_size_;
+      }
     }
-    quant_dist_impl_.batch(quant_dp_list_.data(), n, dists);
+    if (paged_codes_ &&
+        !(pq_pool_ && pq_pool_->cache_enabled() &&
+          resident_pq_batch_.read(*pq_pool_, *paged_codes_, ids, n,
+                                  quant_code_size_, quant_dp_list_, true))) {
+      const int status =
+          ReadPagedQuantizedCodes(*paged_codes_, ids, n, quant_code_size_,
+                                  quant_code_scratch_, quant_dp_list_.data());
+      if (status != 0) return status;
+    }
+    if (cosine_pq_ && inverse_norms_) {
+      cosine_pq_->calc_distance_dp_query_batch(
+          quant_dp_list_.data(), n, quant_query_scratch_.data(), dists);
+      for (uint32_t i = 0; i < n; ++i)
+        dists[i] = 1.0f + dists[i] * inverse_norms_[ids[i]];
+    } else if (cosine_pq_) {
+      cosine_pq_->cosine_distance_batch(quant_dp_list_.data(),
+                                        quant_query_scratch_.data(), n, dists);
+    } else {
+      quant_dist_impl_.batch(quant_dp_list_.data(), n, dists);
+    }
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  }
+
+  int quantized_dist_unvisited(const diskann_id_t *ids, uint32_t n,
+                               DiskAnnSearchVisitFilter &visited,
+                               DiskAnnReadVector<diskann_id_t> &unvisited,
+                               DiskAnnReadVector<float> &distances) try {
+    unvisited.clear();
+    for (uint32_t i = 0; i < n; ++i) {
+      if (entity_ && ids[i] >= entity_->doc_cnt())
+        return IndexError_InvalidFormat;
+      if (!visited.visited(ids[i])) {
+        visited.set_visited(ids[i]);
+        unvisited.push_back(ids[i]);
+      }
+    }
+    distances.resize(unvisited.size());
+    return quantized_dist(unvisited.data(), unvisited.size(), distances.data());
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
   }
 
   inline void clear() {
@@ -170,6 +245,8 @@ class DistCalculator {
   void bind_distance(const IndexMeta &meta, const IndexMetric::Pointer &measure,
                      const turbo::Quantizer::Pointer &external_quantizer) {
     data_quantizer_.reset();
+    cosine_metric_ =
+        meta.metric_name() == "Cosine" && measure->name() == "Cosine";
 
     // load(storage, metric) and IndexFlow can override the persisted metric.
     // A quantizer chosen for that persisted metric must not replace the
@@ -241,13 +318,20 @@ class DistCalculator {
   bool error_{false};
 
   const turbo::Quantizer *quantizer_{nullptr};
+  const turbo::PqInt8Quantizer *cosine_pq_{nullptr};
+  bool cosine_metric_{false};
+  const float *inverse_norms_{nullptr};
   const uint8_t *quant_codes_{nullptr};
   uint32_t quant_code_size_{0};
 
   turbo::DistanceImpl quant_dist_impl_{};
 
-  std::vector<const void *> quant_dp_list_;
-  std::vector<uint8_t> quant_query_scratch_;
+  DiskAnnReadVector<const void *> quant_dp_list_;
+  DiskAnnReadVector<uint8_t> quant_query_scratch_;
+  DiskAnnReadVector<uint8_t> quant_code_scratch_;
+  IndexStorage::Segment::Pointer paged_codes_;
+  ailego::VecBufferPool *pq_pool_{nullptr};
+  ResidentPqBatch resident_pq_batch_;
 };
 
 }  // namespace core

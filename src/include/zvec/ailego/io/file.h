@@ -28,6 +28,17 @@ class ZVEC_AILEGO_API File {
   //! Native Handle in OS
   typedef FileHelper::NativeHandle NativeHandle;
 
+  struct Identity {
+    uint64_t volume{0};
+    uint64_t file{0};
+    bool valid{false};
+
+    bool operator==(const Identity &other) const {
+      return valid && other.valid && volume == other.volume &&
+             file == other.file;
+    }
+  };
+
   //! Invalid Handle
   static constexpr NativeHandle InvalidHandle = (NativeHandle)(-1);
 
@@ -84,8 +95,19 @@ class ZVEC_AILEGO_API File {
     return native_handle_;
   }
 
+  Identity identity() const {
+    return Identify(native_handle_);
+  }
+
+  static Identity Identify(NativeHandle handle);
+  static Identity IdentifyPath(const std::string &path);
+  static bool DeleteIfSame(const std::string &path, const Identity &identity);
+
   //! Create a local file
   bool create(const char *path, size_t size, bool direct);
+
+  //! Create an empty file only when the path is unused.
+  bool create_exclusive(const char *path);
 
   //! Open a local file
   bool open(const char *path, bool rdonly, bool direct);
@@ -161,9 +183,15 @@ class ZVEC_AILEGO_API File {
     return File::MemoryMap(native_handle_, off, len, opts);
   }
 
-  //! Map a region of file into memory
+  //! Map a region of file into memory. Ordinary mappings accept arbitrary
+  //! byte offsets. Use TryMemoryUnmapFile with the original offset to release
+  //! a file view whose offset may be unaligned.
   static void *MemoryMap(NativeHandle handle, ssize_t off, size_t len,
                          int opts);
+
+  //! Bytes covered by an ordinary file mapping after native alignment.
+  //! Returns zero for an empty or unrepresentable extent.
+  static size_t MemoryMapFootprint(size_t offset, size_t len);
 
   //! Map an anonymous region into memory
   static void *MemoryMap(size_t len, int opts);
@@ -176,6 +204,9 @@ class ZVEC_AILEGO_API File {
   static void MemoryUnmap(void *addr, size_t len);
   // Report success before callers refund mapped-backing RSS ownership.
   static bool TryMemoryUnmap(void *addr, size_t len);
+
+  //! Unmap the logical address and length returned for a given file offset.
+  static bool TryMemoryUnmapFile(void *addr, size_t len, size_t offset);
 
   //! Synchronize a memory map
   static bool MemoryFlush(void *addr, size_t len);

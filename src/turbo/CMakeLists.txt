@@ -130,7 +130,10 @@ if(NOT ANDROID AND AUTO_DETECT_ARCH AND
         ZVEC_TURBO_SPARSE_HAVE_AVX512FP16)
 
     # SSE2
-    file(GLOB_RECURSE SSE2_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/distance/sse2/*.cc)
+    file(GLOB_RECURSE SSE2_SRCS
+        ${CMAKE_CURRENT_SOURCE_DIR}/distance/sse2/*.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/rotate/sse2/*.cc
+    )
     set_source_files_properties(
         ${SSE2_SRCS}
         PROPERTIES
@@ -197,6 +200,93 @@ if(NOT IOS AND NOT MSVC AND (AUTO_DETECT_ARCH OR ANDROID) AND
         PROPERTIES
         COMPILE_FLAGS "${TURBO_MARCH_FLAG_NEON_FP16}"
     )
+endif()
+
+# Use the compiler-target probe, including macOS cross builds. These kernels
+# must not inherit extra ISA features from a host CPU model flag.
+if(ZVEC_TOPK_TARGET_X86)
+    if(MSVC)
+        set(_TURBO_INTERLEAVED_AVX2_FLAGS "/arch:AVX2")
+    elseif(CMAKE_SIZEOF_VOID_P EQUAL 8)
+        set(_TURBO_INTERLEAVED_AVX2_FLAGS "-march=x86-64 -mavx2 -mfma -mf16c")
+    else()
+        set(_TURBO_INTERLEAVED_AVX2_FLAGS "-march=i686 -mavx2 -mfma -mf16c")
+    endif()
+    set_source_files_properties(
+        distance/avx2/interleaved_many_to_many.cc
+        rotate/avx2/fht/fht.cc
+        rotate/avx2/opq/opq.cc
+        PROPERTIES COMPILE_FLAGS "${_TURBO_INTERLEAVED_AVX2_FLAGS}")
+endif()
+
+# Keep the AVX-512 kernels within the ISA promised by their dispatch gates.
+if(ZVEC_TOPK_TARGET_X86)
+    if(MSVC)
+        set(_TURBO_INTERLEAVED_AVX512_FLAGS "/arch:AVX512")
+    elseif(CMAKE_SIZEOF_VOID_P EQUAL 8)
+        set(_TURBO_INTERLEAVED_AVX512_FLAGS "-march=x86-64 -mavx512f -mf16c")
+    else()
+        set(_TURBO_INTERLEAVED_AVX512_FLAGS "-march=i686 -mavx512f -mf16c")
+    endif()
+    set_source_files_properties(
+        distance/avx512/interleaved_many_to_many.cc
+        rotate/avx512/fht/fht.cc
+        rotate/avx512/opq/opq.cc
+        PROPERTIES COMPILE_FLAGS "${_TURBO_INTERLEAVED_AVX512_FLAGS}")
+    if(NOT MSVC)
+        # Match the original FMA contraction on OPQ's scalar tail.
+        set_property(SOURCE rotate/avx512/opq/opq.cc
+            APPEND PROPERTY COMPILE_OPTIONS -mfma)
+    endif()
+endif()
+
+# The AVX2 and AVX-512 rotation kernels above use a baseline -march. Preserve
+# the scheduling of the probed CPU models without enabling their additional
+# instructions.
+if(ZVEC_TOPK_TARGET_X86 AND NOT MSVC)
+    foreach(_isa AVX2 AVX512)
+        if(TURBO_MARCH_FLAG_${_isa} MATCHES "^-march=(.+)$")
+            set(_rotate_tune "-mtune=${CMAKE_MATCH_1}")
+            string(TOLOWER "${_isa}" _rotate_dir)
+            set_property(SOURCE
+                rotate/${_rotate_dir}/fht/fht.cc
+                rotate/${_rotate_dir}/opq/opq.cc
+                APPEND PROPERTY COMPILE_OPTIONS "${_rotate_tune}")
+        endif()
+    endforeach()
+endif()
+
+# The generic matrix kernel is compiled for the project's baseline. Enabling
+# a wider ISA in these two files must not silently fuse a multiply and add
+# that the baseline rounds separately. With an FMA baseline, inherit its FP
+# contraction policy for the equivalent multiply/add expressions.
+if(ZVEC_TOPK_TARGET_X86)
+    unset(ZVEC_MATRIX_BASELINE_HAS_FMA CACHE)
+    check_cxx_source_compiles([=[
+        #if !defined(__FMA__) && !(defined(_MSC_VER) && defined(__AVX2__))
+        #error Baseline has no FMA
+        #endif
+        int main() { return 0; }
+    ]=] ZVEC_MATRIX_BASELINE_HAS_FMA)
+    if(NOT ZVEC_MATRIX_BASELINE_HAS_FMA)
+        if(MSVC)
+            set(_matrix_contract_flag "/fp:strict")
+        else()
+            set(_matrix_contract_flag "-ffp-contract=off")
+        endif()
+        set_property(SOURCE distance/avx2/interleaved_many_to_many.cc
+                            distance/avx512/interleaved_many_to_many.cc
+                     APPEND PROPERTY COMPILE_OPTIONS ${_matrix_contract_flag})
+    endif()
+endif()
+
+# The joint interleaved kernel uses baseline AArch64 NEON and FP32 arithmetic,
+# including FP16-to-FP32 conversion; it does not require FEAT_FP16 arithmetic.
+# Keep this translation unit at the ISA promised by its runtime dispatch gate.
+if(NOT MSVC AND _TURBO_TARGET_ARCH STREQUAL "arm64" AND
+   (NOT CMAKE_OSX_ARCHITECTURES OR CMAKE_OSX_ARCHITECTURES STREQUAL "arm64"))
+    set_source_files_properties(distance/neon/interleaved_many_to_many.cc
+        PROPERTIES COMPILE_FLAGS "-march=armv8-a")
 endif()
 
 set(ZVEC_TURBO_DEFS)

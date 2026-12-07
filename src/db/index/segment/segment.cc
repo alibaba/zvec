@@ -14,6 +14,7 @@
 
 #include "segment.h"
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -31,6 +32,7 @@
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/ailego/parallel/thread_queue.h>
+#include <zvec/ailego/utility/time_helper.h>
 #include <zvec/db/config.h>
 #include <zvec/db/doc.h>
 #include <zvec/db/index_params.h>
@@ -153,6 +155,11 @@ class SegmentImpl : public Segment,
                      std::nullopt,
                  bool include_vector = true) override;
 
+  DocPtrList fetch_batch(
+      const std::vector<uint64_t> &doc_ids,
+      const std::optional<std::vector<std::string>> &output_fields,
+      bool include_vector) override;
+
   CombinedVectorColumnIndexer::Ptr get_combined_vector_indexer(
       const std::string &field_name) const override;
 
@@ -255,6 +262,9 @@ class SegmentImpl : public Segment,
   ExecBatchPtr fetch(const std::vector<std::string> &columns,
                      int segment_doc_id) const override;
 
+  arrow::Result<ForwardReadState> prepare_forward_read(
+      const std::vector<std::string> &columns, bool with_deletion) override;
+
   bool has_identity_doc_ids() const override {
     return has_identity_doc_ids_;
   }
@@ -281,6 +291,8 @@ class SegmentImpl : public Segment,
 
  private:
   Status close();
+  // Caller holds seg_mtx_ exclusively (insert, dump, close, or public flush).
+  Status flush_unsafe();
   Status cleanup();
   bool ready_for_dump_block();
 
@@ -338,6 +350,19 @@ class SegmentImpl : public Segment,
 
   bool validate(const std::vector<std::string> &columns) const;
 
+  std::vector<std::string> fetch_columns(
+      const std::optional<std::vector<std::string>> &output_fields) const;
+
+  struct FetchProjection {
+    std::vector<std::string> columns;
+    std::shared_ptr<arrow::Schema> schema;
+  };
+  bool build_fetch_projection(
+      const std::optional<std::vector<std::string>> &output_fields,
+      FetchProjection &projection) const;
+  std::shared_ptr<const FetchProjection> default_fetch_projection() const;
+  void invalidate_fetch_projection();
+
   Status reopen_invert_indexer(bool read_only = false);
 
   // FTS helpers
@@ -360,6 +385,10 @@ class SegmentImpl : public Segment,
   TablePtr fetch_normal(const std::vector<std::string> &columns,
                         const std::shared_ptr<arrow::Schema> &result_schema,
                         const std::vector<int> &segment_doc_ids) const;
+  TablePtr fetch_shared_block(
+      const std::vector<std::string> &columns,
+      const std::shared_ptr<arrow::Schema> &result_schema,
+      const std::vector<int> &segment_doc_ids) const;
 
   // For performance tuning
   TablePtr fetch_perf(const std::vector<std::string> &columns,
@@ -370,7 +399,22 @@ class SegmentImpl : public Segment,
   const std::vector<uint64_t> *get_fetch_perf_chunk_offsets(
       const std::vector<std::string> &columns) const;
 
-  void fresh_persist_chunked_array();
+  // Arrow fields of locked fetch for `columns`. Caller holds seg_mtx_.
+  arrow::Result<arrow::FieldVector> forward_fields_unsafe(
+      const std::vector<std::string> &columns) const;
+
+  struct PersistedReadState;
+  using PersistedReadStatePtr = std::shared_ptr<const PersistedReadState>;
+
+  // Builds the read state from the current schema, meta and stores. Returns
+  // null when the segment does not use one (no mmap, or a writing segment
+  // that is not read-only).
+  Result<PersistedReadStatePtr> build_persisted_read_state() const;
+
+  // Replaces the read state; never fails. A failed build leaves no state, so
+  // forward reads use locked fetch. Called before Open publishes the segment
+  // or under exclusive seg_mtx_.
+  void publish_persisted_read_state();
 
  private:
   // scalar forward (uses segment-local doc ID)
@@ -407,6 +451,7 @@ class SegmentImpl : public Segment,
   std::string path_;
   std::string seg_path_;
   CollectionSchema::Ptr collection_schema_;
+  mutable std::shared_ptr<const FetchProjection> default_fetch_projection_;
   SegmentMeta::Ptr segment_meta_;
   VersionManager::Ptr version_manager_;
   SegmentOptions options_;
@@ -444,16 +489,35 @@ class SegmentImpl : public Segment,
   // helpers and the memory-component rebuild assume the caller holds it.
   mutable std::shared_mutex seg_mtx_;
 
-  bool need_destroyed_{false};
-
-  // For performance tuning
   static constexpr size_t INVALID_CHUNK_LAYOUT_ID =
       std::numeric_limits<size_t>::max();
-  std::vector<std::shared_ptr<arrow::ChunkedArray>> persist_chunk_arrays_;
-  std::unordered_map<std::string, int> col_idx_map_;
-  std::vector<std::vector<uint64_t>> chunk_layout_offsets_;
-  std::vector<size_t> persist_chunk_layout_ids_;
-  bool all_columns_same_chunk_layout_{false};
+
+  // Published as one snapshot. Sealed projections and read-only batch fetch
+  // share the same ChunkedArrays, including independently chunked DDL columns.
+  struct PersistedReadState {
+    struct Column {
+      std::shared_ptr<arrow::ChunkedArray> data;
+      arrow::Result<ForwardColumn::Ptr> forward{ForwardColumn::Ptr{}};
+      size_t fetch_layout{INVALID_CHUNK_LAYOUT_ID};
+    };
+
+    int64_t num_rows{0};
+    // Sealed IPC: projections get owning views. Otherwise (a read-only
+    // segment that still has a writing block) only batch fetch uses the state.
+    bool owning_views{false};
+    arrow::Result<IndexFilter::Ptr> deletion_filter{IndexFilter::Ptr{}};
+    std::unordered_map<std::string, Column> columns;
+    // Read-only batch fetch can locate all selected columns with one layout.
+    std::vector<std::vector<uint64_t>> fetch_offsets;
+    bool common_fetch_layout{false};
+  };
+
+  // Null when preparation is disabled or failed, or after close.
+  PersistedReadStatePtr persisted_read_state_;
+  // Set by close() under seg_mtx_. A missing read state alone does not mean
+  // the segment is closed.
+  bool closed_{false};
+  bool need_destroyed_{false};
 
   // Inner classes
   class CombinedRecordBatchReader;
@@ -551,7 +615,9 @@ Status SegmentImpl::Open(const SegmentOptions &options) {
 
   fresh_persist_block_offset();
 
-  fresh_persist_chunked_array();
+  // The read state is an optimization. Failing to prepare it must not make
+  // the segment unopenable; queries use locked fetch instead.
+  publish_persisted_read_state();
 
   // All persisted doc IDs must be loaded before checking identity.
   if (options_.read_only_) {
@@ -603,7 +669,9 @@ Status SegmentImpl::close() {
   // Exclusive: flush() below rewrites the stores readers read; destroy()
   // reaches here without the lock.
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
-  flush();
+  closed_ = true;
+  persisted_read_state_.reset();
+  flush_unsafe();
   if (invert_indexers_) {
     invert_indexers_.reset();
   }
@@ -926,7 +994,7 @@ Status SegmentImpl::internal_insert(Doc &doc) {
   doc.set_doc_id(g_doc_id);
 
   if (ready_for_dump_block()) {
-    auto s = flush();
+    auto s = flush_unsafe();
     CHECK_RETURN_STATUS(s);
   }
 
@@ -1076,6 +1144,83 @@ Status SegmentImpl::Delete(uint64_t g_doc_id) {
 }
 
 
+std::vector<std::string> SegmentImpl::fetch_columns(
+    const std::optional<std::vector<std::string>> &output_fields) const {
+  std::vector<std::string> forward_columns;
+  forward_columns.push_back(GLOBAL_DOC_ID);
+  forward_columns.push_back(USER_ID);
+  if (!output_fields.has_value()) {
+    // No output_fields specified: return all forward fields
+    for (const auto &field : collection_schema_->forward_fields()) {
+      forward_columns.push_back(field->name());
+    }
+  } else {
+    // output_fields specified: only return requested fields that exist
+    const auto &requested = *output_fields;
+    std::unordered_set<std::string> requested_set(requested.begin(),
+                                                  requested.end());
+    for (const auto &field : collection_schema_->forward_fields()) {
+      if (requested_set.count(field->name())) {
+        forward_columns.push_back(field->name());
+      }
+    }
+  }
+
+  return forward_columns;
+}
+
+bool SegmentImpl::build_fetch_projection(
+    const std::optional<std::vector<std::string>> &output_fields,
+    FetchProjection &projection) const {
+  projection.columns = fetch_columns(output_fields);
+  const auto &forward_columns = projection.columns;
+
+  // Build result schema
+  std::vector<std::shared_ptr<arrow::Field>> fields;
+  for (size_t i = 0; i < forward_columns.size(); ++i) {
+    const auto &col = forward_columns[i];
+    if (col == GLOBAL_DOC_ID) {
+      fields.push_back(arrow::field(GLOBAL_DOC_ID, arrow::uint64()));
+    } else if (col == USER_ID) {
+      fields.push_back(arrow::field(USER_ID, arrow::utf8()));
+    } else {
+      auto *field = collection_schema_->get_field(col);
+      std::shared_ptr<arrow::Field> arrow_field;
+      auto status = ConvertFieldSchemaToArrowField(field, &arrow_field);
+      if (!status.ok()) {
+        LOG_ERROR("Convert field schema failed: %s",
+                  field->to_string().c_str());
+        return false;
+      }
+      fields.push_back(std::move(arrow_field));
+    }
+  }
+  projection.schema = std::make_shared<arrow::Schema>(fields);
+
+  return true;
+}
+
+std::shared_ptr<const SegmentImpl::FetchProjection>
+SegmentImpl::default_fetch_projection() const {
+  // Fetch holds seg_mtx_ shared and schema changes invalidate under its
+  // exclusive lock. Concurrent readers can publish equivalent projections.
+  auto cached = std::atomic_load_explicit(&default_fetch_projection_,
+                                          std::memory_order_acquire);
+  if (cached) return cached;
+  auto built = std::make_shared<FetchProjection>();
+  if (!build_fetch_projection(std::nullopt, *built)) return nullptr;
+  std::shared_ptr<const FetchProjection> result = std::move(built);
+  std::atomic_store_explicit(&default_fetch_projection_, result,
+                             std::memory_order_release);
+  return result;
+}
+
+void SegmentImpl::invalidate_fetch_projection() {
+  std::atomic_store_explicit(&default_fetch_projection_,
+                             std::shared_ptr<const FetchProjection>{},
+                             std::memory_order_release);
+}
+
 Doc::Ptr SegmentImpl::fetch(
     uint64_t g_doc_id,
     const std::optional<std::vector<std::string>> &output_fields,
@@ -1102,47 +1247,20 @@ Doc::Ptr SegmentImpl::fetch(
     return nullptr;
   }
 
-  std::vector<std::string> forward_columns;
-  forward_columns.push_back(GLOBAL_DOC_ID);
-  forward_columns.push_back(USER_ID);
+  FetchProjection local_projection;
+  std::shared_ptr<const FetchProjection> cached_projection;
+  const FetchProjection *projection;
   if (!output_fields.has_value()) {
-    // No output_fields specified: return all forward fields
-    for (const auto &field : collection_schema_->forward_fields()) {
-      forward_columns.push_back(field->name());
-    }
+    cached_projection = default_fetch_projection();
+    if (!cached_projection) return nullptr;
+    projection = cached_projection.get();
   } else {
-    // output_fields specified: only return requested fields that exist
-    const auto &requested = *output_fields;
-    std::unordered_set<std::string> requested_set(requested.begin(),
-                                                  requested.end());
-    for (const auto &field : collection_schema_->forward_fields()) {
-      if (requested_set.count(field->name())) {
-        forward_columns.push_back(field->name());
-      }
-    }
+    if (!build_fetch_projection(output_fields, local_projection))
+      return nullptr;
+    projection = &local_projection;
   }
-
-  // Build result schema
-  std::vector<std::shared_ptr<arrow::Field>> fields;
-  for (size_t i = 0; i < forward_columns.size(); ++i) {
-    const auto &col = forward_columns[i];
-    if (col == GLOBAL_DOC_ID) {
-      fields.push_back(arrow::field(GLOBAL_DOC_ID, arrow::uint64()));
-    } else if (col == USER_ID) {
-      fields.push_back(arrow::field(USER_ID, arrow::utf8()));
-    } else {
-      auto *field = collection_schema_->get_field(col);
-      std::shared_ptr<arrow::Field> arrow_field;
-      auto status = ConvertFieldSchemaToArrowField(field, &arrow_field);
-      if (!status.ok()) {
-        LOG_ERROR("Convert field schema failed: %s",
-                  field->to_string().c_str());
-        return nullptr;
-      }
-      fields.push_back(std::move(arrow_field));
-    }
-  }
-  auto result_schema = std::make_shared<arrow::Schema>(fields);
+  const auto &forward_columns = projection->columns;
+  const auto &result_schema = projection->schema;
 
   // fetch forward columns
   auto exec_batch = fetch_exec_unsafe(forward_columns, segment_doc_id);
@@ -1397,6 +1515,90 @@ Doc::Ptr SegmentImpl::fetch(
   }
 
   return doc;
+}
+
+DocPtrList SegmentImpl::fetch_batch(
+    const std::vector<uint64_t> &doc_ids,
+    const std::optional<std::vector<std::string>> &output_fields,
+    bool include_vector) {
+  if (include_vector || doc_ids.size() < 2) {
+    return Segment::fetch_batch(doc_ids, output_fields, include_vector);
+  }
+  std::shared_lock<std::shared_mutex> lock(seg_mtx_);
+  auto fallback = [&]() {
+    lock.unlock();
+    return Segment::fetch_batch(doc_ids, output_fields, include_vector);
+  };
+  const auto columns = fetch_columns(output_fields);
+  // Separate column files retain the existing reconstruction and error
+  // semantics. Shared row layouts can use a single batched table read.
+  auto shared_layout = [&](const BlockMeta &block) {
+    size_t present = 0;
+    for (const auto &column : columns) {
+      present += block.contain_column(column);
+    }
+    return present == 0 || present == columns.size();
+  };
+  for (const auto &block : get_persist_block_metas(BlockType::SCALAR)) {
+    if (!shared_layout(block)) return fallback();
+  }
+  if (segment_meta_->has_writing_forward_block() &&
+      !shared_layout(segment_meta_->writing_forward_block().value())) {
+    return fallback();
+  }
+
+  DocPtrList result(doc_ids.size());
+  std::vector<int> rows;
+  std::vector<size_t> positions;
+  rows.reserve(doc_ids.size());
+  positions.reserve(doc_ids.size());
+  for (size_t pos = 0; pos < doc_ids.size(); ++pos) {
+    auto it = std::lower_bound(doc_ids_.begin(), doc_ids_.end(), doc_ids[pos]);
+    if (it == doc_ids_.end() || *it != doc_ids[pos]) continue;
+    rows.push_back(static_cast<int>(it - doc_ids_.begin()));
+    positions.push_back(pos);
+  }
+  if (rows.empty()) return result;
+  auto table = fetch_unsafe(columns, rows);
+  if (!table || table->num_rows() != static_cast<int64_t>(rows.size()) ||
+      table->num_columns() != static_cast<int>(columns.size()) ||
+      !table->Validate().ok()) {
+    return fallback();
+  }
+  DocPtrList docs(rows.size());
+  for (auto &doc : docs) doc = std::make_shared<Doc>();
+  for (size_t col = 0; col < columns.size(); ++col) {
+    const auto &name = columns[col];
+    if (table->field(col)->name() != name) return fallback();
+    size_t offset = 0;
+    for (const auto &chunk : table->column(col)->chunks()) {
+      if (name == GLOBAL_DOC_ID) {
+        auto ids = std::dynamic_pointer_cast<arrow::UInt64Array>(chunk);
+        if (!ids || ids->null_count() != 0) return fallback();
+        for (int64_t row = 0; row < ids->length(); ++row) {
+          docs[offset + row]->set_doc_id(ids->Value(row));
+        }
+      } else if (name == USER_ID) {
+        auto pks = std::dynamic_pointer_cast<arrow::StringArray>(chunk);
+        if (!pks || pks->null_count() != 0) return fallback();
+        for (int64_t row = 0; row < pks->length(); ++row) {
+          docs[offset + row]->set_pk(std::string(pks->GetView(row)));
+        }
+      } else {
+        auto *field = collection_schema_->get_field(name);
+        if (!field || !ConvertArrowColumnToDocFields(chunk.get(), *field,
+                                                     docs.begin() + offset)
+                           .ok()) {
+          return fallback();
+        }
+      }
+      offset += chunk->length();
+    }
+  }
+  for (size_t row = 0; row < rows.size(); ++row) {
+    result[positions[row]] = std::move(docs[row]);
+  }
+  return result;
 }
 
 CombinedVectorColumnIndexer::Ptr SegmentImpl::get_combined_vector_indexer(
@@ -1796,9 +1998,6 @@ Status SegmentImpl::drop_vector_index(
     return Status::OK();
   }
 
-  auto vector_index_params =
-      std::dynamic_pointer_cast<VectorIndexParams>(field->index_params());
-
   auto block_id = allocate_block_id();
 
   auto field_with_default_index = std::make_shared<FieldSchema>(*field);
@@ -1819,8 +2018,7 @@ Status SegmentImpl::drop_vector_index(
   CHECK_RETURN_STATUS(s);
 
   (*vector_indexers)[column] = new_vector_indexer;
-  new_segment_meta->remove_vector_persisted_block(
-      column, vector_index_params->quantize_type() != QuantizeType::UNDEFINED);
+  new_segment_meta->remove_vector_persisted_block(column);
 
   BlockMeta block;
   block.set_id(block_id);
@@ -1842,9 +2040,13 @@ Status SegmentImpl::reload_vector_index(
         &vector_indexers,
     const std::unordered_map<std::string, VectorColumnIndexer::Ptr>
         &quant_vector_indexers) {
+  std::lock_guard<std::shared_mutex> lock(seg_mtx_);
   collection_schema_ = std::make_shared<CollectionSchema>(schema);
+  invalidate_fetch_projection();
   segment_meta_ = new_segment_meta;
   fresh_persist_block_offset();
+  // Never aborts the reload: the indexers below must still be installed.
+  publish_persisted_read_state();
 
   auto vector_fields = schema.vector_fields();
 
@@ -2030,7 +2232,7 @@ Status SegmentImpl::create_scalar_index(const std::vector<std::string> &columns,
     accu_doc_count += batch_value->num_rows();
   }
 
-  s = new_scalar_indexer->seal();
+  s = new_scalar_indexer->seal(field_names);
   CHECK_RETURN_STATUS(s);
 
   BlockMeta block;
@@ -2090,7 +2292,7 @@ Status SegmentImpl::drop_scalar_index(const std::vector<std::string> &columns,
   auto s = invert_indexers_->create_snapshot(new_invert_index_path);
   CHECK_RETURN_STATUS(s);
 
-  // The snapshot copy is mutated below to remove dropped columns and seal.
+  // Mutate the snapshot copy to remove the dropped columns.
   auto new_scalar_indexer = InvertedIndexer::CreateAndOpen(
       collection_schema_->name(), new_invert_index_path, false, invert_fields,
       false);
@@ -2103,7 +2305,16 @@ Status SegmentImpl::drop_scalar_index(const std::vector<std::string> &columns,
     CHECK_RETURN_STATUS(s);
   }
 
-  s = new_scalar_indexer->seal();
+  // Retained fields usually came from a sealed segment. Persist the metadata
+  // deletes without forcing their existing postings through compaction again.
+  std::vector<std::string> unsealed;
+  for (const auto &name : field_names) {
+    if (!(*new_scalar_indexer)[name]->is_sealed()) {
+      unsealed.push_back(name);
+    }
+  }
+  s = unsealed.empty() ? new_scalar_indexer->flush()
+                       : new_scalar_indexer->seal(unsealed);
   CHECK_RETURN_STATUS(s);
 
   BlockMeta block;
@@ -2122,8 +2333,14 @@ Status SegmentImpl::drop_scalar_index(const std::vector<std::string> &columns,
 Status SegmentImpl::reload_scalar_index(
     const CollectionSchema &schema, const SegmentMeta::Ptr &segment_meta,
     const InvertedIndexer::Ptr &scalar_indexer) {
+  std::lock_guard<std::shared_mutex> lock(seg_mtx_);
   collection_schema_ = std::make_shared<CollectionSchema>(schema);
+  invalidate_fetch_projection();
   segment_meta_ = segment_meta;
+  // Block offsets must match the new meta on every return below.
+  fresh_persist_block_offset();
+  // Never aborts the reload: the indexer below must still be installed.
+  publish_persisted_read_state();
 
   if (invert_indexers_ == scalar_indexer) {
     return Status::OK();
@@ -2138,7 +2355,6 @@ Status SegmentImpl::reload_scalar_index(
     return Status::OK();
   }
 
-  fresh_persist_block_offset();
 
   if (invert_indexers_) {
     auto old_dir = invert_indexers_->working_dir();
@@ -2160,7 +2376,7 @@ Status SegmentImpl::dump() {
   if (sealed_) {
     return Status::NotSupported("Segment has been dumped.");
   }
-  auto s = flush();
+  auto s = flush_unsafe();
   CHECK_RETURN_STATUS(s);
 
   if (invert_indexers_) {
@@ -2178,15 +2394,19 @@ Status SegmentImpl::dump() {
 
 void SegmentImpl::remove_writing_forward_block() {
   // Exclusive: dump() has already released seg_mtx_ by the time the collection
-  // seals the switched-out segment.
+  // seals the switched-out segment. Queries cannot observe the segment
+  // between the two steps below.
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
   segment_meta_->remove_writing_forward_block();
+  publish_persisted_read_state();
 }
 
 Status SegmentImpl::flush() {
-  // Requires seg_mtx_ (Insert's buffer-full path, dump, close) or the
-  // collection's exclusive schema lock (CollectionImpl::flush): finish_/
-  // init_memory_components() below do not lock.
+  std::lock_guard<std::shared_mutex> lock(seg_mtx_);
+  return flush_unsafe();
+}
+
+Status SegmentImpl::flush_unsafe() {
   CHECK_SEGMENT_READONLY_RETURN_STATUS;
 
   if (wal_file_ == nullptr || !wal_file_->has_record()) {
@@ -2354,7 +2574,7 @@ TablePtr SegmentImpl::fetch_perf(
       chunk_arrays[i] = nullptr;
       continue;
     }
-    chunk_arrays[i] = persist_chunk_arrays_[col_idx_map_.at(columns[i])];
+    chunk_arrays[i] = persisted_read_state_->columns.at(columns[i]).data;
   }
 
   std::vector<std::shared_ptr<arrow::Array>> result_arrays(columns.size());
@@ -2423,48 +2643,237 @@ TablePtr SegmentImpl::fetch_perf(
 
 const std::vector<uint64_t> *SegmentImpl::get_fetch_perf_chunk_offsets(
     const std::vector<std::string> &columns) const {
-  size_t common_layout_id = INVALID_CHUNK_LAYOUT_ID;
-
-  for (const auto &column : columns) {
-    if (column == LOCAL_ROW_ID) {
-      continue;
-    }
-
-    auto col_idx_it = col_idx_map_.find(column);
-    if (col_idx_it == col_idx_map_.end()) {
-      return nullptr;
-    }
-    const auto col_idx = static_cast<size_t>(col_idx_it->second);
-    if (col_idx >= persist_chunk_layout_ids_.size()) {
-      return nullptr;
-    }
-
-    const auto layout_id = persist_chunk_layout_ids_[col_idx];
-    if (layout_id == INVALID_CHUNK_LAYOUT_ID ||
-        layout_id >= chunk_layout_offsets_.size()) {
-      return nullptr;
-    }
-
-    if (common_layout_id == INVALID_CHUNK_LAYOUT_ID) {
-      common_layout_id = layout_id;
-      continue;
-    }
-
-    if (layout_id != common_layout_id) {
-      return nullptr;
-    }
-  }
-
-  if (common_layout_id == INVALID_CHUNK_LAYOUT_ID) {
+  if (!persisted_read_state_ || persisted_read_state_->fetch_offsets.empty()) {
     return nullptr;
   }
-  return &chunk_layout_offsets_[common_layout_id];
+  const auto &state = *persisted_read_state_;
+  if (state.common_fetch_layout) return &state.fetch_offsets.front();
+  size_t common_layout = INVALID_CHUNK_LAYOUT_ID;
+  for (const auto &name : columns) {
+    if (name == LOCAL_ROW_ID) continue;
+    const auto it = state.columns.find(name);
+    if (it == state.columns.end() ||
+        it->second.fetch_layout == INVALID_CHUNK_LAYOUT_ID) {
+      return nullptr;
+    }
+    if (common_layout != INVALID_CHUNK_LAYOUT_ID &&
+        common_layout != it->second.fetch_layout) {
+      return nullptr;
+    }
+    common_layout = it->second.fetch_layout;
+  }
+  return common_layout == INVALID_CHUNK_LAYOUT_ID
+             ? nullptr
+             : &state.fetch_offsets[common_layout];
+}
+
+TablePtr SegmentImpl::fetch_shared_block(
+    const std::vector<std::string> &columns,
+    const std::shared_ptr<arrow::Schema> &result_schema,
+    const std::vector<int> &segment_doc_ids) const {
+  if (columns.empty() || segment_doc_ids.empty()) return nullptr;
+  size_t row_id_column = columns.size();
+  for (size_t i = 0; i < columns.size(); ++i) {
+    if (std::find(columns.begin(), columns.begin() + i, columns[i]) !=
+        columns.begin() + i) {
+      return nullptr;
+    }
+    if (columns[i] == LOCAL_ROW_ID) row_id_column = i;
+  }
+  const bool has_row_id = row_id_column != columns.size();
+  std::vector<std::string> physical_columns;
+  if (has_row_id) {
+    physical_columns.reserve(columns.size() - 1);
+    for (const auto &column : columns) {
+      if (column != LOCAL_ROW_ID) physical_columns.push_back(column);
+    }
+    if (physical_columns.empty()) return nullptr;
+  }
+  const auto &stored_columns = has_row_id ? physical_columns : columns;
+
+  const auto &blocks = get_persist_block_metas(BlockType::SCALAR);
+  const auto &offsets = get_persist_block_offsets(BlockType::SCALAR);
+  if (blocks.size() != offsets.size() ||
+      blocks.size() != persist_stores_.size()) {
+    return nullptr;
+  }
+  // All selected columns must have the same contiguous block layout. Map
+  // each requested row once, rather than rebuilding a row/column map.
+  int64_t persisted_rows = 0;
+  for (size_t i = 0; i < blocks.size(); ++i) {
+    if (offsets[i] != persisted_rows) return nullptr;
+    for (const auto &column : stored_columns) {
+      if (!blocks[i].contain_column(column)) return nullptr;
+    }
+    persisted_rows += blocks[i].doc_count_;
+  }
+
+  BaseForwardStore::Ptr store;
+  int64_t begin = 0;
+  int64_t end = 0;
+  const int first = segment_doc_ids.front();
+  if (first >= 0 && first < persisted_rows) {
+    auto it = std::upper_bound(offsets.begin(), offsets.end(), first);
+    const size_t index = it - offsets.begin() - 1;
+    begin = offsets[index];
+    end = begin + blocks[index].doc_count_;
+    store = persist_stores_[index];
+  } else if (segment_meta_->has_writing_forward_block() && memory_store_) {
+    const auto &block = segment_meta_->writing_forward_block().value();
+    for (const auto &column : stored_columns) {
+      if (!block.contain_column(column)) return nullptr;
+    }
+    begin = persisted_rows;
+    end = begin + block.doc_count_;
+    store = memory_store_;
+  }
+  if (!store) return nullptr;
+
+  if (std::any_of(segment_doc_ids.begin(), segment_doc_ids.end(),
+                  [&](int row) { return row < begin || row >= end; })) {
+    struct BlockRows {
+      BaseForwardStore::Ptr store;
+      std::vector<int> rows;
+      TablePtr table;
+    };
+    struct OutputRun {
+      BlockRows *group;
+      int64_t offset;
+      int64_t length;
+    };
+    // Allocate bookkeeping only for blocks touched by this request.
+    std::map<size_t, BlockRows> groups;
+    std::vector<OutputRun> runs;
+    runs.reserve(segment_doc_ids.size());
+    for (int row : segment_doc_ids) {
+      if (row < 0) return nullptr;
+      size_t index;
+      int64_t block_begin;
+      BaseForwardStore::Ptr selected;
+      if (row < persisted_rows) {
+        auto it = std::upper_bound(offsets.begin(), offsets.end(), row);
+        index = it - offsets.begin() - 1;
+        block_begin = offsets[index];
+        selected = persist_stores_[index];
+      } else {
+        if (!segment_meta_->has_writing_forward_block() || !memory_store_) {
+          return nullptr;
+        }
+        const auto &block = segment_meta_->writing_forward_block().value();
+        if (row >= persisted_rows + block.doc_count_) return nullptr;
+        for (const auto &column : stored_columns) {
+          if (!block.contain_column(column)) return nullptr;
+        }
+        index = blocks.size();
+        block_begin = persisted_rows;
+        selected = memory_store_;
+      }
+      auto &group = groups[index];
+      group.store = std::move(selected);
+      const int64_t offset = group.rows.size();
+      group.rows.push_back(static_cast<int>(row - block_begin));
+      if (!runs.empty() && runs.back().group == &group &&
+          runs.back().offset + runs.back().length == offset) {
+        ++runs.back().length;
+      } else {
+        runs.push_back({&group, offset, 1});
+      }
+    }
+    for (auto &entry : groups) {
+      auto &group = entry.second;
+      if (group.rows.empty()) continue;
+      if (!group.store) return nullptr;
+      group.table = group.store->fetch(stored_columns, group.rows);
+      if (!group.table ||
+          group.table->num_rows() != static_cast<int64_t>(group.rows.size()) ||
+          group.table->num_columns() !=
+              static_cast<int>(stored_columns.size())) {
+        return nullptr;
+      }
+      for (size_t i = 0; i < stored_columns.size(); ++i) {
+        const size_t output = i + (has_row_id && i >= row_id_column);
+        if (group.table->field(i)->name() != stored_columns[i] ||
+            !group.table->column(i)->type()->Equals(
+                result_schema->field(output)->type())) {
+          return nullptr;
+        }
+      }
+    }
+    std::vector<std::shared_ptr<arrow::ChunkedArray>> arrays(columns.size());
+    for (size_t i = 0; i < stored_columns.size(); ++i) {
+      arrow::ArrayVector chunks;
+      chunks.reserve(runs.size());
+      for (const auto &run : runs) {
+        // Store gathers own their buffers. Slices keep that ownership and avoid
+        // the Array -> Scalar -> Array round trip in the general fallback.
+        auto slice = run.group->table->column(i)->Slice(run.offset, run.length);
+        chunks.insert(chunks.end(), slice->chunks().begin(),
+                      slice->chunks().end());
+      }
+      const size_t output = i + (has_row_id && i >= row_id_column);
+      arrays[output] = std::make_shared<arrow::ChunkedArray>(
+          std::move(chunks), result_schema->field(output)->type());
+    }
+    if (has_row_id) {
+      arrow::UInt64Builder builder;
+      if (!builder.Reserve(segment_doc_ids.size()).ok()) return nullptr;
+      for (int row : segment_doc_ids) builder.UnsafeAppend(row);
+      auto ids = builder.Finish();
+      if (!ids.ok()) return nullptr;
+      arrays[row_id_column] = std::make_shared<arrow::ChunkedArray>(*ids);
+    }
+    return arrow::Table::Make(result_schema, std::move(arrays),
+                              segment_doc_ids.size());
+  }
+
+  std::vector<int> rows;
+  rows.reserve(segment_doc_ids.size());
+  for (int row : segment_doc_ids) {
+    if (row < begin || row >= end) return nullptr;
+    rows.push_back(static_cast<int>(row - begin));
+  }
+  auto table = store->fetch(stored_columns, rows);
+  if (!table || table->num_rows() != static_cast<int64_t>(rows.size()) ||
+      table->num_columns() != static_cast<int>(stored_columns.size())) {
+    return nullptr;
+  }
+  std::vector<std::shared_ptr<arrow::ChunkedArray>> arrays;
+  if (has_row_id) arrays.resize(columns.size());
+  for (size_t i = 0; i < stored_columns.size(); ++i) {
+    const size_t output = i + (has_row_id && i >= row_id_column);
+    const auto &array = table->column(i);
+    if (table->field(i)->name() != stored_columns[i] ||
+        array->num_chunks() != 1 || array->length() != table->num_rows() ||
+        !array->type()->Equals(result_schema->field(output)->type())) {
+      return nullptr;
+    }
+    if (has_row_id) arrays[output] = array;
+  }
+  if (has_row_id) {
+    arrow::UInt64Builder builder;
+    auto status = builder.Reserve(segment_doc_ids.size());
+    // The synthetic ID is segment-local, not relative to the selected block.
+    for (int row : segment_doc_ids) {
+      if (!status.ok()) break;
+      status = builder.Append(static_cast<uint64_t>(row));
+    }
+    std::shared_ptr<arrow::Array> ids;
+    if (status.ok()) status = builder.Finish(&ids);
+    if (!status.ok()) return nullptr;
+    arrays[row_id_column] = std::make_shared<arrow::ChunkedArray>(ids);
+    return arrow::Table::Make(result_schema, std::move(arrays), rows.size());
+  }
+  return arrow::Table::Make(result_schema, table->columns(), rows.size());
 }
 
 TablePtr SegmentImpl::fetch_normal(
     const std::vector<std::string> &columns,
     const std::shared_ptr<arrow::Schema> &result_schema,
     const std::vector<int> &segment_doc_ids) const {
+  if (auto table =
+          fetch_shared_block(columns, result_schema, segment_doc_ids)) {
+    return table;
+  }
   // Store scalars per column: column_index -> (output_row, scalar)
   std::vector<std::vector<std::pair<int, std::shared_ptr<arrow::Scalar>>>>
       column_results(columns.size());
@@ -2562,6 +2971,61 @@ TablePtr SegmentImpl::fetch_normal(
       continue;
     }
 
+    // A complete block already has the requested row order. Reuse its owned
+    // arrays instead of converting them to scalars and rebuilding them.
+    if (block_request_map.size() == 1 &&
+        block_table->num_rows() ==
+            static_cast<int64_t>(segment_doc_ids.size()) &&
+        block_table->num_columns() == static_cast<int>(fetch_columns.size())) {
+      const auto &rows = col_to_rows.begin()->second;
+      bool complete = rows.size() == segment_doc_ids.size();
+      for (size_t row = 0; complete && row < rows.size(); ++row) {
+        complete = rows[row].first == static_cast<int>(row);
+      }
+      for (const auto &entry : col_to_rows) {
+        complete = complete && entry.second == rows;
+      }
+      const auto local_row_id_count =
+          std::count(columns.begin(), columns.end(), LOCAL_ROW_ID);
+      complete = complete && local_row_id_count <= 1 &&
+                 fetch_columns.size() + local_row_id_count == columns.size();
+      std::vector<std::shared_ptr<arrow::ChunkedArray>> arrays(columns.size());
+      for (size_t col = 0; complete && col < columns.size(); ++col) {
+        if (columns[col] == LOCAL_ROW_ID) continue;
+        const auto it = std::lower_bound(fetch_columns.begin(),
+                                         fetch_columns.end(), columns[col]);
+        complete = it != fetch_columns.end() && *it == columns[col];
+        if (!complete) break;
+        const auto &array = block_table->column(it - fetch_columns.begin());
+        complete = array->num_chunks() == 1 &&
+                   array->length() == block_table->num_rows() &&
+                   array->type()->Equals(result_schema->field(col)->type());
+        arrays[col] = array;
+      }
+      if (complete) {
+        if (local_row_id_count == 1) {
+          arrow::UInt64Builder builder;
+          auto status = builder.Reserve(segment_doc_ids.size());
+          for (int row : segment_doc_ids) {
+            if (!status.ok()) break;
+            status = builder.Append(static_cast<uint64_t>(row));
+          }
+          std::shared_ptr<arrow::Array> array;
+          if (status.ok()) status = builder.Finish(&array);
+          if (!status.ok()) {
+            LOG_ERROR("Build row IDs failed: %s", status.ToString().c_str());
+            return nullptr;
+          }
+          const auto pos =
+              std::find(columns.begin(), columns.end(), LOCAL_ROW_ID);
+          arrays[pos - columns.begin()] =
+              std::make_shared<arrow::ChunkedArray>(std::move(array));
+        }
+        return arrow::Table::Make(result_schema, std::move(arrays),
+                                  segment_doc_ids.size());
+      }
+    }
+
     // Fill results
     for (size_t i = 0; i < fetch_columns.size(); ++i) {
       const std::string &col = fetch_columns[i];
@@ -2607,13 +3071,12 @@ TablePtr SegmentImpl::fetch_normal(
     std::sort(result_vec.begin(), result_vec.end());
 
     std::vector<std::shared_ptr<arrow::Scalar>> ordered_scalars;
+    auto it = result_vec.begin();
     for (int i = 0; i < static_cast<int>(segment_doc_ids.size()); ++i) {
-      auto it = std::find_if(
-          result_vec.begin(), result_vec.end(),
-          [i](const std::pair<int, std::shared_ptr<arrow::Scalar>> &p) {
-            return p.first == i;
-          });
-      if (it != result_vec.end()) {
+      while (it != result_vec.end() && it->first < i) {
+        ++it;
+      }
+      if (it != result_vec.end() && it->first == i) {
         ordered_scalars.push_back(it->second);
       } else {
         auto field = result_schema->GetFieldByName(col);
@@ -2672,6 +3135,27 @@ TablePtr SegmentImpl::fetch(const std::vector<std::string> &columns,
   return fetch_unsafe(columns, segment_doc_ids);
 }
 
+arrow::Result<arrow::FieldVector> SegmentImpl::forward_fields_unsafe(
+    const std::vector<std::string> &columns) const {
+  arrow::FieldVector fields;
+  fields.reserve(columns.size());
+  for (const auto &col : columns) {
+    if (col == LOCAL_ROW_ID || col == GLOBAL_DOC_ID) {
+      fields.push_back(arrow::field(col, arrow::uint64()));
+    } else if (col == USER_ID) {
+      fields.push_back(arrow::field(col, arrow::utf8()));
+    } else {
+      const auto *field = collection_schema_->get_field(col);
+      if (!field)
+        return arrow::Status::Invalid("Unknown forward column: ", col);
+      std::shared_ptr<arrow::Field> converted;
+      ARROW_RETURN_NOT_OK(ConvertFieldSchemaToArrowField(field, &converted));
+      fields.push_back(std::move(converted));
+    }
+  }
+  return fields;
+}
+
 TablePtr SegmentImpl::fetch_unsafe(
     const std::vector<std::string> &columns,
     const std::vector<int> &segment_doc_ids) const {
@@ -2679,30 +3163,13 @@ TablePtr SegmentImpl::fetch_unsafe(
     return nullptr;
   }
 
-  // Build result schema
-  std::vector<std::shared_ptr<arrow::Field>> fields;
-
-  for (size_t i = 0; i < columns.size(); ++i) {
-    const auto &col = columns[i];
-    if (col == LOCAL_ROW_ID) {
-      fields.push_back(arrow::field(LOCAL_ROW_ID, arrow::uint64()));
-    } else if (col == GLOBAL_DOC_ID) {
-      fields.push_back(arrow::field(GLOBAL_DOC_ID, arrow::uint64()));
-    } else if (col == USER_ID) {
-      fields.push_back(arrow::field(USER_ID, arrow::utf8()));
-    } else {
-      auto *field = collection_schema_->get_field(col);
-      std::shared_ptr<arrow::Field> arrow_field;
-      auto status = ConvertFieldSchemaToArrowField(field, &arrow_field);
-      if (!status.ok()) {
-        LOG_ERROR("Convert field schema failed: %s",
-                  field->to_string().c_str());
-        return nullptr;
-      }
-      fields.push_back(std::move(arrow_field));
-    }
+  auto converted = forward_fields_unsafe(columns);
+  if (!converted.ok()) {
+    LOG_ERROR("Convert field schema failed: %s",
+              converted.status().ToString().c_str());
+    return nullptr;
   }
-
+  const auto fields = converted.MoveValueUnsafe();
   auto result_schema = std::make_shared<arrow::Schema>(fields);
 
   // Early return for empty segment doc IDs.
@@ -2719,16 +3186,104 @@ TablePtr SegmentImpl::fetch_unsafe(
     return nullptr;
   }
 
-  if (all_columns_same_chunk_layout_) {
-    return fetch_perf(columns, result_schema, segment_doc_ids,
-                      chunk_layout_offsets_.front());
-  }
-
   const auto *chunk_offsets = get_fetch_perf_chunk_offsets(columns);
   if (chunk_offsets != nullptr) {
     return fetch_perf(columns, result_schema, segment_doc_ids, *chunk_offsets);
   }
   return fetch_normal(columns, result_schema, segment_doc_ids);
+}
+
+namespace {
+
+// Deletion check for a sealed IPC segment. It maps a segment-local row to its
+// global doc ID through the immutable, owned GLOBAL_DOC_ID column, so a
+// candidate takes neither the segment lock nor a segment reference. The
+// delete bitmap is still consulted live, so deletes made during the query
+// remain visible exactly as with the segment's own filter.
+class SealedDeletionFilter final : public IndexFilter {
+ public:
+  SealedDeletionFilter(ForwardColumn::Ptr doc_ids,
+                       std::shared_ptr<const DeleteStore> delete_store)
+      : doc_ids_(std::move(doc_ids)), delete_store_(std::move(delete_store)) {}
+
+  // Requires a fixed-width uint64 column with one raw span per chunk.
+  static bool Supports(const ForwardColumn &doc_ids) {
+    return doc_ids.supports_typed_cpu_reads() &&
+           doc_ids.layout() == ForwardColumn::Layout::kFixedWidth &&
+           doc_ids.type()->id() == arrow::Type::UINT64 &&
+           doc_ids.spans().size() == doc_ids.arrays().size();
+  }
+
+  bool is_filtered(uint64_t id) const override {
+    const auto location = doc_ids_->locate(id);
+    // An unknown row is not filtered, as with the segment's own filter.
+    if (!location) return false;
+    const auto &span = doc_ids_->spans()[location->chunk_index];
+    const auto doc_id = reinterpret_cast<const uint64_t *>(
+        span.values)[span.offset + location->offset];
+    return delete_store_->is_deleted(doc_id);
+  }
+
+ private:
+  const ForwardColumn::Ptr doc_ids_;
+  const std::shared_ptr<const DeleteStore> delete_store_;
+};
+
+}  // namespace
+
+arrow::Result<Segment::ForwardReadState> SegmentImpl::prepare_forward_read(
+    const std::vector<std::string> &columns, bool with_deletion) try {
+  PersistedReadStatePtr state;
+  {
+    std::shared_lock<std::shared_mutex> lock(seg_mtx_);
+    state = persisted_read_state_;
+    if (!state || !state->owning_views) {
+      // Locked fetch: writing segments, Parquet, and sealed IPC segments
+      // whose read state could not be prepared.
+      const auto &blocks = get_persist_block_metas(BlockType::SCALAR);
+      const auto rows = doc_ids_.size();
+      if (closed_ || blocks.size() != persist_stores_.size() ||
+          (rows && blocks.empty() && !memory_store_)) {
+        return arrow::Status::Invalid(
+            "Forward stores are closed or incomplete");
+      }
+      // Same schema as the locked fetch that will serve the candidates.
+      ARROW_ASSIGN_OR_RAISE(auto fields, forward_fields_unsafe(columns));
+      return ForwardReadState{arrow::schema(std::move(fields)), rows, nullptr,
+                              nullptr};
+    }
+  }
+
+  // Once captured, projecting columns is independent of DDL and retirement.
+  LOG_DEBUG("Forward read captured: rows[%zu] columns[%zu]",
+            static_cast<size_t>(state->num_rows), columns.size());
+  arrow::FieldVector fields;
+  std::vector<ForwardColumn::Ptr> selected;
+  fields.reserve(columns.size());
+  selected.reserve(columns.size());
+  for (const auto &name : columns) {
+    const auto it = state->columns.find(name);
+    if (it == state->columns.end()) {
+      return arrow::Status::Invalid("Unknown forward column: ", name);
+    }
+    ARROW_ASSIGN_OR_RAISE(auto column, it->second.forward);
+    fields.push_back(column->field());
+    selected.push_back(std::move(column));
+  }
+  IndexFilter::Ptr deletion_filter;
+  if (with_deletion) {
+    ARROW_ASSIGN_OR_RAISE(deletion_filter, state->deletion_filter);
+  }
+  auto view = ForwardReadView::Compose(arrow::schema(std::move(fields)),
+                                       state->num_rows, std::move(selected));
+  if (!view) return arrow::Status::Invalid("Invalid forward read view");
+  return ForwardReadState{view->schema(),
+                          static_cast<uint64_t>(state->num_rows),
+                          std::move(view), std::move(deletion_filter)};
+} catch (const std::bad_alloc &) {
+  return arrow::Status::OutOfMemory("Capture forward read view");
+} catch (const std::exception &error) {
+  return arrow::Status::IOError("Capture forward read view: ", error.what());
 }
 
 ExecBatchPtr SegmentImpl::fetch(const std::vector<std::string> &columns,
@@ -3273,11 +3828,20 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
     auto s = insert_array_to_invert_indexer(column_schema, new_column,
                                             &column_indexer);
     CHECK_RETURN_STATUS(s);
-    column_indexer->seal();
-    invert_indexers_->flush();
+    s = invert_indexers_->seal({column_schema->name()});
+    CHECK_RETURN_STATUS(s);
   }
 
   std::unique_lock<std::shared_mutex> lock(seg_mtx_);
+  // Release the mapped columns before files are removed. On every return,
+  // including failures, recompute block offsets from the meta and republish,
+  // so a failed DDL cannot leave the segment without a state. The guard is
+  // destroyed before the lock.
+  persisted_read_state_.reset();
+  AILEGO_DEFER([this]() {
+    fresh_persist_block_offset();
+    publish_persisted_read_state();
+  });
   // create and append persist scalar indexer
   for (auto &block : new_blocks) {
     auto forward_path = FileHelper::MakeForwardBlockPath(
@@ -3298,10 +3862,7 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
   // collection_schema append new field
   auto s = collection_schema_->add_field(column_schema);
   CHECK_RETURN_STATUS(s);
-
-  fresh_persist_block_offset();
-
-  fresh_persist_chunked_array();
+  invalidate_fetch_projection();
 
   return Status::OK();
 }
@@ -3425,8 +3986,8 @@ Status SegmentImpl::alter_column(const std::string &column_name,
     auto s = insert_array_to_invert_indexer(new_column_schema, new_column,
                                             &column_indexer);
     CHECK_RETURN_STATUS(s);
-    column_indexer->seal();
-    invert_indexers_->flush();
+    s = invert_indexers_->seal({new_column_schema->name()});
+    CHECK_RETURN_STATUS(s);
   } else if (old_field_schema->has_invert_index()) {
     // drop old invert indexer
     auto s = reopen_invert_indexer();
@@ -3448,6 +4009,15 @@ Status SegmentImpl::alter_column(const std::string &column_name,
   }
 
   std::unique_lock<std::shared_mutex> lock(seg_mtx_);
+  // Release the mapped columns before files are removed. On every return,
+  // including failures, recompute block offsets from the meta and republish,
+  // so a failed DDL cannot leave the segment without a state. The guard is
+  // destroyed before the lock.
+  persisted_read_state_.reset();
+  AILEGO_DEFER([this]() {
+    fresh_persist_block_offset();
+    publish_persisted_read_state();
+  });
   // update old block, remove column
   std::vector<BlockMeta> &persisted_blocks = segment_meta_->persisted_blocks();
   std::vector<int> will_del_block_idx;
@@ -3528,10 +4098,7 @@ Status SegmentImpl::alter_column(const std::string &column_name,
   auto alter_status =
       collection_schema_->alter_field(column_name, new_column_schema);
   CHECK_RETURN_STATUS(alter_status);
-
-  fresh_persist_block_offset();
-
-  fresh_persist_chunked_array();
+  invalidate_fetch_projection();
 
   return Status::OK();
 }
@@ -3543,6 +4110,15 @@ Status SegmentImpl::drop_column(const std::string &column_name) {
   }
 
   std::unique_lock<std::shared_mutex> lock(seg_mtx_);
+  // Release the mapped columns before files are removed. On every return,
+  // including failures, recompute block offsets from the meta and republish,
+  // so a failed DDL cannot leave the segment without a state. The guard is
+  // destroyed before the lock.
+  persisted_read_state_.reset();
+  AILEGO_DEFER([this]() {
+    fresh_persist_block_offset();
+    publish_persisted_read_state();
+  });
   // update old block, remove column
   std::vector<BlockMeta> &persisted_blocks = segment_meta_->persisted_blocks();
   std::vector<int> will_del_block_idx;
@@ -3627,10 +4203,7 @@ Status SegmentImpl::drop_column(const std::string &column_name) {
   // collection_schema append new field
   auto alter_status = collection_schema_->drop_field(column_name);
   CHECK_RETURN_STATUS(alter_status);
-
-  fresh_persist_block_offset();
-
-  fresh_persist_chunked_array();
+  invalidate_fetch_projection();
 
   return Status::OK();
 }
@@ -3721,93 +4294,133 @@ void SegmentImpl::fresh_persist_block_offset() {
   calculate_block_offsets();
 }
 
-void SegmentImpl::fresh_persist_chunked_array() {
-  if (options_.enable_mmap_ && options_.read_only_) {
-    persist_chunk_arrays_.clear();
-    col_idx_map_.clear();
-    chunk_layout_offsets_.clear();
-    persist_chunk_layout_ids_.clear();
-    all_columns_same_chunk_layout_ = false;
+Result<SegmentImpl::PersistedReadStatePtr>
+SegmentImpl::build_persisted_read_state() const {
+  const bool sealed =
+      !memory_store_ && !segment_meta_->has_writing_forward_block();
+  if (!options_.enable_mmap_ || (!sealed && !options_.read_only_)) {
+    return PersistedReadStatePtr{};
+  }
 
-    std::vector<std::vector<std::shared_ptr<arrow::ChunkedArray>>> chunk_arrays;
-    auto fields = collection_schema_->forward_field_names();
-    fields.insert(fields.begin(), USER_ID);
-    fields.insert(fields.begin(), GLOBAL_DOC_ID);
-    chunk_arrays.resize(fields.size());
-    persist_chunk_arrays_.resize(fields.size());
-    persist_chunk_layout_ids_.resize(fields.size(), INVALID_CHUNK_LAYOUT_ID);
-
-    for (size_t i = 0; i < fields.size(); ++i) {
-      col_idx_map_[fields[i]] = i;
+  const auto &blocks = get_persist_block_metas(BlockType::SCALAR);
+  if (blocks.size() != persist_stores_.size() ||
+      (sealed && blocks.empty() && !doc_ids_.empty())) {
+    return tl::make_unexpected(
+        Status::InternalError("Incomplete IPC forward stores"));
+  }
+  arrow::FieldVector fields;
+  auto status =
+      ConvertCollectionSchemaToArrowFields(collection_schema_, &fields);
+  if (!status.ok()) {
+    return tl::make_unexpected(Status::InvalidArgument(status.ToString()));
+  }
+  auto schema = arrow::schema(fields);
+  std::vector<arrow::ArrayVector> chunks(fields.size());
+  std::vector<arrow::Status> errors(fields.size());
+  for (size_t b = 0; b < blocks.size(); ++b) {
+    const auto table = persist_stores_[b]->get_table();
+    if (!table ||
+        table->num_rows() != static_cast<int64_t>(blocks[b].doc_count_)) {
+      return tl::make_unexpected(Status::InternalError(
+          "Incomplete IPC forward block ", blocks[b].id()));
     }
-
-    auto &block_metas = get_persist_block_metas(BlockType::SCALAR);
-    if (block_metas.empty()) {
-      return;
-    }
-
-    for (size_t i = 0; i < block_metas.size(); ++i) {
-      auto &block_meta = block_metas[i];
-      const auto table = persist_stores_[i]->get_table();
-      for (size_t j = 0; j < fields.size(); ++j) {
-        if (block_meta.contain_column(fields[j])) {
-          auto chunked_array = table->GetColumnByName(fields[j]);
-          if (chunked_array) {
-            chunk_arrays[j].push_back(chunked_array);
-          }
-        }
-      }
-    }
-
-    std::map<std::vector<uint64_t>, size_t> chunk_layout_ids;
-    for (size_t i = 0; i < fields.size(); ++i) {
-      std::vector<std::shared_ptr<arrow::Array>> all_chunks;
-      for (const auto &arr : chunk_arrays[i]) {
-        for (int j = 0; j < arr->num_chunks(); ++j) {
-          all_chunks.push_back(arr->chunk(j));
-        }
-      }
-      persist_chunk_arrays_[i] =
-          std::make_shared<arrow::ChunkedArray>(all_chunks);
-
-      const auto &chunk_array = persist_chunk_arrays_[i];
-      if (chunk_array->num_chunks() == 0 ||
-          static_cast<uint64_t>(chunk_array->length()) !=
-              segment_meta_->doc_count()) {
+    // DDL can replace a column with separate blocks. Only the names still
+    // owned by this block contribute chunks, in segment row order.
+    for (const auto &name : blocks[b].columns()) {
+      const int index = schema->GetFieldIndex(name);
+      if (index < 0) continue;
+      const auto array = table->GetColumnByName(name);
+      if (!array || !array->type()->Equals(*fields[index]->type())) {
+        errors[index] = arrow::Status::Invalid(
+            "Missing or mistyped forward column: ", name);
         continue;
       }
-
-      std::vector<uint64_t> chunk_offsets;
-      chunk_offsets.reserve(chunk_array->num_chunks() + 1);
-      chunk_offsets.push_back(0);
-      for (int chunk_idx = 0; chunk_idx < chunk_array->num_chunks();
-           ++chunk_idx) {
-        chunk_offsets.push_back(
-            chunk_offsets.back() +
-            static_cast<uint64_t>(chunk_array->chunk(chunk_idx)->length()));
-      }
-
-      const auto layout_id = chunk_layout_offsets_.size();
-      auto [layout_it, inserted] =
-          chunk_layout_ids.emplace(chunk_offsets, layout_id);
-      if (inserted) {
-        chunk_layout_offsets_.push_back(std::move(chunk_offsets));
-      }
-      persist_chunk_layout_ids_[i] = layout_it->second;
+      auto &parts = chunks[index];
+      parts.insert(parts.end(), array->chunks().begin(), array->chunks().end());
     }
+  }
 
-    all_columns_same_chunk_layout_ =
-        !persist_chunk_layout_ids_.empty() &&
-        persist_chunk_layout_ids_.front() != INVALID_CHUNK_LAYOUT_ID &&
-        std::all_of(
-            persist_chunk_layout_ids_.begin(), persist_chunk_layout_ids_.end(),
-            [first_layout_id = persist_chunk_layout_ids_.front()](
-                size_t layout_id) { return layout_id == first_layout_id; });
+  auto next = std::make_shared<PersistedReadState>();
+  next->owning_views = sealed;
+  next->num_rows = static_cast<int64_t>(doc_ids_.size());
+  ForwardColumn::ChunkLayouts forward_layouts;
+  std::map<std::vector<uint64_t>, size_t> layouts;
+  size_t fetchable = 0;
+  for (size_t i = 0; i < fields.size(); ++i) {
+    auto &column = next->columns[fields[i]->name()];
+    if (!errors[i].ok()) {
+      column.forward = errors[i];
+      continue;
+    }
+    column.data = std::make_shared<arrow::ChunkedArray>(std::move(chunks[i]),
+                                                        fields[i]->type());
+    if (sealed) {
+      // Keep field errors local to projections that actually request them.
+      column.forward = ForwardColumn::Make(fields[i], column.data,
+                                           next->num_rows, forward_layouts);
+    }
+    if (!options_.read_only_ || !column.forward.ok() ||
+        column.data->num_chunks() == 0 ||
+        static_cast<uint64_t>(column.data->length()) !=
+            segment_meta_->doc_count()) {
+      continue;
+    }
+    std::vector<uint64_t> offsets{0};
+    offsets.reserve(column.data->num_chunks() + 1);
+    for (const auto &chunk : column.data->chunks()) {
+      offsets.push_back(offsets.back() + chunk->length());
+    }
+    auto [it, inserted] = layouts.emplace(offsets, layouts.size());
+    if (inserted) next->fetch_offsets.push_back(std::move(offsets));
+    column.fetch_layout = it->second;
+    ++fetchable;
+  }
+  next->common_fetch_layout = fetchable == fields.size() && layouts.size() == 1;
+  if (sealed) {
+    next->columns[LOCAL_ROW_ID].forward = ForwardColumn::MakeRowId(
+        arrow::field(LOCAL_ROW_ID, arrow::uint64(), false), next->num_rows);
+    if (delete_store_) {
+      const auto &ids = next->columns.at(GLOBAL_DOC_ID).forward;
+      if (!ids.ok()) {
+        next->deletion_filter = ids.status();
+      } else if (SealedDeletionFilter::Supports(**ids)) {
+        next->deletion_filter =
+            std::make_shared<SealedDeletionFilter>(*ids, delete_store_);
+      }
+    }
+  }
+  return PersistedReadStatePtr{std::move(next)};
+}
 
+void SegmentImpl::publish_persisted_read_state() {
+  // Release the old state before building so its buffers never outlive the
+  // schema and blocks they describe.
+  persisted_read_state_.reset();
+  const ailego::ElapsedTime elapsed;
+  Result<PersistedReadStatePtr> built;
+  // This runs from DDL scope guards, so it must not throw. Arrow and the
+  // standard library can still throw std::bad_alloc.
+  try {
+    built = build_persisted_read_state();
+  } catch (const std::exception &error) {
+    built = tl::make_unexpected(Status::InternalError(error.what()));
+  }
+  if (!built.has_value()) {
+    LOG_WARN(
+        "Persisted forward read state unavailable for segment[%d], using "
+        "locked fetch: %s",
+        id(), built.error().message().c_str());
+    return;
+  }
+  persisted_read_state_ = std::move(built.value());
+  if (persisted_read_state_) {
     LOG_INFO(
-        "fresh_persist_chunked_array persist_chunk_arrays[%zu] "
-        "chunk_layouts[%zu]",
-        persist_chunk_arrays_.size(), chunk_layout_offsets_.size());
+        "Prepared persisted forward read state: segment[%d] columns[%zu] "
+        "rows[%lld] owning_views[%d] cost[%llu us]",
+        id(), persisted_read_state_->columns.size(),
+        static_cast<long long>(persisted_read_state_->num_rows),
+        persisted_read_state_->owning_views,
+        static_cast<unsigned long long>(elapsed.micro_seconds()));
   }
 }
 
@@ -4361,6 +4974,11 @@ Status SegmentImpl::recover() {
       continue;
     }
 
+    if (fts_indexer_) {
+      auto s = fts_indexer_->prepare_write(*doc);
+      CHECK_RETURN_STATUS(s);
+    }
+
     Status status;
     switch (doc->get_operator()) {
       case Operator::INSERT: {
@@ -4458,6 +5076,10 @@ Status SegmentImpl::open_wal_file() {
 }
 
 Status SegmentImpl::append_wal(const Doc &doc) {
+  if (fts_indexer_) {
+    auto s = fts_indexer_->prepare_write(doc);
+    CHECK_RETURN_STATUS(s);
+  }
   std::vector<uint8_t> buf = doc.serialize();
 
   if (!wal_file_) {
@@ -4480,8 +5102,8 @@ Status SegmentImpl::append_wal(const Doc &doc) {
 }
 
 Status SegmentImpl::finish_memory_components() {
-  // Caller holds seg_mtx_ exclusively, or the collection's exclusive schema
-  // lock (via CollectionImpl::flush()).
+  // Caller holds seg_mtx_ exclusively (flush_unsafe(), reached from the
+  // public flush(), insert, dump and close).
 
   auto block = segment_meta_->writing_forward_block().value();
 
@@ -4959,8 +5581,13 @@ Status SegmentImpl::drop_fts_index(const std::string &column,
 Status SegmentImpl::reload_fts_index(const CollectionSchema &schema,
                                      const SegmentMeta::Ptr &segment_meta,
                                      const FtsIndexer::Ptr &new_fts_indexer) {
+  std::lock_guard<std::shared_mutex> lock(seg_mtx_);
   collection_schema_ = std::make_shared<CollectionSchema>(schema);
+  invalidate_fetch_projection();
   segment_meta_ = segment_meta;
+  fresh_persist_block_offset();
+  // Never aborts the reload: the indexer below must still be installed.
+  publish_persisted_read_state();
 
   if (fts_indexer_) {
     auto old_dir = fts_indexer_->working_dir();
@@ -4971,7 +5598,6 @@ Status SegmentImpl::reload_fts_index(const CollectionSchema &schema,
   }
 
   has_fts_ = (fts_indexer_ != nullptr);
-  fresh_persist_block_offset();
 
   return Status::OK();
 }
