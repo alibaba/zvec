@@ -39,7 +39,7 @@
 >
 > - **Broader platform support**: **RaBitQ** supports ARM64 on Linux, macOS, Android, and iOS, plus Intel Mac; **DiskANN** supports Intel Mac and Windows ARM64.
 > - **Faster filtered search**: Accelerated range filtering and per-candidate predicate evaluation, reducing repeated reads, locking, and computation. Cached-prefix range-query benchmarks show approximately **6×** speedups.
-> - **Lower build and query overhead**: Reduced memory usage during **DiskANN / IVF** builds and merges and selected **HNSW** builds, with peak-memory reductions approaching **50%** in tested workloads. Queries returning only IDs or a few fields are leaner, with improved cache and DiskANN query-memory management.
+> - **Lower build and query overhead**: Reduced memory usage during **DiskANN / IVF** builds and merges and selected **HNSW** builds, reducing peak memory by about **half** in tested workloads. Queries returning only IDs or a few fields are leaner, with improved cache and DiskANN query-memory management.
 > - **Faster vector search and construction**: Accelerated eligible read-only **HNSW / Vamana** queries, **IVF** queries, and **Flat** batch queries, with roughly **2×** throughput in SIFT ID-and-score-only query benchmarks. Also optimized HNSW construction, FP16 / ARM NEON computation, and graph-search candidate management.
 > - **Better code search**: Added the optional **`code` token filter**, which splits camelCase, acronyms, and snake_case identifiers so you can search by full names or component words.
 > - **Leaner, more accurate Chinese search**: Reduced **Jieba** initialization time and memory usage, and fixed false matches caused by whitespace tokens.
