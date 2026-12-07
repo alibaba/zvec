@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -116,7 +117,7 @@ struct SearchResult {
 class ZVEC_CORE_API Index {
  public:
   typedef std::shared_ptr<Index> Pointer;
-  virtual ~Index() = default;
+  virtual ~Index();
 
   // static Index::Pointer Create(const BaseIndexParam &param); // IndexFactory
   virtual int open(const std::string &file_path,
@@ -130,7 +131,13 @@ class ZVEC_CORE_API Index {
   // virtual int build() = 0;
   virtual int train();
 
-  // virtual int dump(const std::string &file_path) = 0;
+  // Merge source indexes into this index.
+  // Source borrowing contract for deferred-dump indexes (IVF, DiskANN): every
+  // source must stay open in the same open session with unmodified data from
+  // merge() until publication completes (including across train() retries after
+  // a failed dump) or the target is closed. Closing or reopening a source
+  // invalidates its session and rejects deferred reads; count or layout changes
+  // fail with IndexError_Mismatch.
   virtual int merge(const std::vector<Index::Pointer> &indexes,
                     const IndexFilter &filter,
                     const MergeOptions &options = {});
@@ -295,6 +302,9 @@ class ZVEC_CORE_API Index {
  protected:
   int reset_build_pipeline(const BaseIndexParam &param);
   virtual void release_build_input() {}
+  void commit_open_session(
+      std::shared_ptr<std::atomic<bool>> next_session) noexcept;
+  void end_open_session() noexcept;
 
   // Reinitialize after abandoning a build or cleaning up the
   // dedicated IVF RaBitQ streamer.
@@ -332,6 +342,9 @@ class ZVEC_CORE_API Index {
 
   size_t context_index_{std::numeric_limits<size_t>::max()};
   core::IndexStorage::Pointer storage_{};
+  // Active for the lifetime of one open() session; invalidated on close,
+  // reopen, or destruction so deferred merge dumps reject stale sources.
+  std::shared_ptr<std::atomic<bool>> open_session_{};
   // Direct add() inputs are owned by the target pending a successful build.
   std::shared_ptr<BufferedInput> buffered_input_{};
   core::IndexHolder::Pointer holder_{};

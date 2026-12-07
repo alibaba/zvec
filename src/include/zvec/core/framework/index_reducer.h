@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/core/framework/index_builder.h>
 #include <zvec/core/framework/index_converter.h>
@@ -222,7 +223,9 @@ class IndexStreamerReducer : public IndexReducerBase {
       const std::shared_ptr<zvec::turbo::Quantizer> &quantizer = nullptr) = 0;
   virtual int feed_streamer_with_reformer(
       IndexStreamer::Pointer streamer, const IndexReformer::Pointer reformer,
-      const std::shared_ptr<zvec::turbo::Quantizer> &quantizer = nullptr) = 0;
+      const std::shared_ptr<zvec::turbo::Quantizer> &quantizer = nullptr,
+      const std::shared_ptr<const std::atomic<bool>> &session_active =
+          nullptr) = 0;
 
   ~IndexStreamerReducer() override = default;
 };

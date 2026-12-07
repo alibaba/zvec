@@ -632,6 +632,7 @@ int Index::open(const std::string &file_path, StorageOptions storage_options) {
 
   switch (storage_options.type) {
     case StorageOptions::StorageType::kMMAP: {
+      end_open_session();
       const char *storage_name =
           storage_options.read_only ? "MMapFileReadStorage" : "MMapFileStorage";
       storage_ = core::IndexFactory::CreateStorage(storage_name);
@@ -648,6 +649,7 @@ int Index::open(const std::string &file_path, StorageOptions storage_options) {
       break;
     }
     case StorageOptions::StorageType::kBufferPool: {
+      end_open_session();
       storage_ = core::IndexFactory::CreateStorage("BufferStorage");
       if (storage_ == nullptr) {
         LOG_ERROR("Failed to create BufferStorage");
@@ -740,9 +742,33 @@ int Index::open(const std::string &file_path, StorageOptions storage_options) {
     return core::IndexError_Runtime;
   }
 
+  std::shared_ptr<std::atomic<bool>> next_session;
+  try {
+    next_session = std::make_shared<std::atomic<bool>>(true);
+  } catch (const std::bad_alloc &) {
+    return core::IndexError_NoMemory;
+  }
+  commit_open_session(std::move(next_session));
   is_open_ = true;
   is_read_only_ = storage_options.read_only;
   return 0;
+}
+
+Index::~Index() {
+  end_open_session();
+}
+
+void Index::commit_open_session(
+    std::shared_ptr<std::atomic<bool>> next_session) noexcept {
+  end_open_session();
+  open_session_ = std::move(next_session);
+}
+
+void Index::end_open_session() noexcept {
+  if (open_session_) {
+    open_session_->store(false, std::memory_order_release);
+    open_session_.reset();
+  }
 }
 
 int Index::reset_build_pipeline(const BaseIndexParam &param) {
@@ -775,6 +801,8 @@ int Index::close() {
       return core::IndexError_Runtime;
     }
   }
+  // Invalidate any deferred merge borrow before tearing down streamer/storage.
+  end_open_session();
   if (streamer_ && ailego_unlikely(streamer_->cleanup() != 0)) {
     LOG_ERROR("Failed to cleanup streamer");
     return core::IndexError_Runtime;
@@ -1749,8 +1777,9 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
   }
 
   for (const auto &index : indexes) {
-    if (reducer->feed_streamer_with_reformer(index->streamer_, index->reformer_,
-                                             index->turbo_quantizer_) != 0) {
+    if (reducer->feed_streamer_with_reformer(
+            index->streamer_, index->reformer_, index->turbo_quantizer_,
+            index->open_session_) != 0) {
       LOG_ERROR("Failed to feed streamer");
       return core::IndexError_Runtime;
     }

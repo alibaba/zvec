@@ -120,6 +120,10 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
     if (owner_->canceled()) {
       return this->fail(IndexError_Canceled, "Read vector canceled");
     }
+    if (!owner_->source_session_active(source_index_)) {
+      return this->fail(IndexError_NoReady,
+                        "Source index session closed or reopened");
+    }
 
     const auto &source = owner_->sources_[source_index_];
     const void *source_data = source_iter_->data();
@@ -315,6 +319,10 @@ class MergedProviderIndexHolder::OrdinalReader final
     if (!key || !data) return IndexError_InvalidArgument;
     if (ordinal >= owner_->count()) return IndexError_OutOfRange;
     if (const int ret = select_source(ordinal); ret != 0) return fail(ret);
+    if (!owner_->source_session_active(source_index_)) {
+      reset();
+      return fail(IndexError_NoReady);
+    }
 
     const auto &source = owner_->sources_[source_index_];
     const size_t rank = ordinal - source_begin_;
@@ -688,6 +696,12 @@ IndexProvider::Pointer MergedProviderIndexHolder::acquire_provider(
     this->set_status(IndexError_InvalidArgument);
     return nullptr;
   }
+  if (!source_session_active(source_index)) {
+    LOG_ERROR("Source index session is no longer active, source=%zu",
+              source_index);
+    this->set_status(IndexError_NoReady);
+    return nullptr;
+  }
 
   auto provider = source.owner->create_provider();
   if (!provider) {
@@ -746,6 +760,12 @@ bool MergedProviderIndexHolder::keep(size_t source_index,
   size_t word = ordinal / kBitsPerWord;
   return word < bits.size() &&
          ((bits[word] >> (ordinal % kBitsPerWord)) & uint64_t{1}) != 0;
+}
+
+bool MergedProviderIndexHolder::source_session_active(
+    size_t source_index) const {
+  const auto &session = sources_[source_index].session_active;
+  return !session || session->load(std::memory_order_acquire);
 }
 
 bool MergedProviderIndexHolder::canceled() const {

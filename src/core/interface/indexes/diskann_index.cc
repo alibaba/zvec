@@ -220,12 +220,14 @@ int DiskAnnIndex::open(const std::string &file_path,
     input = std::make_shared<BufferedInput>(input_vector_meta_,
                                             file_path_ + ".input");
   }
+  auto next_session = std::make_shared<std::atomic<bool>>(true);
   storage_ = std::move(storage);
   is_trained_ = !storage_options.create_new;
   build_stage_ = BuildStage::kCollecting;
   holder_.reset();
   buffered_input_ = std::move(input);
   decltype(doc_cache_)().swap(doc_cache_);
+  commit_open_session(std::move(next_session));
   is_open_ = true;
   return 0;
 } catch (const std::bad_alloc &) {

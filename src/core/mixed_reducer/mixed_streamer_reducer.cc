@@ -140,7 +140,8 @@ int MixedStreamerReducer::set_target_streamer_wiht_info(
 
 int MixedStreamerReducer::feed_streamer_with_reformer(
     IndexStreamer::Pointer streamer, const IndexReformer::Pointer reformer,
-    const std::shared_ptr<zvec::turbo::Quantizer> &quantizer) {
+    const std::shared_ptr<zvec::turbo::Quantizer> &quantizer,
+    const std::shared_ptr<const std::atomic<bool>> &session_active) {
   if (!(state_ == STATE_STREAMER_SET || state_ == STATE_FEED)) {
     LOG_ERROR("Set target streamer or feed before feed");
     return IndexError_Uninitialized;
@@ -200,6 +201,7 @@ int MixedStreamerReducer::feed_streamer_with_reformer(
   streamers_.push_back(streamer);
   source_streamers_reformers_.push_back(reformer);
   source_streamers_quantizers_.push_back(quantizer);
+  source_streamers_sessions_.push_back(session_active);
 
   state_ = STATE_FEED;
   return 0;
@@ -687,6 +689,7 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
     source.owner = streamers_[i];
     source.reformer = source_streamers_reformers_[i];
     source.quantizer = source_streamers_quantizers_[i];
+    source.session_active = source_streamers_sessions_[i];
     const auto &meta = streamers_[i]->meta();
     source.provider_meta = IndexQueryMeta{
         meta.meta_type(),

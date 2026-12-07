@@ -1608,6 +1608,43 @@ TEST(MergedProviderIndexHolderTest, RejectsProviderMetaChangeBetweenPasses) {
   EXPECT_EQ(0u, lifetime->live_count);
 }
 
+TEST(MergedProviderIndexHolderTest,
+     RejectsInvalidatedSourceSessionBeforeProviderAccess) {
+  for (bool use_ordinal_reader : {false, true}) {
+    SCOPED_TRACE(use_ordinal_reader);
+    auto lifetime = std::make_shared<ProviderLifetimeStats>();
+    auto session = std::make_shared<std::atomic<bool>>(true);
+    auto source = MakeSource(MakeStreamer({{0, 10.0f}, {1, 11.0f}}, lifetime));
+    source.session_active = session;
+    MergedProviderIndexHolder holder(
+        IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension), {source}, {},
+        /*prefer_ordinal_reads=*/true);
+    ASSERT_EQ(0, holder.init(IndexFilter()));
+    const size_t created_after_init = lifetime->created_count;
+    EXPECT_EQ(0u, lifetime->live_count);
+    EXPECT_EQ(1u, lifetime->peak_live_count);
+
+    session->store(false, std::memory_order_release);
+    if (use_ordinal_reader) {
+      OrdinalAccessHolder::Reader::Pointer reader;
+      ASSERT_EQ(0, holder.create_ordinal_reader(&reader));
+      uint64_t key = 0;
+      const void *data = nullptr;
+      EXPECT_EQ(IndexError_NoReady, reader->read(0, &key, &data));
+      EXPECT_EQ(nullptr, data);
+    } else {
+      auto iter = holder.create_iterator();
+      ASSERT_NE(nullptr, iter);
+      EXPECT_FALSE(iter->is_valid());
+      EXPECT_EQ(IndexError_NoReady, iter->status());
+    }
+    EXPECT_EQ(IndexError_NoReady, holder.status());
+    // Must reject before calling create_provider() on the closed/reopened source.
+    EXPECT_EQ(created_after_init, lifetime->created_count);
+    EXPECT_EQ(0u, lifetime->live_count);
+  }
+}
+
 
 }  // namespace
 }  // namespace core

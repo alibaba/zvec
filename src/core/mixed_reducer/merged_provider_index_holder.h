@@ -51,6 +51,9 @@ class MergedProviderIndexHolder final : public IndexHolder,
     IndexStreamer::Pointer owner{};
     IndexReformer::Pointer reformer{};
     std::shared_ptr<turbo::Quantizer> quantizer{};
+    // Optional open-session token from the owning Index. Becomes false when
+    // the source is closed, reopened, or destroyed before deferred output ends.
+    std::shared_ptr<const std::atomic<bool>> session_active{};
     IndexQueryMeta provider_meta{};
     // Decode with the quantizer (preferred) or the legacy reformer.
     bool need_revert{false};
@@ -105,6 +108,7 @@ class MergedProviderIndexHolder final : public IndexHolder,
   IndexProvider::Pointer acquire_provider(size_t source_index,
                                           bool validate_planned_count);
   bool keep(size_t source_index, size_t ordinal) const;
+  bool source_session_active(size_t source_index) const;
   bool canceled() const;
   void set_status(int status);
 
