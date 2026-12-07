@@ -349,4 +349,4 @@ int32_t BlockBeam::push_packets(const float *scores, const uint32_t *ids,
 }
 
 }  // namespace zvec::turbo
-#endif  // ZVEC_TURBO_HAVE_AVX512
+#endif  // ZVEC_TURBO_HAVE_BEAM_AVX512

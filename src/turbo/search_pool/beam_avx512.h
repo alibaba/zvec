@@ -16,7 +16,7 @@
 
 #include "beam.h"
 
-#if defined(ZVEC_TURBO_HAVE_AVX512)
+#if defined(ZVEC_TURBO_HAVE_BEAM_AVX512)
 namespace zvec::turbo {
 
 class FlatBeam : public BeamOperations<FlatBeam>, public FlatBeamStorage<16> {
@@ -54,4 +54,4 @@ class BlockBeam : public BeamOperations<BlockBeam>,
 
 }  // namespace zvec::turbo
 
-#endif  // defined(ZVEC_TURBO_HAVE_AVX512)
+#endif  // defined(ZVEC_TURBO_HAVE_BEAM_AVX512)

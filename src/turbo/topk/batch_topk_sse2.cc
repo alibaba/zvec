@@ -14,7 +14,7 @@
 
 #include "batch_topk_internal.h"
 
-#if defined(ZVEC_TURBO_HAVE_SSE2)
+#if defined(ZVEC_TURBO_HAVE_BATCH_TOPK_SSE2)
 namespace zvec {
 namespace turbo {
 namespace batch_topk_internal {

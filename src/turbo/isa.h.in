@@ -14,14 +14,47 @@
 
 #pragma once
 
-// Compiled kernels, shared by baseline dispatchers, ISA-specific translation
-// units and callers. Check ailego CPU features separately before execution.
-#if defined(ZVEC_TURBO_HAVE_SSE2) || defined(ZVEC_TURBO_HAVE_AVX2) || \
-    defined(ZVEC_TURBO_HAVE_AVX512) || defined(ZVEC_TURBO_HAVE_NEON)
-#error "Turbo ISA availability is defined by the generated configuration"
+// Profile 可编译不代表每种操作都有实现；调用者分别检查 kernel 和 Ailego flags。
+@ZVEC_TURBO_OVERRIDE_GUARDS@
+#if defined(ZVEC_TURBO_PORTABLE_ISA)
+#error "Turbo portability is defined by the generated configuration"
+#endif
+#cmakedefine01 ZVEC_TURBO_PORTABLE_ISA
+@ZVEC_TURBO_AVAILABILITY@
+
+// MSVC 的 SSE3/4 宏可能由 platform.h 合成，不能用于判定 baseline 编译目标。
+#if ZVEC_TURBO_PORTABLE_ISA && defined(ZVEC_TURBO_BASELINE_TU)
+#if defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__) || \
+    defined(__FMA__) || defined(__FMA4__) || defined(__F16C__) || \
+    (!defined(_MSC_VER) && (defined(__SSE3__) || defined(__SSSE3__) || \
+                           defined(__SSE4_1__) || defined(__SSE4_2__))) || \
+    defined(__SSE4A__) || defined(__POPCNT__) || \
+    defined(__BMI__) || defined(__BMI2__) || defined(__LZCNT__) || \
+    defined(__AES__) || defined(__PCLMUL__) || defined(__SHA__) || \
+    defined(__RDRND__) || defined(__RDSEED__) || defined(__MOVBE__) || \
+    defined(__ADX__) || defined(__FSGSBASE__) || defined(__GFNI__) || \
+    defined(__VAES__) || defined(__VPCLMULQDQ__) || defined(__AMX_TILE__) || \
+    defined(__XOP__) || defined(__ARM_FEATURE_CRYPTO) || \
+    defined(__ARM_FEATURE_CRC32) || defined(__ARM_FEATURE_ATOMICS) || \
+    defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || \
+    defined(__ARM_FEATURE_DOTPROD) || defined(__ARM_FEATURE_SVE) || \
+    defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
+#error "Portable Turbo baseline TU inherited an additional ISA"
+#endif
+#if (defined(__i386__) || defined(_M_IX86)) && \
+    (defined(__SSE2__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
+#error "Portable 32-bit Turbo baseline TU inherited SSE2"
+#endif
 #endif
 
-#cmakedefine ZVEC_TURBO_HAVE_SSE2 1
-#cmakedefine ZVEC_TURBO_HAVE_AVX2 1
-#cmakedefine ZVEC_TURBO_HAVE_AVX512 1
-#cmakedefine ZVEC_TURBO_HAVE_NEON 1
+#include <zvec/ailego/internal/platform.h>
+#include <ailego/internal/cpu_features.h>
+
+// TU 标记是源文件私有属性，HAVE 宏是整个构建共享的可用性信息。
+@ZVEC_TURBO_TU_GUARDS@
+
+namespace zvec::turbo::isa_internal {
+using CpuFlags = ailego::internal::CpuFeatures::StaticFlags;
+// 只匹配 Ailego 已检测的 flags，不执行探测，不决定操作的优先级或 fallback。
+@ZVEC_TURBO_PROFILE_PREDICATES@
+}  // namespace zvec::turbo::isa_internal

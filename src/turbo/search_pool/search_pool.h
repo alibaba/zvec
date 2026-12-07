@@ -34,25 +34,26 @@ class SearchPool {
   void reset(size_t capacity, int32_t block_size) {
     [[maybe_unused]] const auto &cpu =
         ailego::internal::CpuFeatures::static_flags_;
-#if defined(ZVEC_TURBO_HAVE_AVX512)
+#if defined(ZVEC_TURBO_HAVE_BEAM_AVX512)
     if (capacity && capacity <= BlockBeam::kMaxCapacity &&
-        cpu.supports_avx512_target()) {
+        isa_internal::supports_beam_avx512(cpu)) {
       if (capacity <= FlatBeam::kMaxCapacity) {
         return prepare<FlatBeam>(capacity, block_size);
       }
       return prepare<BlockBeam>(capacity, block_size);
     }
 #endif
-#if defined(ZVEC_TURBO_HAVE_NEON) && defined(__APPLE__) && TARGET_OS_OSX
-    if (capacity && capacity <= BlockBeamNeon::kMaxCapacity && cpu.NEON) {
+#if defined(ZVEC_TURBO_HAVE_BEAM_NEON) && defined(__APPLE__) && TARGET_OS_OSX
+    if (capacity && capacity <= BlockBeamNeon::kMaxCapacity &&
+        isa_internal::supports_beam_neon(cpu)) {
       if (capacity <= FlatBeamNeon::kMaxCapacity) {
         return prepare<FlatBeamNeon>(capacity, block_size);
       }
       return prepare<BlockBeamNeon>(capacity, block_size);
     }
 #endif
-#if defined(ZVEC_TURBO_HAVE_AVX2)
-    if (cpu.supports_avx2_target()) {
+#if defined(ZVEC_TURBO_HAVE_BLOCK_HEAP_AVX2)
+    if (isa_internal::supports_block_heap_avx2(cpu)) {
       return prepare<BlockHeap>(capacity, block_size);
     }
 #endif
@@ -79,13 +80,13 @@ class SearchPool {
   }
 
   std::variant<
-#if defined(ZVEC_TURBO_HAVE_AVX512)
+#if defined(ZVEC_TURBO_HAVE_BEAM_AVX512)
       FlatBeam, BlockBeam,
 #endif
-#if defined(ZVEC_TURBO_HAVE_NEON) && defined(__APPLE__) && TARGET_OS_OSX
+#if defined(ZVEC_TURBO_HAVE_BEAM_NEON) && defined(__APPLE__) && TARGET_OS_OSX
       FlatBeamNeon, BlockBeamNeon,
 #endif
-#if defined(ZVEC_TURBO_HAVE_AVX2)
+#if defined(ZVEC_TURBO_HAVE_BLOCK_HEAP_AVX2)
       BlockHeap,
 #endif
       LinearPool<float>>

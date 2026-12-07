@@ -291,29 +291,28 @@ endif()
 
 # Dispatchers and consumers share the generated ISA list. Only kernel
 # translation units receive the corresponding ISA flags.
-set_source_files_properties(topk/batch_topk.cc search_pool/beam.cc
-    PROPERTIES COMPILE_OPTIONS "${ZVEC_TURBO_BASELINE_FLAGS}")
+zvec_turbo_configure_dispatcher(topk/batch_topk.cc search_pool/beam.cc)
 
-set(_kernels_SSE2 topk/batch_topk_sse2.cc)
-set(_kernels_AVX2 topk/batch_topk_avx2.cc search_pool/block_heap.cc)
-set(_kernels_AVX512 topk/batch_topk_avx512.cc search_pool/beam_avx512.cc)
-set(_kernels_NEON topk/batch_topk_neon.cc)
+zvec_turbo_register_kernel(NAME BATCH_TOPK_SSE2 PROFILE SSE2
+    SOURCES topk/batch_topk_sse2.cc)
+zvec_turbo_register_kernel(NAME BATCH_TOPK_AVX2 PROFILE AVX2
+    SOURCES topk/batch_topk_avx2.cc)
+zvec_turbo_register_kernel(NAME BATCH_TOPK_AVX512 PROFILE AVX512
+    SOURCES topk/batch_topk_avx512.cc)
+zvec_turbo_register_kernel(NAME BATCH_TOPK_NEON PROFILE NEON
+    SOURCES topk/batch_topk_neon.cc)
+zvec_turbo_register_kernel(NAME BLOCK_HEAP_AVX2 PROFILE AVX2
+    SOURCES search_pool/block_heap.cc)
+zvec_turbo_register_kernel(NAME BEAM_AVX512 PROFILE AVX512
+    SOURCES search_pool/beam_avx512.cc)
 # BatchTopK supports AArch64 NEON generally. Beams are validated on macOS.
-if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-  list(APPEND _kernels_NEON search_pool/beam_neon.cc)
+set(_macos_beams ON)
+if(IOS)
+  set(_macos_beams OFF)
 endif()
-
-foreach(_isa SSE2 AVX2 AVX512 NEON)
-  if(_isa IN_LIST ZVEC_TURBO_ISAS)
-    set(ZVEC_TURBO_HAVE_${_isa} ON)
-    set_source_files_properties(${_kernels_${_isa}}
-        PROPERTIES COMPILE_FLAGS "${ZVEC_TURBO_${_isa}_FLAGS}")
-  else()
-    set(ZVEC_TURBO_HAVE_${_isa} OFF)
-  endif()
-endforeach()
-message(STATUS "Turbo ISAs for search pools and BatchTopK: ${ZVEC_TURBO_ISAS}")
-configure_file(isa.h.in "${CMAKE_CURRENT_BINARY_DIR}/generated/turbo/isa.h" @ONLY)
+zvec_turbo_register_kernel(NAME BEAM_NEON PROFILE NEON PLATFORMS Darwin
+    CONDITION "${_macos_beams}" SOURCES search_pool/beam_neon.cc)
+zvec_turbo_generate_isa("${CMAKE_CURRENT_BINARY_DIR}/generated/turbo/isa.h")
 
 set(ZVEC_TURBO_DEFS)
 if(ZVEC_ON_MUSL)
@@ -348,8 +347,7 @@ cc_library(
     INCS ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/distance ${PROJECT_ROOT_DIR}/src/include
 )
 
-if(ZVEC_TURBO_HAVE_AVX512 OR
-   (ZVEC_TURBO_HAVE_NEON AND CMAKE_SYSTEM_NAME STREQUAL "Darwin"))
+if(ZVEC_TURBO_HAVE_BEAM_AVX512 OR ZVEC_TURBO_HAVE_BEAM_NEON)
   set_property(TARGET zvec_turbo PROPERTY ZVEC_HAS_BEAMS ON)
 endif()
 

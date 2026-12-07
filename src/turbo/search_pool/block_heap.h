@@ -34,7 +34,7 @@ namespace turbo {
 // current and next neighbor-row fetches can explicitly use pop_with_next().
 //
 // AVX2 intrinsics stay in block_heap.cc. When the AVX2 kernel is built,
-// callers must check CpuFeatures::supports_avx2_target() before using it.
+// 调用者通过 isa_internal::supports_block_heap_avx2 检查对应 Profile。
 struct BlockHeap {
   BlockHeap() = default;
   ~BlockHeap() = default;

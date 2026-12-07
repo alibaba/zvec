@@ -14,8 +14,8 @@
 
 #include "beam.h"
 
-#if defined(ZVEC_TURBO_HAVE_AVX512) || \
-    (defined(ZVEC_TURBO_HAVE_NEON) && defined(__APPLE__) && TARGET_OS_OSX)
+#if defined(ZVEC_TURBO_HAVE_BEAM_AVX512) || \
+    (defined(ZVEC_TURBO_HAVE_BEAM_NEON) && defined(__APPLE__) && TARGET_OS_OSX)
 #include <stdexcept>
 
 namespace zvec::turbo {
@@ -71,11 +71,11 @@ void BlockBeamStorage<DirectoryWidth>::reset(int32_t capacity,
   maxima_[0] = std::numeric_limits<float>::infinity();
 }
 
-#if defined(ZVEC_TURBO_HAVE_AVX512)
+#if defined(ZVEC_TURBO_HAVE_BEAM_AVX512)
 template void FlatBeamStorage<16>::reset(int32_t, int32_t);
 template void BlockBeamStorage<16>::reset(int32_t, int32_t);
 #endif
-#if defined(ZVEC_TURBO_HAVE_NEON) && defined(__APPLE__) && TARGET_OS_OSX
+#if defined(ZVEC_TURBO_HAVE_BEAM_NEON) && defined(__APPLE__) && TARGET_OS_OSX
 template void FlatBeamStorage<4>::reset(int32_t, int32_t);
 template void BlockBeamStorage<4>::reset(int32_t, int32_t);
 #endif

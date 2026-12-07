@@ -17,8 +17,8 @@
 #include <turbo/isa.h>
 #include <zvec/ailego/internal/platform.h>
 
-#if defined(ZVEC_TURBO_HAVE_AVX512) || \
-    (defined(ZVEC_TURBO_HAVE_NEON) && defined(__APPLE__) && TARGET_OS_OSX)
+#if defined(ZVEC_TURBO_HAVE_BEAM_AVX512) || \
+    (defined(ZVEC_TURBO_HAVE_BEAM_NEON) && defined(__APPLE__) && TARGET_OS_OSX)
 
 #include <algorithm>
 #include <cmath>

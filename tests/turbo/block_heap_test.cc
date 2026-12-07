@@ -25,9 +25,9 @@ using zvec::turbo::BlockHeap;
 class BlockHeapTest : public ::testing::Test {
  protected:
   void SetUp() override {
-#if defined(ZVEC_TURBO_HAVE_AVX2)
-    if (!zvec::ailego::internal::CpuFeatures::static_flags_
-             .supports_avx2_target()) {
+#if defined(ZVEC_TURBO_HAVE_BLOCK_HEAP_AVX2)
+    if (!zvec::turbo::isa_internal::supports_block_heap_avx2(
+            zvec::ailego::internal::CpuFeatures::static_flags_)) {
       GTEST_SKIP() << "This BlockHeap build requires AVX2";
     }
 #endif

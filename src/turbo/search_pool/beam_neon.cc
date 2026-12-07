@@ -207,4 +207,4 @@ int32_t BlockBeamNeon::push_packets(const float *scores, const uint32_t *ids,
 }
 
 }  // namespace zvec::turbo
-#endif  // ZVEC_TURBO_HAVE_NEON
+#endif  // ZVEC_TURBO_HAVE_BEAM_NEON

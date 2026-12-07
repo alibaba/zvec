@@ -381,17 +381,17 @@ TEST(BatchTopK, DispatchUsesBestCompiledIsaSupportedByCpu) {
   [[maybe_unused]] const auto &cpu =
       zvec::ailego::internal::CpuFeatures::static_flags_;
   Isa expected = Isa::kScalar;
-#if defined(ZVEC_TURBO_HAVE_NEON)
-  if (cpu.NEON) expected = Isa::kNEON;
+#if defined(ZVEC_TURBO_HAVE_BATCH_TOPK_NEON)
+  if (zvec::turbo::isa_internal::supports_batch_topk_neon(cpu)) expected = Isa::kNEON;
 #endif
-#if defined(ZVEC_TURBO_HAVE_SSE2)
-  if (cpu.SSE2) expected = Isa::kSSE2;
+#if defined(ZVEC_TURBO_HAVE_BATCH_TOPK_SSE2)
+  if (zvec::turbo::isa_internal::supports_batch_topk_sse2(cpu)) expected = Isa::kSSE2;
 #endif
-#if defined(ZVEC_TURBO_HAVE_AVX2)
-  if (cpu.supports_avx2_target()) expected = Isa::kAVX2;
+#if defined(ZVEC_TURBO_HAVE_BATCH_TOPK_AVX2)
+  if (zvec::turbo::isa_internal::supports_batch_topk_avx2(cpu)) expected = Isa::kAVX2;
 #endif
-#if defined(ZVEC_TURBO_HAVE_AVX512)
-  if (cpu.supports_avx512_target()) expected = Isa::kAVX512;
+#if defined(ZVEC_TURBO_HAVE_BATCH_TOPK_AVX512)
+  if (zvec::turbo::isa_internal::supports_batch_topk_avx512(cpu)) expected = Isa::kAVX512;
 #endif
   EXPECT_EQ(expected, internal::RuntimeIsa());
 }
