@@ -607,8 +607,8 @@ int Index::init(const BaseIndexParam &param) {
 
 
 namespace testing {
-ZVEC_CORE_API std::atomic<int> &open_session_alloc_failures() {
-  static std::atomic<int> remaining{0};
+int &open_session_alloc_failures() {
+  thread_local int remaining = 0;
   return remaining;
 }
 }  // namespace testing
@@ -643,11 +643,9 @@ int Index::open_with_session(const std::string &file_path,
     LOG_ERROR("Unsupported storage type");
     return core::IndexError_Unsupported;
   }
+  // Callers must allocate the session token before mutating any index state.
   if (!next_session) {
-    if (const int session_ret = allocate_open_session(&next_session);
-        session_ret != 0) {
-      return session_ret;
-    }
+    return core::IndexError_InvalidArgument;
   }
   ailego::Params storage_params;
   if (storage_options.create_new &&
@@ -793,13 +791,10 @@ Index::~Index() {
 int Index::allocate_open_session(
     std::shared_ptr<std::atomic<bool>> *out) noexcept {
   if (!out) return core::IndexError_InvalidArgument;
-  auto &failures = testing::open_session_alloc_failures();
-  int remaining = failures.load(std::memory_order_relaxed);
-  while (remaining > 0) {
-    if (failures.compare_exchange_weak(remaining, remaining - 1,
-                                       std::memory_order_relaxed)) {
-      return core::IndexError_NoMemory;
-    }
+  int &remaining = testing::open_session_alloc_failures();
+  if (remaining > 0) {
+    --remaining;
+    return core::IndexError_NoMemory;
   }
   try {
     *out = std::make_shared<std::atomic<bool>>(true);
