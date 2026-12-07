@@ -416,6 +416,31 @@ TEST_F(JiebaEmbeddedTokenizerTest, AllModesMatchExternalDictionaryAndModel) {
   }
 }
 
+TEST_F(JiebaEmbeddedTokenizerTest, SkipsWhitespaceInEveryCutMode) {
+  const std::string whitespace = " \t\r\n\v\f\u0085\u00a0\u2028\u2029\u3000";
+  const std::string text = " A" + whitespace + "B! ";
+  const auto b_offset = static_cast<uint32_t>(text.find('B'));
+  for (const std::string mode : {"search", "mix", "full", "hmm"}) {
+    SCOPED_TRACE(mode);
+    JiebaTokenizer tokenizer;
+    ASSERT_TRUE(tokenizer.init(make_config(mode)).ok());
+    EXPECT_TRUE(tokenizer.tokenize(whitespace).empty());
+    const std::vector<Token> expected{
+        {"A", 1, 0}, {"B", b_offset, 1}, {"!", b_offset + 1, 2}};
+    expect_same_tokens(tokenizer.tokenize(text), expected);
+    std::vector<Token> streamed;
+    auto status = tokenizer.analyze_to(
+        text,
+        [&](std::string_view token, uint32_t offset, uint32_t position) {
+          streamed.push_back({std::string(token), offset, position});
+          return zvec::Status::OK();
+        },
+        1u << 20);
+    ASSERT_TRUE(status.ok()) << status.message();
+    expect_same_tokens(streamed, expected);
+  }
+}
+
 TEST_F(JiebaEmbeddedTokenizerTest,
        UserDictionariesAreIsolatedBetweenInstances) {
   const std::string first_word = "星河咕噜引擎";

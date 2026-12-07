@@ -289,6 +289,39 @@ if(NOT MSVC AND _TURBO_TARGET_ARCH STREQUAL "arm64" AND
         PROPERTIES COMPILE_FLAGS "-march=armv8-a")
 endif()
 
+# Beams have the same ISA requirements as the BatchTopK kernels.
+# Only the kernel sources get ISA flags. SearchHeap also needs to know which
+# implementations were built, since it visits their concrete types in callers.
+add_library(zvec_beam_config INTERFACE)
+# SearchHeap rejects translation units that did not receive these definitions.
+target_compile_definitions(zvec_beam_config INTERFACE ZVEC_BEAM_CONFIGURED=1)
+get_source_file_property(_beam_baseline topk/batch_topk.cc COMPILE_OPTIONS)
+if(_beam_baseline)
+  set_source_files_properties(search_pool/beam.cc
+    PROPERTIES COMPILE_OPTIONS "${_beam_baseline}")
+endif()
+# The NEON beams have been measured only on Apple silicon Macs. Other ARM
+# targets, and builds without the BatchTopK NEON kernel, keep main's scalar
+# pool.
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND ZVEC_TOPK_COMPILE_NEON AND
+   ZVEC_BATCH_TOPK_HAVE_NEON)
+  get_source_file_property(_flags topk/batch_topk_neon.cc COMPILE_FLAGS)
+  if(NOT _flags)
+    set(_flags "")
+  endif()
+  set_source_files_properties(search_pool/beam_neon.cc
+    PROPERTIES COMPILE_FLAGS "${_flags}")
+  target_compile_definitions(zvec_beam_config INTERFACE ZVEC_BEAM_NEON=1)
+endif()
+# x86 beams use AVX-512 only. CPUs without it, builds without the BatchTopK
+# AVX-512 kernel and universal macOS builds keep main's pools.
+if(ZVEC_TOPK_TARGET_X86 AND ZVEC_BATCH_TOPK_HAVE_AVX512)
+  get_source_file_property(_flags topk/batch_topk_avx512.cc COMPILE_FLAGS)
+  set_source_files_properties(search_pool/beam_avx512.cc
+    PROPERTIES COMPILE_FLAGS "${_flags}")
+  target_compile_definitions(zvec_beam_config INTERFACE ZVEC_BEAM_AVX512=1)
+endif()
+
 set(ZVEC_TURBO_DEFS)
 if(ZVEC_ON_MUSL)
   list(APPEND ZVEC_TURBO_DEFS ZVEC_ON_MUSL)
@@ -318,7 +351,7 @@ cc_library(
     ${ZVEC_TURBO_LIBRARY_OPTIONS}
     SRCS ${ALL_SRCS}
     DEFS ${ZVEC_TURBO_DEFS}
-    LIBS zvec_ailego ${ZVEC_TURBO_RABITQ_LIBS}
+    LIBS zvec_ailego zvec_beam_config ${ZVEC_TURBO_RABITQ_LIBS}
     INCS ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/distance ${PROJECT_ROOT_DIR}/src/include
 )
 
