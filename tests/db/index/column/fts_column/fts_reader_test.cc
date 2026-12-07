@@ -323,7 +323,7 @@ TEST_F(FtsReaderTest, WritingPhraseReusesPositionedPostings) {
       ASSERT_TRUE(column.open_reader("text", *reader));
       FtsQueryParams params;
       params.topk = 64;
-      const auto before = (*file)->read_stats().range_reads;
+      const auto before = (*file)->start_read_stats().range_reads;
       auto hits = column.search(*phrase, params);
       ASSERT_TRUE(hits && !hits->empty());
       const auto reads = (*file)->read_stats().range_reads - before;
@@ -532,7 +532,7 @@ TEST_F(FtsReaderTest, CompetitiveBatchSkipsRangesBeforeTheRarePosting) {
       auto full = make();
       ASSERT_TRUE(full);
       std::vector<std::pair<uint32_t, float>> expected, actual;
-      auto before = (*file)->read_stats().range_reads;
+      auto before = (*file)->start_read_stats().range_reads;
       for (auto doc = (*full)->next_doc(); doc != UINT32_MAX;
            doc = (*full)->next_doc()) {
         if ((*full)->score() > threshold) {

@@ -303,14 +303,21 @@ Result<std::vector<FtsResult>> FtsColumnIndexer::search(
   if (ast.type() == FtsNodeType::TERM && !query_params.candidate_ids &&
       reader_->supports_term_scan(query_params.filter != nullptr)) {
     const auto &node = static_cast<const TermNode &>(ast);
+    const auto stats = scorer_->stats();
+    if (node.boost == 0 || stats.total_docs == 0) {
+      return topk.drain();
+    }
     auto term = reader_->lookup(node.term);
     if (!term) {
       return tl::make_unexpected(term.error());
     }
     if (*term) {
-      FtsTermTopK out{topk, query_params.filter.get(),
-                      node.boost * scorer_->idf((*term)->df()),
-                      scorer_->params(), scorer_->stats().avg_doc_len()};
+      const float weight = node.boost * stats.idf((*term)->df());
+      if (!(weight > 0)) {
+        return topk.drain();
+      }
+      FtsTermTopK out{topk, query_params.filter.get(), weight,
+                      scorer_->params(), stats.avg_doc_len()};
       auto status = (*term)->collect_topk(out, 0, UINT32_MAX);
       CHECK_RETURN_STATUS_EXPECTED(status);
     }

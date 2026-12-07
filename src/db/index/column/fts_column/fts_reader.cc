@@ -111,33 +111,7 @@ class CustomTerm final : public FtsReadTerm {
       // surviving payloads, as for a filtered scalar posting walk.
       return FtsReadTerm::collect_topk(out, begin, end);
     }
-    auto cursor = field_->postings(term_);
-    if (!cursor) {
-      return cursor.error();
-    }
-    std::array<float, FtsPostingBatch::kCapacity> scores;
-    uint32_t next_row = 0;
-    for (;;) {
-      auto batch = (*cursor)->next_batch();
-      if (!batch) {
-        return batch.error();
-      }
-      if (batch->count == 0) {
-        return Status::OK();
-      }
-      // The field decoder already validates strict ordering within the block.
-      const uint32_t last = batch->docs[batch->count - 1];
-      if (batch->docs[0] < next_row || last >= end - begin) {
-        return Status::InternalError("FTS posting outside its row domain");
-      }
-      next_row = last + 1;
-      BM25Scorer::score_payload_batch(out.weight, batch->tfs, batch->lengths,
-                                      batch->count, out.params, out.avg_dl,
-                                      scores.data());
-      for (uint32_t i = 0; i < batch->count; ++i) {
-        out.topk.add(begin + batch->docs[i], scores[i]);
-      }
-    }
+    return field_->collect_topk(term_, out, begin, end);
   }
   Result<FtsReadPosting::Ptr> postings() const override {
     auto cursor = field_->postings(term_);

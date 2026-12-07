@@ -153,14 +153,15 @@ class FtsDictionaryReader
                             std::string_view term, uint64_t prefix);
   Result<Record> read_record(uint64_t location, uint64_t block,
                              IndexPage *page);
-  Result<format::DictionaryBlock> block(const Record &record);
+  Result<format::DictionaryBlock> block(const Record &record,
+                                        FtsReadRange *leaf = nullptr);
   Result<FtsDictionaryEntry> entry(const format::DictionaryBlock &block,
                                    size_t index,
                                    std::string_view metadata = {});
   Result<FtsReadRange> metadata_block(const Record &record);
   Result<FtsDictionaryEntry> read_entry(const Record &record,
                                         const format::DictionaryBlock &block,
-                                        size_t index);
+                                        size_t index, const FtsReadRange &leaf);
   Result<int> compare(const FtsDictionaryEntry &entry, std::string_view term);
   Result<int> compare(const FtsDictionaryEntry &left,
                       const FtsDictionaryEntry &right);

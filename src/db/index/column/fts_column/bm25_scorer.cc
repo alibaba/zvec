@@ -92,16 +92,19 @@ int BM25Scorer::load_segment_stats(const std::string &field_name,
   return 0;
 }
 
-float BM25Scorer::idf(uint64_t term_doc_freq) const {
-  const auto snap = stats_.snapshot();
-  if (snap.total_docs == 0) {
+float SegmentStatsSnapshot::idf(uint64_t term_doc_freq) const {
+  if (total_docs == 0) {
     return 0.0f;
   }
   // Robertson-Sparck Jones IDF formula (with smoothing):
   // IDF(t) = ln((N - df + 0.5) / (df + 0.5) + 1)
-  const float total_docs = static_cast<float>(snap.total_docs);
+  const float docs = static_cast<float>(total_docs);
   const float df = static_cast<float>(term_doc_freq);
-  return std::log((total_docs - df + 0.5f) / (df + 0.5f) + 1.0f);
+  return std::log((docs - df + 0.5f) / (df + 0.5f) + 1.0f);
+}
+
+float BM25Scorer::idf(uint64_t term_doc_freq) const {
+  return stats_.snapshot().idf(term_doc_freq);
 }
 
 float BM25Scorer::max_score_bound(uint64_t term_doc_freq) const {
@@ -124,10 +127,7 @@ float BM25Scorer::score(uint64_t term_doc_freq, uint32_t term_freq,
   }
 
   // IDF
-  const float total_docs = static_cast<float>(snap.total_docs);
-  const float df = static_cast<float>(term_doc_freq);
-  const float idf_value =
-      std::log((total_docs - df + 0.5f) / (df + 0.5f) + 1.0f);
+  const float idf_value = snap.idf(term_doc_freq);
   if (idf_value <= 0.0f) {
     return 0.0f;
   }

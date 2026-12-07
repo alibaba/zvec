@@ -489,6 +489,39 @@ const FtsContainerReader::Section *FtsContainerReader::section_view(
   return it == index.end() ? nullptr : &it->second;
 }
 
+size_t FtsContainerReader::Section::page_remaining(uint64_t offset) const {
+  const size_t page = ailego::kVectorPageSize;
+  return page - (page_offset + offset % page) % page;
+}
+
+Status FtsContainerReader::refill_window(const Section &section, size_t offset,
+                                         size_t length, FtsReadRange *window) {
+  if (section.mapped && !scan_base_) {
+    return mapped_window(section, offset, length, window);
+  }
+  if (paged_queries() &&
+      window->block_.type_ == core::IndexStorage::MemoryBlock::MBT_BUFFERPOOL &&
+      length <= section.page_remaining(offset)) {
+    // The same section and one-page charge cover the next pin. Release the
+    // old page first. A bypass/copy falls back to a fresh lease next time.
+    window->block_.reset();
+    auto status = read_segment(offset, length, window);
+    if (!status.ok()) {
+      *window = {};
+      return status;
+    }
+    window->length_ = length;
+    return Status::OK();
+  }
+  *window = {};
+  auto next = read(section.metadata->name, offset, length);
+  if (!next) {
+    return next.error();
+  }
+  *window = std::move(*next);
+  return Status::OK();
+}
+
 Status FtsContainerReader::mapped_window(const Section &section, size_t offset,
                                          size_t length, FtsReadRange *window) {
   if (!window->lease_) {
@@ -502,7 +535,18 @@ Status FtsContainerReader::mapped_window(const Section &section, size_t offset,
   // allocation changes when this cursor moves its window within the section.
   window->block_.reset(const_cast<uint8_t *>(section.mapped + offset));
   window->length_ = length;
-  range_reads_.fetch_add(1, std::memory_order_relaxed);
+  count_range();
+  return Status::OK();
+}
+
+Status FtsContainerReader::read_segment(size_t offset, size_t length,
+                                        FtsReadRange *range) {
+  count_range();
+  // The range releases the block before its segment, including on move.
+  if (range->segment_->read_borrowed(offset, range->block_, length) != length ||
+      range->block_.data() == nullptr) {
+    return StorageError(range->segment_->read_error());
+  }
   return Status::OK();
 }
 
@@ -697,17 +741,17 @@ Result<FtsReadRange> FtsContainerReader::scan_range(const std::string &section,
 }
 
 Result<FtsReadRange> FtsContainerReader::read(const std::string &section_name,
-                                              uint64_t offset,
-                                              uint64_t length) {
+                                              uint64_t offset, uint64_t length,
+                                              uint64_t adjacent) {
   if (scan_base_) {
     return scan_range(section_name, offset, length);
   }
-  return read_range(section_name, offset, length, false);
+  return read_range(section_name, offset, length, false, adjacent);
 }
 
 Result<FtsReadRange> FtsContainerReader::read_range(
     const std::string &section_name, uint64_t offset, uint64_t length,
-    bool verify) {
+    bool verify, uint64_t adjacent) {
   const auto *section = section_view(section_name);
   if (!section) {
     return tl::make_unexpected(Status::NotFound("FTS section not found"));
@@ -720,6 +764,11 @@ Result<FtsReadRange> FtsContainerReader::read_range(
   FtsReadRange range;
   if (length == 0) {
     return range;
+  }
+  if (adjacent && adjacent <= meta->length - offset - length &&
+      (section->mapped ||
+       length + adjacent <= section->page_remaining(offset))) {
+    length += adjacent;
   }
   const auto requested = length;
   const auto granule = metadata_.layout_granule;
@@ -751,9 +800,7 @@ Result<FtsReadRange> FtsContainerReader::read_range(
     }
     size_t data_bytes = 0;
     if (buffer_pool_) {
-      const size_t in_page =
-          (range.segment_->data_offset() % page + offset % page) % page;
-      if (length <= page - in_page) {
+      if (length <= section->page_remaining(offset)) {
         data_bytes = page;
       } else {
         // Each get() supplies a fresh segment, so this read cannot inherit a
@@ -769,11 +816,10 @@ Result<FtsReadRange> FtsContainerReader::read_range(
       return tl::make_unexpected(lease.error());
     }
     range.lease_ = std::move(*lease);
-    range_reads_.fetch_add(1, std::memory_order_relaxed);
-    if (range.segment_->read(static_cast<size_t>(offset), range.block_,
-                             static_cast<size_t>(length)) != length ||
-        range.block_.data() == nullptr) {
-      return tl::make_unexpected(StorageError(range.segment_->read_error()));
+    auto status = read_segment(static_cast<size_t>(offset),
+                               static_cast<size_t>(length), &range);
+    if (!status.ok()) {
+      return tl::make_unexpected(status);
     }
   }
   range.length_ = static_cast<size_t>(requested);

@@ -141,6 +141,9 @@ class FtsContainerReader
   // permits, reuse one charged window per section across term cursors.
   // The windows die with this scan and never enter the query-facing reader.
   Pointer scan_view();
+  bool is_scan_view() const {
+    return scan_base_ != nullptr;
+  }
   bool paged_queries() const {
     return buffer_pool_ && !scan_base_;
   }
@@ -152,8 +155,10 @@ class FtsContainerReader
   const format::Digest &metadata_digest() const {
     return scan_base_ ? scan_base_->metadata_digest_ : metadata_digest_;
   }
+  // An ordinary query may also receive the adjacent suffix when the entire
+  // range shares one page pin or mapping. Verified scans return only length.
   Result<FtsReadRange> read(const std::string &section, uint64_t offset,
-                            uint64_t length);
+                            uint64_t length, uint64_t adjacent = 0);
   // Read and authenticate one complete source chunk before copying it.
   Result<FtsReadRange> read_verified_chunk(
       const format::SectionMetadata &section, uint64_t offset);
@@ -165,6 +170,15 @@ class FtsContainerReader
     uint64_t verified_pages;
     uint64_t hashed_bytes;
   };
+  // Enable range counting from this sample onward. Normal query windows avoid
+  // updating a shared counter. Checksum work is always counted.
+  ReadStats start_read_stats() {
+    if (scan_base_) {
+      return scan_base_->start_read_stats();
+    }
+    count_ranges_.store(true, std::memory_order_relaxed);
+    return read_stats();
+  }
   ReadStats read_stats() const {
     if (scan_base_) {
       return scan_base_->read_stats();
@@ -177,21 +191,31 @@ class FtsContainerReader
  private:
   friend class FtsSectionReader;
   struct Section {
+    size_t page_remaining(uint64_t offset) const;
     const format::SectionMetadata *metadata;
     // MMapFileReadStorage owns the complete immutable mapping until close.
     const uint8_t *mapped;
     size_t page_offset;
   };
   const Section *section_view(std::string_view name) const;
+  Status refill_window(const Section &section, size_t offset, size_t length,
+                       FtsReadRange *window);
   Status mapped_window(const Section &section, size_t offset, size_t length,
                        FtsReadRange *window);
+  Status read_segment(size_t offset, size_t length, FtsReadRange *range);
+  void count_range() {
+    if (count_ranges_.load(std::memory_order_relaxed)) {
+      range_reads_.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
   struct Lease;
   FtsContainerReader() = default;
   Result<std::shared_ptr<Lease>> reserve(size_t bytes);
   Status verify_chunk(const format::SectionMetadata &meta, uint64_t chunk,
                       std::string_view bytes);
   Result<FtsReadRange> read_range(const std::string &section, uint64_t offset,
-                                  uint64_t length, bool verify);
+                                  uint64_t length, bool verify,
+                                  uint64_t adjacent = 0);
   Result<FtsReadRange> scan_range(const std::string &section, uint64_t offset,
                                   uint64_t length);
   struct ScanWindows;
@@ -211,6 +235,7 @@ class FtsContainerReader
   std::unordered_map<std::string_view, Section> section_by_name_;
   std::shared_ptr<FtsReadBudget> budget_;
   format::Digest metadata_digest_{};
+  std::atomic<bool> count_ranges_{false};
   std::atomic<uint64_t> range_reads_{0};
   std::atomic<uint64_t> verified_pages_{0};
   std::atomic<uint64_t> hashed_bytes_{0};

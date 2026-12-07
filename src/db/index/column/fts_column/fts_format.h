@@ -120,9 +120,9 @@ struct SectionMetadata {
 };
 
 constexpr uint64_t kRunLocalDocids = 1;
-// Container v4 embeds compact term statistics in dictionary leaves and keeps
-// the flat CRC32C table. Earlier development layouts are incompatible.
-constexpr uint32_t kContainerVersion = 4;
+// Container v5 adds compact position directories to the v4 dictionary leaves
+// and flat CRC32C table. Earlier development layouts are incompatible.
+constexpr uint32_t kContainerVersion = 5;
 
 // Container-local metadata, NOT a collection manifest or commit marker.
 // Sealed fields use parent-segment-local DocIDs, legacy_compatible statistics,
@@ -253,12 +253,16 @@ struct PositionIndexBlock {
   std::array<uint64_t, kBlockDocs> lengths{};
 };
 
-// Explicit 64-bit checkpoint width, every 32 documents, addressing both the
-// position bytes and the varint byte-length stream. Full decode validates all
-// checkpoints at publication; lookup consumes at most 31 preceding lengths.
+// One byte each for count and encoding, two u64 varints, three pairs of varint
+// checkpoints and 128 u64 varint lengths.
+constexpr size_t kMaxPositionIndexBytes = 2 + 2 * 10 + 3 * 2 * 10 + 128 * 10;
+// Equal lengths are implicit; other blocks pack length minus one or use u64
+// varints. Full decode validates the position and length checkpoints every 32
+// documents; lookup consumes at most 31 preceding lengths.
 Result<std::string> EncodePositionIndex(const PositionIndexBlock &block);
 Result<PositionIndexBlock> DecodePositionIndex(std::string_view bytes);
-Result<ByteRange> LocatePositionBytes(std::string_view bytes, uint32_t doc);
+Result<ByteRange> LocatePositionBytes(std::string_view bytes, uint32_t doc,
+                                      uint32_t expected_count);
 
 struct DictionaryBlock {
   uint64_t first_ordinal{0};

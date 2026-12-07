@@ -437,7 +437,7 @@ Result<FtsDictionaryReader::Pointer> FtsDictionaryReader::Open(
       kIndexHeader + reader->index_records_ * kIndexRecord) {
     return tl::make_unexpected(Corrupt());
   }
-  if (reader->container_->paged_queries() && reader->blocks_ > 1) {
+  if (!reader->container_->is_scan_view() && reader->blocks_ > 1) {
     // Learn separators from real lookups. Bound even very large dictionaries
     // by sampling every power-of-two stride. Charge the same pool as pages.
     auto &pool = ailego::MemoryLimitPool::get_instance();
@@ -523,14 +523,16 @@ Result<FtsDictionaryReader::Record> FtsDictionaryReader::read_record(
   return result;
 }
 
-Result<format::DictionaryBlock> FtsDictionaryReader::block(
-    const Record &record) {
+Result<format::DictionaryBlock> FtsDictionaryReader::block(const Record &record,
+                                                           FtsReadRange *leaf) {
   auto bytes =
-      container_->read(terms_->name, record.bytes.offset, record.bytes.length);
+      container_->read(terms_->name, record.bytes.offset, record.bytes.length,
+                       leaf ? record.metadata_bytes : 0);
   if (!bytes) {
     return tl::make_unexpected(bytes.error());
   }
-  auto decoded = format::DecodeDictionary(bytes->view());
+  auto decoded =
+      format::DecodeDictionary(bytes->view().substr(0, record.bytes.length));
   if (!decoded) {
     return tl::make_unexpected(decoded.error());
   }
@@ -543,6 +545,9 @@ Result<format::DictionaryBlock> FtsDictionaryReader::block(
             record.bytes.offset))) {
     return tl::make_unexpected(Corrupt());
   }
+  if (leaf && bytes->view().size() > record.bytes.length) {
+    *leaf = std::move(*bytes);
+  }
   return decoded;
 }
 
@@ -553,7 +558,11 @@ Result<FtsReadRange> FtsDictionaryReader::metadata_block(const Record &record) {
 }
 
 Result<FtsDictionaryEntry> FtsDictionaryReader::read_entry(
-    const Record &record, const format::DictionaryBlock &block, size_t index) {
+    const Record &record, const format::DictionaryBlock &block, size_t index,
+    const FtsReadRange &leaf) {
+  if (!leaf.view().empty()) {
+    return entry(block, index, leaf.view().substr(record.bytes.length));
+  }
   auto bytes = metadata_block(record);
   if (!bytes) {
     return tl::make_unexpected(bytes.error());
@@ -766,12 +775,14 @@ Result<FtsDictionaryEntry> FtsDictionaryReader::at(uint64_t ordinal) {
   if (ordinal < found->first || ordinal - found->first >= found->count) {
     return tl::make_unexpected(Corrupt());
   }
-  auto decoded = block(*found);
+  page.bytes = {};
+  FtsReadRange leaf;
+  auto decoded = block(*found, &leaf);
   if (!decoded) {
     return tl::make_unexpected(decoded.error());
   }
   return read_entry(*found, *decoded,
-                    static_cast<size_t>(ordinal - found->first));
+                    static_cast<size_t>(ordinal - found->first), leaf);
 }
 
 Result<int> FtsDictionaryReader::compare_fence(size_t level, uint64_t index,
@@ -783,8 +794,12 @@ Result<int> FtsDictionaryReader::compare_fence(size_t level, uint64_t index,
   if (fence_prefixes_ && leaf % fence_stride_ == 0) {
     slot = &fence_prefixes_[leaf / fence_stride_];
     const uint64_t cached = slot->load(std::memory_order_relaxed);
-    if (cached != 0 && cached != prefix) {
-      return cached < prefix ? -1 : 1;
+    if (cached != 0) {
+      if (cached != prefix) {
+        return cached < prefix ? -1 : 1;
+      }
+      // An equal prefix needs the full key, but the cached value is final.
+      slot = nullptr;
     }
   }
   auto found = fence(level, index, page);
@@ -815,7 +830,8 @@ Result<FtsDictionaryEntry> FtsDictionaryReader::seek_ge(std::string_view term) {
   const uint64_t prefix = FencePrefix(term);
   for (size_t level = levels_.size(); level-- > 0;) {
     const uint64_t start = selected * kIndexPageRecords;
-    uint64_t lo = start;
+    // Keys preceding the first fence also select the first child.
+    uint64_t lo = start + 1;
     uint64_t hi = std::min(start + kIndexPageRecords, levels_[level].count);
     while (lo < hi) {
       const uint64_t mid = lo + (hi - lo) / 2;
@@ -829,24 +845,29 @@ Result<FtsDictionaryEntry> FtsDictionaryReader::seek_ge(std::string_view term) {
         hi = mid;
       }
     }
-    selected = lo == start ? start : lo - 1;
+    selected = lo - 1;
   }
   auto found = record(selected, &page);
   if (!found) {
     return tl::make_unexpected(found.error());
   }
-  auto decoded = block(*found);
+  page.bytes = {};
+  FtsReadRange leaf;
+  auto decoded = block(*found, &leaf);
   if (!decoded) {
     return tl::make_unexpected(decoded.error());
   }
   if (decoded->oversized) {
+    // An external key is compared in chunks. Release the leaf first so this
+    // lookup needs no extra page while fetching the external bytes.
+    leaf = {};
     auto candidate = entry(*decoded, 0);
     auto compared = compare(*candidate, term);
     if (!compared) {
       return tl::make_unexpected(compared.error());
     }
     if (*compared >= 0) {
-      return read_entry(*found, *decoded, 0);
+      return read_entry(*found, *decoded, 0, leaf);
     }
   } else {
     const auto it =
@@ -855,9 +876,10 @@ Result<FtsDictionaryEntry> FtsDictionaryReader::seek_ge(std::string_view term) {
                            return format::CompareTerms(a, b) < 0;
                          });
     if (it != decoded->terms.end()) {
-      return read_entry(*found, *decoded, it - decoded->terms.begin());
+      return read_entry(*found, *decoded, it - decoded->terms.begin(), leaf);
     }
   }
+  leaf = {};
   return at(found->first + found->count);
 }
 

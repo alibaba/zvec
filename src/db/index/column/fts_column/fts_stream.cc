@@ -366,16 +366,15 @@ Result<std::string_view> FtsSectionReader::refill(uint64_t offset,
   // Buffer windows follow native backing-file pages, clipped to the
   // section. Mapped views need no page pins or cross-page copies and keep
   // their section-relative layout windows.
-  const uint64_t page = layout_.granule_;
+  const uint64_t page = granule_;
   uint64_t within =
-      offset % page +
-      (layout_.owner_->buffer_pool_ ? layout_.section_->page_offset : 0);
+      offset % page + (container_->buffer_pool_ ? section_->page_offset : 0);
   if (within >= page) {
     within -= page;
   }
   cache_start_ = offset - std::min(offset, within);
   uint64_t end = offset + length;
-  if (layout_.owner_->paged_queries() && length > page - within) {
+  if (container_->paged_queries() && length > page - within) {
     // A straddling record cannot borrow one native page. Copy just the
     // requested bytes; rounding both ends can allocate a two-page mapping
     // for a short record. The next single-page read can borrow its own pin.
@@ -386,20 +385,10 @@ Result<std::string_view> FtsSectionReader::refill(uint64_t offset,
       end += std::min<uint64_t>(page - tail, size() - end);
     }
   }
-  if (layout_.section_->mapped && !layout_.owner_->scan_base_) {
-    auto status = layout_.owner_->mapped_window(*layout_.section_, cache_start_,
-                                                end - cache_start_, &cache_);
-    if (!status.ok()) {
-      return tl::make_unexpected(status);
-    }
-  } else {
-    cache_ = {};
-    auto range = layout_.owner_->read(layout_.section_->metadata->name,
-                                      cache_start_, end - cache_start_);
-    if (!range) {
-      return tl::make_unexpected(range.error());
-    }
-    cache_ = std::move(*range);
+  auto status = container_->refill_window(*section_, cache_start_,
+                                          end - cache_start_, &cache_);
+  if (!status.ok()) {
+    return tl::make_unexpected(status);
   }
   return cache_.view().substr(static_cast<size_t>(offset - cache_start_),
                               length);

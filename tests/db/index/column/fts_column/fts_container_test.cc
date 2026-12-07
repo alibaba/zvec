@@ -456,6 +456,36 @@ TEST_F(FtsContainerTest, RangeKeepsGenerationAliveAfterReaderRelease) {
   }
 }
 
+TEST_F(FtsContainerTest, AdjacentQueryBytesShareTheSamePin) {
+  const std::string name = "field.0.postings";
+  auto storage = core::IndexFactory::CreateStorage("MMapFileReadStorage");
+  ASSERT_TRUE(storage);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path_, false));
+  const auto section = storage->get(name);
+  ASSERT_TRUE(section);
+  const size_t page = ailego::kVectorPageSize;
+  const size_t boundary = 2 * page - section->data_offset() % page;
+  for (bool mmap : {false, true}) {
+    const size_t budget = sizeof(FtsReadRange) + (mmap ? 0 : page);
+    auto file = FtsContainerReader::Open(path_, mmap, budget);
+    ASSERT_TRUE(file);
+    for (size_t offset : {boundary - 1, boundary}) {
+      const auto bytes = (*file)->read(name, offset, 1, 1);
+      ASSERT_TRUE(bytes);
+      const size_t expected = (mmap || offset == boundary) ? 2 : 1;
+      EXPECT_EQ(std::string_view(payload_).substr(offset, expected),
+                bytes->view());
+    }
+    auto scan_file = FtsContainerReader::Open(path_, mmap);
+    ASSERT_TRUE(scan_file);
+    auto scan = (*scan_file)->scan_view();
+    const auto verified = scan->read(name, boundary, 1, 1);
+    ASSERT_TRUE(verified);
+    EXPECT_EQ(std::string_view(payload_).substr(boundary, 1), verified->view());
+  }
+}
+
 TEST_F(FtsContainerTest, SectionWindowsReuseNativePagesAcrossChecksumChunks) {
   uint64_t physical;
   {
@@ -483,7 +513,7 @@ TEST_F(FtsContainerTest, SectionWindowsReuseNativePagesAcrossChecksumChunks) {
       ASSERT_TRUE(owner);
       auto reader = FtsSectionReader::Open(*owner, "field.0.postings");
       ASSERT_TRUE(reader);
-      const auto before = (*owner)->read_stats().range_reads;
+      const auto before = (*owner)->start_read_stats().range_reads;
       for (uint64_t offset : {boundary - 1, boundary}) {
         auto bytes = (*reader)->read(offset, 1);
         ASSERT_TRUE(bytes);
@@ -555,6 +585,32 @@ TEST_F(FtsContainerTest, ResolvedSectionWindowsKeepIndependentPinsAndLeases) {
     EXPECT_FALSE(first.read(offset, 17));
     EXPECT_EQ(payload_.substr(0, 17), *bytes);
   }
+}
+
+TEST_F(FtsContainerTest, PageChangesAreCountedOnlyDuringDiagnostics) {
+  const size_t page = ailego::kVectorPageSize;
+  auto file =
+      FtsContainerReader::Open(path_, false, sizeof(FtsReadRange) + page);
+  ASSERT_TRUE(file);
+  auto reader = FtsSectionReader::Open(*file, "field.0.postings");
+  ASSERT_TRUE(reader);
+  for (size_t offset : {page, 3 * page}) {
+    auto range = (*reader)->read(offset, 1);
+    ASSERT_TRUE(range);
+    EXPECT_EQ(payload_.substr(offset, 1), *range);
+  }
+  EXPECT_EQ(0u, (*file)->read_stats().range_reads);
+  const auto before = (*file)->start_read_stats().range_reads;
+  (*reader)->release_window();
+  auto independent = (*file)->read("field.0.postings", page, 1);
+  ASSERT_TRUE(independent);
+  EXPECT_FALSE((*reader)->read(3 * page, 1));
+  EXPECT_EQ(payload_.substr(page, 1), independent->view());
+  *independent = FtsReadRange{};
+  auto range = (*reader)->read(0, 1);
+  ASSERT_TRUE(range);
+  EXPECT_EQ(payload_.substr(0, 1), *range);
+  EXPECT_EQ(before + 2, (*file)->read_stats().range_reads);
 }
 
 TEST_F(FtsContainerTest, BypassAndConcurrentRangeBudgetAreBounded) {
@@ -639,6 +695,11 @@ TEST_F(FtsContainerTest, CrossPageRangeRetainsOneContiguousCopy) {
     auto record = (*window)->read(boundary - 1, 2);
     ASSERT_TRUE(record);
     EXPECT_EQ(*record, std::string_view(payload_).substr(boundary - 1, 2));
+    // A native page exceeds this copy's budget even on 64 KiB page hosts.
+    auto larger = (*window)->read(2 * page, 1);
+    ASSERT_FALSE(larger);
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, larger.error().code());
+    EXPECT_TRUE((*file)->read("field.0.postings", boundary - 1, 2));
     auto tight = FtsContainerReader::Open(path_, false, charge - 1);
     ASSERT_TRUE(tight);
     auto denied = (*tight)->read("field.0.postings", boundary - 1, 2);
@@ -653,7 +714,7 @@ TEST_F(FtsContainerTest, DefaultScanBudgetCachesWindowsWith64KiBChunks) {
     auto file = FtsContainerReader::Open(path_, mmap, 64u << 20);
     ASSERT_TRUE(file);
     auto scan = (*file)->scan_view();
-    const auto before = scan->read_stats().range_reads;
+    const auto before = scan->start_read_stats().range_reads;
     auto first = scan->read("field.0.postings", 65535, 2);
     auto second = scan->read("field.0.postings", 65537, 1);
     ASSERT_TRUE(first && second);
@@ -669,7 +730,7 @@ TEST_F(FtsContainerTest, MergeScanReusesRangeAndKeepsOldSlicesAlive) {
     ASSERT_TRUE(file);
     auto scan = (*file)->scan_view();
     ASSERT_NE(scan, *file);
-    const auto before = (*file)->read_stats().range_reads;
+    const auto before = (*file)->start_read_stats().range_reads;
     auto first = scan->read("field.0.postings", 300, 500);
     auto second = scan->read("field.0.postings", 4900, 95);
     ASSERT_TRUE(first && second);
@@ -869,16 +930,21 @@ TEST_F(FtsContainerTest, DictionarySupportsOrdinalSeekAndBinaryTerms) {
     ASSERT_TRUE(reader);
     ASSERT_TRUE((*reader)->verify().ok());
     for (size_t i = 0; i < terms.size(); ++i) {
+      const auto before = (*opened)->start_read_stats().range_reads;
       auto entry = (*reader)->at(i);
       ASSERT_TRUE(entry);
+      // One range for the index page and one for both halves of this leaf.
+      EXPECT_EQ(before + 2, (*opened)->read_stats().range_reads);
       EXPECT_EQ(entry->ordinal(), i);
       EXPECT_EQ(entry->metadata().inline_doc, i);
       auto bytes = entry->read_term(0, terms[i].size());
       ASSERT_TRUE(bytes);
       EXPECT_EQ(*bytes, terms[i]);
+      const auto before_seek = (*opened)->read_stats().range_reads;
       auto found = (*reader)->seek(terms[i]);
       ASSERT_TRUE(found);
       EXPECT_EQ(found->ordinal(), i);
+      EXPECT_EQ(before_seek + 2, (*opened)->read_stats().range_reads);
     }
     EXPECT_EQ((*reader)->seek("al").error().code(), StatusCode::NOT_FOUND);
     auto next = (*reader)->seek_ge("al");

@@ -115,12 +115,12 @@ class FtsSpool {
 };
 
 // Cursor-local read-window reuse. Views survive until the next read on this
-// object. The cache owns the generation and its charged range lease. Different
-// cursors never share mutable state, but can share backend pages.
+// object. The cursor pins the generation and the cache owns its range lease.
+// Different cursors never share mutable state, but can share backend pages.
 class FtsSectionReader {
  public:
-  // Resolved once per immutable field generation. A cursor copies the layout
-  // (which pins the generation) and owns its own mutable read window.
+  // Resolved once per immutable field generation. Standalone cursors take a
+  // pin; a posting cursor already holds the field that owns these layouts.
   class Layout {
    public:
     uint64_t size() const {
@@ -135,11 +135,14 @@ class FtsSectionReader {
   };
   static Result<Layout> Resolve(FtsContainerReader::Pointer container,
                                 const std::string &section);
-  explicit FtsSectionReader(Layout layout) : layout_(std::move(layout)) {}
+  explicit FtsSectionReader(Layout layout)
+      : FtsSectionReader(layout, Borrow{}) {
+    pin_ = std::move(layout.owner_);
+  }
   static Result<std::unique_ptr<FtsSectionReader>> Open(
       FtsContainerReader::Pointer container, const std::string &section);
   uint64_t size() const {
-    return layout_.size();
+    return section_->metadata->length;
   }
   void release_window() {
     cache_ = {};
@@ -159,8 +162,17 @@ class FtsSectionReader {
   }
 
  private:
+  friend class FtsPostingCursor;
+  struct Borrow {};
+  FtsSectionReader(const Layout &layout, Borrow)
+      : container_(layout.owner_.get()),
+        section_(layout.section_),
+        granule_(layout.granule_) {}
   Result<std::string_view> refill(uint64_t offset, size_t length);
-  Layout layout_;
+  FtsContainerReader::Pointer pin_;
+  FtsContainerReader *container_;
+  const FtsContainerReader::Section *section_;
+  uint64_t granule_;
   uint64_t cache_start_{0};
   FtsReadRange cache_;
 };

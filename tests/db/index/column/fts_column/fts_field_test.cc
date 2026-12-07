@@ -185,7 +185,7 @@ TEST_F(FtsFieldTest, VerifiesReadOnlyIndexWithCallerOwnedScratch) {
   }
 }
 
-TEST_F(FtsFieldTest, BufferDictionaryReusesFencesAndResolvesEqualPrefixes) {
+TEST_F(FtsFieldTest, DictionaryReusesFencesAndResolvesEqualPrefixes) {
   std::vector<TermInput> terms;
   for (int i = 0; i < 1024; ++i) {
     // Eight equal leading bytes across multiple adjacent dictionary blocks.
@@ -199,26 +199,28 @@ TEST_F(FtsFieldTest, BufferDictionaryReusesFencesAndResolvesEqualPrefixes) {
   std::sort(terms.begin(), terms.end(),
             [](const auto &a, const auto &b) { return a.text < b.text; });
   build(terms);
-  auto file = FtsContainerReader::Open(path_, false);
-  ASSERT_TRUE(file);
-  const auto &pool = ailego::MemoryLimitPool::get_instance();
-  const auto before_field = pool.metadata_used();
-  auto field = FtsFieldReader::Open(*file, 0);
-  ASSERT_TRUE(field);
-  EXPECT_GT(pool.metadata_used(), before_field);
-  auto before = (*file)->read_stats().range_reads;
-  ASSERT_TRUE((*field)->lookup("20257"));
-  auto first = (*file)->read_stats().range_reads;
-  ASSERT_TRUE((*field)->lookup("20257"));
-  EXPECT_LT((*file)->read_stats().range_reads - first, first - before);
-  for (size_t i = 0; i < terms.size(); ++i) {
-    auto found = (*field)->lookup(terms[i].text);
-    ASSERT_TRUE(found);
-    EXPECT_EQ(i, found->ordinal());
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(path_, mmap);
+    ASSERT_TRUE(file);
+    const auto &pool = ailego::MemoryLimitPool::get_instance();
+    const auto before_field = pool.metadata_used();
+    auto field = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(field);
+    EXPECT_GT(pool.metadata_used(), before_field);
+    auto before = (*file)->start_read_stats().range_reads;
+    ASSERT_TRUE((*field)->lookup("20257"));
+    auto first = (*file)->read_stats().range_reads;
+    ASSERT_TRUE((*field)->lookup("20257"));
+    EXPECT_LT((*file)->read_stats().range_reads - first, first - before);
+    for (size_t i = 0; i < terms.size(); ++i) {
+      auto found = (*field)->lookup(terms[i].text);
+      ASSERT_TRUE(found);
+      EXPECT_EQ(i, found->ordinal());
+    }
+    EXPECT_FALSE((*field)->lookup("abcdefgh10999a"));
+    field->reset();
+    EXPECT_EQ(pool.metadata_used(), before_field);
   }
-  EXPECT_FALSE((*field)->lookup("abcdefgh10999a"));
-  field->reset();
-  EXPECT_EQ(pool.metadata_used(), before_field);
 }
 
 TEST_F(FtsFieldTest, WritingRunsJoinDocIdsPositionsAndStatistics) {
@@ -909,7 +911,7 @@ TEST_F(FtsFieldTest, NearbyAdvanceDoesNotReadDistantSkipPages) {
     auto cursor = (*reader)->postings(*term);
     ASSERT_TRUE(cursor);
     ASSERT_TRUE((*cursor)->next());
-    const auto before = (*file)->read_stats();
+    const auto before = (*file)->start_read_stats();
     // The adjacent posting/skip blocks are in the already pinned pages.
     // Searching the midpoint of the entire remaining list needlessly reads
     // distant pages even though the target is in the very next block.
@@ -966,6 +968,93 @@ TEST_F(FtsFieldTest, TargetBlockBoundsDoNotAdvancePostingCursor) {
   }
 }
 
+TEST_F(FtsFieldTest, SingleTermPrunesTiesWithTheQueriesOwnStatistics) {
+  build({{"a", 129, 1}});
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(path_, mmap);
+    ASSERT_TRUE(file);
+    auto field = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(field);
+    auto reader = OpenCustomFtsReader(*field);
+    ASSERT_TRUE(reader);
+    auto term = (*reader)->lookup("a");
+    ASSERT_TRUE(term && *term);
+    const auto scorer = (*reader)->scorer();
+    const auto weight = scorer->idf((*term)->df());
+    const auto params = scorer->params();
+    const float average = scorer->stats().avg_doc_len();
+    const float score =
+        BM25Scorer::score_payload(weight, 1, 1, params, average);
+
+    uint64_t unverified_reads = 0;
+    for (bool verified : {false, true}) {
+      if (verified) {
+        ASSERT_TRUE((*field)->verify(workspace_).ok());
+      }
+      FtsTopK ties(1);
+      ties.add(0, score);
+      const auto before = (*file)->start_read_stats().range_reads;
+      ASSERT_TRUE(
+          (*term)
+              ->collect_topk({ties, nullptr, weight, params, average}, 1, 261)
+              .ok());
+      const auto reads = (*file)->read_stats().range_reads - before;
+      auto result = ties.drain();
+      ASSERT_EQ(1u, result.size());
+      EXPECT_EQ(0u, result.front().doc_id);
+      EXPECT_EQ(score, result.front().score);
+      if (verified) {
+        EXPECT_LT(reads, unverified_reads);  // Skip the posting blocks as well.
+      } else {
+        unverified_reads = reads;
+      }
+
+      // Even a verified child cannot use its own stored scores when the
+      // parent has a larger IDF or a different average document length.
+      for (auto query : {std::make_pair(weight * 2, average),
+                         std::make_pair(weight, average * 2)}) {
+        FtsTopK top(1);
+        top.add(0, score);
+        ASSERT_TRUE(
+            (*term)
+                ->collect_topk(
+                    {top, nullptr, query.first, params, query.second}, 1, 261)
+                .ok());
+        result = top.drain();
+        ASSERT_EQ(1u, result.size());
+        EXPECT_EQ(1u, result.front().doc_id);
+        EXPECT_EQ(
+            BM25Scorer::score_payload(query.first, 1, 1, params, query.second),
+            result.front().score);
+      }
+    }
+
+    FtsColumnIndexer index;
+    ASSERT_TRUE(index.open_reader("a", *reader));
+    TermNode query("a");
+    const auto before = (*file)->start_read_stats().range_reads;
+    query.boost = 0;
+    auto hits = index.search(query, {});
+    ASSERT_TRUE(hits && hits->empty());
+    query.boost = 1;
+    scorer->update_stats(0, 0);
+    hits = index.search(query, {});
+    ASSERT_TRUE(hits && hits->empty());
+    EXPECT_EQ(before, (*file)->read_stats().range_reads);
+
+    const auto lookup_start = (*file)->read_stats().range_reads;
+    ASSERT_TRUE((*reader)->lookup("a"));
+    const auto lookup_reads = (*file)->read_stats().range_reads - lookup_start;
+    // A DF above the recorded N produces a negative IDF. Only the dictionary
+    // lookup is needed to discover that this term cannot contribute.
+    scorer->update_stats(1, 1);
+    const auto invalid_start = (*file)->read_stats().range_reads;
+    hits = index.search(query, {});
+    ASSERT_TRUE(hits && hits->empty());
+    EXPECT_EQ(lookup_reads, (*file)->read_stats().range_reads - invalid_start);
+  }
+}
+
 TEST_F(FtsFieldTest, ShallowBoundsLeaveUnvisitedPackedPostingsUnread) {
   build({{"a", 128, 2}});
   for (bool mmap : {false, true}) {
@@ -981,7 +1070,7 @@ TEST_F(FtsFieldTest, ShallowBoundsLeaveUnvisitedPackedPostingsUnread) {
     auto end = (*cursor)->bound(UINT32_MAX);
     ASSERT_TRUE(end);
     ASSERT_EQ(0, end->score);
-    const auto skip_reads = (*file)->read_stats().range_reads;
+    const auto skip_reads = (*file)->start_read_stats().range_reads;
     for (uint32_t target : {1u, 20u, 100u, 200u}) {
       for (float boost : {1.0f, 3.0f}) {
         auto bound = (*cursor)->bound(target, boost);
@@ -1075,8 +1164,9 @@ TEST_F(FtsFieldTest, SequentialPositionsFollowPostingAcrossBlocksAndGaps) {
 TEST_F(FtsFieldTest, CorruptPositionIndexIsAnErrorNotEof) {
   build({{"a", 2, 1}});
   rewrite("field.0.position_index", [](std::string *bytes) {
-    ASSERT_GT(bytes->size(), 48u);
-    (*bytes)[48] = 0;
+    ASSERT_GE(bytes->size(), 4u);
+    // The compact equal-length directory must cover both postings.
+    (*bytes)[0] = 1;
   });
   for (bool mmap : {false, true}) {
     auto file = FtsContainerReader::Open(path_, mmap);
@@ -1225,7 +1315,7 @@ TEST_F(FtsFieldTest, LatePostingFailureDoesNotReturnPartialTopK) {
 }
 
 TEST_F(FtsFieldTest, InsufficientRangeBudgetReturnsResourceError) {
-  build({{"a", 1, 129}});
+  build({{"a", 2, 129}});
   for (bool mmap : {false, true}) {
     const size_t one =
         sizeof(FtsReadRange) + (mmap ? 0 : ailego::kVectorPageSize);
@@ -1233,10 +1323,15 @@ TEST_F(FtsFieldTest, InsufficientRangeBudgetReturnsResourceError) {
     ASSERT_TRUE(file);
     auto reader = FtsFieldReader::Open(*file, 0);
     ASSERT_TRUE(reader);
-    auto term = (*reader)->lookup("a");
-    // Dictionary lookup also needs an index page and a dictionary block.
-    ASSERT_FALSE(term);
-    EXPECT_EQ(term.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+    // A small leaf lookup releases the index page before pinning the leaf.
+    ASSERT_TRUE((*reader)->lookup("a"));
+    auto pinned = (*file)->read("field.0.term_index", 0, 1);
+    ASSERT_TRUE(pinned);
+    auto blocked = (*reader)->lookup("a");
+    ASSERT_FALSE(blocked);
+    EXPECT_EQ(blocked.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+    *pinned = FtsReadRange{};
+    // Scoring still needs a posting window and a document length window.
     FtsColumnIndexer query_reader;
     ASSERT_TRUE(query_reader.open_reader(*reader));
     FtsQueryParams params;

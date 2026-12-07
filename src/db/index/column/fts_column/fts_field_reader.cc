@@ -18,6 +18,7 @@
 #include <cmath>
 #include <limits>
 #include "fts_field.h"
+#include "fts_reader.h"
 
 namespace zvec::fts {
 namespace {
@@ -34,6 +35,31 @@ bool SupportsFiniteBounds() {
          std::numeric_limits<double>::digits >= 53 &&
          std::fegetround() == FE_TONEAREST;
 #endif
+}
+
+// At fixed TF the shortest valid document (length == TF) maximizes BM25.
+// Use the scoring path's FP32 operations. A caller testing a heap threshold
+// can stop as soon as one TF may beat it; pass infinity for the full bound.
+float MaxShortestDocScore(const format::PostingBlock &block, float weight,
+                          BM25Params params, float avg_dl, float stop_above) {
+  float upper = 0;
+  uint32_t previous_tf = 0;
+  for (uint32_t i = 0; i < block.count; ++i) {
+    const auto tf = block.tfs[i];
+    if (tf != previous_tf) {
+      const float score =
+          BM25Scorer::score_payload(weight, tf, tf, params, avg_dl);
+      if (!std::isfinite(score)) {
+        return std::numeric_limits<float>::infinity();
+      }
+      upper = std::max(upper, score);
+      if (upper > stop_above) {
+        break;
+      }
+      previous_tf = tf;
+    }
+  }
+  return upper;
 }
 
 Status Corrupt() {
@@ -247,7 +273,8 @@ Result<std::unique_ptr<FtsPostingCursor>> FtsFieldReader::postings(
   if ((meta.posting_tag == format::PostingTag::kPacked &&
        meta.skips.length != blocks * format::kPostingSkipBytes) ||
       (meta.posting_tag == format::PostingTag::kVarint &&
-       (meta.postings.length > 1288 || meta.position_index.length > 1376))) {
+       (meta.postings.length > 1288 ||
+        meta.position_index.length > format::kMaxPositionIndexBytes))) {
     return tl::make_unexpected(Corrupt());
   }
   std::unique_ptr<FtsPostingCursor> cursor(
@@ -259,11 +286,11 @@ Result<std::unique_ptr<FtsPostingCursor>> FtsFieldReader::postings(
 
 FtsPostingCursor::FtsPostingCursor(std::shared_ptr<FtsFieldReader> field)
     : owner_(std::move(field)),
-      postings_(owner_->postings_),
-      skips_(owner_->skips_),
-      lengths_(owner_->lengths_),
-      position_index_(owner_->position_index_),
-      single_positions_(owner_->positions_) {}
+      postings_(owner_->postings_, FtsSectionReader::Borrow{}),
+      skips_(owner_->skips_, FtsSectionReader::Borrow{}),
+      lengths_(owner_->lengths_, FtsSectionReader::Borrow{}),
+      position_index_(owner_->position_index_, FtsSectionReader::Borrow{}),
+      single_positions_(owner_->positions_, FtsSectionReader::Borrow{}) {}
 
 Result<format::PostingSkip> FtsPostingCursor::skip(uint64_t ordinal) {
   const auto &term = term_.metadata();
@@ -290,7 +317,7 @@ Result<format::PostingSkip> FtsPostingCursor::skip(uint64_t ordinal) {
       decoded->count !=
           std::min<uint64_t>(128, term.document_frequency - ordinal * 128) ||
       decoded->postings.length > 1032 ||
-      decoded->position_index.length > 1376 ||
+      decoded->position_index.length > format::kMaxPositionIndexBytes ||
       !Contains(term.postings, decoded->postings) ||
       !Contains(term.position_index, decoded->position_index) ||
       (ordinal == 0 && decoded->postings.offset != term.postings.offset) ||
@@ -497,6 +524,10 @@ Result<FtsPostingBatch> FtsPostingCursor::next_batch() {
   if (!first->has_value()) {
     return FtsPostingBatch{};
   }
+  return current_batch();
+}
+
+Result<FtsPostingBatch> FtsPostingCursor::current_batch() {
   const uint32_t start = within_;
   const uint64_t rows = owner_->container_->metadata().row_count;
   uint32_t i = start;
@@ -530,6 +561,74 @@ Result<FtsPostingBatch> FtsPostingCursor::next_batch() {
   within_ = block_.count - 1;
   return FtsPostingBatch{block_.count - start, block_.docs.data() + start,
                          block_.tfs.data() + start, batch_lengths_.data()};
+}
+
+Status FtsFieldReader::collect_topk(const FtsDictionaryEntry &term,
+                                    const FtsTermTopK &out, uint32_t begin,
+                                    uint32_t end) {
+  auto opened = postings(term);
+  if (!opened) {
+    return opened.error();
+  }
+  auto &cursor = **opened;
+  const uint64_t rows = std::min<uint64_t>(row_count(), end - begin);
+  const bool can_fill_before_block =
+      cursor.block_count_ > 1 || out.topk.threshold() > 0;
+  const bool finite_bounds = can_fill_before_block && SupportsFiniteBounds() &&
+                             std::isfinite(out.weight) && out.avg_dl > 0 &&
+                             std::isfinite(out.avg_dl) && out.params.k1 >= 0 &&
+                             std::isfinite(out.params.k1) &&
+                             out.params.b >= 0 && out.params.b <= 1;
+  // A joined reader supplies its parent's effective weight and average length.
+  // A verified child bound applies only to identical FP32 scoring inputs.
+  const bool stored_bounds =
+      finite_bounds && usable_bounds(1.0f) &&
+      term.metadata().posting_tag == format::PostingTag::kPacked &&
+      out.params.k1 == scorer_.params().k1 &&
+      out.params.b == scorer_.params().b &&
+      out.avg_dl == scorer_.stats().avg_doc_len() &&
+      out.weight == scorer_.idf(term.metadata().document_frequency);
+  std::array<float, FtsPostingBatch::kCapacity> scores;
+  for (uint64_t ordinal = 0; ordinal < cursor.block_count_; ++ordinal) {
+    const float threshold = out.topk.threshold();
+    if (stored_bounds && threshold > 0) {
+      auto record = cursor.skip(ordinal);
+      if (!record) {
+        return record.error();
+      }
+      if (record->last_doc >= rows) {
+        return Status::InternalError("FTS posting outside its row domain");
+      }
+      if (record->max_score <= threshold) {
+        continue;
+      }
+    }
+    auto status = cursor.load(ordinal);
+    if (!status.ok()) {
+      return status;
+    }
+    const auto &block = cursor.block_;
+    if (block.docs[block.count - 1] >= rows) {
+      return Status::InternalError("FTS posting outside its row domain");
+    }
+    if (finite_bounds && !stored_bounds && threshold > 0 &&
+        MaxShortestDocScore(block, out.weight, out.params, out.avg_dl,
+                            threshold) <= threshold) {
+      // Later equal scores cannot enter the heap. Skip their length reads.
+      continue;
+    }
+    auto batch = cursor.current_batch();
+    if (!batch) {
+      return batch.error();
+    }
+    BM25Scorer::score_payload_batch(out.weight, batch->tfs, batch->lengths,
+                                    batch->count, out.params, out.avg_dl,
+                                    scores.data());
+    for (uint32_t i = 0; i < batch->count; ++i) {
+      out.topk.add(begin + batch->docs[i], scores[i]);
+    }
+  }
+  return Status::OK();
 }
 
 Result<uint32_t> FtsPostingCursor::doc_length() {
@@ -594,13 +693,7 @@ Result<format::ByteRange> FtsPostingCursor::position_range(bool sequential) {
   if (!bytes) {
     return tl::make_unexpected(bytes.error());
   }
-  format::Decoder header(*bytes);
-  (void)header.u32();
-  (void)header.u32();
-  if (header.u32() != block_.count) {
-    return tl::make_unexpected(Corrupt());
-  }
-  auto range = format::LocatePositionBytes(*bytes, within_);
+  auto range = format::LocatePositionBytes(*bytes, within_, block_.count);
   if (!range) {
     return tl::make_unexpected(range.error());
   }
@@ -674,26 +767,19 @@ float FtsPostingCursor::conservative_bound(float boost) const {
 
 float FtsPostingCursor::runtime_bound(const format::PostingBlock &block,
                                       float boost) const {
-  // A posting has at least tf tokens. Holding tf fixed, BM25 is monotone
-  // decreasing in document length. Evaluate each distinct TF with its
-  // shortest possible length, using the same FP32 operations as scoring.
-  const auto df = term_.metadata().document_frequency;
-  const auto &scorer = owner_->scorer_;
   const float maximum = conservative_bound(boost);
   if (!std::isfinite(maximum) || !SupportsFiniteBounds()) {
     return std::numeric_limits<float>::infinity();
   }
-  const float idf = scorer.idf(df);
-  float upper = 0;
-  uint32_t previous = 0;
-  for (uint32_t i = 0; i < block.count; ++i) {
-    const auto tf = block.tfs[i];
-    if (tf != previous) {
-      upper = std::max(upper, scorer.score_with_idf(idf, tf, tf, boost));
-      previous = tf;
-    }
+  if (maximum == 0) {
+    return 0;
   }
-  return upper;
+  const auto &scorer = owner_->scorer_;
+  const auto stats = scorer.stats();
+  return MaxShortestDocScore(
+      block, boost * stats.idf(term_.metadata().document_frequency),
+      scorer.params(), stats.avg_doc_len(),
+      std::numeric_limits<float>::infinity());
 }
 
 float FtsPostingCursor::block_max_score(float boost) const {

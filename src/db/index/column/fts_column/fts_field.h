@@ -169,6 +169,7 @@ class FtsFieldWriter {
 };
 
 class FtsFieldReader;
+struct FtsTermTopK;
 
 class FtsPostingCursor {
  public:
@@ -191,6 +192,7 @@ class FtsPostingCursor {
   Status decode(uint64_t ordinal, format::PostingBlock *block,
                 format::PostingSkip *skip);
   Status load(uint64_t ordinal);
+  Result<FtsPostingBatch> current_batch();
   float conservative_bound(float boost) const;
   float runtime_bound(const format::PostingBlock &block, float boost) const;
   std::shared_ptr<FtsFieldReader> owner_;
@@ -232,6 +234,9 @@ class FtsFieldReader : public std::enable_shared_from_this<FtsFieldReader> {
   }
   Result<std::unique_ptr<FtsPostingCursor>> postings(
       const FtsDictionaryEntry &term);
+  // Unfiltered scan. The caller supplies the scoring statistics and row domain.
+  Status collect_topk(const FtsDictionaryEntry &term, const FtsTermTopK &out,
+                      uint32_t begin, uint32_t end);
   Result<FtsDocumentLength> document(uint32_t row);
   Result<std::unique_ptr<FtsDocumentReader>> documents();
   const format::FieldMetadata &metadata() const;

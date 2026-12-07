@@ -38,6 +38,8 @@ struct SegmentStatsSnapshot {
   uint64_t total_docs{0};
   uint64_t total_tokens{0};
 
+  float idf(uint64_t term_doc_freq) const;
+
   float avg_doc_len() const {
     if (total_docs == 0) {
       return 1.0f;

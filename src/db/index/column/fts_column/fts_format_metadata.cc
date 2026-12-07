@@ -30,8 +30,8 @@ constexpr uint32_t kSectionRecord = 3;
 constexpr uint32_t kDocumentDomainRecord = 4;
 constexpr uint32_t kRequiredRecord = 1;
 constexpr uint32_t kDictionaryEncoding = 2;
-// Posting gaps, position deltas, document lengths, and skip records.
-constexpr std::array<uint32_t, 4> kFieldCodecs{2, 2, 1, 1};
+// Posting gaps, position deltas and directories, document lengths, and skips.
+constexpr std::array<uint32_t, 4> kFieldCodecs{2, 3, 1, 1};
 
 // Wire sizes below include record headers. Variable strings are charged
 // separately, with their u64 length prefixes already in the fixed records.

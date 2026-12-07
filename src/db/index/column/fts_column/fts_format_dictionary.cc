@@ -201,6 +201,7 @@ Result<DictionaryBlock> DecodeDictionary(std::string_view bytes,
         Status::NotSupported("Unknown FTS dictionary flags"));
   }
   size_t decoded_size = 0;
+  block.terms.reserve(count);
   for (uint32_t i = 0; i < count; ++i) {
     const uint64_t prefix = decoder.varint();
     const uint64_t suffix_length = decoder.varint();
@@ -216,7 +217,9 @@ Result<DictionaryBlock> DecodeDictionary(std::string_view bytes,
       return tl::make_unexpected(BudgetExceeded());
     }
     decoded_size += term_length;
-    std::string term(previous.substr(0, static_cast<size_t>(prefix)));
+    std::string term;
+    term.reserve(term_length);
+    term.append(previous.substr(0, static_cast<size_t>(prefix)));
     term.append(suffix);
     if (i != 0 && CompareTerms(previous, term) >= 0) {
       return tl::make_unexpected(Corrupt());

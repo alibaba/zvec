@@ -255,7 +255,7 @@ TEST(FtsFormatTest, RunDomainHasRequiredFeatureMappingAndRecord) {
       golden.update(std::string_view(*encoded).substr(0, encoded->size() - 32))
           .ok());
   EXPECT_EQ(Hex(golden.digest()),
-            "1695aa237166500fd05d433916c5c45ea691ef0beeb3f4ef8d09ea0b5c9ee678");
+            "daf718508de500ed8c40037bcf8e7591948dda1e853c5e3e2cc5160551a3f89f");
 
   auto rehash = [](std::string bytes) {
     Sha256 hash;
@@ -267,8 +267,8 @@ TEST(FtsFormatTest, RunDomainHasRequiredFeatureMappingAndRecord) {
   const auto body = encoded->substr(0, 140);
   auto old_header = body;
   // These development layouts have different checksums, posting codecs or
-  // term directories. Never interpret them as the compact-leaf format.
-  for (char old_version : {1, 2, 3}) {
+  // term/position directories. Never interpret them as the current format.
+  for (char old_version : {1, 2, 3, 4}) {
     old_header[8] = old_header[32] = old_version;
     EXPECT_EQ(DecodeMetadata(rehash(old_header)).error().code(),
               StatusCode::NOT_SUPPORTED);
@@ -589,7 +589,7 @@ TEST(FtsFormatTest, MetadataAndFullBlockGoldenBytes) {
   std::copy(encoded->end() - 32, encoded->end(), checksum.begin());
   // Independently generated with Python struct.pack and hashlib.
   EXPECT_EQ(Hex(checksum),
-            "3dc4723f091bffe36eabc978e492510cbd5c422d2407e65c229b466849294954");
+            "8e3661caa26fbaf327cb97170b9b4152d93fdac8dd92fd87cd0cb5235c15a04c");
 
   PostingBlock block;
   block.count = 128;
@@ -617,16 +617,20 @@ TEST(FtsFormatTest, PositionDirectoryUsesDualByteCheckpoints) {
   ASSERT_TRUE(decoded);
   EXPECT_EQ(decoded->lengths, index.lengths);
   for (uint32_t doc : {0u, 1u, 31u, 32u, 63u, 64u, 95u, 96u, 127u}) {
-    auto located = LocatePositionBytes(*encoded, doc);
+    auto located = LocatePositionBytes(*encoded, doc, index.count);
     ASSERT_TRUE(located);
     EXPECT_EQ(located->offset, doc == 0 ? index.positions.offset
                                         : index.positions.offset +
                                               index.lengths[0] + (doc - 1) * 3);
     EXPECT_EQ(located->length, doc == 0 ? index.lengths[0] : 3);
   }
-  EXPECT_FALSE(LocatePositionBytes(*encoded, 128));
+  EXPECT_FALSE(LocatePositionBytes(*encoded, 128, index.count));
   std::string corrupt = *encoded;
-  corrupt[48] ^= 1;  // Second checkpoint disagrees with document byte lengths.
+  Decoder header(std::string_view(*encoded).substr(2));
+  ASSERT_EQ(header.varint(), index.positions.offset);
+  ASSERT_EQ(header.varint(), index.positions.length);
+  // The first explicit checkpoint must agree with the document byte lengths.
+  corrupt[encoded->size() - header.remaining()] ^= 1;
   EXPECT_FALSE(DecodePositionIndex(corrupt));
   EXPECT_FALSE(DecodePositionIndex(
       std::string_view(*encoded).substr(0, encoded->size() - 1)));
@@ -641,32 +645,69 @@ TEST(FtsFormatTest, PositionDirectoryGoldenTailAndMalformedLengths) {
   index.lengths[0] = 5;
   auto encoded = EncodePositionIndex(index);
   ASSERT_TRUE(encoded);
-  const std::string header("\x01\0\0\0\x08\0\0\0\x01\0\0\0\x20\0\0\0", 16);
-  EXPECT_EQ(*encoded, header + std::string(8, '\0') +
-                          std::string("\x05\0\0\0\0\0\0\0", 8) +
-                          std::string(16, '\0') + std::string(1, '\x05'));
+  EXPECT_EQ(*encoded, std::string("\x01\0\0\x05", 4));
   for (uint32_t count : {1u, 31u, 32u, 33u, 127u, 128u}) {
     index.count = count;
     index.positions = {0, count};
     index.lengths.fill(1);
     encoded = EncodePositionIndex(index);
     ASSERT_TRUE(encoded);
+    EXPECT_LE(encoded->size(), 5u);
     auto decoded = DecodePositionIndex(*encoded);
     ASSERT_TRUE(decoded);
-    auto last = LocatePositionBytes(*encoded, count - 1);
+    auto last = LocatePositionBytes(*encoded, count - 1, count);
     ASSERT_TRUE(last);
     EXPECT_EQ(last->offset, count - 1);
     EXPECT_EQ(last->length, 1u);
+    EXPECT_FALSE(LocatePositionBytes(*encoded, 0, count + 1));
     std::string malformed = *encoded;
     malformed.back() = 0;
     EXPECT_FALSE(DecodePositionIndex(malformed));
-    EXPECT_FALSE(LocatePositionBytes(malformed, count - 1));
+    EXPECT_FALSE(LocatePositionBytes(malformed, count - 1, count));
     malformed = *encoded;
-    malformed[4] = 4;
+    malformed[1] = 3;
     EXPECT_EQ(DecodePositionIndex(malformed).error().code(),
               StatusCode::NOT_SUPPORTED);
     malformed = *encoded + std::string(1, '\x01');
     EXPECT_FALSE(DecodePositionIndex(malformed));
+  }
+}
+
+TEST(FtsFormatTest, PackedPositionLengthsSeekEveryOrdinalAcrossCheckpoints) {
+  for (uint32_t max : {2u, 4u, 16u, 256u, 257u}) {
+    PositionIndexBlock block;
+    block.count = 97;
+    block.positions.offset = UINT64_C(1) << 40;
+    for (uint32_t i = 0; i < block.count; ++i) {
+      block.lengths[i] = i % 2 == 0 ? max : 1;
+      block.positions.length += block.lengths[i];
+    }
+    auto bytes = EncodePositionIndex(block);
+    ASSERT_TRUE(bytes);
+    auto decoded = DecodePositionIndex(*bytes);
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(decoded->lengths, block.lengths);
+    uint64_t offset = block.positions.offset;
+    for (uint32_t i = 0; i < block.count; ++i) {
+      auto range = LocatePositionBytes(*bytes, i, block.count);
+      ASSERT_TRUE(range);
+      EXPECT_EQ(range->offset, offset);
+      EXPECT_EQ(range->length, block.lengths[i]);
+      offset += block.lengths[i];
+    }
+    Decoder header(std::string_view(*bytes).substr(2));
+    ASSERT_EQ(header.varint(), block.positions.offset);
+    ASSERT_EQ(header.varint(), block.positions.length);
+    auto malformed = *bytes;
+    malformed[bytes->size() - header.remaining()] ^= 1;
+    EXPECT_FALSE(DecodePositionIndex(malformed));
+    EXPECT_FALSE(LocatePositionBytes(malformed, 31, block.count));
+    if (max <= 16) {
+      // The final packed byte has padding above its first length.
+      malformed = *bytes;
+      malformed.back() |= static_cast<char>(0x80);
+      EXPECT_FALSE(DecodePositionIndex(malformed));
+    }
   }
 }
 
