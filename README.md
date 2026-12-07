@@ -33,9 +33,7 @@
 **Zvec** is an open-source, in-process vector database — lightweight, lightning-fast, and designed to embed directly into applications. Battle-tested within Alibaba Group, it delivers production-grade, low-latency and scalable similarity search with minimal setup.
 
 > [!Important]
-> 🚀 **v0.9.0**
->
-> Some features and optimizations already shipped in **v0.8.1**.
+> 🚀 **v0.9.0 Highlights**
 >
 > - **Broader platform support**: **RaBitQ** supports ARM64 on Linux, macOS, Android, and iOS, plus Intel Mac; **DiskANN** supports Intel Mac and Windows ARM64.
 > - **Faster filtered search**: Accelerated range filtering and per-candidate predicate evaluation, reducing repeated reads, locking, and computation. Cached-prefix range-query benchmarks show approximately **6×** speedups.
@@ -44,8 +42,6 @@
 > - **Better code search**: Added the optional **`code` token filter**, which splits camelCase, acronyms, and snake_case identifiers so you can search by full names or component words.
 > - **Leaner, more accurate Chinese search**: Reduced **Jieba** initialization time and memory usage, and fixed false matches caused by whitespace tokens.
 > - **Richer features, stronger reliability**: **HNSW / IVF** support **PQ4/PQ8** with optional **OPQ**, the C API adds grouped vector queries, and Python offers more flexible segment and query configuration. Fixed issues with index maintenance, PQ / RaBitQ scores, concurrent reads, WAL recovery, and cross-platform compatibility.
->
-> Performance gains depend on the workload and configuration.
 >
 > 👉 [Read the Release Notes](https://github.com/alibaba/zvec/releases/tag/v0.9.0)
 
