@@ -1910,6 +1910,185 @@ TEST(MergedProviderIndexHolderTest,
   EXPECT_EQ(1u, typed->fed_count());
 }
 
+TEST(MergedProviderIndexHolderTest,
+     HighFilterRateSkipsEmptyChunkEntriesAtMultiMillionScale) {
+  static constexpr size_t kTotalCount = 2621440;  // 2.62M rows (80 chunks).
+  static constexpr size_t kTightBudget = 12000;   // Tighter than 80/160 chunks.
+
+  class SyntheticProvider final : public IndexProvider {
+   public:
+    explicit SyntheticProvider(size_t count) : count_(count) {}
+
+    class Iter final : public IndexProvider::Iterator {
+     public:
+      explicit Iter(size_t count) : count_(count) {}
+      const void *data() const override {
+        row_[0] = static_cast<float>(pos_ + 1);
+        row_[1] = static_cast<float>((pos_ % 97) + 1);
+        return row_;
+      }
+      bool is_valid() const override {
+        return pos_ < count_;
+      }
+      uint64_t key() const override {
+        return pos_;
+      }
+      void next() override {
+        ++pos_;
+      }
+
+     private:
+      size_t count_{0};
+      size_t pos_{0};
+      mutable float row_[kDimension]{};
+    };
+
+    IndexProvider::Iterator::Pointer create_iterator() override {
+      return std::make_unique<Iter>(count_);
+    }
+    size_t count() const override {
+      return count_;
+    }
+    size_t dimension() const override {
+      return kDimension;
+    }
+    IndexMeta::DataType data_type() const override {
+      return IndexMeta::DataType::DT_FP32;
+    }
+    size_t element_size() const override {
+      return sizeof(float) * kDimension;
+    }
+    const void *get_vector(uint64_t key) const override {
+      if (key >= count_) return nullptr;
+      vec_[0] = static_cast<float>(key + 1);
+      vec_[1] = static_cast<float>((key % 97) + 1);
+      return vec_;
+    }
+    int get_vector(uint64_t, IndexStorage::MemoryBlock &) const override {
+      return IndexError_NotImplemented;
+    }
+    const std::string &owner_class() const override {
+      static const std::string kName = "SyntheticProvider";
+      return kName;
+    }
+
+   private:
+    size_t count_{0};
+    mutable float vec_[kDimension]{};
+  };
+
+  auto lifetime = std::make_shared<ProviderLifetimeStats>();
+  auto owner = std::make_shared<TestStreamer>(
+      [](size_t) -> IndexProvider::Pointer {
+        return std::make_shared<SyntheticProvider>(kTotalCount);
+      },
+      lifetime);
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  struct RestorePoolGuard {
+    size_t cap;
+    ~RestorePoolGuard() {
+      (void)ailego::MemoryLimitPool::get_instance().init(cap);
+    }
+  } restore_pool{previous_capacity};
+
+  struct Subcase {
+    const char *name;
+    std::function<bool(uint64_t)> keep_pred;
+    std::vector<uint64_t> expected_keys;
+  };
+  std::vector<Subcase> subcases;
+
+  // 1. 0 kept rows across 2.62M rows: zero directory entries allocated.
+  subcases.push_back({"keep_0", [](uint64_t) { return false; }, {}});
+
+  // 2. 128 kept rows spread across 2.62M rows (flat sparse, zero chunks).
+  {
+    constexpr uint64_t kStride = kTotalCount / 128;
+    std::vector<uint64_t> keys;
+    for (uint64_t i = 0; i < 128; ++i) keys.push_back(i * kStride);
+    subcases.push_back({"spread_128",
+                        [](uint64_t k) { return (k % kStride) == 0; },
+                        std::move(keys)});
+  }
+
+  // 3. Mixed bitmap chunk 0 (600 kept) + 78 skipped empty chunks + sparse
+  //    chunk 79 (10 kept) -> exercises non-empty chunk skipping, bitmap+sparse
+  //    mixing, and chunk-direct rank resolution under tight 12 KB budget.
+  {
+    std::vector<uint64_t> keys;
+    for (uint64_t i = 0; i < 600; ++i) keys.push_back(i * 2);
+    const uint64_t tail_base = kTotalCount - 100;
+    for (uint64_t i = 0; i < 10; ++i) keys.push_back(tail_base + i * 3);
+    subcases.push_back(
+        {"mixed_bitmap_and_sparse_with_empty_middle_chunks",
+         [](uint64_t k) {
+           constexpr uint64_t kTailBase = kTotalCount - 100;
+           if (k < 1200 && (k % 2) == 0) return true;
+           if (k >= kTailBase && k < kTailBase + 30 &&
+               ((k - kTailBase) % 3) == 0) {
+             return true;
+           }
+           return false;
+         },
+         std::move(keys)});
+  }
+
+  for (const auto &sc : subcases) {
+    SCOPED_TRACE(sc.name);
+    ASSERT_GT(pool.capacity(), pool.used() + kTightBudget);
+    ailego::MemoryReservation filler;
+    ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - kTightBudget));
+
+    MergedProviderIndexHolder holder(
+        IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+        {MakeSource(owner)}, {}, /*prefer_ordinal_reads=*/true);
+    std::atomic<uint64_t> filter_calls{0};
+    IndexFilter filter;
+    filter.set([&](uint64_t k) {
+      filter_calls.fetch_add(1, std::memory_order_relaxed);
+      return !sc.keep_pred(k);
+    });
+    ASSERT_EQ(0, holder.init(filter));
+    EXPECT_EQ(kTotalCount, filter_calls.load());
+    ASSERT_EQ(sc.expected_keys.size(), holder.count());
+
+    // Verify ordinal reader across all kept positions.
+    OrdinalAccessHolder::Reader::Pointer reader;
+    ASSERT_EQ(0, holder.create_ordinal_reader(&reader));
+    ASSERT_NE(nullptr, reader);
+    for (size_t rank = 0; rank < sc.expected_keys.size(); ++rank) {
+      uint64_t out_key = 0;
+      const void *data = nullptr;
+      ASSERT_EQ(0, reader->read(rank, &out_key, &data)) << "rank=" << rank;
+      EXPECT_EQ(rank, out_key);
+      ASSERT_NE(nullptr, data);
+      const auto *vec = static_cast<const float *>(data);
+      const uint64_t src_key = sc.expected_keys[rank];
+      EXPECT_FLOAT_EQ(static_cast<float>(src_key + 1), vec[0])
+          << "rank=" << rank;
+      EXPECT_FLOAT_EQ(static_cast<float>((src_key % 97) + 1), vec[1])
+          << "rank=" << rank;
+    }
+
+    // Verify sequential iterator agrees on every kept row.
+    auto iter = holder.create_iterator();
+    ASSERT_NE(nullptr, iter);
+    size_t seen = 0;
+    for (; iter->is_valid(); iter->next(), ++seen) {
+      ASSERT_LT(seen, sc.expected_keys.size());
+      EXPECT_EQ(seen, iter->key());
+      const auto *vec = static_cast<const float *>(iter->data());
+      ASSERT_NE(nullptr, vec);
+      EXPECT_FLOAT_EQ(static_cast<float>(sc.expected_keys[seen] + 1), vec[0]);
+    }
+    EXPECT_EQ(sc.expected_keys.size(), seen);
+    EXPECT_EQ(0, iter->status());
+  }
+}
+
 }  // namespace
 }  // namespace core
 }  // namespace zvec

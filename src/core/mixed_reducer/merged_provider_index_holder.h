@@ -59,10 +59,13 @@ class MergedProviderIndexHolder final : public IndexHolder,
     bool need_revert{false};
 
     struct FilterChunk {
-      ailego::BudgetedVector<uint16_t> sparse{};
-      ailego::BudgetedVector<uint64_t> bits{};
-      // Inclusive running count of kept rows across chunks [0..chunk_index].
+      size_t chunk_index{0};
+      // Inclusive running count of kept rows across stored chunks [0..this].
       size_t cumulative_kept{0};
+      // When use_bits is true, holds chunk bitmap words; otherwise holds
+      // packed sorted uint16_t local offsets (4 per uint64_t word).
+      ailego::BudgetedVector<uint64_t> data{};
+      uint16_t sparse_count{0};
       bool use_bits{false};
 
       FilterChunk() = default;
@@ -76,10 +79,15 @@ class MergedProviderIndexHolder final : public IndexHolder,
     uint64_t logical_id_base{0};
     size_t provider_count{0};
     size_t iterated_count{0};
-    // Per-chunk filter decisions. Each chunk starts as a sorted uint16_t sparse
-    // offset list and independently promotes to a bounded bitmap once dense,
-    // keeping transient dual-representation memory bounded to a single chunk.
+    // Flat sorted list of kept ordinals while total kept rows stay small
+    // (avoids any per-chunk directory overhead on large high-filter inputs).
+    ailego::BudgetedVector<size_t> sparse_ordinals{};
+    // Non-empty per-chunk filter decisions once kept rows exceed the flat
+    // threshold. Completely filtered chunks allocate no directory entry, and
+    // each stored chunk independently promotes from packed uint16_t offsets to
+    // a bounded bitmap, capping dual-representation overlap to one chunk.
     ailego::BudgetedVector<FilterChunk> filter_chunks{};
+    bool use_filter_chunks{false};
     bool has_bitmap_chunk{false};
     // Exclusive merged end. Consecutive keys use the unfiltered rank.
     size_t output_end{0};
