@@ -67,9 +67,6 @@ class MergedProviderIndexHolder final : public IndexHolder,
     size_t output_end{0};
     bool consecutive_keys{false};
     uint64_t first_key{0};
-    size_t key_offset{0};
-    ailego::BudgetedVector<size_t> kept_per_group{};
-    size_t iterator_rank(size_t retained_rank) const;
   };
 
   MergedProviderIndexHolder(IndexQueryMeta output_meta,
@@ -125,8 +122,6 @@ class MergedProviderIndexHolder final : public IndexHolder,
   bool has_filter_{false};
   bool initialized_{false};
   bool prefer_ordinal_reads_{false};
-  // Consecutive keys do not need a key map.
-  size_t key_count_{0};
   std::mutex ordinal_mutex_;
   std::shared_ptr<OrdinalMap> ordinal_map_;
   std::atomic<int> status_{0};

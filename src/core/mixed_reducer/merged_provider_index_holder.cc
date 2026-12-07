@@ -268,32 +268,44 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
   mutable int iter_status_{0};
 };
 
-size_t MergedProviderIndexHolder::Source::iterator_rank(size_t rank) const {
-  if (kept_per_group.empty()) return rank;
-  auto group =
-      std::upper_bound(kept_per_group.begin(), kept_per_group.end(), rank);
-  const size_t group_index = group - kept_per_group.begin();
-  if (group_index) rank -= kept_per_group[group_index - 1];
-  size_t word = group_index * (kRankGroupSize / kBitsPerWord);
-  while (word < keep_bits.size()) {
-    uint64_t bits = keep_bits[word];
-    const size_t count = ailego_popcount32(static_cast<uint32_t>(bits)) +
-                         ailego_popcount32(static_cast<uint32_t>(bits >> 32));
-    if (rank < count) {
-      while (rank != 0) {
-        bits &= bits - 1;
-        --rank;
-      }
-      return word * kBitsPerWord + ailego_ctz64(bits);
-    }
-    rank -= count;
-    ++word;
-  }
-  return iterated_count;
-}
-
 struct MergedProviderIndexHolder::OrdinalMap {
+  struct SourceSlice {
+    bool use_keys{false};
+    size_t key_offset{0};
+    size_t group_offset{0};
+    size_t group_count{0};
+  };
+
+  ailego::BudgetedVector<SourceSlice> sources;
   ailego::BudgetedVector<uint64_t> keys;
+  ailego::BudgetedVector<size_t> kept_per_group;
+
+  size_t iterator_rank(const Source &source, size_t source_index,
+                       size_t rank) const {
+    const auto &slice = sources[source_index];
+    if (slice.group_count == 0) return rank;
+    const auto group_begin = kept_per_group.begin() + slice.group_offset;
+    const auto group_end = group_begin + slice.group_count;
+    const auto group = std::upper_bound(group_begin, group_end, rank);
+    const size_t group_index = static_cast<size_t>(group - group_begin);
+    if (group_index != 0) rank -= group_begin[group_index - 1];
+    size_t word = group_index * (kRankGroupSize / kBitsPerWord);
+    while (word < source.keep_bits.size()) {
+      uint64_t bits = source.keep_bits[word];
+      const size_t count = ailego_popcount32(static_cast<uint32_t>(bits)) +
+                           ailego_popcount32(static_cast<uint32_t>(bits >> 32));
+      if (rank < count) {
+        while (rank != 0) {
+          bits &= bits - 1;
+          --rank;
+        }
+        return word * kBitsPerWord + ailego_ctz64(bits);
+      }
+      rank -= count;
+      ++word;
+    }
+    return source.iterated_count;
+  }
 };
 
 int MergedProviderIndexHolder::prepare_ordinal_map() {
@@ -319,31 +331,133 @@ int MergedProviderIndexHolder::prepare_ordinal_map() {
 }
 
 int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map) {
-  if (key_count_ > map.keys.max_size()) return IndexError_Overflow;
-  map.keys.reserve(key_count_);
+  if (sources_.size() > map.sources.max_size()) return IndexError_Overflow;
+  map.sources.reserve(sources_.size());
+
+  size_t total_keys = 0;
+  size_t total_groups = 0;
+  size_t source_begin = 0;
   for (size_t index = 0; index < sources_.size(); ++index) {
     const auto &source = sources_[index];
-    if (source.consecutive_keys) continue;
-    auto provider = acquire_provider(index, true);
-    if (!provider) return status();
-    auto iter = provider->create_iterator();
-    if (!iter) return IndexError_Runtime;
-    size_t ordinal = 0;
-    for (; iter->is_valid(); iter->next(), ++ordinal) {
-      if (iter->status() != 0) return iter->status();
-      if (canceled()) return IndexError_Canceled;
-      if (ordinal >= source.iterated_count) return IndexError_Mismatch;
-      if (keep(index, ordinal)) {
-        const uint64_t key = iter->key();
-        if (iter->status() != 0) return iter->status();
-        if (map.keys.size() >= key_count_) return IndexError_Mismatch;
-        map.keys.push_back(key);
+    const size_t retained = source.output_end - source_begin;
+    source_begin = source.output_end;
+
+    OrdinalMap::SourceSlice slice{};
+    if (retained == 0) {
+      map.sources.push_back(slice);
+      continue;
+    }
+    if (!source.consecutive_keys) {
+      if (retained > std::numeric_limits<size_t>::max() - total_keys) {
+        return IndexError_Overflow;
+      }
+      slice.use_keys = true;
+      slice.key_offset = total_keys;
+      total_keys += retained;
+    } else if (retained < source.iterated_count) {
+      const size_t num_groups =
+          source.iterated_count / kRankGroupSize +
+          (source.iterated_count % kRankGroupSize != 0);
+      // Pick the smaller representation now that the filtered count is known:
+      // per-row keys win under high filter rates, group rank tables win under
+      // low filter rates.
+      const bool keys_not_larger =
+          retained <= std::numeric_limits<size_t>::max() / sizeof(uint64_t) &&
+          num_groups <= std::numeric_limits<size_t>::max() / sizeof(size_t) &&
+          retained * sizeof(uint64_t) <= num_groups * sizeof(size_t);
+      if (keys_not_larger) {
+        if (retained > std::numeric_limits<size_t>::max() - total_keys) {
+          return IndexError_Overflow;
+        }
+        slice.use_keys = true;
+        slice.key_offset = total_keys;
+        total_keys += retained;
+      } else {
+        if (num_groups > std::numeric_limits<size_t>::max() - total_groups) {
+          return IndexError_Overflow;
+        }
+        slice.group_offset = total_groups;
+        slice.group_count = num_groups;
+        total_groups += num_groups;
       }
     }
-    if (iter->status() != 0) return iter->status();
-    if (ordinal != source.iterated_count) return IndexError_Mismatch;
+    map.sources.push_back(slice);
   }
-  return map.keys.size() == key_count_ ? 0 : IndexError_Mismatch;
+
+  if (total_keys > map.keys.max_size() ||
+      total_groups > map.kept_per_group.max_size()) {
+    return IndexError_Overflow;
+  }
+  if (total_keys > 0) map.keys.reserve(total_keys);
+  if (total_groups > 0) map.kept_per_group.reserve(total_groups);
+
+  source_begin = 0;
+  for (size_t index = 0; index < sources_.size(); ++index) {
+    const auto &source = sources_[index];
+    const size_t retained = source.output_end - source_begin;
+    source_begin = source.output_end;
+    const auto &slice = map.sources[index];
+
+    if (slice.use_keys && source.consecutive_keys) {
+      size_t pushed = 0;
+      for (size_t word = 0; word < source.keep_bits.size(); ++word) {
+        uint64_t bits = source.keep_bits[word];
+        while (bits != 0) {
+          const size_t ordinal = word * kBitsPerWord + ailego_ctz64(bits);
+          if (ordinal >= source.iterated_count ||
+              map.keys.size() >= total_keys) {
+            return IndexError_Mismatch;
+          }
+          map.keys.push_back(source.first_key + ordinal);
+          ++pushed;
+          bits &= bits - 1;
+        }
+      }
+      if (pushed != retained) return IndexError_Mismatch;
+    } else if (slice.use_keys) {
+      auto provider = acquire_provider(index, true);
+      if (!provider) return status();
+      auto iter = provider->create_iterator();
+      if (!iter) return IndexError_Runtime;
+      size_t ordinal = 0;
+      size_t pushed = 0;
+      for (; iter->is_valid(); iter->next(), ++ordinal) {
+        if (iter->status() != 0) return iter->status();
+        if (canceled()) return IndexError_Canceled;
+        if (ordinal >= source.iterated_count) return IndexError_Mismatch;
+        if (keep(index, ordinal)) {
+          const uint64_t key = iter->key();
+          if (iter->status() != 0) return iter->status();
+          if (map.keys.size() >= total_keys) return IndexError_Mismatch;
+          map.keys.push_back(key);
+          ++pushed;
+        }
+      }
+      if (iter->status() != 0) return iter->status();
+      if (ordinal != source.iterated_count || pushed != retained) {
+        return IndexError_Mismatch;
+      }
+    } else if (slice.group_count > 0) {
+      constexpr size_t kWordsPerGroup = kRankGroupSize / kBitsPerWord;
+      size_t running_kept = 0;
+      for (size_t group = 0; group < slice.group_count; ++group) {
+        const size_t word_begin = group * kWordsPerGroup;
+        const size_t word_end =
+            std::min(word_begin + kWordsPerGroup, source.keep_bits.size());
+        for (size_t word = word_begin; word < word_end; ++word) {
+          const uint64_t bits = source.keep_bits[word];
+          running_kept += ailego_popcount32(static_cast<uint32_t>(bits)) +
+                          ailego_popcount32(static_cast<uint32_t>(bits >> 32));
+        }
+        map.kept_per_group.push_back(running_kept);
+      }
+      if (running_kept != retained) return IndexError_Mismatch;
+    }
+  }
+  return (map.keys.size() == total_keys &&
+          map.kept_per_group.size() == total_groups)
+             ? 0
+             : IndexError_Mismatch;
 }
 
 class MergedProviderIndexHolder::OrdinalReader final
@@ -369,10 +483,12 @@ class MergedProviderIndexHolder::OrdinalReader final
     }
 
     const auto &source = owner_->sources_[source_index_];
+    const auto &slice = map_->sources[source_index_];
     const size_t rank = ordinal - source_begin_;
     const uint64_t source_key =
-        source.consecutive_keys ? source.first_key + source.iterator_rank(rank)
-                                : map_->keys[source.key_offset + rank];
+        slice.use_keys ? map_->keys[slice.key_offset + rank]
+                       : source.first_key +
+                             map_->iterator_rank(source, source_index_, rank);
     const void *raw = nullptr;
     int ret = provider_->get_vector(source_key, block_);
     if (ret == IndexError_NotImplemented) {
@@ -584,7 +700,6 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
       return this->status();
     }
 
-    const size_t source_begin = count_;
     source.consecutive_keys = true;
     size_t ordinal = 0;
     bool data_validated = false;
@@ -649,9 +764,6 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
       } else {
         ++filtered_count_;
       }
-      if (source.consecutive_keys && has_filter_ &&
-          ordinal % kRankGroupSize == kRankGroupSize - 1)
-        source.kept_per_group.push_back(count_ - source_begin);
     }
     if (iter->status() != 0) {
       this->set_status(iter->status());
@@ -659,20 +771,6 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
     }
     source.iterated_count = ordinal;
     source.output_end = count_;
-    const size_t retained = count_ - source_begin;
-    if (!source.consecutive_keys || retained == ordinal || retained == 0) {
-      decltype(source.kept_per_group)().swap(source.kept_per_group);
-    } else if (has_filter_ && ordinal % kRankGroupSize != 0) {
-      source.kept_per_group.push_back(retained);
-    }
-    source.key_offset = key_count_;
-    if (!source.consecutive_keys) {
-      if (retained > std::numeric_limits<size_t>::max() - key_count_) {
-        set_status(IndexError_Overflow);
-        return status();
-      }
-      key_count_ += retained;
-    }
     logical_id_base += source.provider_count;
   }
 

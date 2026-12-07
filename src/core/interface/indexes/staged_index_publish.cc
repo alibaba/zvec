@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <ailego/pattern/defer.h>
 #include <zvec/ailego/io/file.h>
@@ -81,6 +82,23 @@ int PrecreateRestrictedStagingFile(const std::string &staging_utf8) {
     return core::IndexError_CreateFile;
   }
   return 0;
+}
+
+bool PrepareRestrictedStagingTarget(
+    const std::string &directory_utf8,
+    std::unique_ptr<ailego::StagedPath> *out_staged) {
+  auto candidate = std::make_unique<ailego::StagedPath>();
+  if (!candidate->prepare_in_directory(directory_utf8)) {
+    return false;
+  }
+  if (PrecreateRestrictedStagingFile(candidate->path()) != 0) {
+    // Release now so the empty private directory is cleaned up before any
+    // fallback directory is attempted.
+    candidate.reset();
+    return false;
+  }
+  *out_staged = std::move(candidate);
+  return true;
 }
 
 int DumpToPath(const std::string &output_utf8,
@@ -188,28 +206,25 @@ int PublishDumpedIndex(
       dest.has_parent_path() ? dest.parent_path() : fs::path(".");
   const std::string parent_utf8 = ailego::FileHelper::PathToUtf8(parent);
 
-  ailego::StagedPath staged;
+  std::unique_ptr<ailego::StagedPath> staged;
   bool overwrite_in_place = false;
-  if (!staged.prepare_in_directory(parent_utf8)) {
+  if (!PrepareRestrictedStagingTarget(parent_utf8, &staged)) {
     std::error_code tmp_ec;
     const fs::path temp_dir = fs::temp_directory_path(tmp_ec);
     const std::string temp_dir_utf8 =
         tmp_ec ? std::string() : ailego::FileHelper::PathToUtf8(temp_dir);
     if (tmp_ec || temp_dir_utf8.empty() ||
-        !staged.prepare_in_directory(temp_dir_utf8)) {
+        !PrepareRestrictedStagingTarget(temp_dir_utf8, &staged)) {
       LOG_ERROR(
-          "Failed to create staged output directory in parent or temp dir for "
-          "%s; leaving existing target intact",
+          "Failed to prepare staged output in parent or temp dir for %s; "
+          "leaving existing target intact",
           target_path.c_str());
       return core::IndexError_CreateFile;
     }
     overwrite_in_place = true;
   }
 
-  int ret = PrecreateRestrictedStagingFile(staged.path());
-  if (ret != 0) return ret;
-
-  ret = DumpToPath(staged.path(), write_contents);
+  int ret = DumpToPath(staged->path(), write_contents);
   if (ret != 0) return ret;
 
   // Re-verify target writability immediately before publishing.
@@ -220,21 +235,21 @@ int PublishDumpedIndex(
   }
 
   if (overwrite_in_place) {
-    return OverwriteExistingFileFromStaging(staged.path(), dest_utf8);
+    return OverwriteExistingFileFromStaging(staged->path(), dest_utf8);
   }
 
   std::error_code restore_ec;
-  fs::permissions(ailego::FileHelper::PathFromUtf8(staged.path()),
+  fs::permissions(ailego::FileHelper::PathFromUtf8(staged->path()),
                   existing_perms, fs::perm_options::replace, restore_ec);
   if (restore_ec) {
     LOG_ERROR("Failed to restore permissions on staged file %s: %s",
-              staged.path().c_str(), restore_ec.message().c_str());
+              staged->path().c_str(), restore_ec.message().c_str());
     return core::IndexError_CreateFile;
   }
 
-  if (!staged.replace(dest_utf8)) {
+  if (!staged->replace(dest_utf8)) {
     LOG_ERROR("Failed to publish index %s from %s: %s", target_path.c_str(),
-              staged.path().c_str(),
+              staged->path().c_str(),
               ailego::FileHelper::GetLastErrorString().c_str());
     return core::IndexError_CreateFile;
   }

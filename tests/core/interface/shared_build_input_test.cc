@@ -15,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +31,7 @@
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
+#include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/interface/index.h>
@@ -3164,6 +3166,309 @@ TEST_F(SharedBuildInputTest, IvfMmapMergeUsesCompactKeysUnderTightBudget) {
     }
     ASSERT_EQ(0, reopened->close());
   }
+  ASSERT_EQ(0, source->close());
+}
+
+#if !defined(_WIN32)
+TEST_F(SharedBuildInputTest,
+       StagedPublishFallsBackToTmpdirWhenStagedFilePathExceedsLimit) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr size_t kDimension = 16;
+  constexpr uint32_t kOldCount = 16;
+  constexpr uint32_t kNewCount = 32;
+
+  // Measure the current private staging directory name length so we can craft a
+  // parent path where mkdir("<parent>/.zvec-create-...") succeeds while
+  // creating "<parent>/.zvec-create-.../data" fails with ENAMETOOLONG.
+  size_t staged_dir_name_len = 0;
+  {
+    ailego::StagedPath probe;
+    ASSERT_TRUE(
+        probe.prepare_in_directory(ailego::FileHelper::PathToUtf8(directory_)));
+    staged_dir_name_len =
+        fs::path(probe.path()).parent_path().filename().string().size();
+  }
+
+  constexpr size_t kPathLimit = PATH_MAX - 1;
+  // Target: parent + "/" + staged_dir_name <= kPathLimit - 1, while
+  //         parent + "/" + staged_dir_name + "/data" > kPathLimit.
+  const size_t target_parent_len = kPathLimit - 1 - staged_dir_name_len - 1;
+  fs::path long_parent = fs::absolute(directory_ / "lp");
+  ASSERT_TRUE(fs::create_directories(long_parent));
+  while (long_parent.string().size() + 1 < target_parent_len) {
+    const size_t remaining = target_parent_len - long_parent.string().size() - 1;
+    const size_t seg_len = std::min<size_t>(remaining, 200u);
+    long_parent /= std::string(seg_len, 'a');
+    ASSERT_TRUE(fs::create_directories(long_parent));
+  }
+  const std::string long_parent_utf8 = ailego::FileHelper::PathToUtf8(long_parent);
+  ASSERT_EQ(target_parent_len, long_parent_utf8.size());
+
+  // Confirm the exact boundary: private dir succeeds, "/data" file fails.
+  {
+    ailego::StagedPath probe;
+    if (!probe.prepare_in_directory(long_parent_utf8)) {
+      GTEST_SKIP() << "Filesystem path limit differs from PATH_MAX";
+    }
+    ailego::File data_probe;
+    if (data_probe.create_exclusive(probe.path().c_str())) {
+      data_probe.close();
+      GTEST_SKIP() << "Filesystem allows paths longer than PATH_MAX";
+    }
+  }
+  ASSERT_TRUE(fs::is_empty(long_parent));
+
+  // Create a short writable TMPDIR outside the deep path.
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  const fs::path short_tmp =
+      fs::path("/tmp") / ("zvec-pt-" + std::to_string(stamp));
+  ASSERT_TRUE(fs::create_directories(short_tmp));
+  const auto cleanup_short_tmp = ailego::ScopeGuard::Make([&] {
+    std::error_code ec;
+    fs::remove_all(short_tmp, ec);
+  });
+
+  const char *prev_tmpdir = std::getenv("TMPDIR");
+  const bool had_tmpdir = prev_tmpdir != nullptr;
+  const std::string saved_tmpdir = had_tmpdir ? prev_tmpdir : "";
+  const auto restore_tmpdir = ailego::ScopeGuard::Make([&] {
+    EXPECT_EQ(0, had_tmpdir ? setenv("TMPDIR", saved_tmpdir.c_str(), 1)
+                            : unsetenv("TMPDIR"));
+  });
+  ASSERT_EQ(0, setenv("TMPDIR", short_tmp.c_str(), 1));
+
+  auto make_row = [](uint32_t id, float base) {
+    std::array<float, kDimension> row;
+    for (size_t d = 0; d < kDimension; ++d) {
+      row[d] = base + static_cast<float>(id) * 0.5F +
+               static_cast<float>(d) * 0.125F;
+    }
+    return row;
+  };
+
+  auto flat_param = FlatIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_dimension(kDimension)
+                        .build();
+  auto source = IndexFactory::CreateAndInitIndex(*flat_param);
+  ASSERT_NE(nullptr, source);
+  ASSERT_EQ(0, source->open(
+                   ailego::FileHelper::PathToUtf8(directory_ / "lp_src.flat"),
+                   {mmap, true}));
+  for (uint32_t id = 0; id < kNewCount; ++id) {
+    const auto row = make_row(id, 500.0F);
+    ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
+  }
+  ASSERT_EQ(0, source->train());
+
+  std::vector<BaseIndexParam::Pointer> target_params{
+      IVFIndexParamBuilder()
+          .with_data_type(DataType::DT_FP32)
+          .with_metric_type(MetricType::kL2sq)
+          .with_dimension(kDimension)
+          .with_n_list(2)
+          .build()};
+#if DISKANN_SUPPORTED
+  target_params.push_back(DiskAnnIndexParamBuilder()
+                              .with_data_type(DataType::DT_FP32)
+                              .with_metric_type(MetricType::kL2sq)
+                              .with_dimension(kDimension)
+                              .with_max_degree(8)
+                              .with_list_size(16)
+                              .with_pq_chunk_num(4)
+                              .build());
+#endif
+
+  for (size_t i = 0; i < target_params.size(); ++i) {
+    const auto &param = *target_params[i];
+    SCOPED_TRACE(static_cast<int>(param.index_type));
+    const fs::path target_path = long_parent / ("i" + std::to_string(i));
+    const std::string target_utf8 = ailego::FileHelper::PathToUtf8(target_path);
+
+    // Build initial index at target_path so merge overwrites an existing file.
+    {
+      auto existing = IndexFactory::CreateAndInitIndex(param);
+      ASSERT_NE(nullptr, existing);
+      ASSERT_EQ(0, existing->open(target_utf8, {mmap, true}));
+      for (uint32_t id = 0; id < kOldCount; ++id) {
+        const auto row = make_row(id, 10.0F);
+        ASSERT_EQ(0, existing->add(VectorData{DenseVector{row.data()}}, id));
+      }
+      ASSERT_EQ(0, existing->train());
+      ASSERT_EQ(0, existing->close());
+    }
+
+    // Merge overwrites target_path: sibling staging dir succeeds but its /data
+    // file exceeds PATH_MAX -> cleans up sibling dir and falls back to TMPDIR.
+    {
+      auto target = IndexFactory::CreateAndInitIndex(param);
+      ASSERT_NE(nullptr, target);
+      ASSERT_EQ(0, target->open(target_utf8, {mmap, true}));
+      ASSERT_EQ(0, target->merge({source}, {}));
+      EXPECT_TRUE(target->is_trained());
+      ASSERT_EQ(0, target->close());
+    }
+
+    // Reopen and verify updated vectors.
+    {
+      auto reopened = IndexFactory::CreateAndInitIndex(param);
+      ASSERT_NE(nullptr, reopened);
+      ASSERT_EQ(0, reopened->open(target_utf8, {mmap, false, true}));
+      ASSERT_EQ(kNewCount, reopened->get_doc_count());
+      for (uint32_t id : {0u, kNewCount / 2, kNewCount - 1}) {
+        VectorDataBuffer fetched;
+        ASSERT_EQ(0, reopened->fetch(id, &fetched)) << "doc_id=" << id;
+        const auto row = make_row(id, 500.0F);
+        EXPECT_EQ(std::string(reinterpret_cast<const char *>(row.data()),
+                              sizeof(row)),
+                  std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+      }
+      ASSERT_EQ(0, reopened->close());
+    }
+
+    // Verify neither long_parent nor short_tmp has any staging leftover.
+    for (const auto &entry : fs::directory_iterator(long_parent)) {
+      const auto name = entry.path().filename().string();
+      EXPECT_EQ(std::string::npos, name.find(".zvec-create-")) << name;
+    }
+    EXPECT_TRUE(fs::is_empty(short_tmp));
+    ASSERT_TRUE(fs::remove(target_path));
+  }
+  ASSERT_EQ(0, source->close());
+}
+#endif
+
+TEST_F(SharedBuildInputTest, IvfMmapMergeHighFilterRateUnderTightBudget) {
+  using namespace core_interface;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr size_t kDimension = 8;
+  constexpr uint32_t kTotalCount = 262144;
+  constexpr uint32_t kKeepStride = 2048;  // Keeps 128 rows out of 262,144
+  constexpr uint32_t kKeptCount = kTotalCount / kKeepStride;
+  constexpr size_t kRemainingBudget = 36500;
+
+  auto make_row = [](uint32_t id) {
+    std::array<float, kDimension> row;
+    for (size_t d = 0; d < kDimension; ++d) {
+      row[d] = static_cast<float>(id % 256u) * 0.5F +
+               static_cast<float>(id / 256u) * 0.125F +
+               static_cast<float>(d) * 0.0625F;
+    }
+    return row;
+  };
+
+  auto flat_param = FlatIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_dimension(kDimension)
+                        .build();
+  const auto src_path = directory_ / "ivf_high_filter_src.flat";
+  auto source = IndexFactory::CreateAndInitIndex(*flat_param);
+  ASSERT_NE(nullptr, source);
+  ASSERT_EQ(0, source->open(ailego::FileHelper::PathToUtf8(src_path),
+                            {mmap, true}));
+  for (uint32_t id = 0; id < kTotalCount; ++id) {
+    const auto row = make_row(id);
+    ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
+  }
+  ASSERT_EQ(0, source->train());
+
+  auto ivf_param = IVFIndexParamBuilder()
+                       .with_data_type(DataType::DT_FP32)
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_dimension(kDimension)
+                       .with_n_list(4)
+                       .build();
+
+  // 1. High filter rate (262,144 -> 128 kept) with 36,500 B remaining budget:
+  //    keep_bits is 32,768 B; deferred ordinal map selects per-row keys (1,024 B)
+  //    instead of kept_per_group (8,192 B), so merge succeeds within budget.
+  {
+    const auto target_path = directory_ / "ivf_high_filter_mmap";
+    auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(target_path),
+                              {mmap, true}));
+
+    core::IndexFilter filter;
+    filter.set([](uint64_t key) { return (key % kKeepStride) != 0; });
+
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    ASSERT_GT(pool.capacity(), pool.used() + kRemainingBudget);
+    ailego::MemoryReservation filler;
+    ASSERT_NO_THROW(
+        filler.add(pool.capacity() - pool.used() - kRemainingBudget));
+
+    ASSERT_EQ(0, target->merge({source}, filter));
+    EXPECT_TRUE(target->is_trained());
+
+    filler = {};
+    ASSERT_EQ(0, target->close());
+
+    auto reopened = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, reopened);
+    ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(target_path),
+                                {mmap, false, true}));
+    ASSERT_EQ(kKeptCount, reopened->get_doc_count());
+    for (uint32_t i = 0; i < kKeptCount; ++i) {
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, reopened->fetch(i, &fetched)) << "merged_doc_id=" << i;
+      const auto row = make_row(i * kKeepStride);
+      EXPECT_EQ(
+          std::string(reinterpret_cast<const char *>(row.data()), sizeof(row)),
+          std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+    }
+    ASSERT_EQ(0, reopened->close());
+  }
+
+  // 2. Low filter rate (262,144 -> 262,016 kept, filtering 128 rows) with
+  //    48 KiB remaining budget: deferred ordinal map selects kept_per_group
+  //    (8,192 B) instead of per-row keys (~2 MiB), so merge succeeds.
+  {
+    const auto target_path = directory_ / "ivf_low_filter_mmap";
+    auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(target_path),
+                              {mmap, true}));
+
+    core::IndexFilter filter;
+    filter.set([](uint64_t key) { return (key % kKeepStride) == 0; });
+    constexpr size_t kLowFilterBudget = 48UL << 10;
+
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    ASSERT_GT(pool.capacity(), pool.used() + kLowFilterBudget);
+    ailego::MemoryReservation filler;
+    ASSERT_NO_THROW(
+        filler.add(pool.capacity() - pool.used() - kLowFilterBudget));
+
+    ASSERT_EQ(0, target->merge({source}, filter));
+    EXPECT_TRUE(target->is_trained());
+
+    filler = {};
+    ASSERT_EQ(0, target->close());
+
+    auto reopened = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, reopened);
+    ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(target_path),
+                                {mmap, false, true}));
+    ASSERT_EQ(kTotalCount - kKeptCount, reopened->get_doc_count());
+    for (uint32_t sample : {0u, 2046u, 2047u, kTotalCount - kKeptCount - 1}) {
+      // Every kKeepStride-th source key (0, 2048, 4096, ...) was filtered out,
+      // so merged id `sample` maps to source key `sample + 1 + sample / (kKeepStride - 1)`.
+      const uint32_t expected_src = sample + 1 + sample / (kKeepStride - 1);
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, reopened->fetch(sample, &fetched)) << "sample=" << sample;
+      const auto row = make_row(expected_src);
+      EXPECT_EQ(
+          std::string(reinterpret_cast<const char *>(row.data()), sizeof(row)),
+          std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+    }
+    ASSERT_EQ(0, reopened->close());
+  }
+
   ASSERT_EQ(0, source->close());
 }
 
