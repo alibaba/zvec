@@ -310,13 +310,13 @@ class FailingIteratorProvider final
     : public MultiPassIndexProvider<IndexMeta::DataType::DT_FP32> {
  public:
   FailingIteratorProvider(std::shared_ptr<IteratorReadFailure> failure,
-                          size_t count)
+                          size_t count, uint64_t key_stride = 1)
       : MultiPassIndexProvider(kDimension), failure_(std::move(failure)) {
     for (size_t i = 0; i < count; ++i) {
       ailego::NumericalVector<float> vector(kDimension);
       vector[0] = static_cast<float>(i);
       vector[1] = static_cast<float>(i) + 0.5F;
-      EXPECT_TRUE(this->emplace(i, std::move(vector)));
+      EXPECT_TRUE(this->emplace(i * key_stride, std::move(vector)));
     }
   }
 
@@ -372,10 +372,12 @@ class FailingIteratorProvider final
 };
 
 IndexStreamer::Pointer MakeFailingIteratorStreamer(
-    const std::shared_ptr<IteratorReadFailure> &failure, size_t count) {
+    const std::shared_ptr<IteratorReadFailure> &failure, size_t count,
+    uint64_t key_stride = 1) {
   return std::make_shared<TestStreamer>(
-      [failure, count](size_t) {
-        return std::make_shared<FailingIteratorProvider>(failure, count);
+      [failure, count, key_stride](size_t) {
+        return std::make_shared<FailingIteratorProvider>(failure, count,
+                                                         key_stride);
       },
       std::make_shared<ProviderLifetimeStats>());
 }
@@ -498,9 +500,11 @@ TEST(MergedProviderIndexHolderTest, OrdinalKeyPassPreservesIteratorReadError) {
       failure->operation = operation;
       failure->ordinal = failed_ordinal;
       failure->enabled = false;
+      // Use sparse keys (stride=2) so create_ordinal_reader() runs the
+      // build_ordinal_map() key-pass instead of the consecutive-key fast path.
       MergedProviderIndexHolder holder(
           IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
-          {MakeSource(MakeFailingIteratorStreamer(failure, 3))});
+          {MakeSource(MakeFailingIteratorStreamer(failure, 3, /*key_stride=*/2))});
       ASSERT_EQ(0, holder.init({}));
       failure->enabled = true;
       OrdinalAccessHolder::Reader::Pointer reader;
@@ -1172,50 +1176,54 @@ TEST(MergedProviderIndexHolderTest, OrdinalMapAdmissionRejectsOverBudgetKeys) {
     sparse_rows.emplace_back(2 * i, static_cast<float>(i));
     dense_rows.emplace_back(i, static_cast<float>(i));
   }
-  auto lifetime = std::make_shared<ProviderLifetimeStats>();
-  auto sparse = MakeSource(MakeStreamer(sparse_rows, lifetime));
-  auto dense = MakeSource(MakeStreamer(dense_rows));
-  MergedProviderIndexHolder sparse_holder(sparse.provider_meta, {sparse}, {},
-                                          /*prefer_ordinal_reads=*/true);
-  MergedProviderIndexHolder dense_holder(dense.provider_meta, {dense}, {},
-                                         /*prefer_ordinal_reads=*/true);
-  ASSERT_EQ(0, sparse_holder.init({}));
-  ASSERT_EQ(0, dense_holder.init({}));
+  for (bool prefer_ordinal_reads : {false, true}) {
+    SCOPED_TRACE(prefer_ordinal_reads);
+    auto lifetime = std::make_shared<ProviderLifetimeStats>();
+    auto sparse = MakeSource(MakeStreamer(sparse_rows, lifetime));
+    auto dense = MakeSource(MakeStreamer(dense_rows));
+    MergedProviderIndexHolder sparse_holder(sparse.provider_meta, {sparse}, {},
+                                            prefer_ordinal_reads);
+    MergedProviderIndexHolder dense_holder(dense.provider_meta, {dense}, {},
+                                           prefer_ordinal_reads);
+    ASSERT_EQ(0, sparse_holder.init({}));
+    ASSERT_EQ(0, dense_holder.init({}));
 
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  constexpr size_t kRemaining = 32UL << 10;
-  ASSERT_GT(pool.capacity(), pool.used() + kRemaining);
-  ailego::MemoryReservation filler;
-  ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - kRemaining));
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    constexpr size_t kRemaining = 32UL << 10;
+    ASSERT_GT(pool.capacity(), pool.used() + kRemaining);
+    ailego::MemoryReservation filler;
+    ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - kRemaining));
 
-  OrdinalAccessHolder::Reader::Pointer reader;
-  ASSERT_EQ(0, dense_holder.create_ordinal_reader(&reader));
-  uint64_t key = 0;
-  const void *data = nullptr;
-  ASSERT_EQ(0, reader->read(kCount - 1, &key, &data));
-  ASSERT_NE(nullptr, data);
-  EXPECT_EQ(kCount - 1, key);
-  EXPECT_FLOAT_EQ(static_cast<float>(kCount - 1),
-                  static_cast<const float *>(data)[0]);
+    OrdinalAccessHolder::Reader::Pointer reader;
+    ASSERT_EQ(0, dense_holder.create_ordinal_reader(&reader));
+    uint64_t key = 0;
+    const void *data = nullptr;
+    ASSERT_EQ(0, reader->read(kCount - 1, &key, &data));
+    ASSERT_NE(nullptr, data);
+    EXPECT_EQ(kCount - 1, key);
+    EXPECT_FLOAT_EQ(static_cast<float>(kCount - 1),
+                    static_cast<const float *>(data)[0]);
 
-  reader.reset();
-  EXPECT_EQ(IndexError_NoMemory, sparse_holder.create_ordinal_reader(&reader));
-  EXPECT_EQ(nullptr, reader);
-  EXPECT_EQ(0, sparse_holder.status());
-  EXPECT_EQ(1u, lifetime->created_count);
+    reader.reset();
+    EXPECT_EQ(IndexError_NoMemory,
+              sparse_holder.create_ordinal_reader(&reader));
+    EXPECT_EQ(nullptr, reader);
+    EXPECT_EQ(0, sparse_holder.status());
+    EXPECT_EQ(1u, lifetime->created_count);
 
-  // Transient admission failure must not permanently poison ordinal reader
-  // creation once memory is released.
-  filler = {};
-  ASSERT_EQ(0, sparse_holder.create_ordinal_reader(&reader));
-  ASSERT_NE(nullptr, reader);
-  key = 0;
-  data = nullptr;
-  ASSERT_EQ(0, reader->read(kCount - 1, &key, &data));
-  ASSERT_NE(nullptr, data);
-  EXPECT_EQ(kCount - 1, key);
-  EXPECT_FLOAT_EQ(static_cast<float>(kCount - 1),
-                  static_cast<const float *>(data)[0]);
+    // Transient admission failure must not permanently poison ordinal reader
+    // creation once memory is released.
+    filler = {};
+    ASSERT_EQ(0, sparse_holder.create_ordinal_reader(&reader));
+    ASSERT_NE(nullptr, reader);
+    key = 0;
+    data = nullptr;
+    ASSERT_EQ(0, reader->read(kCount - 1, &key, &data));
+    ASSERT_NE(nullptr, data);
+    EXPECT_EQ(kCount - 1, key);
+    EXPECT_FLOAT_EQ(static_cast<float>(kCount - 1),
+                    static_cast<const float *>(data)[0]);
+  }
 }
 
 TEST(MergedProviderIndexHolderTest, OrdinalReadsReleaseBlocksBeforeNextRead) {
@@ -1425,12 +1433,15 @@ TEST(MergedProviderIndexHolderTest, OrdinalReadsRejectChangedOrMissingSource) {
       auto owner = std::make_shared<TestStreamer>(
           [change_at, failure](size_t created) -> IndexProvider::Pointer {
             if (created < change_at) {
-              return MakeProvider({{7, 10.0f}});
+              return MakeProvider({{7, 10.0f}, {9, 20.0f}});
             }
             if (failure == 0) return nullptr;
             if (failure == 1) return MakeProvider({});
-            if (failure == 2) return MakeProvider({{7, 10.0f}}, kDimension + 1);
-            return MakeProvider({{8, 10.0f}});  // Same count, old key missing.
+            if (failure == 2) {
+              return MakeProvider({{7, 10.0f}, {9, 20.0f}}, kDimension + 1);
+            }
+            return MakeProvider(
+                {{8, 10.0f}, {10, 20.0f}});  // Same count, old keys missing.
           },
           lifetime);
       MergedProviderIndexHolder holder(

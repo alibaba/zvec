@@ -585,7 +585,7 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
     }
 
     const size_t source_begin = count_;
-    source.consecutive_keys = prefer_ordinal_reads_;
+    source.consecutive_keys = true;
     size_t ordinal = 0;
     bool data_validated = false;
     ailego::BudgetedStringWorkspace decoded;

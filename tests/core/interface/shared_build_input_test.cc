@@ -2210,9 +2210,9 @@ TEST_F(SharedBuildInputTest,
                        .with_data_type(DataType::DT_FP32)
                        .with_metric_type(MetricType::kL2sq)
                        .with_dimension(kDimension)
-                       .with_max_degree(16)
-                       .with_list_size(32)
-                       .with_pq_chunk_num(4)
+                       .with_max_degree(32)
+                       .with_list_size(64)
+                       .with_pq_chunk_num(16)
                        .build(),
                    "Begin DiskAnnBuilder::dump"});
 #endif
@@ -2538,6 +2538,235 @@ TEST_F(SharedBuildInputTest, DeferredMergeSourceSessionCommitAndLifetime) {
       }
     }
   }
+}
+
+#if !defined(_WIN32)
+TEST_F(SharedBuildInputTest,
+       StagedPublishPreservesSymlinksPermissionsAndNoTmpdirFallback) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr size_t kDimension = 16;
+  constexpr uint32_t kOldCount = 16;
+  constexpr uint32_t kNewCount = 32;
+
+  auto make_row = [](uint32_t id, float base) {
+    std::array<float, kDimension> row;
+    for (size_t d = 0; d < kDimension; ++d) {
+      row[d] = base + static_cast<float>(id) * 0.5F +
+               static_cast<float>(d) * 0.125F;
+    }
+    return row;
+  };
+  auto build_direct = [&](const BaseIndexParam &param, const fs::path &path,
+                          StorageOptions::StorageType storage_type,
+                          uint32_t count, float base) {
+    auto idx = IndexFactory::CreateAndInitIndex(param);
+    ASSERT_NE(nullptr, idx);
+    ASSERT_EQ(0, idx->open(ailego::FileHelper::PathToUtf8(path),
+                           {storage_type, true}));
+    for (uint32_t id = 0; id < count; ++id) {
+      const auto row = make_row(id, base);
+      ASSERT_EQ(0, idx->add(VectorData{DenseVector{row.data()}}, id));
+    }
+    ASSERT_EQ(0, idx->train());
+    ASSERT_EQ(0, idx->close());
+  };
+  auto verify_vectors = [&](const BaseIndexParam &param, const fs::path &path,
+                            uint32_t count, float base) {
+    auto idx = IndexFactory::CreateAndInitIndex(param);
+    ASSERT_NE(nullptr, idx);
+    ASSERT_EQ(0,
+              idx->open(ailego::FileHelper::PathToUtf8(path), {bp, false, true}));
+    ASSERT_EQ(count, idx->get_doc_count());
+    for (uint32_t id : {0u, count / 2, count - 1}) {
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, idx->fetch(id, &fetched)) << "doc_id=" << id;
+      const auto row = make_row(id, base);
+      EXPECT_EQ(
+          std::string(reinterpret_cast<const char *>(row.data()), sizeof(row)),
+          std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+    }
+    ASSERT_EQ(0, idx->close());
+  };
+
+  std::vector<BaseIndexParam::Pointer> params{
+      IVFIndexParamBuilder()
+          .with_data_type(DataType::DT_FP32)
+          .with_metric_type(MetricType::kL2sq)
+          .with_dimension(kDimension)
+          .with_n_list(2)
+          .build()};
+#if DISKANN_SUPPORTED
+  params.push_back(DiskAnnIndexParamBuilder()
+                       .with_data_type(DataType::DT_FP32)
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_dimension(kDimension)
+                       .with_max_degree(8)
+                       .with_list_size(16)
+                       .with_pq_chunk_num(4)
+                       .build());
+#endif
+
+  for (size_t i = 0; i < params.size(); ++i) {
+    const auto &param = *params[i];
+    SCOPED_TRACE(static_cast<int>(param.index_type));
+    const auto case_dir = directory_ / ("publish_sem_" + std::to_string(i));
+    ASSERT_TRUE(fs::create_directories(case_dir));
+
+    // 1. Symlink target: preserve the symlink and update the underlying file.
+    {
+      const auto real_path = case_dir / "real.index";
+      const auto link_path = case_dir / "link.index";
+      build_direct(param, real_path, bp, kOldCount, 10.0F);
+      fs::create_symlink(real_path.filename(), link_path);
+      ASSERT_TRUE(fs::is_symlink(fs::symlink_status(link_path)));
+
+      build_direct(param, link_path, bp, kNewCount, 200.0F);
+      EXPECT_TRUE(fs::is_symlink(fs::symlink_status(link_path)));
+      EXPECT_EQ(real_path.filename(), fs::read_symlink(link_path));
+      verify_vectors(param, real_path, kNewCount, 200.0F);
+      verify_vectors(param, link_path, kNewCount, 200.0F);
+    }
+
+    // 2. Existing regular file with 0600 permissions: preserve 0600 on replace.
+    {
+      const auto perm_path = case_dir / "secret.index";
+      build_direct(param, perm_path, bp, kOldCount, 10.0F);
+      const fs::perms mode_0600 =
+          fs::perms::owner_read | fs::perms::owner_write;
+      fs::permissions(perm_path, mode_0600, fs::perm_options::replace);
+      ASSERT_EQ(mode_0600, fs::status(perm_path).permissions() & fs::perms::mask);
+
+      build_direct(param, perm_path, bp, kNewCount, 300.0F);
+      EXPECT_EQ(mode_0600, fs::status(perm_path).permissions() & fs::perms::mask);
+      verify_vectors(param, perm_path, kNewCount, 300.0F);
+    }
+
+    // 3. Read-only parent directory + existing writable file + unavailable
+    // TMPDIR: falls back to direct writing and preserves permissions.
+    {
+      const auto ro_dir = case_dir / "ro_no_tmp";
+      ASSERT_TRUE(fs::create_directories(ro_dir));
+      const auto target_path = ro_dir / "index";
+      build_direct(param, target_path, mmap, kOldCount, 10.0F);
+      const fs::perms mode_0600 =
+          fs::perms::owner_read | fs::perms::owner_write;
+      fs::permissions(target_path, mode_0600, fs::perm_options::replace);
+
+      const auto saved_dir_perms = fs::status(ro_dir).permissions();
+      const auto restore_dir = ailego::ScopeGuard::Make([&] {
+        std::error_code ec;
+        fs::permissions(ro_dir, saved_dir_perms, ec);
+        EXPECT_FALSE(ec);
+      });
+      fs::permissions(ro_dir, static_cast<fs::perms>(0555));
+      std::error_code probe_ec;
+      if (fs::create_directory(ro_dir / "perm-probe", probe_ec)) {
+        fs::remove(ro_dir / "perm-probe", probe_ec);
+        continue;
+      }
+      ASSERT_EQ(std::errc::permission_denied, probe_ec);
+
+      const char *prev_tmpdir = std::getenv("TMPDIR");
+      const bool had_tmpdir = prev_tmpdir != nullptr;
+      const std::string saved_tmpdir = had_tmpdir ? prev_tmpdir : "";
+      const auto restore_tmpdir = ailego::ScopeGuard::Make([&] {
+        EXPECT_EQ(0, had_tmpdir ? setenv("TMPDIR", saved_tmpdir.c_str(), 1)
+                                : unsetenv("TMPDIR"));
+      });
+      const auto missing_tmp = fs::absolute(ro_dir / "unwritable_tmp");
+      ASSERT_EQ(0, setenv("TMPDIR", missing_tmp.c_str(), 1));
+
+      build_direct(param, target_path, mmap, kNewCount, 400.0F);
+      EXPECT_EQ(mode_0600,
+                fs::status(target_path).permissions() & fs::perms::mask);
+      verify_vectors(param, target_path, kNewCount, 400.0F);
+    }
+  }
+}
+#endif
+
+TEST_F(SharedBuildInputTest, IvfMmapMergeUsesCompactKeysUnderTightBudget) {
+  using namespace core_interface;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr size_t kDimension = 8;
+  constexpr uint32_t kCount = 4096;
+  constexpr size_t kRemainingBudget = 24UL << 10;  // < 4096 * 8B (32 KiB)
+
+  auto make_row = [](uint32_t id) {
+    std::array<float, kDimension> row;
+    for (size_t d = 0; d < kDimension; ++d) {
+      row[d] = static_cast<float>(id % 64u) * 0.5F +
+               static_cast<float>(id / 64u) * 0.25F +
+               static_cast<float>(d) * 0.125F;
+    }
+    return row;
+  };
+
+  auto flat_param = FlatIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_dimension(kDimension)
+                        .build();
+  const auto src_path = directory_ / "ivf_tight_src.flat";
+  auto source = IndexFactory::CreateAndInitIndex(*flat_param);
+  ASSERT_NE(nullptr, source);
+  ASSERT_EQ(0, source->open(ailego::FileHelper::PathToUtf8(src_path),
+                            {mmap, true}));
+  for (uint32_t id = 0; id < kCount; ++id) {
+    const auto row = make_row(id);
+    ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
+  }
+  ASSERT_EQ(0, source->train());
+
+  auto ivf_param = IVFIndexParamBuilder()
+                       .with_data_type(DataType::DT_FP32)
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_dimension(kDimension)
+                       .with_n_list(4)
+                       .build();
+
+  for (auto storage_type : {mmap, bp}) {
+    SCOPED_TRACE(storage_type == mmap ? "mmap" : "buffer_pool");
+    const auto target_path =
+        directory_ /
+        (storage_type == mmap ? "ivf_tight_mmap" : "ivf_tight_bp");
+    auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(target_path),
+                              {storage_type, true}));
+
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    ASSERT_GT(pool.capacity(), pool.used() + kRemainingBudget);
+    ailego::MemoryReservation filler;
+    ASSERT_NO_THROW(
+        filler.add(pool.capacity() - pool.used() - kRemainingBudget));
+
+    ASSERT_EQ(0, target->merge({source}, {}));
+    EXPECT_TRUE(target->is_trained());
+
+    filler = {};
+    ASSERT_EQ(0, target->close());
+
+    auto reopened = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, reopened);
+    ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(target_path),
+                                {storage_type, false, true}));
+    ASSERT_EQ(kCount, reopened->get_doc_count());
+    for (uint32_t id : {0u, 1u, kCount / 2, kCount - 1}) {
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, reopened->fetch(id, &fetched)) << "doc_id=" << id;
+      const auto row = make_row(id);
+      EXPECT_EQ(
+          std::string(reinterpret_cast<const char *>(row.data()), sizeof(row)),
+          std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+    }
+    ASSERT_EQ(0, reopened->close());
+  }
+  ASSERT_EQ(0, source->close());
 }
 
 }  // namespace
