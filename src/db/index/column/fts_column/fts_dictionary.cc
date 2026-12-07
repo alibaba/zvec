@@ -24,7 +24,7 @@ constexpr size_t kIndexHeader = 32;
 constexpr size_t kIndexRecord = 32;
 constexpr size_t kIndexPageRecords = 128;
 constexpr size_t kChunk = format::kDictionaryBlockBytes;
-constexpr std::string_view kIndexMagic = "ZVFTDI01";
+constexpr std::string_view kIndexMagic = "ZVFTDI02";
 
 // Unsigned, big-endian and zero-padded. Unequal prefixes order the full byte
 // strings. Equal prefixes (including trailing NULs) need an exact comparison.
@@ -50,15 +50,6 @@ Status NotFound() {
   return Status::NotFound("FTS dictionary term/ordinal not found");
 }
 
-Result<uint64_t> SectionLength(const FtsContainerReader &container,
-                               const std::string &name) {
-  const auto *section = container.find_section(name);
-  if (!section) {
-    return tl::make_unexpected(Corrupt());
-  }
-  return section->length;
-}
-
 }  // namespace
 
 FtsDictionaryWriter::FtsDictionaryWriter() = default;
@@ -67,7 +58,7 @@ FtsDictionaryWriter::~FtsDictionaryWriter() = default;
 Result<std::unique_ptr<FtsDictionaryWriter>> FtsDictionaryWriter::Create(
     const std::shared_ptr<FtsSpoolWorkspace> &workspace) {
   std::unique_ptr<FtsDictionaryWriter> writer(new FtsDictionaryWriter);
-  for (auto *section : {&writer->terms_, &writer->index_, &writer->metadata_}) {
+  for (auto *section : {&writer->terms_, &writer->index_}) {
     auto spool = FtsSpool::Create(workspace);
     if (!spool) {
       return tl::make_unexpected(spool.error());
@@ -102,6 +93,15 @@ Result<int> FtsDictionaryWriter::compare_previous(std::string_view term) {
              : (previous_large_->length > term.size() ? 1 : 0);
 }
 
+void FtsDictionaryWriter::append_metadata(std::string_view encoded) {
+  static_assert(format::kDictionaryBlockTerms * format::kMaxTermMetadataBytes <=
+                UINT16_MAX);
+  metadata_values_.append(encoded);
+  const auto end = metadata_values_.size();
+  metadata_ends_.push_back(static_cast<char>(end & 255));
+  metadata_ends_.push_back(static_cast<char>(end >> 8));
+}
+
 Status FtsDictionaryWriter::write_block(const format::DictionaryBlock &block) {
   auto encoded = format::EncodeDictionary(block);
   if (!encoded) {
@@ -111,12 +111,20 @@ Status FtsDictionaryWriter::write_block(const format::DictionaryBlock &block) {
   format::AppendU64(block.first_ordinal, &index);
   format::AppendU32(
       block.oversized ? 1 : static_cast<uint32_t>(block.terms.size()), &index);
-  format::AppendU32(0, &index);
+  format::AppendU32(metadata_ends_.size() + metadata_values_.size(), &index);
   format::AppendU64(terms_->size(), &index);
   format::AppendU64(encoded->size(), &index);
   auto status = terms_->append(*encoded);
   if (status.ok()) {
+    status = terms_->append(metadata_ends_);
+  }
+  if (status.ok()) {
+    status = terms_->append(metadata_values_);
+  }
+  if (status.ok()) {
     status = index_->append(index);
+    metadata_ends_.clear();
+    metadata_values_.clear();
   }
   if (status.ok()) {
     ++blocks_;
@@ -144,7 +152,8 @@ Status FtsDictionaryWriter::add(std::string_view term,
   if (finished_) {
     return Status::FailedPrecondition("FTS dictionary writer is finished");
   }
-  if (count_ >= static_cast<uint64_t>(INT64_MAX) / format::kTermMetadataBytes) {
+  if (count_ >=
+      static_cast<uint64_t>(INT64_MAX) / format::kMaxTermMetadataBytes) {
     return Exhausted();
   }
   auto encoded_meta = format::EncodeTermMetadata(metadata);
@@ -171,6 +180,7 @@ Status FtsDictionaryWriter::add(std::string_view term,
     format::DictionaryBlock singleton;
     singleton.first_ordinal = count_;
     singleton.oversized = format::ByteRange{terms_->size(), term.size()};
+    append_metadata(*encoded_meta);
     status_ = terms_->append(term);
     if (status_.ok()) {
       status_ = write_block(singleton);
@@ -192,13 +202,11 @@ Status FtsDictionaryWriter::add(std::string_view term,
     if (pending_.terms.empty()) {
       pending_.first_ordinal = count_;
     }
+    append_metadata(*encoded_meta);
     pending_.terms.emplace_back(term);
     pending_bytes_ += bytes;
     previous_.assign(term);
     previous_large_.reset();
-  }
-  if (status_.ok()) {
-    status_ = metadata_->append(*encoded_meta);
   }
   if (status_.ok()) {
     status_ = fingerprint_.begin_term(term.size());
@@ -220,8 +228,8 @@ Status FtsDictionaryWriter::add(uint64_t length, const FtsTermSource &source,
   if (finished_ || !source) {
     return Status::FailedPrecondition("Invalid streamed FTS dictionary input");
   }
-  if (length > INT64_MAX ||
-      count_ >= static_cast<uint64_t>(INT64_MAX) / format::kTermMetadataBytes) {
+  if (length > INT64_MAX || count_ >= static_cast<uint64_t>(INT64_MAX) /
+                                          format::kMaxTermMetadataBytes) {
     return Exhausted();
   }
   auto read = [&](uint64_t offset, size_t count) -> Result<std::string> {
@@ -291,10 +299,8 @@ Status FtsDictionaryWriter::add(uint64_t length, const FtsTermSource &source,
     offset += count;
   }
   if (status_.ok()) {
+    append_metadata(*encoded_meta);
     status_ = write_block(singleton);
-  }
-  if (status_.ok()) {
-    status_ = metadata_->append(*encoded_meta);
   }
   if (status_.ok()) {
     previous_large_ = singleton.oversized;
@@ -347,9 +353,6 @@ Result<FtsDictionarySummary> FtsDictionaryWriter::finish(
   if (status_.ok()) {
     status_ = index_->copy_to(container, prefix + "term_index", header);
   }
-  if (status_.ok()) {
-    status_ = metadata_->copy_to(container, prefix + "term_meta");
-  }
   if (!status_.ok()) {
     return tl::make_unexpected(status_);
   }
@@ -359,7 +362,7 @@ Result<FtsDictionarySummary> FtsDictionaryWriter::finish(
 
 struct FtsDictionaryReader::Record {
   uint64_t first{0};
-  uint32_t count{0};
+  uint32_t count{0}, metadata_bytes{0};
   format::ByteRange bytes;
 };
 
@@ -379,22 +382,23 @@ Result<FtsDictionaryReader::Pointer> FtsDictionaryReader::Open(
   Pointer reader(new FtsDictionaryReader);
   reader->container_ = std::move(container);
   reader->field_ = field_ordinal;
-  reader->prefix_ = "field." + std::to_string(field_ordinal) + ".";
+  const auto prefix = "field." + std::to_string(field_ordinal) + ".";
   reader->count_ =
       reader->container_->metadata().fields[field_ordinal].term_count;
-  auto terms = SectionLength(*reader->container_, reader->prefix_ + "terms");
-  auto index =
-      SectionLength(*reader->container_, reader->prefix_ + "term_index");
-  auto metadata =
-      SectionLength(*reader->container_, reader->prefix_ + "term_meta");
-  if (!terms || !index || !metadata || *index < kIndexHeader ||
-      reader->count_ > UINT64_MAX / format::kTermMetadataBytes ||
-      *metadata != reader->count_ * format::kTermMetadataBytes) {
+  reader->terms_ = reader->container_->find_section(prefix + "terms");
+  reader->index_ = reader->container_->find_section(prefix + "term_index");
+  if (!reader->terms_ || !reader->index_ ||
+      reader->index_->length < kIndexHeader) {
     return tl::make_unexpected(Corrupt());
   }
-  reader->terms_length_ = *terms;
-  auto header =
-      reader->container_->read(reader->prefix_ + "term_index", 0, kIndexHeader);
+  const char *const posting_sections[] = {"postings", "skips", "positions",
+                                          "position_index"};
+  for (size_t i = 0; i < reader->posting_section_lengths_.size(); ++i) {
+    const auto *section =
+        reader->container_->find_section(prefix + posting_sections[i]);
+    reader->posting_section_lengths_[i] = section ? section->length : 0;
+  }
+  auto header = reader->container_->read(reader->index_->name, 0, kIndexHeader);
   if (!header) {
     return tl::make_unexpected(header.error());
   }
@@ -410,7 +414,8 @@ Result<FtsDictionaryReader::Pointer> FtsDictionaryReader::Open(
   if (decoder.u64() != reader->count_ || !decoder.done() ||
       reader->blocks_ > (UINT64_MAX - kIndexHeader) / kIndexRecord ||
       reader->blocks_ > reader->count_ ||
-      (reader->blocks_ == 0 && (reader->count_ != 0 || *terms != 0)) ||
+      (reader->blocks_ == 0 &&
+       (reader->count_ != 0 || reader->terms_->length != 0)) ||
       (reader->count_ != 0 && reader->blocks_ == 0)) {
     return tl::make_unexpected(Corrupt());
   }
@@ -428,7 +433,8 @@ Result<FtsDictionaryReader::Pointer> FtsDictionaryReader::Open(
     level_count = (level_count - 1) / kIndexPageRecords + 1;
     stride *= kIndexPageRecords;
   }
-  if (*index != kIndexHeader + reader->index_records_ * kIndexRecord) {
+  if (reader->index_->length !=
+      kIndexHeader + reader->index_records_ * kIndexRecord) {
     return tl::make_unexpected(Corrupt());
   }
   if (reader->container_->paged_queries() && reader->blocks_ > 1) {
@@ -483,7 +489,7 @@ Result<FtsDictionaryReader::Record> FtsDictionaryReader::read_record(
   if (page->first != first) {
     page->bytes = {};
     auto range = container_->read(
-        prefix_ + "term_index", kIndexHeader + first * kIndexRecord,
+        index_->name, kIndexHeader + first * kIndexRecord,
         std::min<uint64_t>(kIndexPageRecords, index_records_ - first) *
             kIndexRecord);
     if (!range) {
@@ -497,18 +503,19 @@ Result<FtsDictionaryReader::Record> FtsDictionaryReader::read_record(
   Record result;
   result.first = decoder.u64();
   result.count = decoder.u32();
-  if (decoder.u32() != 0) {
-    return tl::make_unexpected(
-        Status::NotSupported("Unknown FTS dictionary index flags"));
-  }
+  result.metadata_bytes = decoder.u32();
   result.bytes.offset = decoder.u64();
   result.bytes.length = decoder.u64();
   if (!decoder.done() || result.count == 0 ||
       result.count > format::kDictionaryBlockTerms ||
       !format::ValidRange(result.first, result.count, count_) ||
       result.bytes.length < 16 || result.bytes.length > kChunk ||
-      !format::ValidRange(result.bytes.offset, result.bytes.length,
-                          terms_length_) ||
+      result.metadata_bytes < result.count * 3 ||
+      result.metadata_bytes >
+          result.count * (format::kMaxTermMetadataBytes + 2) ||
+      !format::ValidRange(result.bytes.offset,
+                          result.bytes.length + result.metadata_bytes,
+                          terms_->length) ||
       (block == 0 && result.first != 0) ||
       (block == blocks_ - 1 && result.first + result.count != count_)) {
     return tl::make_unexpected(Corrupt());
@@ -518,8 +525,8 @@ Result<FtsDictionaryReader::Record> FtsDictionaryReader::read_record(
 
 Result<format::DictionaryBlock> FtsDictionaryReader::block(
     const Record &record) {
-  auto bytes = container_->read(prefix_ + "terms", record.bytes.offset,
-                                record.bytes.length);
+  auto bytes =
+      container_->read(terms_->name, record.bytes.offset, record.bytes.length);
   if (!bytes) {
     return tl::make_unexpected(bytes.error());
   }
@@ -531,7 +538,7 @@ Result<format::DictionaryBlock> FtsDictionaryReader::block(
       (decoded->oversized ? 1 : decoded->terms.size()) != record.count ||
       (decoded->oversized &&
        (!format::ValidRange(decoded->oversized->offset,
-                            decoded->oversized->length, terms_length_) ||
+                            decoded->oversized->length, terms_->length) ||
         decoded->oversized->offset + decoded->oversized->length !=
             record.bytes.offset))) {
     return tl::make_unexpected(Corrupt());
@@ -539,8 +546,24 @@ Result<format::DictionaryBlock> FtsDictionaryReader::block(
   return decoded;
 }
 
+Result<FtsReadRange> FtsDictionaryReader::metadata_block(const Record &record) {
+  return container_->read(terms_->name,
+                          record.bytes.offset + record.bytes.length,
+                          record.metadata_bytes);
+}
+
+Result<FtsDictionaryEntry> FtsDictionaryReader::read_entry(
+    const Record &record, const format::DictionaryBlock &block, size_t index) {
+  auto bytes = metadata_block(record);
+  if (!bytes) {
+    return tl::make_unexpected(bytes.error());
+  }
+  return entry(block, index, bytes->view());
+}
+
 Result<FtsDictionaryEntry> FtsDictionaryReader::entry(
-    const format::DictionaryBlock &block, size_t index, bool with_metadata) {
+    const format::DictionaryBlock &block, size_t index,
+    std::string_view bytes) {
   FtsDictionaryEntry result;
   result.owner_ = shared_from_this();
   result.ordinal_ = block.first_ordinal + index;
@@ -549,14 +572,21 @@ Result<FtsDictionaryEntry> FtsDictionaryReader::entry(
   } else {
     result.term_ = block.terms[index];
   }
-  if (with_metadata) {
-    auto bytes = container_->read(prefix_ + "term_meta",
-                                  result.ordinal_ * format::kTermMetadataBytes,
-                                  format::kTermMetadataBytes);
-    if (!bytes) {
-      return tl::make_unexpected(bytes.error());
+  if (!bytes.empty()) {
+    const size_t count = block.oversized ? 1 : block.terms.size();
+    // The little-endian end offsets index only this bounded leaf's payload.
+    const auto end_at = [&](size_t i) -> size_t {
+      return static_cast<uint8_t>(bytes[2 * i]) |
+             (static_cast<uint8_t>(bytes[2 * i + 1]) << 8);
+    };
+    const size_t payload = bytes.size() - 2 * count;
+    const size_t begin = index == 0 ? 0 : end_at(index - 1);
+    const size_t end = end_at(index);
+    if (end_at(count - 1) != payload || begin >= end || end > payload) {
+      return tl::make_unexpected(Corrupt());
     }
-    auto metadata = format::DecodeTermMetadata(bytes->view());
+    auto metadata = format::DecodeTermMetadata(
+        bytes.substr(2 * count + begin, end - begin));
     if (!metadata) {
       return tl::make_unexpected(metadata.error());
     }
@@ -576,18 +606,13 @@ Status FtsDictionaryReader::validate_metadata(
        term.inline_doc >= container_->metadata().row_count)) {
     return Corrupt();
   }
-  const std::pair<const char *, format::ByteRange> ranges[] = {
-      {"postings", term.postings},
-      {"skips", term.skips},
-      {"positions", term.positions},
-      {"position_index", term.position_index}};
-  for (const auto &range : ranges) {
-    if (range.second.length != 0) {
-      auto length = SectionLength(*container_, prefix_ + range.first);
-      if (!length || !format::ValidRange(range.second.offset,
-                                         range.second.length, *length)) {
-        return Corrupt();
-      }
+  const format::ByteRange ranges[] = {term.postings, term.skips, term.positions,
+                                      term.position_index};
+  for (size_t i = 0; i < posting_section_lengths_.size(); ++i) {
+    const auto &range = ranges[i];
+    if (range.length != 0 && !format::ValidRange(range.offset, range.length,
+                                                 posting_section_lengths_[i])) {
+      return Corrupt();
     }
   }
   return Status::OK();
@@ -605,7 +630,7 @@ Result<std::string> FtsDictionaryEntry::read_term(uint64_t offset,
   if (!external_) {
     return term_.substr(static_cast<size_t>(offset), length);
   }
-  auto bytes = owner_->container_->read(owner_->prefix_ + "terms",
+  auto bytes = owner_->container_->read(owner_->terms_->name,
                                         external_->offset + offset, length);
   if (!bytes) {
     return tl::make_unexpected(bytes.error());
@@ -615,6 +640,9 @@ Result<std::string> FtsDictionaryEntry::read_term(uint64_t offset,
 
 Result<int> FtsDictionaryReader::compare(const FtsDictionaryEntry &entry,
                                          std::string_view term) {
+  if (!entry.external_) {
+    return format::CompareTerms(entry.term_, term);
+  }
   const uint64_t common = std::min<uint64_t>(entry.term_size(), term.size());
   for (uint64_t offset = 0; offset < common;) {
     const auto n =
@@ -637,6 +665,9 @@ Result<int> FtsDictionaryReader::compare(const FtsDictionaryEntry &entry,
 
 Result<int> FtsDictionaryReader::compare(const FtsDictionaryEntry &left,
                                          const FtsDictionaryEntry &right) {
+  if (!left.external_ && !right.external_) {
+    return format::CompareTerms(left.term_, right.term_);
+  }
   const uint64_t common = std::min(left.term_size(), right.term_size());
   for (uint64_t offset = 0; offset < common;) {
     const auto n =
@@ -682,9 +713,7 @@ Result<std::optional<FtsDictionaryEntry>> FtsDictionaryReader::next(
     if (!decoded) {
       return tl::make_unexpected(decoded.error());
     }
-    auto bytes = container_->read(prefix_ + "term_meta",
-                                  leaf->first * format::kTermMetadataBytes,
-                                  leaf->count * format::kTermMetadataBytes);
+    auto bytes = metadata_block(*leaf);
     if (!bytes) {
       return tl::make_unexpected(bytes.error());
     }
@@ -694,20 +723,10 @@ Result<std::optional<FtsDictionaryEntry>> FtsDictionaryReader::next(
     ++scan->leaf_;
   }
   const size_t index = scan->ordinal_ - scan->block_.first_ordinal;
-  auto result = entry(scan->block_, index, false);
+  auto result = entry(scan->block_, index, scan->term_meta_.view());
   if (!result) {
     return tl::make_unexpected(result.error());
   }
-  auto metadata = format::DecodeTermMetadata(scan->term_meta_.view().substr(
-      index * format::kTermMetadataBytes, format::kTermMetadataBytes));
-  if (!metadata) {
-    return tl::make_unexpected(metadata.error());
-  }
-  auto status = validate_metadata(*metadata);
-  if (!status.ok()) {
-    return tl::make_unexpected(status);
-  }
-  result->metadata_ = *metadata;
   ++scan->ordinal_;
   --scan->remaining_;
   return std::optional<FtsDictionaryEntry>{std::move(*result)};
@@ -751,7 +770,8 @@ Result<FtsDictionaryEntry> FtsDictionaryReader::at(uint64_t ordinal) {
   if (!decoded) {
     return tl::make_unexpected(decoded.error());
   }
-  return entry(*decoded, static_cast<size_t>(ordinal - found->first), true);
+  return read_entry(*found, *decoded,
+                    static_cast<size_t>(ordinal - found->first));
 }
 
 Result<int> FtsDictionaryReader::compare_fence(size_t level, uint64_t index,
@@ -782,7 +802,7 @@ Result<int> FtsDictionaryReader::compare_fence(size_t level, uint64_t index,
     }
     return format::CompareTerms(key, term);
   }
-  auto first = entry(*decoded, 0, false);
+  auto first = entry(*decoded, 0);
   return compare(*first, term);
 }
 
@@ -819,14 +839,23 @@ Result<FtsDictionaryEntry> FtsDictionaryReader::seek_ge(std::string_view term) {
   if (!decoded) {
     return tl::make_unexpected(decoded.error());
   }
-  for (size_t i = 0; i < found->count; ++i) {
-    auto candidate = entry(*decoded, i, false);
+  if (decoded->oversized) {
+    auto candidate = entry(*decoded, 0);
     auto compared = compare(*candidate, term);
     if (!compared) {
       return tl::make_unexpected(compared.error());
     }
     if (*compared >= 0) {
-      return entry(*decoded, i, true);
+      return read_entry(*found, *decoded, 0);
+    }
+  } else {
+    const auto it =
+        std::lower_bound(decoded->terms.begin(), decoded->terms.end(), term,
+                         [](std::string_view a, std::string_view b) {
+                           return format::CompareTerms(a, b) < 0;
+                         });
+    if (it != decoded->terms.end()) {
+      return read_entry(*found, *decoded, it - decoded->terms.begin());
     }
   }
   return at(found->first + found->count);
@@ -861,7 +890,8 @@ Status FtsDictionaryReader::verify() {
       }
       if (upper->first != leaf->first || upper->count != leaf->count ||
           upper->bytes.offset != leaf->bytes.offset ||
-          upper->bytes.length != leaf->bytes.length) {
+          upper->bytes.length != leaf->bytes.length ||
+          upper->metadata_bytes != leaf->metadata_bytes) {
         return Corrupt();
       }
     }
@@ -883,9 +913,13 @@ Status FtsDictionaryReader::verify() {
     if (found->first != ordinal || start != end) {
       return Corrupt();
     }
-    end = found->bytes.offset + found->bytes.length;
+    end = found->bytes.offset + found->bytes.length + found->metadata_bytes;
+    auto metadata = metadata_block(*found);
+    if (!metadata) {
+      return metadata.error();
+    }
     for (size_t j = 0; j < found->count; ++j) {
-      auto current = entry(*decoded, j, true);
+      auto current = entry(*decoded, j, metadata->view());
       if (!current) {
         return current.error();
       }
@@ -923,7 +957,7 @@ Status FtsDictionaryReader::verify() {
   if (!digest) {
     return digest.error();
   }
-  if (ordinal != count_ || end != terms_length_ ||
+  if (ordinal != count_ || end != terms_->length ||
       *digest != container_->metadata().fields[field_].dictionary_fingerprint) {
     return Corrupt();
   }

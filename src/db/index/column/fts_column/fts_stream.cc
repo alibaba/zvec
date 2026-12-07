@@ -14,8 +14,10 @@
 
 #include "fts_stream.h"
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <limits>
+#include <new>
 #include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include "fts_temp_directory.h"
@@ -45,13 +47,14 @@ Result<std::unique_ptr<FtsSpool>> FtsSpool::Create(
 }
 
 Result<std::shared_ptr<FtsSpoolWorkspace>> FtsSpoolWorkspace::Create(
-    const std::string &parent, uint64_t bytes, uint32_t files) {
+    const std::string &parent, uint64_t bytes, uint32_t files,
+    size_t memory_bytes) {
   auto directory = FtsTempDirectory::Create(parent);
   if (!directory) {
     return tl::make_unexpected(directory.error());
   }
   return std::shared_ptr<FtsSpoolWorkspace>(
-      new FtsSpoolWorkspace(std::move(*directory), bytes, files));
+      new FtsSpoolWorkspace(std::move(*directory), bytes, files, memory_bytes));
 }
 
 const std::string &FtsSpoolWorkspace::directory() const {
@@ -117,16 +120,19 @@ Status FtsSpool::spill() {
   if (!status.ok()) {
     return status;
   }
-  if (std::fwrite(memory_.data(), 1, memory_.size(), file_) != memory_.size()) {
+  if (size_ && std::fwrite(memory_.get(), 1, size_, file_) != size_) {
     return IoError();
   }
-  workspace_->stats_.written_bytes += memory_.size();
-  position_ = memory_.size();
-  std::string().swap(memory_);
+  workspace_->stats_.written_bytes += size_;
+  position_ = size_;
+  memory_.reset();
+  workspace_->memory_left_ += capacity_;
+  capacity_ = 0;
   return Status::OK();
 }
 
 FtsSpool::~FtsSpool() {
+  workspace_->memory_left_ += capacity_;
   std::error_code error;
   if (file_) {
     std::fclose(file_);
@@ -175,9 +181,37 @@ Status FtsSpool::seek(uint64_t offset, bool writing) {
   return Status::OK();
 }
 
+bool FtsSpool::reserve_memory(uint64_t required) {
+  if (required <= capacity_) {
+    return true;
+  }
+  const size_t available = workspace_->memory_left_;
+  if (required > available) {
+    return false;
+  }
+  const size_t doubled = capacity_ <= available / 2 ? capacity_ * 2 : available;
+  const size_t capacity =
+      std::max(static_cast<size_t>(required),
+               std::min(available, std::max<size_t>(64, doubled)));
+  std::unique_ptr<char[]> grown(new (std::nothrow) char[capacity]);
+  if (!grown) {
+    return false;
+  }
+  if (size_ > 0) {
+    std::memcpy(grown.get(), memory_.get(), size_);
+  }
+  memory_ = std::move(grown);
+  workspace_->memory_left_ = available - capacity + capacity_;
+  capacity_ = capacity;
+  return true;
+}
+
 Status FtsSpool::append(std::string_view bytes) {
   if (!status_.ok()) {
     return status_;
+  }
+  if (bytes.empty()) {
+    return Status::OK();
   }
   if (!format::ValidRange(size_, bytes.size(), kOffsetLimit)) {
     return {StatusCode::RESOURCE_EXHAUSTED,
@@ -191,8 +225,8 @@ Status FtsSpool::append(std::string_view bytes) {
   // Small streams never open a descriptor. Charge logical bytes before
   // choosing the backing so spilling cannot bypass admission.
   if (!file_ && path_.empty()) {
-    if (size_ + bytes.size() <= 8192) {
-      memory_.append(bytes);
+    if (reserve_memory(size_ + bytes.size())) {
+      std::memcpy(memory_.get() + size_, bytes.data(), bytes.size());
       size_ += bytes.size();
       return Status::OK();
     }
@@ -219,7 +253,9 @@ Status FtsSpool::overwrite(uint64_t offset, std::string_view bytes) {
     return Status::InvalidArgument("Invalid FTS temporary section range");
   }
   if (!file_ && path_.empty() && status_.ok()) {
-    memory_.replace(static_cast<size_t>(offset), bytes.size(), bytes);
+    if (!bytes.empty()) {
+      std::memcpy(memory_.get() + offset, bytes.data(), bytes.size());
+    }
     return Status::OK();
   }
   auto status = seek(offset, true);
@@ -244,7 +280,7 @@ Result<std::string> FtsSpool::read(uint64_t offset, size_t length) {
         Status::InvalidArgument("Invalid FTS temporary section range"));
   }
   if (!file_ && path_.empty() && status_.ok()) {
-    return memory_.substr(static_cast<size_t>(offset), length);
+    return length ? std::string(memory_.get() + offset, length) : std::string{};
   }
   auto status = seek(offset, false);
   if (!status.ok()) {
@@ -268,6 +304,10 @@ Status FtsSpool::copy_to(FtsContainerWriter *container,
   if (status.ok()) {
     status = container->append(header);
   }
+  if (status.ok() && memory_) {
+    status = container->append({memory_.get(), static_cast<size_t>(size_)});
+    return status.ok() ? container->end_section() : status;
+  }
   for (uint64_t offset = 0; status.ok() && offset < size_;) {
     const auto length =
         static_cast<size_t>(std::min<uint64_t>(16384, size_ - offset));
@@ -281,40 +321,38 @@ Status FtsSpool::copy_to(FtsContainerWriter *container,
   return status.ok() ? container->end_section() : status;
 }
 
-Result<std::unique_ptr<FtsSectionReader>> FtsSectionReader::Open(
+Result<FtsSectionReader::Layout> FtsSectionReader::Resolve(
     FtsContainerReader::Pointer container, const std::string &section) {
   if (!container) {
     return tl::make_unexpected(
         Status::InvalidArgument("Missing FTS container"));
   }
-  const auto *metadata = container->find_section(section);
-  if (!metadata) {
+  const auto *view = container->section_view(section);
+  if (!view) {
     return tl::make_unexpected(
         Status::InternalError("Missing FTS section: ", section));
   }
-  std::unique_ptr<FtsSectionReader> reader(new FtsSectionReader);
-  reader->owner_ = std::move(container);
-  reader->name_ = section;
-  reader->size_ = metadata->length;
-  reader->window_granule_ = reader->owner_->metadata().layout_granule;
-  if (reader->owner_->buffer_pool_) {
-    // Only paged reads need the physical origin. Storage::get creates a
-    // segment handle, so avoid a throwaway handle for every mapped cursor.
-    const auto physical = reader->owner_->storage_->get(section);
-    if (!physical) {
-      return tl::make_unexpected(
-          Status::InternalError("Missing FTS section storage: ", section));
-    }
-    reader->window_granule_ = ailego::kVectorPageSize;
-    reader->section_page_offset_ =
-        physical->data_offset() % ailego::kVectorPageSize;
+  Layout layout;
+  layout.section_ = view;
+  layout.granule_ = container->buffer_pool_
+                        ? ailego::kVectorPageSize
+                        : container->metadata().layout_granule;
+  layout.owner_ = std::move(container);
+  return layout;
+}
+
+Result<std::unique_ptr<FtsSectionReader>> FtsSectionReader::Open(
+    FtsContainerReader::Pointer container, const std::string &section) {
+  auto layout = Resolve(std::move(container), section);
+  if (!layout) {
+    return tl::make_unexpected(layout.error());
   }
-  return reader;
+  return std::make_unique<FtsSectionReader>(std::move(*layout));
 }
 
 Result<std::string_view> FtsSectionReader::refill(uint64_t offset,
                                                   size_t length) {
-  if (!format::ValidRange(offset, length, size_)) {
+  if (!format::ValidRange(offset, length, size())) {
     return tl::make_unexpected(
         Status::InternalError("Invalid FTS section reference"));
   }
@@ -325,18 +363,19 @@ Result<std::string_view> FtsSectionReader::refill(uint64_t offset,
   if (length == 0) {
     return std::string_view{};
   }
-  cache_ = {};
   // Buffer windows follow native backing-file pages, clipped to the
   // section. Mapped views need no page pins or cross-page copies and keep
   // their section-relative layout windows.
-  const uint64_t page = window_granule_;
-  uint64_t within = offset % page + section_page_offset_;
+  const uint64_t page = layout_.granule_;
+  uint64_t within =
+      offset % page +
+      (layout_.owner_->buffer_pool_ ? layout_.section_->page_offset : 0);
   if (within >= page) {
     within -= page;
   }
   cache_start_ = offset - std::min(offset, within);
   uint64_t end = offset + length;
-  if (owner_->paged_queries() && length > page - within) {
+  if (layout_.owner_->paged_queries() && length > page - within) {
     // A straddling record cannot borrow one native page. Copy just the
     // requested bytes; rounding both ends can allocate a two-page mapping
     // for a short record. The next single-page read can borrow its own pin.
@@ -344,14 +383,24 @@ Result<std::string_view> FtsSectionReader::refill(uint64_t offset,
   } else {
     const auto tail = (within + length) % page;
     if (tail != 0) {
-      end += std::min<uint64_t>(page - tail, size_ - end);
+      end += std::min<uint64_t>(page - tail, size() - end);
     }
   }
-  auto range = owner_->read(name_, cache_start_, end - cache_start_);
-  if (!range) {
-    return tl::make_unexpected(range.error());
+  if (layout_.section_->mapped && !layout_.owner_->scan_base_) {
+    auto status = layout_.owner_->mapped_window(*layout_.section_, cache_start_,
+                                                end - cache_start_, &cache_);
+    if (!status.ok()) {
+      return tl::make_unexpected(status);
+    }
+  } else {
+    cache_ = {};
+    auto range = layout_.owner_->read(layout_.section_->metadata->name,
+                                      cache_start_, end - cache_start_);
+    if (!range) {
+      return tl::make_unexpected(range.error());
+    }
+    cache_ = std::move(*range);
   }
-  cache_ = std::move(*range);
   return cache_.view().substr(static_cast<size_t>(offset - cache_start_),
                               length);
 }

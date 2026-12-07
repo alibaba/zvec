@@ -64,15 +64,26 @@ class Arena {
   size_t size_;
 };
 
-struct Positions {
-  Positions *next{nullptr};
-  std::array<uint32_t, 8> values{};
+// Most row/term pairs have at most two occurrences. Keep both positions in
+// the posting itself, and append longer lists as unsigned position deltas.
+struct PositionChunk {
+  PositionChunk *next{nullptr};
+  uint8_t used{0};
+  std::array<uint8_t, 23> bytes{};
+};
+
+struct PositionList {
+  uint32_t first{0}, auxiliary{0};
+  PositionChunk head;
 };
 
 struct Posting {
   Posting *next{nullptr};
-  Positions *extra{nullptr};
-  uint32_t row{0}, tf{0}, first{0}, auxiliary{0};
+  uint32_t row{0}, tf{0};
+  union {
+    uint32_t inlined[2]{};
+    PositionList *list;
+  };
 };
 
 struct Entry {
@@ -186,21 +197,32 @@ struct Data {
 class PositionCursor final : public FtsReadPosition {
  public:
   PositionCursor(std::shared_ptr<Data> data, Posting *posting)
-      : data_(std::move(data)), posting_(posting), extra_(posting->extra) {}
+      : data_(std::move(data)),
+        posting_(posting),
+        chunk_(posting->tf > 2 ? &posting->list->head : nullptr) {}
   Result<std::optional<uint32_t>> next() override {
     if (count_ == posting_->tf) {
       current_.reset();
-    } else if (count_ >= posting_->tf - posting_->auxiliary) {
-      ++count_;
+    } else if (posting_->tf <= 2) {
+      current_ = posting_->inlined[count_++];
+    } else if (count_++ >= posting_->tf - posting_->list->auxiliary) {
       current_ = UINT32_MAX;
-    } else if (count_++ == 0) {
-      current_ = posting_->first;
+    } else if (count_ == 1) {
+      current_ = posting_->list->first;
     } else {
-      auto index = (count_ - 2) % extra_->values.size();
-      current_ = extra_->values[index];
-      if (index + 1 == extra_->values.size()) {
-        extra_ = extra_->next;
+      uint32_t delta = 0;
+      for (unsigned shift = 0;; shift += 7) {
+        if (offset_ == chunk_->used) {
+          chunk_ = chunk_->next;
+          offset_ = 0;
+        }
+        const auto byte = chunk_->bytes[offset_++];
+        delta |= uint32_t{byte & 0x7fu} << shift;
+        if (!(byte & 0x80u)) {
+          break;
+        }
       }
+      *current_ += delta;
     }
     return current_;
   }
@@ -220,7 +242,8 @@ class PositionCursor final : public FtsReadPosition {
  private:
   std::shared_ptr<Data> data_;
   Posting *posting_;
-  Positions *extra_;
+  PositionChunk *chunk_;
+  uint8_t offset_{0};
   uint32_t count_{0};
   std::optional<uint32_t> current_;
 };
@@ -312,6 +335,20 @@ class ActiveTerm final : public FtsReadTerm {
   uint64_t df() const override {
     return entry_->df;
   }
+  Status collect_topk(const FtsTermTopK &out, uint32_t begin,
+                      uint32_t end) const override {
+    const auto &field = data_->fields[entry_->field];
+    for (auto *p = entry_->head; p; p = p->next) {
+      if (p->row >= end - begin) {
+        return Status::InternalError("Active posting outside its row domain");
+      }
+      const uint32_t doc = begin + p->row;
+      if (!out.filter || !out.filter->is_filtered(doc)) {
+        out.add(doc, p->tf, field.document(p->row).length);
+      }
+    }
+    return Status::OK();
+  }
   float max_score(float) const override {
     return std::numeric_limits<float>::infinity();
   }
@@ -391,6 +428,7 @@ class ActiveTerms final : public FtsSourceTerms {
     auto *entry = ordered_[index_++];
     FtsSourceTerm term;
     term.length = entry->key.size();
+    term.inline_key = entry->key;
     term.reader = std::make_shared<ActiveTerm>(data_, entry);
     term.bytes = [owner = data_, key = entry->key](
                      uint64_t begin, size_t bytes) -> Result<std::string> {
@@ -475,9 +513,14 @@ class ActiveSource final : public FtsFrozenFieldSource {
       CHECK_RETURN_STATUS_EXPECTED(status);
       uint32_t df = 0;
       for (auto *posting = entry->head; posting; posting = posting->next) {
-        PositionCursor positions(data_, posting);
-        status = (*writer)->add_posting(posting->row, posting->tf,
-                                        [&] { return positions.next(); });
+        if (posting->tf <= 2) {
+          status = (*writer)->add_posting(posting->row, posting->inlined,
+                                          posting->tf);
+        } else {
+          PositionCursor positions(data_, posting);
+          status = (*writer)->add_posting(posting->row, posting->tf,
+                                          [&] { return positions.next(); });
+        }
         CHECK_RETURN_STATUS_EXPECTED(status);
         ++df;
       }
@@ -500,10 +543,71 @@ class ActiveSource final : public FtsFrozenFieldSource {
 struct PendingPosting {
   Entry *entry;
   Posting *posting;
-  Positions *last_positions;
+  PositionChunk *tail;
+  uint32_t last_primary;
   uint32_t collision;  // One-based pending posting index.
-  bool new_term;
 };
+
+Status AppendDelta(Arena &arena, PositionChunk *&tail, uint32_t delta) {
+  do {
+    if (tail->used == tail->bytes.size()) {
+      auto *next = arena.array<PositionChunk>();
+      if (!next) {
+        return Full();
+      }
+      tail->next = next;
+      tail = next;
+    }
+    const auto byte = static_cast<uint8_t>(delta & 0x7f);
+    delta >>= 7;
+    tail->bytes[tail->used++] = delta ? byte | 0x80 : byte;
+  } while (delta);
+  return Status::OK();
+}
+
+Status AppendPosition(Arena &arena, PendingPosting &pending, uint32_t pos) {
+  auto &p = *pending.posting;
+  if (pos != UINT32_MAX && pos < pending.last_primary) {
+    return Status::InvalidArgument("FTS term positions must be nondecreasing");
+  }
+  if (p.tf < 2) {
+    p.inlined[p.tf] = pos;
+    if (p.tf == 1 && p.inlined[0] == UINT32_MAX) {
+      std::swap(p.inlined[0], p.inlined[1]);
+    }
+  } else {
+    if (p.tf == 2) {
+      auto *list = arena.array<PositionList>();
+      if (!list) {
+        return Full();
+      }
+      list->first = p.inlined[0];
+      list->auxiliary =
+          (p.inlined[0] == UINT32_MAX) + (p.inlined[1] == UINT32_MAX);
+      pending.tail = &list->head;
+      if (list->auxiliary == 0) {
+        auto status =
+            AppendDelta(arena, pending.tail, p.inlined[1] - list->first);
+        CHECK_RETURN_STATUS(status);
+      }
+      p.list = list;
+    }
+    if (pos == UINT32_MAX) {
+      ++p.list->auxiliary;
+    } else if (p.tf == p.list->auxiliary) {
+      p.list->first = pos;
+    } else {
+      auto status =
+          AppendDelta(arena, pending.tail, pos - pending.last_primary);
+      CHECK_RETURN_STATUS(status);
+    }
+  }
+  if (pos != UINT32_MAX) {
+    pending.last_primary = pos;
+  }
+  ++p.tf;
+  return Status::OK();
+}
 
 struct PendingField {
   FtsDocumentLength document;
@@ -551,27 +655,7 @@ Status PreparedFtsDocument::Impl::add(uint32_t field, std::string_view key,
                                       uint32_t position) {
   auto &arena = data->arena;
   const auto hash = Data::hash_key(field, key);
-  if (postings.size() >= buckets.size()) {
-    // Budget for simultaneous old/new vectors, allocator rounding and per-
-    // field state. The other half belongs to the analyzer.
-    size_t capacity = buckets.empty() ? 8 : buckets.size() * 2;
-    if (capacity > UINT32_MAX ||
-        capacity > (data->prepare_limit / 2 -
-                    fields.capacity() * sizeof(PendingField)) /
-                       (3 * (sizeof(PendingPosting) + sizeof(uint32_t)))) {
-      return Full();
-    }
-    postings.reserve(capacity);
-    buckets.assign(capacity, 0);
-    for (size_t i = 0; i < postings.size(); ++i) {
-      auto &p = postings[i];
-      size_t slot = p.entry->hash & (capacity - 1);
-      p.collision = buckets[slot];
-      buckets[slot] = static_cast<uint32_t>(i + 1);
-    }
-  }
-  auto &head = buckets[hash & (buckets.size() - 1)];
-  uint32_t id = head;
+  uint32_t id = buckets.empty() ? 0 : buckets[hash & (buckets.size() - 1)];
   while (id) {
     const auto &p = postings[id - 1];
     if (p.entry->hash == hash && p.entry->field == field &&
@@ -581,9 +665,28 @@ Status PreparedFtsDocument::Impl::add(uint32_t field, std::string_view key,
     id = p.collision;
   }
   if (!id) {
+    if (postings.size() >= buckets.size()) {
+      // Budget for simultaneous old/new vectors, allocator rounding and per-
+      // field state. The other half belongs to the analyzer.
+      size_t capacity = buckets.empty() ? 8 : buckets.size() * 2;
+      if (capacity > UINT32_MAX ||
+          capacity > (data->prepare_limit / 2 -
+                      fields.capacity() * sizeof(PendingField)) /
+                         (3 * (sizeof(PendingPosting) + sizeof(uint32_t)))) {
+        return Full();
+      }
+      postings.reserve(capacity);
+      buckets.assign(capacity, 0);
+      for (size_t i = 0; i < postings.size(); ++i) {
+        auto &p = postings[i];
+        size_t slot = p.entry->hash & (capacity - 1);
+        p.collision = buckets[slot];
+        buckets[slot] = static_cast<uint32_t>(i + 1);
+      }
+    }
+    auto &head = buckets[hash & (buckets.size() - 1)];
     auto *entry = data->find(field, key, hash);
-    const bool is_new = entry == nullptr;
-    if (is_new) {
+    if (!entry) {
       entry = arena.array<Entry>();
       auto *bytes = arena.array<char>(key.size());
       if (!entry || !bytes || !arena.reserve_key()) {
@@ -601,7 +704,7 @@ Status PreparedFtsDocument::Impl::add(uint32_t field, std::string_view key,
       return Full();
     }
     posting->row = data->rows;
-    postings.push_back({entry, posting, nullptr, head, is_new});
+    postings.push_back({entry, posting, nullptr, 0, head});
     id = head = static_cast<uint32_t>(postings.size());
   }
   auto &p = postings[id - 1];
@@ -609,36 +712,8 @@ Status PreparedFtsDocument::Impl::add(uint32_t field, std::string_view key,
   if (length == UINT32_MAX) {
     return Status::InvalidArgument("FTS field length exceeds uint32");
   }
-  const uint32_t primary = p.posting->tf - p.posting->auxiliary;
-  if (position == UINT32_MAX) {
-    ++p.posting->auxiliary;
-  } else if (primary == 0) {
-    p.posting->first = position;
-  } else {
-    size_t slot = (primary - 1) % Positions{}.values.size();
-    const auto previous =
-        primary == 1 ? p.posting->first
-                     : p.last_positions
-                           ->values[(primary - 2) % Positions{}.values.size()];
-    if (position < previous) {
-      return Status::InvalidArgument(
-          "FTS term positions must be nondecreasing");
-    }
-    if (slot == 0) {
-      auto *block = arena.array<Positions>();
-      if (!block) {
-        return Full();
-      }
-      if (p.last_positions) {
-        p.last_positions->next = block;
-      } else {
-        p.posting->extra = block;
-      }
-      p.last_positions = block;
-    }
-    p.last_positions->values[slot] = position;
-  }
-  ++p.posting->tf;
+  auto status = AppendPosition(arena, p, position);
+  CHECK_RETURN_STATUS(status);
   ++length;
   return Status::OK();
 }
@@ -890,7 +965,7 @@ void FtsActiveBuffer::apply(PreparedFtsDocument &document) noexcept {
   }
   for (const auto &pending : doc.postings) {
     Entry *entry = pending.entry;
-    if (pending.new_term) {
+    if (entry->df == 0) {
       auto &bucket = data.table[entry->hash & (data.buckets - 1)];
       entry->collision = bucket;
       bucket = entry;

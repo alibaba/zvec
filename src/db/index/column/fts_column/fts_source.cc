@@ -565,6 +565,7 @@ Result<std::optional<FtsSourceTerm>> LegacyTerms::next() {
                LegacyHeadWorkspace(key.size(), iterator->value().size()));
   FtsSourceTerm term;
   term.length = key.size();
+  term.inline_key = std::string_view(key.data(), key.size());
   term.reader = std::move(*reader);
   term.bytes = [pin = pin_](uint64_t offset,
                             size_t count) -> Result<std::string> {
@@ -594,15 +595,17 @@ class CustomTerms final : public FtsSourceTerms {
     if (!entry->has_value()) {
       return std::optional<FtsSourceTerm>{};
     }
-    auto reader = OpenCustomFtsTerm(field_, **entry);
+    std::shared_ptr<const FtsDictionaryEntry> key;
+    auto reader = OpenCustomFtsTerm(field_, std::move(**entry), &key);
     if (!reader) {
       return tl::make_unexpected(status_ = reader.error());
     }
     FtsSourceTerm term;
-    term.length = (**entry).term_size();
+    term.length = key->term_size();
+    term.inline_key = key->inline_term();
     term.reader = std::move(*reader);
-    term.bytes = [key = std::move(**entry)](uint64_t offset, size_t length) {
-      return key.read_term(offset, length);
+    term.bytes = [key = std::move(key)](uint64_t offset, size_t length) {
+      return key->read_term(offset, length);
     };
     return std::optional<FtsSourceTerm>{std::move(term)};
   }

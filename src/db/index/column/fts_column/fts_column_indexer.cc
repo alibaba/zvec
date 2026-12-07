@@ -15,7 +15,6 @@
 #include "fts_column_indexer.h"
 #include <chrono>
 #include <cstring>
-#include <queue>
 #include <thread>
 #include <unordered_map>
 #include <roaring/roaring.h>
@@ -300,6 +299,23 @@ Result<std::vector<FtsResult>> FtsColumnIndexer::search(
   if (auto status = budget.check(ast); !status.ok()) {
     return tl::make_unexpected(status);
   }
+  FtsTopK topk(query_params.topk);
+  if (ast.type() == FtsNodeType::TERM && !query_params.candidate_ids &&
+      reader_->supports_term_scan(query_params.filter != nullptr)) {
+    const auto &node = static_cast<const TermNode &>(ast);
+    auto term = reader_->lookup(node.term);
+    if (!term) {
+      return tl::make_unexpected(term.error());
+    }
+    if (*term) {
+      FtsTermTopK out{topk, query_params.filter.get(),
+                      node.boost * scorer_->idf((*term)->df()),
+                      scorer_->params(), scorer_->stats().avg_doc_len()};
+      auto status = (*term)->collect_topk(out, 0, UINT32_MAX);
+      CHECK_RETURN_STATUS_EXPECTED(status);
+    }
+    return topk.drain();
+  }
   bool batch_or = reader_->supports_batches(query_params.filter != nullptr) &&
                   !query_params.candidate_ids && ast.type() == FtsNodeType::OR;
   if (batch_or) {
@@ -343,12 +359,7 @@ Result<std::vector<FtsResult>> FtsColumnIndexer::search(
         std::move(musts), std::vector<DocIteratorPtr>{});
   }
 
-  const uint32_t topk = query_params.topk;
   const zvec::IndexFilter *filter_ptr = query_params.filter.get();
-
-  using MinHeap = std::priority_queue<FtsResult, std::vector<FtsResult>,
-                                      std::greater<FtsResult>>;
-  MinHeap min_heap;
 
   // Filter pushdown: when a filter is present, use the filter-aware next_doc
   // overload so composite iterators skip filtered docs before paying for
@@ -356,22 +367,8 @@ Result<std::vector<FtsResult>> FtsColumnIndexer::search(
   uint32_t doc_id =
       filter_ptr ? root_iter->next_doc(filter_ptr) : root_iter->next_doc();
   while (doc_id != DocIterator::NO_MORE_DOCS) {
-    const uint64_t global_doc_id = static_cast<uint64_t>(doc_id);
-
-    if (root_iter->matches()) {
-      float s = root_iter->score();
-      if (s > 0.0f) {
-        if (min_heap.size() < topk) {
-          min_heap.push({global_doc_id, s});
-          if (min_heap.size() == topk) {
-            root_iter->set_min_competitive_score(min_heap.top().score);
-          }
-        } else if (s > min_heap.top().score) {
-          min_heap.pop();
-          min_heap.push({global_doc_id, s});
-          root_iter->set_min_competitive_score(min_heap.top().score);
-        }
-      }
+    if (root_iter->matches() && topk.add(doc_id, root_iter->score())) {
+      root_iter->set_min_competitive_score(topk.threshold());
     }
     doc_id =
         filter_ptr ? root_iter->next_doc(filter_ptr) : root_iter->next_doc();
@@ -380,13 +377,7 @@ Result<std::vector<FtsResult>> FtsColumnIndexer::search(
   if (auto status = root_iter->status(); !status.ok()) {
     return tl::make_unexpected(status);
   }
-  std::vector<FtsResult> results(min_heap.size());
-  for (auto it = results.rbegin(); it != results.rend(); ++it) {
-    *it = min_heap.top();
-    min_heap.pop();
-  }
-
-  return results;
+  return topk.drain();
 }
 
 // ============================================================

@@ -31,7 +31,7 @@ struct FtsDictionarySummary {
   format::Digest fingerprint{};
 };
 
-// Streams sorted terms and already-computed metadata into three temporary
+// Streams sorted terms and already-computed metadata into two temporary
 // sections, then copies them into the private container. Workspace is bounded
 // by one dictionary block, independent of term count and oversized term size.
 // Input views remain caller-owned and need only survive add().
@@ -50,10 +50,12 @@ class FtsDictionaryWriter {
 
  private:
   FtsDictionaryWriter();
+  void append_metadata(std::string_view encoded);
   Status flush_block();
   Status write_block(const format::DictionaryBlock &block);
   Result<int> compare_previous(std::string_view term);
-  std::unique_ptr<FtsSpool> terms_, index_, metadata_;
+  std::unique_ptr<FtsSpool> terms_, index_;
+  std::string metadata_ends_, metadata_values_;
   format::DictionaryBlock pending_;
   size_t pending_bytes_{format::kDictionaryHeaderBytes};
   std::string previous_;
@@ -76,6 +78,13 @@ class FtsDictionaryEntry {
   }
   uint64_t term_size() const {
     return external_ ? external_->length : term_.size();
+  }
+  // The view is valid for the lifetime of this entry.
+  std::optional<std::string_view> inline_term() const {
+    if (external_) {
+      return std::nullopt;
+    }
+    return term_;
   }
   const format::TermMetadata &metadata() const {
     return metadata_;
@@ -146,20 +155,25 @@ class FtsDictionaryReader
                              IndexPage *page);
   Result<format::DictionaryBlock> block(const Record &record);
   Result<FtsDictionaryEntry> entry(const format::DictionaryBlock &block,
-                                   size_t index, bool with_metadata);
+                                   size_t index,
+                                   std::string_view metadata = {});
+  Result<FtsReadRange> metadata_block(const Record &record);
+  Result<FtsDictionaryEntry> read_entry(const Record &record,
+                                        const format::DictionaryBlock &block,
+                                        size_t index);
   Result<int> compare(const FtsDictionaryEntry &entry, std::string_view term);
   Result<int> compare(const FtsDictionaryEntry &left,
                       const FtsDictionaryEntry &right);
   Status validate_metadata(const format::TermMetadata &metadata) const;
 
   FtsContainerReader::Pointer container_;
-  std::string prefix_;
+  const format::SectionMetadata *terms_{nullptr}, *index_{nullptr};
+  std::array<uint64_t, 4> posting_section_lengths_{};
   uint32_t field_{0};
   uint64_t blocks_{0};
   uint64_t index_records_{0};
   std::vector<Level> levels_;
   uint64_t count_{0};
-  uint64_t terms_length_{0};
   std::unique_ptr<std::atomic<uint64_t>[]> fence_prefixes_;
   size_t fence_bytes_{0};
   uint64_t fence_stride_{1};

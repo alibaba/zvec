@@ -55,9 +55,8 @@ void Pack(const uint32_t *values, uint32_t count, uint8_t width,
   const size_t size = (count * width + 7) / 8;
   out->resize(start + size, '\0');
   if (count == kBlockDocs && width != 0 && LittleEndian()) {
-    alignas(64) uint8_t packed[512]{};
-    simd::get_dispatch().pack_uint32_128(values, width, packed);
-    std::memcpy(out->data() + start, packed, size);
+    simd::get_dispatch().pack_uint32_128(
+        values, width, reinterpret_cast<uint8_t *>(out->data() + start));
     return;
   }
   for (uint32_t i = 0; i < count; ++i) {
@@ -80,9 +79,8 @@ bool Unpack(Decoder *decoder, uint32_t count, uint8_t width, uint32_t *values) {
     return false;
   }
   if (count == kBlockDocs && width != 0 && LittleEndian()) {
-    alignas(64) uint8_t packed[512]{};
-    std::memcpy(packed, bytes.data(), bytes.size());
-    simd::get_dispatch().unpack_uint32_128(packed, width, values);
+    simd::get_dispatch().unpack_uint32_128(
+        reinterpret_cast<const uint8_t *>(bytes.data()), width, values);
     return true;
   }
   for (uint32_t i = 0; i < count; ++i) {
@@ -172,7 +170,7 @@ Result<std::string> EncodePostings(const PostingBlock &block,
       return tl::make_unexpected(
           Status::InvalidArgument("Invalid FTS posting"));
     }
-    gaps[i] = i == 0 ? 0 : block.docs[i] - block.docs[i - 1];
+    gaps[i] = i == 0 ? 0 : block.docs[i] - block.docs[i - 1] - 1;
     frequencies[i] = block.tfs[i] - 1;
     max_gap = std::max(max_gap, gaps[i]);
     max_frequency = std::max(max_frequency, frequencies[i]);
@@ -273,9 +271,8 @@ Result<PostingBlock> DecodePostings(std::string_view bytes,
   }
   uint64_t doc = first;
   for (uint32_t i = 0; i < block.count; ++i) {
-    doc += gaps[i];
-    if (doc >= UINT32_MAX || (i != 0 && gaps[i] == 0) ||
-        frequencies[i] == UINT32_MAX) {
+    doc += static_cast<uint64_t>(gaps[i]) + (i != 0);
+    if (doc >= UINT32_MAX || frequencies[i] == UINT32_MAX) {
       return tl::make_unexpected(Corrupt());
     }
     block.docs[i] = static_cast<uint32_t>(doc);
@@ -290,7 +287,6 @@ Result<std::string> EncodePositions(const PositionBlock &block) {
         Status::InvalidArgument("Invalid FTS position count"));
   }
   std::string out;
-  AppendU32(block.count, &out);
   uint32_t previous = 0;
   for (uint32_t i = 0; i < block.count; ++i) {
     if (block.values[i] < previous) {
@@ -303,10 +299,10 @@ Result<std::string> EncodePositions(const PositionBlock &block) {
   return out;
 }
 
-Result<PositionBlock> DecodePositions(std::string_view bytes) {
+Result<PositionBlock> DecodePositions(std::string_view bytes, uint32_t count) {
   Decoder decoder(bytes);
   PositionBlock block;
-  block.count = decoder.u32();
+  block.count = count;
   if (!ValidCount(block.count)) {
     return tl::make_unexpected(Corrupt());
   }

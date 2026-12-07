@@ -448,7 +448,6 @@ Result<FtsContainerReader::Pointer> FtsContainerReader::Open(
   reader->section_by_name_.reserve(reader->metadata_.sections.size());
   uint64_t checksum_count = 0;
   for (const auto &section : reader->metadata_.sections) {
-    reader->section_by_name_.emplace(section.name, &section);
     if (section.length > std::numeric_limits<size_t>::max()) {
       return tl::make_unexpected(
           Status::NotSupported("FTS section exceeds platform size"));
@@ -457,6 +456,10 @@ Result<FtsContainerReader::Pointer> FtsContainerReader::Open(
     if (!physical || physical->data_size() != section.length) {
       return tl::make_unexpected(Corrupt());
     }
+    reader->section_by_name_.emplace(
+        section.name,
+        Section{&section, physical->base_data(),
+                physical->data_offset() % ailego::kVectorPageSize});
     checksum_count += section.length / reader->metadata_.layout_granule +
                       (section.length % reader->metadata_.layout_granule != 0);
   }
@@ -474,10 +477,33 @@ Result<FtsContainerReader::Pointer> FtsContainerReader::Open(
 
 const format::SectionMetadata *FtsContainerReader::find_section(
     std::string_view name) const {
+  const auto *view = section_view(name);
+  return view ? view->metadata : nullptr;
+}
+
+const FtsContainerReader::Section *FtsContainerReader::section_view(
+    std::string_view name) const {
   const auto &index =
       scan_base_ ? scan_base_->section_by_name_ : section_by_name_;
   const auto it = index.find(name);
-  return it == index.end() ? nullptr : it->second;
+  return it == index.end() ? nullptr : &it->second;
+}
+
+Status FtsContainerReader::mapped_window(const Section &section, size_t offset,
+                                         size_t length, FtsReadRange *window) {
+  if (!window->lease_) {
+    auto lease = reserve(sizeof(FtsReadRange));
+    if (!lease) {
+      return lease.error();
+    }
+    window->lease_ = std::move(*lease);
+  }
+  // The lease pins this storage and its mapping. No native page pin or
+  // allocation changes when this cursor moves its window within the section.
+  window->block_.reset(const_cast<uint8_t *>(section.mapped + offset));
+  window->length_ = length;
+  range_reads_.fetch_add(1, std::memory_order_relaxed);
+  return Status::OK();
 }
 
 struct FtsContainerReader::ChecksumDirectory {
@@ -682,10 +708,11 @@ Result<FtsReadRange> FtsContainerReader::read(const std::string &section_name,
 Result<FtsReadRange> FtsContainerReader::read_range(
     const std::string &section_name, uint64_t offset, uint64_t length,
     bool verify) {
-  const auto *meta = find_section(section_name);
-  if (!meta) {
+  const auto *section = section_view(section_name);
+  if (!section) {
     return tl::make_unexpected(Status::NotFound("FTS section not found"));
   }
+  const auto *meta = section->metadata;
   if (!format::ValidRange(offset, length, meta->length)) {
     return tl::make_unexpected(
         Status::InvalidArgument("FTS range is outside section"));
@@ -705,44 +732,51 @@ Result<FtsReadRange> FtsContainerReader::read_range(
     offset -= range.skip_;
     length += range.skip_ + std::min(tail, meta->length - end);
   }
-  range.segment_ = storage_->get(section_name);
-  if (!range.segment_) {
-    return tl::make_unexpected(Corrupt());
-  }
-  // mmap borrows a view, even for cross-page ranges. BufferReadStorage
-  // returns one page pin when possible, otherwise one contiguous owned copy.
-  // The source pages touched by fetch are not retained by that copy.
-  const size_t page = ailego::kVectorPageSize;
-  if (length > SIZE_MAX - page - sizeof(FtsReadRange)) {
-    return tl::make_unexpected(Exhausted());
-  }
-  size_t data_bytes = 0;
-  if (buffer_pool_) {
-    const size_t in_page =
-        (range.segment_->data_offset() % page + offset % page) % page;
-    if (length <= page - in_page) {
-      data_bytes = page;
-    } else {
-      // Each get() supplies a fresh segment, so this read cannot inherit a
-      // larger reusable scratch slot. Large copies use page-rounded mappings.
-      data_bytes = RoundUp(length, core::kBufferReadCopyAlignment);
-      if (data_bytes >= 2 * page) {
-        data_bytes = RoundUp(data_bytes, page);
+  if (section->mapped) {
+    auto status = mapped_window(*section, offset, length, &range);
+    if (!status.ok()) {
+      return tl::make_unexpected(status);
+    }
+  } else {
+    range.segment_ = storage_->get(section_name);
+    if (!range.segment_) {
+      return tl::make_unexpected(Corrupt());
+    }
+    // mmap borrows a view, even for cross-page ranges. BufferReadStorage
+    // returns one page pin when possible, otherwise one contiguous owned copy.
+    // The source pages touched by fetch are not retained by that copy.
+    const size_t page = ailego::kVectorPageSize;
+    if (length > SIZE_MAX - page - sizeof(FtsReadRange)) {
+      return tl::make_unexpected(Exhausted());
+    }
+    size_t data_bytes = 0;
+    if (buffer_pool_) {
+      const size_t in_page =
+          (range.segment_->data_offset() % page + offset % page) % page;
+      if (length <= page - in_page) {
+        data_bytes = page;
+      } else {
+        // Each get() supplies a fresh segment, so this read cannot inherit a
+        // larger reusable scratch slot. Large copies use page-rounded mappings.
+        data_bytes = RoundUp(length, core::kBufferReadCopyAlignment);
+        if (data_bytes >= 2 * page) {
+          data_bytes = RoundUp(data_bytes, page);
+        }
       }
     }
+    auto lease = reserve(sizeof(FtsReadRange) + data_bytes);
+    if (!lease) {
+      return tl::make_unexpected(lease.error());
+    }
+    range.lease_ = std::move(*lease);
+    range_reads_.fetch_add(1, std::memory_order_relaxed);
+    if (range.segment_->read(static_cast<size_t>(offset), range.block_,
+                             static_cast<size_t>(length)) != length ||
+        range.block_.data() == nullptr) {
+      return tl::make_unexpected(StorageError(range.segment_->read_error()));
+    }
   }
-  auto lease = reserve(sizeof(FtsReadRange) + data_bytes);
-  if (!lease) {
-    return tl::make_unexpected(lease.error());
-  }
-  range.lease_ = std::move(*lease);
   range.length_ = static_cast<size_t>(requested);
-  range_reads_.fetch_add(1, std::memory_order_relaxed);
-  if (range.segment_->read(static_cast<size_t>(offset), range.block_,
-                           static_cast<size_t>(length)) != length ||
-      range.block_.data() == nullptr) {
-    return tl::make_unexpected(StorageError(range.segment_->read_error()));
-  }
   if (verify) {
     std::string_view bytes(static_cast<const char *>(range.block_.data()),
                            length);

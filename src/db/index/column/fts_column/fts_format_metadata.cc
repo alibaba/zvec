@@ -29,6 +29,9 @@ constexpr uint32_t kFieldRecord = 2;
 constexpr uint32_t kSectionRecord = 3;
 constexpr uint32_t kDocumentDomainRecord = 4;
 constexpr uint32_t kRequiredRecord = 1;
+constexpr uint32_t kDictionaryEncoding = 2;
+// Posting gaps, position deltas, document lengths, and skip records.
+constexpr std::array<uint32_t, 4> kFieldCodecs{2, 2, 1, 1};
 
 // Wire sizes below include record headers. Variable strings are charged
 // separately, with their u64 length prefixes already in the fixed records.
@@ -262,12 +265,12 @@ Result<std::string> EncodeMetadata(const Metadata &meta, size_t budget) {
     AppendU64(field.dictionary_generation, &payload);
     AppendU64(field.term_count, &payload);
     AppendU32(1, &payload);  // unsigned-byte term order
-    AppendU32(1, &payload);  // term encoding version
+    AppendU32(kDictionaryEncoding, &payload);
     AppendU32(1, &payload);  // SHA-256
     PutArray(field.dictionary_fingerprint, &payload);
     PutString(field.analysis_identity, &payload);
-    for (size_t i = 0; i < 4; ++i) {
-      AppendU32(1, &payload);  // posting, position, doclen, skip codec
+    for (const auto codec : kFieldCodecs) {
+      AppendU32(codec, &payload);
     }
     PutArray(field.scoring_identity, &payload);
     AppendU32(1, &payload);  // FP32 upper bounds
@@ -403,11 +406,10 @@ Result<Metadata> DecodeMetadata(std::string_view bytes, size_t budget) {
       const auto fingerprint = record.u32();
       GetArray(&record, &field.dictionary_fingerprint);
       field.analysis_identity = GetString(&record);
-      bool supported =
-          statistics == 1 && order == 1 && encoding == 1 && fingerprint == 1;
-      for (size_t i = 0; i < 4; ++i) {
-        const auto codec = record.u32();
-        supported = codec == 1 && supported;
+      bool supported = statistics == 1 && order == 1 &&
+                       encoding == kDictionaryEncoding && fingerprint == 1;
+      for (const auto codec : kFieldCodecs) {
+        supported = record.u32() == codec && supported;
       }
       GetArray(&record, &field.scoring_identity);
       supported = record.u32() == 1 && supported;

@@ -253,6 +253,146 @@ std::shared_ptr<FtsActiveBuffer> MakeBuffer(
   return buffer ? *buffer : nullptr;
 }
 
+TEST(ActiveBufferTest, RepeatedTermFitsFullDocumentHashTable) {
+  auto params = std::make_shared<zvec::FtsIndexParams>(
+      "whitespace", std::vector<std::string>{});
+  auto field =
+      std::make_shared<FieldSchema>("body", DataType::STRING, true, params);
+  auto buffer = FtsActiveBuffer::Create({field}, 65536, 3072);
+  ASSERT_TRUE(buffer);
+  auto doc = (*buffer)->prepare({"a b c d e f g h a b"});
+  ASSERT_TRUE(doc) << doc.error().message();
+  (*buffer)->apply(**doc);
+  auto reader = (*buffer)->reader(0);
+  ASSERT_TRUE(reader);
+  auto term = (*reader)->lookup("b");
+  ASSERT_TRUE(term && *term);
+  auto positions = (*term)->positions(0);
+  ASSERT_TRUE(positions);
+  EXPECT_EQ(1u, **(*positions)->next());
+  EXPECT_EQ(9u, **(*positions)->next());
+}
+
+TEST(ActiveBufferTest, AuxiliaryPositionsFollowPrimaryAcrossInlinePromotion) {
+  auto params = std::make_shared<zvec::FtsIndexParams>(
+      "whitespace", std::vector<std::string>{"code"});
+  auto field =
+      std::make_shared<FieldSchema>("body", DataType::STRING, true, params);
+  auto buffer = FtsActiveBuffer::Create({field}, 65536, 1u << 20);
+  ASSERT_TRUE(buffer);
+  for (const auto text : {"key_x key", "key_x key_x key key_x key"}) {
+    auto doc = (*buffer)->prepare({text});
+    ASSERT_TRUE(doc);
+    (*buffer)->apply(**doc);
+  }
+  auto reader = (*buffer)->reader(0);
+  ASSERT_TRUE(reader);
+  auto term = (*reader)->lookup("key");
+  ASSERT_TRUE(term && *term);
+  const std::vector<std::vector<uint32_t>> expected{
+      {1, UINT32_MAX}, {2, 4, UINT32_MAX, UINT32_MAX, UINT32_MAX}};
+  for (uint32_t row = 0; row < expected.size(); ++row) {
+    auto positions = (*term)->positions(row);
+    ASSERT_TRUE(positions);
+    for (uint32_t pos : expected[row]) {
+      auto next = (*positions)->next();
+      ASSERT_TRUE(next && *next);
+      EXPECT_EQ(pos, **next);
+    }
+    EXPECT_FALSE(*(*positions)->next());
+  }
+}
+
+TEST(ActiveBufferTest, InlineAndChunkedPositionsPreserveLargeGaps) {
+  auto buffer = MakeBuffer();
+  ASSERT_TRUE(buffer);
+  std::string text;
+  std::vector<uint32_t> expected;
+  for (uint32_t pos = 0; pos < 500; ++pos) {
+    // The two-byte gap to position 300 straddles the first chunk.
+    if (pos < 23 || pos == 300 || pos >= 450) {
+      expected.push_back(pos);
+      text.append("key ");
+    } else {
+      text.append("gap ");
+    }
+  }
+  for (std::string_view input :
+       {std::string_view("key"), std::string_view("key key"),
+        std::string_view(text)}) {
+    auto doc = buffer->prepare({input, std::nullopt});
+    ASSERT_TRUE(doc);
+    buffer->apply(**doc);
+  }
+  auto reader = buffer->reader(0);
+  ASSERT_TRUE(reader);
+  auto term = (*reader)->lookup("key");
+  ASSERT_TRUE(term && *term);
+  for (uint32_t row = 0; row < 3; ++row) {
+    auto positions = (*term)->positions(row);
+    ASSERT_TRUE(positions);
+    const size_t count = row == 2 ? expected.size() : row + 1;
+    for (size_t i = 0; i < count; ++i) {
+      auto pos = (*positions)->next();
+      ASSERT_TRUE(pos && *pos);
+      EXPECT_EQ(expected[i], **pos);
+    }
+    EXPECT_FALSE(*(*positions)->next());
+  }
+}
+
+TEST(ActiveBufferTest,
+     SingleTermTopKMatchesCandidateScoringAcrossRunAndActive) {
+  const std::string path{"fts_term_collector.fixture"};
+  ASSERT_TRUE(FileHelper::CreateDirectory(path));
+  AILEGO_DEFER([&] { FileHelper::RemoveDirectory(path); });
+  CollectionSchema schema("scores");
+  auto params = std::make_shared<zvec::FtsIndexParams>("whitespace");
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "body", DataType::STRING, true, params))
+                  .ok());
+  auto files = FtsRetirementQueue::Create();
+  auto writer = FtsWritingIndex::Open(path, 1, 2, false, schema, files,
+                                      files->read_budget());
+  ASSERT_TRUE(writer);
+  const std::vector<std::string_view> docs{
+      "key", "key key", "other", "key", "key rare rare", "key", "key"};
+  for (size_t i = 0; i < docs.size(); ++i) {
+    if (i == 3) {
+      ASSERT_TRUE((*writer)->flush().ok());
+    }
+    auto row = (*writer)->prepare({docs[i]});
+    ASSERT_TRUE(row);
+    (*writer)->apply(**row);
+  }
+  auto reader = (*writer)->reader("body");
+  ASSERT_TRUE(reader);
+  TermNode node("key");
+  node.boost = 1.27f;
+  for (uint32_t k : {2u, 10u}) {
+    for (bool filtered : {false, true}) {
+      FtsQueryParams query;
+      query.topk = k;
+      if (filtered) {
+        query.filter = EasyIndexFilter::Create(
+            [](uint64_t row) { return row == 1 || row == 5; });
+      }
+      auto hits = (*reader)->search(node, query);
+      ASSERT_TRUE(hits);
+      query.candidate_ids = std::vector<uint64_t>{0, 1, 2, 3, 4, 5, 6};
+      auto scalar = (*reader)->search(node, query);
+      ASSERT_TRUE(scalar);
+      ASSERT_EQ(hits->size(), scalar->size());
+      ASSERT_FALSE(hits->empty());
+      for (size_t i = 0; i < scalar->size(); ++i) {
+        EXPECT_EQ((*hits)[i].doc_id, (*scalar)[i].doc_id);
+        EXPECT_EQ((*hits)[i].score, (*scalar)[i].score);
+      }
+    }
+  }
+}
+
 TEST(ActiveBufferTest, ConcurrentPostingBatchesShareTheReadLimit) {
   auto budget = std::make_shared<FtsReadBudget>(3000);
   auto params = std::make_shared<zvec::FtsIndexParams>("standard");

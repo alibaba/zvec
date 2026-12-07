@@ -95,11 +95,49 @@ class CustomTerm final : public FtsReadTerm {
  public:
   CustomTerm(FtsFieldReader::Pointer field, FtsDictionaryEntry term)
       : field_(std::move(field)), term_(std::move(term)) {}
+  const FtsDictionaryEntry &key() const {
+    return term_;
+  }
   uint64_t df() const override {
     return term_.metadata().document_frequency;
   }
   float max_score(float boost) const override {
     return field_->max_score(term_, boost);
+  }
+  Status collect_topk(const FtsTermTopK &out, uint32_t begin,
+                      uint32_t end) const override {
+    if (out.filter) {
+      // A joined reader can push a filter into one of its runs. Inspect only
+      // surviving payloads, as for a filtered scalar posting walk.
+      return FtsReadTerm::collect_topk(out, begin, end);
+    }
+    auto cursor = field_->postings(term_);
+    if (!cursor) {
+      return cursor.error();
+    }
+    std::array<float, FtsPostingBatch::kCapacity> scores;
+    uint32_t next_row = 0;
+    for (;;) {
+      auto batch = (*cursor)->next_batch();
+      if (!batch) {
+        return batch.error();
+      }
+      if (batch->count == 0) {
+        return Status::OK();
+      }
+      // The field decoder already validates strict ordering within the block.
+      const uint32_t last = batch->docs[batch->count - 1];
+      if (batch->docs[0] < next_row || last >= end - begin) {
+        return Status::InternalError("FTS posting outside its row domain");
+      }
+      next_row = last + 1;
+      BM25Scorer::score_payload_batch(out.weight, batch->tfs, batch->lengths,
+                                      batch->count, out.params, out.avg_dl,
+                                      scores.data());
+      for (uint32_t i = 0; i < batch->count; ++i) {
+        out.topk.add(begin + batch->docs[i], scores[i]);
+      }
+    }
   }
   Result<FtsReadPosting::Ptr> postings() const override {
     auto cursor = field_->postings(term_);
@@ -147,6 +185,9 @@ class CustomReader final : public FtsSegmentReader {
   bool supports_batches(bool filtered) const override {
     return !filtered;
   }
+  bool supports_term_scan(bool filtered) const override {
+    return !filtered;
+  }
   Result<FtsReadTerm::Ptr> lookup(std::string_view term) const override {
     auto found = field_->lookup(term);
     if (!found) {
@@ -164,6 +205,37 @@ class CustomReader final : public FtsSegmentReader {
 };
 
 }  // namespace
+
+Status FtsReadTerm::collect_topk(const FtsTermTopK &out, uint32_t begin,
+                                 uint32_t end) const {
+  auto cursor = postings();
+  if (!cursor) {
+    return cursor.error();
+  }
+  uint32_t next_row = 0;
+  for (;;) {
+    auto row = (*cursor)->next();
+    if (!row) {
+      return row.error();
+    }
+    if (*row == UINT32_MAX) {
+      return Status::OK();
+    }
+    if (*row < next_row || *row >= end - begin) {
+      return Status::InternalError("Writing posting outside its row domain");
+    }
+    next_row = *row + 1;
+    const uint32_t doc = begin + *row;
+    if (out.filter && out.filter->is_filtered(doc)) {
+      continue;
+    }
+    auto payload = (*cursor)->payload();
+    if (!payload) {
+      return payload.error();
+    }
+    out.add(doc, payload->tf, payload->length);
+  }
+}
 
 Result<FtsReadPosting::MergePayload> FtsReadPosting::merge_payload() {
   auto value = payload();
@@ -215,12 +287,17 @@ Result<FtsSegmentReader::Ptr> OpenCustomFtsReader(
   return std::make_shared<CustomReader>(std::move(field));
 }
 
-Result<FtsReadTerm::Ptr> OpenCustomFtsTerm(FtsFieldReader::Pointer field,
-                                           FtsDictionaryEntry term) {
+Result<FtsReadTerm::Ptr> OpenCustomFtsTerm(
+    FtsFieldReader::Pointer field, FtsDictionaryEntry term,
+    std::shared_ptr<const FtsDictionaryEntry> *key) {
   if (!field) {
     return tl::make_unexpected(Status::InvalidArgument("Missing FTS field"));
   }
-  return std::make_shared<CustomTerm>(std::move(field), std::move(term));
+  auto reader = std::make_shared<CustomTerm>(std::move(field), std::move(term));
+  if (key) {
+    *key = std::shared_ptr<const FtsDictionaryEntry>(reader, &reader->key());
+  }
+  return reader;
 }
 
 }  // namespace zvec::fts

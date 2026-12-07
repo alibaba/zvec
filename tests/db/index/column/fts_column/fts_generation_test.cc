@@ -838,7 +838,8 @@ TEST_F(FtsGenerationTest, LegacyImportCanExceedFreshFlushQuota) {
     ASSERT_TRUE(schema.add_field(field).ok());
   }
   std::string text;
-  for (uint32_t i = 0; i < 1200; ++i) {
+  // Include enough distinct terms to exceed the quota with compact metadata.
+  for (uint32_t i = 0; i < 8192; ++i) {
     text += " term" + std::to_string(i);
   }
   ASSERT_TRUE(source_->insert("title", 3, text).ok());

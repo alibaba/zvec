@@ -105,6 +105,15 @@ class BM25Scorer {
  public:
   explicit BM25Scorer(BM25Params params = BM25Params{}) : params_(params) {}
 
+  // Score an already weighted term using a stable query statistics snapshot.
+  static float score_payload(float weight, uint32_t term_freq, uint32_t doc_len,
+                             BM25Params params, float avg_dl);
+
+  static void score_payload_batch(float weight, const uint32_t *term_freqs,
+                                  const uint32_t *doc_lengths, size_t count,
+                                  BM25Params params, float avg_dl,
+                                  float *scores);
+
   /*! Load per-segment statistics from $SEGMENT_STAT CF
    *  \param field_name  Field name
    *  \param stat_cf     $SEGMENT_STAT CF

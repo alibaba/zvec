@@ -231,58 +231,88 @@ Result<DictionaryBlock> DecodeDictionary(std::string_view bytes,
 
 Result<std::string> EncodeTermMetadata(const TermMetadata &term) {
   static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559,
-                "FTS v1 requires IEEE-754 binary32");
+                "FTS requires IEEE-754 binary32");
   const auto status = ValidateTerm(term);
   if (!status.ok()) {
     return tl::make_unexpected(status);
   }
   std::string out;
-  AppendU32(kTermMetadataBytes, &out);
-  AppendU32(1, &out);
-  AppendU32(static_cast<uint32_t>(term.posting_tag), &out);
-  AppendU32(static_cast<uint32_t>(term.position_tag), &out);
-  AppendU64(term.document_frequency, &out);
-  AppendU64(term.total_frequency, &out);
+  const bool external = term.position_tag == PositionTag::kExternal;
+  out.push_back(static_cast<char>(static_cast<unsigned>(term.posting_tag) |
+                                  (external ? 4 : 0)));
   uint32_t score_bits;
   std::memcpy(&score_bits, &term.max_score, sizeof(score_bits));
   AppendU32(score_bits, &out);
-  AppendU32(term.inline_doc, &out);
-  AppendU32(term.inline_tf, &out);
-  AppendU32(term.inline_position, &out);
-  for (const auto &range :
-       {term.postings, term.skips, term.positions, term.position_index}) {
-    AppendU64(range.offset, &out);
-    AppendU64(range.length, &out);
+  auto range = [&](ByteRange value) {
+    AppendVarint(value.offset, &out);
+    AppendVarint(value.length, &out);
+  };
+  if (term.posting_tag == PostingTag::kInline) {
+    AppendVarint(term.inline_doc, &out);
+    if (!external) {
+      AppendVarint(term.inline_position, &out);
+      return out;
+    }
+    AppendVarint(term.inline_tf, &out);
+  } else {
+    AppendVarint(term.document_frequency, &out);
+    AppendVarint(term.total_frequency, &out);
+    range(term.postings);
+    if (term.posting_tag == PostingTag::kPacked) {
+      range(term.skips);
+    }
   }
+  range(term.positions);
+  range(term.position_index);
   return out;
 }
 
 Result<TermMetadata> DecodeTermMetadata(std::string_view bytes) {
-  if (bytes.size() != kTermMetadataBytes) {
+  if (bytes.empty() || bytes.size() > kMaxTermMetadataBytes) {
     return tl::make_unexpected(Corrupt());
   }
-  Decoder decoder(bytes);
-  if (decoder.u32() != kTermMetadataBytes) {
-    return tl::make_unexpected(Corrupt());
+  const unsigned tag = static_cast<uint8_t>(bytes.front());
+  if (tag != 1 && tag != 5 && tag != 6 && tag != 7) {
+    return tl::make_unexpected(Status::NotSupported("Unknown FTS term tag"));
   }
-  if (decoder.u32() != 1) {
-    return tl::make_unexpected(
-        Status::NotSupported("Unknown FTS term metadata version"));
-  }
+  Decoder decoder(bytes.substr(1));
   TermMetadata term;
-  term.posting_tag = static_cast<PostingTag>(decoder.u32());
-  term.position_tag = static_cast<PositionTag>(decoder.u32());
-  term.document_frequency = decoder.u64();
-  term.total_frequency = decoder.u64();
+  term.posting_tag = static_cast<PostingTag>(tag & 3);
+  term.position_tag = (tag & 4) ? PositionTag::kExternal : PositionTag::kInline;
   const uint32_t score_bits = decoder.u32();
   std::memcpy(&term.max_score, &score_bits, sizeof(score_bits));
-  term.inline_doc = decoder.u32();
-  term.inline_tf = decoder.u32();
-  term.inline_position = decoder.u32();
-  for (auto *range :
-       {&term.postings, &term.skips, &term.positions, &term.position_index}) {
-    range->offset = decoder.u64();
-    range->length = decoder.u64();
+  auto range = [&]() -> ByteRange {
+    return {decoder.varint(), decoder.varint()};
+  };
+  if (term.posting_tag == PostingTag::kInline) {
+    const uint64_t doc = decoder.varint();
+    const uint64_t value = decoder.varint();
+    if (doc >= UINT32_MAX || value > UINT32_MAX) {
+      return tl::make_unexpected(Corrupt());
+    }
+    term.inline_doc = static_cast<uint32_t>(doc);
+    term.document_frequency = 1;
+    if (term.position_tag == PositionTag::kInline) {
+      term.inline_position = static_cast<uint32_t>(value);
+      term.inline_tf = 1;
+    } else {
+      term.inline_tf = static_cast<uint32_t>(value);
+    }
+    term.total_frequency = term.inline_tf;
+  } else {
+    term.document_frequency = decoder.varint();
+    term.total_frequency = decoder.varint();
+    term.postings = range();
+    if (term.posting_tag == PostingTag::kPacked) {
+      term.skips = range();
+    }
+  }
+  if (term.position_tag == PositionTag::kExternal) {
+    term.positions = range();
+    term.position_index = range();
+  }
+  if (!decoder.done()) {
+    return tl::make_unexpected(Corrupt());
   }
   const auto status = ValidateTerm(term);
   if (!status.ok()) {

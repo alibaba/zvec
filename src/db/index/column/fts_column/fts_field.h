@@ -35,7 +35,9 @@ class FtsDocumentReader {
 
  private:
   friend class FtsFieldReader;
-  std::unique_ptr<FtsSectionReader> lengths_;
+  explicit FtsDocumentReader(FtsSectionReader::Layout lengths)
+      : lengths_(std::move(lengths)) {}
+  FtsSectionReader lengths_;
   uint64_t rows_{0}, loaded_{UINT64_MAX};
   format::DocLengthBlockView block_;
 };
@@ -108,6 +110,8 @@ class FtsFieldWriter {
   Status add_posting(uint32_t doc, uint32_t tf,
                      const FtsPositionSource &positions,
                      std::optional<uint32_t> expected_length = std::nullopt);
+  Status add_posting(uint32_t doc, const uint32_t *positions, uint32_t tf,
+                     std::optional<uint32_t> expected_length = std::nullopt);
   Status end_term();
   Result<format::FieldMetadata> finish(FtsContainerWriter *container,
                                        uint32_t field_ordinal);
@@ -132,6 +136,10 @@ class FtsFieldWriter {
   Result<DocumentBlock *> load_document_block(uint32_t doc);
   Status flush_document_block(DocumentBlock &block);
   Status store_raw(const RawPosting &posting);
+  Status add_posting_impl(uint32_t doc, uint32_t tf,
+                          const FtsPositionSource &source,
+                          const uint32_t *positions,
+                          std::optional<uint32_t> expected_length);
   Status flush_first();
   uint64_t rows_;
   format::FieldMetadata metadata_;
@@ -177,17 +185,18 @@ class FtsPostingCursor {
 
  private:
   friend class FtsFieldReader;
-  FtsPostingCursor() = default;
+  explicit FtsPostingCursor(std::shared_ptr<FtsFieldReader> field);
   Result<format::PostingSkip> skip(uint64_t ordinal);
   Result<format::ByteRange> position_range(bool sequential);
   Status decode(uint64_t ordinal, format::PostingBlock *block,
                 format::PostingSkip *skip);
   Status load(uint64_t ordinal);
+  float conservative_bound(float boost) const;
   float runtime_bound(const format::PostingBlock &block, float boost) const;
   std::shared_ptr<FtsFieldReader> owner_;
   FtsDictionaryEntry term_;
-  std::unique_ptr<FtsSectionReader> postings_, skips_, lengths_,
-      position_index_, single_positions_;
+  FtsSectionReader postings_, skips_, lengths_, position_index_,
+      single_positions_;
   format::PostingBlock block_;
   std::array<uint32_t, FtsPostingBatch::kCapacity> batch_lengths_{};
   format::PostingSkip skip_;
@@ -205,7 +214,8 @@ class FtsPostingCursor {
   std::optional<FtsPostingBound> bound_cache_;
   uint32_t bound_start_{0};
   float bound_boost_{1.0f};
-  float conservative_max_score_{std::numeric_limits<float>::infinity()};
+  mutable float conservative_boost_{-1.0f};
+  mutable float conservative_max_score_{std::numeric_limits<float>::infinity()};
   Status status_;
 };
 
@@ -249,7 +259,8 @@ class FtsFieldReader : public std::enable_shared_from_this<FtsFieldReader> {
   FtsContainerReader::Pointer container_;
   FtsDictionaryReader::Pointer dictionary_;
   uint32_t field_{0};
-  std::string prefix_;
+  FtsSectionReader::Layout postings_, skips_, lengths_, position_index_,
+      positions_;
   BM25Scorer scorer_;
   std::atomic<bool> bounds_verified_{false};
 };

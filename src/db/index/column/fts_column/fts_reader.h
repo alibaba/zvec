@@ -19,6 +19,7 @@
 #include <vector>
 #include "bm25_scorer.h"
 #include "fts_field.h"
+#include "fts_types.h"
 
 namespace zvec::fts {
 
@@ -67,6 +68,21 @@ class FtsReadPosting {
   virtual Result<Bound> bound(uint32_t target, float boost) = 0;
 };
 
+// Child runs use the parent segment's IDF and average length. Only
+// readers with immutable query statistics opt into this scoring path.
+struct FtsTermTopK {
+  FtsTopK &topk;
+  const IndexFilter *filter;
+  float weight;
+  BM25Params params;
+  float avg_dl;
+
+  void add(uint32_t doc, uint32_t tf, uint32_t length) const {
+    topk.add(doc,
+             BM25Scorer::score_payload(weight, tf, length, params, avg_dl));
+  }
+};
+
 // A term handle binds its exact term identity and the owning generation.
 // Opening independent cursors does not require callers to reconstruct keys.
 class FtsReadTerm {
@@ -74,6 +90,8 @@ class FtsReadTerm {
   using Ptr = std::shared_ptr<FtsReadTerm>;
   virtual ~FtsReadTerm() = default;
   virtual uint64_t df() const = 0;
+  virtual Status collect_topk(const FtsTermTopK &out, uint32_t begin,
+                              uint32_t end) const;
   virtual float max_score(float boost) const = 0;
   virtual Result<FtsReadPosting::Ptr> postings() const = 0;
   virtual Result<FtsReadPosition::Ptr> positions(uint32_t doc) const = 0;
@@ -97,6 +115,9 @@ class FtsSegmentReader {
   virtual bool supports_batches(bool /*filtered*/ = false) const {
     return false;
   }
+  virtual bool supports_term_scan(bool /*filtered*/) const {
+    return false;
+  }
   virtual Result<FtsReadTerm::Ptr> lookup(std::string_view term) const = 0;
   virtual Result<std::vector<FtsReadTerm::Ptr>> lookup_many(
       const std::vector<std::string_view> &terms) const;
@@ -109,7 +130,8 @@ Result<FtsSegmentReader::Ptr> OpenCustomFtsReader(
 
 // Bind an ordinal dictionary entry without materializing its key. Used by
 // streaming rewrite/merge; cursor creation verifies the entry's generation.
-Result<FtsReadTerm::Ptr> OpenCustomFtsTerm(FtsFieldReader::Pointer field,
-                                           FtsDictionaryEntry term);
+Result<FtsReadTerm::Ptr> OpenCustomFtsTerm(
+    FtsFieldReader::Pointer field, FtsDictionaryEntry term,
+    std::shared_ptr<const FtsDictionaryEntry> *key = nullptr);
 
 }  // namespace zvec::fts

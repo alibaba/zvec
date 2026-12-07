@@ -35,18 +35,6 @@
 
 namespace zvec::fts {
 
-/*! Single document in FTS query results.
- *
- *  Note: `doc_id` here is the GLOBAL doc_id */
-struct FtsResult {
-  uint64_t doc_id{0};
-  float score{0.0f};
-
-  bool operator>(const FtsResult &other) const {
-    return score > other.score;
-  }
-};
-
 /*! FTS column indexer
  *  Handles both read (search with BM25 + WAND) and write (insert / flush)
  *  operations on a single FTS column. Mutable writes use RocksDB; queries

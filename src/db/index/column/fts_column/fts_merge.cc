@@ -23,6 +23,9 @@ Status Corrupt() {
 }
 
 Result<int> Compare(const FtsSourceTerm &left, const FtsSourceTerm &right) {
+  if (left.inline_key && right.inline_key) {
+    return left.inline_key->compare(*right.inline_key);
+  }
   const uint64_t common = std::min(left.length, right.length);
   for (uint64_t offset = 0; offset < common;) {
     const size_t count = static_cast<size_t>(

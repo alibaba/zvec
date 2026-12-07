@@ -31,12 +31,16 @@ class FtsPositionsWriter {
       const std::shared_ptr<FtsSpoolWorkspace> &workspace);
   Result<format::ByteRange> append_document(uint32_t tf,
                                             const FtsPositionSource &source);
+  Result<format::ByteRange> append_document(uint32_t tf,
+                                            const uint32_t *positions);
   Result<format::ByteRange> append_block_index(
       const format::PositionIndexBlock &block);
   Status finish(FtsContainerWriter *container, uint32_t field_ordinal);
 
  private:
   FtsPositionsWriter() = default;
+  Result<format::ByteRange> append_document_impl(
+      uint32_t tf, const FtsPositionSource &source, const uint32_t *positions);
   std::unique_ptr<FtsSpool> data_, index_;
   bool finished_{false};
   Status status_;
@@ -56,6 +60,11 @@ class FtsPositionCursor {
   Result<std::optional<uint32_t>> seek_ge(uint32_t target);
 
  private:
+  friend class FtsPostingCursor;
+  static Result<std::unique_ptr<FtsPositionCursor>> Open(
+      const FtsSectionReader::Layout &data,
+      const FtsSectionReader::Layout &index, format::ByteRange document,
+      uint32_t tf);
   struct Record {
     uint32_t first{0};
     uint32_t last{0};
@@ -65,7 +74,7 @@ class FtsPositionCursor {
   FtsPositionCursor() = default;
   Result<Record> record(uint64_t ordinal);
   Status load(uint64_t ordinal);
-  std::unique_ptr<FtsSectionReader> data_, index_;
+  std::optional<FtsSectionReader> data_, index_;
   format::ByteRange document_, directory_;
   uint32_t tf_{0};
   uint64_t block_count_{0};

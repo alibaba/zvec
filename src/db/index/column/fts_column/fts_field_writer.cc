@@ -212,15 +212,7 @@ Status FtsFieldWriter::store_raw(const RawPosting &posting) {
 
 Status FtsFieldWriter::flush_first() {
   if (first_deferred_) {
-    bool emitted = false;
-    auto range = positions_->append_document(
-        1, [&]() -> Result<std::optional<uint32_t>> {
-          if (emitted) {
-            return std::optional<uint32_t>{};
-          }
-          emitted = true;
-          return std::optional<uint32_t>{first_position_};
-        });
+    auto range = positions_->append_document(1, &first_position_);
     if (!range) {
       return range.error();
     }
@@ -268,11 +260,23 @@ Result<FtsFieldWriter::DocumentBlock *> FtsFieldWriter::load_document_block(
 Status FtsFieldWriter::add_posting(uint32_t doc, uint32_t tf,
                                    const FtsPositionSource &source,
                                    std::optional<uint32_t> expected_length) {
+  return add_posting_impl(doc, tf, source, nullptr, expected_length);
+}
+
+Status FtsFieldWriter::add_posting(uint32_t doc, const uint32_t *positions,
+                                   uint32_t tf,
+                                   std::optional<uint32_t> expected_length) {
+  return add_posting_impl(doc, tf, {}, positions, expected_length);
+}
+
+Status FtsFieldWriter::add_posting_impl(
+    uint32_t doc, uint32_t tf, const FtsPositionSource &source,
+    const uint32_t *values, std::optional<uint32_t> expected_length) {
   if (!status_.ok()) {
     return status_;
   }
-  if (!in_term_ || finished_ || doc >= rows_ || tf == 0 || !source ||
-      (df_ != 0 && doc <= last_doc_)) {
+  if (!in_term_ || finished_ || doc >= rows_ || tf == 0 ||
+      (!source && !values) || (df_ != 0 && doc <= last_doc_)) {
     return Invalid();
   }
   auto block = load_document_block(doc);
@@ -296,24 +300,29 @@ Status FtsFieldWriter::add_posting(uint32_t doc, uint32_t tf,
   }
   RawPosting posting{doc, tf, document.length, 0, {}};
   if (df_ == 0 && tf == 1) {
-    auto value = source();
-    if (!value) {
-      return status_ = value.error();
-    }
-    if (!value->has_value()) {
-      return status_ = Invalid();
-    }
-    first_position_ = **value;
-    auto end = source();
-    if (!end) {
-      return status_ = end.error();
-    }
-    if (end->has_value()) {
-      return status_ = Invalid();
+    if (values) {
+      first_position_ = *values;
+    } else {
+      auto value = source();
+      if (!value) {
+        return status_ = value.error();
+      }
+      if (!value->has_value()) {
+        return status_ = Invalid();
+      }
+      first_position_ = **value;
+      auto end = source();
+      if (!end) {
+        return status_ = end.error();
+      }
+      if (end->has_value()) {
+        return status_ = Invalid();
+      }
     }
     first_deferred_ = true;
   } else {
-    auto positions = positions_->append_document(tf, source);
+    auto positions = values ? positions_->append_document(tf, values)
+                            : positions_->append_document(tf, source);
     if (!positions) {
       return status_ = positions.error();
     }

@@ -255,7 +255,7 @@ TEST(FtsFormatTest, RunDomainHasRequiredFeatureMappingAndRecord) {
       golden.update(std::string_view(*encoded).substr(0, encoded->size() - 32))
           .ok());
   EXPECT_EQ(Hex(golden.digest()),
-            "0ece9c73e577f72a8450234e86848f88ff81fcc7a069d3708c7c6aea40212105");
+            "1695aa237166500fd05d433916c5c45ea691ef0beeb3f4ef8d09ea0b5c9ee678");
 
   auto rehash = [](std::string bytes) {
     Sha256 hash;
@@ -266,10 +266,13 @@ TEST(FtsFormatTest, RunDomainHasRequiredFeatureMappingAndRecord) {
   };
   const auto body = encoded->substr(0, 140);
   auto old_header = body;
-  old_header[8] = 1;  // Development format with SHA-256 page checksums.
-  old_header[32] = 1;
-  EXPECT_EQ(DecodeMetadata(rehash(old_header)).error().code(),
-            StatusCode::NOT_SUPPORTED);
+  // These development layouts have different checksums, posting codecs or
+  // term directories. Never interpret them as the compact-leaf format.
+  for (char old_version : {1, 2, 3}) {
+    old_header[8] = old_header[32] = old_version;
+    EXPECT_EQ(DecodeMetadata(rehash(old_header)).error().code(),
+              StatusCode::NOT_SUPPORTED);
+  }
   auto extended_header = body;
   extended_header[12] = 1;  // Future minor version.
   extended_header[36] = 44;
@@ -334,7 +337,7 @@ TEST(FtsFormatTest, PostingGoldenAndMalformedPayloads) {
   block.tfs = {{1, 2}};
   const auto packed = EncodePostings(block, PostingEncoding::kPacked);
   ASSERT_TRUE(packed);
-  EXPECT_EQ(*packed, std::string("\x03\0\0\0\x02\x01\x02\0\x08\x02", 10));
+  EXPECT_EQ(*packed, std::string("\x03\0\0\0\x01\x01\x02\0\x02\x02", 10));
   auto bad = *packed;
   bad[8] |= 1;  // first gap must be zero
   EXPECT_FALSE(DecodePostings(bad, PostingEncoding::kPacked));
@@ -356,14 +359,19 @@ TEST(FtsFormatTest, PositionsPreserveZeroDuplicatesAndUint32Maximum) {
   block.values = {{0, 0, 127, 128, UINT32_MAX}};
   auto bytes = EncodePositions(block);
   ASSERT_TRUE(bytes);
-  auto decoded = DecodePositions(*bytes);
+  EXPECT_EQ(bytes->size(), 9u);
+  EXPECT_FALSE(DecodePositions(*bytes, 0));
+  EXPECT_FALSE(DecodePositions(*bytes, 129));
+  EXPECT_FALSE(DecodePositions(*bytes, block.count - 1));
+  EXPECT_FALSE(DecodePositions(*bytes, block.count + 1));
+  auto decoded = DecodePositions(*bytes, block.count);
   ASSERT_TRUE(decoded);
   EXPECT_EQ(decoded->count, block.count);
   EXPECT_EQ(decoded->values, block.values);
   block.values[4] = 0;
   EXPECT_FALSE(EncodePositions(block));
   bytes->back() = 0x10;  // final gap now exceeds uint32
-  EXPECT_FALSE(DecodePositions(*bytes));
+  EXPECT_FALSE(DecodePositions(*bytes, block.count));
 }
 
 TEST(FtsFormatTest, DocumentLengthsDistinguishMissingAndZeroTokenRows) {
@@ -460,6 +468,7 @@ TEST(FtsFormatTest, SingletonMetadataTagsPreserveDocTfAndPositionZero) {
   term.max_score = 1.5f;
   auto encoded = EncodeTermMetadata(term);
   ASSERT_TRUE(encoded);
+  EXPECT_EQ(encoded->size(), 11u);  // tag, score, five-byte doc, position
   auto decoded = DecodeTermMetadata(*encoded);
   ASSERT_TRUE(decoded);
   EXPECT_EQ(decoded->posting_tag, PostingTag::kInline);
@@ -478,6 +487,42 @@ TEST(FtsFormatTest, SingletonMetadataTagsPreserveDocTfAndPositionZero) {
   EXPECT_FALSE(EncodeTermMetadata(term));
 }
 
+TEST(FtsFormatTest, CompactTermRecordsHaveStrictBoundaries) {
+  TermMetadata term;
+  term.document_frequency = term.total_frequency = term.inline_tf = 1;
+  auto encoded = EncodeTermMetadata(term);
+  ASSERT_TRUE(encoded);
+  EXPECT_EQ(encoded->size(), 7u);
+  for (size_t size = 0; size < encoded->size(); ++size) {
+    EXPECT_FALSE(
+        DecodeTermMetadata(std::string_view(*encoded).substr(0, size)));
+  }
+  EXPECT_FALSE(DecodeTermMetadata(*encoded + "x"));
+  auto invalid = *encoded;
+  invalid[0] = 9;
+  EXPECT_EQ(DecodeTermMetadata(invalid).error().code(),
+            StatusCode::NOT_SUPPORTED);
+  invalid.resize(5);
+  invalid[0] = 1;
+  AppendVarint(uint64_t{1} << 32, &invalid);
+  AppendVarint(1, &invalid);
+  EXPECT_FALSE(DecodeTermMetadata(invalid));
+  term.posting_tag = PostingTag::kPacked;
+  term.position_tag = PositionTag::kExternal;
+  term.document_frequency = UINT32_MAX;
+  term.total_frequency = uint64_t{UINT32_MAX} * UINT32_MAX;
+  term.inline_tf = 0;
+  term.postings = term.skips = term.positions =
+      term.position_index = {uint64_t{1} << 50, uint64_t{1} << 50};
+  encoded = EncodeTermMetadata(term);
+  ASSERT_TRUE(encoded);
+  auto decoded = DecodeTermMetadata(*encoded);
+  ASSERT_TRUE(decoded);
+  EXPECT_EQ(decoded->total_frequency, term.total_frequency);
+  EXPECT_EQ(decoded->position_index.offset, term.position_index.offset);
+  EXPECT_EQ(decoded->position_index.length, term.position_index.length);
+}
+
 TEST(FtsFormatTest, PackedBlockThresholdsAndWidths) {
   for (uint32_t count : {1u, 2u, 127u, 128u}) {
     for (unsigned width = 0; width <= 32; ++width) {
@@ -489,7 +534,12 @@ TEST(FtsFormatTest, PackedBlockThresholdsAndWidths) {
       }
       auto bytes = EncodePostings(block, PostingEncoding::kPacked);
       ASSERT_TRUE(bytes);
-      const auto actual = DecodePostings(*bytes, PostingEncoding::kPacked);
+      // Views into either mmap or BufferPool can start at an arbitrary byte.
+      const std::string unaligned = "x" + *bytes;
+      auto wire = std::string_view(unaligned).substr(1);
+      const auto actual = DecodePostings(wire, PostingEncoding::kPacked);
+      EXPECT_FALSE(DecodePostings(wire.substr(0, wire.size() - 1),
+                                  PostingEncoding::kPacked));
       ASSERT_TRUE(actual);
       EXPECT_EQ(actual->docs, block.docs);
       EXPECT_EQ(actual->tfs, block.tfs);
@@ -539,7 +589,7 @@ TEST(FtsFormatTest, MetadataAndFullBlockGoldenBytes) {
   std::copy(encoded->end() - 32, encoded->end(), checksum.begin());
   // Independently generated with Python struct.pack and hashlib.
   EXPECT_EQ(Hex(checksum),
-            "2209736e8ee914064e82953c83d287b1a2582d52c3df034d3ba3a3541f9456b8");
+            "3dc4723f091bffe36eabc978e492510cbd5c422d2407e65c229b466849294954");
 
   PostingBlock block;
   block.count = 128;
@@ -549,8 +599,9 @@ TEST(FtsFormatTest, MetadataAndFullBlockGoldenBytes) {
   }
   auto packed = EncodePostings(block, PostingEncoding::kPacked);
   ASSERT_TRUE(packed);
-  const std::string header("\0\0\0\0\x01\0\x80\x01", 8);
-  EXPECT_EQ(*packed, header + std::string("\xfe", 1) + std::string(15, '\xff'));
+  const std::string header("\0\0\0\0\0\0\x80\x01", 8);
+  EXPECT_EQ(*packed,
+            header);  // Consecutive DocIDs and unit TF need no payload.
 }
 
 TEST(FtsFormatTest, PositionDirectoryUsesDualByteCheckpoints) {

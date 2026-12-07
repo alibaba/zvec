@@ -43,6 +43,8 @@ struct FtsSourceTerm {
   uint64_t length{0};
   FtsTermSource bytes;
   FtsReadTerm::Ptr reader;
+  // Borrowed from the immutable key retained by bytes for this head.
+  std::optional<std::string_view> inline_key{};
 };
 
 class FtsSourceTerms {

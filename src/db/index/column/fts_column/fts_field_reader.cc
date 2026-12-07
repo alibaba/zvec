@@ -104,33 +104,34 @@ Result<FtsFieldReader::Pointer> FtsFieldReader::Open(
         Status::InvalidArgument("Invalid FTS field reader arguments"));
   }
   const auto prefix = "field." + std::to_string(field) + ".";
-  for (const char *name :
-       {"postings", "skips", "positions", "position_index"}) {
-    auto section = FtsSectionReader::Open(container, prefix + name);
-    if (!section) {
-      return tl::make_unexpected(section.error());
+  Pointer reader(new FtsFieldReader(params));
+  const std::pair<FtsSectionReader::Layout *, const char *> sections[] = {
+      {&reader->postings_, "postings"},
+      {&reader->skips_, "skips"},
+      {&reader->positions_, "positions"},
+      {&reader->position_index_, "position_index"},
+      {&reader->lengths_, "doclen"}};
+  for (const auto &[layout, name] : sections) {
+    auto resolved = FtsSectionReader::Resolve(container, prefix + name);
+    if (!resolved) {
+      return tl::make_unexpected(resolved.error());
     }
-  }
-  auto lengths = FtsSectionReader::Open(container, prefix + "doclen");
-  if (!lengths) {
-    return tl::make_unexpected(lengths.error());
+    *layout = std::move(*resolved);
   }
   const uint64_t rows = container->metadata().row_count;
   const uint64_t tail = rows % 128;
   const uint64_t expected = rows / 128 * kFullLengthBlockBytes +
                             (tail == 0 ? 0 : 4 + (tail + 7) / 8 + tail * 4);
-  if ((*lengths)->size() != expected) {
+  if (reader->lengths_.size() != expected) {
     return tl::make_unexpected(Corrupt());
   }
   auto dictionary = FtsDictionaryReader::Open(container, field);
   if (!dictionary) {
     return tl::make_unexpected(dictionary.error());
   }
-  Pointer reader(new FtsFieldReader(params));
   reader->container_ = std::move(container);
   reader->dictionary_ = std::move(*dictionary);
   reader->field_ = field;
-  reader->prefix_ = prefix;
   reader->scorer_.update_stats(reader->metadata().scoring_document_count,
                                reader->metadata().total_tokens);
   return reader;
@@ -149,29 +150,20 @@ Result<FtsDictionaryEntry> FtsFieldReader::term_at(uint64_t ordinal) {
 }
 
 Result<FtsDocumentLength> FtsFieldReader::document(uint32_t row) {
-  auto lengths = FtsSectionReader::Open(container_, prefix_ + "doclen");
-  if (!lengths) {
-    return tl::make_unexpected(lengths.error());
-  }
+  FtsSectionReader lengths(lengths_);
   format::DocLengthBlockView block;
   uint64_t loaded = UINT64_MAX;
-  return ReadLength(lengths->get(), row, container_->metadata().row_count,
-                    &block, &loaded);
+  return ReadLength(&lengths, row, row_count(), &block, &loaded);
 }
 
 Result<std::unique_ptr<FtsDocumentReader>> FtsFieldReader::documents() {
-  auto lengths = FtsSectionReader::Open(container_, prefix_ + "doclen");
-  if (!lengths) {
-    return tl::make_unexpected(lengths.error());
-  }
-  auto reader = std::make_unique<FtsDocumentReader>();
+  std::unique_ptr<FtsDocumentReader> reader(new FtsDocumentReader(lengths_));
   reader->rows_ = row_count();
-  reader->lengths_ = std::move(*lengths);
   return reader;
 }
 
 Result<FtsDocumentLength> FtsDocumentReader::at(uint32_t row) {
-  return ReadLength(lengths_.get(), row, rows_, &block_, &loaded_);
+  return ReadLength(&lengths_, row, rows_, &block_, &loaded_);
 }
 
 float FtsFieldReader::score(uint64_t df, uint32_t tf, uint32_t length,
@@ -258,26 +250,20 @@ Result<std::unique_ptr<FtsPostingCursor>> FtsFieldReader::postings(
        (meta.postings.length > 1288 || meta.position_index.length > 1376))) {
     return tl::make_unexpected(Corrupt());
   }
-  std::unique_ptr<FtsPostingCursor> cursor(new FtsPostingCursor);
-  cursor->owner_ = shared_from_this();
+  std::unique_ptr<FtsPostingCursor> cursor(
+      new FtsPostingCursor(shared_from_this()));
   cursor->term_ = term;
   cursor->block_count_ = blocks;
-  cursor->conservative_max_score_ =
-      ConservativeFtsTermScore(scorer_, meta.document_frequency, 1.0f);
-  const std::pair<std::unique_ptr<FtsSectionReader> *, const char *>
-      sections[] = {{&cursor->postings_, "postings"},
-                    {&cursor->skips_, "skips"},
-                    {&cursor->lengths_, "doclen"},
-                    {&cursor->position_index_, "position_index"}};
-  for (const auto &section : sections) {
-    auto opened = FtsSectionReader::Open(container_, prefix_ + section.second);
-    if (!opened) {
-      return tl::make_unexpected(opened.error());
-    }
-    *section.first = std::move(*opened);
-  }
   return cursor;
 }
+
+FtsPostingCursor::FtsPostingCursor(std::shared_ptr<FtsFieldReader> field)
+    : owner_(std::move(field)),
+      postings_(owner_->postings_),
+      skips_(owner_->skips_),
+      lengths_(owner_->lengths_),
+      position_index_(owner_->position_index_),
+      single_positions_(owner_->positions_) {}
 
 Result<format::PostingSkip> FtsPostingCursor::skip(uint64_t ordinal) {
   const auto &term = term_.metadata();
@@ -291,8 +277,8 @@ Result<format::PostingSkip> FtsPostingCursor::skip(uint64_t ordinal) {
     return skip_;
   }
   auto bytes =
-      skips_->read(term.skips.offset + ordinal * format::kPostingSkipBytes,
-                   format::kPostingSkipBytes);
+      skips_.read(term.skips.offset + ordinal * format::kPostingSkipBytes,
+                  format::kPostingSkipBytes);
   if (!bytes) {
     return tl::make_unexpected(bytes.error());
   }
@@ -361,8 +347,8 @@ Status FtsPostingCursor::decode(uint64_t ordinal, format::PostingBlock *block,
       current.postings = term.postings;
       current.position_index = term.position_index;
     }
-    auto bytes = postings_->read(current.postings.offset,
-                                 static_cast<size_t>(current.postings.length));
+    auto bytes = postings_.read(current.postings.offset,
+                                static_cast<size_t>(current.postings.length));
     if (!bytes) {
       return bytes.error();
     }
@@ -523,7 +509,7 @@ Result<FtsPostingBatch> FtsPostingCursor::next_batch() {
     // Sorted posting IDs let us consume this validated length view before
     // loading another block, which may replace the reader's borrowed bytes.
     if (length_block_ordinal_ != ordinal) {
-      status_ = LoadLengthBlock(lengths_.get(), ordinal, rows, &length_block_,
+      status_ = LoadLengthBlock(&lengths_, ordinal, rows, &length_block_,
                                 &length_block_ordinal_);
       if (!status_.ok()) {
         return tl::make_unexpected(status_);
@@ -554,7 +540,7 @@ Result<uint32_t> FtsPostingCursor::doc_length() {
     return tl::make_unexpected(
         Status::FailedPrecondition("FTS posting cursor has no document"));
   }
-  auto length = ReadLength(lengths_.get(), block_.docs[within_],
+  auto length = ReadLength(&lengths_, block_.docs[within_],
                            owner_->container_->metadata().row_count,
                            &length_block_, &length_block_ordinal_);
   if (!length) {
@@ -573,7 +559,7 @@ Result<format::ByteRange> FtsPostingCursor::position_range(bool sequential) {
   }
   if (sequential) {
     if (position_offsets_block_ != block_ordinal_) {
-      auto bytes = position_index_->read(
+      auto bytes = position_index_.read(
           skip_.position_index.offset,
           static_cast<size_t>(skip_.position_index.length));
       if (!bytes) {
@@ -603,8 +589,8 @@ Result<format::ByteRange> FtsPostingCursor::position_range(bool sequential) {
                              offsets[within_ + 1] - offsets[within_]};
   }
   auto bytes =
-      position_index_->read(skip_.position_index.offset,
-                            static_cast<size_t>(skip_.position_index.length));
+      position_index_.read(skip_.position_index.offset,
+                           static_cast<size_t>(skip_.position_index.length));
   if (!bytes) {
     return tl::make_unexpected(bytes.error());
   }
@@ -644,32 +630,22 @@ Result<std::unique_ptr<FtsPositionCursor>> FtsPostingCursor::positions(
   if (block_.tfs[within_] == 1) {
     // Merge visits consecutive documents in the same position section. Keep
     // one read window on the posting cursor and return an independent value.
-    if (range->length < 5 || range->length > 9) {
+    if (range->length == 0 || range->length > 5) {
       return tl::make_unexpected(status_ = Corrupt());
     }
-    if (!single_positions_) {
-      auto section = FtsSectionReader::Open(
-          owner_->container_,
-          "field." + std::to_string(owner_->field_) + ".positions");
-      if (!section) {
-        return tl::make_unexpected(status_ = section.error());
-      }
-      single_positions_ = std::move(*section);
-    }
-    auto bytes = single_positions_->read(range->offset,
-                                         static_cast<size_t>(range->length));
+    auto bytes = single_positions_.read(range->offset,
+                                        static_cast<size_t>(range->length));
     if (!bytes) {
       return tl::make_unexpected(status_ = bytes.error());
     }
-    auto positions = format::DecodePositions(*bytes);
-    if (!positions || positions->count != 1) {
-      return tl::make_unexpected(status_ =
-                                     positions ? Corrupt() : positions.error());
+    auto positions = format::DecodePositions(*bytes, 1);
+    if (!positions) {
+      return tl::make_unexpected(status_ = positions.error());
     }
     return FtsPositionCursor::Inline(owner_->container_, positions->values[0]);
   }
-  auto cursor = FtsPositionCursor::Open(owner_->container_, owner_->field_,
-                                        *range, block_.tfs[within_]);
+  auto cursor = FtsPositionCursor::Open(
+      owner_->positions_, owner_->position_index_, *range, block_.tfs[within_]);
   if (!cursor) {
     return tl::make_unexpected(status_ = cursor.error());
   }
@@ -677,16 +653,23 @@ Result<std::unique_ptr<FtsPositionCursor>> FtsPostingCursor::positions(
 }
 
 void FtsPostingCursor::release_position_windows() {
-  if (position_index_) {
-    position_index_->release_window();
-  }
-  if (single_positions_) {
-    single_positions_->release_window();
-  }
+  position_index_.release_window();
+  single_positions_.release_window();
 }
 
 uint32_t FtsPostingCursor::block_last_doc() const {
   return started_ && !eof_ ? skip_.last_doc : UINT32_MAX;
+}
+
+float FtsPostingCursor::conservative_bound(float boost) const {
+  // Sequential batch scans never probe block bounds. Compute the term ceiling
+  // only when requested and reuse it for later blocks of the same cursor.
+  if (boost != conservative_boost_) {
+    conservative_max_score_ = ConservativeFtsTermScore(
+        owner_->scorer_, term_.metadata().document_frequency, boost);
+    conservative_boost_ = boost;
+  }
+  return conservative_max_score_;
 }
 
 float FtsPostingCursor::runtime_bound(const format::PostingBlock &block,
@@ -696,9 +679,7 @@ float FtsPostingCursor::runtime_bound(const format::PostingBlock &block,
   // shortest possible length, using the same FP32 operations as scoring.
   const auto df = term_.metadata().document_frequency;
   const auto &scorer = owner_->scorer_;
-  const float maximum = boost == 1.0f
-                            ? conservative_max_score_
-                            : ConservativeFtsTermScore(scorer, df, boost);
+  const float maximum = conservative_bound(boost);
   if (!std::isfinite(maximum) || !SupportsFiniteBounds()) {
     return std::numeric_limits<float>::infinity();
   }
@@ -770,10 +751,7 @@ Result<FtsPostingBound> FtsPostingCursor::bound(uint32_t target, float boost) {
       // A matching scorer identity cannot prove the stored bound is high
       // enough. Use the scorer's term ceiling until traversal decodes this
       // block; a shallow BMW probe then reads only skip records.
-      result.score = boost == 1.0f
-                         ? conservative_max_score_
-                         : ConservativeFtsTermScore(
-                               owner_->scorer_, term.document_frequency, boost);
+      result.score = conservative_bound(boost);
     }
   }
   if (ordinal == block_count_ || target > result.last_doc) {
@@ -900,15 +878,12 @@ Status FtsFieldReader::verify(
       return Corrupt();
     }
   }
-  auto lengths = FtsSectionReader::Open(container_, prefix_ + "doclen");
-  if (!lengths) {
-    return lengths.error();
-  }
+  FtsSectionReader lengths(lengths_);
   format::DocLengthBlockView block;
   uint64_t loaded = UINT64_MAX, present = 0, tokens = 0;
   for (uint64_t row = 0; row < rows; ++row) {
-    auto length = ReadLength(lengths->get(), static_cast<uint32_t>(row), rows,
-                             &block, &loaded);
+    auto length =
+        ReadLength(&lengths, static_cast<uint32_t>(row), rows, &block, &loaded);
     if (!length) {
       return length.error();
     }

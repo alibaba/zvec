@@ -120,9 +120,9 @@ struct SectionMetadata {
 };
 
 constexpr uint64_t kRunLocalDocids = 1;
-// Container v2 uses a flat CRC32C table. Earlier development containers
-// used a different checksum layout and cannot be opened with this reader.
-constexpr uint32_t kContainerVersion = 2;
+// Container v4 embeds compact term statistics in dictionary leaves and keeps
+// the flat CRC32C table. Earlier development layouts are incompatible.
+constexpr uint32_t kContainerVersion = 4;
 
 // Container-local metadata, NOT a collection manifest or commit marker.
 // Sealed fields use parent-segment-local DocIDs, legacy_compatible statistics,
@@ -147,9 +147,9 @@ struct Metadata {
 
 constexpr size_t kMetadataBudget = 1024 * 1024;
 constexpr size_t kMaxFields = kMaxScalarFieldSize;
-inline constexpr std::array<std::string_view, 8> kFieldSections{
-    "doclen",         "postings", "skips",      "positions",
-    "position_index", "terms",    "term_index", "term_meta"};
+inline constexpr std::array<std::string_view, 7> kFieldSections{
+    "doclen",         "postings", "skips",     "positions",
+    "position_index", "terms",    "term_index"};
 constexpr size_t kMaxSections = kMaxFields * kFieldSections.size();
 
 // Metadata carries its own SHA-256. Unknown optional records are skipped by
@@ -223,7 +223,8 @@ Result<std::string> EncodePostings(const PostingBlock &block,
 Result<PostingBlock> DecodePostings(std::string_view bytes,
                                     PostingEncoding encoding);
 Result<std::string> EncodePositions(const PositionBlock &block);
-Result<PositionBlock> DecodePositions(std::string_view bytes);
+// Position counts come from the posting TF or long-document subblock record.
+Result<PositionBlock> DecodePositions(std::string_view bytes, uint32_t count);
 Result<std::string> EncodeDocLengths(const DocLengthBlock &block);
 Result<DocLengthBlock> DecodeDocLengths(std::string_view bytes);
 
@@ -297,9 +298,9 @@ struct TermMetadata {
   ByteRange position_index;
 };
 
-// This is a fixed 112-byte record; explicit tags distinguish inline values
-// from external ranges. External ranges still need section-bound validation.
-constexpr size_t kTermMetadataBytes = 112;
+// One tag, binary32 score, and at most ten unsigned 64-bit varints.
+// External references still require section-bound validation.
+constexpr size_t kMaxTermMetadataBytes = 105;
 Result<std::string> EncodeTermMetadata(const TermMetadata &term);
 Result<TermMetadata> DecodeTermMetadata(std::string_view bytes);
 

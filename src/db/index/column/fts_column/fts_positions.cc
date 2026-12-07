@@ -45,10 +45,20 @@ Result<std::unique_ptr<FtsPositionsWriter>> FtsPositionsWriter::Create(
 
 Result<format::ByteRange> FtsPositionsWriter::append_document(
     uint32_t tf, const FtsPositionSource &source) {
+  return append_document_impl(tf, source, nullptr);
+}
+
+Result<format::ByteRange> FtsPositionsWriter::append_document(
+    uint32_t tf, const uint32_t *positions) {
+  return append_document_impl(tf, {}, positions);
+}
+
+Result<format::ByteRange> FtsPositionsWriter::append_document_impl(
+    uint32_t tf, const FtsPositionSource &source, const uint32_t *positions) {
   if (!status_.ok()) {
     return tl::make_unexpected(status_);
   }
-  if (finished_ || tf == 0 || !source) {
+  if (finished_ || tf == 0 || (!source && !positions)) {
     return tl::make_unexpected(
         Status::InvalidArgument("Invalid FTS position input/state"));
   }
@@ -68,19 +78,27 @@ Result<format::ByteRange> FtsPositionsWriter::append_document(
   while (status_.ok() && emitted < tf) {
     format::PositionBlock block;
     block.count = static_cast<uint32_t>(std::min<uint64_t>(128, tf - emitted));
-    for (uint32_t i = 0; i < block.count; ++i) {
-      auto value = source();
-      if (!value) {
-        return tl::make_unexpected(status_ = value.error());
+    if (positions) {
+      std::copy_n(positions + emitted, block.count, block.values.begin());
+    } else {
+      for (uint32_t i = 0; i < block.count; ++i) {
+        auto value = source();
+        if (!value) {
+          return tl::make_unexpected(status_ = value.error());
+        }
+        if (!value->has_value()) {
+          return tl::make_unexpected(status_ = Status::InvalidArgument(
+                                         "FTS position input count mismatch"));
+        }
+        block.values[i] = **value;
       }
-      if (!value->has_value() ||
-          ((emitted != 0 || i != 0) && **value < previous)) {
-        return tl::make_unexpected(
-            status_ = Status::InvalidArgument(
-                "FTS position input count/order mismatch"));
-      }
-      block.values[i] = previous = **value;
     }
+    // The codec validates order inside each block.
+    if (emitted != 0 && block.values[0] < previous) {
+      return tl::make_unexpected(status_ = Status::InvalidArgument(
+                                     "FTS position input order mismatch"));
+    }
+    previous = block.values[block.count - 1];
     auto encoded = format::EncodePositions(block);
     if (!encoded) {
       return tl::make_unexpected(status_ = encoded.error());
@@ -102,13 +120,15 @@ Result<format::ByteRange> FtsPositionsWriter::append_document(
   if (!status_.ok()) {
     return tl::make_unexpected(status_);
   }
-  auto end = source();
-  if (!end) {
-    return tl::make_unexpected(status_ = end.error());
-  }
-  if (end->has_value()) {
-    return tl::make_unexpected(
-        status_ = Status::InvalidArgument("FTS positions exceed declared TF"));
+  if (!positions) {
+    auto end = source();
+    if (!end) {
+      return tl::make_unexpected(status_ = end.error());
+    }
+    if (end->has_value()) {
+      return tl::make_unexpected(status_ = Status::InvalidArgument(
+                                     "FTS positions exceed declared TF"));
+    }
   }
   return format::ByteRange{start, data_->size() - start};
 }
@@ -161,31 +181,36 @@ Result<std::unique_ptr<FtsPositionCursor>> FtsPositionCursor::Open(
         Status::InvalidArgument("Invalid FTS position cursor arguments"));
   }
   const auto prefix = "field." + std::to_string(field_ordinal) + ".";
-  auto data = FtsSectionReader::Open(container, prefix + "positions");
+  auto data = FtsSectionReader::Resolve(container, prefix + "positions");
   if (!data) {
     return tl::make_unexpected(data.error());
   }
-  auto index = FtsSectionReader::Open(container, prefix + "position_index");
+  auto index = FtsSectionReader::Resolve(container, prefix + "position_index");
   if (!index) {
     return tl::make_unexpected(index.error());
   }
-  if (document.length < (tf <= 128 ? 4 + tf : kHeaderBytes + 5) ||
-      !format::ValidRange(document.offset, document.length, (*data)->size())) {
+  return Open(*data, *index, document, tf);
+}
+
+Result<std::unique_ptr<FtsPositionCursor>> FtsPositionCursor::Open(
+    const FtsSectionReader::Layout &data, const FtsSectionReader::Layout &index,
+    format::ByteRange document, uint32_t tf) {
+  // Each delta takes one to five bytes. Long documents also have a seek header.
+  const uint64_t header_bytes = tf <= 128 ? 0 : kHeaderBytes;
+  if (tf == 0 || document.length < header_bytes + tf ||
+      document.length > header_bytes + uint64_t{5} * tf ||
+      !format::ValidRange(document.offset, document.length, data.size())) {
     return tl::make_unexpected(Corrupt());
   }
+  std::unique_ptr<FtsPositionCursor> cursor(new FtsPositionCursor);
+  cursor->data_.emplace(data);
+  cursor->document_ = document;
+  cursor->tf_ = tf;
   if (tf <= 128) {
-    if (document.length > 4 + tf * 5) {
-      return tl::make_unexpected(Corrupt());
-    }
-    std::unique_ptr<FtsPositionCursor> cursor(new FtsPositionCursor);
-    cursor->data_ = std::move(*data);
-    cursor->index_ = std::move(*index);
-    cursor->document_ = document;
-    cursor->tf_ = tf;
     cursor->block_count_ = 1;
     return cursor;
   }
-  auto header = (*data)->read(document.offset, kHeaderBytes);
+  auto header = cursor->data_->read(document.offset, kHeaderBytes);
   if (!header) {
     return tl::make_unexpected(header.error());
   }
@@ -206,16 +231,11 @@ Result<std::unique_ptr<FtsPositionCursor>> FtsPositionCursor::Open(
   }
   const uint64_t blocks = (static_cast<uint64_t>(tf) + 127) / 128;
   if (!decoder.done() || directory.length != blocks * kRecordBytes ||
-      !format::ValidRange(directory.offset, directory.length,
-                          (*index)->size())) {
+      !format::ValidRange(directory.offset, directory.length, index.size())) {
     return tl::make_unexpected(Corrupt());
   }
-  std::unique_ptr<FtsPositionCursor> cursor(new FtsPositionCursor);
-  cursor->data_ = std::move(*data);
-  cursor->index_ = std::move(*index);
-  cursor->document_ = document;
+  cursor->index_.emplace(index);
   cursor->directory_ = directory;
-  cursor->tf_ = tf;
   cursor->block_count_ = blocks;
   return cursor;
 }
@@ -242,8 +262,8 @@ Result<FtsPositionCursor::Record> FtsPositionCursor::record(uint64_t ordinal) {
   record.bytes.length = decoder.u64();
   if (!decoder.done() || record.first > record.last ||
       record.count != std::min<uint64_t>(128, tf_ - ordinal * 128) ||
-      record.bytes.length < 4 + record.count ||
-      record.bytes.length > 4 + record.count * 5 ||
+      record.bytes.length < record.count ||
+      record.bytes.length > record.count * 5 ||
       record.bytes.offset < document_.offset + kHeaderBytes ||
       !format::ValidRange(record.bytes.offset - document_.offset,
                           record.bytes.length, document_.length) ||
@@ -264,11 +284,11 @@ Status FtsPositionCursor::load(uint64_t ordinal) {
     if (!bytes) {
       return bytes.error();
     }
-    auto decoded = format::DecodePositions(*bytes);
+    auto decoded = format::DecodePositions(*bytes, tf_);
     if (!decoded) {
       return decoded.error();
     }
-    if (ordinal != 0 || decoded->count != tf_) {
+    if (ordinal != 0) {
       return Corrupt();
     }
     block_ = *decoded;
@@ -296,12 +316,11 @@ Status FtsPositionCursor::load(uint64_t ordinal) {
   if (!bytes) {
     return bytes.error();
   }
-  auto decoded = format::DecodePositions(*bytes);
+  auto decoded = format::DecodePositions(*bytes, current->count);
   if (!decoded) {
     return decoded.error();
   }
-  if (decoded->count != current->count ||
-      decoded->values[0] != current->first ||
+  if (decoded->values[0] != current->first ||
       decoded->values[decoded->count - 1] != current->last) {
     return Corrupt();
   }

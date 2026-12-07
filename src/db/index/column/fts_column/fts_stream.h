@@ -39,7 +39,8 @@ struct FtsSpoolStats {
 class FtsSpoolWorkspace {
  public:
   static Result<std::shared_ptr<FtsSpoolWorkspace>> Create(
-      const std::string &parent, uint64_t bytes, uint32_t files);
+      const std::string &parent, uint64_t bytes, uint32_t files,
+      size_t memory_bytes = 16u << 20);
   const std::string &directory() const;
   static Result<uint64_t> AvailableBytes(const std::string &directory);
   const FtsSpoolStats &stats() const {
@@ -48,11 +49,12 @@ class FtsSpoolWorkspace {
 
  private:
   FtsSpoolWorkspace(std::shared_ptr<FtsTempDirectory> directory, uint64_t bytes,
-                    uint32_t files)
+                    uint32_t files, size_t memory_bytes)
       : owner_(std::move(directory)),
         limit_(bytes),
         bytes_left_(bytes),
-        files_left_(files) {}
+        files_left_(files),
+        memory_left_(memory_bytes) {}
   friend class FtsSpool;
   friend class FtsContainerWriter;
   bool take(uint64_t bytes) {
@@ -69,6 +71,8 @@ class FtsSpoolWorkspace {
   FtsSpoolStats stats_;
   uint64_t bytes_left_;
   uint32_t files_left_;
+  // All streams in one job share this allowance, including growth overlap.
+  size_t memory_left_;
   uint64_t next_file_{0};
   std::array<FtsSpool *, 16> open_streams_{};
 };
@@ -96,7 +100,9 @@ class FtsSpool {
       : workspace_(std::move(workspace)) {}
   Status spill();
   Status open_backing(bool create);
-  std::string memory_;
+  bool reserve_memory(uint64_t required);
+  std::unique_ptr<char[]> memory_;
+  size_t capacity_{0};
   Status seek(uint64_t offset, bool writing);
   std::FILE *file_{nullptr};
   std::shared_ptr<FtsSpoolWorkspace> workspace_;
@@ -113,10 +119,27 @@ class FtsSpool {
 // cursors never share mutable state, but can share backend pages.
 class FtsSectionReader {
  public:
+  // Resolved once per immutable field generation. A cursor copies the layout
+  // (which pins the generation) and owns its own mutable read window.
+  class Layout {
+   public:
+    uint64_t size() const {
+      return section_->metadata->length;
+    }
+
+   private:
+    friend class FtsSectionReader;
+    FtsContainerReader::Pointer owner_;
+    const FtsContainerReader::Section *section_{nullptr};
+    uint64_t granule_{0};
+  };
+  static Result<Layout> Resolve(FtsContainerReader::Pointer container,
+                                const std::string &section);
+  explicit FtsSectionReader(Layout layout) : layout_(std::move(layout)) {}
   static Result<std::unique_ptr<FtsSectionReader>> Open(
       FtsContainerReader::Pointer container, const std::string &section);
   uint64_t size() const {
-    return size_;
+    return layout_.size();
   }
   void release_window() {
     cache_ = {};
@@ -136,15 +159,10 @@ class FtsSectionReader {
   }
 
  private:
-  FtsSectionReader() = default;
   Result<std::string_view> refill(uint64_t offset, size_t length);
-  FtsContainerReader::Pointer owner_;
-  std::string name_;
-  uint64_t size_{0};
+  Layout layout_;
   uint64_t cache_start_{0};
   FtsReadRange cache_;
-  uint64_t window_granule_{0};
-  uint64_t section_page_offset_{0};
 };
 
 }  // namespace zvec::fts

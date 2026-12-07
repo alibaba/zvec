@@ -20,10 +20,10 @@
 #include "fts_utils.h"
 
 namespace zvec::fts {
-namespace {
 
-float ScorePayload(float weight, uint32_t term_freq, uint32_t doc_len,
-                   BM25Params params, float avg_dl) {
+float BM25Scorer::score_payload(float weight, uint32_t term_freq,
+                                uint32_t doc_len, BM25Params params,
+                                float avg_dl) {
   const float tf = static_cast<float>(term_freq);
   const float doc_length = static_cast<float>(doc_len);
   const float tf_norm =
@@ -32,7 +32,6 @@ float ScorePayload(float weight, uint32_t term_freq, uint32_t doc_len,
   return weight * tf_norm;
 }
 
-}  // namespace
 
 // ============================================================
 // BM25Scorer implementation
@@ -162,8 +161,8 @@ float BM25Scorer::score_with_idf(float idf_value, uint32_t term_freq,
     return 0.0f;
   }
 
-  return ScorePayload(boost * idf_value, term_freq, doc_len, params_,
-                      snap.avg_doc_len());
+  return score_payload(boost * idf_value, term_freq, doc_len, params_,
+                       snap.avg_doc_len());
 }
 
 void BM25Scorer::score_batch(float idf_value, const uint32_t *term_freqs,
@@ -174,11 +173,17 @@ void BM25Scorer::score_batch(float idf_value, const uint32_t *term_freqs,
     std::fill_n(scores, count, 0.0f);
     return;
   }
-  const float avg_dl = snap.avg_doc_len();
-  const float weight = boost * idf_value;
+  score_payload_batch(boost * idf_value, term_freqs, doc_lengths, count,
+                      params_, snap.avg_doc_len(), scores);
+}
+
+void BM25Scorer::score_payload_batch(float weight, const uint32_t *term_freqs,
+                                     const uint32_t *doc_lengths, size_t count,
+                                     BM25Params params, float avg_dl,
+                                     float *scores) {
   for (size_t i = 0; i < count; ++i) {
     scores[i] =
-        ScorePayload(weight, term_freqs[i], doc_lengths[i], params_, avg_dl);
+        score_payload(weight, term_freqs[i], doc_lengths[i], params, avg_dl);
   }
 }
 

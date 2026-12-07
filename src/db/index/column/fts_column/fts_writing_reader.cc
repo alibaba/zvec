@@ -215,6 +215,20 @@ class JoinedTerm final : public FtsReadTerm {
   uint64_t df() const override {
     return df_;
   }
+  Status collect_topk(const FtsTermTopK &out, uint32_t begin,
+                      uint32_t end) const override {
+    for (const auto &part : *parts_) {
+      if (part.end > end - begin) {
+        return Status::InternalError("Writing part outside its row domain");
+      }
+      auto status =
+          part.term->collect_topk(out, begin + part.begin, begin + part.end);
+      if (!status.ok()) {
+        return status;
+      }
+    }
+    return Status::OK();
+  }
   float max_score(float boost) const override {
     return ConservativeFtsTermScore(*scorer_, df_, boost);
   }
@@ -275,6 +289,9 @@ class JoinedReader final : public FtsSegmentReader {
   }
   BM25ScorerPtr scorer() const override {
     return scorer_;
+  }
+  bool supports_term_scan(bool /*filtered*/) const override {
+    return true;
   }
   bool supports_batches(bool filtered) const override {
     // Child bounds do not apply to parent-segment BM25. BatchDisjunction

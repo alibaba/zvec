@@ -18,6 +18,7 @@
 #include <cfenv>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -175,7 +176,7 @@ TEST_F(FtsFieldTest, VerifiesReadOnlyIndexWithCallerOwnedScratch) {
               (*field)->verify(*scratch).code());
     EXPECT_TRUE(std::filesystem::is_empty(
         std::filesystem::u8path((*scratch)->directory())));
-    scratch = FtsSpoolWorkspace::Create(".", 8 * 2048, 1);
+    scratch = FtsSpoolWorkspace::Create(".", 8 * 2048, 1, 0);
     ASSERT_TRUE(scratch);
     ASSERT_TRUE((*field)->verify(*scratch).ok());
     EXPECT_GT((*scratch)->stats().written_bytes, 0u);
@@ -621,6 +622,35 @@ TEST_F(FtsFieldTest, CustomTermQueryPreservesScoresAndPinsGeneration) {
   }
 }
 
+TEST_F(FtsFieldTest, SealedTermBatchMatchesScalarScoresAndTiesAtHighTf) {
+  build({{"high", 259, 513}, {"prefix", 127, 19}}, 1, 520);
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(path_, mmap);
+    ASSERT_TRUE(file);
+    auto field = FtsFieldReader::Open(*file, 0, BM25Params{1.27f, 0.79f});
+    ASSERT_TRUE(field);
+    FtsColumnIndexer query;
+    ASSERT_TRUE(query.open_reader(*field));
+    TermNode term("high");
+    term.boost = 1.37f;
+    FtsQueryParams params;
+    params.topk = 100;
+    auto batch = query.search(term, params);
+    ASSERT_TRUE(batch);
+    ASSERT_EQ(params.topk, batch->size());
+    // An all-pass filter selects the scalar path while preserving every hit.
+    params.filter = EasyIndexFilter::Create([](uint64_t) { return false; });
+    auto scalar = query.search(term, params);
+    ASSERT_TRUE(scalar);
+    ASSERT_EQ(batch->size(), scalar->size());
+    for (size_t i = 0; i < batch->size(); ++i) {
+      EXPECT_EQ((*scalar)[i].doc_id, (*batch)[i].doc_id);
+      EXPECT_EQ(0, std::memcmp(&(*scalar)[i].score, &(*batch)[i].score,
+                               sizeof(float)));
+    }
+  }
+}
+
 TEST_F(FtsFieldTest, PostingBatchesPreserveRowsPayloadsAndCursorOwnership) {
   build({{"a", 513, 2}, {"b", 129, 3}, {"c", 1, 1}, {"d", 31, 1}}, 1, 1028);
   for (bool mmap : {false, true}) {
@@ -1014,10 +1044,10 @@ TEST_F(FtsFieldTest, MillionPositionsUseBoundedCursorAndPreserveGeneration) {
 TEST_F(FtsFieldTest, SequentialPositionsFollowPostingAcrossBlocksAndGaps) {
   build({{"a", 129, 1}});
   rewrite("field.0.positions", [](std::string *bytes) {
-    // Each document has a four-byte count followed by a one-byte position.
-    ASSERT_EQ(129u * 5, bytes->size());
+    // Each unit-TF document has a one-byte position.
+    ASSERT_EQ(129u, bytes->size());
     for (size_t i = 0; i < 129; ++i) {
-      (*bytes)[5 * i + 4] = static_cast<char>(i % 127);
+      (*bytes)[i] = static_cast<char>(i % 127);
     }
   });
   for (bool mmap : {false, true}) {

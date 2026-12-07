@@ -450,7 +450,8 @@ Result<std::vector<std::vector<FtsFieldSource::Ptr>>> PrepareSpilledFtsDocument(
   }
   const size_t capacity = std::min<size_t>(
       UINT32_MAX, (prepare_bytes / 2 - overhead) / (2 * sizeof(TokenRef)));
-  auto workspace = FtsSpoolWorkspace::Create(segment_path, disk_bytes, 4);
+  // The analyzer and sort buffers already occupy the prepare reservation.
+  auto workspace = FtsSpoolWorkspace::Create(segment_path, disk_bytes, 4, 0);
   if (!workspace) {
     return tl::make_unexpected(workspace.error());
   }

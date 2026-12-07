@@ -87,7 +87,7 @@ TEST_F(FtsSpoolTest, PreservesBytesAcrossSequentialAndMixedIo) {
 }
 
 TEST_F(FtsSpoolTest, SmallStreamsStayInMemoryAndSpillOnlyUnderTheirWorkspace) {
-  auto workspace = FtsSpoolWorkspace::Create(".", 32768, 0);
+  auto workspace = FtsSpoolWorkspace::Create(".", 32768, 0, 8192);
   ASSERT_TRUE(workspace);
   std::vector<std::unique_ptr<FtsSpool>> streams;
   for (unsigned i = 0; i < 16; ++i) {
@@ -101,11 +101,32 @@ TEST_F(FtsSpoolTest, SmallStreamsStayInMemoryAndSpillOnlyUnderTheirWorkspace) {
   EXPECT_EQ(*streams.back()->read(0, 4), "data");
 }
 
+TEST_F(FtsSpoolTest, SharesMemoryAcrossStreamsAndReturnsItOnRelease) {
+  auto workspace = FtsSpoolWorkspace::Create(".", 128u << 10, 1, 32u << 10);
+  ASSERT_TRUE(workspace);
+  auto first = FtsSpool::Create(*workspace);
+  auto spill = FtsSpool::Create(*workspace);
+  auto reused = FtsSpool::Create(*workspace);
+  ASSERT_TRUE(first && spill && reused);
+  const std::string data(24u << 10, 'a');
+  ASSERT_TRUE((*first)->append(data).ok());
+  EXPECT_EQ((*workspace)->stats().written_bytes, 0u);
+  ASSERT_TRUE((*spill)->append(data).ok());
+  EXPECT_EQ((*workspace)->stats().written_bytes, data.size());
+  first->reset();
+  ASSERT_TRUE((*reused)->append(data).ok());
+  EXPECT_EQ((*workspace)->stats().written_bytes, data.size());
+  ASSERT_TRUE((*spill)->overwrite(1024, "disk").ok());
+  ASSERT_TRUE((*reused)->overwrite(1024, "heap").ok());
+  EXPECT_EQ(*(*spill)->read(1024, 4), "disk");
+  EXPECT_EQ(*(*reused)->read(1024, 4), "heap");
+}
+
 TEST_F(FtsSpoolTest, LargeStreamsReopenAtTheRequestedOffset) {
   const auto dir = std::filesystem::path("fts-spool-rotation");
   ASSERT_TRUE(std::filesystem::create_directory(dir));
   {
-    auto workspace = FtsSpoolWorkspace::Create(dir.u8string(), 1u << 20, 20);
+    auto workspace = FtsSpoolWorkspace::Create(dir.u8string(), 1u << 20, 20, 0);
     ASSERT_TRUE(workspace);
     std::vector<std::unique_ptr<FtsSpool>> streams;
     for (char id = 'a'; id <= 't'; ++id) {
@@ -504,6 +525,35 @@ TEST_F(FtsContainerTest, SectionWindowsReuseNativePagesAcrossChecksumChunks) {
       ASSERT_TRUE(bytes);
       EXPECT_EQ(payload_.substr(boundary, 1), *bytes);
     }
+  }
+}
+
+TEST_F(FtsContainerTest, ResolvedSectionWindowsKeepIndependentPinsAndLeases) {
+  for (bool mmap : {false, true}) {
+    const size_t charge =
+        sizeof(FtsReadRange) + (mmap ? 0 : ailego::kVectorPageSize);
+    auto file = FtsContainerReader::Open(path_, mmap, charge);
+    ASSERT_TRUE(file);
+    auto layout = FtsSectionReader::Resolve(*file, "field.0.postings");
+    ASSERT_TRUE(layout);
+    FtsSectionReader first(*layout);
+    FtsSectionReader second(std::move(*layout));
+    file->reset();
+    constexpr size_t offset = 131072;
+    for (size_t pos : {size_t{0}, offset}) {
+      auto bytes = first.read(pos, 17);
+      ASSERT_TRUE(bytes);
+      EXPECT_EQ(payload_.substr(pos, 17), *bytes);
+      auto blocked = second.read(pos, 17);
+      ASSERT_FALSE(blocked);
+      EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, blocked.error().code());
+    }
+    first.release_window();
+    auto bytes = second.read(0, 17);
+    ASSERT_TRUE(bytes);
+    EXPECT_EQ(payload_.substr(0, 17), *bytes);
+    EXPECT_FALSE(first.read(offset, 17));
+    EXPECT_EQ(payload_.substr(0, 17), *bytes);
   }
 }
 
@@ -981,10 +1031,15 @@ TEST_F(FtsContainerTest, DictionaryRejectsMalformedDataWithValidChecksums) {
   };
   const Mutation mutations[] = {
       {"term_index", 16, 2, StatusCode::INTERNAL_ERROR},
-      {"term_index", 44, 1, StatusCode::NOT_SUPPORTED},
+      {"term_index", 44, 1, StatusCode::INTERNAL_ERROR},
       {"term_index", 48, 127, StatusCode::INTERNAL_ERROR},
       {"terms", 0, 1, StatusCode::INTERNAL_ERROR},
-      {"term_meta", 36, 127, StatusCode::INTERNAL_ERROR}};
+      {"terms", 12, 2, StatusCode::NOT_SUPPORTED},
+      {"terms", 23, 127, StatusCode::INTERNAL_ERROR},  // invalid end offset
+      {"terms", 25, 9, StatusCode::NOT_SUPPORTED},     // unknown term tag
+      {"terms", 30, 127,
+       StatusCode::INTERNAL_ERROR}  // out-of-range inline DocID
+  };
   for (const auto &mutation : mutations) {
     write_dictionary({"alpha"});
     format::Metadata metadata;
@@ -1072,7 +1127,7 @@ TEST_F(FtsContainerTest, LongPositionCursorPreservesDuplicatesAndSeeks) {
     ASSERT_TRUE(first_record);
     const unsigned char expected_record[] = {
         0,  0, 0, 0, 63, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0,
-        32, 0, 0, 0, 0,  0, 0, 0, 132, 0, 0, 0, 0, 0, 0, 0};
+        32, 0, 0, 0, 0,  0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0};
     EXPECT_EQ(first_record->view(),
               std::string_view(reinterpret_cast<const char *>(expected_record),
                                sizeof(expected_record)));

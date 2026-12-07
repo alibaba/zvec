@@ -176,6 +176,15 @@ class FtsContainerReader
 
  private:
   friend class FtsSectionReader;
+  struct Section {
+    const format::SectionMetadata *metadata;
+    // MMapFileReadStorage owns the complete immutable mapping until close.
+    const uint8_t *mapped;
+    size_t page_offset;
+  };
+  const Section *section_view(std::string_view name) const;
+  Status mapped_window(const Section &section, size_t offset, size_t length,
+                       FtsReadRange *window);
   struct Lease;
   FtsContainerReader() = default;
   Result<std::shared_ptr<Lease>> reserve(size_t bytes);
@@ -199,8 +208,7 @@ class FtsContainerReader
   std::shared_ptr<ChecksumDirectory> checksum_directory_;
   format::Metadata metadata_;
   // Both names and values borrow immutable records from metadata_.sections.
-  std::unordered_map<std::string_view, const format::SectionMetadata *>
-      section_by_name_;
+  std::unordered_map<std::string_view, Section> section_by_name_;
   std::shared_ptr<FtsReadBudget> budget_;
   format::Digest metadata_digest_{};
   std::atomic<uint64_t> range_reads_{0};

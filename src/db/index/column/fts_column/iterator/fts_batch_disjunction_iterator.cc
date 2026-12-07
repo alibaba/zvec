@@ -17,6 +17,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <zvec/ailego/internal/platform.h>
 #include "fts_score_bound.h"
 #include "../fts_types.h"
 
@@ -210,17 +211,20 @@ class BatchDisjunction final : public DocIterator {
     }
     scores_.fill(0);
     present_.fill(0);
+    uint32_t postings = 0;
     // Always add clauses in their original order. Sorting clauses by cost,
     // batching by arrival, or changing the FP32 sum would alter tied TopK.
     for (auto &clause : clauses_) {
       while (!clause.eof && clause.batch.docs[clause.offset] < end) {
+        const uint32_t start = clause.offset;
         while (clause.offset < clause.batch.count &&
                clause.batch.docs[clause.offset] < end) {
           const uint32_t index = clause.batch.docs[clause.offset] - base_;
           scores_[index] += clause.scores[clause.offset];
-          present_[index / 64] |= uint64_t{1} << (index % 64);
+          present_[index / 32] |= uint32_t{1} << (index % 32);
           ++clause.offset;
         }
+        postings += clause.offset - start;
         if (clause.offset == clause.batch.count) {
           status_ = refill(clause);
           if (!status_.ok()) {
@@ -229,8 +233,38 @@ class BatchDisjunction final : public DocIterator {
         }
       }
     }
+    // Fewer posting visits than bitmap words guarantees a mostly empty window,
+    // even when multiple clauses hit the same row.
+    sparse_ = postings < present_.size();
     position_ = 0;
     return true;
+  }
+
+  void find_candidate(bool prune) {
+    const bool competitive = prune && competitive_;
+    if (competitive && !sparse_) {
+      // In a dense window, a contiguous score scan avoids a bit search for
+      // every hit. Absent rows have zero score and the threshold is
+      // nonnegative.
+      while (position_ < kWindowSize && !(scores_[position_] > threshold_)) {
+        ++position_;
+      }
+      return;
+    }
+    while (position_ < kWindowSize) {
+      const uint32_t word = position_ / 32;
+      const uint32_t remaining = present_[word] >> (position_ % 32);
+      if (remaining == 0) {
+        position_ = (word + 1) * 32;
+        continue;
+      }
+      position_ += ailego_ctz32(remaining);
+      // Unpruned positioning includes matching rows with zero score.
+      if (!competitive || scores_[position_] > threshold_) {
+        return;
+      }
+      ++position_;
+    }
   }
 
   uint32_t next(bool prune) {
@@ -238,20 +272,11 @@ class BatchDisjunction final : public DocIterator {
       return cached_doc_id_ = NO_MORE_DOCS;
     }
     while (true) {
-      while (position_ < kWindowSize) {
-        const uint32_t index = position_++;
-        // Absent rows have zero scores and the competitive threshold is
-        // nonnegative, so an exact competitive score also proves presence.
-        // Unpruned positioning must still include matching zero-score rows.
-        const bool candidate =
-            prune && competitive_
-                ? scores_[index] > threshold_
-                : (present_[index / 64] & (uint64_t{1} << (index % 64))) != 0;
-        if (candidate) {
-          score_ = scores_[index];
-          started_ = true;
-          return cached_doc_id_ = base_ + index;
-        }
+      find_candidate(prune);
+      if (position_ < kWindowSize) {
+        score_ = scores_[position_];
+        started_ = true;
+        return cached_doc_id_ = base_ + position_++;
       }
       if (!load_window(prune)) {
         eof_ = true;
@@ -264,11 +289,11 @@ class BatchDisjunction final : public DocIterator {
   BM25ScorerPtr scorer_;
   std::vector<Clause> clauses_;
   std::array<float, kWindowSize> scores_{};
-  std::array<uint64_t, kWindowSize / 64> present_{};
+  std::array<uint32_t, kWindowSize / 32> present_{};
   uint32_t base_{0}, position_{kWindowSize};
   float threshold_{0}, score_{0};
   uint64_t cost_{0};
-  bool competitive_{false}, started_{false}, eof_{false};
+  bool sparse_{false}, competitive_{false}, started_{false}, eof_{false};
   Status status_;
 };
 
