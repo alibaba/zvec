@@ -40,6 +40,10 @@
 #endif
 
 namespace zvec {
+namespace core::testing {
+int &merged_iterator_create_failures();
+int &merged_iterator_read_failures();
+}  // namespace core::testing
 namespace core_interface::testing {
 int &open_session_alloc_failures();
 }  // namespace core_interface::testing
@@ -1415,6 +1419,191 @@ TEST_F(SharedBuildInputTest,
     EXPECT_FLOAT_EQ(11.0F, value);
     ASSERT_EQ(0, reader->close());
   }
+}
+
+TEST_F(SharedBuildInputTest, MergeSequentialIteratorNoMemoryPropagatesAndRetries) {
+  using core_interface::DataType;
+  using core_interface::DenseVector;
+  using core_interface::DenseVectorBuffer;
+  using core_interface::DiskAnnIndexParamBuilder;
+  using core_interface::FlatIndexParamBuilder;
+  using core_interface::Index;
+  using core_interface::IndexFactory;
+  using core_interface::IVFIndexParamBuilder;
+  using core_interface::MetricType;
+  using core_interface::StorageOptions;
+  using core_interface::VectorData;
+  using core_interface::VectorDataBuffer;
+  namespace fs = std::filesystem;
+
+  struct ResetFaultGuard {
+    ~ResetFaultGuard() {
+      core::testing::merged_iterator_create_failures() = 0;
+      core::testing::merged_iterator_read_failures() = 0;
+    }
+  } reset_guard;
+
+  constexpr size_t kDimension = 8;
+  constexpr uint32_t kIvfCount = 32;
+  const auto bp = StorageOptions::StorageType::kBufferPool;
+
+  auto verify_vectors = [&](const Index::Pointer &index, uint32_t count) {
+    ASSERT_EQ(count, index->get_doc_count());
+    for (uint32_t id = 0; id < count; ++id) {
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, index->fetch(id, &fetched));
+      std::array<float, kDimension> expected;
+      for (size_t d = 0; d < kDimension; ++d) {
+        expected[d] = static_cast<float>(id * kDimension + d + 1);
+      }
+      EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                            sizeof(expected)),
+                std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+    }
+  };
+
+  // 1. IVF merge(): both iterator creation NoMemory and row-read NoMemory
+  // propagate IndexError_NoMemory to public merge(), then retry succeeds and
+  // publishes matching keys and vectors.
+  {
+    auto flat_param = FlatIndexParamBuilder()
+                          .with_data_type(DataType::DT_FP32)
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_dimension(kDimension)
+                          .build();
+    auto source = IndexFactory::CreateAndInitIndex(*flat_param);
+    ASSERT_NE(nullptr, source);
+    ASSERT_EQ(0, source->open(
+                     ailego::FileHelper::PathToUtf8(directory_ / "ivf_src"),
+                     {StorageOptions::StorageType::kMMAP, true}));
+    std::array<float, kDimension> row;
+    for (uint32_t id = 0; id < kIvfCount; ++id) {
+      for (size_t d = 0; d < kDimension; ++d) {
+        row[d] = static_cast<float>(id * kDimension + d + 1);
+      }
+      ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, id));
+    }
+    ASSERT_EQ(0, source->train());
+
+    auto ivf_param = IVFIndexParamBuilder()
+                         .with_data_type(DataType::DT_FP32)
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_dimension(kDimension)
+                         .with_n_list(2)
+                         .build();
+    for (bool fail_create : {true, false}) {
+      SCOPED_TRACE(fail_create ? "ivf_create_oom" : "ivf_read_oom");
+      const auto target_path =
+          directory_ / (fail_create ? "ivf_create_retry" : "ivf_read_retry");
+      auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+      ASSERT_NE(nullptr, target);
+      ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(target_path),
+                                {bp, true}));
+      if (fail_create) {
+        core::testing::merged_iterator_create_failures() = 1;
+      } else {
+        core::testing::merged_iterator_read_failures() = 1;
+      }
+      EXPECT_EQ(core::IndexError_NoMemory, target->merge({source}, {}));
+      EXPECT_FALSE(target->is_trained());
+
+      ASSERT_EQ(0, target->merge({source}, {}));
+      EXPECT_TRUE(target->is_trained());
+      ASSERT_EQ(0, target->close());
+
+      auto reopened = IndexFactory::CreateAndInitIndex(*ivf_param);
+      ASSERT_NE(nullptr, reopened);
+      ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(target_path),
+                                  {bp, false, true}));
+      verify_vectors(reopened, kIvfCount);
+      ASSERT_EQ(0, reopened->close());
+    }
+    ASSERT_EQ(0, source->close());
+  }
+
+  // 2. DiskANN deferred dump retry under low BP budget (sequential fallback):
+  // both create-iterator NoMemory and row-read NoMemory return
+  // IndexError_NoMemory without poisoning the retained holder, and retrying
+  // train() succeeds and publishes matching keys and vectors.
+#if DISKANN_SUPPORTED
+  {
+    constexpr uint32_t kDiskAnnCount = 2048;
+    auto flat_param = FlatIndexParamBuilder()
+                          .with_data_type(DataType::DT_FP32)
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_dimension(kDimension)
+                          .with_use_id_map(true)
+                          .build();
+    auto source = IndexFactory::CreateAndInitIndex(*flat_param);
+    ASSERT_NE(nullptr, source);
+    ASSERT_EQ(0, source->open(
+                     ailego::FileHelper::PathToUtf8(directory_ / "da_src"),
+                     {StorageOptions::StorageType::kMMAP, true}));
+    auto *streamer = source->index_searcher().get();
+    ASSERT_NE(nullptr, streamer);
+    core::IndexQueryMeta query_meta(core::IndexMeta::DT_FP32, kDimension);
+    auto ctx = streamer->create_context();
+    ASSERT_NE(nullptr, ctx);
+    std::array<float, kDimension> row;
+    for (uint32_t i = 0; i < kDiskAnnCount; ++i) {
+      for (size_t d = 0; d < kDimension; ++d) {
+        row[d] = static_cast<float>(i * kDimension + d + 1);
+      }
+      ASSERT_EQ(0, streamer->add_impl(static_cast<uint64_t>(i) * 2, row.data(),
+                                      query_meta, ctx));
+    }
+    ASSERT_EQ(0, source->train());
+
+    auto diskann_param = DiskAnnIndexParamBuilder()
+                             .with_data_type(DataType::DT_FP32)
+                             .with_metric_type(MetricType::kL2sq)
+                             .with_dimension(kDimension)
+                             .with_max_degree(8)
+                             .with_list_size(16)
+                             .with_pq_chunk_num(4)
+                             .build();
+    const auto target_path = directory_ / "da_seq_retry";
+    ASSERT_TRUE(fs::create_directory(target_path));
+
+    auto target = IndexFactory::CreateAndInitIndex(*diskann_param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(target_path),
+                              {bp, true}));
+    EXPECT_EQ(core::IndexError_CreateFile, target->merge({source}, {}));
+    EXPECT_FALSE(target->is_trained());
+
+    ASSERT_TRUE(fs::remove(target_path));
+    {
+      auto &pool = ailego::MemoryLimitPool::get_instance();
+      constexpr size_t kLeaveBytes = 8UL << 10;
+      ASSERT_GT(pool.capacity(), pool.used() + kLeaveBytes);
+      ailego::MemoryReservation filler;
+      ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - kLeaveBytes));
+
+      core::testing::merged_iterator_create_failures() = 1;
+      EXPECT_EQ(core::IndexError_NoMemory, target->train());
+      EXPECT_FALSE(target->is_trained());
+
+      core::testing::merged_iterator_read_failures() = 1;
+      EXPECT_EQ(core::IndexError_NoMemory, target->train());
+      EXPECT_FALSE(target->is_trained());
+
+      // Release budget and retry dump without rebuilding.
+      filler = {};
+      ASSERT_EQ(0, target->train());
+    }
+    EXPECT_TRUE(target->is_trained());
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, source->close());
+
+    auto reopened = IndexFactory::CreateAndInitIndex(*diskann_param);
+    ASSERT_NE(nullptr, reopened);
+    ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(target_path),
+                                {bp, false, true}));
+    verify_vectors(reopened, kDiskAnnCount);
+    ASSERT_EQ(0, reopened->close());
+  }
+#endif
 }
 
 }  // namespace

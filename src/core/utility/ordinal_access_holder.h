@@ -16,6 +16,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <zvec/core/framework/index_error.h>
+#include <zvec/core/framework/index_holder.h>
 
 namespace zvec {
 namespace core {
@@ -46,7 +48,34 @@ class OrdinalAccessHolder {
   // source data; other errors are not a request to fall back to
   // materialization.
   virtual int create_ordinal_reader(Reader::Pointer *reader) = 0;
+
+  // Optional status-returning sequential iterator entrypoint. Allows holders
+  // to propagate transient creation errors (such as IndexError_NoMemory)
+  // without poisoning shared holder status. All errors leave iter unchanged.
+  virtual int create_sequential_iterator(
+      IndexHolder::Iterator::Pointer * /*iter*/) {
+    return IndexError_NotImplemented;
+  }
 };
+
+inline int CreateHolderIterator(IndexHolder *holder,
+                                IndexHolder::Iterator::Pointer *out) {
+  if (!holder || !out) return IndexError_InvalidArgument;
+  if (auto *ordinal = dynamic_cast<OrdinalAccessHolder *>(holder)) {
+    IndexHolder::Iterator::Pointer candidate;
+    const int ret = ordinal->create_sequential_iterator(&candidate);
+    if (ret != IndexError_NotImplemented) {
+      if (ret != 0) return ret;
+      if (!candidate) return IndexError_Runtime;
+      *out = std::move(candidate);
+      return 0;
+    }
+  }
+  auto candidate = holder->create_iterator();
+  if (!candidate) return IndexError_Runtime;
+  *out = std::move(candidate);
+  return 0;
+}
 
 }  // namespace core
 }  // namespace zvec

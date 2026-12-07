@@ -31,6 +31,9 @@
 
 namespace zvec {
 namespace core {
+namespace testing {
+int &merged_iterator_create_failures();
+}  // namespace testing
 namespace {
 
 constexpr size_t kDimension = 2;
@@ -1647,6 +1650,12 @@ TEST(MergedProviderIndexHolderTest,
 }
 
 TEST(MergedProviderIndexHolderTest, SequentialIteratorNoMemoryDoesNotPoisonRetry) {
+  struct ResetFaultGuard {
+    ~ResetFaultGuard() {
+      testing::merged_iterator_create_failures() = 0;
+    }
+  } reset_guard;
+
   auto failure = std::make_shared<IteratorReadFailure>();
   failure->operation = IteratorFailureOperation::kData;
   failure->ordinal = 1;
@@ -1659,11 +1668,20 @@ TEST(MergedProviderIndexHolderTest, SequentialIteratorNoMemoryDoesNotPoisonRetry
       /*prefer_ordinal_reads=*/true);
   ASSERT_EQ(0, holder.init(IndexFilter()));
 
-  // Transient NoMemory on a sequential read must be reported by that iterator
-  // without poisoning the holder for later retries after budget frees up.
+  // Fault point 1: iterator creation OOM propagates IndexError_NoMemory via
+  // CreateHolderIterator without poisoning holder.status().
+  testing::merged_iterator_create_failures() = 1;
+  IndexHolder::Iterator::Pointer created;
+  EXPECT_EQ(IndexError_NoMemory, CreateHolderIterator(&holder, &created));
+  EXPECT_EQ(nullptr, created);
+  EXPECT_EQ(0, holder.status());
+
+  // Fault point 2: transient NoMemory on a sequential read must be reported by
+  // that iterator without poisoning the holder for later retries.
   failure->enabled = true;
   {
-    auto iter = holder.create_iterator();
+    IndexHolder::Iterator::Pointer iter;
+    ASSERT_EQ(0, CreateHolderIterator(&holder, &iter));
     ASSERT_NE(nullptr, iter);
     ASSERT_TRUE(iter->is_valid());
     EXPECT_NE(nullptr, iter->data());

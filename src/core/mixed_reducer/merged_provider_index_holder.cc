@@ -25,6 +25,18 @@
 namespace zvec {
 namespace core {
 
+namespace testing {
+int &merged_iterator_create_failures() {
+  thread_local int remaining = 0;
+  return remaining;
+}
+
+int &merged_iterator_read_failures() {
+  thread_local int remaining = 0;
+  return remaining;
+}
+}  // namespace testing
+
 namespace {
 
 constexpr size_t kBitsPerWord = sizeof(uint64_t) * 8;
@@ -132,6 +144,11 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
       return this->fail(IndexError_NoReady,
                         "Source index session closed or reopened");
     }
+    int &fail_read = testing::merged_iterator_read_failures();
+    if (fail_read > 0) {
+      --fail_read;
+      return this->fail(IndexError_NoMemory, "Failed to read source vector");
+    }
 
     const auto &source = owner_->sources_[source_index_];
     const void *source_data = source_iter_->data();
@@ -156,7 +173,7 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
     return fail(IndexError_NoMemory, "Failed to allocate decoded vector");
   }
 
-  void seek_to_kept() {
+  void seek_to_kept() try {
     while (this->status() == 0 && source_index_ < owner_->sources_.size()) {
       if (owner_->canceled()) {
         owner_->set_status(IndexError_Canceled);
@@ -212,6 +229,8 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
       source_provider_.reset();
       ++source_index_;
     }
+  } catch (const std::bad_alloc &) {
+    (void)fail(IndexError_NoMemory, "Failed to allocate source iterator");
   }
 
   const void *fail(int status, const char *message) const {
@@ -676,6 +695,24 @@ MergedProviderIndexHolder::create_iterator() try {
   return IndexHolder::Iterator::Pointer(new (std::nothrow) Iterator(this));
 } catch (const std::bad_alloc &) {
   return nullptr;
+}
+
+int MergedProviderIndexHolder::create_sequential_iterator(
+    IndexHolder::Iterator::Pointer *iter) try {
+  if (!iter || !initialized_) return IndexError_InvalidArgument;
+  if (status() != 0) return status();
+  int &fail_create = testing::merged_iterator_create_failures();
+  if (fail_create > 0) {
+    --fail_create;
+    return IndexError_NoMemory;
+  }
+  IndexHolder::Iterator::Pointer result(new (std::nothrow) Iterator(this));
+  if (!result) return IndexError_NoMemory;
+  if (const int err = result->status(); err != 0) return err;
+  *iter = std::move(result);
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 size_t MergedProviderIndexHolder::filtered_count() const {

@@ -499,9 +499,10 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
     if (holder->count() > 0) {
       holder_->reserve(holder->count());
     }
-    auto iter = holder->create_iterator();
-    if (!iter) {
-      return IndexError_NoMemory;
+    IndexHolder::Iterator::Pointer iter;
+    if (const int iter_ret = CreateHolderIterator(holder.get(), &iter);
+        iter_ret != 0) {
+      return iter_ret;
     }
     for (; iter->is_valid(); iter->next()) {
       if (iter->status() != 0) return iter->status();
@@ -777,10 +778,11 @@ int IVFBuilder::prepare_trainer_params(ailego::Params &params) {
 
 int IVFBuilder::build_label_index(IndexThreads *threads,
                                   const IndexHolder::Pointer &holder) {
-  auto iter = holder->create_iterator();
-  if (!iter) {
-    LOG_ERROR("Create iterator for holder failed");
-    return IndexError_Runtime;
+  IndexHolder::Iterator::Pointer iter;
+  if (const int iter_ret = CreateHolderIterator(holder.get(), &iter);
+      iter_ret != 0) {
+    LOG_ERROR("Create iterator for holder failed, ret=%d", iter_ret);
+    return iter_ret;
   }
 
   auto task_group = threads->make_group();

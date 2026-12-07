@@ -21,6 +21,7 @@
 #include <zvec/core/framework/index_factory.h>
 #include "metric/metric_params.h"
 #include "quantizer/record_quantizer.h"
+#include "utility/ordinal_access_holder.h"
 #include "cluster_params.h"
 #include "holder_cluster.h"
 #include "turbo_kmeans_context.h"
@@ -148,9 +149,10 @@ class OptKmeansAlgorithm : public IndexCluster {
 
     algorithm.feature_matrix_reserve(count);
     if (holder) {
-      auto iter = holder->create_iterator();
-      if (!iter) {
-        return IndexError_Runtime;
+      IndexHolder::Iterator::Pointer iter;
+      if (const int iter_ret = CreateHolderIterator(holder.get(), &iter);
+          iter_ret != 0) {
+        return iter_ret;
       }
       size_t loaded = 0;
       for (; iter->is_valid(); iter->next()) {

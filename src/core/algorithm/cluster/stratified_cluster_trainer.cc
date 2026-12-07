@@ -18,6 +18,7 @@
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_helper.h>
+#include "utility/ordinal_access_holder.h"
 #include "cluster_params.h"
 #include "holder_cluster.h"
 
@@ -201,8 +202,11 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
   // must propagate, rather than retrying an already consumed holder.
   if (result == IndexError_NotImplemented) {
     IndexFeatures::Pointer features;
-    auto iter = holder->create_iterator();
-    if (!iter) return IndexError_Runtime;
+    IndexHolder::Iterator::Pointer iter;
+    if (const int iter_ret = CreateHolderIterator(holder.get(), &iter);
+        iter_ret != 0) {
+      return iter_ret;
+    }
     if (train_sample_count > 0) {
       LOG_INFO(
           "Train sampling, SampleCount=%u, SampleRatio=%f, HolderCount=%lu, "

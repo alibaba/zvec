@@ -39,9 +39,10 @@ int MaterializeMergedInput(const MergedProviderIndexHolder::Pointer &source,
   auto snapshot =
       std::make_shared<MultiPassIndexHolder<DT>>(source->dimension());
   snapshot->reserve(source->count());
-  auto iter = source->create_iterator();
-  if (!iter) {
-    return source->status() != 0 ? source->status() : IndexError_Runtime;
+  IndexHolder::Iterator::Pointer iter;
+  if (const int iter_ret = CreateHolderIterator(source.get(), &iter);
+      iter_ret != 0) {
+    return iter_ret;
   }
   for (; iter->is_valid(); iter->next()) {
     const void *data = iter->data();

@@ -49,6 +49,8 @@ class BufferedInput final : public core::IndexHolder,
     return true;
   }
   core::IndexHolder::Iterator::Pointer create_iterator() override;
+  int create_sequential_iterator(
+      core::IndexHolder::Iterator::Pointer *out) override;
   int create_ordinal_reader(
       core::OrdinalAccessHolder::Reader::Pointer *out) override;
 

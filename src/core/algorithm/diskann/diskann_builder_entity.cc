@@ -417,8 +417,11 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
       return IndexError_Runtime;
     }
   }
-  auto iter = reader ? nullptr : holder->create_iterator();
-  if (!reader && !iter) return IndexError_Runtime;
+  IndexHolder::Iterator::Pointer iter;
+  if (!reader) {
+    ret = CreateHolderIterator(holder.get(), &iter);
+    if (ret != 0) return ret;
+  }
   AILEGO_DEFER([&]() {
     if (reader) reader->reset();
   });

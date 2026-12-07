@@ -355,6 +355,16 @@ class BufferedInput::Iterator : public core::IndexHolder::Iterator {
 core::IndexHolder::Iterator::Pointer BufferedInput::create_iterator() {
   return std::make_unique<Iterator>(shared_from_this());
 }
+int BufferedInput::create_sequential_iterator(
+    core::IndexHolder::Iterator::Pointer *out) {
+  if (!out) return core::IndexError_InvalidArgument;
+  try {
+    *out = std::make_unique<Iterator>(shared_from_this());
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return core::IndexError_NoMemory;
+  }
+}
 int BufferedInput::create_ordinal_reader(
     core::OrdinalAccessHolder::Reader::Pointer *out) {
   if (!out) return core::IndexError_InvalidArgument;

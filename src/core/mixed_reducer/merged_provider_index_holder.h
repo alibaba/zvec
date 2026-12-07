@@ -86,6 +86,8 @@ class MergedProviderIndexHolder final : public IndexHolder,
   size_t element_size() const override;
   bool multipass() const override;
   IndexHolder::Iterator::Pointer create_iterator() override;
+  int create_sequential_iterator(
+      IndexHolder::Iterator::Pointer *iter) override;
   int create_ordinal_reader(
       OrdinalAccessHolder::Reader::Pointer *reader) override;
   int retain_stable_data(std::shared_ptr<const void> *lifetime) override;
