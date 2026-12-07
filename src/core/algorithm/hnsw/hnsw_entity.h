@@ -13,14 +13,15 @@
 // limitations under the License.
 #pragma once
 
+#include <cstdint>
 #include <cstring>
+#include <functional>
 #include <ailego/utility/memory_helper.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/core/framework/index_dumper.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_storage.h>
 #include <zvec/core/interface/vector_source.h>
-#include "utility/search_heap.h"
 
 namespace zvec {
 namespace core {

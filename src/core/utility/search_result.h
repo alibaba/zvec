@@ -16,14 +16,19 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <type_traits>
 #include <utility>
 #include <variant>
 #include <turbo/search_pool/search_pool.h>
-#include "search_heap.h"
+#include <zvec/ailego/container/heap.h>
 
 namespace zvec::core {
+
+using TopkHeap = ailego::KeyValueHeap<uint32_t, float>;
+using CandidateHeap =
+    ailego::KeyValueHeap<uint32_t, float, std::greater<float>>;
 
 // A graph search retains its results in either the dual search's TopkHeap or
 // the fast search's pool. Keep the current container for reuse and export its
