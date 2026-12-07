@@ -103,7 +103,7 @@ class FtsDictionaryEntry {
   format::TermMetadata metadata_;
 };
 
-// Immutable paged ordinal/sparse directory. Buffer-pool lookups can retain
+// Immutable paged ordinal/sparse directory. Query readers can retain
 // sampled fence prefixes, charged to the pool; full blocks are read on demand.
 // EOF and absent terms return NOT_FOUND; corruption, I/O and budget errors
 // stay distinguishable.
@@ -153,15 +153,17 @@ class FtsDictionaryReader
                             std::string_view term, uint64_t prefix);
   Result<Record> read_record(uint64_t location, uint64_t block,
                              IndexPage *page);
-  Result<format::DictionaryBlock> block(const Record &record,
-                                        FtsReadRange *leaf = nullptr);
+  bool valid_leaf(const Record &record, uint64_t first, size_t count,
+                  const std::optional<format::ByteRange> &external) const;
+  Result<format::DictionaryBlock> block(const Record &record);
   Result<FtsDictionaryEntry> entry(const format::DictionaryBlock &block,
-                                   size_t index,
-                                   std::string_view metadata = {});
+                                   size_t index, std::string_view metadata);
   Result<FtsReadRange> metadata_block(const Record &record);
-  Result<FtsDictionaryEntry> read_entry(const Record &record,
-                                        const format::DictionaryBlock &block,
-                                        size_t index, const FtsReadRange &leaf);
+  Result<std::optional<FtsDictionaryEntry>> select(
+      const Record &record, format::DictionaryTarget target,
+      bool with_metadata);
+  Result<format::TermMetadata> decode_metadata(size_t index, size_t count,
+                                               std::string_view bytes) const;
   Result<int> compare(const FtsDictionaryEntry &entry, std::string_view term);
   Result<int> compare(const FtsDictionaryEntry &left,
                       const FtsDictionaryEntry &right);

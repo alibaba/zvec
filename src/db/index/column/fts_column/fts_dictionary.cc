@@ -34,7 +34,9 @@ uint64_t FencePrefix(std::string_view term) {
     value |= static_cast<uint64_t>(static_cast<uint8_t>(term[i]))
              << (56 - 8 * i);
   }
-  return value;
+  // Reserve zero for an empty cache slot. The two smallest prefixes share
+  // a slot value and follow the normal exact-comparison path on a tie.
+  return std::max(value, uint64_t{1});
 }
 
 Status Corrupt() {
@@ -523,30 +525,31 @@ Result<FtsDictionaryReader::Record> FtsDictionaryReader::read_record(
   return result;
 }
 
-Result<format::DictionaryBlock> FtsDictionaryReader::block(const Record &record,
-                                                           FtsReadRange *leaf) {
+bool FtsDictionaryReader::valid_leaf(
+    const Record &record, uint64_t first, size_t count,
+    const std::optional<format::ByteRange> &external) const {
+  return first == record.first && count == record.count &&
+         (!external ||
+          (format::ValidRange(external->offset, external->length,
+                              terms_->length) &&
+           external->offset + external->length == record.bytes.offset));
+}
+
+Result<format::DictionaryBlock> FtsDictionaryReader::block(
+    const Record &record) {
   auto bytes =
-      container_->read(terms_->name, record.bytes.offset, record.bytes.length,
-                       leaf ? record.metadata_bytes : 0);
+      container_->read(terms_->name, record.bytes.offset, record.bytes.length);
   if (!bytes) {
     return tl::make_unexpected(bytes.error());
   }
-  auto decoded =
-      format::DecodeDictionary(bytes->view().substr(0, record.bytes.length));
+  auto decoded = format::DecodeDictionary(bytes->view());
   if (!decoded) {
     return tl::make_unexpected(decoded.error());
   }
-  if (decoded->first_ordinal != record.first ||
-      (decoded->oversized ? 1 : decoded->terms.size()) != record.count ||
-      (decoded->oversized &&
-       (!format::ValidRange(decoded->oversized->offset,
-                            decoded->oversized->length, terms_->length) ||
-        decoded->oversized->offset + decoded->oversized->length !=
-            record.bytes.offset))) {
+  if (!valid_leaf(record, decoded->first_ordinal,
+                  decoded->oversized ? 1 : decoded->terms.size(),
+                  decoded->oversized)) {
     return tl::make_unexpected(Corrupt());
-  }
-  if (leaf && bytes->view().size() > record.bytes.length) {
-    *leaf = std::move(*bytes);
   }
   return decoded;
 }
@@ -557,17 +560,64 @@ Result<FtsReadRange> FtsDictionaryReader::metadata_block(const Record &record) {
                           record.metadata_bytes);
 }
 
-Result<FtsDictionaryEntry> FtsDictionaryReader::read_entry(
-    const Record &record, const format::DictionaryBlock &block, size_t index,
-    const FtsReadRange &leaf) {
-  if (!leaf.view().empty()) {
-    return entry(block, index, leaf.view().substr(record.bytes.length));
+Result<std::optional<FtsDictionaryEntry>> FtsDictionaryReader::select(
+    const Record &record, format::DictionaryTarget target, bool with_metadata) {
+  auto leaf =
+      container_->read(terms_->name, record.bytes.offset, record.bytes.length,
+                       with_metadata ? record.metadata_bytes : 0);
+  if (!leaf) {
+    return tl::make_unexpected(leaf.error());
   }
-  auto bytes = metadata_block(record);
-  if (!bytes) {
-    return tl::make_unexpected(bytes.error());
+  auto selected = format::SelectDictionaryTerm(
+      leaf->view().substr(0, record.bytes.length), target);
+  if (!selected) {
+    return tl::make_unexpected(selected.error());
   }
-  return entry(block, index, bytes->view());
+  if (!valid_leaf(record, selected->first_ordinal, selected->count,
+                  selected->oversized)) {
+    return tl::make_unexpected(Corrupt());
+  }
+  if (selected->index == selected->count) {
+    return std::optional<FtsDictionaryEntry>{};
+  }
+  FtsDictionaryEntry result;
+  result.owner_ = shared_from_this();
+  result.ordinal_ = record.first + selected->index;
+  result.term_ = std::move(selected->term);
+  result.external_ = selected->oversized;
+  if (result.external_) {
+    if (const auto *term = std::get_if<std::string_view>(&target)) {
+      // An external key is compared in chunks. Release the leaf first so this
+      // lookup needs no extra page while fetching the external bytes.
+      *leaf = {};
+      auto cmp = compare(result, *term);
+      if (!cmp) {
+        return tl::make_unexpected(cmp.error());
+      }
+      if (*cmp < 0) {
+        return std::optional<FtsDictionaryEntry>{};
+      }
+    }
+  }
+  if (with_metadata) {
+    auto bytes = leaf->view();
+    if (bytes.size() > record.bytes.length) {
+      bytes.remove_prefix(record.bytes.length);
+    } else {
+      *leaf = {};
+      leaf = metadata_block(record);
+      if (!leaf) {
+        return tl::make_unexpected(leaf.error());
+      }
+      bytes = leaf->view();
+    }
+    auto metadata = decode_metadata(selected->index, record.count, bytes);
+    if (!metadata) {
+      return tl::make_unexpected(metadata.error());
+    }
+    result.metadata_ = *metadata;
+  }
+  return std::optional<FtsDictionaryEntry>{std::move(result)};
 }
 
 Result<FtsDictionaryEntry> FtsDictionaryReader::entry(
@@ -581,31 +631,38 @@ Result<FtsDictionaryEntry> FtsDictionaryReader::entry(
   } else {
     result.term_ = block.terms[index];
   }
-  if (!bytes.empty()) {
-    const size_t count = block.oversized ? 1 : block.terms.size();
-    // The little-endian end offsets index only this bounded leaf's payload.
-    const auto end_at = [&](size_t i) -> size_t {
-      return static_cast<uint8_t>(bytes[2 * i]) |
-             (static_cast<uint8_t>(bytes[2 * i + 1]) << 8);
-    };
-    const size_t payload = bytes.size() - 2 * count;
-    const size_t begin = index == 0 ? 0 : end_at(index - 1);
-    const size_t end = end_at(index);
-    if (end_at(count - 1) != payload || begin >= end || end > payload) {
-      return tl::make_unexpected(Corrupt());
-    }
-    auto metadata = format::DecodeTermMetadata(
-        bytes.substr(2 * count + begin, end - begin));
-    if (!metadata) {
-      return tl::make_unexpected(metadata.error());
-    }
-    auto status = validate_metadata(*metadata);
-    if (!status.ok()) {
-      return tl::make_unexpected(status);
-    }
-    result.metadata_ = *metadata;
+  const size_t count = block.oversized ? 1 : block.terms.size();
+  auto metadata = decode_metadata(index, count, bytes);
+  if (!metadata) {
+    return tl::make_unexpected(metadata.error());
   }
+  result.metadata_ = *metadata;
   return result;
+}
+
+Result<format::TermMetadata> FtsDictionaryReader::decode_metadata(
+    size_t index, size_t count, std::string_view bytes) const {
+  // The little-endian end offsets index only this bounded leaf's payload.
+  const auto end_at = [&](size_t i) -> size_t {
+    return static_cast<uint8_t>(bytes[2 * i]) |
+           (static_cast<uint8_t>(bytes[2 * i + 1]) << 8);
+  };
+  const size_t payload = bytes.size() - 2 * count;
+  const size_t begin = index == 0 ? 0 : end_at(index - 1);
+  const size_t end = end_at(index);
+  if (end_at(count - 1) != payload || begin >= end || end > payload) {
+    return tl::make_unexpected(Corrupt());
+  }
+  auto metadata =
+      format::DecodeTermMetadata(bytes.substr(2 * count + begin, end - begin));
+  if (!metadata) {
+    return tl::make_unexpected(metadata.error());
+  }
+  auto status = validate_metadata(*metadata);
+  if (!status.ok()) {
+    return tl::make_unexpected(status);
+  }
+  return metadata;
 }
 
 Status FtsDictionaryReader::validate_metadata(
@@ -776,13 +833,12 @@ Result<FtsDictionaryEntry> FtsDictionaryReader::at(uint64_t ordinal) {
     return tl::make_unexpected(Corrupt());
   }
   page.bytes = {};
-  FtsReadRange leaf;
-  auto decoded = block(*found, &leaf);
-  if (!decoded) {
-    return tl::make_unexpected(decoded.error());
+  auto result =
+      select(*found, static_cast<size_t>(ordinal - found->first), true);
+  if (!result || !*result) {
+    return tl::make_unexpected(result ? Corrupt() : result.error());
   }
-  return read_entry(*found, *decoded,
-                    static_cast<size_t>(ordinal - found->first), leaf);
+  return std::move(**result);
 }
 
 Result<int> FtsDictionaryReader::compare_fence(size_t level, uint64_t index,
@@ -806,19 +862,15 @@ Result<int> FtsDictionaryReader::compare_fence(size_t level, uint64_t index,
   if (!found) {
     return tl::make_unexpected(found.error());
   }
-  auto decoded = block(*found);
-  if (!decoded) {
-    return tl::make_unexpected(decoded.error());
+  auto first = select(*found, size_t{0}, false);
+  if (!first || !*first) {
+    return tl::make_unexpected(first ? Corrupt() : first.error());
   }
-  if (!decoded->oversized) {
-    const auto &key = decoded->terms.front();
-    if (slot) {
-      slot->store(FencePrefix(key), std::memory_order_relaxed);
-    }
-    return format::CompareTerms(key, term);
+  const auto &entry = **first;
+  if (slot && !entry.external_) {
+    slot->store(FencePrefix(entry.term_), std::memory_order_relaxed);
   }
-  auto first = entry(*decoded, 0);
-  return compare(*first, term);
+  return compare(entry, term);
 }
 
 Result<FtsDictionaryEntry> FtsDictionaryReader::seek_ge(std::string_view term) {
@@ -852,34 +904,13 @@ Result<FtsDictionaryEntry> FtsDictionaryReader::seek_ge(std::string_view term) {
     return tl::make_unexpected(found.error());
   }
   page.bytes = {};
-  FtsReadRange leaf;
-  auto decoded = block(*found, &leaf);
-  if (!decoded) {
-    return tl::make_unexpected(decoded.error());
+  auto result = select(*found, term, true);
+  if (!result) {
+    return tl::make_unexpected(result.error());
   }
-  if (decoded->oversized) {
-    // An external key is compared in chunks. Release the leaf first so this
-    // lookup needs no extra page while fetching the external bytes.
-    leaf = {};
-    auto candidate = entry(*decoded, 0);
-    auto compared = compare(*candidate, term);
-    if (!compared) {
-      return tl::make_unexpected(compared.error());
-    }
-    if (*compared >= 0) {
-      return read_entry(*found, *decoded, 0, leaf);
-    }
-  } else {
-    const auto it =
-        std::lower_bound(decoded->terms.begin(), decoded->terms.end(), term,
-                         [](std::string_view a, std::string_view b) {
-                           return format::CompareTerms(a, b) < 0;
-                         });
-    if (it != decoded->terms.end()) {
-      return read_entry(*found, *decoded, it - decoded->terms.begin(), leaf);
-    }
+  if (*result) {
+    return std::move(**result);
   }
-  leaf = {};
   return at(found->first + found->count);
 }
 

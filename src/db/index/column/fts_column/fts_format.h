@@ -19,6 +19,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 #include <zvec/db/status.h>
 #include "db/common/constants.h"
@@ -283,6 +284,20 @@ int CompareTerms(std::string_view left, std::string_view right);
 Result<std::string> EncodeDictionary(const DictionaryBlock &block);
 Result<DictionaryBlock> DecodeDictionary(
     std::string_view bytes, size_t budget = kDictionaryDecodeBudget);
+
+// Select a local ordinal or the first term at least as large as the search key.
+// The whole leaf is validated, even after a match. An index equal to count
+// means the search key follows this leaf. External keys are compared by the
+// caller using bounded reads.
+using DictionaryTarget = std::variant<size_t, std::string_view>;
+struct DictionarySelection {
+  uint64_t first_ordinal{0};
+  size_t count{0}, index{0};
+  std::optional<ByteRange> oversized;
+  std::string term;
+};
+Result<DictionarySelection> SelectDictionaryTerm(std::string_view bytes,
+                                                 DictionaryTarget target);
 
 enum class PostingTag : uint32_t { kInline = 1, kVarint = 2, kPacked = 3 };
 enum class PositionTag : uint32_t { kInline = 1, kExternal = 2 };

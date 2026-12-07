@@ -185,6 +185,37 @@ TEST_F(FtsFieldTest, VerifiesReadOnlyIndexWithCallerOwnedScratch) {
   }
 }
 
+TEST_F(FtsFieldTest, ASpilledPostingListKeepsShorterListsInMemory) {
+  constexpr uint32_t rows = 8192, shared_rows = 512;
+  auto workspace = FtsSpoolWorkspace::Create(".", 4u << 20, 32, 256u << 10);
+  ASSERT_TRUE(workspace);
+  format::FieldMetadata info;
+  info.present_count = info.scoring_document_count = rows;
+  info.total_tokens = rows + 4 * shared_rows;
+  auto writer = FtsFieldWriter::Create(rows, info, {}, *workspace);
+  ASSERT_TRUE(writer);
+  for (uint32_t row = 0; row < rows; ++row) {
+    ASSERT_TRUE(
+        (*writer)->add_document(row, true, row < shared_rows ? 5 : 1).ok());
+  }
+  ASSERT_TRUE((*writer)->finish_documents().ok());
+  auto write_term = [&](std::string_view term, uint32_t count) {
+    ASSERT_TRUE((*writer)->begin_term(term).ok());
+    const uint32_t position = 0;
+    for (uint32_t row = 0; row < count; ++row) {
+      ASSERT_TRUE((*writer)->add_posting(row, &position, 1).ok());
+    }
+    ASSERT_TRUE((*writer)->end_term().ok());
+  };
+  ASSERT_NO_FATAL_FAILURE(write_term("a", rows));
+  const auto reads = (*workspace)->stats().read_bytes;
+  ASSERT_GT(reads, 0u);
+  for (const auto *term : {"b", "c", "d", "e"}) {
+    ASSERT_NO_FATAL_FAILURE(write_term(term, shared_rows));
+  }
+  EXPECT_EQ((*workspace)->stats().read_bytes, reads);
+}
+
 TEST_F(FtsFieldTest, DictionaryReusesFencesAndResolvesEqualPrefixes) {
   std::vector<TermInput> terms;
   for (int i = 0; i < 1024; ++i) {
@@ -1009,8 +1040,8 @@ TEST_F(FtsFieldTest, SingleTermPrunesTiesWithTheQueriesOwnStatistics) {
         unverified_reads = reads;
       }
 
-      // Even a verified child cannot use its own stored scores when the
-      // parent has a larger IDF or a different average document length.
+      // A larger parent IDF needs a rescaled bound; a different average
+      // document length requires scoring with the parent's normalization.
       for (auto query : {std::make_pair(weight * 2, average),
                          std::make_pair(weight, average * 2)}) {
         FtsTopK top(1);
@@ -1053,6 +1084,93 @@ TEST_F(FtsFieldTest, SingleTermPrunesTiesWithTheQueriesOwnStatistics) {
     ASSERT_TRUE(hits && hits->empty());
     EXPECT_EQ(lookup_reads, (*file)->read_stats().range_reads - invalid_start);
   }
+}
+
+TEST_F(FtsFieldTest, ReopenedSingleTermLearnsBoundsFromActualDocumentLengths) {
+  build({{"a", 1024, 1}, {"z", 1024, 3}}, 1, 2050);
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(path_, mmap);
+    ASSERT_TRUE(file);
+    auto field = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(field);
+    auto term = (*field)->lookup("a");
+    ASSERT_TRUE(term);
+    const float average = 4096.0f / 2050;
+    const BM25Params params;
+    auto search = [&](float weight, float avg, float threshold) {
+      FtsTopK top(1);
+      top.add(0, threshold);
+      auto status = (*field)->collect_topk(
+          *term, {top, nullptr, weight, params, avg}, 1, 2051);
+      EXPECT_TRUE(status.ok());
+      return top.drain().front();
+    };
+    // All hits have TF=1 and DL=4. The DL=1 bound cannot prune a tie.
+    const float unit = BM25Scorer::score_payload(1, 1, 4, params, average);
+    // First sight records only a tag; the next search learns the real maxima.
+    EXPECT_EQ(search(1, average, unit).doc_id, 0u);
+    auto before = (*file)->start_read_stats().range_reads;
+    EXPECT_EQ(search(1, average, unit).doc_id, 0u);
+    const auto cold = (*file)->read_stats().range_reads - before;
+    before += cold;
+    const float weight = 3.25f;
+    const float boosted =
+        BM25Scorer::score_payload(weight, 1, 4, params, average);
+    EXPECT_EQ(search(weight, average, boosted).doc_id, 0u);
+    EXPECT_LT((*file)->read_stats().range_reads - before, cold);
+    auto competitive = search(weight, average, std::nextafter(boosted, 0.0f));
+    EXPECT_EQ(1u, competitive.doc_id);
+    EXPECT_EQ(boosted, competitive.score);
+    // A different parent average can make the same block competitive.
+    auto parent = search(weight, average * 2, boosted);
+    EXPECT_EQ(1u, parent.doc_id);
+    EXPECT_EQ(BM25Scorer::score_payload(weight, 1, 4, params, average * 2),
+              parent.score);
+    ASSERT_TRUE((*field)->verify(workspace_).ok());
+    competitive = search(weight, average, std::nextafter(boosted, 0.0f));
+    EXPECT_EQ(1u, competitive.doc_id);
+    EXPECT_EQ(boosted, competitive.score);
+  }
+}
+
+TEST_F(FtsFieldTest, LearnedBoundsShareCapacityAcrossOpenReaders) {
+  constexpr uint32_t hits = 16384, rows = 2 * hits + 2;
+  build({{"a", hits, 1}, {"z", hits, 3}}, 1, rows);
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  // Keep the platform's existing eviction queues and room for the read path.
+  size_t capacity = 1u << 20;
+  while (capacity < pool.queue_metadata_used() + (512u << 10)) {
+    capacity *= 2;
+  }
+  ASSERT_EQ(0, pool.init(capacity));
+  auto file = FtsContainerReader::Open(path_, true);
+  ASSERT_TRUE(file);
+  std::vector<FtsFieldReader::Pointer> fields;
+  const size_t bytes_per_reader =
+      (2 * hits / 128) * sizeof(std::atomic<uint64_t>);
+  for (size_t i = 0; i < capacity / 16 / bytes_per_reader + 2; ++i) {
+    auto field = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(field);
+    fields.push_back(*field);
+  }
+  size_t charged = 0;
+  for (const auto &field : fields) {
+    auto term = field->lookup("a");
+    ASSERT_TRUE(term);
+    FtsTopK top(1);
+    const size_t before = pool.metadata_used();
+    ASSERT_TRUE(field
+                    ->collect_topk(*term,
+                                   {top, nullptr, 1, {}, 4.0f * hits / rows}, 0,
+                                   rows)
+                    .ok());
+    EXPECT_EQ(0u, top.drain().front().doc_id);
+    charged += pool.metadata_used() - before;
+  }
+  EXPECT_EQ(pool.capacity() / 16, charged);
+  const auto before_clear = pool.metadata_used();
+  fields.clear();
+  EXPECT_GE(before_clear - pool.metadata_used(), charged);
 }
 
 TEST_F(FtsFieldTest, ShallowBoundsLeaveUnvisitedPackedPostingsUnread) {

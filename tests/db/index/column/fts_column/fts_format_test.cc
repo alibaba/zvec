@@ -442,6 +442,40 @@ TEST(FtsFormatTest, PrefixDictionaryKeepsBinaryTermsAndOrdinal) {
             StatusCode::RESOURCE_EXHAUSTED);
 }
 
+TEST(FtsFormatTest, DictionarySelectionValidatesKeysAfterAnEarlyMatch) {
+  DictionaryBlock block;
+  block.first_ordinal = 900;
+  const std::string prefix(200, 'x');
+  block.terms = {"", std::string(3, '\0'), prefix + "a", prefix + "d"};
+  auto bytes = EncodeDictionary(block);
+  ASSERT_TRUE(bytes);
+  for (size_t i = 0; i < block.terms.size(); ++i) {
+    for (const DictionaryTarget &target :
+         {DictionaryTarget(i),
+          DictionaryTarget(std::string_view(block.terms[i]))}) {
+      auto result = SelectDictionaryTerm(*bytes, target);
+      ASSERT_TRUE(result);
+      EXPECT_EQ(result->index, i);
+      EXPECT_EQ(result->first_ordinal, 900u);
+      EXPECT_EQ(result->count, block.terms.size());
+      EXPECT_EQ(result->term, block.terms[i]);
+    }
+  }
+  const auto between = prefix + "b";
+  auto next = SelectDictionaryTerm(*bytes, std::string_view(between));
+  ASSERT_TRUE(next);
+  EXPECT_EQ(next->term, block.terms.back());
+  auto beyond = SelectDictionaryTerm(*bytes, std::string_view("z"));
+  ASSERT_TRUE(beyond);
+  EXPECT_EQ(beyond->index, beyond->count);
+
+  // The final suffix now sorts before its predecessor. A matching key at the
+  // start of the leaf must not mask that corruption.
+  bytes->back() = '0';
+  EXPECT_FALSE(SelectDictionaryTerm(*bytes, size_t{0}));
+  EXPECT_FALSE(SelectDictionaryTerm(*bytes, std::string_view{}));
+}
+
 TEST(FtsFormatTest, OversizedTermUsesExplicitRangeIncludingOffsetZero) {
   DictionaryBlock block;
   block.first_ordinal = 70000;

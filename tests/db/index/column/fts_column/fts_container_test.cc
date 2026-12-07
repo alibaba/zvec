@@ -226,13 +226,14 @@ class FtsContainerTest : public FtsWorkspaceTest {
     }
     write_container(1024);
   }
-  void write_container(uint32_t granule) {
+  void write_container(uint32_t granule, const std::string &payload_section =
+                                             "field.0.postings") {
     auto dumper = core::IndexFactory::CreateDumper("FileDumper");
     ASSERT_NE(dumper, nullptr);
     ASSERT_EQ(dumper->create(path_), 0);
     auto writer = FtsContainerWriter::Create(dumper, granule, workspace_);
     ASSERT_TRUE(writer.has_value());
-    ASSERT_TRUE((*writer)->begin_section("field.0.postings").ok());
+    ASSERT_TRUE((*writer)->begin_section(payload_section).ok());
     for (size_t i = 0; i < payload_.size(); i += 333) {
       ASSERT_TRUE(
           (*writer)->append(std::string_view(payload_).substr(i, 333)).ok());
@@ -587,6 +588,48 @@ TEST_F(FtsContainerTest, ResolvedSectionWindowsKeepIndependentPinsAndLeases) {
   }
 }
 
+TEST_F(FtsContainerTest, DocumentLengthWindowsReuseAChargedPageAcrossRecords) {
+  const std::string name = "field.0.doclen";
+  write_container(1024, name);
+  const size_t page = ailego::kVectorPageSize;
+  size_t boundary;
+  {
+    auto storage = core::IndexFactory::CreateStorage("MMapFileReadStorage");
+    ASSERT_NE(storage, nullptr);
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(path_, false));
+    const auto section = storage->get(name);
+    ASSERT_NE(section, nullptr);
+    boundary = page - section->data_offset() % page;
+  }
+  auto file =
+      FtsContainerReader::Open(path_, false, sizeof(FtsReadRange) + page);
+  ASSERT_TRUE(file);
+  auto reader = FtsSectionReader::Open(*file, name);
+  auto other = FtsSectionReader::Open(*file, name);
+  ASSERT_TRUE(reader && other);
+  for (size_t offset :
+       {boundary, boundary + 2 * page - 1, boundary + 5 * page}) {
+    auto bytes = (*reader)->read(offset, 17);
+    ASSERT_TRUE(bytes);
+    EXPECT_EQ(payload_.substr(offset, 17), *bytes);
+    EXPECT_FALSE((*other)->read(offset, 17));
+  }
+  (*reader)->release_window();
+  ASSERT_TRUE((*other)->read(boundary, 17));
+
+  // A straddling record can still use the smaller ordinary range if a
+  // full native page cannot be charged.
+  auto small = FtsContainerReader::Open(
+      path_, false, sizeof(FtsReadRange) + core::kBufferReadCopyAlignment);
+  ASSERT_TRUE(small);
+  auto tight = FtsSectionReader::Open(*small, name);
+  ASSERT_TRUE(tight);
+  auto short_read = (*tight)->read(boundary - 1, 2);
+  ASSERT_TRUE(short_read);
+  EXPECT_EQ(payload_.substr(boundary - 1, 2), *short_read);
+}
+
 TEST_F(FtsContainerTest, PageChangesAreCountedOnlyDuringDiagnostics) {
   const size_t page = ailego::kVectorPageSize;
   auto file =
@@ -695,8 +738,8 @@ TEST_F(FtsContainerTest, CrossPageRangeRetainsOneContiguousCopy) {
     auto record = (*window)->read(boundary - 1, 2);
     ASSERT_TRUE(record);
     EXPECT_EQ(*record, std::string_view(payload_).substr(boundary - 1, 2));
-    // A native page exceeds this copy's budget even on 64 KiB page hosts.
-    auto larger = (*window)->read(2 * page, 1);
+    // Exceed the copy budget even when a native page fits in it exactly.
+    auto larger = (*window)->read(2 * page, core::kBufferReadCopyAlignment + 1);
     ASSERT_FALSE(larger);
     EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, larger.error().code());
     EXPECT_TRUE((*file)->read("field.0.postings", boundary - 1, 2));
@@ -954,6 +997,33 @@ TEST_F(FtsContainerTest, DictionarySupportsOrdinalSeekAndBinaryTerms) {
               StatusCode::NOT_FOUND);
     EXPECT_EQ((*reader)->seek_ge(std::string(2, '\xff')).error().code(),
               StatusCode::NOT_FOUND);
+  }
+}
+
+TEST_F(FtsContainerTest, DictionaryCachesZeroPrefixesAndComparesTiesExactly) {
+  std::vector<std::string> terms;
+  const std::string zeros(8, '\0');
+  for (size_t i = 0; i < 458; ++i) {
+    terms.push_back(zeros + std::to_string(10000 + i));
+  }
+  // The first eight bytes encode one, adjacent to the zero-valued fences.
+  terms.push_back(std::string(7, '\0') + "\1");
+  write_dictionary(terms);
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(path_, mmap);
+    ASSERT_TRUE(file);
+    auto reader = FtsDictionaryReader::Open(*file, 0);
+    ASSERT_TRUE(reader);
+    const auto before = (*file)->start_read_stats().range_reads;
+    EXPECT_EQ((*reader)->seek("z").error().code(), StatusCode::NOT_FOUND);
+    const auto warm = (*file)->read_stats().range_reads;
+    EXPECT_EQ((*reader)->seek("z").error().code(), StatusCode::NOT_FOUND);
+    EXPECT_LT((*file)->read_stats().range_reads - warm, warm - before);
+    for (size_t i : {size_t{64}, terms.size() - 1}) {
+      auto match = (*reader)->seek(terms[i]);
+      ASSERT_TRUE(match);
+      EXPECT_EQ(i, match->ordinal());
+    }
   }
 }
 

@@ -15,6 +15,7 @@
 #pragma once
 
 #include <limits>
+#include <mutex>
 #include <vector>
 #include "bm25_scorer.h"
 #include "fts_dictionary.h"
@@ -136,6 +137,7 @@ class FtsFieldWriter {
   Result<DocumentBlock *> load_document_block(uint32_t doc);
   Status flush_document_block(DocumentBlock &block);
   Status store_raw(const RawPosting &posting);
+  FtsSpool *raw_block_spool(uint64_t *offset) const;
   Status add_posting_impl(uint32_t doc, uint32_t tf,
                           const FtsPositionSource &source,
                           const uint32_t *positions,
@@ -145,6 +147,8 @@ class FtsFieldWriter {
   format::FieldMetadata metadata_;
   BM25Scorer scorer_;
   std::unique_ptr<FtsSpool> documents_, raw_, postings_, skips_, lengths_;
+  std::unique_ptr<FtsSpool> raw_prefix_;
+  size_t raw_prefix_bytes_{0};
   std::unique_ptr<FtsDictionaryWriter> dictionary_;
   std::unique_ptr<FtsPositionsWriter> positions_;
   // Up to 4 MiB of lazy writable pages, plus bounded slot metadata. The 8-byte
@@ -197,7 +201,7 @@ class FtsPostingCursor {
   float runtime_bound(const format::PostingBlock &block, float boost) const;
   std::shared_ptr<FtsFieldReader> owner_;
   FtsDictionaryEntry term_;
-  FtsSectionReader postings_, skips_, lengths_, position_index_,
+  FtsSectionWindow postings_, skips_, lengths_, position_index_,
       single_positions_;
   format::PostingBlock block_;
   std::array<uint32_t, FtsPostingBatch::kCapacity> batch_lengths_{};
@@ -224,6 +228,7 @@ class FtsPostingCursor {
 class FtsFieldReader : public std::enable_shared_from_this<FtsFieldReader> {
  public:
   using Pointer = std::shared_ptr<FtsFieldReader>;
+  ~FtsFieldReader();
   static Result<Pointer> Open(FtsContainerReader::Pointer container,
                               uint32_t field_ordinal, BM25Params params = {});
   Result<FtsDictionaryEntry> lookup(std::string_view term);
@@ -261,6 +266,7 @@ class FtsFieldReader : public std::enable_shared_from_this<FtsFieldReader> {
   friend class FtsPostingCursor;
   explicit FtsFieldReader(BM25Params params) : scorer_(params) {}
   bool usable_bounds(float boost) const;
+  void prepare_score_cache();
   FtsContainerReader::Pointer container_;
   FtsDictionaryReader::Pointer dictionary_;
   uint32_t field_{0};
@@ -268,6 +274,11 @@ class FtsFieldReader : public std::enable_shared_from_this<FtsFieldReader> {
       positions_;
   BM25Scorer scorer_;
   std::atomic<bool> bounds_verified_{false};
+  // Optional direct-mapped cache of maxima learned by scoring this immutable
+  // field. One atomic publishes both the physical skip ordinal and FP32 norm.
+  std::once_flag score_cache_once_;
+  std::unique_ptr<std::atomic<uint64_t>[]> score_cache_;
+  size_t score_cache_size_{0};
 };
 
 }  // namespace zvec::fts

@@ -54,6 +54,25 @@ class BatchDisjunction final : public DocIterator {
       clauses_.push_back(std::move(clause));
     }
     cached_max_score_ = total.value();
+    if (terms.size() > 1) {
+      const auto rarest = std::min_element(
+          terms.begin(), terms.end(), [](const auto &left, const auto &right) {
+            return left.first->df() < right.first->df();
+          });
+      // Point seeks are useful when the driver is sparse relative to its
+      // siblings. Dense ORs keep the contiguous batched scoring path.
+      if (rarest->first->df() <= cost_ / (terms.size() * 8)) {
+        essential_ = static_cast<size_t>(rarest - terms.begin());
+        float upper = 0;
+        for (size_t i = 0; i < clauses_.size(); ++i) {
+          if (i != essential_) {
+            upper += clauses_[i].max_score;
+          }
+        }
+        // Same FP32 addition order as the score without the driving term.
+        other_max_ = upper;
+      }
+    }
     return Status::OK();
   }
 
@@ -278,6 +297,35 @@ class BatchDisjunction final : public DocIterator {
         started_ = true;
         return cached_doc_id_ = base_ + position_++;
       }
+      // If the other terms cannot beat the heap threshold on their own,
+      // only postings of the sparse term can win, even inside a busy window.
+      if (prune && competitive_ && essential_ < clauses_.size() &&
+          other_max_ <= threshold_ && !clauses_[essential_].eof) {
+        const auto &driver = clauses_[essential_];
+        const uint32_t target = driver.batch.docs[driver.offset];
+        seek_clauses(target);
+        if (!status_.ok()) {
+          return cached_doc_id_ = NO_MORE_DOCS;
+        }
+        float score = 0;
+        for (auto &clause : clauses_) {
+          if (!clause.eof && clause.batch.docs[clause.offset] == target) {
+            score += clause.scores[clause.offset++];
+            if (clause.offset == clause.batch.count) {
+              status_ = refill(clause);
+              if (!status_.ok()) {
+                return cached_doc_id_ = NO_MORE_DOCS;
+              }
+            }
+          }
+        }
+        if (score > threshold_) {
+          score_ = score;
+          started_ = true;
+          return cached_doc_id_ = target;
+        }
+        continue;
+      }
       if (!load_window(prune)) {
         eof_ = true;
         score_ = 0;
@@ -291,6 +339,8 @@ class BatchDisjunction final : public DocIterator {
   std::array<float, kWindowSize> scores_{};
   std::array<uint32_t, kWindowSize / 32> present_{};
   uint32_t base_{0}, position_{kWindowSize};
+  size_t essential_{SIZE_MAX};
+  float other_max_{std::numeric_limits<float>::infinity()};
   float threshold_{0}, score_{0};
   uint64_t cost_{0};
   bool sparse_{false}, competitive_{false}, started_{false}, eof_{false};

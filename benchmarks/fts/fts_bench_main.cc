@@ -51,6 +51,7 @@
 #include "db/common/rocksdb_context.h"
 #include "db/common/typedef.h"
 #include "db/fts_writing_collection.h"
+#include "db/index/column/fts_column/fts_ast_rewriter.h"
 #include "db/index/column/fts_column/fts_column_indexer.h"
 #include "db/index/column/fts_column/fts_indexer.h"
 #include "db/index/column/fts_column/fts_pipeline.h"
@@ -186,19 +187,28 @@ static FtsAstNodePtr build_query_ast_from_tokens(
     }
     return node;
   }
+  // Match the natural-language search entry point: a single token is a TERM,
+  // and repeated siblings in a composite are simplified before execution.
+  if (tokens.size() == 1) {
+    return std::make_unique<TermNode>(tokens.front().text);
+  }
+  FtsAstNodePtr ast;
   if (default_operator == "and") {
     auto and_node = std::make_unique<AndNode>();
     for (const auto &token : tokens) {
       and_node->children.push_back(std::make_unique<TermNode>(token.text));
     }
-    return and_node;
+    ast = std::move(and_node);
+  } else {
+    // Default: OR
+    auto or_node = std::make_unique<OrNode>();
+    for (const auto &token : tokens) {
+      or_node->children.push_back(std::make_unique<TermNode>(token.text));
+    }
+    ast = std::move(or_node);
   }
-  // Default: OR
-  auto or_node = std::make_unique<OrNode>();
-  for (const auto &token : tokens) {
-    or_node->children.push_back(std::make_unique<TermNode>(token.text));
-  }
-  return or_node;
+  zvec::fts::simplify(ast);
+  return ast;
 }
 
 // Validate -default_operator flag value. Returns true if valid.

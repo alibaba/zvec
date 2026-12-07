@@ -456,10 +456,13 @@ Result<FtsContainerReader::Pointer> FtsContainerReader::Open(
     if (!physical || physical->data_size() != section.length) {
       return tl::make_unexpected(Corrupt());
     }
+    const auto suffix = std::string_view(section.name)
+                            .substr(section.name.find_last_of('.') + 1);
     reader->section_by_name_.emplace(
-        section.name,
-        Section{&section, physical->base_data(),
-                physical->data_offset() % ailego::kVectorPageSize});
+        section.name, Section{&section, physical->base_data(),
+                              physical->data_offset() % ailego::kVectorPageSize,
+                              suffix == "doclen" &&
+                                  section.length > ailego::kVectorPageSize});
     checksum_count += section.length / reader->metadata_.layout_granule +
                       (section.length % reader->metadata_.layout_granule != 0);
   }
@@ -498,6 +501,46 @@ Status FtsContainerReader::refill_window(const Section &section, size_t offset,
                                          size_t length, FtsReadRange *window) {
   if (section.mapped && !scan_base_) {
     return mapped_window(section, offset, length, window);
+  }
+  // Fixed-size length records straddle native pages. Refill one cursor-owned
+  // allocation for both aligned and straddling reads instead of alternating a
+  // borrowed page and a short-lived copy. Verified scans use read() below.
+  const size_t page = ailego::kVectorPageSize;
+  if (section.copy_doc_lengths && paged_queries() && length <= page) {
+    using Block = core::IndexStorage::MemoryBlock;
+    if (window->block_.type_ != Block::MBT_HEAP_SCRATCH ||
+        !window->block_.can_reuse_scratch(page,
+                                          core::kBufferReadCopyAlignment)) {
+      *window = {};
+      auto lease = reserve(sizeof(FtsReadRange) + page);
+      if (lease) {
+        try {
+          window->block_ =
+              Block::AllocateOwned(page, core::kBufferReadCopyAlignment);
+          window->segment_ = storage_->get(section.metadata->name);
+          if (!window->segment_) {
+            *window = {};
+            return Corrupt();
+          }
+          window->lease_ = std::move(*lease);
+        } catch (const std::bad_alloc &) {
+          // A short cross-page record can still fit the ordinary range budget.
+          *window = {};
+        }
+      }
+    }
+    if (window->segment_) {
+      count_range();
+      if (window->segment_->fetch(offset, window->block_.data_, length) !=
+          length) {
+        auto status = StorageError(window->segment_->read_error());
+        *window = {};
+        return status;
+      }
+      window->skip_ = 0;
+      window->length_ = length;
+      return Status::OK();
+    }
   }
   if (paged_queries() &&
       window->block_.type_ == core::IndexStorage::MemoryBlock::MBT_BUFFERPOOL &&

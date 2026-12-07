@@ -16,7 +16,9 @@
 #include <cfenv>
 #include <cfloat>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include "fts_field.h"
 #include "fts_reader.h"
 
@@ -24,6 +26,9 @@ namespace zvec::fts {
 namespace {
 
 constexpr uint64_t kFullLengthBlockBytes = 4 + 16 + 128 * 4;
+// Shared across fields and collections so optional, long-lived bounds cannot
+// consume the page pool in a wide schema.
+std::atomic<size_t> score_cache_bytes{0};
 
 bool SupportsFiniteBounds() {
 #if defined(__FAST_MATH__) || defined(_M_FP_FAST) || FLT_EVAL_METHOD != 0 || \
@@ -67,13 +72,26 @@ Status Corrupt() {
       "Malformed FTS field/posting reference or statistics");
 }
 
+float RescaleVerifiedBound(float bound, float source_weight, float weight) {
+  if (source_weight == weight) {
+    return bound;
+  }
+  // bound covers round(source_weight * norm). Its successor covers the
+  // unrounded product. Rounding the quotient cannot undershoot the original
+  // FP32 norm, and the query's final multiplication is monotone.
+  const float norm =
+      std::nextafter(bound, std::numeric_limits<float>::infinity()) /
+      source_weight;
+  return weight * norm;
+}
+
 bool Contains(format::ByteRange outer, format::ByteRange inner) {
   return inner.offset >= outer.offset &&
          format::ValidRange(inner.offset - outer.offset, inner.length,
                             outer.length);
 }
 
-Status LoadLengthBlock(FtsSectionReader *reader, uint64_t ordinal,
+Status LoadLengthBlock(FtsSectionWindow *reader, uint64_t ordinal,
                        uint64_t rows, format::DocLengthBlockView *block,
                        uint64_t *loaded) {
   // A refill can drop the previous borrowed bytes even when it fails.
@@ -97,7 +115,7 @@ Status LoadLengthBlock(FtsSectionReader *reader, uint64_t ordinal,
   return Status::OK();
 }
 
-Result<FtsDocumentLength> ReadLength(FtsSectionReader *reader, uint32_t row,
+Result<FtsDocumentLength> ReadLength(FtsSectionWindow *reader, uint32_t row,
                                      uint64_t rows,
                                      format::DocLengthBlockView *block,
                                      uint64_t *loaded) {
@@ -161,6 +179,51 @@ Result<FtsFieldReader::Pointer> FtsFieldReader::Open(
   reader->scorer_.update_stats(reader->metadata().scoring_document_count,
                                reader->metadata().total_tokens);
   return reader;
+}
+
+FtsFieldReader::~FtsFieldReader() {
+  if (score_cache_) {
+    const size_t bytes = score_cache_size_ * sizeof(std::atomic<uint64_t>);
+    score_cache_.reset();
+    ailego::MemoryLimitPool::get_instance().release_metadata(bytes);
+    score_cache_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+  }
+}
+
+void FtsFieldReader::prepare_score_cache() {
+  std::call_once(score_cache_once_, [this] {
+    using Slot = std::atomic<uint64_t>;
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    const size_t capacity = pool.capacity();
+    const size_t limit = std::min<size_t>(64u << 10, capacity / 64);
+    const uint64_t records = skips_.size() / format::kPostingSkipBytes;
+    const size_t slots = std::min<uint64_t>(records, limit / sizeof(Slot));
+    const size_t bytes = slots * sizeof(Slot);
+    if (bytes == 0) {
+      return;
+    }
+    size_t used = score_cache_bytes.load(std::memory_order_relaxed);
+    do {
+      if (used > capacity / 16 - bytes) {
+        return;
+      }
+    } while (!score_cache_bytes.compare_exchange_weak(
+        used, used + bytes, std::memory_order_relaxed));
+    if (!pool.try_charge_metadata_without_reclaim(bytes)) {
+      score_cache_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+      return;
+    }
+    score_cache_.reset(new (std::nothrow) Slot[slots]);
+    if (!score_cache_) {
+      pool.release_metadata(bytes);
+      score_cache_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+      return;
+    }
+    for (size_t i = 0; i < slots; ++i) {
+      std::atomic_init(&score_cache_[i], uint64_t{0});
+    }
+    score_cache_size_ = slots;
+  });
 }
 
 const format::FieldMetadata &FtsFieldReader::metadata() const {
@@ -286,11 +349,11 @@ Result<std::unique_ptr<FtsPostingCursor>> FtsFieldReader::postings(
 
 FtsPostingCursor::FtsPostingCursor(std::shared_ptr<FtsFieldReader> field)
     : owner_(std::move(field)),
-      postings_(owner_->postings_, FtsSectionReader::Borrow{}),
-      skips_(owner_->skips_, FtsSectionReader::Borrow{}),
-      lengths_(owner_->lengths_, FtsSectionReader::Borrow{}),
-      position_index_(owner_->position_index_, FtsSectionReader::Borrow{}),
-      single_positions_(owner_->positions_, FtsSectionReader::Borrow{}) {}
+      postings_(owner_->postings_),
+      skips_(owner_->skips_),
+      lengths_(owner_->lengths_),
+      position_index_(owner_->position_index_),
+      single_positions_(owner_->positions_) {}
 
 Result<format::PostingSkip> FtsPostingCursor::skip(uint64_t ordinal) {
   const auto &term = term_.metadata();
@@ -579,19 +642,58 @@ Status FtsFieldReader::collect_topk(const FtsDictionaryEntry &term,
                              std::isfinite(out.avg_dl) && out.params.k1 >= 0 &&
                              std::isfinite(out.params.k1) &&
                              out.params.b >= 0 && out.params.b <= 1;
-  // A joined reader supplies its parent's effective weight and average length.
-  // A verified child bound applies only to identical FP32 scoring inputs.
-  const bool stored_bounds =
-      finite_bounds && usable_bounds(1.0f) &&
+  // Parent IDF/boost can vary; normalization still depends on the same
+  // parameters and average document length.
+  const bool same_norm =
+      finite_bounds && out.weight > 0 &&
       term.metadata().posting_tag == format::PostingTag::kPacked &&
       out.params.k1 == scorer_.params().k1 &&
       out.params.b == scorer_.params().b &&
-      out.avg_dl == scorer_.stats().avg_doc_len() &&
-      out.weight == scorer_.idf(term.metadata().document_frequency);
+      out.avg_dl == scorer_.stats().avg_doc_len();
+  const float source_weight =
+      same_norm && usable_bounds(1.0f)
+          ? scorer_.idf(term.metadata().document_frequency)
+          : 0.0f;
+  const bool stored_bounds = source_weight > 0 && std::isfinite(source_weight);
+  const uint64_t first_skip =
+      term.metadata().skips.offset / format::kPostingSkipBytes;
+  const bool learn =
+      same_norm && !stored_bounds &&
+      term.metadata().skips.offset % format::kPostingSkipBytes == 0 &&
+      first_skip < UINT32_MAX && cursor.block_count_ <= UINT32_MAX - first_skip;
+  // Reuse the first block's slot as a seen-term tag. A cold or displaced
+  // term pays for one tag, then scores normally until a second visit.
+  constexpr uint32_t seen_only = UINT32_MAX;  // A NaN, never a saved maximum.
+  bool repeated = false;
+  if (learn) {
+    prepare_score_cache();
+    if (score_cache_) {
+      const uint64_t tag = (first_skip + 1) << 32;
+      auto &first = score_cache_[first_skip % score_cache_size_];
+      repeated =
+          (first.load(std::memory_order_relaxed) >> 32) == first_skip + 1;
+      if (!repeated) {
+        first.store(tag | seen_only, std::memory_order_relaxed);
+      }
+    }
+  }
   std::array<float, FtsPostingBatch::kCapacity> scores;
   for (uint64_t ordinal = 0; ordinal < cursor.block_count_; ++ordinal) {
     const float threshold = out.topk.threshold();
-    if (stored_bounds && threshold > 0) {
+    const uint32_t key = static_cast<uint32_t>(first_skip + ordinal + 1);
+    auto *slot = repeated
+                     ? &score_cache_[(first_skip + ordinal) % score_cache_size_]
+                     : nullptr;
+    const uint64_t cached = slot ? slot->load(std::memory_order_relaxed) : 0;
+    const bool learned = slot && static_cast<uint32_t>(cached >> 32) == key &&
+                         static_cast<uint32_t>(cached) != seen_only;
+    float norm = 0;
+    if (learned) {
+      const auto bits = static_cast<uint32_t>(cached);
+      std::memcpy(&norm, &bits, sizeof(norm));
+    }
+    if (threshold > 0 &&
+        (stored_bounds || (learned && out.weight * norm <= threshold))) {
       auto record = cursor.skip(ordinal);
       if (!record) {
         return record.error();
@@ -599,7 +701,8 @@ Status FtsFieldReader::collect_topk(const FtsDictionaryEntry &term,
       if (record->last_doc >= rows) {
         return Status::InternalError("FTS posting outside its row domain");
       }
-      if (record->max_score <= threshold) {
+      if (learned || RescaleVerifiedBound(record->max_score, source_weight,
+                                          out.weight) <= threshold) {
         continue;
       }
     }
@@ -611,7 +714,7 @@ Status FtsFieldReader::collect_topk(const FtsDictionaryEntry &term,
     if (block.docs[block.count - 1] >= rows) {
       return Status::InternalError("FTS posting outside its row domain");
     }
-    if (finite_bounds && !stored_bounds && threshold > 0 &&
+    if (finite_bounds && !stored_bounds && !learned && threshold > 0 &&
         MaxShortestDocScore(block, out.weight, out.params, out.avg_dl,
                             threshold) <= threshold) {
       // Later equal scores cannot enter the heap. Skip their length reads.
@@ -621,9 +724,22 @@ Status FtsFieldReader::collect_topk(const FtsDictionaryEntry &term,
     if (!batch) {
       return batch.error();
     }
-    BM25Scorer::score_payload_batch(out.weight, batch->tfs, batch->lengths,
-                                    batch->count, out.params, out.avg_dl,
-                                    scores.data());
+    const bool fill_cache = slot && !learned;
+    BM25Scorer::score_payload_batch(fill_cache ? 1.0f : out.weight, batch->tfs,
+                                    batch->lengths, batch->count, out.params,
+                                    out.avg_dl, scores.data());
+    if (fill_cache) {
+      float maximum = 0;
+      for (uint32_t i = 0; i < batch->count; ++i) {
+        maximum = std::isfinite(scores[i])
+                      ? std::max(maximum, scores[i])
+                      : std::numeric_limits<float>::infinity();
+        scores[i] *= out.weight;
+      }
+      uint32_t bits;
+      std::memcpy(&bits, &maximum, sizeof(bits));
+      slot->store((uint64_t{key} << 32) | bits, std::memory_order_relaxed);
+    }
     for (uint32_t i = 0; i < batch->count; ++i) {
       out.topk.add(begin + batch->docs[i], scores[i]);
     }

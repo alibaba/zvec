@@ -86,6 +86,21 @@ Result<std::unique_ptr<FtsFieldWriter>> FtsFieldWriter::Create(
     }
     *spool = std::move(*created);
   }
+  // Every term replays its staging blocks from offset zero. Keep the hot
+  // prefix resident even when a single long list spills the remaining blocks.
+  const auto max_df =
+      std::min(writer->metadata_.present_count, writer->metadata_.total_tokens);
+  if (max_df > format::kBlockDocs) {
+    auto prefix = FtsSpool::Create(workspace);
+    if (!prefix) {
+      return tl::make_unexpected(prefix.error());
+    }
+    writer->raw_prefix_bytes_ = (*prefix)->reserve_reusable_prefix(
+        sizeof(writer->raw_block_), (max_df - 1) / format::kBlockDocs);
+    if (writer->raw_prefix_bytes_) {
+      writer->raw_prefix_ = std::move(*prefix);
+    }
+  }
   auto dictionary = FtsDictionaryWriter::Create(workspace);
   if (!dictionary) {
     return tl::make_unexpected(dictionary.error());
@@ -191,6 +206,14 @@ Status FtsFieldWriter::begin_term(uint64_t length, FtsTermSource source) {
   return Status::OK();
 }
 
+FtsSpool *FtsFieldWriter::raw_block_spool(uint64_t *offset) const {
+  if (*offset < raw_prefix_bytes_) {
+    return raw_prefix_.get();
+  }
+  *offset -= raw_prefix_bytes_;
+  return raw_.get();
+}
+
 Status FtsFieldWriter::store_raw(const RawPosting &posting) {
   static_assert(std::is_trivially_copyable_v<RawPosting>);
   if (raw_count_ == raw_block_.size()) {
@@ -198,8 +221,10 @@ Status FtsFieldWriter::store_raw(const RawPosting &posting) {
     // posting list sets the temporary space high-water mark.
     std::string_view bytes(reinterpret_cast<const char *>(raw_block_.data()),
                            sizeof(raw_block_));
-    auto status = raw_bytes_ < raw_->size() ? raw_->overwrite(raw_bytes_, bytes)
-                                            : raw_->append(bytes);
+    auto offset = raw_bytes_;
+    auto *spool = raw_block_spool(&offset);
+    auto status = offset < spool->size() ? spool->overwrite(offset, bytes)
+                                         : spool->append(bytes);
     raw_bytes_ += bytes.size();
     if (!status.ok()) {
       return status;
@@ -383,8 +408,9 @@ Status FtsFieldWriter::end_term() {
       std::array<RawPosting, format::kBlockDocs> staged;
       const RawPosting *raw = raw_block_.data();
       if (done < df_ - raw_count_) {
-        auto bytes = raw_->read(done * sizeof(RawPosting),
-                                block.count * sizeof(RawPosting));
+        uint64_t offset = done * sizeof(RawPosting);
+        auto *spool = raw_block_spool(&offset);
+        auto bytes = spool->read(offset, block.count * sizeof(RawPosting));
         if (!bytes) {
           return status_ = bytes.error();
         }

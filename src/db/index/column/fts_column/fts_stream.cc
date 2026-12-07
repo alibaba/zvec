@@ -25,6 +25,8 @@
 namespace zvec::fts {
 namespace {
 
+constexpr size_t kMinSpoolCapacity = 64;
+
 Status IoError() {
   return {StatusCode::UNAVAILABLE, "FTS temporary section I/O failed"};
 }
@@ -192,7 +194,7 @@ bool FtsSpool::reserve_memory(uint64_t required) {
   const size_t doubled = capacity_ <= available / 2 ? capacity_ * 2 : available;
   const size_t capacity =
       std::max(static_cast<size_t>(required),
-               std::min(available, std::max<size_t>(64, doubled)));
+               std::min(available, std::max(kMinSpoolCapacity, doubled)));
   std::unique_ptr<char[]> grown(new (std::nothrow) char[capacity]);
   if (!grown) {
     return false;
@@ -204,6 +206,20 @@ bool FtsSpool::reserve_memory(uint64_t required) {
   workspace_->memory_left_ = available - capacity + capacity_;
   capacity_ = capacity;
   return true;
+}
+
+size_t FtsSpool::reserve_reusable_prefix(size_t block_bytes, uint64_t blocks) {
+  if (size_ || capacity_ || !block_bytes) {
+    return 0;
+  }
+  const size_t allowance = workspace_->memory_left_ / 16;
+  if (allowance < kMinSpoolCapacity) {
+    return 0;
+  }
+  const size_t available_blocks = allowance / block_bytes;
+  const size_t bytes =
+      std::min<uint64_t>(available_blocks, blocks) * block_bytes;
+  return bytes && reserve_memory(bytes) ? bytes : 0;
 }
 
 Status FtsSpool::append(std::string_view bytes) {
@@ -321,7 +337,7 @@ Status FtsSpool::copy_to(FtsContainerWriter *container,
   return status.ok() ? container->end_section() : status;
 }
 
-Result<FtsSectionReader::Layout> FtsSectionReader::Resolve(
+Result<FtsSectionWindow::Layout> FtsSectionWindow::Resolve(
     FtsContainerReader::Pointer container, const std::string &section) {
   if (!container) {
     return tl::make_unexpected(
@@ -350,7 +366,7 @@ Result<std::unique_ptr<FtsSectionReader>> FtsSectionReader::Open(
   return std::make_unique<FtsSectionReader>(std::move(*layout));
 }
 
-Result<std::string_view> FtsSectionReader::refill(uint64_t offset,
+Result<std::string_view> FtsSectionWindow::refill(uint64_t offset,
                                                   size_t length) {
   if (!format::ValidRange(offset, length, size())) {
     return tl::make_unexpected(

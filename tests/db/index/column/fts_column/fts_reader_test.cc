@@ -55,7 +55,7 @@ class FtsReaderTest : public FtsWorkspaceTest {
     std::remove(custom_path_.c_str());
   }
 
-  void build(uint32_t rows = 300) {
+  void build(uint32_t rows = 300, uint32_t rare_every = 0) {
     // Independent text input for both formats. The test's small in-memory
     // oracle is not a production conversion path.
     std::map<std::string, std::map<uint32_t, std::vector<uint32_t>>> terms;
@@ -74,7 +74,7 @@ class FtsReaderTest : public FtsWorkspaceTest {
         for (uint32_t i = 0; i < row % 7; ++i) {
           text += " delta";
         }
-        if (row + 1 == rows) {
+        if (row + 1 == rows || (rare_every && row % rare_every == 0)) {
           text += " unique";
         }
       }
@@ -555,6 +555,49 @@ TEST_F(FtsReaderTest, CompetitiveBatchSkipsRangesBeforeTheRarePosting) {
       EXPECT_LT((*file)->read_stats().range_reads - before, full_reads);
     }
   }
+}
+
+TEST_F(FtsReaderTest, EssentialTermSeeksInsideEveryPopulatedWindow) {
+  build(16000, 997);
+  auto file = FtsContainerReader::Open(custom_path_, false);
+  ASSERT_TRUE(file);
+  auto field = FtsFieldReader::Open(*file, 0);
+  ASSERT_TRUE(field);
+  auto reader = OpenCustomFtsReader(*field);
+  ASSERT_TRUE(reader);
+  auto alpha = (*reader)->lookup("alpha");
+  auto rare = (*reader)->lookup("unique");
+  auto gamma = (*reader)->lookup("gamma");
+  ASSERT_TRUE(alpha && *alpha && rare && *rare && gamma && *gamma);
+  auto make = [&] {
+    return CreateBatchDisjunction({{*alpha, 0.25f}, {*rare, 2.0f}, {*gamma, 1}},
+                                  (*reader)->scorer());
+  };
+  const float threshold = (*alpha)->max_score(0.25f) + (*gamma)->max_score(1);
+  auto full = make();
+  ASSERT_TRUE(full);
+  std::vector<std::pair<uint32_t, float>> expected, actual;
+  auto before = (*file)->start_read_stats().range_reads;
+  for (auto doc = (*full)->next_doc(); doc != UINT32_MAX;
+       doc = (*full)->next_doc()) {
+    if ((*full)->score() > threshold) {
+      expected.emplace_back(doc, (*full)->score());
+    }
+  }
+  ASSERT_TRUE((*full)->status().ok());
+  ASSERT_GT(expected.size(), 10u);
+  const auto full_reads = (*file)->read_stats().range_reads - before;
+  auto pruned = make();
+  ASSERT_TRUE(pruned);
+  (*pruned)->set_min_competitive_score(threshold);
+  before = (*file)->read_stats().range_reads;
+  for (auto doc = (*pruned)->next_doc(); doc != UINT32_MAX;
+       doc = (*pruned)->next_doc()) {
+    actual.emplace_back(doc, (*pruned)->score());
+  }
+  EXPECT_TRUE((*pruned)->status().ok());
+  EXPECT_EQ(actual, expected);
+  EXPECT_LT((*file)->read_stats().range_reads - before, full_reads);
 }
 
 TEST_F(FtsReaderTest, BatchAdvancePreservesTheLandingPostingAndItsScore) {

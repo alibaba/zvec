@@ -89,6 +89,9 @@ class FtsSpool {
   uint64_t size() const {
     return size_;
   }
+  // Reserve a block-aligned prefix in an empty reusable stream. Keep at
+  // least 15/16 of the available staging memory for other streams.
+  size_t reserve_reusable_prefix(size_t block_bytes, uint64_t blocks);
   Status append(std::string_view bytes);
   Status overwrite(uint64_t offset, std::string_view bytes);
   Result<std::string> read(uint64_t offset, size_t length);
@@ -117,7 +120,7 @@ class FtsSpool {
 // Cursor-local read-window reuse. Views survive until the next read on this
 // object. The cursor pins the generation and the cache owns its range lease.
 // Different cursors never share mutable state, but can share backend pages.
-class FtsSectionReader {
+class FtsSectionWindow {
  public:
   // Resolved once per immutable field generation. Standalone cursors take a
   // pin; a posting cursor already holds the field that owns these layouts.
@@ -128,6 +131,7 @@ class FtsSectionReader {
     }
 
    private:
+    friend class FtsSectionWindow;
     friend class FtsSectionReader;
     FtsContainerReader::Pointer owner_;
     const FtsContainerReader::Section *section_{nullptr};
@@ -135,12 +139,6 @@ class FtsSectionReader {
   };
   static Result<Layout> Resolve(FtsContainerReader::Pointer container,
                                 const std::string &section);
-  explicit FtsSectionReader(Layout layout)
-      : FtsSectionReader(layout, Borrow{}) {
-    pin_ = std::move(layout.owner_);
-  }
-  static Result<std::unique_ptr<FtsSectionReader>> Open(
-      FtsContainerReader::Pointer container, const std::string &section);
   uint64_t size() const {
     return section_->metadata->length;
   }
@@ -163,18 +161,29 @@ class FtsSectionReader {
 
  private:
   friend class FtsPostingCursor;
-  struct Borrow {};
-  FtsSectionReader(const Layout &layout, Borrow)
+  friend class FtsSectionReader;
+  explicit FtsSectionWindow(const Layout &layout)
       : container_(layout.owner_.get()),
         section_(layout.section_),
         granule_(layout.granule_) {}
   Result<std::string_view> refill(uint64_t offset, size_t length);
-  FtsContainerReader::Pointer pin_;
   FtsContainerReader *container_;
   const FtsContainerReader::Section *section_;
   uint64_t granule_;
   uint64_t cache_start_{0};
   FtsReadRange cache_;
+};
+
+// Standalone readers retain their own generation across window refills.
+class FtsSectionReader final : public FtsSectionWindow {
+ public:
+  explicit FtsSectionReader(Layout layout)
+      : FtsSectionWindow(layout), pin_(std::move(layout.owner_)) {}
+  static Result<std::unique_ptr<FtsSectionReader>> Open(
+      FtsContainerReader::Pointer container, const std::string &section);
+
+ private:
+  FtsContainerReader::Pointer pin_;
 };
 
 }  // namespace zvec::fts

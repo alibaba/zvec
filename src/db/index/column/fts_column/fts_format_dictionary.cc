@@ -171,65 +171,108 @@ Result<std::string> EncodeDictionary(const DictionaryBlock &block) {
   return out;
 }
 
-Result<DictionaryBlock> DecodeDictionary(std::string_view bytes,
-                                         size_t budget) {
+namespace {
+
+// Reuse one ordinary term's storage. The encoded prefix is identical in the
+// old and new keys, so ordering depends only on the two remaining suffixes.
+template <typename Visitor>
+Status VisitDictionary(std::string_view bytes, size_t budget, uint64_t *first,
+                       size_t *count, std::optional<ByteRange> *oversized,
+                       Visitor visit) {
   if (bytes.size() > kDictionaryBlockBytes) {
-    return tl::make_unexpected(Corrupt());
+    return Corrupt();
   }
   Decoder decoder(bytes);
-  DictionaryBlock block;
-  block.first_ordinal = decoder.u64();
-  const auto count = decoder.u32();
+  *first = decoder.u64();
+  *count = decoder.u32();
   const auto flags = decoder.u32();
-  if (!decoder.ok() || count == 0 || count > kDictionaryBlockTerms ||
-      count > UINT64_MAX - block.first_ordinal) {
-    return tl::make_unexpected(Corrupt());
+  if (!decoder.ok() || *count == 0 || *count > kDictionaryBlockTerms ||
+      *count > UINT64_MAX - *first) {
+    return Corrupt();
   }
   if (flags == 1) {
-    ByteRange range;
-    range.offset = decoder.u64();
-    range.length = decoder.u64();
-    if (count != 1 || range.length == 0 || !ValidReference(range) ||
+    const ByteRange range{decoder.u64(), decoder.u64()};
+    if (*count != 1 || range.length == 0 || !ValidReference(range) ||
         !decoder.done()) {
-      return tl::make_unexpected(Corrupt());
+      return Corrupt();
     }
-    block.oversized = range;
-    return block;
+    *oversized = range;
+    return Status::OK();
   }
   if (flags != 0) {
-    return tl::make_unexpected(
-        Status::NotSupported("Unknown FTS dictionary flags"));
+    return Status::NotSupported("Unknown FTS dictionary flags");
   }
-  size_t decoded_size = 0;
-  block.terms.reserve(count);
-  for (uint32_t i = 0; i < count; ++i) {
-    const uint64_t prefix = decoder.varint();
-    const uint64_t suffix_length = decoder.varint();
-    const auto suffix = decoder.take(suffix_length);
-    const std::string_view previous =
-        i == 0 ? std::string_view{} : block.terms.back();
-    if (!decoder.ok() || prefix > previous.size() ||
-        suffix_length > kDictionaryBlockBytes - prefix) {
-      return tl::make_unexpected(Corrupt());
+  std::array<char, kDictionaryBlockBytes> key;
+  size_t previous_size = 0;
+  for (size_t i = 0; i < *count; ++i) {
+    const auto prefix_length = decoder.varint();
+    const auto suffix = decoder.take(decoder.varint());
+    if (!decoder.ok() || prefix_length > previous_size ||
+        suffix.size() > key.size() - prefix_length) {
+      return Corrupt();
     }
-    const size_t term_length = static_cast<size_t>(prefix + suffix_length);
-    if (term_length > budget - decoded_size) {
-      return tl::make_unexpected(BudgetExceeded());
+    const auto prefix = static_cast<size_t>(prefix_length);
+    const size_t length = prefix + suffix.size();
+    if (length > budget) {
+      return BudgetExceeded();
     }
-    decoded_size += term_length;
-    std::string term;
-    term.reserve(term_length);
-    term.append(previous.substr(0, static_cast<size_t>(prefix)));
-    term.append(suffix);
-    if (i != 0 && CompareTerms(previous, term) >= 0) {
-      return tl::make_unexpected(Corrupt());
+    budget -= length;
+    if (i != 0 && CompareTerms({key.data() + prefix, previous_size - prefix},
+                               suffix) >= 0) {
+      return Corrupt();
     }
-    block.terms.push_back(std::move(term));
+    if (!suffix.empty()) {
+      std::memcpy(key.data() + prefix, suffix.data(), suffix.size());
+    }
+    previous_size = length;
+    visit(i, std::string_view(key.data(), length));
   }
-  if (!decoder.done()) {
-    return tl::make_unexpected(Corrupt());
+  return decoder.done() ? Status::OK() : Corrupt();
+}
+}  // namespace
+
+Result<DictionaryBlock> DecodeDictionary(std::string_view bytes,
+                                         size_t budget) {
+  DictionaryBlock block;
+  size_t count = 0;
+  const auto status =
+      VisitDictionary(bytes, budget, &block.first_ordinal, &count,
+                      &block.oversized, [&](size_t i, std::string_view key) {
+                        if (i == 0) {
+                          block.terms.reserve(count);
+                        }
+                        block.terms.emplace_back(key);
+                      });
+  if (!status.ok()) {
+    return tl::make_unexpected(status);
   }
   return block;
+}
+
+Result<DictionarySelection> SelectDictionaryTerm(std::string_view bytes,
+                                                 DictionaryTarget target) {
+  DictionarySelection result;
+  const auto *lower = std::get_if<std::string_view>(&target);
+  const size_t index = lower ? SIZE_MAX : std::get<size_t>(target);
+  result.index = SIZE_MAX;
+  const auto status = VisitDictionary(
+      bytes, kDictionaryDecodeBudget, &result.first_ordinal, &result.count,
+      &result.oversized, [&](size_t i, std::string_view key) {
+        if (result.index == SIZE_MAX &&
+            (i == index || (lower && CompareTerms(key, *lower) >= 0))) {
+          result.index = i;
+          result.term.assign(key);
+        }
+      });
+  if (!status.ok()) {
+    return tl::make_unexpected(status);
+  }
+  if (result.oversized && (lower || index == 0)) {
+    result.index = 0;
+  } else if (result.index == SIZE_MAX) {
+    result.index = result.count;
+  }
+  return result;
 }
 
 Result<std::string> EncodeTermMetadata(const TermMetadata &term) {
