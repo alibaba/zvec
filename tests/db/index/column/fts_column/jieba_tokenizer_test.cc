@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -36,12 +37,18 @@ using zvec::fts::EmbeddedJiebaHmmModel;
 using zvec::fts::JiebaTokenizer;
 using zvec::fts::Token;
 
+#ifndef _WIN32
 constexpr char kDictEnv[] = "ZVEC_JIEBA_DICT_DIR";
+#endif
 const std::string kDictDir{JIEBA_DICT_DIR};
 
 int set_dict_env(const char *value) {
 #ifdef _WIN32
-  return _putenv_s(kDictEnv, value ? value : "");
+  const auto wide = std::filesystem::u8path(value ? value : "").wstring();
+  return SetEnvironmentVariableW(L"ZVEC_JIEBA_DICT_DIR",
+                                 value ? wide.c_str() : nullptr)
+             ? 0
+             : -1;
 #else
   return value ? setenv(kDictEnv, value, 1) : unsetenv(kDictEnv);
 #endif
@@ -84,11 +91,32 @@ void expect_invalid_init(const JsonObject &config) {
 class JiebaEmbeddedTokenizerTest : public ::testing::Test {
  protected:
   void SetUp() override {
+#if defined(_WIN32) && defined(ZVEC_TEST_EXPECTED_ACP)
+    if (GetACP() != ZVEC_TEST_EXPECTED_ACP) {
+      GTEST_SKIP() << "process ACP is " << GetACP() << ", expected "
+                   << ZVEC_TEST_EXPECTED_ACP;
+    }
+#endif
+#ifdef _WIN32
+    const DWORD size =
+        GetEnvironmentVariableW(L"ZVEC_JIEBA_DICT_DIR", nullptr, 0);
+    had_env_ = size != 0;
+    if (had_env_) {
+      std::wstring value(size, L'\0');
+      const DWORD length =
+          GetEnvironmentVariableW(L"ZVEC_JIEBA_DICT_DIR", value.data(), size);
+      ASSERT_LT(length, size);
+      value.resize(length);
+      saved_env_ = std::filesystem::path(value).u8string();
+    }
+#else
     const char *env = std::getenv(kDictEnv);
     had_env_ = env != nullptr;
     if (had_env_) {
       saved_env_ = env;
     }
+#endif
+    environment_saved_ = true;
     ASSERT_EQ(set_dict_env(nullptr), 0);
 
     static std::atomic<uint64_t> sequence{0};
@@ -104,7 +132,9 @@ class JiebaEmbeddedTokenizerTest : public ::testing::Test {
   }
 
   void TearDown() override {
-    EXPECT_EQ(set_dict_env(had_env_ ? saved_env_.c_str() : nullptr), 0);
+    if (environment_saved_) {
+      EXPECT_EQ(set_dict_env(had_env_ ? saved_env_.c_str() : nullptr), 0);
+    }
     if (!temp_dir_.empty()) {
       std::error_code error;
       std::filesystem::remove_all(temp_dir_, error);
@@ -114,12 +144,12 @@ class JiebaEmbeddedTokenizerTest : public ::testing::Test {
 
   std::string write_user_dict(const std::string &filename,
                               const std::string &word) {
-    const auto path = temp_dir_ / filename;
+    const auto path = temp_dir_ / std::filesystem::u8path(filename);
     std::ofstream output(path, std::ios::binary);
     output << word << " 100000000 nz\n";
     output.close();
     EXPECT_TRUE(output.good());
-    return path.string();
+    return path.u8string();
   }
 
   std::filesystem::path temp_dir_;
@@ -127,6 +157,7 @@ class JiebaEmbeddedTokenizerTest : public ::testing::Test {
  private:
   std::string saved_env_;
   bool had_env_{false};
+  bool environment_saved_{false};
 };
 
 // Register this test first so a normal run races the first cache
@@ -296,7 +327,7 @@ TEST_F(JiebaEmbeddedTokenizerTest, PrepareDefersEmbeddedDictionary) {
             std::future_status::deferred);
 
   // A later environment change must not redirect the prepared tokenizer.
-  ASSERT_EQ(set_dict_env((temp_dir_ / "missing").string().c_str()), 0);
+  ASSERT_EQ(set_dict_env((temp_dir_ / "missing").u8string().c_str()), 0);
   std::vector<std::thread> threads;
   for (int i = 0; i < 8; ++i) {
     threads.emplace_back([&]() {
@@ -316,15 +347,19 @@ TEST_F(JiebaEmbeddedTokenizerTest, PrepareBindsExternalDictionaryImmediately) {
   zvec::fts::FtsIndexParams params;
   params.tokenizer_name = "jieba";
   params.extra_params = R"({"cut_mode":"full"})";
-  ASSERT_EQ(set_dict_env(temp_dir_.string().c_str()), 0);
+  const std::string dirname = "中文_日本語_한국어_😀";
+  const auto directory = temp_dir_ / std::filesystem::u8path(dirname);
+  ASSERT_TRUE(std::filesystem::create_directory(directory));
+  ASSERT_EQ(set_dict_env(directory.u8string().c_str()), 0);
   EXPECT_FALSE(zvec::fts::TokenizerFactory::prepare(params).has_value());
 
   const std::string word = "星河咕噜引擎";
-  const auto path = write_user_dict("jieba.dict.utf8", word);
+  const auto path = write_user_dict(dirname + "/jieba.dict.utf8", word);
   auto prepared = zvec::fts::TokenizerFactory::prepare(params);
   ASSERT_TRUE(prepared.has_value());
   std::error_code error;
-  ASSERT_TRUE(std::filesystem::remove(path, error)) << error.message();
+  ASSERT_TRUE(std::filesystem::remove(std::filesystem::u8path(path), error))
+      << error.message();
   const auto &pipeline = prepared->get();
   ASSERT_TRUE(pipeline.has_value());
   const auto tokens = (*pipeline)->process(word);
@@ -333,8 +368,12 @@ TEST_F(JiebaEmbeddedTokenizerTest, PrepareBindsExternalDictionaryImmediately) {
 }
 
 TEST_F(JiebaEmbeddedTokenizerTest, AllModesMatchExternalDictionaryAndModel) {
-  ASSERT_TRUE(std::ifstream(kDictDir + "/jieba.dict.utf8").good());
-  ASSERT_TRUE(std::ifstream(kDictDir + "/hmm_model.utf8").good());
+  ASSERT_TRUE(
+      std::ifstream(std::filesystem::u8path(kDictDir) / "jieba.dict.utf8")
+          .good());
+  ASSERT_TRUE(
+      std::ifstream(std::filesystem::u8path(kDictDir) / "hmm_model.utf8")
+          .good());
   const std::vector<std::string> texts{"",
                                        "中文分词技术",
                                        "中华人民共和国成立",
@@ -427,7 +466,8 @@ TEST_F(JiebaEmbeddedTokenizerTest, SharedTokenizerSupportsConcurrentTokenize) {
 }
 
 TEST_F(JiebaEmbeddedTokenizerTest, PerFieldBeatsEnvironmentDirectory) {
-  ASSERT_EQ(set_dict_env((temp_dir_ / "missing_env_dict").string().c_str()), 0);
+  ASSERT_EQ(set_dict_env((temp_dir_ / "missing_env_dict").u8string().c_str()),
+            0);
   JiebaTokenizer tokenizer;
   ASSERT_TRUE(tokenizer.init(make_config("search", kDictDir)).ok());
   EXPECT_TRUE(contains_token(tokenizer.tokenize("中文分词技术"), "中文"));
@@ -436,7 +476,7 @@ TEST_F(JiebaEmbeddedTokenizerTest, PerFieldBeatsEnvironmentDirectory) {
 TEST_F(JiebaEmbeddedTokenizerTest, EnvironmentDirectoryBeatsEmbeddedDefaults) {
   const std::string word = "星河咕噜引擎";
   write_user_dict("jieba.dict.utf8", word);
-  ASSERT_EQ(set_dict_env(temp_dir_.string().c_str()), 0);
+  ASSERT_EQ(set_dict_env(temp_dir_.u8string().c_str()), 0);
 
   JiebaTokenizer tokenizer;
   ASSERT_TRUE(tokenizer.init(make_config("full")).ok());
@@ -446,12 +486,23 @@ TEST_F(JiebaEmbeddedTokenizerTest, EnvironmentDirectoryBeatsEmbeddedDefaults) {
 }
 
 TEST_F(JiebaEmbeddedTokenizerTest, InvalidConfiguredDirectoryDoesNotFallBack) {
-  const std::string missing = (temp_dir_ / "missing_dict").string();
+  const std::string missing = (temp_dir_ / "missing_dict").u8string();
   ASSERT_EQ(set_dict_env(kDictDir.c_str()), 0);
   expect_invalid_init(make_config("search", missing));
 
   ASSERT_EQ(set_dict_env(missing.c_str()), 0);
   expect_invalid_init(make_config());
+}
+
+TEST_F(JiebaEmbeddedTokenizerTest, EmptyEnvironmentUsesEmbeddedDefaults) {
+  ASSERT_EQ(set_dict_env(""), 0);
+#ifdef _WIN32
+  // A successful empty environment lookup must not reuse a prior Win32 error.
+  SetLastError(ERROR_ACCESS_DENIED);
+#endif
+  JiebaTokenizer tokenizer;
+  ASSERT_TRUE(tokenizer.init(make_config()).ok());
+  EXPECT_TRUE(contains_token(tokenizer.tokenize("中文分词技术"), "中文"));
 }
 
 TEST_F(JiebaEmbeddedTokenizerTest, ExternalResourcesAreRequiredOnlyByMode) {
@@ -474,23 +525,24 @@ TEST_F(JiebaEmbeddedTokenizerTest, ExternalResourcesAreRequiredOnlyByMode) {
   const std::string text = "中文分词技术星河咕噜引擎";
   JiebaTokenizer full;
   JiebaTokenizer full_default;
-  ASSERT_TRUE(full.init(make_config("full", dict_only.string())).ok());
+  ASSERT_TRUE(full.init(make_config("full", dict_only.u8string())).ok());
   ASSERT_TRUE(full_default.init(make_config("full")).ok());
   expect_same_tokens(full.tokenize(text), full_default.tokenize(text));
 
   // HMM mode does not use either a dictionary or a user dictionary.
   JiebaTokenizer hmm;
   JiebaTokenizer hmm_default;
-  ASSERT_TRUE(hmm.init(make_config("hmm", model_only.string(),
-                                   (temp_dir_ / "missing_user.utf8").string()))
-                  .ok());
+  ASSERT_TRUE(
+      hmm.init(make_config("hmm", model_only.u8string(),
+                           (temp_dir_ / "missing_user.utf8").u8string()))
+          .ok());
   ASSERT_TRUE(hmm_default.init(make_config("hmm")).ok());
   expect_same_tokens(hmm.tokenize(text), hmm_default.tokenize(text));
 
   for (const std::string mode : {"search", "mix"}) {
     SCOPED_TRACE(mode);
-    expect_invalid_init(make_config(mode, dict_only.string()));
-    expect_invalid_init(make_config(mode, model_only.string()));
+    expect_invalid_init(make_config(mode, dict_only.u8string()));
+    expect_invalid_init(make_config(mode, model_only.u8string()));
   }
 }
 
@@ -502,12 +554,12 @@ TEST_F(JiebaEmbeddedTokenizerTest, EmptyExternalResourcesAreRejected) {
   model.close();
   ASSERT_TRUE(model.good());
 
-  expect_invalid_init(make_config("full", temp_dir_.string()));
-  expect_invalid_init(make_config("hmm", temp_dir_.string()));
+  expect_invalid_init(make_config("full", temp_dir_.u8string()));
+  expect_invalid_init(make_config("hmm", temp_dir_.u8string()));
 }
 
 TEST_F(JiebaEmbeddedTokenizerTest, MissingUserDictionaryReturnsError) {
-  const std::string missing = (temp_dir_ / "missing_user.utf8").string();
+  const std::string missing = (temp_dir_ / "missing_user.utf8").u8string();
   const std::string valid = write_user_dict("valid.utf8", "星河咕噜引擎");
   expect_invalid_init(make_config("mix", "", missing));
   expect_invalid_init(make_config("mix", kDictDir, missing));
@@ -531,11 +583,12 @@ TEST_F(JiebaEmbeddedTokenizerTest,
   for (const std::string delimiter : {"|", ";"}) {
     SCOPED_TRACE(delimiter);
     JiebaTokenizer tokenizer;
-    ASSERT_TRUE(tokenizer
-                    .init(make_config("mix", "",
-                                      first + delimiter + empty_path.string() +
-                                          delimiter + second))
-                    .ok());
+    ASSERT_TRUE(
+        tokenizer
+            .init(make_config(
+                "mix", "",
+                first + delimiter + empty_path.u8string() + delimiter + second))
+            .ok());
     const auto tokens = tokenizer.tokenize(first_word + "和" + second_word);
     EXPECT_TRUE(contains_token(tokens, first_word));
     EXPECT_TRUE(contains_token(tokens, second_word));
@@ -559,13 +612,134 @@ TEST_F(JiebaEmbeddedTokenizerTest,
     expect_same_tokens(tokenizer.tokenize(text), expected);
 
     EXPECT_FALSE(
-        tokenizer.init(make_config(mode, (temp_dir_ / "missing_dict").string()))
+        tokenizer
+            .init(make_config(mode, (temp_dir_ / "missing_dict").u8string()))
             .ok());
     EXPECT_FALSE(tokenizer.is_valid());
     EXPECT_TRUE(tokenizer.tokenize(text).empty());
     ASSERT_TRUE(tokenizer.init(make_config(mode)).ok());
     expect_same_tokens(tokenizer.tokenize(text), expected);
   }
+}
+
+TEST_F(JiebaEmbeddedTokenizerTest, UnicodeExternalAndUserDictionaryPaths) {
+  const auto resource_dir =
+      temp_dir_ / std::filesystem::u8path("中文 日本語 한국어 😀 dict");
+  ASSERT_TRUE(std::filesystem::create_directory(resource_dir));
+  for (const char *name : {"jieba.dict.utf8", "hmm_model.utf8"}) {
+    ASSERT_TRUE(std::filesystem::copy_file(
+        std::filesystem::u8path(kDictDir) / name, resource_dir / name));
+  }
+  const std::string word = "星河咕噜引擎";
+  const auto user_dict =
+      write_user_dict("中文 日本語 한국어 😀 dict/用户 词典.utf8", word);
+  for (const std::string mode : {"search", "mix", "full", "hmm"}) {
+    SCOPED_TRACE(mode);
+    JiebaTokenizer expected;
+    ASSERT_TRUE(expected.init(make_config(mode, "", user_dict)).ok());
+    for (const std::string suffix : {"", "/"}) {
+      const auto dir = resource_dir.u8string() + suffix;
+      JiebaTokenizer configured;
+      ASSERT_TRUE(configured.init(make_config(mode, dir, user_dict)).ok());
+      expect_same_tokens(configured.tokenize(word), expected.tokenize(word));
+
+      ASSERT_EQ(set_dict_env(dir.c_str()), 0);
+      JiebaTokenizer environment;
+      ASSERT_TRUE(environment.init(make_config(mode, "", user_dict)).ok());
+      expect_same_tokens(environment.tokenize(word), expected.tokenize(word));
+      ASSERT_EQ(set_dict_env(nullptr), 0);
+    }
+  }
+}
+
+#ifdef _WIN32
+TEST_F(JiebaEmbeddedTokenizerTest,
+       InvalidEnvironmentReturnsErrorWithoutFallback) {
+  const wchar_t invalid[] = {0xd800, 0};
+  ASSERT_TRUE(SetEnvironmentVariableW(L"ZVEC_JIEBA_DICT_DIR", invalid));
+  expect_invalid_init(make_config());
+
+  // An explicit field directory still takes precedence over the environment.
+  JiebaTokenizer tokenizer;
+  ASSERT_TRUE(tokenizer.init(make_config("search", kDictDir)).ok());
+  EXPECT_TRUE(contains_token(tokenizer.tokenize("中文分词技术"), "中文"));
+}
+
+TEST_F(JiebaEmbeddedTokenizerTest, InvalidUtf8PathsReturnError) {
+  const auto invalid = temp_dir_.u8string() + "/invalid_\xff";
+  expect_invalid_init(make_config("search", invalid));
+  expect_invalid_init(make_config("mix", "", invalid));
+}
+
+TEST_F(JiebaEmbeddedTokenizerTest,
+       ExtendedLengthExternalAndUserDictionaryPaths) {
+  // Exceed MAX_PATH and retain the prefix when appending resource filenames.
+  auto extended = std::filesystem::absolute(temp_dir_).wstring();
+  if (extended.compare(0, 4, L"\\\\?\\") == 0) {
+    // The temporary directory may already use an extended-length path.
+  } else if (extended.compare(0, 2, L"\\\\") == 0) {
+    extended = L"\\\\?\\UNC\\" + extended.substr(2);
+  } else {
+    extended = L"\\\\?\\" + extended;
+  }
+  // Cleanup must also retain the prefix for children beyond MAX_PATH.
+  temp_dir_ = std::filesystem::path(extended);
+  auto resource_dir = temp_dir_;
+  for (int i = 0; i < 6; ++i) {
+    resource_dir /=
+        std::filesystem::u8path("中文_abcdefghijklmnopqrstuvwxyz0123456789");
+  }
+  ASSERT_GT(resource_dir.native().size(), MAX_PATH);
+  ASSERT_TRUE(std::filesystem::create_directories(resource_dir));
+  for (const char *name : {"jieba.dict.utf8", "hmm_model.utf8"}) {
+    ASSERT_TRUE(std::filesystem::copy_file(
+        std::filesystem::u8path(kDictDir) / name, resource_dir / name));
+  }
+  const std::string word = "星河咕噜引擎";
+  const auto user_dict = resource_dir / L"user.utf8";
+  {
+    std::ofstream output(user_dict);
+    output << word << " 100000000 nz\n";
+    ASSERT_TRUE(output.good());
+  }
+  // Exercise mixed separators in a user dictionary with an extended prefix.
+  const auto user_dict_path = resource_dir.u8string() + "/user.utf8";
+  for (const std::string suffix : {"", "\\", "/"}) {
+    const auto dir = resource_dir.u8string() + suffix;
+    for (const std::string mode : {"search", "mix", "full", "hmm"}) {
+      SCOPED_TRACE(mode + " " + dir);
+      JiebaTokenizer expected;
+      ASSERT_EQ(set_dict_env(nullptr), 0);
+      ASSERT_TRUE(expected.init(make_config(mode, "", user_dict_path)).ok());
+      JiebaTokenizer configured;
+      ASSERT_TRUE(configured.init(make_config(mode, dir, user_dict_path)).ok());
+      expect_same_tokens(configured.tokenize(word), expected.tokenize(word));
+      ASSERT_EQ(set_dict_env(dir.c_str()), 0);
+      JiebaTokenizer environment;
+      ASSERT_TRUE(environment.init(make_config(mode, "", user_dict_path)).ok());
+      expect_same_tokens(environment.tokenize(word), expected.tokenize(word));
+    }
+  }
+}
+#endif
+
+TEST_F(JiebaEmbeddedTokenizerTest, FileOpenFailuresThrowInsteadOfAborting) {
+  const auto missing = (temp_dir_ / "missing.utf8").u8string();
+  // Exercise the actual library open, including failures after prevalidation.
+  EXPECT_THROW({ cppjieba::DictTrie dict(missing); }, std::runtime_error);
+  EXPECT_THROW({ cppjieba::HMMModel model(missing); }, std::runtime_error);
+  auto embedded = zvec::fts::get_embedded_jieba_dict();
+  ASSERT_TRUE(embedded.has_value());
+  EXPECT_THROW(
+      { cppjieba::DictTrie dict(**embedded, missing); }, std::runtime_error);
+}
+
+TEST_F(JiebaEmbeddedTokenizerTest, DirectoriesAreNotDictionaryFiles) {
+  expect_invalid_init(make_config("mix", "", temp_dir_.u8string()));
+  ASSERT_TRUE(std::filesystem::create_directory(temp_dir_ / "jieba.dict.utf8"));
+  ASSERT_TRUE(std::filesystem::create_directory(temp_dir_ / "hmm_model.utf8"));
+  expect_invalid_init(make_config("full", temp_dir_.u8string()));
+  expect_invalid_init(make_config("hmm", temp_dir_.u8string()));
 }
 
 TEST_F(JiebaEmbeddedTokenizerTest, UnknownCutModeFails) {
