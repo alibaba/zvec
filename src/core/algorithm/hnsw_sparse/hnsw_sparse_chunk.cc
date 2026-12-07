@@ -232,6 +232,7 @@ int SparseChunkBroker::flush(uint64_t checkpoint) {
   int ret = stg_->flush();
   if (ret == 0) {
     (*stats_.mutable_check_point()) = checkpoint;
+    dirty_ = false;
   } else {
     LOG_ERROR("Storage flush failed for %s", IndexError::What(ret));
   }

@@ -465,15 +465,17 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
 
   // Borrow only a holder with explicit ordinal-read semantics. Sequential
   // iterator pointers may be transient, so merely retaining them is unsafe.
+  int ordinal_ret = IndexError_NotImplemented;
   auto *ordinal_holder = dynamic_cast<OrdinalAccessHolder *>(holder.get());
   if (ordinal_holder && !converter_ &&
       params_.get_as_string(PARAM_IVF_BUILDER_QUANTIZER_CLASS).empty() &&
       holder->count() <= std::numeric_limits<uint32_t>::max()) {
-    int ret = ordinal_holder->create_ordinal_reader(&source_reader_);
-    if (ret != 0 && ret != IndexError_NotImplemented) {
-      return ret;
+    ordinal_ret = ordinal_holder->create_ordinal_reader(&source_reader_);
+    if (ordinal_ret != 0 && ordinal_ret != IndexError_NotImplemented &&
+        ordinal_ret != IndexError_NoMemory) {
+      return ordinal_ret;
     }
-    if (ret == 0) {
+    if (ordinal_ret == 0) {
       if (!source_reader_) {
         return IndexError_Runtime;
       }
@@ -493,6 +495,10 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
       LOG_INFO(
           "Using stable source vectors for IVF: count=%zu, saved_bytes=%zu",
           holder->count(), holder->count() * meta_.element_size());
+    } else if (ordinal_ret == IndexError_NoMemory) {
+      // Only fall back from ordinal-reader NoMemory to stable mmap borrowing;
+      // do not materialize paged inputs into unbudgeted memory.
+      return ordinal_ret;
     } else if (ret != IndexError_NotImplemented) {
       return ret;
     }

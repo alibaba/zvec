@@ -22,6 +22,7 @@
 #include <string>
 #include <variant>
 #include <vector>
+#include <zvec/ailego/io/file.h>
 #include <zvec/core/framework/index_context.h>
 #include <zvec/core/framework/index_converter.h>
 #include <zvec/core/framework/index_factory.h>
@@ -308,6 +309,7 @@ class ZVEC_CORE_API Index {
   int open_with_session(const std::string &file_path,
                         StorageOptions storage_options,
                         std::shared_ptr<std::atomic<bool>> next_session);
+  int flush_if_reopening_same_file(const std::string &file_path);
   static int allocate_open_session(
       std::shared_ptr<std::atomic<bool>> *out) noexcept;
   void commit_open_session(
@@ -355,6 +357,7 @@ class ZVEC_CORE_API Index {
   // or closed sources without breaking failed reopen attempts or caller handle
   // release.
   std::shared_ptr<std::atomic<bool>> open_session_{};
+  ailego::File::Identity open_file_identity_{};
   // Direct add() inputs are owned by the target pending a successful build.
   std::shared_ptr<BufferedInput> buffered_input_{};
   core::IndexHolder::Pointer holder_{};

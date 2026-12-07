@@ -122,6 +122,10 @@ int HNSWIndex::open(const std::string &file_path,
     }
     return ret;
   }
+  if (const int flush_ret = flush_if_reopening_same_file(file_path);
+      flush_ret != 0) {
+    return flush_ret;
+  }
 
   // Copy allocating config/path before moving live handles out so any
   // allocation failure leaves the active reader untouched.

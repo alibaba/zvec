@@ -194,6 +194,10 @@ int FlatIndex::open(const std::string &file_path,
     LOG_ERROR("Unsupported storage type");
     return core::IndexError_Unsupported;
   }
+  if (const int flush_ret = flush_if_reopening_same_file(file_path);
+      flush_ret != 0) {
+    return flush_ret;
+  }
   std::shared_ptr<std::atomic<bool>> next_session;
   if (const int session_ret = allocate_open_session(&next_session);
       session_ret != 0) {

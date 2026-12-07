@@ -3503,5 +3503,227 @@ TEST_F(SharedBuildInputTest,
   ASSERT_EQ(0, reopened->close());
 }
 
+TEST_F(SharedBuildInputTest,
+       IvfMmapMergeNonConsecutiveKeysSucceedsUnderTightBudget) {
+  using namespace core_interface;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr size_t kDimension = 4;
+  constexpr uint32_t kCount = 32768;
+  // 32768 non-consecutive uint64_t keys need 256 KiB; keep only 192 KiB free.
+  constexpr size_t kRemainingBudget = 192UL << 10;
+
+  auto make_row = [](uint32_t i) {
+    std::array<float, kDimension> row;
+    row[0] = static_cast<float>(i + 1);
+    for (size_t d = 1; d < kDimension; ++d) {
+      row[d] = static_cast<float>((i % 97) + 1) + static_cast<float>(d) * 0.25F;
+    }
+    return row;
+  };
+
+  auto flat_param = FlatIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_dimension(kDimension)
+                        .with_use_id_map(true)
+                        .build();
+  auto ivf_param = IVFIndexParamBuilder()
+                       .with_data_type(DataType::DT_FP32)
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_dimension(kDimension)
+                       .with_n_list(4)
+                       .with_n_iters(2)
+                       .build();
+
+  struct MergeCase {
+    const char *tag;
+    bool consecutive;
+    bool filter_every_16th;
+  };
+  const std::vector<MergeCase> merge_cases = {
+      {"dense", true, false},
+      {"sparse", false, false},
+      {"sparse_filtered", false, true},
+  };
+  const core::IndexQueryMeta qmeta(core::IndexMeta::DataType::DT_FP32,
+                                   kDimension);
+  for (const auto &mc : merge_cases) {
+    SCOPED_TRACE(mc.tag);
+    const auto src_path =
+        directory_ / (std::string("mmap_keys_src_") + mc.tag + ".flat");
+    auto source = IndexFactory::CreateAndInitIndex(*flat_param);
+    ASSERT_NE(nullptr, source);
+    ASSERT_EQ(0, source->open(ailego::FileHelper::PathToUtf8(src_path),
+                              {mmap, true}));
+    auto streamer = source->index_searcher();
+    ASSERT_NE(nullptr, streamer);
+    auto ctx = streamer->create_context();
+    ASSERT_NE(nullptr, ctx);
+    std::vector<uint32_t> kept_ordinals;
+    kept_ordinals.reserve(kCount);
+    for (uint32_t i = 0; i < kCount; ++i) {
+      const uint64_t key = mc.consecutive ? static_cast<uint64_t>(i)
+                                          : static_cast<uint64_t>(i) * 2;
+      const auto row = make_row(i);
+      ASSERT_EQ(0, streamer->add_impl(key, row.data(), qmeta, ctx));
+      if (!mc.filter_every_16th || (i % 16 != 0)) {
+        kept_ordinals.push_back(i);
+      }
+    }
+    ASSERT_EQ(0, source->flush());
+    ASSERT_EQ(kCount, source->get_doc_count());
+
+    IndexFilter filter;
+    if (mc.filter_every_16th) {
+      filter.set([](uint64_t key) { return (key / 2) % 16 == 0; });
+    }
+    const uint32_t expected_count = static_cast<uint32_t>(kept_ordinals.size());
+    const auto dst_path =
+        directory_ / (std::string("mmap_keys_dst_") + mc.tag + ".ivf");
+    {
+      auto &pool = ailego::MemoryLimitPool::get_instance();
+      ASSERT_GT(pool.capacity(), pool.used() + kRemainingBudget);
+      ailego::MemoryReservation filler;
+      ASSERT_NO_THROW(
+          filler.add(pool.capacity() - pool.used() - kRemainingBudget));
+
+      auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+      ASSERT_NE(nullptr, target);
+      ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(dst_path),
+                                {mmap, true}));
+      ASSERT_EQ(0, target->merge({source}, filter));
+      EXPECT_TRUE(target->is_trained());
+      ASSERT_EQ(expected_count, target->get_doc_count());
+      ASSERT_EQ(0, target->close());
+    }
+    ASSERT_EQ(0, source->close());
+
+    auto reopened = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, reopened);
+    ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(dst_path),
+                                {mmap, false, true}));
+    ASSERT_EQ(expected_count, reopened->get_doc_count());
+    // Merged output assigns compact doc IDs 0..expected_count-1 in source order.
+    for (uint32_t out_id : {0u, 1u, 2u, expected_count / 2, expected_count - 2,
+                            expected_count - 1}) {
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, reopened->fetch(out_id, &fetched)) << "doc_id=" << out_id;
+      const auto row = make_row(kept_ordinals[out_id]);
+      EXPECT_EQ(std::string(reinterpret_cast<const char *>(row.data()),
+                            sizeof(row)),
+                std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+    }
+    ASSERT_EQ(0, reopened->close());
+  }
+}
+
+TEST_F(SharedBuildInputTest,
+       FlatAndHnswSameFileReopenFlushesAndPreservesAcceptedVectors) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+  constexpr size_t kDimension = 4;
+  const std::array<float, kDimension> row0 = {1.0F, 2.0F, 3.0F, 4.0F};
+  const std::array<float, kDimension> row1 = {5.0F, 6.0F, 7.0F, 8.0F};
+  const std::string expected0(reinterpret_cast<const char *>(row0.data()),
+                              sizeof(row0));
+  const std::string expected1(reinterpret_cast<const char *>(row1.data()),
+                              sizeof(row1));
+
+  const auto flat_param = FlatIndexParamBuilder()
+                              .with_data_type(DataType::DT_FP32)
+                              .with_metric_type(MetricType::kL2sq)
+                              .with_dimension(kDimension)
+                              .build();
+  const auto hnsw_param = HNSWIndexParamBuilder()
+                              .with_data_type(DataType::DT_FP32)
+                              .with_metric_type(MetricType::kL2sq)
+                              .with_dimension(kDimension)
+                              .with_m(8)
+                              .with_ef_construction(16)
+                              .build();
+
+  struct Case {
+    const char *name;
+    BaseIndexParam::Pointer param;
+    StorageOptions::StorageType storage;
+  };
+  const std::vector<Case> cases = {
+      {"flat_bp", flat_param, StorageOptions::StorageType::kBufferPool},
+      {"flat_mmap", flat_param, StorageOptions::StorageType::kMMAP},
+      {"hnsw_bp", hnsw_param, StorageOptions::StorageType::kBufferPool},
+      {"hnsw_mmap", hnsw_param, StorageOptions::StorageType::kMMAP},
+  };
+
+  for (const auto &c : cases) {
+    SCOPED_TRACE(c.name);
+    // 1. Read-only reopen of the same file (without calling flush() first).
+    {
+      const fs::path path = directory_ / (std::string(c.name) + "_ro.index");
+      auto idx = IndexFactory::CreateAndInitIndex(*c.param);
+      ASSERT_NE(nullptr, idx);
+      ASSERT_EQ(0, idx->open(ailego::FileHelper::PathToUtf8(path),
+                             {c.storage, true, false}));
+      ASSERT_EQ(0, idx->add(VectorData{DenseVector{row0.data()}}, 0));
+
+#if !defined(_WIN32) && !defined(_WIN64)
+      // Also exercise file-identity matching through a symlink alias.
+      const fs::path alias = directory_ / (std::string(c.name) + "_ro.link");
+      std::error_code ec;
+      fs::create_symlink(path.filename(), alias, ec);
+      const fs::path reopen_path = ec ? path : alias;
+#else
+      const fs::path reopen_path = path;
+#endif
+      ASSERT_EQ(0, idx->open(ailego::FileHelper::PathToUtf8(reopen_path),
+                             {c.storage, false, true}));
+      ASSERT_EQ(1u, idx->get_doc_count());
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, idx->fetch(0, &fetched));
+      EXPECT_EQ(expected0,
+                std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+      ASSERT_EQ(0, idx->close());
+    }
+
+    // 2. Writable reopen of the same file (without flush()), append ID 1,
+    // close, and verify both ID 0 and ID 1 from an independent handle.
+    {
+      const fs::path path = directory_ / (std::string(c.name) + "_rw.index");
+      auto idx = IndexFactory::CreateAndInitIndex(*c.param);
+      ASSERT_NE(nullptr, idx);
+      ASSERT_EQ(0, idx->open(ailego::FileHelper::PathToUtf8(path),
+                             {c.storage, true, false}));
+      ASSERT_EQ(0, idx->add(VectorData{DenseVector{row0.data()}}, 0));
+
+      ASSERT_EQ(0, idx->open(ailego::FileHelper::PathToUtf8(path),
+                             {c.storage, false, false}));
+      ASSERT_EQ(1u, idx->get_doc_count());
+      {
+        VectorDataBuffer fetched;
+        ASSERT_EQ(0, idx->fetch(0, &fetched));
+        EXPECT_EQ(expected0,
+                  std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+      }
+      ASSERT_EQ(0, idx->add(VectorData{DenseVector{row1.data()}}, 1));
+      ASSERT_EQ(2u, idx->get_doc_count());
+      ASSERT_EQ(0, idx->close());
+
+      auto verify = IndexFactory::CreateAndInitIndex(*c.param);
+      ASSERT_NE(nullptr, verify);
+      ASSERT_EQ(0, verify->open(ailego::FileHelper::PathToUtf8(path),
+                                {c.storage, false, true}));
+      ASSERT_EQ(2u, verify->get_doc_count());
+      VectorDataBuffer fetched0;
+      ASSERT_EQ(0, verify->fetch(0, &fetched0));
+      EXPECT_EQ(expected0,
+                std::get<DenseVectorBuffer>(fetched0.vector_buffer).data);
+      VectorDataBuffer fetched1;
+      ASSERT_EQ(0, verify->fetch(1, &fetched1));
+      EXPECT_EQ(expected1,
+                std::get<DenseVectorBuffer>(fetched1.vector_buffer).data);
+      ASSERT_EQ(0, verify->close());
+    }
+  }
+}
+
 }  // namespace
 }  // namespace zvec

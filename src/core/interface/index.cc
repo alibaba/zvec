@@ -723,6 +723,13 @@ int Index::open_with_session(const std::string &file_path,
               core::IndexError::What(ret));
     return ret;
   }
+  ailego::File::Identity next_file_identity;
+  {
+    ailego::File opened;
+    next_file_identity = opened.open(file_path, true)
+                             ? opened.identity()
+                             : ailego::File::IdentifyPath(file_path);
+  }
 
   // Keep the live reader and open session intact until the candidate streamer,
   // reformer, and query context all succeed. Copy allocating metadata before
@@ -832,11 +839,27 @@ int Index::open_with_session(const std::string &file_path,
 
   committed = true;
   commit_open_session(std::move(next_session));
+  open_file_identity_ = next_file_identity;
   is_open_ = true;
   is_read_only_ = storage_options.read_only;
   return 0;
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
+}
+
+int Index::flush_if_reopening_same_file(const std::string &file_path) {
+  if (!is_open_ || is_read_only_ || pending_quantizer_training_ ||
+      !open_file_identity_.valid) {
+    return 0;
+  }
+  ailego::File opened;
+  const ailego::File::Identity target_identity =
+      opened.open(file_path, true) ? opened.identity()
+                                   : ailego::File::IdentifyPath(file_path);
+  if (!target_identity.valid || !(open_file_identity_ == target_identity)) {
+    return 0;
+  }
+  return flush();
 }
 
 Index::~Index() = default;
@@ -933,6 +956,7 @@ int Index::close() {
   }
   // The dedicated streamer returns to its uninitialized state on cleanup.
   if (param_.index_type == IndexType::kIVFRabitq) restore_before_open_ = true;
+  open_file_identity_ = {};
   is_open_ = false;
   return 0;
 }
