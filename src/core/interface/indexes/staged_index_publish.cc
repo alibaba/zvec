@@ -28,6 +28,7 @@
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
+#include "utility/file_dumper_control.h"
 #if !defined(_WIN32) && !defined(_WIN64)
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -387,26 +388,40 @@ bool PrepareRestrictedStagingTarget(
 int DumpToPath(const std::string &output_utf8,
                const std::function<int(const core::IndexDumper::Pointer &)>
                    &write_contents,
-               const std::string *identity_path_utf8 = nullptr,
+               bool exclusive_create = false,
                ailego::File::Identity *created_identity = nullptr) {
   auto dumper = core::IndexFactory::CreateDumper("FileDumper");
   if (!dumper) return core::IndexError_NoExist;
-  int ret = dumper->create(output_utf8);
-  if (ret != 0) return ret;
-  if (created_identity) {
-    const std::string &id_path =
-        identity_path_utf8 ? *identity_path_utf8 : output_utf8;
-    *created_identity = ailego::File::IdentifyPath(id_path);
-  }
+  auto *abortable = dynamic_cast<core::AbortableFileDumper *>(dumper.get());
+  bool committed = false;
   AILEGO_DEFER([&] {
-    if (dumper) dumper->close();
+    if (!committed && dumper) {
+      if (abortable) {
+        abortable->abort();
+      } else {
+        try {
+          (void)dumper->close();
+        } catch (...) {
+        }
+      }
+    }
   });
+
+  int ret = 0;
+  if (exclusive_create) {
+    if (!abortable) return core::IndexError_Unsupported;
+    ret = abortable->create_exclusive(output_utf8, created_identity);
+  } else {
+    ret = dumper->create(output_utf8);
+  }
+  if (ret != 0) return ret;
 
   ret = write_contents(dumper);
   if (ret != 0) return ret;
 
   ret = dumper->close();
   if (ret != 0) return ret;
+  committed = true;
   dumper.reset();
   return 0;
 }
@@ -438,16 +453,30 @@ int PublishDumpedIndex(
   const bool dest_exists = !status_ec && fs::exists(existing_status);
   const std::string dest_utf8 = ailego::FileHelper::PathToUtf8(dest);
   if (!dest_exists) {
-    // Pass the caller's original path to FileDumper so directory creation stays
-    // scoped to target_path (never auto-creating missing parent directories
-    // behind a dangling symlink), while recording the resolved file's identity
-    // so failure cleanup deletes only the newly created target and preserves
-    // any caller-owned symlink.
+    // Scope directory creation to the caller's original request path (never
+    // auto-creating missing parent directories behind a dangling symlink),
+    // then exclusively create the resolved target so a racing pre-existing file
+    // is neither truncated nor deleted on rollback. Register the zero-alloc
+    // cleanup guard before creation so handle identity recorded upon open is
+    // removed even if header setup, dumping, or packing throws under sustained
+    // OOM (closing the handle via abort() first in LIFO order).
+    if (requested.has_parent_path()) {
+      const fs::path requested_parent = requested.parent_path();
+      if (!requested_parent.empty()) {
+        ailego::File::MakePath(ailego::FileHelper::PathToUtf8(requested_parent));
+      }
+    }
     ailego::File::Identity created_identity{};
-    const int ret =
-        DumpToPath(target_path, write_contents, &dest_utf8, &created_identity);
-    if (ret != 0 && created_identity.valid) {
-      ailego::File::DeleteIfSame(dest_utf8, created_identity);
+    bool committed = false;
+    AILEGO_DEFER([&] {
+      if (!committed && created_identity.valid) {
+        ailego::File::DeleteIfSameNative(dest.c_str(), created_identity);
+      }
+    });
+    const int ret = DumpToPath(dest_utf8, write_contents,
+                               /*exclusive_create=*/true, &created_identity);
+    if (ret == 0) {
+      committed = true;
     }
     return ret;
   }

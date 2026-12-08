@@ -413,10 +413,15 @@ int IVFIndex::dump_and_open() {
     }
 
     // The new index is now published on disk. Advance to kDumped and release
-    // the built state immediately; a fresh builder is created only when a
-    // subsequent build or merge actually starts.
+    // the build state and staged input ownership chain before opening the
+    // published output so buffer-pool cache admission sees the freed budget.
+    dumped_doc_count_ = static_cast<uint32_t>(builder_->stats().dumped_count());
     build_stage_ = BuildStage::kDumped;
     builder_.reset();
+    converter_.reset();
+    holder_.reset();
+    buffered_input_.reset();
+    decltype(doc_cache_)().swap(doc_cache_);
   } else if (build_stage_ != BuildStage::kDumped) {
     return core::IndexError_NoReady;
   }
@@ -436,13 +441,7 @@ int IVFIndex::dump_and_open() {
   ret = load_streamer(storage_);
   if (ret != 0) return ret;
   is_trained_ = true;
-  // Only the reformer is needed after the persisted index is ready. Destroy
-  // the build-only converter and its input ownership chain, but keep it on
-  // every failure path so dump/open can be retried with the trained state.
-  converter_.reset();
-  holder_.reset();
-  buffered_input_.reset();
-  decltype(doc_cache_)().swap(doc_cache_);
+  dumped_doc_count_.reset();
   return 0;
 }
 
@@ -463,6 +462,9 @@ int IVFIndex::_dense_fetch(const uint32_t doc_id,
     return Index::_dense_fetch(doc_id, vector_data_buffer);
   } else {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (build_stage_ == BuildStage::kDumped) {
+      return core::IndexError_NoReady;
+    }
     if (buffered_input_) {
       DenseVectorBuffer result;
       const int ret = buffered_input_->fetch(doc_id, &result.data);
@@ -551,10 +553,12 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
   if (indexes.empty()) {
     return 0;
   }
-  if (is_trained_) {
-    // Dumping to a loaded index would overwrite its file before the existing
-    // streamer rejects open(). Rebuilding requires a separate target index.
-    LOG_ERROR("Cannot merge into a trained IVF index; use a new target");
+  if (is_trained_ || build_stage_ == BuildStage::kDumped) {
+    // Dumping to a loaded or already-published index would overwrite its file
+    // or drop its released build converter. Rebuilding requires a separate
+    // target index.
+    LOG_ERROR(
+        "Cannot merge into a trained or published IVF index; use a new target");
     return core::IndexError_Unsupported;
   }
   // A new merge (including a retry) rebuilds from its explicit inputs. Keep any

@@ -217,8 +217,32 @@ TEST(DiskAnnBuildMemory, FailedOpenRetriesWithoutRebuildingOrRedumping) {
   }
   EXPECT_EQ(core::IndexError_ReadData, target->train());
   EXPECT_FALSE(target->is_trained());
-  EXPECT_FALSE(conversion.expired());
+  EXPECT_TRUE(conversion.expired());
   EXPECT_TRUE(inspected->builder().expired());
+  EXPECT_EQ(32u, target->get_doc_count());
+  EXPECT_EQ(nullptr, target->create_index_provider());
+  VectorDataBuffer fetched;
+  EXPECT_EQ(core::IndexError_NoReady, target->fetch(7, &fetched));
+  EXPECT_EQ(0, target->merge({}, {}));
+  {
+    const std::string other_path = "diskann_memory_open_retry_other";
+    test_util::RemoveTestFiles(other_path);
+    auto flat_param = FlatIndexParamBuilder()
+                          .with_dimension(16)
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_data_type(DataType::DT_FP32)
+                          .build();
+    auto other = IndexFactory::CreateAndInitIndex(*flat_param);
+    ASSERT_NE(nullptr, other);
+    ASSERT_EQ(0, other->open(other_path,
+                             {StorageOptions::StorageType::kMMAP, true}));
+    auto sample = values(0);
+    ASSERT_EQ(0, other->add(VectorData{DenseVector{sample.data()}}, 0));
+    EXPECT_EQ(core::IndexError_Unsupported, target->merge({other}, {}));
+    EXPECT_EQ(core::IndexError_NoReady, other->merge({target}, {}));
+    ASSERT_EQ(0, other->close());
+    test_util::RemoveTestFiles(other_path);
+  }
   std::ifstream file_before(path, std::ios::binary);
   const std::string before((std::istreambuf_iterator<char>(file_before)), {});
   ASSERT_FALSE(before.empty());
@@ -228,11 +252,12 @@ TEST(DiskAnnBuildMemory, FailedOpenRetriesWithoutRebuildingOrRedumping) {
   EXPECT_TRUE(target->is_trained());
   EXPECT_TRUE(inspected->builder().expired());
   EXPECT_TRUE(conversion.expired());
+  EXPECT_NE(nullptr, target->create_index_provider());
+  EXPECT_EQ(32u, target->get_doc_count());
   std::ifstream file_after(path, std::ios::binary);
   const std::string after((std::istreambuf_iterator<char>(file_after)), {});
   EXPECT_EQ(before, after);
   file_after.close();
-  VectorDataBuffer fetched;
   ASSERT_EQ(0, target->fetch(7, &fetched));
   ASSERT_EQ(0, target->close());
   test_util::RemoveTestFiles(path);

@@ -67,6 +67,8 @@
 
 namespace {
 thread_local int g_fail_new_countdown = -1;
+thread_local bool g_fail_new_sustained = false;
+thread_local int g_fail_new_hits = 0;
 thread_local int g_new_count = 0;
 
 class ScopedNewFailure {
@@ -89,9 +91,14 @@ class ScopedNewFailure {
 
 void *operator new(std::size_t size) {
   ++g_new_count;
+  if (g_fail_new_sustained) {
+    ++g_fail_new_hits;
+    throw std::bad_alloc();
+  }
   if (g_fail_new_countdown >= 0) {
     if (g_fail_new_countdown == 0) {
       g_fail_new_countdown = -1;
+      ++g_fail_new_hits;
       throw std::bad_alloc();
     }
     --g_fail_new_countdown;
@@ -6643,6 +6650,794 @@ TEST_F(SharedBuildInputTest,
 
   ASSERT_EQ(0, src_a->close());
   ASSERT_EQ(0, src_b->close());
+}
+
+TEST_F(SharedBuildInputTest,
+       NewTargetDumpOomCleansUpUnreadableFileAndAllowsRetry) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr size_t kDimension = 16;
+  constexpr uint32_t kCount = 64;
+
+  class DumpOomInjector final : public ailego::Logger {
+   public:
+    int init(const ailego::Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    void log(int, const char *, int, const char *format, va_list) override {
+      if (!format) return;
+      if (std::strstr(format, "Begin IVFBuilder::dump") != nullptr ||
+          std::strstr(format, "Begin DiskAnnBuilder::dump") != nullptr) {
+        dump_begins_.fetch_add(1, std::memory_order_relaxed);
+        const int mode = armed_mode_.exchange(0, std::memory_order_relaxed);
+        if (mode == 1) {
+          g_fail_new_countdown = 0;
+        } else if (mode == 2) {
+          g_fail_new_sustained = true;
+        }
+      }
+    }
+    void arm_once() {
+      armed_mode_.store(1, std::memory_order_relaxed);
+    }
+    void arm_sustained() {
+      armed_mode_.store(2, std::memory_order_relaxed);
+    }
+    int dump_begins() const {
+      return dump_begins_.load(std::memory_order_relaxed);
+    }
+    void reset_counts() {
+      dump_begins_.store(0, std::memory_order_relaxed);
+    }
+
+   private:
+    std::atomic<int> armed_mode_{0};
+    std::atomic<int> dump_begins_{0};
+  };
+
+  auto make_row = [](uint32_t id) {
+    std::array<float, kDimension> row;
+    for (size_t d = 0; d < kDimension; ++d) {
+      row[d] = static_cast<float>(id + 1) + static_cast<float>(d) * 0.125F;
+    }
+    return row;
+  };
+
+  std::vector<std::pair<const char *, BaseIndexParam::Pointer>> targets;
+  targets.emplace_back("ivf", IVFIndexParamBuilder()
+                                  .with_data_type(DataType::DT_FP32)
+                                  .with_metric_type(MetricType::kL2sq)
+                                  .with_dimension(kDimension)
+                                  .with_n_list(4)
+                                  .with_n_iters(2)
+                                  .build());
+#if DISKANN_SUPPORTED
+  targets.emplace_back("diskann", DiskAnnIndexParamBuilder()
+                                      .with_data_type(DataType::DT_FP32)
+                                      .with_metric_type(MetricType::kL2sq)
+                                      .with_dimension(kDimension)
+                                      .with_max_degree(8)
+                                      .with_list_size(16)
+                                      .with_pq_chunk_num(4)
+                                      .build());
+#endif
+
+  auto injector = std::make_shared<DumpOomInjector>();
+  int previous_level = ailego::Logger::LEVEL_DEBUG;
+  while (previous_level < ailego::Logger::LEVEL_FATAL &&
+         !ailego::LoggerBroker::IsLevelEnabled(previous_level)) {
+    ++previous_level;
+  }
+  auto previous_logger = ailego::LoggerBroker::Register(injector);
+  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
+  struct LoggerGuard {
+    int level;
+    ailego::Logger::Pointer prev;
+    ~LoggerGuard() {
+      g_fail_new_sustained = false;
+      g_fail_new_countdown = -1;
+      ailego::LoggerBroker::SetLevel(level);
+      ailego::LoggerBroker::Register(std::move(prev));
+    }
+  } logger_guard{previous_level, std::move(previous_logger)};
+
+  const std::vector<bool> symlink_modes =
+#if !defined(_WIN32)
+      {false, true};
+#else
+      {false};
+#endif
+
+  for (const auto &[tag, param] : targets) {
+    for (bool use_symlink : symlink_modes) {
+      for (bool sustained : {false, true}) {
+        SCOPED_TRACE(::testing::Message()
+                     << tag << " symlink=" << use_symlink
+                     << " sustained=" << sustained);
+        const fs::path case_dir =
+            directory_ /
+            (std::string("new_dump_oom_") + tag +
+             (use_symlink ? "_sym" : "_plain") + (sustained ? "_sust" : "_once"));
+        ASSERT_TRUE(fs::create_directories(case_dir));
+        const fs::path resolved_dest = case_dir / "real_target.index";
+        const fs::path target_path =
+            use_symlink ? (case_dir / "link_target.index") : resolved_dest;
+#if !defined(_WIN32)
+        if (use_symlink) {
+          fs::create_symlink(resolved_dest.filename(), target_path);
+          ASSERT_TRUE(fs::is_symlink(target_path));
+          ASSERT_FALSE(fs::exists(resolved_dest));
+        }
+#endif
+        auto index = IndexFactory::CreateAndInitIndex(*param);
+        ASSERT_NE(nullptr, index);
+        ASSERT_EQ(0, index->open(ailego::FileHelper::PathToUtf8(target_path),
+                                 {mmap, true}));
+        for (uint32_t i = 0; i < kCount; ++i) {
+          const auto row = make_row(i);
+          ASSERT_EQ(0, index->add(VectorData{DenseVector{row.data()}}, i));
+        }
+
+        injector->reset_counts();
+        g_fail_new_hits = 0;
+        if (sustained) {
+          injector->arm_sustained();
+        } else {
+          injector->arm_once();
+        }
+        const int ret = index->train();
+        g_fail_new_sustained = false;
+        g_fail_new_countdown = -1;
+
+        EXPECT_EQ(core::IndexError_NoMemory, ret);
+        EXPECT_GT(g_fail_new_hits, 0);
+        EXPECT_EQ(1, injector->dump_begins());
+        EXPECT_FALSE(index->is_trained());
+        EXPECT_FALSE(fs::exists(resolved_dest));
+        if (use_symlink) {
+          EXPECT_TRUE(fs::is_symlink(target_path));
+        } else {
+          EXPECT_FALSE(fs::exists(target_path));
+        }
+
+        // Same index object must succeed on retry once OOM clears.
+        injector->reset_counts();
+        ASSERT_EQ(0, index->train());
+        EXPECT_EQ(1, injector->dump_begins());
+        EXPECT_TRUE(index->is_trained());
+        EXPECT_TRUE(fs::exists(resolved_dest));
+        ASSERT_EQ(kCount, index->get_doc_count());
+        for (uint32_t id : {0u, kCount / 2, kCount - 1}) {
+          VectorDataBuffer fetched;
+          ASSERT_EQ(0, index->fetch(id, &fetched));
+          const auto expected = make_row(id);
+          EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                                sizeof(expected)),
+                    std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+        }
+        ASSERT_EQ(0, index->close());
+      }
+    }
+  }
+}
+
+TEST_F(SharedBuildInputTest,
+       StagedReplaceSustainedOomPreservesOldTargetAndCleansPrivateDir) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr auto bufpool = StorageOptions::StorageType::kBufferPool;
+  constexpr size_t kDimension = 16;
+  constexpr uint32_t kOldCount = 64;
+  constexpr uint32_t kNewCount = 128;
+
+  class SustainedDumpOom final : public ailego::Logger {
+   public:
+    int init(const ailego::Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    void log(int, const char *, int, const char *format, va_list) override {
+      if (!format) return;
+      if (std::strstr(format, "Begin IVFBuilder::dump") != nullptr ||
+          std::strstr(format, "Begin DiskAnnBuilder::dump") != nullptr) {
+        if (armed_.exchange(false, std::memory_order_relaxed)) {
+          g_fail_new_sustained = true;
+        }
+      }
+    }
+    void arm() {
+      armed_.store(true, std::memory_order_relaxed);
+    }
+
+   private:
+    std::atomic<bool> armed_{false};
+  };
+
+  auto make_row = [](uint32_t id, float base) {
+    std::array<float, kDimension> row;
+    for (size_t d = 0; d < kDimension; ++d) {
+      row[d] = base + static_cast<float>(id + 1) + static_cast<float>(d) * 0.25F;
+    }
+    return row;
+  };
+
+  auto read_bytes = [](const fs::path &p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+
+  auto has_staging_dir = [](const fs::path &dir) {
+    for (const auto &entry : fs::directory_iterator(dir)) {
+      if (entry.path().filename().string().rfind(".zvec-create-", 0) == 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  std::vector<std::pair<const char *, BaseIndexParam::Pointer>> targets;
+  targets.emplace_back("ivf", IVFIndexParamBuilder()
+                                  .with_data_type(DataType::DT_FP32)
+                                  .with_metric_type(MetricType::kL2sq)
+                                  .with_dimension(kDimension)
+                                  .with_n_list(4)
+                                  .with_n_iters(2)
+                                  .build());
+#if DISKANN_SUPPORTED
+  targets.emplace_back("diskann", DiskAnnIndexParamBuilder()
+                                      .with_data_type(DataType::DT_FP32)
+                                      .with_metric_type(MetricType::kL2sq)
+                                      .with_dimension(kDimension)
+                                      .with_max_degree(8)
+                                      .with_list_size(16)
+                                      .with_pq_chunk_num(4)
+                                      .build());
+#endif
+
+  auto injector = std::make_shared<SustainedDumpOom>();
+  int previous_level = ailego::Logger::LEVEL_DEBUG;
+  while (previous_level < ailego::Logger::LEVEL_FATAL &&
+         !ailego::LoggerBroker::IsLevelEnabled(previous_level)) {
+    ++previous_level;
+  }
+  auto previous_logger = ailego::LoggerBroker::Register(injector);
+  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
+  struct LoggerGuard {
+    int level;
+    ailego::Logger::Pointer prev;
+    ~LoggerGuard() {
+      g_fail_new_sustained = false;
+      g_fail_new_countdown = -1;
+      ailego::LoggerBroker::SetLevel(level);
+      ailego::LoggerBroker::Register(std::move(prev));
+    }
+  } logger_guard{previous_level, std::move(previous_logger)};
+
+  for (const auto &[tag, param] : targets) {
+    SCOPED_TRACE(tag);
+    const fs::path case_dir = directory_ / (std::string("staged_oom_") + tag);
+    ASSERT_TRUE(fs::create_directories(case_dir));
+    const fs::path dst_path = case_dir / "existing.index";
+    const std::string dst_utf8 = ailego::FileHelper::PathToUtf8(dst_path);
+
+    // Seed existing readable index (64 rows).
+    {
+      auto old_idx = IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_NE(nullptr, old_idx);
+      ASSERT_EQ(0, old_idx->open(dst_utf8, {mmap, true}));
+      for (uint32_t i = 0; i < kOldCount; ++i) {
+        const auto row = make_row(i, 1000.0F);
+        ASSERT_EQ(0, old_idx->add(VectorData{DenseVector{row.data()}}, i));
+      }
+      ASSERT_EQ(0, old_idx->train());
+      ASSERT_EQ(0, old_idx->close());
+    }
+    const std::string old_bytes = read_bytes(dst_path);
+    ASSERT_FALSE(old_bytes.empty());
+
+    // Open with BufferPool so direct train() reads external paged input and
+    // takes the staged replacement branch.
+    auto target = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(dst_utf8, {bufpool, true}));
+    for (uint32_t i = 0; i < kNewCount; ++i) {
+      const auto row = make_row(i, 50000.0F);
+      ASSERT_EQ(0, target->add(VectorData{DenseVector{row.data()}}, i));
+    }
+
+    g_fail_new_hits = 0;
+    injector->arm();
+    const int ret = target->train();
+    g_fail_new_sustained = false;
+
+    EXPECT_EQ(core::IndexError_NoMemory, ret);
+    EXPECT_GT(g_fail_new_hits, 0);
+    EXPECT_FALSE(target->is_trained());
+    // Existing target must remain byte-for-byte intact and readable, and no
+    // private staging directory may be left behind.
+    EXPECT_EQ(old_bytes, read_bytes(dst_path));
+    EXPECT_FALSE(has_staging_dir(case_dir));
+    {
+      auto verify_old = IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_NE(nullptr, verify_old);
+      ASSERT_EQ(0, verify_old->open(dst_utf8, {mmap, false, true}));
+      ASSERT_EQ(kOldCount, verify_old->get_doc_count());
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, verify_old->fetch(0, &fetched));
+      const auto expected_old = make_row(0, 1000.0F);
+      EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected_old.data()),
+                            sizeof(expected_old)),
+                std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+      ASSERT_EQ(0, verify_old->close());
+    }
+
+    // Retry on the same target succeeds and replaces with 128 new rows.
+    ASSERT_EQ(0, target->train());
+    EXPECT_TRUE(target->is_trained());
+    EXPECT_EQ(kNewCount, target->get_doc_count());
+    EXPECT_FALSE(has_staging_dir(case_dir));
+    VectorDataBuffer fetched;
+    ASSERT_EQ(0, target->fetch(kNewCount - 1, &fetched));
+    const auto expected_new = make_row(kNewCount - 1, 50000.0F);
+    EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected_new.data()),
+                          sizeof(expected_new)),
+              std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+    ASSERT_EQ(0, target->close());
+  }
+}
+
+TEST_F(SharedBuildInputTest,
+       DirectBuildReleasesInputBeforeBufferPoolOpenAndPreservesKDumpedSemantics) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+  constexpr auto bufpool = StorageOptions::StorageType::kBufferPool;
+  constexpr size_t kDimension = 16;
+
+  class InspectableIvf : public IVFIndex {
+   public:
+    int initialize(const BaseIndexParam &param) {
+      return init(param);
+    }
+    std::weak_ptr<core::IndexBuilder> builder_ref() const {
+      return builder_;
+    }
+    std::weak_ptr<core::IndexConverter> converter_ref() const {
+      return converter_;
+    }
+    std::weak_ptr<BufferedInput> buffered_input_ref() const {
+      return buffered_input_;
+    }
+    core::IndexStorage::Pointer storage_ref() const {
+      return storage_;
+    }
+    core::IndexReformer::Pointer replace_reformer(
+        core::IndexReformer::Pointer next) {
+      return std::exchange(reformer_, std::move(next));
+    }
+  };
+
+  class InspectableLegacyIvf : public InspectableIvf {
+   protected:
+    int create_and_init_converter_reformer(
+        const QuantizerParam &param,
+        const BaseIndexParam &index_param) override {
+      return Index::create_and_init_converter_reformer(param, index_param);
+    }
+  };
+
+#if DISKANN_SUPPORTED
+  class InspectableDiskAnn : public DiskAnnIndex {
+   public:
+    int initialize(const BaseIndexParam &param) {
+      return init(param);
+    }
+    std::weak_ptr<core::IndexBuilder> builder_ref() const {
+      return builder_;
+    }
+    std::weak_ptr<core::IndexConverter> converter_ref() const {
+      return converter_;
+    }
+    std::weak_ptr<BufferedInput> buffered_input_ref() const {
+      return buffered_input_;
+    }
+    core::IndexStorage::Pointer storage_ref() const {
+      return storage_;
+    }
+    core::IndexReformer::Pointer replace_reformer(
+        core::IndexReformer::Pointer next) {
+      return std::exchange(reformer_, std::move(next));
+    }
+  };
+#endif
+
+  class FailingLoadReformer final : public core::IndexReformer {
+   public:
+    int init(const ailego::Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    int unload() override {
+      return 0;
+    }
+    int load(core::IndexStorage::Pointer) override {
+      return core::IndexError_ReadData;
+    }
+  };
+
+  // Logger hook that captures bypass-only notices, counts build/dump starts,
+  // and applies external MemoryReservation right at dump tail before kDumped
+  // releases BufferedInput and BufferReadStorage::open() evaluates admission.
+  class DumpTailPressureLogger final : public ailego::Logger {
+   public:
+    int init(const ailego::Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    void log(int, const char *, int, const char *format, va_list) override {
+      if (!format) return;
+      if (std::strstr(format, "bypass-only mode") != nullptr) {
+        saw_bypass_only_.store(true, std::memory_order_relaxed);
+      }
+      if (std::strstr(format, "Begin IVFBuilder::build") != nullptr ||
+          std::strstr(format, "Start DiskAnnBuilder::build") != nullptr) {
+        build_begins_.fetch_add(1, std::memory_order_relaxed);
+      }
+      if (std::strstr(format, "Begin IVFBuilder::dump") != nullptr ||
+          std::strstr(format, "Begin DiskAnnBuilder::dump") != nullptr) {
+        dump_begins_.fetch_add(1, std::memory_order_relaxed);
+      }
+      if (std::strstr(format, "End IVFBuilder::dump") != nullptr ||
+          std::strstr(format, "DiskAnn Index File Dumped") != nullptr) {
+        if (arm_pressure_.exchange(false, std::memory_order_relaxed)) {
+          auto &pool = ailego::MemoryLimitPool::get_instance();
+          const size_t avail = pool.available();
+          if (avail > target_free_while_input_held_) {
+            const size_t grab = avail - target_free_while_input_held_;
+            pressure_.add(grab);
+            pressure_applied_.store(true, std::memory_order_relaxed);
+            held_at_dump_tail_.store(pool.used() - base_used_ - grab,
+                                     std::memory_order_relaxed);
+          }
+        }
+      }
+    }
+
+    void arm(size_t base_used, size_t target_free_while_input_held) {
+      pressure_ = {};
+      base_used_ = base_used;
+      target_free_while_input_held_ = target_free_while_input_held;
+      pressure_applied_.store(false, std::memory_order_relaxed);
+      held_at_dump_tail_.store(0, std::memory_order_relaxed);
+      saw_bypass_only_.store(false, std::memory_order_relaxed);
+      arm_pressure_.store(true, std::memory_order_relaxed);
+    }
+    void release_pressure() {
+      arm_pressure_.store(false, std::memory_order_relaxed);
+      pressure_ = {};
+    }
+    void reset_counts() {
+      build_begins_.store(0, std::memory_order_relaxed);
+      dump_begins_.store(0, std::memory_order_relaxed);
+      saw_bypass_only_.store(false, std::memory_order_relaxed);
+    }
+    bool pressure_applied() const {
+      return pressure_applied_.load(std::memory_order_relaxed);
+    }
+    size_t held_at_dump_tail() const {
+      return held_at_dump_tail_.load(std::memory_order_relaxed);
+    }
+    bool saw_bypass_only() const {
+      return saw_bypass_only_.load(std::memory_order_relaxed);
+    }
+    int build_begins() const {
+      return build_begins_.load(std::memory_order_relaxed);
+    }
+    int dump_begins() const {
+      return dump_begins_.load(std::memory_order_relaxed);
+    }
+
+   private:
+    std::atomic<bool> arm_pressure_{false};
+    std::atomic<bool> pressure_applied_{false};
+    std::atomic<bool> saw_bypass_only_{false};
+    std::atomic<int> build_begins_{0};
+    std::atomic<int> dump_begins_{0};
+    std::atomic<size_t> held_at_dump_tail_{0};
+    size_t base_used_{0};
+    size_t target_free_while_input_held_{0};
+    ailego::MemoryReservation pressure_;
+  };
+
+  auto make_row = [](uint32_t id) {
+    std::array<float, kDimension> row;
+    for (size_t d = 0; d < kDimension; ++d) {
+      row[d] = static_cast<float>((id % 127) + 1) * 0.25F +
+               static_cast<float>(d) * 0.125F;
+    }
+    return row;
+  };
+
+  auto read_bytes = [](const fs::path &p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+
+  auto logger = std::make_shared<DumpTailPressureLogger>();
+  int previous_level = ailego::Logger::LEVEL_DEBUG;
+  while (previous_level < ailego::Logger::LEVEL_FATAL &&
+         !ailego::LoggerBroker::IsLevelEnabled(previous_level)) {
+    ++previous_level;
+  }
+  auto previous_logger = ailego::LoggerBroker::Register(logger);
+  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
+  struct LoggerGuard {
+    int level;
+    ailego::Logger::Pointer prev;
+    std::shared_ptr<DumpTailPressureLogger> hook;
+    ~LoggerGuard() {
+      hook->release_pressure();
+      ailego::LoggerBroker::SetLevel(level);
+      ailego::LoggerBroker::Register(std::move(prev));
+    }
+  } logger_guard{previous_level, std::move(previous_logger), logger};
+
+  // Part A: Dump-tail pressure leaves < (output_metadata + page_size) free
+  // while BufferedInput is still held, and >= (output_metadata + page_size)
+  // once kDumped releases BufferedInput + converter_ before storage_->open().
+  enum class CaseKind { kIvfFp32, kIvfLegacyFp16, kDiskAnnFp32, kDiskAnnFp16 };
+  std::vector<CaseKind> cases = {CaseKind::kIvfFp32, CaseKind::kIvfLegacyFp16};
+#if DISKANN_SUPPORTED
+  cases.push_back(CaseKind::kDiskAnnFp32);
+  cases.push_back(CaseKind::kDiskAnnFp16);
+#endif
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+
+  for (CaseKind kind : cases) {
+    const bool is_ivf =
+        (kind == CaseKind::kIvfFp32 || kind == CaseKind::kIvfLegacyFp16);
+    const bool expect_converter =
+        (kind == CaseKind::kIvfLegacyFp16 || kind == CaseKind::kDiskAnnFp16);
+    const uint32_t row_count = is_ivf ? 4096u : 1024u;
+    SCOPED_TRACE(static_cast<int>(kind));
+
+    const fs::path path =
+        directory_ /
+        ("bufpool_cache_admit_" + std::to_string(static_cast<int>(kind)) + ".idx");
+    const std::string path_utf8 = ailego::FileHelper::PathToUtf8(path);
+
+    Index::Pointer idx;
+    std::weak_ptr<core::IndexConverter> conv_ref;
+    std::weak_ptr<BufferedInput> input_ref;
+    std::function<core::IndexStorage::Pointer()> get_storage;
+
+    if (is_ivf) {
+      auto param =
+          IVFIndexParamBuilder()
+              .with_data_type(DataType::DT_FP32)
+              .with_metric_type(MetricType::kL2sq)
+              .with_dimension(kDimension)
+              .with_n_list(8)
+              .with_n_iters(2)
+              .with_quantizer_param(QuantizerParam(
+                  expect_converter ? QuantizerType::kFP16 : QuantizerType::kNone))
+              .build();
+      std::shared_ptr<InspectableIvf> ivf =
+          expect_converter ? std::make_shared<InspectableLegacyIvf>()
+                           : std::make_shared<InspectableIvf>();
+      ASSERT_EQ(0, ivf->initialize(*param));
+      idx = ivf;
+      ASSERT_EQ(0, idx->open(path_utf8, {bufpool, true}));
+      conv_ref = ivf->converter_ref();
+      input_ref = ivf->buffered_input_ref();
+      get_storage = [ivf]() { return ivf->storage_ref(); };
+    } else {
+#if DISKANN_SUPPORTED
+      auto param =
+          DiskAnnIndexParamBuilder()
+              .with_data_type(DataType::DT_FP32)
+              .with_metric_type(MetricType::kL2sq)
+              .with_dimension(kDimension)
+              .with_max_degree(8)
+              .with_list_size(16)
+              .with_pq_chunk_num(4)
+              .with_quantizer_param(QuantizerParam(
+                  expect_converter ? QuantizerType::kFP16 : QuantizerType::kNone))
+              .build();
+      auto diskann = std::make_shared<InspectableDiskAnn>();
+      ASSERT_EQ(0, diskann->initialize(*param));
+      idx = diskann;
+      ASSERT_EQ(0, idx->open(path_utf8, {bufpool, true}));
+      conv_ref = diskann->converter_ref();
+      input_ref = diskann->buffered_input_ref();
+      get_storage = [diskann]() { return diskann->storage_ref(); };
+#endif
+    }
+
+    ASSERT_FALSE(input_ref.expired());
+    if (expect_converter) {
+      ASSERT_FALSE(conv_ref.expired());
+    }
+
+    const size_t base_used = pool.used();
+    for (uint32_t i = 0; i < row_count; ++i) {
+      const auto row = make_row(i);
+      ASSERT_EQ(0, idx->add(VectorData{DenseVector{row.data()}}, i));
+    }
+    const size_t input_held = pool.used() - base_used;
+    ASSERT_GT(input_held, 0u);
+
+    // Leave strictly less than one vector page (kVectorPageSize) free while
+    // BufferedInput is still held, so BufferReadStorage::open() would be forced
+    // into bypass-only if BufferedInput (or converter_->result() -> BufferedInput)
+    // were not released at kDumped; once released, input_held + half page easily
+    // covers output metadata + one vector page.
+    logger->arm(base_used, ailego::kVectorPageSize / 2);
+    ASSERT_EQ(0, idx->train());
+    EXPECT_TRUE(logger->pressure_applied());
+    EXPECT_GT(logger->held_at_dump_tail(), 0u);
+    EXPECT_TRUE(idx->is_trained());
+    EXPECT_TRUE(input_ref.expired());
+    if (expect_converter) {
+      EXPECT_TRUE(conv_ref.expired());
+    }
+    EXPECT_FALSE(logger->saw_bypass_only());
+    auto storage = get_storage();
+    ASSERT_NE(nullptr, storage);
+    auto vbp = storage->vec_buffer_pool();
+    ASSERT_NE(nullptr, vbp);
+    EXPECT_TRUE(vbp->cache_enabled());
+    EXPECT_EQ(row_count, idx->get_doc_count());
+    EXPECT_NE(nullptr, idx->create_index_provider());
+    VectorDataBuffer fetched;
+    ASSERT_EQ(0, idx->fetch(row_count - 1, &fetched));
+    ASSERT_EQ(0, idx->close());
+    logger->release_pressure();
+  }
+
+  // Part B: BufferPool kDumped open failure releases build inputs, enforces
+  // fetch=NoReady / get_doc_count=published / provider=nullptr /
+  // merge(non-empty)=Unsupported / merge(empty)=0 / as-source=NoReady, and
+  // retry train() only reopens the published file with page cache enabled.
+  auto other_flat_param = FlatIndexParamBuilder()
+                              .with_data_type(DataType::DT_FP32)
+                              .with_metric_type(MetricType::kL2sq)
+                              .with_dimension(kDimension)
+                              .build();
+  const fs::path other_path = directory_ / "kdumped_other.flat";
+  auto other = IndexFactory::CreateAndInitIndex(*other_flat_param);
+  ASSERT_NE(nullptr, other);
+  ASSERT_EQ(0, other->open(ailego::FileHelper::PathToUtf8(other_path),
+                           {StorageOptions::StorageType::kMMAP, true}));
+  {
+    const auto row0 = make_row(0);
+    ASSERT_EQ(0, other->add(VectorData{DenseVector{row0.data()}}, 0));
+  }
+
+  for (bool is_ivf : {true
+#if DISKANN_SUPPORTED
+                      ,
+                      false
+#endif
+       }) {
+    SCOPED_TRACE(is_ivf ? "ivf_kdumped" : "diskann_kdumped");
+    const uint32_t row_count = 128;
+    const fs::path path =
+        directory_ / (is_ivf ? "kdumped_ivf.idx" : "kdumped_diskann.idx");
+    const std::string path_utf8 = ailego::FileHelper::PathToUtf8(path);
+
+    Index::Pointer target;
+    std::weak_ptr<core::IndexBuilder> builder_ref;
+    std::weak_ptr<core::IndexConverter> conv_ref;
+    std::weak_ptr<BufferedInput> input_ref;
+    core::IndexReformer::Pointer saved_reformer;
+    std::function<void()> restore_reformer;
+    std::function<core::IndexStorage::Pointer()> get_storage;
+
+    if (is_ivf) {
+      auto param = IVFIndexParamBuilder()
+                       .with_data_type(DataType::DT_FP32)
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_dimension(kDimension)
+                       .with_n_list(4)
+                       .with_n_iters(2)
+                       .with_quantizer_param(QuantizerParam(QuantizerType::kFP16))
+                       .build();
+      auto ivf = std::make_shared<InspectableLegacyIvf>();
+      ASSERT_EQ(0, ivf->initialize(*param));
+      saved_reformer =
+          ivf->replace_reformer(std::make_shared<FailingLoadReformer>());
+      target = ivf;
+      ASSERT_EQ(0, target->open(path_utf8, {bufpool, true}));
+      builder_ref = ivf->builder_ref();
+      conv_ref = ivf->converter_ref();
+      input_ref = ivf->buffered_input_ref();
+      restore_reformer = [ivf, &saved_reformer]() {
+        ivf->replace_reformer(std::move(saved_reformer));
+      };
+      get_storage = [ivf]() { return ivf->storage_ref(); };
+    } else {
+#if DISKANN_SUPPORTED
+      auto param = DiskAnnIndexParamBuilder()
+                       .with_data_type(DataType::DT_FP32)
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_dimension(kDimension)
+                       .with_max_degree(8)
+                       .with_list_size(16)
+                       .with_pq_chunk_num(4)
+                       .with_quantizer_param(QuantizerParam(QuantizerType::kFP16))
+                       .build();
+      auto diskann = std::make_shared<InspectableDiskAnn>();
+      ASSERT_EQ(0, diskann->initialize(*param));
+      saved_reformer =
+          diskann->replace_reformer(std::make_shared<FailingLoadReformer>());
+      target = diskann;
+      ASSERT_EQ(0, target->open(path_utf8, {bufpool, true}));
+      builder_ref = diskann->builder_ref();
+      conv_ref = diskann->converter_ref();
+      input_ref = diskann->buffered_input_ref();
+      restore_reformer = [diskann, &saved_reformer]() {
+        diskann->replace_reformer(std::move(saved_reformer));
+      };
+      get_storage = [diskann]() { return diskann->storage_ref(); };
+#endif
+    }
+
+    ASSERT_FALSE(conv_ref.expired());
+    ASSERT_FALSE(input_ref.expired());
+    for (uint32_t i = 0; i < row_count; ++i) {
+      const auto row = make_row(i);
+      ASSERT_EQ(0, target->add(VectorData{DenseVector{row.data()}}, i));
+    }
+
+    logger->reset_counts();
+    EXPECT_EQ(core::IndexError_ReadData, target->train());
+    EXPECT_FALSE(target->is_trained());
+    EXPECT_TRUE(builder_ref.expired());
+    EXPECT_TRUE(conv_ref.expired());
+    EXPECT_TRUE(input_ref.expired());
+    EXPECT_EQ(row_count, target->get_doc_count());
+    EXPECT_EQ(nullptr, target->create_index_provider());
+    VectorDataBuffer fetched;
+    EXPECT_EQ(core::IndexError_NoReady, target->fetch(0, &fetched));
+    EXPECT_EQ(0, target->merge({}, {}));
+    EXPECT_EQ(core::IndexError_Unsupported, target->merge({other}, {}));
+    EXPECT_EQ(core::IndexError_NoReady, other->merge({target}, {}));
+
+    const std::string published_bytes = read_bytes(path);
+    ASSERT_FALSE(published_bytes.empty());
+
+    // Restore reformer and retry train(): must only reopen the published file
+    // without rebuilding or redumping, enable page cache, and restore reads.
+    restore_reformer();
+    logger->reset_counts();
+    ASSERT_EQ(0, target->train());
+    EXPECT_EQ(0, logger->build_begins());
+    EXPECT_EQ(0, logger->dump_begins());
+    EXPECT_EQ(published_bytes, read_bytes(path));
+    EXPECT_TRUE(target->is_trained());
+    EXPECT_NE(nullptr, target->create_index_provider());
+    EXPECT_EQ(row_count, target->get_doc_count());
+    auto storage = get_storage();
+    ASSERT_NE(nullptr, storage);
+    auto vbp = storage->vec_buffer_pool();
+    ASSERT_NE(nullptr, vbp);
+    EXPECT_TRUE(vbp->cache_enabled());
+    ASSERT_EQ(0, target->fetch(row_count - 1, &fetched));
+    ASSERT_EQ(0, target->close());
+  }
+
+  ASSERT_EQ(0, other->close());
 }
 
 }  // namespace

@@ -17,13 +17,14 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_format.h>
 #include <zvec/core/framework/index_packer.h>
+#include "file_dumper_control.h"
 
 namespace zvec {
 namespace core {
 
 /*! File Dumper
  */
-struct FileDumper : public IndexDumper {
+struct FileDumper : public IndexDumper, public AbortableFileDumper {
  public:
   //! Constructor
   FileDumper() = default;
@@ -68,6 +69,37 @@ struct FileDumper : public IndexDumper {
       return IndexError_WriteData;
     }
     return 0;
+  }
+
+  int create_exclusive(const std::string &path,
+                       ailego::File::Identity *created_identity) override {
+    if (created_identity) {
+      *created_identity = {};
+    }
+    if (!file_.create_exclusive(path.c_str())) {
+      LOG_ERROR("Failed to create file %s, %s", path.c_str(),
+                ailego::FileHelper::GetLastErrorString().c_str());
+      return IndexError_CreateFile;
+    }
+    if (created_identity) {
+      *created_identity = file_.identity();
+    }
+
+    auto write_data = [this](const void *buf, size_t size) {
+      return this->file_.write(buf, size);
+    };
+    if (!packer_.setup(write_data)) {
+      LOG_ERROR("Failed to setup index package, %s",
+                ailego::FileHelper::GetLastErrorString().c_str());
+      return IndexError_WriteData;
+    }
+    return 0;
+  }
+
+  void abort() noexcept override {
+    stab_.clear();
+    file_.close();
+    packer_.reset();
   }
 
   //! Close file

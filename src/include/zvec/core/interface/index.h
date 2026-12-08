@@ -19,6 +19,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -335,9 +336,16 @@ class ZVEC_CORE_API Index {
     return ret;
   }
 
+  bool has_unopened_build() const noexcept {
+    return !is_trained_ && (buffered_input_ || dumped_doc_count_.has_value());
+  }
+
   bool is_trained_{false};
   // Trained streaming quantizers open their empty target after merge training.
   bool pending_quantizer_training_{false};
+  // Published doc count retained across kDumped while the output reader is
+  // still pending reopen after build inputs have been released.
+  std::optional<uint32_t> dumped_doc_count_{};
 
   BaseIndexParam param_;
   ailego::Params proxima_index_params_{};

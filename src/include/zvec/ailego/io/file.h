@@ -102,6 +102,13 @@ class ZVEC_AILEGO_API File {
   static Identity Identify(NativeHandle handle);
   static Identity IdentifyPath(const std::string &path);
   static bool DeleteIfSame(const std::string &path, const Identity &identity);
+#if defined(_WIN32) || defined(_WIN64)
+  static bool DeleteIfSameNative(const wchar_t *path,
+                                 const Identity &identity) noexcept;
+#else
+  static bool DeleteIfSameNative(const char *path,
+                                 const Identity &identity) noexcept;
+#endif
 
   //! Create a local file
   bool create(const char *path, size_t size, bool direct);

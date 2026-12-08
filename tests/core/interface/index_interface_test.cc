@@ -2256,16 +2256,39 @@ TEST(IndexInterface, IvfRetriesOpeningWithoutRebuildingOrRedumping) {
   EXPECT_NE(0, target->train());
   EXPECT_FALSE(target->is_trained());
   EXPECT_TRUE(build_state.expired());
-  EXPECT_FALSE(conversion_state.expired());
-  EXPECT_NE(nullptr, inspected->converted_input());
+  EXPECT_TRUE(conversion_state.expired());
+  EXPECT_EQ(nullptr, inspected->converted_input());
   EXPECT_TRUE(inspected->build_state().expired());
+  EXPECT_EQ(1u, target->get_doc_count());
+  EXPECT_EQ(nullptr, target->create_index_provider());
+  VectorDataBuffer fetched;
+  EXPECT_EQ(zvec::core::IndexError_NoReady, target->fetch(0, &fetched));
+  EXPECT_EQ(0, target->merge({}, {}));
+  {
+    const std::string other_path = "ivf_retry_open_other.index";
+    zvec::test_util::RemoveTestFiles(other_path);
+    auto flat_param = FlatIndexParamBuilder()
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_data_type(DataType::DT_FP32)
+                          .with_dimension(16)
+                          .build();
+    auto other = IndexFactory::CreateAndInitIndex(*flat_param);
+    ASSERT_NE(nullptr, other);
+    ASSERT_EQ(0, other->open(other_path,
+                             {StorageOptions::StorageType::kMMAP, true}));
+    ASSERT_EQ(0, other->add(VectorData{DenseVector{vector.data()}}, 0));
+    EXPECT_EQ(zvec::core::IndexError_Unsupported, target->merge({other}, {}));
+    EXPECT_EQ(zvec::core::IndexError_NoReady, other->merge({target}, {}));
+    ASSERT_EQ(0, other->close());
+    zvec::test_util::RemoveTestFiles(other_path);
+  }
   inspected->replace_reformer(std::move(reformer));
   ASSERT_EQ(0, target->train());
   EXPECT_TRUE(inspected->build_state().expired());
   EXPECT_TRUE(conversion_state.expired());
   EXPECT_EQ(nullptr, inspected->converted_input());
+  EXPECT_NE(nullptr, target->create_index_provider());
   EXPECT_EQ(1u, target->get_doc_count());
-  VectorDataBuffer fetched;
   ASSERT_EQ(0, target->fetch(0, &fetched));
   EXPECT_EQ(std::string(reinterpret_cast<const char *>(vector.data()),
                         vector.size() * sizeof(float)),

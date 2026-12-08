@@ -350,6 +350,27 @@ bool FileHelper::MakePath(const char *path) {
 
 StagedPath::~StagedPath() {
   if (directory_.empty()) return;
+#if defined(_WIN32) || defined(_WIN64)
+  if (!native_path_.empty()) {
+    ::DeleteFileW(native_path_.c_str());
+  }
+  if (!native_directory_.empty()) {
+    if (::RemoveDirectoryW(native_directory_.c_str())) {
+      return;
+    }
+    const DWORD err = ::GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+      return;
+    }
+  }
+#else
+  if (!path_.empty()) {
+    ::unlink(path_.c_str());
+  }
+  if (::rmdir(directory_.c_str()) == 0 || errno == ENOENT) {
+    return;
+  }
+#endif
   try {
     FileHelper::RemoveDirectory(directory_.c_str());
   } catch (...) {
@@ -371,7 +392,13 @@ namespace {
 
 bool CreatePrivateStagingDirectory(const fs::path &parent,
                                    std::string *out_directory,
-                                   std::string *out_path) {
+                                   std::string *out_path
+#if defined(_WIN32) || defined(_WIN64)
+                                   ,
+                                   std::wstring *out_native_directory,
+                                   std::wstring *out_native_path
+#endif
+) {
   static std::atomic<uint64_t> sequence{0};
   const auto stamp =
       std::chrono::steady_clock::now().time_since_epoch().count();
@@ -379,9 +406,14 @@ bool CreatePrivateStagingDirectory(const fs::path &parent,
     const auto unique = sequence.fetch_add(1, std::memory_order_relaxed);
     auto directory = parent / (".zvec-create-" + std::to_string(stamp) + "-" +
                                std::to_string(unique));
+    auto data_path = directory / "data";
     auto private_directory = FileHelper::PathToUtf8(directory);
-    auto private_path = FileHelper::PathToUtf8(directory / "data");
+    auto private_path = FileHelper::PathToUtf8(data_path);
 #if defined(_WIN32) || defined(_WIN64)
+    // Prepare native wide paths before creating the directory so ownership
+    // transfer and destructor cleanup require zero heap allocations.
+    std::wstring native_directory = directory.native();
+    std::wstring native_path = data_path.native();
     std::error_code error;
     const bool created = fs::create_directory(directory, error);
     if (!created && error && error != std::errc::file_exists) {
@@ -424,6 +456,10 @@ bool CreatePrivateStagingDirectory(const fs::path &parent,
     if (created) {
       out_directory->swap(private_directory);
       out_path->swap(private_path);
+#if defined(_WIN32) || defined(_WIN64)
+      out_native_directory->swap(native_directory);
+      out_native_path->swap(native_path);
+#endif
       return true;
     }
   }
@@ -454,10 +490,16 @@ bool StagedPath::prepare(const std::string &destination) {
   auto parent = target.parent_path();
   if (parent.empty()) parent = ".";
   if (!MakePathImpl(parent)) return false;
-  if (!CreatePrivateStagingDirectory(parent, &directory_, &path_)) {
+  std::string destination_utf8 = FileHelper::PathToUtf8(target);
+  if (!CreatePrivateStagingDirectory(parent, &directory_, &path_
+#if defined(_WIN32) || defined(_WIN64)
+                                     ,
+                                     &native_directory_, &native_path_
+#endif
+                                     )) {
     return false;
   }
-  destination_ = FileHelper::PathToUtf8(target);
+  destination_.swap(destination_utf8);
   return true;
 }
 
@@ -467,7 +509,12 @@ bool StagedPath::prepare_in_directory(const std::string &parent_directory) {
   const fs::path parent = parent_directory.empty()
                               ? fs::path(".")
                               : FileHelper::PathFromUtf8(parent_directory);
-  return CreatePrivateStagingDirectory(parent, &directory_, &path_);
+  return CreatePrivateStagingDirectory(parent, &directory_, &path_
+#if defined(_WIN32) || defined(_WIN64)
+                                       ,
+                                       &native_directory_, &native_path_
+#endif
+  );
 }
 
 bool StagedPath::publish() {

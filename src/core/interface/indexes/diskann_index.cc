@@ -359,10 +359,15 @@ int DiskAnnIndex::dump_and_open() {
         });
     if (ret != 0) return ret;
     // The new index is now published on disk. Advance to kDumped and release
-    // the built state immediately; a fresh builder is created only when a
-    // subsequent build or merge actually starts.
+    // the build state and staged input ownership chain before opening the
+    // published output so buffer-pool cache admission sees the freed budget.
+    dumped_doc_count_ = static_cast<uint32_t>(builder_->stats().dumped_count());
     build_stage_ = BuildStage::kDumped;
     builder_.reset();
+    converter_.reset();
+    holder_.reset();
+    buffered_input_.reset();
+    decltype(doc_cache_)().swap(doc_cache_);
   } else if (build_stage_ != BuildStage::kDumped) {
     return core::IndexError_NoReady;
   }
@@ -382,10 +387,7 @@ int DiskAnnIndex::dump_and_open() {
     if (ret != 0) return ret;
   }
   is_trained_ = true;
-  converter_.reset();
-  holder_.reset();
-  buffered_input_.reset();
-  decltype(doc_cache_)().swap(doc_cache_);
+  dumped_doc_count_.reset();
   return 0;
 }
 
@@ -395,6 +397,9 @@ int DiskAnnIndex::_dense_fetch(const uint32_t doc_id,
     return Index::_dense_fetch(doc_id, vector_data_buffer);
   } else {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (build_stage_ == BuildStage::kDumped) {
+      return core::IndexError_NoReady;
+    }
     if (buffered_input_) {
       DenseVectorBuffer result;
       const int ret = buffered_input_->fetch(doc_id, &result.data);
@@ -458,7 +463,9 @@ int DiskAnnIndex::merge(const std::vector<Index::Pointer> &indexes,
                         const IndexFilter &filter,
                         const MergeOptions &options) try {
   if (indexes.empty()) return 0;
-  if (is_trained_) return core::IndexError_Unsupported;
+  if (is_trained_ || build_stage_ == BuildStage::kDumped) {
+    return core::IndexError_Unsupported;
+  }
   auto previous_builder = std::move(builder_);
   const auto previous_stage = build_stage_;
   bool committed = false;

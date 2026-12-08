@@ -310,6 +310,9 @@ bool Index::is_trained() const {
 }
 
 uint32_t Index::get_doc_count() const {
+  if (!is_trained_ && dumped_doc_count_.has_value()) {
+    return *dumped_doc_count_;
+  }
   if (buffered_input_ && !is_trained_) return buffered_input_->count();
   if (pending_quantizer_training_) return 0;
   if (streamer_ == nullptr) {
@@ -329,7 +332,7 @@ core::IndexStreamer::Pointer Index::index_searcher() {
 
 core::IndexProvider::Pointer Index::create_index_provider() const {
   if (!is_open_ || !streamer_ || pending_quantizer_training_ ||
-      (buffered_input_ && !is_trained_)) {
+      has_unopened_build()) {
     return nullptr;
   }
   return streamer_->create_provider();
@@ -885,6 +888,7 @@ int Index::allocate_open_session(
 void Index::commit_open_session(
     std::shared_ptr<std::atomic<bool>> next_session) noexcept {
   end_open_session();
+  dumped_doc_count_.reset();
   open_session_ = std::move(next_session);
 }
 
@@ -959,6 +963,7 @@ int Index::close() {
   // The dedicated streamer returns to its uninitialized state on cleanup.
   if (param_.index_type == IndexType::kIVFRabitq) restore_before_open_ = true;
   open_file_identity_ = {};
+  dumped_doc_count_.reset();
   is_open_ = false;
   return 0;
 }
@@ -1775,8 +1780,7 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
   }
   for (const auto &index : indexes) {
     if (!index) return core::IndexError_InvalidArgument;
-    if (!index->is_open_ || !index->streamer_ ||
-        (index->buffered_input_ && !index->is_trained_)) {
+    if (!index->is_open_ || !index->streamer_ || index->has_unopened_build()) {
       return core::IndexError_NoReady;
     }
     if (index->param_.index_type == IndexType::kFlat &&
