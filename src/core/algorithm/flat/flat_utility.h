@@ -42,6 +42,10 @@ static const std::string PARAM_FLAT_BATCH_SIZE("proxima.flat.batch_size");
 static const std::string PARAM_FLAT_READ_BLOCK_SIZE(
     "proxima.flat.read_block_size");
 static const std::string PARAM_FLAT_USE_ID_MAP("proxima.flat.use_id_map");
+// Internal option for IVF centroid ranking, which only performs nearest-row
+// search and does not need a primary-key lookup map.
+static const std::string PARAM_FLAT_INTERNAL_NO_ID_MAP(
+    "proxima.flat.internal.no_id_map");
 static const std::string PARAM_FLAT_USE_CONTIGUOUS_MEMORY(
     "proxima.flat.use_contiguous_memory");
 

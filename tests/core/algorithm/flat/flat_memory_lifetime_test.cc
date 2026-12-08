@@ -1042,56 +1042,74 @@ TEST_F(FlatSearcherBudgetTest,
         }
       }
 
-      // 6. PARAM_FLAT_USE_ID_MAP=false: non-group scans remain strictly
-      //    batched and group-by with fetch_vector=true preserves exact parity.
+      // 6. Internal IVF centroid ranking mode skips the in-memory ID map for
+      //    nearest-row scans and explicitly rejects primary-key lookup /
+      //    group-by; public FlatSearcher ignores PARAM_FLAT_USE_ID_MAP=false
+      //    and keeps full in-memory ID map support.
       {
-        auto no_map_searcher = IndexFactory::CreateSearcher("FlatSearcher");
-        ASSERT_NE(nullptr, no_map_searcher);
-        Params no_map_params;
-        no_map_params.set(PARAM_FLAT_USE_ID_MAP, false);
-        ASSERT_EQ(0, no_map_searcher->init(no_map_params));
-        key_fetches->store(0);
-        ASSERT_EQ(0, no_map_searcher->load(counting_storage, nullptr));
-        EXPECT_EQ(0U, key_fetches->load());
-
-        auto no_map_ctx = no_map_searcher->create_context();
-        ASSERT_NE(nullptr, no_map_ctx);
-        no_map_ctx->set_topk(kRows);
-        no_map_ctx->set_filter(keep_mod11);
-        key_fetches->store(0);
-        ASSERT_EQ(0, no_map_searcher->search_impl(queries.data(), qmeta,
-                                                  kBatchQueries, no_map_ctx));
-        EXPECT_EQ(kExpectedBatches, key_fetches->load());
-
-        no_map_ctx->set_group_params(kGroupNum, kGroupTopK);
-        no_map_ctx->set_group_by(group_fn);
-        no_map_ctx->set_filter(keep_mod11);
-        no_map_ctx->set_fetch_vector(true);
+        auto centroid_searcher = IndexFactory::CreateSearcher("FlatSearcher");
+        ASSERT_NE(nullptr, centroid_searcher);
+        Params centroid_params;
+        centroid_params.set(PARAM_FLAT_INTERNAL_NO_ID_MAP, true);
+        ASSERT_EQ(0, centroid_searcher->init(centroid_params));
         key_fetches->store(0);
         mapping_fetches->store(0);
-        ASSERT_EQ(0, no_map_searcher->search_impl(queries.data(), qmeta,
-                                                  kBatchQueries, no_map_ctx));
-        // Monotonic unique keys: one-time batched monotonicity check (3 key
-        // fetches) + 3 queries x 3 key fetches, with 0 mapping fetches.
-        EXPECT_EQ((kBatchQueries + 1) * kExpectedBatches, key_fetches->load());
+        ASSERT_EQ(0, centroid_searcher->load(counting_storage, nullptr));
+        EXPECT_EQ(0U, key_fetches->load());
         EXPECT_EQ(0U, mapping_fetches->load());
 
+        auto centroid_ctx = centroid_searcher->create_context();
+        ASSERT_NE(nullptr, centroid_ctx);
+        centroid_ctx->set_topk(kRows);
+        centroid_ctx->set_filter(keep_mod11);
+        key_fetches->store(0);
+        ASSERT_EQ(0, centroid_searcher->search_impl(
+                         queries.data(), qmeta, kBatchQueries, centroid_ctx));
+        EXPECT_EQ(kExpectedBatches, key_fetches->load());
+        EXPECT_EQ(0U, mapping_fetches->load());
+
+        centroid_ctx->set_group_params(kGroupNum, kGroupTopK);
+        centroid_ctx->set_group_by(group_fn);
+        EXPECT_EQ(IndexError_Unsupported,
+                  centroid_searcher->search_impl(queries.data(), qmeta,
+                                                 kBatchQueries, centroid_ctx));
+        EXPECT_EQ(nullptr, centroid_searcher->get_vector(kFirstKey));
+        centroid_searcher->unload();
+      }
+      {
+        auto public_searcher = IndexFactory::CreateSearcher("FlatSearcher");
+        ASSERT_NE(nullptr, public_searcher);
+        Params public_params;
+        public_params.set(PARAM_FLAT_USE_ID_MAP, false);
+        ASSERT_EQ(0, public_searcher->init(public_params));
         key_fetches->store(0);
         mapping_fetches->store(0);
-        ASSERT_EQ(0, no_map_searcher->search_impl(queries.data(), qmeta,
-                                                  kBatchQueries, no_map_ctx));
+        ASSERT_EQ(0, public_searcher->load(counting_storage, nullptr));
+        EXPECT_EQ(kExpectedBatches, key_fetches->load());
+        EXPECT_EQ(0U, mapping_fetches->load());
+
+        auto public_ctx = public_searcher->create_context();
+        ASSERT_NE(nullptr, public_ctx);
+        public_ctx->set_group_params(kGroupNum, kGroupTopK);
+        public_ctx->set_group_by(group_fn);
+        public_ctx->set_filter(keep_mod11);
+        public_ctx->set_fetch_vector(true);
+        key_fetches->store(0);
+        mapping_fetches->store(0);
+        ASSERT_EQ(0, public_searcher->search_impl(queries.data(), qmeta,
+                                                  kBatchQueries, public_ctx));
         EXPECT_EQ(kBatchQueries * kExpectedBatches, key_fetches->load());
         EXPECT_EQ(0U, mapping_fetches->load());
         for (size_t q = 0; q < kBatchQueries; ++q) {
           expect_groups_equal(mmap_ctx->group_result(q),
-                              no_map_ctx->group_result(q));
-          for (const auto &g : no_map_ctx->group_result(q)) {
+                              public_ctx->group_result(q));
+          for (const auto &g : public_ctx->group_result(q)) {
             for (const auto &doc : g.docs()) {
               EXPECT_NE(nullptr, doc.vector());
             }
           }
         }
-        no_map_searcher->unload();
+        public_searcher->unload();
       }
 
       // 7. FlatSearcherProvider::Iterator sequential scan.
@@ -1357,13 +1375,11 @@ TEST_F(FlatSearcherBudgetTest, GroupByResolvesDuplicatePrimaryKeysToLastRow) {
 }
 
 TEST_F(FlatSearcherBudgetTest,
-       GroupByWithoutIdMapDuplicateScalingStaysLinearAndBatched) {
+       GroupByDuplicateScalingStaysBatchedWithZeroMappingFetches) {
   constexpr size_t kDim = 8;
   constexpr uint64_t kDupKey = 101;
   constexpr uint64_t kOtherKey = 202;
 
-  size_t prev_key_fetches = 0;
-  size_t prev_mapping_fetches = 0;
   for (size_t dup_count : {size_t{128}, size_t{256}, size_t{700}}) {
     SCOPED_TRACE(dup_count);
     const std::string index_path =
@@ -1417,7 +1433,7 @@ TEST_F(FlatSearcherBudgetTest,
     params.set(PARAM_FLAT_USE_ID_MAP, false);
     ASSERT_EQ(0, searcher->init(params));
     ASSERT_EQ(0, searcher->load(counting_storage, nullptr));
-    EXPECT_EQ(0U, key_fetches->load());
+    EXPECT_EQ(expected_batches, key_fetches->load());
     EXPECT_EQ(0U, mapping_fetches->load());
 
     const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDim);
@@ -1432,19 +1448,8 @@ TEST_F(FlatSearcherBudgetTest,
     mapping_fetches->store(0);
     ASSERT_EQ(0, searcher->search_impl(query.data(), qmeta, ctx));
 
-    // Bounded O(log D + D/512) batching: each duplicate key is resolved once
-    // across all physical rows (no O(D^2) rescan of duplicate runs).
-    const size_t kf = key_fetches->load();
-    const size_t mf = mapping_fetches->load();
-    EXPECT_LE(kf, expected_batches + 32);
-    EXPECT_LE(mf, expected_batches + 36);
-    if (dup_count == 256) {
-      // Doubling 128 -> 256 duplicates grows logarithmically, never 4x O(D^2).
-      EXPECT_LE(kf, prev_key_fetches + 8);
-      EXPECT_LE(mf, prev_mapping_fetches + 8);
-    }
-    prev_key_fetches = kf;
-    prev_mapping_fetches = mf;
+    EXPECT_EQ(expected_batches, key_fetches->load());
+    EXPECT_EQ(0U, mapping_fetches->load());
 
     ASSERT_EQ(2U, ctx->group_result().size());
     EXPECT_EQ("202", ctx->group_result()[0].group_id());
@@ -1472,23 +1477,19 @@ TEST_F(FlatSearcherBudgetTest,
 }
 
 TEST_F(FlatSearcherBudgetTest,
-       GroupByWithoutIdMapPreservesPhysicalRowOrderLocalityAndFilterSemantics) {
+       GroupByPreservesAlternatingFilterCallbackAndShuffledLocality) {
   constexpr size_t kDim = 8;
 
-  // Part 1: Verify exact physical-row filter order and stateful duplicate
-  // filtering parity against use_id_map=true.
+  // Part 1: Alternating filter -> group_by callback shared state on physical
+  // rows {202, 101, 303} for single/batch and either PARAM_FLAT_USE_ID_MAP.
   {
-    const std::string index_path = path_ + "_phys_filter_order";
-    const std::vector<uint64_t> physical_keys = {500, 101, 300, 202, 101, 400};
+    const std::string index_path = path_ + "_alternating_callback";
+    const std::vector<uint64_t> physical_keys = {202, 101, 303};
     auto holder =
         std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(kDim);
     NumericalVector<float> vec(kDim);
     for (size_t i = 0; i < physical_keys.size(); ++i) {
-      float v = static_cast<float>(i + 2);
-      if (i == 1) v = 0.0f;   // stale row for 101
-      if (i == 4) v = 10.0f;  // resolved last row for 101
-      if (i == 3) v = 1.0f;   // key 202
-      std::fill_n(vec.data(), kDim, v);
+      std::fill_n(vec.data(), kDim, static_cast<float>(i + 1));
       ASSERT_TRUE(holder->emplace(physical_keys[i], vec));
     }
 
@@ -1507,9 +1508,8 @@ TEST_F(FlatSearcherBudgetTest,
     ASSERT_EQ(0, storage->open(index_path, false));
 
     const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDim);
-    const std::vector<float> query(kDim, 0.0f);
+    const std::vector<float> batch_queries(2 * kDim, 0.0f);
 
-    IndexGroupDocumentList baseline_groups;
     for (bool use_id_map : {true, false}) {
       SCOPED_TRACE(use_id_map ? "id_map_on" : "id_map_off");
       auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
@@ -1518,57 +1518,51 @@ TEST_F(FlatSearcherBudgetTest,
       ASSERT_EQ(0, searcher->init(params));
       ASSERT_EQ(0, searcher->load(storage, nullptr));
 
-      std::vector<uint64_t> seen_filter_keys;
-      size_t dup_seen = 0;
+      uint64_t cached_key = 0;
       auto ctx = searcher->create_context();
-      ctx->set_group_params(6, 2);
-      ctx->set_group_by([](uint64_t key) { return std::to_string(key); });
-      ctx->set_fetch_vector(true);
+      ctx->set_group_params(3, 1);
       ctx->set_filter([&](uint64_t key) {
-        seen_filter_keys.push_back(key);
-        // Reject only the first occurrence of duplicate key 101 (row 1),
-        // keeping its second occurrence (row 4).
-        if (key == 101 && ++dup_seen == 1) return true;
+        cached_key = key;
         return false;
       });
-      ASSERT_EQ(0, searcher->search_impl(query.data(), qmeta, ctx));
-      EXPECT_EQ(physical_keys, seen_filter_keys);
+      ctx->set_group_by([&](uint64_t) { return std::to_string(cached_key); });
 
-      if (use_id_map) {
-        baseline_groups = ctx->group_result();
-      } else {
-        ASSERT_EQ(baseline_groups.size(), ctx->group_result().size());
-        for (size_t g = 0; g < baseline_groups.size(); ++g) {
-          EXPECT_EQ(baseline_groups[g].group_id(),
-                    ctx->group_result()[g].group_id());
-          ASSERT_EQ(baseline_groups[g].docs().size(),
-                    ctx->group_result()[g].docs().size());
-          for (size_t d = 0; d < baseline_groups[g].docs().size(); ++d) {
-            EXPECT_EQ(baseline_groups[g].docs()[d].index(),
-                      ctx->group_result()[g].docs()[d].index());
-            EXPECT_EQ(baseline_groups[g].docs()[d].key(),
-                      ctx->group_result()[g].docs()[d].key());
-            EXPECT_FLOAT_EQ(baseline_groups[g].docs()[d].score(),
-                            ctx->group_result()[g].docs()[d].score());
-          }
-        }
+      auto check_groups = [&](const IndexGroupDocumentList &groups) {
+        ASSERT_EQ(3U, groups.size());
+        EXPECT_EQ("202", groups[0].group_id());
+        ASSERT_EQ(1U, groups[0].docs().size());
+        EXPECT_EQ(202U, groups[0].docs()[0].key());
+        EXPECT_EQ("101", groups[1].group_id());
+        ASSERT_EQ(1U, groups[1].docs().size());
+        EXPECT_EQ(101U, groups[1].docs()[0].key());
+        EXPECT_EQ("303", groups[2].group_id());
+        ASSERT_EQ(1U, groups[2].docs().size());
+        EXPECT_EQ(303U, groups[2].docs()[0].key());
+      };
+
+      ASSERT_EQ(0, searcher->search_impl(batch_queries.data(), qmeta, ctx));
+      check_groups(ctx->group_result());
+
+      ASSERT_EQ(0, searcher->search_impl(batch_queries.data(), qmeta, 2, ctx));
+      for (size_t q = 0; q < 2; ++q) {
+        check_groups(ctx->group_result(q));
       }
       searcher->unload();
     }
     storage->close();
   }
 
-  // Part 2: Shuffled unique keys (1,200 rows) in bypass-only mode must still
-  // read features_segment_ in strictly ascending physical row order and match
-  // mmap baseline with bounded lockstep key/mapping fetches.
+  // Part 2: Shuffled unique keys (1,200 rows) in bypass-only mode read
+  // features_segment_ in strictly ascending physical row order with strictly
+  // batched key fetches and 0 mapping fetches.
   {
     constexpr size_t kRows = 1200;
+    constexpr size_t kExpectedBatches = (kRows + 511) / 512;
     const std::string index_path = path_ + "_shuffled_locality";
     auto holder =
         std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(kDim);
     NumericalVector<float> vec(kDim);
     for (size_t i = 0; i < kRows; ++i) {
-      // Bijective permutation of [0, 1200) since gcd(397, 1200) == 1.
       const uint64_t shuffled_key = 1000 + ((i * 397 + 17) % kRows) * 5;
       for (size_t d = 0; d < kDim; ++d) {
         vec[d] = static_cast<float>((i * 13 + d * 7) % 89) * 0.1f;
@@ -1704,8 +1698,6 @@ TEST_F(FlatSearcherBudgetTest,
     feature_offsets->clear();
     ASSERT_EQ(0, bp_searcher->search_impl(queries.data(), qmeta, 3, bp_ctx));
 
-    // Verify per-query feature reads are strictly ascending (physical row
-    // order locality), not jumping randomly by sorted key order.
     ASSERT_EQ(3U * ((kRows + 10) / 11), feature_offsets->size());
     const size_t per_query = feature_offsets->size() / 3;
     for (size_t q = 0; q < 3; ++q) {
@@ -1715,10 +1707,8 @@ TEST_F(FlatSearcherBudgetTest,
       }
     }
 
-    // Lockstep batch resolution + 1024-slot cache keeps fetches orders of
-    // magnitude below per-row binary search (which was 4,065+).
-    EXPECT_LT(key_fetches->load(), 200U);
-    EXPECT_LT(mapping_fetches->load(), 200U);
+    EXPECT_EQ(3U * kExpectedBatches, key_fetches->load());
+    EXPECT_EQ(0U, mapping_fetches->load());
 
     for (size_t q = 0; q < 3; ++q) {
       const auto &lhs = mmap_ctx->group_result(q);

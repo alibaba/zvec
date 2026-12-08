@@ -192,16 +192,10 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
     if (!keys_block.data()) return IndexError_ReadData;
   }
 
-  auto mapping_segment = cntr->get(FLAT_SEGMENT_MAPPING_SEG_ID);
-  if (!mapping_segment ||
-      mapping_segment->data_size() != keys_count * sizeof(uint32_t)) {
-    mapping_segment.reset();
-  }
-
-  bool use_id_map = true;
-  params_.get(PARAM_FLAT_USE_ID_MAP, &use_id_map);
+  bool no_id_map = false;
+  params_.get(PARAM_FLAT_INTERNAL_NO_ID_MAP, &no_id_map);
   std::shared_ptr<KeyIdMap> key_id_mapping;
-  if (use_id_map && keys_count) {
+  if (!no_id_map && keys_count) {
     key_id_mapping =
         std::allocate_shared<KeyIdMap>(ailego::BudgetedAllocator<KeyIdMap>{});
     key_id_mapping->reserve(keys_count);
@@ -240,9 +234,7 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
   features_segment_ = std::move(features_segment);
   keys_segment_ = std::move(keys_segment);
   keys_block_ = std::move(keys_block);
-  mapping_segment_ = std::move(mapping_segment);
   key_id_mapping_ = std::move(key_id_mapping);
-  monotonic_keys_state_.store(0, std::memory_order_relaxed);
   container_ = std::move(cntr);
   magic_ = IndexContext::GenerateMagic();
   stats_.set_loaded_count(keys_count);
@@ -279,113 +271,6 @@ int FlatSearcher<BATCH_SIZE>::read_keys(size_t first_index, key_t *keys,
 }
 
 template <size_t BATCH_SIZE>
-int FlatSearcher<BATCH_SIZE>::read_mapping(size_t index, uint32_t &id) const {
-  return read_mappings(index, &id, 1);
-}
-
-template <size_t BATCH_SIZE>
-int FlatSearcher<BATCH_SIZE>::read_mappings(size_t first_index, uint32_t *ids,
-                                            size_t count) const {
-  if (count == 0) return 0;
-  if (!ids) return IndexError_InvalidArgument;
-  if (!mapping_segment_) return IndexError_OutOfRange;
-  const size_t total = mapping_segment_->data_size() / sizeof(uint32_t);
-  if (first_index > total || count > total - first_index) {
-    return IndexError_OutOfRange;
-  }
-  const size_t offset = first_index * sizeof(uint32_t);
-  const size_t bytes = count * sizeof(uint32_t);
-  if (const auto *mapping = mapping_segment_->base_data()) {
-    std::memcpy(ids, mapping + offset, bytes);
-    return 0;
-  }
-  if (mapping_segment_->fetch(offset, ids, bytes) != bytes) {
-    return mapping_segment_->read_error();
-  }
-  return 0;
-}
-
-template <size_t BATCH_SIZE>
-int FlatSearcher<BATCH_SIZE>::check_keys_strictly_monotonic(
-    bool *strictly_monotonic) const {
-  if (!strictly_monotonic) return IndexError_InvalidArgument;
-  const uint8_t cached = monotonic_keys_state_.load(std::memory_order_relaxed);
-  if (cached != 0) {
-    *strictly_monotonic = (cached == 1);
-    return 0;
-  }
-  const size_t total = key_count();
-  if (total <= 1) {
-    monotonic_keys_state_.store(1, std::memory_order_relaxed);
-    *strictly_monotonic = true;
-    return 0;
-  }
-  bool inc = true;
-  bool dec = true;
-  key_t prev = 0;
-  bool has_prev = false;
-  std::array<key_t, 512> chunk{};
-  for (size_t pos = 0; pos < total;) {
-    const size_t batch = std::min(chunk.size(), total - pos);
-    const int ret = read_keys(pos, chunk.data(), batch);
-    if (ret != 0) return ret;
-    for (size_t i = 0; i < batch; ++i) {
-      const key_t cur = chunk[i];
-      if (has_prev) {
-        if (cur <= prev) inc = false;
-        if (cur >= prev) dec = false;
-        if (!inc && !dec) {
-          monotonic_keys_state_.store(2, std::memory_order_relaxed);
-          *strictly_monotonic = false;
-          return 0;
-        }
-      }
-      prev = cur;
-      has_prev = true;
-    }
-    pos += batch;
-  }
-  const bool mono = inc || dec;
-  monotonic_keys_state_.store(mono ? 1 : 2, std::memory_order_relaxed);
-  *strictly_monotonic = mono;
-  return 0;
-}
-
-template <size_t BATCH_SIZE>
-int FlatSearcher<BATCH_SIZE>::resolve_duplicate_last_row(
-    key_t key, size_t start_pos, node_id_t *best) const {
-  if (!best) return IndexError_InvalidArgument;
-  const size_t count = key_count();
-  size_t upper_lo = start_pos;
-  size_t upper_hi = count;
-  while (upper_lo < upper_hi) {
-    const size_t mid = upper_lo + (upper_hi - upper_lo) / 2;
-    uint32_t mid_id = 0;
-    int ret = read_mapping(mid, mid_id);
-    if (ret != 0) return ret;
-    key_t mid_key = 0;
-    ret = read_key(mid_id, mid_key);
-    if (ret != 0) return ret;
-    if (mid_key <= key) {
-      upper_lo = mid + 1;
-    } else {
-      upper_hi = mid;
-    }
-  }
-  std::array<uint32_t, 512> id_chunk{};
-  for (size_t pos = start_pos; pos < upper_lo;) {
-    const size_t batch = std::min(id_chunk.size(), upper_lo - pos);
-    const int ret = read_mappings(pos, id_chunk.data(), batch);
-    if (ret != 0) return ret;
-    for (size_t i = 0; i < batch; ++i) {
-      if (id_chunk[i] > *best) *best = id_chunk[i];
-    }
-    pos += batch;
-  }
-  return 0;
-}
-
-template <size_t BATCH_SIZE>
 int FlatSearcher<BATCH_SIZE>::lookup_id(key_t key, node_id_t *out) const {
   if (!out) return IndexError_InvalidArgument;
   *out = kInvalidNodeId;
@@ -396,54 +281,8 @@ int FlatSearcher<BATCH_SIZE>::lookup_id(key_t key, node_id_t *out) const {
     return 0;
   }
   if (!keys_segment_) return IndexError_NoReady;
-  const size_t count = keys_segment_->data_size() / sizeof(key_t);
-  if (count == 0) return IndexError_NoExist;
-  if (!mapping_segment_) return IndexError_NoReady;
-
-  size_t lo = 0;
-  size_t hi = count;
-  while (lo < hi) {
-    const size_t mid = lo + (hi - lo) / 2;
-    uint32_t row_id = 0;
-    int ret = read_mapping(mid, row_id);
-    if (ret != 0) return ret;
-    key_t mid_key = 0;
-    ret = read_key(row_id, mid_key);
-    if (ret != 0) return ret;
-    if (mid_key < key) {
-      lo = mid + 1;
-    } else {
-      hi = mid;
-    }
-  }
-  if (lo == count) return IndexError_NoExist;
-
-  uint32_t row_id = 0;
-  int ret = read_mapping(lo, row_id);
-  if (ret != 0) return ret;
-  key_t found_key = 0;
-  ret = read_key(row_id, found_key);
-  if (ret != 0) return ret;
-  if (found_key != key) return IndexError_NoExist;
-
-  // Match key_id_mapping_->insert_or_assign: return the largest row id if
-  // duplicate keys exist in the sorted mapping.
-  node_id_t best = row_id;
-  if (lo + 1 < count) {
-    uint32_t next_id = 0;
-    ret = read_mapping(lo + 1, next_id);
-    if (ret != 0) return ret;
-    key_t next_key = 0;
-    ret = read_key(next_id, next_key);
-    if (ret != 0) return ret;
-    if (next_key == key) {
-      if (next_id > best) best = next_id;
-      ret = resolve_duplicate_last_row(key, lo + 2, &best);
-      if (ret != 0) return ret;
-    }
-  }
-  *out = best;
-  return 0;
+  if (key_count() == 0) return IndexError_NoExist;
+  return IndexError_Unsupported;
 }
 
 template <size_t BATCH_SIZE>

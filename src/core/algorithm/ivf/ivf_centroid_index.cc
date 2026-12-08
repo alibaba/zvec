@@ -584,8 +584,9 @@ int IVFCentroidIndex::load(const IndexStorage::Pointer &container,
 
   auto searcher_params = meta_.searcher_params();
   searcher_params.merge(searcher_params_);
-  // Centroid search returns the stored keys of the nearest rows.
-  searcher_params.set(PARAM_FLAT_USE_ID_MAP, false);
+  // Centroid search only ranks nearest rows and does not use primary-key
+  // lookup or group_by.
+  searcher_params.set(PARAM_FLAT_INTERNAL_NO_ID_MAP, true);
   // Legacy centroid builders can preserve the input quantizer descriptor
   // without quantizing the stored records. Keep their metric path: injecting
   // a distance quantizer would make Flat require Turbo query metadata.

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #pragma once
-#include <atomic>
 #include <memory>
 #include <unordered_map>
 #include <turbo/quantizer/quantizer.h>
@@ -76,9 +75,7 @@ class FlatSearcher : public IndexSearcher {
     features_segment_ = nullptr;
     keys_block_.reset();
     keys_segment_.reset();
-    mapping_segment_.reset();
     key_id_mapping_.reset();
-    monotonic_keys_state_.store(0, std::memory_order_relaxed);
     return 0;
   }
 
@@ -238,21 +235,11 @@ class FlatSearcher : public IndexSearcher {
   bool has_id_map() const noexcept {
     return static_cast<bool>(key_id_mapping_);
   }
-  bool has_mapping() const noexcept {
-    return static_cast<bool>(mapping_segment_);
-  }
-  int read_mapping(size_t index, uint32_t &id) const;
-  int read_mappings(size_t first_index, uint32_t *ids, size_t count) const;
-  int check_keys_strictly_monotonic(bool *strictly_monotonic) const;
-  int resolve_duplicate_last_row(key_t key, size_t start_pos,
-                                 node_id_t *best) const;
 
   //! Members
   IndexStorage::Segment::Pointer keys_segment_;
   IndexStorage::MemoryBlock keys_block_{};
-  IndexStorage::Segment::Pointer mapping_segment_;
   std::shared_ptr<KeyIdMap> key_id_mapping_;
-  mutable std::atomic<uint8_t> monotonic_keys_state_{0};
   uint32_t magic_{IndexContext::GenerateMagic()};
   uint32_t read_block_size_{FLAT_DEFAULT_READ_BLOCK_SIZE};
   bool column_major_order_{false};
