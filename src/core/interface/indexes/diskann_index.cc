@@ -31,6 +31,10 @@ namespace zvec::core_interface {
 
 #if !DISKANN_SUPPORTED
 
+bool DiskAnnIndex::allow_deferred_dump_reads() const {
+  return true;
+}
+
 int DiskAnnIndex::create_and_init_streamer(const BaseIndexParam &param) {
   (void)param;
   LOG_ERROR("DiskAnn is not supported on this platform");
@@ -225,7 +229,8 @@ int DiskAnnIndex::open(const std::string &file_path,
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
   } else if (storage_options.type == StorageOptions::StorageType::kBufferPool &&
-             ailego::MemoryLimitPool::get_instance().capacity() != 0) {
+             ailego::MemoryLimitPool::get_instance().capacity() != 0 &&
+             !TargetPathExistsForOverwrite(next_path)) {
     input = std::make_shared<BufferedInput>(input_vector_meta_,
                                             next_path + ".input");
   }
@@ -234,10 +239,10 @@ int DiskAnnIndex::open(const std::string &file_path,
   is_read_only_ = storage_options.read_only;
   is_trained_ = !storage_options.create_new;
   build_stage_ = BuildStage::kCollecting;
-  built_from_private_buffered_input_ = false;
   holder_.reset();
   buffered_input_ = std::move(input);
   decltype(doc_cache_)().swap(doc_cache_);
+  doc_cache_memory_ = {};
   commit_open_session(std::move(next_session));
   is_open_ = true;
   return 0;
@@ -282,19 +287,17 @@ int DiskAnnIndex::add(const VectorData &vector, uint32_t doc_id) try {
     std::lock_guard<std::mutex> lock(mutex_);
     return buffered_input_->add(doc_id, dense_vector.data);
   }
-  std::string out_vector_buffer(
-      static_cast<const char *>(dense_vector.data),
-      input_vector_meta_.dimension() * input_vector_meta_.unit_size());
-
+  const size_t vec_bytes =
+      input_vector_meta_.dimension() * input_vector_meta_.unit_size();
   std::lock_guard<std::mutex> lock(mutex_);
-  if (doc_cache_.size() <= doc_id) {
-    doc_cache_.resize(static_cast<size_t>(doc_id) + 1,
-                      std::make_pair(kInvalidKey, std::string{}));
-  }
-  doc_cache_[doc_id] = std::make_pair(doc_id, std::move(out_vector_buffer));
-  return 0;
+  return AddToDocCache(&doc_cache_, &doc_cache_memory_, doc_id,
+                       dense_vector.data, vec_bytes);
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
+}
+
+bool DiskAnnIndex::allow_deferred_dump_reads() const {
+  return !TargetPathExistsForOverwrite(file_path_);
 }
 
 int DiskAnnIndex::train() try {
@@ -319,17 +322,14 @@ int DiskAnnIndex::train() try {
       // A partial graph cannot be resumed. Recreate it on the next attempt
       // from the retained input cache.
       build_stage_ = BuildStage::kCollecting;
-      built_from_private_buffered_input_ = false;
       return read_status != 0 ? read_status : ret;
     }
     build_stage_ = BuildStage::kBuilt;
-    built_from_private_buffered_input_ = (buffered_input_ != nullptr);
   }
   return dump_and_open();
 } catch (const std::bad_alloc &) {
   if (build_stage_ == BuildStage::kTrained) {
     build_stage_ = BuildStage::kCollecting;
-    built_from_private_buffered_input_ = false;
   }
   return core::IndexError_NoMemory;
 }
@@ -361,20 +361,19 @@ int DiskAnnIndex::dump_and_open() {
             if (dump_ret != 0) return dump_ret;
           }
           return 0;
-        },
-        built_from_private_buffered_input_);
+        });
     if (ret != 0) return ret;
     // The new index is now published on disk. Advance to kDumped and release
     // the build state and staged input ownership chain before opening the
     // published output so buffer-pool cache admission sees the freed budget.
     dumped_doc_count_ = static_cast<uint32_t>(builder_->stats().dumped_count());
     build_stage_ = BuildStage::kDumped;
-    built_from_private_buffered_input_ = false;
     builder_.reset();
     converter_.reset();
     holder_.reset();
     buffered_input_.reset();
     decltype(doc_cache_)().swap(doc_cache_);
+    doc_cache_memory_ = {};
   } else if (build_stage_ != BuildStage::kDumped) {
     return core::IndexError_NoReady;
   }
@@ -475,25 +474,21 @@ int DiskAnnIndex::merge(const std::vector<Index::Pointer> &indexes,
   }
   auto previous_builder = std::move(builder_);
   const auto previous_stage = build_stage_;
-  const bool previous_private_input = built_from_private_buffered_input_;
   bool committed = false;
   AILEGO_DEFER([&] {
     if (!committed) {
       builder_ = std::move(previous_builder);
       build_stage_ = previous_stage;
-      built_from_private_buffered_input_ = previous_private_input;
     }
   });
   int ret = reset_builder();
   if (ret != 0) return ret;
   build_stage_ = BuildStage::kCollecting;
-  built_from_private_buffered_input_ = false;
   ret = Index::merge(indexes, filter, options);
   if (ret != 0) return ret;
   committed = true;
   previous_builder.reset();
   build_stage_ = BuildStage::kBuilt;
-  built_from_private_buffered_input_ = false;
   holder_.reset();
   // The merge reads its supplied sources. Retain accepted direct input
   // until publication succeeds, but ignore its previous read status.

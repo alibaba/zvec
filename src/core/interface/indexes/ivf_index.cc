@@ -241,11 +241,11 @@ int IVFIndex::open(const std::string &file_path,
     }
     ret = load_streamer(storage);
     if (ret != 0) return ret;
-    built_from_private_buffered_input_ = false;
     is_trained_ = true;
   } else {
     if (storage_options.type == StorageOptions::StorageType::kBufferPool &&
-        ailego::MemoryLimitPool::get_instance().capacity() != 0) {
+        ailego::MemoryLimitPool::get_instance().capacity() != 0 &&
+        !TargetPathExistsForOverwrite(next_path)) {
       input = std::make_shared<BufferedInput>(input_vector_meta_,
                                               next_path + ".input");
     }
@@ -265,11 +265,12 @@ int IVFIndex::open(const std::string &file_path,
       ivf_quantizer_ = std::move(fresh.ivf_quantizer_);
     }
     build_stage_ = BuildStage::kCollecting;
-    built_from_private_buffered_input_ = false;
     is_trained_ = false;
   }
   storage_ = std::move(storage);
   buffered_input_ = std::move(input);
+  decltype(doc_cache_)().swap(doc_cache_);
+  doc_cache_memory_ = {};
   file_path_ = std::move(next_path);
   is_read_only_ = storage_options.read_only;
   commit_open_session(std::move(next_session));
@@ -313,17 +314,14 @@ int IVFIndex::add(const VectorData &vector, uint32_t doc_id) try {
   if (!dense_vector.data) return core::IndexError_InvalidArgument;
   std::lock_guard<std::mutex> lock(mutex_);
   if (buffered_input_) return buffered_input_->add(doc_id, dense_vector.data);
-  std::string out_vector_buffer(static_cast<const char *>(dense_vector.data),
-                                input_vector_meta_.element_size());
-  while (doc_cache_.size() <= doc_id) {
-    std::string fake_data(
-        input_vector_meta_.dimension() * input_vector_meta_.unit_size(), 0);
-    doc_cache_.push_back(std::make_pair(kInvalidKey, fake_data));
-  }
-  doc_cache_[doc_id] = std::make_pair(doc_id, std::move(out_vector_buffer));
-  return 0;
+  return AddToDocCache(&doc_cache_, &doc_cache_memory_, doc_id,
+                       dense_vector.data, input_vector_meta_.element_size());
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
+}
+
+bool IVFIndex::allow_deferred_dump_reads() const {
+  return !TargetPathExistsForOverwrite(file_path_);
 }
 
 int IVFIndex::train() try {
@@ -359,14 +357,12 @@ int IVFIndex::train() try {
         status != 0) {
       builder_.reset();
       build_stage_ = BuildStage::kCollecting;
-      built_from_private_buffered_input_ = false;
       return status;
     }
     if (ret != 0) {
       return ret;
     }
     build_stage_ = BuildStage::kBuilt;
-    built_from_private_buffered_input_ = (buffered_input_ != nullptr);
   }
   return dump_and_open();
 } catch (const std::bad_alloc &) {
@@ -410,8 +406,7 @@ int IVFIndex::dump_and_open() {
             return core::IndexError_Runtime;
           }
           return 0;
-        },
-        built_from_private_buffered_input_);
+        });
     if (ret != 0) {
       core::ReleaseBuilderDeferredDumpCache(builder_.get());
       return ret;
@@ -422,12 +417,12 @@ int IVFIndex::dump_and_open() {
     // published output so buffer-pool cache admission sees the freed budget.
     dumped_doc_count_ = static_cast<uint32_t>(builder_->stats().dumped_count());
     build_stage_ = BuildStage::kDumped;
-    built_from_private_buffered_input_ = false;
     builder_.reset();
     converter_.reset();
     holder_.reset();
     buffered_input_.reset();
     decltype(doc_cache_)().swap(doc_cache_);
+    doc_cache_memory_ = {};
   } else if (build_stage_ != BuildStage::kDumped) {
     return core::IndexError_NoReady;
   }
@@ -572,13 +567,11 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
   // completes.
   auto previous_builder = std::move(builder_);
   const auto previous_stage = build_stage_;
-  const bool previous_private_input = built_from_private_buffered_input_;
   bool committed = false;
   AILEGO_DEFER([&] {
     if (!committed) {
       builder_ = std::move(previous_builder);
       build_stage_ = previous_stage;
-      built_from_private_buffered_input_ = previous_private_input;
     }
   });
   int ret = reset_builder();
@@ -586,7 +579,6 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
     return ret;
   }
   build_stage_ = BuildStage::kCollecting;
-  built_from_private_buffered_input_ = false;
   int pre_ret = Index::merge(indexes, filter, options);
   if (pre_ret != 0) {
     return pre_ret;
@@ -594,7 +586,6 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
   committed = true;
   previous_builder.reset();
   build_stage_ = BuildStage::kBuilt;
-  built_from_private_buffered_input_ = false;
   holder_.reset();
   if (buffered_input_) buffered_input_->reset_status();
   // Index::merge marks the reduce phase complete. IVF is not usable until

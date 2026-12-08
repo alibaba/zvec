@@ -1814,12 +1814,16 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
         static_cast<uint32_t>(local_thread_pool->count());
   }
 
+  const bool allow_deferred_dump = allow_deferred_dump_reads();
   const bool prefer_ordinal_input =
-      storage_ &&
+      allow_deferred_dump && storage_ &&
       (storage_->name() == "BufferStorage" ||
        storage_->name() == "BufferReadStorage") &&
       ailego::MemoryLimitPool::get_instance().capacity() != 0;
   ailego::Params reducer_params;
+  reducer_params.set(
+      core::PARAM_MIXED_STREAMER_REDUCER_ALLOW_DEFERRED_DUMP_READS,
+      allow_deferred_dump);
   reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT,
                      prefer_ordinal_input);
   reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_ENABLE_PK_REWRITE,

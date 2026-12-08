@@ -45,6 +45,8 @@ inline const std::string PARAM_MIXED_STREAMER_REDUCER_NUM_OF_ADD_THREADS(
     "proxima.mixed.reducer.num_of_add_threads");
 inline const std::string PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT(
     "proxima.mixed.reducer.prefer_ordinal_input");
+inline const std::string PARAM_MIXED_STREAMER_REDUCER_ALLOW_DEFERRED_DUMP_READS(
+    "proxima.mixed.reducer.allow_deferred_dump_reads");
 
 inline const std::string PARAM_MIXED_REDUCER_WORKING_PATH(
     "proxima.mixed.reducer.working_path");

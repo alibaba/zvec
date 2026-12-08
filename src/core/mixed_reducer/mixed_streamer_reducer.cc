@@ -13,6 +13,7 @@
 // limitations under the License.
 #include "mixed_streamer_reducer.h"
 #include <cstring>
+#include <limits>
 #include <new>
 #include <ailego/pattern/defer.h>
 #include <turbo/quantizer/quantizer.h>
@@ -27,18 +28,57 @@
 #include <zvec/core/framework/index_holder.h>
 #include "mixed_reducer/merged_provider_index_holder.h"
 #include "mixed_reducer/mixed_reducer_params.h"
+#include "utility/stable_vector_holder.h"
 
 namespace zvec {
 namespace core {
 
 namespace {
 
+struct SnapshotMemoryOwner {
+  ailego::MemoryReservation memory_;
+};
+
+// Budgeted owned multi-pass snapshot for builders that must not read external
+// sources during dump() (e.g. overwriting an existing target file). Inherits
+// SnapshotMemoryOwner first so memory_ is released only after features_ is freed,
+// and implements StableVectorHolder so IVFBuilder borrows vectors without a
+// second copy.
+template <IndexMeta::DataType DT>
+class BudgetedStableMultiPassHolder
+    : private SnapshotMemoryOwner,
+      public MultiPassIndexHolder<DT>,
+      public StableVectorHolder,
+      public std::enable_shared_from_this<BudgetedStableMultiPassHolder<DT>> {
+ public:
+  using MultiPassIndexHolder<DT>::MultiPassIndexHolder;
+
+  void reserve_budgeted(size_t count, size_t element_size) {
+    const size_t entry_bytes =
+        sizeof(typename decltype(this->features_)::value_type);
+    const size_t per_row = entry_bytes + element_size;
+    if (count > 0 && per_row > std::numeric_limits<size_t>::max() / count) {
+      throw std::bad_alloc();
+    }
+    memory_.add_for_allocation(count * per_row,
+                               [&] { this->reserve(count); });
+  }
+
+  int retain_stable_data(std::shared_ptr<const void> *lifetime) override {
+    if (!lifetime) return IndexError_InvalidArgument;
+    auto owner = this->weak_from_this().lock();
+    if (!owner) return IndexError_NoReady;
+    *lifetime = std::move(owner);
+    return 0;
+  }
+};
+
 template <IndexMeta::DataType DT, typename T>
 int MaterializeMergedInput(const MergedProviderIndexHolder::Pointer &source,
                            IndexHolder::Pointer *output) {
   auto snapshot =
-      std::make_shared<MultiPassIndexHolder<DT>>(source->dimension());
-  snapshot->reserve(source->count());
+      std::make_shared<BudgetedStableMultiPassHolder<DT>>(source->dimension());
+  snapshot->reserve_budgeted(source->count(), source->element_size());
   IndexHolder::Iterator::Pointer iter;
   if (const int iter_ret = CreateHolderIterator(source.get(), &iter);
       iter_ret != 0) {
@@ -680,8 +720,13 @@ int MixedStreamerReducer::read_sparse_vec(size_t source_streamer_index,
 }
 
 int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
-  const bool reads_during_dump = target_builder_->name() == "IVFBuilder" ||
-                                 target_builder_->name() == "DiskAnnBuilder";
+  const bool allow_deferred_dump =
+      !params_.has(PARAM_MIXED_STREAMER_REDUCER_ALLOW_DEFERRED_DUMP_READS) ||
+      params_.get_as_bool(
+          PARAM_MIXED_STREAMER_REDUCER_ALLOW_DEFERRED_DUMP_READS);
+  const bool reads_during_dump =
+      allow_deferred_dump && (target_builder_->name() == "IVFBuilder" ||
+                              target_builder_->name() == "DiskAnnBuilder");
   const bool prefer_ordinal_input =
       reads_during_dump &&
       params_.get_as_bool(PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT) &&
@@ -755,6 +800,8 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
     if (ret != 0) {
       return ret;
     }
+    // Owned snapshot no longer references source providers.
+    merged_holder_.reset();
   }
   return this->index_build(std::move(target_holder));
 } catch (const std::bad_alloc &) {

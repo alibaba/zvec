@@ -426,11 +426,18 @@ bool CreatePrivateStagingDirectory(const fs::path &parent,
     if (created) {
       // Ensure owner rwx on the private staging directory regardless of
       // process umask (e.g. umask 0200), while preserving any inherited
-      // S_ISGID bit from a setgid parent directory.
+      // S_ISGID bit from a setgid parent directory. On macOS, open with
+      // O_SEARCH so an inherited deny-list ACL does not block fstat/fchmod.
       struct stat dir_st {};
       bool dir_chmod_ok = false;
-      const int dir_fd = ::open(
-          directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+#if defined(__APPLE__) && defined(O_SEARCH)
+      const int dir_open_flags =
+          O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+#else
+      const int dir_open_flags =
+          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+#endif
+      const int dir_fd = ::open(directory.c_str(), dir_open_flags);
       if (dir_fd >= 0) {
         if (::fstat(dir_fd, &dir_st) == 0) {
           const mode_t desired = (dir_st.st_mode & S_ISGID) | S_IRWXU;
@@ -503,20 +510,6 @@ bool StagedPath::prepare(const std::string &destination) {
   return true;
 }
 
-bool StagedPath::prepare_in_directory(const std::string &parent_directory) {
-  ClearFsError();
-  if (!directory_.empty()) return false;
-  const fs::path parent = parent_directory.empty()
-                              ? fs::path(".")
-                              : FileHelper::PathFromUtf8(parent_directory);
-  return CreatePrivateStagingDirectory(parent, &directory_, &path_
-#if defined(_WIN32) || defined(_WIN64)
-                                       ,
-                                       &native_directory_, &native_path_
-#endif
-  );
-}
-
 bool StagedPath::publish() {
   ClearFsError();
   if (path_.empty() || destination_.empty()) return false;
@@ -532,29 +525,6 @@ bool StagedPath::publish() {
 #else
   SetFsError(std::make_error_code(std::errc::operation_not_supported));
   return false;
-#endif
-}
-
-bool StagedPath::replace(const std::string &destination) {
-  ClearFsError();
-  if (path_.empty() || destination.empty()) return false;
-#if defined(_WIN32) || defined(_WIN64)
-  const auto source = FileHelper::PathFromUtf8(path_);
-  const auto target = FileHelper::PathFromUtf8(destination);
-  if (::ReplaceFileW(target.c_str(), source.c_str(), nullptr,
-                     REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr)) {
-    return true;
-  }
-  const DWORD err = ::GetLastError();
-  if (err == ERROR_FILE_NOT_FOUND &&
-      ::MoveFileExW(source.c_str(), target.c_str(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-    return true;
-  }
-  SetFsError(std::error_code(static_cast<int>(err), std::system_category()));
-  return false;
-#else
-  return FileHelper::RenameFile(path_.c_str(), destination.c_str());
 #endif
 }
 

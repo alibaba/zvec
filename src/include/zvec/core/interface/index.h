@@ -23,6 +23,7 @@
 #include <string>
 #include <variant>
 #include <vector>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/core/framework/index_context.h>
 #include <zvec/core/framework/index_converter.h>
@@ -342,6 +343,10 @@ class ZVEC_CORE_API Index {
            param_.index_type == IndexType::kIVFRabitq;
   }
 
+  virtual bool allow_deferred_dump_reads() const {
+    return true;
+  }
+
   bool is_provider_ready() const noexcept {
     if (!is_open_ || !streamer_ || pending_quantizer_training_) {
       return false;
@@ -465,7 +470,10 @@ class ZVEC_CORE_API IVFIndex : public Index {
  protected:
   void release_build_input() override {
     decltype(doc_cache_)().swap(doc_cache_);
+    doc_cache_memory_ = {};
   }
+
+  bool allow_deferred_dump_reads() const override;
 
   int create_and_init_converter_reformer(
       const QuantizerParam &param, const BaseIndexParam &index_param) override;
@@ -505,9 +513,9 @@ class ZVEC_CORE_API IVFIndex : public Index {
   int dump_and_open();
 
   BuildStage build_stage_{BuildStage::kCollecting};
-  bool built_from_private_buffered_input_{false};
   IVFIndexParam param_{};
   std::mutex mutex_{};
+  ailego::MemoryReservation doc_cache_memory_{};
   std::vector<std::pair<uint64_t, std::string>> doc_cache_;
   std::string file_path_;
 };
@@ -638,7 +646,10 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
  protected:
   void release_build_input() override {
     decltype(doc_cache_)().swap(doc_cache_);
+    doc_cache_memory_ = {};
   }
+
+  bool allow_deferred_dump_reads() const override;
 
   int create_and_init_streamer(const BaseIndexParam &param) override;
 
@@ -664,9 +675,9 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
   int reset_builder();
   int dump_and_open();
   BuildStage build_stage_{BuildStage::kCollecting};
-  bool built_from_private_buffered_input_{false};
   DiskAnnIndexParam param_{};
   std::mutex mutex_{};
+  ailego::MemoryReservation doc_cache_memory_{};
   std::vector<std::pair<uint64_t, std::string>> doc_cache_;
   std::string file_path_;
 };

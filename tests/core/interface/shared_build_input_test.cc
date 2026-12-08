@@ -540,8 +540,9 @@ TEST_F(SharedBuildInputTest, BuildOverwritesFileInReadOnlyDirectory) {
         ASSERT_EQ(0, reopened->close());
       }
 
-      // Borrowed-source merge still requires same-directory atomic replacement
-      // and refuses to overwrite inside a read-only parent directory.
+      // Merge overwriting an existing writable file in a read-only parent
+      // directory also uses the legacy in-memory + in-place overwrite path,
+      // preserving the existing inode and leaving TMPDIR untouched.
       const auto flat_param = FlatIndexParamBuilder()
                                   .with_data_type(DataType::DT_FP32)
                                   .with_metric_type(MetricType::kL2sq)
@@ -560,33 +561,26 @@ TEST_F(SharedBuildInputTest, BuildOverwritesFileInReadOnlyDirectory) {
       }
       ASSERT_EQ(0, merge_src->train());
 
-      std::ifstream before_in(output, std::ios::binary);
-      const std::string before_bytes((std::istreambuf_iterator<char>(before_in)),
-                                     {});
+      const auto before_merge_id = ailego::File::IdentifyPath(path);
       auto merge_dst = IndexFactory::CreateAndInitIndex(*param);
       ASSERT_NE(nullptr, merge_dst);
       ASSERT_EQ(0, merge_dst->open(path, {bp, true}));
-      EXPECT_EQ(core::IndexError_CreateFile,
-                merge_dst->merge({merge_src}, {}));
-      EXPECT_FALSE(merge_dst->is_trained());
-      EXPECT_TRUE(fs::is_empty(scratch_directory));
-      std::ifstream after_fail_in(output, std::ios::binary);
-      const std::string after_fail_bytes(
-          (std::istreambuf_iterator<char>(after_fail_in)), {});
-      EXPECT_EQ(before_bytes, after_fail_bytes);
-
-      // Restoring parent directory write permissions lets train() retry and
-      // atomically publish without rebuilding.
-      fs::permissions(output_directory, permissions);
-      ASSERT_EQ(0, merge_dst->train());
+      ASSERT_EQ(0, merge_dst->merge({merge_src}, {}));
       EXPECT_TRUE(merge_dst->is_trained());
       ASSERT_EQ(0, merge_dst->close());
       ASSERT_EQ(0, merge_src->close());
       EXPECT_TRUE(fs::is_empty(scratch_directory));
+      EXPECT_EQ(before_merge_id, ailego::File::IdentifyPath(path));
+
       ASSERT_EQ(0, merge_dst->open(path, {bp, false, true}));
       EXPECT_EQ(kCount, merge_dst->get_doc_count());
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, merge_dst->fetch(0, &fetched));
+      row.fill(201.0F);
+      EXPECT_EQ(std::string(reinterpret_cast<const char *>(row.data()),
+                            sizeof(row)),
+                std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
       ASSERT_EQ(0, merge_dst->close());
-      fs::permissions(output_directory, static_cast<fs::perms>(0555));
     } else {
       auto index = IndexFactory::CreateAndInitIndex(*param);
       ASSERT_NE(nullptr, index);
@@ -2971,12 +2965,11 @@ TEST_F(SharedBuildInputTest,
 }
 
 TEST_F(SharedBuildInputTest,
-       DumpReadFailurePreservesExistingIndexAndAllowsRetry) {
+       NewTargetDumpReadFailureCleansPartialFileAndProtectsRacingTarget) {
   using namespace core_interface;
   namespace fs = std::filesystem;
   constexpr auto bp = StorageOptions::StorageType::kBufferPool;
   constexpr size_t kDimension = 32;
-  constexpr uint32_t kOldCount = 32;
   constexpr uint32_t kNewCount = 64;
 
   struct ResetFaultGuard {
@@ -3004,10 +2997,7 @@ TEST_F(SharedBuildInputTest,
 
   auto verify_queryable = [&](const BaseIndexParam &param,
                               const fs::path &path, uint32_t expected_count,
-                              uint32_t generation,
-                              std::vector<uint64_t> *out_search_keys = nullptr,
-                              const std::vector<uint64_t> *expected_keys =
-                                  nullptr) {
+                              uint32_t generation) {
     auto reopened = IndexFactory::CreateAndInitIndex(param);
     ASSERT_NE(nullptr, reopened);
     ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(path),
@@ -3038,20 +3028,11 @@ TEST_F(SharedBuildInputTest,
                                     q, &result));
     }
     ASSERT_FALSE(result.doc_list_.empty());
-    std::vector<uint64_t> keys;
-    keys.reserve(result.doc_list_.size());
     bool found_query_id = false;
     for (const auto &doc : result.doc_list_) {
-      keys.push_back(doc.key());
       if (doc.key() == query_id) found_query_id = true;
     }
     EXPECT_TRUE(found_query_id);
-    if (expected_keys) {
-      EXPECT_EQ(*expected_keys, keys);
-    }
-    if (out_search_keys) {
-      *out_search_keys = std::move(keys);
-    }
     ASSERT_EQ(0, reopened->close());
   };
 
@@ -3086,24 +3067,7 @@ TEST_F(SharedBuildInputTest,
     const auto target_path = out_dir / "index.bin";
     const auto target_utf8 = ailego::FileHelper::PathToUtf8(target_path);
 
-    // 1. Create an existing queryable index at target_path.
-    {
-      auto initial = IndexFactory::CreateAndInitIndex(param);
-      ASSERT_NE(nullptr, initial);
-      ASSERT_EQ(0, initial->open(target_utf8, {bp, true}));
-      for (uint32_t id = 0; id < kOldCount; ++id) {
-        const auto row = make_row(id, 1u);
-        ASSERT_EQ(0, initial->add(VectorData{DenseVector{row.data()}}, id));
-      }
-      ASSERT_EQ(0, initial->train());
-      ASSERT_EQ(0, initial->close());
-    }
-    const std::string original_bytes = read_file_bytes(target_path);
-    ASSERT_FALSE(original_bytes.empty());
-    std::vector<uint64_t> original_search_keys;
-    verify_queryable(param, target_path, kOldCount, 1u, &original_search_keys);
-
-    // 2. Build a replacement index via BufferPool direct build (BufferedInput).
+    // 1. New target opened with BufferPool uses BufferedInput.
     auto target = IndexFactory::CreateAndInitIndex(param);
     ASSERT_NE(nullptr, target);
     ASSERT_EQ(0, target->open(target_utf8, {bp, true}));
@@ -3112,8 +3076,8 @@ TEST_F(SharedBuildInputTest,
       ASSERT_EQ(0, target->add(VectorData{DenseVector{row.data()}}, id));
     }
 
-    // 3. Fail on first row and last row of dump(): existing index file must
-    // stay byte-for-byte intact and queryable; staging must be cleaned up.
+    // 2. Fail on first row and last row of dump(): partial output file must be
+    // removed cleanly so directory stays empty and retry succeeds.
     for (int fail_skip : {0, static_cast<int>(kNewCount - 1)}) {
       SCOPED_TRACE(fail_skip == 0 ? "first_row_dump_oom" : "last_row_dump_oom");
       logs.clear();
@@ -3124,20 +3088,24 @@ TEST_F(SharedBuildInputTest,
       EXPECT_EQ(0, core_interface::testing::buffered_ordinal_read_failures());
       EXPECT_FALSE(target->is_trained());
       EXPECT_TRUE(logs.contains(dump_log));
-
-      EXPECT_EQ(original_bytes, read_file_bytes(target_path));
-      verify_queryable(param, target_path, kOldCount, 1u, nullptr,
-                       &original_search_keys);
-
-      size_t entry_count = 0;
-      for (const auto &entry : fs::directory_iterator(out_dir)) {
-        (void)entry;
-        ++entry_count;
-      }
-      EXPECT_EQ(1u, entry_count);
+      EXPECT_FALSE(fs::exists(target_path));
     }
 
-    // 4. Retry on the same target after fault clears: publishes new index.
+    // 3. If a file concurrently appears at target_path before dump(), exclusive
+    // creation refuses to truncate it and leaves it byte-for-byte intact.
+    {
+      const std::string racing_payload = "concurrent-existing-file";
+      {
+        std::ofstream race(target_path, std::ios::binary);
+        race << racing_payload;
+      }
+      EXPECT_EQ(core::IndexError_CreateFile, target->train());
+      EXPECT_FALSE(target->is_trained());
+      EXPECT_EQ(racing_payload, read_file_bytes(target_path));
+      ASSERT_TRUE(fs::remove(target_path));
+    }
+
+    // 4. Retry on the same target publishes the new index cleanly.
     ASSERT_EQ(0, target->train());
     EXPECT_TRUE(target->is_trained());
     ASSERT_EQ(0, target->close());
@@ -3147,7 +3115,7 @@ TEST_F(SharedBuildInputTest,
 
 #if !defined(_WIN32)
 TEST_F(SharedBuildInputTest,
-       StagedPublishXattrHardLinksRenameRetryAndDanglingSymlink) {
+       OverwritePreservesXattrHardLinksParamsAndDanglingSymlinkRetries) {
   using namespace core_interface;
   namespace fs = std::filesystem;
   constexpr auto bp = StorageOptions::StorageType::kBufferPool;
@@ -3163,7 +3131,6 @@ TEST_F(SharedBuildInputTest,
     ~FaultGuard() {
       core_interface::testing::buffered_ordinal_read_skip() = 0;
       core_interface::testing::buffered_ordinal_read_failures() = 0;
-      core_interface::testing::staged_replace_failures() = 0;
     }
   } fault_guard;
 
@@ -3242,7 +3209,8 @@ TEST_F(SharedBuildInputTest,
     const fs::path case_dir = directory_ / ("atomic_" + std::string(name));
     ASSERT_TRUE(fs::create_directories(case_dir));
 
-    // 1. Atomic overwrite preserves 0600 permissions and POSIX xattrs.
+    // 1. Overwriting an existing target writes in-place, preserving inode,
+    // 0600 permissions, POSIX xattrs, and non-default IVF builder params.
     {
       const fs::path dir = case_dir / "xattr";
       ASSERT_TRUE(fs::create_directories(dir));
@@ -3279,7 +3247,7 @@ TEST_F(SharedBuildInputTest,
 
       const auto new_id = ailego::File::IdentifyPath(target_utf8);
       ASSERT_TRUE(new_id.valid);
-      EXPECT_FALSE(old_id == new_id);
+      EXPECT_EQ(old_id, new_id);
       EXPECT_EQ(mode_0600,
                 fs::status(target_path).permissions() & fs::perms::mask);
       verify_vectors(param, target_path, kNewCount, 300.0F);
@@ -3298,12 +3266,28 @@ TEST_F(SharedBuildInputTest,
         EXPECT_EQ(kXattrVal, actual);
       }
 #endif
+      if (std::string_view(name) == "ivf") {
+        auto storage = core::IndexFactory::CreateStorage("MMapFileReadStorage");
+        ASSERT_NE(nullptr, storage);
+        ASSERT_EQ(0, storage->init(ailego::Params()));
+        ASSERT_EQ(0, storage->open(target_utf8, false));
+        core::IndexMeta persisted_meta;
+        ASSERT_EQ(0, core::IndexHelper::DeserializeFromStorage(
+                         storage.get(), &persisted_meta));
+        storage->close();
+        EXPECT_EQ(kIvfNList, persisted_meta.builder_params().get_as_uint32(
+                                 core::PARAM_IVF_BUILDER_CENTROID_COUNT));
+        ailego::Params level1;
+        ASSERT_TRUE(persisted_meta.builder_params().get(
+            core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1",
+            &level1));
+        EXPECT_EQ(kIvfNIters,
+                  level1.get_as_uint32(core::KMEANS_CLUSTER_MAX_ITERATIONS));
+      }
     }
 
-    // 2. Hard-linked target: both MMAP and BufferPool direct builds overwrite
-    //    the existing inode (updating both aliases consistently), while a
-    //    borrowed-source merge still refuses with Unsupported and leaves both
-    //    aliases intact.
+    // 2. Hard-linked target: direct builds (MMAP & BufferPool) AND merge
+    // overwrite the existing inode in-place, updating both aliases consistently.
     {
       const fs::path dir = case_dir / "hard_link";
       ASSERT_TRUE(fs::create_directories(dir));
@@ -3337,8 +3321,6 @@ TEST_F(SharedBuildInputTest,
         verify_vectors(param, alias, kNewCount, base);
       }
 
-      // Borrowed-source merge still refuses hard-linked replacement.
-      const std::string before_merge = read_bytes(primary);
       const auto flat_param = FlatIndexParamBuilder()
                                   .with_data_type(DataType::DT_FP32)
                                   .with_metric_type(MetricType::kL2sq)
@@ -3359,68 +3341,20 @@ TEST_F(SharedBuildInputTest,
       ASSERT_NE(nullptr, merge_target);
       ASSERT_EQ(0, merge_target->open(ailego::FileHelper::PathToUtf8(primary),
                                       {bp, true}));
-      EXPECT_EQ(core::IndexError_Unsupported,
-                merge_target->merge({merge_src}, {}));
-      EXPECT_FALSE(merge_target->is_trained());
+      ASSERT_EQ(0, merge_target->merge({merge_src}, {}));
+      EXPECT_TRUE(merge_target->is_trained());
       ASSERT_EQ(0, merge_target->close());
       ASSERT_EQ(0, merge_src->close());
       EXPECT_EQ(old_id, ailego::File::IdentifyPath(
                             ailego::FileHelper::PathToUtf8(primary)));
       EXPECT_EQ(old_id, ailego::File::IdentifyPath(
                             ailego::FileHelper::PathToUtf8(alias)));
-      EXPECT_EQ(before_merge, read_bytes(primary));
-      EXPECT_EQ(before_merge, read_bytes(alias));
+      EXPECT_EQ(read_bytes(primary), read_bytes(alias));
+      verify_vectors(param, primary, kNewCount, 600.0F);
+      verify_vectors(param, alias, kNewCount, 600.0F);
     }
 
-    // 3. Rename failure preserves old index; train() retry publishes and
-    // preserves non-default IVF builder parameters.
-    {
-      const fs::path dir = case_dir / "rename_retry";
-      ASSERT_TRUE(fs::create_directories(dir));
-      const fs::path target_path = dir / "target.index";
-      ASSERT_EQ(0, build_direct(param, target_path, kOldCount, 10.0F));
-      const std::string original = read_bytes(target_path);
-
-      auto target = IndexFactory::CreateAndInitIndex(param);
-      ASSERT_NE(nullptr, target);
-      ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(target_path),
-                                {bp, true}));
-      for (uint32_t id = 0; id < kNewCount; ++id) {
-        const auto row = make_row(id, 500.0F);
-        ASSERT_EQ(0, target->add(VectorData{DenseVector{row.data()}}, id));
-      }
-      core_interface::testing::staged_replace_failures() = 1;
-      EXPECT_EQ(core::IndexError_CreateFile, target->train());
-      EXPECT_FALSE(target->is_trained());
-      EXPECT_EQ(original, read_bytes(target_path));
-      verify_vectors(param, target_path, kOldCount, 10.0F);
-
-      ASSERT_EQ(0, target->train());
-      EXPECT_TRUE(target->is_trained());
-      ASSERT_EQ(0, target->close());
-      verify_vectors(param, target_path, kNewCount, 500.0F);
-      if (std::string_view(name) == "ivf") {
-        auto storage = core::IndexFactory::CreateStorage("MMapFileReadStorage");
-        ASSERT_NE(nullptr, storage);
-        ASSERT_EQ(0, storage->init(ailego::Params()));
-        ASSERT_EQ(0, storage->open(ailego::FileHelper::PathToUtf8(target_path),
-                                   false));
-        core::IndexMeta persisted_meta;
-        ASSERT_EQ(0, core::IndexHelper::DeserializeFromStorage(
-                         storage.get(), &persisted_meta));
-        storage->close();
-        EXPECT_EQ(kIvfNList, persisted_meta.builder_params().get_as_uint32(
-                                 core::PARAM_IVF_BUILDER_CENTROID_COUNT));
-        ailego::Params level1;
-        ASSERT_TRUE(persisted_meta.builder_params().get(
-            core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1",
-            &level1));
-        EXPECT_EQ(kIvfNIters,
-                  level1.get_as_uint32(core::KMEANS_CLUSTER_MAX_ITERATIONS));
-      }
-    }
-
-    // 4. Dangling relative symlink + dump failure must preserve the symlink,
+    // 3. Dangling relative symlink + dump failure must preserve the symlink,
     // remove the newly created partial target file, and succeed on retry.
     {
       const fs::path dir = case_dir / "dangling_symlink";
@@ -4202,7 +4136,6 @@ TEST_F(SharedBuildInputTest,
   constexpr auto mmap = StorageOptions::StorageType::kMMAP;
   constexpr size_t kDimension = 4;
   constexpr uint32_t kCount = 128;
-  constexpr uint32_t kOldCount = 8;
 
   auto make_row = [](uint32_t i, float offset) {
     std::array<float, kDimension> row;
@@ -4262,19 +4195,6 @@ TEST_F(SharedBuildInputTest,
     const fs::path src_path = case_dir / "source.flat";
     const fs::path dst_path = dst_dir / "target.ivf";
     const std::string dst_utf8 = ailego::FileHelper::PathToUtf8(dst_path);
-
-    // Pre-seed an existing readable target IVF index.
-    {
-      auto existing = IndexFactory::CreateAndInitIndex(*ivf_param);
-      ASSERT_NE(nullptr, existing);
-      ASSERT_EQ(0, existing->open(dst_utf8, {mmap, true}));
-      for (uint32_t i = 0; i < kOldCount; ++i) {
-        const auto row = make_row(i, 50000.0F);
-        ASSERT_EQ(0, existing->add(VectorData{DenseVector{row.data()}}, i));
-      }
-      ASSERT_EQ(0, existing->train());
-      ASSERT_EQ(0, existing->close());
-    }
 
     auto source = IndexFactory::CreateAndInitIndex(*flat_param);
     ASSERT_NE(nullptr, source);
@@ -4369,18 +4289,8 @@ TEST_F(SharedBuildInputTest,
         ASSERT_EQ(0, source->close());
       }
 
-      // Existing target must remain intact and readable with old rows.
-      auto verify = IndexFactory::CreateAndInitIndex(*ivf_param);
-      ASSERT_NE(nullptr, verify);
-      ASSERT_EQ(0, verify->open(dst_utf8, {mmap, false, true}));
-      ASSERT_EQ(kOldCount, verify->get_doc_count());
-      VectorDataBuffer fetched;
-      ASSERT_EQ(0, verify->fetch(0, &fetched));
-      const auto expected_old = make_row(0, 50000.0F);
-      EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected_old.data()),
-                            sizeof(expected_old)),
-                std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
-      ASSERT_EQ(0, verify->close());
+      // Failed retry must not leave a corrupt target file behind.
+      EXPECT_FALSE(fs::exists(dst_path));
     }
   }
 }
@@ -4529,168 +4439,6 @@ TEST_F(SharedBuildInputTest, StagedPublishPreservesMacOsAcl) {
   ASSERT_EQ(0, source->close());
 }
 #endif
-
-TEST_F(SharedBuildInputTest,
-       IvfMergeStagedPublishAllocationFailureReturnsNoMemoryAndAllowsRetry) {
-  using namespace core_interface;
-  namespace fs = std::filesystem;
-  constexpr size_t kDimension = 4;
-  constexpr uint32_t kOldCount = 4;
-  constexpr uint32_t kNewCount = 8;
-
-  auto make_row = [](uint32_t id, float offset) {
-    std::array<float, kDimension> row;
-    for (size_t d = 0; d < kDimension; ++d) {
-      row[d] = offset + static_cast<float>(id + 1) +
-               static_cast<float>(d) * 0.25F;
-    }
-    return row;
-  };
-
-  auto flat_param = FlatIndexParamBuilder()
-                        .with_data_type(DataType::DT_FP32)
-                        .with_metric_type(MetricType::kL2sq)
-                        .with_dimension(kDimension)
-                        .build();
-  auto ivf_param = IVFIndexParamBuilder()
-                       .with_data_type(DataType::DT_FP32)
-                       .with_metric_type(MetricType::kL2sq)
-                       .with_dimension(kDimension)
-                       .with_n_list(1)
-                       .with_n_iters(1)
-                       .build();
-
-  auto source = IndexFactory::CreateAndInitIndex(*flat_param);
-  ASSERT_NE(nullptr, source);
-  ASSERT_EQ(0, source->open(ailego::FileHelper::PathToUtf8(
-                                directory_ / "merge_oom_src.flat"),
-                            {StorageOptions::StorageType::kMMAP, true}));
-  for (uint32_t i = 0; i < kNewCount; ++i) {
-    const auto row = make_row(i, 300.0F);
-    ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, i));
-  }
-  ASSERT_EQ(0, source->flush());
-
-  auto seed_target = [&](const fs::path &path) {
-    const std::string utf8 = ailego::FileHelper::PathToUtf8(path);
-    auto existing = IndexFactory::CreateAndInitIndex(*ivf_param);
-    ASSERT_NE(nullptr, existing);
-    ASSERT_EQ(0, existing->open(utf8,
-                                {StorageOptions::StorageType::kMMAP, true}));
-    for (uint32_t i = 0; i < kOldCount; ++i) {
-      const auto row = make_row(i, 10.0F);
-      ASSERT_EQ(0, existing->add(VectorData{DenseVector{row.data()}}, i));
-    }
-    ASSERT_EQ(0, existing->train());
-    ASSERT_EQ(0, existing->close());
-#if defined(__APPLE__)
-    const std::string val(128, 'x');
-    (void)::setxattr(path.c_str(), "user.zvec.merge_oom", val.data(),
-                     val.size(), 0, 0);
-#elif defined(__linux__)
-    const std::string val(128, 'x');
-    (void)::setxattr(path.c_str(), "user.zvec.merge_oom", val.data(),
-                     val.size(), 0);
-#endif
-  };
-
-  // Measure allocations up to staged->replace() (i.e. right after
-  // ReadExtendedAttributes / ApplyExtendedAttributes inside
-  // IVFIndex::merge() -> dump_and_open() -> PublishDumpedIndex()) so we inject
-  // std::bad_alloc directly into the pre-commit publish path.
-  const fs::path probe_dst = directory_ / "merge_oom_probe.ivf";
-  seed_target(probe_dst);
-  int replace_allocs = 0;
-  {
-    auto probe = IndexFactory::CreateAndInitIndex(*ivf_param);
-    ASSERT_NE(nullptr, probe);
-    ASSERT_EQ(0, probe->open(ailego::FileHelper::PathToUtf8(probe_dst),
-                             {StorageOptions::StorageType::kMMAP, true}));
-    testing::staged_replace_failures() = 1;
-    g_new_count = 0;
-    EXPECT_EQ(core::IndexError_CreateFile, probe->merge({source}, {}));
-    replace_allocs = g_new_count;
-    testing::staged_replace_failures() = 0;
-    ASSERT_EQ(0, probe->close());
-  }
-  ASSERT_GT(replace_allocs, 20);
-
-  int pre_commit_retry_succeeded = 0;
-  const int start_fail = std::max(0, replace_allocs - 15);
-  for (int fail_at = start_fail; fail_at < replace_allocs; ++fail_at) {
-    const fs::path dst_path =
-        directory_ / ("merge_oom_" + std::to_string(fail_at) + ".ivf");
-    const std::string dst_utf8 = ailego::FileHelper::PathToUtf8(dst_path);
-    seed_target(dst_path);
-
-    auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
-    ASSERT_NE(nullptr, target);
-    ASSERT_EQ(0, target->open(dst_utf8,
-                              {StorageOptions::StorageType::kMMAP, true}));
-    int merge_ret = 0;
-    ASSERT_NO_THROW({
-      ScopedNewFailure fail_new(fail_at);
-      merge_ret = target->merge({source}, {});
-    }) << "fail_at=" << fail_at;
-
-    if (merge_ret == 0) {
-      ASSERT_EQ(0, target->close());
-      continue;
-    }
-    EXPECT_FALSE(target->is_trained());
-
-    // Pre-commit OOM must leave the existing target untouched and readable;
-    // post-replace OOM during reopen leaves the complete new target on disk.
-    bool preserved_old = false;
-    {
-      auto verify_disk = IndexFactory::CreateAndInitIndex(*ivf_param);
-      ASSERT_NE(nullptr, verify_disk);
-      ASSERT_EQ(0, verify_disk->open(
-                       dst_utf8,
-                       {StorageOptions::StorageType::kMMAP, false, true}));
-      const uint32_t disk_count = verify_disk->get_doc_count();
-      ASSERT_TRUE(disk_count == kOldCount || disk_count == kNewCount)
-          << "fail_at=" << fail_at << " disk_count=" << disk_count;
-      preserved_old = (disk_count == kOldCount);
-      VectorDataBuffer fetched;
-      ASSERT_EQ(0, verify_disk->fetch(0, &fetched));
-      const auto expected_disk =
-          make_row(0, preserved_old ? 10.0F : 300.0F);
-      EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected_disk.data()),
-                            sizeof(expected_disk)),
-                std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
-      ASSERT_EQ(0, verify_disk->close());
-    }
-    if (preserved_old) {
-      EXPECT_EQ(core::IndexError_NoMemory, merge_ret) << "fail_at=" << fail_at;
-    }
-
-    // Retry via train() on the same object must publish/reopen the merge output.
-    ASSERT_EQ(0, target->train()) << "fail_at=" << fail_at;
-    if (preserved_old) {
-      ++pre_commit_retry_succeeded;
-    }
-    EXPECT_TRUE(target->is_trained());
-    EXPECT_EQ(kNewCount, target->get_doc_count());
-    ASSERT_EQ(0, target->close());
-
-    auto verify_new = IndexFactory::CreateAndInitIndex(*ivf_param);
-    ASSERT_NE(nullptr, verify_new);
-    ASSERT_EQ(0, verify_new->open(
-                     dst_utf8,
-                     {StorageOptions::StorageType::kMMAP, false, true}));
-    ASSERT_EQ(kNewCount, verify_new->get_doc_count());
-    VectorDataBuffer fetched;
-    ASSERT_EQ(0, verify_new->fetch(0, &fetched));
-    const auto expected_new = make_row(0, 300.0F);
-    EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected_new.data()),
-                          sizeof(expected_new)),
-              std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
-    ASSERT_EQ(0, verify_new->close());
-  }
-  EXPECT_GT(pre_commit_retry_succeeded, 0);
-  ASSERT_EQ(0, source->close());
-}
 
 TEST_F(SharedBuildInputTest,
        IvfMmapHighFilterRateSucceedsUnder25KBWithSingleFilterScan) {
@@ -5093,10 +4841,10 @@ TEST_F(SharedBuildInputTest,
 
   // Direct check: StagedPath must preserve inherited S_ISGID and group on its
   // private staging directory so files created inside inherit alt_gid.
-  {
+  if (ailego::StagedPath::supported()) {
     ailego::StagedPath staged;
-    ASSERT_TRUE(
-        staged.prepare_in_directory(ailego::FileHelper::PathToUtf8(setgid_dir)));
+    ASSERT_TRUE(staged.prepare(
+        ailego::FileHelper::PathToUtf8(setgid_dir / "probe.index")));
     const fs::path staging_dir =
         ailego::FileHelper::PathFromUtf8(staged.path()).parent_path();
     struct stat staged_st {};
@@ -6950,176 +6698,6 @@ TEST_F(SharedBuildInputTest,
 }
 
 TEST_F(SharedBuildInputTest,
-       StagedReplaceSustainedOomPreservesOldTargetAndCleansPrivateDir) {
-  using namespace core_interface;
-  namespace fs = std::filesystem;
-  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
-  constexpr auto bufpool = StorageOptions::StorageType::kBufferPool;
-  constexpr size_t kDimension = 16;
-  constexpr uint32_t kOldCount = 64;
-  constexpr uint32_t kNewCount = 128;
-
-  class SustainedDumpOom final : public ailego::Logger {
-   public:
-    int init(const ailego::Params &) override {
-      return 0;
-    }
-    int cleanup() override {
-      return 0;
-    }
-    void log(int, const char *, int, const char *format, va_list) override {
-      if (!format) return;
-      if (std::strstr(format, "Begin IVFBuilder::dump") != nullptr ||
-          std::strstr(format, "Begin DiskAnnBuilder::dump") != nullptr) {
-        if (armed_.exchange(false, std::memory_order_relaxed)) {
-          g_fail_new_sustained = true;
-        }
-      }
-    }
-    void arm() {
-      armed_.store(true, std::memory_order_relaxed);
-    }
-
-   private:
-    std::atomic<bool> armed_{false};
-  };
-
-  auto make_row = [](uint32_t id, float base) {
-    std::array<float, kDimension> row;
-    for (size_t d = 0; d < kDimension; ++d) {
-      row[d] = base + static_cast<float>(id + 1) + static_cast<float>(d) * 0.25F;
-    }
-    return row;
-  };
-
-  auto read_bytes = [](const fs::path &p) {
-    std::ifstream in(p, std::ios::binary);
-    return std::string(std::istreambuf_iterator<char>(in), {});
-  };
-
-  auto has_staging_dir = [](const fs::path &dir) {
-    for (const auto &entry : fs::directory_iterator(dir)) {
-      if (entry.path().filename().string().rfind(".zvec-create-", 0) == 0) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  std::vector<std::pair<const char *, BaseIndexParam::Pointer>> targets;
-  targets.emplace_back("ivf", IVFIndexParamBuilder()
-                                  .with_data_type(DataType::DT_FP32)
-                                  .with_metric_type(MetricType::kL2sq)
-                                  .with_dimension(kDimension)
-                                  .with_n_list(4)
-                                  .with_n_iters(2)
-                                  .build());
-#if DISKANN_SUPPORTED
-  targets.emplace_back("diskann", DiskAnnIndexParamBuilder()
-                                      .with_data_type(DataType::DT_FP32)
-                                      .with_metric_type(MetricType::kL2sq)
-                                      .with_dimension(kDimension)
-                                      .with_max_degree(8)
-                                      .with_list_size(16)
-                                      .with_pq_chunk_num(4)
-                                      .build());
-#endif
-
-  auto injector = std::make_shared<SustainedDumpOom>();
-  int previous_level = ailego::Logger::LEVEL_DEBUG;
-  while (previous_level < ailego::Logger::LEVEL_FATAL &&
-         !ailego::LoggerBroker::IsLevelEnabled(previous_level)) {
-    ++previous_level;
-  }
-  auto previous_logger = ailego::LoggerBroker::Register(injector);
-  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
-  struct LoggerGuard {
-    int level;
-    ailego::Logger::Pointer prev;
-    ~LoggerGuard() {
-      g_fail_new_sustained = false;
-      g_fail_new_countdown = -1;
-      ailego::LoggerBroker::SetLevel(level);
-      ailego::LoggerBroker::Register(std::move(prev));
-    }
-  } logger_guard{previous_level, std::move(previous_logger)};
-
-  for (const auto &entry : targets) {
-    const char *tag = entry.first;
-    const auto &param = entry.second;
-    SCOPED_TRACE(tag);
-    const fs::path case_dir = directory_ / (std::string("staged_oom_") + tag);
-    ASSERT_TRUE(fs::create_directories(case_dir));
-    const fs::path dst_path = case_dir / "existing.index";
-    const std::string dst_utf8 = ailego::FileHelper::PathToUtf8(dst_path);
-
-    // Seed existing readable index (64 rows).
-    {
-      auto old_idx = IndexFactory::CreateAndInitIndex(*param);
-      ASSERT_NE(nullptr, old_idx);
-      ASSERT_EQ(0, old_idx->open(dst_utf8, {mmap, true}));
-      for (uint32_t i = 0; i < kOldCount; ++i) {
-        const auto row = make_row(i, 1000.0F);
-        ASSERT_EQ(0, old_idx->add(VectorData{DenseVector{row.data()}}, i));
-      }
-      ASSERT_EQ(0, old_idx->train());
-      ASSERT_EQ(0, old_idx->close());
-    }
-    const std::string old_bytes = read_bytes(dst_path);
-    ASSERT_FALSE(old_bytes.empty());
-
-    // Open with BufferPool so direct train() reads external paged input and
-    // takes the staged replacement branch.
-    auto target = IndexFactory::CreateAndInitIndex(*param);
-    ASSERT_NE(nullptr, target);
-    ASSERT_EQ(0, target->open(dst_utf8, {bufpool, true}));
-    for (uint32_t i = 0; i < kNewCount; ++i) {
-      const auto row = make_row(i, 50000.0F);
-      ASSERT_EQ(0, target->add(VectorData{DenseVector{row.data()}}, i));
-    }
-
-    g_fail_new_hits = 0;
-    injector->arm();
-    const int ret = target->train();
-    g_fail_new_sustained = false;
-
-    EXPECT_EQ(core::IndexError_NoMemory, ret);
-    EXPECT_GT(g_fail_new_hits, 0);
-    EXPECT_FALSE(target->is_trained());
-    // Existing target must remain byte-for-byte intact and readable, and no
-    // private staging directory may be left behind.
-    EXPECT_EQ(old_bytes, read_bytes(dst_path));
-    EXPECT_FALSE(has_staging_dir(case_dir));
-    {
-      auto verify_old = IndexFactory::CreateAndInitIndex(*param);
-      ASSERT_NE(nullptr, verify_old);
-      ASSERT_EQ(0, verify_old->open(dst_utf8, {mmap, false, true}));
-      ASSERT_EQ(kOldCount, verify_old->get_doc_count());
-      VectorDataBuffer fetched;
-      ASSERT_EQ(0, verify_old->fetch(0, &fetched));
-      const auto expected_old = make_row(0, 1000.0F);
-      EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected_old.data()),
-                            sizeof(expected_old)),
-                std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
-      ASSERT_EQ(0, verify_old->close());
-    }
-
-    // Retry on the same target succeeds and replaces with 128 new rows.
-    ASSERT_EQ(0, target->train());
-    EXPECT_TRUE(target->is_trained());
-    EXPECT_EQ(kNewCount, target->get_doc_count());
-    EXPECT_FALSE(has_staging_dir(case_dir));
-    VectorDataBuffer fetched;
-    ASSERT_EQ(0, target->fetch(kNewCount - 1, &fetched));
-    const auto expected_new = make_row(kNewCount - 1, 50000.0F);
-    EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected_new.data()),
-                          sizeof(expected_new)),
-              std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
-    ASSERT_EQ(0, target->close());
-  }
-}
-
-TEST_F(SharedBuildInputTest,
        DirectBuildReleasesInputBeforeBufferPoolOpenAndPreservesKDumpedSemantics) {
   using namespace core_interface;
   namespace fs = std::filesystem;
@@ -8344,585 +7922,6 @@ TEST_F(SharedBuildInputTest,
   ASSERT_EQ(0, ready_flat->close());
 }
 
-#if defined(__linux__) || defined(ZVEC_TEST_MACOS_ACL)
-TEST_F(SharedBuildInputTest,
-       AtomicPublishPreservesAclAbsenceAndAbortsOnAclRestoreFailure) {
-  using namespace core_interface;
-  namespace fs = std::filesystem;
-  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
-  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
-  constexpr uint32_t kDim = 16;
-  constexpr uint32_t kCount = 24;
-
-  auto make_row = [](uint32_t id, float base) {
-    std::array<float, kDim> row;
-    for (size_t d = 0; d < kDim; ++d) {
-      row[d] = base + static_cast<float>(id + 1) + static_cast<float>(d) * 0.25F;
-    }
-    return row;
-  };
-  auto read_bytes = [](const fs::path &p) {
-    std::ifstream in(p, std::ios::binary);
-    return std::string(std::istreambuf_iterator<char>(in), {});
-  };
-  auto get_mode = [](const fs::path &p) -> mode_t {
-    struct stat st {};
-    EXPECT_EQ(0, ::stat(p.c_str(), &st));
-    return st.st_mode & 07777;
-  };
-
-  auto ivf_param = IVFIndexParamBuilder()
-                       .with_data_type(DataType::DT_FP32)
-                       .with_metric_type(MetricType::kL2sq)
-                       .with_dimension(kDim)
-                       .with_n_list(4)
-                       .with_n_iters(2)
-                       .build();
-
-  auto seed_target = [&](const fs::path &path) {
-    auto seed = IndexFactory::CreateAndInitIndex(*ivf_param);
-    ASSERT_NE(nullptr, seed);
-    ASSERT_EQ(0, seed->open(ailego::FileHelper::PathToUtf8(path), {mmap, true}));
-    for (uint32_t i = 0; i < kCount; ++i) {
-      const auto row = make_row(i, 10.0F);
-      ASSERT_EQ(0, seed->add(VectorData{DenseVector{row.data()}}, i));
-    }
-    ASSERT_EQ(0, seed->train());
-    ASSERT_EQ(0, seed->close());
-  };
-
-  auto prepare_bp_overwrite = [&](const fs::path &path, float base) {
-    auto idx = IndexFactory::CreateAndInitIndex(*ivf_param);
-    EXPECT_NE(nullptr, idx);
-    EXPECT_EQ(0, idx->open(ailego::FileHelper::PathToUtf8(path), {bp, true}));
-    for (uint32_t i = 0; i < kCount; ++i) {
-      const auto row = make_row(i, base);
-      EXPECT_EQ(0, idx->add(VectorData{DenseVector{row.data()}}, i));
-    }
-    return idx;
-  };
-
-  struct AclFailReset {
-    ~AclFailReset() {
-      core_interface::testing::acl_restore_failures() = 0;
-    }
-  } acl_fail_reset;
-
-#if defined(__linux__)
-  struct PosixAclEntry {
-    uint16_t tag;
-    uint16_t perm;
-    uint32_t id;
-  };
-  struct PosixAclHeader {
-    uint32_t version;
-  };
-  auto build_posix_acl = [](uint16_t user_obj, uint16_t extra_user,
-                            uint16_t group_obj, uint16_t mask, uint16_t other) {
-    constexpr uint16_t kTagUserObj = 0x01;
-    constexpr uint16_t kTagUser = 0x02;
-    constexpr uint16_t kTagGroupObj = 0x04;
-    constexpr uint16_t kTagMask = 0x10;
-    constexpr uint16_t kTagOther = 0x20;
-    constexpr uint32_t kUndefinedId = 0xFFFFFFFFu;
-    std::vector<char> blob;
-    PosixAclHeader hdr{2u};
-    const PosixAclEntry entries[] = {
-        {kTagUserObj, user_obj, kUndefinedId},
-        {kTagUser, extra_user, static_cast<uint32_t>(::geteuid())},
-        {kTagGroupObj, group_obj, kUndefinedId},
-        {kTagMask, mask, kUndefinedId},
-        {kTagOther, other, kUndefinedId},
-    };
-    blob.resize(sizeof(hdr) + sizeof(entries));
-    std::memcpy(blob.data(), &hdr, sizeof(hdr));
-    std::memcpy(blob.data() + sizeof(hdr), entries, sizeof(entries));
-    return blob;
-  };
-  auto read_access_acl = [](const fs::path &p, bool *present,
-                            std::vector<char> *out) {
-    out->clear();
-    const ssize_t sz =
-        ::getxattr(p.c_str(), "system.posix_acl_access", nullptr, 0);
-    if (sz < 0 && errno == ENODATA) {
-      *present = false;
-      return true;
-    }
-    if (sz < 0) return false;
-    out->resize(static_cast<size_t>(sz));
-    const ssize_t got =
-        ::getxattr(p.c_str(), "system.posix_acl_access", out->data(), sz);
-    if (got < 0) return false;
-    out->resize(static_cast<size_t>(got));
-    *present = true;
-    return true;
-  };
-
-  const fs::path dir = directory_ / "linux_acl_publish";
-  ASSERT_TRUE(fs::create_directories(dir));
-  const auto default_acl = build_posix_acl(7, 7, 5, 7, 0);
-  if (::setxattr(dir.c_str(), "system.posix_acl_default", default_acl.data(),
-                 default_acl.size(), 0) != 0) {
-    if (errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS) {
-      GTEST_SKIP() << "Filesystem does not support Linux POSIX ACLs";
-    }
-    FAIL() << "Failed to set system.posix_acl_default: " << std::strerror(errno);
-  }
-
-  // Verify a staged sibling subdir + file actually inherits an access ACL so
-  // the absence-preservation test cannot pass vacuously.
-  {
-    const fs::path probe_sub = dir / ".probe-inherit";
-    ASSERT_TRUE(fs::create_directory(probe_sub));
-    const fs::path probe_file = probe_sub / "data";
-    ailego::File f;
-    ASSERT_TRUE(f.create_exclusive(ailego::FileHelper::PathToUtf8(probe_file).c_str()));
-    f.close();
-    bool probe_has_acl = false;
-    std::vector<char> probe_acl;
-    ASSERT_TRUE(read_access_acl(probe_file, &probe_has_acl, &probe_acl));
-    ASSERT_TRUE(probe_has_acl);
-    ASSERT_TRUE(fs::remove(probe_file));
-    ASSERT_TRUE(fs::remove(probe_sub));
-  }
-
-  // Case A: Old file has NO extended access ACL, while parent dir has default
-  // ACL. Restore failure preserves old inode/bytes/mode/no-ACL; retry clears
-  // inherited ACL and preserves mode.
-  {
-    const fs::path dst = dir / "no_acl_target.ivf";
-    seed_target(dst);
-    ASSERT_TRUE(::removexattr(dst.c_str(), "system.posix_acl_access") == 0 ||
-                errno == ENODATA);
-    ASSERT_EQ(0, ::chmod(dst.c_str(), 0640));
-    bool has_acl = true;
-    std::vector<char> acl_bytes;
-    ASSERT_TRUE(read_access_acl(dst, &has_acl, &acl_bytes));
-    ASSERT_FALSE(has_acl);
-    ASSERT_EQ(static_cast<mode_t>(0640), get_mode(dst));
-
-    const auto old_id =
-        ailego::File::IdentifyPath(ailego::FileHelper::PathToUtf8(dst));
-    const std::string old_bytes = read_bytes(dst);
-
-    auto target = prepare_bp_overwrite(dst, 200.0F);
-    core_interface::testing::acl_restore_failures() = 1;
-    EXPECT_EQ(core::IndexError_CreateFile, target->train());
-    EXPECT_FALSE(target->is_trained());
-    EXPECT_EQ(old_id,
-              ailego::File::IdentifyPath(ailego::FileHelper::PathToUtf8(dst)));
-    EXPECT_EQ(old_bytes, read_bytes(dst));
-    EXPECT_EQ(static_cast<mode_t>(0640), get_mode(dst));
-    ASSERT_TRUE(read_access_acl(dst, &has_acl, &acl_bytes));
-    EXPECT_FALSE(has_acl);
-
-    ASSERT_EQ(0, target->train());
-    EXPECT_TRUE(target->is_trained());
-    ASSERT_EQ(0, target->close());
-    EXPECT_EQ(static_cast<mode_t>(0640), get_mode(dst));
-    ASSERT_TRUE(read_access_acl(dst, &has_acl, &acl_bytes));
-    EXPECT_FALSE(has_acl);
-  }
-
-  // Case B: Old file has explicit extended access ACL. Restore failure
-  // preserves old inode/bytes/ACL/mode; retry preserves exact ACL and mode.
-  {
-    const fs::path dst = dir / "explicit_acl_target.ivf";
-    seed_target(dst);
-    const auto explicit_acl = build_posix_acl(6, 4, 4, 4, 0);
-    ASSERT_EQ(0, ::setxattr(dst.c_str(), "system.posix_acl_access",
-                            explicit_acl.data(), explicit_acl.size(), 0));
-    bool has_acl = false;
-    std::vector<char> before_acl;
-    ASSERT_TRUE(read_access_acl(dst, &has_acl, &before_acl));
-    ASSERT_TRUE(has_acl);
-    const mode_t before_mode = get_mode(dst);
-    const auto old_id =
-        ailego::File::IdentifyPath(ailego::FileHelper::PathToUtf8(dst));
-    const std::string old_bytes = read_bytes(dst);
-
-    auto target = prepare_bp_overwrite(dst, 300.0F);
-    core_interface::testing::acl_restore_failures() = 1;
-    EXPECT_EQ(core::IndexError_CreateFile, target->train());
-    EXPECT_FALSE(target->is_trained());
-    EXPECT_EQ(old_id,
-              ailego::File::IdentifyPath(ailego::FileHelper::PathToUtf8(dst)));
-    EXPECT_EQ(old_bytes, read_bytes(dst));
-    EXPECT_EQ(before_mode, get_mode(dst));
-    std::vector<char> after_fail_acl;
-    ASSERT_TRUE(read_access_acl(dst, &has_acl, &after_fail_acl));
-    ASSERT_TRUE(has_acl);
-    EXPECT_EQ(before_acl, after_fail_acl);
-
-    ASSERT_EQ(0, target->train());
-    EXPECT_TRUE(target->is_trained());
-    ASSERT_EQ(0, target->close());
-    EXPECT_EQ(before_mode, get_mode(dst));
-    std::vector<char> after_acl;
-    ASSERT_TRUE(read_access_acl(dst, &has_acl, &after_acl));
-    ASSERT_TRUE(has_acl);
-    EXPECT_EQ(before_acl, after_acl);
-  }
-#elif defined(ZVEC_TEST_MACOS_ACL)
-  uuid_t user_uuid{};
-  ASSERT_EQ(0, ::mbr_uid_to_uuid(::geteuid(), user_uuid));
-  auto make_acl = [&](bool inheritable) -> acl_t {
-    acl_t acl = ::acl_init(1);
-    if (!acl) return nullptr;
-    acl_entry_t entry = nullptr;
-    acl_permset_t perms = nullptr;
-    if (::acl_create_entry(&acl, &entry) != 0 ||
-        ::acl_set_tag_type(entry, ACL_EXTENDED_ALLOW) != 0 ||
-        ::acl_set_qualifier(entry, user_uuid) != 0 ||
-        ::acl_get_permset(entry, &perms) != 0 ||
-        ::acl_add_perm(perms, ACL_READ_DATA) != 0 ||
-        ::acl_set_permset(entry, perms) != 0) {
-      ::acl_free(acl);
-      return nullptr;
-    }
-    if (inheritable) {
-      acl_flagset_t flags = nullptr;
-      if (::acl_get_flagset_np(entry, &flags) != 0 ||
-          ::acl_add_flag_np(flags, ACL_ENTRY_FILE_INHERIT) != 0 ||
-          ::acl_add_flag_np(flags, ACL_ENTRY_DIRECTORY_INHERIT) != 0 ||
-          ::acl_set_flagset_np(entry, flags) != 0) {
-        ::acl_free(acl);
-        return nullptr;
-      }
-    }
-    return acl;
-  };
-  auto acl_text = [](const fs::path &p) -> std::string {
-    acl_t acl = ::acl_get_file(p.c_str(), ACL_TYPE_EXTENDED);
-    if (!acl) return {};
-    char *txt = ::acl_to_text(acl, nullptr);
-    std::string out = txt ? txt : "";
-    if (txt) ::acl_free(txt);
-    ::acl_free(acl);
-    return out;
-  };
-  auto clear_acl = [](const fs::path &p) -> bool {
-    acl_t empty = ::acl_init(0);
-    if (!empty) return false;
-    const int rc = ::acl_set_file(p.c_str(), ACL_TYPE_EXTENDED, empty);
-    ::acl_free(empty);
-    return rc == 0;
-  };
-
-  const fs::path dir = directory_ / "macos_acl_publish";
-  ASSERT_TRUE(fs::create_directories(dir));
-  acl_t dir_acl = make_acl(/*inheritable=*/true);
-  ASSERT_NE(nullptr, dir_acl);
-  const int set_dir_rc = ::acl_set_file(dir.c_str(), ACL_TYPE_EXTENDED, dir_acl);
-  ::acl_free(dir_acl);
-  if (set_dir_rc != 0) {
-    GTEST_SKIP() << "Filesystem does not support macOS extended ACLs";
-  }
-
-  // Verify a staged sibling subdir + file actually inherits the ACL so the
-  // absence-preservation test cannot pass vacuously.
-  {
-    const fs::path probe_sub = dir / ".probe-inherit";
-    ASSERT_TRUE(fs::create_directory(probe_sub));
-    const fs::path probe_file = probe_sub / "data";
-    ailego::File f;
-    ASSERT_TRUE(
-        f.create_exclusive(ailego::FileHelper::PathToUtf8(probe_file).c_str()));
-    f.close();
-    ASSERT_FALSE(acl_text(probe_file).empty());
-    ASSERT_TRUE(fs::remove(probe_file));
-    ASSERT_TRUE(fs::remove(probe_sub));
-  }
-
-  // Case A: Old file has NO ACL while parent dir has inheritable ACL.
-  {
-    const fs::path dst = dir / "no_acl_target.ivf";
-    seed_target(dst);
-    ASSERT_TRUE(clear_acl(dst));
-    ASSERT_EQ(0, ::chmod(dst.c_str(), 0640));
-    ASSERT_TRUE(acl_text(dst).empty());
-    ASSERT_EQ(static_cast<mode_t>(0640), get_mode(dst));
-
-    const auto old_id =
-        ailego::File::IdentifyPath(ailego::FileHelper::PathToUtf8(dst));
-    const std::string old_bytes = read_bytes(dst);
-
-    auto target = prepare_bp_overwrite(dst, 200.0F);
-    core_interface::testing::acl_restore_failures() = 1;
-    EXPECT_EQ(core::IndexError_CreateFile, target->train());
-    EXPECT_FALSE(target->is_trained());
-    EXPECT_EQ(old_id,
-              ailego::File::IdentifyPath(ailego::FileHelper::PathToUtf8(dst)));
-    EXPECT_EQ(old_bytes, read_bytes(dst));
-    EXPECT_EQ(static_cast<mode_t>(0640), get_mode(dst));
-    EXPECT_TRUE(acl_text(dst).empty());
-
-    ASSERT_EQ(0, target->train());
-    EXPECT_TRUE(target->is_trained());
-    ASSERT_EQ(0, target->close());
-    EXPECT_EQ(static_cast<mode_t>(0640), get_mode(dst));
-    EXPECT_TRUE(acl_text(dst).empty());
-  }
-
-  // Case B: Old file has explicit ACL; restore failure preserves old inode,
-  // bytes, mode, and ACL; retry succeeds and preserves exact ACL.
-  {
-    const fs::path plain_dir = directory_ / "macos_acl_explicit";
-    ASSERT_TRUE(fs::create_directories(plain_dir));
-    const fs::path dst = plain_dir / "explicit_acl_target.ivf";
-    seed_target(dst);
-    acl_t file_acl = make_acl(/*inheritable=*/false);
-    ASSERT_NE(nullptr, file_acl);
-    ASSERT_EQ(0, ::acl_set_file(dst.c_str(), ACL_TYPE_EXTENDED, file_acl));
-    ::acl_free(file_acl);
-    ASSERT_EQ(0, ::chmod(dst.c_str(), 0640));
-    const std::string before_acl = acl_text(dst);
-    ASSERT_FALSE(before_acl.empty());
-    const auto old_id =
-        ailego::File::IdentifyPath(ailego::FileHelper::PathToUtf8(dst));
-    const std::string old_bytes = read_bytes(dst);
-
-    auto target = prepare_bp_overwrite(dst, 300.0F);
-    core_interface::testing::acl_restore_failures() = 1;
-    EXPECT_EQ(core::IndexError_CreateFile, target->train());
-    EXPECT_FALSE(target->is_trained());
-    EXPECT_EQ(old_id,
-              ailego::File::IdentifyPath(ailego::FileHelper::PathToUtf8(dst)));
-    EXPECT_EQ(old_bytes, read_bytes(dst));
-    EXPECT_EQ(static_cast<mode_t>(0640), get_mode(dst));
-    EXPECT_EQ(before_acl, acl_text(dst));
-
-    ASSERT_EQ(0, target->train());
-    EXPECT_TRUE(target->is_trained());
-    ASSERT_EQ(0, target->close());
-    EXPECT_EQ(static_cast<mode_t>(0640), get_mode(dst));
-    EXPECT_EQ(before_acl, acl_text(dst));
-  }
-#endif
-}
-#endif
-
-TEST_F(SharedBuildInputTest,
-       DirectBuildInPlaceFallbackPreservesTruncationBoundaryAndMergePolicy) {
-  using namespace core_interface;
-  namespace fs = std::filesystem;
-  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
-  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
-  constexpr uint32_t kDim = 16;
-  constexpr uint32_t kOldCount = 32;
-  constexpr uint32_t kNewCount = 48;
-
-  auto make_row = [](uint32_t id, float base) {
-    std::array<float, kDim> row;
-    for (size_t d = 0; d < kDim; ++d) {
-      row[d] = base + static_cast<float>(id + 1) + static_cast<float>(d) * 0.25F;
-    }
-    return row;
-  };
-  auto read_bytes = [](const fs::path &p) {
-    std::ifstream in(p, std::ios::binary);
-    return std::string(std::istreambuf_iterator<char>(in), {});
-  };
-
-  std::vector<std::pair<const char *, BaseIndexParam::Pointer>> targets;
-  targets.emplace_back("ivf", IVFIndexParamBuilder()
-                                  .with_data_type(DataType::DT_FP32)
-                                  .with_metric_type(MetricType::kL2sq)
-                                  .with_dimension(kDim)
-                                  .with_n_list(4)
-                                  .with_n_iters(2)
-                                  .build());
-#if DISKANN_SUPPORTED
-  targets.emplace_back("diskann", DiskAnnIndexParamBuilder()
-                                      .with_data_type(DataType::DT_FP32)
-                                      .with_metric_type(MetricType::kL2sq)
-                                      .with_dimension(kDim)
-                                      .with_max_degree(8)
-                                      .with_list_size(16)
-                                      .with_pq_chunk_num(4)
-                                      .build());
-#endif
-
-  const auto flat_param = FlatIndexParamBuilder()
-                              .with_data_type(DataType::DT_FP32)
-                              .with_metric_type(MetricType::kL2sq)
-                              .with_dimension(kDim)
-                              .build();
-
-  for (const auto &entry : targets) {
-    const char *tag = entry.first;
-    const auto &param = entry.second;
-    SCOPED_TRACE(tag);
-    const fs::path case_dir = directory_ / (std::string("inplace_policy_") + tag);
-    ASSERT_TRUE(fs::create_directories(case_dir));
-
-    auto seed_hard_linked = [&](const fs::path &sub, fs::path *primary,
-                                fs::path *alias, std::string *orig_bytes,
-                                ailego::File::Identity *orig_id) {
-      ASSERT_TRUE(fs::create_directories(sub));
-      *primary = sub / "primary.index";
-      *alias = sub / "alias.index";
-      auto seed = IndexFactory::CreateAndInitIndex(*param);
-      ASSERT_NE(nullptr, seed);
-      ASSERT_EQ(0, seed->open(ailego::FileHelper::PathToUtf8(*primary),
-                              {mmap, true}));
-      for (uint32_t i = 0; i < kOldCount; ++i) {
-        const auto row = make_row(i, 10.0F);
-        ASSERT_EQ(0, seed->add(VectorData{DenseVector{row.data()}}, i));
-      }
-      ASSERT_EQ(0, seed->train());
-      ASSERT_EQ(0, seed->close());
-      fs::create_hard_link(*primary, *alias);
-      *orig_bytes = read_bytes(*primary);
-      *orig_id =
-          ailego::File::IdentifyPath(ailego::FileHelper::PathToUtf8(*primary));
-    };
-
-    // Part A: Failure during staged dump (before truncation boundary) leaves
-    // existing hard-linked target byte-for-byte intact and allows same-object
-    // retry to succeed and update both aliases.
-    {
-      fs::path primary, alias;
-      std::string orig_bytes;
-      ailego::File::Identity orig_id{};
-      seed_hard_linked(case_dir / "dump_boundary", &primary, &alias,
-                       &orig_bytes, &orig_id);
-
-      auto target = IndexFactory::CreateAndInitIndex(*param);
-      ASSERT_NE(nullptr, target);
-      ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(primary),
-                                {bp, true}));
-      for (uint32_t i = 0; i < kNewCount; ++i) {
-        const auto row = make_row(i, 200.0F);
-        ASSERT_EQ(0, target->add(VectorData{DenseVector{row.data()}}, i));
-      }
-
-      // Inject a read failure during staged dump (OrdinalReader read of
-      // BufferedInput inside dump()); must fail before touching primary/alias.
-      struct ResetReadFail {
-        ~ResetReadFail() {
-          core_interface::testing::buffered_ordinal_read_skip() = 0;
-          core_interface::testing::buffered_ordinal_read_failures() = 0;
-          core_interface::testing::staged_size_query_failures() = 0;
-        }
-      } reset_fail;
-      core_interface::testing::buffered_ordinal_read_skip() = 0;
-      core_interface::testing::buffered_ordinal_read_failures() = 1;
-      EXPECT_EQ(core::IndexError_NoMemory, target->train());
-      EXPECT_FALSE(target->is_trained());
-      EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
-                             ailego::FileHelper::PathToUtf8(primary)));
-      EXPECT_EQ(orig_bytes, read_bytes(primary));
-      EXPECT_EQ(orig_bytes, read_bytes(alias));
-
-      // Inject a staged-file size query failure after complete dump (still
-      // before truncation); must NOT truncate target to 0 bytes or enter
-      // kDumped, and must preserve both hard-link aliases byte-for-byte.
-      core_interface::testing::staged_size_query_failures() = 1;
-      EXPECT_EQ(core::IndexError_ReadData, target->train());
-      EXPECT_FALSE(target->is_trained());
-      EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
-                             ailego::FileHelper::PathToUtf8(primary)));
-      EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
-                             ailego::FileHelper::PathToUtf8(alias)));
-      EXPECT_EQ(orig_bytes, read_bytes(primary));
-      EXPECT_EQ(orig_bytes, read_bytes(alias));
-
-      // Retry on the same target succeeds and updates both hard-link aliases.
-      ASSERT_EQ(0, target->train());
-      EXPECT_TRUE(target->is_trained());
-      ASSERT_EQ(kNewCount, target->get_doc_count());
-      ASSERT_EQ(0, target->close());
-      EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
-                             ailego::FileHelper::PathToUtf8(primary)));
-      EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
-                             ailego::FileHelper::PathToUtf8(alias)));
-      EXPECT_EQ(read_bytes(primary), read_bytes(alias));
-
-      auto verify = IndexFactory::CreateAndInitIndex(*param);
-      ASSERT_NE(nullptr, verify);
-      ASSERT_EQ(0, verify->open(ailego::FileHelper::PathToUtf8(alias),
-                                {bp, false, true}));
-      ASSERT_EQ(kNewCount, verify->get_doc_count());
-      VectorDataBuffer fetched;
-      ASSERT_EQ(0, verify->fetch(0, &fetched));
-      const auto expected = make_row(0, 200.0F);
-      EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
-                            sizeof(expected)),
-                std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
-      ASSERT_EQ(0, verify->close());
-    }
-
-    // Part B: Target accepts direct BufferedInput first, then merge() builds
-    // kBuilt and fails publish on a hard-linked target. Calling train() next
-    // MUST still obey merge's atomic-only publish policy (NOT fooled by the
-    // retained buffered_input_), and removing the alias lets train() publish
-    // the merged vectors.
-    {
-      fs::path primary, alias;
-      std::string orig_bytes;
-      ailego::File::Identity orig_id{};
-      seed_hard_linked(case_dir / "merge_policy_kbuilt", &primary, &alias,
-                       &orig_bytes, &orig_id);
-
-      auto merge_src = IndexFactory::CreateAndInitIndex(*flat_param);
-      ASSERT_NE(nullptr, merge_src);
-      ASSERT_EQ(0, merge_src->open(ailego::FileHelper::PathToUtf8(
-                                       case_dir / "merge_src.flat"),
-                                   {mmap, true}));
-      for (uint32_t i = 0; i < kNewCount; ++i) {
-        const auto row = make_row(i, 700.0F);
-        ASSERT_EQ(0, merge_src->add(VectorData{DenseVector{row.data()}}, i));
-      }
-      ASSERT_EQ(0, merge_src->train());
-
-      auto target = IndexFactory::CreateAndInitIndex(*param);
-      ASSERT_NE(nullptr, target);
-      ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(primary),
-                                {bp, true}));
-      // Accept direct input so buffered_input_ is populated on target.
-      for (uint32_t i = 0; i < kOldCount; ++i) {
-        const auto row = make_row(i, 300.0F);
-        ASSERT_EQ(0, target->add(VectorData{DenseVector{row.data()}}, i));
-      }
-
-      // merge() commits kBuilt from borrowed merge_src while retaining
-      // buffered_input_ until publication succeeds.
-      EXPECT_EQ(core::IndexError_Unsupported, target->merge({merge_src}, {}));
-      EXPECT_FALSE(target->is_trained());
-      EXPECT_EQ(orig_bytes, read_bytes(primary));
-      EXPECT_EQ(orig_bytes, read_bytes(alias));
-
-      // train() resuming kBuilt must STILL enforce merge's atomic-only policy.
-      EXPECT_EQ(core::IndexError_Unsupported, target->train());
-      EXPECT_FALSE(target->is_trained());
-      EXPECT_EQ(orig_bytes, read_bytes(primary));
-      EXPECT_EQ(orig_bytes, read_bytes(alias));
-
-      // Removing the hard-link alias allows atomic publish of the merged build.
-      ASSERT_TRUE(fs::remove(alias));
-      ASSERT_EQ(0, target->train());
-      EXPECT_TRUE(target->is_trained());
-      ASSERT_EQ(kNewCount, target->get_doc_count());
-      ASSERT_EQ(0, target->close());
-      ASSERT_EQ(0, merge_src->close());
-
-      auto verify = IndexFactory::CreateAndInitIndex(*param);
-      ASSERT_NE(nullptr, verify);
-      ASSERT_EQ(0, verify->open(ailego::FileHelper::PathToUtf8(primary),
-                                {bp, false, true}));
-      ASSERT_EQ(kNewCount, verify->get_doc_count());
-      VectorDataBuffer fetched;
-      ASSERT_EQ(0, verify->fetch(0, &fetched));
-      const auto expected = make_row(0, 700.0F);
-      EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
-                            sizeof(expected)),
-                std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
-      ASSERT_EQ(0, verify->close());
-    }
-  }
-}
-
 #if !defined(_WIN32)
 TEST_F(SharedBuildInputTest,
        PublishDumpedIndexRespectsPlatformSymlinkLimitsAndPrechecksEloop) {
@@ -9128,16 +8127,17 @@ TEST_F(SharedBuildInputTest,
 }
 #endif
 
-#if defined(__linux__) || defined(ZVEC_TEST_MACOS_ACL)
+
 TEST_F(SharedBuildInputTest,
-       InPlaceFallbackRestrictsTempStagingAclBeforeFirstWrite) {
+       ExistingTargetOverwriteRespectsMemoryBudgetAndPreservesTargetOnNoMemory) {
   using namespace core_interface;
   namespace fs = std::filesystem;
   constexpr auto bp = StorageOptions::StorageType::kBufferPool;
   constexpr auto mmap = StorageOptions::StorageType::kMMAP;
-  constexpr uint32_t kDim = 16;
-  constexpr uint32_t kOldCount = 24;
-  constexpr uint32_t kNewCount = 32;
+  constexpr uint32_t kDim = 64;  // 256 bytes / vector
+  constexpr uint32_t kOldCount = 16;
+  constexpr uint32_t kNewCount = 512;  // 128 KB raw vector payload
+  constexpr size_t kTightBudget = 64 * 1024;  // < 128 KB payload
 
   auto make_row = [](uint32_t id, float base) {
     std::array<float, kDim> row;
@@ -9150,177 +8150,22 @@ TEST_F(SharedBuildInputTest,
     std::ifstream in(p, std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(in), {});
   };
-  auto has_any_acl = [](const fs::path &p, bool is_dir) -> bool {
-#if defined(__linux__)
-    if (is_dir &&
-        ::getxattr(p.c_str(), "system.posix_acl_default", nullptr, 0) >= 0) {
-      return true;
-    }
-    return ::getxattr(p.c_str(), "system.posix_acl_access", nullptr, 0) >= 0;
-#elif defined(ZVEC_TEST_MACOS_ACL)
-    (void)is_dir;
-    acl_t acl = ::acl_get_file(p.c_str(), ACL_TYPE_EXTENDED);
-    if (!acl) return false;
-    ::acl_free(acl);
-    return true;
-#endif
-  };
 
-  const fs::path tmp_parent = fs::absolute(directory_ / "tmp_inheritable_acl");
-  ASSERT_TRUE(fs::create_directories(tmp_parent));
-
-#if defined(__linux__)
-  struct PosixAclEntry {
-    uint16_t tag;
-    uint16_t perm;
-    uint32_t id;
-  };
-  struct PosixAclHeader {
-    uint32_t version;
-  };
-  const PosixAclHeader hdr{2u};
-  const PosixAclEntry entries[] = {
-      {0x01, 7, 0xFFFFFFFFu},
-      {0x02, 7, static_cast<uint32_t>(::geteuid())},
-      {0x04, 5, 0xFFFFFFFFu},
-      {0x10, 7, 0xFFFFFFFFu},
-      {0x20, 0, 0xFFFFFFFFu},
-  };
-  std::vector<char> default_acl(sizeof(hdr) + sizeof(entries));
-  std::memcpy(default_acl.data(), &hdr, sizeof(hdr));
-  std::memcpy(default_acl.data() + sizeof(hdr), entries, sizeof(entries));
-  if (::setxattr(tmp_parent.c_str(), "system.posix_acl_default",
-                 default_acl.data(), default_acl.size(), 0) != 0) {
-    if (errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS) {
-      GTEST_SKIP() << "Filesystem does not support Linux POSIX ACLs";
-    }
-    FAIL() << "Failed to set system.posix_acl_default: "
-           << std::strerror(errno);
+  auto flat_param = FlatIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_dimension(kDim)
+                        .build();
+  const fs::path src_path = directory_ / "overwrite_budget_src.flat";
+  auto merge_src = IndexFactory::CreateAndInitIndex(*flat_param);
+  ASSERT_NE(nullptr, merge_src);
+  ASSERT_EQ(0, merge_src->open(ailego::FileHelper::PathToUtf8(src_path),
+                               {mmap, true}));
+  for (uint32_t i = 0; i < kNewCount; ++i) {
+    const auto row = make_row(i, 500.0F);
+    ASSERT_EQ(0, merge_src->add(VectorData{DenseVector{row.data()}}, i));
   }
-#elif defined(ZVEC_TEST_MACOS_ACL)
-  uuid_t user_uuid{};
-  ASSERT_EQ(0, ::mbr_uid_to_uuid(::geteuid(), user_uuid));
-  acl_t dir_acl = ::acl_init(1);
-  ASSERT_NE(nullptr, dir_acl);
-  acl_entry_t entry = nullptr;
-  acl_permset_t perms = nullptr;
-  acl_flagset_t flags = nullptr;
-  ASSERT_EQ(0, ::acl_create_entry(&dir_acl, &entry));
-  ASSERT_EQ(0, ::acl_set_tag_type(entry, ACL_EXTENDED_ALLOW));
-  ASSERT_EQ(0, ::acl_set_qualifier(entry, user_uuid));
-  ASSERT_EQ(0, ::acl_get_permset(entry, &perms));
-  ASSERT_EQ(0, ::acl_add_perm(perms, ACL_READ_DATA));
-  ASSERT_EQ(0, ::acl_set_permset(entry, perms));
-  ASSERT_EQ(0, ::acl_get_flagset_np(entry, &flags));
-  ASSERT_EQ(0, ::acl_add_flag_np(flags, ACL_ENTRY_FILE_INHERIT));
-  ASSERT_EQ(0, ::acl_add_flag_np(flags, ACL_ENTRY_DIRECTORY_INHERIT));
-  ASSERT_EQ(0, ::acl_set_flagset_np(entry, flags));
-  const int set_rc =
-      ::acl_set_file(tmp_parent.c_str(), ACL_TYPE_EXTENDED, dir_acl);
-  ::acl_free(dir_acl);
-  if (set_rc != 0) {
-    GTEST_SKIP() << "Filesystem does not support macOS extended ACLs";
-  }
-#endif
-
-  // Verify a plain probe subdir + file inside tmp_parent actually inherits
-  // the ACL so the test cannot pass vacuously.
-  {
-    const fs::path probe_sub = tmp_parent / ".probe-sub";
-    ASSERT_TRUE(fs::create_directory(probe_sub));
-    const fs::path probe_file = probe_sub / "data";
-    ailego::File f;
-    ASSERT_TRUE(
-        f.create_exclusive(ailego::FileHelper::PathToUtf8(probe_file).c_str()));
-    f.close();
-    ASSERT_TRUE(has_any_acl(probe_sub, true));
-    ASSERT_TRUE(has_any_acl(probe_file, false));
-    ASSERT_TRUE(fs::remove(probe_file));
-    ASSERT_TRUE(fs::remove(probe_sub));
-  }
-
-  const char *previous_tmpdir = std::getenv("TMPDIR");
-  const bool had_tmpdir = previous_tmpdir != nullptr;
-  const std::string saved_tmpdir = had_tmpdir ? previous_tmpdir : "";
-  const auto restore_tmpdir = ailego::ScopeGuard::Make([&] {
-    EXPECT_EQ(0, had_tmpdir ? setenv("TMPDIR", saved_tmpdir.c_str(), 1)
-                            : unsetenv("TMPDIR"));
-  });
-  ASSERT_EQ(0, setenv("TMPDIR", tmp_parent.c_str(), 1));
-
-  // Logger hook that inspects the live TMPDIR staging directory & data file
-  // right when dump starts (before the first index payload byte is written).
-  class StagingAclObserver final : public ailego::Logger {
-   public:
-    StagingAclObserver(fs::path tmp_dir,
-                       std::function<bool(const fs::path &, bool)> check_acl)
-        : tmp_dir_(std::move(tmp_dir)), check_acl_(std::move(check_acl)) {}
-    int init(const ailego::Params &) override {
-      return 0;
-    }
-    int cleanup() override {
-      return 0;
-    }
-    void log(int, const char *, int, const char *format, va_list) override {
-      if (!format) return;
-      if (std::strstr(format, "Begin IVFBuilder::dump") != nullptr ||
-          std::strstr(format, "Begin DiskAnnBuilder::dump") != nullptr) {
-        ++dump_begins_;
-        size_t found_dirs = 0;
-        for (const auto &it : fs::directory_iterator(tmp_dir_)) {
-          const std::string name = it.path().filename().string();
-          if (name.rfind(".zvec-create-", 0) == 0) {
-            ++found_dirs;
-            struct stat dir_st {};
-            if (::lstat(it.path().c_str(), &dir_st) == 0) {
-              dir_mode_ok_ = ((dir_st.st_mode & 0777) == 0700);
-            }
-            dir_has_acl_ = check_acl_(it.path(), true);
-            const fs::path data_file = it.path() / "data";
-            struct stat file_st {};
-            if (::lstat(data_file.c_str(), &file_st) == 0) {
-              file_mode_ok_ = ((file_st.st_mode & 0777) == 0600);
-            }
-            file_has_acl_ = check_acl_(data_file, false);
-          }
-        }
-        observed_staging_dirs_ = found_dirs;
-      }
-    }
-    void reset() {
-      dump_begins_ = 0;
-      observed_staging_dirs_ = 0;
-      dir_mode_ok_ = false;
-      file_mode_ok_ = false;
-      dir_has_acl_ = true;
-      file_has_acl_ = true;
-    }
-
-    int dump_begins_{0};
-    size_t observed_staging_dirs_{0};
-    bool dir_mode_ok_{false};
-    bool file_mode_ok_{false};
-    bool dir_has_acl_{true};
-    bool file_has_acl_{true};
-
-   private:
-    fs::path tmp_dir_;
-    std::function<bool(const fs::path &, bool)> check_acl_;
-  };
-
-  auto observer = std::make_shared<StagingAclObserver>(tmp_parent, has_any_acl);
-  int previous_level = ailego::Logger::LEVEL_DEBUG;
-  while (previous_level < ailego::Logger::LEVEL_FATAL &&
-         !ailego::LoggerBroker::IsLevelEnabled(previous_level)) {
-    ++previous_level;
-  }
-  auto previous_logger = ailego::LoggerBroker::Register(observer);
-  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
-  const auto restore_logger = ailego::ScopeGuard::Make([&] {
-    core_interface::testing::acl_restore_failures() = 0;
-    ailego::LoggerBroker::SetLevel(previous_level);
-    ailego::LoggerBroker::Register(std::move(previous_logger));
-  });
+  ASSERT_EQ(0, merge_src->flush());
 
   std::vector<std::pair<const char *, BaseIndexParam::Pointer>> targets;
   targets.emplace_back("ivf", IVFIndexParamBuilder()
@@ -9341,75 +8186,108 @@ TEST_F(SharedBuildInputTest,
                                       .build());
 #endif
 
+  auto &pool = ailego::MemoryLimitPool::get_instance();
   for (const auto &entry : targets) {
     const char *tag = entry.first;
     const auto &param = entry.second;
     SCOPED_TRACE(tag);
-    const fs::path work_dir = directory_ / (std::string("tmp_acl_hl_") + tag);
+    const fs::path work_dir =
+        directory_ / (std::string("overwrite_budget_") + tag);
     ASSERT_TRUE(fs::create_directories(work_dir));
     const fs::path primary = work_dir / "primary.index";
     const fs::path alias = work_dir / "alias.index";
 
-    auto seed = IndexFactory::CreateAndInitIndex(*param);
-    ASSERT_NE(nullptr, seed);
-    ASSERT_EQ(0, seed->open(ailego::FileHelper::PathToUtf8(primary),
-                            {mmap, true}));
-    for (uint32_t i = 0; i < kOldCount; ++i) {
-      const auto row = make_row(i, 10.0F);
-      ASSERT_EQ(0, seed->add(VectorData{DenseVector{row.data()}}, i));
+    // Seed an existing hard-linked target.
+    {
+      auto seed = IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_NE(nullptr, seed);
+      ASSERT_EQ(0, seed->open(ailego::FileHelper::PathToUtf8(primary),
+                              {mmap, true}));
+      for (uint32_t i = 0; i < kOldCount; ++i) {
+        const auto row = make_row(i, 10.0F);
+        ASSERT_EQ(0, seed->add(VectorData{DenseVector{row.data()}}, i));
+      }
+      ASSERT_EQ(0, seed->train());
+      ASSERT_EQ(0, seed->close());
     }
-    ASSERT_EQ(0, seed->train());
-    ASSERT_EQ(0, seed->close());
     fs::create_hard_link(primary, alias);
     const std::string orig_bytes = read_bytes(primary);
     const auto orig_id =
         ailego::File::IdentifyPath(ailego::FileHelper::PathToUtf8(primary));
+    const size_t baseline_used = pool.used();
 
-    auto target = IndexFactory::CreateAndInitIndex(*param);
-    ASSERT_NE(nullptr, target);
-    ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(primary),
-                              {bp, true}));
-    for (uint32_t i = 0; i < kNewCount; ++i) {
-      const auto row = make_row(i, 400.0F);
-      ASSERT_EQ(0, target->add(VectorData{DenseVector{row.data()}}, i));
+    // 1. Direct BufferPool overwrite falls back to budgeted in-memory doc_cache:
+    //    must reject with NoMemory when budget < payload, leaving target intact.
+    {
+      ASSERT_GT(pool.capacity(), pool.used() + kTightBudget);
+      ailego::MemoryReservation filler;
+      ASSERT_NO_THROW(
+          filler.add(pool.capacity() - pool.used() - kTightBudget));
+
+      auto target = IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_NE(nullptr, target);
+      ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(primary),
+                                {bp, true}));
+      int add_ret = 0;
+      for (uint32_t i = 0; i < kNewCount; ++i) {
+        const auto row = make_row(i, 300.0F);
+        add_ret = target->add(VectorData{DenseVector{row.data()}}, i);
+        if (add_ret != 0) break;
+      }
+      EXPECT_EQ(core::IndexError_NoMemory, add_ret);
+      ASSERT_EQ(0, target->close());
+      EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
+                             ailego::FileHelper::PathToUtf8(primary)));
+      EXPECT_EQ(orig_bytes, read_bytes(primary));
+      EXPECT_EQ(orig_bytes, read_bytes(alias));
     }
+    EXPECT_EQ(baseline_used, pool.used());
 
-    // 1. Failure restricting the inherited ACL on TMPDIR staging aborts before
-    //    dump starts, cleans up the staging dir, and leaves old file intact.
-    observer->reset();
-    core_interface::testing::acl_restore_failures() = 1;
-    EXPECT_EQ(core::IndexError_CreateFile, target->train());
-    EXPECT_EQ(0, observer->dump_begins_);
-    EXPECT_FALSE(target->is_trained());
-    EXPECT_TRUE(fs::is_empty(tmp_parent));
-    EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
-                           ailego::FileHelper::PathToUtf8(primary)));
-    EXPECT_EQ(orig_bytes, read_bytes(primary));
-    EXPECT_EQ(orig_bytes, read_bytes(alias));
+    // 2. Merge overwrite falls back to budgeted MaterializeMergedInput:
+    //    must reject with NoMemory when budget < payload, leaving target intact.
+    {
+      ASSERT_GT(pool.capacity(), pool.used() + kTightBudget);
+      ailego::MemoryReservation filler;
+      ASSERT_NO_THROW(
+          filler.add(pool.capacity() - pool.used() - kTightBudget));
 
-    // 2. Retry succeeds: live TMPDIR staging dir & file are 0700/0600 with NO
-    //    inherited ACL before first index byte is written, tmp_parent is clean
-    //    after publish, and both hard-link aliases contain the new vectors.
-    observer->reset();
-    ASSERT_EQ(0, target->train());
-    EXPECT_EQ(1, observer->dump_begins_);
-    EXPECT_EQ(1u, observer->observed_staging_dirs_);
-    EXPECT_TRUE(observer->dir_mode_ok_);
-    EXPECT_FALSE(observer->dir_has_acl_);
-    EXPECT_TRUE(observer->file_mode_ok_);
-    EXPECT_FALSE(observer->file_has_acl_);
-    EXPECT_TRUE(target->is_trained());
-    ASSERT_EQ(kNewCount, target->get_doc_count());
-    ASSERT_EQ(0, target->close());
-    EXPECT_TRUE(fs::is_empty(tmp_parent));
-    EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
-                           ailego::FileHelper::PathToUtf8(primary)));
-    EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
-                           ailego::FileHelper::PathToUtf8(alias)));
-    EXPECT_EQ(read_bytes(primary), read_bytes(alias));
+      auto target = IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_NE(nullptr, target);
+      ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(primary),
+                                {bp, true}));
+      EXPECT_EQ(core::IndexError_NoMemory, target->merge({merge_src}, {}));
+      EXPECT_FALSE(target->is_trained());
+      ASSERT_EQ(0, target->close());
+      EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
+                             ailego::FileHelper::PathToUtf8(primary)));
+      EXPECT_EQ(orig_bytes, read_bytes(primary));
+      EXPECT_EQ(orig_bytes, read_bytes(alias));
+    }
+    EXPECT_EQ(baseline_used, pool.used());
+
+    // 3. With sufficient budget, merge overwrite succeeds in-place (preserving
+    //    inode & hard-link aliases) and releases the materialized snapshot
+    //    reservation on close() (allowing at most 1 BufferPool page of pool
+    //    metadata retention).
+    {
+      auto target = IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_NE(nullptr, target);
+      ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(primary),
+                                {bp, true}));
+      ASSERT_EQ(0, target->merge({merge_src}, {}));
+      EXPECT_TRUE(target->is_trained());
+      ASSERT_EQ(kNewCount, target->get_doc_count());
+      ASSERT_EQ(0, target->close());
+      EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
+                             ailego::FileHelper::PathToUtf8(primary)));
+      EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
+                             ailego::FileHelper::PathToUtf8(alias)));
+      EXPECT_EQ(read_bytes(primary), read_bytes(alias));
+    }
+    EXPECT_LE(pool.used(), baseline_used + 32 * 1024);
   }
+  ASSERT_EQ(0, merge_src->close());
 }
-#endif
 
 }  // namespace
 }  // namespace zvec
