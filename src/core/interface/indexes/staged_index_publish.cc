@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "staged_index_publish.h"
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -44,12 +45,19 @@
 #elif defined(__linux__)
 #include <sys/xattr.h>
 #endif
+#else
+#include <Windows.h>
 #endif
 
 namespace zvec::core_interface {
 
 namespace testing {
 int &staged_replace_failures() {
+  thread_local int remaining = 0;
+  return remaining;
+}
+
+int &acl_restore_failures() {
   thread_local int remaining = 0;
   return remaining;
 }
@@ -61,13 +69,14 @@ namespace fs = std::filesystem;
 
 bool ResolveSymlinkTarget(const fs::path &input, fs::path *resolved) {
   fs::path current = input;
-  for (int depth = 0; depth < 40; ++depth) {
+  for (int depth = 0; depth <= 40; ++depth) {
     std::error_code ec;
     const auto status = fs::symlink_status(current, ec);
     if (ec || !fs::is_symlink(status)) {
       *resolved = current;
       return true;
     }
+    if (depth == 40) return false;
     const fs::path link_target = fs::read_symlink(current, ec);
     if (ec) return false;
     current = link_target.is_absolute()
@@ -87,6 +96,22 @@ bool OpenWritableRegularFile(const fs::path &path,
   if (!out_file->open(path_utf8.c_str(), /*rdonly=*/false, /*direct=*/false)) {
     return false;
   }
+#if !defined(_WIN32) && !defined(_WIN64)
+  struct stat fd_st {};
+  if (::fstat(out_file->native_handle(), &fd_st) != 0 ||
+      !S_ISREG(fd_st.st_mode)) {
+    out_file->close();
+    return false;
+  }
+#else
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (::GetFileType(out_file->native_handle()) != FILE_TYPE_DISK ||
+      !::GetFileInformationByHandle(out_file->native_handle(), &info) ||
+      (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    out_file->close();
+    return false;
+  }
+#endif
   const auto identity = out_file->identity();
   if (!identity.valid) {
     out_file->close();
@@ -188,6 +213,12 @@ bool ReadExtendedAttributes(ailego::File::NativeHandle fd,
 
     ExtendedAttribute attr;
     attr.name.assign(raw_name, len);
+#if defined(__linux__)
+    // POSIX access ACLs are captured and restored explicitly (including
+    // preserving absence by removing inherited ACLs) rather than through the
+    // generic xattr copy loop.
+    if (attr.name == "system.posix_acl_access") continue;
+#endif
 
     bool fetched = false;
     for (int attempt = 0; attempt < 4; ++attempt) {
@@ -272,6 +303,123 @@ bool ApplyExtendedAttributes(const std::string &path_utf8,
       }
       LOG_ERROR("Failed to preserve extended attribute %s on %s: %s",
                 attr.name.c_str(), path_utf8.c_str(), std::strerror(errno));
+      return false;
+    }
+  }
+  return true;
+}
+#endif
+
+#if defined(__linux__)
+constexpr char kLinuxPosixAclAccessXattr[] = "system.posix_acl_access";
+
+enum class LinuxPosixAclState { kUnsupported, kAbsent, kPresent };
+
+bool ReadLinuxPosixAccessAcl(ailego::File::NativeHandle fd,
+                             LinuxPosixAclState *out_state,
+                             std::vector<char> *out_bytes) {
+  *out_state = LinuxPosixAclState::kUnsupported;
+  out_bytes->clear();
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    const ssize_t val_size =
+        ::fgetxattr(fd, kLinuxPosixAclAccessXattr, nullptr, 0);
+    if (val_size < 0) {
+      if (IsXattrMissingError(errno)) {
+        *out_state = LinuxPosixAclState::kAbsent;
+        return true;
+      }
+      if (IsXattrUnsupportedError(errno)) {
+        *out_state = LinuxPosixAclState::kUnsupported;
+        return true;
+      }
+      return false;
+    }
+    out_bytes->resize(static_cast<size_t>(val_size));
+    if (val_size == 0) {
+      *out_state = LinuxPosixAclState::kPresent;
+      return true;
+    }
+    const ssize_t actual = ::fgetxattr(fd, kLinuxPosixAclAccessXattr,
+                                       out_bytes->data(), out_bytes->size());
+    if (actual >= 0) {
+      out_bytes->resize(static_cast<size_t>(actual));
+      *out_state = LinuxPosixAclState::kPresent;
+      return true;
+    }
+    if (errno == ERANGE) continue;
+    if (IsXattrMissingError(errno)) {
+      out_bytes->clear();
+      *out_state = LinuxPosixAclState::kAbsent;
+      return true;
+    }
+    if (IsXattrUnsupportedError(errno)) {
+      out_bytes->clear();
+      *out_state = LinuxPosixAclState::kUnsupported;
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+bool RestoreLinuxPosixAccessAclAndMode(int staged_fd,
+                                       const std::string &staged_utf8,
+                                       LinuxPosixAclState state,
+                                       const std::vector<char> &acl_bytes,
+                                       mode_t target_mode) {
+  if (state == LinuxPosixAclState::kAbsent) {
+    const ssize_t staged_acl_size =
+        ::fgetxattr(staged_fd, kLinuxPosixAclAccessXattr, nullptr, 0);
+    if (staged_acl_size >= 0) {
+      if (int &fail = testing::acl_restore_failures(); fail > 0) {
+        --fail;
+        LOG_ERROR("Injected ACL clear failure on staged file %s",
+                  staged_utf8.c_str());
+        return false;
+      }
+      if (::fremovexattr(staged_fd, kLinuxPosixAclAccessXattr) != 0 &&
+          !IsXattrMissingError(errno) && !IsXattrUnsupportedError(errno)) {
+        LOG_ERROR("Failed to clear inherited ACL on staged file %s: %s",
+                  staged_utf8.c_str(), std::strerror(errno));
+        return false;
+      }
+    } else if (!IsXattrMissingError(errno) && !IsXattrUnsupportedError(errno)) {
+      LOG_ERROR("Failed to inspect ACL on staged file %s: %s",
+                staged_utf8.c_str(), std::strerror(errno));
+      return false;
+    }
+    if (::fchmod(staged_fd, target_mode) != 0) {
+      LOG_ERROR("Failed to restore permissions on staged file %s: %s",
+                staged_utf8.c_str(), std::strerror(errno));
+      return false;
+    }
+    return true;
+  }
+
+  if (::fchmod(staged_fd, target_mode) != 0) {
+    LOG_ERROR("Failed to restore permissions on staged file %s: %s",
+              staged_utf8.c_str(), std::strerror(errno));
+    return false;
+  }
+  if (state == LinuxPosixAclState::kPresent) {
+    if (int &fail = testing::acl_restore_failures(); fail > 0) {
+      --fail;
+      LOG_ERROR("Injected ACL restore failure on staged file %s",
+                staged_utf8.c_str());
+      return false;
+    }
+    const void *data = acl_bytes.empty() ? "" : acl_bytes.data();
+    if (::fsetxattr(staged_fd, kLinuxPosixAclAccessXattr, data, acl_bytes.size(),
+                    0) != 0) {
+      LOG_ERROR(
+          "Failed to restore POSIX access ACL on staged file %s: %s; leaving "
+          "existing target intact",
+          staged_utf8.c_str(), std::strerror(errno));
+      return false;
+    }
+    if ((target_mode & 07000) != 0 && ::fchmod(staged_fd, target_mode) != 0) {
+      LOG_ERROR("Failed to restore special mode bits on staged file %s: %s",
+                staged_utf8.c_str(), std::strerror(errno));
       return false;
     }
   }
@@ -371,9 +519,21 @@ int PrecreateRestrictedStagingFile(const std::string &staging_utf8) {
 
 bool PrepareRestrictedStagingTarget(
     const std::string &directory_utf8,
-    std::unique_ptr<ailego::StagedPath> *out_staged) {
+    std::unique_ptr<ailego::StagedPath> *out_staged,
+    bool *out_parent_unwritable = nullptr) {
+  if (out_parent_unwritable) *out_parent_unwritable = false;
   auto candidate = std::make_unique<ailego::StagedPath>();
   if (!candidate->prepare_in_directory(directory_utf8)) {
+    if (out_parent_unwritable) {
+#if !defined(_WIN32) && !defined(_WIN64)
+      *out_parent_unwritable =
+          (errno == EACCES || errno == EPERM || errno == EROFS);
+#else
+      const DWORD err = ::GetLastError();
+      *out_parent_unwritable =
+          (err == ERROR_ACCESS_DENIED || err == ERROR_WRITE_PROTECT);
+#endif
+    }
     return false;
   }
   if (PrecreateRestrictedStagingFile(candidate->path()) != 0) {
@@ -383,6 +543,65 @@ bool PrepareRestrictedStagingTarget(
   }
   *out_staged = std::move(candidate);
   return true;
+}
+
+int CopyStagedFileToTargetInPlace(
+    const std::string &staged_utf8, const fs::path &dest,
+    const std::string &dest_utf8,
+    const ailego::File::Identity &expected_identity) {
+  ailego::File staged_file;
+  if (!staged_file.open(staged_utf8.c_str(), /*rdonly=*/true,
+                        /*direct=*/false)) {
+    LOG_ERROR("Failed to open staged index %s for in-place write-back: %s",
+              staged_utf8.c_str(),
+              ailego::FileHelper::GetLastErrorString().c_str());
+    return core::IndexError_ReadData;
+  }
+  const size_t expected_size = staged_file.size();
+
+  // Open target without truncation and verify regular file + exact identity on
+  // the same handle before crossing the truncation boundary.
+  ailego::File target_file;
+  if (!OpenSameWritableRegularFile(dest, dest_utf8, expected_identity,
+                                   &target_file)) {
+    LOG_ERROR("Target %s changed or is no longer a writable regular file",
+              dest_utf8.c_str());
+    return core::IndexError_CreateFile;
+  }
+
+  if (!target_file.truncate(0)) {
+    LOG_ERROR("Failed to truncate target %s before in-place write-back: %s",
+              dest_utf8.c_str(),
+              ailego::FileHelper::GetLastErrorString().c_str());
+    return core::IndexError_WriteData;
+  }
+  target_file.reset();
+
+  char buf[8192];
+  size_t total_copied = 0;
+  while (total_copied < expected_size) {
+    const size_t want = (std::min)(sizeof(buf), expected_size - total_copied);
+    const size_t got = staged_file.read(buf, want);
+    if (got == 0) {
+      LOG_ERROR("Short read from staged index %s (%zu/%zu)",
+                staged_utf8.c_str(), total_copied, expected_size);
+      return core::IndexError_ReadData;
+    }
+    size_t written = 0;
+    while (written < got) {
+      const size_t chunk = target_file.write(buf + written, got - written);
+      if (chunk == 0) {
+        LOG_ERROR("Short write copying staged index to %s (%zu/%zu)",
+                  dest_utf8.c_str(), total_copied + written, expected_size);
+        return core::IndexError_WriteData;
+      }
+      written += chunk;
+    }
+    total_copied += got;
+  }
+  target_file.close();
+  staged_file.close();
+  return 0;
 }
 
 int DumpToPath(const std::string &output_utf8,
@@ -431,10 +650,24 @@ int DumpToPath(const std::string &output_utf8,
 int PublishDumpedIndex(
     const std::string &target_path, bool dump_reads_external_source,
     const std::function<int(const core::IndexDumper::Pointer &)>
-        &write_contents) try {
+        &write_contents,
+    bool allow_in_place_fallback) try {
   if (target_path.empty() || !write_contents) {
     return core::IndexError_InvalidArgument;
   }
+#if !defined(_WIN32) && !defined(_WIN64)
+  // Pre-check ELOOP on the original path via OS lookup (which counts symlink
+  // hops across both parent directories and the leaf) before creating any
+  // directory, creating any file, or modifying an existing target.
+  {
+    struct stat orig_st {};
+    if (::stat(target_path.c_str(), &orig_st) != 0 && errno == ELOOP) {
+      LOG_ERROR("Too many levels of symbolic links for %s",
+                target_path.c_str());
+      return core::IndexError_CreateFile;
+    }
+  }
+#endif
   const fs::path requested = ailego::FileHelper::PathFromUtf8(target_path);
   fs::path dest;
   if (!ResolveSymlinkTarget(requested, &dest)) {
@@ -503,7 +736,8 @@ int PublishDumpedIndex(
               target_path.c_str(), link_ec.message().c_str());
     return core::IndexError_CreateFile;
   }
-  if (link_count > 1) {
+  const bool hard_linked = (link_count > 1);
+  if (hard_linked && !allow_in_place_fallback) {
     LOG_ERROR("Refusing to replace hard-linked index target %s "
               "(link_count=%ju); leaving existing target and aliases intact",
               target_path.c_str(), static_cast<uintmax_t>(link_count));
@@ -515,12 +749,46 @@ int PublishDumpedIndex(
   const std::string parent_utf8 = ailego::FileHelper::PathToUtf8(parent);
 
   std::unique_ptr<ailego::StagedPath> staged;
-  if (!CanStageAndReplaceInParent(parent_utf8, dest_utf8) ||
-      !PrepareRestrictedStagingTarget(parent_utf8, &staged)) {
-    LOG_ERROR("Failed to prepare same-directory staged output for %s; "
-              "leaving existing target intact",
-              target_path.c_str());
-    return core::IndexError_CreateFile;
+  bool use_in_place_fallback = false;
+  if (hard_linked) {
+    use_in_place_fallback = true;
+  } else if (!CanStageAndReplaceInParent(parent_utf8, dest_utf8)) {
+    if (!allow_in_place_fallback) {
+      LOG_ERROR("Failed to prepare same-directory staged output for %s; "
+                "leaving existing target intact",
+                target_path.c_str());
+      return core::IndexError_CreateFile;
+    }
+    use_in_place_fallback = true;
+  } else {
+    bool parent_unwritable = false;
+    if (!PrepareRestrictedStagingTarget(parent_utf8, &staged,
+                                        &parent_unwritable)) {
+      if (!allow_in_place_fallback || !parent_unwritable) {
+        LOG_ERROR("Failed to prepare same-directory staged output for %s; "
+                  "leaving existing target intact",
+                  target_path.c_str());
+        return core::IndexError_CreateFile;
+      }
+      use_in_place_fallback = true;
+    }
+  }
+
+  if (use_in_place_fallback) {
+    std::error_code tmp_ec;
+    const fs::path temp_dir = fs::temp_directory_path(tmp_ec);
+    if (tmp_ec || temp_dir.empty() ||
+        !PrepareRestrictedStagingTarget(ailego::FileHelper::PathToUtf8(temp_dir),
+                                        &staged)) {
+      LOG_ERROR("Failed to prepare private temp staging output for %s; "
+                "leaving existing target intact",
+                target_path.c_str());
+      return core::IndexError_CreateFile;
+    }
+    const int dump_ret = DumpToPath(staged->path(), write_contents);
+    if (dump_ret != 0) return dump_ret;
+    return CopyStagedFileToTargetInPlace(staged->path(), dest, dest_utf8,
+                                         existing_identity);
   }
 
   const int ret = DumpToPath(staged->path(), write_contents);
@@ -528,11 +796,18 @@ int PublishDumpedIndex(
 
   // Re-verify via a writable handle that the target is still the exact same
   // single-link regular file before committing, and capture its ownership,
-  // mode, and extended attributes while the single verification handle is open.
+  // mode, ACL presence/absence, and extended attributes while the single
+  // verification handle is open.
 #if !defined(_WIN32) && !defined(_WIN64)
   struct stat target_stat {};
 #endif
+#if defined(__linux__)
+  LinuxPosixAclState linux_acl_state = LinuxPosixAclState::kUnsupported;
+  std::vector<char> linux_acl_bytes;
+#endif
 #if defined(ZVEC_STAGED_PUBLISH_MACOS_ACL)
+  enum class MacosAclState { kUnsupported, kAbsent, kPresent };
+  MacosAclState macos_acl_state = MacosAclState::kUnsupported;
   acl_t existing_acl = nullptr;
   AILEGO_DEFER([&] {
     if (existing_acl != nullptr) {
@@ -560,12 +835,26 @@ int PublishDumpedIndex(
       return core::IndexError_CreateFile;
     }
 #endif
+#if defined(__linux__)
+    if (!ReadLinuxPosixAccessAcl(target_handle.native_handle(),
+                                 &linux_acl_state, &linux_acl_bytes)) {
+      LOG_ERROR("Failed to read POSIX access ACL from %s: %s",
+                target_path.c_str(), std::strerror(errno));
+      target_handle.close();
+      return core::IndexError_CreateFile;
+    }
+#endif
 #if defined(ZVEC_STAGED_PUBLISH_MACOS_ACL)
     errno = 0;
     existing_acl =
         ::acl_get_fd_np(target_handle.native_handle(), ACL_TYPE_EXTENDED);
-    if (existing_acl == nullptr && errno != 0 && errno != ENOENT &&
-        errno != ENOTSUP && errno != EOPNOTSUPP) {
+    if (existing_acl != nullptr) {
+      macos_acl_state = MacosAclState::kPresent;
+    } else if (errno == 0 || errno == ENOENT) {
+      macos_acl_state = MacosAclState::kAbsent;
+    } else if (errno == ENOTSUP || errno == EOPNOTSUPP) {
+      macos_acl_state = MacosAclState::kUnsupported;
+    } else {
       LOG_ERROR("Failed to read ACL from %s: %s", target_path.c_str(),
                 std::strerror(errno));
       target_handle.close();
@@ -636,21 +925,80 @@ int PublishDumpedIndex(
       }
     }
     const mode_t target_mode = target_stat.st_mode & 07777;
+#if defined(__linux__)
+    if (!RestoreLinuxPosixAccessAclAndMode(staged_fd, staged->path(),
+                                           linux_acl_state, linux_acl_bytes,
+                                           target_mode)) {
+      return core::IndexError_CreateFile;
+    }
+#else
     if (::fchmod(staged_fd, target_mode) != 0) {
       LOG_ERROR("Failed to restore permissions on staged file %s: %s",
                 staged->path().c_str(), std::strerror(errno));
       return core::IndexError_CreateFile;
     }
 #if defined(ZVEC_STAGED_PUBLISH_MACOS_ACL)
-    if (existing_acl != nullptr &&
-        ::acl_set_fd_np(staged_fd, existing_acl, ACL_TYPE_EXTENDED) != 0) {
-      LOG_ERROR(
-          "Failed to restore ACL on staged file %s: %s; leaving existing "
-          "target intact",
-          staged->path().c_str(), std::strerror(errno));
-      return core::IndexError_CreateFile;
+    if (macos_acl_state == MacosAclState::kPresent) {
+      if (int &fail = testing::acl_restore_failures(); fail > 0) {
+        --fail;
+        LOG_ERROR("Injected ACL restore failure on staged file %s",
+                  staged->path().c_str());
+        return core::IndexError_CreateFile;
+      }
+      if (::acl_set_fd_np(staged_fd, existing_acl, ACL_TYPE_EXTENDED) != 0) {
+        LOG_ERROR(
+            "Failed to restore ACL on staged file %s: %s; leaving existing "
+            "target intact",
+            staged->path().c_str(), std::strerror(errno));
+        return core::IndexError_CreateFile;
+      }
+    } else if (macos_acl_state == MacosAclState::kAbsent) {
+      errno = 0;
+      acl_t staged_acl = ::acl_get_fd_np(staged_fd, ACL_TYPE_EXTENDED);
+      if (staged_acl != nullptr) {
+        ::acl_free(staged_acl);
+        if (int &fail = testing::acl_restore_failures(); fail > 0) {
+          --fail;
+          LOG_ERROR("Injected ACL clear failure on staged file %s",
+                    staged->path().c_str());
+          return core::IndexError_CreateFile;
+        }
+        acl_t empty_acl = ::acl_init(0);
+        if (empty_acl == nullptr) {
+          return core::IndexError_NoMemory;
+        }
+        AILEGO_DEFER([&] { ::acl_free(empty_acl); });
+        if (::acl_set_fd_np(staged_fd, empty_acl, ACL_TYPE_EXTENDED) != 0) {
+          LOG_ERROR(
+              "Failed to clear inherited ACL on staged file %s: %s; leaving "
+              "existing target intact",
+              staged->path().c_str(), std::strerror(errno));
+          return core::IndexError_CreateFile;
+        }
+      } else if (errno != 0 && errno != ENOENT && errno != ENOTSUP &&
+                 errno != EOPNOTSUPP) {
+        LOG_ERROR("Failed to inspect ACL on staged file %s: %s",
+                  staged->path().c_str(), std::strerror(errno));
+        return core::IndexError_CreateFile;
+      }
     }
 #endif
+#endif
+    struct stat final_stat {};
+    if (::fstat(staged_fd, &final_stat) != 0) {
+      LOG_ERROR("Failed to verify final permissions on staged file %s: %s",
+                staged->path().c_str(), std::strerror(errno));
+      return core::IndexError_CreateFile;
+    }
+    if ((final_stat.st_mode & 07777) != target_mode) {
+      LOG_ERROR(
+          "Final permissions on staged file %s (0%04o) do not match target "
+          "mode (0%04o); leaving existing target intact",
+          staged->path().c_str(),
+          static_cast<unsigned>(final_stat.st_mode & 07777),
+          static_cast<unsigned>(target_mode));
+      return core::IndexError_CreateFile;
+    }
   }
 #else
   std::error_code restore_ec;

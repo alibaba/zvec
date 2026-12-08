@@ -505,6 +505,7 @@ class ZVEC_CORE_API IVFIndex : public Index {
   int dump_and_open();
 
   BuildStage build_stage_{BuildStage::kCollecting};
+  bool built_from_private_buffered_input_{false};
   IVFIndexParam param_{};
   std::mutex mutex_{};
   std::vector<std::pair<uint64_t, std::string>> doc_cache_;
@@ -663,6 +664,7 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
   int reset_builder();
   int dump_and_open();
   BuildStage build_stage_{BuildStage::kCollecting};
+  bool built_from_private_buffered_input_{false};
   DiskAnnIndexParam param_{};
   std::mutex mutex_{};
   std::vector<std::pair<uint64_t, std::string>> doc_cache_;

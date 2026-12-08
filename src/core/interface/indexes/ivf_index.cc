@@ -241,6 +241,7 @@ int IVFIndex::open(const std::string &file_path,
     }
     ret = load_streamer(storage);
     if (ret != 0) return ret;
+    built_from_private_buffered_input_ = false;
     is_trained_ = true;
   } else {
     if (storage_options.type == StorageOptions::StorageType::kBufferPool &&
@@ -264,6 +265,7 @@ int IVFIndex::open(const std::string &file_path,
       ivf_quantizer_ = std::move(fresh.ivf_quantizer_);
     }
     build_stage_ = BuildStage::kCollecting;
+    built_from_private_buffered_input_ = false;
     is_trained_ = false;
   }
   storage_ = std::move(storage);
@@ -357,12 +359,14 @@ int IVFIndex::train() try {
         status != 0) {
       builder_.reset();
       build_stage_ = BuildStage::kCollecting;
+      built_from_private_buffered_input_ = false;
       return status;
     }
     if (ret != 0) {
       return ret;
     }
     build_stage_ = BuildStage::kBuilt;
+    built_from_private_buffered_input_ = (buffered_input_ != nullptr);
   }
   return dump_and_open();
 } catch (const std::bad_alloc &) {
@@ -406,7 +410,8 @@ int IVFIndex::dump_and_open() {
             return core::IndexError_Runtime;
           }
           return 0;
-        });
+        },
+        built_from_private_buffered_input_);
     if (ret != 0) {
       core::ReleaseBuilderDeferredDumpCache(builder_.get());
       return ret;
@@ -417,6 +422,7 @@ int IVFIndex::dump_and_open() {
     // published output so buffer-pool cache admission sees the freed budget.
     dumped_doc_count_ = static_cast<uint32_t>(builder_->stats().dumped_count());
     build_stage_ = BuildStage::kDumped;
+    built_from_private_buffered_input_ = false;
     builder_.reset();
     converter_.reset();
     holder_.reset();
@@ -566,11 +572,13 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
   // completes.
   auto previous_builder = std::move(builder_);
   const auto previous_stage = build_stage_;
+  const bool previous_private_input = built_from_private_buffered_input_;
   bool committed = false;
   AILEGO_DEFER([&] {
     if (!committed) {
       builder_ = std::move(previous_builder);
       build_stage_ = previous_stage;
+      built_from_private_buffered_input_ = previous_private_input;
     }
   });
   int ret = reset_builder();
@@ -578,6 +586,7 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
     return ret;
   }
   build_stage_ = BuildStage::kCollecting;
+  built_from_private_buffered_input_ = false;
   int pre_ret = Index::merge(indexes, filter, options);
   if (pre_ret != 0) {
     return pre_ret;
@@ -585,6 +594,7 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
   committed = true;
   previous_builder.reset();
   build_stage_ = BuildStage::kBuilt;
+  built_from_private_buffered_input_ = false;
   holder_.reset();
   if (buffered_input_) buffered_input_->reset_status();
   // Index::merge marks the reduce phase complete. IVF is not usable until
