@@ -47,9 +47,10 @@ inline const std::string PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT(
     "proxima.mixed.reducer.prefer_ordinal_input");
 inline const std::string PARAM_MIXED_STREAMER_REDUCER_ALLOW_DEFERRED_DUMP_READS(
     "proxima.mixed.reducer.allow_deferred_dump_reads");
-inline const std::string
-    PARAM_MIXED_STREAMER_REDUCER_BUDGET_MATERIALIZED_INPUT(
-        "proxima.mixed.reducer.budget_materialized_input");
+inline const std::string PARAM_MIXED_STREAMER_REDUCER_BUDGET_BUILD_INPUT(
+    "proxima.mixed.reducer.budget_build_input");
+inline const std::string PARAM_MIXED_STREAMER_REDUCER_BUDGET_MATERIALIZED_INPUT(
+    "proxima.mixed.reducer.budget_materialized_input");
 
 inline const std::string PARAM_MIXED_REDUCER_WORKING_PATH(
     "proxima.mixed.reducer.working_path");

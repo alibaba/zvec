@@ -26,10 +26,10 @@
 #include <zvec/core/interface/constants.h>
 #include "algorithm/hnsw_rabitq/rabitq_converter.h"
 #include "algorithm/hnsw_rabitq/rabitq_params.h"
+#include "utility/ordinal_access_holder.h"
 #include "zvec/core/framework/index_error.h"
 #include "zvec/core/framework/index_factory.h"
 #include "zvec/core/framework/index_memory.h"
-#include "utility/ordinal_access_holder.h"
 #include "ivf_rabitq_params.h"
 #include "ivf_rabitq_reformer.h"
 #include "ivf_rabitq_util.h"

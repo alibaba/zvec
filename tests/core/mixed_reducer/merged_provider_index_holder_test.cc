@@ -551,7 +551,8 @@ TEST(MergedProviderIndexHolderTest, OrdinalKeyPassPreservesIteratorReadError) {
       // build_ordinal_map() key-pass instead of the consecutive-key fast path.
       MergedProviderIndexHolder holder(
           IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
-          {MakeSource(MakeFailingIteratorStreamer(failure, 3, /*key_stride=*/2))});
+          {MakeSource(
+              MakeFailingIteratorStreamer(failure, 3, /*key_stride=*/2))});
       ASSERT_EQ(0, holder.init({}));
       failure->enabled = true;
       OrdinalAccessHolder::Reader::Pointer reader;
@@ -1699,13 +1700,15 @@ TEST(MergedProviderIndexHolderTest,
       EXPECT_EQ(IndexError_NoReady, iter->status());
     }
     EXPECT_EQ(IndexError_NoReady, holder.status());
-    // Must reject before calling create_provider() on the closed/reopened source.
+    // Must reject before calling create_provider() on the closed/reopened
+    // source.
     EXPECT_EQ(created_after_init, lifetime->created_count);
     EXPECT_EQ(0u, lifetime->live_count);
   }
 }
 
-TEST(MergedProviderIndexHolderTest, SequentialIteratorNoMemoryDoesNotPoisonRetry) {
+TEST(MergedProviderIndexHolderTest,
+     SequentialIteratorNoMemoryDoesNotPoisonRetry) {
   struct ResetFaultGuard {
     ~ResetFaultGuard() {
       testing::merged_iterator_create_failures() = 0;
@@ -1749,9 +1752,9 @@ TEST(MergedProviderIndexHolderTest, SequentialIteratorNoMemoryDoesNotPoisonRetry
   EXPECT_EQ(0, holder.status());
 
   failure->enabled = false;
-  EXPECT_EQ(
-      (std::vector<std::pair<uint64_t, float>>{{0, 0.0F}, {1, 1.0F}, {2, 2.0F}}),
-      ReadAll(&holder));
+  EXPECT_EQ((std::vector<std::pair<uint64_t, float>>{
+                {0, 0.0F}, {1, 1.0F}, {2, 2.0F}}),
+            ReadAll(&holder));
   EXPECT_EQ(0, holder.status());
 
   OrdinalAccessHolder::Reader::Pointer reader;
@@ -1861,7 +1864,8 @@ TEST(MergedProviderIndexHolderTest,
       std::make_shared<ProviderLifetimeStats>());
   auto source = MakeSource(streamer);
   auto holder = std::make_shared<MergedProviderIndexHolder>(
-      source.provider_meta, std::vector<MergedProviderIndexHolder::Source>{source});
+      source.provider_meta,
+      std::vector<MergedProviderIndexHolder::Source>{source});
   ASSERT_EQ(0, holder->init({}));
   // init() validates only 1 row.
   EXPECT_EQ(1u, tracker->data_reads);
@@ -1948,8 +1952,7 @@ TEST(MergedProviderIndexHolderTest,
   ASSERT_NE(nullptr, reducer);
   auto source = MakeStreamer({{0, 1.0F}});
   ASSERT_EQ(0, reducer->feed_streamer_with_reformer(source, nullptr));
-  auto *typed =
-      dynamic_cast<LegacyThreeArgStreamerReducer *>(reducer.get());
+  auto *typed = dynamic_cast<LegacyThreeArgStreamerReducer *>(reducer.get());
   ASSERT_NE(nullptr, typed);
   EXPECT_EQ(1u, typed->fed_count());
 }
@@ -2080,19 +2083,20 @@ TEST(MergedProviderIndexHolderTest,
     for (uint64_t i = 0; i < 50; ++i) keys.push_back(i * 10);
     for (uint64_t i = 0; i < 300; ++i) keys.push_back(kChunk1Base + i * 2);
     for (uint64_t i = 0; i < 10; ++i) keys.push_back(kTailBase + i * 3);
-    subcases.push_back(
-        {"partial_sparse_split_into_bitmap_and_tail_sparse",
-         [](uint64_t k) {
-           constexpr uint64_t kC1 = 16384;
-           constexpr uint64_t kTail = kTotalCount - 100;
-           if (k < 500 && (k % 10) == 0) return true;
-           if (k >= kC1 && k < kC1 + 600 && ((k - kC1) % 2) == 0) return true;
-           if (k >= kTail && k < kTail + 30 && ((k - kTail) % 3) == 0) {
-             return true;
-           }
-           return false;
-         },
-         std::move(keys)});
+    subcases.push_back({"partial_sparse_split_into_bitmap_and_tail_sparse",
+                        [](uint64_t k) {
+                          constexpr uint64_t kC1 = 16384;
+                          constexpr uint64_t kTail = kTotalCount - 100;
+                          if (k < 500 && (k % 10) == 0) return true;
+                          if (k >= kC1 && k < kC1 + 600 && ((k - kC1) % 2) == 0)
+                            return true;
+                          if (k >= kTail && k < kTail + 30 &&
+                              ((k - kTail) % 3) == 0) {
+                            return true;
+                          }
+                          return false;
+                        },
+                        std::move(keys)});
   }
 
   // 5. Mixed bitmap chunk 0 (600 kept) + empty middle chunks + sparse tail
@@ -2102,18 +2106,17 @@ TEST(MergedProviderIndexHolderTest,
     for (uint64_t i = 0; i < 600; ++i) keys.push_back(i * 2);
     const uint64_t tail_base = kTotalCount - 100;
     for (uint64_t i = 0; i < 10; ++i) keys.push_back(tail_base + i * 3);
-    subcases.push_back(
-        {"mixed_bitmap_and_sparse_with_empty_middle_chunks",
-         [](uint64_t k) {
-           constexpr uint64_t kTailBase = kTotalCount - 100;
-           if (k < 1200 && (k % 2) == 0) return true;
-           if (k >= kTailBase && k < kTailBase + 30 &&
-               ((k - kTailBase) % 3) == 0) {
-             return true;
-           }
-           return false;
-         },
-         std::move(keys)});
+    subcases.push_back({"mixed_bitmap_and_sparse_with_empty_middle_chunks",
+                        [](uint64_t k) {
+                          constexpr uint64_t kTailBase = kTotalCount - 100;
+                          if (k < 1200 && (k % 2) == 0) return true;
+                          if (k >= kTailBase && k < kTailBase + 30 &&
+                              ((k - kTailBase) % 3) == 0) {
+                            return true;
+                          }
+                          return false;
+                        },
+                        std::move(keys)});
   }
 
   for (const auto &sc : subcases) {
@@ -2273,8 +2276,9 @@ TEST(MergedProviderIndexHolderTest,
       }
       // Partial chunk 5 (5,000 rows):
       if (tail_mode == 0) return true;  // partial kAllKept
-      if (tail_mode == 1) return !(loc < 1500 && (loc % 50) == 49);  // partial kFilteredSparse
-      if (tail_mode == 2) return (loc % 2) == 0;  // partial kBitmap
+      if (tail_mode == 1)
+        return !(loc < 1500 && (loc % 50) == 49);  // partial kFilteredSparse
+      if (tail_mode == 2) return (loc % 2) == 0;   // partial kBitmap
       // Multiple runs inside the same 256-row group + crossing 64-bit words.
       return loc >= 70 && ((loc - 70) % 100) < 55;  // partial kRunSparse
     };
@@ -2367,80 +2371,57 @@ TEST(MergedProviderIndexHolderTest,
     const std::vector<RollbackCase> cases = {
         // 600 alternating kept rows in [0, 1200) selects word-trimmed kBitmap
         // [0, 1216) (~152 B payload) under 1,000 B.
-        {"trimmed_bitmap_prefix_600",
-         16384u,
-         1000u,
+        {"trimmed_bitmap_prefix_600", 16384u, 1000u,
          [](uint64_t k) { return k < 1200u && (k % 2u) == 0u; }},
         // Mid-chunk word-trimmed kBitmap [2048, 6144) (512 B payload) under
         // 1,200 B.
-        {"trimmed_bitmap_mid_chunk",
-         16384u,
-         1200u,
+        {"trimmed_bitmap_mid_chunk", 16384u, 1200u,
          [](uint64_t k) { return k >= 2048u && k < 6144u && (k % 2u) == 0u; }},
         // 150 scattered drops selects kFilteredSparse (~304 B payload) under
         // 1,000 B.
-        {"filtered_sparse_150_drops",
-         16384u,
-         1000u,
+        {"filtered_sparse_150_drops", 16384u, 1000u,
          [](uint64_t k) { return !(k < 7500u && (k % 50u) == 49u); }},
         // Contiguous 257-row kept prefix + 16,127 filtered tail selects
         // kAllKept [0, 257) (0 B payload) under 800 B.
-        {"kept_prefix_257_long_filtered_tail",
-         16384u,
-         800u,
+        {"kept_prefix_257_long_filtered_tail", 16384u, 800u,
          [](uint64_t k) { return k < 257u; }},
         // Gapped 257-row kept prefix selects kRunSparse (2 runs = 8 B payload)
         // under 800 B.
-        {"gapped_prefix_257_two_runs",
-         16384u,
-         800u,
+        {"gapped_prefix_257_two_runs", 16384u, 800u,
          [](uint64_t k) { return k < 256u || k == 257u; }},
         // Oscillating 257 kept / 129 dropped cycles selects kRunSparse (43 runs
         // = 176 B payload) under 1,000 B.
-        {"oscillating_chunk_run_sparse",
-         16384u,
-         1000u,
+        {"oscillating_chunk_run_sparse", 16384u, 1000u,
          [](uint64_t k) { return (k % 386u) < 257u; }},
         // Two contiguous runs per 16K chunk across 4 chunks (65,536 rows)
         // selects 4 kRunSparse blocks (8 B payload/chunk) under 1,200 B.
-        {"two_runs_per_chunk_64k",
-         65536u,
-         1200u,
+        {"two_runs_per_chunk_64k", 65536u, 1200u,
          [](uint64_t k) {
            const uint64_t loc = k % 16384u;
            return loc < 4096u || loc >= 12288u;
          }},
         // Eight runs per 16K chunk across 16 chunks (262,144 rows) selects 16
         // kRunSparse blocks (32 B payload/chunk) under 2,500 B.
-        {"eight_runs_per_chunk_16_chunks",
-         262144u,
-         2500u,
+        {"eight_runs_per_chunk_16_chunks", 262144u, 2500u,
          [](uint64_t k) { return ((k % 16384u) % 2048u) < 1024u; }},
         // Every 258th row dropped (63 drops/chunk) across 16 chunks (262,144
-        // rows) selects 16 kFilteredSparse blocks (~3.6 KB total) under 4,500 B.
-        {"periodic_drop_every_258_16_chunks",
-         262144u,
-         4500u,
+        // rows) selects 16 kFilteredSparse blocks (~3.6 KB total) under 4,500
+        // B.
+        {"periodic_drop_every_258_16_chunks", 262144u, 4500u,
          [](uint64_t k) { return ((k % 16384u) % 258u) != 257u; }},
         // Multi-page directory test: 20 chunks with kFilteredSparse span 3
         // directory pages (kPageBlocks = 8 -> [0..7], [8..15], [16..19]),
         // verifying binary search across page boundaries under 5,000 B.
-        {"paged_directory_20_blocks_across_3_pages",
-         20u * 16384u,
-         5000u,
+        {"paged_directory_20_blocks_across_3_pages", 20u * 16384u, 5000u,
          [](uint64_t k) { return (k % 16384u) != 500u; }},
         // 1 kept row per chunk across 160 chunks (2.62M rows) must coalesce
         // into open kKeptSparse32 pages (NOT 160 closed kAllKept blocks) under
         // 2,500 B.
-        {"one_kept_per_chunk_160_chunks_coalesces",
-         160u * 16384u,
-         2500u,
+        {"one_kept_per_chunk_160_chunks_coalesces", 160u * 16384u, 2500u,
          [](uint64_t k) { return (k % 16384u) == 123u; }},
         // Two full 16,384-row bitmaps need 2 * 2,072 = 4,144 B + ~384 B dir &
         // source = ~4,528 B; succeeding under 4,700 B proves zero overlap.
-        {"two_chunk_zero_overlap_bitmaps",
-         32768u,
-         4700u,
+        {"two_chunk_zero_overlap_bitmaps", 32768u, 4700u,
          [](uint64_t k) { return (k % 2u) == 0u; }},
     };
     for (const auto &rc : cases) {
@@ -2606,10 +2587,9 @@ TEST(MergedProviderIndexHolderTest,
     } else {
       g_track_pool_peak = false;
       const size_t exit_used = pool.used();
-      const size_t actual_peak =
-          g_tracked_pool_peak > rec->entry_used
-              ? g_tracked_pool_peak - rec->entry_used
-              : 0;
+      const size_t actual_peak = g_tracked_pool_peak > rec->entry_used
+                                     ? g_tracked_pool_peak - rec->entry_used
+                                     : 0;
       const size_t actual_steady =
           exit_used > rec->entry_used ? exit_used - rec->entry_used : 0;
       rec->events.push_back(CommitEvent{estimated_peak, actual_peak,
@@ -2649,8 +2629,7 @@ TEST(MergedProviderIndexHolderTest,
     ailego::MemoryReservation filler;
     if (budget_limit > 0) {
       ASSERT_GT(pool.capacity(), pool.used() + budget_limit);
-      ASSERT_NO_THROW(
-          filler.add(pool.capacity() - pool.used() - budget_limit));
+      ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - budget_limit));
     }
     MergedProviderIndexHolder holder(
         IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
@@ -2686,9 +2665,8 @@ TEST(MergedProviderIndexHolderTest,
       const size_t expected_pages = blk / 8u + 1u;
       size_t expected_pages_cap = 1u;
       while (expected_pages_cap < expected_pages) {
-        expected_pages_cap =
-            MergedProviderIndexHolder::Source::FilterBlockDir::NextPagesCapacity(
-                expected_pages_cap);
+        expected_pages_cap = MergedProviderIndexHolder::Source::FilterBlockDir::
+            NextPagesCapacity(expected_pages_cap);
       }
       EXPECT_EQ(expected_pages, dir.pages.size()) << "blk=" << blk;
       EXPECT_EQ(expected_pages_cap, dir.pages.capacity()) << "blk=" << blk;
@@ -2704,14 +2682,15 @@ TEST(MergedProviderIndexHolderTest,
       [](uint64_t k) {
         const size_t c = k / 16384u;
         const size_t loc = k % 16384u;
-        if (c == 0) return loc >= 16320u;                   // kAllKept (cap 0->1)
-        if (c == 1) return loc < 1000u || loc >= 15000u;    // kRunSparse (1->2)
-        if (c == 2) return loc != 500u && loc != 1000u;     // kFilteredSparse (2->4)
-        if (c == 3) return (loc % 2u) == 0u;                // kBitmap (slot 4)
-        if (c == 4) return loc >= 16320u;                   // kAllKept (4->8)
-        if (c == 5) return loc < 500u || loc >= 15500u;     // kRunSparse (slot 6)
-        if (c == 6) return loc != 100u;                     // kFilteredSparse (slot 7)
-        if (c == 7) return (loc % 2u) == 1u;                // kBitmap (slot 8)
+        if (c == 0) return loc >= 16320u;                 // kAllKept (cap 0->1)
+        if (c == 1) return loc < 1000u || loc >= 15000u;  // kRunSparse (1->2)
+        if (c == 2)
+          return loc != 500u && loc != 1000u;  // kFilteredSparse (2->4)
+        if (c == 3) return (loc % 2u) == 0u;   // kBitmap (slot 4)
+        if (c == 4) return loc >= 16320u;      // kAllKept (4->8)
+        if (c == 5) return loc < 500u || loc >= 15500u;  // kRunSparse (slot 6)
+        if (c == 6) return loc != 100u;       // kFilteredSparse (slot 7)
+        if (c == 7) return (loc % 2u) == 1u;  // kBitmap (slot 8)
         if (c == 8) return loc < 600u && (loc % 2u) == 0u;  // page 1 (cap 1->2)
         return loc >= 16320u;                               // page 1 slot 2
       },
@@ -2726,9 +2705,13 @@ TEST(MergedProviderIndexHolderTest,
       [](uint64_t k) {
         const size_t c = k / 16384u;
         const size_t loc = k % 16384u;
-        if (c < 4) return loc < 8u && (loc % 2u) == 0u;    // 4 items/chunk -> grows 1->2->4 words
-        if (c == 4) return loc == 16380u;                   // > 65535 span -> UpgradeSparse16
-        if (c == 5) return loc < 200u && (loc % 2u) == 0u;  // 100 items -> grows kKeptSparse32
+        if (c < 4)
+          return loc < 8u &&
+                 (loc % 2u) == 0u;  // 4 items/chunk -> grows 1->2->4 words
+        if (c == 4) return loc == 16380u;  // > 65535 span -> UpgradeSparse16
+        if (c == 5)
+          return loc < 200u &&
+                 (loc % 2u) == 0u;  // 100 items -> grows kKeptSparse32
         if (c == 6) {
           // 280 isolated items: absorbs remaining 11 items into kKeptSparse32
           // tail page (up to 128), then spills into 2 new kKeptSparse16 pages
@@ -2748,23 +2731,30 @@ TEST(MergedProviderIndexHolderTest,
     const size_t c = k / 16384u;
     const size_t loc = k % 16384u;
     if (c < 255u) return loc >= 16320u;
-    return (loc % 44u) == 0u && (loc / 44u) < 257u;
+    return (loc % 58u) == 0u && (loc / 58u) < 257u;
   };
   run_and_verify_peaks("top_dir_32_to_64_multipage_sparse_ample", kTopDirTotal,
                        top_dir_keep, /*budget_limit=*/0);
   ASSERT_EQ(256u, recorder.events.size());
+  constexpr size_t kAllocHeader =
+      sizeof(size_t) + sizeof(ailego::ProcessRssBudget::MaterializationStamp);
+  constexpr size_t kExpectedTopDirPeak =
+      (kAllocHeader + 64u * sizeof(uint64_t)) +
+      (kAllocHeader + sizeof(MergedProviderIndexHolder::Source::FilterBlock)) +
+      (kAllocHeader +
+       64u * sizeof(MergedProviderIndexHolder::Source::FilterBlockDir::Page));
   // Chunk 255 chose kKeptSparse (2) across page 31 -> page 32 (dir.pages 32 ->
-  // 64): Page 0 payload (536 B) + new 1-slot Page (80 B) + new 64-slot pages
-  // buffer (1,560 B) = 2,176 B exact peak!
+  // 64): Page 0 payload + new 1-slot Page + new 64-slot pages buffer.
   EXPECT_EQ(2u, recorder.events.back().choice);
-  EXPECT_EQ(2176u, recorder.events.back().est_peak);
-  EXPECT_EQ(2176u, recorder.events.back().actual_peak);
+  EXPECT_EQ(kExpectedTopDirPeak, recorder.events.back().est_peak);
+  EXPECT_EQ(kExpectedTopDirPeak, recorder.events.back().actual_peak);
 
   // Repeat the exact same 256-chunk distribution, reserving the pool right
-  // before chunk 255 so only 2,170 B remain (6 B below kKeptSparse's 2,176 B
-  // true peak). The selector must skip kKeptSparse and commit kBitmap (4)
-  // within budget, still matching actual peak byte-for-byte.
+  // before chunk 255 so only (kExpectedTopDirPeak - 6) B remain. The selector
+  // must skip kKeptSparse and commit kBitmap (4) within budget, still matching
+  // actual peak byte-for-byte.
   {
+    constexpr size_t kSqueezedAvail = kExpectedTopDirPeak - 6u;
     recorder.events.clear();
     auto lifetime = std::make_shared<ProviderLifetimeStats>();
     auto owner = std::make_shared<TestStreamer>(
@@ -2791,8 +2781,8 @@ TEST(MergedProviderIndexHolderTest,
       if (k == 255u * 16384u + 16383u) {
         auto &p = ailego::MemoryLimitPool::get_instance();
         const size_t avail = p.capacity() - p.used();
-        if (avail > 2170u) {
-          s_squeeze->filler->add(avail - 2170u);
+        if (avail > kSqueezedAvail) {
+          s_squeeze->filler->add(avail - kSqueezedAvail);
         }
       }
       return !top_dir_keep(k);
@@ -2801,9 +2791,9 @@ TEST(MergedProviderIndexHolderTest,
     squeeze_restore();
     ASSERT_EQ(256u, recorder.events.size());
     EXPECT_EQ(255u * 64u + 257u, holder.count());
-    // Choice 4 == kBitmap; kKeptSparse (2,176 B) was skipped under 2,170 B.
+    // Choice 4 == kBitmap; kKeptSparse was skipped under kSqueezedAvail.
     EXPECT_EQ(4u, recorder.events.back().choice);
-    EXPECT_LE(recorder.events.back().actual_peak, 2170u);
+    EXPECT_LE(recorder.events.back().actual_peak, kSqueezedAvail);
     for (size_t i = 0; i < recorder.events.size(); ++i) {
       EXPECT_EQ(recorder.events[i].est_peak, recorder.events[i].actual_peak)
           << "chunk=" << i;
@@ -2982,9 +2972,9 @@ TEST(MergedProviderIndexHolderTest,
         EXPECT_FLOAT_EQ(static_cast<float>(expected[rank] + 1),
                         *static_cast<const float *>(data));
       }
-      for (size_t rank : {size_t{0}, size_t{1}, size_t{17}, size_t{18},
-                          size_t{50000}, size_t{50001}, size_t{123},
-                          expected.size() - 1u}) {
+      for (size_t rank :
+           {size_t{0}, size_t{1}, size_t{17}, size_t{18}, size_t{50000},
+            size_t{50001}, size_t{123}, expected.size() - 1u}) {
         uint64_t out_key = 0;
         const void *data = nullptr;
         ASSERT_EQ(0, reader->read(rank, &out_key, &data));
@@ -3019,23 +3009,26 @@ TEST(MergedProviderIndexHolderTest,
       if (c == 1) return true;                            // kAllKept
       if (c == 2) return (loc % 37u) < 18u;               // kRunSparse (443)
       if (c == 3) return (loc % 258u) != 257u;            // kFilteredSparse
-      return loc >= 1024u && loc < 5120u && (loc % 2u) == 0u;  // trimmed kBitmap
+      return loc >= 1024u && loc < 5120u &&
+             (loc % 2u) == 0u;  // trimmed kBitmap
     };
     auto keep_src1 = [](uint64_t k) -> bool {
       const size_t c = k / 16384u;
       const size_t loc = k % 16384u;
-      if (c == 0) return false;                          // empty chunk
-      if (c == 1) return loc < 300u || loc >= 16000u;    // 2-run kRunSparse
-      if (c == 2) return loc == 777u || loc == 12345u;   // kKeptSparse16
-      return true;                                       // kAllKept + partial tail
+      if (c == 0) return false;                         // empty chunk
+      if (c == 1) return loc < 300u || loc >= 16000u;   // 2-run kRunSparse
+      if (c == 2) return loc == 777u || loc == 12345u;  // kKeptSparse16
+      return true;  // kAllKept + partial tail
     };
 
     std::vector<float> expected_vals;
     for (uint64_t k = 0; k < kSrc0Rows; ++k) {
-      if (keep_src0(k)) expected_vals.push_back(100000.0f + static_cast<float>(k + 1));
+      if (keep_src0(k))
+        expected_vals.push_back(100000.0f + static_cast<float>(k + 1));
     }
     for (uint64_t k = 0; k < kSrc1Rows; ++k) {
-      if (keep_src1(k)) expected_vals.push_back(500000.0f + static_cast<float>(k + 1));
+      if (keep_src1(k))
+        expected_vals.push_back(500000.0f + static_cast<float>(k + 1));
     }
 
     auto lifetime = std::make_shared<ProviderLifetimeStats>();
@@ -3191,13 +3184,15 @@ TEST(MergedProviderIndexHolderTest,
 
   std::vector<float> expected_vals;
   for (uint64_t k = 0; k < kConsecRows; ++k) {
-    if (keep_src0(k)) expected_vals.push_back(10000.0f + static_cast<float>(k + 1));
+    if (keep_src0(k))
+      expected_vals.push_back(10000.0f + static_cast<float>(k + 1));
   }
   for (size_t i = 0; i < kSparse1Rows; ++i) {
     expected_vals.push_back(20000.0f + static_cast<float>(i + 1));
   }
   for (uint64_t k = 0; k < kConsecRows; ++k) {
-    if (keep_src2(k)) expected_vals.push_back(30000.0f + static_cast<float>(k + 1));
+    if (keep_src2(k))
+      expected_vals.push_back(30000.0f + static_cast<float>(k + 1));
   }
   for (size_t i = 0; i < kSparse3Rows; ++i) {
     expected_vals.push_back(40000.0f + static_cast<float>(i + 1));
@@ -3208,17 +3203,20 @@ TEST(MergedProviderIndexHolderTest,
   auto lifetime = std::make_shared<ProviderLifetimeStats>();
   auto owner0 = std::make_shared<TestStreamer>(
       [kConsecRows](size_t) -> IndexProvider::Pointer {
-        return std::make_shared<StridedKeyProvider>(kConsecRows, 0, 1, 10000.0f);
+        return std::make_shared<StridedKeyProvider>(kConsecRows, 0, 1,
+                                                    10000.0f);
       },
       lifetime);
   auto owner1 = std::make_shared<TestStreamer>(
       [kSparse1Rows](size_t) -> IndexProvider::Pointer {
-        return std::make_shared<StridedKeyProvider>(kSparse1Rows, 0, 2, 20000.0f);
+        return std::make_shared<StridedKeyProvider>(kSparse1Rows, 0, 2,
+                                                    20000.0f);
       },
       lifetime);
   auto owner2 = std::make_shared<TestStreamer>(
       [kConsecRows](size_t) -> IndexProvider::Pointer {
-        return std::make_shared<StridedKeyProvider>(kConsecRows, 0, 1, 30000.0f);
+        return std::make_shared<StridedKeyProvider>(kConsecRows, 0, 1,
+                                                    30000.0f);
       },
       lifetime);
   auto owner3 = std::make_shared<TestStreamer>(
@@ -3386,8 +3384,9 @@ TEST(MergedProviderIndexHolderTest,
     for (size_t i = 0; i < 511u; ++i) {
       src0_keys.push_back(static_cast<uint64_t>(i) * 2u);
     }
-    src0_keys.push_back(kMaxU32);          // kept: exact UINT32_MAX boundary
-    src0_keys.push_back(kMaxU32 + 1000u);  // filtered out: must not force 64-bit
+    src0_keys.push_back(kMaxU32);  // kept: exact UINT32_MAX boundary
+    src0_keys.push_back(kMaxU32 +
+                        1000u);  // filtered out: must not force 64-bit
 
     // Verify 32-bit sizing alone: 512 kept keys -> 512 * 4 + 24 = 2,072 B
     // (whereas 64-bit keys would need 4,120 B).
@@ -3431,16 +3430,15 @@ TEST(MergedProviderIndexHolderTest,
         {MakeSource(owner0), MakeSource(owner1)}, {},
         /*prefer_ordinal_reads=*/true);
     IndexFilter mixed_filter;
-    mixed_filter.set([](uint64_t logical_key) {
-      return logical_key == kMaxU32 + 1000u;
-    });
+    mixed_filter.set(
+        [](uint64_t logical_key) { return logical_key == kMaxU32 + 1000u; });
     ASSERT_EQ(0, mixed_holder.init(mixed_filter));
     ASSERT_EQ(515u, mixed_holder.count());
 
     OrdinalAccessHolder::Reader::Pointer mixed_reader;
     ASSERT_EQ(0, mixed_holder.create_ordinal_reader(&mixed_reader));
-    for (size_t r : {size_t{0}, size_t{511}, size_t{512}, size_t{513},
-                     size_t{514}}) {
+    for (size_t r :
+         {size_t{0}, size_t{511}, size_t{512}, size_t{513}, size_t{514}}) {
       ASSERT_EQ(0, mixed_reader->read(r, &out_key, &data)) << "rank=" << r;
       const float expected_v =
           r < 512u ? (1000.0f + static_cast<float>(r + 1u))
@@ -3476,9 +3474,16 @@ TEST(MergedProviderIndexHolderTest,
           buf_[1] = 1.0f;
           return buf_;
         }
-        bool is_valid() const override { return pos_ < count_; }
-        uint64_t key() const override { return static_cast<uint64_t>(pos_); }
-        void next() override { ++pos_; }
+        bool is_valid() const override {
+          return pos_ < count_;
+        }
+        uint64_t key() const override {
+          return static_cast<uint64_t>(pos_);
+        }
+        void next() override {
+          ++pos_;
+        }
+
        private:
         size_t count_{0};
         size_t pos_{0};
@@ -3487,8 +3492,12 @@ TEST(MergedProviderIndexHolderTest,
       IndexProvider::Iterator::Pointer create_iterator() override {
         return std::make_unique<Iter>(count_);
       }
-      size_t count() const override { return count_; }
-      size_t dimension() const override { return kDimension; }
+      size_t count() const override {
+        return count_;
+      }
+      size_t dimension() const override {
+        return kDimension;
+      }
       IndexMeta::DataType data_type() const override {
         return IndexMeta::DataType::DT_FP32;
       }
@@ -3508,6 +3517,7 @@ TEST(MergedProviderIndexHolderTest,
         static const std::string kName = "ConsecProvider";
         return kName;
       }
+
      private:
       size_t count_{0};
       mutable float vec_[kDimension]{};
@@ -3521,12 +3531,14 @@ TEST(MergedProviderIndexHolderTest,
         lifetime);
     auto owner1 = std::make_shared<TestStreamer>(
         [sparse32_keys](size_t) -> IndexProvider::Pointer {
-          return std::make_shared<ExplicitKeysProvider>(sparse32_keys, 20000.0f);
+          return std::make_shared<ExplicitKeysProvider>(sparse32_keys,
+                                                        20000.0f);
         },
         lifetime);
     auto owner2 = std::make_shared<TestStreamer>(
         [sparse64_keys](size_t) -> IndexProvider::Pointer {
-          return std::make_shared<ExplicitKeysProvider>(sparse64_keys, 30000.0f);
+          return std::make_shared<ExplicitKeysProvider>(sparse64_keys,
+                                                        30000.0f);
         },
         lifetime);
 

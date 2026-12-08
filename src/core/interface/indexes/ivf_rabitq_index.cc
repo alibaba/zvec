@@ -115,7 +115,7 @@ int IVFRabitqIndex::open(const std::string &file_path,
       (!is_trained_ || buffered_input_ || storage_options.create_new)) {
     return core::IndexError_NoReady;
   }
-  std::shared_ptr<std::atomic<bool>> next_session;
+  std::shared_ptr<std::atomic<bool> > next_session;
   if (const int session_ret = allocate_open_session(&next_session);
       session_ret != 0) {
     return session_ret;

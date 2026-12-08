@@ -636,9 +636,9 @@ int Index::open(const std::string &file_path, StorageOptions storage_options) {
   return open_with_session(file_path, storage_options, std::move(next_session));
 }
 
-int Index::open_with_session(const std::string &file_path,
-                             StorageOptions storage_options,
-                             std::shared_ptr<std::atomic<bool>> next_session) try {
+int Index::open_with_session(
+    const std::string &file_path, StorageOptions storage_options,
+    std::shared_ptr<std::atomic<bool>> next_session) try {
   if (storage_options.read_only && storage_options.create_new) {
     LOG_ERROR("Cannot create storage for a read-only index");
     return core::IndexError_Runtime;
@@ -1820,14 +1820,17 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
                    storage_->name() == "BufferReadStorage");
   const bool memory_budget_enabled =
       ailego::MemoryLimitPool::get_instance().capacity() != 0;
-  const bool prefer_ordinal_input =
-      allow_deferred_dump && is_buffer_pool_storage && memory_budget_enabled;
+  const bool budget_build_input =
+      is_buffer_pool_storage && memory_budget_enabled;
+  const bool prefer_ordinal_input = allow_deferred_dump && budget_build_input;
   const bool budget_materialized_input =
-      !allow_deferred_dump && is_buffer_pool_storage && memory_budget_enabled;
+      !allow_deferred_dump && budget_build_input;
   ailego::Params reducer_params;
   reducer_params.set(
       core::PARAM_MIXED_STREAMER_REDUCER_ALLOW_DEFERRED_DUMP_READS,
       allow_deferred_dump);
+  reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_BUDGET_BUILD_INPUT,
+                     budget_build_input);
   reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT,
                      prefer_ordinal_input);
   reducer_params.set(

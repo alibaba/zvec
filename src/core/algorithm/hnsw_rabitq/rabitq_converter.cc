@@ -22,6 +22,7 @@
 #include <zvec/core/interface/constants.h>
 #include "ailego/pattern/defer.h"
 #include "algorithm/hnsw_rabitq/rabitq_reformer.h"
+#include "utility/ordinal_access_holder.h"
 #include "zvec/core/framework/index_cluster.h"
 #include "zvec/core/framework/index_error.h"
 #include "zvec/core/framework/index_factory.h"
@@ -29,7 +30,6 @@
 #include "zvec/core/framework/index_holder.h"
 #include "zvec/core/framework/index_memory.h"
 #include "zvec/core/framework/index_meta.h"
-#include "utility/ordinal_access_holder.h"
 #include "rabitq_params.h"
 #include "rabitq_utils.h"
 

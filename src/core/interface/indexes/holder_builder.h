@@ -41,7 +41,8 @@ struct MemoryReservationOwner {
 // Populated before publishing as IndexHolder, then kept immutable while a
 // builder borrows its vectors. Retaining the holder also retains every vector
 // returned by its existing multi-pass iterators. MemoryReservationOwner is the
-// first base class so the reservation is released only after features_ is freed.
+// first base class so the reservation is released only after features_ is
+// freed.
 template <core::IndexMeta::DataType DT>
 class StableMultiPassIndexHolder
     : private MemoryReservationOwner,
@@ -54,8 +55,7 @@ class StableMultiPassIndexHolder
   void reserve_budgeted(size_t count, size_t payload_bytes) {
     const size_t entry_bytes =
         sizeof(typename decltype(this->features_)::value_type);
-    if (count > 0 &&
-        entry_bytes > std::numeric_limits<size_t>::max() / count) {
+    if (count > 0 && entry_bytes > std::numeric_limits<size_t>::max() / count) {
       throw std::bad_alloc();
     }
     const size_t array_bytes = count * entry_bytes;
@@ -64,6 +64,7 @@ class StableMultiPassIndexHolder
     }
     const size_t total_bytes = array_bytes + payload_bytes;
     memory_.add_for_allocation(total_bytes, [&] { this->reserve(count); });
+    budget_memory_ = true;
   }
 
   int retain_stable_data(std::shared_ptr<const void> *lifetime) override {
@@ -73,6 +74,13 @@ class StableMultiPassIndexHolder
     *lifetime = std::move(owner);
     return 0;
   }
+
+  bool budget_borrowed_tables() const override {
+    return budget_memory_;
+  }
+
+ private:
+  bool budget_memory_{false};
 };
 
 // Adds a dense vector into an in-memory doc_cache_. When doc_cache_memory is
@@ -92,9 +100,9 @@ inline int AddToDocCache(
   const size_t payload_delta = replacing ? 0 : vec_bytes;
   size_t next_cap = old_cap;
   if (needed_size > old_cap) {
-    const size_t doubled =
-        old_cap <= std::numeric_limits<size_t>::max() / 2 ? old_cap * 2
-                                                          : needed_size;
+    const size_t doubled = old_cap <= std::numeric_limits<size_t>::max() / 2
+                               ? old_cap * 2
+                               : needed_size;
     next_cap = (std::max)(needed_size, doubled);
   }
   const size_t slot_size = sizeof(std::pair<uint64_t, std::string>);

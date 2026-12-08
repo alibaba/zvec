@@ -430,16 +430,12 @@ class UniformUint4Converter : public IndexConverter {
       const int ret = CreateHolderIterator(front_.get(), &iter);
       if (ret != 0) return ret;
       try {
-        *out = IndexHolder::Iterator::Pointer(
-            new Iterator(this, std::move(iter)));
+        *out =
+            IndexHolder::Iterator::Pointer(new Iterator(this, std::move(iter)));
         return 0;
       } catch (const std::bad_alloc &) {
         return IndexError_NoMemory;
       }
-    }
-
-    bool reads_external_source() const override {
-      return HolderReadsExternalSource(front_.get());
     }
 
    private:

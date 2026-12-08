@@ -198,7 +198,8 @@ void UpgradeSparse16(FilterBlock *block, bool wide, size_t target_count) {
   const size_t base = block->begin_ordinal;
   // Free the 16-bit buffer before allocating the widened buffer to eliminate
   // dual-buffer overlap.
-  ailego::BudgetedVector<uint64_t>().swap(block->data);
+  ailego::ConditionalBudgetedVector<uint64_t>(block->data.get_allocator())
+      .swap(block->data);
   block->kind =
       wide ? FilterBlockKind::kKeptSparse64 : FilterBlockKind::kKeptSparse32;
   block->count = 0;
@@ -245,11 +246,11 @@ size_t FilteredSparseLocalOrdinalAt(const FilterBlock &block,
 
 bool LocateBlockByOrdinal(const FilterBlockDir &dir, size_t ordinal,
                           size_t *out_page, size_t *out_block) {
-  const auto pit = std::upper_bound(
-      dir.pages.begin(), dir.pages.end(), ordinal,
-      [](size_t ord, const FilterBlockDir::Page &pg) {
-        return ord < pg.back().end_ordinal;
-      });
+  const auto pit =
+      std::upper_bound(dir.pages.begin(), dir.pages.end(), ordinal,
+                       [](size_t ord, const FilterBlockDir::Page &pg) {
+                         return ord < pg.back().end_ordinal;
+                       });
   if (pit == dir.pages.end()) {
     return false;
   }
@@ -266,11 +267,11 @@ bool LocateBlockByOrdinal(const FilterBlockDir &dir, size_t ordinal,
 
 const FilterBlock *FindBlockByRank(const FilterBlockDir &dir, size_t rank,
                                    size_t *prev_kept) {
-  const auto pit = std::upper_bound(
-      dir.pages.begin(), dir.pages.end(), rank,
-      [](size_t r, const FilterBlockDir::Page &pg) {
-        return r < pg.back().cumulative_kept;
-      });
+  const auto pit =
+      std::upper_bound(dir.pages.begin(), dir.pages.end(), rank,
+                       [](size_t r, const FilterBlockDir::Page &pg) {
+                         return r < pg.back().cumulative_kept;
+                       });
   if (pit == dir.pages.end()) {
     return nullptr;
   }
@@ -307,8 +308,8 @@ LocalRun RunAt(const FilterBlock &block, size_t index) {
 }
 
 void PushRun(FilterBlock *block, uint16_t start, uint16_t end_inc) {
-  const uint64_t packed = static_cast<uint64_t>(start) |
-                          (static_cast<uint64_t>(end_inc) << 16);
+  const uint64_t packed =
+      static_cast<uint64_t>(start) | (static_cast<uint64_t>(end_inc) << 16);
   const size_t idx = block->count;
   if (idx % 2 == 0) {
     block->data.push_back(packed);
@@ -332,7 +333,7 @@ size_t RunLowerBound(const FilterBlock &block, uint16_t local_target) {
   return lo;
 }
 
-void GrowSparseBuffer(ailego::BudgetedVector<uint64_t> *vec,
+void GrowSparseBuffer(ailego::ConditionalBudgetedVector<uint64_t> *vec,
                       size_t target_words) {
   if (target_words <= vec->capacity()) {
     return;
@@ -344,7 +345,7 @@ void GrowSparseBuffer(ailego::BudgetedVector<uint64_t> *vec,
   }
   // Free the existing sparse buffer before allocating the grown buffer so
   // tail-page growth has zero dual-buffer overlap.
-  ailego::BudgetedVector<uint64_t>().swap(*vec);
+  ailego::ConditionalBudgetedVector<uint64_t>(vec->get_allocator()).swap(*vec);
   vec->reserve(target_words);
   for (size_t i = 0; i < n; ++i) {
     vec->push_back(saved[i]);
@@ -374,11 +375,10 @@ struct DirGrowthSim {
   static size_t PageAllocBytes(size_t pages) {
     return pages == 0
                ? 0
-               : kBudgetAllocHeaderBytes +
-                     pages * sizeof(FilterBlockDir::Page);
+               : kBudgetAllocHeaderBytes + pages * sizeof(FilterBlockDir::Page);
   }
 
-  void StepBlock(size_t *live, size_t *dir_steady, size_t *peak) {
+  void step_block(size_t *live, size_t *dir_steady, size_t *peak) {
     if (pages_count == 0 || tail_size >= FilterBlockDir::kPageBlocks) {
       // FilterBlockDir::emplace_back() allocates a 1-slot Page first, then
       // moves it into pages (potentially doubling pages).
@@ -440,7 +440,7 @@ void CommitChunkFilter(MergedProviderIndexHolder::Source *source,
   size_t dir1_peak = 0;
   {
     DirGrowthSim sim(dir);
-    sim.StepBlock(&dir1_live, &dir1_steady, &dir1_peak);
+    sim.step_block(&dir1_live, &dir1_steady, &dir1_peak);
   }
   auto dir_steady_cost = [&](size_t actual_dir_steady,
                              size_t add_blocks) -> size_t {
@@ -453,8 +453,9 @@ void CommitChunkFilter(MergedProviderIndexHolder::Source *source,
   const size_t pool_cap = pool.capacity();
   const size_t pool_used = pool.used();
   const size_t available =
-      pool_cap == 0 ? kNoCandidate
-                    : (pool_cap > pool_used ? pool_cap - pool_used : 0);
+      (!dir.budgeted || pool_cap == 0)
+          ? kNoCandidate
+          : (pool_cap > pool_used ? pool_cap - pool_used : 0);
 
   // 1. kAllKept candidate (single contiguous kept run [run_begin, run_end)).
   const bool is_single_run = run_count == 1;
@@ -476,9 +477,8 @@ void CommitChunkFilter(MergedProviderIndexHolder::Source *source,
       // A run ending before chunk_end closes the tail and cannot coalesce with
       // subsequent sparse chunks, so account for one extra directory slot when
       // comparing against an open sparse tail page.
-      all_kept_cost =
-          dir_steady_cost(dir1_steady, 1) +
-          (run_end < chunk_end ? sizeof(FilterBlock) : 0);
+      all_kept_cost = dir_steady_cost(dir1_steady, 1) +
+                      (run_end < chunk_end ? sizeof(FilterBlock) : 0);
       all_kept_peak = dir1_peak;
       all_kept_steady = dir1_steady;
     }
@@ -510,9 +510,9 @@ void CommitChunkFilter(MergedProviderIndexHolder::Source *source,
     const auto &back = dir.back();
     const size_t old_cap_words = back.data.capacity();
     const size_t old_cap_bytes =
-        old_cap_words == 0 ? 0
-                           : kBudgetAllocHeaderBytes +
-                                 old_cap_words * sizeof(uint64_t);
+        old_cap_words == 0
+            ? 0
+            : kBudgetAllocHeaderBytes + old_cap_words * sizeof(uint64_t);
     FilterBlockKind target_kind = back.kind;
     bool can_use_tail = true;
     if (back.kind == FilterBlockKind::kKeptSparse16 &&
@@ -568,7 +568,7 @@ void CommitChunkFilter(MergedProviderIndexHolder::Source *source,
     size_t rem_sim = rem_kept;
     while (rem_sim > 0) {
       const size_t batch = std::min(kKeptSparse16Max, rem_sim);
-      sim.StepBlock(&sparse_live, &sparse_dir_steady, &kept_sparse_peak);
+      sim.step_block(&sparse_live, &sparse_dir_steady, &kept_sparse_peak);
       const size_t page_bytes =
           kBudgetAllocHeaderBytes +
           KeptSparseWordsForCount(FilterBlockKind::kKeptSparse16, batch) *
@@ -718,8 +718,7 @@ void CommitChunkFilter(MergedProviderIndexHolder::Source *source,
                                   : static_cast<size_t>(ailego_ctz64(inv));
           const uint16_t seg_start =
               static_cast<uint16_t>(w * kBitsPerWord + tz - first_kept);
-          const uint16_t seg_end =
-              static_cast<uint16_t>(seg_start + ones - 1);
+          const uint16_t seg_end = static_cast<uint16_t>(seg_start + ones - 1);
           if (in_run && seg_start == cur_end + 1) {
             cur_end = seg_end;
           } else {
@@ -836,8 +835,13 @@ void CommitChunkFilter(MergedProviderIndexHolder::Source *source,
 }
 
 int DecodeRow(const MergedProviderIndexHolder::Source &source, const void *data,
-              size_t row_bytes, ailego::BudgetedStringWorkspace &scratch) {
-  scratch.reserve(row_bytes);
+              size_t row_bytes, bool budgeted,
+              ailego::BudgetedStringWorkspace &scratch) {
+  if (budgeted) {
+    scratch.reserve(row_bytes);
+  } else {
+    scratch.value.reserve(row_bytes);
+  }
   scratch.value.clear();
   const int ret =
       source.quantizer
@@ -980,8 +984,8 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
     }
 
     if (source.need_revert) {
-      int ret =
-          DecodeRow(source, source_data, owner_->element_size(), reverted_);
+      int ret = DecodeRow(source, source_data, owner_->element_size(),
+                          owner_->budget_memory_, reverted_);
       if (ret != 0) return this->fail(ret, "Failed to revert source vector");
       source_data = reverted_.value.data();
     }
@@ -1194,10 +1198,17 @@ struct MergedProviderIndexHolder::OrdinalMap {
     }
   };
 
-  ailego::BudgetedVector<SourceSlice> sources;
-  ailego::BudgetedVector<uint32_t> keys32;
-  ailego::BudgetedVector<uint64_t> keys64;
-  ailego::BudgetedVector<size_t> kept_per_group;
+  explicit OrdinalMap(bool budgeted = true)
+      : sources(ailego::ConditionalBudgetedAllocator<SourceSlice>(budgeted)),
+        keys32(ailego::ConditionalBudgetedAllocator<uint32_t>(budgeted)),
+        keys64(ailego::ConditionalBudgetedAllocator<uint64_t>(budgeted)),
+        kept_per_group(ailego::ConditionalBudgetedAllocator<size_t>(budgeted)) {
+  }
+
+  ailego::ConditionalBudgetedVector<SourceSlice> sources;
+  ailego::ConditionalBudgetedVector<uint32_t> keys32;
+  ailego::ConditionalBudgetedVector<uint64_t> keys64;
+  ailego::ConditionalBudgetedVector<size_t> kept_per_group;
 
   size_t iterator_rank(const Source &source, size_t source_index, size_t rank,
                        GroupCache *cache = nullptr) const {
@@ -1217,9 +1228,8 @@ struct MergedProviderIndexHolder::OrdinalMap {
         case FilterBlockKind::kKeptSparse16:
         case FilterBlockKind::kKeptSparse32:
         case FilterBlockKind::kKeptSparse64:
-          return local_rank < blk->count
-                     ? KeptSparseOrdinalAt(*blk, local_rank)
-                     : source.iterated_count;
+          return local_rank < blk->count ? KeptSparseOrdinalAt(*blk, local_rank)
+                                         : source.iterated_count;
         case FilterBlockKind::kAllKept:
           return blk->begin_ordinal + local_rank < blk->end_ordinal
                      ? blk->begin_ordinal + local_rank
@@ -1352,8 +1362,8 @@ struct MergedProviderIndexHolder::OrdinalMap {
               break;
             }
             const size_t r_lo = std::max<size_t>(local_lo, run.start);
-            const size_t r_hi =
-                std::min<size_t>(local_hi, static_cast<size_t>(run.end_inc) + 1);
+            const size_t r_hi = std::min<size_t>(
+                local_hi, static_cast<size_t>(run.end_inc) + 1);
             const size_t avail = r_hi - r_lo;
             if (rank < avail) {
               return blk.begin_ordinal + r_lo + rank;
@@ -1366,8 +1376,7 @@ struct MergedProviderIndexHolder::OrdinalMap {
           const size_t local_lo = overlap_begin - blk.begin_ordinal;
           const size_t local_hi = overlap_end - blk.begin_ordinal;
           size_t word = local_lo / kBitsPerWord;
-          const size_t end_word =
-              (local_hi + kBitsPerWord - 1) / kBitsPerWord;
+          const size_t end_word = (local_hi + kBitsPerWord - 1) / kBitsPerWord;
           while (word < end_word && word < blk.data.size()) {
             uint64_t bits = blk.data[word];
             if (word == local_lo / kBitsPerWord) {
@@ -1424,7 +1433,7 @@ int MergedProviderIndexHolder::acquire_ordinal_map(
     return 0;
   }
   try {
-    auto map = std::make_shared<OrdinalMap>();
+    auto map = std::make_shared<OrdinalMap>(budget_memory_);
     const int ret = build_ordinal_map(*map, ordinal_map_built_);
     if (ret != 0 || canceled()) {
       const int error = ret != 0 ? ret : IndexError_Canceled;
@@ -1490,9 +1499,8 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map,
         // Compact sparse, all-kept, and small-run blocks already map
         // rank -> ordinal directly without allocating an extra table.
       } else {
-        const size_t num_groups =
-            source.iterated_count / kRankGroupSize +
-            (source.iterated_count % kRankGroupSize != 0);
+        const size_t num_groups = source.iterated_count / kRankGroupSize +
+                                  (source.iterated_count % kRankGroupSize != 0);
         // Pick the smaller representation now that the filtered count is known:
         // per-row keys (4 B or 8 B by actual key width) win under high filter
         // rates, group rank tables win under low filter rates.
@@ -1532,8 +1540,10 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map,
       // Release any capacity already allocated by either key buffer before
       // dropping optional per-row key slices for consecutive-key sources and
       // retrying with only mandatory non-consecutive-key slices.
-      ailego::BudgetedVector<uint32_t>().swap(map.keys32);
-      ailego::BudgetedVector<uint64_t>().swap(map.keys64);
+      ailego::ConditionalBudgetedVector<uint32_t>(map.keys32.get_allocator())
+          .swap(map.keys32);
+      ailego::ConditionalBudgetedVector<uint64_t>(map.keys64.get_allocator())
+          .swap(map.keys64);
       size_t required_keys32 = 0;
       size_t required_keys64 = 0;
       size_t req_source_begin = 0;
@@ -1878,13 +1888,11 @@ class MergedProviderIndexHolder::OrdinalReader final
     const size_t rank = ordinal - source_begin_;
     const uint64_t source_key =
         slice.use_keys
-            ? (slice.wide_keys
-                   ? map_->keys64[slice.key_offset + rank]
-                   : static_cast<uint64_t>(
-                         map_->keys32[slice.key_offset + rank]))
-            : source.first_key +
-                  map_->iterator_rank(source, source_index_, rank,
-                                      &group_cache_);
+            ? (slice.wide_keys ? map_->keys64[slice.key_offset + rank]
+                               : static_cast<uint64_t>(
+                                     map_->keys32[slice.key_offset + rank]))
+            : source.first_key + map_->iterator_rank(source, source_index_,
+                                                     rank, &group_cache_);
     const void *raw = nullptr;
     int ret = provider_->get_vector(source_key, block_);
     if (ret == IndexError_NotImplemented) {
@@ -1929,7 +1937,8 @@ class MergedProviderIndexHolder::OrdinalReader final
     source_index_ = it - sources.begin();
     source_begin_ = source_index_ ? sources[source_index_ - 1].output_end : 0;
     IndexProvider::Pointer provider;
-    if (const int ret = owner_->acquire_provider(source_index_, true, &provider);
+    if (const int ret =
+            owner_->acquire_provider(source_index_, true, &provider);
         ret != 0) {
       return ret;
     }
@@ -1999,8 +2008,10 @@ int MergedProviderIndexHolder::retain_stable_data(
       return IndexError_NotImplemented;
     }
   }
-  auto owners =
-      std::make_shared<ailego::BudgetedVector<std::shared_ptr<const void>>>();
+  auto owners = std::make_shared<
+      ailego::ConditionalBudgetedVector<std::shared_ptr<const void>>>(
+      ailego::ConditionalBudgetedAllocator<std::shared_ptr<const void>>(
+          budget_memory_));
   owners->reserve(sources_.size());
   for (size_t i = 0; i < sources_.size(); ++i) {
     if (canceled()) {
@@ -2057,15 +2068,20 @@ int MergedProviderIndexHolder::validate_stable_data(bool check_layout) {
 
 MergedProviderIndexHolder::MergedProviderIndexHolder(
     IndexQueryMeta output_meta, std::vector<Source> sources,
-    ailego::MemoryReservation source_memory, bool prefer_ordinal_reads)
+    ailego::MemoryReservation source_memory, bool prefer_ordinal_reads,
+    bool budget_memory)
     : output_meta_(output_meta),
       source_memory_(std::move(source_memory)),
-      prefer_ordinal_reads_(prefer_ordinal_reads) {
+      prefer_ordinal_reads_(prefer_ordinal_reads),
+      budget_memory_(budget_memory) {
   // Reducers reserve before constructing the directory; direct callers hand
   // over a caller-owned vector, whose capacity becomes ours at this boundary.
-  if (!source_memory_.bytes())
+  if (budget_memory_ && !source_memory_.bytes())
     source_memory_.add_array(sources.capacity(), sizeof(Source));
   sources_ = std::move(sources);
+  for (auto &source : sources_) {
+    source.filter_blocks.set_budgeted(budget_memory_);
+  }
 }
 
 int MergedProviderIndexHolder::init(const IndexFilter &filter,
@@ -2210,7 +2226,8 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
             return this->status();
           }
           if (source.need_revert) {
-            int ret = DecodeRow(source, source_data, element_size(), decoded);
+            int ret = DecodeRow(source, source_data, element_size(),
+                                budget_memory_, decoded);
             if (ret != 0) {
               LOG_ERROR("Failed to decode source vector, source=%zu ret=%d",
                         source_index, ret);

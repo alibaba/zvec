@@ -91,6 +91,63 @@ class BudgetedAllocator {
     auto *header = new (raw) Header{charge, creation};
     return reinterpret_cast<T *>(header + 1);
   }
+  T *allocate_unbudgeted(size_t n) {
+    if (n > max_size()) throw std::bad_alloc();
+    // NOLINTNEXTLINE(bugprone-sizeof-expression)
+    const size_t bytes = sizeof(Header) + n * sizeof(T);
+    void *raw = ::operator new(bytes, std::align_val_t{alignof(Header)});
+    auto *header = new (raw) Header{0, {}};
+    return reinterpret_cast<T *>(header + 1);
+  }
+};
+
+// Allocator that charges MemoryLimitPool only when enabled (e.g. BufferPool
+// build paths) and falls back to plain heap allocation when disabled (MMAP).
+template <typename T>
+class ConditionalBudgetedAllocator : public BudgetedAllocator<T> {
+ public:
+  using is_always_equal = std::false_type;
+  using propagate_on_container_copy_assignment = std::true_type;
+  using propagate_on_container_move_assignment = std::true_type;
+  using propagate_on_container_swap = std::true_type;
+
+  template <typename U>
+  // The allocator protocol requires this exact spelling.
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  struct rebind {
+    using other = ConditionalBudgetedAllocator<U>;
+  };
+
+  explicit ConditionalBudgetedAllocator(bool enabled = true) noexcept
+      : enabled_(enabled) {}
+  template <typename U>
+  ConditionalBudgetedAllocator(
+      const ConditionalBudgetedAllocator<U> &other) noexcept
+      : enabled_(other.enabled()) {}
+
+  bool enabled() const noexcept {
+    return enabled_;
+  }
+
+  T *allocate(size_t n) {
+    if (!enabled_) {
+      return this->allocate_unbudgeted(n);
+    }
+    return this->allocate_with_policy(
+        n, MemoryLimitPool::PendingAllocation::Kind::kWorkspace);
+  }
+
+  template <typename U>
+  bool operator==(const ConditionalBudgetedAllocator<U> &other) const noexcept {
+    return enabled_ == other.enabled();
+  }
+  template <typename U>
+  bool operator!=(const ConditionalBudgetedAllocator<U> &other) const noexcept {
+    return enabled_ != other.enabled();
+  }
+
+ private:
+  bool enabled_{true};
 };
 
 // Used when a synchronous path can proceed with already admitted buffers.

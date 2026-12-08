@@ -198,8 +198,7 @@ class HalfFloatHolder : public IndexHolder, public OrdinalAccessHolder {
                 : IndexHolder::Iterator::Pointer();
   }
 
-  int create_sequential_iterator(
-      IndexHolder::Iterator::Pointer *out) override {
+  int create_sequential_iterator(IndexHolder::Iterator::Pointer *out) override {
     if (!out) return IndexError_InvalidArgument;
     IndexHolder::Iterator::Pointer front_iter;
     const int ret = CreateHolderIterator(front_.get(), &front_iter);
@@ -211,10 +210,6 @@ class HalfFloatHolder : public IndexHolder, public OrdinalAccessHolder {
     } catch (const std::bad_alloc &) {
       return IndexError_NoMemory;
     }
-  }
-
-  bool reads_external_source() const override {
-    return HolderReadsExternalSource(front_.get());
   }
 
   int create_ordinal_reader(

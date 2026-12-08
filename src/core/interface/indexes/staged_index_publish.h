@@ -19,20 +19,17 @@
 
 namespace zvec::core_interface {
 
-// Returns true when target_path already resolves to an existing entry (or
-// cannot be probed cleanly, e.g. ELOOP/EACCES), in which case callers keep the
-// legacy in-memory build and in-place FileDumper overwrite path instead of
+// Returns true when target_path already resolves to an existing non-directory
+// entry (or cannot be probed cleanly, e.g. ELOOP/EACCES), in which case callers
+// keep the in-memory build and direct FileDumper overwrite path instead of
 // streaming external sources during dump().
 bool TargetPathExistsForOverwrite(const std::string &target_path);
 
-// Publish an index dump to target_path using baseline FileDumper::create()
-// semantics (preserving in-place overwrite, hard links, permissions, ACLs,
-// read-only parent directories, symlinks, and OS error reporting). On dump or
-// close failure (including sustained OOM), aborts and closes the dumper handle
-// without unlinking target_path by name, avoiding POSIX rollback TOCTOU races
-// against concurrently swapped files and allowing same-object retries.
+// Write an index dump to target_path via FileDumper::create(). On dump or close
+// failure (including OOM), aborts and closes the dumper handle without
+// unlinking target_path by name, allowing same-object retries.
 int PublishDumpedIndex(
-    const std::string &target_path, bool dump_reads_external_source,
+    const std::string &target_path,
     const std::function<int(const core::IndexDumper::Pointer &)>
         &write_contents);
 

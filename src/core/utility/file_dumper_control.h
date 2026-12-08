@@ -13,25 +13,15 @@
 // limitations under the License.
 #pragma once
 
-#include <string>
-#include <zvec/ailego/io/file.h>
-
 namespace zvec {
 namespace core {
 
 // Internal capability for file-backed dumpers; does not change the public
-// IndexDumper ABI. Allows publishers to create a new file exclusively, record
-// its handle identity before writing the header, and abort/close the handle on
-// error or exception without invoking IndexPacker::finish() (which allocates).
+// IndexDumper ABI. Allows closing the file handle on error or exception
+// without invoking IndexPacker::finish() (which allocates).
 class AbortableFileDumper {
  public:
   virtual ~AbortableFileDumper() = default;
-
-  // Create a new file exclusively at path, record its handle identity into
-  // created_identity immediately upon opening (before writing the index
-  // header), and initialize the index package header.
-  virtual int create_exclusive(const std::string &path,
-                               ailego::File::Identity *created_identity) = 0;
 
   // Close the file handle and reset packer state without packing or allocating
   // memory. Safe during stack unwinding under sustained OOM.

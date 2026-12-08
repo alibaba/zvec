@@ -199,11 +199,17 @@ int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
   if (!is_open_ || is_read_only_ || indexes.empty() || is_sparse_ ||
       !storage_options_.create_new ||
       storage_options_.type != StorageOptions::StorageType::kMMAP ||
-      get_doc_count() != 0 || param_.use_external_vector || param_.provider ||
+      param_.use_external_vector || param_.provider ||
       param_.use_contiguous_memory || !turbo_quantizer_ ||
       proxima_index_meta_.quantizer_name() != "Fp32Quantizer") {
     return Index::merge(indexes, filter, options);
   }
+
+  auto target_provider = create_index_provider();
+  if (!target_provider) return core::IndexError_Runtime;
+  const bool target_is_empty = target_provider->count() == 0;
+  target_provider.reset();
+  if (!target_is_empty) return Index::merge(indexes, filter, options);
   if (options.write_concurrency == 0 ||
       (options.pool && options.pool->count() == 0)) {
     return core::IndexError_InvalidArgument;

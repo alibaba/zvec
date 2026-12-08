@@ -57,10 +57,10 @@ class MixedStreamerReducer : public IndexStreamerReducer,
       const std::shared_ptr<zvec::turbo::Quantizer> &quantizer =
           nullptr) override;
   // feed_streamer
-  int feed_streamer_with_reformer(
-      IndexStreamer::Pointer streamer, const IndexReformer::Pointer reformer,
-      const std::shared_ptr<zvec::turbo::Quantizer> &quantizer =
-          nullptr) override;
+  int feed_streamer_with_reformer(IndexStreamer::Pointer streamer,
+                                  const IndexReformer::Pointer reformer,
+                                  const std::shared_ptr<zvec::turbo::Quantizer>
+                                      &quantizer = nullptr) override;
   int feed_streamer_with_reformer_session(
       IndexStreamer::Pointer streamer, const IndexReformer::Pointer &reformer,
       const std::shared_ptr<zvec::turbo::Quantizer> &quantizer,

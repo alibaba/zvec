@@ -87,7 +87,7 @@ bool TargetPathExistsForOverwrite(const std::string &target_path) {
 }
 
 int PublishDumpedIndex(
-    const std::string &target_path, bool /*dump_reads_external_source*/,
+    const std::string &target_path,
     const std::function<int(const core::IndexDumper::Pointer &)>
         &write_contents) try {
   if (target_path.empty() || !write_contents) {

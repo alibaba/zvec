@@ -60,13 +60,17 @@ class MergedProviderIndexHolder final : public IndexHolder,
 
     struct FilterBlock {
       enum class Kind : uint8_t {
-        kKeptSparse16 = 0,    // packed uint16_t offsets from begin_ordinal (4/word)
+        kKeptSparse16 =
+            0,  // packed uint16_t offsets from begin_ordinal (4/word)
         kKeptSparse32 = 1,    // packed uint32_t global ordinals (2/word)
         kKeptSparse64 = 2,    // uint64_t global ordinals (1/word)
         kAllKept = 3,         // [begin_ordinal, end_ordinal) all kept (0 B)
-        kFilteredSparse = 4,  // [begin_ordinal, end_ordinal); packed uint16_t filtered offsets
-        kBitmap = 5,          // [begin_ordinal, end_ordinal); word-trimmed bitmap (1 = kept)
-        kRunSparse = 6,       // [begin_ordinal, end_ordinal); packed (uint16_t start, end_inc) runs
+        kFilteredSparse = 4,  // [begin_ordinal, end_ordinal); packed uint16_t
+                              // filtered offsets
+        kBitmap =
+            5,  // [begin_ordinal, end_ordinal); word-trimmed bitmap (1 = kept)
+        kRunSparse = 6,  // [begin_ordinal, end_ordinal); packed (uint16_t
+                         // start, end_inc) runs
       };
 
       size_t begin_ordinal{0};
@@ -74,11 +78,12 @@ class MergedProviderIndexHolder final : public IndexHolder,
       // Inclusive running count of kept rows across blocks [0..this].
       size_t cumulative_kept{0};
       // Payload layout depends on kind (empty for kAllKept).
-      ailego::BudgetedVector<uint64_t> data{};
+      ailego::ConditionalBudgetedVector<uint64_t> data{};
       uint16_t count{0};
       Kind kind{Kind::kKeptSparse16};
 
-      FilterBlock() = default;
+      explicit FilterBlock(bool budgeted = true)
+          : data(ailego::ConditionalBudgetedAllocator<uint64_t>(budgeted)) {}
       FilterBlock(const FilterBlock &) = default;
       FilterBlock &operator=(const FilterBlock &) = default;
       FilterBlock(FilterBlock &&) noexcept = default;
@@ -90,11 +95,18 @@ class MergedProviderIndexHolder final : public IndexHolder,
     // reallocation spike during filter planning.
     struct FilterBlockDir {
       static constexpr size_t kPageBlocks = 8;
-      using Page = ailego::BudgetedVector<FilterBlock>;
+      using Page = ailego::ConditionalBudgetedVector<FilterBlock>;
 
-      ailego::BudgetedVector<Page> pages{};
+      bool budgeted{true};
+      ailego::ConditionalBudgetedVector<Page> pages{};
       size_t total_blocks{0};
 
+      void set_budgeted(bool enabled) {
+        budgeted = enabled;
+        pages = ailego::ConditionalBudgetedVector<Page>(
+            ailego::ConditionalBudgetedAllocator<Page>(enabled));
+        total_blocks = 0;
+      }
       bool empty() const {
         return total_blocks == 0;
       }
@@ -123,12 +135,13 @@ class MergedProviderIndexHolder final : public IndexHolder,
 
       FilterBlock &emplace_back() {
         if (pages.empty() || pages.back().size() >= kPageBlocks) {
-          Page new_page;
+          Page new_page{
+              ailego::ConditionalBudgetedAllocator<FilterBlock>(budgeted)};
           // Reserve explicitly so capacity growth is identical across all C++
           // standard libraries (MSVC 1.5x vs libstdc++/libc++ 2x) and matches
           // CommitChunkFilter's peak estimator byte-for-byte.
           new_page.reserve(1);
-          new_page.emplace_back();
+          new_page.emplace_back(budgeted);
           if (pages.size() == pages.capacity()) {
             pages.reserve(NextPagesCapacity(pages.capacity()));
           }
@@ -140,7 +153,7 @@ class MergedProviderIndexHolder final : public IndexHolder,
         if (tail.size() == tail.capacity()) {
           tail.reserve(NextPageCapacity(tail.capacity()));
         }
-        auto &block = tail.emplace_back();
+        auto &block = tail.emplace_back(budgeted);
         ++total_blocks;
         return block;
       }
@@ -178,7 +191,8 @@ class MergedProviderIndexHolder final : public IndexHolder,
   MergedProviderIndexHolder(IndexQueryMeta output_meta,
                             std::vector<Source> sources,
                             ailego::MemoryReservation source_memory = {},
-                            bool prefer_ordinal_reads = false);
+                            bool prefer_ordinal_reads = false,
+                            bool budget_memory = true);
 
   //! Scan source keys once, cache the filter decisions and calculate count.
   int init(const IndexFilter &filter, std::atomic<bool> *stop_flag = nullptr);
@@ -189,15 +203,14 @@ class MergedProviderIndexHolder final : public IndexHolder,
   size_t element_size() const override;
   bool multipass() const override;
   IndexHolder::Iterator::Pointer create_iterator() override;
-  int create_sequential_iterator(
-      IndexHolder::Iterator::Pointer *iter) override;
-  bool reads_external_source() const override {
-    return true;
-  }
+  int create_sequential_iterator(IndexHolder::Iterator::Pointer *iter) override;
   int create_ordinal_reader(
       OrdinalAccessHolder::Reader::Pointer *reader) override;
   int retain_stable_data(std::shared_ptr<const void> *lifetime) override;
   int validate_stable_data(bool check_layout = true) override;
+  bool budget_borrowed_tables() const override {
+    return budget_memory_;
+  }
 
   size_t filtered_count() const;
   int status() const;
@@ -232,6 +245,7 @@ class MergedProviderIndexHolder final : public IndexHolder,
   bool has_filter_{false};
   bool initialized_{false};
   bool prefer_ordinal_reads_{false};
+  bool budget_memory_{true};
   std::mutex ordinal_mutex_;
   // Weak reference lets concurrent live readers share one OrdinalMap while
   // releasing the key table as soon as the last reader is destroyed.

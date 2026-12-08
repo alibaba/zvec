@@ -140,8 +140,7 @@ class IntegerQuantizerConverterHolder : public IndexHolder,
                 : IndexHolder::Iterator::Pointer();
   }
 
-  int create_sequential_iterator(
-      IndexHolder::Iterator::Pointer *out) override {
+  int create_sequential_iterator(IndexHolder::Iterator::Pointer *out) override {
     if (!out) return IndexError_InvalidArgument;
     IndexHolder::Iterator::Pointer iter;
     const int ret = CreateHolderIterator(front_.get(), &iter);
@@ -153,10 +152,6 @@ class IntegerQuantizerConverterHolder : public IndexHolder,
     } catch (const std::bad_alloc &) {
       return IndexError_NoMemory;
     }
-  }
-
-  bool reads_external_source() const override {
-    return HolderReadsExternalSource(front_.get());
   }
 
  private:
@@ -680,10 +675,6 @@ class IntegerStreamingConverter : public IndexConverter {
       } catch (const std::bad_alloc &) {
         return IndexError_NoMemory;
       }
-    }
-
-    bool reads_external_source() const override {
-      return HolderReadsExternalSource(front_.get());
     }
 
    private:

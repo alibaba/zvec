@@ -65,10 +65,6 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
   //! Dump index into file system
   int dump(const IndexDumper::Pointer &dumper) override;
 
-  bool dump_reads_external_source() const override {
-    return state_ == BUILT && dump_reads_external_source_;
-  }
-
   void release_deferred_dump_cache() override {
     source_reader_.reset();
   }
@@ -131,8 +127,13 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
 
     //! Constructor
     RandomAccessIndexHolder(const IndexMeta &meta,
-                            std::shared_ptr<const void> lifetime = {})
+                            std::shared_ptr<const void> lifetime = {},
+                            bool budget_borrowed = false)
         : features_(std::make_shared<CompactIndexFeatures>(meta)),
+          borrowed_keys_(
+              ailego::ConditionalBudgetedAllocator<uint64_t>(budget_borrowed)),
+          vectors_(ailego::ConditionalBudgetedAllocator<const void *>(
+              budget_borrowed)),
           lifetime_(std::move(lifetime)) {}
 
     //! Retrieve count of elements in holder (-1 indicates unknown)
@@ -178,8 +179,12 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
         return 0;
       } catch (const std::bad_alloc &) {
         if (lifetime_) {
-          ailego::BudgetedVector<const void *>().swap(vectors_);
-          ailego::BudgetedVector<uint64_t>().swap(borrowed_keys_);
+          ailego::ConditionalBudgetedVector<const void *>(
+              vectors_.get_allocator())
+              .swap(vectors_);
+          ailego::ConditionalBudgetedVector<uint64_t>(
+              borrowed_keys_.get_allocator())
+              .swap(borrowed_keys_);
         }
         return IndexError_NoMemory;
       }
@@ -233,10 +238,11 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
     //! Members
     CompactIndexFeatures::Pointer features_{};
     std::vector<uint64_t> keys_{};
-    // Charge borrowed pointer/key tables to MemoryLimitPool on the legal
-    // retain_stable_data() path so borrowing never bypasses the pool budget.
-    ailego::BudgetedVector<uint64_t> borrowed_keys_{};
-    ailego::BudgetedVector<const void *> vectors_{};
+    // Charge borrowed pointer/key tables to MemoryLimitPool only when the input
+    // holder carries a BufferPool budget policy; plain MMAP builds allocate
+    // unbudgeted heap storage matching baseline behavior.
+    ailego::ConditionalBudgetedVector<uint64_t> borrowed_keys_{};
+    ailego::ConditionalBudgetedVector<const void *> vectors_{};
     // Keep borrowed addresses valid through quantizer training and repeat
     // dumps.
     std::shared_ptr<const void> lifetime_{};
@@ -386,7 +392,6 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
   bool cluster_auto_tuning_{false};
   bool store_original_features_{false};
   bool quantize_by_centroid_{false};
-  bool dump_reads_external_source_{false};
 };
 
 }  // namespace core

@@ -117,19 +117,12 @@ File::Identity File::IdentifyPath(const std::string &path) {
           true};
 }
 
-bool File::DeleteIfSameNative(const char *path,
-                              const Identity &identity) noexcept {
-  if (!path || !identity.valid) return false;
-  struct stat st {};
-  if (::lstat(path, &st) != 0) return errno == ENOENT;
-  const Identity current{static_cast<uint64_t>(st.st_dev),
-                         static_cast<uint64_t>(st.st_ino), true};
-  if (!(current == identity)) return true;
-  return ::unlink(path) == 0 || errno == ENOENT;
-}
-
 bool File::DeleteIfSame(const std::string &path, const Identity &identity) {
-  return DeleteIfSameNative(path.c_str(), identity);
+  if (!identity.valid) return false;
+  const auto current = IdentifyPath(path);
+  if (!current.valid) return errno == ENOENT;
+  if (!(current == identity)) return true;
+  return ::unlink(path.c_str()) == 0 || errno == ENOENT;
 }
 
 static inline int OpenSafely(const char *path, int flags) {
@@ -694,11 +687,12 @@ File::Identity File::IdentifyPath(const std::string &path) {
   return identity;
 }
 
-bool File::DeleteIfSameNative(const wchar_t *wpath,
-                              const Identity &identity) noexcept {
-  if (!wpath || !identity.valid) return false;
+bool File::DeleteIfSame(const std::string &path, const Identity &identity) {
+  if (!identity.valid) return false;
+  const auto wpath = FileHelper::Utf8ToWide(path);
+  if (!Utf8PathOk(path.c_str(), wpath)) return false;
   const HANDLE handle = ::CreateFileW(
-      wpath, DELETE | FILE_READ_ATTRIBUTES,
+      wpath.c_str(), DELETE | FILE_READ_ATTRIBUTES,
       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
       OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   if (handle == INVALID_HANDLE_VALUE) {
@@ -714,13 +708,6 @@ bool File::DeleteIfSameNative(const wchar_t *wpath,
   }
   ::CloseHandle(handle);
   return ok;
-}
-
-bool File::DeleteIfSame(const std::string &path, const Identity &identity) {
-  if (!identity.valid) return false;
-  const auto wpath = FileHelper::Utf8ToWide(path);
-  if (!Utf8PathOk(path.c_str(), wpath)) return false;
-  return DeleteIfSameNative(wpath.c_str(), identity);
 }
 
 //! Open a local file

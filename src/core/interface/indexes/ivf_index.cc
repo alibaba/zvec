@@ -392,11 +392,8 @@ int IVFIndex::reset_builder() {
 
 int IVFIndex::dump_and_open() {
   if (build_stage_ == BuildStage::kBuilt) {
-    const bool dump_reads_external =
-        core::BuilderDumpReadsExternalSource(builder_.get());
     int ret = PublishDumpedIndex(
-        file_path_, dump_reads_external,
-        [&](const core::IndexDumper::Pointer &dumper) -> int {
+        file_path_, [&](const core::IndexDumper::Pointer &dumper) -> int {
           int dump_ret = builder_->dump(dumper);
           if (const int status =
                   buffered_input_ ? buffered_input_->status() : 0;
@@ -419,7 +416,7 @@ int IVFIndex::dump_and_open() {
     }
 
     // The new index is now published on disk. Advance to kDumped and release
-    // the build state and staged input ownership chain before opening the
+    // the build state and build input ownership chain before opening the
     // published output so buffer-pool cache admission sees the freed budget.
     dumped_doc_count_ = static_cast<uint32_t>(builder_->stats().dumped_count());
     build_stage_ = BuildStage::kDumped;
@@ -557,7 +554,8 @@ int IVFIndex::_prepare_for_search(
 }
 
 int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
-                    const IndexFilter &filter, const MergeOptions &options) try {
+                    const IndexFilter &filter,
+                    const MergeOptions &options) try {
   if (indexes.empty()) {
     return 0;
   }

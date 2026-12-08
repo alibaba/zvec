@@ -234,8 +234,8 @@ TEST(DiskAnnBuildMemory, FailedOpenRetriesWithoutRebuildingOrRedumping) {
                           .build();
     auto other = IndexFactory::CreateAndInitIndex(*flat_param);
     ASSERT_NE(nullptr, other);
-    ASSERT_EQ(0, other->open(other_path,
-                             {StorageOptions::StorageType::kMMAP, true}));
+    ASSERT_EQ(
+        0, other->open(other_path, {StorageOptions::StorageType::kMMAP, true}));
     auto sample = values(0);
     ASSERT_EQ(0, other->add(VectorData{DenseVector{sample.data()}}, 0));
     EXPECT_EQ(core::IndexError_Unsupported, target->merge({other}, {}));
@@ -659,8 +659,9 @@ TEST(DiskAnnBuildMemory,
     EXPECT_EQ(used_before_dump, pool.used());
 
     // 2. Under tight budget (< 2048 B), rebuilding OrdinalMap hits NoMemory and
-    //    DiskAnnEntity::dump() falls back to MergedProviderIndexHolder::Iterator.
-    //    An unmodified source must still dump cleanly.
+    //    DiskAnnEntity::dump() falls back to
+    //    MergedProviderIndexHolder::Iterator. An unmodified source must still
+    //    dump cleanly.
     const std::string out_path =
         "diskann_fallback_reorder_" + std::to_string(dim);
     test_util::RemoveTestFiles(out_path);

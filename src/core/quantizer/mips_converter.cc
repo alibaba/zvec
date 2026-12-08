@@ -190,8 +190,7 @@ class MipsConverterHolder : public IndexHolder,
                 : IndexHolder::Iterator::Pointer();
   }
 
-  int create_sequential_iterator(
-      IndexHolder::Iterator::Pointer *out) override {
+  int create_sequential_iterator(IndexHolder::Iterator::Pointer *out) override {
     if (!out) return IndexError_InvalidArgument;
     IndexHolder::Iterator::Pointer iter;
     const int ret = CreateHolderIterator(front_.get(), &iter);
@@ -203,10 +202,6 @@ class MipsConverterHolder : public IndexHolder,
     } catch (const std::bad_alloc &) {
       return IndexError_NoMemory;
     }
-  }
-
-  bool reads_external_source() const override {
-    return HolderReadsExternalSource(front_.get());
   }
 
  public:
@@ -350,8 +345,7 @@ class MipsConverterForcedHalfHolder : public IndexHolder,
                 : IndexHolder::Iterator::Pointer();
   }
 
-  int create_sequential_iterator(
-      IndexHolder::Iterator::Pointer *out) override {
+  int create_sequential_iterator(IndexHolder::Iterator::Pointer *out) override {
     if (!out) return IndexError_InvalidArgument;
     IndexHolder::Iterator::Pointer iter;
     const int ret = CreateHolderIterator(front_.get(), &iter);
@@ -363,10 +357,6 @@ class MipsConverterForcedHalfHolder : public IndexHolder,
     } catch (const std::bad_alloc &) {
       return IndexError_NoMemory;
     }
-  }
-
-  bool reads_external_source() const override {
-    return HolderReadsExternalSource(front_.get());
   }
 
  public:
@@ -510,8 +500,7 @@ class MipsConverterHalfHolder : public IndexHolder,
                 : IndexHolder::Iterator::Pointer();
   }
 
-  int create_sequential_iterator(
-      IndexHolder::Iterator::Pointer *out) override {
+  int create_sequential_iterator(IndexHolder::Iterator::Pointer *out) override {
     if (!out) return IndexError_InvalidArgument;
     IndexHolder::Iterator::Pointer iter;
     const int ret = CreateHolderIterator(front_.get(), &iter);
@@ -523,10 +512,6 @@ class MipsConverterHalfHolder : public IndexHolder,
     } catch (const std::bad_alloc &) {
       return IndexError_NoMemory;
     }
-  }
-
-  bool reads_external_source() const override {
-    return HolderReadsExternalSource(front_.get());
   }
 
  public:

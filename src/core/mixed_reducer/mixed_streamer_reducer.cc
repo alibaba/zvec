@@ -41,9 +41,9 @@ struct SnapshotMemoryOwner {
 
 // Budgeted owned multi-pass snapshot for builders that must not read external
 // sources during dump() (e.g. overwriting an existing target file). Inherits
-// SnapshotMemoryOwner first so memory_ is released only after features_ is freed,
-// and implements StableVectorHolder so IVFBuilder borrows vectors without a
-// second copy.
+// SnapshotMemoryOwner first so memory_ is released only after features_ is
+// freed, and implements StableVectorHolder so IVFBuilder borrows vectors
+// without a second copy.
 template <IndexMeta::DataType DT>
 class BudgetedStableMultiPassHolder
     : private SnapshotMemoryOwner,
@@ -60,8 +60,12 @@ class BudgetedStableMultiPassHolder
     if (count > 0 && per_row > std::numeric_limits<size_t>::max() / count) {
       throw std::bad_alloc();
     }
-    memory_.add_for_allocation(count * per_row,
-                               [&] { this->reserve(count); });
+    budget_memory_ = true;
+    memory_.add_for_allocation(count * per_row, [&] { this->reserve(count); });
+  }
+
+  bool budget_borrowed_tables() const override {
+    return budget_memory_;
   }
 
   int retain_stable_data(std::shared_ptr<const void> *lifetime) override {
@@ -71,6 +75,9 @@ class BudgetedStableMultiPassHolder
     *lifetime = std::move(owner);
     return 0;
   }
+
+ private:
+  bool budget_memory_{false};
 };
 
 template <IndexMeta::DataType DT, typename T>
@@ -731,6 +738,10 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
   const bool reads_during_dump =
       allow_deferred_dump && (target_builder_->name() == "IVFBuilder" ||
                               target_builder_->name() == "DiskAnnBuilder");
+  const bool budget_build_input =
+      (!params_.has(PARAM_MIXED_STREAMER_REDUCER_BUDGET_BUILD_INPUT) ||
+       params_.get_as_bool(PARAM_MIXED_STREAMER_REDUCER_BUDGET_BUILD_INPUT)) &&
+      ailego::MemoryLimitPool::get_instance().capacity() != 0;
   const bool prefer_ordinal_input =
       reads_during_dump &&
       params_.get_as_bool(PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT) &&
@@ -741,8 +752,10 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
           PARAM_MIXED_STREAMER_REDUCER_BUDGET_MATERIALIZED_INPUT) &&
       ailego::MemoryLimitPool::get_instance().capacity() != 0;
   ailego::MemoryReservation source_memory;
-  source_memory.add_array(streamers_.size(),
-                          sizeof(MergedProviderIndexHolder::Source));
+  if (budget_build_input) {
+    source_memory.add_array(streamers_.size(),
+                            sizeof(MergedProviderIndexHolder::Source));
+  }
   std::vector<MergedProviderIndexHolder::Source> sources;
   sources.reserve(streamers_.size());
 
@@ -773,7 +786,7 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
 
   auto holder = std::make_shared<MergedProviderIndexHolder>(
       original_query_meta_, std::move(sources), std::move(source_memory),
-      prefer_ordinal_input);
+      prefer_ordinal_input, budget_build_input);
   int ret = holder->init(filter, stop_flag_);
   if (ret != 0) {
     LOG_ERROR("Failed to initialize merged provider holder, ret=%d", ret);

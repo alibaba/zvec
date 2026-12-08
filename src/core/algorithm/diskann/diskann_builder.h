@@ -17,14 +17,13 @@
 #include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/core/framework/index_builder.h>
 #include <zvec/core/framework/index_factory.h>
-#include "utility/ordinal_access_holder.h"
 #include "diskann_algorithm.h"
 #include "diskann_builder_entity.h"
 
 namespace zvec {
 namespace core {
 
-class DiskAnnBuilder : public IndexBuilder, public DeferredDumpBuilder {
+class DiskAnnBuilder : public IndexBuilder {
  public:
   //! Constructor
   DiskAnnBuilder() = default;
@@ -55,11 +54,6 @@ class DiskAnnBuilder : public IndexBuilder, public DeferredDumpBuilder {
 
   //! Dump index into storage
   int dump(const IndexDumper::Pointer &dumper) override;
-
-  bool dump_reads_external_source() const override {
-    return state_ == BUILD_STATE_BUILT &&
-           HolderReadsExternalSource(holder_.get());
-  }
 
   //! Retrieve statistics
   const Stats &stats() const override {

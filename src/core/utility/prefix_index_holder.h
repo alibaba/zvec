@@ -55,14 +55,18 @@ class PrefixIndexHolder : public IndexHolder,
                   : IndexError_NotImplemented;
   }
 
+  bool budget_borrowed_tables() const override {
+    auto *stable = dynamic_cast<const StableVectorHolder *>(source_.get());
+    return stable != nullptr && stable->budget_borrowed_tables();
+  }
+
   IndexHolder::Iterator::Pointer create_iterator() override {
     auto iter = source_->create_iterator();
     if (!iter) return nullptr;
     return std::make_unique<Iterator>(source_, std::move(iter), count_);
   }
 
-  int create_sequential_iterator(
-      IndexHolder::Iterator::Pointer *out) override {
+  int create_sequential_iterator(IndexHolder::Iterator::Pointer *out) override {
     if (!out) return IndexError_InvalidArgument;
     IndexHolder::Iterator::Pointer iter;
     const int ret = CreateHolderIterator(source_.get(), &iter);
@@ -73,10 +77,6 @@ class PrefixIndexHolder : public IndexHolder,
     } catch (const std::bad_alloc &) {
       return IndexError_NoMemory;
     }
-  }
-
-  bool reads_external_source() const override {
-    return HolderReadsExternalSource(source_.get());
   }
 
  private:

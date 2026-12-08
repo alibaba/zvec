@@ -144,9 +144,8 @@ class TemporaryBufferStorage {
     }
     std::filesystem::create_directories(parent, error);
     if (error) {
-      if (directory_unwritable &&
-          (error == std::errc::permission_denied ||
-           error == std::errc::read_only_file_system)) {
+      if (directory_unwritable && (error == std::errc::permission_denied ||
+                                   error == std::errc::read_only_file_system)) {
         *directory_unwritable = true;
       }
       return IndexError_OpenFile;
@@ -236,7 +235,8 @@ class TemporaryBufferStorage {
                 0 &&
             S_ISDIR(dir_st.st_mode)) {
           const mode_t desired = (dir_st.st_mode & S_ISGID) | S_IRWXU;
-          dir_chmod_ok = (::fchmodat(parent_fd_, name.c_str(), desired, 0) == 0);
+          dir_chmod_ok =
+              (::fchmodat(parent_fd_, name.c_str(), desired, 0) == 0);
         }
       }
       if (!dir_chmod_ok) {

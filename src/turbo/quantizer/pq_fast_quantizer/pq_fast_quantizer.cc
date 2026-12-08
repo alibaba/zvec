@@ -25,8 +25,8 @@
 #include <turbo/norm/normalizer.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_threads.h>
-#include "core/utility/ordinal_access_holder.h"
 #include "common/fast_scan_common.h"
+#include "core/utility/ordinal_access_holder.h"
 
 namespace zvec {
 namespace turbo {

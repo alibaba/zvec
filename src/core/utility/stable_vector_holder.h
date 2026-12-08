@@ -37,6 +37,13 @@ class StableVectorHolder {
   virtual int validate_stable_data(bool /*check_layout*/ = true) {
     return 0;
   }
+
+  // True when temporary borrow tables (pointer/key tables) built from this
+  // holder should be charged against MemoryLimitPool (BufferPool builds).
+  // Plain MMAP builds return false so they preserve baseline heap allocation.
+  virtual bool budget_borrowed_tables() const {
+    return true;
+  }
 };
 
 }  // namespace core

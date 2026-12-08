@@ -155,7 +155,7 @@ int DiskAnnIndex::open(const std::string &file_path,
     LOG_ERROR("Unsupported storage type");
     return core::IndexError_Unsupported;
   }
-  std::shared_ptr<std::atomic<bool>> next_session;
+  std::shared_ptr<std::atomic<bool> > next_session;
   if (const int session_ret = allocate_open_session(&next_session);
       session_ret != 0) {
     return session_ret;
@@ -352,11 +352,8 @@ int DiskAnnIndex::reset_builder() {
 
 int DiskAnnIndex::dump_and_open() {
   if (build_stage_ == BuildStage::kBuilt) {
-    const bool dump_reads_external =
-        core::BuilderDumpReadsExternalSource(builder_.get());
     int ret = PublishDumpedIndex(
-        file_path_, dump_reads_external,
-        [&](const core::IndexDumper::Pointer &dumper) -> int {
+        file_path_, [&](const core::IndexDumper::Pointer &dumper) -> int {
           int dump_ret = builder_->dump(dumper);
           const int read_status =
               buffered_input_ ? buffered_input_->status() : 0;
@@ -370,7 +367,7 @@ int DiskAnnIndex::dump_and_open() {
         });
     if (ret != 0) return ret;
     // The new index is now published on disk. Advance to kDumped and release
-    // the build state and staged input ownership chain before opening the
+    // the build state and build input ownership chain before opening the
     // published output so buffer-pool cache admission sees the freed budget.
     dumped_doc_count_ = static_cast<uint32_t>(builder_->stats().dumped_count());
     build_stage_ = BuildStage::kDumped;
