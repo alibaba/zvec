@@ -511,24 +511,39 @@ TEST_F(FlatBuilderTest, ReadOnlyKeyMapUsesBufferPoolBudget) {
     EXPECT_EQ(nullptr, searcher->create_provider());
   }
 
-  size_t mapped_hash_bytes;
   {
     auto mapped = IndexFactory::CreateStorage("MMapFileReadStorage");
     ASSERT_NE(nullptr, mapped);
     ASSERT_EQ(0, mapped->open(path, false));
     const size_t before = pool.external_used();
     ASSERT_EQ(0, searcher->load(mapped, nullptr));
-    mapped_hash_bytes = pool.external_used() - before;
+    // MMapFileReadStorage keeps its plain heap key map and must not charge
+    // Buffer Pool budget.
+    EXPECT_EQ(0u, pool.external_used() - before);
     ASSERT_EQ(0, searcher->unload());
     ASSERT_EQ(0, mapped->close());
+  }
+
+  size_t expected_hash_bytes = 0;
+  {
+    using BudgetedMap = std::unordered_map<
+        uint64_t, uint32_t, std::hash<uint64_t>, std::equal_to<uint64_t>,
+        zvec::ailego::BudgetedAllocator<std::pair<const uint64_t, uint32_t>>>;
+    const size_t before_map = pool.external_used();
+    BudgetedMap ref_map;
+    ref_map.reserve(kRows);
+    for (uint32_t i = 0; i < kRows; ++i) {
+      ref_map.insert_or_assign(i + 1 == kRows ? kDuplicateKey : i, i);
+    }
+    expected_hash_bytes = pool.external_used() - before_map;
   }
 
   const size_t before = pool.external_used();
   ASSERT_EQ(0, searcher->load(storage, nullptr));
   EXPECT_GE(pool.external_used(), before + 2 * key_bytes);
-  // The buffered searcher retains a key segment handle and the same hash as
-  // the mapped one. It should not retain a copy of the entire key segment.
-  EXPECT_LT(pool.external_used() - before, mapped_hash_bytes + key_bytes / 2);
+  // The buffered searcher retains a key segment handle and its budgeted hash
+  // map. It should not retain a copy of the entire key segment.
+  EXPECT_LT(pool.external_used() - before, expected_hash_bytes + key_bytes / 2);
   auto provider = searcher->create_provider();
   ASSERT_NE(nullptr, provider);
   IndexStorage::MemoryBlock block;

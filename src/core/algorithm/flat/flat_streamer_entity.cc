@@ -483,7 +483,41 @@ int FlatStreamerEntity::open(IndexStorage::Pointer storage,
   // segments_[0] store the meta information of the linear list
   ailego_assert_with(segments_.size() == 0, "Invalid Size");
 
-  if (const auto pool = storage->vec_buffer_pool(); pool && pool->writable()) {
+  const auto pool = storage->vec_buffer_pool();
+  use_pool_budget_ = pool != nullptr;
+  bool opened = false;
+  const auto cleanup_on_failure = ailego::ScopeGuard::Make([&] {
+    if (opened) return;
+    decltype(segments_)(
+        ailego::ConditionalBudgetedAllocator<IndexStorage::Segment::Pointer>(
+            false))
+        .swap(segments_);
+    decltype(segment_first_id_)(
+        ailego::ConditionalBudgetedAllocator<uint64_t>(false))
+        .swap(segment_first_id_);
+    decltype(id_key_vector_)(
+        ailego::ConditionalBudgetedAllocator<uint64_t>(false))
+        .swap(id_key_vector_);
+    overwrite_state_.reset();
+    key_info_map_.reset();
+    scratch_key_map_.reset();
+    non_positional_key_counts_.set_budgeted(false);
+    non_positional_keys_ready_ = false;
+    use_pool_budget_ = false;
+  });
+  decltype(segments_)(
+      ailego::ConditionalBudgetedAllocator<IndexStorage::Segment::Pointer>(
+          use_pool_budget_))
+      .swap(segments_);
+  decltype(segment_first_id_)(
+      ailego::ConditionalBudgetedAllocator<uint64_t>(use_pool_budget_))
+      .swap(segment_first_id_);
+  decltype(id_key_vector_)(
+      ailego::ConditionalBudgetedAllocator<uint64_t>(use_pool_budget_))
+      .swap(id_key_vector_);
+  non_positional_key_counts_.set_budgeted(use_pool_budget_);
+
+  if (pool && pool->writable()) {
     overwrite_state_ = std::allocate_shared<OverwriteState>(
         ailego::BudgetedAllocator<OverwriteState>{});
   }
@@ -538,44 +572,50 @@ int FlatStreamerEntity::open(IndexStorage::Pointer storage,
     metric_ = std::move(metric);
   }
 
-  const auto pool = storage->vec_buffer_pool();
   const bool is_writable_storage = (!pool || pool->writable()) &&
                                    storage->name() != "MMapFileReadStorage" &&
                                    storage->name() != "FileReadStorage" &&
                                    storage->name() != "MemoryReadStorage" &&
                                    storage->name() != "BufferReadStorage";
   if (use_key_info_map_ && is_writable_storage) {
-    scratch_key_map_.emplace();
+    scratch_key_map_.emplace(0, std::hash<uint64_t>{},
+                             std::equal_to<uint64_t>{},
+                             KeyMapAllocator(use_pool_budget_));
     scratch_key_map_->reserve(1);
   }
 
   storage_ = storage;
   published_count_.store(meta_.header.total_vector_count,
                          std::memory_order_release);
+  opened = true;
   LOG_DEBUG("Open storage %s done, metric=%s", storage_->name().c_str(),
             index_meta_.metric_name().c_str());
 
   return 0;
 } catch (const std::bad_alloc &) {
-  key_info_map_.reset();
-  scratch_key_map_.reset();
-  non_positional_key_counts_.clear();
-  non_positional_keys_ready_ = false;
   return IndexError_NoMemory;
 }
 
 int FlatStreamerEntity::close() {
   std::lock_guard<std::mutex> lock(mutex_);
   published_count_.store(0, std::memory_order_release);
-  decltype(segments_)().swap(segments_);
-  decltype(segment_first_id_)().swap(segment_first_id_);
+  decltype(segments_)(
+      ailego::ConditionalBudgetedAllocator<IndexStorage::Segment::Pointer>(
+          false))
+      .swap(segments_);
+  decltype(segment_first_id_)(
+      ailego::ConditionalBudgetedAllocator<uint64_t>(false))
+      .swap(segment_first_id_);
   storage_.reset();
   overwrite_state_.reset();
   key_info_map_.reset();
   scratch_key_map_.reset();
-  non_positional_key_counts_.clear();
+  non_positional_key_counts_.set_budgeted(false);
   non_positional_keys_ready_ = false;
-  decltype(id_key_vector_)().swap(id_key_vector_);
+  decltype(id_key_vector_)(
+      ailego::ConditionalBudgetedAllocator<uint64_t>(false))
+      .swap(id_key_vector_);
+  use_pool_budget_ = false;
   meta_.create_time = 0;
   meta_.update_time = 0;
   meta_.segment_count = 0;
@@ -1724,7 +1764,7 @@ const void *FlatStreamerEntity::Iterator::read_vector() const try {
     if (status_ != 0) return nullptr;
     // The caller may already have used the old key to filter this row.
     if (key_observed_ && buffered_key() != previous_key) {
-      status_ = IndexError_NoReady;
+      status_ = IndexError_Busy;
       return nullptr;
     }
   }
@@ -2003,7 +2043,7 @@ int FlatStreamerEntity::load_segment_keys_to_map(BlockLocation block) {
         VectorLocation location(
             block.segment_id, false,
             get_block_vector_offset(block.block_index, slot));
-        if (!key_info_map_) key_info_map_ = std::make_unique<KeyMap>();
+        if (!key_info_map_) key_info_map_ = make_key_map();
         auto [found, inserted] = key_info_map_->try_emplace(key, location);
         if (inserted) {
           if (use_external_vector_) id_key_vector_.push_back(key);
@@ -2042,7 +2082,7 @@ int FlatStreamerEntity::ensure_non_positional_keys_loaded() {
   BlockLocation block{};
   const int head_status = FetchFlatHeader(get_segment(0), 0, block);
   if (head_status != 0) return head_status;
-  NonPositionalKeyTable rebuilt;
+  NonPositionalKeyTable rebuilt(use_pool_budget_);
   constexpr size_t kKeyBatch = 128;
   std::array<uint64_t, kKeyBatch> keys;
   while (is_valid_block(block)) {
@@ -2272,14 +2312,17 @@ int FlatStreamerEntity::alloc_segment() {
   }
   const size_t next_cap = std::max(size_t{8}, index * 2);
   if (grow_segments) {
-    decltype(segments_) next_segments;
+    decltype(segments_) next_segments{
+        ailego::ConditionalBudgetedAllocator<IndexStorage::Segment::Pointer>{
+            use_pool_budget_}};
     next_segments.reserve(next_cap);
     std::lock_guard<std::mutex> lock(segments_mutex_);
     next_segments.assign(segments_.begin(), segments_.end());
     segments_.swap(next_segments);
   }
   if (grow_first_id) {
-    decltype(segment_first_id_) next_first_id;
+    decltype(segment_first_id_) next_first_id{
+        ailego::ConditionalBudgetedAllocator<uint64_t>{use_pool_budget_}};
     next_first_id.reserve(next_cap);
     std::lock_guard<std::mutex> lock(segments_mutex_);
     next_first_id.assign(segment_first_id_.begin(), segment_first_id_.end());
@@ -2436,14 +2479,15 @@ FlatStreamerEntity::KeyMap::node_type FlatStreamerEntity::prepare_key(
   // so old buffers are released before allocating the next one and concurrent
   // readers are never blocked behind budget waits.
   if (grow_id_vec) {
-    decltype(id_key_vector_) next_id_vec;
+    decltype(id_key_vector_) next_id_vec{
+        ailego::ConditionalBudgetedAllocator<uint64_t>{use_pool_budget_}};
     next_id_vec.reserve(id_vec_cap);
     std::unique_lock<ailego::SharedMutex> lock(key_info_map_lock_);
     next_id_vec.assign(id_key_vector_.begin(), id_key_vector_.end());
     id_key_vector_.swap(next_id_vec);
   }
   if (grow_map) {
-    auto next_map = std::make_unique<KeyMap>();
+    auto next_map = make_key_map();
     next_map->reserve(map_cap);
     std::unique_lock<ailego::SharedMutex> lock(key_info_map_lock_);
     if (key_info_map_) {
@@ -2455,7 +2499,9 @@ FlatStreamerEntity::KeyMap::node_type FlatStreamerEntity::prepare_key(
   }
 
   if (!scratch_key_map_) {
-    scratch_key_map_.emplace();
+    scratch_key_map_.emplace(0, std::hash<uint64_t>{},
+                             std::equal_to<uint64_t>{},
+                             KeyMapAllocator(use_pool_budget_));
   }
   scratch_key_map_->clear();
   scratch_key_map_->emplace(key, VectorLocation{});

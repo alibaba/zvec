@@ -2644,7 +2644,7 @@ TEST_F(FlatStreamerTest, OverwriteExactIdentityNoSlotCollision) {
 
     ASSERT_EQ(0, pair_streamer->add_with_id_impl(0, v9.data(), qmeta, pair_ctx));
     EXPECT_EQ(nullptr, iter->data());
-    EXPECT_EQ(IndexError_NoReady, iter->status());
+    EXPECT_EQ(IndexError_Busy, iter->status());
 
     iter.reset();
     pair_provider.reset();
@@ -2671,7 +2671,7 @@ TEST_F(FlatStreamerTest, BudgetWaitDoesNotBlockConcurrentPointRead) {
   // to wait in prepare_key() outside key_info_map_lock_, so concurrent point
   // read of ID 0 completes before budget is released.
   {
-    auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+    auto storage = IndexFactory::CreateStorage("BufferStorage");
     auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
     ASSERT_EQ(0, storage->init({}));
     ASSERT_EQ(0, storage->open(dir_ + "budget-wait-read-idmap", true));
@@ -2724,7 +2724,7 @@ TEST_F(FlatStreamerTest, BudgetWaitDoesNotBlockConcurrentPointRead) {
   // key_info_map_lock_, so missing-key point lookup completes before budget is
   // released, and the insert recovers once budget is freed.
   {
-    auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+    auto storage = IndexFactory::CreateStorage("BufferStorage");
     auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
     ASSERT_EQ(0, storage->init({}));
     ASSERT_EQ(0, storage->open(dir_ + "budget-wait-first-insert", true));
@@ -2773,7 +2773,7 @@ TEST_F(FlatStreamerTest, BudgetWaitDoesNotBlockConcurrentPointRead) {
   // With ID map disabled: creater_iterator() waiting for budget to copy
   // segments_ must not hold segments_mutex_ and block concurrent point read.
   {
-    auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+    auto storage = IndexFactory::CreateStorage("BufferStorage");
     auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
     ASSERT_EQ(0, storage->init({}));
     ASSERT_EQ(0, storage->open(dir_ + "budget-wait-read-iter", true));
@@ -2899,7 +2899,8 @@ TEST_F(FlatStreamerTest, PrepareKeyFailureLeavesNoPhantomRow) {
   v0.fill(1.0f);
   v1.fill(5.0f);
 
-  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+  auto raw_storage = IndexFactory::CreateStorage("BufferStorage");
+  auto storage = std::make_shared<FailingFlatStorage>(raw_storage);
   auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
   ASSERT_EQ(0, storage->init({}));
   ASSERT_EQ(0, storage->open(dir_ + "prepare-key-no-phantom", true));
@@ -2908,14 +2909,58 @@ TEST_F(FlatStreamerTest, PrepareKeyFailureLeavesNoPhantomRow) {
   auto ctx = streamer->create_context();
   auto provider = streamer->create_provider();
 
+  // Prime segment 1 and block 0 on BufferStorage while failing add_to_block's
+  // BlockHeader read before prepare_key(), then flush/evict all other pages
+  // and pin only the head and block-0 pages so background eviction cannot free
+  // 16 KiB mid-probe while exercising prepare_key()'s exact bucket/node budget.
+  storage->fail_fetch(sizeof(BlockHeader), 1);
+  ASSERT_EQ(IndexError_NoMemory,
+            streamer->add_with_id_impl(0, v0.data(), qmeta, ctx));
+  ASSERT_EQ(0, streamer->flush(0));
+  for (int i = 0; i < 16; ++i) {
+    BlockEvictionQueue::get_instance().reclaim_for_allocation(64UL << 20);
+  }
+  auto buffer_pool = raw_storage->vec_buffer_pool();
+  ASSERT_NE(nullptr, buffer_pool);
+  auto head_seg = storage->get(FLAT_LINEAR_LIST_HEAD_SEG_ID);
+  auto feat_seg = storage->get(FLAT_SEGMENT_FEATURES_SEG_ID + "1");
+  ASSERT_NE(nullptr, head_seg);
+  ASSERT_NE(nullptr, feat_seg);
+  std::vector<zvec::ailego::block_id_t> pinned_ids;
+  auto add_unique_page = [&](size_t abs_offset) {
+    const auto pid =
+        static_cast<zvec::ailego::block_id_t>(abs_offset / kVectorPageSize);
+    if (std::find(pinned_ids.begin(), pinned_ids.end(), pid) ==
+        pinned_ids.end()) {
+      pinned_ids.push_back(pid);
+    }
+  };
+  add_unique_page(head_seg->data_offset());
+  add_unique_page(feat_seg->data_offset());
+  add_unique_page(feat_seg->data_offset() + 4096u);
+  std::sort(pinned_ids.begin(), pinned_ids.end());
+  std::vector<char *> pinned_ptrs(pinned_ids.size(), nullptr);
+  ASSERT_TRUE(buffer_pool->acquire_pages(pinned_ids.data(), pinned_ids.size(),
+                                         pinned_ptrs.data()));
+  bool pins_released = false;
+  auto unpin_pages = [&] {
+    if (pins_released) return;
+    pins_released = true;
+    buffer_pool->release_pages(pinned_ids.data(), pinned_ids.size());
+    feat_seg.reset();
+    head_seg.reset();
+  };
+  const auto release_pins = ScopeGuard::Make([&] { unpin_pages(); });
+
   // If the first insert reserves the initial bucket table and then fails on
   // node allocation, retrying with only single-node headroom (72 B) must reuse
   // the existing buckets instead of allocating a second table.
   {
     auto *flat0 = dynamic_cast<FlatStreamer<32> *>(streamer.get());
     ASSERT_NE(nullptr, flat0);
-    // Advance headroom in small steps until segments and initial buckets are
-    // allocated while node allocation still fails with NoMemory (STL-agnostic).
+    ASSERT_EQ(0u, flat0->entity().key_map_bucket_count());
+    // Advance headroom in small steps until initial buckets are allocated
+    // while node allocation still fails with NoMemory (STL-agnostic).
     size_t headroom = 64;
     while (flat0->entity().key_map_bucket_count() == 0) {
       const size_t before = pool.available();
@@ -2929,9 +2974,6 @@ TEST_F(FlatStreamerTest, PrepareKeyFailureLeavesNoPhantomRow) {
         ret = streamer->add_with_id_impl(0, v0.data(), qmeta, ctx);
       }
       ASSERT_EQ(IndexError_NoMemory, ret);
-      // If an earlier prerequisite allocation (segments_/segment_first_id_)
-      // succeeded and persisted, restart from 64 B so the next step allocates
-      // only key_info_map_ buckets without also fitting the node.
       headroom = pool.available() < before ? 64 : headroom + 16;
       ASSERT_LE(headroom, 512u);
     }
@@ -3011,6 +3053,9 @@ TEST_F(FlatStreamerTest, PrepareKeyFailureLeavesNoPhantomRow) {
                                             ctx));
   }
   {
+    for (int i = 0; i < 16; ++i) {
+      BlockEvictionQueue::get_instance().reclaim_for_allocation(64UL << 20);
+    }
     constexpr size_t kSingleNodeHeadroom = 96;
     const size_t available = pool.available();
     ASSERT_GT(available, kSingleNodeHeadroom);
@@ -3029,6 +3074,7 @@ TEST_F(FlatStreamerTest, PrepareKeyFailureLeavesNoPhantomRow) {
   block.reset();
   provider.reset();
   ctx.reset();
+  unpin_pages();
   ASSERT_EQ(0, streamer->close());
   EXPECT_FALSE(flat->entity().has_scratch_key_map());
   ASSERT_EQ(0, storage->close());
@@ -3473,11 +3519,20 @@ TEST_F(FlatStreamerTest,
         ASSERT_TRUE(budget.try_charge_external(available));
         const auto release =
             ScopeGuard::Make([&] { budget.release_external(available); });
-        EXPECT_EQ(IndexError_NoMemory,
-                  oom_streamer->add_impl(777u, probe.data(), qmeta, oom_ctx));
+        if (storage_name == "BufferStorage") {
+          EXPECT_EQ(IndexError_NoMemory,
+                    oom_streamer->add_impl(777u, probe.data(), qmeta, oom_ctx));
+        } else {
+          // MMap storage keeps its plain heap allocation and must not be
+          // blocked by Buffer Pool budget exhaustion.
+          ASSERT_EQ(0,
+                    oom_streamer->add_impl(777u, probe.data(), qmeta, oom_ctx));
+        }
       }
-      EXPECT_EQ(1u, oom_streamer->create_provider()->count());
-      ASSERT_EQ(0, oom_streamer->add_impl(777u, probe.data(), qmeta, oom_ctx));
+      if (storage_name == "BufferStorage") {
+        EXPECT_EQ(1u, oom_streamer->create_provider()->count());
+        ASSERT_EQ(0, oom_streamer->add_impl(777u, probe.data(), qmeta, oom_ctx));
+      }
       EXPECT_EQ(2u, oom_streamer->create_provider()->count());
       EXPECT_EQ(IndexError_Duplicate,
                 oom_streamer->add_impl(777u, probe.data(), qmeta, oom_ctx));
@@ -3606,6 +3661,149 @@ TEST_F(FlatStreamerTest, DisabledIdMapUniqueAppendScansHistoricalKeysOnlyOnce) {
       ASSERT_EQ(0, streamer->close());
       ASSERT_EQ(0, stg->close());
     }
+  }
+}
+
+TEST_F(FlatStreamerTest,
+       MMapOpenIgnoresExhaustedBufferPoolBudgetWhileBufferPoolEnforcesIt) {
+  auto &budget = PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
+
+  constexpr size_t kDim = 16;
+  constexpr size_t kRows = 256;
+  IndexMeta meta(IndexMeta::DT_FP32, kDim);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  meta.set_major_order(IndexMeta::MO_ROW);
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDim);
+
+  auto make_key = [](size_t i) -> uint64_t { return 1000u + i * 7u; };
+  auto make_vec = [](size_t i) {
+    std::array<float, kDim> v{};
+    for (size_t d = 0; d < kDim; ++d) {
+      v[d] = static_cast<float>(i) + static_cast<float>(d) * 0.25f;
+    }
+    return v;
+  };
+
+  const std::string stream_path = dir_ + "/mmap_zero_budget_stream.index";
+  const std::string dump_path = dir_ + "/mmap_zero_budget_exported.index";
+  std::filesystem::remove(stream_path);
+  std::filesystem::remove(dump_path);
+
+  // Build both a streaming Flat index (with ID map) and an exported Flat index.
+  {
+    auto stg = IndexFactory::CreateStorage("MMapFileStorage");
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_EQ(0, stg->init({}));
+    ASSERT_EQ(0, stg->open(stream_path, true));
+    Params params;
+    params.set(PARAM_FLAT_USE_ID_MAP, true);
+    ASSERT_EQ(0, streamer->init(meta, params));
+    ASSERT_EQ(0, streamer->open(stg));
+    auto ctx = streamer->create_context();
+    for (size_t i = 0; i < kRows; ++i) {
+      const auto vec = make_vec(i);
+      ASSERT_EQ(0, streamer->add_impl(make_key(i), vec.data(), qmeta, ctx));
+    }
+    ASSERT_EQ(0, streamer->flush(0));
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, dumper->create(dump_path));
+    ASSERT_EQ(0, streamer->dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+    ctx.reset();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, stg->close());
+  }
+
+  // Open MMapFileReadStorage handles before exhausting Buffer Pool budget,
+  // then verify both FlatSearcher::load and FlatStreamer::open succeed at 0
+  // remaining Buffer Pool budget and serve exact key lookups.
+  {
+    auto exported_mmap = IndexFactory::CreateStorage("MMapFileReadStorage");
+    ASSERT_EQ(0, exported_mmap->init({}));
+    ASSERT_EQ(0, exported_mmap->open(dump_path, false));
+
+    auto stream_mmap = IndexFactory::CreateStorage("MMapFileReadStorage");
+    ASSERT_EQ(0, stream_mmap->init({}));
+    ASSERT_EQ(0, stream_mmap->open(stream_path, false));
+
+    for (int i = 0; i < 16; ++i) {
+      BlockEvictionQueue::get_instance().reclaim_for_allocation(64UL << 20);
+    }
+    const size_t held = budget.available();
+    ASSERT_GT(held, 0u);
+    ASSERT_TRUE(budget.try_charge_external(held));
+    const auto release =
+        ScopeGuard::Make([&] { budget.release_external(held); });
+    ASSERT_EQ(0u, budget.available());
+
+    auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
+    ASSERT_EQ(0, searcher->init({}));
+    ASSERT_EQ(0, searcher->load(exported_mmap, nullptr));
+    for (size_t i : {size_t{0}, size_t{73}, kRows - 1}) {
+      const auto expected = make_vec(i);
+      IndexStorage::MemoryBlock vec;
+      ASSERT_EQ(0, searcher->get_vector(make_key(i), vec));
+      ASSERT_NE(nullptr, vec.data());
+      EXPECT_EQ(0, std::memcmp(expected.data(), vec.data(), sizeof(expected)));
+    }
+    ASSERT_EQ(0, searcher->unload());
+
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    Params params;
+    params.set(PARAM_FLAT_USE_ID_MAP, true);
+    ASSERT_EQ(0, streamer->init(meta, params));
+    ASSERT_EQ(0, streamer->open(stream_mmap));
+    auto provider = streamer->create_provider();
+    ASSERT_NE(nullptr, provider);
+    for (size_t i : {size_t{0}, size_t{73}, kRows - 1}) {
+      const auto expected = make_vec(i);
+      IndexStorage::MemoryBlock vec;
+      ASSERT_EQ(0, provider->get_vector(make_key(i), vec));
+      ASSERT_NE(nullptr, vec.data());
+      EXPECT_EQ(0, std::memcmp(expected.data(), vec.data(), sizeof(expected)));
+    }
+    provider.reset();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, stream_mmap->close());
+    ASSERT_EQ(0, exported_mmap->close());
+  }
+
+  // BufferReadStorage paths must remain constrained by Buffer Pool budget.
+  {
+    auto exported_bp = IndexFactory::CreateStorage("BufferReadStorage");
+    ASSERT_EQ(0, exported_bp->init({}));
+    ASSERT_EQ(0, exported_bp->open(dump_path, false));
+
+    auto stream_bp = IndexFactory::CreateStorage("BufferReadStorage");
+    ASSERT_EQ(0, stream_bp->init({}));
+    ASSERT_EQ(0, stream_bp->open(stream_path, false));
+
+    for (int i = 0; i < 16; ++i) {
+      BlockEvictionQueue::get_instance().reclaim_for_allocation(64UL << 20);
+    }
+    const size_t held = budget.available();
+    ASSERT_GT(held, 0u);
+    ASSERT_TRUE(budget.try_charge_external(held));
+    const auto release =
+        ScopeGuard::Make([&] { budget.release_external(held); });
+    ASSERT_EQ(0u, budget.available());
+
+    auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
+    ASSERT_EQ(0, searcher->init({}));
+    EXPECT_EQ(IndexError_NoMemory, searcher->load(exported_bp, nullptr));
+
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    Params params;
+    params.set(PARAM_FLAT_USE_ID_MAP, true);
+    ASSERT_EQ(0, streamer->init(meta, params));
+    EXPECT_EQ(IndexError_NoMemory, streamer->open(stream_bp));
+
+    ASSERT_EQ(0, stream_bp->close());
+    ASSERT_EQ(0, exported_bp->close());
   }
 }
 

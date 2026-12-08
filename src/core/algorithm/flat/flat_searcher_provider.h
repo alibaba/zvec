@@ -107,7 +107,9 @@ class FlatSearcherProvider : public IndexProvider {
           features_segment_(std::move(features)),
           feature_size_(owner->meta().element_size()),
           total_vector_count_(features_segment_->data_size() / feature_size_),
-          magic_(owner->magic()) {
+          magic_(owner->magic()),
+          block_buffer_(ailego::ConditionalBudgetedAllocator<uint8_t>(
+              owner->use_pool_budget())) {
       next_block();
     }
 
@@ -209,7 +211,7 @@ class FlatSearcherProvider : public IndexProvider {
     size_t feature_size_{0};
     size_t total_vector_count_{0};
     uint32_t magic_{0};
-    ailego::BudgetedVector<uint8_t> block_buffer_;
+    ailego::ConditionalBudgetedVector<uint8_t> block_buffer_;
     const uint8_t *data_{nullptr};
     size_t offset_{0};
     size_t cursor_index_{0};

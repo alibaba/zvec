@@ -32,6 +32,7 @@
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
+#include "mixed_reducer/merged_provider_index_holder.h"
 #include "tests/test_util.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
 #if RABITQ_SUPPORTED
@@ -6876,4 +6877,132 @@ TEST(IndexInterface,
 
   ASSERT_EQ(0, coarse->close());
   ASSERT_EQ(0, ivf_ref->close());
+}
+
+TEST(IndexInterface, FlatOverwriteConflictIsRetryableBusyAndCloseIsNoReady) {
+  auto &budget = ::zvec::ailego::PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget = ::zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
+
+  constexpr uint32_t kDim = 4;
+  const std::filesystem::path index_path =
+      std::filesystem::temp_directory_path() /
+      "index_interface_flat_overwrite_busy.index";
+  std::error_code ec;
+  std::filesystem::remove(index_path, ec);
+  const auto cleanup_file = ::zvec::ailego::ScopeGuard::Make([&] {
+    std::error_code rm_ec;
+    std::filesystem::remove(index_path, rm_ec);
+  });
+
+  zvec::core::IndexMeta meta(zvec::core::IndexMeta::DT_FP32, kDim);
+  meta.set_metric("SquaredEuclidean", 0, zvec::ailego::Params());
+  const zvec::core::IndexQueryMeta qmeta(zvec::core::IndexMeta::DT_FP32, kDim);
+
+  auto storage = zvec::core::IndexFactory::CreateStorage("BufferStorage");
+  auto streamer = zvec::core::IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_NE(nullptr, streamer);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(index_path.string(), true));
+  ASSERT_EQ(0, streamer->init(meta, {}));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto ctx = streamer->create_context();
+  ASSERT_NE(nullptr, ctx);
+
+  std::vector<float> v1(kDim, 1.0F);
+  std::vector<float> v9(kDim, 9.0F);
+  ASSERT_EQ(0, streamer->add_impl(42u, v1.data(), qmeta, ctx));
+
+  auto session = std::make_shared<std::atomic<bool>>(true);
+  zvec::core::MergedProviderIndexHolder::Source source;
+  source.owner = streamer;
+  source.provider_meta = qmeta;
+  source.session_active = session;
+
+  zvec::core::MergedProviderIndexHolder holder(
+      qmeta, {source}, {}, /*prefer_ordinal_reads=*/false);
+  ASSERT_EQ(0, holder.init(zvec::core::IndexFilter()));
+  ASSERT_EQ(1u, holder.count());
+  ASSERT_EQ(0u, holder.filtered_count());
+
+  // Iterator reads key 42 during seek_to_kept(), then row 0 is overwritten in
+  // the same open session with key 0 and vector 9. data() must report Busy
+  // without poisoning the holder with NoReady.
+  zvec::core::IndexHolder::Iterator::Pointer iter1;
+  ASSERT_EQ(0, holder.create_sequential_iterator(&iter1));
+  ASSERT_NE(nullptr, iter1);
+  ASSERT_TRUE(iter1->is_valid());
+  EXPECT_EQ(0u, iter1->key());
+
+  ASSERT_EQ(0, streamer->add_with_id_impl(0u, v9.data(), qmeta, ctx));
+  EXPECT_EQ(nullptr, iter1->data());
+  EXPECT_EQ(zvec::core::IndexError_Busy, iter1->status());
+  EXPECT_EQ(0, holder.status());
+  iter1.reset();
+
+  // Creating a fresh sequential iterator succeeds on the unpoisoned holder,
+  // reads the updated row, and surfaces IndexError_Mismatch when the changed
+  // key sequence invalidates the old filter plan.
+  zvec::core::IndexHolder::Iterator::Pointer iter2;
+  ASSERT_EQ(0, holder.create_sequential_iterator(&iter2));
+  ASSERT_NE(nullptr, iter2);
+  ASSERT_TRUE(iter2->is_valid());
+  const void *data2 = iter2->data();
+  ASSERT_NE(nullptr, data2);
+  EXPECT_FLOAT_EQ(9.0F, static_cast<const float *>(data2)[0]);
+  iter2->next();
+  EXPECT_FALSE(iter2->is_valid());
+  EXPECT_EQ(zvec::core::IndexError_Mismatch, iter2->status());
+  EXPECT_EQ(zvec::core::IndexError_Mismatch, holder.status());
+  iter2.reset();
+
+  // Re-planning on the same open session cleanly reads the updated row.
+  zvec::core::MergedProviderIndexHolder replanned(
+      qmeta, {source}, {}, /*prefer_ordinal_reads=*/false);
+  ASSERT_EQ(0, replanned.init(zvec::core::IndexFilter()));
+  auto iter_replanned = replanned.create_iterator();
+  ASSERT_NE(nullptr, iter_replanned);
+  ASSERT_TRUE(iter_replanned->is_valid());
+  EXPECT_EQ(0u, iter_replanned->key());
+  ASSERT_NE(nullptr, iter_replanned->data());
+  EXPECT_FLOAT_EQ(9.0F, static_cast<const float *>(iter_replanned->data())[0]);
+  iter_replanned->next();
+  EXPECT_FALSE(iter_replanned->is_valid());
+  EXPECT_EQ(0, iter_replanned->status());
+  EXPECT_EQ(0, replanned.status());
+  iter_replanned.reset();
+
+  // Explicit close/reopen of the source session invalidates the open session
+  // token and must permanently fail both active and new iterators with NoReady.
+  {
+    zvec::core::IndexHolder::Iterator::Pointer active_iter;
+    ASSERT_EQ(0, replanned.create_sequential_iterator(&active_iter));
+    ASSERT_NE(nullptr, active_iter);
+    ASSERT_TRUE(active_iter->is_valid());
+
+    session->store(false, std::memory_order_release);
+    ctx.reset();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+    EXPECT_EQ(nullptr, active_iter->data());
+    EXPECT_EQ(zvec::core::IndexError_NoReady, active_iter->status());
+    EXPECT_EQ(zvec::core::IndexError_NoReady, replanned.status());
+    active_iter.reset();
+
+    zvec::core::IndexHolder::Iterator::Pointer after_close;
+    EXPECT_EQ(zvec::core::IndexError_NoReady,
+              replanned.create_sequential_iterator(&after_close));
+    EXPECT_EQ(nullptr, after_close);
+  }
+
+  // Session invalidation (e.g. reopen) also reports NoReady.
+  zvec::core::MergedProviderIndexHolder session_holder(
+      qmeta, {source}, {}, /*prefer_ordinal_reads=*/false);
+  session->store(false, std::memory_order_release);
+  EXPECT_EQ(zvec::core::IndexError_NoReady,
+            session_holder.init(zvec::core::IndexFilter()));
+  EXPECT_EQ(zvec::core::IndexError_NoReady, session_holder.status());
 }

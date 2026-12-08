@@ -194,10 +194,13 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
 
   bool no_id_map = false;
   params_.get(PARAM_FLAT_INTERNAL_NO_ID_MAP, &no_id_map);
+  const bool use_pool_budget = cntr->vec_buffer_pool() != nullptr;
   std::shared_ptr<KeyIdMap> key_id_mapping;
   if (!no_id_map && keys_count) {
-    key_id_mapping =
-        std::allocate_shared<KeyIdMap>(ailego::BudgetedAllocator<KeyIdMap>{});
+    key_id_mapping = std::allocate_shared<KeyIdMap>(
+        ailego::ConditionalBudgetedAllocator<KeyIdMap>(use_pool_budget), 0,
+        std::hash<key_t>{}, std::equal_to<key_t>{},
+        KeyIdMapAllocator(use_pool_budget));
     key_id_mapping->reserve(keys_count);
 
     // Release key reads before inserting into the budgeted map.

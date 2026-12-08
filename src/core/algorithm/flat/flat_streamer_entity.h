@@ -669,9 +669,11 @@ class FlatStreamerEntity {
   int add_to_block(const BlockLocation &block, uint64_t key, const void *data,
                    size_t size);
 
-  using KeyMap = std::unordered_map<
-      uint64_t, VectorLocation, std::hash<uint64_t>, std::equal_to<uint64_t>,
-      ailego::BudgetedAllocator<std::pair<const uint64_t, VectorLocation>>>;
+  using KeyMapAllocator = ailego::ConditionalBudgetedAllocator<
+      std::pair<const uint64_t, VectorLocation>>;
+  using KeyMap =
+      std::unordered_map<uint64_t, VectorLocation, std::hash<uint64_t>,
+                         std::equal_to<uint64_t>, KeyMapAllocator>;
   class NonPositionalKeyTable {
    public:
     struct Entry {
@@ -680,12 +682,23 @@ class FlatStreamerEntity {
     };
     static constexpr size_t kNoSlot = std::numeric_limits<size_t>::max();
 
+    explicit NonPositionalKeyTable(bool budgeted = false) noexcept
+        : entries_(ailego::ConditionalBudgetedAllocator<Entry>(budgeted)),
+          budgeted_(budgeted) {}
+
+    void set_budgeted(bool budgeted) noexcept {
+      budgeted_ = budgeted;
+      clear();
+    }
+
     bool empty() const noexcept {
       return size_ == 0;
     }
 
     void clear() noexcept {
-      decltype(entries_)().swap(entries_);
+      ailego::ConditionalBudgetedVector<Entry>(
+          ailego::ConditionalBudgetedAllocator<Entry>(budgeted_))
+          .swap(entries_);
       size_ = 0;
       used_ = 0;
     }
@@ -825,7 +838,9 @@ class FlatStreamerEntity {
     }
 
     void rehash(size_t next_cap) {
-      ailego::BudgetedVector<Entry> next(next_cap);
+      ailego::ConditionalBudgetedVector<Entry> next(
+          next_cap, Entry{},
+          ailego::ConditionalBudgetedAllocator<Entry>(budgeted_));
       const size_t mask = next_cap - 1;
       for (const Entry &e : entries_) {
         if (e.count != 0 && e.key != kInvalidKey) {
@@ -840,10 +855,16 @@ class FlatStreamerEntity {
       used_ = size_;
     }
 
-    ailego::BudgetedVector<Entry> entries_{};
+    ailego::ConditionalBudgetedVector<Entry> entries_{};
     size_t size_{0};
     size_t used_{0};
+    bool budgeted_{false};
   };
+  std::unique_ptr<KeyMap> make_key_map() const {
+    return std::make_unique<KeyMap>(0, std::hash<uint64_t>{},
+                                    std::equal_to<uint64_t>{},
+                                    KeyMapAllocator(use_pool_budget_));
+  }
   KeyMap::node_type prepare_key(uint64_t key);
   void publish_key_locked(uint64_t key, const VectorLocation &location,
                           KeyMap::node_type pending);
@@ -944,8 +965,12 @@ class FlatStreamerEntity {
   std::shared_ptr<zvec::turbo::Quantizer> quantizer_{};
   IndexMetric::DistanceBatchQueryPreprocessFunc batch_query_preprocess_{};
   size_t extra_values_size_{0};
-  mutable ailego::BudgetedVector<IndexStorage::Segment::Pointer> segments_{};
-  ailego::BudgetedVector<uint64_t> segment_first_id_{};
+  mutable ailego::ConditionalBudgetedVector<IndexStorage::Segment::Pointer>
+      segments_{
+          ailego::ConditionalBudgetedAllocator<IndexStorage::Segment::Pointer>(
+              false)};
+  ailego::ConditionalBudgetedVector<uint64_t> segment_first_id_{
+      ailego::ConditionalBudgetedAllocator<uint64_t>(false)};
   IndexStreamer::Stats &stats_;
   mutable ailego::SharedMutex key_info_map_lock_{};
   std::unique_ptr<KeyMap> key_info_map_{};
@@ -958,12 +983,14 @@ class FlatStreamerEntity {
   // zero map memory while primary-key appends stay single-probe O(1).
   NonPositionalKeyTable non_positional_key_counts_{};
   bool non_positional_keys_ready_{false};
-  ailego::BudgetedVector<uint64_t> id_key_vector_{};
+  ailego::ConditionalBudgetedVector<uint64_t> id_key_vector_{
+      ailego::ConditionalBudgetedAllocator<uint64_t>(false)};
   std::atomic<size_t> published_count_{0};
   bool filter_same_key_{false};
   // Linear metadata only needs rewriting after creation or vector writes.
   bool meta_dirty_{false};
   bool use_key_info_map_{true};
+  bool use_pool_budget_{false};
   StreamerLinearMeta meta_{};
 };
 

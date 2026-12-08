@@ -214,9 +214,14 @@ class FlatSearcher : public IndexSearcher {
   friend class FlatSearcherContext<BATCH_SIZE>;
   friend class FlatSearcherProvider<BATCH_SIZE>;
 
-  using KeyIdMap = std::unordered_map<
-      key_t, node_id_t, std::hash<key_t>, std::equal_to<key_t>,
-      ailego::BudgetedAllocator<std::pair<const key_t, node_id_t>>>;
+  using KeyIdMapAllocator =
+      ailego::ConditionalBudgetedAllocator<std::pair<const key_t, node_id_t>>;
+  using KeyIdMap = std::unordered_map<key_t, node_id_t, std::hash<key_t>,
+                                      std::equal_to<key_t>, KeyIdMapAllocator>;
+
+  bool use_pool_budget() const noexcept {
+    return container_ && container_->vec_buffer_pool() != nullptr;
+  }
 
   std::shared_ptr<FlatSearcherProvider<BATCH_SIZE>> create_flat_provider()
       const;
