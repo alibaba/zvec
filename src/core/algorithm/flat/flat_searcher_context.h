@@ -1390,8 +1390,11 @@ int FlatSearcherContext<BATCH_SIZE>::group_by_search_impl(
       uint64_t key;
       if (const int ret = read_scan_key(id, key); ret != 0) return ret;
       if (!this->filter().is_valid() || !this->filter()(key)) {
+        node_id_t target_id = kInvalidNodeId;
+        int ret = owner_->lookup_id(key, &target_id);
+        if (ret != 0) return ret;
         dist_t dist = 0;
-        const int ret = score_vector(*provider, id, query, &dist);
+        ret = score_vector(*provider, target_id, query, &dist);
         if (ret != 0) return ret;
 
         std::string group_id = group_by(key);
@@ -1399,7 +1402,7 @@ int FlatSearcherContext<BATCH_SIZE>::group_by_search_impl(
         if (topk_heap.empty()) {
           topk_heap.limit_on_demand(this->group_topk());
         }
-        topk_heap.emplace(id, dist, key);
+        topk_heap.emplace(target_id, dist, key);
       }
     }
     const int ret = this->topk_to_group_result(group_results_[q]);
