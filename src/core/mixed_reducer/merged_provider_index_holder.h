@@ -59,18 +59,23 @@ class MergedProviderIndexHolder final : public IndexHolder,
     bool need_revert{false};
 
     struct FilterBlock {
-      // Exclusive ordinal upper bound covered by this block:
-      // - sparse block: last_kept_ordinal + 1
-      // - bitmap block: (chunk_index + 1) * kFilterChunkOrdinals
+      enum class Kind : uint8_t {
+        kKeptSparse16 = 0,    // packed uint16_t offsets from begin_ordinal (4/word)
+        kKeptSparse32 = 1,    // packed uint32_t global ordinals (2/word)
+        kKeptSparse64 = 2,    // uint64_t global ordinals (1/word)
+        kAllKept = 3,         // [begin_ordinal, end_ordinal) all kept (0 B)
+        kFilteredSparse = 4,  // [begin_ordinal, end_ordinal); packed uint16_t filtered offsets
+        kBitmap = 5,          // [begin_ordinal, end_ordinal); bitmap words (1 = kept)
+      };
+
+      size_t begin_ordinal{0};
       size_t end_ordinal{0};
       // Inclusive running count of kept rows across blocks [0..this].
       size_t cumulative_kept{0};
-      // For bitmap blocks: chunk bitmap words.
-      // For sparse blocks: packed sorted global ordinals (2 uint32_t per word
-      // when !wide_ordinals, or 1 uint64_t per word when wide_ordinals).
+      // Payload layout depends on kind (empty for kAllKept).
       ailego::BudgetedVector<uint64_t> data{};
       uint16_t count{0};
-      bool is_bitmap{false};
+      Kind kind{Kind::kKeptSparse16};
 
       FilterBlock() = default;
       FilterBlock(const FilterBlock &) = default;
@@ -83,10 +88,11 @@ class MergedProviderIndexHolder final : public IndexHolder,
     uint64_t logical_id_base{0};
     size_t provider_count{0};
     size_t iterated_count{0};
-    // Unified sequence of fixed-cap sparse ordinal pages (each holding up to
-    // 128 uint32_t ordinals across any number of source chunks) and aligned
-    // bitmap blocks (created only when a single chunk becomes dense). Avoids
-    // both empty-chunk directories and large contiguous vector doublings.
+    // Unified sequence of compact per-range filter blocks: packed 16-bit
+    // delta-offset sparse pages (256 rows = 512 B), 32/64-bit sparse pages for
+    // ultra-sparse cross-chunk spans, 0 B all-kept runs, packed 16-bit
+    // filtered-offset blocks for near-100%-kept chunks, and aligned chunk
+    // bitmaps for mid-density chunks.
     ailego::BudgetedVector<FilterBlock> filter_blocks{};
     bool wide_ordinals{false};
     bool has_bitmap_block{false};

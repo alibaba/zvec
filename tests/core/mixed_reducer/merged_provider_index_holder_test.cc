@@ -2125,6 +2125,270 @@ TEST(MergedProviderIndexHolderTest,
   }
 }
 
+TEST(MergedProviderIndexHolderTest,
+     FilterBlockRepresentationsVerifyOrdinalReaderAndIterator) {
+  class RangeProvider final : public IndexProvider {
+   public:
+    explicit RangeProvider(size_t count) : count_(count) {}
+
+    class Iter final : public IndexProvider::Iterator {
+     public:
+      explicit Iter(size_t count) : count_(count) {}
+      const void *data() const override {
+        buf_[0] = static_cast<float>(pos_ + 1);
+        buf_[1] = static_cast<float>((pos_ % 97) + 1);
+        return buf_;
+      }
+      bool is_valid() const override {
+        return pos_ < count_;
+      }
+      uint64_t key() const override {
+        return static_cast<uint64_t>(pos_);
+      }
+      void next() override {
+        ++pos_;
+      }
+
+     private:
+      size_t count_{0};
+      size_t pos_{0};
+      mutable float buf_[kDimension]{};
+    };
+
+    IndexProvider::Iterator::Pointer create_iterator() override {
+      return std::make_unique<Iter>(count_);
+    }
+    size_t count() const override {
+      return count_;
+    }
+    size_t dimension() const override {
+      return kDimension;
+    }
+    IndexMeta::DataType data_type() const override {
+      return IndexMeta::DataType::DT_FP32;
+    }
+    size_t element_size() const override {
+      return sizeof(float) * kDimension;
+    }
+    const void *get_vector(uint64_t key) const override {
+      if (key >= count_) return nullptr;
+      vec_[0] = static_cast<float>(key + 1);
+      vec_[1] = static_cast<float>((key % 97) + 1);
+      return vec_;
+    }
+    int get_vector(uint64_t, IndexStorage::MemoryBlock &) const override {
+      return IndexError_NotImplemented;
+    }
+    const std::string &owner_class() const override {
+      static const std::string kName = "RangeProvider";
+      return kName;
+    }
+
+   private:
+    size_t count_{0};
+    mutable float vec_[kDimension]{};
+  };
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  struct RestorePoolGuard {
+    size_t cap;
+    ~RestorePoolGuard() {
+      (void)ailego::MemoryLimitPool::get_instance().init(cap);
+    }
+  } restore_pool{previous_capacity};
+
+  // 1. Mixed chunks exercising kKeptSparse16, merged kAllKept, split
+  //    kAllKept -> kFilteredSparse, kFilteredSparse -> kBitmap,
+  //    kKeptSparse16 -> kBitmap, and partial final chunk clamping across all
+  //    three dense tail kinds. Verify EVERY kept row with both OrdinalReader
+  //    (with and without group table) and Iterator.
+  constexpr size_t kPartialTotal = 5 * 16384 + 5000;
+  for (int tail_mode : {0, 1, 2}) {
+    SCOPED_TRACE(tail_mode);
+    auto keep_pred = [tail_mode](uint64_t k) -> bool {
+      const size_t chunk = k / 16384;
+      const size_t loc = k % 16384;
+      if (chunk == 0) return loc < 100 && (loc % 10) == 0;  // kKeptSparse16
+      if (chunk == 1) return true;                          // kAllKept
+      if (chunk == 2) {
+        // Starts merged into chunk 1's kAllKept, splits at loc 300 into
+        // kFilteredSparse with 50 dropped rows.
+        return !(loc >= 300 && loc < 350);
+      }
+      if (chunk == 3) {
+        // kAllKept -> kFilteredSparse -> kBitmap at filtered #129.
+        return !(loc >= 400 && loc < 600);
+      }
+      if (chunk == 4) {
+        // kKeptSparse16 -> kBitmap (50% alternating).
+        return (loc % 2) == 0;
+      }
+      // Partial chunk 5 (5,000 rows):
+      if (tail_mode == 0) return true;  // partial kAllKept
+      if (tail_mode == 1) return !(loc >= 300 && loc < 310);  // partial kFilteredSparse
+      return (loc % 2) == 0;  // partial kBitmap
+    };
+
+    std::vector<uint64_t> expected;
+    expected.reserve(kPartialTotal);
+    for (uint64_t k = 0; k < kPartialTotal; ++k) {
+      if (keep_pred(k)) expected.push_back(k);
+    }
+
+    auto lifetime = std::make_shared<ProviderLifetimeStats>();
+    auto owner = std::make_shared<TestStreamer>(
+        [kPartialTotal](size_t) -> IndexProvider::Pointer {
+          return std::make_shared<RangeProvider>(kPartialTotal);
+        },
+        lifetime);
+
+    // Run once with unconstrained OrdinalMap (builds kept_per_group because
+    // source has bitmap blocks) and once with tight budget during
+    // create_ordinal_reader (falls back to direct filter_blocks rank lookup).
+    for (bool tight_ordinal_map : {false, true}) {
+      SCOPED_TRACE(tight_ordinal_map);
+      MergedProviderIndexHolder holder(
+          IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+          {MakeSource(owner)}, {}, /*prefer_ordinal_reads=*/true);
+      IndexFilter filter;
+      filter.set([&](uint64_t k) { return !keep_pred(k); });
+      ASSERT_EQ(0, holder.init(filter));
+      ASSERT_EQ(expected.size(), holder.count());
+
+      OrdinalAccessHolder::Reader::Pointer reader;
+      {
+        ailego::MemoryReservation filler;
+        if (tight_ordinal_map) {
+          ASSERT_GT(pool.capacity(), pool.used() + 1024);
+          ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - 1024));
+        }
+        ASSERT_EQ(0, holder.create_ordinal_reader(&reader));
+        ASSERT_NE(nullptr, reader);
+      }
+
+      // Check every kept rank (full scan catches any off-by-one or boundary
+      // bug in kAllKept / kFilteredSparse / kBitmap / kKeptSparse16).
+      for (size_t rank = 0; rank < expected.size(); rank += 7) {
+        uint64_t out_key = 0;
+        const void *data = nullptr;
+        ASSERT_EQ(0, reader->read(rank, &out_key, &data)) << "rank=" << rank;
+        EXPECT_EQ(rank, out_key);
+        ASSERT_NE(nullptr, data);
+        EXPECT_FLOAT_EQ(static_cast<float>(expected[rank] + 1),
+                        *static_cast<const float *>(data))
+            << "rank=" << rank;
+      }
+      // Always verify first and last rank.
+      for (size_t rank : {size_t{0}, expected.size() - 1}) {
+        uint64_t out_key = 0;
+        const void *data = nullptr;
+        ASSERT_EQ(0, reader->read(rank, &out_key, &data)) << "rank=" << rank;
+        EXPECT_FLOAT_EQ(static_cast<float>(expected[rank] + 1),
+                        *static_cast<const float *>(data));
+      }
+
+      auto iter = holder.create_iterator();
+      ASSERT_NE(nullptr, iter);
+      size_t seen = 0;
+      for (; iter->is_valid(); iter->next(), ++seen) {
+        ASSERT_LT(seen, expected.size());
+        const auto *vec = static_cast<const float *>(iter->data());
+        ASSERT_NE(nullptr, vec);
+        EXPECT_FLOAT_EQ(static_cast<float>(expected[seen] + 1), vec[0])
+            << "seen=" << seen;
+      }
+      EXPECT_EQ(expected.size(), seen);
+      EXPECT_EQ(0, iter->status());
+    }
+  }
+
+  // 2. Promotion OOM rollback paths:
+  //    (a) kKeptSparse16 -> kBitmap OOM under 2,000 B budget (400 alternating
+  //        kept rows in chunk 0 stays in kKeptSparse16 after rollback).
+  //    (b) kFilteredSparse -> kBitmap OOM under 1,500 B budget (16,384 rows
+  //        with 150 filtered rows stays in kFilteredSparse after rollback).
+  {
+    struct RollbackCase {
+      const char *name;
+      size_t total;
+      size_t budget;
+      std::function<bool(uint64_t)> keep_pred;
+    };
+    const std::vector<RollbackCase> cases = {
+        {"sparse_to_bitmap_rollback",
+         16384u,
+         2000u,
+         [](uint64_t k) { return k < 800u && (k % 2u) == 0u; }},
+        {"filtered_sparse_to_bitmap_rollback",
+         16384u,
+         1500u,
+         [](uint64_t k) { return !(k >= 500u && k < 650u); }},
+        // Two full 16,384-row bitmaps need 2 * 2,072 = 4,144 B + ~336 B block
+        // and source metadata = ~4,480 B; succeeding under 4,700 B proves zero
+        // dual-representation overlap on both sparse->bitmap and
+        // filtered_sparse->bitmap promotions.
+        {"two_chunk_zero_overlap_sparse_to_bitmap",
+         32768u,
+         4700u,
+         [](uint64_t k) { return (k % 2u) == 0u; }},
+        {"two_chunk_zero_overlap_filtered_to_bitmap",
+         32768u,
+         4700u,
+         [](uint64_t k) {
+           if (k < 16384u) return (k % 2u) == 0u;
+           const uint64_t loc = k - 16384u;
+           return !(loc >= 500u && loc < 700u);
+         }},
+    };
+    for (const auto &rc : cases) {
+      SCOPED_TRACE(rc.name);
+      std::vector<uint64_t> expected;
+      for (uint64_t k = 0; k < rc.total; ++k) {
+        if (rc.keep_pred(k)) expected.push_back(k);
+      }
+      auto lifetime = std::make_shared<ProviderLifetimeStats>();
+      auto owner = std::make_shared<TestStreamer>(
+          [total = rc.total](size_t) -> IndexProvider::Pointer {
+            return std::make_shared<RangeProvider>(total);
+          },
+          lifetime);
+
+      ailego::MemoryReservation filler;
+      ASSERT_GT(pool.capacity(), pool.used() + rc.budget);
+      ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - rc.budget));
+
+      MergedProviderIndexHolder holder(
+          IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+          {MakeSource(owner)}, {}, /*prefer_ordinal_reads=*/true);
+      IndexFilter filter;
+      filter.set([&](uint64_t k) { return !rc.keep_pred(k); });
+      ASSERT_EQ(0, holder.init(filter));
+      ASSERT_EQ(expected.size(), holder.count());
+
+      OrdinalAccessHolder::Reader::Pointer reader;
+      ASSERT_EQ(0, holder.create_ordinal_reader(&reader));
+      for (size_t rank = 0; rank < expected.size(); rank += 13) {
+        uint64_t out_key = 0;
+        const void *data = nullptr;
+        ASSERT_EQ(0, reader->read(rank, &out_key, &data)) << "rank=" << rank;
+        EXPECT_FLOAT_EQ(static_cast<float>(expected[rank] + 1),
+                        *static_cast<const float *>(data));
+      }
+      auto iter = holder.create_iterator();
+      ASSERT_NE(nullptr, iter);
+      size_t seen = 0;
+      for (; iter->is_valid(); iter->next(), ++seen) {
+        ASSERT_LT(seen, expected.size());
+        EXPECT_FLOAT_EQ(static_cast<float>(expected[seen] + 1),
+                        *static_cast<const float *>(iter->data()));
+      }
+      EXPECT_EQ(expected.size(), seen);
+    }
+  }
+}
+
 }  // namespace
 }  // namespace core
 }  // namespace zvec

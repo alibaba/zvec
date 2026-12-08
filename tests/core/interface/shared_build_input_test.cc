@@ -5136,6 +5136,247 @@ TEST_F(SharedBuildInputTest,
       ASSERT_EQ(0, reopened->close());
     }
   }
+  // Verify exact 256 kept per 16,384-row chunk (4,096 kept across 16 chunks)
+  // stays in packed 16-bit sparse pages (8,192 B payload) and fits inside a
+  // tight 12,000 B budget, plus near-100% kept across all 16 chunks under
+  // 5,000 B via merged kAllKept and kFilteredSparse blocks.
+  {
+    struct PredCase {
+      const char *tag;
+      size_t budget;
+      uint32_t expected_kept;
+      std::function<bool(uint64_t)> keep_pred;
+      std::vector<std::pair<uint32_t, uint32_t>> samples;  // {out_id, src_id}
+    };
+    const std::vector<PredCase> pred_cases = {
+        {"256_per_chunk_12kb",
+         12000u,
+         16u * 256u,
+         [](uint64_t key) { return (key % 16384u) < 256u; },
+         {{0u, 0u},
+          {255u, 255u},
+          {256u, 16384u},
+          {2048u, 8u * 16384u},
+          {4095u, 15u * 16384u + 255u}}},
+        {"near_all_kept_1_drop_per_chunk_5kb",
+         5000u,
+         kTotalCount - 16u,
+         [](uint64_t key) { return (key % 16384u) != 300u; },
+         {{0u, 0u},
+          {299u, 299u},
+          {300u, 301u},
+          {16383u, 16384u},
+          {kTotalCount - 17u, kTotalCount - 1u}}},
+        {"near_all_kept_tail_drop_5kb",
+         5000u,
+         kTotalCount - 1u,
+         [](uint64_t key) { return key != kTotalCount - 10u; },
+         {{0u, 0u},
+          {16384u, 16384u},
+          {kTotalCount - 11u, kTotalCount - 11u},
+          {kTotalCount - 10u, kTotalCount - 9u},
+          {kTotalCount - 2u, kTotalCount - 1u}}},
+    };
+    for (const auto &c : pred_cases) {
+      SCOPED_TRACE(c.tag);
+      const auto dst_path =
+          directory_ / (std::string("chunked_filter_") + c.tag + ".ivf");
+      std::atomic<uint64_t> filter_calls{0};
+      IndexFilter filter;
+      filter.set([&](uint64_t key) {
+        filter_calls.fetch_add(1, std::memory_order_relaxed);
+        return !c.keep_pred(key);
+      });
+
+      {
+        auto &pool = ailego::MemoryLimitPool::get_instance();
+        ASSERT_GT(pool.capacity(), pool.used() + c.budget);
+        ailego::MemoryReservation filler;
+        ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - c.budget));
+
+        auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+        ASSERT_NE(nullptr, target);
+        ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(dst_path),
+                                  {mmap, true}));
+        ASSERT_EQ(0, target->merge({source}, filter))
+            << "filter_calls=" << filter_calls.load();
+        EXPECT_TRUE(target->is_trained());
+        ASSERT_EQ(c.expected_kept, target->get_doc_count());
+        ASSERT_EQ(0, target->close());
+      }
+      EXPECT_EQ(kTotalCount, filter_calls.load());
+
+      auto reopened = IndexFactory::CreateAndInitIndex(*ivf_param);
+      ASSERT_NE(nullptr, reopened);
+      ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(dst_path),
+                                  {mmap, false, true}));
+      ASSERT_EQ(c.expected_kept, reopened->get_doc_count());
+      for (const auto &[out_id, src_id] : c.samples) {
+        VectorDataBuffer fetched;
+        ASSERT_EQ(0, reopened->fetch(out_id, &fetched)) << "out_id=" << out_id;
+        const auto expected = make_row(src_id);
+        EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                              sizeof(expected)),
+                  std::get<DenseVectorBuffer>(fetched.vector_buffer).data)
+            << "out_id=" << out_id << " src_id=" << src_id;
+      }
+      ASSERT_EQ(0, reopened->close());
+    }
+  }
+  ASSERT_EQ(0, source->close());
+}
+
+TEST_F(SharedBuildInputTest,
+       IvfMmapNearAllKeptAndDenseSecondChunkSucceedUnder5KB) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr size_t kDimension = 8;
+  constexpr uint32_t kTotalCount = 32768;  // 2 full 16,384-row chunks.
+  constexpr size_t kFiveKbBudget = 5000;
+
+  auto make_row = [](uint32_t id) {
+    std::array<float, kDimension> row;
+    row[0] = static_cast<float>(id + 1);
+    for (size_t d = 1; d < kDimension; ++d) {
+      row[d] =
+          static_cast<float>((id % 97) + 1) + static_cast<float>(d) * 0.25F;
+    }
+    return row;
+  };
+
+  auto flat_param = FlatIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_dimension(kDimension)
+                        .with_use_id_map(true)
+                        .build();
+  const fs::path src_path = directory_ / "two_chunk_tight_src.flat";
+  auto source = IndexFactory::CreateAndInitIndex(*flat_param);
+  ASSERT_NE(nullptr, source);
+  ASSERT_EQ(0, source->open(ailego::FileHelper::PathToUtf8(src_path),
+                            {mmap, true}));
+  for (uint32_t i = 0; i < kTotalCount; ++i) {
+    const auto row = make_row(i);
+    ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, i));
+  }
+  ASSERT_EQ(0, source->flush());
+  ASSERT_EQ(kTotalCount, source->get_doc_count());
+
+  auto ivf_param = IVFIndexParamBuilder()
+                       .with_data_type(DataType::DT_FP32)
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_dimension(kDimension)
+                       .with_n_list(4)
+                       .with_n_iters(2)
+                       .build();
+
+  struct CaseSpec {
+    const char *tag;
+    size_t budget;
+    uint32_t expected_kept;
+    std::function<bool(uint64_t)> keep_pred;
+    std::vector<std::pair<uint32_t, uint32_t>> samples;
+  };
+  const std::vector<CaseSpec> cases = {
+      {"all_kept_32768",
+       kFiveKbBudget,
+       kTotalCount,
+       [](uint64_t) { return true; },
+       {{0u, 0u}, {16383u, 16383u}, {16384u, 16384u}, {32767u, 32767u}}},
+      {"near_all_kept_32767",
+       kFiveKbBudget,
+       kTotalCount - 1u,
+       [](uint64_t k) { return k != 16384u + 300u; },
+       {{0u, 0u},
+        {16384u, 16384u},
+        {16384u + 299u, 16384u + 299u},
+        {16384u + 300u, 16384u + 301u},
+        {32766u, 32767u}}},
+      {"filtered_sparse_both_chunks",
+       kFiveKbBudget,
+       kTotalCount - 160u,
+       [](uint64_t k) {
+         const uint64_t loc = k % 16384u;
+         return !(loc >= 400u && loc < 480u);
+       },
+       {{0u, 0u},
+        {399u, 399u},
+        {400u, 480u},
+        {16304u, 16384u},
+        {kTotalCount - 161u, kTotalCount - 1u}}},
+      // Both chunks promote to kBitmap (2 * 2,072 B = 4,144 B) plus ~1.2 KB
+      // for IVF centroid index; fits in 6,000 B only with zero promotion
+      // overlap.
+      {"half_kept_dense_two_bitmaps",
+       6000u,
+       kTotalCount / 2u,
+       [](uint64_t k) { return (k % 2u) == 0u; },
+       {{0u, 0u}, {8191u, 16382u}, {8192u, 16384u}, {16383u, 32766u}}},
+      // Chunk 0 is kBitmap (50% kept); chunk 1 enters kAllKept, splits to
+      // kFilteredSparse, then promotes to kBitmap at filtered #129 with zero
+      // overlap under 6,000 B.
+      {"chunk1_filtered_sparse_to_bitmap",
+       6000u,
+       8192u + (16384u - 200u),
+       [](uint64_t k) {
+         if (k < 16384u) return (k % 2u) == 0u;
+         const uint64_t loc = k - 16384u;
+         return !(loc >= 500u && loc < 700u);
+       },
+       {{0u, 0u},
+        {8191u, 16382u},
+        {8192u, 16384u},
+        {8192u + 499u, 16384u + 499u},
+        {8192u + 500u, 16384u + 700u},
+        {8192u + (16384u - 200u) - 1u, 32767u}}},
+  };
+
+  for (const auto &c : cases) {
+    SCOPED_TRACE(c.tag);
+    const auto dst_path =
+        directory_ / (std::string("two_chunk_tight_") + c.tag + ".ivf");
+    std::atomic<uint64_t> filter_calls{0};
+    IndexFilter filter;
+    filter.set([&](uint64_t key) {
+      filter_calls.fetch_add(1, std::memory_order_relaxed);
+      return !c.keep_pred(key);
+    });
+
+    {
+      auto &pool = ailego::MemoryLimitPool::get_instance();
+      ASSERT_GT(pool.capacity(), pool.used() + c.budget);
+      ailego::MemoryReservation filler;
+      ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - c.budget));
+
+      auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+      ASSERT_NE(nullptr, target);
+      ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(dst_path),
+                                {mmap, true}));
+      ASSERT_EQ(0, target->merge({source}, filter))
+          << "filter_calls=" << filter_calls.load();
+      EXPECT_TRUE(target->is_trained());
+      ASSERT_EQ(c.expected_kept, target->get_doc_count());
+      ASSERT_EQ(0, target->close());
+    }
+    EXPECT_EQ(kTotalCount, filter_calls.load());
+
+    auto reopened = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, reopened);
+    ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(dst_path),
+                                {mmap, false, true}));
+    ASSERT_EQ(c.expected_kept, reopened->get_doc_count());
+    for (const auto &[out_id, src_id] : c.samples) {
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, reopened->fetch(out_id, &fetched)) << "out_id=" << out_id;
+      const auto expected = make_row(src_id);
+      EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                            sizeof(expected)),
+                std::get<DenseVectorBuffer>(fetched.vector_buffer).data)
+          << "out_id=" << out_id << " src_id=" << src_id;
+    }
+    ASSERT_EQ(0, reopened->close());
+  }
   ASSERT_EQ(0, source->close());
 }
 
