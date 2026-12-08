@@ -159,6 +159,9 @@ class MergedProviderIndexHolder final : public IndexHolder,
     // blocks, and word-trimmed chunk bitmaps.
     FilterBlockDir filter_blocks{};
     bool wide_ordinals{false};
+    // True when at least one retained source key exceeds UINT32_MAX, requiring
+    // 64-bit entries if this source uses a per-row key table in OrdinalMap.
+    bool has_wide_keys{false};
     // True when at least one block benefits from an optional kept_per_group
     // rank table (kBitmap or multi-run kRunSparse exceeding small scan limit).
     bool needs_rank_index{false};
