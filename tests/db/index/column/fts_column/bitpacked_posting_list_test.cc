@@ -14,6 +14,7 @@
 
 #include "db/index/column/fts_column/posting/bitpacked_posting_list.h"
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <numeric>
@@ -21,6 +22,7 @@
 #include <vector>
 #include <gtest/gtest.h>
 #include "db/index/column/fts_column/bm25_scorer.h"
+#include "db/index/column/fts_column/posting/bitpacked_simd_neon.h"
 #include "db/index/column/fts_column/posting/bitpacked_simd_scalar.h"
 #if defined(__SSE4_1__)
 #include "db/index/column/fts_column/posting/bitpacked_simd_sse41.h"
@@ -157,11 +159,14 @@ TEST_P(BitPackingTest, ScalarFullBlockRoundTrip) {
     values[i] = (i * 2654435761u + 7u) & mask;  // pseudo-random, deterministic
   }
 
-  alignas(16) uint8_t packed[32 * 16];
-  simd::scalar_pack_uint32_128(values.data(), bitwidth, packed);
-
+  // Put exactly bitwidth * 16 bytes after an unaligned pointer. Sanitizers
+  // catch word-alignment assumptions and reads past the final lane.
+  const size_t size = size_t{bitwidth} * 16;
+  std::vector<uint8_t> packed(size + 1, 0xa5);
+  simd::scalar_pack_uint32_128(values.data(), bitwidth, packed.data() + 1);
+  EXPECT_EQ(packed.front(), 0xa5);
   alignas(16) uint32_t decoded[count];
-  simd::scalar_unpack_uint32_128(packed, bitwidth, decoded);
+  simd::scalar_unpack_uint32_128(packed.data() + 1, bitwidth, decoded);
 
   for (uint32_t i = 0; i < count; ++i) {
     EXPECT_EQ(decoded[i], values[i])
@@ -212,6 +217,28 @@ TEST_P(BitPackingTest, ScalarLayoutMatchesSimd) {
   }
 }
 #endif  // defined(__SSE4_1__)
+
+#if defined(ZVEC_FTS_NEON)
+TEST_P(BitPackingTest, NeonAndScalarShareUnalignedWireLayout) {
+  const uint8_t width = GetParam();
+  const uint32_t mask = UINT32_MAX >> (32 - width);
+  std::array<uint32_t, 128> source{}, decoded{};
+  for (size_t i = 0; i < source.size(); ++i) {
+    source[i] = (static_cast<uint32_t>(i) * 2654435761u + 7) & mask;
+  }
+  for (size_t start = 0; start < 16; ++start) {
+    std::vector<uint8_t> scalar(start + width * 16, 0x41);
+    auto neon = scalar;
+    simd::scalar_pack_uint32_128(source.data(), width, scalar.data() + start);
+    simd::neon_pack_uint32_128(source.data(), width, neon.data() + start);
+    ASSERT_EQ(scalar, neon);
+    simd::neon_unpack_uint32_128(scalar.data() + start, width, decoded.data());
+    ASSERT_EQ(source, decoded);
+    simd::scalar_unpack_uint32_128(neon.data() + start, width, decoded.data());
+    ASSERT_EQ(source, decoded);
+  }
+}
+#endif
 
 // Test all bitwidths from 1 to 32
 INSTANTIATE_TEST_SUITE_P(AllBitwidths, BitPackingTest,
