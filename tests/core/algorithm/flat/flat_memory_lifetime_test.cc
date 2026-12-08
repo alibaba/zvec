@@ -15,6 +15,9 @@
 #include <algorithm>
 #include <atomic>
 #include <tuple>
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+#endif
 #include <ailego/utility/memory_helper.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/container/vector.h>
@@ -997,7 +1000,7 @@ TEST_F(FlatSearcherBudgetTest,
       key_fetches->store(0);
       ASSERT_EQ(0, bp_searcher->search_impl(queries.data(), qmeta,
                                             kBatchQueries, bp_ctx));
-      EXPECT_EQ(kExpectedBatches, key_fetches->load());
+      EXPECT_EQ(kBatchQueries * kExpectedBatches, key_fetches->load());
       for (size_t q = 0; q < kBatchQueries; ++q) {
         EXPECT_TRUE(bp_ctx->group_result(q).empty());
       }
@@ -1022,7 +1025,7 @@ TEST_F(FlatSearcherBudgetTest,
                                                 kBatchQueries, mmap_ctx));
         ASSERT_EQ(0, bp_searcher->search_impl(queries.data(), qmeta,
                                               kBatchQueries, bp_ctx));
-        EXPECT_EQ(kExpectedBatches, key_fetches->load());
+        EXPECT_EQ(kBatchQueries * kExpectedBatches, key_fetches->load());
         for (size_t q = 0; q < kBatchQueries; ++q) {
           expect_groups_equal(mmap_ctx->group_result(q),
                               bp_ctx->group_result(q));
@@ -1050,7 +1053,7 @@ TEST_F(FlatSearcherBudgetTest,
         key_fetches->store(0);
         ASSERT_EQ(0, no_map_searcher->search_impl(queries.data(), qmeta,
                                                   kBatchQueries, no_map_ctx));
-        EXPECT_EQ(kExpectedBatches, key_fetches->load());
+        EXPECT_EQ(kBatchQueries * kExpectedBatches, key_fetches->load());
         for (size_t q = 0; q < kBatchQueries; ++q) {
           expect_groups_equal(mmap_ctx->group_result(q),
                               no_map_ctx->group_result(q));
@@ -1084,6 +1087,101 @@ TEST_F(FlatSearcherBudgetTest,
     mmap_searcher->unload();
     mmap_storage->close();
   }
+}
+
+TEST_F(FlatSearcherBudgetTest, BatchGroupByHighCardinalityMemoryStaysBounded) {
+  constexpr size_t kDim = 8;
+  constexpr size_t kRows = 700;
+  constexpr size_t kBatchQueries = 16;
+  constexpr uint32_t kGroupNum = 1;
+  constexpr uint32_t kGroupTopK = 128;
+
+  const std::string index_path = path_ + "_group_mem";
+  auto holder =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(kDim);
+  NumericalVector<float> vec(kDim);
+  for (size_t i = 0; i < kRows; ++i) {
+    std::fill_n(vec.data(), kDim, static_cast<float>(i));
+    ASSERT_TRUE(holder->emplace(kFirstKey + i, vec));
+  }
+
+  IndexMeta meta(IndexMeta::DT_FP32, kDim);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  meta.set_major_order(IndexMeta::MO_ROW);
+  auto builder = IndexFactory::CreateBuilder("FlatBuilder");
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_NE(nullptr, builder);
+  ASSERT_NE(nullptr, dumper);
+  ASSERT_EQ(0, builder->init(meta, Params()));
+  ASSERT_EQ(0, dumper->create(index_path));
+  ASSERT_EQ(0, IndexBuilder::TrainBuildAndDump(builder, holder, dumper));
+  ASSERT_EQ(0, dumper->close());
+
+  auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+  auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_NE(nullptr, searcher);
+  ASSERT_EQ(0, storage->init(Params()));
+  ASSERT_EQ(0, storage->open(index_path, false));
+  ASSERT_EQ(0, searcher->init(Params()));
+  ASSERT_EQ(0, searcher->load(storage, nullptr));
+
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDim);
+  std::vector<float> queries(kBatchQueries * kDim);
+  for (size_t q = 0; q < kBatchQueries; ++q) {
+    std::fill_n(queries.data() + q * kDim, kDim,
+                static_cast<float>(q * 37 % kRows));
+  }
+
+  auto ctx = searcher->create_context();
+  ASSERT_NE(nullptr, ctx);
+  ctx->set_group_params(kGroupNum, kGroupTopK);
+
+#if defined(__APPLE__)
+  auto malloc_in_use = []() -> size_t {
+    malloc_statistics_t stats{};
+    malloc_zone_statistics(nullptr, &stats);
+    return stats.size_in_use;
+  };
+  const size_t baseline_in_use = malloc_in_use();
+  size_t peak_delta = 0;
+  size_t calls = 0;
+  ctx->set_group_by([&](uint64_t key) {
+    if (++calls % kRows == kRows - 1) {
+      const size_t now = malloc_in_use();
+      if (now > baseline_in_use) {
+        peak_delta = std::max(peak_delta, now - baseline_in_use);
+      }
+    }
+    return "g_" + std::to_string(key);
+  });
+#else
+  ctx->set_group_by([](uint64_t key) { return "g_" + std::to_string(key); });
+#endif
+
+  ASSERT_EQ(0,
+            searcher->search_impl(queries.data(), qmeta, kBatchQueries, ctx));
+
+  for (size_t q = 0; q < kBatchQueries; ++q) {
+    const size_t expected_row = q * 37 % kRows;
+    const uint64_t expected_key = kFirstKey + expected_row;
+    const auto &groups = ctx->group_result(q);
+    ASSERT_EQ(1U, groups.size());
+    EXPECT_EQ("g_" + std::to_string(expected_key), groups[0].group_id());
+    ASSERT_EQ(1U, groups[0].docs().size());
+    EXPECT_EQ(expected_key, groups[0].docs()[0].key());
+    EXPECT_FLOAT_EQ(0.0f, groups[0].docs()[0].score());
+  }
+
+#if defined(__APPLE__)
+  // Previously 16 queries x 700 groups x reserve(128) spiked ~11.95 MiB.
+  // Per-query heap reuse + on-demand reserve keeps peak delta well under 1 MiB.
+  EXPECT_LT(peak_delta, size_t{1024} * 1024)
+      << "peak_delta=" << peak_delta << " bytes";
+#endif
+
+  searcher->unload();
+  storage->close();
 }
 
 }  // namespace

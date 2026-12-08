@@ -153,8 +153,8 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
          ++i) {
       const std::string &group_id = best_score_in_groups[i].first;
 
-      group_topk_list.emplace_back(
-          std::make_pair(group_id, group_topk_heaps_[group_id]));
+      group_topk_list.emplace_back(group_id,
+                                   std::move(group_topk_heaps_[group_id]));
     }
 
     result.resize(group_topk_list.size());
@@ -1383,66 +1383,29 @@ int FlatSearcherContext<BATCH_SIZE>::group_by_search_impl(
   if (!provider) return IndexError_NoReady;
 
   const size_t total = provider->count();
-  if (count <= 1) {
-    for (size_t q = 0; q < count; ++q) {
-      this->group_topk_heaps().clear();
+  for (size_t q = 0; q < count; ++q) {
+    this->group_topk_heaps().clear();
 
-      for (node_id_t id = 0; id < total; ++id) {
-        uint64_t key;
-        if (const int ret = read_scan_key(id, key); ret != 0) return ret;
-        if (!this->filter().is_valid() || !this->filter()(key)) {
-          dist_t dist = 0;
-          const int ret = score_vector(*provider, id, query, &dist);
-          if (ret != 0) return ret;
-
-          std::string group_id = group_by(key);
-          auto &topk_heap = this->group_topk_heaps()[group_id];
-          if (topk_heap.empty()) {
-            topk_heap.limit(this->group_topk());
-          }
-          topk_heap.emplace(id, dist, key);
-        }
-      }
-      const int ret = this->topk_to_group_result(group_results_[q]);
-      if (ret != 0) return ret;
-      query = static_cast<const char *>(query) + qmeta.element_size();
-    }
-    return 0;
-  }
-
-  // Share batched key reads, filtering, and vector reads across batch queries.
-  std::vector<std::map<std::string, GroupTopkHeap>> batch_heaps(count);
-  for (node_id_t id = 0; id < total; ++id) {
-    uint64_t key;
-    if (const int ret = read_scan_key(id, key); ret != 0) return ret;
-    if (!this->filter().is_valid() || !this->filter()(key)) {
-      IndexStorage::MemoryBlock feature;
-      const int ret = provider->get_vector_by_index(id, feature);
-      if (ret != 0) return ret;
-
-      std::string group_id = group_by(key);
-      for (size_t q = 0; q < count; ++q) {
-        const void *q_ptr =
-            static_cast<const char *>(query) + q * qmeta.element_size();
+    for (node_id_t id = 0; id < total; ++id) {
+      uint64_t key;
+      if (const int ret = read_scan_key(id, key); ret != 0) return ret;
+      if (!this->filter().is_valid() || !this->filter()(key)) {
         dist_t dist = 0;
-        if (quantizer_) {
-          dist = quantizer_->calc_distance_dp_query(feature.data(), q_ptr);
-        } else {
-          owner_->distance_matrix().template distance<1>(
-              q_ptr, feature.data(), provider->dimension(), &dist);
-        }
-        auto &topk_heap = batch_heaps[q][group_id];
+        const int ret = score_vector(*provider, id, query, &dist);
+        if (ret != 0) return ret;
+
+        std::string group_id = group_by(key);
+        auto &topk_heap = this->group_topk_heaps()[group_id];
         if (topk_heap.empty()) {
-          topk_heap.limit(this->group_topk());
+          topk_heap.limit_on_demand(this->group_topk());
         }
         topk_heap.emplace(id, dist, key);
       }
     }
-  }
-  for (size_t q = 0; q < count; ++q) {
-    group_topk_heaps_.swap(batch_heaps[q]);
     const int ret = this->topk_to_group_result(group_results_[q]);
+    this->group_topk_heaps().clear();
     if (ret != 0) return ret;
+    query = static_cast<const char *>(query) + qmeta.element_size();
   }
   return 0;
 }
@@ -1475,12 +1438,13 @@ int FlatSearcherContext<BATCH_SIZE>::search_bf_by_p_keys_impl(
           std::string group_id = group_by(pk);
           auto &topk_heap = this->group_topk_heaps()[group_id];
           if (topk_heap.empty()) {
-            topk_heap.limit(this->group_topk());
+            topk_heap.limit_on_demand(this->group_topk());
           }
           topk_heap.emplace(id, dist, pk);
         }
       }
       const int ret = this->topk_to_group_result(group_results_[q]);
+      this->group_topk_heaps().clear();
       if (ret != 0) return ret;
       query = static_cast<const char *>(query) + qmeta.element_size();
     }
