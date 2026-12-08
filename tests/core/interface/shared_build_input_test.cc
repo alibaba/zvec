@@ -3194,7 +3194,7 @@ TEST_F(SharedBuildInputTest,
       ASSERT_TRUE(old_id.valid);
 
 #if defined(__APPLE__) || defined(__linux__)
-      const char *kXattrName = "user.zvec.test_tag";
+      constexpr const char *kXattrName = "user.zvec.test_tag";
       const std::string kXattrVal = "preserved-xattr-value";
 #if defined(__APPLE__)
       const int set_ret = ::setxattr(target_utf8.c_str(), kXattrName,
