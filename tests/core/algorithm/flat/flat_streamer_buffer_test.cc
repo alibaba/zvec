@@ -667,7 +667,10 @@ void WithTwoAvailableBufferPages(Func run) {
 struct FlatStorageFailure {
   size_t length{0};
   size_t remaining{0};
+  std::string fail_read_segment{};
+  size_t fail_read_remaining{0};
   std::function<void()> before_read;
+  std::function<void(const std::string &, size_t, size_t)> on_read;
   std::function<void()> before_fetch;
   std::function<void(const std::string &, size_t, size_t)> on_fetch;
   std::function<int()> before_prepare_write;
@@ -729,7 +732,12 @@ class FailingFlatSegment : public IndexStorage::Segment {
   }
   size_t read(size_t offset, IndexStorage::MemoryBlock &block,
               size_t length) override {
-    fail_read_ = false;
+    if (failure_->on_read) failure_->on_read(segment_id_, offset, length);
+    fail_read_ = !failure_->fail_read_segment.empty() &&
+                 segment_id_ == failure_->fail_read_segment &&
+                 failure_->fail_read_remaining != 0 &&
+                 --failure_->fail_read_remaining == 0;
+    if (fail_read_) return 0;
     if (failure_->before_read) failure_->before_read();
     return segment_->read(offset, block, length);
   }
@@ -868,8 +876,16 @@ class FailingFlatStorage : public IndexStorage {
     failure_->length = length;
     failure_->remaining = matching_fetch;
   }
+  void fail_read(std::string segment_id, size_t matching_read) {
+    failure_->fail_read_segment = std::move(segment_id);
+    failure_->fail_read_remaining = matching_read;
+  }
   void set_before_read(std::function<void()> before_read) {
     failure_->before_read = std::move(before_read);
+  }
+  void set_on_read(
+      std::function<void(const std::string &, size_t, size_t)> on_read) {
+    failure_->on_read = std::move(on_read);
   }
   void set_before_fetch(std::function<void()> before_fetch) {
     failure_->before_fetch = std::move(before_fetch);
@@ -2104,27 +2120,48 @@ TEST_F(FlatStreamerTest,
         ASSERT_EQ(0, read_storage->close());
       }
 
-      // Verify on-demand mapping read errors propagate instead of turning into
-      // NoExist or empty candidate hits.
+      // Public FlatSearcher uses its in-memory ID map without reading the
+      // mapping segment at query time, while vector segment read errors still
+      // propagate as NoMemory instead of NoExist or empty candidate hits.
       if (major_order == IndexMeta::MO_ROW &&
           std::string(backend) == "BufferStorage") {
         auto raw_storage = IndexFactory::CreateStorage("BufferReadStorage");
-        auto failing_storage = std::make_shared<FailingFlatStorage>(raw_storage);
+        auto failing_storage =
+            std::make_shared<FailingFlatStorage>(raw_storage);
         ASSERT_EQ(0, failing_storage->init({}));
         ASSERT_EQ(0, failing_storage->open(dump_path, false));
         auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
         ASSERT_EQ(0, searcher->init(no_id_map));
         ASSERT_EQ(0, searcher->load(failing_storage, nullptr));
-        failing_storage->fail_fetch(sizeof(uint32_t), 1);
+
+        size_t mapping_reads = 0;
+        auto count_mapping = [&](const std::string &seg_id, size_t, size_t) {
+          if (seg_id == FLAT_SEGMENT_MAPPING_SEG_ID) ++mapping_reads;
+        };
+        failing_storage->set_on_fetch(count_mapping);
+        failing_storage->set_on_read(count_mapping);
+
         IndexStorage::MemoryBlock vec;
-        EXPECT_EQ(IndexError_NoMemory, searcher->get_vector(16392u, vec));
+        ASSERT_EQ(0, searcher->get_vector(16392u, vec));
+        EXPECT_EQ(0, std::memcmp(rows[1].data(), vec.data(), sizeof(rows[1])));
         auto sctx = searcher->create_context();
         ASSERT_NE(nullptr, sctx);
         sctx->set_topk(1);
-        failing_storage->fail_fetch(sizeof(uint32_t), 1);
+        ASSERT_EQ(0, searcher->search_bf_by_p_keys_impl(
+                         rows[1].data(), {{16392u}}, qmeta, 1, sctx));
+        ASSERT_EQ(1u, sctx->result().size());
+        EXPECT_EQ(16392u, sctx->result()[0].key());
+        EXPECT_EQ(1u, sctx->result()[0].index());
+        EXPECT_FLOAT_EQ(0.0f, sctx->result()[0].score());
+        EXPECT_EQ(0u, mapping_reads);
+
+        failing_storage->fail_read(FLAT_SEGMENT_FEATURES_SEG_ID, 1);
+        EXPECT_EQ(IndexError_NoMemory, searcher->get_vector(16392u, vec));
+        failing_storage->fail_read(FLAT_SEGMENT_FEATURES_SEG_ID, 1);
         EXPECT_EQ(IndexError_NoMemory,
                   searcher->search_bf_by_p_keys_impl(rows[1].data(), {{16392u}},
                                                      qmeta, 1, sctx));
+        EXPECT_EQ(0u, mapping_reads);
         sctx.reset();
         ASSERT_EQ(0, searcher->unload());
         ASSERT_EQ(0, failing_storage->close());
