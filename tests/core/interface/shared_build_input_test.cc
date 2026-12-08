@@ -3515,14 +3515,17 @@ TEST_F(SharedBuildInputTest,
 }
 
 TEST_F(SharedBuildInputTest,
-       IvfMmapMergeNonConsecutiveKeysSucceedsUnderTightBudget) {
+       IvfMmapMergeNonConsecutiveKeysHonorsKeyTableBudget) {
   using namespace core_interface;
   constexpr auto mmap = StorageOptions::StorageType::kMMAP;
   constexpr size_t kDimension = 4;
   constexpr uint32_t kCount = 32768;
-  // 32768 non-consecutive uint32_t keys need 128 KiB; keep only 96 KiB free so
-  // sparse cases exercise IVFBuilder's retain_stable_data() fallback.
-  constexpr size_t kRemainingBudget = 96UL << 10;
+  // 32768 non-consecutive uint32_t keys need 128 KiB (120 KiB when 1/16 rows
+  // are filtered). 96 KiB must reject sparse cases with NoMemory rather than
+  // bypassing MemoryLimitPool into retain_stable_data(), while 192 KiB fits
+  // the budgeted ordinal key table and succeeds without stable fallback.
+  constexpr size_t kTightBudget = 96UL << 10;
+  constexpr size_t kFittingBudget = 192UL << 10;
 
   auto make_row = [](uint32_t i) {
     std::array<float, kDimension> row;
@@ -3592,12 +3595,30 @@ TEST_F(SharedBuildInputTest,
     const uint32_t expected_count = static_cast<uint32_t>(kept_ordinals.size());
     const auto dst_path =
         directory_ / (std::string("mmap_keys_dst_") + mc.tag + ".ivf");
-    {
+    if (!mc.consecutive) {
+      // Under 96 KiB remaining budget, sparse keys must fail with NoMemory and
+      // never bypass MemoryLimitPool via retain_stable_data().
       auto &pool = ailego::MemoryLimitPool::get_instance();
-      ASSERT_GT(pool.capacity(), pool.used() + kRemainingBudget);
+      ASSERT_GT(pool.capacity(), pool.used() + kTightBudget);
       ailego::MemoryReservation filler;
-      ASSERT_NO_THROW(
-          filler.add(pool.capacity() - pool.used() - kRemainingBudget));
+      ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - kTightBudget));
+
+      ScopedLogCapture logs;
+      auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+      ASSERT_NE(nullptr, target);
+      ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(dst_path),
+                                {mmap, true}));
+      EXPECT_EQ(core::IndexError_NoMemory, target->merge({source}, filter));
+      EXPECT_FALSE(logs.contains("Using stable source vectors for IVF"));
+      EXPECT_FALSE(target->is_trained());
+      ASSERT_EQ(0, target->close());
+    }
+    {
+      const size_t budget = mc.consecutive ? kTightBudget : kFittingBudget;
+      auto &pool = ailego::MemoryLimitPool::get_instance();
+      ASSERT_GT(pool.capacity(), pool.used() + budget);
+      ailego::MemoryReservation filler;
+      ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - budget));
 
       ScopedLogCapture logs;
       auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
@@ -3605,9 +3626,7 @@ TEST_F(SharedBuildInputTest,
       ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(dst_path),
                                 {mmap, true}));
       ASSERT_EQ(0, target->merge({source}, filter));
-      if (!mc.consecutive) {
-        EXPECT_TRUE(logs.contains("Using stable source vectors for IVF"));
-      }
+      EXPECT_FALSE(logs.contains("Using stable source vectors for IVF"));
       EXPECT_TRUE(target->is_trained());
       ASSERT_EQ(expected_count, target->get_doc_count());
       ASSERT_EQ(0, target->close());
@@ -4046,17 +4065,13 @@ TEST_F(SharedBuildInputTest,
 
 #if !defined(_WIN32)
 TEST_F(SharedBuildInputTest,
-       IvfMmapSparseFallbackEnforcesSourceSessionAcrossDeferredDump) {
+       IvfMmapStableBorrowEnforcesSourceSessionAndBudgetAcrossDeferredDump) {
   using namespace core_interface;
   namespace fs = std::filesystem;
   constexpr auto mmap = StorageOptions::StorageType::kMMAP;
   constexpr size_t kDimension = 4;
-  constexpr uint32_t kCount = 32768;
+  constexpr uint32_t kCount = 128;
   constexpr uint32_t kOldCount = 8;
-  // 32768 non-consecutive uint32_t keys need 128 KiB; leave only 96 KiB free
-  // so IVFBuilder::build falls back from create_ordinal_reader() to
-  // retain_stable_data().
-  constexpr size_t kRemainingBudget = 96UL << 10;
 
   auto make_row = [](uint32_t i, float offset) {
     std::array<float, kDimension> row;
@@ -4068,15 +4083,18 @@ TEST_F(SharedBuildInputTest,
     return row;
   };
 
+  // InnerProduct sets IVFBuilder's MIPS converter, so create_ordinal_reader()
+  // is skipped (NotImplemented) and IVFBuilder legally borrows stable mmap
+  // vectors via retain_stable_data() with budgeted pointer/key tables.
   auto flat_param = FlatIndexParamBuilder()
                         .with_data_type(DataType::DT_FP32)
-                        .with_metric_type(MetricType::kL2sq)
+                        .with_metric_type(MetricType::kInnerProduct)
                         .with_dimension(kDimension)
                         .with_use_id_map(true)
                         .build();
   auto ivf_param = IVFIndexParamBuilder()
                        .with_data_type(DataType::DT_FP32)
-                       .with_metric_type(MetricType::kL2sq)
+                       .with_metric_type(MetricType::kInnerProduct)
                        .with_dimension(kDimension)
                        .with_n_list(4)
                        .with_n_iters(2)
@@ -4143,8 +4161,25 @@ TEST_F(SharedBuildInputTest,
     ASSERT_EQ(0, source->flush());
     ASSERT_EQ(kCount, source->get_doc_count());
 
+    if (action == Action::kFailedReopen) {
+      // Verify budgeted pointer/key tables (128 * 16 B = 2048 B) reject a
+      // budget too small to hold them on the legal retain_stable_data() path.
+      auto &pool = ailego::MemoryLimitPool::get_instance();
+      constexpr size_t kTooSmallForBorrowedTables = 1024;
+      ASSERT_GT(pool.capacity(), pool.used() + kTooSmallForBorrowedTables);
+      ailego::MemoryReservation filler;
+      ASSERT_NO_THROW(
+          filler.add(pool.capacity() - pool.used() - kTooSmallForBorrowedTables));
+      auto tight_target = IndexFactory::CreateAndInitIndex(*ivf_param);
+      ASSERT_NE(nullptr, tight_target);
+      ASSERT_EQ(0, tight_target->open(dst_utf8, {mmap, true}));
+      EXPECT_EQ(core::IndexError_NoMemory, tight_target->merge({source}, {}));
+      EXPECT_FALSE(tight_target->is_trained());
+      ASSERT_EQ(0, tight_target->close());
+    }
+
     // Make dst_dir read-only so staged publish fails after IVFBuilder::build
-    // finishes using the retain_stable_data() fallback under 96 KiB budget.
+    // finishes using the legal retain_stable_data() path.
     ASSERT_EQ(0, ::chmod(dst_dir.c_str(), 0555));
     auto restore_dir = ailego::ScopeGuard::Make(
         [&] { (void)::chmod(dst_dir.c_str(), 0755); });
@@ -4154,11 +4189,6 @@ TEST_F(SharedBuildInputTest,
     ASSERT_EQ(0, target->open(dst_utf8, {mmap, true}));
     {
       ScopedLogCapture logs;
-      auto &pool = ailego::MemoryLimitPool::get_instance();
-      ASSERT_GT(pool.capacity(), pool.used() + kRemainingBudget);
-      ailego::MemoryReservation filler;
-      ASSERT_NO_THROW(
-          filler.add(pool.capacity() - pool.used() - kRemainingBudget));
       EXPECT_EQ(core::IndexError_CreateFile, target->merge({source}, {}));
       EXPECT_TRUE(logs.contains("Using stable source vectors for IVF"));
       EXPECT_FALSE(target->is_trained());
@@ -6254,10 +6284,7 @@ TEST_F(SharedBuildInputTest,
   namespace fs = std::filesystem;
   constexpr auto mmap = StorageOptions::StorageType::kMMAP;
   constexpr size_t kDimension = 4;
-  constexpr uint32_t kCount = 32768;
-  // Sparse uint32_t keys (0, 2, 4, ...) need 128 KiB for an ordinal key map,
-  // so 96 KiB forces IVFBuilder::build() into the stable mmap fallback path.
-  constexpr size_t kTightBudget = 96UL << 10;
+  constexpr uint32_t kCount = 128;
 
   // Non-allocating logger hook that arms a single operator-new failure right
   // after "Begin IVFBuilder::dump", deterministically targeting
@@ -6313,9 +6340,11 @@ TEST_F(SharedBuildInputTest,
     return row;
   };
 
+  // InnerProduct sets IVFBuilder's MIPS converter, so IVFBuilder legally uses
+  // retain_stable_data() instead of OrdinalAccessHolder.
   auto flat_param = FlatIndexParamBuilder()
                         .with_data_type(DataType::DT_FP32)
-                        .with_metric_type(MetricType::kL2sq)
+                        .with_metric_type(MetricType::kInnerProduct)
                         .with_dimension(kDimension)
                         .with_use_id_map(true)
                         .build();
@@ -6340,7 +6369,7 @@ TEST_F(SharedBuildInputTest,
 
   auto ivf_param = IVFIndexParamBuilder()
                        .with_data_type(DataType::DT_FP32)
-                       .with_metric_type(MetricType::kL2sq)
+                       .with_metric_type(MetricType::kInnerProduct)
                        .with_dimension(kDimension)
                        .with_n_list(4)
                        .with_n_iters(2)
@@ -6348,7 +6377,7 @@ TEST_F(SharedBuildInputTest,
 
   const fs::path dst_path = directory_ / "stable_retry_dst.ivf";
   // Block the first publish with a directory at dst_path so merge() builds in
-  // stable mmap fallback mode and preserves builder_ for retry via train().
+  // stable mmap borrow mode and preserves builder_ for retry via train().
   ASSERT_TRUE(fs::create_directory(dst_path));
 
   auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
@@ -6357,10 +6386,6 @@ TEST_F(SharedBuildInputTest,
                             {mmap, true}));
   {
     ScopedLogCapture logs;
-    auto &pool = ailego::MemoryLimitPool::get_instance();
-    ASSERT_GT(pool.capacity(), pool.used() + kTightBudget);
-    ailego::MemoryReservation filler;
-    ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - kTightBudget));
     EXPECT_EQ(core::IndexError_CreateFile, target->merge({source}, {}));
     EXPECT_TRUE(logs.contains("Using stable source vectors for IVF"));
   }
@@ -6408,7 +6433,7 @@ TEST_F(SharedBuildInputTest,
   }
 
   // With the fault cleared, the next train() must succeed using the original
-  // build without rebuilding and publish all 32,768 vectors.
+  // build without rebuilding and publish all 128 vectors.
   injector->reset_counts();
   ASSERT_EQ(0, target->train());
   EXPECT_EQ(0, injector->build_begins());
@@ -6423,7 +6448,7 @@ TEST_F(SharedBuildInputTest,
   ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(dst_path),
                               {mmap, false, true}));
   ASSERT_EQ(kCount, reopened->get_doc_count());
-  for (uint32_t sample : {0u, 1024u, kCount - 1}) {
+  for (uint32_t sample : {0u, kCount / 2, kCount - 1}) {
     VectorDataBuffer fetched;
     ASSERT_EQ(0, reopened->fetch(sample, &fetched)) << "sample=" << sample;
     const auto expected = make_row(sample);
@@ -6433,6 +6458,191 @@ TEST_F(SharedBuildInputTest,
         << "sample=" << sample;
   }
   ASSERT_EQ(0, reopened->close());
+}
+
+TEST_F(SharedBuildInputTest,
+       IvfFailedPublishReleasesKeyTableForReplacementMergeAndRetainsAOnBFailure) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr size_t kDimension = 4;
+  constexpr uint32_t kCount = 32768;
+  // 32,768 sparse uint32_t keys need 128 KiB for keys32. Under 192 KiB free
+  // budget, A and B cannot coexist, so A must release its key table when its
+  // publish fails so B succeeds on the first attempt.
+  constexpr size_t kBudget192KiB = 192UL << 10;
+  constexpr size_t kTooTightForB = 96UL << 10;
+
+  auto make_row = [](uint32_t id, float base) {
+    std::array<float, kDimension> row;
+    row[0] = base + static_cast<float>(id + 1);
+    for (size_t d = 1; d < kDimension; ++d) {
+      row[d] = base + static_cast<float>((id % 89) + 1) +
+               static_cast<float>(d) * 0.25F;
+    }
+    return row;
+  };
+
+  auto flat_param = FlatIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_dimension(kDimension)
+                        .with_use_id_map(true)
+                        .build();
+  auto ivf_param = IVFIndexParamBuilder()
+                       .with_data_type(DataType::DT_FP32)
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_dimension(kDimension)
+                       .with_n_list(4)
+                       .with_n_iters(2)
+                       .build();
+  const core::IndexQueryMeta qmeta(core::IndexMeta::DataType::DT_FP32,
+                                   kDimension);
+
+  auto build_sparse_source = [&](const fs::path &path, float base) {
+    auto src = IndexFactory::CreateAndInitIndex(*flat_param);
+    EXPECT_NE(nullptr, src);
+    EXPECT_EQ(0, src->open(ailego::FileHelper::PathToUtf8(path), {mmap, true}));
+    auto streamer = src->index_searcher();
+    EXPECT_NE(nullptr, streamer);
+    auto ctx = streamer->create_context();
+    EXPECT_NE(nullptr, ctx);
+    for (uint32_t i = 0; i < kCount; ++i) {
+      const auto row = make_row(i, base);
+      EXPECT_EQ(0, streamer->add_impl(static_cast<uint64_t>(i) * 2, row.data(),
+                                      qmeta, ctx));
+    }
+    EXPECT_EQ(0, src->flush());
+    EXPECT_EQ(kCount, src->get_doc_count());
+    return src;
+  };
+
+  auto src_a = build_sparse_source(directory_ / "replace_src_a.flat", 0.0F);
+  auto src_b =
+      build_sparse_source(directory_ / "replace_src_b.flat", 100000.0F);
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+
+  // Case 1: Publish failure on A releases A's 128 KiB key table so merge(B)
+  // succeeds on the very first attempt under 192 KiB remaining budget.
+  {
+    const fs::path dst_path = directory_ / "replace_case1_dst.ivf";
+    ASSERT_TRUE(fs::create_directory(dst_path));
+
+    auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(dst_path),
+                              {mmap, true}));
+    ASSERT_GT(pool.capacity(), pool.used() + kBudget192KiB);
+    ailego::MemoryReservation filler;
+    ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - kBudget192KiB));
+    const size_t used_before_a = pool.used();
+
+    EXPECT_EQ(core::IndexError_CreateFile, target->merge({src_a}, {}));
+    EXPECT_FALSE(target->is_trained());
+    // A's 128 KiB key table must already be released back to the pool.
+    EXPECT_LT(pool.used() - used_before_a, 16UL << 10);
+
+    ASSERT_TRUE(fs::remove(dst_path));
+    ASSERT_EQ(0, target->merge({src_b}, {}));
+    EXPECT_TRUE(target->is_trained());
+    ASSERT_EQ(kCount, target->get_doc_count());
+    ASSERT_EQ(0, target->close());
+
+    auto reopened = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, reopened);
+    ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(dst_path),
+                                {mmap, false, true}));
+    ASSERT_EQ(kCount, reopened->get_doc_count());
+    for (uint32_t id : {0u, 1234u, kCount - 1}) {
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, reopened->fetch(id, &fetched));
+      const auto expected = make_row(id, 100000.0F);
+      EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                            sizeof(expected)),
+                std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+    }
+    ASSERT_EQ(0, reopened->close());
+  }
+
+  // Case 2: If replacement merge(B) fails mid-build, A remains publishable via
+  // train() without re-running A's filter.
+  {
+    const fs::path dst_path = directory_ / "replace_case2_dst.ivf";
+    ASSERT_TRUE(fs::create_directory(dst_path));
+
+    auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(dst_path),
+                              {mmap, true}));
+
+    std::atomic<uint64_t> filter_a_calls{0};
+    IndexFilter filter_a;
+    filter_a.set([&](uint64_t key) {
+      filter_a_calls.fetch_add(1, std::memory_order_relaxed);
+      return (key / 2) % 16 == 0;
+    });
+    std::vector<uint32_t> kept_a;
+    kept_a.reserve(kCount);
+    for (uint32_t i = 0; i < kCount; ++i) {
+      if (i % 16 != 0) kept_a.push_back(i);
+    }
+
+    {
+      ASSERT_GT(pool.capacity(), pool.used() + kBudget192KiB);
+      ailego::MemoryReservation filler;
+      ASSERT_NO_THROW(
+          filler.add(pool.capacity() - pool.used() - kBudget192KiB));
+      EXPECT_EQ(core::IndexError_CreateFile, target->merge({src_a}, filter_a));
+      EXPECT_FALSE(target->is_trained());
+      EXPECT_EQ(kCount, filter_a_calls.load());
+    }
+
+    // Valid-argument replacement merge(B) fails mid-build under 96 KiB budget.
+    {
+      ASSERT_GT(pool.capacity(), pool.used() + kTooTightForB);
+      ailego::MemoryReservation filler;
+      ASSERT_NO_THROW(
+          filler.add(pool.capacity() - pool.used() - kTooTightForB));
+      EXPECT_EQ(core::IndexError_NoMemory, target->merge({src_b}, {}));
+      EXPECT_FALSE(target->is_trained());
+    }
+
+    // Unblock dst_path and resume A via train() under 192 KiB budget: A's key
+    // table rebuilds from its retained filter plan without re-running filter_a.
+    ASSERT_TRUE(fs::remove(dst_path));
+    {
+      ASSERT_GT(pool.capacity(), pool.used() + kBudget192KiB);
+      ailego::MemoryReservation filler;
+      ASSERT_NO_THROW(
+          filler.add(pool.capacity() - pool.used() - kBudget192KiB));
+      ASSERT_EQ(0, target->train());
+      EXPECT_TRUE(target->is_trained());
+      EXPECT_EQ(kCount, filter_a_calls.load());
+      ASSERT_EQ(kept_a.size(), target->get_doc_count());
+      ASSERT_EQ(0, target->close());
+    }
+
+    auto reopened = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, reopened);
+    ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(dst_path),
+                                {mmap, false, true}));
+    ASSERT_EQ(kept_a.size(), reopened->get_doc_count());
+    for (uint32_t out_id :
+         {0u, 1u, static_cast<uint32_t>(kept_a.size() / 2),
+          static_cast<uint32_t>(kept_a.size() - 1)}) {
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, reopened->fetch(out_id, &fetched));
+      const auto expected = make_row(kept_a[out_id], 0.0F);
+      EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                            sizeof(expected)),
+                std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+    }
+    ASSERT_EQ(0, reopened->close());
+  }
+
+  ASSERT_EQ(0, src_a->close());
+  ASSERT_EQ(0, src_b->close());
 }
 
 }  // namespace

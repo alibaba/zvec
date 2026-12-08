@@ -857,6 +857,29 @@ int RetainProviderData(const IndexProvider::Pointer &provider,
   return ret;
 }
 
+struct KeySeqHash {
+  uint64_t lo{0xcbf29ce484222325ULL};
+  uint64_t hi{0x84222325cbf29ce4ULL};
+
+  void update(size_t ordinal, uint64_t key) noexcept {
+    uint64_t x = static_cast<uint64_t>(ordinal) ^ (key + 0x9e3779b97f4a7c15ULL);
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    lo = (lo ^ x) * 0x100000001b3ULL;
+
+    uint64_t y = key ^ (static_cast<uint64_t>(ordinal) * 0x94d049bb133111ebULL);
+    y ^= y >> 31;
+    y *= 0x94d049bb133111ebULL;
+    y ^= y >> 29;
+    hi = (hi ^ y) * 0x100000001b3ULL + 0x9e3779b97f4a7c15ULL;
+  }
+
+  bool matches(const MergedProviderIndexHolder::Source &source) const noexcept {
+    return lo == source.key_seq_hash_lo && hi == source.key_seq_hash_hi;
+  }
+};
+
 }  // namespace
 
 class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
@@ -1051,6 +1074,7 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
         if (!source_provider_) return;
         source_iter_ = source_provider_->create_iterator();
         source_ordinal_ = 0;
+        source_key_hash_ = KeySeqHash{};
         reset_filter_cursor();
         if (!source_iter_) {
           LOG_ERROR("Failed to create source provider iterator, source=%zu",
@@ -1073,6 +1097,11 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
           owner_->set_status(IndexError_Mismatch);
           return;
         }
+        const uint64_t source_key = source_iter_->key();
+        if (this->status() != 0) {
+          return;
+        }
+        source_key_hash_.update(source_ordinal_, source_key);
         if (keep_current_ordinal(source, source_ordinal_)) {
           return;
         }
@@ -1088,6 +1117,14 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
             "Source provider iteration changed after filter planning, "
             "source=%zu expected=%zu actual=%zu",
             source_index_, source.iterated_count, source_ordinal_);
+        owner_->set_status(IndexError_Mismatch);
+        return;
+      }
+      if (!source_key_hash_.matches(source)) {
+        LOG_ERROR(
+            "Source provider keys or row order changed after filter planning, "
+            "source=%zu",
+            source_index_);
         owner_->set_status(IndexError_Mismatch);
         return;
       }
@@ -1115,6 +1152,7 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
   size_t cursor_block_{0};
   size_t cursor_item_{0};
   uint64_t output_key_{0};
+  KeySeqHash source_key_hash_{};
   IndexProvider::Pointer source_provider_{};
   IndexHolder::Iterator::Pointer source_iter_{};
   mutable ailego::BudgetedStringWorkspace reverted_;
@@ -1368,19 +1406,26 @@ struct MergedProviderIndexHolder::OrdinalMap {
   }
 };
 
-int MergedProviderIndexHolder::prepare_ordinal_map() {
+int MergedProviderIndexHolder::acquire_ordinal_map(
+    std::shared_ptr<const OrdinalMap> *out) {
+  if (!out) return IndexError_InvalidArgument;
   std::lock_guard<std::mutex> lock(ordinal_mutex_);
   if (status() != 0) return status();
-  if (ordinal_map_) return 0;
+  if (auto existing = ordinal_map_.lock()) {
+    *out = std::move(existing);
+    return 0;
+  }
   try {
     auto map = std::make_shared<OrdinalMap>();
-    const int ret = build_ordinal_map(*map);
+    const int ret = build_ordinal_map(*map, ordinal_map_built_);
     if (ret != 0 || canceled()) {
       const int error = ret != 0 ? ret : IndexError_Canceled;
       if (error != IndexError_NoMemory) set_status(error);
       return error;
     }
-    ordinal_map_ = std::move(map);
+    ordinal_map_ = map;
+    ordinal_map_built_ = true;
+    *out = std::move(map);
     return 0;
   } catch (const std::bad_alloc &) {
     return IndexError_NoMemory;
@@ -1390,7 +1435,8 @@ int MergedProviderIndexHolder::prepare_ordinal_map() {
   return status();
 }
 
-int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map) {
+int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map,
+                                                 bool verify_all_sources) {
   if (sources_.size() > map.sources.max_size()) return IndexError_Overflow;
   map.sources.reserve(sources_.size());
 
@@ -1631,19 +1677,22 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map) {
       if (!iter) return IndexError_Runtime;
       size_t ordinal = 0;
       size_t pushed = 0;
+      KeySeqHash key_hash;
       for (; iter->is_valid(); iter->next(), ++ordinal) {
         if (iter->status() != 0) return iter->status();
         if (canceled()) return IndexError_Canceled;
         if (ordinal >= source.iterated_count) return IndexError_Mismatch;
+        const uint64_t key = iter->key();
+        if (iter->status() != 0) return iter->status();
+        key_hash.update(ordinal, key);
         if (keep(index, ordinal)) {
-          const uint64_t key = iter->key();
-          if (iter->status() != 0) return iter->status();
           if (!push_key(slice, key)) return IndexError_Mismatch;
           ++pushed;
         }
       }
       if (iter->status() != 0) return iter->status();
-      if (ordinal != source.iterated_count || pushed != retained) {
+      if (ordinal != source.iterated_count || pushed != retained ||
+          !key_hash.matches(source)) {
         return IndexError_Mismatch;
       }
     } else if (slice.group_count > 0) {
@@ -1755,6 +1804,26 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map) {
         map.kept_per_group.push_back(running_kept);
       }
       if (running_kept != retained) return IndexError_Mismatch;
+    }
+    if (verify_all_sources && !(slice.use_keys && !source.consecutive_keys)) {
+      auto provider = acquire_provider(index, true);
+      if (!provider) return status();
+      auto iter = provider->create_iterator();
+      if (!iter) return IndexError_Runtime;
+      size_t ordinal = 0;
+      KeySeqHash key_hash;
+      for (; iter->is_valid(); iter->next(), ++ordinal) {
+        if (iter->status() != 0) return iter->status();
+        if (canceled()) return IndexError_Canceled;
+        if (ordinal >= source.iterated_count) return IndexError_Mismatch;
+        const uint64_t key = iter->key();
+        if (iter->status() != 0) return iter->status();
+        key_hash.update(ordinal, key);
+      }
+      if (iter->status() != 0) return iter->status();
+      if (ordinal != source.iterated_count || !key_hash.matches(source)) {
+        return IndexError_Mismatch;
+      }
     }
   }
   return (map.keys32.size() == total_keys32 &&
@@ -1880,15 +1949,11 @@ int MergedProviderIndexHolder::create_ordinal_reader(
     set_status(IndexError_Canceled);
     return status();
   }
-  int ret = prepare_ordinal_map();
+  std::shared_ptr<const OrdinalMap> map;
+  int ret = acquire_ordinal_map(&map);
   if (ret != 0) {
     if (ret != IndexError_NoMemory) set_status(ret);
     return ret;
-  }
-  std::shared_ptr<const OrdinalMap> map;
-  {
-    std::lock_guard<std::mutex> lock(ordinal_mutex_);
-    map = ordinal_map_;
   }
   std::unique_ptr<OrdinalReader> result(
       new (std::nothrow) OrdinalReader(this, std::move(map)));
@@ -2099,6 +2164,7 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
     }
 
     source.consecutive_keys = true;
+    KeySeqHash key_hash;
     size_t ordinal = 0;
     bool data_validated = false;
     ailego::BudgetedStringWorkspace decoded;
@@ -2120,6 +2186,7 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
         this->set_status(IndexError_Overflow);
         return this->status();
       }
+      key_hash.update(ordinal, key);
 
       if (ordinal == 0) source.first_key = key;
       if (source.consecutive_keys &&
@@ -2208,6 +2275,8 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
     }
     source.iterated_count = ordinal;
     source.output_end = count_;
+    source.key_seq_hash_lo = key_hash.lo;
+    source.key_seq_hash_hi = key_hash.hi;
     logical_id_base += source.provider_count;
   }
 

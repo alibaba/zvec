@@ -408,6 +408,7 @@ int IVFIndex::dump_and_open() {
           return 0;
         });
     if (ret != 0) {
+      core::ReleaseBuilderDeferredDumpCache(builder_.get());
       return ret;
     }
 

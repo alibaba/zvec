@@ -1497,23 +1497,21 @@ TEST(MergedProviderIndexHolderTest, OrdinalReadsRejectChangedOrMissingSource) {
       ASSERT_EQ(0, holder.init(IndexFilter()));
       OrdinalAccessHolder::Reader::Pointer reader;
       const int ret = holder.create_ordinal_reader(&reader);
-      if (change_at == 1 && failure != 3) {
+      if (change_at == 1) {
         EXPECT_NE(0, ret);
+        if (failure == 3) {
+          EXPECT_EQ(IndexError_Mismatch, ret);
+        }
         EXPECT_EQ(nullptr, reader);
       } else {
         ASSERT_EQ(0, ret);
         uint64_t key = 0;
         const void *data = nullptr;
         const int read_ret = reader->read(0, &key, &data);
-        // A changed key before mapping belongs to the new consistent pass;
-        // losing a mapped key after mapping is an error.
-        if (change_at == 1 && failure == 3) {
-          EXPECT_EQ(0, read_ret);
-        } else {
-          EXPECT_NE(0, read_ret);
-          EXPECT_EQ(nullptr, data);
-          EXPECT_EQ(read_ret, holder.status());
-        }
+        // Losing a mapped key after mapping is an error.
+        EXPECT_NE(0, read_ret);
+        EXPECT_EQ(nullptr, data);
+        EXPECT_EQ(read_ret, holder.status());
       }
       reader.reset();
       EXPECT_EQ(0u, lifetime->live_count);
@@ -3596,6 +3594,119 @@ TEST(MergedProviderIndexHolderTest,
     ASSERT_EQ(0, holder.init(IndexFilter()));
     OrdinalAccessHolder::Reader::Pointer reader;
     EXPECT_EQ(IndexError_Mismatch, holder.create_ordinal_reader(&reader));
+  }
+}
+
+TEST(MergedProviderIndexHolderTest,
+     OrdinalMapWeakOwnershipReleasesAndVerifiesKeyOrderAcrossRebuilds) {
+  RestoreTestBudget restore;
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(2UL << 20));
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+
+  // 1. Live readers share one OrdinalMap; dropping the last reader releases
+  //    the key table back to MemoryLimitPool; rebuilding succeeds without
+  //    re-running the filter.
+  {
+    constexpr size_t kRows = 2048;
+    std::vector<std::pair<uint64_t, float>> rows;
+    rows.reserve(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+      rows.emplace_back(i * 2, static_cast<float>(i + 1));
+    }
+    auto lifetime = std::make_shared<ProviderLifetimeStats>();
+    MergedProviderIndexHolder holder(
+        IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+        {MakeSource(MakeStreamer(rows, lifetime))}, {},
+        /*prefer_ordinal_reads=*/true);
+    size_t filter_calls = 0;
+    IndexFilter filter;
+    filter.set([&](uint64_t key) {
+      ++filter_calls;
+      return (key / 2) % 4 == 0;
+    });
+    ASSERT_EQ(0, holder.init(filter));
+    EXPECT_EQ(kRows, filter_calls);
+    const size_t used_before_reader = pool.used();
+    const size_t expected_keys_bytes = holder.count() * sizeof(uint32_t);
+
+    OrdinalAccessHolder::Reader::Pointer r1;
+    ASSERT_EQ(0, holder.create_ordinal_reader(&r1));
+    const size_t created_after_r1 = lifetime->created_count;
+    EXPECT_GE(pool.used(), used_before_reader + expected_keys_bytes);
+
+    OrdinalAccessHolder::Reader::Pointer r2;
+    ASSERT_EQ(0, holder.create_ordinal_reader(&r2));
+    // Live reader shares the weak-cached OrdinalMap without rescanning.
+    EXPECT_EQ(created_after_r1, lifetime->created_count);
+
+    r1.reset();
+    EXPECT_GE(pool.used(), used_before_reader + expected_keys_bytes);
+    r2.reset();
+    // Last reader dropped => OrdinalMap immediately released back to pool.
+    EXPECT_EQ(used_before_reader, pool.used());
+
+    // Rebuilding creates a fresh OrdinalMap without re-running filter.
+    OrdinalAccessHolder::Reader::Pointer r3;
+    ASSERT_EQ(0, holder.create_ordinal_reader(&r3));
+    EXPECT_GT(lifetime->created_count, created_after_r1);
+    EXPECT_EQ(kRows, filter_calls);
+    uint64_t out_key = 0;
+    const void *data = nullptr;
+    ASSERT_EQ(0, r3->read(0, &out_key, &data));
+    EXPECT_FLOAT_EQ(2.0f, *static_cast<const float *>(data));
+  }
+
+  // 2. Both sparse and consecutive-key sources reject same-count row
+  //    reordering on OrdinalMap rebuild AND on sequential iterator passes.
+  for (bool consecutive : {false, true}) {
+    for (bool via_sequential : {false, true}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "consecutive=" << consecutive
+                   << " via_sequential=" << via_sequential);
+      std::vector<std::pair<uint64_t, float>> initial_rows;
+      std::vector<std::pair<uint64_t, float>> reordered_rows;
+      for (size_t i = 0; i < 16; ++i) {
+        const uint64_t k = consecutive ? i : i * 2;
+        initial_rows.emplace_back(k, static_cast<float>(i + 1));
+      }
+      reordered_rows = initial_rows;
+      std::swap(reordered_rows[2], reordered_rows[11]);
+
+      bool swapped = false;
+      auto lifetime = std::make_shared<ProviderLifetimeStats>();
+      auto owner = std::make_shared<TestStreamer>(
+          [&](size_t) -> IndexProvider::Pointer {
+            return MakeProvider(swapped ? reordered_rows : initial_rows);
+          },
+          lifetime);
+      MergedProviderIndexHolder holder(
+          IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+          {MakeSource(owner)}, {}, /*prefer_ordinal_reads=*/true);
+      ASSERT_EQ(0, holder.init(IndexFilter()));
+
+      // Build and drop an initial reader so the next reader is a rebuild.
+      {
+        OrdinalAccessHolder::Reader::Pointer r;
+        ASSERT_EQ(0, holder.create_ordinal_reader(&r));
+      }
+
+      swapped = true;
+      if (!via_sequential) {
+        OrdinalAccessHolder::Reader::Pointer r;
+        EXPECT_EQ(IndexError_Mismatch, holder.create_ordinal_reader(&r));
+        EXPECT_EQ(nullptr, r);
+        EXPECT_EQ(IndexError_Mismatch, holder.status());
+      } else {
+        IndexHolder::Iterator::Pointer iter;
+        ASSERT_EQ(0, holder.create_sequential_iterator(&iter));
+        size_t seen = 0;
+        for (; iter->is_valid(); iter->next(), ++seen) {
+          ASSERT_NE(nullptr, iter->data());
+        }
+        EXPECT_EQ(IndexError_Mismatch, iter->status());
+        EXPECT_EQ(IndexError_Mismatch, holder.status());
+      }
+    }
   }
 }
 

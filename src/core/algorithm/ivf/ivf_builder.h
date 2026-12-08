@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/core/framework/index_builder.h>
 #include <zvec/core/framework/index_meta.h>
 #include "utility/ordinal_access_holder.h"
@@ -66,6 +67,10 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
 
   bool dump_reads_external_source() const override {
     return state_ == BUILT && dump_reads_external_source_;
+  }
+
+  void release_deferred_dump_cache() override {
+    source_reader_.reset();
   }
 
   //! Retrieve statistics
@@ -132,7 +137,7 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
 
     //! Retrieve count of elements in holder (-1 indicates unknown)
     size_t count() const override {
-      return keys_.size();
+      return lifetime_ ? borrowed_keys_.size() : keys_.size();
     }
 
     //! Retrieve dimension
@@ -161,23 +166,44 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
           new RandomAccessIndexHolder::Iterator(this));
     }
 
-    void reserve(size_t elems) {
-      if (lifetime_) {
-        vectors_.reserve(elems);
-      } else {
-        features_->reserve(elems);
+    int reserve(size_t elems) {
+      try {
+        if (lifetime_) {
+          vectors_.reserve(elems);
+          borrowed_keys_.reserve(elems);
+        } else {
+          features_->reserve(elems);
+          keys_.reserve(elems);
+        }
+        return 0;
+      } catch (const std::bad_alloc &) {
+        if (lifetime_) {
+          ailego::BudgetedVector<const void *>().swap(vectors_);
+          ailego::BudgetedVector<uint64_t>().swap(borrowed_keys_);
+        }
+        return IndexError_NoMemory;
       }
-      keys_.reserve(elems);
     }
 
     //! Append an element into holder
-    void emplace(uint64_t pkey, const void *vec) {
-      if (lifetime_) {
-        vectors_.emplace_back(vec);
-      } else {
-        features_->emplace(vec);
+    int emplace(uint64_t pkey, const void *vec) {
+      try {
+        if (lifetime_) {
+          vectors_.emplace_back(vec);
+          try {
+            borrowed_keys_.emplace_back(pkey);
+          } catch (...) {
+            vectors_.pop_back();
+            throw;
+          }
+        } else {
+          features_->emplace(vec);
+          keys_.emplace_back(pkey);
+        }
+        return 0;
+      } catch (const std::bad_alloc &) {
+        return IndexError_NoMemory;
       }
-      keys_.emplace_back(pkey);
     }
 
     //! Retrieve feature via local id
@@ -191,6 +217,10 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
 
     //! Retrieve key via local id
     uint64_t key(size_t id) const {
+      if (lifetime_) {
+        ailego_assert_with(id < borrowed_keys_.size(), "Index Overflow");
+        return borrowed_keys_[id];
+      }
       ailego_assert_with(id < keys_.size(), "Index Overflow");
       return keys_[id];
     }
@@ -203,7 +233,10 @@ class IVFBuilder : public IndexBuilder, public DeferredDumpBuilder {
     //! Members
     CompactIndexFeatures::Pointer features_{};
     std::vector<uint64_t> keys_{};
-    std::vector<const void *> vectors_{};
+    // Charge borrowed pointer/key tables to MemoryLimitPool on the legal
+    // retain_stable_data() path so borrowing never bypasses the pool budget.
+    ailego::BudgetedVector<uint64_t> borrowed_keys_{};
+    ailego::BudgetedVector<const void *> vectors_{};
     // Keep borrowed addresses valid through quantizer training and repeat
     // dumps.
     std::shared_ptr<const void> lifetime_{};

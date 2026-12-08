@@ -112,11 +112,21 @@ class DeferredDumpBuilder {
   virtual ~DeferredDumpBuilder() = default;
 
   virtual bool dump_reads_external_source() const = 0;
+
+  // Release cached dump-only lookup tables while keeping the built result and
+  // input filter plan intact for retry.
+  virtual void release_deferred_dump_cache() {}
 };
 
 inline bool BuilderDumpReadsExternalSource(const IndexBuilder *builder) {
   const auto *deferred = dynamic_cast<const DeferredDumpBuilder *>(builder);
   return deferred != nullptr && deferred->dump_reads_external_source();
+}
+
+inline void ReleaseBuilderDeferredDumpCache(IndexBuilder *builder) {
+  if (auto *deferred = dynamic_cast<DeferredDumpBuilder *>(builder)) {
+    deferred->release_deferred_dump_cache();
+  }
 }
 
 }  // namespace core

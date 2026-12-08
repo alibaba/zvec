@@ -462,6 +462,15 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   quantizers_.clear();
   error_ = false;
   err_code_ = 0;
+  AILEGO_DEFER([&]() {
+    if (state_ != BUILT) {
+      holder_.reset();
+      source_reader_.reset();
+      source_holder_.reset();
+      stable_source_holder_.reset();
+      dump_reads_external_source_ = false;
+    }
+  });
 
   const bool input_reads_external = HolderReadsExternalSource(holder.get());
 
@@ -473,8 +482,7 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
       params_.get_as_string(PARAM_IVF_BUILDER_QUANTIZER_CLASS).empty() &&
       holder->count() <= std::numeric_limits<uint32_t>::max()) {
     ordinal_ret = ordinal_holder->create_ordinal_reader(&source_reader_);
-    if (ordinal_ret != 0 && ordinal_ret != IndexError_NotImplemented &&
-        ordinal_ret != IndexError_NoMemory) {
+    if (ordinal_ret != 0 && ordinal_ret != IndexError_NotImplemented) {
       return ordinal_ret;
     }
     if (ordinal_ret == 0) {
@@ -497,10 +505,6 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
       LOG_INFO(
           "Using stable source vectors for IVF: count=%zu, saved_bytes=%zu",
           holder->count(), holder->count() * meta_.element_size());
-    } else if (ordinal_ret == IndexError_NoMemory) {
-      // Only fall back from ordinal-reader NoMemory to stable mmap borrowing;
-      // do not materialize paged inputs into unbudgeted memory.
-      return ordinal_ret;
     } else if (ret != IndexError_NotImplemented) {
       return ret;
     }
@@ -511,7 +515,10 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
       return IndexError_NoMemory;
     }
     if (holder->count() > 0) {
-      holder_->reserve(holder->count());
+      if (const int reserve_ret = holder_->reserve(holder->count());
+          reserve_ret != 0) {
+        return reserve_ret;
+      }
     }
     IndexHolder::Iterator::Pointer iter;
     if (const int iter_ret = CreateHolderIterator(holder.get(), &iter);
@@ -532,7 +539,10 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
       if (!data) {
         return IndexError_ReadData;
       }
-      holder_->emplace(key, data);
+      if (const int emplace_ret = holder_->emplace(key, data);
+          emplace_ret != 0) {
+        return emplace_ret;
+      }
     }
     if (iter->status() != 0) {
       return iter->status();
@@ -903,6 +913,21 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
       source_reader_->reset();
     }
   });
+  if (!source_reader_ && source_holder_) {
+    auto *ordinal_holder =
+        dynamic_cast<OrdinalAccessHolder *>(source_holder_.get());
+    if (!ordinal_holder) {
+      return IndexError_Runtime;
+    }
+    const int reader_ret =
+        ordinal_holder->create_ordinal_reader(&source_reader_);
+    if (reader_ret != 0) {
+      return reader_ret;
+    }
+    if (!source_reader_) {
+      return IndexError_Runtime;
+    }
+  }
   if (const int valid_ret = validate_borrowed_source(/*check_layout=*/true);
       valid_ret != 0) {
     return valid_ret;

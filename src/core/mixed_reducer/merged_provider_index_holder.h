@@ -57,8 +57,6 @@ class MergedProviderIndexHolder final : public IndexHolder,
     // the source is closed, reopened, or destroyed before deferred output ends.
     std::shared_ptr<const std::atomic<bool>> session_active{};
     IndexQueryMeta provider_meta{};
-    // Decode with the quantizer (preferred) or the legacy reformer.
-    bool need_revert{false};
 
     struct FilterBlock {
       enum class Kind : uint8_t {
@@ -158,6 +156,15 @@ class MergedProviderIndexHolder final : public IndexHolder,
     // 0 B all-kept runs, packed 16-bit filtered-offset blocks, packed multi-run
     // blocks, and word-trimmed chunk bitmaps.
     FilterBlockDir filter_blocks{};
+    // Exclusive merged end. Consecutive keys use the unfiltered rank.
+    size_t output_end{0};
+    uint64_t first_key{0};
+    // 128-bit digest of the planned (ordinal, key) sequence used to detect key
+    // or row-order changes across ordinal-map rebuilds and sequential passes.
+    uint64_t key_seq_hash_lo{0};
+    uint64_t key_seq_hash_hi{0};
+    // Decode with the quantizer (preferred) or the legacy reformer.
+    bool need_revert{false};
     bool wide_ordinals{false};
     // True when at least one retained source key exceeds UINT32_MAX, requiring
     // 64-bit entries if this source uses a per-row key table in OrdinalMap.
@@ -165,10 +172,7 @@ class MergedProviderIndexHolder final : public IndexHolder,
     // True when at least one block benefits from an optional kept_per_group
     // rank table (kBitmap or multi-run kRunSparse exceeding small scan limit).
     bool needs_rank_index{false};
-    // Exclusive merged end. Consecutive keys use the unfiltered rank.
-    size_t output_end{0};
     bool consecutive_keys{false};
-    uint64_t first_key{0};
   };
 
   MergedProviderIndexHolder(IndexQueryMeta output_meta,
@@ -207,8 +211,8 @@ class MergedProviderIndexHolder final : public IndexHolder,
   class OrdinalReader;
   struct OrdinalMap;
 
-  int prepare_ordinal_map();
-  int build_ordinal_map(OrdinalMap &map);
+  int acquire_ordinal_map(std::shared_ptr<const OrdinalMap> *out);
+  int build_ordinal_map(OrdinalMap &map, bool verify_all_sources);
 
   IndexProvider::Pointer acquire_provider(size_t source_index,
                                           bool validate_planned_count);
@@ -226,7 +230,10 @@ class MergedProviderIndexHolder final : public IndexHolder,
   bool initialized_{false};
   bool prefer_ordinal_reads_{false};
   std::mutex ordinal_mutex_;
-  std::shared_ptr<OrdinalMap> ordinal_map_;
+  // Weak reference lets concurrent live readers share one OrdinalMap while
+  // releasing the key table as soon as the last reader is destroyed.
+  std::weak_ptr<OrdinalMap> ordinal_map_;
+  bool ordinal_map_built_{false};
   std::atomic<int> status_{0};
   std::atomic<bool> *stop_flag_{nullptr};
 };

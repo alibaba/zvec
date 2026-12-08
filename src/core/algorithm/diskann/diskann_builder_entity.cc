@@ -577,6 +577,18 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
     index_size = doc_cnt * sector_num_per_node * DiskAnnUtil::kSectorSize;
   }
 
+  if (iter) {
+    if (const int status = iter->status(); status != 0) {
+      return status;
+    }
+    if (iter->is_valid()) {
+      return IndexError_Mismatch;
+    }
+    if (const int status = iter->status(); status != 0) {
+      return status;
+    }
+  }
+
   size_t padding_size = AlignSize(write_size) - write_size;
   if (padding_size > 0) {
     std::string padding(padding_size, '\0');
