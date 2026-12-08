@@ -3089,6 +3089,214 @@ TEST(MergedProviderIndexHolderTest,
   }
 }
 
+TEST(MergedProviderIndexHolderTest,
+     OrdinalMapDropsOptionalKeysBeforeRejectingMandatorySparseKeys) {
+  class StridedKeyProvider final : public IndexProvider {
+   public:
+    StridedKeyProvider(size_t count, uint64_t key_base, uint64_t key_stride,
+                       float value_base)
+        : count_(count),
+          key_base_(key_base),
+          key_stride_(key_stride),
+          value_base_(value_base) {}
+    class Iter final : public IndexProvider::Iterator {
+     public:
+      Iter(size_t count, uint64_t key_base, uint64_t key_stride,
+           float value_base)
+          : count_(count),
+            key_base_(key_base),
+            key_stride_(key_stride),
+            value_base_(value_base) {}
+      const void *data() const override {
+        buf_[0] = value_base_ + static_cast<float>(pos_ + 1);
+        buf_[1] = static_cast<float>((pos_ % 97) + 1);
+        return buf_;
+      }
+      bool is_valid() const override {
+        return pos_ < count_;
+      }
+      uint64_t key() const override {
+        return key_base_ + static_cast<uint64_t>(pos_) * key_stride_;
+      }
+      void next() override {
+        ++pos_;
+      }
+
+     private:
+      size_t count_{0};
+      uint64_t key_base_{0};
+      uint64_t key_stride_{1};
+      float value_base_{0.0f};
+      size_t pos_{0};
+      mutable float buf_[kDimension]{};
+    };
+    IndexProvider::Iterator::Pointer create_iterator() override {
+      return std::make_unique<Iter>(count_, key_base_, key_stride_,
+                                    value_base_);
+    }
+    size_t count() const override {
+      return count_;
+    }
+    size_t dimension() const override {
+      return kDimension;
+    }
+    IndexMeta::DataType data_type() const override {
+      return IndexMeta::DataType::DT_FP32;
+    }
+    size_t element_size() const override {
+      return sizeof(float) * kDimension;
+    }
+    const void *get_vector(uint64_t key) const override {
+      if (key < key_base_ || (key - key_base_) % key_stride_ != 0) {
+        return nullptr;
+      }
+      const size_t pos = static_cast<size_t>((key - key_base_) / key_stride_);
+      if (pos >= count_) return nullptr;
+      vec_[0] = value_base_ + static_cast<float>(pos + 1);
+      vec_[1] = static_cast<float>((pos % 97) + 1);
+      return vec_;
+    }
+    int get_vector(uint64_t, IndexStorage::MemoryBlock &) const override {
+      return IndexError_NotImplemented;
+    }
+    const std::string &owner_class() const override {
+      static const std::string kName = "StridedKeyProvider";
+      return kName;
+    }
+
+   private:
+    size_t count_{0};
+    uint64_t key_base_{0};
+    uint64_t key_stride_{1};
+    float value_base_{0.0f};
+    mutable float vec_[kDimension]{};
+  };
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  struct RestorePoolGuard {
+    size_t cap;
+    ~RestorePoolGuard() {
+      (void)ailego::MemoryLimitPool::get_instance().init(cap);
+    }
+  } restore_pool{previous_capacity};
+
+  // Interleave two consecutive-key sources (each triggering optional per-row
+  // keys: trimmed kBitmap + retained <= num_groups) with two sparse-key sources
+  // (requiring mandatory per-row keys).
+  constexpr size_t kConsecRows = 262144u;  // 1,024 rank groups
+  constexpr size_t kSparse1Rows = 256u;
+  constexpr size_t kSparse3Rows = 128u;
+  auto keep_src0 = [](uint64_t k) { return k < 1200u && (k % 2u) == 0u; };
+  auto keep_src2 = [](uint64_t k) { return k < 1000u && (k % 2u) == 0u; };
+
+  std::vector<float> expected_vals;
+  for (uint64_t k = 0; k < kConsecRows; ++k) {
+    if (keep_src0(k)) expected_vals.push_back(10000.0f + static_cast<float>(k + 1));
+  }
+  for (size_t i = 0; i < kSparse1Rows; ++i) {
+    expected_vals.push_back(20000.0f + static_cast<float>(i + 1));
+  }
+  for (uint64_t k = 0; k < kConsecRows; ++k) {
+    if (keep_src2(k)) expected_vals.push_back(30000.0f + static_cast<float>(k + 1));
+  }
+  for (size_t i = 0; i < kSparse3Rows; ++i) {
+    expected_vals.push_back(40000.0f + static_cast<float>(i + 1));
+  }
+  // 600 + 256 + 500 + 128 = 1,484 kept rows.
+  ASSERT_EQ(1484u, expected_vals.size());
+
+  auto lifetime = std::make_shared<ProviderLifetimeStats>();
+  auto owner0 = std::make_shared<TestStreamer>(
+      [kConsecRows](size_t) -> IndexProvider::Pointer {
+        return std::make_shared<StridedKeyProvider>(kConsecRows, 0, 1, 10000.0f);
+      },
+      lifetime);
+  auto owner1 = std::make_shared<TestStreamer>(
+      [kSparse1Rows](size_t) -> IndexProvider::Pointer {
+        return std::make_shared<StridedKeyProvider>(kSparse1Rows, 0, 2, 20000.0f);
+      },
+      lifetime);
+  auto owner2 = std::make_shared<TestStreamer>(
+      [kConsecRows](size_t) -> IndexProvider::Pointer {
+        return std::make_shared<StridedKeyProvider>(kConsecRows, 0, 1, 30000.0f);
+      },
+      lifetime);
+  auto owner3 = std::make_shared<TestStreamer>(
+      [kSparse3Rows](size_t) -> IndexProvider::Pointer {
+        return std::make_shared<StridedKeyProvider>(kSparse3Rows, 1000, 3,
+                                                    40000.0f);
+      },
+      lifetime);
+
+  auto make_filter = [&]() {
+    IndexFilter filter;
+    filter.set([&](uint64_t logical_key) {
+      if (logical_key < kConsecRows) {
+        return !keep_src0(logical_key);
+      }
+      if (logical_key < kConsecRows + kSparse1Rows) {
+        return false;
+      }
+      if (logical_key < 2u * kConsecRows + kSparse1Rows) {
+        return !keep_src2(logical_key - (kConsecRows + kSparse1Rows));
+      }
+      return false;
+    });
+    return filter;
+  };
+
+  // 1. Combined keys need 1,484 * 8 + 24 = 11,896 B, while mandatory sparse
+  //    keys alone need 384 * 8 + 24 = 3,096 B (+ ~152 B slices). Under 4,500 B
+  //    remaining budget, create_ordinal_reader must drop the optional slices
+  //    from sources 0 & 2, allocate only the 384 mandatory keys for sources
+  //    1 & 3, and resolve every single rank accurately.
+  {
+    MergedProviderIndexHolder holder(
+        IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+        {MakeSource(owner0), MakeSource(owner1), MakeSource(owner2),
+         MakeSource(owner3)},
+        {}, /*prefer_ordinal_reads=*/true);
+    ASSERT_EQ(0, holder.init(make_filter()));
+    ASSERT_EQ(expected_vals.size(), holder.count());
+
+    OrdinalAccessHolder::Reader::Pointer reader;
+    {
+      ailego::MemoryReservation filler;
+      ASSERT_GT(pool.capacity(), pool.used() + 4500u);
+      ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - 4500u));
+      ASSERT_EQ(0, holder.create_ordinal_reader(&reader));
+      ASSERT_NE(nullptr, reader);
+    }
+    for (size_t rank = 0; rank < expected_vals.size(); ++rank) {
+      uint64_t out_key = 0;
+      const void *data = nullptr;
+      ASSERT_EQ(0, reader->read(rank, &out_key, &data)) << "rank=" << rank;
+      EXPECT_EQ(rank, out_key);
+      EXPECT_FLOAT_EQ(expected_vals[rank], *static_cast<const float *>(data))
+          << "rank=" << rank;
+    }
+  }
+
+  // 2. When remaining budget cannot even fit the mandatory 384 keys (3,096 B),
+  //    create_ordinal_reader must still return IndexError_NoMemory cleanly.
+  {
+    MergedProviderIndexHolder holder(
+        IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+        {MakeSource(owner0), MakeSource(owner1), MakeSource(owner2),
+         MakeSource(owner3)},
+        {}, /*prefer_ordinal_reads=*/true);
+    ASSERT_EQ(0, holder.init(make_filter()));
+
+    ailego::MemoryReservation filler;
+    ASSERT_GT(pool.capacity(), pool.used() + 1500u);
+    ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - 1500u));
+    OrdinalAccessHolder::Reader::Pointer reader;
+    EXPECT_EQ(IndexError_NoMemory, holder.create_ordinal_reader(&reader));
+  }
+}
+
 }  // namespace
 }  // namespace core
 }  // namespace zvec

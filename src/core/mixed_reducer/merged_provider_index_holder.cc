@@ -1452,26 +1452,34 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map) {
     return IndexError_Overflow;
   }
   if (total_keys > 0) {
-    bool all_key_slices_consecutive = true;
-    for (size_t i = 0; i < sources_.size(); ++i) {
-      if (map.sources[i].use_keys && !sources_[i].consecutive_keys) {
-        all_key_slices_consecutive = false;
-        break;
-      }
-    }
     try {
       map.keys.reserve(total_keys);
     } catch (const std::bad_alloc &) {
-      if (!all_key_slices_consecutive) {
+      // Drop optional per-row key slices for consecutive-key sources (which
+      // can resolve ranks directly via filter_blocks) and retry with only the
+      // mandatory key slices required by non-consecutive-key sources.
+      size_t required_keys = 0;
+      size_t req_source_begin = 0;
+      for (size_t i = 0; i < sources_.size(); ++i) {
+        const size_t retained = sources_[i].output_end - req_source_begin;
+        req_source_begin = sources_[i].output_end;
+        auto &slice = map.sources[i];
+        if (!slice.use_keys) continue;
+        if (sources_[i].consecutive_keys) {
+          slice.use_keys = false;
+          slice.key_offset = 0;
+        } else {
+          slice.key_offset = required_keys;
+          required_keys += retained;
+        }
+      }
+      if (required_keys == total_keys) {
         throw;
       }
-      // Consecutive-key sources can resolve ranks directly via filter_blocks
-      // without the optional per-row key table.
-      for (auto &slice : map.sources) {
-        slice.use_keys = false;
-        slice.key_offset = 0;
+      total_keys = required_keys;
+      if (total_keys > 0) {
+        map.keys.reserve(total_keys);
       }
-      total_keys = 0;
     }
   }
   if (total_groups > 0) {

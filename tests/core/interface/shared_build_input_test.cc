@@ -5880,6 +5880,274 @@ TEST_F(SharedBuildInputTest, IvfMmapMergeManyShortRunsPerChunk) {
 }
 
 TEST_F(SharedBuildInputTest,
+       IvfMmapMergeMixedConsecutiveAndSparseKeySourcesDropsOptionalKeys) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr size_t kDimension = 8;
+  // Source 0: 524,288 consecutive-key rows (2,048 rank groups); keeping 1,600
+  // alternating rows in chunk 0 selects a 424 B trimmed kBitmap with optional
+  // per-row keys (1,600 * 8 = 12,800 B <= 2,048 * 8 B).
+  // Source 1: 256 sparse-key rows (keys 0, 2, ..., 510) requiring 2,072 B
+  // mandatory keys.
+  // Under 9,000 B remaining budget, combined keys (14,896 B) do not fit, nor
+  // does a 1,856-row stable fallback holder, so merge succeeds only when
+  // build_ordinal_map() drops source 0's optional keys and retries with source
+  // 1's mandatory 2,072 B key table.
+  constexpr uint32_t kConsecCount = 524288;
+  constexpr uint32_t kSparseCount = 256;
+  constexpr size_t kRemainingBudget = 9000;
+
+  auto make_consec_row = [](uint32_t id) {
+    std::array<float, kDimension> row;
+    for (size_t d = 0; d < kDimension; ++d) {
+      row[d] = static_cast<float>((id % 256u) + 1u) * 0.5F +
+               static_cast<float>(id / 256u) * 0.125F +
+               static_cast<float>(d) * 0.0625F;
+    }
+    return row;
+  };
+  auto make_sparse_row = [](uint32_t idx) {
+    std::array<float, kDimension> row;
+    for (size_t d = 0; d < kDimension; ++d) {
+      row[d] = 5000.0F + static_cast<float>(idx + 1u) * 0.75F +
+               static_cast<float>(d) * 0.125F;
+    }
+    return row;
+  };
+  auto keep_consec = [](uint64_t key) -> bool {
+    return key < 3200u && (key % 2u) == 0u;
+  };
+
+  auto consec_param = FlatIndexParamBuilder()
+                          .with_data_type(DataType::DT_FP32)
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_dimension(kDimension)
+                          .build();
+  const fs::path src0_path = directory_ / "mixed_consec_src0.flat";
+  auto src0 = IndexFactory::CreateAndInitIndex(*consec_param);
+  ASSERT_NE(nullptr, src0);
+  ASSERT_EQ(0, src0->open(ailego::FileHelper::PathToUtf8(src0_path),
+                          {mmap, true}));
+  std::vector<std::array<float, kDimension>> expected_rows;
+  expected_rows.reserve(1600u + kSparseCount);
+  for (uint32_t i = 0; i < kConsecCount; ++i) {
+    const auto row = make_consec_row(i);
+    ASSERT_EQ(0, src0->add(VectorData{DenseVector{row.data()}}, i));
+    if (keep_consec(i)) {
+      expected_rows.push_back(row);
+    }
+  }
+  ASSERT_EQ(1600u, expected_rows.size());
+  ASSERT_EQ(0, src0->flush());
+
+  auto sparse_param = FlatIndexParamBuilder()
+                          .with_data_type(DataType::DT_FP32)
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_dimension(kDimension)
+                          .with_use_id_map(true)
+                          .build();
+  const fs::path src1_path = directory_ / "mixed_sparse_src1.flat";
+  auto src1 = IndexFactory::CreateAndInitIndex(*sparse_param);
+  ASSERT_NE(nullptr, src1);
+  ASSERT_EQ(0, src1->open(ailego::FileHelper::PathToUtf8(src1_path),
+                          {mmap, true}));
+  const core::IndexQueryMeta qmeta(core::IndexMeta::DataType::DT_FP32,
+                                   kDimension);
+  auto streamer1 = src1->index_searcher();
+  ASSERT_NE(nullptr, streamer1);
+  auto ctx1 = streamer1->create_context();
+  ASSERT_NE(nullptr, ctx1);
+  for (uint32_t i = 0; i < kSparseCount; ++i) {
+    const auto row = make_sparse_row(i);
+    ASSERT_EQ(0, streamer1->add_impl(static_cast<uint64_t>(i) * 2u, row.data(),
+                                     qmeta, ctx1));
+    expected_rows.push_back(row);
+  }
+  ASSERT_EQ(1856u, expected_rows.size());
+  ASSERT_EQ(0, src1->flush());
+
+  auto ivf_param = IVFIndexParamBuilder()
+                       .with_data_type(DataType::DT_FP32)
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_dimension(kDimension)
+                       .with_n_list(4)
+                       .with_n_iters(2)
+                       .build();
+
+  const fs::path dst_path = directory_ / "mixed_consec_sparse_dst.ivf";
+  std::atomic<uint64_t> filter_calls{0};
+  IndexFilter filter;
+  filter.set([&](uint64_t logical_key) {
+    filter_calls.fetch_add(1, std::memory_order_relaxed);
+    if (logical_key < kConsecCount) {
+      return !keep_consec(logical_key);
+    }
+    return false;
+  });
+
+  {
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    ASSERT_GT(pool.capacity(), pool.used() + kRemainingBudget);
+    ailego::MemoryReservation filler;
+    ASSERT_NO_THROW(
+        filler.add(pool.capacity() - pool.used() - kRemainingBudget));
+
+    auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(dst_path),
+                              {mmap, true}));
+    ASSERT_EQ(0, target->merge({src0, src1}, filter))
+        << "filter_calls=" << filter_calls.load();
+    EXPECT_TRUE(target->is_trained());
+    ASSERT_EQ(expected_rows.size(), target->get_doc_count());
+    ASSERT_EQ(0, target->close());
+  }
+  EXPECT_EQ(static_cast<uint64_t>(kConsecCount) + kSparseCount,
+            filter_calls.load());
+  ASSERT_EQ(0, src0->close());
+  ASSERT_EQ(0, src1->close());
+
+  auto reopened = IndexFactory::CreateAndInitIndex(*ivf_param);
+  ASSERT_NE(nullptr, reopened);
+  ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(dst_path),
+                              {mmap, false, true}));
+  ASSERT_EQ(expected_rows.size(), reopened->get_doc_count());
+  for (uint32_t out_id = 0; out_id < expected_rows.size(); ++out_id) {
+    VectorDataBuffer fetched;
+    ASSERT_EQ(0, reopened->fetch(out_id, &fetched)) << "out_id=" << out_id;
+    const auto &expected = expected_rows[out_id];
+    EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                          sizeof(expected)),
+              std::get<DenseVectorBuffer>(fetched.vector_buffer).data)
+        << "out_id=" << out_id;
+  }
+  ASSERT_EQ(0, reopened->close());
+
+  // Also cover real consecutive-key Flat (400 kept -> 3,200 B optional keys) +
+  // non-consecutive-key IVF source (500 kept -> 4,000 B mandatory keys, no
+  // stable-pointer fallback) across 6,000 B, 7,000 B, and 8,000 B budgets.
+  {
+    constexpr uint32_t kFlatCount = 131072;  // 512 rank groups (> 400 kept)
+    constexpr uint32_t kIvfSrcCount = 500;
+    auto keep_flat = [](uint64_t key) -> bool {
+      return key < 800u && (key % 2u) == 0u;  // 400 alternating rows -> kBitmap
+    };
+
+    const fs::path flat_src_path = directory_ / "mixed_flat_ivf_flat_src.flat";
+    auto flat_src = IndexFactory::CreateAndInitIndex(*consec_param);
+    ASSERT_NE(nullptr, flat_src);
+    ASSERT_EQ(0, flat_src->open(ailego::FileHelper::PathToUtf8(flat_src_path),
+                                {mmap, true}));
+    std::vector<std::array<float, kDimension>> flat_kept_rows;
+    flat_kept_rows.reserve(400u);
+    for (uint32_t i = 0; i < kFlatCount; ++i) {
+      const auto row = make_consec_row(i);
+      ASSERT_EQ(0, flat_src->add(VectorData{DenseVector{row.data()}}, i));
+      if (keep_flat(i)) {
+        flat_kept_rows.push_back(row);
+      }
+    }
+    ASSERT_EQ(400u, flat_kept_rows.size());
+    ASSERT_EQ(0, flat_src->flush());
+
+    const fs::path ivf_src_path = directory_ / "mixed_flat_ivf_ivf_src.ivf";
+    auto ivf_src = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, ivf_src);
+    ASSERT_EQ(0, ivf_src->open(ailego::FileHelper::PathToUtf8(ivf_src_path),
+                               {mmap, true}));
+    for (uint32_t i = 0; i < kIvfSrcCount; ++i) {
+      // Interleave 4 distinct clusters so IVF posting order is non-consecutive.
+      std::array<float, kDimension> row;
+      const float cluster_base = static_cast<float>((i % 4u) * 1000u) + 8000.0F;
+      for (size_t d = 0; d < kDimension; ++d) {
+        row[d] = cluster_base + static_cast<float>(i) * 0.25F +
+                 static_cast<float>(d) * 0.0625F;
+      }
+      ASSERT_EQ(0, ivf_src->add(VectorData{DenseVector{row.data()}},
+                                static_cast<uint32_t>(i * 2u)));
+    }
+    ASSERT_EQ(0, ivf_src->train());
+
+    // Capture the exact iteration order of the IVF source provider so we verify
+    // every single output ID and vector after merge & reopen.
+    std::vector<std::array<float, kDimension>> expected_mixed_rows =
+        flat_kept_rows;
+    expected_mixed_rows.reserve(400u + kIvfSrcCount);
+    {
+      auto ivf_provider = ivf_src->index_searcher()->create_provider();
+      ASSERT_NE(nullptr, ivf_provider);
+      auto it = ivf_provider->create_iterator();
+      ASSERT_NE(nullptr, it);
+      bool saw_non_consecutive = false;
+      uint64_t first_key = 0;
+      size_t ord = 0;
+      for (; it->is_valid(); it->next(), ++ord) {
+        if (ord == 0) first_key = it->key();
+        if (it->key() < ord || it->key() - ord != first_key) {
+          saw_non_consecutive = true;
+        }
+        std::array<float, kDimension> row{};
+        std::memcpy(row.data(), it->data(), sizeof(row));
+        expected_mixed_rows.push_back(row);
+      }
+      ASSERT_TRUE(saw_non_consecutive);
+    }
+    ASSERT_EQ(900u, expected_mixed_rows.size());
+
+    for (size_t budget : {size_t{6000}, size_t{7000}, size_t{8000}}) {
+      SCOPED_TRACE(budget);
+      const fs::path mixed_dst =
+          directory_ / ("mixed_flat_ivf_dst_" + std::to_string(budget) + ".ivf");
+      std::atomic<uint64_t> calls{0};
+      IndexFilter f;
+      f.set([&](uint64_t logical_key) {
+        calls.fetch_add(1, std::memory_order_relaxed);
+        if (logical_key < kFlatCount) {
+          return !keep_flat(logical_key);
+        }
+        return false;
+      });
+      {
+        auto &pool = ailego::MemoryLimitPool::get_instance();
+        ASSERT_GT(pool.capacity(), pool.used() + budget);
+        ailego::MemoryReservation filler;
+        ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - budget));
+
+        auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+        ASSERT_NE(nullptr, target);
+        ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(mixed_dst),
+                                  {mmap, true}));
+        ASSERT_EQ(0, target->merge({flat_src, ivf_src}, f))
+            << "budget=" << budget << " calls=" << calls.load();
+        EXPECT_TRUE(target->is_trained());
+        ASSERT_EQ(900u, target->get_doc_count());
+        ASSERT_EQ(0, target->close());
+      }
+      EXPECT_EQ(static_cast<uint64_t>(kFlatCount) + kIvfSrcCount, calls.load());
+
+      auto verify = IndexFactory::CreateAndInitIndex(*ivf_param);
+      ASSERT_NE(nullptr, verify);
+      ASSERT_EQ(0, verify->open(ailego::FileHelper::PathToUtf8(mixed_dst),
+                                {mmap, false, true}));
+      ASSERT_EQ(900u, verify->get_doc_count());
+      for (uint32_t out_id = 0; out_id < expected_mixed_rows.size(); ++out_id) {
+        VectorDataBuffer fetched;
+        ASSERT_EQ(0, verify->fetch(out_id, &fetched)) << "out_id=" << out_id;
+        const auto &exp = expected_mixed_rows[out_id];
+        EXPECT_EQ(std::string(reinterpret_cast<const char *>(exp.data()),
+                              sizeof(exp)),
+                  std::get<DenseVectorBuffer>(fetched.vector_buffer).data)
+            << "out_id=" << out_id;
+      }
+      ASSERT_EQ(0, verify->close());
+    }
+    ASSERT_EQ(0, flat_src->close());
+    ASSERT_EQ(0, ivf_src->close());
+  }
+}
+
+TEST_F(SharedBuildInputTest,
        IvfMmapStableFallbackProviderAllocFailureIsRetryable) {
   using namespace core_interface;
   namespace fs = std::filesystem;
