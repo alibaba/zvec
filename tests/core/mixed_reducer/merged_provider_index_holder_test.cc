@@ -2218,16 +2218,20 @@ TEST(MergedProviderIndexHolderTest,
         return !(loc >= 300 && loc < 350);
       }
       if (chunk == 3) {
-        // kAllKept -> kFilteredSparse -> kBitmap at filtered #129.
-        return !(loc >= 400 && loc < 600);
+        // Scattered drops every 50 rows force kFilteredSparse -> kBitmap at
+        // drop #129.
+        return !(loc < 7500 && (loc % 50) == 49);
       }
       if (chunk == 4) {
-        // kKeptSparse16 -> kBitmap (50% alternating).
+        // Unaligned kAllKept [0, 257) + dense 50%-kept kBitmap starting at 258
+        // (sharing 256-ordinal rank group 1).
+        if (loc < 257) return true;
+        if (loc == 257) return false;
         return (loc % 2) == 0;
       }
       // Partial chunk 5 (5,000 rows):
       if (tail_mode == 0) return true;  // partial kAllKept
-      if (tail_mode == 1) return !(loc >= 300 && loc < 310);  // partial kFilteredSparse
+      if (tail_mode == 1) return !(loc < 1500 && (loc % 50) == 49);  // partial kFilteredSparse
       return (loc % 2) == 0;  // partial kBitmap
     };
 
@@ -2317,16 +2321,49 @@ TEST(MergedProviderIndexHolderTest,
       std::function<bool(uint64_t)> keep_pred;
     };
     const std::vector<RollbackCase> cases = {
+        // 600 alternating kept rows in chunk 0 tries sparse -> bitmap at #513
+        // under 2,000 B, rolls back cleanly to kKeptSparse16 (~1,200 B).
         {"sparse_to_bitmap_rollback",
          16384u,
          2000u,
-         [](uint64_t k) { return k < 800u && (k % 2u) == 0u; }},
+         [](uint64_t k) { return k < 1200u && (k % 2u) == 0u; }},
+        // 150 scattered drops every 50 rows (non-run kept > 512) tries
+        // kFilteredSparse -> kBitmap at drop #129 under 1,500 B, rolls back to
+        // kFilteredSparse (~300 B).
         {"filtered_sparse_to_bitmap_rollback",
          16384u,
          1500u,
-         [](uint64_t k) { return !(k >= 500u && k < 650u); }},
-        // Two full 16,384-row bitmaps need 2 * 2,072 = 4,144 B + ~336 B block
-        // and source metadata = ~4,480 B; succeeding under 4,700 B proves zero
+         [](uint64_t k) { return !(k < 7500u && (k % 50u) == 49u); }},
+        // Contiguous 257-row kept prefix + 16,127 filtered tail closes
+        // kAllKept at 257 (0 B payload) and fits in 1,200 B.
+        {"kept_prefix_257_long_filtered_tail",
+         16384u,
+         1200u,
+         [](uint64_t k) { return k < 257u; }},
+        // Gapped 257-row kept prefix enters kFilteredSparse then reverts to
+        // kAllKept [0, 256) + kKeptSparse16 {257} under 1,200 B.
+        {"gapped_prefix_257_reverts_from_filtered_sparse",
+         16384u,
+         1200u,
+         [](uint64_t k) { return k < 256u || k == 257u; }},
+        // Unaligned kAllKept [0, 257) + dense 50%-kept tail starting at 258
+        // (sharing 256-ordinal rank group 1) under 3,000 B.
+        {"unaligned_all_kept_and_bitmap_same_rank_group",
+         16384u,
+         3000u,
+         [](uint64_t k) {
+           if (k < 257u) return true;
+           if (k == 257u) return false;
+           return (k % 2u) == 0u;
+         }},
+        // Oscillating 257 kept / 129 dropped cycles across a chunk must cap
+        // sub-blocks and promote the tail to one bitmap under 3,500 B.
+        {"oscillating_chunk_caps_sub_blocks",
+         16384u,
+         3500u,
+         [](uint64_t k) { return (k % 386u) < 257u; }},
+        // Two full 16,384-row bitmaps need 2 * 2,072 = 4,144 B + ~448 B block
+        // and source metadata = ~4,592 B; succeeding under 4,700 B proves zero
         // dual-representation overlap on both sparse->bitmap and
         // filtered_sparse->bitmap promotions.
         {"two_chunk_zero_overlap_sparse_to_bitmap",
@@ -2339,7 +2376,8 @@ TEST(MergedProviderIndexHolderTest,
          [](uint64_t k) {
            if (k < 16384u) return (k % 2u) == 0u;
            const uint64_t loc = k - 16384u;
-           return !(loc >= 500u && loc < 700u);
+           // Scattered drops every 50 rows force kFilteredSparse -> kBitmap.
+           return !(loc < 7500u && (loc % 50u) == 49u);
          }},
     };
     for (const auto &rc : cases) {

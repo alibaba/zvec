@@ -5381,6 +5381,128 @@ TEST_F(SharedBuildInputTest,
 }
 
 TEST_F(SharedBuildInputTest,
+       IvfMmapKeptPrefixWithLongFilteredTailSucceedsUnderTightBudgets) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr size_t kDimension = 8;
+  constexpr uint32_t kTotalCount = 16384;
+
+  auto make_row = [](uint32_t id) {
+    std::array<float, kDimension> row;
+    row[0] = static_cast<float>(id + 1);
+    for (size_t d = 1; d < kDimension; ++d) {
+      row[d] =
+          static_cast<float>((id % 97) + 1) + static_cast<float>(d) * 0.25F;
+    }
+    return row;
+  };
+
+  auto flat_param = FlatIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_dimension(kDimension)
+                        .with_use_id_map(true)
+                        .build();
+  const fs::path src_path = directory_ / "prefix_long_tail_src.flat";
+  auto source = IndexFactory::CreateAndInitIndex(*flat_param);
+  ASSERT_NE(nullptr, source);
+  ASSERT_EQ(0, source->open(ailego::FileHelper::PathToUtf8(src_path),
+                            {mmap, true}));
+  for (uint32_t i = 0; i < kTotalCount; ++i) {
+    const auto row = make_row(i);
+    ASSERT_EQ(0, source->add(VectorData{DenseVector{row.data()}}, i));
+  }
+  ASSERT_EQ(0, source->flush());
+  ASSERT_EQ(kTotalCount, source->get_doc_count());
+
+  auto ivf_param = IVFIndexParamBuilder()
+                       .with_data_type(DataType::DT_FP32)
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_dimension(kDimension)
+                       .with_n_list(4)
+                       .with_n_iters(2)
+                       .build();
+
+  struct CaseSpec {
+    const char *tag;
+    size_t budget;
+    std::function<bool(uint64_t)> keep_pred;
+  };
+  const std::vector<CaseSpec> cases = {
+      // Exact P2 repro: contiguous 257-row kept prefix + 16,127 filtered tail
+      // under both sub-bitmap (2,000 B) and bitmap-without-train-headroom
+      // (3,000 B) budgets.
+      {"prefix_257_2000b", 2000u, [](uint64_t k) { return k < 257u; }},
+      {"prefix_257_3000b", 3000u, [](uint64_t k) { return k < 257u; }},
+      // Single gap at 256 enters kFilteredSparse at row 257, then hits 129th
+      // filtered row and must revert to compact kept blocks.
+      {"gapped_prefix_257_2200b",
+       2200u,
+       [](uint64_t k) { return k < 256u || k == 257u; }},
+      {"gapped_prefix_257_3000b",
+       3000u,
+       [](uint64_t k) { return k < 256u || k == 257u; }},
+      // 390 kept rows with 10 drops in [0, 400) followed by 15,984 filtered
+      // rows must revert from kFilteredSparse instead of holding a 2 KB bitmap.
+      {"scattered_prefix_390_3000b",
+       3000u,
+       [](uint64_t k) { return k < 400u && (k % 40u) != 39u; }},
+  };
+
+  for (const auto &c : cases) {
+    SCOPED_TRACE(c.tag);
+    std::vector<uint32_t> expected_ids;
+    for (uint32_t id = 0; id < kTotalCount; ++id) {
+      if (c.keep_pred(id)) expected_ids.push_back(id);
+    }
+    const auto dst_path =
+        directory_ / (std::string("prefix_tail_") + c.tag + ".ivf");
+    std::atomic<uint64_t> filter_calls{0};
+    IndexFilter filter;
+    filter.set([&](uint64_t key) {
+      filter_calls.fetch_add(1, std::memory_order_relaxed);
+      return !c.keep_pred(key);
+    });
+
+    {
+      auto &pool = ailego::MemoryLimitPool::get_instance();
+      ASSERT_GT(pool.capacity(), pool.used() + c.budget);
+      ailego::MemoryReservation filler;
+      ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - c.budget));
+
+      auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+      ASSERT_NE(nullptr, target);
+      ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(dst_path),
+                                {mmap, true}));
+      ASSERT_EQ(0, target->merge({source}, filter))
+          << "filter_calls=" << filter_calls.load();
+      EXPECT_TRUE(target->is_trained());
+      ASSERT_EQ(expected_ids.size(), target->get_doc_count());
+      ASSERT_EQ(0, target->close());
+    }
+    EXPECT_EQ(kTotalCount, filter_calls.load());
+
+    auto reopened = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, reopened);
+    ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(dst_path),
+                                {mmap, false, true}));
+    ASSERT_EQ(expected_ids.size(), reopened->get_doc_count());
+    for (uint32_t out_id = 0; out_id < expected_ids.size(); ++out_id) {
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, reopened->fetch(out_id, &fetched)) << "out_id=" << out_id;
+      const auto expected = make_row(expected_ids[out_id]);
+      EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                            sizeof(expected)),
+                std::get<DenseVectorBuffer>(fetched.vector_buffer).data)
+          << "out_id=" << out_id;
+    }
+    ASSERT_EQ(0, reopened->close());
+  }
+  ASSERT_EQ(0, source->close());
+}
+
+TEST_F(SharedBuildInputTest,
        IvfMmapStableFallbackProviderAllocFailureIsRetryable) {
   using namespace core_interface;
   namespace fs = std::filesystem;
