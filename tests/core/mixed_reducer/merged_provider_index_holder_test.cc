@@ -2223,11 +2223,10 @@ TEST(MergedProviderIndexHolderTest,
         return !(loc < 7500 && (loc % 50) == 49);
       }
       if (chunk == 4) {
-        // Unaligned kAllKept [0, 257) + dense 50%-kept kBitmap starting at 258
-        // (sharing 256-ordinal rank group 1).
-        if (loc < 257) return true;
-        if (loc == 257) return false;
-        return (loc % 2) == 0;
+        // Mid-chunk word-trimmed kBitmap [2048, 6144) (non-zero first_word)
+        // exercises trimmed start across keep(), OrdinalReader (both with and
+        // without kept_per_group), and Iterator.
+        return loc >= 2048 && loc < 6144 && (loc % 2) == 0;
       }
       // Partial chunk 5 (5,000 rows):
       if (tail_mode == 0) return true;  // partial kAllKept
@@ -2321,64 +2320,68 @@ TEST(MergedProviderIndexHolderTest,
       std::function<bool(uint64_t)> keep_pred;
     };
     const std::vector<RollbackCase> cases = {
-        // 600 alternating kept rows in chunk 0 tries sparse -> bitmap at #513
-        // under 2,000 B, rolls back cleanly to kKeptSparse16 (~1,200 B).
-        {"sparse_to_bitmap_rollback",
+        // 600 alternating kept rows in [0, 1200) selects word-trimmed kBitmap
+        // [0, 1216) (~152 B payload) under 1,000 B.
+        {"trimmed_bitmap_prefix_600",
          16384u,
-         2000u,
+         1000u,
          [](uint64_t k) { return k < 1200u && (k % 2u) == 0u; }},
-        // 150 scattered drops every 50 rows (non-run kept > 512) tries
-        // kFilteredSparse -> kBitmap at drop #129 under 1,500 B, rolls back to
-        // kFilteredSparse (~300 B).
-        {"filtered_sparse_to_bitmap_rollback",
+        // Mid-chunk word-trimmed kBitmap [2048, 6144) (512 B payload) under
+        // 1,200 B.
+        {"trimmed_bitmap_mid_chunk",
          16384u,
-         1500u,
+         1200u,
+         [](uint64_t k) { return k >= 2048u && k < 6144u && (k % 2u) == 0u; }},
+        // 150 scattered drops selects kFilteredSparse (~304 B payload) under
+        // 1,000 B.
+        {"filtered_sparse_150_drops",
+         16384u,
+         1000u,
          [](uint64_t k) { return !(k < 7500u && (k % 50u) == 49u); }},
-        // Contiguous 257-row kept prefix + 16,127 filtered tail closes
-        // kAllKept at 257 (0 B payload) and fits in 1,200 B.
+        // Contiguous 257-row kept prefix + 16,127 filtered tail selects
+        // kAllKept [0, 257) (0 B payload) under 800 B.
         {"kept_prefix_257_long_filtered_tail",
          16384u,
-         1200u,
+         800u,
          [](uint64_t k) { return k < 257u; }},
-        // Gapped 257-row kept prefix enters kFilteredSparse then reverts to
-        // kAllKept [0, 256) + kKeptSparse16 {257} under 1,200 B.
-        {"gapped_prefix_257_reverts_from_filtered_sparse",
+        // Gapped 257-row kept prefix selects word-trimmed kBitmap [0, 320)
+        // (40 B payload) under 800 B.
+        {"gapped_prefix_257_trimmed_bitmap",
          16384u,
-         1200u,
+         800u,
          [](uint64_t k) { return k < 256u || k == 257u; }},
-        // Unaligned kAllKept [0, 257) + dense 50%-kept tail starting at 258
-        // (sharing 256-ordinal rank group 1) under 3,000 B.
-        {"unaligned_all_kept_and_bitmap_same_rank_group",
+        // Oscillating 257 kept / 129 dropped cycles selects one kBitmap
+        // (2,048 B payload) under 2,700 B.
+        {"oscillating_chunk_single_bitmap",
          16384u,
-         3000u,
-         [](uint64_t k) {
-           if (k < 257u) return true;
-           if (k == 257u) return false;
-           return (k % 2u) == 0u;
-         }},
-        // Oscillating 257 kept / 129 dropped cycles across a chunk must cap
-        // sub-blocks and promote the tail to one bitmap under 3,500 B.
-        {"oscillating_chunk_caps_sub_blocks",
-         16384u,
-         3500u,
+         2700u,
          [](uint64_t k) { return (k % 386u) < 257u; }},
-        // Two full 16,384-row bitmaps need 2 * 2,072 = 4,144 B + ~448 B block
-        // and source metadata = ~4,592 B; succeeding under 4,700 B proves zero
-        // dual-representation overlap on both sparse->bitmap and
-        // filtered_sparse->bitmap promotions.
-        {"two_chunk_zero_overlap_sparse_to_bitmap",
+        // Every 258th row dropped (63 drops/chunk) across 16 chunks (262,144
+        // rows) selects 16 kFilteredSparse blocks (~3.6 KB total) under 4,500 B.
+        {"periodic_drop_every_258_16_chunks",
+         262144u,
+         4500u,
+         [](uint64_t k) { return ((k % 16384u) % 258u) != 257u; }},
+        // Multi-page directory test: 20 chunks with kFilteredSparse span 3
+        // directory pages (kPageBlocks = 8 -> [0..7], [8..15], [16..19]),
+        // verifying binary search across page boundaries under 5,000 B.
+        {"paged_directory_20_blocks_across_3_pages",
+         20u * 16384u,
+         5000u,
+         [](uint64_t k) { return (k % 16384u) != 500u; }},
+        // 1 kept row per chunk across 160 chunks (2.62M rows) must coalesce
+        // into open kKeptSparse32 pages (NOT 160 closed kAllKept blocks) under
+        // 2,500 B.
+        {"one_kept_per_chunk_160_chunks_coalesces",
+         160u * 16384u,
+         2500u,
+         [](uint64_t k) { return (k % 16384u) == 123u; }},
+        // Two full 16,384-row bitmaps need 2 * 2,072 = 4,144 B + ~384 B dir &
+        // source = ~4,528 B; succeeding under 4,700 B proves zero overlap.
+        {"two_chunk_zero_overlap_bitmaps",
          32768u,
          4700u,
          [](uint64_t k) { return (k % 2u) == 0u; }},
-        {"two_chunk_zero_overlap_filtered_to_bitmap",
-         32768u,
-         4700u,
-         [](uint64_t k) {
-           if (k < 16384u) return (k % 2u) == 0u;
-           const uint64_t loc = k - 16384u;
-           // Scattered drops every 50 rows force kFilteredSparse -> kBitmap.
-           return !(loc < 7500u && (loc % 50u) == 49u);
-         }},
     };
     for (const auto &rc : cases) {
       SCOPED_TRACE(rc.name);
@@ -2407,11 +2410,19 @@ TEST(MergedProviderIndexHolderTest,
 
       OrdinalAccessHolder::Reader::Pointer reader;
       ASSERT_EQ(0, holder.create_ordinal_reader(&reader));
-      for (size_t rank = 0; rank < expected.size(); rank += 13) {
+      const size_t step = std::max<size_t>(1, expected.size() / 257);
+      for (size_t rank = 0; rank < expected.size(); rank += step) {
         uint64_t out_key = 0;
         const void *data = nullptr;
         ASSERT_EQ(0, reader->read(rank, &out_key, &data)) << "rank=" << rank;
         EXPECT_FLOAT_EQ(static_cast<float>(expected[rank] + 1),
+                        *static_cast<const float *>(data));
+      }
+      if (!expected.empty()) {
+        uint64_t out_key = 0;
+        const void *data = nullptr;
+        ASSERT_EQ(0, reader->read(expected.size() - 1, &out_key, &data));
+        EXPECT_FLOAT_EQ(static_cast<float>(expected.back() + 1),
                         *static_cast<const float *>(data));
       }
       auto iter = holder.create_iterator();
@@ -2423,6 +2434,28 @@ TEST(MergedProviderIndexHolderTest,
                         *static_cast<const float *>(iter->data()));
       }
       EXPECT_EQ(expected.size(), seen);
+    }
+
+    // 3. Over-budget enforcement: a genuinely incompressible 16,384-row chunk
+    //    at 50% kept needs a 2,048 B bitmap and must return IndexError_NoMemory
+    //    under a 1,500 B budget.
+    {
+      auto lifetime = std::make_shared<ProviderLifetimeStats>();
+      auto owner = std::make_shared<TestStreamer>(
+          [](size_t) -> IndexProvider::Pointer {
+            return std::make_shared<RangeProvider>(16384u);
+          },
+          lifetime);
+      ailego::MemoryReservation filler;
+      ASSERT_GT(pool.capacity(), pool.used() + 1500u);
+      ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - 1500u));
+
+      MergedProviderIndexHolder holder(
+          IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+          {MakeSource(owner)}, {}, /*prefer_ordinal_reads=*/true);
+      IndexFilter filter;
+      filter.set([](uint64_t k) { return (k % 2u) != 0u; });
+      EXPECT_EQ(IndexError_NoMemory, holder.init(filter));
     }
   }
 }

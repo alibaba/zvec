@@ -53,17 +53,15 @@ namespace {
 constexpr size_t kBitsPerWord = sizeof(uint64_t) * 8;
 constexpr size_t kRankGroupSize = 256;
 constexpr size_t kFilterChunkOrdinals = 16384;
+constexpr size_t kFilterChunkWords = kFilterChunkOrdinals / kBitsPerWord;
 constexpr size_t kSparseBlockWords = 64;  // 512 B per full sparse page.
 constexpr size_t kKeptSparse16Max = kSparseBlockWords * 4;  // 256 uint16_t.
 constexpr size_t kKeptSparse32Max = kSparseBlockWords * 2;  // 128 uint32_t.
 constexpr size_t kKeptSparse64Max = kSparseBlockWords;      // 64 uint64_t.
-constexpr size_t kBitmapPromoteKeptMax = kKeptSparse16Max * 2;  // 512 = 1,024 B.
 constexpr size_t kSparse16UpgradeTo32Limit = 64;
 constexpr size_t kSparse16UpgradeTo64Limit = 32;
-constexpr size_t kFilteredPromoteLimit = 128;  // 256 B packed uint16_t.
-constexpr size_t kMinAllKeptRun = 64;
-constexpr size_t kMaxRevertRuns = 8;
-constexpr size_t kMaxSubBlocksPerChunk = 4;
+constexpr size_t kBudgetAllocHeaderBytes =
+    sizeof(size_t) + sizeof(ailego::ProcessRssBudget::MaterializationStamp);
 
 static_assert(kFilterChunkOrdinals % kRankGroupSize == 0);
 static_assert(kFilterChunkOrdinals % kBitsPerWord == 0);
@@ -71,9 +69,12 @@ static_assert(kFilterChunkOrdinals <= std::numeric_limits<uint16_t>::max());
 static_assert(kRankGroupSize % kBitsPerWord == 0);
 static_assert(std::is_nothrow_move_constructible_v<
               MergedProviderIndexHolder::Source::FilterBlock>);
+static_assert(std::is_nothrow_move_constructible_v<
+              MergedProviderIndexHolder::Source::FilterBlockDir::Page>);
 
 using FilterBlock = MergedProviderIndexHolder::Source::FilterBlock;
 using FilterBlockKind = FilterBlock::Kind;
+using FilterBlockDir = MergedProviderIndexHolder::Source::FilterBlockDir;
 
 bool IsKeptSparse(FilterBlockKind kind) {
   return kind == FilterBlockKind::kKeptSparse16 ||
@@ -178,7 +179,7 @@ void PushKeptSparseOrdinal(FilterBlock *block, size_t ordinal) {
   }
 }
 
-void UpgradeSparse16(FilterBlock *block, bool wide) {
+void UpgradeSparse16(FilterBlock *block, bool wide, size_t target_count) {
   const size_t saved_count = block->count;
   uint16_t offsets[kSparse16UpgradeTo32Limit];
   for (size_t i = 0; i < saved_count; ++i) {
@@ -191,40 +192,10 @@ void UpgradeSparse16(FilterBlock *block, bool wide) {
   block->kind =
       wide ? FilterBlockKind::kKeptSparse64 : FilterBlockKind::kKeptSparse32;
   block->count = 0;
-  block->data.reserve(KeptSparseWordsForCount(block->kind, saved_count + 1));
+  block->data.reserve(KeptSparseWordsForCount(block->kind, target_count));
   for (size_t i = 0; i < saved_count; ++i) {
     PushKeptSparseOrdinal(block, base + offsets[i]);
   }
-}
-
-void TrimKeptSparseBlock(FilterBlock *block, size_t new_count,
-                         size_t new_cumulative_kept) {
-  const size_t new_words = KeptSparseWordsForCount(block->kind, new_count);
-  block->count = static_cast<uint16_t>(new_count);
-  block->data.resize(new_words);
-  if (block->kind == FilterBlockKind::kKeptSparse16) {
-    const size_t rem = new_count % 4;
-    if (rem != 0) {
-      block->data.back() &= (uint64_t{1} << (rem * 16)) - 1;
-    }
-  } else if (block->kind == FilterBlockKind::kKeptSparse32) {
-    if (new_count % 2 == 1) {
-      block->data.back() &= 0xFFFFFFFFULL;
-    }
-  }
-  if (new_words < block->data.capacity()) {
-    uint64_t saved_words[kSparseBlockWords];
-    for (size_t i = 0; i < new_words; ++i) {
-      saved_words[i] = block->data[i];
-    }
-    ailego::BudgetedVector<uint64_t>().swap(block->data);
-    block->data.reserve(new_words);
-    for (size_t i = 0; i < new_words; ++i) {
-      block->data.push_back(saved_words[i]);
-    }
-  }
-  block->end_ordinal = KeptSparseOrdinalAt(*block, new_count - 1) + 1;
-  block->cumulative_kept = new_cumulative_kept;
 }
 
 size_t KeptSparseLowerBound(const FilterBlock &block, size_t target) {
@@ -262,13 +233,363 @@ size_t FilteredSparseLocalOrdinalAt(const FilterBlock &block,
   return local_start + rank + (lo - flt_start);
 }
 
-void AppendBit(ailego::BudgetedVector<uint64_t> *bits, size_t ordinal,
-               bool value) {
-  if (ordinal % kBitsPerWord == 0) {
-    bits->push_back(0);
+bool LocateBlockByOrdinal(const FilterBlockDir &dir, size_t ordinal,
+                          size_t *out_page, size_t *out_block) {
+  const auto pit = std::upper_bound(
+      dir.pages.begin(), dir.pages.end(), ordinal,
+      [](size_t ord, const FilterBlockDir::Page &pg) {
+        return ord < pg.back().end_ordinal;
+      });
+  if (pit == dir.pages.end()) {
+    return false;
   }
-  if (value) {
-    bits->back() |= uint64_t{1} << (ordinal % kBitsPerWord);
+  const auto bit = std::upper_bound(
+      pit->begin(), pit->end(), ordinal,
+      [](size_t ord, const FilterBlock &blk) { return ord < blk.end_ordinal; });
+  if (bit == pit->end()) {
+    return false;
+  }
+  *out_page = static_cast<size_t>(pit - dir.pages.begin());
+  *out_block = static_cast<size_t>(bit - pit->begin());
+  return true;
+}
+
+const FilterBlock *FindBlockByRank(const FilterBlockDir &dir, size_t rank,
+                                   size_t *prev_kept) {
+  const auto pit = std::upper_bound(
+      dir.pages.begin(), dir.pages.end(), rank,
+      [](size_t r, const FilterBlockDir::Page &pg) {
+        return r < pg.back().cumulative_kept;
+      });
+  if (pit == dir.pages.end()) {
+    return nullptr;
+  }
+  const auto bit = std::upper_bound(
+      pit->begin(), pit->end(), rank,
+      [](size_t r, const FilterBlock &blk) { return r < blk.cumulative_kept; });
+  if (bit == pit->end()) {
+    return nullptr;
+  }
+  if (bit != pit->begin()) {
+    *prev_kept = (bit - 1)->cumulative_kept;
+  } else if (pit != dir.pages.begin()) {
+    *prev_kept = (pit - 1)->back().cumulative_kept;
+  } else {
+    *prev_kept = 0;
+  }
+  return &(*bit);
+}
+
+// Returns the exact incremental steady-state budgeted bytes required by the
+// paged directory to append add_blocks new FilterBlock entries.
+size_t IncrementalDirBytes(const FilterBlockDir &dir, size_t add_blocks) {
+  if (add_blocks == 0) {
+    return 0;
+  }
+  size_t delta = 0;
+  size_t rem = add_blocks;
+  size_t new_pages = dir.pages.size();
+  if (!dir.pages.empty() &&
+      dir.pages.back().size() < FilterBlockDir::kPageBlocks) {
+    const size_t tail_size = dir.pages.back().size();
+    const size_t tail_cap = dir.pages.back().capacity();
+    const size_t fit =
+        std::min(rem, FilterBlockDir::kPageBlocks - tail_size);
+    const size_t new_tail_size = tail_size + fit;
+    if (new_tail_size > tail_cap) {
+      size_t new_cap = std::max<size_t>(1, tail_cap);
+      while (new_cap < new_tail_size) {
+        new_cap = std::min(FilterBlockDir::kPageBlocks, new_cap * 2);
+      }
+      const size_t old_bytes =
+          tail_cap == 0 ? 0
+                        : kBudgetAllocHeaderBytes +
+                              tail_cap * sizeof(FilterBlock);
+      const size_t new_bytes =
+          kBudgetAllocHeaderBytes + new_cap * sizeof(FilterBlock);
+      delta += new_bytes - old_bytes;
+    }
+    rem -= fit;
+  }
+  while (rem > 0) {
+    const size_t batch = std::min(rem, FilterBlockDir::kPageBlocks);
+    ++new_pages;
+    size_t cap = 1;
+    while (cap < batch) {
+      cap = std::min(FilterBlockDir::kPageBlocks, cap * 2);
+    }
+    delta += kBudgetAllocHeaderBytes + cap * sizeof(FilterBlock);
+    rem -= batch;
+  }
+  const size_t cur_pages_cap = dir.pages.capacity();
+  if (new_pages > cur_pages_cap) {
+    size_t new_p_cap = std::max<size_t>(1, cur_pages_cap);
+    while (new_p_cap < new_pages) {
+      new_p_cap *= 2;
+    }
+    const size_t old_p_bytes =
+        cur_pages_cap == 0
+            ? 0
+            : kBudgetAllocHeaderBytes +
+                  cur_pages_cap * sizeof(FilterBlockDir::Page);
+    const size_t new_p_bytes =
+        kBudgetAllocHeaderBytes + new_p_cap * sizeof(FilterBlockDir::Page);
+    delta += new_p_bytes - old_p_bytes;
+  }
+  return delta;
+}
+
+// Commits one completed chunk buffered in chunk_bits[0..chunk_words-1] into
+// source->filter_blocks using the candidate representation with minimum
+// incremental budgeted memory cost.
+void CommitChunkFilter(MergedProviderIndexHolder::Source *source,
+                       size_t chunk_begin, size_t chunk_len,
+                       const uint64_t *chunk_bits, size_t kept_count,
+                       size_t first_kept, size_t last_kept,
+                       size_t source_kept_after) {
+  if (kept_count == 0) {
+    return;
+  }
+  auto &dir = source->filter_blocks;
+  const size_t chunk_end = chunk_begin + chunk_len;
+  const size_t filtered_count = chunk_len - kept_count;
+  const size_t first_word = first_kept / kBitsPerWord;
+  const size_t last_word = last_kept / kBitsPerWord;
+  const size_t span_words = last_word - first_word + 1;
+  const size_t chunk_words =
+      chunk_len / kBitsPerWord + (chunk_len % kBitsPerWord != 0);
+
+  auto dir_cost = [&](size_t add_blocks) -> size_t {
+    if (add_blocks == 0) return 0;
+    return std::max(IncrementalDirBytes(dir, add_blocks),
+                    add_blocks * sizeof(FilterBlock));
+  };
+
+  constexpr size_t kNoCandidate = std::numeric_limits<size_t>::max();
+
+  // 1. kAllKept candidate (single contiguous kept run [run_begin, run_end)).
+  const bool is_single_run = kept_count == (last_kept - first_kept + 1);
+  const size_t run_begin = chunk_begin + first_kept;
+  const size_t run_end = chunk_begin + last_kept + 1;
+  const bool can_merge_all_kept =
+      is_single_run && !dir.empty() &&
+      dir.back().kind == FilterBlockKind::kAllKept &&
+      dir.back().end_ordinal == run_begin;
+  size_t all_kept_cost = kNoCandidate;
+  if (is_single_run) {
+    if (can_merge_all_kept) {
+      all_kept_cost = 0;
+    } else {
+      // A run ending before chunk_end closes the tail and cannot coalesce with
+      // subsequent sparse chunks, so account for one extra directory slot when
+      // comparing against an open sparse tail page.
+      all_kept_cost =
+          dir_cost(1) + (run_end < chunk_end ? sizeof(FilterBlock) : 0);
+    }
+  }
+
+  // 2. kKeptSparse candidate (reusing an open sparse tail page when eligible).
+  size_t tail_absorb = 0;
+  bool tail_upgrade = false;
+  size_t tail_target_words = 0;
+  size_t tail_delta = 0;
+  if (!dir.empty() && IsKeptSparse(dir.back().kind)) {
+    const auto &back = dir.back();
+    const size_t old_cap_words = back.data.capacity();
+    const size_t old_cap_bytes =
+        old_cap_words == 0 ? 0
+                           : kBudgetAllocHeaderBytes +
+                                 old_cap_words * sizeof(uint64_t);
+    FilterBlockKind target_kind = back.kind;
+    bool can_use_tail = true;
+    if (back.kind == FilterBlockKind::kKeptSparse16 &&
+        (chunk_begin + last_kept) - back.begin_ordinal >
+            std::numeric_limits<uint16_t>::max()) {
+      const size_t upgrade_limit = source->wide_ordinals
+                                       ? kSparse16UpgradeTo64Limit
+                                       : kSparse16UpgradeTo32Limit;
+      if (back.count < upgrade_limit) {
+        tail_upgrade = true;
+        target_kind = source->wide_ordinals ? FilterBlockKind::kKeptSparse64
+                                            : FilterBlockKind::kKeptSparse32;
+      } else {
+        can_use_tail = false;
+      }
+    }
+    if (can_use_tail) {
+      const size_t cap_items = KeptSparseMaxCount(target_kind);
+      if (back.count < cap_items) {
+        tail_absorb = std::min(kept_count, cap_items - back.count);
+        const size_t needed_words =
+            KeptSparseWordsForCount(target_kind, back.count + tail_absorb);
+        if (tail_upgrade) {
+          tail_target_words = needed_words;
+          const size_t new_bytes =
+              kBudgetAllocHeaderBytes + needed_words * sizeof(uint64_t);
+          tail_delta =
+              new_bytes > old_cap_bytes ? new_bytes - old_cap_bytes : 0;
+        } else if (needed_words > old_cap_words) {
+          tail_target_words = std::min(
+              kSparseBlockWords, std::max(needed_words, old_cap_words * 2));
+          const size_t new_bytes =
+              kBudgetAllocHeaderBytes + tail_target_words * sizeof(uint64_t);
+          tail_delta = new_bytes - old_cap_bytes;
+        } else {
+          tail_target_words = old_cap_words;
+        }
+      }
+    }
+  }
+  const size_t rem_kept = kept_count - tail_absorb;
+  const size_t new_sparse_pages =
+      (rem_kept + kKeptSparse16Max - 1) / kKeptSparse16Max;
+  size_t new_sparse_bytes = 0;
+  if (rem_kept > 0) {
+    const size_t full_pages = rem_kept / kKeptSparse16Max;
+    const size_t last_batch = rem_kept % kKeptSparse16Max;
+    new_sparse_bytes +=
+        full_pages *
+        (kBudgetAllocHeaderBytes + kSparseBlockWords * sizeof(uint64_t));
+    if (last_batch > 0) {
+      new_sparse_bytes +=
+          kBudgetAllocHeaderBytes +
+          KeptSparseWordsForCount(FilterBlockKind::kKeptSparse16, last_batch) *
+              sizeof(uint64_t);
+    }
+  }
+  const size_t kept_sparse_cost =
+      tail_delta + new_sparse_bytes + dir_cost(new_sparse_pages);
+
+  // 3. kFilteredSparse candidate (packed uint16_t filtered offsets).
+  const size_t flt_words =
+      KeptSparseWordsForCount(FilterBlockKind::kKeptSparse16, filtered_count);
+  const size_t filtered_sparse_cost =
+      filtered_count > 0
+          ? kBudgetAllocHeaderBytes + flt_words * sizeof(uint64_t) + dir_cost(1)
+          : kNoCandidate;
+
+  // 4. kBitmap candidate (trimmed to [first_word .. last_word]).
+  const size_t bitmap_cost =
+      kBudgetAllocHeaderBytes + span_words * sizeof(uint64_t) + dir_cost(1);
+
+  enum class Choice : uint8_t {
+    kAllKept,
+    kKeptSparse,
+    kFilteredSparse,
+    kBitmap,
+  };
+  Choice best = Choice::kBitmap;
+  size_t best_cost = bitmap_cost;
+  if (filtered_sparse_cost <= best_cost) {
+    best = Choice::kFilteredSparse;
+    best_cost = filtered_sparse_cost;
+  }
+  if (kept_sparse_cost <= best_cost) {
+    best = Choice::kKeptSparse;
+    best_cost = kept_sparse_cost;
+  }
+  if (all_kept_cost <= best_cost) {
+    best = Choice::kAllKept;
+    best_cost = all_kept_cost;
+  }
+
+  switch (best) {
+    case Choice::kAllKept: {
+      if (can_merge_all_kept) {
+        dir.back().end_ordinal = run_end;
+        dir.back().cumulative_kept = source_kept_after;
+      } else {
+        auto &ak = dir.emplace_back();
+        ak.kind = FilterBlockKind::kAllKept;
+        ak.begin_ordinal = run_begin;
+        ak.end_ordinal = run_end;
+        ak.cumulative_kept = source_kept_after;
+      }
+      return;
+    }
+    case Choice::kKeptSparse: {
+      size_t running_kept = source_kept_after - kept_count;
+      size_t tail_left = tail_absorb;
+      if (tail_absorb > 0) {
+        auto &back = dir.back();
+        if (tail_upgrade) {
+          UpgradeSparse16(&back, source->wide_ordinals,
+                          back.count + tail_absorb);
+        } else if (tail_target_words > back.data.capacity()) {
+          back.data.reserve(tail_target_words);
+        }
+      }
+      size_t page_rem = 0;
+      size_t rem_after_tail = rem_kept;
+      for (size_t w = first_word; w <= last_word; ++w) {
+        uint64_t bits = chunk_bits[w];
+        while (bits != 0) {
+          const size_t ord =
+              chunk_begin + w * kBitsPerWord + ailego_ctz64(bits);
+          bits &= bits - 1;
+          ++running_kept;
+          if (tail_left > 0) {
+            auto &back = dir.back();
+            PushKeptSparseOrdinal(&back, ord);
+            back.end_ordinal = ord + 1;
+            back.cumulative_kept = running_kept;
+            --tail_left;
+            continue;
+          }
+          if (page_rem == 0) {
+            const size_t batch = std::min(kKeptSparse16Max, rem_after_tail);
+            auto &sp = dir.emplace_back();
+            sp.kind = FilterBlockKind::kKeptSparse16;
+            sp.begin_ordinal = ord;
+            sp.data.reserve(
+                KeptSparseWordsForCount(FilterBlockKind::kKeptSparse16, batch));
+            page_rem = batch;
+            rem_after_tail -= batch;
+          }
+          auto &sp = dir.back();
+          PushKeptSparseOrdinal(&sp, ord);
+          sp.end_ordinal = ord + 1;
+          sp.cumulative_kept = running_kept;
+          --page_rem;
+        }
+      }
+      return;
+    }
+    case Choice::kFilteredSparse: {
+      auto &flt = dir.emplace_back();
+      flt.kind = FilterBlockKind::kFilteredSparse;
+      flt.begin_ordinal = chunk_begin;
+      flt.end_ordinal = chunk_end;
+      flt.cumulative_kept = source_kept_after;
+      flt.data.reserve(flt_words);
+      for (size_t w = 0; w < chunk_words; ++w) {
+        uint64_t inv = ~chunk_bits[w];
+        if (w + 1 == chunk_words && (chunk_len % kBitsPerWord) != 0) {
+          inv &= (uint64_t{1} << (chunk_len % kBitsPerWord)) - 1;
+        }
+        while (inv != 0) {
+          const uint16_t loc =
+              static_cast<uint16_t>(w * kBitsPerWord + ailego_ctz64(inv));
+          PushPackedU16(&flt, loc);
+          inv &= inv - 1;
+        }
+      }
+      return;
+    }
+    case Choice::kBitmap: {
+      auto &bm = dir.emplace_back();
+      bm.kind = FilterBlockKind::kBitmap;
+      bm.begin_ordinal = chunk_begin + first_word * kBitsPerWord;
+      bm.end_ordinal =
+          std::min(chunk_end, chunk_begin + (last_word + 1) * kBitsPerWord);
+      bm.cumulative_kept = source_kept_after;
+      bm.data.reserve(span_words);
+      for (size_t w = first_word; w <= last_word; ++w) {
+        bm.data.push_back(chunk_bits[w]);
+      }
+      source->has_bitmap_block = true;
+      return;
+    }
   }
 }
 
@@ -505,38 +826,34 @@ struct MergedProviderIndexHolder::OrdinalMap {
       if (source.filter_blocks.empty()) {
         return rank;
       }
-      const auto it = std::upper_bound(
-          source.filter_blocks.begin(), source.filter_blocks.end(), rank,
-          [](size_t r, const Source::FilterBlock &b) {
-            return r < b.cumulative_kept;
-          });
-      if (it == source.filter_blocks.end()) {
+      size_t prev_kept = 0;
+      const FilterBlock *blk =
+          FindBlockByRank(source.filter_blocks, rank, &prev_kept);
+      if (blk == nullptr) {
         return source.iterated_count;
       }
-      const size_t pos =
-          static_cast<size_t>(it - source.filter_blocks.begin());
-      size_t local_rank =
-          pos == 0 ? rank : rank - source.filter_blocks[pos - 1].cumulative_kept;
-      switch (it->kind) {
+      size_t local_rank = rank - prev_kept;
+      switch (blk->kind) {
         case FilterBlockKind::kKeptSparse16:
         case FilterBlockKind::kKeptSparse32:
         case FilterBlockKind::kKeptSparse64:
-          return local_rank < it->count ? KeptSparseOrdinalAt(*it, local_rank)
-                                        : source.iterated_count;
+          return local_rank < blk->count
+                     ? KeptSparseOrdinalAt(*blk, local_rank)
+                     : source.iterated_count;
         case FilterBlockKind::kAllKept:
-          return it->begin_ordinal + local_rank < it->end_ordinal
-                     ? it->begin_ordinal + local_rank
+          return blk->begin_ordinal + local_rank < blk->end_ordinal
+                     ? blk->begin_ordinal + local_rank
                      : source.iterated_count;
         case FilterBlockKind::kFilteredSparse: {
           const size_t local =
-              FilteredSparseLocalOrdinalAt(*it, 0, local_rank);
-          return it->begin_ordinal + local < it->end_ordinal
-                     ? it->begin_ordinal + local
+              FilteredSparseLocalOrdinalAt(*blk, 0, local_rank);
+          return blk->begin_ordinal + local < blk->end_ordinal
+                     ? blk->begin_ordinal + local
                      : source.iterated_count;
         }
         case FilterBlockKind::kBitmap: {
-          for (size_t word = 0; word < it->data.size(); ++word) {
-            uint64_t bits = it->data[word];
+          for (size_t word = 0; word < blk->data.size(); ++word) {
+            uint64_t bits = blk->data[word];
             const size_t count =
                 ailego_popcount32(static_cast<uint32_t>(bits)) +
                 ailego_popcount32(static_cast<uint32_t>(bits >> 32));
@@ -545,7 +862,7 @@ struct MergedProviderIndexHolder::OrdinalMap {
                 bits &= bits - 1;
                 --local_rank;
               }
-              return it->begin_ordinal + word * kBitsPerWord +
+              return blk->begin_ordinal + word * kBitsPerWord +
                      ailego_ctz64(bits);
             }
             local_rank -= count;
@@ -565,15 +882,20 @@ struct MergedProviderIndexHolder::OrdinalMap {
     if (group_index != 0) rank -= group_begin_it[group_index - 1];
     const size_t group_begin = group_index * kRankGroupSize;
     const size_t group_end = group_begin + kRankGroupSize;
-    auto it = std::upper_bound(
-        source.filter_blocks.begin(), source.filter_blocks.end(), group_begin,
-        [](size_t ord, const Source::FilterBlock &b) {
-          return ord < b.end_ordinal;
-        });
-    while (it != source.filter_blocks.end() && it->begin_ordinal < group_end) {
-      const size_t overlap_begin = std::max(group_begin, it->begin_ordinal);
-      const size_t overlap_end = std::min(group_end, it->end_ordinal);
-      switch (it->kind) {
+    size_t page_idx = 0;
+    size_t block_idx = 0;
+    if (!LocateBlockByOrdinal(source.filter_blocks, group_begin, &page_idx,
+                              &block_idx)) {
+      return source.iterated_count;
+    }
+    while (page_idx < source.filter_blocks.pages.size()) {
+      const auto &blk = source.filter_blocks.pages[page_idx][block_idx];
+      if (blk.begin_ordinal >= group_end) {
+        break;
+      }
+      const size_t overlap_begin = std::max(group_begin, blk.begin_ordinal);
+      const size_t overlap_end = std::min(group_end, blk.end_ordinal);
+      switch (blk.kind) {
         case FilterBlockKind::kAllKept: {
           const size_t avail = overlap_end - overlap_begin;
           if (rank < avail) {
@@ -583,28 +905,28 @@ struct MergedProviderIndexHolder::OrdinalMap {
           break;
         }
         case FilterBlockKind::kFilteredSparse: {
-          const size_t local_lo = overlap_begin - it->begin_ordinal;
-          const size_t local_hi = overlap_end - it->begin_ordinal;
+          const size_t local_lo = overlap_begin - blk.begin_ordinal;
+          const size_t local_hi = overlap_end - blk.begin_ordinal;
           const size_t flt_lo =
-              PackedU16LowerBound(*it, static_cast<uint16_t>(local_lo));
+              PackedU16LowerBound(blk, static_cast<uint16_t>(local_lo));
           const size_t flt_hi =
-              PackedU16LowerBound(*it, static_cast<uint16_t>(local_hi));
+              PackedU16LowerBound(blk, static_cast<uint16_t>(local_hi));
           const size_t avail = (local_hi - local_lo) - (flt_hi - flt_lo);
           if (rank < avail) {
-            return it->begin_ordinal +
-                   FilteredSparseLocalOrdinalAt(*it, local_lo, rank);
+            return blk.begin_ordinal +
+                   FilteredSparseLocalOrdinalAt(blk, local_lo, rank);
           }
           rank -= avail;
           break;
         }
         case FilterBlockKind::kBitmap: {
-          const size_t local_lo = overlap_begin - it->begin_ordinal;
-          const size_t local_hi = overlap_end - it->begin_ordinal;
+          const size_t local_lo = overlap_begin - blk.begin_ordinal;
+          const size_t local_hi = overlap_end - blk.begin_ordinal;
           size_t word = local_lo / kBitsPerWord;
           const size_t end_word =
               (local_hi + kBitsPerWord - 1) / kBitsPerWord;
-          while (word < end_word && word < it->data.size()) {
-            uint64_t bits = it->data[word];
+          while (word < end_word && word < blk.data.size()) {
+            uint64_t bits = blk.data[word];
             if (word == local_lo / kBitsPerWord) {
               bits &= ~uint64_t{0} << (local_lo % kBitsPerWord);
             }
@@ -619,7 +941,7 @@ struct MergedProviderIndexHolder::OrdinalMap {
                 bits &= bits - 1;
                 --rank;
               }
-              return it->begin_ordinal + word * kBitsPerWord +
+              return blk.begin_ordinal + word * kBitsPerWord +
                      ailego_ctz64(bits);
             }
             rank -= count;
@@ -630,17 +952,20 @@ struct MergedProviderIndexHolder::OrdinalMap {
         case FilterBlockKind::kKeptSparse16:
         case FilterBlockKind::kKeptSparse32:
         case FilterBlockKind::kKeptSparse64: {
-          const size_t pos = KeptSparseLowerBound(*it, overlap_begin);
-          const size_t end_pos = KeptSparseLowerBound(*it, overlap_end);
+          const size_t pos = KeptSparseLowerBound(blk, overlap_begin);
+          const size_t end_pos = KeptSparseLowerBound(blk, overlap_end);
           const size_t avail = end_pos > pos ? end_pos - pos : 0;
           if (rank < avail) {
-            return KeptSparseOrdinalAt(*it, pos + rank);
+            return KeptSparseOrdinalAt(blk, pos + rank);
           }
           rank -= avail;
           break;
         }
       }
-      ++it;
+      if (++block_idx >= source.filter_blocks.pages[page_idx].size()) {
+        ++page_idx;
+        block_idx = 0;
+      }
     }
     return source.iterated_count;
   }
@@ -777,67 +1102,70 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map) {
 
     if (slice.use_keys && source.consecutive_keys) {
       size_t pushed = 0;
-      for (const auto &block : source.filter_blocks) {
-        switch (block.kind) {
-          case FilterBlockKind::kKeptSparse16:
-          case FilterBlockKind::kKeptSparse32:
-          case FilterBlockKind::kKeptSparse64:
-            for (size_t k = 0; k < block.count; ++k) {
-              const size_t ordinal = KeptSparseOrdinalAt(block, k);
-              if (ordinal >= source.iterated_count ||
-                  map.keys.size() >= total_keys) {
-                return IndexError_Mismatch;
-              }
-              map.keys.push_back(source.first_key + ordinal);
-              ++pushed;
-            }
-            break;
-          case FilterBlockKind::kAllKept:
-            for (size_t ordinal = block.begin_ordinal;
-                 ordinal < block.end_ordinal; ++ordinal) {
-              if (ordinal >= source.iterated_count ||
-                  map.keys.size() >= total_keys) {
-                return IndexError_Mismatch;
-              }
-              map.keys.push_back(source.first_key + ordinal);
-              ++pushed;
-            }
-            break;
-          case FilterBlockKind::kFilteredSparse: {
-            size_t flt_idx = 0;
-            for (size_t ordinal = block.begin_ordinal;
-                 ordinal < block.end_ordinal; ++ordinal) {
-              const size_t local = ordinal - block.begin_ordinal;
-              if (flt_idx < block.count &&
-                  PackedU16At(block, flt_idx) == local) {
-                ++flt_idx;
-                continue;
-              }
-              if (ordinal >= source.iterated_count ||
-                  map.keys.size() >= total_keys) {
-                return IndexError_Mismatch;
-              }
-              map.keys.push_back(source.first_key + ordinal);
-              ++pushed;
-            }
-            break;
-          }
-          case FilterBlockKind::kBitmap:
-            for (size_t word = 0; word < block.data.size(); ++word) {
-              uint64_t bits = block.data[word];
-              while (bits != 0) {
-                const size_t ordinal = block.begin_ordinal +
-                                       word * kBitsPerWord + ailego_ctz64(bits);
+      for (const auto &page : source.filter_blocks.pages) {
+        for (const auto &block : page) {
+          switch (block.kind) {
+            case FilterBlockKind::kKeptSparse16:
+            case FilterBlockKind::kKeptSparse32:
+            case FilterBlockKind::kKeptSparse64:
+              for (size_t k = 0; k < block.count; ++k) {
+                const size_t ordinal = KeptSparseOrdinalAt(block, k);
                 if (ordinal >= source.iterated_count ||
                     map.keys.size() >= total_keys) {
                   return IndexError_Mismatch;
                 }
                 map.keys.push_back(source.first_key + ordinal);
                 ++pushed;
-                bits &= bits - 1;
               }
+              break;
+            case FilterBlockKind::kAllKept:
+              for (size_t ordinal = block.begin_ordinal;
+                   ordinal < block.end_ordinal; ++ordinal) {
+                if (ordinal >= source.iterated_count ||
+                    map.keys.size() >= total_keys) {
+                  return IndexError_Mismatch;
+                }
+                map.keys.push_back(source.first_key + ordinal);
+                ++pushed;
+              }
+              break;
+            case FilterBlockKind::kFilteredSparse: {
+              size_t flt_idx = 0;
+              for (size_t ordinal = block.begin_ordinal;
+                   ordinal < block.end_ordinal; ++ordinal) {
+                const size_t local = ordinal - block.begin_ordinal;
+                if (flt_idx < block.count &&
+                    PackedU16At(block, flt_idx) == local) {
+                  ++flt_idx;
+                  continue;
+                }
+                if (ordinal >= source.iterated_count ||
+                    map.keys.size() >= total_keys) {
+                  return IndexError_Mismatch;
+                }
+                map.keys.push_back(source.first_key + ordinal);
+                ++pushed;
+              }
+              break;
             }
-            break;
+            case FilterBlockKind::kBitmap:
+              for (size_t word = 0; word < block.data.size(); ++word) {
+                uint64_t bits = block.data[word];
+                while (bits != 0) {
+                  const size_t ordinal = block.begin_ordinal +
+                                         word * kBitsPerWord +
+                                         ailego_ctz64(bits);
+                  if (ordinal >= source.iterated_count ||
+                      map.keys.size() >= total_keys) {
+                    return IndexError_Mismatch;
+                  }
+                  map.keys.push_back(source.first_key + ordinal);
+                  ++pushed;
+                  bits &= bits - 1;
+                }
+              }
+              break;
+          }
         }
       }
       if (pushed != retained) return IndexError_Mismatch;
@@ -866,19 +1194,26 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map) {
       }
     } else if (slice.group_count > 0) {
       size_t running_kept = 0;
+      size_t page_pos = 0;
       size_t block_pos = 0;
       size_t item_pos = 0;
+      auto advance_block = [&]() {
+        item_pos = 0;
+        if (++block_pos >= source.filter_blocks.pages[page_pos].size()) {
+          ++page_pos;
+          block_pos = 0;
+        }
+      };
       for (size_t group = 0; group < slice.group_count; ++group) {
         const size_t group_begin = group * kRankGroupSize;
         const size_t group_end = group_begin + kRankGroupSize;
-        while (block_pos < source.filter_blocks.size()) {
-          const auto &block = source.filter_blocks[block_pos];
+        while (page_pos < source.filter_blocks.pages.size()) {
+          const auto &block = source.filter_blocks.pages[page_pos][block_pos];
           if (block.begin_ordinal >= group_end) {
             break;
           }
           if (block.end_ordinal <= group_begin) {
-            ++block_pos;
-            item_pos = 0;
+            advance_block();
             continue;
           }
           const size_t overlap_begin =
@@ -934,8 +1269,7 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map) {
               break;
           }
           if (block.end_ordinal <= group_end) {
-            ++block_pos;
-            item_pos = 0;
+            advance_block();
           } else {
             break;
           }
@@ -1225,6 +1559,10 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
   stop_flag_ = stop_flag;
   has_filter_ = filter.is_valid();
   uint64_t logical_id_base = 0;
+  // Fixed 2 KiB stack scratch buffer reused across all sources and 16K chunks
+  // in this init() call so every chunk is committed once at exact minimum
+  // incremental budgeted cost without mid-chunk guessing or overlap.
+  uint64_t chunk_bits[kFilterChunkWords];
 
   for (size_t source_index = 0; source_index < sources_.size();
        ++source_index) {
@@ -1252,39 +1590,16 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
       return this->status();
     }
 
-    enum class ActiveChunkMode : uint8_t {
-      kSparse = 0,
-      kAllKept = 1,
-      kFilteredSparse = 2,
-      kBitmap = 3,
-    };
-
     source.logical_id_base = logical_id_base;
     source.filter_blocks.clear();
     source.wide_ordinals =
         source.provider_count > std::numeric_limits<uint32_t>::max();
     source.has_bitmap_block = false;
     size_t source_kept = 0;
-    size_t active_chunk_index = std::numeric_limits<size_t>::max();
-    size_t active_chunk_blocks = 0;
-    size_t active_sub_begin = 0;
-    size_t active_sub_kept = 0;
-    size_t active_sub_filtered = 0;
-    size_t active_sub_bitmap_words = 0;
-    size_t active_sub_compact_limit = 0;
-    size_t active_sub_bitmap_limit = 0;
-    ActiveChunkMode active_mode = ActiveChunkMode::kSparse;
-    bool active_sub_promote_blocked = false;
-    auto reset_sub_range = [&](size_t sub_begin) {
-      active_sub_begin = sub_begin;
-      active_sub_kept = 0;
-      active_sub_filtered = 0;
-      active_sub_bitmap_words = 0;
-      active_sub_compact_limit = 0;
-      active_sub_bitmap_limit = 0;
-      active_mode = ActiveChunkMode::kSparse;
-      active_sub_promote_blocked = false;
-    };
+    size_t chunk_begin = 0;
+    size_t chunk_kept = 0;
+    size_t chunk_first_kept = 0;
+    size_t chunk_last_kept = 0;
 
     auto iter = provider->create_iterator();
     if (!iter) {
@@ -1329,442 +1644,18 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
           this->set_status(IndexError_Mismatch);
           return this->status();
         }
-        const size_t chunk_index = ordinal / kFilterChunkOrdinals;
-        const size_t chunk_begin = chunk_index * kFilterChunkOrdinals;
-        const size_t chunk_end = (chunk_index + 1) * kFilterChunkOrdinals;
-        if (chunk_index != active_chunk_index) {
-          active_chunk_index = chunk_index;
-          active_chunk_blocks = 0;
-          // An active kAllKept run seamlessly spans chunk boundaries at 0 B;
-          // all other chunk modes start a fresh sub-range at chunk_begin.
-          if (active_mode != ActiveChunkMode::kAllKept) {
-            reset_sub_range(chunk_begin);
-          }
+        const size_t local_ordinal = ordinal - chunk_begin;
+        if (local_ordinal % kBitsPerWord == 0) {
+          chunk_bits[local_ordinal / kBitsPerWord] = 0;
         }
-        if (active_mode == ActiveChunkMode::kBitmap) {
-          auto &bm = source.filter_blocks.back();
-          AppendBit(&bm.data, ordinal - bm.begin_ordinal, keep_item);
-          if (keep_item) {
-            bm.cumulative_kept = source_kept + 1;
+        if (keep_item) {
+          chunk_bits[local_ordinal / kBitsPerWord] |=
+              uint64_t{1} << (local_ordinal % kBitsPerWord);
+          if (chunk_kept == 0) {
+            chunk_first_kept = local_ordinal;
           }
-        } else if (active_mode == ActiveChunkMode::kAllKept) {
-          if (keep_item) {
-            auto &ak = source.filter_blocks.back();
-            ak.end_ordinal = ordinal + 1;
-            ak.cumulative_kept = source_kept + 1;
-            ++active_sub_kept;
-          } else {
-            // Finalize the 0 B all-kept run right at ordinal and skip the
-            // filtered row as an inter-block gap, so a kept prefix followed by
-            // a long filtered tail uses 0 B instead of allocating filtered
-            // offsets or a 2 KB bitmap.
-            ++active_chunk_blocks;
-            reset_sub_range(ordinal + 1);
-          }
-        } else if (active_mode == ActiveChunkMode::kFilteredSparse) {
-          if (keep_item) {
-            source.filter_blocks.back().cumulative_kept = source_kept + 1;
-            ++active_sub_kept;
-          } else {
-            auto &blk = source.filter_blocks.back();
-            const size_t local_ordinal = ordinal - blk.begin_ordinal;
-            bool transitioned = false;
-            if (!active_sub_promote_blocked &&
-                blk.count == kFilteredPromoteLimit) {
-              const size_t saved_count = blk.count;
-              const size_t sub_begin = blk.begin_ordinal;
-              uint16_t stack_flt[kFilteredPromoteLimit];
-              for (size_t i = 0; i < saved_count; ++i) {
-                stack_flt[i] = PackedU16At(blk, i);
-              }
-              // Check whether the kept rows seen so far in [sub_begin, ordinal)
-              // compress into compact kept blocks (kAllKept runs + kKeptSparse16)
-              // smaller than a bitmap. If so, revert to kept representation and
-              // close this sub-range so a long filtered tail uses 0 B.
-              size_t run_blocks = 0;
-              size_t non_run_kept = 0;
-              size_t seg_begin = 0;
-              for (size_t i = 0; i <= saved_count; ++i) {
-                const size_t seg_end = (i < saved_count)
-                                           ? static_cast<size_t>(stack_flt[i])
-                                           : local_ordinal;
-                const size_t len = seg_end - seg_begin;
-                if (len >= kMinAllKeptRun) {
-                  ++run_blocks;
-                } else {
-                  non_run_kept += len;
-                }
-                seg_begin = seg_end + 1;
-              }
-              const size_t revert_sparse_blocks =
-                  (non_run_kept + kKeptSparse16Max - 1) / kKeptSparse16Max;
-              const bool prefer_kept_revert =
-                  active_chunk_blocks < kMaxSubBlocksPerChunk &&
-                  run_blocks <= kMaxRevertRuns &&
-                  non_run_kept <= active_sub_bitmap_limit &&
-                  (run_blocks + revert_sparse_blocks) <= kMaxRevertRuns + 2;
-
-              if (prefer_kept_revert) {
-                const size_t base_block_count = source.filter_blocks.size() - 1;
-                size_t running_kept =
-                    base_block_count == 0
-                        ? 0
-                        : source.filter_blocks[base_block_count - 1]
-                              .cumulative_kept;
-                // Release the kFilteredSparse block first (0 B overlap).
-                source.filter_blocks.pop_back();
-                try {
-                  size_t cur_begin = 0;
-                  for (size_t i = 0; i <= saved_count; ++i) {
-                    const size_t seg_end =
-                        (i < saved_count) ? static_cast<size_t>(stack_flt[i])
-                                          : local_ordinal;
-                    const size_t len = seg_end - cur_begin;
-                    if (len >= kMinAllKeptRun) {
-                      source.filter_blocks.emplace_back();
-                      auto &ak = source.filter_blocks.back();
-                      ak.kind = FilterBlockKind::kAllKept;
-                      ak.begin_ordinal = sub_begin + cur_begin;
-                      ak.end_ordinal = sub_begin + seg_end;
-                      running_kept += len;
-                      ak.cumulative_kept = running_kept;
-                    } else {
-                      for (size_t loc = cur_begin; loc < seg_end; ++loc) {
-                        const size_t ord = sub_begin + loc;
-                        if (source.filter_blocks.size() == base_block_count ||
-                            source.filter_blocks.back().kind !=
-                                FilterBlockKind::kKeptSparse16 ||
-                            source.filter_blocks.back().count >=
-                                kKeptSparse16Max) {
-                          source.filter_blocks.emplace_back();
-                          auto &sp = source.filter_blocks.back();
-                          sp.kind = FilterBlockKind::kKeptSparse16;
-                          sp.begin_ordinal = ord;
-                        }
-                        auto &sp = source.filter_blocks.back();
-                        PushKeptSparseOrdinal(&sp, ord);
-                        sp.end_ordinal = ord + 1;
-                        ++running_kept;
-                        sp.cumulative_kept = running_kept;
-                      }
-                    }
-                    cur_begin = seg_end + 1;
-                  }
-                  const size_t added =
-                      source.filter_blocks.size() - base_block_count;
-                  active_chunk_blocks += std::max<size_t>(1, added);
-                  reset_sub_range(ordinal + 1);
-                  transitioned = true;
-                } catch (const std::bad_alloc &) {
-                  while (source.filter_blocks.size() > base_block_count) {
-                    source.filter_blocks.pop_back();
-                  }
-                  source.filter_blocks.emplace_back();
-                  auto &restored = source.filter_blocks.back();
-                  restored.kind = FilterBlockKind::kFilteredSparse;
-                  restored.begin_ordinal = sub_begin;
-                  restored.end_ordinal = chunk_end;
-                  restored.cumulative_kept = source_kept;
-                  restored.data.reserve((saved_count + 3) / 4);
-                  for (size_t i = 0; i < saved_count; ++i) {
-                    PushPackedU16(&restored, stack_flt[i]);
-                  }
-                  active_sub_promote_blocked = true;
-                }
-              } else {
-                // Free the filtered-offset buffer before reserving the bitmap
-                // so the two representations never overlap in memory.
-                ailego::BudgetedVector<uint64_t>().swap(blk.data);
-                try {
-                  const size_t last_word = local_ordinal / kBitsPerWord;
-                  const size_t last_bit = local_ordinal % kBitsPerWord;
-                  const size_t needed_words =
-                      std::max(active_sub_bitmap_words, last_word + 1);
-                  ailego::BudgetedVector<uint64_t> bits;
-                  bits.reserve(needed_words);
-                  bits.resize(last_word + 1, ~uint64_t{0});
-                  bits[last_word] = last_bit == 0
-                                        ? uint64_t{0}
-                                        : ((uint64_t{1} << last_bit) - 1);
-                  for (size_t i = 0; i < saved_count; ++i) {
-                    const size_t flt = stack_flt[i];
-                    bits[flt / kBitsPerWord] &=
-                        ~(uint64_t{1} << (flt % kBitsPerWord));
-                  }
-                  blk.kind = FilterBlockKind::kBitmap;
-                  blk.count = 0;
-                  blk.data = std::move(bits);
-                  active_mode = ActiveChunkMode::kBitmap;
-                  source.has_bitmap_block = true;
-                  transitioned = true;
-                } catch (const std::bad_alloc &) {
-                  active_sub_promote_blocked = true;
-                  blk.count = 0;
-                  blk.data.reserve((saved_count + 3) / 4);
-                  for (size_t i = 0; i < saved_count; ++i) {
-                    PushPackedU16(&blk, stack_flt[i]);
-                  }
-                }
-              }
-            }
-            if (!transitioned) {
-              PushPackedU16(&source.filter_blocks.back(),
-                            static_cast<uint16_t>(local_ordinal));
-              ++active_sub_filtered;
-            }
-          }
-        } else if (!keep_item) {
-          if (active_sub_kept == 0) {
-            // Skip leading filtered rows as a 0 B gap before the next kept row.
-            active_sub_begin = ordinal + 1;
-          } else {
-            ++active_sub_filtered;
-          }
-        } else {
-          if (active_sub_kept == 0) {
-            active_sub_begin = ordinal;
-            const size_t chunk_end_bound =
-                source.provider_count > chunk_begin
-                    ? std::min(chunk_end, source.provider_count)
-                    : chunk_end;
-            const size_t sub_ordinals =
-                chunk_end_bound > active_sub_begin
-                    ? chunk_end_bound - active_sub_begin
-                    : 1;
-            active_sub_bitmap_words =
-                sub_ordinals / kBitsPerWord +
-                (sub_ordinals % kBitsPerWord != 0);
-            active_sub_compact_limit = std::max<size_t>(
-                16, std::min<size_t>(kKeptSparse16Max,
-                                     active_sub_bitmap_words));
-            active_sub_bitmap_limit = std::max<size_t>(
-                16, std::min<size_t>(kBitmapPromoteKeptMax,
-                                     active_sub_bitmap_words * 2));
-          }
-          const size_t local_ordinal = ordinal - active_sub_begin;
-          const bool want_all_kept =
-              active_sub_kept >= active_sub_compact_limit &&
-              active_sub_filtered == 0 &&
-              active_chunk_blocks < kMaxSubBlocksPerChunk;
-          const bool want_filtered_sparse =
-              active_sub_kept >= active_sub_compact_limit &&
-              active_sub_filtered > 0 &&
-              active_sub_filtered <= kFilteredPromoteLimit &&
-              active_chunk_blocks < kMaxSubBlocksPerChunk;
-          const bool want_bitmap = active_sub_kept >= active_sub_bitmap_limit;
-          bool promoted = false;
-          if (!active_sub_promote_blocked &&
-              active_sub_kept <= kBitmapPromoteKeptMax &&
-              (want_all_kept || want_filtered_sparse || want_bitmap)) {
-            size_t first_touched = source.filter_blocks.size();
-            size_t split_index = 0;
-            for (size_t b = source.filter_blocks.size(); b > 0; --b) {
-              const auto &blk = source.filter_blocks[b - 1];
-              if (!IsKeptSparse(blk.kind) ||
-                  blk.end_ordinal <= active_sub_begin) {
-                break;
-              }
-              first_touched = b - 1;
-              const size_t pos = KeptSparseLowerBound(blk, active_sub_begin);
-              if (pos > 0) {
-                split_index = pos;
-                break;
-              }
-            }
-            uint16_t kept_locals[kBitmapPromoteKeptMax];
-            size_t kept_collected = 0;
-            for (size_t b = first_touched; b < source.filter_blocks.size();
-                 ++b) {
-              const auto &blk = source.filter_blocks[b];
-              const size_t start_k = (b == first_touched) ? split_index : 0;
-              for (size_t k = start_k; k < blk.count; ++k) {
-                kept_locals[kept_collected++] = static_cast<uint16_t>(
-                    KeptSparseOrdinalAt(blk, k) - active_sub_begin);
-              }
-            }
-            FilterBlock saved_first_meta{};
-            uint64_t saved_first_words[kSparseBlockWords];
-            size_t saved_first_word_count = 0;
-            if (split_index > 0) {
-              const auto &first_blk = source.filter_blocks[first_touched];
-              saved_first_meta.begin_ordinal = first_blk.begin_ordinal;
-              saved_first_meta.end_ordinal = first_blk.end_ordinal;
-              saved_first_meta.cumulative_kept = first_blk.cumulative_kept;
-              saved_first_meta.count = first_blk.count;
-              saved_first_meta.kind = first_blk.kind;
-              saved_first_word_count = first_blk.data.size();
-              for (size_t w = 0; w < saved_first_word_count; ++w) {
-                saved_first_words[w] = first_blk.data[w];
-              }
-            }
-            const size_t keep_blocks =
-                first_touched + (split_index > 0 ? 1 : 0);
-            // Release all active-sub-range sparse memory BEFORE allocating the
-            // target representation so old and new buffers never overlap.
-            while (source.filter_blocks.size() > keep_blocks) {
-              source.filter_blocks.pop_back();
-            }
-            if (split_index > 0) {
-              TrimKeptSparseBlock(&source.filter_blocks.back(), split_index,
-                                  source_kept - active_sub_kept);
-            }
-            try {
-              if (want_all_kept) {
-                if (!source.filter_blocks.empty() &&
-                    source.filter_blocks.back().kind ==
-                        FilterBlockKind::kAllKept &&
-                    source.filter_blocks.back().end_ordinal ==
-                        active_sub_begin) {
-                  source.filter_blocks.back().end_ordinal = ordinal + 1;
-                  source.filter_blocks.back().cumulative_kept = source_kept + 1;
-                } else {
-                  if (keep_blocks + 1 > source.filter_blocks.capacity()) {
-                    source.filter_blocks.reserve(keep_blocks + 1);
-                  }
-                  source.filter_blocks.emplace_back();
-                  auto &ak = source.filter_blocks.back();
-                  ak.kind = FilterBlockKind::kAllKept;
-                  ak.begin_ordinal = active_sub_begin;
-                  ak.end_ordinal = ordinal + 1;
-                  ak.cumulative_kept = source_kept + 1;
-                }
-                active_mode = ActiveChunkMode::kAllKept;
-                ++active_sub_kept;
-                promoted = true;
-              } else if (want_filtered_sparse) {
-                uint16_t flt_locals[kFilteredPromoteLimit];
-                size_t flt_count = 0;
-                size_t k_idx = 0;
-                for (size_t loc = 0; loc < local_ordinal; ++loc) {
-                  if (k_idx < kept_collected && kept_locals[k_idx] == loc) {
-                    ++k_idx;
-                  } else {
-                    flt_locals[flt_count++] = static_cast<uint16_t>(loc);
-                  }
-                }
-                FilterBlock flt_blk;
-                flt_blk.kind = FilterBlockKind::kFilteredSparse;
-                flt_blk.begin_ordinal = active_sub_begin;
-                flt_blk.end_ordinal = chunk_end;
-                flt_blk.cumulative_kept = source_kept + 1;
-                flt_blk.data.reserve((flt_count + 3) / 4);
-                for (size_t i = 0; i < flt_count; ++i) {
-                  PushPackedU16(&flt_blk, flt_locals[i]);
-                }
-                if (keep_blocks + 1 > source.filter_blocks.capacity()) {
-                  source.filter_blocks.reserve(keep_blocks + 1);
-                }
-                source.filter_blocks.emplace_back(std::move(flt_blk));
-                active_mode = ActiveChunkMode::kFilteredSparse;
-                ++active_sub_kept;
-                promoted = true;
-              } else {
-                const size_t needed_words = std::max(
-                    active_sub_bitmap_words, local_ordinal / kBitsPerWord + 1);
-                ailego::BudgetedVector<uint64_t> bits;
-                bits.reserve(needed_words);
-                bits.resize(local_ordinal / kBitsPerWord + 1, 0);
-                for (size_t i = 0; i < kept_collected; ++i) {
-                  const size_t loc = kept_locals[i];
-                  bits[loc / kBitsPerWord] |=
-                      uint64_t{1} << (loc % kBitsPerWord);
-                }
-                bits[local_ordinal / kBitsPerWord] |=
-                    uint64_t{1} << (local_ordinal % kBitsPerWord);
-                if (keep_blocks + 1 > source.filter_blocks.capacity()) {
-                  source.filter_blocks.reserve(keep_blocks + 1);
-                }
-                source.filter_blocks.emplace_back();
-                auto &bm = source.filter_blocks.back();
-                bm.kind = FilterBlockKind::kBitmap;
-                bm.begin_ordinal = active_sub_begin;
-                bm.end_ordinal = chunk_end;
-                bm.cumulative_kept = source_kept + 1;
-                bm.data = std::move(bits);
-                active_mode = ActiveChunkMode::kBitmap;
-                source.has_bitmap_block = true;
-                ++active_sub_kept;
-                promoted = true;
-              }
-            } catch (const std::bad_alloc &) {
-              active_sub_promote_blocked = true;
-              size_t restored_from_first = 0;
-              if (split_index > 0) {
-                auto &first_blk = source.filter_blocks.back();
-                ailego::BudgetedVector<uint64_t>().swap(first_blk.data);
-                first_blk.begin_ordinal = saved_first_meta.begin_ordinal;
-                first_blk.end_ordinal = saved_first_meta.end_ordinal;
-                first_blk.cumulative_kept = saved_first_meta.cumulative_kept;
-                first_blk.count = saved_first_meta.count;
-                first_blk.kind = saved_first_meta.kind;
-                first_blk.data.reserve(saved_first_word_count);
-                for (size_t w = 0; w < saved_first_word_count; ++w) {
-                  first_blk.data.push_back(saved_first_words[w]);
-                }
-                restored_from_first = saved_first_meta.count - split_index;
-              }
-              size_t restore_idx = restored_from_first;
-              size_t restore_cum =
-                  split_index > 0
-                      ? saved_first_meta.cumulative_kept
-                      : (source.filter_blocks.empty()
-                             ? 0
-                             : source.filter_blocks.back().cumulative_kept);
-              while (restore_idx < kept_collected) {
-                const size_t batch = std::min<size_t>(
-                    kKeptSparse16Max, kept_collected - restore_idx);
-                source.filter_blocks.emplace_back();
-                auto &restored = source.filter_blocks.back();
-                restored.kind = FilterBlockKind::kKeptSparse16;
-                restored.begin_ordinal =
-                    active_sub_begin + kept_locals[restore_idx];
-                restored.end_ordinal =
-                    active_sub_begin + kept_locals[restore_idx + batch - 1] + 1;
-                restore_cum += batch;
-                restored.cumulative_kept = restore_cum;
-                restored.data.reserve((batch + 3) / 4);
-                for (size_t i = 0; i < batch; ++i) {
-                  PushKeptSparseOrdinal(
-                      &restored,
-                      active_sub_begin + kept_locals[restore_idx + i]);
-                }
-                restore_idx += batch;
-              }
-            }
-          }
-          if (!promoted) {
-            bool need_new_block =
-                source.filter_blocks.empty() ||
-                !IsKeptSparse(source.filter_blocks.back().kind);
-            if (!need_new_block) {
-              auto &back = source.filter_blocks.back();
-              if (back.count >= KeptSparseMaxCount(back.kind)) {
-                need_new_block = true;
-              } else if (back.kind == FilterBlockKind::kKeptSparse16 &&
-                         ordinal - back.begin_ordinal >
-                             std::numeric_limits<uint16_t>::max()) {
-                const size_t upgrade_limit = source.wide_ordinals
-                                                 ? kSparse16UpgradeTo64Limit
-                                                 : kSparse16UpgradeTo32Limit;
-                if (back.count < upgrade_limit) {
-                  UpgradeSparse16(&back, source.wide_ordinals);
-                } else {
-                  need_new_block = true;
-                }
-              }
-            }
-            if (need_new_block) {
-              source.filter_blocks.emplace_back();
-              auto &blk = source.filter_blocks.back();
-              blk.kind = FilterBlockKind::kKeptSparse16;
-              blk.begin_ordinal = ordinal;
-            }
-            auto &blk = source.filter_blocks.back();
-            PushKeptSparseOrdinal(&blk, ordinal);
-            blk.end_ordinal = ordinal + 1;
-            blk.cumulative_kept = source_kept + 1;
-            ++active_sub_kept;
-          }
+          chunk_last_kept = local_ordinal;
+          ++chunk_kept;
         }
       }
       if (keep_item) {
@@ -1800,14 +1691,22 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
       } else {
         ++filtered_count_;
       }
+      if (has_filter_ && ordinal - chunk_begin + 1 == kFilterChunkOrdinals) {
+        CommitChunkFilter(&source, chunk_begin, kFilterChunkOrdinals,
+                          chunk_bits, chunk_kept, chunk_first_kept,
+                          chunk_last_kept, source_kept);
+        chunk_begin = ordinal + 1;
+        chunk_kept = 0;
+      }
     }
     if (iter->status() != 0) {
       this->set_status(iter->status());
       return this->status();
     }
-    if (has_filter_ && !source.filter_blocks.empty()) {
-      source.filter_blocks.back().end_ordinal =
-          std::min(source.filter_blocks.back().end_ordinal, ordinal);
+    if (has_filter_ && ordinal > chunk_begin) {
+      CommitChunkFilter(&source, chunk_begin, ordinal - chunk_begin, chunk_bits,
+                        chunk_kept, chunk_first_kept, chunk_last_kept,
+                        source_kept);
     }
     source.iterated_count = ordinal;
     source.output_end = count_;
@@ -1958,33 +1857,35 @@ bool MergedProviderIndexHolder::keep(size_t source_index,
     return true;
   }
   const auto &source = sources_[source_index];
-  const auto it = std::upper_bound(
-      source.filter_blocks.begin(), source.filter_blocks.end(), ordinal,
-      [](size_t ord, const Source::FilterBlock &b) {
-        return ord < b.end_ordinal;
-      });
-  if (it == source.filter_blocks.end() || ordinal < it->begin_ordinal) {
+  size_t page_idx = 0;
+  size_t block_idx = 0;
+  if (!LocateBlockByOrdinal(source.filter_blocks, ordinal, &page_idx,
+                            &block_idx)) {
     return false;
   }
-  switch (it->kind) {
+  const auto &blk = source.filter_blocks.pages[page_idx][block_idx];
+  if (ordinal < blk.begin_ordinal) {
+    return false;
+  }
+  switch (blk.kind) {
     case FilterBlockKind::kKeptSparse16:
     case FilterBlockKind::kKeptSparse32:
     case FilterBlockKind::kKeptSparse64: {
-      const size_t pos = KeptSparseLowerBound(*it, ordinal);
-      return pos < it->count && KeptSparseOrdinalAt(*it, pos) == ordinal;
+      const size_t pos = KeptSparseLowerBound(blk, ordinal);
+      return pos < blk.count && KeptSparseOrdinalAt(blk, pos) == ordinal;
     }
     case FilterBlockKind::kAllKept:
       return true;
     case FilterBlockKind::kFilteredSparse: {
-      const uint16_t local = static_cast<uint16_t>(ordinal - it->begin_ordinal);
-      const size_t pos = PackedU16LowerBound(*it, local);
-      return !(pos < it->count && PackedU16At(*it, pos) == local);
+      const uint16_t local = static_cast<uint16_t>(ordinal - blk.begin_ordinal);
+      const size_t pos = PackedU16LowerBound(blk, local);
+      return !(pos < blk.count && PackedU16At(blk, pos) == local);
     }
     case FilterBlockKind::kBitmap: {
-      const size_t local = ordinal - it->begin_ordinal;
+      const size_t local = ordinal - blk.begin_ordinal;
       const size_t word = local / kBitsPerWord;
-      return word < it->data.size() &&
-             ((it->data[word] >> (local % kBitsPerWord)) & uint64_t{1}) != 0;
+      return word < blk.data.size() &&
+             ((blk.data[word] >> (local % kBitsPerWord)) & uint64_t{1}) != 0;
     }
   }
   return false;

@@ -84,16 +84,56 @@ class MergedProviderIndexHolder final : public IndexHolder,
       FilterBlock &operator=(FilterBlock &&) noexcept = default;
     };
 
+    // Bounded paged directory of filter blocks. Each page holds at most
+    // kPageBlocks entries so directory growth never triggers a full-directory
+    // reallocation spike during filter planning.
+    struct FilterBlockDir {
+      static constexpr size_t kPageBlocks = 8;
+      using Page = ailego::BudgetedVector<FilterBlock>;
+
+      ailego::BudgetedVector<Page> pages{};
+      size_t total_blocks{0};
+
+      bool empty() const {
+        return total_blocks == 0;
+      }
+      size_t size() const {
+        return total_blocks;
+      }
+      void clear() {
+        pages.clear();
+        total_blocks = 0;
+      }
+      FilterBlock &back() {
+        return pages.back().back();
+      }
+      const FilterBlock &back() const {
+        return pages.back().back();
+      }
+      FilterBlock &emplace_back() {
+        if (pages.empty() || pages.back().size() >= kPageBlocks) {
+          Page new_page;
+          new_page.emplace_back();
+          pages.emplace_back(std::move(new_page));
+          ++total_blocks;
+          return pages.back().back();
+        }
+        auto &block = pages.back().emplace_back();
+        ++total_blocks;
+        return block;
+      }
+    };
+
     // Filled by init() and consumed by each merged iterator.
     uint64_t logical_id_base{0};
     size_t provider_count{0};
     size_t iterated_count{0};
-    // Unified sequence of compact per-range filter blocks: packed 16-bit
-    // delta-offset sparse pages (256 rows = 512 B), 32/64-bit sparse pages for
-    // ultra-sparse cross-chunk spans, 0 B all-kept runs, packed 16-bit
-    // filtered-offset blocks for near-100%-kept chunks, and aligned chunk
-    // bitmaps for mid-density chunks.
-    ailego::BudgetedVector<FilterBlock> filter_blocks{};
+    // Unified paged directory of compact per-range filter blocks chosen at
+    // chunk end by minimum incremental memory cost: packed 16-bit delta-offset
+    // sparse pages (with 32/64-bit upgrade for ultra-sparse cross-chunk spans),
+    // 0 B all-kept runs, packed 16-bit filtered-offset blocks, and word-trimmed
+    // chunk bitmaps.
+    FilterBlockDir filter_blocks{};
     bool wide_ordinals{false};
     bool has_bitmap_block{false};
     // Exclusive merged end. Consecutive keys use the unfiltered rank.

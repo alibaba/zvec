@@ -5149,7 +5149,7 @@ TEST_F(SharedBuildInputTest,
       std::vector<std::pair<uint32_t, uint32_t>> samples;  // {out_id, src_id}
     };
     const std::vector<PredCase> pred_cases = {
-        {"256_per_chunk_12kb",
+        {"256_per_chunk_contiguous_12kb",
          12000u,
          16u * 256u,
          [](uint64_t key) { return (key % 16384u) < 256u; },
@@ -5158,6 +5158,15 @@ TEST_F(SharedBuildInputTest,
           {256u, 16384u},
           {2048u, 8u * 16384u},
           {4095u, 15u * 16384u + 255u}}},
+        {"256_per_chunk_scattered_12kb",
+         12000u,
+         16u * 256u,
+         [](uint64_t key) { return (key % 64u) == 0u; },
+         {{0u, 0u},
+          {255u, 255u * 64u},
+          {256u, 16384u},
+          {2048u, 8u * 16384u},
+          {4095u, 15u * 16384u + 255u * 64u}}},
         {"near_all_kept_1_drop_per_chunk_5kb",
          5000u,
          kTotalCount - 16u,
@@ -5176,6 +5185,18 @@ TEST_F(SharedBuildInputTest,
           {kTotalCount - 11u, kTotalCount - 11u},
           {kTotalCount - 10u, kTotalCount - 9u},
           {kTotalCount - 2u, kTotalCount - 1u}}},
+        // Drop 1 row every 258 rows inside each 16,384-row chunk (63 drops per
+        // chunk = 1,008 drops across 16 chunks) -> kFilteredSparse (~152 B per
+        // chunk) fits in 6,000 B including IVF training.
+        {"periodic_drop_every_258_16chunks_6kb",
+         6000u,
+         kTotalCount - 16u * 63u,
+         [](uint64_t key) { return ((key % 16384u) % 258u) != 257u; },
+         {{0u, 0u},
+          {256u, 256u},
+          {257u, 258u},
+          {16384u - 63u, 16384u},
+          {kTotalCount - 16u * 63u - 1u, kTotalCount - 1u}}},
     };
     for (const auto &c : pred_cases) {
       SCOPED_TRACE(c.tag);
@@ -5293,6 +5314,17 @@ TEST_F(SharedBuildInputTest,
         {16384u + 299u, 16384u + 299u},
         {16384u + 300u, 16384u + 301u},
         {32766u, 32767u}}},
+      // Exact P2 periodic-drop repro: drop 1 every 258 rows inside each 16K
+      // chunk (63 drops/chunk = 126 total) under 3,500 B budget.
+      {"periodic_drop_every_258_3500b",
+       3500u,
+       kTotalCount - 2u * 63u,
+       [](uint64_t k) { return ((k % 16384u) % 258u) != 257u; },
+       {{0u, 0u},
+        {256u, 256u},
+        {257u, 258u},
+        {16384u - 63u, 16384u},
+        {kTotalCount - 2u * 63u - 1u, kTotalCount - 1u}}},
       {"filtered_sparse_both_chunks",
        kFiveKbBudget,
        kTotalCount - 160u,
@@ -5431,23 +5463,34 @@ TEST_F(SharedBuildInputTest,
   };
   const std::vector<CaseSpec> cases = {
       // Exact P2 repro: contiguous 257-row kept prefix + 16,127 filtered tail
-      // under both sub-bitmap (2,000 B) and bitmap-without-train-headroom
-      // (3,000 B) budgets.
+      // across tight budgets (2,000 B / 2,300 B / 2,500 B / 3,000 B).
       {"prefix_257_2000b", 2000u, [](uint64_t k) { return k < 257u; }},
+      {"prefix_257_2300b", 2300u, [](uint64_t k) { return k < 257u; }},
+      {"prefix_257_2500b", 2500u, [](uint64_t k) { return k < 257u; }},
       {"prefix_257_3000b", 3000u, [](uint64_t k) { return k < 257u; }},
-      // Single gap at 256 enters kFilteredSparse at row 257, then hits 129th
-      // filtered row and must revert to compact kept blocks.
-      {"gapped_prefix_257_2200b",
-       2200u,
+      // Single gap at 256 chooses word-trimmed kBitmap [0, 320) (~40 B) under
+      // 2,300 B and 2,500 B.
+      {"gapped_prefix_257_2300b",
+       2300u,
        [](uint64_t k) { return k < 256u || k == 257u; }},
-      {"gapped_prefix_257_3000b",
-       3000u,
+      {"gapped_prefix_257_2500b",
+       2500u,
        [](uint64_t k) { return k < 256u || k == 257u; }},
       // 390 kept rows with 10 drops in [0, 400) followed by 15,984 filtered
-      // rows must revert from kFilteredSparse instead of holding a 2 KB bitmap.
-      {"scattered_prefix_390_3000b",
-       3000u,
+      // rows chooses word-trimmed kBitmap [0, 448) (~56 B).
+      {"scattered_prefix_390_2500b",
+       2500u,
        [](uint64_t k) { return k < 400u && (k % 40u) != 39u; }},
+      // Partial-span dense prefix [0, 4096) at 50% kept + 12,288 filtered tail
+      // chooses word-trimmed kBitmap [0, 4096) (512 B) under 2,500 B.
+      {"partial_span_dense_prefix_2500b",
+       2500u,
+       [](uint64_t k) { return k < 4096u && (k % 2u) == 0u; }},
+      // Oscillating 257 kept / 129 dropped repeating chooses one 2 KB kBitmap
+      // (no sub-block fragmentation) under 4,000 B.
+      {"oscillating_257_129_4000b",
+       4000u,
+       [](uint64_t k) { return (k % 386u) < 257u; }},
   };
 
   for (const auto &c : cases) {
@@ -5500,6 +5543,72 @@ TEST_F(SharedBuildInputTest,
     ASSERT_EQ(0, reopened->close());
   }
   ASSERT_EQ(0, source->close());
+
+  // Also verify 65,536 rows (4 full 16K chunks) dropping 1 every 258 rows per
+  // chunk (63 drops/chunk = 252 total) under 5,000 B budget, reopening and
+  // verifying every single kept vector.
+  {
+    constexpr uint32_t kFourChunkCount = 65536;
+    constexpr size_t kBudget = 5000;
+    const fs::path src64_path = directory_ / "periodic_drop_64k_src.flat";
+    auto src64 = IndexFactory::CreateAndInitIndex(*flat_param);
+    ASSERT_NE(nullptr, src64);
+    ASSERT_EQ(0, src64->open(ailego::FileHelper::PathToUtf8(src64_path),
+                             {mmap, true}));
+    for (uint32_t i = 0; i < kFourChunkCount; ++i) {
+      const auto row = make_row(i);
+      ASSERT_EQ(0, src64->add(VectorData{DenseVector{row.data()}}, i));
+    }
+    ASSERT_EQ(0, src64->flush());
+
+    auto keep_pred = [](uint64_t k) { return ((k % 16384u) % 258u) != 257u; };
+    std::vector<uint32_t> expected_ids;
+    expected_ids.reserve(kFourChunkCount);
+    for (uint32_t id = 0; id < kFourChunkCount; ++id) {
+      if (keep_pred(id)) expected_ids.push_back(id);
+    }
+    const fs::path dst64_path = directory_ / "periodic_drop_64k_5kb.ivf";
+    std::atomic<uint64_t> filter_calls{0};
+    IndexFilter filter;
+    filter.set([&](uint64_t key) {
+      filter_calls.fetch_add(1, std::memory_order_relaxed);
+      return !keep_pred(key);
+    });
+    {
+      auto &pool = ailego::MemoryLimitPool::get_instance();
+      ASSERT_GT(pool.capacity(), pool.used() + kBudget);
+      ailego::MemoryReservation filler;
+      ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - kBudget));
+
+      auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+      ASSERT_NE(nullptr, target);
+      ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(dst64_path),
+                                {mmap, true}));
+      ASSERT_EQ(0, target->merge({src64}, filter))
+          << "filter_calls=" << filter_calls.load();
+      EXPECT_TRUE(target->is_trained());
+      ASSERT_EQ(expected_ids.size(), target->get_doc_count());
+      ASSERT_EQ(0, target->close());
+    }
+    EXPECT_EQ(kFourChunkCount, filter_calls.load());
+    ASSERT_EQ(0, src64->close());
+
+    auto reopened = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, reopened);
+    ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(dst64_path),
+                                {mmap, false, true}));
+    ASSERT_EQ(expected_ids.size(), reopened->get_doc_count());
+    for (uint32_t out_id = 0; out_id < expected_ids.size(); ++out_id) {
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, reopened->fetch(out_id, &fetched)) << "out_id=" << out_id;
+      const auto expected = make_row(expected_ids[out_id]);
+      EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                            sizeof(expected)),
+                std::get<DenseVectorBuffer>(fetched.vector_buffer).data)
+          << "out_id=" << out_id;
+    }
+    ASSERT_EQ(0, reopened->close());
+  }
 }
 
 TEST_F(SharedBuildInputTest,
