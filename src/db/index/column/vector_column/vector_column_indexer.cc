@@ -70,7 +70,7 @@ Status VectorColumnIndexer::flush() {
   }
 
   return ProximaEngineHelper::index_status(index->flush(),
-                                          "Failed to flush index");
+                                           "Failed to flush index");
 }
 
 

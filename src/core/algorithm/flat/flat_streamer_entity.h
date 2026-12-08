@@ -391,8 +391,7 @@ class FlatStreamerEntity {
       if (batch) {
         for (size_t i = 0; i < batch_count; ++i) {
           if (batch[i].segment_id == segment_id &&
-              batch[i].block_index == block_index &&
-              batch[i].slot == slot) {
+              batch[i].block_index == block_index && batch[i].slot == slot) {
             return true;
           }
         }
@@ -434,8 +433,7 @@ class FlatStreamerEntity {
     bool is_current() const;
     bool slot_is_current(uint32_t slot) const;
     bool slot_key_is_current(uint32_t slot) const;
-    uint32_t clean_window_end(uint32_t start_slot,
-                              uint32_t max_end_slot) const;
+    uint32_t clean_window_end(uint32_t start_slot, uint32_t max_end_slot) const;
   };
 
   struct OverwriteState {
@@ -734,12 +732,11 @@ class FlatStreamerEntity {
           entries_.empty() || entries_[first_free].count == 0;
       if (entries_.empty() ||
           (needs_new_used && (used_ + 1) * 10 > entries_.size() * 7)) {
-        const size_t next_cap =
-            entries_.empty()
-                ? size_t{16}
-                : ((size_ + 1) * 10 <= entries_.size() * 4
-                       ? entries_.size()
-                       : entries_.size() * 2);
+        const size_t next_cap = entries_.empty()
+                                    ? size_t{16}
+                                    : ((size_ + 1) * 10 <= entries_.size() * 4
+                                           ? entries_.size()
+                                           : entries_.size() * 2);
         rehash(next_cap);
         first_free = find_insert_slot(key);
       }

@@ -174,8 +174,7 @@ Status Util::from_arrow_status(const arrow::Status &status,
     }
   }
   if (status.code() == arrow::StatusCode::OutOfMemory) {
-    return Status(StatusCode::RESOURCE_EXHAUSTED,
-                  context + status.ToString());
+    return Status(StatusCode::RESOURCE_EXHAUSTED, context + status.ToString());
   }
   return Status::InternalError(context, status.ToString());
 }

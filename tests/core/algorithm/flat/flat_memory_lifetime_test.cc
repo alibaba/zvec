@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <atomic>
 #include <tuple>
 #include <ailego/utility/memory_helper.h>
 #include <gtest/gtest.h>
@@ -572,6 +573,454 @@ TEST_F(FlatSearcherBudgetTest, ResetReleasesGroupedVectorSnapshots) {
       EXPECT_TRUE(context->group_result().empty());
     }
   }));
+}
+
+class CountingKeyFetchSegment : public IndexStorage::Segment {
+ public:
+  CountingKeyFetchSegment(IndexStorage::Segment::Pointer inner,
+                          std::shared_ptr<std::atomic<size_t>> fetch_count)
+      : inner_(std::move(inner)), fetch_count_(std::move(fetch_count)) {}
+
+  size_t data_size() const override {
+    return inner_->data_size();
+  }
+  size_t data_offset() const override {
+    return inner_->data_offset();
+  }
+  uint32_t data_crc() const override {
+    return inner_->data_crc();
+  }
+  size_t padding_size() const override {
+    return inner_->padding_size();
+  }
+  size_t capacity() const override {
+    return inner_->capacity();
+  }
+  size_t fetch(size_t offset, void *buf, size_t len) const override {
+    fetch_count_->fetch_add(1, std::memory_order_relaxed);
+    return inner_->fetch(offset, buf, len);
+  }
+  int read_error() const override {
+    return inner_->read_error();
+  }
+  size_t read(size_t offset, IndexStorage::MemoryBlock &data,
+              size_t len) override {
+    return inner_->read(offset, data, len);
+  }
+  size_t read_immutable(size_t offset, IndexStorage::MemoryBlock &data,
+                        size_t len) override {
+    return inner_->read_immutable(offset, data, len);
+  }
+  size_t read_borrowed(size_t offset, IndexStorage::MemoryBlock &data,
+                       size_t len) override {
+    return inner_->read_borrowed(offset, data, len);
+  }
+  size_t read_borrowed_immutable(size_t offset, IndexStorage::MemoryBlock &data,
+                                 size_t len) override {
+    return inner_->read_borrowed_immutable(offset, data, len);
+  }
+  size_t write(size_t offset, const void *data, size_t len) override {
+    return inner_->write(offset, data, len);
+  }
+  size_t resize(size_t size) override {
+    return inner_->resize(size);
+  }
+  void update_data_crc(uint32_t crc) override {
+    inner_->update_data_crc(crc);
+  }
+  Pointer clone() override {
+    return std::make_shared<CountingKeyFetchSegment>(inner_->clone(),
+                                                     fetch_count_);
+  }
+  const uint8_t *base_data() const override {
+    return inner_->base_data();
+  }
+  size_t abs_data_offset() const override {
+    return inner_->abs_data_offset();
+  }
+
+ private:
+  IndexStorage::Segment::Pointer inner_;
+  std::shared_ptr<std::atomic<size_t>> fetch_count_;
+};
+
+class CountingKeyFetchStorage : public IndexStorage {
+ public:
+  CountingKeyFetchStorage(IndexStorage::Pointer inner,
+                          std::shared_ptr<std::atomic<size_t>> key_fetches)
+      : inner_(std::move(inner)), key_fetches_(std::move(key_fetches)) {}
+
+  int init(const Params &params) override {
+    return inner_->init(params);
+  }
+  int cleanup() override {
+    return inner_->cleanup();
+  }
+  int open(const std::string &path, bool create_if_missing) override {
+    return inner_->open(path, create_if_missing);
+  }
+  int flush() override {
+    return inner_->flush();
+  }
+  int close() override {
+    return inner_->close();
+  }
+  int append(const std::string &id, size_t size) override {
+    return inner_->append(id, size);
+  }
+  void refresh(uint64_t check_point) override {
+    inner_->refresh(check_point);
+  }
+  uint64_t check_point() const override {
+    return inner_->check_point();
+  }
+  Segment::Pointer get(const std::string &id, int level = -1) override {
+    auto seg = inner_->get(id, level);
+    if (seg && id == FLAT_SEGMENT_KEYS_SEG_ID) {
+      return std::make_shared<CountingKeyFetchSegment>(std::move(seg),
+                                                       key_fetches_);
+    }
+    return seg;
+  }
+  std::map<std::string, Segment::Pointer> get_all() const override {
+    return inner_->get_all();
+  }
+  bool has(const std::string &id) const override {
+    return inner_->has(id);
+  }
+  uint32_t magic() const override {
+    return inner_->magic();
+  }
+  bool is_huge_page() const override {
+    return inner_->is_huge_page();
+  }
+  MemoryBlock::MemoryBlockType memory_block_type() const override {
+    return inner_->memory_block_type();
+  }
+  std::shared_ptr<VecBufferPool> vec_buffer_pool() const override {
+    return inner_->vec_buffer_pool();
+  }
+  bool is_dirty() const override {
+    return inner_->is_dirty();
+  }
+  std::shared_ptr<File> file() const override {
+    return inner_->file();
+  }
+  std::string file_path() const override {
+    return inner_->file_path();
+  }
+
+ private:
+  IndexStorage::Pointer inner_;
+  std::shared_ptr<std::atomic<size_t>> key_fetches_;
+};
+
+TEST_F(FlatSearcherBudgetTest,
+       BypassReadOnlyKeyReadsAreBatchedAcrossFilteredBatchAndGroupScans) {
+  constexpr size_t kDim = 16;
+  constexpr size_t kRows = 1200;
+  constexpr size_t kExpectedBatches = (kRows + 511) / 512;  // 3 batches
+  constexpr size_t kBatchQueries = 3;
+
+  auto expect_results_equal = [](const IndexDocumentList &lhs,
+                                 const IndexDocumentList &rhs) {
+    ASSERT_EQ(lhs.size(), rhs.size());
+    for (size_t i = 0; i < lhs.size(); ++i) {
+      EXPECT_EQ(lhs[i].key(), rhs[i].key());
+      EXPECT_EQ(lhs[i].index(), rhs[i].index());
+      EXPECT_FLOAT_EQ(lhs[i].score(), rhs[i].score());
+    }
+  };
+  auto expect_groups_equal = [&](const IndexGroupDocumentList &lhs,
+                                 const IndexGroupDocumentList &rhs) {
+    ASSERT_EQ(lhs.size(), rhs.size());
+    for (size_t i = 0; i < lhs.size(); ++i) {
+      EXPECT_EQ(lhs[i].group_id(), rhs[i].group_id());
+      expect_results_equal(lhs[i].docs(), rhs[i].docs());
+    }
+  };
+
+  for (bool column_major : {false, true}) {
+    SCOPED_TRACE(column_major ? "column_major" : "row_major");
+    const std::string index_path =
+        path_ + (column_major ? "_bypass_col" : "_bypass_row");
+
+    auto holder =
+        std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(kDim);
+    NumericalVector<float> vec(kDim);
+    for (size_t i = 0; i < kRows; ++i) {
+      for (size_t d = 0; d < kDim; ++d) {
+        vec[d] = static_cast<float>((i * 17 + d * 3) % 97) * 0.1f +
+                 static_cast<float>(i) * 0.01f;
+      }
+      ASSERT_TRUE(holder->emplace(kFirstKey + i * 3, vec));
+    }
+
+    IndexMeta meta(IndexMeta::DT_FP32, kDim);
+    meta.set_metric("SquaredEuclidean", 0, Params());
+    meta.set_major_order(column_major ? IndexMeta::MO_COLUMN
+                                      : IndexMeta::MO_ROW);
+    auto builder = IndexFactory::CreateBuilder("FlatBuilder");
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_NE(nullptr, builder);
+    ASSERT_NE(nullptr, dumper);
+    ASSERT_EQ(0, builder->init(meta, Params()));
+    ASSERT_EQ(0, dumper->create(index_path));
+    ASSERT_EQ(0, IndexBuilder::TrainBuildAndDump(builder, holder, dumper));
+    ASSERT_EQ(0, dumper->close());
+
+    auto mmap_storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+    auto mmap_searcher = IndexFactory::CreateSearcher("FlatSearcher");
+    ASSERT_NE(nullptr, mmap_storage);
+    ASSERT_NE(nullptr, mmap_searcher);
+    ASSERT_EQ(0, mmap_storage->init(Params()));
+    ASSERT_EQ(0, mmap_storage->open(index_path, false));
+    ASSERT_EQ(0, mmap_searcher->init(Params()));
+    ASSERT_EQ(0, mmap_searcher->load(mmap_storage, nullptr));
+
+    // Also materialize the exact same segments in BufferStorage format so we
+    // test bypass-only mode on both BufferReadStorage and read-only
+    // BufferStorage.
+    const std::string bp_index_path = index_path + "_bp";
+    {
+      auto writer = IndexFactory::CreateStorage("BufferStorage");
+      ASSERT_NE(nullptr, writer);
+      ASSERT_EQ(0, writer->init(Params()));
+      ASSERT_EQ(0, writer->open(bp_index_path, true));
+      for (const auto &entry : mmap_storage->get_all()) {
+        if (writer->has(entry.first)) continue;
+        const size_t sz = entry.second->data_size();
+        ASSERT_EQ(0, writer->append(entry.first, sz));
+        auto dst = writer->get(entry.first);
+        ASSERT_NE(nullptr, dst);
+        std::vector<uint8_t> bytes(sz);
+        ASSERT_EQ(sz, entry.second->fetch(0, bytes.data(), sz));
+        ASSERT_EQ(sz, dst->write(0, bytes.data(), sz));
+        dst->update_data_crc(entry.second->data_crc());
+      }
+      // Add a sparse trailing segment so read-only BufferStorage's page-table
+      // metadata exceeds a tight budget while its directory slab still fits,
+      // forcing genuine bypass-only mode (cache_enabled() == false).
+      const size_t pad_bytes = 16384 * kVectorPageSize;
+      ASSERT_EQ(0, writer->append("bypass_pad", pad_bytes));
+      ASSERT_EQ(0, writer->flush());
+      ASSERT_EQ(0, writer->close());
+    }
+
+    for (const char *bp_name : {"BufferReadStorage", "BufferStorage"}) {
+      SCOPED_TRACE(bp_name);
+      auto bp_storage = IndexFactory::CreateStorage(bp_name);
+      ASSERT_NE(nullptr, bp_storage);
+      ASSERT_EQ(0, bp_storage->init(Params()));
+      const size_t open_budget =
+          std::string(bp_name) == "BufferStorage"
+              ? std::max<size_t>(2 * kVectorPageSize, 256UL << 10)
+              : kVectorPageSize;
+      ASSERT_NO_FATAL_FAILURE(with_budget(open_budget, [&] {
+        if (std::string(bp_name) == "BufferStorage") {
+          IndexStorage::OpenOptions read_only_opts;
+          read_only_opts.create_if_missing = false;
+          read_only_opts.read_only = true;
+          ASSERT_EQ(0, bp_storage->open(bp_index_path, read_only_opts));
+        } else {
+          ASSERT_EQ(0, bp_storage->open(index_path, false));
+        }
+      }));
+      ASSERT_NE(nullptr, bp_storage->vec_buffer_pool());
+      ASSERT_FALSE(bp_storage->vec_buffer_pool()->cache_enabled());
+
+      auto key_fetches = std::make_shared<std::atomic<size_t>>(0);
+      auto counting_storage =
+          std::make_shared<CountingKeyFetchStorage>(bp_storage, key_fetches);
+      auto bp_searcher = IndexFactory::CreateSearcher("FlatSearcher");
+      ASSERT_NE(nullptr, bp_searcher);
+      ASSERT_EQ(0, bp_searcher->init(Params()));
+      ASSERT_EQ(0, bp_searcher->load(counting_storage, nullptr));
+      EXPECT_EQ(kExpectedBatches, key_fetches->load());
+
+      const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDim);
+      std::vector<float> queries(kBatchQueries * kDim);
+      for (size_t q = 0; q < kBatchQueries; ++q) {
+        for (size_t d = 0; d < kDim; ++d) {
+          queries[q * kDim + d] = static_cast<float>(q * 5 + d) * 0.25f;
+        }
+      }
+
+      auto mmap_ctx = mmap_searcher->create_context();
+      auto bp_ctx = bp_searcher->create_context();
+      ASSERT_NE(nullptr, mmap_ctx);
+      ASSERT_NE(nullptr, bp_ctx);
+
+      // 1. Batch unfiltered full scan (exercises batch_search_row_nofilter).
+      mmap_ctx->set_topk(kRows);
+      bp_ctx->set_topk(kRows);
+      mmap_ctx->set_filter(nullptr);
+      bp_ctx->set_filter(nullptr);
+      ASSERT_EQ(0, mmap_searcher->search_impl(queries.data(), qmeta,
+                                              kBatchQueries, mmap_ctx));
+      ASSERT_EQ(0, bp_searcher->search_impl(queries.data(), qmeta,
+                                            kBatchQueries, bp_ctx));
+      for (size_t q = 0; q < kBatchQueries; ++q) {
+        ASSERT_EQ(kRows, bp_ctx->result(q).size());
+        expect_results_equal(mmap_ctx->result(q), bp_ctx->result(q));
+      }
+
+      // 2. Batch filtered full scan with exclude-all filter (exercises
+      //    batch_search_row_filter / batch_search_column_filter).
+      auto exclude_all = [](uint64_t) { return true; };
+      mmap_ctx->set_topk(kRows);
+      bp_ctx->set_topk(kRows);
+      mmap_ctx->set_filter(exclude_all);
+      bp_ctx->set_filter(exclude_all);
+      key_fetches->store(0);
+      ASSERT_EQ(0, mmap_searcher->search_impl(queries.data(), qmeta,
+                                              kBatchQueries, mmap_ctx));
+      ASSERT_EQ(0, bp_searcher->search_impl(queries.data(), qmeta,
+                                            kBatchQueries, bp_ctx));
+      EXPECT_EQ(kExpectedBatches, key_fetches->load());
+      for (size_t q = 0; q < kBatchQueries; ++q) {
+        EXPECT_TRUE(bp_ctx->result(q).empty());
+      }
+
+      // 3. Batch filtered full scan with selective filter.
+      auto keep_mod11 = [](uint64_t key) {
+        return ((key - kFirstKey) / 3) % 11 != 0;
+      };
+      mmap_ctx->set_topk(kRows);
+      bp_ctx->set_topk(kRows);
+      mmap_ctx->set_filter(keep_mod11);
+      bp_ctx->set_filter(keep_mod11);
+      key_fetches->store(0);
+      ASSERT_EQ(0, mmap_searcher->search_impl(queries.data(), qmeta,
+                                              kBatchQueries, mmap_ctx));
+      ASSERT_EQ(0, bp_searcher->search_impl(queries.data(), qmeta,
+                                            kBatchQueries, bp_ctx));
+      if (column_major) {
+        // batch_search_column_filter resolves final result keys after scanning.
+        EXPECT_LE(key_fetches->load(),
+                  kExpectedBatches + kBatchQueries * bp_ctx->result(0).size());
+      } else {
+        EXPECT_EQ(kExpectedBatches, key_fetches->load());
+      }
+      for (size_t q = 0; q < kBatchQueries; ++q) {
+        expect_results_equal(mmap_ctx->result(q), bp_ctx->result(q));
+      }
+
+      // 4. Single & batch top-k filtered scan (exercises search_row_topk<true>
+      //    and batch_search_row_topk<true> on row-major).
+      constexpr size_t kTopK = 5;
+      mmap_ctx->set_topk(kTopK);
+      bp_ctx->set_topk(kTopK);
+      mmap_ctx->set_filter(exclude_all);
+      bp_ctx->set_filter(exclude_all);
+      key_fetches->store(0);
+      ASSERT_EQ(0, bp_searcher->search_impl(queries.data(), qmeta, bp_ctx));
+      EXPECT_EQ(kExpectedBatches, key_fetches->load());
+      EXPECT_TRUE(bp_ctx->result().empty());
+
+      key_fetches->store(0);
+      ASSERT_EQ(0, bp_searcher->search_impl(queries.data(), qmeta,
+                                            kBatchQueries, bp_ctx));
+      EXPECT_EQ(kExpectedBatches, key_fetches->load());
+      for (size_t q = 0; q < kBatchQueries; ++q) {
+        EXPECT_TRUE(bp_ctx->result(q).empty());
+      }
+
+      mmap_ctx->set_filter(keep_mod11);
+      bp_ctx->set_filter(keep_mod11);
+      key_fetches->store(0);
+      ASSERT_EQ(0, mmap_searcher->search_impl(queries.data(), qmeta, mmap_ctx));
+      ASSERT_EQ(0, bp_searcher->search_impl(queries.data(), qmeta, bp_ctx));
+      EXPECT_LE(key_fetches->load(), kExpectedBatches + kTopK);
+      expect_results_equal(mmap_ctx->result(), bp_ctx->result());
+
+      key_fetches->store(0);
+      ASSERT_EQ(0, mmap_searcher->search_impl(queries.data(), qmeta,
+                                              kBatchQueries, mmap_ctx));
+      ASSERT_EQ(0, bp_searcher->search_impl(queries.data(), qmeta,
+                                            kBatchQueries, bp_ctx));
+      EXPECT_LE(key_fetches->load(), kExpectedBatches + kBatchQueries * kTopK);
+      for (size_t q = 0; q < kBatchQueries; ++q) {
+        expect_results_equal(mmap_ctx->result(q), bp_ctx->result(q));
+      }
+
+      // 5. Group-by search (single and batch, exclude-all, filtered, and
+      //    unfiltered).
+      constexpr size_t kGroupNum = 4;
+      constexpr size_t kGroupTopK = 3;
+      auto group_fn = [](uint64_t key) {
+        return "g" + std::to_string(((key - kFirstKey) / 3) % 7);
+      };
+      mmap_ctx->set_group_params(kGroupNum, kGroupTopK);
+      bp_ctx->set_group_params(kGroupNum, kGroupTopK);
+      mmap_ctx->set_group_by(group_fn);
+      bp_ctx->set_group_by(group_fn);
+
+      mmap_ctx->set_filter(exclude_all);
+      bp_ctx->set_filter(exclude_all);
+      key_fetches->store(0);
+      ASSERT_EQ(0, bp_searcher->search_impl(queries.data(), qmeta, bp_ctx));
+      EXPECT_EQ(kExpectedBatches, key_fetches->load());
+      EXPECT_TRUE(bp_ctx->group_result().empty());
+
+      key_fetches->store(0);
+      ASSERT_EQ(0, bp_searcher->search_impl(queries.data(), qmeta,
+                                            kBatchQueries, bp_ctx));
+      EXPECT_EQ(kExpectedBatches, key_fetches->load());
+      for (size_t q = 0; q < kBatchQueries; ++q) {
+        EXPECT_TRUE(bp_ctx->group_result(q).empty());
+      }
+
+      for (bool filtered : {false, true}) {
+        if (filtered) {
+          mmap_ctx->set_filter(keep_mod11);
+          bp_ctx->set_filter(keep_mod11);
+        } else {
+          mmap_ctx->set_filter(nullptr);
+          bp_ctx->set_filter(nullptr);
+        }
+        key_fetches->store(0);
+        ASSERT_EQ(0,
+                  mmap_searcher->search_impl(queries.data(), qmeta, mmap_ctx));
+        ASSERT_EQ(0, bp_searcher->search_impl(queries.data(), qmeta, bp_ctx));
+        EXPECT_LE(key_fetches->load(),
+                  kExpectedBatches + kGroupNum * kGroupTopK);
+        expect_groups_equal(mmap_ctx->group_result(), bp_ctx->group_result());
+
+        key_fetches->store(0);
+        ASSERT_EQ(0, mmap_searcher->search_impl(queries.data(), qmeta,
+                                                kBatchQueries, mmap_ctx));
+        ASSERT_EQ(0, bp_searcher->search_impl(queries.data(), qmeta,
+                                              kBatchQueries, bp_ctx));
+        EXPECT_LE(key_fetches->load(),
+                  kExpectedBatches + kBatchQueries * kGroupNum * kGroupTopK);
+        for (size_t q = 0; q < kBatchQueries; ++q) {
+          expect_groups_equal(mmap_ctx->group_result(q),
+                              bp_ctx->group_result(q));
+        }
+      }
+
+      // 6. FlatSearcherProvider::Iterator sequential scan.
+      auto provider = bp_searcher->create_provider();
+      ASSERT_NE(nullptr, provider);
+      auto iter = provider->create_iterator();
+      ASSERT_NE(nullptr, iter);
+      key_fetches->store(0);
+      size_t seen = 0;
+      for (; iter->is_valid(); iter->next()) {
+        EXPECT_EQ(kFirstKey + seen * 3, iter->key());
+        ++seen;
+      }
+      EXPECT_EQ(kRows, seen);
+      EXPECT_EQ(kExpectedBatches, key_fetches->load());
+
+      bp_searcher->unload();
+      bp_storage->close();
+    }
+
+    mmap_searcher->unload();
+    mmap_storage->close();
+  }
 }
 
 }  // namespace

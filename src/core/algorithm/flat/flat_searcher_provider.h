@@ -15,6 +15,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <memory>
 #include <zvec/ailego/buffer/budgeted_allocator.h>
@@ -125,9 +126,24 @@ class FlatSearcherProvider : public IndexProvider {
     //! Retrieve primary key
     uint64_t key() const override {
       if (!is_valid()) return kInvalidKey;
-      uint64_t key;
-      status_ = owner_->read_key(cursor_index_, key);
-      return status_ == 0 ? key : kInvalidKey;
+      if (const char *mapped = owner_->mapped_keys_data()) {
+        uint64_t key;
+        std::memcpy(&key, mapped + cursor_index_ * sizeof(key), sizeof(key));
+        return key;
+      }
+      if (cursor_index_ < key_batch_begin_ || cursor_index_ >= key_batch_end_) {
+        const size_t batch =
+            std::min(key_batch_.size(), total_vector_count_ - cursor_index_);
+        status_ = owner_->read_keys(cursor_index_, key_batch_.data(), batch);
+        if (status_ != 0) {
+          key_batch_begin_ = 0;
+          key_batch_end_ = 0;
+          return kInvalidKey;
+        }
+        key_batch_begin_ = cursor_index_;
+        key_batch_end_ = cursor_index_ + batch;
+      }
+      return key_batch_[cursor_index_ - key_batch_begin_];
     }
 
     int status() const override {
@@ -197,6 +213,9 @@ class FlatSearcherProvider : public IndexProvider {
     const uint8_t *data_{nullptr};
     size_t offset_{0};
     size_t cursor_index_{0};
+    mutable std::array<uint64_t, 512> key_batch_{};
+    mutable size_t key_batch_begin_{0};
+    mutable size_t key_batch_end_{0};
     mutable int status_{0};
   };
 

@@ -226,6 +226,13 @@ class FlatSearcher : public IndexSearcher {
   int check_query_meta(const IndexQueryMeta &qmeta) const;
 
   int read_key(size_t index, key_t &key) const;
+  int read_keys(size_t first_index, key_t *keys, size_t count) const;
+  size_t key_count() const noexcept {
+    return keys_segment_ ? keys_segment_->data_size() / sizeof(key_t) : 0;
+  }
+  const char *mapped_keys_data() const noexcept {
+    return static_cast<const char *>(keys_block_.data());
+  }
   int read_mapping(size_t index, uint32_t &id) const;
 
   //! Members

@@ -224,11 +224,10 @@ class FlatStreamerDumper {
   int write_mapping(const std::vector<uint64_t> &keys, IndexDumper *dumper) {
     std::vector<uint32_t> mapping(keys.size());
     std::iota(mapping.begin(), mapping.end(), 0);
-    std::sort(mapping.begin(), mapping.end(),
-              [&keys](uint32_t lhs, uint32_t rhs) {
-                return keys[lhs] != keys[rhs] ? (keys[lhs] < keys[rhs])
-                                              : (lhs < rhs);
-              });
+    std::sort(
+        mapping.begin(), mapping.end(), [&keys](uint32_t lhs, uint32_t rhs) {
+          return keys[lhs] != keys[rhs] ? (keys[lhs] < keys[rhs]) : (lhs < rhs);
+        });
 
     size_t mapping_size = mapping.size() * sizeof(uint32_t);
     size_t mapping_padding_size = ailego_align(mapping_size, 32) - mapping_size;

@@ -259,8 +259,7 @@ VectorRecallNode::State::collect_batch() {
             *self_->segment_, field.field_name, indices);
       }
       if (!array_res) {
-        return Util::to_arrow_status(array_res.error(),
-                                     "fetch vector failed:");
+        return Util::to_arrow_status(array_res.error(), "fetch vector failed:");
       }
       ARROW_ASSIGN_OR_RAISE(
           record_batch,

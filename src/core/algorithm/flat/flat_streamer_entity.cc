@@ -395,10 +395,9 @@ bool FlatStreamerEntity::begin_key_batch_overwrite_read(
       guard->conflicted = true;
       return false;
     }
-    guard->mark_overwrite(segment_id, block_index,
-                          overwrite_state_->active_slot,
-                          overwrite_state_->active_old_key,
-                          overwrite_state_->active_new_key);
+    guard->mark_overwrite(
+        segment_id, block_index, overwrite_state_->active_slot,
+        overwrite_state_->active_old_key, overwrite_state_->active_new_key);
   }
   guard->state = overwrite_state_.get();
   guard->prev = nullptr;
@@ -426,11 +425,10 @@ void FlatStreamerEntity::begin_block_slots_read(
   guard->is_key_batch = true;
   std::lock_guard<std::mutex> lock(overwrite_state_->mutex);
   if (overwrite_state_->active_overwrite) {
-    guard->mark_overwrite(overwrite_state_->active_segment_id,
-                          overwrite_state_->active_block_index,
-                          overwrite_state_->active_slot,
-                          overwrite_state_->active_old_key,
-                          overwrite_state_->active_new_key);
+    guard->mark_overwrite(
+        overwrite_state_->active_segment_id,
+        overwrite_state_->active_block_index, overwrite_state_->active_slot,
+        overwrite_state_->active_old_key, overwrite_state_->active_new_key);
   }
   guard->state = overwrite_state_.get();
   guard->prev = nullptr;
@@ -541,12 +539,11 @@ int FlatStreamerEntity::open(IndexStorage::Pointer storage,
   }
 
   const auto pool = storage->vec_buffer_pool();
-  const bool is_writable_storage =
-      (!pool || pool->writable()) &&
-      storage->name() != "MMapFileReadStorage" &&
-      storage->name() != "FileReadStorage" &&
-      storage->name() != "MemoryReadStorage" &&
-      storage->name() != "BufferReadStorage";
+  const bool is_writable_storage = (!pool || pool->writable()) &&
+                                   storage->name() != "MMapFileReadStorage" &&
+                                   storage->name() != "FileReadStorage" &&
+                                   storage->name() != "MemoryReadStorage" &&
+                                   storage->name() != "BufferReadStorage";
   if (use_key_info_map_ && is_writable_storage) {
     scratch_key_map_.emplace();
     scratch_key_map_->reserve(1);
@@ -649,9 +646,9 @@ int FlatStreamerEntity::add(uint64_t key, const void *vec, size_t size) try {
   size_t prepared_non_positional_slot = NonPositionalKeyTable::kNoSlot;
   if (filter_same_key_) {
     bool duplicate = false;
-    const bool prepare_non_positional =
-        valid_size && !use_key_info_map_ && key != kInvalidKey &&
-        key != meta_.header.total_vector_count;
+    const bool prepare_non_positional = valid_size && !use_key_info_map_ &&
+                                        key != kInvalidKey &&
+                                        key != meta_.header.total_vector_count;
     const int dup_status = check_live_key_and_prepare(
         key, prepare_non_positional, &duplicate, &prepared_non_positional_slot);
     if (dup_status != 0) return dup_status;
@@ -869,9 +866,8 @@ int FlatStreamerEntity::search_batch_rows(
       std::memcpy(&key, body + block_rows * stride + row * sizeof(key),
                   sizeof(key));
       if (overwrite_info.slot_conflicted(static_cast<uint32_t>(row))) {
-        if (deleted.test(row) ||
-            overwrite_info.slot_filtered_out(static_cast<uint32_t>(row), key,
-                                             filter)) {
+        if (deleted.test(row) || overwrite_info.slot_filtered_out(
+                                     static_cast<uint32_t>(row), key, filter)) {
           ++(*context_stats->mutable_filtered_count());
           continue;
         }
@@ -926,8 +922,7 @@ int FlatStreamerEntity::search_by_p_keys(const void *query,
 
 int FlatStreamerEntity::read_block_payload(
     const BlockLocation &block, IndexStorage::MemoryBlock &vectors,
-    IndexStorage::MemoryBlock &keys,
-    BlockOverwriteInfo *overwrite_info) const {
+    IndexStorage::MemoryBlock &keys, BlockOverwriteInfo *overwrite_info) const {
   ActiveOverwriteRead read_guard;
   if (overwrite_info) {
     begin_block_slots_read(block.segment_id, block.block_index, &read_guard);
@@ -2427,9 +2422,9 @@ FlatStreamerEntity::KeyMap::node_type FlatStreamerEntity::prepare_key(
       // Use double precision so large bucket counts (> 2^24) never lose
       // precision and strict > so filling the last bucket
       // (size + 1 == bucket_count) does not prematurely rehash.
-      const double max_elements = std::floor(
-          static_cast<double>(key_info_map_->bucket_count()) *
-          static_cast<double>(key_info_map_->max_load_factor()));
+      const double max_elements =
+          std::floor(static_cast<double>(key_info_map_->bucket_count()) *
+                     static_cast<double>(key_info_map_->max_load_factor()));
       if (static_cast<double>(key_info_map_->size() + 1) > max_elements) {
         grow_map = true;
         map_cap = std::max(size_t{8}, (key_info_map_->size() + 1) * 2);

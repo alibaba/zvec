@@ -225,7 +225,8 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
       for (size_t i = 0; i < count; ++i) {
         key_t key;
         std::memcpy(&key, chunk + i * sizeof(key), sizeof(key));
-        key_id_mapping->insert_or_assign(key, static_cast<node_id_t>(first + i));
+        key_id_mapping->insert_or_assign(key,
+                                         static_cast<node_id_t>(first + i));
       }
       first += count;
     }
@@ -252,15 +253,25 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
 
 template <size_t BATCH_SIZE>
 int FlatSearcher<BATCH_SIZE>::read_key(size_t index, key_t &key) const {
-  if (!keys_segment_ || index >= keys_segment_->data_size() / sizeof(key)) {
+  return read_keys(index, &key, 1);
+}
+
+template <size_t BATCH_SIZE>
+int FlatSearcher<BATCH_SIZE>::read_keys(size_t first_index, key_t *keys,
+                                        size_t count) const {
+  if (count == 0) return 0;
+  if (!keys) return IndexError_InvalidArgument;
+  const size_t total = key_count();
+  if (!keys_segment_ || first_index > total || count > total - first_index) {
     return IndexError_OutOfRange;
   }
-  const size_t offset = index * sizeof(key);
-  if (const auto *keys = static_cast<const char *>(keys_block_.data())) {
-    std::memcpy(&key, keys + offset, sizeof(key));
+  const size_t offset = first_index * sizeof(key_t);
+  const size_t bytes = count * sizeof(key_t);
+  if (const auto *mapped = static_cast<const char *>(keys_block_.data())) {
+    std::memcpy(keys, mapped + offset, bytes);
     return 0;
   }
-  if (keys_segment_->fetch(offset, &key, sizeof(key)) != sizeof(key)) {
+  if (keys_segment_->fetch(offset, keys, bytes) != bytes) {
     return keys_segment_->read_error();
   }
   return 0;
