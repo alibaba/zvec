@@ -8072,5 +8072,199 @@ TEST_F(
 }
 #endif
 
+TEST_F(SharedBuildInputTest,
+       MergeRejectsUnreadySourcesWithNoReadyAcrossStorageTypesAndPreservesReadyOom) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr uint32_t kDim = 64;
+  constexpr uint32_t kCount = 48;
+
+  auto make_row = [](uint32_t i) {
+    std::array<float, kDim> row;
+    for (size_t d = 0; d < kDim; ++d) {
+      row[d] = static_cast<float>(i + 1) + static_cast<float>(d) * 0.125F;
+    }
+    return row;
+  };
+
+  const fs::path case_dir = directory_ / "unready_merge_sources";
+  ASSERT_TRUE(fs::create_directories(case_dir));
+
+  const auto target_ivf_param = IVFIndexParamBuilder()
+                                    .with_data_type(DataType::DT_FP32)
+                                    .with_metric_type(MetricType::kL2sq)
+                                    .with_dimension(kDim)
+                                    .with_n_list(4)
+                                    .with_n_iters(2)
+                                    .build();
+
+  // 1. Untrained IVF and DiskANN sources across BOTH mmap and Buffer Pool must
+  //    report nullptr from create_index_provider() and IndexError_NoReady from
+  //    merge(), then merge cleanly into the same target after train().
+  struct SourceCase {
+    std::string tag;
+    BaseIndexParam::Pointer param;
+    StorageOptions::StorageType storage;
+  };
+  std::vector<SourceCase> builder_cases;
+  for (auto st : {mmap, bp}) {
+    const std::string st_tag = st == mmap ? "mmap" : "bp";
+    builder_cases.push_back({"ivf_" + st_tag, target_ivf_param, st});
+#if DISKANN_SUPPORTED
+    builder_cases.push_back(
+        {"diskann_" + st_tag,
+         DiskAnnIndexParamBuilder()
+             .with_data_type(DataType::DT_FP32)
+             .with_metric_type(MetricType::kL2sq)
+             .with_dimension(kDim)
+             .with_max_degree(8)
+             .with_list_size(16)
+             .with_pq_chunk_num(4)
+             .build(),
+         st});
+#endif
+  }
+#if RABITQ_SUPPORTED
+  builder_cases.push_back({"ivf_rabitq_mmap",
+                           IVFRabitqIndexParamBuilder()
+                               .with_data_type(DataType::DT_FP32)
+                               .with_metric_type(MetricType::kL2sq)
+                               .with_dimension(kDim)
+                               .with_n_list(2)
+                               .build(),
+                           mmap});
+#endif
+
+  for (const auto &sc : builder_cases) {
+    SCOPED_TRACE(sc.tag);
+    auto src = IndexFactory::CreateAndInitIndex(*sc.param);
+    ASSERT_NE(nullptr, src);
+    ASSERT_EQ(0, src->open(ailego::FileHelper::PathToUtf8(
+                               case_dir / (sc.tag + "_src.idx")),
+                           {sc.storage, true}));
+
+    auto dst = IndexFactory::CreateAndInitIndex(*target_ivf_param);
+    ASSERT_NE(nullptr, dst);
+    ASSERT_EQ(0, dst->open(ailego::FileHelper::PathToUtf8(
+                               case_dir / (sc.tag + "_dst.ivf")),
+                           {mmap, true}));
+
+    // Empty untrained source -> not ready.
+    EXPECT_EQ(nullptr, src->create_index_provider());
+    EXPECT_EQ(core::IndexError_NoReady, dst->merge({src}, {}));
+    EXPECT_FALSE(dst->is_trained());
+
+    // After add() but before train() -> still not ready.
+    for (uint32_t i = 0; i < kCount; ++i) {
+      const auto row = make_row(i);
+      ASSERT_EQ(0, src->add(VectorData{DenseVector{row.data()}}, i));
+    }
+    EXPECT_EQ(nullptr, src->create_index_provider());
+    EXPECT_EQ(core::IndexError_NoReady, dst->merge({src}, {}));
+    EXPECT_FALSE(dst->is_trained());
+
+    // Once source finishes train(), provider is ready and the SAME target
+    // merges cleanly.
+    ASSERT_EQ(0, src->train());
+    EXPECT_NE(nullptr, src->create_index_provider());
+    if (sc.param->index_type != IndexType::kIVFRabitq) {
+      ASSERT_EQ(0, dst->merge({src}, {}));
+      EXPECT_TRUE(dst->is_trained());
+      EXPECT_EQ(kCount, dst->get_doc_count());
+    }
+    ASSERT_EQ(0, dst->close());
+    ASSERT_EQ(0, src->close());
+  }
+
+  // 2. Pending-quantizer-training HNSW (PQ) as source returns NoReady and
+  //    nullptr provider, while HNSW as target still trains its quantizer via
+  //    merge() and then becomes mergeable as a source into the same target.
+  const auto flat_param = FlatIndexParamBuilder()
+                              .with_data_type(DataType::DT_FP32)
+                              .with_metric_type(MetricType::kL2sq)
+                              .with_dimension(kDim)
+                              .with_use_id_map(true)
+                              .build();
+  auto ready_flat_impl = std::make_shared<FaultInjectingFlatIndex>();
+  ASSERT_EQ(0, ready_flat_impl->init(*flat_param));
+  Index::Pointer ready_flat = ready_flat_impl;
+  ASSERT_EQ(0, ready_flat->open(
+                   ailego::FileHelper::PathToUtf8(case_dir / "ready.flat"),
+                   {mmap, true}));
+  for (uint32_t i = 0; i < kCount; ++i) {
+    const auto row = make_row(i);
+    ASSERT_EQ(0, ready_flat->add(VectorData{DenseVector{row.data()}}, i));
+  }
+  ASSERT_EQ(0, ready_flat->flush());
+
+  const auto pq_hnsw_param = HNSWIndexParamBuilder()
+                                 .with_data_type(DataType::DT_FP32)
+                                 .with_metric_type(MetricType::kL2sq)
+                                 .with_dimension(kDim)
+                                 .with_m(16)
+                                 .with_ef_construction(64)
+                                 .with_quantizer_param(PqQuantizerParam(8, 4))
+                                 .build();
+  for (auto st : {mmap, bp}) {
+    const std::string st_tag = st == mmap ? "mmap" : "bp";
+    SCOPED_TRACE("pq_hnsw_" + st_tag);
+    auto pq_hnsw = IndexFactory::CreateAndInitIndex(*pq_hnsw_param);
+    ASSERT_NE(nullptr, pq_hnsw);
+    ASSERT_EQ(0, pq_hnsw->open(ailego::FileHelper::PathToUtf8(
+                                   case_dir / ("pq_hnsw_" + st_tag + ".idx")),
+                               {st, true}));
+
+    auto dst = IndexFactory::CreateAndInitIndex(*target_ivf_param);
+    ASSERT_NE(nullptr, dst);
+    ASSERT_EQ(0, dst->open(ailego::FileHelper::PathToUtf8(
+                               case_dir / ("pq_hnsw_dst_" + st_tag + ".ivf")),
+                           {mmap, true}));
+
+    EXPECT_EQ(nullptr, pq_hnsw->create_index_provider());
+    EXPECT_EQ(core::IndexError_NoReady, dst->merge({pq_hnsw}, {}));
+    EXPECT_FALSE(dst->is_trained());
+
+    // PQ HNSW as merge target still trains its quantizer from ready_flat.
+    ASSERT_EQ(0, pq_hnsw->merge({ready_flat}, {}));
+    EXPECT_NE(nullptr, pq_hnsw->create_index_provider());
+    EXPECT_EQ(kCount, pq_hnsw->get_doc_count());
+
+    // Now ready, the SAME target merges from pq_hnsw cleanly.
+    ASSERT_EQ(0, dst->merge({pq_hnsw}, {}));
+    EXPECT_TRUE(dst->is_trained());
+    EXPECT_EQ(kCount, dst->get_doc_count());
+
+    ASSERT_EQ(0, dst->close());
+    ASSERT_EQ(0, pq_hnsw->close());
+  }
+
+  // 3. A ready Flat source hitting real nothrow OOM during
+  //    MergedProviderIndexHolder::init() still reports IndexError_NoMemory
+  //    (not Runtime or NoReady), and the same target succeeds once OOM clears.
+  auto ctrl = std::make_shared<FlatProviderFaultControl>();
+  ready_flat_impl->install_observer(ctrl);
+  auto oom_dst = IndexFactory::CreateAndInitIndex(*target_ivf_param);
+  ASSERT_NE(nullptr, oom_dst);
+  ASSERT_EQ(0, oom_dst->open(
+                   ailego::FileHelper::PathToUtf8(case_dir / "oom_init.ivf"),
+                   {mmap, true}));
+
+  ctrl->reset_phase();
+  ctrl->fail_provider_when = []() { return true; };
+  EXPECT_EQ(core::IndexError_NoMemory, oom_dst->merge({ready_flat}, {}));
+  EXPECT_TRUE(ctrl->provider_oom_fired);
+  EXPECT_FALSE(oom_dst->is_trained());
+
+  ctrl->reset_phase();
+  ASSERT_EQ(0, oom_dst->merge({ready_flat}, {}));
+  EXPECT_TRUE(oom_dst->is_trained());
+  EXPECT_EQ(kCount, oom_dst->get_doc_count());
+
+  ASSERT_EQ(0, oom_dst->close());
+  ASSERT_EQ(0, ready_flat->close());
+}
+
 }  // namespace
 }  // namespace zvec

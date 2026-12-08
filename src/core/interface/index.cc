@@ -331,8 +331,7 @@ core::IndexStreamer::Pointer Index::index_searcher() {
 }
 
 core::IndexProvider::Pointer Index::create_index_provider() const {
-  if (!is_open_ || !streamer_ || pending_quantizer_training_ ||
-      has_unopened_build()) {
+  if (!is_provider_ready()) {
     return nullptr;
   }
   return streamer_->create_provider();
@@ -1780,7 +1779,7 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
   }
   for (const auto &index : indexes) {
     if (!index) return core::IndexError_InvalidArgument;
-    if (!index->is_open_ || !index->streamer_ || index->has_unopened_build()) {
+    if (!index->is_provider_ready()) {
       return core::IndexError_NoReady;
     }
     if (index->param_.index_type == IndexType::kFlat &&

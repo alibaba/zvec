@@ -336,8 +336,21 @@ class ZVEC_CORE_API Index {
     return ret;
   }
 
-  bool has_unopened_build() const noexcept {
-    return !is_trained_ && (buffered_input_ || dumped_doc_count_.has_value());
+  bool requires_trained_reader() const noexcept {
+    return param_.index_type == IndexType::kIVF ||
+           param_.index_type == IndexType::kDiskAnn ||
+           param_.index_type == IndexType::kIVFRabitq;
+  }
+
+  bool is_provider_ready() const noexcept {
+    if (!is_open_ || !streamer_ || pending_quantizer_training_) {
+      return false;
+    }
+    if (!is_trained_ && (requires_trained_reader() || buffered_input_ ||
+                         dumped_doc_count_.has_value())) {
+      return false;
+    }
+    return true;
   }
 
   bool is_trained_{false};
