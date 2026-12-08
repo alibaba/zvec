@@ -71,12 +71,14 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
 
   struct GroupHit {
     node_id_t id{kInvalidNodeId};
+    node_id_t vector_id{kInvalidNodeId};
     dist_t score{0.0f};
     uint64_t key{0};
 
     GroupHit() = default;
-    GroupHit(node_id_t node_id, dist_t dist, uint64_t primary_key)
-        : id(node_id), score(dist), key(primary_key) {}
+    GroupHit(node_id_t doc_id, node_id_t resolved_id, dist_t dist,
+             uint64_t primary_key)
+        : id(doc_id), vector_id(resolved_id), score(dist), key(primary_key) {}
 
     bool operator<(const GroupHit &rhs) const {
       return score < rhs.score;
@@ -176,7 +178,7 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
         const uint64_t key = hit->key;
         if (fetch_vector_) {
           IndexStorage::MemoryBlock block;
-          const int ret = provider->get_vector_by_index(id, block);
+          const int ret = provider->get_vector_by_index(hit->vector_id, block);
           if (ret != 0) return ret;
           docs.emplace_back(key, score, id, std::move(block));
         } else {
@@ -1383,28 +1385,167 @@ int FlatSearcherContext<BATCH_SIZE>::group_by_search_impl(
   if (!provider) return IndexError_NoReady;
 
   const size_t total = provider->count();
+  if (owner_->has_id_map()) {
+    for (size_t q = 0; q < count; ++q) {
+      this->group_topk_heaps().clear();
+
+      for (node_id_t id = 0; id < total; ++id) {
+        uint64_t key;
+        if (const int ret = read_scan_key(id, key); ret != 0) return ret;
+        if (!this->filter().is_valid() || !this->filter()(key)) {
+          node_id_t target_id = kInvalidNodeId;
+          int ret = owner_->lookup_id(key, &target_id);
+          if (ret != 0) return ret;
+          dist_t dist = 0;
+          ret = score_vector(*provider, target_id, query, &dist);
+          if (ret != 0) return ret;
+
+          std::string group_id = group_by(key);
+          auto &topk_heap = this->group_topk_heaps()[group_id];
+          if (topk_heap.empty()) {
+            topk_heap.limit_on_demand(this->group_topk());
+          }
+          topk_heap.emplace(id, target_id, dist, key);
+        }
+      }
+      const int ret = this->topk_to_group_result(group_results_[q]);
+      this->group_topk_heaps().clear();
+      if (ret != 0) return ret;
+      query = static_cast<const char *>(query) + qmeta.element_size();
+    }
+    return 0;
+  }
+
+  if (total > 0 && !owner_->has_mapping()) return IndexError_NoReady;
+
+  // Without an in-memory ID map, scan in sorted mapping_segment_ order in
+  // bounded batches so identical keys form contiguous runs. Each unique key's
+  // last-row target_id is resolved and scored once instead of per-row binary
+  // searching or rescanning duplicate runs.
+  std::array<uint32_t, kKeyBatchSize> mapping_ids{};
+  std::array<uint64_t, kKeyBatchSize> mapping_keys{};
+  size_t batch_begin = 0;
+  size_t batch_len = 0;
+
+  auto ensure_mapping_batch = [&](size_t pos) -> int {
+    if (pos >= batch_begin && pos < batch_begin + batch_len) return 0;
+    const size_t batch = std::min(kKeyBatchSize, total - pos);
+    int ret = owner_->read_mappings(pos, mapping_ids.data(), batch);
+    if (ret != 0) {
+      batch_begin = 0;
+      batch_len = 0;
+      return ret;
+    }
+    if (const char *mapped = owner_->mapped_keys_data()) {
+      const size_t key_total = owner_->key_count();
+      for (size_t i = 0; i < batch; ++i) {
+        const size_t row_id = mapping_ids[i];
+        if (row_id >= key_total) return IndexError_OutOfRange;
+        std::memcpy(&mapping_keys[i], mapped + row_id * sizeof(uint64_t),
+                    sizeof(uint64_t));
+      }
+    } else {
+      std::array<uint16_t, kKeyBatchSize> order{};
+      for (size_t i = 0; i < batch; ++i) order[i] = static_cast<uint16_t>(i);
+      std::sort(order.begin(), order.begin() + batch,
+                [&](uint16_t a, uint16_t b) {
+                  return mapping_ids[a] < mapping_ids[b];
+                });
+      size_t remaining = batch;
+      while (remaining > 0) {
+        const size_t window_end = mapping_ids[order[remaining - 1]];
+        size_t window_floor =
+            window_end >= kKeyBatchSize ? window_end - kKeyBatchSize + 1 : 0;
+        if (key_batch_begin_ < key_batch_end_ &&
+            window_end >= key_batch_begin_ && window_end < key_batch_end_) {
+          window_floor = std::max(window_floor, key_batch_begin_);
+        }
+        size_t first = remaining;
+        while (first > 0 && mapping_ids[order[first - 1]] >= window_floor) {
+          --first;
+        }
+        const size_t window_begin = mapping_ids[order[first]];
+        if (window_begin < key_batch_begin_ || window_end >= key_batch_end_) {
+          const size_t span = window_end - window_begin + 1;
+          ret = owner_->read_keys(window_begin, key_batch_.data(), span);
+          if (ret != 0) {
+            reset_key_batch();
+            batch_begin = 0;
+            batch_len = 0;
+            return ret;
+          }
+          key_batch_begin_ = window_begin;
+          key_batch_end_ = window_end + 1;
+        }
+        for (size_t p = first; p < remaining; ++p) {
+          const uint16_t slot = order[p];
+          mapping_keys[slot] = key_batch_[mapping_ids[slot] - key_batch_begin_];
+        }
+        remaining = first;
+      }
+    }
+    batch_begin = pos;
+    batch_len = batch;
+    return 0;
+  };
+
   for (size_t q = 0; q < count; ++q) {
     this->group_topk_heaps().clear();
 
-    for (node_id_t id = 0; id < total; ++id) {
-      uint64_t key;
-      if (const int ret = read_scan_key(id, key); ret != 0) return ret;
-      if (!this->filter().is_valid() || !this->filter()(key)) {
-        node_id_t target_id = kInvalidNodeId;
-        int ret = owner_->lookup_id(key, &target_id);
+    for (size_t run_begin = 0; run_begin < total;) {
+      int ret = ensure_mapping_batch(run_begin);
+      if (ret != 0) return ret;
+      const uint64_t run_key = mapping_keys[run_begin - batch_begin];
+      node_id_t target_id = mapping_ids[run_begin - batch_begin];
+
+      size_t run_end = run_begin + 1;
+      while (run_end < total) {
+        ret = ensure_mapping_batch(run_end);
         if (ret != 0) return ret;
+        if (mapping_keys[run_end - batch_begin] != run_key) break;
+        target_id = std::max(target_id, mapping_ids[run_end - batch_begin]);
+        ++run_end;
+      }
+
+      if (!this->filter().is_valid() || !this->filter()(run_key)) {
         dist_t dist = 0;
         ret = score_vector(*provider, target_id, query, &dist);
         if (ret != 0) return ret;
 
-        std::string group_id = group_by(key);
+        std::string group_id = group_by(run_key);
         auto &topk_heap = this->group_topk_heaps()[group_id];
         if (topk_heap.empty()) {
           topk_heap.limit_on_demand(this->group_topk());
         }
-        topk_heap.emplace(target_id, dist, key);
+
+        if (run_end - run_begin == 1) {
+          topk_heap.emplace(target_id, target_id, dist, run_key);
+        } else if (run_begin >= batch_begin &&
+                   run_end <= batch_begin + batch_len) {
+          const size_t lo = run_begin - batch_begin;
+          const size_t hi = run_end - batch_begin;
+          std::sort(mapping_ids.begin() + lo, mapping_ids.begin() + hi);
+          for (size_t i = lo; i < hi; ++i) {
+            topk_heap.emplace(mapping_ids[i], target_id, dist, run_key);
+          }
+        } else {
+          // A single duplicate key spanned multiple mapping batches; stream its
+          // row IDs in bounded batches without rereading keys_segment_.
+          std::array<uint32_t, kKeyBatchSize> spill_ids{};
+          for (size_t pos = run_begin; pos < run_end;) {
+            const size_t chunk = std::min(spill_ids.size(), run_end - pos);
+            ret = owner_->read_mappings(pos, spill_ids.data(), chunk);
+            if (ret != 0) return ret;
+            for (size_t i = 0; i < chunk; ++i) {
+              topk_heap.emplace(spill_ids[i], target_id, dist, run_key);
+            }
+            pos += chunk;
+          }
+        }
       }
+      run_begin = run_end;
     }
+
     const int ret = this->topk_to_group_result(group_results_[q]);
     this->group_topk_heaps().clear();
     if (ret != 0) return ret;
@@ -1443,7 +1584,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_bf_by_p_keys_impl(
           if (topk_heap.empty()) {
             topk_heap.limit_on_demand(this->group_topk());
           }
-          topk_heap.emplace(id, dist, pk);
+          topk_heap.emplace(id, id, dist, pk);
         }
       }
       const int ret = this->topk_to_group_result(group_results_[q]);

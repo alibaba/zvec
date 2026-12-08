@@ -279,16 +279,26 @@ int FlatSearcher<BATCH_SIZE>::read_keys(size_t first_index, key_t *keys,
 
 template <size_t BATCH_SIZE>
 int FlatSearcher<BATCH_SIZE>::read_mapping(size_t index, uint32_t &id) const {
-  if (!mapping_segment_ ||
-      index >= mapping_segment_->data_size() / sizeof(id)) {
+  return read_mappings(index, &id, 1);
+}
+
+template <size_t BATCH_SIZE>
+int FlatSearcher<BATCH_SIZE>::read_mappings(size_t first_index, uint32_t *ids,
+                                            size_t count) const {
+  if (count == 0) return 0;
+  if (!ids) return IndexError_InvalidArgument;
+  if (!mapping_segment_) return IndexError_OutOfRange;
+  const size_t total = mapping_segment_->data_size() / sizeof(uint32_t);
+  if (first_index > total || count > total - first_index) {
     return IndexError_OutOfRange;
   }
-  const size_t offset = index * sizeof(id);
+  const size_t offset = first_index * sizeof(uint32_t);
+  const size_t bytes = count * sizeof(uint32_t);
   if (const auto *mapping = mapping_segment_->base_data()) {
-    std::memcpy(&id, mapping + offset, sizeof(id));
+    std::memcpy(ids, mapping + offset, bytes);
     return 0;
   }
-  if (mapping_segment_->fetch(offset, &id, sizeof(id)) != sizeof(id)) {
+  if (mapping_segment_->fetch(offset, ids, bytes) != bytes) {
     return mapping_segment_->read_error();
   }
   return 0;
@@ -338,15 +348,42 @@ int FlatSearcher<BATCH_SIZE>::lookup_id(key_t key, node_id_t *out) const {
   // Match key_id_mapping_->insert_or_assign: return the largest row id if
   // duplicate keys exist in the sorted mapping.
   node_id_t best = row_id;
-  for (size_t pos = lo + 1; pos < count; ++pos) {
+  if (lo + 1 < count) {
     uint32_t next_id = 0;
-    ret = read_mapping(pos, next_id);
+    ret = read_mapping(lo + 1, next_id);
     if (ret != 0) return ret;
     key_t next_key = 0;
     ret = read_key(next_id, next_key);
     if (ret != 0) return ret;
-    if (next_key != key) break;
-    if (next_id > best) best = next_id;
+    if (next_key == key) {
+      if (next_id > best) best = next_id;
+      size_t upper_lo = lo + 2;
+      size_t upper_hi = count;
+      while (upper_lo < upper_hi) {
+        const size_t mid = upper_lo + (upper_hi - upper_lo) / 2;
+        uint32_t mid_id = 0;
+        ret = read_mapping(mid, mid_id);
+        if (ret != 0) return ret;
+        key_t mid_key = 0;
+        ret = read_key(mid_id, mid_key);
+        if (ret != 0) return ret;
+        if (mid_key <= key) {
+          upper_lo = mid + 1;
+        } else {
+          upper_hi = mid;
+        }
+      }
+      std::array<uint32_t, 512> id_chunk;
+      for (size_t pos = lo + 2; pos < upper_lo;) {
+        const size_t batch = std::min(id_chunk.size(), upper_lo - pos);
+        ret = read_mappings(pos, id_chunk.data(), batch);
+        if (ret != 0) return ret;
+        for (size_t i = 0; i < batch; ++i) {
+          if (id_chunk[i] > best) best = id_chunk[i];
+        }
+        pos += batch;
+      }
+    }
   }
   *out = best;
   return 0;

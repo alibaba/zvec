@@ -649,9 +649,13 @@ class CountingKeyFetchSegment : public IndexStorage::Segment {
 
 class CountingKeyFetchStorage : public IndexStorage {
  public:
-  CountingKeyFetchStorage(IndexStorage::Pointer inner,
-                          std::shared_ptr<std::atomic<size_t>> key_fetches)
-      : inner_(std::move(inner)), key_fetches_(std::move(key_fetches)) {}
+  CountingKeyFetchStorage(
+      IndexStorage::Pointer inner,
+      std::shared_ptr<std::atomic<size_t>> key_fetches,
+      std::shared_ptr<std::atomic<size_t>> mapping_fetches = nullptr)
+      : inner_(std::move(inner)),
+        key_fetches_(std::move(key_fetches)),
+        mapping_fetches_(std::move(mapping_fetches)) {}
 
   int init(const Params &params) override {
     return inner_->init(params);
@@ -679,9 +683,13 @@ class CountingKeyFetchStorage : public IndexStorage {
   }
   Segment::Pointer get(const std::string &id, int level = -1) override {
     auto seg = inner_->get(id, level);
-    if (seg && id == FLAT_SEGMENT_KEYS_SEG_ID) {
+    if (seg && id == FLAT_SEGMENT_KEYS_SEG_ID && key_fetches_) {
       return std::make_shared<CountingKeyFetchSegment>(std::move(seg),
                                                        key_fetches_);
+    }
+    if (seg && id == FLAT_SEGMENT_MAPPING_SEG_ID && mapping_fetches_) {
+      return std::make_shared<CountingKeyFetchSegment>(std::move(seg),
+                                                       mapping_fetches_);
     }
     return seg;
   }
@@ -716,6 +724,7 @@ class CountingKeyFetchStorage : public IndexStorage {
  private:
   IndexStorage::Pointer inner_;
   std::shared_ptr<std::atomic<size_t>> key_fetches_;
+  std::shared_ptr<std::atomic<size_t>> mapping_fetches_;
 };
 
 TEST_F(FlatSearcherBudgetTest,
@@ -833,8 +842,9 @@ TEST_F(FlatSearcherBudgetTest,
       ASSERT_FALSE(bp_storage->vec_buffer_pool()->cache_enabled());
 
       auto key_fetches = std::make_shared<std::atomic<size_t>>(0);
-      auto counting_storage =
-          std::make_shared<CountingKeyFetchStorage>(bp_storage, key_fetches);
+      auto mapping_fetches = std::make_shared<std::atomic<size_t>>(0);
+      auto counting_storage = std::make_shared<CountingKeyFetchStorage>(
+          bp_storage, key_fetches, mapping_fetches);
       auto bp_searcher = IndexFactory::CreateSearcher("FlatSearcher");
       ASSERT_NE(nullptr, bp_searcher);
       ASSERT_EQ(0, bp_searcher->init(Params()));
@@ -1057,8 +1067,12 @@ TEST_F(FlatSearcherBudgetTest,
         no_map_ctx->set_group_by(group_fn);
         no_map_ctx->set_filter(keep_mod11);
         no_map_ctx->set_fetch_vector(true);
+        key_fetches->store(0);
+        mapping_fetches->store(0);
         ASSERT_EQ(0, no_map_searcher->search_impl(queries.data(), qmeta,
                                                   kBatchQueries, no_map_ctx));
+        EXPECT_EQ(kBatchQueries * kExpectedBatches, key_fetches->load());
+        EXPECT_EQ(kBatchQueries * kExpectedBatches, mapping_fetches->load());
         for (size_t q = 0; q < kBatchQueries; ++q) {
           expect_groups_equal(mmap_ctx->group_result(q),
                               no_map_ctx->group_result(q));
@@ -1247,9 +1261,12 @@ TEST_F(FlatSearcherBudgetTest, GroupByResolvesDuplicatePrimaryKeysToLastRow) {
         auto ctx = searcher->create_context();
         ASSERT_NE(nullptr, ctx);
         ctx->set_group_by([](uint64_t key) { return std::to_string(key); });
-        ctx->set_fetch_vector(true);
 
-        auto check_vec = [](const void *ptr, float expected) {
+        auto check_vec = [](const void *ptr, float expected, bool fetched) {
+          if (!fetched) {
+            EXPECT_EQ(nullptr, ptr);
+            return;
+          }
           ASSERT_NE(nullptr, ptr);
           const auto *vals = static_cast<const float *>(ptr);
           for (size_t d = 0; d < kDim; ++d) {
@@ -1257,59 +1274,182 @@ TEST_F(FlatSearcherBudgetTest, GroupByResolvesDuplicatePrimaryKeysToLastRow) {
           }
         };
 
-        // Top-1 group must be 202 (score=8) rather than stale row 0 of 101.
-        ctx->set_group_params(1, 1);
-        ASSERT_EQ(0, searcher->search_impl(batch_queries.data(), qmeta, ctx));
-        ASSERT_EQ(1U, ctx->group_result().size());
-        EXPECT_EQ("202", ctx->group_result()[0].group_id());
-        ASSERT_EQ(1U, ctx->group_result()[0].docs().size());
-        EXPECT_EQ(kOtherKey, ctx->group_result()[0].docs()[0].key());
-        EXPECT_FLOAT_EQ(8.0f, ctx->group_result()[0].docs()[0].score());
-        check_vec(ctx->group_result()[0].docs()[0].vector(), 1.0f);
+        for (bool fetch_vector : {false, true}) {
+          SCOPED_TRACE(fetch_vector ? "fetch_vector_on" : "fetch_vector_off");
+          ctx->set_fetch_vector(fetch_vector);
 
-        ASSERT_EQ(0,
-                  searcher->search_impl(batch_queries.data(), qmeta, 2, ctx));
-        for (size_t q = 0; q < 2; ++q) {
-          ASSERT_EQ(1U, ctx->group_result(q).size());
-          EXPECT_EQ("202", ctx->group_result(q)[0].group_id());
-          ASSERT_EQ(1U, ctx->group_result(q)[0].docs().size());
-          EXPECT_EQ(kOtherKey, ctx->group_result(q)[0].docs()[0].key());
-          EXPECT_FLOAT_EQ(8.0f, ctx->group_result(q)[0].docs()[0].score());
-          check_vec(ctx->group_result(q)[0].docs()[0].vector(), 1.0f);
-        }
+          // Top-1 group must be 202 (score=8) rather than stale row 0 of 101.
+          ctx->set_group_params(1, 1);
+          ASSERT_EQ(0, searcher->search_impl(batch_queries.data(), qmeta, ctx));
+          ASSERT_EQ(1U, ctx->group_result().size());
+          EXPECT_EQ("202", ctx->group_result()[0].group_id());
+          ASSERT_EQ(1U, ctx->group_result()[0].docs().size());
+          EXPECT_EQ(2U, ctx->group_result()[0].docs()[0].index());
+          EXPECT_EQ(kOtherKey, ctx->group_result()[0].docs()[0].key());
+          EXPECT_FLOAT_EQ(8.0f, ctx->group_result()[0].docs()[0].score());
+          check_vec(ctx->group_result()[0].docs()[0].vector(), 1.0f,
+                    fetch_vector);
 
-        // Top-2 groups must rank 202 (score=8, all 1s) ahead of 101
-        // (score=800, resolved last row all 10s).
-        ctx->set_group_params(2, 1);
-        ASSERT_EQ(0, searcher->search_impl(batch_queries.data(), qmeta, ctx));
-        ASSERT_EQ(2U, ctx->group_result().size());
-        EXPECT_EQ("202", ctx->group_result()[0].group_id());
-        ASSERT_EQ(1U, ctx->group_result()[0].docs().size());
-        EXPECT_FLOAT_EQ(8.0f, ctx->group_result()[0].docs()[0].score());
-        check_vec(ctx->group_result()[0].docs()[0].vector(), 1.0f);
+          ASSERT_EQ(0,
+                    searcher->search_impl(batch_queries.data(), qmeta, 2, ctx));
+          for (size_t q = 0; q < 2; ++q) {
+            ASSERT_EQ(1U, ctx->group_result(q).size());
+            EXPECT_EQ("202", ctx->group_result(q)[0].group_id());
+            ASSERT_EQ(1U, ctx->group_result(q)[0].docs().size());
+            EXPECT_EQ(2U, ctx->group_result(q)[0].docs()[0].index());
+            EXPECT_EQ(kOtherKey, ctx->group_result(q)[0].docs()[0].key());
+            EXPECT_FLOAT_EQ(8.0f, ctx->group_result(q)[0].docs()[0].score());
+            check_vec(ctx->group_result(q)[0].docs()[0].vector(), 1.0f,
+                      fetch_vector);
+          }
 
-        EXPECT_EQ("101", ctx->group_result()[1].group_id());
-        ASSERT_EQ(1U, ctx->group_result()[1].docs().size());
-        EXPECT_EQ(kDupKey, ctx->group_result()[1].docs()[0].key());
-        EXPECT_FLOAT_EQ(800.0f, ctx->group_result()[1].docs()[0].score());
-        check_vec(ctx->group_result()[1].docs()[0].vector(), 10.0f);
+          // Top-2 groups with group_topk=2: group 202 (index={2}, score=8,
+          // all 1s) ranks ahead of group 101, which preserves original row IDs
+          // {0, 1} while scoring and fetching vectors from the resolved last
+          // row (score=800, all 10s).
+          ctx->set_group_params(2, 2);
+          auto verify_top2 = [&](const IndexGroupDocumentList &groups) {
+            ASSERT_EQ(2U, groups.size());
+            EXPECT_EQ("202", groups[0].group_id());
+            ASSERT_EQ(1U, groups[0].docs().size());
+            EXPECT_EQ(2U, groups[0].docs()[0].index());
+            EXPECT_EQ(kOtherKey, groups[0].docs()[0].key());
+            EXPECT_FLOAT_EQ(8.0f, groups[0].docs()[0].score());
+            check_vec(groups[0].docs()[0].vector(), 1.0f, fetch_vector);
 
-        ASSERT_EQ(0,
-                  searcher->search_impl(batch_queries.data(), qmeta, 2, ctx));
-        for (size_t q = 0; q < 2; ++q) {
-          ASSERT_EQ(2U, ctx->group_result(q).size());
-          EXPECT_EQ("202", ctx->group_result(q)[0].group_id());
-          EXPECT_FLOAT_EQ(8.0f, ctx->group_result(q)[0].docs()[0].score());
-          check_vec(ctx->group_result(q)[0].docs()[0].vector(), 1.0f);
-          EXPECT_EQ("101", ctx->group_result(q)[1].group_id());
-          EXPECT_FLOAT_EQ(800.0f, ctx->group_result(q)[1].docs()[0].score());
-          check_vec(ctx->group_result(q)[1].docs()[0].vector(), 10.0f);
+            EXPECT_EQ("101", groups[1].group_id());
+            ASSERT_EQ(2U, groups[1].docs().size());
+            std::vector<uint32_t> dup_indices;
+            for (const auto &doc : groups[1].docs()) {
+              dup_indices.push_back(doc.index());
+              EXPECT_EQ(kDupKey, doc.key());
+              EXPECT_FLOAT_EQ(800.0f, doc.score());
+              check_vec(doc.vector(), 10.0f, fetch_vector);
+            }
+            std::sort(dup_indices.begin(), dup_indices.end());
+            EXPECT_EQ((std::vector<uint32_t>{0U, 1U}), dup_indices);
+          };
+
+          ASSERT_EQ(0, searcher->search_impl(batch_queries.data(), qmeta, ctx));
+          verify_top2(ctx->group_result());
+
+          ASSERT_EQ(0,
+                    searcher->search_impl(batch_queries.data(), qmeta, 2, ctx));
+          for (size_t q = 0; q < 2; ++q) {
+            verify_top2(ctx->group_result(q));
+          }
         }
 
         searcher->unload();
       }
       storage->close();
     }
+  }
+}
+
+TEST_F(FlatSearcherBudgetTest,
+       GroupByWithoutIdMapDuplicateScalingStaysLinearAndBatched) {
+  constexpr size_t kDim = 8;
+  constexpr uint64_t kDupKey = 101;
+  constexpr uint64_t kOtherKey = 202;
+
+  for (size_t dup_count : {size_t{128}, size_t{256}, size_t{700}}) {
+    SCOPED_TRACE(dup_count);
+    const std::string index_path =
+        path_ + "_dup_scale_" + std::to_string(dup_count);
+    const size_t total_rows = dup_count + 1;
+    const size_t expected_batches = (total_rows + 511) / 512;
+
+    auto holder =
+        std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(kDim);
+    NumericalVector<float> zeros(kDim);
+    NumericalVector<float> tens(kDim);
+    NumericalVector<float> ones(kDim);
+    std::fill_n(zeros.data(), kDim, 0.0f);
+    std::fill_n(tens.data(), kDim, 10.0f);
+    std::fill_n(ones.data(), kDim, 1.0f);
+    for (size_t i = 0; i + 1 < dup_count; ++i) {
+      ASSERT_TRUE(holder->emplace(kDupKey, zeros));
+    }
+    ASSERT_TRUE(holder->emplace(kDupKey, tens));
+    ASSERT_TRUE(holder->emplace(kOtherKey, ones));
+
+    IndexMeta meta(IndexMeta::DT_FP32, kDim);
+    meta.set_metric("SquaredEuclidean", 0, Params());
+    meta.set_major_order(IndexMeta::MO_ROW);
+    auto builder = IndexFactory::CreateBuilder("FlatBuilder");
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_NE(nullptr, builder);
+    ASSERT_NE(nullptr, dumper);
+    ASSERT_EQ(0, builder->init(meta, Params()));
+    ASSERT_EQ(0, dumper->create(index_path));
+    ASSERT_EQ(0, IndexBuilder::TrainBuildAndDump(builder, holder, dumper));
+    ASSERT_EQ(0, dumper->close());
+
+    auto bp_storage = IndexFactory::CreateStorage("BufferReadStorage");
+    ASSERT_NE(nullptr, bp_storage);
+    ASSERT_EQ(0, bp_storage->init(Params()));
+    ASSERT_NO_FATAL_FAILURE(with_budget(kVectorPageSize, [&] {
+      ASSERT_EQ(0, bp_storage->open(index_path, false));
+    }));
+    ASSERT_NE(nullptr, bp_storage->vec_buffer_pool());
+    ASSERT_FALSE(bp_storage->vec_buffer_pool()->cache_enabled());
+
+    auto key_fetches = std::make_shared<std::atomic<size_t>>(0);
+    auto mapping_fetches = std::make_shared<std::atomic<size_t>>(0);
+    auto counting_storage = std::make_shared<CountingKeyFetchStorage>(
+        bp_storage, key_fetches, mapping_fetches);
+
+    auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
+    ASSERT_NE(nullptr, searcher);
+    Params params;
+    params.set(PARAM_FLAT_USE_ID_MAP, false);
+    ASSERT_EQ(0, searcher->init(params));
+    ASSERT_EQ(0, searcher->load(counting_storage, nullptr));
+    EXPECT_EQ(0U, key_fetches->load());
+    EXPECT_EQ(0U, mapping_fetches->load());
+
+    const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDim);
+    const std::vector<float> query(kDim, 0.0f);
+    auto ctx = searcher->create_context();
+    ASSERT_NE(nullptr, ctx);
+    ctx->set_group_params(2, 2);
+    ctx->set_group_by([](uint64_t key) { return std::to_string(key); });
+    ctx->set_fetch_vector(true);
+
+    key_fetches->store(0);
+    mapping_fetches->store(0);
+    ASSERT_EQ(0, searcher->search_impl(query.data(), qmeta, ctx));
+
+    // Bounded linear batching: 128/256 duplicates use 1 key + 1 mapping fetch;
+    // 700 duplicates (crossing 512) use 2 key fetches and at most 4 mapping
+    // fetches (2 scan + 2 spill emit), never O(D^2).
+    EXPECT_EQ(expected_batches, key_fetches->load());
+    EXPECT_LE(mapping_fetches->load(), 2 * expected_batches);
+
+    ASSERT_EQ(2U, ctx->group_result().size());
+    EXPECT_EQ("202", ctx->group_result()[0].group_id());
+    ASSERT_EQ(1U, ctx->group_result()[0].docs().size());
+    EXPECT_EQ(static_cast<uint32_t>(dup_count),
+              ctx->group_result()[0].docs()[0].index());
+    EXPECT_FLOAT_EQ(8.0f, ctx->group_result()[0].docs()[0].score());
+
+    EXPECT_EQ("101", ctx->group_result()[1].group_id());
+    ASSERT_EQ(2U, ctx->group_result()[1].docs().size());
+    EXPECT_NE(ctx->group_result()[1].docs()[0].index(),
+              ctx->group_result()[1].docs()[1].index());
+    for (const auto &doc : ctx->group_result()[1].docs()) {
+      EXPECT_LT(doc.index(), dup_count);
+      EXPECT_EQ(kDupKey, doc.key());
+      EXPECT_FLOAT_EQ(800.0f, doc.score());
+      ASSERT_NE(nullptr, doc.vector());
+      for (size_t d = 0; d < kDim; ++d) {
+        EXPECT_FLOAT_EQ(10.0f, static_cast<const float *>(doc.vector())[d]);
+      }
+    }
+
+    searcher->unload();
+    bp_storage->close();
   }
 }
 

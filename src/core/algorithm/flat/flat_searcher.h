@@ -233,7 +233,14 @@ class FlatSearcher : public IndexSearcher {
   const char *mapped_keys_data() const noexcept {
     return static_cast<const char *>(keys_block_.data());
   }
+  bool has_id_map() const noexcept {
+    return static_cast<bool>(key_id_mapping_);
+  }
+  bool has_mapping() const noexcept {
+    return static_cast<bool>(mapping_segment_);
+  }
   int read_mapping(size_t index, uint32_t &id) const;
+  int read_mappings(size_t first_index, uint32_t *ids, size_t count) const;
 
   //! Members
   IndexStorage::Segment::Pointer keys_segment_;
