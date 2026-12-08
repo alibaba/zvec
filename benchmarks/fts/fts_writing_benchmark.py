@@ -177,7 +177,7 @@ def main():
         "-threads=1",
         "-topk=100",
         "-default_operator=or",
-        "-index_cache_mb=8",
+        "-index_cache_mb=64",
     ]
 
     def execute(label, flags):

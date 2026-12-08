@@ -254,11 +254,8 @@ BlockEvictionQueue::BlockEvictionQueue() {
       std::exchange(initial_queue_backing, &initial_backing_bytes_);
   auto restore =
       ScopeGuard::Make([previous] { initial_queue_backing = previous; });
-  // Start with the queue's default block pool. Additional blocks are charged
-  // on enqueue so small cache budgets can still admit data pages.
-  evict_queues_.reserve(kQueueCount);
   for (size_t i = 0; i < kQueueCount; ++i) {
-    evict_queues_.emplace_back();
+    evict_queues_.emplace_back(kEvictQueueCapacity);
   }
 }
 
@@ -2042,7 +2039,7 @@ void MemoryLimitPool::reclaim_process_cache(Observe &&observe) {
 int MemoryLimitPool::init(size_t pool_size) {
   // Queue storage can exist before a pool is configured. Construct it first
   // and adopt all retained allocations when publishing a non-zero budget.
-  // A new budget must cover the storage these queues already hold.
+  // Keep the existing preallocation policy and reject an insufficient budget.
   (void)BlockEvictionQueue::get_instance();
   std::lock_guard<std::mutex> initialization_lock(initialization_mutex_);
   // Re-publishing the active process-wide budget is a safe no-op.

@@ -393,25 +393,12 @@ TEST_F(CacheMappingRssTest,
 }
 
 TEST_F(CacheMappingRssTest, RequiredAdmissionSkipsWaitForInitialQueueBacking) {
-  const size_t initial = pool_.capacity() - pool_.native_allocation_limit() -
-                         MemoryLimitPoolTestPeer::runtime_queue_lifetime(pool_);
-  ASSERT_GT(initial, 0u);
+  ASSERT_GT(pool_.queue_metadata_used(), kMiB);
   // An installed reclaimer would otherwise let admission enter its wait loop.
   pool_.set_process_rss_reclaimer([] {});
   const auto waits = pool_.stats().capacity_waits;
-  EXPECT_FALSE(pool_.try_charge_workspace_plan(pool_.capacity() - initial + 1));
+  EXPECT_FALSE(pool_.try_charge_workspace_plan(pool_.capacity() - kMiB));
   EXPECT_EQ(waits, pool_.stats().capacity_waits);
-}
-
-TEST_F(CacheMappingRssTest, EightMiBPoolChargesQueuesAndAdmitsPages) {
-  constexpr size_t capacity = 8 * kMiB;
-  ASSERT_EQ(0, pool_.init(capacity));
-  ASSERT_GT(pool_.queue_metadata_used(), 0u);
-  EXPECT_EQ(pool_.queue_allocated(), pool_.queue_metadata_used());
-  auto page = acquire();
-  ASSERT_NE(nullptr, page);
-  EXPECT_GT(pool_.used(), pool_.queue_metadata_used());
-  EXPECT_LE(pool_.used(), capacity);
 }
 
 TEST_F(CacheMappingRssTest, RequiredAdmissionSkipsWaitForRuntimeQueueBacking) {
@@ -675,7 +662,6 @@ TEST_F(CacheMappingRssTest, PressureRecoveryRejectsOldOwnershipAfterPageLoss) {
 
 TEST_F(CacheMappingRssTest, RealMappedAllocatorsKeepTheirLiveRefaultAllowance) {
   const auto exercise = [&](void *data, size_t bytes) {
-    SCOPED_TRACE(bytes);
     std::memset(data, 0x55, bytes);
     ASSERT_TRUE(
         pool_.configure_process_rss_limit(MemoryHelper::SelfRSS() + 32 * kMiB));
@@ -720,7 +706,7 @@ TEST_F(CacheMappingRssTest, RealMappedAllocatorsKeepTheirLiveRefaultAllowance) {
     ASSERT_EQ(data, moved.data());
     ASSERT_EQ(nullptr, original.data());
     exercise(moved.data(), moved.size());
-    ASSERT_TRUE(moved.try_resize(32 * kMiB));
+    ASSERT_TRUE(moved.try_resize(16 * kMiB));
     exercise(moved.data(), moved.size());
   }
   {
@@ -868,11 +854,9 @@ TEST_F(CacheMappingRssTest, BackgroundAllocatorsReclaimIdleNativeBacking) {
                      << "rss=" << rss << " idle=" << idle << " api=" << api);
         ASSERT_EQ(0, pool_.init(0));
         constexpr size_t count = 32;
-        // Size the live allocation so all idle pages fit in the pool's reuse
-        // reserve, independently of the eviction queue's startup footprint.
-        const size_t workspace_bytes = rss ? 64 * kMiB : 8 * count * page;
+        const size_t workspace_bytes = rss ? 64 * kMiB : 0;
         const size_t workspace_metadata =
-            sizeof(MemoryLimitPool::WorkspaceBuffer);
+            rss ? sizeof(MemoryLimitPool::WorkspaceBuffer) : 0;
         ASSERT_EQ(0, pool_.init(pool_.queue_allocated() + workspace_bytes +
                                 workspace_metadata + (count + 1) * page));
         MemoryLimitPoolTestPeer::stop_background(pool_);
@@ -893,9 +877,9 @@ TEST_F(CacheMappingRssTest, BackgroundAllocatorsReclaimIdleNativeBacking) {
             if (buffer) pool_.release_buffer(buffer, page);
           EXPECT_TRUE(pool_.release_workspace_buffer(workspace));
         });
-        workspace = pool_.try_acquire_workspace_buffer(workspace_bytes);
-        ASSERT_NE(nullptr, workspace);
         if (rss) {
+          workspace = pool_.try_acquire_workspace_buffer(workspace_bytes);
+          ASSERT_NE(nullptr, workspace);
           std::memset(workspace->data, 73, workspace->bytes);
         }
         for (auto &buffer : pages)

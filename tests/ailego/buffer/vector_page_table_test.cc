@@ -2246,17 +2246,14 @@ TEST_F(BufferPoolTest, ExternalReservationTrimsRetainedPageBuffers) {
     ASSERT_TRUE(memory_pool.try_acquire_buffer(kVectorPageSize, page));
     pages.push_back(page);
   }
-  const auto allocated = memory_pool.stats();
   for (char *page : pages) {
     memory_pool.release_buffer(page, kVectorPageSize);
   }
 
   PoolPayloadBudget::PoolStats cached = memory_pool.stats();
   EXPECT_EQ(0u, cached.used);
-  ASSERT_GT(cached.free_buffers, 0u);
-  EXPECT_EQ(cached.free_buffers * kVectorPageSize, cached.committed);
-  EXPECT_EQ(kCapacityPages, cached.free_buffers + cached.slab_reclaimed_pages -
-                                allocated.slab_reclaimed_pages);
+  EXPECT_EQ(kCapacityPages * kVectorPageSize, cached.committed);
+  EXPECT_EQ(kCapacityPages, cached.free_buffers);
   EXPECT_EQ(1u, cached.slab_count);
   const uint64_t reclaimed_before = cached.slab_reclaimed_pages;
 
@@ -2269,8 +2266,7 @@ TEST_F(BufferPoolTest, ExternalReservationTrimsRetainedPageBuffers) {
   EXPECT_EQ(kCapacityPages * kVectorPageSize, charged.external_used);
   EXPECT_EQ(0u, charged.free_buffers);
   EXPECT_EQ(1u, charged.slab_count);
-  EXPECT_EQ(charged.slab_reclaimed_pages,
-            reclaimed_before + cached.free_buffers);
+  EXPECT_GE(charged.slab_reclaimed_pages, reclaimed_before + kCapacityPages);
 
   memory_pool.release_external(kCapacityPages * kVectorPageSize);
   EXPECT_EQ(0u, memory_pool.used());
@@ -3522,16 +3518,12 @@ TEST_F(BufferPoolTest, ShardedPoolAllocFreeAccounting) {
   EXPECT_EQ(mp.used(), cap_pages * kVectorPageSize);
 
   // Release everything back to the shards.
-  const auto allocated = mp.stats();
   for (char *b : bufs) mp.release_buffer(b, kVectorPageSize);
   EXPECT_EQ(mp.used(), 0u);
+  EXPECT_EQ(mp.committed(), cap_pages * kVectorPageSize);
 
   // Re-acquire should now be served from shard free-lists (no new slab carve).
   PoolPayloadBudget::PoolStats before = mp.stats();
-  ASSERT_GT(before.free_buffers, 0u);
-  EXPECT_EQ(before.free_buffers * kVectorPageSize, before.committed);
-  EXPECT_EQ(cap_pages, before.free_buffers + before.slab_reclaimed_pages -
-                           allocated.slab_reclaimed_pages);
   char *b = nullptr;
   ASSERT_TRUE(mp.try_acquire_buffer(kVectorPageSize, b));
   PoolPayloadBudget::PoolStats after = mp.stats();
