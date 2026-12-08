@@ -1455,15 +1455,16 @@ TEST_F(BufferStorageWriteTest, CR_ConcurrentWriteAndResize) {
 // chain split. After reopen, ALL segments must be findable.
 // (Tests fix for reserve()-induced dangling pointer in append_segment.)
 TEST_F(BufferStorageWriteTest, CR_ChainSplitAllSegmentsAccessible) {
-  const int kNumSegments =
-      50;  // Enough to trigger chain split with default 4096 meta capacity
+  // The names alone exceed the directory capacity on 4 and 16 KiB pages.
+  const int kNumSegments = 50;
+  const std::string prefix(400, 's');
 
   {
     auto storage = open_writable();
     ASSERT_TRUE(storage);
 
     for (int i = 0; i < kNumSegments; ++i) {
-      std::string name = "chain_seg_" + std::to_string(i);
+      std::string name = prefix + std::to_string(i);
       ASSERT_EQ(0, storage->append(name, 4096))
           << "Failed to append segment " << i;
       auto seg = storage->get(name);
@@ -1477,12 +1478,20 @@ TEST_F(BufferStorageWriteTest, CR_ChainSplitAllSegmentsAccessible) {
     EXPECT_EQ(0, storage->close());
   }
 
-  // Reopen and verify ALL segments are present and readable
-  {
-    auto storage = open_read_only();
+  // All read-only backends must follow the main-format directory chain.
+  for (const char *backend :
+       {"BufferStorage", "BufferReadStorage", "MMapFileReadStorage"}) {
+    SCOPED_TRACE(backend);
+    auto storage = IndexFactory::CreateStorage(backend);
     ASSERT_TRUE(storage);
+    ASSERT_EQ(0, storage->init({}));
+    const int opened =
+        std::strcmp(backend, "BufferStorage") == 0
+            ? storage->open(file_path_, IndexStorage::OpenOptions{false, true})
+            : storage->open(file_path_, false);
+    ASSERT_EQ(0, opened);
     for (int i = 0; i < kNumSegments; ++i) {
-      std::string name = "chain_seg_" + std::to_string(i);
+      std::string name = prefix + std::to_string(i);
       auto seg = storage->get(name);
       ASSERT_TRUE(seg) << "Segment " << name
                        << " missing after reopen (chain-split bug?)";
