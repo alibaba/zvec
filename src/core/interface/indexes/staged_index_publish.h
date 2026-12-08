@@ -22,6 +22,7 @@ namespace zvec::core_interface {
 namespace testing {
 int &staged_replace_failures();
 int &acl_restore_failures();
+int &staged_size_query_failures();
 }  // namespace testing
 
 // Publish an index dump to target_path:

@@ -8803,6 +8803,7 @@ TEST_F(SharedBuildInputTest,
         ~ResetReadFail() {
           core_interface::testing::buffered_ordinal_read_skip() = 0;
           core_interface::testing::buffered_ordinal_read_failures() = 0;
+          core_interface::testing::staged_size_query_failures() = 0;
         }
       } reset_fail;
       core_interface::testing::buffered_ordinal_read_skip() = 0;
@@ -8811,6 +8812,19 @@ TEST_F(SharedBuildInputTest,
       EXPECT_FALSE(target->is_trained());
       EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
                              ailego::FileHelper::PathToUtf8(primary)));
+      EXPECT_EQ(orig_bytes, read_bytes(primary));
+      EXPECT_EQ(orig_bytes, read_bytes(alias));
+
+      // Inject a staged-file size query failure after complete dump (still
+      // before truncation); must NOT truncate target to 0 bytes or enter
+      // kDumped, and must preserve both hard-link aliases byte-for-byte.
+      core_interface::testing::staged_size_query_failures() = 1;
+      EXPECT_EQ(core::IndexError_ReadData, target->train());
+      EXPECT_FALSE(target->is_trained());
+      EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
+                             ailego::FileHelper::PathToUtf8(primary)));
+      EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
+                             ailego::FileHelper::PathToUtf8(alias)));
       EXPECT_EQ(orig_bytes, read_bytes(primary));
       EXPECT_EQ(orig_bytes, read_bytes(alias));
 
@@ -9110,6 +9124,289 @@ TEST_F(SharedBuildInputTest,
         }
       }
     }
+  }
+}
+#endif
+
+#if defined(__linux__) || defined(ZVEC_TEST_MACOS_ACL)
+TEST_F(SharedBuildInputTest,
+       InPlaceFallbackRestrictsTempStagingAclBeforeFirstWrite) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr uint32_t kDim = 16;
+  constexpr uint32_t kOldCount = 24;
+  constexpr uint32_t kNewCount = 32;
+
+  auto make_row = [](uint32_t id, float base) {
+    std::array<float, kDim> row;
+    for (size_t d = 0; d < kDim; ++d) {
+      row[d] = base + static_cast<float>(id + 1) + static_cast<float>(d) * 0.25F;
+    }
+    return row;
+  };
+  auto read_bytes = [](const fs::path &p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  auto has_any_acl = [](const fs::path &p, bool is_dir) -> bool {
+#if defined(__linux__)
+    if (is_dir &&
+        ::getxattr(p.c_str(), "system.posix_acl_default", nullptr, 0) >= 0) {
+      return true;
+    }
+    return ::getxattr(p.c_str(), "system.posix_acl_access", nullptr, 0) >= 0;
+#elif defined(ZVEC_TEST_MACOS_ACL)
+    (void)is_dir;
+    acl_t acl = ::acl_get_file(p.c_str(), ACL_TYPE_EXTENDED);
+    if (!acl) return false;
+    ::acl_free(acl);
+    return true;
+#endif
+  };
+
+  const fs::path tmp_parent = fs::absolute(directory_ / "tmp_inheritable_acl");
+  ASSERT_TRUE(fs::create_directories(tmp_parent));
+
+#if defined(__linux__)
+  struct PosixAclEntry {
+    uint16_t tag;
+    uint16_t perm;
+    uint32_t id;
+  };
+  struct PosixAclHeader {
+    uint32_t version;
+  };
+  const PosixAclHeader hdr{2u};
+  const PosixAclEntry entries[] = {
+      {0x01, 7, 0xFFFFFFFFu},
+      {0x02, 7, static_cast<uint32_t>(::geteuid())},
+      {0x04, 5, 0xFFFFFFFFu},
+      {0x10, 7, 0xFFFFFFFFu},
+      {0x20, 0, 0xFFFFFFFFu},
+  };
+  std::vector<char> default_acl(sizeof(hdr) + sizeof(entries));
+  std::memcpy(default_acl.data(), &hdr, sizeof(hdr));
+  std::memcpy(default_acl.data() + sizeof(hdr), entries, sizeof(entries));
+  if (::setxattr(tmp_parent.c_str(), "system.posix_acl_default",
+                 default_acl.data(), default_acl.size(), 0) != 0) {
+    if (errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS) {
+      GTEST_SKIP() << "Filesystem does not support Linux POSIX ACLs";
+    }
+    FAIL() << "Failed to set system.posix_acl_default: "
+           << std::strerror(errno);
+  }
+#elif defined(ZVEC_TEST_MACOS_ACL)
+  uuid_t user_uuid{};
+  ASSERT_EQ(0, ::mbr_uid_to_uuid(::geteuid(), user_uuid));
+  acl_t dir_acl = ::acl_init(1);
+  ASSERT_NE(nullptr, dir_acl);
+  acl_entry_t entry = nullptr;
+  acl_permset_t perms = nullptr;
+  acl_flagset_t flags = nullptr;
+  ASSERT_EQ(0, ::acl_create_entry(&dir_acl, &entry));
+  ASSERT_EQ(0, ::acl_set_tag_type(entry, ACL_EXTENDED_ALLOW));
+  ASSERT_EQ(0, ::acl_set_qualifier(entry, user_uuid));
+  ASSERT_EQ(0, ::acl_get_permset(entry, &perms));
+  ASSERT_EQ(0, ::acl_add_perm(perms, ACL_READ_DATA));
+  ASSERT_EQ(0, ::acl_set_permset(entry, perms));
+  ASSERT_EQ(0, ::acl_get_flagset_np(entry, &flags));
+  ASSERT_EQ(0, ::acl_add_flag_np(flags, ACL_ENTRY_FILE_INHERIT));
+  ASSERT_EQ(0, ::acl_add_flag_np(flags, ACL_ENTRY_DIRECTORY_INHERIT));
+  ASSERT_EQ(0, ::acl_set_flagset_np(entry, flags));
+  const int set_rc =
+      ::acl_set_file(tmp_parent.c_str(), ACL_TYPE_EXTENDED, dir_acl);
+  ::acl_free(dir_acl);
+  if (set_rc != 0) {
+    GTEST_SKIP() << "Filesystem does not support macOS extended ACLs";
+  }
+#endif
+
+  // Verify a plain probe subdir + file inside tmp_parent actually inherits
+  // the ACL so the test cannot pass vacuously.
+  {
+    const fs::path probe_sub = tmp_parent / ".probe-sub";
+    ASSERT_TRUE(fs::create_directory(probe_sub));
+    const fs::path probe_file = probe_sub / "data";
+    ailego::File f;
+    ASSERT_TRUE(
+        f.create_exclusive(ailego::FileHelper::PathToUtf8(probe_file).c_str()));
+    f.close();
+    ASSERT_TRUE(has_any_acl(probe_sub, true));
+    ASSERT_TRUE(has_any_acl(probe_file, false));
+    ASSERT_TRUE(fs::remove(probe_file));
+    ASSERT_TRUE(fs::remove(probe_sub));
+  }
+
+  const char *previous_tmpdir = std::getenv("TMPDIR");
+  const bool had_tmpdir = previous_tmpdir != nullptr;
+  const std::string saved_tmpdir = had_tmpdir ? previous_tmpdir : "";
+  const auto restore_tmpdir = ailego::ScopeGuard::Make([&] {
+    EXPECT_EQ(0, had_tmpdir ? setenv("TMPDIR", saved_tmpdir.c_str(), 1)
+                            : unsetenv("TMPDIR"));
+  });
+  ASSERT_EQ(0, setenv("TMPDIR", tmp_parent.c_str(), 1));
+
+  // Logger hook that inspects the live TMPDIR staging directory & data file
+  // right when dump starts (before the first index payload byte is written).
+  class StagingAclObserver final : public ailego::Logger {
+   public:
+    StagingAclObserver(fs::path tmp_dir,
+                       std::function<bool(const fs::path &, bool)> check_acl)
+        : tmp_dir_(std::move(tmp_dir)), check_acl_(std::move(check_acl)) {}
+    int init(const ailego::Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    void log(int, const char *, int, const char *format, va_list) override {
+      if (!format) return;
+      if (std::strstr(format, "Begin IVFBuilder::dump") != nullptr ||
+          std::strstr(format, "Begin DiskAnnBuilder::dump") != nullptr) {
+        ++dump_begins_;
+        size_t found_dirs = 0;
+        for (const auto &it : fs::directory_iterator(tmp_dir_)) {
+          const std::string name = it.path().filename().string();
+          if (name.rfind(".zvec-create-", 0) == 0) {
+            ++found_dirs;
+            struct stat dir_st {};
+            if (::lstat(it.path().c_str(), &dir_st) == 0) {
+              dir_mode_ok_ = ((dir_st.st_mode & 0777) == 0700);
+            }
+            dir_has_acl_ = check_acl_(it.path(), true);
+            const fs::path data_file = it.path() / "data";
+            struct stat file_st {};
+            if (::lstat(data_file.c_str(), &file_st) == 0) {
+              file_mode_ok_ = ((file_st.st_mode & 0777) == 0600);
+            }
+            file_has_acl_ = check_acl_(data_file, false);
+          }
+        }
+        observed_staging_dirs_ = found_dirs;
+      }
+    }
+    void reset() {
+      dump_begins_ = 0;
+      observed_staging_dirs_ = 0;
+      dir_mode_ok_ = false;
+      file_mode_ok_ = false;
+      dir_has_acl_ = true;
+      file_has_acl_ = true;
+    }
+
+    int dump_begins_{0};
+    size_t observed_staging_dirs_{0};
+    bool dir_mode_ok_{false};
+    bool file_mode_ok_{false};
+    bool dir_has_acl_{true};
+    bool file_has_acl_{true};
+
+   private:
+    fs::path tmp_dir_;
+    std::function<bool(const fs::path &, bool)> check_acl_;
+  };
+
+  auto observer = std::make_shared<StagingAclObserver>(tmp_parent, has_any_acl);
+  int previous_level = ailego::Logger::LEVEL_DEBUG;
+  while (previous_level < ailego::Logger::LEVEL_FATAL &&
+         !ailego::LoggerBroker::IsLevelEnabled(previous_level)) {
+    ++previous_level;
+  }
+  auto previous_logger = ailego::LoggerBroker::Register(observer);
+  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
+  const auto restore_logger = ailego::ScopeGuard::Make([&] {
+    core_interface::testing::acl_restore_failures() = 0;
+    ailego::LoggerBroker::SetLevel(previous_level);
+    ailego::LoggerBroker::Register(std::move(previous_logger));
+  });
+
+  std::vector<std::pair<const char *, BaseIndexParam::Pointer>> targets;
+  targets.emplace_back("ivf", IVFIndexParamBuilder()
+                                  .with_data_type(DataType::DT_FP32)
+                                  .with_metric_type(MetricType::kL2sq)
+                                  .with_dimension(kDim)
+                                  .with_n_list(4)
+                                  .with_n_iters(2)
+                                  .build());
+#if DISKANN_SUPPORTED
+  targets.emplace_back("diskann", DiskAnnIndexParamBuilder()
+                                      .with_data_type(DataType::DT_FP32)
+                                      .with_metric_type(MetricType::kL2sq)
+                                      .with_dimension(kDim)
+                                      .with_max_degree(8)
+                                      .with_list_size(16)
+                                      .with_pq_chunk_num(4)
+                                      .build());
+#endif
+
+  for (const auto &entry : targets) {
+    const char *tag = entry.first;
+    const auto &param = entry.second;
+    SCOPED_TRACE(tag);
+    const fs::path work_dir = directory_ / (std::string("tmp_acl_hl_") + tag);
+    ASSERT_TRUE(fs::create_directories(work_dir));
+    const fs::path primary = work_dir / "primary.index";
+    const fs::path alias = work_dir / "alias.index";
+
+    auto seed = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, seed);
+    ASSERT_EQ(0, seed->open(ailego::FileHelper::PathToUtf8(primary),
+                            {mmap, true}));
+    for (uint32_t i = 0; i < kOldCount; ++i) {
+      const auto row = make_row(i, 10.0F);
+      ASSERT_EQ(0, seed->add(VectorData{DenseVector{row.data()}}, i));
+    }
+    ASSERT_EQ(0, seed->train());
+    ASSERT_EQ(0, seed->close());
+    fs::create_hard_link(primary, alias);
+    const std::string orig_bytes = read_bytes(primary);
+    const auto orig_id =
+        ailego::File::IdentifyPath(ailego::FileHelper::PathToUtf8(primary));
+
+    auto target = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(primary),
+                              {bp, true}));
+    for (uint32_t i = 0; i < kNewCount; ++i) {
+      const auto row = make_row(i, 400.0F);
+      ASSERT_EQ(0, target->add(VectorData{DenseVector{row.data()}}, i));
+    }
+
+    // 1. Failure restricting the inherited ACL on TMPDIR staging aborts before
+    //    dump starts, cleans up the staging dir, and leaves old file intact.
+    observer->reset();
+    core_interface::testing::acl_restore_failures() = 1;
+    EXPECT_EQ(core::IndexError_CreateFile, target->train());
+    EXPECT_EQ(0, observer->dump_begins_);
+    EXPECT_FALSE(target->is_trained());
+    EXPECT_TRUE(fs::is_empty(tmp_parent));
+    EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
+                           ailego::FileHelper::PathToUtf8(primary)));
+    EXPECT_EQ(orig_bytes, read_bytes(primary));
+    EXPECT_EQ(orig_bytes, read_bytes(alias));
+
+    // 2. Retry succeeds: live TMPDIR staging dir & file are 0700/0600 with NO
+    //    inherited ACL before first index byte is written, tmp_parent is clean
+    //    after publish, and both hard-link aliases contain the new vectors.
+    observer->reset();
+    ASSERT_EQ(0, target->train());
+    EXPECT_EQ(1, observer->dump_begins_);
+    EXPECT_EQ(1u, observer->observed_staging_dirs_);
+    EXPECT_TRUE(observer->dir_mode_ok_);
+    EXPECT_FALSE(observer->dir_has_acl_);
+    EXPECT_TRUE(observer->file_mode_ok_);
+    EXPECT_FALSE(observer->file_has_acl_);
+    EXPECT_TRUE(target->is_trained());
+    ASSERT_EQ(kNewCount, target->get_doc_count());
+    ASSERT_EQ(0, target->close());
+    EXPECT_TRUE(fs::is_empty(tmp_parent));
+    EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
+                           ailego::FileHelper::PathToUtf8(primary)));
+    EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
+                           ailego::FileHelper::PathToUtf8(alias)));
+    EXPECT_EQ(read_bytes(primary), read_bytes(alias));
   }
 }
 #endif

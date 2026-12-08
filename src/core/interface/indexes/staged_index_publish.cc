@@ -29,6 +29,7 @@
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
+#include <zvec/core/framework/index_format.h>
 #include "utility/file_dumper_control.h"
 #if !defined(_WIN32) && !defined(_WIN64)
 #include <fcntl.h>
@@ -58,6 +59,11 @@ int &staged_replace_failures() {
 }
 
 int &acl_restore_failures() {
+  thread_local int remaining = 0;
+  return remaining;
+}
+
+int &staged_size_query_failures() {
   thread_local int remaining = 0;
   return remaining;
 }
@@ -483,6 +489,129 @@ bool CanStageAndReplaceInParent(const std::string &parent_utf8,
   return true;
 }
 
+#if !defined(_WIN32) && !defined(_WIN64)
+bool ClearAndVerifyNoStagingAcl(int fd, const std::string &path_utf8,
+                                bool is_directory) {
+#if defined(__linux__)
+  const char *xattr_names[2] = {nullptr, nullptr};
+  size_t count = 0;
+  if (is_directory) {
+    xattr_names[count++] = "system.posix_acl_default";
+  }
+  xattr_names[count++] = kLinuxPosixAclAccessXattr;
+  for (size_t i = 0; i < count; ++i) {
+    const char *name = xattr_names[i];
+    const ssize_t sz = ::fgetxattr(fd, name, nullptr, 0);
+    if (sz >= 0) {
+      if (int &fail = testing::acl_restore_failures(); fail > 0) {
+        --fail;
+        LOG_ERROR("Injected staging ACL clear failure (%s) on %s", name,
+                  path_utf8.c_str());
+        return false;
+      }
+      if (::fremovexattr(fd, name) != 0 && !IsXattrMissingError(errno) &&
+          !IsXattrUnsupportedError(errno)) {
+        LOG_ERROR("Failed to clear inherited staging ACL (%s) on %s: %s", name,
+                  path_utf8.c_str(), std::strerror(errno));
+        return false;
+      }
+      const ssize_t verify_sz = ::fgetxattr(fd, name, nullptr, 0);
+      if (verify_sz >= 0 || (!IsXattrMissingError(errno) &&
+                             !IsXattrUnsupportedError(errno))) {
+        LOG_ERROR("Staging path %s still retains ACL (%s) after clearing",
+                  path_utf8.c_str(), name);
+        return false;
+      }
+    } else if (!IsXattrMissingError(errno) && !IsXattrUnsupportedError(errno)) {
+      LOG_ERROR("Failed to inspect staging ACL (%s) on %s: %s", name,
+                path_utf8.c_str(), std::strerror(errno));
+      return false;
+    }
+  }
+#elif defined(ZVEC_STAGED_PUBLISH_MACOS_ACL)
+  (void)is_directory;
+  errno = 0;
+  acl_t existing = ::acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
+  if (existing != nullptr) {
+    ::acl_free(existing);
+    if (int &fail = testing::acl_restore_failures(); fail > 0) {
+      --fail;
+      LOG_ERROR("Injected staging ACL clear failure on %s", path_utf8.c_str());
+      return false;
+    }
+    acl_t empty = ::acl_init(0);
+    if (empty == nullptr) {
+      return false;
+    }
+    const int rc = ::acl_set_fd_np(fd, empty, ACL_TYPE_EXTENDED);
+    const int err = errno;
+    ::acl_free(empty);
+    if (rc != 0) {
+      LOG_ERROR("Failed to clear inherited staging ACL on %s: %s",
+                path_utf8.c_str(), std::strerror(err));
+      return false;
+    }
+    errno = 0;
+    acl_t verify = ::acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
+    if (verify != nullptr) {
+      ::acl_free(verify);
+      LOG_ERROR("Staging path %s still retains extended ACL after clearing",
+                path_utf8.c_str());
+      return false;
+    }
+    if (errno != 0 && errno != ENOENT && errno != ENOTSUP &&
+        errno != EOPNOTSUPP) {
+      LOG_ERROR("Failed to verify cleared staging ACL on %s: %s",
+                path_utf8.c_str(), std::strerror(errno));
+      return false;
+    }
+  } else if (errno != 0 && errno != ENOENT && errno != ENOTSUP &&
+             errno != EOPNOTSUPP) {
+    LOG_ERROR("Failed to inspect staging ACL on %s: %s", path_utf8.c_str(),
+              std::strerror(errno));
+    return false;
+  }
+#else
+  (void)fd;
+  (void)path_utf8;
+  (void)is_directory;
+#endif
+  return true;
+}
+
+bool RestrictStagingDirectoryPermissions(const std::string &dir_utf8) {
+  const int dir_fd =
+      ::open(dir_utf8.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dir_fd < 0) {
+    LOG_ERROR("Failed to open staging directory %s to restrict permissions: %s",
+              dir_utf8.c_str(), std::strerror(errno));
+    return false;
+  }
+  AILEGO_DEFER([&] { ::close(dir_fd); });
+  if (!ClearAndVerifyNoStagingAcl(dir_fd, dir_utf8, /*is_directory=*/true)) {
+    return false;
+  }
+  struct stat st {};
+  if (::fstat(dir_fd, &st) != 0) {
+    LOG_ERROR("Failed to stat staging directory %s: %s", dir_utf8.c_str(),
+              std::strerror(errno));
+    return false;
+  }
+  const mode_t desired = (st.st_mode & S_ISGID) | S_IRWXU;
+  if ((st.st_mode & 0777) != S_IRWXU && ::fchmod(dir_fd, desired) != 0) {
+    LOG_ERROR("Failed to enforce 0700 on staging directory %s: %s",
+              dir_utf8.c_str(), std::strerror(errno));
+    return false;
+  }
+  if (::fstat(dir_fd, &st) != 0 || (st.st_mode & 0777) != S_IRWXU) {
+    LOG_ERROR("Staging directory %s effective mode (0%04o) is not 0700",
+              dir_utf8.c_str(), static_cast<unsigned>(st.st_mode & 0777));
+    return false;
+  }
+  return true;
+}
+#endif
+
 int PrecreateRestrictedStagingFile(const std::string &staging_utf8) {
   ailego::File file;
   if (!file.create_exclusive(staging_utf8.c_str())) {
@@ -492,14 +621,32 @@ int PrecreateRestrictedStagingFile(const std::string &staging_utf8) {
     return core::IndexError_CreateFile;
   }
 #if !defined(_WIN32) && !defined(_WIN64)
-  // Ensure 0600 on the exclusive fd regardless of process umask (e.g. 0200).
+  // Clear any inherited ACL and enforce 0600 on the exclusive fd before any
+  // index bytes are written, then verify the effective mode.
+  const bool acl_ok = ClearAndVerifyNoStagingAcl(
+      file.native_handle(), staging_utf8, /*is_directory=*/false);
+  if (!acl_ok) {
+    file.close();
+    return core::IndexError_CreateFile;
+  }
   const bool chmod_ok =
       (::fchmod(file.native_handle(), S_IRUSR | S_IWUSR) == 0);
   const int chmod_err = errno;
+  struct stat verify_st {};
+  const bool stat_ok =
+      chmod_ok && (::fstat(file.native_handle(), &verify_st) == 0);
+  const int stat_err = errno;
   file.close();
   if (!chmod_ok) {
     LOG_ERROR("Failed to set 0600 permissions on staged file %s: %s",
               staging_utf8.c_str(), std::strerror(chmod_err));
+    return core::IndexError_CreateFile;
+  }
+  if (!stat_ok || (verify_st.st_mode & 0777) != (S_IRUSR | S_IWUSR)) {
+    LOG_ERROR("Staged file %s effective mode (0%04o) is not 0600: %s",
+              staging_utf8.c_str(),
+              static_cast<unsigned>(verify_st.st_mode & 0777),
+              stat_ok ? "mode mismatch" : std::strerror(stat_err));
     return core::IndexError_CreateFile;
   }
 #else
@@ -536,12 +683,69 @@ bool PrepareRestrictedStagingTarget(
     }
     return false;
   }
+#if !defined(_WIN32) && !defined(_WIN64)
+  const std::string staging_dir_utf8 = ailego::FileHelper::PathToUtf8(
+      ailego::FileHelper::PathFromUtf8(candidate->path()).parent_path());
+  if (!RestrictStagingDirectoryPermissions(staging_dir_utf8)) {
+    // Release now so the empty private directory is cleaned up immediately.
+    candidate.reset();
+    return false;
+  }
+#endif
   if (PrecreateRestrictedStagingFile(candidate->path()) != 0) {
     // Release now so the empty private directory is cleaned up immediately.
     candidate.reset();
     return false;
   }
   *out_staged = std::move(candidate);
+  return true;
+}
+
+bool QueryStagedFileSize(const ailego::File &staged_file,
+                         const std::string &staged_utf8, uint64_t *out_size) {
+  *out_size = 0;
+  if (int &fail = testing::staged_size_query_failures(); fail > 0) {
+    --fail;
+    LOG_ERROR("Injected staged file size query failure on %s",
+              staged_utf8.c_str());
+    return false;
+  }
+  uint64_t size = 0;
+#if !defined(_WIN32) && !defined(_WIN64)
+  struct stat st {};
+  if (::fstat(staged_file.native_handle(), &st) != 0) {
+    LOG_ERROR("Failed to stat staged index %s: %s", staged_utf8.c_str(),
+              std::strerror(errno));
+    return false;
+  }
+  if (!S_ISREG(st.st_mode) || st.st_size <= 0) {
+    LOG_ERROR("Staged index %s is not a non-empty regular file (size=%lld)",
+              staged_utf8.c_str(), static_cast<long long>(st.st_size));
+    return false;
+  }
+  size = static_cast<uint64_t>(st.st_size);
+#else
+  LARGE_INTEGER li{};
+  if (::GetFileType(staged_file.native_handle()) != FILE_TYPE_DISK ||
+      !::GetFileSizeEx(staged_file.native_handle(), &li) || li.QuadPart <= 0) {
+    LOG_ERROR("Failed to query staged index size for %s: %s",
+              staged_utf8.c_str(),
+              ailego::FileHelper::GetLastErrorString().c_str());
+    return false;
+  }
+  size = static_cast<uint64_t>(li.QuadPart);
+#endif
+  constexpr uint64_t kMinPackagedIndexBytes =
+      sizeof(core::IndexFormat::MetaHeader) +
+      sizeof(core::IndexFormat::MetaFooter);
+  if (size < kMinPackagedIndexBytes) {
+    LOG_ERROR("Staged index %s is shorter than minimum package header/footer "
+              "(%llu < %llu)",
+              staged_utf8.c_str(), static_cast<unsigned long long>(size),
+              static_cast<unsigned long long>(kMinPackagedIndexBytes));
+    return false;
+  }
+  *out_size = size;
   return true;
 }
 
@@ -557,7 +761,10 @@ int CopyStagedFileToTargetInPlace(
               ailego::FileHelper::GetLastErrorString().c_str());
     return core::IndexError_ReadData;
   }
-  const size_t expected_size = staged_file.size();
+  uint64_t expected_size = 0;
+  if (!QueryStagedFileSize(staged_file, staged_utf8, &expected_size)) {
+    return core::IndexError_ReadData;
+  }
 
   // Open target without truncation and verify regular file + exact identity on
   // the same handle before crossing the truncation boundary.
@@ -578,21 +785,27 @@ int CopyStagedFileToTargetInPlace(
   target_file.reset();
 
   char buf[8192];
-  size_t total_copied = 0;
+  uint64_t total_copied = 0;
   while (total_copied < expected_size) {
-    const size_t want = (std::min)(sizeof(buf), expected_size - total_copied);
+    const size_t want = static_cast<size_t>(
+        (std::min)(static_cast<uint64_t>(sizeof(buf)),
+                   expected_size - total_copied));
     const size_t got = staged_file.read(buf, want);
     if (got == 0) {
-      LOG_ERROR("Short read from staged index %s (%zu/%zu)",
-                staged_utf8.c_str(), total_copied, expected_size);
+      LOG_ERROR("Short read from staged index %s (%llu/%llu)",
+                staged_utf8.c_str(),
+                static_cast<unsigned long long>(total_copied),
+                static_cast<unsigned long long>(expected_size));
       return core::IndexError_ReadData;
     }
     size_t written = 0;
     while (written < got) {
       const size_t chunk = target_file.write(buf + written, got - written);
       if (chunk == 0) {
-        LOG_ERROR("Short write copying staged index to %s (%zu/%zu)",
-                  dest_utf8.c_str(), total_copied + written, expected_size);
+        LOG_ERROR("Short write copying staged index to %s (%llu/%llu)",
+                  dest_utf8.c_str(),
+                  static_cast<unsigned long long>(total_copied + written),
+                  static_cast<unsigned long long>(expected_size));
         return core::IndexError_WriteData;
       }
       written += chunk;
