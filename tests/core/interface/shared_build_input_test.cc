@@ -229,10 +229,10 @@ TEST_F(SharedBuildInputTest, BufferedInputOrdersSparseKeysAndKeepsLatestValue) {
 TEST_F(SharedBuildInputTest,
        FailedMergeRetainsAcceptedInputUntilRetryPublishes) {
   using namespace core_interface;
-  constexpr uint32_t kDimension = 64;
-  constexpr uint32_t kSourceCount = 8;
-  constexpr uint32_t kDirectId = 100;
-  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  static constexpr uint32_t kDimension = 64;
+  static constexpr uint32_t kSourceCount = 8;
+  static constexpr uint32_t kDirectId = 100;
+  static constexpr auto bp = StorageOptions::StorageType::kBufferPool;
 
   auto source_param = FlatIndexParamBuilder()
                           .with_metric_type(MetricType::kL2sq)
@@ -375,8 +375,8 @@ TEST_F(SharedBuildInputTest, TemporaryScratchIsDiscardedWithoutPublishing) {
 
 TEST_F(SharedBuildInputTest, ClosingAfterChangingDirectoryDiscardsInput) {
   using namespace core_interface;
-  constexpr uint32_t kDimension = 64;
-  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  static constexpr uint32_t kDimension = 64;
+  static constexpr auto bp = StorageOptions::StorageType::kBufferPool;
   const auto input_directory = directory_ / "input";
   const auto other_directory = directory_ / "other";
   ASSERT_TRUE(std::filesystem::create_directory(input_directory));
@@ -415,9 +415,9 @@ TEST_F(SharedBuildInputTest, ClosingAfterChangingDirectoryDiscardsInput) {
 TEST_F(SharedBuildInputTest, BuildOverwritesFileInReadOnlyDirectory) {
   using namespace core_interface;
   namespace fs = std::filesystem;
-  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
-  constexpr uint32_t kDimension = 64;
-  constexpr uint32_t kCount = 64;
+  static constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  static constexpr uint32_t kDimension = 64;
+  static constexpr uint32_t kCount = 64;
   const auto output_directory = directory_ / "output";
   const auto scratch_directory = fs::absolute(directory_ / "scratch");
   ASSERT_TRUE(fs::create_directory(output_directory));
@@ -578,7 +578,7 @@ TEST_F(SharedBuildInputTest, BuildOverwritesFileInReadOnlyDirectory) {
 TEST_F(SharedBuildInputTest, ClosingAfterRenamingOutputParentDiscardsInput) {
   using namespace core_interface;
   namespace fs = std::filesystem;
-  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  static constexpr auto bp = StorageOptions::StorageType::kBufferPool;
   const auto input_directory = directory_ / "input";
   const auto moved_directory = directory_ / "moved";
   ASSERT_TRUE(fs::create_directory(input_directory));
@@ -646,9 +646,9 @@ TEST_F(SharedBuildInputTest, DiskAnnMergeIgnoresEarlierDirectInputReadError) {
     }
   };
 
-  constexpr uint32_t kDimension = 64;
-  constexpr uint32_t kSourceCount = 32;
-  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  static constexpr uint32_t kDimension = 64;
+  static constexpr uint32_t kSourceCount = 32;
+  static constexpr auto bp = StorageOptions::StorageType::kBufferPool;
   const auto flat_param = FlatIndexParamBuilder()
                               .with_metric_type(MetricType::kL2sq)
                               .with_data_type(DataType::DT_FP32)
@@ -723,8 +723,8 @@ TEST_F(SharedBuildInputTest, FailedScratchAdmissionCleansUpBeforeRetry) {
 TEST_F(SharedBuildInputTest, FailedMergePreservesPendingBuiltResult) {
   using namespace core_interface;
   namespace fs = std::filesystem;
-  constexpr uint32_t kDimension = 64;
-  constexpr uint32_t kCount = 64;
+  static constexpr uint32_t kDimension = 64;
+  static constexpr uint32_t kCount = 64;
   std::vector<BaseIndexParam::Pointer> params{
       IVFIndexParamBuilder()
           .with_data_type(DataType::DT_FP32)
@@ -784,8 +784,8 @@ TEST_F(SharedBuildInputTest, FailedMergePreservesPendingBuiltResult) {
 
 TEST_F(SharedBuildInputTest, ConcurrentAddAndCountFlushAreSynchronized) {
   using namespace core_interface;
-  constexpr uint32_t kDimension = 32;
-  constexpr uint32_t kCount = 256;
+  static constexpr uint32_t kDimension = 32;
+  static constexpr uint32_t kCount = 256;
   const auto param = IVFIndexParamBuilder()
                          .with_data_type(DataType::DT_FP32)
                          .with_metric_type(MetricType::kL2sq)
@@ -859,9 +859,9 @@ TEST_F(SharedBuildInputTest, InvalidNonPermissionPathDoesNotFallbackToTempDir) {
 #if RABITQ_SUPPORTED
 TEST_F(SharedBuildInputTest, IvfRabitqReopenTrainedIndexSwitchesTarget) {
   using namespace core_interface;
-  constexpr uint32_t kDimension = 64;
-  constexpr uint32_t kFirstCount = 32;
-  constexpr uint32_t kSecondCount = 48;
+  static constexpr uint32_t kDimension = 64;
+  static constexpr uint32_t kFirstCount = 32;
+  static constexpr uint32_t kSecondCount = 48;
   const auto param = IVFRabitqIndexParamBuilder()
                          .with_data_type(DataType::DT_FP32)
                          .with_metric_type(MetricType::kL2sq)
@@ -907,9 +907,9 @@ TEST_F(SharedBuildInputTest, IvfRabitqReopenTrainedIndexSwitchesTarget) {
 TEST_F(SharedBuildInputTest, DeepDirectoryRelativePathBuildsAndCleansUp) {
   using namespace core_interface;
   namespace fs = std::filesystem;
-  constexpr uint32_t kDimension = 64;
-  constexpr uint32_t kCount = 64;
-  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  static constexpr uint32_t kDimension = 64;
+  static constexpr uint32_t kCount = 64;
+  static constexpr auto bp = StorageOptions::StorageType::kBufferPool;
 
   const int original_cwd_fd = ::open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   ASSERT_NE(-1, original_cwd_fd);
@@ -1007,8 +1007,8 @@ TEST_F(SharedBuildInputTest, DeepDirectoryRelativePathBuildsAndCleansUp) {
 TEST_F(SharedBuildInputTest, CloseRetriesFailedEarlyFileAndDirectoryUnlinks) {
   using namespace core_interface;
   namespace fs = std::filesystem;
-  constexpr uint32_t kDimension = 32;
-  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  static constexpr uint32_t kDimension = 32;
+  static constexpr auto bp = StorageOptions::StorageType::kBufferPool;
 
   struct HookState {
     bool fail_file_unlink{false};
@@ -1100,8 +1100,8 @@ TEST_F(SharedBuildInputTest,
        DiskAnnMergeDumpFallsBackToSequentialIteratorUnderLowBudget) {
   using namespace core_interface;
   namespace fs = std::filesystem;
-  constexpr uint32_t kDimension = 16;
-  constexpr uint32_t kCount = 2048;
+  static constexpr uint32_t kDimension = 16;
+  static constexpr uint32_t kCount = 2048;
 
   const auto flat_param = FlatIndexParamBuilder()
                               .with_data_type(DataType::DT_FP32)
@@ -1152,7 +1152,7 @@ TEST_F(SharedBuildInputTest,
   // Leave 8 KiB of BP budget: too small for the 16 KiB ordinal key map,
   // forcing DiskAnnBuilderEntity::dump to fall back to sequential iteration.
   auto &pool = ailego::MemoryLimitPool::get_instance();
-  constexpr size_t kRemaining = 8UL << 10;
+  static constexpr size_t kRemaining = 8UL << 10;
   ASSERT_GT(pool.capacity(), pool.used() + kRemaining);
   ailego::MemoryReservation filler;
   ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - kRemaining));
@@ -1186,9 +1186,9 @@ TEST_F(SharedBuildInputTest,
        DeferredMergeDumpRetryPreservesOriginalKeysAndValues) {
   using namespace core_interface;
   namespace fs = std::filesystem;
-  constexpr uint32_t kDimension = 32;
-  constexpr uint32_t kCount = 48;
-  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  static constexpr uint32_t kDimension = 32;
+  static constexpr uint32_t kCount = 48;
+  static constexpr auto bp = StorageOptions::StorageType::kBufferPool;
 
   const auto flat_param = FlatIndexParamBuilder()
                               .with_data_type(DataType::DT_FP32)
@@ -1265,9 +1265,9 @@ TEST_F(SharedBuildInputTest,
        DeferredMergeDumpRejectsClosedReopenedOrMutatedSource) {
   using namespace core_interface;
   namespace fs = std::filesystem;
-  constexpr uint32_t kDimension = 32;
-  constexpr uint32_t kCount = 48;
-  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  static constexpr uint32_t kDimension = 32;
+  static constexpr uint32_t kCount = 48;
+  static constexpr auto bp = StorageOptions::StorageType::kBufferPool;
 
   const auto flat_param = FlatIndexParamBuilder()
                               .with_data_type(DataType::DT_FP32)
@@ -1390,7 +1390,7 @@ TEST_F(SharedBuildInputTest,
     }
   } reset_guard;
 
-  constexpr size_t kDimension = 64;
+  static constexpr size_t kDimension = 64;
   auto fetch_first = [](const Index::Pointer &index, float *value) -> int {
     VectorDataBuffer buffer;
     int ret = index->fetch(0, &buffer);
@@ -1628,8 +1628,8 @@ TEST_F(SharedBuildInputTest,
     }
   } reset_guard;
 
-  constexpr size_t kDimension = 8;
-  constexpr uint32_t kIvfCount = 32;
+  static constexpr size_t kDimension = 8;
+  static constexpr uint32_t kIvfCount = 32;
   const auto bp = StorageOptions::StorageType::kBufferPool;
 
   auto verify_vectors = [&](const Index::Pointer &index, uint32_t count) {
@@ -1712,7 +1712,7 @@ TEST_F(SharedBuildInputTest,
   // train() succeeds and publishes matching keys and vectors.
 #if DISKANN_SUPPORTED
   {
-    constexpr uint32_t kDiskAnnCount = 2048;
+    static constexpr uint32_t kDiskAnnCount = 2048;
     auto flat_param = FlatIndexParamBuilder()
                           .with_data_type(DataType::DT_FP32)
                           .with_metric_type(MetricType::kL2sq)
@@ -1760,7 +1760,7 @@ TEST_F(SharedBuildInputTest,
     ASSERT_TRUE(fs::remove(target_path));
     {
       auto &pool = ailego::MemoryLimitPool::get_instance();
-      constexpr size_t kLeaveBytes = 8UL << 10;
+      static constexpr size_t kLeaveBytes = 8UL << 10;
       ASSERT_GT(pool.capacity(), pool.used() + kLeaveBytes);
       ailego::MemoryReservation filler;
       ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - kLeaveBytes));
@@ -1892,8 +1892,8 @@ TEST_P(IvfTurboPqNoMemoryTest, PropagatesNoMemoryAndRetriesOnSameTarget) {
 
   const bool fast_scan = std::get<0>(GetParam());
   const bool fail_create = std::get<1>(GetParam());
-  constexpr size_t kDimension = 16;
-  constexpr uint32_t kCount = 64;
+  static constexpr size_t kDimension = 16;
+  static constexpr uint32_t kCount = 64;
   const auto bp = StorageOptions::StorageType::kBufferPool;
 
   auto make_row = [](uint32_t id) {
@@ -2016,10 +2016,10 @@ TEST_F(SharedBuildInputTest,
        PublishCommitsDumpedStageWithoutResettingBuilderBeforeReopen) {
   using namespace core_interface;
   namespace fs = std::filesystem;
-  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
-  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
-  constexpr size_t kDimension = 16;
-  constexpr uint32_t kCount = 32;
+  static constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  static constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  static constexpr size_t kDimension = 16;
+  static constexpr uint32_t kCount = 32;
 
   class FailingOpenStorage : public core::IndexStorage {
    public:
@@ -2239,13 +2239,13 @@ TEST_F(SharedBuildInputTest,
        OverwritePreservesXattrHardLinksParamsAndDanglingSymlinkRetries) {
   using namespace core_interface;
   namespace fs = std::filesystem;
-  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
-  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
-  constexpr size_t kDimension = 16;
-  constexpr uint32_t kOldCount = 16;
-  constexpr uint32_t kNewCount = 32;
-  constexpr uint32_t kIvfNList = 3;
-  constexpr uint32_t kIvfNIters = 17;
+  static constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  static constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  static constexpr size_t kDimension = 16;
+  static constexpr uint32_t kOldCount = 16;
+  static constexpr uint32_t kNewCount = 32;
+  static constexpr uint32_t kIvfNList = 3;
+  static constexpr uint32_t kIvfNIters = 17;
   const fs::perms mode_0600 = fs::perms::owner_read | fs::perms::owner_write;
 
   struct FaultGuard {
@@ -2344,7 +2344,7 @@ TEST_F(SharedBuildInputTest,
       ASSERT_TRUE(old_id.valid);
 
 #if defined(__APPLE__) || defined(__linux__)
-      constexpr const char *kXattrName = "user.zvec.test_tag";
+      static constexpr const char *kXattrName = "user.zvec.test_tag";
       const std::string kXattrVal = "preserved-xattr-value";
 #if defined(__APPLE__)
       const int set_ret = ::setxattr(target_utf8.c_str(), kXattrName,
@@ -2523,8 +2523,8 @@ TEST_F(SharedBuildInputTest,
        FlatReopenAllocationFailurePreservesLiveStorageAndAllowsFlushAndClose) {
   using namespace core_interface;
   namespace fs = std::filesystem;
-  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
-  constexpr size_t kDimension = 16;
+  static constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  static constexpr size_t kDimension = 16;
 
   auto make_row = [](uint32_t id, float base) {
     std::array<float, kDimension> row;
@@ -2614,16 +2614,16 @@ TEST_F(SharedBuildInputTest,
 TEST_F(SharedBuildInputTest,
        IvfBufferPoolMergeNonConsecutiveKeysHonorsKeyTableBudget) {
   using namespace core_interface;
-  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
-  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
-  constexpr size_t kDimension = 4;
-  constexpr uint32_t kCount = 32768;
+  static constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  static constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  static constexpr size_t kDimension = 4;
+  static constexpr uint32_t kCount = 32768;
   // 32768 non-consecutive uint32_t keys need 128 KiB (120 KiB when 1/16 rows
   // are filtered). 96 KiB must reject sparse cases with NoMemory rather than
   // bypassing MemoryLimitPool into retain_stable_data(), while 192 KiB fits
   // the budgeted ordinal key table and succeeds without stable fallback.
-  constexpr size_t kTightBudget = 96UL << 10;
-  constexpr size_t kFittingBudget = 192UL << 10;
+  static constexpr size_t kTightBudget = 96UL << 10;
+  static constexpr size_t kFittingBudget = 192UL << 10;
 
   auto make_row = [](uint32_t i) {
     std::array<float, kDimension> row;
@@ -2775,7 +2775,7 @@ TEST_F(SharedBuildInputTest,
        FlatAndHnswSameFileReopenFlushesAndPreservesAcceptedVectors) {
   using namespace core_interface;
   namespace fs = std::filesystem;
-  constexpr size_t kDimension = 4;
+  static constexpr size_t kDimension = 4;
   const std::array<float, kDimension> row0 = {1.0F, 2.0F, 3.0F, 4.0F};
   const std::array<float, kDimension> row1 = {5.0F, 6.0F, 7.0F, 8.0F};
   const std::string expected0(reinterpret_cast<const char *>(row0.data()),
@@ -2882,8 +2882,8 @@ TEST_F(SharedBuildInputTest,
 TEST_F(SharedBuildInputTest,
        HnswRabitqDocCountBeforeOpenAndAfterCloseReturnsZero) {
   using namespace core_interface;
-  constexpr size_t kDimension = 64;
-  constexpr uint32_t kSeedCount = 16;
+  static constexpr size_t kDimension = 64;
+  static constexpr uint32_t kSeedCount = 16;
 
   auto flat_param = FlatIndexParamBuilder()
                         .with_data_type(DataType::DT_FP32)
@@ -2954,7 +2954,7 @@ TEST_F(SharedBuildInputTest,
 TEST_F(SharedBuildInputTest,
        BufferedInputPrivateTempDescriptorsSetCloseOnExec) {
   using namespace core_interface;
-  constexpr size_t kDimension = 16;
+  static constexpr size_t kDimension = 16;
 
   auto list_open_fds = []() {
     std::vector<int> fds;
@@ -3008,7 +3008,7 @@ TEST_F(SharedBuildInputTest,
        HnswFirstOpenPathAllocationFailureLeavesIndexClosedAndRetryable) {
   using namespace core_interface;
   namespace fs = std::filesystem;
-  constexpr size_t kDimension = 4;
+  static constexpr size_t kDimension = 4;
   const std::array<float, kDimension> row0 = {3.0F, 4.0F, 5.0F, 6.0F};
   const std::string expected0(reinterpret_cast<const char *>(row0.data()),
                               sizeof(row0));
@@ -3076,15 +3076,15 @@ TEST_F(
     IvfFailedPublishReleasesKeyTableForReplacementMergeAndRetainsAOnBFailure) {
   using namespace core_interface;
   namespace fs = std::filesystem;
-  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
-  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
-  constexpr size_t kDimension = 4;
-  constexpr uint32_t kCount = 32768;
+  static constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  static constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  static constexpr size_t kDimension = 4;
+  static constexpr uint32_t kCount = 32768;
   // 32,768 sparse uint32_t keys need 128 KiB for keys32. Under 192 KiB free
   // budget, A and B cannot coexist, so A must release its key table when its
   // publish fails so B succeeds on the first attempt.
-  constexpr size_t kBudget192KiB = 192UL << 10;
-  constexpr size_t kTooTightForB = 96UL << 10;
+  static constexpr size_t kBudget192KiB = 192UL << 10;
+  static constexpr size_t kTooTightForB = 96UL << 10;
 
   auto make_row = [](uint32_t id, float base) {
     std::array<float, kDimension> row;
@@ -3262,12 +3262,12 @@ TEST_F(
     ExistingTargetOverwriteRespectsMemoryBudgetAndPreservesTargetOnNoMemory) {
   using namespace core_interface;
   namespace fs = std::filesystem;
-  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
-  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
-  constexpr uint32_t kDim = 64;  // 256 bytes / vector
-  constexpr uint32_t kOldCount = 16;
-  constexpr uint32_t kNewCount = 512;         // 128 KB raw vector payload
-  constexpr size_t kTightBudget = 64 * 1024;  // < 128 KB payload
+  static constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  static constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  static constexpr uint32_t kDim = 64;  // 256 bytes / vector
+  static constexpr uint32_t kOldCount = 16;
+  static constexpr uint32_t kNewCount = 512;  // 128 KB raw vector payload
+  static constexpr size_t kTightBudget = 64 * 1024;  // < 128 KB payload
 
   auto make_row = [](uint32_t id, float base) {
     std::array<float, kDim> row;
@@ -3484,10 +3484,10 @@ TEST_F(SharedBuildInputTest,
        NewTargetDumpFailureDoesNotUnlinkConcurrentlySwappedFile) {
   using namespace core_interface;
   namespace fs = std::filesystem;
-  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
-  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
-  constexpr uint32_t kDim = 16;
-  constexpr uint32_t kCount = 48;
+  static constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  static constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  static constexpr uint32_t kDim = 16;
+  static constexpr uint32_t kCount = 48;
 
   struct FaultGuard {
     ~FaultGuard() {
@@ -3656,12 +3656,13 @@ TEST_F(SharedBuildInputTest,
        IvfMmapBuildAndNonConsecutiveMergeSucceedUnderLowPoolBudget) {
   using namespace core_interface;
   namespace fs = std::filesystem;
-  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
-  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
-  constexpr size_t kDim = 8;
-  constexpr size_t kLowPoolRemaining = 6UL << 10;  // 6 KiB in 64 MiB pool.
-  constexpr uint32_t kDirectCount = 512;
-  constexpr uint32_t kMergeCount = 4096;
+  static constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  static constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  static constexpr size_t kDim = 8;
+  static constexpr size_t kLowPoolRemaining = 6UL
+                                              << 10;  // 6 KiB in 64 MiB pool.
+  static constexpr uint32_t kDirectCount = 512;
+  static constexpr uint32_t kMergeCount = 4096;
 
   auto make_row = [](uint32_t id, float base) {
     std::array<float, kDim> row;

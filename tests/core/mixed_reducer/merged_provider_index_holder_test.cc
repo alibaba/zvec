@@ -2064,7 +2064,7 @@ TEST(MergedProviderIndexHolderTest,
 
   // 2. 128 kept rows spread across 2.62M rows.
   {
-    constexpr uint64_t kStride = kTotalCount / 128;
+    static constexpr uint64_t kStride = kTotalCount / 128;
     std::vector<uint64_t> keys;
     for (uint64_t i = 0; i < 128; ++i) keys.push_back(i * kStride);
     subcases.push_back({"spread_128",
@@ -2075,7 +2075,7 @@ TEST(MergedProviderIndexHolderTest,
   // 3. 513 kept rows spread across all 160 chunks of 2.62M rows under 5,000 B:
   //    would have exceeded 5,000 B when a per-chunk directory doubled 32 -> 64.
   {
-    constexpr uint64_t kStride = kTotalCount / 513;
+    static constexpr uint64_t kStride = kTotalCount / 513;
     std::vector<uint64_t> keys;
     for (uint64_t i = 0; i < 513; ++i) keys.push_back(i * kStride);
     subcases.push_back(
