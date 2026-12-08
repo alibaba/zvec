@@ -851,15 +851,25 @@ TEST_F(FlatSearcherBudgetTest,
       ASSERT_NE(nullptr, mmap_ctx);
       ASSERT_NE(nullptr, bp_ctx);
 
-      // 1. Batch unfiltered full scan (exercises batch_search_row_nofilter).
+      // 1. Single & batch unfiltered full scan (exercises search_*_nofilter
+      //    and batch_search_*_nofilter).
       mmap_ctx->set_topk(kRows);
       bp_ctx->set_topk(kRows);
       mmap_ctx->set_filter(nullptr);
       bp_ctx->set_filter(nullptr);
+      key_fetches->store(0);
+      ASSERT_EQ(0, mmap_searcher->search_impl(queries.data(), qmeta, mmap_ctx));
+      ASSERT_EQ(0, bp_searcher->search_impl(queries.data(), qmeta, bp_ctx));
+      EXPECT_EQ(kExpectedBatches, key_fetches->load());
+      ASSERT_EQ(kRows, bp_ctx->result().size());
+      expect_results_equal(mmap_ctx->result(), bp_ctx->result());
+
+      key_fetches->store(0);
       ASSERT_EQ(0, mmap_searcher->search_impl(queries.data(), qmeta,
                                               kBatchQueries, mmap_ctx));
       ASSERT_EQ(0, bp_searcher->search_impl(queries.data(), qmeta,
                                             kBatchQueries, bp_ctx));
+      EXPECT_EQ(kExpectedBatches, key_fetches->load());
       for (size_t q = 0; q < kBatchQueries; ++q) {
         ASSERT_EQ(kRows, bp_ctx->result(q).size());
         expect_results_equal(mmap_ctx->result(q), bp_ctx->result(q));
@@ -882,7 +892,8 @@ TEST_F(FlatSearcherBudgetTest,
         EXPECT_TRUE(bp_ctx->result(q).empty());
       }
 
-      // 3. Batch filtered full scan with selective filter.
+      // 3. Batch filtered full scan with selective filter (both row-major and
+      //    column-major keep keys from the scan without post-scan re-reads).
       auto keep_mod11 = [](uint64_t key) {
         return ((key - kFirstKey) / 3) % 11 != 0;
       };
@@ -895,19 +906,39 @@ TEST_F(FlatSearcherBudgetTest,
                                               kBatchQueries, mmap_ctx));
       ASSERT_EQ(0, bp_searcher->search_impl(queries.data(), qmeta,
                                             kBatchQueries, bp_ctx));
-      if (column_major) {
-        // batch_search_column_filter resolves final result keys after scanning.
-        EXPECT_LE(key_fetches->load(),
-                  kExpectedBatches + kBatchQueries * bp_ctx->result(0).size());
-      } else {
-        EXPECT_EQ(kExpectedBatches, key_fetches->load());
-      }
+      EXPECT_EQ(kExpectedBatches, key_fetches->load());
       for (size_t q = 0; q < kBatchQueries; ++q) {
         expect_results_equal(mmap_ctx->result(q), bp_ctx->result(q));
       }
 
-      // 4. Single & batch top-k filtered scan (exercises search_row_topk<true>
-      //    and batch_search_row_topk<true> on row-major).
+      // 4. Single & batch top-k unfiltered and filtered scans (exercises
+      //    search_row_topk<Filter> and batch_search_row_topk<Filter>).
+      mmap_ctx->set_topk(kRows - 1);
+      bp_ctx->set_topk(kRows - 1);
+      mmap_ctx->set_filter(nullptr);
+      bp_ctx->set_filter(nullptr);
+      key_fetches->store(0);
+      ASSERT_EQ(0, mmap_searcher->search_impl(queries.data(), qmeta,
+                                              kBatchQueries, mmap_ctx));
+      ASSERT_EQ(0, bp_searcher->search_impl(queries.data(), qmeta,
+                                            kBatchQueries, bp_ctx));
+      EXPECT_EQ(kExpectedBatches, key_fetches->load());
+      for (size_t q = 0; q < kBatchQueries; ++q) {
+        expect_results_equal(mmap_ctx->result(q), bp_ctx->result(q));
+      }
+
+      mmap_ctx->set_filter(keep_mod11);
+      bp_ctx->set_filter(keep_mod11);
+      key_fetches->store(0);
+      ASSERT_EQ(0, mmap_searcher->search_impl(queries.data(), qmeta,
+                                              kBatchQueries, mmap_ctx));
+      ASSERT_EQ(0, bp_searcher->search_impl(queries.data(), qmeta,
+                                            kBatchQueries, bp_ctx));
+      EXPECT_LE(key_fetches->load(), 2 * kExpectedBatches - 1);
+      for (size_t q = 0; q < kBatchQueries; ++q) {
+        expect_results_equal(mmap_ctx->result(q), bp_ctx->result(q));
+      }
+
       constexpr size_t kTopK = 5;
       mmap_ctx->set_topk(kTopK);
       bp_ctx->set_topk(kTopK);
@@ -931,7 +962,7 @@ TEST_F(FlatSearcherBudgetTest,
       key_fetches->store(0);
       ASSERT_EQ(0, mmap_searcher->search_impl(queries.data(), qmeta, mmap_ctx));
       ASSERT_EQ(0, bp_searcher->search_impl(queries.data(), qmeta, bp_ctx));
-      EXPECT_LE(key_fetches->load(), kExpectedBatches + kTopK);
+      EXPECT_LE(key_fetches->load(), 2 * kExpectedBatches - 1);
       expect_results_equal(mmap_ctx->result(), bp_ctx->result());
 
       key_fetches->store(0);
@@ -939,13 +970,13 @@ TEST_F(FlatSearcherBudgetTest,
                                               kBatchQueries, mmap_ctx));
       ASSERT_EQ(0, bp_searcher->search_impl(queries.data(), qmeta,
                                             kBatchQueries, bp_ctx));
-      EXPECT_LE(key_fetches->load(), kExpectedBatches + kBatchQueries * kTopK);
+      EXPECT_LE(key_fetches->load(), 2 * kExpectedBatches - 1);
       for (size_t q = 0; q < kBatchQueries; ++q) {
         expect_results_equal(mmap_ctx->result(q), bp_ctx->result(q));
       }
 
       // 5. Group-by search (single and batch, exclude-all, filtered, and
-      //    unfiltered).
+      //    unfiltered; zero post-scan key reads).
       constexpr size_t kGroupNum = 4;
       constexpr size_t kGroupTopK = 3;
       auto group_fn = [](uint64_t key) {
@@ -983,8 +1014,7 @@ TEST_F(FlatSearcherBudgetTest,
         ASSERT_EQ(0,
                   mmap_searcher->search_impl(queries.data(), qmeta, mmap_ctx));
         ASSERT_EQ(0, bp_searcher->search_impl(queries.data(), qmeta, bp_ctx));
-        EXPECT_LE(key_fetches->load(),
-                  kExpectedBatches + kGroupNum * kGroupTopK);
+        EXPECT_EQ(kExpectedBatches, key_fetches->load());
         expect_groups_equal(mmap_ctx->group_result(), bp_ctx->group_result());
 
         key_fetches->store(0);
@@ -992,15 +1022,48 @@ TEST_F(FlatSearcherBudgetTest,
                                                 kBatchQueries, mmap_ctx));
         ASSERT_EQ(0, bp_searcher->search_impl(queries.data(), qmeta,
                                               kBatchQueries, bp_ctx));
-        EXPECT_LE(key_fetches->load(),
-                  kExpectedBatches + kBatchQueries * kGroupNum * kGroupTopK);
+        EXPECT_EQ(kExpectedBatches, key_fetches->load());
         for (size_t q = 0; q < kBatchQueries; ++q) {
           expect_groups_equal(mmap_ctx->group_result(q),
                               bp_ctx->group_result(q));
         }
       }
 
-      // 6. FlatSearcherProvider::Iterator sequential scan.
+      // 6. Group-by with PARAM_FLAT_USE_ID_MAP=false and fetch_vector=true
+      //    must not fall back to per-row lookup_id() binary searches.
+      {
+        auto no_map_searcher = IndexFactory::CreateSearcher("FlatSearcher");
+        ASSERT_NE(nullptr, no_map_searcher);
+        Params no_map_params;
+        no_map_params.set(PARAM_FLAT_USE_ID_MAP, false);
+        ASSERT_EQ(0, no_map_searcher->init(no_map_params));
+        key_fetches->store(0);
+        ASSERT_EQ(0, no_map_searcher->load(counting_storage, nullptr));
+        EXPECT_EQ(0U, key_fetches->load());
+
+        auto no_map_ctx = no_map_searcher->create_context();
+        ASSERT_NE(nullptr, no_map_ctx);
+        no_map_ctx->set_group_params(kGroupNum, kGroupTopK);
+        no_map_ctx->set_group_by(group_fn);
+        no_map_ctx->set_filter(keep_mod11);
+        no_map_ctx->set_fetch_vector(true);
+        key_fetches->store(0);
+        ASSERT_EQ(0, no_map_searcher->search_impl(queries.data(), qmeta,
+                                                  kBatchQueries, no_map_ctx));
+        EXPECT_EQ(kExpectedBatches, key_fetches->load());
+        for (size_t q = 0; q < kBatchQueries; ++q) {
+          expect_groups_equal(mmap_ctx->group_result(q),
+                              no_map_ctx->group_result(q));
+          for (const auto &g : no_map_ctx->group_result(q)) {
+            for (const auto &doc : g.docs()) {
+              EXPECT_NE(nullptr, doc.vector());
+            }
+          }
+        }
+        no_map_searcher->unload();
+      }
+
+      // 7. FlatSearcherProvider::Iterator sequential scan.
       auto provider = bp_searcher->create_provider();
       ASSERT_NE(nullptr, provider);
       auto iter = provider->create_iterator();
