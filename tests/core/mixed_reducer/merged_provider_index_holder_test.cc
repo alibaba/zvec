@@ -1957,77 +1957,88 @@ TEST(MergedProviderIndexHolderTest,
   EXPECT_EQ(1u, typed->fed_count());
 }
 
+class SyntheticRangeProvider final : public IndexProvider {
+ public:
+  explicit SyntheticRangeProvider(size_t count, float value_base = 0.0f,
+                                  bool constant_second = false)
+      : count_(count),
+        value_base_(value_base),
+        constant_second_(constant_second) {}
+
+  class Iter final : public IndexProvider::Iterator {
+   public:
+    Iter(size_t count, float value_base, bool constant_second)
+        : count_(count),
+          value_base_(value_base),
+          constant_second_(constant_second) {}
+    const void *data() const override {
+      row_[0] = value_base_ + static_cast<float>(pos_ + 1);
+      row_[1] = constant_second_ ? 1.0f : static_cast<float>((pos_ % 97) + 1);
+      return row_;
+    }
+    bool is_valid() const override {
+      return pos_ < count_;
+    }
+    uint64_t key() const override {
+      return static_cast<uint64_t>(pos_);
+    }
+    void next() override {
+      ++pos_;
+    }
+
+   private:
+    size_t count_{0};
+    float value_base_{0.0f};
+    bool constant_second_{false};
+    size_t pos_{0};
+    mutable float row_[kDimension]{};
+  };
+
+  IndexProvider::Iterator::Pointer create_iterator() override {
+    return std::make_unique<Iter>(count_, value_base_, constant_second_);
+  }
+  size_t count() const override {
+    return count_;
+  }
+  size_t dimension() const override {
+    return kDimension;
+  }
+  IndexMeta::DataType data_type() const override {
+    return IndexMeta::DataType::DT_FP32;
+  }
+  size_t element_size() const override {
+    return sizeof(float) * kDimension;
+  }
+  const void *get_vector(uint64_t key) const override {
+    if (key >= count_) return nullptr;
+    vec_[0] = value_base_ + static_cast<float>(key + 1);
+    vec_[1] = constant_second_ ? 1.0f : static_cast<float>((key % 97) + 1);
+    return vec_;
+  }
+  int get_vector(uint64_t, IndexStorage::MemoryBlock &) const override {
+    return IndexError_NotImplemented;
+  }
+  const std::string &owner_class() const override {
+    static const std::string kName = "SyntheticRangeProvider";
+    return kName;
+  }
+
+ private:
+  size_t count_{0};
+  float value_base_{0.0f};
+  bool constant_second_{false};
+  mutable float vec_[kDimension]{};
+};
+
 TEST(MergedProviderIndexHolderTest,
      HighFilterRateSkipsEmptyChunkEntriesAtMultiMillionScale) {
   static constexpr size_t kTotalCount = 2621440;  // 2.62M rows (80 chunks).
   static constexpr size_t kTightBudget = 5000;    // Tighter than 80/160 chunks.
 
-  class SyntheticProvider final : public IndexProvider {
-   public:
-    explicit SyntheticProvider(size_t count) : count_(count) {}
-
-    class Iter final : public IndexProvider::Iterator {
-     public:
-      explicit Iter(size_t count) : count_(count) {}
-      const void *data() const override {
-        row_[0] = static_cast<float>(pos_ + 1);
-        row_[1] = static_cast<float>((pos_ % 97) + 1);
-        return row_;
-      }
-      bool is_valid() const override {
-        return pos_ < count_;
-      }
-      uint64_t key() const override {
-        return pos_;
-      }
-      void next() override {
-        ++pos_;
-      }
-
-     private:
-      size_t count_{0};
-      size_t pos_{0};
-      mutable float row_[kDimension]{};
-    };
-
-    IndexProvider::Iterator::Pointer create_iterator() override {
-      return std::make_unique<Iter>(count_);
-    }
-    size_t count() const override {
-      return count_;
-    }
-    size_t dimension() const override {
-      return kDimension;
-    }
-    IndexMeta::DataType data_type() const override {
-      return IndexMeta::DataType::DT_FP32;
-    }
-    size_t element_size() const override {
-      return sizeof(float) * kDimension;
-    }
-    const void *get_vector(uint64_t key) const override {
-      if (key >= count_) return nullptr;
-      vec_[0] = static_cast<float>(key + 1);
-      vec_[1] = static_cast<float>((key % 97) + 1);
-      return vec_;
-    }
-    int get_vector(uint64_t, IndexStorage::MemoryBlock &) const override {
-      return IndexError_NotImplemented;
-    }
-    const std::string &owner_class() const override {
-      static const std::string kName = "SyntheticProvider";
-      return kName;
-    }
-
-   private:
-    size_t count_{0};
-    mutable float vec_[kDimension]{};
-  };
-
   auto lifetime = std::make_shared<ProviderLifetimeStats>();
   auto owner = std::make_shared<TestStreamer>(
       [](size_t) -> IndexProvider::Pointer {
-        return std::make_shared<SyntheticProvider>(kTotalCount);
+        return std::make_shared<SyntheticRangeProvider>(kTotalCount);
       },
       lifetime);
 
@@ -2174,68 +2185,6 @@ TEST(MergedProviderIndexHolderTest,
 
 TEST(MergedProviderIndexHolderTest,
      FilterBlockRepresentationsVerifyOrdinalReaderAndIterator) {
-  class RangeProvider final : public IndexProvider {
-   public:
-    explicit RangeProvider(size_t count) : count_(count) {}
-
-    class Iter final : public IndexProvider::Iterator {
-     public:
-      explicit Iter(size_t count) : count_(count) {}
-      const void *data() const override {
-        buf_[0] = static_cast<float>(pos_ + 1);
-        buf_[1] = static_cast<float>((pos_ % 97) + 1);
-        return buf_;
-      }
-      bool is_valid() const override {
-        return pos_ < count_;
-      }
-      uint64_t key() const override {
-        return static_cast<uint64_t>(pos_);
-      }
-      void next() override {
-        ++pos_;
-      }
-
-     private:
-      size_t count_{0};
-      size_t pos_{0};
-      mutable float buf_[kDimension]{};
-    };
-
-    IndexProvider::Iterator::Pointer create_iterator() override {
-      return std::make_unique<Iter>(count_);
-    }
-    size_t count() const override {
-      return count_;
-    }
-    size_t dimension() const override {
-      return kDimension;
-    }
-    IndexMeta::DataType data_type() const override {
-      return IndexMeta::DataType::DT_FP32;
-    }
-    size_t element_size() const override {
-      return sizeof(float) * kDimension;
-    }
-    const void *get_vector(uint64_t key) const override {
-      if (key >= count_) return nullptr;
-      vec_[0] = static_cast<float>(key + 1);
-      vec_[1] = static_cast<float>((key % 97) + 1);
-      return vec_;
-    }
-    int get_vector(uint64_t, IndexStorage::MemoryBlock &) const override {
-      return IndexError_NotImplemented;
-    }
-    const std::string &owner_class() const override {
-      static const std::string kName = "RangeProvider";
-      return kName;
-    }
-
-   private:
-    size_t count_{0};
-    mutable float vec_[kDimension]{};
-  };
-
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const size_t previous_capacity = pool.capacity();
   ASSERT_EQ(0, pool.init(64UL << 20));
@@ -2292,7 +2241,7 @@ TEST(MergedProviderIndexHolderTest,
     auto lifetime = std::make_shared<ProviderLifetimeStats>();
     auto owner = std::make_shared<TestStreamer>(
         [kPartialTotal](size_t) -> IndexProvider::Pointer {
-          return std::make_shared<RangeProvider>(kPartialTotal);
+          return std::make_shared<SyntheticRangeProvider>(kPartialTotal);
         },
         lifetime);
 
@@ -2433,7 +2382,7 @@ TEST(MergedProviderIndexHolderTest,
       auto lifetime = std::make_shared<ProviderLifetimeStats>();
       auto owner = std::make_shared<TestStreamer>(
           [total = rc.total](size_t) -> IndexProvider::Pointer {
-            return std::make_shared<RangeProvider>(total);
+            return std::make_shared<SyntheticRangeProvider>(total);
           },
           lifetime);
 
@@ -2484,7 +2433,7 @@ TEST(MergedProviderIndexHolderTest,
       auto lifetime = std::make_shared<ProviderLifetimeStats>();
       auto owner = std::make_shared<TestStreamer>(
           [](size_t) -> IndexProvider::Pointer {
-            return std::make_shared<RangeProvider>(16384u);
+            return std::make_shared<SyntheticRangeProvider>(16384u);
           },
           lifetime);
       ailego::MemoryReservation filler;
@@ -2503,66 +2452,6 @@ TEST(MergedProviderIndexHolderTest,
 
 TEST(MergedProviderIndexHolderTest,
      CommitPeakMatchesObservedPoolPeakByteForByte) {
-  class SimpleRangeProvider final : public IndexProvider {
-   public:
-    explicit SimpleRangeProvider(size_t count) : count_(count) {}
-    class Iter final : public IndexProvider::Iterator {
-     public:
-      explicit Iter(size_t count) : count_(count) {}
-      const void *data() const override {
-        buf_[0] = static_cast<float>(pos_ + 1);
-        buf_[1] = static_cast<float>((pos_ % 97) + 1);
-        return buf_;
-      }
-      bool is_valid() const override {
-        return pos_ < count_;
-      }
-      uint64_t key() const override {
-        return static_cast<uint64_t>(pos_);
-      }
-      void next() override {
-        ++pos_;
-      }
-
-     private:
-      size_t count_{0};
-      size_t pos_{0};
-      mutable float buf_[kDimension]{};
-    };
-    IndexProvider::Iterator::Pointer create_iterator() override {
-      return std::make_unique<Iter>(count_);
-    }
-    size_t count() const override {
-      return count_;
-    }
-    size_t dimension() const override {
-      return kDimension;
-    }
-    IndexMeta::DataType data_type() const override {
-      return IndexMeta::DataType::DT_FP32;
-    }
-    size_t element_size() const override {
-      return sizeof(float) * kDimension;
-    }
-    const void *get_vector(uint64_t key) const override {
-      if (key >= count_) return nullptr;
-      vec_[0] = static_cast<float>(key + 1);
-      vec_[1] = static_cast<float>((key % 97) + 1);
-      return vec_;
-    }
-    int get_vector(uint64_t, IndexStorage::MemoryBlock &) const override {
-      return IndexError_NotImplemented;
-    }
-    const std::string &owner_class() const override {
-      static const std::string kName = "SimpleRangeProvider";
-      return kName;
-    }
-
-   private:
-    size_t count_{0};
-    mutable float vec_[kDimension]{};
-  };
-
   struct CommitEvent {
     size_t est_peak{0};
     size_t actual_peak{0};
@@ -2623,7 +2512,7 @@ TEST(MergedProviderIndexHolderTest,
     auto lifetime = std::make_shared<ProviderLifetimeStats>();
     auto owner = std::make_shared<TestStreamer>(
         [total](size_t) -> IndexProvider::Pointer {
-          return std::make_shared<SimpleRangeProvider>(total);
+          return std::make_shared<SyntheticRangeProvider>(total);
         },
         lifetime);
     ailego::MemoryReservation filler;
@@ -2759,7 +2648,7 @@ TEST(MergedProviderIndexHolderTest,
     auto lifetime = std::make_shared<ProviderLifetimeStats>();
     auto owner = std::make_shared<TestStreamer>(
         [kTopDirTotal](size_t) -> IndexProvider::Pointer {
-          return std::make_shared<SimpleRangeProvider>(kTopDirTotal);
+          return std::make_shared<SyntheticRangeProvider>(kTopDirTotal);
         },
         lifetime);
     ailego::MemoryReservation last_chunk_filler;
@@ -2805,70 +2694,6 @@ TEST(MergedProviderIndexHolderTest,
 
 TEST(MergedProviderIndexHolderTest,
      RunSparseRankIndexThresholdAndCursorEquivalence) {
-  class OffsetRangeProvider final : public IndexProvider {
-   public:
-    OffsetRangeProvider(size_t count, float value_base)
-        : count_(count), value_base_(value_base) {}
-    class Iter final : public IndexProvider::Iterator {
-     public:
-      Iter(size_t count, float value_base)
-          : count_(count), value_base_(value_base) {}
-      const void *data() const override {
-        buf_[0] = value_base_ + static_cast<float>(pos_ + 1);
-        buf_[1] = static_cast<float>((pos_ % 97) + 1);
-        return buf_;
-      }
-      bool is_valid() const override {
-        return pos_ < count_;
-      }
-      uint64_t key() const override {
-        return static_cast<uint64_t>(pos_);
-      }
-      void next() override {
-        ++pos_;
-      }
-
-     private:
-      size_t count_{0};
-      float value_base_{0.0f};
-      size_t pos_{0};
-      mutable float buf_[kDimension]{};
-    };
-    IndexProvider::Iterator::Pointer create_iterator() override {
-      return std::make_unique<Iter>(count_, value_base_);
-    }
-    size_t count() const override {
-      return count_;
-    }
-    size_t dimension() const override {
-      return kDimension;
-    }
-    IndexMeta::DataType data_type() const override {
-      return IndexMeta::DataType::DT_FP32;
-    }
-    size_t element_size() const override {
-      return sizeof(float) * kDimension;
-    }
-    const void *get_vector(uint64_t key) const override {
-      if (key >= count_) return nullptr;
-      vec_[0] = value_base_ + static_cast<float>(key + 1);
-      vec_[1] = static_cast<float>((key % 97) + 1);
-      return vec_;
-    }
-    int get_vector(uint64_t, IndexStorage::MemoryBlock &) const override {
-      return IndexError_NotImplemented;
-    }
-    const std::string &owner_class() const override {
-      static const std::string kName = "OffsetRangeProvider";
-      return kName;
-    }
-
-   private:
-    size_t count_{0};
-    float value_base_{0.0f};
-    mutable float vec_[kDimension]{};
-  };
-
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const size_t previous_capacity = pool.capacity();
   ASSERT_EQ(0, pool.init(64UL << 20));
@@ -2886,7 +2711,7 @@ TEST(MergedProviderIndexHolderTest,
     auto lifetime = std::make_shared<ProviderLifetimeStats>();
     auto owner = std::make_shared<TestStreamer>(
         [kSmallRunRows](size_t) -> IndexProvider::Pointer {
-          return std::make_shared<OffsetRangeProvider>(kSmallRunRows, 0.0f);
+          return std::make_shared<SyntheticRangeProvider>(kSmallRunRows, 0.0f);
         },
         lifetime);
     MergedProviderIndexHolder holder(
@@ -2922,7 +2747,7 @@ TEST(MergedProviderIndexHolderTest,
     auto lifetime = std::make_shared<ProviderLifetimeStats>();
     auto owner = std::make_shared<TestStreamer>(
         [kManyRunRows](size_t) -> IndexProvider::Pointer {
-          return std::make_shared<OffsetRangeProvider>(kManyRunRows, 0.0f);
+          return std::make_shared<SyntheticRangeProvider>(kManyRunRows, 0.0f);
         },
         lifetime);
 
@@ -3034,12 +2859,12 @@ TEST(MergedProviderIndexHolderTest,
     auto lifetime = std::make_shared<ProviderLifetimeStats>();
     auto owner0 = std::make_shared<TestStreamer>(
         [kSrc0Rows](size_t) -> IndexProvider::Pointer {
-          return std::make_shared<OffsetRangeProvider>(kSrc0Rows, 100000.0f);
+          return std::make_shared<SyntheticRangeProvider>(kSrc0Rows, 100000.0f);
         },
         lifetime);
     auto owner1 = std::make_shared<TestStreamer>(
         [kSrc1Rows](size_t) -> IndexProvider::Pointer {
-          return std::make_shared<OffsetRangeProvider>(kSrc1Rows, 500000.0f);
+          return std::make_shared<SyntheticRangeProvider>(kSrc1Rows, 500000.0f);
         },
         lifetime);
 
@@ -3463,70 +3288,11 @@ TEST(MergedProviderIndexHolderTest,
       sparse64_keys.push_back(kMaxU32 + 1u + static_cast<uint64_t>(i) * 2u);
     }
 
-    class ConsecProvider final : public IndexProvider {
-     public:
-      explicit ConsecProvider(size_t count) : count_(count) {}
-      class Iter final : public IndexProvider::Iterator {
-       public:
-        explicit Iter(size_t count) : count_(count) {}
-        const void *data() const override {
-          buf_[0] = 10000.0f + static_cast<float>(pos_ + 1);
-          buf_[1] = 1.0f;
-          return buf_;
-        }
-        bool is_valid() const override {
-          return pos_ < count_;
-        }
-        uint64_t key() const override {
-          return static_cast<uint64_t>(pos_);
-        }
-        void next() override {
-          ++pos_;
-        }
-
-       private:
-        size_t count_{0};
-        size_t pos_{0};
-        mutable float buf_[kDimension]{};
-      };
-      IndexProvider::Iterator::Pointer create_iterator() override {
-        return std::make_unique<Iter>(count_);
-      }
-      size_t count() const override {
-        return count_;
-      }
-      size_t dimension() const override {
-        return kDimension;
-      }
-      IndexMeta::DataType data_type() const override {
-        return IndexMeta::DataType::DT_FP32;
-      }
-      size_t element_size() const override {
-        return sizeof(float) * kDimension;
-      }
-      const void *get_vector(uint64_t key) const override {
-        if (key >= count_) return nullptr;
-        vec_[0] = 10000.0f + static_cast<float>(key + 1);
-        vec_[1] = 1.0f;
-        return vec_;
-      }
-      int get_vector(uint64_t, IndexStorage::MemoryBlock &) const override {
-        return IndexError_NotImplemented;
-      }
-      const std::string &owner_class() const override {
-        static const std::string kName = "ConsecProvider";
-        return kName;
-      }
-
-     private:
-      size_t count_{0};
-      mutable float vec_[kDimension]{};
-    };
-
     auto lifetime = std::make_shared<ProviderLifetimeStats>();
     auto owner0 = std::make_shared<TestStreamer>(
         [kConsecRows](size_t) -> IndexProvider::Pointer {
-          return std::make_shared<ConsecProvider>(kConsecRows);
+          return std::make_shared<SyntheticRangeProvider>(kConsecRows, 10000.0f,
+                                                          true);
         },
         lifetime);
     auto owner1 = std::make_shared<TestStreamer>(
