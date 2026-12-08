@@ -429,3 +429,88 @@ TEST(FlatBatchTopK, Fp32StreamerFilteringStatsAndVectors) {
 TEST(FlatBatchTopK, Fp16StreamerFilteringStatsAndVectors) {
   CheckStreamer<IndexMeta::DT_FP16, ailego::Float16>();
 }
+
+TEST(FlatBatchTopK, ContiguousCandidatesSkipDeletedPositionalRow) {
+  Cleanup cleanup{"flat_batch_topk_contiguous_deleted_key"};
+  test_util::RemoveTestPath(cleanup.path);
+  ::zvec::ailego::PoolPayloadBudget::get_instance().init(64UL * 1024 * 1024);
+
+  constexpr uint64_t kLiveKey = 0;
+  constexpr uint64_t kDeletedKey = 1;
+  IndexMeta meta(IndexMeta::DT_FP32, kDimension);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDimension);
+  const std::vector<float> live(kDimension, 1.0f);
+  const std::vector<float> deleted(kDimension, 2.0f);
+  for (bool use_id_map : {true, false}) {
+    SCOPED_TRACE(use_id_map);
+    ailego::Params params;
+    params.set(PARAM_FLAT_USE_ID_MAP, use_id_map);
+    params.set(PARAM_FLAT_USE_CONTIGUOUS_MEMORY, true);
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_EQ(0, streamer->init(meta, params));
+    auto *flat = dynamic_cast<FlatStreamer<32> *>(streamer.get());
+    ASSERT_NE(nullptr, flat);
+    auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+    ASSERT_EQ(0, storage->init(ailego::Params()));
+    const auto path = cleanup.path + "/" + std::to_string(use_id_map);
+    ASSERT_EQ(0, storage->open(path, true));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto context = streamer->create_context();
+    ASSERT_EQ(0, streamer->add_impl(kLiveKey, live.data(), qmeta, context));
+    ASSERT_EQ(0,
+              streamer->add_impl(kDeletedKey, deleted.data(), qmeta, context));
+
+    // Persist a deletion while leaving the physical row's key unchanged.
+    auto segment = storage->get(FLAT_SEGMENT_FEATURES_SEG_ID + "1");
+    ASSERT_NE(nullptr, segment);
+    DeletionMap deletion_map;
+    deletion_map.set(kDeletedKey);
+    const size_t offset = flat->entity().linear_block_size() -
+                          sizeof(BlockHeader) - sizeof(DeletionMap);
+    ASSERT_EQ(sizeof(deletion_map),
+              segment->write(offset, &deletion_map, sizeof(deletion_map)));
+    segment.reset();
+    context.reset();
+    ASSERT_EQ(0, streamer->flush(0));
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+    ASSERT_EQ(0, storage->open(path, false));
+    ASSERT_EQ(0, streamer->open(storage));
+    const auto *entity =
+        dynamic_cast<const FlatContiguousStreamerEntity *>(&flat->entity());
+    ASSERT_NE(nullptr, entity);
+    ASSERT_TRUE(entity->is_contiguous());
+
+    if (use_id_map) {
+      IndexStorage::MemoryBlock block;
+      EXPECT_EQ(IndexError_NoExist, flat->get_vector(kDeletedKey, block));
+      EXPECT_EQ(nullptr, block.data());
+    }
+    context = streamer->create_context();
+    context->set_topk(2);
+    ASSERT_EQ(0, streamer->search_bf_impl(deleted.data(), qmeta, context));
+    ASSERT_EQ(1U, context->result().size());
+    EXPECT_EQ(kLiveKey, context->result().front().key());
+
+    EXPECT_EQ(0, streamer->search_bf_by_p_keys_impl(
+                     deleted.data(), {{kDeletedKey}}, qmeta, context));
+    EXPECT_TRUE(context->result().empty());
+
+    int64_t result_id = -1;
+    float score = -1.0f;
+    EXPECT_EQ(
+        IndexError_NotImplemented,
+        flat->search_by_p_keys_fast(deleted.data(), {kDeletedKey}, &result_id,
+                                    &score, 1, qmeta, context));
+    EXPECT_EQ(-1, result_id);
+    ASSERT_EQ(0,
+              flat->search_by_p_keys_fast(live.data(), {kLiveKey}, &result_id,
+                                          &score, 1, qmeta, context));
+    EXPECT_EQ(kLiveKey, result_id);
+    EXPECT_FLOAT_EQ(0.0f, score);
+    context.reset();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+  }
+}

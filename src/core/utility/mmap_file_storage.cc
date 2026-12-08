@@ -107,7 +107,8 @@ class MMapFileStorage : public IndexStorage {
     }
 
     int prepare_write_batch(const SegmentData *writes, size_t count,
-                            std::unique_ptr<PreparedWrite> *out) override try {
+                            std::unique_ptr<PreparedWrite> *out,
+                            WritePayload payload) override try {
       if (!out || *out || (!writes && count)) return IndexError_InvalidArgument;
       size_t bytes = 0;
       for (size_t i = 0; i < count; ++i) {
@@ -121,15 +122,20 @@ class MMapFileStorage : public IndexStorage {
         bytes += write.length;
       }
       auto pending = std::make_unique<PreparedBatch>(shared_from_this());
-      pending->payload = MemoryBlock::AllocateOwned(bytes);
+      if (payload == WritePayload::kOwned) {
+        pending->payload = MemoryBlock::AllocateOwned(bytes);
+      }
       pending->writes.reserve(count);
       auto *cursor = static_cast<char *>(pending->payload.data_);
       for (size_t i = 0; i < count; ++i) {
-        const auto &write = writes[i];
+        auto write = writes[i];
         if (!write.length) continue;
-        std::memcpy(cursor, write.data, write.length);
-        pending->writes.push_back({write.offset, write.length, cursor});
-        cursor += write.length;
+        if (payload == WritePayload::kOwned) {
+          std::memcpy(cursor, write.data, write.length);
+          write.data = cursor;
+          cursor += write.length;
+        }
+        pending->writes.push_back(write);
       }
       *out = std::move(pending);
       return 0;

@@ -58,6 +58,10 @@ static_assert(std::is_nothrow_move_constructible_v<
 static_assert(std::is_nothrow_move_constructible_v<
               MergedProviderIndexHolder::Source::FilterBlockDir::Page>);
 
+bool IsRetryableReadError(int status) {
+  return status == IndexError_NoMemory || status == IndexError_Busy;
+}
+
 using FilterBlock = MergedProviderIndexHolder::Source::FilterBlock;
 using FilterBlockKind = FilterBlock::Kind;
 using FilterBlockDir = MergedProviderIndexHolder::Source::FilterBlockDir;
@@ -889,7 +893,7 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
       const int err = source_iter_->status();
       if (err != 0) {
         iter_status_ = err;
-        if (err != IndexError_NoMemory) owner_->set_status(err);
+        if (!IsRetryableReadError(err)) owner_->set_status(err);
         return err;
       }
     }
@@ -1096,7 +1100,7 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
 
   const void *fail(int status, const char *message) const noexcept {
     iter_status_ = status;
-    if (status != IndexError_NoMemory) {
+    if (!IsRetryableReadError(status)) {
       owner_->set_status(status);
     }
     try {
@@ -1387,7 +1391,9 @@ int MergedProviderIndexHolder::acquire_ordinal_map(
     const int ret = build_ordinal_map(*map, ordinal_map_built_);
     if (ret != 0 || canceled()) {
       const int error = ret != 0 ? ret : IndexError_Canceled;
-      if (error != IndexError_NoMemory) set_status(error);
+      if (!IsRetryableReadError(error)) {
+        set_status(error);
+      }
       return error;
     }
     ordinal_map_ = map;
@@ -1898,7 +1904,9 @@ class MergedProviderIndexHolder::OrdinalReader final
 
   int fail(int status) {
     block_ = {};
-    if (status != IndexError_NoMemory) owner_->set_status(status);
+    if (!IsRetryableReadError(status)) {
+      owner_->set_status(status);
+    }
     return status;
   }
 
@@ -1932,7 +1940,7 @@ int MergedProviderIndexHolder::create_ordinal_reader(
   std::shared_ptr<const OrdinalMap> map;
   int ret = acquire_ordinal_map(&map);
   if (ret != 0) {
-    if (ret != IndexError_NoMemory) set_status(ret);
+    if (!IsRetryableReadError(ret)) set_status(ret);
     return ret;
   }
   std::unique_ptr<OrdinalReader> result(
@@ -1976,7 +1984,7 @@ int MergedProviderIndexHolder::retain_stable_data(
     int ret = RetainProviderData(provider, &owner);
     if (ret == IndexError_NotImplemented) return ret;
     if (ret != 0) {
-      if (ret != IndexError_NoMemory) set_status(ret);
+      if (!IsRetryableReadError(ret)) set_status(ret);
       return ret;
     }
     owners->emplace_back(std::move(owner));

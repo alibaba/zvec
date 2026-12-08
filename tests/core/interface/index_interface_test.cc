@@ -15,6 +15,7 @@
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -22,6 +23,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <thread>
@@ -5892,4 +5894,986 @@ TEST(IndexInterface, NativeFp16CandidateBatchAroundTwelveIsExact) {
     ASSERT_EQ(0, index->close());
     zvec::test_util::RemoveTestFiles(path);
   }
+}
+
+namespace {
+
+struct PausingStorageHooks {
+  std::function<void()> before_read;
+  std::function<void()> before_commit_write;
+  std::atomic<bool> fail_read{false};
+};
+
+class PausingPreparedWrite
+    : public zvec::core::IndexStorage::Segment::PreparedWrite {
+ public:
+  PausingPreparedWrite(
+      std::unique_ptr<zvec::core::IndexStorage::Segment::PreparedWrite> inner,
+      std::shared_ptr<PausingStorageHooks> hooks)
+      : inner_(std::move(inner)), hooks_(std::move(hooks)) {}
+
+  void commit() noexcept override {
+    if (hooks_->before_commit_write) hooks_->before_commit_write();
+    inner_->commit();
+  }
+
+ private:
+  std::unique_ptr<zvec::core::IndexStorage::Segment::PreparedWrite> inner_;
+  std::shared_ptr<PausingStorageHooks> hooks_;
+};
+
+class PausingSegment : public zvec::core::IndexStorage::Segment {
+ public:
+  PausingSegment(Pointer inner, std::shared_ptr<PausingStorageHooks> hooks)
+      : inner_(std::move(inner)), hooks_(std::move(hooks)) {}
+
+  size_t data_size() const override {
+    return inner_->data_size();
+  }
+  size_t data_offset() const override {
+    return inner_->data_offset();
+  }
+  uint32_t data_crc() const override {
+    return inner_->data_crc();
+  }
+  size_t padding_size() const override {
+    return inner_->padding_size();
+  }
+  size_t capacity() const override {
+    return inner_->capacity();
+  }
+  size_t fetch(size_t offset, void *data, size_t length) const override {
+    if (hooks_->fail_read.load(std::memory_order_acquire)) {
+      last_read_error_ = zvec::core::IndexError_ReadData;
+      return 0;
+    }
+    last_read_error_ = 0;
+    return inner_->fetch(offset, data, length);
+  }
+  size_t read(size_t offset, zvec::core::IndexStorage::MemoryBlock &block,
+              size_t length) override {
+    if (hooks_->fail_read.load(std::memory_order_acquire)) {
+      block.reset();
+      last_read_error_ = zvec::core::IndexError_ReadData;
+      return 0;
+    }
+    last_read_error_ = 0;
+    if (hooks_->before_read) hooks_->before_read();
+    return inner_->read(offset, block, length);
+  }
+  int read_error() const override {
+    return last_read_error_ != 0 ? last_read_error_ : inner_->read_error();
+  }
+  size_t write(size_t offset, const void *data, size_t length) override {
+    return inner_->write(offset, data, length);
+  }
+  int write_error() const override {
+    return inner_->write_error();
+  }
+  bool write_batch(const zvec::core::IndexStorage::SegmentData *writes,
+                   size_t count) override {
+    return inner_->write_batch(writes, count);
+  }
+  bool write_batch_staged(const zvec::core::IndexStorage::SegmentData *writes,
+                          size_t count,
+                          const std::function<void()> &on_prepared) override {
+    return inner_->write_batch_staged(writes, count, [&] {
+      if (on_prepared) on_prepared();
+      if (hooks_->before_commit_write) hooks_->before_commit_write();
+    });
+  }
+  int prepare_write_batch(const zvec::core::IndexStorage::SegmentData *writes,
+                          size_t count, std::unique_ptr<PreparedWrite> *out,
+                          WritePayload payload) override {
+    std::unique_ptr<PreparedWrite> inner;
+    const int status =
+        inner_->prepare_write_batch(writes, count, &inner, payload);
+    if (status != 0) return status;
+    *out = std::make_unique<PausingPreparedWrite>(std::move(inner), hooks_);
+    return 0;
+  }
+  size_t resize(size_t size) override {
+    return inner_->resize(size);
+  }
+  void update_data_crc(uint32_t crc) override {
+    inner_->update_data_crc(crc);
+  }
+  Pointer clone() override {
+    auto cloned = inner_->clone();
+    return cloned ? std::make_shared<PausingSegment>(std::move(cloned), hooks_)
+                  : nullptr;
+  }
+
+ private:
+  Pointer inner_;
+  std::shared_ptr<PausingStorageHooks> hooks_;
+  mutable int last_read_error_{0};
+};
+
+class PausingStorage : public zvec::core::IndexStorage {
+ public:
+  explicit PausingStorage(zvec::core::IndexStorage::Pointer inner)
+      : inner_(std::move(inner)),
+        hooks_(std::make_shared<PausingStorageHooks>()) {}
+
+  int init(const zvec::ailego::Params &params) override {
+    return inner_->init(params);
+  }
+  int cleanup() override {
+    return inner_->cleanup();
+  }
+  int open(const std::string &path, bool create) override {
+    return inner_->open(path, create);
+  }
+  int flush() override {
+    return inner_->flush();
+  }
+  int close() override {
+    return inner_->close();
+  }
+  int append(const std::string &id, size_t size) override {
+    return inner_->append(id, size);
+  }
+  void refresh(uint64_t checkpoint) override {
+    inner_->refresh(checkpoint);
+  }
+  uint64_t check_point() const override {
+    return inner_->check_point();
+  }
+  Segment::Pointer get(const std::string &id, int level = -1) override {
+    auto seg = inner_->get(id, level);
+    return seg ? std::make_shared<PausingSegment>(std::move(seg), hooks_)
+               : nullptr;
+  }
+  bool has(const std::string &id) const override {
+    return inner_->has(id);
+  }
+  uint32_t magic() const override {
+    return inner_->magic();
+  }
+  MemoryBlock::MemoryBlockType memory_block_type() const override {
+    return inner_->memory_block_type();
+  }
+  std::shared_ptr<zvec::ailego::VecBufferPool> vec_buffer_pool()
+      const override {
+    return inner_->vec_buffer_pool();
+  }
+  std::string file_path() const override {
+    return inner_->file_path();
+  }
+  std::shared_ptr<PausingStorageHooks> hooks() const {
+    return hooks_;
+  }
+
+ private:
+  zvec::core::IndexStorage::Pointer inner_;
+  std::shared_ptr<PausingStorageHooks> hooks_;
+};
+
+class PausableOverwriteFlatIndex : public FlatIndex {
+ public:
+  int initialize(const BaseIndexParam &param) {
+    return init(param);
+  }
+  std::shared_ptr<PausingStorageHooks> hooks() const {
+    return pausing_storage_ ? pausing_storage_->hooks() : nullptr;
+  }
+
+ protected:
+  int prepare_streamer_open(const StorageOptions &options) override {
+    int ret = FlatIndex::prepare_streamer_open(options);
+    if (ret != 0) return ret;
+    pausing_storage_ = std::make_shared<PausingStorage>(storage_);
+    storage_ = pausing_storage_;
+    return 0;
+  }
+
+ private:
+  std::shared_ptr<PausingStorage> pausing_storage_;
+};
+
+}  // namespace
+
+TEST(IndexInterface, IvfAndDiskAnnMergeDumpBusyRetriesViaTrain) {
+  auto &pool = ::zvec::ailego::PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL * 1024UL * 1024UL));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&]() { EXPECT_EQ(0, pool.init(previous_capacity)); });
+
+  constexpr uint32_t kDim = 16;
+  constexpr uint32_t kCount = 32;
+  auto make_vec = [](uint32_t id) {
+    std::vector<float> v(kDim, 0.0F);
+    for (uint32_t d = 0; d < kDim; ++d) {
+      v[d] = static_cast<float>((id + 1) * (d + 1)) * 0.01F;
+    }
+    return v;
+  };
+
+  enum class RetryCase { kRetry, kMutateCount, kReopenSession };
+
+  auto run_target = [&](const std::string &label, const BaseIndexParam &param,
+                        RetryCase retry_case) {
+    const char *suffix = retry_case == RetryCase::kRetry
+                             ? "_retry"
+                             : (retry_case == RetryCase::kMutateCount
+                                    ? "_mutate"
+                                    : "_reopen_session");
+    SCOPED_TRACE(label + suffix);
+    const std::string source_path = "merge_busy_" + label + "_src.index";
+    const std::string target_path = "merge_busy_" + label + "_dst.index";
+    zvec::test_util::RemoveTestFiles(source_path);
+    zvec::test_util::RemoveTestFiles(target_path);
+
+    auto flat_param = FlatIndexParamBuilder()
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_data_type(DataType::DT_FP32)
+                          .with_dimension(kDim)
+                          .build();
+    auto source = std::make_shared<PausableOverwriteFlatIndex>();
+    ASSERT_EQ(0, source->initialize(*flat_param));
+    ASSERT_EQ(0, source->open(source_path,
+                              {StorageOptions::StorageType::kBufferPool, true}));
+    for (uint32_t id = 0; id < kCount; ++id) {
+      auto vec = make_vec(id);
+      ASSERT_EQ(0, source->add(VectorData{DenseVector{vec.data()}}, id));
+    }
+
+    auto target = IndexFactory::CreateAndInitIndex(param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(
+        0, target->open(target_path, {StorageOptions::StorageType::kMMAP, true}));
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool trigger_overwrite = false;
+    bool overwrite_paused = false;
+    bool release_overwrite = false;
+    bool aborted = false;
+    std::atomic<bool> fired{false};
+    int overwrite_ret = -1;
+
+    auto hooks = source->hooks();
+    ASSERT_NE(nullptr, hooks);
+    hooks->before_commit_write = [&] {
+      std::unique_lock<std::mutex> lock(mu);
+      overwrite_paused = true;
+      cv.notify_all();
+      cv.wait(lock, [&] { return release_overwrite; });
+    };
+    auto dump_started = [&] {
+      if (std::filesystem::exists(target_path)) return true;
+      auto parent = std::filesystem::path(target_path).parent_path();
+      if (parent.empty()) parent = ".";
+      std::error_code ec;
+      for (const auto &entry :
+           std::filesystem::directory_iterator(parent, ec)) {
+        const auto name = entry.path().filename().string();
+        if (name.rfind(".zvec-publish-", 0) == 0) return true;
+      }
+      return false;
+    };
+    hooks->before_read = [&] {
+      if (!dump_started()) return;
+      if (fired.exchange(true)) return;
+      std::unique_lock<std::mutex> lock(mu);
+      trigger_overwrite = true;
+      cv.notify_all();
+      cv.wait(lock, [&] { return overwrite_paused || aborted; });
+    };
+
+    const auto row0 = make_vec(0);
+    std::thread writer([&] {
+      {
+        std::unique_lock<std::mutex> lock(mu);
+        cv.wait(lock, [&] { return trigger_overwrite || aborted; });
+        if (aborted) return;
+      }
+      overwrite_ret = source->add(VectorData{DenseVector{row0.data()}}, 0);
+    });
+
+    const int merge_ret = target->merge({source}, {});
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      aborted = true;
+      release_overwrite = true;
+      cv.notify_all();
+    }
+    writer.join();
+    hooks->before_read = nullptr;
+    hooks->before_commit_write = nullptr;
+
+    ASSERT_TRUE(fired.load());
+    ASSERT_EQ(0, overwrite_ret);
+    EXPECT_EQ(zvec::core::IndexError_Busy, merge_ret);
+    EXPECT_FALSE(target->is_trained());
+
+    if (retry_case == RetryCase::kMutateCount) {
+      // Mutating the source doc count after planning must still fail retry
+      // permanently with IndexError_Mismatch.
+      const auto extra = make_vec(kCount);
+      ASSERT_EQ(0,
+                source->add(VectorData{DenseVector{extra.data()}}, kCount));
+      EXPECT_EQ(zvec::core::IndexError_Mismatch, target->train());
+      EXPECT_FALSE(target->is_trained());
+    } else if (retry_case == RetryCase::kReopenSession) {
+      // Closing and reopening the source invalidates its merge session and
+      // must reject dump retry with IndexError_NoReady per #86's contract.
+      ASSERT_EQ(0, source->close());
+      ASSERT_EQ(
+          0, source->open(source_path,
+                          {StorageOptions::StorageType::kBufferPool, false}));
+      EXPECT_EQ(zvec::core::IndexError_NoReady, target->train());
+      EXPECT_FALSE(target->is_trained());
+    } else {
+      ASSERT_EQ(0, target->train());
+      EXPECT_TRUE(target->is_trained());
+      EXPECT_EQ(kCount, target->get_doc_count());
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, target->fetch(0, &fetched));
+      EXPECT_EQ(std::string(reinterpret_cast<const char *>(row0.data()),
+                            row0.size() * sizeof(float)),
+                std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+    }
+
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, source->close());
+    zvec::test_util::RemoveTestFiles(target_path);
+    zvec::test_util::RemoveTestFiles(source_path);
+  };
+
+  auto ivf_param = IVFIndexParamBuilder()
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_data_type(DataType::DT_FP32)
+                       .with_dimension(kDim)
+                       .with_n_list(1)
+                       .build();
+  run_target("ivf", *ivf_param, RetryCase::kRetry);
+  run_target("ivf", *ivf_param, RetryCase::kMutateCount);
+  run_target("ivf", *ivf_param, RetryCase::kReopenSession);
+
+#if DISKANN_SUPPORTED
+  auto diskann_param = DiskAnnIndexParamBuilder()
+                           .with_metric_type(MetricType::kL2sq)
+                           .with_data_type(DataType::DT_FP32)
+                           .with_dimension(kDim)
+                           .with_pq_chunk_num(4)
+                           .build();
+  run_target("diskann", *diskann_param, RetryCase::kRetry);
+  run_target("diskann", *diskann_param, RetryCase::kMutateCount);
+  run_target("diskann", *diskann_param, RetryCase::kReopenSession);
+#endif
+}
+
+TEST(IndexInterface, FlatGroupSearchDisabledIdMapUnorderedKeysMatchesBaseline) {
+  auto &pool = ::zvec::ailego::PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL * 1024UL * 1024UL));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&]() { EXPECT_EQ(0, pool.init(previous_capacity)); });
+
+  constexpr uint32_t kDim = 16;
+  const std::string path = "flat_group_noidmap_unordered_compat.index";
+  zvec::test_util::RemoveTestFiles(path);
+  auto cleanup = zvec::ailego::ScopeGuard::Make(
+      [&]() { zvec::test_util::RemoveTestFiles(path); });
+
+  // Write unordered keys {2, 0, 1} sequentially at physical rows {0, 1, 2}.
+  // Under baseline (#86) with use_id_map=false, group_by_search_impl visits
+  // each live row's stored key and resolves its vector via get_vector_by_key
+  // (key as position), returning both groups rather than dropping all rows.
+  std::array<std::vector<float>, 3> rows = {
+      std::vector<float>(kDim, 1.0F),
+      std::vector<float>(kDim, 2.0F),
+      std::vector<float>(kDim, 4.0F),
+  };
+  const std::array<uint64_t, 3> stored_keys = {2u, 0u, 1u};
+  {
+    zvec::core::IndexMeta meta(zvec::core::IndexMeta::DT_FP32, kDim);
+    meta.set_metric("SquaredEuclidean", 0, zvec::ailego::Params());
+    zvec::core::IndexQueryMeta qmeta(zvec::core::IndexMeta::DT_FP32, kDim);
+    auto storage = zvec::core::IndexFactory::CreateStorage("MMapFileStorage");
+    auto streamer = zvec::core::IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_NE(nullptr, storage);
+    ASSERT_NE(nullptr, streamer);
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(path, true));
+    zvec::ailego::Params params;
+    params.set("proxima.flat.streamer.use_id_map", false);
+    ASSERT_EQ(0, streamer->init(meta, params));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto ctx = streamer->create_context();
+    ASSERT_NE(nullptr, ctx);
+    for (size_t i = 0; i < stored_keys.size(); ++i) {
+      ASSERT_EQ(0,
+                streamer->add_impl(stored_keys[i], rows[i].data(), qmeta, ctx));
+    }
+    ASSERT_EQ(0, streamer->flush(0));
+    ctx.reset();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+  }
+
+  auto param = FlatIndexParamBuilder()
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_data_type(DataType::DT_FP32)
+                   .with_dimension(kDim)
+                   .with_use_id_map(false)
+                   .build();
+
+  for (const auto storage_type : {StorageOptions::StorageType::kMMAP,
+                                  StorageOptions::StorageType::kBufferPool}) {
+    SCOPED_TRACE(static_cast<int>(storage_type));
+    auto index = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, index);
+    ASSERT_EQ(0, index->open(path, {storage_type, false, false}));
+
+    auto query_param = FlatQueryParamBuilder()
+                           .with_topk(4)
+                           .with_fetch_vector(true)
+                           .build();
+    auto group_param = std::make_shared<GroupByParam>();
+    group_param->group_count = 4;
+    group_param->group_topk = 4;
+    group_param->group_by = [](uint64_t key) {
+      return (key % 2 == 0) ? "even" : "odd";
+    };
+    query_param->group_by_param = group_param;
+
+    SearchResult result;
+    ASSERT_EQ(0, index->search(VectorData{DenseVector{rows[0].data()}},
+                               query_param, &result));
+    ASSERT_EQ(2u, result.group_doc_list_.size());
+
+    std::unordered_map<uint64_t, std::pair<float, std::vector<float>>> got;
+    std::vector<std::string> group_ids;
+    for (const auto &group : result.group_doc_list_) {
+      group_ids.push_back(group.group_id());
+      for (const auto &doc : group.docs()) {
+        ASSERT_NE(nullptr, doc.vector());
+        const auto *fv = static_cast<const float *>(doc.vector());
+        got[doc.key()] = {doc.score(), std::vector<float>(fv, fv + kDim)};
+      }
+    }
+    std::sort(group_ids.begin(), group_ids.end());
+    EXPECT_EQ((std::vector<std::string>{"even", "odd"}), group_ids);
+    ASSERT_EQ(3u, got.size());
+    for (uint64_t key : {uint64_t{0}, uint64_t{1}, uint64_t{2}}) {
+      auto it = got.find(key);
+      ASSERT_NE(got.end(), it);
+      const float expected_val = rows[key][0];
+      const float diff = expected_val - rows[0][0];
+      EXPECT_NEAR(diff * diff * kDim, it->second.first, 1e-4F);
+      EXPECT_EQ(rows[key], it->second.second);
+    }
+    ASSERT_EQ(0, index->close());
+  }
+}
+
+TEST(IndexInterface, IvfAndDiskAnnMergeBusyDropsFilterAndKeepsPlanOnTrain) {
+  auto &pool = ::zvec::ailego::PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL * 1024UL * 1024UL));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&]() { EXPECT_EQ(0, pool.init(previous_capacity)); });
+
+  constexpr uint32_t kDim = 16;
+  constexpr uint32_t kCount = 32;
+  auto make_vec = [](uint32_t id) {
+    std::vector<float> v(kDim, 0.0F);
+    for (uint32_t d = 0; d < kDim; ++d) {
+      v[d] = static_cast<float>((id + 1) * (d + 1)) * 0.01F;
+    }
+    return v;
+  };
+
+  auto run_target = [&](const std::string &label, const BaseIndexParam &param) {
+    SCOPED_TRACE(label);
+    const std::string source_path = "merge_filter_life_" + label + "_src.index";
+    const std::string target_path = "merge_filter_life_" + label + "_dst.index";
+    zvec::test_util::RemoveTestFiles(source_path);
+    zvec::test_util::RemoveTestFiles(target_path);
+
+    auto flat_param = FlatIndexParamBuilder()
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_data_type(DataType::DT_FP32)
+                          .with_dimension(kDim)
+                          .build();
+    auto source = std::make_shared<PausableOverwriteFlatIndex>();
+    ASSERT_EQ(0, source->initialize(*flat_param));
+    ASSERT_EQ(0, source->open(source_path,
+                              {StorageOptions::StorageType::kBufferPool, true}));
+    for (uint32_t id = 0; id < kCount; ++id) {
+      auto vec = make_vec(id);
+      ASSERT_EQ(0, source->add(VectorData{DenseVector{vec.data()}}, id));
+    }
+
+    auto target = IndexFactory::CreateAndInitIndex(param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(
+        0, target->open(target_path, {StorageOptions::StorageType::kMMAP, true}));
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool trigger_overwrite = false;
+    bool overwrite_paused = false;
+    bool release_overwrite = false;
+    bool aborted = false;
+    std::atomic<bool> fired{false};
+    int overwrite_ret = -1;
+
+    auto hooks = source->hooks();
+    ASSERT_NE(nullptr, hooks);
+    hooks->before_commit_write = [&] {
+      std::unique_lock<std::mutex> lock(mu);
+      overwrite_paused = true;
+      cv.notify_all();
+      cv.wait(lock, [&] { return release_overwrite; });
+    };
+    auto dump_started = [&] {
+      if (std::filesystem::exists(target_path)) return true;
+      auto parent = std::filesystem::path(target_path).parent_path();
+      if (parent.empty()) parent = ".";
+      std::error_code ec;
+      for (const auto &entry :
+           std::filesystem::directory_iterator(parent, ec)) {
+        const auto name = entry.path().filename().string();
+        if (name.rfind(".zvec-publish-", 0) == 0) return true;
+      }
+      return false;
+    };
+    hooks->before_read = [&] {
+      if (!dump_started()) return;
+      if (fired.exchange(true)) return;
+      std::unique_lock<std::mutex> lock(mu);
+      trigger_overwrite = true;
+      cv.notify_all();
+      cv.wait(lock, [&] { return overwrite_paused || aborted; });
+    };
+
+    const auto row0 = make_vec(0);
+    std::thread writer([&] {
+      {
+        std::unique_lock<std::mutex> lock(mu);
+        cv.wait(lock, [&] { return trigger_overwrite || aborted; });
+        if (aborted) return;
+      }
+      overwrite_ret = source->add(VectorData{DenseVector{row0.data()}}, 0);
+    });
+
+    std::weak_ptr<int> filter_capture;
+    int merge_ret = 0;
+    {
+      auto token = std::make_shared<int>(7);
+      filter_capture = token;
+      IndexFilter filter;
+      filter.set([token](uint64_t id) {
+        (void)*token;
+        return (id % 2) != 0;
+      });
+      merge_ret = target->merge({source}, filter);
+    }
+    // Filter capture must be released as soon as merge() returns, before
+    // train() resumes dump_and_open().
+    EXPECT_TRUE(filter_capture.expired());
+
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      aborted = true;
+      release_overwrite = true;
+      cv.notify_all();
+    }
+    writer.join();
+    hooks->before_read = nullptr;
+    hooks->before_commit_write = nullptr;
+
+    ASSERT_TRUE(fired.load());
+    ASSERT_EQ(0, overwrite_ret);
+    EXPECT_EQ(zvec::core::IndexError_Busy, merge_ret);
+    EXPECT_FALSE(target->is_trained());
+
+    ASSERT_EQ(0, target->train());
+    EXPECT_TRUE(target->is_trained());
+    ASSERT_EQ(kCount / 2, target->get_doc_count());
+    VectorDataBuffer fetched;
+    for (uint32_t i = 0; i < kCount / 2; ++i) {
+      const auto expected = make_vec(i * 2);
+      ASSERT_EQ(0, target->fetch(i, &fetched));
+      EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                            expected.size() * sizeof(float)),
+                std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+    }
+    EXPECT_NE(0, target->fetch(kCount / 2, &fetched));
+
+    ASSERT_EQ(0, target->close());
+    ASSERT_EQ(0, source->close());
+    zvec::test_util::RemoveTestFiles(target_path);
+    zvec::test_util::RemoveTestFiles(source_path);
+  };
+
+  auto ivf_param = IVFIndexParamBuilder()
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_data_type(DataType::DT_FP32)
+                       .with_dimension(kDim)
+                       .with_n_list(1)
+                       .build();
+  run_target("ivf", *ivf_param);
+
+#if DISKANN_SUPPORTED
+  auto diskann_param = DiskAnnIndexParamBuilder()
+                           .with_metric_type(MetricType::kL2sq)
+                           .with_data_type(DataType::DT_FP32)
+                           .with_dimension(kDim)
+                           .with_pq_chunk_num(4)
+                           .build();
+  run_target("diskann", *diskann_param);
+#endif
+}
+
+TEST(IndexInterface, FlatPublicReadEntrypointsPreserveBusyAndRecover) {
+  auto &pool = ::zvec::ailego::PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL * 1024UL * 1024UL));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&]() { EXPECT_EQ(0, pool.init(previous_capacity)); });
+
+  constexpr uint32_t kDim = 16;
+  constexpr uint32_t kCount = 8;
+  const std::string bp_path = "flat_public_busy_bp.index";
+  const std::string coarse_path = "flat_public_busy_coarse.index";
+  zvec::test_util::RemoveTestFiles(bp_path);
+  zvec::test_util::RemoveTestFiles(coarse_path);
+  auto cleanup = zvec::ailego::ScopeGuard::Make([&]() {
+    zvec::test_util::RemoveTestFiles(bp_path);
+    zvec::test_util::RemoveTestFiles(coarse_path);
+  });
+
+  auto make_vec = [](uint32_t id) {
+    return std::vector<float>(kDim, static_cast<float>(id + 1));
+  };
+
+  auto flat_param = FlatIndexParamBuilder()
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_data_type(DataType::DT_FP32)
+                        .with_dimension(kDim)
+                        .build();
+  auto source = std::make_shared<PausableOverwriteFlatIndex>();
+  ASSERT_EQ(0, source->initialize(*flat_param));
+  ASSERT_EQ(
+      0, source->open(bp_path, {StorageOptions::StorageType::kBufferPool, true}));
+
+  auto coarse = IndexFactory::CreateAndInitIndex(*flat_param);
+  ASSERT_NE(nullptr, coarse);
+  ASSERT_EQ(
+      0, coarse->open(coarse_path, {StorageOptions::StorageType::kMMAP, true}));
+
+  for (uint32_t id = 0; id < kCount; ++id) {
+    auto vec = make_vec(id);
+    ASSERT_EQ(0, source->add(VectorData{DenseVector{vec.data()}}, id));
+    ASSERT_EQ(0, coarse->add(VectorData{DenseVector{vec.data()}}, id));
+  }
+
+  std::mutex mu;
+  std::condition_variable cv;
+  bool paused = false;
+  bool release = false;
+  int overwrite_ret = -1;
+  auto hooks = source->hooks();
+  ASSERT_NE(nullptr, hooks);
+  hooks->before_commit_write = [&] {
+    std::unique_lock<std::mutex> lock(mu);
+    paused = true;
+    cv.notify_all();
+    cv.wait(lock, [&] { return release; });
+  };
+
+  const auto row0 = make_vec(0);
+  std::thread writer([&] {
+    overwrite_ret = source->add(VectorData{DenseVector{row0.data()}}, 0);
+  });
+  {
+    std::unique_lock<std::mutex> lock(mu);
+    cv.wait(lock, [&] { return paused; });
+  }
+
+  auto make_pk_param = []() {
+    auto p = FlatQueryParamBuilder().with_topk(4).build();
+    p->bf_pks = std::make_shared<std::vector<uint64_t>>(
+        std::initializer_list<uint64_t>{0u, 1u});
+    return p;
+  };
+  auto make_linear_param = []() {
+    return FlatQueryParamBuilder().with_topk(4).with_is_linear(true).build();
+  };
+  auto make_group_param = []() {
+    auto p = FlatQueryParamBuilder().with_topk(4).build();
+    auto g = std::make_shared<GroupByParam>();
+    g->group_count = 2;
+    g->group_topk = 4;
+    g->group_by = [](uint64_t key) { return (key % 2 == 0) ? "even" : "odd"; };
+    p->group_by_param = g;
+    return p;
+  };
+  auto make_refine_param = [&]() {
+    auto p = FlatQueryParamBuilder().with_topk(4).build();
+    auto r = std::make_shared<RefinerParam>();
+    r->scale_factor_ = 2.0F;
+    r->reference_index = source;
+    p->refiner_param = r;
+    return p;
+  };
+
+  const VectorData query{DenseVector{row0.data()}};
+  VectorDataBuffer fetched;
+  SearchResult res;
+  std::array<int64_t, 4> ids{};
+  std::array<float, 4> scores{};
+
+  // Every public read entrypoint must preserve IndexError_Busy during conflict.
+  EXPECT_EQ(zvec::core::IndexError_Busy, source->fetch(0, &fetched));
+  EXPECT_EQ(zvec::core::IndexError_Busy,
+            source->search(query, make_pk_param(), &res));
+  EXPECT_EQ(zvec::core::IndexError_Busy,
+            source->search(query, make_linear_param(), &res));
+  EXPECT_EQ(zvec::core::IndexError_Busy,
+            source->search(query, make_group_param(), &res));
+  EXPECT_EQ(zvec::core::IndexError_Busy,
+            source->search_internal_ids(
+                query, FlatQueryParamBuilder().with_topk(4).build(), ids.data(),
+                scores.data()));
+  EXPECT_EQ(zvec::core::IndexError_Busy,
+            coarse->search(query, make_refine_param(), &res));
+  // Buffer Pool Flat reference index exercises the ordinary refiner fallback
+  // inside search_internal_ids().
+  EXPECT_EQ(zvec::core::IndexError_Busy,
+            coarse->search_internal_ids(query, make_refine_param(), ids.data(),
+                                        scores.data()));
+
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    release = true;
+    cv.notify_all();
+  }
+  writer.join();
+  hooks->before_commit_write = nullptr;
+  ASSERT_EQ(0, overwrite_ret);
+
+  // Every public read entrypoint must recover cleanly after overwrite finishes.
+  ASSERT_EQ(0, source->fetch(0, &fetched));
+  EXPECT_EQ(std::string(reinterpret_cast<const char *>(row0.data()),
+                        row0.size() * sizeof(float)),
+            std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+
+  ASSERT_EQ(0, source->search(query, make_pk_param(), &res));
+  ASSERT_FALSE(res.doc_list_.empty());
+  EXPECT_EQ(0u, res.doc_list_[0].key());
+
+  ASSERT_EQ(0, source->search(query, make_linear_param(), &res));
+  ASSERT_FALSE(res.doc_list_.empty());
+  EXPECT_EQ(0u, res.doc_list_[0].key());
+
+  ASSERT_EQ(0, source->search(query, make_group_param(), &res));
+  EXPECT_EQ(2u, res.group_doc_list_.size());
+
+  ASSERT_EQ(0, source->search_internal_ids(
+                   query, FlatQueryParamBuilder().with_topk(4).build(),
+                   ids.data(), scores.data()));
+  EXPECT_EQ(0, ids[0]);
+
+  ASSERT_EQ(0, coarse->search(query, make_refine_param(), &res));
+  ASSERT_FALSE(res.doc_list_.empty());
+  EXPECT_EQ(0u, res.doc_list_[0].key());
+
+  ASSERT_EQ(0, coarse->search_internal_ids(query, make_refine_param(),
+                                           ids.data(), scores.data()));
+  EXPECT_EQ(0, ids[0]);
+
+  ASSERT_EQ(0, coarse->close());
+  ASSERT_EQ(0, source->close());
+}
+
+TEST(IndexInterface,
+     FlatPublicCrossPageOverwriteNoMemoryPreservesOldVectorAndReopen) {
+  auto &pool = ::zvec::ailego::PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL * 1024UL * 1024UL));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&]() { EXPECT_EQ(0, pool.init(previous_capacity)); });
+
+  // 24 KiB vector (> 16 KiB page) guarantees cross-page overwrite.
+  constexpr uint32_t kDim = 6144;
+  const std::string path = "flat_public_cross_page_nomem.index";
+  zvec::test_util::RemoveTestFiles(path);
+  auto cleanup = zvec::ailego::ScopeGuard::Make(
+      [&]() { zvec::test_util::RemoveTestFiles(path); });
+
+  auto param = FlatIndexParamBuilder()
+                   .with_metric_type(MetricType::kL2sq)
+                   .with_data_type(DataType::DT_FP32)
+                   .with_dimension(kDim)
+                   .build();
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(
+      0, index->open(path, {StorageOptions::StorageType::kBufferPool, true}));
+
+  const std::vector<float> old_vec(kDim, 1.25F);
+  const std::vector<float> new_vec(kDim, 9.75F);
+  ASSERT_EQ(0, index->add(VectorData{DenseVector{old_vec.data()}}, 0));
+  ASSERT_EQ(0, index->flush());
+
+  for (int i = 0; i < 16; ++i) {
+    zvec::ailego::BlockEvictionQueue::get_instance().reclaim_for_allocation(
+        64UL << 20);
+  }
+  {
+    const size_t headroom = zvec::ailego::kVectorPageSize;
+    const size_t available = pool.available();
+    ASSERT_GT(available, headroom);
+    const size_t held = available - headroom;
+    ASSERT_TRUE(pool.try_charge_external(held));
+    auto release =
+        zvec::ailego::ScopeGuard::Make([&]() { pool.release_external(held); });
+    EXPECT_EQ(zvec::core::IndexError_NoMemory,
+              index->add(VectorData{DenseVector{new_vec.data()}}, 0));
+  }
+
+  const std::string expected_old(
+      reinterpret_cast<const char *>(old_vec.data()),
+      old_vec.size() * sizeof(float));
+  VectorDataBuffer fetched;
+  ASSERT_EQ(0, index->fetch(0, &fetched));
+  EXPECT_EQ(expected_old,
+            std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+  ASSERT_EQ(0, index->close());
+
+  auto reopened = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, reopened);
+  ASSERT_EQ(
+      0,
+      reopened->open(path, {StorageOptions::StorageType::kBufferPool, false}));
+  ASSERT_EQ(0, reopened->fetch(0, &fetched));
+  EXPECT_EQ(expected_old,
+            std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+  ASSERT_EQ(0, reopened->close());
+}
+
+TEST(IndexInterface,
+     IvfRefinerShortReadPreservesReadDataAcrossSearchEntrypoints) {
+  class ShortReadIvfIndex : public IVFIndex {
+   public:
+    using IVFIndex::open;
+    int initialize(const BaseIndexParam &param) {
+      return init(param);
+    }
+    int wrap_storage_for_short_read() {
+      pausing_storage_ = std::make_shared<PausingStorage>(storage_);
+      storage_ = pausing_storage_;
+      int ret = streamer_->close();
+      if (ret != 0) return ret;
+      return streamer_->open(storage_);
+    }
+    std::shared_ptr<PausingStorageHooks> hooks() const {
+      return pausing_storage_ ? pausing_storage_->hooks() : nullptr;
+    }
+
+   private:
+    std::shared_ptr<PausingStorage> pausing_storage_;
+  };
+
+  auto &pool = ::zvec::ailego::PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL * 1024UL * 1024UL));
+  auto restore = zvec::ailego::ScopeGuard::Make(
+      [&]() { EXPECT_EQ(0, pool.init(previous_capacity)); });
+
+  constexpr uint32_t kDim = 16;
+  constexpr uint32_t kCount = 8;
+  const std::string ivf_path = "ivf_refiner_short_read.index";
+  const std::string coarse_path = "ivf_refiner_short_read_coarse.index";
+  zvec::test_util::RemoveTestFiles(ivf_path);
+  zvec::test_util::RemoveTestFiles(coarse_path);
+  auto cleanup = zvec::ailego::ScopeGuard::Make([&]() {
+    zvec::test_util::RemoveTestFiles(ivf_path);
+    zvec::test_util::RemoveTestFiles(coarse_path);
+  });
+
+  auto make_vec = [](uint32_t id) {
+    return std::vector<float>(kDim, static_cast<float>(id + 1));
+  };
+
+  auto ivf_param = IVFIndexParamBuilder()
+                       .with_metric_type(MetricType::kL2sq)
+                       .with_data_type(DataType::DT_FP32)
+                       .with_dimension(kDim)
+                       .with_n_list(1)
+                       .build();
+  {
+    auto builder = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, builder);
+    ASSERT_EQ(
+        0, builder->open(ivf_path, {StorageOptions::StorageType::kMMAP, true}));
+    for (uint32_t id = 0; id < kCount; ++id) {
+      auto vec = make_vec(id);
+      ASSERT_EQ(0, builder->add(VectorData{DenseVector{vec.data()}}, id));
+    }
+    ASSERT_EQ(0, builder->train());
+    ASSERT_EQ(0, builder->close());
+  }
+
+  auto ivf_ref = std::make_shared<ShortReadIvfIndex>();
+  ASSERT_EQ(0, ivf_ref->initialize(*ivf_param));
+  ASSERT_EQ(0, ivf_ref->open(
+                   ivf_path, {StorageOptions::StorageType::kBufferPool, false}));
+  ASSERT_EQ(0, ivf_ref->wrap_storage_for_short_read());
+  auto hooks = ivf_ref->hooks();
+  ASSERT_NE(nullptr, hooks);
+
+  auto coarse_param = FlatIndexParamBuilder()
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_data_type(DataType::DT_FP32)
+                          .with_dimension(kDim)
+                          .build();
+  auto coarse = IndexFactory::CreateAndInitIndex(*coarse_param);
+  ASSERT_NE(nullptr, coarse);
+  ASSERT_EQ(
+      0, coarse->open(coarse_path, {StorageOptions::StorageType::kMMAP, true}));
+  for (uint32_t id = 0; id < kCount; ++id) {
+    auto vec = make_vec(id);
+    ASSERT_EQ(0, coarse->add(VectorData{DenseVector{vec.data()}}, id));
+  }
+
+  auto make_refine_param = [&]() {
+    auto p = FlatQueryParamBuilder().with_topk(4).build();
+    auto r = std::make_shared<RefinerParam>();
+    r->scale_factor_ = 2.0F;
+    r->reference_index = ivf_ref;
+    p->refiner_param = r;
+    return p;
+  };
+
+  const auto qvec = make_vec(0);
+  const VectorData query{DenseVector{qvec.data()}};
+  SearchResult res;
+  std::array<int64_t, 4> ids{};
+  std::array<float, 4> scores{};
+
+  hooks->fail_read.store(true, std::memory_order_release);
+  EXPECT_EQ(zvec::core::IndexError_ReadData,
+            coarse->search(query, make_refine_param(), &res));
+  EXPECT_EQ(zvec::core::IndexError_ReadData,
+            coarse->search_internal_ids(query, make_refine_param(), ids.data(),
+                                        scores.data()));
+
+  hooks->fail_read.store(false, std::memory_order_release);
+  ASSERT_EQ(0, coarse->search(query, make_refine_param(), &res));
+  ASSERT_FALSE(res.doc_list_.empty());
+  EXPECT_EQ(0u, res.doc_list_[0].key());
+  ASSERT_EQ(0, coarse->search_internal_ids(query, make_refine_param(),
+                                           ids.data(), scores.data()));
+  EXPECT_EQ(0, ids[0]);
+
+  ASSERT_EQ(0, coarse->close());
+  ASSERT_EQ(0, ivf_ref->close());
 }

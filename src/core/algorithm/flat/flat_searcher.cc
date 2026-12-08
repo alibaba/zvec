@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "flat_searcher.h"
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <zvec/core/framework/index_helper.h>
 #include <zvec/core/framework/index_searcher.h>
 #include "flat_distance_matrix.h"
@@ -24,53 +27,46 @@ namespace core {
 
 template <size_t BATCH_SIZE>
 IndexProvider::Pointer FlatSearcher<BATCH_SIZE>::create_provider() const {
-  std::lock_guard<std::mutex> lock(mapping_mutex_);
+  return create_flat_provider();
+}
 
-  if (mapping_.empty()) {
-    auto mapping_segment = container_->get(FLAT_SEGMENT_MAPPING_SEG_ID);
-    if (!mapping_segment) {
-      LOG_ERROR("Failed to fetch segment %s",
-                FLAT_SEGMENT_MAPPING_SEG_ID.c_str());
-      return nullptr;
-    }
+template <size_t BATCH_SIZE>
+std::shared_ptr<FlatSearcherProvider<BATCH_SIZE>>
+FlatSearcher<BATCH_SIZE>::create_flat_provider() const {
+  if (!container_ || !meta_.element_size()) return nullptr;
 
-    if (mapping_segment->data_size() % sizeof(uint32_t) != 0) {
-      LOG_ERROR("Invalid data size %zu of mapping segment",
-                mapping_segment->data_size());
-      return nullptr;
-    }
-
-    size_t mapping_count = mapping_segment->data_size() / sizeof(uint32_t);
-    if (mapping_count * meta_.element_size() !=
-        features_segment_->data_size()) {
-      LOG_ERROR("Invalid data size %zd of mapping segment",
-                features_segment_->data_size());
-      return nullptr;
-    }
-
-    mapping_.resize(mapping_count);
-    if (mapping_segment->fetch(0, mapping_.data(),
-                               mapping_segment->data_size()) !=
-        mapping_segment->data_size()) {
-      LOG_ERROR("Failed to read data (%zu bytes) from mapping segment",
-                mapping_segment->data_size());
-      mapping_.clear();
-      return nullptr;
-    }
+  const auto mapping_segment = container_->get(FLAT_SEGMENT_MAPPING_SEG_ID);
+  if (!mapping_segment) {
+    LOG_ERROR("Failed to fetch segment %s",
+              FLAT_SEGMENT_MAPPING_SEG_ID.c_str());
+    return nullptr;
   }
-  return IndexProvider::Pointer(new (std::nothrow)
-                                    FlatSearcherProvider<BATCH_SIZE>(this));
+  // Providers resolve keys through key_id_mapping_ or the persisted sorted
+  // mapping segment. Verify the stored segment shape here.
+  const size_t mapping_bytes = mapping_segment->data_size();
+  if (mapping_bytes % sizeof(uint32_t) != 0 ||
+      mapping_bytes / sizeof(uint32_t) !=
+          features_segment_->data_size() / meta_.element_size()) {
+    LOG_ERROR("Invalid data size %zu of mapping segment", mapping_bytes);
+    return nullptr;
+  }
+  auto features = this->clone_features_segment();
+  if (!features) return nullptr;
+  return std::shared_ptr<FlatSearcherProvider<BATCH_SIZE>>(
+      new (std::nothrow)
+          FlatSearcherProvider<BATCH_SIZE>(this, std::move(features)));
 }
 
 template <size_t BATCH_SIZE>
 int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
-                                   IndexMetric::Pointer measure) {
+                                   IndexMetric::Pointer measure) try {
   ailego::ElapsedTime stamp;
   if (!cntr) {
     return IndexError_InvalidArgument;
   }
 
-  int error_code = IndexHelper::DeserializeFromStorage(cntr.get(), &meta_);
+  IndexMeta meta;
+  int error_code = IndexHelper::DeserializeFromStorage(cntr.get(), &meta);
   if (error_code != 0) {
     LOG_ERROR(
         "Failed to deserialize index meta from container %s, error=%d, %s",
@@ -78,10 +74,10 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
     return error_code;
   }
 
-  column_major_order_ = (meta_.major_order() == IndexMeta::MO_COLUMN);
+  const bool column_major_order = meta.major_order() == IndexMeta::MO_COLUMN;
 
-  legacy_quantizer_layout_ = false;
-  distance_matrix_ = {};
+  bool legacy_quantizer_layout = false;
+  FlatDistanceMatrix<BATCH_SIZE> distance_matrix;
   if (quantizer_) {
     const auto &quantizer_meta = quantizer_->meta();
     const bool floating = quantizer_meta.data_type() == IndexMeta::DT_FP32 ||
@@ -89,9 +85,9 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
     // IVF distance quantizers operate on already converted centroid records.
     // Legacy cosine records include the norm tail in dimension(), while Turbo
     // describes the same bytes as extra metadata.
-    legacy_quantizer_layout_ = floating && meta_.quantizer_name().empty() &&
-                               quantizer_meta.quantizer_name().empty();
-    if (column_major_order_ && !legacy_quantizer_layout_) {
+    legacy_quantizer_layout = floating && meta.quantizer_name().empty() &&
+                              quantizer_meta.quantizer_name().empty();
+    if (column_major_order && !legacy_quantizer_layout) {
       LOG_ERROR("Quantizer distance does not support column index.");
       return IndexError_Unsupported;
     }
@@ -102,59 +98,56 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
       return IndexError_Unsupported;
     }
     const bool same_dimensions =
-        meta_.dimension() == quantizer_meta.dimension() &&
-        meta_.extra_meta_size() == quantizer_meta.extra_meta_size();
+        meta.dimension() == quantizer_meta.dimension() &&
+        meta.extra_meta_size() == quantizer_meta.extra_meta_size();
     const bool legacy_cosine_dimensions =
-        legacy_quantizer_layout_ && meta_.metric_name() == "Cosine" &&
-        meta_.extra_meta_size() == 0 &&
+        legacy_quantizer_layout && meta.metric_name() == "Cosine" &&
+        meta.extra_meta_size() == 0 &&
         quantizer_meta.extra_meta_size() == sizeof(float) &&
-        meta_.dimension() == quantizer_meta.dimension() +
-                                 sizeof(float) / quantizer_meta.unit_size();
-    if (meta_.meta_type() != IndexMeta::MT_DENSE ||
-        meta_.meta_type() != quantizer_meta.meta_type() ||
-        meta_.data_type() != quantizer_meta.data_type() ||
+        meta.dimension() == quantizer_meta.dimension() +
+                                sizeof(float) / quantizer_meta.unit_size();
+    if (meta.meta_type() != IndexMeta::MT_DENSE ||
+        meta.meta_type() != quantizer_meta.meta_type() ||
+        meta.data_type() != quantizer_meta.data_type() ||
         (!same_dimensions && !legacy_cosine_dimensions) ||
-        meta_.unit_size() != quantizer_meta.unit_size() ||
-        meta_.element_size() != quantizer_meta.element_size() ||
-        meta_.element_size() !=
+        meta.unit_size() != quantizer_meta.unit_size() ||
+        meta.element_size() != quantizer_meta.element_size() ||
+        meta.element_size() !=
             quantizer_->quantized_datapoint_vector_length() ||
-        meta_.metric_name() != quantizer_meta.metric_name()) {
+        meta.metric_name() != quantizer_meta.metric_name()) {
       LOG_ERROR("The quantizer is unmatched with index meta from container.");
       return IndexError_Mismatch;
     }
-    if (legacy_quantizer_layout_) {
-      distance_matrix_.initialize(quantizer_);
+    if (legacy_quantizer_layout) {
+      distance_matrix.initialize(quantizer_);
     }
-    measure_.reset();
+    measure.reset();
   } else {
     if (!measure) {
-      error_code = InitializeMetric(meta_, &measure_);
+      error_code = InitializeMetric(meta, &measure);
       if (error_code != 0) {
         LOG_ERROR("Failed to initialize index measure %s, error=%d, %s",
-                  meta_.metric_name().c_str(), error_code,
+                  meta.metric_name().c_str(), error_code,
                   IndexError::What(error_code));
         return error_code;
       }
-      if (measure_->query_metric()) {
-        measure_ = measure_->query_metric();
+      if (measure->query_metric()) {
+        measure = measure->query_metric();
       }
-    } else {
-      if (!measure->is_matched(meta_)) {
-        LOG_ERROR(
-            "The index measure is unmatched with index meta from container.");
-        return IndexError_Mismatch;
-      }
-      measure_ = std::move(measure);
+    } else if (!measure->is_matched(meta)) {
+      LOG_ERROR(
+          "The index measure is unmatched with index meta from container.");
+      return IndexError_Mismatch;
     }
-    distance_matrix_.initialize(*measure_);
+    distance_matrix.initialize(*measure);
 
-    if (column_major_order_) {
-      if (!distance_matrix_.is_valid()) {
+    if (column_major_order) {
+      if (!distance_matrix.is_valid()) {
         LOG_ERROR("Lack of distance functions to support column index.");
         return IndexError_Unsupported;
       }
     } else {
-      if (!distance_matrix_.is_valid(1, 1)) {
+      if (!distance_matrix.is_valid(1, 1)) {
         LOG_ERROR("Lack of distance functions to support row index.");
         return IndexError_Unsupported;
       }
@@ -166,42 +159,185 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
     LOG_ERROR("Failed to fetch segment %s", FLAT_SEGMENT_KEYS_SEG_ID.c_str());
     return IndexError_NoExist;
   }
-  features_segment_ = cntr->get(FLAT_SEGMENT_FEATURES_SEG_ID);
-  if (!features_segment_) {
-    LOG_ERROR("Failed to fetch segment %s", FLAT_SEGMENT_KEYS_SEG_ID.c_str());
+  auto features_segment = cntr->get(FLAT_SEGMENT_FEATURES_SEG_ID);
+  if (!features_segment) {
+    LOG_ERROR("Failed to fetch segment %s",
+              FLAT_SEGMENT_FEATURES_SEG_ID.c_str());
     return IndexError_NoExist;
   }
 
-  if (keys_segment->data_size() % sizeof(uint64_t) != 0) {
-    LOG_ERROR("Invalid data size %zu of keys segment",
-              keys_segment->data_size());
+  const size_t keys_size = keys_segment->data_size();
+  if (keys_size % sizeof(uint64_t) != 0) {
+    LOG_ERROR("Invalid data size %zu of keys segment", keys_size);
     return IndexError_InvalidLength;
   }
 
-  size_t keys_count = keys_segment->data_size() / sizeof(uint64_t);
-  if (keys_count * meta_.element_size() != features_segment_->data_size()) {
+  const size_t keys_count = keys_size / sizeof(uint64_t);
+  if (keys_count > kInvalidNodeId) return IndexError_InvalidFormat;
+  const size_t feature_size = meta.element_size();
+  const size_t features_size = features_segment->data_size();
+  if (!feature_size || features_size % feature_size != 0 ||
+      features_size / feature_size != keys_count) {
     LOG_ERROR("Invalid data size %zd of features segment",
-              features_segment_->data_size());
+              features_segment->data_size());
     return IndexError_Mismatch;
   }
 
-  keys_block_.reset();
-  if (keys_segment->read(0, keys_block_, keys_segment->data_size()) !=
-      keys_segment->data_size()) {
-    LOG_ERROR("Failed to read data (%zu bytes) from keys segment",
-              keys_segment->data_size());
-    return IndexError_ReadData;
-  }
-  keys_ = static_cast<const uint64_t *>(keys_block_.data());
-
-  for (size_t i = 0; i < keys_count; i++) {
-    key_id_mapping_[keys_[i]] = i;
+  IndexStorage::MemoryBlock keys_block;
+  if (keys_size && !cntr->vec_buffer_pool()) {
+    if (keys_segment->read(0, keys_block, keys_size) != keys_size) {
+      LOG_ERROR("Failed to read data (%zu bytes) from keys segment", keys_size);
+      return keys_segment->read_error();
+    }
+    if (!keys_block.data()) return IndexError_ReadData;
   }
 
-  container_ = cntr;
+  auto mapping_segment = cntr->get(FLAT_SEGMENT_MAPPING_SEG_ID);
+  if (!mapping_segment ||
+      mapping_segment->data_size() != keys_count * sizeof(uint32_t)) {
+    mapping_segment.reset();
+  }
+
+  bool use_id_map = true;
+  params_.get(PARAM_FLAT_USE_ID_MAP, &use_id_map);
+  std::shared_ptr<KeyIdMap> key_id_mapping;
+  if (use_id_map && keys_count) {
+    key_id_mapping =
+        std::allocate_shared<KeyIdMap>(ailego::BudgetedAllocator<KeyIdMap>{});
+    key_id_mapping->reserve(keys_count);
+
+    // Release key reads before inserting into the budgeted map.
+    std::array<key_t, 512> key_chunk;
+    const auto *mapped_keys = static_cast<const char *>(keys_block.data());
+    for (size_t first = 0; first < keys_count;) {
+      const size_t count = std::min(keys_count - first, key_chunk.size());
+      const size_t offset = first * sizeof(key_t);
+      const char *chunk;
+      if (mapped_keys) {
+        chunk = mapped_keys + offset;
+      } else {
+        const size_t bytes = count * sizeof(key_t);
+        if (keys_segment->fetch(offset, key_chunk.data(), bytes) != bytes) {
+          return keys_segment->read_error();
+        }
+        chunk = reinterpret_cast<const char *>(key_chunk.data());
+      }
+      for (size_t i = 0; i < count; ++i) {
+        key_t key;
+        std::memcpy(&key, chunk + i * sizeof(key), sizeof(key));
+        key_id_mapping->insert_or_assign(key, static_cast<node_id_t>(first + i));
+      }
+      first += count;
+    }
+  }
+
+  meta_ = std::move(meta);
+  column_major_order_ = column_major_order;
+  legacy_quantizer_layout_ = legacy_quantizer_layout;
+  distance_matrix_ = std::move(distance_matrix);
+  measure_ = std::move(measure);
+  features_segment_ = std::move(features_segment);
+  keys_segment_ = std::move(keys_segment);
+  keys_block_ = std::move(keys_block);
+  mapping_segment_ = std::move(mapping_segment);
+  key_id_mapping_ = std::move(key_id_mapping);
+  container_ = std::move(cntr);
   magic_ = IndexContext::GenerateMagic();
   stats_.set_loaded_count(keys_count);
   stats_.set_loaded_costtime(stamp.milli_seconds());
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+}
+
+template <size_t BATCH_SIZE>
+int FlatSearcher<BATCH_SIZE>::read_key(size_t index, key_t &key) const {
+  if (!keys_segment_ || index >= keys_segment_->data_size() / sizeof(key)) {
+    return IndexError_OutOfRange;
+  }
+  const size_t offset = index * sizeof(key);
+  if (const auto *keys = static_cast<const char *>(keys_block_.data())) {
+    std::memcpy(&key, keys + offset, sizeof(key));
+    return 0;
+  }
+  if (keys_segment_->fetch(offset, &key, sizeof(key)) != sizeof(key)) {
+    return keys_segment_->read_error();
+  }
+  return 0;
+}
+
+template <size_t BATCH_SIZE>
+int FlatSearcher<BATCH_SIZE>::read_mapping(size_t index, uint32_t &id) const {
+  if (!mapping_segment_ ||
+      index >= mapping_segment_->data_size() / sizeof(id)) {
+    return IndexError_OutOfRange;
+  }
+  const size_t offset = index * sizeof(id);
+  if (const auto *mapping = mapping_segment_->base_data()) {
+    std::memcpy(&id, mapping + offset, sizeof(id));
+    return 0;
+  }
+  if (mapping_segment_->fetch(offset, &id, sizeof(id)) != sizeof(id)) {
+    return mapping_segment_->read_error();
+  }
+  return 0;
+}
+
+template <size_t BATCH_SIZE>
+int FlatSearcher<BATCH_SIZE>::lookup_id(key_t key, node_id_t *out) const {
+  if (!out) return IndexError_InvalidArgument;
+  *out = kInvalidNodeId;
+  if (key_id_mapping_) {
+    const auto it = key_id_mapping_->find(key);
+    if (it == key_id_mapping_->end()) return IndexError_NoExist;
+    *out = it->second;
+    return 0;
+  }
+  if (!keys_segment_) return IndexError_NoReady;
+  const size_t count = keys_segment_->data_size() / sizeof(key_t);
+  if (count == 0) return IndexError_NoExist;
+  if (!mapping_segment_) return IndexError_NoReady;
+
+  size_t lo = 0;
+  size_t hi = count;
+  while (lo < hi) {
+    const size_t mid = lo + (hi - lo) / 2;
+    uint32_t row_id = 0;
+    int ret = read_mapping(mid, row_id);
+    if (ret != 0) return ret;
+    key_t mid_key = 0;
+    ret = read_key(row_id, mid_key);
+    if (ret != 0) return ret;
+    if (mid_key < key) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if (lo == count) return IndexError_NoExist;
+
+  uint32_t row_id = 0;
+  int ret = read_mapping(lo, row_id);
+  if (ret != 0) return ret;
+  key_t found_key = 0;
+  ret = read_key(row_id, found_key);
+  if (ret != 0) return ret;
+  if (found_key != key) return IndexError_NoExist;
+
+  // Match key_id_mapping_->insert_or_assign: return the largest row id if
+  // duplicate keys exist in the sorted mapping.
+  node_id_t best = row_id;
+  for (size_t pos = lo + 1; pos < count; ++pos) {
+    uint32_t next_id = 0;
+    ret = read_mapping(pos, next_id);
+    if (ret != 0) return ret;
+    key_t next_key = 0;
+    ret = read_key(next_id, next_key);
+    if (ret != 0) return ret;
+    if (next_key != key) break;
+    if (next_id > best) best = next_id;
+  }
+  *out = best;
   return 0;
 }
 
@@ -258,12 +394,13 @@ int FlatSearcher<BATCH_SIZE>::search_impl(const void *query,
     bf_context->reset(this);
   }
   if (!bf_context->threshold_is_valid()) return IndexError_NoReady;
-  if (bf_context->group_by_search()) {
-    return bf_context->group_by_search_impl(query, qmeta, 1);
-  } else {
-    return (column_major_order_ ? bf_context->search_column(query, qmeta)
-                                : bf_context->search_row(query, qmeta));
-  }
+  return bf_context->run_search(1, [&] {
+    if (bf_context->group_by_search()) {
+      return bf_context->group_by_search_impl(query, qmeta, 1);
+    }
+    return column_major_order_ ? bf_context->search_column(query, qmeta)
+                               : bf_context->search_row(query, qmeta);
+  });
 }
 
 template <size_t BATCH_SIZE>
@@ -291,12 +428,13 @@ int FlatSearcher<BATCH_SIZE>::search_impl(const void *query,
 
   if (!bf_context->threshold_is_valid()) return IndexError_NoReady;
 
-  if (bf_context->group_by_search()) {
-    return bf_context->group_by_search_impl(query, qmeta, count);
-  } else {
-    return (column_major_order_ ? bf_context->search_column(query, qmeta, count)
-                                : bf_context->search_row(query, qmeta, count));
-  }
+  return bf_context->run_search(count, [&] {
+    if (bf_context->group_by_search()) {
+      return bf_context->group_by_search_impl(query, qmeta, count);
+    }
+    return column_major_order_ ? bf_context->search_column(query, qmeta, count)
+                               : bf_context->search_row(query, qmeta, count);
+  });
 }
 
 template <size_t BATCH_SIZE>
@@ -329,7 +467,9 @@ int FlatSearcher<BATCH_SIZE>::search_bf_by_p_keys_impl(
 
   if (!bf_context->threshold_is_valid()) return IndexError_NoReady;
 
-  return bf_context->search_bf_by_p_keys_impl(query, p_keys, qmeta, count);
+  return bf_context->run_search(count, [&] {
+    return bf_context->search_bf_by_p_keys_impl(query, p_keys, qmeta, count);
+  });
 }
 
 template <size_t BATCH_SIZE>

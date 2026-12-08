@@ -30,7 +30,9 @@
 #include "tests/test_util.h"
 #include "zvec/core/framework/index_holder.h"
 #include "zvec/core/interface/index.h"
+#include "zvec/core/interface/index_factory.h"
 #include "zvec/core/interface/index_param_builders.h"
+#include "../../ailego/buffer/pool_payload_budget.h"
 
 namespace zvec::core_interface {
 namespace {
@@ -195,6 +197,121 @@ INSTANTIATE_TEST_SUITE_P(
     [](const testing::TestParamInfo<EntryScoreCase> &info) {
       return info.param.name;
     });
+
+TEST(HnswRabitqMergeTest, MappedRawVectorsFitBelowOneVectorOfBudget) {
+  if (!rabitqlib::cpu::has_avx512_core() && !rabitqlib::cpu::has_avx2() &&
+      !rabitqlib::cpu::has_neon()) {
+    GTEST_SKIP() << "CPU does not support AVX2/FMA, AVX512F/BW/DQ, or NEON";
+  }
+
+  constexpr uint32_t dimension = 512;
+  constexpr uint32_t degree = 256;
+  constexpr uint32_t count = degree + 1;
+  constexpr size_t merge_budget = 1024;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  auto &budget = ailego::PoolPayloadBudget::get_instance();
+  const size_t old_capacity = budget.capacity();
+  ASSERT_EQ(0, budget.init(64U << 20));
+  auto reset_budget = ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(old_capacity)); });
+
+  const std::string source_path = "hnsw_rabitq_merge_budget_source";
+  const std::string target_path = "hnsw_rabitq_merge_budget_target";
+  auto remove_indexes = [&] {
+    test_util::RemoveTestFiles(source_path + "*");
+    test_util::RemoveTestFiles(target_path + "*");
+  };
+  remove_indexes();
+  auto cleanup = ailego::ScopeGuard::Make(remove_indexes);
+
+  auto flat_param = FlatIndexParamBuilder()
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_data_type(DataType::DT_FP32)
+                        .with_dimension(dimension)
+                        .build();
+  auto source = IndexFactory::CreateAndInitIndex(*flat_param);
+  ASSERT_NE(nullptr, source);
+  ASSERT_EQ(0, source->open(source_path, {mmap, true}));
+  auto close_source = ailego::ScopeGuard::Make([&] { source->close(); });
+  std::vector<std::vector<float>> vectors(count, std::vector<float>(dimension));
+  std::mt19937 generator(20261205);
+  std::uniform_real_distribution<float> distribution(-1.0f, 1.0f);
+  for (uint32_t id = 0; id < count; ++id) {
+    for (float &value : vectors[id]) value = distribution(generator);
+    ASSERT_EQ(0, source->add(VectorData{DenseVector{vectors[id].data()}}, id));
+  }
+  ASSERT_EQ(0, source->close());
+  ASSERT_EQ(0, source->open(source_path, {mmap, false, true}));
+
+  auto provider = source->create_index_provider();
+  ASSERT_NE(nullptr, provider);
+  core::IndexMeta meta(DataType::DT_FP32, dimension);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  ailego::Params converter_params;
+  converter_params.set(core::PARAM_RABITQ_TOTAL_BITS, kTotalBits);
+  converter_params.set(core::PARAM_RABITQ_NUM_CLUSTERS, 1U);
+  core::RabitqConverter converter;
+  ASSERT_EQ(0, converter.init(meta, converter_params));
+  ASSERT_EQ(0, converter.train(provider));
+  core::IndexReformer::Pointer reformer;
+  ASSERT_EQ(0, converter.to_reformer(&reformer));
+  auto target_param = HNSWRabitqIndexParamBuilder()
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_data_type(DataType::DT_FP32)
+                          .with_dimension(dimension)
+                          .with_m(degree)
+                          .with_ef_construction(2 * degree)
+                          .with_total_bits(kTotalBits)
+                          .with_provider(provider)
+                          .with_reformer(reformer)
+                          .build();
+  auto target = IndexFactory::CreateAndInitIndex(*target_param);
+  ASSERT_NE(nullptr, target);
+  ASSERT_EQ(0, target->open(target_path, {mmap, true}));
+  auto close_target = ailego::ScopeGuard::Make([&] { target->close(); });
+
+  {
+    ASSERT_GT(budget.available(), merge_budget);
+    const size_t held = budget.available() - merge_budget;
+    ASSERT_TRUE(budget.try_charge_external(held));
+    auto release_budget =
+        ailego::ScopeGuard::Make([&] { budget.release_external(held); });
+    ASSERT_EQ(merge_budget, budget.available());
+    const auto waits = budget.stats().capacity_waits;
+    ASSERT_EQ(0, target->merge({source}, {}));
+    EXPECT_EQ(waits, budget.stats().capacity_waits);
+  }
+
+  EXPECT_EQ(count, target->get_doc_count());
+  auto context = target->index_searcher()->create_context();
+  const auto *graph =
+      dynamic_cast<const core::HnswRabitqContext *>(context.get());
+  ASSERT_NE(nullptr, graph);
+  const auto &entity = graph->get_entity();
+  ASSERT_EQ(degree, entity.get_key(degree));
+  // An incomplete neighbor search can leave the graph sparse despite a
+  // successful merge. The last node should connect to all existing nodes.
+  const auto neighbors = entity.get_neighbors(0, degree);
+  ASSERT_EQ(degree, neighbors.size());
+  std::vector<bool> seen(degree);
+  for (size_t i = 0; i < neighbors.size(); ++i) {
+    const auto key = entity.get_key(neighbors[i]);
+    ASSERT_LT(key, degree);
+    EXPECT_FALSE(seen[key]);
+    seen[key] = true;
+  }
+
+  auto query_param =
+      HNSWRabitqQueryParamBuilder().with_topk(1).with_ef_search(64).build();
+  for (uint32_t id : {0U, count / 2, count - 1}) {
+    SCOPED_TRACE(id);
+    SearchResult result;
+    ASSERT_EQ(0, target->search(VectorData{DenseVector{vectors[id].data()}},
+                                query_param, &result));
+    ASSERT_EQ(1U, result.doc_list_.size());
+    EXPECT_EQ(id, result.doc_list_[0].key());
+  }
+}
 
 }  // namespace
 }  // namespace zvec::core_interface

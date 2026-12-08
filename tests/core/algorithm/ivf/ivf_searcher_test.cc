@@ -5248,6 +5248,117 @@ TEST(IVFTurboCentroids, CosineNprobeUsesEveryCoordinateAndIgnoresVectorNorm) {
   ASSERT_EQ(0, searcher.unload());
 }
 
+TEST_F(IVFSearcherTest, CentroidRankingSkipsIdMapUnderTightBudget) {
+  auto &budget = PoolPayloadBudget::get_instance();
+  const size_t previous_capacity = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore_budget =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
+
+  constexpr uint32_t kDim = 8;
+  constexpr uint32_t kCentroids = 1024;
+  constexpr uint32_t kTopK = 8;
+  IndexMeta meta(IndexMeta::DT_FP32, kDim);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+
+  // Assign non-monotonic centroid values so nearest-centroid ranking is
+  // non-trivial and independent of row order.
+  std::vector<float> centroid_values(kCentroids);
+  for (uint32_t i = 0; i < kCentroids; ++i) {
+    centroid_values[i] = static_cast<float>((i * 257u + 13u) % kCentroids);
+  }
+  auto trainer = CreateFixedCentroidTrainer(meta, centroid_values);
+  ASSERT_NE(nullptr, trainer);
+
+  auto holder = std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(kDim);
+  NumericalVector<float> vec(kDim);
+  for (uint32_t i = 0; i < kCentroids; ++i) {
+    for (uint32_t d = 0; d < kDim; ++d) vec[d] = centroid_values[i];
+    ASSERT_TRUE(holder->emplace(i, vec));
+  }
+
+  IVFBuilder builder;
+  Params builder_params;
+  builder_params.set(PARAM_IVF_BUILDER_CENTROID_COUNT,
+                     std::to_string(kCentroids));
+  ASSERT_EQ(0, builder.init(meta, builder_params));
+  ASSERT_EQ(0, builder.train(trainer));
+  ASSERT_EQ(0, builder.build(IndexThreads::Pointer(), holder));
+
+  const std::string path = "ivf_centroid_ranking_no_id_map.index";
+  const auto cleanup = ScopeGuard::Make([&] { File::Delete(path); });
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_NE(nullptr, dumper);
+  ASSERT_EQ(0, dumper->create(path));
+  ASSERT_EQ(0, builder.dump(dumper));
+  ASSERT_EQ(0, dumper->close());
+
+  constexpr float kQueryValue = 300.25f;
+  std::vector<float> query(kDim, kQueryValue);
+  std::vector<uint32_t> expected_order(kCentroids);
+  std::iota(expected_order.begin(), expected_order.end(), 0u);
+  std::sort(expected_order.begin(), expected_order.end(),
+            [&](uint32_t a, uint32_t b) {
+              const float da = std::fabs(centroid_values[a] - kQueryValue);
+              const float db = std::fabs(centroid_values[b] - kQueryValue);
+              return da != db ? da < db : a < b;
+            });
+
+  for (const char *backend : {"MMapFileReadStorage", "BufferReadStorage"}) {
+    SCOPED_TRACE(backend);
+    auto storage = IndexFactory::CreateStorage(backend);
+    ASSERT_NE(nullptr, storage);
+    ASSERT_EQ(0, storage->init(Params()));
+    ASSERT_EQ(0, storage->open(path, false));
+
+    // A 1024-entry Flat hash map would not fit inside a tight reopen budget,
+    // while IVF centroid search without an ID map must load and rank cleanly.
+    const size_t headroom =
+        std::string(backend) == "BufferReadStorage" ? 192UL * 1024 : 32UL * 1024;
+    const size_t available = budget.available();
+    ASSERT_GT(available, headroom);
+    const size_t held = available - headroom;
+    ASSERT_TRUE(budget.try_charge_external(held));
+    const auto release =
+        ScopeGuard::Make([&] { budget.release_external(held); });
+
+    Params search_params;
+    search_params.set(PARAM_IVF_SEARCHER_NPROBE, kTopK);
+    search_params.set(PARAM_IVF_SEARCHER_SCAN_RATIO, 1.0);
+    search_params.set(PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 0U);
+    IVFSearcher searcher;
+    ASSERT_EQ(0, searcher.init(search_params));
+    ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+
+    auto context = searcher.create_context();
+    ASSERT_NE(nullptr, context);
+    auto *ivf_context = dynamic_cast<IVFSearcherContext *>(context.get());
+    ASSERT_NE(nullptr, ivf_context);
+    context->set_topk(kTopK);
+    ASSERT_EQ(0, searcher.search_impl(query.data(),
+                                      IndexQueryMeta(IndexMeta::DT_FP32, kDim),
+                                      context));
+
+    const auto &centroid_hits = ivf_context->centroid_searcher_ctx()->result();
+    ASSERT_EQ(kTopK, centroid_hits.size());
+    for (uint32_t i = 0; i < kTopK; ++i) {
+      EXPECT_EQ(expected_order[i], centroid_hits[i].key());
+      if (i > 0) {
+        EXPECT_LE(centroid_hits[i - 1].score(), centroid_hits[i].score());
+      }
+    }
+    const auto &doc_hits = context->result();
+    ASSERT_EQ(kTopK, doc_hits.size());
+    for (uint32_t i = 0; i < kTopK; ++i) {
+      EXPECT_EQ(expected_order[i], doc_hits[i].key());
+    }
+
+    context.reset();
+    ASSERT_EQ(0, searcher.unload());
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
 }  // namespace
 }  // namespace core
 }  // namespace zvec

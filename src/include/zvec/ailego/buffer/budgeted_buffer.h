@@ -152,6 +152,11 @@ class BudgetedAlignedBuffer {
     resize_with_budget(bytes, alignment, false);
   }
 
+  // Optional scratch held alongside page pins cannot wait for reclaim.
+  void resize_optional(size_t bytes, size_t alignment) {
+    resize_with_budget<false>(bytes, alignment, false);
+  }
+
   // File-backed readers may share the process limit with a separately
   // sized page cache. Their private scratch does not occupy cache slots.
   void resize_process_rss(size_t bytes, size_t alignment) {
@@ -159,6 +164,7 @@ class BudgetedAlignedBuffer {
   }
 
  private:
+  template <bool WaitForReclaim = true>
   void resize_with_budget(size_t bytes, size_t alignment, bool process_only) {
     if (bytes == size_ && alignment == alignment_ &&
         process_only_ == process_only)
@@ -188,7 +194,7 @@ class BudgetedAlignedBuffer {
                               ? MemoryLimitPool::retained_block_size(
                                     size_ + alignment_padding(alignment_))
                               : memory_.bytes();
-      if (bytes >= kRetainedThreshold && pool.capacity()) {
+      if (WaitForReclaim && bytes >= kRetainedThreshold && pool.capacity()) {
         // Retained blocks provide 64-byte alignment. Larger alignments need
         // room for an interior pointer; release the original base below.
         const size_t padding = alignment_padding(alignment);
@@ -208,7 +214,7 @@ class BudgetedAlignedBuffer {
       } else {
         if (held && bytes > pool.native_allocation_limit(held))
           throw std::bad_alloc();
-        replacement.memory_.add_for_allocation(bytes, [&] {
+        replacement.memory_.add_for_allocation<WaitForReclaim>(bytes, [&] {
           replacement.data_ =
               ::operator new(bytes, std::align_val_t{alignment});
         });

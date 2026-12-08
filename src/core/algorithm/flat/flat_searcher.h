@@ -15,6 +15,7 @@
 #include <memory>
 #include <unordered_map>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/budgeted_allocator.h>
 #include <zvec/ailego/container/params.h>
 #include <zvec/core/framework/index_searcher.h>
 #include "utility/legacy_read_buffer.h"
@@ -23,6 +24,11 @@
 
 namespace zvec {
 namespace core {
+
+template <size_t BATCH_SIZE>
+class FlatSearcherContext;
+template <size_t BATCH_SIZE>
+class FlatSearcherProvider;
 
 /*! Flat Searcher
  */
@@ -60,6 +66,7 @@ class FlatSearcher : public IndexSearcher {
 
   //! Unload index
   int unload() override {
+    magic_ = IndexContext::GenerateMagic();
     distance_matrix_ = {};
     quantizer_.reset();
     container_ = nullptr;
@@ -67,9 +74,9 @@ class FlatSearcher : public IndexSearcher {
     legacy_quantizer_layout_ = false;
     features_segment_ = nullptr;
     keys_block_.reset();
-    keys_ = nullptr;
-    key_id_mapping_.clear();
-    mapping_.clear();
+    keys_segment_.reset();
+    mapping_segment_.reset();
+    key_id_mapping_.reset();
     return 0;
   }
 
@@ -138,24 +145,14 @@ class FlatSearcher : public IndexSearcher {
     return read_block_size_;
   }
 
-  //! Retrieve primary key via index id
-  uint64_t key(size_t i) const {
-    return keys_[i];
-  }
+  // Retrieve index id via primary key, distinguishing missing keys from read
+  // errors when resolving on demand through the persisted sorted mapping.
+  int lookup_id(key_t key, node_id_t *id) const;
 
   // Retrieve index id via primary key
   node_id_t get_id(key_t key) const {
-    auto it = key_id_mapping_.find(key);
-    if (it != key_id_mapping_.end()) {
-      return it->second;
-    } else {
-      return kInvalidNodeId;
-    }
-  }
-
-  //! Retrieve primary key via index id
-  uint32_t local_index(size_t i) const {
-    return mapping_[i];
+    node_id_t id = kInvalidNodeId;
+    return lookup_id(key, &id) == 0 ? id : kInvalidNodeId;
   }
 
   //! Retrieve primary key via index id
@@ -179,10 +176,20 @@ class FlatSearcher : public IndexSearcher {
 
   //! Clone a features segment
   IndexStorage::Segment::Pointer clone_features_segment() const {
-    return features_segment_->clone();
+    return features_segment_ ? features_segment_->clone() : nullptr;
   }
 
   const void *get_vector(key_t key) const override {
+    if (!container_) return nullptr;
+    if (const auto *base = features_segment_->base_data()) {
+      const size_t size = meta_.element_size();
+      if (!size) return nullptr;
+      const size_t count = features_segment_->data_size() / size;
+      const auto id = get_id(key);
+      if (id >= count) return nullptr;
+      if (!column_major_order_ || id >= count - count % BATCH_SIZE)
+        return base + id * size;
+    }
     // The provider below is temporary, so retain only independent bytes here.
     static thread_local LegacyReadBuffer buffer;
     IndexStorage::MemoryBlock block;
@@ -205,13 +212,27 @@ class FlatSearcher : public IndexSearcher {
   }
 
  private:
+  friend class FlatSearcherContext<BATCH_SIZE>;
+  friend class FlatSearcherProvider<BATCH_SIZE>;
+
+  using KeyIdMap = std::unordered_map<
+      key_t, node_id_t, std::hash<key_t>, std::equal_to<key_t>,
+      ailego::BudgetedAllocator<std::pair<const key_t, node_id_t>>>;
+
+  std::shared_ptr<FlatSearcherProvider<BATCH_SIZE>> create_flat_provider()
+      const;
+
   //! Validate turbo query records, preserving legacy metric assertions.
   int check_query_meta(const IndexQueryMeta &qmeta) const;
 
+  int read_key(size_t index, key_t &key) const;
+  int read_mapping(size_t index, uint32_t &id) const;
+
   //! Members
+  IndexStorage::Segment::Pointer keys_segment_;
   IndexStorage::MemoryBlock keys_block_{};
-  const uint64_t *keys_{nullptr};
-  std::unordered_map<key_t, node_id_t> key_id_mapping_;
+  IndexStorage::Segment::Pointer mapping_segment_;
+  std::shared_ptr<KeyIdMap> key_id_mapping_;
   uint32_t magic_{IndexContext::GenerateMagic()};
   uint32_t read_block_size_{FLAT_DEFAULT_READ_BLOCK_SIZE};
   bool column_major_order_{false};
@@ -222,8 +243,6 @@ class FlatSearcher : public IndexSearcher {
   turbo::Quantizer::Pointer quantizer_{};
   ailego::Params params_{};
   IndexStorage::Segment::Pointer features_segment_{};
-  mutable std::vector<uint32_t> mapping_{};
-  mutable std::mutex mapping_mutex_{};
   FlatDistanceMatrix<BATCH_SIZE> distance_matrix_{};
   IndexSearcher::Stats stats_{};
 };

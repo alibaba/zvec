@@ -42,9 +42,9 @@ Status VectorColumnIndexer::create_proxima_index(
     return Status::InvalidArgument(index_param_result.error().message());
   }
   auto &index_param = index_param_result.value();
-
-  index = core_interface::IndexFactory::CreateAndInitIndex(*index_param);
-  if (index == nullptr) {
+  auto candidate =
+      core_interface::IndexFactory::CreateAndInitIndex(*index_param);
+  if (candidate == nullptr) {
     return Status::InternalError("Failed to create index");
   }
 
@@ -53,12 +53,14 @@ Status VectorColumnIndexer::create_proxima_index(
           ? core_interface::StorageOptions::StorageType::kMMAP
           : core_interface::StorageOptions::StorageType::kBufferPool;
 
-  if (0 != index->open(this->index_file_path(),
-                       {storage_type, read_options.create_new,
-                        read_options.read_only})) {
-    return Status::InternalError("Failed to open index");
+  const int ret = candidate->open(
+      index_file_path_,
+      {storage_type, read_options.create_new, read_options.read_only});
+  if (ret != 0) {
+    return ProximaEngineHelper::index_status(ret, "Failed to open index");
   }
 
+  index = std::move(candidate);
   return Status::OK();
 }
 
@@ -67,10 +69,8 @@ Status VectorColumnIndexer::flush() {
     return Status::InvalidArgument("Index not opened");
   }
 
-  if (0 != index->flush()) {
-    return Status::InternalError("Failed to flush index");
-  }
-  return Status::OK();
+  return ProximaEngineHelper::index_status(index->flush(),
+                                          "Failed to flush index");
 }
 
 
@@ -79,8 +79,9 @@ Status VectorColumnIndexer::close() {
     return Status::InvalidArgument("Index not opened");
   }
 
-  if (0 != index->close()) {
-    return Status::InternalError("Failed to close index");
+  const int ret = index->close();
+  if (ret != 0) {
+    return ProximaEngineHelper::index_status(ret, "Failed to close index");
   }
   index.reset();
   return Status::OK();
@@ -91,8 +92,9 @@ Status VectorColumnIndexer::destroy() {
     return Status::InvalidArgument("Index not opened");
   }
 
-  if (close() != Status::OK()) {
-    return Status::InternalError("Failed to close index");
+  auto status = close();
+  if (!status.ok()) {
+    return status;
   }
   if (!ailego::File::RemovePath(index_file_path_)) {
     return Status::InternalError("Failed to remove index file");
@@ -125,12 +127,10 @@ Status VectorColumnIndexer::merge(
   if (engine_filter == nullptr) {
     return Status::InvalidArgument("Failed to convert filter");
   }
-  if (0 !=
+  const int ret =
       index->merge(engine_indexers, *engine_filter,
-                   {merge_options.write_concurrency, merge_options.pool})) {
-    return Status::InternalError("Failed to merge index");
-  }
-  return Status::OK();
+                   {merge_options.write_concurrency, merge_options.pool});
+  return ProximaEngineHelper::index_status(ret, "Failed to merge index");
 }
 
 Status VectorColumnIndexer::insert(
@@ -141,10 +141,9 @@ Status VectorColumnIndexer::insert(
 
   auto engine_vector_data =
       ProximaEngineHelper::convert_to_engine_vector(vector_data, is_sparse_);
-  if (0 != index->add(engine_vector_data.value(), doc_id)) {
-    return Status::InternalError("Failed to add vector to index");
-  }
-  return Status::OK();
+  return ProximaEngineHelper::index_status(
+      index->add(engine_vector_data.value(), doc_id),
+      "Failed to add vector to index");
 }
 
 Result<vector_column_params::VectorDataBuffer> VectorColumnIndexer::fetch(
@@ -155,9 +154,10 @@ Result<vector_column_params::VectorDataBuffer> VectorColumnIndexer::fetch(
 
   auto vector_data_buffer = core_interface::VectorDataBuffer();
 
-  if (0 != index->fetch(doc_id, &vector_data_buffer)) {
-    return tl::make_unexpected(
-        Status::InternalError("Failed to fetch vector from index"));
+  const int ret = index->fetch(doc_id, &vector_data_buffer);
+  if (ret != 0) {
+    return tl::make_unexpected(ProximaEngineHelper::index_status(
+        ret, "Failed to fetch vector from index"));
   }
   return ProximaEngineHelper::move_from_engine_vector_buffer(
              std::move(vector_data_buffer), is_sparse_)
@@ -192,10 +192,11 @@ Result<IndexResults::Ptr> VectorColumnIndexer::search(
   } else {
     engine_query_param->bf_pks = nullptr;
   }
-  if (0 != index->search(engine_vector_data.value(),
-                         std::move(engine_query_param), &search_result)) {
+  const int ret = index->search(engine_vector_data.value(),
+                                std::move(engine_query_param), &search_result);
+  if (ret != 0) {
     return tl::make_unexpected(
-        Status::InternalError("Failed to search vector"));
+        ProximaEngineHelper::index_status(ret, "Failed to search vector"));
   }
 
   // Return grouped results when group_by is active

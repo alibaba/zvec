@@ -73,8 +73,8 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> VectorRecallNode::gen() {
       auto vector_ret = state.self_->prepare();
       if (!vector_ret) {
         return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-            arrow::Status::ExecutionError("prepare vector failed:",
-                                          vector_ret.error().c_str()));
+            Util::to_arrow_status(vector_ret.error(),
+                                  "prepare vector failed:"));
       }
       state.vector_result_ = vector_ret.value();
       state.iter_ = state.vector_result_->create_iterator();
@@ -90,8 +90,8 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> VectorRecallNode::gen() {
     auto record_batch = state.collect_batch();
     if (!record_batch.ok()) {
       return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-          arrow::Status::ExecutionError("collect batch failed:",
-                                        record_batch.status().ToString()));
+          Util::wrap_arrow_status(record_batch.status(),
+                                  "collect batch failed:"));
     }
     cp::ExecBatch exec_batch(*record_batch.ValueOrDie());
     return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
@@ -259,8 +259,8 @@ VectorRecallNode::State::collect_batch() {
             *self_->segment_, field.field_name, indices);
       }
       if (!array_res) {
-        return arrow::Status::ExecutionError("fetch vector failed:",
-                                             array_res.error().c_str());
+        return Util::to_arrow_status(array_res.error(),
+                                     "fetch vector failed:");
       }
       ARROW_ASSIGN_OR_RAISE(
           record_batch,

@@ -14,12 +14,13 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
+#include <zvec/ailego/buffer/budgeted_allocator.h>
 #include "utility/legacy_read_buffer.h"
 #include "flat_distance_matrix.h"
 #include "flat_searcher.h"
-// #include "flat_streamer.h"
 #include "flat_utility.h"
 
 namespace zvec {
@@ -31,18 +32,19 @@ template <size_t BATCH_SIZE>
 class FlatSearcherProvider : public IndexProvider {
  public:
   //! Constructor
-  FlatSearcherProvider(const FlatSearcher<BATCH_SIZE> *owner) {
-    feature_size_ = owner->meta().element_size();
-    features_segment_ = owner->clone_features_segment();
-    total_vector_count_ =
-        features_segment_->data_size() / owner->meta().element_size();
-    owner_ = owner;
-  }
+  FlatSearcherProvider(const FlatSearcher<BATCH_SIZE> *owner,
+                       IndexStorage::Segment::Pointer features)
+      : owner_(owner),
+        features_segment_(std::move(features)),
+        feature_size_(owner->meta().element_size()),
+        total_vector_count_(features_segment_->data_size() / feature_size_),
+        magic_(owner->magic()) {}
 
   //! Create a new iterator
   IndexProvider::Iterator::Pointer create_iterator() override {
+    if (magic_ != owner_->magic()) return nullptr;
     return IndexProvider::Iterator::Pointer(
-        new (std::nothrow) FlatSearcherProvider::Iterator(owner_));
+        new (std::nothrow) Iterator(owner_, features_segment_));
   }
 
   //! Retrieve count of vectors
@@ -67,15 +69,22 @@ class FlatSearcherProvider : public IndexProvider {
 
   //! Retrieve a vector using a primary key
   const void *get_vector(uint64_t key) const override {
+    if (magic_ != owner_->magic()) return nullptr;
     IndexStorage::MemoryBlock block;
     return get_vector(key, block) == 0
                ? legacy_buffer_.assign(block, feature_size_)
                : nullptr;
   }
 
+  //! Keep the storage open and the row stable while using a mapped view.
   int get_vector(uint64_t key,
                  IndexStorage::MemoryBlock &block) const override {
-    return get_vector_by_index(owner_->get_id(key), block);
+    block.reset();
+    if (magic_ != owner_->magic()) return IndexError_NoReady;
+    node_id_t id = kInvalidNodeId;
+    const int ret = owner_->lookup_id(key, &id);
+    if (ret != 0) return ret;
+    return get_vector_by_index(id, block);
   }
 
   //! Retrieve the owner class
@@ -84,106 +93,117 @@ class FlatSearcherProvider : public IndexProvider {
   }
 
  protected:
+  friend class FlatSearcherContext<BATCH_SIZE>;
+
   /*! Brute Force Provider Iterator
    */
   class Iterator : public IndexProvider::Iterator {
    public:
     //! Constructor
-    Iterator(const FlatSearcher<BATCH_SIZE> *owner) {
-      block_buffer_.resize(BATCH_SIZE * owner->meta().element_size());
-      feature_size_ = owner->meta().element_size();
-      features_segment_ = owner->clone_features_segment();
-      total_vector_count_ =
-          features_segment_->data_size() / owner->meta().element_size();
-      owner_ = owner;
-      cursor_index_ = 0;
-      offset_ = 0;
-      this->next_block();
+    Iterator(const FlatSearcher<BATCH_SIZE> *owner,
+             IndexStorage::Segment::Pointer features)
+        : owner_(owner),
+          features_segment_(std::move(features)),
+          feature_size_(owner->meta().element_size()),
+          total_vector_count_(features_segment_->data_size() / feature_size_),
+          magic_(owner->magic()) {
+      next_block();
     }
 
     //! Retrieve pointer of data
     //! NOTICE: the vec feature will be changed after iterating to next, so
     //! the caller need to keep a copy of it before iterator to next vector
     const void *data() const override {
-      return data_;
+      return is_valid() ? data_ : nullptr;
     }
 
     //! Test if the iterator is valid
     bool is_valid() const override {
-      return (!invalid_ && cursor_index_ < total_vector_count_);
+      return status() == 0 && cursor_index_ < total_vector_count_;
     }
 
     //! Retrieve primary key
     uint64_t key() const override {
-      return owner_->key(cursor_index_);
+      if (!is_valid()) return kInvalidKey;
+      uint64_t key;
+      status_ = owner_->read_key(cursor_index_, key);
+      return status_ == 0 ? key : kInvalidKey;
+    }
+
+    int status() const override {
+      return magic_ == owner_->magic() ? status_ : IndexError_NoReady;
     }
 
     //! Next iterator
     void next() override {
+      if (!is_valid()) return;
       ++cursor_index_;
 
-      if ((cursor_index_ % BATCH_SIZE) != 0) {
+      if (cursor_index_ < total_vector_count_ && cursor_index_ % BATCH_SIZE) {
         data_ += feature_size_;
       } else {
-        this->next_block();
+        next_block();
       }
     }
 
    protected:
     //! Read a block of data
-    void next_block() {
-      size_t read_size = 0;
+    void next_block() try {
+      read_block_.reset();
+      data_ = nullptr;
+      if (cursor_index_ == total_vector_count_) return;
 
-      if (cursor_index_ >= total_vector_count_) {
-        invalid_ = true;
-        return;
-      }
-
-      if (cursor_index_ + BATCH_SIZE < total_vector_count_) {
-        read_size = BATCH_SIZE * feature_size_;
-      } else {
-        read_size = (total_vector_count_ - cursor_index_) * feature_size_;
-      }
+      const size_t count =
+          std::min(BATCH_SIZE, total_vector_count_ - cursor_index_);
+      const size_t read_size = count * feature_size_;
+      const bool transpose =
+          owner_->column_major_order() && count == BATCH_SIZE;
+      if (transpose) block_buffer_.resize(read_size);
       if (features_segment_->read(offset_, read_block_, read_size) !=
           read_size) {
         LOG_ERROR("Failed to read data (%zu bytes) from features segment",
                   read_size);
-        invalid_ = true;
+        status_ = features_segment_->read_error();
+        read_block_.reset();
         return;
       }
       offset_ += read_size;
 
       // The order of data may be a column format, convert it to the row format.
-      if (owner_->column_major_order() &&
-          read_size == BATCH_SIZE * feature_size_) {
+      if (transpose) {
         uint32_t align_size =
             IndexMeta::AlignSizeof(owner_->meta().data_type());
         ReverseTranspose<BATCH_SIZE>(align_size, read_block_.data(),
                                      feature_size_ / align_size,
-                                     &block_buffer_[0]);
+                                     block_buffer_.data());
         data_ = block_buffer_.data();
+        read_block_.reset();
       } else {
         data_ = reinterpret_cast<const uint8_t *>(read_block_.data());
       }
+    } catch (const std::bad_alloc &) {
+      read_block_.reset();
+      status_ = IndexError_NoMemory;
     }
 
    private:
     const FlatSearcher<BATCH_SIZE> *owner_{nullptr};
     IndexStorage::Segment::Pointer features_segment_{};
     IndexStorage::MemoryBlock read_block_;
-    uint32_t total_vector_count_{0};
-    uint32_t feature_size_{0};
-    std::vector<uint8_t> block_buffer_{};
+    size_t feature_size_{0};
+    size_t total_vector_count_{0};
+    uint32_t magic_{0};
+    ailego::BudgetedVector<uint8_t> block_buffer_;
     const uint8_t *data_{nullptr};
-    uint64_t offset_{0};
-    uint32_t cursor_index_{0};
-    bool invalid_{false};
+    size_t offset_{0};
+    size_t cursor_index_{0};
+    mutable int status_{0};
   };
 
   //! Retrieve a vector via local index
   int get_vector_by_index(uint32_t index,
-                          IndexStorage::MemoryBlock &block) const {
-    block.reset();
+                          IndexStorage::MemoryBlock &block) const try {
+    if (magic_ != owner_->magic()) return IndexError_NoReady;
     if (index >= total_vector_count_) {
       LOG_ERROR("Failed to get vector by Invalid Id.");
       return IndexError_NoExist;
@@ -191,40 +211,47 @@ class FlatSearcherProvider : public IndexProvider {
 
     if (owner_->column_major_order() &&
         index < (total_vector_count_ - (total_vector_count_ % BATCH_SIZE))) {
-      uint32_t block_size = feature_size_ * BATCH_SIZE;
-      uint64_t offset = (index - (index % BATCH_SIZE)) * feature_size_;
+      const size_t block_size = feature_size_ * BATCH_SIZE;
+      const size_t offset = (index - index % BATCH_SIZE) * feature_size_;
 
+      auto owned = IndexStorage::MemoryBlock::AllocateOwned(feature_size_);
       IndexStorage::MemoryBlock read_block;
       if (features_segment_->read(offset, read_block, block_size) !=
-          block_size) {
-        LOG_ERROR("Failed to read data (%u bytes) from features segment",
+              block_size ||
+          !read_block.data()) {
+        LOG_ERROR("Failed to read data (%zu bytes) from features segment",
                   block_size);
-        return IndexError_ReadData;
+        const int ret = features_segment_->read_error();
+        return ret != 0 ? ret : IndexError_ReadData;
       }
 
       const size_t align_size =
           IndexMeta::AlignSizeof(owner_->meta().data_type());
-      auto buffer = std::make_shared<std::vector<uint8_t>>(feature_size_);
+      auto *destination = static_cast<uint8_t *>(owned.data_);
       const auto *source = static_cast<const uint8_t *>(read_block.data()) +
                            (index % BATCH_SIZE) * align_size;
       // Extract only this row; retaining a full transposed batch per result
       // would multiply the result memory by BATCH_SIZE.
       for (size_t pos = 0; pos < feature_size_; pos += align_size) {
-        std::memcpy(buffer->data() + pos, source + pos * BATCH_SIZE,
-                    align_size);
+        std::memcpy(destination + pos, source + pos * BATCH_SIZE, align_size);
       }
-      block = IndexStorage::MemoryBlock::MakeSharedView(buffer->data(), buffer);
+      block = std::move(owned);
 
     } else {
-      if (features_segment_->read(static_cast<uint64_t>(index) * feature_size_,
-                                  block, feature_size_) != feature_size_) {
-        LOG_ERROR("Failed to read data (%u bytes) from features segment",
+      if (features_segment_->read(static_cast<size_t>(index) * feature_size_,
+                                  block, feature_size_) != feature_size_ ||
+          !block.data()) {
+        LOG_ERROR("Failed to read data (%zu bytes) from features segment",
                   feature_size_);
+        const int ret = features_segment_->read_error();
         block.reset();
-        return IndexError_ReadData;
+        return ret != 0 ? ret : IndexError_ReadData;
       }
     }
     return 0;
+  } catch (const std::bad_alloc &) {
+    block.reset();
+    return IndexError_NoMemory;
   }
 
  private:
@@ -232,8 +259,9 @@ class FlatSearcherProvider : public IndexProvider {
   const FlatSearcher<BATCH_SIZE> *owner_{nullptr};
   IndexStorage::Segment::Pointer features_segment_{};
   mutable LegacyReadBuffer legacy_buffer_;
-  uint32_t feature_size_{0};
-  uint32_t total_vector_count_{0};
+  size_t feature_size_{0};
+  size_t total_vector_count_{0};
+  uint32_t magic_{0};
 };
 
 }  // namespace core

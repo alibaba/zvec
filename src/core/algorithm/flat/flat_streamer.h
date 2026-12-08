@@ -163,11 +163,15 @@ class FlatStreamer : public IndexStreamer {
   }
 
   const void *get_vector_by_key(uint64_t key) const {
-    return entity_->get_vector_by_key(key);
+    return is_open() ? entity_->get_vector_by_key(key) : nullptr;
   }
 
   int get_vector_by_key(const uint64_t key,
                         IndexStorage::MemoryBlock &block) const override {
+    if (!is_open()) {
+      block.reset();
+      return IndexError_NoReady;
+    }
     return entity_->get_vector_by_key(key, block);
   }
   const void *get_vector_by_id(uint32_t id) const override {
@@ -183,9 +187,8 @@ class FlatStreamer : public IndexStreamer {
     return magic_;
   }
 
-  //! Retrieve block size of data read
-  uint32_t read_block_size() const {
-    return read_block_size_;
+  bool is_open() const {
+    return state_ == STATE_OPENED;
   }
 
  private:
@@ -197,20 +200,15 @@ class FlatStreamer : public IndexStreamer {
   //! Constants
   static constexpr uint32_t kDefaultBlockVecCount = 32u;
   static constexpr uint32_t kDefaultSegmentSize = 4 * 1024 * 1024u;
-  static constexpr float kDefaultDocsSoftLimitRatio = 0.9f;
 
   enum State { STATE_INIT = 0, STATE_INITED = 1, STATE_OPENED = 2 };
 
   //! Members
   uint32_t magic_{0};
-  uint32_t docs_hard_limit_{std::numeric_limits<uint32_t>::max()};
-  uint32_t docs_soft_limit_{0};
   IndexMeta meta_{};
-  std::vector<std::vector<std::string>> data_;
   IndexStreamer::Stats stats_{};
   IndexMetric::Pointer metric_{};
   State state_{STATE_INIT};
-  mutable std::mutex mapping_mutex_{};
   ailego::SharedMutex dump_mutex_{};
   bool column_major_order_{false};
   bool use_key_info_map_{true};

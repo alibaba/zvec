@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#pragma once
 #include <memory>
 #include <string>
 #include <arrow/api.h>
 #include <arrow/record_batch.h>
+#include <zvec/db/status.h>
 
 namespace zvec::sqlengine {
 
@@ -44,6 +46,13 @@ class Util {
       std::shared_ptr<arrow::DataType> type);
 
   static std::shared_ptr<arrow::DataType> sparse_type();
+
+  static arrow::Status to_arrow_status(const Status &status,
+                                       const std::string &context = {});
+  static arrow::Status wrap_arrow_status(const arrow::Status &status,
+                                         const std::string &context);
+  static Status from_arrow_status(const arrow::Status &status,
+                                  const std::string &context);
 };
 
 }  // namespace zvec::sqlengine

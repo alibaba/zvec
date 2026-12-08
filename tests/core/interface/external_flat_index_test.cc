@@ -1121,6 +1121,43 @@ TEST_F(ExternalFlatTest, LowLevelBatchQueriesAndMetadataValidation) {
   EXPECT_EQ(3, context->result(0)[0].key());
   EXPECT_EQ(16, context->result(1)[0].key());
   EXPECT_EQ(2, source.batch_reads);
+
+  ctx->set_fetch_vector(true);
+  const std::vector<std::vector<uint64_t>> candidates{{3}, {16}};
+  for (bool by_candidates : {false, true}) {
+    SCOPED_TRACE(by_candidates);
+    source.supports_scan = !by_candidates;
+    const auto second_scan = source.scans.load() + 2;
+    context->set_filter([&](uint64_t id) {
+      const bool fail_read = by_candidates && id == 16;
+      const bool fail_scan = !by_candidates && source.scans == second_scan;
+      if (fail_read || fail_scan) {
+        EXPECT_TRUE(context->result(0).empty());
+        const auto *visible = context->mutable_result(0);
+        EXPECT_TRUE(!visible || visible->empty());
+        source.fail_read = fail_read;
+        source.fail_scan = fail_scan;
+      }
+      return false;
+    });
+    const auto search = [&] {
+      return by_candidates
+                 ? streamer->search_bf_by_p_keys_impl(query.data(), candidates,
+                                                      qmeta, 2, context)
+                 : streamer->search_bf_impl(query.data(), qmeta, 2, context);
+    };
+    EXPECT_EQ(core::IndexError_ReadData, search());
+    EXPECT_TRUE(context->result(0).empty());
+    EXPECT_TRUE(context->result(1).empty());
+    context->reset_filter();
+    source.fail_read = false;
+    source.fail_scan = false;
+    ASSERT_EQ(0, search());
+    ASSERT_EQ(1U, context->result(0).size());
+    ASSERT_EQ(1U, context->result(1).size());
+    EXPECT_EQ(3, context->result(0)[0].key());
+    EXPECT_EQ(16, context->result(1)[0].key());
+  }
   core::IndexQueryMeta wrong(core::IndexMeta::DT_FP32, kDimension - 1);
   EXPECT_NE(0, streamer->search_bf_impl(query.data(), wrong, 2, context));
   ctx->set_group_params(1, 1);

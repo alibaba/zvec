@@ -148,8 +148,7 @@ arrow::Status FetchVectorOp::FetchVectorFunction(cp::KernelContext *ctx,
                                      row_span.begin(), row_span.end());
   }
   if (!res) {
-    return arrow::Status::ExecutionError("fetch vector failed:",
-                                         res.error().c_str());
+    return Util::to_arrow_status(res.error(), "fetch vector failed:");
   }
 
   out->value = std::move(res.value()->data());

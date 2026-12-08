@@ -216,6 +216,7 @@ class BlockReadProvider final : public IndexProvider {
   IndexHolder::Iterator::Pointer create_iterator() override {
     return delegate_->create_iterator();
   }
+
   const std::string &owner_class() const override {
     return delegate_->owner_class();
   }
@@ -1606,6 +1607,185 @@ TEST(MergedProviderIndexHolderTest, RejectsProviderMetaChangeBetweenPasses) {
   EXPECT_EQ(0u, lifetime->live_count);
 }
 
+TEST(MergedProviderIndexHolderTest,
+     FilterIsNotRetainedAfterInitAndKeepBitsDriveRetries) {
+  auto lifetime = std::make_shared<ProviderLifetimeStats>();
+  auto owner = MakeStreamer({{0, 10.0f}, {5, 15.0f}, {9, 19.0f}}, lifetime);
+  std::vector<MergedProviderIndexHolder::Source> sources;
+  sources.emplace_back(MakeSource(owner));
+
+  MergedProviderIndexHolder holder(
+      IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+      std::move(sources), {}, /*prefer_ordinal_reads=*/true);
+
+  std::weak_ptr<int> filter_capture;
+  size_t filter_calls = 0;
+  {
+    auto token = std::make_shared<int>(42);
+    filter_capture = token;
+    IndexFilter filter;
+    filter.set([token, &filter_calls](uint64_t key) {
+      ++filter_calls;
+      return key == 5;
+    });
+    ASSERT_EQ(0, holder.init(filter));
+  }
+  // Caller's filter closure and captures must be released once init() returns.
+  EXPECT_TRUE(filter_capture.expired());
+  EXPECT_EQ(3u, filter_calls);
+  ASSERT_EQ(2u, holder.count());
+
+  IndexHolder::Iterator::Pointer iter;
+  ASSERT_EQ(0, holder.create_sequential_iterator(&iter));
+  ASSERT_NE(nullptr, iter);
+  ASSERT_TRUE(iter->is_valid());
+  EXPECT_FLOAT_EQ(10.0f, static_cast<const float *>(iter->data())[0]);
+  iter->next();
+  ASSERT_TRUE(iter->is_valid());
+  EXPECT_FLOAT_EQ(19.0f, static_cast<const float *>(iter->data())[0]);
+  iter->next();
+  EXPECT_FALSE(iter->is_valid());
+  EXPECT_EQ(0, iter->status());
+  iter.reset();
+
+  OrdinalAccessHolder::Reader::Pointer reader;
+  ASSERT_EQ(0, holder.create_ordinal_reader(&reader));
+  uint64_t key = 0;
+  const void *data = nullptr;
+  ASSERT_EQ(0, reader->read(0, &key, &data));
+  EXPECT_EQ(0u, key);
+  EXPECT_FLOAT_EQ(10.0f, *static_cast<const float *>(data));
+  ASSERT_EQ(0, reader->read(1, &key, &data));
+  EXPECT_EQ(1u, key);
+  EXPECT_FLOAT_EQ(19.0f, *static_cast<const float *>(data));
+  EXPECT_EQ(3u, filter_calls);
+  EXPECT_EQ(0, holder.status());
+}
+
+TEST(MergedProviderIndexHolderTest,
+     TransientBusyLeavesHolderRetryableAcrossAllReadPaths) {
+  struct BusyState {
+    bool busy_iter{false};
+    bool busy_get_vector{false};
+    size_t extra_count{0};
+  };
+  struct TransientBusyProvider final
+      : public MultiPassIndexProvider<IndexMeta::DataType::DT_FP32> {
+    explicit TransientBusyProvider(std::shared_ptr<BusyState> state)
+        : MultiPassIndexProvider(kDimension), state_(std::move(state)) {
+      const size_t n = 3 + state_->extra_count;
+      for (size_t i = 0; i < n; ++i) {
+        ailego::NumericalVector<float> v(kDimension);
+        v[0] = static_cast<float>(i * 10);
+        v[1] = static_cast<float>(i * 10 + 1);
+        // Non-sequential keys so build_ordinal_map() is exercised.
+        EXPECT_TRUE(this->emplace(i * 5 + 1, std::move(v)));
+      }
+    }
+    struct BusyIterator final : public IndexHolder::Iterator {
+      BusyIterator(IndexHolder::Iterator::Pointer inner, bool fail_busy)
+          : inner_(std::move(inner)), fail_busy_(fail_busy) {}
+      bool is_valid() const override {
+        return !fail_busy_ && inner_->is_valid();
+      }
+      const void *data() const override {
+        return fail_busy_ ? nullptr : inner_->data();
+      }
+      uint64_t key() const override {
+        return fail_busy_ ? std::numeric_limits<uint64_t>::max()
+                          : inner_->key();
+      }
+      void next() override {
+        if (!fail_busy_) inner_->next();
+      }
+      int status() const override {
+        return fail_busy_ ? IndexError_Busy : inner_->status();
+      }
+      IndexHolder::Iterator::Pointer inner_;
+      bool fail_busy_{false};
+    };
+    IndexHolder::Iterator::Pointer create_iterator() override {
+      return std::make_unique<BusyIterator>(
+          MultiPassIndexProvider::create_iterator(), state_->busy_iter);
+    }
+    int get_vector(const uint64_t key,
+                   IndexStorage::MemoryBlock &block) const override {
+      if (state_->busy_get_vector) return IndexError_Busy;
+      const void *ptr = MultiPassIndexProvider::get_vector(key);
+      if (!ptr) return IndexError_NoExist;
+      block.reset(const_cast<void *>(ptr));
+      return 0;
+    }
+    std::shared_ptr<BusyState> state_;
+  };
+
+  auto state = std::make_shared<BusyState>();
+  auto lifetime = std::make_shared<ProviderLifetimeStats>();
+  auto owner = std::make_shared<TestStreamer>(
+      [state](size_t) {
+        return std::make_shared<TransientBusyProvider>(state);
+      },
+      lifetime);
+  std::vector<MergedProviderIndexHolder::Source> sources;
+  sources.emplace_back(MakeSource(owner));
+
+  MergedProviderIndexHolder holder(
+      IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+      std::move(sources), {}, /*prefer_ordinal_reads=*/true);
+  ASSERT_EQ(0, holder.init(IndexFilter()));
+  ASSERT_EQ(3u, holder.count());
+
+  // 1) Transient Busy during build_ordinal_map() must return Busy without
+  // poisoning holder.status(), allowing create_ordinal_reader() retry to succeed.
+  state->busy_iter = true;
+  OrdinalAccessHolder::Reader::Pointer reader;
+  EXPECT_EQ(IndexError_Busy, holder.create_ordinal_reader(&reader));
+  EXPECT_EQ(0, holder.status());
+  EXPECT_EQ(nullptr, reader);
+
+  state->busy_iter = false;
+  ASSERT_EQ(0, holder.create_ordinal_reader(&reader));
+  ASSERT_NE(nullptr, reader);
+
+  // 2) Transient Busy during OrdinalReader::read() must return Busy without
+  // poisoning holder.status(), allowing retry to succeed.
+  state->busy_get_vector = true;
+  uint64_t key = 0;
+  const void *vec = nullptr;
+  EXPECT_EQ(IndexError_Busy, reader->read(1, &key, &vec));
+  EXPECT_EQ(0, holder.status());
+
+  state->busy_get_vector = false;
+  ASSERT_EQ(0, reader->read(1, &key, &vec));
+  EXPECT_EQ(1u, key);
+  ASSERT_NE(nullptr, vec);
+  EXPECT_FLOAT_EQ(10.0f, static_cast<const float *>(vec)[0]);
+  reader.reset();
+
+  // 3) Transient Busy during sequential create_iterator() must report Busy on
+  // that iterator without poisoning holder.status(), so a fresh iterator succeeds.
+  state->busy_iter = true;
+  auto busy_iter = holder.create_iterator();
+  ASSERT_NE(nullptr, busy_iter);
+  EXPECT_FALSE(busy_iter->is_valid());
+  EXPECT_EQ(IndexError_Busy, busy_iter->status());
+  EXPECT_EQ(0, holder.status());
+  busy_iter.reset();
+
+  state->busy_iter = false;
+  auto ok_iter = holder.create_iterator();
+  ASSERT_NE(nullptr, ok_iter);
+  ASSERT_TRUE(ok_iter->is_valid());
+  EXPECT_FLOAT_EQ(0.0f, static_cast<const float *>(ok_iter->data())[0]);
+  ok_iter.reset();
+
+  // 4) Source count mutation (version mismatch) MUST still permanently fail.
+  state->extra_count = 1;
+  auto bad_iter = holder.create_iterator();
+  ASSERT_NE(nullptr, bad_iter);
+  EXPECT_FALSE(bad_iter->is_valid());
+  EXPECT_EQ(IndexError_Mismatch, holder.status());
+}
 
 TEST(MergedProviderIndexHolderTest,
      SequentialIteratorNoMemoryDoesNotPoisonRetry) {
@@ -2359,6 +2539,132 @@ TEST(MergedProviderIndexHolderTest,
       /*prefer_ordinal_reads=*/true);
   EXPECT_EQ(IndexError_NoMemory, init_fail.init(IndexFilter()));
   EXPECT_EQ(IndexError_NoMemory, init_fail.status());
+}
+
+TEST(MergedProviderIndexHolderTest,
+     UnifiedRetryableBusyNoMemoryAndSessionInvalidation) {
+  struct FaultState {
+    int iter_error{0};
+    int get_vector_error{0};
+  };
+  struct FailingStatusIterator final : public IndexHolder::Iterator {
+    explicit FailingStatusIterator(int err) : err_(err) {}
+    bool is_valid() const override {
+      return false;
+    }
+    const void *data() const override {
+      return nullptr;
+    }
+    uint64_t key() const override {
+      return std::numeric_limits<uint64_t>::max();
+    }
+    void next() override {}
+    int status() const override {
+      return err_;
+    }
+    int err_{0};
+  };
+  struct FaultProvider final
+      : public MultiPassIndexProvider<IndexMeta::DataType::DT_FP32> {
+    explicit FaultProvider(std::shared_ptr<FaultState> state)
+        : MultiPassIndexProvider(kDimension), state_(std::move(state)) {
+      for (uint64_t key : {uint64_t{0}, uint64_t{5}, uint64_t{9}}) {
+        ailego::NumericalVector<float> v(kDimension);
+        v[0] = static_cast<float>(key);
+        EXPECT_TRUE(this->emplace(key, std::move(v)));
+      }
+    }
+    IndexHolder::Iterator::Pointer create_iterator() override {
+      if (state_->iter_error != 0) {
+        return std::make_unique<FailingStatusIterator>(state_->iter_error);
+      }
+      return MultiPassIndexProvider::create_iterator();
+    }
+    int get_vector(const uint64_t key,
+                   IndexStorage::MemoryBlock &block) const override {
+      if (state_->get_vector_error != 0) return state_->get_vector_error;
+      const void *ptr = MultiPassIndexProvider::get_vector(key);
+      if (!ptr) return IndexError_NoExist;
+      block.reset(const_cast<void *>(ptr));
+      return 0;
+    }
+    std::shared_ptr<FaultState> state_;
+  };
+
+  auto state = std::make_shared<FaultState>();
+  auto lifetime = std::make_shared<ProviderLifetimeStats>();
+  auto session = std::make_shared<std::atomic<bool>>(true);
+  auto owner = std::make_shared<TestStreamer>(
+      [state](size_t) { return std::make_shared<FaultProvider>(state); },
+      lifetime);
+  auto source = MakeSource(owner);
+  source.session_active = session;
+
+  MergedProviderIndexHolder holder(
+      IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension), {source}, {},
+      /*prefer_ordinal_reads=*/true);
+  ASSERT_EQ(0, holder.init(IndexFilter()));
+
+  // Both Busy and transient NoMemory must end only the current read/iterator
+  // without poisoning the holder, allowing subsequent retries to succeed.
+  for (int transient_err : {IndexError_Busy, IndexError_NoMemory}) {
+    SCOPED_TRACE(transient_err);
+    state->iter_error = transient_err;
+    {
+      IndexHolder::Iterator::Pointer seq_iter;
+      EXPECT_EQ(transient_err, holder.create_sequential_iterator(&seq_iter));
+      EXPECT_EQ(nullptr, seq_iter);
+      EXPECT_EQ(0, holder.status());
+    }
+    {
+      auto iter = holder.create_iterator();
+      ASSERT_NE(nullptr, iter);
+      EXPECT_FALSE(iter->is_valid());
+      EXPECT_EQ(transient_err, iter->status());
+      EXPECT_EQ(0, holder.status());
+    }
+    {
+      OrdinalAccessHolder::Reader::Pointer reader;
+      EXPECT_EQ(transient_err, holder.create_ordinal_reader(&reader));
+      EXPECT_EQ(nullptr, reader);
+      EXPECT_EQ(0, holder.status());
+    }
+  }
+  state->iter_error = 0;
+
+  OrdinalAccessHolder::Reader::Pointer reader;
+  ASSERT_EQ(0, holder.create_ordinal_reader(&reader));
+  for (int transient_err : {IndexError_Busy, IndexError_NoMemory}) {
+    SCOPED_TRACE(transient_err);
+    state->get_vector_error = transient_err;
+    uint64_t key = 0;
+    const void *data = nullptr;
+    EXPECT_EQ(transient_err, reader->read(1, &key, &data));
+    EXPECT_EQ(0, holder.status());
+  }
+  state->get_vector_error = 0;
+
+  uint64_t key = 0;
+  const void *data = nullptr;
+  ASSERT_EQ(0, reader->read(1, &key, &data));
+  EXPECT_EQ(1u, key);
+  ASSERT_NE(nullptr, data);
+  EXPECT_FLOAT_EQ(5.0F, *static_cast<const float *>(data));
+  reader.reset();
+
+  EXPECT_EQ(
+      (std::vector<std::pair<uint64_t, float>>{{0, 0.0F}, {1, 5.0F}, {2, 9.0F}}),
+      ReadAll(&holder));
+  EXPECT_EQ(0, holder.status());
+
+  // Invalidating the source open session must still permanently fail the holder
+  // with IndexError_NoReady per #86's contract.
+  session->store(false, std::memory_order_release);
+  auto iter = holder.create_iterator();
+  ASSERT_NE(nullptr, iter);
+  EXPECT_FALSE(iter->is_valid());
+  EXPECT_EQ(IndexError_NoReady, iter->status());
+  EXPECT_EQ(IndexError_NoReady, holder.status());
 }
 
 }  // namespace

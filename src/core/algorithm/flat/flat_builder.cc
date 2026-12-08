@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "flat_builder.h"
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include "flat_utility.h"
 
 namespace zvec {
@@ -122,7 +123,7 @@ int FlatBuilder<BATCH_SIZE>::build(IndexThreads::Pointer,
 }
 
 template <size_t BATCH_SIZE>
-int FlatBuilder<BATCH_SIZE>::dump(const IndexDumper::Pointer &dumper) {
+int FlatBuilder<BATCH_SIZE>::dump(const IndexDumper::Pointer &dumper) try {
   ailego::ElapsedTime stamp;
   if (!holder_) {
     return IndexError_NoReady;
@@ -159,6 +160,8 @@ int FlatBuilder<BATCH_SIZE>::dump(const IndexDumper::Pointer &dumper) {
   stats_.set_dumped_count(keys.size());
   stats_.set_dumped_costtime(stamp.milli_seconds());
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 template <size_t BATCH_SIZE>
@@ -224,13 +227,18 @@ int FlatBuilder<BATCH_SIZE>::write_column_index(IndexDumper *dumper,
   // Write features
   size_t element_size = holder_->element_size();
   size_t block_size = element_size * BATCH_SIZE;
-  std::string block1, block2;
+  ailego::BudgetedString block1, block2;
   block1.reserve(block_size);
-  block2.reserve(block_size);
+  block2.resize(block_size);
 
   for (; iter->is_valid(); iter->next()) {
-    block1.append(reinterpret_cast<const char *>(iter->data()), element_size);
-    keys->emplace_back(iter->key());
+    const uint64_t key = iter->key();
+    if (iter->status() != 0) return iter->status();
+    const void *data = iter->data();
+    if (iter->status() != 0) return iter->status();
+    if (!data) return IndexError_ReadData;
+    block1.append(static_cast<const char *>(data), element_size);
+    keys->push_back(key);
 
     if (block1.size() == block_size) {
       ailego::MatrixHelper::Transpose<T, BATCH_SIZE>(
@@ -244,6 +252,8 @@ int FlatBuilder<BATCH_SIZE>::write_column_index(IndexDumper *dumper,
       block1.clear();
     }
   }
+
+  if (iter->status() != 0) return iter->status();
 
   if (!block1.empty()) {
     if (dumper->write(block1.data(), block1.size()) != block1.size()) {
@@ -280,12 +290,19 @@ int FlatBuilder<BATCH_SIZE>::write_row_index(IndexDumper *dumper,
   // Write features
   size_t element_size = holder_->element_size();
   for (; iter->is_valid(); iter->next()) {
-    if (dumper->write(iter->data(), element_size) != element_size) {
+    const uint64_t key = iter->key();
+    if (iter->status() != 0) return iter->status();
+    const void *data = iter->data();
+    if (iter->status() != 0) return iter->status();
+    if (!data) return IndexError_ReadData;
+    if (dumper->write(data, element_size) != element_size) {
       LOG_ERROR("Failed to write data into dumper %s", dumper->name().c_str());
       return IndexError_WriteData;
     }
-    keys->emplace_back(iter->key());
+    keys->push_back(key);
   }
+
+  if (iter->status() != 0) return iter->status();
 
   // Write the padding if need
   size_t features_size = keys->size() * element_size;

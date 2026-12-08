@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <new>
 #include <vector>
@@ -125,7 +126,12 @@ class IndexStorage : public IndexModule {
     }
 
     bool can_reuse_scratch(size_t bytes, size_t alignment) const noexcept {
-      if (scratch_lease_) return scratch_lease_->reusable(bytes, alignment);
+      // A slice owns a lease but cannot use the full arena's writable extent
+      // or alignment from its own starting address.
+      if (scratch_lease_) {
+        return type_ == MBT_REUSABLE_SCRATCH &&
+               scratch_lease_->reusable(bytes, alignment);
+      }
       return type_ == MBT_HEAP_SCRATCH && data_ && scratch_capacity_ >= bytes &&
              (!alignment ||
               reinterpret_cast<uintptr_t>(data_) % alignment == 0);
@@ -153,6 +159,23 @@ class IndexStorage : public IndexModule {
       mb.scratch_owner_ = owner;
       mb.scratch_deep_copy_ = deep_copy;
       return mb;
+    }
+
+    // A bounded scratch slice and its copies keep the backing alive.
+    MemoryBlock share_scratch_slice(size_t offset, size_t bytes) const {
+      if ((type_ != MBT_SHARED_SCRATCH && type_ != MBT_REUSABLE_SCRATCH) ||
+          (!scratch_owner_ && !scratch_lease_) || !data_ ||
+          offset > scratch_size_ || bytes > scratch_size_ - offset) {
+        return {};
+      }
+      MemoryBlock slice;
+      slice.type_ = MBT_SHARED_SCRATCH;
+      slice.data_ = static_cast<char *>(data_) + offset;
+      slice.scratch_owner_ = scratch_owner_;
+      slice.scratch_size_ = bytes;
+      slice.scratch_lease_ = scratch_lease_;
+      if (slice.scratch_lease_) slice.scratch_lease_->retain();
+      return slice;
     }
 
     MemoryBlock(const MemoryBlock &rhs) {
@@ -773,12 +796,26 @@ class IndexStorage : public IndexModule {
       virtual void commit() noexcept = 0;
     };
 
-    // A successful preparation owns the input bytes and all required page
-    // pins. Destroying the result cancels it without marking data dirty.
+    enum class WritePayload { kOwned, kBorrowed };
+
+    // A successful preparation owns all required page pins and copies the
+    // input by default. Borrowed input must stay valid and unchanged until
+    // commit or cancellation. Destroying the result cancels it without
+    // marking data dirty.
     // Keep the storage open until all prepared write results are destroyed.
     virtual int prepare_write_batch(const SegmentData *, size_t,
-                                    std::unique_ptr<PreparedWrite> *) {
+                                    std::unique_ptr<PreparedWrite> *,
+                                    WritePayload = WritePayload::kOwned) {
       return IndexError_Unsupported;
+    }
+
+    // Synchronous staged batch write: invokes on_prepared only after all
+    // destination pages are pinned and immediately before modifying bytes.
+    // Reuses stack descriptors for small batches without extra heap budget.
+    virtual bool write_batch_staged(const SegmentData *writes, size_t count,
+                                    const std::function<void()> &on_prepared) {
+      if (on_prepared) on_prepared();
+      return write_batch(writes, count);
     }
   };
 

@@ -31,18 +31,17 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
  public:
   //! Constructor
   FlatStreamerProvider(const FlatStreamer<BATCH_SIZE> *owner) {
-    feature_size_ = owner->meta().element_size();
     total_vector_count_ = owner->entity().vector_count();
     owner_ = owner;
-    block_buffer_.resize(BATCH_SIZE * feature_size_);
   }
 
   //! Create a new iterator
   IndexProvider::Iterator::Pointer create_iterator() override {
-    return owner_->entity().creater_iterator();
+    return owner_->is_open() ? owner_->entity().creater_iterator() : nullptr;
   }
 
   int retain_stable_data(std::shared_ptr<const void> *lifetime) override {
+    if (!owner_->is_open()) return IndexError_NoReady;
     return owner_->entity().retain_stable_data(lifetime);
   }
 
@@ -71,14 +70,20 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
     return this->get_vector_by_key(key);
   }
 
+  //! Keep the storage open and the row stable while using a mapped view.
   int get_vector(const uint64_t key,
                  IndexStorage::MemoryBlock &block) const override {
     return this->get_vector_by_key(key, block);
   }
 
+  //! Mapped rows have the same lifetime as single reads.
   int get_vectors(
       const uint64_t *keys, uint32_t count,
       std::vector<IndexStorage::MemoryBlock> &blocks) const override {
+    if (!owner_->is_open()) {
+      blocks.clear();
+      return IndexError_NoReady;
+    }
     return owner_->entity().get_vectors_by_key(keys, count, blocks);
   }
 
@@ -101,10 +106,7 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
  private:
   //! Members
   const FlatStreamer<BATCH_SIZE> *owner_{nullptr};
-  IndexStorage::Segment::Pointer features_segment_{};
-  uint32_t feature_size_{0};
   uint32_t total_vector_count_{0};
-  mutable std::vector<uint8_t> block_buffer_{};
 };
 
 }  // namespace core
