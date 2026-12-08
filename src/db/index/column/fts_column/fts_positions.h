@@ -19,11 +19,13 @@
 
 namespace zvec::fts {
 
+constexpr size_t kLongPositionHeaderBytes = 32;
+
 using FtsPositionSource = std::function<Result<std::optional<uint32_t>>()>;
 
 // TF<=128 uses one counted position block. Longer documents use fixed
 // 128-position subblocks and a 32-byte document header referencing a paged,
-// fixed-record directory in position_index. Posting length directories share
+// fixed-record directory in position_index. Sparse posting checkpoints share
 // that section. TF selects the representation; it is never a sentinel value.
 class FtsPositionsWriter {
  public:
@@ -33,8 +35,15 @@ class FtsPositionsWriter {
                                             const FtsPositionSource &source);
   Result<format::ByteRange> append_document(uint32_t tf,
                                             const uint32_t *positions);
-  Result<format::ByteRange> append_block_index(
-      const format::PositionIndexBlock &block);
+  uint64_t data_size() const {
+    return data_->size();
+  }
+  uint64_t index_size() const {
+    return index_->size();
+  }
+  Status append_checkpoints(std::string_view bytes) {
+    return index_->append(bytes);
+  }
   Status finish(FtsContainerWriter *container, uint32_t field_ordinal);
 
  private:

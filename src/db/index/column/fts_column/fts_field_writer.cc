@@ -121,6 +121,8 @@ Status FtsFieldWriter::append_row(bool present, uint32_t length) {
   auto status = documents_->append(bytes);
   if (status.ok()) {
     ++next_row_;
+    overflow8_ += length >= UINT8_MAX - 1;
+    overflow16_ += length >= UINT16_MAX - 1;
     present_ += present ? 1 : 0;
     tokens_ += length;  // At most UINT32_MAX rows of uint32 lengths.
   }
@@ -398,8 +400,29 @@ Status FtsFieldWriter::end_term() {
         df_ < 128 ? format::PostingTag::kVarint : format::PostingTag::kPacked;
     term.position_tag = format::PositionTag::kExternal;
     term.postings.offset = postings_->size();
-    term.skips.offset = df_ < 128 ? 0 : skips_->size();
-    term.positions.offset = first_.positions.offset;
+    term.positions = {first_.positions.offset,
+                      positions_->data_size() - first_.positions.offset};
+    // Choose one record width before streaming the term, even when either
+    // section exceeds 4 GiB. Posting bytes have a strict per-block bound.
+    const bool wide_skips =
+        (df_ + 127) / 128 > UINT32_MAX / format::kMaxPackedPostingBytes ||
+        term.positions.length > UINT32_MAX;
+    if (df_ >= 128) {
+      // An odd number of 24-byte records leaves the next array 8 bytes short
+      // of a 16-byte boundary. Narrow records must never straddle a page.
+      if (skips_->size() % format::kPostingSkipBytes != 0) {
+        status_ = skips_->append(std::string_view("\0\0\0\0\0\0\0\0", 8));
+        if (!status_.ok()) {
+          return status_;
+        }
+      }
+      term.skips.offset = skips_->size();
+    }
+    const uint32_t checkpoint_interval =
+        format::PositionCheckpointInterval(term);
+    if (format::PositionCheckpointCount(df_, term) != 0) {
+      term.position_checkpoints = positions_->index_size();
+    }
     for (uint64_t done = 0; done < df_;) {
       format::PostingBlock block;
       block.count = static_cast<uint32_t>(std::min<uint64_t>(128, df_ - done));
@@ -417,54 +440,52 @@ Status FtsFieldWriter::end_term() {
         std::memcpy(staged.data(), bytes->data(), bytes->size());
         raw = staged.data();
       }
-      format::PositionIndexBlock positions;
-      positions.count = block.count;
+      std::string checkpoints;
       float bound = 0;
-      uint64_t end = 0;
+      uint64_t end = raw[0].positions.offset;
       for (uint32_t i = 0; i < block.count; ++i) {
         block.docs[i] = raw[i].doc;
         block.tfs[i] = raw[i].tf;
         const uint32_t length = raw[i].length;
         const uint64_t offset = raw[i].positions.offset;
-        positions.lengths[i] = raw[i].positions.length;
-        if (i == 0) {
-          positions.positions.offset = offset;
-        } else if (end != offset) {
+        if (end != offset) {
           return status_ = Invalid();
         }
-        end = offset + positions.lengths[i];
+        if (term.position_checkpoints && i &&
+            (i & (checkpoint_interval - 1)) == 0) {
+          const uint64_t relative = offset - raw[0].positions.offset;
+          if (format::PositionCheckpointWidth(term) == 4) {
+            format::AppendU32(static_cast<uint32_t>(relative), &checkpoints);
+          } else {
+            format::AppendU64(relative, &checkpoints);
+          }
+        }
+        end = offset + raw[i].positions.length;
         const float score = scorer_.score_with_idf(idf, block.tfs[i], length);
         if (!std::isfinite(score) || score < 0) {
           return status_ = Invalid();
         }
         bound = std::max(bound, score);
       }
-      positions.positions.length = end - positions.positions.offset;
-      term.positions.length = end - term.positions.offset;
-      auto position_index = positions_->append_block_index(positions);
-      if (!position_index) {
-        return status_ = position_index.error();
+      if (!checkpoints.empty()) {
+        status_ = positions_->append_checkpoints(checkpoints);
+        if (!status_.ok()) {
+          return status_;
+        }
       }
-      if (done == 0) {
-        term.position_index.offset = position_index->offset;
-      }
-      term.position_index.length = position_index->offset +
-                                   position_index->length -
-                                   term.position_index.offset;
       auto encoded = format::EncodePostings(
           block, df_ < 128 ? format::PostingEncoding::kVarint
                            : format::PostingEncoding::kPacked);
       if (!encoded) {
         return status_ = encoded.error();
       }
-      format::PostingSkip skip{block.docs[block.count - 1],
-                               block.count,
-                               bound,
-                               {postings_->size(), encoded->size()},
-                               *position_index};
       status_ = postings_->append(*encoded);
       if (status_.ok() && df_ >= 128) {
-        auto encoded_skip = format::EncodePostingSkip(skip);
+        auto encoded_skip =
+            format::EncodePostingSkip({block.docs[block.count - 1], bound,
+                                       postings_->size() - term.postings.offset,
+                                       end - term.positions.offset},
+                                      wide_skips);
         if (!encoded_skip) {
           return status_ = encoded_skip.error();
         }
@@ -507,35 +528,47 @@ Result<format::FieldMetadata> FtsFieldWriter::finish(
       return tl::make_unexpected(status_);
     }
   }
-  for (uint64_t row = 0; row < rows_;) {
-    format::DocLengthBlock block;
-    block.count = static_cast<uint32_t>(std::min<uint64_t>(128, rows_ - row));
-    auto bytes = documents_->read(row * kDocumentRowBytes,
-                                  block.count * kDocumentRowBytes);
+  const auto prefix = "field." + std::to_string(ordinal) + ".";
+  const auto layout =
+      format::DocLengthLayout::Choose(rows_, overflow8_, overflow16_);
+  std::string header;
+  format::AppendU32(layout.width, &header);
+  format::AppendU32(layout.overflows, &header);
+  status_ = container->begin_section(prefix + "doclen");
+  if (status_.ok()) {
+    status_ = container->append(header);
+  }
+  std::string values, aux;
+  for (uint64_t row = 0; status_.ok() && row < rows_;) {
+    const auto count = std::min<uint64_t>(512, rows_ - row);
+    auto bytes =
+        documents_->read(row * kDocumentRowBytes, count * kDocumentRowBytes);
     if (!bytes) {
       return tl::make_unexpected(status_ = bytes.error());
     }
     format::Decoder decoder(*bytes);
-    for (uint32_t i = 0; i < block.count; ++i) {
+    values.clear();
+    aux.clear();
+    for (uint32_t i = 0; i < count; ++i) {
       FtsBuildDocumentState document{decoder.u32(), decoder.u32()};
       if (!document.complete()) {
         return tl::make_unexpected(status_ = Invalid());
       }
-      block.lengths[i] = document.length;
-      block.present[i] = document.present();
+      layout.append(static_cast<uint32_t>(row + i), document.present(),
+                    document.length, &values, &aux);
     }
-    auto encoded = format::EncodeDocLengths(block);
-    if (!encoded) {
-      return tl::make_unexpected(status_ = encoded.error());
+    status_ = container->append(values);
+    if (status_.ok() && !aux.empty()) {
+      status_ = lengths_->append(aux);
     }
-    status_ = lengths_->append(*encoded);
-    if (!status_.ok()) {
-      return tl::make_unexpected(status_);
-    }
-    row += block.count;
+    row += count;
   }
-  const auto prefix = "field." + std::to_string(ordinal) + ".";
-  status_ = lengths_->copy_to(container, prefix + "doclen");
+  if (status_.ok()) {
+    status_ = lengths_->append_to(container);
+  }
+  if (status_.ok()) {
+    status_ = container->end_section();
+  }
   if (status_.ok()) {
     status_ = postings_->copy_to(container, prefix + "postings");
   }

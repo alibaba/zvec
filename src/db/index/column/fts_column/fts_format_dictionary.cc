@@ -34,12 +34,10 @@ bool ValidReference(const ByteRange &range) {
   return ValidRange(range.offset, range.length, UINT64_MAX);
 }
 
-bool ValidPostingSkip(const PostingSkip &skip) {
-  return skip.count != 0 && skip.count <= kBlockDocs &&
-         skip.last_doc != UINT32_MAX && std::isfinite(skip.max_score) &&
-         skip.max_score >= 0 && skip.postings.length != 0 &&
-         skip.position_index.length != 0 && ValidReference(skip.postings) &&
-         ValidReference(skip.position_index);
+bool ValidPostingSkip(const PostingSkipEnd &skip) {
+  return skip.last_doc != UINT32_MAX && std::isfinite(skip.max_score) &&
+         skip.max_score >= 0 && skip.postings_end != 0 &&
+         skip.positions_end != 0;
 }
 
 bool EmptyReference(const ByteRange &range) {
@@ -61,7 +59,8 @@ Status ValidateTerm(const TermMetadata &term) {
       term.total_frequency > term.document_frequency * UINT32_MAX ||
       !std::isfinite(term.max_score) || term.max_score < 0 ||
       !ValidReference(term.postings) || !ValidReference(term.skips) ||
-      !ValidReference(term.positions) || !ValidReference(term.position_index)) {
+      !ValidReference(term.positions) ||
+      !ValidReference(PositionCheckpointRange(term))) {
     return Status::InvalidArgument("Invalid FTS term statistics or ranges");
   }
   if (term.posting_tag == PostingTag::kInline) {
@@ -83,12 +82,12 @@ Status ValidateTerm(const TermMetadata &term) {
   }
   if (term.position_tag == PositionTag::kInline) {
     if (term.document_frequency != 1 || term.total_frequency != 1 ||
-        !EmptyReference(term.positions) ||
-        !EmptyReference(term.position_index)) {
+        !EmptyReference(term.positions) || term.position_checkpoints) {
       return Status::InvalidArgument("Invalid FTS inline position");
     }
   } else if (term.inline_position != 0 || term.positions.length == 0 ||
-             (term.document_frequency > 1 && term.position_index.length == 0)) {
+             (term.position_checkpoints &&
+              !PositionCheckpointCount(term.document_frequency, term))) {
     return Status::InvalidArgument("Invalid FTS external positions");
   }
   return Status::OK();
@@ -285,7 +284,8 @@ Result<std::string> EncodeTermMetadata(const TermMetadata &term) {
   std::string out;
   const bool external = term.position_tag == PositionTag::kExternal;
   out.push_back(static_cast<char>(static_cast<unsigned>(term.posting_tag) |
-                                  (external ? 4 : 0)));
+                                  (external ? 4 : 0) |
+                                  (term.position_checkpoints ? 8 : 0)));
   uint32_t score_bits;
   std::memcpy(&score_bits, &term.max_score, sizeof(score_bits));
   AppendU32(score_bits, &out);
@@ -309,7 +309,9 @@ Result<std::string> EncodeTermMetadata(const TermMetadata &term) {
     }
   }
   range(term.positions);
-  range(term.position_index);
+  if (term.position_checkpoints) {
+    AppendVarint(*term.position_checkpoints, &out);
+  }
   return out;
 }
 
@@ -318,7 +320,7 @@ Result<TermMetadata> DecodeTermMetadata(std::string_view bytes) {
     return tl::make_unexpected(Corrupt());
   }
   const unsigned tag = static_cast<uint8_t>(bytes.front());
-  if (tag != 1 && tag != 5 && tag != 6 && tag != 7) {
+  if (tag != 1 && tag != 5 && tag != 6 && tag != 7 && tag != 14 && tag != 15) {
     return tl::make_unexpected(Status::NotSupported("Unknown FTS term tag"));
   }
   Decoder decoder(bytes.substr(1));
@@ -355,7 +357,9 @@ Result<TermMetadata> DecodeTermMetadata(std::string_view bytes) {
   }
   if (term.position_tag == PositionTag::kExternal) {
     term.positions = range();
-    term.position_index = range();
+    if (tag & 8) {
+      term.position_checkpoints = decoder.varint();
+    }
   }
   if (!decoder.done()) {
     return tl::make_unexpected(Corrupt());
@@ -368,41 +372,38 @@ Result<TermMetadata> DecodeTermMetadata(std::string_view bytes) {
   return term;
 }
 
-Result<std::string> EncodePostingSkip(const PostingSkip &skip) {
-  if (!ValidPostingSkip(skip)) {
+Result<std::string> EncodePostingSkip(const PostingSkipEnd &skip, bool wide) {
+  if (!ValidPostingSkip(skip) || (!wide && (skip.postings_end > UINT32_MAX ||
+                                            skip.positions_end > UINT32_MAX))) {
     return tl::make_unexpected(
         Status::InvalidArgument("Invalid FTS posting skip"));
   }
   std::string bytes;
   AppendU32(skip.last_doc, &bytes);
-  AppendU32(skip.count, &bytes);
   uint32_t score;
   std::memcpy(&score, &skip.max_score, sizeof(score));
   AppendU32(score, &bytes);
-  AppendU32(1, &bytes);
-  AppendU64(skip.postings.offset, &bytes);
-  AppendU64(skip.postings.length, &bytes);
-  AppendU64(skip.position_index.offset, &bytes);
-  AppendU64(skip.position_index.length, &bytes);
+  if (wide) {
+    AppendU64(skip.postings_end, &bytes);
+    AppendU64(skip.positions_end, &bytes);
+  } else {
+    AppendU32(static_cast<uint32_t>(skip.postings_end), &bytes);
+    AppendU32(static_cast<uint32_t>(skip.positions_end), &bytes);
+  }
   return bytes;
 }
 
-Result<PostingSkip> DecodePostingSkip(std::string_view bytes) {
-  if (bytes.size() != kPostingSkipBytes) {
+Result<PostingSkipEnd> DecodePostingSkip(std::string_view bytes, bool wide) {
+  if (bytes.size() != (wide ? kWidePostingSkipBytes : kPostingSkipBytes)) {
     return tl::make_unexpected(Corrupt());
   }
   Decoder decoder(bytes);
-  PostingSkip skip;
+  PostingSkipEnd skip;
   skip.last_doc = decoder.u32();
-  skip.count = decoder.u32();
   const auto score = decoder.u32();
   std::memcpy(&skip.max_score, &score, sizeof(score));
-  if (decoder.u32() != 1) {
-    return tl::make_unexpected(
-        Status::NotSupported("Unknown FTS skip version"));
-  }
-  skip.postings = {decoder.u64(), decoder.u64()};
-  skip.position_index = {decoder.u64(), decoder.u64()};
+  skip.postings_end = wide ? decoder.u64() : decoder.u32();
+  skip.positions_end = wide ? decoder.u64() : decoder.u32();
   if (!decoder.done() || !ValidPostingSkip(skip)) {
     return tl::make_unexpected(Corrupt());
   }

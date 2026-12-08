@@ -18,7 +18,6 @@
 namespace zvec::fts {
 namespace {
 
-constexpr size_t kHeaderBytes = 32;
 constexpr size_t kRecordBytes = 32;
 
 Status Corrupt() {
@@ -66,7 +65,7 @@ Result<format::ByteRange> FtsPositionsWriter::append_document_impl(
   if (tf > 128) {
     const uint64_t blocks = (static_cast<uint64_t>(tf) + 127) / 128;
     std::string header;
-    format::AppendU32(1, &header);
+    format::AppendU32(2, &header);
     format::AppendU32(tf, &header);
     format::AppendU64(index_->size(), &header);
     format::AppendU64(blocks * kRecordBytes, &header);
@@ -130,29 +129,17 @@ Result<format::ByteRange> FtsPositionsWriter::append_document_impl(
                                      "FTS positions exceed declared TF"));
     }
   }
+  if (tf > 128) {
+    std::string encoded;
+    format::AppendU64(data_->size() - start - kLongPositionHeaderBytes,
+                      &encoded);
+    status_ = data_->overwrite(
+        start + kLongPositionHeaderBytes - sizeof(uint64_t), encoded);
+    if (!status_.ok()) {
+      return tl::make_unexpected(status_);
+    }
+  }
   return format::ByteRange{start, data_->size() - start};
-}
-
-Result<format::ByteRange> FtsPositionsWriter::append_block_index(
-    const format::PositionIndexBlock &block) {
-  if (!status_.ok()) {
-    return tl::make_unexpected(status_);
-  }
-  if (finished_ || !format::ValidRange(block.positions.offset,
-                                       block.positions.length, data_->size())) {
-    return tl::make_unexpected(
-        Status::InvalidArgument("Invalid FTS position block reference/state"));
-  }
-  auto encoded = format::EncodePositionIndex(block);
-  if (!encoded) {
-    return tl::make_unexpected(encoded.error());
-  }
-  const uint64_t start = index_->size();
-  status_ = index_->append(*encoded);
-  if (!status_.ok()) {
-    return tl::make_unexpected(status_);
-  }
-  return format::ByteRange{start, encoded->size()};
 }
 
 Status FtsPositionsWriter::finish(FtsContainerWriter *container,
@@ -196,7 +183,7 @@ Result<std::unique_ptr<FtsPositionCursor>> FtsPositionCursor::Open(
     const FtsSectionReader::Layout &data, const FtsSectionReader::Layout &index,
     format::ByteRange document, uint32_t tf) {
   // Each delta takes one to five bytes. Long documents also have a seek header.
-  const uint64_t header_bytes = tf <= 128 ? 0 : kHeaderBytes;
+  const uint64_t header_bytes = tf <= 128 ? 0 : kLongPositionHeaderBytes;
   if (tf == 0 || document.length < header_bytes + tf ||
       document.length > header_bytes + uint64_t{5} * tf ||
       !format::ValidRange(document.offset, document.length, data.size())) {
@@ -210,12 +197,12 @@ Result<std::unique_ptr<FtsPositionCursor>> FtsPositionCursor::Open(
     cursor->block_count_ = 1;
     return cursor;
   }
-  auto header = cursor->data_->read(document.offset, kHeaderBytes);
+  auto header = cursor->data_->read(document.offset, kLongPositionHeaderBytes);
   if (!header) {
     return tl::make_unexpected(header.error());
   }
   format::Decoder decoder(*header);
-  if (decoder.u32() != 1) {
+  if (decoder.u32() != 2) {
     return tl::make_unexpected(
         Status::NotSupported("Unknown FTS position document codec"));
   }
@@ -225,9 +212,8 @@ Result<std::unique_ptr<FtsPositionCursor>> FtsPositionCursor::Open(
   format::ByteRange directory;
   directory.offset = decoder.u64();
   directory.length = decoder.u64();
-  if (decoder.u64() != 0) {
-    return tl::make_unexpected(
-        Status::NotSupported("Unknown FTS position document flags"));
+  if (decoder.u64() != document.length - kLongPositionHeaderBytes) {
+    return tl::make_unexpected(Corrupt());
   }
   const uint64_t blocks = (static_cast<uint64_t>(tf) + 127) / 128;
   if (!decoder.done() || directory.length != blocks * kRecordBytes ||
@@ -264,11 +250,11 @@ Result<FtsPositionCursor::Record> FtsPositionCursor::record(uint64_t ordinal) {
       record.count != std::min<uint64_t>(128, tf_ - ordinal * 128) ||
       record.bytes.length < record.count ||
       record.bytes.length > record.count * 5 ||
-      record.bytes.offset < document_.offset + kHeaderBytes ||
+      record.bytes.offset < document_.offset + kLongPositionHeaderBytes ||
       !format::ValidRange(record.bytes.offset - document_.offset,
                           record.bytes.length, document_.length) ||
       (ordinal == 0 &&
-       record.bytes.offset != document_.offset + kHeaderBytes) ||
+       record.bytes.offset != document_.offset + kLongPositionHeaderBytes) ||
       (ordinal + 1 == block_count_ &&
        record.bytes.offset + record.bytes.length !=
            document_.offset + document_.length)) {

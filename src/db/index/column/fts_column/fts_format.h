@@ -121,9 +121,9 @@ struct SectionMetadata {
 };
 
 constexpr uint64_t kRunLocalDocids = 1;
-// Container v5 adds compact position directories to the v4 dictionary leaves
-// and flat CRC32C table. Earlier development layouts are incompatible.
-constexpr uint32_t kContainerVersion = 5;
+// Container v6 changes the document lengths and posting block directories.
+// Earlier development layouts are incompatible.
+constexpr uint32_t kContainerVersion = 6;
 
 // Container-local metadata, NOT a collection manifest or commit marker.
 // Sealed fields use parent-segment-local DocIDs, legacy_compatible statistics,
@@ -161,6 +161,8 @@ Result<Metadata> DecodeMetadata(std::string_view bytes,
                                 size_t budget = kMetadataBudget);
 
 constexpr size_t kBlockDocs = 128;
+// Packed header and two arrays of up to 32 bits per document.
+constexpr size_t kMaxPackedPostingBytes = 8 + 2 * kBlockDocs * 4;
 
 enum class PostingEncoding : uint8_t { kVarint = 1, kPacked = 2 };
 
@@ -175,46 +177,33 @@ struct PositionBlock {
   std::array<uint32_t, 128> values{};
 };
 
-struct DocLengthBlock {
-  uint32_t count{0};
-  std::array<uint32_t, kBlockDocs> lengths{};
-  std::array<bool, kBlockDocs> present{};
-};
+// Each field chooses the smallest fixed-width length column. Narrow columns
+// reserve zero for missing and the maximum code for a sorted overflow record.
+// Wide columns retain all uint32 lengths and carry their own presence bitmap.
+struct DocLengthLayout {
+  static constexpr uint64_t kHeaderBytes = 8;
+  uint32_t width{1};
+  uint32_t overflows{0};
+  uint64_t rows{0};
 
-struct DocLengthEntry {
-  bool present{false};
-  uint32_t length{0};
-};
-
-// Validates the complete block, then reads individual lengths without
-// expanding its arrays. The caller retains the immutable encoded bytes.
-class DocLengthBlockView {
- public:
-  static Result<DocLengthBlockView> Open(std::string_view bytes);
-  uint32_t count() const {
-    return count_;
+  static DocLengthLayout Choose(uint64_t rows, uint32_t overflow8,
+                                uint32_t overflow16);
+  static Result<DocLengthLayout> Open(std::string_view header, uint64_t rows,
+                                      uint64_t extent);
+  uint64_t aux_offset() const {
+    return kHeaderBytes + rows * width;
   }
-  Result<DocLengthEntry> at(uint32_t index) const {
-    if (index >= count_) {
-      return tl::make_unexpected(
-          Status::InvalidArgument("FTS doclen index is outside block"));
-    }
-    return DocLengthEntry{
-        (static_cast<uint8_t>(presence_[index / 8]) & (1u << (index % 8))) != 0,
-        LoadLength(lengths_.data() + index * 4)};
+  uint64_t size() const {
+    return aux_offset() +
+           (width == 4 ? (rows + 7) / 8 : uint64_t{overflows} * 8);
   }
-
- private:
-  // The caller has validated all four bytes. Byte loads work for unaligned
-  // wire arrays on either byte order; compilers can combine them on
-  // little-endian CPUs.
-  static uint32_t LoadLength(const char *bytes) {
-    const auto *value = reinterpret_cast<const uint8_t *>(bytes);
-    return uint32_t{value[0]} | (uint32_t{value[1]} << 8) |
-           (uint32_t{value[2]} << 16) | (uint32_t{value[3]} << 24);
+  uint32_t escape() const {
+    return width == 1 ? UINT8_MAX : UINT16_MAX;
   }
-  uint32_t count_{0};
-  std::string_view presence_, lengths_;
+  // Append consecutive rows. Each auxiliary chunk starts at a byte boundary
+  // in the presence bitmap, so the writer can stream it independently.
+  void append(uint32_t row, bool present, uint32_t length, std::string *values,
+              std::string *aux) const;
 };
 
 // Fixed-size codec workspace; callers stream successive blocks. DF=1 is a
@@ -226,8 +215,6 @@ Result<PostingBlock> DecodePostings(std::string_view bytes,
 Result<std::string> EncodePositions(const PositionBlock &block);
 // Position counts come from the posting TF or long-document subblock record.
 Result<PositionBlock> DecodePositions(std::string_view bytes, uint32_t count);
-Result<std::string> EncodeDocLengths(const DocLengthBlock &block);
-Result<DocLengthBlock> DecodeDocLengths(std::string_view bytes);
 
 struct ByteRange {
   uint64_t offset{0};
@@ -239,31 +226,21 @@ struct PostingSkip {
   uint32_t count{0};
   float max_score{0};
   ByteRange postings;
-  ByteRange position_index;
-};
-
-constexpr size_t kPostingSkipBytes = 48;
-Result<std::string> EncodePostingSkip(const PostingSkip &skip);
-Result<PostingSkip> DecodePostingSkip(std::string_view bytes);
-
-struct PositionIndexBlock {
-  uint32_t count{0};
   ByteRange positions;
-  // Complete contiguous occupancy per document, including subblock headers.
-  // Long-list directory references live in those document headers.
-  std::array<uint64_t, kBlockDocs> lengths{};
 };
 
-// One byte each for count and encoding, two u64 varints, three pairs of varint
-// checkpoints and 128 u64 varint lengths.
-constexpr size_t kMaxPositionIndexBytes = 2 + 2 * 10 + 3 * 2 * 10 + 128 * 10;
-// Equal lengths are implicit; other blocks pack length minus one or use u64
-// varints. Full decode validates the position and length checkpoints every 32
-// documents; lookup consumes at most 31 preceding lengths.
-Result<std::string> EncodePositionIndex(const PositionIndexBlock &block);
-Result<PositionIndexBlock> DecodePositionIndex(std::string_view bytes);
-Result<ByteRange> LocatePositionBytes(std::string_view bytes, uint32_t doc,
-                                      uint32_t expected_count);
+// Exclusive ends are relative to the term. The previous entry supplies the
+// start of each contiguous block, including after a random seek.
+struct PostingSkipEnd {
+  uint32_t last_doc{0};
+  float max_score{0};
+  uint64_t postings_end{0};
+  uint64_t positions_end{0};
+};
+constexpr size_t kPostingSkipBytes = 16;
+constexpr size_t kWidePostingSkipBytes = 24;
+Result<std::string> EncodePostingSkip(const PostingSkipEnd &skip, bool wide);
+Result<PostingSkipEnd> DecodePostingSkip(std::string_view bytes, bool wide);
 
 struct DictionaryBlock {
   uint64_t first_ordinal{0};
@@ -314,12 +291,40 @@ struct TermMetadata {
   ByteRange postings;
   ByteRange skips;
   ByteRange positions;
-  ByteRange position_index;
+  // Start of the optional per-block checkpoints in the position_index section.
+  std::optional<uint64_t> position_checkpoints;
 };
 
-// One tag, binary32 score, and at most ten unsigned 64-bit varints.
+// High average TF makes rescanning a skipped document more expensive. Both
+// checkpoint intervals divide a posting block and omit its implicit start.
+constexpr uint32_t PositionCheckpointInterval(const TermMetadata &term) {
+  return term.total_frequency >= term.document_frequency * 8 ? 4 : 32;
+}
+constexpr uint64_t PositionCheckpointCount(uint64_t docs,
+                                           const TermMetadata &term) {
+  if (docs == 0) {
+    return 0;
+  }
+  const auto last = docs - 1;
+  return (PositionCheckpointInterval(term) == 4 ? last / 4 : last / 32) -
+         last / kBlockDocs;
+}
+constexpr uint32_t PositionCheckpointWidth(const TermMetadata &term) {
+  return term.positions.length > UINT32_MAX ? 8 : 4;
+}
+
+inline ByteRange PositionCheckpointRange(const TermMetadata &term) {
+  if (!term.position_checkpoints) {
+    return {};
+  }
+  return {*term.position_checkpoints,
+          PositionCheckpointCount(term.document_frequency, term) *
+              PositionCheckpointWidth(term)};
+}
+
+// One tag, binary32 score, and at most nine unsigned 64-bit varints.
 // External references still require section-bound validation.
-constexpr size_t kMaxTermMetadataBytes = 105;
+constexpr size_t kMaxTermMetadataBytes = 95;
 Result<std::string> EncodeTermMetadata(const TermMetadata &term);
 Result<TermMetadata> DecodeTermMetadata(std::string_view bytes);
 

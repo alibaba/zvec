@@ -239,8 +239,17 @@ Status FtsContainerWriter::end_section() {
     return status_ = {StatusCode::RESOURCE_EXHAUSTED,
                       "FTS directory exceeds disk budget"};
   }
-  if (dumper_->append(active_name_, static_cast<size_t>(section_length_), 0,
-                      0) != 0) {
+  // Align the next section so narrow skips and fixed-width document lengths
+  // can be read without straddling a native page. Padding is outside the
+  // logical section and its checksums.
+  static constexpr char zeros[16]{};
+  const size_t padding =
+      (sizeof(zeros) - output_size_ % sizeof(zeros)) % sizeof(zeros);
+  if (padding && !write_bytes({zeros, padding}).ok()) {
+    return status_;
+  }
+  if (dumper_->append(active_name_, static_cast<size_t>(section_length_),
+                      padding, 0) != 0) {
     return status_ = IoError();
   }
   sections_.push_back({active_name_, section_length_, first_checksum_});
@@ -456,15 +465,10 @@ Result<FtsContainerReader::Pointer> FtsContainerReader::Open(
     if (!physical || physical->data_size() != section.length) {
       return tl::make_unexpected(Corrupt());
     }
-    const auto dot = section.name.rfind('.');
-    const bool doc_lengths =
-        dot != std::string::npos &&
-        section.name.compare(dot, std::string::npos, ".doclen") == 0;
     reader->section_by_name_.emplace(
         section.name,
         Section{&section, physical->base_data(),
-                physical->data_offset() % ailego::kVectorPageSize,
-                doc_lengths && section.length > ailego::kVectorPageSize});
+                physical->data_offset() % ailego::kVectorPageSize});
     checksum_count += section.length / reader->metadata_.layout_granule +
                       (section.length % reader->metadata_.layout_granule != 0);
   }
@@ -503,52 +507,6 @@ Status FtsContainerReader::refill_window(const Section &section, size_t offset,
                                          size_t length, FtsReadRange *window) {
   if (section.mapped && !scan_base_) {
     return mapped_window(section, offset, length, window);
-  }
-  // Fixed-size length records straddle native pages. Refill one cursor-owned
-  // allocation for both aligned and straddling reads instead of alternating a
-  // borrowed page and a short-lived copy. Verified scans use read() below.
-  const size_t page = ailego::kVectorPageSize;
-  if (section.copy_doc_lengths && paged_queries() && length <= page) {
-    using Block = core::IndexStorage::MemoryBlock;
-    if (window->block_.type_ != Block::MBT_HEAP_SCRATCH ||
-        !window->block_.can_reuse_scratch(page,
-                                          core::kBufferReadCopyAlignment)) {
-      *window = {};
-      auto lease = reserve(sizeof(FtsReadRange) + page);
-      if (lease) {
-        try {
-          window->block_ =
-              Block::AllocateOwned(page, core::kBufferReadCopyAlignment);
-          window->segment_ = storage_->get(section.metadata->name);
-          if (!window->segment_) {
-            *window = {};
-            return Corrupt();
-          }
-          window->lease_ = std::move(*lease);
-        } catch (const std::bad_alloc &) {
-          // A short cross-page record can still fit the ordinary range budget.
-          *window = {};
-        }
-      }
-    }
-    if (window->segment_) {
-      if (length > section.page_remaining(offset)) {
-        // Both pages are already needed. Include the next record without
-        // copying a full native page for a sparse access.
-        length = std::min<uint64_t>(std::min(page, 2 * length),
-                                    section.metadata->length - offset);
-      }
-      count_range();
-      if (window->segment_->fetch(offset, window->block_.data_, length) !=
-          length) {
-        auto status = StorageError(window->segment_->read_error());
-        *window = {};
-        return status;
-      }
-      window->skip_ = 0;
-      window->length_ = length;
-      return Status::OK();
-    }
   }
   if (paged_queries() &&
       window->block_.type_ == core::IndexStorage::MemoryBlock::MBT_BUFFERPOOL &&

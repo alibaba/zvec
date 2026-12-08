@@ -320,10 +320,20 @@ Status FtsSpool::copy_to(FtsContainerWriter *container,
   if (status.ok()) {
     status = container->append(header);
   }
-  if (status.ok() && memory_) {
-    status = container->append({memory_.get(), static_cast<size_t>(size_)});
-    return status.ok() ? container->end_section() : status;
+  if (status.ok()) {
+    status = append_to(container);
   }
+  return status.ok() ? container->end_section() : status;
+}
+
+Status FtsSpool::append_to(FtsContainerWriter *container) {
+  if (!status_.ok()) {
+    return status_;
+  }
+  if (memory_) {
+    return container->append({memory_.get(), static_cast<size_t>(size_)});
+  }
+  Status status;
   for (uint64_t offset = 0; status.ok() && offset < size_;) {
     const auto length =
         static_cast<size_t>(std::min<uint64_t>(16384, size_ - offset));
@@ -334,7 +344,7 @@ Status FtsSpool::copy_to(FtsContainerWriter *container,
     status = container->append(*bytes);
     offset += length;
   }
-  return status.ok() ? container->end_section() : status;
+  return status;
 }
 
 Result<FtsSectionWindow::Layout> FtsSectionWindow::Resolve(
@@ -392,8 +402,7 @@ Result<std::string_view> FtsSectionWindow::refill(uint64_t offset,
   uint64_t end = offset + length;
   if (container_->paged_queries() && length > page - within) {
     // A straddling record cannot borrow one native page. Request only its
-    // bytes so the fallback needs no two-page mapping. A doc-length reader
-    // with a charged scratch page can extend its copy from this offset.
+    // bytes so the fallback needs no two-page mapping.
     cache_start_ = offset;
   } else {
     const auto tail = (within + length) % page;

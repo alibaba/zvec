@@ -100,92 +100,6 @@ bool ValidCount(uint32_t count) {
   return count != 0 && count <= kBlockDocs;
 }
 
-constexpr uint8_t kVarintLengths = 0xff;
-
-struct PositionDirectory {
-  uint32_t count{0};
-  uint8_t width{0};
-  ByteRange positions;
-  std::array<uint64_t, 4> position_offsets{};
-  std::array<uint64_t, 4> length_offsets{};
-  std::string_view lengths;
-
-  uint64_t read_length(uint32_t i, Decoder *varints) const {
-    if (width == kVarintLengths) {
-      return varints->varint();
-    }
-    const uint32_t bit = i * width;
-    const auto byte = static_cast<uint8_t>(lengths[bit / 8]);
-    return 1 + ((byte >> (bit % 8)) & ((1u << width) - 1));
-  }
-};
-
-Result<PositionDirectory> ParsePositionDirectory(std::string_view bytes) {
-  if (bytes.size() < 4 || bytes.size() > kMaxPositionIndexBytes) {
-    return tl::make_unexpected(Corrupt());
-  }
-  PositionDirectory directory;
-  directory.count = static_cast<uint8_t>(bytes[0]);
-  directory.width = static_cast<uint8_t>(bytes[1]);
-  Decoder decoder(bytes.substr(2));
-  directory.positions.offset = decoder.varint();
-  directory.positions.length = decoder.varint();
-  if (!decoder.ok() || !ValidCount(directory.count) ||
-      directory.positions.length < directory.count ||
-      !ValidRange(directory.positions.offset, directory.positions.length,
-                  UINT64_MAX)) {
-    return tl::make_unexpected(Corrupt());
-  }
-  if (directory.width == 0) {
-    if (!decoder.done() || directory.positions.length % directory.count != 0) {
-      return tl::make_unexpected(Corrupt());
-    }
-    return directory;
-  }
-  if (directory.width != 1 && directory.width != 2 && directory.width != 4 &&
-      directory.width != 8 && directory.width != kVarintLengths) {
-    return tl::make_unexpected(
-        Status::NotSupported("Unknown FTS position length encoding"));
-  }
-  const uint32_t checkpoints = (directory.count + 31) / 32;
-  // Both offsets at document zero are implicit. Packed lengths can be
-  // addressed directly by ordinal and need only position-byte checkpoints.
-  for (uint32_t i = 1; i < checkpoints; ++i) {
-    directory.position_offsets[i] = decoder.varint();
-    if (directory.width == kVarintLengths) {
-      directory.length_offsets[i] = decoder.varint();
-    }
-    if (directory.position_offsets[i] >= directory.positions.length ||
-        directory.position_offsets[i] <= directory.position_offsets[i - 1]) {
-      return tl::make_unexpected(Corrupt());
-    }
-  }
-  directory.lengths = decoder.take(decoder.remaining());
-  if (!decoder.done()) {
-    return tl::make_unexpected(Corrupt());
-  }
-  if (directory.width == kVarintLengths) {
-    if (directory.lengths.size() < directory.count ||
-        directory.lengths.size() > directory.count * 10) {
-      return tl::make_unexpected(Corrupt());
-    }
-    for (uint32_t i = 1; i < checkpoints; ++i) {
-      if (directory.length_offsets[i] >= directory.lengths.size() ||
-          directory.length_offsets[i] <= directory.length_offsets[i - 1]) {
-        return tl::make_unexpected(Corrupt());
-      }
-    }
-  } else {
-    const uint32_t bits = directory.count * directory.width;
-    if (directory.lengths.size() != (bits + 7) / 8 ||
-        (bits % 8 != 0 &&
-         (static_cast<uint8_t>(directory.lengths.back()) >> (bits % 8)) != 0)) {
-      return tl::make_unexpected(Corrupt());
-    }
-  }
-  return directory;
-}
-
 }  // namespace
 
 Result<std::string> EncodePostings(const PostingBlock &block,
@@ -353,232 +267,57 @@ Result<PositionBlock> DecodePositions(std::string_view bytes, uint32_t count) {
   return block;
 }
 
-Result<std::string> EncodeDocLengths(const DocLengthBlock &block) {
-  if (!ValidCount(block.count)) {
-    return tl::make_unexpected(
-        Status::InvalidArgument("Invalid FTS length count"));
-  }
-  std::string out;
-  AppendU32(block.count, &out);
-  out.resize(4 + (block.count + 7) / 8, '\0');
-  for (uint32_t i = 0; i < block.count; ++i) {
-    if (!block.present[i] && block.lengths[i] != 0) {
-      return tl::make_unexpected(
-          Status::InvalidArgument("Missing FTS field has tokens"));
+DocLengthLayout DocLengthLayout::Choose(uint64_t rows, uint32_t overflow8,
+                                        uint32_t overflow16) {
+  DocLengthLayout best{1, overflow8, rows};
+  for (const DocLengthLayout candidate :
+       {DocLengthLayout{2, overflow16, rows}, DocLengthLayout{4, 0, rows}}) {
+    if (candidate.size() < best.size()) {
+      best = candidate;
     }
-    if (block.present[i]) {
-      out[4 + i / 8] |= static_cast<char>(1u << (i % 8));
-    }
-    AppendU32(block.lengths[i], &out);
   }
-  return out;
+  return best;
 }
 
-Result<DocLengthBlockView> DocLengthBlockView::Open(std::string_view bytes) {
-  Decoder decoder(bytes);
-  DocLengthBlockView view;
-  view.count_ = decoder.u32();
-  if (!ValidCount(view.count_)) {
+Result<DocLengthLayout> DocLengthLayout::Open(std::string_view header,
+                                              uint64_t rows, uint64_t extent) {
+  Decoder decoder(header);
+  DocLengthLayout layout{decoder.u32(), decoder.u32(), rows};
+  if (!decoder.done() || rows > UINT32_MAX ||
+      (layout.width != 1 && layout.width != 2 && layout.width != 4) ||
+      layout.overflows > rows || (layout.width == 4 && layout.overflows != 0) ||
+      layout.size() != extent) {
     return tl::make_unexpected(Corrupt());
   }
-  view.presence_ = decoder.take((view.count_ + 7) / 8);
-  if (!decoder.ok() ||
-      (view.count_ % 8 != 0 && (static_cast<uint8_t>(view.presence_.back()) >>
-                                (view.count_ % 8)) != 0)) {
-    return tl::make_unexpected(Corrupt());
-  }
-  view.lengths_ = decoder.take(view.count_ * sizeof(uint32_t));
-  if (!decoder.done()) {
-    return tl::make_unexpected(Corrupt());
-  }
-  // Every uint32 length is valid for a present row. Check only absent rows;
-  // dense blocks need neither an expanded bitmap nor decoded length arrays.
-  // Validate the whole block, including absent rows not requested by at().
-  for (uint32_t first = 0; first < view.count_; first += 8) {
-    const auto presence = static_cast<uint8_t>(view.presence_[first / 8]);
-    if (presence == 0xff) {
-      continue;
-    }
-    const uint32_t end = std::min(first + 8, view.count_);
-    for (uint32_t row = first; row < end; ++row) {
-      if ((presence & (1u << (row % 8))) == 0 &&
-          LoadLength(view.lengths_.data() + row * 4) != 0) {
-        return tl::make_unexpected(Corrupt());
-      }
-    }
-  }
-  return view;
+  return layout;
 }
 
-Result<DocLengthBlock> DecodeDocLengths(std::string_view bytes) {
-  auto view = DocLengthBlockView::Open(bytes);
-  if (!view) {
-    return tl::make_unexpected(view.error());
-  }
-  // Materializing callers share the view's complete block validation. Query
-  // cursors instead retain the view and load only the requested uint32 length.
-  DocLengthBlock block;
-  block.count = view->count();
-  for (uint32_t i = 0; i < block.count; ++i) {
-    const auto entry = view->at(i);
-    block.present[i] = entry->present;
-    block.lengths[i] = entry->length;
-  }
-  return block;
-}
-
-Result<std::string> EncodePositionIndex(const PositionIndexBlock &block) {
-  if (!ValidCount(block.count) || block.positions.length == 0 ||
-      !ValidRange(block.positions.offset, block.positions.length, UINT64_MAX)) {
-    return tl::make_unexpected(
-        Status::InvalidArgument("Invalid FTS position directory"));
-  }
-  const auto bounds = std::minmax_element(block.lengths.begin(),
-                                          block.lengths.begin() + block.count);
-  if (*bounds.first == 0) {
-    return tl::make_unexpected(
-        Status::InvalidArgument("Invalid FTS document position length"));
-  }
-  const uint64_t max_length = *bounds.second;
-  uint8_t width = 0;
-  if (*bounds.first != max_length) {
-    width = kVarintLengths;
-    for (uint8_t bits : {1, 2, 4, 8}) {
-      if (max_length <= (1u << bits)) {
-        width = bits;
-        break;
-      }
+void DocLengthLayout::append(uint32_t row, bool present, uint32_t length,
+                             std::string *values, std::string *aux) const {
+  if (width == 4) {
+    AppendU32(length, values);
+    if (row % 8 == 0) {
+      aux->push_back(0);
     }
-  }
-  std::string out;
-  out.push_back(static_cast<char>(block.count));
-  out.push_back(static_cast<char>(width));
-  AppendVarint(block.positions.offset, &out);
-  AppendVarint(block.positions.length, &out);
-  if (width == 0) {
-    if (block.positions.length % block.count != 0 ||
-        block.positions.length / block.count != max_length) {
-      return tl::make_unexpected(
-          Status::InvalidArgument("FTS position directory length mismatch"));
+    if (present) {
+      aux->back() |= static_cast<char>(1u << (row % 8));
     }
-    return out;
+    return;
   }
-  std::string lengths;
-  if (width != kVarintLengths) {
-    lengths.resize((block.count * width + 7) / 8, 0);
-  }
-  uint64_t offset = 0;
-  for (uint32_t i = 0; i < block.count; ++i) {
-    const uint64_t length = block.lengths[i];
-    if (!ValidRange(offset, length, block.positions.length)) {
-      return tl::make_unexpected(
-          Status::InvalidArgument("Invalid FTS document position length"));
-    }
-    if (i != 0 && i % 32 == 0) {
-      AppendVarint(offset, &out);
-      if (width == kVarintLengths) {
-        AppendVarint(lengths.size(), &out);
-      }
-    }
-    if (width == kVarintLengths) {
-      AppendVarint(length, &lengths);
+  uint32_t code = 0;
+  if (present) {
+    if (length >= escape() - 1) {
+      code = escape();
+      AppendU32(row, aux);
+      AppendU32(length, aux);
     } else {
-      const uint32_t bit = i * width;
-      lengths[bit / 8] |= static_cast<char>((length - 1) << (bit % 8));
+      code = length + 1;
     }
-    offset += length;
   }
-  if (offset != block.positions.length) {
-    return tl::make_unexpected(
-        Status::InvalidArgument("FTS position directory length mismatch"));
+  values->push_back(static_cast<char>(code));
+  if (width == 2) {
+    values->push_back(static_cast<char>(code >> 8));
   }
-  out.append(lengths);
-  return out;
-}
-
-Result<PositionIndexBlock> DecodePositionIndex(std::string_view bytes) {
-  auto directory = ParsePositionDirectory(bytes);
-  if (!directory) {
-    return tl::make_unexpected(directory.error());
-  }
-  PositionIndexBlock block;
-  block.count = directory->count;
-  block.positions = directory->positions;
-  if (directory->width == 0) {
-    std::fill_n(block.lengths.begin(), block.count,
-                block.positions.length / block.count);
-    return block;
-  }
-  Decoder decoder(directory->lengths);
-  uint64_t offset = 0;
-  for (uint32_t i = 0; i < block.count; ++i) {
-    if (i % 32 == 0 &&
-        (directory->position_offsets[i / 32] != offset ||
-         (directory->width == kVarintLengths &&
-          directory->length_offsets[i / 32] !=
-              directory->lengths.size() - decoder.remaining()))) {
-      return tl::make_unexpected(Corrupt());
-    }
-    block.lengths[i] = directory->read_length(i, &decoder);
-    if (!decoder.ok() || block.lengths[i] == 0 ||
-        !ValidRange(offset, block.lengths[i], block.positions.length)) {
-      return tl::make_unexpected(Corrupt());
-    }
-    offset += block.lengths[i];
-  }
-  if ((directory->width == kVarintLengths && !decoder.done()) ||
-      offset != block.positions.length) {
-    return tl::make_unexpected(Corrupt());
-  }
-  return block;
-}
-
-Result<ByteRange> LocatePositionBytes(std::string_view bytes, uint32_t doc,
-                                      uint32_t expected_count) {
-  auto directory = ParsePositionDirectory(bytes);
-  if (!directory) {
-    return tl::make_unexpected(directory.error());
-  }
-  if (directory->count != expected_count) {
-    return tl::make_unexpected(Corrupt());
-  }
-  if (doc >= directory->count) {
-    return tl::make_unexpected(
-        Status::InvalidArgument("Invalid FTS posting ordinal"));
-  }
-  if (directory->width == 0) {
-    const uint64_t length = directory->positions.length / directory->count;
-    return ByteRange{directory->positions.offset + doc * length, length};
-  }
-  const uint32_t checkpoint = doc / 32;
-  const auto start = static_cast<size_t>(directory->length_offsets[checkpoint]);
-  Decoder decoder(directory->lengths.substr(start));
-  uint64_t offset = directory->position_offsets[checkpoint];
-  for (uint32_t i = checkpoint * 32; i <= doc; ++i) {
-    const auto length = directory->read_length(i, &decoder);
-    if (!decoder.ok() || length == 0 ||
-        !ValidRange(offset, length, directory->positions.length)) {
-      return tl::make_unexpected(Corrupt());
-    }
-    const auto end = offset + length;
-    if ((i + 1) % 32 == 0 && i + 1 < directory->count &&
-        (end != directory->position_offsets[checkpoint + 1] ||
-         (directory->width == kVarintLengths &&
-          directory->lengths.size() - decoder.remaining() !=
-              directory->length_offsets[checkpoint + 1]))) {
-      return tl::make_unexpected(Corrupt());
-    }
-    if (i + 1 == directory->count &&
-        ((directory->width == kVarintLengths && !decoder.done()) ||
-         end != directory->positions.length)) {
-      return tl::make_unexpected(Corrupt());
-    }
-    if (i == doc) {
-      return ByteRange{directory->positions.offset + offset, length};
-    }
-    offset = end;
-  }
-  return tl::make_unexpected(Corrupt());
 }
 
 }  // namespace zvec::fts::format

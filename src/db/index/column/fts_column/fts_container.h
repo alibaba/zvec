@@ -196,7 +196,6 @@ class FtsContainerReader
     // MMapFileReadStorage owns the complete immutable mapping until close.
     const uint8_t *mapped;
     size_t page_offset;
-    bool copy_doc_lengths;
   };
   const Section *section_view(std::string_view name) const;
   Status refill_window(const Section &section, size_t offset, size_t length,

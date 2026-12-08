@@ -31,7 +31,7 @@ constexpr uint32_t kDocumentDomainRecord = 4;
 constexpr uint32_t kRequiredRecord = 1;
 constexpr uint32_t kDictionaryEncoding = 2;
 // Posting gaps, position deltas and directories, document lengths, and skips.
-constexpr std::array<uint32_t, 4> kFieldCodecs{2, 3, 1, 1};
+constexpr std::array<uint32_t, 4> kFieldCodecs{2, 4, 2, 2};
 
 // Wire sizes below include record headers. Variable strings are charged
 // separately, with their u64 length prefixes already in the fixed records.

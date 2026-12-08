@@ -332,6 +332,17 @@ TEST_F(FtsContainerTest, FullSectionDirectoryPreservesOrderAndScanLookups) {
   format::Metadata meta;
   meta.base_id[0] = 1;
   ASSERT_TRUE((*writer)->finish(meta).ok());
+  auto storage = core::IndexFactory::CreateStorage("MMapFileReadStorage");
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path_, false));
+  for (size_t i = 0; i < format::kMaxSections; ++i) {
+    const std::string name = "s" + std::to_string(i);
+    const auto section = storage->get(name);
+    ASSERT_NE(nullptr, section);
+    EXPECT_EQ(0u, section->data_offset() % 16);
+    EXPECT_EQ(name.size(), section->data_size());
+  }
+  ASSERT_EQ(0, storage->close());
   for (bool mmap : {false, true}) {
     auto reader = FtsContainerReader::Open(path_, mmap, 64u << 20);
     ASSERT_TRUE(reader);
@@ -588,66 +599,34 @@ TEST_F(FtsContainerTest, ResolvedSectionWindowsKeepIndependentPinsAndLeases) {
   }
 }
 
-TEST_F(FtsContainerTest, DocumentLengthWindowsReuseAChargedPageAcrossRecords) {
+TEST_F(FtsContainerTest, FlatDocumentLengthCodesBorrowOneChargedPage) {
   const std::string name = "field.0.doclen";
   write_container(1024, name);
   const size_t page = ailego::kVectorPageSize;
-  size_t boundary;
-  {
-    auto storage = core::IndexFactory::CreateStorage("MMapFileReadStorage");
-    ASSERT_NE(storage, nullptr);
-    ASSERT_EQ(0, storage->init({}));
-    ASSERT_EQ(0, storage->open(path_, false));
-    const auto section = storage->get(name);
-    ASSERT_NE(section, nullptr);
-    boundary = page - section->data_offset() % page;
-  }
+  auto storage = core::IndexFactory::CreateStorage("MMapFileReadStorage");
+  ASSERT_TRUE(storage && storage->init({}) == 0 &&
+              storage->open(path_, false) == 0);
+  const auto section = storage->get(name);
+  ASSERT_NE(section, nullptr);
+  ASSERT_EQ(0u, section->data_offset() % 4);
+  const size_t boundary = page - section->data_offset() % page;
   auto file =
       FtsContainerReader::Open(path_, false, sizeof(FtsReadRange) + page);
   ASSERT_TRUE(file);
   auto reader = FtsSectionReader::Open(*file, name);
   auto other = FtsSectionReader::Open(*file, name);
   ASSERT_TRUE(reader && other);
+  const auto before = (*file)->start_read_stats().range_reads;
   for (size_t offset :
-       {boundary, boundary + 2 * page - 1, boundary + 5 * page}) {
-    auto bytes = (*reader)->read(offset, 17);
+       {boundary - 4, boundary, boundary + 4, boundary + page - 4}) {
+    auto bytes = (*reader)->read(offset, 4);
     ASSERT_TRUE(bytes);
-    EXPECT_EQ(payload_.substr(offset, 17), *bytes);
-    EXPECT_FALSE((*other)->read(offset, 17));
+    EXPECT_EQ(payload_.substr(offset, 4), *bytes);
+    EXPECT_FALSE((*other)->read(offset, 4));
   }
+  EXPECT_EQ(before + 2, (*file)->read_stats().range_reads);
   (*reader)->release_window();
-  const auto reads = (*file)->start_read_stats().range_reads;
-  constexpr size_t record_bytes = 532;
-  const size_t cross = boundary + page - 1;
-  for (size_t offset : {cross, cross + record_bytes}) {
-    auto bytes = (*reader)->read(offset, record_bytes);
-    ASSERT_TRUE(bytes);
-    EXPECT_EQ(payload_.substr(offset, record_bytes), *bytes);
-  }
-  EXPECT_EQ(reads + 1, (*file)->read_stats().range_reads);
-  const size_t last_boundary =
-      boundary + (payload_.size() - 1 - boundary) / page * page;
-  const auto from = last_boundary - 1;
-  auto tail = (*reader)->read(from, payload_.size() - from);
-  ASSERT_TRUE(tail);
-  EXPECT_EQ(payload_.substr(from), *tail);
-  auto last = (*reader)->read(payload_.size() - 1, 1);
-  ASSERT_TRUE(last);
-  EXPECT_EQ(payload_.back(), last->front());
-  EXPECT_EQ(reads + 2, (*file)->read_stats().range_reads);
-  (*reader)->release_window();
-  ASSERT_TRUE((*other)->read(boundary, 17));
-
-  // A straddling record can still use the smaller ordinary range if a
-  // full native page cannot be charged.
-  auto small = FtsContainerReader::Open(
-      path_, false, sizeof(FtsReadRange) + core::kBufferReadCopyAlignment);
-  ASSERT_TRUE(small);
-  auto tight = FtsSectionReader::Open(*small, name);
-  ASSERT_TRUE(tight);
-  auto short_read = (*tight)->read(boundary - 1, 2);
-  ASSERT_TRUE(short_read);
-  EXPECT_EQ(payload_.substr(boundary - 1, 2), *short_read);
+  ASSERT_TRUE((*other)->read(boundary, 4));
 }
 
 TEST_F(FtsContainerTest, PageChangesAreCountedOnlyDuringDiagnostics) {
@@ -1273,9 +1252,11 @@ TEST_F(FtsContainerTest, LongPositionCursorPreservesDuplicatesAndSeeks) {
     ASSERT_TRUE(file);
     auto header = (*file)->read("field.0.positions", 0, 32);
     ASSERT_TRUE(header);
-    const unsigned char expected_header[] = {1, 0, 0, 0, 233, 3, 0, 0, 0, 0, 0,
-                                             0, 0, 0, 0, 0,   0, 1, 0, 0, 0, 0,
-                                             0, 0, 0, 0, 0,   0, 0, 0, 0, 0};
+    // Eight subblocks. Six absolute starts and the last position use extra
+    // varint bytes, for an encoded payload of 1001 + 6 + 4 = 1011 bytes.
+    const unsigned char expected_header[] = {
+        2, 0, 0, 0, 233, 3, 0, 0, 0,   0, 0, 0, 0, 0, 0, 0,
+        0, 1, 0, 0, 0,   0, 0, 0, 243, 3, 0, 0, 0, 0, 0, 0};
     EXPECT_EQ(header->view(),
               std::string_view(reinterpret_cast<const char *>(expected_header),
                                sizeof(expected_header)));

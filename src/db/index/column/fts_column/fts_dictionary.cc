@@ -673,7 +673,7 @@ Status FtsDictionaryReader::validate_metadata(
     return Corrupt();
   }
   const format::ByteRange ranges[] = {term.postings, term.skips, term.positions,
-                                      term.position_index};
+                                      format::PositionCheckpointRange(term)};
   for (size_t i = 0; i < posting_section_lengths_.size(); ++i) {
     const auto &range = ranges[i];
     if (range.length != 0 && !format::ValidRange(range.offset, range.length,

@@ -255,7 +255,7 @@ TEST(FtsFormatTest, RunDomainHasRequiredFeatureMappingAndRecord) {
       golden.update(std::string_view(*encoded).substr(0, encoded->size() - 32))
           .ok());
   EXPECT_EQ(Hex(golden.digest()),
-            "daf718508de500ed8c40037bcf8e7591948dda1e853c5e3e2cc5160551a3f89f");
+            "18e5f76213d1cad8a3900664df285198a46e7fde819d9c942ba4442661dce1c5");
 
   auto rehash = [](std::string bytes) {
     Sha256 hash;
@@ -268,7 +268,7 @@ TEST(FtsFormatTest, RunDomainHasRequiredFeatureMappingAndRecord) {
   auto old_header = body;
   // These development layouts have different checksums, posting codecs or
   // term/position directories. Never interpret them as the current format.
-  for (char old_version : {1, 2, 3, 4}) {
+  for (char old_version : {1, 2, 3, 4, 5}) {
     old_header[8] = old_header[32] = old_version;
     EXPECT_EQ(DecodeMetadata(rehash(old_header)).error().code(),
               StatusCode::NOT_SUPPORTED);
@@ -374,50 +374,55 @@ TEST(FtsFormatTest, PositionsPreserveZeroDuplicatesAndUint32Maximum) {
   EXPECT_FALSE(DecodePositions(*bytes, block.count));
 }
 
-TEST(FtsFormatTest, DocumentLengthsDistinguishMissingAndZeroTokenRows) {
-  DocLengthBlock block;
-  block.count = 3;
-  block.lengths = {{0, 0, UINT32_MAX}};
-  block.present = {{false, true, true}};
-  auto bytes = EncodeDocLengths(block);
-  ASSERT_TRUE(bytes);
-  EXPECT_EQ(*bytes, std::string("\x03\0\0\0\x06\0\0\0\0\0\0\0\0"
-                                "\xff\xff\xff\xff",
-                                17));
-  auto decoded = DecodeDocLengths(*bytes);
-  ASSERT_TRUE(decoded);
-  EXPECT_EQ(decoded->present, block.present);
-  EXPECT_EQ(decoded->lengths, block.lengths);
-  block.lengths[0] = 1;
-  EXPECT_FALSE(EncodeDocLengths(block));
-  (*bytes)[4] = 7;  // presence may be true for a zero-token document
-  EXPECT_TRUE(DecodeDocLengths(*bytes));
-  (*bytes)[4] = static_cast<char>(0x86);  // unused bitmap bits must be zero
-  EXPECT_FALSE(DecodeDocLengths(*bytes));
+TEST(FtsFormatTest, DocumentLengthsChooseSmallestCompleteRepresentation) {
+  EXPECT_EQ(1u, DocLengthLayout::Choose(100, 0, 0).width);
+  EXPECT_EQ(1u, DocLengthLayout::Choose(100, 1, 1).width);
+  EXPECT_EQ(1u, DocLengthLayout::Choose(100, 13, 1).width);
+  EXPECT_EQ(2u, DocLengthLayout::Choose(100, 14, 1).width);
+  EXPECT_EQ(4u, DocLengthLayout::Choose(100, 100, 100).width);
+  EXPECT_EQ(8u, DocLengthLayout::Choose(0, 0, 0).size());
+
+  const std::array<uint32_t, 4> lengths = {0, 0, 253, UINT32_MAX};
+  for (uint32_t width : {1u, 2u, 4u}) {
+    DocLengthLayout layout{width, width == 4 ? 0u : 1u, lengths.size()};
+    std::string values, aux;
+    for (uint32_t row = 0; row < lengths.size(); ++row) {
+      layout.append(row, row != 0, lengths[row], &values, &aux);
+    }
+    ASSERT_EQ(layout.size(), layout.kHeaderBytes + values.size() + aux.size());
+    if (width == 4) {
+      EXPECT_EQ(std::string(1, '\x0e'), aux);
+      EXPECT_EQ(std::string(4, static_cast<char>(0xff)), values.substr(12));
+    } else {
+      EXPECT_EQ(std::string("\x03\0\0\0\xff\xff\xff\xff", 8), aux);
+      EXPECT_EQ(0, values[0]);
+      EXPECT_EQ(1, values[width]);  // Empty, present row has its own code.
+      EXPECT_EQ(254, static_cast<uint8_t>(values[2 * width]));
+      EXPECT_EQ(std::string(width, static_cast<char>(0xff)),
+                values.substr(3 * width));
+    }
+  }
 }
 
-TEST(FtsFormatTest, DocumentLengthArrayChecksExtentAndPresence) {
-  for (uint32_t count : {1u, 7u, 8u, 9u, 127u, 128u}) {
-    DocLengthBlock block;
-    block.count = count;
-    for (uint32_t i = 0; i < count; ++i) {
-      block.present[i] = i % 3 != 1;
-      block.lengths[i] = block.present[i] ? UINT32_MAX - i * 1000003u : 0;
+TEST(FtsFormatTest, DocumentLengthHeaderRequiresExactExtentAndValidMode) {
+  for (const DocLengthLayout layout :
+       {DocLengthLayout{1, 2, 19}, DocLengthLayout{2, 0, 7},
+        DocLengthLayout{4, 0, 129}}) {
+    std::string header;
+    AppendU32(layout.width, &header);
+    AppendU32(layout.overflows, &header);
+    EXPECT_TRUE(DocLengthLayout::Open(header, layout.rows, layout.size()));
+    EXPECT_FALSE(DocLengthLayout::Open(header, layout.rows, layout.size() + 1));
+    EXPECT_FALSE(DocLengthLayout::Open(header, layout.rows, layout.size() - 1));
+    for (size_t n = 0; n < header.size(); ++n) {
+      EXPECT_FALSE(DocLengthLayout::Open(std::string_view(header).substr(0, n),
+                                         layout.rows, layout.size()));
     }
-    auto bytes = EncodeDocLengths(block);
-    ASSERT_TRUE(bytes);
-    // Deliberately unaligned wire input, including full 128-value blocks.
-    const auto unaligned = "x" + *bytes;
-    auto decoded = DecodeDocLengths(std::string_view(unaligned).substr(1));
-    ASSERT_TRUE(decoded);
-    EXPECT_EQ(block.lengths, decoded->lengths);
-    EXPECT_EQ(block.present, decoded->present);
-    EXPECT_FALSE(DecodeDocLengths(
-        std::string_view(*bytes).substr(0, bytes->size() - 1)));
-    EXPECT_FALSE(DecodeDocLengths(*bytes + "x"));
-    (*bytes)[4] &= static_cast<char>(~1u);  // Missing row has nonzero length.
-    EXPECT_FALSE(DecodeDocLengths(*bytes));
+    header[0] = 3;
+    EXPECT_FALSE(DocLengthLayout::Open(header, layout.rows, layout.size()));
   }
+  EXPECT_FALSE(
+      DocLengthLayout::Open(std::string("\x04\0\0\0\x01\0\0\0", 8), 1, 13));
 }
 
 TEST(FtsFormatTest, PrefixDictionaryKeepsBinaryTermsAndOrdinal) {
@@ -546,15 +551,15 @@ TEST(FtsFormatTest, CompactTermRecordsHaveStrictBoundaries) {
   term.document_frequency = UINT32_MAX;
   term.total_frequency = uint64_t{UINT32_MAX} * UINT32_MAX;
   term.inline_tf = 0;
-  term.postings = term.skips = term.positions =
-      term.position_index = {uint64_t{1} << 50, uint64_t{1} << 50};
+  term.postings = term.skips =
+      term.positions = {uint64_t{1} << 50, uint64_t{1} << 50};
+  term.position_checkpoints = uint64_t{1} << 50;
   encoded = EncodeTermMetadata(term);
   ASSERT_TRUE(encoded);
   auto decoded = DecodeTermMetadata(*encoded);
   ASSERT_TRUE(decoded);
   EXPECT_EQ(decoded->total_frequency, term.total_frequency);
-  EXPECT_EQ(decoded->position_index.offset, term.position_index.offset);
-  EXPECT_EQ(decoded->position_index.length, term.position_index.length);
+  EXPECT_EQ(decoded->position_checkpoints, term.position_checkpoints);
 }
 
 TEST(FtsFormatTest, PackedBlockThresholdsAndWidths) {
@@ -623,7 +628,7 @@ TEST(FtsFormatTest, MetadataAndFullBlockGoldenBytes) {
   std::copy(encoded->end() - 32, encoded->end(), checksum.begin());
   // Independently generated with Python struct.pack and hashlib.
   EXPECT_EQ(Hex(checksum),
-            "8e3661caa26fbaf327cb97170b9b4152d93fdac8dd92fd87cd0cb5235c15a04c");
+            "cf1648dc89f6af4723de763a58312aa273a733fab1a5908e156bf9171940a576");
 
   PostingBlock block;
   block.count = 128;
@@ -638,227 +643,79 @@ TEST(FtsFormatTest, MetadataAndFullBlockGoldenBytes) {
             header);  // Consecutive DocIDs and unit TF need no payload.
 }
 
-TEST(FtsFormatTest, PositionDirectoryUsesDualByteCheckpoints) {
-  PositionIndexBlock index;
-  index.count = 128;
-  index.positions.offset = uint64_t{1} << 33;
-  index.lengths.fill(3);
-  index.lengths[0] = (uint64_t{1} << 35) + 7;
-  index.positions.length = index.lengths[0] + 381;
-  auto encoded = EncodePositionIndex(index);
-  ASSERT_TRUE(encoded);
-  auto decoded = DecodePositionIndex(*encoded);
-  ASSERT_TRUE(decoded);
-  EXPECT_EQ(decoded->lengths, index.lengths);
-  for (uint32_t doc : {0u, 1u, 31u, 32u, 63u, 64u, 95u, 96u, 127u}) {
-    auto located = LocatePositionBytes(*encoded, doc, index.count);
-    ASSERT_TRUE(located);
-    EXPECT_EQ(located->offset, doc == 0 ? index.positions.offset
-                                        : index.positions.offset +
-                                              index.lengths[0] + (doc - 1) * 3);
-    EXPECT_EQ(located->length, doc == 0 ? index.lengths[0] : 3);
-  }
-  EXPECT_FALSE(LocatePositionBytes(*encoded, 128, index.count));
-  std::string corrupt = *encoded;
-  Decoder header(std::string_view(*encoded).substr(2));
-  ASSERT_EQ(header.varint(), index.positions.offset);
-  ASSERT_EQ(header.varint(), index.positions.length);
-  // The first explicit checkpoint must agree with the document byte lengths.
-  corrupt[encoded->size() - header.remaining()] ^= 1;
-  EXPECT_FALSE(DecodePositionIndex(corrupt));
-  EXPECT_FALSE(DecodePositionIndex(
-      std::string_view(*encoded).substr(0, encoded->size() - 1)));
-  index.positions.offset = UINT64_MAX;
-  EXPECT_FALSE(EncodePositionIndex(index));
-}
-
-TEST(FtsFormatTest, PositionDirectoryGoldenTailAndMalformedLengths) {
-  PositionIndexBlock index;
-  index.count = 1;
-  index.positions.length = 5;
-  index.lengths[0] = 5;
-  auto encoded = EncodePositionIndex(index);
-  ASSERT_TRUE(encoded);
-  EXPECT_EQ(*encoded, std::string("\x01\0\0\x05", 4));
-  for (uint32_t count : {1u, 31u, 32u, 33u, 127u, 128u}) {
-    index.count = count;
-    index.positions = {0, count};
-    index.lengths.fill(1);
-    encoded = EncodePositionIndex(index);
-    ASSERT_TRUE(encoded);
-    EXPECT_LE(encoded->size(), 5u);
-    auto decoded = DecodePositionIndex(*encoded);
-    ASSERT_TRUE(decoded);
-    auto last = LocatePositionBytes(*encoded, count - 1, count);
-    ASSERT_TRUE(last);
-    EXPECT_EQ(last->offset, count - 1);
-    EXPECT_EQ(last->length, 1u);
-    EXPECT_FALSE(LocatePositionBytes(*encoded, 0, count + 1));
-    std::string malformed = *encoded;
-    malformed.back() = 0;
-    EXPECT_FALSE(DecodePositionIndex(malformed));
-    EXPECT_FALSE(LocatePositionBytes(malformed, count - 1, count));
-    malformed = *encoded;
-    malformed[1] = 3;
-    EXPECT_EQ(DecodePositionIndex(malformed).error().code(),
-              StatusCode::NOT_SUPPORTED);
-    malformed = *encoded + std::string(1, '\x01');
-    EXPECT_FALSE(DecodePositionIndex(malformed));
-  }
-}
-
-TEST(FtsFormatTest, PackedPositionLengthsSeekEveryOrdinalAcrossCheckpoints) {
-  for (uint32_t max : {2u, 4u, 16u, 256u, 257u}) {
-    PositionIndexBlock block;
-    block.count = 97;
-    block.positions.offset = UINT64_C(1) << 40;
-    for (uint32_t i = 0; i < block.count; ++i) {
-      block.lengths[i] = i % 2 == 0 ? max : 1;
-      block.positions.length += block.lengths[i];
-    }
-    auto bytes = EncodePositionIndex(block);
-    ASSERT_TRUE(bytes);
-    auto decoded = DecodePositionIndex(*bytes);
-    ASSERT_TRUE(decoded);
-    EXPECT_EQ(decoded->lengths, block.lengths);
-    uint64_t offset = block.positions.offset;
-    for (uint32_t i = 0; i < block.count; ++i) {
-      auto range = LocatePositionBytes(*bytes, i, block.count);
-      ASSERT_TRUE(range);
-      EXPECT_EQ(range->offset, offset);
-      EXPECT_EQ(range->length, block.lengths[i]);
-      offset += block.lengths[i];
-    }
-    Decoder header(std::string_view(*bytes).substr(2));
-    ASSERT_EQ(header.varint(), block.positions.offset);
-    ASSERT_EQ(header.varint(), block.positions.length);
-    auto malformed = *bytes;
-    malformed[bytes->size() - header.remaining()] ^= 1;
-    EXPECT_FALSE(DecodePositionIndex(malformed));
-    EXPECT_FALSE(LocatePositionBytes(malformed, 31, block.count));
-    if (max <= 16) {
-      // The final packed byte has padding above its first length.
-      malformed = *bytes;
-      malformed.back() |= static_cast<char>(0x80);
-      EXPECT_FALSE(DecodePositionIndex(malformed));
-    }
-  }
-}
-
-TEST(FtsFormatTest, DocLengthViewReadsUnalignedSparseAndTailBlocks) {
-  for (uint32_t count : {1u, 7u, 8u, 9u, 127u, 128u}) {
-    DocLengthBlock block;
-    block.count = count;
-    block.present[0] = true;  // Present, zero tokens differs from missing.
-    block.present[count - 1] = true;
-    block.lengths[count - 1] = UINT32_MAX;
-    auto encoded = EncodeDocLengths(block);
-    ASSERT_TRUE(encoded);
-    const std::string unaligned = "x" + *encoded;
-    auto view = DocLengthBlockView::Open(std::string_view(unaligned).substr(1));
-    ASSERT_TRUE(view);
-    EXPECT_EQ(view->count(), count);
-    for (uint32_t i = 0; i < count; ++i) {
-      auto entry = view->at(i);
-      ASSERT_TRUE(entry);
-      EXPECT_EQ(entry->present, i == 0 || i + 1 == count);
-      EXPECT_EQ(entry->length, i + 1 == count ? UINT32_MAX : 0u);
-    }
-    EXPECT_FALSE(view->at(count));
-    EXPECT_FALSE(view->at(UINT32_MAX));
-  }
-  DocLengthBlock dense;
-  dense.count = 128;
-  dense.present.fill(true);
-  dense.lengths.fill(UINT32_MAX);
-  auto encoded = EncodeDocLengths(dense);
-  ASSERT_TRUE(encoded);
-  auto view = DocLengthBlockView::Open(*encoded);
-  ASSERT_TRUE(view);
-  for (uint32_t i = 0; i < 128; ++i) {
-    auto entry = view->at(i);
-    ASSERT_TRUE(entry);
-    EXPECT_TRUE(entry->present);
-    EXPECT_EQ(UINT32_MAX, entry->length);
-  }
-}
-
-TEST(FtsFormatTest, DocLengthViewRejectsMalformedAndUnrequestedMissingRows) {
-  const std::string valid(
-      "\x03\0\0\0\x06\0\0\0\0\0\0\0\0"
-      "\xff\xff\xff\xff",
-      17);
-  ASSERT_TRUE(DocLengthBlockView::Open(valid));
-  for (size_t end = 0; end < valid.size(); ++end) {
-    EXPECT_FALSE(
-        DocLengthBlockView::Open(std::string_view(valid).substr(0, end)));
-  }
-  EXPECT_FALSE(DocLengthBlockView::Open(valid + "x"));
-  auto missing = valid;
-  missing[5] = 1;  // Unrequested missing row 0 must still be validated.
-  EXPECT_FALSE(DocLengthBlockView::Open(missing));
-  auto padding = valid;
-  padding[4] = static_cast<char>(0x86);
-  EXPECT_FALSE(DocLengthBlockView::Open(padding));
-  for (uint8_t count : {uint8_t{0}, uint8_t{129}}) {
-    auto invalid = valid;
-    invalid[0] = static_cast<char>(count);
-    EXPECT_FALSE(DocLengthBlockView::Open(invalid));
-  }
-  EXPECT_FALSE(DocLengthBlockView{}.at(0));
+TEST(FtsFormatTest, SparsePositionCheckpointsExcludeBlockStarts) {
+  TermMetadata term;
+  term.document_frequency = 100;
+  term.total_frequency = 799;
+  EXPECT_EQ(PositionCheckpointInterval(term), 32u);
+  EXPECT_EQ(PositionCheckpointCount(32, term), 0u);
+  EXPECT_EQ(PositionCheckpointCount(33, term), 1u);
+  EXPECT_EQ(PositionCheckpointCount(96, term), 2u);
+  EXPECT_EQ(PositionCheckpointCount(128, term), 3u);
+  EXPECT_EQ(PositionCheckpointCount(160, term), 3u);
+  EXPECT_EQ(PositionCheckpointCount(161, term), 4u);
+  term.total_frequency++;
+  EXPECT_EQ(PositionCheckpointInterval(term), 4u);
+  EXPECT_EQ(PositionCheckpointCount(4, term), 0u);
+  EXPECT_EQ(PositionCheckpointCount(5, term), 1u);
+  EXPECT_EQ(PositionCheckpointCount(128, term), 31u);
+  EXPECT_EQ(PositionCheckpointCount(132, term), 31u);
+  EXPECT_EQ(PositionCheckpointCount(133, term), 32u);
 }
 
 TEST(FtsFormatTest, PostingSkipGoldenAndInvalidScoreOrRange) {
-  PostingSkip skip{2, 2, 1.0f, {0, 5}, {0, 50}};
-  auto encoded = EncodePostingSkip(skip);
+  PostingSkipEnd skip{2, 1.0f, 5, 50};
+  auto encoded = EncodePostingSkip(skip, false);
   ASSERT_TRUE(encoded);
-  const std::string header("\x02\0\0\0\x02\0\0\0\0\0\x80\x3f\x01\0\0\0", 16);
-  EXPECT_EQ(*encoded, header + std::string(8, '\0') +
-                          std::string("\x05\0\0\0\0\0\0\0", 8) +
-                          std::string(8, '\0') +
-                          std::string("\x32\0\0\0\0\0\0\0", 8));
-  auto decoded = DecodePostingSkip(*encoded);
+  const std::string valid("\x02\0\0\0\0\0\x80\x3f\x05\0\0\0\x32\0\0\0", 16);
+  EXPECT_EQ(*encoded, valid);
+  auto decoded = DecodePostingSkip(valid, false);
   ASSERT_TRUE(decoded);
   EXPECT_FLOAT_EQ(decoded->max_score, 1.0f);
-  EXPECT_EQ(decoded->position_index.length, 50u);
-  const auto valid = *encoded;
+  EXPECT_EQ(decoded->postings_end, 5u);
+  EXPECT_EQ(decoded->positions_end, 50u);
   for (size_t size = 0; size < valid.size(); ++size) {
-    EXPECT_FALSE(DecodePostingSkip(std::string_view(valid).substr(0, size)));
+    EXPECT_FALSE(
+        DecodePostingSkip(std::string_view(valid).substr(0, size), false));
   }
-  EXPECT_FALSE(DecodePostingSkip(valid + "x"));
+  EXPECT_FALSE(DecodePostingSkip(valid + "x", false));
   // Decoder validation must reject malformed fields without relying on a
   // second serialization. Keep the expected wire mutations explicit.
   for (const auto &mutation :
        std::vector<std::pair<size_t, uint32_t>>{{0, UINT32_MAX},
-                                                {4, 0},
-                                                {4, 129},
-                                                {8, 0x7fc00000},
-                                                {8, 0x7f800000},
-                                                {8, 0xbf800000},
-                                                {24, 0},
-                                                {40, 0}}) {
+                                                {4, 0x7fc00000},
+                                                {4, 0x7f800000},
+                                                {4, 0xbf800000},
+                                                {8, 0},
+                                                {12, 0}}) {
     auto invalid = valid;
     std::string value;
     AppendU32(mutation.second, &value);
     invalid.replace(mutation.first, value.size(), value);
-    EXPECT_FALSE(DecodePostingSkip(invalid));
+    EXPECT_FALSE(DecodePostingSkip(invalid, false));
   }
-  for (size_t offset : {16u, 32u}) {
-    auto invalid = valid;
-    invalid.replace(offset, 8, std::string(8, '\xff'));
-    EXPECT_FALSE(DecodePostingSkip(invalid));
+  skip.postings_end = UINT32_MAX;
+  skip.positions_end = UINT32_MAX;
+  EXPECT_TRUE(EncodePostingSkip(skip, false));
+  ++skip.positions_end;
+  EXPECT_FALSE(EncodePostingSkip(skip, false));
+  ++skip.postings_end;
+  auto wide = EncodePostingSkip(skip, true);
+  ASSERT_TRUE(wide);
+  ASSERT_EQ(wide->size(), 24u);
+  auto large = DecodePostingSkip(*wide, true);
+  ASSERT_TRUE(large);
+  EXPECT_EQ(large->postings_end, skip.postings_end);
+  EXPECT_EQ(large->positions_end, skip.positions_end);
+  for (size_t size = 0; size < wide->size(); ++size) {
+    EXPECT_FALSE(
+        DecodePostingSkip(std::string_view(*wide).substr(0, size), true));
   }
-  (*encoded)[12] = 2;
-  EXPECT_EQ(DecodePostingSkip(*encoded).error().code(),
-            StatusCode::NOT_SUPPORTED);
   skip.max_score = std::numeric_limits<float>::quiet_NaN();
-  EXPECT_FALSE(EncodePostingSkip(skip));
+  EXPECT_FALSE(EncodePostingSkip(skip, true));
   skip.max_score = 1;
-  skip.postings.offset = UINT64_MAX;
-  EXPECT_FALSE(EncodePostingSkip(skip));
-  skip.postings.offset = 0;
   skip.last_doc = UINT32_MAX;
-  EXPECT_FALSE(EncodePostingSkip(skip));
+  EXPECT_FALSE(EncodePostingSkip(skip, true));
 }
 
 }  // namespace

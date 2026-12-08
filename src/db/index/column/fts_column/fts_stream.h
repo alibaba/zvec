@@ -95,6 +95,7 @@ class FtsSpool {
   Status append(std::string_view bytes);
   Status overwrite(uint64_t offset, std::string_view bytes);
   Result<std::string> read(uint64_t offset, size_t length);
+  Status append_to(FtsContainerWriter *container);
   Status copy_to(FtsContainerWriter *container, const std::string &section,
                  std::string_view header = {});
 
@@ -142,6 +143,9 @@ class FtsSectionWindow {
   uint64_t size() const {
     return section_->metadata->length;
   }
+  size_t page_remaining(uint64_t offset) const {
+    return section_->page_remaining(offset);
+  }
   void release_window() {
     cache_ = {};
   }
@@ -166,6 +170,7 @@ class FtsSectionWindow {
 
  private:
   friend class FtsPostingCursor;
+  friend class FtsDocumentReader;
   friend class FtsSectionReader;
   explicit FtsSectionWindow(const Layout &layout)
       : container_(layout.owner_.get()),

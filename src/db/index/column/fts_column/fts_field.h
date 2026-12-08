@@ -28,19 +28,25 @@ struct FtsDocumentLength {
   uint32_t length{0};
 };
 
-// Independent lookup workspace for a source scan or merge. The decoded
-// block borrows its bytes from this cursor's pinned section window.
+// Independent lookup workspace for a source scan or merge. The primary
+// window pins flat codes; rare overflow lookups cannot displace these bytes.
 class FtsDocumentReader {
  public:
   Result<FtsDocumentLength> at(uint32_t row);
 
  private:
   friend class FtsFieldReader;
-  explicit FtsDocumentReader(FtsSectionReader::Layout lengths)
-      : lengths_(std::move(lengths)) {}
-  FtsSectionReader lengths_;
-  uint64_t rows_{0}, loaded_{UINT64_MAX};
-  format::DocLengthBlockView block_;
+  friend class FtsPostingCursor;
+  FtsDocumentReader(const FtsSectionReader::Layout &lengths,
+                    format::DocLengthLayout layout)
+      : section_(lengths), values_(section_), layout_(layout) {}
+  Result<FtsDocumentLength> read_aux(uint32_t row, uint32_t code);
+  FtsSectionReader::Layout section_;
+  FtsSectionWindow values_;
+  format::DocLengthLayout layout_;
+  std::unique_ptr<FtsSectionReader> aux_;
+  std::string_view codes_;
+  uint32_t first_{0}, count_{0};
 };
 
 // Private build-table state, serialized as two uint32 words. Only (0, MAX)
@@ -157,6 +163,7 @@ class FtsFieldWriter {
   // granularity.
   std::vector<DocumentBlock> document_blocks_;
   uint64_t next_row_{0}, present_{0}, tokens_{0};
+  uint32_t overflow8_{0}, overflow16_{0};
   bool documents_finished_{false}, in_term_{false}, finished_{false};
   std::string term_;
   uint64_t term_size_{0};
@@ -191,8 +198,11 @@ class FtsPostingCursor {
  private:
   friend class FtsFieldReader;
   explicit FtsPostingCursor(std::shared_ptr<FtsFieldReader> field);
-  Result<format::PostingSkip> skip(uint64_t ordinal);
+  Result<format::PostingSkipEnd> skip(uint64_t ordinal);
   Result<format::ByteRange> position_range(bool sequential);
+  Result<uint64_t> position_checkpoint(uint32_t doc);
+  Result<uint64_t> position_size(uint64_t offset, uint64_t remaining,
+                                 uint32_t tf);
   Status decode(uint64_t ordinal, format::PostingBlock *block,
                 format::PostingSkip *skip);
   Status load(uint64_t ordinal);
@@ -201,20 +211,20 @@ class FtsPostingCursor {
   float runtime_bound(const format::PostingBlock &block, float boost) const;
   std::shared_ptr<FtsFieldReader> owner_;
   FtsDictionaryEntry term_;
-  FtsSectionWindow postings_, skips_, lengths_, position_index_,
-      single_positions_;
+  FtsSectionWindow postings_, skips_;
+  FtsDocumentReader lengths_;
+  FtsSectionWindow position_index_, single_positions_;
   format::PostingBlock block_;
   std::array<uint32_t, FtsPostingBatch::kCapacity> batch_lengths_{};
   format::PostingSkip skip_;
-  // A merge visits every posting. Keep its validated position offsets until
-  // it leaves the block. Isolated phrase lookups need only one checkpoint.
-  std::unique_ptr<std::array<uint64_t, format::kBlockDocs + 1>>
-      position_offsets_;
-  uint64_t position_offsets_block_{UINT64_MAX};
-  // The dedicated lengths_ reader pins the immutable bytes for this view.
-  format::DocLengthBlockView length_block_;
-  uint64_t length_block_ordinal_{UINT64_MAX};
+  // Consecutive phrase matches and merges continue from the last decoded
+  // boundary. A random seek starts at its nearest sparse checkpoint.
+  format::ByteRange position_range_;
+  uint64_t position_block_{UINT64_MAX};
+  uint32_t position_doc_{0};
+  uint32_t single_position_{0};
   uint64_t block_count_{0}, block_ordinal_{0};
+  size_t skip_bytes_{format::kPostingSkipBytes};
   uint32_t within_{0};
   bool started_{false}, eof_{false};
   std::optional<FtsPostingBound> bound_cache_;
@@ -272,10 +282,11 @@ class FtsFieldReader : public std::enable_shared_from_this<FtsFieldReader> {
   uint32_t field_{0};
   FtsSectionReader::Layout postings_, skips_, lengths_, position_index_,
       positions_;
+  format::DocLengthLayout length_layout_;
   BM25Scorer scorer_;
   std::atomic<bool> bounds_verified_{false};
   // Optional direct-mapped cache of maxima learned by scoring this immutable
-  // field. One atomic publishes both the physical skip ordinal and FP32 norm.
+  // field. One atomic publishes both the per-block key and FP32 norm.
   struct ScoreSlot {
     std::atomic<uint64_t> value{0};
   };

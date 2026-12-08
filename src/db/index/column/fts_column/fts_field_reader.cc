@@ -25,7 +25,6 @@
 namespace zvec::fts {
 namespace {
 
-constexpr uint64_t kFullLengthBlockBytes = 4 + 16 + 128 * 4;
 // Shared across fields and collections so optional, long-lived bounds cannot
 // consume the page pool in a wide schema.
 std::atomic<size_t> score_cache_bytes{0};
@@ -85,57 +84,6 @@ float RescaleVerifiedBound(float bound, float source_weight, float weight) {
   return weight * norm;
 }
 
-bool Contains(format::ByteRange outer, format::ByteRange inner) {
-  return inner.offset >= outer.offset &&
-         format::ValidRange(inner.offset - outer.offset, inner.length,
-                            outer.length);
-}
-
-Status LoadLengthBlock(FtsSectionWindow *reader, uint64_t ordinal,
-                       uint64_t rows, format::DocLengthBlockView *block,
-                       uint64_t *loaded) {
-  // A refill can drop the previous borrowed bytes even when it fails.
-  *loaded = UINT64_MAX;
-  const auto count =
-      static_cast<uint32_t>(std::min<uint64_t>(128, rows - ordinal * 128));
-  auto bytes = reader->read(ordinal * kFullLengthBlockBytes,
-                            4 + (count + 7) / 8 + count * 4);
-  if (!bytes) {
-    return bytes.error();
-  }
-  auto decoded = format::DocLengthBlockView::Open(*bytes);
-  if (!decoded) {
-    return decoded.error();
-  }
-  if (decoded->count() != count) {
-    return Corrupt();
-  }
-  *block = *decoded;
-  *loaded = ordinal;
-  return Status::OK();
-}
-
-Result<FtsDocumentLength> ReadLength(FtsSectionWindow *reader, uint32_t row,
-                                     uint64_t rows,
-                                     format::DocLengthBlockView *block,
-                                     uint64_t *loaded) {
-  if (row >= rows) {
-    return tl::make_unexpected(
-        Status::InvalidArgument("FTS row is outside segment"));
-  }
-  const uint64_t ordinal = row / 128;
-  if (*loaded != ordinal) {
-    auto status = LoadLengthBlock(reader, ordinal, rows, block, loaded);
-    if (!status.ok()) {
-      return tl::make_unexpected(status);
-    }
-  }
-  auto entry = block->at(row % 128);
-  if (!entry) {
-    return tl::make_unexpected(entry.error());
-  }
-  return FtsDocumentLength{entry->present, entry->length};
-}
 
 }  // namespace
 
@@ -163,12 +111,17 @@ Result<FtsFieldReader::Pointer> FtsFieldReader::Open(
     *layout = std::move(*resolved);
   }
   const uint64_t rows = container->metadata().row_count;
-  const uint64_t tail = rows % 128;
-  const uint64_t expected = rows / 128 * kFullLengthBlockBytes +
-                            (tail == 0 ? 0 : 4 + (tail + 7) / 8 + tail * 4);
-  if (reader->lengths_.size() != expected) {
-    return tl::make_unexpected(Corrupt());
+  FtsSectionReader lengths(reader->lengths_);
+  auto header = lengths.read(0, format::DocLengthLayout::kHeaderBytes);
+  if (!header) {
+    return tl::make_unexpected(header.error());
   }
+  auto layout = format::DocLengthLayout::Open(*header, rows, lengths.size());
+  if (!layout) {
+    return tl::make_unexpected(layout.error());
+  }
+  reader->length_layout_ = *layout;
+  lengths.release_window();
   auto dictionary = FtsDictionaryReader::Open(container, field);
   if (!dictionary) {
     return tl::make_unexpected(dictionary.error());
@@ -235,20 +188,96 @@ Result<FtsDictionaryEntry> FtsFieldReader::term_at(uint64_t ordinal) {
 }
 
 Result<FtsDocumentLength> FtsFieldReader::document(uint32_t row) {
-  FtsSectionReader lengths(lengths_);
-  format::DocLengthBlockView block;
-  uint64_t loaded = UINT64_MAX;
-  return ReadLength(&lengths, row, row_count(), &block, &loaded);
+  FtsDocumentReader reader(lengths_, length_layout_);
+  return reader.at(row);
 }
 
 Result<std::unique_ptr<FtsDocumentReader>> FtsFieldReader::documents() {
-  std::unique_ptr<FtsDocumentReader> reader(new FtsDocumentReader(lengths_));
-  reader->rows_ = row_count();
-  return reader;
+  return std::unique_ptr<FtsDocumentReader>(
+      new FtsDocumentReader(lengths_, length_layout_));
 }
 
 Result<FtsDocumentLength> FtsDocumentReader::at(uint32_t row) {
-  return ReadLength(&lengths_, row, rows_, &block_, &loaded_);
+  if (row - first_ >= count_ || row < first_) {
+    if (row >= layout_.rows) {
+      return tl::make_unexpected(
+          Status::InvalidArgument("FTS row is outside segment"));
+    }
+    const auto offset =
+        format::DocLengthLayout::kHeaderBytes + uint64_t{row} * layout_.width;
+    // Borrow contiguous codes through the native page boundary. A posting
+    // batch can inspect all matching codes here without refilling per row.
+    const auto count = std::min<uint64_t>(
+        layout_.rows - row,
+        std::max<size_t>(1, values_.page_remaining(offset) / layout_.width));
+    count_ = 0;
+    auto bytes = values_.read(offset, count * layout_.width);
+    if (!bytes) {
+      return tl::make_unexpected(bytes.error());
+    }
+    first_ = row;
+    count_ = static_cast<uint32_t>(count);
+    codes_ = *bytes;
+  }
+  const auto *p = reinterpret_cast<const uint8_t *>(codes_.data()) +
+                  (row - first_) * layout_.width;
+  uint32_t code = p[0];
+  if (layout_.width != 1) {
+    code |= uint32_t{p[1]} << 8;
+    if (layout_.width == 4) {
+      code |= (uint32_t{p[2]} << 16) | (uint32_t{p[3]} << 24);
+      return read_aux(row, code);
+    }
+  }
+  if (code == layout_.escape()) {
+    return read_aux(row, code);
+  }
+  return FtsDocumentLength{code != 0, code == 0 ? 0 : code - 1};
+}
+
+Result<FtsDocumentLength> FtsDocumentReader::read_aux(uint32_t row,
+                                                      uint32_t code) {
+  if (!aux_) {
+    aux_ = std::make_unique<FtsSectionReader>(section_);
+  }
+  if (layout_.width == 4) {
+    auto bytes = aux_->read(layout_.aux_offset() + row / 8, 1);
+    if (!bytes) {
+      return tl::make_unexpected(bytes.error());
+    }
+    const auto bits = static_cast<uint8_t>((*bytes)[0]);
+    const bool present = (bits & (1u << (row % 8))) != 0;
+    if ((!present && code != 0) ||
+        (layout_.rows % 8 != 0 && row / 8 == layout_.rows / 8 &&
+         (bits >> (layout_.rows % 8)) != 0)) {
+      return tl::make_unexpected(Corrupt());
+    }
+    return FtsDocumentLength{present, code};
+  }
+
+  uint32_t left = 0, right = layout_.overflows;
+  while (left < right) {
+    const uint32_t mid = left + (right - left) / 2;
+    auto bytes = aux_->read(layout_.aux_offset() + uint64_t{mid} * 8, 8);
+    if (!bytes) {
+      return tl::make_unexpected(bytes.error());
+    }
+    format::Decoder decoder(*bytes);
+    const uint32_t id = decoder.u32();
+    if (id == row) {
+      const uint32_t length = decoder.u32();
+      if (length < layout_.escape() - 1) {
+        return tl::make_unexpected(Corrupt());
+      }
+      return FtsDocumentLength{true, length};
+    }
+    if (id < row) {
+      left = mid + 1;
+    } else {
+      right = mid;
+    }
+  }
+  return tl::make_unexpected(Corrupt());
 }
 
 float FtsFieldReader::score(uint64_t df, uint32_t tf, uint32_t length,
@@ -330,16 +359,20 @@ Result<std::unique_ptr<FtsPostingCursor>> FtsFieldReader::postings(
   const auto &meta = term.metadata();
   const uint64_t blocks = (meta.document_frequency + 127) / 128;
   if ((meta.posting_tag == format::PostingTag::kPacked &&
-       meta.skips.length != blocks * format::kPostingSkipBytes) ||
+       (meta.skips.offset % format::kPostingSkipBytes != 0 ||
+        (meta.skips.length != blocks * format::kPostingSkipBytes &&
+         meta.skips.length != blocks * format::kWidePostingSkipBytes))) ||
       (meta.posting_tag == format::PostingTag::kVarint &&
-       (meta.postings.length > 1288 ||
-        meta.position_index.length > format::kMaxPositionIndexBytes))) {
+       meta.postings.length > 1288)) {
     return tl::make_unexpected(Corrupt());
   }
   std::unique_ptr<FtsPostingCursor> cursor(
       new FtsPostingCursor(shared_from_this()));
   cursor->term_ = term;
   cursor->block_count_ = blocks;
+  if (meta.posting_tag == format::PostingTag::kPacked) {
+    cursor->skip_bytes_ = static_cast<size_t>(meta.skips.length / blocks);
+  }
   return cursor;
 }
 
@@ -347,11 +380,11 @@ FtsPostingCursor::FtsPostingCursor(std::shared_ptr<FtsFieldReader> field)
     : owner_(std::move(field)),
       postings_(owner_->postings_),
       skips_(owner_->skips_),
-      lengths_(owner_->lengths_),
+      lengths_(owner_->lengths_, owner_->length_layout_),
       position_index_(owner_->position_index_),
       single_positions_(owner_->positions_) {}
 
-Result<format::PostingSkip> FtsPostingCursor::skip(uint64_t ordinal) {
+Result<format::PostingSkipEnd> FtsPostingCursor::skip(uint64_t ordinal) {
   const auto &term = term_.metadata();
   if (term.posting_tag != format::PostingTag::kPacked ||
       ordinal >= block_count_) {
@@ -360,29 +393,28 @@ Result<format::PostingSkip> FtsPostingCursor::skip(uint64_t ordinal) {
   // The current block already owns a validated skip record. Adjacent loads
   // reuse it for their previous-block continuity check.
   if (started_ && ordinal == block_ordinal_) {
-    return skip_;
+    return format::PostingSkipEnd{
+        skip_.last_doc, skip_.max_score,
+        skip_.postings.offset - term.postings.offset + skip_.postings.length,
+        skip_.positions.offset - term.positions.offset +
+            skip_.positions.length};
   }
   auto bytes =
-      skips_.read(term.skips.offset + ordinal * format::kPostingSkipBytes,
-                  format::kPostingSkipBytes);
+      skips_.read(term.skips.offset + ordinal * skip_bytes_, skip_bytes_);
   if (!bytes) {
     return tl::make_unexpected(bytes.error());
   }
-  auto decoded = format::DecodePostingSkip(*bytes);
+  auto decoded = format::DecodePostingSkip(
+      *bytes, skip_bytes_ == format::kWidePostingSkipBytes);
   if (!decoded) {
     return tl::make_unexpected(decoded.error());
   }
   if (decoded->last_doc >= owner_->container_->metadata().row_count ||
-      decoded->count !=
-          std::min<uint64_t>(128, term.document_frequency - ordinal * 128) ||
-      decoded->postings.length > 1032 ||
-      decoded->position_index.length > format::kMaxPositionIndexBytes ||
-      !Contains(term.postings, decoded->postings) ||
-      !Contains(term.position_index, decoded->position_index) ||
-      (ordinal == 0 && decoded->postings.offset != term.postings.offset) ||
+      decoded->postings_end > term.postings.length ||
+      decoded->positions_end > term.positions.length ||
       (ordinal + 1 == block_count_ &&
-       decoded->postings.offset + decoded->postings.length !=
-           term.postings.offset + term.postings.length)) {
+       (decoded->postings_end != term.postings.length ||
+        decoded->positions_end != term.positions.length))) {
     return tl::make_unexpected(Corrupt());
   }
   return decoded;
@@ -409,21 +441,32 @@ Status FtsPostingCursor::decode(uint64_t ordinal, format::PostingBlock *block,
       if (!found) {
         return found.error();
       }
-      current = *found;
+      format::PostingSkipEnd start;
       if (ordinal != 0) {
         auto previous = skip(ordinal - 1);
         if (!previous) {
           return previous.error();
         }
-        if (previous->last_doc >= current.last_doc ||
-            previous->postings.offset + previous->postings.length !=
-                current.postings.offset ||
-            previous->position_index.offset + previous->position_index.length !=
-                current.position_index.offset) {
+        start = *previous;
+        if (start.last_doc >= found->last_doc) {
           return Corrupt();
         }
-        previous_last = previous->last_doc;
+        previous_last = start.last_doc;
       }
+      if (start.postings_end >= found->postings_end ||
+          found->postings_end - start.postings_end >
+              format::kMaxPackedPostingBytes ||
+          start.positions_end >= found->positions_end) {
+        return Corrupt();
+      }
+      current.last_doc = found->last_doc;
+      current.max_score = found->max_score;
+      current.count = static_cast<uint32_t>(
+          std::min<uint64_t>(128, term.document_frequency - 128 * ordinal));
+      current.postings = {term.postings.offset + start.postings_end,
+                          found->postings_end - start.postings_end};
+      current.positions = {term.positions.offset + start.positions_end,
+                           found->positions_end - start.positions_end};
     } else {
       if (ordinal != 0) {
         return Corrupt();
@@ -431,7 +474,7 @@ Status FtsPostingCursor::decode(uint64_t ordinal, format::PostingBlock *block,
       current.count = static_cast<uint32_t>(term.document_frequency);
       current.max_score = term.max_score;
       current.postings = term.postings;
-      current.position_index = term.position_index;
+      current.positions = term.positions;
     }
     auto bytes = postings_.read(current.postings.offset,
                                 static_cast<size_t>(current.postings.length));
@@ -588,34 +631,15 @@ Result<FtsPostingBatch> FtsPostingCursor::next_batch() {
 
 Result<FtsPostingBatch> FtsPostingCursor::current_batch() {
   const uint32_t start = within_;
-  const uint64_t rows = owner_->container_->metadata().row_count;
-  uint32_t i = start;
-  while (i < block_.count) {
-    if (block_.docs[i] >= rows) {
-      return tl::make_unexpected(
-          status_ = Status::InvalidArgument("FTS row is outside segment"));
+  for (uint32_t i = start; i < block_.count; ++i) {
+    auto length = lengths_.at(block_.docs[i]);
+    if (!length) {
+      return tl::make_unexpected(status_ = length.error());
     }
-    const uint64_t ordinal = block_.docs[i] / 128;
-    // Sorted posting IDs let us consume this validated length view before
-    // loading another block, which may replace the reader's borrowed bytes.
-    if (length_block_ordinal_ != ordinal) {
-      status_ = LoadLengthBlock(&lengths_, ordinal, rows, &length_block_,
-                                &length_block_ordinal_);
-      if (!status_.ok()) {
-        return tl::make_unexpected(status_);
-      }
+    if (!length->present || block_.tfs[i] > length->length) {
+      return tl::make_unexpected(status_ = Corrupt());
     }
-    do {
-      auto length = length_block_.at(block_.docs[i] % 128);
-      if (!length) {
-        return tl::make_unexpected(status_ = length.error());
-      }
-      if (!length->present || block_.tfs[i] > length->length) {
-        return tl::make_unexpected(status_ = Corrupt());
-      }
-      batch_lengths_[i - start] = length->length;
-      ++i;
-    } while (i < block_.count && block_.docs[i] / 128 == ordinal);
+    batch_lengths_[i - start] = length->length;
   }
   within_ = block_.count - 1;
   return FtsPostingBatch{block_.count - start, block_.docs.data() + start,
@@ -651,12 +675,12 @@ Status FtsFieldReader::collect_topk(const FtsDictionaryEntry &term,
           ? scorer_.idf(term.metadata().document_frequency)
           : 0.0f;
   const bool stored_bounds = source_weight > 0 && std::isfinite(source_weight);
+  // Every record occupies at least 16 bytes. In these units successive
+  // terms have disjoint key ranges, even when a previous term used 24 bytes.
   const uint64_t first_skip =
       term.metadata().skips.offset / format::kPostingSkipBytes;
-  const bool learn =
-      same_norm && !stored_bounds &&
-      term.metadata().skips.offset % format::kPostingSkipBytes == 0 &&
-      first_skip < UINT32_MAX && cursor.block_count_ <= UINT32_MAX - first_skip;
+  const bool learn = same_norm && !stored_bounds && first_skip < UINT32_MAX &&
+                     cursor.block_count_ <= UINT32_MAX - first_skip;
   // The first slot gates new writes. A different term may have displaced
   // this tag while leaving useful bounds in the rest of the posting list.
   constexpr uint32_t seen_only = UINT32_MAX;  // A NaN, never a saved maximum.
@@ -763,9 +787,7 @@ Result<uint32_t> FtsPostingCursor::doc_length() {
     return tl::make_unexpected(
         Status::FailedPrecondition("FTS posting cursor has no document"));
   }
-  auto length = ReadLength(&lengths_, block_.docs[within_],
-                           owner_->container_->metadata().row_count,
-                           &length_block_, &length_block_ordinal_);
+  auto length = lengths_.at(block_.docs[within_]);
   if (!length) {
     return tl::make_unexpected(status_ = length.error());
   }
@@ -775,56 +797,155 @@ Result<uint32_t> FtsPostingCursor::doc_length() {
   return length->length;
 }
 
-Result<format::ByteRange> FtsPostingCursor::position_range(bool sequential) {
+Result<uint64_t> FtsPostingCursor::position_checkpoint(uint32_t doc) {
   const auto &term = term_.metadata();
-  if (term.posting_tag == format::PostingTag::kInline) {
-    return term.positions;
-  }
-  if (sequential) {
-    if (position_offsets_block_ != block_ordinal_) {
-      auto bytes = position_index_.read(
-          skip_.position_index.offset,
-          static_cast<size_t>(skip_.position_index.length));
-      if (!bytes) {
-        return tl::make_unexpected(bytes.error());
-      }
-      auto block = format::DecodePositionIndex(*bytes);
-      if (!block) {
-        return tl::make_unexpected(block.error());
-      }
-      if (block->count != block_.count ||
-          !Contains(term.positions, block->positions)) {
-        return tl::make_unexpected(Corrupt());
-      }
-      if (!position_offsets_) {
-        position_offsets_ =
-            std::make_unique<std::array<uint64_t, format::kBlockDocs + 1>>();
-      }
-      auto &offsets = *position_offsets_;
-      offsets[0] = block->positions.offset;
-      for (uint32_t i = 0; i < block->count; ++i) {
-        offsets[i + 1] = offsets[i] + block->lengths[i];
-      }
-      position_offsets_block_ = block_ordinal_;
-    }
-    const auto &offsets = *position_offsets_;
-    return format::ByteRange{offsets[within_],
-                             offsets[within_ + 1] - offsets[within_]};
-  }
+  const uint32_t width = format::PositionCheckpointWidth(term);
+  const uint64_t ordinal = format::PositionCheckpointCount(
+      block_ordinal_ * format::kBlockDocs + doc, term);
   auto bytes =
-      position_index_.read(skip_.position_index.offset,
-                           static_cast<size_t>(skip_.position_index.length));
+      position_index_.read(*term.position_checkpoints + ordinal * width, width);
   if (!bytes) {
     return tl::make_unexpected(bytes.error());
   }
-  auto range = format::LocatePositionBytes(*bytes, within_, block_.count);
-  if (!range) {
-    return tl::make_unexpected(range.error());
-  }
-  if (!Contains(term.positions, *range)) {
+  format::Decoder decoder(*bytes);
+  const uint64_t relative = width == 4 ? decoder.u32() : decoder.u64();
+  if (relative < doc || !format::ValidRange(relative, block_.count - doc,
+                                            skip_.positions.length)) {
     return tl::make_unexpected(Corrupt());
   }
-  return range;
+  return skip_.positions.offset + relative;
+}
+
+Result<uint64_t> FtsPostingCursor::position_size(uint64_t offset,
+                                                 uint64_t remaining,
+                                                 uint32_t tf) {
+  if (tf > format::kBlockDocs) {
+    if (remaining < kLongPositionHeaderBytes) {
+      return tl::make_unexpected(Corrupt());
+    }
+    auto bytes = single_positions_.read(offset, kLongPositionHeaderBytes);
+    if (!bytes) {
+      return tl::make_unexpected(bytes.error());
+    }
+    format::Decoder header(*bytes);
+    if (header.u32() != 2 || header.u32() != tf) {
+      return tl::make_unexpected(Corrupt());
+    }
+    header.take(16);
+    const uint64_t payload = header.u64();
+    if (payload < tf || payload > 5ull * tf ||
+        payload > remaining - kLongPositionHeaderBytes) {
+      return tl::make_unexpected(Corrupt());
+    }
+    return kLongPositionHeaderBytes + payload;
+  }
+  if (remaining < tf) {
+    return tl::make_unexpected(Corrupt());
+  }
+  auto bytes = single_positions_.read(
+      offset, static_cast<size_t>(std::min<uint64_t>(5u * tf, remaining)));
+  if (!bytes) {
+    return tl::make_unexpected(bytes.error());
+  }
+  // A one-byte delta is always canonical. If all TF deltas fit in one
+  // byte, their sum is at most 128 * 127 and cannot overflow uint32_t.
+  if (tf == 1) {
+    const auto first = static_cast<uint8_t>(bytes->front());
+    if (first < 128) {
+      single_position_ = first;
+      return 1;
+    }
+  } else {
+    uint64_t high = 0;
+    uint32_t i = 0;
+    for (; i + sizeof(uint64_t) <= tf; i += sizeof(uint64_t)) {
+      uint64_t word;
+      std::memcpy(&word, bytes->data() + i, sizeof(word));
+      high |= word;
+    }
+    for (; i < tf; ++i) {
+      high |= static_cast<uint8_t>((*bytes)[i]);
+    }
+    if (!(high & UINT64_C(0x8080808080808080))) {
+      return tf;
+    }
+  }
+  format::Decoder decoder(*bytes);
+  uint32_t position = 0;
+  for (uint32_t i = 0; i < tf; ++i) {
+    const uint64_t delta = decoder.varint();
+    if (!decoder.ok() || delta > UINT32_MAX - position) {
+      return tl::make_unexpected(Corrupt());
+    }
+    position += static_cast<uint32_t>(delta);
+  }
+  if (tf == 1) {
+    single_position_ = position;
+  }
+  return bytes->size() - decoder.remaining();
+}
+
+Result<format::ByteRange> FtsPostingCursor::position_range(bool sequential) {
+  const auto &term = term_.metadata();
+  if (term.posting_tag == format::PostingTag::kInline) {
+    if (term.inline_tf == 1 && position_block_ == UINT64_MAX) {
+      auto length =
+          position_size(term.positions.offset, term.positions.length, 1);
+      if (!length) {
+        return tl::make_unexpected(length.error());
+      }
+      if (*length != term.positions.length) {
+        return tl::make_unexpected(Corrupt());
+      }
+      position_block_ = block_ordinal_;
+    }
+    return term.positions;
+  }
+  uint32_t doc = 0;
+  uint64_t offset = skip_.positions.offset;
+  if (position_block_ == block_ordinal_ && position_doc_ <= within_) {
+    if (position_doc_ == within_) {
+      return position_range_;
+    }
+    doc = position_doc_ + 1;
+    offset = position_range_.offset + position_range_.length;
+  }
+  const uint32_t mask = format::PositionCheckpointInterval(term) - 1;
+  const uint32_t checkpoint = within_ & ~mask;
+  if (!sequential && term.position_checkpoints && doc < checkpoint) {
+    auto start = position_checkpoint(checkpoint);
+    if (!start) {
+      return tl::make_unexpected(start.error());
+    }
+    offset = *start;
+    doc = checkpoint;
+  }
+  const uint64_t end = skip_.positions.offset + skip_.positions.length;
+  for (; doc <= within_; ++doc) {
+    if (sequential && term.position_checkpoints && doc && (doc & mask) == 0) {
+      auto expected = position_checkpoint(doc);
+      if (!expected) {
+        return tl::make_unexpected(expected.error());
+      }
+      if (*expected != offset) {
+        return tl::make_unexpected(Corrupt());
+      }
+    }
+    auto length = position_size(offset, end - offset, block_.tfs[doc]);
+    if (!length) {
+      return tl::make_unexpected(length.error());
+    }
+    if (doc == within_) {
+      position_range_ = {offset, *length};
+    }
+    offset += *length;
+  }
+  if ((within_ + 1 == block_.count) != (offset == end)) {
+    return tl::make_unexpected(Corrupt());
+  }
+  position_doc_ = within_;
+  position_block_ = block_ordinal_;
+  return position_range_;
 }
 
 Result<std::unique_ptr<FtsPositionCursor>> FtsPostingCursor::positions(
@@ -845,21 +966,9 @@ Result<std::unique_ptr<FtsPositionCursor>> FtsPostingCursor::positions(
     return tl::make_unexpected(status_ = range.error());
   }
   if (block_.tfs[within_] == 1) {
-    // Merge visits consecutive documents in the same position section. Keep
-    // one read window on the posting cursor and return an independent value.
-    if (range->length == 0 || range->length > 5) {
-      return tl::make_unexpected(status_ = Corrupt());
-    }
-    auto bytes = single_positions_.read(range->offset,
-                                        static_cast<size_t>(range->length));
-    if (!bytes) {
-      return tl::make_unexpected(status_ = bytes.error());
-    }
-    auto positions = format::DecodePositions(*bytes, 1);
-    if (!positions) {
-      return tl::make_unexpected(status_ = positions.error());
-    }
-    return FtsPositionCursor::Inline(owner_->container_, positions->values[0]);
+    // The posting cursor already decoded this value when locating the next
+    // document boundary. Return a value independent of its section window.
+    return FtsPositionCursor::Inline(owner_->container_, single_position_);
   }
   auto cursor = FtsPositionCursor::Open(
       owner_->positions_, owner_->position_index_, *range, block_.tfs[within_]);
@@ -1088,12 +1197,10 @@ Status FtsFieldReader::verify(
       return Corrupt();
     }
   }
-  FtsSectionReader lengths(lengths_);
-  format::DocLengthBlockView block;
-  uint64_t loaded = UINT64_MAX, present = 0, tokens = 0;
+  FtsDocumentReader lengths(lengths_, length_layout_);
+  uint64_t present = 0, tokens = 0, overflows = 0;
   for (uint64_t row = 0; row < rows; ++row) {
-    auto length =
-        ReadLength(&lengths, static_cast<uint32_t>(row), rows, &block, &loaded);
+    auto length = lengths.at(static_cast<uint32_t>(row));
     if (!length) {
       return length.error();
     }
@@ -1107,8 +1214,13 @@ Status FtsFieldReader::verify(
     }
     present += length->present ? 1 : 0;
     tokens += length->length;
+    overflows += length_layout_.width != 4 &&
+                 length->length >= length_layout_.escape() - 1;
   }
-  if (present != meta.present_count || tokens != meta.total_tokens ||
+  // Every escape found a unique matching sidecar key. Equal cardinality also
+  // excludes unused, duplicate or out-of-order overflow records.
+  if (overflows != length_layout_.overflows || present != meta.present_count ||
+      tokens != meta.total_tokens ||
       (meta.scoring_document_count == 0 && tokens != 0)) {
     return Corrupt();
   }

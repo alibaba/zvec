@@ -19,6 +19,7 @@
 #include <queue>
 #include <sstream>
 #include <gtest/gtest.h>
+#include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/core/framework/index_factory.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
@@ -511,7 +512,11 @@ TEST_F(FtsReaderTest,
 }
 
 TEST_F(FtsReaderTest, CompetitiveBatchSkipsRangesBeforeTheRarePosting) {
-  constexpr uint32_t rows = 16000;
+  // Even one-byte document lengths must span several native pages so the
+  // final rare posting can skip a measurable prefix on either backend.
+  const uint32_t min_rows = 4 * ailego::kVectorPageSize;
+  // End on a present row in the fixture's 17-row missing-value pattern.
+  const uint32_t rows = min_rows - min_rows % 17 + 1;
   build(rows);
   for (bool mmap : {false, true}) {
     auto file = FtsContainerReader::Open(custom_path_, mmap);
@@ -599,7 +604,9 @@ TEST_F(FtsReaderTest, EssentialTermSeeksInsideEveryPopulatedWindow) {
   }
   EXPECT_TRUE((*pruned)->status().ok());
   EXPECT_EQ(actual, expected);
-  EXPECT_LT((*file)->read_stats().range_reads - before, full_reads);
+  // The rare term touches every populated window. With compact lengths it
+  // can touch every native page even when most postings are skipped.
+  EXPECT_LE((*file)->read_stats().range_reads - before, full_reads);
 }
 
 // A fixed-length posting list that exposes seeks and can fail on the read
@@ -621,7 +628,7 @@ class BatchTestTerm final : public FtsReadTerm {
     return tl::make_unexpected(Status::NotSupported("No test positions"));
   }
 
-  mutable size_t seeks{0};
+  mutable size_t seeks{0}, batched_docs{0};
   bool fail_at_end{false};
 
  private:
@@ -654,6 +661,7 @@ class BatchTestTerm final : public FtsReadTerm {
           std::min<size_t>(ones_.size(), term_.docs_.size() - next_));
       const auto *docs = term_.docs_.data() + next_;
       next_ += count;
+      term_.batched_docs += count;
       return FtsPostingBatch{count, docs, ones_.data(), ones_.data()};
     }
     Result<Bound> bound(uint32_t, float) override {
@@ -680,7 +688,7 @@ TEST_F(FtsReaderTest, CompetitiveDriversIncludeBothRareTermsAndValidateTail) {
   };
   auto dense = term(std::move(docs));
   auto left = term({303, 4030, 6002});
-  auto right = term({505, 4030, 6890});
+  auto right = term({505, 4030, 6890, 9000});
   auto zero = term({901});
   auto make = [&] {
     return CreateBatchDisjunction(
@@ -697,10 +705,12 @@ TEST_F(FtsReaderTest, CompetitiveDriversIncludeBothRareTermsAndValidateTail) {
     }
   }
   ASSERT_TRUE((*full)->status().ok());
-  ASSERT_EQ(5u, expected.size());
+  ASSERT_EQ(6u, expected.size());
+  const size_t full_docs = dense->batched_docs;
   for (bool fail : {false, true}) {
     dense->fail_at_end = fail;
     dense->seeks = 0;
+    dense->batched_docs = 0;
     auto pruned = make();
     ASSERT_TRUE(pruned);
     (*pruned)->set_min_competitive_score(threshold);
@@ -710,6 +720,7 @@ TEST_F(FtsReaderTest, CompetitiveDriversIncludeBothRareTermsAndValidateTail) {
     }
     EXPECT_GT(dense->seeks, 1u);
     EXPECT_EQ(UINT32_MAX, (*pruned)->next_doc());
+    EXPECT_LT(dense->batched_docs, full_docs);
     EXPECT_EQ(!fail, (*pruned)->status().ok());
     if (fail) {
       EXPECT_EQ("Test tail error", (*pruned)->status().message());

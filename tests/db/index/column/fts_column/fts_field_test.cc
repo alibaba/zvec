@@ -812,10 +812,10 @@ TEST_F(FtsFieldTest, BatchQueriesPropagateLateLengthErrors) {
   build({{"a", 4097, 1}, {"b", 1, 1}}, 1, 8196);
   rewrite("field.0.doclen", [](std::string *bytes) {
     // The last matching row is in a later scoring window. Preserve the
-    // container checksum and block shape but make its exact length < TF.
-    const size_t offset = 64 * (4 + 16 + 128 * 4) + 4 + 1;
-    ASSERT_GE(bytes->size(), offset + 4);
-    std::fill_n(bytes->begin() + offset, 4, '\0');
+    // container checksum and extent but make its exact length < TF.
+    const size_t offset = format::DocLengthLayout::kHeaderBytes + 8192;
+    ASSERT_LT(offset, bytes->size());
+    (*bytes)[offset] = 1;
   });
   for (bool mmap : {false, true}) {
     auto file = FtsContainerReader::Open(path_, mmap);
@@ -855,20 +855,13 @@ TEST_F(FtsFieldTest, BatchQueriesPropagateLateLengthErrors) {
   }
 }
 
-TEST_F(FtsFieldTest, PostingBatchesValidateMissingRowsInEachLengthBlock) {
-  for (bool matching_row : {false, true}) {
+TEST_F(FtsFieldTest, PostingBatchesRejectMissingRowsAndDanglingEscapes) {
+  for (char invalid : {char{0}, static_cast<char>(0xff)}) {
     build({{"a", 129, 1}});
     rewrite("field.0.doclen", [&](std::string *bytes) {
-      const size_t block = 4 + 16 + 128 * 4;
-      if (matching_row) {
-        // Row 128 becomes a well-formed missing row referenced by a posting.
-        (*bytes)[block + 4] &= static_cast<char>(~1u);
-        bytes->replace(block + 4 + 16, 4, 4, '\0');
-      } else {
-        // Row 255 is absent and not referenced by a posting. Its nonzero
-        // length must still fail validation of the complete second block.
-        (*bytes)[block + 4 + 16 + 127 * 4] = 1;
-      }
+      // Row 128 is referenced by a posting. Both a missing row and an
+      // escape without a matching overflow entry invalidate that posting.
+      (*bytes)[format::DocLengthLayout::kHeaderBytes + 128] = invalid;
     });
     for (bool mmap : {false, true}) {
       auto file = FtsContainerReader::Open(path_, mmap);
@@ -886,6 +879,75 @@ TEST_F(FtsFieldTest, PostingBatchesValidateMissingRowsInEachLengthBlock) {
                 (*cursor)->next_batch().error().code());
     }
   }
+}
+
+TEST_F(FtsFieldTest, FlatLengthsReadFullUint32RangeAndValidateSidecar) {
+  const std::array<uint32_t, 7> lengths = {0,     0,     253,       254,
+                                           65533, 65534, UINT32_MAX};
+  for (const uint32_t width : {1u, 2u, 4u}) {
+    build({}, 1, lengths.size());
+    const format::DocLengthLayout layout{width,
+                                         width == 1   ? 4u
+                                         : width == 2 ? 2u
+                                                      : 0u,
+                                         lengths.size()};
+    rewrite("field.0.doclen", [&](std::string *bytes) {
+      bytes->clear();
+      format::AppendU32(width, bytes);
+      format::AppendU32(layout.overflows, bytes);
+      std::string aux;
+      for (uint32_t row = 0; row < lengths.size(); ++row) {
+        layout.append(row, row != 0, lengths[row], bytes, &aux);
+      }
+      bytes->append(aux);
+    });
+    for (bool mmap : {false, true}) {
+      auto file = FtsContainerReader::Open(path_, mmap);
+      ASSERT_TRUE(file);
+      auto field = FtsFieldReader::Open(*file, 0);
+      ASSERT_TRUE(field);
+      auto docs = (*field)->documents();
+      ASSERT_TRUE(docs);
+      for (uint32_t row = 0; row < lengths.size(); ++row) {
+        auto entry = (*docs)->at(row);
+        ASSERT_TRUE(entry);
+        EXPECT_EQ(row != 0, entry->present);
+        EXPECT_EQ(lengths[row], entry->length);
+      }
+      EXPECT_FALSE((*docs)->at(lengths.size()));
+    }
+    rewrite("field.0.doclen", [&](std::string *bytes) {
+      if (width == 4) {
+        // Unused presence bits must be zero.
+        bytes->back() |= static_cast<char>(0x80);
+      } else {
+        // The row key still matches, but this value fits without an escape.
+        std::fill(bytes->end() - 4, bytes->end(), 0);
+      }
+    });
+    auto file = FtsContainerReader::Open(path_, true);
+    ASSERT_TRUE(file);
+    auto field = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(field);
+    EXPECT_FALSE((*field)->document(lengths.size() - 1));
+  }
+}
+
+TEST_F(FtsFieldTest, FullVerificationRejectsUnusedLengthOverflowRecords) {
+  build({{"a", 1, 1}});
+  rewrite("field.0.doclen", [](std::string *bytes) {
+    (*bytes)[4] = 1;  // Counts a sidecar entry for a row without an escape.
+    format::AppendU32(0, bytes);
+    format::AppendU32(UINT32_MAX, bytes);
+  });
+  auto file = FtsContainerReader::Open(path_, true);
+  ASSERT_TRUE(file);
+  auto field = FtsFieldReader::Open(*file, 0);
+  ASSERT_TRUE(field);
+  auto row = (*field)->document(0);
+  ASSERT_TRUE(row);
+  EXPECT_EQ(1u, row->length);
+  EXPECT_EQ(StatusCode::INTERNAL_ERROR, (*field)->verify(workspace_).code());
 }
 
 TEST_F(FtsFieldTest, DocLengthViewsSurviveIndependentCursorPageChanges) {
@@ -1322,12 +1384,114 @@ TEST_F(FtsFieldTest, SequentialPositionsFollowPostingAcrossBlocksAndGaps) {
   }
 }
 
-TEST_F(FtsFieldTest, CorruptPositionIndexIsAnErrorNotEof) {
-  build({{"a", 2, 1}});
+TEST_F(FtsFieldTest, LongDocumentsCanBeSkippedToAnIsolatedPhraseCandidate) {
+  build({{"long", 130, 513}}, 1, 261);
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(path_, mmap);
+    ASSERT_TRUE(file);
+    auto field = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(field);
+    auto term = (*field)->lookup("long");
+    ASSERT_TRUE(term);
+    // Five long-document seek records per row precede the dense checkpoints.
+    ASSERT_EQ(term->metadata().position_checkpoints,
+              std::optional<uint64_t>(130 * 5 * 32));
+    auto section = (*file)->find_section("field.0.position_index");
+    ASSERT_TRUE(section);
+    EXPECT_EQ(130u * 5 * 32 + 31 * 4, section->length);
+    auto cursor = (*field)->postings(*term);
+    ASSERT_TRUE(cursor);
+    for (uint32_t i : {31u, 32u, 63u, 95u, 96u, 126u, 129u}) {
+      auto doc = (*cursor)->advance(i * 2);
+      ASSERT_TRUE(doc && *doc);
+      auto positions = (*cursor)->positions();
+      ASSERT_TRUE(positions);
+      auto last = (*positions)->seek_ge(256);
+      ASSERT_TRUE(last && *last);
+      EXPECT_EQ(256u, **last);
+    }
+    EXPECT_TRUE((*field)->verify(workspace_).ok());
+  }
+}
+
+TEST_F(FtsFieldTest, SeekingPastLongDocumentRejectsInvalidPayloadSize) {
+  build({{"a", 2, 129}});
+  rewrite("field.0.positions", [](std::string *bytes) {
+    // The next document must not be located using an impossible length.
+    ASSERT_GE(bytes->size(), kLongPositionHeaderBytes);
+    bytes->replace(24, 8, 8, '\0');
+  });
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(path_, mmap);
+    ASSERT_TRUE(file);
+    auto field = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(field);
+    auto term = (*field)->lookup("a");
+    ASSERT_TRUE(term);
+    auto cursor = (*field)->postings(*term);
+    ASSERT_TRUE(cursor);
+    auto doc = (*cursor)->advance(2);
+    ASSERT_TRUE(doc && *doc);
+    auto positions = (*cursor)->positions();
+    ASSERT_FALSE(positions);
+    EXPECT_EQ(StatusCode::INTERNAL_ERROR, positions.error().code());
+  }
+}
+
+TEST_F(FtsFieldTest, InvalidRelativePositionCheckpointFailsFullVerification) {
+  build({{"a", 129, 2}});
   rewrite("field.0.position_index", [](std::string *bytes) {
-    ASSERT_GE(bytes->size(), 4u);
-    // The compact equal-length directory must cover both postings.
-    (*bytes)[0] = 1;
+    ASSERT_EQ(12u, bytes->size());
+    // A bounded but incorrect checkpoint still cannot pass the full scan.
+    (*bytes)[0] += 1;
+  });
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(path_, mmap);
+    ASSERT_TRUE(file);
+    auto field = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(field);
+    auto term = (*field)->lookup("a");
+    ASSERT_TRUE(term);
+    ASSERT_TRUE(term->metadata().position_checkpoints);
+    EXPECT_EQ(StatusCode::INTERNAL_ERROR, (*field)->verify(workspace_).code());
+  }
+}
+
+TEST_F(FtsFieldTest, ShortPositionScanRejectsNoncanonicalAndOverflowingDeltas) {
+  for (uint32_t tf : {1u, 2u}) {
+    build({{"a", 8, tf}});
+    rewrite("field.0.positions", [tf](std::string *bytes) {
+      if (tf == 1) {
+        // A zero encoded in two bytes is not canonical.
+        bytes->replace(0, 2, "\x80\x00", 2);
+      } else {
+        // Both deltas fit in uint32_t individually, but their sum does not.
+        bytes->replace(0, 6, "\xff\xff\xff\xff\x0f\x01", 6);
+      }
+    });
+    for (bool mmap : {false, true}) {
+      auto file = FtsContainerReader::Open(path_, mmap);
+      ASSERT_TRUE(file);
+      auto reader = FtsFieldReader::Open(*file, 0);
+      ASSERT_TRUE(reader);
+      auto term = (*reader)->lookup("a");
+      ASSERT_TRUE(term);
+      auto cursor = (*reader)->postings(*term);
+      ASSERT_TRUE(cursor);
+      ASSERT_TRUE((*cursor)->next());
+      auto positions = (*cursor)->positions();
+      ASSERT_FALSE(positions);
+      EXPECT_EQ(StatusCode::INTERNAL_ERROR, positions.error().code());
+    }
+  }
+}
+
+TEST_F(FtsFieldTest, CorruptPositionBytesAreAnErrorNotEof) {
+  build({{"a", 2, 1}});
+  rewrite("field.0.positions", [](std::string *bytes) {
+    ASSERT_EQ(bytes->size(), 2u);
+    // Neither of the two unit-TF postings has a terminating varint.
+    bytes->assign(bytes->size(), static_cast<char>(0xff));
   });
   for (bool mmap : {false, true}) {
     auto file = FtsContainerReader::Open(path_, mmap);
@@ -1576,13 +1740,113 @@ TEST_F(FtsFieldTest, EmptyFieldRetainsMissingAndPresentZeroRows) {
   }
 }
 
+TEST_F(FtsFieldTest, ReadsOddWideSkipArrayFollowedByNarrowArray) {
+  build({{"a", 257, 1}, {"b", 257, 2}}, 1, 516);
+  // Force wide entries on a small fixture so the reader exercises a mixed
+  // section without allocating a 4 GiB posting or positions payload.
+  std::vector<std::pair<std::string, std::string>> metadata;
+  {
+    auto file = FtsContainerReader::Open(path_, false);
+    ASSERT_TRUE(file);
+    auto reader = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(reader);
+    for (std::string_view text : {"a", "b"}) {
+      auto term = (*reader)->lookup(text);
+      ASSERT_TRUE(term);
+      auto value = term->metadata();
+      auto before = format::EncodeTermMetadata(value);
+      ASSERT_TRUE(before);
+      if (text == "a") {
+        value.skips.length = 3 * format::kWidePostingSkipBytes;
+      } else {
+        value.skips.offset = 3 * format::kWidePostingSkipBytes + 8;
+      }
+      auto after = format::EncodeTermMetadata(value);
+      ASSERT_TRUE(after);
+      ASSERT_EQ(before->size(), after->size());
+      metadata.emplace_back(*before, *after);
+    }
+  }
+  rewrite("field.0.skips", [](std::string *bytes) {
+    std::string wide;
+    for (size_t i = 0; i < 3; ++i) {
+      auto record = format::DecodePostingSkip(
+          std::string_view(*bytes).substr(i * format::kPostingSkipBytes,
+                                          format::kPostingSkipBytes),
+          false);
+      ASSERT_TRUE(record);
+      auto encoded = format::EncodePostingSkip(*record, true);
+      ASSERT_TRUE(encoded);
+      wide += *encoded;
+    }
+    wide.append(8, '\0');
+    bytes->replace(0, 3 * format::kPostingSkipBytes, wide);
+  });
+  rewrite("field.0.terms", [&](std::string *bytes) {
+    for (const auto &[before, after] : metadata) {
+      const auto offset = bytes->find(before);
+      ASSERT_NE(std::string::npos, offset);
+      bytes->replace(offset, before.size(), after);
+    }
+  });
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(path_, mmap);
+    ASSERT_TRUE(file);
+    auto reader = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(reader);
+    for (std::string_view text : {"a", "b"}) {
+      auto term = (*reader)->lookup(text);
+      ASSERT_TRUE(term);
+      auto cursor = (*reader)->postings(*term);
+      ASSERT_TRUE(cursor);
+      auto doc = (*cursor)->advance(511);
+      ASSERT_TRUE(doc && doc->has_value());
+      EXPECT_EQ((**doc).doc, 512u);
+      EXPECT_EQ((**doc).tf, text == "a" ? 1u : 2u);
+    }
+    EXPECT_TRUE((*reader)->verify(workspace_).ok());
+  }
+}
+
+TEST_F(FtsFieldTest, PackedSkipRequiresIncreasingAndCompleteTermRanges) {
+  for (size_t offset : {8u, 12u}) {
+    for (bool incomplete_tail : {false, true}) {
+      build({{"a", 129, 1}});
+      rewrite("field.0.skips", [&](std::string *bytes) {
+        ASSERT_EQ(2 * format::kPostingSkipBytes, bytes->size());
+        const size_t last = format::kPostingSkipBytes + offset;
+        if (incomplete_tail) {
+          // A nonzero, in-range final end must still match the term extent.
+          bytes->replace(last, 4, *bytes, offset, 4);
+        } else {
+          // The second block cannot begin at its own end.
+          bytes->replace(offset, 4, *bytes, last, 4);
+        }
+      });
+      for (bool mmap : {false, true}) {
+        auto file = FtsContainerReader::Open(path_, mmap);
+        ASSERT_TRUE(file);
+        auto reader = FtsFieldReader::Open(*file, 0);
+        ASSERT_TRUE(reader);
+        auto term = (*reader)->lookup("a");
+        ASSERT_TRUE(term);
+        auto cursor = (*reader)->postings(*term);
+        ASSERT_TRUE(cursor);
+        auto second = (*cursor)->advance(256);
+        ASSERT_FALSE(second);
+        EXPECT_EQ(StatusCode::INTERNAL_ERROR, second.error().code());
+      }
+    }
+  }
+}
+
 TEST_F(FtsFieldTest, UnderestimatedPersistedBoundsUseRuntimeFallback) {
   build({{"a", 128, 1}});
   rewrite("field.0.skips", [](std::string *bytes) {
     ASSERT_EQ(bytes->size(), format::kPostingSkipBytes);
     // A finite but unsafe bound with a valid container checksum must not
     // become a competitive pruning threshold on the current scoring path.
-    bytes->replace(8, 4, 4, '\0');
+    bytes->replace(4, 4, 4, '\0');
   });
   for (bool mmap : {false, true}) {
     auto file = FtsContainerReader::Open(path_, mmap);
