@@ -2500,7 +2500,6 @@ TEST_F(SharedBuildInputTest, DeferredMergeSourceSessionCommitAndLifetime) {
           EXPECT_FLOAT_EQ(500.0F, first);
           EXPECT_EQ(core::IndexError_NoReady, target->train());
           EXPECT_FALSE(target->is_trained());
-          EXPECT_FALSE(fs::exists(target_path));
         }
 
         ASSERT_EQ(0, target->close());
@@ -2989,12 +2988,6 @@ TEST_F(SharedBuildInputTest,
     return row;
   };
 
-  auto read_file_bytes = [](const fs::path &path) {
-    std::ifstream in(path, std::ios::binary);
-    return std::string(std::istreambuf_iterator<char>(in),
-                       std::istreambuf_iterator<char>());
-  };
-
   auto verify_queryable = [&](const BaseIndexParam &param,
                               const fs::path &path, uint32_t expected_count,
                               uint32_t generation) {
@@ -3076,8 +3069,9 @@ TEST_F(SharedBuildInputTest,
       ASSERT_EQ(0, target->add(VectorData{DenseVector{row.data()}}, id));
     }
 
-    // 2. Fail on first row and last row of dump(): partial output file must be
-    // removed cleanly so directory stays empty and retry succeeds.
+    // 2. Fail on first row and last row of dump(): Core aborts and closes the
+    // handle without unlinking target_path by name, and the same target object
+    // retries directly via baseline FileDumper::create().
     for (int fail_skip : {0, static_cast<int>(kNewCount - 1)}) {
       SCOPED_TRACE(fail_skip == 0 ? "first_row_dump_oom" : "last_row_dump_oom");
       logs.clear();
@@ -3088,24 +3082,9 @@ TEST_F(SharedBuildInputTest,
       EXPECT_EQ(0, core_interface::testing::buffered_ordinal_read_failures());
       EXPECT_FALSE(target->is_trained());
       EXPECT_TRUE(logs.contains(dump_log));
-      EXPECT_FALSE(fs::exists(target_path));
     }
 
-    // 3. If a file concurrently appears at target_path before dump(), exclusive
-    // creation refuses to truncate it and leaves it byte-for-byte intact.
-    {
-      const std::string racing_payload = "concurrent-existing-file";
-      {
-        std::ofstream race(target_path, std::ios::binary);
-        race << racing_payload;
-      }
-      EXPECT_EQ(core::IndexError_CreateFile, target->train());
-      EXPECT_FALSE(target->is_trained());
-      EXPECT_EQ(racing_payload, read_file_bytes(target_path));
-      ASSERT_TRUE(fs::remove(target_path));
-    }
-
-    // 4. Retry on the same target publishes the new index cleanly.
+    // 3. Retry on the same target publishes the new index cleanly.
     ASSERT_EQ(0, target->train());
     EXPECT_TRUE(target->is_trained());
     ASSERT_EQ(0, target->close());
@@ -3382,7 +3361,6 @@ TEST_F(SharedBuildInputTest,
 
       EXPECT_TRUE(fs::is_symlink(fs::symlink_status(link_path)));
       EXPECT_EQ(rel_target, fs::read_symlink(link_path));
-      EXPECT_FALSE(fs::exists(real_target));
 
       ASSERT_EQ(0, target->train());
       EXPECT_TRUE(target->is_trained());
@@ -4288,9 +4266,6 @@ TEST_F(SharedBuildInputTest,
       if (action != Action::kExplicitClose) {
         ASSERT_EQ(0, source->close());
       }
-
-      // Failed retry must not leave a corrupt target file behind.
-      EXPECT_FALSE(fs::exists(dst_path));
     }
   }
 }
@@ -6308,7 +6283,6 @@ TEST_F(SharedBuildInputTest,
     EXPECT_EQ(1, injector->dump_begins());
     EXPECT_EQ(core::IndexError_NoMemory, ret);
     EXPECT_FALSE(target->is_trained());
-    EXPECT_FALSE(fs::exists(dst_path));
   }
 
   // With the fault cleared, the next train() must succeed using the original
@@ -6669,11 +6643,8 @@ TEST_F(SharedBuildInputTest,
         EXPECT_GT(g_fail_new_hits, 0);
         EXPECT_EQ(1, injector->dump_begins());
         EXPECT_FALSE(index->is_trained());
-        EXPECT_FALSE(fs::exists(resolved_dest));
         if (use_symlink) {
           EXPECT_TRUE(fs::is_symlink(target_path));
-        } else {
-          EXPECT_FALSE(fs::exists(target_path));
         }
 
         // Same index object must succeed on retry once OOM clears.
@@ -7441,7 +7412,6 @@ TEST_F(SharedBuildInputTest,
     EXPECT_TRUE(ctrl->provider_oom_fired);
     EXPECT_EQ(0u, ctrl->completed_iters);
     EXPECT_FALSE(target->is_trained());
-    EXPECT_FALSE(fs::exists(dst_path));
     EXPECT_EQ(planned_filter_calls, filter_calls);
 
     // 2. Real FlatStreamerEntity::creater_iterator() OOM during OrdinalMap
@@ -7458,7 +7428,6 @@ TEST_F(SharedBuildInputTest,
       EXPECT_TRUE(ctrl->iterator_oom_fired);
       EXPECT_EQ(0u, ctrl->completed_iters);
       EXPECT_FALSE(target->is_trained());
-      EXPECT_FALSE(fs::exists(dst_path));
       EXPECT_EQ(planned_filter_calls, filter_calls);
       if (ctrl->iterator_null_oom_fired) {
         saw_null_iterator = true;
@@ -7474,7 +7443,6 @@ TEST_F(SharedBuildInputTest,
     EXPECT_EQ(1u, ctrl->completed_iters);
     EXPECT_TRUE(ctrl->provider_oom_fired);
     EXPECT_FALSE(target->is_trained());
-    EXPECT_FALSE(fs::exists(dst_path));
     EXPECT_EQ(planned_filter_calls, filter_calls);
 
     // 4. With faults cleared, retrying train() on the same target succeeds
@@ -7514,7 +7482,7 @@ TEST_F(SharedBuildInputTest,
     ASSERT_TRUE(fs::remove(closed_dst));
     ASSERT_EQ(0, source_base->close());
     EXPECT_EQ(core::IndexError_NoReady, target_closed->train());
-    EXPECT_FALSE(fs::exists(closed_dst));
+    EXPECT_FALSE(target_closed->is_trained());
     ASSERT_EQ(0, target_closed->close());
   }
 }
@@ -7647,7 +7615,6 @@ TEST_F(
   EXPECT_EQ(0u, ctrl1->rows_iterated);
   EXPECT_TRUE(ctrl1->provider_oom_fired);
   EXPECT_FALSE(target->is_trained());
-  EXPECT_FALSE(fs::exists(dst_path));
   EXPECT_EQ(planned_filter_calls, filter_calls);
 
   // 2. Inject real create_iterator() OOM at the exact same source 0 -> source
@@ -7667,7 +7634,6 @@ TEST_F(
     EXPECT_EQ(0u, ctrl1->rows_iterated);
     EXPECT_TRUE(ctrl1->iterator_oom_fired);
     EXPECT_FALSE(target->is_trained());
-    EXPECT_FALSE(fs::exists(dst_path));
     EXPECT_EQ(planned_filter_calls, filter_calls);
     if (ctrl1->iterator_null_oom_fired) {
       saw_null_iterator = true;
@@ -7721,7 +7687,7 @@ TEST_F(
   ASSERT_EQ(0, src1->close());
   ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - kRemaining));
   EXPECT_EQ(core::IndexError_NoReady, target_closed->train());
-  EXPECT_FALSE(fs::exists(closed_dst));
+  EXPECT_FALSE(target_closed->is_trained());
   filler = {};
   ASSERT_EQ(0, target_closed->close());
   ASSERT_EQ(0, src0->close());
@@ -8216,6 +8182,65 @@ TEST_F(SharedBuildInputTest,
         ailego::File::IdentifyPath(ailego::FileHelper::PathToUtf8(primary));
     const size_t baseline_used = pool.used();
 
+    // 0. MMAP overwrite preserves baseline MemoryLimitPool contract: add()
+    //    accepts all 512 vectors (> 64 KiB budget) while the pool filler is
+    //    held, and train() succeeds in-place once the filler is released.
+    {
+      auto target = IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_NE(nullptr, target);
+      ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(primary),
+                                {mmap, true}));
+      {
+        ASSERT_GT(pool.capacity(), pool.used() + kTightBudget);
+        ailego::MemoryReservation filler;
+        ASSERT_NO_THROW(
+            filler.add(pool.capacity() - pool.used() - kTightBudget));
+        for (uint32_t i = 0; i < kNewCount; ++i) {
+          const auto row = make_row(i, 200.0F);
+          ASSERT_EQ(0, target->add(VectorData{DenseVector{row.data()}}, i))
+              << "MMAP overwrite add() failed at doc " << i;
+        }
+      }
+      ASSERT_EQ(0, target->train());
+      EXPECT_TRUE(target->is_trained());
+      ASSERT_EQ(kNewCount, target->get_doc_count());
+      ASSERT_EQ(0, target->close());
+      EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
+                             ailego::FileHelper::PathToUtf8(primary)));
+      EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
+                             ailego::FileHelper::PathToUtf8(alias)));
+      EXPECT_EQ(read_bytes(primary), read_bytes(alias));
+    }
+    EXPECT_EQ(baseline_used, pool.used());
+
+    // 0b. MMAP merge() overwrite does not charge MaterializeMergedInput against
+    //     MemoryLimitPool: under the same 64 KiB remaining budget (half the
+    //     128 KiB raw vector payload), merge() overwrites in-place and succeeds.
+    {
+      ASSERT_GT(pool.capacity(), pool.used() + kTightBudget);
+      ailego::MemoryReservation filler;
+      ASSERT_NO_THROW(
+          filler.add(pool.capacity() - pool.used() - kTightBudget));
+
+      auto target = IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_NE(nullptr, target);
+      ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(primary),
+                                {mmap, true}));
+      ASSERT_EQ(0, target->merge({merge_src}, {}));
+      EXPECT_TRUE(target->is_trained());
+      ASSERT_EQ(kNewCount, target->get_doc_count());
+      ASSERT_EQ(0, target->close());
+      EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
+                             ailego::FileHelper::PathToUtf8(primary)));
+      EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
+                             ailego::FileHelper::PathToUtf8(alias)));
+      EXPECT_EQ(read_bytes(primary), read_bytes(alias));
+    }
+    EXPECT_EQ(baseline_used, pool.used());
+
+    // Re-snapshot bytes after MMAP overwrite for the BufferPool assertions.
+    const std::string bp_orig_bytes = read_bytes(primary);
+
     // 1. Direct BufferPool overwrite falls back to budgeted in-memory doc_cache:
     //    must reject with NoMemory when budget < payload, leaving target intact.
     {
@@ -8238,13 +8263,14 @@ TEST_F(SharedBuildInputTest,
       ASSERT_EQ(0, target->close());
       EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
                              ailego::FileHelper::PathToUtf8(primary)));
-      EXPECT_EQ(orig_bytes, read_bytes(primary));
-      EXPECT_EQ(orig_bytes, read_bytes(alias));
+      EXPECT_EQ(bp_orig_bytes, read_bytes(primary));
+      EXPECT_EQ(bp_orig_bytes, read_bytes(alias));
     }
     EXPECT_EQ(baseline_used, pool.used());
 
-    // 2. Merge overwrite falls back to budgeted MaterializeMergedInput:
-    //    must reject with NoMemory when budget < payload, leaving target intact.
+    // 2. Merge overwrite falls back to budgeted MaterializeMergedInput on
+    //    BufferPool: must reject with NoMemory when budget < payload, leaving
+    //    target intact.
     {
       ASSERT_GT(pool.capacity(), pool.used() + kTightBudget);
       ailego::MemoryReservation filler;
@@ -8260,8 +8286,8 @@ TEST_F(SharedBuildInputTest,
       ASSERT_EQ(0, target->close());
       EXPECT_EQ(orig_id, ailego::File::IdentifyPath(
                              ailego::FileHelper::PathToUtf8(primary)));
-      EXPECT_EQ(orig_bytes, read_bytes(primary));
-      EXPECT_EQ(orig_bytes, read_bytes(alias));
+      EXPECT_EQ(bp_orig_bytes, read_bytes(primary));
+      EXPECT_EQ(bp_orig_bytes, read_bytes(alias));
     }
     EXPECT_EQ(baseline_used, pool.used());
 
@@ -8287,6 +8313,185 @@ TEST_F(SharedBuildInputTest,
     EXPECT_LE(pool.used(), baseline_used + 32 * 1024);
   }
   ASSERT_EQ(0, merge_src->close());
+}
+
+TEST_F(SharedBuildInputTest,
+       NewTargetDumpConcurrentEntryChangePreservesSwappedFileOnRollbackAndPublish) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr uint32_t kDim = 16;
+  constexpr uint32_t kCount = 48;
+
+  struct FaultGuard {
+    ~FaultGuard() {
+      core_interface::testing::buffered_ordinal_read_skip() = 0;
+      core_interface::testing::buffered_ordinal_read_failures() = 0;
+    }
+  } fault_guard;
+
+  class DumpConcurrentSwapHook final : public ailego::Logger {
+   public:
+    int init(const ailego::Params &) override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    void log(int, const char *, int, const char *format, va_list) override {
+      if (!format) return;
+      if (std::strstr(format, "Begin IVFBuilder::dump") == nullptr &&
+          std::strstr(format, "Begin DiskAnnBuilder::dump") == nullptr) {
+        return;
+      }
+      if (!armed_.exchange(false, std::memory_order_acq_rel)) return;
+      // Atomically swap a new file into target_path_ while dump() is running.
+      const fs::path tmp = target_path_.parent_path() / "concurrent_swap.tmp";
+      {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out << payload_;
+      }
+      std::error_code ec;
+      fs::rename(tmp, target_path_, ec);
+      if (!ec) {
+        swapped_id_ =
+            ailego::File::IdentifyPath(ailego::FileHelper::PathToUtf8(target_path_));
+        swapped_.store(true, std::memory_order_release);
+      }
+    }
+
+    void arm(const fs::path &target_path, std::string payload) {
+      target_path_ = target_path;
+      payload_ = std::move(payload);
+      swapped_id_ = {};
+      swapped_.store(false, std::memory_order_release);
+      armed_.store(true, std::memory_order_release);
+    }
+    bool swapped() const {
+      return swapped_.load(std::memory_order_acquire);
+    }
+    ailego::File::Identity swapped_id() const {
+      return swapped_id_;
+    }
+
+   private:
+    std::atomic<bool> armed_{false};
+    std::atomic<bool> swapped_{false};
+    fs::path target_path_;
+    std::string payload_;
+    ailego::File::Identity swapped_id_{};
+  };
+
+  auto make_row = [](uint32_t id, float base) {
+    std::array<float, kDim> row;
+    for (size_t d = 0; d < kDim; ++d) {
+      row[d] = base + static_cast<float>(id + 1) + static_cast<float>(d) * 0.25F;
+    }
+    return row;
+  };
+  auto read_bytes = [](const fs::path &p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  auto assert_no_staging_dirs = [](const fs::path &dir) {
+    for (const auto &entry : fs::directory_iterator(dir)) {
+      const std::string name = entry.path().filename().string();
+      EXPECT_EQ(std::string::npos, name.find(".zvec-create-")) << name;
+    }
+  };
+
+  std::vector<std::pair<const char *, BaseIndexParam::Pointer>> targets;
+  targets.emplace_back("ivf", IVFIndexParamBuilder()
+                                  .with_data_type(DataType::DT_FP32)
+                                  .with_metric_type(MetricType::kL2sq)
+                                  .with_dimension(kDim)
+                                  .with_n_list(4)
+                                  .with_n_iters(2)
+                                  .build());
+#if DISKANN_SUPPORTED
+  targets.emplace_back("diskann", DiskAnnIndexParamBuilder()
+                                      .with_data_type(DataType::DT_FP32)
+                                      .with_metric_type(MetricType::kL2sq)
+                                      .with_dimension(kDim)
+                                      .with_max_degree(8)
+                                      .with_list_size(16)
+                                      .with_pq_chunk_num(4)
+                                      .build());
+#endif
+
+  auto hook = std::make_shared<DumpConcurrentSwapHook>();
+  int previous_level = ailego::Logger::LEVEL_DEBUG;
+  while (previous_level < ailego::Logger::LEVEL_FATAL &&
+         !ailego::LoggerBroker::IsLevelEnabled(previous_level)) {
+    ++previous_level;
+  }
+  auto previous_logger = ailego::LoggerBroker::Register(hook);
+  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_INFO);
+  struct LoggerGuard {
+    int level;
+    ailego::Logger::Pointer prev;
+    ~LoggerGuard() {
+      ailego::LoggerBroker::SetLevel(level);
+      ailego::LoggerBroker::Register(std::move(prev));
+    }
+  } logger_guard{previous_level, std::move(previous_logger)};
+
+  for (const auto &[tag, param] : targets) {
+    SCOPED_TRACE(tag);
+    const fs::path case_dir =
+        directory_ / (std::string("concurrent_swap_") + tag);
+    ASSERT_TRUE(fs::create_directories(case_dir));
+    const fs::path target_path = case_dir / "index.bin";
+    const std::string target_utf8 = ailego::FileHelper::PathToUtf8(target_path);
+
+    auto target = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(target_utf8, {bp, true}));
+    for (uint32_t i = 0; i < kCount; ++i) {
+      const auto row = make_row(i, 100.0F);
+      ASSERT_EQ(0, target->add(VectorData{DenseVector{row.data()}}, i));
+    }
+
+    // 1. Concurrent file swapped into target_path during dump() + dump failure:
+    //    Core aborts and closes its handle without unlinking target_path by
+    //    name, so the concurrently swapped file keeps its exact inode and
+    //    bytes.
+    {
+      const std::string payload = "swapped-during-dump-rollback";
+      hook->arm(target_path, payload);
+      core_interface::testing::buffered_ordinal_read_skip() = 0;
+      core_interface::testing::buffered_ordinal_read_failures() = 1;
+      EXPECT_EQ(core::IndexError_NoMemory, target->train());
+      EXPECT_FALSE(target->is_trained());
+      ASSERT_TRUE(hook->swapped());
+      ASSERT_TRUE(hook->swapped_id().valid);
+      ASSERT_TRUE(fs::exists(target_path));
+      EXPECT_EQ(hook->swapped_id(), ailego::File::IdentifyPath(target_utf8));
+      EXPECT_EQ(payload, read_bytes(target_path));
+      assert_no_staging_dirs(case_dir);
+      ASSERT_TRUE(fs::remove(target_path));
+    }
+
+    // 2. Retrying train() on the same object publishes cleanly and reopens with
+    //    all vectors readable.
+    ASSERT_EQ(0, target->train());
+    EXPECT_TRUE(target->is_trained());
+    ASSERT_EQ(0, target->close());
+    assert_no_staging_dirs(case_dir);
+
+    auto verify = IndexFactory::CreateAndInitIndex(*param);
+    ASSERT_NE(nullptr, verify);
+    ASSERT_EQ(0, verify->open(target_utf8, {mmap, false, true}));
+    ASSERT_EQ(kCount, verify->get_doc_count());
+    VectorDataBuffer fetched;
+    ASSERT_EQ(0, verify->fetch(0u, &fetched));
+    const auto expected = make_row(0u, 100.0F);
+    EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                          sizeof(expected)),
+              std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+    ASSERT_EQ(0, verify->close());
+  }
 }
 
 }  // namespace

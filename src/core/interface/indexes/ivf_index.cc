@@ -232,6 +232,7 @@ int IVFIndex::open(const std::string &file_path,
   ret = restore_build_pipeline(param_);
   if (ret != 0) return ret;
   std::shared_ptr<BufferedInput> input;
+  bool budget_doc_cache = false;
   if (!storage_options.create_new) {
     ret = storage->open(next_path, false);
     if (ret != 0) {
@@ -244,10 +245,13 @@ int IVFIndex::open(const std::string &file_path,
     is_trained_ = true;
   } else {
     if (storage_options.type == StorageOptions::StorageType::kBufferPool &&
-        ailego::MemoryLimitPool::get_instance().capacity() != 0 &&
-        !TargetPathExistsForOverwrite(next_path)) {
-      input = std::make_shared<BufferedInput>(input_vector_meta_,
-                                              next_path + ".input");
+        ailego::MemoryLimitPool::get_instance().capacity() != 0) {
+      if (!TargetPathExistsForOverwrite(next_path)) {
+        input = std::make_shared<BufferedInput>(input_vector_meta_,
+                                                next_path + ".input");
+      } else {
+        budget_doc_cache = true;
+      }
     }
     if (!builder_ || is_trained_) {
       // Keep the current reader available until the new build is initialized.
@@ -271,6 +275,7 @@ int IVFIndex::open(const std::string &file_path,
   buffered_input_ = std::move(input);
   decltype(doc_cache_)().swap(doc_cache_);
   doc_cache_memory_ = {};
+  budget_doc_cache_ = budget_doc_cache;
   file_path_ = std::move(next_path);
   is_read_only_ = storage_options.read_only;
   commit_open_session(std::move(next_session));
@@ -283,7 +288,7 @@ int IVFIndex::open(const std::string &file_path,
 int IVFIndex::generate_holder() {
   if (!buffered_input_) {
     return BuildMultiPassHolder(param_.data_type, param_.dimension, doc_cache_,
-                                converter_, &holder_);
+                                converter_, &holder_, budget_doc_cache_);
   }
   int ret = buffered_input_->prepare();
   if (ret != 0) return ret;
@@ -314,7 +319,8 @@ int IVFIndex::add(const VectorData &vector, uint32_t doc_id) try {
   if (!dense_vector.data) return core::IndexError_InvalidArgument;
   std::lock_guard<std::mutex> lock(mutex_);
   if (buffered_input_) return buffered_input_->add(doc_id, dense_vector.data);
-  return AddToDocCache(&doc_cache_, &doc_cache_memory_, doc_id,
+  return AddToDocCache(&doc_cache_,
+                       budget_doc_cache_ ? &doc_cache_memory_ : nullptr, doc_id,
                        dense_vector.data, input_vector_meta_.element_size());
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
@@ -423,6 +429,7 @@ int IVFIndex::dump_and_open() {
     buffered_input_.reset();
     decltype(doc_cache_)().swap(doc_cache_);
     doc_cache_memory_ = {};
+    budget_doc_cache_ = false;
   } else if (build_stage_ != BuildStage::kDumped) {
     return core::IndexError_NoReady;
   }

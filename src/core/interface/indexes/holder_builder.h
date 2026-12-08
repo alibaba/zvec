@@ -75,8 +75,10 @@ class StableMultiPassIndexHolder
   }
 };
 
-// Adds a dense vector into an in-memory doc_cache_ while accounting for both
-// vector slot growth and payload bytes in MemoryLimitPool (when enabled).
+// Adds a dense vector into an in-memory doc_cache_. When doc_cache_memory is
+// non-null (used by BufferPool overwrite fallback), both vector slot growth
+// and payload bytes are accounted against MemoryLimitPool; when null (MMAP
+// builds), allocations proceed without charging MemoryLimitPool.
 inline int AddToDocCache(
     std::vector<std::pair<uint64_t, std::string>> *doc_cache,
     ailego::MemoryReservation *doc_cache_memory, uint32_t doc_id,
@@ -106,15 +108,21 @@ inline int AddToDocCache(
   }
   const size_t total_delta = slot_delta_bytes + payload_delta;
   std::string out_vector_buffer;
-  doc_cache_memory->add_for_allocation(total_delta, [&] {
+  auto allocate = [&] {
     out_vector_buffer.assign(static_cast<const char *>(data), vec_bytes);
     if (needed_size > old_size) {
       if (next_cap > old_cap) {
         doc_cache->reserve(next_cap);
       }
-      doc_cache->resize(needed_size, std::make_pair(kInvalidKey, std::string{}));
+      doc_cache->resize(needed_size,
+                        std::make_pair(kInvalidKey, std::string{}));
     }
-  });
+  };
+  if (doc_cache_memory != nullptr) {
+    doc_cache_memory->add_for_allocation(total_delta, allocate);
+  } else {
+    allocate();
+  }
   (*doc_cache)[doc_id] = std::make_pair(doc_id, std::move(out_vector_buffer));
   return 0;
 } catch (const std::bad_alloc &) {
@@ -125,7 +133,7 @@ template <core::IndexMeta::DataType DT, typename T>
 inline int BuildMultiPassHolderImpl(
     uint32_t dimension,
     const std::vector<std::pair<uint64_t, std::string>> &doc_cache,
-    core::IndexHolder::Pointer *holder_out) try {
+    bool budget_memory, core::IndexHolder::Pointer *holder_out) try {
   size_t valid_count = 0;
   size_t payload_bytes = 0;
   for (const auto &doc : doc_cache) {
@@ -133,14 +141,20 @@ inline int BuildMultiPassHolderImpl(
       continue;
     }
     ++valid_count;
-    if (doc.second.size() >
-        std::numeric_limits<size_t>::max() - payload_bytes) {
-      return core::IndexError_NoMemory;
+    if (budget_memory) {
+      if (doc.second.size() >
+          std::numeric_limits<size_t>::max() - payload_bytes) {
+        return core::IndexError_NoMemory;
+      }
+      payload_bytes += doc.second.size();
     }
-    payload_bytes += doc.second.size();
   }
   auto holder = std::make_shared<StableMultiPassIndexHolder<DT>>(dimension);
-  holder->reserve_budgeted(valid_count, payload_bytes);
+  if (budget_memory) {
+    holder->reserve_budgeted(valid_count, payload_bytes);
+  } else {
+    holder->reserve(valid_count);
+  }
   for (const auto &doc : doc_cache) {
     if (doc.first == kInvalidKey) {
       continue;
@@ -161,20 +175,20 @@ inline int BuildMultiPassHolder(
     DataType data_type, uint32_t dimension,
     const std::vector<std::pair<uint64_t, std::string>> &doc_cache,
     const core::IndexConverter::Pointer &converter,
-    core::IndexHolder::Pointer *holder) {
+    core::IndexHolder::Pointer *holder, bool budget_memory = false) {
   int ret = 0;
   switch (data_type) {
     case DataType::DT_FP16:
       ret = BuildMultiPassHolderImpl<DataType::DT_FP16, uint16_t>(
-          dimension, doc_cache, holder);
+          dimension, doc_cache, budget_memory, holder);
       break;
     case DataType::DT_FP32:
       ret = BuildMultiPassHolderImpl<DataType::DT_FP32, float>(
-          dimension, doc_cache, holder);
+          dimension, doc_cache, budget_memory, holder);
       break;
     case DataType::DT_INT8:
       ret = BuildMultiPassHolderImpl<DataType::DT_INT8, uint8_t>(
-          dimension, doc_cache, holder);
+          dimension, doc_cache, budget_memory, holder);
       break;
     default:
       LOG_ERROR("data_type is not support");

@@ -25,23 +25,12 @@ namespace zvec::core_interface {
 // streaming external sources during dump().
 bool TargetPathExistsForOverwrite(const std::string &target_path);
 
-// Publish an index dump to target_path:
-// - When dump_reads_external_source is false (in-memory build / overwrite of an
-//   existing target): writes directly via FileDumper::create(target_path),
-//   preserving baseline in-place overwrite semantics (hard links, permissions,
-//   ACLs, read-only parent directories, and OS error reporting).
-// - When dump_reads_external_source is true (new-target streaming build reading
-//   BufferedInput or borrowed merge sources during dump):
-//     * Pre-checks target_path via the OS lookup path so excessive symlink
-//       chains (ELOOP) fail immediately without creating directories or files.
-//     * Resolves symlinks (up to 40 hops) and exclusively creates the new
-//       resolved target via FileDumper::create_exclusive() (never truncating a
-//       racing pre-existing file, and scoping parent directory creation to the
-//       caller's original request path rather than behind a dangling symlink).
-//     * On any dump or close failure (including sustained OOM), aborts the
-//       dumper and removes only the newly created file (verified by file
-//       identity) using zero heap allocations, preserving any caller-owned
-//       symlink.
+// Publish an index dump to target_path using baseline FileDumper::create()
+// semantics (preserving in-place overwrite, hard links, permissions, ACLs,
+// read-only parent directories, symlinks, and OS error reporting). On dump or
+// close failure (including sustained OOM), aborts and closes the dumper handle
+// without unlinking target_path by name, avoiding POSIX rollback TOCTOU races
+// against concurrently swapped files and allowing same-object retries.
 int PublishDumpedIndex(
     const std::string &target_path, bool dump_reads_external_source,
     const std::function<int(const core::IndexDumper::Pointer &)>

@@ -75,10 +75,14 @@ class BudgetedStableMultiPassHolder
 
 template <IndexMeta::DataType DT, typename T>
 int MaterializeMergedInput(const MergedProviderIndexHolder::Pointer &source,
-                           IndexHolder::Pointer *output) {
+                           bool budget_memory, IndexHolder::Pointer *output) {
   auto snapshot =
       std::make_shared<BudgetedStableMultiPassHolder<DT>>(source->dimension());
-  snapshot->reserve_budgeted(source->count(), source->element_size());
+  if (budget_memory) {
+    snapshot->reserve_budgeted(source->count(), source->element_size());
+  } else {
+    snapshot->reserve(source->count());
+  }
   IndexHolder::Iterator::Pointer iter;
   if (const int iter_ret = CreateHolderIterator(source.get(), &iter);
       iter_ret != 0) {
@@ -731,6 +735,11 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
       reads_during_dump &&
       params_.get_as_bool(PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT) &&
       ailego::MemoryLimitPool::get_instance().capacity() != 0;
+  const bool budget_materialized_input =
+      !reads_during_dump &&
+      params_.get_as_bool(
+          PARAM_MIXED_STREAMER_REDUCER_BUDGET_MATERIALIZED_INPUT) &&
+      ailego::MemoryLimitPool::get_instance().capacity() != 0;
   ailego::MemoryReservation source_memory;
   source_memory.add_array(streamers_.size(),
                           sizeof(MergedProviderIndexHolder::Source));
@@ -783,15 +792,16 @@ int MixedStreamerReducer::reduce_with_builder(const IndexFilter &filter) try {
     switch (holder->data_type()) {
       case IndexMeta::DataType::DT_FP32:
         ret = MaterializeMergedInput<IndexMeta::DataType::DT_FP32, float>(
-            holder, &target_holder);
+            holder, budget_materialized_input, &target_holder);
         break;
       case IndexMeta::DataType::DT_FP16:
         ret = MaterializeMergedInput<IndexMeta::DataType::DT_FP16,
-                                     ailego::Float16>(holder, &target_holder);
+                                     ailego::Float16>(
+            holder, budget_materialized_input, &target_holder);
         break;
       case IndexMeta::DataType::DT_INT8:
         ret = MaterializeMergedInput<IndexMeta::DataType::DT_INT8, int8_t>(
-            holder, &target_holder);
+            holder, budget_materialized_input, &target_holder);
         break;
       default:
         ret = IndexError_Unsupported;

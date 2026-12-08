@@ -215,6 +215,7 @@ int DiskAnnIndex::open(const std::string &file_path,
   }
 
   std::shared_ptr<BufferedInput> input;
+  bool budget_doc_cache = false;
   if (!storage_options.create_new) {
     int ret = storage->open(next_path, false);
     if (ret != 0) {
@@ -229,10 +230,13 @@ int DiskAnnIndex::open(const std::string &file_path,
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
   } else if (storage_options.type == StorageOptions::StorageType::kBufferPool &&
-             ailego::MemoryLimitPool::get_instance().capacity() != 0 &&
-             !TargetPathExistsForOverwrite(next_path)) {
-    input = std::make_shared<BufferedInput>(input_vector_meta_,
-                                            next_path + ".input");
+             ailego::MemoryLimitPool::get_instance().capacity() != 0) {
+    if (!TargetPathExistsForOverwrite(next_path)) {
+      input = std::make_shared<BufferedInput>(input_vector_meta_,
+                                              next_path + ".input");
+    } else {
+      budget_doc_cache = true;
+    }
   }
   storage_ = std::move(storage);
   file_path_ = std::move(next_path);
@@ -243,6 +247,7 @@ int DiskAnnIndex::open(const std::string &file_path,
   buffered_input_ = std::move(input);
   decltype(doc_cache_)().swap(doc_cache_);
   doc_cache_memory_ = {};
+  budget_doc_cache_ = budget_doc_cache;
   commit_open_session(std::move(next_session));
   is_open_ = true;
   return 0;
@@ -268,7 +273,7 @@ int DiskAnnIndex::generate_holder() {
     return 0;
   }
   return BuildMultiPassHolder(param_.data_type, param_.dimension, doc_cache_,
-                              converter_, &holder_);
+                              converter_, &holder_, budget_doc_cache_);
 }
 
 int DiskAnnIndex::add(const VectorData &vector, uint32_t doc_id) try {
@@ -290,7 +295,8 @@ int DiskAnnIndex::add(const VectorData &vector, uint32_t doc_id) try {
   const size_t vec_bytes =
       input_vector_meta_.dimension() * input_vector_meta_.unit_size();
   std::lock_guard<std::mutex> lock(mutex_);
-  return AddToDocCache(&doc_cache_, &doc_cache_memory_, doc_id,
+  return AddToDocCache(&doc_cache_,
+                       budget_doc_cache_ ? &doc_cache_memory_ : nullptr, doc_id,
                        dense_vector.data, vec_bytes);
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
@@ -374,6 +380,7 @@ int DiskAnnIndex::dump_and_open() {
     buffered_input_.reset();
     decltype(doc_cache_)().swap(doc_cache_);
     doc_cache_memory_ = {};
+    budget_doc_cache_ = false;
   } else if (build_stage_ != BuildStage::kDumped) {
     return core::IndexError_NoReady;
   }

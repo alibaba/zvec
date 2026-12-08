@@ -471,6 +471,7 @@ class ZVEC_CORE_API IVFIndex : public Index {
   void release_build_input() override {
     decltype(doc_cache_)().swap(doc_cache_);
     doc_cache_memory_ = {};
+    budget_doc_cache_ = false;
   }
 
   bool allow_deferred_dump_reads() const override;
@@ -516,6 +517,7 @@ class ZVEC_CORE_API IVFIndex : public Index {
   IVFIndexParam param_{};
   std::mutex mutex_{};
   ailego::MemoryReservation doc_cache_memory_{};
+  bool budget_doc_cache_{false};
   std::vector<std::pair<uint64_t, std::string>> doc_cache_;
   std::string file_path_;
 };
@@ -647,6 +649,7 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
   void release_build_input() override {
     decltype(doc_cache_)().swap(doc_cache_);
     doc_cache_memory_ = {};
+    budget_doc_cache_ = false;
   }
 
   bool allow_deferred_dump_reads() const override;
@@ -678,6 +681,7 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
   DiskAnnIndexParam param_{};
   std::mutex mutex_{};
   ailego::MemoryReservation doc_cache_memory_{};
+  bool budget_doc_cache_{false};
   std::vector<std::pair<uint64_t, std::string>> doc_cache_;
   std::string file_path_;
 };

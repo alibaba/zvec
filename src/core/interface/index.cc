@@ -1815,17 +1815,24 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
   }
 
   const bool allow_deferred_dump = allow_deferred_dump_reads();
-  const bool prefer_ordinal_input =
-      allow_deferred_dump && storage_ &&
-      (storage_->name() == "BufferStorage" ||
-       storage_->name() == "BufferReadStorage") &&
+  const bool is_buffer_pool_storage =
+      storage_ && (storage_->name() == "BufferStorage" ||
+                   storage_->name() == "BufferReadStorage");
+  const bool memory_budget_enabled =
       ailego::MemoryLimitPool::get_instance().capacity() != 0;
+  const bool prefer_ordinal_input =
+      allow_deferred_dump && is_buffer_pool_storage && memory_budget_enabled;
+  const bool budget_materialized_input =
+      !allow_deferred_dump && is_buffer_pool_storage && memory_budget_enabled;
   ailego::Params reducer_params;
   reducer_params.set(
       core::PARAM_MIXED_STREAMER_REDUCER_ALLOW_DEFERRED_DUMP_READS,
       allow_deferred_dump);
   reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT,
                      prefer_ordinal_input);
+  reducer_params.set(
+      core::PARAM_MIXED_STREAMER_REDUCER_BUDGET_MATERIALIZED_INPUT,
+      budget_materialized_input);
   reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_ENABLE_PK_REWRITE,
                      true);
   reducer_params.set(core::PARAM_MIXED_STREAMER_REDUCER_NUM_OF_ADD_THREADS,
