@@ -3710,6 +3710,297 @@ TEST(MergedProviderIndexHolderTest,
   }
 }
 
+TEST(MergedProviderIndexHolderTest,
+     RetryableNullProviderAndIteratorFailuresPreserveHolderStatus) {
+  struct SourceFaultState {
+    bool fail_provider_once{false};
+    bool fail_iterator_once{false};
+    bool fail_retain_nomem_once{false};
+    size_t provider_calls{0};
+    size_t iterator_calls{0};
+  };
+
+  class FaultingProvider final : public IndexProvider,
+                                 public StableVectorHolder {
+   public:
+    FaultingProvider(IndexProvider::Pointer delegate,
+                     std::shared_ptr<SourceFaultState> state)
+        : delegate_(std::move(delegate)), state_(std::move(state)) {}
+
+    size_t count() const override {
+      return delegate_->count();
+    }
+    size_t dimension() const override {
+      return delegate_->dimension();
+    }
+    IndexMeta::DataType data_type() const override {
+      return delegate_->data_type();
+    }
+    size_t element_size() const override {
+      return delegate_->element_size();
+    }
+    IndexHolder::Iterator::Pointer create_iterator() override {
+      ++state_->iterator_calls;
+      if (state_->fail_iterator_once) {
+        state_->fail_iterator_once = false;
+        return nullptr;
+      }
+      return delegate_->create_iterator();
+    }
+    const void *get_vector(uint64_t key) const override {
+      return delegate_->get_vector(key);
+    }
+    int get_vector(uint64_t key,
+                   IndexStorage::MemoryBlock &block) const override {
+      return delegate_->get_vector(key, block);
+    }
+    int retain_stable_data(std::shared_ptr<const void> *lifetime) override {
+      if (state_->fail_retain_nomem_once) {
+        state_->fail_retain_nomem_once = false;
+        return IndexError_NoMemory;
+      }
+      *lifetime = std::make_shared<int>(42);
+      return 0;
+    }
+    const std::string &owner_class() const override {
+      return delegate_->owner_class();
+    }
+
+   private:
+    IndexProvider::Pointer delegate_{};
+    std::shared_ptr<SourceFaultState> state_{};
+  };
+
+  class DirectFaultingStreamer final : public IndexStreamer {
+   public:
+    DirectFaultingStreamer(std::vector<std::pair<uint64_t, float>> rows,
+                           std::shared_ptr<SourceFaultState> state)
+        : rows_(std::move(rows)),
+          state_(std::move(state)),
+          meta_(IndexMeta::DataType::DT_FP32, kDimension) {}
+    int open(IndexStorage::Pointer) override {
+      return 0;
+    }
+    int flush(uint64_t) override {
+      return 0;
+    }
+    int close() override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    const Stats &stats() const override {
+      return stats_;
+    }
+    const IndexMeta &meta() const override {
+      return meta_;
+    }
+    IndexProvider::Pointer create_provider() const override {
+      ++state_->provider_calls;
+      if (state_->fail_provider_once) {
+        state_->fail_provider_once = false;
+        return nullptr;
+      }
+      return std::make_shared<FaultingProvider>(MakeProvider(rows_), state_);
+    }
+
+   private:
+    std::vector<std::pair<uint64_t, float>> rows_{};
+    std::shared_ptr<SourceFaultState> state_{};
+    Stats stats_{};
+    IndexMeta meta_{};
+  };
+
+  auto make_faulting_source =
+      [](const std::vector<std::pair<uint64_t, float>> &rows,
+         const std::shared_ptr<SourceFaultState> &state,
+         const std::shared_ptr<std::atomic<bool>> &session) {
+        auto owner = std::make_shared<DirectFaultingStreamer>(rows, state);
+        auto src = MakeSource(owner);
+        src.session_active = session;
+        return src;
+      };
+
+  std::vector<std::pair<uint64_t, float>> rows0;
+  std::vector<std::pair<uint64_t, float>> rows1;
+  for (size_t i = 0; i < 8; ++i) {
+    rows0.emplace_back(i * 2, static_cast<float>(100 + i));
+    rows1.emplace_back(i * 2, static_cast<float>(200 + i));
+  }
+
+  // 1. Active-session 2-source holder: null create_provider() /
+  //    create_iterator() and retain_stable_data(NoMemory) are retryable across
+  //    ordinal-map rebuild, OrdinalReader::select_source(), and sequential
+  //    source transitions without poisoning holder.status().
+  {
+    auto state0 = std::make_shared<SourceFaultState>();
+    auto state1 = std::make_shared<SourceFaultState>();
+    auto session0 = std::make_shared<std::atomic<bool>>(true);
+    auto session1 = std::make_shared<std::atomic<bool>>(true);
+
+    MergedProviderIndexHolder holder(
+        IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+        {make_faulting_source(rows0, state0, session0),
+         make_faulting_source(rows1, state1, session1)},
+        {}, /*prefer_ordinal_reads=*/true);
+
+    size_t filter_calls = 0;
+    IndexFilter filter;
+    filter.set([&](uint64_t logical_key) {
+      ++filter_calls;
+      return ((logical_key / 2) % 4) == 0;  // drops 2 per 8 -> keeps 6 per src
+    });
+    ASSERT_EQ(0, holder.init(filter));
+    const size_t planned_filter_calls = filter_calls;
+    ASSERT_EQ(12u, holder.count());
+
+    // Build and drop initial reader so subsequent calls rebuild OrdinalMap.
+    {
+      OrdinalAccessHolder::Reader::Pointer r;
+      ASSERT_EQ(0, holder.create_ordinal_reader(&r));
+    }
+
+    // (a) OrdinalMap rebuild faults on create_provider() and create_iterator().
+    state0->fail_provider_once = true;
+    {
+      OrdinalAccessHolder::Reader::Pointer r;
+      EXPECT_EQ(IndexError_NoMemory, holder.create_ordinal_reader(&r));
+      EXPECT_EQ(nullptr, r);
+      EXPECT_EQ(0, holder.status());
+    }
+    state0->fail_iterator_once = true;
+    {
+      OrdinalAccessHolder::Reader::Pointer r;
+      EXPECT_EQ(IndexError_NoMemory, holder.create_ordinal_reader(&r));
+      EXPECT_EQ(nullptr, r);
+      EXPECT_EQ(0, holder.status());
+    }
+
+    // (b) OrdinalMap rebuild succeeds; OrdinalReader::select_source() faults on
+    //     source 0 and source 1 remain retryable.
+    OrdinalAccessHolder::Reader::Pointer reader;
+    ASSERT_EQ(0, holder.create_ordinal_reader(&reader));
+    ASSERT_NE(nullptr, reader);
+
+    state0->fail_provider_once = true;
+    uint64_t out_key = 0;
+    const void *data = nullptr;
+    EXPECT_EQ(IndexError_NoMemory, reader->read(0, &out_key, &data));
+    EXPECT_EQ(0, holder.status());
+    ASSERT_EQ(0, reader->read(0, &out_key, &data));
+    EXPECT_FLOAT_EQ(101.0f, *static_cast<const float *>(data));
+
+    state1->fail_provider_once = true;
+    EXPECT_EQ(IndexError_NoMemory, reader->read(6, &out_key, &data));
+    EXPECT_EQ(0, holder.status());
+    ASSERT_EQ(0, reader->read(6, &out_key, &data));
+    EXPECT_FLOAT_EQ(201.0f, *static_cast<const float *>(data));
+    reader.reset();
+
+    // (c) Sequential iterator switching from source 0 to source 1.
+    for (bool fail_iter : {false, true}) {
+      SCOPED_TRACE(fail_iter ? "seq_src1_null_iter" : "seq_src1_null_provider");
+      if (fail_iter) {
+        state1->fail_iterator_once = true;
+      } else {
+        state1->fail_provider_once = true;
+      }
+      IndexHolder::Iterator::Pointer iter;
+      ASSERT_EQ(0, holder.create_sequential_iterator(&iter));
+      ASSERT_NE(nullptr, iter);
+      size_t seen = 0;
+      for (; iter->is_valid(); iter->next(), ++seen) {
+        ASSERT_NE(nullptr, iter->data());
+      }
+      EXPECT_EQ(6u, seen);
+      EXPECT_EQ(IndexError_NoMemory, iter->status());
+      EXPECT_EQ(0, holder.status());
+    }
+
+    // Fresh sequential iterator succeeds across both sources.
+    {
+      IndexHolder::Iterator::Pointer iter;
+      ASSERT_EQ(0, holder.create_sequential_iterator(&iter));
+      size_t seen = 0;
+      for (; iter->is_valid(); iter->next(), ++seen) {
+        ASSERT_NE(nullptr, iter->data());
+      }
+      EXPECT_EQ(12u, seen);
+      EXPECT_EQ(0, iter->status());
+      EXPECT_EQ(0, holder.status());
+    }
+
+    // (d) retain_stable_data() NoMemory does not poison holder status.
+    state1->fail_retain_nomem_once = true;
+    std::shared_ptr<const void> retained;
+    EXPECT_EQ(IndexError_NoMemory, holder.retain_stable_data(&retained));
+    EXPECT_EQ(nullptr, retained);
+    EXPECT_EQ(0, holder.status());
+    ASSERT_EQ(0, holder.retain_stable_data(&retained));
+    EXPECT_NE(nullptr, retained);
+    EXPECT_EQ(planned_filter_calls, filter_calls);
+
+    // (e) Closing source 1 session transitions sequential switch to NoReady.
+    session1->store(false, std::memory_order_release);
+    {
+      IndexHolder::Iterator::Pointer iter;
+      ASSERT_EQ(0, holder.create_sequential_iterator(&iter));
+      size_t seen = 0;
+      for (; iter->is_valid(); iter->next(), ++seen) {
+        ASSERT_NE(nullptr, iter->data());
+      }
+      EXPECT_EQ(6u, seen);
+      EXPECT_EQ(IndexError_NoReady, iter->status());
+      EXPECT_EQ(IndexError_NoReady, holder.status());
+    }
+  }
+
+  // 2. Sessionless sources (e.g. direct low-level reducer callers) preserve
+  //    Runtime classification on null provider / null iterator.
+  for (bool fail_iter : {false, true}) {
+    SCOPED_TRACE(fail_iter ? "sessionless_null_iter"
+                           : "sessionless_null_provider");
+    auto state = std::make_shared<SourceFaultState>();
+    MergedProviderIndexHolder holder(
+        IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+        {make_faulting_source(rows0, state, nullptr)}, {},
+        /*prefer_ordinal_reads=*/true);
+    ASSERT_EQ(0, holder.init(IndexFilter()));
+    {
+      OrdinalAccessHolder::Reader::Pointer r;
+      ASSERT_EQ(0, holder.create_ordinal_reader(&r));
+    }
+    if (fail_iter) {
+      state->fail_iterator_once = true;
+    } else {
+      state->fail_provider_once = true;
+    }
+    OrdinalAccessHolder::Reader::Pointer r;
+    EXPECT_EQ(IndexError_Runtime, holder.create_ordinal_reader(&r));
+    EXPECT_EQ(IndexError_Runtime, holder.status());
+  }
+
+  // 3. init() still records failure in holder.status() so half-built filter
+  //    plans cannot be reused.
+  for (bool fail_iter : {false, true}) {
+    SCOPED_TRACE(fail_iter ? "init_null_iter" : "init_null_provider");
+    auto state = std::make_shared<SourceFaultState>();
+    auto session = std::make_shared<std::atomic<bool>>(true);
+    if (fail_iter) {
+      state->fail_iterator_once = true;
+    } else {
+      state->fail_provider_once = true;
+    }
+    MergedProviderIndexHolder holder(
+        IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+        {make_faulting_source(rows0, state, session)}, {},
+        /*prefer_ordinal_reads=*/true);
+    EXPECT_EQ(IndexError_NoMemory, holder.init(IndexFilter()));
+    EXPECT_EQ(IndexError_NoMemory, holder.status());
+  }
+}
+
 }  // namespace
 }  // namespace core
 }  // namespace zvec

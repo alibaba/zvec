@@ -45,6 +45,7 @@
 #include "algorithm/ivf/ivf_params.h"
 #include "interface/indexes/buffered_input.h"
 #include "interface/indexes/staged_index_publish.h"
+#include "utility/stable_vector_holder.h"
 #include "utility/temporary_buffer_storage.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
 #if !defined(_WIN32)
@@ -63,6 +64,8 @@
 #define ZVEC_TEST_MACOS_ACL 1
 #endif
 #endif
+#else
+#include <malloc.h>
 #endif
 
 namespace {
@@ -114,6 +117,51 @@ void operator delete(void *ptr) noexcept {
 
 void operator delete(void *ptr, std::size_t) noexcept {
   std::free(ptr);
+}
+
+void *operator new(std::size_t size, std::align_val_t align_val) {
+  ++g_new_count;
+  if (g_fail_new_sustained) {
+    ++g_fail_new_hits;
+    throw std::bad_alloc();
+  }
+  if (g_fail_new_countdown >= 0) {
+    if (g_fail_new_countdown == 0) {
+      g_fail_new_countdown = -1;
+      ++g_fail_new_hits;
+      throw std::bad_alloc();
+    }
+    --g_fail_new_countdown;
+  }
+  const std::size_t align = std::max(static_cast<std::size_t>(align_val),
+                                     sizeof(void *));
+#if defined(_WIN32)
+  void *ptr = _aligned_malloc(size ? size : 1, align);
+  if (!ptr) throw std::bad_alloc();
+  return ptr;
+#else
+  void *ptr = nullptr;
+  if (::posix_memalign(&ptr, align, size ? size : 1) != 0 || !ptr) {
+    throw std::bad_alloc();
+  }
+  return ptr;
+#endif
+}
+
+void operator delete(void *ptr, std::align_val_t) noexcept {
+#if defined(_WIN32)
+  _aligned_free(ptr);
+#else
+  std::free(ptr);
+#endif
+}
+
+void operator delete(void *ptr, std::size_t, std::align_val_t) noexcept {
+#if defined(_WIN32)
+  _aligned_free(ptr);
+#else
+  std::free(ptr);
+#endif
 }
 
 namespace zvec {
@@ -7439,6 +7487,590 @@ TEST_F(SharedBuildInputTest,
 
   ASSERT_EQ(0, other->close());
 }
+
+namespace {
+
+struct FlatProviderFaultControl {
+  std::function<bool()> fail_provider_when{};
+  std::function<bool()> fail_iterator_when{};
+  int fail_iterator_skip{0};
+  size_t provider_calls{0};
+  size_t iterator_calls{0};
+  size_t rows_iterated{0};
+  size_t completed_iters{0};
+  bool provider_oom_fired{false};
+  bool iterator_oom_fired{false};
+  bool iterator_null_oom_fired{false};
+
+  void reset_phase() {
+    fail_provider_when = {};
+    fail_iterator_when = {};
+    fail_iterator_skip = 0;
+    provider_calls = 0;
+    iterator_calls = 0;
+    rows_iterated = 0;
+    completed_iters = 0;
+    provider_oom_fired = false;
+    iterator_oom_fired = false;
+    iterator_null_oom_fired = false;
+  }
+};
+
+class ObservingProviderIterator final : public core::IndexProvider::Iterator {
+ public:
+  ObservingProviderIterator(core::IndexProvider::Iterator::Pointer delegate,
+                            std::shared_ptr<FlatProviderFaultControl> ctrl)
+      : delegate_(std::move(delegate)), ctrl_(std::move(ctrl)) {
+    if (!delegate_ || !delegate_->is_valid()) {
+      mark_done();
+    }
+  }
+
+  const void *data() const override {
+    return delegate_->data();
+  }
+  bool is_valid() const override {
+    const bool valid = delegate_->is_valid();
+    if (!valid) {
+      mark_done();
+    }
+    return valid;
+  }
+  uint64_t key() const override {
+    return delegate_->key();
+  }
+  void next() override {
+    ++ctrl_->rows_iterated;
+    delegate_->next();
+    if (!delegate_->is_valid()) {
+      mark_done();
+    }
+  }
+  int status() const override {
+    return delegate_->status();
+  }
+
+ private:
+  void mark_done() const {
+    if (!done_) {
+      done_ = true;
+      ++ctrl_->completed_iters;
+    }
+  }
+
+  core::IndexProvider::Iterator::Pointer delegate_{};
+  std::shared_ptr<FlatProviderFaultControl> ctrl_{};
+  mutable bool done_{false};
+};
+
+class ObservingFlatProvider final : public core::IndexProvider,
+                                    public core::StableVectorHolder {
+ public:
+  ObservingFlatProvider(core::IndexProvider::Pointer delegate,
+                        std::shared_ptr<FlatProviderFaultControl> ctrl)
+      : delegate_(std::move(delegate)), ctrl_(std::move(ctrl)) {}
+
+  size_t count() const override {
+    return delegate_->count();
+  }
+  size_t dimension() const override {
+    return delegate_->dimension();
+  }
+  core::IndexMeta::DataType data_type() const override {
+    return delegate_->data_type();
+  }
+  size_t element_size() const override {
+    return delegate_->element_size();
+  }
+  const void *get_vector(uint64_t key) const override {
+    return delegate_->get_vector(key);
+  }
+  int get_vector(uint64_t key,
+                 core::IndexStorage::MemoryBlock &block) const override {
+    return delegate_->get_vector(key, block);
+  }
+  int retain_stable_data(std::shared_ptr<const void> *lifetime) override {
+    auto *stable = dynamic_cast<core::StableVectorHolder *>(delegate_.get());
+    if (!stable) return core::IndexError_NotImplemented;
+    return stable->retain_stable_data(lifetime);
+  }
+  const std::string &owner_class() const override {
+    return delegate_->owner_class();
+  }
+  core::IndexProvider::Iterator::Pointer create_iterator() override {
+    ++ctrl_->iterator_calls;
+    if (ctrl_->fail_iterator_when && ctrl_->fail_iterator_when()) {
+      ctrl_->fail_iterator_when = {};
+      struct CountdownGuard {
+        ~CountdownGuard() {
+          g_fail_new_countdown = -1;
+        }
+      } guard;
+      g_fail_new_countdown = ctrl_->fail_iterator_skip;
+      core::IndexProvider::Iterator::Pointer iter;
+      try {
+        iter = delegate_->create_iterator();
+      } catch (const std::bad_alloc &) {
+        ctrl_->iterator_oom_fired = true;
+        throw;
+      }
+      g_fail_new_countdown = -1;
+      ctrl_->iterator_null_oom_fired = (iter == nullptr);
+      ctrl_->iterator_oom_fired = (iter == nullptr);
+      return iter;
+    }
+    auto iter = delegate_->create_iterator();
+    if (!iter) return nullptr;
+    return std::make_unique<ObservingProviderIterator>(std::move(iter), ctrl_);
+  }
+
+ private:
+  core::IndexProvider::Pointer delegate_{};
+  std::shared_ptr<FlatProviderFaultControl> ctrl_{};
+};
+
+class ObservingFlatStreamer final : public core::IndexStreamer {
+ public:
+  ObservingFlatStreamer(core::IndexStreamer::Pointer delegate,
+                        std::shared_ptr<FlatProviderFaultControl> ctrl)
+      : delegate_(std::move(delegate)), ctrl_(std::move(ctrl)) {}
+
+  int open(core::IndexStorage::Pointer stg) override {
+    return delegate_->open(std::move(stg));
+  }
+  int flush(uint64_t check_point) override {
+    return delegate_->flush(check_point);
+  }
+  int close() override {
+    return delegate_->close();
+  }
+  int cleanup() override {
+    return delegate_->cleanup();
+  }
+  const Stats &stats() const override {
+    return delegate_->stats();
+  }
+  const core::IndexMeta &meta() const override {
+    return delegate_->meta();
+  }
+  core::IndexProvider::Pointer create_provider() const override {
+    ++ctrl_->provider_calls;
+    if (ctrl_->fail_provider_when && ctrl_->fail_provider_when()) {
+      ctrl_->fail_provider_when = {};
+      struct CountdownGuard {
+        ~CountdownGuard() {
+          g_fail_new_countdown = -1;
+        }
+      } guard;
+      g_fail_new_countdown = 0;
+      auto provider = delegate_->create_provider();
+      g_fail_new_countdown = -1;
+      ctrl_->provider_oom_fired = (provider == nullptr);
+      return provider;
+    }
+    auto provider = delegate_->create_provider();
+    if (!provider) return nullptr;
+    return std::make_shared<ObservingFlatProvider>(std::move(provider), ctrl_);
+  }
+
+ private:
+  core::IndexStreamer::Pointer delegate_{};
+  std::shared_ptr<FlatProviderFaultControl> ctrl_{};
+};
+
+class FaultInjectingFlatIndex final : public core_interface::FlatIndex {
+ public:
+  using core_interface::Index::init;
+
+  void install_observer(const std::shared_ptr<FlatProviderFaultControl> &ctrl) {
+    ASSERT_NE(nullptr, streamer_);
+    streamer_ = std::make_shared<ObservingFlatStreamer>(streamer_, ctrl);
+  }
+};
+
+}  // namespace
+
+TEST_F(SharedBuildInputTest,
+       IvfMergeDumpRetryRecoversFromProviderAndIteratorAllocFailure) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr size_t kDimension = 16;
+  constexpr uint32_t kCount = 64;
+
+  auto make_row = [](uint32_t id) {
+    std::array<float, kDimension> row;
+    for (size_t d = 0; d < kDimension; ++d) {
+      row[d] = static_cast<float>(id + 1) + static_cast<float>(d) * 0.25F;
+    }
+    return row;
+  };
+
+  for (bool consecutive_keys : {false, true}) {
+    SCOPED_TRACE(consecutive_keys ? "consecutive_keys" : "sparse_keys");
+    const fs::path case_dir =
+        directory_ / (consecutive_keys ? "ivf_prov_oom_consec"
+                                       : "ivf_prov_oom_sparse");
+    ASSERT_TRUE(fs::create_directories(case_dir));
+
+    auto flat_param = FlatIndexParamBuilder()
+                          .with_data_type(DataType::DT_FP32)
+                          .with_metric_type(MetricType::kL2sq)
+                          .with_dimension(kDimension)
+                          .with_use_id_map(true)
+                          .build();
+    auto source = std::make_shared<FaultInjectingFlatIndex>();
+    ASSERT_EQ(0, source->init(*flat_param));
+    Index::Pointer source_base = source;
+    ASSERT_EQ(0, source_base->open(
+                     ailego::FileHelper::PathToUtf8(case_dir / "src.flat"),
+                     {mmap, true}));
+    auto streamer = source_base->index_searcher();
+    ASSERT_NE(nullptr, streamer);
+    auto ctx = streamer->create_context();
+    ASSERT_NE(nullptr, ctx);
+    const core::IndexQueryMeta qmeta(core::IndexMeta::DataType::DT_FP32,
+                                     kDimension);
+    for (uint32_t i = 0; i < kCount; ++i) {
+      const auto row = make_row(i);
+      const uint64_t key = consecutive_keys ? i : static_cast<uint64_t>(i) * 2;
+      ASSERT_EQ(0, streamer->add_impl(key, row.data(), qmeta, ctx));
+    }
+    ASSERT_EQ(0, source_base->train());
+    ASSERT_EQ(kCount, source_base->get_doc_count());
+
+    auto ctrl = std::make_shared<FlatProviderFaultControl>();
+    source->install_observer(ctrl);
+
+    auto ivf_param = IVFIndexParamBuilder()
+                         .with_data_type(DataType::DT_FP32)
+                         .with_metric_type(MetricType::kL2sq)
+                         .with_dimension(kDimension)
+                         .with_n_list(4)
+                         .with_n_iters(2)
+                         .build();
+    const fs::path dst_path = case_dir / "dst.ivf";
+    ASSERT_TRUE(fs::create_directory(dst_path));
+
+    auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(dst_path),
+                              {mmap, true}));
+
+    size_t filter_calls = 0;
+    std::vector<uint32_t> expected_ids;
+    IndexFilter filter;
+    filter.set([&](uint64_t logical_id) {
+      ++filter_calls;
+      const uint64_t ord = consecutive_keys ? logical_id : (logical_id / 2);
+      return (ord % 4) == 3;  // keep 48 of 64
+    });
+    for (uint32_t i = 0; i < kCount; ++i) {
+      if ((i % 4) != 3) expected_ids.push_back(i);
+    }
+
+    // Initial merge builds IVF and fails dump on blocked dst_path, releasing
+    // source_reader_ so subsequent train() retries must rebuild OrdinalMap.
+    EXPECT_EQ(core::IndexError_CreateFile, target->merge({source_base}, filter));
+    EXPECT_FALSE(target->is_trained());
+    const size_t planned_filter_calls = filter_calls;
+    EXPECT_EQ(kCount, planned_filter_calls);
+    ASSERT_TRUE(fs::remove(dst_path));
+
+    // 1. Real FlatStreamer::create_provider() nothrow OOM during OrdinalMap
+    //    rebuild.
+    ctrl->reset_phase();
+    ctrl->fail_provider_when = []() { return true; };
+    EXPECT_EQ(core::IndexError_NoMemory, target->train());
+    EXPECT_TRUE(ctrl->provider_oom_fired);
+    EXPECT_EQ(0u, ctrl->completed_iters);
+    EXPECT_FALSE(target->is_trained());
+    EXPECT_FALSE(fs::exists(dst_path));
+    EXPECT_EQ(planned_filter_calls, filter_calls);
+
+    // 2. Real FlatStreamerEntity::creater_iterator() OOM during OrdinalMap
+    //    rebuild — sweep allocation steps until the nothrow null-return path
+    //    fires (covering both throwing clone allocations and nothrow nullptr).
+    bool saw_null_iterator = false;
+    for (int skip = 0; skip < 16 && !saw_null_iterator; ++skip) {
+      SCOPED_TRACE(::testing::Message() << "ivf_iter_skip=" << skip);
+      ctrl->reset_phase();
+      ctrl->fail_iterator_skip = skip;
+      ctrl->fail_iterator_when = []() { return true; };
+      const int ret = target->train();
+      EXPECT_EQ(core::IndexError_NoMemory, ret);
+      EXPECT_TRUE(ctrl->iterator_oom_fired);
+      EXPECT_EQ(0u, ctrl->completed_iters);
+      EXPECT_FALSE(target->is_trained());
+      EXPECT_FALSE(fs::exists(dst_path));
+      EXPECT_EQ(planned_filter_calls, filter_calls);
+      if (ctrl->iterator_null_oom_fired) {
+        saw_null_iterator = true;
+      }
+    }
+    EXPECT_TRUE(saw_null_iterator);
+
+    // 3. Let OrdinalMap rebuild complete, then inject real create_provider()
+    //    OOM on the first OrdinalReader::select_source() vector read.
+    ctrl->reset_phase();
+    ctrl->fail_provider_when = [&]() { return ctrl->completed_iters > 0; };
+    EXPECT_EQ(core::IndexError_NoMemory, target->train());
+    EXPECT_EQ(1u, ctrl->completed_iters);
+    EXPECT_TRUE(ctrl->provider_oom_fired);
+    EXPECT_FALSE(target->is_trained());
+    EXPECT_FALSE(fs::exists(dst_path));
+    EXPECT_EQ(planned_filter_calls, filter_calls);
+
+    // 4. With faults cleared, retrying train() on the same target succeeds
+    //    without re-running filter and publishes all kept vectors intact.
+    ctrl->reset_phase();
+    ASSERT_EQ(0, target->train());
+    EXPECT_TRUE(target->is_trained());
+    EXPECT_EQ(planned_filter_calls, filter_calls);
+    ASSERT_EQ(expected_ids.size(), target->get_doc_count());
+    ASSERT_EQ(0, target->close());
+
+    auto reopened = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, reopened);
+    ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(dst_path),
+                                {mmap, false, true}));
+    ASSERT_EQ(expected_ids.size(), reopened->get_doc_count());
+    for (uint32_t out_id = 0; out_id < expected_ids.size(); ++out_id) {
+      VectorDataBuffer fetched;
+      ASSERT_EQ(0, reopened->fetch(out_id, &fetched)) << "out_id=" << out_id;
+      const auto expected = make_row(expected_ids[out_id]);
+      EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                            sizeof(expected)),
+                std::get<DenseVectorBuffer>(fetched.vector_buffer).data)
+          << "out_id=" << out_id;
+    }
+    ASSERT_EQ(0, reopened->close());
+
+    // 5. Closing the source before retry still returns IndexError_NoReady.
+    const fs::path closed_dst = case_dir / "closed_dst.ivf";
+    ASSERT_TRUE(fs::create_directory(closed_dst));
+    auto target_closed = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, target_closed);
+    ASSERT_EQ(0, target_closed->open(ailego::FileHelper::PathToUtf8(closed_dst),
+                                     {mmap, true}));
+    EXPECT_EQ(core::IndexError_CreateFile,
+              target_closed->merge({source_base}, filter));
+    ASSERT_TRUE(fs::remove(closed_dst));
+    ASSERT_EQ(0, source_base->close());
+    EXPECT_EQ(core::IndexError_NoReady, target_closed->train());
+    EXPECT_FALSE(fs::exists(closed_dst));
+    ASSERT_EQ(0, target_closed->close());
+  }
+}
+
+#if DISKANN_SUPPORTED
+TEST_F(
+    SharedBuildInputTest,
+    DiskAnnMergeDumpSequentialSourceSwitchRecoversFromProviderAndIteratorAllocFailure) {
+  using namespace core_interface;
+  namespace fs = std::filesystem;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  constexpr uint32_t kDimension = 16;
+  constexpr uint32_t kSource0Count = 1280;
+  constexpr uint32_t kSource1Count = 1280;
+
+  auto make_row = [](uint32_t src_idx, uint32_t row_idx) {
+    std::array<float, kDimension> row;
+    const float base = src_idx == 0 ? 10.0F : 5000.0F;
+    for (size_t d = 0; d < kDimension; ++d) {
+      row[d] = base + static_cast<float>(row_idx + 1) +
+               static_cast<float>(d) * 0.25F;
+    }
+    return row;
+  };
+
+  const fs::path case_dir = directory_ / "diskann_seq_switch_oom";
+  ASSERT_TRUE(fs::create_directories(case_dir));
+
+  const auto flat_param = FlatIndexParamBuilder()
+                              .with_data_type(DataType::DT_FP32)
+                              .with_metric_type(MetricType::kL2sq)
+                              .with_dimension(kDimension)
+                              .with_use_id_map(true)
+                              .build();
+
+  auto make_flat_source = [&](uint32_t src_idx, uint32_t count,
+                              const std::string &name,
+                              std::shared_ptr<FlatProviderFaultControl> *out_c)
+      -> Index::Pointer {
+    auto src = std::make_shared<FaultInjectingFlatIndex>();
+    EXPECT_EQ(0, src->init(*flat_param));
+    Index::Pointer base = src;
+    EXPECT_EQ(
+        0, base->open(ailego::FileHelper::PathToUtf8(case_dir / name),
+                      {mmap, true}));
+    auto streamer = base->index_searcher();
+    EXPECT_NE(nullptr, streamer);
+    auto ctx = streamer->create_context();
+    EXPECT_NE(nullptr, ctx);
+    const core::IndexQueryMeta qmeta(core::IndexMeta::DataType::DT_FP32,
+                                     kDimension);
+    for (uint32_t i = 0; i < count; ++i) {
+      const auto row = make_row(src_idx, i);
+      // Non-consecutive keys force an ordinal key map larger than the 6 KiB
+      // dump budget below.
+      EXPECT_EQ(0, streamer->add_impl(static_cast<uint64_t>(i) * 2, row.data(),
+                                      qmeta, ctx));
+    }
+    EXPECT_EQ(0, base->train());
+    EXPECT_EQ(count, base->get_doc_count());
+    *out_c = std::make_shared<FlatProviderFaultControl>();
+    src->install_observer(*out_c);
+    return base;
+  };
+
+  std::shared_ptr<FlatProviderFaultControl> ctrl0;
+  std::shared_ptr<FlatProviderFaultControl> ctrl1;
+  auto src0 = make_flat_source(0, kSource0Count, "src0.flat", &ctrl0);
+  auto src1 = make_flat_source(1, kSource1Count, "src1.flat", &ctrl1);
+
+  const auto diskann_param = DiskAnnIndexParamBuilder()
+                                 .with_data_type(DataType::DT_FP32)
+                                 .with_metric_type(MetricType::kL2sq)
+                                 .with_dimension(kDimension)
+                                 .with_max_degree(8)
+                                 .with_list_size(16)
+                                 .with_pq_chunk_num(4)
+                                 .build();
+  const fs::path dst_path = case_dir / "merged.diskann";
+  ASSERT_TRUE(fs::create_directory(dst_path));
+  auto target = IndexFactory::CreateAndInitIndex(*diskann_param);
+  ASSERT_NE(nullptr, target);
+  ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(dst_path),
+                            {bp, true}));
+
+  size_t filter_calls = 0;
+  std::vector<std::pair<uint32_t, uint32_t>> expected_rows;
+  IndexFilter filter;
+  filter.set([&](uint64_t logical_id) {
+    ++filter_calls;
+    return ((logical_id / 2) % 8) == 7;  // keep 7/8 of each source -> 2240 kept
+  });
+  for (uint32_t i = 0; i < kSource0Count; ++i) {
+    const uint64_t logical_id = static_cast<uint64_t>(i) * 2;
+    if (((logical_id / 2) % 8) != 7) expected_rows.emplace_back(0u, i);
+  }
+  for (uint32_t i = 0; i < kSource1Count; ++i) {
+    const uint64_t logical_id =
+        static_cast<uint64_t>(kSource0Count) + static_cast<uint64_t>(i) * 2;
+    if (((logical_id / 2) % 8) != 7) expected_rows.emplace_back(1u, i);
+  }
+
+  // Build DiskANN graph first and fail initial publish on blocked dst_path.
+  EXPECT_EQ(core::IndexError_CreateFile,
+            target->merge({src0, src1}, filter));
+  EXPECT_FALSE(target->is_trained());
+  const size_t planned_filter_calls = filter_calls;
+  EXPECT_EQ(kSource0Count + kSource1Count, planned_filter_calls);
+  ASSERT_TRUE(fs::remove(dst_path));
+
+  // Leave 6 KiB of BP budget: too small for the ~9 KiB ordinal key map,
+  // forcing DiskAnnBuilderEntity::dump() to fall back to sequential iteration.
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  constexpr size_t kRemaining = 6UL << 10;
+  ASSERT_GT(pool.capacity(), pool.used() + kRemaining);
+  ailego::MemoryReservation filler;
+  ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - kRemaining));
+
+  // 1. Inject real create_provider() OOM specifically when sequential
+  //    iteration finishes source 0 and transitions to source 1.
+  ctrl0->reset_phase();
+  ctrl1->reset_phase();
+  ctrl1->fail_provider_when = [&]() {
+    return ctrl0->completed_iters == 1 && ctrl1->rows_iterated == 0;
+  };
+  EXPECT_EQ(core::IndexError_NoMemory, target->train());
+  EXPECT_EQ(1u, ctrl0->completed_iters);
+  EXPECT_EQ(kSource0Count, ctrl0->rows_iterated);
+  EXPECT_EQ(0u, ctrl1->rows_iterated);
+  EXPECT_TRUE(ctrl1->provider_oom_fired);
+  EXPECT_FALSE(target->is_trained());
+  EXPECT_FALSE(fs::exists(dst_path));
+  EXPECT_EQ(planned_filter_calls, filter_calls);
+
+  // 2. Inject real create_iterator() OOM at the exact same source 0 -> source
+  //    1 transition, sweeping until the nothrow null-return branch fires.
+  bool saw_null_iterator = false;
+  for (int skip = 0; skip < 16 && !saw_null_iterator; ++skip) {
+    SCOPED_TRACE(::testing::Message() << "diskann_src1_iter_skip=" << skip);
+    ctrl0->reset_phase();
+    ctrl1->reset_phase();
+    ctrl1->fail_iterator_skip = skip;
+    ctrl1->fail_iterator_when = [&]() {
+      return ctrl0->completed_iters == 1 && ctrl1->rows_iterated == 0;
+    };
+    EXPECT_EQ(core::IndexError_NoMemory, target->train());
+    EXPECT_EQ(1u, ctrl0->completed_iters);
+    EXPECT_EQ(kSource0Count, ctrl0->rows_iterated);
+    EXPECT_EQ(0u, ctrl1->rows_iterated);
+    EXPECT_TRUE(ctrl1->iterator_oom_fired);
+    EXPECT_FALSE(target->is_trained());
+    EXPECT_FALSE(fs::exists(dst_path));
+    EXPECT_EQ(planned_filter_calls, filter_calls);
+    if (ctrl1->iterator_null_oom_fired) {
+      saw_null_iterator = true;
+    }
+  }
+  EXPECT_TRUE(saw_null_iterator);
+
+  // 3. Clear faults and retry train() on the same target under the same low
+  //    budget: must finish sequential dump across both sources without
+  //    re-running filter and publish all vectors intact.
+  ctrl0->reset_phase();
+  ctrl1->reset_phase();
+  ASSERT_EQ(0, target->train());
+  EXPECT_EQ(1u, ctrl0->completed_iters);
+  EXPECT_EQ(1u, ctrl1->completed_iters);
+  EXPECT_EQ(planned_filter_calls, filter_calls);
+  EXPECT_TRUE(target->is_trained());
+  ASSERT_EQ(expected_rows.size(), target->get_doc_count());
+  filler = {};
+  ASSERT_EQ(0, target->close());
+
+  auto reopened = IndexFactory::CreateAndInitIndex(*diskann_param);
+  ASSERT_NE(nullptr, reopened);
+  ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(dst_path),
+                              {bp, false, true}));
+  ASSERT_EQ(expected_rows.size(), reopened->get_doc_count());
+  for (uint32_t sample :
+       {0u, 1119u, 1120u, static_cast<uint32_t>(expected_rows.size() - 1)}) {
+    VectorDataBuffer fetched;
+    ASSERT_EQ(0, reopened->fetch(sample, &fetched)) << "sample=" << sample;
+    const auto [src_idx, row_idx] = expected_rows[sample];
+    const auto expected = make_row(src_idx, row_idx);
+    EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                          sizeof(expected)),
+              std::get<DenseVectorBuffer>(fetched.vector_buffer).data)
+        << "sample=" << sample;
+  }
+  ASSERT_EQ(0, reopened->close());
+
+  // 4. Closing source 1 before retry still returns IndexError_NoReady on
+  //    source switch.
+  const fs::path closed_dst = case_dir / "closed.diskann";
+  ASSERT_TRUE(fs::create_directory(closed_dst));
+  auto target_closed = IndexFactory::CreateAndInitIndex(*diskann_param);
+  ASSERT_NE(nullptr, target_closed);
+  ASSERT_EQ(0, target_closed->open(ailego::FileHelper::PathToUtf8(closed_dst),
+                                   {bp, true}));
+  EXPECT_EQ(core::IndexError_CreateFile,
+            target_closed->merge({src0, src1}, filter));
+  ASSERT_TRUE(fs::remove(closed_dst));
+  ASSERT_EQ(0, src1->close());
+  ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - kRemaining));
+  EXPECT_EQ(core::IndexError_NoReady, target_closed->train());
+  EXPECT_FALSE(fs::exists(closed_dst));
+  filler = {};
+  ASSERT_EQ(0, target_closed->close());
+  ASSERT_EQ(0, src0->close());
+}
+#endif
 
 }  // namespace
 }  // namespace zvec

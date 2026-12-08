@@ -1070,17 +1070,20 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
 
       const auto &source = owner_->sources_[source_index_];
       if (!source_iter_) {
-        source_provider_ = owner_->acquire_provider(source_index_, true);
-        if (!source_provider_) return;
-        source_iter_ = source_provider_->create_iterator();
+        const int provider_ret =
+            owner_->acquire_provider(source_index_, true, &source_provider_);
+        if (provider_ret != 0) {
+          (void)fail(provider_ret, "Failed to acquire source provider");
+          return;
+        }
+        const int iter_ret = owner_->create_source_iterator(
+            source_index_, source_provider_, &source_iter_);
         source_ordinal_ = 0;
         source_key_hash_ = KeySeqHash{};
         reset_filter_cursor();
-        if (!source_iter_) {
-          LOG_ERROR("Failed to create source provider iterator, source=%zu",
-                    source_index_);
+        if (iter_ret != 0) {
           source_provider_.reset();
-          owner_->set_status(IndexError_Runtime);
+          (void)fail(iter_ret, "Failed to create source provider iterator");
           return;
         }
       }
@@ -1137,11 +1140,16 @@ class MergedProviderIndexHolder::Iterator final : public IndexHolder::Iterator {
     (void)fail(IndexError_NoMemory, "Failed to allocate source iterator");
   }
 
-  const void *fail(int status, const char *message) const {
-    LOG_ERROR("%s, source=%zu ordinal=%zu ret=%d", message, source_index_,
-              source_ordinal_, status);
+  const void *fail(int status, const char *message) const noexcept {
     iter_status_ = status;
-    if (status != IndexError_NoMemory) owner_->set_status(status);
+    if (status != IndexError_NoMemory) {
+      owner_->set_status(status);
+    }
+    try {
+      LOG_ERROR("%s, source=%zu ordinal=%zu ret=%d", message, source_index_,
+                source_ordinal_, status);
+    } catch (...) {
+    }
     return nullptr;
   }
 
@@ -1671,10 +1679,15 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map,
       }
       if (pushed != retained) return IndexError_Mismatch;
     } else if (slice.use_keys) {
-      auto provider = acquire_provider(index, true);
-      if (!provider) return status();
-      auto iter = provider->create_iterator();
-      if (!iter) return IndexError_Runtime;
+      IndexProvider::Pointer provider;
+      if (const int ret = acquire_provider(index, true, &provider); ret != 0) {
+        return ret;
+      }
+      IndexProvider::Iterator::Pointer iter;
+      if (const int ret = create_source_iterator(index, provider, &iter);
+          ret != 0) {
+        return ret;
+      }
       size_t ordinal = 0;
       size_t pushed = 0;
       KeySeqHash key_hash;
@@ -1806,10 +1819,15 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map,
       if (running_kept != retained) return IndexError_Mismatch;
     }
     if (verify_all_sources && !(slice.use_keys && !source.consecutive_keys)) {
-      auto provider = acquire_provider(index, true);
-      if (!provider) return status();
-      auto iter = provider->create_iterator();
-      if (!iter) return IndexError_Runtime;
+      IndexProvider::Pointer provider;
+      if (const int ret = acquire_provider(index, true, &provider); ret != 0) {
+        return ret;
+      }
+      IndexProvider::Iterator::Pointer iter;
+      if (const int ret = create_source_iterator(index, provider, &iter);
+          ret != 0) {
+        return ret;
+      }
       size_t ordinal = 0;
       KeySeqHash key_hash;
       for (; iter->is_valid(); iter->next(), ++ordinal) {
@@ -1910,8 +1928,11 @@ class MergedProviderIndexHolder::OrdinalReader final
     if (it == sources.end()) return IndexError_OutOfRange;
     source_index_ = it - sources.begin();
     source_begin_ = source_index_ ? sources[source_index_ - 1].output_end : 0;
-    auto provider = owner_->acquire_provider(source_index_, true);
-    if (!provider) return owner_->status();
+    IndexProvider::Pointer provider;
+    if (const int ret = owner_->acquire_provider(source_index_, true, &provider);
+        ret != 0) {
+      return ret;
+    }
     provider_ = std::move(provider);
     return 0;
   }
@@ -1986,14 +2007,16 @@ int MergedProviderIndexHolder::retain_stable_data(
       set_status(IndexError_Canceled);
       return status();
     }
-    auto provider = acquire_provider(i, true);
-    if (!provider) return status();
+    IndexProvider::Pointer provider;
+    if (const int ret = acquire_provider(i, true, &provider); ret != 0) {
+      return ret;
+    }
     std::shared_ptr<const void> owner;
     int ret = RetainProviderData(provider, &owner);
     if (ret == IndexError_NotImplemented) return ret;
     if (ret != 0) {
-      set_status(ret);
-      return status();
+      if (ret != IndexError_NoMemory) set_status(ret);
+      return ret;
     }
     owners->emplace_back(std::move(owner));
   }
@@ -2010,73 +2033,23 @@ int MergedProviderIndexHolder::retain_stable_data(
 int MergedProviderIndexHolder::validate_stable_data(bool check_layout) {
   if (status() != 0) return status();
   for (size_t i = 0; i < sources_.size(); ++i) {
-    const auto &source = sources_[i];
-    if (!source.owner) {
-      set_status(IndexError_InvalidArgument);
-      return status();
-    }
-    if (!source_session_active(i)) {
-      LOG_ERROR("Source index session is no longer active, source=%zu", i);
-      set_status(IndexError_NoReady);
-      return IndexError_NoReady;
-    }
-    if (!check_layout) continue;
-
-    IndexProvider::Pointer provider;
-    try {
-      provider = source.owner->create_provider();
-    } catch (const std::bad_alloc &) {
-      return IndexError_NoMemory;
-    }
-    if (!provider) {
+    if (!check_layout) {
+      const auto &source = sources_[i];
+      if (!source.owner) {
+        set_status(IndexError_InvalidArgument);
+        return status();
+      }
       if (!source_session_active(i)) {
         LOG_ERROR("Source index session is no longer active, source=%zu", i);
         set_status(IndexError_NoReady);
         return IndexError_NoReady;
       }
-      if (source.session_active) {
-        // The owning Index session is still active; treat a null provider from
-        // create_provider() (e.g. new (std::nothrow) OOM) as retryable instead
-        // of permanently poisoning the holder status.
-        return IndexError_NoMemory;
-      }
-      LOG_ERROR("Failed to create source provider, source=%zu", i);
-      set_status(IndexError_Runtime);
-      return status();
+      continue;
     }
-    if (provider->data_type() != source.provider_meta.data_type() ||
-        provider->dimension() != source.provider_meta.dimension() ||
-        provider->element_size() != source.provider_meta.element_size()) {
-      LOG_ERROR("Source provider meta changed, source=%zu", i);
-      set_status(IndexError_Mismatch);
-      return status();
-    }
-    if (source.quantizer &&
-        (provider->data_type() != source.quantizer->meta().data_type() ||
-         provider->dimension() != source.quantizer->meta().dimension() ||
-         provider->element_size() != source.quantizer->meta().element_size())) {
-      LOG_ERROR("Source provider meta does not match quantizer, source=%zu", i);
-      set_status(IndexError_Mismatch);
-      return status();
-    }
-    if (!source.need_revert &&
-        (provider->data_type() != output_meta_.data_type() ||
-         provider->dimension() != output_meta_.dimension() ||
-         provider->element_size() != output_meta_.element_size())) {
-      LOG_ERROR(
-          "Source provider meta does not match merged holder output, "
-          "source=%zu",
-          i);
-      set_status(IndexError_Mismatch);
-      return status();
-    }
-    if (provider->count() != source.provider_count) {
-      LOG_ERROR(
-          "Source provider count changed after filter planning, "
-          "source=%zu expected=%zu actual=%zu",
-          i, source.provider_count, provider->count());
-      set_status(IndexError_Mismatch);
-      return status();
+
+    IndexProvider::Pointer provider;
+    if (const int ret = acquire_provider(i, true, &provider); ret != 0) {
+      return ret;
     }
   }
   return 0;
@@ -2130,8 +2103,10 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
       return this->status();
     }
 
-    auto provider = this->acquire_provider(source_index, false);
-    if (!provider) {
+    IndexProvider::Pointer provider;
+    if (const int ret = this->acquire_provider(source_index, false, &provider);
+        ret != 0) {
+      this->set_status(ret);
       return this->status();
     }
     source.provider_count = provider->count();
@@ -2155,11 +2130,11 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
     size_t chunk_last_kept = 0;
     bool prev_kept = false;
 
-    auto iter = provider->create_iterator();
-    if (!iter) {
-      LOG_ERROR("Failed to create source provider iterator, source=%zu",
-                source_index);
-      this->set_status(IndexError_Runtime);
+    IndexProvider::Iterator::Pointer iter;
+    if (const int ret =
+            this->create_source_iterator(source_index, provider, &iter);
+        ret != 0) {
+      this->set_status(ret);
       return this->status();
     }
 
@@ -2351,30 +2326,50 @@ void MergedProviderIndexHolder::set_stop_flag(std::atomic<bool> *stop_flag) {
   stop_flag_ = stop_flag;
 }
 
-IndexProvider::Pointer MergedProviderIndexHolder::acquire_provider(
-    size_t source_index, bool validate_planned_count) {
+int MergedProviderIndexHolder::acquire_provider(
+    size_t source_index, bool validate_planned_count,
+    IndexProvider::Pointer *out_provider) {
+  if (out_provider) *out_provider = nullptr;
   if (source_index >= sources_.size()) {
     this->set_status(IndexError_OutOfRange);
-    return nullptr;
+    return status();
   }
 
   const auto &source = sources_[source_index];
   if (!source.owner) {
     this->set_status(IndexError_InvalidArgument);
-    return nullptr;
+    return status();
   }
   if (!source_session_active(source_index)) {
     LOG_ERROR("Source index session is no longer active, source=%zu",
               source_index);
     this->set_status(IndexError_NoReady);
-    return nullptr;
+    return IndexError_NoReady;
   }
 
-  auto provider = source.owner->create_provider();
+  IndexProvider::Pointer provider;
+  try {
+    provider = source.owner->create_provider();
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  }
   if (!provider) {
+    if (!source_session_active(source_index)) {
+      LOG_ERROR("Source index session is no longer active, source=%zu",
+                source_index);
+      this->set_status(IndexError_NoReady);
+      return IndexError_NoReady;
+    }
+    if (source.session_active) {
+      // The owning Index session is still active; under the pointer-only
+      // create_provider() interface treat a null return from supported merge
+      // sources (e.g. new (std::nothrow) OOM) as retryable instead of
+      // permanently poisoning the holder status.
+      return IndexError_NoMemory;
+    }
     LOG_ERROR("Failed to create source provider, source=%zu", source_index);
     this->set_status(IndexError_Runtime);
-    return nullptr;
+    return status();
   }
 
   if (provider->data_type() != source.provider_meta.data_type() ||
@@ -2382,7 +2377,7 @@ IndexProvider::Pointer MergedProviderIndexHolder::acquire_provider(
       provider->element_size() != source.provider_meta.element_size()) {
     LOG_ERROR("Source provider meta changed, source=%zu", source_index);
     this->set_status(IndexError_Mismatch);
-    return nullptr;
+    return status();
   }
 
   if (source.quantizer &&
@@ -2392,7 +2387,7 @@ IndexProvider::Pointer MergedProviderIndexHolder::acquire_provider(
     LOG_ERROR("Source provider meta does not match quantizer, source=%zu",
               source_index);
     this->set_status(IndexError_Mismatch);
-    return nullptr;
+    return status();
   }
 
   if (!source.need_revert &&
@@ -2403,7 +2398,7 @@ IndexProvider::Pointer MergedProviderIndexHolder::acquire_provider(
         "Source provider meta does not match merged holder output, source=%zu",
         source_index);
     this->set_status(IndexError_Mismatch);
-    return nullptr;
+    return status();
   }
 
   if (validate_planned_count && provider->count() != source.provider_count) {
@@ -2412,10 +2407,59 @@ IndexProvider::Pointer MergedProviderIndexHolder::acquire_provider(
         "source=%zu expected=%zu actual=%zu",
         source_index, source.provider_count, provider->count());
     this->set_status(IndexError_Mismatch);
-    return nullptr;
+    return status();
   }
 
-  return provider;
+  if (out_provider) *out_provider = std::move(provider);
+  return 0;
+}
+
+int MergedProviderIndexHolder::create_source_iterator(
+    size_t source_index, const IndexProvider::Pointer &provider,
+    IndexProvider::Iterator::Pointer *out_iter) {
+  if (out_iter) *out_iter = nullptr;
+  if (source_index >= sources_.size()) {
+    this->set_status(IndexError_OutOfRange);
+    return status();
+  }
+  if (!provider) {
+    this->set_status(IndexError_InvalidArgument);
+    return status();
+  }
+  if (!source_session_active(source_index)) {
+    LOG_ERROR("Source index session is no longer active, source=%zu",
+              source_index);
+    this->set_status(IndexError_NoReady);
+    return IndexError_NoReady;
+  }
+
+  IndexProvider::Iterator::Pointer iter;
+  try {
+    iter = provider->create_iterator();
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
+  }
+  if (!iter) {
+    if (!source_session_active(source_index)) {
+      LOG_ERROR("Source index session is no longer active, source=%zu",
+                source_index);
+      this->set_status(IndexError_NoReady);
+      return IndexError_NoReady;
+    }
+    if (sources_[source_index].session_active) {
+      // Same compatibility rule as acquire_provider(): an active owning Index
+      // session treats a null iterator (e.g. new (std::nothrow) OOM) as
+      // retryable without poisoning holder status_.
+      return IndexError_NoMemory;
+    }
+    LOG_ERROR("Failed to create source provider iterator, source=%zu",
+              source_index);
+    this->set_status(IndexError_Runtime);
+    return status();
+  }
+
+  if (out_iter) *out_iter = std::move(iter);
+  return 0;
 }
 
 bool MergedProviderIndexHolder::keep(size_t source_index,

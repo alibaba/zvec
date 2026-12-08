@@ -214,8 +214,11 @@ class MergedProviderIndexHolder final : public IndexHolder,
   int acquire_ordinal_map(std::shared_ptr<const OrdinalMap> *out);
   int build_ordinal_map(OrdinalMap &map, bool verify_all_sources);
 
-  IndexProvider::Pointer acquire_provider(size_t source_index,
-                                          bool validate_planned_count);
+  int acquire_provider(size_t source_index, bool validate_planned_count,
+                       IndexProvider::Pointer *out_provider);
+  int create_source_iterator(size_t source_index,
+                             const IndexProvider::Pointer &provider,
+                             IndexProvider::Iterator::Pointer *out_iter);
   bool keep(size_t source_index, size_t ordinal) const;
   bool source_session_active(size_t source_index) const;
   bool canceled() const;
