@@ -5325,6 +5325,34 @@ TEST_F(SharedBuildInputTest,
         {257u, 258u},
         {16384u - 63u, 16384u},
         {kTotalCount - 2u * 63u - 1u, kTotalCount - 1u}}},
+      // Exact P2 two-run repro: 2 contiguous kept runs per 16K chunk
+      // ([0, 4096) and [12288, 16384)) -> kRunSparse (8 B payload/chunk) fits
+      // easily under 3,500 B.
+      {"two_runs_per_chunk_3500b",
+       3500u,
+       kTotalCount / 2u,
+       [](uint64_t k) {
+         const uint64_t loc = k % 16384u;
+         return loc < 4096u || loc >= 12288u;
+       },
+       {{0u, 0u},
+        {4095u, 4095u},
+        {4096u, 12288u},
+        {8191u, 16383u},
+        {8192u, 16384u},
+        {12288u, 16384u + 12288u},
+        {16383u, 32767u}}},
+      // Multi-run per chunk (8 contiguous kept runs per 16K chunk) ->
+      // kRunSparse (32 B payload/chunk) under 3,500 B.
+      {"eight_runs_per_chunk_3500b",
+       3500u,
+       kTotalCount / 2u,
+       [](uint64_t k) { return ((k % 16384u) % 2048u) < 1024u; },
+       {{0u, 0u},
+        {1023u, 1023u},
+        {1024u, 2048u},
+        {8192u, 16384u},
+        {16383u, 32767u - 1024u}}},
       {"filtered_sparse_both_chunks",
        kFiveKbBudget,
        kTotalCount - 160u,
@@ -5409,6 +5437,25 @@ TEST_F(SharedBuildInputTest,
     }
     ASSERT_EQ(0, reopened->close());
   }
+  // Verify genuinely incompressible 50%-alternating 32,768-row filter (requires
+  // two 2,048 B bitmaps = 4,144 B > 3,500 B) cleanly returns NoMemory.
+  {
+    const auto dst_path = directory_ / "two_chunk_over_budget_oom.ivf";
+    IndexFilter filter;
+    filter.set([](uint64_t key) { return (key % 2u) != 0u; });
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    ASSERT_GT(pool.capacity(), pool.used() + 3500u);
+    ailego::MemoryReservation filler;
+    ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - 3500u));
+
+    auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(dst_path),
+                              {mmap, true}));
+    EXPECT_EQ(core::IndexError_NoMemory, target->merge({source}, filter));
+    EXPECT_FALSE(target->is_trained());
+    ASSERT_EQ(0, target->close());
+  }
   ASSERT_EQ(0, source->close());
 }
 
@@ -5486,10 +5533,10 @@ TEST_F(SharedBuildInputTest,
       {"partial_span_dense_prefix_2500b",
        2500u,
        [](uint64_t k) { return k < 4096u && (k % 2u) == 0u; }},
-      // Oscillating 257 kept / 129 dropped repeating chooses one 2 KB kBitmap
-      // (no sub-block fragmentation) under 4,000 B.
-      {"oscillating_257_129_4000b",
-       4000u,
+      // Oscillating 257 kept / 129 dropped repeating chooses kRunSparse (43
+      // runs = 176 B payload) and fits well under 2,500 B.
+      {"oscillating_257_129_2500b",
+       2500u,
        [](uint64_t k) { return (k % 386u) < 257u; }},
   };
 
@@ -5544,13 +5591,13 @@ TEST_F(SharedBuildInputTest,
   }
   ASSERT_EQ(0, source->close());
 
-  // Also verify 65,536 rows (4 full 16K chunks) dropping 1 every 258 rows per
-  // chunk (63 drops/chunk = 252 total) under 5,000 B budget, reopening and
-  // verifying every single kept vector.
+  // Also verify 65,536 rows (4 full 16K chunks) under 5,000 B budget across
+  // periodic drops (1 every 258 rows), 2 kept runs per chunk, and 16 kept runs
+  // per chunk, reopening and verifying every single kept vector.
   {
     constexpr uint32_t kFourChunkCount = 65536;
     constexpr size_t kBudget = 5000;
-    const fs::path src64_path = directory_ / "periodic_drop_64k_src.flat";
+    const fs::path src64_path = directory_ / "four_chunk_matrix_64k_src.flat";
     auto src64 = IndexFactory::CreateAndInitIndex(*flat_param);
     ASSERT_NE(nullptr, src64);
     ASSERT_EQ(0, src64->open(ailego::FileHelper::PathToUtf8(src64_path),
@@ -5561,53 +5608,72 @@ TEST_F(SharedBuildInputTest,
     }
     ASSERT_EQ(0, src64->flush());
 
-    auto keep_pred = [](uint64_t k) { return ((k % 16384u) % 258u) != 257u; };
-    std::vector<uint32_t> expected_ids;
-    expected_ids.reserve(kFourChunkCount);
-    for (uint32_t id = 0; id < kFourChunkCount; ++id) {
-      if (keep_pred(id)) expected_ids.push_back(id);
-    }
-    const fs::path dst64_path = directory_ / "periodic_drop_64k_5kb.ivf";
-    std::atomic<uint64_t> filter_calls{0};
-    IndexFilter filter;
-    filter.set([&](uint64_t key) {
-      filter_calls.fetch_add(1, std::memory_order_relaxed);
-      return !keep_pred(key);
-    });
-    {
-      auto &pool = ailego::MemoryLimitPool::get_instance();
-      ASSERT_GT(pool.capacity(), pool.used() + kBudget);
-      ailego::MemoryReservation filler;
-      ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - kBudget));
+    struct FourChunkCase {
+      const char *tag;
+      std::function<bool(uint64_t)> keep_pred;
+    };
+    const std::vector<FourChunkCase> four_chunk_cases = {
+        {"periodic_drop_every_258_64k_5kb",
+         [](uint64_t k) { return ((k % 16384u) % 258u) != 257u; }},
+        {"two_runs_per_chunk_64k_5kb",
+         [](uint64_t k) {
+           const uint64_t loc = k % 16384u;
+           return loc < 4096u || loc >= 12288u;
+         }},
+        {"sixteen_runs_per_chunk_64k_5kb",
+         [](uint64_t k) { return ((k % 16384u) % 1024u) < 512u; }},
+    };
 
-      auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
-      ASSERT_NE(nullptr, target);
-      ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(dst64_path),
-                                {mmap, true}));
-      ASSERT_EQ(0, target->merge({src64}, filter))
-          << "filter_calls=" << filter_calls.load();
-      EXPECT_TRUE(target->is_trained());
-      ASSERT_EQ(expected_ids.size(), target->get_doc_count());
-      ASSERT_EQ(0, target->close());
+    for (const auto &fc : four_chunk_cases) {
+      SCOPED_TRACE(fc.tag);
+      std::vector<uint32_t> expected_ids;
+      expected_ids.reserve(kFourChunkCount);
+      for (uint32_t id = 0; id < kFourChunkCount; ++id) {
+        if (fc.keep_pred(id)) expected_ids.push_back(id);
+      }
+      const fs::path dst64_path =
+          directory_ / (std::string(fc.tag) + ".ivf");
+      std::atomic<uint64_t> filter_calls{0};
+      IndexFilter filter;
+      filter.set([&](uint64_t key) {
+        filter_calls.fetch_add(1, std::memory_order_relaxed);
+        return !fc.keep_pred(key);
+      });
+      {
+        auto &pool = ailego::MemoryLimitPool::get_instance();
+        ASSERT_GT(pool.capacity(), pool.used() + kBudget);
+        ailego::MemoryReservation filler;
+        ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - kBudget));
+
+        auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+        ASSERT_NE(nullptr, target);
+        ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(dst64_path),
+                                  {mmap, true}));
+        ASSERT_EQ(0, target->merge({src64}, filter))
+            << "filter_calls=" << filter_calls.load();
+        EXPECT_TRUE(target->is_trained());
+        ASSERT_EQ(expected_ids.size(), target->get_doc_count());
+        ASSERT_EQ(0, target->close());
+      }
+      EXPECT_EQ(kFourChunkCount, filter_calls.load());
+
+      auto reopened = IndexFactory::CreateAndInitIndex(*ivf_param);
+      ASSERT_NE(nullptr, reopened);
+      ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(dst64_path),
+                                  {mmap, false, true}));
+      ASSERT_EQ(expected_ids.size(), reopened->get_doc_count());
+      for (uint32_t out_id = 0; out_id < expected_ids.size(); ++out_id) {
+        VectorDataBuffer fetched;
+        ASSERT_EQ(0, reopened->fetch(out_id, &fetched)) << "out_id=" << out_id;
+        const auto expected = make_row(expected_ids[out_id]);
+        EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
+                              sizeof(expected)),
+                  std::get<DenseVectorBuffer>(fetched.vector_buffer).data)
+            << "out_id=" << out_id;
+      }
+      ASSERT_EQ(0, reopened->close());
     }
-    EXPECT_EQ(kFourChunkCount, filter_calls.load());
     ASSERT_EQ(0, src64->close());
-
-    auto reopened = IndexFactory::CreateAndInitIndex(*ivf_param);
-    ASSERT_NE(nullptr, reopened);
-    ASSERT_EQ(0, reopened->open(ailego::FileHelper::PathToUtf8(dst64_path),
-                                {mmap, false, true}));
-    ASSERT_EQ(expected_ids.size(), reopened->get_doc_count());
-    for (uint32_t out_id = 0; out_id < expected_ids.size(); ++out_id) {
-      VectorDataBuffer fetched;
-      ASSERT_EQ(0, reopened->fetch(out_id, &fetched)) << "out_id=" << out_id;
-      const auto expected = make_row(expected_ids[out_id]);
-      EXPECT_EQ(std::string(reinterpret_cast<const char *>(expected.data()),
-                            sizeof(expected)),
-                std::get<DenseVectorBuffer>(fetched.vector_buffer).data)
-          << "out_id=" << out_id;
-    }
-    ASSERT_EQ(0, reopened->close());
   }
 }
 

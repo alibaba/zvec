@@ -280,72 +280,152 @@ const FilterBlock *FindBlockByRank(const FilterBlockDir &dir, size_t rank,
   return &(*bit);
 }
 
-// Returns the exact incremental steady-state budgeted bytes required by the
-// paged directory to append add_blocks new FilterBlock entries.
-size_t IncrementalDirBytes(const FilterBlockDir &dir, size_t add_blocks) {
-  if (add_blocks == 0) {
-    return 0;
+struct LocalRun {
+  uint16_t start;
+  uint16_t end_inc;
+  size_t len() const {
+    return static_cast<size_t>(end_inc - start) + 1;
   }
-  size_t delta = 0;
+};
+
+LocalRun RunAt(const FilterBlock &block, size_t index) {
+  const uint64_t word = block.data[index / 2];
+  const uint32_t pair = static_cast<uint32_t>(
+      (index % 2 == 0) ? (word & 0xFFFFFFFFULL) : (word >> 32));
+  return LocalRun{static_cast<uint16_t>(pair & 0xFFFFU),
+                  static_cast<uint16_t>(pair >> 16)};
+}
+
+void PushRun(FilterBlock *block, uint16_t start, uint16_t end_inc) {
+  const uint64_t packed = static_cast<uint64_t>(start) |
+                          (static_cast<uint64_t>(end_inc) << 16);
+  const size_t idx = block->count;
+  if (idx % 2 == 0) {
+    block->data.push_back(packed);
+  } else {
+    block->data.back() |= packed << 32;
+  }
+  ++block->count;
+}
+
+size_t RunLowerBound(const FilterBlock &block, uint16_t local_target) {
+  size_t lo = 0;
+  size_t hi = block.count;
+  while (lo < hi) {
+    const size_t mid = lo + (hi - lo) / 2;
+    if (RunAt(block, mid).end_inc < local_target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+void GrowSparseBuffer(ailego::BudgetedVector<uint64_t> *vec,
+                      size_t target_words) {
+  if (target_words <= vec->capacity()) {
+    return;
+  }
+  uint64_t saved[kSparseBlockWords];
+  const size_t n = vec->size();
+  for (size_t i = 0; i < n; ++i) {
+    saved[i] = (*vec)[i];
+  }
+  // Free the existing sparse buffer before allocating the grown buffer so
+  // tail-page growth has zero dual-buffer overlap.
+  ailego::BudgetedVector<uint64_t>().swap(*vec);
+  vec->reserve(target_words);
+  for (size_t i = 0; i < n; ++i) {
+    vec->push_back(saved[i]);
+  }
+}
+
+struct DirGrowthBytes {
+  size_t steady{0};
+  size_t peak{0};
+};
+
+// Returns both the steady-state incremental budgeted bytes and the transient
+// reallocation peak bytes required by the paged directory to append add_blocks
+// new FilterBlock entries.
+DirGrowthBytes ComputeDirGrowth(const FilterBlockDir &dir, size_t add_blocks) {
+  if (add_blocks == 0) {
+    return {0, 0};
+  }
+  auto block_alloc = [](size_t slots) -> size_t {
+    return slots == 0 ? 0
+                      : kBudgetAllocHeaderBytes + slots * sizeof(FilterBlock);
+  };
+  auto page_alloc = [](size_t pages) -> size_t {
+    return pages == 0
+               ? 0
+               : kBudgetAllocHeaderBytes +
+                     pages * sizeof(FilterBlockDir::Page);
+  };
+
+  size_t cur_steady = 0;
+  size_t max_peak = 0;
   size_t rem = add_blocks;
-  size_t new_pages = dir.pages.size();
+  size_t pages_count = dir.pages.size();
+  size_t pages_cap = dir.pages.capacity();
+
   if (!dir.pages.empty() &&
       dir.pages.back().size() < FilterBlockDir::kPageBlocks) {
     const size_t tail_size = dir.pages.back().size();
-    const size_t tail_cap = dir.pages.back().capacity();
+    size_t tail_cap = dir.pages.back().capacity();
     const size_t fit =
         std::min(rem, FilterBlockDir::kPageBlocks - tail_size);
-    const size_t new_tail_size = tail_size + fit;
-    if (new_tail_size > tail_cap) {
-      size_t new_cap = std::max<size_t>(1, tail_cap);
-      while (new_cap < new_tail_size) {
-        new_cap = std::min(FilterBlockDir::kPageBlocks, new_cap * 2);
-      }
-      const size_t old_bytes =
-          tail_cap == 0 ? 0
-                        : kBudgetAllocHeaderBytes +
-                              tail_cap * sizeof(FilterBlock);
-      const size_t new_bytes =
-          kBudgetAllocHeaderBytes + new_cap * sizeof(FilterBlock);
-      delta += new_bytes - old_bytes;
+    const size_t target_size = tail_size + fit;
+    while (tail_cap < target_size) {
+      const size_t next_cap =
+          tail_cap == 0 ? 1
+                        : std::min(FilterBlockDir::kPageBlocks, tail_cap * 2);
+      const size_t next_bytes = block_alloc(next_cap);
+      max_peak = std::max(max_peak, cur_steady + next_bytes);
+      cur_steady += next_bytes - block_alloc(tail_cap);
+      tail_cap = next_cap;
     }
     rem -= fit;
   }
+
   while (rem > 0) {
     const size_t batch = std::min(rem, FilterBlockDir::kPageBlocks);
-    ++new_pages;
+    // FilterBlockDir::emplace_back() allocates a 1-slot Page first, moves it
+    // into pages (potentially growing pages), then appends the remaining slots.
+    const size_t one_slot_bytes = block_alloc(1);
+    cur_steady += one_slot_bytes;
+    max_peak = std::max(max_peak, cur_steady);
+    ++pages_count;
+    if (pages_count > pages_cap) {
+      const size_t next_p_cap = pages_cap == 0 ? 1 : pages_cap * 2;
+      const size_t next_p_bytes = page_alloc(next_p_cap);
+      max_peak = std::max(max_peak, cur_steady + next_p_bytes);
+      cur_steady += next_p_bytes - page_alloc(pages_cap);
+      pages_cap = next_p_cap;
+    }
     size_t cap = 1;
     while (cap < batch) {
-      cap = std::min(FilterBlockDir::kPageBlocks, cap * 2);
+      const size_t next_cap =
+          std::min(FilterBlockDir::kPageBlocks, cap * 2);
+      const size_t next_bytes = block_alloc(next_cap);
+      max_peak = std::max(max_peak, cur_steady + next_bytes);
+      cur_steady += next_bytes - block_alloc(cap);
+      cap = next_cap;
     }
-    delta += kBudgetAllocHeaderBytes + cap * sizeof(FilterBlock);
     rem -= batch;
   }
-  const size_t cur_pages_cap = dir.pages.capacity();
-  if (new_pages > cur_pages_cap) {
-    size_t new_p_cap = std::max<size_t>(1, cur_pages_cap);
-    while (new_p_cap < new_pages) {
-      new_p_cap *= 2;
-    }
-    const size_t old_p_bytes =
-        cur_pages_cap == 0
-            ? 0
-            : kBudgetAllocHeaderBytes +
-                  cur_pages_cap * sizeof(FilterBlockDir::Page);
-    const size_t new_p_bytes =
-        kBudgetAllocHeaderBytes + new_p_cap * sizeof(FilterBlockDir::Page);
-    delta += new_p_bytes - old_p_bytes;
-  }
-  return delta;
+
+  return {cur_steady, max_peak};
 }
 
 // Commits one completed chunk buffered in chunk_bits[0..chunk_words-1] into
 // source->filter_blocks using the candidate representation with minimum
-// incremental budgeted memory cost.
+// incremental budgeted memory cost (subject to transient peak admission).
 void CommitChunkFilter(MergedProviderIndexHolder::Source *source,
                        size_t chunk_begin, size_t chunk_len,
                        const uint64_t *chunk_bits, size_t kept_count,
-                       size_t first_kept, size_t last_kept,
+                       size_t run_count, size_t first_kept, size_t last_kept,
                        size_t source_kept_after) {
   if (kept_count == 0) {
     return;
@@ -359,16 +439,23 @@ void CommitChunkFilter(MergedProviderIndexHolder::Source *source,
   const size_t chunk_words =
       chunk_len / kBitsPerWord + (chunk_len % kBitsPerWord != 0);
 
-  auto dir_cost = [&](size_t add_blocks) -> size_t {
+  const DirGrowthBytes dir_1 = ComputeDirGrowth(dir, 1);
+  auto dir_steady_cost = [&](const DirGrowthBytes &g,
+                             size_t add_blocks) -> size_t {
     if (add_blocks == 0) return 0;
-    return std::max(IncrementalDirBytes(dir, add_blocks),
-                    add_blocks * sizeof(FilterBlock));
+    return std::max(g.steady, add_blocks * sizeof(FilterBlock));
   };
 
   constexpr size_t kNoCandidate = std::numeric_limits<size_t>::max();
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t pool_cap = pool.capacity();
+  const size_t pool_used = pool.used();
+  const size_t available =
+      pool_cap == 0 ? kNoCandidate
+                    : (pool_cap > pool_used ? pool_cap - pool_used : 0);
 
   // 1. kAllKept candidate (single contiguous kept run [run_begin, run_end)).
-  const bool is_single_run = kept_count == (last_kept - first_kept + 1);
+  const bool is_single_run = run_count == 1;
   const size_t run_begin = chunk_begin + first_kept;
   const size_t run_end = chunk_begin + last_kept + 1;
   const bool can_merge_all_kept =
@@ -376,19 +463,38 @@ void CommitChunkFilter(MergedProviderIndexHolder::Source *source,
       dir.back().kind == FilterBlockKind::kAllKept &&
       dir.back().end_ordinal == run_begin;
   size_t all_kept_cost = kNoCandidate;
+  size_t all_kept_peak = kNoCandidate;
   if (is_single_run) {
     if (can_merge_all_kept) {
       all_kept_cost = 0;
+      all_kept_peak = 0;
     } else {
       // A run ending before chunk_end closes the tail and cannot coalesce with
       // subsequent sparse chunks, so account for one extra directory slot when
       // comparing against an open sparse tail page.
       all_kept_cost =
-          dir_cost(1) + (run_end < chunk_end ? sizeof(FilterBlock) : 0);
+          dir_steady_cost(dir_1, 1) +
+          (run_end < chunk_end ? sizeof(FilterBlock) : 0);
+      all_kept_peak = dir_1.peak;
     }
   }
 
-  // 2. kKeptSparse candidate (reusing an open sparse tail page when eligible).
+  // 2. kRunSparse candidate (multi-run packed uint16_t [start, end_inc] pairs).
+  // Only consider when at least one run has length >= 2 (otherwise every point
+  // is isolated and 2 B/item kKeptSparse16 is strictly tighter and stays open
+  // for cross-chunk coalescing).
+  const size_t run_words = (run_count + 1) / 2;
+  const size_t run_payload_bytes =
+      kBudgetAllocHeaderBytes + run_words * sizeof(uint64_t);
+  size_t run_sparse_cost = kNoCandidate;
+  size_t run_sparse_peak = kNoCandidate;
+  if (run_count >= 2 && kept_count > run_count) {
+    run_sparse_cost = run_payload_bytes + dir_steady_cost(dir_1, 1) +
+                      (run_end < chunk_end ? sizeof(FilterBlock) : 0);
+    run_sparse_peak = std::max(dir_1.peak, dir_1.steady + run_payload_bytes);
+  }
+
+  // 3. kKeptSparse candidate (reusing an open sparse tail page when eligible).
   size_t tail_absorb = 0;
   bool tail_upgrade = false;
   size_t tail_target_words = 0;
@@ -443,6 +549,7 @@ void CommitChunkFilter(MergedProviderIndexHolder::Source *source,
   const size_t rem_kept = kept_count - tail_absorb;
   const size_t new_sparse_pages =
       (rem_kept + kKeptSparse16Max - 1) / kKeptSparse16Max;
+  const DirGrowthBytes dir_sparse = ComputeDirGrowth(dir, new_sparse_pages);
   size_t new_sparse_bytes = 0;
   if (rem_kept > 0) {
     const size_t full_pages = rem_kept / kKeptSparse16Max;
@@ -458,39 +565,75 @@ void CommitChunkFilter(MergedProviderIndexHolder::Source *source,
     }
   }
   const size_t kept_sparse_cost =
-      tail_delta + new_sparse_bytes + dir_cost(new_sparse_pages);
+      tail_delta + new_sparse_bytes +
+      dir_steady_cost(dir_sparse, new_sparse_pages);
+  // Both UpgradeSparse16 and GrowSparseBuffer free the old tail buffer before
+  // allocating the grown buffer, so tail growth peak equals tail_delta.
+  const size_t kept_sparse_peak =
+      tail_delta +
+      std::max(dir_sparse.peak, dir_sparse.steady + new_sparse_bytes);
 
-  // 3. kFilteredSparse candidate (packed uint16_t filtered offsets).
+  // 4. kFilteredSparse candidate (packed uint16_t filtered offsets).
   const size_t flt_words =
       KeptSparseWordsForCount(FilterBlockKind::kKeptSparse16, filtered_count);
+  const size_t flt_payload_bytes =
+      kBudgetAllocHeaderBytes + flt_words * sizeof(uint64_t);
   const size_t filtered_sparse_cost =
+      filtered_count > 0 ? flt_payload_bytes + dir_steady_cost(dir_1, 1)
+                         : kNoCandidate;
+  const size_t filtered_sparse_peak =
       filtered_count > 0
-          ? kBudgetAllocHeaderBytes + flt_words * sizeof(uint64_t) + dir_cost(1)
+          ? std::max(dir_1.peak, dir_1.steady + flt_payload_bytes)
           : kNoCandidate;
 
-  // 4. kBitmap candidate (trimmed to [first_word .. last_word]).
-  const size_t bitmap_cost =
-      kBudgetAllocHeaderBytes + span_words * sizeof(uint64_t) + dir_cost(1);
+  // 5. kBitmap candidate (trimmed to [first_word .. last_word]).
+  const size_t bitmap_payload_bytes =
+      kBudgetAllocHeaderBytes + span_words * sizeof(uint64_t);
+  const size_t bitmap_cost = bitmap_payload_bytes + dir_steady_cost(dir_1, 1);
+  const size_t bitmap_peak =
+      std::max(dir_1.peak, dir_1.steady + bitmap_payload_bytes);
 
   enum class Choice : uint8_t {
     kAllKept,
+    kRunSparse,
     kKeptSparse,
     kFilteredSparse,
     kBitmap,
   };
+  struct Candidate {
+    Choice choice;
+    size_t cost;
+    size_t peak;
+  };
+  const Candidate candidates[] = {
+      {Choice::kAllKept, all_kept_cost, all_kept_peak},
+      {Choice::kKeptSparse, kept_sparse_cost, kept_sparse_peak},
+      {Choice::kFilteredSparse, filtered_sparse_cost, filtered_sparse_peak},
+      {Choice::kRunSparse, run_sparse_cost, run_sparse_peak},
+      {Choice::kBitmap, bitmap_cost, bitmap_peak},
+  };
   Choice best = Choice::kBitmap;
-  size_t best_cost = bitmap_cost;
-  if (filtered_sparse_cost <= best_cost) {
-    best = Choice::kFilteredSparse;
-    best_cost = filtered_sparse_cost;
+  size_t best_cost = kNoCandidate;
+  bool found_admissible = false;
+  for (const auto &c : candidates) {
+    if (c.cost == kNoCandidate) continue;
+    if (c.peak <= available) {
+      if (!found_admissible || c.cost < best_cost) {
+        best = c.choice;
+        best_cost = c.cost;
+        found_admissible = true;
+      }
+    }
   }
-  if (kept_sparse_cost <= best_cost) {
-    best = Choice::kKeptSparse;
-    best_cost = kept_sparse_cost;
-  }
-  if (all_kept_cost <= best_cost) {
-    best = Choice::kAllKept;
-    best_cost = all_kept_cost;
+  if (!found_admissible) {
+    size_t best_peak = kNoCandidate;
+    for (const auto &c : candidates) {
+      if (c.cost == kNoCandidate) continue;
+      if (c.peak < best_peak) {
+        best = c.choice;
+        best_peak = c.peak;
+      }
+    }
   }
 
   switch (best) {
@@ -507,6 +650,75 @@ void CommitChunkFilter(MergedProviderIndexHolder::Source *source,
       }
       return;
     }
+    case Choice::kRunSparse: {
+      auto &runs = dir.emplace_back();
+      runs.kind = FilterBlockKind::kRunSparse;
+      runs.begin_ordinal = run_begin;
+      runs.end_ordinal = run_end;
+      runs.cumulative_kept = source_kept_after;
+      runs.data.reserve(run_words);
+      bool in_run = false;
+      uint16_t cur_start = 0;
+      uint16_t cur_end = 0;
+      for (size_t w = first_word; w <= last_word; ++w) {
+        uint64_t bits = chunk_bits[w];
+        if (bits == 0) {
+          if (in_run) {
+            PushRun(&runs, cur_start, cur_end);
+            in_run = false;
+          }
+          continue;
+        }
+        if (bits == ~uint64_t{0}) {
+          const uint16_t w_start =
+              static_cast<uint16_t>(w * kBitsPerWord - first_kept);
+          const uint16_t w_end =
+              static_cast<uint16_t>((w + 1) * kBitsPerWord - 1 - first_kept);
+          if (in_run && w_start == cur_end + 1) {
+            cur_end = w_end;
+          } else {
+            if (in_run) {
+              PushRun(&runs, cur_start, cur_end);
+            }
+            cur_start = w_start;
+            cur_end = w_end;
+            in_run = true;
+          }
+          continue;
+        }
+        while (bits != 0) {
+          const size_t tz = ailego_ctz64(bits);
+          const uint64_t shifted = bits >> tz;
+          const uint64_t inv = ~shifted;
+          const size_t ones = (inv == 0)
+                                  ? (kBitsPerWord - tz)
+                                  : static_cast<size_t>(ailego_ctz64(inv));
+          const uint16_t seg_start =
+              static_cast<uint16_t>(w * kBitsPerWord + tz - first_kept);
+          const uint16_t seg_end =
+              static_cast<uint16_t>(seg_start + ones - 1);
+          if (in_run && seg_start == cur_end + 1) {
+            cur_end = seg_end;
+          } else {
+            if (in_run) {
+              PushRun(&runs, cur_start, cur_end);
+            }
+            cur_start = seg_start;
+            cur_end = seg_end;
+            in_run = true;
+          }
+          if (tz + ones >= kBitsPerWord) {
+            bits = 0;
+          } else {
+            bits &= ~(((uint64_t{1} << ones) - 1) << tz);
+          }
+        }
+      }
+      if (in_run) {
+        PushRun(&runs, cur_start, cur_end);
+      }
+      return;
+    }
     case Choice::kKeptSparse: {
       size_t running_kept = source_kept_after - kept_count;
       size_t tail_left = tail_absorb;
@@ -516,7 +728,7 @@ void CommitChunkFilter(MergedProviderIndexHolder::Source *source,
           UpgradeSparse16(&back, source->wide_ordinals,
                           back.count + tail_absorb);
         } else if (tail_target_words > back.data.capacity()) {
-          back.data.reserve(tail_target_words);
+          GrowSparseBuffer(&back.data, tail_target_words);
         }
       }
       size_t page_rem = 0;
@@ -851,6 +1063,17 @@ struct MergedProviderIndexHolder::OrdinalMap {
                      ? blk->begin_ordinal + local
                      : source.iterated_count;
         }
+        case FilterBlockKind::kRunSparse: {
+          for (size_t i = 0; i < blk->count; ++i) {
+            const auto run = RunAt(*blk, i);
+            const size_t len = run.len();
+            if (local_rank < len) {
+              return blk->begin_ordinal + run.start + local_rank;
+            }
+            local_rank -= len;
+          }
+          return source.iterated_count;
+        }
         case FilterBlockKind::kBitmap: {
           for (size_t word = 0; word < blk->data.size(); ++word) {
             uint64_t bits = blk->data[word];
@@ -917,6 +1140,26 @@ struct MergedProviderIndexHolder::OrdinalMap {
                    FilteredSparseLocalOrdinalAt(blk, local_lo, rank);
           }
           rank -= avail;
+          break;
+        }
+        case FilterBlockKind::kRunSparse: {
+          const size_t local_lo = overlap_begin - blk.begin_ordinal;
+          const size_t local_hi = overlap_end - blk.begin_ordinal;
+          for (size_t i = RunLowerBound(blk, static_cast<uint16_t>(local_lo));
+               i < blk.count; ++i) {
+            const auto run = RunAt(blk, i);
+            if (run.start >= local_hi) {
+              break;
+            }
+            const size_t r_lo = std::max<size_t>(local_lo, run.start);
+            const size_t r_hi =
+                std::min<size_t>(local_hi, static_cast<size_t>(run.end_inc) + 1);
+            const size_t avail = r_hi - r_lo;
+            if (rank < avail) {
+              return blk.begin_ordinal + r_lo + rank;
+            }
+            rank -= avail;
+          }
           break;
         }
         case FilterBlockKind::kBitmap: {
@@ -1148,6 +1391,21 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map) {
               }
               break;
             }
+            case FilterBlockKind::kRunSparse: {
+              for (size_t i = 0; i < block.count; ++i) {
+                const auto run = RunAt(block, i);
+                for (size_t loc = run.start; loc <= run.end_inc; ++loc) {
+                  const size_t ordinal = block.begin_ordinal + loc;
+                  if (ordinal >= source.iterated_count ||
+                      map.keys.size() >= total_keys) {
+                    return IndexError_Mismatch;
+                  }
+                  map.keys.push_back(source.first_key + ordinal);
+                  ++pushed;
+                }
+              }
+              break;
+            }
             case FilterBlockKind::kBitmap:
               for (size_t word = 0; word < block.data.size(); ++word) {
                 uint64_t bits = block.data[word];
@@ -1235,6 +1493,30 @@ int MergedProviderIndexHolder::build_ordinal_map(OrdinalMap &map) {
                 ++item_pos;
               }
               running_kept += (overlap_end - overlap_begin) - group_filtered;
+              break;
+            }
+            case FilterBlockKind::kRunSparse: {
+              const size_t local_lo = overlap_begin - block.begin_ordinal;
+              const size_t local_hi = overlap_end - block.begin_ordinal;
+              while (item_pos < block.count) {
+                const auto run = RunAt(block, item_pos);
+                if (static_cast<size_t>(run.end_inc) + 1 <= local_lo) {
+                  ++item_pos;
+                  continue;
+                }
+                if (run.start >= local_hi) {
+                  break;
+                }
+                const size_t r_lo = std::max<size_t>(local_lo, run.start);
+                const size_t r_hi = std::min<size_t>(
+                    local_hi, static_cast<size_t>(run.end_inc) + 1);
+                running_kept += r_hi - r_lo;
+                if (static_cast<size_t>(run.end_inc) + 1 <= local_hi) {
+                  ++item_pos;
+                } else {
+                  break;
+                }
+              }
               break;
             }
             case FilterBlockKind::kBitmap: {
@@ -1598,8 +1880,10 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
     size_t source_kept = 0;
     size_t chunk_begin = 0;
     size_t chunk_kept = 0;
+    size_t chunk_runs = 0;
     size_t chunk_first_kept = 0;
     size_t chunk_last_kept = 0;
+    bool prev_kept = false;
 
     auto iter = provider->create_iterator();
     if (!iter) {
@@ -1656,7 +1940,11 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
           }
           chunk_last_kept = local_ordinal;
           ++chunk_kept;
+          if (!prev_kept) {
+            ++chunk_runs;
+          }
         }
+        prev_kept = keep_item;
       }
       if (keep_item) {
         if (!data_validated) {
@@ -1693,10 +1981,12 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
       }
       if (has_filter_ && ordinal - chunk_begin + 1 == kFilterChunkOrdinals) {
         CommitChunkFilter(&source, chunk_begin, kFilterChunkOrdinals,
-                          chunk_bits, chunk_kept, chunk_first_kept,
+                          chunk_bits, chunk_kept, chunk_runs, chunk_first_kept,
                           chunk_last_kept, source_kept);
         chunk_begin = ordinal + 1;
         chunk_kept = 0;
+        chunk_runs = 0;
+        prev_kept = false;
       }
     }
     if (iter->status() != 0) {
@@ -1705,8 +1995,8 @@ int MergedProviderIndexHolder::init(const IndexFilter &filter,
     }
     if (has_filter_ && ordinal > chunk_begin) {
       CommitChunkFilter(&source, chunk_begin, ordinal - chunk_begin, chunk_bits,
-                        chunk_kept, chunk_first_kept, chunk_last_kept,
-                        source_kept);
+                        chunk_kept, chunk_runs, chunk_first_kept,
+                        chunk_last_kept, source_kept);
     }
     source.iterated_count = ordinal;
     source.output_end = count_;
@@ -1880,6 +2170,11 @@ bool MergedProviderIndexHolder::keep(size_t source_index,
       const uint16_t local = static_cast<uint16_t>(ordinal - blk.begin_ordinal);
       const size_t pos = PackedU16LowerBound(blk, local);
       return !(pos < blk.count && PackedU16At(blk, pos) == local);
+    }
+    case FilterBlockKind::kRunSparse: {
+      const uint16_t local = static_cast<uint16_t>(ordinal - blk.begin_ordinal);
+      const size_t pos = RunLowerBound(blk, local);
+      return pos < blk.count && RunAt(blk, pos).start <= local;
     }
     case FilterBlockKind::kBitmap: {
       const size_t local = ordinal - blk.begin_ordinal;

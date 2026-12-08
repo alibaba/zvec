@@ -2205,7 +2205,7 @@ TEST(MergedProviderIndexHolderTest,
   //    three dense tail kinds. Verify EVERY kept row with both OrdinalReader
   //    (with and without group table) and Iterator.
   constexpr size_t kPartialTotal = 5 * 16384 + 5000;
-  for (int tail_mode : {0, 1, 2}) {
+  for (int tail_mode : {0, 1, 2, 3}) {
     SCOPED_TRACE(tail_mode);
     auto keep_pred = [tail_mode](uint64_t k) -> bool {
       const size_t chunk = k / 16384;
@@ -2213,13 +2213,12 @@ TEST(MergedProviderIndexHolderTest,
       if (chunk == 0) return loc < 100 && (loc % 10) == 0;  // kKeptSparse16
       if (chunk == 1) return true;                          // kAllKept
       if (chunk == 2) {
-        // Starts merged into chunk 1's kAllKept, splits at loc 300 into
-        // kFilteredSparse with 50 dropped rows.
+        // Two contiguous runs [0, 300) and [350, 16384) select kRunSparse
+        // (8 B payload) and exercise runs crossing 256-ordinal group 1.
         return !(loc >= 300 && loc < 350);
       }
       if (chunk == 3) {
-        // Scattered drops every 50 rows force kFilteredSparse -> kBitmap at
-        // drop #129.
+        // 150 scattered drops (151 runs) select kFilteredSparse (304 B).
         return !(loc < 7500 && (loc % 50) == 49);
       }
       if (chunk == 4) {
@@ -2231,7 +2230,9 @@ TEST(MergedProviderIndexHolderTest,
       // Partial chunk 5 (5,000 rows):
       if (tail_mode == 0) return true;  // partial kAllKept
       if (tail_mode == 1) return !(loc < 1500 && (loc % 50) == 49);  // partial kFilteredSparse
-      return (loc % 2) == 0;  // partial kBitmap
+      if (tail_mode == 2) return (loc % 2) == 0;  // partial kBitmap
+      // Multiple runs inside the same 256-row group + crossing 64-bit words.
+      return loc >= 70 && ((loc - 70) % 100) < 55;  // partial kRunSparse
     };
 
     std::vector<uint64_t> expected;
@@ -2344,18 +2345,33 @@ TEST(MergedProviderIndexHolderTest,
          16384u,
          800u,
          [](uint64_t k) { return k < 257u; }},
-        // Gapped 257-row kept prefix selects word-trimmed kBitmap [0, 320)
-        // (40 B payload) under 800 B.
-        {"gapped_prefix_257_trimmed_bitmap",
+        // Gapped 257-row kept prefix selects kRunSparse (2 runs = 8 B payload)
+        // under 800 B.
+        {"gapped_prefix_257_two_runs",
          16384u,
          800u,
          [](uint64_t k) { return k < 256u || k == 257u; }},
-        // Oscillating 257 kept / 129 dropped cycles selects one kBitmap
-        // (2,048 B payload) under 2,700 B.
-        {"oscillating_chunk_single_bitmap",
+        // Oscillating 257 kept / 129 dropped cycles selects kRunSparse (43 runs
+        // = 176 B payload) under 1,000 B.
+        {"oscillating_chunk_run_sparse",
          16384u,
-         2700u,
+         1000u,
          [](uint64_t k) { return (k % 386u) < 257u; }},
+        // Two contiguous runs per 16K chunk across 4 chunks (65,536 rows)
+        // selects 4 kRunSparse blocks (8 B payload/chunk) under 1,200 B.
+        {"two_runs_per_chunk_64k",
+         65536u,
+         1200u,
+         [](uint64_t k) {
+           const uint64_t loc = k % 16384u;
+           return loc < 4096u || loc >= 12288u;
+         }},
+        // Eight runs per 16K chunk across 16 chunks (262,144 rows) selects 16
+        // kRunSparse blocks (32 B payload/chunk) under 2,500 B.
+        {"eight_runs_per_chunk_16_chunks",
+         262144u,
+         2500u,
+         [](uint64_t k) { return ((k % 16384u) % 2048u) < 1024u; }},
         // Every 258th row dropped (63 drops/chunk) across 16 chunks (262,144
         // rows) selects 16 kFilteredSparse blocks (~3.6 KB total) under 4,500 B.
         {"periodic_drop_every_258_16_chunks",

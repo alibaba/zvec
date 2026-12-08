@@ -65,7 +65,8 @@ class MergedProviderIndexHolder final : public IndexHolder,
         kKeptSparse64 = 2,    // uint64_t global ordinals (1/word)
         kAllKept = 3,         // [begin_ordinal, end_ordinal) all kept (0 B)
         kFilteredSparse = 4,  // [begin_ordinal, end_ordinal); packed uint16_t filtered offsets
-        kBitmap = 5,          // [begin_ordinal, end_ordinal); bitmap words (1 = kept)
+        kBitmap = 5,          // [begin_ordinal, end_ordinal); word-trimmed bitmap (1 = kept)
+        kRunSparse = 6,       // [begin_ordinal, end_ordinal); packed (uint16_t start, end_inc) runs
       };
 
       size_t begin_ordinal{0};
