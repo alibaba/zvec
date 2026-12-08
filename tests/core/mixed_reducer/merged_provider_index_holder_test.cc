@@ -18,22 +18,68 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <new>
 #include <utility>
 #include <vector>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/common/pq_training_samples.h>
 #include <turbo/quantizer/fp32_quantizer/fp32_quantizer.h>
 #include <zvec/ailego/container/vector.h>
+#include <zvec/ailego/internal/platform.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
 #include "mixed_reducer/mixed_reducer_params.h"
 #include "mixed_reducer/mixed_streamer_reducer.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
 
+namespace {
+thread_local bool g_track_pool_peak = false;
+thread_local size_t g_tracked_pool_peak = 0;
+
+void *AllocAlignedForTest(std::size_t size, std::align_val_t al) noexcept {
+  if (g_track_pool_peak) {
+    const size_t used = zvec::ailego::MemoryLimitPool::get_instance().used();
+    if (used > g_tracked_pool_peak) {
+      g_tracked_pool_peak = used;
+    }
+  }
+  const size_t align = std::max(static_cast<size_t>(al), sizeof(void *));
+  return ailego_aligned_malloc(std::max<size_t>(size, 1), align);
+}
+}  // namespace
+
+void *operator new(std::size_t size, std::align_val_t al) {
+  void *ptr = AllocAlignedForTest(size, al);
+  if (!ptr) throw std::bad_alloc();
+  return ptr;
+}
+
+void *operator new(std::size_t size, std::align_val_t al,
+                   const std::nothrow_t &) noexcept {
+  return AllocAlignedForTest(size, al);
+}
+
+void operator delete(void *ptr, std::align_val_t) noexcept {
+  ailego_aligned_free(ptr);
+}
+
+void operator delete(void *ptr, std::align_val_t,
+                     const std::nothrow_t &) noexcept {
+  ailego_aligned_free(ptr);
+}
+
+void operator delete(void *ptr, std::size_t, std::align_val_t) noexcept {
+  ailego_aligned_free(ptr);
+}
+
 namespace zvec {
 namespace core {
 namespace testing {
 int &merged_iterator_create_failures();
+using CommitChunkObserver = void (*)(bool before, size_t estimated_peak,
+                                     size_t estimated_steady,
+                                     uint8_t chosen_choice);
+CommitChunkObserver &commit_chunk_observer();
 }  // namespace testing
 namespace {
 
@@ -2472,6 +2518,573 @@ TEST(MergedProviderIndexHolderTest,
       IndexFilter filter;
       filter.set([](uint64_t k) { return (k % 2u) != 0u; });
       EXPECT_EQ(IndexError_NoMemory, holder.init(filter));
+    }
+  }
+}
+
+TEST(MergedProviderIndexHolderTest,
+     CommitPeakMatchesObservedPoolPeakByteForByte) {
+  class SimpleRangeProvider final : public IndexProvider {
+   public:
+    explicit SimpleRangeProvider(size_t count) : count_(count) {}
+    class Iter final : public IndexProvider::Iterator {
+     public:
+      explicit Iter(size_t count) : count_(count) {}
+      const void *data() const override {
+        buf_[0] = static_cast<float>(pos_ + 1);
+        buf_[1] = static_cast<float>((pos_ % 97) + 1);
+        return buf_;
+      }
+      bool is_valid() const override {
+        return pos_ < count_;
+      }
+      uint64_t key() const override {
+        return static_cast<uint64_t>(pos_);
+      }
+      void next() override {
+        ++pos_;
+      }
+
+     private:
+      size_t count_{0};
+      size_t pos_{0};
+      mutable float buf_[kDimension]{};
+    };
+    IndexProvider::Iterator::Pointer create_iterator() override {
+      return std::make_unique<Iter>(count_);
+    }
+    size_t count() const override {
+      return count_;
+    }
+    size_t dimension() const override {
+      return kDimension;
+    }
+    IndexMeta::DataType data_type() const override {
+      return IndexMeta::DataType::DT_FP32;
+    }
+    size_t element_size() const override {
+      return sizeof(float) * kDimension;
+    }
+    const void *get_vector(uint64_t key) const override {
+      if (key >= count_) return nullptr;
+      vec_[0] = static_cast<float>(key + 1);
+      vec_[1] = static_cast<float>((key % 97) + 1);
+      return vec_;
+    }
+    int get_vector(uint64_t, IndexStorage::MemoryBlock &) const override {
+      return IndexError_NotImplemented;
+    }
+    const std::string &owner_class() const override {
+      static const std::string kName = "SimpleRangeProvider";
+      return kName;
+    }
+
+   private:
+    size_t count_{0};
+    mutable float vec_[kDimension]{};
+  };
+
+  struct CommitEvent {
+    size_t est_peak{0};
+    size_t actual_peak{0};
+    size_t est_steady{0};
+    size_t actual_steady{0};
+    uint8_t choice{0};
+  };
+  struct PeakRecorder {
+    size_t entry_used{0};
+    std::vector<CommitEvent> events{};
+  };
+  static thread_local PeakRecorder *s_recorder = nullptr;
+  auto observer = [](bool before, size_t estimated_peak,
+                     size_t estimated_steady, uint8_t chosen_choice) {
+    auto *rec = s_recorder;
+    if (!rec) return;
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    if (before) {
+      rec->entry_used = pool.used();
+      g_tracked_pool_peak = rec->entry_used;
+      g_track_pool_peak = true;
+    } else {
+      g_track_pool_peak = false;
+      const size_t exit_used = pool.used();
+      const size_t actual_peak =
+          g_tracked_pool_peak > rec->entry_used
+              ? g_tracked_pool_peak - rec->entry_used
+              : 0;
+      const size_t actual_steady =
+          exit_used > rec->entry_used ? exit_used - rec->entry_used : 0;
+      rec->events.push_back(CommitEvent{estimated_peak, actual_peak,
+                                        estimated_steady, actual_steady,
+                                        chosen_choice});
+    }
+  };
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  struct RestoreGuard {
+    size_t cap;
+    ~RestoreGuard() {
+      g_track_pool_peak = false;
+      testing::commit_chunk_observer() = nullptr;
+      s_recorder = nullptr;
+      (void)ailego::MemoryLimitPool::get_instance().init(cap);
+    }
+  } guard{previous_capacity};
+
+  PeakRecorder recorder;
+  s_recorder = &recorder;
+  testing::commit_chunk_observer() = observer;
+
+  auto run_and_verify_peaks = [&](const char *tag, size_t total,
+                                  const std::function<bool(uint64_t)> &keep,
+                                  size_t budget_limit) {
+    SCOPED_TRACE(tag);
+    recorder.events.clear();
+    auto lifetime = std::make_shared<ProviderLifetimeStats>();
+    auto owner = std::make_shared<TestStreamer>(
+        [total](size_t) -> IndexProvider::Pointer {
+          return std::make_shared<SimpleRangeProvider>(total);
+        },
+        lifetime);
+    ailego::MemoryReservation filler;
+    if (budget_limit > 0) {
+      ASSERT_GT(pool.capacity(), pool.used() + budget_limit);
+      ASSERT_NO_THROW(
+          filler.add(pool.capacity() - pool.used() - budget_limit));
+    }
+    MergedProviderIndexHolder holder(
+        IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+        {MakeSource(owner)}, {}, /*prefer_ordinal_reads=*/true);
+    IndexFilter filter;
+    filter.set([&](uint64_t k) { return !keep(k); });
+    ASSERT_EQ(0, holder.init(filter));
+    ASSERT_FALSE(recorder.events.empty());
+    for (size_t i = 0; i < recorder.events.size(); ++i) {
+      const auto &ev = recorder.events[i];
+      EXPECT_EQ(ev.est_peak, ev.actual_peak)
+          << tag << " chunk=" << i << " choice=" << static_cast<int>(ev.choice);
+      EXPECT_EQ(ev.est_steady, ev.actual_steady)
+          << tag << " chunk=" << i << " choice=" << static_cast<int>(ev.choice);
+    }
+  };
+
+  // 0. Directly verify FilterBlockDir::emplace_back() follows the shared
+  //    explicit capacity plan (1 -> 2 -> 4 -> 8 in-page; 1 -> 2 -> 4 -> 8 ->
+  //    16 -> 32 -> 64 top-level) independent of the host STL's implicit growth.
+  {
+    MergedProviderIndexHolder::Source::FilterBlockDir dir;
+    const size_t expected_in_page_caps[] = {1, 2, 4, 4, 8, 8, 8, 8};
+    for (size_t i = 0; i < 8u; ++i) {
+      (void)dir.emplace_back();
+      EXPECT_EQ(1u, dir.pages.size());
+      EXPECT_EQ(1u, dir.pages.capacity());
+      EXPECT_EQ(expected_in_page_caps[i], dir.pages.back().capacity())
+          << "slot=" << i;
+    }
+    for (size_t blk = 8u; blk < 257u; ++blk) {
+      (void)dir.emplace_back();
+      const size_t expected_pages = blk / 8u + 1u;
+      size_t expected_pages_cap = 1u;
+      while (expected_pages_cap < expected_pages) {
+        expected_pages_cap =
+            MergedProviderIndexHolder::Source::FilterBlockDir::NextPagesCapacity(
+                expected_pages_cap);
+      }
+      EXPECT_EQ(expected_pages, dir.pages.size()) << "blk=" << blk;
+      EXPECT_EQ(expected_pages_cap, dir.pages.capacity()) << "blk=" << blk;
+      EXPECT_EQ(expected_in_page_caps[blk % 8u], dir.pages.back().capacity())
+          << "blk=" << blk;
+    }
+  }
+
+  // 1. Intra-page growth (1 -> 2 -> 4 -> 8 -> new page) across mixed block
+  //    kinds: kAllKept, kRunSparse, kFilteredSparse, kBitmap, kKeptSparse.
+  run_and_verify_peaks(
+      "intra_page_growth_mixed_kinds", 10u * 16384u,
+      [](uint64_t k) {
+        const size_t c = k / 16384u;
+        const size_t loc = k % 16384u;
+        if (c == 0) return loc >= 16320u;                   // kAllKept (cap 0->1)
+        if (c == 1) return loc < 1000u || loc >= 15000u;    // kRunSparse (1->2)
+        if (c == 2) return loc != 500u && loc != 1000u;     // kFilteredSparse (2->4)
+        if (c == 3) return (loc % 2u) == 0u;                // kBitmap (slot 4)
+        if (c == 4) return loc >= 16320u;                   // kAllKept (4->8)
+        if (c == 5) return loc < 500u || loc >= 15500u;     // kRunSparse (slot 6)
+        if (c == 6) return loc != 100u;                     // kFilteredSparse (slot 7)
+        if (c == 7) return (loc % 2u) == 1u;                // kBitmap (slot 8)
+        if (c == 8) return loc < 600u && (loc % 2u) == 0u;  // page 1 (cap 1->2)
+        return loc >= 16320u;                               // page 1 slot 2
+      },
+      /*budget_limit=*/0);
+  ASSERT_EQ(10u, recorder.events.size());
+
+  // 2. Tail-page growth (GrowSparseBuffer) + tail-page upgrade
+  //    (UpgradeSparse16: kKeptSparse16 -> kKeptSparse32) + multi-page spill
+  //    after tail absorption.
+  run_and_verify_peaks(
+      "tail_growth_upgrade_and_multipage_spill", 10u * 16384u,
+      [](uint64_t k) {
+        const size_t c = k / 16384u;
+        const size_t loc = k % 16384u;
+        if (c < 4) return loc < 8u && (loc % 2u) == 0u;    // 4 items/chunk -> grows 1->2->4 words
+        if (c == 4) return loc == 16380u;                   // > 65535 span -> UpgradeSparse16
+        if (c == 5) return loc < 200u && (loc % 2u) == 0u;  // 100 items -> grows kKeptSparse32
+        if (c == 6) {
+          // 280 isolated items: absorbs remaining 11 items into kKeptSparse32
+          // tail page (up to 128), then spills into 2 new kKeptSparse16 pages
+          // (256 + 13) with interleaved dir.emplace_back() + reserve().
+          return (loc % 58u) == 0u && (loc / 58u) < 280u;
+        }
+        return loc == 10u;
+      },
+      /*budget_limit=*/0);
+  ASSERT_EQ(10u, recorder.events.size());
+
+  // 3. Top-level directory 32 -> 64 doubling during multi-page interleaved
+  //    kKeptSparse write: 255 kAllKept chunks (filling 31 full pages + 7 slots
+  //    of page 31) followed by 257 isolated rows in chunk 255.
+  constexpr size_t kTopDirTotal = 256u * 16384u;
+  auto top_dir_keep = [](uint64_t k) -> bool {
+    const size_t c = k / 16384u;
+    const size_t loc = k % 16384u;
+    if (c < 255u) return loc >= 16320u;
+    return (loc % 44u) == 0u && (loc / 44u) < 257u;
+  };
+  run_and_verify_peaks("top_dir_32_to_64_multipage_sparse_ample", kTopDirTotal,
+                       top_dir_keep, /*budget_limit=*/0);
+  ASSERT_EQ(256u, recorder.events.size());
+  // Chunk 255 chose kKeptSparse (2) across page 31 -> page 32 (dir.pages 32 ->
+  // 64): Page 0 payload (536 B) + new 1-slot Page (80 B) + new 64-slot pages
+  // buffer (1,560 B) = 2,176 B exact peak!
+  EXPECT_EQ(2u, recorder.events.back().choice);
+  EXPECT_EQ(2176u, recorder.events.back().est_peak);
+  EXPECT_EQ(2176u, recorder.events.back().actual_peak);
+
+  // Repeat the exact same 256-chunk distribution, reserving the pool right
+  // before chunk 255 so only 2,170 B remain (6 B below kKeptSparse's 2,176 B
+  // true peak). The selector must skip kKeptSparse and commit kBitmap (4)
+  // within budget, still matching actual peak byte-for-byte.
+  {
+    recorder.events.clear();
+    auto lifetime = std::make_shared<ProviderLifetimeStats>();
+    auto owner = std::make_shared<TestStreamer>(
+        [kTopDirTotal](size_t) -> IndexProvider::Pointer {
+          return std::make_shared<SimpleRangeProvider>(kTopDirTotal);
+        },
+        lifetime);
+    ailego::MemoryReservation last_chunk_filler;
+    size_t chunk_seen = 0;
+    struct LastChunkSqueeze {
+      ailego::MemoryReservation *filler{nullptr};
+      size_t *seen{nullptr};
+    };
+    static thread_local LastChunkSqueeze *s_squeeze = nullptr;
+    LastChunkSqueeze sq{&last_chunk_filler, &chunk_seen};
+    s_squeeze = &sq;
+    auto squeeze_restore = [&]() { s_squeeze = nullptr; };
+
+    MergedProviderIndexHolder holder(
+        IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+        {MakeSource(owner)}, {}, /*prefer_ordinal_reads=*/true);
+    IndexFilter filter;
+    filter.set([&](uint64_t k) {
+      if (k == 255u * 16384u + 16383u) {
+        auto &p = ailego::MemoryLimitPool::get_instance();
+        const size_t avail = p.capacity() - p.used();
+        if (avail > 2170u) {
+          s_squeeze->filler->add(avail - 2170u);
+        }
+      }
+      return !top_dir_keep(k);
+    });
+    ASSERT_EQ(0, holder.init(filter));
+    squeeze_restore();
+    ASSERT_EQ(256u, recorder.events.size());
+    EXPECT_EQ(255u * 64u + 257u, holder.count());
+    // Choice 4 == kBitmap; kKeptSparse (2,176 B) was skipped under 2,170 B.
+    EXPECT_EQ(4u, recorder.events.back().choice);
+    EXPECT_LE(recorder.events.back().actual_peak, 2170u);
+    for (size_t i = 0; i < recorder.events.size(); ++i) {
+      EXPECT_EQ(recorder.events[i].est_peak, recorder.events[i].actual_peak)
+          << "chunk=" << i;
+      EXPECT_EQ(recorder.events[i].est_steady, recorder.events[i].actual_steady)
+          << "chunk=" << i;
+    }
+  }
+}
+
+TEST(MergedProviderIndexHolderTest,
+     RunSparseRankIndexThresholdAndCursorEquivalence) {
+  class OffsetRangeProvider final : public IndexProvider {
+   public:
+    OffsetRangeProvider(size_t count, float value_base)
+        : count_(count), value_base_(value_base) {}
+    class Iter final : public IndexProvider::Iterator {
+     public:
+      Iter(size_t count, float value_base)
+          : count_(count), value_base_(value_base) {}
+      const void *data() const override {
+        buf_[0] = value_base_ + static_cast<float>(pos_ + 1);
+        buf_[1] = static_cast<float>((pos_ % 97) + 1);
+        return buf_;
+      }
+      bool is_valid() const override {
+        return pos_ < count_;
+      }
+      uint64_t key() const override {
+        return static_cast<uint64_t>(pos_);
+      }
+      void next() override {
+        ++pos_;
+      }
+
+     private:
+      size_t count_{0};
+      float value_base_{0.0f};
+      size_t pos_{0};
+      mutable float buf_[kDimension]{};
+    };
+    IndexProvider::Iterator::Pointer create_iterator() override {
+      return std::make_unique<Iter>(count_, value_base_);
+    }
+    size_t count() const override {
+      return count_;
+    }
+    size_t dimension() const override {
+      return kDimension;
+    }
+    IndexMeta::DataType data_type() const override {
+      return IndexMeta::DataType::DT_FP32;
+    }
+    size_t element_size() const override {
+      return sizeof(float) * kDimension;
+    }
+    const void *get_vector(uint64_t key) const override {
+      if (key >= count_) return nullptr;
+      vec_[0] = value_base_ + static_cast<float>(key + 1);
+      vec_[1] = static_cast<float>((key % 97) + 1);
+      return vec_;
+    }
+    int get_vector(uint64_t, IndexStorage::MemoryBlock &) const override {
+      return IndexError_NotImplemented;
+    }
+    const std::string &owner_class() const override {
+      static const std::string kName = "OffsetRangeProvider";
+      return kName;
+    }
+
+   private:
+    size_t count_{0};
+    float value_base_{0.0f};
+    mutable float vec_[kDimension]{};
+  };
+
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous_capacity = pool.capacity();
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  struct RestorePoolGuard {
+    size_t cap;
+    ~RestorePoolGuard() {
+      (void)ailego::MemoryLimitPool::get_instance().init(cap);
+    }
+  } restore_pool{previous_capacity};
+
+  // 1. Small run count (<= 16 runs/chunk) does NOT allocate kept_per_group so
+  //    tight-budget small-run merges keep zero extra rank-table overhead.
+  {
+    constexpr size_t kSmallRunRows = 65536u;
+    auto lifetime = std::make_shared<ProviderLifetimeStats>();
+    auto owner = std::make_shared<TestStreamer>(
+        [kSmallRunRows](size_t) -> IndexProvider::Pointer {
+          return std::make_shared<OffsetRangeProvider>(kSmallRunRows, 0.0f);
+        },
+        lifetime);
+    MergedProviderIndexHolder holder(
+        IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+        {MakeSource(owner)}, {}, /*prefer_ordinal_reads=*/true);
+    IndexFilter filter;
+    // 16 runs per 16K chunk (every 1024 rows keep 512).
+    filter.set([](uint64_t k) { return ((k % 16384u) % 1024u) >= 512u; });
+    ASSERT_EQ(0, holder.init(filter));
+    ASSERT_EQ(32768u, holder.count());
+
+    const size_t used_before = pool.used();
+    OrdinalAccessHolder::Reader::Pointer reader;
+    ASSERT_EQ(0, holder.create_ordinal_reader(&reader));
+    const size_t ordinal_map_delta = pool.used() - used_before;
+    // 65,536 / 256 = 256 groups would need >= 2,048 B if allocated.
+    EXPECT_LT(ordinal_map_delta, 256u * sizeof(size_t));
+  }
+
+  // 2. Large run count (> 16 runs/chunk: 443 runs/chunk across 262,144 rows)
+  //    enables kept_per_group when budget allows, and gracefully falls back
+  //    under tight budget.
+  {
+    constexpr size_t kManyRunRows = 262144u;
+    auto keep_pred = [](uint64_t k) { return ((k % 16384u) % 37u) < 18u; };
+    std::vector<uint64_t> expected;
+    expected.reserve(127584u);
+    for (uint64_t k = 0; k < kManyRunRows; ++k) {
+      if (keep_pred(k)) expected.push_back(k);
+    }
+    ASSERT_EQ(127584u, expected.size());
+
+    auto lifetime = std::make_shared<ProviderLifetimeStats>();
+    auto owner = std::make_shared<TestStreamer>(
+        [kManyRunRows](size_t) -> IndexProvider::Pointer {
+          return std::make_shared<OffsetRangeProvider>(kManyRunRows, 0.0f);
+        },
+        lifetime);
+
+    for (bool tight_budget : {false, true}) {
+      SCOPED_TRACE(tight_budget);
+      MergedProviderIndexHolder holder(
+          IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+          {MakeSource(owner)}, {}, /*prefer_ordinal_reads=*/true);
+      IndexFilter filter;
+      filter.set([&](uint64_t k) { return !keep_pred(k); });
+      ASSERT_EQ(0, holder.init(filter));
+      ASSERT_EQ(expected.size(), holder.count());
+
+      OrdinalAccessHolder::Reader::Pointer reader;
+      size_t ordinal_map_delta = 0;
+      {
+        ailego::MemoryReservation filler;
+        if (tight_budget) {
+          ASSERT_GT(pool.capacity(), pool.used() + 512u);
+          ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - 512u));
+        }
+        const size_t used_before = pool.used();
+        ASSERT_EQ(0, holder.create_ordinal_reader(&reader));
+        ordinal_map_delta = pool.used() - used_before;
+      }
+      if (!tight_budget) {
+        // 262,144 / 256 = 1,024 groups -> >= 8,192 B kept_per_group table.
+        EXPECT_GE(ordinal_map_delta, 1024u * sizeof(size_t));
+      } else {
+        EXPECT_LT(ordinal_map_delta, 1024u * sizeof(size_t));
+      }
+
+      // Verify forward, same-group repeated, and backward/non-monotonic
+      // OrdinalReader lookups (exercises GroupCache hit, miss, and reset).
+      for (size_t rank = 0; rank < expected.size(); rank += 131u) {
+        uint64_t out_key = 0;
+        const void *data = nullptr;
+        ASSERT_EQ(0, reader->read(rank, &out_key, &data));
+        EXPECT_FLOAT_EQ(static_cast<float>(expected[rank] + 1),
+                        *static_cast<const float *>(data));
+      }
+      for (size_t i = 0; i < 64u && i < expected.size(); ++i) {
+        const size_t rank = expected.size() - 1u - i;
+        uint64_t out_key = 0;
+        const void *data = nullptr;
+        ASSERT_EQ(0, reader->read(rank, &out_key, &data));
+        EXPECT_FLOAT_EQ(static_cast<float>(expected[rank] + 1),
+                        *static_cast<const float *>(data));
+      }
+      for (size_t rank : {size_t{0}, size_t{1}, size_t{17}, size_t{18},
+                          size_t{50000}, size_t{50001}, size_t{123},
+                          expected.size() - 1u}) {
+        uint64_t out_key = 0;
+        const void *data = nullptr;
+        ASSERT_EQ(0, reader->read(rank, &out_key, &data));
+        EXPECT_FLOAT_EQ(static_cast<float>(expected[rank] + 1),
+                        *static_cast<const float *>(data));
+      }
+      // Verify two consecutive Iterator passes (cursor reset on new pass).
+      for (int pass = 0; pass < 2; ++pass) {
+        auto iter = holder.create_iterator();
+        ASSERT_NE(nullptr, iter);
+        size_t seen = 0;
+        for (; iter->is_valid(); iter->next(), ++seen) {
+          ASSERT_LT(seen, expected.size());
+          EXPECT_FLOAT_EQ(static_cast<float>(expected[seen] + 1),
+                          *static_cast<const float *>(iter->data()));
+        }
+        EXPECT_EQ(expected.size(), seen);
+        EXPECT_EQ(0, iter->status());
+      }
+    }
+  }
+
+  // 3. Multi-source Iterator cursor reset across source boundaries, empty
+  //    prefix chunks, and all 5 filter block representations.
+  {
+    constexpr size_t kSrc0Rows = 5u * 16384u;
+    constexpr size_t kSrc1Rows = 4u * 16384u + 1234u;
+    auto keep_src0 = [](uint64_t k) -> bool {
+      const size_t c = k / 16384u;
+      const size_t loc = k % 16384u;
+      if (c == 0) return loc < 80u && (loc % 10u) == 0u;  // kKeptSparse16
+      if (c == 1) return true;                            // kAllKept
+      if (c == 2) return (loc % 37u) < 18u;               // kRunSparse (443)
+      if (c == 3) return (loc % 258u) != 257u;            // kFilteredSparse
+      return loc >= 1024u && loc < 5120u && (loc % 2u) == 0u;  // trimmed kBitmap
+    };
+    auto keep_src1 = [](uint64_t k) -> bool {
+      const size_t c = k / 16384u;
+      const size_t loc = k % 16384u;
+      if (c == 0) return false;                          // empty chunk
+      if (c == 1) return loc < 300u || loc >= 16000u;    // 2-run kRunSparse
+      if (c == 2) return loc == 777u || loc == 12345u;   // kKeptSparse16
+      return true;                                       // kAllKept + partial tail
+    };
+
+    std::vector<float> expected_vals;
+    for (uint64_t k = 0; k < kSrc0Rows; ++k) {
+      if (keep_src0(k)) expected_vals.push_back(100000.0f + static_cast<float>(k + 1));
+    }
+    for (uint64_t k = 0; k < kSrc1Rows; ++k) {
+      if (keep_src1(k)) expected_vals.push_back(500000.0f + static_cast<float>(k + 1));
+    }
+
+    auto lifetime = std::make_shared<ProviderLifetimeStats>();
+    auto owner0 = std::make_shared<TestStreamer>(
+        [kSrc0Rows](size_t) -> IndexProvider::Pointer {
+          return std::make_shared<OffsetRangeProvider>(kSrc0Rows, 100000.0f);
+        },
+        lifetime);
+    auto owner1 = std::make_shared<TestStreamer>(
+        [kSrc1Rows](size_t) -> IndexProvider::Pointer {
+          return std::make_shared<OffsetRangeProvider>(kSrc1Rows, 500000.0f);
+        },
+        lifetime);
+
+    MergedProviderIndexHolder holder(
+        IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+        {MakeSource(owner0), MakeSource(owner1)}, {},
+        /*prefer_ordinal_reads=*/true);
+    IndexFilter filter;
+    filter.set([&](uint64_t logical_key) {
+      if (logical_key < kSrc0Rows) return !keep_src0(logical_key);
+      return !keep_src1(logical_key - kSrc0Rows);
+    });
+    ASSERT_EQ(0, holder.init(filter));
+    ASSERT_EQ(expected_vals.size(), holder.count());
+
+    OrdinalAccessHolder::Reader::Pointer reader;
+    ASSERT_EQ(0, holder.create_ordinal_reader(&reader));
+    for (int pass = 0; pass < 2; ++pass) {
+      auto iter = holder.create_iterator();
+      ASSERT_NE(nullptr, iter);
+      size_t seen = 0;
+      for (; iter->is_valid(); iter->next(), ++seen) {
+        ASSERT_LT(seen, expected_vals.size());
+        const float got = *static_cast<const float *>(iter->data());
+        EXPECT_FLOAT_EQ(expected_vals[seen], got)
+            << "pass=" << pass << " seen=" << seen;
+        if (pass == 0 && (seen % 97u) == 0u) {
+          uint64_t out_key = 0;
+          const void *rdata = nullptr;
+          ASSERT_EQ(0, reader->read(seen, &out_key, &rdata));
+          EXPECT_FLOAT_EQ(expected_vals[seen],
+                          *static_cast<const float *>(rdata));
+        }
+      }
+      EXPECT_EQ(expected_vals.size(), seen);
+      EXPECT_EQ(0, iter->status());
     }
   }
 }

@@ -14,8 +14,10 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -111,15 +113,36 @@ class MergedProviderIndexHolder final : public IndexHolder,
       const FilterBlock &back() const {
         return pages.back().back();
       }
+      static size_t NextPageCapacity(size_t current_cap) {
+        return current_cap == 0 ? 1 : (std::min)(kPageBlocks, current_cap * 2);
+      }
+      static size_t NextPagesCapacity(size_t current_cap) {
+        if (current_cap == 0) return 1;
+        return current_cap <= (std::numeric_limits<size_t>::max)() / 2
+                   ? current_cap * 2
+                   : current_cap + 1;
+      }
+
       FilterBlock &emplace_back() {
         if (pages.empty() || pages.back().size() >= kPageBlocks) {
           Page new_page;
+          // Reserve explicitly so capacity growth is identical across all C++
+          // standard libraries (MSVC 1.5x vs libstdc++/libc++ 2x) and matches
+          // CommitChunkFilter's peak estimator byte-for-byte.
+          new_page.reserve(1);
           new_page.emplace_back();
+          if (pages.size() == pages.capacity()) {
+            pages.reserve(NextPagesCapacity(pages.capacity()));
+          }
           pages.emplace_back(std::move(new_page));
           ++total_blocks;
           return pages.back().back();
         }
-        auto &block = pages.back().emplace_back();
+        auto &tail = pages.back();
+        if (tail.size() == tail.capacity()) {
+          tail.reserve(NextPageCapacity(tail.capacity()));
+        }
+        auto &block = tail.emplace_back();
         ++total_blocks;
         return block;
       }
@@ -132,11 +155,13 @@ class MergedProviderIndexHolder final : public IndexHolder,
     // Unified paged directory of compact per-range filter blocks chosen at
     // chunk end by minimum incremental memory cost: packed 16-bit delta-offset
     // sparse pages (with 32/64-bit upgrade for ultra-sparse cross-chunk spans),
-    // 0 B all-kept runs, packed 16-bit filtered-offset blocks, and word-trimmed
-    // chunk bitmaps.
+    // 0 B all-kept runs, packed 16-bit filtered-offset blocks, packed multi-run
+    // blocks, and word-trimmed chunk bitmaps.
     FilterBlockDir filter_blocks{};
     bool wide_ordinals{false};
-    bool has_bitmap_block{false};
+    // True when at least one block benefits from an optional kept_per_group
+    // rank table (kBitmap or multi-run kRunSparse exceeding small scan limit).
+    bool needs_rank_index{false};
     // Exclusive merged end. Consecutive keys use the unfiltered rank.
     size_t output_end{0};
     bool consecutive_keys{false};
