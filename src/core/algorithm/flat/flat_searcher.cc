@@ -242,6 +242,7 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
   keys_block_ = std::move(keys_block);
   mapping_segment_ = std::move(mapping_segment);
   key_id_mapping_ = std::move(key_id_mapping);
+  monotonic_keys_state_.store(0, std::memory_order_relaxed);
   container_ = std::move(cntr);
   magic_ = IndexContext::GenerateMagic();
   stats_.set_loaded_count(keys_count);
@@ -305,6 +306,86 @@ int FlatSearcher<BATCH_SIZE>::read_mappings(size_t first_index, uint32_t *ids,
 }
 
 template <size_t BATCH_SIZE>
+int FlatSearcher<BATCH_SIZE>::check_keys_strictly_monotonic(
+    bool *strictly_monotonic) const {
+  if (!strictly_monotonic) return IndexError_InvalidArgument;
+  const uint8_t cached = monotonic_keys_state_.load(std::memory_order_relaxed);
+  if (cached != 0) {
+    *strictly_monotonic = (cached == 1);
+    return 0;
+  }
+  const size_t total = key_count();
+  if (total <= 1) {
+    monotonic_keys_state_.store(1, std::memory_order_relaxed);
+    *strictly_monotonic = true;
+    return 0;
+  }
+  bool inc = true;
+  bool dec = true;
+  key_t prev = 0;
+  bool has_prev = false;
+  std::array<key_t, 512> chunk{};
+  for (size_t pos = 0; pos < total;) {
+    const size_t batch = std::min(chunk.size(), total - pos);
+    const int ret = read_keys(pos, chunk.data(), batch);
+    if (ret != 0) return ret;
+    for (size_t i = 0; i < batch; ++i) {
+      const key_t cur = chunk[i];
+      if (has_prev) {
+        if (cur <= prev) inc = false;
+        if (cur >= prev) dec = false;
+        if (!inc && !dec) {
+          monotonic_keys_state_.store(2, std::memory_order_relaxed);
+          *strictly_monotonic = false;
+          return 0;
+        }
+      }
+      prev = cur;
+      has_prev = true;
+    }
+    pos += batch;
+  }
+  const bool mono = inc || dec;
+  monotonic_keys_state_.store(mono ? 1 : 2, std::memory_order_relaxed);
+  *strictly_monotonic = mono;
+  return 0;
+}
+
+template <size_t BATCH_SIZE>
+int FlatSearcher<BATCH_SIZE>::resolve_duplicate_last_row(
+    key_t key, size_t start_pos, node_id_t *best) const {
+  if (!best) return IndexError_InvalidArgument;
+  const size_t count = key_count();
+  size_t upper_lo = start_pos;
+  size_t upper_hi = count;
+  while (upper_lo < upper_hi) {
+    const size_t mid = upper_lo + (upper_hi - upper_lo) / 2;
+    uint32_t mid_id = 0;
+    int ret = read_mapping(mid, mid_id);
+    if (ret != 0) return ret;
+    key_t mid_key = 0;
+    ret = read_key(mid_id, mid_key);
+    if (ret != 0) return ret;
+    if (mid_key <= key) {
+      upper_lo = mid + 1;
+    } else {
+      upper_hi = mid;
+    }
+  }
+  std::array<uint32_t, 512> id_chunk{};
+  for (size_t pos = start_pos; pos < upper_lo;) {
+    const size_t batch = std::min(id_chunk.size(), upper_lo - pos);
+    const int ret = read_mappings(pos, id_chunk.data(), batch);
+    if (ret != 0) return ret;
+    for (size_t i = 0; i < batch; ++i) {
+      if (id_chunk[i] > *best) *best = id_chunk[i];
+    }
+    pos += batch;
+  }
+  return 0;
+}
+
+template <size_t BATCH_SIZE>
 int FlatSearcher<BATCH_SIZE>::lookup_id(key_t key, node_id_t *out) const {
   if (!out) return IndexError_InvalidArgument;
   *out = kInvalidNodeId;
@@ -357,32 +438,8 @@ int FlatSearcher<BATCH_SIZE>::lookup_id(key_t key, node_id_t *out) const {
     if (ret != 0) return ret;
     if (next_key == key) {
       if (next_id > best) best = next_id;
-      size_t upper_lo = lo + 2;
-      size_t upper_hi = count;
-      while (upper_lo < upper_hi) {
-        const size_t mid = upper_lo + (upper_hi - upper_lo) / 2;
-        uint32_t mid_id = 0;
-        ret = read_mapping(mid, mid_id);
-        if (ret != 0) return ret;
-        key_t mid_key = 0;
-        ret = read_key(mid_id, mid_key);
-        if (ret != 0) return ret;
-        if (mid_key <= key) {
-          upper_lo = mid + 1;
-        } else {
-          upper_hi = mid;
-        }
-      }
-      std::array<uint32_t, 512> id_chunk;
-      for (size_t pos = lo + 2; pos < upper_lo;) {
-        const size_t batch = std::min(id_chunk.size(), upper_lo - pos);
-        ret = read_mappings(pos, id_chunk.data(), batch);
-        if (ret != 0) return ret;
-        for (size_t i = 0; i < batch; ++i) {
-          if (id_chunk[i] > best) best = id_chunk[i];
-        }
-        pos += batch;
-      }
+      ret = resolve_duplicate_last_row(key, lo + 2, &best);
+      if (ret != 0) return ret;
     }
   }
   *out = best;
