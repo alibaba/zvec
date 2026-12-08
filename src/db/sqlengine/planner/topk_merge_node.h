@@ -11,13 +11,14 @@
 
 namespace zvec::sqlengine {
 
-// Rank-only per-segment plans feed a bounded global heap. Output fields are
-// fetched only for the winners, in small batches, after selection is complete.
-class FtsTopKMergeNode : public std::enable_shared_from_this<FtsTopKMergeNode> {
+// Rank-only per-segment plans feed a bounded global heap. Output fields
+// (scalars and any requested vectors) are fetched only for the winners,
+// in small batches, after selection is complete.
+class TopKMergeNode : public std::enable_shared_from_this<TopKMergeNode> {
  public:
-  FtsTopKMergeNode(std::vector<PlanInfo::Ptr> plans,
-                   std::vector<Segment::Ptr> segments, QueryInfo::Ptr output,
-                   bool descending, ailego::ThreadPool *pool);
+  TopKMergeNode(std::vector<PlanInfo::Ptr> plans,
+                std::vector<Segment::Ptr> segments, QueryInfo::Ptr output,
+                bool descending, ailego::ThreadPool *pool);
 
   std::shared_ptr<arrow::Schema> schema() const {
     return schema_;
@@ -41,6 +42,7 @@ class FtsTopKMergeNode : public std::enable_shared_from_this<FtsTopKMergeNode> {
   }
   ailego::ThreadPool *pool_;
   std::shared_ptr<arrow::Schema> schema_;
+  bool include_vectors_{false};
   size_t offset_{0};
   bool prepared_{false};
 };

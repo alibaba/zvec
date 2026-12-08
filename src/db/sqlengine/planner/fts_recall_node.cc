@@ -17,7 +17,7 @@
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/config.h>
 #include "db/sqlengine/common/util.h"
-#include "db/sqlengine/planner/fts_rank_batch.h"
+#include "db/sqlengine/planner/rank_batch.h"
 
 namespace cp = arrow::compute;
 
@@ -33,8 +33,7 @@ FtsRecallNode::FtsRecallNode(Segment::Ptr segment, QueryInfo::Ptr query_info,
       batch_size_(batch_size),
       rank_only_(rank_only) {
   if (rank_only_) {
-    schema_ = arrow::schema({arrow::field(LOCAL_ROW_ID, arrow::int32()),
-                             arrow::field(FIELD_SCORE, arrow::float32())});
+    schema_ = MakeRankBatchSchema();
     return;
   }
   auto table = segment_->fetch(fetched_columns_, std::vector<int>{});
@@ -64,9 +63,9 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> FtsRecallNode::gen() {
       if (state.rank_offset_ == state.fts_result_->count())
         return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
             std::nullopt);
-      auto batch = MakeFtsRankBatch(*state.fts_result_, state.rank_offset_,
-                                    self->batch_size_, self->schema_,
-                                    arrow::default_memory_pool());
+      auto batch = MakeRankBatch(*state.fts_result_, state.rank_offset_,
+                                 self->batch_size_, self->schema_,
+                                 arrow::default_memory_pool());
       if (!batch.ok())
         return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
             batch.status());

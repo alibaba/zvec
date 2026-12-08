@@ -53,7 +53,7 @@ class QueryPlanner {
   Result<PlanInfo::Ptr> vector_scan(
       Segment::Ptr seg, QueryInfo::Ptr query_info,
       std::unique_ptr<arrow::compute::Expression> forward_filter,
-      bool single_stage_search);
+      bool single_stage_search, bool rank_only = false);
   Result<PlanInfo::Ptr> invert_scan(
       Segment::Ptr seg, QueryInfo::Ptr query_info,
       std::unique_ptr<arrow::compute::Expression> forward_filter);

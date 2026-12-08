@@ -1,31 +1,44 @@
 // Copyright 2025-present the zvec project
 // SPDX-License-Identifier: Apache-2.0
-#include "fts_topk_merge_node.h"
+#include "topk_merge_node.h"
 #include <array>
 #include <numeric>
 #include <arrow/compute/api.h>
 #include "db/sqlengine/common/util.h"
+#include "db/sqlengine/planner/ops/fetch_vector_op.h"
 
 namespace zvec::sqlengine {
 
-FtsTopKMergeNode::FtsTopKMergeNode(std::vector<PlanInfo::Ptr> plans,
-                                   std::vector<Segment::Ptr> segments,
-                                   QueryInfo::Ptr output, bool descending,
-                                   ailego::ThreadPool *pool)
+TopKMergeNode::TopKMergeNode(std::vector<PlanInfo::Ptr> plans,
+                             std::vector<Segment::Ptr> segments,
+                             QueryInfo::Ptr output, bool descending,
+                             ailego::ThreadPool *pool)
     : plans_(std::move(plans)),
       segments_(std::move(segments)),
       output_(std::move(output)),
       candidates_(output_->query_topn(), descending),
-      pool_(pool) {
+      pool_(pool),
+      include_vectors_(!output_->fts_cond_info() &&
+                       output_->is_include_vector()) {
   auto table = segments_.front()->fetch(
       output_->get_selected_scalar_field_names(), std::vector<int>{});
-  if (!table) throw std::runtime_error("Cannot build FTS result schema");
+  if (!table) throw std::runtime_error("Cannot build topK result schema");
   schema_ = Util::append_field(*table->schema(), FIELD_SCORE, arrow::float32());
-  // Match the existing vector-recall output contract. FTS has scalar output.
+  if (include_vectors_) {
+    for (const auto &field : output_->selected_vector_fields()) {
+      if (field.field_schema_ptr->is_dense_vector()) {
+        schema_ =
+            Util::append_field(*schema_, field.field_name, arrow::binary());
+      } else {
+        schema_ =
+            Util::append_field(*schema_, field.field_name, Util::sparse_type());
+      }
+    }
+  }
 }
 
-arrow::Status FtsTopKMergeNode::collect(size_t segment,
-                                        arrow::RecordBatchReader *reader) {
+arrow::Status TopKMergeNode::collect(size_t segment,
+                                     arrow::RecordBatchReader *reader) {
   uint64_t ordinal = 0;
   for (;;) {
     std::shared_ptr<arrow::RecordBatch> batch;
@@ -50,7 +63,7 @@ arrow::Status FtsTopKMergeNode::collect(size_t segment,
   return reader->Close();
 }
 
-arrow::Status FtsTopKMergeNode::prepare() {
+arrow::Status TopKMergeNode::prepare() {
   if (!output_->query_topn()) return arrow::Status::OK();
   // Keep only a window of searches in flight. Each child reader has explicit
   // backpressure; completed plans are released, including their index results.
@@ -63,7 +76,7 @@ arrow::Status FtsTopKMergeNode::prepare() {
         readers[i] = plans_[end - 1 - i]->execute_to_reader();
       } catch (const std::bad_alloc &) {
         readers[i] = tl::make_unexpected(Status(
-            StatusCode::RESOURCE_EXHAUSTED, "FTS reader allocation failed"));
+            StatusCode::RESOURCE_EXHAUSTED, "TopK reader allocation failed"));
       } catch (const std::exception &error) {
         readers[i] = tl::make_unexpected(Status::InternalError(error.what()));
       }
@@ -101,30 +114,47 @@ arrow::Status FtsTopKMergeNode::prepare() {
   return arrow::Status::OK();
 }
 
-arrow::Result<std::shared_ptr<arrow::RecordBatch>> FtsTopKMergeNode::fetch(
+arrow::Result<std::shared_ptr<arrow::RecordBatch>> TopKMergeNode::fetch(
     size_t segment, const std::vector<int> &rows,
     std::shared_ptr<arrow::Array> scores) const {
   auto table = segments_[segment]->fetch(
       output_->get_selected_scalar_field_names(), rows);
-  if (!table) return arrow::Status::ExecutionError("Cannot fetch FTS winners");
+  if (!table) return arrow::Status::ExecutionError("Cannot fetch topK winners");
   ARROW_ASSIGN_OR_RAISE(auto batch, table->CombineChunksToBatch());
   ARROW_ASSIGN_OR_RAISE(
       batch,
       batch->AddColumn(batch->num_columns(), FIELD_SCORE, std::move(scores)));
-
+  if (include_vectors_) {
+    for (const auto &field : output_->selected_vector_fields()) {
+      Result<std::shared_ptr<arrow::Array>> array_res;
+      if (field.field_schema_ptr->is_dense_vector()) {
+        array_res = FetchVectorOp::fetch_dense_vector(*segments_[segment],
+                                                      field.field_name, rows);
+      } else {
+        array_res = FetchVectorOp::fetch_sparse_vector(*segments_[segment],
+                                                       field.field_name, rows);
+      }
+      if (!array_res) {
+        return arrow::Status::ExecutionError("fetch vector failed:",
+                                             array_res.error().c_str());
+      }
+      ARROW_ASSIGN_OR_RAISE(
+          batch, batch->AddColumn(batch->num_columns(), field.field_name,
+                                  std::move(array_res.value())));
+    }
+  }
   return batch;
 }
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
-FtsTopKMergeNode::materialize() {
+TopKMergeNode::materialize() {
   auto *memory_pool = arrow::default_memory_pool();
   constexpr size_t kBatchRows = 1024;
   const auto &winners = this->winners();
   const size_t count = std::min(kBatchRows, winners.size() - offset_);
   std::array<size_t, kBatchRows> order;
   std::iota(order.begin(), order.begin() + count, 0);
-  bool append_in_order =
-      output_->fts_cond_info() && segments_.front()->uses_buffer_storage();
+  bool append_in_order = segments_.front()->uses_buffer_storage();
   if (append_in_order) {
     bool ascending = true, descending = true;
     for (size_t i = 1; i < count; ++i) {
@@ -188,7 +218,7 @@ FtsTopKMergeNode::materialize() {
 }
 
 arrow::AsyncGenerator<std::optional<arrow::compute::ExecBatch>>
-FtsTopKMergeNode::gen() {
+TopKMergeNode::gen() {
   return [self = shared_from_this()]()
              -> arrow::Future<std::optional<arrow::compute::ExecBatch>> {
     using Batch = std::optional<arrow::compute::ExecBatch>;
@@ -209,7 +239,7 @@ FtsTopKMergeNode::gen() {
     } catch (const std::bad_alloc &) {
       self->plans_.clear();
       return arrow::Future<Batch>::MakeFinished(arrow::Status::OutOfMemory(
-          "Global FTS topK workspace allocation failed"));
+          "Global topK workspace allocation failed"));
     } catch (const std::exception &error) {
       self->plans_.clear();
       return arrow::Future<Batch>::MakeFinished(
