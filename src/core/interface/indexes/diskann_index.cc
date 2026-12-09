@@ -246,7 +246,7 @@ int DiskAnnIndex::open(const std::string &file_path,
   holder_.reset();
   buffered_input_ = std::move(input);
   release_build_input();
-  budget_doc_cache_ = budget_doc_cache;
+  doc_cache_ = DocCache(DocCache::allocator_type{budget_doc_cache});
   commit_open_session(std::move(next_session));
   is_open_ = true;
   return 0;
@@ -272,7 +272,8 @@ int DiskAnnIndex::generate_holder() {
     return 0;
   }
   return BuildMultiPassHolder(param_.data_type, param_.dimension, doc_cache_,
-                              converter_, &holder_, budget_doc_cache_);
+                              converter_, &holder_,
+                              doc_cache_.get_allocator().enabled());
 }
 
 int DiskAnnIndex::add(const VectorData &vector, uint32_t doc_id) try {
@@ -294,9 +295,8 @@ int DiskAnnIndex::add(const VectorData &vector, uint32_t doc_id) try {
   const size_t vec_bytes =
       input_vector_meta_.dimension() * input_vector_meta_.unit_size();
   std::lock_guard<std::mutex> lock(mutex_);
-  return AddToDocCache(
-      &doc_cache_, budget_doc_cache_ ? &doc_cache_memory_ : nullptr,
-      doc_cache_count_, doc_id, dense_vector.data, vec_bytes);
+  return AddToDocCache(doc_cache_, doc_cache_count_, doc_id, dense_vector.data,
+                       vec_bytes);
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
 }
@@ -417,8 +417,8 @@ int DiskAnnIndex::_dense_fetch(const uint32_t doc_id,
     if (doc_cache_[doc_id].first == kInvalidKey)
       return core::IndexError_NoExist;
     DenseVectorBuffer dense_vector_buffer;
-    std::string &out_vector_buffer = dense_vector_buffer.data;
-    out_vector_buffer = doc_cache_[doc_id].second;
+    const auto &cached = doc_cache_[doc_id].second;
+    dense_vector_buffer.data.assign(cached.data(), cached.size());
     vector_data_buffer->vector_buffer = std::move(dense_vector_buffer);
     return 0;
   }

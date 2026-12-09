@@ -23,7 +23,7 @@
 #include <string>
 #include <variant>
 #include <vector>
-#include <zvec/ailego/buffer/memory_reservation.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/core/framework/index_context.h>
 #include <zvec/core/framework/index_converter.h>
@@ -367,6 +367,11 @@ class ZVEC_CORE_API Index {
   // still pending reopen after build inputs have been released.
   std::optional<uint32_t> dumped_doc_count_{};
 
+  using DocCacheEntry = std::pair<
+      uint64_t, std::basic_string<char, std::char_traits<char>,
+                                  ailego::ConditionalBudgetedAllocator<char>>>;
+  using DocCache = ailego::ConditionalBudgetedVector<DocCacheEntry>;
+
   BaseIndexParam param_;
   ailego::Params proxima_index_params_{};
   core::IndexMeta proxima_index_meta_{};  // IndexQueryMeta + other index config
@@ -471,9 +476,7 @@ class ZVEC_CORE_API IVFIndex : public Index {
 
  protected:
   void release_build_input() override {
-    decltype(doc_cache_)().swap(doc_cache_);
-    doc_cache_memory_ = {};
-    budget_doc_cache_ = false;
+    DocCache(doc_cache_.get_allocator()).swap(doc_cache_);
     doc_cache_count_.store(0, std::memory_order_release);
   }
 
@@ -519,9 +522,7 @@ class ZVEC_CORE_API IVFIndex : public Index {
   BuildStage build_stage_{BuildStage::kCollecting};
   IVFIndexParam param_{};
   std::mutex mutex_{};
-  ailego::MemoryReservation doc_cache_memory_{};
-  bool budget_doc_cache_{false};
-  std::vector<std::pair<uint64_t, std::string>> doc_cache_;
+  DocCache doc_cache_{DocCache::allocator_type{false}};
   std::string file_path_;
 };
 
@@ -650,9 +651,7 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
 
  protected:
   void release_build_input() override {
-    decltype(doc_cache_)().swap(doc_cache_);
-    doc_cache_memory_ = {};
-    budget_doc_cache_ = false;
+    DocCache(doc_cache_.get_allocator()).swap(doc_cache_);
     doc_cache_count_.store(0, std::memory_order_release);
   }
 
@@ -684,9 +683,7 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
   BuildStage build_stage_{BuildStage::kCollecting};
   DiskAnnIndexParam param_{};
   std::mutex mutex_{};
-  ailego::MemoryReservation doc_cache_memory_{};
-  bool budget_doc_cache_{false};
-  std::vector<std::pair<uint64_t, std::string>> doc_cache_;
+  DocCache doc_cache_{DocCache::allocator_type{false}};
   std::string file_path_;
 };
 

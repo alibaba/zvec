@@ -274,7 +274,7 @@ int IVFIndex::open(const std::string &file_path,
   storage_ = std::move(storage);
   buffered_input_ = std::move(input);
   release_build_input();
-  budget_doc_cache_ = budget_doc_cache;
+  doc_cache_ = DocCache(DocCache::allocator_type{budget_doc_cache});
   file_path_ = std::move(next_path);
   is_read_only_ = storage_options.read_only;
   commit_open_session(std::move(next_session));
@@ -287,7 +287,8 @@ int IVFIndex::open(const std::string &file_path,
 int IVFIndex::generate_holder() {
   if (!buffered_input_) {
     return BuildMultiPassHolder(param_.data_type, param_.dimension, doc_cache_,
-                                converter_, &holder_, budget_doc_cache_);
+                                converter_, &holder_,
+                                doc_cache_.get_allocator().enabled());
   }
   int ret = buffered_input_->prepare();
   if (ret != 0) return ret;
@@ -318,10 +319,8 @@ int IVFIndex::add(const VectorData &vector, uint32_t doc_id) try {
   if (!dense_vector.data) return core::IndexError_InvalidArgument;
   std::lock_guard<std::mutex> lock(mutex_);
   if (buffered_input_) return buffered_input_->add(doc_id, dense_vector.data);
-  return AddToDocCache(
-      &doc_cache_, budget_doc_cache_ ? &doc_cache_memory_ : nullptr,
-      doc_cache_count_, doc_id, dense_vector.data,
-      input_vector_meta_.element_size());
+  return AddToDocCache(doc_cache_, doc_cache_count_, doc_id, dense_vector.data,
+                       input_vector_meta_.element_size());
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
 }
@@ -482,8 +481,8 @@ int IVFIndex::_dense_fetch(const uint32_t doc_id,
       return core::IndexError_NoExist;
     }
     DenseVectorBuffer dense_vector_buffer;
-    std::string &out_vector_buffer = dense_vector_buffer.data;
-    out_vector_buffer = doc_cache_[doc_id].second;
+    const auto &cached = doc_cache_[doc_id].second;
+    dense_vector_buffer.data.assign(cached.data(), cached.size());
     vector_data_buffer->vector_buffer = std::move(dense_vector_buffer);
     return 0;
   }

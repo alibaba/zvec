@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <new>
@@ -84,68 +85,49 @@ class StableMultiPassIndexHolder
   bool budget_memory_{false};
 };
 
-// Adds a dense vector into an in-memory doc_cache_. When doc_cache_memory is
-// non-null (used by BufferPool overwrite fallback), both vector slot growth
-// and payload bytes are accounted against MemoryLimitPool; when null (MMAP
-// builds), allocations proceed without charging MemoryLimitPool.
+// The cache allocator charges the new slot array before releasing the old one.
+// Use the same budget policy for each separately allocated vector payload.
+template <typename DocCache>
 inline int AddToDocCache(
-    std::vector<std::pair<uint64_t, std::string>> *doc_cache,
-    ailego::MemoryReservation *doc_cache_memory,
-    std::atomic<uint32_t> &doc_cache_count, uint32_t doc_id, const void *data,
-    size_t vec_bytes) try {
-  const size_t old_cap = doc_cache->capacity();
-  const size_t old_size = doc_cache->size();
-  const bool replacing =
-      doc_id < old_size && (*doc_cache)[doc_id].first != kInvalidKey;
-  const size_t needed_size =
-      doc_id >= old_size ? static_cast<size_t>(doc_id) + 1 : old_size;
-  const size_t payload_delta = replacing ? 0 : vec_bytes;
-  size_t next_cap = old_cap;
-  if (needed_size > old_cap) {
-    const size_t doubled = old_cap <= std::numeric_limits<size_t>::max() / 2
-                               ? old_cap * 2
-                               : needed_size;
-    next_cap = (std::max)(needed_size, doubled);
+    DocCache &doc_cache, std::atomic<uint32_t> &doc_cache_count,
+    uint32_t doc_id, const void *data, size_t vec_bytes) try {
+  // A collected row has the fixed width of the index. Overwrite its bytes
+  // under the caller's cache lock without allocating a second payload.
+  if (doc_id < doc_cache.size() && doc_cache[doc_id].first != kInvalidKey) {
+    auto &existing = doc_cache[doc_id].second;
+    if (existing.size() != vec_bytes) return core::IndexError_Mismatch;
+    std::memmove(existing.data(), data, vec_bytes);
+    return 0;
   }
-  const size_t slot_size = sizeof(std::pair<uint64_t, std::string>);
-  const size_t cap_delta = next_cap - old_cap;
-  if (cap_delta > std::numeric_limits<size_t>::max() / slot_size) {
+
+  if (doc_id >= doc_cache.max_size()) {
     return core::IndexError_NoMemory;
   }
-  const size_t slot_delta_bytes = cap_delta * slot_size;
-  if (payload_delta > std::numeric_limits<size_t>::max() - slot_delta_bytes) {
-    return core::IndexError_NoMemory;
-  }
-  const size_t total_delta = slot_delta_bytes + payload_delta;
-  std::string out_vector_buffer;
-  auto allocate = [&] {
-    out_vector_buffer.assign(static_cast<const char *>(data), vec_bytes);
-    if (needed_size > old_size) {
-      if (next_cap > old_cap) {
-        doc_cache->reserve(next_cap);
-      }
-      doc_cache->resize(needed_size,
-                        std::make_pair(kInvalidKey, std::string{}));
+  using Entry = typename DocCache::value_type;
+  using Payload = typename Entry::second_type;
+  const typename Payload::allocator_type allocator(doc_cache.get_allocator());
+  Payload payload(static_cast<const char *>(data), vec_bytes, allocator);
+  const size_t needed_size = static_cast<size_t>(doc_id) + 1;
+  if (needed_size > doc_cache.size()) {
+    const size_t old_capacity = doc_cache.capacity();
+    if (needed_size > old_capacity) {
+      const size_t next_capacity = old_capacity <= doc_cache.max_size() / 2
+                                       ? old_capacity * 2
+                                       : needed_size;
+      doc_cache.reserve((std::max)(needed_size, next_capacity));
     }
-  };
-  if (doc_cache_memory != nullptr) {
-    doc_cache_memory->add_for_allocation(total_delta, allocate);
-  } else {
-    allocate();
+    doc_cache.resize(needed_size, Entry{kInvalidKey, Payload(allocator)});
   }
-  (*doc_cache)[doc_id] = std::make_pair(doc_id, std::move(out_vector_buffer));
-  if (!replacing) {
-    doc_cache_count.fetch_add(1, std::memory_order_release);
-  }
+  doc_cache[doc_id] = Entry{doc_id, std::move(payload)};
+  doc_cache_count.fetch_add(1, std::memory_order_release);
   return 0;
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
 }
 
-template <core::IndexMeta::DataType DT, typename T>
+template <core::IndexMeta::DataType DT, typename T, typename DocCache>
 inline int BuildMultiPassHolderImpl(
-    uint32_t dimension,
-    const std::vector<std::pair<uint64_t, std::string>> &doc_cache,
+    uint32_t dimension, const DocCache &doc_cache,
     bool budget_memory, core::IndexHolder::Pointer *holder_out) try {
   size_t valid_count = 0;
   size_t payload_bytes = 0;
@@ -172,7 +154,8 @@ inline int BuildMultiPassHolderImpl(
     if (doc.first == kInvalidKey) {
       continue;
     }
-    ailego::NumericalVector<T> vec(doc.second);
+    ailego::NumericalVector<T> vec(
+        std::string(doc.second.data(), doc.second.size()));
     if (!holder->emplace(doc.first, std::move(vec))) {
       LOG_ERROR("Failed to add vector");
       return core::IndexError_Runtime;
@@ -184,9 +167,9 @@ inline int BuildMultiPassHolderImpl(
   return core::IndexError_NoMemory;
 }
 
+template <typename DocCache>
 inline int BuildMultiPassHolder(
-    DataType data_type, uint32_t dimension,
-    const std::vector<std::pair<uint64_t, std::string>> &doc_cache,
+    DataType data_type, uint32_t dimension, const DocCache &doc_cache,
     const core::IndexConverter::Pointer &converter,
     core::IndexHolder::Pointer *holder, bool budget_memory = false) {
   int ret = 0;
