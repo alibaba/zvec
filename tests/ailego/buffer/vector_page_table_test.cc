@@ -3779,6 +3779,10 @@ TEST_F(BufferPoolTest, CrossPageWriteAdmissionFailurePreservesAllBytes) {
   EXPECT_EQ(1, old_second[0]);
   ASSERT_EQ(PageWriteStatus::kOk, handle.write_fragments_status(writes, 1));
   EXPECT_EQ('X', first[kVectorPageSize - 1]);
+  // Verify the preserved public write_fragments(...) entrypoints work as well.
+  value.fill('Y');
+  EXPECT_EQ(0, handle.write_fragments(writes, 1));
+  EXPECT_EQ('Y', first[kVectorPageSize - 1]);
   pool.page_table_.release_block(0);
   std::array<char, 32> actual;
   ASSERT_TRUE(pool.read_range_bypass(kVectorPageSize - 16, actual.size(),

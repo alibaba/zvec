@@ -15,7 +15,6 @@
 #include "db/sqlengine/planner/invert_recall_node.h"
 #include <arrow/api.h>
 #include <zvec/ailego/logger/logger.h>
-#include "db/sqlengine/common/util.h"
 #include "db/sqlengine/planner/invert_search.h"
 
 namespace cp = arrow::compute;
@@ -32,8 +31,8 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> InvertRecallNode::gen() {
       auto invert_ret = self->prepare();
       if (!invert_ret) {
         return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-            Util::to_arrow_status(invert_ret.error(),
-                                  "prepare invert failed:"));
+            arrow::Status::ExecutionError("prepare invert failed:",
+                                          invert_ret.error().c_str()));
       }
       state.invert_result_ = invert_ret.value();
       state.iter_ = state.invert_result_->create_iterator();

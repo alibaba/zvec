@@ -38,6 +38,7 @@
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
+#include "utility/staged_write_segment.h"
 #include <zvec/core/framework/index_mapping.h>
 #include <zvec/core/framework/index_version.h>
 #include "core/framework/index_file_write_lock.h"
@@ -191,6 +192,7 @@ class BufferStorage : public IndexStorage {
   /*! Index Storage Segment
    */
   class WrappedSegment : public IndexStorage::Segment,
+                         public StagedWriteSegment,
                          public std::enable_shared_from_this<Segment> {
    public:
     WrappedSegment(BufferStorage *owner, SegmentState *state,
@@ -1119,8 +1121,7 @@ class BufferStorage : public IndexStorage {
     }
 
     int prepare_write_batch(const SegmentData *writes, size_t count,
-                            std::unique_ptr<PreparedWrite> *out,
-                            WritePayload payload) override try {
+                            std::unique_ptr<PreparedWrite> *out) override try {
       if (!out || *out || (!writes && count)) return IndexError_InvalidArgument;
       if (!active()) return IndexError_WriteData;
       std::shared_lock<std::shared_mutex> latch(
@@ -1138,7 +1139,7 @@ class BufferStorage : public IndexStorage {
             owner_->buffer_pool_);
       });
       prepared->memory = std::move(descriptor);
-      const int ret = prepared->prepare(writes, count, payload);
+      const int ret = prepared->prepare(writes, count);
       if (ret != 0) return ret;
       prepared->hold_storage(owner_->prepared_write_state());
       *out = std::move(prepared);
@@ -1261,28 +1262,24 @@ class BufferStorage : public IndexStorage {
         state_ = std::move(state);
       }
 
-      int prepare(const SegmentData *writes, size_t count,
-                  WritePayload payload) {
+      int prepare(const SegmentData *writes, size_t count) {
         fragments_.resize(count);
         if (!segment_->make_write_fragments(writes, count, fragments_.data(),
                                             write_end_))
           return IndexError_InvalidArgument;
-        if (payload == WritePayload::kOwned) {
-          size_t total = 0;
-          for (const auto &fragment : fragments_) {
-            if (fragment.length > std::numeric_limits<size_t>::max() - total)
-              return IndexError_NoMemory;
-            total += fragment.length;
-          }
-          payload_.resize(total);
-          size_t offset = 0;
-          for (auto &fragment : fragments_) {
-            if (!fragment.length) continue;
-            std::memcpy(payload_.data() + offset, fragment.src,
-                        fragment.length);
-            fragment.src = payload_.data() + offset;
-            offset += fragment.length;
-          }
+        size_t total = 0;
+        for (const auto &fragment : fragments_) {
+          if (fragment.length > std::numeric_limits<size_t>::max() - total)
+            return IndexError_NoMemory;
+          total += fragment.length;
+        }
+        payload_.resize(total);
+        size_t offset = 0;
+        for (auto &fragment : fragments_) {
+          if (!fragment.length) continue;
+          std::memcpy(payload_.data() + offset, fragment.src, fragment.length);
+          fragment.src = payload_.data() + offset;
+          offset += fragment.length;
         }
         const auto status =
             pool_->prepare_write_fragments(fragments_.data(), count, pins_);

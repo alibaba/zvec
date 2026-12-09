@@ -18,7 +18,6 @@
 #include <arrow/record_batch.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/parallel/thread_pool.h>
-#include "db/sqlengine/common/util.h"
 
 namespace zvec::sqlengine {
 
@@ -32,7 +31,8 @@ SegmentNode::gen() {
       auto status = self->prepare();
       if (!status.ok()) {
         return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-            Util::to_arrow_status(status, "prepare segment node failed:"));
+            arrow::Status::ExecutionError("prepare segment node failed:",
+                                          status.c_str()));
       }
     }
     // process backward
@@ -42,7 +42,8 @@ SegmentNode::gen() {
       auto status = back->ReadNext(&batch);
       if (!status.ok()) {
         return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-            Util::wrap_arrow_status(status, "read next batch failed:"));
+            arrow::Status::ExecutionError("read next batch failed:",
+                                          status.ToString()));
       }
       if (batch == nullptr) {
         LOG_DEBUG("batch finished: %p", back.get());

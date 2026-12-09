@@ -17,7 +17,6 @@
 #include <limits>
 #include <memory>
 #include <zvec/ailego/pattern/expected.hpp>
-#include <zvec/core/framework/index_error.h>
 #include <zvec/core/interface/index.h>
 #include <zvec/core/interface/index_param_builders.h>
 #include <zvec/db/doc.h>
@@ -33,17 +32,6 @@ namespace zvec {
 // TODO: rename file extension
 class ProximaEngineHelper {
  public:
-  static Status index_status(int code, const char *operation) {
-    if (code == 0) return Status::OK();
-    if (code == core::IndexError_NoMemory) {
-      return Status(StatusCode::RESOURCE_EXHAUSTED, operation);
-    }
-    if (code == core::IndexError_Busy) {
-      return Status(StatusCode::UNAVAILABLE, operation);
-    }
-    return Status::InternalError(operation);
-  }
-
   static Result<vector_column_params::VectorDataBuffer>
   move_from_engine_vector_buffer(
       const core_interface::VectorDataBuffer &&vector_data_buffer,
@@ -150,9 +138,8 @@ class ProximaEngineHelper {
         // Public Query must retain the general refiner's selection at tied
         // cutoffs. Sorting the compact results cannot recover an omitted ID.
         core_interface::SearchResult result;
-        const int ret = index->search(vector_data, params, &result);
-        if (ret != 0) {
-          return index_status(ret, "Failed to search vector");
+        if (index->search(vector_data, params, &result) != 0) {
+          return Status::InternalError("Failed to search vector");
         }
         const size_t count = std::min<size_t>(topk, result.doc_list_.size());
         for (size_t i = 0; i < count; ++i) {
@@ -164,11 +151,11 @@ class ProximaEngineHelper {
           std::fill(output_scores + count, output_scores + topk,
                     std::numeric_limits<float>::quiet_NaN());
         }
-        return Status::OK();
+      } else if (index->search_internal_ids(vector_data, params, output_ids,
+                                            output_scores) != 0) {
+        return Status::InternalError("Failed to search vector");
       }
-      return index_status(index->search_internal_ids(vector_data, params,
-                                                     output_ids, output_scores),
-                          "Failed to search vector");
+      return Status::OK();
     };
     switch (indexer.field_schema_.index_type()) {
       case IndexType::FLAT:

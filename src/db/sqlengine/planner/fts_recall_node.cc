@@ -45,7 +45,8 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> FtsRecallNode::gen() {
       auto fts_ret = self->prepare();
       if (!fts_ret) {
         return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-            Util::to_arrow_status(fts_ret.error(), "prepare fts failed:"));
+            arrow::Status::ExecutionError("prepare fts failed:",
+                                          fts_ret.error().c_str()));
       }
       state.fts_result_ = fts_ret.value();
       state.iter_ = state.fts_result_->create_iterator();

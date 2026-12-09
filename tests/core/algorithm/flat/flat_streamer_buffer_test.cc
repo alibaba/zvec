@@ -23,6 +23,7 @@
 #include "flat/flat_index_format.h"
 #include "flat/flat_streamer.h"
 #include "flat/flat_utility.h"
+#include "utility/staged_write_segment.h"
 #include "tests/test_util.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
@@ -698,7 +699,8 @@ class FailingPreparedWrite : public IndexStorage::Segment::PreparedWrite {
   std::shared_ptr<FlatStorageFailure> failure_;
 };
 
-class FailingFlatSegment : public IndexStorage::Segment {
+class FailingFlatSegment : public IndexStorage::Segment,
+                           public StagedWriteSegment {
  public:
   FailingFlatSegment(Pointer segment,
                      std::shared_ptr<FlatStorageFailure> failure,
@@ -778,7 +780,7 @@ class FailingFlatSegment : public IndexStorage::Segment {
         return false;
       }
     }
-    const bool ok = segment_->write_batch_staged(writes, count, [&] {
+    const bool ok = WriteSegmentBatchStaged(segment_.get(), writes, count, [&] {
       if (on_prepared) on_prepared();
       if (failure_->before_commit_write) failure_->before_commit_write();
     });
@@ -786,16 +788,14 @@ class FailingFlatSegment : public IndexStorage::Segment {
     return ok;
   }
   int prepare_write_batch(const IndexStorage::SegmentData *writes, size_t count,
-                          std::unique_ptr<PreparedWrite> *out,
-                          WritePayload payload) override {
+                          std::unique_ptr<PreparedWrite> *out) override {
     if (failure_->disable_prepare_write) return IndexError_Unsupported;
     if (failure_->before_prepare_write) {
       const int status = failure_->before_prepare_write();
       if (status != 0) return status;
     }
     std::unique_ptr<PreparedWrite> inner;
-    const int status =
-        segment_->prepare_write_batch(writes, count, &inner, payload);
+    const int status = segment_->prepare_write_batch(writes, count, &inner);
     if (status != 0) return status;
     *out = std::make_unique<FailingPreparedWrite>(std::move(inner), failure_);
     return 0;
@@ -3805,6 +3805,170 @@ TEST_F(FlatStreamerTest,
     ASSERT_EQ(0, stream_bp->close());
     ASSERT_EQ(0, exported_bp->close());
   }
+}
+
+TEST_F(FlatStreamerTest, LegacyThreeArgSegmentExtensionSupportsFlatOverwrite) {
+  // Custom external IndexStorage::Segment subclass overriding only the
+  // published 3-argument prepare_write_batch(...) signature (no internal
+  // StagedWriteSegment mixin).
+  class LegacyCustomSegment final : public IndexStorage::Segment {
+   public:
+    explicit LegacyCustomSegment(Pointer inner) : inner_(std::move(inner)) {}
+    size_t data_size() const override {
+      return inner_->data_size();
+    }
+    size_t data_offset() const override {
+      return inner_->data_offset();
+    }
+    uint32_t data_crc() const override {
+      return inner_->data_crc();
+    }
+    size_t padding_size() const override {
+      return inner_->padding_size();
+    }
+    size_t capacity() const override {
+      return inner_->capacity();
+    }
+    size_t fetch(size_t offset, void *data, size_t length) const override {
+      return inner_->fetch(offset, data, length);
+    }
+    size_t read(size_t offset, IndexStorage::MemoryBlock &block,
+                size_t length) override {
+      return inner_->read(offset, block, length);
+    }
+    int read_error() const override {
+      return inner_->read_error();
+    }
+    size_t write(size_t offset, const void *data, size_t length) override {
+      return inner_->write(offset, data, length);
+    }
+    int write_error() const override {
+      return inner_->write_error();
+    }
+    bool write_batch(const IndexStorage::SegmentData *writes,
+                     size_t count) override {
+      ++write_batch_calls_;
+      return inner_->write_batch(writes, count);
+    }
+    int prepare_write_batch(const IndexStorage::SegmentData *writes,
+                            size_t count,
+                            std::unique_ptr<PreparedWrite> *out) override {
+      return inner_->prepare_write_batch(writes, count, out);
+    }
+    size_t resize(size_t size) override {
+      return inner_->resize(size);
+    }
+    void update_data_crc(uint32_t crc) override {
+      inner_->update_data_crc(crc);
+    }
+    Pointer clone() override {
+      auto cloned = inner_->clone();
+      return cloned ? std::make_shared<LegacyCustomSegment>(std::move(cloned))
+                    : nullptr;
+    }
+
+    size_t write_batch_calls() const {
+      return write_batch_calls_;
+    }
+
+   private:
+    Pointer inner_;
+    size_t write_batch_calls_{0};
+  };
+
+  class LegacyCustomStorage final : public IndexStorage {
+   public:
+    explicit LegacyCustomStorage(IndexStorage::Pointer inner)
+        : inner_(std::move(inner)) {}
+    int init(const Params &params) override {
+      return inner_->init(params);
+    }
+    int cleanup() override {
+      return inner_->cleanup();
+    }
+    int open(const std::string &path, bool create_if_missing) override {
+      return inner_->open(path, create_if_missing);
+    }
+    int flush() override {
+      return inner_->flush();
+    }
+    int close() override {
+      return inner_->close();
+    }
+    int append(const std::string &id, size_t size) override {
+      return inner_->append(id, size);
+    }
+    void refresh(uint64_t check_point) override {
+      inner_->refresh(check_point);
+    }
+    uint64_t check_point() const override {
+      return inner_->check_point();
+    }
+    Segment::Pointer get(const std::string &id, int level = -1) override {
+      auto seg = inner_->get(id, level);
+      if (!seg) return nullptr;
+      auto wrapped = std::make_shared<LegacyCustomSegment>(std::move(seg));
+      wrapped_segments_.push_back(wrapped);
+      return wrapped;
+    }
+    bool has(const std::string &id) const override {
+      return inner_->has(id);
+    }
+    uint32_t magic() const override {
+      return inner_->magic();
+    }
+    MemoryBlock::MemoryBlockType memory_block_type() const override {
+      return inner_->memory_block_type();
+    }
+    std::shared_ptr<VecBufferPool> vec_buffer_pool() const override {
+      return inner_->vec_buffer_pool();
+    }
+    std::string file_path() const override {
+      return inner_->file_path();
+    }
+    size_t total_write_batch_calls() const {
+      size_t total = 0;
+      for (const auto &seg : wrapped_segments_) {
+        total += seg->write_batch_calls();
+      }
+      return total;
+    }
+
+   private:
+    IndexStorage::Pointer inner_;
+    std::vector<std::shared_ptr<LegacyCustomSegment>> wrapped_segments_;
+  };
+
+  const std::string path = dir_ + "legacy_custom_segment.idx";
+  auto inner = IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_EQ(0, inner->init({}));
+  ASSERT_EQ(0, inner->open(path, true));
+  auto custom = std::make_shared<LegacyCustomStorage>(std::move(inner));
+
+  IndexMeta meta(IndexMeta::DataType::DT_FP32, 8);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  IndexQueryMeta qmeta(IndexMeta::DataType::DT_FP32, 8);
+
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_EQ(0, streamer->init(meta, {}));
+  ASSERT_EQ(0, streamer->open(custom));
+  auto ctx = streamer->create_context();
+  ASSERT_NE(nullptr, ctx);
+
+  std::vector<float> v1(8, 1.0f);
+  std::vector<float> v9(8, 9.0f);
+  ASSERT_EQ(0, streamer->add_with_id_impl(0u, v1.data(), qmeta, ctx));
+  ASSERT_EQ(0, streamer->add_with_id_impl(0u, v9.data(), qmeta, ctx));
+  EXPECT_GT(custom->total_write_batch_calls(), 0u);
+
+  IndexStorage::MemoryBlock block;
+  ASSERT_EQ(0, streamer->get_vector_by_id(0u, block));
+  ASSERT_NE(nullptr, block.data());
+  EXPECT_FLOAT_EQ(9.0f, static_cast<const float *>(block.data())[0]);
+  EXPECT_FLOAT_EQ(9.0f, static_cast<const float *>(block.data())[7]);
+
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, custom->close());
 }
 
 #if defined(__GNUC__) || defined(__GNUG__)

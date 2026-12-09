@@ -2691,6 +2691,12 @@ PageWriteStatus VecBufferPool::write_range_status(size_t file_offset,
   return PageWriteStatus::kNoMemory;
 }
 
+int VecBufferPool::write_fragments(const VecBufferWriteFragment *fragments,
+                                   size_t count) {
+  const auto status = write_fragments_status(fragments, count);
+  return status == PageWriteStatus::kOk ? 0 : -1;
+}
+
 bool VecBufferPool::validate_write_fragments(
     const VecBufferWriteFragment *fragments, size_t count,
     WriteFragmentLayout &layout) const {
@@ -3427,6 +3433,11 @@ PageWriteStatus VecBufferPoolHandle::write_range_status(size_t file_offset,
 int VecBufferPoolHandle::write_range(size_t file_offset, size_t len,
                                      const char *src, size_t *written) {
   return pool_.write_range(file_offset, len, src, written);
+}
+
+int VecBufferPoolHandle::write_fragments(
+    const VecBufferWriteFragment *fragments, size_t count) {
+  return pool_.write_fragments(fragments, count);
 }
 
 PageWriteStatus VecBufferPoolHandle::write_fragments_status(

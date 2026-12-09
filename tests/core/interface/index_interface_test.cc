@@ -56,6 +56,7 @@
 #include "utility/owned_vector_holder.h"
 #include "utility/prefix_index_holder.h"
 #include "utility/stable_vector_holder.h"
+#include "utility/staged_write_segment.h"
 #include "zvec/core/framework/index_error.h"
 #include "zvec/core/interface/index.h"
 #include "zvec/core/interface/index_factory.h"
@@ -5928,7 +5929,8 @@ class PausingPreparedWrite
   std::shared_ptr<PausingStorageHooks> hooks_;
 };
 
-class PausingSegment : public zvec::core::IndexStorage::Segment {
+class PausingSegment : public zvec::core::IndexStorage::Segment,
+                       public zvec::core::StagedWriteSegment {
  public:
   PausingSegment(Pointer inner, std::shared_ptr<PausingStorageHooks> hooks)
       : inner_(std::move(inner)), hooks_(std::move(hooks)) {}
@@ -5983,17 +5985,16 @@ class PausingSegment : public zvec::core::IndexStorage::Segment {
   bool write_batch_staged(const zvec::core::IndexStorage::SegmentData *writes,
                           size_t count,
                           const std::function<void()> &on_prepared) override {
-    return inner_->write_batch_staged(writes, count, [&] {
+    return zvec::core::WriteSegmentBatchStaged(inner_.get(), writes, count, [&] {
       if (on_prepared) on_prepared();
       if (hooks_->before_commit_write) hooks_->before_commit_write();
     });
   }
   int prepare_write_batch(const zvec::core::IndexStorage::SegmentData *writes,
-                          size_t count, std::unique_ptr<PreparedWrite> *out,
-                          WritePayload payload) override {
+                          size_t count,
+                          std::unique_ptr<PreparedWrite> *out) override {
     std::unique_ptr<PreparedWrite> inner;
-    const int status =
-        inner_->prepare_write_batch(writes, count, &inner, payload);
+    const int status = inner_->prepare_write_batch(writes, count, &inner);
     if (status != 0) return status;
     *out = std::make_unique<PausingPreparedWrite>(std::move(inner), hooks_);
     return 0;
@@ -7477,6 +7478,7 @@ TEST(IndexInterface, CrossIndexColumnMajorExportBudgetPolicyMatrix) {
     }
   }
 
+#if DISKANN_SUPPORTED
   // --- 5. DiskAnnIndexProvider (FileReadStorage vs BufferReadStorage) ---
   {
     const std::string diskann_path = (dir / "src_diskann.idx").string();
@@ -7526,6 +7528,7 @@ TEST(IndexInterface, CrossIndexColumnMajorExportBudgetPolicyMatrix) {
     ASSERT_EQ(0, bp_streamer->close());
     ASSERT_EQ(0, bp_stg->close());
   }
+#endif
 
   // --- 6. VamanaIndexProvider (MMapFileReadStorage vs BufferReadStorage) ---
   {

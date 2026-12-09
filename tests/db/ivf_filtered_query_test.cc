@@ -7,7 +7,6 @@
 #include <tuple>
 #include <vector>
 #include <gtest/gtest.h>
-#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/db/collection.h>
 #include <zvec/db/config.h>
@@ -18,7 +17,6 @@
 #include <zvec/db/query_params.h>
 #include <zvec/db/schema.h>
 #include <zvec/db/type.h>
-#include "ailego/pattern/scope_guard.h"
 
 namespace zvec {
 namespace {
@@ -28,19 +26,15 @@ constexpr uint32_t kDocCount = 2000;
 constexpr uint32_t kDimension = 8;
 constexpr int kCentroidCount = 8;
 
-void InitializeConfig() {
-  GlobalConfig::ConfigData config;
-  config.memory_limit_bytes = 512ULL * 1024 * 1024;
-  config.query_thread_count = 2;
-  config.optimize_thread_count = 1;
-  ASSERT_TRUE(GlobalConfig::Instance().initialize(config).ok());
-}
-
 class IVFFilteredQueryTest
     : public testing::TestWithParam<std::tuple<bool, QuantizeType>> {
  public:
   static void SetUpTestSuite() {
-    ASSERT_NO_FATAL_FAILURE(InitializeConfig());
+    GlobalConfig::ConfigData config;
+    config.memory_limit_bytes = 512ULL * 1024 * 1024;
+    config.query_thread_count = 2;
+    config.optimize_thread_count = 1;
+    ASSERT_TRUE(GlobalConfig::Instance().initialize(config).ok());
   }
 
  protected:
@@ -182,91 +176,6 @@ INSTANTIATE_TEST_SUITE_P(
     StorageAndQuantization, IVFFilteredQueryTest,
     testing::Combine(testing::Bool(), testing::Values(QuantizeType::UNDEFINED,
                                                       QuantizeType::FP16)));
-
-TEST(IVFCentroidReopenTest, ReadOnlyCollectionFitsTightBudget) {
-  ASSERT_NO_FATAL_FAILURE(InitializeConfig());
-  constexpr uint32_t kRows = 4096;
-  constexpr uint32_t kBatch = 256;
-  constexpr uint32_t kQueryRow = 3017;
-  constexpr int kCentroids = 1024;
-  const auto vector_for = [](uint32_t id) {
-    std::vector<float> vector(kDimension);
-    for (uint32_t j = 0; j < kDimension; ++j) {
-      vector[j] = static_cast<float>((((id + 1) * (13 + j * 7)) ^ (id >> j)) %
-                                     8191);
-    }
-    return vector;
-  };
-
-  for (bool mmap : {true, false}) {
-    SCOPED_TRACE(mmap ? "mmap" : "Buffer Pool");
-    const char *path = mmap ? "ivf_tight_reopen_mmap" : "ivf_tight_reopen_bp";
-    ailego::FileHelper::RemoveDirectory(path);
-    const auto cleanup = ailego::ScopeGuard::Make(
-        [path] { ailego::FileHelper::RemoveDirectory(path); });
-    CollectionSchema schema("ivf_tight_reopen");
-    ASSERT_TRUE(schema.add_field(std::make_shared<FieldSchema>(
-                                   "embedding", DataType::VECTOR_FP32,
-                                   kDimension, false))
-                    .ok());
-    auto created = Collection::CreateAndOpen(path, schema, {false, mmap});
-    ASSERT_TRUE(created.has_value()) << created.error().message();
-    auto collection = std::move(*created);
-    for (uint32_t first = 0; first < kRows; first += kBatch) {
-      std::vector<Doc> docs;
-      docs.reserve(kBatch);
-      for (uint32_t id = first; id < first + kBatch; ++id) {
-        Doc doc;
-        doc.set_pk(std::to_string(id));
-        ASSERT_TRUE(doc.set("embedding", vector_for(id)));
-        docs.emplace_back(std::move(doc));
-      }
-      auto inserted = collection->insert(docs);
-      ASSERT_TRUE(inserted.has_value()) << inserted.error().message();
-      for (const auto &status : *inserted) {
-        ASSERT_TRUE(status.ok()) << status.message();
-      }
-    }
-    ASSERT_TRUE(collection->create_index(
-                              "embedding",
-                              std::make_shared<IVFIndexParams>(
-                                  MetricType::L2, kCentroids, 1, false),
-                              {1})
-                    .ok());
-    ASSERT_TRUE(collection->optimize({1}).ok());
-    ASSERT_TRUE(collection->close().ok());
-    collection.reset();
-
-    {
-      // Leave room for opening the Collection, including Buffer Pool pages
-      // when enabled. A centroid reverse map would exhaust the budget.
-      const size_t headroom = (mmap ? 64 : 192) * 1024;
-      auto &budget = ailego::MemoryLimitPool::get_instance();
-      const size_t available = budget.available();
-      ASSERT_GT(available, headroom);
-      ailego::MemoryReservation pressure;
-      pressure.add(available - headroom);
-      auto reopened = Collection::Open(path, {true, mmap});
-      ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
-      collection = std::move(*reopened);
-    }
-
-    SearchQuery query;
-    query.topk_ = 1;
-    query.target_.field_name_ = "embedding";
-    query.target_.query_params_ = std::make_shared<IVFQueryParams>(1);
-    const auto vector = vector_for(kQueryRow);
-    query.target_.set_vector(
-        std::string(reinterpret_cast<const char *>(vector.data()),
-                    vector.size() * sizeof(float)));
-    auto result = collection->query(query);
-    ASSERT_TRUE(result.has_value()) << result.error().message();
-    ASSERT_EQ(1u, result->size());
-    EXPECT_EQ(std::to_string(kQueryRow), result->front()->pk());
-    EXPECT_FLOAT_EQ(0.0f, result->front()->score());
-    EXPECT_TRUE(collection->close().ok());
-  }
-}
 
 }  // namespace
 }  // namespace zvec

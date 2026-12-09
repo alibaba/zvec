@@ -13,9 +13,12 @@
 // limitations under the License.
 
 #include <cstring>
+#include <new>
 #include <utility>
 #include <vector>
 #include <gtest/gtest.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/core/framework/index_storage.h>
 
 using namespace zvec;
@@ -150,4 +153,75 @@ TEST(MemoryBlockSharedView, SliceCopiesShareBacking) {
   EXPECT_EQ('x', static_cast<const char *>(assigned.data())[size - 1]);
   assigned.reset();
   EXPECT_TRUE(lifetime.expired());
+}
+
+TEST(MemoryBlockOwnedBudget, DeepCopyRespectsExplicitPolicyAfterQuotaEnabled) {
+  using Block = IndexStorage::MemoryBlock;
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t prev_cap = pool.capacity();
+  struct RestorePool {
+    size_t cap;
+    ~RestorePool() {
+      ailego::MemoryLimitPool::get_instance().init(cap);
+    }
+  } restore{prev_cap};
+
+  constexpr size_t kBytes = 64UL << 10;
+
+  // Create both blocks while MemoryLimitPool quota is disabled (capacity == 0)
+  // so neither records an initial charge.
+  ASSERT_EQ(0, pool.init(0));
+  auto budgeted_src = Block::AllocateOwned(kBytes, 0, /*budgeted=*/true);
+  ASSERT_NE(nullptr, budgeted_src.data());
+  std::memset(budgeted_src.data_, 0x5A, kBytes);
+  Block budgeted_moved(std::move(budgeted_src));
+
+  auto unbudgeted_src = Block::AllocateOwned(kBytes, 0, /*budgeted=*/false);
+  ASSERT_NE(nullptr, unbudgeted_src.data());
+  std::memset(unbudgeted_src.data_, 0xA5, kBytes);
+  Block unbudgeted_moved;
+  unbudgeted_moved = std::move(unbudgeted_src);
+
+  // Now enable quota. Deep copies of the budgeted block must charge the pool
+  // and reject when exhausted, while explicitly unbudgeted blocks stay exempt.
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  {
+    const size_t before = pool.external_used();
+    Block copied(budgeted_moved);
+    EXPECT_GE(pool.external_used() - before, kBytes);
+    EXPECT_EQ(0x5A, static_cast<const unsigned char *>(copied.data())[0]);
+
+    Block assigned;
+    assigned = budgeted_moved;
+    EXPECT_GE(pool.external_used() - before, 2 * kBytes);
+    EXPECT_EQ(0x5A,
+              static_cast<const unsigned char *>(assigned.data())[kBytes - 1]);
+  }
+
+  // Exhaust remaining budget to zero headroom.
+  ailego::BlockEvictionQueue::get_instance().reclaim_for_allocation(
+      pool.capacity());
+  ailego::MemoryReservation hold;
+  hold.add(pool.available());
+  ASSERT_EQ(0u, pool.available());
+
+  EXPECT_THROW({ Block copy(budgeted_moved); }, std::bad_alloc);
+  {
+    Block assigned;
+    EXPECT_THROW({ assigned = budgeted_moved; }, std::bad_alloc);
+  }
+
+  // Explicitly unbudgeted (e.g. mmap) owned blocks must still copy at 0 budget.
+  {
+    Block copy(unbudgeted_moved);
+    ASSERT_NE(nullptr, copy.data());
+    EXPECT_EQ(0xA5, static_cast<const unsigned char *>(copy.data())[0]);
+    EXPECT_EQ(0xA5,
+              static_cast<const unsigned char *>(copy.data())[kBytes - 1]);
+
+    Block assigned;
+    assigned = unbudgeted_moved;
+    ASSERT_NE(nullptr, assigned.data());
+    EXPECT_EQ(0xA5, static_cast<const unsigned char *>(assigned.data())[0]);
+  }
 }

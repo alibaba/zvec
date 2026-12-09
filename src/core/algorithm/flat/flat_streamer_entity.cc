@@ -22,6 +22,7 @@
 #include <ailego/pattern/scope_guard.h>
 #include <zvec/core/framework/index_error.h>
 #include "utility/legacy_read_buffer.h"
+#include "utility/staged_write_segment.h"
 #include "flat_utility.h"
 
 namespace zvec {
@@ -2701,8 +2702,8 @@ int FlatStreamerEntity::add_vector_with_id(uint32_t id, const void *query,
     // Complete page admission before entering overwrite publication so
     // preparation stalls or failures never reject concurrent reads, and keep
     // key_info_map_lock_ out of storage I/O.
-    if (!segment->write_batch_staged(writes, std::size(writes),
-                                     begin_publish)) {
+    if (!WriteSegmentBatchStaged(segment.get(), writes, std::size(writes),
+                                 begin_publish)) {
       return segment->write_error();
     }
     meta_dirty_ = true;

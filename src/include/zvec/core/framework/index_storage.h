@@ -15,7 +15,6 @@
 #pragma once
 
 #include <cstring>
-#include <functional>
 #include <memory>
 #include <new>
 #include <vector>
@@ -102,6 +101,7 @@ class IndexStorage : public IndexModule {
                                      bool budgeted = true) {
       MemoryBlock mb;
       mb.type_ = MemoryBlockType::MBT_HEAP_SCRATCH;
+      mb.scratch_budgeted_ = budgeted;
       if (!size) return mb;
       auto alloc = [&] {
         mb.data_ = alignment ? ailego_aligned_malloc(size, alignment)
@@ -242,8 +242,10 @@ class IndexStorage : public IndexModule {
           scratch_size_ = rhs.scratch_size_;
           scratch_capacity_ = rhs.scratch_capacity_;
           scratch_charge_ = std::move(rhs.scratch_charge_);
+          scratch_budgeted_ = rhs.scratch_budgeted_;
           rhs.data_ = nullptr;
           rhs.scratch_size_ = 0;
+          rhs.scratch_budgeted_ = true;
           rhs.type_ = MemoryBlockType::MBT_UNKNOWN;
           break;
         case MemoryBlockType::MBT_REUSABLE_SCRATCH:
@@ -330,8 +332,10 @@ class IndexStorage : public IndexModule {
             scratch_size_ = rhs.scratch_size_;
             scratch_capacity_ = rhs.scratch_capacity_;
             scratch_charge_ = std::move(rhs.scratch_charge_);
+            scratch_budgeted_ = rhs.scratch_budgeted_;
             rhs.data_ = nullptr;
             rhs.scratch_size_ = 0;
+            rhs.scratch_budgeted_ = true;
             rhs.type_ = MemoryBlockType::MBT_UNKNOWN;
             break;
           case MemoryBlockType::MBT_REUSABLE_SCRATCH:
@@ -459,12 +463,13 @@ class IndexStorage : public IndexModule {
       type_ = MemoryBlockType::MBT_UNKNOWN;
       scratch_capacity_ = 0;
       scratch_deep_copy_ = false;
+      scratch_budgeted_ = true;
     }
 
     //! Deep-copy heap scratch ownership.
     void deep_copy_from(const MemoryBlock &rhs) {
       const bool budgeted = rhs.type_ != MemoryBlockType::MBT_HEAP_SCRATCH ||
-                            rhs.scratch_charge_.bytes() > 0;
+                            rhs.scratch_budgeted_;
       auto copy = AllocateOwned(rhs.data_ ? rhs.scratch_size_ : 0, 0, budgeted);
       if (rhs.data_ && rhs.scratch_size_)
         std::memcpy(copy.data_, rhs.data_, rhs.scratch_size_);
@@ -475,6 +480,7 @@ class IndexStorage : public IndexModule {
     size_t scratch_capacity_{0};
     std::shared_ptr<ScratchLease> scratch_lease_;
     bool scratch_deep_copy_{false};
+    bool scratch_budgeted_{true};
   };
 
   struct SegmentData {
@@ -804,26 +810,12 @@ class IndexStorage : public IndexModule {
       virtual void commit() noexcept = 0;
     };
 
-    enum class WritePayload { kOwned, kBorrowed };
-
-    // A successful preparation owns all required page pins and copies the
-    // input by default. Borrowed input must stay valid and unchanged until
-    // commit or cancellation. Destroying the result cancels it without
-    // marking data dirty.
+    // A successful preparation owns the input bytes and all required page
+    // pins. Destroying the result cancels it without marking data dirty.
     // Keep the storage open until all prepared write results are destroyed.
     virtual int prepare_write_batch(const SegmentData *, size_t,
-                                    std::unique_ptr<PreparedWrite> *,
-                                    WritePayload = WritePayload::kOwned) {
+                                    std::unique_ptr<PreparedWrite> *) {
       return IndexError_Unsupported;
-    }
-
-    // Synchronous staged batch write: invokes on_prepared only after all
-    // destination pages are pinned and immediately before modifying bytes.
-    // Reuses stack descriptors for small batches without extra heap budget.
-    virtual bool write_batch_staged(const SegmentData *writes, size_t count,
-                                    const std::function<void()> &on_prepared) {
-      if (on_prepared) on_prepared();
-      return write_batch(writes, count);
     }
   };
 

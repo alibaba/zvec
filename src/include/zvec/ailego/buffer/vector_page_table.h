@@ -784,6 +784,10 @@ class ZVEC_AILEGO_API VecBufferPool {
   int write_range(size_t file_offset, size_t length, const char *src,
                   size_t *written);
 
+  //! Apply ordered fragments after acquiring every destination page.
+  //! Admission failure leaves all destination bytes unchanged.
+  int write_fragments(const VecBufferWriteFragment *fragments, size_t count);
+
   class PreparedWritePages {
    public:
     PreparedWritePages() = default;
@@ -1161,6 +1165,8 @@ class ZVEC_AILEGO_API VecBufferPoolHandle {
 
   int write_range(size_t file_offset, size_t len, const char *src,
                   size_t *written);
+
+  int write_fragments(const VecBufferWriteFragment *fragments, size_t count);
 
   //! Apply ordered fragments after acquiring every destination page.
   //! Admission failure leaves all destination bytes unchanged.

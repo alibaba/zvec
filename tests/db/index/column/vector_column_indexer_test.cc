@@ -14,13 +14,10 @@
 
 // #include "db/doc.h"
 #include "db/index/column/vector_column/vector_column_indexer.h"
-#include <array>
 #include <cassert>
 #include <cstdint>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
-#include <zvec/ailego/buffer/memory_reservation.h>
-#include "ailego/pattern/scope_guard.h"
 #include "db/index/column/vector_column/engine_helper.hpp"
 #include "db/index/column/vector_column/vector_column_params.h"
 #include "tests/test_util.h"
@@ -35,149 +32,6 @@
 #endif
 
 using namespace zvec;
-
-TEST(VectorColumnIndexerTest, BufferedOpenReportsBudgetRefusalAndCanRetry) {
-  auto &budget = ailego::PoolPayloadBudget::get_instance();
-  const auto previous_capacity = budget.capacity();
-  ASSERT_EQ(0, budget.init(8UL << 20));
-  const auto restore_budget = ailego::ScopeGuard::Make(
-      [&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
-
-  const std::string path = "test_open_budget.index";
-  zvec::test_util::RemoveTestFiles(path);
-  const auto remove_test_file =
-      ailego::ScopeGuard::Make([&] { zvec::test_util::RemoveTestFiles(path); });
-  VectorColumnIndexer indexer(
-      path, FieldSchema("test", DataType::VECTOR_FP32, 4, false,
-                        std::make_shared<FlatIndexParams>(MetricType::L2)));
-
-  const size_t headroom = ailego::kVectorPageSize / 8;
-  ASSERT_GT(budget.available(), headroom);
-  {
-    ailego::MemoryReservation pressure;
-    pressure.add(budget.available() - headroom);
-    const auto status = indexer.open({false, true, false});
-    EXPECT_EQ(status.code(), StatusCode::RESOURCE_EXHAUSTED)
-        << status.message();
-    EXPECT_EQ(nullptr, indexer.debug_get_index());
-    EXPECT_FALSE(ailego::File::IsExist(path));
-  }
-
-  const auto retried = indexer.open({false, true, false});
-  ASSERT_TRUE(retried.ok()) << retried.message();
-  EXPECT_TRUE(indexer.destroy().ok());
-}
-
-TEST(VectorColumnIndexerTest, PositionalFlatReopenDoesNotScanRows) {
-  auto &budget = ailego::PoolPayloadBudget::get_instance();
-  const auto previous_capacity = budget.capacity();
-  ASSERT_EQ(0, budget.init(64UL << 20));
-  const auto restore_budget = ailego::ScopeGuard::Make(
-      [&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
-  constexpr uint32_t kDimension = 128;
-  constexpr uint32_t kRows = 4096;
-  const std::string path = "test_flat_positional_reopen.index";
-  const auto remove_test_file =
-      ailego::ScopeGuard::Make([&] { zvec::test_util::RemoveTestFiles(path); });
-  struct ReopenCase {
-    bool nullable;
-    bool has_hole;
-    bool use_mmap;
-  };
-  const ReopenCase cases[] = {
-      {false, false, false},
-      {true, false, false},
-      {true, true, false},
-      {true, true, true},
-  };
-  for (const auto [nullable, has_hole, use_mmap] : cases) {
-    SCOPED_TRACE(nullable);
-    SCOPED_TRACE(has_hole);
-    SCOPED_TRACE(use_mmap);
-    zvec::test_util::RemoveTestFiles(path);
-    FieldSchema field("vector", DataType::VECTOR_FP32, kDimension, nullable,
-                      std::make_shared<FlatIndexParams>(MetricType::L2));
-    auto indexer = std::make_shared<VectorColumnIndexer>(path, field);
-    ASSERT_TRUE(indexer->open({use_mmap, true, false}).ok());
-    std::array<float, kDimension> row{};
-    for (uint32_t id = 0; id < kRows; ++id) {
-      if (has_hole && id == 1) continue;
-      row.fill(static_cast<float>(id));
-      ASSERT_TRUE(
-          indexer->insert({vector_column_params::DenseVector{row.data()}}, id)
-              .ok());
-    }
-    ASSERT_TRUE(indexer->close().ok());
-
-    const auto used = budget.stats().page_used;
-    ASSERT_TRUE(indexer->open({use_mmap, false, true}).ok());
-    if (!use_mmap) {
-      // The vector blocks must stay cold during read-only open.
-      EXPECT_LE(budget.stats().page_used, used + (256UL << 10));
-    }
-    auto provider = indexer->create_index_provider();
-    ASSERT_NE(nullptr, provider);
-    core::IndexStorage::MemoryBlock block;
-    ASSERT_EQ(0, provider->get_vector(kRows - 1, block));
-    ASSERT_NE(nullptr, block.data());
-    EXPECT_FLOAT_EQ(kRows - 1, static_cast<const float *>(block.data())[0]);
-    ASSERT_TRUE(indexer->fetch(kRows - 1));
-    if (has_hole) {
-      // With the ID map off, point reads access the requested slot directly.
-      ASSERT_EQ(0, provider->get_vector(1, block));
-      ASSERT_NE(nullptr, block.data());
-      EXPECT_FLOAT_EQ(0.0f, static_cast<const float *>(block.data())[0]);
-      EXPECT_TRUE(indexer->fetch(1));
-    }
-    block.reset();
-    provider.reset();
-
-    vector_column_params::QueryParams query;
-    query.topk = 2;
-    query.bf_pks = {{1, kRows - 1}};
-    auto results =
-        indexer->search({vector_column_params::DenseVector{row.data()}}, query);
-    ASSERT_TRUE(results);
-    const auto &hits = results.value();
-    ASSERT_EQ(2u, hits->count());
-    auto hit = hits->create_iterator();
-    ASSERT_TRUE(hit->valid());
-    EXPECT_EQ(kRows - 1, hit->doc_id());
-    if (has_hole) {
-      hit->next();
-      ASSERT_TRUE(hit->valid());
-      EXPECT_EQ(1u, hit->doc_id());
-
-      // A full scan still observes the invalid key and skips the hole.
-      query.bf_pks.clear();
-      row.fill(0.0f);
-      auto scan = indexer->search(
-          {vector_column_params::DenseVector{row.data()}}, query);
-      ASSERT_TRUE(scan);
-      auto scan_hit = scan.value()->create_iterator();
-      ASSERT_TRUE(scan_hit->valid());
-      EXPECT_EQ(0u, scan_hit->doc_id());
-      scan_hit->next();
-      ASSERT_TRUE(scan_hit->valid());
-      EXPECT_EQ(2u, scan_hit->doc_id());
-
-      ASSERT_TRUE(indexer->close().ok());
-      ASSERT_TRUE(indexer->open({use_mmap, false, false}).ok());
-      row.fill(1.0f);
-      ASSERT_TRUE(
-          indexer->insert({vector_column_params::DenseVector{row.data()}}, 1)
-              .ok());
-      query.topk = 1;
-      auto filled = indexer->search(
-          {vector_column_params::DenseVector{row.data()}}, query);
-      ASSERT_TRUE(filled);
-      auto filled_hit = filled.value()->create_iterator();
-      ASSERT_TRUE(filled_hit->valid());
-      EXPECT_EQ(1u, filled_hit->doc_id());
-    }
-    ASSERT_TRUE(indexer->destroy().ok());
-  }
-}
 
 
 TEST(VectorColumnIndexerTest, ReusedQueryParametersAndFlatFallback) {
@@ -2921,22 +2775,6 @@ TEST(VectorColumnIndexerTest, Refiner) {
   func(std::make_shared<FlatIndexParams>(MetricType::L2, QuantizeType::INT8),
        std::make_shared<FlatIndexParams>(MetricType::L2),
        DataType::VECTOR_FP32);
-}
-
-TEST(VectorColumnIndexerTest,
-     IndexStatusMapsBusyToUnavailableAndNoMemoryToResourceExhausted) {
-  EXPECT_EQ(StatusCode::OK,
-            ProximaEngineHelper::index_status(0, "ok").code());
-  EXPECT_EQ(
-      StatusCode::UNAVAILABLE,
-      ProximaEngineHelper::index_status(core::IndexError_Busy, "busy").code());
-  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED,
-            ProximaEngineHelper::index_status(core::IndexError_NoMemory, "oom")
-                .code());
-  EXPECT_EQ(
-      StatusCode::INTERNAL_ERROR,
-      ProximaEngineHelper::index_status(core::IndexError_Runtime, "err")
-          .code());
 }
 
 #if defined(__GNUC__) || defined(__GNUG__)

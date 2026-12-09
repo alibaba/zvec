@@ -18,7 +18,6 @@
 #endif
 #include <algorithm>
 #include <cctype>
-#include <cstring>
 #include <iostream>
 #include <string>
 #include <arrow/type.h>
@@ -89,94 +88,6 @@ std::shared_ptr<arrow::DataType> Util::sparse_type() {
       arrow::field("index", arrow::binary()),
       arrow::field("value", arrow::binary()),
   });
-}
-
-namespace {
-
-constexpr const char *kZvecStatusDetailTypeId = "zvec::Status";
-
-class ZvecStatusDetail final : public arrow::StatusDetail {
- public:
-  explicit ZvecStatusDetail(Status status) : status_(std::move(status)) {}
-
-  const char *type_id() const override {
-    return kZvecStatusDetailTypeId;
-  }
-
-  std::string ToString() const override {
-    return status_.message();
-  }
-
-  const Status &status() const noexcept {
-    return status_;
-  }
-
- private:
-  Status status_;
-};
-
-arrow::StatusCode to_arrow_code(StatusCode code) noexcept {
-  switch (code) {
-    case StatusCode::OK:
-      return arrow::StatusCode::OK;
-    case StatusCode::RESOURCE_EXHAUSTED:
-      return arrow::StatusCode::OutOfMemory;
-    case StatusCode::INVALID_ARGUMENT:
-      return arrow::StatusCode::Invalid;
-    case StatusCode::NOT_SUPPORTED:
-      return arrow::StatusCode::NotImplemented;
-    case StatusCode::NOT_FOUND:
-      return arrow::StatusCode::KeyError;
-    case StatusCode::ALREADY_EXISTS:
-      return arrow::StatusCode::AlreadyExists;
-    default:
-      return arrow::StatusCode::ExecutionError;
-  }
-}
-
-}  // namespace
-
-arrow::Status Util::to_arrow_status(const Status &status,
-                                    const std::string &context) {
-  if (status.ok()) {
-    return arrow::Status::OK();
-  }
-  const std::string msg =
-      context.empty() ? status.message() : context + status.message();
-  return arrow::Status(to_arrow_code(status.code()), msg,
-                       std::make_shared<ZvecStatusDetail>(status));
-}
-
-arrow::Status Util::wrap_arrow_status(const arrow::Status &status,
-                                      const std::string &context) {
-  if (status.ok()) {
-    return arrow::Status::OK();
-  }
-  const std::string msg =
-      context.empty() ? status.ToString() : context + status.ToString();
-  if (auto detail = status.detail()) {
-    return arrow::Status(status.code(), msg, std::move(detail));
-  }
-  return arrow::Status::ExecutionError(msg);
-}
-
-Status Util::from_arrow_status(const arrow::Status &status,
-                               const std::string &context) {
-  if (status.ok()) {
-    return Status::OK();
-  }
-  if (auto detail = status.detail();
-      detail && std::strcmp(detail->type_id(), kZvecStatusDetailTypeId) == 0) {
-    const Status &inner =
-        static_cast<const ZvecStatusDetail *>(detail.get())->status();
-    if (!inner.ok()) {
-      return inner;
-    }
-  }
-  if (status.code() == arrow::StatusCode::OutOfMemory) {
-    return Status(StatusCode::RESOURCE_EXHAUSTED, context + status.ToString());
-  }
-  return Status::InternalError(context, status.ToString());
 }
 
 }  // namespace zvec::sqlengine
