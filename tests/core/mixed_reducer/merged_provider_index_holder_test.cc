@@ -2274,10 +2274,10 @@ TEST(MergedProviderIndexHolderTest,
       return 0;
     }
     bool budget_workspace() const override {
-      return ShouldBudgetWorkspace(delegate_.get());
+      return ShouldBudgetWorkspace(d_.get());
     }
     bool budget_borrowed_tables() const override {
-      auto *stable = dynamic_cast<const StableVectorHolder *>(delegate_.get());
+      auto *stable = dynamic_cast<const StableVectorHolder *>(d_.get());
       return stable != nullptr && stable->budget_borrowed_tables();
     }
     const std::string &owner_class() const override {
