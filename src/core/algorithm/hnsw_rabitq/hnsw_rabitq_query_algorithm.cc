@@ -133,6 +133,7 @@ void HnswRabitqQueryAlgorithm::search_neighbors(
   }
 
   candidates.emplace(*entry_point, ResultRecord(*dist));
+  std::vector<node_id_t> neighbor_ids;
   while (!candidates.empty() && !ctx->reach_scan_limit()) {
     auto top = candidates.begin();
     node_id_t main_node = top->first;
@@ -149,7 +150,7 @@ void HnswRabitqQueryAlgorithm::search_neighbors(
       (*ctx->mutable_stats_get_neighbors())++;
     }
 
-    std::vector<node_id_t> neighbor_ids(neighbors.size());
+    neighbor_ids.resize(neighbors.size());
     uint32_t size = 0;
     for (uint32_t i = 0; i < neighbors.size(); ++i) {
       node_id_t node = neighbors[i];

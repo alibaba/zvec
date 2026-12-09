@@ -294,13 +294,6 @@ class LloydCluster {
     std::array<float, BatchCount * BatchCount> scores;
     ContainerType rows(centroids_matrix_.dimension());
 
-    auto comp = [](float i, float j) {
-      if (std::isnan(i)) return false;
-      if (std::isnan(j)) return true;
-
-      return i < j;
-    };
-
     std::array<float, BatchCount> nearest_scores;
     std::array<size_t, BatchCount> nearest_indexes;
 
@@ -321,11 +314,12 @@ class LloydCluster {
 
         for (size_t k = 0; k < BatchCount; ++k) {
           const float *start = &scores[k * BatchCount];
-          const float *result =
-              std::min_element(start, start + BatchCount, comp);
-          if (*result < nearest_scores[k]) {
-            nearest_scores[k] = *result;
-            nearest_indexes[k] = j + (result - start);
+          for (size_t c = 0; c < BatchCount; ++c) {
+            // Strict comparison skips NaNs and keeps the first center on ties.
+            if (start[c] < nearest_scores[k]) {
+              nearest_scores[k] = start[c];
+              nearest_indexes[k] = j + c;
+            }
           }
         }
       }  // end of for

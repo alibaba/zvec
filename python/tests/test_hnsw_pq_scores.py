@@ -6,10 +6,13 @@ import pytest
 import zvec
 
 
+@pytest.mark.parametrize("is_linear", [False, True])
 @pytest.mark.parametrize("bits", [4, 8])
 @pytest.mark.parametrize("rotate", [False, True])
 @pytest.mark.parametrize("count", [300, 1100])
-def test_hnsw_pq_inner_product_scores_and_radius(tmp_path, bits, rotate, count):
+def test_hnsw_pq_inner_product_scores_and_radius(
+    tmp_path, bits, rotate, count, is_linear
+):
     rng = np.random.default_rng(903)
     vectors = rng.uniform(0.25, 1.5, size=(count, 16)).astype(np.float32)
     schema = zvec.CollectionSchema(
@@ -38,7 +41,11 @@ def test_hnsw_pq_inner_product_scores_and_radius(tmp_path, bits, rotate, count):
     path = str(tmp_path / "index")
     topk = 40
     writer = zvec.create_and_open(path, schema)
-    query = zvec.Query("vector", vector=vectors[0], param=zvec.HnswQueryParam(ef=2000))
+    query = zvec.Query(
+        "vector",
+        vector=vectors[0],
+        param=zvec.HnswQueryParam(ef=2000, is_linear=is_linear),
+    )
     try:
         for start in range(0, count, 200):
             assert all(
@@ -54,7 +61,11 @@ def test_hnsw_pq_inner_product_scores_and_radius(tmp_path, bits, rotate, count):
         before = writer.query(query, topk=topk, output_fields=[])
         # Positive inputs have positive approximate inner products. Comparing
         # two query routes alone would miss a score-sign error shared by both.
-        assert len(before) == topk
+        # PQ + IP 图遍历的可达候选可能少于 topk，增大 ef 不保证补齐。
+        # 显式线性扫描和默认阈值内的自动暴力扫描仍必须返回完整结果。
+        assert 0 < len(before) <= topk
+        if is_linear or count <= 1000:
+            assert len(before) == topk
         assert all(doc.score > 0 for doc in before)
         assert [doc.score for doc in before] == sorted(
             (doc.score for doc in before), reverse=True
@@ -68,11 +79,17 @@ def test_hnsw_pq_inner_product_scores_and_radius(tmp_path, bits, rotate, count):
         np.testing.assert_allclose(
             [doc.score for doc in after], [doc.score for doc in before]
         )
-        for radius in (after[topk // 2].score, after[0].score + 1.0):
+        ids, scores = reader.query_internal_ids(query, topk=topk, return_scores=True)
+        assert dict(zip(ids[ids >= 0], scores[ids >= 0])) == {
+            int(doc.id): doc.score for doc in after
+        }
+        assert np.all(ids[len(after) :] == -1)
+        assert np.all(np.isnan(scores[len(after) :]))
+        for radius in (after[len(after) // 2].score, after[0].score + 1.0):
             limited = zvec.Query(
                 "vector",
                 vector=vectors[0],
-                param=zvec.HnswQueryParam(ef=2000, radius=radius),
+                param=zvec.HnswQueryParam(ef=2000, radius=radius, is_linear=is_linear),
             )
             expected = {int(doc.id): doc.score for doc in after if doc.score >= radius}
             docs = reader.query(limited, topk=topk, output_fields=[])
