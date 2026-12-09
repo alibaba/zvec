@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <numeric>
@@ -3171,6 +3172,335 @@ TEST_F(FlatStreamerTest, LegacyThreeArgSegmentExtensionSupportsFlatOverwrite) {
   EXPECT_FLOAT_EQ(9.0f, static_cast<const float *>(block.data())[7]);
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, custom->close());
+}
+
+TEST_F(FlatStreamerTest, MemoryReadStorageReopenRebuildsMultiBlockIdMap) {
+  constexpr size_t kRows = 129;  // Spans 5 blocks of 32 rows.
+  constexpr size_t kDim = 8;
+  IndexMeta meta(IndexMeta::DT_FP32, kDim);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDim);
+  const auto key_for = [](size_t i) -> uint64_t { return 1000u + i * 7u; };
+  const auto vec_for = [](size_t i) {
+    std::array<float, kDim> v{};
+    for (size_t d = 0; d < kDim; ++d) {
+      v[d] = static_cast<float>(i * 10 + d) * 0.25f;
+    }
+    return v;
+  };
+
+  // Persist a multi-block FlatStreamer file (not FlatStreamer::dump(), which
+  // writes FlatSearcher format) so reopening exercises load_segment_keys_to_map.
+  const std::string file_path = dir_ + "memory_reopen_multiblock.idx";
+  {
+    auto stg = IndexFactory::CreateStorage("MMapFileStorage");
+    auto str = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_EQ(0, stg->init({}));
+    ASSERT_EQ(0, stg->open(file_path, true));
+    Params params;
+    params.set(PARAM_FLAT_USE_ID_MAP, true);
+    ASSERT_EQ(0, str->init(meta, params));
+    ASSERT_EQ(0, str->open(stg));
+    auto ctx = str->create_context();
+    for (size_t i = 0; i < kRows; ++i) {
+      const auto v = vec_for(i);
+      ASSERT_EQ(0, str->add_impl(key_for(i), v.data(), qmeta, ctx));
+    }
+    ASSERT_EQ(0, str->flush(0));
+    ctx.reset();
+    ASSERT_EQ(0, str->close());
+    ASSERT_EQ(0, stg->close());
+  }
+
+  std::ifstream in(file_path, std::ios::binary | std::ios::ate);
+  ASSERT_TRUE(in.is_open());
+  const auto file_size = static_cast<size_t>(in.tellg());
+  ASSERT_GT(file_size, 0u);
+  in.seekg(0, std::ios::beg);
+  std::vector<char> raw(file_size);
+  ASSERT_TRUE(in.read(raw.data(), static_cast<std::streamsize>(file_size)));
+
+  const std::string mem_key = "flat_streamer_memory_reopen_multiblock";
+  const auto remove_mem =
+      ScopeGuard::Make([&] { IndexMemory::Instance()->remove(mem_key); });
+  auto rope = IndexMemory::Instance()->create(mem_key);
+  ASSERT_NE(nullptr, rope);
+  auto &mem_block = rope->append(0);
+  ASSERT_EQ(raw.size(), mem_block.append(raw.data(), raw.size()));
+
+  auto mem_stg = IndexFactory::CreateStorage("MemoryReadStorage");
+  auto reopened = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_EQ(0, mem_stg->init({}));
+  ASSERT_EQ(0, mem_stg->open(mem_key, false));
+  Params params;
+  params.set(PARAM_FLAT_USE_ID_MAP, true);
+  ASSERT_EQ(0, reopened->init(meta, params));
+  ASSERT_EQ(0, reopened->open(mem_stg));
+
+  auto provider = reopened->create_provider();
+  ASSERT_NE(nullptr, provider);
+  for (size_t i : {size_t{0}, size_t{31}, size_t{32}, size_t{64}, size_t{128}}) {
+    const auto expected = vec_for(i);
+    IndexStorage::MemoryBlock got;
+    ASSERT_EQ(0, provider->get_vector(key_for(i), got)) << "row=" << i;
+    ASSERT_NE(nullptr, got.data());
+    EXPECT_EQ(0, std::memcmp(expected.data(), got.data(), sizeof(expected)))
+        << "row=" << i;
+  }
+  provider.reset();
+  ASSERT_EQ(0, reopened->close());
+  ASSERT_EQ(0, mem_stg->close());
+}
+
+TEST_F(FlatStreamerTest, BatchGetVectorsBudgetPolicyAndOnDemandOverwriteTracking) {
+  test::ScopedBudget scoped_budget(64UL << 20);
+  constexpr size_t kRows = 129;  // > kInlineBatch (128)
+  constexpr size_t kDim = 8;
+  constexpr size_t kElemBytes = kDim * sizeof(float);
+  IndexMeta meta(IndexMeta::DT_FP32, kDim);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDim);
+
+  const auto key_for = [](size_t i) -> uint64_t { return 2000u + i * 3u; };
+  const auto vec_for = [](size_t i) {
+    std::array<float, kDim> v{};
+    v.fill(static_cast<float>(i + 1));
+    return v;
+  };
+  std::vector<uint64_t> all_keys(kRows);
+  for (size_t i = 0; i < kRows; ++i) all_keys[i] = key_for(i);
+
+  const std::string path = dir_ + "batch_get_vectors_budget_policy.idx";
+  {
+    auto stg = IndexFactory::CreateStorage("MMapFileStorage");
+    auto str = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_EQ(0, stg->init({}));
+    ASSERT_EQ(0, stg->open(path, true));
+    ASSERT_EQ(0, str->init(meta, {}));
+    ASSERT_EQ(0, str->open(stg));
+    auto ctx = str->create_context();
+    for (size_t i = 0; i < kRows; ++i) {
+      const auto v = vec_for(i);
+      ASSERT_EQ(0, str->add_impl(key_for(i), v.data(), qmeta, ctx));
+    }
+    ASSERT_EQ(0, str->flush(0));
+    ctx.reset();
+    ASSERT_EQ(0, str->close());
+    ASSERT_EQ(0, stg->close());
+  }
+
+  // 1) FileReadStorage (use_pool_budget_=false, overwrite_state_=nullptr):
+  // 2x2 matrix ({128, 129} x {unreserved, pre-reserved}) succeeds with exact
+  // headroom = count * kElemBytes (only vector read buffers are charged), and
+  // fails cleanly with IndexError_NoMemory below that threshold.
+  {
+    auto file_stg = IndexFactory::CreateStorage("FileReadStorage");
+    auto str = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_EQ(0, file_stg->init({}));
+    ASSERT_EQ(0, file_stg->open(path, false));
+    ASSERT_EQ(0, str->init(meta, {}));
+    ASSERT_EQ(0, str->open(file_stg));
+    auto prov = str->create_provider();
+
+    for (uint32_t count : {128u, 129u}) {
+      for (bool pre_reserve : {false, true}) {
+        SCOPED_TRACE("file count=" + std::to_string(count) +
+                     " pre_reserve=" + std::to_string(pre_reserve));
+        std::vector<IndexStorage::MemoryBlock> blocks;
+        if (pre_reserve) blocks.reserve(count);
+        test::WithBudgetHeadroom(count * kElemBytes, [&] {
+          ASSERT_EQ(0, prov->get_vectors(all_keys.data(), count, blocks));
+        });
+        ASSERT_EQ(count, blocks.size());
+        for (size_t i : {size_t{0}, size_t{count - 1}}) {
+          const auto expected = vec_for(i);
+          ASSERT_NE(nullptr, blocks[i].data());
+          EXPECT_EQ(0, std::memcmp(expected.data(), blocks[i].data(),
+                                   kElemBytes));
+        }
+      }
+      // Strictly below vector-read buffer demand -> NoMemory + empty blocks.
+      std::vector<IndexStorage::MemoryBlock> blocks;
+      blocks.reserve(count);
+      test::WithBudgetHeadroom(count * kElemBytes - 1, [&] {
+        EXPECT_EQ(IndexError_NoMemory,
+                  prov->get_vectors(all_keys.data(), count, blocks));
+      });
+      EXPECT_TRUE(blocks.empty());
+    }
+    prov.reset();
+    ASSERT_EQ(0, str->close());
+    ASSERT_EQ(0, file_stg->close());
+  }
+
+  // 2) Read-only BufferReadStorage in pure bypass mode (use_pool_budget_=true,
+  // overwrite_state_=nullptr, count=129): locs & blocks.reserve remain
+  // budgeted while row_keys is skipped.
+  {
+    // Persist the same streamer index into BufferStorage with a sparse trailing
+    // pad segment so metadata_bytes >> unpacker scratch (> 64 KiB), allowing
+    // BufferReadStorage::open() to unpack cleanly while forcing bypass mode.
+    const std::string bypass_path = dir_ + "batch_get_vectors_bypass_ro.idx";
+    {
+      auto stg = IndexFactory::CreateStorage("BufferStorage");
+      auto str = IndexFactory::CreateStreamer("FlatStreamer");
+      ASSERT_EQ(0, stg->init({}));
+      ASSERT_EQ(0, stg->open(bypass_path, true));
+      ASSERT_EQ(0, str->init(meta, {}));
+      ASSERT_EQ(0, str->open(stg));
+      auto ctx = str->create_context();
+      for (size_t i = 0; i < kRows; ++i) {
+        const auto v = vec_for(i);
+        ASSERT_EQ(0, str->add_impl(key_for(i), v.data(), qmeta, ctx));
+      }
+      ASSERT_EQ(0, str->flush(0));
+      ctx.reset();
+      ASSERT_EQ(0, str->close());
+      ASSERT_EQ(0, stg->append("bypass_pad", 16384 * kVectorPageSize));
+      ASSERT_EQ(0, stg->flush());
+      ASSERT_EQ(0, stg->close());
+    }
+    const size_t file_size = std::filesystem::file_size(bypass_path);
+    const size_t page_count =
+        file_size == 0 ? 0 : (file_size - 1) / kVectorPageSize + 1;
+    const size_t metadata_bytes =
+        VecBufferPool::metadata_bytes_for_page_count(page_count);
+    ASSERT_GT(metadata_bytes, 64UL << 10);
+
+    auto bp_stg = IndexFactory::CreateStorage("BufferReadStorage");
+    ASSERT_EQ(0, bp_stg->init({}));
+    test::WithBudgetHeadroom(metadata_bytes, [&] {
+      ASSERT_EQ(0, bp_stg->open(bypass_path, false));
+    });
+    ASSERT_NE(nullptr, bp_stg->vec_buffer_pool());
+    ASSERT_FALSE(bp_stg->vec_buffer_pool()->cache_enabled());
+
+    auto str = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_EQ(0, str->init(meta, {}));
+    ASSERT_EQ(0, str->open(bp_stg));
+    auto prov = str->create_provider();
+
+    constexpr size_t kAlign = 4096UL;
+    const size_t vec_buf_bytes = kRows * kAlign;
+    const size_t locs_bytes = kRows * sizeof(VectorLocation);
+    const size_t row_keys_bytes = kRows * (3 * sizeof(uint32_t));
+    const size_t blocks_cap_bytes = kRows * sizeof(IndexStorage::MemoryBlock);
+
+    // Pre-reserved blocks: upper bound (enough for locs + vectors, NOT
+    // row_keys) succeeds; lower bound (not enough for locs) returns NoMemory.
+    {
+      std::vector<IndexStorage::MemoryBlock> blocks;
+      blocks.reserve(kRows);
+      test::WithBudgetHeadroom(vec_buf_bytes + locs_bytes + row_keys_bytes / 2,
+                               [&] {
+        ASSERT_EQ(0, prov->get_vectors(all_keys.data(), kRows, blocks));
+      });
+      ASSERT_EQ(kRows, blocks.size());
+      const auto expected_last = vec_for(kRows - 1);
+      EXPECT_EQ(0, std::memcmp(expected_last.data(), blocks.back().data(),
+                               kElemBytes));
+    }
+    {
+      std::vector<IndexStorage::MemoryBlock> blocks;
+      blocks.reserve(kRows);
+      test::WithBudgetHeadroom(vec_buf_bytes + locs_bytes / 2, [&] {
+        EXPECT_EQ(IndexError_NoMemory,
+                  prov->get_vectors(all_keys.data(), kRows, blocks));
+      });
+      EXPECT_TRUE(blocks.empty());
+    }
+    // Unreserved blocks: blocks.reserve(kRows) is scoped before vector reads
+    // and must fail NoMemory when headroom < locs + blocks_cap, while the
+    // non-row_keys upper bound still succeeds.
+    {
+      std::vector<IndexStorage::MemoryBlock> blocks;
+      test::WithBudgetHeadroom(locs_bytes + blocks_cap_bytes - 1, [&] {
+        EXPECT_EQ(IndexError_NoMemory,
+                  prov->get_vectors(all_keys.data(), kRows, blocks));
+      });
+      EXPECT_TRUE(blocks.empty());
+      EXPECT_EQ(0u, blocks.capacity());
+    }
+    {
+      std::vector<IndexStorage::MemoryBlock> blocks;
+      test::WithBudgetHeadroom(vec_buf_bytes + locs_bytes + row_keys_bytes / 2,
+                               [&] {
+        ASSERT_EQ(0, prov->get_vectors(all_keys.data(), kRows, blocks));
+      });
+      ASSERT_EQ(kRows, blocks.size());
+    }
+    prov.reset();
+    ASSERT_EQ(0, str->close());
+    ASSERT_EQ(0, bp_stg->close());
+  }
+
+  // 3) Writable BufferStorage (use_pool_budget_=true, overwrite_state_!=null,
+  // count=129 > 128): concurrent overwrite returns Busy with empty blocks and
+  // retry succeeds; budget exhaustion returns NoMemory with empty blocks and
+  // clean guard unregistration, then retry succeeds.
+  {
+    const std::string wpath = dir_ + "batch_get_vectors_writable_bp.idx";
+    auto raw_stg = IndexFactory::CreateStorage("BufferStorage");
+    auto stg = std::make_shared<FailingFlatStorage>(raw_stg);
+    auto str = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_EQ(0, stg->init({}));
+    ASSERT_EQ(0, stg->open(wpath, true));
+    ASSERT_EQ(0, str->init(meta, {}));
+    ASSERT_EQ(0, str->open(stg));
+    auto ctx = str->create_context();
+    for (size_t i = 0; i < kRows; ++i) {
+      const auto v = vec_for(i);
+      ASSERT_EQ(0, str->add_with_id_impl(static_cast<uint32_t>(i), v.data(),
+                                         qmeta, ctx));
+    }
+    auto prov = str->create_provider();
+    std::vector<uint64_t> pos_keys(kRows);
+    std::iota(pos_keys.begin(), pos_keys.end(), uint64_t{0});
+
+    // 3a) Concurrent overwrite of row 0 during count=129 batch read -> Busy.
+    std::array<float, kDim> updated0{};
+    updated0.fill(777.0f);
+    test::PauseLatch latch;
+    stg->set_before_read([&] { latch.pause_once(); });
+    std::vector<IndexStorage::MemoryBlock> blocks;
+    auto reader = std::async(std::launch::async, [&] {
+      return prov->get_vectors(pos_keys.data(), kRows, blocks);
+    });
+    latch.wait_arrived();
+    stg->set_before_read({});
+    ASSERT_EQ(0, str->add_with_id_impl(0u, updated0.data(), qmeta, ctx));
+    latch.release();
+    EXPECT_EQ(IndexError_Busy, reader.get());
+    EXPECT_TRUE(blocks.empty());
+
+    ASSERT_EQ(0, prov->get_vectors(pos_keys.data(), kRows, blocks));
+    ASSERT_EQ(kRows, blocks.size());
+    EXPECT_EQ(0, std::memcmp(updated0.data(), blocks[0].data(), kElemBytes));
+    blocks.clear();
+
+    // 3b) Budget exhaustion during count=129 batch read -> NoMemory + retry.
+    // Flush dirty pages first so DrainEvictablePages() leaves no reclaimable
+    // pages when testing heap_locs/heap_keys admission failure.
+    ASSERT_EQ(0, str->flush(0));
+    test::WithBudgetHeadroom(64 * sizeof(VectorLocation), [&] {
+      EXPECT_EQ(IndexError_NoMemory,
+                prov->get_vectors(pos_keys.data(), kRows, blocks));
+    });
+    EXPECT_TRUE(blocks.empty());
+
+    ASSERT_EQ(0, prov->get_vectors(pos_keys.data(), kRows, blocks));
+    ASSERT_EQ(kRows, blocks.size());
+    EXPECT_EQ(0, std::memcmp(updated0.data(), blocks[0].data(), kElemBytes));
+    const auto expected_last = vec_for(kRows - 1);
+    EXPECT_EQ(0, std::memcmp(expected_last.data(), blocks.back().data(),
+                             kElemBytes));
+
+    blocks.clear();
+    prov.reset();
+    ctx.reset();
+    ASSERT_EQ(0, str->close());
+    ASSERT_EQ(0, stg->close());
+  }
 }
 
 #if defined(__GNUC__) || defined(__GNUG__)

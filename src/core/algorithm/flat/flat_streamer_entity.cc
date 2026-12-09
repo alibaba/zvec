@@ -1530,29 +1530,29 @@ int FlatStreamerEntity::get_vectors_by_key(
   if (!count) return 0;
   if (count > blocks.max_size()) return IndexError_NoMemory;
 
-  const bool mapped_storage = IsMappedFileStorage(*storage_);
+  const bool use_pool_budget = use_pool_budget_;
+  const bool track_overwrites = overwrite_state_ != nullptr;
   constexpr size_t kInlineBatch = 128;
   std::array<VectorLocation, kInlineBatch> inline_locs;
   std::array<ActiveOverwriteRead::RowKey, kInlineBatch> inline_keys;
-  std::vector<VectorLocation> mapped_locs;
-  std::vector<ActiveOverwriteRead::RowKey> mapped_keys;
-  ailego::BudgetedVector<VectorLocation> budgeted_locs;
-  ailego::BudgetedVector<ActiveOverwriteRead::RowKey> budgeted_keys;
+  ailego::ConditionalBudgetedVector<VectorLocation> heap_locs{
+      ailego::ConditionalBudgetedAllocator<VectorLocation>{use_pool_budget}};
+  ailego::ConditionalBudgetedVector<ActiveOverwriteRead::RowKey> heap_keys{
+      ailego::ConditionalBudgetedAllocator<ActiveOverwriteRead::RowKey>{
+          use_pool_budget}};
   auto *locs = inline_locs.data();
-  auto *row_keys = inline_keys.data();
+  ActiveOverwriteRead::RowKey *row_keys =
+      track_overwrites ? inline_keys.data() : nullptr;
   if (count > inline_locs.size()) {
-    if (mapped_storage) {
-      mapped_locs.resize(count);
-      mapped_keys.resize(count);
-      locs = mapped_locs.data();
-      row_keys = mapped_keys.data();
-    } else {
-      budgeted_locs.resize(count);
-      budgeted_keys.resize(count);
-      locs = budgeted_locs.data();
-      row_keys = budgeted_keys.data();
+    heap_locs.resize(count);
+    locs = heap_locs.data();
+    if (track_overwrites) {
+      heap_keys.resize(count);
+      row_keys = heap_keys.data();
     }
   }
+  // Declared after inline_keys/heap_keys so guard unregisters before row_keys
+  // storage is destroyed on every exit path.
   ActiveOverwriteRead read_guard;
   {
     std::shared_lock<ailego::SharedMutex> lock(key_info_map_lock_,
@@ -1561,24 +1561,26 @@ int FlatStreamerEntity::get_vectors_by_key(
     for (uint32_t i = 0; i < count; ++i) {
       const int resolved = resolve_key_locked(keys[i], &locs[i]);
       if (resolved != 0) return resolved;
-      uint32_t block_index = 0;
-      uint32_t slot = 0;
-      decode_location(locs[i], &block_index, &slot);
-      row_keys[i] = {locs[i].segment_id, block_index, slot};
+      if (track_overwrites) {
+        uint32_t block_index = 0;
+        uint32_t slot = 0;
+        decode_location(locs[i], &block_index, &slot);
+        row_keys[i] = {locs[i].segment_id, block_index, slot};
+      }
     }
-    if (!begin_batch_overwrite_read(row_keys, count, &read_guard)) {
+    if (track_overwrites &&
+        !begin_batch_overwrite_read(row_keys, count, &read_guard)) {
       return IndexError_Busy;
     }
   }
 
   if (count > blocks.capacity()) {
-    if (mapped_storage) {
-      // Growing the caller's vector of mapped views does not need BP admission.
-      blocks.reserve(count);
-    } else {
+    if (use_pool_budget) {
       ailego::MemoryReservation reservation;
       reservation.add_for_allocation(sizeof(blocks.front()) * count,
                                      [&] { blocks.reserve(count); });
+    } else {
+      blocks.reserve(count);
     }
   }
   const size_t bytes = index_meta_.element_size();
