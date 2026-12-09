@@ -45,6 +45,10 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
     return owner_->entity().retain_stable_data(lifetime);
   }
 
+  bool budget_borrowed_tables() const override {
+    return owner_->is_open() && owner_->entity().uses_buffer_pool();
+  }
+
   //! Retrieve count of vectors
   size_t count() const override {
     return total_vector_count_;

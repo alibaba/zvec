@@ -95,18 +95,24 @@ class IndexStorage : public IndexModule {
       return mb;
     }
 
-    //! Reserve before allocating; the charge follows ownership, including
-    //! copies and blocks that outlive their storage. Zero alignment uses
-    //! malloc.
-    static MemoryBlock AllocateOwned(size_t size, size_t alignment = 0) {
+    //! Reserve before allocating when budgeted is true; the charge follows
+    //! ownership, including copies and blocks that outlive their storage. Zero
+    //! alignment uses malloc.
+    static MemoryBlock AllocateOwned(size_t size, size_t alignment = 0,
+                                     bool budgeted = true) {
       MemoryBlock mb;
       mb.type_ = MemoryBlockType::MBT_HEAP_SCRATCH;
       if (!size) return mb;
-      mb.scratch_charge_.add_for_allocation(size, [&] {
+      auto alloc = [&] {
         mb.data_ = alignment ? ailego_aligned_malloc(size, alignment)
                              : ailego_malloc(size);
         if (!mb.data_) throw std::bad_alloc();
-      });
+      };
+      if (budgeted) {
+        mb.scratch_charge_.add_for_allocation(size, alloc);
+      } else {
+        alloc();
+      }
       mb.scratch_size_ = size;
       mb.scratch_capacity_ = size;
       return mb;
@@ -457,7 +463,9 @@ class IndexStorage : public IndexModule {
 
     //! Deep-copy heap scratch ownership.
     void deep_copy_from(const MemoryBlock &rhs) {
-      auto copy = AllocateOwned(rhs.data_ ? rhs.scratch_size_ : 0);
+      const bool budgeted = rhs.type_ != MemoryBlockType::MBT_HEAP_SCRATCH ||
+                            rhs.scratch_charge_.bytes() > 0;
+      auto copy = AllocateOwned(rhs.data_ ? rhs.scratch_size_ : 0, 0, budgeted);
       if (rhs.data_ && rhs.scratch_size_)
         std::memcpy(copy.data_, rhs.data_, rhs.scratch_size_);
       *this = std::move(copy);

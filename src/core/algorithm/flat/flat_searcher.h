@@ -197,17 +197,21 @@ class FlatSearcher : public IndexSearcher {
                : nullptr;
   }
 
-  int get_vector(key_t key, IndexStorage::MemoryBlock &block) const override {
+  int get_vector(key_t key, IndexStorage::MemoryBlock &block) const override
+      try {
     if (!container_) {
       block.reset();
       return IndexError_NoReady;
     }
-    auto provider = this->create_provider();
+    auto provider = this->create_flat_provider();
     if (!provider) {
       block.reset();
       return IndexError_NoReady;
     }
     return provider->get_vector(key, block);
+  } catch (const std::bad_alloc &) {
+    block.reset();
+    return IndexError_NoMemory;
   }
 
  private:

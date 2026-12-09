@@ -26,8 +26,10 @@ namespace zvec {
 namespace core {
 
 template <size_t BATCH_SIZE>
-IndexProvider::Pointer FlatSearcher<BATCH_SIZE>::create_provider() const {
+IndexProvider::Pointer FlatSearcher<BATCH_SIZE>::create_provider() const try {
   return create_flat_provider();
+} catch (const std::bad_alloc &) {
+  return nullptr;
 }
 
 template <size_t BATCH_SIZE>

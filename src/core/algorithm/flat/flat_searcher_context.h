@@ -124,8 +124,15 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
     return IndexError_NoMemory;
   }
 
-  int topk_to_group_result(IndexGroupDocumentList &result) {
-    auto provider = fetch_vector_ ? owner_->create_flat_provider() : nullptr;
+  int topk_to_group_result(
+      IndexGroupDocumentList &result,
+      const FlatSearcherProvider<BATCH_SIZE> *existing_provider = nullptr) {
+    std::shared_ptr<FlatSearcherProvider<BATCH_SIZE>> owned_provider;
+    const FlatSearcherProvider<BATCH_SIZE> *provider = existing_provider;
+    if (fetch_vector_ && !provider) {
+      owned_provider = owner_->create_flat_provider();
+      provider = owned_provider.get();
+    }
     if (fetch_vector_ && !provider) {
       return IndexError_NoReady;
     }
@@ -1410,7 +1417,8 @@ int FlatSearcherContext<BATCH_SIZE>::group_by_search_impl(
         topk_heap.emplace(id, target_id, dist, key);
       }
     }
-    const int ret = this->topk_to_group_result(group_results_[q]);
+    const int ret =
+        this->topk_to_group_result(group_results_[q], provider.get());
     this->group_topk_heaps().clear();
     if (ret != 0) return ret;
     query = static_cast<const char *>(query) + qmeta.element_size();
@@ -1451,7 +1459,8 @@ int FlatSearcherContext<BATCH_SIZE>::search_bf_by_p_keys_impl(
           topk_heap.emplace(id, id, dist, pk);
         }
       }
-      const int ret = this->topk_to_group_result(group_results_[q]);
+      const int ret =
+          this->topk_to_group_result(group_results_[q], provider.get());
       this->group_topk_heaps().clear();
       if (ret != 0) return ret;
       query = static_cast<const char *>(query) + qmeta.element_size();

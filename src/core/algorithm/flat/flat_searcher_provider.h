@@ -20,6 +20,7 @@
 #include <memory>
 #include <zvec/ailego/buffer/budgeted_allocator.h>
 #include "utility/legacy_read_buffer.h"
+#include "utility/stable_vector_holder.h"
 #include "flat_distance_matrix.h"
 #include "flat_searcher.h"
 #include "flat_utility.h"
@@ -30,7 +31,7 @@ namespace core {
 /*! Brute Force Searcher Provider
  */
 template <size_t BATCH_SIZE>
-class FlatSearcherProvider : public IndexProvider {
+class FlatSearcherProvider : public IndexProvider, public StableVectorHolder {
  public:
   //! Constructor
   FlatSearcherProvider(const FlatSearcher<BATCH_SIZE> *owner,
@@ -39,7 +40,16 @@ class FlatSearcherProvider : public IndexProvider {
         features_segment_(std::move(features)),
         feature_size_(owner->meta().element_size()),
         total_vector_count_(features_segment_->data_size() / feature_size_),
-        magic_(owner->magic()) {}
+        magic_(owner->magic()),
+        use_pool_budget_(owner->use_pool_budget()) {}
+
+  int retain_stable_data(std::shared_ptr<const void> * /*lifetime*/) override {
+    return IndexError_NotImplemented;
+  }
+
+  bool budget_borrowed_tables() const override {
+    return use_pool_budget_;
+  }
 
   //! Create a new iterator
   IndexProvider::Iterator::Pointer create_iterator() override {
@@ -235,7 +245,8 @@ class FlatSearcherProvider : public IndexProvider {
       const size_t block_size = feature_size_ * BATCH_SIZE;
       const size_t offset = (index - index % BATCH_SIZE) * feature_size_;
 
-      auto owned = IndexStorage::MemoryBlock::AllocateOwned(feature_size_);
+      auto owned = IndexStorage::MemoryBlock::AllocateOwned(feature_size_, 0,
+                                                            use_pool_budget_);
       IndexStorage::MemoryBlock read_block;
       if (features_segment_->read(offset, read_block, block_size) !=
               block_size ||
@@ -283,6 +294,7 @@ class FlatSearcherProvider : public IndexProvider {
   size_t feature_size_{0};
   size_t total_vector_count_{0};
   uint32_t magic_{0};
+  bool use_pool_budget_{false};
 };
 
 }  // namespace core

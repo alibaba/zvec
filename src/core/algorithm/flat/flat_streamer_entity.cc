@@ -1630,7 +1630,8 @@ int FlatStreamerEntity::retain_stable_data(
   return 0;
 }
 
-IndexProvider::Iterator::Pointer FlatStreamerEntity::creater_iterator() const {
+IndexProvider::Iterator::Pointer FlatStreamerEntity::creater_iterator() const
+    try {
   // An external scan requires a request-bound source.
   if (use_external_vector_ || !storage_) return nullptr;
   auto entity = std::make_shared<FlatStreamerEntity>(stats_);
@@ -1640,6 +1641,11 @@ IndexProvider::Iterator::Pointer FlatStreamerEntity::creater_iterator() const {
   const size_t published = vector_count();
   entity->index_meta_ = index_meta_;
   entity->storage_ = storage_;
+  entity->use_pool_budget_ = use_pool_budget_;
+  decltype(entity->segments_)(
+      ailego::ConditionalBudgetedAllocator<IndexStorage::Segment::Pointer>(
+          use_pool_budget_))
+      .swap(entity->segments_);
   entity->overwrite_state_ = overwrite_state_;
   entity->meta_.header.block_size = meta_.header.block_size;
   entity->meta_.header.block_vector_count = meta_.header.block_vector_count;
@@ -1663,6 +1669,8 @@ IndexProvider::Iterator::Pointer FlatStreamerEntity::creater_iterator() const {
   }
 
   return std::make_unique<Iterator>(entity);
+} catch (const std::bad_alloc &) {
+  return nullptr;
 }
 
 FlatStreamerEntity::Iterator::Iterator(
