@@ -88,9 +88,10 @@ class StableMultiPassIndexHolder
 // The cache allocator charges the new slot array before releasing the old one.
 // Use the same budget policy for each separately allocated vector payload.
 template <typename DocCache>
-inline int AddToDocCache(
-    DocCache &doc_cache, std::atomic<uint32_t> &doc_cache_count,
-    uint32_t doc_id, const void *data, size_t vec_bytes) try {
+inline int AddToDocCache(DocCache &doc_cache,
+                         std::atomic<uint32_t> &doc_cache_count,
+                         uint32_t doc_id, const void *data,
+                         size_t vec_bytes) try {
   // A collected row has the fixed width of the index. Overwrite its bytes
   // under the caller's cache lock without allocating a second payload.
   if (doc_id < doc_cache.size() && doc_cache[doc_id].first != kInvalidKey) {
@@ -127,8 +128,8 @@ inline int AddToDocCache(
 
 template <core::IndexMeta::DataType DT, typename T, typename DocCache>
 inline int BuildMultiPassHolderImpl(
-    uint32_t dimension, const DocCache &doc_cache,
-    bool budget_memory, core::IndexHolder::Pointer *holder_out) try {
+    uint32_t dimension, const DocCache &doc_cache, bool budget_memory,
+    core::IndexHolder::Pointer *holder_out) try {
   size_t valid_count = 0;
   size_t payload_bytes = 0;
   for (const auto &doc : doc_cache) {
@@ -168,10 +169,11 @@ inline int BuildMultiPassHolderImpl(
 }
 
 template <typename DocCache>
-inline int BuildMultiPassHolder(
-    DataType data_type, uint32_t dimension, const DocCache &doc_cache,
-    const core::IndexConverter::Pointer &converter,
-    core::IndexHolder::Pointer *holder, bool budget_memory = false) {
+inline int BuildMultiPassHolder(DataType data_type, uint32_t dimension,
+                                const DocCache &doc_cache,
+                                const core::IndexConverter::Pointer &converter,
+                                core::IndexHolder::Pointer *holder,
+                                bool budget_memory = false) {
   int ret = 0;
   switch (data_type) {
     case DataType::DT_FP16:

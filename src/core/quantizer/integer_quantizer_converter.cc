@@ -398,8 +398,8 @@ class IntegerQuantizerConverter : public IndexConverter {
       quantizer->set_bias(bias);
       LOG_DEBUG("Init Converter with bias=%f", bias);
     }
-    bool disable_bias = metric_name == "InnerProduct" ||
-                        metric_name == "MipsSquaredEuclidean";
+    bool disable_bias =
+        metric_name == "InnerProduct" || metric_name == "MipsSquaredEuclidean";
     params.get(P_NAME(CONVERTER_DISABLE_BIAS), &disable_bias);
     quantizer->set_non_bias(disable_bias);
     return quantizer;

@@ -367,8 +367,9 @@ class ZVEC_CORE_API Index {
   // still pending reopen after build inputs have been released.
   std::optional<uint32_t> dumped_doc_count_{};
 
-  using DocCacheEntry = std::pair<
-      uint64_t, std::basic_string<char, std::char_traits<char>,
+  using DocCacheEntry =
+      std::pair<uint64_t,
+                std::basic_string<char, std::char_traits<char>,
                                   ailego::ConditionalBudgetedAllocator<char>>>;
   using DocCache = ailego::ConditionalBudgetedVector<DocCacheEntry>;
 
