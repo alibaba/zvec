@@ -14,7 +14,7 @@
 
 include(${PROJECT_ROOT_DIR}/cmake/bazel.cmake)
 
-file(GLOB_RECURSE ALL_TEST_SRCS *_test.c)
+file(GLOB_RECURSE ALL_TEST_SRCS CONFIGURE_DEPENDS *_test.c)
 
 foreach(CC_SRCS ${ALL_TEST_SRCS})
   get_filename_component(CC_TARGET ${CC_SRCS} NAME_WE)

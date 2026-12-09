@@ -36,7 +36,7 @@ if(APPLE)
   )
 endif()
 
-file(GLOB ALL_TEST_SRCS *_test.cc)
+file(GLOB ALL_TEST_SRCS CONFIGURE_DEPENDS *_test.cc)
 
 # The collection DiskAnn stress cases repeatedly rebuild large indexes and are
 # intended for desktop CI. Mobile CI exercises DiskAnn through the focused

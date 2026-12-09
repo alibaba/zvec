@@ -58,7 +58,7 @@ db_test_force_load_core(collection_optimizer)
 
 
 # Build test executables
-file(GLOB ALL_TEST_SRCS *_test.cc)
+file(GLOB ALL_TEST_SRCS CONFIGURE_DEPENDS *_test.cc)
 foreach(CC_SRCS ${ALL_TEST_SRCS})
     get_filename_component(CC_TARGET ${CC_SRCS} NAME_WE)
     cc_gmock(
