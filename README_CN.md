@@ -69,9 +69,9 @@ Zvec 提供多语言 SDK，分为 Zvec 团队官方维护与社区维护：
 | [Rust](https://crates.io/crates/zvec-rust) | `cargo add zvec-rust` | [zvec-rust](https://github.com/zvec-ai/zvec-rust) | Zvec 团队 |
 | [Java](https://central.sonatype.com/artifact/org.zvec/zvec-java) | `org.zvec:zvec-java`（Maven） | [zvec-java](https://github.com/zvec-ai/zvec-java) | Zvec 团队 |
 | [Dart / Flutter](https://pub.dev/packages/zvec) | `flutter pub add zvec` | [zvec-dart](https://github.com/zvec-ai/zvec-dart) | Zvec 团队 |
-| [.NET / C#](https://www.nuget.org/packages/Zvec)<br>`Zvec` | `dotnet add package Zvec` | [zvec-dotnet](https://github.com/thebitbrine/zvec-dotnet) | 社区 · [@thebitbrine](https://github.com/thebitbrine) |
-| [.NET / C#](https://www.nuget.org/packages/ZVec.NET)<br>`ZVec.NET` | `dotnet add package ZVec.NET --prerelease` | [AdamSystems.ZVec.NET](https://github.com/ahmedSamir50/AdamSystems.ZVec.NET) | 社区 · [@ahmedSamir50](https://github.com/ahmedSamir50) |
-| [Elixir](https://hex.pm/packages/zvex)<br>`zvex` | `{:zvex, "~> 0.4"}` | [zvex](https://github.com/edlontech/zvex) | 社区 · [@ycastorium](https://github.com/ycastorium) |
+| [.NET / C#](https://www.nuget.org/packages/Zvec) | `dotnet add package Zvec` | [zvec-dotnet](https://github.com/thebitbrine/zvec-dotnet) | 社区 · [@thebitbrine](https://github.com/thebitbrine) |
+| [.NET / C#](https://www.nuget.org/packages/ZVec.NET) | `dotnet add package ZVec.NET --prerelease` | [AdamSystems.ZVec.NET](https://github.com/ahmedSamir50/AdamSystems.ZVec.NET) | 社区 · [@ahmedSamir50](https://github.com/ahmedSamir50) |
+| [Elixir](https://hex.pm/packages/zvex) | `{:zvex, "~> 0.4"}` | [zvex](https://github.com/edlontech/zvex) | 社区 · [@ycastorium](https://github.com/ycastorium) |
 
 Python 需 64 位 Python 3.10–3.14；Java 需 Java 8+。
 
