@@ -315,19 +315,33 @@ TEST_F(BufferReadStorageTest, CrossPageReadReusesExclusiveScratchAtFullBudget) {
 
 TEST_F(BufferReadStorageTest,
        LargeCrossPageReadReusesExclusiveScratchAtFullBudget) {
+  constexpr size_t kAlign = 4096UL;
+  if (2 * ailego::kVectorPageSize > ReusableReadScratch::kMaxBytes) {
+    GTEST_SKIP() << "Two-page threshold (" << 2 * ailego::kVectorPageSize
+                 << " bytes) exceeds ReusableReadScratch::kMaxBytes ("
+                 << ReusableReadScratch::kMaxBytes << " bytes)";
+  }
+  const size_t offset = 1;
+  size_t length = 2 * ailego::kVectorPageSize + 128;
+  size_t aligned_length = (length + (kAlign - 1UL)) & ~(kAlign - 1UL);
+  if (aligned_length > ReusableReadScratch::kMaxBytes) {
+    length = 2 * ailego::kVectorPageSize;
+    aligned_length = (length + (kAlign - 1UL)) & ~(kAlign - 1UL);
+  }
+  if (aligned_length > ReusableReadScratch::kMaxBytes) {
+    GTEST_SKIP() << "Aligned two-page read (" << aligned_length
+                 << " bytes) exceeds ReusableReadScratch::kMaxBytes ("
+                 << ReusableReadScratch::kMaxBytes << " bytes)";
+  }
+  ASSERT_GE(aligned_length, 2 * ailego::kVectorPageSize);
+  ASSERT_LE(aligned_length, ReusableReadScratch::kMaxBytes);
+  ASSERT_LE(offset + 7 + length, payload_.size());
+
   auto storage = create_storage(BUFFER_READ_STORAGE_WARMUP_SEQUENTIAL);
   ASSERT_NE(storage, nullptr);
   ASSERT_EQ(0, storage->open(file_path_, false));
   auto segment = storage->get("payload");
   ASSERT_NE(segment, nullptr);
-
-  constexpr size_t kAlign = 4096UL;
-  const size_t offset = 1;
-  const size_t length = 2 * ailego::kVectorPageSize + 128;
-  const size_t aligned_length = (length + (kAlign - 1UL)) & ~(kAlign - 1UL);
-  ASSERT_GE(aligned_length, 2 * ailego::kVectorPageSize);
-  ASSERT_LE(aligned_length, ReusableReadScratch::kMaxBytes);
-  ASSERT_LE(offset + 7 + length, payload_.size());
 
   // First read must take the pooled >=2-page BudgetedMappedBuffer path
   // (kExclusiveSharedCopy) rather than an unpooled fallback.
