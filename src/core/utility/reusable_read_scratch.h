@@ -365,7 +365,11 @@ class ReusableReadScratch {
       }
       bool reusable(size_t bytes, size_t alignment) const noexcept override {
         std::lock_guard<std::mutex> lock(worker->mutex_);
-        return readers == 1 && fits(bytes, alignment);
+        // Shared batch-slice arenas (deep_copy == false) must never advertise
+        // writable caller reuse, including to older SDK headers that invoke
+        // ScratchLease::reusable() directly without checking
+        // MBT_SHARED_SCRATCH.
+        return deep_copy && readers == 1 && fits(bytes, alignment);
       }
       bool fits(size_t bytes, size_t alignment) const {
         return capacity >= bytes &&

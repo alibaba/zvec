@@ -33,6 +33,7 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_helper.h>
 #include <zvec/core/framework/index_mapping.h>
+#include "utility/reusable_read_scratch.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
 
 using namespace zvec;
@@ -1806,6 +1807,7 @@ TEST_F(BufferStorageWriteTest, ResidentBatchReusesOnlyReleasedScratch) {
   blocks[0].reset();
   blocks[1].reset();
   // This last lease still describes only a slice of the reusable arena.
+  EXPECT_FALSE(live.can_reuse_scratch(128, /*alignment=*/0));
   EXPECT_FALSE(live.can_reuse_scratch(256, /*alignment=*/0));
 
   std::swap(reads[0].offset, reads[1].offset);
@@ -1831,6 +1833,36 @@ TEST_F(BufferStorageWriteTest, ResidentBatchReusesOnlyReleasedScratch) {
   blocks[0].reset();
   blocks[1].reset();
   EXPECT_EQ(before_open, memory.external_used());
+}
+
+TEST_F(BufferStorageWriteTest,
+       SharedBatchArenaLeaseRejectsCallerWritableReuse) {
+  ReusableReadScratch scratch;
+  using Block = IndexStorage::MemoryBlock;
+  auto allocate_shared = [] {
+    auto arena = std::make_shared<std::vector<char>>(256, 0);
+    return Block::MakeSharedView(arena->data(), arena);
+  };
+  auto allocate_owned = [] { return Block::AllocateOwned(256, 64); };
+
+  // Shared batch-slice arena (deep_copy=false): even with readers == 1 on the
+  // MBT_REUSABLE_SCRATCH block itself, ScratchLease::reusable() must return
+  // false so old SDK clients invoking scratch_lease_->reusable() directly never
+  // treat a read-only batch slice as writable scratch.
+  Block shared_arena = scratch.acquire<false>(256, 64, /*deep_copy=*/false,
+                                              allocate_shared);
+  ASSERT_EQ(Block::MBT_REUSABLE_SCRATCH, shared_arena.type_);
+  EXPECT_FALSE(shared_arena.can_reuse_scratch(128, /*alignment=*/0));
+  EXPECT_FALSE(shared_arena.can_reuse_scratch(256, /*alignment=*/0));
+  shared_arena.reset();
+
+  // Exclusive single-row reusable scratch (deep_copy=true) keeps caller reuse.
+  Block exclusive =
+      scratch.acquire(256, 64, /*deep_copy=*/true, allocate_owned);
+  ASSERT_EQ(Block::MBT_REUSABLE_SCRATCH, exclusive.type_);
+  EXPECT_TRUE(exclusive.can_reuse_scratch(128, /*alignment=*/0));
+  EXPECT_TRUE(exclusive.can_reuse_scratch(256, /*alignment=*/64));
+  exclusive.reset();
 }
 
 void BufferStorageWriteTest::check_resident_batch_budget(bool mixed) {
