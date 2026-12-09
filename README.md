@@ -60,6 +60,8 @@
 
 ## 📦 Installation
 
+### 🧰 Official SDKs
+
 Zvec offers official SDKs across multiple languages:
 
 | SDK | Install / Dependency | Source |
@@ -76,6 +78,18 @@ Python requires 64-bit Python 3.10–3.14; Java requires Java 8+.
 Searching code or documents? Try **[zvec-grep](https://github.com/zvec-ai/zvec-grep)** (`zg`) — a local-first search CLI that unifies ripgrep, BM25, and vector search, built for humans and AI agents.
 
 Prefer a visual tool? Try **[Zvec Studio](https://github.com/zvec-ai/zvec-studio)** to browse data and debug queries — no code required.
+
+### 🧩 Community SDKs
+
+Community members maintain bindings for languages that have no official SDK yet. These are independent projects: they are not built, reviewed, or supported by the Zvec team, and each tracks a specific Zvec release, so check its repository before you upgrade.
+
+| Language | Install | Source | Maintainer |
+| --- | --- | --- | --- |
+| .NET / C# | [`Zvec`](https://www.nuget.org/packages/Zvec) — `dotnet add package Zvec` | [thebitbrine/zvec-dotnet](https://github.com/thebitbrine/zvec-dotnet) | [@thebitbrine](https://github.com/thebitbrine) |
+| .NET / C# | [`ZVec.NET`](https://www.nuget.org/packages/ZVec.NET) — `dotnet add package ZVec.NET` | [ahmedSamir50/AdamSystems.ZVec.NET](https://github.com/ahmedSamir50/AdamSystems.ZVec.NET) | [@ahmedSamir50](https://github.com/ahmedSamir50) |
+| Elixir | [`zvex`](https://hex.pm/packages/zvex) — `{:zvex, "~> 0.4"}` | [edlontech/zvex](https://github.com/edlontech/zvex) | [@ycastorium](https://github.com/ycastorium) |
+
+Building a binding for another language? Start from the C API ([`src/include/zvec/c_api.h`](src/include/zvec/c_api.h)). Zvec no longer hosts language bindings in official repositories, but open an issue and we will list your project here.
 
 ### ✅ Cross-Platform Support
 
