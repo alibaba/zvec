@@ -3,6 +3,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <future>
 #include <map>
@@ -209,8 +210,32 @@ void WithBudgetHeadroom(size_t headroom, Fn &&fn) {
 }
 
 // One-shot two-way synchronization latch for deterministic concurrency tests.
+// Both sides have symmetric RAII guards so neither worker exit before the pause
+// point nor main-thread failure while paused can leave the peer blocked.
 class PauseLatch {
  public:
+  class WorkerGuard {
+   public:
+    explicit WorkerGuard(PauseLatch *latch) noexcept : latch_(latch) {}
+    ~WorkerGuard() {
+      if (latch_) latch_->notify_worker_exit();
+    }
+    WorkerGuard(const WorkerGuard &) = delete;
+    WorkerGuard &operator=(const WorkerGuard &) = delete;
+    WorkerGuard(WorkerGuard &&other) noexcept
+        : latch_(std::exchange(other.latch_, nullptr)) {}
+    WorkerGuard &operator=(WorkerGuard &&other) noexcept {
+      if (this != &other) {
+        if (latch_) latch_->notify_worker_exit();
+        latch_ = std::exchange(other.latch_, nullptr);
+      }
+      return *this;
+    }
+
+   private:
+    PauseLatch *latch_{nullptr};
+  };
+
   class ReleaseGuard {
    public:
     explicit ReleaseGuard(PauseLatch *latch) noexcept : latch_(latch) {}
@@ -237,22 +262,37 @@ class PauseLatch {
       : arrived_future_(arrived_.get_future()),
         release_future_(release_.get_future().share()) {}
   ~PauseLatch() {
+    notify_worker_exit();
     release();
   }
 
   void pause_once() {
     if (!entered_.exchange(true, std::memory_order_acq_rel)) {
-      arrived_.set_value();
+      arrived_.set_value(true);
       release_future_.wait();
     }
   }
-  void wait_arrived() {
-    arrived_future_.wait();
+  void notify_worker_exit() noexcept {
+    if (!entered_.exchange(true, std::memory_order_acq_rel)) {
+      arrived_.set_value(false);
+    }
   }
-  void release() {
+  bool wait_arrived(
+      std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
+    if (arrived_future_.wait_for(timeout) != std::future_status::ready) {
+      return false;
+    }
+    return arrived_future_.get();
+  }
+  void release() noexcept {
     if (!released_.exchange(true, std::memory_order_acq_rel)) {
       release_.set_value();
     }
+  }
+  // Declare at the start of the worker task so early return/exception before
+  // pause_once() immediately wakes wait_arrived() with false.
+  [[nodiscard]] WorkerGuard worker_guard() noexcept {
+    return WorkerGuard(this);
   }
   // Declare after any std::future / std::thread waiting on this latch so
   // stack unwinding releases the worker before joining/waiting on it.
@@ -263,10 +303,49 @@ class PauseLatch {
  private:
   std::atomic<bool> entered_{false};
   std::atomic<bool> released_{false};
-  std::promise<void> arrived_;
-  std::future<void> arrived_future_;
+  std::promise<bool> arrived_;
+  std::future<bool> arrived_future_;
   std::promise<void> release_;
   std::shared_future<void> release_future_;
 };
+
+// Runs |worker_fn| asynchronously with |arm_hook| installing a pause callback,
+// invokes |while_paused| once the worker reaches the pause point, and ensures
+// both wait edges unblock cleanly on early worker failure, timeout, or main-
+// thread failure. Returns true iff the worker paused and finished within
+// |timeout|; stores |worker_fn|'s return value in |out_result| whenever the
+// worker completes within |timeout|.
+template <typename ArmHook, typename DisarmHook, typename WorkerFn,
+          typename WhilePausedFn, typename Result>
+bool RunPausedAsync(
+    ArmHook &&arm_hook, DisarmHook &&disarm_hook, WorkerFn &&worker_fn,
+    WhilePausedFn &&while_paused, Result *out_result,
+    std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
+  PauseLatch latch;
+  arm_hook([&] { latch.pause_once(); });
+  struct DisarmGuard {
+    DisarmHook &disarm;
+    ~DisarmGuard() {
+      disarm();
+    }
+  } disarm_guard{disarm_hook};
+  auto fut = std::async(std::launch::async, [&] {
+    const auto worker_guard = latch.worker_guard();
+    return worker_fn();
+  });
+  const auto release_guard = latch.release_guard();
+  const bool arrived = latch.wait_arrived(timeout);
+  disarm_hook();
+  if (arrived) {
+    while_paused();
+  }
+  latch.release();
+  if (fut.wait_for(timeout) != std::future_status::ready) {
+    return false;
+  }
+  auto res = fut.get();
+  if (out_result) *out_result = std::move(res);
+  return arrived;
+}
 
 }  // namespace zvec::core::test

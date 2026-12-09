@@ -1489,55 +1489,94 @@ TEST_F(FlatSearcherBudgetTest,
       ASSERT_EQ(0, src->close());
     }
 
-    auto bp_storage = IndexFactory::CreateStorage("BufferStorage");
-    ASSERT_EQ(0, bp_storage->init(Params()));
-    IndexStorage::OpenOptions ro;
-    ro.create_if_missing = false;
-    ro.read_only = true;
-    ASSERT_EQ(0, bp_storage->open(bp_path, ro));
-    ASSERT_NE(nullptr, bp_storage->vec_buffer_pool());
-    ASSERT_TRUE(bp_storage->vec_buffer_pool()->cache_enabled());
-    ASSERT_NE(
-        0U, bp_storage->get(FLAT_SEGMENT_FEATURES_SEG_ID)->data_size() % 512U);
+    for (bool read_only : {false, true}) {
+      SCOPED_TRACE(read_only ? "read_only_bp" : "writable_bp");
+      auto bp_storage = IndexFactory::CreateStorage("BufferStorage");
+      ASSERT_EQ(0, bp_storage->init(Params()));
+      IndexStorage::OpenOptions opts;
+      opts.create_if_missing = false;
+      opts.read_only = read_only;
+      ASSERT_EQ(0, bp_storage->open(bp_path, opts));
+      auto pool = bp_storage->vec_buffer_pool();
+      ASSERT_NE(nullptr, pool);
+      ASSERT_TRUE(pool->cache_enabled());
+      ASSERT_EQ(!read_only, pool->writable());
+      auto feat_seg = bp_storage->get(FLAT_SEGMENT_FEATURES_SEG_ID);
+      ASSERT_NE(nullptr, feat_seg);
+      ASSERT_NE(0U, feat_seg->data_size() % 512U);
 
-    Params searcher_params;
-    searcher_params.set(PARAM_FLAT_READ_BLOCK_SIZE, 512U);
-    auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
-    ASSERT_EQ(0, searcher->init(searcher_params));
-    ASSERT_EQ(0, searcher->load(bp_storage, nullptr));
+      Params searcher_params;
+      searcher_params.set(PARAM_FLAT_READ_BLOCK_SIZE, 512U);
+      auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
+      ASSERT_EQ(0, searcher->init(searcher_params));
+      ASSERT_EQ(0, searcher->load(bp_storage, nullptr));
 
-    auto ctx = searcher->create_context();
-    ASSERT_NE(nullptr, ctx);
-    ctx->set_topk(static_cast<uint32_t>(kRows));
+      // On writable BufferStorage, features_segment_->read() uses an owned
+      // read_scratch_ snapshot while finish_result_keys() has no bypass
+      // fallback and must admit cold key pages into Buffer Pool. Pinning the
+      // feature pages while keeping key pages cold leaves exactly
+      // kVectorPageSize for key admission, so a live tail-batch scratch buffer
+      // would deterministically fail with IndexError_NoMemory on all platforms.
+      std::vector<block_id_t> pinned_feat_pages;
+      const auto release_feat_pages = ScopeGuard::Make([&] {
+        if (!pinned_feat_pages.empty()) {
+          pool->release_pages(pinned_feat_pages.data(),
+                              pinned_feat_pages.size());
+        }
+      });
+      if (!read_only) {
+        const size_t first = feat_seg->data_offset() / kVectorPageSize;
+        const size_t last =
+            (feat_seg->data_offset() + feat_seg->data_size() - 1) /
+            kVectorPageSize;
+        for (size_t p = first; p <= last; ++p) {
+          pinned_feat_pages.push_back(static_cast<block_id_t>(p));
+        }
+        std::vector<char *> ptrs(pinned_feat_pages.size(), nullptr);
+        ASSERT_TRUE(pool->acquire_pages(pinned_feat_pages.data(),
+                                        pinned_feat_pages.size(), ptrs.data()));
+      }
 
-    // Single-query unfiltered scan (search_row_nofilter /
-    // search_column_nofilter) with cold pages and exactly 1 page of Buffer Pool
-    // headroom.
-    test::WithBudgetHeadroom(kVectorPageSize, [&] {
-      ASSERT_EQ(0, searcher->search_impl(query0.data(), qmeta, ctx));
-    });
-    const auto &single_res = ctx->result();
-    ASSERT_EQ(kRows, single_res.size());
-    for (size_t i = 0; i < kRows; ++i) {
-      ASSERT_EQ(kBaseKey + i * 7, single_res[i].key()) << "at rank " << i;
+      auto ctx = searcher->create_context();
+      ASSERT_NE(nullptr, ctx);
+      ctx->set_topk(static_cast<uint32_t>(kRows));
+
+      // Single-query unfiltered scan (search_row_nofilter /
+      // search_column_nofilter) with cold key pages and exactly 1 page of
+      // Buffer Pool headroom.
+      test::WithBudgetHeadroom(kVectorPageSize, [&] {
+        ASSERT_EQ(0, searcher->search_impl(query0.data(), qmeta, ctx));
+      });
+      const auto &single_res = ctx->result();
+      ASSERT_EQ(kRows, single_res.size());
+      for (size_t i = 0; i < kRows; ++i) {
+        ASSERT_EQ(kBaseKey + i * 7, single_res[i].key()) << "at rank " << i;
+      }
+
+      // Batch unfiltered scan (batch_search_row_nofilter /
+      // batch_search_column_nofilter) under the same 1-page headroom.
+      test::WithBudgetHeadroom(kVectorPageSize, [&] {
+        ASSERT_EQ(0,
+                  searcher->search_impl(batch_queries.data(), qmeta, 2, ctx));
+      });
+      ASSERT_EQ(kRows, ctx->result(0).size());
+      ASSERT_EQ(kRows, ctx->result(1).size());
+      for (size_t i = 0; i < kRows; ++i) {
+        ASSERT_EQ(kBaseKey + i * 7, ctx->result(0)[i].key()) << "q0 rank " << i;
+        ASSERT_EQ(kBaseKey + (kRows - 1 - i) * 7, ctx->result(1)[i].key())
+            << "q1 rank " << i;
+      }
+
+      ctx.reset();
+      ASSERT_EQ(0, searcher->unload());
+      if (!pinned_feat_pages.empty()) {
+        pool->release_pages(pinned_feat_pages.data(), pinned_feat_pages.size());
+        pinned_feat_pages.clear();
+      }
+      feat_seg.reset();
+      pool.reset();
+      ASSERT_EQ(0, bp_storage->close());
     }
-
-    // Batch unfiltered scan (batch_search_row_nofilter /
-    // batch_search_column_nofilter) under the same 1-page headroom.
-    test::WithBudgetHeadroom(kVectorPageSize, [&] {
-      ASSERT_EQ(0, searcher->search_impl(batch_queries.data(), qmeta, 2, ctx));
-    });
-    ASSERT_EQ(kRows, ctx->result(0).size());
-    ASSERT_EQ(kRows, ctx->result(1).size());
-    for (size_t i = 0; i < kRows; ++i) {
-      ASSERT_EQ(kBaseKey + i * 7, ctx->result(0)[i].key()) << "q0 rank " << i;
-      ASSERT_EQ(kBaseKey + (kRows - 1 - i) * 7, ctx->result(1)[i].key())
-          << "q1 rank " << i;
-    }
-
-    ctx.reset();
-    ASSERT_EQ(0, searcher->unload());
-    ASSERT_EQ(0, bp_storage->close());
   }
 }
 

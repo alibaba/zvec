@@ -6369,13 +6369,14 @@ TEST(IndexInterface, FlatPublicReadEntrypointsPreserveBusyAndRecover) {
       [&] { hooks->before_commit_write = nullptr; });
   const auto row0 = make_vec(0);
   std::thread writer([&] {
+    const auto worker_guard = latch.worker_guard();
     overwrite_ret = source->add(VectorData{DenseVector{row0.data()}}, 0);
   });
   const auto cleanup_writer = zvec::ailego::ScopeGuard::Make([&] {
     latch.release();
     if (writer.joinable()) writer.join();
   });
-  latch.wait_arrived();
+  ASSERT_TRUE(latch.wait_arrived());
 
   auto make_pk_param = [] {
     auto p = FlatQueryParamBuilder().with_topk(4).build();

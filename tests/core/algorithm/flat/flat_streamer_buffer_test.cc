@@ -2191,24 +2191,22 @@ TEST_F(FlatStreamerTest, OverwriteExactIdentityNoSlotCollision) {
 
   auto run_paused = [&](bool pause_fetch, auto &&reader_fn,
                         auto &&while_paused) {
-    test::PauseLatch latch;
-    if (pause_fetch) {
-      storage->set_before_fetch([&] { latch.pause_once(); });
-    } else {
-      storage->set_before_read([&] { latch.pause_once(); });
-    }
-    const auto clear_hooks = ScopeGuard::Make([&] {
-      storage->set_before_read({});
-      storage->set_before_fetch({});
-    });
-    auto fut = std::async(std::launch::async, reader_fn);
-    const auto release_guard = latch.release_guard();
-    latch.wait_arrived();
-    storage->set_before_read({});
-    storage->set_before_fetch({});
-    while_paused();
-    latch.release();
-    return fut.get();
+    decltype(reader_fn()) read_ret{};
+    const bool paused = test::RunPausedAsync(
+        [&](auto hook) {
+          if (pause_fetch) {
+            storage->set_before_fetch(std::move(hook));
+          } else {
+            storage->set_before_read(std::move(hook));
+          }
+        },
+        [&] {
+          storage->set_before_read({});
+          storage->set_before_fetch({});
+        },
+        reader_fn, while_paused, &read_ret);
+    EXPECT_TRUE(paused);
+    return read_ret;
   };
 
   // 1) Distinct row/block identities (old stripes row 128 & block 64) and 65
@@ -3469,23 +3467,32 @@ TEST_F(FlatStreamerTest, BatchGetVectorsBudgetPolicyAndOnDemandOverwriteTracking
     std::array<float, kDim> updated0{};
     updated0.fill(777.0f);
     std::vector<IndexStorage::MemoryBlock> blocks;
-    auto run_paused_overwrite = [&](int *write_ret, int *read_ret) {
-      test::PauseLatch latch;
-      stg->set_before_read([&] { latch.pause_once(); });
-      const auto clear_read_hook =
-          ScopeGuard::Make([&] { stg->set_before_read({}); });
-      auto reader = std::async(std::launch::async, [&] {
-        return prov->get_vectors(pos_keys.data(), kRows, blocks);
-      });
-      const auto release_guard = latch.release_guard();
-      latch.wait_arrived();
-      stg->set_before_read({});
-      *write_ret = str->add_with_id_impl(0u, updated0.data(), qmeta, ctx);
-      latch.release();
-      ASSERT_EQ(std::future_status::ready,
-                reader.wait_for(std::chrono::seconds(5)));
-      *read_ret = reader.get();
+    auto run_paused_overwrite = [&](int *write_ret, int *read_ret,
+                                    bool *writer_ran) {
+      *writer_ran = false;
+      return test::RunPausedAsync(
+          [&](auto hook) { stg->set_before_read(std::move(hook)); },
+          [&] { stg->set_before_read({}); },
+          [&] { return prov->get_vectors(pos_keys.data(), kRows, blocks); },
+          [&] {
+            *writer_ran = true;
+            *write_ret = str->add_with_id_impl(0u, updated0.data(), qmeta, ctx);
+          },
+          read_ret);
     };
+
+    // Reader failing before reaching the pause hook (e.g. OOM on heap_locs)
+    // must wake wait_arrived() immediately instead of hanging.
+    ASSERT_EQ(0, str->flush(0));
+    test::WithBudgetHeadroom(64 * sizeof(VectorLocation), [&] {
+      int write_ret = 0;
+      int read_ret = 0;
+      bool writer_ran = true;
+      EXPECT_FALSE(run_paused_overwrite(&write_ret, &read_ret, &writer_ran));
+      EXPECT_FALSE(writer_ran);
+      EXPECT_EQ(IndexError_NoMemory, read_ret);
+      EXPECT_TRUE(blocks.empty());
+    });
 
     // Fault-injected overwrite preparation failure must release the latch and
     // join the paused reader promptly rather than hanging.
@@ -3495,7 +3502,9 @@ TEST_F(FlatStreamerTest, BatchGetVectorsBudgetPolicyAndOnDemandOverwriteTracking
           ScopeGuard::Make([&] { stg->set_before_prepare_write({}); });
       int write_ret = 0;
       int read_ret = -1;
-      ASSERT_NO_FATAL_FAILURE(run_paused_overwrite(&write_ret, &read_ret));
+      bool writer_ran = false;
+      ASSERT_TRUE(run_paused_overwrite(&write_ret, &read_ret, &writer_ran));
+      EXPECT_TRUE(writer_ran);
       EXPECT_EQ(IndexError_NoMemory, write_ret);
       EXPECT_EQ(0, read_ret);
       ASSERT_EQ(kRows, blocks.size());
@@ -3508,7 +3517,9 @@ TEST_F(FlatStreamerTest, BatchGetVectorsBudgetPolicyAndOnDemandOverwriteTracking
     {
       int write_ret = -1;
       int read_ret = 0;
-      ASSERT_NO_FATAL_FAILURE(run_paused_overwrite(&write_ret, &read_ret));
+      bool writer_ran = false;
+      ASSERT_TRUE(run_paused_overwrite(&write_ret, &read_ret, &writer_ran));
+      EXPECT_TRUE(writer_ran);
       ASSERT_EQ(0, write_ret);
       EXPECT_EQ(IndexError_Busy, read_ret);
       EXPECT_TRUE(blocks.empty());
