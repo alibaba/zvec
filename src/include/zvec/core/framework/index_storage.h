@@ -98,15 +98,17 @@ class IndexStorage : public IndexModule {
     //! copies and blocks that outlive their storage. Zero alignment uses
     //! malloc.
     static MemoryBlock AllocateOwned(size_t size, size_t alignment = 0) {
-      return AllocateOwnedImpl(size, alignment, true);
-    }
-
-    //! Allocate an owned heap block without charging MemoryLimitPool (for
-    //! plain MMAP paths that preserve baseline heap allocation). Zero
-    //! alignment uses malloc.
-    static MemoryBlock AllocateUnbudgetedOwned(size_t size,
-                                               size_t alignment = 0) {
-      return AllocateOwnedImpl(size, alignment, false);
+      MemoryBlock mb;
+      mb.type_ = MemoryBlockType::MBT_HEAP_SCRATCH;
+      if (!size) return mb;
+      mb.scratch_charge_.add_for_allocation(size, [&] {
+        mb.data_ = alignment ? ailego_aligned_malloc(size, alignment)
+                             : ailego_malloc(size);
+        if (!mb.data_) throw std::bad_alloc();
+      });
+      mb.scratch_size_ = size;
+      mb.scratch_capacity_ = size;
+      return mb;
     }
 
     // The caller has acquired one reader lease. Heap copies remain deep;
@@ -233,10 +235,8 @@ class IndexStorage : public IndexModule {
           scratch_size_ = rhs.scratch_size_;
           scratch_capacity_ = rhs.scratch_capacity_;
           scratch_charge_ = std::move(rhs.scratch_charge_);
-          scratch_budgeted_ = rhs.scratch_budgeted_;
           rhs.data_ = nullptr;
           rhs.scratch_size_ = 0;
-          rhs.scratch_budgeted_ = true;
           rhs.type_ = MemoryBlockType::MBT_UNKNOWN;
           break;
         case MemoryBlockType::MBT_REUSABLE_SCRATCH:
@@ -323,10 +323,8 @@ class IndexStorage : public IndexModule {
             scratch_size_ = rhs.scratch_size_;
             scratch_capacity_ = rhs.scratch_capacity_;
             scratch_charge_ = std::move(rhs.scratch_charge_);
-            scratch_budgeted_ = rhs.scratch_budgeted_;
             rhs.data_ = nullptr;
             rhs.scratch_size_ = 0;
-            rhs.scratch_budgeted_ = true;
             rhs.type_ = MemoryBlockType::MBT_UNKNOWN;
             break;
           case MemoryBlockType::MBT_REUSABLE_SCRATCH:
@@ -454,36 +452,11 @@ class IndexStorage : public IndexModule {
       type_ = MemoryBlockType::MBT_UNKNOWN;
       scratch_capacity_ = 0;
       scratch_deep_copy_ = false;
-      scratch_budgeted_ = true;
-    }
-
-    static MemoryBlock AllocateOwnedImpl(size_t size, size_t alignment,
-                                         bool budgeted) {
-      MemoryBlock mb;
-      mb.type_ = MemoryBlockType::MBT_HEAP_SCRATCH;
-      mb.scratch_budgeted_ = budgeted;
-      if (!size) return mb;
-      auto alloc = [&] {
-        mb.data_ = alignment ? ailego_aligned_malloc(size, alignment)
-                             : ailego_malloc(size);
-        if (!mb.data_) throw std::bad_alloc();
-      };
-      if (budgeted) {
-        mb.scratch_charge_.add_for_allocation(size, alloc);
-      } else {
-        alloc();
-      }
-      mb.scratch_size_ = size;
-      mb.scratch_capacity_ = size;
-      return mb;
     }
 
     //! Deep-copy heap scratch ownership.
     void deep_copy_from(const MemoryBlock &rhs) {
-      const bool budgeted = rhs.type_ != MemoryBlockType::MBT_HEAP_SCRATCH ||
-                            rhs.scratch_budgeted_;
-      auto copy =
-          AllocateOwnedImpl(rhs.data_ ? rhs.scratch_size_ : 0, 0, budgeted);
+      auto copy = AllocateOwned(rhs.data_ ? rhs.scratch_size_ : 0);
       if (rhs.data_ && rhs.scratch_size_)
         std::memcpy(copy.data_, rhs.data_, rhs.scratch_size_);
       *this = std::move(copy);
@@ -493,7 +466,6 @@ class IndexStorage : public IndexModule {
     size_t scratch_capacity_{0};
     std::shared_ptr<ScratchLease> scratch_lease_;
     bool scratch_deep_copy_{false};
-    bool scratch_budgeted_{true};
   };
 
   struct SegmentData {

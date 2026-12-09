@@ -173,22 +173,27 @@ TEST(MemoryBlockOwnedBudget, DeepCopyRespectsExplicitPolicyAfterQuotaEnabled) {
   // AllocateOwned so external SDK callers can bind it directly.
   std::function<Block(size_t, size_t)> legacy_alloc = &Block::AllocateOwned;
 
-  // Create both blocks while MemoryLimitPool quota is disabled (capacity == 0)
-  // so neither records an initial charge.
+  // Create an owned budgeted block while MemoryLimitPool quota is disabled
+  // (capacity == 0) so it records no initial charge, plus a MakeSharedView
+  // backed by ailego_malloc (used by plain MMAP de-interleaved rows).
   ASSERT_EQ(0, pool.init(0));
   auto budgeted_src = legacy_alloc(kBytes, 0);
   ASSERT_NE(nullptr, budgeted_src.data());
   std::memset(budgeted_src.data_, 0x5A, kBytes);
   Block budgeted_moved(std::move(budgeted_src));
 
-  auto unbudgeted_src = Block::AllocateUnbudgetedOwned(kBytes, 0);
-  ASSERT_NE(nullptr, unbudgeted_src.data());
-  std::memset(unbudgeted_src.data_, 0xA5, kBytes);
+  void *raw = ailego_malloc(kBytes);
+  ASSERT_NE(nullptr, raw);
+  std::memset(raw, 0xA5, kBytes);
+  std::shared_ptr<void> shared_holder(raw, [](void *ptr) { ailego_free(ptr); });
+  auto unbudgeted_src = Block::MakeSharedView(raw, shared_holder);
+  shared_holder.reset();
   Block unbudgeted_moved;
   unbudgeted_moved = std::move(unbudgeted_src);
 
   // Now enable quota. Deep copies of the budgeted block must charge the pool
-  // and reject when exhausted, while explicitly unbudgeted blocks stay exempt.
+  // and reject when exhausted, while MakeSharedView copies share backing at 0
+  // headroom.
   ASSERT_EQ(0, pool.init(16UL << 20));
   {
     const size_t before = pool.external_used();
@@ -216,17 +221,18 @@ TEST(MemoryBlockOwnedBudget, DeepCopyRespectsExplicitPolicyAfterQuotaEnabled) {
     EXPECT_THROW({ assigned = budgeted_moved; }, std::bad_alloc);
   }
 
-  // Explicitly unbudgeted (e.g. mmap) owned blocks must still copy at 0 budget.
+  // Plain-heap MakeSharedView blocks must still copy at 0 budget and share the
+  // immutable backing bytes.
   {
     Block copy(unbudgeted_moved);
-    ASSERT_NE(nullptr, copy.data());
+    EXPECT_EQ(unbudgeted_moved.data(), copy.data());
     EXPECT_EQ(0xA5, static_cast<const unsigned char *>(copy.data())[0]);
     EXPECT_EQ(0xA5,
               static_cast<const unsigned char *>(copy.data())[kBytes - 1]);
 
     Block assigned;
     assigned = unbudgeted_moved;
-    ASSERT_NE(nullptr, assigned.data());
+    EXPECT_EQ(unbudgeted_moved.data(), assigned.data());
     EXPECT_EQ(0xA5, static_cast<const unsigned char *>(assigned.data())[0]);
   }
 }

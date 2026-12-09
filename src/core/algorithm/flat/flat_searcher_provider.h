@@ -238,10 +238,18 @@ class FlatSearcherProvider : public StorageBackedIndexProvider {
       const size_t block_size = feature_size_ * BATCH_SIZE;
       const size_t offset = (index - index % BATCH_SIZE) * feature_size_;
 
-      auto owned = this->budget_workspace()
-                       ? IndexStorage::MemoryBlock::AllocateOwned(feature_size_)
-                       : IndexStorage::MemoryBlock::AllocateUnbudgetedOwned(
-                             feature_size_);
+      IndexStorage::MemoryBlock owned;
+      uint8_t *destination = nullptr;
+      if (this->budget_workspace()) {
+        owned = IndexStorage::MemoryBlock::AllocateOwned(feature_size_);
+        destination = static_cast<uint8_t *>(owned.data_);
+      } else {
+        void *raw = ailego_malloc(feature_size_);
+        if (!raw) throw std::bad_alloc();
+        std::shared_ptr<void> holder(raw, [](void *ptr) { ailego_free(ptr); });
+        owned = IndexStorage::MemoryBlock::MakeSharedView(raw, holder);
+        destination = static_cast<uint8_t *>(raw);
+      }
       IndexStorage::MemoryBlock read_block;
       if (features_segment_->read(offset, read_block, block_size) !=
               block_size ||
@@ -254,7 +262,6 @@ class FlatSearcherProvider : public StorageBackedIndexProvider {
 
       const size_t align_size =
           IndexMeta::AlignSizeof(owner_->meta().data_type());
-      auto *destination = static_cast<uint8_t *>(owned.data_);
       const auto *source = static_cast<const uint8_t *>(read_block.data()) +
                            (index % BATCH_SIZE) * align_size;
       // Extract only this row; retaining a full transposed batch per result

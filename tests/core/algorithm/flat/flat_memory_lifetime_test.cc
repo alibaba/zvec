@@ -1860,11 +1860,32 @@ TEST_F(FlatSearcherBudgetTest, ColumnMajorMMapZeroBudgetReadSearchAndDump) {
       ASSERT_NE(nullptr, vec.data());
       EXPECT_FLOAT_EQ(static_cast<float>(idx + 1),
                       static_cast<const float *>(vec.data())[0]);
-      // Deep-copying an unbudgeted de-interleaved block must stay unbudgeted.
+      // Copying an unbudgeted de-interleaved shared view must succeed at 0
+      // budget, share the immutable buffer, and survive provider destruction.
       IndexStorage::MemoryBlock copy(vec);
       ASSERT_NE(nullptr, copy.data());
+      if (idx < 32) {
+        EXPECT_EQ(vec.data(), copy.data());
+      }
       EXPECT_FLOAT_EQ(static_cast<float>(idx + 1),
                       static_cast<const float *>(copy.data())[0]);
+    }
+
+    // Verify a shared view from a temporary column-major mmap provider survives
+    // provider destruction and copies cleanly under 0 budget.
+    {
+      IndexStorage::MemoryBlock survived;
+      {
+        auto temp_provider = searcher_->create_provider();
+        ASSERT_NE(nullptr, temp_provider);
+        ASSERT_EQ(0, temp_provider->get_vector(kFirstKey + 17, survived));
+        ASSERT_NE(nullptr, survived.data());
+      }
+      IndexStorage::MemoryBlock copy(survived);
+      EXPECT_EQ(survived.data(), copy.data());
+      EXPECT_FLOAT_EQ(18.0f, static_cast<const float *>(copy.data())[0]);
+      EXPECT_FLOAT_EQ(18.0f,
+                      static_cast<const float *>(copy.data())[kDimension - 1]);
     }
 
     auto ctx = searcher_->create_context();
