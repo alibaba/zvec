@@ -166,6 +166,9 @@ class FlatStreamerEntity {
   //! Create a new iterator
   IndexProvider::Iterator::Pointer creater_iterator() const;
 
+  //! Create a new iterator, propagating allocation failures directly.
+  IndexProvider::Iterator::Pointer create_iterator_or_throw() const;
+
 
   //! Set params
   void set_block_vector_count(uint32_t count) {

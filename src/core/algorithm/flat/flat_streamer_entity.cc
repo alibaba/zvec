@@ -1631,8 +1631,8 @@ int FlatStreamerEntity::retain_stable_data(
   return 0;
 }
 
-IndexProvider::Iterator::Pointer FlatStreamerEntity::creater_iterator() const
-    try {
+IndexProvider::Iterator::Pointer FlatStreamerEntity::create_iterator_or_throw()
+    const {
   // An external scan requires a request-bound source.
   if (use_external_vector_ || !storage_) return nullptr;
   auto entity = std::make_shared<FlatStreamerEntity>(stats_);
@@ -1670,6 +1670,11 @@ IndexProvider::Iterator::Pointer FlatStreamerEntity::creater_iterator() const
   }
 
   return std::make_unique<Iterator>(entity);
+}
+
+IndexProvider::Iterator::Pointer FlatStreamerEntity::creater_iterator() const
+    try {
+  return create_iterator_or_throw();
 } catch (const std::bad_alloc &) {
   return IndexProvider::Iterator::Pointer(new (std::nothrow)
                                               Iterator(IndexError_NoMemory));

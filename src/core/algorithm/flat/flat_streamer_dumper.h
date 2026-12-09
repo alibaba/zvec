@@ -89,7 +89,7 @@ class FlatStreamerDumper {
 
   template <typename T>
   int write_column_index(IndexDumper *dumper, std::vector<uint64_t> *keys) {
-    auto iter = owner_->entity().creater_iterator();
+    auto iter = owner_->entity().create_iterator_or_throw();
     if (!iter) {
       LOG_ERROR("Failed to create iterator");
       return IndexError_Runtime;
@@ -156,7 +156,7 @@ class FlatStreamerDumper {
   }
 
   int write_row_index(IndexDumper *dumper, std::vector<uint64_t> *keys) {
-    auto iter = owner_->entity().creater_iterator();
+    auto iter = owner_->entity().create_iterator_or_throw();
     if (!iter) {
       LOG_ERROR("Failed to create iterator");
       return IndexError_Runtime;
