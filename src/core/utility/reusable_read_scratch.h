@@ -56,9 +56,6 @@ class ReusableReadScratch {
     void *data() const noexcept {
       return data_;
     }
-    size_t size() const noexcept {
-      return size_;
-    }
 
     void reset() noexcept {
       if (lease_) {
@@ -139,12 +136,12 @@ class ReusableReadScratch {
   // Acquire an exclusive whole-buffer scratch block. Copies either deep-copy
   // into owned memory (deep_copy == true) or share the backing mapping
   // (deep_copy == false), while a sole reader may still reuse the whole buffer.
-  template <bool CanReclaim = true, typename Allocate>
+  template <typename Allocate>
   Block acquire(size_t bytes, size_t alignment, bool deep_copy,
                 Allocate allocate) {
     const Mode mode =
         deep_copy ? Mode::kExclusiveDeepCopy : Mode::kExclusiveSharedCopy;
-    return acquire_impl<Block, CanReclaim>(
+    return acquire_impl<Block, /*CanReclaim=*/true>(
         bytes, alignment, mode, allocate,
         [](Block &&backing) noexcept { return std::move(backing); },
         [deep_copy](BorrowedSlot &&borrowed) noexcept {

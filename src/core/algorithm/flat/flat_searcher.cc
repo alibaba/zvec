@@ -43,8 +43,7 @@ FlatSearcher<BATCH_SIZE>::create_flat_provider() const {
               FLAT_SEGMENT_MAPPING_SEG_ID.c_str());
     return nullptr;
   }
-  // Providers resolve keys through key_id_mapping_ or the persisted sorted
-  // mapping segment. Verify the stored segment shape here.
+  // Verify the stored mapping segment shape before constructing a provider.
   const size_t mapping_bytes = mapping_segment->data_size();
   if (mapping_bytes % sizeof(uint32_t) != 0 ||
       mapping_bytes / sizeof(uint32_t) !=
@@ -247,11 +246,6 @@ int FlatSearcher<BATCH_SIZE>::load(IndexStorage::Pointer cntr,
   return 0;
 } catch (const std::bad_alloc &) {
   return IndexError_NoMemory;
-}
-
-template <size_t BATCH_SIZE>
-int FlatSearcher<BATCH_SIZE>::read_key(size_t index, key_t &key) const {
-  return read_keys(index, &key, 1);
 }
 
 template <size_t BATCH_SIZE>

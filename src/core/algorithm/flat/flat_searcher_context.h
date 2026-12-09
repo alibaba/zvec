@@ -75,16 +75,12 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
     dist_t score{0.0f};
     uint64_t key{0};
 
-    GroupHit() = default;
     GroupHit(node_id_t doc_id, node_id_t resolved_id, dist_t dist,
              uint64_t primary_key)
         : id(doc_id), vector_id(resolved_id), score(dist), key(primary_key) {}
 
     bool operator<(const GroupHit &rhs) const {
       return score < rhs.score;
-    }
-    bool operator>(const GroupHit &rhs) const {
-      return score > rhs.score;
     }
   };
   using GroupTopkHeap = ailego::Heap<GroupHit>;
@@ -124,15 +120,8 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
     return IndexError_NoMemory;
   }
 
-  int topk_to_group_result(
-      IndexGroupDocumentList &result,
-      const FlatSearcherProvider<BATCH_SIZE> *existing_provider = nullptr) {
-    std::shared_ptr<FlatSearcherProvider<BATCH_SIZE>> owned_provider;
-    const FlatSearcherProvider<BATCH_SIZE> *provider = existing_provider;
-    if (fetch_vector_ && !provider) {
-      owned_provider = owner_->create_flat_provider();
-      provider = owned_provider.get();
-    }
+  int topk_to_group_result(IndexGroupDocumentList &result,
+                           const FlatSearcherProvider<BATCH_SIZE> *provider) {
     if (fetch_vector_ && !provider) {
       return IndexError_NoReady;
     }

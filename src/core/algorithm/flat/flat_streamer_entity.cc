@@ -385,7 +385,6 @@ bool FlatStreamerEntity::begin_key_batch_overwrite_read(
   guard->single = {segment_id, block_index, batch_first};
   guard->batch = nullptr;
   guard->batch_count = 0;
-  guard->check_slot = true;
   guard->is_key_batch = true;
   std::lock_guard<std::mutex> lock(overwrite_state_->mutex);
   if (overwrite_state_->active_overwrite &&
@@ -422,7 +421,6 @@ void FlatStreamerEntity::begin_block_slots_read(
   guard->single = {segment_id, block_index, 0};
   guard->batch = nullptr;
   guard->batch_count = 0;
-  guard->check_slot = true;
   guard->is_key_batch = true;
   std::lock_guard<std::mutex> lock(overwrite_state_->mutex);
   if (overwrite_state_->active_overwrite) {
@@ -2718,8 +2716,6 @@ int FlatStreamerEntity::add_vector_with_id(uint32_t id, const void *query,
           key_info_map_->erase(mapped);
       }
       publish_key_locked(key, location, std::move(pending));
-      end_publish();
-    } else {
       end_publish();
     }
   }

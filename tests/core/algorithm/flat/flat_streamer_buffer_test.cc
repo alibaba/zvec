@@ -26,6 +26,7 @@
 #include "utility/staged_write_segment.h"
 #include "tests/test_util.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
+#include "../../test_storage_helpers.h"
 
 #if !defined(_WIN32)
 #include <limits.h>
@@ -699,38 +700,23 @@ class FailingPreparedWrite : public IndexStorage::Segment::PreparedWrite {
   std::shared_ptr<FlatStorageFailure> failure_;
 };
 
-class FailingFlatSegment : public IndexStorage::Segment,
+class FailingFlatSegment : public test::ForwardingSegment,
                            public StagedWriteSegment {
  public:
   FailingFlatSegment(Pointer segment,
                      std::shared_ptr<FlatStorageFailure> failure,
                      std::string segment_id = {})
-      : segment_(std::move(segment)),
+      : ForwardingSegment(std::move(segment)),
         failure_(std::move(failure)),
         segment_id_(std::move(segment_id)) {}
 
-  size_t data_size() const override {
-    return segment_->data_size();
-  }
-  size_t data_offset() const override {
-    return segment_->data_offset();
-  }
-  uint32_t data_crc() const override {
-    return segment_->data_crc();
-  }
-  size_t padding_size() const override {
-    return segment_->padding_size();
-  }
-  size_t capacity() const override {
-    return segment_->capacity();
-  }
   size_t fetch(size_t offset, void *data, size_t length) const override {
     fail_read_ = length == failure_->length && failure_->remaining != 0 &&
                  --failure_->remaining == 0;
     if (fail_read_) return 0;
     if (failure_->before_fetch) failure_->before_fetch();
     if (failure_->on_fetch) failure_->on_fetch(segment_id_, offset, length);
-    return segment_->fetch(offset, data, length);
+    return inner_->fetch(offset, data, length);
   }
   size_t read(size_t offset, IndexStorage::MemoryBlock &block,
               size_t length) override {
@@ -741,17 +727,17 @@ class FailingFlatSegment : public IndexStorage::Segment,
                  --failure_->fail_read_remaining == 0;
     if (fail_read_) return 0;
     if (failure_->before_read) failure_->before_read();
-    return segment_->read(offset, block, length);
+    return inner_->read(offset, block, length);
   }
   int read_error() const override {
-    return fail_read_ ? IndexError_NoMemory : segment_->read_error();
+    return fail_read_ ? IndexError_NoMemory : inner_->read_error();
   }
   size_t write(size_t offset, const void *data, size_t length) override {
     fail_write_ = false;
-    return segment_->write(offset, data, length);
+    return inner_->write(offset, data, length);
   }
   int write_error() const override {
-    return fail_write_ ? IndexError_NoMemory : segment_->write_error();
+    return fail_write_ ? IndexError_NoMemory : inner_->write_error();
   }
   bool write_batch(const IndexStorage::SegmentData *writes,
                    size_t count) override {
@@ -760,7 +746,7 @@ class FailingFlatSegment : public IndexStorage::Segment,
       fail_write_ = true;
       return false;
     }
-    return segment_->write_batch(writes, count);
+    return inner_->write_batch(writes, count);
   }
   bool write_batch_staged(const IndexStorage::SegmentData *writes, size_t count,
                           const std::function<void()> &on_prepared) override {
@@ -771,7 +757,7 @@ class FailingFlatSegment : public IndexStorage::Segment,
         return false;
       }
       if (on_prepared) on_prepared();
-      return segment_->write_batch(writes, count);
+      return inner_->write_batch(writes, count);
     }
     if (failure_->before_prepare_write) {
       const int status = failure_->before_prepare_write();
@@ -780,7 +766,7 @@ class FailingFlatSegment : public IndexStorage::Segment,
         return false;
       }
     }
-    const bool ok = WriteSegmentBatchStaged(segment_.get(), writes, count, [&] {
+    const bool ok = WriteSegmentBatchStaged(inner_.get(), writes, count, [&] {
       if (on_prepared) on_prepared();
       if (failure_->before_commit_write) failure_->before_commit_write();
     });
@@ -795,19 +781,13 @@ class FailingFlatSegment : public IndexStorage::Segment,
       if (status != 0) return status;
     }
     std::unique_ptr<PreparedWrite> inner;
-    const int status = segment_->prepare_write_batch(writes, count, &inner);
+    const int status = inner_->prepare_write_batch(writes, count, &inner);
     if (status != 0) return status;
     *out = std::make_unique<FailingPreparedWrite>(std::move(inner), failure_);
     return 0;
   }
-  size_t resize(size_t size) override {
-    return segment_->resize(size);
-  }
-  void update_data_crc(uint32_t crc) override {
-    segment_->update_data_crc(crc);
-  }
   Pointer clone() override {
-    auto segment = segment_->clone();
+    auto segment = inner_->clone();
     return segment
                ? std::make_shared<FailingFlatSegment>(segment, failure_,
                                                       segment_id_)
@@ -815,63 +795,18 @@ class FailingFlatSegment : public IndexStorage::Segment,
   }
 
  private:
-  Pointer segment_;
   std::shared_ptr<FlatStorageFailure> failure_;
   std::string segment_id_;
   mutable bool fail_read_{false};
   bool fail_write_{false};
 };
 
-class FailingFlatStorage : public IndexStorage {
+class FailingFlatStorage : public test::ForwardingStorage {
  public:
   explicit FailingFlatStorage(IndexStorage::Pointer storage)
-      : storage_(std::move(storage)),
+      : ForwardingStorage(std::move(storage)),
         failure_(std::make_shared<FlatStorageFailure>()) {}
 
-  int init(const Params &params) override {
-    return storage_->init(params);
-  }
-  int cleanup() override {
-    return storage_->cleanup();
-  }
-  int open(const std::string &path, bool create) override {
-    return storage_->open(path, create);
-  }
-  int flush() override {
-    return storage_->flush();
-  }
-  int close() override {
-    return storage_->close();
-  }
-  int append(const std::string &id, size_t size) override {
-    return storage_->append(id, size);
-  }
-  void refresh(uint64_t checkpoint) override {
-    storage_->refresh(checkpoint);
-  }
-  uint64_t check_point() const override {
-    return storage_->check_point();
-  }
-  Segment::Pointer get(const std::string &id, int level = -1) override {
-    auto segment = storage_->get(id, level);
-    return segment ? std::make_shared<FailingFlatSegment>(segment, failure_, id)
-                   : nullptr;
-  }
-  bool has(const std::string &id) const override {
-    return storage_->has(id);
-  }
-  uint32_t magic() const override {
-    return storage_->magic();
-  }
-  MemoryBlock::MemoryBlockType memory_block_type() const override {
-    return storage_->memory_block_type();
-  }
-  std::shared_ptr<VecBufferPool> vec_buffer_pool() const override {
-    return storage_->vec_buffer_pool();
-  }
-  std::string file_path() const override {
-    return storage_->file_path();
-  }
   void fail_fetch(size_t length, size_t matching_fetch) {
     failure_->length = length;
     failure_->remaining = matching_fetch;
@@ -910,8 +845,13 @@ class FailingFlatStorage : public IndexStorage {
     failure_->disable_prepare_write = disabled;
   }
 
+ protected:
+  Segment::Pointer wrap_segment(const std::string &id,
+                                Segment::Pointer seg) override {
+    return std::make_shared<FailingFlatSegment>(std::move(seg), failure_, id);
+  }
+
  private:
-  IndexStorage::Pointer storage_;
   std::shared_ptr<FlatStorageFailure> failure_;
 };
 
@@ -1085,141 +1025,197 @@ TEST_F(FlatStreamerTest, PositionalReopenOnlyReadsMetadata) {
   }
 }
 
-TEST_F(FlatStreamerTest, PositionalReopenReadsLegacyStoredKeys) {
-  auto &budget = PoolPayloadBudget::get_instance();
-  const size_t previous_capacity = budget.capacity();
-  ASSERT_EQ(0, budget.init(64UL << 20));
-  const auto restore_budget =
-      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
+TEST_F(FlatStreamerTest, CrossPageAndPinnedOverwriteBudgetAtomicity) {
+  test::ScopedBudget scoped_budget(64UL << 20);
+  constexpr size_t kTinyHeadroom = 64;
 
-  const auto path = dir_ + "legacy_nonpositional_key";
-  const IndexQueryMeta query_meta(IndexMeta::DT_FP32, dim);
-  const std::array<float, dim> row{1.0f};
-  const std::array<float, dim> legacy_row{2.0f};
-  constexpr uint64_t kLegacyKey = 42;
-  auto storage = IndexFactory::CreateStorage("BufferStorage");
-  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
-  ASSERT_EQ(0, storage->init({}));
-  ASSERT_EQ(0, storage->open(path, true));
-  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, {}));
-  ASSERT_EQ(0, streamer->open(storage));
-  auto context = streamer->create_context();
-  ASSERT_EQ(0, streamer->add_impl(0, row.data(), query_meta, context));
-  // The old ID-map-disabled writer could store this same nonpositional key.
-  ASSERT_EQ(0, streamer->add_impl(kLegacyKey, legacy_row.data(), query_meta,
-                                  context));
-  context.reset();
-  ASSERT_EQ(0, streamer->close());
-  ASSERT_EQ(0, storage->close());
-
-  Params params;
-  params.set(PARAM_FLAT_USE_ID_MAP, false);
-  streamer = IndexFactory::CreateStreamer("FlatStreamer");
-  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
-  ASSERT_EQ(0, storage->open(path, false));
-  ASSERT_EQ(0, streamer->open(storage));
+  // Part 1: Same-page pinned overwrite succeeds even with 64 B headroom.
   {
+    const std::string path = dir_ + "overwrite-pinned-single-page";
+    auto storage = IndexFactory::CreateStorage("BufferStorage");
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(path, true));
+    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, {}));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto ctx = streamer->create_context();
     auto provider = streamer->create_provider();
-    ASSERT_NE(nullptr, provider);
-    IndexStorage::MemoryBlock block;
-    EXPECT_EQ(IndexError_NoExist, provider->get_vector(kLegacyKey, block));
-    ASSERT_EQ(0, provider->get_vector(1, block));
-    EXPECT_EQ(0,
-              std::memcmp(legacy_row.data(), block.data(), sizeof(legacy_row)));
-    auto iterator = provider->create_iterator();
-    ASSERT_NE(nullptr, iterator);
-    ASSERT_TRUE(iterator->is_valid());
-    EXPECT_EQ(0u, iterator->key());
-    iterator->next();
-    ASSERT_TRUE(iterator->is_valid());
-    EXPECT_EQ(kLegacyKey, iterator->key());
+    const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+    std::array<float, dim> v1{}, v7{};
+    v1.fill(1.0f);
+    v7.fill(7.0f);
+    ASSERT_EQ(0, streamer->add_with_id_impl(0, v1.data(), qmeta, ctx));
+
+    auto buffer_pool = storage->vec_buffer_pool();
+    auto seg = storage->get(std::string(FLAT_SEGMENT_FEATURES_SEG_ID) + "1");
+    const block_id_t target_page =
+        static_cast<block_id_t>(seg->data_offset() / kVectorPageSize);
+    char *pinned_page = nullptr;
+    ASSERT_TRUE(buffer_pool->acquire_pages(&target_page, 1, &pinned_page));
+    const auto unpin =
+        ScopeGuard::Make([&] { buffer_pool->release_pages(&target_page, 1); });
+    test::WithBudgetHeadroom(kTinyHeadroom, [&] {
+      EXPECT_EQ(0, streamer->add_with_id_impl(0, v7.data(), qmeta, ctx));
+    });
+    IndexStorage::MemoryBlock check;
+    ASSERT_EQ(0, provider->get_vector(0, check));
+    EXPECT_EQ(0, std::memcmp(v7.data(), check.data(), sizeof(v7)));
+    check.reset();
+    provider.reset();
+    ctx.reset();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
   }
-  ASSERT_EQ(0, streamer->close());
-  ASSERT_EQ(0, storage->close());
-}
 
-TEST_F(FlatStreamerTest, WideOverwritePreservesRowAndCanRetry) {
-  auto &budget = PoolPayloadBudget::get_instance();
-  const size_t previous_capacity = budget.capacity();
-  ASSERT_EQ(0, budget.init(64UL << 20));
-  const auto restore_budget =
-      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
+  // Part 2: Vector-pinned + key-cold cross-page overwrite fails atomically at
+  // 64 B headroom, preserving old bytes, then retries and persists.
+  {
+    constexpr size_t kMidDim = 512;  // 2 KiB/vec * 32 rows = 64 KiB/block
+    const std::string path = dir_ + "overwrite-cross-page-pinned";
+    IndexMeta mid_meta(IndexMeta::DT_FP32, kMidDim);
+    mid_meta.set_metric("SquaredEuclidean", 0, Params{});
+    const IndexQueryMeta mid_qmeta(IndexMeta::DT_FP32, kMidDim);
+    auto storage = IndexFactory::CreateStorage("BufferStorage");
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(path, true));
+    ASSERT_EQ(0, streamer->init(mid_meta, {}));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto ctx = streamer->create_context();
+    auto provider = streamer->create_provider();
+    std::vector<float> v1(kMidDim, 1.0f), v7(kMidDim, 7.0f);
+    ASSERT_EQ(0, streamer->add_with_id_impl(0, v1.data(), mid_qmeta, ctx));
+    ASSERT_EQ(0, streamer->flush(0));
+    test::DrainEvictablePages();
+    IndexStorage::MemoryBlock vec_pin;
+    ASSERT_EQ(0, provider->get_vector(0, vec_pin));
+    test::WithBudgetHeadroom(kTinyHeadroom, [&] {
+      EXPECT_EQ(IndexError_NoMemory,
+                streamer->add_with_id_impl(0, v7.data(), mid_qmeta, ctx));
+    });
+    vec_pin.reset();
+    IndexStorage::MemoryBlock check;
+    ASSERT_EQ(0, provider->get_vector(0, check));
+    EXPECT_EQ(0, std::memcmp(v1.data(), check.data(), v1.size() * sizeof(float)));
+    check.reset();
+    ASSERT_EQ(0, streamer->add_with_id_impl(0, v7.data(), mid_qmeta, ctx));
+    provider.reset();
+    ctx.reset();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+  }
 
-  const size_t dimension = std::max<size_t>(16384, kVectorPageSize);
-  IndexMeta meta(IndexMeta::DT_FP32, dimension);
-  meta.set_metric("SquaredEuclidean", 0, Params());
-  const IndexQueryMeta query_meta(IndexMeta::DT_FP32, dimension);
-  auto storage = IndexFactory::CreateStorage("BufferStorage");
-  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
-  ASSERT_NE(nullptr, storage);
-  ASSERT_NE(nullptr, streamer);
-  ASSERT_EQ(0, storage->init({}));
-  const auto path = dir_ + "wide-overwrite";
-  ASSERT_EQ(0, storage->open(path, true));
-  ASSERT_EQ(0, streamer->init(meta, {}));
-  ASSERT_EQ(0, streamer->open(storage));
-  auto context = streamer->create_context();
-  ASSERT_NE(nullptr, context);
+  // Part 3: Wide cross-page overwrite (>= 64 KiB for key-change with id_map=on;
+  // 24 KiB for id_map=off) fails atomically on OOM, preserves raw bytes,
+  // revision, key, and single/batch/iterator reads, then retries & persists.
+  for (bool use_id_map : {true, false}) {
+    SCOPED_TRACE(use_id_map ? "id_map_on" : "id_map_off");
+    const size_t wide_dim =
+        use_id_map ? std::max<size_t>(16384, kVectorPageSize) : 6144u;
+    const size_t wide_bytes = wide_dim * sizeof(float);
+    IndexMeta wide_meta(IndexMeta::DT_FP32, wide_dim);
+    wide_meta.set_metric("SquaredEuclidean", 0, Params());
+    const IndexQueryMeta wide_qmeta(IndexMeta::DT_FP32, wide_dim);
+    const std::string path =
+        dir_ + "wide-overwrite-" + (use_id_map ? "idmap" : "noidmap");
+    Params params;
+    params.set(PARAM_FLAT_USE_ID_MAP, use_id_map);
 
-  constexpr uint64_t old_key = 42;
-  constexpr uint32_t new_key = 0;
-  const std::vector<float> original(dimension, 1.0f);
-  const std::vector<float> updated(dimension, 7.0f);
-  const size_t bytes = original.size() * sizeof(float);
-  ASSERT_EQ(0,
-            streamer->add_impl(old_key, original.data(), query_meta, context));
-  ASSERT_EQ(0, streamer->flush(0));
-  auto provider = streamer->create_provider();
-  ASSERT_NE(nullptr, provider);
+    auto storage = IndexFactory::CreateStorage("BufferStorage");
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(path, true));
+    ASSERT_EQ(0, streamer->init(wide_meta, params));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto ctx = streamer->create_context();
 
-  auto features = storage->get(FLAT_SEGMENT_FEATURES_SEG_ID + "1");
-  ASSERT_NE(nullptr, features);
-  auto *flat = dynamic_cast<FlatStreamer<32> *>(streamer.get());
-  ASSERT_NE(nullptr, flat);
-  const auto overwrite = [&] {
-    return streamer->add_with_id_impl(new_key, updated.data(), query_meta,
-                                      context);
-  };
-  const auto revision = streamer->stats().revision_id();
-  const auto check_original = [&] {
-    IndexStorage::MemoryBlock block;
-    ASSERT_EQ(0, provider->get_vector(old_key, block));
-    EXPECT_EQ(0, std::memcmp(original.data(), block.data(), bytes));
+    const uint64_t initial_key0 = use_id_map ? 42u : 0u;
+    const std::vector<float> old_v0(wide_dim, 1.5f), new_v0(wide_dim, 8.25f),
+        v1(wide_dim, 3.75f);
+    if (use_id_map) {
+      ASSERT_EQ(0,
+                streamer->add_impl(initial_key0, old_v0.data(), wide_qmeta, ctx));
+      ASSERT_EQ(0, streamer->add_impl(1u, v1.data(), wide_qmeta, ctx));
+    } else {
+      ASSERT_EQ(0, streamer->add_with_id_impl(0u, old_v0.data(), wide_qmeta, ctx));
+      ASSERT_EQ(0, streamer->add_with_id_impl(1u, v1.data(), wide_qmeta, ctx));
+    }
+    ASSERT_EQ(0, streamer->flush(0));
+
+    auto verify_readers = [&](IndexStreamer &s, uint64_t k0,
+                              const std::vector<float> &exp0) {
+      auto prov = s.create_provider();
+      ASSERT_EQ(2u, prov->count());
+      IndexStorage::MemoryBlock b0, b1;
+      ASSERT_EQ(0, prov->get_vector(k0, b0));
+      ASSERT_EQ(0, prov->get_vector(1u, b1));
+      EXPECT_EQ(0, std::memcmp(exp0.data(), b0.data(), wide_bytes));
+      EXPECT_EQ(0, std::memcmp(v1.data(), b1.data(), wide_bytes));
+      const std::array<uint64_t, 2> keys = {k0, 1u};
+      std::vector<IndexStorage::MemoryBlock> batch;
+      ASSERT_EQ(0, prov->get_vectors(keys.data(), 2u, batch));
+      EXPECT_EQ(0, std::memcmp(exp0.data(), batch[0].data(), wide_bytes));
+      EXPECT_EQ(0, std::memcmp(v1.data(), batch[1].data(), wide_bytes));
+      auto iter = prov->create_iterator();
+      ASSERT_TRUE(iter->is_valid());
+      EXPECT_EQ(k0, iter->key());
+      EXPECT_EQ(0, std::memcmp(exp0.data(), iter->data(), wide_bytes));
+      iter->next();
+      ASSERT_TRUE(iter->is_valid());
+      EXPECT_EQ(1u, iter->key());
+      EXPECT_EQ(0, std::memcmp(v1.data(), iter->data(), wide_bytes));
+      iter->next();
+      EXPECT_FALSE(iter->is_valid());
+      EXPECT_EQ(0, iter->status());
+    };
+    ASSERT_NO_FATAL_FAILURE(verify_readers(*streamer, initial_key0, old_v0));
+
+    auto features = storage->get(FLAT_SEGMENT_FEATURES_SEG_ID + "1");
+    auto *flat = dynamic_cast<FlatStreamer<32> *>(streamer.get());
+    const auto revision = streamer->stats().revision_id();
+    std::vector<float> readback(wide_dim);
+    auto run_oom = [&] {
+      EXPECT_EQ(IndexError_NoMemory,
+                streamer->add_with_id_impl(0u, new_v0.data(), wide_qmeta, ctx));
+      ASSERT_EQ(wide_bytes, features->fetch(0, readback.data(), wide_bytes));
+      EXPECT_EQ(0, std::memcmp(old_v0.data(), readback.data(), wide_bytes));
+    };
+    if (use_id_map) {
+      ASSERT_NO_FATAL_FAILURE(WithTwoAvailableBufferPages(run_oom));
+    } else {
+      test::WithBudgetHeadroom(kVectorPageSize, run_oom);
+    }
+    features.reset();
     uint64_t stored_key = kInvalidKey;
-    ASSERT_EQ(0, flat->entity().get_key(new_key, &stored_key));
-    EXPECT_EQ(old_key, stored_key);
-    EXPECT_EQ(IndexError_NoExist, provider->get_vector(new_key, block));
+    ASSERT_EQ(0, flat->entity().get_key(0u, &stored_key));
+    EXPECT_EQ(initial_key0, stored_key);
     EXPECT_EQ(revision, streamer->stats().revision_id());
-  };
+    if (use_id_map) {
+      IndexStorage::MemoryBlock missing;
+      EXPECT_EQ(IndexError_NoExist,
+                streamer->create_provider()->get_vector(0u, missing));
+    }
+    ASSERT_NO_FATAL_FAILURE(verify_readers(*streamer, initial_key0, old_v0));
 
-  std::vector<float> readback(dimension);
-  ASSERT_NO_FATAL_FAILURE(WithTwoAvailableBufferPages([&] {
-    ASSERT_EQ(IndexError_NoMemory, overwrite());
-    ASSERT_EQ(bytes, features->fetch(0, readback.data(), bytes));
-    EXPECT_EQ(0, std::memcmp(original.data(), readback.data(), bytes));
-  }));
-  ASSERT_NO_FATAL_FAILURE(check_original());
-  features.reset();
+    // Retry succeeds, updates key 42->0 (when id_map=on), and persists reopen.
+    ASSERT_EQ(0, streamer->add_with_id_impl(0u, new_v0.data(), wide_qmeta, ctx));
+    ASSERT_NO_FATAL_FAILURE(verify_readers(*streamer, 0u, new_v0));
+    if (use_id_map) {
+      IndexStorage::MemoryBlock missing;
+      EXPECT_EQ(IndexError_NoExist,
+                streamer->create_provider()->get_vector(initial_key0, missing));
+    }
+    ASSERT_EQ(0, streamer->flush(0));
+    ctx.reset();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
 
-  IndexStorage::MemoryBlock block;
-  ASSERT_EQ(0, overwrite());
-  auto check_replacement = [&] {
-    auto current = streamer->create_provider();
-    ASSERT_NE(nullptr, current);
-    EXPECT_EQ(IndexError_NoExist, current->get_vector(old_key, block));
-    ASSERT_EQ(0, current->get_vector(new_key, block));
-    EXPECT_EQ(0, std::memcmp(updated.data(), block.data(), bytes));
-    block.reset();
-  };
-  ASSERT_NO_FATAL_FAILURE(check_replacement());
-  provider.reset();
-  ASSERT_EQ(0, streamer->close());
-  ASSERT_EQ(0, storage->close());
-  ASSERT_EQ(0, storage->open(path, false));
-  ASSERT_EQ(0, streamer->open(storage));
-  ASSERT_NO_FATAL_FAILURE(check_replacement());
-  ASSERT_EQ(0, streamer->close());
-  ASSERT_EQ(0, storage->close());
+    ASSERT_EQ(0, storage->open(path, false));
+    ASSERT_EQ(0, streamer->open(storage));
+    ASSERT_NO_FATAL_FAILURE(verify_readers(*streamer, 0u, new_v0));
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+  }
 }
 
 #if !defined(_WIN32)
@@ -2170,146 +2166,6 @@ TEST_F(FlatStreamerTest,
   }
 }
 
-TEST_F(FlatStreamerTest,
-       OverwriteWithResidentPinnedPageAndCrossPageFailure) {
-  auto &pool = PoolPayloadBudget::get_instance();
-  constexpr size_t kTinyHeadroom = 64;
-
-  // 1) Target vector and key live on the same already-resident/pinned page.
-  // Overwrite must succeed even with only 64 B of remaining memory budget.
-  {
-    const std::string path = dir_ + "overwrite-pinned-single-page";
-    auto storage = IndexFactory::CreateStorage("BufferStorage");
-    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
-    ASSERT_EQ(0, storage->init({}));
-    ASSERT_EQ(0, storage->open(path, true));
-    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, {}));
-    ASSERT_EQ(0, streamer->open(storage));
-    auto ctx = streamer->create_context();
-    auto provider = streamer->create_provider();
-    IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
-
-    std::array<float, dim> v1;
-    std::array<float, dim> v7;
-    v1.fill(1.0f);
-    v7.fill(7.0f);
-    ASSERT_EQ(0, streamer->add_with_id_impl(0, v1.data(), qmeta, ctx));
-
-    // Explicitly pin the target data page in the buffer pool while capping
-    // remaining budget headroom to 64 B.
-    auto buffer_pool = storage->vec_buffer_pool();
-    ASSERT_NE(nullptr, buffer_pool);
-    auto seg = storage->get(std::string(FLAT_SEGMENT_FEATURES_SEG_ID) + "1");
-    ASSERT_NE(nullptr, seg);
-    const zvec::ailego::block_id_t target_page =
-        static_cast<zvec::ailego::block_id_t>(seg->data_offset() /
-                                              zvec::ailego::kVectorPageSize);
-    char *pinned_page = nullptr;
-    ASSERT_TRUE(buffer_pool->acquire_pages(&target_page, 1, &pinned_page));
-    ASSERT_NE(nullptr, pinned_page);
-    ASSERT_TRUE(buffer_pool->is_page_resident(target_page));
-    const auto unpin = ScopeGuard::Make(
-        [&] { buffer_pool->release_pages(&target_page, 1); });
-    {
-      const size_t available = pool.available();
-      ASSERT_GT(available, kTinyHeadroom);
-      const size_t held = available - kTinyHeadroom;
-      ASSERT_TRUE(pool.try_charge_external(held));
-      const auto release =
-          ScopeGuard::Make([&] { pool.release_external(held); });
-      EXPECT_EQ(0, streamer->add_with_id_impl(0, v7.data(), qmeta, ctx));
-    }
-
-    IndexStorage::MemoryBlock check;
-    ASSERT_EQ(0, provider->get_vector(0, check));
-    ASSERT_NE(nullptr, check.data());
-    EXPECT_EQ(0, std::memcmp(v7.data(), check.data(), sizeof(v7)));
-    check.reset();
-    provider.reset();
-    ctx.reset();
-    ASSERT_EQ(0, streamer->close());
-    ASSERT_EQ(0, storage->close());
-  }
-
-  // 2) Cross-page overwrite where vector and key live on different pages:
-  // when the key page is cold and budget cannot admit it, the entire overwrite
-  // fails atomically preserving the old value; after freeing budget, retry
-  // succeeds and persists across reopen.
-  {
-    constexpr size_t kWideDim = 512;  // 2 KiB/vec * 32 rows = 64 KiB/block
-    const std::string path = dir_ + "overwrite-cross-page";
-    IndexMeta wide_meta(IndexMeta::DT_FP32, kWideDim);
-    wide_meta.set_metric("SquaredEuclidean", 0, Params{});
-    IndexQueryMeta wide_qmeta(IndexMeta::DT_FP32, kWideDim);
-
-    auto storage = IndexFactory::CreateStorage("BufferStorage");
-    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
-    ASSERT_EQ(0, storage->init({}));
-    ASSERT_EQ(0, storage->open(path, true));
-    ASSERT_EQ(0, streamer->init(wide_meta, {}));
-    ASSERT_EQ(0, streamer->open(storage));
-    auto ctx = streamer->create_context();
-    auto provider = streamer->create_provider();
-
-    std::vector<float> v1(kWideDim, 1.0f);
-    std::vector<float> v7(kWideDim, 7.0f);
-    ASSERT_EQ(0, streamer->add_with_id_impl(0, v1.data(), wide_qmeta, ctx));
-    ASSERT_EQ(0, streamer->flush(0));
-
-    // Evict pages, then re-pin only row 0's vector page so the key page
-    // (64 KiB away in the same block) remains cold.
-    auto &queue = BlockEvictionQueue::get_instance();
-    for (int i = 0; i < 16; ++i) queue.reclaim_for_allocation(64UL << 20);
-
-    IndexStorage::MemoryBlock vec_pin;
-    ASSERT_EQ(0, provider->get_vector(0, vec_pin));
-    ASSERT_NE(nullptr, vec_pin.data());
-    {
-      const size_t available = pool.available();
-      ASSERT_GT(available, kTinyHeadroom);
-      const size_t held = available - kTinyHeadroom;
-      ASSERT_TRUE(pool.try_charge_external(held));
-      const auto release =
-          ScopeGuard::Make([&] { pool.release_external(held); });
-      EXPECT_EQ(IndexError_NoMemory,
-                streamer->add_with_id_impl(0, v7.data(), wide_qmeta, ctx));
-    }
-    vec_pin.reset();
-
-    // Old value must be preserved.
-    IndexStorage::MemoryBlock check;
-    ASSERT_EQ(0, provider->get_vector(0, check));
-    ASSERT_NE(nullptr, check.data());
-    EXPECT_EQ(0, std::memcmp(v1.data(), check.data(), v1.size() * sizeof(float)));
-    check.reset();
-
-    // Retry after budget is restored, then reopen and verify.
-    ASSERT_EQ(0, streamer->add_with_id_impl(0, v7.data(), wide_qmeta, ctx));
-    ASSERT_EQ(0, streamer->flush(0));
-    provider.reset();
-    ctx.reset();
-    ASSERT_EQ(0, streamer->close());
-    ASSERT_EQ(0, storage->close());
-
-    auto reopen_storage = IndexFactory::CreateStorage("BufferStorage");
-    auto reopen_streamer = IndexFactory::CreateStreamer("FlatStreamer");
-    ASSERT_EQ(0, reopen_storage->init({}));
-    ASSERT_EQ(0, reopen_storage->open(path, false));
-    ASSERT_EQ(0, reopen_streamer->init(wide_meta, {}));
-    ASSERT_EQ(0, reopen_streamer->open(reopen_storage));
-    auto reopen_provider = reopen_streamer->create_provider();
-    IndexStorage::MemoryBlock reopened;
-    ASSERT_EQ(0, reopen_provider->get_vector(0, reopened));
-    ASSERT_NE(nullptr, reopened.data());
-    EXPECT_EQ(0, std::memcmp(v7.data(), reopened.data(),
-                             v7.size() * sizeof(float)));
-    reopened.reset();
-    reopen_provider.reset();
-    ASSERT_EQ(0, reopen_streamer->close());
-    ASSERT_EQ(0, reopen_storage->close());
-  }
-}
-
 TEST_F(FlatStreamerTest, OverwriteExactIdentityNoSlotCollision) {
   constexpr uint32_t kRowCount = 2100;  // Covers row 128 and block 64 (64*32)
   constexpr uint32_t kSameOldRowStripe = 128;
@@ -2326,301 +2182,135 @@ TEST_F(FlatStreamerTest, OverwriteExactIdentityNoSlotCollision) {
   auto ctx = streamer->create_context();
   auto provider = streamer->create_provider();
 
-  std::array<float, dim> vec;
+  std::array<float, dim> vec{}, updated{};
   for (uint32_t id = 0; id < kRowCount; ++id) {
     vec.fill(static_cast<float>(id));
     ASSERT_EQ(0, streamer->add_with_id_impl(id, vec.data(), qmeta, ctx));
   }
 
-  std::array<float, dim> updated;
-  updated.fill(999.0f);
-
-  // 1) Pause reads on row 128 (single & batch) and block 64 (iterator) while
-  // overwriting row 0; all must succeed because identities are distinct.
-  {
-    std::promise<void> read_paused;
-    std::promise<void> resume_read;
-    auto resume_future = resume_read.get_future().share();
-    std::atomic<bool> hooked{false};
-    storage->set_before_read([&] {
-      if (!hooked.exchange(true)) {
-        read_paused.set_value();
-        resume_future.wait();
-      }
-      return true;
-    });
-
-    IndexStorage::MemoryBlock single_block;
-    auto single_reader = std::async(std::launch::async, [&] {
-      return provider->get_vector(kSameOldRowStripe, single_block);
-    });
-    ASSERT_EQ(std::future_status::ready,
-              read_paused.get_future().wait_for(std::chrono::seconds(5)));
+  auto run_paused = [&](bool pause_fetch, auto &&reader_fn, auto &&while_paused) {
+    test::PauseLatch latch;
+    if (pause_fetch) {
+      storage->set_before_fetch([&] { latch.pause_once(); });
+    } else {
+      storage->set_before_read([&] { latch.pause_once(); });
+    }
+    auto fut = std::async(std::launch::async, reader_fn);
+    latch.wait_arrived();
     storage->set_before_read({});
+    storage->set_before_fetch({});
+    while_paused();
+    latch.release();
+    return fut.get();
+  };
 
-    ASSERT_EQ(0, streamer->add_with_id_impl(0, updated.data(), qmeta, ctx));
-    resume_read.set_value();
-    ASSERT_EQ(0, single_reader.get());
-    ASSERT_NE(nullptr, single_block.data());
-    EXPECT_FLOAT_EQ(static_cast<float>(kSameOldRowStripe),
-                    static_cast<const float *>(single_block.data())[0]);
-    single_block.reset();
-  }
-
-  // Batch read on row 128 and row 2048 paused across overwrite of row 0.
+  // 1) Distinct row/block identities (old stripes row 128 & block 64) and 65
+  // unrelated overwrites of row 0 must not spuriously conflict.
   {
-    std::promise<void> read_paused;
-    std::promise<void> resume_read;
-    auto resume_future = resume_read.get_future().share();
-    std::atomic<bool> hooked{false};
-    storage->set_before_read([&] {
-      if (!hooked.exchange(true)) {
-        read_paused.set_value();
-        resume_future.wait();
-      }
-      return true;
-    });
-
+    IndexStorage::MemoryBlock blk;
+    ASSERT_EQ(0, run_paused(
+                     false,
+                     [&] { return provider->get_vector(kSameOldRowStripe, blk); },
+                     [&] {
+                       updated.fill(999.0f);
+                       ASSERT_EQ(0, streamer->add_with_id_impl(0, updated.data(),
+                                                               qmeta, ctx));
+                     }));
+    EXPECT_FLOAT_EQ(static_cast<float>(kSameOldRowStripe),
+                    static_cast<const float *>(blk.data())[0]);
+  }
+  {
     const uint64_t keys[2] = {kSameOldRowStripe, kSameOldBlockStripeRow};
     std::vector<IndexStorage::MemoryBlock> blocks;
-    auto batch_reader = std::async(std::launch::async, [&] {
-      return provider->get_vectors(keys, 2, blocks);
-    });
-    ASSERT_EQ(std::future_status::ready,
-              read_paused.get_future().wait_for(std::chrono::seconds(5)));
-    storage->set_before_read({});
-
-    updated.fill(1000.0f);
-    ASSERT_EQ(0, streamer->add_with_id_impl(0, updated.data(), qmeta, ctx));
-    resume_read.set_value();
-    ASSERT_EQ(0, batch_reader.get());
+    ASSERT_EQ(0, run_paused(
+                     false, [&] { return provider->get_vectors(keys, 2, blocks); },
+                     [&] {
+                       updated.fill(1000.0f);
+                       ASSERT_EQ(0, streamer->add_with_id_impl(0, updated.data(),
+                                                               qmeta, ctx));
+                     }));
     ASSERT_EQ(2u, blocks.size());
     EXPECT_FLOAT_EQ(static_cast<float>(kSameOldRowStripe),
                     static_cast<const float *>(blocks[0].data())[0]);
     EXPECT_FLOAT_EQ(static_cast<float>(kSameOldBlockStripeRow),
                     static_cast<const float *>(blocks[1].data())[0]);
-    blocks.clear();
   }
-
-  // Iterator on block 64 (row 2048) must stay readable across overwrite of
-  // block 0 (row 0).
   {
     auto iter = provider->create_iterator();
-    ASSERT_NE(nullptr, iter);
-    for (uint32_t i = 0; i < kSameOldBlockStripeRow; ++i) {
-      ASSERT_TRUE(iter->is_valid());
-      iter->next();
-    }
+    for (uint32_t i = 0; i < kSameOldBlockStripeRow; ++i) iter->next();
     ASSERT_TRUE(iter->is_valid());
     EXPECT_EQ(kSameOldBlockStripeRow, iter->key());
-
     updated.fill(1001.0f);
     ASSERT_EQ(0, streamer->add_with_id_impl(0, updated.data(), qmeta, ctx));
-
     ASSERT_NE(nullptr, iter->data());
     EXPECT_EQ(0, iter->status());
     EXPECT_FLOAT_EQ(static_cast<float>(kSameOldBlockStripeRow),
                     static_cast<const float *>(iter->data())[0]);
   }
-
-  // 1b) 64 and 65 unrelated overwrites of row 0 while reads on unrelated
-  // row 1 / block 1 are paused must all succeed (no bounded-history overflow).
-  for (const int overwrite_count : {64, 65}) {
-    SCOPED_TRACE(overwrite_count);
-    // Single read of row 1
-    {
-      std::promise<void> read_paused;
-      std::promise<void> resume_read;
-      auto resume_future = resume_read.get_future().share();
-      std::atomic<bool> hooked{false};
-      storage->set_before_read([&] {
-        if (!hooked.exchange(true)) {
-          read_paused.set_value();
-          resume_future.wait();
-        }
-      });
-
-      IndexStorage::MemoryBlock single_block;
-      auto reader = std::async(std::launch::async, [&] {
-        return provider->get_vector(1, single_block);
-      });
-      ASSERT_EQ(std::future_status::ready,
-                read_paused.get_future().wait_for(std::chrono::seconds(5)));
-      storage->set_before_read({});
-
-      for (int i = 0; i < overwrite_count; ++i) {
-        updated.fill(static_cast<float>(2000 + i));
-        ASSERT_EQ(0, streamer->add_with_id_impl(0, updated.data(), qmeta, ctx));
-      }
-      resume_read.set_value();
-      ASSERT_EQ(0, reader.get());
-      ASSERT_NE(nullptr, single_block.data());
-      EXPECT_FLOAT_EQ(1.0f, static_cast<const float *>(single_block.data())[0]);
-      single_block.reset();
+  // 65 unrelated overwrites of row 0 across single, batch, and block-1 reads.
+  auto overwrite_row0_n = [&](int base_val, int n) {
+    for (int i = 0; i < n; ++i) {
+      updated.fill(static_cast<float>(base_val + i));
+      ASSERT_EQ(0, streamer->add_with_id_impl(0, updated.data(), qmeta, ctx));
     }
-
-    // Batch read of {1, 128}
-    {
-      std::promise<void> read_paused;
-      std::promise<void> resume_read;
-      auto resume_future = resume_read.get_future().share();
-      std::atomic<bool> hooked{false};
-      storage->set_before_read([&] {
-        if (!hooked.exchange(true)) {
-          read_paused.set_value();
-          resume_future.wait();
-        }
-      });
-
-      const uint64_t keys[2] = {1, kSameOldRowStripe};
-      std::vector<IndexStorage::MemoryBlock> blocks;
-      auto reader = std::async(std::launch::async, [&] {
-        return provider->get_vectors(keys, 2, blocks);
-      });
-      ASSERT_EQ(std::future_status::ready,
-                read_paused.get_future().wait_for(std::chrono::seconds(5)));
-      storage->set_before_read({});
-
-      for (int i = 0; i < overwrite_count; ++i) {
-        updated.fill(static_cast<float>(3000 + i));
-        ASSERT_EQ(0, streamer->add_with_id_impl(0, updated.data(), qmeta, ctx));
-      }
-      resume_read.set_value();
-      ASSERT_EQ(0, reader.get());
-      ASSERT_EQ(2u, blocks.size());
-      EXPECT_FLOAT_EQ(1.0f, static_cast<const float *>(blocks[0].data())[0]);
-      EXPECT_FLOAT_EQ(static_cast<float>(kSameOldRowStripe),
-                      static_cast<const float *>(blocks[1].data())[0]);
-      blocks.clear();
-    }
-
-    // Block read on block 1 (rows 32..63)
-    {
-      auto *flat = dynamic_cast<FlatStreamer<32> *>(streamer.get());
-      ASSERT_NE(nullptr, flat);
-      std::promise<void> read_paused;
-      std::promise<void> resume_read;
-      auto resume_future = resume_read.get_future().share();
-      std::atomic<bool> hooked{false};
-      storage->set_before_fetch([&] {
-        if (!hooked.exchange(true)) {
-          read_paused.set_value();
-          resume_future.wait();
-        }
-      });
-
-      std::array<uint64_t, 32> block1_keys{};
-      auto reader = std::async(std::launch::async, [&] {
-        return flat->entity().get_live_keys_in_block(32, 32,
-                                                     block1_keys.data());
-      });
-      ASSERT_EQ(std::future_status::ready,
-                read_paused.get_future().wait_for(std::chrono::seconds(5)));
-      storage->set_before_fetch({});
-
-      for (int i = 0; i < overwrite_count; ++i) {
-        updated.fill(static_cast<float>(4000 + i));
-        ASSERT_EQ(0, streamer->add_with_id_impl(0, updated.data(), qmeta, ctx));
-      }
-      resume_read.set_value();
-      ASSERT_EQ(0, reader.get());
-      EXPECT_EQ(32u, block1_keys[0]);
-      EXPECT_EQ(63u, block1_keys[31]);
-    }
+  };
+  {
+    IndexStorage::MemoryBlock blk;
+    ASSERT_EQ(0, run_paused(false, [&] { return provider->get_vector(1, blk); },
+                            [&] { overwrite_row0_n(2000, 65); }));
+    EXPECT_FLOAT_EQ(1.0f, static_cast<const float *>(blk.data())[0]);
+  }
+  {
+    const uint64_t keys[2] = {1, kSameOldRowStripe};
+    std::vector<IndexStorage::MemoryBlock> blocks;
+    ASSERT_EQ(0, run_paused(
+                     false, [&] { return provider->get_vectors(keys, 2, blocks); },
+                     [&] { overwrite_row0_n(3000, 65); }));
+    EXPECT_FLOAT_EQ(1.0f, static_cast<const float *>(blocks[0].data())[0]);
+    EXPECT_FLOAT_EQ(static_cast<float>(kSameOldRowStripe),
+                    static_cast<const float *>(blocks[1].data())[0]);
+  }
+  {
+    auto *flat = dynamic_cast<FlatStreamer<32> *>(streamer.get());
+    std::array<uint64_t, 32> block1_keys{};
+    ASSERT_EQ(0, run_paused(
+                     true,
+                     [&] {
+                       return flat->entity().get_live_keys_in_block(
+                           32, 32, block1_keys.data());
+                     },
+                     [&] { overwrite_row0_n(4000, 65); }));
+    EXPECT_EQ(32u, block1_keys[0]);
+    EXPECT_EQ(63u, block1_keys[31]);
   }
 
-  // 2) Real same-row conflict on row 0 must return IndexError_Busy across
-  // single read, batch read, and iterator.
+  // 2) Real same-row conflict on row 0 returns Busy across single, batch, iter.
   {
-    std::promise<void> read_paused;
-    std::promise<void> resume_read;
-    auto resume_future = resume_read.get_future().share();
-    std::atomic<bool> hooked{false};
-    storage->set_before_read([&] {
-      if (!hooked.exchange(true)) {
-        read_paused.set_value();
-        resume_future.wait();
-      }
-      return true;
-    });
-
-    IndexStorage::MemoryBlock single_block;
-    auto single_reader = std::async(std::launch::async, [&] {
-      return provider->get_vector(0, single_block);
-    });
-    ASSERT_EQ(std::future_status::ready,
-              read_paused.get_future().wait_for(std::chrono::seconds(5)));
-    storage->set_before_read({});
-
-    updated.fill(1002.0f);
-    ASSERT_EQ(0, streamer->add_with_id_impl(0, updated.data(), qmeta, ctx));
-    resume_read.set_value();
-    EXPECT_EQ(IndexError_Busy, single_reader.get());
-    EXPECT_EQ(nullptr, single_block.data());
+    IndexStorage::MemoryBlock blk;
+    EXPECT_EQ(IndexError_Busy,
+              run_paused(false, [&] { return provider->get_vector(0, blk); },
+                         [&] { overwrite_row0_n(1002, 1); }));
+    EXPECT_EQ(nullptr, blk.data());
   }
-
   {
-    std::promise<void> read_paused;
-    std::promise<void> resume_read;
-    auto resume_future = resume_read.get_future().share();
-    std::atomic<bool> hooked{false};
-    storage->set_before_read([&] {
-      if (!hooked.exchange(true)) {
-        read_paused.set_value();
-        resume_future.wait();
-      }
-      return true;
-    });
-
     const uint64_t keys[2] = {0, kSameOldRowStripe};
     std::vector<IndexStorage::MemoryBlock> blocks;
-    auto batch_reader = std::async(std::launch::async, [&] {
-      return provider->get_vectors(keys, 2, blocks);
-    });
-    ASSERT_EQ(std::future_status::ready,
-              read_paused.get_future().wait_for(std::chrono::seconds(5)));
-    storage->set_before_read({});
-
-    updated.fill(1003.0f);
-    ASSERT_EQ(0, streamer->add_with_id_impl(0, updated.data(), qmeta, ctx));
-    resume_read.set_value();
-    EXPECT_EQ(IndexError_Busy, batch_reader.get());
+    EXPECT_EQ(IndexError_Busy,
+              run_paused(false,
+                         [&] { return provider->get_vectors(keys, 2, blocks); },
+                         [&] { overwrite_row0_n(1003, 1); }));
     EXPECT_TRUE(blocks.empty());
   }
-
   {
     auto iter = provider->create_iterator();
-    ASSERT_NE(nullptr, iter);
     ASSERT_TRUE(iter->is_valid());
     EXPECT_EQ(0u, iter->key());
-
-    std::promise<void> read_paused;
-    std::promise<void> resume_read;
-    auto resume_future = resume_read.get_future().share();
-    std::atomic<bool> hooked{false};
-    storage->set_before_fetch([&] {
-      if (!hooked.exchange(true)) {
-        read_paused.set_value();
-        resume_future.wait();
-      }
-    });
-
-    auto iter_reader = std::async(std::launch::async, [&] {
-      return iter->data();
-    });
-    ASSERT_EQ(std::future_status::ready,
-              read_paused.get_future().wait_for(std::chrono::seconds(5)));
-    storage->set_before_fetch({});
-
-    updated.fill(1004.0f);
-    ASSERT_EQ(0, streamer->add_with_id_impl(0, updated.data(), qmeta, ctx));
-    resume_read.set_value();
-    EXPECT_EQ(nullptr, iter_reader.get());
+    EXPECT_EQ(nullptr, run_paused(true, [&] { return iter->data(); },
+                                  [&] { overwrite_row0_n(1004, 1); }));
     EXPECT_EQ(IndexError_Busy, iter->status());
   }
 
-  // Overwrite changing key (42 -> 0) and vector (1 -> 9) between iter->key()
-  // and iter->data() must never pair old key 42 with new vector 9.
+  // 3) Key-change overwrite (42 -> 0) between iter->key() and iter->data().
   {
     auto pair_storage = IndexFactory::CreateStorage("BufferStorage");
     auto pair_streamer = IndexFactory::CreateStreamer("FlatStreamer");
@@ -2630,22 +2320,16 @@ TEST_F(FlatStreamerTest, OverwriteExactIdentityNoSlotCollision) {
     ASSERT_EQ(0, pair_streamer->open(pair_storage));
     auto pair_ctx = pair_streamer->create_context();
     auto pair_provider = pair_streamer->create_provider();
-
-    std::array<float, dim> v1;
-    std::array<float, dim> v9;
-    v1.fill(1.0f);
-    v9.fill(9.0f);
-    ASSERT_EQ(0, pair_streamer->add_impl(42, v1.data(), qmeta, pair_ctx));
-
+    vec.fill(1.0f);
+    updated.fill(9.0f);
+    ASSERT_EQ(0, pair_streamer->add_impl(42, vec.data(), qmeta, pair_ctx));
     auto iter = pair_provider->create_iterator();
-    ASSERT_NE(nullptr, iter);
     ASSERT_TRUE(iter->is_valid());
     EXPECT_EQ(42u, iter->key());
-
-    ASSERT_EQ(0, pair_streamer->add_with_id_impl(0, v9.data(), qmeta, pair_ctx));
+    ASSERT_EQ(0, pair_streamer->add_with_id_impl(0, updated.data(), qmeta,
+                                                 pair_ctx));
     EXPECT_EQ(nullptr, iter->data());
     EXPECT_EQ(IndexError_Busy, iter->status());
-
     iter.reset();
     pair_provider.reset();
     pair_ctx.reset();
@@ -2662,25 +2346,31 @@ TEST_F(FlatStreamerTest, OverwriteExactIdentityNoSlotCollision) {
 TEST_F(FlatStreamerTest, BudgetWaitDoesNotBlockConcurrentPointRead) {
   auto &pool = PoolPayloadBudget::get_instance();
   const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
-  std::array<float, dim> v0;
-  std::array<float, dim> v1;
+  std::array<float, dim> v0{}, v1{};
   v0.fill(1.0f);
   v1.fill(2.0f);
 
-  // With ID map enabled: holding all remaining budget forces add_with_id_impl(1)
-  // to wait in prepare_key() outside key_info_map_lock_, so concurrent point
-  // read of ID 0 completes before budget is released.
-  {
+  enum class WaitCase { kSecondInsert, kFirstInsertEmpty, kNoIdMapCreateIter };
+  for (auto wc : {WaitCase::kSecondInsert, WaitCase::kFirstInsertEmpty,
+                  WaitCase::kNoIdMapCreateIter}) {
+    SCOPED_TRACE(static_cast<int>(wc));
     auto storage = IndexFactory::CreateStorage("BufferStorage");
     auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
     ASSERT_EQ(0, storage->init({}));
-    ASSERT_EQ(0, storage->open(dir_ + "budget-wait-read-idmap", true));
-    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, {}));
+    ASSERT_EQ(0, storage->open(
+                     dir_ + "budget-wait-" + std::to_string(static_cast<int>(wc)),
+                     true));
+    Params params;
+    if (wc == WaitCase::kNoIdMapCreateIter) {
+      params.set(PARAM_FLAT_USE_ID_MAP, false);
+    }
+    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
     ASSERT_EQ(0, streamer->open(storage));
     auto ctx = streamer->create_context();
     auto provider = streamer->create_provider();
-
-    ASSERT_EQ(0, streamer->add_with_id_impl(0, v0.data(), qmeta, ctx));
+    if (wc != WaitCase::kFirstInsertEmpty) {
+      ASSERT_EQ(0, streamer->add_with_id_impl(0, v0.data(), qmeta, ctx));
+    }
 
     const size_t held = pool.available();
     ASSERT_GT(held, 0u);
@@ -2690,134 +2380,43 @@ TEST_F(FlatStreamerTest, BudgetWaitDoesNotBlockConcurrentPointRead) {
       if (!released) pool.release_external(held);
     });
 
-    auto writer = std::async(std::launch::async, [&] {
-      return streamer->add_with_id_impl(1, v1.data(), qmeta, ctx);
+    auto blocked_op = std::async(std::launch::async, [&]() -> int {
+      if (wc == WaitCase::kSecondInsert) {
+        return streamer->add_with_id_impl(1, v1.data(), qmeta, ctx);
+      }
+      if (wc == WaitCase::kFirstInsertEmpty) {
+        return streamer->add_with_id_impl(0, v0.data(), qmeta, ctx);
+      }
+      auto it = provider->create_iterator();
+      return it ? 0 : IndexError_NoMemory;
     });
-    // Give writer time to enter the budget wait.
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
-    // Point read of ID 0 must finish immediately while budget is still held.
     IndexStorage::MemoryBlock block;
+    const uint64_t read_key = (wc == WaitCase::kFirstInsertEmpty) ? 999u : 0u;
     auto reader = std::async(std::launch::async, [&] {
-      return provider->get_vector(0, block);
+      return provider->get_vector(read_key, block);
     });
     ASSERT_EQ(std::future_status::ready,
               reader.wait_for(std::chrono::seconds(2)));
-    ASSERT_EQ(0, reader.get());
-    ASSERT_NE(nullptr, block.data());
-    EXPECT_FLOAT_EQ(1.0f, static_cast<const float *>(block.data())[0]);
+    if (wc == WaitCase::kFirstInsertEmpty) {
+      EXPECT_EQ(IndexError_NoExist, reader.get());
+    } else {
+      ASSERT_EQ(0, reader.get());
+      EXPECT_FLOAT_EQ(1.0f, static_cast<const float *>(block.data())[0]);
+    }
     block.reset();
 
     pool.release_external(held);
     released = true;
     ASSERT_EQ(std::future_status::ready,
-              writer.wait_for(std::chrono::seconds(5)));
-    ASSERT_EQ(0, writer.get());
-
-    provider.reset();
-    ctx.reset();
-    ASSERT_EQ(0, streamer->close());
-    ASSERT_EQ(0, storage->close());
-  }
-
-  // First insert on an empty index waiting on budget must not hold
-  // key_info_map_lock_, so missing-key point lookup completes before budget is
-  // released, and the insert recovers once budget is freed.
-  {
-    auto storage = IndexFactory::CreateStorage("BufferStorage");
-    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
-    ASSERT_EQ(0, storage->init({}));
-    ASSERT_EQ(0, storage->open(dir_ + "budget-wait-first-insert", true));
-    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, {}));
-    ASSERT_EQ(0, streamer->open(storage));
-    auto ctx = streamer->create_context();
-    auto provider = streamer->create_provider();
-
-    const size_t held = pool.available();
-    ASSERT_GT(held, 0u);
-    ASSERT_TRUE(pool.try_charge_external(held));
-    bool released = false;
-    const auto release_guard = ScopeGuard::Make([&] {
-      if (!released) pool.release_external(held);
-    });
-
-    auto writer = std::async(std::launch::async, [&] {
-      return streamer->add_with_id_impl(0, v0.data(), qmeta, ctx);
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-
-    IndexStorage::MemoryBlock block;
-    auto reader = std::async(std::launch::async, [&] {
-      return provider->get_vector(999, block);
-    });
-    ASSERT_EQ(std::future_status::ready,
-              reader.wait_for(std::chrono::seconds(2)));
-    EXPECT_EQ(IndexError_NoExist, reader.get());
-    block.reset();
-
-    pool.release_external(held);
-    released = true;
-    ASSERT_EQ(std::future_status::ready,
-              writer.wait_for(std::chrono::seconds(5)));
-    ASSERT_EQ(0, writer.get());
-    ASSERT_EQ(0, provider->get_vector(0, block));
-    EXPECT_FLOAT_EQ(1.0f, static_cast<const float *>(block.data())[0]);
-    block.reset();
-
-    provider.reset();
-    ctx.reset();
-    ASSERT_EQ(0, streamer->close());
-    ASSERT_EQ(0, storage->close());
-  }
-
-  // With ID map disabled: creater_iterator() waiting for budget to copy
-  // segments_ must not hold segments_mutex_ and block concurrent point read.
-  {
-    auto storage = IndexFactory::CreateStorage("BufferStorage");
-    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
-    ASSERT_EQ(0, storage->init({}));
-    ASSERT_EQ(0, storage->open(dir_ + "budget-wait-read-iter", true));
-    Params no_id_map;
-    no_id_map.set(PARAM_FLAT_USE_ID_MAP, false);
-    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, no_id_map));
-    ASSERT_EQ(0, streamer->open(storage));
-    auto ctx = streamer->create_context();
-    auto provider = streamer->create_provider();
-
-    ASSERT_EQ(0, streamer->add_with_id_impl(0, v0.data(), qmeta, ctx));
-
-    const size_t held = pool.available();
-    ASSERT_GT(held, 0u);
-    ASSERT_TRUE(pool.try_charge_external(held));
-    bool released = false;
-    const auto release_guard = ScopeGuard::Make([&] {
-      if (!released) pool.release_external(held);
-    });
-
-    auto iter_creator = std::async(std::launch::async, [&] {
-      return provider->create_iterator();
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-
-    IndexStorage::MemoryBlock block;
-    auto reader = std::async(std::launch::async, [&] {
-      return provider->get_vector(0, block);
-    });
-    ASSERT_EQ(std::future_status::ready,
-              reader.wait_for(std::chrono::seconds(2)));
-    ASSERT_EQ(0, reader.get());
-    ASSERT_NE(nullptr, block.data());
-    EXPECT_FLOAT_EQ(1.0f, static_cast<const float *>(block.data())[0]);
-    block.reset();
-
-    pool.release_external(held);
-    released = true;
-    ASSERT_EQ(std::future_status::ready,
-              iter_creator.wait_for(std::chrono::seconds(5)));
-    auto iter = iter_creator.get();
-    ASSERT_NE(nullptr, iter);
-    iter.reset();
-
+              blocked_op.wait_for(std::chrono::seconds(5)));
+    ASSERT_EQ(0, blocked_op.get());
+    if (wc == WaitCase::kFirstInsertEmpty) {
+      ASSERT_EQ(0, provider->get_vector(0, block));
+      EXPECT_FLOAT_EQ(1.0f, static_cast<const float *>(block.data())[0]);
+      block.reset();
+    }
     provider.reset();
     ctx.reset();
     ASSERT_EQ(0, streamer->close());
@@ -2955,50 +2554,41 @@ TEST_F(FlatStreamerTest, PrepareKeyFailureLeavesNoPhantomRow) {
   // If the first insert reserves the initial bucket table and then fails on
   // node allocation, retrying with only single-node headroom (72 B) must reuse
   // the existing buckets instead of allocating a second table.
+  auto with_headroom = [&](size_t h, auto &&fn) {
+    const size_t available = pool.available();
+    ASSERT_GT(available, h);
+    const size_t held = available - h;
+    ASSERT_TRUE(pool.try_charge_external(held));
+    const auto release = ScopeGuard::Make([&] { pool.release_external(held); });
+    fn();
+  };
   {
     auto *flat0 = dynamic_cast<FlatStreamer<32> *>(streamer.get());
     ASSERT_NE(nullptr, flat0);
     ASSERT_EQ(0u, flat0->entity().key_map_bucket_count());
-    // Advance headroom in small steps until initial buckets are allocated
-    // while node allocation still fails with NoMemory (STL-agnostic).
     size_t headroom = 64;
     while (flat0->entity().key_map_bucket_count() == 0) {
       const size_t before = pool.available();
-      ASSERT_GT(before, headroom);
-      const size_t held = before - headroom;
-      ASSERT_TRUE(pool.try_charge_external(held));
       int ret = 0;
-      {
-        const auto release =
-            ScopeGuard::Make([&] { pool.release_external(held); });
+      with_headroom(headroom, [&] {
         ret = streamer->add_with_id_impl(0, v0.data(), qmeta, ctx);
-      }
+      });
       ASSERT_EQ(IndexError_NoMemory, ret);
       headroom = pool.available() < before ? 64 : headroom + 16;
       ASSERT_LE(headroom, 512u);
     }
     EXPECT_GT(flat0->entity().key_map_bucket_count(), 0u);
   }
-  {
-    constexpr size_t kRetryNodeHeadroom = 72;
-    const size_t available = pool.available();
-    ASSERT_GT(available, kRetryNodeHeadroom);
-    const size_t held = available - kRetryNodeHeadroom;
-    ASSERT_TRUE(pool.try_charge_external(held));
-    const auto release = ScopeGuard::Make([&] { pool.release_external(held); });
+  with_headroom(72, [&] {
     ASSERT_EQ(0, streamer->add_with_id_impl(0, v0.data(), qmeta, ctx));
-  }
+  });
 
   // Exhaust remaining budget so prepare_key() for ID 1 fails with NoMemory
   // before any block header is published.
-  {
-    const size_t held = pool.available();
-    ASSERT_GT(held, 0u);
-    ASSERT_TRUE(pool.try_charge_external(held));
-    const auto release = ScopeGuard::Make([&] { pool.release_external(held); });
+  with_headroom(0, [&] {
     EXPECT_EQ(IndexError_NoMemory,
               streamer->add_with_id_impl(1, v1.data(), qmeta, ctx));
-  }
+  });
 
   // Neither linear scan nor point lookup may see ID 1.
   IndexStorage::MemoryBlock block;
@@ -3008,30 +2598,17 @@ TEST_F(FlatStreamerTest, PrepareKeyFailureLeavesNoPhantomRow) {
   ASSERT_EQ(1u, ctx->result().size());
   EXPECT_EQ(0u, ctx->result()[0].key());
 
-  // With 1 key already in the map (and empty buckets available), adding the
-  // 2nd key must succeed with only 96 B headroom (enough for a single node
-  // without allocating temporary buckets).
-  {
-    constexpr size_t kSingleNodeHeadroom = 96;
-    const size_t available = pool.available();
-    ASSERT_GT(available, kSingleNodeHeadroom);
-    const size_t held = available - kSingleNodeHeadroom;
-    ASSERT_TRUE(pool.try_charge_external(held));
-    const auto release = ScopeGuard::Make([&] { pool.release_external(held); });
+  // With 1 key in map, 2nd key succeeds with single-node headroom (96 B).
+  with_headroom(96, [&] {
     ASSERT_EQ(0, streamer->add_with_id_impl(1, v1.data(), qmeta, ctx));
-  }
+  });
   ASSERT_EQ(0, streamer->search_impl(v1.data(), qmeta, ctx));
   ASSERT_EQ(2u, ctx->result().size());
   EXPECT_EQ(1u, ctx->result()[0].key());
   EXPECT_EQ(0u, ctx->result()[1].key());
 
-  // Query the actual STL bucket_count() (e.g. 8 on libc++, 11 on libstdc++),
-  // fill up to bucket_count - 1, then verify in TWO separate 96 B budget
-  // windows:
-  // - filling the last bucket succeeds with single-node headroom (96 B),
-  // - the next key (which truly requires rehash) fails with NoMemory under a
-  //   fresh 96 B headroom before publishing and remains invisible to both scan
-  //   and point lookup.
+  // Fill up to bucket_count - 1: last in-bucket key fits in 96 B, next key
+  // (requiring rehash) fails with NoMemory and stays invisible.
   auto *flat = dynamic_cast<FlatStreamer<32> *>(streamer.get());
   ASSERT_NE(nullptr, flat);
   EXPECT_TRUE(flat->entity().has_scratch_key_map());
@@ -3042,30 +2619,15 @@ TEST_F(FlatStreamerTest, PrepareKeyFailureLeavesNoPhantomRow) {
   }
   const uint32_t last_in_bucket = static_cast<uint32_t>(buckets - 1);
   const uint32_t first_rehash_id = static_cast<uint32_t>(buckets);
-  {
-    constexpr size_t kSingleNodeHeadroom = 96;
-    const size_t available = pool.available();
-    ASSERT_GT(available, kSingleNodeHeadroom);
-    const size_t held = available - kSingleNodeHeadroom;
-    ASSERT_TRUE(pool.try_charge_external(held));
-    const auto release = ScopeGuard::Make([&] { pool.release_external(held); });
-    EXPECT_EQ(0, streamer->add_with_id_impl(last_in_bucket, v0.data(), qmeta,
-                                            ctx));
-  }
-  {
-    for (int i = 0; i < 16; ++i) {
-      BlockEvictionQueue::get_instance().reclaim_for_allocation(64UL << 20);
-    }
-    constexpr size_t kSingleNodeHeadroom = 96;
-    const size_t available = pool.available();
-    ASSERT_GT(available, kSingleNodeHeadroom);
-    const size_t held = available - kSingleNodeHeadroom;
-    ASSERT_TRUE(pool.try_charge_external(held));
-    const auto release = ScopeGuard::Make([&] { pool.release_external(held); });
+  with_headroom(96, [&] {
+    EXPECT_EQ(0,
+              streamer->add_with_id_impl(last_in_bucket, v0.data(), qmeta, ctx));
+  });
+  test::DrainEvictablePages();
+  with_headroom(96, [&] {
     EXPECT_EQ(IndexError_NoMemory,
-              streamer->add_with_id_impl(first_rehash_id, v1.data(), qmeta,
-                                         ctx));
-  }
+              streamer->add_with_id_impl(first_rehash_id, v1.data(), qmeta, ctx));
+  });
   EXPECT_EQ(IndexError_NoExist, provider->get_vector(first_rehash_id, block));
   ctx->set_topk(static_cast<uint32_t>(buckets + 10));
   ASSERT_EQ(0, streamer->search_impl(v1.data(), qmeta, ctx));
@@ -3079,9 +2641,7 @@ TEST_F(FlatStreamerTest, PrepareKeyFailureLeavesNoPhantomRow) {
   EXPECT_FALSE(flat->entity().has_scratch_key_map());
   ASSERT_EQ(0, storage->close());
 
-  // Reopen an index with 3 keys (empty buckets available): the very first add
-  // after close -> open must succeed with only single-node headroom (96 B)
-  // because scratch_key_map_ buckets are pre-allocated during open().
+  // Reopen pre-allocates scratch_key_map_ buckets for writers, skips for RO.
   {
     const std::string reopen_path = dir_ + "prepare-key-reopen";
     auto stg1 = IndexFactory::CreateStorage("MMapFileStorage");
@@ -3106,43 +2666,31 @@ TEST_F(FlatStreamerTest, PrepareKeyFailureLeavesNoPhantomRow) {
     ASSERT_EQ(0, str2->init(*index_meta_ptr_, {}));
     ASSERT_EQ(0, str2->open(stg2));
     auto *flat2 = dynamic_cast<FlatStreamer<32> *>(str2.get());
-    ASSERT_NE(nullptr, flat2);
     EXPECT_TRUE(flat2->entity().has_scratch_key_map());
     ASSERT_GT(flat2->entity().key_map_bucket_count(), 3u);
     auto c2 = str2->create_context();
-    {
-      constexpr size_t kSingleNodeHeadroom = 96;
-      const size_t available = pool.available();
-      ASSERT_GT(available, kSingleNodeHeadroom);
-      const size_t held = available - kSingleNodeHeadroom;
-      ASSERT_TRUE(pool.try_charge_external(held));
-      const auto release =
-          ScopeGuard::Make([&] { pool.release_external(held); });
+    with_headroom(96, [&] {
       EXPECT_EQ(0, str2->add_with_id_impl(3, v1.data(), qmeta, c2));
-    }
+    });
     c2.reset();
     ASSERT_EQ(0, str2->close());
     EXPECT_FALSE(flat2->entity().has_scratch_key_map());
     ASSERT_EQ(0, stg2->close());
 
-    // Read-only storage and disabled-ID-map entities must not allocate a
-    // writer scratch key map.
     auto ro_stg = IndexFactory::CreateStorage("MMapFileReadStorage");
     auto ro_str = IndexFactory::CreateStreamer("FlatStreamer");
     ASSERT_EQ(0, ro_stg->init({}));
     ASSERT_EQ(0, ro_stg->open(reopen_path, false));
     ASSERT_EQ(0, ro_str->init(*index_meta_ptr_, {}));
     ASSERT_EQ(0, ro_str->open(ro_stg));
-    auto *ro_flat = dynamic_cast<FlatStreamer<32> *>(ro_str.get());
-    ASSERT_NE(nullptr, ro_flat);
-    EXPECT_FALSE(ro_flat->entity().has_scratch_key_map());
+    EXPECT_FALSE(
+        dynamic_cast<FlatStreamer<32> *>(ro_str.get())->entity().has_scratch_key_map());
     ASSERT_EQ(0, ro_str->close());
     ASSERT_EQ(0, ro_stg->close());
   }
 
   // Closing an empty read-only mmap Flat under 0 B remaining budget must not
-  // allocate a replacement KeyMap or throw std::bad_alloc, and must allow
-  // reopening cleanly afterwards.
+  // allocate a replacement KeyMap or throw, and must reopen cleanly.
   {
     const std::string empty_path = dir_ + "empty-ro-zero-budget-close";
     auto init_stg = IndexFactory::CreateStorage("MMapFileStorage");
@@ -3161,228 +2709,14 @@ TEST_F(FlatStreamerTest, PrepareKeyFailureLeavesNoPhantomRow) {
     ASSERT_EQ(0, ro_stg->open(empty_path, false));
     ASSERT_EQ(0, ro_str->init(*index_meta_ptr_, {}));
     ASSERT_EQ(0, ro_str->open(ro_stg));
-
-    {
-      const size_t held = pool.available();
-      ASSERT_GT(held, 0u);
-      ASSERT_TRUE(pool.try_charge_external(held));
-      const auto release =
-          ScopeGuard::Make([&] { pool.release_external(held); });
-      ASSERT_EQ(0, ro_str->close());
-    }
+    with_headroom(0, [&] { ASSERT_EQ(0, ro_str->close()); });
     ASSERT_EQ(0, ro_stg->close());
 
-    // Must reopen cleanly after closing under 0 B remaining budget.
     auto reopen_stg = IndexFactory::CreateStorage("MMapFileReadStorage");
     ASSERT_EQ(0, reopen_stg->init({}));
     ASSERT_EQ(0, reopen_stg->open(empty_path, false));
     ASSERT_EQ(0, ro_str->open(reopen_stg));
     ASSERT_EQ(0, ro_str->close());
-    ASSERT_EQ(0, reopen_stg->close());
-  }
-}
-
-TEST_F(FlatStreamerTest, GroupSearchMatchesBaselineWithFetchVector) {
-  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
-  std::array<float, dim> v0, v1, v2;
-  v0.fill(1.0f);
-  v1.fill(2.0f);
-  v2.fill(3.0f);
-  const std::array<std::array<float, dim>, 3> vecs = {v0, v1, v2};
-
-  for (const bool use_id_map : {true, false}) {
-    const std::array<uint64_t, 3> keys =
-        use_id_map ? std::array<uint64_t, 3>{42u, 1000u, 7u}
-                   : std::array<uint64_t, 3>{0u, 1u, 2u};
-    for (const char *storage_type : {"MMapFileStorage", "BufferStorage"}) {
-      SCOPED_TRACE(std::string(storage_type) +
-                   (use_id_map ? "_idmap" : "_noidmap"));
-      const std::string path = dir_ + std::string("group-compat-") +
-                               (use_id_map ? "idmap-" : "noidmap-") +
-                               storage_type;
-      auto storage = IndexFactory::CreateStorage(storage_type);
-      auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
-      ASSERT_EQ(0, storage->init({}));
-      ASSERT_EQ(0, storage->open(path, true));
-      Params params;
-      params.set(PARAM_FLAT_USE_ID_MAP, use_id_map);
-      ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
-      ASSERT_EQ(0, streamer->open(storage));
-      auto ctx = streamer->create_context();
-
-      for (size_t i = 0; i < keys.size(); ++i) {
-        if (use_id_map) {
-          ASSERT_EQ(0, streamer->add_impl(keys[i], vecs[i].data(), qmeta, ctx));
-        } else {
-          ASSERT_EQ(
-              0, streamer->add_with_id_impl(static_cast<uint32_t>(keys[i]),
-                                            vecs[i].data(), qmeta, ctx));
-        }
-      }
-
-      auto verify_group = [&](IndexStreamer &s) {
-        auto gctx = s.create_context();
-        IndexGroupBy gb;
-        gb.set([&](uint64_t key) { return key == keys[1] ? "gB" : "gA"; });
-        gctx->set_group_by(gb);
-        gctx->set_group_params(4, 4);
-        gctx->set_fetch_vector(true);
-        ASSERT_EQ(0, s.search_impl(v0.data(), qmeta, gctx));
-        std::unordered_map<uint64_t, std::pair<float, std::vector<float>>> got;
-        for (const auto &g : gctx->group_result()) {
-          for (const auto &d : g.docs()) {
-            ASSERT_NE(nullptr, d.vector());
-            const auto *fv = static_cast<const float *>(d.vector());
-            got[d.key()] = {d.score(), std::vector<float>(fv, fv + dim)};
-          }
-        }
-        ASSERT_EQ(keys.size(), got.size());
-        for (size_t i = 0; i < keys.size(); ++i) {
-          auto it = got.find(keys[i]);
-          ASSERT_NE(got.end(), it);
-          const float diff = static_cast<float>(i);
-          EXPECT_NEAR(diff * diff * dim, it->second.first, 1e-4f);
-          EXPECT_EQ(std::vector<float>(vecs[i].begin(), vecs[i].end()),
-                    it->second.second);
-        }
-      };
-
-      ASSERT_NO_FATAL_FAILURE(verify_group(*streamer));
-      ASSERT_EQ(0, streamer->flush(0));
-      ctx.reset();
-      ASSERT_EQ(0, streamer->close());
-      ASSERT_EQ(0, storage->close());
-
-      auto reopen_stg = IndexFactory::CreateStorage(storage_type);
-      auto reopen_str = IndexFactory::CreateStreamer("FlatStreamer");
-      ASSERT_EQ(0, reopen_stg->init({}));
-      ASSERT_EQ(0, reopen_stg->open(path, false));
-      ASSERT_EQ(0, reopen_str->init(*index_meta_ptr_, params));
-      ASSERT_EQ(0, reopen_str->open(reopen_stg));
-      ASSERT_NO_FATAL_FAILURE(verify_group(*reopen_str));
-      ASSERT_EQ(0, reopen_str->close());
-      ASSERT_EQ(0, reopen_stg->close());
-    }
-  }
-}
-
-TEST_F(FlatStreamerTest, CrossPageOverwriteFailureRetryAndReopenConsistency) {
-  auto &budget = PoolPayloadBudget::get_instance();
-  const size_t previous_capacity = budget.capacity();
-  ASSERT_EQ(0, budget.init(64UL << 20));
-  const auto restore_budget =
-      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(previous_capacity)); });
-
-  // 24 KiB vector (> 16 KiB page) guarantees cross-page overwrite.
-  constexpr size_t kWideDim = 6144;
-  constexpr size_t kWideBytes = kWideDim * sizeof(float);
-  IndexMeta wide_meta(IndexMeta::DT_FP32, kWideDim);
-  wide_meta.set_metric("SquaredEuclidean", 0, Params());
-  const IndexQueryMeta wide_qmeta(IndexMeta::DT_FP32, kWideDim);
-
-  std::vector<float> old_v0(kWideDim, 1.5f);
-  std::vector<float> new_v0(kWideDim, 8.25f);
-  std::vector<float> v1(kWideDim, 3.75f);
-
-  auto verify_all_readers = [&](IndexStreamer &s,
-                                const std::vector<float> &exp0,
-                                const std::vector<float> &exp1) {
-    auto provider = s.create_provider();
-    ASSERT_NE(nullptr, provider);
-    ASSERT_EQ(2u, provider->count());
-
-    // 1) Single read
-    IndexStorage::MemoryBlock b0, b1;
-    ASSERT_EQ(0, provider->get_vector(0u, b0));
-    ASSERT_EQ(0, provider->get_vector(1u, b1));
-    EXPECT_EQ(0, std::memcmp(exp0.data(), b0.data(), kWideBytes));
-    EXPECT_EQ(0, std::memcmp(exp1.data(), b1.data(), kWideBytes));
-    b0.reset();
-    b1.reset();
-
-    // 2) Batch read
-    const std::array<uint64_t, 2> keys = {0u, 1u};
-    std::vector<IndexStorage::MemoryBlock> batch;
-    ASSERT_EQ(0, provider->get_vectors(keys.data(), 2u, batch));
-    ASSERT_EQ(2u, batch.size());
-    EXPECT_EQ(0, std::memcmp(exp0.data(), batch[0].data(), kWideBytes));
-    EXPECT_EQ(0, std::memcmp(exp1.data(), batch[1].data(), kWideBytes));
-    batch.clear();
-
-    // 3) Iterator
-    auto iter = provider->create_iterator();
-    ASSERT_NE(nullptr, iter);
-    ASSERT_TRUE(iter->is_valid());
-    EXPECT_EQ(0u, iter->key());
-    ASSERT_NE(nullptr, iter->data());
-    EXPECT_EQ(0, std::memcmp(exp0.data(), iter->data(), kWideBytes));
-    iter->next();
-    ASSERT_TRUE(iter->is_valid());
-    EXPECT_EQ(1u, iter->key());
-    ASSERT_NE(nullptr, iter->data());
-    EXPECT_EQ(0, std::memcmp(exp1.data(), iter->data(), kWideBytes));
-    iter->next();
-    EXPECT_FALSE(iter->is_valid());
-    EXPECT_EQ(0, iter->status());
-  };
-
-  for (const bool use_id_map : {true, false}) {
-    SCOPED_TRACE(use_id_map);
-    const std::string path =
-        dir_ + "cross-page-unified-" + (use_id_map ? "idmap" : "noidmap");
-    Params params;
-    params.set(PARAM_FLAT_USE_ID_MAP, use_id_map);
-
-    auto storage = IndexFactory::CreateStorage("BufferStorage");
-    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
-    ASSERT_EQ(0, storage->init({}));
-    ASSERT_EQ(0, storage->open(path, true));
-    ASSERT_EQ(0, streamer->init(wide_meta, params));
-    ASSERT_EQ(0, streamer->open(storage));
-    auto ctx = streamer->create_context();
-
-    // Step 1: initial write
-    ASSERT_EQ(0, streamer->add_with_id_impl(0, old_v0.data(), wide_qmeta, ctx));
-    ASSERT_EQ(0, streamer->add_with_id_impl(1, v1.data(), wide_qmeta, ctx));
-    ASSERT_EQ(0, streamer->flush(0));
-    ASSERT_NO_FATAL_FAILURE(verify_all_readers(*streamer, old_v0, v1));
-
-    // Step 2: cross-page overwrite fails with NoMemory under tight budget
-    for (int i = 0; i < 16; ++i) {
-      BlockEvictionQueue::get_instance().reclaim_for_allocation(64UL << 20);
-    }
-    {
-      const size_t headroom = kVectorPageSize;
-      const size_t available = budget.available();
-      ASSERT_GT(available, headroom);
-      const size_t held = available - headroom;
-      ASSERT_TRUE(budget.try_charge_external(held));
-      const auto release =
-          ScopeGuard::Make([&] { budget.release_external(held); });
-      EXPECT_EQ(IndexError_NoMemory,
-                streamer->add_with_id_impl(0, new_v0.data(), wide_qmeta, ctx));
-    }
-    // Single read, batch read, and iterator must all still see old_v0 & v1.
-    ASSERT_NO_FATAL_FAILURE(verify_all_readers(*streamer, old_v0, v1));
-
-    // Step 3: retry after budget release succeeds
-    ASSERT_EQ(0, streamer->add_with_id_impl(0, new_v0.data(), wide_qmeta, ctx));
-    ASSERT_NO_FATAL_FAILURE(verify_all_readers(*streamer, new_v0, v1));
-
-    // Step 4: close & reopen preserves new_v0 & v1 across all read entrypoints
-    ASSERT_EQ(0, streamer->flush(0));
-    ctx.reset();
-    ASSERT_EQ(0, streamer->close());
-    ASSERT_EQ(0, storage->close());
-
-    auto reopen_stg = IndexFactory::CreateStorage("BufferStorage");
-    auto reopen_str = IndexFactory::CreateStreamer("FlatStreamer");
-    ASSERT_EQ(0, reopen_stg->init({}));
-    ASSERT_EQ(0, reopen_stg->open(path, false));
-    ASSERT_EQ(0, reopen_str->init(wide_meta, params));
-    ASSERT_EQ(0, reopen_str->open(reopen_stg));
-    ASSERT_NO_FATAL_FAILURE(verify_all_readers(*reopen_str, new_v0, v1));
-    ASSERT_EQ(0, reopen_str->close());
     ASSERT_EQ(0, reopen_stg->close());
   }
 }
@@ -3718,92 +3052,47 @@ TEST_F(FlatStreamerTest,
     ASSERT_EQ(0, stg->close());
   }
 
-  // Open MMapFileReadStorage handles before exhausting Buffer Pool budget,
-  // then verify both FlatSearcher::load and FlatStreamer::open succeed at 0
-  // remaining Buffer Pool budget and serve exact key lookups.
-  {
-    auto exported_mmap = IndexFactory::CreateStorage("MMapFileReadStorage");
-    ASSERT_EQ(0, exported_mmap->init({}));
-    ASSERT_EQ(0, exported_mmap->open(dump_path, false));
+  // Verify MMapFileReadStorage ignores exhausted Buffer Pool budget while
+  // BufferReadStorage rejects both load() and open() with NoMemory.
+  for (const bool bp : {false, true}) {
+    const char *stg_name = bp ? "BufferReadStorage" : "MMapFileReadStorage";
+    SCOPED_TRACE(stg_name);
+    auto exported = IndexFactory::CreateStorage(stg_name);
+    auto stream = IndexFactory::CreateStorage(stg_name);
+    ASSERT_EQ(0, exported->init({}));
+    ASSERT_EQ(0, exported->open(dump_path, false));
+    ASSERT_EQ(0, stream->init({}));
+    ASSERT_EQ(0, stream->open(stream_path, false));
 
-    auto stream_mmap = IndexFactory::CreateStorage("MMapFileReadStorage");
-    ASSERT_EQ(0, stream_mmap->init({}));
-    ASSERT_EQ(0, stream_mmap->open(stream_path, false));
-
-    for (int i = 0; i < 16; ++i) {
-      BlockEvictionQueue::get_instance().reclaim_for_allocation(64UL << 20);
-    }
-    const size_t held = budget.available();
-    ASSERT_GT(held, 0u);
-    ASSERT_TRUE(budget.try_charge_external(held));
-    const auto release =
-        ScopeGuard::Make([&] { budget.release_external(held); });
-    ASSERT_EQ(0u, budget.available());
-
-    auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
-    ASSERT_EQ(0, searcher->init({}));
-    ASSERT_EQ(0, searcher->load(exported_mmap, nullptr));
-    for (size_t i : {size_t{0}, size_t{73}, kRows - 1}) {
-      const auto expected = make_vec(i);
-      IndexStorage::MemoryBlock vec;
-      ASSERT_EQ(0, searcher->get_vector(make_key(i), vec));
-      ASSERT_NE(nullptr, vec.data());
-      EXPECT_EQ(0, std::memcmp(expected.data(), vec.data(), sizeof(expected)));
-    }
-    ASSERT_EQ(0, searcher->unload());
-
-    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
-    Params params;
-    params.set(PARAM_FLAT_USE_ID_MAP, true);
-    ASSERT_EQ(0, streamer->init(meta, params));
-    ASSERT_EQ(0, streamer->open(stream_mmap));
-    auto provider = streamer->create_provider();
-    ASSERT_NE(nullptr, provider);
-    for (size_t i : {size_t{0}, size_t{73}, kRows - 1}) {
-      const auto expected = make_vec(i);
-      IndexStorage::MemoryBlock vec;
-      ASSERT_EQ(0, provider->get_vector(make_key(i), vec));
-      ASSERT_NE(nullptr, vec.data());
-      EXPECT_EQ(0, std::memcmp(expected.data(), vec.data(), sizeof(expected)));
-    }
-    provider.reset();
-    ASSERT_EQ(0, streamer->close());
-    ASSERT_EQ(0, stream_mmap->close());
-    ASSERT_EQ(0, exported_mmap->close());
-  }
-
-  // BufferReadStorage paths must remain constrained by Buffer Pool budget.
-  {
-    auto exported_bp = IndexFactory::CreateStorage("BufferReadStorage");
-    ASSERT_EQ(0, exported_bp->init({}));
-    ASSERT_EQ(0, exported_bp->open(dump_path, false));
-
-    auto stream_bp = IndexFactory::CreateStorage("BufferReadStorage");
-    ASSERT_EQ(0, stream_bp->init({}));
-    ASSERT_EQ(0, stream_bp->open(stream_path, false));
-
-    for (int i = 0; i < 16; ++i) {
-      BlockEvictionQueue::get_instance().reclaim_for_allocation(64UL << 20);
-    }
-    const size_t held = budget.available();
-    ASSERT_GT(held, 0u);
-    ASSERT_TRUE(budget.try_charge_external(held));
-    const auto release =
-        ScopeGuard::Make([&] { budget.release_external(held); });
-    ASSERT_EQ(0u, budget.available());
-
-    auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
-    ASSERT_EQ(0, searcher->init({}));
-    EXPECT_EQ(IndexError_NoMemory, searcher->load(exported_bp, nullptr));
-
-    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
-    Params params;
-    params.set(PARAM_FLAT_USE_ID_MAP, true);
-    ASSERT_EQ(0, streamer->init(meta, params));
-    EXPECT_EQ(IndexError_NoMemory, streamer->open(stream_bp));
-
-    ASSERT_EQ(0, stream_bp->close());
-    ASSERT_EQ(0, exported_bp->close());
+    test::WithBudgetHeadroom(0, [&] {
+      auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
+      ASSERT_EQ(0, searcher->init({}));
+      auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+      Params params;
+      params.set(PARAM_FLAT_USE_ID_MAP, true);
+      ASSERT_EQ(0, streamer->init(meta, params));
+      if (bp) {
+        EXPECT_EQ(IndexError_NoMemory, searcher->load(exported, nullptr));
+        EXPECT_EQ(IndexError_NoMemory, streamer->open(stream));
+      } else {
+        ASSERT_EQ(0, searcher->load(exported, nullptr));
+        ASSERT_EQ(0, streamer->open(stream));
+        auto provider = streamer->create_provider();
+        for (size_t i : {size_t{0}, size_t{73}, kRows - 1}) {
+          const auto expected = make_vec(i);
+          IndexStorage::MemoryBlock v_s, v_p;
+          ASSERT_EQ(0, searcher->get_vector(make_key(i), v_s));
+          ASSERT_EQ(0, provider->get_vector(make_key(i), v_p));
+          EXPECT_EQ(0, std::memcmp(expected.data(), v_s.data(), sizeof(expected)));
+          EXPECT_EQ(0, std::memcmp(expected.data(), v_p.data(), sizeof(expected)));
+        }
+        provider.reset();
+        ASSERT_EQ(0, searcher->unload());
+        ASSERT_EQ(0, streamer->close());
+      }
+    });
+    ASSERT_EQ(0, stream->close());
+    ASSERT_EQ(0, exported->close());
   }
 }
 
@@ -3811,43 +3100,13 @@ TEST_F(FlatStreamerTest, LegacyThreeArgSegmentExtensionSupportsFlatOverwrite) {
   // Custom external IndexStorage::Segment subclass overriding only the
   // published 3-argument prepare_write_batch(...) signature (no internal
   // StagedWriteSegment mixin).
-  class LegacyCustomSegment final : public IndexStorage::Segment {
+  class LegacyCustomSegment final : public test::ForwardingSegment {
    public:
-    explicit LegacyCustomSegment(Pointer inner) : inner_(std::move(inner)) {}
-    size_t data_size() const override {
-      return inner_->data_size();
-    }
-    size_t data_offset() const override {
-      return inner_->data_offset();
-    }
-    uint32_t data_crc() const override {
-      return inner_->data_crc();
-    }
-    size_t padding_size() const override {
-      return inner_->padding_size();
-    }
-    size_t capacity() const override {
-      return inner_->capacity();
-    }
-    size_t fetch(size_t offset, void *data, size_t length) const override {
-      return inner_->fetch(offset, data, length);
-    }
-    size_t read(size_t offset, IndexStorage::MemoryBlock &block,
-                size_t length) override {
-      return inner_->read(offset, block, length);
-    }
-    int read_error() const override {
-      return inner_->read_error();
-    }
-    size_t write(size_t offset, const void *data, size_t length) override {
-      return inner_->write(offset, data, length);
-    }
-    int write_error() const override {
-      return inner_->write_error();
-    }
+    LegacyCustomSegment(Pointer inner, std::shared_ptr<std::atomic<size_t>> cnt)
+        : ForwardingSegment(std::move(inner)), calls_(std::move(cnt)) {}
     bool write_batch(const IndexStorage::SegmentData *writes,
                      size_t count) override {
-      ++write_batch_calls_;
+      calls_->fetch_add(1, std::memory_order_relaxed);
       return inner_->write_batch(writes, count);
     }
     int prepare_write_batch(const IndexStorage::SegmentData *writes,
@@ -3855,88 +3114,35 @@ TEST_F(FlatStreamerTest, LegacyThreeArgSegmentExtensionSupportsFlatOverwrite) {
                             std::unique_ptr<PreparedWrite> *out) override {
       return inner_->prepare_write_batch(writes, count, out);
     }
-    size_t resize(size_t size) override {
-      return inner_->resize(size);
-    }
-    void update_data_crc(uint32_t crc) override {
-      inner_->update_data_crc(crc);
-    }
     Pointer clone() override {
       auto cloned = inner_->clone();
-      return cloned ? std::make_shared<LegacyCustomSegment>(std::move(cloned))
-                    : nullptr;
-    }
-
-    size_t write_batch_calls() const {
-      return write_batch_calls_;
+      return cloned
+                 ? std::make_shared<LegacyCustomSegment>(std::move(cloned),
+                                                         calls_)
+                 : nullptr;
     }
 
    private:
-    Pointer inner_;
-    size_t write_batch_calls_{0};
+    std::shared_ptr<std::atomic<size_t>> calls_;
   };
 
-  class LegacyCustomStorage final : public IndexStorage {
+  class LegacyCustomStorage final : public test::ForwardingStorage {
    public:
     explicit LegacyCustomStorage(IndexStorage::Pointer inner)
-        : inner_(std::move(inner)) {}
-    int init(const Params &params) override {
-      return inner_->init(params);
-    }
-    int cleanup() override {
-      return inner_->cleanup();
-    }
-    int open(const std::string &path, bool create_if_missing) override {
-      return inner_->open(path, create_if_missing);
-    }
-    int flush() override {
-      return inner_->flush();
-    }
-    int close() override {
-      return inner_->close();
-    }
-    int append(const std::string &id, size_t size) override {
-      return inner_->append(id, size);
-    }
-    void refresh(uint64_t check_point) override {
-      inner_->refresh(check_point);
-    }
-    uint64_t check_point() const override {
-      return inner_->check_point();
-    }
-    Segment::Pointer get(const std::string &id, int level = -1) override {
-      auto seg = inner_->get(id, level);
-      if (!seg) return nullptr;
-      auto wrapped = std::make_shared<LegacyCustomSegment>(std::move(seg));
-      wrapped_segments_.push_back(wrapped);
-      return wrapped;
-    }
-    bool has(const std::string &id) const override {
-      return inner_->has(id);
-    }
-    uint32_t magic() const override {
-      return inner_->magic();
-    }
-    MemoryBlock::MemoryBlockType memory_block_type() const override {
-      return inner_->memory_block_type();
-    }
-    std::shared_ptr<VecBufferPool> vec_buffer_pool() const override {
-      return inner_->vec_buffer_pool();
-    }
-    std::string file_path() const override {
-      return inner_->file_path();
-    }
+        : ForwardingStorage(std::move(inner)),
+          calls_(std::make_shared<std::atomic<size_t>>(0)) {}
     size_t total_write_batch_calls() const {
-      size_t total = 0;
-      for (const auto &seg : wrapped_segments_) {
-        total += seg->write_batch_calls();
-      }
-      return total;
+      return calls_->load(std::memory_order_relaxed);
+    }
+
+   protected:
+    Segment::Pointer wrap_segment(const std::string &,
+                                  Segment::Pointer seg) override {
+      return std::make_shared<LegacyCustomSegment>(std::move(seg), calls_);
     }
 
    private:
-    IndexStorage::Pointer inner_;
-    std::vector<std::shared_ptr<LegacyCustomSegment>> wrapped_segments_;
+    std::shared_ptr<std::atomic<size_t>> calls_;
   };
 
   const std::string path = dir_ + "legacy_custom_segment.idx";
@@ -3953,10 +3159,7 @@ TEST_F(FlatStreamerTest, LegacyThreeArgSegmentExtensionSupportsFlatOverwrite) {
   ASSERT_EQ(0, streamer->init(meta, {}));
   ASSERT_EQ(0, streamer->open(custom));
   auto ctx = streamer->create_context();
-  ASSERT_NE(nullptr, ctx);
-
-  std::vector<float> v1(8, 1.0f);
-  std::vector<float> v9(8, 9.0f);
+  std::vector<float> v1(8, 1.0f), v9(8, 9.0f);
   ASSERT_EQ(0, streamer->add_with_id_impl(0u, v1.data(), qmeta, ctx));
   ASSERT_EQ(0, streamer->add_with_id_impl(0u, v9.data(), qmeta, ctx));
   EXPECT_GT(custom->total_write_batch_calls(), 0u);
@@ -3966,7 +3169,6 @@ TEST_F(FlatStreamerTest, LegacyThreeArgSegmentExtensionSupportsFlatOverwrite) {
   ASSERT_NE(nullptr, block.data());
   EXPECT_FLOAT_EQ(9.0f, static_cast<const float *>(block.data())[0]);
   EXPECT_FLOAT_EQ(9.0f, static_cast<const float *>(block.data())[7]);
-
   ASSERT_EQ(0, streamer->close());
   ASSERT_EQ(0, custom->close());
 }

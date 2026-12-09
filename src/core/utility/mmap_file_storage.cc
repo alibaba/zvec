@@ -125,12 +125,11 @@ class MMapFileStorage : public IndexStorage {
       pending->writes.reserve(count);
       auto *cursor = static_cast<char *>(pending->payload.data_);
       for (size_t i = 0; i < count; ++i) {
-        auto write = writes[i];
+        const auto &write = writes[i];
         if (!write.length) continue;
         std::memcpy(cursor, write.data, write.length);
-        write.data = cursor;
+        pending->writes.push_back({write.offset, write.length, cursor});
         cursor += write.length;
-        pending->writes.push_back(write);
       }
       *out = std::move(pending);
       return 0;

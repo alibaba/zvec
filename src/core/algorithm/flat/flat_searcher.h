@@ -233,7 +233,6 @@ class FlatSearcher : public IndexSearcher {
   //! Validate turbo query records, preserving legacy metric assertions.
   int check_query_meta(const IndexQueryMeta &qmeta) const;
 
-  int read_key(size_t index, key_t &key) const;
   int read_keys(size_t first_index, key_t *keys, size_t count) const;
   size_t key_count() const noexcept {
     return keys_segment_ ? keys_segment_->data_size() / sizeof(key_t) : 0;
