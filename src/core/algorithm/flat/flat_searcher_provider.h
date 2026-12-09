@@ -238,8 +238,10 @@ class FlatSearcherProvider : public StorageBackedIndexProvider {
       const size_t block_size = feature_size_ * BATCH_SIZE;
       const size_t offset = (index - index % BATCH_SIZE) * feature_size_;
 
-      auto owned = IndexStorage::MemoryBlock::AllocateOwned(
-          feature_size_, 0, this->budget_workspace());
+      auto owned = this->budget_workspace()
+                       ? IndexStorage::MemoryBlock::AllocateOwned(feature_size_)
+                       : IndexStorage::MemoryBlock::AllocateUnbudgetedOwned(
+                             feature_size_);
       IndexStorage::MemoryBlock read_block;
       if (features_segment_->read(offset, read_block, block_size) !=
               block_size ||

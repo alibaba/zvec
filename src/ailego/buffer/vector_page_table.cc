@@ -2890,9 +2890,10 @@ PageWriteStatus VecBufferPool::write_fragments_status_staged(
     return allocation_failed ? PageWriteStatus::kNoMemory
                              : PageWriteStatus::kError;
   }
+  const auto release =
+      ScopeGuard::Make([&] { page_table_.release_block(layout.page_id); });
   if (on_prepared) on_prepared();
   write_pinned_fragments(fragments, count, &layout.page_id, &page, 1);
-  page_table_.release_block(layout.page_id);
   return PageWriteStatus::kOk;
 } catch (const std::bad_alloc &) {
   return PageWriteStatus::kNoMemory;

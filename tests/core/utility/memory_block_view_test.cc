@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <cstring>
+#include <functional>
 #include <new>
 #include <utility>
 #include <vector>
@@ -168,15 +169,19 @@ TEST(MemoryBlockOwnedBudget, DeepCopyRespectsExplicitPolicyAfterQuotaEnabled) {
 
   constexpr size_t kBytes = 64UL << 10;
 
+  // Preserve the published 2-parameter function pointer signature of
+  // AllocateOwned so external SDK callers can bind it directly.
+  std::function<Block(size_t, size_t)> legacy_alloc = &Block::AllocateOwned;
+
   // Create both blocks while MemoryLimitPool quota is disabled (capacity == 0)
   // so neither records an initial charge.
   ASSERT_EQ(0, pool.init(0));
-  auto budgeted_src = Block::AllocateOwned(kBytes, 0, /*budgeted=*/true);
+  auto budgeted_src = legacy_alloc(kBytes, 0);
   ASSERT_NE(nullptr, budgeted_src.data());
   std::memset(budgeted_src.data_, 0x5A, kBytes);
   Block budgeted_moved(std::move(budgeted_src));
 
-  auto unbudgeted_src = Block::AllocateOwned(kBytes, 0, /*budgeted=*/false);
+  auto unbudgeted_src = Block::AllocateUnbudgetedOwned(kBytes, 0);
   ASSERT_NE(nullptr, unbudgeted_src.data());
   std::memset(unbudgeted_src.data_, 0xA5, kBytes);
   Block unbudgeted_moved;

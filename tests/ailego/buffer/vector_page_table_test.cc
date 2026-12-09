@@ -3774,6 +3774,60 @@ TEST_F(BufferPoolTest, WriteFragmentsStatusRetainsTwoParameterEntryPoints) {
   EXPECT_EQ(PageWriteStatus::kOk, (handle.*handle_write)(&fragment, 1));
 }
 
+TEST_F(BufferPoolTest, StagedWriteCallbackThrowReleasesPinsAndPreservesBytes) {
+  constexpr size_t kPages = 2;
+  init_vec_pool(/*capacity_pages=*/4, /*file_pages=*/kPages, /*writable=*/true);
+  QueueResidentSampleTestPeer::stop_background();
+  VecBufferPool pool(new_file(kPages), true);
+  ASSERT_EQ(0, pool.init());
+  auto handle = pool.get_handle();
+  auto &queue = BlockEvictionQueue::get_instance();
+
+  // Single-page staged write: throwing in on_prepared must return kNoMemory,
+  // leave original bytes untouched, and release the acquired page pin so the
+  // page can be reclaimed.
+  {
+    const char replacement = 'Z';
+    const VecBufferWriteFragment single_write{0, 1, &replacement};
+    EXPECT_EQ(PageWriteStatus::kNoMemory,
+              handle.write_fragments_status_staged(
+                  &single_write, 1, [] { throw std::bad_alloc(); }));
+    char actual = 0;
+    ASSERT_TRUE(pool.read_range_bypass(0, 1, &actual));
+    EXPECT_EQ(0, actual);
+    for (int pass = 0; pass < 8 && pool.page_table_.is_loaded(0); ++pass) {
+      queue.batch_recycle(4, /*age_protected=*/true);
+    }
+    EXPECT_FALSE(pool.page_table_.is_loaded(0));
+  }
+
+  // Two-page staged write: same cancellation guarantee across both pages.
+  {
+    std::array<char, 32> replacement;
+    replacement.fill('W');
+    const VecBufferWriteFragment cross_write{kVectorPageSize - 16,
+                                             replacement.size(),
+                                             replacement.data()};
+    EXPECT_EQ(PageWriteStatus::kNoMemory,
+              handle.write_fragments_status_staged(
+                  &cross_write, 1, [] { throw std::bad_alloc(); }));
+    char page0_tail = 0;
+    char page1_head = 0;
+    ASSERT_TRUE(pool.read_range_bypass(kVectorPageSize - 1, 1, &page0_tail));
+    ASSERT_TRUE(pool.read_range_bypass(kVectorPageSize, 1, &page1_head));
+    EXPECT_EQ(0, page0_tail);
+    EXPECT_EQ(1, page1_head);
+    for (int pass = 0;
+         pass < 8 &&
+         (pool.page_table_.is_loaded(0) || pool.page_table_.is_loaded(1));
+         ++pass) {
+      queue.batch_recycle(4, /*age_protected=*/true);
+    }
+    EXPECT_FALSE(pool.page_table_.is_loaded(0));
+    EXPECT_FALSE(pool.page_table_.is_loaded(1));
+  }
+}
+
 TEST_F(BufferPoolTest, CrossPageWriteAdmissionFailurePreservesAllBytes) {
   constexpr size_t pages = 2;
   init_vec_pool(/*capacity_pages=*/4, /*file_pages=*/pages, /*writable=*/true);
