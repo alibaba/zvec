@@ -138,8 +138,8 @@ TEST(TopKMergeMaterializationTest, VectorInterleavedDenseAndSparseMatchMmap) {
   ASSERT_EQ(0, EnsureMemoryPoolInitialized());
   const std::string path = "vector_merge_materialization_test_collection";
 
-  constexpr int kSegments = 3;
-  constexpr int kRowsPerSeg = 1000;
+  static constexpr int kSegments = 3;
+  static constexpr int kRowsPerSeg = 1000;
 
   // Expected vector payloads keyed by pk so we verify every returned vector
   // stays paired with its exact primary key and score.
