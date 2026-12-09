@@ -94,6 +94,7 @@ class FlatStreamerDumper {
       LOG_ERROR("Failed to create iterator");
       return IndexError_Runtime;
     }
+    if (iter->status() != 0) return iter->status();
 
     // Write features
     size_t element_size = owner_->meta().element_size();
@@ -160,6 +161,7 @@ class FlatStreamerDumper {
       LOG_ERROR("Failed to create iterator");
       return IndexError_Runtime;
     }
+    if (iter->status() != 0) return iter->status();
 
     // Write features
     size_t element_size = owner_->meta().element_size();

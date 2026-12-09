@@ -1361,6 +1361,66 @@ TEST_F(FlatStreamerTest, DumpReportsDeferredBufferPoolReadFailure) {
 }
 
 TEST_F(FlatStreamerTest,
+       DumpReportsNoMemoryWhenIteratorCreationExhaustsBudget) {
+  test::ScopedBudget budget_guard(64UL << 20);
+  for (const auto major_order : {IndexMeta::MO_ROW, IndexMeta::MO_COLUMN}) {
+    SCOPED_TRACE(major_order);
+    const std::string path =
+        dir_ + "dump-empty-oom-" + std::to_string(major_order);
+    IndexMeta meta(*index_meta_ptr_);
+    meta.set_major_order(major_order);
+
+    {
+      auto create_storage = IndexFactory::CreateStorage("BufferStorage");
+      auto create_streamer = IndexFactory::CreateStreamer("FlatStreamer");
+      ASSERT_NE(nullptr, create_storage);
+      ASSERT_NE(nullptr, create_streamer);
+      ASSERT_EQ(0, create_storage->init({}));
+      ASSERT_EQ(0, create_storage->open(path, true));
+      ASSERT_EQ(0, create_streamer->init(meta, {}));
+      ASSERT_EQ(0, create_streamer->open(create_storage));
+      ASSERT_EQ(0, create_streamer->flush(0));
+      ASSERT_EQ(0, create_streamer->close());
+      ASSERT_EQ(0, create_storage->close());
+    }
+
+    auto read_storage = IndexFactory::CreateStorage("BufferReadStorage");
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_NE(nullptr, read_storage);
+    ASSERT_NE(nullptr, streamer);
+    ASSERT_EQ(0, read_storage->init({}));
+    ASSERT_EQ(0, read_storage->open(path, false));
+    ASSERT_EQ(0, streamer->init(meta, {}));
+    ASSERT_EQ(0, streamer->open(read_storage));
+
+    auto provider = streamer->create_provider();
+    ASSERT_NE(nullptr, provider);
+
+    test::WithBudgetHeadroom(0, [&] {
+      auto iter = provider->create_iterator();
+      ASSERT_NE(nullptr, iter);
+      EXPECT_FALSE(iter->is_valid());
+      EXPECT_EQ(IndexError_NoMemory, iter->status());
+
+      auto oom_dumper = IndexFactory::CreateDumper("FileDumper");
+      ASSERT_NE(nullptr, oom_dumper);
+      ASSERT_EQ(0, oom_dumper->create(path + "-oom"));
+      EXPECT_EQ(IndexError_NoMemory, streamer->dump(oom_dumper));
+    });
+
+    auto retry_dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_NE(nullptr, retry_dumper);
+    ASSERT_EQ(0, retry_dumper->create(path + "-retry"));
+    ASSERT_EQ(0, streamer->dump(retry_dumper));
+    ASSERT_EQ(0, retry_dumper->close());
+
+    provider.reset();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, read_storage->close());
+  }
+}
+
+TEST_F(FlatStreamerTest,
        OverwritePreparationFailureLeavesOldAndUnrelatedRowsReadable) {
   auto &budget = PoolPayloadBudget::get_instance();
   const size_t previous_capacity = budget.capacity();

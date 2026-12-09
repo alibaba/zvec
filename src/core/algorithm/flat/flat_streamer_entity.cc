@@ -1671,7 +1671,8 @@ IndexProvider::Iterator::Pointer FlatStreamerEntity::creater_iterator() const
 
   return std::make_unique<Iterator>(entity);
 } catch (const std::bad_alloc &) {
-  return nullptr;
+  return IndexProvider::Iterator::Pointer(new (std::nothrow)
+                                              Iterator(IndexError_NoMemory));
 }
 
 FlatStreamerEntity::Iterator::Iterator(

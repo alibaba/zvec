@@ -481,6 +481,12 @@ class FlatStreamerEntity {
    public:
     //! Constructor
     explicit Iterator(const FlatStreamerEntity::Pointer &entity);
+    explicit Iterator(int status) noexcept
+        : entity_(nullptr),
+          buffered_(false),
+          element_size_(0),
+          remaining_(0),
+          status_(status) {}
     //! Retrieve pointer of data
     const void *data() const override {
       if (!is_valid()) return nullptr;
