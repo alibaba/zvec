@@ -46,15 +46,6 @@ int &merged_iterator_read_failures() {
   thread_local int remaining = 0;
   return remaining;
 }
-
-using CommitChunkObserver = void (*)(bool before, size_t estimated_peak,
-                                     size_t estimated_steady,
-                                     uint8_t chosen_choice);
-
-CommitChunkObserver &commit_chunk_observer() {
-  thread_local CommitChunkObserver observer = nullptr;
-  return observer;
-}
 }  // namespace testing
 
 namespace {
@@ -467,12 +458,10 @@ void CommitChunkFilter(MergedProviderIndexHolder::Source *source,
       dir.back().end_ordinal == run_begin;
   size_t all_kept_cost = kNoCandidate;
   size_t all_kept_peak = kNoCandidate;
-  size_t all_kept_steady = 0;
   if (is_single_run) {
     if (can_merge_all_kept) {
       all_kept_cost = 0;
       all_kept_peak = 0;
-      all_kept_steady = 0;
     } else {
       // A run ending before chunk_end closes the tail and cannot coalesce with
       // subsequent sparse chunks, so account for one extra directory slot when
@@ -480,7 +469,6 @@ void CommitChunkFilter(MergedProviderIndexHolder::Source *source,
       all_kept_cost = dir_steady_cost(dir1_steady, 1) +
                       (run_end < chunk_end ? sizeof(FilterBlock) : 0);
       all_kept_peak = dir1_peak;
-      all_kept_steady = dir1_steady;
     }
   }
 
@@ -580,7 +568,6 @@ void CommitChunkFilter(MergedProviderIndexHolder::Source *source,
       rem_sim -= batch;
     }
   }
-  const size_t kept_sparse_steady = sparse_live;
   const size_t kept_sparse_cost =
       tail_delta + new_sparse_bytes +
       dir_steady_cost(sparse_dir_steady, new_sparse_pages);
@@ -618,16 +605,13 @@ void CommitChunkFilter(MergedProviderIndexHolder::Source *source,
     Choice choice;
     size_t cost;
     size_t peak;
-    size_t steady;
   };
   const Candidate candidates[] = {
-      {Choice::kAllKept, all_kept_cost, all_kept_peak, all_kept_steady},
-      {Choice::kKeptSparse, kept_sparse_cost, kept_sparse_peak,
-       kept_sparse_steady},
-      {Choice::kFilteredSparse, filtered_sparse_cost, filtered_sparse_peak,
-       filtered_sparse_steady},
-      {Choice::kRunSparse, run_sparse_cost, run_sparse_peak, run_sparse_steady},
-      {Choice::kBitmap, bitmap_cost, bitmap_peak, bitmap_steady},
+      {Choice::kAllKept, all_kept_cost, all_kept_peak},
+      {Choice::kKeptSparse, kept_sparse_cost, kept_sparse_peak},
+      {Choice::kFilteredSparse, filtered_sparse_cost, filtered_sparse_peak},
+      {Choice::kRunSparse, run_sparse_cost, run_sparse_peak},
+      {Choice::kBitmap, bitmap_cost, bitmap_peak},
   };
   const Candidate *chosen = &candidates[4];
   size_t best_cost = kNoCandidate;
@@ -653,11 +637,6 @@ void CommitChunkFilter(MergedProviderIndexHolder::Source *source,
     }
   }
   const Choice best = chosen->choice;
-  const auto observer = testing::commit_chunk_observer();
-  if (observer) {
-    observer(/*before=*/true, chosen->peak, chosen->steady,
-             static_cast<uint8_t>(best));
-  }
 
   switch (best) {
     case Choice::kAllKept: {
@@ -827,10 +806,6 @@ void CommitChunkFilter(MergedProviderIndexHolder::Source *source,
       source->needs_rank_index = true;
       break;
     }
-  }
-  if (observer) {
-    observer(/*before=*/false, chosen->peak, chosen->steady,
-             static_cast<uint8_t>(best));
   }
 }
 
