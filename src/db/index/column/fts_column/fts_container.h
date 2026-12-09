@@ -187,6 +187,10 @@ class FtsContainerReader
             verified_pages_.load(std::memory_order_relaxed),
             hashed_bytes_.load(std::memory_order_relaxed)};
   }
+  bool counting_ranges() const {
+    return scan_base_ ? scan_base_->counting_ranges()
+                      : count_ranges_.load(std::memory_order_relaxed);
+  }
 
  private:
   friend class FtsSectionWindow;

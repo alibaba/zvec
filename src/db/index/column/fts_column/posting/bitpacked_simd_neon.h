@@ -37,8 +37,15 @@ void neon_unpack_uint32_128(const uint8_t *in, uint8_t bitwidth, uint32_t *out);
 void neon_prefix_sum_128(const uint32_t *deltas, uint32_t min_doc_id,
                          uint32_t count, uint32_t *out);
 
+void neon_prefix_sum_gap1_128(const uint32_t *gaps, uint32_t first,
+                              uint32_t *out);
+
 size_t neon_find_first_ge(const uint32_t *arr, uint32_t size, uint32_t target,
                           size_t start);
+
+float neon_bm25_score_batch(float weight, const uint32_t *tfs,
+                            const uint32_t *dls, size_t count, float k1,
+                            float b, float avg_dl, float *scores);
 
 }  // namespace zvec::fts::simd
 

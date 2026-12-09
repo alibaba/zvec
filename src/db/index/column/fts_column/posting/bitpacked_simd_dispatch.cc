@@ -33,7 +33,9 @@ static DispatchTable init_dispatch() {
     t.pack_uint32_128 = avx2_pack_uint32_128;
     t.unpack_uint32_128 = avx2_unpack_uint32_128;
     t.prefix_sum_128 = avx2_prefix_sum_128;
+    t.prefix_sum_gap1_128 = avx2_prefix_sum_gap1_128;
     t.find_first_ge = avx2_find_first_ge;
+    t.bm25_score_batch = avx2_bm25_score_batch;
     return t;
   }
   if (zvec::ailego::internal::CpuFeatures::static_flags_.SSE4_1) {
@@ -41,7 +43,9 @@ static DispatchTable init_dispatch() {
     t.pack_uint32_128 = sse41_pack_uint32_128;
     t.unpack_uint32_128 = sse41_unpack_uint32_128;
     t.prefix_sum_128 = sse41_prefix_sum_128;
+    t.prefix_sum_gap1_128 = sse41_prefix_sum_gap1_128;
     t.find_first_ge = sse41_find_first_ge;
+    t.bm25_score_batch = sse41_bm25_score_batch;
     return t;
   }
 #elif defined(ZVEC_FTS_NEON)
@@ -49,14 +53,18 @@ static DispatchTable init_dispatch() {
   t.pack_uint32_128 = neon_pack_uint32_128;
   t.unpack_uint32_128 = neon_unpack_uint32_128;
   t.prefix_sum_128 = neon_prefix_sum_128;
+  t.prefix_sum_gap1_128 = neon_prefix_sum_gap1_128;
   t.find_first_ge = neon_find_first_ge;
+  t.bm25_score_batch = neon_bm25_score_batch;
   return t;
 #endif
   t.max_128 = scalar_max_128;
   t.pack_uint32_128 = scalar_pack_uint32_128;
   t.unpack_uint32_128 = scalar_unpack_uint32_128;
   t.prefix_sum_128 = scalar_prefix_sum_128;
+  t.prefix_sum_gap1_128 = scalar_prefix_sum_gap1_128;
   t.find_first_ge = scalar_find_first_ge;
+  t.bm25_score_batch = scalar_bm25_score_batch;
   return t;
 }
 

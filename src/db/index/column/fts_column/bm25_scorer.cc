@@ -18,19 +18,9 @@
 #include <cstring>
 #include <zvec/ailego/logger/logger.h>
 #include "fts_utils.h"
+#include "posting/bitpacked_simd_dispatch.h"
 
 namespace zvec::fts {
-
-float BM25Scorer::score_payload(float weight, uint32_t term_freq,
-                                uint32_t doc_len, BM25Params params,
-                                float avg_dl) {
-  const float tf = static_cast<float>(term_freq);
-  const float doc_length = static_cast<float>(doc_len);
-  const float tf_norm =
-      tf * (params.k1 + 1.0f) /
-      (tf + params.k1 * (1.0f - params.b + params.b * doc_length / avg_dl));
-  return weight * tf_norm;
-}
 
 
 // ============================================================
@@ -181,10 +171,21 @@ void BM25Scorer::score_payload_batch(float weight, const uint32_t *term_freqs,
                                      const uint32_t *doc_lengths, size_t count,
                                      BM25Params params, float avg_dl,
                                      float *scores) {
-  for (size_t i = 0; i < count; ++i) {
-    scores[i] =
-        score_payload(weight, term_freqs[i], doc_lengths[i], params, avg_dl);
+  (void)score_payload_batch_with_max(weight, term_freqs, doc_lengths, count,
+                                     params, avg_dl, scores);
+}
+
+float BM25Scorer::score_payload_batch_with_max(float weight,
+                                               const uint32_t *term_freqs,
+                                               const uint32_t *doc_lengths,
+                                               size_t count, BM25Params params,
+                                               float avg_dl, float *scores) {
+  if (count == 0) {
+    return 0.0f;
   }
+  return simd::get_dispatch().bm25_score_batch(
+      weight, term_freqs, doc_lengths, count, params.k1, params.b, avg_dl,
+      scores);
 }
 
 // ============================================================

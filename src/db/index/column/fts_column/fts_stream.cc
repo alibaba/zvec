@@ -389,6 +389,7 @@ Result<std::string_view> FtsSectionWindow::refill(uint64_t offset,
   if (length == 0) {
     return std::string_view{};
   }
+  full_mapped_ = false;
   // Buffer windows follow native backing-file pages, clipped to the
   // section. Mapped views need no page pins or cross-page copies and keep
   // their section-relative layout windows.

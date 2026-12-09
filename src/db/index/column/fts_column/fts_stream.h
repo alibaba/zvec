@@ -148,8 +148,39 @@ class FtsSectionWindow {
   }
   void release_window() {
     cache_ = {};
+    full_mapped_ = false;
+  }
+  bool can_map_full() const {
+    return section_->mapped != nullptr && !container_->is_scan_view() &&
+           !container_->counting_ranges();
+  }
+  bool counting_ranges() const {
+    return container_->counting_ranges();
+  }
+  Result<std::string_view> pin_full_mapped() {
+    if (!can_map_full()) {
+      return tl::make_unexpected(
+          Status::NotSupported("FTS section cannot be full-mapped"));
+    }
+    const uint64_t total = size();
+    if (full_mapped_ && cache_start_ == 0 && cache_.view().size() == total) {
+      return cache_.view();
+    }
+    cache_start_ = 0;
+    auto status = container_->refill_window(*section_, 0, total, &cache_);
+    if (!status.ok()) {
+      full_mapped_ = false;
+      return tl::make_unexpected(status);
+    }
+    full_mapped_ = true;
+    return cache_.view();
   }
   Result<std::string_view> read(uint64_t offset, size_t length) {
+    if (full_mapped_ && container_->counting_ranges()) {
+      full_mapped_ = false;
+      cache_ = {};
+      return refill(offset, length);
+    }
     const auto view = cache_.view();
     // A retained window has already been bounded by the section. Keep hits
     // independent of backend alignment and range allocation, while preserving
@@ -170,8 +201,10 @@ class FtsSectionWindow {
 
  private:
   friend class FtsPostingCursor;
+  friend class FtsDocumentWindow;
   friend class FtsDocumentReader;
   friend class FtsSectionReader;
+  friend class FtsFieldReader;
   explicit FtsSectionWindow(const Layout &layout)
       : container_(layout.owner_.get()),
         section_(layout.section_),
@@ -182,6 +215,7 @@ class FtsSectionWindow {
   uint64_t granule_;
   uint64_t cache_start_{0};
   FtsReadRange cache_;
+  bool full_mapped_{false};
 };
 
 // Standalone readers retain their own generation across window refills.

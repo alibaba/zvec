@@ -63,59 +63,6 @@ void AppendVarint(uint64_t value, std::string *out) {
   out->push_back(static_cast<char>(value));
 }
 
-bool ValidRange(uint64_t offset, uint64_t length, uint64_t size) {
-  return offset <= size && length <= size - offset;
-}
-
-std::string_view Decoder::take(uint64_t length) {
-  if (!ok_ || length > bytes_.size()) {
-    ok_ = false;
-    return {};
-  }
-  auto result = bytes_.substr(0, static_cast<size_t>(length));
-  bytes_.remove_prefix(static_cast<size_t>(length));
-  return result;
-}
-
-uint32_t Decoder::u32() {
-  const auto bytes = take(4);
-  uint32_t value = 0;
-  for (size_t i = 0; i < bytes.size(); ++i) {
-    value |= uint32_t{static_cast<uint8_t>(bytes[i])} << (8 * i);
-  }
-  return value;
-}
-
-uint64_t Decoder::u64() {
-  const auto bytes = take(8);
-  uint64_t value = 0;
-  for (size_t i = 0; i < bytes.size(); ++i) {
-    value |= uint64_t{static_cast<uint8_t>(bytes[i])} << (8 * i);
-  }
-  return value;
-}
-
-uint64_t Decoder::varint() {
-  uint64_t value = 0;
-  for (unsigned i = 0; i < 10; ++i) {
-    const auto byte = take(1);
-    if (!ok_) {
-      return 0;
-    }
-    const uint8_t b = static_cast<uint8_t>(byte[0]);
-    if ((i == 9 && b > 1) || (i != 0 && b == 0)) {
-      ok_ = false;
-      return 0;
-    }
-    value |= uint64_t{b & 127u} << (7 * i);
-    if (b < 128) {
-      return value;
-    }
-  }
-  ok_ = false;
-  return 0;
-}
-
 void Sha256::transform(const uint8_t *block) {
   uint32_t words[64];
   for (size_t i = 0; i < 16; ++i) {

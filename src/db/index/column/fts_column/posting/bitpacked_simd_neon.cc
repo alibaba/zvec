@@ -16,7 +16,10 @@
 
 #if defined(ZVEC_FTS_NEON)
 #include <algorithm>
+#include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <utility>
 #include <arm_neon.h>
 
@@ -220,6 +223,41 @@ size_t neon_find_first_ge(const uint32_t *arr, uint32_t size, uint32_t target,
     ++i;
   }
   return i;
+}
+
+void neon_prefix_sum_gap1_128(const uint32_t *gaps, uint32_t first,
+                              uint32_t *out) {
+  const uint32x4_t zero = vdupq_n_u32(0);
+  const uint32x4_t ones = vdupq_n_u32(1);
+  const uint32x4_t first_ones = vsetq_lane_u32(0, ones, 0);
+  uint32x4_t carry = vdupq_n_u32(first);
+  for (uint32_t i = 0; i < 128; i += 4) {
+    uint32x4_t x = load_u32x4(reinterpret_cast<const uint8_t *>(gaps + i));
+    x = vaddq_u32(x, i == 0 ? first_ones : ones);
+    x = vaddq_u32(x, vextq_u32(zero, x, 3));
+    x = vaddq_u32(x, vextq_u32(zero, x, 2));
+    x = vaddq_u32(x, carry);
+    store_u32x4(reinterpret_cast<uint8_t *>(out + i), x);
+    carry = vdupq_n_u32(vgetq_lane_u32(x, 3));
+  }
+}
+
+float neon_bm25_score_batch(float weight, const uint32_t *tfs,
+                            const uint32_t *dls, size_t count, float k1,
+                            float b, float avg_dl, float *scores) {
+  const float k1_plus_1 = k1 + 1.0f;
+  const float one_minus_b = 1.0f - b;
+  float max_norm = 0.0f;
+  for (size_t i = 0; i < count; ++i) {
+    const float tf = static_cast<float>(tfs[i]);
+    const float dl = static_cast<float>(dls[i]);
+    const float tf_norm =
+        tf * k1_plus_1 / (tf + k1 * (one_minus_b + b * dl / avg_dl));
+    scores[i] = weight * tf_norm;
+    max_norm = std::isfinite(tf_norm) ? std::max(max_norm, tf_norm)
+                                      : std::numeric_limits<float>::infinity();
+  }
+  return max_norm;
 }
 
 }  // namespace zvec::fts::simd

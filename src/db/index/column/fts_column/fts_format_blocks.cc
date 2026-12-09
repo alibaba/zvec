@@ -150,79 +150,250 @@ Result<std::string> EncodePostings(const PostingBlock &block,
   return out;
 }
 
-Result<PostingBlock> DecodePostings(std::string_view bytes,
-                                    PostingEncoding encoding) {
+Status DecodePostingsInto(std::string_view bytes, PostingEncoding encoding,
+                          PostingBlock *out, uint8_t *tf_width_out) {
   Decoder decoder(bytes);
-  PostingBlock block;
-  alignas(64) std::array<uint32_t, kBlockDocs> gaps{}, frequencies{};
-  uint32_t first = 0;
   if (encoding == PostingEncoding::kPacked) {
-    first = decoder.u32();
+    const uint32_t first = decoder.u32();
     const auto header = decoder.take(4);
     if (!decoder.ok()) {
-      return tl::make_unexpected(Corrupt());
+      return Corrupt();
     }
     const uint8_t doc_width = static_cast<uint8_t>(header[0]);
     const uint8_t tf_width = static_cast<uint8_t>(header[1]);
-    block.count = static_cast<uint8_t>(header[2]);
+    const uint32_t count = static_cast<uint8_t>(header[2]);
     if (static_cast<uint8_t>(header[3]) > 1) {
-      return tl::make_unexpected(
-          Status::NotSupported("Unknown FTS posting flags"));
+      return Status::NotSupported("Unknown FTS posting flags");
     }
-    if (!ValidCount(block.count) ||
-        (header[3] == 1) != (block.count == kBlockDocs) || doc_width > 32 ||
-        tf_width > 32 ||
-        !Unpack(&decoder, block.count, doc_width, gaps.data()) ||
-        !Unpack(&decoder, block.count, tf_width, frequencies.data()) ||
-        gaps[0] != 0) {
-      return tl::make_unexpected(Corrupt());
+    if (!ValidCount(count) || (header[3] == 1) != (count == kBlockDocs) ||
+        doc_width > 32 || tf_width > 32) {
+      return Corrupt();
     }
-  } else if (encoding == PostingEncoding::kVarint) {
+    out->count = count;
+    uint32_t *docs = out->docs.data();
+    uint32_t *tfs = out->tfs.data();
+    if (doc_width == 0) {
+      if (uint64_t{first} + (count - 1) >= UINT32_MAX) {
+        return Corrupt();
+      }
+      for (uint32_t i = 0; i < count; ++i) {
+        docs[i] = first + i;
+      }
+    } else {
+      if (!Unpack(&decoder, count, doc_width, docs) || docs[0] != 0) {
+        return Corrupt();
+      }
+      if (count == kBlockDocs && doc_width <= 24 &&
+          uint64_t{first} + (uint64_t{127} << doc_width) < UINT32_MAX) {
+        simd::get_dispatch().prefix_sum_gap1_128(docs, first, docs);
+      } else {
+        uint64_t doc = first;
+        if (doc >= UINT32_MAX) {
+          return Corrupt();
+        }
+        docs[0] = first;
+        for (uint32_t i = 1; i < count; ++i) {
+          doc += static_cast<uint64_t>(docs[i]) + 1;
+          if (doc >= UINT32_MAX) {
+            return Corrupt();
+          }
+          docs[i] = static_cast<uint32_t>(doc);
+        }
+      }
+    }
+    if (tf_width == 0) {
+      std::fill_n(tfs, count, 1u);
+    } else {
+      if (!Unpack(&decoder, count, tf_width, tfs)) {
+        return Corrupt();
+      }
+      if (tf_width < 32) {
+        for (uint32_t i = 0; i < count; ++i) {
+          tfs[i] += 1;
+        }
+      } else {
+        for (uint32_t i = 0; i < count; ++i) {
+          if (tfs[i] == UINT32_MAX) {
+            return Corrupt();
+          }
+          tfs[i] += 1;
+        }
+      }
+    }
+    if (!decoder.done()) {
+      return Corrupt();
+    }
+    if (tf_width_out) {
+      *tf_width_out = tf_width;
+    }
+    return Status::OK();
+  }
+  if (encoding == PostingEncoding::kVarint) {
     const auto header = decoder.take(2);
     if (!decoder.ok()) {
-      return tl::make_unexpected(Corrupt());
+      return Corrupt();
     }
-    block.count = static_cast<uint8_t>(header[0]);
+    const uint32_t count = static_cast<uint8_t>(header[0]);
     const uint8_t flags = static_cast<uint8_t>(header[1]);
     if (flags > 1) {
-      return tl::make_unexpected(
-          Status::NotSupported("Unknown FTS posting flags"));
+      return Status::NotSupported("Unknown FTS posting flags");
     }
-    if (!ValidCount(block.count)) {
-      return tl::make_unexpected(Corrupt());
+    if (!ValidCount(count)) {
+      return Corrupt();
     }
-    first = decoder.u32();
-    for (uint32_t i = 1; i < block.count; ++i) {
+    out->count = count;
+    uint32_t *docs = out->docs.data();
+    uint32_t *tfs = out->tfs.data();
+    uint64_t doc = decoder.u32();
+    if (!decoder.ok() || doc >= UINT32_MAX) {
+      return Corrupt();
+    }
+    docs[0] = static_cast<uint32_t>(doc);
+    for (uint32_t i = 1; i < count; ++i) {
       const uint64_t gap = decoder.varint();
-      if (gap > UINT32_MAX) {
-        return tl::make_unexpected(Corrupt());
+      if (!decoder.ok() || gap > UINT32_MAX) {
+        return Corrupt();
       }
-      gaps[i] = static_cast<uint32_t>(gap);
+      doc += gap + 1;
+      if (doc >= UINT32_MAX) {
+        return Corrupt();
+      }
+      docs[i] = static_cast<uint32_t>(doc);
     }
     if (flags == 0) {
-      for (uint32_t i = 0; i < block.count; ++i) {
+      for (uint32_t i = 0; i < count; ++i) {
         const uint64_t frequency = decoder.varint();
-        if (frequency >= UINT32_MAX) {
-          return tl::make_unexpected(Corrupt());
+        if (!decoder.ok() || frequency >= UINT32_MAX) {
+          return Corrupt();
         }
-        frequencies[i] = static_cast<uint32_t>(frequency);
+        tfs[i] = static_cast<uint32_t>(frequency) + 1;
       }
+    } else {
+      std::fill_n(tfs, count, 1u);
+    }
+    if (!decoder.done()) {
+      return Corrupt();
+    }
+    if (tf_width_out) {
+      *tf_width_out = flags == 1 ? 0 : 32;
+    }
+    return Status::OK();
+  }
+  return Status::NotSupported("Unknown FTS posting encoding");
+}
+
+Status DecodePostingTfsInto(std::string_view tf_bytes, uint32_t count,
+                            uint8_t tf_width, uint32_t *tfs) {
+  if (tf_width == 0) {
+    std::fill_n(tfs, count, 1u);
+    return Status::OK();
+  }
+  Decoder decoder(tf_bytes);
+  if (!Unpack(&decoder, count, tf_width, tfs) || !decoder.done()) {
+    return Corrupt();
+  }
+  if (tf_width < 32) {
+    for (uint32_t i = 0; i < count; ++i) {
+      tfs[i] += 1;
     }
   } else {
-    return tl::make_unexpected(
-        Status::NotSupported("Unknown FTS posting encoding"));
-  }
-  if (!decoder.done()) {
-    return tl::make_unexpected(Corrupt());
-  }
-  uint64_t doc = first;
-  for (uint32_t i = 0; i < block.count; ++i) {
-    doc += static_cast<uint64_t>(gaps[i]) + (i != 0);
-    if (doc >= UINT32_MAX || frequencies[i] == UINT32_MAX) {
-      return tl::make_unexpected(Corrupt());
+    for (uint32_t i = 0; i < count; ++i) {
+      if (tfs[i] == UINT32_MAX) {
+        return Corrupt();
+      }
+      tfs[i] += 1;
     }
-    block.docs[i] = static_cast<uint32_t>(doc);
-    block.tfs[i] = frequencies[i] + 1;
+  }
+  return Status::OK();
+}
+
+Status DecodePostingDocsInto(std::string_view bytes, PostingEncoding encoding,
+                             PostingBlock *out, uint8_t *tf_width_out,
+                             size_t *tf_byte_offset_out,
+                             size_t *tf_byte_len_out, bool *tfs_decoded_out) {
+  if (encoding == PostingEncoding::kPacked) {
+    Decoder decoder(bytes);
+    const uint32_t first = decoder.u32();
+    const auto header = decoder.take(4);
+    if (!decoder.ok()) {
+      return Corrupt();
+    }
+    const uint8_t doc_width = static_cast<uint8_t>(header[0]);
+    const uint8_t tf_width = static_cast<uint8_t>(header[1]);
+    const uint32_t count = static_cast<uint8_t>(header[2]);
+    if (static_cast<uint8_t>(header[3]) > 1) {
+      return Status::NotSupported("Unknown FTS posting flags");
+    }
+    if (!ValidCount(count) || (header[3] == 1) != (count == kBlockDocs) ||
+        doc_width > 32 || tf_width > 32) {
+      return Corrupt();
+    }
+    out->count = count;
+    uint32_t *docs = out->docs.data();
+    if (doc_width == 0) {
+      if (uint64_t{first} + (count - 1) >= UINT32_MAX) {
+        return Corrupt();
+      }
+      for (uint32_t i = 0; i < count; ++i) {
+        docs[i] = first + i;
+      }
+    } else {
+      if (!Unpack(&decoder, count, doc_width, docs) || docs[0] != 0) {
+        return Corrupt();
+      }
+      if (count == kBlockDocs && doc_width <= 24 &&
+          uint64_t{first} + (uint64_t{127} << doc_width) < UINT32_MAX) {
+        simd::get_dispatch().prefix_sum_gap1_128(docs, first, docs);
+      } else {
+        uint64_t doc = first;
+        if (doc >= UINT32_MAX) {
+          return Corrupt();
+        }
+        docs[0] = first;
+        for (uint32_t i = 1; i < count; ++i) {
+          doc += static_cast<uint64_t>(docs[i]) + 1;
+          if (doc >= UINT32_MAX) {
+            return Corrupt();
+          }
+          docs[i] = static_cast<uint32_t>(doc);
+        }
+      }
+    }
+    const size_t tf_bits = static_cast<size_t>(count) * tf_width;
+    const size_t tf_len = (tf_bits + 7) / 8;
+    const size_t tf_offset = bytes.size() - decoder.remaining();
+    const auto tf_slice = decoder.take(tf_len);
+    if (!decoder.done()) {
+      return Corrupt();
+    }
+    if (tf_bits % 8 != 0 &&
+        (static_cast<uint8_t>(tf_slice.back()) >> (tf_bits % 8)) != 0) {
+      return Corrupt();
+    }
+    *tf_width_out = tf_width;
+    *tf_byte_offset_out = tf_offset;
+    *tf_byte_len_out = tf_len;
+    *tfs_decoded_out = false;
+    return Status::OK();
+  }
+  uint8_t tf_width = 32;
+  auto status = DecodePostingsInto(bytes, encoding, out, &tf_width);
+  if (!status.ok()) {
+    return status;
+  }
+  *tf_width_out = tf_width;
+  *tf_byte_offset_out = 0;
+  *tf_byte_len_out = 0;
+  *tfs_decoded_out = true;
+  return Status::OK();
+}
+
+Result<PostingBlock> DecodePostings(std::string_view bytes,
+                                    PostingEncoding encoding) {
+  PostingBlock block;
+  auto status = DecodePostingsInto(bytes, encoding, &block);
+  if (!status.ok()) {
+    return tl::make_unexpected(status);
   }
   return block;
 }

@@ -108,13 +108,33 @@ class BM25Scorer {
   explicit BM25Scorer(BM25Params params = BM25Params{}) : params_(params) {}
 
   // Score an already weighted term using a stable query statistics snapshot.
-  static float score_payload(float weight, uint32_t term_freq, uint32_t doc_len,
-                             BM25Params params, float avg_dl);
+  static inline float score_tf_norm(uint32_t term_freq, uint32_t doc_len,
+                                    BM25Params params, float avg_dl) {
+    const float tf = static_cast<float>(term_freq);
+    const float doc_length = static_cast<float>(doc_len);
+    return tf * (params.k1 + 1.0f) /
+           (tf +
+            params.k1 * (1.0f - params.b + params.b * doc_length / avg_dl));
+  }
+
+  static inline float score_payload(float weight, uint32_t term_freq,
+                                    uint32_t doc_len, BM25Params params,
+                                    float avg_dl) {
+    return weight * score_tf_norm(term_freq, doc_len, params, avg_dl);
+  }
 
   static void score_payload_batch(float weight, const uint32_t *term_freqs,
                                   const uint32_t *doc_lengths, size_t count,
                                   BM25Params params, float avg_dl,
                                   float *scores);
+
+  // Computes scores[i] = weight * tf_norm(i) and returns max_i tf_norm(i)
+  // (or +inf if any term normalization is non-finite, 0 if count == 0).
+  static float score_payload_batch_with_max(float weight,
+                                            const uint32_t *term_freqs,
+                                            const uint32_t *doc_lengths,
+                                            size_t count, BM25Params params,
+                                            float avg_dl, float *scores);
 
   /*! Load per-segment statistics from $SEGMENT_STAT CF
    *  \param field_name  Field name

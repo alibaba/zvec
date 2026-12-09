@@ -18,7 +18,10 @@
     (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
 
 #include <immintrin.h>
+#include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include "bitpacked_simd_sse41.h"
 
 #ifdef _MSC_VER
@@ -182,6 +185,124 @@ size_t avx2_find_first_ge(const uint32_t *arr, uint32_t size, uint32_t target,
   return size;
 }
 
+void avx2_prefix_sum_gap1_128(const uint32_t *gaps, uint32_t first,
+                              uint32_t *out) {
+  __m256i carry = _mm256_set1_epi32(static_cast<int>(first));
+  const __m256i ones = _mm256_set1_epi32(1);
+  const __m256i first_ones = _mm256_set_epi32(1, 1, 1, 1, 1, 1, 1, 0);
+  const __m256i all_sevens = _mm256_set1_epi32(7);
+  const __m256i lo_bcast = _mm256_set_epi32(3, 3, 3, 3, 0, 0, 0, 0);
+  const __m256i hi_mask = _mm256_set_epi32(-1, -1, -1, -1, 0, 0, 0, 0);
+  for (uint32_t g = 0; g < 16; g += 2) {
+    __m256i v0 =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i *>(&gaps[g * 8]));
+    __m256i v1 = _mm256_loadu_si256(
+        reinterpret_cast<const __m256i *>(&gaps[(g + 1) * 8]));
+    v0 = _mm256_add_epi32(v0, g == 0 ? first_ones : ones);
+    v1 = _mm256_add_epi32(v1, ones);
+
+    v0 = _mm256_add_epi32(v0, _mm256_bslli_epi128(v0, 4));
+    v1 = _mm256_add_epi32(v1, _mm256_bslli_epi128(v1, 4));
+
+    v0 = _mm256_add_epi32(v0, _mm256_bslli_epi128(v0, 8));
+    v1 = _mm256_add_epi32(v1, _mm256_bslli_epi128(v1, 8));
+
+    __m256i t0 =
+        _mm256_and_si256(_mm256_permutevar8x32_epi32(v0, lo_bcast), hi_mask);
+    __m256i t1 =
+        _mm256_and_si256(_mm256_permutevar8x32_epi32(v1, lo_bcast), hi_mask);
+    v0 = _mm256_add_epi32(v0, t0);
+    v1 = _mm256_add_epi32(v1, t1);
+
+    v0 = _mm256_add_epi32(v0, carry);
+    _mm256_storeu_si256(reinterpret_cast<__m256i *>(&out[g * 8]), v0);
+    carry = _mm256_permutevar8x32_epi32(v0, all_sevens);
+
+    v1 = _mm256_add_epi32(v1, carry);
+    _mm256_storeu_si256(reinterpret_cast<__m256i *>(&out[(g + 1) * 8]), v1);
+    carry = _mm256_permutevar8x32_epi32(v1, all_sevens);
+  }
+}
+
+// Keep exact IEEE-754 non-FMA rounding to match the -march=x86-64 scalar path
+// bit-for-bit (0 ULP) even when compiled with -march=core-avx2.
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+float avx2_bm25_score_batch(float weight, const uint32_t *tfs,
+                            const uint32_t *dls, size_t count, float k1,
+                            float b, float avg_dl, float *scores) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const float k1_plus_1 = k1 + 1.0f;
+  const float one_minus_b = 1.0f - b;
+  const __m256 vk1 = _mm256_set1_ps(k1);
+  const __m256 vk1p1 = _mm256_set1_ps(k1_plus_1);
+  const __m256 vb = _mm256_set1_ps(b);
+  const __m256 vomb = _mm256_set1_ps(one_minus_b);
+  const __m256 vavg = _mm256_set1_ps(avg_dl);
+  const __m256 vweight = _mm256_set1_ps(weight);
+  __m256 vmax = _mm256_setzero_ps();
+  bool non_finite = false;
+
+  size_t i = 0;
+  for (; i + 8 <= count; i += 8) {
+    const __m256i vtf_i =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i *>(tfs + i));
+    const __m256i vdl_i =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i *>(dls + i));
+    if (_mm256_movemask_ps(
+            _mm256_castsi256_ps(_mm256_or_si256(vtf_i, vdl_i))) != 0) {
+      for (size_t k = i; k < i + 8; ++k) {
+        const float tf = static_cast<float>(tfs[k]);
+        const float dl = static_cast<float>(dls[k]);
+        const float tf_norm =
+            tf * k1_plus_1 / (tf + k1 * (one_minus_b + b * dl / avg_dl));
+        scores[k] = weight * tf_norm;
+        if (!std::isfinite(tf_norm)) {
+          non_finite = true;
+        } else {
+          vmax = _mm256_max_ps(vmax, _mm256_set1_ps(tf_norm));
+        }
+      }
+      continue;
+    }
+    const __m256 vtf = _mm256_cvtepi32_ps(vtf_i);
+    const __m256 vdl = _mm256_cvtepi32_ps(vdl_i);
+    const __m256 vnum = _mm256_mul_ps(vtf, vk1p1);
+    const __m256 vdl_ratio = _mm256_div_ps(_mm256_mul_ps(vb, vdl), vavg);
+    const __m256 vden =
+        _mm256_add_ps(vtf, _mm256_mul_ps(vk1, _mm256_add_ps(vomb, vdl_ratio)));
+    const __m256 vnorm = _mm256_div_ps(vnum, vden);
+    _mm256_storeu_ps(scores + i, _mm256_mul_ps(vweight, vnorm));
+    if (_mm256_movemask_ps(_mm256_cmp_ps(vnorm, vnorm, _CMP_UNORD_Q)) != 0) {
+      non_finite = true;
+    }
+    vmax = _mm256_max_ps(vmax, vnorm);
+  }
+  __m128 lo = _mm256_castps256_ps128(vmax);
+  __m128 hi = _mm256_extractf128_ps(vmax, 1);
+  __m128 m = _mm_max_ps(lo, hi);
+  m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+  m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+  float max_norm = non_finite ? std::numeric_limits<float>::infinity()
+                              : _mm_cvtss_f32(m);
+  if (!std::isfinite(max_norm)) {
+    max_norm = std::numeric_limits<float>::infinity();
+  }
+  for (; i < count; ++i) {
+    const float tf = static_cast<float>(tfs[i]);
+    const float dl = static_cast<float>(dls[i]);
+    const float tf_norm =
+        tf * k1_plus_1 / (tf + k1 * (one_minus_b + b * dl / avg_dl));
+    scores[i] = weight * tf_norm;
+    max_norm = std::isfinite(tf_norm) ? std::max(max_norm, tf_norm)
+                                      : std::numeric_limits<float>::infinity();
+  }
+  return max_norm;
+}
+
 }  // namespace zvec::fts::simd
 
 #else  // !defined(__AVX2__) && !(defined(_MSC_VER) && (defined(_M_X64) ||
@@ -207,8 +328,15 @@ void avx2_unpack_uint32_128(const uint8_t *, uint8_t, uint32_t *) {}
 
 void avx2_prefix_sum_128(const uint32_t *, uint32_t, uint32_t, uint32_t *) {}
 
+void avx2_prefix_sum_gap1_128(const uint32_t *, uint32_t, uint32_t *) {}
+
 size_t avx2_find_first_ge(const uint32_t *, uint32_t size, uint32_t, size_t) {
   return size;
+}
+
+float avx2_bm25_score_batch(float, const uint32_t *, const uint32_t *, size_t,
+                            float, float, float, float *) {
+  return 0.0f;
 }
 
 }  // namespace zvec::fts::simd

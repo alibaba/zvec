@@ -21,7 +21,10 @@
 #include <emmintrin.h>  // SSE2
 #include <simdbitpacking.h>
 #include <smmintrin.h>  // SSE4.1
+#include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include "bitpacked_posting_list.h"
 
 #ifdef _MSC_VER
@@ -168,6 +171,91 @@ size_t sse41_find_first_ge(const uint32_t *arr, uint32_t size, uint32_t target,
   return size;
 }
 
+void sse41_prefix_sum_gap1_128(const uint32_t *gaps, uint32_t first,
+                               uint32_t *out) {
+  __m128i carry = _mm_set1_epi32(static_cast<int>(first));
+  const __m128i ones = _mm_set1_epi32(1);
+  const __m128i first_ones = _mm_set_epi32(1, 1, 1, 0);
+  for (uint32_t g = 0; g < 32; ++g) {
+    __m128i v =
+        _mm_loadu_si128(reinterpret_cast<const __m128i *>(&gaps[g * 4]));
+    v = _mm_add_epi32(v, g == 0 ? first_ones : ones);
+    v = _mm_add_epi32(v, _mm_slli_si128(v, 4));
+    v = _mm_add_epi32(v, _mm_slli_si128(v, 8));
+    v = _mm_add_epi32(v, carry);
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(&out[g * 4]), v);
+    carry = _mm_shuffle_epi32(v, _MM_SHUFFLE(3, 3, 3, 3));
+  }
+}
+
+float sse41_bm25_score_batch(float weight, const uint32_t *tfs,
+                             const uint32_t *dls, size_t count, float k1,
+                             float b, float avg_dl, float *scores) {
+  const float k1_plus_1 = k1 + 1.0f;
+  const float one_minus_b = 1.0f - b;
+  const __m128 vk1 = _mm_set1_ps(k1);
+  const __m128 vk1p1 = _mm_set1_ps(k1_plus_1);
+  const __m128 vb = _mm_set1_ps(b);
+  const __m128 vomb = _mm_set1_ps(one_minus_b);
+  const __m128 vavg = _mm_set1_ps(avg_dl);
+  const __m128 vweight = _mm_set1_ps(weight);
+  __m128 vmax = _mm_setzero_ps();
+  bool non_finite = false;
+
+  size_t i = 0;
+  for (; i + 4 <= count; i += 4) {
+    const __m128i vtf_i =
+        _mm_loadu_si128(reinterpret_cast<const __m128i *>(tfs + i));
+    const __m128i vdl_i =
+        _mm_loadu_si128(reinterpret_cast<const __m128i *>(dls + i));
+    if (_mm_movemask_ps(_mm_castsi128_ps(_mm_or_si128(vtf_i, vdl_i))) != 0) {
+      for (size_t k = i; k < i + 4; ++k) {
+        const float tf = static_cast<float>(tfs[k]);
+        const float dl = static_cast<float>(dls[k]);
+        const float tf_norm =
+            tf * k1_plus_1 / (tf + k1 * (one_minus_b + b * dl / avg_dl));
+        scores[k] = weight * tf_norm;
+        if (!std::isfinite(tf_norm)) {
+          non_finite = true;
+        } else {
+          vmax = _mm_max_ps(vmax, _mm_set1_ps(tf_norm));
+        }
+      }
+      continue;
+    }
+    const __m128 vtf = _mm_cvtepi32_ps(vtf_i);
+    const __m128 vdl = _mm_cvtepi32_ps(vdl_i);
+    const __m128 vnum = _mm_mul_ps(vtf, vk1p1);
+    const __m128 vdl_ratio = _mm_div_ps(_mm_mul_ps(vb, vdl), vavg);
+    const __m128 vden =
+        _mm_add_ps(vtf, _mm_mul_ps(vk1, _mm_add_ps(vomb, vdl_ratio)));
+    const __m128 vnorm = _mm_div_ps(vnum, vden);
+    _mm_storeu_ps(scores + i, _mm_mul_ps(vweight, vnorm));
+    if (_mm_movemask_ps(_mm_cmpunord_ps(vnorm, vnorm)) != 0) {
+      non_finite = true;
+    }
+    vmax = _mm_max_ps(vmax, vnorm);
+  }
+  alignas(16) float tmp[4];
+  _mm_store_ps(tmp, vmax);
+  float max_norm =
+      non_finite ? std::numeric_limits<float>::infinity()
+                 : std::max(std::max(tmp[0], tmp[1]), std::max(tmp[2], tmp[3]));
+  if (!std::isfinite(max_norm)) {
+    max_norm = std::numeric_limits<float>::infinity();
+  }
+  for (; i < count; ++i) {
+    const float tf = static_cast<float>(tfs[i]);
+    const float dl = static_cast<float>(dls[i]);
+    const float tf_norm =
+        tf * k1_plus_1 / (tf + k1 * (one_minus_b + b * dl / avg_dl));
+    scores[i] = weight * tf_norm;
+    max_norm = std::isfinite(tf_norm) ? std::max(max_norm, tf_norm)
+                                      : std::numeric_limits<float>::infinity();
+  }
+  return max_norm;
+}
+
 }  // namespace zvec::fts::simd
 
 #else  // !defined(__SSE4_1__) && !(defined(_MSC_VER) && (defined(_M_X64) ||
@@ -193,8 +281,15 @@ void sse41_unpack_uint32_128(const uint8_t *, uint8_t, uint32_t *) {}
 
 void sse41_prefix_sum_128(const uint32_t *, uint32_t, uint32_t, uint32_t *) {}
 
+void sse41_prefix_sum_gap1_128(const uint32_t *, uint32_t, uint32_t *) {}
+
 size_t sse41_find_first_ge(const uint32_t *, uint32_t size, uint32_t, size_t) {
   return size;
+}
+
+float sse41_bm25_score_batch(float, const uint32_t *, const uint32_t *, size_t,
+                             float, float, float, float *) {
+  return 0.0f;
 }
 
 }  // namespace zvec::fts::simd

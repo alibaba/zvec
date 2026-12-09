@@ -16,6 +16,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -33,15 +34,84 @@ using Digest = std::array<uint8_t, 32>;
 void AppendU32(uint32_t value, std::string *out);
 void AppendU64(uint64_t value, std::string *out);
 void AppendVarint(uint64_t value, std::string *out);
-bool ValidRange(uint64_t offset, uint64_t length, uint64_t size);
+inline bool ValidRange(uint64_t offset, uint64_t length, uint64_t size) {
+  return offset <= size && length <= size - offset;
+}
 
 class Decoder {
  public:
   explicit Decoder(std::string_view bytes) : bytes_(bytes) {}
-  uint32_t u32();
-  uint64_t u64();
-  uint64_t varint();
-  std::string_view take(uint64_t length);
+  inline std::string_view take(uint64_t length) {
+    if (!ok_ || length > bytes_.size()) {
+      ok_ = false;
+      return {};
+    }
+    auto result = bytes_.substr(0, static_cast<size_t>(length));
+    bytes_.remove_prefix(static_cast<size_t>(length));
+    return result;
+  }
+  inline uint32_t u32() {
+    if (!ok_ || bytes_.size() < 4) {
+      ok_ = false;
+      return 0;
+    }
+    uint32_t value = 0;
+#if defined(_WIN32) || \
+    (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    std::memcpy(&value, bytes_.data(), 4);
+#else
+    for (size_t i = 0; i < 4; ++i) {
+      value |= uint32_t{static_cast<uint8_t>(bytes_[i])} << (8 * i);
+    }
+#endif
+    bytes_.remove_prefix(4);
+    return value;
+  }
+  inline uint64_t u64() {
+    if (!ok_ || bytes_.size() < 8) {
+      ok_ = false;
+      return 0;
+    }
+    uint64_t value = 0;
+#if defined(_WIN32) || \
+    (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    std::memcpy(&value, bytes_.data(), 8);
+#else
+    for (size_t i = 0; i < 8; ++i) {
+      value |= uint64_t{static_cast<uint8_t>(bytes_[i])} << (8 * i);
+    }
+#endif
+    bytes_.remove_prefix(8);
+    return value;
+  }
+  inline uint64_t varint() {
+    if (!ok_ || bytes_.empty()) {
+      ok_ = false;
+      return 0;
+    }
+    const uint8_t first = static_cast<uint8_t>(bytes_[0]);
+    if (first < 128) {
+      bytes_.remove_prefix(1);
+      return first;
+    }
+    uint64_t value = first & 127u;
+    size_t i = 1;
+    const size_t limit = bytes_.size() < 10 ? bytes_.size() : 10;
+    for (; i < limit; ++i) {
+      const uint8_t b = static_cast<uint8_t>(bytes_[i]);
+      if ((i == 9 && b > 1) || b == 0) {
+        ok_ = false;
+        return 0;
+      }
+      value |= uint64_t{b & 127u} << (7 * i);
+      if (b < 128) {
+        bytes_.remove_prefix(i + 1);
+        return value;
+      }
+    }
+    ok_ = false;
+    return 0;
+  }
   bool ok() const {
     return ok_;
   }
@@ -168,8 +238,8 @@ enum class PostingEncoding : uint8_t { kVarint = 1, kPacked = 2 };
 
 struct PostingBlock {
   uint32_t count{0};
-  std::array<uint32_t, kBlockDocs> docs{};
-  std::array<uint32_t, kBlockDocs> tfs{};
+  alignas(64) std::array<uint32_t, kBlockDocs> docs{};
+  alignas(64) std::array<uint32_t, kBlockDocs> tfs{};
 };
 
 struct PositionBlock {
@@ -210,6 +280,19 @@ struct DocLengthLayout {
 // TermMeta concern. These functions also handle the final tail of a long term.
 Result<std::string> EncodePostings(const PostingBlock &block,
                                    PostingEncoding encoding);
+Status DecodePostingsInto(std::string_view bytes, PostingEncoding encoding,
+                          PostingBlock *block, uint8_t *tf_width_out = nullptr);
+// Decodes only document IDs for packed blocks while validating the TF slice
+// framing and padding. For kPacked, *tfs_decoded_out is false when tf_width > 0
+// and the caller can later invoke DecodePostingTfsInto on the TF subslice.
+// For kVarint (or kPacked with tf_width == 0), *tfs_decoded_out is true when
+// kVarint filled block->tfs, or false with *tf_width_out == 0 (all TFs are 1).
+Status DecodePostingDocsInto(std::string_view bytes, PostingEncoding encoding,
+                             PostingBlock *block, uint8_t *tf_width_out,
+                             size_t *tf_byte_offset_out,
+                             size_t *tf_byte_len_out, bool *tfs_decoded_out);
+Status DecodePostingTfsInto(std::string_view tf_bytes, uint32_t count,
+                            uint8_t tf_width, uint32_t *tfs);
 Result<PostingBlock> DecodePostings(std::string_view bytes,
                                     PostingEncoding encoding);
 Result<std::string> EncodePositions(const PositionBlock &block);
