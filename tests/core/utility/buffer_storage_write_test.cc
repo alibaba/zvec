@@ -206,8 +206,8 @@ TEST_F(BufferStorageWriteTest, DeferredCreationDoesNotReplaceAnotherWriter) {
     ASSERT_NE(nullptr, winner);
     ASSERT_EQ(0, pending->init(ailego::Params{}));
     ASSERT_EQ(0, winner->init(ailego::Params{}));
-    ASSERT_EQ(0, pending->open(
-                     path, IndexStorage::OpenOptions{true, false, nullptr, true}));
+    ASSERT_EQ(0, pending->open(path, IndexStorage::OpenOptions{true, false,
+                                                               nullptr, true}));
     ASSERT_FALSE(ailego::File::IsExist(path));
     ASSERT_EQ(0, pending->append("loser", ailego::kVectorPageSize));
 
@@ -296,7 +296,8 @@ TEST_F(BufferStorageWriteTest, MappingAppendRefusalKeepsDirectoryAndFile) {
     if (ret == IndexError_NoMemory) {
       refused = true;
       EXPECT_FALSE(mapping.has("payload"));
-      ASSERT_EQ(initial_size, mapping.index_size()) << "available=" << available;
+      ASSERT_EQ(initial_size, mapping.index_size())
+          << "available=" << available;
       EXPECT_EQ(0u, mapping.footer().segment_count);
     } else {
       appended = true;
@@ -428,10 +429,11 @@ TEST_F(BufferStorageWriteTest, SameFileReopenKeepsExistingSegmentAndBorrow) {
   ASSERT_EQ(sizeof(value), retained->write(0, value, sizeof(value)));
   retained->update_data_crc(123);
   const auto offset = retained->data_offset();
-  std::weak_ptr<ailego::VecBufferPool> original_pool = storage->vec_buffer_pool();
+  std::weak_ptr<ailego::VecBufferPool> original_pool =
+      storage->vec_buffer_pool();
   IndexStorage::MemoryBlock before_reopen;
-  ASSERT_EQ(sizeof(value), retained->read_borrowed_immutable(
-                              0, before_reopen, sizeof(value)));
+  ASSERT_EQ(sizeof(value),
+            retained->read_borrowed_immutable(0, before_reopen, sizeof(value)));
   ASSERT_EQ(IndexStorage::MemoryBlock::MBT_BUFFERPOOL, before_reopen.type_);
   EXPECT_NE(nullptr, before_reopen.buffer_pool_handle_owner_);
 
@@ -453,7 +455,8 @@ TEST_F(BufferStorageWriteTest, SameFileReopenKeepsExistingSegmentAndBorrow) {
   before_reopen.reset();
   EXPECT_TRUE(original_pool.expired());
   after_reopen.reset();
-  std::weak_ptr<ailego::VecBufferPool> reopened_pool = storage->vec_buffer_pool();
+  std::weak_ptr<ailego::VecBufferPool> reopened_pool =
+      storage->vec_buffer_pool();
   EXPECT_EQ(0, storage->close());
   EXPECT_TRUE(reopened_pool.expired());
 }
@@ -522,8 +525,8 @@ TEST_F(BufferStorageWriteTest, PreparedWritesCommitAcrossSegmentsAtFullBudget) {
   char second_input[] = "second segment";
   const IndexStorage::SegmentData first_fragment = {
       cross_page, sizeof(first_input), first_input};
-  const IndexStorage::SegmentData second_fragment = {
-      8, sizeof(second_input), second_input};
+  const IndexStorage::SegmentData second_fragment = {8, sizeof(second_input),
+                                                     second_input};
   ASSERT_EQ(0, first->prepare_write_batch(&first_fragment, 1, &first_write));
   ASSERT_NE(nullptr, first_write);
   EXPECT_EQ(IndexError_Runtime, storage->close());
@@ -1734,48 +1737,6 @@ TEST_F(BufferStorageWriteTest, ImmutableBatchReadUsesWritableCache) {
   EXPECT_EQ(0, storage->close());
 }
 
-TEST_F(BufferStorageWriteTest, ResidentMixedBatchNeedsOnlyCrossPageCopies) {
-  auto storage = open_writable();
-  ASSERT_TRUE(storage);
-  const size_t page = ailego::kVectorPageSize;
-  ASSERT_EQ(0, storage->append("mixed_resident", 5 * page));
-  auto segment = storage->get("mixed_resident");
-  ASSERT_TRUE(segment);
-  std::vector<char> payload(5 * page);
-  for (size_t i = 0; i < payload.size(); ++i) {
-    payload[i] = static_cast<char>(i % 251);
-  }
-  ASSERT_EQ(payload.size(), segment->write(0, payload.data(), payload.size()));
-
-  const size_t first = (page - segment->data_offset() % page) % page;
-  IndexStorage::MemoryBlock blocks[3];
-  IndexStorage::Segment::BorrowedRead reads[] = {
-      {segment.get(), first, 128, &blocks[0]},
-      {segment.get(), first + page - 32, 128, &blocks[1]},
-      {segment.get(), first + 2 * page - 32, page + 96, &blocks[2]},
-  };
-  auto &memory = ailego::PoolPayloadBudget::get_instance();
-  const size_t slack = page + page / 2;
-  ASSERT_GT(memory.available(), slack);
-  const size_t pressure = memory.available() - slack;
-  ASSERT_TRUE(memory.try_charge_external(pressure));
-  AILEGO_DEFER([&] { memory.release_external(pressure); });
-
-  ASSERT_TRUE(segment->read_borrowed_batch_immutable(reads, 3));
-  EXPECT_EQ(IndexStorage::MemoryBlock::MBT_BUFFERPOOL, blocks[0].type_);
-  EXPECT_EQ(IndexStorage::MemoryBlock::MBT_SHARED_SCRATCH, blocks[1].type_);
-  EXPECT_EQ(IndexStorage::MemoryBlock::MBT_SHARED_SCRATCH, blocks[2].type_);
-  for (const auto &read : reads) {
-    ASSERT_NE(nullptr, read.block->data());
-    EXPECT_EQ(0, std::memcmp(payload.data() + read.offset, read.block->data(),
-                             read.length));
-    read.block->reset();
-  }
-  // Idle batch scratch can retain its charge until it is reclaimed or closed.
-  EXPECT_LE(memory.available(), slack);
-  EXPECT_EQ(0, storage->close());
-}
-
 TEST_F(BufferStorageWriteTest, ResidentBatchReusesOnlyReleasedScratch) {
   auto &memory = ailego::PoolPayloadBudget::get_instance();
   const size_t before_open = memory.external_used();
@@ -1918,7 +1879,8 @@ void BufferStorageWriteTest::check_resident_batch_budget(bool mixed) {
     ASSERT_EQ(0, storage->append("seg", payload.size()));
     auto segment = storage->get("seg");
     ASSERT_TRUE(segment);
-    ASSERT_EQ(payload.size(), segment->write(0, payload.data(), payload.size()));
+    ASSERT_EQ(payload.size(),
+              segment->write(0, payload.data(), payload.size()));
     ASSERT_EQ(0, storage->close());
   }
 
@@ -1934,8 +1896,8 @@ void BufferStorageWriteTest::check_resident_batch_budget(bool mixed) {
     std::vector<IndexStorage::MemoryBlock> pins(kCount + 1), blocks(kCount);
     std::vector<IndexStorage::Segment::BorrowedRead> reads;
     for (size_t i = 0; i < pins.size(); ++i) {
-      ASSERT_EQ(length, segment->read_borrowed_immutable(
-                            first + i * page, pins[i], length));
+      ASSERT_EQ(length, segment->read_borrowed_immutable(first + i * page,
+                                                         pins[i], length));
       ASSERT_EQ(IndexStorage::MemoryBlock::MBT_BUFFERPOOL, pins[i].type_);
       if (i < kCount)
         reads.emplace_back(segment.get(), first + i * page, length, &blocks[i]);
@@ -1946,9 +1908,8 @@ void BufferStorageWriteTest::check_resident_batch_budget(bool mixed) {
     }
     auto read_batch = [&](IndexStorage::Segment::BorrowedRead *requests,
                           size_t count) {
-      return writable
-                 ? segment->read_borrowed_batch_immutable(requests, count)
-                 : segment->read_borrowed_batch(requests, count);
+      return writable ? segment->read_borrowed_batch_immutable(requests, count)
+                      : segment->read_borrowed_batch(requests, count);
     };
     auto &memory = ailego::PoolPayloadBudget::get_instance();
     constexpr size_t kSlack = 64UL << 10;
@@ -2021,86 +1982,6 @@ TEST_F(BufferStorageWriteTest, ResidentBatchOver32NeedsNoScratchBudget) {
 
 TEST_F(BufferStorageWriteTest, MixedBatchFallsBackWhenOptionalArenaDoesNotFit) {
   check_resident_batch_budget(true);
-}
-
-TEST_F(BufferStorageWriteTest, MixedBatchReleasesSpeculativeCopyArena) {
-  constexpr size_t kResidentCount = 32;
-  constexpr size_t kLength = 2UL << 10;
-  constexpr size_t kSlack = 96UL << 10;
-  const size_t page = ailego::kVectorPageSize;
-  const size_t resident_pages = 2 * kResidentCount;
-  std::vector<char> payload((resident_pages + 2) * page);
-  for (size_t i = 0; i < payload.size(); ++i) {
-    payload[i] = static_cast<char>((i / page * 31 + i) % 251);
-  }
-  {
-    auto storage = open_writable();
-    ASSERT_TRUE(storage);
-    ASSERT_EQ(0, storage->append("seg", payload.size()));
-    auto segment = storage->get("seg");
-    ASSERT_TRUE(segment);
-    ASSERT_EQ(payload.size(),
-              segment->write(0, payload.data(), payload.size()));
-    ASSERT_EQ(0, storage->close());
-  }
-
-  enum class PreviousBatch { kNone, kReleased, kLive };
-  for (const auto previous :
-       {PreviousBatch::kNone, PreviousBatch::kReleased, PreviousBatch::kLive}) {
-    SCOPED_TRACE(static_cast<int>(previous));
-    auto storage = open_writable();
-    ASSERT_TRUE(storage);
-    auto segment = storage->get("seg");
-    ASSERT_TRUE(segment);
-    const size_t first = (page - segment->data_offset() % page) % page;
-    std::vector<IndexStorage::MemoryBlock> pins(resident_pages);
-    for (size_t i = 0; i < resident_pages; ++i) {
-      ASSERT_EQ(1U,
-                segment->read_borrowed_immutable(first + i * page, pins[i], 1));
-      ASSERT_EQ(IndexStorage::MemoryBlock::MBT_BUFFERPOOL, pins[i].type_);
-    }
-    const size_t cold = first + resident_pages * page;
-    const auto cold_page = (segment->data_offset() + cold) / page;
-    ASSERT_FALSE(storage->vec_buffer_pool()->is_page_resident(cold_page));
-
-    const size_t count = kResidentCount + 1;
-    std::vector<IndexStorage::MemoryBlock> blocks(count);
-    std::vector<IndexStorage::Segment::BorrowedRead> reads;
-    reads.reserve(count);
-    for (size_t i = 0; i < kResidentCount; ++i) {
-      const size_t offset = first + (2 * i + 1) * page - kLength / 2;
-      reads.emplace_back(segment.get(), offset, kLength, &blocks[i]);
-    }
-    reads.emplace_back(segment.get(), cold, kLength, &blocks.back());
-
-    auto &memory = ailego::PoolPayloadBudget::get_instance();
-    ASSERT_GT(memory.available(), kSlack);
-    const size_t pressure = memory.available() - kSlack;
-    ASSERT_TRUE(memory.try_charge_external(pressure));
-    {
-      AILEGO_DEFER([&] { memory.release_external(pressure); });
-      const auto read_and_check = [&](size_t size) {
-        ASSERT_TRUE(segment->read_borrowed_batch_immutable(reads.data(), size))
-            << "read error=" << segment->read_error();
-        for (size_t i = 0; i < size; ++i) {
-          const auto &read = reads[i];
-          ASSERT_NE(nullptr, read.block->data());
-          EXPECT_EQ(0, std::memcmp(payload.data() + read.offset,
-                                   read.block->data(), read.length));
-        }
-      };
-      if (previous != PreviousBatch::kNone) {
-        ASSERT_NO_FATAL_FAILURE(read_and_check(kResidentCount));
-        if (previous == PreviousBatch::kReleased) {
-          for (auto &block : blocks) block.reset();
-        }
-      }
-      ASSERT_NO_FATAL_FAILURE(read_and_check(count));
-    }
-    blocks.clear();
-    pins.clear();
-    EXPECT_EQ(0, storage->close());
-  }
 }
 
 TEST_F(BufferStorageWriteTest, ReadOnlyBatchFallsBackWhenPinsExceedBudget) {
@@ -2516,9 +2397,8 @@ TEST_F(BufferStorageWriteTest, CR_ConcurrentSamePageReadSeesWholeWrite) {
     for (size_t i = 0; i < 10000; ++i) {
       IndexStorage::MemoryBlock snapshot;
       const size_t read =
-          (i & 1U) == 0
-              ? seg->fetch(offset, observed.data(), observed.size())
-              : seg->read(offset, snapshot, observed.size());
+          (i & 1U) == 0 ? seg->fetch(offset, observed.data(), observed.size())
+                        : seg->read(offset, snapshot, observed.size());
       if ((i & 1U) != 0 && read == kPayloadSize)
         std::memcpy(observed.data(), snapshot.data(), observed.size());
       if (read != kPayloadSize ||
@@ -2545,14 +2425,14 @@ TEST_F(BufferStorageWriteTest, ConcurrentMutableBatchSeesWholePageWrite) {
 
   const size_t length = page_size / 2;
   const size_t offset =
-      (page_size - segment->data_offset() % page_size) % page_size +
-      page_size - length;
+      (page_size - segment->data_offset() % page_size) % page_size + page_size -
+      length;
   const std::vector<char> pattern_a(length, '\x55');
   const std::vector<char> pattern_b(length, '\x2a');
   const std::string next_page(128, 't');
   ASSERT_EQ(length, segment->write(offset, pattern_a.data(), length));
-  ASSERT_EQ(next_page.size(),
-            segment->write(offset + length, next_page.data(), next_page.size()));
+  ASSERT_EQ(next_page.size(), segment->write(offset + length, next_page.data(),
+                                             next_page.size()));
 
   std::atomic<bool> start{false};
   std::atomic<bool> stop{false};

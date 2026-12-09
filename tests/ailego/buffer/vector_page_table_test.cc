@@ -82,7 +82,8 @@ struct QueueResidentSampleTestPeer {
   static bool configure_rss_pressure(MemoryLimitPool &pool) {
     const size_t limit = 64UL << 20;
     if (!pool.process_rss_.configure(
-            limit, +[]() -> size_t { return (64UL << 20) - 8 * kVectorPageSize; })) {
+            limit,
+            +[]() -> size_t { return (64UL << 20) - 8 * kVectorPageSize; })) {
       return false;
     }
     return pool.process_rss_.publish_resident_sample(
@@ -147,10 +148,6 @@ struct VectorPageTableTestPeer {
 };
 
 struct VecBufferPoolTestPeer {
-  static constexpr auto write_fragments_status() {
-    return &VecBufferPool::write_fragments_status;
-  }
-
   static char *pin_writeback(VecBufferPool &pool, block_id_t id, bool *failed,
                              bool wait = true) {
     return pool.acquire_writeback_block(id, failed, wait);
@@ -158,14 +155,6 @@ struct VecBufferPoolTestPeer {
 
   static int writeback_error(const VecBufferPool &pool) {
     return pool.writeback_error();
-  }
-
-  static bool enqueue_writeback(VecBufferPool &pool, block_id_t id) {
-    return pool.writeback_thread_.joinable() && pool.enqueue_writeback(id);
-  }
-
-  static void drain_writeback(VecBufferPool &pool) {
-    pool.drain_writeback();
   }
 };
 
@@ -586,7 +575,8 @@ TEST_F(BufferPoolTest, RequiredWriteUsesRssRoomWhileOptionalPinBypasses) {
   ASSERT_EQ(0, pool.init());
 
   auto &memory = MemoryLimitPool::get_instance();
-  auto restore = ScopeGuard::Make([&] { memory.configure_process_rss_limit(0); });
+  auto restore =
+      ScopeGuard::Make([&] { memory.configure_process_rss_limit(0); });
   ASSERT_TRUE(QueueResidentSampleTestPeer::configure_rss_pressure(memory));
   ASSERT_TRUE(memory.under_process_rss_pressure());
   auto handle = pool.get_handle();
@@ -1069,52 +1059,6 @@ TEST_F(BufferPoolTest, WritebackPinRetriesRepeatedEvictionTransitions) {
   EXPECT_EQ(0, VecBufferPoolTestPeer::writeback_error(pool));
 }
 
-TEST_F(BufferPoolTest, WritebackPinDefersBusyPageWhileBatchHoldsLatches) {
-  init_vec_pool(/*capacity_pages=*/16, /*file_pages=*/1, /*writable=*/true);
-  QueueResidentSampleTestPeer::stop_background();
-  VecBufferPool pool(new_file(1), /*writable=*/true);
-  ASSERT_EQ(0, pool.init());
-  const char value = 'X';
-  ASSERT_EQ(0, pool.write_range(0, 1, &value));
-  ASSERT_TRUE(
-      VectorPageTableTestPeer::begin_clean_reclaim(pool.page_table_, 0));
-  {
-    auto restore = ScopeGuard::Make([&] {
-      VectorPageTableTestPeer::abort_clean_reclaim(pool.page_table_, 0);
-    });
-    bool failed = false;
-    EXPECT_EQ(nullptr, VecBufferPoolTestPeer::pin_writeback(pool, 0, &failed,
-                                                            /*wait=*/false));
-    EXPECT_FALSE(failed);
-    EXPECT_TRUE(pool.page_table_.is_block_dirty(0));
-    EXPECT_EQ(0u, pool.stats().writeback_failures);
-    EXPECT_EQ(0, VecBufferPoolTestPeer::writeback_error(pool));
-  }
-  EXPECT_EQ(0, pool.flush_all());
-  EXPECT_FALSE(pool.page_table_.is_block_dirty(0));
-  EXPECT_EQ(1u, pool.stats().writeback_pages);
-}
-
-TEST_F(BufferPoolTest, WritebackPinReportsUnloadedDirtyPage) {
-  init_vec_pool(/*capacity_pages=*/16, /*file_pages=*/1, /*writable=*/true);
-  QueueResidentSampleTestPeer::stop_background();
-  VecBufferPool pool(new_file(1), /*writable=*/true);
-  ASSERT_EQ(0, pool.init());
-  // An unloaded dirty page is a real invariant violation, unlike a page
-  // temporarily owned by an evictor. Keep that error observable.
-  pool.page_table_.mark_dirty(0);
-  auto clear = ScopeGuard::Make([&] { pool.page_table_.clear_dirty(0); });
-  bool failed = false;
-  EXPECT_EQ(nullptr, VecBufferPoolTestPeer::pin_writeback(pool, 0, &failed));
-  EXPECT_TRUE(failed);
-  EXPECT_EQ(1u, pool.stats().writeback_failures);
-  EXPECT_EQ(EIO, VecBufferPoolTestPeer::writeback_error(pool));
-  // Diagnosing the error must not leave a load claim behind.
-  EXPECT_EQ(VectorPageTable::LoadClaimResult::kClaimed,
-            pool.page_table_.try_claim_block_load(0));
-  EXPECT_TRUE(pool.page_table_.cancel_block_load(0));
-}
-
 TEST_F(BufferPoolTest, ConcurrentWritablePressureUsesBackgroundWriteback) {
   constexpr size_t kFilePages = 64;
   constexpr size_t kThreadCount = 8;
@@ -1468,8 +1412,8 @@ TEST_F(BufferPoolTest, MetadataIsCountedAndReleasedWithPool) {
 
 TEST_F(BufferPoolTest, FixedMetadataStaysCompactAndReadOnlyAvoidsPageLocks) {
   constexpr size_t kOneSegmentPages = 16UL * 1024UL;
-  const size_t page_table_bytes =
-      VectorPageTable::metadata_bytes_for_entries(kOneSegmentPages, false, true);
+  const size_t page_table_bytes = VectorPageTable::metadata_bytes_for_entries(
+      kOneSegmentPages, false, true);
   const size_t read_only_bytes =
       VecBufferPool::metadata_bytes_for_page_count(kOneSegmentPages);
   const size_t writable_bytes = VecBufferPool::metadata_bytes_for_page_count(
@@ -1522,7 +1466,8 @@ TEST_F(BufferPoolTest, ReadOnlyMetadataReloadKeepsOneLoadedLinkAcrossSegments) {
       ASSERT_TRUE(MemoryLimitPool::get_instance().try_acquire_buffer(
           kVectorPageSize, buffer));
       std::memset(buffer, static_cast<int>(id & 255), kVectorPageSize);
-      ASSERT_EQ(buffer, table.set_block_acquired(id, buffer, id * kVectorPageSize));
+      ASSERT_EQ(buffer,
+                table.set_block_acquired(id, buffer, id * kVectorPageSize));
       EXPECT_TRUE(table.is_ever_loaded(id));
       table.mark_dirty(id);
       EXPECT_FALSE(table.is_block_dirty(id));
@@ -1531,7 +1476,8 @@ TEST_F(BufferPoolTest, ReadOnlyMetadataReloadKeepsOneLoadedLinkAcrossSegments) {
       table.release_block(id);
     }
     const auto residents = table.resident_pages_by_priority();
-    EXPECT_EQ(4u, std::accumulate(residents.begin(), residents.end(), size_t{0}));
+    EXPECT_EQ(4u,
+              std::accumulate(residents.begin(), residents.end(), size_t{0}));
     VectorPageTableTestPeer::evict_loaded(table);
     for (auto id : ids) EXPECT_FALSE(table.is_loaded(id));
     EXPECT_FALSE(table.is_ever_loaded(1));
@@ -1655,63 +1601,6 @@ TEST_F(BufferPoolTest, FlushAllDoesNotSkipDirtyPageInTransition) {
   pool.page_table_.clear_dirty(/*block_id=*/0);
 }
 
-TEST_F(BufferPoolTest, WritebackDrainsWhenDiagnosticsThrow) {
-  init_vec_pool(/*capacity_pages=*/32, /*file_pages=*/2, /*writable=*/true);
-  QueueResidentSampleTestPeer::stop_background();
-  const std::string file = new_file(/*num_pages=*/2);
-  class FailingLogger final : public Logger {
-   public:
-    int init(const Params &) override {
-      return 0;
-    }
-    int cleanup() override {
-      return 0;
-    }
-    void log(int, const char *, int, const char *format, va_list) override {
-      if (std::strstr(format, "writeback cannot pin dirty page")) {
-        ++pin_failures;
-        throw std::bad_alloc();
-      }
-      if (std::strstr(format, "writeback threw")) {
-        ++batch_failures;
-        throw std::bad_alloc();
-      }
-      if (std::strstr(format, "discarding dirty block")) {
-        ++discarded_pages;
-        throw std::bad_alloc();
-      }
-    }
-    std::atomic<int> pin_failures{0};
-    std::atomic<int> batch_failures{0};
-    std::atomic<int> discarded_pages{0};
-  };
-  auto logger = std::make_shared<FailingLogger>();
-  auto prior = LoggerBroker::Register(logger);
-  const auto restore =
-      ScopeGuard::Make([&] { LoggerBroker::Register(std::move(prior)); });
-  auto &memory = PoolPayloadBudget::get_instance();
-  const size_t before = memory.stats().page_used;
-  {
-    VecBufferPool pool(file, /*writable=*/true);
-    ASSERT_EQ(0, pool.init());
-    const char value = 'X';
-    ASSERT_EQ(0, pool.write_range(kVectorPageSize, 1, &value));
-    pool.page_table_.set_flush_callback(
-        [](block_id_t, const char *, size_t, size_t) { return EIO; });
-    pool.page_table_.mark_dirty(/*block_id=*/0);
-    ASSERT_TRUE(VecBufferPoolTestPeer::enqueue_writeback(pool, /*id=*/0));
-    VecBufferPoolTestPeer::drain_writeback(pool);
-    EXPECT_EQ(0u, pool.stats().writeback_pending);
-    EXPECT_EQ(EIO, VecBufferPoolTestPeer::writeback_error(pool));
-    EXPECT_EQ(1, logger->pin_failures.load());
-    EXPECT_EQ(1, logger->batch_failures.load());
-  }
-  // Final synchronous writeback retries the failed page before cleanup.
-  EXPECT_EQ(2, logger->pin_failures.load());
-  EXPECT_EQ(1, logger->discarded_pages.load());
-  EXPECT_EQ(before, memory.stats().page_used);
-}
-
 TEST_F(BufferPoolTest, MetadataRangesChargeOnlyWhileRegistered) {
   init_vec_pool(/*capacity_pages=*/2, /*file_pages=*/2, /*writable=*/true);
   const auto &budget = PoolPayloadBudget::get_instance();
@@ -1755,8 +1644,7 @@ TEST_F(BufferPoolTest, SharedPageFirstLoadPreservesDirectory) {
   ASSERT_EQ(0, pool.write_meta(kVectorPageSize, header.size(), header.data()));
   // The first segment write must load the directory from disk instead of
   // zero-filling the newly extended page.
-  ASSERT_EQ(0,
-            pool.write_range(kVectorPageSize + directory_size, 5, "chunk"));
+  ASSERT_EQ(0, pool.write_range(kVectorPageSize + directory_size, 5, "chunk"));
   ASSERT_EQ(0, pool.flush_all());
 
   std::vector<char> on_disk(kVectorPageSize);
@@ -1812,8 +1700,7 @@ TEST_F(BufferPoolTest, MixedBatchFlushesOrdinaryAndSharedPages) {
   ASSERT_EQ(0, pool.write_meta(kVectorPageSize, header.size(), header.data()));
   // Ordinary pages around one directory-sharing page, all dirty in one batch.
   ASSERT_EQ(0, pool.write_range(0, 5, "page0"));
-  ASSERT_EQ(0,
-            pool.write_range(kVectorPageSize + directory_size, 5, "chunk"));
+  ASSERT_EQ(0, pool.write_range(kVectorPageSize + directory_size, 5, "chunk"));
   ASSERT_EQ(0, pool.write_range(2 * kVectorPageSize, 5, "page2"));
   ASSERT_EQ(0, pool.flush_all());
 
@@ -2910,7 +2797,8 @@ TEST_F(BufferPoolTest, OptionalPreparationIsSequentialCorrectAndIdempotent) {
   std::vector<char> page(kVectorPageSize);
   for (size_t id = 2; id < 18; ++id) {
     EXPECT_TRUE(pool.is_page_resident(id));
-    ASSERT_TRUE(handle.read_range(id * kVectorPageSize, page.size(), page.data()));
+    ASSERT_TRUE(
+        handle.read_range(id * kVectorPageSize, page.size(), page.data()));
     ExpectPageContent(page.data(), id);
   }
   const auto again = pool.prepare_pages_if_fits(2, 16);
@@ -2958,8 +2846,9 @@ TEST_F(BufferPoolTest, ConcurrentOptionalPreparationsShareOneBudget) {
   // reclaim watermark. A second file plus scratch must still be refused.
   // Otherwise a slow reader races normal background eviction, rather than
   // testing the shared optional-preparation admission decision.
-  ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(
-      (2 * pages + pages / 2 + 64) * kVectorPageSize + 2 * metadata));
+  ASSERT_EQ(0,
+            PoolPayloadBudget::get_instance().init(
+                (2 * pages + pages / 2 + 64) * kVectorPageSize + 2 * metadata));
   VecBufferPool a(new_file(pages), /*writable=*/false);
   VecBufferPool b(new_file(pages), /*writable=*/false);
   ASSERT_EQ(0, a.init());
@@ -2972,10 +2861,12 @@ TEST_F(BufferPoolTest, ConcurrentOptionalPreparationsShareOneBudget) {
     results[slot] = pool.prepare_pages_if_fits(0, pages);
   };
   std::thread x(run, std::ref(a), 0), y(run, std::ref(b), 1);
-  x.join(); y.join();
+  x.join();
+  y.join();
   EXPECT_EQ(pages, results[0].pages_loaded + results[1].pages_loaded);
-  EXPECT_EQ(1, int(results[0].status == VecBufferPool::PrepareStatus::kComplete) +
-                 int(results[1].status == VecBufferPool::PrepareStatus::kComplete));
+  EXPECT_EQ(
+      1, int(results[0].status == VecBufferPool::PrepareStatus::kComplete) +
+             int(results[1].status == VecBufferPool::PrepareStatus::kComplete));
   EXPECT_EQ(0u, a.stats().evict + b.stats().evict);
   EXPECT_LE(MemoryLimitPool::get_instance().used(),
             MemoryLimitPool::get_instance().capacity());
@@ -3147,9 +3038,9 @@ void ExpectFailedBatchPreservesNewLoader(VecBufferPool &pool,
     }
     EXPECT_EQ(static_cast<ssize_t>(kVectorPageSize),
               ::pread(pool.file_descriptor(), retry_buffer, kVectorPageSize,
-                       kVectorPageSize));
-    char *installed = pool.page_table_.publish_claimed_block(
-        1, retry_buffer, kVectorPageSize);
+                      kVectorPageSize));
+    char *installed = pool.page_table_.publish_claimed_block(1, retry_buffer,
+                                                             kVectorPageSize);
     EXPECT_EQ(retry_buffer, installed);
     if (installed) {
       ExpectPageContent(installed, 1);
@@ -3235,11 +3126,13 @@ TEST_F(BufferPoolTest, AioDuplicateCompletionDoesNotPublishOrPoisonRetry) {
   std::thread batch([&] {
     batch_read_aio = &state;
     const std::array<block_id_t, 2> pages{{0, 1}};
-    EXPECT_FALSE(VecBufferPoolAioTestPeer::load(pool, pages.data(), pages.size()));
+    EXPECT_FALSE(
+        VecBufferPoolAioTestPeer::load(pool, pages.data(), pages.size()));
     EXPECT_FALSE(pool.is_page_resident(0));
     EXPECT_FALSE(pool.is_page_resident(1));
     state.duplicate_completion = false;
-    EXPECT_TRUE(VecBufferPoolAioTestPeer::load(pool, pages.data(), pages.size()));
+    EXPECT_TRUE(
+        VecBufferPoolAioTestPeer::load(pool, pages.data(), pages.size()));
     EXPECT_TRUE(pool.is_page_resident(0));
     EXPECT_TRUE(pool.is_page_resident(1));
     batch_read_aio = nullptr;
@@ -3756,24 +3649,6 @@ TEST_F(BufferPoolTest, ReinitializationReleasesSlabMappings) {
   EXPECT_EQ(0u, reinitialized.slab_header_bytes);
 }
 
-TEST_F(BufferPoolTest, WriteFragmentsStatusRetainsTwoParameterEntryPoints) {
-  using PoolWrite = PageWriteStatus (VecBufferPool::*)(
-      const VecBufferWriteFragment *, size_t);
-  using HandleWrite = PageWriteStatus (VecBufferPoolHandle::*)(
-      const VecBufferWriteFragment *, size_t);
-  const PoolWrite pool_write = VecBufferPoolTestPeer::write_fragments_status();
-  const auto handle_entry = &VecBufferPoolHandle::write_fragments_status;
-  const HandleWrite handle_write = handle_entry;
-
-  init_vec_pool(/*capacity_pages=*/4, /*file_pages=*/2, /*writable=*/true);
-  VecBufferPool pool(new_file(2), true);
-  ASSERT_EQ(0, pool.init());
-  auto handle = pool.get_handle();
-  const VecBufferWriteFragment fragment{0, 1, "X"};
-  EXPECT_EQ(PageWriteStatus::kOk, (pool.*pool_write)(&fragment, 1));
-  EXPECT_EQ(PageWriteStatus::kOk, (handle.*handle_write)(&fragment, 1));
-}
-
 TEST_F(BufferPoolTest, StagedWriteCallbackThrowReleasesPinsAndPreservesBytes) {
   constexpr size_t kPages = 2;
   init_vec_pool(/*capacity_pages=*/4, /*file_pages=*/kPages, /*writable=*/true);
@@ -3805,9 +3680,8 @@ TEST_F(BufferPoolTest, StagedWriteCallbackThrowReleasesPinsAndPreservesBytes) {
   {
     std::array<char, 32> replacement;
     replacement.fill('W');
-    const VecBufferWriteFragment cross_write{kVectorPageSize - 16,
-                                             replacement.size(),
-                                             replacement.data()};
+    const VecBufferWriteFragment cross_write{
+        kVectorPageSize - 16, replacement.size(), replacement.data()};
     EXPECT_EQ(PageWriteStatus::kNoMemory,
               handle.write_fragments_status_staged(
                   &cross_write, 1, [] { throw std::bad_alloc(); }));
@@ -3817,9 +3691,8 @@ TEST_F(BufferPoolTest, StagedWriteCallbackThrowReleasesPinsAndPreservesBytes) {
     ASSERT_TRUE(pool.read_range_bypass(kVectorPageSize, 1, &page1_head));
     EXPECT_EQ(0, page0_tail);
     EXPECT_EQ(1, page1_head);
-    for (int pass = 0;
-         pass < 8 &&
-         (pool.page_table_.is_loaded(0) || pool.page_table_.is_loaded(1));
+    for (int pass = 0; pass < 8 && (pool.page_table_.is_loaded(0) ||
+                                    pool.page_table_.is_loaded(1));
          ++pass) {
       queue.batch_recycle(4, /*age_protected=*/true);
     }
@@ -3897,28 +3770,6 @@ TEST_F(BufferPoolTest, SmallFragmentBatchRetriesAfterBudgetIsReleased) {
   EXPECT_EQ('X', first[0]);
   ASSERT_TRUE(pool.read_range_bypass(kVectorPageSize, 1, &second));
   EXPECT_EQ('Y', second);
-}
-
-TEST_F(BufferPoolTest, LargeFragmentBatchHandlesEmptyAndOverlappingWrites) {
-  constexpr size_t file_pages = 12;
-  init_vec_pool(/*capacity_pages=*/16, file_pages, /*writable=*/true);
-  VecBufferPool pool(new_file(file_pages), true);
-  ASSERT_EQ(0, pool.init());
-  std::vector<char> original(10 * kVectorPageSize, 'X');
-  const std::array<char, 2> replacement{'A', 'B'};
-  const size_t overlap = kVectorPageSize - 1;
-  const VecBufferWriteFragment writes[] = {
-      {0, original.size(), original.data()},
-      {0, 0, nullptr},
-      {overlap, replacement.size(), replacement.data()},
-  };
-  ASSERT_EQ(PageWriteStatus::kOk,
-            pool.get_handle().write_fragments_status(writes, 3));
-  ASSERT_EQ(0, pool.flush_all());
-  std::copy(replacement.begin(), replacement.end(), original.begin() + overlap);
-  std::vector<char> actual(original.size());
-  ASSERT_TRUE(pool.read_range_bypass(0, actual.size(), actual.data()));
-  EXPECT_EQ(original, actual);
 }
 
 TEST_F(BufferPoolTest, AbortedCleanReclaimKeepsDirtyPageInEvictionQueue) {

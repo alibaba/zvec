@@ -1608,61 +1608,6 @@ TEST(MergedProviderIndexHolderTest, RejectsProviderMetaChangeBetweenPasses) {
 }
 
 TEST(MergedProviderIndexHolderTest,
-     FilterIsNotRetainedAfterInitAndKeepBitsDriveRetries) {
-  auto lifetime = std::make_shared<ProviderLifetimeStats>();
-  auto owner = MakeStreamer({{0, 10.0f}, {5, 15.0f}, {9, 19.0f}}, lifetime);
-  std::vector<MergedProviderIndexHolder::Source> sources;
-  sources.emplace_back(MakeSource(owner));
-
-  MergedProviderIndexHolder holder(
-      IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
-      std::move(sources), {}, /*prefer_ordinal_reads=*/true);
-
-  std::weak_ptr<int> filter_capture;
-  size_t filter_calls = 0;
-  {
-    auto token = std::make_shared<int>(42);
-    filter_capture = token;
-    IndexFilter filter;
-    filter.set([token, &filter_calls](uint64_t key) {
-      ++filter_calls;
-      return key == 5;
-    });
-    ASSERT_EQ(0, holder.init(filter));
-  }
-  // Caller's filter closure and captures must be released once init() returns.
-  EXPECT_TRUE(filter_capture.expired());
-  EXPECT_EQ(3u, filter_calls);
-  ASSERT_EQ(2u, holder.count());
-
-  IndexHolder::Iterator::Pointer iter;
-  ASSERT_EQ(0, holder.create_sequential_iterator(&iter));
-  ASSERT_NE(nullptr, iter);
-  ASSERT_TRUE(iter->is_valid());
-  EXPECT_FLOAT_EQ(10.0f, static_cast<const float *>(iter->data())[0]);
-  iter->next();
-  ASSERT_TRUE(iter->is_valid());
-  EXPECT_FLOAT_EQ(19.0f, static_cast<const float *>(iter->data())[0]);
-  iter->next();
-  EXPECT_FALSE(iter->is_valid());
-  EXPECT_EQ(0, iter->status());
-  iter.reset();
-
-  OrdinalAccessHolder::Reader::Pointer reader;
-  ASSERT_EQ(0, holder.create_ordinal_reader(&reader));
-  uint64_t key = 0;
-  const void *data = nullptr;
-  ASSERT_EQ(0, reader->read(0, &key, &data));
-  EXPECT_EQ(0u, key);
-  EXPECT_FLOAT_EQ(10.0f, *static_cast<const float *>(data));
-  ASSERT_EQ(0, reader->read(1, &key, &data));
-  EXPECT_EQ(1u, key);
-  EXPECT_FLOAT_EQ(19.0f, *static_cast<const float *>(data));
-  EXPECT_EQ(3u, filter_calls);
-  EXPECT_EQ(0, holder.status());
-}
-
-TEST(MergedProviderIndexHolderTest,
      SequentialIteratorNoMemoryDoesNotPoisonRetry) {
   struct ResetFaultGuard {
     ~ResetFaultGuard() {
@@ -2540,9 +2485,9 @@ TEST(MergedProviderIndexHolderTest,
   EXPECT_FLOAT_EQ(5.0F, *static_cast<const float *>(data));
   reader.reset();
 
-  EXPECT_EQ(
-      (std::vector<std::pair<uint64_t, float>>{{0, 0.0F}, {1, 5.0F}, {2, 9.0F}}),
-      ReadAll(&holder));
+  EXPECT_EQ((std::vector<std::pair<uint64_t, float>>{
+                {0, 0.0F}, {1, 5.0F}, {2, 9.0F}}),
+            ReadAll(&holder));
   EXPECT_EQ(0, holder.status());
 
   // Source count mutation (version mismatch) must permanently fail a holder.

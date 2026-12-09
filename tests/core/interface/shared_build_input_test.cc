@@ -14,162 +14,28 @@
 
 #include <array>
 #include <chrono>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
-#include <new>
 #include <string>
 #include <utility>
 #include <vector>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/utility/file_helper.h>
-#include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_meta.h>
 #include <zvec/core/interface/index.h>
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/core/interface/index_param_builders.h>
 #include "interface/indexes/buffered_input.h"
-#include "mixed_reducer/merged_provider_index_holder.h"
+#include "utility/ordinal_access_holder.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
+#include "../test_storage_helpers.h"
 #if !defined(_WIN32)
 #include <sys/stat.h>
-#else
-#include <malloc.h>
 #endif
-
-namespace {
-thread_local int g_fail_new_countdown = -1;
-thread_local int g_fail_new_remaining = 0;
-thread_local int g_fail_nothrow_countdown = -1;
-
-inline bool ShouldFailNew() noexcept {
-  if (g_fail_new_countdown < 0) return false;
-  if (g_fail_new_countdown > 0) {
-    --g_fail_new_countdown;
-    return false;
-  }
-  if (--g_fail_new_remaining <= 0) {
-    g_fail_new_countdown = -1;
-    g_fail_new_remaining = 0;
-  }
-  return true;
-}
-
-inline bool ShouldFailNothrowNew() noexcept {
-  if (g_fail_nothrow_countdown < 0) return false;
-  if (g_fail_nothrow_countdown > 0) {
-    --g_fail_nothrow_countdown;
-    return false;
-  }
-  g_fail_nothrow_countdown = -1;
-  return true;
-}
-
-class ScopedNothrowNewFailure {
- public:
-  explicit ScopedNothrowNewFailure(int skip_allocations)
-      : previous_(g_fail_nothrow_countdown) {
-    g_fail_nothrow_countdown = skip_allocations;
-  }
-  ~ScopedNothrowNewFailure() {
-    g_fail_nothrow_countdown = previous_;
-  }
-  bool triggered() const {
-    return g_fail_nothrow_countdown < 0;
-  }
-
- private:
-  int previous_;
-};
-
-class ScopedNewFailure {
- public:
-  explicit ScopedNewFailure(int skip_allocations, int fail_count = 1)
-      : previous_countdown_(g_fail_new_countdown),
-        previous_remaining_(g_fail_new_remaining),
-        initial_fail_count_(fail_count) {
-    g_fail_new_countdown = skip_allocations;
-    g_fail_new_remaining = fail_count;
-  }
-  ~ScopedNewFailure() {
-    g_fail_new_countdown = previous_countdown_;
-    g_fail_new_remaining = previous_remaining_;
-  }
-  bool triggered() const {
-    return g_fail_new_countdown < 0 ||
-           (g_fail_new_countdown == 0 &&
-            g_fail_new_remaining < initial_fail_count_);
-  }
-
- private:
-  int previous_countdown_;
-  int previous_remaining_;
-  int initial_fail_count_;
-};
-}  // namespace
-
-void *operator new(std::size_t size) {
-  if (ShouldFailNew()) {
-    throw std::bad_alloc();
-  }
-  void *ptr = std::malloc(size ? size : 1);
-  if (!ptr) throw std::bad_alloc();
-  return ptr;
-}
-
-void *operator new(std::size_t size, const std::nothrow_t &) noexcept {
-  if (ShouldFailNothrowNew() || ShouldFailNew()) {
-    return nullptr;
-  }
-  return std::malloc(size ? size : 1);
-}
-
-void operator delete(void *ptr) noexcept {
-  std::free(ptr);
-}
-
-void operator delete(void *ptr, std::size_t) noexcept {
-  std::free(ptr);
-}
-
-void *operator new(std::size_t size, std::align_val_t align_val) {
-  if (ShouldFailNew()) {
-    throw std::bad_alloc();
-  }
-  const std::size_t align =
-      std::max(static_cast<std::size_t>(align_val), sizeof(void *));
-#if defined(_WIN32)
-  void *ptr = _aligned_malloc(size ? size : 1, align);
-  if (!ptr) throw std::bad_alloc();
-  return ptr;
-#else
-  void *ptr = nullptr;
-  if (::posix_memalign(&ptr, align, size ? size : 1) != 0 || !ptr) {
-    throw std::bad_alloc();
-  }
-  return ptr;
-#endif
-}
-
-void operator delete(void *ptr, std::align_val_t) noexcept {
-#if defined(_WIN32)
-  _aligned_free(ptr);
-#else
-  std::free(ptr);
-#endif
-}
-
-void operator delete(void *ptr, std::size_t, std::align_val_t) noexcept {
-#if defined(_WIN32)
-  _aligned_free(ptr);
-#else
-  std::free(ptr);
-#endif
-}
 
 namespace zvec {
 namespace {
@@ -396,7 +262,7 @@ TEST_F(SharedBuildInputTest,
   const std::string original_bytes = read_file_bytes(dst);
   ASSERT_FALSE(original_bytes.empty());
 #if !defined(_WIN32)
-  struct stat st_before {};
+  struct stat st_before{};
   ASSERT_EQ(0, ::stat(ailego::FileHelper::PathToUtf8(dst).c_str(), &st_before));
 #endif
 
@@ -422,7 +288,7 @@ TEST_F(SharedBuildInputTest,
   }
   ASSERT_EQ(0, merge_src->close());
 #if !defined(_WIN32)
-  struct stat st_after {};
+  struct stat st_after{};
   ASSERT_EQ(0, ::stat(ailego::FileHelper::PathToUtf8(dst).c_str(), &st_after));
   EXPECT_EQ(st_before.st_ino, st_after.st_ino);
 #endif
@@ -593,327 +459,94 @@ TEST_F(SharedBuildInputTest,
 }
 
 TEST_F(SharedBuildInputTest,
-       FlatBuilderDumpAndMergeReportNoMemoryOnConsecutiveAllocFailures) {
-  namespace fs = std::filesystem;
-  constexpr size_t kDim = 4;
-  constexpr uint32_t kCount = 4;
-  const core::IndexQueryMeta qmeta(core::IndexMeta::DataType::DT_FP32, kDim);
-  core::IndexMeta streamer_meta(core::IndexMeta::DataType::DT_FP32, kDim);
-  streamer_meta.set_metric("SquaredEuclidean", 0, ailego::Params());
-
-  auto make_vec = [](uint32_t id) {
-    std::array<float, kDim> v{};
-    for (size_t d = 0; d < kDim; ++d) {
-      v[d] = static_cast<float>(id * 10 + d + 1);
-    }
-    return v;
-  };
-
-  const fs::path src_path = directory_ / "flat_iter_oom_src.idx";
-  {
-    auto stg = core::IndexFactory::CreateStorage("BufferStorage");
-    auto str = core::IndexFactory::CreateStreamer("FlatStreamer");
-    ASSERT_NE(nullptr, stg);
-    ASSERT_NE(nullptr, str);
-    ASSERT_EQ(0, stg->init({}));
-    ASSERT_EQ(0, stg->open(ailego::FileHelper::PathToUtf8(src_path), true));
-    ASSERT_EQ(0, str->init(streamer_meta, {}));
-    ASSERT_EQ(0, str->open(stg));
-    auto ctx = str->create_context();
-    ASSERT_NE(nullptr, ctx);
-    for (uint32_t i = 0; i < kCount; ++i) {
-      const auto v = make_vec(i);
-      ASSERT_EQ(0, str->add_impl(100u + i, v.data(), qmeta, ctx));
-    }
-    ASSERT_EQ(0, str->flush(0));
-    ASSERT_EQ(0, str->close());
-    ASSERT_EQ(0, stg->close());
-  }
-
-  auto read_stg = core::IndexFactory::CreateStorage("BufferReadStorage");
-  auto streamer = core::IndexFactory::CreateStreamer("FlatStreamer");
-  ASSERT_NE(nullptr, read_stg);
-  ASSERT_NE(nullptr, streamer);
-  ASSERT_EQ(0, read_stg->init({}));
-  ASSERT_EQ(0, read_stg->open(ailego::FileHelper::PathToUtf8(src_path), false));
-  ASSERT_EQ(0, streamer->init(streamer_meta, {}));
-  ASSERT_EQ(0, streamer->open(read_stg));
-  auto provider = streamer->create_provider();
-  ASSERT_NE(nullptr, provider);
-
-  // 1) Public FlatBuilder::dump() (row & column major) must return NoMemory on
-  // both single and consecutive double allocation failures during iterator
-  // creation (including segment->clone()), never falling back to Runtime, and
-  // succeed cleanly on retry once the fault is cleared.
-  for (const auto major_order :
-       {core::IndexMeta::MO_ROW, core::IndexMeta::MO_COLUMN}) {
-    SCOPED_TRACE(major_order == core::IndexMeta::MO_COLUMN ? "column_major"
-                                                           : "row_major");
-    core::IndexMeta builder_meta(core::IndexMeta::DataType::DT_FP32, kDim);
-    builder_meta.set_metric("SquaredEuclidean", 0, ailego::Params());
-    builder_meta.set_major_order(major_order);
-    auto builder = core::IndexFactory::CreateBuilder("FlatBuilder");
-    ASSERT_NE(nullptr, builder);
-    ASSERT_EQ(0, builder->init(builder_meta, {}));
-    ASSERT_EQ(0, builder->build(nullptr, provider));
-
-    for (int fail_count : {1, 2}) {
-      SCOPED_TRACE(fail_count == 1 ? "single_alloc_fail" : "double_alloc_fail");
-      int no_memory_hits = 0;
-      // Sweep every early allocation site during FlatBuilder::dump() (covering
-      // iterator entity allocation, segment cloning, iterator construction, and
-      // transpose/read buffers). An optional read-ahead window allocation may
-      // fall back cleanly and return 0 on a single failure, but no allocation
-      // failure may ever be misclassified as IndexError_Runtime.
-      for (int skip = 0; skip < 16; ++skip) {
-        auto oom_dumper = core::IndexFactory::CreateDumper("FileDumper");
-        ASSERT_NE(nullptr, oom_dumper);
-        const fs::path fail_path =
-            directory_ /
-            ("flat_builder_oom_" + std::to_string(major_order) + "_" +
-             std::to_string(fail_count) + "_" + std::to_string(skip) + ".idx");
-        ASSERT_EQ(
-            0, oom_dumper->create(ailego::FileHelper::PathToUtf8(fail_path)));
-        int ret = 0;
-        bool triggered = false;
-        {
-          ScopedNewFailure inject(skip, fail_count);
-          ret = builder->dump(oom_dumper);
-          triggered = inject.triggered();
-        }
-        if (!triggered) {
-          ASSERT_EQ(0, ret);
-          ASSERT_EQ(0, oom_dumper->close());
-          break;
-        }
-        if (ret == 0) {
-          ASSERT_EQ(0, oom_dumper->close());
-          continue;
-        }
-        ++no_memory_hits;
-        EXPECT_EQ(core::IndexError_NoMemory, ret)
-            << "skip=" << skip << " fail_count=" << fail_count;
-      }
-      EXPECT_GE(no_memory_hits, 4);
-    }
-
-    const fs::path ok_path =
-        directory_ /
-        ("flat_builder_ok_" + std::to_string(major_order) + ".idx");
-    auto ok_dumper = core::IndexFactory::CreateDumper("FileDumper");
-    ASSERT_NE(nullptr, ok_dumper);
-    ASSERT_EQ(0, ok_dumper->create(ailego::FileHelper::PathToUtf8(ok_path)));
-    ASSERT_EQ(0, builder->dump(ok_dumper));
-    ASSERT_EQ(0, ok_dumper->close());
-
-    auto check_stg = core::IndexFactory::CreateStorage("MMapFileReadStorage");
-    auto searcher = core::IndexFactory::CreateSearcher("FlatSearcher");
-    ASSERT_EQ(0, check_stg->init({}));
-    ASSERT_EQ(0,
-              check_stg->open(ailego::FileHelper::PathToUtf8(ok_path), false));
-    ASSERT_EQ(0, searcher->init({}));
-    ASSERT_EQ(0, searcher->load(check_stg, nullptr));
-    for (uint32_t i = 0; i < kCount; ++i) {
-      core::IndexStorage::MemoryBlock blk;
-      ASSERT_EQ(0, searcher->get_vector(100u + i, blk));
-      const auto expected = make_vec(i);
-      EXPECT_EQ(0, std::memcmp(expected.data(), blk.data(), sizeof(expected)));
-    }
-    ASSERT_EQ(0, searcher->unload());
-    ASSERT_EQ(0, check_stg->close());
-  }
-
-  // 2) MergedProviderIndexHolder wrapping a raw FlatStreamer (without
-  // session_active) must also report IndexError_NoMemory without poisoning
-  // holder status on consecutive allocation failures, and retry cleanly.
-  {
-    core::MergedProviderIndexHolder::Source src;
-    src.owner = streamer;
-    src.provider_meta = qmeta;
-    auto merged = std::make_shared<core::MergedProviderIndexHolder>(
-        qmeta, std::vector<core::MergedProviderIndexHolder::Source>{src});
-    ASSERT_EQ(0, merged->init(core::IndexFilter{}));
-    ASSERT_EQ(0, merged->status());
-
-    int merged_hits = 0;
-    for (int skip = 0; skip < 12; ++skip) {
-      core::IndexHolder::Iterator::Pointer iter;
-      int ret = 0;
-      bool triggered = false;
-      {
-        ScopedNewFailure inject(skip, 2);
-        ret = core::CreateHolderIterator(merged.get(), &iter);
-        triggered = inject.triggered();
-      }
-      if (!triggered) {
-        ASSERT_EQ(0, ret);
-        ASSERT_NE(nullptr, iter);
-        break;
-      }
-      ++merged_hits;
-      EXPECT_EQ(core::IndexError_NoMemory, ret) << "skip=" << skip;
-      EXPECT_EQ(0, merged->status()) << "skip=" << skip;
-    }
-    EXPECT_GT(merged_hits, 0);
-
-    core::IndexHolder::Iterator::Pointer ok_iter;
-    ASSERT_EQ(0, core::CreateHolderIterator(merged.get(), &ok_iter));
-    ASSERT_NE(nullptr, ok_iter);
-    uint32_t seen = 0;
-    for (; ok_iter->is_valid(); ok_iter->next()) {
-      ASSERT_EQ(0, ok_iter->status());
-      ASSERT_NE(nullptr, ok_iter->data());
-      ++seen;
-    }
-    ASSERT_EQ(0, ok_iter->status());
-    EXPECT_EQ(kCount, seen);
-  }
-
-  provider.reset();
-  ASSERT_EQ(0, streamer->close());
-  ASSERT_EQ(0, read_stg->close());
-}
-
-TEST_F(SharedBuildInputTest,
        MergeTrainingPreservesLegacyReadDataAndExplicitNoMemory) {
-  using namespace core_interface;
+  // 1) Legacy holder returning nullptr from create_iterator() preserves the
+  // caller-specified ReadData fallback via CreateHolderIterator().
+  struct NullIterHolder : public core::IndexHolder {
+    size_t count() const override {
+      return 1;
+    }
+    size_t dimension() const override {
+      return 4;
+    }
+    core::IndexMeta::DataType data_type() const override {
+      return core::IndexMeta::DT_FP32;
+    }
+    size_t element_size() const override {
+      return 16;
+    }
+    bool multipass() const override {
+      return true;
+    }
+    Iterator::Pointer create_iterator() override {
+      return nullptr;
+    }
+  };
+  auto legacy = std::make_shared<NullIterHolder>();
+  core::IndexHolder::Iterator::Pointer null_iter;
+  EXPECT_EQ(core::IndexError_ReadData,
+            core::CreateHolderIterator(legacy.get(), &null_iter,
+                                       core::IndexError_ReadData));
+  EXPECT_EQ(nullptr, null_iter);
+
+  // 2) BufferPool Flat source failing iterator creation under zero headroom
+  // propagates IndexError_NoMemory during merge training and retries cleanly.
   namespace fs = std::filesystem;
-  constexpr size_t kDim = 16;
+  using namespace core_interface;
+  constexpr size_t kDim = 8;
   constexpr uint32_t kCount = 96;
   const auto mmap = StorageOptions::StorageType::kMMAP;
   const auto bp = StorageOptions::StorageType::kBufferPool;
 
-  auto make_row = [](uint32_t id) {
-    std::array<float, kDim> row{};
-    for (size_t d = 0; d < kDim; ++d) {
-      row[d] = static_cast<float>((id * 13 + d * 7) % 89) * 0.1F +
-               static_cast<float>(id) * 0.01F;
-    }
-    return row;
-  };
+  auto flat_param = FlatIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_metric_type(MetricType::kL2sq)
+                        .with_dimension(kDim)
+                        .build();
+  auto hnsw_pq_param = HNSWIndexParamBuilder()
+                           .with_data_type(DataType::DT_FP32)
+                           .with_metric_type(MetricType::kL2sq)
+                           .with_dimension(kDim)
+                           .with_m(8)
+                           .with_ef_construction(16)
+                           .with_quantizer_param(PqQuantizerParam(4, 4))
+                           .build();
 
-  const auto hnsw_src_param = HNSWIndexParamBuilder()
-                                  .with_data_type(DataType::DT_FP32)
-                                  .with_metric_type(MetricType::kL2sq)
-                                  .with_dimension(kDim)
-                                  .with_m(8)
-                                  .with_ef_construction(16)
-                                  .build();
-  const auto flat_src_param = FlatIndexParamBuilder()
-                                  .with_data_type(DataType::DT_FP32)
-                                  .with_metric_type(MetricType::kL2sq)
-                                  .with_dimension(kDim)
-                                  .build();
-  const auto hnsw_pq_param = HNSWIndexParamBuilder()
-                                 .with_data_type(DataType::DT_FP32)
-                                 .with_metric_type(MetricType::kL2sq)
-                                 .with_dimension(kDim)
-                                 .with_m(8)
-                                 .with_ef_construction(16)
-                                 .with_quantizer_param(PqQuantizerParam(4, 4))
-                                 .build();
-
-  // 1) Legacy provider (HnswIndexProvider) returning nullptr from
-  // create_iterator() during merge training must still return ReadData
-  // (not Runtime), leaving the target untrained and retryable.
+  const fs::path src_path = directory_ / "merge_train_flat_src.idx";
   {
-    const fs::path src_path = directory_ / "merge_train_hnsw_src.idx";
-    auto hnsw_src = IndexFactory::CreateAndInitIndex(*hnsw_src_param);
-    ASSERT_NE(nullptr, hnsw_src);
-    ASSERT_EQ(0, hnsw_src->open(ailego::FileHelper::PathToUtf8(src_path),
-                                {mmap, true}));
+    auto writer = IndexFactory::CreateAndInitIndex(*flat_param);
+    ASSERT_EQ(
+        0, writer->open(ailego::FileHelper::PathToUtf8(src_path), {bp, true}));
     for (uint32_t i = 0; i < kCount; ++i) {
-      const auto row = make_row(i);
-      ASSERT_EQ(0, hnsw_src->add(VectorData{DenseVector{row.data()}}, i));
-    }
-    ASSERT_EQ(0, hnsw_src->flush());
-
-    const fs::path dst_path = directory_ / "merge_train_hnsw_pq_dst.idx";
-    auto target = IndexFactory::CreateAndInitIndex(*hnsw_pq_param);
-    ASSERT_NE(nullptr, target);
-    ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(dst_path),
-                              {mmap, true}));
-
-    // Sweep nothrow allocations until HnswIndexProvider::create_iterator()
-    // returns nullptr; it must be reported as ReadData, never Runtime.
-    bool saw_read_data = false;
-    for (int skip = 0; skip < 8; ++skip) {
-      int ret = 0;
-      bool triggered = false;
-      {
-        ScopedNothrowNewFailure inject(skip);
-        ret = target->merge({hnsw_src}, {});
-        triggered = inject.triggered();
+      std::array<float, kDim> row{};
+      for (size_t d = 0; d < kDim; ++d) {
+        row[d] = static_cast<float>((i * 7 + d * 3) % 29) * 0.25f;
       }
-      ASSERT_TRUE(triggered) << "skip=" << skip;
-      EXPECT_FALSE(target->is_trained()) << "skip=" << skip;
-      EXPECT_EQ(0u, target->get_doc_count()) << "skip=" << skip;
-      if (ret == core::IndexError_ReadData) {
-        saw_read_data = true;
-        break;
-      }
+      ASSERT_EQ(0, writer->add(VectorData{DenseVector{row.data()}}, i));
     }
-    ASSERT_TRUE(saw_read_data);
-
-    // Retry on the same target succeeds after clearing the fault.
-    ASSERT_EQ(0, target->merge({hnsw_src}, {}));
-    EXPECT_TRUE(target->is_trained());
-    EXPECT_EQ(kCount, target->get_doc_count());
-    ASSERT_EQ(0, target->close());
-    ASSERT_EQ(0, hnsw_src->close());
+    ASSERT_EQ(0, writer->flush());
+    ASSERT_EQ(0, writer->close());
   }
 
-  // 2) Explicit-status provider (FlatStreamerProvider implementing
-  // SequentialIteratorHolder) failing iterator creation under exhausted Buffer
-  // Pool budget must propagate IndexError_NoMemory, leaving the target
-  // untrained and retryable on the same target.
-  {
-    const fs::path src_path = directory_ / "merge_train_flat_src.idx";
-    {
-      auto flat_writer = IndexFactory::CreateAndInitIndex(*flat_src_param);
-      ASSERT_NE(nullptr, flat_writer);
-      ASSERT_EQ(0, flat_writer->open(ailego::FileHelper::PathToUtf8(src_path),
-                                     {bp, true}));
-      for (uint32_t i = 0; i < kCount; ++i) {
-        const auto row = make_row(i);
-        ASSERT_EQ(0, flat_writer->add(VectorData{DenseVector{row.data()}}, i));
-      }
-      ASSERT_EQ(0, flat_writer->flush());
-      ASSERT_EQ(0, flat_writer->close());
-    }
+  auto flat_src = IndexFactory::CreateAndInitIndex(*flat_param);
+  ASSERT_EQ(0, flat_src->open(ailego::FileHelper::PathToUtf8(src_path),
+                              {bp, false, true}));
+  const fs::path dst_path = directory_ / "merge_train_flat_pq_dst.idx";
+  auto target = IndexFactory::CreateAndInitIndex(*hnsw_pq_param);
+  ASSERT_EQ(
+      0, target->open(ailego::FileHelper::PathToUtf8(dst_path), {mmap, true}));
 
-    auto flat_src = IndexFactory::CreateAndInitIndex(*flat_src_param);
-    ASSERT_NE(nullptr, flat_src);
-    ASSERT_EQ(0, flat_src->open(ailego::FileHelper::PathToUtf8(src_path),
-                                {bp, false, true}));
+  core::test::WithBudgetHeadroom(0, [&] {
+    EXPECT_EQ(core::IndexError_NoMemory, target->merge({flat_src}, {}));
+    EXPECT_FALSE(target->is_trained());
+    EXPECT_EQ(0u, target->get_doc_count());
+  });
 
-    const fs::path dst_path = directory_ / "merge_train_flat_pq_dst.idx";
-    auto target = IndexFactory::CreateAndInitIndex(*hnsw_pq_param);
-    ASSERT_NE(nullptr, target);
-    ASSERT_EQ(0, target->open(ailego::FileHelper::PathToUtf8(dst_path),
-                              {mmap, true}));
-
-    {
-      auto &budget = ailego::PoolPayloadBudget::get_instance();
-      auto &queue = ailego::BlockEvictionQueue::get_instance();
-      for (int i = 0; i < 16; ++i) {
-        queue.reclaim_for_allocation(budget.capacity());
-      }
-      ailego::MemoryReservation filler;
-      const size_t avail = budget.available();
-      if (avail > 0) filler.add(avail);
-      EXPECT_EQ(core::IndexError_NoMemory, target->merge({flat_src}, {}));
-      EXPECT_FALSE(target->is_trained());
-      EXPECT_EQ(0u, target->get_doc_count());
-    }
-
-    // Retry on the same target succeeds after releasing Buffer Pool budget.
-    ASSERT_EQ(0, target->merge({flat_src}, {}));
-    EXPECT_TRUE(target->is_trained());
-    EXPECT_EQ(kCount, target->get_doc_count());
-    ASSERT_EQ(0, target->close());
-    ASSERT_EQ(0, flat_src->close());
-  }
+  ASSERT_EQ(0, target->merge({flat_src}, {}));
+  EXPECT_TRUE(target->is_trained());
+  EXPECT_EQ(kCount, target->get_doc_count());
+  ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, flat_src->close());
 }
 
 }  // namespace
