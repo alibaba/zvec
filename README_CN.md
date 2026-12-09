@@ -59,36 +59,29 @@
 
 ## 📦 安装
 
-### 🧰 官方 SDK
+Zvec 提供多语言 SDK，分为 Zvec 团队官方维护与社区维护：
 
-Zvec 提供多语言官方 SDK：
-
-| SDK | 安装 / 依赖 | 源码 |
-| --- | --- | --- |
-| [Python](https://pypi.org/project/zvec/) | `pip install zvec` | [源码](https://github.com/alibaba/zvec/tree/main/python/zvec) |
-| [Node.js](https://www.npmjs.com/package/@zvec/zvec) | `npm install @zvec/zvec` | [源码](https://github.com/zvec-ai/zvec-node) |
-| [Go](https://pkg.go.dev/github.com/zvec-ai/zvec-go) | [安装指南](https://github.com/zvec-ai/zvec-go/blob/main/README_CN.md#安装) | [源码](https://github.com/zvec-ai/zvec-go) |
-| [Rust](https://crates.io/crates/zvec-rust) | `cargo add zvec-rust` | [源码](https://github.com/zvec-ai/zvec-rust) |
-| [Java](https://central.sonatype.com/artifact/org.zvec/zvec-java) | `org.zvec:zvec-java`（Maven） | [源码](https://github.com/zvec-ai/zvec-java) |
-| [Dart / Flutter](https://pub.dev/packages/zvec) | `flutter pub add zvec` | [源码](https://github.com/zvec-ai/zvec-dart) |
+| 语言 / SDK | 安装 / 依赖 | 源码 | 维护方 |
+| --- | --- | --- | --- |
+| [Python](https://pypi.org/project/zvec/) | `pip install zvec` | [python/zvec](https://github.com/alibaba/zvec/tree/main/python/zvec) | Zvec 团队 |
+| [Node.js](https://www.npmjs.com/package/@zvec/zvec) | `npm install @zvec/zvec` | [zvec-node](https://github.com/zvec-ai/zvec-node) | Zvec 团队 |
+| [Go](https://pkg.go.dev/github.com/zvec-ai/zvec-go) | [安装指南](https://github.com/zvec-ai/zvec-go/blob/main/README_CN.md#安装) | [zvec-go](https://github.com/zvec-ai/zvec-go) | Zvec 团队 |
+| [Rust](https://crates.io/crates/zvec-rust) | `cargo add zvec-rust` | [zvec-rust](https://github.com/zvec-ai/zvec-rust) | Zvec 团队 |
+| [Java](https://central.sonatype.com/artifact/org.zvec/zvec-java) | `org.zvec:zvec-java`（Maven） | [zvec-java](https://github.com/zvec-ai/zvec-java) | Zvec 团队 |
+| [Dart / Flutter](https://pub.dev/packages/zvec) | `flutter pub add zvec` | [zvec-dart](https://github.com/zvec-ai/zvec-dart) | Zvec 团队 |
+| [.NET / C#](https://www.nuget.org/packages/Zvec)<br>`Zvec` | `dotnet add package Zvec` | [zvec-dotnet](https://github.com/thebitbrine/zvec-dotnet) | 社区 · [@thebitbrine](https://github.com/thebitbrine) |
+| [.NET / C#](https://www.nuget.org/packages/ZVec.NET)<br>`ZVec.NET` | `dotnet add package ZVec.NET --prerelease` | [AdamSystems.ZVec.NET](https://github.com/ahmedSamir50/AdamSystems.ZVec.NET) | 社区 · [@ahmedSamir50](https://github.com/ahmedSamir50) |
+| [Elixir](https://hex.pm/packages/zvex)<br>`zvex` | `{:zvex, "~> 0.4"}` | [zvex](https://github.com/edlontech/zvex) | 社区 · [@ycastorium](https://github.com/ycastorium) |
 
 Python 需 64 位 Python 3.10–3.14；Java 需 Java 8+。
+
+社区 SDK 由各项目独立维护和支持，升级前请查看对应仓库的发布说明。
+
+想为其他语言做绑定？可以从 C API（[`src/include/zvec/c_api.h`](src/include/zvec/c_api.h)）入手。Zvec 不再在官方仓库中托管各语言绑定，不过欢迎提 issue，我们会把你的项目收录到这里。
 
 想搜索代码或文档？试试 **[zvec-grep](https://github.com/zvec-ai/zvec-grep)**（`zg`）— 本地优先的搜索 CLI，统一 ripgrep、BM25 与向量检索，为人类与 AI Agent 而设计。
 
 想要图形界面？试试 **[Zvec Studio](https://github.com/zvec-ai/zvec-studio)**，零代码浏览数据与调试查询。
-
-### 🧩 社区 SDK
-
-社区成员为尚无官方 SDK 的语言维护了绑定。它们是独立的第三方项目：并非由 Zvec 团队构建、评审或提供支持，且各自跟随特定的 Zvec 版本，升级前请先查看对应仓库说明。
-
-| 语言 | 安装 | 源码 | 维护者 |
-| --- | --- | --- | --- |
-| .NET / C# | [`Zvec`](https://www.nuget.org/packages/Zvec) — `dotnet add package Zvec` | [thebitbrine/zvec-dotnet](https://github.com/thebitbrine/zvec-dotnet) | [@thebitbrine](https://github.com/thebitbrine) |
-| .NET / C# | [`ZVec.NET`](https://www.nuget.org/packages/ZVec.NET) — `dotnet add package ZVec.NET` | [ahmedSamir50/AdamSystems.ZVec.NET](https://github.com/ahmedSamir50/AdamSystems.ZVec.NET) | [@ahmedSamir50](https://github.com/ahmedSamir50) |
-| Elixir | [`zvex`](https://hex.pm/packages/zvex) — `{:zvex, "~> 0.4"}` | [edlontech/zvex](https://github.com/edlontech/zvex) | [@ycastorium](https://github.com/ycastorium) |
-
-想为其他语言做绑定？可以从 C API（[`src/include/zvec/c_api.h`](src/include/zvec/c_api.h)）入手。Zvec 不再在官方仓库中托管各语言绑定，不过欢迎提 issue，我们会把你的项目收录到这里。
 
 ### ✅ 全平台支持
 
