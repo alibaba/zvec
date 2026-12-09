@@ -452,8 +452,9 @@ class BufferStorage : public IndexStorage {
               });
         } else {
           auto arena = allocate_arena();
+          void *data = arena->data();
           copy = ReusableReadScratch::SliceArena::make_unpooled(
-              arena->data(), copy_bytes, std::move(arena));
+              data, copy_bytes, std::move(arena));
         }
         size_t copy_page = 0;
         for (size_t i = 0; i < count; ++i) {
