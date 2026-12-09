@@ -614,14 +614,6 @@ int Index::init(const BaseIndexParam &param) {
   return 0;
 }
 
-
-namespace testing {
-int &open_session_alloc_failures() {
-  thread_local int remaining = 0;
-  return remaining;
-}
-}  // namespace testing
-
 int Index::open(const std::string &file_path, StorageOptions storage_options) {
   if (storage_options.read_only && storage_options.create_new) {
     LOG_ERROR("Cannot create storage for a read-only index");
@@ -875,11 +867,6 @@ Index::~Index() = default;
 int Index::allocate_open_session(
     std::shared_ptr<std::atomic<bool>> *out) noexcept {
   if (!out) return core::IndexError_InvalidArgument;
-  int &remaining = testing::open_session_alloc_failures();
-  if (remaining > 0) {
-    --remaining;
-    return core::IndexError_NoMemory;
-  }
   try {
     *out = std::make_shared<std::atomic<bool>>(true);
     return 0;
