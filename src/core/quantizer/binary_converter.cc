@@ -17,6 +17,7 @@
 #include <core/quantizer/quantizer_params.h>
 #include <zvec/core/framework/index_factory.h>
 #include "utility/budgeted_input_policy.h"
+#include "utility/ordinal_access_holder.h"
 
 namespace zvec {
 namespace core {
@@ -24,6 +25,7 @@ namespace core {
 /*! Binary Quantizer Converter Holder
  */
 class BinaryConverterHolder : public IndexHolder,
+                              public SequentialIteratorHolder,
                               public virtual BudgetedInputPolicy {
  public:
   /*! Holder Iterator
@@ -135,6 +137,20 @@ class BinaryConverterHolder : public IndexHolder,
                ? IndexHolder::Iterator::Pointer(
                      new BinaryConverterHolder::Iterator(this, std::move(iter)))
                : IndexHolder::Iterator::Pointer();
+  }
+
+  int create_sequential_iterator(IndexHolder::Iterator::Pointer *out) override {
+    if (!out) return IndexError_InvalidArgument;
+    IndexHolder::Iterator::Pointer iter;
+    const int ret = CreateHolderIterator(front_.get(), &iter);
+    if (ret != 0) return ret;
+    try {
+      *out = std::make_unique<BinaryConverterHolder::Iterator>(this,
+                                                               std::move(iter));
+      return 0;
+    } catch (const std::bad_alloc &) {
+      return IndexError_NoMemory;
+    }
   }
 
  private:

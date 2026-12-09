@@ -15,6 +15,7 @@
 #include "flat_builder.h"
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include "utility/budgeted_input_policy.h"
+#include "utility/ordinal_access_holder.h"
 #include "flat_utility.h"
 
 namespace zvec {
@@ -219,11 +220,13 @@ template <size_t BATCH_SIZE>
 template <typename T>
 int FlatBuilder<BATCH_SIZE>::write_column_index(IndexDumper *dumper,
                                                 std::vector<uint64_t> *keys) {
-  auto iter = holder_->create_iterator();
-  if (!iter) {
+  IndexHolder::Iterator::Pointer iter;
+  if (const int iter_ret = CreateHolderIterator(holder_.get(), &iter);
+      iter_ret != 0) {
     LOG_ERROR("Failed to create iterator of holder");
-    return IndexError_Runtime;
+    return iter_ret;
   }
+  if (iter->status() != 0) return iter->status();
 
   // Write features
   size_t element_size = holder_->element_size();
@@ -286,11 +289,13 @@ int FlatBuilder<BATCH_SIZE>::write_column_index(IndexDumper *dumper,
 template <size_t BATCH_SIZE>
 int FlatBuilder<BATCH_SIZE>::write_row_index(IndexDumper *dumper,
                                              std::vector<uint64_t> *keys) {
-  auto iter = holder_->create_iterator();
-  if (!iter) {
+  IndexHolder::Iterator::Pointer iter;
+  if (const int iter_ret = CreateHolderIterator(holder_.get(), &iter);
+      iter_ret != 0) {
     LOG_ERROR("Failed to create iterator of holder");
-    return IndexError_Runtime;
+    return iter_ret;
   }
+  if (iter->status() != 0) return iter->status();
 
   // Write features
   size_t element_size = holder_->element_size();

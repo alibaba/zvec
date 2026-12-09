@@ -21,6 +21,7 @@
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/turbo/turbo.h>
 #include "utility/budgeted_input_policy.h"
+#include "utility/ordinal_access_holder.h"
 
 namespace zvec {
 namespace core {
@@ -44,7 +45,9 @@ turbo::ConvertFunc ResolveRawUint8ConvertFunc() {
 
 }  // namespace
 
-class RawUint8Holder : public IndexHolder, public virtual BudgetedInputPolicy {
+class RawUint8Holder : public IndexHolder,
+                       public SequentialIteratorHolder,
+                       public virtual BudgetedInputPolicy {
  public:
   class Iterator : public IndexHolder::Iterator {
    public:
@@ -128,6 +131,19 @@ class RawUint8Holder : public IndexHolder, public virtual BudgetedInputPolicy {
     auto iterator = front_->create_iterator();
     return iterator ? std::make_unique<Iterator>(this, std::move(iterator))
                     : nullptr;
+  }
+
+  int create_sequential_iterator(IndexHolder::Iterator::Pointer *out) override {
+    if (!out) return IndexError_InvalidArgument;
+    IndexHolder::Iterator::Pointer iterator;
+    const int ret = CreateHolderIterator(front_.get(), &iterator);
+    if (ret != 0) return ret;
+    try {
+      *out = std::make_unique<Iterator>(this, std::move(iterator));
+      return 0;
+    } catch (const std::bad_alloc &) {
+      return IndexError_NoMemory;
+    }
   }
 
  private:

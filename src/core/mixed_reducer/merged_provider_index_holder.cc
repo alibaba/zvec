@@ -2404,19 +2404,24 @@ int MergedProviderIndexHolder::create_source_iterator(
   }
 
   IndexProvider::Iterator::Pointer iter;
+  int iter_ret = 0;
   try {
-    iter = provider->create_iterator();
+    iter_ret = CreateHolderIterator(provider.get(), &iter);
   } catch (const std::bad_alloc &) {
     return IndexError_NoMemory;
   }
-  if (!iter) {
+  if (iter_ret != 0) {
     if (!source_session_active(source_index)) {
       LOG_ERROR("Source index session is no longer active, source=%zu",
                 source_index);
       this->set_status(IndexError_NoReady);
       return IndexError_NoReady;
     }
-    if (sources_[source_index].session_active) {
+    if (iter_ret == IndexError_NoMemory) {
+      return IndexError_NoMemory;
+    }
+    if (sources_[source_index].session_active &&
+        iter_ret == IndexError_Runtime) {
       // Same compatibility rule as acquire_provider(): an active owning Index
       // session treats a null iterator (e.g. new (std::nothrow) OOM) as
       // retryable without poisoning holder status_.
@@ -2424,7 +2429,7 @@ int MergedProviderIndexHolder::create_source_iterator(
     }
     LOG_ERROR("Failed to create source provider iterator, source=%zu",
               source_index);
-    this->set_status(IndexError_Runtime);
+    this->set_status(iter_ret);
     return status();
   }
 

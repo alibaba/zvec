@@ -28,6 +28,7 @@
 #include <zvec/core/interface/index.h>
 #include "indexes/buffered_input.h"
 #include "mixed_reducer/mixed_reducer_params.h"
+#include "utility/ordinal_access_holder.h"
 #include "utility/utility_params.h"
 
 namespace zvec::core_interface {
@@ -99,9 +100,10 @@ class MergeSourceIndexHolder final : public core::IndexHolder {
         source_iter_.reset();
         if (source_index_ >= owner_->sources_.size()) return;
         source_ = &owner_->sources_[source_index_++];
-        source_iter_ = source_->holder->create_iterator();
-        if (!source_iter_) {
-          owner_->error_ = core::IndexError_ReadData;
+        const int iter_ret =
+            core::CreateHolderIterator(source_->holder.get(), &source_iter_);
+        if (iter_ret != 0) {
+          owner_->error_ = iter_ret;
           return;
         }
       }

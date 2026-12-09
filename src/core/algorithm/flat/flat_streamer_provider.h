@@ -15,6 +15,7 @@
 #pragma once
 
 #include "utility/budgeted_input_policy.h"
+#include "utility/ordinal_access_holder.h"
 #include "utility/stable_vector_holder.h"
 #include "flat_distance_matrix.h"
 #include "flat_searcher.h"
@@ -29,6 +30,7 @@ namespace core {
 
 template <size_t BATCH_SIZE>
 class FlatStreamerProvider : public StorageBackedIndexProvider,
+                             public SequentialIteratorHolder,
                              public StableVectorHolder {
  public:
   //! Constructor
@@ -42,6 +44,18 @@ class FlatStreamerProvider : public StorageBackedIndexProvider,
   //! Create a new iterator
   IndexProvider::Iterator::Pointer create_iterator() override {
     return owner_->is_open() ? owner_->entity().creater_iterator() : nullptr;
+  }
+
+  int create_sequential_iterator(IndexHolder::Iterator::Pointer *iter) override
+      try {
+    if (!iter) return IndexError_InvalidArgument;
+    if (!owner_->is_open()) return IndexError_NoReady;
+    auto candidate = owner_->entity().create_iterator_or_throw();
+    if (!candidate) return IndexError_Runtime;
+    *iter = std::move(candidate);
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
   }
 
   int retain_stable_data(std::shared_ptr<const void> *lifetime) override {

@@ -18,6 +18,7 @@
 #include <limits>
 #include <new>
 #include <zvec/core/framework/index_framework.h>
+#include "utility/ordinal_access_holder.h"
 #include "utility/stable_vector_holder.h"
 #include "hnsw_build_dumper.h"
 #include "hnsw_streamer.h"
@@ -58,8 +59,11 @@ int HnswBulkBuilder::prepare(const IndexFilter &filter) {
     if (provider->count() > std::numeric_limits<uint32_t>::max() - base) {
       return IndexError_Overflow;
     }
-    auto iter = provider->create_iterator();
-    if (!iter) return IndexError_Runtime;
+    IndexHolder::Iterator::Pointer iter;
+    if (const int iter_ret = CreateHolderIterator(provider.get(), &iter);
+        iter_ret != 0) {
+      return iter_ret;
+    }
     for (; iter->is_valid(); iter->next()) {
       const uint64_t key = iter->key();
       if (iter->status() != 0) return iter->status();

@@ -21,6 +21,7 @@
 #include <zvec/ailego/buffer/budgeted_allocator.h>
 #include "utility/budgeted_input_policy.h"
 #include "utility/legacy_read_buffer.h"
+#include "utility/ordinal_access_holder.h"
 #include "flat_distance_matrix.h"
 #include "flat_searcher.h"
 #include "flat_utility.h"
@@ -31,7 +32,8 @@ namespace core {
 /*! Brute Force Searcher Provider
  */
 template <size_t BATCH_SIZE>
-class FlatSearcherProvider : public StorageBackedIndexProvider {
+class FlatSearcherProvider : public StorageBackedIndexProvider,
+                             public SequentialIteratorHolder {
  public:
   //! Constructor
   FlatSearcherProvider(const FlatSearcher<BATCH_SIZE> *owner,
@@ -49,6 +51,16 @@ class FlatSearcherProvider : public StorageBackedIndexProvider {
     if (magic_ != owner_->magic()) return nullptr;
     return IndexProvider::Iterator::Pointer(
         new (std::nothrow) Iterator(owner_, features_segment_));
+  }
+
+  int create_sequential_iterator(IndexHolder::Iterator::Pointer *iter) override
+      try {
+    if (!iter) return IndexError_InvalidArgument;
+    if (magic_ != owner_->magic()) return IndexError_NoReady;
+    *iter = std::make_unique<Iterator>(owner_, features_segment_);
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
   }
 
   //! Retrieve count of vectors
