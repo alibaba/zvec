@@ -151,6 +151,8 @@ int MixedStreamerReducer::init(const ailego::Params &params) {
 int MixedStreamerReducer::cleanup() {
   streamers_.clear();
   source_streamers_reformers_.clear();
+  source_streamers_quantizers_.clear();
+  source_streamers_sessions_.clear();
   merged_holder_.reset();
   if (target_streamer_) {
     target_streamer_->cleanup();
