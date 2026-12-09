@@ -100,8 +100,8 @@ class MergeSourceIndexHolder final : public core::IndexHolder {
         source_iter_.reset();
         if (source_index_ >= owner_->sources_.size()) return;
         source_ = &owner_->sources_[source_index_++];
-        const int iter_ret =
-            core::CreateHolderIterator(source_->holder.get(), &source_iter_);
+        const int iter_ret = core::CreateHolderIterator(
+            source_->holder.get(), &source_iter_, core::IndexError_ReadData);
         if (iter_ret != 0) {
           owner_->error_ = iter_ret;
           return;

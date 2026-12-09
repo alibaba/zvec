@@ -70,20 +70,21 @@ class OrdinalAccessHolder : public SequentialIteratorHolder {
 };
 
 inline int CreateHolderIterator(IndexHolder *holder,
-                                IndexHolder::Iterator::Pointer *out) {
+                                IndexHolder::Iterator::Pointer *out,
+                                int null_error = IndexError_Runtime) {
   if (!holder || !out) return IndexError_InvalidArgument;
   if (auto *sequential = dynamic_cast<SequentialIteratorHolder *>(holder)) {
     IndexHolder::Iterator::Pointer candidate;
     const int ret = sequential->create_sequential_iterator(&candidate);
     if (ret != IndexError_NotImplemented) {
       if (ret != 0) return ret;
-      if (!candidate) return IndexError_Runtime;
+      if (!candidate) return null_error;
       *out = std::move(candidate);
       return 0;
     }
   }
   auto candidate = holder->create_iterator();
-  if (!candidate) return IndexError_Runtime;
+  if (!candidate) return null_error;
   *out = std::move(candidate);
   return 0;
 }
