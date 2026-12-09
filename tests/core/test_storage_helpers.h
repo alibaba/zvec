@@ -211,9 +211,34 @@ void WithBudgetHeadroom(size_t headroom, Fn &&fn) {
 // One-shot two-way synchronization latch for deterministic concurrency tests.
 class PauseLatch {
  public:
+  class ReleaseGuard {
+   public:
+    explicit ReleaseGuard(PauseLatch *latch) noexcept : latch_(latch) {}
+    ~ReleaseGuard() {
+      if (latch_) latch_->release();
+    }
+    ReleaseGuard(const ReleaseGuard &) = delete;
+    ReleaseGuard &operator=(const ReleaseGuard &) = delete;
+    ReleaseGuard(ReleaseGuard &&other) noexcept
+        : latch_(std::exchange(other.latch_, nullptr)) {}
+    ReleaseGuard &operator=(ReleaseGuard &&other) noexcept {
+      if (this != &other) {
+        if (latch_) latch_->release();
+        latch_ = std::exchange(other.latch_, nullptr);
+      }
+      return *this;
+    }
+
+   private:
+    PauseLatch *latch_{nullptr};
+  };
+
   PauseLatch()
       : arrived_future_(arrived_.get_future()),
         release_future_(release_.get_future().share()) {}
+  ~PauseLatch() {
+    release();
+  }
 
   void pause_once() {
     if (!entered_.exchange(true, std::memory_order_acq_rel)) {
@@ -228,6 +253,11 @@ class PauseLatch {
     if (!released_.exchange(true, std::memory_order_acq_rel)) {
       release_.set_value();
     }
+  }
+  // Declare after any std::future / std::thread waiting on this latch so
+  // stack unwinding releases the worker before joining/waiting on it.
+  [[nodiscard]] ReleaseGuard release_guard() noexcept {
+    return ReleaseGuard(this);
   }
 
  private:

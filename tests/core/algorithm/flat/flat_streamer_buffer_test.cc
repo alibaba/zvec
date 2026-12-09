@@ -2189,14 +2189,20 @@ TEST_F(FlatStreamerTest, OverwriteExactIdentityNoSlotCollision) {
     ASSERT_EQ(0, streamer->add_with_id_impl(id, vec.data(), qmeta, ctx));
   }
 
-  auto run_paused = [&](bool pause_fetch, auto &&reader_fn, auto &&while_paused) {
+  auto run_paused = [&](bool pause_fetch, auto &&reader_fn,
+                        auto &&while_paused) {
     test::PauseLatch latch;
     if (pause_fetch) {
       storage->set_before_fetch([&] { latch.pause_once(); });
     } else {
       storage->set_before_read([&] { latch.pause_once(); });
     }
+    const auto clear_hooks = ScopeGuard::Make([&] {
+      storage->set_before_read({});
+      storage->set_before_fetch({});
+    });
     auto fut = std::async(std::launch::async, reader_fn);
+    const auto release_guard = latch.release_guard();
     latch.wait_arrived();
     storage->set_before_read({});
     storage->set_before_fetch({});
@@ -2211,7 +2217,9 @@ TEST_F(FlatStreamerTest, OverwriteExactIdentityNoSlotCollision) {
     IndexStorage::MemoryBlock blk;
     ASSERT_EQ(0, run_paused(
                      false,
-                     [&] { return provider->get_vector(kSameOldRowStripe, blk); },
+                     [&] {
+                       return provider->get_vector(kSameOldRowStripe, blk);
+                     },
                      [&] {
                        updated.fill(999.0f);
                        ASSERT_EQ(0, streamer->add_with_id_impl(0, updated.data(),
@@ -3457,21 +3465,54 @@ TEST_F(FlatStreamerTest, BatchGetVectorsBudgetPolicyAndOnDemandOverwriteTracking
     std::vector<uint64_t> pos_keys(kRows);
     std::iota(pos_keys.begin(), pos_keys.end(), uint64_t{0});
 
-    // 3a) Concurrent overwrite of row 0 during count=129 batch read -> Busy.
+    // 3a) Concurrent overwrite of row 0 during count=129 batch read.
     std::array<float, kDim> updated0{};
     updated0.fill(777.0f);
-    test::PauseLatch latch;
-    stg->set_before_read([&] { latch.pause_once(); });
     std::vector<IndexStorage::MemoryBlock> blocks;
-    auto reader = std::async(std::launch::async, [&] {
-      return prov->get_vectors(pos_keys.data(), kRows, blocks);
-    });
-    latch.wait_arrived();
-    stg->set_before_read({});
-    ASSERT_EQ(0, str->add_with_id_impl(0u, updated0.data(), qmeta, ctx));
-    latch.release();
-    EXPECT_EQ(IndexError_Busy, reader.get());
-    EXPECT_TRUE(blocks.empty());
+    auto run_paused_overwrite = [&](int *write_ret, int *read_ret) {
+      test::PauseLatch latch;
+      stg->set_before_read([&] { latch.pause_once(); });
+      const auto clear_read_hook =
+          ScopeGuard::Make([&] { stg->set_before_read({}); });
+      auto reader = std::async(std::launch::async, [&] {
+        return prov->get_vectors(pos_keys.data(), kRows, blocks);
+      });
+      const auto release_guard = latch.release_guard();
+      latch.wait_arrived();
+      stg->set_before_read({});
+      *write_ret = str->add_with_id_impl(0u, updated0.data(), qmeta, ctx);
+      latch.release();
+      ASSERT_EQ(std::future_status::ready,
+                reader.wait_for(std::chrono::seconds(5)));
+      *read_ret = reader.get();
+    };
+
+    // Fault-injected overwrite preparation failure must release the latch and
+    // join the paused reader promptly rather than hanging.
+    {
+      stg->set_before_prepare_write([] { return IndexError_NoMemory; });
+      const auto clear_prep_hook =
+          ScopeGuard::Make([&] { stg->set_before_prepare_write({}); });
+      int write_ret = 0;
+      int read_ret = -1;
+      ASSERT_NO_FATAL_FAILURE(run_paused_overwrite(&write_ret, &read_ret));
+      EXPECT_EQ(IndexError_NoMemory, write_ret);
+      EXPECT_EQ(0, read_ret);
+      ASSERT_EQ(kRows, blocks.size());
+      const auto orig0 = vec_for(0);
+      EXPECT_EQ(0, std::memcmp(orig0.data(), blocks[0].data(), kElemBytes));
+      blocks.clear();
+    }
+
+    // Successful concurrent overwrite during count=129 batch read -> Busy.
+    {
+      int write_ret = -1;
+      int read_ret = 0;
+      ASSERT_NO_FATAL_FAILURE(run_paused_overwrite(&write_ret, &read_ret));
+      ASSERT_EQ(0, write_ret);
+      EXPECT_EQ(IndexError_Busy, read_ret);
+      EXPECT_TRUE(blocks.empty());
+    }
 
     ASSERT_EQ(0, prov->get_vectors(pos_keys.data(), kRows, blocks));
     ASSERT_EQ(kRows, blocks.size());

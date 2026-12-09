@@ -841,22 +841,23 @@ int FlatSearcherContext<BATCH_SIZE>::search_column_nofilter(
     const void *query, const IndexQueryMeta &qmeta) {
   IndexDocumentHeap *heap = &results_[0];
 
-  size_t left_size = features_segment_->data_size();
-  size_t block_size = feature_size_ * BATCH_SIZE;
-  size_t read_offset = 0;
+  const size_t total_size = features_segment_->data_size();
+  const size_t block_size = feature_size_ * BATCH_SIZE;
   size_t feature_index = 0;
   auto matrix = this->owner_->distance_matrix();
 
-  while (left_size >= actual_read_size_) {
+  for (size_t read_offset = 0; read_offset < total_size;) {
+    const size_t chunk_size =
+        std::min<size_t>(actual_read_size_, total_size - read_offset);
     IndexStorage::MemoryBlock data;
-    if (features_segment_->read(read_offset, data, actual_read_size_) !=
-        actual_read_size_) {
-      LOG_ERROR("Failed to read data (%u bytes) from features segment",
-                actual_read_size_);
+    if (features_segment_->read(read_offset, data, chunk_size) != chunk_size) {
+      LOG_ERROR("Failed to read data (%zu bytes) from features segment",
+                chunk_size);
       return IndexError_ReadData;
     }
 
-    for (size_t offset = 0; offset < actual_read_size_; offset += block_size) {
+    const size_t aligned_size = chunk_size / block_size * block_size;
+    for (size_t offset = 0; offset != aligned_size; offset += block_size) {
       matrix.template distance<BATCH_SIZE, 1>(
           (const char *)data.data() + offset, query, qmeta.dimension(),
           scores_);
@@ -865,35 +866,14 @@ int FlatSearcherContext<BATCH_SIZE>::search_column_nofilter(
         heap->emplace(0, scores_[i], feature_index++);
       }
     }
-    read_offset += actual_read_size_;
-    left_size -= actual_read_size_;
-  }
-
-  IndexStorage::MemoryBlock data;
-  if (features_segment_->read(read_offset, data, left_size) != left_size) {
-    LOG_ERROR("Failed to read data (%zu bytes) from features segment",
-              left_size);
-    return IndexError_ReadData;
-  }
-
-  // Process left block features
-  size_t left_size_aligned = left_size / block_size * block_size;
-  for (size_t offset = 0; offset != left_size_aligned; offset += block_size) {
-    matrix.template distance<BATCH_SIZE, 1>((const char *)data.data() + offset,
-                                            query, qmeta.dimension(), scores_);
-
-    for (size_t i = 0; i != BATCH_SIZE; ++i) {
-      heap->emplace(0, scores_[i], feature_index++);
+    for (size_t offset = aligned_size; offset < chunk_size;
+         offset += feature_size_) {
+      float score;
+      matrix.template distance<1>((const char *)data.data() + offset, query,
+                                  qmeta.dimension(), &score);
+      heap->emplace(0, score, feature_index++);
     }
-  }
-
-  // Process left single features
-  for (size_t offset = left_size_aligned; offset < left_size;
-       offset += feature_size_) {
-    float score;
-    matrix.template distance<1>((const char *)data.data() + offset, query,
-                                qmeta.dimension(), &score);
-    heap->emplace(0, score, feature_index++);
+    read_offset += chunk_size;
   }
 
   return finish_result_keys(1);
@@ -904,22 +884,23 @@ int FlatSearcherContext<BATCH_SIZE>::search_column_filter(
     const void *query, const IndexQueryMeta &qmeta) {
   IndexDocumentHeap *heap = &results_[0];
 
-  size_t left_size = features_segment_->data_size();
-  size_t block_size = feature_size_ * BATCH_SIZE;
-  size_t read_offset = 0;
+  const size_t total_size = features_segment_->data_size();
+  const size_t block_size = feature_size_ * BATCH_SIZE;
   size_t feature_index = 0;
   auto matrix = owner_->distance_matrix();
 
-  while (left_size >= actual_read_size_) {
+  for (size_t read_offset = 0; read_offset < total_size;) {
+    const size_t chunk_size =
+        std::min<size_t>(actual_read_size_, total_size - read_offset);
     IndexStorage::MemoryBlock data;
-    if (features_segment_->read(read_offset, data, actual_read_size_) !=
-        actual_read_size_) {
-      LOG_ERROR("Failed to read data (%u bytes) from features segment",
-                actual_read_size_);
+    if (features_segment_->read(read_offset, data, chunk_size) != chunk_size) {
+      LOG_ERROR("Failed to read data (%zu bytes) from features segment",
+                chunk_size);
       return IndexError_ReadData;
     }
 
-    for (size_t offset = 0; offset < actual_read_size_; offset += block_size) {
+    const size_t aligned_size = chunk_size / block_size * block_size;
+    for (size_t offset = 0; offset != aligned_size; offset += block_size) {
       matrix.template distance<BATCH_SIZE, 1>(
           (const char *)data.data() + offset, query, qmeta.dimension(),
           scores_);
@@ -930,56 +911,27 @@ int FlatSearcherContext<BATCH_SIZE>::search_column_filter(
           return ret;
 
         if (!this->filter()(feature_key)) {
-          if (group_by_search()) {
-          }
           heap->emplace(feature_key, scores_[i], feature_index);
         }
         feature_index += 1;
       }
     }
-    read_offset += actual_read_size_;
-    left_size -= actual_read_size_;
-  }
-
-  IndexStorage::MemoryBlock data;
-  if (features_segment_->read(read_offset, data, left_size) != left_size) {
-    LOG_ERROR("Failed to read data (%zu bytes) from features segment",
-              left_size);
-    return IndexError_ReadData;
-  }
-
-  // Process left block features
-  size_t left_size_aligned = left_size / block_size * block_size;
-  for (size_t offset = 0; offset != left_size_aligned; offset += block_size) {
-    matrix.template distance<BATCH_SIZE, 1>((const char *)data.data() + offset,
-                                            query, qmeta.dimension(), scores_);
-
-    for (size_t i = 0; i != BATCH_SIZE; ++i) {
+    for (size_t offset = aligned_size; offset < chunk_size;
+         offset += feature_size_) {
       uint64_t feature_key;
       if (const int ret = read_scan_key(feature_index, feature_key); ret != 0)
         return ret;
-
       if (!this->filter()(feature_key)) {
-        heap->emplace(feature_key, scores_[i], feature_index);
+        float score;
+        matrix.template distance<1>((const char *)data.data() + offset, query,
+                                    qmeta.dimension(), &score);
+        heap->emplace(feature_key, score, feature_index);
       }
       feature_index += 1;
     }
+    read_offset += chunk_size;
   }
 
-  // Process left single features
-  for (size_t offset = left_size_aligned; offset < left_size;
-       offset += feature_size_) {
-    uint64_t feature_key;
-    if (const int ret = read_scan_key(feature_index, feature_key); ret != 0)
-      return ret;
-    if (!this->filter()(feature_key)) {
-      float score;
-      matrix.template distance<1>((const char *)data.data() + offset, query,
-                                  qmeta.dimension(), &score);
-      heap->emplace(feature_key, score, feature_index);
-    }
-    feature_index += 1;
-  }
   heap->sort();
   return 0;
 }
@@ -989,34 +941,24 @@ int FlatSearcherContext<BATCH_SIZE>::search_row_nofilter(
     const void *query, const IndexQueryMeta &qmeta) {
   IndexDocumentHeap *heap = &results_[0];
 
-  size_t left_size = features_segment_->data_size();
-  size_t read_offset = 0;
+  const size_t total_size = features_segment_->data_size();
   size_t feature_index = 0;
 
-  while (left_size >= actual_read_size_) {
+  for (size_t read_offset = 0; read_offset < total_size;) {
+    const size_t chunk_size =
+        std::min<size_t>(actual_read_size_, total_size - read_offset);
     IndexStorage::MemoryBlock data;
-    if (features_segment_->read(read_offset, data, actual_read_size_) !=
-        actual_read_size_) {
-      LOG_ERROR("Failed to read data (%u bytes) from features segment",
-                actual_read_size_);
+    if (features_segment_->read(read_offset, data, chunk_size) != chunk_size) {
+      LOG_ERROR("Failed to read data (%zu bytes) from features segment",
+                chunk_size);
       return IndexError_ReadData;
     }
 
-    this->enqueue_row_chunk(data.data(), actual_read_size_, query, qmeta,
+    this->enqueue_row_chunk(data.data(), chunk_size, query, qmeta,
                             &feature_index, heap);
-    read_offset += actual_read_size_;
-    left_size -= actual_read_size_;
+    read_offset += chunk_size;
   }
 
-  IndexStorage::MemoryBlock data;
-  if (features_segment_->read(read_offset, data, left_size) != left_size) {
-    LOG_ERROR("Failed to read data (%zu bytes) from features segment",
-              left_size);
-    return IndexError_ReadData;
-  }
-
-  this->enqueue_row_chunk(data.data(), left_size, query, qmeta, &feature_index,
-                          heap);
   return finish_result_keys(1);
 }
 
@@ -1025,21 +967,20 @@ int FlatSearcherContext<BATCH_SIZE>::search_row_filter(
     const void *query, const IndexQueryMeta &qmeta) {
   IndexDocumentHeap *heap = &results_[0];
 
-  size_t left_size = features_segment_->data_size();
-  size_t read_offset = 0;
+  const size_t total_size = features_segment_->data_size();
   size_t feature_index = 0;
 
-  while (left_size >= actual_read_size_) {
+  for (size_t read_offset = 0; read_offset < total_size;) {
+    const size_t chunk_size =
+        std::min<size_t>(actual_read_size_, total_size - read_offset);
     IndexStorage::MemoryBlock data;
-    if (features_segment_->read(read_offset, data, actual_read_size_) !=
-        actual_read_size_) {
-      LOG_ERROR("Failed to read data (%u bytes) from features segment",
-                actual_read_size_);
+    if (features_segment_->read(read_offset, data, chunk_size) != chunk_size) {
+      LOG_ERROR("Failed to read data (%zu bytes) from features segment",
+                chunk_size);
       return IndexError_ReadData;
     }
 
-    for (size_t offset = 0; offset < actual_read_size_;
-         offset += feature_size_) {
+    for (size_t offset = 0; offset < chunk_size; offset += feature_size_) {
       uint64_t feature_key;
       if (const int ret = read_scan_key(feature_index, feature_key); ret != 0)
         return ret;
@@ -1051,29 +992,9 @@ int FlatSearcherContext<BATCH_SIZE>::search_row_filter(
       }
       feature_index += 1;
     }
-    read_offset += actual_read_size_;
-    left_size -= actual_read_size_;
+    read_offset += chunk_size;
   }
 
-  IndexStorage::MemoryBlock data;
-  if (features_segment_->read(read_offset, data, left_size) != left_size) {
-    LOG_ERROR("Failed to read data (%zu bytes) from features segment",
-              left_size);
-    return IndexError_ReadData;
-  }
-
-  for (size_t offset = 0; offset < left_size; offset += feature_size_) {
-    uint64_t feature_key;
-    if (const int ret = read_scan_key(feature_index, feature_key); ret != 0)
-      return ret;
-    if (!this->filter()(feature_key)) {
-      float score;
-      this->feature_distance((const char *)data.data() + offset, query,
-                             qmeta.dimension(), &score);
-      heap->emplace(feature_key, score, feature_index);
-    }
-    feature_index += 1;
-  }
   heap->sort();
   return 0;
 }
@@ -1086,52 +1007,36 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_column_nofilter(
   batch_queries_.reserve(query_count * qmeta.element_size());
   TransposeQueries<BATCH_SIZE>(query, qmeta, query_count, &batch_queries_);
 
-  size_t left_size = features_segment_->data_size();
-  size_t block_size = feature_size_ * BATCH_SIZE;
-  size_t read_offset = 0;
+  const size_t total_size = features_segment_->data_size();
+  const size_t block_size = feature_size_ * BATCH_SIZE;
   size_t block_index = 0;
 
   // Process feature blocks
-  while (left_size >= actual_read_size_) {
+  for (size_t read_offset = 0; read_offset < total_size;) {
+    const size_t chunk_size =
+        std::min<size_t>(actual_read_size_, total_size - read_offset);
     IndexStorage::MemoryBlock data;
-    if (features_segment_->read(read_offset, data, actual_read_size_) !=
-        actual_read_size_) {
-      LOG_ERROR("Failed to read data (%u bytes) from features segment",
-                actual_read_size_);
+    if (features_segment_->read(read_offset, data, chunk_size) != chunk_size) {
+      LOG_ERROR("Failed to read data (%zu bytes) from features segment",
+                chunk_size);
       return IndexError_ReadData;
     }
 
-    for (size_t offset = 0; offset < actual_read_size_; offset += block_size) {
+    const size_t aligned_size = chunk_size / block_size * block_size;
+    for (size_t offset = 0; offset != aligned_size; offset += block_size) {
       this->batch_enqueue_nofilter<BATCH_SIZE>(
           (const char *)data.data() + offset, block_index, 0, qmeta,
           query_count);
       block_index += BATCH_SIZE;
     }
-    read_offset += actual_read_size_;
-    left_size -= actual_read_size_;
-  }
-
-  IndexStorage::MemoryBlock data;
-  if (features_segment_->read(read_offset, data, left_size) != left_size) {
-    LOG_ERROR("Failed to read data (%zu bytes) from features segment",
-              left_size);
-    return IndexError_ReadData;
-  }
-
-  // Process left block features
-  size_t left_size_aligned = left_size / block_size * block_size;
-  for (size_t offset = 0; offset != left_size_aligned; offset += block_size) {
-    this->batch_enqueue_nofilter<BATCH_SIZE>(
-        (const char *)data.data() + offset, block_index, 0, qmeta, query_count);
-    block_index += BATCH_SIZE;
-  }
-
-  // Process left single features
-  for (size_t offset = left_size_aligned; offset < left_size;
-       offset += feature_size_) {
-    this->single_enqueue_nofilter<BATCH_SIZE>(
-        (const char *)data.data() + offset, block_index, 0, qmeta, query_count);
-    block_index += 1;
+    for (size_t offset = aligned_size; offset < chunk_size;
+         offset += feature_size_) {
+      this->single_enqueue_nofilter<BATCH_SIZE>(
+          (const char *)data.data() + offset, block_index, 0, qmeta,
+          query_count);
+      block_index += 1;
+    }
+    read_offset += chunk_size;
   }
 
   // Normalize results
@@ -1146,22 +1051,23 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_column_filter(
   batch_queries_.reserve(query_count * qmeta.element_size());
   TransposeQueries<BATCH_SIZE>(query, qmeta, query_count, &batch_queries_);
 
-  size_t left_size = features_segment_->data_size();
-  size_t block_size = feature_size_ * BATCH_SIZE;
-  size_t read_offset = 0;
+  const size_t total_size = features_segment_->data_size();
+  const size_t block_size = feature_size_ * BATCH_SIZE;
   size_t block_index = 0;
 
   // Process feature blocks
-  while (left_size >= actual_read_size_) {
+  for (size_t read_offset = 0; read_offset < total_size;) {
+    const size_t chunk_size =
+        std::min<size_t>(actual_read_size_, total_size - read_offset);
     IndexStorage::MemoryBlock data;
-    if (features_segment_->read(read_offset, data, actual_read_size_) !=
-        actual_read_size_) {
-      LOG_ERROR("Failed to read data (%u bytes) from features segment",
-                actual_read_size_);
+    if (features_segment_->read(read_offset, data, chunk_size) != chunk_size) {
+      LOG_ERROR("Failed to read data (%zu bytes) from features segment",
+                chunk_size);
       return IndexError_ReadData;
     }
 
-    for (size_t offset = 0; offset < actual_read_size_; offset += block_size) {
+    const size_t aligned_size = chunk_size / block_size * block_size;
+    for (size_t offset = 0; offset != aligned_size; offset += block_size) {
       size_t block_mask = 0;
       uint64_t block_keys[BATCH_SIZE];
       for (size_t i = 0; i != BATCH_SIZE; ++i) {
@@ -1180,50 +1086,18 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_column_filter(
       }
       block_index += BATCH_SIZE;
     }
-    read_offset += actual_read_size_;
-    left_size -= actual_read_size_;
-  }
-
-  IndexStorage::MemoryBlock data;
-  if (features_segment_->read(read_offset, data, left_size) != left_size) {
-    LOG_ERROR("Failed to read data (%zu bytes) from features segment",
-              left_size);
-    return IndexError_ReadData;
-  }
-
-  // Process left block features
-  size_t left_size_aligned = left_size / block_size * block_size;
-  for (size_t offset = 0; offset != left_size_aligned; offset += block_size) {
-    size_t block_mask = 0;
-    uint64_t block_keys[BATCH_SIZE];
-    for (size_t i = 0; i != BATCH_SIZE; ++i) {
+    for (size_t offset = aligned_size; offset < chunk_size;
+         offset += feature_size_) {
       uint64_t key;
-      if (const int ret = read_scan_key(block_index + i, key); ret != 0)
-        return ret;
-      block_keys[i] = key;
+      if (const int ret = read_scan_key(block_index, key); ret != 0) return ret;
       if (!this->filter()(key)) {
-        block_mask |= (1 << i);
+        this->single_enqueue_nofilter<BATCH_SIZE>(
+            (const char *)data.data() + offset, block_index, 0, qmeta,
+            query_count, key);
       }
+      block_index += 1;
     }
-    if (block_mask != 0) {
-      this->batch_enqueue_filter<BATCH_SIZE>((const char *)data.data() + offset,
-                                             block_index, block_mask,
-                                             block_keys, 0, qmeta, query_count);
-    }
-    block_index += BATCH_SIZE;
-  }
-
-  // Process left single features
-  for (size_t offset = left_size_aligned; offset < left_size;
-       offset += feature_size_) {
-    uint64_t key;
-    if (const int ret = read_scan_key(block_index, key); ret != 0) return ret;
-    if (!this->filter()(key)) {
-      this->single_enqueue_nofilter<BATCH_SIZE>(
-          (const char *)data.data() + offset, block_index, 0, qmeta,
-          query_count, key);
-    }
-    block_index += 1;
+    read_offset += chunk_size;
   }
 
   // Normalize results
@@ -1236,22 +1110,21 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_column_filter(
 template <size_t BATCH_SIZE>
 int FlatSearcherContext<BATCH_SIZE>::batch_search_row_nofilter(
     const void *query, const IndexQueryMeta &qmeta) {
-  size_t left_size = features_segment_->data_size();
-  size_t read_offset = 0;
+  const size_t total_size = features_segment_->data_size();
   size_t feature_index = 0;
 
   // Process feature blocks
-  while (left_size >= actual_read_size_) {
+  for (size_t read_offset = 0; read_offset < total_size;) {
+    const size_t chunk_size =
+        std::min<size_t>(actual_read_size_, total_size - read_offset);
     IndexStorage::MemoryBlock data;
-    if (features_segment_->read(read_offset, data, actual_read_size_) !=
-        actual_read_size_) {
-      LOG_ERROR("Failed to read data (%u bytes) from features segment",
-                actual_read_size_);
+    if (features_segment_->read(read_offset, data, chunk_size) != chunk_size) {
+      LOG_ERROR("Failed to read data (%zu bytes) from features segment",
+                chunk_size);
       return IndexError_ReadData;
     }
 
-    for (size_t offset = 0; offset < actual_read_size_;
-         offset += feature_size_) {
+    for (size_t offset = 0; offset < chunk_size; offset += feature_size_) {
       size_t query_offset = 0;
       const void *feature = (const char *)data.data() + offset;
 
@@ -1264,30 +1137,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_row_nofilter(
       }
       feature_index += 1;
     }
-    read_offset += actual_read_size_;
-    left_size -= actual_read_size_;
-  }
-
-  IndexStorage::MemoryBlock data;
-  if (features_segment_->read(read_offset, data, left_size) != left_size) {
-    LOG_ERROR("Failed to read data (%zu bytes) from features segment",
-              left_size);
-    return IndexError_ReadData;
-  }
-
-  // Process left features
-  for (size_t offset = 0; offset < left_size; offset += feature_size_) {
-    size_t query_offset = 0;
-    const void *feature = (const char *)data.data() + offset;
-
-    for (auto &heap : results_) {
-      float score;
-      this->feature_distance(feature, (const char *)query + query_offset,
-                             qmeta.dimension(), &score);
-      heap.emplace(0, score, feature_index);
-      query_offset += qmeta.element_size();
-    }
-    feature_index += 1;
+    read_offset += chunk_size;
   }
 
   // Normalize results
@@ -1297,22 +1147,21 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_row_nofilter(
 template <size_t BATCH_SIZE>
 int FlatSearcherContext<BATCH_SIZE>::batch_search_row_filter(
     const void *query, const IndexQueryMeta &qmeta) {
-  size_t left_size = features_segment_->data_size();
-  size_t read_offset = 0;
+  const size_t total_size = features_segment_->data_size();
   size_t feature_index = 0;
 
   // Process feature blocks
-  while (left_size >= actual_read_size_) {
+  for (size_t read_offset = 0; read_offset < total_size;) {
+    const size_t chunk_size =
+        std::min<size_t>(actual_read_size_, total_size - read_offset);
     IndexStorage::MemoryBlock data;
-    if (features_segment_->read(read_offset, data, actual_read_size_) !=
-        actual_read_size_) {
-      LOG_ERROR("Failed to read data (%u bytes) from features segment",
-                actual_read_size_);
+    if (features_segment_->read(read_offset, data, chunk_size) != chunk_size) {
+      LOG_ERROR("Failed to read data (%zu bytes) from features segment",
+                chunk_size);
       return IndexError_ReadData;
     }
 
-    for (size_t offset = 0; offset < actual_read_size_;
-         offset += feature_size_) {
+    for (size_t offset = 0; offset < chunk_size; offset += feature_size_) {
       uint64_t feature_key;
       if (const int ret = read_scan_key(feature_index, feature_key); ret != 0)
         return ret;
@@ -1331,36 +1180,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_row_filter(
       }
       feature_index += 1;
     }
-    read_offset += actual_read_size_;
-    left_size -= actual_read_size_;
-  }
-
-  IndexStorage::MemoryBlock data;
-  if (features_segment_->read(read_offset, data, left_size) != left_size) {
-    LOG_ERROR("Failed to read data (%zu bytes) from features segment",
-              left_size);
-    return IndexError_ReadData;
-  }
-
-  // Process left features
-  for (size_t offset = 0; offset < left_size; offset += feature_size_) {
-    uint64_t feature_key;
-    if (const int ret = read_scan_key(feature_index, feature_key); ret != 0)
-      return ret;
-
-    if (!this->filter()(feature_key)) {
-      size_t query_offset = 0;
-      const void *feature = (const char *)data.data() + offset;
-
-      for (auto &heap : results_) {
-        float score;
-        this->feature_distance(feature, (const char *)query + query_offset,
-                               qmeta.dimension(), &score);
-        heap.emplace(feature_key, score, feature_index);
-        query_offset += qmeta.element_size();
-      }
-    }
-    feature_index += 1;
+    read_offset += chunk_size;
   }
 
   // Normalize results

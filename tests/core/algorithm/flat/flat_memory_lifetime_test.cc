@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <tuple>
 #if defined(__APPLE__)
@@ -1435,6 +1436,109 @@ TEST_F(FlatSearcherBudgetTest, ColumnMajorMMapZeroBudgetReadAndSearch) {
   bp_ctx.reset();
   ASSERT_EQ(0, bp_searcher->unload());
   ASSERT_EQ(0, bp_storage->close());
+}
+
+TEST_F(FlatSearcherBudgetTest,
+       UnfilteredTailBatchReleasesFeaturePinBeforeKeyLookup) {
+  constexpr size_t kDim = 4;
+  constexpr uint64_t kBaseKey = 1000;
+  // Span multiple feature and key pages while leaving a non-empty tail chunk
+  // for 32-row (512-byte) read batches.
+  const size_t kRows = (kVectorPageSize / sizeof(uint64_t)) * 2 + 21;
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, kDim);
+  const std::array<float, kDim> query0{0.0f, 0.0f, 0.0f, 0.0f};
+  const std::array<float, 2 * kDim> batch_queries{
+      0.0f, 0.0f, 0.0f, 0.0f, static_cast<float>(kRows - 1), 0.0f, 0.0f, 0.0f};
+
+  auto holder =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(kDim);
+  NumericalVector<float> vec(kDim);
+  for (size_t i = 0; i < kRows; ++i) {
+    vec[0] = static_cast<float>(i);
+    for (size_t d = 1; d < kDim; ++d) vec[d] = 0.0f;
+    ASSERT_TRUE(holder->emplace(kBaseKey + i * 7, vec));
+  }
+
+  for (bool column_major : {false, true}) {
+    SCOPED_TRACE(column_major ? "column_major" : "row_major");
+    const std::string dump_path =
+        path_ + (column_major ? "_tail_col" : "_tail_row");
+    ASSERT_NO_FATAL_FAILURE(
+        build_and_dump_flat(dump_path, kDim, column_major, holder));
+
+    const std::string bp_path = dump_path + "_bp";
+    {
+      auto src = IndexFactory::CreateStorage("MMapFileReadStorage");
+      ASSERT_EQ(0, src->init(Params()));
+      ASSERT_EQ(0, src->open(dump_path, false));
+      auto dst = IndexFactory::CreateStorage("BufferStorage");
+      ASSERT_EQ(0, dst->init(Params()));
+      ASSERT_EQ(0, dst->open(bp_path, true));
+      for (const auto &entry : src->get_all()) {
+        if (dst->has(entry.first)) continue;
+        const size_t sz = entry.second->data_size();
+        ASSERT_EQ(0, dst->append(entry.first, sz));
+        auto seg = dst->get(entry.first);
+        std::vector<uint8_t> bytes(sz);
+        ASSERT_EQ(sz, entry.second->fetch(0, bytes.data(), sz));
+        ASSERT_EQ(sz, seg->write(0, bytes.data(), sz));
+        seg->update_data_crc(entry.second->data_crc());
+      }
+      ASSERT_EQ(0, dst->flush());
+      ASSERT_EQ(0, dst->close());
+      ASSERT_EQ(0, src->close());
+    }
+
+    auto bp_storage = IndexFactory::CreateStorage("BufferStorage");
+    ASSERT_EQ(0, bp_storage->init(Params()));
+    IndexStorage::OpenOptions ro;
+    ro.create_if_missing = false;
+    ro.read_only = true;
+    ASSERT_EQ(0, bp_storage->open(bp_path, ro));
+    ASSERT_NE(nullptr, bp_storage->vec_buffer_pool());
+    ASSERT_TRUE(bp_storage->vec_buffer_pool()->cache_enabled());
+    ASSERT_NE(
+        0U, bp_storage->get(FLAT_SEGMENT_FEATURES_SEG_ID)->data_size() % 512U);
+
+    Params searcher_params;
+    searcher_params.set(PARAM_FLAT_READ_BLOCK_SIZE, 512U);
+    auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
+    ASSERT_EQ(0, searcher->init(searcher_params));
+    ASSERT_EQ(0, searcher->load(bp_storage, nullptr));
+
+    auto ctx = searcher->create_context();
+    ASSERT_NE(nullptr, ctx);
+    ctx->set_topk(static_cast<uint32_t>(kRows));
+
+    // Single-query unfiltered scan (search_row_nofilter /
+    // search_column_nofilter) with cold pages and exactly 1 page of Buffer Pool
+    // headroom.
+    test::WithBudgetHeadroom(kVectorPageSize, [&] {
+      ASSERT_EQ(0, searcher->search_impl(query0.data(), qmeta, ctx));
+    });
+    const auto &single_res = ctx->result();
+    ASSERT_EQ(kRows, single_res.size());
+    for (size_t i = 0; i < kRows; ++i) {
+      ASSERT_EQ(kBaseKey + i * 7, single_res[i].key()) << "at rank " << i;
+    }
+
+    // Batch unfiltered scan (batch_search_row_nofilter /
+    // batch_search_column_nofilter) under the same 1-page headroom.
+    test::WithBudgetHeadroom(kVectorPageSize, [&] {
+      ASSERT_EQ(0, searcher->search_impl(batch_queries.data(), qmeta, 2, ctx));
+    });
+    ASSERT_EQ(kRows, ctx->result(0).size());
+    ASSERT_EQ(kRows, ctx->result(1).size());
+    for (size_t i = 0; i < kRows; ++i) {
+      ASSERT_EQ(kBaseKey + i * 7, ctx->result(0)[i].key()) << "q0 rank " << i;
+      ASSERT_EQ(kBaseKey + (kRows - 1 - i) * 7, ctx->result(1)[i].key())
+          << "q1 rank " << i;
+    }
+
+    ctx.reset();
+    ASSERT_EQ(0, searcher->unload());
+    ASSERT_EQ(0, bp_storage->close());
+  }
 }
 
 }  // namespace

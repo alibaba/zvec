@@ -6365,9 +6365,15 @@ TEST(IndexInterface, FlatPublicReadEntrypointsPreserveBusyAndRecover) {
   int overwrite_ret = -1;
   auto hooks = source->hooks();
   hooks->before_commit_write = [&] { latch.pause_once(); };
+  const auto clear_hook = zvec::ailego::ScopeGuard::Make(
+      [&] { hooks->before_commit_write = nullptr; });
   const auto row0 = make_vec(0);
   std::thread writer([&] {
     overwrite_ret = source->add(VectorData{DenseVector{row0.data()}}, 0);
+  });
+  const auto cleanup_writer = zvec::ailego::ScopeGuard::Make([&] {
+    latch.release();
+    if (writer.joinable()) writer.join();
   });
   latch.wait_arrived();
 
