@@ -20,6 +20,7 @@
 #include <vector>
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/turbo/turbo.h>
+#include "utility/budgeted_input_policy.h"
 
 namespace zvec {
 namespace core {
@@ -43,7 +44,7 @@ turbo::ConvertFunc ResolveRawUint8ConvertFunc() {
 
 }  // namespace
 
-class RawUint8Holder : public IndexHolder {
+class RawUint8Holder : public IndexHolder, public virtual BudgetedInputPolicy {
  public:
   class Iterator : public IndexHolder::Iterator {
    public:
@@ -117,6 +118,10 @@ class RawUint8Holder : public IndexHolder {
 
   bool multipass() const override {
     return front_->multipass();
+  }
+
+  bool budget_workspace() const override {
+    return ShouldBudgetWorkspace(front_.get());
   }
 
   IndexHolder::Iterator::Pointer create_iterator() override {

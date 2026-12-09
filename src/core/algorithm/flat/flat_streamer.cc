@@ -289,8 +289,9 @@ IndexProvider::Pointer FlatStreamer<BATCH_SIZE>::create_provider() const {
     LOG_ERROR("Open FlatStreamer first before creating a provider");
     return nullptr;
   }
-  return IndexProvider::Pointer(new (std::nothrow)
-                                    FlatStreamerProvider<BATCH_SIZE>(this));
+  return IndexProvider::Pointer(
+      new (std::nothrow)
+          FlatStreamerProvider<BATCH_SIZE>(this, entity_->uses_buffer_pool()));
 }
 
 template <size_t BATCH_SIZE>

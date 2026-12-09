@@ -797,7 +797,7 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
         holder->count(), holder->count() * raw_meta_.element_size());
   } else if (ret == IndexError_NotImplemented) {
     OwnedVectorHolder::Pointer owned;
-    ret = OwnedVectorHolder::CopyFrom(holder, &owned);
+    ret = OwnedVectorHolder::CopyFrom(holder, &owned, /*budget_policy=*/false);
     if (ret != 0) return ret;
     ret = owned->retain_stable_data(&lifetime);
     if (ret != 0) return ret;

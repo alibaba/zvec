@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include "utility/budgeted_input_policy.h"
 #include "utility/stable_vector_holder.h"
 #include "flat_distance_matrix.h"
 #include "flat_searcher.h"
@@ -27,10 +28,13 @@ namespace core {
  */
 
 template <size_t BATCH_SIZE>
-class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
+class FlatStreamerProvider : public StorageBackedIndexProvider,
+                             public StableVectorHolder {
  public:
   //! Constructor
-  FlatStreamerProvider(const FlatStreamer<BATCH_SIZE> *owner) {
+  FlatStreamerProvider(const FlatStreamer<BATCH_SIZE> *owner,
+                       bool budget_workspace)
+      : StorageBackedIndexProvider(budget_workspace) {
     total_vector_count_ = owner->entity().vector_count();
     owner_ = owner;
   }
@@ -46,7 +50,7 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
   }
 
   bool budget_borrowed_tables() const override {
-    return owner_->is_open() && owner_->entity().uses_buffer_pool();
+    return this->budget_workspace();
   }
 
   //! Retrieve count of vectors

@@ -2398,6 +2398,13 @@ TEST(MergedProviderIndexHolderTest,
       *lifetime = std::make_shared<int>(42);
       return 0;
     }
+    bool budget_workspace() const override {
+      return ShouldBudgetWorkspace(delegate_.get());
+    }
+    bool budget_borrowed_tables() const override {
+      auto *stable = dynamic_cast<const StableVectorHolder *>(delegate_.get());
+      return stable != nullptr && stable->budget_borrowed_tables();
+    }
     const std::string &owner_class() const override {
       return d_->owner_class();
     }

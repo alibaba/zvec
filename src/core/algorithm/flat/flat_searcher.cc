@@ -55,8 +55,8 @@ FlatSearcher<BATCH_SIZE>::create_flat_provider() const {
   auto features = this->clone_features_segment();
   if (!features) return nullptr;
   return std::shared_ptr<FlatSearcherProvider<BATCH_SIZE>>(
-      new (std::nothrow)
-          FlatSearcherProvider<BATCH_SIZE>(this, std::move(features)));
+      new (std::nothrow) FlatSearcherProvider<BATCH_SIZE>(
+          this, std::move(features), this->use_pool_budget()));
 }
 
 template <size_t BATCH_SIZE>

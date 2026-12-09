@@ -14,7 +14,7 @@
 
 #include "flat_builder.h"
 #include <zvec/ailego/buffer/budgeted_buffer.h>
-#include "utility/stable_vector_holder.h"
+#include "utility/budgeted_input_policy.h"
 #include "flat_utility.h"
 
 namespace zvec {
@@ -228,9 +228,7 @@ int FlatBuilder<BATCH_SIZE>::write_column_index(IndexDumper *dumper,
   // Write features
   size_t element_size = holder_->element_size();
   size_t block_size = element_size * BATCH_SIZE;
-  const auto *stable = dynamic_cast<const StableVectorHolder *>(holder_.get());
-  const bool budget_workspace =
-      stable != nullptr && stable->budget_borrowed_tables();
+  const bool budget_workspace = ShouldBudgetWorkspace(holder_.get());
   ailego::ConditionalBudgetedString block1{
       ailego::ConditionalBudgetedAllocator<char>{budget_workspace}};
   ailego::ConditionalBudgetedString block2{

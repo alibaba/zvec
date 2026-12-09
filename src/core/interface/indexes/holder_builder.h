@@ -77,6 +77,10 @@ class StableMultiPassIndexHolder
     return 0;
   }
 
+  bool budget_workspace() const override {
+    return budget_memory_;
+  }
+
   bool budget_borrowed_tables() const override {
     return budget_memory_;
   }

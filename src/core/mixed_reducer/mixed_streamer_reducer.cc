@@ -64,6 +64,10 @@ class BudgetedStableMultiPassHolder
     memory_.add_for_allocation(count * per_row, [&] { this->reserve(count); });
   }
 
+  bool budget_workspace() const override {
+    return budget_memory_;
+  }
+
   bool budget_borrowed_tables() const override {
     return budget_memory_;
   }

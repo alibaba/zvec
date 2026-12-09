@@ -20,6 +20,7 @@
 #include <zvec/core/framework/index_provider.h>
 #include <zvec/core/framework/index_searcher.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "utility/budgeted_input_policy.h"
 #include "diskann_context.h"
 #include "diskann_indexer.h"
 
@@ -36,7 +37,7 @@ class DiskAnnProviderTestPeer;
 //! reader used by DiskAnn search. The provider owns the indexer, its in-memory
 //! entity and independent I/O contexts, so it remains valid after its source
 //! streamer is closed.
-class DiskAnnIndexProvider : public IndexProvider {
+class DiskAnnIndexProvider : public StorageBackedIndexProvider {
   friend class DiskAnnProviderTestPeer;
 
  private:
@@ -56,8 +57,9 @@ class DiskAnnIndexProvider : public IndexProvider {
                        const IndexMetric::Pointer &measure,
                        const DiskAnnEntity::Pointer &entity,
                        const DiskAnnIndexer::Pointer &indexer,
-                       const std::string &owner)
-      : meta_(meta),
+                       const std::string &owner, bool budget_workspace)
+      : StorageBackedIndexProvider(budget_workspace),
+        meta_(meta),
         measure_(measure),
         entity_(entity),
         indexer_(indexer),

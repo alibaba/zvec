@@ -234,6 +234,12 @@ class FailedStableHolder : public MultiPassIndexHolder<IndexMeta::DT_FP32>,
   int retain_stable_data(std::shared_ptr<const void> *) override {
     return IndexError_ReadData;
   }
+  bool budget_workspace() const override {
+    return false;
+  }
+  bool budget_borrowed_tables() const override {
+    return false;
+  }
 };
 
 TEST_F(DiskAnnMmapViewTest, BuilderPropagatesStableReadError) {

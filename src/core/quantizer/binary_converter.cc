@@ -16,13 +16,15 @@
 #include <ailego/pattern/defer.h>
 #include <core/quantizer/quantizer_params.h>
 #include <zvec/core/framework/index_factory.h>
+#include "utility/budgeted_input_policy.h"
 
 namespace zvec {
 namespace core {
 
 /*! Binary Quantizer Converter Holder
  */
-class BinaryConverterHolder : public IndexHolder {
+class BinaryConverterHolder : public IndexHolder,
+                              public virtual BudgetedInputPolicy {
  public:
   /*! Holder Iterator
    */
@@ -98,6 +100,10 @@ class BinaryConverterHolder : public IndexHolder {
   //! Retrieve count of elements in holder (-1 indicates unknown)
   size_t count() const override {
     return front_->count();
+  }
+
+  bool budget_workspace() const override {
+    return ShouldBudgetWorkspace(front_.get());
   }
 
   //! Retrieve dimension

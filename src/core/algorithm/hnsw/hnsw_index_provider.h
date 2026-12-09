@@ -16,18 +16,21 @@
 #include <zvec/core/framework/index_provider.h>
 #include <zvec/core/framework/index_searcher.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "utility/budgeted_input_policy.h"
 #include "utility/stable_vector_holder.h"
 #include "hnsw_entity.h"
 
 namespace zvec {
 namespace core {
 
-class HnswIndexProvider : public IndexProvider, public StableVectorHolder {
+class HnswIndexProvider : public StorageBackedIndexProvider,
+                          public StableVectorHolder {
  public:
   HnswIndexProvider(const IndexMeta &meta, const HnswEntity::Pointer &entity,
-                    const std::string &owner,
+                    const std::string &owner, bool budget_workspace,
                     std::shared_ptr<const void> lifetime = nullptr)
-      : meta_(meta),
+      : StorageBackedIndexProvider(budget_workspace),
+        meta_(meta),
         entity_(entity),
         owner_class_(owner),
         lifetime_(std::move(lifetime)) {}
@@ -41,6 +44,10 @@ class HnswIndexProvider : public IndexProvider, public StableVectorHolder {
     if (!lifetime_) return IndexError_NotImplemented;
     *lifetime = lifetime_;
     return 0;
+  }
+
+  bool budget_borrowed_tables() const override {
+    return this->budget_workspace();
   }
 
   //! Create a new iterator

@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 #include <zvec/core/framework/index_searcher.h>
+#include "utility/budgeted_input_policy.h"
 #include "ivf_entity.h"
 
 namespace zvec {
@@ -29,11 +30,14 @@ namespace core {
 
 /*! IVF IndexProvider
  */
-class IVFIndexProvider : public IndexProvider {
+class IVFIndexProvider : public StorageBackedIndexProvider {
  public:
   IVFIndexProvider(const IndexMeta &meta, const IVFEntity::Pointer &entity,
-                   const std::string &owner)
-      : meta_(meta), entity_(entity), owner_class_(owner) {}
+                   const std::string &owner, bool budget_workspace)
+      : StorageBackedIndexProvider(budget_workspace),
+        meta_(meta),
+        entity_(entity),
+        owner_class_(owner) {}
 
   IVFIndexProvider(const IVFIndexProvider &) = delete;
   IVFIndexProvider &operator=(const IVFIndexProvider &) = delete;

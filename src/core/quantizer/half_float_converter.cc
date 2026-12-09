@@ -16,6 +16,7 @@
 #include <zvec/ailego/utility/float_helper.h>
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/turbo/turbo.h>
+#include "utility/budgeted_input_policy.h"
 #include "utility/ordinal_access_holder.h"
 
 namespace zvec {
@@ -37,7 +38,9 @@ turbo::ConvertFunc ResolveFp16ConvertFunc() {
 
 /*! Half Float Holder
  */
-class HalfFloatHolder : public IndexHolder, public OrdinalAccessHolder {
+class HalfFloatHolder : public IndexHolder,
+                        public OrdinalAccessHolder,
+                        public virtual BudgetedInputPolicy {
  public:
   class OrdinalReader : public OrdinalAccessHolder::Reader {
    public:
@@ -188,6 +191,10 @@ class HalfFloatHolder : public IndexHolder, public OrdinalAccessHolder {
   //! Retrieve if it can multi-pass
   bool multipass() const override {
     return front_->multipass();
+  }
+
+  bool budget_workspace() const override {
+    return ShouldBudgetWorkspace(front_.get());
   }
 
   //! Create a new iterator
