@@ -273,8 +273,7 @@ int IVFIndex::open(const std::string &file_path,
   }
   storage_ = std::move(storage);
   buffered_input_ = std::move(input);
-  decltype(doc_cache_)().swap(doc_cache_);
-  doc_cache_memory_ = {};
+  release_build_input();
   budget_doc_cache_ = budget_doc_cache;
   file_path_ = std::move(next_path);
   is_read_only_ = storage_options.read_only;
@@ -319,9 +318,10 @@ int IVFIndex::add(const VectorData &vector, uint32_t doc_id) try {
   if (!dense_vector.data) return core::IndexError_InvalidArgument;
   std::lock_guard<std::mutex> lock(mutex_);
   if (buffered_input_) return buffered_input_->add(doc_id, dense_vector.data);
-  return AddToDocCache(&doc_cache_,
-                       budget_doc_cache_ ? &doc_cache_memory_ : nullptr, doc_id,
-                       dense_vector.data, input_vector_meta_.element_size());
+  return AddToDocCache(
+      &doc_cache_, budget_doc_cache_ ? &doc_cache_memory_ : nullptr,
+      doc_cache_count_, doc_id, dense_vector.data,
+      input_vector_meta_.element_size());
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
 }
@@ -424,9 +424,7 @@ int IVFIndex::dump_and_open() {
     converter_.reset();
     holder_.reset();
     buffered_input_.reset();
-    decltype(doc_cache_)().swap(doc_cache_);
-    doc_cache_memory_ = {};
-    budget_doc_cache_ = false;
+    release_build_input();
   } else if (build_stage_ != BuildStage::kDumped) {
     return core::IndexError_NoReady;
   }

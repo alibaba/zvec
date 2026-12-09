@@ -15,6 +15,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -89,8 +90,9 @@ class StableMultiPassIndexHolder
 // builds), allocations proceed without charging MemoryLimitPool.
 inline int AddToDocCache(
     std::vector<std::pair<uint64_t, std::string>> *doc_cache,
-    ailego::MemoryReservation *doc_cache_memory, uint32_t doc_id,
-    const void *data, size_t vec_bytes) try {
+    ailego::MemoryReservation *doc_cache_memory,
+    std::atomic<uint32_t> &doc_cache_count, uint32_t doc_id, const void *data,
+    size_t vec_bytes) try {
   const size_t old_cap = doc_cache->capacity();
   const size_t old_size = doc_cache->size();
   const bool replacing =
@@ -132,6 +134,9 @@ inline int AddToDocCache(
     allocate();
   }
   (*doc_cache)[doc_id] = std::make_pair(doc_id, std::move(out_vector_buffer));
+  if (!replacing) {
+    doc_cache_count.fetch_add(1, std::memory_order_release);
+  }
   return 0;
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;

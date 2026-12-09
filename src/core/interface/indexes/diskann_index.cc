@@ -245,8 +245,7 @@ int DiskAnnIndex::open(const std::string &file_path,
   build_stage_ = BuildStage::kCollecting;
   holder_.reset();
   buffered_input_ = std::move(input);
-  decltype(doc_cache_)().swap(doc_cache_);
-  doc_cache_memory_ = {};
+  release_build_input();
   budget_doc_cache_ = budget_doc_cache;
   commit_open_session(std::move(next_session));
   is_open_ = true;
@@ -295,9 +294,9 @@ int DiskAnnIndex::add(const VectorData &vector, uint32_t doc_id) try {
   const size_t vec_bytes =
       input_vector_meta_.dimension() * input_vector_meta_.unit_size();
   std::lock_guard<std::mutex> lock(mutex_);
-  return AddToDocCache(&doc_cache_,
-                       budget_doc_cache_ ? &doc_cache_memory_ : nullptr, doc_id,
-                       dense_vector.data, vec_bytes);
+  return AddToDocCache(
+      &doc_cache_, budget_doc_cache_ ? &doc_cache_memory_ : nullptr,
+      doc_cache_count_, doc_id, dense_vector.data, vec_bytes);
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
 }
@@ -375,9 +374,7 @@ int DiskAnnIndex::dump_and_open() {
     converter_.reset();
     holder_.reset();
     buffered_input_.reset();
-    decltype(doc_cache_)().swap(doc_cache_);
-    doc_cache_memory_ = {};
-    budget_doc_cache_ = false;
+    release_build_input();
   } else if (build_stage_ != BuildStage::kDumped) {
     return core::IndexError_NoReady;
   }

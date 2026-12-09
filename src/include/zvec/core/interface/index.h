@@ -361,6 +361,8 @@ class ZVEC_CORE_API Index {
   bool is_trained_{false};
   // Trained streaming quantizers open their empty target after merge training.
   bool pending_quantizer_training_{false};
+  // Unique documents accepted into the in-memory IVF or DiskANN build input.
+  std::atomic<uint32_t> doc_cache_count_{0};
   // Published doc count retained across kDumped while the output reader is
   // still pending reopen after build inputs have been released.
   std::optional<uint32_t> dumped_doc_count_{};
@@ -472,6 +474,7 @@ class ZVEC_CORE_API IVFIndex : public Index {
     decltype(doc_cache_)().swap(doc_cache_);
     doc_cache_memory_ = {};
     budget_doc_cache_ = false;
+    doc_cache_count_.store(0, std::memory_order_release);
   }
 
   bool allow_deferred_dump_reads() const override;
@@ -650,6 +653,7 @@ class ZVEC_CORE_API DiskAnnIndex : public Index {
     decltype(doc_cache_)().swap(doc_cache_);
     doc_cache_memory_ = {};
     budget_doc_cache_ = false;
+    doc_cache_count_.store(0, std::memory_order_release);
   }
 
   bool allow_deferred_dump_reads() const override;

@@ -310,10 +310,14 @@ bool Index::is_trained() const {
 }
 
 uint32_t Index::get_doc_count() const {
-  if (!is_trained_ && dumped_doc_count_.has_value()) {
-    return *dumped_doc_count_;
+  if (!is_trained_) {
+    if (dumped_doc_count_.has_value()) return *dumped_doc_count_;
+    if (buffered_input_) return buffered_input_->count();
+    if (param_.index_type == IndexType::kIVF ||
+        param_.index_type == IndexType::kDiskAnn) {
+      return doc_cache_count_.load(std::memory_order_acquire);
+    }
   }
-  if (buffered_input_ && !is_trained_) return buffered_input_->count();
   if (pending_quantizer_training_) return 0;
   if (streamer_ == nullptr) {
     return -1;
