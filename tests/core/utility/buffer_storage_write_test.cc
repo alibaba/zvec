@@ -1840,29 +1840,69 @@ TEST_F(BufferStorageWriteTest,
   ReusableReadScratch scratch;
   using Block = IndexStorage::MemoryBlock;
   auto allocate_shared = [] {
-    auto arena = std::make_shared<std::vector<char>>(256, 0);
+    auto arena = std::make_shared<std::vector<char>>(256, 's');
     return Block::MakeSharedView(arena->data(), arena);
   };
   auto allocate_owned = [] { return Block::AllocateOwned(256, 64); };
 
-  // Shared batch-slice arena (deep_copy=false): even with readers == 1 on the
-  // MBT_REUSABLE_SCRATCH block itself, ScratchLease::reusable() must return
-  // false so old SDK clients invoking scratch_lease_->reusable() directly never
-  // treat a read-only batch slice as writable scratch.
-  Block shared_arena = scratch.acquire<false>(256, 64, /*deep_copy=*/false,
-                                              allocate_shared);
-  ASSERT_EQ(Block::MBT_REUSABLE_SCRATCH, shared_arena.type_);
-  EXPECT_FALSE(shared_arena.can_reuse_scratch(128, /*alignment=*/0));
-  EXPECT_FALSE(shared_arena.can_reuse_scratch(256, /*alignment=*/0));
-  shared_arena.reset();
+  // Dedicated kSharedSliceArena: bounds checks, slice copy sharing, and
+  // ScratchLease::reusable() == false even when only one slice remains.
+  const void *arena_base = nullptr;
+  Block last_slice;
+  {
+    auto arena = scratch.acquire_slice_arena(256, 1, allocate_shared);
+    ASSERT_NE(nullptr, arena.data());
+    arena_base = arena.data();
+    EXPECT_EQ(nullptr, arena.slice(256, 1).data());
+    EXPECT_EQ(nullptr, arena.slice(200, 57).data());
 
-  // Exclusive single-row reusable scratch (deep_copy=true) keeps caller reuse.
-  Block exclusive =
-      scratch.acquire(256, 64, /*deep_copy=*/true, allocate_owned);
-  ASSERT_EQ(Block::MBT_REUSABLE_SCRATCH, exclusive.type_);
-  EXPECT_TRUE(exclusive.can_reuse_scratch(128, /*alignment=*/0));
-  EXPECT_TRUE(exclusive.can_reuse_scratch(256, /*alignment=*/64));
-  exclusive.reset();
+    Block first = arena.slice(0, 64);
+    Block second = arena.slice(65, 17);
+    ASSERT_EQ(Block::MBT_SHARED_SCRATCH, first.type_);
+    ASSERT_EQ(Block::MBT_SHARED_SCRATCH, second.type_);
+    ASSERT_EQ(static_cast<const char *>(arena_base) + 65, second.data());
+    last_slice = second;
+    EXPECT_EQ(second.data(), last_slice.data());
+    first.reset();
+    second.reset();
+  }
+  // Root arena and all other slices are gone; last_slice is now the sole
+  // reader on the pooled kSharedSliceArena slot and must still reject reuse.
+  EXPECT_FALSE(last_slice.can_reuse_scratch(17, /*alignment=*/0));
+  EXPECT_FALSE(last_slice.can_reuse_scratch(256, /*alignment=*/0));
+  EXPECT_EQ('s', static_cast<const char *>(last_slice.data())[16]);
+  last_slice.reset();
+
+  // Releasing the last slice makes the kSharedSliceArena slot reusable for the
+  // next batch.
+  {
+    auto reused = scratch.acquire_slice_arena(256, 1, allocate_shared);
+    EXPECT_EQ(arena_base, reused.data());
+  }
+
+  // Exclusive shared-copy whole buffer (used by >=2-page BufferReadStorage
+  // reads) allows in-place reuse when sole reader and rejects reuse while a
+  // shared copy is alive.
+  {
+    Block exclusive_shared =
+        scratch.acquire(256, 1, /*deep_copy=*/false, allocate_shared);
+    ASSERT_EQ(Block::MBT_REUSABLE_SCRATCH, exclusive_shared.type_);
+    EXPECT_TRUE(exclusive_shared.can_reuse_scratch(256, /*alignment=*/0));
+    Block alias = exclusive_shared;
+    EXPECT_EQ(exclusive_shared.data(), alias.data());
+    EXPECT_FALSE(exclusive_shared.can_reuse_scratch(256, /*alignment=*/0));
+    alias.reset();
+    EXPECT_TRUE(exclusive_shared.can_reuse_scratch(256, /*alignment=*/0));
+  }
+
+  // Exclusive deep-copy whole buffer keeps caller reuse.
+  {
+    Block exclusive =
+        scratch.acquire(256, 64, /*deep_copy=*/true, allocate_owned);
+    ASSERT_EQ(Block::MBT_REUSABLE_SCRATCH, exclusive.type_);
+    EXPECT_TRUE(exclusive.can_reuse_scratch(128, /*alignment=*/0));
+    EXPECT_TRUE(exclusive.can_reuse_scratch(256, /*alignment=*/64));
+  }
 }
 
 void BufferStorageWriteTest::check_resident_batch_budget(bool mixed) {

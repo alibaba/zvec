@@ -435,26 +435,32 @@ class BufferStorage : public IndexStorage {
       // All source pages are pinned before acquiring reusable scratch. Only
       // cache a single chunk: a later chunk may force a retry, so the earlier
       // chunks' allocations must go away when their output blocks are reset.
-      MemoryBlock copy;
+      ReusableReadScratch::SliceArena copy;
       if (copy_bytes != 0) {
         if (page_refs > kResidentPages) return false;
-        const auto allocate = [&] {
+        const auto allocate_arena = [&] {
           auto arena = std::allocate_shared<BatchArena>(
               ailego::OptionalBudgetedAllocator<BatchArena>{});
           arena->resize_optional(copy_bytes, kArenaAlign);
-          return MemoryBlock::MakeSharedView(arena->data(), arena);
+          return arena;
         };
-        copy = cache_copy && ailego::MemoryLimitPool::get_instance().capacity()
-                   ? owner_->read_scratch_.acquire<false>(
-                         copy_bytes, kArenaAlign, /*deep_copy=*/false, allocate)
-                   : allocate();
-        copy.scratch_size_ = copy_bytes;
+        if (cache_copy && ailego::MemoryLimitPool::get_instance().capacity()) {
+          copy = owner_->read_scratch_.acquire_slice_arena(
+              copy_bytes, kArenaAlign, [&] {
+                auto arena = allocate_arena();
+                return MemoryBlock::MakeSharedView(arena->data(), arena);
+              });
+        } else {
+          auto arena = allocate_arena();
+          copy = ReusableReadScratch::SliceArena::make_unpooled(
+              arena->data(), copy_bytes, std::move(arena));
+        }
         size_t copy_page = 0;
         for (size_t i = 0; i < count; ++i) {
           const size_t length = reads[i].length;
           auto &range = ranges[i];
           if (length == 0 || range.copy_offset == kMaxArenaBytes) continue;
-          range.data = static_cast<char *>(copy.data_) + range.copy_offset;
+          range.data = static_cast<char *>(copy.data()) + range.copy_offset;
           size_t offset = range.page_offset;
           for (size_t copied = 0; copied < length; ++copy_page) {
             const size_t bytes =
@@ -473,8 +479,7 @@ class BufferStorage : public IndexStorage {
         }
         const auto &range = ranges[i];
         if (range.copy_offset != kMaxArenaBytes) {
-          *reads[i].block =
-              copy.share_scratch_slice(range.copy_offset, reads[i].length);
+          *reads[i].block = copy.slice(range.copy_offset, reads[i].length);
           continue;
         }
         owner_->buffer_pool_handle_->acquire_one(range.first_page);

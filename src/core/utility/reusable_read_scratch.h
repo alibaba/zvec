@@ -4,9 +4,11 @@
 
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/core/framework/index_storage.h>
@@ -24,6 +26,109 @@ class ReusableReadScratch {
   static_assert(kMaxSlots == 64, "slot masks must cover the entire cache");
   using Block = IndexStorage::MemoryBlock;
 
+  // Dedicated read-only arena for resident batch slices. Holds the root reader
+  // lease on a kSharedSliceArena slot (or an unpooled shared backing) and
+  // publishes bounded MBT_SHARED_SCRATCH slices without extra control blocks.
+  class SliceArena {
+   public:
+    SliceArena() = default;
+    ~SliceArena() {
+      reset();
+    }
+    SliceArena(const SliceArena &) = delete;
+    SliceArena &operator=(const SliceArena &) = delete;
+    SliceArena(SliceArena &&rhs) noexcept
+        : data_(std::exchange(rhs.data_, nullptr)),
+          size_(std::exchange(rhs.size_, 0)),
+          lease_(std::move(rhs.lease_)),
+          owner_(std::move(rhs.owner_)) {}
+    SliceArena &operator=(SliceArena &&rhs) noexcept {
+      if (this != &rhs) {
+        reset();
+        data_ = std::exchange(rhs.data_, nullptr);
+        size_ = std::exchange(rhs.size_, 0);
+        lease_ = std::move(rhs.lease_);
+        owner_ = std::move(rhs.owner_);
+      }
+      return *this;
+    }
+
+    void *data() const noexcept {
+      return data_;
+    }
+    size_t size() const noexcept {
+      return size_;
+    }
+
+    void reset() noexcept {
+      if (lease_) {
+        lease_->release();
+        lease_.reset();
+      }
+      owner_.reset();
+      data_ = nullptr;
+      size_ = 0;
+    }
+
+    Block slice(size_t offset, size_t bytes) const noexcept {
+      if (!data_ || (!lease_ && !owner_) || offset > size_ ||
+          bytes > size_ - offset) {
+        return {};
+      }
+      auto *ptr = static_cast<char *>(data_) + offset;
+      if (lease_) {
+        // MakeReusedScratch takes ownership of an existing reader count; retain
+        // once per published slice while reusing the slot's aliasing lease.
+        lease_->retain();
+        Block block = Block::MakeReusedScratch(ptr, lease_,
+                                               /*deep_copy=*/false);
+        block.type_ = Block::MBT_SHARED_SCRATCH;
+        block.scratch_size_ = bytes;
+        return block;
+      }
+      Block block = Block::MakeSharedView(ptr, owner_, /*deep_copy=*/false);
+      block.scratch_size_ = bytes;
+      return block;
+    }
+
+    static SliceArena make_unpooled(void *data, size_t size,
+                                    std::shared_ptr<void> owner) noexcept {
+      SliceArena arena;
+      if (data && owner) {
+        arena.data_ = data;
+        arena.size_ = size;
+        arena.owner_ = std::move(owner);
+      }
+      return arena;
+    }
+
+   private:
+    friend class ReusableReadScratch;
+
+    static SliceArena from_lease(
+        void *data, size_t size,
+        std::shared_ptr<Block::ScratchLease> lease) noexcept {
+      SliceArena arena;
+      arena.data_ = data;
+      arena.size_ = size;
+      arena.lease_ = std::move(lease);
+      return arena;
+    }
+
+    static SliceArena from_block(Block &&backing, size_t size) noexcept {
+      if (backing.type_ != Block::MBT_SHARED_SCRATCH) {
+        return {};
+      }
+      return make_unpooled(backing.data_, size,
+                           std::move(backing.scratch_owner_));
+    }
+
+    void *data_{nullptr};
+    size_t size_{0};
+    std::shared_ptr<Block::ScratchLease> lease_{};
+    std::shared_ptr<void> owner_{};
+  };
+
   ReusableReadScratch() : generation_(next_generation()) {}
   ~ReusableReadScratch() {
     clear();
@@ -31,82 +136,39 @@ class ReusableReadScratch {
   ReusableReadScratch(const ReusableReadScratch &) = delete;
   ReusableReadScratch &operator=(const ReusableReadScratch &) = delete;
 
-  // Callers that already own page pins use optional admission for the cache
-  // bookkeeping as well as for their backing allocation.
+  // Acquire an exclusive whole-buffer scratch block. Copies either deep-copy
+  // into owned memory (deep_copy == true) or share the backing mapping
+  // (deep_copy == false), while a sole reader may still reuse the whole buffer.
   template <bool CanReclaim = true, typename Allocate>
   Block acquire(size_t bytes, size_t alignment, bool deep_copy,
-                Allocate allocate) try {
-    if (bytes > kMaxBytes) return allocate();
-    struct Recent {
-      uint64_t generation{0};
-      Entry *entry{nullptr};
-    };
-    // Non-owning TLS is validated by a never-reused generation before any
-    // dereference. It retains neither storage nor budget after close/exit.
-    static thread_local std::array<Recent, 8> recent;
-    static thread_local size_t next = 0;
-    for (const auto &hit : recent) {
-      if (hit.generation == generation_) {
-        return hit.entry->worker->template acquire<CanReclaim>(
-            hit.entry->worker, bytes, alignment, deep_copy, allocate);
-      }
-    }
+                Allocate allocate) {
+    const Mode mode =
+        deep_copy ? Mode::kExclusiveDeepCopy : Mode::kExclusiveSharedCopy;
+    return acquire_impl<Block, CanReclaim>(
+        bytes, alignment, mode, allocate,
+        [](Block &&backing) noexcept { return std::move(backing); },
+        [deep_copy](BorrowedSlot &&borrowed) noexcept {
+          return Block::MakeReusedScratch(borrowed.data, borrowed.lease,
+                                          deep_copy);
+        });
+  }
 
-    std::unique_lock<std::mutex> lock(mutex_);
-    const auto thread = std::this_thread::get_id();
-    Entry *empty = nullptr;
-    for (auto &entry : entries_) {
-      if (entry.worker && entry.thread == thread) {
-        recent[next++ % recent.size()] = {generation_, &entry};
-        lock.unlock();
-        return entry.worker->acquire<CanReclaim>(entry.worker, bytes, alignment,
-                                                 deep_copy, allocate);
-      }
-      if (!entry.worker && !empty) empty = &entry;
-    }
-    if (!empty) {
-      lock.unlock();
-      return allocate();
-    }
-
-    // Allocate the required payload first. Optional cache bookkeeping must
-    // never make a read fail that fits through the original allocation path.
-    Block backing = allocate();
-    const bool first = metadata_.bytes() == 0;
-    try {
-      if (first) {
-        if constexpr (CanReclaim) {
-          metadata_.add(sizeof(entries_));
-        } else {
-          metadata_.add_for_allocation<false>(sizeof(entries_), [] {});
-        }
-      }
-      auto worker =
-          std::allocate_shared<Worker>(ScratchAllocator<Worker, CanReclaim>{});
-      // Optional owner registration may allocate. Keep the required backing
-      // outside the worker until construction succeeds so refusal can return
-      // it.
-      if (!worker->initialize(worker, backing, bytes, deep_copy)) {
-        if (first) metadata_.retain_at_most(0);
-        return backing;
-      }
-      empty->thread = thread;
-      empty->worker = std::move(worker);
-      recent[next++ % recent.size()] = {generation_, empty};
-    } catch (const std::bad_alloc &) {
-      if (first) metadata_.retain_at_most(0);
-      return backing;
-    }
-    lock.unlock();
-    return backing;
-  } catch (const std::bad_alloc &) {
-    // Idle cache backing is optional. Return it before retrying a required
-    // allocation; never discard a buffer still referenced by a result.
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (auto &entry : entries_) {
-      if (entry.worker) entry.worker->discard_idle();
-    }
-    return allocate();
+  // Dedicated resident batch-slice arena. Callers already own page pins, so
+  // optional admission (<false>) applies to both cache bookkeeping and backing.
+  // Published slices come exclusively from kSharedSliceArena slots whose
+  // ScratchLease::reusable() always returns false.
+  template <typename Allocate>
+  SliceArena acquire_slice_arena(size_t bytes, size_t alignment,
+                                 Allocate allocate) {
+    return acquire_impl<SliceArena, /*CanReclaim=*/false>(
+        bytes, alignment, Mode::kSharedSliceArena, allocate,
+        [bytes](Block &&backing) noexcept {
+          return SliceArena::from_block(std::move(backing), bytes);
+        },
+        [bytes](BorrowedSlot &&borrowed) noexcept {
+          return SliceArena::from_lease(borrowed.data, bytes,
+                                        std::move(borrowed.lease));
+        });
   }
 
   // Called after storage readers stop. Retained result blocks remain valid.
@@ -121,6 +183,30 @@ class ReusableReadScratch {
   }
 
  private:
+  enum class Mode : uint8_t {
+    kExclusiveDeepCopy,
+    kExclusiveSharedCopy,
+    kSharedSliceArena,
+  };
+
+  static constexpr bool is_deep_copy(Mode mode) noexcept {
+    return mode == Mode::kExclusiveDeepCopy;
+  }
+
+  struct BorrowedSlot {
+    void *data{nullptr};
+    std::shared_ptr<Block::ScratchLease> lease;
+  };
+
+  class Worker;
+  struct Entry;
+
+  template <typename Result, bool CanReclaim, typename Allocate,
+            typename FromUnpooled, typename BorrowSlot>
+  Result acquire_impl(size_t bytes, size_t alignment, Mode mode,
+                      Allocate &allocate, FromUnpooled &&from_unpooled,
+                      BorrowSlot &&borrow_slot);
+
   template <typename T, bool CanReclaim>
   using ScratchAllocator =
       std::conditional_t<CanReclaim, ailego::BudgetedAllocator<T>,
@@ -142,43 +228,48 @@ class ReusableReadScratch {
       ailego::BlockEvictionQueue::get_instance().set_invalid(this);
     }
 
+    template <typename Result, typename BorrowSlot>
     bool initialize(const std::shared_ptr<Worker> &self, Block &backing,
-                    size_t capacity, bool deep_copy) {
+                    size_t capacity, Mode mode, BorrowSlot &borrow_slot,
+                    Result *result) {
       std::lock_guard<std::mutex> lock(mutex_);
       if (!enqueue_locked()) return false;
       first_.backing = std::move(backing);
       first_.capacity = capacity;
-      first_.deep_copy = deep_copy;
+      first_.mode = mode;
       retained_ = capacity;
       allocated_ = 1;
       // Protect the required first result before unlocking or publishing the
       // worker. Pressure must not reclaim it and force another allocation.
-      backing = borrow(self, 0, deep_copy);
+      *result = borrow_slot(borrow_lease(self, 0));
       return true;
     }
 
-    template <bool CanReclaim, typename Allocate>
-    Block acquire(const std::shared_ptr<Worker> &self, size_t bytes,
-                  size_t alignment, bool deep_copy, Allocate allocate) {
+    template <typename Result, bool CanReclaim, typename Allocate,
+              typename FromUnpooled, typename BorrowSlot>
+    Result acquire(const std::shared_ptr<Worker> &self, size_t bytes,
+                   size_t alignment, Mode mode, Allocate &allocate,
+                   FromUnpooled &from_unpooled, BorrowSlot &borrow_slot) {
       std::unique_lock<std::mutex> lock(mutex_);
       uint64_t idle = allocated_ & ~busy_;
       while (idle) {
         const size_t index = first_slot(idle);
         auto &cached = slot(index);
-        // A single snapshot must not pin an idle batch arena's full charge
-        // while the other results in a scalar fallback still need buffers.
-        if (cached.deep_copy == deep_copy && cached.fits(bytes, alignment)) {
-          return borrow(self, index, deep_copy);
+        // Keep deep-copy, large exclusive shared-copy, and batch-slice arenas
+        // in separate slots so a single snapshot never pins an idle batch
+        // arena's full charge or mixes slice/exclusive reuse semantics.
+        if (cached.mode == mode && cached.fits(bytes, alignment)) {
+          return borrow_slot(borrow_lease(self, index));
         }
         idle &= idle - 1;
       }
 
-      // Shared mapped results can outlive their source for a long time. Keep
-      // their compact single-slot cache instead of attaching an overflow table
-      // and unrelated mappings to one retained result.
-      if (!deep_copy && busy_) {
+      // Shared mapped results and batch arenas can outlive their source for a
+      // long time. Keep their compact single-slot cache instead of attaching an
+      // overflow table and unrelated mappings to one retained result.
+      if (!is_deep_copy(mode) && busy_) {
         lock.unlock();
-        return allocate();
+        return from_unpooled(allocate());
       }
 
       // Retain at most 64 KiB of payload per worker, including every live
@@ -188,14 +279,14 @@ class ReusableReadScratch {
       idle = allocated_ & ~busy_;
       if (!empty && !idle) {
         lock.unlock();
-        return allocate();
+        return from_unpooled(allocate());
       }
       const size_t index = first_slot(idle ? idle : empty);
       const size_t previous =
           (allocated_ & (uint64_t{1} << index)) ? slot(index).capacity : 0;
       if (bytes > kMaxBytes - (retained_ - previous)) {
         lock.unlock();
-        return allocate();
+        return from_unpooled(allocate());
       }
       // Admission keeps the previous backing charged until replacement
       // succeeds. Failure unwinds the lock before the outer idle-cache trim.
@@ -205,7 +296,7 @@ class ReusableReadScratch {
         // The read already fits. Failed optional queue metadata must neither
         // reject it nor leave idle backing outside the pressure reclaim path.
         discard_idle_locked();
-        return replacement;
+        return from_unpooled(std::move(replacement));
       }
       if (index && !overflow_) {
         try {
@@ -213,16 +304,16 @@ class ReusableReadScratch {
               ScratchAllocator<Overflow, CanReclaim>{}, this);
         } catch (const std::bad_alloc &) {
           // Required data already fits; optional pooling must not reject it.
-          return replacement;
+          return from_unpooled(std::move(replacement));
         }
       }
       auto &cached = slot(index);
       retained_ = retained_ - previous + bytes;
       cached.backing = std::move(replacement);
       cached.capacity = bytes;
-      cached.deep_copy = deep_copy;
+      cached.mode = mode;
       allocated_ |= uint64_t{1} << index;
-      return borrow(self, index, deep_copy);
+      return borrow_slot(borrow_lease(self, index));
     }
 
     void discard_idle() {
@@ -365,11 +456,12 @@ class ReusableReadScratch {
       }
       bool reusable(size_t bytes, size_t alignment) const noexcept override {
         std::lock_guard<std::mutex> lock(worker->mutex_);
-        // Shared batch-slice arenas (deep_copy == false) must never advertise
-        // writable caller reuse, including to older SDK headers that invoke
-        // ScratchLease::reusable() directly without checking
-        // MBT_SHARED_SCRATCH.
-        return deep_copy && readers == 1 && fits(bytes, alignment);
+        // Shared batch-slice arenas must never advertise writable caller reuse,
+        // including to older SDK headers that invoke ScratchLease::reusable()
+        // directly. Exclusive whole buffers (both deep-copy and >=2-page
+        // shared-copy) remain reusable by their sole reader.
+        return mode != Mode::kSharedSliceArena && readers == 1 &&
+               fits(bytes, alignment);
       }
       bool fits(size_t bytes, size_t alignment) const {
         return capacity >= bytes &&
@@ -378,7 +470,7 @@ class ReusableReadScratch {
       }
       Worker *worker{nullptr};
       size_t index{0}, readers{0}, capacity{0};
-      bool deep_copy{false};
+      Mode mode{Mode::kExclusiveDeepCopy};
       Block backing;
     };
     struct Overflow {
@@ -397,8 +489,8 @@ class ReusableReadScratch {
       assert(mask);
       return static_cast<size_t>(ailego_ctz64(mask));
     }
-    Block borrow(const std::shared_ptr<Worker> &self, size_t index,
-                 bool deep_copy) {
+    BorrowedSlot borrow_lease(const std::shared_ptr<Worker> &self,
+                              size_t index) {
       auto &cached = slot(index);
       assert(!cached.readers);
       // Every cached allocation is enrolled before publication. A failed
@@ -409,9 +501,8 @@ class ReusableReadScratch {
       busy_ |= uint64_t{1} << index;
       // Aliasing ownership keeps all slot addresses stable across close and
       // cross-thread destruction without allocating a control block per read.
-      return Block::MakeReusedScratch(
-          const_cast<void *>(cached.backing.data()),
-          std::shared_ptr<Block::ScratchLease>(self, &cached), deep_copy);
+      return {const_cast<void *>(cached.backing.data()),
+              std::shared_ptr<Block::ScratchLease>(self, &cached)};
     }
     mutable std::mutex mutex_;
     std::atomic<ailego::version_t> membership_{0};
@@ -436,4 +527,86 @@ class ReusableReadScratch {
   ailego::MemoryReservation metadata_;
   std::array<Entry, kMaxWorkers> entries_{};
 };
+
+template <typename Result, bool CanReclaim, typename Allocate,
+          typename FromUnpooled, typename BorrowSlot>
+Result ReusableReadScratch::acquire_impl(size_t bytes, size_t alignment,
+                                         Mode mode, Allocate &allocate,
+                                         FromUnpooled &&from_unpooled,
+                                         BorrowSlot &&borrow_slot) try {
+  if (bytes > kMaxBytes) return from_unpooled(allocate());
+  struct Recent {
+    uint64_t generation{0};
+    Entry *entry{nullptr};
+  };
+  // Non-owning TLS is validated by a never-reused generation before any
+  // dereference. It retains neither storage nor budget after close/exit.
+  static thread_local std::array<Recent, 8> recent;
+  static thread_local size_t next = 0;
+  for (const auto &hit : recent) {
+    if (hit.generation == generation_) {
+      return hit.entry->worker->template acquire<Result, CanReclaim>(
+          hit.entry->worker, bytes, alignment, mode, allocate, from_unpooled,
+          borrow_slot);
+    }
+  }
+
+  std::unique_lock<std::mutex> lock(mutex_);
+  const auto thread = std::this_thread::get_id();
+  Entry *empty = nullptr;
+  for (auto &entry : entries_) {
+    if (entry.worker && entry.thread == thread) {
+      recent[next++ % recent.size()] = {generation_, &entry};
+      lock.unlock();
+      return entry.worker->template acquire<Result, CanReclaim>(
+          entry.worker, bytes, alignment, mode, allocate, from_unpooled,
+          borrow_slot);
+    }
+    if (!entry.worker && !empty) empty = &entry;
+  }
+  if (!empty) {
+    lock.unlock();
+    return from_unpooled(allocate());
+  }
+
+  // Allocate the required payload first. Optional cache bookkeeping must
+  // never make a read fail that fits through the original allocation path.
+  Block backing = allocate();
+  const bool first = metadata_.bytes() == 0;
+  try {
+    if (first) {
+      if constexpr (CanReclaim) {
+        metadata_.add(sizeof(entries_));
+      } else {
+        metadata_.add_for_allocation<false>(sizeof(entries_), [] {});
+      }
+    }
+    auto worker =
+        std::allocate_shared<Worker>(ScratchAllocator<Worker, CanReclaim>{});
+    // Optional owner registration may allocate. Keep the required backing
+    // outside the worker until construction succeeds so refusal can return it.
+    Result result;
+    if (!worker->initialize(worker, backing, bytes, mode, borrow_slot,
+                            &result)) {
+      if (first) metadata_.retain_at_most(0);
+      return from_unpooled(std::move(backing));
+    }
+    empty->thread = thread;
+    empty->worker = std::move(worker);
+    recent[next++ % recent.size()] = {generation_, empty};
+    lock.unlock();
+    return result;
+  } catch (const std::bad_alloc &) {
+    if (first) metadata_.retain_at_most(0);
+    return from_unpooled(std::move(backing));
+  }
+} catch (const std::bad_alloc &) {
+  // Idle cache backing is optional. Return it before retrying a required
+  // allocation; never discard a buffer still referenced by a result.
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (auto &entry : entries_) {
+    if (entry.worker) entry.worker->discard_idle();
+  }
+  return from_unpooled(allocate());
+}
 }  // namespace zvec::core

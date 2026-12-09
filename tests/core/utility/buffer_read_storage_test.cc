@@ -30,6 +30,7 @@
 #include <zvec/ailego/io/file.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
+#include "utility/reusable_read_scratch.h"
 #include "utility/utility_params.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
 
@@ -310,6 +311,59 @@ TEST_F(BufferReadStorageTest, CrossPageReadReusesExclusiveScratchAtFullBudget) {
   EXPECT_EQ(charged, pool.external_used());
   EXPECT_EQ(0, std::memcmp(payload_.data() + offset + 7, block.data(), length));
   EXPECT_EQ(0, std::memcmp(payload_.data() + offset, copy.data(), length));
+}
+
+TEST_F(BufferReadStorageTest,
+       LargeCrossPageReadReusesExclusiveScratchAtFullBudget) {
+  auto storage = create_storage(BUFFER_READ_STORAGE_WARMUP_SEQUENTIAL);
+  ASSERT_NE(storage, nullptr);
+  ASSERT_EQ(0, storage->open(file_path_, false));
+  auto segment = storage->get("payload");
+  ASSERT_NE(segment, nullptr);
+
+  constexpr size_t kAlign = 4096UL;
+  const size_t offset = 1;
+  const size_t length = 2 * ailego::kVectorPageSize + 128;
+  const size_t aligned_length = (length + (kAlign - 1UL)) & ~(kAlign - 1UL);
+  ASSERT_GE(aligned_length, 2 * ailego::kVectorPageSize);
+  ASSERT_LE(aligned_length, ReusableReadScratch::kMaxBytes);
+  ASSERT_LE(offset + 7 + length, payload_.size());
+
+  // First read must take the pooled >=2-page BudgetedMappedBuffer path
+  // (kExclusiveSharedCopy) rather than an unpooled fallback.
+  IndexStorage::MemoryBlock block;
+  ASSERT_EQ(length, segment->read(offset, block, length));
+  ASSERT_EQ(IndexStorage::MemoryBlock::MBT_REUSABLE_SCRATCH, block.type_);
+  const void *scratch = block.data();
+  ASSERT_NE(nullptr, scratch);
+  EXPECT_EQ(0, std::memcmp(payload_.data() + offset, block.data(), length));
+  EXPECT_TRUE(block.can_reuse_scratch(length, kAlign));
+
+  // Copies share the mapped backing and temporarily block writable reuse until
+  // only the caller's block remains.
+  {
+    auto alias = block;
+    EXPECT_EQ(scratch, alias.data());
+    EXPECT_FALSE(block.can_reuse_scratch(length, kAlign));
+  }
+  EXPECT_TRUE(block.can_reuse_scratch(length, kAlign));
+
+  // Keep source pages resident and exhaust remaining budget completely.
+  std::array<IndexStorage::MemoryBlock, 5> pins;
+  for (size_t i = 0; i < pins.size(); ++i) {
+    ASSERT_EQ(1u, segment->read(std::min(i * ailego::kVectorPageSize,
+                                         payload_.size() - 1),
+                                pins[i], 1));
+  }
+  auto &pool = ailego::PoolPayloadBudget::get_instance();
+  ailego::MemoryReservation pressure;
+  pressure.add(pool.available());
+  const size_t charged = pool.external_used();
+
+  ASSERT_EQ(length, segment->read(offset + 7, block, length));
+  EXPECT_EQ(scratch, block.data());
+  EXPECT_EQ(charged, pool.external_used());
+  EXPECT_EQ(0, std::memcmp(payload_.data() + offset + 7, block.data(), length));
 }
 
 TEST_F(BufferReadStorageTest, MemoryBlockPinsUntilReset) {
