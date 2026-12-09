@@ -2827,6 +2827,11 @@ void VecBufferPool::write_pinned_fragments(
 }
 
 PageWriteStatus VecBufferPool::write_fragments_status(
+    const VecBufferWriteFragment *fragments, size_t count) {
+  return write_fragments_status_staged(fragments, count, {});
+}
+
+PageWriteStatus VecBufferPool::write_fragments_status_staged(
     const VecBufferWriteFragment *fragments, size_t count,
     const std::function<void()> &on_prepared) try {
   WriteFragmentLayout layout;
@@ -3441,9 +3446,14 @@ int VecBufferPoolHandle::write_fragments(
 }
 
 PageWriteStatus VecBufferPoolHandle::write_fragments_status(
+    const VecBufferWriteFragment *fragments, size_t count) {
+  return pool_.write_fragments_status(fragments, count);
+}
+
+PageWriteStatus VecBufferPoolHandle::write_fragments_status_staged(
     const VecBufferWriteFragment *fragments, size_t count,
     const std::function<void()> &on_prepared) {
-  return pool_.write_fragments_status(fragments, count, on_prepared);
+  return pool_.write_fragments_status_staged(fragments, count, on_prepared);
 }
 
 int VecBufferPoolHandle::write_meta(size_t offset, size_t length,

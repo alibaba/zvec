@@ -1106,8 +1106,9 @@ class BufferStorage : public IndexStorage {
         return false;
 
       if (write_end != 0) {
-        const auto status = owner_->buffer_pool_handle_->write_fragments_status(
-            fragments.data(), count, on_prepared);
+        const auto status =
+            owner_->buffer_pool_handle_->write_fragments_status_staged(
+                fragments.data(), count, on_prepared);
         if (status != ailego::PageWriteStatus::kOk) {
           if (status == ailego::PageWriteStatus::kNoMemory)
             buffer_storage_write_error = IndexError_NoMemory;

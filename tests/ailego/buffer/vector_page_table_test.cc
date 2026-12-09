@@ -147,6 +147,10 @@ struct VectorPageTableTestPeer {
 };
 
 struct VecBufferPoolTestPeer {
+  static constexpr auto write_fragments_status() {
+    return &VecBufferPool::write_fragments_status;
+  }
+
   static char *pin_writeback(VecBufferPool &pool, block_id_t id, bool *failed,
                              bool wait = true) {
     return pool.acquire_writeback_block(id, failed, wait);
@@ -3750,6 +3754,24 @@ TEST_F(BufferPoolTest, ReinitializationReleasesSlabMappings) {
   EXPECT_EQ(0u, reinitialized.slab_count);
   EXPECT_EQ(0u, reinitialized.slab_mapped_bytes);
   EXPECT_EQ(0u, reinitialized.slab_header_bytes);
+}
+
+TEST_F(BufferPoolTest, WriteFragmentsStatusRetainsTwoParameterEntryPoints) {
+  using PoolWrite = PageWriteStatus (VecBufferPool::*)(
+      const VecBufferWriteFragment *, size_t);
+  using HandleWrite = PageWriteStatus (VecBufferPoolHandle::*)(
+      const VecBufferWriteFragment *, size_t);
+  const PoolWrite pool_write = VecBufferPoolTestPeer::write_fragments_status();
+  const auto handle_entry = &VecBufferPoolHandle::write_fragments_status;
+  const HandleWrite handle_write = handle_entry;
+
+  init_vec_pool(/*capacity_pages=*/4, /*file_pages=*/2, /*writable=*/true);
+  VecBufferPool pool(new_file(2), true);
+  ASSERT_EQ(0, pool.init());
+  auto handle = pool.get_handle();
+  const VecBufferWriteFragment fragment{0, 1, "X"};
+  EXPECT_EQ(PageWriteStatus::kOk, (pool.*pool_write)(&fragment, 1));
+  EXPECT_EQ(PageWriteStatus::kOk, (handle.*handle_write)(&fragment, 1));
 }
 
 TEST_F(BufferPoolTest, CrossPageWriteAdmissionFailurePreservesAllBytes) {

@@ -963,8 +963,10 @@ class ZVEC_AILEGO_API VecBufferPool {
                                      const char *src,
                                      size_t *written = nullptr);
   PageWriteStatus write_fragments_status(
+      const VecBufferWriteFragment *fragments, size_t count);
+  PageWriteStatus write_fragments_status_staged(
       const VecBufferWriteFragment *fragments, size_t count,
-      const std::function<void()> &on_prepared = {});
+      const std::function<void()> &on_prepared);
   struct WriteFragmentLayout {
     block_id_t page_id{0};
     bool has_data{false};
@@ -1171,8 +1173,12 @@ class ZVEC_AILEGO_API VecBufferPoolHandle {
   //! Apply ordered fragments after acquiring every destination page.
   //! Admission failure leaves all destination bytes unchanged.
   PageWriteStatus write_fragments_status(
+      const VecBufferWriteFragment *fragments, size_t count);
+
+  //! Run the callback after page admission and before writing any fragments.
+  PageWriteStatus write_fragments_status_staged(
       const VecBufferWriteFragment *fragments, size_t count,
-      const std::function<void()> &on_prepared = {});
+      const std::function<void()> &on_prepared);
 
   int write_meta(size_t offset, size_t length, const char *buffer);
 
