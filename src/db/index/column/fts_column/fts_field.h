@@ -28,25 +28,120 @@ struct FtsDocumentLength {
   uint32_t length{0};
 };
 
-// Independent lookup workspace for a source scan or merge. The primary
-// window pins flat codes; rare overflow lookups cannot displace these bytes.
-class FtsDocumentReader {
+// Borrowed lookup workspace for cursors and field scans that already pin the
+// owning FtsFieldReader. Avoids copying shared_ptr<FtsContainerReader> per
+// cursor and provides fast page-batched and inline lookups.
+class FtsDocumentWindow {
  public:
   Result<FtsDocumentLength> at(uint32_t row);
+  Status at_batch(const uint32_t *docs, const uint32_t *tfs, uint32_t count,
+                  uint32_t *out_lengths);
+  Status at_batch_unit_tf(const uint32_t *docs, uint32_t count,
+                          uint32_t *out_lengths);
+  // Best-effort exact minimum length across a dense block (single-page span)
+  // for tightening runtime-verified tf==1 block bounds without extra page pins.
+  bool try_min_length_dense(const uint32_t *docs, uint32_t count,
+                            uint32_t *out_min_length);
+
+  inline Status at_present(uint32_t row, uint32_t tf, uint32_t *out_length) {
+    if (!(full_mapped_ && values_.counting_ranges()) && row >= first_ &&
+        row - first_ < count_) {
+      if (layout_.width == 1) {
+        const uint32_t code =
+            static_cast<uint8_t>(codes_[static_cast<size_t>(row - first_)]);
+        if (code != 0 && code != UINT8_MAX) {
+          const uint32_t len = code - 1;
+          if (tf <= len) {
+            *out_length = len;
+            return Status::OK();
+          }
+        }
+      } else if (layout_.width == 2) {
+        uint16_t code = 0;
+#if defined(_WIN32) || \
+    (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        std::memcpy(&code, codes_.data() + static_cast<size_t>(row - first_) * 2,
+                    2);
+#else
+        const auto *p = reinterpret_cast<const uint8_t *>(codes_.data()) +
+                        static_cast<size_t>(row - first_) * 2;
+        code = static_cast<uint16_t>(p[0] | (uint32_t{p[1]} << 8));
+#endif
+        if (code != 0 && code != UINT16_MAX) {
+          const uint32_t len = code - 1;
+          if (tf <= len) {
+            *out_length = len;
+            return Status::OK();
+          }
+        }
+      }
+    }
+    return at_present_slow(row, tf, out_length);
+  }
 
  private:
   friend class FtsFieldReader;
   friend class FtsPostingCursor;
-  FtsDocumentReader(const FtsSectionReader::Layout &lengths,
+  friend class FtsDocumentReader;
+  // Best-effort full-section mmap pin (still reserves budget once). Returns
+  // nullptr in BufferPool mode, scan_view, or when read stats are enabled.
+  inline const uint8_t *try_flat_u8() {
+    if (layout_.width != 1 || layout_.rows == 0 ||
+        layout_.rows > UINT32_MAX || values_.counting_ranges()) {
+      return nullptr;
+    }
+    if (full_mapped_ && first_ == 0 && count_ == layout_.rows) {
+      return reinterpret_cast<const uint8_t *>(codes_.data());
+    }
+    if (values_.can_map_full() && refill(0).ok() && full_mapped_ &&
+        first_ == 0 && count_ == layout_.rows) {
+      return reinterpret_cast<const uint8_t *>(codes_.data());
+    }
+    return nullptr;
+  }
+  inline const char *try_flat_u16_bytes() {
+    if (layout_.width != 2 || layout_.rows == 0 ||
+        layout_.rows > UINT32_MAX || values_.counting_ranges()) {
+      return nullptr;
+    }
+    if (full_mapped_ && first_ == 0 && count_ == layout_.rows) {
+      return codes_.data();
+    }
+    if (values_.can_map_full() && refill(0).ok() && full_mapped_ &&
+        first_ == 0 && count_ == layout_.rows) {
+      return codes_.data();
+    }
+    return nullptr;
+  }
+
+  FtsDocumentWindow(const FtsSectionReader::Layout *lengths,
                     format::DocLengthLayout layout)
-      : section_(lengths), values_(section_), layout_(layout) {}
+      : values_(*lengths), aux_(*lengths), layout_(layout) {}
+  Status refill(uint32_t row);
+  Status at_present_slow(uint32_t row, uint32_t tf, uint32_t *out_length);
   Result<FtsDocumentLength> read_aux(uint32_t row, uint32_t code);
-  FtsSectionReader::Layout section_;
   FtsSectionWindow values_;
+  FtsSectionWindow aux_;
   format::DocLengthLayout layout_;
-  std::unique_ptr<FtsSectionReader> aux_;
   std::string_view codes_;
   uint32_t first_{0}, count_{0};
+  bool full_mapped_{false};
+};
+
+// Independent owning lookup workspace for a source scan or merge.
+class FtsDocumentReader {
+ public:
+  Result<FtsDocumentLength> at(uint32_t row) {
+    return window_.at(row);
+  }
+
+ private:
+  friend class FtsFieldReader;
+  FtsDocumentReader(const FtsSectionReader::Layout &lengths,
+                    format::DocLengthLayout layout)
+      : section_(lengths), window_(&section_, layout) {}
+  FtsSectionReader::Layout section_;
+  FtsDocumentWindow window_;
 };
 
 // Private build-table state, serialized as two uint32 words. Only (0, MAX)
@@ -180,6 +275,7 @@ class FtsFieldWriter {
 };
 
 class FtsFieldReader;
+class FtsTopK;
 struct FtsTermTopK;
 
 class FtsPostingCursor {
@@ -212,7 +308,7 @@ class FtsPostingCursor {
   std::shared_ptr<FtsFieldReader> owner_;
   FtsDictionaryEntry term_;
   FtsSectionWindow postings_, skips_;
-  FtsDocumentReader lengths_;
+  FtsDocumentWindow lengths_;
   FtsSectionWindow position_index_, single_positions_;
   format::PostingBlock block_;
   std::array<uint32_t, FtsPostingBatch::kCapacity> batch_lengths_{};
@@ -252,6 +348,10 @@ class FtsFieldReader : public std::enable_shared_from_this<FtsFieldReader> {
   // Unfiltered scan. The caller supplies the scoring statistics and row domain.
   Status collect_topk(const FtsDictionaryEntry &term, const FtsTermTopK &out,
                       uint32_t begin, uint32_t end);
+  // Windowed MaxScore Top-K evaluator for unfiltered flat TERM OR queries.
+  Status collect_or_topk(
+      const std::vector<std::pair<const FtsDictionaryEntry *, float>> &terms,
+      SegmentStatsSnapshot stats, BM25Params params, FtsTopK &topk);
   Result<FtsDocumentLength> document(uint32_t row);
   Result<std::unique_ptr<FtsDocumentReader>> documents();
   const format::FieldMetadata &metadata() const;
@@ -274,9 +374,11 @@ class FtsFieldReader : public std::enable_shared_from_this<FtsFieldReader> {
 
  private:
   friend class FtsPostingCursor;
+  class OrRunner;
   explicit FtsFieldReader(BM25Params params) : scorer_(params) {}
   bool usable_bounds(float boost) const;
   void prepare_score_cache();
+  void prepare_or_cache();
   FtsContainerReader::Pointer container_;
   FtsDictionaryReader::Pointer dictionary_;
   uint32_t field_{0};
@@ -293,6 +395,26 @@ class FtsFieldReader : public std::enable_shared_from_this<FtsFieldReader> {
   std::once_flag score_cache_once_;
   std::unique_ptr<ScoreSlot[]> score_cache_;
   size_t score_cache_size_{0};
+  // Optional runtime-verified bf16 upper-bound cache for multi-term OR
+  // Block-Max MaxScore pruning. Charged to MemoryLimitPool and released on
+  // reader destruction.
+  std::once_flag or_cache_once_;
+  std::unique_ptr<std::atomic<uint16_t>[]> or_block_norms_;
+  std::unique_ptr<std::atomic<uint8_t>[]> or_block_max_tf_;
+  size_t or_block_count_{0};
+  std::unique_ptr<std::atomic<uint64_t>[]> or_term_norms_;
+  size_t or_term_slots_{0};
+  size_t or_cache_charged_bytes_{0};
+  // Precomputed BM25 TF-length normalization lookup tables for tf in [1, 8]
+  // and dl in [1, 511] matching scorer_.params() and scorer_.stats().avg_doc_len()
+  // bit-for-bit. Entry norm_lut_[t][dl] holds norm(min(dl, t + 1), dl), and
+  // dl_bound_lut_[dl] holds {norm(1, dl), norm(2, dl), norm(4, dl), norm(8, dl)}
+  // contiguously in one 16-byte cache line for fast length-based pruning.
+  static constexpr uint32_t kNormLutSize = 512;
+  static constexpr uint32_t kNormLutMaxTf = 8;
+  bool norm_lut_valid_{false};
+  std::array<std::array<float, kNormLutSize>, kNormLutMaxTf> norm_lut_{};
+  alignas(16) std::array<std::array<float, 4>, kNormLutSize> dl_bound_lut_{};
 };
 
 }  // namespace zvec::fts

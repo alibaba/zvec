@@ -19,6 +19,7 @@
 #include <cstring>
 #include <limits>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
+#include "iterator/fts_score_bound.h"
 #include "fts_field.h"
 #include "fts_reader.h"
 
@@ -28,6 +29,10 @@ namespace {
 // Shared across fields and collections so optional, long-lived bounds cannot
 // consume the page pool in a wide schema.
 std::atomic<size_t> score_cache_bytes{0};
+std::atomic<size_t> or_cache_bytes{0};
+
+constexpr uint16_t kBf16Unknown = 0x0000u;
+constexpr uint8_t kMaxTfUnknown = 0x00u;
 
 bool SupportsFiniteBounds() {
 #if defined(__FAST_MATH__) || defined(_M_FP_FAST) || FLT_EVAL_METHOD != 0 || \
@@ -84,7 +89,6 @@ float RescaleVerifiedBound(float bound, float source_weight, float weight) {
   return weight * norm;
 }
 
-
 }  // namespace
 
 Result<FtsFieldReader::Pointer> FtsFieldReader::Open(
@@ -131,6 +135,30 @@ Result<FtsFieldReader::Pointer> FtsFieldReader::Open(
   reader->field_ = field;
   reader->scorer_.update_stats(reader->metadata().scoring_document_count,
                                reader->metadata().total_tokens);
+  const float avg_dl = reader->scorer_.stats().avg_doc_len();
+  if (avg_dl > 0.0f && std::isfinite(avg_dl)) {
+    std::array<uint32_t, FtsFieldReader::kNormLutSize - 1> dls{};
+    std::array<uint32_t, FtsFieldReader::kNormLutSize - 1> tfs{};
+    for (uint32_t dl = 1; dl < FtsFieldReader::kNormLutSize; ++dl) {
+      dls[dl - 1] = dl;
+    }
+    for (uint32_t t = 0; t < FtsFieldReader::kNormLutMaxTf; ++t) {
+      const uint32_t tf = t + 1u;
+      reader->norm_lut_[t][0] = 0.0f;
+      for (uint32_t dl = 1; dl < FtsFieldReader::kNormLutSize; ++dl) {
+        tfs[dl - 1] = dl < tf ? dl : tf;
+      }
+      BM25Scorer::score_payload_batch(1.0f, tfs.data(), dls.data(), dls.size(),
+                                      params, avg_dl,
+                                      reader->norm_lut_[t].data() + 1);
+    }
+    for (uint32_t dl = 0; dl < FtsFieldReader::kNormLutSize; ++dl) {
+      reader->dl_bound_lut_[dl] = {
+          reader->norm_lut_[0][dl], reader->norm_lut_[1][dl],
+          reader->norm_lut_[3][dl], reader->norm_lut_[7][dl]};
+    }
+    reader->norm_lut_valid_ = true;
+  }
   return reader;
 }
 
@@ -141,6 +169,99 @@ FtsFieldReader::~FtsFieldReader() {
     ailego::MemoryLimitPool::get_instance().release_metadata(bytes);
     score_cache_bytes.fetch_sub(bytes, std::memory_order_relaxed);
   }
+  if (or_cache_charged_bytes_ != 0) {
+    const size_t bytes = or_cache_charged_bytes_;
+    or_block_norms_.reset();
+    or_block_max_tf_.reset();
+    or_term_norms_.reset();
+    or_block_count_ = 0;
+    or_term_slots_ = 0;
+    or_cache_charged_bytes_ = 0;
+    ailego::MemoryLimitPool::get_instance().release_metadata(bytes);
+    or_cache_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+  }
+}
+
+void FtsFieldReader::prepare_or_cache() {
+  std::call_once(or_cache_once_, [this] {
+    auto &pool = ailego::MemoryLimitPool::get_instance();
+    const size_t capacity = pool.capacity();
+    const size_t limit = std::min<size_t>(1u << 20, capacity / 32);
+    if (limit < 64) {
+      return;
+    }
+    const uint64_t records = skips_.size() / format::kPostingSkipBytes;
+    const size_t block_budget = (limit * 3) / 4;
+    constexpr size_t kPerBlockBytes =
+        sizeof(std::atomic<uint16_t>) + sizeof(std::atomic<uint8_t>);
+    const size_t block_slots = static_cast<size_t>(
+        std::min<uint64_t>(records, block_budget / kPerBlockBytes));
+    const size_t block_bytes = block_slots * kPerBlockBytes;
+
+    const size_t term_budget = limit - block_bytes;
+    const size_t max_term_slots = term_budget / sizeof(std::atomic<uint64_t>);
+    size_t term_slots = 0;
+    const uint64_t term_count = metadata().term_count;
+    if (term_count > 0 && max_term_slots > 0) {
+      size_t want = 64;
+      while (want < term_count && want < max_term_slots && want < 32768u) {
+        want <<= 1;
+      }
+      while (want > max_term_slots) {
+        want >>= 1;
+      }
+      term_slots = want;
+    }
+    const size_t term_bytes = term_slots * sizeof(std::atomic<uint64_t>);
+    const size_t total_bytes = block_bytes + term_bytes;
+    if (total_bytes == 0 || capacity / 16 < total_bytes) {
+      return;
+    }
+    size_t used = or_cache_bytes.load(std::memory_order_relaxed);
+    do {
+      if (used > capacity / 16 - total_bytes) {
+        return;
+      }
+    } while (!or_cache_bytes.compare_exchange_weak(
+        used, used + total_bytes, std::memory_order_relaxed));
+    if (!pool.try_charge_metadata_without_reclaim(total_bytes)) {
+      or_cache_bytes.fetch_sub(total_bytes, std::memory_order_relaxed);
+      return;
+    }
+    std::unique_ptr<std::atomic<uint16_t>[]> blocks;
+    std::unique_ptr<std::atomic<uint8_t>[]> max_tfs;
+    std::unique_ptr<std::atomic<uint64_t>[]> terms;
+    if (block_slots > 0) {
+      blocks.reset(new (std::nothrow) std::atomic<uint16_t>[block_slots]);
+      max_tfs.reset(new (std::nothrow) std::atomic<uint8_t>[block_slots]);
+      if (!blocks || !max_tfs) {
+        pool.release_metadata(total_bytes);
+        or_cache_bytes.fetch_sub(total_bytes, std::memory_order_relaxed);
+        return;
+      }
+      for (size_t i = 0; i < block_slots; ++i) {
+        blocks[i].store(kBf16Unknown, std::memory_order_relaxed);
+        max_tfs[i].store(kMaxTfUnknown, std::memory_order_relaxed);
+      }
+    }
+    if (term_slots > 0) {
+      terms.reset(new (std::nothrow) std::atomic<uint64_t>[term_slots]);
+      if (!terms) {
+        pool.release_metadata(total_bytes);
+        or_cache_bytes.fetch_sub(total_bytes, std::memory_order_relaxed);
+        return;
+      }
+      for (size_t i = 0; i < term_slots; ++i) {
+        terms[i].store(0, std::memory_order_relaxed);
+      }
+    }
+    or_block_norms_ = std::move(blocks);
+    or_block_max_tf_ = std::move(max_tfs);
+    or_block_count_ = block_slots;
+    or_term_norms_ = std::move(terms);
+    or_term_slots_ = term_slots;
+    or_cache_charged_bytes_ = total_bytes;
+  });
 }
 
 void FtsFieldReader::prepare_score_cache() {
@@ -188,7 +309,7 @@ Result<FtsDictionaryEntry> FtsFieldReader::term_at(uint64_t ordinal) {
 }
 
 Result<FtsDocumentLength> FtsFieldReader::document(uint32_t row) {
-  FtsDocumentReader reader(lengths_, length_layout_);
+  FtsDocumentWindow reader(&lengths_, length_layout_);
   return reader.at(row);
 }
 
@@ -197,30 +318,57 @@ Result<std::unique_ptr<FtsDocumentReader>> FtsFieldReader::documents() {
       new FtsDocumentReader(lengths_, length_layout_));
 }
 
-Result<FtsDocumentLength> FtsDocumentReader::at(uint32_t row) {
-  if (row - first_ >= count_ || row < first_) {
-    if (row >= layout_.rows) {
-      return tl::make_unexpected(
-          Status::InvalidArgument("FTS row is outside segment"));
+Status FtsDocumentWindow::refill(uint32_t row) {
+  if (row >= layout_.rows) {
+    return Status::InvalidArgument("FTS row is outside segment");
+  }
+  if (values_.can_map_full() && layout_.width > 0 &&
+      layout_.rows <= UINT32_MAX) {
+    const uint64_t total_bytes = layout_.rows * layout_.width;
+    if (format::ValidRange(format::DocLengthLayout::kHeaderBytes, total_bytes,
+                           values_.size())) {
+      count_ = 0;
+      auto full = values_.pin_full_mapped();
+      if (!full) {
+        return full.error();
+      }
+      first_ = 0;
+      count_ = static_cast<uint32_t>(layout_.rows);
+      codes_ = full->substr(format::DocLengthLayout::kHeaderBytes,
+                            static_cast<size_t>(total_bytes));
+      full_mapped_ = true;
+      return Status::OK();
     }
-    const auto offset =
-        format::DocLengthLayout::kHeaderBytes + uint64_t{row} * layout_.width;
-    // Borrow contiguous codes through the native page boundary. A posting
-    // batch can inspect all matching codes here without refilling per row.
-    const auto count = std::min<uint64_t>(
-        layout_.rows - row,
-        std::max<size_t>(1, values_.page_remaining(offset) / layout_.width));
-    count_ = 0;
-    auto bytes = values_.read(offset, count * layout_.width);
-    if (!bytes) {
-      return tl::make_unexpected(bytes.error());
+  }
+  full_mapped_ = false;
+  const auto offset =
+      format::DocLengthLayout::kHeaderBytes + uint64_t{row} * layout_.width;
+  // Borrow contiguous codes through the native page boundary. A posting
+  // batch can inspect all matching codes here without refilling per row.
+  const auto count = std::min<uint64_t>(
+      layout_.rows - row,
+      std::max<size_t>(1, values_.page_remaining(offset) / layout_.width));
+  count_ = 0;
+  auto bytes = values_.read(offset, count * layout_.width);
+  if (!bytes) {
+    return bytes.error();
+  }
+  first_ = row;
+  count_ = static_cast<uint32_t>(count);
+  codes_ = *bytes;
+  return Status::OK();
+}
+
+Result<FtsDocumentLength> FtsDocumentWindow::at(uint32_t row) {
+  if ((full_mapped_ && values_.counting_ranges()) || row < first_ ||
+      row - first_ >= count_) {
+    auto status = refill(row);
+    if (!status.ok()) {
+      return tl::make_unexpected(status);
     }
-    first_ = row;
-    count_ = static_cast<uint32_t>(count);
-    codes_ = *bytes;
   }
   const auto *p = reinterpret_cast<const uint8_t *>(codes_.data()) +
-                  (row - first_) * layout_.width;
+                  static_cast<size_t>(row - first_) * layout_.width;
   uint32_t code = p[0];
   if (layout_.width != 1) {
     code |= uint32_t{p[1]} << 8;
@@ -235,13 +383,295 @@ Result<FtsDocumentLength> FtsDocumentReader::at(uint32_t row) {
   return FtsDocumentLength{code != 0, code == 0 ? 0 : code - 1};
 }
 
-Result<FtsDocumentLength> FtsDocumentReader::read_aux(uint32_t row,
-                                                      uint32_t code) {
-  if (!aux_) {
-    aux_ = std::make_unique<FtsSectionReader>(section_);
+Status FtsDocumentWindow::at_present_slow(uint32_t row, uint32_t tf,
+                                          uint32_t *out_length) {
+  auto length = at(row);
+  if (!length) {
+    return length.error();
   }
+  if (!length->present || tf > length->length) {
+    return Corrupt();
+  }
+  *out_length = length->length;
+  return Status::OK();
+}
+
+Status FtsDocumentWindow::at_batch(const uint32_t *docs, const uint32_t *tfs,
+                                   uint32_t count, uint32_t *out_lengths) {
+  if (full_mapped_ && values_.counting_ranges()) {
+    count_ = 0;
+    full_mapped_ = false;
+  }
+  uint32_t i = 0;
+  if (layout_.width == 1) {
+    while (i < count) {
+      const uint32_t row = docs[i];
+      if (row < first_ || row - first_ >= count_) {
+        auto status = refill(row);
+        if (!status.ok()) {
+          return status;
+        }
+      }
+      const uint64_t end = uint64_t{first_} + count_;
+      const auto *base = reinterpret_cast<const uint8_t *>(codes_.data());
+      const uint32_t base_row = first_;
+      while (i < count && docs[i] < end) {
+        const uint32_t r = docs[i];
+        const uint32_t code = base[r - base_row];
+        if (code == 0) {
+          return Corrupt();
+        }
+        uint32_t len;
+        if (code == UINT8_MAX) {
+          auto aux = read_aux(r, code);
+          if (!aux) {
+            return aux.error();
+          }
+          if (!aux->present) {
+            return Corrupt();
+          }
+          len = aux->length;
+        } else {
+          len = code - 1;
+        }
+        if (tfs[i] > len) {
+          return Corrupt();
+        }
+        out_lengths[i] = len;
+        ++i;
+      }
+    }
+    return Status::OK();
+  }
+  if (layout_.width == 2) {
+    while (i < count) {
+      const uint32_t row = docs[i];
+      if (row < first_ || row - first_ >= count_) {
+        auto status = refill(row);
+        if (!status.ok()) {
+          return status;
+        }
+      }
+      const uint64_t end = uint64_t{first_} + count_;
+      const char *base = codes_.data();
+      const uint32_t base_row = first_;
+      while (i < count && docs[i] < end) {
+        const uint32_t r = docs[i];
+        uint16_t code = 0;
+#if defined(_WIN32) || \
+    (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        std::memcpy(&code, base + static_cast<size_t>(r - base_row) * 2, 2);
+#else
+        const auto *p = reinterpret_cast<const uint8_t *>(base) +
+                        static_cast<size_t>(r - base_row) * 2;
+        code = static_cast<uint16_t>(p[0] | (uint32_t{p[1]} << 8));
+#endif
+        if (code == 0) {
+          return Corrupt();
+        }
+        uint32_t len;
+        if (code == UINT16_MAX) {
+          auto aux = read_aux(r, code);
+          if (!aux) {
+            return aux.error();
+          }
+          if (!aux->present) {
+            return Corrupt();
+          }
+          len = aux->length;
+        } else {
+          len = code - 1;
+        }
+        if (tfs[i] > len) {
+          return Corrupt();
+        }
+        out_lengths[i] = len;
+        ++i;
+      }
+    }
+    return Status::OK();
+  }
+  for (; i < count; ++i) {
+    auto length = at(docs[i]);
+    if (!length) {
+      return length.error();
+    }
+    if (!length->present || tfs[i] > length->length) {
+      return Corrupt();
+    }
+    out_lengths[i] = length->length;
+  }
+  return Status::OK();
+}
+
+Status FtsDocumentWindow::at_batch_unit_tf(const uint32_t *docs, uint32_t count,
+                                           uint32_t *out_lengths) {
+  if (full_mapped_ && values_.counting_ranges()) {
+    count_ = 0;
+    full_mapped_ = false;
+  }
+  uint32_t i = 0;
+  if (layout_.width == 1) {
+    while (i < count) {
+      const uint32_t row = docs[i];
+      if (row < first_ || row - first_ >= count_) {
+        auto status = refill(row);
+        if (!status.ok()) {
+          return status;
+        }
+      }
+      const uint64_t end = uint64_t{first_} + count_;
+      const auto *base = reinterpret_cast<const uint8_t *>(codes_.data());
+      const uint32_t base_row = first_;
+      while (i < count && docs[i] < end) {
+        const uint32_t r = docs[i];
+        const uint32_t code = base[r - base_row];
+        if (code < 2) {
+          return Corrupt();
+        }
+        if (code == UINT8_MAX) {
+          auto aux = read_aux(r, code);
+          if (!aux) {
+            return aux.error();
+          }
+          if (!aux->present || aux->length < 1) {
+            return Corrupt();
+          }
+          out_lengths[i] = aux->length;
+        } else {
+          out_lengths[i] = code - 1;
+        }
+        ++i;
+      }
+    }
+    return Status::OK();
+  }
+  if (layout_.width == 2) {
+    while (i < count) {
+      const uint32_t row = docs[i];
+      if (row < first_ || row - first_ >= count_) {
+        auto status = refill(row);
+        if (!status.ok()) {
+          return status;
+        }
+      }
+      const uint64_t end = uint64_t{first_} + count_;
+      const char *base = codes_.data();
+      const uint32_t base_row = first_;
+      while (i < count && docs[i] < end) {
+        const uint32_t r = docs[i];
+        uint16_t code = 0;
+#if defined(_WIN32) || \
+    (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        std::memcpy(&code, base + static_cast<size_t>(r - base_row) * 2, 2);
+#else
+        const auto *p = reinterpret_cast<const uint8_t *>(base) +
+                        static_cast<size_t>(r - base_row) * 2;
+        code = static_cast<uint16_t>(p[0] | (uint32_t{p[1]} << 8));
+#endif
+        if (code < 2) {
+          return Corrupt();
+        }
+        if (code == UINT16_MAX) {
+          auto aux = read_aux(r, code);
+          if (!aux) {
+            return aux.error();
+          }
+          if (!aux->present || aux->length < 1) {
+            return Corrupt();
+          }
+          out_lengths[i] = aux->length;
+        } else {
+          out_lengths[i] = code - 1;
+        }
+        ++i;
+      }
+    }
+    return Status::OK();
+  }
+  for (; i < count; ++i) {
+    auto length = at(docs[i]);
+    if (!length) {
+      return length.error();
+    }
+    if (!length->present || length->length < 1) {
+      return Corrupt();
+    }
+    out_lengths[i] = length->length;
+  }
+  return Status::OK();
+}
+
+bool FtsDocumentWindow::try_min_length_dense(const uint32_t *docs,
+                                             uint32_t count,
+                                             uint32_t *out_min_length) {
+  if (full_mapped_ && values_.counting_ranges()) {
+    count_ = 0;
+    full_mapped_ = false;
+  }
+  if (count == 0 || (layout_.width != 1 && layout_.width != 2)) {
+    return false;
+  }
+  const uint32_t first_doc = docs[0];
+  const uint32_t last_doc = docs[count - 1];
+  if (last_doc >= layout_.rows) {
+    return false;
+  }
+  if (first_doc < first_ || last_doc - first_ >= count_) {
+    if (static_cast<uint64_t>(last_doc - first_doc) * layout_.width > 4096) {
+      return false;
+    }
+    if (first_doc < first_ || first_doc - first_ >= count_) {
+      if (!refill(first_doc).ok()) {
+        return false;
+      }
+    }
+    if (last_doc - first_ >= count_) {
+      return false;
+    }
+  }
+  uint32_t min_code = UINT32_MAX;
+  const uint32_t base_row = first_;
+  if (layout_.width == 1) {
+    const auto *base = reinterpret_cast<const uint8_t *>(codes_.data());
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t code = base[docs[i] - base_row];
+      if (code < min_code) {
+        min_code = code;
+      }
+    }
+    if (min_code < 2 || min_code == UINT8_MAX) {
+      return false;
+    }
+    *out_min_length = min_code - 1;
+    return true;
+  }
+  const char *base = codes_.data();
+  for (uint32_t i = 0; i < count; ++i) {
+    uint16_t code = 0;
+#if defined(_WIN32) || \
+    (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    std::memcpy(&code, base + static_cast<size_t>(docs[i] - base_row) * 2, 2);
+#else
+    const auto *p = reinterpret_cast<const uint8_t *>(base) +
+                    static_cast<size_t>(docs[i] - base_row) * 2;
+    code = static_cast<uint16_t>(p[0] | (uint32_t{p[1]} << 8));
+#endif
+    if (code < min_code) {
+      min_code = code;
+    }
+  }
+  if (min_code < 2 || min_code == UINT16_MAX) {
+    return false;
+  }
+  *out_min_length = min_code - 1;
+  return true;
+}
+
+Result<FtsDocumentLength> FtsDocumentWindow::read_aux(uint32_t row,
+                                                      uint32_t code) {
   if (layout_.width == 4) {
-    auto bytes = aux_->read(layout_.aux_offset() + row / 8, 1);
+    auto bytes = aux_.read(layout_.aux_offset() + row / 8, 1);
     if (!bytes) {
       return tl::make_unexpected(bytes.error());
     }
@@ -258,7 +688,7 @@ Result<FtsDocumentLength> FtsDocumentReader::read_aux(uint32_t row,
   uint32_t left = 0, right = layout_.overflows;
   while (left < right) {
     const uint32_t mid = left + (right - left) / 2;
-    auto bytes = aux_->read(layout_.aux_offset() + uint64_t{mid} * 8, 8);
+    auto bytes = aux_.read(layout_.aux_offset() + uint64_t{mid} * 8, 8);
     if (!bytes) {
       return tl::make_unexpected(bytes.error());
     }
@@ -380,7 +810,7 @@ FtsPostingCursor::FtsPostingCursor(std::shared_ptr<FtsFieldReader> field)
     : owner_(std::move(field)),
       postings_(owner_->postings_),
       skips_(owner_->skips_),
-      lengths_(owner_->lengths_, owner_->length_layout_),
+      lengths_(&owner_->lengths_, owner_->length_layout_),
       position_index_(owner_->position_index_),
       single_positions_(owner_->positions_) {}
 
@@ -481,22 +911,23 @@ Status FtsPostingCursor::decode(uint64_t ordinal, format::PostingBlock *block,
     if (!bytes) {
       return bytes.error();
     }
-    auto decoded = format::DecodePostings(
-        *bytes, term.posting_tag == format::PostingTag::kPacked
-                    ? format::PostingEncoding::kPacked
-                    : format::PostingEncoding::kVarint);
-    if (!decoded) {
-      return decoded.error();
+    auto status = format::DecodePostingsInto(
+        *bytes,
+        term.posting_tag == format::PostingTag::kPacked
+            ? format::PostingEncoding::kPacked
+            : format::PostingEncoding::kVarint,
+        block);
+    if (!status.ok()) {
+      return status;
     }
-    if (decoded->count != current.count ||
-        decoded->docs[decoded->count - 1] >=
+    if (block->count != current.count ||
+        block->docs[block->count - 1] >=
             owner_->container_->metadata().row_count ||
-        (ordinal != 0 && decoded->docs[0] <= previous_last) ||
+        (ordinal != 0 && block->docs[0] <= previous_last) ||
         (term.posting_tag == format::PostingTag::kPacked &&
-         decoded->docs[decoded->count - 1] != current.last_doc)) {
+         block->docs[block->count - 1] != current.last_doc)) {
       return Corrupt();
     }
-    *block = *decoded;
     current.last_doc = block->docs[block->count - 1];
   }
   *record = current;
@@ -631,18 +1062,15 @@ Result<FtsPostingBatch> FtsPostingCursor::next_batch() {
 
 Result<FtsPostingBatch> FtsPostingCursor::current_batch() {
   const uint32_t start = within_;
-  for (uint32_t i = start; i < block_.count; ++i) {
-    auto length = lengths_.at(block_.docs[i]);
-    if (!length) {
-      return tl::make_unexpected(status_ = length.error());
-    }
-    if (!length->present || block_.tfs[i] > length->length) {
-      return tl::make_unexpected(status_ = Corrupt());
-    }
-    batch_lengths_[i - start] = length->length;
+  const uint32_t count = block_.count - start;
+  auto status = lengths_.at_batch(block_.docs.data() + start,
+                                  block_.tfs.data() + start, count,
+                                  batch_lengths_.data());
+  if (!status.ok()) {
+    return tl::make_unexpected(status_ = status);
   }
   within_ = block_.count - 1;
-  return FtsPostingBatch{block_.count - start, block_.docs.data() + start,
+  return FtsPostingBatch{count, block_.docs.data() + start,
                          block_.tfs.data() + start, batch_lengths_.data()};
 }
 
@@ -757,20 +1185,17 @@ Status FtsFieldReader::collect_topk(const FtsDictionaryEntry &term,
       return batch.error();
     }
     const bool fill_cache = repeated && slot && !learned;
-    BM25Scorer::score_payload_batch(fill_cache ? 1.0f : out.weight, batch->tfs,
-                                    batch->lengths, batch->count, out.params,
-                                    out.avg_dl, scores.data());
     if (fill_cache) {
-      float maximum = 0;
-      for (uint32_t i = 0; i < batch->count; ++i) {
-        maximum = std::isfinite(scores[i])
-                      ? std::max(maximum, scores[i])
-                      : std::numeric_limits<float>::infinity();
-        scores[i] *= out.weight;
-      }
+      const float maximum = BM25Scorer::score_payload_batch_with_max(
+          out.weight, batch->tfs, batch->lengths, batch->count, out.params,
+          out.avg_dl, scores.data());
       uint32_t bits;
       std::memcpy(&bits, &maximum, sizeof(bits));
       slot->store((uint64_t{key} << 32) | bits, std::memory_order_relaxed);
+    } else {
+      BM25Scorer::score_payload_batch(out.weight, batch->tfs, batch->lengths,
+                                      batch->count, out.params, out.avg_dl,
+                                      scores.data());
     }
     for (uint32_t i = 0; i < batch->count; ++i) {
       out.topk.add(begin + batch->docs[i], scores[i]);
@@ -787,14 +1212,13 @@ Result<uint32_t> FtsPostingCursor::doc_length() {
     return tl::make_unexpected(
         Status::FailedPrecondition("FTS posting cursor has no document"));
   }
-  auto length = lengths_.at(block_.docs[within_]);
-  if (!length) {
-    return tl::make_unexpected(status_ = length.error());
+  uint32_t length = 0;
+  auto status = lengths_.at_present(block_.docs[within_], block_.tfs[within_],
+                                    &length);
+  if (!status.ok()) {
+    return tl::make_unexpected(status_ = status);
   }
-  if (!length->present || block_.tfs[within_] > length->length) {
-    return tl::make_unexpected(status_ = Corrupt());
-  }
-  return length->length;
+  return length;
 }
 
 Result<uint64_t> FtsPostingCursor::position_checkpoint(uint32_t doc) {
@@ -1197,7 +1621,7 @@ Status FtsFieldReader::verify(
       return Corrupt();
     }
   }
-  FtsDocumentReader lengths(lengths_, length_layout_);
+  FtsDocumentWindow lengths(&lengths_, length_layout_);
   uint64_t present = 0, tokens = 0, overflows = 0;
   for (uint64_t row = 0; row < rows; ++row) {
     auto length = lengths.at(static_cast<uint32_t>(row));

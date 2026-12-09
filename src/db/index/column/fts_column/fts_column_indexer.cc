@@ -323,19 +323,48 @@ Result<std::vector<FtsResult>> FtsColumnIndexer::search(
     }
     return topk.drain();
   }
-  bool batch_or = reader_->supports_batches(query_params.filter != nullptr) &&
-                  !query_params.candidate_ids && ast.type() == FtsNodeType::OR;
-  if (batch_or) {
-    const auto &children = static_cast<const OrNode &>(ast).children;
-    batch_or = children.size() > 1;
-    for (const auto &child : children) {
-      if (child->type() != FtsNodeType::TERM || child->must ||
-          child->must_not || child->should) {
-        batch_or = false;
-        break;
+  const bool is_plain_or =
+      !query_params.candidate_ids && ast.type() == FtsNodeType::OR && [&] {
+        const auto &children = static_cast<const OrNode &>(ast).children;
+        if (children.size() <= 1) {
+          return false;
+        }
+        for (const auto &child : children) {
+          if (child->type() != FtsNodeType::TERM || child->must ||
+              child->must_not || child->should) {
+            return false;
+          }
+        }
+        return true;
+      }();
+  if (is_plain_or && reader_->supports_or_topk(query_params.filter != nullptr)) {
+    const auto &or_node = static_cast<const OrNode &>(ast);
+    std::vector<std::string_view> keys;
+    keys.reserve(or_node.children.size());
+    for (const auto &child : or_node.children) {
+      keys.push_back(static_cast<const TermNode &>(*child).term);
+    }
+    auto handles = reader_->lookup_many(keys);
+    if (!handles) {
+      return tl::make_unexpected(handles.error());
+    }
+    std::vector<std::pair<FtsReadTerm::Ptr, float>> terms;
+    terms.reserve(handles->size());
+    for (size_t i = 0; i < handles->size(); ++i) {
+      if ((*handles)[i]) {
+        terms.emplace_back(std::move((*handles)[i]),
+                           or_node.children[i]->boost);
       }
     }
+    if (terms.empty()) {
+      return topk.drain();
+    }
+    auto status = reader_->collect_or_topk(terms, topk);
+    CHECK_RETURN_STATUS_EXPECTED(status);
+    return topk.drain();
   }
+  const bool batch_or =
+      is_plain_or && reader_->supports_batches(query_params.filter != nullptr);
   auto iter_result =
       batch_or ? build_batch_or_iterator(static_cast<const OrNode &>(ast))
                : build_iterator(ast);

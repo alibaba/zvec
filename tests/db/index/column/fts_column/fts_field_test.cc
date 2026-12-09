@@ -848,7 +848,8 @@ TEST_F(FtsFieldTest, BatchQueriesPropagateLateLengthErrors) {
     ast.children.push_back(std::make_unique<TermNode>("a"));
     ast.children.push_back(std::make_unique<TermNode>("b"));
     FtsQueryParams params;
-    params.topk = 1;
+    // Keep the trailing window competitive so MaxScore pruning cannot skip it.
+    params.topk = 4097;
     auto result = query.search(ast, params);
     ASSERT_FALSE(result);
     EXPECT_EQ(StatusCode::INTERNAL_ERROR, result.error().code());
@@ -1869,6 +1870,63 @@ TEST_F(FtsFieldTest, UnderestimatedPersistedBoundsUseRuntimeFallback) {
     ASSERT_TRUE((*cursor)->next());
     EXPECT_GE((*cursor)->block_max_score(), (*reader)->score(128, 1, 1));
     EXPECT_GE(fallback, (*cursor)->block_max_score());
+  }
+}
+
+TEST_F(FtsFieldTest, OrTopKRefusesUnverifiedPersistedBoundsAndMatchesBatch) {
+  build({{"a", 600, 1}, {"b", 300, 2}, {"c", 150, 1}}, 1, 1300);
+  rewrite("field.0.skips", [](std::string *bytes) {
+    ASSERT_EQ(0u, bytes->size() % format::kPostingSkipBytes);
+    // Zero out every persisted block max_score while keeping valid checksums.
+    for (size_t off = 0; off < bytes->size(); off += format::kPostingSkipBytes) {
+      bytes->replace(off + 4, 4, 4, '\0');
+    }
+  });
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(path_, mmap);
+    ASSERT_TRUE(file);
+    auto field = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(field);
+    auto reader = OpenCustomFtsReader(*field);
+    ASSERT_TRUE(reader);
+    auto ta = (*reader)->lookup("a");
+    auto tb = (*reader)->lookup("b");
+    auto tc = (*reader)->lookup("c");
+    ASSERT_TRUE(ta && *ta && tb && *tb && tc && *tc);
+
+    FtsColumnIndexer query;
+    ASSERT_TRUE(query.open_reader(*field));
+    OrNode ast;
+    ast.children.push_back(std::make_unique<TermNode>("a"));
+    ast.children.push_back(std::make_unique<TermNode>("b"));
+    ast.children.push_back(std::make_unique<TermNode>("c"));
+
+    for (uint32_t topk_limit : {1u, 10u, 50u}) {
+      auto iter = CreateBatchDisjunction(
+          {{*ta, 1.0f}, {*tb, 1.0f}, {*tc, 1.0f}}, (*reader)->scorer());
+      ASSERT_TRUE(iter && *iter);
+      FtsTopK expected_topk(topk_limit);
+      while (true) {
+        const uint32_t doc = (*iter)->next_doc();
+        if (doc == DocIterator::NO_MORE_DOCS) break;
+        expected_topk.add(doc, (*iter)->score());
+      }
+      ASSERT_TRUE((*iter)->status().ok());
+      const auto expected = expected_topk.drain();
+
+      // Run twice per mode to exercise both cold and runtime-learned bounds.
+      for (int pass = 0; pass < 2; ++pass) {
+        FtsQueryParams params;
+        params.topk = topk_limit;
+        auto actual = query.search(ast, params);
+        ASSERT_TRUE(actual);
+        ASSERT_EQ(expected.size(), actual->size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+          EXPECT_EQ(expected[i].doc_id, (*actual)[i].doc_id);
+          EXPECT_EQ(expected[i].score, (*actual)[i].score);
+        }
+      }
+    }
   }
 }
 

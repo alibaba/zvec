@@ -162,6 +162,24 @@ class CustomReader final : public FtsSegmentReader {
   bool supports_term_scan(bool filtered) const override {
     return !filtered;
   }
+  bool supports_or_topk(bool filtered) const override {
+    return !filtered;
+  }
+  Status collect_or_topk(
+      const std::vector<std::pair<FtsReadTerm::Ptr, float>> &terms,
+      FtsTopK &topk) const override {
+    std::vector<std::pair<const FtsDictionaryEntry *, float>> entries;
+    entries.reserve(terms.size());
+    for (const auto &[term, boost] : terms) {
+      const auto *custom = dynamic_cast<const CustomTerm *>(term.get());
+      if (!custom) {
+        return Status::InvalidArgument("Mismatched FTS term handle");
+      }
+      entries.emplace_back(&custom->key(), boost);
+    }
+    return field_->collect_or_topk(entries, scorer_->stats(), scorer_->params(),
+                                   topk);
+  }
   Result<FtsReadTerm::Ptr> lookup(std::string_view term) const override {
     auto found = field_->lookup(term);
     if (!found) {

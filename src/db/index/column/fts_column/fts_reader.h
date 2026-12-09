@@ -118,6 +118,14 @@ class FtsSegmentReader {
   virtual bool supports_term_scan(bool /*filtered*/) const {
     return false;
   }
+  virtual bool supports_or_topk(bool /*filtered*/) const {
+    return false;
+  }
+  virtual Status collect_or_topk(
+      const std::vector<std::pair<FtsReadTerm::Ptr, float>> & /*terms*/,
+      FtsTopK & /*topk*/) const {
+    return Status::NotSupported("FTS reader has no direct OR TopK scan");
+  }
   virtual Result<FtsReadTerm::Ptr> lookup(std::string_view term) const = 0;
   virtual Result<std::vector<FtsReadTerm::Ptr>> lookup_many(
       const std::vector<std::string_view> &terms) const;
