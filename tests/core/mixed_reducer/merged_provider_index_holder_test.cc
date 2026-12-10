@@ -1451,6 +1451,34 @@ TEST(MergedProviderIndexHolderTest, OrdinalReadsRejectChangedOrMissingSource) {
 }
 
 TEST(MergedProviderIndexHolderTest,
+     CancellationBetweenOrdinalMapSourcesSkipsRemainingProviders) {
+  std::atomic<bool> stop{false};
+  auto first = std::make_shared<TestStreamer>(
+      [&stop](size_t pass) {
+        auto provider = MakeProvider({{2, 2.0F}, {4, 4.0F}});
+        if (pass == 0) return provider;
+        // Signal cancellation when the key pass releases its first provider.
+        return IndexProvider::Pointer(provider.get(),
+                                      [provider, &stop](IndexProvider *) {
+                                        stop.store(true);
+                                      });
+      },
+      std::make_shared<ProviderLifetimeStats>());
+  auto second_lifetime = std::make_shared<ProviderLifetimeStats>();
+  auto second = MakeStreamer({{6, 6.0F}, {8, 8.0F}}, second_lifetime);
+  MergedProviderIndexHolder holder(
+      IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+      {MakeSource(first), MakeSource(second)});
+  ASSERT_EQ(0, holder.init(IndexFilter(), &stop));
+  ASSERT_EQ(1u, second_lifetime->created_count);
+
+  OrdinalAccessHolder::Reader::Pointer reader;
+  EXPECT_EQ(IndexError_Canceled, holder.create_ordinal_reader(&reader));
+  EXPECT_EQ(nullptr, reader);
+  EXPECT_EQ(1u, second_lifetime->created_count);
+}
+
+TEST(MergedProviderIndexHolderTest,
      OrdinalReaderHonorsCancellationAndEmptyInput) {
   std::atomic<bool> stop{false};
   MergedProviderIndexHolder holder(

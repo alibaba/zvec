@@ -240,8 +240,29 @@ class Collection:
         Args:
             option (Optional[OptimizeOption], optional): Optimization options.
                 Defaults to ``OptimizeOption()``.
+
+        Raises:
+            InterruptedError: A cancellation request was accepted and cleanup
+                has finished. The collection can be queried or optimized again.
         """
         self._obj.Optimize(option)
+
+    def cancel_optimize(self) -> bool:
+        """Request cancellation of an active optimize on this collection.
+
+        Call from another thread while ``optimize()`` is running. To cancel from
+        a Python signal handler, run ``optimize()`` on a worker thread so the
+        main interpreter thread can execute the handler.
+        The optimize call waits for any in-progress seal of buffered writes
+        and cleanup of unpublished indexes before raising ``InterruptedError``.
+
+        Returns:
+            bool: True if this call requested cancellation before commit.
+                False if optimize is idle, already cancelling, or committing,
+                or if this collection has been closed.
+        """
+        collection = self._obj
+        return collection is not None and collection.CancelOptimize()
 
     # ========== COLUMN DDL Methods ==========
     def add_column(

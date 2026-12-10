@@ -290,6 +290,7 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
       return IndexError_Unsupported;
     }
     int ret = this->reduce_with_builder(filter);
+    if (cancelled()) return IndexError_Canceled;
     if (ret != 0) {
       LOG_ERROR("Failed to build target index, ret=%d", ret);
       return ret;
@@ -329,6 +330,7 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
     for (size_t i = 0; i < streamers_.size(); i++) {
       // due to filter, producing can't be parallel
       read_results[i] = read_sparse_vec(i, filter, id_offset, &next_id);
+      if (read_results[i] != 0) break;
       id_offset += streamers_[i]->create_sparse_provider()->count();
     }
 
@@ -357,6 +359,9 @@ int MixedStreamerReducer::reduce(const IndexFilter &filter) {
     mt_list_.done();
   }
   add_group->wait_finish();
+  if (cancelled()) {
+    return IndexError_Canceled;
+  }
 
   auto check_results = [](const std::vector<int> &results) -> bool {
     return std::all_of(std::begin(results), std::end(results),
@@ -469,9 +474,8 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
     if (iterator->status() != 0) {
       return iterator->status();
     }
-    if (stop_flag_ != nullptr && stop_flag_->load(std::memory_order_relaxed)) {
-      LOG_DEBUG("read_vec cancelled.");
-      return 0;
+    if (cancelled()) {
+      return IndexError_Canceled;
     }
     const uint64_t key = iterator->key();
     if (iterator->status() != 0) {
@@ -535,6 +539,7 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
     // TODO: use id instead of key
     if (!mt_list_.produce(
             VectorItem((*next_id)++, std::move(bytes), needs_convert))) {
+      if (cancelled()) return IndexError_Canceled;
       LOG_ERROR("Produce vector to queue failed. key[%lu]",
                 (size_t)iterator->key());
       return IndexError_Runtime;
@@ -563,8 +568,8 @@ void MixedStreamerReducer::add_vec(int *result) {
 
   VectorItem vector_item;
   while (mt_list_.consume(&vector_item)) {
-    if (stop_flag_ != nullptr && stop_flag_->load(std::memory_order_relaxed)) {
-      LOG_DEBUG("add_vec cancelled.");
+    if (cancelled()) {
+      *result = IndexError_Canceled;
       return;
     }
 
@@ -632,8 +637,8 @@ void MixedStreamerReducer::add_sparse_vec(int *result) {
 
   SparseVectorItem sparse_vector_item;
   while (sparse_mt_list_.consume(&sparse_vector_item)) {
-    if (stop_flag_ != nullptr && stop_flag_->load(std::memory_order_relaxed)) {
-      LOG_DEBUG("add_sparse_vec cancelled.");
+    if (cancelled()) {
+      *result = IndexError_Canceled;
       return;
     }
     auto sparse_count = sparse_vector_item.sparse_indices_.size();
@@ -687,9 +692,8 @@ int MixedStreamerReducer::read_sparse_vec(size_t source_streamer_index,
       provider->create_iterator();
 
   while (iterator->is_valid()) {
-    if (stop_flag_ != nullptr && stop_flag_->load(std::memory_order_relaxed)) {
-      LOG_DEBUG("read_sparse_vec cancelled.");
-      return 0;
+    if (cancelled()) {
+      return IndexError_Canceled;
     }
     if (filter(iterator->key() + (uint64_t)id_offset)) {
       (*stats_.mutable_filtered_count())++;
@@ -728,6 +732,7 @@ int MixedStreamerReducer::read_sparse_vec(size_t source_streamer_index,
     if (!sparse_mt_list_.produce(SparseVectorItem((*next_id)++,
                                                   std::move(sparse_indices),
                                                   std::move(sparse_values)))) {
+      if (cancelled()) return IndexError_Canceled;
       LOG_ERROR("Produce vector to queue failed. key[%lu]",
                 (size_t)iterator->key());
       return IndexError_Runtime;
@@ -857,6 +862,7 @@ int MixedStreamerReducer::index_build(IndexHolder::Pointer target_holder) {
       return core::IndexError_Runtime;
     }
   }
+  if (cancelled()) return IndexError_Canceled;
   int ret = target_builder_->train(threads, target_holder);
   if (merged_holder_ && merged_holder_->status() != 0) {
     return merged_holder_->status();
@@ -865,6 +871,7 @@ int MixedStreamerReducer::index_build(IndexHolder::Pointer target_holder) {
     LOG_ERROR("Failed to train target builder, ret=%d", ret);
     return ret;
   }
+  if (cancelled()) return IndexError_Canceled;
   ret = target_builder_->build(std::move(threads), target_holder);
   if (merged_holder_ && merged_holder_->status() != 0) {
     return merged_holder_->status();

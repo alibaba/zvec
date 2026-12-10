@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +29,7 @@
 #include <mutex>
 #include <numeric>
 #include <random>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -3356,6 +3358,150 @@ TEST_F(CollectionTest, Feature_Optimize_General) {
     func(enable_mmap, 0);
     func(enable_mmap, 4);
   }
+}
+
+TEST_F(CollectionTest, Feature_Optimize_Cancel) {
+  namespace fs = std::filesystem;
+  constexpr int kRows = 8192;
+  constexpr int kDim = 62;
+  CollectionSchema schema("scalar_filter_workload");
+  auto inverted = std::make_shared<InvertIndexParams>(true);
+  for (const auto *name : {"dataTime", "pid"}) {
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        name, DataType::INT32, true, inverted))
+                    .ok());
+  }
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "mail", DataType::STRING, false))
+                  .ok());
+  auto hnsw = std::make_shared<HnswIndexParams>(MetricType::COSINE, 16, 200,
+                                                QuantizeType::INT8);
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "vec", DataType::VECTOR_FP32, kDim, false, hnsw))
+                  .ok());
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+  EXPECT_FALSE(collection_->cancel_optimize());
+
+  std::mt19937 rng(868);
+  std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+  std::vector<Doc> docs(kRows + 1);
+  std::vector<std::string> ids;
+  for (int i = 0; i <= kRows; ++i) {
+    std::vector<float> vec(kDim);
+    for (float &v : vec) v = uniform(rng);
+    auto norm =
+        std::sqrt(std::inner_product(vec.begin(), vec.end(), vec.begin(), 0.0));
+    for (float &v : vec) v /= norm;
+    ids.push_back(std::to_string(i));
+    docs[i].set_pk(ids.back());
+    docs[i].set("vec", std::move(vec));
+    docs[i].set<int32_t>("pid", i);
+    docs[i].set<int32_t>("dataTime", rng() & 0x7fffffff);
+    docs[i].set("mail", "user" + ids.back() + "@example.test");
+  }
+
+  // Multiple flat blocks force optimize to stage a new raw index before
+  // building the quantized HNSW graph, even in the single-segment case.
+  constexpr int kBatch = 1024;
+  for (int begin = 0; begin < kRows; begin += kBatch) {
+    std::vector<Doc> batch(docs.begin() + begin, docs.begin() + begin + kBatch);
+    ASSERT_NO_FATAL_FAILURE(
+        expect_write(collection_->insert(batch), batch.size()));
+    ASSERT_TRUE(collection_->flush().ok());
+  }
+  SearchQuery query;
+  query.topk_ = 21;
+  query.filter_ = "dataTime > 536870911";
+  query.target_.field_name_ = "vec";
+  query.target_.query_params_ = std::make_shared<HnswQueryParams>(300);
+  const auto &vec = docs.front().get_ref<std::vector<float>>("vec");
+  query.target_.set_vector(std::string(
+      reinterpret_cast<const char *>(vec.data()), vec.size() * sizeof(float)));
+  auto check_search = [&] {
+    auto result = collection_->query(query);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    ASSERT_EQ(result->size(), 21u);
+    for (const auto &hit : *result) {
+      ASSERT_GT(hit->get_ref<int32_t>("dataTime"), 536870911);
+    }
+  };
+
+  for (bool merge : {false, true}) {
+    SCOPED_TRACE(merge ? "compact segments" : "rebuild segment index");
+    // A short-lived iterator seals the input so that newly created vector
+    // files below belong to optimize alone.
+    ASSERT_TRUE(collection_->create_iterator().has_value());
+    auto version = VersionManager::Recovery(col_path);
+    ASSERT_TRUE(version.has_value());
+    auto writing_dir = fs::path(FileHelper::MakeSegmentPath(
+        col_path,
+        version.value()->get_current_version().writing_segment_meta()->id()));
+    auto index_files = [&] {
+      std::set<fs::path> paths;
+      for (const auto &dir : fs::directory_iterator(col_path)) {
+        const auto name = dir.path().filename().string();
+        if (!std::isdigit(static_cast<unsigned char>(name.front())) ||
+            dir.path() == writing_dir || !dir.is_directory())
+          continue;
+        for (const auto &entry : fs::directory_iterator(dir.path())) {
+          if (entry.path().filename().string().rfind("vec.", 0) == 0)
+            paths.insert(entry.path());
+        }
+      }
+      return paths;
+    };
+    auto old_files = index_files();
+    auto optimizer = std::async(std::launch::async, [&] {
+      return collection_->optimize(OptimizeOptions{1});
+    });
+    // Synchronize on a staged output instead of sleeping for an estimate
+    // of the build duration.
+    while (index_files() == old_files) {
+      ASSERT_NE(optimizer.wait_for(std::chrono::milliseconds(1)),
+                std::future_status::ready)
+          << "optimize finished without staging an index";
+    }
+    ASSERT_NO_FATAL_FAILURE(check_search());
+    if (merge) {
+      ASSERT_NO_FATAL_FAILURE(
+          expect_write(collection_->delete_({ids.front()}), 1));
+    } else {
+      std::vector<Doc> late{docs.back()};
+      ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(late), 1));
+    }
+    ASSERT_TRUE(collection_->cancel_optimize());
+    ASSERT_EQ(optimizer.wait_for(std::chrono::seconds(10)),
+              std::future_status::ready);
+    ASSERT_EQ(optimizer.get().code(), StatusCode::CANCELLED);
+    EXPECT_FALSE(collection_->cancel_optimize());
+    EXPECT_EQ(index_files(), old_files);
+    for (const auto &dir : fs::directory_iterator(col_path)) {
+      EXPECT_NE(dir.path().extension(), ".tmp") << dir.path();
+    }
+    ASSERT_EQ(collection_->stats().value().index_completeness.at("vec"), 0.0f);
+  }
+
+  auto check_data = [&] {
+    ASSERT_EQ(collection_->stats().value().doc_count, kRows);
+    auto result = collection_->fetch(ids);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    EXPECT_EQ(result->at(ids.front()), nullptr);
+    for (int i = 1; i <= kRows; ++i) {
+      ASSERT_NE(result->at(ids[i]), nullptr) << i;
+      ASSERT_EQ(*result->at(ids[i]), docs[i]) << i;
+    }
+    ASSERT_NO_FATAL_FAILURE(check_search());
+  };
+  ASSERT_NO_FATAL_FAILURE(check_data());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(check_data());
+  ASSERT_TRUE(collection_->optimize(OptimizeOptions{1}).ok());
+  ASSERT_EQ(collection_->stats().value().index_completeness.at("vec"), 1.0f);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(check_data());
 }
 
 TEST_F(CollectionTest, Feature_Optimize_Concurrent_ReadWrite_NonBlocking) {

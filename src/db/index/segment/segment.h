@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -116,7 +117,8 @@ class Segment {
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *vector_indexers,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *quant_vector_indexers) = 0;
+          *quant_vector_indexers,
+      std::atomic<bool> *stop_flag = nullptr) = 0;
 
   virtual Status create_vector_index(
       const std::string &column, const IndexParams::Ptr &index_params,
@@ -124,7 +126,8 @@ class Segment {
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *vector_indexers,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *quant_vector_indexers) = 0;
+          *quant_vector_indexers,
+      std::atomic<bool> *stop_flag = nullptr) = 0;
 
   virtual Status drop_vector_index(
       const std::string &column, SegmentMeta::Ptr *new_segment_meta,
