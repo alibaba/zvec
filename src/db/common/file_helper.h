@@ -14,6 +14,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <array>
 #include <cstdint>
 #include <string>
 #include <zvec/ailego/io/file.h>
@@ -75,6 +76,12 @@ class FileHelper {
                                        uint32_t block_id) {
     return ailego::FileHelper::PathJoin(
         path, seg_id, ailego::StringHelper::Concat(block_id, ".wal"));
+  }
+
+  static std::string MakeWalEpochPath(const std::string &seg_path,
+                                      uint64_t epoch) {
+    return ailego::FileHelper::PathJoin(
+        seg_path, ailego::StringHelper::Concat("wal.epoch.", epoch));
   }
 
   static std::string MakeSegmentPath(const std::string &path, uint32_t id,
@@ -153,6 +160,15 @@ class FileHelper {
     return ailego::FileHelper::PathJoin(
         seg_path, ailego::StringHelper::Concat("fts.", block_id, ".rocksdb"));
   }
+
+  // The base identity prevents a retry/rewrite from reusing a live path.
+  static std::string MakeCustomFtsPath(const std::string &seg_path,
+                                       uint32_t block_id, uint64_t generation,
+                                       const std::array<uint8_t, 16> &base_id);
+
+  static std::string MakeFtsRunPath(const std::string &seg_path,
+                                    uint32_t block_id, uint64_t generation,
+                                    const std::array<uint8_t, 16> &id);
 
   static const std::string MakeVectorIndexPath(const std::string &path,
                                                const std::string &column,

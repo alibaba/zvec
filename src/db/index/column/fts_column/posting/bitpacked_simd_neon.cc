@@ -222,6 +222,23 @@ size_t neon_find_first_ge(const uint32_t *arr, uint32_t size, uint32_t target,
   return i;
 }
 
+void neon_prefix_sum_gap1_128(const uint32_t *gaps, uint32_t first,
+                              uint32_t *out) {
+  const uint32x4_t zero = vdupq_n_u32(0);
+  const uint32x4_t ones = vdupq_n_u32(1);
+  const uint32x4_t first_ones = vsetq_lane_u32(0, ones, 0);
+  uint32x4_t carry = vdupq_n_u32(first);
+  for (uint32_t i = 0; i < 128; i += 4) {
+    uint32x4_t x = load_u32x4(reinterpret_cast<const uint8_t *>(gaps + i));
+    x = vaddq_u32(x, i == 0 ? first_ones : ones);
+    x = vaddq_u32(x, vextq_u32(zero, x, 3));
+    x = vaddq_u32(x, vextq_u32(zero, x, 2));
+    x = vaddq_u32(x, carry);
+    store_u32x4(reinterpret_cast<uint8_t *>(out + i), x);
+    carry = vdupq_n_u32(vgetq_lane_u32(x, 3));
+  }
+}
+
 }  // namespace zvec::fts::simd
 
 #endif  // ZVEC_FTS_NEON

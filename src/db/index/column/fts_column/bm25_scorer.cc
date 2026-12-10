@@ -13,12 +13,15 @@
 // limitations under the License.
 
 #include "bm25_scorer.h"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <zvec/ailego/logger/logger.h>
+#include "posting/bitpacked_simd_dispatch.h"
 #include "fts_utils.h"
 
 namespace zvec::fts {
+
 
 // ============================================================
 // BM25Scorer implementation
@@ -79,16 +82,19 @@ int BM25Scorer::load_segment_stats(const std::string &field_name,
   return 0;
 }
 
-float BM25Scorer::idf(uint64_t term_doc_freq) const {
-  const auto snap = stats_.snapshot();
-  if (snap.total_docs == 0) {
+float SegmentStatsSnapshot::idf(uint64_t term_doc_freq) const {
+  if (total_docs == 0) {
     return 0.0f;
   }
   // Robertson-Sparck Jones IDF formula (with smoothing):
   // IDF(t) = ln((N - df + 0.5) / (df + 0.5) + 1)
-  const float total_docs = static_cast<float>(snap.total_docs);
+  const float docs = static_cast<float>(total_docs);
   const float df = static_cast<float>(term_doc_freq);
-  return std::log((total_docs - df + 0.5f) / (df + 0.5f) + 1.0f);
+  return std::log((docs - df + 0.5f) / (df + 0.5f) + 1.0f);
+}
+
+float BM25Scorer::idf(uint64_t term_doc_freq) const {
+  return stats_.snapshot().idf(term_doc_freq);
 }
 
 float BM25Scorer::max_score_bound(uint64_t term_doc_freq) const {
@@ -111,10 +117,7 @@ float BM25Scorer::score(uint64_t term_doc_freq, uint32_t term_freq,
   }
 
   // IDF
-  const float total_docs = static_cast<float>(snap.total_docs);
-  const float df = static_cast<float>(term_doc_freq);
-  const float idf_value =
-      std::log((total_docs - df + 0.5f) / (df + 0.5f) + 1.0f);
+  const float idf_value = snap.idf(term_doc_freq);
   if (idf_value <= 0.0f) {
     return 0.0f;
   }
@@ -148,15 +151,41 @@ float BM25Scorer::score_with_idf(float idf_value, uint32_t term_freq,
     return 0.0f;
   }
 
-  const float tf = static_cast<float>(term_freq);
-  const float doc_length = static_cast<float>(doc_len);
-  const float avg_dl = snap.avg_doc_len();
+  return score_payload(boost * idf_value, term_freq, doc_len, params_,
+                       snap.avg_doc_len());
+}
 
-  const float tf_norm =
-      tf * (params_.k1 + 1.0f) /
-      (tf + params_.k1 * (1.0f - params_.b + params_.b * doc_length / avg_dl));
+void BM25Scorer::score_batch(float idf_value, const uint32_t *term_freqs,
+                             const uint32_t *doc_lengths, size_t count,
+                             float boost, float *scores) const {
+  const auto snap = stats_.snapshot();
+  if (idf_value <= 0.0f || snap.total_docs == 0) {
+    std::fill_n(scores, count, 0.0f);
+    return;
+  }
+  score_payload_batch(boost * idf_value, term_freqs, doc_lengths, count,
+                      params_, snap.avg_doc_len(), scores);
+}
 
-  return boost * idf_value * tf_norm;
+void BM25Scorer::score_payload_batch(float weight, const uint32_t *term_freqs,
+                                     const uint32_t *doc_lengths, size_t count,
+                                     BM25Params params, float avg_dl,
+                                     float *scores) {
+  (void)score_payload_batch_with_max(weight, term_freqs, doc_lengths, count,
+                                     params, avg_dl, scores);
+}
+
+float BM25Scorer::score_payload_batch_with_max(float weight,
+                                               const uint32_t *term_freqs,
+                                               const uint32_t *doc_lengths,
+                                               size_t count, BM25Params params,
+                                               float avg_dl, float *scores) {
+  if (count == 0) {
+    return 0.0f;
+  }
+  return simd::get_dispatch().bm25_score_batch(weight, term_freqs, doc_lengths,
+                                               count, params.k1, params.b,
+                                               avg_dl, scores);
 }
 
 // ============================================================

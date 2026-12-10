@@ -14,9 +14,12 @@
 
 #include "segment_helper.h"
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
+#include <type_traits>
 #include <roaring.hh>
+#include <ailego/pattern/defer.h>
 #include <arrow/compute/api_vector.h>
 #include <arrow/type_fwd.h>
 #include <zvec/ailego/logger/logger.h>
@@ -25,13 +28,13 @@
 #include <zvec/db/type.h>
 #include "core/algorithm/hnsw_rabitq/rabitq_params.h"
 #include "db/common/constants.h"
+#include "db/common/durable_file.h"
 #include "db/common/file_helper.h"
 #include "db/common/global_resource.h"
 #include "db/common/rocksdb_context.h"
 #include "db/common/typedef.h"
 #include "db/index/column/fts_column/fts_column_indexer.h"
 #include "db/index/column/fts_column/fts_rocksdb_merge.h"
-#include "db/index/column/fts_column/fts_rocksdb_reducer.h"
 #include "db/index/column/fts_column/fts_types.h"
 #include "db/index/column/inverted_column/inverted_indexer.h"
 #include "db/index/column/vector_column/engine_helper.hpp"
@@ -45,6 +48,27 @@
 #include "zvec/core/framework/index_reformer.h"
 
 namespace zvec {
+
+bool SegmentTask::requires_commit_record() const {
+  return std::visit(
+      [](const auto &task) {
+        using Task = std::decay_t<decltype(task)>;
+        if constexpr (std::is_same_v<Task, RewriteFtsTask>) {
+          return true;
+        } else {
+          if (task.output_segment_meta_) {
+            for (const auto &block :
+                 task.output_segment_meta_->persisted_blocks()) {
+              if (block.fts_base_) {
+                return true;
+              }
+            }
+          }
+          return false;
+        }
+      },
+      task_info_);
+}
 
 Status SegmentHelper::Execute(SegmentTask::Ptr &task) {
   auto &task_info = task->task_info();
@@ -67,13 +91,20 @@ Status SegmentHelper::Execute(SegmentTask::Ptr &task) {
   } else if (std::holds_alternative<CreateFtsIndexTask>(task_info)) {
     auto &fts_task = std::get<CreateFtsIndexTask>(task_info);
     s = fts_task.input_segment_->create_fts_index(
-        fts_task.column_, fts_task.index_params_,
+        fts_task.column_, fts_task.index_params_, fts_task.use_run_writer_,
         &fts_task.output_segment_meta_, &fts_task.output_fts_indexer_);
   } else if (std::holds_alternative<DropFtsIndexTask>(task_info)) {
     auto &fts_task = std::get<DropFtsIndexTask>(task_info);
     s = fts_task.input_segment_->drop_fts_index(fts_task.column_,
                                                 &fts_task.output_segment_meta_,
                                                 &fts_task.output_fts_indexer_);
+  } else if (std::holds_alternative<RewriteFtsTask>(task_info)) {
+    auto &rewrite = std::get<RewriteFtsTask>(task_info);
+    auto prepared = rewrite.input_segment_->prepare_fts_rewrite();
+    if (!prepared) {
+      return prepared.error();
+    }
+    rewrite.prepared_ = std::move(*prepared);
   } else {
     return Status::InvalidArgument("Unknown task type");
   }
@@ -112,11 +143,14 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task) {
   // make segment path
   auto output_segment_path =
       FileHelper::MakeTempSegmentPath(collection_path, output_segment_id);
-  if (!FileHelper::CreateDirectory(output_segment_path)) {
-    LOG_ERROR("Create directory failed: %s", output_segment_path.c_str());
-    return Status::InternalError("Create directory failed: %s",
-                                 output_segment_path.c_str());
+  std::error_code error;
+  if (!std::filesystem::create_directory(
+          ailego::FileHelper::PathFromUtf8(output_segment_path), error)) {
+    return Status::InternalError(
+        "Cannot reserve compaction output ", output_segment_path,
+        error ? ": " + error.message() : ": already exists");
   }
+  task.owns_temp_directory_ = true;
 
   std::function<BlockID()> block_id_generator =
       [block_id = BlockID{0}]() mutable { return block_id++; };
@@ -134,7 +168,11 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task) {
   CHECK_RETURN_STATUS(s);
 
   if (doc_count == 0) {
-    FileHelper::RemoveDirectory(output_segment_path);
+    if (!FileHelper::RemoveDirectory(output_segment_path)) {
+      return Status::InternalError("Cannot remove empty compaction output ",
+                                   output_segment_path);
+    }
+    task.owns_temp_directory_ = false;
     return Status::OK();
   }
 
@@ -152,14 +190,21 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task) {
 
   LOG_INFO("Compacted vector index");
 
-  s = ReduceFts(schema, input_segments, output_segment_path,
-                delete_row_id_bitmap, block_id_generator, &block_metas);
+  const auto published_id =
+      task.published_segment_id_.value_or(output_segment_id);
+  FtsIndexer::CustomTarget fts_target{
+      output_segment_path,
+      published_id,
+      {0, BlockType::FTS_INDEX, min_doc_id, max_doc_id, doc_count, {}},
+      !task.forward_use_parquet_};
+  s = ReduceFts(schema, input_segments, fts_target, delete_row_id_bitmap,
+                block_id_generator, &block_metas);
   CHECK_RETURN_STATUS(s);
 
   LOG_INFO("Compacted fts index");
 
   auto new_segment_meta = std::make_shared<SegmentMeta>();
-  new_segment_meta->set_id(task.output_segment_id_);
+  new_segment_meta->set_id(published_id);
   new_segment_meta->set_persisted_blocks(block_metas);
   std::set<std::string> indexed_vector_fields;
   for (auto &field : schema->vector_fields()) {
@@ -1011,7 +1056,7 @@ arrow::Status SegmentHelper::FilterRecordBatch(
 
 Status SegmentHelper::ReduceFts(const CollectionSchema::Ptr &schema,
                                 const std::vector<Segment::Ptr> &input_segments,
-                                const std::string &output_segment_path,
+                                const FtsIndexer::CustomTarget &target,
                                 const roaring::Roaring &delete_row_id_bitmap,
                                 std::function<BlockID()> &block_id_generator,
                                 std::vector<BlockMeta> *output_block_metas) {
@@ -1026,142 +1071,113 @@ Status SegmentHelper::ReduceFts(const CollectionSchema::Ptr &schema,
 
   auto fts_block_id = block_id_generator();
 
-  // Build the destination FTS RocksDB with the post-dump CF layout:
-  // postings + positions per field, plus the shared stat CF.  Side CFs
-  // ($TF/$MAX_TF/$DOC_LEN) are skipped — the reducer writes BitPacked
-  // directly, matching the immutable-segment shape after
-  // convert_postings_to_bitpacked().
-  auto dst_fts_path =
-      FileHelper::MakeFtsIndexPath(output_segment_path, fts_block_id);
-  std::vector<std::string> cf_names;
-  std::unordered_map<std::string, std::shared_ptr<rocksdb::MergeOperator>>
-      per_cf_merge_ops;
+  auto destination = target;
+  destination.block.set_id(fts_block_id);
+  std::vector<std::string> columns;
   for (const auto &field : fts_fields) {
-    const auto &name = field->name();
-    cf_names.push_back(name);
-    cf_names.push_back(name + kFtsPositionsSuffix);
-    per_cf_merge_ops[name] = std::make_shared<fts::FtsPostingsMerge>();
+    columns.push_back(field->name());
   }
-  cf_names.push_back(kFtsStatCfName);
-
-  auto dst_ctx = std::make_shared<RocksdbContext>();
-  Status s = dst_ctx->create(
-      RocksdbContext::Args{dst_fts_path, cf_names, nullptr, per_cf_merge_ops,
-                           /*enable_hash_skiplist=*/true});
-  if (!s.ok()) {
-    LOG_ERROR("ReduceFts: create destination FTS RocksDB failed at [%s]: %s",
-              dst_fts_path.c_str(), s.message().c_str());
-    return s;
+  destination.block.set_columns(columns);
+  auto retirement = fts::FtsRetirementQueue::Create();
+  AILEGO_DEFER([&] { retirement->retry(); });
+  auto prepared = FtsIndexer::PrepareMerged(
+      destination, fts_fields, input_segments.size(),
+      [&](size_t i, const FieldSchema::Ptr &field, const auto &workspace) {
+        return input_segments[i]->open_fts_source(field->name(), workspace);
+      },
+      delete_row_id_bitmap, fts::FtsMergePolicy::kCompact, retirement);
+  if (!prepared) {
+    return prepared.error();
   }
-
-  // Feed segments in caller's order — matches the scan order
-  // delete_row_id_bitmap is keyed by.
-  auto *dst_stat_cf = dst_ctx->get_cf(kFtsStatCfName);
-  for (const auto &field : fts_fields) {
-    const auto &name = field->name();
-    auto *dst_postings_cf = dst_ctx->get_cf(name);
-    auto *dst_positions_cf = dst_ctx->get_cf(name + kFtsPositionsSuffix);
-
-    fts::FtsRocksdbReducer reducer;
-    auto init_ret = reducer.init(name, dst_ctx.get(), dst_postings_cf,
-                                 dst_positions_cf, dst_stat_cf);
-    if (!init_ret) {
-      auto err = init_ret.error();
-      LOG_ERROR("ReduceFts: reducer.init failed. field[%s] err[%s]",
-                name.c_str(), err.message().c_str());
-      (void)dst_ctx->close();
-      return err;
-    }
-
-    for (auto &seg : input_segments) {
-      auto src_indexer = seg->get_fts_indexer(name);
-      if (!src_indexer) {
-        auto err = Status::InternalError(
-            "ReduceFts: source segment missing FTS indexer. segment_id=",
-            seg->id(), " field=", name);
-        LOG_ERROR("%s", err.message().c_str());
-        (void)dst_ctx->close();
-        return err;
-      }
-      fts::FtsSegmentStats stats{seg->meta()->min_doc_id(),
-                                 seg->meta()->max_doc_id(),
-                                 seg->meta()->doc_count()};
-      auto feed_ret =
-          reducer.feed(stats, src_indexer->ctx(), src_indexer->postings_cf(),
-                       src_indexer->positions_cf());
-      if (!feed_ret) {
-        auto err = feed_ret.error();
-        LOG_ERROR("ReduceFts: reducer.feed failed. field[%s] err[%s]",
-                  name.c_str(), err.message().c_str());
-        (void)dst_ctx->close();
-        return err;
-      }
-    }
-
-    auto reduce_ret = reducer.reduce(delete_row_id_bitmap);
-    if (!reduce_ret) {
-      auto err = reduce_ret.error();
-      LOG_ERROR("ReduceFts: reducer.reduce failed. field[%s] err[%s]",
-                name.c_str(), err.message().c_str());
-      (void)dst_ctx->close();
-      return err;
-    }
-    (void)reducer.cleanup();
-  }
-
-  s = dst_ctx->flush();
-  if (!s.ok()) {
-    LOG_ERROR("ReduceFts: flush destination FTS RocksDB failed: %s",
-              s.message().c_str());
-    (void)dst_ctx->close();
-    return s;
-  }
-  s = dst_ctx->close();
-  if (!s.ok()) {
-    LOG_ERROR("ReduceFts: close destination FTS RocksDB failed: %s",
-              s.message().c_str());
-    return s;
-  }
-
-  BlockMeta fts_block;
-  fts_block.set_id(fts_block_id);
-  fts_block.set_type(BlockType::FTS_INDEX);
-  output_block_metas->push_back(fts_block);
-
+  output_block_metas->push_back(*(*prepared)->custom_block());
+  // The enclosing private segment now owns this file. Its directory may
+  // move, so release native handles before returning the fixed file list.
+  (*prepared)->preserve_files();
   return Status::OK();
 }
 
 Status SegmentHelper::ExecuteCreateVectorIndexTask(
     CreateVectorIndexTask &task) {
+  Status status;
   if (task.column_to_build_vector_index_ == "") {
-    return task.input_segment_->create_all_vector_indexes(
+    status = task.input_segment_->create_all_vector_indexes(
         task.concurrency_, &task.output_segment_meta_,
         &task.output_vector_indexers_, &task.output_quant_vector_indexers_);
   } else {
-    return task.input_segment_->create_vector_index(
+    status = task.input_segment_->create_vector_index(
         task.column_to_build_vector_index_, task.index_params_,
         task.concurrency_, &task.output_segment_meta_,
         &task.output_vector_indexers_, &task.output_quant_vector_indexers_);
   }
+  // Also own completed fields when a later field fails. Reopened candidates
+  // share these pins; only a successful or uncertain commit preserves files.
+  if (task.retirement_) {
+    for (auto *indexers :
+         {&task.output_vector_indexers_, &task.output_quant_vector_indexers_}) {
+      for (const auto &entry : *indexers) {
+        task.output_file_owners_.push_back(task.retirement_->track(
+            entry.second->index_file_path(), false, true));
+      }
+      // Durable publication opens the committed files through the new segment.
+      // Only the owners and manifest metadata need to survive this task.
+      if (task.durable_) {
+        for (const auto &entry : *indexers) {
+          auto closed = entry.second->close();
+          if (closed.ok() && status.ok()) {
+            closed = DurableFile::Sync(entry.second->index_file_path());
+          }
+          if (status.ok()) {
+            status = closed;
+          }
+        }
+        indexers->clear();
+      }
+    }
+  } else if (!status.ok()) {
+    // A standalone task has no collection queue to reclaim earlier fields.
+    std::vector<std::string> files;
+    for (auto *indexers :
+         {&task.output_vector_indexers_, &task.output_quant_vector_indexers_}) {
+      for (const auto &entry : *indexers) {
+        files.push_back(entry.second->index_file_path());
+      }
+      indexers->clear();
+    }
+    for (const auto &path : files) {
+      if (!FileHelper::RemoveFile(path)) {
+        LOG_WARN("Cannot remove incomplete vector index %s", path.c_str());
+      }
+    }
+  }
+  return status;
 }
 
 Status SegmentHelper::ExecuteCreateScalarIndexTask(
     CreateScalarIndexTask &task) {
   return task.input_segment_->create_scalar_index(
       task.columns_to_build_scalar_index_, task.index_params_,
-      &task.output_segment_meta_, &task.output_scalar_indexer_);
+      &task.output_segment_meta_, &task.output_scalar_indexer_,
+      task.durable_ ? &task.candidate_ : nullptr);
 }
 
 Status SegmentHelper::ExecuteDropVectorIndexTask(DropVectorIndexTask &task) {
-  return task.input_segment_->drop_vector_index(
+  auto status = task.input_segment_->drop_vector_index(
       task.column_to_drop_vector_index_, &task.output_segment_meta_,
-      &task.output_vector_indexers_);
+      &task.output_vector_indexers_,
+      task.durable_ ? &task.candidate_ : nullptr);
+  if (!task.durable_ && task.retirement_ &&
+      !task.output_vector_indexers_.empty()) {
+    const auto &output = task.output_vector_indexers_.begin()->second;
+    task.candidate_ =
+        task.retirement_->track(output->index_file_path(), false, true);
+  }
+  return status;
 }
 
 Status SegmentHelper::ExecuteDropScalarIndexTask(DropScalarIndexTask &task) {
   return task.input_segment_->drop_scalar_index(
       task.columns_to_drop_scalar_index_, &task.output_segment_meta_,
-      &task.output_scalar_indexer_);
+      &task.output_scalar_indexer_, task.durable_ ? &task.candidate_ : nullptr);
 }
 
 }  // namespace zvec

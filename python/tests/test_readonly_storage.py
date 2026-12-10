@@ -19,7 +19,6 @@ import os
 import stat
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 import zvec
@@ -91,6 +90,14 @@ def _crash_writer(path, enable_mmap, kind, operation):
         check=True,
         timeout=60,
     )
+    # The flushed FTS checkpoint leaves exactly one active WAL epoch.
+    (wal,) = path.rglob("wal.epoch.*")
+    assert wal.stat().st_size > 64
+    if operation == "empty":
+        # Simulate an interrupted first append while preserving the WAL header.
+        with wal.open("r+b") as stream:
+            stream.truncate(64)
+    return wal
 
 
 def _assert_docs(collection, expected):
@@ -107,7 +114,6 @@ def test_pending_wal_requires_writable_recovery(tmp_path, enable_mmap, kind, ope
     path = tmp_path / "collection"
     _crash_writer(path, enable_mmap, kind, operation)
     before = _snapshot(path)
-    assert list(path.rglob("*.wal"))
     for _ in range(2):
         with pytest.raises(
             (ValueError, RuntimeError), match="requires WAL recovery.*read_only=false"
@@ -140,8 +146,7 @@ def test_pending_wal_requires_writable_recovery(tmp_path, enable_mmap, kind, ope
 @pytest.mark.parametrize("enable_mmap", [True, False])
 def test_header_only_wal_can_be_opened_readonly(tmp_path, enable_mmap):
     path = tmp_path / "collection"
-    _crash_writer(path, enable_mmap, "flat", "empty")
-    wal = next(path.rglob("*.wal"))
+    wal = _crash_writer(path, enable_mmap, "flat", "empty")
     assert wal.stat().st_size == 64
     before = _snapshot(path)
     reader = zvec.open(
@@ -236,15 +241,10 @@ if __name__ == "__main__":
         s.ok() for s in collection.insert([_doc("a", 1, kind), _doc("b", 2, kind)])
     )
     collection.flush()
-    if operation == "insert":
+    if operation in ("insert", "empty"):
         assert collection.insert(_doc("c", 3, kind)).ok()
     elif operation in ("update", "upsert"):
         assert getattr(collection, operation)(_doc("a", 4, kind)).ok()
     elif operation == "delete":
         assert collection.delete("a").ok()
-    elif operation == "empty":
-        # Simulate an interrupted first append while preserving the WAL header.
-        assert collection.insert(_doc("c", 3, kind)).ok()
-        wal = next(Path(path).rglob("*.wal"))
-        wal.write_bytes(wal.read_bytes()[:64])
     os._exit(0)

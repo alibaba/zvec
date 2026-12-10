@@ -16,11 +16,73 @@
 
 #include <cstdint>
 #include <optional>
+#include <queue>
 #include <string>
 #include <vector>
 #include "db/index/common/index_filter.h"
 
 namespace zvec::fts {
+
+// The writing analyzer and spill records address tokens with uint32 lengths.
+inline constexpr uint32_t kMaxTokenBytes = UINT32_MAX;
+inline constexpr size_t kMaxQueryTerms = 1024;
+
+/*! Single document in FTS query results.
+ *
+ *  Note: `doc_id` here is the GLOBAL doc_id */
+struct FtsResult {
+  uint64_t doc_id{0};
+  float score{0.0f};
+
+  bool operator>(const FtsResult &other) const {
+    return score > other.score;
+  }
+};
+
+// All query paths visit ascending document IDs. Use the same heap and strict
+// threshold for equal scores so they retain and return the same hits.
+class FtsTopK {
+ public:
+  explicit FtsTopK(uint32_t limit) : limit_(limit), heap_(limit) {}
+
+  bool add(uint32_t doc, float score) {
+    if (limit_ == 0 || !(score > 0.0f)) {
+      return false;
+    }
+    if (heap_.size() == limit_) {
+      if (score <= heap_.top().score) {
+        return false;
+      }
+      heap_.pop();
+    }
+    heap_.push({doc, score});
+    return heap_.size() == limit_;
+  }
+
+  float threshold() const {
+    return limit_ && heap_.size() == limit_ ? heap_.top().score : 0.0f;
+  }
+
+  std::vector<FtsResult> drain() {
+    std::vector<FtsResult> result(heap_.size());
+    for (auto it = result.rbegin(); it != result.rend(); ++it) {
+      *it = heap_.top();
+      heap_.pop();
+    }
+    return result;
+  }
+
+ private:
+  struct ResultHeap : std::priority_queue<FtsResult, std::vector<FtsResult>,
+                                          std::greater<FtsResult>> {
+    explicit ResultHeap(uint32_t limit) {
+      c.reserve(limit < 256u ? limit : 256u);
+    }
+  };
+
+  uint32_t limit_;
+  ResultHeap heap_;
+};
 
 /*! FTS query parameters passed to FtsColumnIndexer::search(). */
 struct FtsQueryParams {
