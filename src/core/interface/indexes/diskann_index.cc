@@ -16,16 +16,24 @@
 #include <mutex>
 #include <string>
 #include <ailego/pattern/defer.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/core/interface/index.h>
 #if DISKANN_SUPPORTED
 #include "algorithm/diskann/diskann_params.h"
+#include "utility/ordinal_access_holder.h"
 #include "utility/utility_params.h"
+#include "buffered_input.h"
 #include "holder_builder.h"
+#include "staged_index_publish.h"
 #endif
 
 namespace zvec::core_interface {
 
 #if !DISKANN_SUPPORTED
+
+bool DiskAnnIndex::allow_deferred_dump_reads() const {
+  return true;
+}
 
 int DiskAnnIndex::create_and_init_streamer(const BaseIndexParam &param) {
   (void)param;
@@ -142,19 +150,31 @@ int DiskAnnIndex::open(const std::string &file_path,
     return core::IndexError_Runtime;
   }
   if (is_open_) return core::IndexError_NoReady;
-  if (storage_ && streamer_) {
+  if (storage_options.type != StorageOptions::StorageType::kMMAP &&
+      storage_options.type != StorageOptions::StorageType::kBufferPool) {
+    LOG_ERROR("Unsupported storage type");
+    return core::IndexError_Unsupported;
+  }
+  std::shared_ptr<std::atomic<bool> > next_session;
+  if (const int session_ret = allocate_open_session(&next_session);
+      session_ret != 0) {
+    return session_ret;
+  }
+  std::string next_path(file_path);
+  bool restored = false;
+  if (const int ret = restore_build_pipeline(param_, &restored); ret != 0)
+    return ret;
+  if (!restored && storage_ && streamer_) {
     const auto &meta = converter_ ? converter_->meta() : proxima_index_meta_;
     // A completed build releases its converter. A new database needs the
     // original input conversion and fresh builder/streamer state again.
     const int ret = storage_options.create_new
-                        ? Index::init(param_)
+                        ? reset_build_pipeline(param_)
                         : streamer_->init(meta, proxima_index_params_);
     if (ret != 0) return ret;
   }
   core::IndexStorage::Pointer storage;
   ailego::Params storage_params;
-  file_path_ = file_path;
-  is_read_only_ = storage_options.read_only;
   switch (storage_options.type) {
     case StorageOptions::StorageType::kMMAP: {
       storage_params.set(core::FILE_READ_STORAGE_PROCESS_RSS_SCRATCH, true);
@@ -166,7 +186,7 @@ int DiskAnnIndex::open(const std::string &file_path,
       int ret = storage->init(storage_params);
       if (ret != 0) {
         LOG_ERROR("Failed to init FileReadStorage, path: %s, err: %s",
-                  file_path_.c_str(), core::IndexError::What(ret));
+                  next_path.c_str(), core::IndexError::What(ret));
         return ret;
       }
       break;
@@ -183,7 +203,7 @@ int DiskAnnIndex::open(const std::string &file_path,
       int ret = storage->init(storage_params);
       if (ret != 0) {
         LOG_ERROR("Failed to init BufferReadStorage, path: %s, err: %s",
-                  file_path_.c_str(), core::IndexError::What(ret));
+                  next_path.c_str(), core::IndexError::What(ret));
         return ret;
       }
       break;
@@ -194,25 +214,40 @@ int DiskAnnIndex::open(const std::string &file_path,
     }
   }
 
+  std::shared_ptr<BufferedInput> input;
+  bool budget_doc_cache = false;
   if (!storage_options.create_new) {
-    int ret = storage->open(file_path_, false);
+    int ret = storage->open(next_path, false);
     if (ret != 0) {
-      LOG_ERROR("Failed to open storage, path: %s, err: %s", file_path_.c_str(),
+      LOG_ERROR("Failed to open storage, path: %s, err: %s", next_path.c_str(),
                 core::IndexError::What(ret));
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
     }
     if (!streamer_) return core::IndexError_Runtime;
     ret = streamer_->open(storage);
     if (ret != 0) {
-      LOG_ERROR("Failed to open streamer, path: %s", file_path_.c_str());
+      LOG_ERROR("Failed to open streamer, path: %s", next_path.c_str());
       return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
+    }
+  } else if (storage_options.type == StorageOptions::StorageType::kBufferPool &&
+             ailego::MemoryLimitPool::get_instance().capacity() != 0) {
+    if (!TargetPathExistsForOverwrite(next_path)) {
+      input = std::make_shared<BufferedInput>(input_vector_meta_,
+                                              next_path + ".input");
+    } else {
+      budget_doc_cache = true;
     }
   }
   storage_ = std::move(storage);
+  file_path_ = std::move(next_path);
+  is_read_only_ = storage_options.read_only;
   is_trained_ = !storage_options.create_new;
   build_stage_ = BuildStage::kCollecting;
   holder_.reset();
-  decltype(doc_cache_)().swap(doc_cache_);
+  buffered_input_ = std::move(input);
+  release_build_input();
+  doc_cache_ = DocCache(DocCache::allocator_type{budget_doc_cache});
+  commit_open_session(std::move(next_session));
   is_open_ = true;
   return 0;
 } catch (const std::bad_alloc &) {
@@ -220,11 +255,28 @@ int DiskAnnIndex::open(const std::string &file_path,
 }
 
 int DiskAnnIndex::generate_holder() {
+  if (buffered_input_) {
+    const int prepared = buffered_input_->prepare();
+    if (prepared != 0) return prepared;
+    core::IndexHolder::Pointer input = buffered_input_;
+    if (converter_) {
+      const int ret =
+          core::IndexConverter::TrainAndTransform(converter_, input);
+      const int read_status = buffered_input_->status();
+      if (read_status != 0) return read_status;
+      if (ret != 0) return ret;
+      input = converter_->result();
+      if (!input) return core::IndexError_Runtime;
+    }
+    holder_ = std::move(input);
+    return 0;
+  }
   return BuildMultiPassHolder(param_.data_type, param_.dimension, doc_cache_,
-                              converter_, &holder_);
+                              converter_, &holder_,
+                              doc_cache_.get_allocator().enabled());
 }
 
-int DiskAnnIndex::add(const VectorData &vector, uint32_t doc_id) {
+int DiskAnnIndex::add(const VectorData &vector, uint32_t doc_id) try {
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
   if (is_trained_ || build_stage_ != BuildStage::kCollecting) {
     LOG_ERROR("this diskann index is trained or has a pending build");
@@ -235,41 +287,56 @@ int DiskAnnIndex::add(const VectorData &vector, uint32_t doc_id) {
     return core::IndexError_Runtime;
   }
   const DenseVector &dense_vector = std::get<DenseVector>(vector.vector);
-  std::string out_vector_buffer = std::string(
-      static_cast<const char *>(dense_vector.data),
-      input_vector_meta_.dimension() * input_vector_meta_.unit_size());
-
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (doc_cache_.size() <= doc_id) {
-    doc_cache_.resize(doc_id + 1, std::make_pair(kInvalidKey, std::string{}));
+  if (!dense_vector.data) return core::IndexError_InvalidArgument;
+  if (buffered_input_) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return buffered_input_->add(doc_id, dense_vector.data);
   }
-  doc_cache_[doc_id] = std::make_pair(doc_id, std::move(out_vector_buffer));
-  return 0;
+  const size_t vec_bytes =
+      input_vector_meta_.dimension() * input_vector_meta_.unit_size();
+  std::lock_guard<std::mutex> lock(mutex_);
+  return AddToDocCache(doc_cache_, doc_cache_count_, doc_id, dense_vector.data,
+                       vec_bytes);
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
-int DiskAnnIndex::train() {
+bool DiskAnnIndex::allow_deferred_dump_reads() const {
+  return !TargetPathExistsForOverwrite(file_path_);
+}
+
+int DiskAnnIndex::train() try {
   if (is_trained_) return 0;
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
+  if (buffered_input_) buffered_input_->reset_status();
   if (build_stage_ == BuildStage::kCollecting) {
     int ret = reset_builder();
     if (ret != 0) return ret;
     ret = generate_holder();
     if (ret != 0) return ret;
     ret = builder_->train(holder_);
+    const int read_status = buffered_input_ ? buffered_input_->status() : 0;
+    if (read_status != 0) return read_status;
     if (ret != 0) return ret;
     build_stage_ = BuildStage::kTrained;
   }
   if (build_stage_ == BuildStage::kTrained) {
-    int ret = builder_->build(holder_);
-    if (ret != 0) {
+    const int ret = builder_->build(holder_);
+    const int read_status = buffered_input_ ? buffered_input_->status() : 0;
+    if (ret != 0 || read_status != 0) {
       // A partial graph cannot be resumed. Recreate it on the next attempt
       // from the retained input cache.
       build_stage_ = BuildStage::kCollecting;
-      return ret;
+      return read_status != 0 ? read_status : ret;
     }
     build_stage_ = BuildStage::kBuilt;
   }
   return dump_and_open();
+} catch (const std::bad_alloc &) {
+  if (build_stage_ == BuildStage::kTrained) {
+    build_stage_ = BuildStage::kCollecting;
+  }
+  return core::IndexError_NoMemory;
 }
 
 int DiskAnnIndex::reset_builder() {
@@ -284,25 +351,30 @@ int DiskAnnIndex::reset_builder() {
 
 int DiskAnnIndex::dump_and_open() {
   if (build_stage_ == BuildStage::kBuilt) {
-    auto dumper = core::IndexFactory::CreateDumper("FileDumper");
-    if (!dumper) return core::IndexError_NoExist;
-    int ret = dumper->create(file_path_);
+    int ret = PublishDumpedIndex(
+        file_path_, [&](const core::IndexDumper::Pointer &dumper) -> int {
+          int dump_ret = builder_->dump(dumper);
+          const int read_status =
+              buffered_input_ ? buffered_input_->status() : 0;
+          if (read_status != 0) return read_status;
+          if (dump_ret != 0) return dump_ret;
+          if (converter_) {
+            dump_ret = converter_->dump(dumper);
+            if (dump_ret != 0) return dump_ret;
+          }
+          return 0;
+        });
     if (ret != 0) return ret;
-    AILEGO_DEFER([&]() {
-      if (dumper) dumper->close();
-    });
-    ret = builder_->dump(dumper);
-    if (ret != 0) return ret;
-    if (converter_) {
-      ret = converter_->dump(dumper);
-      if (ret != 0) return ret;
-    }
-    ret = dumper->close();
-    if (ret != 0) return ret;
-    dumper.reset();
-    ret = reset_builder();
-    if (ret != 0) return ret;
+    // The new index is now published on disk. Advance to kDumped and release
+    // the build state and build input ownership chain before opening the
+    // published output so buffer-pool cache admission sees the freed budget.
+    dumped_doc_count_ = static_cast<uint32_t>(builder_->stats().dumped_count());
     build_stage_ = BuildStage::kDumped;
+    builder_.reset();
+    converter_.reset();
+    holder_.reset();
+    buffered_input_.reset();
+    release_build_input();
   } else if (build_stage_ != BuildStage::kDumped) {
     return core::IndexError_NoReady;
   }
@@ -322,9 +394,7 @@ int DiskAnnIndex::dump_and_open() {
     if (ret != 0) return ret;
   }
   is_trained_ = true;
-  converter_.reset();
-  holder_.reset();
-  decltype(doc_cache_)().swap(doc_cache_);
+  dumped_doc_count_.reset();
   return 0;
 }
 
@@ -334,12 +404,21 @@ int DiskAnnIndex::_dense_fetch(const uint32_t doc_id,
     return Index::_dense_fetch(doc_id, vector_data_buffer);
   } else {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (build_stage_ == BuildStage::kDumped) {
+      return core::IndexError_NoReady;
+    }
+    if (buffered_input_) {
+      DenseVectorBuffer result;
+      const int ret = buffered_input_->fetch(doc_id, &result.data);
+      if (ret == 0) vector_data_buffer->vector_buffer = std::move(result);
+      return ret;
+    }
     if (doc_id >= doc_cache_.size()) return core::IndexError_OutOfRange;
     if (doc_cache_[doc_id].first == kInvalidKey)
       return core::IndexError_NoExist;
     DenseVectorBuffer dense_vector_buffer;
-    std::string &out_vector_buffer = dense_vector_buffer.data;
-    out_vector_buffer = doc_cache_[doc_id].second;
+    const auto &cached = doc_cache_[doc_id].second;
+    dense_vector_buffer.data.assign(cached.data(), cached.size());
     vector_data_buffer->vector_buffer = std::move(dense_vector_buffer);
     return 0;
   }
@@ -389,17 +468,36 @@ int DiskAnnIndex::_prepare_for_search(
 
 int DiskAnnIndex::merge(const std::vector<Index::Pointer> &indexes,
                         const IndexFilter &filter,
-                        const MergeOptions &options) {
+                        const MergeOptions &options) try {
   if (indexes.empty()) return 0;
-  if (is_trained_) return core::IndexError_Unsupported;
+  if (is_trained_ || build_stage_ == BuildStage::kDumped) {
+    return core::IndexError_Unsupported;
+  }
+  auto previous_builder = std::move(builder_);
+  const auto previous_stage = build_stage_;
+  bool committed = false;
+  AILEGO_DEFER([&] {
+    if (!committed) {
+      builder_ = std::move(previous_builder);
+      build_stage_ = previous_stage;
+    }
+  });
   int ret = reset_builder();
   if (ret != 0) return ret;
   build_stage_ = BuildStage::kCollecting;
   ret = Index::merge(indexes, filter, options);
   if (ret != 0) return ret;
+  committed = true;
+  previous_builder.reset();
   build_stage_ = BuildStage::kBuilt;
+  holder_.reset();
+  // The merge reads its supplied sources. Retain accepted direct input
+  // until publication succeeds, but ignore its previous read status.
+  if (buffered_input_) buffered_input_->reset_status();
   is_trained_ = false;
   return dump_and_open();
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 #endif  // DISKANN_SUPPORTED
