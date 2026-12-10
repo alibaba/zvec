@@ -379,6 +379,7 @@ class FtsFieldReader : public std::enable_shared_from_this<FtsFieldReader> {
   bool usable_bounds(float boost) const;
   void prepare_score_cache();
   void prepare_or_cache();
+  void prepare_norm_lut();
   FtsContainerReader::Pointer container_;
   FtsDictionaryReader::Pointer dictionary_;
   uint32_t field_{0};
@@ -405,17 +406,18 @@ class FtsFieldReader : public std::enable_shared_from_this<FtsFieldReader> {
   std::unique_ptr<std::atomic<uint64_t>[]> or_term_norms_;
   size_t or_term_slots_{0};
   size_t or_cache_charged_bytes_{0};
-  // Precomputed BM25 TF-length normalization lookup tables for tf in [1, 8]
-  // and dl in [1, 511] matching scorer_.params() and
-  // scorer_.stats().avg_doc_len() bit-for-bit. Entry norm_lut_[t][dl] holds
-  // norm(min(dl, t + 1), dl), and dl_bound_lut_[dl] holds {norm(1, dl), norm(2,
-  // dl), norm(4, dl), norm(8, dl)} contiguously in one 16-byte cache line for
-  // fast length-based pruning.
+  // Lazily precomputed 1D BM25 TF-length normalization lookup tables for tf in
+  // [1, 8] and dl in [1, 511] matching scorer_.params() and
+  // scorer_.stats().avg_doc_len() bit-for-bit under FE_TONEAREST. Entry
+  // norm_lut_[t * kNormLutSize + dl] holds norm(min(dl, t + 1), dl), and
+  // dl_bound_lut_[dl * 4 .. dl * 4 + 3] holds {norm(1, dl), norm(2, dl),
+  // norm(4, dl), norm(8, dl)} contiguously for fast length-based pruning.
   static constexpr uint32_t kNormLutSize = 512;
   static constexpr uint32_t kNormLutMaxTf = 8;
+  std::once_flag norm_lut_once_;
   bool norm_lut_valid_{false};
-  std::array<std::array<float, kNormLutSize>, kNormLutMaxTf> norm_lut_{};
-  alignas(16) std::array<std::array<float, 4>, kNormLutSize> dl_bound_lut_{};
+  std::array<float, kNormLutMaxTf * kNormLutSize> norm_lut_{};
+  alignas(16) std::array<float, kNormLutSize * 4> dl_bound_lut_{};
 };
 
 }  // namespace zvec::fts

@@ -135,30 +135,6 @@ Result<FtsFieldReader::Pointer> FtsFieldReader::Open(
   reader->field_ = field;
   reader->scorer_.update_stats(reader->metadata().scoring_document_count,
                                reader->metadata().total_tokens);
-  const float avg_dl = reader->scorer_.stats().avg_doc_len();
-  if (avg_dl > 0.0f && std::isfinite(avg_dl)) {
-    std::array<uint32_t, FtsFieldReader::kNormLutSize - 1> dls{};
-    std::array<uint32_t, FtsFieldReader::kNormLutSize - 1> tfs{};
-    for (uint32_t dl = 1; dl < FtsFieldReader::kNormLutSize; ++dl) {
-      dls[dl - 1] = dl;
-    }
-    for (uint32_t t = 0; t < FtsFieldReader::kNormLutMaxTf; ++t) {
-      const uint32_t tf = t + 1u;
-      reader->norm_lut_[t][0] = 0.0f;
-      for (uint32_t dl = 1; dl < FtsFieldReader::kNormLutSize; ++dl) {
-        tfs[dl - 1] = dl < tf ? dl : tf;
-      }
-      BM25Scorer::score_payload_batch(1.0f, tfs.data(), dls.data(), dls.size(),
-                                      params, avg_dl,
-                                      reader->norm_lut_[t].data() + 1);
-    }
-    for (uint32_t dl = 0; dl < FtsFieldReader::kNormLutSize; ++dl) {
-      reader->dl_bound_lut_[dl] = {
-          reader->norm_lut_[0][dl], reader->norm_lut_[1][dl],
-          reader->norm_lut_[3][dl], reader->norm_lut_[7][dl]};
-    }
-    reader->norm_lut_valid_ = true;
-  }
   return reader;
 }
 
@@ -180,6 +156,39 @@ FtsFieldReader::~FtsFieldReader() {
     ailego::MemoryLimitPool::get_instance().release_metadata(bytes);
     or_cache_bytes.fetch_sub(bytes, std::memory_order_relaxed);
   }
+}
+
+void FtsFieldReader::prepare_norm_lut() {
+  std::call_once(norm_lut_once_, [this] {
+    const float avg_dl = scorer_.stats().avg_doc_len();
+    if (!(avg_dl > 0.0f) || !std::isfinite(avg_dl)) {
+      return;
+    }
+    const BM25Params params = scorer_.params();
+    std::array<uint32_t, kNormLutSize - 1> dls{};
+    std::array<uint32_t, kNormLutSize - 1> tfs{};
+    for (uint32_t dl = 1; dl < kNormLutSize; ++dl) {
+      dls[dl - 1] = dl;
+    }
+    for (uint32_t t = 0; t < kNormLutMaxTf; ++t) {
+      const uint32_t tf = t + 1u;
+      float *row = norm_lut_.data() + static_cast<size_t>(t) * kNormLutSize;
+      row[0] = 0.0f;
+      for (uint32_t dl = 1; dl < kNormLutSize; ++dl) {
+        tfs[dl - 1] = dl < tf ? dl : tf;
+      }
+      BM25Scorer::score_payload_batch(1.0f, tfs.data(), dls.data(), dls.size(),
+                                      params, avg_dl, row + 1);
+    }
+    for (uint32_t dl = 0; dl < kNormLutSize; ++dl) {
+      const size_t dst = static_cast<size_t>(dl) * 4;
+      dl_bound_lut_[dst + 0] = norm_lut_[0 * kNormLutSize + dl];
+      dl_bound_lut_[dst + 1] = norm_lut_[1 * kNormLutSize + dl];
+      dl_bound_lut_[dst + 2] = norm_lut_[3 * kNormLutSize + dl];
+      dl_bound_lut_[dst + 3] = norm_lut_[7 * kNormLutSize + dl];
+    }
+    norm_lut_valid_ = true;
+  });
 }
 
 void FtsFieldReader::prepare_or_cache() {

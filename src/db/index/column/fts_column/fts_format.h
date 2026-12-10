@@ -15,6 +15,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -322,6 +323,11 @@ struct PostingSkipEnd {
 };
 constexpr size_t kPostingSkipBytes = 16;
 constexpr size_t kWidePostingSkipBytes = 24;
+inline bool ValidPostingSkip(const PostingSkipEnd &skip) {
+  return skip.last_doc != UINT32_MAX && std::isfinite(skip.max_score) &&
+         skip.max_score >= 0 && skip.postings_end != 0 &&
+         skip.positions_end != 0;
+}
 Result<std::string> EncodePostingSkip(const PostingSkipEnd &skip, bool wide);
 Result<PostingSkipEnd> DecodePostingSkip(std::string_view bytes, bool wide);
 

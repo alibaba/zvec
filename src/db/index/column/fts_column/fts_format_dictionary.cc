@@ -34,12 +34,6 @@ bool ValidReference(const ByteRange &range) {
   return ValidRange(range.offset, range.length, UINT64_MAX);
 }
 
-bool ValidPostingSkip(const PostingSkipEnd &skip) {
-  return skip.last_doc != UINT32_MAX && std::isfinite(skip.max_score) &&
-         skip.max_score >= 0 && skip.postings_end != 0 &&
-         skip.positions_end != 0;
-}
-
 bool EmptyReference(const ByteRange &range) {
   return range.offset == 0 && range.length == 0;
 }

@@ -20,6 +20,8 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <new>
 #include <vector>
 #include <zvec/ailego/internal/platform.h>
 #if defined(__SSE2__) || defined(_M_X64) || \
@@ -271,37 +273,40 @@ inline uint16_t SafeTfBoundCode(uint32_t max_tf, BM25Params params,
   return SafeTfDlBoundCode(max_tf, max_tf, params, avg_dl);
 }
 
-inline format::PostingSkipEnd DecodeSkipInline(std::string_view bytes,
-                                               bool wide) {
+inline bool DecodeSkipInline(std::string_view bytes, bool wide,
+                             format::PostingSkipEnd *out) {
+  const size_t expected =
+      wide ? format::kWidePostingSkipBytes : format::kPostingSkipBytes;
+  if (bytes.size() != expected) {
+    return false;
+  }
   if (!wide) {
-    format::PostingSkipEnd out;
 #if defined(_WIN32) || \
     (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
     uint32_t post_end = 0, pos_end = 0;
-    std::memcpy(&out.last_doc, bytes.data(), 4);
-    std::memcpy(&out.max_score, bytes.data() + 4, 4);
+    std::memcpy(&out->last_doc, bytes.data(), 4);
+    std::memcpy(&out->max_score, bytes.data() + 4, 4);
     std::memcpy(&post_end, bytes.data() + 8, 4);
     std::memcpy(&pos_end, bytes.data() + 12, 4);
-    out.postings_end = post_end;
-    out.positions_end = pos_end;
+    out->postings_end = post_end;
+    out->positions_end = pos_end;
 #else
     format::Decoder d(bytes);
-    out.last_doc = d.u32();
+    out->last_doc = d.u32();
     const uint32_t score_bits = d.u32();
-    std::memcpy(&out.max_score, &score_bits, 4);
-    out.postings_end = d.u32();
-    out.positions_end = d.u32();
+    std::memcpy(&out->max_score, &score_bits, 4);
+    out->postings_end = d.u32();
+    out->positions_end = d.u32();
 #endif
-    return out;
+    return format::ValidPostingSkip(*out);
   }
   format::Decoder d(bytes);
-  format::PostingSkipEnd out;
-  out.last_doc = d.u32();
+  out->last_doc = d.u32();
   const uint32_t score_bits = d.u32();
-  std::memcpy(&out.max_score, &score_bits, 4);
-  out.postings_end = d.u64();
-  out.positions_end = d.u64();
-  return out;
+  std::memcpy(&out->max_score, &score_bits, 4);
+  out->postings_end = d.u64();
+  out->positions_end = d.u64();
+  return format::ValidPostingSkip(*out);
 }
 
 ZVEC_FTS_ALWAYS_INLINE float PrevPosFloat(float x) {
@@ -492,6 +497,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     uint32_t pos{0};
     uint32_t cur_doc{UINT32_MAX};
     bool eof{false};
+    bool fully_exhausted{false};
     bool needs_seek{true};
     bool rewound{false};
     uint32_t block_scored_count{0};
@@ -664,30 +670,30 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
       }
     }
 
-    K_ = active_.size();
-    if (K_ == 0) {
+    clause_count_ = active_.size();
+    if (clause_count_ == 0) {
       return Status::OK();
     }
     threshold_ = topk.threshold();
     thr_d_ = static_cast<double>(threshold_);
     safety_mul_ = finite_bounds_
-                      ? 1.0 + static_cast<double>(K_ + 2) *
+                      ? 1.0 + static_cast<double>(clause_count_ + 2) *
                                   static_cast<double>(
                                       std::numeric_limits<float>::epsilon())
                       : std::numeric_limits<double>::infinity();
     float_safety_mul_ =
         finite_bounds_
             ? 1.0 +
-                  static_cast<double>(4 * K_ + 16) *
+                  static_cast<double>(4 * clause_count_ + 16) *
                       static_cast<double>(std::numeric_limits<float>::epsilon())
             : std::numeric_limits<double>::infinity();
     dl_safety_mul_ = finite_bounds_
-                         ? 1.0 + static_cast<double>(8 * K_ + 32) *
+                         ? 1.0 + static_cast<double>(8 * clause_count_ + 32) *
                                      static_cast<double>(
                                          std::numeric_limits<float>::epsilon())
                          : std::numeric_limits<double>::infinity();
 
-    if (K_ == 1) {
+    if (clause_count_ == 1) {
       if (active_[0].meta->posting_tag == format::PostingTag::kInline) {
         return run_sparse_clauses(topk);
       }
@@ -723,15 +729,23 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     }
   }
 
-  void init_window_buffers() {
+  Status init_window_buffers() {
+    if (!ws_) {
+      ws_.reset(new (std::nothrow) WindowWorkspace);
+      if (!ws_) {
+        return Status{StatusCode::RESOURCE_EXHAUSTED,
+                      "FTS OR workspace allocation failed"};
+      }
+    }
     const size_t init_len =
         static_cast<size_t>(std::min<uint64_t>(rows_, kOrWindowSize));
     const size_t init_words = (init_len + 63u) >> 6;
-    std::memset(ess_scores_.data(), 0, init_len * sizeof(float));
-    std::memset(ess_mask_.data(), 0, init_len * sizeof(uint8_t));
-    std::memset(touched_bits_.data(), 0, init_words * sizeof(uint64_t));
-    std::memset(surv_bits_.data(), 0, init_words * sizeof(uint64_t));
-    std::fill_n(rel_to_surv_.data(), init_len, kNoSurv);
+    std::memset(ws_->ess_scores.data(), 0, init_len * sizeof(float));
+    std::memset(ws_->ess_mask.data(), 0, init_len * sizeof(uint8_t));
+    std::memset(ws_->touched_bits.data(), 0, init_words * sizeof(uint64_t));
+    std::memset(ws_->surv_bits.data(), 0, init_words * sizeof(uint64_t));
+    std::fill_n(ws_->rel_to_surv.data(), init_len, kNoSurv);
+    return Status::OK();
   }
   ZVEC_FTS_ALWAYS_INLINE float score_one_fast(float weight, uint32_t tf,
                                               uint32_t dl) const {
@@ -827,9 +841,9 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
                                         uint32_t cnt, uint32_t base, float w,
                                         uint8_t e_bit, float *out_max_norm) {
     const float *ZVEC_FTS_RESTRICT lut = norm_lut_flat_;
-    float *ZVEC_FTS_RESTRICT ess_scores = ess_scores_.data();
-    uint8_t *ZVEC_FTS_RESTRICT ess_mask = ess_mask_.data();
-    uint64_t *ZVEC_FTS_RESTRICT touched = touched_bits_.data();
+    float *ZVEC_FTS_RESTRICT ess_scores = ws_->ess_scores.data();
+    uint8_t *ZVEC_FTS_RESTRICT ess_mask = ws_->ess_mask.data();
+    uint64_t *ZVEC_FTS_RESTRICT touched = ws_->touched_bits.data();
     float max_norm = 0.0f;
 
     for (uint32_t k = 0; k < cnt; ++k) {
@@ -981,14 +995,14 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     const float *ZVEC_FTS_RESTRICT dl_lut = fp.dl_bound_lut;
     const uint8_t *ZVEC_FTS_RESTRICT flat_u8 = flat_u8_;
     const char *ZVEC_FTS_RESTRICT flat_u16 = flat_u16_bytes_;
-    const uint16_t *ZVEC_FTS_RESTRICT win_dl = win_dl_.data();
-    float *ZVEC_FTS_RESTRICT ess_scores = ess_scores_.data();
-    uint8_t *ZVEC_FTS_RESTRICT ess_mask = ess_mask_.data();
-    uint64_t *ZVEC_FTS_RESTRICT touched = touched_bits_.data();
-    uint64_t *ZVEC_FTS_RESTRICT surv_bits = surv_bits_.data();
-    uint16_t *ZVEC_FTS_RESTRICT rel_to_surv = rel_to_surv_.data();
-    SurvHot *ZVEC_FTS_RESTRICT hot = surv_hot_.data();
-    SurvCold *ZVEC_FTS_RESTRICT cold = surv_cold_.data();
+    const uint16_t *ZVEC_FTS_RESTRICT win_dl = ws_->win_dl.data();
+    float *ZVEC_FTS_RESTRICT ess_scores = ws_->ess_scores.data();
+    uint8_t *ZVEC_FTS_RESTRICT ess_mask = ws_->ess_mask.data();
+    uint64_t *ZVEC_FTS_RESTRICT touched = ws_->touched_bits.data();
+    uint64_t *ZVEC_FTS_RESTRICT surv_bits = ws_->surv_bits.data();
+    uint16_t *ZVEC_FTS_RESTRICT rel_to_surv = ws_->rel_to_surv.data();
+    SurvHot *ZVEC_FTS_RESTRICT hot = ws_->surv_hot.data();
+    SurvCold *ZVEC_FTS_RESTRICT cold = ws_->surv_cold.data();
 
     uint32_t surv_count = 0;
     for (uint32_t w = 0; w < words; ++w) {
@@ -1091,13 +1105,13 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     const float *ZVEC_FTS_RESTRICT dl_lut = fp.dl_bound_lut;
     const uint8_t *ZVEC_FTS_RESTRICT flat_u8 = flat_u8_;
     const char *ZVEC_FTS_RESTRICT flat_u16 = flat_u16_bytes_;
-    const uint16_t *ZVEC_FTS_RESTRICT win_dl = win_dl_.data();
-    float *ZVEC_FTS_RESTRICT ess_scores = ess_scores_.data();
-    uint8_t *ZVEC_FTS_RESTRICT ess_mask = ess_mask_.data();
-    uint64_t *ZVEC_FTS_RESTRICT surv_bits = surv_bits_.data();
-    uint16_t *ZVEC_FTS_RESTRICT rel_to_surv = rel_to_surv_.data();
-    SurvHot *ZVEC_FTS_RESTRICT hot = surv_hot_.data();
-    SurvCold *ZVEC_FTS_RESTRICT cold = surv_cold_.data();
+    const uint16_t *ZVEC_FTS_RESTRICT win_dl = ws_->win_dl.data();
+    float *ZVEC_FTS_RESTRICT ess_scores = ws_->ess_scores.data();
+    uint8_t *ZVEC_FTS_RESTRICT ess_mask = ws_->ess_mask.data();
+    uint64_t *ZVEC_FTS_RESTRICT surv_bits = ws_->surv_bits.data();
+    uint16_t *ZVEC_FTS_RESTRICT rel_to_surv = ws_->rel_to_surv.data();
+    SurvHot *ZVEC_FTS_RESTRICT hot = ws_->surv_hot.data();
+    SurvCold *ZVEC_FTS_RESTRICT cold = ws_->surv_cold.data();
 
     std::memset(surv_bits, 0, words * sizeof(uint64_t));
     uint32_t surv_count = 0;
@@ -1171,19 +1185,20 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
       rel_to_surv[r] = s;
       surv_bits[r >> 6] |= uint64_t{1} << (r & 63);
     }
-    std::memset(touched_bits_.data(), 0, words * sizeof(uint64_t));
+    std::memset(ws_->touched_bits.data(), 0, words * sizeof(uint64_t));
     *out_surv_count = surv_count;
     return Status::OK();
   }
 
-  // Portable 4-way unrolled intersection directly against rel_to_surv_ (zero
-  // shifts / zero x86 %cl serialization; directly outputs survivor slot index).
+  // Portable 4-way unrolled intersection directly against ws_->rel_to_surv
+  // (zero shifts / zero x86 %cl serialization; directly outputs survivor slot
+  // index).
   ZVEC_FTS_NOINLINE uint32_t
   intersect_rel_to_surv(const uint32_t *ZVEC_FTS_RESTRICT docs, uint32_t start,
                         uint32_t stop, uint32_t base) {
-    const uint16_t *ZVEC_FTS_RESTRICT r2s = rel_to_surv_.data();
-    uint32_t *ZVEC_FTS_RESTRICT hit_pos = hit_pos_.data();
-    uint16_t *ZVEC_FTS_RESTRICT hit_surv = hit_surv_.data();
+    const uint16_t *ZVEC_FTS_RESTRICT r2s = ws_->rel_to_surv.data();
+    uint32_t *ZVEC_FTS_RESTRICT hit_pos = ws_->hit_pos.data();
+    uint16_t *ZVEC_FTS_RESTRICT hit_surv = ws_->hit_surv.data();
     uint32_t nhits = 0;
     const uint32_t *p = docs + start;
     const uint32_t *p_end = docs + stop;
@@ -1240,10 +1255,10 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     const float w4 = fp.w4_f;
     const float w8 = fp.w8_f;
     const float *ZVEC_FTS_RESTRICT dl_lut = fp.dl_bound_lut;
-    SurvHot *ZVEC_FTS_RESTRICT hot = surv_hot_.data();
-    SurvCold *ZVEC_FTS_RESTRICT cold = surv_cold_.data();
-    uint64_t *ZVEC_FTS_RESTRICT surv_bits = surv_bits_.data();
-    uint16_t *ZVEC_FTS_RESTRICT rel_to_surv = rel_to_surv_.data();
+    SurvHot *ZVEC_FTS_RESTRICT hot = ws_->surv_hot.data();
+    SurvCold *ZVEC_FTS_RESTRICT cold = ws_->surv_cold.data();
+    uint64_t *ZVEC_FTS_RESTRICT surv_bits = ws_->surv_bits.data();
+    uint16_t *ZVEC_FTS_RESTRICT rel_to_surv = ws_->rel_to_surv.data();
 
     uint32_t new_alive = 0;
     for (uint32_t i = 0; i < alive; ++i) {
@@ -1288,12 +1303,12 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
 
   ZVEC_FTS_NOINLINE Status score_ne_hits(uint32_t nhits, uint32_t base,
                                          const OrClause &c) {
-    const uint32_t *ZVEC_FTS_RESTRICT hit_pos = hit_pos_.data();
-    const uint16_t *ZVEC_FTS_RESTRICT hit_surv = hit_surv_.data();
+    const uint32_t *ZVEC_FTS_RESTRICT hit_pos = ws_->hit_pos.data();
+    const uint16_t *ZVEC_FTS_RESTRICT hit_surv = ws_->hit_surv.data();
     const uint32_t *ZVEC_FTS_RESTRICT tfs = c.block.tfs.data();
-    SurvHot *ZVEC_FTS_RESTRICT hot = surv_hot_.data();
-    SurvCold *ZVEC_FTS_RESTRICT cold = surv_cold_.data();
-    NeHit *ZVEC_FTS_RESTRICT ne_inline = ne_hits_inline_.data();
+    SurvHot *ZVEC_FTS_RESTRICT hot = ws_->surv_hot.data();
+    SurvCold *ZVEC_FTS_RESTRICT cold = ws_->surv_cold.data();
+    NeHit *ZVEC_FTS_RESTRICT ne_inline = ws_->ne_hits_inline.data();
     const bool unit_tf = c.loaded_tf_width == 0;
     const float cw = c.weight;
     const uint32_t orig_idx = c.orig_idx;
@@ -1408,10 +1423,14 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
         ordinal < c.block_count) {
       const uint64_t off = meta.skips.offset + ordinal * c.skip_bytes;
       if (format::ValidRange(off, c.skip_bytes, flat_skips_size_)) {
-        const format::PostingSkipEnd decoded = DecodeSkipInline(
-            std::string_view(reinterpret_cast<const char *>(flat_skips_ + off),
-                             c.skip_bytes),
-            c.skip_bytes == format::kWidePostingSkipBytes);
+        format::PostingSkipEnd decoded{};
+        if (!DecodeSkipInline(
+                std::string_view(
+                    reinterpret_cast<const char *>(flat_skips_ + off),
+                    c.skip_bytes),
+                c.skip_bytes == format::kWidePostingSkipBytes, &decoded)) {
+          return Corrupt();
+        }
         if (decoded.last_doc < rows_ &&
             decoded.postings_end <= meta.postings.length &&
             decoded.positions_end <= meta.positions.length &&
@@ -1439,8 +1458,11 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     if (!bytes) {
       return bytes.error();
     }
-    const format::PostingSkipEnd decoded =
-        DecodeSkipInline(*bytes, c.skip_bytes == format::kWidePostingSkipBytes);
+    format::PostingSkipEnd decoded{};
+    if (!DecodeSkipInline(*bytes, c.skip_bytes == format::kWidePostingSkipBytes,
+                          &decoded)) {
+      return Corrupt();
+    }
     if (decoded.last_doc >= rows_ ||
         decoded.postings_end > meta.postings.length ||
         decoded.positions_end > meta.positions.length ||
@@ -1866,6 +1888,9 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
       return;
     }
     if (c.block_scored_count == c.block.count) {
+      if (c.loaded_block + 1 == c.block_count) {
+        c.fully_exhausted = true;
+      }
       if (can_use_or_blocks_ &&
           c.meta->posting_tag == format::PostingTag::kPacked &&
           c.first_skip + c.loaded_block < or_block_count_) {
@@ -2062,48 +2087,39 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
                    : lengths_.at_batch(docs, tfs, cnt, batch_lengths_.data());
   }
 
-  ZVEC_FTS_NOINLINE Status validate_remaining_tails(uint32_t from_doc) {
-    for (size_t i = 0; i < K_; ++i) {
+  ZVEC_FTS_NOINLINE Status validate_remaining_tails() {
+    for (size_t i = 0; i < clause_count_; ++i) {
       OrClause &c = active_[i];
-      if (c.eof) {
+      if (c.fully_exhausted) {
         continue;
       }
       if (c.meta->posting_tag == format::PostingTag::kInline) {
-        if (c.meta->inline_doc >= from_doc) {
-          uint32_t dl = 0;
-          auto st =
-              lengths_.at_present(c.meta->inline_doc, c.meta->inline_tf, &dl);
-          if (!st.ok()) {
-            return st;
-          }
+        uint32_t dl = 0;
+        auto st =
+            lengths_.at_present(c.meta->inline_doc, c.meta->inline_tf, &dl);
+        if (!st.ok()) {
+          return st;
         }
+        c.fully_exhausted = true;
         continue;
       }
       uint64_t ord = 0;
-      if (!c.needs_seek && c.loaded_block != UINT64_MAX &&
-          c.loaded_block < c.block_count) {
-        if (c.pos < c.block.count) {
+      if (c.loaded_block != UINT64_MAX && c.loaded_block < c.block_count) {
+        if (c.block_scored_count < c.block.count) {
           if (c.loaded_tf_width != 0) {
             auto st = ensure_tfs(c);
             if (!st.ok()) {
               return st;
             }
           }
-          auto st = validate_block_lengths(
-              c.block.docs.data() + c.pos, c.block.tfs.data() + c.pos,
-              c.loaded_tf_width == 0, c.block.count - c.pos);
+          auto st =
+              validate_block_lengths(c.block.docs.data(), c.block.tfs.data(),
+                                     c.loaded_tf_width == 0, c.block.count);
           if (!st.ok()) {
             return st;
           }
         }
         ord = c.loaded_block + 1;
-      } else {
-        uint32_t last = 0;
-        float pmax = 0.0f;
-        auto st = seek_skip_ge(c, from_doc, &ord, &last, &pmax);
-        if (!st.ok()) {
-          return st;
-        }
       }
       for (; ord < c.block_count; ++ord) {
         auto st = load_block(c, ord, /*need_tfs=*/true);
@@ -2116,6 +2132,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
           return st;
         }
       }
+      c.fully_exhausted = true;
     }
     return Status::OK();
   }
@@ -2124,7 +2141,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
   // avoids initializing window buffers and scanning empty windows across large
   // row domains, while preserving exact orig_idx FP32 addition order.
   Status run_sparse_clauses(FtsTopK &topk) {
-    for (size_t i = 0; i < K_; ++i) {
+    for (size_t i = 0; i < clause_count_; ++i) {
       OrClause &c = active_[i];
       if (c.loaded_block == UINT64_MAX) {
         auto status = load_block(c, 0, /*need_tfs=*/true);
@@ -2138,7 +2155,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     }
     while (true) {
       uint32_t min_doc = UINT32_MAX;
-      for (size_t i = 0; i < K_; ++i) {
+      for (size_t i = 0; i < clause_count_; ++i) {
         if (!active_[i].eof && active_[i].cur_doc < min_doc) {
           min_doc = active_[i].cur_doc;
         }
@@ -2147,7 +2164,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
         break;
       }
       uint32_t max_tf = 1;
-      for (size_t i = 0; i < K_; ++i) {
+      for (size_t i = 0; i < clause_count_; ++i) {
         const OrClause &c = active_[i];
         if (!c.eof && c.cur_doc == min_doc) {
           const uint32_t tf = c.loaded_tf_width == 0 ? 1u : c.block.tfs[c.pos];
@@ -2162,7 +2179,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
         return st;
       }
       float sum = 0.0f;
-      for (size_t i = 0; i < K_; ++i) {
+      for (size_t i = 0; i < clause_count_; ++i) {
         OrClause &c = active_[i];
         if (!c.eof && c.cur_doc == min_doc) {
           const uint32_t tf = c.loaded_tf_width == 0 ? 1u : c.block.tfs[c.pos];
@@ -2192,59 +2209,62 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
   // --------------------------------------------------------------------------
 
   Status run_single_clause(FtsTopK &topk) {
-    OrClause &E = active_[0];
+    OrClause &ess = active_[0];
     if (finite_bounds_ && thr_d_ > 0.0 &&
-        static_cast<double>(E.term_upper) <= thr_d_) {
+        static_cast<double>(ess.term_upper) <= thr_d_) {
+      if (!verified_persisted_) {
+        return validate_remaining_tails();
+      }
       return Status::OK();
     }
-    for (uint64_t ord = 0; ord < E.block_count; ++ord) {
+    for (uint64_t ord = 0; ord < ess.block_count; ++ord) {
       if (finite_bounds_ && threshold_ > 0.0f &&
-          E.meta->posting_tag == format::PostingTag::kPacked) {
-        if (can_use_or_blocks_ && E.first_skip + ord < or_block_count_) {
-          const uint16_t code = or_block_norms_[E.first_skip + ord].load(
+          ess.meta->posting_tag == format::PostingTag::kPacked) {
+        if (can_use_or_blocks_ && ess.first_skip + ord < or_block_count_) {
+          const uint16_t code = or_block_norms_[ess.first_skip + ord].load(
               std::memory_order_relaxed);
           if (code != kBf16Unknown && code != kBf16Inf &&
-              E.weight * DecodeUpperBf16(code) <= threshold_) {
+              ess.weight * DecodeUpperBf16(code) <= threshold_) {
             continue;
           }
-        } else if (verified_persisted_ && E.source_weight > 0.0f) {
+        } else if (verified_persisted_ && ess.source_weight > 0.0f) {
           format::PostingSkipEnd rec{};
-          auto status = read_skip_at(E, ord, &rec);
+          auto status = read_skip_at(ess, ord, &rec);
           if (!status.ok()) {
             return status;
           }
-          if (RescaleVerifiedBound(rec.max_score, E.source_weight, E.weight) <=
-              threshold_) {
+          if (RescaleVerifiedBound(rec.max_score, ess.source_weight,
+                                   ess.weight) <= threshold_) {
             continue;
           }
         }
       }
-      auto status = load_block(E, ord, /*need_tfs=*/true);
+      auto status = load_block(ess, ord, /*need_tfs=*/true);
       if (!status.ok()) {
         return status;
       }
-      const uint32_t count = E.block.count;
-      const uint32_t *docs = E.block.docs.data();
+      const uint32_t count = ess.block.count;
+      const uint32_t *docs = ess.block.docs.data();
       float batch_max_norm = 0.0f;
       status = score_slice_arrays(
-          E.weight, docs, E.block.tfs.data(), E.loaded_tf_width == 0, count,
-          batch_lengths_.data(), batch_scores_.data(), &batch_max_norm);
+          ess.weight, docs, ess.block.tfs.data(), ess.loaded_tf_width == 0,
+          count, batch_lengths_.data(), batch_scores_.data(), &batch_max_norm);
       if (!status.ok()) {
         return status;
       }
       if (can_use_or_blocks_ &&
-          E.meta->posting_tag == format::PostingTag::kPacked &&
-          E.first_skip + ord < or_block_count_) {
-        TightenBf16Slot(or_block_norms_[E.first_skip + ord],
+          ess.meta->posting_tag == format::PostingTag::kPacked &&
+          ess.first_skip + ord < or_block_count_) {
+        TightenBf16Slot(or_block_norms_[ess.first_skip + ord],
                         EncodeUpperBf16(batch_max_norm));
       } else if (can_use_or_terms_ &&
-                 (E.meta->posting_tag == format::PostingTag::kVarint ||
-                  E.meta->posting_tag == format::PostingTag::kInline)) {
+                 (ess.meta->posting_tag == format::PostingTag::kVarint ||
+                  ess.meta->posting_tag == format::PostingTag::kInline)) {
         const uint16_t code = EncodeUpperBf16(batch_max_norm);
         if (code != kBf16Inf) {
           const size_t slot =
-              static_cast<size_t>(E.term_ordinal) & (or_term_slots_ - 1);
-          or_term_norms_[slot].store(((E.term_ordinal + 1) << 16) | code,
+              static_cast<size_t>(ess.term_ordinal) & (or_term_slots_ - 1);
+          or_term_norms_[slot].store(((ess.term_ordinal + 1) << 16) | code,
                                      std::memory_order_relaxed);
         }
       }
@@ -2252,14 +2272,18 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
         if (batch_scores_[k] > threshold_ &&
             topk.add(docs[k], batch_scores_[k])) {
           threshold_ = topk.threshold();
-          if (finite_bounds_ && E.term_upper <= threshold_) {
+          if (finite_bounds_ && ess.term_upper <= threshold_) {
+            if (!verified_persisted_) {
+              ess.block_scored_count = count;
+              return validate_remaining_tails();
+            }
             return Status::OK();
           }
         }
       }
     }
-    if (E.meta->posting_tag == format::PostingTag::kPacked) {
-      (void)publish_term_norm_from_blocks(E);
+    if (ess.meta->posting_tag == format::PostingTag::kPacked) {
+      (void)publish_term_norm_from_blocks(ess);
     }
     return Status::OK();
   }
@@ -2271,21 +2295,21 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
   ZVEC_FTS_ALWAYS_INLINE void push_ne_hit(uint16_t s, uint32_t orig_idx,
                                           float sc) {
     const int32_t hidx = static_cast<int32_t>(ne_hit_count_++);
-    const NeHit h{surv_cold_[s].hit_head, orig_idx, sc};
+    const NeHit h{ws_->surv_cold[s].hit_head, orig_idx, sc};
     if (static_cast<uint32_t>(hidx) < kOrInlineNeHits) {
-      ne_hits_inline_[hidx] = h;
+      ws_->ne_hits_inline[hidx] = h;
     } else {
       ne_hits_overflow_.push_back(h);
     }
-    surv_cold_[s].hit_head = hidx;
-    if (orig_idx < surv_cold_[s].min_ne) {
-      surv_cold_[s].min_ne = static_cast<uint16_t>(orig_idx);
+    ws_->surv_cold[s].hit_head = hidx;
+    if (orig_idx < ws_->surv_cold[s].min_ne) {
+      ws_->surv_cold[s].min_ne = static_cast<uint16_t>(orig_idx);
     }
   }
 
   ZVEC_FTS_ALWAYS_INLINE const NeHit &get_ne_hit(int32_t hidx) const {
     return static_cast<uint32_t>(hidx) < kOrInlineNeHits
-               ? ne_hits_inline_[hidx]
+               ? ws_->ne_hits_inline[hidx]
                : ne_hits_overflow_[static_cast<uint32_t>(hidx) -
                                    kOrInlineNeHits];
   }
@@ -2297,17 +2321,17 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     const uint64_t mask0 = ~uint64_t{0} << (lo_rel & 63);
     const uint64_t mask1 = ~uint64_t{0} >> (63 - (hi_rel & 63));
     if (w0 == w1) {
-      return (surv_bits_[w0] & mask0 & mask1) != 0;
+      return (ws_->surv_bits[w0] & mask0 & mask1) != 0;
     }
-    if ((surv_bits_[w0] & mask0) != 0) {
+    if ((ws_->surv_bits[w0] & mask0) != 0) {
       return true;
     }
     for (uint32_t w = w0 + 1; w < w1; ++w) {
-      if (surv_bits_[w] != 0) {
+      if (ws_->surv_bits[w] != 0) {
         return true;
       }
     }
-    return (surv_bits_[w1] & mask1) != 0;
+    return (ws_->surv_bits[w1] & mask1) != 0;
   }
 
   ZVEC_FTS_ALWAYS_INLINE float sum_exact_score(uint64_t mask) const {
@@ -2319,7 +2343,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
         mask &= mask - 1;
       }
     } else {
-      for (size_t i = 0; i < K_; ++i) {
+      for (size_t i = 0; i < clause_count_; ++i) {
         if (matched_gen_[i] == gen_epoch_) {
           exact += matched_scores_[i];
         }
@@ -2413,14 +2437,14 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
   Status probe_ne_into_survivor(uint16_t s, uint32_t doc, size_t start_rev,
                                 bool *rejected) {
     *rejected = false;
-    uint32_t dl = surv_hot_[s].dl16;
+    uint32_t dl = ws_->surv_hot[s].dl16;
     if (dl == 0) {
       auto st = lengths_.at_present(doc, 1u, &dl);
       if (!st.ok()) {
         return st;
       }
     }
-    double acc_double = static_cast<double>(surv_hot_[s].acc);
+    double acc_double = static_cast<double>(ws_->surv_hot[s].acc);
     for (size_t rev = start_rev; rev-- > 0;) {
       OrClause &c = active_[win_clauses_[rev].idx];
       const double rem_lower = rev > 0 ? win_prefix_[rev - 1] : 0.0;
@@ -2502,7 +2526,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
         return Status::OK();
       }
     }
-    surv_hot_[s].acc = static_cast<float>(acc_double);
+    ws_->surv_hot[s].acc = static_cast<float>(acc_double);
     return Status::OK();
   }
 
@@ -2512,9 +2536,9 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
 
   Status prepare_window(uint32_t base, uint32_t end, size_t *out_wc,
                         size_t *out_ess_begin) {
-    size_t Wc = 0;
+    size_t win_count = 0;
     double total_win_upper = 0.0;
-    for (uint32_t i = 0; i < K_; ++i) {
+    for (uint32_t i = 0; i < clause_count_; ++i) {
       OrClause &c = active_[i];
       if (c.eof) {
         continue;
@@ -2578,19 +2602,19 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
       if (!wu) {
         return wu.error();
       }
-      win_clauses_[Wc++] = {i, *wu, w_tf};
+      win_clauses_[win_count++] = {i, *wu, w_tf};
       total_win_upper += static_cast<double>(*wu);
     }
 
-    if (Wc == 0 || (finite_bounds_ && thr_d_ > 0.0 &&
-                    total_win_upper * safety_mul_ <= thr_d_)) {
+    if (win_count == 0 || (finite_bounds_ && thr_d_ > 0.0 &&
+                           total_win_upper * safety_mul_ <= thr_d_)) {
       *out_wc = 0;
       *out_ess_begin = 0;
       return Status::OK();
     }
 
     // Insertion-sort present window clauses by ascending window upper bound.
-    for (size_t i = 1; i < Wc; ++i) {
+    for (size_t i = 1; i < win_count; ++i) {
       const WinClause key = win_clauses_[i];
       const uint64_t kdf = active_[key.idx].meta->document_frequency;
       size_t j = i;
@@ -2611,7 +2635,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     rem_tf4_w_[0] = 0.0;
     rem_tf8_w_[0] = 0.0;
     rem_other_u_[0] = 0.0;
-    for (size_t i = 0; i < Wc; ++i) {
+    for (size_t i = 0; i < win_count; ++i) {
       psum += static_cast<double>(win_clauses_[i].upper);
       win_prefix_[i] = psum;
       rem_tf1_w_[i + 1] = rem_tf1_w_[i];
@@ -2636,74 +2660,75 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
 
     size_t w_ess_begin = 0;
     if (finite_bounds_ && thr_d_ > 0.0) {
-      while (w_ess_begin < Wc &&
+      while (w_ess_begin < win_count &&
              win_prefix_[w_ess_begin] * safety_mul_ <= thr_d_) {
         ++w_ess_begin;
       }
     }
-    *out_wc = Wc;
+    *out_wc = win_count;
     *out_ess_begin = w_ess_begin;
     return Status::OK();
   }
 
   Status eval_single_essential(uint32_t base, uint32_t end, uint32_t words,
-                               size_t Wc, size_t w_ess_begin,
+                               size_t win_count, size_t w_ess_begin,
                                const FloatDlPruner &init_fp, float cutoff_lo,
                                FtsTopK &topk, uint32_t *out_surv_count,
                                uint32_t *out_max_ess_orig,
                                bool *out_track_ess_mask) {
     const double win_non_ess_sum =
         w_ess_begin > 0 ? win_prefix_[w_ess_begin - 1] : 0.0;
-    const uint32_t e_idx = win_clauses_[Wc - 1].idx;
+    const uint32_t e_idx = win_clauses_[win_count - 1].idx;
     ess_idx_[0] = e_idx;
-    OrClause &E = active_[e_idx];
-    *out_max_ess_orig = E.orig_idx;
+    OrClause &ess = active_[e_idx];
+    *out_max_ess_orig = ess.orig_idx;
     *out_track_ess_mask = (w_ess_begin > 0);
-    auto status = ensure_positioned(E, base);
+    auto status = ensure_positioned(ess, base);
     if (!status.ok()) {
       return status;
     }
-    ess_start_ord_[0] = E.eof ? E.block_count : E.loaded_block;
+    ess_start_ord_[0] = ess.eof ? ess.block_count : ess.loaded_block;
     if (w_ess_begin > 0) {
-      std::memset(surv_bits_.data(), 0, words * sizeof(uint64_t));
+      std::memset(ws_->surv_bits.data(), 0, words * sizeof(uint64_t));
     }
     uint32_t surv_count = 0;
-    while (!E.eof && E.cur_doc < end) {
-      if (E.pos == 0 && finite_bounds_ && thr_d_ > 0.0 &&
-          (static_cast<double>(E.loaded_block_upper) + win_non_ess_sum) *
+    while (!ess.eof && ess.cur_doc < end) {
+      if (ess.pos == 0 && finite_bounds_ && thr_d_ > 0.0 &&
+          (static_cast<double>(ess.loaded_block_upper) + win_non_ess_sum) *
                   safety_mul_ <=
               thr_d_) {
-        status = advance_clause_block(E, end, false);
+        status = advance_clause_block(ess, end, false);
         if (!status.ok()) {
           return status;
         }
-        if (E.needs_seek) {
+        if (ess.needs_seek) {
           break;
         }
         continue;
       }
-      if (E.loaded_tf_width != 0) {
-        status = ensure_tfs(E);
+      if (ess.loaded_tf_width != 0) {
+        status = ensure_tfs(ess);
         if (!status.ok()) {
           return status;
         }
       }
-      const uint32_t start = E.pos;
-      const uint32_t *all_docs = E.block.docs.data();
-      uint32_t stop = E.block.count;
-      if (E.loaded_last_doc >= end) {
-        stop = FindFirstGeInline(all_docs, E.block.count, end, start);
+      const uint32_t start = ess.pos;
+      const uint32_t *all_docs = ess.block.docs.data();
+      uint32_t stop = ess.block.count;
+      if (ess.loaded_last_doc >= end) {
+        stop = FindFirstGeInline(all_docs, ess.block.count, end, start);
       }
       const uint32_t cnt = stop - start;
       const uint32_t *docs = all_docs + start;
       float batch_max_norm = 0.0f;
       status = score_slice_arrays(
-          E.weight, docs, E.block.tfs.data() + start, E.loaded_tf_width == 0,
-          cnt, batch_lengths_.data(), batch_scores_.data(), &batch_max_norm);
+          ess.weight, docs, ess.block.tfs.data() + start,
+          ess.loaded_tf_width == 0, cnt, batch_lengths_.data(),
+          batch_scores_.data(), &batch_max_norm);
       if (!status.ok()) {
         return status;
       }
-      record_block_scored(E, start, cnt, batch_max_norm);
+      record_block_scored(ess, start, cnt, batch_max_norm);
 
       bool win_done = false;
       if (w_ess_begin == 0) {
@@ -2712,7 +2737,8 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
           if (es > threshold_ && topk.add(docs[k], es)) {
             threshold_ = topk.threshold();
             thr_d_ = static_cast<double>(threshold_);
-            if (finite_bounds_ && win_prefix_[Wc - 1] * safety_mul_ <= thr_d_) {
+            if (finite_bounds_ &&
+                win_prefix_[win_count - 1] * safety_mul_ <= thr_d_) {
               win_done = true;
               break;
             }
@@ -2735,24 +2761,24 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
           }
           const uint32_t r = docs[k] - base;
           const uint16_t s = static_cast<uint16_t>(surv_count++);
-          surv_hot_[s] = {
+          ws_->surv_hot[s] = {
               es, static_cast<uint16_t>(r),
               dl < UINT16_MAX ? static_cast<uint16_t>(dl) : uint16_t{0}};
-          surv_cold_[s] = {es, -1, UINT16_MAX, 1u, 0};
-          rel_to_surv_[r] = s;
-          surv_bits_[r >> 6] |= uint64_t{1} << (r & 63);
+          ws_->surv_cold[s] = {es, -1, UINT16_MAX, 1u, 0};
+          ws_->rel_to_surv[r] = s;
+          ws_->surv_bits[r >> 6] |= uint64_t{1} << (r & 63);
         }
       }
-      if (stop < E.block.count) {
-        E.pos = stop;
-        E.cur_doc = all_docs[stop];
+      if (stop < ess.block.count) {
+        ess.pos = stop;
+        ess.cur_doc = all_docs[stop];
         break;
       }
-      status = advance_clause_block(E, end, win_done);
+      status = advance_clause_block(ess, end, win_done);
       if (!status.ok()) {
         return status;
       }
-      if (E.needs_seek) {
+      if (ess.needs_seek) {
         break;
       }
     }
@@ -2761,14 +2787,15 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
   }
 
   Status eval_multi_essential(uint32_t base, uint32_t end, uint32_t win_len,
-                              uint32_t words, size_t Wc, size_t w_ess_begin,
-                              const FloatDlPruner &init_fp, float cutoff_lo,
-                              FtsTopK &topk, uint32_t *out_surv_count,
+                              uint32_t words, size_t win_count,
+                              size_t w_ess_begin, const FloatDlPruner &init_fp,
+                              float cutoff_lo, FtsTopK &topk,
+                              uint32_t *out_surv_count,
                               uint32_t *out_max_ess_orig,
                               bool *out_track_ess_mask) {
     const double win_non_ess_sum =
         w_ess_begin > 0 ? win_prefix_[w_ess_begin - 1] : 0.0;
-    const size_t ess_count = Wc - w_ess_begin;
+    const size_t ess_count = win_count - w_ess_begin;
     double total_ess_win_upper = 0.0;
     for (size_t e = 0; e < ess_count; ++e) {
       ess_idx_[e] = win_clauses_[w_ess_begin + e].idx;
@@ -2793,7 +2820,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     for (size_t e = 0; e < ess_count; ++e) {
       OrClause &c = active_[ess_idx_[e]];
       double c_win_u = static_cast<double>(c.term_upper);
-      for (size_t wi = w_ess_begin; wi < Wc; ++wi) {
+      for (size_t wi = w_ess_begin; wi < win_count; ++wi) {
         if (win_clauses_[wi].idx == ess_idx_[e]) {
           c_win_u = static_cast<double>(win_clauses_[wi].upper);
           break;
@@ -2891,15 +2918,16 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
           }
           for (uint32_t k = 0; k < cnt; ++k) {
             const uint32_t rel = docs[k] - base;
-            ess_scores_[rel] += batch_scores_[k];
+            ws_->ess_scores[rel] += batch_scores_[k];
             if (w_ess_begin > 0) {
               const uint32_t dl = batch_lengths_[k];
-              win_dl_[rel] = dl < UINT16_MAX ? static_cast<uint16_t>(dl) : 0u;
+              ws_->win_dl[rel] =
+                  dl < UINT16_MAX ? static_cast<uint16_t>(dl) : 0u;
               if (track_ess_mask) {
-                ess_mask_[rel] |= e_bit;
+                ws_->ess_mask[rel] |= e_bit;
               }
             }
-            touched_bits_[rel >> 6] |= uint64_t{1} << (rel & 63);
+            ws_->touched_bits[rel >> 6] |= uint64_t{1} << (rel & 63);
           }
         }
         record_block_scored(c, start, cnt, batch_max_norm);
@@ -2924,7 +2952,8 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
       return Status::OK();
     }
     if (w_ess_begin == 0) {
-      drain_ess_only_window(base, win_len, words, ess_postings, Wc, topk);
+      drain_ess_only_window(base, win_len, words, ess_postings, win_count,
+                            topk);
       *out_surv_count = 0;
       return Status::OK();
     }
@@ -2949,7 +2978,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
   }
 
   Status eval_non_essential_and_finalize(uint32_t base, uint32_t words,
-                                         size_t Wc, size_t w_ess_begin,
+                                         size_t win_count, size_t w_ess_begin,
                                          uint32_t surv_count,
                                          uint32_t max_ess_orig,
                                          bool track_ess_mask, FtsTopK &topk) {
@@ -2964,8 +2993,8 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     while (rev > 0 && alive > kOrBatchNeThreshold) {
       --rev;
       OrClause &c = active_[win_clauses_[rev].idx];
-      const uint32_t win_lo_doc = base + surv_hot_[0].rel;
-      const uint32_t win_hi_doc = base + surv_hot_[alive - 1].rel;
+      const uint32_t win_lo_doc = base + ws_->surv_hot[0].rel;
+      const uint32_t win_hi_doc = base + ws_->surv_hot[alive - 1].rel;
 
       bool skip_clause = c.eof;
       if (!skip_clause && !c.needs_seek && c.loaded_block != UINT64_MAX &&
@@ -3104,24 +3133,25 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
 
     // Clear remaining surv_bits and rel_to_surv entries for this window.
     for (uint32_t i = 0; i < alive; ++i) {
-      rel_to_surv_[surv_hot_[i].rel] = kNoSurv;
+      ws_->rel_to_surv[ws_->surv_hot[i].rel] = kNoSurv;
     }
-    std::memset(surv_bits_.data(), 0, words * sizeof(uint64_t));
+    std::memset(ws_->surv_bits.data(), 0, words * sizeof(uint64_t));
 
     // Finish remaining non-essential clauses via point-probe when 1..4 alive.
     if (alive > 0 && rev > 0) {
       uint32_t new_alive = 0;
       for (uint32_t i = 0; i < alive; ++i) {
         bool rejected = false;
-        auto status = probe_ne_into_survivor(
-            static_cast<uint16_t>(i), base + surv_hot_[i].rel, rev, &rejected);
+        auto status =
+            probe_ne_into_survivor(static_cast<uint16_t>(i),
+                                   base + ws_->surv_hot[i].rel, rev, &rejected);
         if (!status.ok()) {
           return status;
         }
         if (!rejected) {
           if (new_alive != i) {
-            surv_hot_[new_alive] = surv_hot_[i];
-            surv_cold_[new_alive] = surv_cold_[i];
+            ws_->surv_hot[new_alive] = ws_->surv_hot[i];
+            ws_->surv_cold[new_alive] = ws_->surv_cold[i];
           }
           ++new_alive;
         }
@@ -3130,10 +3160,10 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     }
 
     // Final exact 0-ULP summation and ascending-docID Top-K insertion.
-    const size_t ess_count = Wc - w_ess_begin;
+    const size_t ess_count = win_count - w_ess_begin;
     for (uint32_t i = 0; i < alive; ++i) {
-      const SurvHot &sh = surv_hot_[i];
-      const SurvCold &sc_info = surv_cold_[i];
+      const SurvHot &sh = ws_->surv_hot[i];
+      const SurvCold &sc_info = ws_->surv_cold[i];
       if (finite_bounds_ && thr_d_ > 0.0 &&
           static_cast<double>(sh.acc) * float_safety_mul_ <= thr_d_) {
         continue;
@@ -3165,7 +3195,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
               m &= m - 1;
             }
           } else {
-            for (size_t k = 0; k < K_; ++k) {
+            for (size_t k = 0; k < clause_count_; ++k) {
               if (matched_gen_[k] == gen_epoch_) {
                 exact += matched_scores_[k];
               }
@@ -3234,7 +3264,8 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
       if (exact > threshold_ && topk.add(doc, exact)) {
         threshold_ = topk.threshold();
         thr_d_ = static_cast<double>(threshold_);
-        if (finite_bounds_ && win_prefix_[Wc - 1] * safety_mul_ <= thr_d_) {
+        if (finite_bounds_ &&
+            win_prefix_[win_count - 1] * safety_mul_ <= thr_d_) {
           break;
         }
       }
@@ -3253,24 +3284,27 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
   }
 
   Status run_multi_clause(FtsTopK &topk) {
-    init_window_buffers();
-    win_clauses_.resize(K_);
-    win_prefix_.resize(K_);
-    rem_tf1_w_.assign(K_ + 1, 0.0);
-    rem_tf2_w_.assign(K_ + 1, 0.0);
-    rem_tf4_w_.assign(K_ + 1, 0.0);
-    rem_tf8_w_.assign(K_ + 1, 0.0);
-    rem_other_u_.assign(K_ + 1, 0.0);
-    ess_idx_.resize(K_);
-    ess_start_ord_.resize(K_);
-    matched_scores_.assign(K_, 0.0f);
-    use_bitmask_ = K_ <= 64;
+    auto ws_status = init_window_buffers();
+    if (!ws_status.ok()) {
+      return ws_status;
+    }
+    win_clauses_.resize(clause_count_);
+    win_prefix_.resize(clause_count_);
+    rem_tf1_w_.assign(clause_count_ + 1, 0.0);
+    rem_tf2_w_.assign(clause_count_ + 1, 0.0);
+    rem_tf4_w_.assign(clause_count_ + 1, 0.0);
+    rem_tf8_w_.assign(clause_count_ + 1, 0.0);
+    rem_other_u_.assign(clause_count_ + 1, 0.0);
+    ess_idx_.resize(clause_count_);
+    ess_start_ord_.resize(clause_count_);
+    matched_scores_.assign(clause_count_, 0.0f);
+    use_bitmask_ = clause_count_ <= 64;
     if (!use_bitmask_) {
-      matched_gen_.assign(K_, 0);
+      matched_gen_.assign(clause_count_, 0);
     }
 
-    std::vector<uint32_t> global_order(K_);
-    for (size_t i = 0; i < K_; ++i) {
+    std::vector<uint32_t> global_order(clause_count_);
+    for (size_t i = 0; i < clause_count_; ++i) {
       global_order[i] = static_cast<uint32_t>(i);
     }
     std::sort(global_order.begin(), global_order.end(),
@@ -3281,10 +3315,10 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
                 return active_[a].meta->document_frequency >
                        active_[b].meta->document_frequency;
               });
-    std::vector<double> global_prefix(K_);
+    std::vector<double> global_prefix(clause_count_);
     {
       double gsum = 0.0;
-      for (size_t i = 0; i < K_; ++i) {
+      for (size_t i = 0; i < clause_count_; ++i) {
         gsum += static_cast<double>(active_[global_order[i]].term_upper);
         global_prefix[i] = gsum;
       }
@@ -3300,13 +3334,13 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     while (base < rows_) {
       if (finite_bounds_ && thr_d_ != last_global_thr) {
         last_global_thr = thr_d_;
-        while (global_ess_begin < K_ &&
+        while (global_ess_begin < clause_count_ &&
                global_prefix[global_ess_begin] * safety_mul_ <= thr_d_) {
           ++global_ess_begin;
         }
-        if (global_ess_begin == K_) {
+        if (global_ess_begin == clause_count_) {
           if (!verified_persisted_) {
-            return validate_remaining_tails(base);
+            return validate_remaining_tails();
           }
           break;
         }
@@ -3318,7 +3352,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
 
       bool any_g_needs_seek = false;
       uint32_t min_g_doc = UINT32_MAX;
-      for (size_t gi = global_ess_begin; gi < K_; ++gi) {
+      for (size_t gi = global_ess_begin; gi < clause_count_; ++gi) {
         const OrClause &c = active_[global_order[gi]];
         if (c.eof) {
           continue;
@@ -3334,7 +3368,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
       if (!any_g_needs_seek) {
         if (min_g_doc == UINT32_MAX) {
           if (!verified_persisted_) {
-            return validate_remaining_tails(base);
+            return validate_remaining_tails();
           }
           break;
         }
@@ -3349,13 +3383,13 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
       const uint32_t win_len = end - base;
       const uint32_t words = (win_len + 63u) >> 6;
 
-      size_t Wc = 0;
+      size_t win_count = 0;
       size_t w_ess_begin = 0;
-      auto status = prepare_window(base, end, &Wc, &w_ess_begin);
+      auto status = prepare_window(base, end, &win_count, &w_ess_begin);
       if (!status.ok()) {
         return status;
       }
-      if (Wc == 0 || w_ess_begin == Wc) {
+      if (win_count == 0 || w_ess_begin == win_count) {
         base = end;
         continue;
       }
@@ -3375,14 +3409,14 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
       uint32_t surv_count = 0;
       uint32_t max_ess_orig = 0;
       bool track_ess_mask = false;
-      if (Wc - w_ess_begin == 1) {
-        status = eval_single_essential(base, end, words, Wc, w_ess_begin,
+      if (win_count - w_ess_begin == 1) {
+        status = eval_single_essential(base, end, words, win_count, w_ess_begin,
                                        init_fp, cutoff_lo, topk, &surv_count,
                                        &max_ess_orig, &track_ess_mask);
       } else {
         status = eval_multi_essential(
-            base, end, win_len, words, Wc, w_ess_begin, init_fp, cutoff_lo,
-            topk, &surv_count, &max_ess_orig, &track_ess_mask);
+            base, end, win_len, words, win_count, w_ess_begin, init_fp,
+            cutoff_lo, topk, &surv_count, &max_ess_orig, &track_ess_mask);
       }
       if (!status.ok()) {
         return status;
@@ -3392,39 +3426,44 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
         continue;
       }
 
-      status = eval_non_essential_and_finalize(base, words, Wc, w_ess_begin,
-                                               surv_count, max_ess_orig,
-                                               track_ess_mask, topk);
+      status = eval_non_essential_and_finalize(
+          base, words, win_count, w_ess_begin, surv_count, max_ess_orig,
+          track_ess_mask, topk);
       if (!status.ok()) {
         return status;
       }
       base = end;
+    }
+    if (!verified_persisted_) {
+      return validate_remaining_tails();
     }
     return Status::OK();
   }
 
   ZVEC_FTS_NOINLINE void drain_ess_only_window(uint32_t base, uint32_t win_len,
                                                uint32_t words,
-                                               uint32_t ess_postings, size_t Wc,
+                                               uint32_t ess_postings,
+                                               size_t win_count,
                                                FtsTopK &topk) {
     bool win_done = false;
     if (ess_postings < win_len / 2) {
       for (uint32_t w = 0; w < words; ++w) {
-        uint64_t bits = touched_bits_[w];
+        uint64_t bits = ws_->touched_bits[w];
         if (bits == 0) {
           continue;
         }
-        touched_bits_[w] = 0;
+        ws_->touched_bits[w] = 0;
         const uint32_t wbase = w << 6;
         while (bits != 0) {
           const uint32_t r = wbase + static_cast<uint32_t>(ailego_ctz64(bits));
           bits &= bits - 1;
-          const float es = ess_scores_[r];
-          ess_scores_[r] = 0.0f;
+          const float es = ws_->ess_scores[r];
+          ws_->ess_scores[r] = 0.0f;
           if (!win_done && es > threshold_ && topk.add(base + r, es)) {
             threshold_ = topk.threshold();
             thr_d_ = static_cast<double>(threshold_);
-            if (finite_bounds_ && win_prefix_[Wc - 1] * safety_mul_ <= thr_d_) {
+            if (finite_bounds_ &&
+                win_prefix_[win_count - 1] * safety_mul_ <= thr_d_) {
               win_done = true;
             }
           }
@@ -3439,8 +3478,8 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     __m128 v_cut = _mm_set1_ps(threshold_);
     const __m128 v_zero = _mm_setzero_ps();
     for (; rel < simd_len; rel += 4) {
-      const __m128 v = _mm_load_ps(&ess_scores_[rel]);
-      _mm_store_ps(&ess_scores_[rel], v_zero);
+      const __m128 v = _mm_load_ps(&ws_->ess_scores[rel]);
+      _mm_store_ps(&ws_->ess_scores[rel], v_zero);
       if (!win_done) {
         int m = _mm_movemask_ps(_mm_cmpgt_ps(v, v_cut));
         if (m != 0) {
@@ -3454,7 +3493,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
                 thr_d_ = static_cast<double>(threshold_);
                 v_cut = _mm_set1_ps(threshold_);
                 if (finite_bounds_ &&
-                    win_prefix_[Wc - 1] * safety_mul_ <= thr_d_) {
+                    win_prefix_[win_count - 1] * safety_mul_ <= thr_d_) {
                   win_done = true;
                   break;
                 }
@@ -3468,8 +3507,8 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     float32x4_t v_cut = vdupq_n_f32(threshold_);
     const float32x4_t v_zero = vdupq_n_f32(0.0f);
     for (; rel < simd_len; rel += 4) {
-      const float32x4_t v = vld1q_f32(&ess_scores_[rel]);
-      vst1q_f32(&ess_scores_[rel], v_zero);
+      const float32x4_t v = vld1q_f32(&ws_->ess_scores[rel]);
+      vst1q_f32(&ws_->ess_scores[rel], v_zero);
       if (!win_done && vmaxvq_u32(vcgtq_f32(v, v_cut)) != 0) {
         alignas(16) float tmp[4];
         vst1q_f32(tmp, v);
@@ -3479,7 +3518,8 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
             threshold_ = topk.threshold();
             thr_d_ = static_cast<double>(threshold_);
             v_cut = vdupq_n_f32(threshold_);
-            if (finite_bounds_ && win_prefix_[Wc - 1] * safety_mul_ <= thr_d_) {
+            if (finite_bounds_ &&
+                win_prefix_[win_count - 1] * safety_mul_ <= thr_d_) {
               win_done = true;
               break;
             }
@@ -3489,17 +3529,18 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     }
 #endif
     for (; rel < win_len; ++rel) {
-      const float es = ess_scores_[rel];
-      ess_scores_[rel] = 0.0f;
+      const float es = ws_->ess_scores[rel];
+      ws_->ess_scores[rel] = 0.0f;
       if (!win_done && es > threshold_ && topk.add(base + rel, es)) {
         threshold_ = topk.threshold();
         thr_d_ = static_cast<double>(threshold_);
-        if (finite_bounds_ && win_prefix_[Wc - 1] * safety_mul_ <= thr_d_) {
+        if (finite_bounds_ &&
+            win_prefix_[win_count - 1] * safety_mul_ <= thr_d_) {
           win_done = true;
         }
       }
     }
-    std::memset(touched_bits_.data(), 0, words * sizeof(uint64_t));
+    std::memset(ws_->touched_bits.data(), 0, words * sizeof(uint64_t));
   }
 
   uint64_t rows_;
@@ -3538,7 +3579,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
   double slope_dl_d_;
 
   std::vector<OrClause> active_;
-  size_t K_{0};
+  size_t clause_count_{0};
   float threshold_{0.0f};
   double thr_d_{0.0};
   double safety_mul_{0.0};
@@ -3559,22 +3600,25 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
   uint32_t gen_epoch_{0};
   bool use_bitmask_{true};
 
-  std::array<NeHit, kOrInlineNeHits> ne_hits_inline_;
+  struct WindowWorkspace {
+    std::array<NeHit, kOrInlineNeHits> ne_hits_inline;
+    alignas(64) std::array<float, kOrWindowSize> ess_scores;
+    alignas(64) std::array<uint16_t, kOrWindowSize> win_dl;
+    alignas(64) std::array<uint8_t, kOrWindowSize> ess_mask;
+    alignas(64) std::array<uint64_t, kOrWindowWords> touched_bits;
+    alignas(64) std::array<uint64_t, kOrWindowWords> surv_bits;
+    alignas(64) std::array<uint16_t, kOrWindowSize> rel_to_surv;
+    alignas(64) std::array<SurvHot, kOrWindowSize> surv_hot;
+    alignas(64) std::array<SurvCold, kOrWindowSize> surv_cold;
+    std::array<uint32_t, format::kBlockDocs + 1> hit_pos;
+    std::array<uint16_t, format::kBlockDocs + 1> hit_surv;
+  };
+
   uint32_t ne_hit_count_{0};
   std::vector<NeHit> ne_hits_overflow_;
-
-  alignas(64) std::array<float, kOrWindowSize> ess_scores_;
-  alignas(64) std::array<uint16_t, kOrWindowSize> win_dl_;
-  alignas(64) std::array<uint8_t, kOrWindowSize> ess_mask_;
-  alignas(64) std::array<uint64_t, kOrWindowWords> touched_bits_;
-  alignas(64) std::array<uint64_t, kOrWindowWords> surv_bits_;
-  alignas(64) std::array<uint16_t, kOrWindowSize> rel_to_surv_;
-  alignas(64) std::array<SurvHot, kOrWindowSize> surv_hot_;
-  alignas(64) std::array<SurvCold, kOrWindowSize> surv_cold_;
+  std::unique_ptr<WindowWorkspace> ws_;
   std::array<uint32_t, format::kBlockDocs> batch_lengths_;
   std::array<float, format::kBlockDocs> batch_scores_;
-  std::array<uint32_t, format::kBlockDocs + 1> hit_pos_;
-  std::array<uint16_t, format::kBlockDocs + 1> hit_surv_;
 };
 
 Status FtsFieldReader::collect_or_topk(
@@ -3610,13 +3654,23 @@ Status FtsFieldReader::collect_or_topk(
     term_norms = or_term_norms_.get();
     term_slots = or_term_slots_;
   }
+  const float *norm_lut_ptr = nullptr;
+  const float *dl_bound_lut_ptr = nullptr;
+  bool norm_lut_valid = false;
+  if (same_norm) {
+    prepare_norm_lut();
+    if (norm_lut_valid_) {
+      norm_lut_ptr = norm_lut_.data();
+      dl_bound_lut_ptr = dl_bound_lut_.data();
+      norm_lut_valid = true;
+    }
+  }
   static_assert(kNormLutSize == kOrNormLutSize);
   static_assert(kNormLutMaxTf == kOrNormLutMaxTf);
   OrRunner runner(row_count(), stats, params, scorer_, verified_persisted,
                   postings_, skips_, lengths_, length_layout_, block_norms,
                   block_max_tf, block_count, term_norms, term_slots,
-                  norm_lut_[0].data(), dl_bound_lut_[0].data(),
-                  norm_lut_valid_);
+                  norm_lut_ptr, dl_bound_lut_ptr, norm_lut_valid);
   return runner.run(terms, dictionary_.get(), topk);
 }
 
