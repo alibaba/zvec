@@ -875,7 +875,7 @@ class FlatStreamerEntity {
   }
   KeyMap::node_type prepare_key(uint64_t key);
   void publish_key_locked(uint64_t key, const VectorLocation &location,
-                          KeyMap::node_type pending);
+                          KeyMap::node_type &pending);
 
  private:
   size_t stored_vector_size() const {

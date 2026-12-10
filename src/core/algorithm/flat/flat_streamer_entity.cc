@@ -2525,7 +2525,7 @@ FlatStreamerEntity::KeyMap::node_type FlatStreamerEntity::prepare_key(
 
 void FlatStreamerEntity::publish_key_locked(uint64_t key,
                                             const VectorLocation &location,
-                                            KeyMap::node_type pending) {
+                                            KeyMap::node_type &pending) {
   if (!use_key_info_map_ || key == kInvalidKey) return;
   if (pending) {
     pending.mapped() = location;
@@ -2551,11 +2551,9 @@ int FlatStreamerEntity::add_to_block(const BlockLocation &block, uint64_t key,
   if (header.vector_count > block_vector_count())
     return IndexError_InvalidFormat;
 
-  KeyMap::node_type pending;
   const bool publish_key = use_key_info_map_ && key != kInvalidKey;
-  if (publish_key) {
-    pending = prepare_key(key);
-  }
+  KeyMap::node_type pending =
+      publish_key ? prepare_key(key) : KeyMap::node_type{};
   const size_t vector_offset =
       get_block_vector_offset(block.block_index, header.vector_count);
   const size_t key_offset =
@@ -2609,7 +2607,7 @@ int FlatStreamerEntity::add_to_block(const BlockLocation &block, uint64_t key,
   if (publish_key) {
     lock.lock();
     const VectorLocation loc(block.segment_id, false, vector_offset);
-    publish_key_locked(key, loc, std::move(pending));
+    publish_key_locked(key, loc, pending);
   }
   published_count_.store(++meta_.header.total_vector_count,
                          std::memory_order_release);
@@ -2655,7 +2653,6 @@ int FlatStreamerEntity::add_vector_with_id(uint32_t id, const void *query,
     const auto segment = get_segment(location.segment_id);
     if (!segment) return IndexError_WriteData;
     uint64_t old_key = id;
-    KeyMap::node_type pending;
     const bool track_non_positional_overwrite =
         !use_key_info_map_ && non_positional_keys_ready_ &&
         !non_positional_key_counts_.empty();
@@ -2673,9 +2670,9 @@ int FlatStreamerEntity::add_vector_with_id(uint32_t id, const void *query,
       if (status != 0) return status;
       decrement_old_non_positional = !deleted.test(slot);
     }
-    if (use_key_info_map_) {
-      pending = prepare_key(id);
-    }
+    const bool update_key_map = use_key_info_map_;
+    KeyMap::node_type pending =
+        update_key_map ? prepare_key(id) : KeyMap::node_type{};
     const uint64_t key = id;
     const IndexStorage::SegmentData writes[] = {
         {location.offset, size, query},
@@ -2685,7 +2682,7 @@ int FlatStreamerEntity::add_vector_with_id(uint32_t id, const void *query,
     bool publish_finished = false;
     const auto begin_publish = [&] {
       if (!overwrite_state_) return;
-      std::lock_guard<std::mutex> lock(overwrite_state_->mutex);
+      std::lock_guard<std::mutex> overwrite_lock(overwrite_state_->mutex);
       overwrite_state_->active_overwrite = true;
       overwrite_state_->active_segment_id = location.segment_id;
       overwrite_state_->active_block_index = block_index;
@@ -2699,7 +2696,7 @@ int FlatStreamerEntity::add_vector_with_id(uint32_t id, const void *query,
     };
     const auto end_publish = [&] {
       if (!overwrite_state_ || !publish_started || publish_finished) return;
-      std::lock_guard<std::mutex> lock(overwrite_state_->mutex);
+      std::lock_guard<std::mutex> overwrite_lock(overwrite_state_->mutex);
       overwrite_state_->active_overwrite = false;
       publish_finished = true;
     };
@@ -2716,14 +2713,14 @@ int FlatStreamerEntity::add_vector_with_id(uint32_t id, const void *query,
     if (decrement_old_non_positional) {
       non_positional_key_counts_.decrement(old_key);
     }
-    if (use_key_info_map_) {
+    if (update_key_map) {
       std::unique_lock<ailego::SharedMutex> key_lock(key_info_map_lock_);
       if (old_key != kInvalidKey && old_key != key && key_info_map_) {
         const auto mapped = key_info_map_->find(old_key);
         if (mapped != key_info_map_->end() && mapped->second == location)
           key_info_map_->erase(mapped);
       }
-      publish_key_locked(key, location, std::move(pending));
+      publish_key_locked(key, location, pending);
       end_publish();
     }
   }
