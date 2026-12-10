@@ -61,8 +61,9 @@
 
 Zvec 提供多语言 SDK，分为 Zvec 团队官方维护与社区维护：
 
-| 语言 / SDK | 安装 / 依赖 | 源码 | 维护方 |
+| 语言 | 安装 / 依赖 | 源码 | 维护方 |
 | --- | --- | --- | --- |
+| [C / C++](https://github.com/alibaba/zvec/releases) | `#include <zvec/c_api.h>` | [c_api.h](https://github.com/alibaba/zvec/blob/main/src/include/zvec/c_api.h) | Zvec 团队 |
 | [Python](https://pypi.org/project/zvec/) | `pip install zvec` | [python/zvec](https://github.com/alibaba/zvec/tree/main/python/zvec) | Zvec 团队 |
 | [Node.js](https://www.npmjs.com/package/@zvec/zvec) | `npm install @zvec/zvec` | [zvec-node](https://github.com/zvec-ai/zvec-node) | Zvec 团队 |
 | [Go](https://pkg.go.dev/github.com/zvec-ai/zvec-go) | [安装指南](https://github.com/zvec-ai/zvec-go/blob/main/README_CN.md#安装) | [zvec-go](https://github.com/zvec-ai/zvec-go) | Zvec 团队 |
@@ -77,7 +78,7 @@ Python 需 64 位 Python 3.10–3.14；Java 需 Java 8+。
 
 社区 SDK 由各项目独立维护和支持，升级前请查看对应仓库的发布说明。
 
-想为其他语言做绑定？可以从 C API（[`src/include/zvec/c_api.h`](src/include/zvec/c_api.h)）入手。Zvec 不再在官方仓库中托管各语言绑定，不过欢迎提 issue，我们会把你的项目收录到这里。
+想为其他语言做绑定？从上面的 C API 入手并提个 issue——绑定放在各自仓库维护，我们会把你的项目收录到这里。
 
 想搜索代码或文档？试试 **[zvec-grep](https://github.com/zvec-ai/zvec-grep)**（`zg`）— 本地优先的搜索 CLI，统一 ripgrep、BM25 与向量检索，为人类与 AI Agent 而设计。
 

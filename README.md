@@ -62,8 +62,9 @@
 
 Zvec offers SDKs in multiple languages, maintained either by the Zvec team or by the community:
 
-| Language / SDK | Install / Dependency | Source | Maintainer |
+| Language | Install / Dependency | Source | Maintainer |
 | --- | --- | --- | --- |
+| [C / C++](https://github.com/alibaba/zvec/releases) | `#include <zvec/c_api.h>` | [c_api.h](https://github.com/alibaba/zvec/blob/main/src/include/zvec/c_api.h) | Zvec team |
 | [Python](https://pypi.org/project/zvec/) | `pip install zvec` | [python/zvec](https://github.com/alibaba/zvec/tree/main/python/zvec) | Zvec team |
 | [Node.js](https://www.npmjs.com/package/@zvec/zvec) | `npm install @zvec/zvec` | [zvec-node](https://github.com/zvec-ai/zvec-node) | Zvec team |
 | [Go](https://pkg.go.dev/github.com/zvec-ai/zvec-go) | [Installation guide](https://github.com/zvec-ai/zvec-go#installation) | [zvec-go](https://github.com/zvec-ai/zvec-go) | Zvec team |
@@ -78,7 +79,7 @@ Python requires 64-bit Python 3.10–3.14; Java requires Java 8+.
 
 Community SDKs are maintained and supported independently by their projects; check their release notes before upgrading.
 
-Building a binding for another language? Start from the C API ([`src/include/zvec/c_api.h`](src/include/zvec/c_api.h)). Zvec no longer hosts language bindings in official repositories, but open an issue and we will list your project here.
+Building a binding for another language? Start from the C API above and open an issue — bindings live in their own repositories, and we will list yours here.
 
 Searching code or documents? Try **[zvec-grep](https://github.com/zvec-ai/zvec-grep)** (`zg`) — a local-first search CLI that unifies ripgrep, BM25, and vector search, built for humans and AI agents.
 
