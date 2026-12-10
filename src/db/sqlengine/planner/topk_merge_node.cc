@@ -1,41 +1,67 @@
 // Copyright 2025-present the zvec project
 // SPDX-License-Identifier: Apache-2.0
 #include "topk_merge_node.h"
+#include <algorithm>
 #include <array>
-#include <numeric>
+#include <exception>
+#include <limits>
+#include <new>
 #include <arrow/compute/api.h>
 #include "db/sqlengine/common/util.h"
 #include "db/sqlengine/planner/ops/fetch_vector_op.h"
 
 namespace zvec::sqlengine {
 
-TopKMergeNode::TopKMergeNode(std::vector<PlanInfo::Ptr> plans,
+Result<std::shared_ptr<TopKMergeNode>> TopKMergeNode::Create(
+    std::vector<PlanInfo::Ptr> plans, std::vector<Segment::Ptr> segments,
+    QueryInfo::Ptr output, bool descending, ailego::ThreadPool *pool) {
+  if (segments.empty()) {
+    return tl::make_unexpected(
+        Status::InternalError("Cannot build topK result schema: no segments"));
+  }
+  auto table = segments.front()->fetch(
+      output->get_selected_scalar_field_names(), std::vector<int>{});
+  if (!table) {
+    return tl::make_unexpected(
+        Status::InternalError("Cannot build topK result schema"));
+  }
+  auto schema =
+      Util::append_field(*table->schema(), FIELD_SCORE, arrow::float32());
+  const bool include_vectors =
+      !output->fts_cond_info() && output->is_include_vector();
+  if (include_vectors) {
+    for (const auto &field : output->selected_vector_fields()) {
+      if (field.field_schema_ptr->is_dense_vector()) {
+        schema = Util::append_field(*schema, field.field_name, arrow::binary());
+      } else {
+        schema =
+            Util::append_field(*schema, field.field_name, Util::sparse_type());
+      }
+    }
+  }
+  try {
+    return std::make_shared<TopKMergeNode>(
+        PrivateTag{}, std::move(plans), std::move(segments), std::move(output),
+        descending, pool, std::move(schema), include_vectors);
+  } catch (const std::bad_alloc &) {
+    return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                      "TopK merge workspace allocation failed"));
+  }
+}
+
+TopKMergeNode::TopKMergeNode(PrivateTag, std::vector<PlanInfo::Ptr> plans,
                              std::vector<Segment::Ptr> segments,
                              QueryInfo::Ptr output, bool descending,
-                             ailego::ThreadPool *pool)
+                             ailego::ThreadPool *pool,
+                             std::shared_ptr<arrow::Schema> schema,
+                             bool include_vectors)
     : plans_(std::move(plans)),
       segments_(std::move(segments)),
       output_(std::move(output)),
       candidates_(output_->query_topn(), descending),
       pool_(pool),
-      include_vectors_(!output_->fts_cond_info() &&
-                       output_->is_include_vector()) {
-  auto table = segments_.front()->fetch(
-      output_->get_selected_scalar_field_names(), std::vector<int>{});
-  if (!table) throw std::runtime_error("Cannot build topK result schema");
-  schema_ = Util::append_field(*table->schema(), FIELD_SCORE, arrow::float32());
-  if (include_vectors_) {
-    for (const auto &field : output_->selected_vector_fields()) {
-      if (field.field_schema_ptr->is_dense_vector()) {
-        schema_ =
-            Util::append_field(*schema_, field.field_name, arrow::binary());
-      } else {
-        schema_ =
-            Util::append_field(*schema_, field.field_name, Util::sparse_type());
-      }
-    }
-  }
-}
+      schema_(std::move(schema)),
+      include_vectors_(include_vectors) {}
 
 arrow::Status TopKMergeNode::collect(size_t segment,
                                      arrow::RecordBatchReader *reader) {
@@ -71,14 +97,12 @@ arrow::Status TopKMergeNode::prepare() {
     const size_t count = std::min(std::max(size_t{1}, pool_->count()), end);
     std::vector<Result<std::unique_ptr<arrow::RecordBatchReader>>> readers(
         count);
+    std::vector<std::exception_ptr> exceptions(count);
     auto start = [&](size_t i) {
       try {
         readers[i] = plans_[end - 1 - i]->execute_to_reader();
-      } catch (const std::bad_alloc &) {
-        readers[i] = tl::make_unexpected(Status(
-            StatusCode::RESOURCE_EXHAUSTED, "TopK reader allocation failed"));
-      } catch (const std::exception &error) {
-        readers[i] = tl::make_unexpected(Status::InternalError(error.what()));
+      } catch (...) {
+        exceptions[i] = std::current_exception();
       }
     };
     // A single task has no parallel work to overlap; avoid a worker handoff
@@ -95,6 +119,9 @@ arrow::Status TopKMergeNode::prepare() {
         throw;
       }
       group->wait_finish();
+    }
+    for (const auto &exception : exceptions) {
+      if (exception) std::rethrow_exception(exception);
     }
     for (size_t i = 0; i < count; ++i) {
       const size_t segment = end - 1 - i;
@@ -150,61 +177,66 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 TopKMergeNode::materialize() {
   auto *memory_pool = arrow::default_memory_pool();
   constexpr size_t kBatchRows = 1024;
+  constexpr size_t kNoGroup = std::numeric_limits<size_t>::max();
   const auto &winners = this->winners();
   const size_t count = std::min(kBatchRows, winners.size() - offset_);
-  std::array<size_t, kBatchRows> order;
-  std::iota(order.begin(), order.begin() + count, 0);
-  bool append_in_order = segments_.front()->uses_buffer_storage();
-  if (append_in_order) {
-    bool ascending = true, descending = true;
-    for (size_t i = 1; i < count; ++i) {
-      const auto previous = winners[offset_ + i - 1].segment;
-      const auto current = winners[offset_ + i].segment;
-      ascending &= previous <= current;
-      descending &= previous >= current;
+
+  struct SegmentGroup {
+    size_t segment;
+    std::vector<uint32_t> ranks;
+  };
+  std::vector<size_t> seg_to_group(segments_.size(), kNoGroup);
+  std::vector<SegmentGroup> groups;
+  groups.reserve(std::min(count, segments_.size()));
+  bool interleaved = false;
+  size_t prev_group = kNoGroup;
+  for (uint32_t rank = 0; rank < count; ++rank) {
+    const size_t segment = winners[offset_ + rank].segment;
+    size_t group_idx = seg_to_group[segment];
+    if (group_idx == kNoGroup) {
+      group_idx = groups.size();
+      seg_to_group[segment] = group_idx;
+      groups.push_back(SegmentGroup{segment, {}});
+    } else if (group_idx != prev_group) {
+      interleaved = true;
     }
-    append_in_order = ascending || descending;
+    groups[group_idx].ranks.push_back(rank);
+    prev_group = group_idx;
   }
-  // Already grouped winners can be fetched in rank order without a second
-  // gather. Keep the bounded grouped-fetch/reorder path for interleaved ranks.
-  if (!append_in_order)
-    std::sort(order.begin(), order.begin() + count, [&](size_t a, size_t b) {
-      return winners[offset_ + a].segment < winners[offset_ + b].segment;
-    });
-  std::array<uint32_t, kBatchRows> inverse;
+
+  std::array<uint32_t, kBatchRows> take_indices;
   std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
   std::vector<int> rows;
-  batches.reserve(std::min(count, segments_.size()));
+  batches.reserve(groups.size());
   rows.reserve(count);
-  for (size_t begin = 0; begin < count;) {
-    const size_t segment = winners[offset_ + order[begin]].segment;
+  uint32_t fetched_position = 0;
+  for (const auto &group : groups) {
     rows.clear();
     arrow::FloatBuilder scores(memory_pool);
-    size_t end = begin;
-    while (end < count && winners[offset_ + order[end]].segment == segment) {
-      const auto &winner = winners[offset_ + order[end]];
+    ARROW_RETURN_NOT_OK(scores.Reserve(group.ranks.size()));
+    for (uint32_t rank : group.ranks) {
+      const auto &winner = winners[offset_ + rank];
       rows.push_back(winner.row);
       ARROW_RETURN_NOT_OK(scores.Append(winner.score));
-      inverse[order[end]] = static_cast<uint32_t>(end);
-      ++end;
+      if (interleaved) take_indices[rank] = fetched_position;
+      ++fetched_position;
     }
     ARROW_ASSIGN_OR_RAISE(auto score_array, scores.Finish());
     ARROW_ASSIGN_OR_RAISE(auto batch,
-                          fetch(segment, rows, std::move(score_array)));
-
+                          fetch(group.segment, rows, std::move(score_array)));
     batches.push_back(std::move(batch));
-    begin = end;
   }
+
   ARROW_ASSIGN_OR_RAISE(auto table,
                         arrow::Table::FromRecordBatches(schema_, batches));
-  if (append_in_order) {
+  if (!interleaved) {
     ARROW_ASSIGN_OR_RAISE(auto result,
                           table->CombineChunksToBatch(memory_pool));
     offset_ += count;
     return result;
   }
   arrow::UInt32Builder positions(memory_pool);
-  ARROW_RETURN_NOT_OK(positions.AppendValues(inverse.data(), count));
+  ARROW_RETURN_NOT_OK(positions.AppendValues(take_indices.data(), count));
   ARROW_ASSIGN_OR_RAISE(auto indices, positions.Finish());
   arrow::compute::ExecContext context(memory_pool);
   ARROW_ASSIGN_OR_RAISE(
@@ -244,6 +276,10 @@ TopKMergeNode::gen() {
       self->plans_.clear();
       return arrow::Future<Batch>::MakeFinished(
           arrow::Status::ExecutionError(error.what()));
+    } catch (...) {
+      self->plans_.clear();
+      return arrow::Future<Batch>::MakeFinished(
+          arrow::Status::ExecutionError("Global topK execution failed"));
     }
   };
 }

@@ -365,10 +365,7 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
       has_vector && query_info->vector_cond_info()->is_reverse_sort();
   bool has_group_by = query_info->group_by() != nullptr;
   const bool merge_topk =
-      (has_vector || has_fts) && !has_group_by && segments.size() > 1 &&
-      std::all_of(segments.begin(), segments.end(), [](const auto &segment) {
-        return segment->uses_buffer_storage();
-      });
+      (has_vector || has_fts) && !has_group_by && segments.size() > 1;
   auto output_query_info = (*query_infos)[0];
 
   // Segment-local optimization may add columns used only by that segment's
@@ -459,7 +456,7 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
       LOG_ERROR("Make plan failed: %s", seg_plan.error().c_str());
       return seg_plan;
     }
-    if (segments.size() == 1 && !merge_topk) {
+    if (segments.size() == 1) {
       return seg_plan;
     }
     if (!merge_topk) {
@@ -473,9 +470,13 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
   ailego::ThreadPool *pool = GlobalResource::Instance().query_thread_pool();
   if (merge_topk) {
     const bool descending = has_vector ? vector_is_reverse : true;
-    auto merge = std::make_shared<TopKMergeNode>(
-        std::move(segment_plans), segments, std::move(output_query_info),
-        descending, pool);
+    auto merge_res = TopKMergeNode::Create(std::move(segment_plans), segments,
+                                           std::move(output_query_info),
+                                           descending, pool);
+    if (!merge_res) {
+      return tl::make_unexpected(merge_res.error());
+    }
+    auto merge = std::move(merge_res.value());
     ac::Declaration node{"source",
                          ac::SourceNodeOptions{merge->schema(), merge->gen(),
                                                cp::Ordering::Implicit()}};

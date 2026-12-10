@@ -47,11 +47,13 @@ const arrow::Status &RegisterCompletionFactory() {
                 dynamic_cast<const CompletionOptions *>(&options);
             if (!completion || !completion->options)
               return arrow::Status::Invalid("Invalid zvec completion options");
-            // Arrow 21 retains the completion state while dispatching
-            // registered callbacks. Register before StartProducing so an early
-            // reader release cannot free that state during its readiness
-            // notification. Capturing neither the plan nor its future avoids
-            // ownership cycles.
+            // Arrow 21's ConcreteFutureImpl::DoMarkFinishedOrFailed skips
+            // retaining self via shared_from_this() when no callbacks are
+            // registered, while ~ExecPlanImpl() checks lock-free is_finished()
+            // and can destroy finished_ before notify_all()/unlock() finish.
+            // Registering a no-op callback before StartProducing keeps the
+            // completion state alive through notification without capturing
+            // the plan or its future.
             plan->finished().AddCallback([](const arrow::Status &) {});
             return arrow::acero::MakeExecNode(completion->factory, plan,
                                               std::move(inputs),

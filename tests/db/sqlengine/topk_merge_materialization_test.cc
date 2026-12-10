@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -9,6 +10,7 @@
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include "db/common/file_helper.h"
+#include "db/sqlengine/planner/topk_merge_node.h"
 #include "zvec/db/collection.h"
 #include "zvec/db/index_params.h"
 
@@ -95,12 +97,24 @@ TEST(TopKMergeMaterializationTest, FtsGroupedAndInterleavedRanksMatchMmap) {
       ASSERT_TRUE(result) << result.error().message();
       ASSERT_EQ(result->size(), test == 1 ? 1u : test == 2 ? 6u : 8u);
       size_t switches = 0;
-      for (size_t row = 1; row < result->size(); ++row) {
-        EXPECT_GE((*result)[row - 1]->score(), (*result)[row]->score());
-        switches += std::stoi((*result)[row - 1]->pk()) / 1000 !=
-                    std::stoi((*result)[row]->pk()) / 1000;
+      for (size_t row = 0; row < result->size(); ++row) {
+        const auto &doc = (*result)[row];
+        const int key = std::stoi(doc->pk());
+        const int seg_row = key % 1000;
+        EXPECT_LT(seg_row, test == 2 ? 3 : 4);
+        if (key % 3) {
+          EXPECT_EQ(doc->get<std::string>("payload"),
+                    "payload" + std::to_string(key));
+        } else {
+          EXPECT_FALSE(doc->has("payload"));
+        }
+        if (row > 0) {
+          EXPECT_GE((*result)[row - 1]->score(), doc->score());
+          switches +=
+              std::stoi((*result)[row - 1]->pk()) / 1000 != key / 1000;
+        }
       }
-      if (!mmap && test == 0) {
+      if (test == 0) {
         EXPECT_EQ(switches, 1u);
       }
       if (test == 2) {
@@ -147,11 +161,15 @@ TEST(TopKMergeMaterializationTest, VectorInterleavedDenseAndSparseMatchMmap) {
     const int key = seg * kRowsPerSeg + row;
     // Dim 0 produces interleaved IP scores across segments:
     // rank = row * 3 + seg -> score = 10000 - rank.
-    // Dim 1 produces grouped IP scores by segment (seg 2 > seg 1 > seg 0).
+    // Dim 1 produces non-monotonic grouped IP scores across segments
+    // (seg 2, then seg 0, then seg 1: 2,2,2,2,0,0,0,0,1,1,1,1).
     // Dims 2..3 uniquely identify (seg, row).
     const float interleaved_score =
         10000.0f - static_cast<float>(row * kSegments + seg);
-    const float grouped_score = static_cast<float>((seg + 1) * 10000 - row);
+    const int seg_group_rank = seg == 2 ? 3 : (seg == 0 ? 2 : 1);
+    const float grouped_score =
+        row < 4 ? static_cast<float>(seg_group_rank * 10000 - row)
+                : static_cast<float>(1000 - row);
     return {interleaved_score, grouped_score, static_cast<float>(key),
             static_cast<float>(seg * 17 + row % 13) + 0.25f};
   };
@@ -346,7 +364,13 @@ TEST(TopKMergeMaterializationTest, VectorInterleavedDenseAndSparseMatchMmap) {
       if (tc.expect_interleaved) {
         EXPECT_GT(switches, 2u);
       } else {
-        EXPECT_LE(switches, 1u);
+        EXPECT_EQ(switches, 2u);
+        const std::vector<int> expected_segs = {2, 2, 2, 2, 0, 0,
+                                                0, 0, 1, 1, 1, 1};
+        for (size_t i = 0; i < result->size(); ++i) {
+          EXPECT_EQ(std::stoi((*result)[i]->pk()) / kRowsPerSeg,
+                    expected_segs[i]);
+        }
       }
 
       if (mmap) {
@@ -398,6 +422,40 @@ TEST(TopKMergeMaterializationTest, VectorInterleavedDenseAndSparseMatchMmap) {
   expected.clear();
   expected_group_by.clear();
   FileHelper::RemoveDirectory(path);
+}
+
+TEST(TopKMergeMaterializationTest, CreateReturnsErrorOnEmptySegments) {
+  auto result = TopKMergeNode::Create({}, {}, nullptr, true, nullptr);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().code(), StatusCode::INTERNAL_ERROR);
+}
+
+TEST(TopKMergeMaterializationTest, CandidatesHeapOrderAndCompactLayout) {
+  static_assert(sizeof(RankedDoc) <= 24);
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  TopKCandidates desc(3, true);
+  desc.offer({0, 0, 10, 1.0f});
+  desc.offer({1, 0, 11, 2.0f});
+  desc.offer({2, 0, 12, 2.0f});
+  desc.offer({0, 1, 13, nan});
+  desc.offer({1, 1, 14, 3.0f});
+  desc.finish();
+  ASSERT_EQ(desc.rows().size(), 3u);
+  EXPECT_EQ(desc.rows()[0].row, 14);
+  // Tie on score 2.0 breaks by higher segment index first.
+  EXPECT_EQ(desc.rows()[1].segment, 2u);
+  EXPECT_EQ(desc.rows()[2].segment, 1u);
+
+  TopKCandidates asc(3, false);
+  asc.offer({0, 0, 20, nan});
+  asc.offer({0, 1, 21, 5.0f});
+  asc.offer({1, 0, 22, 1.0f});
+  asc.offer({2, 0, 23, 3.0f});
+  asc.finish();
+  ASSERT_EQ(asc.rows().size(), 3u);
+  EXPECT_EQ(asc.rows()[0].row, 22);
+  EXPECT_EQ(asc.rows()[1].row, 23);
+  EXPECT_EQ(asc.rows()[2].row, 21);
 }
 
 }  // namespace

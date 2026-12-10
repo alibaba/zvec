@@ -3,6 +3,7 @@
 #include "db/sqlengine/planner/rank_batch.h"
 #include <gtest/gtest.h>
 #include "db/common/constants.h"
+#include "db/index/column/fts_column/fts_index_results.h"
 
 namespace zvec::sqlengine {
 namespace {

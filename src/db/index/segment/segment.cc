@@ -136,10 +136,6 @@ class SegmentImpl : public Segment,
 
   SegmentMeta::Ptr meta() const override;
 
-  bool uses_buffer_storage() const override {
-    return !options_.enable_mmap_;
-  }
-
   uint64_t doc_count(const IndexFilter::Ptr filter = nullptr) override;
 
   bool has_record() override;

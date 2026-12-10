@@ -15,10 +15,17 @@ namespace zvec::sqlengine {
 // (scalars and any requested vectors) are fetched only for the winners,
 // in small batches, after selection is complete.
 class TopKMergeNode : public std::enable_shared_from_this<TopKMergeNode> {
+  struct PrivateTag {};
+
  public:
-  TopKMergeNode(std::vector<PlanInfo::Ptr> plans,
+  static Result<std::shared_ptr<TopKMergeNode>> Create(
+      std::vector<PlanInfo::Ptr> plans, std::vector<Segment::Ptr> segments,
+      QueryInfo::Ptr output, bool descending, ailego::ThreadPool *pool);
+
+  TopKMergeNode(PrivateTag, std::vector<PlanInfo::Ptr> plans,
                 std::vector<Segment::Ptr> segments, QueryInfo::Ptr output,
-                bool descending, ailego::ThreadPool *pool);
+                bool descending, ailego::ThreadPool *pool,
+                std::shared_ptr<arrow::Schema> schema, bool include_vectors);
 
   std::shared_ptr<arrow::Schema> schema() const {
     return schema_;

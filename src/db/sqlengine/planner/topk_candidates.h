@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
+#include <zvec/ailego/container/heap.h>
 
 namespace zvec::sqlengine {
 
@@ -15,7 +16,6 @@ struct RankedDoc {
   uint64_t ordinal;
   int32_t row;
   float score;
-  size_t group{0};
 };
 
 // Only compact row references survive global selection. The query workspace is
@@ -38,39 +38,22 @@ class TopKCandidates {
   };
 
   TopKCandidates(size_t limit, bool descending)
-      : limit_(limit), better_{descending} {}
+      : heap_(limit, Better{descending}) {}
 
   void offer(RankedDoc candidate) {
-    if (!limit_) return;
-    if (rows_.size() < limit_) {
-      if (rows_.size() == rows_.capacity()) {
-        const size_t capacity = rows_.capacity();
-        rows_.reserve(
-            capacity > limit_ / 2
-                ? limit_
-                : std::min(limit_, std::max(size_t{16}, capacity * 2)));
-      }
-      rows_.push_back(candidate);
-      std::push_heap(rows_.begin(), rows_.end(), better_);
-    } else if (better_(candidate, rows_.front())) {
-      std::pop_heap(rows_.begin(), rows_.end(), better_);
-      rows_.back() = candidate;
-      std::push_heap(rows_.begin(), rows_.end(), better_);
-    }
+    heap_.push(std::move(candidate));
   }
 
   void finish() {
-    std::sort(rows_.begin(), rows_.end(), better_);
+    heap_.sort();
   }
 
-  const auto &rows() const {
-    return rows_;
+  const std::vector<RankedDoc> &rows() const {
+    return heap_.container();
   }
 
  private:
-  size_t limit_;
-  Better better_;
-  std::vector<RankedDoc> rows_;
+  ailego::Heap<RankedDoc, Better> heap_;
 };
 
 }  // namespace zvec::sqlengine
