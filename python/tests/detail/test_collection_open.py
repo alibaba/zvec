@@ -744,6 +744,7 @@ class TestCollectionOpen:
         # Prepare schema
         collection_schema = zvec.CollectionSchema(
             name="test_collection",
+            max_doc_count_per_segment=1_000,
             fields=[
                 FieldSchema(
                     "id",
@@ -799,8 +800,7 @@ class TestCollectionOpen:
         result = coll1.insert(doc)
         assert result.ok()
 
-        # Close the first collection (delete reference)
-        del coll1
+        coll1.close()
 
         # Reopen the collection
         coll2 = zvec.open(path=str(collection_path), option=collection_option)
@@ -808,6 +808,7 @@ class TestCollectionOpen:
         assert coll2 is not None, "Failed to reopen collection"
         assert coll2.path == str(collection_path)
         assert coll2.schema.name == collection_schema.name
+        assert coll2.schema.max_doc_count_per_segment == 1_000
 
         # Verify data is still there
         fetched_docs = coll2.fetch(["1"])

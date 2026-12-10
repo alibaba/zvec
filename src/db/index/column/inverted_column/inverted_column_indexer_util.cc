@@ -53,30 +53,6 @@ Status InvertedColumnIndexer::open() {
     }
   }
 
-  if (enable_range_optimization_) {
-    cf_ranges_ = ctx_.get_cf(cf_name_ranges());
-    if (!cf_ranges_) {
-      LOG_ERROR("Failed to get cf_ranges for %s", id().c_str());
-      return Status::InternalError();
-    }
-    cf_cdf_ = ctx_.get_cf(cf_name_cdf());
-    if (!cf_cdf_) {
-      LOG_ERROR("Failed to get cf_cdf for %s", id().c_str());
-      return Status::InternalError();
-    }
-    s = ctx_.db_->Get(ctx_.read_opts_, cf_cdf_, field_.name(), &value);
-    if (s.ok()) {
-      doc_range_stat_ = SegmentDocRangeStat::Create(value);
-      if (!doc_range_stat_) {
-        LOG_ERROR("Failed to create doc range stats from %s", id().c_str());
-        return Status::InternalError();
-      }
-    } else if (s.code() != rocksdb::Status::kNotFound) {
-      LOG_ERROR("Failed to retrieve cdf from %s", id().c_str());
-      return Status::InternalError();
-    }
-  }
-
   if (enable_extended_wildcard_) {
     cf_reversed_terms_ = ctx_.get_cf(cf_name_reversed_terms());
     if (!cf_reversed_terms_) {
@@ -114,14 +90,49 @@ Status InvertedColumnIndexer::open() {
 
   // Get indexer state
   s = ctx_.db_->Get(ctx_.read_opts_, key_sealed(), &value);
-  if (s.ok()) {
-    sealed_ = true;
-    read_only_ = true;
-  } else if (s.code() == rocksdb::Status::kNotFound) {
-    sealed_ = false;
-  } else {
+  const bool has_seal_marker = s.ok();
+  if (!has_seal_marker && !s.IsNotFound()) {
     LOG_ERROR("Failed to retrieve indexer state from %s", id().c_str());
     return Status::InternalError();
+  }
+
+  if (enable_range_optimization_) {
+    cf_ranges_ = ctx_.get_cf(cf_name_ranges());
+    if (!cf_ranges_) {
+      LOG_ERROR("Failed to get cf_ranges for %s", id().c_str());
+      return Status::InternalError();
+    }
+    cf_cdf_ = ctx_.get_cf(cf_name_cdf());
+    if (!cf_cdf_) {
+      LOG_ERROR("Failed to get cf_cdf for %s", id().c_str());
+      return Status::InternalError();
+    }
+    s = ctx_.db_->Get(ctx_.read_opts_, cf_cdf_, field_.name(), &value);
+    if (s.ok()) {
+      doc_range_stat_ = SegmentDocRangeStat::Create(value);
+      if (!doc_range_stat_) {
+        LOG_ERROR("Failed to create doc range stats from %s", id().c_str());
+        return Status::InternalError();
+      }
+    } else if (!s.IsNotFound()) {
+      LOG_ERROR("Failed to retrieve cdf from %s", id().c_str());
+      return Status::InternalError();
+    }
+    if (has_seal_marker) {
+      auto status =
+          InvertedRangeCache::Load(ctx_, cf_cdf_, field_.name(), max_id_.load(),
+                                   null_bitmap_.bitmap(), &range_cache_);
+      if (!status.ok()) {
+        LOG_ERROR("Failed to load stored range prefixes for %s: %s",
+                  id().c_str(), status.c_str());
+        return status;
+      }
+    }
+  }
+
+  if (has_seal_marker) {
+    read_only_ = true;
+    sealed_.store(true, std::memory_order_release);
   }
 
   LOG_INFO("Opened %s", id().c_str());
@@ -145,12 +156,11 @@ InvertedColumnIndexer::Ptr InvertedColumnIndexer::CreateAndOpen(
 
 Status InvertedColumnIndexer::drop_storage() {
   Status s = Status::OK();
-  rocksdb::Status rs;
   AILEGO_DEFER([&]() {
     if (s.ok()) {
       LOG_INFO("Dropped storage of %s", id().c_str());
     } else {
-      LOG_ERROR("Failed to drop storage of %s", id().c_str());
+      LOG_ERROR("Failed to drop storage of %s: %s", id().c_str(), s.c_str());
     }
   });
 
@@ -162,14 +172,20 @@ Status InvertedColumnIndexer::drop_storage() {
       return s;
     }
   }
+  rocksdb::WriteBatch batch;
   if (enable_range_optimization_) {
     if (s = ctx_.drop_cf(cf_name_ranges()); !s.ok()) {
       return s;
     }
-    rs = ctx_.db_->Delete(ctx_.write_opts_, cf_cdf_, field_.name());
-    if (!rs.ok()) {
-      LOG_ERROR("Failed to delete cdf of %s", id().c_str());
-      s = Status::InternalError();
+    if (auto rs = batch.Delete(cf_cdf_, field_.name()); !rs.ok()) {
+      s = Status::InternalError("Failed to queue deletion of CDF stats: ",
+                                rs.ToString());
+      return s;
+    }
+    if (auto rs = InvertedRangeCache::Delete(batch, cf_cdf_, field_.name());
+        !rs.ok()) {
+      s = Status::InternalError("Failed to queue deletion of range prefixes: ",
+                                rs.ToString());
       return s;
     }
   }
@@ -179,25 +195,17 @@ Status InvertedColumnIndexer::drop_storage() {
     }
   }
 
-  rs = ctx_.db_->Delete(ctx_.write_opts_, key_max_id());
-  if (!rs.ok()) {
-    LOG_ERROR("Failed to delete max_id of %s", id().c_str());
-    s = Status::InternalError();
-    return s;
+  for (const auto &key : {key_max_id(), key_null(), key_sealed()}) {
+    if (auto rs = batch.Delete(key); !rs.ok()) {
+      s = Status::InternalError("Failed to queue deletion of ", key, ": ",
+                                rs.ToString());
+      return s;
+    }
   }
 
-  rs = ctx_.db_->Delete(ctx_.write_opts_, key_null());
-  if (!rs.ok()) {
-    LOG_ERROR("Failed to delete null bitmap of %s", id().c_str());
-    s = Status::InternalError();
-    return s;
-  }
-
-  rs = ctx_.db_->Delete(ctx_.write_opts_, key_sealed());
-  if (!rs.ok()) {
-    LOG_ERROR("Failed to delete indexer state of %s", id().c_str());
-    s = Status::InternalError();
-    return s;
+  if (auto rs = ctx_.db_->Write(ctx_.write_opts_, &batch); !rs.ok()) {
+    s = Status::InternalError("Failed to delete indexer state: ",
+                              rs.ToString());
   }
 
   return s;

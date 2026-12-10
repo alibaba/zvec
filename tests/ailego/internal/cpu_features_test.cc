@@ -178,6 +178,60 @@ TEST(CpuFeatures, General) {
 }
 
 
+TEST(CpuFeatures, X86VectorFeaturesRequireUsableRegisterState) {
+  const auto &flags = CpuFeatures::static_flags_;
+  EXPECT_EQ(flags.AVX, CpuFeatures::AVX());
+  EXPECT_EQ(flags.AVX512F, CpuFeatures::AVX512F());
+  EXPECT_EQ(flags.LZCNT, CpuFeatures::LZCNT());
+  if (!flags.XSAVE) {
+    EXPECT_FALSE(flags.AVX);
+  }
+  if (!flags.AVX) {
+    EXPECT_FALSE(flags.AVX2);
+    EXPECT_FALSE(flags.FMA);
+    EXPECT_FALSE(flags.F16C);
+    EXPECT_FALSE(flags.VAES);
+    EXPECT_FALSE(flags.VPCLMULQDQ);
+    EXPECT_FALSE(flags.AVX512F);
+  }
+  if (!flags.AVX512F) {
+    EXPECT_FALSE(flags.AVX512DQ);
+    EXPECT_FALSE(flags.AVX512PF);
+    EXPECT_FALSE(flags.AVX512ER);
+    EXPECT_FALSE(flags.AVX512CD);
+    EXPECT_FALSE(flags.AVX512BW);
+    EXPECT_FALSE(flags.AVX512VL);
+    EXPECT_FALSE(flags.AVX512_IFMA);
+    EXPECT_FALSE(flags.AVX512_VBMI);
+    EXPECT_FALSE(flags.AVX512_VBMI2);
+    EXPECT_FALSE(flags.AVX512_VNNI);
+    EXPECT_FALSE(flags.AVX512_BITALG);
+    EXPECT_FALSE(flags.AVX512_VPOPCNTDQ);
+    EXPECT_FALSE(flags.AVX512_4VNNIW);
+    EXPECT_FALSE(flags.AVX512_4FMAPS);
+    EXPECT_FALSE(flags.AVX512_FP16);
+  }
+}
+
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__)) && \
+    defined(__GNUC__)
+TEST(CpuFeatures, X86DispatchAgreesWithCompilerRuntime) {
+  // The compiler's runtime independently accounts for OS-enabled vector state.
+  const bool avx = __builtin_cpu_supports("avx");
+  const bool avx512 = avx && __builtin_cpu_supports("avx512f");
+  const auto &flags = CpuFeatures::static_flags_;
+  EXPECT_EQ(flags.AVX, avx);
+  EXPECT_EQ(flags.AVX2, avx && __builtin_cpu_supports("avx2"));
+  EXPECT_EQ(flags.FMA, avx && __builtin_cpu_supports("fma"));
+  EXPECT_EQ(flags.AVX512F, avx512);
+  EXPECT_EQ(flags.AVX512BW, avx512 && __builtin_cpu_supports("avx512bw"));
+  // These instructions remain available with YMM and ZMM disabled.
+  EXPECT_EQ(flags.AES, !!__builtin_cpu_supports("aes"));
+  EXPECT_EQ(flags.PCLMULQDQ, !!__builtin_cpu_supports("pclmul"));
+  EXPECT_EQ(flags.BMI2, !!__builtin_cpu_supports("bmi2"));
+}
+#endif
+
 TEST(CpuFeatures, Static) {
   std::cout << "* F16C:             " << CpuFeatures::static_flags_.F16C
             << std::endl;

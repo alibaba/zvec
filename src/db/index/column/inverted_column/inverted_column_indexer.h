@@ -22,6 +22,7 @@
 #include "db/common/rocksdb_context.h"
 #include "inverted_codec.h"
 #include "inverted_doc_range.h"
+#include "inverted_range_cache.h"
 #include "inverted_search_result.h"
 
 
@@ -204,7 +205,7 @@ class InvertedColumnIndexer {
    * \return True if the index is sealed, false otherwise
    */
   inline bool is_sealed() const {
-    return sealed_;
+    return sealed_.load(std::memory_order_acquire);
   }
 
 
@@ -231,6 +232,8 @@ class InvertedColumnIndexer {
 
 
  private:
+  friend class InvertedRangeCacheTest;
+
   using Slice = rocksdb::Slice;
   using PinnableSlice = rocksdb::PinnableSlice;
 
@@ -318,11 +321,25 @@ class InvertedColumnIndexer {
   Result<roaring_bitmap_t *> get_bitmap_not_contain(
       const std::vector<std::string> &terms, bool is_any) const;
 
-  Result<roaring_bitmap_t *> get_bitmap_lt(const std::string &term,
-                                           bool include_eq) const;
+  const InvertedRangeCache *range_cache() const {
+    return is_sealed() ? range_cache_.get() : nullptr;
+  }
 
-  Result<roaring_bitmap_t *> get_bitmap_gt(const std::string &term,
-                                           bool include_eq) const;
+  Result<roaring_bitmap_t *> search_range(const std::string &term,
+                                          CompareOp op) const;
+
+  RangeQueryPlan plan_range(const std::string &term, CompareOp op,
+                            const InvertedRangeCache *cache) const;
+
+  Result<roaring_bitmap_t *> execute_range_plan(
+      const std::string &term, const RangeQueryPlan &plan,
+      const InvertedRangeCache *cache) const;
+
+  Result<roaring_bitmap_t *> scan_bitmap_lt(const std::string &term,
+                                            bool include_eq) const;
+
+  Result<roaring_bitmap_t *> scan_bitmap_gt(const std::string &term,
+                                            bool include_eq) const;
 
   Result<roaring_bitmap_t *> get_bitmap_array_len_eq(uint32_t len) const;
 
@@ -405,11 +422,11 @@ class InvertedColumnIndexer {
   // 2. cf_reversed_terms_:     Inverted index for reversed terms
   // 3. cf_array_len_:          Inverted index for array length
   // 4. cf_ranges_:             Range index
-  // 5. cf_cdf_:                Cumulative distribution function
+  // 5. cf_cdf_:                CDF statistics and range prefixes
   // 6. default cf:             Stores special values
   //                              - null-value bitmap
   //                              - max id
-  //                              - is_sealed
+  //                              - seal marker
   //
   // Some column families are optional and may be nullptr.
   // For example, cf_ranges_ is nullptr when the indexer is not sealed (range
@@ -423,12 +440,13 @@ class InvertedColumnIndexer {
 
 
   bool read_only_{false};
-  bool sealed_{false};
+  std::atomic<bool> sealed_{false};
   bool enable_range_optimization_{false};
   bool enable_extended_wildcard_{false};
   std::atomic<uint32_t> max_id_{0};
   ConcurrentRoaringBitmap32 null_bitmap_{};
   SegmentDocRangeStat::Ptr doc_range_stat_{nullptr};
+  std::unique_ptr<InvertedRangeCache> range_cache_;
 };
 
 

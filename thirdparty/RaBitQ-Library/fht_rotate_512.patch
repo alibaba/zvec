@@ -1,0 +1,25 @@
+--- a/src/simd/rotator_avx512.cpp
++++ b/src/simd/rotator_avx512.cpp
+@@ -7,2 +7,3 @@
+ #include "rabitqlib/core/detail/simd/rotator_dispatch.hpp"
++#include "turbo/rotate/avx512/fht/fht_rotate_512.h"
+ #include "rotator_kernels.hpp"
+@@ -117,6 +118,10 @@
+     float fac,
+     const uint8_t* flip
+ ) {
++    if (::zvec::turbo::avx512::detail::try_fht_rotate_512(
++            data, rotated_vec, dim, padded_dim, trunc_dim, fac, flip)) {
++        return;
++    }
+     fht_rotate_impl<flip_sign_avx512, kacs_walk_avx512, kacs_walk_flip>(
+         data, rotated_vec, dim, padded_dim, trunc_dim, fac, flip
+     );
+--- a/src/simd/rotator_kernels.hpp
++++ b/src/simd/rotator_kernels.hpp
+@@ -72,2 +72,4 @@
+-    std::memcpy(rotated_vec, data, sizeof(float) * dim);
++    if (rotated_vec != data) {
++        std::memcpy(rotated_vec, data, sizeof(float) * dim);
++    }
+     std::fill(rotated_vec + dim, rotated_vec + padded_dim, 0.0F);

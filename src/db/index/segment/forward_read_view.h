@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
 #include <utility>
 #include <vector>
 #include <arrow/array.h>
@@ -26,6 +27,7 @@
 #include <arrow/result.h>
 #include <arrow/table.h>
 #include <arrow/type.h>
+#include "db/common/arrow_chunk_span.h"
 
 namespace zvec {
 
@@ -63,16 +65,7 @@ class ForwardColumn final {
     kOpaque,       // nested or other types: Arrow access only; no spans
   };
 
-  // Raw Arrow buffers of one non-empty chunk, resolved once per column. Valid
-  // while this column is alive. Every index is relative to Arrow's array
-  // offset: row r of the span is element (offset + r) of each buffer.
-  struct Span {
-    const uint8_t *validity;  // Null when the chunk has no validity bitmap.
-    const uint8_t *values;
-    const uint8_t *offsets;  // Variable-width layouts only, else null.
-    int64_t offset;
-    int64_t length;
-  };
+  using Span = ArrowChunkSpan;
 
   struct Location {
     int chunk_index;  // Index into spans() and arrays(); empty chunks skipped.
@@ -108,13 +101,27 @@ class ForwardColumn final {
   }
   // Exclusive end row of each non-empty chunk.
   const std::vector<int64_t> &chunk_ends() const {
-    return ends_;
+    return chunks_->ends;
   }
   // Rows per chunk when every chunk but the last has exactly this many rows
   // and the last has at most this many; then row / stride locates a chunk.
   // Zero when chunk sizes are irregular or there are no chunks.
   int64_t stride() const {
-    return stride_;
+    return chunks_->stride;
+  }
+
+  // Coarse row-to-chunk lookup shared by columns with the same irregular
+  // boundaries. Empty for regular layouts and columns with no chunks.
+  // Entry b contains the chunk holding row b << bucket_shift().
+  const std::vector<uint32_t> &chunk_buckets() const {
+    return chunks_->buckets;
+  }
+  int bucket_shift() const {
+    return chunks_->bucket_shift;
+  }
+  // Whether all chunk buffers (including children) support typed CPU loads.
+  bool supports_typed_cpu_reads() const {
+    return supports_typed_cpu_reads_;
   }
 
   std::optional<Location> locate(uint64_t row) const;
@@ -127,10 +134,30 @@ class ForwardColumn final {
   friend class ForwardReadView;
   friend class test::ForwardFilterReadTest;
 
+  // Columns in one sealed snapshot with the same non-empty chunk boundaries
+  // share this layout. Each column retains its own Arrow arrays and buffers.
+  struct ChunkLayout {
+    void prepare();
+    size_t locate(int64_t row) const;
+
+    std::vector<int64_t> ends;
+    int64_t stride{0};
+    std::vector<uint32_t> buckets;
+    int bucket_shift{0};
+  };
+  struct CompareChunkEnds {
+    bool operator()(const std::shared_ptr<const ChunkLayout> &a,
+                    const std::shared_ptr<const ChunkLayout> &b) const {
+      return a->ends < b->ends;
+    }
+  };
+  using ChunkLayouts =
+      std::set<std::shared_ptr<const ChunkLayout>, CompareChunkEnds>;
+
   // Validates the column's structure, type and length; never copies values.
   static arrow::Result<Ptr> Make(std::shared_ptr<arrow::Field> field,
                                  std::shared_ptr<arrow::ChunkedArray> data,
-                                 int64_t length);
+                                 int64_t length, ChunkLayouts &layouts);
   static Ptr MakeRowId(std::shared_ptr<arrow::Field> field, int64_t length);
 
   std::shared_ptr<arrow::Field> field_;
@@ -140,8 +167,8 @@ class ForwardColumn final {
   int byte_width_{0};
   std::vector<Span> spans_;
   std::vector<const arrow::Array *> arrays_;
-  std::vector<int64_t> ends_;
-  int64_t stride_{0};
+  std::shared_ptr<const ChunkLayout> chunks_;
+  bool supports_typed_cpu_reads_{true};
 };
 
 // A query's projection: shared columns arranged in the query's column order.

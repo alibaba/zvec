@@ -177,7 +177,7 @@ jobs:
           env["SIMCTL_CHILD_GTEST_COLOR"] = "no"
           try:
               result = subprocess.run(
-                  ["xcrun", "simctl", "launch", "--console", device_id, bundle_id],
+                  ["xcrun", "simctl", "launch", "--console-pty", device_id, bundle_id],
                   env=env,
                   stdout=subprocess.PIPE,
                   stderr=subprocess.STDOUT,
@@ -203,8 +203,7 @@ jobs:
               SUMMARY_FOUND=0
               if grep -Eq '^\[==========\][[:space:]]+[0-9]+ tests?[[:space:]]+from[[:space:]]+[0-9]+ test (suites?|cases?)[[:space:]]+ran\.' "$LOG_FILE"; then
                 SUMMARY_FOUND=1
-              elif { [ "$TEST_NAME" = "c_api_test" ] || [ "$TEST_NAME" = "c_api_rabitq_test" ]; } && \
-                   grep -Eq '^Failed: [0-9]+[[:space:]]*$' "$LOG_FILE"; then
+              elif [ "$TEST_NAME" = "c_api_test" ] && grep -Eq '^Failed: [0-9]+[[:space:]]*$' "$LOG_FILE"; then
                 SUMMARY_FOUND=1
               fi
 
@@ -240,7 +239,7 @@ jobs:
             EXPECTED_COUNT=""
             case "$TEST_NAME" in
               diskann_mobile_compat_test)
-                EXPECTED_COUNT=7
+                EXPECTED_COUNT=10
                 ;;
               diskann_mobile_collection_test)
                 EXPECTED_COUNT=4
@@ -272,10 +271,10 @@ jobs:
               elif [ "$TEST_NAME" = "diskann_mobile_collection_test" ]; then
                 DISKANN_COLLECTION_PASSED=1
               fi
-            elif { [ "$TEST_NAME" = "c_api_test" ] || [ "$TEST_NAME" = "c_api_rabitq_test" ]; } && \
+            elif [ "$TEST_NAME" = "c_api_test" ] && \
                  grep -Eq '^Passed: [1-9][0-9]*[[:space:]]*$' "$LOG_FILE" && \
                  grep -Eq '^Failed: 0[[:space:]]*$' "$LOG_FILE"; then
-              # C API tests use custom summaries rather than GTest.
+              # c_api_test uses a custom test framework (not GTest)
               PASSED=$((PASSED + 1))
             else
               echo "::error::${TEST_NAME} produced no recognisable passing test summary"
