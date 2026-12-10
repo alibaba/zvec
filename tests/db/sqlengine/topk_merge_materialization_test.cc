@@ -110,8 +110,7 @@ TEST(TopKMergeMaterializationTest, FtsGroupedAndInterleavedRanksMatchMmap) {
         }
         if (row > 0) {
           EXPECT_GE((*result)[row - 1]->score(), doc->score());
-          switches +=
-              std::stoi((*result)[row - 1]->pk()) / 1000 != key / 1000;
+          switches += std::stoi((*result)[row - 1]->pk()) / 1000 != key / 1000;
         }
       }
       if (test == 0) {

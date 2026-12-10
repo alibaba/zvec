@@ -470,9 +470,9 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
   ailego::ThreadPool *pool = GlobalResource::Instance().query_thread_pool();
   if (merge_topk) {
     const bool descending = has_vector ? vector_is_reverse : true;
-    auto merge_res = TopKMergeNode::Create(std::move(segment_plans), segments,
-                                           std::move(output_query_info),
-                                           descending, pool);
+    auto merge_res =
+        TopKMergeNode::Create(std::move(segment_plans), segments,
+                              std::move(output_query_info), descending, pool);
     if (!merge_res) {
       return tl::make_unexpected(merge_res.error());
     }

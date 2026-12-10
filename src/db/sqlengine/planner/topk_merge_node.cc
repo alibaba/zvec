@@ -44,8 +44,9 @@ Result<std::shared_ptr<TopKMergeNode>> TopKMergeNode::Create(
         PrivateTag{}, std::move(plans), std::move(segments), std::move(output),
         descending, pool, std::move(schema), include_vectors);
   } catch (const std::bad_alloc &) {
-    return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
-                                      "TopK merge workspace allocation failed"));
+    return tl::make_unexpected(
+        Status(StatusCode::RESOURCE_EXHAUSTED,
+               "TopK merge workspace allocation failed"));
   }
 }
 
