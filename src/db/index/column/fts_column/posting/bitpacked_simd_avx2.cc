@@ -286,8 +286,8 @@ float avx2_bm25_score_batch(float weight, const uint32_t *tfs,
   __m128 m = _mm_max_ps(lo, hi);
   m = _mm_max_ps(m, _mm_movehl_ps(m, m));
   m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
-  float max_norm = non_finite ? std::numeric_limits<float>::infinity()
-                              : _mm_cvtss_f32(m);
+  float max_norm =
+      non_finite ? std::numeric_limits<float>::infinity() : _mm_cvtss_f32(m);
   if (!std::isfinite(max_norm)) {
     max_norm = std::numeric_limits<float>::infinity();
   }

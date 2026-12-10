@@ -16,10 +16,7 @@
 
 #if defined(ZVEC_FTS_NEON)
 #include <algorithm>
-#include <algorithm>
-#include <cmath>
 #include <cstring>
-#include <limits>
 #include <utility>
 #include <arm_neon.h>
 
@@ -240,24 +237,6 @@ void neon_prefix_sum_gap1_128(const uint32_t *gaps, uint32_t first,
     store_u32x4(reinterpret_cast<uint8_t *>(out + i), x);
     carry = vdupq_n_u32(vgetq_lane_u32(x, 3));
   }
-}
-
-float neon_bm25_score_batch(float weight, const uint32_t *tfs,
-                            const uint32_t *dls, size_t count, float k1,
-                            float b, float avg_dl, float *scores) {
-  const float k1_plus_1 = k1 + 1.0f;
-  const float one_minus_b = 1.0f - b;
-  float max_norm = 0.0f;
-  for (size_t i = 0; i < count; ++i) {
-    const float tf = static_cast<float>(tfs[i]);
-    const float dl = static_cast<float>(dls[i]);
-    const float tf_norm =
-        tf * k1_plus_1 / (tf + k1 * (one_minus_b + b * dl / avg_dl));
-    scores[i] = weight * tf_norm;
-    max_norm = std::isfinite(tf_norm) ? std::max(max_norm, tf_norm)
-                                      : std::numeric_limits<float>::infinity();
-  }
-  return max_norm;
 }
 
 }  // namespace zvec::fts::simd

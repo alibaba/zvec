@@ -55,7 +55,9 @@ static DispatchTable init_dispatch() {
   t.prefix_sum_128 = neon_prefix_sum_128;
   t.prefix_sum_gap1_128 = neon_prefix_sum_gap1_128;
   t.find_first_ge = neon_find_first_ge;
-  t.bm25_score_batch = neon_bm25_score_batch;
+  // Reuse the scalar BM25 batch loop on ARM64 so floating-point contraction
+  // matches BM25Scorer::score() bit-for-bit.
+  t.bm25_score_batch = scalar_bm25_score_batch;
   return t;
 #endif
   t.max_128 = scalar_max_128;

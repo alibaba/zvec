@@ -150,84 +150,123 @@ Result<std::string> EncodePostings(const PostingBlock &block,
   return out;
 }
 
-Status DecodePostingsInto(std::string_view bytes, PostingEncoding encoding,
-                          PostingBlock *out, uint8_t *tf_width_out) {
+namespace {
+
+Status DecodePackedDocs(std::string_view bytes, PostingBlock *out,
+                        uint8_t *tf_width_out, size_t *tf_offset_out,
+                        size_t *tf_len_out) {
   Decoder decoder(bytes);
-  if (encoding == PostingEncoding::kPacked) {
-    const uint32_t first = decoder.u32();
-    const auto header = decoder.take(4);
-    if (!decoder.ok()) {
+  const uint32_t first = decoder.u32();
+  const auto header = decoder.take(4);
+  if (!decoder.ok()) {
+    return Corrupt();
+  }
+  const uint8_t doc_width = static_cast<uint8_t>(header[0]);
+  const uint8_t tf_width = static_cast<uint8_t>(header[1]);
+  const uint32_t count = static_cast<uint8_t>(header[2]);
+  if (static_cast<uint8_t>(header[3]) > 1) {
+    return Status::NotSupported("Unknown FTS posting flags");
+  }
+  if (!ValidCount(count) || (header[3] == 1) != (count == kBlockDocs) ||
+      doc_width > 32 || tf_width > 32) {
+    return Corrupt();
+  }
+  out->count = count;
+  uint32_t *docs = out->docs.data();
+  if (doc_width == 0) {
+    if (uint64_t{first} + (count - 1) >= UINT32_MAX) {
       return Corrupt();
     }
-    const uint8_t doc_width = static_cast<uint8_t>(header[0]);
-    const uint8_t tf_width = static_cast<uint8_t>(header[1]);
-    const uint32_t count = static_cast<uint8_t>(header[2]);
-    if (static_cast<uint8_t>(header[3]) > 1) {
-      return Status::NotSupported("Unknown FTS posting flags");
+    for (uint32_t i = 0; i < count; ++i) {
+      docs[i] = first + i;
     }
-    if (!ValidCount(count) || (header[3] == 1) != (count == kBlockDocs) ||
-        doc_width > 32 || tf_width > 32) {
+  } else {
+    if (!Unpack(&decoder, count, doc_width, docs) || docs[0] != 0) {
       return Corrupt();
     }
-    out->count = count;
-    uint32_t *docs = out->docs.data();
-    uint32_t *tfs = out->tfs.data();
-    if (doc_width == 0) {
-      if (uint64_t{first} + (count - 1) >= UINT32_MAX) {
-        return Corrupt();
-      }
-      for (uint32_t i = 0; i < count; ++i) {
-        docs[i] = first + i;
-      }
+    if (count == kBlockDocs && doc_width <= 24 &&
+        uint64_t{first} + (uint64_t{127} << doc_width) < UINT32_MAX) {
+      simd::get_dispatch().prefix_sum_gap1_128(docs, first, docs);
     } else {
-      if (!Unpack(&decoder, count, doc_width, docs) || docs[0] != 0) {
+      uint64_t doc = first;
+      if (doc >= UINT32_MAX) {
         return Corrupt();
       }
-      if (count == kBlockDocs && doc_width <= 24 &&
-          uint64_t{first} + (uint64_t{127} << doc_width) < UINT32_MAX) {
-        simd::get_dispatch().prefix_sum_gap1_128(docs, first, docs);
-      } else {
-        uint64_t doc = first;
+      docs[0] = first;
+      for (uint32_t i = 1; i < count; ++i) {
+        doc += static_cast<uint64_t>(docs[i]) + 1;
         if (doc >= UINT32_MAX) {
           return Corrupt();
         }
-        docs[0] = first;
-        for (uint32_t i = 1; i < count; ++i) {
-          doc += static_cast<uint64_t>(docs[i]) + 1;
-          if (doc >= UINT32_MAX) {
-            return Corrupt();
-          }
-          docs[i] = static_cast<uint32_t>(doc);
-        }
+        docs[i] = static_cast<uint32_t>(doc);
       }
     }
-    if (tf_width == 0) {
-      std::fill_n(tfs, count, 1u);
-    } else {
-      if (!Unpack(&decoder, count, tf_width, tfs)) {
+  }
+  const size_t tf_bits = static_cast<size_t>(count) * tf_width;
+  const size_t tf_len = (tf_bits + 7) / 8;
+  const size_t tf_offset = bytes.size() - decoder.remaining();
+  const auto tf_slice = decoder.take(tf_len);
+  if (!decoder.done()) {
+    return Corrupt();
+  }
+  if (tf_bits % 8 != 0 &&
+      (static_cast<uint8_t>(tf_slice.back()) >> (tf_bits % 8)) != 0) {
+    return Corrupt();
+  }
+  *tf_width_out = tf_width;
+  *tf_offset_out = tf_offset;
+  *tf_len_out = tf_len;
+  return Status::OK();
+}
+
+}  // namespace
+
+Status DecodePostingTfsInto(std::string_view tf_bytes, uint32_t count,
+                            uint8_t tf_width, uint32_t *tfs) {
+  if (tf_width == 0) {
+    std::fill_n(tfs, count, 1u);
+    return Status::OK();
+  }
+  Decoder decoder(tf_bytes);
+  if (!Unpack(&decoder, count, tf_width, tfs) || !decoder.done()) {
+    return Corrupt();
+  }
+  if (tf_width < 32) {
+    for (uint32_t i = 0; i < count; ++i) {
+      tfs[i] += 1;
+    }
+  } else {
+    for (uint32_t i = 0; i < count; ++i) {
+      if (tfs[i] == UINT32_MAX) {
         return Corrupt();
       }
-      if (tf_width < 32) {
-        for (uint32_t i = 0; i < count; ++i) {
-          tfs[i] += 1;
-        }
-      } else {
-        for (uint32_t i = 0; i < count; ++i) {
-          if (tfs[i] == UINT32_MAX) {
-            return Corrupt();
-          }
-          tfs[i] += 1;
-        }
-      }
+      tfs[i] += 1;
     }
-    if (!decoder.done()) {
-      return Corrupt();
+  }
+  return Status::OK();
+}
+
+Status DecodePostingsInto(std::string_view bytes, PostingEncoding encoding,
+                          PostingBlock *out, uint8_t *tf_width_out) {
+  if (encoding == PostingEncoding::kPacked) {
+    uint8_t tf_width = 0;
+    size_t tf_offset = 0;
+    size_t tf_len = 0;
+    auto status = DecodePackedDocs(bytes, out, &tf_width, &tf_offset, &tf_len);
+    if (!status.ok()) {
+      return status;
+    }
+    status = DecodePostingTfsInto(bytes.substr(tf_offset, tf_len), out->count,
+                                  tf_width, out->tfs.data());
+    if (!status.ok()) {
+      return status;
     }
     if (tf_width_out) {
       *tf_width_out = tf_width;
     }
     return Status::OK();
   }
+  Decoder decoder(bytes);
   if (encoding == PostingEncoding::kVarint) {
     const auto header = decoder.take(2);
     if (!decoder.ok()) {
@@ -282,97 +321,16 @@ Status DecodePostingsInto(std::string_view bytes, PostingEncoding encoding,
   return Status::NotSupported("Unknown FTS posting encoding");
 }
 
-Status DecodePostingTfsInto(std::string_view tf_bytes, uint32_t count,
-                            uint8_t tf_width, uint32_t *tfs) {
-  if (tf_width == 0) {
-    std::fill_n(tfs, count, 1u);
-    return Status::OK();
-  }
-  Decoder decoder(tf_bytes);
-  if (!Unpack(&decoder, count, tf_width, tfs) || !decoder.done()) {
-    return Corrupt();
-  }
-  if (tf_width < 32) {
-    for (uint32_t i = 0; i < count; ++i) {
-      tfs[i] += 1;
-    }
-  } else {
-    for (uint32_t i = 0; i < count; ++i) {
-      if (tfs[i] == UINT32_MAX) {
-        return Corrupt();
-      }
-      tfs[i] += 1;
-    }
-  }
-  return Status::OK();
-}
-
 Status DecodePostingDocsInto(std::string_view bytes, PostingEncoding encoding,
                              PostingBlock *out, uint8_t *tf_width_out,
                              size_t *tf_byte_offset_out,
                              size_t *tf_byte_len_out, bool *tfs_decoded_out) {
   if (encoding == PostingEncoding::kPacked) {
-    Decoder decoder(bytes);
-    const uint32_t first = decoder.u32();
-    const auto header = decoder.take(4);
-    if (!decoder.ok()) {
-      return Corrupt();
+    auto status = DecodePackedDocs(bytes, out, tf_width_out, tf_byte_offset_out,
+                                   tf_byte_len_out);
+    if (!status.ok()) {
+      return status;
     }
-    const uint8_t doc_width = static_cast<uint8_t>(header[0]);
-    const uint8_t tf_width = static_cast<uint8_t>(header[1]);
-    const uint32_t count = static_cast<uint8_t>(header[2]);
-    if (static_cast<uint8_t>(header[3]) > 1) {
-      return Status::NotSupported("Unknown FTS posting flags");
-    }
-    if (!ValidCount(count) || (header[3] == 1) != (count == kBlockDocs) ||
-        doc_width > 32 || tf_width > 32) {
-      return Corrupt();
-    }
-    out->count = count;
-    uint32_t *docs = out->docs.data();
-    if (doc_width == 0) {
-      if (uint64_t{first} + (count - 1) >= UINT32_MAX) {
-        return Corrupt();
-      }
-      for (uint32_t i = 0; i < count; ++i) {
-        docs[i] = first + i;
-      }
-    } else {
-      if (!Unpack(&decoder, count, doc_width, docs) || docs[0] != 0) {
-        return Corrupt();
-      }
-      if (count == kBlockDocs && doc_width <= 24 &&
-          uint64_t{first} + (uint64_t{127} << doc_width) < UINT32_MAX) {
-        simd::get_dispatch().prefix_sum_gap1_128(docs, first, docs);
-      } else {
-        uint64_t doc = first;
-        if (doc >= UINT32_MAX) {
-          return Corrupt();
-        }
-        docs[0] = first;
-        for (uint32_t i = 1; i < count; ++i) {
-          doc += static_cast<uint64_t>(docs[i]) + 1;
-          if (doc >= UINT32_MAX) {
-            return Corrupt();
-          }
-          docs[i] = static_cast<uint32_t>(doc);
-        }
-      }
-    }
-    const size_t tf_bits = static_cast<size_t>(count) * tf_width;
-    const size_t tf_len = (tf_bits + 7) / 8;
-    const size_t tf_offset = bytes.size() - decoder.remaining();
-    const auto tf_slice = decoder.take(tf_len);
-    if (!decoder.done()) {
-      return Corrupt();
-    }
-    if (tf_bits % 8 != 0 &&
-        (static_cast<uint8_t>(tf_slice.back()) >> (tf_bits % 8)) != 0) {
-      return Corrupt();
-    }
-    *tf_width_out = tf_width;
-    *tf_byte_offset_out = tf_offset;
-    *tf_byte_len_out = tf_len;
     *tfs_decoded_out = false;
     return Status::OK();
   }

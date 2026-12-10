@@ -337,7 +337,8 @@ Result<std::vector<FtsResult>> FtsColumnIndexer::search(
         }
         return true;
       }();
-  if (is_plain_or && reader_->supports_or_topk(query_params.filter != nullptr)) {
+  if (is_plain_or &&
+      reader_->supports_or_topk(query_params.filter != nullptr)) {
     const auto &or_node = static_cast<const OrNode &>(ast);
     std::vector<std::string_view> keys;
     keys.reserve(or_node.children.size());

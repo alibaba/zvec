@@ -222,8 +222,8 @@ void FtsFieldReader::prepare_or_cache() {
       if (used > capacity / 16 - total_bytes) {
         return;
       }
-    } while (!or_cache_bytes.compare_exchange_weak(
-        used, used + total_bytes, std::memory_order_relaxed));
+    } while (!or_cache_bytes.compare_exchange_weak(used, used + total_bytes,
+                                                   std::memory_order_relaxed));
     if (!pool.try_charge_metadata_without_reclaim(total_bytes)) {
       or_cache_bytes.fetch_sub(total_bytes, std::memory_order_relaxed);
       return;
@@ -1063,9 +1063,9 @@ Result<FtsPostingBatch> FtsPostingCursor::next_batch() {
 Result<FtsPostingBatch> FtsPostingCursor::current_batch() {
   const uint32_t start = within_;
   const uint32_t count = block_.count - start;
-  auto status = lengths_.at_batch(block_.docs.data() + start,
-                                  block_.tfs.data() + start, count,
-                                  batch_lengths_.data());
+  auto status =
+      lengths_.at_batch(block_.docs.data() + start, block_.tfs.data() + start,
+                        count, batch_lengths_.data());
   if (!status.ok()) {
     return tl::make_unexpected(status_ = status);
   }
@@ -1213,8 +1213,8 @@ Result<uint32_t> FtsPostingCursor::doc_length() {
         Status::FailedPrecondition("FTS posting cursor has no document"));
   }
   uint32_t length = 0;
-  auto status = lengths_.at_present(block_.docs[within_], block_.tfs[within_],
-                                    &length);
+  auto status =
+      lengths_.at_present(block_.docs[within_], block_.tfs[within_], &length);
   if (!status.ok()) {
     return tl::make_unexpected(status_ = status);
   }

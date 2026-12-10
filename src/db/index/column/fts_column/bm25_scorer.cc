@@ -17,8 +17,8 @@
 #include <cmath>
 #include <cstring>
 #include <zvec/ailego/logger/logger.h>
-#include "fts_utils.h"
 #include "posting/bitpacked_simd_dispatch.h"
+#include "fts_utils.h"
 
 namespace zvec::fts {
 
@@ -183,9 +183,9 @@ float BM25Scorer::score_payload_batch_with_max(float weight,
   if (count == 0) {
     return 0.0f;
   }
-  return simd::get_dispatch().bm25_score_batch(
-      weight, term_freqs, doc_lengths, count, params.k1, params.b, avg_dl,
-      scores);
+  return simd::get_dispatch().bm25_score_batch(weight, term_freqs, doc_lengths,
+                                               count, params.k1, params.b,
+                                               avg_dl, scores);
 }
 
 // ============================================================
