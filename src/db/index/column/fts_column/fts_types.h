@@ -43,8 +43,7 @@ struct FtsResult {
 // threshold for equal scores so they retain and return the same hits.
 class FtsTopK {
  public:
-  explicit FtsTopK(uint32_t limit)
-      : limit_(limit), heap_(std::greater<FtsResult>{}, make_storage(limit)) {}
+  explicit FtsTopK(uint32_t limit) : limit_(limit), heap_(limit) {}
 
   bool add(uint32_t doc, float score) {
     if (limit_ == 0 || !(score > 0.0f)) {
@@ -74,17 +73,15 @@ class FtsTopK {
   }
 
  private:
-  static std::vector<FtsResult> make_storage(uint32_t limit) {
-    std::vector<FtsResult> v;
-    if (limit > 0) {
-      v.reserve(limit < 256u ? limit : 256u);
+  struct ResultHeap : std::priority_queue<FtsResult, std::vector<FtsResult>,
+                                          std::greater<FtsResult>> {
+    explicit ResultHeap(uint32_t limit) {
+      c.reserve(limit < 256u ? limit : 256u);
     }
-    return v;
-  }
+  };
+
   uint32_t limit_;
-  std::priority_queue<FtsResult, std::vector<FtsResult>,
-                      std::greater<FtsResult>>
-      heap_;
+  ResultHeap heap_;
 };
 
 /*! FTS query parameters passed to FtsColumnIndexer::search(). */
