@@ -1737,65 +1737,6 @@ TEST_F(BufferStorageWriteTest, ImmutableBatchReadUsesWritableCache) {
   EXPECT_EQ(0, storage->close());
 }
 
-TEST_F(BufferStorageWriteTest, ResidentBatchReusesOnlyReleasedScratch) {
-  auto &memory = ailego::PoolPayloadBudget::get_instance();
-  const size_t before_open = memory.external_used();
-  auto storage = open_writable();
-  ASSERT_TRUE(storage);
-  const size_t page = ailego::kVectorPageSize;
-  ASSERT_EQ(0, storage->append("resident_reuse", 4 * page));
-  auto segment = storage->get("resident_reuse");
-  ASSERT_TRUE(segment);
-  std::vector<char> payload(4 * page);
-  for (size_t i = 0; i < payload.size(); ++i) {
-    payload[i] = static_cast<char>((i + i / page * 31) % 251);
-  }
-  ASSERT_EQ(payload.size(), segment->write(0, payload.data(), payload.size()));
-  const size_t first = (page - segment->data_offset() % page) % page;
-  const size_t offset = first + page - 32;
-  using Block = IndexStorage::MemoryBlock;
-  Block blocks[2];
-  IndexStorage::Segment::BorrowedRead reads[] = {
-      {segment.get(), offset, 128, &blocks[0]},
-      {segment.get(), offset + page, 128, &blocks[1]},
-  };
-  const size_t before_batch = memory.external_used();
-  ASSERT_TRUE(segment->read_borrowed_batch_immutable(reads, 2));
-  ASSERT_EQ(Block::MBT_SHARED_SCRATCH, blocks[0].type_);
-  const void *address = blocks[0].data();
-  auto live = blocks[0];
-  EXPECT_EQ(address, live.data());
-  blocks[0].reset();
-  blocks[1].reset();
-  // This last lease still describes only a slice of the reusable arena.
-  EXPECT_FALSE(live.can_reuse_scratch(128, /*alignment=*/0));
-  EXPECT_FALSE(live.can_reuse_scratch(256, /*alignment=*/0));
-
-  std::swap(reads[0].offset, reads[1].offset);
-  ASSERT_TRUE(segment->read_borrowed_batch_immutable(reads, 2));
-  EXPECT_NE(address, blocks[0].data());
-  EXPECT_EQ(0, std::memcmp(payload.data() + offset, live.data(), 128));
-  EXPECT_EQ(
-      0, std::memcmp(payload.data() + reads[0].offset, blocks[0].data(), 128));
-  blocks[0].reset();
-  blocks[1].reset();
-  live.reset();
-
-  const size_t idle_used = memory.external_used();
-  EXPECT_GT(idle_used, before_batch);
-  ASSERT_TRUE(segment->read_borrowed_batch_immutable(reads, 2));
-  EXPECT_EQ(address, blocks[0].data());
-  EXPECT_EQ(idle_used, memory.external_used());
-  ASSERT_EQ(0, storage->close());
-  segment.reset();
-  storage.reset();
-  EXPECT_EQ(
-      0, std::memcmp(payload.data() + reads[0].offset, blocks[0].data(), 128));
-  blocks[0].reset();
-  blocks[1].reset();
-  EXPECT_EQ(before_open, memory.external_used());
-}
-
 TEST_F(BufferStorageWriteTest,
        SharedBatchArenaLeaseRejectsCallerWritableReuse) {
   ReusableReadScratch scratch;

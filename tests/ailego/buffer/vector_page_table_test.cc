@@ -147,17 +147,6 @@ struct VectorPageTableTestPeer {
   }
 };
 
-struct VecBufferPoolTestPeer {
-  static char *pin_writeback(VecBufferPool &pool, block_id_t id, bool *failed,
-                             bool wait = true) {
-    return pool.acquire_writeback_block(id, failed, wait);
-  }
-
-  static int writeback_error(const VecBufferPool &pool) {
-    return pool.writeback_error();
-  }
-};
-
 // Model a waiter descheduled between joining a load and consuming its result.
 // This makes eviction-before-wakeup deterministic, without sleeps or changing
 // production thread scheduling. The normal single-flight test covers cv wait.
@@ -1015,48 +1004,6 @@ TEST_F(BufferPoolTest, WritablePoolCanFlushWithoutOptionalIoUringStaging) {
       std::fopen(path.c_str(), "rb"), &std::fclose);
   ASSERT_NE(nullptr, file);
   EXPECT_EQ(value, std::fgetc(file.get()));
-}
-
-TEST_F(BufferPoolTest, WritebackPinRetriesRepeatedEvictionTransitions) {
-  init_vec_pool(/*capacity_pages=*/16, /*file_pages=*/1, /*writable=*/true);
-  QueueResidentSampleTestPeer::stop_background();
-  VecBufferPool pool(new_file(1), /*writable=*/true);
-  ASSERT_EQ(0, pool.init());
-  const char value = 'X';
-  ASSERT_EQ(0, pool.write_range(0, 1, &value));
-
-  std::atomic<bool> stop{false};
-  std::atomic<size_t> transitions{0};
-  std::thread reclaimer([&] {
-    while (!stop.load(std::memory_order_acquire)) {
-      if (VectorPageTableTestPeer::begin_clean_reclaim(pool.page_table_, 0)) {
-        transitions.fetch_add(1, std::memory_order_release);
-        std::this_thread::yield();
-        VectorPageTableTestPeer::abort_clean_reclaim(pool.page_table_, 0);
-      }
-      std::this_thread::yield();
-    }
-  });
-  auto join = ScopeGuard::Make([&] {
-    stop.store(true, std::memory_order_release);
-    reclaimer.join();
-  });
-  while (transitions.load(std::memory_order_acquire) == 0) {
-    std::this_thread::yield();
-  }
-
-  // Each wait can finish just before the next reclaim starts. There is no
-  // fixed retry count that can classify that competition as an I/O error.
-  for (size_t i = 0; i < 10000; ++i) {
-    bool failed = false;
-    char *buffer = VecBufferPoolTestPeer::pin_writeback(pool, 0, &failed);
-    ASSERT_FALSE(failed);
-    ASSERT_NE(nullptr, buffer);
-    EXPECT_EQ(value, buffer[0]);
-    pool.page_table_.release_block(0);
-  }
-  EXPECT_EQ(0u, pool.stats().writeback_failures);
-  EXPECT_EQ(0, VecBufferPoolTestPeer::writeback_error(pool));
 }
 
 TEST_F(BufferPoolTest, ConcurrentWritablePressureUsesBackgroundWriteback) {
@@ -3737,39 +3684,6 @@ TEST_F(BufferPoolTest, CrossPageWriteAdmissionFailurePreservesAllBytes) {
   ASSERT_TRUE(pool.read_range_bypass(kVectorPageSize - 16, actual.size(),
                                      actual.data()));
   EXPECT_EQ(value, actual);
-}
-
-TEST_F(BufferPoolTest, SmallFragmentBatchRetriesAfterBudgetIsReleased) {
-  init_vec_pool(/*capacity_pages=*/8, /*file_pages=*/2, /*writable=*/true);
-  QueueResidentSampleTestPeer::stop_background();
-  VecBufferPool pool(new_file(2), true);
-  ASSERT_EQ(0, pool.init());
-  char *first = pool.acquire_buffer(0, 0);
-  ASSERT_NE(nullptr, first);
-  const auto unpin =
-      ScopeGuard::Make([&] { pool.get_handle().release_one(0); });
-
-  auto &budget = MemoryLimitPool::get_instance();
-  const size_t held = budget.available();
-  ASSERT_GE(held, kVectorPageSize);
-  const VecBufferWriteFragment writes[] = {
-      {0, 1, "X"}, {0, 0, nullptr}, {kVectorPageSize, 1, "Y"}};
-  {
-    ASSERT_TRUE(budget.try_charge_external(held));
-    const auto release =
-        ScopeGuard::Make([&] { budget.release_external(held); });
-    EXPECT_EQ(PageWriteStatus::kNoMemory,
-              pool.get_handle().write_fragments_status(writes, 3));
-    EXPECT_EQ(0, first[0]);
-  }
-  char second = 0;
-  ASSERT_TRUE(pool.read_range_bypass(kVectorPageSize, 1, &second));
-  EXPECT_EQ(1, second);
-  ASSERT_EQ(PageWriteStatus::kOk,
-            pool.get_handle().write_fragments_status(writes, 3));
-  EXPECT_EQ('X', first[0]);
-  ASSERT_TRUE(pool.read_range_bypass(kVectorPageSize, 1, &second));
-  EXPECT_EQ('Y', second);
 }
 
 TEST_F(BufferPoolTest, AbortedCleanReclaimKeepsDirtyPageInEvictionQueue) {

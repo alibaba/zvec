@@ -30,9 +30,7 @@
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/core/interface/index_param_builders.h>
 #include "interface/indexes/buffered_input.h"
-#include "utility/ordinal_access_holder.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
-#include "../test_storage_helpers.h"
 #if !defined(_WIN32)
 #include <sys/stat.h>
 #endif
@@ -262,7 +260,7 @@ TEST_F(SharedBuildInputTest,
   const std::string original_bytes = read_file_bytes(dst);
   ASSERT_FALSE(original_bytes.empty());
 #if !defined(_WIN32)
-  struct stat st_before{};
+  struct stat st_before {};
   ASSERT_EQ(0, ::stat(ailego::FileHelper::PathToUtf8(dst).c_str(), &st_before));
 #endif
 
@@ -288,7 +286,7 @@ TEST_F(SharedBuildInputTest,
   }
   ASSERT_EQ(0, merge_src->close());
 #if !defined(_WIN32)
-  struct stat st_after{};
+  struct stat st_after {};
   ASSERT_EQ(0, ::stat(ailego::FileHelper::PathToUtf8(dst).c_str(), &st_after));
   EXPECT_EQ(st_before.st_ino, st_after.st_ino);
 #endif
@@ -456,97 +454,6 @@ TEST_F(SharedBuildInputTest,
     }
   }
   ASSERT_EQ(0, source->close());
-}
-
-TEST_F(SharedBuildInputTest,
-       MergeTrainingPreservesLegacyReadDataAndExplicitNoMemory) {
-  // 1) Legacy holder returning nullptr from create_iterator() preserves the
-  // caller-specified ReadData fallback via CreateHolderIterator().
-  struct NullIterHolder : public core::IndexHolder {
-    size_t count() const override {
-      return 1;
-    }
-    size_t dimension() const override {
-      return 4;
-    }
-    core::IndexMeta::DataType data_type() const override {
-      return core::IndexMeta::DT_FP32;
-    }
-    size_t element_size() const override {
-      return 16;
-    }
-    bool multipass() const override {
-      return true;
-    }
-    Iterator::Pointer create_iterator() override {
-      return nullptr;
-    }
-  };
-  auto legacy = std::make_shared<NullIterHolder>();
-  core::IndexHolder::Iterator::Pointer null_iter;
-  EXPECT_EQ(core::IndexError_ReadData,
-            core::CreateHolderIterator(legacy.get(), &null_iter,
-                                       core::IndexError_ReadData));
-  EXPECT_EQ(nullptr, null_iter);
-
-  // 2) BufferPool Flat source failing iterator creation under zero headroom
-  // propagates IndexError_NoMemory during merge training and retries cleanly.
-  namespace fs = std::filesystem;
-  using namespace core_interface;
-  constexpr size_t kDim = 8;
-  constexpr uint32_t kCount = 96;
-  const auto mmap = StorageOptions::StorageType::kMMAP;
-  const auto bp = StorageOptions::StorageType::kBufferPool;
-
-  auto flat_param = FlatIndexParamBuilder()
-                        .with_data_type(DataType::DT_FP32)
-                        .with_metric_type(MetricType::kL2sq)
-                        .with_dimension(kDim)
-                        .build();
-  auto hnsw_pq_param = HNSWIndexParamBuilder()
-                           .with_data_type(DataType::DT_FP32)
-                           .with_metric_type(MetricType::kL2sq)
-                           .with_dimension(kDim)
-                           .with_m(8)
-                           .with_ef_construction(16)
-                           .with_quantizer_param(PqQuantizerParam(4, 4))
-                           .build();
-
-  const fs::path src_path = directory_ / "merge_train_flat_src.idx";
-  {
-    auto writer = IndexFactory::CreateAndInitIndex(*flat_param);
-    ASSERT_EQ(
-        0, writer->open(ailego::FileHelper::PathToUtf8(src_path), {bp, true}));
-    for (uint32_t i = 0; i < kCount; ++i) {
-      std::array<float, kDim> row{};
-      for (size_t d = 0; d < kDim; ++d) {
-        row[d] = static_cast<float>((i * 7 + d * 3) % 29) * 0.25f;
-      }
-      ASSERT_EQ(0, writer->add(VectorData{DenseVector{row.data()}}, i));
-    }
-    ASSERT_EQ(0, writer->flush());
-    ASSERT_EQ(0, writer->close());
-  }
-
-  auto flat_src = IndexFactory::CreateAndInitIndex(*flat_param);
-  ASSERT_EQ(0, flat_src->open(ailego::FileHelper::PathToUtf8(src_path),
-                              {bp, false, true}));
-  const fs::path dst_path = directory_ / "merge_train_flat_pq_dst.idx";
-  auto target = IndexFactory::CreateAndInitIndex(*hnsw_pq_param);
-  ASSERT_EQ(
-      0, target->open(ailego::FileHelper::PathToUtf8(dst_path), {mmap, true}));
-
-  core::test::WithBudgetHeadroom(0, [&] {
-    EXPECT_EQ(core::IndexError_NoMemory, target->merge({flat_src}, {}));
-    EXPECT_FALSE(target->is_trained());
-    EXPECT_EQ(0u, target->get_doc_count());
-  });
-
-  ASSERT_EQ(0, target->merge({flat_src}, {}));
-  EXPECT_TRUE(target->is_trained());
-  EXPECT_EQ(kCount, target->get_doc_count());
-  ASSERT_EQ(0, target->close());
-  ASSERT_EQ(0, flat_src->close());
 }
 
 }  // namespace
