@@ -1,30 +1,25 @@
 // Linux, C++17. From the zvec repository root:
 //   cmake -S . -B build -DBUILD_CPP_EXAMPLES=ON -DCMAKE_BUILD_TYPE=Release
 //   cmake --build build --target cancel-optimize-example -j4
-//   ./build/bin/cancel-optimize-example cancel /tmp/zvec-cancel-demo
-//   ./build/bin/cancel-optimize-example close  /tmp/zvec-close-demo
-// Each run creates a fresh collection. Pass a row count as the last argument.
+//   ./build/bin/cancel-optimize-example /tmp/zvec-cancel-demo
+// Wait for the optimize prompt, then press Ctrl-C. Use a fresh path for each
+// run.
 #include <pthread.h>
 #include <signal.h>
-#include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
-#include <limits>
 #include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <vector>
 #include <zvec/db/collection.h>
 #include <zvec/db/config.h>
 
 using namespace zvec;
-using Clock = std::chrono::steady_clock;
 
 namespace {
 // The owning shared_ptr in main stays alive until the handler is removed.
@@ -70,19 +65,12 @@ void insert(Collection &coll, int first, int count) {
 }  // namespace
 
 int main(int argc, char **argv) try {
-  if (argc < 3 || argc > 4 ||
-      (std::string(argv[1]) != "cancel" && std::string(argv[1]) != "close")) {
-    std::cerr << "Usage: " << argv[0] << " cancel|close NEW_DB_PATH [rows]\n";
+  if (argc != 2 || std::filesystem::exists(argv[1])) {
+    std::cerr << "Usage: " << argv[0] << " NEW_DB_PATH\n";
     return 2;
   }
-  const bool cancel = std::string(argv[1]) == "cancel";
-  const std::string path = argv[2];
-  const int rows = argc == 4 ? std::stoi(argv[3]) : 100000;
-  if (rows < 1 || rows == std::numeric_limits<int>::max() ||
-      std::filesystem::exists(path)) {
-    throw std::runtime_error(
-        "Use a fresh database path and a positive row count below INT_MAX");
-  }
+  const std::string path = argv[1];
+  constexpr int rows = 100000;
   GlobalConfig::ConfigData config;
   config.optimize_thread_count = 1;
   check(GlobalConfig::Instance().initialize(config));
@@ -102,81 +90,51 @@ int main(int argc, char **argv) try {
       Collection::CreateAndOpen(path, schema, CollectionOptions{false, true});
   if (!created) throw std::runtime_error(created.error().message());
   auto coll = *created;
-  for (int i = 0; i < rows;) {
-    int count = std::min(1000, rows - i);
-    insert(*coll, i, count);
-    i += count;
-  }
+  constexpr int batch_size = 1000;
+  for (int i = 0; i < rows; i += batch_size) insert(*coll, i, batch_size);
   check(coll->flush());
 
+  // Keep the collection alive while the native signal handler can access it.
+  active.store(coll.get());
+  struct sigaction action = {};
   struct sigaction previous;
-  sigset_t saved_mask;
-  if (cancel) {
-    active.store(coll.get());
-    struct sigaction action = {};
-    action.sa_handler = on_sigint;
-    sigemptyset(&action.sa_mask);
-    if (sigaction(SIGINT, &action, &previous) != 0)
-      throw std::runtime_error("sigaction failed");
-    sigset_t interrupt;
-    sigemptyset(&interrupt);
-    sigaddset(&interrupt, SIGINT);
-    if (pthread_sigmask(SIG_UNBLOCK, &interrupt, &saved_mask) != 0)
-      throw std::runtime_error(
-          "Could not unblock SIGINT on the optimizing thread");
-  }
-  auto main_thread = pthread_self();
-  Clock::time_point request, close_return;
-  Status close_status;
-  int signal_error = 0;
-  std::cout << "Starting single-thread optimize on " << rows << " rows"
-            << std::endl;
-  std::thread control([&] {
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-    if (cancel) {
-      request = Clock::now();
-      signal_error = pthread_kill(main_thread, SIGINT);
-    } else {
-      std::cout << "Control thread entering close()" << std::endl;
-      request = Clock::now();
-      close_status = coll->close();
-      close_return = Clock::now();
-    }
-  });
-  auto status = coll->optimize(OptimizeOptions{1});
-  auto returned = Clock::now();
-  control.join();
-  if (cancel) {
-    active.store(nullptr);
-    if (pthread_sigmask(SIG_SETMASK, &saved_mask, nullptr) != 0 ||
-        sigaction(SIGINT, &previous, nullptr) != 0 || signal_error != 0)
-      throw std::runtime_error("SIGINT setup or delivery failed");
-  }
-  if (returned <= request)
-    throw std::runtime_error(
-        "Optimize finished before the request. Increase rows.");
-  using Millis = std::chrono::duration<double, std::milli>;
-  if (cancel) {
-    if (status.code() != StatusCode::CANCELLED)
-      throw std::runtime_error("Expected CANCELLED, got: " + status.message());
-    std::cout << "optimize returned CANCELLED after "
-              << Millis(returned - request).count() << " ms\n";
-    // Continue writing on the same handle after optimize unwinds.
-    insert(*coll, rows, 1);
-    check(coll->close());
-  } else {
-    check(status);
-    check(close_status);
-    std::cout << "optimize returned OK; close waited "
-              << Millis(close_return - request).count() << " ms\n";
-  }
+  action.sa_handler = on_sigint;
+  sigemptyset(&action.sa_mask);
+  if (sigaction(SIGINT, &action, &previous) != 0)
+    throw std::runtime_error("Could not install the SIGINT handler");
+  sigset_t interrupt, saved_mask;
+  sigemptyset(&interrupt);
+  sigaddset(&interrupt, SIGINT);
+  if (pthread_sigmask(SIG_UNBLOCK, &interrupt, &saved_mask) != 0)
+    throw std::runtime_error("Could not unblock SIGINT");
 
+  std::cout
+      << "Starting optimize with one worker. Press Ctrl-C during the build."
+      << std::endl;
+  auto status = coll->optimize(OptimizeOptions{1});
+  active.store(nullptr);
+  if (pthread_sigmask(SIG_SETMASK, &saved_mask, nullptr) != 0 ||
+      sigaction(SIGINT, &previous, nullptr) != 0)
+    throw std::runtime_error("Could not restore SIGINT settings");
+  if (status.ok()) {
+    std::cout
+        << "Optimize finished before cancellation. Rerun with a fresh path.\n";
+    check(coll->close());
+    return 2;
+  }
+  if (status.code() != StatusCode::CANCELLED)
+    throw std::runtime_error(status.message());
+
+  std::cout
+      << "optimize returned CANCELLED; continuing on the same collection\n";
+  insert(*coll, rows, 1);
+  check(coll->close());
   auto reopened = Collection::Open(path, CollectionOptions{true, true});
   if (!reopened) throw std::runtime_error(reopened.error().message());
   auto stats = (*reopened)->stats().value();
-  int expected = rows + (cancel ? 1 : 0);
+  constexpr int expected = rows + 1;
   if (stats.doc_count != static_cast<uint64_t>(expected) ||
-      stats.index_completeness.at("vec") != (cancel ? 0.0 : 1.0))
+      stats.index_completeness.at("vec") != 0.0)
     throw std::runtime_error(
         "Unexpected reopened row count or index completeness");
   for (int id : {0, rows / 2, rows - 1, expected - 1}) {
