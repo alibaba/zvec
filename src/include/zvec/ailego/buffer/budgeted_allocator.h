@@ -1,6 +1,7 @@
 // Copyright 2025-present the zvec project
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <chrono>
 #include <limits>
 #include <memory>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
@@ -70,7 +71,8 @@ class BudgetedAllocator {
 
  protected:
   T *allocate_with_policy(size_t n,
-                          MemoryLimitPool::PendingAllocation::Kind kind) {
+                          MemoryLimitPool::PendingAllocation::Kind kind,
+                          std::chrono::milliseconds wait = {}) {
     if (n > max_size()) throw std::bad_alloc();
     // Count T slots even when T itself is a pointer.
     // NOLINTNEXTLINE(bugprone-sizeof-expression)
@@ -79,12 +81,73 @@ class BudgetedAllocator {
     const size_t charge = pool.capacity() ? bytes : 0;
     using Pending = MemoryLimitPool::PendingAllocation;
     Pending pending(pool, kind);
-    if (!pending.reserve(charge)) throw std::bad_alloc();
+    if (!pending.reserve(charge) &&
+        !(wait.count() != 0 && pool.wait_for_available(charge, wait) &&
+          pending.reserve(charge))) {
+      throw std::bad_alloc();
+    }
     void *raw = ::operator new(bytes, std::align_val_t{alignof(Header)});
     const auto creation = pending.commit();
     auto *header = new (raw) Header{charge, creation};
     return reinterpret_cast<T *>(header + 1);
   }
+  T *allocate_unbudgeted(size_t n) {
+    if (n > max_size()) throw std::bad_alloc();
+    // NOLINTNEXTLINE(bugprone-sizeof-expression)
+    const size_t bytes = sizeof(Header) + n * sizeof(T);
+    void *raw = ::operator new(bytes, std::align_val_t{alignof(Header)});
+    auto *header = new (raw) Header{0, {}};
+    return reinterpret_cast<T *>(header + 1);
+  }
+};
+
+// Allocator that charges MemoryLimitPool only when enabled (e.g. BufferPool
+// build paths) and falls back to plain heap allocation when disabled (MMAP).
+template <typename T>
+class ConditionalBudgetedAllocator : public BudgetedAllocator<T> {
+ public:
+  using is_always_equal = std::false_type;
+  using propagate_on_container_copy_assignment = std::true_type;
+  using propagate_on_container_move_assignment = std::true_type;
+  using propagate_on_container_swap = std::true_type;
+
+  template <typename U>
+  // The allocator protocol requires this exact spelling.
+  // NOLINTNEXTLINE(readability-identifier-naming)
+  struct rebind {
+    using other = ConditionalBudgetedAllocator<U>;
+  };
+
+  explicit ConditionalBudgetedAllocator(bool enabled = true) noexcept
+      : enabled_(enabled) {}
+  template <typename U>
+  ConditionalBudgetedAllocator(
+      const ConditionalBudgetedAllocator<U> &other) noexcept
+      : enabled_(other.enabled()) {}
+
+  bool enabled() const noexcept {
+    return enabled_;
+  }
+
+  T *allocate(size_t n) {
+    if (!enabled_) {
+      return this->allocate_unbudgeted(n);
+    }
+    return this->allocate_with_policy(
+        n, MemoryLimitPool::PendingAllocation::Kind::kWorkspace);
+  }
+
+  template <typename U>
+  bool operator==(const ConditionalBudgetedAllocator<U> &other) const noexcept {
+    return enabled_ == other.enabled();
+  }
+  template <typename U>
+  bool operator!=(const ConditionalBudgetedAllocator<U> &other) const noexcept {
+    return enabled_ != other.enabled();
+  }
+
+ private:
+  bool enabled_{true};
 };
 
 // Used when a synchronous path can proceed with already admitted buffers.

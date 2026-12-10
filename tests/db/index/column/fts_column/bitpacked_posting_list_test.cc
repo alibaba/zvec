@@ -22,6 +22,7 @@
 #include <vector>
 #include <gtest/gtest.h>
 #include "db/index/column/fts_column/bm25_scorer.h"
+#include "db/index/column/fts_column/posting/bitpacked_simd_dispatch.h"
 #include "db/index/column/fts_column/posting/bitpacked_simd_neon.h"
 #include "db/index/column/fts_column/posting/bitpacked_simd_scalar.h"
 #if defined(__SSE4_1__)
@@ -217,6 +218,17 @@ TEST_P(BitPackingTest, ScalarLayoutMatchesSimd) {
   }
 }
 #endif  // defined(__SSE4_1__)
+
+#if defined(__APPLE__) && defined(__aarch64__)
+TEST(BitPackedPostingListTest, AppleArm64DispatchesToNeon) {
+  const auto &dispatch = simd::get_dispatch();
+  EXPECT_EQ(dispatch.max_128, &simd::neon_max_128);
+  EXPECT_EQ(dispatch.pack_uint32_128, &simd::neon_pack_uint32_128);
+  EXPECT_EQ(dispatch.unpack_uint32_128, &simd::neon_unpack_uint32_128);
+  EXPECT_EQ(dispatch.prefix_sum_128, &simd::neon_prefix_sum_128);
+  EXPECT_EQ(dispatch.find_first_ge, &simd::neon_find_first_ge);
+}
+#endif
 
 #if defined(ZVEC_FTS_NEON)
 TEST_P(BitPackingTest, NeonAndScalarShareUnalignedWireLayout) {

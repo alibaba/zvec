@@ -1405,6 +1405,8 @@ class BufferStorage : public IndexStorage {
   int open_with_options(const std::string &path,
                         const OpenOptions &options) override try {
     BufferStorage candidate;
+    candidate.temporary_ = temporary_;
+    candidate.temporary_parent_fd_ = temporary_parent_fd_;
     candidate.segment_meta_capacity_ = segment_meta_capacity_;
     AllShardsExclusiveLatch latch(mapping_shards_);
     if (has_prepared_writes()) return IndexError_Runtime;
@@ -1415,7 +1417,7 @@ class BufferStorage : public IndexStorage {
     ailego::File::Identity created_file;
     bool published = false;
     AILEGO_DEFER([&] {
-      if (created_file.valid && !published) {
+      if (!temporary_ && created_file.valid && !published) {
         candidate.close_index(/*force=*/true);
         if (!ailego::File::DeleteIfSame(path, created_file)) {
           LOG_ERROR("Failed to remove incomplete index file %s", path.c_str());
@@ -1543,7 +1545,11 @@ class BufferStorage : public IndexStorage {
   int open_unpublished(const std::string &path, const OpenOptions &options,
                        ailego::File::Identity *created_file) {
     const bool writable = !options.read_only;
-    if (!ailego::File::IsExist(path) && options.create_if_missing) {
+    if (temporary_) {
+      // The scratch owner holds an exclusive directory and removes its file.
+      const int ret = init_index(path, created_file);
+      if (ret != 0) return ret;
+    } else if (!ailego::File::IsExist(path) && options.create_if_missing) {
       ailego::File::Identity private_identity;
       if (ailego::StagedPath::supported()) {
         staged_file_ = std::make_unique<ailego::StagedPath>();
@@ -1567,8 +1573,19 @@ class BufferStorage : public IndexStorage {
 
     const auto &io_path = staged_file_ ? staged_file_->path() : path;
     ailego::File locked_file;
-    if (writable && !locked_file.open(io_path.c_str(), false, false)) {
-      return IndexError_OpenFile;
+    bool locked_open = false;
+    if (writable) {
+#if !defined(_WIN32)
+      locked_open = temporary_parent_fd_ >= 0
+                        ? locked_file.open_at(temporary_parent_fd_,
+                                              io_path.c_str(), false, false)
+                        : locked_file.open(io_path.c_str(), false, false);
+#else
+      locked_open = locked_file.open(io_path.c_str(), false, false);
+#endif
+      if (!locked_open) {
+        return IndexError_OpenFile;
+      }
     }
     IndexFileWriteLock file_lock(locked_file.native_handle());
     if (writable) {
@@ -1577,7 +1594,8 @@ class BufferStorage : public IndexStorage {
     }
     try {
       auto candidate_pool = std::make_shared<ailego::VecBufferPool>(
-          io_path, writable, staged_file_ != nullptr);
+          io_path, writable, staged_file_ != nullptr, temporary_parent_fd_);
+      if (temporary_) candidate_pool->discard_on_close();
       const auto identity = FileIdentity(candidate_pool->file_descriptor());
       if ((created_file->valid && !(identity == *created_file)) ||
           (writable && !(identity == locked_file.identity()))) {
@@ -1904,6 +1922,15 @@ class BufferStorage : public IndexStorage {
     return this->close_index();
   }
 
+ private:
+  int open_temporary(const std::string &path, int parent_fd = -1) override {
+    temporary_ = true;
+    temporary_parent_fd_ = parent_fd;
+    AILEGO_DEFER([&] { temporary_parent_fd_ = -1; });
+    return open(path, true);
+  }
+
+ public:
   //! Append a segment into storage
   int append(const std::string &id, size_t size) override {
     return this->append_segment(id, size);
@@ -1973,7 +2000,16 @@ class BufferStorage : public IndexStorage {
   int init_index(const std::string &path,
                  ailego::File::Identity *created_file) {
     IndexMapping mapping;
-    int ret = mapping.create_exclusive(path, segment_meta_capacity_);
+    int ret = 0;
+#if !defined(_WIN32)
+    if (temporary_parent_fd_ >= 0) {
+      ret = mapping.create_exclusive_at(temporary_parent_fd_, path,
+                                        segment_meta_capacity_);
+    } else
+#endif
+    {
+      ret = mapping.create_exclusive(path, segment_meta_capacity_);
+    }
     if (ret != 0) {
       LOG_ERROR(
           "BufferStorage failed to create index file: path[%s], errno[%d]",
@@ -2190,7 +2226,7 @@ class BufferStorage : public IndexStorage {
       accepted_checkpoint_requests =
           std::exchange(accept_checkpoint_requests_, false);
     }
-    const int status = flush_pending ? flush_index_locked() : 0;
+    const int status = flush_pending && !temporary_ ? flush_index_locked() : 0;
     std::lock_guard<std::mutex> lock(checkpoint_mutex_);
     if (status != 0 && !discard) {
       accept_checkpoint_requests_ = accepted_checkpoint_requests;
@@ -2721,6 +2757,8 @@ class BufferStorage : public IndexStorage {
 
   ailego::VecBufferPool::Pointer buffer_pool_{nullptr};
   bool cache_enabled_{false};
+  bool temporary_{false};
+  int temporary_parent_fd_{-1};
   ailego::VecBufferPoolHandle::Pointer buffer_pool_handle_{nullptr};
 
   // Segment metadata capacity written by init_index().
