@@ -38,9 +38,13 @@ if(ANDROID OR IOS)
 
     add_library(zvec-core-lib INTERFACE)
     target_link_libraries(zvec-core-lib INTERFACE zvec::core_static)
-elseif(TARGET zvec_shared AND TARGET zvec_core_shared)
+elseif(TARGET zvec_shared)
     # An in-tree desktop build can link targets directly; the shared-library
-    # files do not need to exist yet during CMake configuration.
+    # files do not need to exist yet during CMake configuration.  This branch
+    # must not also require zvec_core_shared: all three wrappers below link
+    # zvec_shared alone, and that target does not exist in a build configured
+    # with -DBUILD_ZVEC_CORE_SHARED=OFF, which used to drop a valid in-tree
+    # configuration into the filesystem-discovery branch below.
     #
     # All three examples link the all-in-one library.  libzvec whole-archives
     # every component and its export whitelist is generated at the full engine

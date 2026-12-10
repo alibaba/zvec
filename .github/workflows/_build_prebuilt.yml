@@ -265,9 +265,10 @@ jobs:
       # The released package is two shared libraries wide: libzvec serves the
       # published C++ API and libzvec_c_api serves the C one.  The engine
       # components are still built -- both all-in-one libraries whole-archive
-      # them -- but are packaged neither as shared libraries nor as archives,
-      # so assert that on the trees themselves rather than trusting the install
-      # rules.
+      # them -- but ship as neither shared libraries nor archives of their own;
+      # their objects reach the installed libzvec.a only through the merge in
+      # src/CMakeLists.txt.  Assert that on the trees themselves rather than
+      # trusting the install rules.
       - name: Verify packaged artifact set
         shell: bash
         run: |
@@ -298,14 +299,43 @@ jobs:
           # exits 2 on a missing operand, and with pipefail that fails the step
           # before the presence check below can report anything useful.
           case '${{ runner.os }}' in
-            Windows) DB_ARCHIVE="$ZVEC_INSTALL_DIR/lib/zvec.lib" ;;
-            *)       DB_ARCHIVE="$ZVEC_INSTALL_DIR/lib/libzvec.a" ;;
+            Windows) MERGED_ARCHIVE="$ZVEC_INSTALL_DIR/lib/zvec.lib" ;;
+            *)       MERGED_ARCHIVE="$ZVEC_INSTALL_DIR/lib/libzvec.a" ;;
           esac
-          if [ ! -f "$DB_ARCHIVE" ]; then
-            echo "::error::the db-layer archive must still be installed"
+          if [ ! -f "$MERGED_ARCHIVE" ]; then
+            echo "::error::the merged static archive must still be installed"
             exit 1
           fi
-          echo "engine artifacts absent, db-layer archive present: $(basename "$DB_ARCHIVE")"
+          # Present is not enough.  libzvec.a is merged from the db layer and
+          # the three engine components; a db-only archive would look identical
+          # here while leaving its zvec::core / zvec::ailego / zvec::turbo
+          # references unresolvable, because the engine archives are not
+          # installed and the third-party libraries define none of zvec's own
+          # symbols.  Presence of a few inline engine symbols does not prove the
+          # merge happened either, so compare what the archive references
+          # against what it defines: every engine symbol it needs must be one it
+          # supplies.  Windows is skipped -- dumpbin is not on PATH in this job.
+          if [ '${{ runner.os }}' != Windows ]; then
+            ENGINE_RE='_ZN4zvec(4core|6ailego|5turbo)'
+            nm -u "$MERGED_ARCHIVE" 2>/dev/null \
+              | { grep -oE "_?${ENGINE_RE}[A-Za-z0-9_]*" || true; } \
+              | sort -u > "$RUNNER_TEMP/engine_undefined.txt"
+            nm -gU "$MERGED_ARCHIVE" 2>/dev/null \
+              | { grep -oE "_?${ENGINE_RE}[A-Za-z0-9_]*" || true; } \
+              | sort -u > "$RUNNER_TEMP/engine_defined.txt"
+            if [ ! -s "$RUNNER_TEMP/engine_defined.txt" ]; then
+              echo "::error::libzvec.a defines no engine symbols; the merge produced a db-only archive"
+              exit 1
+            fi
+            UNRESOLVED=$(comm -23 "$RUNNER_TEMP/engine_undefined.txt" "$RUNNER_TEMP/engine_defined.txt")
+            if [ -n "$UNRESOLVED" ]; then
+              echo "::error::libzvec.a references engine symbols it does not define; the engine objects were not merged into it"
+              echo "$UNRESOLVED" | head -5
+              exit 1
+            fi
+            echo "merged archive defines all $(wc -l < "$RUNNER_TEMP/engine_undefined.txt" | tr -d ' ') engine symbols it references"
+          fi
+          echo "engine artifacts absent, merged archive present: $(basename "$MERGED_ARCHIVE")"
 
           # No engine header directory either.  The stable closure reaches none
           # of them (scripts/check_public_headers.py rule 6), so the package must

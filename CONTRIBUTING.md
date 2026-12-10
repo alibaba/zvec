@@ -107,13 +107,16 @@ See
 budget in check).
 
 A released package carries two shared libraries, `libzvec` and `libzvec_c_api`,
-18 headers and `libzvec.a`. `libzvec` whole-archives every component and exports
-the engine API too, so the standalone `libzvec_core` / `libzvec_ailego` — and
-their archives — are built but never packaged. The invariant is that the install
-tree never carries an engine artifact whose headers are absent: an installed
-library that cannot be called is worse than no library. Both halves are asserted
-on every staged package, in `.github/cmake/sdk-smoke/CMakeLists.txt` and in the
-prebuilt workflow.
+18 headers and `libzvec.a`. That archive is *merged* from the db layer and the
+three engine components (`zvec_add_merged_static_archive` in
+`src/CMakeLists.txt`), so a static consumer resolves every zvec symbol from one
+file and only has to supply the third-party libraries. `libzvec` whole-archives
+every component and exports the engine API too, so the standalone
+`libzvec_core` / `libzvec_ailego` — and their archives — are built but never
+packaged. The invariant is that the install tree never carries an engine
+artifact whose headers are absent: an installed library that cannot be called is
+worse than no library. Both halves are asserted on every staged package, in
+`.github/cmake/sdk-smoke/CMakeLists.txt` and in the prebuilt workflow.
 
 The rules are enforced by `scripts/check_public_headers.py`, which runs in
 pre-commit and in the Lint workflow:

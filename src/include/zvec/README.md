@@ -21,7 +21,7 @@ engine internals. CMake installs one set out of it.
   `zvec/detail/**` headers they reach — and nothing else. A package carries no
   `zvec/core/**`, `zvec/ailego/**` or `zvec/turbo/**` at all.
 
-- **Never installed** — the remaining 80 headers: `zvec/core/**`,
+- **Never installed** — the remaining 88 headers: `zvec/core/**`,
   `zvec/ailego/**` and `zvec/turbo/**`. There is no switch that adds them, and
   no released package has ever carried them. They are still public to anyone
   building zvec from source, where they sit right here in the source tree; see
@@ -52,16 +52,21 @@ shipping them too would publish two ways to call one implementation and twice
 the ABI to keep compatible. If you linked `-lzvec_core` or `-lzvec_ailego`, link
 `-lzvec` instead: same symbols, one library.
 
-`libzvec.a` installs, since `zvec/db/**` does. It is the db-layer archive rather
-than a self-contained one: it holds zvec's own objects and expects the
-third-party dependencies (rocksdb, arrow, protobuf, ...) to be supplied by the
-build tree, so it serves in-tree and source-tree consumers. The prebuilt package
-strips every `lib/*.a` at staging time and ships shared libraries only.
+`libzvec.a` installs, since `zvec/db/**` does. It is *merged* from all four
+components — the db layer plus `zvec_core`, `zvec_ailego` and `zvec_turbo` —
+because the engine archives are not installed and the third-party libraries
+define none of zvec's own symbols, so a db-only archive would leave every engine
+reference in it unresolvable. It is still not self-contained: it holds zvec's own
+objects and expects the third-party dependencies (rocksdb, arrow, protobuf, ...)
+to be supplied by the consumer's build, so it serves in-tree and source-tree
+consumers. The prebuilt package strips every `lib/*.a` at staging time and ships
+shared libraries only.
 `libzvec_core.a`, `libzvec_ailego.a` and `libzvec_turbo.a` are not installed at
 all: an archive whose declaring headers are not installed is a library that
-cannot be called. The mobile SDK targets `zvec::static`, `zvec::core_static` and
-`zvec::ailego_static` are build-tree only and read headers from this directory
-rather than from an install tree, so they are unaffected.
+cannot be called, and their objects already ship inside `libzvec.a`. The mobile
+SDK targets `zvec::static`, `zvec::core_static` and `zvec::ailego_static` are
+build-tree only and read headers from this directory rather than from an install
+tree, so they are unaffected.
 
 ## Stable public API
 

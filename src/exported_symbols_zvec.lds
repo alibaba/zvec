@@ -1,7 +1,7 @@
 /* GENERATED -- do not edit by hand.
    python3 scripts/generate_export_whitelist.py --write
    Surface: engine -- 106 public headers,
-   428 entity prefixes, 5564 patterns.
+   421 entity prefixes, 5473 patterns.
    Rationale and variant legend: src/exported_symbols_zvec.txt. */
 {
   global:
@@ -68,7 +68,6 @@
     _ZGVN4zvec14core_interface20HNSWRabitqQueryParam*;
     _ZGVN4zvec14core_interface20IVFIndexParamBuilder*;
     _ZGVN4zvec14core_interface20IVFQueryParamBuilder*;
-    _ZGVN4zvec14core_interface20RabitqQuantizerParam*;
     _ZGVN4zvec14core_interface20kDefaultHnswEfSearch*;
     _ZGVN4zvec14core_interface20kDefaultIvfNumProbes*;
     _ZGVN4zvec14core_interface21BaseIndexParamBuilder*;
@@ -86,7 +85,6 @@
     _ZGVN4zvec14core_interface24kDefaultDiskAnnMaxDegree*;
     _ZGVN4zvec14core_interface24kDefaultIvfNumIterations*;
     _ZGVN4zvec14core_interface24kDefaultOpqNumIterations*;
-    _ZGVN4zvec14core_interface25IsValidRabitqClusterCount*;
     _ZGVN4zvec14core_interface25kDefaultHnswNeighborCount*;
     _ZGVN4zvec14core_interface25kDefaultHnswPrefetchLines*;
     _ZGVN4zvec14core_interface25kDefaultIvfRabitqNumLists*;
@@ -160,6 +158,7 @@
     _ZGVN4zvec25MAX_DOC_COUNT_PER_SEGMENT*;
     _ZGVN4zvec28MakeDefaultVectorIndexParams*;
     _ZGVN4zvec33MakeDefaultQuantVectorIndexParams*;
+    _ZGVN4zvec39MAX_DOC_COUNT_PER_SEGMENT_MAX_THRESHOLD*;
     _ZGVN4zvec39MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD*;
     _ZGVN4zvec3Doc*;
     _ZGVN4zvec4core10IndexError*;
@@ -202,6 +201,7 @@
     _ZGVN4zvec4core14IndexQueryMeta*;
     _ZGVN4zvec4core14VectorIterator*;
     _ZGVN4zvec4core15ContiguousBatch*;
+    _ZGVN4zvec4core15IndexError_Busy*;
     _ZGVN4zvec4core15IndexError_Cast*;
     _ZGVN4zvec4core15IndexError_Type*;
     _ZGVN4zvec4core15IndexSparseFlow*;
@@ -307,7 +307,6 @@
     _ZGVN4zvec5turbo16get_convert_func*;
     _ZGVN4zvec5turbo17get_distance_func*;
     _ZGVN4zvec5turbo18kErrNotImplemented*;
-    _ZGVN4zvec5turbo19batch_topk_internal3Ops*;
     _ZGVN4zvec5turbo19batch_topk_internal6Engine*;
     _ZGVN4zvec5turbo19get_rotator_kernels*;
     _ZGVN4zvec5turbo19kErrInvalidArgument*;
@@ -320,7 +319,6 @@
     _ZGVN4zvec5turbo31get_uniform_uint4_quantize_func*;
     _ZGVN4zvec5turbo42get_interleaved_many_to_many_distance_func*;
     _ZGVN4zvec5turbo9BatchTopK*;
-    _ZGVN4zvec5turbo9Quantizer*;
     _ZGVN4zvec6Status*;
     _ZGVN4zvec6ailego10FileHelper*;
     _ZGVN4zvec6ailego10JsonDumper*;
@@ -419,14 +417,9 @@
     _ZGVN4zvec6ailegone*;
     _ZGVN4zvec6detail13append_status*;
     _ZGVN4zvec6detail13concat_status*;
-    _ZGVN4zvec6detail17FtsPipelineHelper*;
-    _ZGVN4zvec6detail17HnswRabitqRuntime*;
-    _ZGVN4zvec6detail23HnswRabitqRuntimeAccess*;
     _ZGVN4zvec6detail23append_status_formatted*;
     _ZGVN4zvec6detail23kStatusFormatBufferSize*;
-    _ZGVN4zvec6detail8FtsState*;
     _ZGVN4zvec8SubQuery*;
-    _ZGVN4zvec8internal9DocAccess*;
     _ZGVN4zvec8reranker14CallbackParams*;
     _ZGVN4zvec8reranker14WeightedParams*;
     _ZGVN4zvec8reranker6rerank*;
@@ -496,7 +489,6 @@
     _ZGVZN4zvec14core_interface20HNSWRabitqQueryParam*;
     _ZGVZN4zvec14core_interface20IVFIndexParamBuilder*;
     _ZGVZN4zvec14core_interface20IVFQueryParamBuilder*;
-    _ZGVZN4zvec14core_interface20RabitqQuantizerParam*;
     _ZGVZN4zvec14core_interface20kDefaultHnswEfSearch*;
     _ZGVZN4zvec14core_interface20kDefaultIvfNumProbes*;
     _ZGVZN4zvec14core_interface21BaseIndexParamBuilder*;
@@ -514,7 +506,6 @@
     _ZGVZN4zvec14core_interface24kDefaultDiskAnnMaxDegree*;
     _ZGVZN4zvec14core_interface24kDefaultIvfNumIterations*;
     _ZGVZN4zvec14core_interface24kDefaultOpqNumIterations*;
-    _ZGVZN4zvec14core_interface25IsValidRabitqClusterCount*;
     _ZGVZN4zvec14core_interface25kDefaultHnswNeighborCount*;
     _ZGVZN4zvec14core_interface25kDefaultHnswPrefetchLines*;
     _ZGVZN4zvec14core_interface25kDefaultIvfRabitqNumLists*;
@@ -588,6 +579,7 @@
     _ZGVZN4zvec25MAX_DOC_COUNT_PER_SEGMENT*;
     _ZGVZN4zvec28MakeDefaultVectorIndexParams*;
     _ZGVZN4zvec33MakeDefaultQuantVectorIndexParams*;
+    _ZGVZN4zvec39MAX_DOC_COUNT_PER_SEGMENT_MAX_THRESHOLD*;
     _ZGVZN4zvec39MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD*;
     _ZGVZN4zvec3Doc*;
     _ZGVZN4zvec4core10IndexError*;
@@ -630,6 +622,7 @@
     _ZGVZN4zvec4core14IndexQueryMeta*;
     _ZGVZN4zvec4core14VectorIterator*;
     _ZGVZN4zvec4core15ContiguousBatch*;
+    _ZGVZN4zvec4core15IndexError_Busy*;
     _ZGVZN4zvec4core15IndexError_Cast*;
     _ZGVZN4zvec4core15IndexError_Type*;
     _ZGVZN4zvec4core15IndexSparseFlow*;
@@ -735,7 +728,6 @@
     _ZGVZN4zvec5turbo16get_convert_func*;
     _ZGVZN4zvec5turbo17get_distance_func*;
     _ZGVZN4zvec5turbo18kErrNotImplemented*;
-    _ZGVZN4zvec5turbo19batch_topk_internal3Ops*;
     _ZGVZN4zvec5turbo19batch_topk_internal6Engine*;
     _ZGVZN4zvec5turbo19get_rotator_kernels*;
     _ZGVZN4zvec5turbo19kErrInvalidArgument*;
@@ -748,7 +740,6 @@
     _ZGVZN4zvec5turbo31get_uniform_uint4_quantize_func*;
     _ZGVZN4zvec5turbo42get_interleaved_many_to_many_distance_func*;
     _ZGVZN4zvec5turbo9BatchTopK*;
-    _ZGVZN4zvec5turbo9Quantizer*;
     _ZGVZN4zvec6Status*;
     _ZGVZN4zvec6ailego10FileHelper*;
     _ZGVZN4zvec6ailego10JsonDumper*;
@@ -847,14 +838,9 @@
     _ZGVZN4zvec6ailegone*;
     _ZGVZN4zvec6detail13append_status*;
     _ZGVZN4zvec6detail13concat_status*;
-    _ZGVZN4zvec6detail17FtsPipelineHelper*;
-    _ZGVZN4zvec6detail17HnswRabitqRuntime*;
-    _ZGVZN4zvec6detail23HnswRabitqRuntimeAccess*;
     _ZGVZN4zvec6detail23append_status_formatted*;
     _ZGVZN4zvec6detail23kStatusFormatBufferSize*;
-    _ZGVZN4zvec6detail8FtsState*;
     _ZGVZN4zvec8SubQuery*;
-    _ZGVZN4zvec8internal9DocAccess*;
     _ZGVZN4zvec8reranker14CallbackParams*;
     _ZGVZN4zvec8reranker14WeightedParams*;
     _ZGVZN4zvec8reranker6rerank*;
@@ -924,7 +910,6 @@
     _ZGVZNK4zvec14core_interface20HNSWRabitqQueryParam*;
     _ZGVZNK4zvec14core_interface20IVFIndexParamBuilder*;
     _ZGVZNK4zvec14core_interface20IVFQueryParamBuilder*;
-    _ZGVZNK4zvec14core_interface20RabitqQuantizerParam*;
     _ZGVZNK4zvec14core_interface20kDefaultHnswEfSearch*;
     _ZGVZNK4zvec14core_interface20kDefaultIvfNumProbes*;
     _ZGVZNK4zvec14core_interface21BaseIndexParamBuilder*;
@@ -942,7 +927,6 @@
     _ZGVZNK4zvec14core_interface24kDefaultDiskAnnMaxDegree*;
     _ZGVZNK4zvec14core_interface24kDefaultIvfNumIterations*;
     _ZGVZNK4zvec14core_interface24kDefaultOpqNumIterations*;
-    _ZGVZNK4zvec14core_interface25IsValidRabitqClusterCount*;
     _ZGVZNK4zvec14core_interface25kDefaultHnswNeighborCount*;
     _ZGVZNK4zvec14core_interface25kDefaultHnswPrefetchLines*;
     _ZGVZNK4zvec14core_interface25kDefaultIvfRabitqNumLists*;
@@ -1016,6 +1000,7 @@
     _ZGVZNK4zvec25MAX_DOC_COUNT_PER_SEGMENT*;
     _ZGVZNK4zvec28MakeDefaultVectorIndexParams*;
     _ZGVZNK4zvec33MakeDefaultQuantVectorIndexParams*;
+    _ZGVZNK4zvec39MAX_DOC_COUNT_PER_SEGMENT_MAX_THRESHOLD*;
     _ZGVZNK4zvec39MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD*;
     _ZGVZNK4zvec3Doc*;
     _ZGVZNK4zvec4core10IndexError*;
@@ -1058,6 +1043,7 @@
     _ZGVZNK4zvec4core14IndexQueryMeta*;
     _ZGVZNK4zvec4core14VectorIterator*;
     _ZGVZNK4zvec4core15ContiguousBatch*;
+    _ZGVZNK4zvec4core15IndexError_Busy*;
     _ZGVZNK4zvec4core15IndexError_Cast*;
     _ZGVZNK4zvec4core15IndexError_Type*;
     _ZGVZNK4zvec4core15IndexSparseFlow*;
@@ -1163,7 +1149,6 @@
     _ZGVZNK4zvec5turbo16get_convert_func*;
     _ZGVZNK4zvec5turbo17get_distance_func*;
     _ZGVZNK4zvec5turbo18kErrNotImplemented*;
-    _ZGVZNK4zvec5turbo19batch_topk_internal3Ops*;
     _ZGVZNK4zvec5turbo19batch_topk_internal6Engine*;
     _ZGVZNK4zvec5turbo19get_rotator_kernels*;
     _ZGVZNK4zvec5turbo19kErrInvalidArgument*;
@@ -1176,7 +1161,6 @@
     _ZGVZNK4zvec5turbo31get_uniform_uint4_quantize_func*;
     _ZGVZNK4zvec5turbo42get_interleaved_many_to_many_distance_func*;
     _ZGVZNK4zvec5turbo9BatchTopK*;
-    _ZGVZNK4zvec5turbo9Quantizer*;
     _ZGVZNK4zvec6Status*;
     _ZGVZNK4zvec6ailego10FileHelper*;
     _ZGVZNK4zvec6ailego10JsonDumper*;
@@ -1275,14 +1259,9 @@
     _ZGVZNK4zvec6ailegone*;
     _ZGVZNK4zvec6detail13append_status*;
     _ZGVZNK4zvec6detail13concat_status*;
-    _ZGVZNK4zvec6detail17FtsPipelineHelper*;
-    _ZGVZNK4zvec6detail17HnswRabitqRuntime*;
-    _ZGVZNK4zvec6detail23HnswRabitqRuntimeAccess*;
     _ZGVZNK4zvec6detail23append_status_formatted*;
     _ZGVZNK4zvec6detail23kStatusFormatBufferSize*;
-    _ZGVZNK4zvec6detail8FtsState*;
     _ZGVZNK4zvec8SubQuery*;
-    _ZGVZNK4zvec8internal9DocAccess*;
     _ZGVZNK4zvec8reranker14CallbackParams*;
     _ZGVZNK4zvec8reranker14WeightedParams*;
     _ZGVZNK4zvec8reranker6rerank*;
@@ -1352,7 +1331,6 @@
     _ZN4zvec14core_interface20HNSWRabitqQueryParam*;
     _ZN4zvec14core_interface20IVFIndexParamBuilder*;
     _ZN4zvec14core_interface20IVFQueryParamBuilder*;
-    _ZN4zvec14core_interface20RabitqQuantizerParam*;
     _ZN4zvec14core_interface20kDefaultHnswEfSearch*;
     _ZN4zvec14core_interface20kDefaultIvfNumProbes*;
     _ZN4zvec14core_interface21BaseIndexParamBuilder*;
@@ -1370,7 +1348,6 @@
     _ZN4zvec14core_interface24kDefaultDiskAnnMaxDegree*;
     _ZN4zvec14core_interface24kDefaultIvfNumIterations*;
     _ZN4zvec14core_interface24kDefaultOpqNumIterations*;
-    _ZN4zvec14core_interface25IsValidRabitqClusterCount*;
     _ZN4zvec14core_interface25kDefaultHnswNeighborCount*;
     _ZN4zvec14core_interface25kDefaultHnswPrefetchLines*;
     _ZN4zvec14core_interface25kDefaultIvfRabitqNumLists*;
@@ -1444,6 +1421,7 @@
     _ZN4zvec25MAX_DOC_COUNT_PER_SEGMENT*;
     _ZN4zvec28MakeDefaultVectorIndexParams*;
     _ZN4zvec33MakeDefaultQuantVectorIndexParams*;
+    _ZN4zvec39MAX_DOC_COUNT_PER_SEGMENT_MAX_THRESHOLD*;
     _ZN4zvec39MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD*;
     _ZN4zvec3Doc*;
     _ZN4zvec4core10IndexError*;
@@ -1486,6 +1464,7 @@
     _ZN4zvec4core14IndexQueryMeta*;
     _ZN4zvec4core14VectorIterator*;
     _ZN4zvec4core15ContiguousBatch*;
+    _ZN4zvec4core15IndexError_Busy*;
     _ZN4zvec4core15IndexError_Cast*;
     _ZN4zvec4core15IndexError_Type*;
     _ZN4zvec4core15IndexSparseFlow*;
@@ -1591,7 +1570,6 @@
     _ZN4zvec5turbo16get_convert_func*;
     _ZN4zvec5turbo17get_distance_func*;
     _ZN4zvec5turbo18kErrNotImplemented*;
-    _ZN4zvec5turbo19batch_topk_internal3Ops*;
     _ZN4zvec5turbo19batch_topk_internal6Engine*;
     _ZN4zvec5turbo19get_rotator_kernels*;
     _ZN4zvec5turbo19kErrInvalidArgument*;
@@ -1604,7 +1582,6 @@
     _ZN4zvec5turbo31get_uniform_uint4_quantize_func*;
     _ZN4zvec5turbo42get_interleaved_many_to_many_distance_func*;
     _ZN4zvec5turbo9BatchTopK*;
-    _ZN4zvec5turbo9Quantizer*;
     _ZN4zvec6Status*;
     _ZN4zvec6ailego10FileHelper*;
     _ZN4zvec6ailego10JsonDumper*;
@@ -1703,14 +1680,9 @@
     _ZN4zvec6ailegone*;
     _ZN4zvec6detail13append_status*;
     _ZN4zvec6detail13concat_status*;
-    _ZN4zvec6detail17FtsPipelineHelper*;
-    _ZN4zvec6detail17HnswRabitqRuntime*;
-    _ZN4zvec6detail23HnswRabitqRuntimeAccess*;
     _ZN4zvec6detail23append_status_formatted*;
     _ZN4zvec6detail23kStatusFormatBufferSize*;
-    _ZN4zvec6detail8FtsState*;
     _ZN4zvec8SubQuery*;
-    _ZN4zvec8internal9DocAccess*;
     _ZN4zvec8reranker14CallbackParams*;
     _ZN4zvec8reranker14WeightedParams*;
     _ZN4zvec8reranker6rerank*;
@@ -1780,7 +1752,6 @@
     _ZNK4zvec14core_interface20HNSWRabitqQueryParam*;
     _ZNK4zvec14core_interface20IVFIndexParamBuilder*;
     _ZNK4zvec14core_interface20IVFQueryParamBuilder*;
-    _ZNK4zvec14core_interface20RabitqQuantizerParam*;
     _ZNK4zvec14core_interface20kDefaultHnswEfSearch*;
     _ZNK4zvec14core_interface20kDefaultIvfNumProbes*;
     _ZNK4zvec14core_interface21BaseIndexParamBuilder*;
@@ -1798,7 +1769,6 @@
     _ZNK4zvec14core_interface24kDefaultDiskAnnMaxDegree*;
     _ZNK4zvec14core_interface24kDefaultIvfNumIterations*;
     _ZNK4zvec14core_interface24kDefaultOpqNumIterations*;
-    _ZNK4zvec14core_interface25IsValidRabitqClusterCount*;
     _ZNK4zvec14core_interface25kDefaultHnswNeighborCount*;
     _ZNK4zvec14core_interface25kDefaultHnswPrefetchLines*;
     _ZNK4zvec14core_interface25kDefaultIvfRabitqNumLists*;
@@ -1872,6 +1842,7 @@
     _ZNK4zvec25MAX_DOC_COUNT_PER_SEGMENT*;
     _ZNK4zvec28MakeDefaultVectorIndexParams*;
     _ZNK4zvec33MakeDefaultQuantVectorIndexParams*;
+    _ZNK4zvec39MAX_DOC_COUNT_PER_SEGMENT_MAX_THRESHOLD*;
     _ZNK4zvec39MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD*;
     _ZNK4zvec3Doc*;
     _ZNK4zvec4core10IndexError*;
@@ -1914,6 +1885,7 @@
     _ZNK4zvec4core14IndexQueryMeta*;
     _ZNK4zvec4core14VectorIterator*;
     _ZNK4zvec4core15ContiguousBatch*;
+    _ZNK4zvec4core15IndexError_Busy*;
     _ZNK4zvec4core15IndexError_Cast*;
     _ZNK4zvec4core15IndexError_Type*;
     _ZNK4zvec4core15IndexSparseFlow*;
@@ -2019,7 +1991,6 @@
     _ZNK4zvec5turbo16get_convert_func*;
     _ZNK4zvec5turbo17get_distance_func*;
     _ZNK4zvec5turbo18kErrNotImplemented*;
-    _ZNK4zvec5turbo19batch_topk_internal3Ops*;
     _ZNK4zvec5turbo19batch_topk_internal6Engine*;
     _ZNK4zvec5turbo19get_rotator_kernels*;
     _ZNK4zvec5turbo19kErrInvalidArgument*;
@@ -2032,7 +2003,6 @@
     _ZNK4zvec5turbo31get_uniform_uint4_quantize_func*;
     _ZNK4zvec5turbo42get_interleaved_many_to_many_distance_func*;
     _ZNK4zvec5turbo9BatchTopK*;
-    _ZNK4zvec5turbo9Quantizer*;
     _ZNK4zvec6Status*;
     _ZNK4zvec6ailego10FileHelper*;
     _ZNK4zvec6ailego10JsonDumper*;
@@ -2131,14 +2101,9 @@
     _ZNK4zvec6ailegone*;
     _ZNK4zvec6detail13append_status*;
     _ZNK4zvec6detail13concat_status*;
-    _ZNK4zvec6detail17FtsPipelineHelper*;
-    _ZNK4zvec6detail17HnswRabitqRuntime*;
-    _ZNK4zvec6detail23HnswRabitqRuntimeAccess*;
     _ZNK4zvec6detail23append_status_formatted*;
     _ZNK4zvec6detail23kStatusFormatBufferSize*;
-    _ZNK4zvec6detail8FtsState*;
     _ZNK4zvec8SubQuery*;
-    _ZNK4zvec8internal9DocAccess*;
     _ZNK4zvec8reranker14CallbackParams*;
     _ZNK4zvec8reranker14WeightedParams*;
     _ZNK4zvec8reranker6rerank*;
@@ -2208,7 +2173,6 @@
     _ZTIN4zvec14core_interface20HNSWRabitqQueryParam*;
     _ZTIN4zvec14core_interface20IVFIndexParamBuilder*;
     _ZTIN4zvec14core_interface20IVFQueryParamBuilder*;
-    _ZTIN4zvec14core_interface20RabitqQuantizerParam*;
     _ZTIN4zvec14core_interface20kDefaultHnswEfSearch*;
     _ZTIN4zvec14core_interface20kDefaultIvfNumProbes*;
     _ZTIN4zvec14core_interface21BaseIndexParamBuilder*;
@@ -2226,7 +2190,6 @@
     _ZTIN4zvec14core_interface24kDefaultDiskAnnMaxDegree*;
     _ZTIN4zvec14core_interface24kDefaultIvfNumIterations*;
     _ZTIN4zvec14core_interface24kDefaultOpqNumIterations*;
-    _ZTIN4zvec14core_interface25IsValidRabitqClusterCount*;
     _ZTIN4zvec14core_interface25kDefaultHnswNeighborCount*;
     _ZTIN4zvec14core_interface25kDefaultHnswPrefetchLines*;
     _ZTIN4zvec14core_interface25kDefaultIvfRabitqNumLists*;
@@ -2300,6 +2263,7 @@
     _ZTIN4zvec25MAX_DOC_COUNT_PER_SEGMENT*;
     _ZTIN4zvec28MakeDefaultVectorIndexParams*;
     _ZTIN4zvec33MakeDefaultQuantVectorIndexParams*;
+    _ZTIN4zvec39MAX_DOC_COUNT_PER_SEGMENT_MAX_THRESHOLD*;
     _ZTIN4zvec39MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD*;
     _ZTIN4zvec3Doc*;
     _ZTIN4zvec4core10IndexError*;
@@ -2342,6 +2306,7 @@
     _ZTIN4zvec4core14IndexQueryMeta*;
     _ZTIN4zvec4core14VectorIterator*;
     _ZTIN4zvec4core15ContiguousBatch*;
+    _ZTIN4zvec4core15IndexError_Busy*;
     _ZTIN4zvec4core15IndexError_Cast*;
     _ZTIN4zvec4core15IndexError_Type*;
     _ZTIN4zvec4core15IndexSparseFlow*;
@@ -2447,7 +2412,6 @@
     _ZTIN4zvec5turbo16get_convert_func*;
     _ZTIN4zvec5turbo17get_distance_func*;
     _ZTIN4zvec5turbo18kErrNotImplemented*;
-    _ZTIN4zvec5turbo19batch_topk_internal3Ops*;
     _ZTIN4zvec5turbo19batch_topk_internal6Engine*;
     _ZTIN4zvec5turbo19get_rotator_kernels*;
     _ZTIN4zvec5turbo19kErrInvalidArgument*;
@@ -2460,7 +2424,6 @@
     _ZTIN4zvec5turbo31get_uniform_uint4_quantize_func*;
     _ZTIN4zvec5turbo42get_interleaved_many_to_many_distance_func*;
     _ZTIN4zvec5turbo9BatchTopK*;
-    _ZTIN4zvec5turbo9Quantizer*;
     _ZTIN4zvec6Status*;
     _ZTIN4zvec6ailego10FileHelper*;
     _ZTIN4zvec6ailego10JsonDumper*;
@@ -2559,14 +2522,9 @@
     _ZTIN4zvec6ailegone*;
     _ZTIN4zvec6detail13append_status*;
     _ZTIN4zvec6detail13concat_status*;
-    _ZTIN4zvec6detail17FtsPipelineHelper*;
-    _ZTIN4zvec6detail17HnswRabitqRuntime*;
-    _ZTIN4zvec6detail23HnswRabitqRuntimeAccess*;
     _ZTIN4zvec6detail23append_status_formatted*;
     _ZTIN4zvec6detail23kStatusFormatBufferSize*;
-    _ZTIN4zvec6detail8FtsState*;
     _ZTIN4zvec8SubQuery*;
-    _ZTIN4zvec8internal9DocAccess*;
     _ZTIN4zvec8reranker14CallbackParams*;
     _ZTIN4zvec8reranker14WeightedParams*;
     _ZTIN4zvec8reranker6rerank*;
@@ -2636,7 +2594,6 @@
     _ZTSN4zvec14core_interface20HNSWRabitqQueryParam*;
     _ZTSN4zvec14core_interface20IVFIndexParamBuilder*;
     _ZTSN4zvec14core_interface20IVFQueryParamBuilder*;
-    _ZTSN4zvec14core_interface20RabitqQuantizerParam*;
     _ZTSN4zvec14core_interface20kDefaultHnswEfSearch*;
     _ZTSN4zvec14core_interface20kDefaultIvfNumProbes*;
     _ZTSN4zvec14core_interface21BaseIndexParamBuilder*;
@@ -2654,7 +2611,6 @@
     _ZTSN4zvec14core_interface24kDefaultDiskAnnMaxDegree*;
     _ZTSN4zvec14core_interface24kDefaultIvfNumIterations*;
     _ZTSN4zvec14core_interface24kDefaultOpqNumIterations*;
-    _ZTSN4zvec14core_interface25IsValidRabitqClusterCount*;
     _ZTSN4zvec14core_interface25kDefaultHnswNeighborCount*;
     _ZTSN4zvec14core_interface25kDefaultHnswPrefetchLines*;
     _ZTSN4zvec14core_interface25kDefaultIvfRabitqNumLists*;
@@ -2728,6 +2684,7 @@
     _ZTSN4zvec25MAX_DOC_COUNT_PER_SEGMENT*;
     _ZTSN4zvec28MakeDefaultVectorIndexParams*;
     _ZTSN4zvec33MakeDefaultQuantVectorIndexParams*;
+    _ZTSN4zvec39MAX_DOC_COUNT_PER_SEGMENT_MAX_THRESHOLD*;
     _ZTSN4zvec39MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD*;
     _ZTSN4zvec3Doc*;
     _ZTSN4zvec4core10IndexError*;
@@ -2770,6 +2727,7 @@
     _ZTSN4zvec4core14IndexQueryMeta*;
     _ZTSN4zvec4core14VectorIterator*;
     _ZTSN4zvec4core15ContiguousBatch*;
+    _ZTSN4zvec4core15IndexError_Busy*;
     _ZTSN4zvec4core15IndexError_Cast*;
     _ZTSN4zvec4core15IndexError_Type*;
     _ZTSN4zvec4core15IndexSparseFlow*;
@@ -2875,7 +2833,6 @@
     _ZTSN4zvec5turbo16get_convert_func*;
     _ZTSN4zvec5turbo17get_distance_func*;
     _ZTSN4zvec5turbo18kErrNotImplemented*;
-    _ZTSN4zvec5turbo19batch_topk_internal3Ops*;
     _ZTSN4zvec5turbo19batch_topk_internal6Engine*;
     _ZTSN4zvec5turbo19get_rotator_kernels*;
     _ZTSN4zvec5turbo19kErrInvalidArgument*;
@@ -2888,7 +2845,6 @@
     _ZTSN4zvec5turbo31get_uniform_uint4_quantize_func*;
     _ZTSN4zvec5turbo42get_interleaved_many_to_many_distance_func*;
     _ZTSN4zvec5turbo9BatchTopK*;
-    _ZTSN4zvec5turbo9Quantizer*;
     _ZTSN4zvec6Status*;
     _ZTSN4zvec6ailego10FileHelper*;
     _ZTSN4zvec6ailego10JsonDumper*;
@@ -2987,14 +2943,9 @@
     _ZTSN4zvec6ailegone*;
     _ZTSN4zvec6detail13append_status*;
     _ZTSN4zvec6detail13concat_status*;
-    _ZTSN4zvec6detail17FtsPipelineHelper*;
-    _ZTSN4zvec6detail17HnswRabitqRuntime*;
-    _ZTSN4zvec6detail23HnswRabitqRuntimeAccess*;
     _ZTSN4zvec6detail23append_status_formatted*;
     _ZTSN4zvec6detail23kStatusFormatBufferSize*;
-    _ZTSN4zvec6detail8FtsState*;
     _ZTSN4zvec8SubQuery*;
-    _ZTSN4zvec8internal9DocAccess*;
     _ZTSN4zvec8reranker14CallbackParams*;
     _ZTSN4zvec8reranker14WeightedParams*;
     _ZTSN4zvec8reranker6rerank*;
@@ -3064,7 +3015,6 @@
     _ZTTN4zvec14core_interface20HNSWRabitqQueryParam*;
     _ZTTN4zvec14core_interface20IVFIndexParamBuilder*;
     _ZTTN4zvec14core_interface20IVFQueryParamBuilder*;
-    _ZTTN4zvec14core_interface20RabitqQuantizerParam*;
     _ZTTN4zvec14core_interface20kDefaultHnswEfSearch*;
     _ZTTN4zvec14core_interface20kDefaultIvfNumProbes*;
     _ZTTN4zvec14core_interface21BaseIndexParamBuilder*;
@@ -3082,7 +3032,6 @@
     _ZTTN4zvec14core_interface24kDefaultDiskAnnMaxDegree*;
     _ZTTN4zvec14core_interface24kDefaultIvfNumIterations*;
     _ZTTN4zvec14core_interface24kDefaultOpqNumIterations*;
-    _ZTTN4zvec14core_interface25IsValidRabitqClusterCount*;
     _ZTTN4zvec14core_interface25kDefaultHnswNeighborCount*;
     _ZTTN4zvec14core_interface25kDefaultHnswPrefetchLines*;
     _ZTTN4zvec14core_interface25kDefaultIvfRabitqNumLists*;
@@ -3156,6 +3105,7 @@
     _ZTTN4zvec25MAX_DOC_COUNT_PER_SEGMENT*;
     _ZTTN4zvec28MakeDefaultVectorIndexParams*;
     _ZTTN4zvec33MakeDefaultQuantVectorIndexParams*;
+    _ZTTN4zvec39MAX_DOC_COUNT_PER_SEGMENT_MAX_THRESHOLD*;
     _ZTTN4zvec39MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD*;
     _ZTTN4zvec3Doc*;
     _ZTTN4zvec4core10IndexError*;
@@ -3198,6 +3148,7 @@
     _ZTTN4zvec4core14IndexQueryMeta*;
     _ZTTN4zvec4core14VectorIterator*;
     _ZTTN4zvec4core15ContiguousBatch*;
+    _ZTTN4zvec4core15IndexError_Busy*;
     _ZTTN4zvec4core15IndexError_Cast*;
     _ZTTN4zvec4core15IndexError_Type*;
     _ZTTN4zvec4core15IndexSparseFlow*;
@@ -3303,7 +3254,6 @@
     _ZTTN4zvec5turbo16get_convert_func*;
     _ZTTN4zvec5turbo17get_distance_func*;
     _ZTTN4zvec5turbo18kErrNotImplemented*;
-    _ZTTN4zvec5turbo19batch_topk_internal3Ops*;
     _ZTTN4zvec5turbo19batch_topk_internal6Engine*;
     _ZTTN4zvec5turbo19get_rotator_kernels*;
     _ZTTN4zvec5turbo19kErrInvalidArgument*;
@@ -3316,7 +3266,6 @@
     _ZTTN4zvec5turbo31get_uniform_uint4_quantize_func*;
     _ZTTN4zvec5turbo42get_interleaved_many_to_many_distance_func*;
     _ZTTN4zvec5turbo9BatchTopK*;
-    _ZTTN4zvec5turbo9Quantizer*;
     _ZTTN4zvec6Status*;
     _ZTTN4zvec6ailego10FileHelper*;
     _ZTTN4zvec6ailego10JsonDumper*;
@@ -3415,14 +3364,9 @@
     _ZTTN4zvec6ailegone*;
     _ZTTN4zvec6detail13append_status*;
     _ZTTN4zvec6detail13concat_status*;
-    _ZTTN4zvec6detail17FtsPipelineHelper*;
-    _ZTTN4zvec6detail17HnswRabitqRuntime*;
-    _ZTTN4zvec6detail23HnswRabitqRuntimeAccess*;
     _ZTTN4zvec6detail23append_status_formatted*;
     _ZTTN4zvec6detail23kStatusFormatBufferSize*;
-    _ZTTN4zvec6detail8FtsState*;
     _ZTTN4zvec8SubQuery*;
-    _ZTTN4zvec8internal9DocAccess*;
     _ZTTN4zvec8reranker14CallbackParams*;
     _ZTTN4zvec8reranker14WeightedParams*;
     _ZTTN4zvec8reranker6rerank*;
@@ -3492,7 +3436,6 @@
     _ZTVN4zvec14core_interface20HNSWRabitqQueryParam*;
     _ZTVN4zvec14core_interface20IVFIndexParamBuilder*;
     _ZTVN4zvec14core_interface20IVFQueryParamBuilder*;
-    _ZTVN4zvec14core_interface20RabitqQuantizerParam*;
     _ZTVN4zvec14core_interface20kDefaultHnswEfSearch*;
     _ZTVN4zvec14core_interface20kDefaultIvfNumProbes*;
     _ZTVN4zvec14core_interface21BaseIndexParamBuilder*;
@@ -3510,7 +3453,6 @@
     _ZTVN4zvec14core_interface24kDefaultDiskAnnMaxDegree*;
     _ZTVN4zvec14core_interface24kDefaultIvfNumIterations*;
     _ZTVN4zvec14core_interface24kDefaultOpqNumIterations*;
-    _ZTVN4zvec14core_interface25IsValidRabitqClusterCount*;
     _ZTVN4zvec14core_interface25kDefaultHnswNeighborCount*;
     _ZTVN4zvec14core_interface25kDefaultHnswPrefetchLines*;
     _ZTVN4zvec14core_interface25kDefaultIvfRabitqNumLists*;
@@ -3584,6 +3526,7 @@
     _ZTVN4zvec25MAX_DOC_COUNT_PER_SEGMENT*;
     _ZTVN4zvec28MakeDefaultVectorIndexParams*;
     _ZTVN4zvec33MakeDefaultQuantVectorIndexParams*;
+    _ZTVN4zvec39MAX_DOC_COUNT_PER_SEGMENT_MAX_THRESHOLD*;
     _ZTVN4zvec39MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD*;
     _ZTVN4zvec3Doc*;
     _ZTVN4zvec4core10IndexError*;
@@ -3626,6 +3569,7 @@
     _ZTVN4zvec4core14IndexQueryMeta*;
     _ZTVN4zvec4core14VectorIterator*;
     _ZTVN4zvec4core15ContiguousBatch*;
+    _ZTVN4zvec4core15IndexError_Busy*;
     _ZTVN4zvec4core15IndexError_Cast*;
     _ZTVN4zvec4core15IndexError_Type*;
     _ZTVN4zvec4core15IndexSparseFlow*;
@@ -3731,7 +3675,6 @@
     _ZTVN4zvec5turbo16get_convert_func*;
     _ZTVN4zvec5turbo17get_distance_func*;
     _ZTVN4zvec5turbo18kErrNotImplemented*;
-    _ZTVN4zvec5turbo19batch_topk_internal3Ops*;
     _ZTVN4zvec5turbo19batch_topk_internal6Engine*;
     _ZTVN4zvec5turbo19get_rotator_kernels*;
     _ZTVN4zvec5turbo19kErrInvalidArgument*;
@@ -3744,7 +3687,6 @@
     _ZTVN4zvec5turbo31get_uniform_uint4_quantize_func*;
     _ZTVN4zvec5turbo42get_interleaved_many_to_many_distance_func*;
     _ZTVN4zvec5turbo9BatchTopK*;
-    _ZTVN4zvec5turbo9Quantizer*;
     _ZTVN4zvec6Status*;
     _ZTVN4zvec6ailego10FileHelper*;
     _ZTVN4zvec6ailego10JsonDumper*;
@@ -3843,14 +3785,9 @@
     _ZTVN4zvec6ailegone*;
     _ZTVN4zvec6detail13append_status*;
     _ZTVN4zvec6detail13concat_status*;
-    _ZTVN4zvec6detail17FtsPipelineHelper*;
-    _ZTVN4zvec6detail17HnswRabitqRuntime*;
-    _ZTVN4zvec6detail23HnswRabitqRuntimeAccess*;
     _ZTVN4zvec6detail23append_status_formatted*;
     _ZTVN4zvec6detail23kStatusFormatBufferSize*;
-    _ZTVN4zvec6detail8FtsState*;
     _ZTVN4zvec8SubQuery*;
-    _ZTVN4zvec8internal9DocAccess*;
     _ZTVN4zvec8reranker14CallbackParams*;
     _ZTVN4zvec8reranker14WeightedParams*;
     _ZTVN4zvec8reranker6rerank*;
@@ -3920,7 +3857,6 @@
     _ZThn*_N4zvec14core_interface20HNSWRabitqQueryParam*;
     _ZThn*_N4zvec14core_interface20IVFIndexParamBuilder*;
     _ZThn*_N4zvec14core_interface20IVFQueryParamBuilder*;
-    _ZThn*_N4zvec14core_interface20RabitqQuantizerParam*;
     _ZThn*_N4zvec14core_interface20kDefaultHnswEfSearch*;
     _ZThn*_N4zvec14core_interface20kDefaultIvfNumProbes*;
     _ZThn*_N4zvec14core_interface21BaseIndexParamBuilder*;
@@ -3938,7 +3874,6 @@
     _ZThn*_N4zvec14core_interface24kDefaultDiskAnnMaxDegree*;
     _ZThn*_N4zvec14core_interface24kDefaultIvfNumIterations*;
     _ZThn*_N4zvec14core_interface24kDefaultOpqNumIterations*;
-    _ZThn*_N4zvec14core_interface25IsValidRabitqClusterCount*;
     _ZThn*_N4zvec14core_interface25kDefaultHnswNeighborCount*;
     _ZThn*_N4zvec14core_interface25kDefaultHnswPrefetchLines*;
     _ZThn*_N4zvec14core_interface25kDefaultIvfRabitqNumLists*;
@@ -4012,6 +3947,7 @@
     _ZThn*_N4zvec25MAX_DOC_COUNT_PER_SEGMENT*;
     _ZThn*_N4zvec28MakeDefaultVectorIndexParams*;
     _ZThn*_N4zvec33MakeDefaultQuantVectorIndexParams*;
+    _ZThn*_N4zvec39MAX_DOC_COUNT_PER_SEGMENT_MAX_THRESHOLD*;
     _ZThn*_N4zvec39MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD*;
     _ZThn*_N4zvec3Doc*;
     _ZThn*_N4zvec4core10IndexError*;
@@ -4054,6 +3990,7 @@
     _ZThn*_N4zvec4core14IndexQueryMeta*;
     _ZThn*_N4zvec4core14VectorIterator*;
     _ZThn*_N4zvec4core15ContiguousBatch*;
+    _ZThn*_N4zvec4core15IndexError_Busy*;
     _ZThn*_N4zvec4core15IndexError_Cast*;
     _ZThn*_N4zvec4core15IndexError_Type*;
     _ZThn*_N4zvec4core15IndexSparseFlow*;
@@ -4159,7 +4096,6 @@
     _ZThn*_N4zvec5turbo16get_convert_func*;
     _ZThn*_N4zvec5turbo17get_distance_func*;
     _ZThn*_N4zvec5turbo18kErrNotImplemented*;
-    _ZThn*_N4zvec5turbo19batch_topk_internal3Ops*;
     _ZThn*_N4zvec5turbo19batch_topk_internal6Engine*;
     _ZThn*_N4zvec5turbo19get_rotator_kernels*;
     _ZThn*_N4zvec5turbo19kErrInvalidArgument*;
@@ -4172,7 +4108,6 @@
     _ZThn*_N4zvec5turbo31get_uniform_uint4_quantize_func*;
     _ZThn*_N4zvec5turbo42get_interleaved_many_to_many_distance_func*;
     _ZThn*_N4zvec5turbo9BatchTopK*;
-    _ZThn*_N4zvec5turbo9Quantizer*;
     _ZThn*_N4zvec6Status*;
     _ZThn*_N4zvec6ailego10FileHelper*;
     _ZThn*_N4zvec6ailego10JsonDumper*;
@@ -4271,14 +4206,9 @@
     _ZThn*_N4zvec6ailegone*;
     _ZThn*_N4zvec6detail13append_status*;
     _ZThn*_N4zvec6detail13concat_status*;
-    _ZThn*_N4zvec6detail17FtsPipelineHelper*;
-    _ZThn*_N4zvec6detail17HnswRabitqRuntime*;
-    _ZThn*_N4zvec6detail23HnswRabitqRuntimeAccess*;
     _ZThn*_N4zvec6detail23append_status_formatted*;
     _ZThn*_N4zvec6detail23kStatusFormatBufferSize*;
-    _ZThn*_N4zvec6detail8FtsState*;
     _ZThn*_N4zvec8SubQuery*;
-    _ZThn*_N4zvec8internal9DocAccess*;
     _ZThn*_N4zvec8reranker14CallbackParams*;
     _ZThn*_N4zvec8reranker14WeightedParams*;
     _ZThn*_N4zvec8reranker6rerank*;
@@ -4348,7 +4278,6 @@
     _ZTv*_N4zvec14core_interface20HNSWRabitqQueryParam*;
     _ZTv*_N4zvec14core_interface20IVFIndexParamBuilder*;
     _ZTv*_N4zvec14core_interface20IVFQueryParamBuilder*;
-    _ZTv*_N4zvec14core_interface20RabitqQuantizerParam*;
     _ZTv*_N4zvec14core_interface20kDefaultHnswEfSearch*;
     _ZTv*_N4zvec14core_interface20kDefaultIvfNumProbes*;
     _ZTv*_N4zvec14core_interface21BaseIndexParamBuilder*;
@@ -4366,7 +4295,6 @@
     _ZTv*_N4zvec14core_interface24kDefaultDiskAnnMaxDegree*;
     _ZTv*_N4zvec14core_interface24kDefaultIvfNumIterations*;
     _ZTv*_N4zvec14core_interface24kDefaultOpqNumIterations*;
-    _ZTv*_N4zvec14core_interface25IsValidRabitqClusterCount*;
     _ZTv*_N4zvec14core_interface25kDefaultHnswNeighborCount*;
     _ZTv*_N4zvec14core_interface25kDefaultHnswPrefetchLines*;
     _ZTv*_N4zvec14core_interface25kDefaultIvfRabitqNumLists*;
@@ -4440,6 +4368,7 @@
     _ZTv*_N4zvec25MAX_DOC_COUNT_PER_SEGMENT*;
     _ZTv*_N4zvec28MakeDefaultVectorIndexParams*;
     _ZTv*_N4zvec33MakeDefaultQuantVectorIndexParams*;
+    _ZTv*_N4zvec39MAX_DOC_COUNT_PER_SEGMENT_MAX_THRESHOLD*;
     _ZTv*_N4zvec39MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD*;
     _ZTv*_N4zvec3Doc*;
     _ZTv*_N4zvec4core10IndexError*;
@@ -4482,6 +4411,7 @@
     _ZTv*_N4zvec4core14IndexQueryMeta*;
     _ZTv*_N4zvec4core14VectorIterator*;
     _ZTv*_N4zvec4core15ContiguousBatch*;
+    _ZTv*_N4zvec4core15IndexError_Busy*;
     _ZTv*_N4zvec4core15IndexError_Cast*;
     _ZTv*_N4zvec4core15IndexError_Type*;
     _ZTv*_N4zvec4core15IndexSparseFlow*;
@@ -4587,7 +4517,6 @@
     _ZTv*_N4zvec5turbo16get_convert_func*;
     _ZTv*_N4zvec5turbo17get_distance_func*;
     _ZTv*_N4zvec5turbo18kErrNotImplemented*;
-    _ZTv*_N4zvec5turbo19batch_topk_internal3Ops*;
     _ZTv*_N4zvec5turbo19batch_topk_internal6Engine*;
     _ZTv*_N4zvec5turbo19get_rotator_kernels*;
     _ZTv*_N4zvec5turbo19kErrInvalidArgument*;
@@ -4600,7 +4529,6 @@
     _ZTv*_N4zvec5turbo31get_uniform_uint4_quantize_func*;
     _ZTv*_N4zvec5turbo42get_interleaved_many_to_many_distance_func*;
     _ZTv*_N4zvec5turbo9BatchTopK*;
-    _ZTv*_N4zvec5turbo9Quantizer*;
     _ZTv*_N4zvec6Status*;
     _ZTv*_N4zvec6ailego10FileHelper*;
     _ZTv*_N4zvec6ailego10JsonDumper*;
@@ -4699,14 +4627,9 @@
     _ZTv*_N4zvec6ailegone*;
     _ZTv*_N4zvec6detail13append_status*;
     _ZTv*_N4zvec6detail13concat_status*;
-    _ZTv*_N4zvec6detail17FtsPipelineHelper*;
-    _ZTv*_N4zvec6detail17HnswRabitqRuntime*;
-    _ZTv*_N4zvec6detail23HnswRabitqRuntimeAccess*;
     _ZTv*_N4zvec6detail23append_status_formatted*;
     _ZTv*_N4zvec6detail23kStatusFormatBufferSize*;
-    _ZTv*_N4zvec6detail8FtsState*;
     _ZTv*_N4zvec8SubQuery*;
-    _ZTv*_N4zvec8internal9DocAccess*;
     _ZTv*_N4zvec8reranker14CallbackParams*;
     _ZTv*_N4zvec8reranker14WeightedParams*;
     _ZTv*_N4zvec8reranker6rerank*;
@@ -4776,7 +4699,6 @@
     _ZZN4zvec14core_interface20HNSWRabitqQueryParam*;
     _ZZN4zvec14core_interface20IVFIndexParamBuilder*;
     _ZZN4zvec14core_interface20IVFQueryParamBuilder*;
-    _ZZN4zvec14core_interface20RabitqQuantizerParam*;
     _ZZN4zvec14core_interface20kDefaultHnswEfSearch*;
     _ZZN4zvec14core_interface20kDefaultIvfNumProbes*;
     _ZZN4zvec14core_interface21BaseIndexParamBuilder*;
@@ -4794,7 +4716,6 @@
     _ZZN4zvec14core_interface24kDefaultDiskAnnMaxDegree*;
     _ZZN4zvec14core_interface24kDefaultIvfNumIterations*;
     _ZZN4zvec14core_interface24kDefaultOpqNumIterations*;
-    _ZZN4zvec14core_interface25IsValidRabitqClusterCount*;
     _ZZN4zvec14core_interface25kDefaultHnswNeighborCount*;
     _ZZN4zvec14core_interface25kDefaultHnswPrefetchLines*;
     _ZZN4zvec14core_interface25kDefaultIvfRabitqNumLists*;
@@ -4868,6 +4789,7 @@
     _ZZN4zvec25MAX_DOC_COUNT_PER_SEGMENT*;
     _ZZN4zvec28MakeDefaultVectorIndexParams*;
     _ZZN4zvec33MakeDefaultQuantVectorIndexParams*;
+    _ZZN4zvec39MAX_DOC_COUNT_PER_SEGMENT_MAX_THRESHOLD*;
     _ZZN4zvec39MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD*;
     _ZZN4zvec3Doc*;
     _ZZN4zvec4core10IndexError*;
@@ -4910,6 +4832,7 @@
     _ZZN4zvec4core14IndexQueryMeta*;
     _ZZN4zvec4core14VectorIterator*;
     _ZZN4zvec4core15ContiguousBatch*;
+    _ZZN4zvec4core15IndexError_Busy*;
     _ZZN4zvec4core15IndexError_Cast*;
     _ZZN4zvec4core15IndexError_Type*;
     _ZZN4zvec4core15IndexSparseFlow*;
@@ -5015,7 +4938,6 @@
     _ZZN4zvec5turbo16get_convert_func*;
     _ZZN4zvec5turbo17get_distance_func*;
     _ZZN4zvec5turbo18kErrNotImplemented*;
-    _ZZN4zvec5turbo19batch_topk_internal3Ops*;
     _ZZN4zvec5turbo19batch_topk_internal6Engine*;
     _ZZN4zvec5turbo19get_rotator_kernels*;
     _ZZN4zvec5turbo19kErrInvalidArgument*;
@@ -5028,7 +4950,6 @@
     _ZZN4zvec5turbo31get_uniform_uint4_quantize_func*;
     _ZZN4zvec5turbo42get_interleaved_many_to_many_distance_func*;
     _ZZN4zvec5turbo9BatchTopK*;
-    _ZZN4zvec5turbo9Quantizer*;
     _ZZN4zvec6Status*;
     _ZZN4zvec6ailego10FileHelper*;
     _ZZN4zvec6ailego10JsonDumper*;
@@ -5127,14 +5048,9 @@
     _ZZN4zvec6ailegone*;
     _ZZN4zvec6detail13append_status*;
     _ZZN4zvec6detail13concat_status*;
-    _ZZN4zvec6detail17FtsPipelineHelper*;
-    _ZZN4zvec6detail17HnswRabitqRuntime*;
-    _ZZN4zvec6detail23HnswRabitqRuntimeAccess*;
     _ZZN4zvec6detail23append_status_formatted*;
     _ZZN4zvec6detail23kStatusFormatBufferSize*;
-    _ZZN4zvec6detail8FtsState*;
     _ZZN4zvec8SubQuery*;
-    _ZZN4zvec8internal9DocAccess*;
     _ZZN4zvec8reranker14CallbackParams*;
     _ZZN4zvec8reranker14WeightedParams*;
     _ZZN4zvec8reranker6rerank*;
@@ -5204,7 +5120,6 @@
     _ZZNK4zvec14core_interface20HNSWRabitqQueryParam*;
     _ZZNK4zvec14core_interface20IVFIndexParamBuilder*;
     _ZZNK4zvec14core_interface20IVFQueryParamBuilder*;
-    _ZZNK4zvec14core_interface20RabitqQuantizerParam*;
     _ZZNK4zvec14core_interface20kDefaultHnswEfSearch*;
     _ZZNK4zvec14core_interface20kDefaultIvfNumProbes*;
     _ZZNK4zvec14core_interface21BaseIndexParamBuilder*;
@@ -5222,7 +5137,6 @@
     _ZZNK4zvec14core_interface24kDefaultDiskAnnMaxDegree*;
     _ZZNK4zvec14core_interface24kDefaultIvfNumIterations*;
     _ZZNK4zvec14core_interface24kDefaultOpqNumIterations*;
-    _ZZNK4zvec14core_interface25IsValidRabitqClusterCount*;
     _ZZNK4zvec14core_interface25kDefaultHnswNeighborCount*;
     _ZZNK4zvec14core_interface25kDefaultHnswPrefetchLines*;
     _ZZNK4zvec14core_interface25kDefaultIvfRabitqNumLists*;
@@ -5296,6 +5210,7 @@
     _ZZNK4zvec25MAX_DOC_COUNT_PER_SEGMENT*;
     _ZZNK4zvec28MakeDefaultVectorIndexParams*;
     _ZZNK4zvec33MakeDefaultQuantVectorIndexParams*;
+    _ZZNK4zvec39MAX_DOC_COUNT_PER_SEGMENT_MAX_THRESHOLD*;
     _ZZNK4zvec39MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD*;
     _ZZNK4zvec3Doc*;
     _ZZNK4zvec4core10IndexError*;
@@ -5338,6 +5253,7 @@
     _ZZNK4zvec4core14IndexQueryMeta*;
     _ZZNK4zvec4core14VectorIterator*;
     _ZZNK4zvec4core15ContiguousBatch*;
+    _ZZNK4zvec4core15IndexError_Busy*;
     _ZZNK4zvec4core15IndexError_Cast*;
     _ZZNK4zvec4core15IndexError_Type*;
     _ZZNK4zvec4core15IndexSparseFlow*;
@@ -5443,7 +5359,6 @@
     _ZZNK4zvec5turbo16get_convert_func*;
     _ZZNK4zvec5turbo17get_distance_func*;
     _ZZNK4zvec5turbo18kErrNotImplemented*;
-    _ZZNK4zvec5turbo19batch_topk_internal3Ops*;
     _ZZNK4zvec5turbo19batch_topk_internal6Engine*;
     _ZZNK4zvec5turbo19get_rotator_kernels*;
     _ZZNK4zvec5turbo19kErrInvalidArgument*;
@@ -5456,7 +5371,6 @@
     _ZZNK4zvec5turbo31get_uniform_uint4_quantize_func*;
     _ZZNK4zvec5turbo42get_interleaved_many_to_many_distance_func*;
     _ZZNK4zvec5turbo9BatchTopK*;
-    _ZZNK4zvec5turbo9Quantizer*;
     _ZZNK4zvec6Status*;
     _ZZNK4zvec6ailego10FileHelper*;
     _ZZNK4zvec6ailego10JsonDumper*;
@@ -5555,14 +5469,9 @@
     _ZZNK4zvec6ailegone*;
     _ZZNK4zvec6detail13append_status*;
     _ZZNK4zvec6detail13concat_status*;
-    _ZZNK4zvec6detail17FtsPipelineHelper*;
-    _ZZNK4zvec6detail17HnswRabitqRuntime*;
-    _ZZNK4zvec6detail23HnswRabitqRuntimeAccess*;
     _ZZNK4zvec6detail23append_status_formatted*;
     _ZZNK4zvec6detail23kStatusFormatBufferSize*;
-    _ZZNK4zvec6detail8FtsState*;
     _ZZNK4zvec8SubQuery*;
-    _ZZNK4zvec8internal9DocAccess*;
     _ZZNK4zvec8reranker14CallbackParams*;
     _ZZNK4zvec8reranker14WeightedParams*;
     _ZZNK4zvec8reranker6rerank*;

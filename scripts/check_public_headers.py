@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -181,7 +182,15 @@ def _resolve(base: str, include: str, known: frozenset[str]) -> str | None:
     if include in known:
         return include
     candidate = (Path(base).parent / include).as_posix()
-    normalized = Path(candidate).as_posix()
+    # ``as_posix`` keeps ".." and "." segments verbatim, so a relative spelling
+    # such as "../ailego/utility/string_helper.h" never matched a known header
+    # and silently dropped out of the dependency graph: the source tree still
+    # compiled (the compiler resolves the path), while the installed SDK would
+    # have been missing the dependency.  Normalize lexically -- posixpath, not
+    # os.path, because these are slash-separated include-root paths on every
+    # host -- so the edge is seen.  A spelling that escapes the include root
+    # normalizes to something outside ``known`` and stays unresolved.
+    normalized = posixpath.normpath(candidate)
     return normalized if normalized in known else None
 
 
@@ -527,6 +536,52 @@ def check_self_contained(headers: Iterable[str]) -> list[str]:
     return errors
 
 
+def self_test() -> int:
+    """Regression checks for ``_resolve``, independent of the repository state.
+
+    ``_resolve`` is what turns an ``#include`` spelling into an edge of the
+    dependency graph, so a spelling it drops is an edge every rule below
+    silently ignores -- the source tree still compiles, while the installed
+    closure is missing a header.  These cases pin the relative-include
+    handling, including the ".." spelling that used to be dropped.
+    """
+    known = frozenset(
+        {
+            "zvec/db/status.h",
+            "zvec/ailego/utility/string_helper.h",
+            "zvec/detail/expected.hpp",
+        }
+    )
+    cases = [
+        # (including header, spelling, expected include-root-relative path)
+        ("zvec/db/status.h", "zvec/detail/expected.hpp", "zvec/detail/expected.hpp"),
+        (
+            "zvec/db/status.h",
+            "../ailego/utility/string_helper.h",
+            "zvec/ailego/utility/string_helper.h",
+        ),
+        ("zvec/db/status.h", "./status.h", "zvec/db/status.h"),
+        ("zvec/detail/expected.hpp", "../db/status.h", "zvec/db/status.h"),
+        # Unresolvable spellings must stay out of the graph rather than leak in.
+        ("zvec/db/status.h", "missing.h", None),
+        ("zvec/db/status.h", "../../../etc/passwd", None),
+    ]
+    failures = 0
+    for base, include, expected in cases:
+        actual = _resolve(base, include, known)
+        if actual != expected:
+            _out(
+                f'  FAIL {base}: #include "{include}" resolved to {actual!r},'
+                f" expected {expected!r}"
+            )
+            failures += 1
+    if failures:
+        _out(f"FAILED ({failures} include-resolver case(s))")
+        return 1
+    _out(f"OK: {len(cases)} include-resolver cases passed")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Check public C++ header hygiene under src/include/zvec."
@@ -546,7 +601,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help=f"rewrite {INSTALL_MANIFEST} from the computed closure and exit",
     )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="run the include-resolver regression cases and exit",
+    )
     args = parser.parse_args(argv)
+
+    if args.self_test:
+        return self_test()
 
     if not INCLUDE_ROOT.is_dir():
         sys.stderr.write(

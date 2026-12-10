@@ -388,8 +388,10 @@ endif()
 # in-tree tests, examples and subproject-integration link the targets directly.
 # The static archives are not installed either -- see src/core, src/ailego and
 # src/turbo -- because an archive whose declaring headers are not installed is a
-# library that cannot be called.  libzvec.a always installs, since zvec/db/**
-# always does.
+# library that cannot be called.  Their objects still reach the installed
+# libzvec.a: zvec_add_merged_static_archive below merges all four components
+# into it, so a static consumer can resolve the engine references the db layer
+# makes.
 
 if(BUILD_ZVEC_AILEGO_SHARED)
     zvec_add_all_in_one_shared(zvec_ailego_shared zvec_ailego
@@ -431,3 +433,108 @@ if(BUILD_ZVEC_SHARED)
             ${CMAKE_CURRENT_SOURCE_DIR}/exported_symbols_zvec
     )
 endif()
+
+# The installed static archive has to stand on its own as far as zvec's own
+# objects go.  libzvec.a used to carry the db layer alone while the engine
+# archives it calls into -- zvec_core, zvec_ailego, zvec_turbo -- were built but
+# not installed, so a static consumer could not resolve those internal
+# references at all: supplying the third-party libraries (rocksdb, arrow,
+# protobuf, ...) defines none of zvec's own engine symbols.  Merge the same four
+# components libzvec whole-archives into the single archive that ships, and stop
+# installing the db-layer archive on its own (SKIP_ARCHIVE_INSTALL in
+# src/db/CMakeLists.txt).  Third-party archives are still not bundled -- see
+# src/include/zvec/README.md.
+function(zvec_add_merged_static_archive TARGET_NAME)
+    cmake_parse_arguments(ARG "" "OUTPUT_NAME" "LIBS" ${ARGN})
+    if(NOT ARG_OUTPUT_NAME OR NOT ARG_LIBS)
+        message(FATAL_ERROR
+            "zvec_add_merged_static_archive requires OUTPUT_NAME and LIBS")
+    endif()
+    foreach(ARG_LIB ${ARG_LIBS})
+        if(NOT TARGET ${ARG_LIB})
+            message(FATAL_ERROR "Target ${ARG_LIB} is required by ${TARGET_NAME}")
+        endif()
+    endforeach()
+
+    set(ARCHIVE_NAME
+        "${CMAKE_STATIC_LIBRARY_PREFIX}${ARG_OUTPUT_NAME}${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    set(ARCHIVE_DIR "${CMAKE_CURRENT_BINARY_DIR}/merged")
+    set(ARCHIVE_PATH "${ARCHIVE_DIR}/${ARCHIVE_NAME}")
+
+    if(MSVC)
+        # lib.exe merges the archives named on its command line, and four of
+        # them stay far below any command-length limit, so no response file.
+        set(ARCHIVE_COMMAND "${CMAKE_AR}" /NOLOGO "/OUT:${ARCHIVE_PATH}")
+        foreach(ARG_LIB ${ARG_LIBS})
+            list(APPEND ARCHIVE_COMMAND "$<TARGET_FILE:${ARG_LIB}>")
+        endforeach()
+        set(ARCHIVE_EXTRA_DEPENDS)
+    else()
+        # Both other tools read their input list from a file, which has to be
+        # generated because the archive paths are generator expressions.
+        if(APPLE)
+            # FILELIST: Apple libtool.  cctools ar has no MRI mode, and libtool
+            # is the only Apple tool that keeps members whose basenames collide
+            # -- cosine.cc.o, pq_distance.cc.o and friends exist in more than
+            # one component, and extracting into one directory would silently
+            # drop all but the last of each name.
+            set(ARCHIVE_MODE FILELIST)
+            # Prefer Apple's own libtool: a GNU libtool earlier in PATH (R ships
+            # one) does not understand -static -filelist.
+            find_program(ZVEC_LIBTOOL NAMES libtool PATHS /usr/bin NO_DEFAULT_PATH)
+            if(NOT ZVEC_LIBTOOL)
+                find_program(ZVEC_LIBTOOL NAMES libtool REQUIRED)
+            endif()
+            set(ARCHIVE_TOOL "${ZVEC_LIBTOOL}")
+            set(ARCHIVE_INPUTS_CONTENT "")
+            foreach(ARG_LIB ${ARG_LIBS})
+                string(APPEND ARCHIVE_INPUTS_CONTENT "$<TARGET_FILE:${ARG_LIB}>\n")
+            endforeach()
+        else()
+            # MRI: GNU ar and llvm-ar, the Android NDK and musl included.
+            set(ARCHIVE_MODE MRI)
+            set(ARCHIVE_TOOL "${CMAKE_AR}")
+            set(ARCHIVE_INPUTS_CONTENT "create ${ARCHIVE_PATH}\n")
+            foreach(ARG_LIB ${ARG_LIBS})
+                string(APPEND ARCHIVE_INPUTS_CONTENT "addlib $<TARGET_FILE:${ARG_LIB}>\n")
+            endforeach()
+            string(APPEND ARCHIVE_INPUTS_CONTENT "save\nend\n")
+        endif()
+
+        set(ARCHIVE_INPUTS_FILE "${ARCHIVE_DIR}/${ARG_OUTPUT_NAME}.${ARCHIVE_MODE}")
+        file(GENERATE OUTPUT "${ARCHIVE_INPUTS_FILE}"
+            CONTENT "${ARCHIVE_INPUTS_CONTENT}")
+        # cmake/merge_static_archive.cmake feeds the file to the tool and, on
+        # Apple, collapses libtool's duplicate-member-name warnings; it also
+        # fails loudly if the tool reports success without producing an
+        # archive, which add_custom_command cannot see for itself.
+        set(ARCHIVE_COMMAND ${CMAKE_COMMAND}
+            "-DZVEC_MODE=${ARCHIVE_MODE}"
+            "-DZVEC_TOOL=${ARCHIVE_TOOL}"
+            "-DZVEC_INPUTS=${ARCHIVE_INPUTS_FILE}"
+            "-DZVEC_OUT=${ARCHIVE_PATH}"
+            -P "${PROJECT_ROOT_DIR}/cmake/merge_static_archive.cmake")
+        set(ARCHIVE_EXTRA_DEPENDS "${ARCHIVE_INPUTS_FILE}"
+            "${PROJECT_ROOT_DIR}/cmake/merge_static_archive.cmake")
+    endif()
+
+    add_custom_command(OUTPUT "${ARCHIVE_PATH}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${ARCHIVE_DIR}"
+        COMMAND ${ARCHIVE_COMMAND}
+        DEPENDS ${ARG_LIBS} ${ARCHIVE_EXTRA_DEPENDS}
+        COMMENT "Merging ${ARG_LIBS} into ${ARCHIVE_NAME}"
+        VERBATIM)
+
+    add_custom_target(${TARGET_NAME} ALL DEPENDS "${ARCHIVE_PATH}")
+    set(${TARGET_NAME}_ARCHIVE "${ARCHIVE_PATH}" PARENT_SCOPE)
+endfunction()
+
+zvec_add_merged_static_archive(zvec_merged_archive
+    OUTPUT_NAME zvec
+    LIBS zvec zvec_core zvec_ailego zvec_turbo
+)
+
+install(
+    FILES "${zvec_merged_archive_ARCHIVE}"
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+)

@@ -35,7 +35,13 @@ endif()
 cc_library(
   # SKIP_HEADER_INSTALL: src/CMakeLists.txt installs a curated header set
   # (cmake/zvec_public_headers.cmake) instead of the whole src/include tree.
+  # SKIP_ARCHIVE_INSTALL: the installed libzvec.a is the merged archive that
+  # src/CMakeLists.txt builds from this target plus zvec_core, zvec_ailego and
+  # zvec_turbo.  Installing this archive too would put two files at the same
+  # destination, and the db objects on their own cannot resolve the engine
+  # references a static consumer makes.
   NAME zvec STATIC STRICT SRCS_NO_GLOB PACKED SKIP_HEADER_INSTALL
+       SKIP_ARCHIVE_INSTALL
        ${ZVEC_DB_LIBRARY_OPTIONS}
   SRCS ${ALL_DB_SRCS}
   INCS . ${CMAKE_CURRENT_BINARY_DIR}

@@ -390,6 +390,36 @@ def clean_name(name: str) -> str:
     return name.split("<", 1)[0].strip()
 
 
+def is_forward_declaration(node: dict) -> bool:
+    """True for a record that this TU declares but never defines.
+
+    clang's JSON AST marks a definition with ``completeDefinition`` and lists
+    the members under ``inner``; a bare declaration carries neither (an empty
+    but *defined* class still has both, so it is not mistaken for one).  A
+    class template owns its record as a child, so the question is delegated
+    there.
+
+    Such an entity must not contribute export patterns.  A published header
+    forward declares it precisely so consumers can hold an opaque
+    ``shared_ptr``/``unique_ptr`` or befriend it; with the type incomplete they
+    can name no member of it, so no symbol of theirs is reachable from the
+    published API.  Emitting the class-wide prefix anyway whitelisted members
+    that exist only in engine-internal headers
+    (``detail::HnswRabitqRuntimeAccess::set`` among them), which widened the
+    exported ABI surface past what the headers declare.
+    """
+    kind = node.get("kind", "")
+    if kind in ("CXXRecordDecl", "RecordDecl"):
+        return not node.get("completeDefinition") and not node.get("inner")
+    if kind in (
+        "ClassTemplateDecl",
+        "ClassTemplatePartialSpecializationDecl",
+    ):
+        inner = node.get("inner") or []
+        return bool(inner) and all(is_forward_declaration(child) for child in inner)
+    return False
+
+
 def walk(
     node: dict,
     stack: list[str],
@@ -401,7 +431,12 @@ def walk(
     name = clean_name(raw_name) if raw_name else None
     pushes = bool(name) and kind in DECL_KINDS and not skip_push
     qualified = "::".join([*stack, name] if pushes else stack)
-    if kind in DECL_KINDS and name and not node.get("isImplicit"):
+    if (
+        kind in DECL_KINDS
+        and name
+        and not node.get("isImplicit")
+        and not is_forward_declaration(node)
+    ):
         entities.append((DECL_KINDS[kind], qualified))
     if kind in BODYLESS_KINDS:
         return

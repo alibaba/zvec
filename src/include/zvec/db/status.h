@@ -16,6 +16,7 @@
 #include <iosfwd>
 #include <string>
 #include <type_traits>
+#include <vector>
 #include <zvec/detail/expected.hpp>
 #include <zvec/export.h>
 
@@ -38,7 +39,12 @@ namespace detail {
 constexpr int kStatusFormatBufferSize = 32;
 
 inline void append_status(std::string &out, const char *text) {
-  out.append(text);
+  // A null pointer appends nothing.  The formatter this replaced wrapped the
+  // pointer in a StringView, whose ``const char*`` constructor treats null as
+  // zero-length, whereas ``std::string::append(nullptr)`` is undefined.
+  if (text != nullptr) {
+    out.append(text);
+  }
 }
 
 inline void append_status(std::string &out, const std::string &text) {
@@ -96,6 +102,19 @@ append_status(std::string &out, T value) {
   // ``enum : unsigned`` holding 4000000000 as -294967296.  Promotion is also
   // what the implicit conversion in the formatter this replaced resolved to.
   append_status(out, +value);
+}
+
+/// ``std::vector<bool>`` subscripts are proxy objects rather than bools, so
+/// they match none of the overloads above; convert them the way the formatter
+/// this replaced did.
+template <typename T>
+inline typename std::enable_if<
+    std::is_class<T>::value &&
+        (std::is_same<T, std::vector<bool>::reference>::value ||
+         std::is_same<T, std::vector<bool>::const_reference>::value),
+    void>::type
+append_status(std::string &out, T value) {
+  append_status(out, static_cast<bool>(value));
 }
 
 /// Character literals are ambiguous next to string literals; require `"x"`.
