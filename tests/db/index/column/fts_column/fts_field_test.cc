@@ -236,11 +236,8 @@ TEST_F(FtsFieldTest, DictionaryReusesFencesAndResolvesEqualPrefixes) {
   for (bool mmap : {false, true}) {
     auto file = FtsContainerReader::Open(path_, mmap);
     ASSERT_TRUE(file);
-    const auto &pool = ailego::MemoryLimitPool::get_instance();
-    const auto before_field = pool.metadata_used();
     auto field = FtsFieldReader::Open(*file, 0);
     ASSERT_TRUE(field);
-    EXPECT_GT(pool.metadata_used(), before_field);
     auto before = (*file)->start_read_stats().range_reads;
     ASSERT_TRUE((*field)->lookup("20257"));
     auto first = (*file)->read_stats().range_reads;
@@ -252,6 +249,15 @@ TEST_F(FtsFieldTest, DictionaryReusesFencesAndResolvesEqualPrefixes) {
       EXPECT_EQ(i, found->ordinal());
     }
     EXPECT_FALSE((*field)->lookup("abcdefgh10999a"));
+    field->reset();
+
+    // Lookups can grow shared BufferPool metadata that outlives the field.
+    // Measure the reader's reservation on the same, already-warm container.
+    const auto &pool = ailego::MemoryLimitPool::get_instance();
+    const auto before_field = pool.metadata_used();
+    field = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(field);
+    EXPECT_GT(pool.metadata_used(), before_field);
     field->reset();
     EXPECT_EQ(pool.metadata_used(), before_field);
   }
