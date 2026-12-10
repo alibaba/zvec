@@ -518,9 +518,9 @@ class BufferStorage : public IndexStorage {
           try_read_resident_immutable(reads, count))
         return true;
 
-      // Copied results share one bounded allocation. Only returned slices
-      // retain its budget; an idle thread must not keep result bytes alive.
-      // Larger batches use individually owned buffers.
+        // Copied results share one bounded allocation. Only returned slices
+        // retain its budget; an idle thread must not keep result bytes alive.
+        // Larger batches use individually owned buffers.
 #if defined(__APPLE__) || (defined(__linux__) && !defined(__ANDROID__))
       // Both read-only backends can submit cold ranges together. A one-page
       // window would prevent Linux's batch AIO path from ever being reached.
