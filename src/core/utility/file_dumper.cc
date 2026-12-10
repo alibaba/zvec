@@ -17,13 +17,14 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_format.h>
 #include <zvec/core/framework/index_packer.h>
+#include "file_dumper_control.h"
 
 namespace zvec {
 namespace core {
 
 /*! File Dumper
  */
-struct FileDumper : public IndexDumper {
+struct FileDumper : public IndexDumper, public AbortableFileDumper {
  public:
   //! Constructor
   FileDumper() = default;
@@ -68,6 +69,12 @@ struct FileDumper : public IndexDumper {
       return IndexError_WriteData;
     }
     return 0;
+  }
+
+  void abort() noexcept override {
+    stab_.clear();
+    file_.close();
+    packer_.reset();
   }
 
   //! Close file

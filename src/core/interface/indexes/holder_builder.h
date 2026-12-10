@@ -14,12 +14,17 @@
 
 #pragma once
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/core/framework/index_converter.h>
 #include <zvec/core/framework/index_error.h>
@@ -31,16 +36,38 @@ namespace zvec::core_interface {
 
 inline constexpr uint64_t kInvalidKey = std::numeric_limits<uint64_t>::max();
 
+struct MemoryReservationOwner {
+  ailego::MemoryReservation memory_;
+};
+
 // Populated before publishing as IndexHolder, then kept immutable while a
 // builder borrows its vectors. Retaining the holder also retains every vector
-// returned by its existing multi-pass iterators.
+// returned by its existing multi-pass iterators. MemoryReservationOwner is the
+// first base class so the reservation is released only after features_ is
+// freed.
 template <core::IndexMeta::DataType DT>
 class StableMultiPassIndexHolder
-    : public core::MultiPassIndexHolder<DT>,
+    : private MemoryReservationOwner,
+      public core::MultiPassIndexHolder<DT>,
       public core::StableVectorHolder,
       public std::enable_shared_from_this<StableMultiPassIndexHolder<DT>> {
  public:
   using core::MultiPassIndexHolder<DT>::MultiPassIndexHolder;
+
+  void reserve_budgeted(size_t count, size_t payload_bytes) {
+    const size_t entry_bytes =
+        sizeof(typename decltype(this->features_)::value_type);
+    if (count > 0 && entry_bytes > std::numeric_limits<size_t>::max() / count) {
+      throw std::bad_alloc();
+    }
+    const size_t array_bytes = count * entry_bytes;
+    if (payload_bytes > std::numeric_limits<size_t>::max() - array_bytes) {
+      throw std::bad_alloc();
+    }
+    const size_t total_bytes = array_bytes + payload_bytes;
+    memory_.add_for_allocation(total_bytes, [&] { this->reserve(count); });
+    budget_memory_ = true;
+  }
 
   int retain_stable_data(std::shared_ptr<const void> *lifetime) override {
     if (!lifetime) return core::IndexError_InvalidArgument;
@@ -49,46 +76,117 @@ class StableMultiPassIndexHolder
     *lifetime = std::move(owner);
     return 0;
   }
+
+  bool budget_borrowed_tables() const override {
+    return budget_memory_;
+  }
+
+ private:
+  bool budget_memory_{false};
 };
 
-template <core::IndexMeta::DataType DT, typename T>
+// The cache allocator charges the new slot array before releasing the old one.
+// Use the same budget policy for each separately allocated vector payload.
+template <typename DocCache>
+inline int AddToDocCache(DocCache &doc_cache,
+                         std::atomic<uint32_t> &doc_cache_count,
+                         uint32_t doc_id, const void *data,
+                         size_t vec_bytes) try {
+  // A collected row has the fixed width of the index. Overwrite its bytes
+  // under the caller's cache lock without allocating a second payload.
+  if (doc_id < doc_cache.size() && doc_cache[doc_id].first != kInvalidKey) {
+    auto &existing = doc_cache[doc_id].second;
+    if (existing.size() != vec_bytes) return core::IndexError_Mismatch;
+    std::memmove(existing.data(), data, vec_bytes);
+    return 0;
+  }
+
+  if (doc_id >= doc_cache.max_size()) {
+    return core::IndexError_NoMemory;
+  }
+  using Entry = typename DocCache::value_type;
+  using Payload = typename Entry::second_type;
+  const typename Payload::allocator_type allocator(doc_cache.get_allocator());
+  Payload payload(static_cast<const char *>(data), vec_bytes, allocator);
+  const size_t needed_size = static_cast<size_t>(doc_id) + 1;
+  if (needed_size > doc_cache.size()) {
+    const size_t old_capacity = doc_cache.capacity();
+    if (needed_size > old_capacity) {
+      const size_t next_capacity = old_capacity <= doc_cache.max_size() / 2
+                                       ? old_capacity * 2
+                                       : needed_size;
+      doc_cache.reserve((std::max)(needed_size, next_capacity));
+    }
+    doc_cache.resize(needed_size, Entry{kInvalidKey, Payload(allocator)});
+  }
+  doc_cache[doc_id] = Entry{doc_id, std::move(payload)};
+  doc_cache_count.fetch_add(1, std::memory_order_release);
+  return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
+}
+
+template <core::IndexMeta::DataType DT, typename T, typename DocCache>
 inline int BuildMultiPassHolderImpl(
-    uint32_t dimension,
-    const std::vector<std::pair<uint64_t, std::string>> &doc_cache,
-    core::IndexHolder::Pointer *holder_out) {
-  auto holder = std::make_shared<StableMultiPassIndexHolder<DT>>(dimension);
+    uint32_t dimension, const DocCache &doc_cache, bool budget_memory,
+    core::IndexHolder::Pointer *holder_out) try {
+  size_t valid_count = 0;
+  size_t payload_bytes = 0;
   for (const auto &doc : doc_cache) {
     if (doc.first == kInvalidKey) {
       continue;
     }
-    ailego::NumericalVector<T> vec(doc.second);
-    if (!holder->emplace(doc.first, vec)) {
+    ++valid_count;
+    if (budget_memory) {
+      if (doc.second.size() >
+          std::numeric_limits<size_t>::max() - payload_bytes) {
+        return core::IndexError_NoMemory;
+      }
+      payload_bytes += doc.second.size();
+    }
+  }
+  auto holder = std::make_shared<StableMultiPassIndexHolder<DT>>(dimension);
+  if (budget_memory) {
+    holder->reserve_budgeted(valid_count, payload_bytes);
+  } else {
+    holder->reserve(valid_count);
+  }
+  for (const auto &doc : doc_cache) {
+    if (doc.first == kInvalidKey) {
+      continue;
+    }
+    ailego::NumericalVector<T> vec(
+        std::string(doc.second.data(), doc.second.size()));
+    if (!holder->emplace(doc.first, std::move(vec))) {
       LOG_ERROR("Failed to add vector");
       return core::IndexError_Runtime;
     }
   }
   *holder_out = holder;
   return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
-inline int BuildMultiPassHolder(
-    DataType data_type, uint32_t dimension,
-    const std::vector<std::pair<uint64_t, std::string>> &doc_cache,
-    const core::IndexConverter::Pointer &converter,
-    core::IndexHolder::Pointer *holder) {
+template <typename DocCache>
+inline int BuildMultiPassHolder(DataType data_type, uint32_t dimension,
+                                const DocCache &doc_cache,
+                                const core::IndexConverter::Pointer &converter,
+                                core::IndexHolder::Pointer *holder,
+                                bool budget_memory = false) {
   int ret = 0;
   switch (data_type) {
     case DataType::DT_FP16:
       ret = BuildMultiPassHolderImpl<DataType::DT_FP16, uint16_t>(
-          dimension, doc_cache, holder);
+          dimension, doc_cache, budget_memory, holder);
       break;
     case DataType::DT_FP32:
       ret = BuildMultiPassHolderImpl<DataType::DT_FP32, float>(
-          dimension, doc_cache, holder);
+          dimension, doc_cache, budget_memory, holder);
       break;
     case DataType::DT_INT8:
       ret = BuildMultiPassHolderImpl<DataType::DT_INT8, uint8_t>(
-          dimension, doc_cache, holder);
+          dimension, doc_cache, budget_memory, holder);
       break;
     default:
       LOG_ERROR("data_type is not support");
@@ -98,8 +196,14 @@ inline int BuildMultiPassHolder(
     return ret;
   }
   if (converter) {
-    core::IndexConverter::TrainAndTransform(converter, *holder);
+    ret = core::IndexConverter::TrainAndTransform(converter, *holder);
+    if (ret != 0) {
+      return ret;
+    }
     *holder = converter->result();
+    if (!*holder) {
+      return core::IndexError_Runtime;
+    }
   }
   return 0;
 }

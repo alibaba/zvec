@@ -930,6 +930,10 @@ IndexStreamer::Context::Pointer HnswStreamer::create_context() const {
 
 IndexProvider::Pointer HnswStreamer::create_provider() const {
   LOG_DEBUG("HnswStreamer create provider");
+  if (ailego_unlikely(state_ != STATE_OPENED || !entity_)) {
+    LOG_ERROR("Open HnswStreamer first before creating a provider");
+    return nullptr;
+  }
 
   auto entity = entity_->clone();
   if (ailego_unlikely(!entity)) {

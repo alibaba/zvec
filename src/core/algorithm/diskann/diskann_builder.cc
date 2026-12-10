@@ -28,6 +28,7 @@
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/interface/index_factory.h>
 #include "algorithm/cluster/vector_mean.h"
+#include "utility/ordinal_access_holder.h"
 #include "utility/owned_vector_holder.h"
 #include "utility/prefix_index_holder.h"
 #include "utility/stable_vector_holder.h"
@@ -480,10 +481,11 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
   auto &codes = entity_.block_compressed_data();
   codes.resize(num_vecs * pq_chunk_num_);
 
-  auto iter = holder_->create_iterator();
-  if (!iter) {
-    LOG_ERROR("Create iterator for holder failed");
-    return IndexError_Runtime;
+  IndexHolder::Iterator::Pointer iter;
+  if (const int iter_ret = CreateHolderIterator(holder_.get(), &iter);
+      iter_ret != 0) {
+    LOG_ERROR("Create iterator for holder failed, ret=%d", iter_ret);
+    return iter_ret;
   }
 
   const size_t elem_size = build_meta_.element_size();
@@ -500,9 +502,11 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
     for (; cur < batch_size && id + cur < num_vecs && iter->is_valid();
          iter->next(), ++cur) {
       // The quantizer widens FP16 input internally — pass raw data directly.
+      const uint64_t key = iter->key();
       const void *data = iter->data();
+      if (int status = iter->status(); status != 0) return status;
       if (!data) return IndexError_ReadData;
-      if (iter->key() != entity_.get_key(id + cur)) return IndexError_Mismatch;
+      if (key != entity_.get_key(id + cur)) return IndexError_Mismatch;
       std::memcpy(block.data() + cur * elem_size, data, elem_size);
     }
     if (cur == 0) {
@@ -535,7 +539,9 @@ int DiskAnnBuilder::generate_quantized_data(IndexThreads::Pointer threads) {
     id += cur;
   }
 
-  if (id != num_vecs || iter->is_valid()) {
+  const bool has_more = id == num_vecs && iter->is_valid();
+  if (int status = iter->status(); status != 0) return status;
+  if (id != num_vecs || has_more) {
     LOG_ERROR("PQ generate: iterated %zu vectors, expected %zu", id, num_vecs);
     return IndexError_Runtime;
   }
@@ -802,10 +808,11 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
     return ret;
   }
   if (!lifetime) return IndexError_Runtime;
-  auto iter = graph_holder->create_iterator();
-  if (!iter) {
-    LOG_ERROR("Create iterator for holder failed");
-    return IndexError_Runtime;
+  IndexHolder::Iterator::Pointer iter;
+  if (const int iter_ret = CreateHolderIterator(graph_holder.get(), &iter);
+      iter_ret != 0) {
+    LOG_ERROR("Create iterator for holder failed, ret=%d", iter_ret);
+    return iter_ret;
   }
   ret = entity_.reserve_space(holder->count(), std::move(lifetime));
   if (ret != 0) return ret;
