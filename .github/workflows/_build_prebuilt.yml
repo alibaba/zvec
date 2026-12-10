@@ -311,29 +311,45 @@ jobs:
           # here while leaving its zvec::core / zvec::ailego / zvec::turbo
           # references unresolvable, because the engine archives are not
           # installed and the third-party libraries define none of zvec's own
-          # symbols.  Presence of a few inline engine symbols does not prove the
-          # merge happened either, so compare what the archive references
-          # against what it defines: every engine symbol it needs must be one it
-          # supplies.  Windows is skipped -- dumpbin is not on PATH in this job.
+          # symbols.  Nor does merely defining *some* engine symbol prove the
+          # merge happened -- a db-only archive already defines 221 of them,
+          # from inline and template code in the engine headers.  So compare
+          # what the archive references against what it defines: every engine
+          # symbol it needs must be one it supplies.
+          #
+          # Only flags every nm has: -u for undefined, -g for external.  The
+          # defined/undefined split is read off the address column instead of
+          # using --defined-only, whose short spelling (-U) the binutils in the
+          # manylinux image does not accept.  nm's stderr stays visible so that
+          # an nm behaving unexpectedly reports itself rather than aborting the
+          # step silently under pipefail.  Windows is skipped: dumpbin is not on
+          # PATH in this job, and the shared-library checks above cover it.
           if [ '${{ runner.os }}' != Windows ]; then
             ENGINE_RE='_ZN4zvec(4core|6ailego|5turbo)'
-            nm -u "$MERGED_ARCHIVE" 2>/dev/null \
+            UNDEFINED_FILE="$RUNNER_TEMP/engine_undefined.txt"
+            DEFINED_FILE="$RUNNER_TEMP/engine_defined.txt"
+            nm -u "$MERGED_ARCHIVE" \
               | { grep -oE "_?${ENGINE_RE}[A-Za-z0-9_]*" || true; } \
-              | sort -u > "$RUNNER_TEMP/engine_undefined.txt"
-            nm -gU "$MERGED_ARCHIVE" 2>/dev/null \
+              | sort -u > "$UNDEFINED_FILE"
+            # Both cctools and binutils print "address type name" for a defined
+            # symbol and "type name" for an undefined one; archive member
+            # headers match neither.
+            nm -g "$MERGED_ARCHIVE" \
+              | awk 'NF >= 3 && $1 ~ /^[0-9a-fA-F]+$/ { print $NF }' \
               | { grep -oE "_?${ENGINE_RE}[A-Za-z0-9_]*" || true; } \
-              | sort -u > "$RUNNER_TEMP/engine_defined.txt"
-            if [ ! -s "$RUNNER_TEMP/engine_defined.txt" ]; then
-              echo "::error::libzvec.a defines no engine symbols; the merge produced a db-only archive"
+              | sort -u > "$DEFINED_FILE"
+            if [ ! -s "$DEFINED_FILE" ]; then
+              echo "::error::found no engine symbols defined in libzvec.a: either the engine objects were not merged into it, or nm's output is not shaped as expected on this runner"
+              nm -g "$MERGED_ARCHIVE" | head -5
               exit 1
             fi
-            UNRESOLVED=$(comm -23 "$RUNNER_TEMP/engine_undefined.txt" "$RUNNER_TEMP/engine_defined.txt")
+            UNRESOLVED=$(comm -23 "$UNDEFINED_FILE" "$DEFINED_FILE")
             if [ -n "$UNRESOLVED" ]; then
-              echo "::error::libzvec.a references engine symbols it does not define; the engine objects were not merged into it"
+              echo "::error::libzvec.a references $(echo "$UNRESOLVED" | wc -l | tr -d ' ') engine symbols it does not define; the engine objects were not merged into it"
               echo "$UNRESOLVED" | head -5
               exit 1
             fi
-            echo "merged archive defines all $(wc -l < "$RUNNER_TEMP/engine_undefined.txt" | tr -d ' ') engine symbols it references"
+            echo "merged archive defines all $(wc -l < "$UNDEFINED_FILE" | tr -d ' ') engine symbols it references"
           fi
           echo "engine artifacts absent, merged archive present: $(basename "$MERGED_ARCHIVE")"
 
