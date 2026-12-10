@@ -27,7 +27,7 @@ FtsRecallNode::FtsRecallNode(Segment::Ptr segment, QueryInfo::Ptr query_info,
     : segment_(std::move(segment)),
       query_info_(std::move(query_info)),
       doc_filter_(std::move(doc_filter)),
-      fetched_columns_(query_info_->get_all_fetched_scalar_field_names()),
+      fetched_columns_(query_info_->get_selected_scalar_field_names()),
       batch_size_(batch_size) {
   auto table = segment_->fetch(fetched_columns_, std::vector<int>{});
   // Append BM25 score column so downstream fill_doc_score() surfaces it to

@@ -14,6 +14,7 @@
 
 #include "query_analyzer.h"
 #include <cstddef>
+#include <unordered_set>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/pattern/expected.hpp>
 #include <zvec/ailego/utility/string_helper.h>
@@ -205,7 +206,9 @@ Result<QueryInfo::Ptr> QueryAnalyzer::create_queryinfo_from_sqlinfo(
         Status::InternalError("create querynode from node failed: ", err));
   }
 
-  // set select element info
+  // set select element info (deduplicate after expanding '*', keeping first
+  // occurrence so scan, recall nodes, and result conversion share unique names)
+  std::unordered_set<std::string> seen_select_fields;
   for (const auto &select_elem_info : select_info->selected_elems()) {
     if (select_elem_info->is_empty()) {
       continue;  // leave query_field to be null
@@ -215,7 +218,8 @@ Result<QueryInfo::Ptr> QueryAnalyzer::create_queryinfo_from_sqlinfo(
       query_info->set_asterisk(true);
       for (auto &forward_field : schema.forward_fields()) {
         if (!zvec::FieldSchema::is_vector_field(
-                forward_field->element_data_type())) {
+                forward_field->element_data_type()) &&
+            seen_select_fields.insert(forward_field->name()).second) {
           query_info->add_query_field(std::make_shared<QueryFieldInfo>(
               forward_field->name(), "", "", "", false));
         }
@@ -223,16 +227,18 @@ Result<QueryInfo::Ptr> QueryAnalyzer::create_queryinfo_from_sqlinfo(
       continue;
     }
 
-    query_info->add_query_field(std::make_shared<QueryFieldInfo>(
-        select_elem_info->field_name(), select_elem_info->alias(),
-        select_elem_info->func_name(), select_elem_info->func_param(),
-        select_elem_info->is_func_param_asterisk()));
+    if (seen_select_fields.insert(select_elem_info->field_name()).second) {
+      query_info->add_query_field(std::make_shared<QueryFieldInfo>(
+          select_elem_info->field_name(), select_elem_info->alias(),
+          select_elem_info->func_name(), select_elem_info->func_param(),
+          select_elem_info->is_func_param_asterisk()));
+    }
   }
 
   if (select_info->include_vector()) {
     query_info->set_include_vector(true);
     for (auto &index_field : schema.vector_fields()) {
-      if (!query_info->exists_in_query_fields(index_field->name())) {
+      if (seen_select_fields.insert(index_field->name()).second) {
         query_info->add_query_field(std::make_shared<QueryFieldInfo>(
             index_field->name(), "", "", "", false));
       }
