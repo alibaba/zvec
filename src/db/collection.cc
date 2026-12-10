@@ -1616,7 +1616,10 @@ Result<WriteResults> CollectionImpl::write_impl(std::vector<Doc> &docs,
   for (auto &&doc : docs) {
     if (need_switch_to_new_segment()) {
       auto s = switch_to_new_segment_for_writing();
-      CHECK_RETURN_STATUS_EXPECTED(s);
+      if (!s.ok()) {
+        results.resize(docs.size(), s);
+        break;
+      }
     }
 
     Status s;
@@ -1694,12 +1697,6 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
     return writing_segment_->flush();
   }
 
-  auto s = writing_segment_->dump();
-  CHECK_RETURN_STATUS(s);
-
-  s = segment_manager_->add_segment(writing_segment_);
-  CHECK_RETURN_STATUS(s);
-
   // when create new segment, segment meta should create a first new block
   // meta
   auto new_segment = Segment::CreateAndOpen(
@@ -1711,10 +1708,24 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
     return new_segment.error();
   }
 
+  auto s = writing_segment_->dump();
+  if (!s.ok()) {
+    auto cleanup_status = new_segment.value()->destroy();
+    if (!cleanup_status.ok()) {
+      return Status::InternalError(
+          s.message(),
+          "; replacement cleanup failed: ", cleanup_status.message());
+    }
+    return s;
+  }
+
   Version version = version_manager_->get_current_version();
   auto writing_segment_meta = writing_segment_->meta();
   writing_segment_->remove_writing_forward_block();
   s = version.add_persisted_segment_meta(writing_segment_meta);
+  CHECK_RETURN_STATUS(s);
+
+  s = segment_manager_->add_segment(writing_segment_);
   CHECK_RETURN_STATUS(s);
 
   writing_segment_ = new_segment.value();
