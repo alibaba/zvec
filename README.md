@@ -60,7 +60,7 @@
 
 ## 📦 Installation
 
-Zvec offers SDKs in multiple languages, maintained either by the Zvec team or by the community:
+Zvec offers SDKs in multiple languages. The Zvec team maintains the official ones; community projects maintain theirs independently, so check their release notes before upgrading:
 
 | Language | Install / Dependency | Source | Maintainer |
 | --- | --- | --- | --- |
@@ -74,10 +74,6 @@ Zvec offers SDKs in multiple languages, maintained either by the Zvec team or by
 | [.NET / C#](https://www.nuget.org/packages/Zvec) | `dotnet add package Zvec` | [zvec-dotnet](https://github.com/thebitbrine/zvec-dotnet) | Community · [@thebitbrine](https://github.com/thebitbrine) |
 | [.NET / C#](https://www.nuget.org/packages/ZVec.NET) | `dotnet add package ZVec.NET --prerelease` | [AdamSystems.ZVec.NET](https://github.com/ahmedSamir50/AdamSystems.ZVec.NET) | Community · [@ahmedSamir50](https://github.com/ahmedSamir50) |
 | [Elixir](https://hex.pm/packages/zvex) | `{:zvex, "~> 0.4"}` | [zvex](https://github.com/edlontech/zvex) | Community · [@ycastorium](https://github.com/ycastorium) |
-
-Python requires 64-bit Python 3.10–3.14; Java requires Java 8+.
-
-Community SDKs are maintained and supported independently by their projects; check their release notes before upgrading.
 
 Building a binding for another language? Start from the C API above and open an issue — bindings live in their own repositories, and we will list yours here.
 

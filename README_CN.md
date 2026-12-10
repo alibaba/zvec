@@ -59,7 +59,7 @@
 
 ## 📦 安装
 
-Zvec 提供多语言 SDK，分为 Zvec 团队官方维护与社区维护：
+Zvec 提供多语言 SDK。官方 SDK 由 Zvec 团队维护；社区 SDK 由各项目独立维护，升级前请查看对应仓库的发布说明：
 
 | 语言 | 安装 / 依赖 | 源码 | 维护方 |
 | --- | --- | --- | --- |
@@ -73,10 +73,6 @@ Zvec 提供多语言 SDK，分为 Zvec 团队官方维护与社区维护：
 | [.NET / C#](https://www.nuget.org/packages/Zvec) | `dotnet add package Zvec` | [zvec-dotnet](https://github.com/thebitbrine/zvec-dotnet) | 社区 · [@thebitbrine](https://github.com/thebitbrine) |
 | [.NET / C#](https://www.nuget.org/packages/ZVec.NET) | `dotnet add package ZVec.NET --prerelease` | [AdamSystems.ZVec.NET](https://github.com/ahmedSamir50/AdamSystems.ZVec.NET) | 社区 · [@ahmedSamir50](https://github.com/ahmedSamir50) |
 | [Elixir](https://hex.pm/packages/zvex) | `{:zvex, "~> 0.4"}` | [zvex](https://github.com/edlontech/zvex) | 社区 · [@ycastorium](https://github.com/ycastorium) |
-
-Python 需 64 位 Python 3.10–3.14；Java 需 Java 8+。
-
-社区 SDK 由各项目独立维护和支持，升级前请查看对应仓库的发布说明。
 
 想为其他语言做绑定？从上面的 C API 入手并提个 issue——绑定放在各自仓库维护，我们会把你的项目收录到这里。
 
