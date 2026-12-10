@@ -2571,8 +2571,9 @@ TEST_F(FtsFieldTest, OrTopKRejectsNegativeAndNonFiniteSkipMaxScore) {
       ASSERT_GE(bytes->size(), format::kPostingSkipBytes);
       uint32_t bits = 0;
       std::memcpy(&bits, &bad_score, sizeof(bits));
-      bytes->replace(4, sizeof(bits), reinterpret_cast<const char *>(&bits),
-                     sizeof(bits));
+      std::string encoded;
+      format::AppendU32(bits, &encoded);
+      bytes->replace(4, encoded.size(), encoded);
     });
     for (bool mmap : {false, true}) {
       auto file = FtsContainerReader::Open(path_, mmap);
@@ -2676,6 +2677,165 @@ TEST_F(FtsFieldTest,
     for (size_t i = 0; i < down_expected.size(); ++i) {
       EXPECT_EQ(down_expected[i].doc_id, (*down_actual)[i].doc_id);
       EXPECT_EQ(down_expected[i].score, (*down_actual)[i].score);
+    }
+  }
+}
+
+TEST_F(FtsFieldTest, OrTopKPropagatesSkippedMiddleBlockLengthCorruption) {
+  // High-boost term hits doc 1024 in the final window, causing a point probe
+  // to advance the non-essential term directly to its final block (skipping
+  // block 3 containing corrupted doc 768). Unverified readers must still catch
+  // the corrupted middle block.
+  constexpr uint32_t kRows = 1028;
+  std::vector<uint32_t> a_docs;
+  for (uint32_t i = 0; i < 513; ++i) {
+    a_docs.push_back(i * 2);  // 0, 2, ..., 1024 (block 3 covers 768..1022)
+  }
+  std::vector<uint32_t> b_docs;
+  for (uint32_t i = 0; i < 256; ++i) {
+    b_docs.push_back(i * 2);  // 0, 2, ..., 510
+  }
+  b_docs.push_back(
+      1024u);  // Forces final-window point probe into a's last blk.
+
+  std::vector<uint32_t> doc_lens(kRows, 0u);
+  uint64_t total_tokens = 0;
+  for (uint32_t d : a_docs) {
+    doc_lens[d] += 1u;
+    total_tokens += 1u;
+  }
+  for (uint32_t d : b_docs) {
+    doc_lens[d] += 1u;
+    total_tokens += 1u;
+  }
+
+  auto dumper = core::IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, dumper->create(path_));
+  auto container = FtsContainerWriter::Create(dumper, 4096, workspace_);
+  ASSERT_TRUE(container);
+  format::Metadata metadata;
+  metadata.base_id[0] = 1;
+  metadata.base_generation = 9;
+  metadata.row_count = kRows;
+  format::FieldMetadata info;
+  info.id[0] = 2;
+  info.incarnation[0] = 100;
+  info.name = "text_0";
+  info.present_count = kRows;
+  info.scoring_document_count = kRows;
+  info.total_tokens = total_tokens;
+  auto writer = FtsFieldWriter::Create(kRows, info, {}, workspace_);
+  ASSERT_TRUE(writer);
+  for (uint32_t d = 0; d < kRows; ++d) {
+    ASSERT_TRUE((*writer)->add_document(d, true, doc_lens[d]).ok());
+  }
+  ASSERT_TRUE((*writer)->finish_documents().ok());
+  for (const auto &[name, docs] :
+       std::vector<std::pair<std::string, const std::vector<uint32_t> *>>{
+           {"a", &a_docs}, {"b", &b_docs}}) {
+    ASSERT_TRUE((*writer)->begin_term(name).ok());
+    for (uint32_t d : *docs) {
+      bool emitted = false;
+      ASSERT_TRUE((*writer)
+                      ->add_posting(d, 1u,
+                                    [&]() -> Result<std::optional<uint32_t>> {
+                                      if (emitted) {
+                                        return std::optional<uint32_t>{};
+                                      }
+                                      emitted = true;
+                                      return std::optional<uint32_t>{0u};
+                                    })
+                      .ok());
+    }
+    ASSERT_TRUE((*writer)->end_term().ok());
+  }
+  auto completed = (*writer)->finish(container->get(), 0);
+  ASSERT_TRUE(completed);
+  metadata.fields.push_back(*completed);
+  ASSERT_TRUE((*container)->finish(metadata).ok());
+
+  rewrite("field.0.doclen", [](std::string *bytes) {
+    const size_t offset = format::DocLengthLayout::kHeaderBytes + 768;
+    ASSERT_LT(offset, bytes->size());
+    (*bytes)[offset] = 0;  // Corrupt middle-block doc 768 while valid CRC.
+  });
+
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(path_, mmap);
+    ASSERT_TRUE(file);
+    auto field = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(field);
+    FtsColumnIndexer query;
+    ASSERT_TRUE(query.open_reader(*field));
+    OrNode ast;
+    ast.children.push_back(std::make_unique<TermNode>("a"));
+    auto b_node = std::make_unique<TermNode>("b");
+    b_node->boost = 10.0f;
+    ast.children.push_back(std::move(b_node));
+    FtsQueryParams params;
+    params.topk = 1u;
+    auto actual = query.search(ast, params);
+    ASSERT_FALSE(actual) << "mmap=" << mmap;
+    EXPECT_EQ(StatusCode::INTERNAL_ERROR, actual.error().code());
+  }
+}
+
+TEST_F(FtsFieldTest, OrTopKMatchesBatchBitExactWithBoostedTwoTerms) {
+  // Exercises AddWeightedNorm non-FMA rounding: two packed terms hitting 256
+  // shared rows with boosts 1.0f and 2.0f must match CreateBatchDisjunction
+  // bit-for-bit on every row (including when compiled with -march=haswell).
+  build({{"a", 256, 1}, {"b", 256, 1}}, 1, 600);
+  for (bool mmap : {false, true}) {
+    auto file = FtsContainerReader::Open(path_, mmap);
+    ASSERT_TRUE(file);
+    auto field = FtsFieldReader::Open(*file, 0);
+    ASSERT_TRUE(field);
+    auto reader = OpenCustomFtsReader(*field);
+    ASSERT_TRUE(reader);
+    auto ra = (*reader)->lookup("a");
+    auto rb = (*reader)->lookup("b");
+    ASSERT_TRUE(ra && *ra && rb && *rb);
+
+    auto iter =
+        CreateBatchDisjunction({{*ra, 1.0f}, {*rb, 2.0f}}, (*reader)->scorer());
+    ASSERT_TRUE(iter && *iter);
+    FtsTopK expected_topk(256u);
+    while (true) {
+      const uint32_t doc = (*iter)->next_doc();
+      if (doc == DocIterator::NO_MORE_DOCS) {
+        break;
+      }
+      expected_topk.add(doc, (*iter)->score());
+    }
+    ASSERT_TRUE((*iter)->status().ok());
+    const auto expected = expected_topk.drain();
+    ASSERT_EQ(256u, expected.size());
+
+    FtsColumnIndexer query;
+    ASSERT_TRUE(query.open_reader(*field));
+    OrNode ast;
+    auto a_node = std::make_unique<TermNode>("a");
+    a_node->boost = 1.0f;
+    auto b_node = std::make_unique<TermNode>("b");
+    b_node->boost = 2.0f;
+    ast.children.push_back(std::move(a_node));
+    ast.children.push_back(std::move(b_node));
+
+    for (int pass = 0; pass < 2; ++pass) {
+      FtsQueryParams params;
+      params.topk = 256u;
+      auto actual = query.search(ast, params);
+      ASSERT_TRUE(actual);
+      ASSERT_EQ(expected.size(), actual->size());
+      for (size_t i = 0; i < expected.size(); ++i) {
+        uint32_t exp_bits = 0, act_bits = 0;
+        std::memcpy(&exp_bits, &expected[i].score, sizeof(exp_bits));
+        std::memcpy(&act_bits, &(*actual)[i].score, sizeof(act_bits));
+        EXPECT_EQ(expected[i].doc_id, (*actual)[i].doc_id)
+            << "mmap=" << mmap << " pass=" << pass << " i=" << i;
+        EXPECT_EQ(exp_bits, act_bits)
+            << "mmap=" << mmap << " pass=" << pass << " i=" << i;
+      }
     }
   }
 }

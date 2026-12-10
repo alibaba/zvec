@@ -149,6 +149,7 @@ FtsFieldReader::~FtsFieldReader() {
     const size_t bytes = or_cache_charged_bytes_;
     or_block_norms_.reset();
     or_block_max_tf_.reset();
+    or_block_validated_.reset();
     or_term_norms_.reset();
     or_block_count_ = 0;
     or_term_slots_ = 0;
@@ -203,9 +204,17 @@ void FtsFieldReader::prepare_or_cache() {
     const size_t block_budget = (limit * 3) / 4;
     constexpr size_t kPerBlockBytes =
         sizeof(std::atomic<uint16_t>) + sizeof(std::atomic<uint8_t>);
-    const size_t block_slots = static_cast<size_t>(
-        std::min<uint64_t>(records, block_budget / kPerBlockBytes));
-    const size_t block_bytes = block_slots * kPerBlockBytes;
+    size_t block_slots = static_cast<size_t>(std::min<uint64_t>(
+        records, (block_budget * 8) / (kPerBlockBytes * 8 + 1)));
+    while (block_slots > 0 &&
+           block_slots * kPerBlockBytes +
+                   ((block_slots + 63u) >> 6) * sizeof(std::atomic<uint64_t>) >
+               block_budget) {
+      --block_slots;
+    }
+    const size_t validated_words = (block_slots + 63u) >> 6;
+    const size_t block_bytes = block_slots * kPerBlockBytes +
+                               validated_words * sizeof(std::atomic<uint64_t>);
 
     const size_t term_budget = limit - block_bytes;
     const size_t max_term_slots = term_budget / sizeof(std::atomic<uint64_t>);
@@ -239,11 +248,14 @@ void FtsFieldReader::prepare_or_cache() {
     }
     std::unique_ptr<std::atomic<uint16_t>[]> blocks;
     std::unique_ptr<std::atomic<uint8_t>[]> max_tfs;
+    std::unique_ptr<std::atomic<uint64_t>[]> validated;
     std::unique_ptr<std::atomic<uint64_t>[]> terms;
     if (block_slots > 0) {
       blocks.reset(new (std::nothrow) std::atomic<uint16_t>[block_slots]);
       max_tfs.reset(new (std::nothrow) std::atomic<uint8_t>[block_slots]);
-      if (!blocks || !max_tfs) {
+      validated.reset(new (std::nothrow)
+                          std::atomic<uint64_t>[validated_words]);
+      if (!blocks || !max_tfs || !validated) {
         pool.release_metadata(total_bytes);
         or_cache_bytes.fetch_sub(total_bytes, std::memory_order_relaxed);
         return;
@@ -251,6 +263,9 @@ void FtsFieldReader::prepare_or_cache() {
       for (size_t i = 0; i < block_slots; ++i) {
         blocks[i].store(kBf16Unknown, std::memory_order_relaxed);
         max_tfs[i].store(kMaxTfUnknown, std::memory_order_relaxed);
+      }
+      for (size_t i = 0; i < validated_words; ++i) {
+        validated[i].store(0, std::memory_order_relaxed);
       }
     }
     if (term_slots > 0) {
@@ -266,6 +281,7 @@ void FtsFieldReader::prepare_or_cache() {
     }
     or_block_norms_ = std::move(blocks);
     or_block_max_tf_ = std::move(max_tfs);
+    or_block_validated_ = std::move(validated);
     or_block_count_ = block_slots;
     or_term_norms_ = std::move(terms);
     or_term_slots_ = term_slots;

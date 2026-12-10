@@ -27,7 +27,7 @@
 #if defined(__SSE2__) || defined(_M_X64) || \
     (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
-#elif defined(__ARM_NEON) || defined(__aarch64__)
+#elif defined(AILEGO_ARM64_NEON)
 #include <arm_neon.h>
 #endif
 #include "fts_field.h"
@@ -56,21 +56,48 @@
 namespace zvec::fts {
 namespace {
 
+// Keep exact IEEE-754 non-FMA rounding for `weight * norm` and `acc + prod`
+// even when compiled with -march=haswell / -mfma / -ffp-contract=fast.
+ZVEC_FTS_ALWAYS_INLINE float MulFloatExact(float a, float b) {
 #if defined(__clang__)
-__attribute__((always_inline)) inline float AddWeightedNorm(float acc,
-                                                            float weight,
-                                                            float norm) {
+#pragma clang fp contract(off)
+  return a * b;
+#elif defined(__GNUC__)
+  float prod = a * b;
+#if defined(__x86_64__) || defined(__i386__)
+  asm("" : "+x"(prod));
+#elif defined(__aarch64__)
+  asm("" : "+w"(prod));
+#else
+  volatile float v = prod;
+  prod = v;
+#endif
+  return prod;
+#else
+  return a * b;
+#endif
+}
+
+ZVEC_FTS_ALWAYS_INLINE float AddFloatExact(float a, float b) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+  return a + b;
+#else
+  return a + b;
+#endif
+}
+
+ZVEC_FTS_ALWAYS_INLINE float AddWeightedNorm(float acc, float weight,
+                                             float norm) {
+#if defined(__clang__)
 #pragma clang fp contract(off)
   const float prod = weight * norm;
   return acc + prod;
-}
 #else
-ZVEC_FTS_ALWAYS_INLINE float AddWeightedNorm(float acc, float weight,
-                                             float norm) {
-  const float prod = weight * norm;
+  const float prod = MulFloatExact(weight, norm);
   return acc + prod;
-}
 #endif
+}
 
 constexpr uint16_t kBf16Unknown = 0x0000u;
 constexpr uint16_t kBf16Zero = 0x8000u;
@@ -497,7 +524,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     uint32_t pos{0};
     uint32_t cur_doc{UINT32_MAX};
     bool eof{false};
-    bool fully_exhausted{false};
+    uint64_t validated_prefix{0};
     bool needs_seek{true};
     bool rewound{false};
     uint32_t block_scored_count{0};
@@ -523,7 +550,8 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
            const FtsSectionReader::Layout &lengths_layout,
            const format::DocLengthLayout &length_layout,
            std::atomic<uint16_t> *or_block_norms,
-           std::atomic<uint8_t> *or_block_max_tf, size_t or_block_count,
+           std::atomic<uint8_t> *or_block_max_tf,
+           std::atomic<uint64_t> *or_block_validated, size_t or_block_count,
            std::atomic<uint64_t> *or_term_norms, size_t or_term_slots,
            const float *norm_lut_flat, const float *dl_bound_lut_flat,
            bool norm_lut_valid)
@@ -543,6 +571,8 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
         can_use_or_blocks_(same_norm_ && !verified_persisted_ &&
                            or_block_norms != nullptr),
         can_use_or_max_tf_(can_use_or_blocks_ && or_block_max_tf != nullptr),
+        can_use_or_validated_(can_use_or_blocks_ &&
+                              or_block_validated != nullptr),
         can_use_or_terms_(same_norm_ && !verified_persisted_ &&
                           or_term_norms != nullptr),
         unit_tf_bound_code_(can_use_or_blocks_
@@ -556,6 +586,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
         postings_pin_(postings_layout),
         or_block_norms_(or_block_norms),
         or_block_max_tf_(or_block_max_tf),
+        or_block_validated_(or_block_validated),
         or_block_count_(or_block_count),
         or_term_norms_(or_term_norms),
         or_term_slots_(or_term_slots),
@@ -750,7 +781,8 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
   ZVEC_FTS_ALWAYS_INLINE float score_one_fast(float weight, uint32_t tf,
                                               uint32_t dl) const {
     if (use_lut_ && dl < kOrNormLutSize && tf - 1u < kOrNormLutMaxTf) {
-      return weight * norm_lut_flat_[(tf - 1u) * kOrNormLutSize + dl];
+      return MulFloatExact(weight,
+                           norm_lut_flat_[(tf - 1u) * kOrNormLutSize + dl]);
     }
     return BM25Scorer::score_payload(weight, tf, dl, params_, avg_dl_);
   }
@@ -1343,7 +1375,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
       if (orig16 < cold[s].min_ne) {
         cold[s].min_ne = orig16;
       }
-      hot[s].acc += sc;
+      hot[s].acc = AddFloatExact(hot[s].acc, sc);
     }
     ne_hit_count_ = hcount;
     return Status::OK();
@@ -1872,6 +1904,28 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     return Status::OK();
   }
 
+  ZVEC_FTS_ALWAYS_INLINE bool is_block_validated_cached(uint64_t slot) const {
+    return (or_block_validated_[slot >> 6].load(std::memory_order_relaxed) &
+            (uint64_t{1} << (slot & 63u))) != 0;
+  }
+
+  ZVEC_FTS_ALWAYS_INLINE void mark_block_validated_cached(uint64_t slot) const {
+    or_block_validated_[slot >> 6].fetch_or(uint64_t{1} << (slot & 63u),
+                                            std::memory_order_relaxed);
+  }
+
+  ZVEC_FTS_ALWAYS_INLINE void mark_block_validated(OrClause &c,
+                                                   uint64_t ord) const {
+    if (ord == c.validated_prefix) {
+      ++c.validated_prefix;
+    }
+    if (can_use_or_validated_ &&
+        c.meta->posting_tag == format::PostingTag::kPacked &&
+        c.first_skip + ord < or_block_count_) {
+      mark_block_validated_cached(c.first_skip + ord);
+    }
+  }
+
   ZVEC_FTS_ALWAYS_INLINE void record_block_scored(OrClause &c, uint32_t start,
                                                   uint32_t cnt,
                                                   float batch_max_norm) {
@@ -1888,9 +1942,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
       return;
     }
     if (c.block_scored_count == c.block.count) {
-      if (c.loaded_block + 1 == c.block_count) {
-        c.fully_exhausted = true;
-      }
+      mark_block_validated(c, c.loaded_block);
       if (can_use_or_blocks_ &&
           c.meta->posting_tag == format::PostingTag::kPacked &&
           c.first_skip + c.loaded_block < or_block_count_) {
@@ -2087,52 +2139,71 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
                    : lengths_.at_batch(docs, tfs, cnt, batch_lengths_.data());
   }
 
-  ZVEC_FTS_NOINLINE Status validate_remaining_tails() {
+  ZVEC_FTS_NOINLINE Status validate_unvalidated_blocks() {
     for (size_t i = 0; i < clause_count_; ++i) {
       OrClause &c = active_[i];
-      if (c.fully_exhausted) {
-        continue;
-      }
       if (c.meta->posting_tag == format::PostingTag::kInline) {
-        uint32_t dl = 0;
-        auto st =
-            lengths_.at_present(c.meta->inline_doc, c.meta->inline_tf, &dl);
-        if (!st.ok()) {
-          return st;
+        if (c.validated_prefix == 0) {
+          uint32_t dl = 0;
+          auto st =
+              lengths_.at_present(c.meta->inline_doc, c.meta->inline_tf, &dl);
+          if (!st.ok()) {
+            return st;
+          }
+          c.validated_prefix = 1;
         }
-        c.fully_exhausted = true;
         continue;
       }
-      uint64_t ord = 0;
-      if (c.loaded_block != UINT64_MAX && c.loaded_block < c.block_count) {
-        if (c.block_scored_count < c.block.count) {
-          if (c.loaded_tf_width != 0) {
-            auto st = ensure_tfs(c);
+      if (c.validated_prefix >= c.block_count) {
+        continue;
+      }
+      const bool is_packed = c.meta->posting_tag == format::PostingTag::kPacked;
+      const bool use_bitmap = is_packed && can_use_or_validated_;
+      for (uint64_t ord = c.validated_prefix; ord < c.block_count; ++ord) {
+        if (use_bitmap && c.first_skip + ord < or_block_count_) {
+          const uint64_t slot = c.first_skip + ord;
+          if ((slot & 63u) == 0 && ord + 64 <= c.block_count &&
+              slot + 64 <= or_block_count_ &&
+              or_block_validated_[slot >> 6].load(std::memory_order_relaxed) ==
+                  ~uint64_t{0}) {
+            ord += 63;
+            continue;
+          }
+          if (is_block_validated_cached(slot)) {
+            continue;
+          }
+        }
+        if (c.loaded_block == ord) {
+          if (c.block_scored_count < c.block.count) {
+            if (c.loaded_tf_width != 0) {
+              auto st = ensure_tfs(c);
+              if (!st.ok()) {
+                return st;
+              }
+            }
+            auto st =
+                validate_block_lengths(c.block.docs.data(), c.block.tfs.data(),
+                                       c.loaded_tf_width == 0, c.block.count);
             if (!st.ok()) {
               return st;
             }
           }
-          auto st =
-              validate_block_lengths(c.block.docs.data(), c.block.tfs.data(),
-                                     c.loaded_tf_width == 0, c.block.count);
+        } else {
+          auto st = load_block(c, ord, /*need_tfs=*/true);
+          if (!st.ok()) {
+            return st;
+          }
+          st = validate_block_lengths(c.block.docs.data(), c.block.tfs.data(),
+                                      c.loaded_tf_width == 0, c.block.count);
           if (!st.ok()) {
             return st;
           }
         }
-        ord = c.loaded_block + 1;
-      }
-      for (; ord < c.block_count; ++ord) {
-        auto st = load_block(c, ord, /*need_tfs=*/true);
-        if (!st.ok()) {
-          return st;
-        }
-        st = validate_block_lengths(c.block.docs.data(), c.block.tfs.data(),
-                                    c.loaded_tf_width == 0, c.block.count);
-        if (!st.ok()) {
-          return st;
+        if (use_bitmap && c.first_skip + ord < or_block_count_) {
+          mark_block_validated_cached(c.first_skip + ord);
         }
       }
-      c.fully_exhausted = true;
+      c.validated_prefix = c.block_count;
     }
     return Status::OK();
   }
@@ -2183,7 +2254,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
         OrClause &c = active_[i];
         if (!c.eof && c.cur_doc == min_doc) {
           const uint32_t tf = c.loaded_tf_width == 0 ? 1u : c.block.tfs[c.pos];
-          sum += score_one_fast(c.weight, tf, dl);
+          sum = AddFloatExact(sum, score_one_fast(c.weight, tf, dl));
           ++c.pos;
           if (c.pos < c.block.count) {
             c.cur_doc = c.block.docs[c.pos];
@@ -2213,7 +2284,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     if (finite_bounds_ && thr_d_ > 0.0 &&
         static_cast<double>(ess.term_upper) <= thr_d_) {
       if (!verified_persisted_) {
-        return validate_remaining_tails();
+        return validate_unvalidated_blocks();
       }
       return Status::OK();
     }
@@ -2252,6 +2323,8 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
       if (!status.ok()) {
         return status;
       }
+      ess.block_scored_count = count;
+      mark_block_validated(ess, ord);
       if (can_use_or_blocks_ &&
           ess.meta->posting_tag == format::PostingTag::kPacked &&
           ess.first_skip + ord < or_block_count_) {
@@ -2274,12 +2347,17 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
           threshold_ = topk.threshold();
           if (finite_bounds_ && ess.term_upper <= threshold_) {
             if (!verified_persisted_) {
-              ess.block_scored_count = count;
-              return validate_remaining_tails();
+              return validate_unvalidated_blocks();
             }
             return Status::OK();
           }
         }
+      }
+    }
+    if (!verified_persisted_) {
+      auto st = validate_unvalidated_blocks();
+      if (!st.ok()) {
+        return st;
       }
     }
     if (ess.meta->posting_tag == format::PostingTag::kPacked) {
@@ -3340,7 +3418,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
         }
         if (global_ess_begin == clause_count_) {
           if (!verified_persisted_) {
-            return validate_remaining_tails();
+            return validate_unvalidated_blocks();
           }
           break;
         }
@@ -3368,7 +3446,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
       if (!any_g_needs_seek) {
         if (min_g_doc == UINT32_MAX) {
           if (!verified_persisted_) {
-            return validate_remaining_tails();
+            return validate_unvalidated_blocks();
           }
           break;
         }
@@ -3435,7 +3513,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
       base = end;
     }
     if (!verified_persisted_) {
-      return validate_remaining_tails();
+      return validate_unvalidated_blocks();
     }
     return Status::OK();
   }
@@ -3503,7 +3581,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
         }
       }
     }
-#elif defined(__ARM_NEON) || defined(__aarch64__)
+#elif defined(AILEGO_ARM64_NEON)
     float32x4_t v_cut = vdupq_n_f32(threshold_);
     const float32x4_t v_zero = vdupq_n_f32(0.0f);
     for (; rel < simd_len; rel += 4) {
@@ -3553,6 +3631,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
   bool verified_persisted_;
   bool can_use_or_blocks_;
   bool can_use_or_max_tf_;
+  bool can_use_or_validated_;
   bool can_use_or_terms_;
   uint16_t unit_tf_bound_code_;
   bool use_lut_;
@@ -3569,6 +3648,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
   uint64_t flat_postings_size_{0};
   std::atomic<uint16_t> *or_block_norms_;
   std::atomic<uint8_t> *or_block_max_tf_;
+  std::atomic<uint64_t> *or_block_validated_;
   size_t or_block_count_;
   std::atomic<uint64_t> *or_term_norms_;
   size_t or_term_slots_;
@@ -3643,6 +3723,7 @@ Status FtsFieldReader::collect_or_topk(
       same_norm && bounds_verified_.load(std::memory_order_acquire);
   std::atomic<uint16_t> *block_norms = nullptr;
   std::atomic<uint8_t> *block_max_tf = nullptr;
+  std::atomic<uint64_t> *block_validated = nullptr;
   size_t block_count = 0;
   std::atomic<uint64_t> *term_norms = nullptr;
   size_t term_slots = 0;
@@ -3650,6 +3731,7 @@ Status FtsFieldReader::collect_or_topk(
     prepare_or_cache();
     block_norms = or_block_norms_.get();
     block_max_tf = or_block_max_tf_.get();
+    block_validated = or_block_validated_.get();
     block_count = or_block_count_;
     term_norms = or_term_norms_.get();
     term_slots = or_term_slots_;
@@ -3669,8 +3751,8 @@ Status FtsFieldReader::collect_or_topk(
   static_assert(kNormLutMaxTf == kOrNormLutMaxTf);
   OrRunner runner(row_count(), stats, params, scorer_, verified_persisted,
                   postings_, skips_, lengths_, length_layout_, block_norms,
-                  block_max_tf, block_count, term_norms, term_slots,
-                  norm_lut_ptr, dl_bound_lut_ptr, norm_lut_valid);
+                  block_max_tf, block_validated, block_count, term_norms,
+                  term_slots, norm_lut_ptr, dl_bound_lut_ptr, norm_lut_valid);
   return runner.run(terms, dictionary_.get(), topk);
 }
 

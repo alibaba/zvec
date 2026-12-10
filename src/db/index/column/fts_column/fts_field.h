@@ -402,6 +402,7 @@ class FtsFieldReader : public std::enable_shared_from_this<FtsFieldReader> {
   std::once_flag or_cache_once_;
   std::unique_ptr<std::atomic<uint16_t>[]> or_block_norms_;
   std::unique_ptr<std::atomic<uint8_t>[]> or_block_max_tf_;
+  std::unique_ptr<std::atomic<uint64_t>[]> or_block_validated_;
   size_t or_block_count_{0};
   std::unique_ptr<std::atomic<uint64_t>[]> or_term_norms_;
   size_t or_term_slots_{0};
