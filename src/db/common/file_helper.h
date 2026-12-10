@@ -77,6 +77,12 @@ class FileHelper {
         path, seg_id, ailego::StringHelper::Concat(block_id, ".wal"));
   }
 
+  static std::string MakeWalEpochPath(const std::string &seg_path,
+                                      uint64_t epoch) {
+    return ailego::FileHelper::PathJoin(
+        seg_path, ailego::StringHelper::Concat("wal.epoch.", epoch));
+  }
+
   static std::string MakeSegmentPath(const std::string &path, uint32_t id,
                                      const std::string &suffix = "") {
     if (suffix.empty()) {
