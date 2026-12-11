@@ -93,6 +93,7 @@ Status IDMap::close() {
 
   Status status = rocksdb_context_.close();
   if (status.ok()) {
+    opened_ = false;
     LOG_INFO("Closed IDMap[%s]", working_dir_.c_str());
   } else {
     LOG_ERROR("Failed to close IDMap[%s]", working_dir_.c_str());
@@ -115,6 +116,12 @@ Status IDMap::flush() {
   return s;
 }
 
+Status IDMap::create_snapshot(const std::string &directory) {
+  return opened_
+             ? rocksdb_context_.create_checkpoint(directory)
+             : Status::FailedPrecondition("Cannot snapshot a closed ID map");
+}
+
 
 Status IDMap::upsert(const std::string &key, uint64_t doc_id) {
   if (!opened_) {
@@ -134,12 +141,29 @@ Status IDMap::upsert(const std::string &key, uint64_t doc_id) {
 }
 
 
-void IDMap::remove(const std::string &key) {
-  rocksdb_context_.db_->Delete(rocksdb_context_.write_opts_, key);
+Status IDMap::remove(const std::string &key) {
+  if (!opened_) {
+    return Status::FailedPrecondition("Cannot remove from a closed ID map");
+  }
+  auto status = rocksdb_context_.db_->Delete(rocksdb_context_.write_opts_, key);
+  return status.ok() ? Status::OK() : Status::InternalError(status.ToString());
+}
+
+
+Result<uint64_t> IDMap::lookup(const std::string &key) const {
+  uint64_t id;
+  auto status = get(key, &id);
+  if (!status.ok()) {
+    return tl::make_unexpected(status);
+  }
+  return id;
 }
 
 
 Status IDMap::get(const std::string &key, uint64_t *doc_id) const {
+  if (!opened_) {
+    return Status::FailedPrecondition("Cannot read a closed ID map");
+  }
   auto *db = rocksdb_context_.db_.get();
   rocksdb::PinnableSlice value;
   auto status = db->Get(rocksdb_context_.read_opts_, db->DefaultColumnFamily(),

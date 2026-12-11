@@ -20,6 +20,9 @@
 #include <vector>
 #include <gtest/gtest.h>
 #include <zvec/ailego/logger/logger.h>
+#include "db/common/constants.h"
+#include "db/index/common/delete_store.h"
+#include "db/index/common/id_map.h"
 
 using namespace zvec;
 namespace fs = std::filesystem;
@@ -82,6 +85,41 @@ struct RecordingLogger : public ailego::Logger {
 };
 
 }  // namespace
+
+TEST_F(RocksdbContextTest, IdSnapshotKeepsItsValueAfterSourceDeletion) {
+  auto map = IDMap::CreateAndOpen("source", path("source"), true, false);
+  ASSERT_TRUE(map);
+  ASSERT_TRUE(map->upsert("record", 42).ok());
+  ASSERT_TRUE(map->create_snapshot(path("snapshot")).ok());
+  ASSERT_TRUE(map->remove("record").ok());
+  auto missing = map->lookup("record");
+  ASSERT_TRUE(missing);
+  EXPECT_EQ(INVALID_DOC_ID, *missing);
+
+  auto snapshot =
+      IDMap::CreateAndOpen("snapshot", path("snapshot"), false, true);
+  ASSERT_TRUE(snapshot);
+  EXPECT_FALSE(snapshot->remove("record").ok());
+  auto stored = snapshot->lookup("record");
+  ASSERT_TRUE(stored);
+  EXPECT_EQ(42u, *stored);
+  ASSERT_TRUE(snapshot->close().ok());
+  EXPECT_FALSE(snapshot->lookup("record"));
+}
+
+TEST_F(RocksdbContextTest, PreparedDeletionSnapshotStaysDirtyUntilCommit) {
+  DeleteStore source("source");
+  source.mark_deleted(12);
+  ASSERT_FALSE(source.prepare_snapshot(path("missing/bitmap")).ok());
+  EXPECT_TRUE(source.modified_since_last_flush());
+  ASSERT_TRUE(source.prepare_snapshot(path("bitmap")).ok());
+  EXPECT_TRUE(source.modified_since_last_flush());
+  DeleteStore reopened("snapshot");
+  ASSERT_TRUE(reopened.load(path("bitmap")).ok());
+  EXPECT_TRUE(reopened.is_deleted(12));
+  source.checkpoint_committed();
+  EXPECT_FALSE(source.modified_since_last_flush());
+}
 
 TEST_F(RocksdbContextTest, CreateWritesOptionsFileOnce) {
   RocksdbContext empty;
