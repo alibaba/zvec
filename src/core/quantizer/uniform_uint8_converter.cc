@@ -22,6 +22,7 @@
 #include <core/quantizer/quantizer_params.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/interface/index_param.h>
+#include "utility/ordinal_access_holder.h"
 #include "../metric/metric_params.h"
 
 namespace zvec {
@@ -95,27 +96,31 @@ class UniformUint8Converter : public IndexConverter {
 
     ailego::ElapsedTime timer;
     AILEGO_DEFER([&]() { stats_.set_trained_costtime(timer.milli_seconds()); });
-    stats_.set_trained_count(0);
+    size_t trained_count = 0;
 
     float global_min = std::numeric_limits<float>::max();
     float global_max = std::numeric_limits<float>::lowest();
     bool all_integer = true;
 
-    auto iterator = holder->create_iterator();
-    if (!iterator) {
-      LOG_ERROR("UniformUint8Converter: failed to create iterator");
-      return IndexError_Runtime;
+    IndexHolder::Iterator::Pointer iterator;
+    if (const int iter_ret = CreateHolderIterator(holder.get(), &iterator);
+        iter_ret != 0) {
+      LOG_ERROR("UniformUint8Converter: failed to create iterator, ret=%d",
+                iter_ret);
+      return iter_ret;
     }
 
     for (; iterator->is_valid(); iterator->next()) {
       const auto *vector = static_cast<const float *>(iterator->data());
+      if (const int ret = iterator->status(); ret != 0) return ret;
+      if (!vector) return IndexError_ReadData;
       for (size_t i = 0; i < original_dimension_; ++i) {
         const float value = vector[i];
         if (!std::isfinite(value)) {
           LOG_ERROR(
               "UniformUint8Converter: non-finite training value "
               "(record_idx=%zu, dim_idx=%zu, value=%f)",
-              static_cast<size_t>(stats_.trained_count()), i, value);
+              trained_count, i, value);
           return IndexError_InvalidArgument;
         }
         global_min = std::min(global_min, value);
@@ -124,10 +129,12 @@ class UniformUint8Converter : public IndexConverter {
           all_integer = false;
         }
       }
-      stats_.set_trained_count(stats_.trained_count() + 1);
+      ++trained_count;
     }
 
-    if (stats_.trained_count() == 0) {
+    if (const int ret = iterator->status(); ret != 0) return ret;
+
+    if (trained_count == 0) {
       LOG_ERROR("UniformUint8Converter: empty training set");
       return IndexError_InvalidArgument;
     }
@@ -137,6 +144,7 @@ class UniformUint8Converter : public IndexConverter {
       LOG_ERROR("UniformUint8Converter: non-finite training range");
       return IndexError_InvalidArgument;
     }
+    stats_.set_trained_count(trained_count);
     if (all_integer && range <= 255.0f) {
       scale_ = 1.0f;
       bias_ = -global_min;
@@ -225,7 +233,8 @@ class UniformUint8Converter : public IndexConverter {
     std::memcpy(output + dimension, &tail, sizeof(tail));
   }
 
-  class UniformUint8Holder : public IndexHolder {
+  class UniformUint8Holder : public IndexHolder,
+                             public SequentialIteratorHolder {
    public:
     class Iterator : public IndexHolder::Iterator {
      public:
@@ -312,6 +321,20 @@ class UniformUint8Converter : public IndexConverter {
       auto iterator = holder_->create_iterator();
       return iterator ? std::make_unique<Iterator>(this, std::move(iterator))
                       : nullptr;
+    }
+
+    int create_sequential_iterator(
+        IndexHolder::Iterator::Pointer *out) override {
+      if (!out) return IndexError_InvalidArgument;
+      IndexHolder::Iterator::Pointer iterator;
+      const int ret = CreateHolderIterator(holder_.get(), &iterator);
+      if (ret != 0) return ret;
+      try {
+        *out = std::make_unique<Iterator>(this, std::move(iterator));
+        return 0;
+      } catch (const std::bad_alloc &) {
+        return IndexError_NoMemory;
+      }
     }
 
    private:

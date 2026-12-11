@@ -350,6 +350,27 @@ bool FileHelper::MakePath(const char *path) {
 
 StagedPath::~StagedPath() {
   if (directory_.empty()) return;
+#if defined(_WIN32) || defined(_WIN64)
+  if (!native_path_.empty()) {
+    ::DeleteFileW(native_path_.c_str());
+  }
+  if (!native_directory_.empty()) {
+    if (::RemoveDirectoryW(native_directory_.c_str())) {
+      return;
+    }
+    const DWORD err = ::GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+      return;
+    }
+  }
+#else
+  if (!path_.empty()) {
+    ::unlink(path_.c_str());
+  }
+  if (::rmdir(directory_.c_str()) == 0 || errno == ENOENT) {
+    return;
+  }
+#endif
   try {
     FileHelper::RemoveDirectory(directory_.c_str());
   } catch (...) {
@@ -366,6 +387,94 @@ bool StagedPath::supported() {
   return false;
 #endif
 }
+
+namespace {
+
+bool CreatePrivateStagingDirectory(const fs::path &parent,
+                                   std::string *out_directory,
+                                   std::string *out_path
+#if defined(_WIN32) || defined(_WIN64)
+                                   ,
+                                   std::wstring *out_native_directory,
+                                   std::wstring *out_native_path
+#endif
+) {
+  static std::atomic<uint64_t> sequence{0};
+  const auto stamp =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  for (unsigned attempt = 0; attempt != 64; ++attempt) {
+    const auto unique = sequence.fetch_add(1, std::memory_order_relaxed);
+    auto directory = parent / (".zvec-create-" + std::to_string(stamp) + "-" +
+                               std::to_string(unique));
+    auto data_path = directory / "data";
+    auto private_directory = FileHelper::PathToUtf8(directory);
+    auto private_path = FileHelper::PathToUtf8(data_path);
+#if defined(_WIN32) || defined(_WIN64)
+    // Prepare native wide paths before creating the directory so ownership
+    // transfer and destructor cleanup require zero heap allocations.
+    std::wstring native_directory = directory.native();
+    std::wstring native_path = data_path.native();
+    std::error_code error;
+    const bool created = fs::create_directory(directory, error);
+    if (!created && error && error != std::errc::file_exists) {
+      SetFsError(error);
+      return false;
+    }
+#else
+    const bool created = ::mkdir(directory.c_str(), S_IRWXU) == 0;
+    if (!created && errno != EEXIST) return false;
+    if (created) {
+      // Ensure owner rwx on the private staging directory regardless of
+      // process umask (e.g. umask 0200), while preserving any inherited
+      // S_ISGID bit from a setgid parent directory. On macOS, open with
+      // O_SEARCH so an inherited deny-list ACL does not block fstat/fchmod.
+      struct stat dir_st {};
+      bool dir_chmod_ok = false;
+#if defined(__APPLE__) && defined(O_SEARCH)
+      const int dir_open_flags =
+          O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+#else
+      const int dir_open_flags =
+          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+#endif
+      const int dir_fd = ::open(directory.c_str(), dir_open_flags);
+      if (dir_fd >= 0) {
+        if (::fstat(dir_fd, &dir_st) == 0) {
+          const mode_t desired = (dir_st.st_mode & S_ISGID) | S_IRWXU;
+          dir_chmod_ok = ((dir_st.st_mode & S_IRWXU) == S_IRWXU) ||
+                         (::fchmod(dir_fd, desired) == 0);
+        }
+        ::close(dir_fd);
+      } else if (errno == EACCES) {
+        if (::lstat(directory.c_str(), &dir_st) == 0 &&
+            S_ISDIR(dir_st.st_mode)) {
+          const mode_t desired = (dir_st.st_mode & S_ISGID) | S_IRWXU;
+          dir_chmod_ok = (::chmod(directory.c_str(), desired) == 0);
+        }
+      }
+      if (!dir_chmod_ok) {
+        const int err = errno;
+        ::rmdir(directory.c_str());
+        errno = err;
+        return false;
+      }
+    }
+#endif
+    if (created) {
+      out_directory->swap(private_directory);
+      out_path->swap(private_path);
+#if defined(_WIN32) || defined(_WIN64)
+      out_native_directory->swap(native_directory);
+      out_native_path->swap(native_path);
+#endif
+      return true;
+    }
+  }
+  SetFsError(std::make_error_code(std::errc::file_exists));
+  return false;
+}
+
+}  // namespace
 
 bool StagedPath::prepare(const std::string &destination) {
   ClearFsError();
@@ -388,40 +497,22 @@ bool StagedPath::prepare(const std::string &destination) {
   auto parent = target.parent_path();
   if (parent.empty()) parent = ".";
   if (!MakePathImpl(parent)) return false;
-  destination_ = FileHelper::PathToUtf8(target);
-  static std::atomic<uint64_t> sequence{0};
-  const auto stamp =
-      std::chrono::steady_clock::now().time_since_epoch().count();
-  for (unsigned attempt = 0; attempt != 64; ++attempt) {
-    const auto unique = sequence.fetch_add(1, std::memory_order_relaxed);
-    auto directory = parent / (".zvec-create-" + std::to_string(stamp) + "-" +
-                               std::to_string(unique));
-    auto private_directory = FileHelper::PathToUtf8(directory);
-    auto private_path = FileHelper::PathToUtf8(directory / "data");
+  std::string destination_utf8 = FileHelper::PathToUtf8(target);
+  if (!CreatePrivateStagingDirectory(parent, &directory_, &path_
 #if defined(_WIN32) || defined(_WIN64)
-    std::error_code error;
-    const bool created = fs::create_directory(directory, error);
-    if (!created && error && error != std::errc::file_exists) {
-      SetFsError(error);
-      return false;
-    }
-#else
-    const bool created = ::mkdir(directory.c_str(), S_IRWXU) == 0;
-    if (!created && errno != EEXIST) return false;
+                                     ,
+                                     &native_directory_, &native_path_
 #endif
-    if (created) {
-      directory_.swap(private_directory);
-      path_.swap(private_path);
-      return true;
-    }
+                                     )) {
+    return false;
   }
-  SetFsError(std::make_error_code(std::errc::file_exists));
-  return false;
+  destination_.swap(destination_utf8);
+  return true;
 }
 
 bool StagedPath::publish() {
   ClearFsError();
-  if (path_.empty()) return false;
+  if (path_.empty() || destination_.empty()) return false;
 #if defined(_WIN32) || defined(_WIN64)
   const auto source = FileHelper::PathFromUtf8(path_);
   const auto target = FileHelper::PathFromUtf8(destination_);
