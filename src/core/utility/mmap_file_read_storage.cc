@@ -208,15 +208,6 @@ class MMapFileReadStorage : public IndexStorage {
       return IndexError_UnpackIndex;
     }
     const size_t size = end_offset - index_offset;
-    if (memory_locked_ && !candidate_file->lock()) {
-      LOG_WARN("Failed to lock pages with size %zu, %s", candidate_file->size(),
-               ailego::FileHelper::GetLastErrorString().c_str());
-    }
-    if (memory_warmup_ && !checksum_validation_) {
-      ailego::File::MemoryWarmup(
-          static_cast<char *>(candidate_file->region()) + index_offset, size);
-    }
-
     ailego::BudgetedAlignedBuffer checksum_scratch;
     auto read_data = [this, &file, &candidate_file, &checksum_scratch,
                       index_offset,
@@ -243,6 +234,14 @@ class MMapFileReadStorage : public IndexStorage {
     if (!unpacker.unpack(read_data, size, checksum_validation_)) {
       LOG_ERROR("Failed to unpack file: %s", path.c_str());
       return unpacker.error();
+    }
+    if (memory_locked_ && !candidate_file->lock()) {
+      LOG_WARN("Failed to lock pages with size %zu, %s", candidate_file->size(),
+               ailego::FileHelper::GetLastErrorString().c_str());
+    }
+    if (memory_warmup_ && !checksum_validation_) {
+      ailego::File::MemoryWarmup(
+          static_cast<char *>(candidate_file->region()) + index_offset, size);
     }
     file_path_ = path;
     file_ptr_ = std::move(candidate_file);
