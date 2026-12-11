@@ -221,7 +221,7 @@ class SafeSourceNode : public arrow::acero::ExecNode {
           next_fut = std::move(**pending_first);
           pending_first->reset();
         } else {
-          next_fut = NextBatch(cb_options.executor);
+          next_fut = next_batch(cb_options.executor);
         }
         return next_fut.Then(
             [this](const Batch &morsel_or_end)
@@ -231,7 +231,7 @@ class SafeSourceNode : public arrow::acero::ExecNode {
                 return arrow::Break(batch_count_);
               }
               lock.unlock();
-              SliceAndDeliverMorsel(*morsel_or_end);
+              slice_and_deliver_morsel(*morsel_or_end);
               lock.lock();
               if (!backpressure_future_.is_finished()) {
                 return backpressure_future_.Then(
@@ -326,7 +326,7 @@ class SafeSourceNode : public arrow::acero::ExecNode {
   }
 
  private:
-  arrow::Future<Batch> NextBatch(
+  arrow::Future<Batch> next_batch(
       ::arrow::internal::Executor *executor) const noexcept {
     if (!yield_for_backpressure_) {
       return InvokeGeneratorNoThrow(*inner_, fallbacks_);
@@ -351,7 +351,7 @@ class SafeSourceNode : public arrow::acero::ExecNode {
     }
   }
 
-  void SliceAndDeliverMorsel(const arrow::compute::ExecBatch &morsel) {
+  void slice_and_deliver_morsel(const arrow::compute::ExecBatch &morsel) {
     bool use_legacy_batching =
         plan_->query_context()->options().use_legacy_batching;
     int64_t morsel_length = static_cast<int64_t>(morsel.length);
