@@ -56,6 +56,7 @@ class IndexUnpacker {
     }
 
     bool require_packed_layout{false};
+    // These two limits cover all directories in the container.
     size_t max_segments{SIZE_MAX};
     size_t max_directory_bytes{SIZE_MAX};
     size_t max_name_bytes{SIZE_MAX};
@@ -150,6 +151,8 @@ class IndexUnpacker {
     segments_.clear();
     version_.clear();
     current_header_start_offset_ = 0;
+    preceding_segments_ = 0;
+    preceding_directory_bytes_ = 0;
     error_ = IndexError_UnpackIndex;
   }
 
@@ -227,6 +230,8 @@ class IndexUnpacker {
                .second) {
         return false;
       }
+      preceding_segments_ += footer_.segment_count;
+      preceding_directory_bytes_ += footer_.segments_meta_size;
       current_header_start_offset_ =
           static_cast<size_t>(footer_.next_meta_header_offset);
     }
@@ -306,8 +311,9 @@ class IndexUnpacker {
     if (limits_.require_packed_layout && footer_.next_meta_header_offset != 0) {
       return reject(IndexError_Unsupported);
     }
-    if (footer_.segment_count > limits_.max_segments ||
-        footer_.segments_meta_size > limits_.max_directory_bytes) {
+    if (footer_.segment_count > limits_.max_segments - preceding_segments_ ||
+        footer_.segments_meta_size >
+            limits_.max_directory_bytes - preceding_directory_bytes_) {
       return reject(IndexError_NoMemory);
     }
     const uint64_t extent = std::min<uint64_t>(remaining, footer_.total_size);
@@ -484,6 +490,8 @@ class IndexUnpacker {
   std::string version_{};
   SegmentMap segments_{};
   size_t current_header_start_offset_{0u};
+  size_t preceding_segments_{0};
+  size_t preceding_directory_bytes_{0};
 };
 
 }  // namespace core
