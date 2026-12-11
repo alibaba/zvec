@@ -126,6 +126,8 @@ arrow::Status MemForwardStore::convert_to_builder(
 
 Status MemForwardStore::insert(const Doc &doc) {
   std::lock_guard lock(cache_mtx_);
+  if (finalized_)
+    return Status::FailedPrecondition("Forward store is finalized");
   cache_.emplace_back(doc);
   num_rows_++;
   auto doc_bytes = doc.memory_usage();
@@ -290,7 +292,7 @@ Status MemForwardStore::flush() {
 }
 
 Status MemForwardStore::flush_locked() {
-  if (cache_.empty() && batches_.empty()) {
+  if (finalized_ || (cache_.empty() && batches_.empty())) {
     return Status::OK();
   }
 
@@ -385,15 +387,15 @@ Status MemForwardStore::flush_locked() {
   return Status::OK();
 }
 
-Status MemForwardStore::close() {
-  // Exclusive: flush_locked() and the clears below rewrite cache_/batches_.
+Status MemForwardStore::finalize() {
   std::lock_guard lock(cache_mtx_);
-  if (!cache_.empty() || !batches_.empty()) {
-    auto status = flush_locked();
-    if (!status.ok()) {
-      return status;
-    }
-  }
+  return finalize_locked();
+}
+
+Status MemForwardStore::finalize_locked() {
+  if (finalized_) return Status::OK();
+  auto flushed = flush_locked();
+  if (!flushed.ok()) return flushed;
   if (writer_) {
     auto status = writer_->close();
     if (!status.ok()) {
@@ -403,6 +405,14 @@ Status MemForwardStore::close() {
     }
     writer_.reset();
   }
+  finalized_ = true;
+  return Status::OK();
+}
+
+Status MemForwardStore::close() {
+  std::lock_guard lock(cache_mtx_);
+  auto status = finalize_locked();
+  if (!status.ok()) return status;
   batches_.clear();
   cache_.clear();
   return Status::OK();

@@ -50,7 +50,7 @@ class VectorColumnIndexer {
     is_sparse_ = field_schema.is_sparse_vector();
   }
 
-  virtual ~VectorColumnIndexer() = default;
+  virtual ~VectorColumnIndexer() noexcept;
 
  public:
   Status open(const vector_column_params::ReadOptions &read_options);
@@ -128,6 +128,10 @@ class VectorColumnIndexer {
   VectorColumnIndexer() = default;
 
  private:
+  // A failed explicit close may already have flushed or cleaned up part of a
+  // writable index. Only the explicit caller may choose to retry it.
+  bool close_on_release_{false};
+
   // protected:
   //  virtual bool init_proxima_params() = 0;
 

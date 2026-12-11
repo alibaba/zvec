@@ -234,6 +234,81 @@ TEST_P(SegmentTest, InsertVectorTypes) {
   }
 }
 
+TEST_P(SegmentTest, ScalarColumnChangeKeepsSealedVectorIndex) {
+  CollectionSchema schema(col_name_);
+  auto hnsw = std::make_shared<HnswIndexParams>(MetricType::L2, 8, 32);
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "vec", DataType::VECTOR_FP32, 4, false, hnsw))
+                  .ok());
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "value", DataType::INT32, false))
+                  .ok());
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "keep", DataType::INT32, false))
+                  .ok());
+  auto source = test::TestHelper::CreateSegmentWithDoc(
+      col_path_, schema, 0, 0, id_map_, delete_store_, version_manager_,
+      options_, 0, 4);
+  ASSERT_TRUE(source);
+  ASSERT_TRUE(source->dump().ok());
+  source->remove_writing_forward_block();
+  SegmentMeta::Ptr meta;
+  std::unordered_map<std::string, VectorColumnIndexer::Ptr> built, quantized;
+  ASSERT_TRUE(
+      source->create_vector_index("vec", hnsw, 1, &meta, &built, &quantized)
+          .ok());
+  ASSERT_TRUE(source->reload_vector_index(schema, meta, built, quantized).ok());
+  built.clear();
+  const auto indexers = source->get_vector_indexer("vec");
+  ASSERT_EQ(1u, indexers.size());
+  ASSERT_EQ(IndexType::HNSW,
+            indexers.front()->field_schema().index_params()->type());
+  const auto captured = source->get_combined_vector_indexer("vec");
+  auto expect_nearest = [](const CombinedVectorColumnIndexer::Ptr &index) {
+    const std::vector<float> point(4, 2.1f);
+    vector_column_params::VectorData query{
+        vector_column_params::DenseVector{point.data()}};
+    vector_column_params::QueryParams params;
+    params.topk = 1;
+    params.query_params = std::make_shared<HnswQueryParams>();
+    auto hits = index->search(query, params);
+    ASSERT_TRUE(hits.has_value()) << hits.error().message();
+    auto it = (*hits)->create_iterator();
+    ASSERT_TRUE(it->valid());
+    EXPECT_EQ(2u, it->doc_id());
+  };
+
+  ASSERT_NO_FATAL_FAILURE(expect_nearest(captured));
+  for (const bool publish : {false, true}) {
+    auto prepared = Segment::StageColumnChange(source);
+    ASSERT_TRUE(prepared.has_value()) << prepared.error().message();
+    auto staged = std::move(*prepared);
+    ASSERT_EQ(indexers, staged->get_vector_indexer("vec"));
+    auto dropped = staged->drop_column("value");
+    ASSERT_TRUE(dropped.ok()) << dropped.message();
+    if (publish) {
+      Segment::CommitColumnChange(staged);
+      source = std::move(staged);
+    } else {
+      staged.reset();
+      auto original = source->fetch(2);
+      ASSERT_TRUE(original);
+      EXPECT_EQ(2, original->get<int32_t>("value"));
+    }
+    EXPECT_EQ(indexers, source->get_vector_indexer("vec"));
+    ASSERT_NO_FATAL_FAILURE(expect_nearest(captured));
+    ASSERT_NO_FATAL_FAILURE(
+        expect_nearest(source->get_combined_vector_indexer("vec")));
+  }
+  auto kept = source->fetch(2);
+  ASSERT_TRUE(kept);
+  EXPECT_EQ(2, kept->get<int32_t>("keep"));
+  EXPECT_FALSE(kept->has_value("value"));
+}
+
 TEST_P(SegmentTest, FetchByGlobalDocID) {
   auto segment = test::TestHelper::CreateSegmentWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,

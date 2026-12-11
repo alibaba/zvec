@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <roaring.hh>
+#include <ailego/pattern/scope_guard.h>
 #include <arrow/compute/api_vector.h>
 #include <arrow/type_fwd.h>
 #include <zvec/ailego/logger/logger.h>
@@ -117,6 +118,19 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task) {
     return Status::InternalError("Create directory failed: %s",
                                  output_segment_path.c_str());
   }
+  // Own the temporary segment directory from creation so any early return or
+  // exception cleans it up instead of accumulating orphan temp outputs.
+  bool keep_output_dir = false;
+  auto cleanup_output_dir = ailego::ScopeGuard::Make([&]() {
+    if (keep_output_dir) {
+      return;
+    }
+    try {
+      FileHelper::RemoveDirectory(output_segment_path);
+    } catch (...) {
+      // Never allow cleanup to throw out of a ScopeGuard destructor.
+    }
+  });
 
   std::function<BlockID()> block_id_generator =
       [block_id = BlockID{0}]() mutable { return block_id++; };
@@ -134,7 +148,6 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task) {
   CHECK_RETURN_STATUS(s);
 
   if (doc_count == 0) {
-    FileHelper::RemoveDirectory(output_segment_path);
     return Status::OK();
   }
 
@@ -167,6 +180,7 @@ Status SegmentHelper::ExecuteCompactTask(CompactTask &task) {
   }
   new_segment_meta->set_indexed_vector_fields(indexed_vector_fields);
   task.output_segment_meta_ = new_segment_meta;
+  keep_output_dir = true;
 
   return Status::OK();
 }

@@ -195,6 +195,9 @@ class VersionManager {
 
   // overwrite the current version
   Status apply(const Version &version);
+  Status publish(Version version);
+  Status flush_writing_segment(const SegmentMeta::Ptr &meta,
+                               uint32_t delete_snapshot_path_suffix);
 
   Status reset_writing_segment_meta(SegmentMeta::Ptr meta);
 
@@ -230,6 +233,8 @@ class VersionManager {
   }
 
  private:
+  Status flush_unlocked(const Version &version);
+
   const std::string path_;
   Version current_version_;
   mutable std::mutex mtx_;
