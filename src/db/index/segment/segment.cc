@@ -39,9 +39,6 @@
 #include <zvec/db/schema.h>
 #include <zvec/db/status.h>
 #include <zvec/db/type.h>
-#if RABITQ_SUPPORTED
-#include "core/algorithm/hnsw_rabitq/rabitq_params.h"
-#endif
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/common/global_resource.h"
@@ -1058,8 +1055,8 @@ Status SegmentImpl::insert(Doc &doc) {
   auto s = id_map_->get(doc.pk_ref(), &existing_id);
   CHECK_RETURN_STATUS(s);
   if (existing_id != INVALID_DOC_ID) {
-    return Status::AlreadyExists("insert failed: doc_id[", doc.pk_ref(),
-                                 "] already exists in collection");
+    return Status::AlreadyExists("doc with id '", doc.pk_ref(),
+                                 "' already exists");
   }
 
   doc.set_operator(Operator::INSERT);

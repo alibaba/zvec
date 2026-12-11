@@ -176,7 +176,6 @@ class Segment {
 
   virtual Status upsert(Doc &doc) = 0;
 
-  // Collection may pass the row it resolved while holding its write lock.
   virtual Status update(Doc &doc, uint64_t previous_id = INVALID_DOC_ID) = 0;
 
   // NOLINTNEXTLINE(readability-identifier-naming): 'delete' is a keyword
