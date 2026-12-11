@@ -12,6 +12,9 @@
 #include <gtest/gtest.h>
 #include "db/sqlengine/planner/plan_info.h"
 #include "db/sqlengine/planner/rank_batch.h"
+#include "db/sqlengine/planner/topk_merge_node.h"
+#include "db/sqlengine/sqlengine.h"
+#include "mock_segment.h"
 
 namespace {
 thread_local int g_fail_alloc_remaining = 0;
@@ -24,9 +27,35 @@ struct ScopedAllocFail {
     g_fail_alloc_remaining = 0;
   }
 };
+
+struct TopKAllocationProbe {
+  explicit TopKAllocationProbe(size_t fail_at = 0) : fail_at(fail_at) {
+    current = this;
+  }
+  ~TopKAllocationProbe() {
+    current = nullptr;
+  }
+
+  static thread_local TopKAllocationProbe *current;
+  size_t fail_at;
+  size_t allocations{0};
+  size_t last_node_sized_allocation{0};
+  bool armed{false};
+};
+
+thread_local TopKAllocationProbe *TopKAllocationProbe::current = nullptr;
 }  // namespace
 
 void *operator new(std::size_t size) {
+  if (auto *probe = TopKAllocationProbe::current; probe && probe->armed) {
+    ++probe->allocations;
+    if (size >= sizeof(zvec::sqlengine::TopKMergeNode)) {
+      probe->last_node_sized_allocation = probe->allocations;
+    }
+    if (probe->fail_at && probe->allocations >= probe->fail_at) {
+      throw std::bad_alloc();
+    }
+  }
   if (g_fail_alloc_remaining > 0) {
     --g_fail_alloc_remaining;
     throw std::bad_alloc();
@@ -48,6 +77,73 @@ void operator delete(void *ptr, std::size_t) noexcept {
 
 namespace zvec::sqlengine {
 namespace {
+
+class AllocationProbeSegment : public MockSegment {
+ public:
+  using MockSegment::fetch;
+
+  TablePtr fetch(const std::vector<std::string> &columns,
+                 const std::vector<int> &indices) const override {
+    auto table = MockSegment::fetch(columns, indices);
+    if (auto *probe = TopKAllocationProbe::current; probe && indices.empty()) {
+      probe->armed = true;
+    }
+    return table;
+  }
+};
+
+TEST(PlanLifetimeTest, TopKMergeAllocationFailureReturnsInternalError) {
+  auto schema = std::make_shared<CollectionSchema>("topk_allocation");
+  auto id_field = std::make_shared<FieldSchema>("id", DataType::INT32, false);
+  ASSERT_TRUE(schema->add_field(id_field).ok());
+  auto vector_field = std::make_shared<FieldSchema>(
+      "vector", DataType::SPARSE_VECTOR_FP32, false, 4,
+      std::make_shared<FlatIndexParams>(MetricType::IP));
+  ASSERT_TRUE(schema->add_field(vector_field).ok());
+  std::vector<Segment::Ptr> segments{std::make_shared<AllocationProbeSegment>(),
+                                     std::make_shared<MockSegment>()};
+  SearchQuery query;
+  query.target_.field_name_ = "vector";
+  query.target_.set_sparse_vector("[0, 1]", "[1, 1]");
+  query.topk_ = 2;
+  query.include_vector_ = false;
+  query.output_fields_ = {"id"};
+  auto engine = SQLEngine::create(std::make_shared<Profiler>());
+  auto baseline = engine->execute(schema, query, segments);
+  ASSERT_TRUE(baseline) << baseline.error().message();
+  ASSERT_EQ(baseline->size(), 2u);
+
+  auto output = std::make_shared<QueryInfo>();
+  output->set_query_topn(query.topk_);
+  size_t node_allocation;
+  {
+    // Calibrate the make_shared allocation after the schema fetch so this
+    // test does not depend on the shared_ptr layout or Arrow's schema setup.
+    TopKAllocationProbe probe;
+    auto node = TopKMergeNode::Create({}, segments, output, true, nullptr);
+    node_allocation = probe.last_node_sized_allocation;
+    probe.armed = false;
+    ASSERT_TRUE(node) << node.error().message();
+  }
+  ASSERT_GT(node_allocation, 0u);
+
+  Result<DocPtrList> result;
+  size_t allocations;
+  {
+    // Keep subsequent allocations failing until the query returns.
+    TopKAllocationProbe probe(node_allocation);
+    result = engine->execute(schema, query, segments);
+    allocations = probe.allocations;
+  }
+  EXPECT_EQ(allocations, node_allocation);
+  ASSERT_FALSE(result);
+  EXPECT_EQ(result.error().code(), StatusCode::INTERNAL_ERROR);
+  EXPECT_TRUE(result.error().message().empty());
+
+  auto retry = engine->execute(schema, query, segments);
+  ASSERT_TRUE(retry) << retry.error().message();
+  EXPECT_EQ(retry->size(), 2u);
+}
 
 PlanInfo::Ptr MakePlan(std::weak_ptr<int> *owner, bool fail = false) {
   auto lease = std::make_shared<int>(1);
