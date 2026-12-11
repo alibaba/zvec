@@ -25,6 +25,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <future>
@@ -57,6 +58,7 @@
 #endif
 
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
 #include <mach/mach.h>
 #include <unistd.h>
 #endif
@@ -163,6 +165,12 @@ struct ExternalCacheTestPeer {
   static auto finish_waiting(Cache &cache, size_t key, const State &state) {
     std::unique_lock<std::shared_mutex> lock(cache.mutex_);
     return cache.finish_waiting(key, state, lock);
+  }
+
+  template <typename Cache>
+  static size_t loader_slot_waiters(Cache &cache) {
+    std::shared_lock<std::shared_mutex> lock(cache.mutex_);
+    return cache.loader_slot_waiters_;
   }
 };
 
@@ -2059,6 +2067,53 @@ TEST_F(BufferPoolTest, DistinctExternalCacheLoadsRespectInflightLimit) {
     cache.release(keys[i]);
   }
 }
+
+#if GTEST_HAS_DEATH_TEST && !defined(__ANDROID__) && \
+    (!defined(__APPLE__) || !TARGET_OS_IPHONE)
+TEST_F(BufferPoolTest, ExternalCacheSlotWakeupDoesNotStrandWaiters) {
+  const auto run = [this] {
+    // Bound the child process even if a worker never wakes up.
+    std::thread([] {
+      std::this_thread::sleep_for(std::chrono::seconds(30));
+      std::_Exit(1);
+    }).detach();
+
+    init_pool(/*capacity_pages=*/16);
+    if (HasFatalFailure()) return 2;
+    auto state = std::make_shared<BlockingLoadState>();
+    BlockingExternalCache cache(BlockingLoader{state},
+                                /*max_concurrent_loads=*/1);
+    const size_t key_a = kVectorPageSize;
+    const size_t key_b = kVectorPageSize + 1;
+    const size_t key_c = kVectorPageSize + 2;
+    // Three loads must wake four queued callers, including three for key B.
+    const std::array<size_t, 5> keys = {key_a, key_b, key_b, key_b, key_c};
+    const auto acquire = [&cache](size_t key) {
+      if (!cache.acquire(key)) std::_Exit(3);
+    };
+    std::array<std::thread, keys.size()> workers;
+    workers.front() = std::thread(acquire, keys.front());
+    while (state->load_calls.load(std::memory_order_acquire) == 0) {
+      std::this_thread::yield();
+    }
+    for (size_t i = 1; i < keys.size(); ++i) {
+      workers[i] = std::thread(acquire, keys[i]);
+    }
+    while (ExternalCacheTestPeer::loader_slot_waiters(cache) != keys.size() - 1) {
+      std::this_thread::yield();
+    }
+
+    state->finish.store(true, std::memory_order_release);
+    for (auto &worker : workers) worker.join();
+    for (size_t key : keys) cache.release(key);
+    return 0;
+  };
+
+  // Re-exec so the child does not inherit locks from other threads.
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(std::_Exit(run()), testing::ExitedWithCode(0), "");
+}
+#endif
 
 TEST_F(BufferPoolTest, WaitingExternalLoadRechecksCapacityBeforeLoading) {
   auto &pool = PoolPayloadBudget::get_instance();
