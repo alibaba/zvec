@@ -143,6 +143,11 @@ class MMapFileReadStorage : public IndexStorage {
 
   //! Initialize container
   int init(const ailego::Params &params) override {
+    IndexUnpacker::Limits limits;
+    if (params.has(READ_STORAGE_UNPACK_LIMITS) &&
+        !params.get(READ_STORAGE_UNPACK_LIMITS, &limits)) {
+      return IndexError_InvalidArgument;
+    }
     params.get(MMAPFILE_READ_STORAGE_MEMORY_LOCKED, &memory_locked_);
     params.get(MMAPFILE_READ_STORAGE_MEMORY_WARMUP, &memory_warmup_);
     params.get(MMAPFILE_READ_STORAGE_MEMORY_SHARED, &memory_shared_);
@@ -150,6 +155,7 @@ class MMapFileReadStorage : public IndexStorage {
                &checksum_validation_);
     params.get(MMAPFILE_READ_STORAGE_HEADER_OFFSET, &header_offset_);
     params.get(MMAPFILE_READ_STORAGE_FOOTER_OFFSET, &footer_offset_);
+    unpack_limits_ = limits;
     return 0;
   }
 
@@ -176,64 +182,74 @@ class MMapFileReadStorage : public IndexStorage {
 
   //! Load a index file into container
   int open(const std::string &path, bool) override try {
-    file_path_ = path;
-    file_ptr_ = std::make_shared<ailego::MMapFile>();
-    if (!file_ptr_) {
-      LOG_ERROR("Failed to create mmap file object, %s",
-                ailego::FileHelper::GetLastErrorString().c_str());
-      return IndexError_NoMemory;
-    }
-
     ailego::File file;
-    if (!file.open(path, true, false) ||
-        !file_ptr_->open(file, true, memory_shared_)) {
+    if (!file.open(path, true, false)) {
       LOG_ERROR("Failed to open file %s, %s", path.c_str(),
                 ailego::FileHelper::GetLastErrorString().c_str());
       return IndexError_OpenFile;
     }
+    if (unpack_limits_.require_packed_layout && file.size() == 0) {
+      return IndexError_UnpackIndex;
+    }
+    auto candidate_file = std::make_shared<ailego::MMapFile>();
+    if (!candidate_file->open(file, true, memory_shared_)) {
+      LOG_ERROR("Failed to map file %s, %s", path.c_str(),
+                ailego::FileHelper::GetLastErrorString().c_str());
+      return IndexError_OpenFile;
+    }
 
-    index_offset_ =
-        (header_offset_ >= 0 ? 0 : file_ptr_->size()) + header_offset_;
-    size_t end_offset =
-        (footer_offset_ > 0 ? 0 : file_ptr_->size()) + footer_offset_;
-    size_t size = end_offset > index_offset_ ? end_offset - index_offset_ : 0;
-    if (memory_locked_ && !file_ptr_->lock()) {
-      LOG_WARN("Failed to lock pages with size %zu, %s", file_ptr_->size(),
+    size_t index_offset = 0;
+    size_t end_offset = 0;
+    if (!IndexUnpacker::ResolveContainerOffset(
+            candidate_file->size(), header_offset_, false, &index_offset) ||
+        !IndexUnpacker::ResolveContainerOffset(
+            candidate_file->size(), footer_offset_, true, &end_offset) ||
+        index_offset >= end_offset) {
+      return IndexError_UnpackIndex;
+    }
+    const size_t size = end_offset - index_offset;
+    ailego::BudgetedAlignedBuffer checksum_scratch;
+    auto read_data = [this, &file, &candidate_file, &checksum_scratch,
+                      index_offset,
+                      size](size_t offset, const void **data, size_t len) {
+      if (offset > size) {
+        return size_t{0};
+      }
+      const size_t off = offset + index_offset;
+      len = std::min(len, size - offset);
+      if (checksum_validation_ && len) {
+        // Validate through positioned reads so a full checksum does not
+        // fault the entire file mapping into the process working set.
+        if (len > checksum_scratch.size()) {
+          checksum_scratch.resize(len, AILEGO_CACHE_LINE_SIZE);
+        }
+        *data = checksum_scratch.data();
+        return file.read(off, checksum_scratch.data(), len);
+      }
+      *data = static_cast<const uint8_t *>(candidate_file->region()) + off;
+      return len;
+    };
+
+    IndexUnpacker unpacker(unpack_limits_);
+    if (!unpacker.unpack(read_data, size, checksum_validation_)) {
+      LOG_ERROR("Failed to unpack file: %s", path.c_str());
+      return unpacker.error();
+    }
+    if (memory_locked_ && !candidate_file->lock()) {
+      LOG_WARN("Failed to lock pages with size %zu, %s", candidate_file->size(),
                ailego::FileHelper::GetLastErrorString().c_str());
     }
     if (memory_warmup_ && !checksum_validation_) {
       ailego::File::MemoryWarmup(
-          static_cast<char *>(file_ptr_->region()) + index_offset_, size);
+          static_cast<char *>(candidate_file->region()) + index_offset, size);
     }
-
-    ailego::BudgetedAlignedBuffer checksum_scratch;
-    auto read_data = [this, &file, &checksum_scratch, end_offset](
-                         size_t offset, const void **data, size_t len) {
-      const size_t off = offset + index_offset_;
-      if (off > end_offset) return size_t{0};
-      len = std::min(len, end_offset - off);
-      if (checksum_validation_ && len) {
-        // Validate through positioned reads so a full checksum does not
-        // fault the entire file mapping into the process working set.
-        if (len > checksum_scratch.size())
-          checksum_scratch.resize(len, AILEGO_CACHE_LINE_SIZE);
-        *data = checksum_scratch.data();
-        return file.read(off, checksum_scratch.data(), len);
-      }
-      *data = static_cast<const uint8_t *>(file_ptr_->region()) + off;
-      return len;
-    };
-
-    IndexUnpacker unpacker;
-    if (!unpacker.unpack(read_data, size, checksum_validation_)) {
-      LOG_ERROR("Failed to unpack file: %s", path.c_str());
-      return IndexError_UnpackIndex;
-    }
+    file_path_ = path;
+    file_ptr_ = std::move(candidate_file);
+    index_offset_ = index_offset;
     segments_ = std::move(*unpacker.mutable_segments());
     magic_ = unpacker.magic();
     return 0;
   } catch (const std::bad_alloc &) {
-    close();
     return IndexError_NoMemory;
   }
 
@@ -289,6 +305,7 @@ class MMapFileReadStorage : public IndexStorage {
   bool memory_locked_{false};
   bool memory_warmup_{false};
   bool memory_shared_{false};
+  IndexUnpacker::Limits unpack_limits_{};
   bool checksum_validation_{false};
   int64_t header_offset_{0};
   int64_t footer_offset_{0};
