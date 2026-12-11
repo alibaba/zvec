@@ -1086,7 +1086,7 @@ int FlatStreamerEntity::get_vector_by_position(
 
 int FlatStreamerEntity::get_key_by_position(uint32_t id, uint64_t *key) const {
   VectorLocation loc{};
-  size_t offset;
+  size_t offset = 0;
   if (!locate_position(id, &loc, &offset)) return IndexError_NoExist;
   ActiveOverwriteRead read_guard;
   if (!begin_row_overwrite_read(loc, &read_guard)) return IndexError_Busy;
@@ -1105,7 +1105,7 @@ int FlatStreamerEntity::get_live_keys_in_block(
     return IndexError_InvalidArgument;
   if (count == 0) return 0;
   VectorLocation location{};
-  size_t key_offset;
+  size_t key_offset = 0;
   const size_t published = vector_count();
   if (first >= published || count > published - first ||
       !locate_position(first, &location, &key_offset)) {
@@ -2645,7 +2645,7 @@ int FlatStreamerEntity::add_vector_with_id(uint32_t id, const void *query,
     }
   } else {
     VectorLocation location{};
-    size_t key_offset;
+    size_t key_offset = 0;
     uint32_t block_index = 0;
     uint32_t slot = 0;
     if (!locate_position(id, &location, &key_offset, &block_index, &slot))

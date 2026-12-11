@@ -46,6 +46,10 @@ class HnswIndexProvider : public StorageBackedIndexProvider,
     return 0;
   }
 
+  bool budget_workspace() const override {
+    return StorageBackedIndexProvider::budget_workspace();
+  }
+
   bool budget_borrowed_tables() const override {
     return this->budget_workspace();
   }

@@ -43,7 +43,7 @@ std::shared_ptr<IndexMeta> FlatStreamerTest::index_meta_ptr_;
 void FlatStreamerTest::SetUp() {
   auto &budget = ::zvec::ailego::PoolPayloadBudget::get_instance();
   if (budget.capacity() == 0) {
-    budget.init(2 * 1024UL * 1024UL * 1024UL);
+    budget.init(size_t{2} << 30);
   }
   index_meta_ptr_.reset(new (std::nothrow)
                             IndexMeta(IndexMeta::DataType::DT_FP32, dim));

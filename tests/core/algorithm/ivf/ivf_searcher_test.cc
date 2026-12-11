@@ -5255,7 +5255,9 @@ TEST_F(IVFSearcherTest, CentroidRankingSkipsIdMapUnderTightBudget) {
   const auto restore =
       ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(prev_cap)); });
 
-  constexpr uint32_t kDim = 8, kCentroids = 1024, kTopK = 8;
+  static constexpr uint32_t kDim = 8;
+  static constexpr uint32_t kCentroids = 1024;
+  static constexpr uint32_t kCentroidTopK = 8;
   IndexMeta meta(IndexMeta::DT_FP32, kDim);
   meta.set_metric("SquaredEuclidean", 0, Params());
   std::vector<float> vals(kCentroids);
@@ -5282,7 +5284,7 @@ TEST_F(IVFSearcherTest, CentroidRankingSkipsIdMapUnderTightBudget) {
   ASSERT_EQ(0, builder.dump(dumper));
   ASSERT_EQ(0, dumper->close());
 
-  constexpr float kQuery = 300.25f;
+  static constexpr float kQuery = 300.25f;
   std::vector<float> query(kDim, kQuery);
   std::vector<uint32_t> expected(kCentroids);
   std::iota(expected.begin(), expected.end(), 0u);
@@ -5305,7 +5307,7 @@ TEST_F(IVFSearcherTest, CentroidRankingSkipsIdMapUnderTightBudget) {
         ScopeGuard::Make([&] { budget.release_external(held); });
 
     Params sparams;
-    sparams.set(PARAM_IVF_SEARCHER_NPROBE, kTopK);
+    sparams.set(PARAM_IVF_SEARCHER_NPROBE, kCentroidTopK);
     sparams.set(PARAM_IVF_SEARCHER_SCAN_RATIO, 1.0);
     sparams.set(PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 0U);
     IVFSearcher searcher;
@@ -5313,12 +5315,12 @@ TEST_F(IVFSearcherTest, CentroidRankingSkipsIdMapUnderTightBudget) {
     ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
 
     auto ctx = searcher.create_context();
-    ctx->set_topk(kTopK);
+    ctx->set_topk(kCentroidTopK);
     ASSERT_EQ(
         0, searcher.search_impl(query.data(),
                                 IndexQueryMeta(IndexMeta::DT_FP32, kDim), ctx));
-    ASSERT_EQ(kTopK, ctx->result().size());
-    for (uint32_t i = 0; i < kTopK; ++i)
+    ASSERT_EQ(kCentroidTopK, ctx->result().size());
+    for (uint32_t i = 0; i < kCentroidTopK; ++i)
       EXPECT_EQ(expected[i], ctx->result()[i].key());
     ctx.reset();
     ASSERT_EQ(0, searcher.unload());

@@ -41,6 +41,10 @@ class FlatStreamerProvider : public StorageBackedIndexProvider,
     owner_ = owner;
   }
 
+  bool budget_workspace() const override {
+    return StorageBackedIndexProvider::budget_workspace();
+  }
+
   //! Create a new iterator
   IndexProvider::Iterator::Pointer create_iterator() override {
     return owner_->is_open() ? owner_->entity().creater_iterator() : nullptr;
