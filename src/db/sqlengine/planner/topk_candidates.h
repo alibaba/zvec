@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -38,9 +39,23 @@ class TopKCandidates {
   };
 
   TopKCandidates(size_t limit, bool descending)
-      : heap_(limit, Better{descending}) {}
+      : limit_(limit),
+        heap_(ailego::Heap<RankedDoc, Better>::OnDemandTag{}, limit,
+              Better{descending}) {}
 
   void offer(RankedDoc candidate) {
+    if (limit_ == 0) return;
+    if (!heap_.full()) {
+      auto &buf = heap_.mutable_container();
+      if (buf.size() == buf.capacity()) {
+        const size_t cap = buf.capacity();
+        if (cap < limit_) {
+          const size_t next =
+              cap == 0 ? 16 : (cap > limit_ - cap ? limit_ : cap * 2);
+          buf.reserve(std::min(limit_, next));
+        }
+      }
+    }
     heap_.push(std::move(candidate));
   }
 
@@ -53,6 +68,7 @@ class TopKCandidates {
   }
 
  private:
+  size_t limit_{0};
   ailego::Heap<RankedDoc, Better> heap_;
 };
 

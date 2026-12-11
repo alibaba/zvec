@@ -14,7 +14,9 @@
 
 #include "db/sqlengine/planner/vector_recall_node.h"
 #include <cstdint>
+#include <exception>
 #include <memory>
+#include <new>
 #include <string>
 #include <arrow/array/builder_binary.h>
 #include <arrow/result.h>
@@ -71,37 +73,54 @@ VectorRecallNode::VectorRecallNode(Segment::Ptr segment,
 }
 
 arrow::AsyncGenerator<std::optional<cp::ExecBatch>> VectorRecallNode::gen() {
+  using Batch = std::optional<cp::ExecBatch>;
   auto state_ptr = std::make_shared<State>(shared_from_this());
-  return [state_ptr = std::move(state_ptr)]() mutable
-         -> arrow::Future<std::optional<cp::ExecBatch>> {
-    auto &state = *state_ptr;
-    if (!state.iter_) {
-      auto vector_ret = state.self_->prepare();
-      if (!vector_ret) {
-        return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-            arrow::Status::ExecutionError("prepare vector failed:",
-                                          vector_ret.error().c_str()));
+  auto oom_fallback = arrow::Future<Batch>::MakeFinished(
+      arrow::Status::OutOfMemory("Vector recall allocation failed"));
+  auto exec_fallback = arrow::Future<Batch>::MakeFinished(
+      arrow::Status::ExecutionError("Vector recall execution failed"));
+  return [state_ptr = std::move(state_ptr),
+          oom_fallback = std::move(oom_fallback),
+          exec_fallback =
+              std::move(exec_fallback)]() mutable -> arrow::Future<Batch> {
+    try {
+      auto &state = *state_ptr;
+      if (!state.iter_) {
+        auto vector_ret = state.self_->prepare();
+        if (!vector_ret) {
+          return arrow::Future<Batch>::MakeFinished(
+              arrow::Status::ExecutionError("prepare vector failed:",
+                                            vector_ret.error().c_str()));
+        }
+        state.vector_result_ = vector_ret.value();
+        state.iter_ = state.vector_result_->create_iterator();
       }
-      state.vector_result_ = vector_ret.value();
-      state.iter_ = state.vector_result_->create_iterator();
-    }
 
-    // check if there is any data
-    if (!state.iter_->valid()) {
-      // return empty optional to indicate end
-      return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-          std::nullopt);
-    }
+      // check if there is any data
+      if (!state.iter_->valid()) {
+        // return empty optional to indicate end
+        return arrow::Future<Batch>::MakeFinished(std::nullopt);
+      }
 
-    auto record_batch = state.collect_batch();
-    if (!record_batch.ok()) {
-      return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-          arrow::Status::ExecutionError("collect batch failed:",
-                                        record_batch.status().ToString()));
+      auto record_batch = state.collect_batch();
+      if (!record_batch.ok()) {
+        return arrow::Future<Batch>::MakeFinished(arrow::Status::ExecutionError(
+            "collect batch failed:", record_batch.status().ToString()));
+      }
+      cp::ExecBatch exec_batch(*record_batch.ValueOrDie());
+      return arrow::Future<Batch>::MakeFinished(std::move(exec_batch));
+    } catch (const std::bad_alloc &) {
+      return oom_fallback;
+    } catch (const std::exception &error) {
+      try {
+        return arrow::Future<Batch>::MakeFinished(
+            arrow::Status::ExecutionError(error.what()));
+      } catch (...) {
+        return oom_fallback;
+      }
+    } catch (...) {
+      return exec_fallback;
     }
-    cp::ExecBatch exec_batch(*record_batch.ValueOrDie());
-    return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-        std::move(exec_batch));
   };
 }
 

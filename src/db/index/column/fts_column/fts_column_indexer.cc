@@ -34,19 +34,6 @@
 #include "fts_utils.h"
 
 namespace zvec::fts {
-namespace {
-// Keep the ordinary heap algorithm and backing, reserving a bounded initial
-// capacity for common small requests.
-class FtsTopKHeap
-    : public std::priority_queue<FtsResult, std::vector<FtsResult>,
-                                 std::greater<FtsResult>> {
- public:
-  FtsTopKHeap(uint32_t topk, uint64_t estimated_hits) {
-    this->c.reserve(std::min<uint64_t>({topk, estimated_hits, 128}));
-  }
-};
-}  // namespace
-
 
 // ============================================================
 // Lifecycle
@@ -236,7 +223,9 @@ Result<std::vector<FtsResult>> FtsColumnIndexer::search(
   const uint32_t topk = query_params.topk;
   const zvec::IndexFilter *filter_ptr = query_params.filter.get();
 
-  FtsTopKHeap min_heap(topk, root_iter->cost());
+  using MinHeap = std::priority_queue<FtsResult, std::vector<FtsResult>,
+                                      std::greater<FtsResult>>;
+  MinHeap min_heap;
 
   // Filter pushdown: when a filter is present, use the filter-aware next_doc
   // overload so composite iterators skip filtered docs before paying for

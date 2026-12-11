@@ -25,7 +25,9 @@ class TopKMergeNode : public std::enable_shared_from_this<TopKMergeNode> {
   TopKMergeNode(PrivateTag, std::vector<PlanInfo::Ptr> plans,
                 std::vector<Segment::Ptr> segments, QueryInfo::Ptr output,
                 bool descending, ailego::ThreadPool *pool,
-                std::shared_ptr<arrow::Schema> schema, bool include_vectors);
+                std::shared_ptr<arrow::Schema> schema,
+                std::vector<std::string> scalar_fields,
+                std::vector<FieldAndSchema> vector_fields);
 
   std::shared_ptr<arrow::Schema> schema() const {
     return schema_;
@@ -49,7 +51,8 @@ class TopKMergeNode : public std::enable_shared_from_this<TopKMergeNode> {
   }
   ailego::ThreadPool *pool_;
   std::shared_ptr<arrow::Schema> schema_;
-  bool include_vectors_{false};
+  std::vector<std::string> scalar_fields_;
+  std::vector<FieldAndSchema> vector_fields_;
   size_t offset_{0};
   bool prepared_{false};
 };

@@ -28,11 +28,18 @@ class PlanInfo {
  public:
   using Ptr = std::shared_ptr<PlanInfo>;
 
+  struct ReaderOptions {
+    arrow::acero::BackpressureOptions backpressure{};
+    bool use_threads{true};
+  };
+
   PlanInfo(arrow::acero::Declaration plan,
            std::shared_ptr<arrow::Schema> schema)
       : plan_(std::move(plan)), schema_(std::move(schema)) {}
 
   Result<std::unique_ptr<arrow::RecordBatchReader>> execute_to_reader();
+  Result<std::unique_ptr<arrow::RecordBatchReader>> execute_to_reader(
+      ReaderOptions options);
 
   Status project(const std::vector<std::string> &columns);
 

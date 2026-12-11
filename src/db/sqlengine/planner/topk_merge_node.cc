@@ -6,11 +6,47 @@
 #include <exception>
 #include <limits>
 #include <new>
+#include <string_view>
+#include <unordered_set>
 #include <arrow/compute/api.h>
 #include "db/sqlengine/common/util.h"
 #include "db/sqlengine/planner/ops/fetch_vector_op.h"
 
 namespace zvec::sqlengine {
+namespace {
+
+constexpr uint64_t kChildBackpressureLowBytes = 16 * 1024;
+constexpr uint64_t kChildBackpressureHighBytes = 32 * 1024;
+
+std::vector<std::string> DeduplicateFieldNames(
+    const std::vector<std::string> &names) {
+  std::vector<std::string> unique;
+  unique.reserve(names.size());
+  std::unordered_set<std::string_view> seen;
+  seen.reserve(names.size());
+  for (const auto &name : names) {
+    if (seen.insert(name).second) {
+      unique.push_back(name);
+    }
+  }
+  return unique;
+}
+
+std::vector<FieldAndSchema> DeduplicateVectorFields(
+    const std::vector<FieldAndSchema> &fields) {
+  std::vector<FieldAndSchema> unique;
+  unique.reserve(fields.size());
+  std::unordered_set<std::string_view> seen;
+  seen.reserve(fields.size());
+  for (const auto &field : fields) {
+    if (seen.insert(field.field_name).second) {
+      unique.push_back(field);
+    }
+  }
+  return unique;
+}
+
+}  // namespace
 
 Result<std::shared_ptr<TopKMergeNode>> TopKMergeNode::Create(
     std::vector<PlanInfo::Ptr> plans, std::vector<Segment::Ptr> segments,
@@ -19,18 +55,19 @@ Result<std::shared_ptr<TopKMergeNode>> TopKMergeNode::Create(
     return tl::make_unexpected(
         Status::InternalError("Cannot build topK result schema: no segments"));
   }
-  auto table = segments.front()->fetch(
-      output->get_selected_scalar_field_names(), std::vector<int>{});
+  auto scalar_fields =
+      DeduplicateFieldNames(output->get_selected_scalar_field_names());
+  auto table = segments.front()->fetch(scalar_fields, std::vector<int>{});
   if (!table) {
     return tl::make_unexpected(
         Status::InternalError("Cannot build topK result schema"));
   }
   auto schema =
       Util::append_field(*table->schema(), FIELD_SCORE, arrow::float32());
-  const bool include_vectors =
-      !output->fts_cond_info() && output->is_include_vector();
-  if (include_vectors) {
-    for (const auto &field : output->selected_vector_fields()) {
+  std::vector<FieldAndSchema> vector_fields;
+  if (!output->fts_cond_info() && output->is_include_vector()) {
+    vector_fields = DeduplicateVectorFields(output->selected_vector_fields());
+    for (const auto &field : vector_fields) {
       if (field.field_schema_ptr->is_dense_vector()) {
         schema = Util::append_field(*schema, field.field_name, arrow::binary());
       } else {
@@ -42,7 +79,8 @@ Result<std::shared_ptr<TopKMergeNode>> TopKMergeNode::Create(
   try {
     return std::make_shared<TopKMergeNode>(
         PrivateTag{}, std::move(plans), std::move(segments), std::move(output),
-        descending, pool, std::move(schema), include_vectors);
+        descending, pool, std::move(schema), std::move(scalar_fields),
+        std::move(vector_fields));
   } catch (const std::bad_alloc &) {
     return tl::make_unexpected(
         Status(StatusCode::RESOURCE_EXHAUSTED,
@@ -55,14 +93,16 @@ TopKMergeNode::TopKMergeNode(PrivateTag, std::vector<PlanInfo::Ptr> plans,
                              QueryInfo::Ptr output, bool descending,
                              ailego::ThreadPool *pool,
                              std::shared_ptr<arrow::Schema> schema,
-                             bool include_vectors)
+                             std::vector<std::string> scalar_fields,
+                             std::vector<FieldAndSchema> vector_fields)
     : plans_(std::move(plans)),
       segments_(std::move(segments)),
       output_(std::move(output)),
       candidates_(output_->query_topn(), descending),
       pool_(pool),
       schema_(std::move(schema)),
-      include_vectors_(include_vectors) {}
+      scalar_fields_(std::move(scalar_fields)),
+      vector_fields_(std::move(vector_fields)) {}
 
 arrow::Status TopKMergeNode::collect(size_t segment,
                                      arrow::RecordBatchReader *reader) {
@@ -92,24 +132,32 @@ arrow::Status TopKMergeNode::collect(size_t segment,
 
 arrow::Status TopKMergeNode::prepare() {
   if (!output_->query_topn()) return arrow::Status::OK();
-  // Keep only a window of searches in flight. Each child reader has explicit
-  // backpressure; completed plans are released, including their index results.
+  const PlanInfo::ReaderOptions child_options{
+      arrow::acero::BackpressureOptions{kChildBackpressureLowBytes,
+                                        kChildBackpressureHighBytes},
+      /*use_threads=*/false};
+  // Keep only a window of searches in flight. Each child reader uses explicit
+  // backpressure and a serial executor so unread segments do not queue all
+  // rank batches ahead of collection; completed plans are released immediately.
+  const size_t window_limit =
+      pool_ ? std::max(size_t{1}, pool_->count()) : size_t{1};
   for (size_t end = plans_.size(); end > 0;) {
-    const size_t count = std::min(std::max(size_t{1}, pool_->count()), end);
+    const size_t count = std::min(window_limit, end);
     std::vector<Result<std::unique_ptr<arrow::RecordBatchReader>>> readers(
         count);
     std::vector<std::exception_ptr> exceptions(count);
     auto start = [&](size_t i) {
       try {
-        readers[i] = plans_[end - 1 - i]->execute_to_reader();
+        readers[i] = plans_[end - 1 - i]->execute_to_reader(child_options);
       } catch (...) {
         exceptions[i] = std::current_exception();
       }
     };
-    // A single task has no parallel work to overlap; avoid a worker handoff
-    // and wait for every segment in a one-thread query configuration.
-    // A caller already on this pool must not wait for its own workers either.
-    if (count == 1 || pool_->indexof_this() >= 0) {
+    // Only run inline when there is no pool or the caller is already on this
+    // pool (avoiding wait_finish deadlock). Single-segment windows from
+    // external callers still submit to the pool so concurrency limits and CPU
+    // affinity are respected.
+    if (!pool_ || pool_->count() == 0 || pool_->indexof_this() >= 0) {
       for (size_t i = 0; i < count; ++i) start(i);
     } else {
       auto group = pool_->make_group();
@@ -145,31 +193,28 @@ arrow::Status TopKMergeNode::prepare() {
 arrow::Result<std::shared_ptr<arrow::RecordBatch>> TopKMergeNode::fetch(
     size_t segment, const std::vector<int> &rows,
     std::shared_ptr<arrow::Array> scores) const {
-  auto table = segments_[segment]->fetch(
-      output_->get_selected_scalar_field_names(), rows);
+  auto table = segments_[segment]->fetch(scalar_fields_, rows);
   if (!table) return arrow::Status::ExecutionError("Cannot fetch topK winners");
   ARROW_ASSIGN_OR_RAISE(auto batch, table->CombineChunksToBatch());
   ARROW_ASSIGN_OR_RAISE(
       batch,
       batch->AddColumn(batch->num_columns(), FIELD_SCORE, std::move(scores)));
-  if (include_vectors_) {
-    for (const auto &field : output_->selected_vector_fields()) {
-      Result<std::shared_ptr<arrow::Array>> array_res;
-      if (field.field_schema_ptr->is_dense_vector()) {
-        array_res = FetchVectorOp::fetch_dense_vector(*segments_[segment],
-                                                      field.field_name, rows);
-      } else {
-        array_res = FetchVectorOp::fetch_sparse_vector(*segments_[segment],
-                                                       field.field_name, rows);
-      }
-      if (!array_res) {
-        return arrow::Status::ExecutionError("fetch vector failed:",
-                                             array_res.error().c_str());
-      }
-      ARROW_ASSIGN_OR_RAISE(
-          batch, batch->AddColumn(batch->num_columns(), field.field_name,
-                                  std::move(array_res.value())));
+  for (const auto &field : vector_fields_) {
+    Result<std::shared_ptr<arrow::Array>> array_res;
+    if (field.field_schema_ptr->is_dense_vector()) {
+      array_res = FetchVectorOp::fetch_dense_vector(*segments_[segment],
+                                                    field.field_name, rows);
+    } else {
+      array_res = FetchVectorOp::fetch_sparse_vector(*segments_[segment],
+                                                     field.field_name, rows);
     }
+    if (!array_res) {
+      return arrow::Status::ExecutionError("fetch vector failed:",
+                                           array_res.error().c_str());
+    }
+    ARROW_ASSIGN_OR_RAISE(
+        batch, batch->AddColumn(batch->num_columns(), field.field_name,
+                                std::move(array_res.value())));
   }
   return batch;
 }
@@ -252,9 +297,13 @@ TopKMergeNode::materialize() {
 
 arrow::AsyncGenerator<std::optional<arrow::compute::ExecBatch>>
 TopKMergeNode::gen() {
-  return [self = shared_from_this()]()
-             -> arrow::Future<std::optional<arrow::compute::ExecBatch>> {
-    using Batch = std::optional<arrow::compute::ExecBatch>;
+  using Batch = std::optional<arrow::compute::ExecBatch>;
+  auto oom_fallback = arrow::Future<Batch>::MakeFinished(
+      arrow::Status::OutOfMemory("Global topK workspace allocation failed"));
+  auto exec_fallback = arrow::Future<Batch>::MakeFinished(
+      arrow::Status::ExecutionError("Global topK execution failed"));
+  return [self = shared_from_this(), oom_fallback = std::move(oom_fallback),
+          exec_fallback = std::move(exec_fallback)]() -> arrow::Future<Batch> {
     try {
       if (!self->prepared_) {
         auto status = self->prepare();
@@ -271,16 +320,18 @@ TopKMergeNode::gen() {
           arrow::compute::ExecBatch(**result));
     } catch (const std::bad_alloc &) {
       self->plans_.clear();
-      return arrow::Future<Batch>::MakeFinished(arrow::Status::OutOfMemory(
-          "Global topK workspace allocation failed"));
+      return oom_fallback;
     } catch (const std::exception &error) {
       self->plans_.clear();
-      return arrow::Future<Batch>::MakeFinished(
-          arrow::Status::ExecutionError(error.what()));
+      try {
+        return arrow::Future<Batch>::MakeFinished(
+            arrow::Status::ExecutionError(error.what()));
+      } catch (...) {
+        return oom_fallback;
+      }
     } catch (...) {
       self->plans_.clear();
-      return arrow::Future<Batch>::MakeFinished(
-          arrow::Status::ExecutionError("Global topK execution failed"));
+      return exec_fallback;
     }
   };
 }
