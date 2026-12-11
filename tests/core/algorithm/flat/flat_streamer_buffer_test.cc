@@ -795,6 +795,198 @@ TEST_F(FlatStreamerTest, MMapOpenAndDisabledIdMapBudgetPolicy) {
   }
 }
 
+TEST_F(FlatStreamerTest,
+       DumpAuthoritativeRowsColumnBudgetSearchOomAndNoIdMapGroupBy) {
+  auto &budget = PoolPayloadBudget::get_instance();
+  const size_t prev_cap = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(prev_cap)); });
+
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+
+  // 1) Overwriting slot 0 with key 0 supersedes the earlier non-positional
+  // alias at slot 1 across both row/column dumps and enabled/disabled ID map.
+  for (const bool use_id_map : {true, false}) {
+    for (const auto order : {IndexMeta::MO_ROW, IndexMeta::MO_COLUMN}) {
+      IndexMeta meta(IndexMeta::DT_FP32, dim);
+      meta.set_metric("SquaredEuclidean", 0, Params());
+      meta.set_major_order(order);
+      Params params;
+      params.set(PARAM_FLAT_USE_ID_MAP, use_id_map);
+
+      const std::string tag = std::string(use_id_map ? "map-" : "nomap-") +
+                              (order == IndexMeta::MO_COLUMN ? "col" : "row");
+      const std::string stream_path = dir_ + "alias-" + tag;
+      const std::string dump_path = dir_ + "alias-" + tag + ".dump";
+
+      auto stg = IndexFactory::CreateStorage("BufferStorage");
+      auto str = IndexFactory::CreateStreamer("FlatStreamer");
+      ASSERT_EQ(0, stg->init({}));
+      ASSERT_EQ(0, stg->open(stream_path, true));
+      ASSERT_EQ(0, str->init(meta, params));
+      ASSERT_EQ(0, str->open(stg));
+      auto ctx = str->create_context();
+
+      std::vector<float> v_other(dim, 1.0f), v_old(dim, 2.0f), v_new(dim, 9.0f);
+      ASSERT_EQ(0, str->add_impl(10u, v_other.data(), qmeta, ctx));
+      ASSERT_EQ(0, str->add_impl(0u, v_old.data(), qmeta, ctx));
+      ASSERT_EQ(0, str->add_with_id_impl(0u, v_new.data(), qmeta, ctx));
+
+      auto dumper = IndexFactory::CreateDumper("FileDumper");
+      ASSERT_EQ(0, dumper->create(dump_path));
+      ASSERT_EQ(0, str->dump(dumper));
+      ASSERT_EQ(0, dumper->close());
+      ctx.reset();
+      ASSERT_EQ(0, str->close());
+      ASSERT_EQ(0, stg->close());
+
+      auto exp_stg = IndexFactory::CreateStorage("MMapFileReadStorage");
+      auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
+      ASSERT_EQ(0, exp_stg->init({}));
+      ASSERT_EQ(0, exp_stg->open(dump_path, false));
+      ASSERT_EQ(0, searcher->init({}));
+      ASSERT_EQ(0, searcher->load(exp_stg, nullptr));
+      EXPECT_EQ(1u, searcher->stats().loaded_count()) << tag;
+      IndexStorage::MemoryBlock vec;
+      ASSERT_EQ(0, searcher->get_vector(0u, vec)) << tag;
+      EXPECT_EQ(0, std::memcmp(v_new.data(), vec.data(), dim * sizeof(float)))
+          << tag;
+      ASSERT_EQ(0, searcher->unload());
+      ASSERT_EQ(0, exp_stg->close());
+    }
+  }
+
+  // 2) Disabled ID map group_by scans physical slots instead of treating
+  // primary keys as physical positions (both with and without fetch_vector).
+  {
+    const std::string path = dir_ + "nomap-groupby";
+    Params no_id_map;
+    no_id_map.set(PARAM_FLAT_USE_ID_MAP, false);
+    auto stg = IndexFactory::CreateStorage("BufferStorage");
+    auto str = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_EQ(0, stg->init({}));
+    ASSERT_EQ(0, stg->open(path, true));
+    ASSERT_EQ(0, str->init(*index_meta_ptr_, no_id_map));
+    ASSERT_EQ(0, str->open(stg));
+    auto ctx = str->create_context();
+
+    const std::array<uint64_t, 4> keys = {100u, 200u, 1u, 0u};
+    const std::array<float, 4> vals = {1.0f, 3.0f, 5.0f, 7.0f};
+    for (size_t i = 0; i < keys.size(); ++i) {
+      std::vector<float> v(dim, vals[i]);
+      ASSERT_EQ(0, str->add_impl(keys[i], v.data(), qmeta, ctx));
+    }
+    const std::vector<float> query(dim, 0.0f);
+    for (const bool fetch_vec : {false, true}) {
+      ctx->set_fetch_vector(fetch_vec);
+      ctx->set_group_params(4, 1);
+      ctx->set_group_by([](uint64_t k) { return "g-" + std::to_string(k); });
+      ASSERT_EQ(0, str->search_bf_impl(query.data(), qmeta, ctx));
+      const auto &groups = ctx->group_result();
+      ASSERT_EQ(4u, groups.size());
+      for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_EQ(1u, groups[i].docs().size());
+        const auto &doc = groups[i].docs()[0];
+        EXPECT_EQ(keys[i], doc.key());
+        EXPECT_FLOAT_EQ(vals[i] * vals[i] * dim, doc.score());
+        if (fetch_vec) {
+          ASSERT_NE(nullptr, doc.vector());
+          EXPECT_FLOAT_EQ(vals[i], static_cast<const float *>(doc.vector())[0]);
+        }
+      }
+    }
+    ctx.reset();
+    ASSERT_EQ(0, str->close());
+    ASSERT_EQ(0, stg->close());
+  }
+
+  // 3) Direct FlatStreamer::dump() column-major transpose buffers respect the
+  // Buffer Pool budget (while mmap stays heap-allocated), and OOM during
+  // FlatStreamerEntity::search() returns NoMemory instead of crashing.
+  {
+    constexpr size_t kColDim = 1024;
+    constexpr size_t kElemBytes = kColDim * sizeof(float);
+    constexpr size_t kTransposeBlockBytes = kElemBytes * 32;  // 128 KiB
+    IndexMeta col_meta(IndexMeta::DT_FP32, kColDim);
+    col_meta.set_metric("SquaredEuclidean", 0, Params());
+    col_meta.set_major_order(IndexMeta::MO_COLUMN);
+    const IndexQueryMeta col_qmeta(IndexMeta::DT_FP32, kColDim);
+    const std::string path = dir_ + "col-dump-budget";
+
+    {
+      auto stg = IndexFactory::CreateStorage("BufferStorage");
+      auto str = IndexFactory::CreateStreamer("FlatStreamer");
+      ASSERT_EQ(0, stg->init({}));
+      ASSERT_EQ(0, stg->open(path, true));
+      ASSERT_EQ(0, str->init(col_meta, {}));
+      ASSERT_EQ(0, str->open(stg));
+      auto ctx = str->create_context();
+      for (size_t i = 0; i < 40; ++i) {
+        std::vector<float> v(kColDim, static_cast<float>(i + 1));
+        ASSERT_EQ(0, str->add_impl(i, v.data(), col_qmeta, ctx));
+      }
+      ASSERT_EQ(0, str->flush(0));
+      ctx.reset();
+      ASSERT_EQ(0, str->close());
+      ASSERT_EQ(0, stg->close());
+    }
+
+    auto bp_stg = IndexFactory::CreateStorage("BufferReadStorage");
+    auto bp_str = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_EQ(0, bp_stg->init({}));
+    ASSERT_EQ(0, bp_stg->open(path, false));
+    ASSERT_EQ(0, bp_str->init(col_meta, {}));
+    ASSERT_EQ(0, bp_str->open(bp_stg));
+
+    // OOM on cold search returns NoMemory cleanly without null dereference.
+    {
+      auto ctx = bp_str->create_context();
+      ctx->set_topk(64);
+      const std::vector<float> query(kColDim, 0.0f);
+      WithHeadroom(0, [&] {
+        EXPECT_EQ(IndexError_NoMemory,
+                  bp_str->search_bf_impl(query.data(), col_qmeta, ctx));
+      });
+    }
+
+    // Room for iterator creation and page reads, but not 2 * 128 KiB transpose
+    // buffers: iterator succeeds while direct column-major dump returns
+    // NoMemory.
+    WithHeadroom(kTransposeBlockBytes, [&] {
+      auto iter = bp_str->create_provider()->create_iterator();
+      ASSERT_NE(nullptr, iter);
+      EXPECT_EQ(0, iter->status());
+      iter.reset();
+      auto oom_dumper = IndexFactory::CreateDumper("FileDumper");
+      ASSERT_EQ(0, oom_dumper->create(path + "-bp-oom"));
+      EXPECT_EQ(IndexError_NoMemory, bp_str->dump(oom_dumper));
+    });
+    auto ok_dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, ok_dumper->create(path + "-bp-ok"));
+    ASSERT_EQ(0, bp_str->dump(ok_dumper));
+    ASSERT_EQ(0, ok_dumper->close());
+    ASSERT_EQ(0, bp_str->close());
+    ASSERT_EQ(0, bp_stg->close());
+
+    // MMap direct column-major dump stays heap-allocated at zero pool headroom.
+    auto mm_stg = IndexFactory::CreateStorage("MMapFileReadStorage");
+    auto mm_str = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_EQ(0, mm_stg->init({}));
+    ASSERT_EQ(0, mm_stg->open(path, false));
+    ASSERT_EQ(0, mm_str->init(col_meta, {}));
+    ASSERT_EQ(0, mm_str->open(mm_stg));
+    WithHeadroom(0, [&] {
+      auto mm_dumper = IndexFactory::CreateDumper("FileDumper");
+      ASSERT_EQ(0, mm_dumper->create(path + "-mm-ok"));
+      EXPECT_EQ(0, mm_str->dump(mm_dumper));
+      EXPECT_EQ(0, mm_dumper->close());
+    });
+    ASSERT_EQ(0, mm_str->close());
+    ASSERT_EQ(0, mm_stg->close());
+  }
+}
+
 #if defined(__GNUC__) || defined(__GNUG__)
 #pragma GCC diagnostic pop
 #endif

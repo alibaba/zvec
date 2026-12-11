@@ -775,9 +775,11 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_impl(
             (bf_context->filter().is_valid() && bf_context->filter()(key))) {
           continue;
         }
+        const auto pos = static_cast<node_id_t>(first + slot);
         dist_t dist = 0;
         IndexStorage::MemoryBlock block;
-        const int status = entity_->get_vector_by_key(key, block);
+        const int status =
+            entity_->get_vector_for_live_position(pos, key, block);
         if (status == IndexError_NoExist) continue;
         if (status != 0) return status;
         entity_->row_major_distance(query, block.data(), 1, &dist);
@@ -787,7 +789,8 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_impl(
         if (topk_heap.empty()) {
           topk_heap.limit(bf_context->group_topk());
         }
-        topk_heap.emplace(key, dist);
+        topk_heap.emplace(
+            typename FlatStreamerContext<BATCH_SIZE>::GroupHit{key, pos}, dist);
       }
     }
     const int ret = bf_context->topk_to_group_result(q);
@@ -841,7 +844,10 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_p_keys_impl(
         if (topk_heap.empty()) {
           topk_heap.limit(bf_context->group_topk());
         }
-        topk_heap.emplace(key, dist);
+        topk_heap.emplace(
+            typename FlatStreamerContext<BATCH_SIZE>::GroupHit{key,
+                                                               kInvalidNodeId},
+            dist);
       }
     }
     const int ret = bf_context->topk_to_group_result(q);

@@ -24,7 +24,14 @@ namespace core {
  */
 template <size_t BATCH_SIZE>
 class FlatStreamerContext : public FlatQueryContext<IndexDocumentList> {
-  using GroupTopkHeap = ailego::KeyValueHeap<key_t, dist_t>;
+ public:
+  struct GroupHit {
+    key_t key{0};
+    node_id_t position{kInvalidNodeId};
+  };
+
+ private:
+  using GroupTopkHeap = ailego::KeyValueHeap<GroupHit, dist_t>;
 
  public:
   //! Constructor
@@ -143,8 +150,6 @@ class FlatStreamerContext : public FlatQueryContext<IndexDocumentList> {
 
   int topk_to_group_result(size_t query_index) {
     auto &result = group_results_[query_index];
-    auto provider = fetch_vector_ ? owner_->create_provider() : nullptr;
-    if (fetch_vector_ && !provider) return IndexError_NoMemory;
 
     std::vector<std::pair<std::string, GroupTopkHeap>> group_topk_list;
     std::vector<std::pair<std::string, float>> best_score_in_groups;
@@ -183,12 +188,16 @@ class FlatStreamerContext : public FlatQueryContext<IndexDocumentList> {
           [this](const auto &hit) { return hit.second > this->threshold(); });
       if (fetch_vector_) docs.reserve(end - hits.begin());
       for (auto hit = hits.begin(); hit != end; ++hit) {
-        const key_t key = hit->first;
+        const key_t key = hit->first.key;
+        const node_id_t position = hit->first.position;
         const auto index = static_cast<node_id_t>(key);
         const float score = hit->second;
         if (fetch_vector_) {
           IndexStorage::MemoryBlock block;
-          const int ret = provider->get_vector(key, block);
+          const int ret = position != kInvalidNodeId
+                              ? owner_->entity().get_vector_for_live_position(
+                                    position, key, block)
+                              : owner_->entity().get_vector_by_key(key, block);
           if (ret != 0) return ret;
           docs.emplace_back(key, score, index, std::move(block));
         } else {

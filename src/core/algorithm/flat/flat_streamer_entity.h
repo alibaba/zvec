@@ -163,6 +163,10 @@ class FlatStreamerEntity {
   int get_vectors_by_key(const uint64_t *keys, uint32_t count,
                          std::vector<IndexStorage::MemoryBlock> &blocks) const;
 
+  //! Read vector by physical position, guarding against concurrent overwrites.
+  int get_vector_for_live_position(uint32_t id, uint64_t expected_key,
+                                   IndexStorage::MemoryBlock &block) const;
+
   //! Create a new iterator
   IndexProvider::Iterator::Pointer creater_iterator() const;
 
@@ -261,6 +265,15 @@ class FlatStreamerEntity {
   int get_live_keys_in_block(uint64_t first, size_t count, uint64_t *keys,
                              const IndexFilter *filter = nullptr) const;
 
+  //! Fetch the deletion map for a specific physical block.
+  int get_block_deletion_map_value(uint32_t segment_id, uint32_t block_index,
+                                   DeletionMap *deleted) const;
+
+  //! Check whether (segment_id, block_index, slot) is the authoritative live
+  //! binding for `key` (not superseded by a positional or later write).
+  int is_authoritative_slot(uint32_t segment_id, uint32_t block_index,
+                            uint32_t slot, uint64_t key, bool *live) const;
+
   inline void row_major_distance(const void *query, const void *feature,
                                  size_t fnum, float *out) const {
     const uint8_t *cur_feature = reinterpret_cast<const uint8_t *>(feature);
@@ -327,6 +340,9 @@ class FlatStreamerEntity {
   FlatStreamerEntity &operator=(const FlatStreamerEntity &) = delete;
 
  private:
+  template <size_t BATCH_SIZE>
+  friend class FlatStreamerDumper;
+
   struct OverwriteState;
 
   struct BlockOverwriteInfo {
@@ -548,6 +564,16 @@ class FlatStreamerEntity {
       }
     }
 
+    uint32_t segment_id() const {
+      return segment_id_;
+    }
+    uint32_t block_index() const {
+      return block_index_;
+    }
+    uint32_t slot() const {
+      return block_vector_index_;
+    }
+
    private:
     //! Read next non-empty block
     void read_next_block();
@@ -629,6 +655,9 @@ class FlatStreamerEntity {
   //! Load linear meta information from storage
   int load_linear_meta(IndexStorage::Pointer storage);
 
+  //! Create a typed iterator for internal consumers (e.g. FlatStreamerDumper).
+  std::unique_ptr<Iterator> create_flat_iterator_or_throw() const;
+
   //! Load keys to keys map
   int load_segment_keys_to_map(BlockLocation block);
   int ensure_non_positional_keys_loaded();
@@ -636,6 +665,8 @@ class FlatStreamerEntity {
                                  bool *found, size_t *prepared_slot);
   bool should_replace_key_binding(uint64_t key, const VectorLocation &existing,
                                   const VectorLocation &candidate) const;
+  int is_superseded_non_positional_row(uint64_t pos, uint64_t key,
+                                       bool *superseded) const;
 
   bool locate_position(uint64_t id, VectorLocation *location,
                        size_t *key_offset = nullptr,
@@ -906,48 +937,6 @@ class FlatStreamerEntity {
                                  uint32_t vector_index) const {
     return this->get_block_offset(block_index) +
            vector_index * stored_vector_size();
-  }
-
-  //! Get header block of an linear list
-  int get_head_block(IndexStorage::MemoryBlock &header_block) const {
-    auto hd_segment = get_segment(0);
-    if (!hd_segment) {
-      return IndexError_ReadData;
-    }
-    if (hd_segment->read(0, header_block, sizeof(BlockLocation)) !=
-        sizeof(BlockLocation)) {
-      LOG_ERROR("Failed to read head block location");
-      return -1;
-    }
-    return 0;
-  }
-
-  //! Get BlockHeader of the block
-  int get_block_header(const BlockLocation &block,
-                       IndexStorage::MemoryBlock &header_block) const {
-    // The header is located in the end of a block to align features
-    auto segment = this->get_segment(block.segment_id);
-    ailego_assert_with(segment != nullptr, "Index Overflow");
-    size_t off = this->get_block_header_offset(block.block_index);
-    if (segment->read(off, header_block, sizeof(BlockHeader)) !=
-        sizeof(BlockHeader)) {
-      LOG_ERROR("Failed to read block header, off=%zu", off);
-      return -1;
-    }
-    return 0;
-  }
-  int get_block_deletion_map(
-      const BlockLocation &block,
-      IndexStorage::MemoryBlock &deletion_map_block) const {
-    auto segment = this->get_segment(block.segment_id);
-    ailego_assert_with(segment != nullptr, "Index Overflow");
-    size_t off = this->get_block_deletion_map_offset(block.block_index);
-    if (segment->read(off, deletion_map_block, sizeof(DeletionMap)) !=
-        sizeof(DeletionMap)) {
-      LOG_ERROR("Failed to read deletion map, off=%zu", off);
-      return -1;
-    }
-    return 0;
   }
 
  private:
