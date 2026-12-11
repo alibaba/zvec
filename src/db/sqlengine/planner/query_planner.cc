@@ -344,6 +344,34 @@ Result<PlanInfo::Ptr> QueryPlanner::make_plan(
   return make_physical_plan(segments, trace_id, query_infos);
 }
 
+static Status validate_segment_schemas(
+    const std::vector<PlanInfo::Ptr> &segment_plans) {
+  const auto base_schema = segment_plans.front()->schema();
+  for (size_t idx = 1; idx < segment_plans.size(); ++idx) {
+    const auto seg_schema = segment_plans[idx]->schema();
+    if (!base_schema || !seg_schema ||
+        base_schema->num_fields() != seg_schema->num_fields()) {
+      return Status::InternalError(
+          "Segment plan schema mismatch: segment[0] fields=",
+          base_schema ? base_schema->num_fields() : -1, " vs segment[", idx,
+          "] fields=", seg_schema ? seg_schema->num_fields() : -1);
+    }
+    for (int f = 0; f < base_schema->num_fields(); ++f) {
+      const auto &base_field = base_schema->field(f);
+      const auto &seg_field = seg_schema->field(f);
+      if (base_field->name() != seg_field->name() ||
+          !base_field->type()->Equals(*seg_field->type())) {
+        return Status::InternalError(
+            "Segment plan field mismatch at index ", f, ": segment[0]=(",
+            base_field->name(), ":", base_field->type()->ToString(),
+            ") vs segment[", idx, "]=(", seg_field->name(), ":",
+            seg_field->type()->ToString(), ")");
+      }
+    }
+  }
+  return Status::OK();
+}
+
 Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
     const std::vector<Segment::Ptr> &segments, const std::string & /*trace_id*/,
     std::vector<sqlengine::QueryInfo::Ptr> *query_infos) {
@@ -354,7 +382,7 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
         Status::InvalidArgument("segment not found:", table_name));
   }
 
-  QueryInfo *query_info = (*query_infos)[0].get();
+  const auto query_info = query_infos->front();
   LOG_DEBUG("Making plan for collection[%s] query_info[%s]", table_name.c_str(),
             query_info->to_string().c_str());
   int topn = query_info->query_topn();
@@ -363,9 +391,6 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
   bool vector_is_reverse =
       has_vector && query_info->vector_cond_info()->is_reverse_sort();
   bool has_group_by = query_info->group_by() != nullptr;
-  bool include_vector = query_info->is_include_vector();
-  const std::vector<std::string> selected_scalars =
-      query_info->get_selected_scalar_field_names();
 
   // optimize plan by instrument query info condition, eg adjust invert cond
   Optimizer::Ptr optimizer =
@@ -435,35 +460,16 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
     segment_plans[idx] = std::move(seg_plan.value());
   }
 
-  auto schemas_compatible = [](const std::shared_ptr<arrow::Schema> &lhs,
-                               const std::shared_ptr<arrow::Schema> &rhs) {
-    if (!lhs || !rhs || lhs->num_fields() != rhs->num_fields()) {
-      return false;
-    }
-    for (int f = 0; f < lhs->num_fields(); ++f) {
-      if (lhs->field(f)->name() != rhs->field(f)->name() ||
-          !lhs->field(f)->type()->Equals(*rhs->field(f)->type())) {
-        return false;
-      }
-    }
-    return true;
-  };
-
-  bool all_schemas_compatible = true;
-  const auto &first_schema = segment_plans[0]->schema();
-  for (size_t idx = 1; idx < segment_plans.size(); ++idx) {
-    if (!schemas_compatible(first_schema, segment_plans[idx]->schema())) {
-      all_schemas_compatible = false;
-      break;
-    }
-  }
-
   // Scalar-only multi-segment queries can diverge in schema when segments take
   // different scan paths (e.g. forward_scan vs invert_scan, or different
   // optimizer/deletion filter shapes). Project them to selected_scalars only
   // when divergence occurs, after per-segment fetch(topn), so uniform queries
   // pay zero extra Acero project-node overhead.
-  if (!all_schemas_compatible && !has_vector && !has_fts && !include_vector) {
+  auto schema_status = validate_segment_schemas(segment_plans);
+  if (!schema_status.ok() && !has_vector && !has_fts &&
+      !query_info->is_include_vector()) {
+    const auto &selected_scalars =
+        query_info->get_selected_scalar_field_names();
     for (size_t idx = 0; idx < segment_plans.size(); ++idx) {
       const auto &seg_schema = segment_plans[idx]->schema();
       if (!seg_schema) {
@@ -506,32 +512,10 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
       segment_plans[idx] = std::make_shared<PlanInfo>(
           std::move(projected), arrow::schema(std::move(output_fields)));
     }
+    schema_status = validate_segment_schemas(segment_plans);
   }
-
-  // Validate that all per-segment plans produce compatible output schemas
-  // before merging them in SegmentNode.
-  const auto &base_schema = segment_plans[0]->schema();
-  for (size_t idx = 1; idx < segment_plans.size(); ++idx) {
-    const auto &seg_schema = segment_plans[idx]->schema();
-    if (!base_schema || !seg_schema ||
-        base_schema->num_fields() != seg_schema->num_fields()) {
-      return tl::make_unexpected(Status::InternalError(
-          "Segment plan schema mismatch: segment[0] fields=",
-          base_schema ? base_schema->num_fields() : -1, " vs segment[", idx,
-          "] fields=", seg_schema ? seg_schema->num_fields() : -1));
-    }
-    for (int f = 0; f < base_schema->num_fields(); ++f) {
-      const auto &base_field = base_schema->field(f);
-      const auto &seg_field = seg_schema->field(f);
-      if (base_field->name() != seg_field->name() ||
-          !base_field->type()->Equals(*seg_field->type())) {
-        return tl::make_unexpected(Status::InternalError(
-            "Segment plan field mismatch at index ", f, ": segment[0]=(",
-            base_field->name(), ":", base_field->type()->ToString(),
-            ") vs segment[", idx, "]=(", seg_field->name(), ":",
-            seg_field->type()->ToString(), ")"));
-      }
-    }
+  if (!schema_status.ok()) {
+    return tl::make_unexpected(std::move(schema_status));
   }
 
   // multi segment logic

@@ -350,6 +350,14 @@ TEST_F(MultiSegmentSchemaTest, FtsQueryAcrossSealedAndWritingSegments) {
   auto col = open_sealed_plus_writing_collection();
   ASSERT_NE(col, nullptr);
 
+  std::unordered_map<std::string, float> expected_x;
+  for (int i = 0; i < 20; ++i) {
+    expected_x.emplace("s_" + std::to_string(i), i + 1.0f);
+  }
+  for (int i = 0; i < 10; ++i) {
+    expected_x.emplace("w_" + std::to_string(i), i + 0.5f);
+  }
+
   for (bool include_vector : {false, true}) {
     for (const auto &output_fields :
          std::vector<std::optional<std::vector<std::string>>>{
@@ -370,16 +378,22 @@ TEST_F(MultiSegmentSchemaTest, FtsQueryAcrossSealedAndWritingSegments) {
 
       auto res = col->query(q);
       ASSERT_TRUE(res.has_value()) << res.error().c_str();
-      ASSERT_EQ(res->size(), 30u);
+      auto remaining = expected_x;
+      ASSERT_EQ(res->size(), remaining.size());
       for (size_t i = 0; i < res->size(); ++i) {
         if (i > 0) {
           EXPECT_GE((*res)[i - 1]->score(), (*res)[i]->score());
         }
+        const auto &doc = (*res)[i];
+        auto expected = remaining.find(doc->pk());
+        ASSERT_NE(expected, remaining.end()) << doc->pk();
+        auto vec = doc->get<std::vector<float>>("vec");
+        ASSERT_EQ(vec.has_value(), include_vector) << doc->pk();
         if (include_vector) {
-          auto vec = (*res)[i]->get<std::vector<float>>("vec");
-          ASSERT_TRUE(vec.has_value());
-          EXPECT_EQ(vec->size(), 4u);
+          EXPECT_EQ(*vec, (std::vector<float>{expected->second, 0, 0, 0}))
+              << doc->pk();
         }
+        remaining.erase(expected);
       }
     }
   }
@@ -424,7 +438,11 @@ TEST_F(MultiSegmentSchemaTest,
            std::make_pair(std::vector<uint32_t>{}, std::vector<float>{}));
     docs.push_back(std::move(d1));
   }
-  ASSERT_TRUE(col->insert(docs).has_value());
+  auto inserted = col->insert(docs);
+  ASSERT_TRUE(inserted.has_value()) << inserted.error().c_str();
+  for (const auto &status : *inserted) {
+    ASSERT_TRUE(status.ok()) << status.c_str();
+  }
 
   SearchQuery q;
   q.topk_ = 10;
@@ -460,9 +478,8 @@ TEST_F(MultiSegmentSchemaTest, ScalarOnlyQueryAcrossSealedAndWritingSegments) {
   auto col = open_sealed_plus_writing_collection();
   ASSERT_NE(col, nullptr);
 
-  // Tests both filter column omitted (different column counts before fix) and
-  // filter column included (different LOCAL_ROW_ID positions between scan/fetch
-  // before fix), with and without include_vector / include_doc_id.
+  // Check global document IDs with the filter column selected or omitted, and
+  // with vector output enabled or disabled.
   for (bool include_vector : {false, true}) {
     for (const auto &output_fields :
          std::vector<std::optional<std::vector<std::string>>>{
