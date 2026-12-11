@@ -4972,6 +4972,7 @@ Status SegmentImpl::recover() {
 
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
   std::unordered_map<std::string, uint64_t> replayed_rows;
+  std::unordered_map<uint64_t, uint64_t> replacement_by_predecessor;
 
   while (true) {
     std::string buf = recover_wal_file->next();
@@ -5000,6 +5001,7 @@ Status SegmentImpl::recover() {
       case Operator::INSERT:
       case Operator::UPDATE:
       case Operator::UPSERT: {
+        const auto wal_doc_id = doc->doc_id();
         auto [row, first] = replayed_rows.try_emplace(doc->pk_ref(), 0);
         // A write can reach the WAL and fail before updating the ID map.
         // Its retry must replace the row replay just rebuilt for this key.
@@ -5014,11 +5016,19 @@ Status SegmentImpl::recover() {
           status = internal_upsert(*doc);  // Legacy WAL without a predecessor.
         }
         row->second = doc->doc_id();
+        if (op == Operator::UPDATE) {
+          replacement_by_predecessor[wal_doc_id] = doc->doc_id();
+        }
         break;
       }
       case Operator::DELETE: {
-        auto row = replayed_rows.find(doc->pk_ref());
-        if (row != replayed_rows.end()) {
+        if (doc->pk_ref().empty()) {
+          auto row = replacement_by_predecessor.find(doc->doc_id());
+          if (row != replacement_by_predecessor.end()) {
+            doc->set_doc_id(row->second);
+          }
+        } else if (auto row = replayed_rows.find(doc->pk_ref());
+                   row != replayed_rows.end()) {
           doc->set_doc_id(row->second);
           replayed_rows.erase(row);
         }
