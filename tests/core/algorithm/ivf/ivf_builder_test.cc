@@ -847,11 +847,11 @@ TEST_F(IVFBuilderTest, StableSourceKeepsOriginalAddressesAndBackingData) {
   std::shared_ptr<const void> lifetime;
   ASSERT_EQ(0, source->retain_stable_data(&lifetime));
   IVFBuilder::RandomAccessIndexHolder borrowed(index_meta_, std::move(lifetime));
-  borrowed.reserve(source->count());
+  ASSERT_EQ(0, borrowed.reserve(source->count()));
   const void *first = nullptr;
   for (auto iter = source->create_iterator(); iter->is_valid(); iter->next()) {
     if (!first) first = iter->data();
-    borrowed.emplace(iter->key(), iter->data());
+    ASSERT_EQ(0, borrowed.emplace(iter->key(), iter->data()));
   }
   std::weak_ptr<IndexHolder> backing = holder_;
   source.reset();
@@ -867,6 +867,92 @@ TEST_F(IVFBuilderTest, StableSourceKeepsOriginalAddressesAndBackingData) {
     EXPECT_EQ(float(i), static_cast<const float *>(iter->data())[0]);
   }
   EXPECT_FALSE(iter->is_valid());
+}
+
+TEST_F(IVFBuilderTest,
+       OrdinalNoMemoryDoesNotFallBackToStableAndBorrowedTablesAreBudgeted) {
+  struct RestorePool {
+    ~RestorePool() {
+      EXPECT_EQ(0, zvec::ailego::MemoryLimitPool::get_instance().init(prev_cap));
+    }
+    const size_t prev_cap{
+        zvec::ailego::MemoryLimitPool::get_instance().capacity()};
+  } restore_pool;
+
+  class OrdinalAndStableTestHolder : public OrdinalTestHolder,
+                                     public StableVectorHolder {
+   public:
+    explicit OrdinalAndStableTestHolder(IndexHolder::Pointer delegate)
+        : OrdinalTestHolder(delegate), backing_(std::move(delegate)) {}
+    int retain_stable_data(std::shared_ptr<const void> *lifetime) override {
+      ++retains;
+      *lifetime = backing_;
+      return 0;
+    }
+    size_t retains{0};
+
+   private:
+    IndexHolder::Pointer backing_;
+  };
+
+  prepare_index_holder(100, 128);
+  {
+    IVFBuilder builder;
+    ASSERT_EQ(0, builder.init(index_meta_, params_));
+    ASSERT_EQ(0, builder.train(threads_, holder_));
+    auto source = std::make_shared<OrdinalAndStableTestHolder>(holder_);
+    source->create_error = IndexError_NoMemory;
+    EXPECT_EQ(IndexError_NoMemory, builder.build(threads_, source));
+    EXPECT_EQ(1u, source->reader_creations);
+    EXPECT_EQ(0u, source->retains);
+    EXPECT_EQ(0u, source->iterations);
+  }
+
+  // Legal retain_stable_data() path (e.g., holder without OrdinalAccessHolder)
+  // must charge borrowed pointer and key tables (16 B/row) to MemoryLimitPool.
+  auto &pool = zvec::ailego::MemoryLimitPool::get_instance();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  constexpr size_t kRows = 128;
+  const size_t expected_table_bytes =
+      kRows * (sizeof(const void *) + sizeof(uint64_t));
+  // Leave enough room for the pointer table alone (1024 B) but not both tables
+  // (2048 B), verifying partial reservation failure rolls back cleanly.
+  {
+    IVFBuilder builder;
+    ASSERT_EQ(0, builder.init(index_meta_, params_));
+    ASSERT_EQ(0, builder.train(threads_, holder_));
+    zvec::ailego::MemoryReservation filler;
+    const size_t remaining = kRows * sizeof(const void *) + 128;
+    ASSERT_GT(pool.capacity(), pool.used() + remaining);
+    ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - remaining));
+    const size_t used_before = pool.used();
+    auto source = std::make_shared<StableTestHolder>(holder_);
+    EXPECT_EQ(IndexError_NoMemory, builder.build(threads_, source));
+    EXPECT_EQ(1u, source->retains);
+    EXPECT_EQ(0u, source->iterations);
+    EXPECT_EQ(used_before, pool.used());
+  }
+
+  // With sufficient budget for both tables, build succeeds and charges the
+  // pool until builder cleanup.
+  {
+    const size_t used_before = pool.used();
+    {
+      IVFBuilder builder;
+      ASSERT_EQ(0, builder.init(index_meta_, params_));
+      ASSERT_EQ(0, builder.train(threads_, holder_));
+      zvec::ailego::MemoryReservation filler;
+      const size_t remaining = expected_table_bytes + 4096;
+      ASSERT_GT(pool.capacity(), pool.used() + remaining);
+      ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - remaining));
+      const size_t used_before_build = pool.used();
+      auto source = std::make_shared<StableTestHolder>(holder_);
+      ASSERT_EQ(0, builder.build(threads_, source));
+      EXPECT_EQ(1u, source->retains);
+      EXPECT_GE(pool.used(), used_before_build + expected_table_bytes);
+    }
+    EXPECT_EQ(used_before, pool.used());
+  }
 }
 
 TEST_F(IVFBuilderTest, StableSourceSupportsTransformsAndRepeatedDumps) {
