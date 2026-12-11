@@ -2064,7 +2064,9 @@ TEST_F(BufferPoolTest, DistinctExternalCacheLoadsRespectInflightLimit) {
   }
 }
 
-int RunExternalCacheSlotWakeupScenario(bool in_subprocess) {
+#if GTEST_HAS_DEATH_TEST && !defined(__ANDROID__) && \
+    (!defined(__APPLE__) || !TARGET_OS_IPHONE)
+int RunExternalCacheSlotWakeupScenario() {
   constexpr size_t kRounds = 8;
   constexpr size_t kDuplicateWaiters = 12;
   constexpr size_t kDistinctWaiters = 4;
@@ -2073,13 +2075,11 @@ int RunExternalCacheSlotWakeupScenario(bool in_subprocess) {
   constexpr auto kTimeout = std::chrono::seconds(5);
   constexpr size_t kCapacityPages = 16;
 
-  if (in_subprocess) {
-    // Hard process-level upper bound in case any wait or teardown hangs.
-    std::thread([] {
-      std::this_thread::sleep_for(std::chrono::seconds(30));
-      std::_Exit(10);
-    }).detach();
-  }
+  // Hard process-level upper bound in case any wait or teardown hangs.
+  std::thread([] {
+    std::this_thread::sleep_for(std::chrono::seconds(30));
+    std::_Exit(10);
+  }).detach();
 
   const size_t pages_per_slab =
       PoolPayloadBudget::slab_size() / kVectorPageSize - 1;
@@ -2148,7 +2148,7 @@ int RunExternalCacheSlotWakeupScenario(bool in_subprocess) {
     }
     if (state->load_calls.load(std::memory_order_acquire) != 1u) {
       state->finish.store(true, std::memory_order_release);
-      if (in_subprocess && !wait_for_completion(1)) std::_Exit(2);
+      if (!wait_for_completion(1)) std::_Exit(2);
       return 2;
     }
 
@@ -2166,14 +2166,13 @@ int RunExternalCacheSlotWakeupScenario(bool in_subprocess) {
     }
     if (ExternalCacheTestPeer::loader_slot_waiters(cache) != kTotalWaiters) {
       state->finish.store(true, std::memory_order_release);
-      if (in_subprocess && !wait_for_completion(kTotalThreads)) std::_Exit(3);
+      if (!wait_for_completion(kTotalThreads)) std::_Exit(3);
       return 3;
     }
 
     state->finish.store(true, std::memory_order_release);
     if (!wait_for_completion(kTotalThreads)) {
-      if (in_subprocess) std::_Exit(4);
-      return 4;
+      std::_Exit(4);
     }
     join_all();
 
@@ -2189,17 +2188,23 @@ int RunExternalCacheSlotWakeupScenario(bool in_subprocess) {
   }
   return 0;
 }
+#endif
 
 TEST_F(BufferPoolTest, ExternalCacheSlotWakeupDoesNotStrandDistinctKeys) {
 #if GTEST_HAS_DEATH_TEST && !defined(__ANDROID__) && \
     (!defined(__APPLE__) || !TARGET_OS_IPHONE)
-  // Run in an isolated subprocess with bounded completion waits so a wakeup
-  // regression fails fast instead of hanging the entire test process.
-  ASSERT_EXIT(
-      std::_Exit(RunExternalCacheSlotWakeupScenario(/*in_subprocess=*/true)),
-      testing::ExitedWithCode(0), "");
+  // Re-exec in threadsafe mode so the child starts from a clean single-threaded
+  // process even if earlier tests left helper threads alive.
+  const std::string prev_style = ::testing::FLAGS_gtest_death_test_style;
+  auto restore_style = ScopeGuard::Make(
+      [&] { ::testing::FLAGS_gtest_death_test_style = prev_style; });
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(std::_Exit(RunExternalCacheSlotWakeupScenario()),
+              testing::ExitedWithCode(0), "");
 #else
-  EXPECT_EQ(0, RunExternalCacheSlotWakeupScenario(/*in_subprocess=*/false));
+  GTEST_SKIP()
+      << "Requires subprocess death-test isolation to bound deadlock "
+         "regressions";
 #endif
 }
 

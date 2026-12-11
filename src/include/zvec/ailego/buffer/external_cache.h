@@ -163,6 +163,36 @@ class ExternalCache : public EvictableBlockOwner {
     }
 
     // Bound concurrent loaders because payload size is unknown up front.
+    // Pass the loader-slot notification to the next waiter if a woken thread
+    // exits or joins an in-flight load without consuming the freed slot.
+    struct SlotWakeupRelay {
+      ExternalCache &cache;
+      std::unique_lock<Mutex> &lock;
+      bool pending{false};
+
+      void relay_locked() {
+        if (!pending) return;
+        pending = false;
+        if (cache.active_loads_ < cache.max_concurrent_loads_ &&
+            cache.loader_slot_waiters_ != 0) {
+          cache.loader_slot_cv_.notify_one();
+        }
+      }
+
+      ~SlotWakeupRelay() {
+        if (!pending) return;
+        bool wake_next = false;
+        if (lock.owns_lock()) {
+          wake_next = cache.active_loads_ < cache.max_concurrent_loads_ &&
+                      cache.loader_slot_waiters_ != 0;
+          lock.unlock();
+        }
+        if (wake_next) {
+          cache.loader_slot_cv_.notify_one();
+        }
+      }
+    } slot_wakeup{*this, lock};
+
     int metadata_retries = 0;
     while (true) {
       iter = table_.find(key);
@@ -172,24 +202,34 @@ class ExternalCache : public EvictableBlockOwner {
           return value;
         }
         if (iter->second.loading) {
+          slot_wakeup.relay_locked();
           return wait_for_loading(key, lock);
         }
       }
       if (active_loads_ < max_concurrent_loads_) {
         try {
           claim_load(key, iter);
+          slot_wakeup.pending = false;
           break;
         } catch (const std::bad_alloc &) {
           release_empty_buckets();
           // Node/key/bucket allocation rolled back. Reclamation can call
           // this cache, so neither it nor a budget wait may hold mutex_.
           if (metadata_retries++ == kRecycleAttempts) return Value{};
+          const bool wake_next = slot_wakeup.pending &&
+                                 active_loads_ < max_concurrent_loads_ &&
+                                 loader_slot_waiters_ != 0;
+          slot_wakeup.pending = false;
           lock.unlock();
+          if (wake_next) {
+            loader_slot_cv_.notify_one();
+          }
           BlockEvictionQueue::get_instance().batch_recycle(256);
           lock.lock();
           continue;
         }
       }
+      slot_wakeup.pending = false;
       ++loader_slot_waiters_;
       try {
         loader_slot_cv_.wait(lock);
@@ -198,6 +238,7 @@ class ExternalCache : public EvictableBlockOwner {
         throw;
       }
       --loader_slot_waiters_;
+      slot_wakeup.pending = true;
     }
 
     iter->second.loading = true;
@@ -249,11 +290,11 @@ class ExternalCache : public EvictableBlockOwner {
       if (active_loads_ != 0) {
         --active_loads_;
       }
-      const bool wake_slot_waiters = loader_slot_waiters_ != 0;
+      const bool wake_slot_waiter = loader_slot_waiters_ != 0;
       lock.unlock();
       claimed_load_state->cv.notify_all();
-      if (wake_slot_waiters) {
-        loader_slot_cv_.notify_all();
+      if (wake_slot_waiter) {
+        loader_slot_cv_.notify_one();
       }
       return Value{};
     }
@@ -297,14 +338,13 @@ class ExternalCache : public EvictableBlockOwner {
     // owns claimed_load_state through notification, even without waiters.
     if (claimed_load_state->waiters == 0) entry.load_state.reset();
     --active_loads_;
-    const bool wake_slot_waiters = loader_slot_waiters_ != 0;
+    const bool wake_slot_waiter = loader_slot_waiters_ != 0;
     lock.unlock();
     claimed_load_state->cv.notify_all();
-    // Waiters on loader_slot_cv_ may target different keys: a woken thread
-    // whose key is already cached or loading exits without consuming a slot.
-    // Broadcast so distinct-key waiters are never stranded at active_loads_=0.
-    if (wake_slot_waiters) {
-      loader_slot_cv_.notify_all();
+    // Wake one waiter per freed slot; if that waiter hits a cached or
+    // in-flight key instead of claiming a slot, SlotWakeupRelay forwards it.
+    if (wake_slot_waiter) {
+      loader_slot_cv_.notify_one();
     }
     return value;
   }
@@ -709,10 +749,10 @@ class ExternalCache : public EvictableBlockOwner {
       if (active_loads_ != 0) {
         --active_loads_;
       }
-      const bool wake_slot_waiters = loader_slot_waiters_ != 0;
+      const bool wake_slot_waiter = loader_slot_waiters_ != 0;
       lock.unlock();
-      if (wake_slot_waiters) {
-        loader_slot_cv_.notify_all();
+      if (wake_slot_waiter) {
+        loader_slot_cv_.notify_one();
       }
       return;
     }
@@ -738,11 +778,11 @@ class ExternalCache : public EvictableBlockOwner {
       table_.erase(iter);
       release_empty_buckets();
     }
-    const bool wake_slot_waiters = loader_slot_waiters_ != 0;
+    const bool wake_slot_waiter = loader_slot_waiters_ != 0;
     lock.unlock();
     load_state->cv.notify_all();
-    if (wake_slot_waiters) {
-      loader_slot_cv_.notify_all();
+    if (wake_slot_waiter) {
+      loader_slot_cv_.notify_one();
     }
   }
 
