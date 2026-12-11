@@ -33,21 +33,17 @@
 **Zvec** 是一款开源的嵌入式(进程内)向量数据库 — 轻量、极速，可直接嵌入应用程序。以极简的配置提供生产级、低延迟、可扩展的向量检索能力。
 
 > [!IMPORTANT]
-> 🚀 **v0.8.0**
+> 🚀 **v0.9.0 更新亮点**
 >
-> - **平台覆盖更广**：新增 **Intel Mac、Windows ARM64** 构建、wheel 与 SDK， **DiskANN 扩展至 Windows、Android 和 iOS**，
-    **RaBitQ 新增 Windows x86_64 支持**。
-> - **中文全文检索开箱即用**：内置 **Jieba 中文词典和 HMM 模型**，无需单独部署词典文件或配置词典路径。
-> - **建图更省内存、更快**：降低 **IVF / DiskANN** 建图与合并时的峰值内存，通过向量复用与批量查找加速 **HNSW RaBitQ**
-    建图；建图与嵌套训练更严格地遵守配置的线程数限制。
-> - **距离计算全面提速**：大范围重构量化器和距离计算，多种量化类型与距离度量均受益， **INT4 内核**和 **Linux
-    ARM64** 场景下尤为明显。
-> - **更快的检索**：新增更快的 **Uniform 系列量化器**，优化 **Vamana** 图布局与预取。Uniform 量化避免逐点分数反算，但共享
-    Min/Max 可能增大量化误差、降低召回率。
-> - **修复与改进**：支持更灵活的 **UTF-8 文档 ID**，长度上限提升至 1,024 字节；修复分段切换时的并发读取、含删除记录的索引重建，以及
-    **LIKE、浮点范围过滤**等正确性问题。
+> - **平台支持更广**：**RaBitQ** 支持 Linux、macOS、Android、iOS 的 ARM64 平台及 Intel Mac；**DiskANN** 支持 Intel Mac 和 Windows ARM64。
+> - **Filter 性能重点升级**：范围筛选与逐候选过滤双线提速，减少重复读取、加锁和条件计算。累计前缀范围查询基准中提速约 **6 倍**。
+> - **建图与查询开销更低**：降低 **DiskANN / IVF** 建图与合并、部分 **HNSW** 建图的内存开销，测试场景下峰值内存降低约 **一半**；仅需 ID 或少量字段的查询更轻量，并改善缓存与 DiskANN 查询内存管理。
+> - **向量检索与建图更快**：加速只读 **HNSW / Vamana** 查询、**IVF** 查询和 **Flat** 批量查询，SIFT 数据上仅返回 ID 与分数的查询基准中吞吐约翻倍；优化 HNSW 建图与 FP16 / ARM NEON 计算，减少图搜索中的候选管理开销。
+> - **代码搜索更好用**：新增可选的 **`code` 分词过滤器**，支持拆分驼峰、缩写和下划线标识符，既能搜完整名称，也能搜组成词。
+> - **中文搜索更轻、更准确**：降低 **Jieba** 初始化时间与内存占用，修复空格造成的错误匹配。
+> - **功能更丰富，运行更稳定**：**HNSW / IVF** 支持 **PQ4、PQ8** 和可选 **OPQ**，C API 新增分组向量查询，Python 提供更灵活的分段与查询配置；修复索引维护、PQ / RaBitQ 分数、并发读取、WAL 恢复及跨平台兼容问题。
 >
-> 👉 [查看更新日志](https://github.com/alibaba/zvec/releases/tag/v0.8.0)
+> 👉 [查看更新日志](https://github.com/alibaba/zvec/releases/tag/v0.9.0)
 
 
 ## 💫 核心特性
@@ -63,18 +59,22 @@
 
 ## 📦 安装
 
-Zvec 提供多语言官方 SDK：
+Zvec 提供多语言 SDK。官方 SDK 由 Zvec 团队维护；社区 SDK 由各项目独立维护，升级前请查看对应仓库的发布说明：
 
-| SDK | 安装 / 依赖 | 源码 |
-| --- | --- | --- |
-| [Python](https://pypi.org/project/zvec/) | `pip install zvec` | [源码](https://github.com/alibaba/zvec/tree/main/python/zvec) |
-| [Node.js](https://www.npmjs.com/package/@zvec/zvec) | `npm install @zvec/zvec` | [源码](https://github.com/zvec-ai/zvec-node) |
-| [Go](https://pkg.go.dev/github.com/zvec-ai/zvec-go) | [安装指南](https://github.com/zvec-ai/zvec-go/blob/main/README_CN.md#安装) | [源码](https://github.com/zvec-ai/zvec-go) |
-| [Rust](https://crates.io/crates/zvec-rust) | `cargo add zvec-rust` | [源码](https://github.com/zvec-ai/zvec-rust) |
-| [Java](https://central.sonatype.com/artifact/org.zvec/zvec-java) | `org.zvec:zvec-java`（Maven） | [源码](https://github.com/zvec-ai/zvec-java) |
-| [Dart / Flutter](https://pub.dev/packages/zvec) | `flutter pub add zvec` | [源码](https://github.com/zvec-ai/zvec-dart) |
+| 语言 | 安装 / 依赖 | 源码 | 维护方 |
+| --- | --- | --- | --- |
+| [C / C++](https://github.com/alibaba/zvec/releases) | `#include <zvec/c_api.h>` | [c_api.h](https://github.com/alibaba/zvec/blob/main/src/include/zvec/c_api.h) | Zvec 团队 |
+| [Python](https://pypi.org/project/zvec/) | `pip install zvec` | [python/zvec](https://github.com/alibaba/zvec/tree/main/python/zvec) | Zvec 团队 |
+| [Node.js](https://www.npmjs.com/package/@zvec/zvec) | `npm install @zvec/zvec` | [zvec-node](https://github.com/zvec-ai/zvec-node) | Zvec 团队 |
+| [Go](https://pkg.go.dev/github.com/zvec-ai/zvec-go) | [安装指南](https://github.com/zvec-ai/zvec-go/blob/main/README_CN.md#安装) | [zvec-go](https://github.com/zvec-ai/zvec-go) | Zvec 团队 |
+| [Rust](https://crates.io/crates/zvec-rust) | `cargo add zvec-rust` | [zvec-rust](https://github.com/zvec-ai/zvec-rust) | Zvec 团队 |
+| [Java](https://central.sonatype.com/artifact/org.zvec/zvec-java) | `org.zvec:zvec-java`（Maven） | [zvec-java](https://github.com/zvec-ai/zvec-java) | Zvec 团队 |
+| [Dart / Flutter](https://pub.dev/packages/zvec) | `flutter pub add zvec` | [zvec-dart](https://github.com/zvec-ai/zvec-dart) | Zvec 团队 |
+| [.NET / C#](https://www.nuget.org/packages/Zvec) | `dotnet add package Zvec` | [zvec-dotnet](https://github.com/thebitbrine/zvec-dotnet) | 社区 · [@thebitbrine](https://github.com/thebitbrine) |
+| [.NET / C#](https://www.nuget.org/packages/ZVec.NET) | `dotnet add package ZVec.NET --prerelease` | [AdamSystems.ZVec.NET](https://github.com/ahmedSamir50/AdamSystems.ZVec.NET) | 社区 · [@ahmedSamir50](https://github.com/ahmedSamir50) |
+| [Elixir](https://hex.pm/packages/zvex) | `{:zvex, "~> 0.4"}` | [zvex](https://github.com/edlontech/zvex) | 社区 · [@ycastorium](https://github.com/ycastorium) |
 
-Python 需 64 位 Python 3.10–3.14；Java 需 Java 8+。
+想为其他语言做绑定？从上面的 C API 入手并提个 issue——绑定放在各自仓库维护，我们会把你的项目收录到这里。
 
 想搜索代码或文档？试试 **[zvec-grep](https://github.com/zvec-ai/zvec-grep)**（`zg`）— 本地优先的搜索 CLI，统一 ripgrep、BM25 与向量检索，为人类与 AI Agent 而设计。
 

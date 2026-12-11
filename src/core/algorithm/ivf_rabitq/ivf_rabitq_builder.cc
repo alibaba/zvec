@@ -28,6 +28,7 @@
 #include "algorithm/hnsw_rabitq/rabitq_params.h"
 #include "algorithm/ivf/ivf_params.h"
 #include "utility/document_slot_mapping.h"
+#include "utility/ordinal_access_holder.h"
 #include "zvec/core/framework/index_error.h"
 #include "zvec/core/framework/index_factory.h"
 #include "zvec/core/framework/index_memory.h"
@@ -89,20 +90,23 @@ int BuildIvfRabitqData(const std::shared_ptr<IvfRabitqReformer> &reformer,
                 holder->dimension(), dimension);
       return IndexError_Mismatch;
     }
-    auto iter = holder->create_iterator();
-    if (!iter) return IndexError_ReadData;
+    IndexHolder::Iterator::Pointer iter;
+    if (const int ret = CreateHolderIterator(holder.get(), &iter); ret != 0) {
+      LOG_ERROR("Failed to create iterator of holder, ret=%d", ret);
+      return ret;
+    }
     for (; iter->is_valid(); iter->next()) {
-      if (iter->status() != 0) return iter->status();
+      if (int status = iter->status(); status != 0) return status;
       IvfRabitqVectorEntry entry;
       entry.key = iter->key();
-      if (iter->status() != 0) return iter->status();
+      if (int status = iter->status(); status != 0) return status;
       const auto *value = static_cast<const float *>(iter->data());
-      if (iter->status() != 0) return iter->status();
+      if (int status = iter->status(); status != 0) return status;
       if (!value) return IndexError_ReadData;
       entry.owned_data.assign(value, value + dimension);
       all_vectors.push_back(std::move(entry));
     }
-    if (iter->status() != 0) return iter->status();
+    if (int status = iter->status(); status != 0) return status;
   }
 
   all_vectors.reserve(all_vectors.size() + extra_vectors.size());

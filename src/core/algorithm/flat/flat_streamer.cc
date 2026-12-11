@@ -281,6 +281,10 @@ IndexStreamer::Context::UPointer FlatStreamer<BATCH_SIZE>::create_context()
 
 template <size_t BATCH_SIZE>
 IndexProvider::Pointer FlatStreamer<BATCH_SIZE>::create_provider() const {
+  if (ailego_unlikely(state_ != STATE_OPENED || !entity_)) {
+    LOG_ERROR("Open FlatStreamer first before creating a provider");
+    return nullptr;
+  }
   return IndexProvider::Pointer(new (std::nothrow)
                                     FlatStreamerProvider<BATCH_SIZE>(this));
 }

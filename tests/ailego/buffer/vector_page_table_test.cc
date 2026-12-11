@@ -128,9 +128,13 @@ using namespace zvec::ailego;
 
 namespace zvec::ailego {
 
-// Model clean-only reclaim's transition before it checks for a concurrent
-// rewrite, without sleeps or changing production thread scheduling.
 struct VectorPageTableTestPeer {
+  static void evict_loaded(VectorPageTable &table) {
+    table.force_evict_all_loaded(/*discard_dirty=*/false);
+  }
+
+  // Model clean-only reclaim's transition before it checks for a concurrent
+  // rewrite, without sleeps or changing production thread scheduling.
   static bool begin_clean_reclaim(VectorPageTable &table, block_id_t id) {
     int released = 0;
     return table.entry_at(id).ref_count.compare_exchange_strong(
@@ -1417,7 +1421,7 @@ TEST_F(BufferPoolTest, ReadOnlyMetadataReloadKeepsOneLoadedLinkAcrossSegments) {
     }
     const auto residents = table.resident_pages_by_priority();
     EXPECT_EQ(4u, std::accumulate(residents.begin(), residents.end(), size_t{0}));
-    table.force_evict_all_loaded();
+    VectorPageTableTestPeer::evict_loaded(table);
     for (auto id : ids) EXPECT_FALSE(table.is_loaded(id));
     EXPECT_FALSE(table.is_ever_loaded(1));
   }

@@ -17,7 +17,6 @@
 #include <string>
 #include <ailego/pattern/defer.h>
 #include <turbo/quantizer/quantizer.h>
-#include <turbo/quantizer/rabitq_quantizer/rabitq_params.h>
 #include <zvec/core/framework/index_helper.h>
 #include <zvec/core/interface/index.h>
 #include "algorithm/hnsw/hnsw_bulk_builder.h"
@@ -79,8 +78,7 @@ const char *ResolveTurboQuantizerName(const QuantizerParam &quantizer_param,
   }
 
   // Rotation is still implemented by the legacy integer converters.
-  if (quantizer_param.enable_rotate &&
-      quantizer_param.type != QuantizerType::kRabitq) {
+  if (quantizer_param.enable_rotate) {
     return nullptr;
   }
 
@@ -93,8 +91,6 @@ const char *ResolveTurboQuantizerName(const QuantizerParam &quantizer_param,
       return "Int8Quantizer";
     case QuantizerType::kInt4:
       return "Int4Quantizer";
-    case QuantizerType::kRabitq:
-      return hnsw_param.use_external_vector ? nullptr : "RabitqQuantizer";
     default:
       return nullptr;
   }
@@ -103,19 +99,107 @@ const char *ResolveTurboQuantizerName(const QuantizerParam &quantizer_param,
 }  // namespace
 
 int HNSWIndex::open(const std::string &file_path,
-                    StorageOptions storage_options) {
-#if !RABITQ_SUPPORTED
-  if (storage_options.create_new && param_.quantizer_param &&
-      param_.quantizer_param->type == QuantizerType::kRabitq) {
+                    StorageOptions storage_options) try {
+  if (storage_options.read_only && storage_options.create_new) {
+    LOG_ERROR("Cannot create storage for a read-only index");
+    return core::IndexError_Runtime;
+  }
+  if (storage_options.type != StorageOptions::StorageType::kMMAP &&
+      storage_options.type != StorageOptions::StorageType::kBufferPool) {
+    LOG_ERROR("Unsupported storage type");
     return core::IndexError_Unsupported;
   }
-#endif
-  int ret = prepare_reopen(param_);
-  if (ret != 0) return ret;
+  std::shared_ptr<std::atomic<bool>> next_session;
+  if (const int session_ret = allocate_open_session(&next_session);
+      session_ret != 0) {
+    return session_ret;
+  }
+  const StorageOptions saved_storage_options = storage_options_;
+  if (!is_open_) {
+    std::string next_file_path(file_path);
+    if (storage_) {
+      use_legacy_pipeline_ = false;
+      const int ret = prepare_reopen(param_);
+      if (ret != 0) return ret;
+    }
+    storage_options_ = storage_options;
+    int ret = Index::open_with_session(file_path, storage_options,
+                                       std::move(next_session));
+    if (ret == 0) {
+      file_path_ = std::move(next_file_path);
+    } else {
+      storage_options_ = saved_storage_options;
+    }
+    return ret;
+  }
+  if (const int flush_ret = flush_if_reopening_same_file(file_path);
+      flush_ret != 0) {
+    return flush_ret;
+  }
+
+  // Copy allocating config/path before moving live handles out so any
+  // allocation failure leaves the active reader untouched.
+  const HNSWIndexParam configured(param_);
+  std::string next_file_path(file_path);
+
+  // Isolate candidate pipeline objects when reopening a live reader so a failed
+  // open() at storage, streamer, reformer, or context setup leaves the old
+  // reader and its open session intact.
+  auto saved_storage = std::move(storage_);
+  auto saved_streamer = std::move(streamer_);
+  auto saved_reformer = std::move(reformer_);
+  auto saved_converter = std::move(converter_);
+  auto saved_metric = std::move(metric_);
+  auto saved_turbo_quantizer = std::move(turbo_quantizer_);
+  auto saved_proxima_params = std::move(proxima_index_params_);
+  auto saved_proxima_meta = std::move(proxima_index_meta_);
+  auto saved_input_meta = input_vector_meta_;
+  auto saved_streamer_meta = streamer_vector_meta_;
+  const bool saved_pending_quantizer_training = pending_quantizer_training_;
+  const size_t saved_context_index = context_index_;
+  const bool saved_use_legacy_pipeline = use_legacy_pipeline_;
+  const bool saved_is_open = is_open_;
+  const bool saved_is_read_only = is_read_only_;
+  const bool saved_is_trained = is_trained_;
+  bool committed = false;
+  AILEGO_DEFER([&] {
+    if (committed) return;
+    storage_ = std::move(saved_storage);
+    streamer_ = std::move(saved_streamer);
+    reformer_ = std::move(saved_reformer);
+    converter_ = std::move(saved_converter);
+    metric_ = std::move(saved_metric);
+    turbo_quantizer_ = std::move(saved_turbo_quantizer);
+    proxima_index_params_ = std::move(saved_proxima_params);
+    proxima_index_meta_ = std::move(saved_proxima_meta);
+    input_vector_meta_ = saved_input_meta;
+    streamer_vector_meta_ = saved_streamer_meta;
+    pending_quantizer_training_ = saved_pending_quantizer_training;
+    context_index_ = saved_context_index;
+    use_legacy_pipeline_ = saved_use_legacy_pipeline;
+    is_open_ = saved_is_open;
+    is_read_only_ = saved_is_read_only;
+    is_trained_ = saved_is_trained;
+    storage_options_ = saved_storage_options;
+  });
+
+  is_open_ = false;
+  use_legacy_pipeline_ = false;
+  int ret = reset_build_pipeline(configured);
+  if (ret != 0) {
+    return ret;
+  }
   storage_options_ = storage_options;
-  ret = Index::open(file_path, storage_options);
-  if (ret == 0) file_path_ = file_path;
-  return ret;
+  ret = Index::open_with_session(file_path, storage_options,
+                                 std::move(next_session));
+  if (ret != 0) {
+    return ret;
+  }
+  committed = true;
+  file_path_ = std::move(next_file_path);
+  return 0;
+} catch (const std::bad_alloc &) {
+  return core::IndexError_NoMemory;
 }
 
 int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
@@ -125,11 +209,17 @@ int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
   if (!is_open_ || is_read_only_ || indexes.empty() || param_.use_id_map ||
       is_sparse_ || !storage_options_.create_new ||
       storage_options_.type != StorageOptions::StorageType::kMMAP ||
-      get_doc_count() != 0 || param_.use_external_vector || param_.provider ||
+      param_.use_external_vector || param_.provider ||
       param_.use_contiguous_memory || !turbo_quantizer_ ||
       proxima_index_meta_.quantizer_name() != "Fp32Quantizer") {
     return Index::merge(indexes, filter, options);
   }
+
+  auto target_provider = create_index_provider();
+  if (!target_provider) return core::IndexError_Runtime;
+  const bool target_is_empty = target_provider->slot_count() == 0;
+  target_provider.reset();
+  if (!target_is_empty) return Index::merge(indexes, filter, options);
   if (options.write_concurrency == 0 ||
       (options.pool && options.pool->count() == 0) ||
       std::any_of(indexes.begin(), indexes.end(), [this](const auto &source) {
@@ -194,103 +284,56 @@ int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
   return ret;
 }
 
-int HNSWIndex::open_streamer(const StorageOptions &options) {
+int HNSWIndex::prepare_streamer_open(const StorageOptions &options) {
   const bool create_if_missing = storage_options_.create_new;
   storage_options_ = options;
+  if (options.create_new) return 0;
+
   core::IndexMeta persisted_meta;
-  int meta_status = core::IndexHelper::DeserializeFromStorage(storage_.get(),
-                                                              &persisted_meta);
+  const int meta_status = core::IndexHelper::DeserializeFromStorage(
+      storage_.get(), &persisted_meta);
   if (meta_status == core::IndexError_NoExist) {
     int ret = open_empty_builder(storage_);
-    if (ret == 0) {
-      auto empty = std::move(empty_builder_);
-      const auto &meta = empty->meta();
-      const auto &name = meta.quantizer_name();
-      const bool rabitq = name == "RabitqQuantizer";
-#if !RABITQ_SUPPORTED
-      if (rabitq) return core::IndexError_Unsupported;
-#endif
-      const bool pq = name == "PqInt4Quantizer" || name == "PqInt8Quantizer";
-      if (is_sparse_ || param_.use_external_vector || (!rabitq && !pq) ||
-          (pq && param_.provider))
-        return core::IndexError_Mismatch;
-      auto quantizer = core::IndexFactory::CreateQuantizer(name);
-      if (!quantizer) return core::IndexError_NoExist;
-      ret = quantizer->init(meta, meta.quantizer_params());
-      if (ret != 0) return ret;
-      converter_.reset();
-      reformer_.reset();
-      metric_.reset();
-      turbo_quantizer_ = std::move(quantizer);
-      proxima_index_meta_ = turbo_quantizer_->meta();
-      pending_quantizer_training_ = true;
-      empty_builder_ = std::move(empty);
-      is_trained_ = true;
-      return 0;
+    if (ret == core::IndexError_NoExist) {
+      return pending_quantizer_training_ && !create_if_missing
+                 ? core::IndexError_InvalidFormat
+                 : 0;
     }
-    if (ret != core::IndexError_NoExist) return ret;
-    // A previous untrained open can leave an empty storage container.
-    if (create_if_missing) {
-      if (turbo_quantizer_ && turbo_quantizer_->requires_original_vectors() &&
-          param_.provider && param_.provider->count() == 0) {
-        uint32_t slots;
-        ret = read_empty_slot_count(param_.provider, &slots);
-        if (ret != 0) return ret;
-        if (slots == 0) return core::IndexError_NoReady;
-        pending_quantizer_training_ = true;
-      }
-      return Index::open_streamer(options);
-    }
-#if !RABITQ_SUPPORTED
-    if (param_.quantizer_param &&
-        param_.quantizer_param->type == QuantizerType::kRabitq) {
-      return core::IndexError_InvalidFormat;
-    }
-#endif
-    return pending_quantizer_training_ ? core::IndexError_InvalidFormat
-                                       : Index::open_streamer(options);
+    if (ret != 0) return ret;
+    const auto &meta = empty_builder_->meta();
+    const auto &name = meta.quantizer_name();
+    const bool pq = name == "PqInt4Quantizer" || name == "PqInt8Quantizer";
+    if (is_sparse_ || param_.use_external_vector || param_.provider || !pq)
+      return core::IndexError_Mismatch;
+    auto quantizer = core::IndexFactory::CreateQuantizer(name);
+    if (!quantizer) return core::IndexError_NoExist;
+    ret = quantizer->init(meta, meta.quantizer_params());
+    if (ret != 0) return ret;
+    converter_.reset();
+    reformer_.reset();
+    metric_.reset();
+    turbo_quantizer_ = std::move(quantizer);
+    proxima_index_meta_ = turbo_quantizer_->meta();
+    pending_quantizer_training_ = true;
+    is_trained_ = true;
+    return 0;
   }
   if (meta_status != 0) return meta_status;
-#if !RABITQ_SUPPORTED
-  if (persisted_meta.quantizer_name() == "RabitqQuantizer") {
-    return core::IndexError_Unsupported;
-  }
-#endif
   if (persisted_meta.quantizer_name().empty()) {
     if (pending_quantizer_training_) return core::IndexError_InvalidFormat;
     if (!turbo_quantizer_) {
-      return Index::open_streamer(options);
+      return 0;
     }
-    // Validate the entire legacy pipeline before replacing the configured one.
-    HNSWIndex legacy;
-    legacy.use_legacy_pipeline_ = true;
-    int ret = legacy.Index::init(param_);
-    if (ret != 0) return ret;
-    legacy.storage_ = storage_;
-    ret = legacy.Index::open_streamer(options);
-    if (ret != 0) return ret;
-    streamer_ = std::move(legacy.streamer_);
-    converter_ = std::move(legacy.converter_);
-    reformer_ = std::move(legacy.reformer_);
-    metric_ = std::move(legacy.metric_);
-    proxima_index_meta_ = std::move(legacy.proxima_index_meta_);
-    streamer_vector_meta_ = legacy.streamer_vector_meta_;
-    context_index_ = legacy.context_index_;
+    // Reuse normal initialization for old indexes, without selecting Turbo
+    // again.
     turbo_quantizer_.reset();
-    return 0;
-  }
-  if (persisted_meta.metric_name() !=
-      get_metric_name(param_.metric_type, is_sparse_)) {
-    return core::IndexError_Mismatch;
-  }
-  const auto &params = persisted_meta.quantizer_params();
-  int64_t input_dim = 0;
-  int64_t input_type = IndexMeta::DT_FP32;
-  params.get("input_data_type", &input_type);
-  if (params.get("input_dimension", &input_dim) &&
-      (input_dim != input_vector_meta_.dimension() ||
-       input_type != input_vector_meta_.data_type())) {
-    return core::IndexError_Mismatch;
+    streamer_.reset();
+    converter_.reset();
+    reformer_.reset();
+    metric_.reset();
+    proxima_index_meta_.clear();
+    use_legacy_pipeline_ = true;
+    return Index::init(param_);
   }
   // The persisted descriptor decides the search pipeline, including when a
   // caller reopens an index with a different quantizer configuration: a
@@ -301,7 +344,6 @@ int HNSWIndex::open_streamer(const StorageOptions &options) {
     const core::IndexMeta &config_meta = turbo_quantizer_->meta();
     matches_config =
         !turbo_quantizer_->require_train() &&
-        !turbo_quantizer_->requires_original_vectors() &&
         proxima_index_meta_.quantizer_name() ==
             persisted_meta.quantizer_name() &&
         config_meta.data_type() == persisted_meta.data_type() &&
@@ -309,28 +351,25 @@ int HNSWIndex::open_streamer(const StorageOptions &options) {
         config_meta.element_size() == persisted_meta.element_size();
   }
   if (matches_config) {
-    return Index::open_streamer(options);
+    return 0;
   }
 
-  // Validate the on-disk model on a separate streamer so a failed open
-  // leaves the configured pipeline available for a subsequent create.
-  if (is_sparse_) return core::IndexError_Mismatch;
-  auto restored = core::IndexFactory::CreateStreamer("HnswStreamer");
-  auto *hnsw = dynamic_cast<core::HnswStreamer *>(restored.get());
-  if (!hnsw) return core::IndexError_Mismatch;
-  if (param_.provider) {
-    int ret = restored->set_provider(param_.provider, param_.provider_meta);
-    if (ret != 0) return ret;
+  std::shared_ptr<zvec::turbo::Quantizer> restored;
+  int ret =
+      core::HnswStreamer::RestoreQuantizer(storage_, persisted_meta, &restored);
+  if (ret != 0) {
+    LOG_ERROR("Failed to restore turbo quantizer %s, ret=%d",
+              persisted_meta.quantizer_name().c_str(), ret);
+    return ret;
   }
-  int ret = restored->init(persisted_meta, proxima_index_params_);
-  if (ret != 0) return ret;
-  ret = restored->open(storage_, options.read_only);
-  if (ret != 0) return ret;
-  if (!hnsw->quantizer()) return core::IndexError_InvalidFormat;
+  if (!restored) {
+    LOG_ERROR("Restored turbo quantizer %s is null",
+              persisted_meta.quantizer_name().c_str());
+    return core::IndexError_Runtime;
+  }
 
   pending_quantizer_training_ = false;
-  turbo_quantizer_ = hnsw->quantizer();
-  streamer_ = std::move(restored);
+  turbo_quantizer_ = restored;
   converter_.reset();
   reformer_.reset();
   metric_.reset();
@@ -340,19 +379,20 @@ int HNSWIndex::open_streamer(const StorageOptions &options) {
       static_cast<uint32_t>(turbo_quantizer_->type()),
       persisted_meta.extra_meta_size());
   streamer_vector_meta_.set_meta_type(persisted_meta.meta_type());
-  return finish_streamer_open(options);
+  LOG_INFO("Restored turbo quantizer %s from the persisted index meta",
+           persisted_meta.quantizer_name().c_str());
+  ret = streamer_->init(proxima_index_meta_, proxima_index_params_,
+                        turbo_quantizer_);
+  if (ret != 0) {
+    LOG_ERROR("Failed to re-init streamer with restored turbo quantizer %s",
+              persisted_meta.quantizer_name().c_str());
+    return ret;
+  }
+  return 0;
 }
 
 int HNSWIndex::create_and_init_converter_reformer(
     const QuantizerParam &quantizer_param, const BaseIndexParam &index_param) {
-#if !RABITQ_SUPPORTED
-  if (quantizer_param.type == QuantizerType::kRabitq) {
-    // The original C++ configuration can describe a legacy FP32 HNSW file.
-    // open() checks the requested operation and the actual stored encoding.
-    return Index::create_and_init_converter_reformer(quantizer_param,
-                                                     index_param);
-  }
-#endif
   const auto &hnsw_param = dynamic_cast<const HNSWIndexParam &>(index_param);
   if (quantizer_param.type == QuantizerType::kPQ) {
     if (hnsw_param.is_sparse || hnsw_param.data_type != DataType::DT_FP32 ||
@@ -383,33 +423,20 @@ int HNSWIndex::create_and_init_converter_reformer(
       LOG_ERROR("Failed to create turbo quantizer %s", quantizer_name);
       return core::IndexError_Runtime;
     }
-    ailego::Params quantizer_params;
-    if (quantizer_param.type == QuantizerType::kRabitq) {
-      const auto *rabitq =
-          dynamic_cast<const RabitqQuantizerParam *>(&quantizer_param);
-      quantizer_params =
-          (rabitq ? *rabitq : RabitqQuantizerParam{}).to_params();
-    }
-    if (turbo_quantizer_->init(proxima_index_meta_, quantizer_params) != 0) {
+    if (turbo_quantizer_->init(proxima_index_meta_, ailego::Params{}) != 0) {
       LOG_ERROR("Failed to init turbo quantizer %s", quantizer_name);
       turbo_quantizer_.reset();
       return core::IndexError_Runtime;
     }
 
     proxima_index_meta_ = turbo_quantizer_->meta();
-    proxima_index_meta_.set_quantizer(quantizer_name, 0, quantizer_params);
+    proxima_index_meta_.set_quantizer(quantizer_name, 0, ailego::Params{});
     streamer_vector_meta_.set_meta(
         proxima_index_meta_.data_type(), proxima_index_meta_.dimension(),
         static_cast<uint32_t>(turbo_quantizer_->type()),
         proxima_index_meta_.extra_meta_size());
     streamer_vector_meta_.set_meta_type(proxima_index_meta_.meta_type());
     return core::IndexError_Success;
-  }
-  if (!use_legacy_pipeline_ && quantizer_param.type == QuantizerType::kRabitq) {
-    LOG_ERROR(
-        "RaBitQ HNSW requires dense FP32 vectors, an L2/IP/Cosine metric, and "
-        "in-index storage");
-    return core::IndexError_Unsupported;
   }
   return Index::create_and_init_converter_reformer(quantizer_param,
                                                    index_param);

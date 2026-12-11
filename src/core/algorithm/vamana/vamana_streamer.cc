@@ -544,6 +544,10 @@ IndexStreamer::Context::Pointer VamanaStreamer::create_context() const {
 IndexProvider::Pointer VamanaStreamer::create_provider() const {
   std::lock_guard<std::mutex> lock(mutex_);
   LOG_DEBUG("VamanaStreamer create provider");
+  if (ailego_unlikely(state_ != STATE_OPENED || !entity_)) {
+    LOG_ERROR("Open VamanaStreamer first before creating a provider");
+    return nullptr;
+  }
 
   // Providers must observe writes to existing slots after the search
   // contexts leave their contiguous snapshot.

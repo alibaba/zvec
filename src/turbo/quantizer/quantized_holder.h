@@ -17,6 +17,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include "core/utility/ordinal_access_holder.h"
 #include "quantizer.h"
 
 namespace zvec {
@@ -25,7 +26,8 @@ namespace turbo {
 /*! Quantized Index Holder
  *
  */
-class QuantizedIndexHolder : public core::IndexHolder {
+class QuantizedIndexHolder : public core::IndexHolder,
+                             public core::SequentialIteratorHolder {
  public:
   //! Constructor. The layout is taken from the quantizer, which must already
   //! be initialized (and trained, if it requires training).
@@ -72,6 +74,21 @@ class QuantizedIndexHolder : public core::IndexHolder {
         new Iterator(quantizer_.get(), code_bytes_, std::move(iter)));
   }
 
+  int create_sequential_iterator(
+      core::IndexHolder::Iterator::Pointer *out) override {
+    if (!out) return core::IndexError_InvalidArgument;
+    core::IndexHolder::Iterator::Pointer iter;
+    const int ret = core::CreateHolderIterator(front_.get(), &iter);
+    if (ret != 0) return ret;
+    try {
+      *out = core::IndexHolder::Iterator::Pointer(
+          new Iterator(quantizer_.get(), code_bytes_, std::move(iter)));
+      return 0;
+    } catch (const std::bad_alloc &) {
+      return core::IndexError_NoMemory;
+    }
+  }
+
  private:
   class Iterator : public core::IndexHolder::Iterator {
    public:
@@ -87,7 +104,11 @@ class QuantizedIndexHolder : public core::IndexHolder {
     }
 
     bool is_valid() const override {
-      return front_iter_->is_valid();
+      return status_ == 0 && front_iter_->is_valid();
+    }
+
+    int status() const override {
+      return status_ != 0 ? status_ : front_iter_->status();
     }
 
     uint64_t key() const override {
@@ -101,15 +122,22 @@ class QuantizedIndexHolder : public core::IndexHolder {
 
    private:
     void quantize_record() {
-      if (!front_iter_->is_valid()) {
+      if (!this->is_valid()) {
         return;
       }
-      quantizer_->quantize_data(front_iter_->data(), &buffer_[0]);
+      const void *src = front_iter_->data();
+      status_ = front_iter_->status();
+      if (!src || status_ != 0) {
+        if (status_ == 0) status_ = core::IndexError_ReadData;
+        return;
+      }
+      quantizer_->quantize_data(src, &buffer_[0]);
     }
 
     const Quantizer *quantizer_{nullptr};
     core::IndexHolder::Iterator::Pointer front_iter_{};
     std::string buffer_{};
+    int status_{0};
   };
 
   core::IndexHolder::Pointer front_{};

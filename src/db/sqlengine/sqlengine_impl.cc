@@ -13,7 +13,9 @@
 // limitations under the License
 
 #include "db/sqlengine/sqlengine_impl.h"
+#include <algorithm>
 #include <unordered_map>
+#include <arrow/compute/initialize.h>
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/doc.h>
@@ -30,8 +32,36 @@
 #include "db/sqlengine/parser/zvec_parser.h"
 #include "db/sqlengine/planner/op_register.h"
 #include "db/sqlengine/planner/query_planner.h"
+#include "db/sqlengine/row_interpreter/predicate.h"
 
 namespace zvec::sqlengine {
+
+namespace {
+
+bool contains_phrase(const fts::FtsAstNode &node) {
+  switch (node.type()) {
+    case fts::FtsNodeType::PHRASE:
+      return true;
+    case fts::FtsNodeType::AND:
+      for (const auto &child :
+           static_cast<const fts::AndNode &>(node).children) {
+        if (contains_phrase(*child)) return true;
+      }
+      return false;
+    case fts::FtsNodeType::OR:
+      for (const auto &child :
+           static_cast<const fts::OrNode &>(node).children) {
+        if (contains_phrase(*child)) return true;
+      }
+      return false;
+    case fts::FtsNodeType::TERM:
+    case fts::FtsNodeType::EMPTY:
+      return false;
+  }
+  return false;
+}
+
+}  // namespace
 
 void global_init() {
   static std::once_flag once;
@@ -40,6 +70,12 @@ void global_init() {
     auto status = arrow::compute::Initialize();
     if (!status.ok()) {
       LOG_ERROR("arrow compute init failed: [%s]", status.ToString().c_str());
+      abort();
+    }
+    status = row_interpreter::Initialize();
+    if (!status.ok()) {
+      LOG_ERROR("Row interpreter initialization failed: [%s]",
+                status.ToString().c_str());
       abort();
     }
     status = OpRegister::register_ops();
@@ -60,6 +96,12 @@ Result<DocPtrList> SQLEngineImpl::execute(
     CollectionSchema::Ptr collection, SearchQuery query,
     const std::vector<Segment::Ptr> &segments) {
   if (segments.empty()) {
+    // FTS capability errors must not depend on whether documents exist.
+    if (const auto *fts_clause = query.target_.get_fts_clause()) {
+      auto parsed = parse_fts_query(collection, query.target_.field_name_,
+                                    *fts_clause, query.target_.query_params_);
+      if (!parsed) return tl::make_unexpected(parsed.error());
+    }
     return DocPtrList{};
   }
 
@@ -112,6 +154,13 @@ Result<GroupResults> SQLEngineImpl::execute_group_by(
     CollectionSchema::Ptr collection, const GroupByVectorQuery &group_by_query,
     const std::vector<Segment::Ptr> &segments) {
   if (segments.empty()) {
+    // Apply the same FTS validation as ordinary queries on empty collections.
+    if (const auto *fts_clause = group_by_query.target_.get_fts_clause()) {
+      auto parsed =
+          parse_fts_query(collection, group_by_query.target_.field_name_,
+                          *fts_clause, group_by_query.target_.query_params_);
+      if (!parsed) return tl::make_unexpected(parsed.error());
+    }
     return GroupResults{};
   }
 
@@ -229,6 +278,17 @@ Result<FtsCondInfo::Ptr> SQLEngineImpl::parse_fts_query(
       LOG_ERROR("FTS query parse failed: %s", fts_parser.err_msg().c_str());
       return tl::make_unexpected(Status::InvalidArgument(
           "FTS query parse failed: ", fts_parser.err_msg()));
+    }
+
+    // Reject every phrase, including negated or empty phrases, before AST
+    // rewriting can remove them. Auxiliary code positions are not supported
+    // by phrase matching yet; ordinary terms and match_string remain valid.
+    const auto &filters = fts_idx_param->filters();
+    if (std::find(filters.begin(), filters.end(), "code") != filters.end() &&
+        contains_phrase(*ast)) {
+      return tl::make_unexpected(Status::InvalidArgument(
+          "Phrase queries are not supported on field '", field_name,
+          "' with the 'code' token filter."));
     }
   } else {
     // Natural language match_string: tokenize and combine with default_op.

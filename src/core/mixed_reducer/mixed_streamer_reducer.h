@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <optional>
 #include <vector>
 #include <ailego/parallel/lock.h>
 #include <ailego/parallel/multi_thread_list.h>
@@ -22,13 +23,15 @@
 #include <zvec/core/framework/index_reformer.h>
 #include <zvec/core/framework/index_searcher.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "mixed_reducer_params.h"
 
 namespace zvec {
 namespace core {
 
 class MergedProviderIndexHolder;
 
-class MixedStreamerReducer : public IndexStreamerReducer {
+class MixedStreamerReducer : public IndexStreamerReducer,
+                             public SourceSessionStreamerReducer {
  public:
   //! Constructor
   MixedStreamerReducer() = default;
@@ -59,25 +62,31 @@ class MixedStreamerReducer : public IndexStreamerReducer {
                                   const IndexReformer::Pointer reformer,
                                   const std::shared_ptr<zvec::turbo::Quantizer>
                                       &quantizer = nullptr) override;
+  int feed_streamer_with_reformer_session(
+      IndexStreamer::Pointer streamer, const IndexReformer::Pointer &reformer,
+      const std::shared_ptr<zvec::turbo::Quantizer> &quantizer,
+      const std::shared_ptr<const std::atomic<bool>> &session_active) override;
 
-  int feed_streamer(IndexStreamer::Pointer streamer,
-                    const IndexReformer::Pointer &reformer,
-                    const std::shared_ptr<zvec::turbo::Quantizer> &quantizer,
-                    bool slots_only);
+  int feed_streamer(
+      IndexStreamer::Pointer streamer, const IndexReformer::Pointer &reformer,
+      const std::shared_ptr<zvec::turbo::Quantizer> &quantizer,
+      const std::shared_ptr<const std::atomic<bool>> &session_active,
+      bool slots_only);
 
   int plan_builder_merge(const IndexFilter &filter);
   const std::shared_ptr<MergedProviderIndexHolder> &merged_holder() const {
     return merged_holder_;
   }
 
-  void set_output_base(uint32_t base) {
-    output_base_ = base;
+  void set_document_slots(uint32_t base) {
+    document_output_base_ = base;
   }
   void set_merged_holder(std::shared_ptr<MergedProviderIndexHolder> holder) {
     merged_holder_ = std::move(holder);
   }
 
  private:
+  bool reads_during_dump() const;
   int reduce_with_builder(const IndexFilter &filter);
   int read_vec(size_t source_streamer_index,
                const IndexProvider::Pointer &provider,
@@ -106,7 +115,7 @@ class MixedStreamerReducer : public IndexStreamerReducer {
     STATE_REDUCE
   };
 
-  uint32_t output_base_{0};
+  std::optional<uint32_t> document_output_base_;
   bool is_sparse_{false};
 
   Stats stats_{};
@@ -128,6 +137,8 @@ class MixedStreamerReducer : public IndexStreamerReducer {
   std::vector<IndexReformer::Pointer> source_streamers_reformers_;
   std::vector<std::shared_ptr<zvec::turbo::Quantizer>>
       source_streamers_quantizers_;
+  std::vector<std::shared_ptr<const std::atomic<bool>>>
+      source_streamers_sessions_;
 
   IndexBuilder::Pointer target_builder_{nullptr};
   IndexConverter::Pointer target_builder_converter_{nullptr};

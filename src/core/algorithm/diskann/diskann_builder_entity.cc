@@ -398,11 +398,21 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
   OrdinalAccessHolder::Reader::Pointer reader;
   if (auto *source = dynamic_cast<OrdinalAccessHolder *>(holder.get())) {
     ret = source->create_ordinal_reader(&reader);
-    if (ret != 0 && ret != IndexError_NotImplemented) return ret;
-    if (ret == 0 && !reader) return IndexError_Runtime;
+    if (ret == IndexError_NoMemory) {
+      // Ordinal lookup is optional for sequential dump. Fall back to the same
+      // holder's sequential iterator before consuming any row.
+      reader.reset();
+    } else if (ret != 0 && ret != IndexError_NotImplemented) {
+      return ret;
+    } else if (ret == 0 && !reader) {
+      return IndexError_Runtime;
+    }
   }
-  auto iter = reader ? nullptr : holder->create_iterator();
-  if (!reader && !iter) return IndexError_Runtime;
+  IndexHolder::Iterator::Pointer iter;
+  if (!reader) {
+    ret = CreateHolderIterator(holder.get(), &iter);
+    if (ret != 0) return ret;
+  }
   AILEGO_DEFER([&]() {
     if (reader) reader->reset();
   });
@@ -413,15 +423,14 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
       int result = reader->read(id, &key, &data);
       if (result != 0) return result;
     } else {
-      if (!iter->is_valid()) return IndexError_Mismatch;
+      if (!iter->is_valid()) {
+        const int status = iter->status();
+        return status != 0 ? status : IndexError_Mismatch;
+      }
       key = iter->key();
       data = iter->data();
-      // A deferred read failure can return a non-null placeholder and
-      // invalidate the iterator. Reject it before copying, even on the last
-      // vector where no subsequent iteration would detect the error.
-      if (!iter->is_valid()) {
-        return IndexError_ReadData;
-      }
+      if (int status = iter->status(); status != 0) return status;
+      if (!iter->is_valid()) return IndexError_ReadData;
     }
     if (!data) return IndexError_ReadData;
     if (key != get_key(id)) return IndexError_Mismatch;
@@ -557,6 +566,18 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
              (size_t)(doc_cnt * sector_num_per_node));
 
     index_size = doc_cnt * sector_num_per_node * DiskAnnUtil::kSectorSize;
+  }
+
+  if (iter) {
+    if (const int status = iter->status(); status != 0) {
+      return status;
+    }
+    if (iter->is_valid()) {
+      return IndexError_Mismatch;
+    }
+    if (const int status = iter->status(); status != 0) {
+      return status;
+    }
   }
 
   size_t padding_size = AlignSize(write_size) - write_size;

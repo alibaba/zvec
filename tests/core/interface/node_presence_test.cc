@@ -1326,9 +1326,8 @@ TEST(PhysicalSlotsTest, ReusingIvfStartsWithFreshRowsAndBuilder) {
     ASSERT_EQ(0, idx->open(path + "/empty", {mode, true}));
     ASSERT_EQ(0, idx->add({NullVector{}}, 1));
     ASSERT_EQ(0, idx->train());
-    EXPECT_NE(0, idx->open(path + "/full", {mode, false, true}));
+    EXPECT_NE(0, idx->open(path + "/missing", {mode, false, true}));
     EXPECT_EQ(2U, idx->get_slot_count());
-    ASSERT_EQ(0, idx->close());
 
     ASSERT_EQ(0, idx->open(path + "/full", {mode, false, true}));
     EXPECT_EQ(4U, idx->get_slot_count());
@@ -1528,18 +1527,8 @@ TEST(PhysicalSlotsTest, AllNullBuildersPersistAndMergeWithoutTrainingData) {
         }
         if (param->index_type == IndexType::kIVFRabitq) {
           auto reader = IndexFactory::CreateAndInitIndex(*builders.front());
-          ASSERT_EQ(0, reader->open(file, {mode, false, true}));
-          auto standard_query = std::make_shared<IVFQueryParam>();
-          standard_query->nprobe = 1;
-          standard_query->group_by_param = std::make_shared<GroupByParam>();
-          standard_query->group_by_param->group_by = [](uint64_t) {
-            return "g";
-          };
-          SearchResult empty;
-          EXPECT_EQ(slots, reader->get_slot_count());
-          EXPECT_EQ(0, reader->search(vector, standard_query, &empty));
-          EXPECT_TRUE(empty.group_doc_list_.empty());
-          ASSERT_EQ(0, reader->close());
+          EXPECT_EQ(core::IndexError_Mismatch,
+                    reader->open(file, {mode, false, true}));
         }
         const auto copy_path = file + "_copy";
         auto copy = IndexFactory::CreateAndInitIndex(*flat);
