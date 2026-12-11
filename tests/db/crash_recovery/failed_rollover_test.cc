@@ -221,6 +221,12 @@ class FailedRollover
 TEST_P(FailedRollover, EmfileLeavesDocumentsUniqueAndWritesRetryable) {
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
   const auto [operation, reopen] = GetParam();
+#ifdef __ANDROID__
+  if (operation == Operation::CreateIndex) {
+    GTEST_SKIP() << "Skipped on Android: emulator filesystem lacks hardlink "
+                    "support (needed by RocksDB checkpoint)";
+  }
+#endif
   ASSERT_EXIT(
       {
         RunCase(operation, reopen);
