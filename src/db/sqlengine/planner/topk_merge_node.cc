@@ -76,16 +76,10 @@ Result<std::shared_ptr<TopKMergeNode>> TopKMergeNode::Create(
       }
     }
   }
-  try {
-    return std::make_shared<TopKMergeNode>(
-        PrivateTag{}, std::move(plans), std::move(segments), std::move(output),
-        descending, pool, std::move(schema), std::move(scalar_fields),
-        std::move(vector_fields));
-  } catch (const std::bad_alloc &) {
-    return tl::make_unexpected(
-        Status(StatusCode::RESOURCE_EXHAUSTED,
-               "TopK merge workspace allocation failed"));
-  }
+  return std::make_shared<TopKMergeNode>(
+      PrivateTag{}, std::move(plans), std::move(segments), std::move(output),
+      descending, pool, std::move(schema), std::move(scalar_fields),
+      std::move(vector_fields));
 }
 
 TopKMergeNode::TopKMergeNode(PrivateTag, std::vector<PlanInfo::Ptr> plans,
@@ -175,10 +169,7 @@ arrow::Status TopKMergeNode::prepare() {
     for (size_t i = 0; i < count; ++i) {
       const size_t segment = end - 1 - i;
       if (!readers[i]) {
-        const auto &error = readers[i].error();
-        if (error.code() == StatusCode::RESOURCE_EXHAUSTED)
-          return arrow::Status::OutOfMemory(error.message());
-        return arrow::Status::ExecutionError(error.message());
+        return arrow::Status::ExecutionError(readers[i].error().message());
       }
       ARROW_RETURN_NOT_OK(collect(segment, readers[i].value().get()));
       readers[i].value().reset();
@@ -318,9 +309,6 @@ TopKMergeNode::gen() {
         return arrow::Future<Batch>::MakeFinished(result.status());
       return arrow::Future<Batch>::MakeFinished(
           arrow::compute::ExecBatch(**result));
-    } catch (const std::bad_alloc &) {
-      self->plans_.clear();
-      return oom_fallback;
     } catch (const std::exception &error) {
       self->plans_.clear();
       try {
