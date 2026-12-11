@@ -33,6 +33,7 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_helper.h>
 #include <zvec/core/framework/index_mapping.h>
+#include "utility/reusable_read_scratch.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
 
 using namespace zvec;
@@ -205,8 +206,8 @@ TEST_F(BufferStorageWriteTest, DeferredCreationDoesNotReplaceAnotherWriter) {
     ASSERT_NE(nullptr, winner);
     ASSERT_EQ(0, pending->init(ailego::Params{}));
     ASSERT_EQ(0, winner->init(ailego::Params{}));
-    ASSERT_EQ(0, pending->open(
-                     path, IndexStorage::OpenOptions{true, false, nullptr, true}));
+    ASSERT_EQ(0, pending->open(path, IndexStorage::OpenOptions{true, false,
+                                                               nullptr, true}));
     ASSERT_FALSE(ailego::File::IsExist(path));
     ASSERT_EQ(0, pending->append("loser", ailego::kVectorPageSize));
 
@@ -295,7 +296,8 @@ TEST_F(BufferStorageWriteTest, MappingAppendRefusalKeepsDirectoryAndFile) {
     if (ret == IndexError_NoMemory) {
       refused = true;
       EXPECT_FALSE(mapping.has("payload"));
-      ASSERT_EQ(initial_size, mapping.index_size()) << "available=" << available;
+      ASSERT_EQ(initial_size, mapping.index_size())
+          << "available=" << available;
       EXPECT_EQ(0u, mapping.footer().segment_count);
     } else {
       appended = true;
@@ -427,10 +429,11 @@ TEST_F(BufferStorageWriteTest, SameFileReopenKeepsExistingSegmentAndBorrow) {
   ASSERT_EQ(sizeof(value), retained->write(0, value, sizeof(value)));
   retained->update_data_crc(123);
   const auto offset = retained->data_offset();
-  std::weak_ptr<ailego::VecBufferPool> original_pool = storage->vec_buffer_pool();
+  std::weak_ptr<ailego::VecBufferPool> original_pool =
+      storage->vec_buffer_pool();
   IndexStorage::MemoryBlock before_reopen;
-  ASSERT_EQ(sizeof(value), retained->read_borrowed_immutable(
-                              0, before_reopen, sizeof(value)));
+  ASSERT_EQ(sizeof(value),
+            retained->read_borrowed_immutable(0, before_reopen, sizeof(value)));
   ASSERT_EQ(IndexStorage::MemoryBlock::MBT_BUFFERPOOL, before_reopen.type_);
   EXPECT_NE(nullptr, before_reopen.buffer_pool_handle_owner_);
 
@@ -452,7 +455,8 @@ TEST_F(BufferStorageWriteTest, SameFileReopenKeepsExistingSegmentAndBorrow) {
   before_reopen.reset();
   EXPECT_TRUE(original_pool.expired());
   after_reopen.reset();
-  std::weak_ptr<ailego::VecBufferPool> reopened_pool = storage->vec_buffer_pool();
+  std::weak_ptr<ailego::VecBufferPool> reopened_pool =
+      storage->vec_buffer_pool();
   EXPECT_EQ(0, storage->close());
   EXPECT_TRUE(reopened_pool.expired());
 }
@@ -521,8 +525,8 @@ TEST_F(BufferStorageWriteTest, PreparedWritesCommitAcrossSegmentsAtFullBudget) {
   char second_input[] = "second segment";
   const IndexStorage::SegmentData first_fragment = {
       cross_page, sizeof(first_input), first_input};
-  const IndexStorage::SegmentData second_fragment = {
-      8, sizeof(second_input), second_input};
+  const IndexStorage::SegmentData second_fragment = {8, sizeof(second_input),
+                                                     second_input};
   ASSERT_EQ(0, first->prepare_write_batch(&first_fragment, 1, &first_write));
   ASSERT_NE(nullptr, first_write);
   EXPECT_EQ(IndexError_Runtime, storage->close());
@@ -1733,6 +1737,76 @@ TEST_F(BufferStorageWriteTest, ImmutableBatchReadUsesWritableCache) {
   EXPECT_EQ(0, storage->close());
 }
 
+TEST_F(BufferStorageWriteTest,
+       SharedBatchArenaLeaseRejectsCallerWritableReuse) {
+  ReusableReadScratch scratch;
+  using Block = IndexStorage::MemoryBlock;
+  auto allocate_shared = [] {
+    auto arena = std::make_shared<std::vector<char>>(256, 's');
+    return Block::MakeSharedView(arena->data(), arena);
+  };
+  auto allocate_owned = [] { return Block::AllocateOwned(256, 64); };
+
+  // Dedicated kSharedSliceArena: bounds checks, slice copy sharing, and
+  // ScratchLease::reusable() == false even when only one slice remains.
+  const void *arena_base = nullptr;
+  Block last_slice;
+  {
+    auto arena = scratch.acquire_slice_arena(256, 1, allocate_shared);
+    ASSERT_NE(nullptr, arena.data());
+    arena_base = arena.data();
+    EXPECT_EQ(nullptr, arena.slice(256, 1).data());
+    EXPECT_EQ(nullptr, arena.slice(200, 57).data());
+
+    Block first = arena.slice(0, 64);
+    Block second = arena.slice(65, 17);
+    ASSERT_EQ(Block::MBT_SHARED_SCRATCH, first.type_);
+    ASSERT_EQ(Block::MBT_SHARED_SCRATCH, second.type_);
+    ASSERT_EQ(static_cast<const char *>(arena_base) + 65, second.data());
+    last_slice = second;
+    EXPECT_EQ(second.data(), last_slice.data());
+    first.reset();
+    second.reset();
+  }
+  // Root arena and all other slices are gone; last_slice is now the sole
+  // reader on the pooled kSharedSliceArena slot and must still reject reuse.
+  EXPECT_FALSE(last_slice.can_reuse_scratch(17, /*alignment=*/0));
+  EXPECT_FALSE(last_slice.can_reuse_scratch(256, /*alignment=*/0));
+  EXPECT_EQ('s', static_cast<const char *>(last_slice.data())[16]);
+  last_slice.reset();
+
+  // Releasing the last slice makes the kSharedSliceArena slot reusable for the
+  // next batch.
+  {
+    auto reused = scratch.acquire_slice_arena(256, 1, allocate_shared);
+    EXPECT_EQ(arena_base, reused.data());
+  }
+
+  // Exclusive shared-copy whole buffer (used by >=2-page BufferReadStorage
+  // reads) allows in-place reuse when sole reader and rejects reuse while a
+  // shared copy is alive.
+  {
+    Block exclusive_shared =
+        scratch.acquire(256, 1, /*deep_copy=*/false, allocate_shared);
+    ASSERT_EQ(Block::MBT_REUSABLE_SCRATCH, exclusive_shared.type_);
+    EXPECT_TRUE(exclusive_shared.can_reuse_scratch(256, /*alignment=*/0));
+    Block alias = exclusive_shared;
+    EXPECT_EQ(exclusive_shared.data(), alias.data());
+    EXPECT_FALSE(exclusive_shared.can_reuse_scratch(256, /*alignment=*/0));
+    alias.reset();
+    EXPECT_TRUE(exclusive_shared.can_reuse_scratch(256, /*alignment=*/0));
+  }
+
+  // Exclusive deep-copy whole buffer keeps caller reuse.
+  {
+    Block exclusive =
+        scratch.acquire(256, 64, /*deep_copy=*/true, allocate_owned);
+    ASSERT_EQ(Block::MBT_REUSABLE_SCRATCH, exclusive.type_);
+    EXPECT_TRUE(exclusive.can_reuse_scratch(128, /*alignment=*/0));
+    EXPECT_TRUE(exclusive.can_reuse_scratch(256, /*alignment=*/64));
+  }
+}
+
 void BufferStorageWriteTest::check_resident_batch_budget(bool mixed) {
   constexpr size_t kCount = 65;
   const size_t page = ailego::kVectorPageSize;
@@ -1746,7 +1820,8 @@ void BufferStorageWriteTest::check_resident_batch_budget(bool mixed) {
     ASSERT_EQ(0, storage->append("seg", payload.size()));
     auto segment = storage->get("seg");
     ASSERT_TRUE(segment);
-    ASSERT_EQ(payload.size(), segment->write(0, payload.data(), payload.size()));
+    ASSERT_EQ(payload.size(),
+              segment->write(0, payload.data(), payload.size()));
     ASSERT_EQ(0, storage->close());
   }
 
@@ -1762,8 +1837,8 @@ void BufferStorageWriteTest::check_resident_batch_budget(bool mixed) {
     std::vector<IndexStorage::MemoryBlock> pins(kCount + 1), blocks(kCount);
     std::vector<IndexStorage::Segment::BorrowedRead> reads;
     for (size_t i = 0; i < pins.size(); ++i) {
-      ASSERT_EQ(length, segment->read_borrowed_immutable(
-                            first + i * page, pins[i], length));
+      ASSERT_EQ(length, segment->read_borrowed_immutable(first + i * page,
+                                                         pins[i], length));
       ASSERT_EQ(IndexStorage::MemoryBlock::MBT_BUFFERPOOL, pins[i].type_);
       if (i < kCount)
         reads.emplace_back(segment.get(), first + i * page, length, &blocks[i]);
@@ -1774,9 +1849,8 @@ void BufferStorageWriteTest::check_resident_batch_budget(bool mixed) {
     }
     auto read_batch = [&](IndexStorage::Segment::BorrowedRead *requests,
                           size_t count) {
-      return writable
-                 ? segment->read_borrowed_batch_immutable(requests, count)
-                 : segment->read_borrowed_batch(requests, count);
+      return writable ? segment->read_borrowed_batch_immutable(requests, count)
+                      : segment->read_borrowed_batch(requests, count);
     };
     auto &memory = ailego::PoolPayloadBudget::get_instance();
     constexpr size_t kSlack = 64UL << 10;
@@ -2264,9 +2338,8 @@ TEST_F(BufferStorageWriteTest, CR_ConcurrentSamePageReadSeesWholeWrite) {
     for (size_t i = 0; i < 10000; ++i) {
       IndexStorage::MemoryBlock snapshot;
       const size_t read =
-          (i & 1U) == 0
-              ? seg->fetch(offset, observed.data(), observed.size())
-              : seg->read(offset, snapshot, observed.size());
+          (i & 1U) == 0 ? seg->fetch(offset, observed.data(), observed.size())
+                        : seg->read(offset, snapshot, observed.size());
       if ((i & 1U) != 0 && read == kPayloadSize)
         std::memcpy(observed.data(), snapshot.data(), observed.size());
       if (read != kPayloadSize ||
@@ -2293,14 +2366,14 @@ TEST_F(BufferStorageWriteTest, ConcurrentMutableBatchSeesWholePageWrite) {
 
   const size_t length = page_size / 2;
   const size_t offset =
-      (page_size - segment->data_offset() % page_size) % page_size +
-      page_size - length;
+      (page_size - segment->data_offset() % page_size) % page_size + page_size -
+      length;
   const std::vector<char> pattern_a(length, '\x55');
   const std::vector<char> pattern_b(length, '\x2a');
   const std::string next_page(128, 't');
   ASSERT_EQ(length, segment->write(offset, pattern_a.data(), length));
-  ASSERT_EQ(next_page.size(),
-            segment->write(offset + length, next_page.data(), next_page.size()));
+  ASSERT_EQ(next_page.size(), segment->write(offset + length, next_page.data(),
+                                             next_page.size()));
 
   std::atomic<bool> start{false};
   std::atomic<bool> stop{false};
@@ -2728,7 +2801,7 @@ TEST_F(BufferStorageWriteTest, BatchScratchResultsSurviveLaterBatches) {
     EXPECT_EQ(0, std::memcmp(payload.data() + offset + 2 * page_size,
                              larger.data(), page_size + 256));
 
-    // The cached arena is thread-local, so another storage shares the cache.
+    // A second storage must own its scratch independently.
     auto other_storage = open_read_only();
     ASSERT_TRUE(other_storage);
     auto other_segment = other_storage->get("seg");
@@ -2744,14 +2817,17 @@ TEST_F(BufferStorageWriteTest, BatchScratchResultsSurviveLaterBatches) {
     EXPECT_EQ(0, std::memcmp(payload.data() + offset + 2 * page_size,
                              larger.data(), page_size + 256));
 
-    // Releasing the final slice returns its budget. Allocator address reuse
-    // is not an API guarantee and must not keep an idle TLS allocation alive.
+    // The first read can use a cold, temporary arena. Repeated warm reads
+    // may retain a bounded lease through storage close.
     auto &memory = ailego::PoolPayloadBudget::get_instance();
     const size_t charged = memory.external_used();
     other.reset();
-    EXPECT_LT(memory.external_used(), charged);
+    EXPECT_LE(memory.external_used(), charged);
     ASSERT_TRUE(other_segment->read_borrowed_batch(cross_storage, 1));
-    EXPECT_EQ(charged, memory.external_used());
+    const size_t warm_charge = memory.external_used();
+    other.reset();
+    ASSERT_TRUE(other_segment->read_borrowed_batch(cross_storage, 1));
+    EXPECT_EQ(warm_charge, memory.external_used());
     ASSERT_EQ(0, other_storage->close());
     ASSERT_EQ(0, storage->close());
     EXPECT_EQ(0, std::memcmp(payload.data() + offset, retained.data(), 128));

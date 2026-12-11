@@ -64,6 +64,10 @@ class BudgetedStableMultiPassHolder
     memory_.add_for_allocation(count * per_row, [&] { this->reserve(count); });
   }
 
+  bool budget_workspace() const override {
+    return budget_memory_;
+  }
+
   bool budget_borrowed_tables() const override {
     return budget_memory_;
   }
@@ -453,11 +457,12 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
     LOG_ERROR("Source provider is null, index=%zu", source_streamer_index);
     return IndexError_Runtime;
   }
-  IndexProvider::Iterator::Pointer iterator = provider->create_iterator();
-  if (!iterator) {
+  IndexProvider::Iterator::Pointer iterator;
+  if (const int iter_ret = CreateHolderIterator(provider.get(), &iterator);
+      iter_ret != 0) {
     LOG_ERROR("Failed to create source provider iterator, index=%zu",
               source_streamer_index);
-    return IndexError_Runtime;
+    return iter_ret;
   }
 
   while (iterator->is_valid()) {

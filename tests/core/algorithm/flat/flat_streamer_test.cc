@@ -14,6 +14,7 @@
 
 #include "algorithm/flat/flat_streamer.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -303,11 +304,11 @@ TEST_F(FlatStreamerTest,
         heap->emplace(102, 2.0f);
       };
       fill_heap();
-      flat->topk_to_result(0);
+      ASSERT_EQ(0, flat->topk_to_result(0));
       const auto expected = flat->result();
       fill_heap();
       const auto *buffer = flat->result_heap()->container().data();
-      flat->take_topk_result(0);
+      ASSERT_EQ(0, flat->take_topk_result(0));
       EXPECT_EQ(buffer, flat->result().data());
       EXPECT_TRUE(flat->result_heap()->empty());
       ASSERT_EQ(expected.size(), flat->result().size());
@@ -530,10 +531,8 @@ TEST_F(FlatStreamerTest, KeyLookupPreservesStatusAfterReopen) {
       uint64_t key = kInvalidKey;
       ASSERT_EQ(0, entity.get_key(id, &key));
       EXPECT_EQ(expected_key, key);
-      EXPECT_EQ(expected_key, entity.key(id));
       EXPECT_NE(0, entity.get_key(id, nullptr));
       EXPECT_NE(0, entity.get_key(id + 1, &key));
-      EXPECT_EQ(kInvalidKey, entity.key(id + 1));
       if (!use_id_map) {
         ASSERT_EQ(0, entity.get_key(0, &key));
         EXPECT_EQ(kInvalidKey, key);
@@ -579,11 +578,10 @@ TEST_F(FlatStreamerTest, ContiguousBuildDistinguishesKeyReadErrorsFromHoles) {
   for (size_t bytes : {size_t{0}, sizeof(uint64_t) - 1}) {
     SCOPED_TRACE(bytes);
     ASSERT_EQ(key_offset + bytes, segment->resize(key_offset + bytes));
-    IndexStorage::MemoryBlock block;
-    ASSERT_EQ(0, entity.FlatStreamerEntity::get_vector_by_key(0, block));
-    ASSERT_NE(nullptr, block.data());
+    std::array<float, dim> feature{};
+    ASSERT_EQ(sizeof(feature),
+              segment->fetch(0, feature.data(), sizeof(feature)));
     EXPECT_NE(0, entity.get_key(0, &key));
-    EXPECT_EQ(kInvalidKey, entity.key(0));
     EXPECT_EQ(IndexError_ReadData, entity.build_contiguous_memory());
     EXPECT_FALSE(entity.is_contiguous());
   }

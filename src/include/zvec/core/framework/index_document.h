@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <zvec/ailego/container/heap.h>
 #include <zvec/core/framework/index_storage.h>
 
@@ -85,7 +86,7 @@ class IndexDocument {
 
   IndexDocument(uint64_t k, float v, uint32_t i,
                 IndexStorage::MemoryBlock vec_block)
-      : key_(k), score_(v), index_(i), vec_mem_block_(vec_block) {
+      : key_(k), score_(v), index_(i), vec_mem_block_(std::move(vec_block)) {
     vector_ = vec_mem_block_.data();
     vector_backing_ = VectorBacking::kMemoryBlock;
   }

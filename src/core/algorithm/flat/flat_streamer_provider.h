@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include "utility/budgeted_input_policy.h"
+#include "utility/ordinal_access_holder.h"
 #include "utility/stable_vector_holder.h"
 #include "flat_distance_matrix.h"
 #include "flat_searcher.h"
@@ -27,23 +29,46 @@ namespace core {
  */
 
 template <size_t BATCH_SIZE>
-class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
+class FlatStreamerProvider : public StorageBackedIndexProvider,
+                             public SequentialIteratorHolder,
+                             public StableVectorHolder {
  public:
   //! Constructor
-  FlatStreamerProvider(const FlatStreamer<BATCH_SIZE> *owner) {
-    feature_size_ = owner->meta().element_size();
+  FlatStreamerProvider(const FlatStreamer<BATCH_SIZE> *owner,
+                       bool budget_workspace)
+      : StorageBackedIndexProvider(budget_workspace) {
     total_vector_count_ = owner->entity().vector_count();
     owner_ = owner;
-    block_buffer_.resize(BATCH_SIZE * feature_size_);
+  }
+
+  bool budget_workspace() const override {
+    return StorageBackedIndexProvider::budget_workspace();
   }
 
   //! Create a new iterator
   IndexProvider::Iterator::Pointer create_iterator() override {
-    return owner_->entity().creater_iterator();
+    return owner_->is_open() ? owner_->entity().creater_iterator() : nullptr;
+  }
+
+  int create_sequential_iterator(IndexHolder::Iterator::Pointer *iter) override
+      try {
+    if (!iter) return IndexError_InvalidArgument;
+    if (!owner_->is_open()) return IndexError_NoReady;
+    auto candidate = owner_->entity().create_iterator_or_throw();
+    if (!candidate) return IndexError_Runtime;
+    *iter = std::move(candidate);
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
   }
 
   int retain_stable_data(std::shared_ptr<const void> *lifetime) override {
+    if (!owner_->is_open()) return IndexError_NoReady;
     return owner_->entity().retain_stable_data(lifetime);
+  }
+
+  bool budget_borrowed_tables() const override {
+    return this->budget_workspace();
   }
 
   //! Retrieve count of vectors
@@ -71,14 +96,20 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
     return this->get_vector_by_key(key);
   }
 
+  //! Keep the storage open and the row stable while using a mapped view.
   int get_vector(const uint64_t key,
                  IndexStorage::MemoryBlock &block) const override {
     return this->get_vector_by_key(key, block);
   }
 
+  //! Mapped rows have the same lifetime as single reads.
   int get_vectors(
       const uint64_t *keys, uint32_t count,
       std::vector<IndexStorage::MemoryBlock> &blocks) const override {
+    if (!owner_->is_open()) {
+      blocks.clear();
+      return IndexError_NoReady;
+    }
     return owner_->entity().get_vectors_by_key(keys, count, blocks);
   }
 
@@ -101,10 +132,7 @@ class FlatStreamerProvider : public IndexProvider, public StableVectorHolder {
  private:
   //! Members
   const FlatStreamer<BATCH_SIZE> *owner_{nullptr};
-  IndexStorage::Segment::Pointer features_segment_{};
-  uint32_t feature_size_{0};
   uint32_t total_vector_count_{0};
-  mutable std::vector<uint8_t> block_buffer_{};
 };
 
 }  // namespace core

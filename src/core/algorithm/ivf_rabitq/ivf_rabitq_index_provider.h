@@ -17,6 +17,7 @@
 #include <new>
 #include <string>
 #include <utility>
+#include "utility/budgeted_input_policy.h"
 #include "zvec/core/framework/index_provider.h"
 #include "ivf_rabitq_entity.h"
 
@@ -25,11 +26,13 @@ namespace core {
 
 /*! IVF RaBitQ IndexProvider
  */
-class IvfRabitqIndexProvider : public IndexProvider {
+class IvfRabitqIndexProvider : public StorageBackedIndexProvider {
  public:
   IvfRabitqIndexProvider(const IndexMeta &, IvfRabitqEntity::Pointer entity,
-                         const std::string &owner)
-      : entity_(std::move(entity)), owner_class_(owner) {}
+                         const std::string &owner, bool budget_workspace)
+      : StorageBackedIndexProvider(budget_workspace),
+        entity_(std::move(entity)),
+        owner_class_(owner) {}
 
   IvfRabitqIndexProvider(const IvfRabitqIndexProvider &) = delete;
   IvfRabitqIndexProvider &operator=(const IvfRabitqIndexProvider &) = delete;

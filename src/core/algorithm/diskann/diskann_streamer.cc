@@ -532,8 +532,9 @@ IndexSearcher::Provider::Pointer DiskAnnStreamer::create_provider() const {
     return nullptr;
   }
   std::unique_ptr<DiskAnnIndexProvider> provider(
-      new (std::nothrow) DiskAnnIndexProvider(
-          meta_, measure_, entity, diskann_indexer_, "DiskAnnStreamer"));
+      new (std::nothrow)
+          DiskAnnIndexProvider(meta_, measure_, entity, diskann_indexer_,
+                               "DiskAnnStreamer", entity_.uses_buffer_pool()));
   if (!provider || !provider->ready()) {
     LOG_ERROR("Failed to initialize DiskAnn provider dependencies");
     return nullptr;

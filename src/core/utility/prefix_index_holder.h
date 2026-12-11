@@ -55,6 +55,10 @@ class PrefixIndexHolder : public IndexHolder,
                   : IndexError_NotImplemented;
   }
 
+  bool budget_workspace() const override {
+    return ShouldBudgetWorkspace(source_.get());
+  }
+
   bool budget_borrowed_tables() const override {
     auto *stable = dynamic_cast<const StableVectorHolder *>(source_.get());
     return stable != nullptr && stable->budget_borrowed_tables();

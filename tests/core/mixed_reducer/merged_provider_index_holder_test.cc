@@ -216,6 +216,7 @@ class BlockReadProvider final : public IndexProvider {
   IndexHolder::Iterator::Pointer create_iterator() override {
     return delegate_->create_iterator();
   }
+
   const std::string &owner_class() const override {
     return delegate_->owner_class();
   }
@@ -1266,11 +1267,11 @@ TEST(MergedProviderIndexHolderTest, OrdinalReadsDoNotAccumulatePagePins) {
     const std::string path{"merged_provider_ordinal_read_test.bin"};
   } backing;
   constexpr size_t kPageCount = 2;
-  // Fit both data pages and the slab header so the pin assertions do not
-  // depend on eviction between reads.
+  // Fit both data pages, the slab header, and the holder's budgeted metadata
+  // so the pin assertions do not depend on eviction between reads.
   ASSERT_EQ(
       0, ::zvec::ailego::PoolPayloadBudget::get_instance().init(
-             (kPageCount + 1) * ailego::kVectorPageSize +
+             (kPageCount + 2) * ailego::kVectorPageSize +
              ailego::VecBufferPool::metadata_bytes_for_page_count(kPageCount)));
   {
     ailego::File file;
@@ -1605,7 +1606,6 @@ TEST(MergedProviderIndexHolderTest, RejectsProviderMetaChangeBetweenPasses) {
   EXPECT_EQ(IndexError_Mismatch, holder.status());
   EXPECT_EQ(0u, lifetime->live_count);
 }
-
 
 TEST(MergedProviderIndexHolderTest,
      SequentialIteratorNoMemoryDoesNotPoisonRetry) {
@@ -2217,6 +2217,13 @@ TEST(MergedProviderIndexHolderTest,
       }
       *lifetime = std::make_shared<int>(42);
       return 0;
+    }
+    bool budget_workspace() const override {
+      return ShouldBudgetWorkspace(d_.get());
+    }
+    bool budget_borrowed_tables() const override {
+      auto *stable = dynamic_cast<const StableVectorHolder *>(d_.get());
+      return stable != nullptr && stable->budget_borrowed_tables();
     }
     const std::string &owner_class() const override {
       return d_->owner_class();

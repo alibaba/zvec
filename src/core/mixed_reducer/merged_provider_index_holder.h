@@ -208,6 +208,9 @@ class MergedProviderIndexHolder final : public IndexHolder,
       OrdinalAccessHolder::Reader::Pointer *reader) override;
   int retain_stable_data(std::shared_ptr<const void> *lifetime) override;
   int validate_stable_data(bool check_layout = true) override;
+  bool budget_workspace() const override {
+    return budget_memory_;
+  }
   bool budget_borrowed_tables() const override {
     return budget_memory_;
   }

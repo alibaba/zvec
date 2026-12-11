@@ -14,6 +14,7 @@
 #include "ivf_centroid_index.h"
 #include <core/quantizer/quantizer_params.h>
 #include <zvec/core/framework/index_framework.h>
+#include "algorithm/flat/flat_utility.h"
 #include "metric/metric_params.h"
 #include "quantizer/distance_quantizer.h"
 
@@ -583,6 +584,9 @@ int IVFCentroidIndex::load(const IndexStorage::Pointer &container,
 
   auto searcher_params = meta_.searcher_params();
   searcher_params.merge(searcher_params_);
+  // Centroid search only ranks nearest rows and does not use primary-key
+  // lookup or group_by.
+  searcher_params.set(PARAM_FLAT_INTERNAL_NO_ID_MAP, true);
   // Legacy centroid builders can preserve the input quantizer descriptor
   // without quantizing the stored records. Keep their metric path: injecting
   // a distance quantizer would make Flat require Turbo query metadata.

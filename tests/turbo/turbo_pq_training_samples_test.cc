@@ -59,6 +59,14 @@ class StableHolder : public IndexHolder, public core::StableVectorHolder {
     if (!null_lifetime) *lifetime = source_;
     return 0;
   }
+  bool budget_workspace() const override {
+    return core::ShouldBudgetWorkspace(source_.get());
+  }
+  bool budget_borrowed_tables() const override {
+    auto *stable =
+        dynamic_cast<const core::StableVectorHolder *>(source_.get());
+    return stable != nullptr && stable->budget_borrowed_tables();
+  }
 
   int retain_result = 0;
   bool null_lifetime = false;

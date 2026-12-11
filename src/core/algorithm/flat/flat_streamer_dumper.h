@@ -31,7 +31,7 @@ class FlatStreamerDumper {
     dump_size_ = 0;
   }
 
-  int dump(const IndexDumper::Pointer &dumper) {
+  int dump(const IndexDumper::Pointer &dumper) try {
     ailego::ElapsedTime stamp;
 
     std::vector<uint64_t> keys;
@@ -64,6 +64,8 @@ class FlatStreamerDumper {
     LOG_DEBUG("dumped_count: %zu, costtime: %zu", keys.size(),
               (size_t)stamp.milli_seconds());
     return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
   }
 
   size_t dump_size() {
@@ -87,22 +89,29 @@ class FlatStreamerDumper {
 
   template <typename T>
   int write_column_index(IndexDumper *dumper, std::vector<uint64_t> *keys) {
-    auto iter = owner_->entity().creater_iterator();
+    auto iter = owner_->entity().create_iterator_or_throw();
     if (!iter) {
       LOG_ERROR("Failed to create iterator");
       return IndexError_Runtime;
     }
+    if (iter->status() != 0) return iter->status();
 
     // Write features
     size_t element_size = owner_->meta().element_size();
     size_t block_size = element_size * BATCH_SIZE;
     std::string block1, block2;
     block1.reserve(block_size);
-    block2.reserve(block_size);
+    block2.resize(block_size);
 
     for (; iter->is_valid(); iter->next()) {
-      block1.append(reinterpret_cast<const char *>(iter->data()), element_size);
-      keys->emplace_back(iter->key());
+      const uint64_t key = iter->key();
+      if (iter->status() != 0) return iter->status();
+      if (key == kInvalidKey) continue;
+      const void *data = iter->data();
+      if (iter->status() != 0) return iter->status();
+      if (!data) return IndexError_ReadData;
+      block1.append(reinterpret_cast<const char *>(data), element_size);
+      keys->emplace_back(key);
 
       if (block1.size() == block_size) {
         ailego::MatrixHelper::Transpose<T, BATCH_SIZE>(
@@ -117,6 +126,7 @@ class FlatStreamerDumper {
         dump_size_ += block_size;
       }
     }
+    if (iter->status() != 0) return iter->status();
 
     if (!block1.empty()) {
       if (dumper->write(block1.data(), block1.size()) != block1.size()) {
@@ -146,23 +156,31 @@ class FlatStreamerDumper {
   }
 
   int write_row_index(IndexDumper *dumper, std::vector<uint64_t> *keys) {
-    auto iter = owner_->entity().creater_iterator();
+    auto iter = owner_->entity().create_iterator_or_throw();
     if (!iter) {
       LOG_ERROR("Failed to create iterator");
       return IndexError_Runtime;
     }
+    if (iter->status() != 0) return iter->status();
 
     // Write features
     size_t element_size = owner_->meta().element_size();
     for (; iter->is_valid(); iter->next()) {
-      if (dumper->write(iter->data(), element_size) != element_size) {
+      const uint64_t key = iter->key();
+      if (iter->status() != 0) return iter->status();
+      if (key == kInvalidKey) continue;
+      const void *data = iter->data();
+      if (iter->status() != 0) return iter->status();
+      if (!data) return IndexError_ReadData;
+      if (dumper->write(data, element_size) != element_size) {
         LOG_ERROR("Failed to write data into dumper %s",
                   dumper->name().c_str());
         return IndexError_WriteData;
       }
       dump_size_ += element_size;
-      keys->emplace_back(iter->key());
+      keys->emplace_back(key);
     }
+    if (iter->status() != 0) return iter->status();
 
     // Write the padding if need
     size_t features_size = keys->size() * element_size;
@@ -208,10 +226,10 @@ class FlatStreamerDumper {
   int write_mapping(const std::vector<uint64_t> &keys, IndexDumper *dumper) {
     std::vector<uint32_t> mapping(keys.size());
     std::iota(mapping.begin(), mapping.end(), 0);
-    std::sort(mapping.begin(), mapping.end(),
-              [&keys](uint32_t lhs, uint32_t rhs) {
-                return (keys[lhs] < keys[rhs]);
-              });
+    std::sort(
+        mapping.begin(), mapping.end(), [&keys](uint32_t lhs, uint32_t rhs) {
+          return keys[lhs] != keys[rhs] ? (keys[lhs] < keys[rhs]) : (lhs < rhs);
+        });
 
     size_t mapping_size = mapping.size() * sizeof(uint32_t);
     size_t mapping_padding_size = ailego_align(mapping_size, 32) - mapping_size;
