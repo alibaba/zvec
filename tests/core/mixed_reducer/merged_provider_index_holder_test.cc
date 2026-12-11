@@ -1267,11 +1267,11 @@ TEST(MergedProviderIndexHolderTest, OrdinalReadsDoNotAccumulatePagePins) {
     const std::string path{"merged_provider_ordinal_read_test.bin"};
   } backing;
   constexpr size_t kPageCount = 2;
-  // Fit both data pages and the slab header so the pin assertions do not
-  // depend on eviction between reads.
+  // Fit both data pages, the slab header, and the holder's budgeted metadata
+  // so the pin assertions do not depend on eviction between reads.
   ASSERT_EQ(
       0, ::zvec::ailego::PoolPayloadBudget::get_instance().init(
-             (kPageCount + 1) * ailego::kVectorPageSize +
+             (kPageCount + 2) * ailego::kVectorPageSize +
              ailego::VecBufferPool::metadata_bytes_for_page_count(kPageCount)));
   {
     ailego::File file;
