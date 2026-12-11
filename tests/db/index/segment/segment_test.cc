@@ -32,6 +32,7 @@
 #include <arrow/table.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
+#include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/index/common/delete_store.h"
 #include "db/index/common/id_map.h"
@@ -126,7 +127,9 @@ TEST_P(SegmentTest, TokenizerFailureBeforeWrite) {
   auto doc = test::TestHelper::CreateDoc(0, *schema_);
   EXPECT_FALSE(segment->insert(doc).ok());
   EXPECT_FALSE(segment->has_record());
-  EXPECT_FALSE(id_map_->has(doc.pk_ref()));
+  uint64_t mapped_id = 0;
+  ASSERT_TRUE(id_map_->get(doc.pk_ref(), &mapped_id).ok());
+  EXPECT_EQ(mapped_id, INVALID_DOC_ID);
 
   auto existing = test::TestHelper::CreateDoc(1, *schema_);
   existing.set_null("content");
@@ -137,10 +140,12 @@ TEST_P(SegmentTest, TokenizerFailureBeforeWrite) {
   const auto old_id = existing.doc_id();
   existing.set<std::string>("content", "replacement");
   EXPECT_FALSE(segment->update(existing).ok());
+  existing.set_doc_id(old_id + 1);
   EXPECT_FALSE(segment->upsert(existing).ok());
+  EXPECT_EQ(existing.doc_id(), old_id + 1);
+  EXPECT_EQ(existing.get_operator(), Operator::UPSERT);
   EXPECT_FALSE(FileHelper::FileExists(wal_path));
-  uint64_t mapped_id;
-  ASSERT_TRUE(id_map_->has(existing.pk_ref(), &mapped_id));
+  ASSERT_TRUE(id_map_->get(existing.pk_ref(), &mapped_id).ok());
   EXPECT_EQ(mapped_id, old_id);
   EXPECT_FALSE(delete_store_->is_deleted(old_id));
   EXPECT_EQ(segment->doc_count(), 1);
@@ -564,12 +569,15 @@ TEST_P(SegmentTest, UpdateDoc) {
 
   // Create a new document to update
   Doc update_doc = test::TestHelper::CreateDoc(5, *schema_);
+  update_doc.set_doc_id(1);
   update_doc.set<std::string>("name", "updated_name");
   update_doc.set<uint32_t>("age", 99);
 
   // Update the document
   auto status = segment->update(update_doc);
   EXPECT_TRUE(status.ok()) << "Update failed: " << status.message();
+  EXPECT_TRUE(delete_store_->is_deleted(5));
+  EXPECT_FALSE(delete_store_->is_deleted(1));
 
   // after update
   count = segment->doc_count(delete_store_->make_filter());

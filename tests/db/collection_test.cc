@@ -605,6 +605,41 @@ TEST_F(CollectionTest, Feature_CreateAndOpen_MultiThread) {
   ASSERT_FALSE(has_error.load());
 }
 
+TEST_F(CollectionTest, UpsertsRecoverWhenIdMapIsAheadOfManifest) {
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  std::vector<Doc> initial{make_doc("existing", 1)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(initial), 1));
+  ASSERT_TRUE(collection_->flush().ok());
+
+  std::vector<Doc> upserts{make_doc("fresh", 2), make_doc("existing", 3),
+                           make_doc("fresh", 4)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->upsert(upserts), 3));
+
+  // Fail the delete snapshot after the ID map is flushed, leaving the old
+  // manifest and the completed upserts' WAL for the next open.
+  auto manifest = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manifest.has_value()) << manifest.error().message();
+  auto next_snapshot = FileHelper::MakeFilePath(
+      col_path, FileID::DELETE_FILE,
+      manifest.value()->delete_snapshot_path_suffix() + 1);
+  ASSERT_TRUE(FileHelper::CreateDirectory(next_snapshot));
+  auto status = collection_->close();
+  ASSERT_FALSE(status.ok());
+  ASSERT_NE(status.message().find(next_snapshot), std::string::npos)
+      << status.message();
+  ASSERT_TRUE(FileHelper::RemoveDirectory(next_snapshot));
+
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("existing", 3));
+  ASSERT_NO_FATAL_FAILURE(expect_value("fresh", 4));
+  SearchQuery query;
+  query.topk_ = 10;
+  query.filter_ = "value < 3";
+  auto stale = collection_->query(query);
+  ASSERT_TRUE(stale.has_value()) << stale.error().message();
+  EXPECT_TRUE(stale.value().empty());
+}
+
 TEST_F(CollectionTest, Feature_Write_InvalidIdRejectsWholeBatch) {
   ASSERT_NO_FATAL_FAILURE(create(make_schema()));
   std::vector<Doc> initial{make_doc("existing", 1)};
@@ -1420,6 +1455,37 @@ TEST_F(CollectionTest, Feature_Upsert_Nullable) {
   }
 }
 
+
+TEST_F(CollectionTest, UpdateAcrossSegmentsUsesPrimaryKeyForReplacement) {
+  auto schema = make_schema();
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "unchanged", DataType::INT32, true))
+                  .ok());
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+  std::vector<Doc> initial{make_doc("target", 1), make_doc("other", 2)};
+  initial[0].set<int32_t>("unchanged", 17);
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(initial), 2));
+  // Seal the original rows so the update writes to a different segment.
+  ASSERT_TRUE(collection_->optimize().ok());
+
+  auto other = collection_->fetch({"other"});
+  ASSERT_TRUE(other.has_value()) << other.error().message();
+  ASSERT_NE(other->at("other"), nullptr);
+  std::vector<Doc> update{make_doc("target", 3)};
+  update.front().set_doc_id(other->at("other")->doc_id());
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->update(update), 1));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("target", 3));
+  ASSERT_NO_FATAL_FAILURE(expect_value("target", 17, "unchanged"));
+  ASSERT_NO_FATAL_FAILURE(expect_value("other", 2));
+  SearchQuery query;
+  query.filter_ = "value = 1";
+  query.topk_ = 1;
+  auto previous = collection_->query(query);
+  ASSERT_TRUE(previous.has_value()) << previous.error().message();
+  EXPECT_TRUE(previous->empty());
+}
 
 TEST_F(CollectionTest, Feature_Update_General) {
   auto func = [&](bool enable_mmap, int doc_count) {
@@ -3601,6 +3667,76 @@ TEST_F(CollectionTest, Feature_Fetch_IDMapBatchLookup) {
   ASSERT_TRUE(
       id_map->multi_get({"live2", "missing", "live", "live2"}, &ids).ok());
   EXPECT_EQ(ids, (std::vector<uint64_t>{29, INVALID_DOC_ID, 17, 29}));
+}
+
+TEST_F(CollectionTest, WritesDistinguishInvalidIDMapValuesFromMissingKeys) {
+  ASSERT_NO_FATAL_FAILURE(create(make_schema()));
+  std::vector<Doc> initial{make_doc("mapped", 1)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(initial), 1));
+  ASSERT_TRUE(collection_->close().ok());
+
+  // Preserve the actual row ID, but make the stored value the wrong length.
+  {
+    auto path = FileHelper::MakeFilePath(col_path, FileID::ID_FILE, 0);
+    rocksdb::DB *raw_db = nullptr;
+    auto opened = rocksdb::DB::Open(rocksdb::Options{}, path, &raw_db);
+    ASSERT_TRUE(opened.ok()) << opened.ToString();
+    std::unique_ptr<rocksdb::DB> db(raw_db);
+    std::string value;
+    ASSERT_TRUE(db->Get({}, "mapped", &value).ok());
+    ASSERT_EQ(value.size(), sizeof(uint64_t));
+    value.push_back('x');
+    ASSERT_TRUE(db->Put({}, "mapped", value).ok());
+  }
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  std::vector<Doc> inserted{make_doc("inserted", 2)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(inserted), 1));
+  auto manifest = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manifest.has_value()) << manifest.error().message();
+  auto segment = manifest.value()->get_current_version().writing_segment_meta();
+  auto wal = FileHelper::MakeWalPath(col_path, segment->id(),
+                                     segment->writing_forward_block()->id());
+  ASSERT_TRUE(std::filesystem::is_regular_file(wal));
+  const auto wal_size = std::filesystem::file_size(wal);
+
+  auto read = collection_->fetch({"mapped"});
+  ASSERT_FALSE(read.has_value());
+  ASSERT_EQ(read.error().code(), StatusCode::INTERNAL_ERROR);
+  EXPECT_NE(read.error().message().find("mapped"), std::string::npos);
+  auto expect_lookup_error = [&](const Result<WriteResults> &result) {
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    ASSERT_EQ(result->size(), 1u);
+    EXPECT_EQ(result->front().code(), read.error().code());
+    EXPECT_NE(result->front().message().find(read.error().message()),
+              std::string::npos)
+        << result->front().message();
+  };
+  std::vector<Doc> replacement{make_doc("mapped", 99)};
+  expect_lookup_error(collection_->insert(replacement));
+  expect_lookup_error(collection_->update(replacement));
+  expect_lookup_error(collection_->upsert(replacement));
+  expect_lookup_error(collection_->delete_({"mapped"}));
+  EXPECT_EQ(std::filesystem::file_size(wal), wal_size);
+
+  std::vector<Doc> missing{make_doc("missing", 3)};
+  for (const auto &result :
+       {collection_->update(missing), collection_->delete_({"missing"})}) {
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    ASSERT_EQ(result->size(), 1u);
+    EXPECT_EQ(result->front().code(), StatusCode::NOT_FOUND);
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->upsert(missing), 1));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("inserted", 2));
+  ASSERT_NO_FATAL_FAILURE(expect_value("missing", 3));
+  SearchQuery query;
+  query.filter_ = "value = 1";
+  query.topk_ = 1;
+  auto rows = collection_->query(query);
+  ASSERT_TRUE(rows.has_value()) << rows.error().message();
+  ASSERT_EQ(rows->size(), 1u);
+  EXPECT_EQ(rows->front()->pk(), "mapped");
 }
 
 TEST_F(CollectionTest, Feature_Fetch_PropagatesIDMapReadError) {
