@@ -372,6 +372,62 @@ static Status validate_segment_schemas(
   return Status::OK();
 }
 
+Result<std::shared_ptr<arrow::Schema>> append_output_projection(
+    const Segment &seg, QueryInfo &query_info,
+    const std::shared_ptr<arrow::Schema> &input_schema, ac::Declaration *node) {
+  const auto &selected_scalars = query_info.get_selected_scalar_field_names();
+  std::vector<cp::Expression> expressions;
+  std::vector<std::string> names;
+  arrow::FieldVector output_fields;
+  const size_t vector_count = query_info.is_include_vector()
+                                  ? query_info.selected_vector_fields().size()
+                                  : 0;
+  expressions.reserve(selected_scalars.size() + vector_count);
+  names.reserve(selected_scalars.size() + vector_count);
+  output_fields.reserve(selected_scalars.size() + vector_count);
+
+  for (const auto &field_name : selected_scalars) {
+    auto field = input_schema->GetFieldByName(field_name);
+    if (!field) {
+      return tl::make_unexpected(Status::InternalError(
+          "Selected scalar field not found in input schema: ", field_name));
+    }
+    expressions.emplace_back(cp::field_ref(field_name));
+    names.emplace_back(field_name);
+    output_fields.emplace_back(std::move(field));
+  }
+
+  if (query_info.is_include_vector()) {
+    for (const auto &vector_field : query_info.selected_vector_fields()) {
+      auto indexer = seg.get_combined_vector_indexer(vector_field.field_name);
+      if (!indexer) {
+        return tl::make_unexpected(Status::InvalidArgument(
+            "vector indexer not found:", vector_field.field_name));
+      }
+      if (vector_field.field_schema_ptr->is_dense_vector()) {
+        expressions.emplace_back(
+            cp::call("fetch_vector", {cp::field_ref(LOCAL_ROW_ID)},
+                     std::make_shared<FetchVectorOp::Options>(indexer, true)));
+        output_fields.emplace_back(
+            arrow::field(vector_field.field_name, arrow::binary()));
+      } else {
+        expressions.emplace_back(
+            cp::call("fetch_sparse_vector", {cp::field_ref(LOCAL_ROW_ID)},
+                     std::make_shared<FetchVectorOp::Options>(indexer, false)));
+        output_fields.emplace_back(
+            arrow::field(vector_field.field_name, Util::sparse_type()));
+      }
+      names.emplace_back(vector_field.field_name);
+    }
+  }
+
+  *node = ac::Declaration{
+      "project",
+      {std::move(*node)},
+      ac::ProjectNodeOptions{std::move(expressions), std::move(names)}};
+  return arrow::schema(std::move(output_fields));
+}
+
 Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
     const std::vector<Segment::Ptr> &segments, const std::string & /*trace_id*/,
     std::vector<sqlengine::QueryInfo::Ptr> *query_infos) {
@@ -485,29 +541,16 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
         continue;
       }
 
-      std::vector<cp::Expression> expressions;
-      std::vector<std::string> names;
-      arrow::FieldVector output_fields;
-      expressions.reserve(selected_scalars.size());
-      names.reserve(selected_scalars.size());
-      output_fields.reserve(selected_scalars.size());
-      for (const auto &field_name : selected_scalars) {
-        auto field = seg_schema->GetFieldByName(field_name);
-        if (!field) {
-          return tl::make_unexpected(Status::InternalError(
-              "Selected scalar field not found in segment[", idx,
-              "] schema: ", field_name));
-        }
-        expressions.emplace_back(cp::field_ref(field_name));
-        names.emplace_back(field_name);
-        output_fields.emplace_back(std::move(field));
+      auto projected = segment_plans[idx]->take_plan();
+      auto projected_schema = append_output_projection(
+          *segments[idx], *query_info, seg_schema, &projected);
+      if (!projected_schema) {
+        return tl::make_unexpected(
+            Status::InternalError("Failed to project segment[", idx,
+                                  "]: ", projected_schema.error().message()));
       }
-      ac::Declaration projected{
-          "project",
-          {segment_plans[idx]->take_plan()},
-          ac::ProjectNodeOptions{std::move(expressions), std::move(names)}};
       segment_plans[idx] = std::make_shared<PlanInfo>(
-          std::move(projected), arrow::schema(std::move(output_fields)));
+          std::move(projected), std::move(projected_schema.value()));
     }
     schema_status = validate_segment_schemas(segment_plans);
   }
@@ -547,62 +590,6 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
         "fetch", {std::move(node)}, ac::FetchNodeOptions{0, topn}};
   }
   return std::make_shared<PlanInfo>(std::move(node), recall_node->schema());
-}
-
-Result<std::shared_ptr<arrow::Schema>> append_output_projection(
-    const Segment &seg, QueryInfo &query_info,
-    const std::shared_ptr<arrow::Schema> &input_schema, ac::Declaration *node) {
-  const auto &selected_scalars = query_info.get_selected_scalar_field_names();
-  std::vector<cp::Expression> expressions;
-  std::vector<std::string> names;
-  arrow::FieldVector output_fields;
-  const size_t vector_count = query_info.is_include_vector()
-                                  ? query_info.selected_vector_fields().size()
-                                  : 0;
-  expressions.reserve(selected_scalars.size() + vector_count);
-  names.reserve(selected_scalars.size() + vector_count);
-  output_fields.reserve(selected_scalars.size() + vector_count);
-
-  for (const auto &field_name : selected_scalars) {
-    auto field = input_schema->GetFieldByName(field_name);
-    if (!field) {
-      return tl::make_unexpected(Status::InternalError(
-          "Selected scalar field not found in input schema: ", field_name));
-    }
-    expressions.emplace_back(cp::field_ref(field_name));
-    names.emplace_back(field_name);
-    output_fields.emplace_back(std::move(field));
-  }
-
-  if (query_info.is_include_vector()) {
-    for (const auto &vector_field : query_info.selected_vector_fields()) {
-      auto indexer = seg.get_combined_vector_indexer(vector_field.field_name);
-      if (!indexer) {
-        return tl::make_unexpected(Status::InvalidArgument(
-            "vector indexer not found:", vector_field.field_name));
-      }
-      if (vector_field.field_schema_ptr->is_dense_vector()) {
-        expressions.emplace_back(
-            cp::call("fetch_vector", {cp::field_ref(LOCAL_ROW_ID)},
-                     std::make_shared<FetchVectorOp::Options>(indexer, true)));
-        output_fields.emplace_back(
-            arrow::field(vector_field.field_name, arrow::binary()));
-      } else {
-        expressions.emplace_back(
-            cp::call("fetch_sparse_vector", {cp::field_ref(LOCAL_ROW_ID)},
-                     std::make_shared<FetchVectorOp::Options>(indexer, false)));
-        output_fields.emplace_back(
-            arrow::field(vector_field.field_name, Util::sparse_type()));
-      }
-      names.emplace_back(vector_field.field_name);
-    }
-  }
-
-  *node = ac::Declaration{
-      "project",
-      {std::move(*node)},
-      ac::ProjectNodeOptions{std::move(expressions), std::move(names)}};
-  return arrow::schema(std::move(output_fields));
 }
 
 Result<PlanInfo::Ptr> QueryPlanner::forward_scan(
