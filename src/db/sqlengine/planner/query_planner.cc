@@ -404,19 +404,16 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
         segment_query_info->invert_cond() != nullptr &&
         segment_query_info->filter_cond() == nullptr;
     if (optimizer) {
-      // Optimize by change query info if needed.
-      if (!optimizer->optimize(segment.get(), segment_query_info.get())) {
-        LOG_DEBUG(
-            "Not optimized. collection[%s] segment[%zu] "
-            "segment_query_info[%s]",
-            table_name.c_str(), (size_t)segment->id(),
-            segment_query_info->to_string().c_str());
-      } else {
-        LOG_DEBUG(
-            "Optimized. collection[%s] segment[%zu] segment_query_info[%s]",
-            table_name.c_str(), (size_t)segment->id(),
-            segment_query_info->to_string().c_str());
-      }
+      const bool rewritten =
+          optimizer->optimize(segment.get(), segment_query_info.get());
+      LOG_DEBUG(
+          "Segment filter plan. collection[%s] segment[%zu] "
+          "invert_to_forward_rewrite[%s] has_invert_filter[%d] "
+          "has_forward_filter[%d]",
+          table_name.c_str(), static_cast<size_t>(segment->id()),
+          rewritten ? "applied" : "unchanged",
+          segment_query_info->invert_cond() != nullptr,
+          segment_query_info->filter_cond() != nullptr);
     }
     bool only_forward_after_opt =
         segment_query_info->invert_cond() == nullptr &&
