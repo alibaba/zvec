@@ -25,6 +25,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <future>
@@ -57,6 +58,7 @@
 #endif
 
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
 #include <mach/mach.h>
 #include <unistd.h>
 #endif
@@ -2062,14 +2064,34 @@ TEST_F(BufferPoolTest, DistinctExternalCacheLoadsRespectInflightLimit) {
   }
 }
 
-TEST_F(BufferPoolTest, ExternalCacheSlotWakeupDoesNotStrandDistinctKeys) {
+int RunExternalCacheSlotWakeupScenario(bool in_subprocess) {
   constexpr size_t kRounds = 8;
   constexpr size_t kDuplicateWaiters = 12;
   constexpr size_t kDistinctWaiters = 4;
   constexpr size_t kTotalWaiters = kDuplicateWaiters + kDistinctWaiters;
+  constexpr size_t kTotalThreads = kTotalWaiters + 1;
+  constexpr auto kTimeout = std::chrono::seconds(5);
+  constexpr size_t kCapacityPages = 16;
+
+  if (in_subprocess) {
+    // Hard process-level upper bound in case any wait or teardown hangs.
+    std::thread([] {
+      std::this_thread::sleep_for(std::chrono::seconds(30));
+      std::_Exit(10);
+    }).detach();
+  }
+
+  const size_t pages_per_slab =
+      PoolPayloadBudget::slab_size() / kVectorPageSize - 1;
+  const size_t slab_headers =
+      ((kCapacityPages + pages_per_slab - 1) / pages_per_slab) *
+      kVectorPageSize;
+  const size_t pool_bytes = kCapacityPages * kVectorPageSize + slab_headers;
 
   for (size_t round = 0; round < kRounds; ++round) {
-    init_pool(/*capacity_pages=*/16);
+    if (PoolPayloadBudget::get_instance().init(pool_bytes) != 0) {
+      return 1;
+    }
     auto state = std::make_shared<BlockingLoadState>();
     BlockingExternalCache cache(BlockingLoader{state},
                                 /*max_concurrent_loads=*/1);
@@ -2077,16 +2099,8 @@ TEST_F(BufferPoolTest, ExternalCacheSlotWakeupDoesNotStrandDistinctKeys) {
     const size_t key_b = kVectorPageSize + 1;
     const size_t key_c = kVectorPageSize + 2;
 
+    std::atomic<size_t> completed{0};
     std::shared_ptr<std::vector<char>> first_value;
-    std::thread first([&] { first_value = cache.acquire(key_a); });
-    const auto start_deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (state->load_calls.load(std::memory_order_acquire) == 0 &&
-           std::chrono::steady_clock::now() < start_deadline) {
-      std::this_thread::yield();
-    }
-    ASSERT_EQ(1u, state->load_calls.load(std::memory_order_acquire));
-
     std::vector<size_t> waiter_keys;
     waiter_keys.reserve(kTotalWaiters);
     for (size_t i = 0; i < kDuplicateWaiters; ++i) {
@@ -2095,40 +2109,98 @@ TEST_F(BufferPoolTest, ExternalCacheSlotWakeupDoesNotStrandDistinctKeys) {
     for (size_t i = 0; i < kDistinctWaiters; ++i) {
       waiter_keys.push_back(key_c);
     }
-
     std::vector<std::shared_ptr<std::vector<char>>> waiter_values(
         kTotalWaiters);
+
+    std::thread first;
     std::vector<std::thread> waiters;
     waiters.reserve(kTotalWaiters);
-    for (size_t i = 0; i < kTotalWaiters; ++i) {
-      waiters.emplace_back(
-          [&, i] { waiter_values[i] = cache.acquire(waiter_keys[i]); });
+
+    auto wait_for_completion = [&](size_t expected) {
+      const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+      while (completed.load(std::memory_order_acquire) != expected &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+      }
+      return completed.load(std::memory_order_acquire) == expected;
+    };
+    auto join_all = [&] {
+      if (first.joinable()) first.join();
+      for (auto &worker : waiters) {
+        if (worker.joinable()) worker.join();
+      }
+    };
+    // Ensure early returns unblock and join threads instead of calling
+    // std::terminate() on joinable std::thread destruction.
+    auto cleanup_threads = ScopeGuard::Make([&] {
+      state->finish.store(true, std::memory_order_release);
+      join_all();
+    });
+
+    first = std::thread([&] {
+      first_value = cache.acquire(key_a);
+      completed.fetch_add(1, std::memory_order_release);
+    });
+    const auto start_deadline = std::chrono::steady_clock::now() + kTimeout;
+    while (state->load_calls.load(std::memory_order_acquire) == 0 &&
+           std::chrono::steady_clock::now() < start_deadline) {
+      std::this_thread::yield();
+    }
+    if (state->load_calls.load(std::memory_order_acquire) != 1u) {
+      state->finish.store(true, std::memory_order_release);
+      if (in_subprocess && !wait_for_completion(1)) std::_Exit(2);
+      return 2;
     }
 
-    const auto wait_deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (size_t i = 0; i < kTotalWaiters; ++i) {
+      waiters.emplace_back([&, i] {
+        waiter_values[i] = cache.acquire(waiter_keys[i]);
+        completed.fetch_add(1, std::memory_order_release);
+      });
+    }
+
+    const auto wait_deadline = std::chrono::steady_clock::now() + kTimeout;
     while (ExternalCacheTestPeer::loader_slot_waiters(cache) != kTotalWaiters &&
            std::chrono::steady_clock::now() < wait_deadline) {
       std::this_thread::yield();
     }
-    ASSERT_EQ(kTotalWaiters, ExternalCacheTestPeer::loader_slot_waiters(cache));
-
-    state->finish.store(true, std::memory_order_release);
-    first.join();
-    for (auto &worker : waiters) {
-      worker.join();
+    if (ExternalCacheTestPeer::loader_slot_waiters(cache) != kTotalWaiters) {
+      state->finish.store(true, std::memory_order_release);
+      if (in_subprocess && !wait_for_completion(kTotalThreads)) std::_Exit(3);
+      return 3;
     }
 
-    EXPECT_EQ(3u, state->load_calls.load(std::memory_order_acquire));
-    EXPECT_EQ(1u, state->max_active_loads.load(std::memory_order_acquire));
-    EXPECT_EQ(0u, ExternalCacheTestPeer::loader_slot_waiters(cache));
-    ASSERT_NE(nullptr, first_value);
+    state->finish.store(true, std::memory_order_release);
+    if (!wait_for_completion(kTotalThreads)) {
+      if (in_subprocess) std::_Exit(4);
+      return 4;
+    }
+    join_all();
+
+    if (state->load_calls.load(std::memory_order_acquire) != 3u) return 5;
+    if (state->max_active_loads.load(std::memory_order_acquire) != 1u) return 6;
+    if (ExternalCacheTestPeer::loader_slot_waiters(cache) != 0u) return 7;
+    if (!first_value) return 8;
     cache.release(key_a);
     for (size_t i = 0; i < kTotalWaiters; ++i) {
-      ASSERT_NE(nullptr, waiter_values[i]);
+      if (!waiter_values[i]) return 9;
       cache.release(waiter_keys[i]);
     }
   }
+  return 0;
+}
+
+TEST_F(BufferPoolTest, ExternalCacheSlotWakeupDoesNotStrandDistinctKeys) {
+#if GTEST_HAS_DEATH_TEST && !defined(__ANDROID__) && \
+    (!defined(__APPLE__) || !TARGET_OS_IPHONE)
+  // Run in an isolated subprocess with bounded completion waits so a wakeup
+  // regression fails fast instead of hanging the entire test process.
+  ASSERT_EXIT(
+      std::_Exit(RunExternalCacheSlotWakeupScenario(/*in_subprocess=*/true)),
+      testing::ExitedWithCode(0), "");
+#else
+  EXPECT_EQ(0, RunExternalCacheSlotWakeupScenario(/*in_subprocess=*/false));
+#endif
 }
 
 TEST_F(BufferPoolTest, WaitingExternalLoadRechecksCapacityBeforeLoading) {
