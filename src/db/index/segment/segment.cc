@@ -331,7 +331,7 @@ class SegmentImpl : public Segment,
   Status insert_scalar_indexer(Doc &doc);
   Status insert_fts_indexer(Doc &doc);
   Status insert_vector_indexer(Doc &doc);
-  Status internal_insert(Doc &doc);
+  Status internal_insert(Doc &doc, uint64_t previous_id = INVALID_DOC_ID);
   Status internal_update(Doc &doc);
   Status internal_upsert(Doc &doc);
   Status internal_delete(const Doc &doc);
@@ -986,7 +986,7 @@ Status SegmentImpl::insert_vector_indexer(Doc &doc) {
   return Status::OK();
 }
 
-Status SegmentImpl::internal_insert(Doc &doc) {
+Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id) {
   uint64_t g_doc_id = doc_id_allocator_.fetch_add(1);
   doc.set_doc_id(g_doc_id);
 
@@ -999,6 +999,9 @@ Status SegmentImpl::internal_insert(Doc &doc) {
   // write idmap
   auto s = id_map_->upsert(doc.pk_ref(), g_doc_id);
   CHECK_RETURN_STATUS(s);
+  if (previous_id != INVALID_DOC_ID) {
+    delete_store_->mark_deleted(previous_id);
+  }
 
   // write forward
   s = memory_store_->insert(doc);
@@ -1028,18 +1031,14 @@ Status SegmentImpl::internal_insert(Doc &doc) {
 }
 
 Status SegmentImpl::internal_update(Doc &doc) {
-  delete_store_->mark_deleted(doc.doc_id());
-  return internal_insert(doc);
+  return internal_insert(doc, doc.doc_id());
 }
 
 Status SegmentImpl::internal_upsert(Doc &doc) {
-  uint64_t g_doc_id;
-  auto s = id_map_->get(doc.pk_ref(), &g_doc_id);
+  uint64_t previous_id;
+  auto s = id_map_->get(doc.pk_ref(), &previous_id);
   CHECK_RETURN_STATUS(s);
-  if (g_doc_id != INVALID_DOC_ID) {
-    delete_store_->mark_deleted(g_doc_id);
-  }
-  return internal_insert(doc);
+  return internal_insert(doc, previous_id);
 }
 
 Status SegmentImpl::internal_delete(const Doc &doc) {
@@ -1074,8 +1073,7 @@ Status SegmentImpl::update(Doc &doc, uint64_t previous_id) {
     auto s = id_map_->get(doc.pk_ref(), &previous_id);
     CHECK_RETURN_STATUS(s);
     if (previous_id == INVALID_DOC_ID) {
-      return Status::NotFound("update failed: doc_id[", doc.pk_ref(),
-                              "] not found in collection");
+      return Status::NotFound("doc with id '", doc.pk_ref(), "' not found");
     }
   }
 
@@ -5105,8 +5103,6 @@ Status SegmentImpl::append_wal(const Doc &doc) {
     auto s = fts_indexer_->prepare_write(doc);
     CHECK_RETURN_STATUS(s);
   }
-  // A checkpoint removes the full block's WAL. Log the next row in the new
-  // block before applying it or marking its predecessor deleted.
   if (doc.get_operator() != Operator::DELETE && ready_for_dump_block()) {
     auto s = flush_unsafe();
     CHECK_RETURN_STATUS(s);

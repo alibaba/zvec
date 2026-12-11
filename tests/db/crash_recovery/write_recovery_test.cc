@@ -190,15 +190,17 @@ static void UpsertDocs(Collection &collection, std::vector<Doc> docs) {
   }
 }
 
-static void FailUpsertsBeforeIdMapWrite(Collection &collection,
-                                        std::vector<Doc> docs) {
+static void FailWritesBeforeIdMapWrite(Collection &collection,
+                                       std::vector<Doc> docs,
+                                       Operator op = Operator::UPSERT) {
   auto manifest = VersionManager::Recovery(dir_path);
   ASSERT_TRUE(manifest.has_value()) << manifest.error().message();
   auto segment = (*manifest)->get_current_version().writing_segment_meta();
   auto path = FileHelper::MakeForwardBlockPath(
       dir_path, segment->id(), segment->writing_forward_block()->id());
   ASSERT_TRUE(std::filesystem::create_directory(path));
-  auto results = collection.upsert(docs);
+  auto results = op == Operator::UPDATE ? collection.update(docs)
+                                        : collection.upsert(docs);
   ASSERT_TRUE(results.has_value()) << results.error().message();
   ASSERT_EQ(results->size(), docs.size());
   for (const auto &status : *results) {
@@ -321,6 +323,29 @@ TEST_F(CrashRecoveryTest, ReplayedBlockRetainsItsRowIdRangeAfterFlush) {
   EXPECT_EQ(segment->writing_forward_block()->min_doc_id(), 3u);
 }
 
+TEST_F(CrashRecoveryTest, FailedReplacementsPreserveOldRowsAcrossClose) {
+  auto created =
+      Collection::CreateAndOpen(dir_path, MakeRecoverySchema(), options);
+  ASSERT_TRUE(created.has_value()) << created.error().message();
+  ASSERT_NO_FATAL_FAILURE(UpsertDocs(
+      **created,
+      {MakeRecoveryDoc("updated", 1), MakeRecoveryDoc("upserted", 2)}));
+  ASSERT_TRUE((*created)->flush().ok());
+
+  ASSERT_NO_FATAL_FAILURE(FailWritesBeforeIdMapWrite(
+      **created, {MakeRecoveryDoc("updated", 3)}, Operator::UPDATE));
+  ASSERT_NO_FATAL_FAILURE(FailWritesBeforeIdMapWrite(
+      **created, {MakeRecoveryDoc("upserted", 4)}, Operator::UPSERT));
+  const std::map<std::string, int32_t> expected{{"updated", 1},
+                                                {"upserted", 2}};
+  ExpectRecoveredRows(**created, expected);
+  ASSERT_TRUE((*created)->close().ok());
+
+  auto opened = Collection::Open(dir_path, options);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  ExpectRecoveredRows(**opened, expected);
+}
+
 TEST_F(CrashRecoveryTest, RetriedUpsertsHideEarlierWalVersions) {
   ASSERT_EXIT(
       {
@@ -331,7 +356,7 @@ TEST_F(CrashRecoveryTest, RetriedUpsertsHideEarlierWalVersions) {
             UpsertDocs(**created, {MakeRecoveryDoc("existing", 0)}));
         ASSERT_TRUE((*created)->flush().ok());
 
-        ASSERT_NO_FATAL_FAILURE(FailUpsertsBeforeIdMapWrite(
+        ASSERT_NO_FATAL_FAILURE(FailWritesBeforeIdMapWrite(
             **created,
             {MakeRecoveryDoc("fresh", 1), MakeRecoveryDoc("existing", 2)}));
 
@@ -353,7 +378,7 @@ TEST_F(CrashRecoveryTest, FilterDeleteRecoversAfterFlushingAFailedWrite) {
         auto created =
             Collection::CreateAndOpen(dir_path, MakeRecoverySchema(), options);
         ASSERT_TRUE(created.has_value()) << created.error().message();
-        ASSERT_NO_FATAL_FAILURE(FailUpsertsBeforeIdMapWrite(
+        ASSERT_NO_FATAL_FAILURE(FailWritesBeforeIdMapWrite(
             **created, {MakeRecoveryDoc("failed", 0)}));
         auto status = (*created)->flush();
         ASSERT_TRUE(status.ok()) << status.message();
