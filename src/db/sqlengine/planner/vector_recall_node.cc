@@ -14,7 +14,9 @@
 
 #include "db/sqlengine/planner/vector_recall_node.h"
 #include <cstdint>
+#include <exception>
 #include <memory>
+#include <new>
 #include <string>
 #include <arrow/array/builder_binary.h>
 #include <arrow/result.h>
@@ -28,23 +30,29 @@
 #include "db/index/column/vector_column/vector_column_params.h"
 #include "db/sqlengine/common/util.h"
 #include "db/sqlengine/planner/ops/fetch_vector_op.h"
+#include "db/sqlengine/planner/rank_batch.h"
 
 namespace zvec::sqlengine {
 
 VectorRecallNode::VectorRecallNode(Segment::Ptr segment,
                                    QueryInfo::Ptr query_info,
                                    DocFilter::Ptr doc_filter, int batch_size,
-                                   bool single_stage_search)
+                                   bool single_stage_search, bool rank_only)
     : segment_(std::move(segment)),
       query_info_(std::move(query_info)),
       doc_filter_(doc_filter),
       batch_size_(batch_size),
+      rank_only_(rank_only),
       // need fetch filter fields if single stage search, otherwise only fetch
       // selectd scalar fields, as forward filter is already performed and order
       // by only support vector score
       fetched_columns_(single_stage_search
                            ? query_info_->get_all_fetched_scalar_field_names()
                            : query_info_->get_selected_scalar_field_names()) {
+  if (rank_only_) {
+    schema_ = MakeRankBatchSchema();
+    return;
+  }
   auto table = segment_->fetch(fetched_columns_, std::vector<int>{});
   schema_ = table->schema();
   schema_ = Util::append_field(*schema_, FIELD_SCORE, arrow::float32());
@@ -65,37 +73,54 @@ VectorRecallNode::VectorRecallNode(Segment::Ptr segment,
 }
 
 arrow::AsyncGenerator<std::optional<cp::ExecBatch>> VectorRecallNode::gen() {
+  using Batch = std::optional<cp::ExecBatch>;
   auto state_ptr = std::make_shared<State>(shared_from_this());
-  return [state_ptr = std::move(state_ptr)]() mutable
-         -> arrow::Future<std::optional<cp::ExecBatch>> {
-    auto &state = *state_ptr;
-    if (!state.iter_) {
-      auto vector_ret = state.self_->prepare();
-      if (!vector_ret) {
-        return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-            arrow::Status::ExecutionError("prepare vector failed:",
-                                          vector_ret.error().c_str()));
+  auto oom_fallback = arrow::Future<Batch>::MakeFinished(
+      arrow::Status::OutOfMemory("Vector recall allocation failed"));
+  auto exec_fallback = arrow::Future<Batch>::MakeFinished(
+      arrow::Status::ExecutionError("Vector recall execution failed"));
+  return [state_ptr = std::move(state_ptr),
+          oom_fallback = std::move(oom_fallback),
+          exec_fallback =
+              std::move(exec_fallback)]() mutable -> arrow::Future<Batch> {
+    try {
+      auto &state = *state_ptr;
+      if (!state.iter_) {
+        auto vector_ret = state.self_->prepare();
+        if (!vector_ret) {
+          return arrow::Future<Batch>::MakeFinished(
+              arrow::Status::ExecutionError("prepare vector failed:",
+                                            vector_ret.error().c_str()));
+        }
+        state.vector_result_ = vector_ret.value();
+        state.iter_ = state.vector_result_->create_iterator();
       }
-      state.vector_result_ = vector_ret.value();
-      state.iter_ = state.vector_result_->create_iterator();
-    }
 
-    // check if there is any data
-    if (!state.iter_->valid()) {
-      // return empty optional to indicate end
-      return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-          std::nullopt);
-    }
+      // check if there is any data
+      if (!state.iter_->valid()) {
+        // return empty optional to indicate end
+        return arrow::Future<Batch>::MakeFinished(std::nullopt);
+      }
 
-    auto record_batch = state.collect_batch();
-    if (!record_batch.ok()) {
-      return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-          arrow::Status::ExecutionError("collect batch failed:",
-                                        record_batch.status().ToString()));
+      auto record_batch = state.collect_batch();
+      if (!record_batch.ok()) {
+        return arrow::Future<Batch>::MakeFinished(arrow::Status::ExecutionError(
+            "collect batch failed:", record_batch.status().ToString()));
+      }
+      cp::ExecBatch exec_batch(*record_batch.ValueOrDie());
+      return arrow::Future<Batch>::MakeFinished(std::move(exec_batch));
+    } catch (const std::bad_alloc &) {
+      return oom_fallback;
+    } catch (const std::exception &error) {
+      try {
+        return arrow::Future<Batch>::MakeFinished(
+            arrow::Status::ExecutionError(error.what()));
+      } catch (...) {
+        return oom_fallback;
+      }
+    } catch (...) {
+      return exec_fallback;
     }
-    cp::ExecBatch exec_batch(*record_batch.ValueOrDie());
-    return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
-        std::move(exec_batch));
   };
 }
 
@@ -215,6 +240,19 @@ Result<IndexResults::Ptr> VectorRecallNode::prepare() {
 
 arrow::Result<std::shared_ptr<arrow::RecordBatch>>
 VectorRecallNode::State::collect_batch() {
+  if (self_->rank_only_) {
+    const size_t remaining = vector_result_->count() > rank_offset_
+                                 ? vector_result_->count() - rank_offset_
+                                 : 0;
+    const size_t max_rows =
+        remaining > 0
+            ? std::min(static_cast<size_t>(self_->batch_size_), remaining)
+            : static_cast<size_t>(self_->batch_size_);
+    auto batch = MakeRankBatch(*iter_, max_rows, self_->schema_,
+                               arrow::default_memory_pool());
+    if (batch.ok()) rank_offset_ += (*batch)->num_rows();
+    return batch;
+  }
   // collect a batch
   std::vector<int> indices;
   indices.reserve(self_->batch_size_);
