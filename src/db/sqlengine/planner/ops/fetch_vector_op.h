@@ -18,6 +18,7 @@
 #include <zvec/db/status.h>
 #include "db/index/column/vector_column/combined_vector_column_indexer.h"
 #include "db/index/segment/segment.h"
+#include "db/sqlengine/analyzer/query_info.h"
 
 namespace zvec::sqlengine {
 
@@ -58,6 +59,13 @@ class FetchVectorOp {
   static Result<std::shared_ptr<arrow::Array>> fetch_sparse_vector(
       const Segment &segment, const std::string &vector_name,
       const std::vector<int> &rows);
+
+  static std::shared_ptr<arrow::Schema> append_vector_schema(
+      const QueryInfo &query_info, std::shared_ptr<arrow::Schema> schema);
+
+  static arrow::Status append_vector_columns(
+      const Segment &segment, const QueryInfo &query_info,
+      const std::vector<int> &rows, std::shared_ptr<arrow::RecordBatch> *batch);
 
   static arrow::Status register_op();
 
