@@ -350,28 +350,110 @@ TEST_F(MultiSegmentSchemaTest, FtsQueryAcrossSealedAndWritingSegments) {
   auto col = open_sealed_plus_writing_collection();
   ASSERT_NE(col, nullptr);
 
-  for (const auto &output_fields :
-       std::vector<std::optional<std::vector<std::string>>>{
-           std::vector<std::string>{"pid"},
-           std::vector<std::string>{"pid", "dataTime"},
-           std::vector<std::string>{},
-       }) {
-    SearchQuery q;
-    q.topk_ = 30;
-    q.filter_ = "dataTime >= 1000";
-    q.output_fields_ = output_fields;
-    q.target_.field_name_ = "content";
-    FtsClause fts;
-    fts.query_string_ = "alpha";
-    q.target_.clause_ = fts;
+  for (bool include_vector : {false, true}) {
+    for (const auto &output_fields :
+         std::vector<std::optional<std::vector<std::string>>>{
+             std::vector<std::string>{"pid"},
+             std::vector<std::string>{"pid", "dataTime"},
+             std::vector<std::string>{},
+             std::nullopt,
+         }) {
+      SearchQuery q;
+      q.topk_ = 30;
+      q.filter_ = "dataTime >= 1000";
+      q.output_fields_ = output_fields;
+      q.include_vector_ = include_vector;
+      q.target_.field_name_ = "content";
+      FtsClause fts;
+      fts.query_string_ = "alpha";
+      q.target_.clause_ = fts;
 
-    auto res = col->query(q);
-    ASSERT_TRUE(res.has_value()) << res.error().c_str();
-    ASSERT_EQ(res->size(), 30u);
-    for (size_t i = 1; i < res->size(); ++i) {
-      EXPECT_GE((*res)[i - 1]->score(), (*res)[i]->score());
+      auto res = col->query(q);
+      ASSERT_TRUE(res.has_value()) << res.error().c_str();
+      ASSERT_EQ(res->size(), 30u);
+      for (size_t i = 0; i < res->size(); ++i) {
+        if (i > 0) {
+          EXPECT_GE((*res)[i - 1]->score(), (*res)[i]->score());
+        }
+        if (include_vector) {
+          auto vec = (*res)[i]->get<std::vector<float>>("vec");
+          ASSERT_TRUE(vec.has_value());
+          EXPECT_EQ(vec->size(), 4u);
+        }
+      }
     }
   }
+}
+
+TEST_F(MultiSegmentSchemaTest,
+       FtsQueryIncludeVectorSingleSegmentDenseAndSparse) {
+  CollectionSchema schema("fts_include_vec_test");
+  schema.add_field(std::make_shared<FieldSchema>(
+      "content", DataType::STRING, false,
+      std::make_shared<FtsIndexParams>(
+          "whitespace", std::vector<std::string>{"lowercase"}, "")));
+  schema.add_field(std::make_shared<FieldSchema>(
+      "vec", DataType::VECTOR_FP32, 4, false,
+      std::make_shared<FlatIndexParams>(MetricType::L2)));
+  schema.add_field(std::make_shared<FieldSchema>(
+      "sparse", DataType::SPARSE_VECTOR_FP32, 0, false,
+      std::make_shared<FlatIndexParams>(MetricType::IP)));
+
+  CollectionOptions opts;
+  opts.read_only_ = false;
+  opts.enable_mmap_ = true;
+  auto created = Collection::CreateAndOpen(path_, schema, opts);
+  ASSERT_TRUE(created.has_value()) << created.error().c_str();
+  auto col = created.value();
+
+  std::vector<Doc> docs;
+  {
+    Doc d0;
+    d0.set_pk("d0");
+    d0.set<std::string>("content", "hello world");
+    d0.set<std::vector<float>>("vec", {1.5f, 2.5f, 3.5f, 4.5f});
+    d0.set("sparse", std::make_pair(std::vector<uint32_t>{1, 7},
+                                    std::vector<float>{0.25f, 0.75f}));
+    docs.push_back(std::move(d0));
+
+    Doc d1;
+    d1.set_pk("d1");
+    d1.set<std::string>("content", "hello hello");
+    d1.set<std::vector<float>>("vec", {5.0f, 6.0f, 7.0f, 8.0f});
+    d1.set("sparse",
+           std::make_pair(std::vector<uint32_t>{}, std::vector<float>{}));
+    docs.push_back(std::move(d1));
+  }
+  ASSERT_TRUE(col->insert(docs).has_value());
+
+  SearchQuery q;
+  q.topk_ = 10;
+  q.include_vector_ = true;
+  q.target_.field_name_ = "content";
+  FtsClause fts;
+  fts.query_string_ = "hello";
+  q.target_.clause_ = fts;
+
+  auto res = col->query(q);
+  ASSERT_TRUE(res.has_value()) << res.error().c_str();
+  ASSERT_EQ(res->size(), 2u);
+  EXPECT_EQ((*res)[0]->pk(), "d1");
+  EXPECT_EQ((*res)[0]->get<std::vector<float>>("vec").value(),
+            (std::vector<float>{5.0f, 6.0f, 7.0f, 8.0f}));
+  EXPECT_FALSE(
+      ((*res)[0]
+           ->get<std::pair<std::vector<uint32_t>, std::vector<float>>>("sparse")
+           .has_value()));
+
+  EXPECT_EQ((*res)[1]->pk(), "d0");
+  EXPECT_EQ((*res)[1]->get<std::vector<float>>("vec").value(),
+            (std::vector<float>{1.5f, 2.5f, 3.5f, 4.5f}));
+  auto sp =
+      (*res)[1]->get<std::pair<std::vector<uint32_t>, std::vector<float>>>(
+          "sparse");
+  ASSERT_TRUE(sp.has_value());
+  EXPECT_EQ(sp->first, (std::vector<uint32_t>{1, 7}));
+  EXPECT_EQ(sp->second, (std::vector<float>{0.25f, 0.75f}));
 }
 
 TEST_F(MultiSegmentSchemaTest, ScalarOnlyQueryAcrossSealedAndWritingSegments) {

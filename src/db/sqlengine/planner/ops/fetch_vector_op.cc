@@ -125,6 +125,46 @@ Result<std::shared_ptr<arrow::Array>> FetchVectorOp::fetch_sparse_vector(
   return fetch_sparse_vector_helper(indexer.get(), rows.begin(), rows.end());
 }
 
+std::shared_ptr<arrow::Schema> FetchVectorOp::append_vector_schema(
+    const QueryInfo &query_info, std::shared_ptr<arrow::Schema> schema) {
+  if (!query_info.is_include_vector()) {
+    return schema;
+  }
+  for (const auto &field : query_info.selected_vector_fields()) {
+    if (field.field_schema_ptr->is_dense_vector()) {
+      schema = Util::append_field(*schema, field.field_name, arrow::binary());
+    } else {
+      schema =
+          Util::append_field(*schema, field.field_name, Util::sparse_type());
+    }
+  }
+  return schema;
+}
+
+arrow::Status FetchVectorOp::append_vector_columns(
+    const Segment &segment, const QueryInfo &query_info,
+    const std::vector<int> &rows, std::shared_ptr<arrow::RecordBatch> *batch) {
+  if (!query_info.is_include_vector()) {
+    return arrow::Status::OK();
+  }
+  for (const auto &field : query_info.selected_vector_fields()) {
+    Result<std::shared_ptr<arrow::Array>> array_res;
+    if (field.field_schema_ptr->is_dense_vector()) {
+      array_res = fetch_dense_vector(segment, field.field_name, rows);
+    } else {
+      array_res = fetch_sparse_vector(segment, field.field_name, rows);
+    }
+    if (!array_res) {
+      return arrow::Status::ExecutionError("fetch vector failed:",
+                                           array_res.error().c_str());
+    }
+    ARROW_ASSIGN_OR_RAISE(
+        *batch, (*batch)->AddColumn((*batch)->num_columns(), field.field_name,
+                                    std::move(array_res.value())));
+  }
+  return arrow::Status::OK();
+}
+
 std::unique_ptr<cp::FunctionOptions> FetchVectorOp::FunctionOptionsType::Copy(
     const cp::FunctionOptions &) const {
   return std::make_unique<FetchVectorFunctionOptions>();

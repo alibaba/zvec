@@ -206,8 +206,7 @@ Result<QueryInfo::Ptr> QueryAnalyzer::create_queryinfo_from_sqlinfo(
         Status::InternalError("create querynode from node failed: ", err));
   }
 
-  // set select element info (deduplicate after expanding '*', keeping first
-  // occurrence so scan, recall nodes, and result conversion share unique names)
+  // set select element info
   std::unordered_set<std::string> seen_select_fields;
   for (const auto &select_elem_info : select_info->selected_elems()) {
     if (select_elem_info->is_empty()) {
