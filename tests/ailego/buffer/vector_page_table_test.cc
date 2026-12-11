@@ -160,6 +160,12 @@ struct ExternalCacheTestPeer {
     std::unique_lock<std::shared_mutex> lock(cache.mutex_);
     return cache.finish_waiting(key, state, lock);
   }
+
+  template <typename Cache>
+  static size_t loader_slot_waiters(Cache &cache) {
+    std::shared_lock<std::shared_mutex> lock(cache.mutex_);
+    return cache.loader_slot_waiters_;
+  }
 };
 
 }  // namespace zvec::ailego
@@ -2053,6 +2059,75 @@ TEST_F(BufferPoolTest, DistinctExternalCacheLoadsRespectInflightLimit) {
   for (size_t i = 0; i < kThreadCount; ++i) {
     ASSERT_NE(nullptr, values[i]);
     cache.release(keys[i]);
+  }
+}
+
+TEST_F(BufferPoolTest, ExternalCacheSlotWakeupDoesNotStrandDistinctKeys) {
+  constexpr size_t kRounds = 8;
+  constexpr size_t kDuplicateWaiters = 12;
+  constexpr size_t kDistinctWaiters = 4;
+  constexpr size_t kTotalWaiters = kDuplicateWaiters + kDistinctWaiters;
+
+  for (size_t round = 0; round < kRounds; ++round) {
+    init_pool(/*capacity_pages=*/16);
+    auto state = std::make_shared<BlockingLoadState>();
+    BlockingExternalCache cache(BlockingLoader{state},
+                                /*max_concurrent_loads=*/1);
+    const size_t key_a = kVectorPageSize;
+    const size_t key_b = kVectorPageSize + 1;
+    const size_t key_c = kVectorPageSize + 2;
+
+    std::shared_ptr<std::vector<char>> first_value;
+    std::thread first([&] { first_value = cache.acquire(key_a); });
+    const auto start_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (state->load_calls.load(std::memory_order_acquire) == 0 &&
+           std::chrono::steady_clock::now() < start_deadline) {
+      std::this_thread::yield();
+    }
+    ASSERT_EQ(1u, state->load_calls.load(std::memory_order_acquire));
+
+    std::vector<size_t> waiter_keys;
+    waiter_keys.reserve(kTotalWaiters);
+    for (size_t i = 0; i < kDuplicateWaiters; ++i) {
+      waiter_keys.push_back(key_b);
+    }
+    for (size_t i = 0; i < kDistinctWaiters; ++i) {
+      waiter_keys.push_back(key_c);
+    }
+
+    std::vector<std::shared_ptr<std::vector<char>>> waiter_values(
+        kTotalWaiters);
+    std::vector<std::thread> waiters;
+    waiters.reserve(kTotalWaiters);
+    for (size_t i = 0; i < kTotalWaiters; ++i) {
+      waiters.emplace_back(
+          [&, i] { waiter_values[i] = cache.acquire(waiter_keys[i]); });
+    }
+
+    const auto wait_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (ExternalCacheTestPeer::loader_slot_waiters(cache) != kTotalWaiters &&
+           std::chrono::steady_clock::now() < wait_deadline) {
+      std::this_thread::yield();
+    }
+    ASSERT_EQ(kTotalWaiters, ExternalCacheTestPeer::loader_slot_waiters(cache));
+
+    state->finish.store(true, std::memory_order_release);
+    first.join();
+    for (auto &worker : waiters) {
+      worker.join();
+    }
+
+    EXPECT_EQ(3u, state->load_calls.load(std::memory_order_acquire));
+    EXPECT_EQ(1u, state->max_active_loads.load(std::memory_order_acquire));
+    EXPECT_EQ(0u, ExternalCacheTestPeer::loader_slot_waiters(cache));
+    ASSERT_NE(nullptr, first_value);
+    cache.release(key_a);
+    for (size_t i = 0; i < kTotalWaiters; ++i) {
+      ASSERT_NE(nullptr, waiter_values[i]);
+      cache.release(waiter_keys[i]);
+    }
   }
 }
 

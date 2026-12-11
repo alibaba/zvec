@@ -190,7 +190,14 @@ class ExternalCache : public EvictableBlockOwner {
           continue;
         }
       }
-      loader_slot_cv_.wait(lock);
+      ++loader_slot_waiters_;
+      try {
+        loader_slot_cv_.wait(lock);
+      } catch (...) {
+        --loader_slot_waiters_;
+        throw;
+      }
+      --loader_slot_waiters_;
     }
 
     iter->second.loading = true;
@@ -242,9 +249,12 @@ class ExternalCache : public EvictableBlockOwner {
       if (active_loads_ != 0) {
         --active_loads_;
       }
+      const bool wake_slot_waiters = loader_slot_waiters_ != 0;
       lock.unlock();
       claimed_load_state->cv.notify_all();
-      loader_slot_cv_.notify_one();
+      if (wake_slot_waiters) {
+        loader_slot_cv_.notify_all();
+      }
       return Value{};
     }
     Entry &entry = iter->second;
@@ -287,9 +297,15 @@ class ExternalCache : public EvictableBlockOwner {
     // owns claimed_load_state through notification, even without waiters.
     if (claimed_load_state->waiters == 0) entry.load_state.reset();
     --active_loads_;
+    const bool wake_slot_waiters = loader_slot_waiters_ != 0;
     lock.unlock();
     claimed_load_state->cv.notify_all();
-    loader_slot_cv_.notify_one();
+    // Waiters on loader_slot_cv_ may target different keys: a woken thread
+    // whose key is already cached or loading exits without consuming a slot.
+    // Broadcast so distinct-key waiters are never stranded at active_loads_=0.
+    if (wake_slot_waiters) {
+      loader_slot_cv_.notify_all();
+    }
     return value;
   }
 
@@ -693,8 +709,11 @@ class ExternalCache : public EvictableBlockOwner {
       if (active_loads_ != 0) {
         --active_loads_;
       }
+      const bool wake_slot_waiters = loader_slot_waiters_ != 0;
       lock.unlock();
-      loader_slot_cv_.notify_one();
+      if (wake_slot_waiters) {
+        loader_slot_cv_.notify_all();
+      }
       return;
     }
     finish_loading_locked(iter, lock, std::move(failure));
@@ -719,9 +738,12 @@ class ExternalCache : public EvictableBlockOwner {
       table_.erase(iter);
       release_empty_buckets();
     }
+    const bool wake_slot_waiters = loader_slot_waiters_ != 0;
     lock.unlock();
     load_state->cv.notify_all();
-    loader_slot_cv_.notify_one();
+    if (wake_slot_waiters) {
+      loader_slot_cv_.notify_all();
+    }
   }
 
   void clear_noexcept(Payload &payload) noexcept {
@@ -760,6 +782,7 @@ class ExternalCache : public EvictableBlockOwner {
       owner_keys_;
   eviction_key_t next_owner_key_{1};
   size_t active_loads_{0};
+  size_t loader_slot_waiters_{0};
   const size_t max_concurrent_loads_;
   Mutex mutex_;
   std::condition_variable_any loader_slot_cv_;
