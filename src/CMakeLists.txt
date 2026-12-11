@@ -538,3 +538,72 @@ install(
     FILES "${zvec_merged_archive_ARCHIVE}"
     DESTINATION "${CMAKE_INSTALL_LIBDIR}"
 )
+
+# ---------------------------------------------------------------------------
+# Static-link check: consume the merged archive the way an installer would
+# ---------------------------------------------------------------------------
+# The prebuilt checks ask the merged libzvec.a whether every engine symbol it
+# references is one it defines.  That is a symbol audit, not a link: it cannot
+# see a member ordering the linker rejects, a duplicate the archiver kept, or a
+# factory whose registration object never made it in.  This target closes that
+# gap by actually linking and running a consumer against the archive *file*, so
+# the components are not on the link line and cannot quietly supply an object
+# the merge dropped.  Opt-in and desktop-only: mobile already links
+# zvec::static, and the archives are not part of the released package.
+option(ZVEC_STATIC_LINK_CHECK
+    "Link and run a consumer against the merged libzvec.a (CI only)" OFF)
+
+if(ZVEC_STATIC_LINK_CHECK AND NOT (ANDROID OR IOS))
+    set(ZVEC_STATIC_CHECK_COMPONENTS zvec zvec_core zvec_ailego zvec_turbo)
+
+    # zvec does not install its third-party dependencies, so a static consumer
+    # still has to bring them.  Derive them from the components' own link lists
+    # -- the same way zvec_add_all_in_one_shared does for MSVC -- and drop the
+    # components themselves, which is what keeps this check honest.
+    set(ZVEC_STATIC_CHECK_DEPS)
+    foreach(ZVEC_STATIC_CHECK_COMPONENT ${ZVEC_STATIC_CHECK_COMPONENTS})
+        get_target_property(ZVEC_STATIC_CHECK_COMPONENT_DEPS
+            ${ZVEC_STATIC_CHECK_COMPONENT} LINK_LIBRARIES)
+        if(NOT ZVEC_STATIC_CHECK_COMPONENT_DEPS)
+            continue()
+        endif()
+        foreach(ZVEC_STATIC_CHECK_DEP ${ZVEC_STATIC_CHECK_COMPONENT_DEPS})
+            if(NOT ZVEC_STATIC_CHECK_DEP IN_LIST ZVEC_STATIC_CHECK_COMPONENTS)
+                list(APPEND ZVEC_STATIC_CHECK_DEPS ${ZVEC_STATIC_CHECK_DEP})
+            endif()
+        endforeach()
+    endforeach()
+    list(APPEND ZVEC_STATIC_CHECK_DEPS Threads::Threads ${CMAKE_DL_LIBS})
+    list(REMOVE_DUPLICATES ZVEC_STATIC_CHECK_DEPS)
+
+    # The SDK smoke program: published headers only, and it exercises Chinese
+    # FTS, so a lost self-registration fails at runtime rather than passing.
+    add_executable(zvec_static_link_check
+        "${PROJECT_ROOT_DIR}/.github/cmake/sdk-smoke/smoke.cc")
+    target_compile_features(zvec_static_link_check PRIVATE cxx_std_17)
+    target_include_directories(zvec_static_link_check PRIVATE
+        "${PROJECT_BINARY_DIR}/src/generated"
+        "${PROJECT_SOURCE_DIR}/src/include")
+
+    # Force-load the merged archive, per platform, exactly as
+    # db_test_force_load_core() in tests/db/CMakeLists.txt force-loads
+    # zvec_core: as a *link option* naming the file, not as an entry in
+    # target_link_libraries(), which would let CMake emit a second transitive
+    # occurrence of the same archive.  Without force-loading, the linker drops
+    # every member nothing references -- which is each factory that registers
+    # itself from a static initializer -- and the consumer would fail at
+    # runtime instead of at link time.
+    if(MSVC)
+        target_link_options(zvec_static_link_check PRIVATE
+            "/WHOLEARCHIVE:${zvec_merged_archive_ARCHIVE}")
+    elseif(APPLE)
+        target_link_options(zvec_static_link_check PRIVATE
+            "-Wl,-force_load,${zvec_merged_archive_ARCHIVE}")
+    else()
+        target_link_options(zvec_static_link_check PRIVATE
+            "-Wl,--whole-archive,${zvec_merged_archive_ARCHIVE},--no-whole-archive")
+    endif()
+    target_link_libraries(zvec_static_link_check PRIVATE
+        ${ZVEC_STATIC_CHECK_DEPS})
+    add_dependencies(zvec_static_link_check zvec_merged_archive)
+endif()

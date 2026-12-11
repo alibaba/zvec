@@ -178,6 +178,7 @@ jobs:
             -DBUILD_ZVEC_CORE_SHARED=ON \
             -DBUILD_ZVEC_AILEGO_SHARED=ON \
             -DENABLE_WERROR=OFF \
+            -DZVEC_STATIC_LINK_CHECK=ON \
             $ZVEC_PLATFORM_ARGS \
             $ZVEC_VERSION_DEFINE
 
@@ -364,6 +365,33 @@ jobs:
               exit 1
             fi
           done
+
+      - name: Link and run a consumer of the merged archive
+        shell: bash
+        run: |
+          # The step above audits which symbols the merged archive defines; only
+          # an actual link shows whether a consumer can use it.  It catches what
+          # a symbol audit cannot: a member the merge dropped, an ordering the
+          # linker rejects, or a factory whose self-registration object never
+          # made it in.  ZVEC_STATIC_LINK_CHECK links the archive *file* rather
+          # than the component targets, so no component can quietly supply an
+          # object the merge lost.
+          cmake --build build --target zvec_static_link_check --parallel 2
+          # Only one of these two names exists per platform, so select it rather
+          # than globbing: a missing operand is what turned `ls` into a silent
+          # pipefail abort in the checks above.
+          STATIC_CHECK="build/bin/zvec_static_link_check"
+          if [ ! -x "$STATIC_CHECK" ]; then
+            STATIC_CHECK="build/bin/zvec_static_link_check.exe"
+          fi
+          if [ ! -f "$STATIC_CHECK" ]; then
+            echo "::error::zvec_static_link_check was not built"
+            exit 1
+          fi
+          # Empty ZVEC_JIEBA_DICT_DIR selects the embedded default dictionary, as
+          # the staged-package smoke test does, so Chinese FTS exercises the
+          # statically registered analyzers instead of a source-tree path.
+          ZVEC_JIEBA_DICT_DIR= "$STATIC_CHECK"
 
       - name: Smoke-test staged SDK
         shell: bash
