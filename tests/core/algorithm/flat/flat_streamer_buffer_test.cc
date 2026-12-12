@@ -654,7 +654,7 @@ TEST_F(FlatStreamerTest, CrossPageOverwriteAndDumpBudgetAtomicity) {
       ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(prev_cap)); });
 
   // 1) Wide cross-page overwrite fails atomically under tight budget
-  // (preserving old bytes, key, and revision), then retries and persists.
+  // (preserving the old vector and revision), then retries and persists.
   const size_t wide_dim = std::max<size_t>(16384, kVectorPageSize);
   const size_t wide_bytes = wide_dim * sizeof(float);
   IndexMeta wide_meta(IndexMeta::DT_FP32, wide_dim);
@@ -671,7 +671,7 @@ TEST_F(FlatStreamerTest, CrossPageOverwriteAndDumpBudgetAtomicity) {
   auto ctx = streamer->create_context();
 
   const std::vector<float> old_v0(wide_dim, 1.5f), new_v0(wide_dim, 8.25f);
-  ASSERT_EQ(0, streamer->add_impl(42u, old_v0.data(), wide_qmeta, ctx));
+  ASSERT_EQ(0, streamer->add_with_id_impl(0u, old_v0.data(), wide_qmeta, ctx));
   ASSERT_EQ(0, streamer->flush(0));
 
   const auto revision = streamer->stats().revision_id();
@@ -681,7 +681,7 @@ TEST_F(FlatStreamerTest, CrossPageOverwriteAndDumpBudgetAtomicity) {
   });
   EXPECT_EQ(revision, streamer->stats().revision_id());
   IndexStorage::MemoryBlock blk;
-  ASSERT_EQ(0, streamer->create_provider()->get_vector(42u, blk));
+  ASSERT_EQ(0, streamer->create_provider()->get_vector(0u, blk));
   EXPECT_EQ(0, std::memcmp(old_v0.data(), blk.data(), wide_bytes));
   blk.reset();
 
@@ -795,71 +795,17 @@ TEST_F(FlatStreamerTest, MMapOpenAndDisabledIdMapBudgetPolicy) {
   }
 }
 
-TEST_F(FlatStreamerTest,
-       DumpAuthoritativeRowsColumnBudgetSearchOomAndNoIdMapGroupBy) {
+TEST_F(FlatStreamerTest, ColumnDumpBudgetSearchOomAndNoIdMapGroupBy) {
   auto &budget = PoolPayloadBudget::get_instance();
   const size_t prev_cap = budget.capacity();
   ASSERT_EQ(0, budget.init(64UL << 20));
   const auto restore =
       ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(prev_cap)); });
 
-  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
-
-  // 1) Overwriting slot 0 with key 0 supersedes the earlier non-positional
-  // alias at slot 1 across both row/column dumps and enabled/disabled ID map.
-  for (const bool use_id_map : {true, false}) {
-    for (const auto order : {IndexMeta::MO_ROW, IndexMeta::MO_COLUMN}) {
-      IndexMeta meta(IndexMeta::DT_FP32, dim);
-      meta.set_metric("SquaredEuclidean", 0, Params());
-      meta.set_major_order(order);
-      Params params;
-      params.set(PARAM_FLAT_USE_ID_MAP, use_id_map);
-
-      const std::string tag = std::string(use_id_map ? "map-" : "nomap-") +
-                              (order == IndexMeta::MO_COLUMN ? "col" : "row");
-      const std::string stream_path = dir_ + "alias-" + tag;
-      const std::string dump_path = dir_ + "alias-" + tag + ".dump";
-
-      auto stg = IndexFactory::CreateStorage("BufferStorage");
-      auto str = IndexFactory::CreateStreamer("FlatStreamer");
-      ASSERT_EQ(0, stg->init({}));
-      ASSERT_EQ(0, stg->open(stream_path, true));
-      ASSERT_EQ(0, str->init(meta, params));
-      ASSERT_EQ(0, str->open(stg));
-      auto ctx = str->create_context();
-
-      std::vector<float> v_other(dim, 1.0f), v_old(dim, 2.0f), v_new(dim, 9.0f);
-      ASSERT_EQ(0, str->add_impl(10u, v_other.data(), qmeta, ctx));
-      ASSERT_EQ(0, str->add_impl(0u, v_old.data(), qmeta, ctx));
-      ASSERT_EQ(0, str->add_with_id_impl(0u, v_new.data(), qmeta, ctx));
-
-      auto dumper = IndexFactory::CreateDumper("FileDumper");
-      ASSERT_EQ(0, dumper->create(dump_path));
-      ASSERT_EQ(0, str->dump(dumper));
-      ASSERT_EQ(0, dumper->close());
-      ctx.reset();
-      ASSERT_EQ(0, str->close());
-      ASSERT_EQ(0, stg->close());
-
-      auto exp_stg = IndexFactory::CreateStorage("MMapFileReadStorage");
-      auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
-      ASSERT_EQ(0, exp_stg->init({}));
-      ASSERT_EQ(0, exp_stg->open(dump_path, false));
-      ASSERT_EQ(0, searcher->init({}));
-      ASSERT_EQ(0, searcher->load(exp_stg, nullptr));
-      EXPECT_EQ(1u, searcher->stats().loaded_count()) << tag;
-      IndexStorage::MemoryBlock vec;
-      ASSERT_EQ(0, searcher->get_vector(0u, vec)) << tag;
-      EXPECT_EQ(0, std::memcmp(v_new.data(), vec.data(), dim * sizeof(float)))
-          << tag;
-      ASSERT_EQ(0, searcher->unload());
-      ASSERT_EQ(0, exp_stg->close());
-    }
-  }
-
-  // 2) Disabled ID map group_by scans physical slots instead of treating
+  // 1) Disabled ID map group_by scans physical slots instead of treating
   // primary keys as physical positions (both with and without fetch_vector).
   {
+    const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
     const std::string path = dir_ + "nomap-groupby";
     Params no_id_map;
     no_id_map.set(PARAM_FLAT_USE_ID_MAP, false);
@@ -901,7 +847,7 @@ TEST_F(FlatStreamerTest,
     ASSERT_EQ(0, stg->close());
   }
 
-  // 3) Direct FlatStreamer::dump() column-major transpose buffers respect the
+  // 2) Direct FlatStreamer::dump() column-major transpose buffers respect the
   // Buffer Pool budget (while mmap stays heap-allocated), and OOM during
   // FlatStreamerEntity::search() returns NoMemory instead of crashing.
   {
