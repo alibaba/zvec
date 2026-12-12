@@ -2916,6 +2916,16 @@ zvec_collection_options_set_max_buffer_size(zvec_collection_options_t *options,
 ZVEC_EXPORT size_t ZVEC_CALL zvec_collection_options_get_max_buffer_size(
     const zvec_collection_options_t *options);
 
+/** Set the periodic WAL sync interval in milliseconds (default 1000, zero
+ * disables it). */
+ZVEC_EXPORT zvec_error_code_t ZVEC_CALL
+zvec_collection_options_set_wal_sync_interval_ms(
+    zvec_collection_options_t *options, uint32_t interval_ms);
+
+/** Get the periodic WAL sync interval in milliseconds. */
+ZVEC_EXPORT uint32_t ZVEC_CALL zvec_collection_options_get_wal_sync_interval_ms(
+    const zvec_collection_options_t *options);
+
 /**
  * @brief Set whether read-only mode
  * @param options Collection options pointer
@@ -3485,6 +3495,11 @@ zvec_collection_destroy(zvec_collection_t *collection);
  */
 ZVEC_EXPORT zvec_error_code_t ZVEC_CALL
 zvec_collection_flush(zvec_collection_t *collection);
+
+/** Sync pending records in the active WAL file without creating a checkpoint.
+ */
+ZVEC_EXPORT zvec_error_code_t ZVEC_CALL
+zvec_collection_sync_wal(zvec_collection_t *collection);
 
 /**
  * @brief Get collection schema

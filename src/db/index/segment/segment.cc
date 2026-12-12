@@ -250,6 +250,7 @@ class SegmentImpl : public Segment,
   void remove_writing_forward_block() override;
 
   Status flush() override;
+  Status sync_wal() override;
 
   Status destroy() override;
 
@@ -338,6 +339,7 @@ class SegmentImpl : public Segment,
 
   Status recover();
   Status open_wal_file();
+  Status remove_checkpointed_wal();
   Status append_wal(const Doc &doc);
   Status update_version(uint32_t delete_snapshot_path_suffix);
 
@@ -477,6 +479,7 @@ class SegmentImpl : public Segment,
 
   // WAL
   WalFilePtr wal_file_{nullptr};
+  WalFilePtr wal_pending_removal_;
 
   bool sealed_{false};
 
@@ -2417,9 +2420,30 @@ Status SegmentImpl::flush() {
   return flush_unsafe();
 }
 
+Status SegmentImpl::sync_wal() {
+  CHECK_SEGMENT_READONLY_RETURN_STATUS;
+  WalFilePtr wal;
+  uint64_t target;
+  {
+    std::shared_lock lock(seg_mtx_);
+    wal = wal_file_;
+    if (!wal) {
+      return Status::OK();
+    }
+    target = wal->last_sequence();
+  }
+  if (wal->sync(target) != 0) {
+    return Status::InternalError("Failed to sync WAL for segment ", id());
+  }
+  return Status::OK();
+}
+
 Status SegmentImpl::flush_unsafe() {
   CHECK_SEGMENT_READONLY_RETURN_STATUS;
 
+  if (wal_pending_removal_) {
+    return remove_checkpointed_wal();
+  }
   if (wal_file_ == nullptr || !wal_file_->has_record()) {
     return Status::OK();
   }
@@ -2507,24 +2531,25 @@ Status SegmentImpl::flush_unsafe() {
   s = update_version(delete_snapshot_path_suffix);
   CHECK_RETURN_STATUS(s);
 
-  // clear WAL file
-  if (wal_file_) {
-    auto ret = wal_file_->remove();
-    if (ret != 0) {
-      LOG_ERROR("WAL cleanup failed: unable to remove file, segment[%d]", id());
-      return Status::InternalError("Failed to remove WAL file: segment[", id(),
-                                   "]");
-    }
-    wal_file_.reset();
-    LOG_INFO("WAL cleanup completed: segment[%d]", id());
-  }
-
   if (delete_snapshot_path_suffix_current != UINT32_MAX) {
     std::string delete_store_path = FileHelper::MakeFilePath(
         path_, FileID::DELETE_FILE, delete_snapshot_path_suffix_current);
     FileHelper::RemoveFile(delete_store_path);
   }
 
+  // The checkpoint is published. Only WAL removal may need to be retried.
+  wal_pending_removal_ = std::move(wal_file_);
+  return remove_checkpointed_wal();
+}
+
+Status SegmentImpl::remove_checkpointed_wal() {
+  if (wal_pending_removal_->remove() != 0) {
+    LOG_ERROR("WAL cleanup failed: unable to remove file, segment[%d]", id());
+    return Status::InternalError("Failed to remove WAL file: segment[", id(),
+                                 "]");
+  }
+  wal_pending_removal_.reset();
+  LOG_INFO("WAL cleanup completed: segment[%d]", id());
   return Status::OK();
 }
 
@@ -5096,6 +5121,7 @@ Status SegmentImpl::open_wal_file() {
   } else {
     wal_option.create_new = true;
   }
+  wal_option.sync_interval_ms = options_.wal_sync_interval_ms_;
 
   if (WalFile::CreateAndOpen(wal_file_path, wal_option, &wal_file_) != 0) {
     LOG_ERROR("WAL open failed: unable to create/open WAL file [%s]",
@@ -5109,6 +5135,10 @@ Status SegmentImpl::open_wal_file() {
 }
 
 Status SegmentImpl::append_wal(const Doc &doc) {
+  if (wal_pending_removal_) {
+    auto s = remove_checkpointed_wal();
+    CHECK_RETURN_STATUS(s);
+  }
   if (fts_indexer_) {
     auto s = fts_indexer_->prepare_write(doc);
     CHECK_RETURN_STATUS(s);

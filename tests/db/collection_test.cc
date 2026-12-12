@@ -53,6 +53,7 @@
 #include "db/index/common/id_map.h"
 #include "db/index/common/type_helper.h"
 #include "db/index/common/version_manager.h"
+#include "db/index/storage/wal/local_wal_file.h"
 #include "index/utils/utils.h"
 #include "zvec/ailego/utility/float_helper.h"
 #include "zvec/db/doc.h"
@@ -3429,6 +3430,200 @@ TEST_F(CollectionTest, Feature_Optimize_Concurrent_ReadWrite_NonBlocking) {
     ASSERT_NE(doc, nullptr);
     ASSERT_EQ(*doc, expect_doc);
   }
+}
+
+TEST_F(CollectionTest, WalSyncDefaultAndCustomOption) {
+  CollectionOptions default_opts;
+  EXPECT_EQ(default_opts.wal_sync_interval_ms_, DEFAULT_WAL_SYNC_INTERVAL_MS);
+  EXPECT_EQ(default_opts.wal_sync_interval_ms_, 1000u);
+
+  auto schema = make_schema("wal_sync_opt");
+  options_ = CollectionOptions{false, true, DEFAULT_MAX_BUFFER_SIZE, 250};
+  create(schema);
+
+  auto opts = collection_->options();
+  ASSERT_TRUE(opts.has_value());
+  EXPECT_EQ(opts.value().wal_sync_interval_ms_, 250u);
+
+  ASSERT_TRUE(collection_->close().ok());
+  options_ = CollectionOptions{false, true, DEFAULT_MAX_BUFFER_SIZE, 0};
+  reopen();
+  opts = collection_->options();
+  ASSERT_TRUE(opts.has_value());
+  EXPECT_EQ(opts.value().wal_sync_interval_ms_, 0u);
+}
+
+TEST_F(CollectionTest, WalSyncManualAndPeriodicDisabled) {
+  auto schema = make_schema("wal_sync_manual");
+  options_ = CollectionOptions{false, true, DEFAULT_MAX_BUFFER_SIZE, 0};
+  create(schema);
+
+  const uint64_t sync_before_write = LocalWalFile::TotalSyncCount();
+  // Calling sync_wal() with no WAL file yet is a no-op.
+  ASSERT_TRUE(collection_->sync_wal().ok());
+  EXPECT_EQ(LocalWalFile::TotalSyncCount(), sync_before_write);
+
+  std::vector<Doc> docs{make_doc("k1", 10), make_doc("k2", 20)};
+  expect_write(collection_->insert(docs), 2);
+
+  // Periodic sync is disabled (0), so waiting must not trigger fsync.
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  EXPECT_EQ(LocalWalFile::TotalSyncCount(), sync_before_write);
+
+  // Manual sync_wal() fsyncs dirty WAL.
+  ASSERT_TRUE(collection_->sync_wal().ok());
+  EXPECT_EQ(LocalWalFile::TotalSyncCount(), sync_before_write + 1);
+
+  // Repeated sync_wal() with no new writes does not trigger redundant fsync.
+  ASSERT_TRUE(collection_->sync_wal().ok());
+  EXPECT_EQ(LocalWalFile::TotalSyncCount(), sync_before_write + 1);
+
+  // Another write marks WAL dirty again.
+  std::vector<Doc> more{make_doc("k3", 30)};
+  expect_write(collection_->insert(more), 1);
+  ASSERT_TRUE(collection_->sync_wal().ok());
+  EXPECT_EQ(LocalWalFile::TotalSyncCount(), sync_before_write + 2);
+
+  // After flush(), WAL is removed and sync_wal() is a clean no-op.
+  ASSERT_TRUE(collection_->flush().ok());
+  const uint64_t sync_after_flush = LocalWalFile::TotalSyncCount();
+  ASSERT_TRUE(collection_->sync_wal().ok());
+  EXPECT_EQ(LocalWalFile::TotalSyncCount(), sync_after_flush);
+}
+
+TEST_F(CollectionTest, WalSyncPeriodicEnabled) {
+  auto schema = make_schema("wal_sync_periodic");
+  options_ = CollectionOptions{false, true, DEFAULT_MAX_BUFFER_SIZE, 50};
+  create(schema);
+
+  auto wait_for_sync_gt = [](uint64_t baseline) -> bool {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (LocalWalFile::TotalSyncCount() > baseline) {
+        return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return LocalWalFile::TotalSyncCount() > baseline;
+  };
+
+  // Idle collection with no writes performs zero periodic fsyncs.
+  const uint64_t idle_baseline = LocalWalFile::TotalSyncCount();
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  EXPECT_EQ(LocalWalFile::TotalSyncCount(), idle_baseline);
+
+  // Insert triggers periodic fsync.
+  std::vector<Doc> docs{make_doc("p1", 1)};
+  expect_write(collection_->insert(docs), 1);
+  ASSERT_TRUE(wait_for_sync_gt(idle_baseline));
+
+  // Once synced and idle, no further periodic fsyncs occur.
+  const uint64_t after_insert = LocalWalFile::TotalSyncCount();
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  EXPECT_EQ(LocalWalFile::TotalSyncCount(), after_insert);
+
+  // Update triggers periodic fsync.
+  std::vector<Doc> upd{make_doc("p1", 11)};
+  expect_write(collection_->update(upd), 1);
+  ASSERT_TRUE(wait_for_sync_gt(after_insert));
+
+  // Upsert triggers periodic fsync.
+  const uint64_t after_update = LocalWalFile::TotalSyncCount();
+  std::vector<Doc> ups{make_doc("p3", 3)};
+  expect_write(collection_->upsert(ups), 1);
+  ASSERT_TRUE(wait_for_sync_gt(after_update));
+
+  // Delete by pk triggers periodic fsync.
+  const uint64_t after_upsert = LocalWalFile::TotalSyncCount();
+  expect_write(collection_->delete_({"p1"}), 1);
+  ASSERT_TRUE(wait_for_sync_gt(after_upsert));
+
+  // Delete by filter triggers periodic fsync.
+  const uint64_t after_delete = LocalWalFile::TotalSyncCount();
+  ASSERT_TRUE(collection_->delete_by_filter("value = 3").ok());
+  ASSERT_TRUE(wait_for_sync_gt(after_delete));
+
+  // Close stops background sync thread promptly without deadlock.
+  ASSERT_TRUE(collection_->close().ok());
+}
+
+TEST_F(CollectionTest, WalSyncErrorsOnReadOnlyClosedDestroyed) {
+  auto schema = make_schema("wal_sync_errors");
+  options_ = CollectionOptions{false, true, DEFAULT_MAX_BUFFER_SIZE, 0};
+  create(schema);
+  std::vector<Doc> docs{make_doc("e1", 1)};
+  expect_write(collection_->insert(docs), 1);
+  ASSERT_TRUE(collection_->close().ok());
+
+  // Closed collection rejects sync_wal().
+  auto closed_status = collection_->sync_wal();
+  EXPECT_FALSE(closed_status.ok());
+  EXPECT_EQ(closed_status.code(), StatusCode::INVALID_ARGUMENT);
+
+  // Read-only collection rejects sync_wal().
+  options_ = CollectionOptions{true, true, DEFAULT_MAX_BUFFER_SIZE, 50};
+  reopen();
+  auto ro_status = collection_->sync_wal();
+  EXPECT_FALSE(ro_status.ok());
+  EXPECT_EQ(ro_status.code(), StatusCode::INVALID_ARGUMENT);
+  ASSERT_TRUE(collection_->close().ok());
+
+  // Destroyed collection rejects sync_wal().
+  options_ = CollectionOptions{false, true, DEFAULT_MAX_BUFFER_SIZE, 0};
+  reopen();
+  ASSERT_TRUE(collection_->destroy().ok());
+  auto destroyed_status = collection_->sync_wal();
+  EXPECT_FALSE(destroyed_status.ok());
+  EXPECT_EQ(destroyed_status.code(), StatusCode::INVALID_ARGUMENT);
+}
+
+TEST_F(CollectionTest, WalSyncConcurrentWritesSyncFlushQueries) {
+  auto schema = make_schema("wal_sync_concurrent");
+  options_ = CollectionOptions{false, true, 16 * 1024, 20};
+  create(schema);
+
+  constexpr int kDocCount = 200;
+  std::atomic<bool> done{false};
+
+  std::thread writer([&]() {
+    for (int i = 0; i < kDocCount; ++i) {
+      std::vector<Doc> batch{make_doc("doc_" + std::to_string(i), i)};
+      auto res = collection_->insert(batch);
+      EXPECT_TRUE(res.has_value());
+      if (i % 50 == 49) {
+        EXPECT_TRUE(collection_->flush().ok());
+      }
+    }
+  });
+
+  std::thread manual_syncer([&]() {
+    while (!done.load(std::memory_order_acquire)) {
+      EXPECT_TRUE(collection_->sync_wal().ok());
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  });
+
+  std::thread reader([&]() {
+    while (!done.load(std::memory_order_acquire)) {
+      auto stats = collection_->stats();
+      EXPECT_TRUE(stats.has_value());
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  });
+
+  writer.join();
+  done.store(true, std::memory_order_release);
+  manual_syncer.join();
+  reader.join();
+
+  ASSERT_TRUE(collection_->sync_wal().ok());
+  ASSERT_TRUE(collection_->close().ok());
+
+  reopen();
+  auto stats = collection_->stats();
+  ASSERT_TRUE(stats.has_value());
+  EXPECT_EQ(stats.value().doc_count, static_cast<uint64_t>(kDocCount));
 }
 
 TEST_F(CollectionTest, Feature_Fetch_BatchScalarsPreserveLookupAndProjection) {

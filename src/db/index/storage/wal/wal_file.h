@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -27,6 +28,7 @@ struct WalOptions {
   uint32_t max_docs_wal_flush{0};
   bool create_new{false};
   bool read_only{false};
+  uint32_t sync_interval_ms{0};
 };
 
 class WalFile {
@@ -61,6 +63,11 @@ class WalFile {
 
   //! Flush WalFile's memory to disk file
   virtual int flush() = 0;
+
+  //! Capture a prefix of complete appends before releasing the segment lock.
+  virtual uint64_t last_sequence() const = 0;
+  //! Wait for that prefix, including when a checkpoint has retired this WAL.
+  virtual int sync(uint64_t target) = 0;
 
   virtual bool has_record() = 0;
 };

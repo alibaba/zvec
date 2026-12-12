@@ -520,13 +520,30 @@ TEST_F(CrashRecoveryTest, CrashRecoveryDuringInsertion) {
 
 
 TEST_F(CrashRecoveryTest, OptimizeAfterCrashRecoveryPersistsReplayedData) {
-  {
-    auto schema = CreateTestSchema(collection_name);
-    auto result = Collection::CreateAndOpen(dir_path, *schema, options);
-    ASSERT_TRUE(result.has_value()) << result.error().message();
-  }
-
-  RunGeneratorAndCrash("0", "10000", "insert", "0", 1);
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(
+      {
+        auto writer_options = options;
+        writer_options.wal_sync_interval_ms_ = 0;
+        auto created = Collection::CreateAndOpen(
+            dir_path, *CreateTestSchema(collection_name), writer_options);
+        if (!created) {
+          std::_Exit(1);
+        }
+        // Leave one manually synced record and one pending record in the WAL.
+        for (int i = 0; i < 2; ++i) {
+          std::vector<Doc> docs{CreateTestDoc(i, 0)};
+          auto written = (*created)->insert(docs);
+          if (!written || !written->at(0).ok()) {
+            std::_Exit(2);
+          }
+          if (i == 0 && !(*created)->sync_wal().ok()) {
+            std::_Exit(3);
+          }
+        }
+        std::_Exit(0);
+      },
+      ::testing::ExitedWithCode(0), "");
 
   uint64_t recovered_doc_count = 0;
   {
@@ -536,8 +553,7 @@ TEST_F(CrashRecoveryTest, OptimizeAfterCrashRecoveryPersistsReplayedData) {
     auto collection = result.value();
 
     recovered_doc_count = collection->stats().value().doc_count;
-    ASSERT_GT(recovered_doc_count, 0)
-        << "No documents were recovered from the WAL";
+    ASSERT_EQ(recovered_doc_count, 2u);
 
     auto status = collection->optimize();
     ASSERT_TRUE(status.ok()) << status.message();

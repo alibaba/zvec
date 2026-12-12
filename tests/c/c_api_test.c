@@ -5024,6 +5024,7 @@ void test_group_by_query(void) {
     TEST_ASSERT(inserted == 1 && errors == 0);
     zvec_doc_destroy(doc);
   }
+  TEST_ASSERT(zvec_collection_sync_wal(collection) == ZVEC_OK);
   TEST_ASSERT(zvec_collection_flush(collection) == ZVEC_OK);
 
   TEST_ASSERT(zvec_group_by_vector_query_set_topk_per_group(query, 2) ==
@@ -6674,11 +6675,29 @@ void test_collection_options_getters(void) {
   max_buffer_size = zvec_collection_options_get_max_buffer_size(options);
   TEST_ASSERT(max_buffer_size == 1024 * 1024);
 
+  // Test wal_sync_interval_ms getter & setter
+  uint32_t wal_sync_interval_ms =
+      zvec_collection_options_get_wal_sync_interval_ms(options);
+  TEST_ASSERT(wal_sync_interval_ms == 1000);  // Default is 1 second
+
+  err = zvec_collection_options_set_wal_sync_interval_ms(options, 0);
+  TEST_ASSERT(err == ZVEC_OK);
+  TEST_ASSERT(zvec_collection_options_get_wal_sync_interval_ms(options) == 0);
+
+  err = zvec_collection_options_set_wal_sync_interval_ms(options, 250);
+  TEST_ASSERT(err == ZVEC_OK);
+  TEST_ASSERT(zvec_collection_options_get_wal_sync_interval_ms(options) == 250);
+
+  err = zvec_collection_options_set_wal_sync_interval_ms(NULL, 100);
+  TEST_ASSERT(err == ZVEC_ERROR_INVALID_ARGUMENT);
+
   // Test NULL pointer handling - these return defaults, not 0
   TEST_ASSERT(zvec_collection_options_get_enable_mmap(NULL) ==
               true);  // Default is true
   TEST_ASSERT(zvec_collection_options_get_max_buffer_size(NULL) >
               0);  // Default is non-zero
+  TEST_ASSERT(zvec_collection_options_get_wal_sync_interval_ms(NULL) ==
+              1000);  // Default is 1 second
 
   zvec_collection_options_destroy(options);
 
@@ -7384,6 +7403,66 @@ void test_iterator_null_args(void) {
   TEST_END();
 }
 
+void test_collection_sync_wal(void) {
+  TEST_START();
+
+  const char *temp_dir = "./zvec_test_c_sync_wal";
+  zvec_test_delete_dir(temp_dir);
+
+  // NULL handle rejected
+  TEST_ASSERT(zvec_collection_sync_wal(NULL) == ZVEC_ERROR_INVALID_ARGUMENT);
+  check_last_error(ZVEC_ERROR_INVALID_ARGUMENT, "collection cannot be null");
+
+  zvec_collection_schema_t *schema = zvec_test_create_temp_schema();
+  TEST_ASSERT(schema != NULL);
+
+  zvec_collection_options_t *options = zvec_collection_options_create();
+  TEST_ASSERT(options != NULL);
+  TEST_ASSERT(zvec_collection_options_set_wal_sync_interval_ms(options, 50) ==
+              ZVEC_OK);
+
+  zvec_collection_t *collection = NULL;
+  zvec_error_code_t err =
+      zvec_collection_create_and_open(temp_dir, schema, options, &collection);
+  TEST_ASSERT(err == ZVEC_OK && collection != NULL);
+
+  zvec_collection_options_t *returned_opts = NULL;
+  err = zvec_collection_get_options(collection, &returned_opts);
+  TEST_ASSERT(err == ZVEC_OK && returned_opts != NULL);
+  TEST_ASSERT(zvec_collection_options_get_wal_sync_interval_ms(returned_opts) ==
+              50);
+  zvec_collection_options_destroy(returned_opts);
+
+  // sync_wal before writes and after writes
+  TEST_ASSERT(zvec_collection_sync_wal(collection) == ZVEC_OK);
+  zvec_doc_t *doc = zvec_test_create_doc(0, schema, NULL);
+  TEST_ASSERT(doc != NULL);
+  const zvec_doc_t *docs[] = {doc};
+  size_t inserted = 0, errors = 0;
+  TEST_ASSERT(zvec_collection_insert(collection, docs, 1, &inserted, &errors) ==
+              ZVEC_OK);
+  TEST_ASSERT(inserted == 1 && errors == 0);
+  zvec_doc_destroy(doc);
+  TEST_ASSERT(zvec_collection_sync_wal(collection) == ZVEC_OK);
+
+  zvec_collection_close(collection);
+
+  // Reopen read-only and verify sync_wal returns error
+  zvec_collection_options_set_read_only(options, true);
+  zvec_collection_t *ro_collection = NULL;
+  err = zvec_collection_open(temp_dir, options, &ro_collection);
+  TEST_ASSERT(err == ZVEC_OK && ro_collection != NULL);
+  TEST_ASSERT(zvec_collection_sync_wal(ro_collection) ==
+              ZVEC_ERROR_INVALID_ARGUMENT);
+  zvec_collection_close(ro_collection);
+
+  zvec_collection_options_destroy(options);
+  zvec_collection_schema_destroy(schema);
+  zvec_test_delete_dir(temp_dir);
+
+  TEST_END();
+}
+
 int main(void) {
   printf("Starting comprehensive C API tests...\n\n");
 
@@ -7504,6 +7583,7 @@ int main(void) {
   // Missing API coverage tests (before shutdown)
   test_collection_open_close();
   test_collection_options_getters();
+  test_collection_sync_wal();
   test_collection_stats_index_info();
   test_field_schema_validate();
   test_doc_remove_field();
