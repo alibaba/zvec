@@ -9,7 +9,7 @@ else()
     set(LIB_RT "")
 endif()
 
-file(GLOB_RECURSE ALL_SRCS *.cc *.c *.h)
+file(GLOB_RECURSE ALL_SRCS CONFIGURE_DEPENDS *.cc *.c *.h)
 
 set(EXTRA_LIBS ${CMAKE_THREAD_LIBS_INIT} ${CMAKE_DL_LIBS})
 
