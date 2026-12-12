@@ -114,7 +114,12 @@ class FlatStreamerContext : public FlatQueryContext<IndexDocumentList> {
       const auto score = hit->score();
       if (fetch_vector_ && !owner_->use_external_vector()) {
         IndexStorage::MemoryBlock block;
-        const int ret = owner_->entity().get_vector_by_key(key, block);
+        // Full scans carry the scored slot in the heap. Explicit primary-key
+        // searches have no slot and retain their key-based lookup.
+        const int ret = hit->index() != kInvalidNodeId
+                            ? owner_->entity().get_vector_for_live_position(
+                                  hit->index(), key, block)
+                            : owner_->entity().get_vector_by_key(key, block);
         if (ret != 0) return ret;
         docs.emplace_back(key, score, key, std::move(block));
       } else {

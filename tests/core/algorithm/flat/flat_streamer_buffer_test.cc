@@ -795,6 +795,180 @@ TEST_F(FlatStreamerTest, MMapOpenAndDisabledIdMapBudgetPolicy) {
   }
 }
 
+TEST_F(FlatStreamerTest, FullScanSkipsSupersededRows) {
+  IndexMeta meta(IndexMeta::DT_FP32, 4);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, 4);
+  const float other[] = {1, 1, 1, 1};
+  const float query[] = {2, 2, 2, 2};
+  const float replacement[] = {9, 9, 9, 9};
+
+  for (bool use_map : {true, false}) {
+    SCOPED_TRACE(use_map);
+    const std::string path = dir_ + (use_map ? "map" : "no-map");
+    Params params;
+    params.set(PARAM_FLAT_USE_ID_MAP, use_map);
+    params.set(PARAM_FLAT_USE_CONTIGUOUS_MEMORY, true);
+    auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+    ASSERT_EQ(0, streamer->init(meta, params));
+    for (const char *name :
+         {"BufferStorage", "BufferReadStorage", "MMapFileReadStorage"}) {
+      SCOPED_TRACE(name);
+      const bool write = std::string(name) == "BufferStorage";
+      auto storage = IndexFactory::CreateStorage(name);
+      ASSERT_EQ(0, storage->init({}));
+      ASSERT_EQ(0, storage->open(path, write));
+      ASSERT_EQ(0, streamer->open(storage));
+      auto ctx = streamer->create_context();
+      if (write) {
+        ASSERT_EQ(0, streamer->add_impl(10, other, qmeta, ctx));
+        ASSERT_EQ(0, streamer->add_impl(0, query, qmeta, ctx));
+        ASSERT_EQ(0, streamer->add_with_id_impl(0, replacement, qmeta, ctx));
+        ASSERT_EQ(0, streamer->flush(0));
+      }
+
+      ctx->set_fetch_vector(true);
+      for (uint32_t k : {1u, 2u}) {
+        ctx->set_topk(k);
+        for (bool filtered : {false, true}) {
+          size_t calls = 0;
+          if (filtered) {
+            ctx->set_filter([&](uint64_t key) {
+              ++calls;
+              return key != 0;
+            });
+          }
+          ASSERT_EQ(0, streamer->search_impl(query, qmeta, ctx));
+          ctx->reset_filter();
+          EXPECT_EQ(filtered ? 1u : 0u, calls);
+          ASSERT_EQ(1u, ctx->result().size());
+          const auto &doc = ctx->result().front();
+          EXPECT_EQ(0u, doc.key());
+          EXPECT_FLOAT_EQ(196.0f, doc.score());
+          ASSERT_NE(nullptr, doc.vector());
+          EXPECT_EQ(0, std::memcmp(replacement, doc.vector(), sizeof(query)));
+        }
+      }
+      ctx->set_topk(1);
+      ctx->set_threshold(0.0f);
+      ASSERT_EQ(0, streamer->search_impl(query, qmeta, ctx));
+      EXPECT_TRUE(ctx->result().empty());
+      ctx.reset();
+      ASSERT_EQ(0, streamer->close());
+      ASSERT_EQ(0, storage->close());
+    }
+  }
+}
+
+TEST_F(FlatStreamerTest, FullScanFetchesMatchedPositionsWithoutIdMap) {
+  IndexMeta meta(IndexMeta::DT_FP32, 4);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, 4);
+  const float queries[][4] = {{2, 2, 2, 2}, {1, 1, 1, 1}, {3, 3, 3, 3}};
+  constexpr uint64_t wide_key = (uint64_t{1} << 48) + 10;
+  const uint64_t keys[] = {0, 10, wide_key};
+
+  Params params;
+  params.set(PARAM_FLAT_USE_ID_MAP, false);
+  params.set(PARAM_FLAT_USE_CONTIGUOUS_MEMORY, true);
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_EQ(0, streamer->init(meta, params));
+  for (const char *name :
+       {"BufferStorage", "BufferReadStorage", "MMapFileReadStorage"}) {
+    SCOPED_TRACE(name);
+    const bool write = std::string(name) == "BufferStorage";
+    auto storage = IndexFactory::CreateStorage(name);
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(dir_ + "mixed-keys", write));
+    ASSERT_EQ(0, streamer->open(storage));
+    auto ctx = streamer->create_context();
+    if (write) {
+      ASSERT_EQ(0, streamer->add_impl(0, queries[0], qmeta, ctx));
+      ASSERT_EQ(0, streamer->add_impl(10, queries[1], qmeta, ctx));
+      // The positional write in the second block supersedes a first-block
+      // alias. The wide key shares its low bits with another live key.
+      const float far[] = {20, 20, 20, 20};
+      ASSERT_EQ(0, streamer->add_impl(32, queries[0], qmeta, ctx));
+      ASSERT_EQ(0, streamer->add_with_id_impl(32, far, qmeta, ctx));
+      ASSERT_EQ(0, streamer->add_impl(wide_key, queries[2], qmeta, ctx));
+      ASSERT_EQ(0, streamer->flush(0));
+    }
+    size_t rejected = 0;
+    ctx->set_filter([&](uint64_t key) {
+      if (key != 32) return false;
+      ++rejected;
+      return true;
+    });
+    for (uint32_t k : {1u, 2u, 34u}) {
+      ctx->set_topk(k);
+      for (bool fetch : {false, true}) {
+        ctx->set_fetch_vector(fetch);
+        rejected = 0;
+        ASSERT_EQ(0, streamer->search_impl(queries, qmeta, 3, ctx));
+        EXPECT_EQ(3u, rejected);
+        for (size_t i = 0; i < 3; ++i) {
+          ASSERT_EQ(std::min(k, 3u), ctx->result(i).size());
+          const auto &doc = ctx->result(i).front();
+          EXPECT_EQ(keys[i], doc.key());
+          EXPECT_EQ(static_cast<uint32_t>(keys[i]), doc.index());
+          EXPECT_FLOAT_EQ(0.0f, doc.score());
+          if (fetch) {
+            ASSERT_NE(nullptr, doc.vector());
+            EXPECT_EQ(
+                0, std::memcmp(queries[i], doc.vector(), sizeof(queries[i])));
+          } else {
+            EXPECT_EQ(nullptr, doc.vector());
+          }
+        }
+      }
+    }
+    ctx.reset();
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
+TEST_F(FlatStreamerTest, FullScanClearsBatchOnSlotConflict) {
+  auto storage = IndexFactory::CreateStorage("BufferStorage");
+  auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(dir_ + "scan-conflict", true));
+  ASSERT_EQ(0, streamer->init(*index_meta_ptr_, {}));
+  ASSERT_EQ(0, streamer->open(storage));
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+  std::array<float, 2 * dim> queries{};
+  std::fill_n(queries.begin(), dim, 1.0f);
+  auto writer = streamer->create_context();
+  ASSERT_EQ(0, streamer->add_impl(10, queries.data() + dim, qmeta, writer));
+  ASSERT_EQ(0, streamer->add_impl(1, queries.data(), qmeta, writer));
+
+  auto ctx = streamer->create_context();
+  ctx->set_topk(1);
+  ctx->set_fetch_vector(true);
+  // Change the second winner's key between reading the block and fetching
+  // its vector. The first query's result must also be discarded.
+  size_t visits = 0;
+  ctx->set_filter([&](uint64_t key) {
+    if (key == 10 && ++visits == 2) {
+      EXPECT_EQ(0,
+                streamer->add_with_id_impl(0, queries.data(), qmeta, writer));
+    }
+    return false;
+  });
+  EXPECT_EQ(IndexError_Busy,
+            streamer->search_impl(queries.data(), qmeta, 2, ctx));
+  EXPECT_TRUE(ctx->result(0).empty());
+  EXPECT_TRUE(ctx->result(1).empty());
+  ctx->reset_filter();
+  ASSERT_EQ(0, streamer->search_impl(queries.data(), qmeta, 2, ctx));
+  EXPECT_EQ(1u, ctx->result(0).size());
+  EXPECT_EQ(1u, ctx->result(1).size());
+  ctx.reset();
+  writer.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+}
+
 TEST_F(FlatStreamerTest,
        DumpAuthoritativeRowsColumnBudgetSearchOomAndNoIdMapGroupBy) {
   auto &budget = PoolPayloadBudget::get_instance();

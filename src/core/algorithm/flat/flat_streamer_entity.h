@@ -42,6 +42,7 @@ struct FlatSearchScratch {
   std::vector<const void *> vector_ptrs{};
   std::vector<const void *> extra_values{};
   std::vector<uint64_t> vector_keys{};
+  std::vector<uint32_t> vector_positions{};
   std::vector<float> distances{};
   std::vector<uint8_t> query_buffer{};
   std::vector<uint8_t> key_presence{};
@@ -326,6 +327,8 @@ class FlatStreamerEntity {
 
   int get_key_by_position(uint32_t id, uint64_t *key) const;
   int get_deletion_map_by_position(uint32_t id, DeletionMap &deleted) const;
+  int is_superseded_non_positional_row(uint64_t pos, uint64_t key,
+                                       bool *superseded) const;
 
   void copy_key_positions(
       std::unordered_map<uint64_t, uint32_t> &positions) const;
@@ -665,8 +668,17 @@ class FlatStreamerEntity {
                                  bool *found, size_t *prepared_slot);
   bool should_replace_key_binding(uint64_t key, const VectorLocation &existing,
                                   const VectorLocation &candidate) const;
-  int is_superseded_non_positional_row(uint64_t pos, uint64_t key,
-                                       bool *superseded) const;
+  using BlockKeys = std::array<uint64_t, 32>;
+  int get_search_block_keys(const BlockLocation &block, size_t count,
+                            const void *stored_keys, const DeletionMap &deleted,
+                            const BlockOverwriteInfo &overwrites,
+                            BlockKeys &keys, uint32_t *first) const;
+  int mask_non_live_keys_locked(const BlockLocation &block, uint64_t first,
+                                size_t count, uint64_t *keys,
+                                const DeletionMap &deleted,
+                                const BlockOverwriteInfo &overwrites) const;
+  bool is_mapped_slot_locked(const BlockLocation &block, uint32_t slot,
+                             uint64_t key) const;
 
   bool locate_position(uint64_t id, VectorLocation *location,
                        size_t *key_offset = nullptr,
@@ -1039,6 +1051,10 @@ class FlatContiguousStreamerEntity : public FlatStreamerEntity {
     std::vector<bool> deleted_rows{};
     std::unordered_map<uint64_t, uint32_t> key_to_position{};
     std::vector<uint64_t> position_to_key{};
+
+    uint64_t key_at(size_t position) const {
+      return position_to_key.empty() ? position : position_to_key[position];
+    }
 
     bool is_deleted(size_t position) const {
       return position < deleted_rows.size() && deleted_rows[position];
