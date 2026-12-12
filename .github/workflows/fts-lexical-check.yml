@@ -1,0 +1,74 @@
+name: Native FTS regression
+on:
+  push:
+    branches: [dev/fts-lexical-508]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - '.github/workflows/fts-lexical-check.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  format:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 8
+          persist-credentials: false
+      - run: |
+          pip install clang-format==18.1.8
+          git diff --name-only 0dadec64 HEAD -- src | xargs clang-format -i
+          git diff -- src
+          git diff --exit-code --stat -- src
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 8
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: linux-native-fts-regression
+          max-size: 900M
+      - name: Configure
+        run: |
+          python -m pip install cmake==3.30.0 ninja==1.11.1
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_PYTHON_BINDINGS=OFF -DBUILD_C_BINDINGS=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+      - name: Reproduce both failures with the previous implementation
+        run: |
+          git restore --source=6b4892ec70e7d6b6eede1f7821b398ef329c0bd2 -- src/db
+          cmake --build build --parallel "$(nproc)" --target code_token_filter_test fts_query_test
+          export GTEST_FILTER='CodeTokenFilterTest.CompoundKeepsOriginalByteOffsets:FtsQueryTest.CodeExpansionsDoNotAddRequiredTerms'
+          if ctest --test-dir build --output-on-failure --no-tests=error \
+              -R '^(code_token_filter_test|fts_query_test)$' > original.log 2>&1; then
+            cat original.log
+            exit 1
+          fi
+          cat original.log
+          grep -F '[  FAILED  ] CodeTokenFilterTest.CompoundKeepsOriginalByteOffsets' original.log
+          grep -F '[  FAILED  ] FtsQueryTest.CodeExpansionsDoNotAddRequiredTerms' original.log
+          git restore --source=HEAD -- src/db
+      - name: Build corrected native code and tests
+        if: ${{ !cancelled() }}
+        run: |
+          git restore --source=HEAD -- src/db
+          cmake --build build --parallel "$(nproc)" --target zvec_c_api \
+            code_token_filter_test stemmer_token_filter_test fts_query_test \
+            lowercase_token_filter_test fts_parser_test tokenizer_pipeline_manager_test \
+            fts_column_indexer_test standard_tokenizer_test jieba_tokenizer_test
+      - name: Run FTS regression tests
+        if: ${{ !cancelled() }}
+        run: |
+          ctest --test-dir build --output-on-failure --no-tests=error \
+            -R '^(code_token_filter_test|stemmer_token_filter_test|fts_query_test|lowercase_token_filter_test|fts_parser_test|tokenizer_pipeline_manager_test|fts_column_indexer_test|standard_tokenizer_test|jieba_tokenizer_test)$'
