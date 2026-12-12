@@ -1,0 +1,108 @@
+name: PR Auto Assign
+
+on:
+  schedule:
+    - cron: '0 */2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: pr-auto-assign
+  cancel-in-progress: false
+
+jobs:
+  auto-assign:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Auto-assign open unassigned PRs
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const maintainerRoles = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+            const skipKeywordRegex = /\b(wip|draft)\b/i;
+            const codeownersBySha = new Map();
+
+            async function getCodeowners(baseSha) {
+              if (codeownersBySha.has(baseSha)) return codeownersBySha.get(baseSha);
+
+              const { data } = await github.rest.repos.getContent({
+                ...context.repo,
+                path: '.github/CODEOWNERS',
+                ref: baseSha
+              });
+              if (data.encoding !== 'base64') {
+                throw new Error(`Could not read .github/CODEOWNERS at ${baseSha} as a file`);
+              }
+
+              const rules = [];
+              const content = Buffer.from(data.content, 'base64').toString('utf8');
+              for (const line of content.split('\n')) {
+                const [pattern, owner] = line.trim().split(/\s+/);
+                if (!owner || pattern.startsWith('#')) continue;
+                rules.push({
+                  path: pattern.replace(/^\//, '').replace(/\/$/, ''),
+                  owner: owner.replace(/^@/, '')
+                });
+              }
+              codeownersBySha.set(baseSha, rules);
+              return rules;
+            }
+
+            async function getCommunityAssignees(pr) {
+              const rules = await getCodeowners(pr.base.sha);
+              if (rules.length === 0) return [];
+
+              const files = await github.paginate(github.rest.pulls.listFiles, {
+                ...context.repo,
+                pull_number: pr.number,
+                per_page: 100
+              });
+              const owners = new Set();
+              for (const { filename } of files) {
+                // Our CODEOWNERS uses a wildcard default and literal file or directory paths.
+                const rule = rules.findLast(({ path }) =>
+                  path === '*' || filename === path || filename.startsWith(path + '/')
+                );
+                if (rule) owners.add(rule.owner);
+              }
+              return Array.from(owners);
+            }
+
+            const prs = await github.paginate(github.rest.pulls.list, {
+              ...context.repo,
+              state: 'open',
+              per_page: 100
+            });
+
+            const failedPrs = [];
+            for (const pr of prs) {
+              if (pr.draft) continue;
+              if (pr.assignees && pr.assignees.length > 0) continue;
+              if (skipKeywordRegex.test(pr.title)) continue;
+
+              try {
+                const assignees = maintainerRoles.has(pr.author_association)
+                  ? [pr.user.login]
+                  : await getCommunityAssignees(pr);
+                if (assignees.length === 0) {
+                  console.log(`#${pr.number}: no matching assignees found, skipping.`);
+                  continue;
+                }
+
+                await github.rest.issues.addAssignees({
+                  ...context.repo,
+                  issue_number: pr.number,
+                  assignees
+                });
+                console.log(`#${pr.number}: assigned [${assignees.join(', ')}]`);
+              } catch (e) {
+                failedPrs.push(`#${pr.number}`);
+                core.warning(`#${pr.number}: ${e.message}`);
+              }
+            }
+            if (failedPrs.length > 0) {
+              core.setFailed(`Auto-assignment failed for: ${failedPrs.join(', ')}`);
+            }
