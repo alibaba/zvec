@@ -59,6 +59,39 @@ TEST(CodeTokenFilterTest, SplitsUnicodeWordsAndPreservesByteOffsets) {
   EXPECT_TRUE(pipeline.value()->process("... __ ._.").empty());
 }
 
+TEST(CodeTokenFilterTest, ConsecutiveSubwordsStayInsideOneIdentifier) {
+  FtsIndexParams params;
+  params.filters = {"code", "lowercase", "code_ngrams"};
+  auto pipeline = TokenizerFactory::create(params);
+  ASSERT_TRUE(pipeline.has_value());
+  constexpr auto a = kAuxiliaryPosition;
+  check_tokens(pipeline.value()->process("setActiveCellRow next"),
+               {{"setactivecellrow", 0, 0}, {"set", 0, a}, {"active", 3, a},
+                {"cell", 9, a}, {"row", 13, a}, {"setactive", 0, a},
+                {"setactivecell", 0, a}, {"activecell", 3, a},
+                {"activecellrow", 3, a}, {"cellrow", 9, a}, {"next", 17, 1}});
+  check_tokens(pipeline.value()->process("cache_key"),
+               {{"cachekey", 0, 0}, {"cache", 0, a}, {"key", 6, a}});
+}
+
+TEST(CodeTokenFilterTest, CompoundRequiresOneVocabularySplit) {
+  FtsIndexParams params;
+  params.filters = {"code", "lowercase", "code_compound"};
+  EXPECT_FALSE(TokenizerFactory::create(params).has_value());
+  params.extra_params =
+      R"({"code_compound_words":"deep copy abc defg abcd efg"})";
+  auto pipeline = TokenizerFactory::create(params);
+  ASSERT_TRUE(pipeline.has_value());
+  check_tokens(pipeline.value()->process("deepcopy abcdefg deepfake"),
+               {{"deepcopy", 0, 0}, {"deep", 0, kAuxiliaryPosition},
+                {"copy", 4, kAuxiliaryPosition}, {"abcdefg", 9, 1},
+                {"deepfake", 17, 2}});
+  params.filters = {"code", "lowercase", "code_stem", "code_ngrams"};
+  EXPECT_FALSE(TokenizerFactory::create(params).has_value());
+  params.filters = {"code_stem"};
+  EXPECT_FALSE(TokenizerFactory::create(params).has_value());
+}
+
 TEST(CodeTokenFilterTest, SplitsBeforeLowercasing) {
   FtsIndexParams params;
   params.filters = {"code", "lowercase"};

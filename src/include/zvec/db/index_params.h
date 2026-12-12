@@ -982,7 +982,8 @@ class ZVEC_API VamanaIndexParams : public VectorIndexParams {
 /*
  * FTS (Full-Text Search) index params
  * Supported tokenizers: "standard", "ngram", "jieba", "whitespace".
- * Supported filters: "code", "lowercase", "ascii_folding", "stemmer".
+ * Supported filters: "code", "lowercase", "ascii_folding", "stemmer",
+ * "code_compound", "code_ngrams", "code_stem".
  *
  * extra_params must be either empty or a JSON object string. Supported keys are
  * grouped by tokenizer/filter:
@@ -1008,6 +1009,11 @@ class ZVEC_API VamanaIndexParams : public VectorIndexParams {
  *   Filters:
  *     code:
  *       - no extra_params.
+ *     Optional code expansions follow code, lowercase in this order:
+ *       - code_compound: two unambiguous parts from "code_compound_words",
+ *         a space-separated string of lowercase ASCII words (3-16 letters).
+ *       - code_ngrams: consecutive pairs and triples within identifiers.
+ *       - code_stem: add changed English stems alongside original tokens.
  *     lowercase:
  *       - no extra_params.
  *     ascii_folding:

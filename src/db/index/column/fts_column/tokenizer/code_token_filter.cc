@@ -16,6 +16,7 @@
 #include <utf8proc.h>
 #include <algorithm>
 #include <limits>
+#include <sstream>
 #include <string_view>
 #include <zvec/ailego/logger/logger.h>
 #include "unicode_utils.h"
@@ -320,6 +321,95 @@ std::vector<Token> CodeTokenFilter::filter(std::vector<Token> tokens) const {
     }
   }
   return output;
+}
+
+namespace {
+
+constexpr uint32_t kAux = std::numeric_limits<uint32_t>::max();
+
+bool english_word(std::string_view word) {
+  return std::all_of(word.begin(), word.end(),
+                     [](char c) { return c >= 'a' && c <= 'z'; });
+}
+
+// A primary term owns all following auxiliary terms up to the next primary.
+template <typename Expand>
+std::vector<Token> expand_groups(std::vector<Token> tokens, Expand expand) {
+  std::vector<Token> output;
+  output.reserve(tokens.size());
+  for (size_t i = 0; i < tokens.size();) {
+    const size_t first = output.size();
+    output.push_back(std::move(tokens[i++]));
+    while (i < tokens.size() && tokens[i].position == kAux) {
+      output.push_back(std::move(tokens[i++]));
+    }
+    expand(output, first);
+  }
+  return output;
+}
+
+}  // namespace
+
+std::vector<Token> CodeNgramsFilter::filter(std::vector<Token> tokens) const {
+  return expand_groups(std::move(tokens), [](auto &out, size_t first) {
+    const auto end = out.size();
+    const auto count = end - first - 1;
+    // Bound expansion on generated names. Whole identifiers already exist.
+    if (count < 3 || count > 8) return;
+    for (size_t start = first + 1; start + 1 < end; ++start) {
+      std::string gram = out[start].text;
+      for (size_t size = 2; size <= 3 && size < count && start + size <= end;
+           ++size) {
+        gram += out[start + size - 1].text;
+        if (gram.size() < 5 || gram.size() > 48) continue;
+        const auto duplicate = std::any_of(
+            out.begin() + first, out.end(),
+            [&](const Token &token) { return token.text == gram; });
+        if (!duplicate) out.push_back({gram, out[start].offset, kAux});
+      }
+    }
+  });
+}
+
+bool CodeCompoundFilter::init(const ailego::JsonObject &config) {
+  // Persist the vocabulary with the analyzer so reopen, refresh and query
+  // never depend on document order or a mutable external dictionary.
+  std::string vocabulary;
+  if (!config.get("code_compound_words", &vocabulary) ||
+      vocabulary.size() > 65536) {
+    return false;
+  }
+  std::istringstream input(vocabulary);
+  words_.clear();
+  for (std::string word; input >> word;) {
+    if (word.size() < 3 || word.size() > 16 || !english_word(word)) {
+      return false;
+    }
+    words_.insert(std::move(word));
+  }
+  return !words_.empty();
+}
+
+std::vector<Token> CodeCompoundFilter::filter(std::vector<Token> tokens) const {
+  return expand_groups(std::move(tokens), [this](auto &out, size_t first) {
+    if (out.size() != first + 1) return;
+    const auto &word = out[first].text;
+    if (word.size() < 7 || word.size() > 32 || !english_word(word)) return;
+    // Only accept a unique two-word decomposition. No substring indexing.
+    size_t split = 0;
+    for (size_t i = 3; i + 3 <= word.size(); ++i) {
+      if (words_.count(word.substr(0, i)) && words_.count(word.substr(i))) {
+        if (split != 0) return;
+        split = i;
+      }
+    }
+    const auto offset = out[first].offset;
+    if (split == 0 || offset > kAux - split) return;
+    auto suffix = word.substr(split);
+    out.push_back({word.substr(0, split), offset, kAux});
+    out.push_back({std::move(suffix), static_cast<uint32_t>(offset + split),
+                   kAux});
+  });
 }
 
 }  // namespace zvec::fts

@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <unordered_set>
 #include "token_filter.h"
 
 namespace zvec::fts {
@@ -37,6 +38,28 @@ class CodeTokenFilter : public TokenFilter {
   const char *name() const override {
     return "code";
   }
+};
+
+// Optional filters consume the primary/auxiliary groups produced by code.
+// They never concatenate terms from different original identifiers.
+class CodeNgramsFilter : public TokenFilter {
+ public:
+  std::vector<Token> filter(std::vector<Token> tokens) const override;
+  const char *name() const override {
+    return "code_ngrams";
+  }
+};
+
+class CodeCompoundFilter : public TokenFilter {
+ public:
+  bool init(const ailego::JsonObject &config) override;
+  std::vector<Token> filter(std::vector<Token> tokens) const override;
+  const char *name() const override {
+    return "code_compound";
+  }
+
+ private:
+  std::unordered_set<std::string> words_;
 };
 
 }  // namespace zvec::fts
