@@ -26,6 +26,11 @@ jobs:
     name: Build & Test (${{ inputs.platform }})
     runs-on: ${{ inputs.os }}
 
+    # Homebrew can spend the entire Intel macOS job building ccache dependencies.
+    # Use an empty launcher there so CMake invokes the compilers directly.
+    env:
+      COMPILER_LAUNCHER: ${{ inputs.platform != 'macos-x64' && 'ccache' || '' }}
+
     strategy:
       fail-fast: false
       matrix:
@@ -41,6 +46,7 @@ jobs:
           submodules: recursive
 
       - name: Setup ccache
+        if: env.COMPILER_LAUNCHER != ''
         uses: hendrikmuhs/ccache-action@v1.2
         with:
           key: ${{ inputs.platform }}-${{ inputs.os }}-${{ inputs.compiler || 'gcc' }}
@@ -116,8 +122,8 @@ jobs:
             -DBUILD_C_BINDINGS=OFF \
             -DBUILD_PYTHON_BINDINGS=OFF \
             -DENABLE_WERROR=ON \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+            -DCMAKE_C_COMPILER_LAUNCHER="$COMPILER_LAUNCHER" \
+            -DCMAKE_CXX_COMPILER_LAUNCHER="$COMPILER_LAUNCHER"
         shell: bash
 
       - name: Build from source
@@ -130,8 +136,8 @@ jobs:
             --no-build-isolation \
             --config-settings='cmake.define.BUILD_BENCHMARKS=ON' \
             --config-settings='cmake.define.ENABLE_WERROR=ON' \
-            --config-settings='cmake.define.CMAKE_C_COMPILER_LAUNCHER=ccache' \
-            --config-settings='cmake.define.CMAKE_CXX_COMPILER_LAUNCHER=ccache' \
+            --config-settings="cmake.define.CMAKE_C_COMPILER_LAUNCHER=$COMPILER_LAUNCHER" \
+            --config-settings="cmake.define.CMAKE_CXX_COMPILER_LAUNCHER=$COMPILER_LAUNCHER" \
             ${{ matrix.arch_flag }}
         shell: bash
 
@@ -208,8 +214,8 @@ jobs:
           cd "$GITHUB_WORKSPACE/examples/c++"
           mkdir build && cd build
           cmake .. -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+            -DCMAKE_C_COMPILER_LAUNCHER="$COMPILER_LAUNCHER" \
+            -DCMAKE_CXX_COMPILER_LAUNCHER="$COMPILER_LAUNCHER"
           cmake --build . --parallel $NPROC
           ./db-example
           ./core-example
@@ -224,8 +230,8 @@ jobs:
           cd "$GITHUB_WORKSPACE/examples/c"
           mkdir build && cd build
           cmake .. -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+            -DCMAKE_C_COMPILER_LAUNCHER="$COMPILER_LAUNCHER" \
+            -DCMAKE_CXX_COMPILER_LAUNCHER="$COMPILER_LAUNCHER"
           cmake --build . --parallel $NPROC
           ./c_api_basic_example
           ./c_api_collection_schema_example
