@@ -16,7 +16,7 @@
 
 #include "beam.h"
 
-#if defined(ZVEC_BEAM_NEON)
+#if defined(ZVEC_TURBO_HAVE_BEAM_NEON) && defined(__APPLE__) && TARGET_OS_OSX
 namespace zvec::turbo {
 
 class FlatBeamNeon : public BeamOperations<FlatBeamNeon>,
@@ -48,4 +48,4 @@ class BlockBeamNeon : public BeamOperations<BlockBeamNeon>,
 
 }  // namespace zvec::turbo
 
-#endif  // defined(ZVEC_BEAM_NEON)
+#endif  // macOS NEON

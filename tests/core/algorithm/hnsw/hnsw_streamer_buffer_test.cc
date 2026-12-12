@@ -276,8 +276,10 @@ TEST_F(HnswStreamerTest, BufferSearchDispatchReusesContextAcrossVisitModes) {
     vector[j] = 64.1f;
   }
 
-  SearchHeap expected_pool;
-  expected_pool.reset_pool(kDocCount, 16);
+  zvec::turbo::SearchPool expected_pool;
+  expected_pool.reset(kDocCount, 16);
+  const auto &expected_type = expected_pool.dispatch(
+      [](auto &pool) -> const std::type_info & { return typeid(pool); });
   for (const auto mode :
        {VisitFilter::ByteMap, VisitFilter::BitMap, VisitFilter::BloomFilter}) {
     SCOPED_TRACE(static_cast<int>(mode));
@@ -295,12 +297,11 @@ TEST_F(HnswStreamerTest, BufferSearchDispatchReusesContextAcrossVisitModes) {
       }
       ASSERT_EQ(0, read_streamer->search_impl(vector.data(), qmeta, ctx));
       EXPECT_EQ(mode, hnsw_ctx->visit_filter().get_mode());
-      hnsw_ctx->search_heap().dispatch([&](auto &active) {
+      hnsw_ctx->search_result().dispatch([&](auto &active) {
         if (filtered) {
           EXPECT_EQ(typeid(TopkHeap), typeid(active));
         } else {
-          expected_pool.dispatch(
-              [&](auto &pool) { EXPECT_EQ(typeid(pool), typeid(active)); });
+          EXPECT_EQ(expected_type, typeid(active));
         }
       });
       const std::vector<uint64_t> expected =

@@ -14,8 +14,7 @@
 
 #include "batch_topk_internal.h"
 
-#if defined(__SSE2__) || defined(_M_X64) || \
-    (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#if defined(ZVEC_TURBO_HAVE_BATCH_TOPK_SSE2)
 namespace zvec {
 namespace turbo {
 namespace batch_topk_internal {

@@ -14,7 +14,7 @@
 
 #include "batch_topk_internal.h"
 
-#if defined(__AVX512F__)
+#if defined(ZVEC_TURBO_HAVE_BATCH_TOPK_AVX512)
 namespace zvec {
 namespace turbo {
 namespace batch_topk_internal {

@@ -176,7 +176,7 @@ int HnswContext::update(const ailego::Params &params) {
     case kSearcherContext:
       if (params.has(PARAM_HNSW_SEARCHER_EF)) {
         params.get(PARAM_HNSW_SEARCHER_EF, &ef_);
-        search_heap_.limit(std::max(topk_, ef_));
+        search_result_.limit(std::max(topk_, ef_));
       }
 
       if (params.has(PARAM_HNSW_SEARCHER_PO)) {
@@ -204,7 +204,7 @@ int HnswContext::update(const ailego::Params &params) {
     case kStreamerContext:
       if (params.has(PARAM_HNSW_STREAMER_EF)) {
         params.get(PARAM_HNSW_STREAMER_EF, &ef_);
-        search_heap_.limit(std::max(topk_, ef_));
+        search_result_.limit(std::max(topk_, ef_));
       }
       params.get(PARAM_HNSW_STREAMER_EF, &ef_);
       params.get(PARAM_HNSW_STREAMER_PO, &po_);
@@ -266,7 +266,7 @@ int HnswContext::update_context(ContextType type, const IndexMeta &meta,
       }
 
       candidates_.limit(max_scan_num_);
-      search_heap_.limit(std::max(topk_, ef_));
+      search_result_.limit(std::max(topk_, ef_));
       break;
 
     case kStreamerContext:
@@ -280,7 +280,7 @@ int HnswContext::update_context(ContextType type, const IndexMeta &meta,
 
       update_heap_.limit(entity->l0_neighbor_cnt() + 1);
       candidates_.limit(max_scan_num_);
-      search_heap_.limit(std::max(topk_, ef_));
+      search_result_.limit(std::max(topk_, ef_));
       break;
 
     default:
@@ -303,8 +303,8 @@ int HnswContext::update_context(ContextType type, const IndexMeta &meta,
 void HnswContext::fill_random_to_topk_full() {
   static std::mt19937 mt(
       std::chrono::system_clock::now().time_since_epoch().count());
-  search_heap_.dispatch([&](auto &heap) {
-    const size_t capacity = SearchHeap::capacity(heap);
+  search_result_.dispatch([&](auto &heap) {
+    const size_t capacity = SearchResult::capacity(heap);
     if (static_cast<size_t>(heap.size()) >= capacity ||
         static_cast<size_t>(heap.size()) >= entity_->doc_cnt()) {
       return;
@@ -336,7 +336,7 @@ void HnswContext::fill_random_to_topk_full() {
       const auto id = gen();
       if (!visit_filter_.visited(id) && !myfilter(id)) {
         visit_filter_.set_visited(id);
-        SearchHeap::emplace(heap, id, dc_.dist(id));
+        SearchResult::emplace(heap, id, dc_.dist(id));
       }
     }
   });

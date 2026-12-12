@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -20,7 +21,7 @@
 #include <zvec/ailego/internal/platform.h>
 
 namespace zvec {
-namespace core {
+namespace turbo {
 
 // BlockHeap is a block-insert optimized alternative to LinearPool for graph
 // search. It receives candidates in batches (push_block) and maintains a
@@ -32,16 +33,8 @@ namespace core {
 // Graph prefetch remains a call-site policy. Callers that need to overlap the
 // current and next neighbor-row fetches can explicitly use pop_with_next().
 //
-// AVX2 requirement
-// ----------------
-// The implementation uses AVX2 intrinsics in push_block for the common case
-// where the pool is full and we need to filter a block of candidates against
-// the current distance threshold. The intrinsics are confined to
-// block_heap.cc and guarded with `#if defined(__AVX2__)`, so this header is
-// always safe to include. Callers MUST gate the invocation of BlockHeap-based
-// code paths on a runtime CpuFeatures::AVX2 check to avoid illegal
-// instructions when running on a low-arch machine with a binary built on a
-// higher-arch host.
+// AVX2 intrinsics stay in block_heap.cc. When the AVX2 kernel is built,
+// 调用者通过 isa_internal::supports_block_heap_avx2 检查对应 Profile。
 struct BlockHeap {
   BlockHeap() = default;
   ~BlockHeap() = default;
@@ -113,6 +106,15 @@ struct BlockHeap {
     return data_[i].second;
   }
 
+  template <typename Fn>
+  void for_each_sorted(size_t count, Fn &&fn) const {
+    const size_t end = (std::min)(count, static_cast<size_t>(size()));
+    for (size_t i = 0; i < end; ++i) {
+      const auto index = static_cast<int32_t>(i);
+      if (!fn(id(index), dist(index))) break;
+    }
+  }
+
   // Internal check-bit helpers (high bit marks a popped entry).
   static constexpr uint32_t kCheckedBit = 0x80000000u;
   static constexpr uint32_t kIdMask = 0x7FFFFFFFu;
@@ -135,5 +137,5 @@ struct BlockHeap {
   size_t cur_{0};
 };
 
-}  // namespace core
+}  // namespace turbo
 }  // namespace zvec

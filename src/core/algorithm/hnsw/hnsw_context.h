@@ -16,7 +16,7 @@
 #include <list>
 #include <map>
 #include <zvec/core/framework/index_context.h>
-#include "utility/search_heap.h"
+#include "utility/search_result.h"
 #include "utility/sparse_utility.h"
 #include "utility/visit_filter.h"
 #include "hnsw_dist_calculator.h"
@@ -52,7 +52,7 @@ class HnswContext : public IndexContext {
   //! Set topk of search result
   void set_topk(uint32_t val) override {
     topk_ = group_by_search() ? group_topk_ * group_num_ : val;
-    search_heap_.limit(std::max(topk_, ef_));
+    search_result_.limit(std::max(topk_, ef_));
   }
 
   //! Retrieve search result
@@ -186,7 +186,7 @@ class HnswContext : public IndexContext {
   inline void topk_to_keys(std::vector<uint64_t> &keys,
                            std::vector<float> *scores = nullptr) {
     keys.clear();
-    keys.reserve((std::min)(static_cast<size_t>(topk_), search_heap_.size()));
+    keys.reserve((std::min)(static_cast<size_t>(topk_), search_result_.size()));
     if (scores) {
       scores->clear();
       scores->reserve(keys.capacity());
@@ -202,12 +202,12 @@ class HnswContext : public IndexContext {
 
   inline void recal_topk_dist() {
     std::vector<std::pair<node_id_t, dist_t>> recalculated;
-    recalculated.reserve(search_heap_.size());
-    search_heap_.for_each([&](node_id_t id, dist_t) {
+    recalculated.reserve(search_result_.size());
+    search_result_.for_each([&](node_id_t id, dist_t) {
       recalculated.emplace_back(id, dc_.dist(id));
       return true;
     });
-    auto &topk = search_heap_.reset<TopkHeap>(std::max(topk_, ef_));
+    auto &topk = search_result_.reset_topk(std::max(topk_, ef_));
     for (const auto &item : recalculated) {
       topk.emplace(item);
     }
@@ -233,7 +233,7 @@ class HnswContext : public IndexContext {
     if (force_padding_topk_) {
       fill_random_to_topk_full();
     }
-    search_heap_.for_each_sorted(topk_, [&](node_id_t id, dist_t score) {
+    search_result_.for_each_sorted(topk_, [&](node_id_t id, dist_t score) {
       if (score > this->threshold()) {
         return false;
       }
@@ -428,8 +428,8 @@ class HnswContext : public IndexContext {
     return prune_selected_indices_;
   }
 
-  inline SearchHeap &search_heap() {
-    return search_heap_;
+  inline SearchResult &search_result() {
+    return search_result_;
   }
 
   inline VisitFilter &visit_filter() {
@@ -600,7 +600,7 @@ class HnswContext : public IndexContext {
   }
 
   inline void clear() {
-    search_heap_.clear();
+    search_result_.clear();
     dc_.clear();
     if (ailego_unlikely(this->debugging())) {
       stats_get_neighbors_cnt_ = 0u;
@@ -720,7 +720,7 @@ class HnswContext : public IndexContext {
   uint32_t magic_{0U};
   std::vector<IndexDocumentList> results_{};
   std::vector<IndexGroupDocumentList> group_results_{};
-  SearchHeap search_heap_{};
+  SearchResult search_result_{};
   TopkHeap update_heap_{};
   PendingNeighbors::node_type neighbor_write_slot_{};
   std::list<PendingInsertion> insertion_slot_;
