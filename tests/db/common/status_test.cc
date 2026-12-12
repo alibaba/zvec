@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "zvec/db/status.h"
+#include <vector>
 #include <gtest/gtest.h>
 
 using namespace zvec;
@@ -157,4 +158,39 @@ TEST(StatusTest, OutputStreamOperator) {
   oss2 << ok_status;
   EXPECT_FALSE(oss2.str().empty());
   EXPECT_NE(oss2.str().find("OK"), std::string::npos);
+}
+
+namespace {
+// Enums whose underlying type is wider than, or differently signed from, int.
+enum UnscopedUnsignedEnum : unsigned { kBigUnsignedEnum = 4000000000u };
+enum UnscopedSignedEnum : int { kNegativeEnum = -7 };
+enum class ScopedUnsignedEnum : unsigned { kBig = 4000000000u };
+}  // namespace
+
+// The three cases below are regressions against ailego's Alphameric formatter,
+// which zvec::detail::append_status replaced: each one behaved correctly there
+// and must keep behaving correctly here.
+
+TEST(StatusTest, NullCStringAppendsNothing) {
+  const char *null_text = nullptr;
+  EXPECT_EQ(Status::InvalidArgument(null_text).message(), "");
+  EXPECT_EQ(Status::InvalidArgument("a", null_text, "b").message(), "ab");
+  // A null literal reaches the same overload through a standard conversion.
+  EXPECT_EQ(Status::InvalidArgument(nullptr).message(), "");
+}
+
+TEST(StatusTest, VectorBoolProxyFormatsAsBool) {
+  std::vector<bool> flags{true, false};
+  // flags[i] is a proxy class, not a bool.
+  EXPECT_EQ(Status::InvalidArgument(flags[0], flags[1]).message(), "10");
+  const std::vector<bool> const_flags{false, true};
+  // A const subscript is a plain bool and takes the integral overload.
+  EXPECT_EQ(Status::InvalidArgument(const_flags[1]).message(), "1");
+}
+
+TEST(StatusTest, EnumKeepsItsUnderlyingSignedness) {
+  EXPECT_EQ(Status::InvalidArgument(kBigUnsignedEnum).message(), "4000000000");
+  EXPECT_EQ(Status::InvalidArgument(kNegativeEnum).message(), "-7");
+  EXPECT_EQ(Status::InvalidArgument(ScopedUnsignedEnum::kBig).message(),
+            "4000000000");
 }
