@@ -390,8 +390,9 @@ bool CodeCompoundFilter::init(const ailego::JsonObject &config) {
   return !words_.empty();
 }
 
-std::vector<Token> CodeCompoundFilter::filter(std::vector<Token> tokens) const {
-  return expand_groups(std::move(tokens), [this](auto &out, size_t first) {
+std::vector<Token> CodeCompoundFilter::filter_with_source(
+    std::vector<Token> tokens, std::string_view source) const {
+  return expand_groups(std::move(tokens), [&](auto &out, size_t first) {
     if (out.size() != first + 1) return;
     const auto &word = out[first].text;
     if (word.size() < 7 || word.size() > 32 || !english_word(word)) return;
@@ -403,12 +404,34 @@ std::vector<Token> CodeCompoundFilter::filter(std::vector<Token> tokens) const {
         split = i;
       }
     }
+    if (split == 0) return;
+
+    // This is a contiguous, unsplit word. Lowercase maps one codepoint to
+    // one codepoint, but may change byte widths (e.g. U+212A becomes k).
     const auto offset = out[first].offset;
-    if (split == 0 || offset > kAux - split) return;
+    size_t prefix_bytes = split;
+    if (!source.empty()) {
+      if (offset >= source.size()) return;
+      const auto raw = source.substr(offset);
+      const auto *data = reinterpret_cast<const uint8_t *>(raw.data());
+      prefix_bytes = 0;
+      for (size_t i = 0; i < split; ++i) {
+        int32_t cp;
+        size_t width;
+        if (prefix_bytes >= raw.size() ||
+            !decode_utf8_codepoint(data, raw.size(), prefix_bytes, &cp,
+                                   &width)) {
+          return;
+        }
+        prefix_bytes += width;
+      }
+      if (prefix_bytes >= raw.size()) return;
+    }
+    if (prefix_bytes > kAux - offset) return;
     auto suffix = word.substr(split);
     out.push_back({word.substr(0, split), offset, kAux});
-    out.push_back({std::move(suffix), static_cast<uint32_t>(offset + split),
-                   kAux});
+    out.push_back({std::move(suffix),
+                   static_cast<uint32_t>(offset + prefix_bytes), kAux});
   });
 }
 

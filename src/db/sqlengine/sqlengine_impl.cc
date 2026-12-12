@@ -292,7 +292,8 @@ Result<FtsCondInfo::Ptr> SQLEngineImpl::parse_fts_query(
     }
   } else {
     // Natural language match_string: tokenize and combine with default_op.
-    auto tokens = pipeline->process(fts.match_string_);
+    auto tokens = pipeline->process(fts.match_string_,
+                                    default_op == fts::FtsDefaultOperator::OR);
     if (tokens.empty()) {
       // Analyzer dropped everything → zero-doc query, not an error.
       return std::make_shared<FtsCondInfo>(field_name,

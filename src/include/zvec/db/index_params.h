@@ -1014,6 +1014,9 @@ class ZVEC_API VamanaIndexParams : public VectorIndexParams {
  *         a space-separated string of lowercase ASCII words (3-16 letters).
  *       - code_ngrams: consecutive pairs and triples within identifiers.
  *       - code_stem: add changed English stems alongside original tokens.
+ *       Indexing and default OR queries use these expansions. With
+ *       default_operator=and, match_string and query_string bare terms
+ *       only require the original code and lowercase tokens.
  *     lowercase:
  *       - no extra_params.
  *     ascii_folding:

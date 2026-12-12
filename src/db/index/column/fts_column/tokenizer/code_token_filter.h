@@ -53,7 +53,11 @@ class CodeNgramsFilter : public TokenFilter {
 class CodeCompoundFilter : public TokenFilter {
  public:
   bool init(const ailego::JsonObject &config) override;
-  std::vector<Token> filter(std::vector<Token> tokens) const override;
+  std::vector<Token> filter(std::vector<Token> tokens) const override {
+    return filter_with_source(std::move(tokens), {});
+  }
+  std::vector<Token> filter_with_source(
+      std::vector<Token> tokens, std::string_view source) const override;
   const char *name() const override {
     return "code_compound";
   }

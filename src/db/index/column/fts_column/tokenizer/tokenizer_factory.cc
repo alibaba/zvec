@@ -70,14 +70,16 @@ Result<PreparedTokenizerPipeline> TokenizerFactory::prepare(
   }
 
   std::vector<TokenFilterPtr> filters;
+  std::vector<TokenFilterPtr> expansions;
   // Expansions operate on groups of primary and auxiliary terms. A second
   // split or a prior stemmer would invalidate the original part boundaries.
   const auto &names = params.filters;
   static const std::vector<std::string> stages{
       "code_compound", "code_ngrams", "code_stem"};
-  if (std::any_of(names.begin(), names.end(), [&](const auto &name) {
-        return std::find(stages.begin(), stages.end(), name) != stages.end();
-      })) {
+  const auto is_expansion = [&](const auto &name) {
+    return std::find(stages.begin(), stages.end(), name) != stages.end();
+  };
+  if (std::any_of(names.begin(), names.end(), is_expansion)) {
     if (names.size() < 3 || names[0] != "code" || names[1] != "lowercase" ||
         !std::is_sorted(names.begin() + 2, names.end()) ||
         !std::includes(stages.begin(), stages.end(), names.begin() + 2,
@@ -97,11 +99,12 @@ Result<PreparedTokenizerPipeline> TokenizerFactory::prepare(
       return tl::make_unexpected(Status::InvalidArgument(
           "TokenizerFactory: failed to init filter: ", filter_name));
     }
-    filters.push_back(std::move(filter));
+    auto &group = is_expansion(filter_name) ? expansions : filters;
+    group.push_back(std::move(filter));
   }
 
-  auto pipeline = std::make_shared<TokenizerPipeline>(std::move(tokenizer),
-                                                      std::move(filters));
+  auto pipeline = std::make_shared<TokenizerPipeline>(
+      std::move(tokenizer), std::move(filters), std::move(expansions));
   if (jieba && !jieba->is_valid()) {
     return std::async(std::launch::deferred,
                       [jieba, pipeline]() -> Result<TokenizerPipelinePtr> {
@@ -118,10 +121,16 @@ Result<PreparedTokenizerPipeline> TokenizerFactory::prepare(
   return ready.get_future().share();
 }
 
-std::vector<Token> TokenizerPipeline::process(const std::string &text) const {
+std::vector<Token> TokenizerPipeline::process(const std::string &text,
+                                              bool expand_code) const {
   std::vector<Token> tokens = tokenizer_->tokenize(text);
   for (const auto &filter : filters_) {
     tokens = filter->filter(std::move(tokens));
+  }
+  if (expand_code) {
+    for (const auto &filter : expansions_) {
+      tokens = filter->filter_with_source(std::move(tokens), text);
+    }
   }
   return tokens;
 }
