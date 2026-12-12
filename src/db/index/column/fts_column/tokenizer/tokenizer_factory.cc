@@ -74,8 +74,8 @@ Result<PreparedTokenizerPipeline> TokenizerFactory::prepare(
   // Expansions operate on groups of primary and auxiliary terms. A second
   // split or a prior stemmer would invalidate the original part boundaries.
   const auto &names = params.filters;
-  static const std::vector<std::string> stages{
-      "code_compound", "code_ngrams", "code_stem"};
+  static const std::vector<std::string> stages{"code_compound", "code_ngrams",
+                                               "code_stem"};
   const auto is_expansion = [&](const auto &name) {
     return std::find(stages.begin(), stages.end(), name) != stages.end();
   };

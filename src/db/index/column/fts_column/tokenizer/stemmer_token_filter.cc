@@ -85,9 +85,9 @@ std::vector<Token> StemmerTokenFilter::filter(std::vector<Token> tokens) const {
         continue;
       }
       const auto &word = original.text;
-      if (word.size() < 3 ||
-          !std::all_of(word.begin(), word.end(),
-                       [](char c) { return c >= 'a' && c <= 'z'; })) {
+      if (word.size() < 3 || !std::all_of(word.begin(), word.end(), [](char c) {
+            return c >= 'a' && c <= 'z';
+          })) {
         continue;
       }
     }

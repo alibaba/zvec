@@ -362,9 +362,9 @@ std::vector<Token> CodeNgramsFilter::filter(std::vector<Token> tokens) const {
            ++size) {
         gram += out[start + size - 1].text;
         if (gram.size() < 5 || gram.size() > 48) continue;
-        const auto duplicate = std::any_of(
-            out.begin() + first, out.end(),
-            [&](const Token &token) { return token.text == gram; });
+        const auto duplicate =
+            std::any_of(out.begin() + first, out.end(),
+                        [&](const Token &token) { return token.text == gram; });
         if (!duplicate) out.push_back({gram, out[start].offset, kAux});
       }
     }
