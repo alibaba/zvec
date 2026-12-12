@@ -5899,7 +5899,7 @@ TEST(IndexInterface, NativeFp16CandidateBatchAroundTwelveIsExact) {
   }
 }
 
-TEST(IndexInterface, FlatOverwriteConflictIsRetryableBusyAndCloseIsNoReady) {
+TEST(IndexInterface, FlatFillMissingIdReportsBusyAndCloseIsNoReady) {
   auto &budget = ::zvec::ailego::PoolPayloadBudget::get_instance();
   const size_t prev_cap = budget.capacity();
   ASSERT_EQ(0, budget.init(64UL << 20));
@@ -5928,7 +5928,8 @@ TEST(IndexInterface, FlatOverwriteConflictIsRetryableBusyAndCloseIsNoReady) {
   auto ctx = streamer->create_context();
 
   std::vector<float> v1(kDim, 1.0F), v9(kDim, 9.0F);
-  ASSERT_EQ(0, streamer->add_impl(42u, v1.data(), qmeta, ctx));
+  // Inserting ID 1 first leaves a placeholder at position 0.
+  ASSERT_EQ(0, streamer->add_with_id_impl(1u, v1.data(), qmeta, ctx));
 
   auto session = std::make_shared<std::atomic<bool>>(true);
   zvec::core::MergedProviderIndexHolder::Source source;
@@ -5938,7 +5939,8 @@ TEST(IndexInterface, FlatOverwriteConflictIsRetryableBusyAndCloseIsNoReady) {
   zvec::core::MergedProviderIndexHolder holder(qmeta, {source}, {}, false);
   ASSERT_EQ(0, holder.init(zvec::core::IndexFilter()));
 
-  // Overwrite row 0 mid-iteration -> Busy without poisoning holder.
+  // Fill position 0 after the iterator has observed its placeholder key.
+  // Only this iterator should report Busy. The holder remains usable.
   zvec::core::IndexHolder::Iterator::Pointer iter;
   ASSERT_EQ(0, holder.create_sequential_iterator(&iter));
   ASSERT_EQ(0, streamer->add_with_id_impl(0u, v9.data(), qmeta, ctx));
