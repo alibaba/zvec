@@ -89,23 +89,6 @@ inline int CreateHolderIterator(IndexHolder *holder,
   return 0;
 }
 
-// Some providers expose physical slots, including holes, to ordinary readers.
-// Merge iterates only live rows but still uses count() as the source ID span.
-class MergeIteratorHolder {
- public:
-  virtual ~MergeIteratorHolder() = default;
-  virtual int create_merge_iterator(IndexHolder::Iterator::Pointer *out) = 0;
-};
-
-inline int CreateMergeIterator(IndexHolder *holder,
-                               IndexHolder::Iterator::Pointer *out,
-                               int null_error = IndexError_Runtime) {
-  if (auto *source = dynamic_cast<MergeIteratorHolder *>(holder)) {
-    return source->create_merge_iterator(out);
-  }
-  return CreateHolderIterator(holder, out, null_error);
-}
-
 // Internal, optional capability; does not change the public IndexBuilder ABI.
 // Allows callers to release cached dump-only lookup tables while keeping the
 // built result and input filter plan intact for retry.

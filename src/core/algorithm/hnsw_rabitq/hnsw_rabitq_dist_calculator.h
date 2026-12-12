@@ -173,36 +173,6 @@ class HnswRabitqAddDistCalculator {
     batch_distance_(vecs, query_, num, dim_, distances, nullptr);
   }
 
-  int neighbor_distances(const node_id_t *ids, uint32_t count,
-                         dist_t *distances) {
-    std::vector<IndexStorage::MemoryBlock> blocks;
-    const int ret = get_vectors(ids, count, blocks);
-    if (ailego_likely(ret == 0)) {
-      constexpr uint32_t kPrefetchCount = 24;
-      for (uint32_t i = 0; i < std::min(kPrefetchCount, count); ++i) {
-        ailego_prefetch(blocks[i].data());
-      }
-      std::vector<const void *> vectors(count);
-      for (uint32_t i = 0; i < count; ++i) vectors[i] = blocks[i].data();
-      batch_dist(vectors.data(), count, distances);
-      return 0;
-    }
-    if (ret != IndexError_NoMemory) return ret;
-
-    // A provider may be able to pin one row but not the whole batch. Release
-    // partial pins and charge the same single scan step as batch_dist().
-    blocks.clear();
-    for (uint32_t i = 0; i < count; ++i) {
-      IndexStorage::MemoryBlock block;
-      const int status = get_vector(ids[i], block);
-      if (status != 0) return status;
-      const void *vector = block.data();
-      batch_distance_(&vector, query_, 1, dim_, distances + i, nullptr);
-    }
-    ++compare_cnt_;
-    return 0;
-  }
-
   inline dist_t batch_dist(node_id_t id) {
     compare_cnt_++;
 

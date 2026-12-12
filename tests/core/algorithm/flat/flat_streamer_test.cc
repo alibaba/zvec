@@ -298,11 +298,10 @@ TEST_F(FlatStreamerTest,
       auto fill_heap = [&]() {
         flat->reset_results(1);
         auto *heap = flat->result_heap();
-        // Candidate hits have no scored physical slot.
-        heap->emplace(100, 3.0f, kInvalidNodeId);
-        heap->emplace(103, 1.0f, kInvalidNodeId);
-        heap->emplace(101, 1.0f, kInvalidNodeId);
-        heap->emplace(102, 2.0f, kInvalidNodeId);
+        heap->emplace(100, 3.0f);
+        heap->emplace(103, 1.0f);
+        heap->emplace(101, 1.0f);
+        heap->emplace(102, 2.0f);
       };
       fill_heap();
       ASSERT_EQ(0, flat->topk_to_result(0));

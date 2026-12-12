@@ -31,7 +31,6 @@ namespace core {
 template <size_t BATCH_SIZE>
 class FlatStreamerProvider : public StorageBackedIndexProvider,
                              public SequentialIteratorHolder,
-                             public MergeIteratorHolder,
                              public StableVectorHolder {
  public:
   //! Constructor
@@ -51,13 +50,16 @@ class FlatStreamerProvider : public StorageBackedIndexProvider,
     return owner_->is_open() ? owner_->entity().creater_iterator() : nullptr;
   }
 
-  int create_sequential_iterator(
-      IndexHolder::Iterator::Pointer *iter) override {
-    return make_iterator(iter, /*live_only=*/false);
-  }
-
-  int create_merge_iterator(IndexHolder::Iterator::Pointer *iter) override {
-    return make_iterator(iter, /*live_only=*/true);
+  int create_sequential_iterator(IndexHolder::Iterator::Pointer *iter) override
+      try {
+    if (!iter) return IndexError_InvalidArgument;
+    if (!owner_->is_open()) return IndexError_NoReady;
+    auto candidate = owner_->entity().create_iterator_or_throw();
+    if (!candidate) return IndexError_Runtime;
+    *iter = std::move(candidate);
+    return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
   }
 
   int retain_stable_data(std::shared_ptr<const void> *lifetime) override {
@@ -128,17 +130,6 @@ class FlatStreamerProvider : public StorageBackedIndexProvider,
   }
 
  private:
-  int make_iterator(IndexHolder::Iterator::Pointer *iter, bool live_only) try {
-    if (!iter) return IndexError_InvalidArgument;
-    if (!owner_->is_open()) return IndexError_NoReady;
-    auto candidate = owner_->entity().create_iterator_or_throw(live_only);
-    if (!candidate) return IndexError_Runtime;
-    *iter = std::move(candidate);
-    return 0;
-  } catch (const std::bad_alloc &) {
-    return IndexError_NoMemory;
-  }
-
   //! Members
   const FlatStreamer<BATCH_SIZE> *owner_{nullptr};
   uint32_t total_vector_count_{0};

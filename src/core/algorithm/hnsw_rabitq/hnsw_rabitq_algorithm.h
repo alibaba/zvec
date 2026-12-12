@@ -37,10 +37,11 @@ class HnswRabitqAlgorithm {
   //! Cleanup HnswRabitqAlgorithm
   int cleanup();
 
-  //! Find neighbors before publishing the node. With an explicit ID, the
-  //! primary key is also the requested physical slot.
-  int add_node(key_t key, const void *vector, level_t level,
-               HnswRabitqContext *ctx, bool with_id);
+  //! Add a node to hnsw graph
+  //! @id:     the node unique id
+  //! @level:  a node will be add to graph in each level [0, level]
+  //! return 0 on success, or errCode in failure
+  int add_node(node_id_t id, level_t level, HnswRabitqContext *ctx);
 
   //! Initiate HnswRabitqAlgorithm
   int init() {
@@ -76,8 +77,8 @@ class HnswRabitqAlgorithm {
 
  private:
   //! Select in upper layer to get entry point for next layer search
-  int select_entry_point(level_t level, node_id_t *entry_point,
-                         ResultRecord *dist, HnswRabitqContext *ctx) const;
+  void select_entry_point(level_t level, node_id_t *entry_point,
+                          ResultRecord *dist, HnswRabitqContext *ctx) const;
 
   //! update node id neighbors from topkHeap, and reverse link is also updated
   void add_neighbors(node_id_t id, level_t level, TopkHeap &topk_heap,
@@ -86,9 +87,9 @@ class HnswRabitqAlgorithm {
   //! Given a node id and level, search the nearest neighbors in graph
   //! Note: the nearest neighbors result keeps in topk, and entry_point and
   //! dist will be updated to current level nearest node id and distance
-  int search_neighbors(level_t level, node_id_t *entry_point,
-                       ResultRecord *dist, TopkHeap &topk,
-                       HnswRabitqContext *ctx) const;
+  void search_neighbors(level_t level, node_id_t *entry_point,
+                        ResultRecord *dist, TopkHeap &topk,
+                        HnswRabitqContext *ctx) const;
 
   //! Update the node's neighbors
   void update_neighbors(HnswRabitqAddDistCalculator &dc, node_id_t id,

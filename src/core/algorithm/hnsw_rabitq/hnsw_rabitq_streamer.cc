@@ -611,10 +611,16 @@ int HnswRabitqStreamer::add_with_id_impl(
   }
 
   level_t level = alg_->get_random_level();
-  ret = alg_->add_node(id, converted_vector.data(), level, ctx,
-                       /*with_id=*/true);
+  ret = entity_.add_vector_with_id(level, id, converted_vector.data());
   if (ailego_unlikely(ret != 0)) {
-    LOG_ERROR("Hnsw streamer add node failed, ret=%d", ret);
+    LOG_ERROR("Hnsw streamer add vector failed");
+    (*stats_.mutable_discarded_count())++;
+    return ret;
+  }
+
+  ret = alg_->add_node(id, level, ctx);
+  if (ailego_unlikely(ret != 0)) {
+    LOG_ERROR("Hnsw steamer add node failed");
     (*stats_.mutable_discarded_count())++;
     return ret;
   }
@@ -701,10 +707,17 @@ int HnswRabitqStreamer::add_impl(uint64_t pkey, const void *query,
   }
 
   level_t level = alg_->get_random_level();
-  ret = alg_->add_node(pkey, converted_vector.data(), level, ctx,
-                       /*with_id=*/false);
+  node_id_t id;
+  ret = entity_.add_vector(level, pkey, converted_vector.data(), &id);
   if (ailego_unlikely(ret != 0)) {
-    LOG_ERROR("Hnsw streamer add node failed, ret=%d", ret);
+    LOG_ERROR("Hnsw streamer add vector failed");
+    (*stats_.mutable_discarded_count())++;
+    return ret;
+  }
+
+  ret = alg_->add_node(id, level, ctx);
+  if (ailego_unlikely(ret != 0)) {
+    LOG_ERROR("Hnsw steamer add node failed");
     (*stats_.mutable_discarded_count())++;
     return ret;
   }

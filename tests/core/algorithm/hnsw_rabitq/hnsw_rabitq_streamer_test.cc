@@ -21,7 +21,7 @@
 #include "zvec/ailego/utility/file_helper.h"
 #include "zvec/core/framework/index_holder.h"
 #include "zvec/core/framework/index_streamer.h"
-#include "hnsw_rabitq_context.h"
+#include "hnsw_rabitq_streamer.h"
 #include "rabitq_converter.h"
 #include "rabitq_reformer.h"
 
@@ -81,114 +81,6 @@ TEST_F(HnswRabitqStreamerTest, TestFirstUpperNeighbor) {
   ASSERT_EQ(0, entity.add_vector(1, 0, vector.data(), &id));
   ASSERT_EQ(0U, id);
   ASSERT_EQ(0, entity.close());
-}
-
-TEST_F(HnswRabitqStreamerTest, NeighborReadFailures) {
-  struct Provider : MultiPassIndexProvider<IndexMeta::DT_FP32> {
-    using Base = MultiPassIndexProvider<IndexMeta::DT_FP32>;
-    using Base::Base;
-    using Base::get_vector;
-    int batch_error{0};
-    int single_error{0};
-    uint64_t failed_key{0};
-    mutable size_t batches{0};
-
-    int get_vector(uint64_t key,
-                   IndexStorage::MemoryBlock &block) const override {
-      if (single_error && key == failed_key) return single_error;
-      return Base::get_vector(key, block);
-    }
-    int get_vectors(
-        const uint64_t *keys, uint32_t count,
-        std::vector<IndexStorage::MemoryBlock> &blocks) const override {
-      ++batches;
-      if (batch_error) return batch_error;
-      return Base::get_vectors(keys, count, blocks);
-    }
-  };
-  auto provider = make_shared<Provider>(dim);
-  auto make_row = [](size_t i) {
-    NumericalVector<float> row(dim);
-    for (size_t j = 0; j < dim; ++j) {
-      row[j] = static_cast<float>((i * 27 + j * 17) % 43) / 4;
-    }
-    return row;
-  };
-  for (size_t i = 0; i < 257; ++i) {
-    if (i != 2) ASSERT_TRUE(provider->emplace(i, make_row(i)));
-  }
-  RabitqConverter converter;
-  ASSERT_EQ(0, converter.init(*index_meta_ptr_, {}));
-  ASSERT_EQ(0, converter.train(provider));
-  std::shared_ptr<IndexReformer> reformer;
-  ASSERT_EQ(0, converter.to_reformer(&reformer));
-  IndexStreamer::Pointer graph = std::make_shared<HnswRabitqStreamer>(
-      provider, std::dynamic_pointer_cast<RabitqReformer>(reformer));
-  Params params;
-  params.set("proxima.hnsw_rabitq.streamer.max_neighbor_count", 16U);
-  params.set("proxima.hnsw_rabitq.streamer.upper_neighbor_count", 8U);
-  params.set("proxima.hnsw_rabitq.streamer.scaling_factor", 64U);
-  params.set("proxima.hnsw_rabitq.general.dimension", dim);
-  ASSERT_EQ(0, graph->init(*index_meta_ptr_, params));
-  auto storage = IndexFactory::CreateStorage("MMapFileStorage");
-  ASSERT_EQ(0, storage->init({}));
-  ASSERT_EQ(0, storage->open(dir_ + "/neighbor-reads", true));
-  ASSERT_EQ(0, graph->open(storage));
-  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
-  auto context = graph->create_context();
-  for (uint32_t i = 0; i < 2; ++i) {
-    ASSERT_EQ(0, graph->add_impl(i, provider->get_vector(i), qmeta, context));
-  }
-  context = graph->create_context();
-  auto &ctx = dynamic_cast<HnswRabitqContext &>(*context);
-  const auto entry = ctx.get_entity().entry_point();
-  ASSERT_LE(entry, 1u);
-  const auto nearest = 1 - entry;
-  ASSERT_TRUE(provider->emplace(2, make_row(nearest)));
-  const auto *query = provider->get_vector(2);
-  auto count = [&] {
-    auto current = graph->create_context();
-    return dynamic_cast<HnswRabitqContext &>(*current).get_entity().doc_cnt();
-  };
-  provider->failed_key = entry;
-  provider->single_error = IndexError_ReadData;
-  ASSERT_EQ(IndexError_ReadData, graph->add_impl(2, query, qmeta, context));
-  EXPECT_EQ(2u, count());
-  provider->single_error = 0;
-  provider->batch_error = IndexError_ReadData;
-  ASSERT_EQ(IndexError_ReadData, graph->add_impl(2, query, qmeta, context));
-  EXPECT_EQ(2u, count());
-  provider->batch_error = IndexError_NoMemory;
-  provider->failed_key = nearest;
-  provider->single_error = IndexError_NoMemory;
-  ASSERT_EQ(IndexError_NoMemory,
-            graph->add_with_id_impl(2, query, qmeta, context));
-  EXPECT_EQ(2u, count());
-  provider->single_error = 0;
-  provider->batches = 0;
-  ASSERT_EQ(0, graph->add_impl(2, query, qmeta, context));
-  EXPECT_GT(provider->batches, 0u);
-  EXPECT_EQ(3u, count());
-  const auto neighbors = ctx.get_entity().get_neighbors(0, 2);
-  ASSERT_GT(neighbors.size(), 0u);
-  EXPECT_EQ(nearest, neighbors[0]);
-
-  // Reads of multiple neighbors must consume just one scan step in both
-  // paths, even when the provider only has space for one row at a time.
-  const node_id_t ids[] = {0, 1};
-  float batch[2], fallback[2];
-  auto &dc = ctx.dist_calculator();
-  dc.clear_compare_cnt();
-  ASSERT_EQ(0, dc.neighbor_distances(ids, 2, fallback));
-  EXPECT_EQ(1u, ctx.get_scan_num());
-  provider->batch_error = 0;
-  ASSERT_EQ(0, dc.neighbor_distances(ids, 2, batch));
-  EXPECT_EQ(2u, ctx.get_scan_num());
-  EXPECT_FLOAT_EQ(batch[0], fallback[0]);
-  EXPECT_FLOAT_EQ(batch[1], fallback[1]);
-  context.reset();
-  ASSERT_EQ(0, graph->close());
-  ASSERT_EQ(0, storage->close());
 }
 
 TEST_F(HnswRabitqStreamerTest, TestBuildAndSearch) {
