@@ -207,9 +207,11 @@ TEST_F(IVFBuilderTest, TwoPassHolderKeepsSuccessfulSecondPass) {
   prepare_index_holder(0, 8);
   auto source = std::make_shared<SinglePassIteratorErrorHolder>(
       holder_, holder_->count() + 1, IteratorErrorOperation::kValidity);
+  source->set_slot_count(12);
   auto two_pass = IndexHelper::MakeTwoPassHolder(source);
   ASSERT_NE(nullptr, two_pass);
   ASSERT_NE(source.get(), two_pass.get());
+  EXPECT_EQ(12U, two_pass->slot_count());
   for (size_t pass = 0; pass < 2; ++pass) {
     SCOPED_TRACE(pass);
     auto iter = two_pass->create_iterator();
@@ -226,6 +228,69 @@ TEST_F(IVFBuilderTest, TwoPassHolderKeepsSuccessfulSecondPass) {
     EXPECT_EQ(holder_->count(), read_count);
     EXPECT_EQ(0, iter->status());
   }
+}
+
+TEST_F(IVFBuilderTest, LegacyTombstoneIsSkippedBeforeFiltering) {
+  auto source =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dimension_);
+  for (uint32_t i = 0; i < 16; ++i) {
+    ASSERT_TRUE(source->emplace(i == 8 ? UINT64_MAX : i,
+                                NumericalVector<float>(dimension_, i)));
+  }
+  auto builder = IndexFactory::CreateBuilder("IVFBuilder");
+  ASSERT_EQ(0, builder->init(index_meta_, params_));
+  auto dumper = IndexFactory::CreateDumper("MemoryDumper");
+  const std::string path = "ivf_filtered_legacy_tombstone";
+  ASSERT_EQ(0, dumper->create(path));
+  ASSERT_EQ(0, IndexBuilder::TrainBuildAndDump(builder, source, dumper));
+  ASSERT_EQ(0, dumper->close());
+  auto storage = IndexFactory::CreateStorage("MemoryReadStorage");
+  ASSERT_EQ(0, storage->open(path, false));
+  auto streamer = IndexFactory::CreateStreamer("IVFStreamer");
+  params_.set(PARAM_IVF_SEARCHER_DOCUMENT_IDS, true);
+  ASSERT_EQ(0, streamer->init(index_meta_, params_));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto ctx = streamer->create_context();
+  ctx->set_topk(16);
+  uint32_t calls = 0;
+  ctx->set_filter([&](uint64_t key) {
+    EXPECT_NE(UINT64_MAX, key);
+    ++calls;
+    return false;
+  });
+  NumericalVector<float> query(dimension_, 0);
+  ASSERT_EQ(0, streamer->search_bf_impl(
+                   query.data(), IndexQueryMeta(IndexMeta::DT_FP32, dimension_),
+                   1, ctx));
+  EXPECT_EQ(15U, calls);
+  EXPECT_EQ(15U, ctx->result().size());
+}
+
+TEST_F(IVFBuilderTest, OnePassBuildPersistsTrailingEmptySlots) {
+  auto source =
+      std::make_shared<OnePassIndexHolder<IndexMeta::DT_FP32>>(dimension_);
+  for (uint32_t id = 0; id < 16; ++id) {
+    ASSERT_TRUE(source->emplace(id, NumericalVector<float>(dimension_, id)));
+  }
+  source->set_slot_count(20);
+  auto builder = IndexFactory::CreateBuilder("IVFBuilder");
+  ASSERT_NE(nullptr, builder);
+  ASSERT_EQ(0, builder->init(index_meta_, params_));
+  auto dumper = IndexFactory::CreateDumper("MemoryDumper");
+  const std::string path = "ivf_one_pass_trailing_slots";
+  ASSERT_EQ(0, dumper->create(path));
+  ASSERT_EQ(0, IndexBuilder::TrainBuildAndDump(builder, source, dumper));
+  ASSERT_EQ(0, dumper->close());
+
+  auto storage = IndexFactory::CreateStorage("MemoryReadStorage");
+  ASSERT_EQ(0, storage->open(path, false));
+  auto streamer = IndexFactory::CreateStreamer("IVFStreamer");
+  ASSERT_EQ(0, streamer->init(index_meta_, params_));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto provider = streamer->create_provider();
+  ASSERT_NE(nullptr, provider);
+  EXPECT_EQ(16U, provider->count());
+  EXPECT_EQ(20U, provider->slot_count());
 }
 
 TEST_F(IVFBuilderTest, MaterializationPreservesIteratorReadError) {
@@ -814,12 +879,18 @@ class StableTestHolder : public IndexHolder, public StableVectorHolder {
   size_t count() const override {
     return reported_count ? reported_count : delegate_->count();
   }
-  size_t dimension() const override { return delegate_->dimension(); }
+  size_t dimension() const override {
+    return delegate_->dimension();
+  }
   IndexMeta::DataType data_type() const override {
     return delegate_->data_type();
   }
-  size_t element_size() const override { return delegate_->element_size(); }
-  bool multipass() const override { return true; }
+  size_t element_size() const override {
+    return delegate_->element_size();
+  }
+  bool multipass() const override {
+    return true;
+  }
   IndexHolder::Iterator::Pointer create_iterator() override {
     ++iterations;
     return delegate_->create_iterator();
@@ -846,7 +917,8 @@ TEST_F(IVFBuilderTest, StableSourceKeepsOriginalAddressesAndBackingData) {
   auto source = std::make_shared<StableTestHolder>(holder_);
   std::shared_ptr<const void> lifetime;
   ASSERT_EQ(0, source->retain_stable_data(&lifetime));
-  IVFBuilder::RandomAccessIndexHolder borrowed(index_meta_, std::move(lifetime));
+  IVFBuilder::RandomAccessIndexHolder borrowed(index_meta_,
+                                               std::move(lifetime));
   ASSERT_EQ(0, borrowed.reserve(source->count()));
   const void *first = nullptr;
   for (auto iter = source->create_iterator(); iter->is_valid(); iter->next()) {
@@ -873,7 +945,8 @@ TEST_F(IVFBuilderTest,
        OrdinalNoMemoryDoesNotFallBackToStableAndBorrowedTablesAreBudgeted) {
   struct RestorePool {
     ~RestorePool() {
-      EXPECT_EQ(0, zvec::ailego::MemoryLimitPool::get_instance().init(prev_cap));
+      EXPECT_EQ(0,
+                zvec::ailego::MemoryLimitPool::get_instance().init(prev_cap));
     }
     const size_t prev_cap{
         zvec::ailego::MemoryLimitPool::get_instance().capacity()};
@@ -960,8 +1033,8 @@ TEST_F(IVFBuilderTest, StableSourceSupportsTransformsAndRepeatedDumps) {
   // automatic Cosine/IP centroid converters all retain the original data.
   for (int mode : {0, 1, 2, 3, 4}) {
     SCOPED_TRACE(mode);
-    auto input = std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(
-        dimension_);
+    auto input =
+        std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dimension_);
     // Primary keys deliberately differ from ordinal IDs and arrive unsorted.
     for (size_t i = 0; i < 103; ++i) {
       input->emplace(1000 + (103 - i) * 3,
@@ -1013,7 +1086,8 @@ TEST_F(IVFBuilderTest, StableSourceSupportsTransformsAndRepeatedDumps) {
            iter->next()) {
         const void *actual = provider->get_vector(iter->key());
         ASSERT_NE(nullptr, actual);
-        EXPECT_EQ(0, std::memcmp(actual, iter->data(), expected->element_size()));
+        EXPECT_EQ(0,
+                  std::memcmp(actual, iter->data(), expected->element_size()));
       }
       provider.reset();
       ASSERT_EQ(0, streamer->close());
@@ -1054,9 +1128,9 @@ TEST_F(IVFBuilderTest, StableSourceValidatesLifetimeAndCounts) {
 
 TEST_F(IVFBuilderTest, StableSourcePreservesIteratorReadErrors) {
   prepare_index_holder(100, 103);
-  for (auto operation : {IteratorErrorOperation::kValidity,
-                         IteratorErrorOperation::kKey,
-                         IteratorErrorOperation::kData}) {
+  for (auto operation :
+       {IteratorErrorOperation::kValidity, IteratorErrorOperation::kKey,
+        IteratorErrorOperation::kData}) {
     IVFBuilder builder;
     ASSERT_EQ(0, builder.init(index_meta_, params_));
     ASSERT_EQ(0, builder.train(threads_, holder_));

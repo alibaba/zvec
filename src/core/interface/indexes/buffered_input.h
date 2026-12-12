@@ -31,6 +31,7 @@ class BufferedInput final : public core::IndexHolder,
  public:
   BufferedInput(core::IndexQueryMeta meta, std::string prefix);
   ~BufferedInput() override;
+  // NULL reserves a positional row without allocating a vector page.
   int add(uint32_t key, const void *data);
   int fetch(uint32_t key, std::string *out) const;
   int fetch(uint32_t key, ailego::BudgetedStringBuffer *out) const;
@@ -42,6 +43,7 @@ class BufferedInput final : public core::IndexHolder,
   void clear();
 
   size_t count() const override;
+  size_t slot_count() const override;
   size_t dimension() const override;
   core::IndexMeta::DataType data_type() const override;
   size_t element_size() const override;

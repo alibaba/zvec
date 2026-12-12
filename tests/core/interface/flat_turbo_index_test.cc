@@ -30,6 +30,7 @@
 #include <zvec/core/interface/index_factory.h>
 #include <zvec/core/interface/index_param.h>
 #include <zvec/core/interface/index_param_builders.h>
+#include "algorithm/flat/flat_utility.h"
 #include "tests/test_util.h"
 
 using namespace zvec::core_interface;
@@ -502,7 +503,9 @@ void BuildLegacyInt8IndexFile(const std::string &path, MetricType metric,
 
   auto streamer = core::IndexFactory::CreateStreamer("FlatStreamer");
   ASSERT_NE(nullptr, streamer);
-  ASSERT_EQ(0, streamer->init(quantized_meta, zvec::ailego::Params()));
+  zvec::ailego::Params params;
+  params.set(core::PARAM_FLAT_USE_ID_MAP, false);
+  ASSERT_EQ(0, streamer->init(quantized_meta, params));
   auto storage = core::IndexFactory::CreateStorage("MMapFileStorage");
   ASSERT_NE(nullptr, storage);
   ASSERT_EQ(0, storage->init(zvec::ailego::Params()));
@@ -543,7 +546,7 @@ void CheckLegacyLayoutReopen(MetricType metric) {
   auto index = IndexFactory::CreateAndInitIndex(*param);
   ASSERT_NE(nullptr, index);
   ASSERT_EQ(
-      0, index->open(index_name, {StorageOptions::StorageType::kMMAP, false}));
+      0, index->open(index_name, {StorageOptions::StorageType::kMMAP, true}));
 
   auto got = RunSearch(index.get(), vectors[7]);
   ASSERT_EQ(kTopK, got.rows.size());
@@ -564,6 +567,13 @@ void CheckLegacyLayoutReopen(MetricType metric) {
   ASSERT_EQ(0, index->add(vector_data, static_cast<uint32_t>(kVectorCount)));
   ASSERT_EQ(0, index->close());
 
+  const auto fresh = index_name + ".fresh";
+  zvec::test_util::RemoveTestFiles(fresh);
+  ASSERT_EQ(0, index->open(fresh, {StorageOptions::StorageType::kMMAP, true}));
+  EXPECT_EQ("Int8Quantizer", index->index_searcher()->meta().quantizer_name());
+  ASSERT_EQ(0, index->add(vector_data, 0));
+  ASSERT_EQ(0, index->close());
+  zvec::test_util::RemoveTestFiles(fresh);
   zvec::test_util::RemoveTestFiles(index_name);
 }
 

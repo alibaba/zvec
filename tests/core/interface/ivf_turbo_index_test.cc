@@ -204,12 +204,16 @@ TEST_P(IVFTurboIndexTest, AddTrainSearchFetchAndReopenWithDefaultQuantizer) {
 }
 
 TEST_P(IVFTurboIndexTest, MergeDecodesSourceVectorsBeforeRebuilding) {
-  auto source =
-      IndexFactory::CreateAndInitIndex(*param(std::get<0>(GetParam())));
+  // Builder-backed indexes collect and merge document rows in either mode.
+  auto source_param = param(std::get<0>(GetParam()));
+  source_param->use_id_map = true;
+  auto source = IndexFactory::CreateAndInitIndex(*source_param);
   ASSERT_NE(nullptr, source);
   ASSERT_EQ(0, source->open(path_, {StorageOptions::StorageType::kMMAP, true}));
   populate(source.get());
-  auto target = IndexFactory::CreateAndInitIndex(*param(QuantizerType::kNone));
+  auto target_param = param(QuantizerType::kNone);
+  target_param->use_id_map = true;
+  auto target = IndexFactory::CreateAndInitIndex(*target_param);
   ASSERT_NE(nullptr, target);
   ASSERT_EQ(0, target->open(path_ + ".merged",
                             {StorageOptions::StorageType::kMMAP, true}));
@@ -472,7 +476,13 @@ TEST(IVFTurboCompatibility, ReopensLegacyInt8AndMergesWithTurbo) {
   filter.set(
       [removed_key = removed_key](uint64_t key) { return key == removed_key; });
   ASSERT_EQ(0, target->merge({legacy, turbo}, filter));
-  EXPECT_EQ(count * 2 - 1, target->get_doc_count());
+  // The second source reserves its leading count empty slots during merge.
+  EXPECT_EQ(count * 3 - 1, target->get_slot_count());
+  EXPECT_EQ(count * 2 - 1, target->get_vector_count());
+  VectorDataBuffer hole;
+  EXPECT_NE(0, target->fetch(count - 1, &hole));
+  EXPECT_NE(0, target->fetch(count * 2 - 2, &hole));
+  EXPECT_EQ(0, target->fetch(count * 2 - 1, &hole));
   SearchResult merged_result;
   ASSERT_EQ(
       0, target->search(

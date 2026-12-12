@@ -87,32 +87,21 @@ class SharedBuildInputTest : public ::testing::Test {
   static core_interface::Index::Pointer build_flat_source(
       const fs::path &path, uint32_t dim, uint32_t count, float base,
       core_interface::StorageOptions::StorageType storage_type,
-      bool sparse_keys = false, bool keep_open_writable = false) {
+      bool gaps = false, bool keep_open_writable = false) {
     using namespace core_interface;
     auto flat_param = FlatIndexParamBuilder()
                           .with_data_type(DataType::DT_FP32)
                           .with_metric_type(MetricType::kL2sq)
                           .with_dimension(dim)
-                          .with_use_id_map(sparse_keys)
                           .build();
     auto src = IndexFactory::CreateAndInitIndex(*flat_param);
     EXPECT_NE(nullptr, src);
     const std::string utf8 = ailego::FileHelper::PathToUtf8(path);
     EXPECT_EQ(0, src->open(utf8, {storage_type, true}));
-    if (sparse_keys) {
-      const core::IndexQueryMeta qmeta(core::IndexMeta::DataType::DT_FP32, dim);
-      auto streamer = src->index_searcher();
-      auto ctx = streamer->create_context();
-      for (uint32_t i = 0; i < count; ++i) {
-        const auto row = make_row(dim, i, base);
-        EXPECT_EQ(0, streamer->add_impl(static_cast<uint64_t>(i) * 2u,
-                                        row.data(), qmeta, ctx));
-      }
-    } else {
-      for (uint32_t i = 0; i < count; ++i) {
-        const auto row = make_row(dim, i, base);
-        EXPECT_EQ(0, src->add(VectorData{DenseVector{row.data()}}, i));
-      }
+    for (uint32_t i = 0; i < count; ++i) {
+      const auto row = make_row(dim, i, base);
+      EXPECT_EQ(
+          0, src->add(VectorData{DenseVector{row.data()}}, gaps ? i * 2 : i));
     }
     EXPECT_EQ(0, src->flush());
     if (!keep_open_writable) {
@@ -125,16 +114,18 @@ class SharedBuildInputTest : public ::testing::Test {
   static void verify_reopened(
       const core_interface::BaseIndexParam &param, const fs::path &path,
       core_interface::StorageOptions::StorageType storage_type, uint32_t dim,
-      uint32_t expected_count, float base) {
+      uint32_t expected_count, float base, uint32_t stride = 1) {
     using namespace core_interface;
     auto idx = IndexFactory::CreateAndInitIndex(param);
     ASSERT_NE(nullptr, idx);
     ASSERT_EQ(0, idx->open(ailego::FileHelper::PathToUtf8(path),
                            {storage_type, false, true}));
-    ASSERT_EQ(expected_count, idx->get_doc_count());
+    ASSERT_EQ((expected_count - 1) * stride + 1, idx->get_slot_count());
+    ASSERT_EQ(expected_count, idx->get_vector_count());
     for (uint32_t id : {0u, expected_count / 2u, expected_count - 1u}) {
       VectorDataBuffer fetched;
-      ASSERT_EQ(0, idx->fetch(id, &fetched)) << "doc_id=" << id;
+      ASSERT_EQ(0, idx->fetch(id * stride, &fetched))
+          << "doc_id=" << id * stride;
       EXPECT_EQ(as_bytes(make_row(dim, id, base)),
                 std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
     }
@@ -164,7 +155,10 @@ TEST_F(SharedBuildInputTest, BufferedInputOrdersSparseKeysAndKeepsLatestValue) {
   ASSERT_EQ(0, input->add(500003, original.data()));
   ASSERT_EQ(0, input->add(2, first.data()));
   ASSERT_EQ(0, input->add(500003, updated.data()));
+  ASSERT_EQ(0, input->add(500009, nullptr));
+  EXPECT_EQ(core::IndexError_InvalidArgument, input->add(500003, nullptr));
   EXPECT_EQ(2u, input->count());
+  EXPECT_EQ(500010u, input->slot_count());
 
   auto unprepared = input->create_iterator();
   EXPECT_FALSE(unprepared->is_valid());
@@ -174,6 +168,8 @@ TEST_F(SharedBuildInputTest, BufferedInputOrdersSparseKeysAndKeepsLatestValue) {
   ASSERT_EQ(0, input->prepare());
   std::string fetched;
   EXPECT_EQ(core::IndexError_NoExist, input->fetch(3, &fetched));
+  EXPECT_EQ(core::IndexError_NoExist, input->fetch(500009, &fetched));
+  EXPECT_EQ(core::IndexError_OutOfRange, input->fetch(500010, &fetched));
   ASSERT_EQ(0, input->fetch(500003, &fetched));
   EXPECT_EQ(0, std::memcmp(updated.data(), fetched.data(), sizeof(updated)));
 
@@ -192,7 +188,62 @@ TEST_F(SharedBuildInputTest, BufferedInputOrdersSparseKeysAndKeepsLatestValue) {
 
   input->clear();
   EXPECT_EQ(0u, input->count());
+  EXPECT_EQ(0u, input->slot_count());
   EXPECT_TRUE(fs::is_empty(directory_));
+}
+
+TEST_F(SharedBuildInputTest, BufferedIvfMergePreservesRetainedNullRows) {
+  using namespace core_interface;
+  constexpr uint32_t kDim = 8;
+  constexpr auto mmap = StorageOptions::StorageType::kMMAP;
+  constexpr auto bp = StorageOptions::StorageType::kBufferPool;
+  auto flat_param = FlatIndexParamBuilder()
+                        .with_data_type(DataType::DT_FP32)
+                        .with_dimension(kDim)
+                        .build();
+  auto ivf_param = IVFIndexParamBuilder()
+                       .with_data_type(DataType::DT_FP32)
+                       .with_dimension(kDim)
+                       .with_n_list(1)
+                       .build();
+  auto leading = IndexFactory::CreateAndInitIndex(*flat_param);
+  auto mixed = IndexFactory::CreateAndInitIndex(*flat_param);
+  auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
+  ASSERT_EQ(0, leading->open((directory_ / "leading").string(), {mmap, true}));
+  ASSERT_EQ(0, mixed->open((directory_ / "mixed").string(), {mmap, true}));
+  const auto path = (directory_ / "merged").string();
+  ASSERT_EQ(0, target->open(path, {bp, true}));
+  ASSERT_EQ(0, target->add({NullVector{}}, 1));
+  ASSERT_EQ(0, leading->add({NullVector{}}, 2));
+  for (const uint32_t id : {1, 3, 5}) {
+    const auto vector = make_row(kDim, id);
+    ASSERT_EQ(0, mixed->add({DenseVector{vector.data()}}, id));
+  }
+  ASSERT_EQ(0, mixed->add({NullVector{}}, 6));
+
+  std::vector<uint64_t> seen;
+  IndexFilter filter;
+  filter.set([&](uint64_t row) {
+    seen.push_back(row);
+    return row == 1 || row == 6;
+  });
+  ASSERT_EQ(0, target->merge({leading, mixed}, filter));
+  EXPECT_EQ((std::vector<uint64_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}), seen);
+  ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, target->open(path, {bp, false, true}));
+  EXPECT_EQ(10u, target->get_slot_count());
+  EXPECT_EQ(2u, target->get_vector_count());
+  for (const uint32_t id : {5, 8}) {
+    VectorDataBuffer fetched;
+    ASSERT_EQ(0, target->fetch(id, &fetched));
+    EXPECT_EQ(as_bytes(make_row(kDim, id == 5 ? 1 : 5)),
+              std::get<DenseVectorBuffer>(fetched.vector_buffer).data);
+  }
+  VectorDataBuffer fetched;
+  EXPECT_EQ(core::IndexError_NoExist, target->fetch(9, &fetched));
+  ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, leading->close());
+  ASSERT_EQ(0, mixed->close());
 }
 
 TEST_F(SharedBuildInputTest, FailedMergePreservesDirectInputAndRetriesCleanly) {
@@ -217,7 +268,8 @@ TEST_F(SharedBuildInputTest, FailedMergePreservesDirectInputAndRetriesCleanly) {
   ASSERT_EQ(0, target->add(VectorData{DenseVector{direct.data()}}, 100u));
   EXPECT_EQ(core::IndexError_CreateFile, target->merge({source}, {}));
   EXPECT_FALSE(target->is_trained());
-  EXPECT_EQ(1u, target->get_doc_count());
+  EXPECT_EQ(101u, target->get_slot_count());
+  EXPECT_EQ(1u, target->get_vector_count());
   VectorDataBuffer fetched;
   ASSERT_EQ(0, target->fetch(100u, &fetched));
   EXPECT_EQ(as_bytes(direct),
@@ -304,7 +356,7 @@ TEST_F(SharedBuildInputTest,
 
   auto source = build_flat_source(directory_ / "da_seq_src.flat", kDim, kCount,
                                   1.0F, StorageOptions::StorageType::kMMAP,
-                                  /*sparse_keys=*/true);
+                                  /*gaps=*/true);
   auto da_param = DiskAnnIndexParamBuilder()
                       .with_data_type(DataType::DT_FP32)
                       .with_metric_type(MetricType::kL2sq)
@@ -326,11 +378,12 @@ TEST_F(SharedBuildInputTest,
     reserve_all_except(&filler, kRemaining);
     ASSERT_EQ(0, target->train());
   }
-  ASSERT_EQ(kCount, target->get_doc_count());
+  ASSERT_EQ(kCount * 2 - 1, target->get_slot_count());
+  ASSERT_EQ(kCount, target->get_vector_count());
   ASSERT_EQ(0, target->close());
   ASSERT_EQ(0, source->close());
   verify_reopened(*da_param, dst, StorageOptions::StorageType::kMMAP, kDim,
-                  kCount, 1.0F);
+                  kCount, 1.0F, 2);
 }
 #endif
 
@@ -353,7 +406,7 @@ TEST_F(SharedBuildInputTest, DeferredMergeDumpRejectsClosedAndMutatedSource) {
     const fs::path dst_path =
         directory_ / ("sess_dst_" + std::to_string(mutate_count) + ".ivf");
     auto source = build_flat_source(src_path, kDim, kCount, 1.0F, mmap,
-                                    /*sparse_keys=*/false,
+                                    /*gaps=*/false,
                                     /*keep_open_writable=*/true);
     ASSERT_TRUE(fs::create_directory(dst_path));
     auto target = IndexFactory::CreateAndInitIndex(*ivf_param);
@@ -422,7 +475,7 @@ TEST_F(SharedBuildInputTest,
   // 2. Plain MMAP IVF merge (4096 non-consecutive keys) succeeds with 6 KiB.
   auto source = build_flat_source(directory_ / "low_pool_nonconsec.flat", kDim,
                                   kMergeCount, 200.0F, mmap,
-                                  /*sparse_keys=*/true);
+                                  /*gaps=*/true);
   const fs::path merge_dst = directory_ / "low_pool_mmap_merge.ivf";
   {
     ailego::MemoryReservation filler;
@@ -433,7 +486,7 @@ TEST_F(SharedBuildInputTest,
     ASSERT_EQ(0, target->merge({source}, {}));
     ASSERT_EQ(0, target->close());
   }
-  verify_reopened(*ivf_param, merge_dst, mmap, kDim, kMergeCount, 200.0F);
+  verify_reopened(*ivf_param, merge_dst, mmap, kDim, kMergeCount, 200.0F, 2);
 
   // 3. Contrast: BufferPool IVF merge still rejects over-budget ordinal key
   //    table (16 KiB > 6 KiB) and borrowed pointer/key tables (64 KiB > 6 KiB).

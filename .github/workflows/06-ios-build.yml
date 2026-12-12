@@ -239,7 +239,7 @@ jobs:
             EXPECTED_COUNT=""
             case "$TEST_NAME" in
               diskann_mobile_compat_test)
-                EXPECTED_COUNT=10
+                EXPECTED_COUNT=11
                 ;;
               diskann_mobile_collection_test)
                 EXPECTED_COUNT=4

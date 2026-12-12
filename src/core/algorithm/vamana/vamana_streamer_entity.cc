@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include "vamana_streamer_entity.h"
+#include <ailego/pattern/defer.h>
 #include <ailego/utility/memory_helper.h>
 #include <zvec/ailego/hash/crc32c.h>
 #include <zvec/core/framework/index_stats.h>
@@ -22,9 +23,6 @@ namespace core {
 
 VamanaStreamerEntity::VamanaStreamerEntity(IndexStreamer::Stats &stats)
     : stats_(stats) {
-  keys_map_lock_ = std::make_shared<ailego::SharedMutex>();
-  keys_map_ = std::make_shared<HashMap<key_t, node_id_t>>();
-  keys_map_->set_empty_key(kInvalidKey);
   broker_ = std::make_shared<ChunkBroker>(stats);
 }
 
@@ -32,9 +30,7 @@ VamanaStreamerEntity::~VamanaStreamerEntity() = default;
 
 int VamanaStreamerEntity::cleanup() {
   node_chunks_.clear();
-  if (keys_map_) {
-    keys_map_->clear();
-  }
+  key_map_.clear();
   header_.clear();
   extra_values_size_ = 0;
   return 0;
@@ -48,16 +44,35 @@ int VamanaStreamerEntity::init(size_t /*max_doc_cnt*/) {
 }
 
 key_t VamanaStreamerEntity::get_key(node_id_t id) const {
-  if (!use_key_info_map_) return id;
-  auto loc = get_key_chunk_loc(id);
-  if (ailego_unlikely(loc.first >= node_chunks_.size())) return kInvalidKey;
-  IndexStorage::MemoryBlock ptr;
-  size_t ret = node_chunks_[loc.first]->read(loc.second, ptr, sizeof(key_t));
-  if (ailego_unlikely(ret != sizeof(key_t))) {
-    LOG_ERROR("Read key failed, ret=%zu", ret);
-    return kInvalidKey;
+  if (id >= doc_cnt()) return kInvalidKey;
+  return read_node_key(id);
+}
+
+key_t VamanaStreamerEntity::read_node_key(node_id_t id) const {
+  key_t key = kInvalidKey;
+  read_key(id, &key);
+  return key;
+}
+
+int VamanaStreamerEntity::read_key(node_id_t id, key_t *key) const {
+  // Search contexts may retain an older doc count while their chunks grow.
+  *key = kInvalidKey;
+  const auto loc = get_key_chunk_loc(id);
+  if (loc.first >= node_chunks_.size() || !node_chunks_[loc.first] ||
+      loc.second > node_chunks_[loc.first]->data_size() ||
+      sizeof(key_t) > node_chunks_[loc.first]->data_size() - loc.second) {
+    return IndexError_ReadData;
   }
-  return *reinterpret_cast<const key_t *>(ptr.data());
+
+  IndexStorage::MemoryBlock block;
+  if (node_chunks_[loc.first]->read(loc.second, block, sizeof(key_t)) !=
+          sizeof(key_t) ||
+      !block.data()) {
+    LOG_ERROR("Read key failed, node_id=%u", id);
+    return IndexError_ReadData;
+  }
+  *key = key_map_.key_for_slot(id, *static_cast<const key_t *>(block.data()));
+  return 0;
 }
 
 const void *VamanaStreamerEntity::get_vector(node_id_t id) const {
@@ -132,7 +147,10 @@ int VamanaStreamerEntity::add_vector(key_t key, const void *vec,
   Chunk::Pointer node_chunk;
   size_t chunk_offset = static_cast<size_t>(-1);
 
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard lock(mutex_);
+  if (doc_cnt() >= docs_hard_limit_) return IndexError_IndexFull;
+  AILEGO_DEFER(
+      [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
 
   node_id_t local_id = static_cast<node_id_t>(doc_cnt());
   uint32_t chunk_index = node_chunks_.size() - 1U;
@@ -184,11 +202,7 @@ int VamanaStreamerEntity::add_vector(key_t key, const void *vec,
     return IndexError_Runtime;
   }
 
-  if (use_key_info_map_) {
-    keys_map_lock_->lock();
-    (*keys_map_)[key] = local_id;
-    keys_map_lock_->unlock();
-  }
+  key_map_.insert(key, local_id);
 
   *mutable_doc_cnt() += 1;
   broker_->mark_dirty();
@@ -197,12 +211,19 @@ int VamanaStreamerEntity::add_vector(key_t key, const void *vec,
   return 0;
 }
 
-int VamanaStreamerEntity::add_vector_with_id(node_id_t id, const void *vec) {
+int VamanaStreamerEntity::add_vector_with_id(node_id_t id, const void *vec,
+                                             bool require_growth) {
   Chunk::Pointer node_chunk;
   size_t chunk_offset = static_cast<size_t>(-1);
-  key_t key = id;
+  key_t key = vec ? id : kInvalidKey;
 
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard lock(mutex_);
+  // NULL reservations must not change slots filled by another writer.
+  if (!vec && id < doc_cnt())
+    return require_growth ? IndexError_InvalidArgument : 0;
+  if (id >= docs_hard_limit_ && id >= doc_cnt()) return IndexError_IndexFull;
+  AILEGO_DEFER(
+      [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
 
   auto func_get_node_chunk_and_offset = [&](node_id_t node_id) -> int {
     uint32_t chunk_idx = node_id >> node_index_mask_bits_;
@@ -255,7 +276,8 @@ int VamanaStreamerEntity::add_vector_with_id(node_id_t id, const void *vec) {
   }
 
   // Write vector
-  size_t size = node_chunk->write(chunk_offset, vec, vector_size());
+  size_t size =
+      vec ? node_chunk->write(chunk_offset, vec, vector_size()) : vector_size();
   if (ailego_unlikely(size != vector_size())) {
     LOG_ERROR("Chunk write vec failed, ret=%zu", size);
     return IndexError_WriteData;
@@ -274,12 +296,6 @@ int VamanaStreamerEntity::add_vector_with_id(node_id_t id, const void *vec) {
       LOG_ERROR("Chunk resize to %zu failed", chunk_offset);
       return IndexError_Runtime;
     }
-  }
-
-  if (use_key_info_map_) {
-    keys_map_lock_->lock();
-    (*keys_map_)[key] = id;
-    keys_map_lock_->unlock();
   }
 
   broker_->mark_dirty();
@@ -336,13 +352,15 @@ void VamanaStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
 }
 
 void VamanaStreamerEntity::update_entry_point(node_id_t ep) {
+  std::lock_guard lock(mutex_);
   VamanaEntity::update_entry_point(ep);
   flush_header();
 }
 
 int VamanaStreamerEntity::open(IndexStorage::Pointer stg,
                                uint64_t max_index_size, bool check_crc) {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard lock(mutex_);
+  vector_count_.reset();
 
   int ret = broker_->open(std::move(stg), chunk_size_, check_crc);
   if (ailego_unlikely(ret != 0)) {
@@ -402,14 +420,8 @@ int VamanaStreamerEntity::open(IndexStorage::Pointer stg,
   }
 
   // Rebuild key map
-  if (use_key_info_map_) {
-    for (node_id_t i = 0; i < doc_cnt(); ++i) {
-      key_t k = get_key(i);
-      if (k != kInvalidKey) {
-        (*keys_map_)[k] = i;
-      }
-    }
-  }
+  ret = key_map_.restore(*this, false);
+  if (ret != 0) return ret;
 
   stats_.set_loaded_count(doc_cnt());
   return 0;
@@ -454,7 +466,7 @@ int VamanaStreamerEntity::init_chunks(const Chunk::Pointer &header_chunk) {
 
 int VamanaStreamerEntity::close() {
   LOG_DEBUG("close Vamana index");
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard lock(mutex_);
   const int header_status = flush_header();
   if (header_status != 0) return header_status;
   // Keep storage alive until every chunk handle has been released.
@@ -462,7 +474,7 @@ int VamanaStreamerEntity::close() {
   const int ret = broker_->close();
   if (ret != 0) return ret;
   mutable_header()->reset();
-  keys_map_->clear();
+  key_map_.clear();
   header_.clear();
   node_chunks_.clear();
   dist_chunks_.clear();
@@ -472,7 +484,7 @@ int VamanaStreamerEntity::close() {
 
 int VamanaStreamerEntity::flush(uint64_t checkpoint) {
   LOG_INFO("Flush Vamana index, curDocs=%u", doc_cnt());
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard lock(mutex_);
   const int header_status = flush_header();
   if (header_status != 0) return header_status;
   return broker_->flush(checkpoint);
@@ -491,6 +503,7 @@ int VamanaStreamerEntity::dump(const IndexDumper::Pointer &dumper) {
 }
 
 const VamanaEntity::Pointer VamanaStreamerEntity::clone() const {
+  std::shared_lock lock(mutex_);
   std::vector<Chunk::Pointer> cloned_chunks;
   cloned_chunks.reserve(node_chunks_.size());
   for (size_t i = 0; i < node_chunks_.size(); ++i) {
@@ -503,17 +516,18 @@ const VamanaEntity::Pointer VamanaStreamerEntity::clone() const {
 
   auto *entity = new (std::nothrow) VamanaStreamerEntity(
       stats_, header(), chunk_size_, node_index_mask_bits_, get_vector_enabled_,
-      use_key_info_map_, keys_map_lock_, keys_map_, std::move(cloned_chunks),
-      broker_);
+      key_map_, std::move(cloned_chunks), broker_);
   if (ailego_unlikely(!entity)) {
     LOG_ERROR("VamanaStreamerEntity new failed");
   } else {
     entity->set_extra_values_size(extra_values_size());
   }
+  if (entity) entity->key_revision_ = key_revision_;
   return VamanaEntity::Pointer(entity);
 }
 
 const VamanaEntity::Pointer VamanaMmapStreamerEntity::clone() const {
+  std::shared_lock lock(mutex_);
   std::vector<Chunk::Pointer> cloned_chunks;
   cloned_chunks.reserve(node_chunks_.size());
   for (size_t i = 0; i < node_chunks_.size(); ++i) {
@@ -526,17 +540,18 @@ const VamanaEntity::Pointer VamanaMmapStreamerEntity::clone() const {
 
   auto *entity = new (std::nothrow) VamanaMmapStreamerEntity(
       stats_, header(), chunk_size_, node_index_mask_bits_, get_vector_enabled_,
-      use_key_info_map_, keys_map_lock_, keys_map_, std::move(cloned_chunks),
-      broker_);
+      key_map_, std::move(cloned_chunks), broker_);
   if (ailego_unlikely(!entity)) {
     LOG_ERROR("VamanaMmapStreamerEntity new failed");
   } else {
     entity->set_extra_values_size(extra_values_size());
   }
+  if (entity) entity->key_revision_ = key_revision_;
   return VamanaEntity::Pointer(entity);
 }
 
 const VamanaEntity::Pointer VamanaContiguousStreamerEntity::clone() const {
+  std::shared_lock lock(mutex_);
   std::vector<Chunk::Pointer> cloned_chunks;
   cloned_chunks.reserve(node_chunks_.size());
   for (size_t i = 0; i < node_chunks_.size(); ++i) {
@@ -549,8 +564,7 @@ const VamanaEntity::Pointer VamanaContiguousStreamerEntity::clone() const {
 
   auto *entity = new (std::nothrow) VamanaContiguousStreamerEntity(
       stats_, header(), chunk_size_, node_index_mask_bits_, get_vector_enabled_,
-      use_key_info_map_, keys_map_lock_, keys_map_, std::move(cloned_chunks),
-      broker_);
+      key_map_, std::move(cloned_chunks), broker_);
   if (ailego_unlikely(!entity)) {
     LOG_ERROR("VamanaContiguousStreamerEntity new failed");
     return VamanaEntity::Pointer();
@@ -565,10 +579,12 @@ const VamanaEntity::Pointer VamanaContiguousStreamerEntity::clone() const {
   entity->graph_base_ = graph_base_;
   entity->graph_stride_ = graph_stride_;
   entity->graph_capacity_ = graph_capacity_;
+  entity->has_packed_key_snapshot_ = graph_base_ != nullptr;
   entity->extra_values_memory_ = extra_values_memory_;
   entity->extra_values_base_ = extra_values_base_;
   entity->extra_values_stride_ = extra_values_stride_;
 
+  if (entity) entity->key_revision_ = key_revision_;
   return VamanaEntity::Pointer(entity);
 }
 
@@ -750,7 +766,7 @@ void VamanaContiguousStreamerEntity::add_neighbor(node_id_t id, uint32_t size,
 int VamanaStreamerEntity::ensure_dist_storage() {
   if (dist_loaded_) return 0;
 
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard lock(mutex_);
   if (dist_loaded_) return 0;  // double-check after lock
 
   dist_entry_size_ = static_cast<uint32_t>(max_degree() * sizeof(dist_t));

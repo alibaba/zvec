@@ -43,7 +43,8 @@ class IVFEntity {
   IVFEntity &operator=(const IVFEntity &) = delete;
 
   //! load the index from container
-  virtual int load(const IndexStorage::Pointer &container);
+  virtual int load(const IndexStorage::Pointer &container,
+                   bool document_ids = false);
 
   //! Prepare the posting distance once per query, after centroid selection.
   int bind_query(const void *query, const IndexQueryMeta &qmeta);
@@ -123,9 +124,13 @@ class IVFEntity {
     return 0;
   }
 
-  //! Retrieve the total vectors in the index
+  //! Compact posting count, including legacy deleted postings.
   size_t vector_count() const {
     return header_.total_vector_count;
+  }
+
+  size_t live_vector_count() const {
+    return vector_count() - deleted_count_;
   }
 
   //! Retrieve the inverted list count
@@ -216,22 +221,24 @@ class IVFEntity {
     return *static_cast<const uint64_t *>(data.data());
   }
 
+  //! Addressable slots, including NULL gaps.
+  size_t slot_count() const {
+    return legacy_slot_count_ ? legacy_slot_count_ : mapping_count();
+  }
+  int slot_to_id(size_t slot, uint32_t *id) const;
+
   //! Test whether the sorted-rank to local-id mapping is available.
   bool has_key_order_mapping() const {
     return mapping_ != nullptr;
   }
 
-  //! Fetch a range from the key-order mapping (sorted rank -> local_id).
-  //! Explicit copying avoids retaining storage-owned transient pointers.
-  size_t get_key_order_mapping(size_t rank, uint32_t *out, size_t count) const {
-    if (!mapping_ || !out || count == 0 || rank >= vector_count()) {
-      return 0;
-    }
-    count = std::min(count, vector_count() - rank);
-    const size_t bytes = count * sizeof(uint32_t);
-    return mapping_->fetch(rank * sizeof(uint32_t), out, bytes) /
-           sizeof(uint32_t);
+  size_t key_order_mapping_count(bool include_empty) const {
+    return include_empty ? slot_count() : mapping_count() - deleted_count_;
   }
+
+  //! Fetch a range of sorted slots. Copying avoids retaining transient reads.
+  size_t get_key_order_mapping(size_t rank, uint32_t *out, size_t count,
+                               bool include_empty = true) const;
 
   //! Retrieve vector by local id
   int get_vector(size_t id, IndexStorage::MemoryBlock &block) const;
@@ -406,6 +413,11 @@ class IVFEntity {
 
   //! Distinguish missing keys from storage read failures.
   int key_to_id(uint64_t key, uint32_t *id) const;
+  int read_ordered_key(size_t rank, uint32_t *id, uint64_t *key) const;
+  int find_ordered_key(uint64_t key, size_t *rank, uint32_t *id) const;
+  size_t mapping_count() const {
+    return mapping_ ? mapping_->data_size() / sizeof(uint32_t) : vector_count();
+  }
 
   int key_normalize_value(uint32_t id, float *value) const;
 
@@ -453,6 +465,8 @@ class IVFEntity {
   IndexStorage::Segment::Pointer keys_{};
   IndexStorage::Segment::Pointer offsets_{};
   IndexStorage::Segment::Pointer mapping_{};
+  size_t legacy_slot_count_{0};
+  size_t deleted_count_{0};
   IndexStorage::Segment::Pointer features_{};
   IndexStorage::Segment::Pointer integer_quantizer_params_{};
   mutable std::string vector_{};  // temporary buffer for colomn major order

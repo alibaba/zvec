@@ -28,6 +28,7 @@
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/interface/index_factory.h>
 #include "algorithm/cluster/vector_mean.h"
+#include "utility/document_slot_mapping.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/owned_vector_holder.h"
 #include "utility/prefix_index_holder.h"
@@ -49,6 +50,7 @@ int DiskAnnBuilder::init(const IndexMeta &meta, const ailego::Params &params) {
 
   cleanup();
   log_diskann_io_backend();
+  document_ids_ = params.get_as_bool(PARAM_DISKANN_SEARCHER_DOCUMENT_IDS);
 
   params.get(PARAM_DISKANN_BUILDER_MAX_DEGREE, &max_degree_);
   params.get(PARAM_DISKANN_BUILDER_LIST_SIZE, &list_size_);
@@ -763,8 +765,6 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
 
   auto start_time = ailego::Monotime::MilliSeconds();
 
-  holder_ = holder;
-
   if (!threads) {
     threads =
         std::make_shared<SingleQueueIndexThreads>(build_thread_count_, false);
@@ -781,6 +781,8 @@ int DiskAnnBuilder::build(IndexThreads::Pointer threads,
     LOG_ERROR("Holder is empty");
     return IndexError_Runtime;
   }
+
+  holder_ = holder;
 
   // The graph may need an owned snapshot of temporary iterator buffers.
   // Keep holder_ as the original source for PQ encoding and deferred dump
@@ -885,6 +887,7 @@ int DiskAnnBuilder::dump(const IndexDumper::Pointer &dumper) {
   LOG_INFO("Begin DiskAnnBuilder::dump");
 
   raw_meta_.set_searcher("DiskAnnSearcher", 0, ailego::Params());
+  raw_meta_.mutable_attributes()->set(kExternalVectorKeys, !document_ids_);
   auto start_time = ailego::Monotime::MilliSeconds();
 
   int ret = IndexHelper::SerializeToDumper(raw_meta_, dumper.get());
@@ -893,7 +896,7 @@ int DiskAnnBuilder::dump(const IndexDumper::Pointer &dumper) {
     return ret;
   }
 
-  ret = entity_.dump(holder_, raw_meta_, dumper);
+  ret = entity_.dump(holder_, raw_meta_, dumper, document_ids_);
   if (ret != 0) {
     LOG_ERROR("Index dump failed, ret: %d", ret);
     return ret;

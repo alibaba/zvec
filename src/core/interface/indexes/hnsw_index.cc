@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <ailego/pattern/defer.h>
@@ -113,13 +114,21 @@ int HNSWIndex::open(const std::string &file_path,
       session_ret != 0) {
     return session_ret;
   }
+  const StorageOptions saved_storage_options = storage_options_;
   if (!is_open_) {
     std::string next_file_path(file_path);
+    if (storage_) {
+      use_legacy_pipeline_ = false;
+      const int ret = prepare_reopen(param_);
+      if (ret != 0) return ret;
+    }
+    storage_options_ = storage_options;
     int ret = Index::open_with_session(file_path, storage_options,
                                        std::move(next_session));
     if (ret == 0) {
       file_path_ = std::move(next_file_path);
-      storage_options_ = storage_options;
+    } else {
+      storage_options_ = saved_storage_options;
     }
     return ret;
   }
@@ -171,6 +180,7 @@ int HNSWIndex::open(const std::string &file_path,
     is_open_ = saved_is_open;
     is_read_only_ = saved_is_read_only;
     is_trained_ = saved_is_trained;
+    storage_options_ = saved_storage_options;
   });
 
   is_open_ = false;
@@ -179,6 +189,7 @@ int HNSWIndex::open(const std::string &file_path,
   if (ret != 0) {
     return ret;
   }
+  storage_options_ = storage_options;
   ret = Index::open_with_session(file_path, storage_options,
                                  std::move(next_session));
   if (ret != 0) {
@@ -186,7 +197,6 @@ int HNSWIndex::open(const std::string &file_path,
   }
   committed = true;
   file_path_ = std::move(next_file_path);
-  storage_options_ = storage_options;
   return 0;
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
@@ -196,8 +206,8 @@ int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
                      const IndexFilter &filter, const MergeOptions &options) {
   // Reusing an existing graph is an append operation. Only an unpublished,
   // empty mmap target can replace its temporary graph with a packed index.
-  if (!is_open_ || is_read_only_ || indexes.empty() || is_sparse_ ||
-      !storage_options_.create_new ||
+  if (!is_open_ || is_read_only_ || indexes.empty() || param_.use_id_map ||
+      is_sparse_ || !storage_options_.create_new ||
       storage_options_.type != StorageOptions::StorageType::kMMAP ||
       param_.use_external_vector || param_.provider ||
       param_.use_contiguous_memory || !turbo_quantizer_ ||
@@ -207,18 +217,22 @@ int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
 
   auto target_provider = create_index_provider();
   if (!target_provider) return core::IndexError_Runtime;
-  const bool target_is_empty = target_provider->count() == 0;
+  const bool target_is_empty = target_provider->slot_count() == 0;
   target_provider.reset();
   if (!target_is_empty) return Index::merge(indexes, filter, options);
   if (options.write_concurrency == 0 ||
-      (options.pool && options.pool->count() == 0)) {
+      (options.pool && options.pool->count() == 0) ||
+      std::any_of(indexes.begin(), indexes.end(), [this](const auto &source) {
+        return !source || source.get() == this;
+      })) {
     return core::IndexError_InvalidArgument;
   }
 
+  const int source_status = validate_merge_sources(indexes);
+  if (source_status != 0) return source_status;
   core::HnswBulkBuilder builder(proxima_index_meta_, proxima_index_params_,
                                 turbo_quantizer_, streamer_vector_meta_);
   for (const auto &index : indexes) {
-    if (!index || index.get() == this) return core::IndexError_InvalidArgument;
     const auto &meta = index->index_searcher()->meta();
     // Borrow encoded records only when they mean exactly the same thing to
     // both indexes, including cosine's normalized values and norm tail.
@@ -231,7 +245,13 @@ int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
         meta.meta_type() != core::IndexMeta::MT_DENSE) {
       return Index::merge(indexes, filter, options);
     }
-    int ret = builder.add_source(index->create_index_provider());
+    auto provider = index->create_index_provider();
+    // The packed builder reassigns dense IDs and drops NULL gaps; nullable
+    // sources must keep physical slot == document ID via the reducer path.
+    if (!provider || provider->slot_count() != provider->count()) {
+      return Index::merge(indexes, filter, options);
+    }
+    int ret = builder.add_source(std::move(provider));
     if (ret == core::IndexError_NotImplemented) {
       return Index::merge(indexes, filter, options);
     }
@@ -259,23 +279,46 @@ int HNSWIndex::merge(const std::vector<Index::Pointer> &indexes,
   }
   auto reopen_options = storage_options_;
   reopen_options.create_new = false;
-  // Reinitialize to discard the closed streamer's entity and cached context.
-  ret = Index::init(param_);
-  if (ret != 0) return ret;
   ret = open(file_path_, reopen_options);
   if (ret == 0) is_trained_ = true;
   return ret;
 }
 
 int HNSWIndex::prepare_streamer_open(const StorageOptions &options) {
-  if (options.create_new) {
+  const bool create_if_missing = storage_options_.create_new;
+  storage_options_ = options;
+  if (options.create_new) return 0;
+
+  core::IndexMeta persisted_meta;
+  const int meta_status = core::IndexHelper::DeserializeFromStorage(
+      storage_.get(), &persisted_meta);
+  if (meta_status == core::IndexError_NoExist) {
+    int ret = open_empty_builder(storage_);
+    if (ret == core::IndexError_NoExist) {
+      return pending_quantizer_training_ && !create_if_missing
+                 ? core::IndexError_InvalidFormat
+                 : 0;
+    }
+    if (ret != 0) return ret;
+    const auto &meta = empty_builder_->meta();
+    const auto &name = meta.quantizer_name();
+    const bool pq = name == "PqInt4Quantizer" || name == "PqInt8Quantizer";
+    if (is_sparse_ || param_.use_external_vector || param_.provider || !pq)
+      return core::IndexError_Mismatch;
+    auto quantizer = core::IndexFactory::CreateQuantizer(name);
+    if (!quantizer) return core::IndexError_NoExist;
+    ret = quantizer->init(meta, meta.quantizer_params());
+    if (ret != 0) return ret;
+    converter_.reset();
+    reformer_.reset();
+    metric_.reset();
+    turbo_quantizer_ = std::move(quantizer);
+    proxima_index_meta_ = turbo_quantizer_->meta();
+    pending_quantizer_training_ = true;
+    is_trained_ = true;
     return 0;
   }
-  core::IndexMeta persisted_meta;
-  if (core::IndexHelper::DeserializeFromStorage(storage_.get(),
-                                                &persisted_meta) != 0) {
-    return pending_quantizer_training_ ? core::IndexError_InvalidFormat : 0;
-  }
+  if (meta_status != 0) return meta_status;
   if (persisted_meta.quantizer_name().empty()) {
     if (pending_quantizer_training_) return core::IndexError_InvalidFormat;
     if (!turbo_quantizer_) {
@@ -424,6 +467,9 @@ std::string HNSWIndex::storage_mode() const {
 int HNSWIndex::add_with_source(const VectorData &vector_data,
                                const uint32_t doc_id,
                                const core::VectorSource &src) {
+  if (std::holds_alternative<NullVector>(vector_data.vector))
+    return Index::add(vector_data, doc_id);
+
   auto &context = acquire_context();
   if (!context) {
     LOG_ERROR("Failed to acquire context for AddWithSource");
@@ -436,6 +482,13 @@ int HNSWIndex::add_with_source(const VectorData &vector_data,
           std::get<DenseVector>(vector_data.vector).data);
     }
   }
+  AILEGO_DEFER([&]() {
+    auto *ctx = dynamic_cast<core::HnswContext *>(context.get());
+    if (ctx && ctx->vector_source() == &src) {
+      ctx->set_vector_source(nullptr);
+      ctx->set_external_build_query(nullptr);
+    }
+  });
   return Index::add(vector_data, doc_id);
 }
 
@@ -466,6 +519,8 @@ int HNSWIndex::create_and_init_streamer(const BaseIndexParam &param) {
       LOG_ERROR("Provider is not supported by sparse HNSW index");
       return core::IndexError_Unsupported;
     }
+    proxima_index_params_.set(core::PARAM_HNSW_SPARSE_STREAMER_USE_ID_MAP,
+                              param_.use_id_map);
     proxima_index_params_.set(core::PARAM_HNSW_SPARSE_STREAMER_EFCONSTRUCTION,
                               param_.ef_construction);
     proxima_index_params_.set(
@@ -544,6 +599,9 @@ int HNSWIndex::_prepare_for_search(
         "ef_search must be greater than 0 and less than or equal to 2048.");
     return core::IndexError_Runtime;
   }
+
+  // A slot-only query validates its parameters without a graph context.
+  if (!context) return 0;
 
   // Set group state first so set_topk() derives the effective candidate count.
   _set_group_by_on_context(search_param, context);

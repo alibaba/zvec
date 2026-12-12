@@ -24,14 +24,32 @@
 #include "zvec/core/framework/index_error.h"
 #include "buffered_input.h"
 #include "holder_builder.h"
+#include "staged_index_publish.h"
 
 #if RABITQ_SUPPORTED
 #include "algorithm/hnsw_rabitq/hnsw_rabitq_params.h"
+#include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf_rabitq/ivf_rabitq_params.h"
 #include "algorithm/ivf_rabitq/ivf_rabitq_streamer.h"
+#include "utility/document_slot_mapping.h"
 #endif
 
 namespace zvec::core_interface {
+
+uint32_t IVFRabitqIndex::get_slot_count() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!is_open_) return 0;
+  if (is_trained_ || dumped_counts_ || buffered_input_)
+    return Index::get_slot_count();
+  return doc_cache_.size();
+}
+
+uint32_t IVFRabitqIndex::get_vector_count() const {
+  if (!is_open_) return 0;
+  if (is_trained_ || dumped_counts_ || buffered_input_)
+    return Index::get_vector_count();
+  return doc_cache_count_.load(std::memory_order_acquire);
+}
 
 int IVFRabitqIndex::create_and_init_streamer(const BaseIndexParam &param) {
 #if !RABITQ_SUPPORTED
@@ -63,6 +81,7 @@ int IVFRabitqIndex::create_and_init_streamer(const BaseIndexParam &param) {
     return core::IndexError_Unsupported;
   }
 
+  proxima_index_params_.set(core::PARAM_IVF_SEARCHER_DOCUMENT_IDS, true);
   proxima_index_params_.set(core::PARAM_IVF_RABITQ_NLIST, param_.nlist);
   proxima_index_params_.set(core::PARAM_RABITQ_TOTAL_BITS, param_.total_bits);
   proxima_index_params_.set(core::PARAM_RABITQ_SAMPLE_COUNT,
@@ -142,12 +161,18 @@ int IVFRabitqIndex::open(const std::string &file_path,
   if (!storage_options.create_new) {
     ret = storage->open(next_path, false);
     if (ret != 0) return ret;
-    next_streamer = std::make_shared<core::IvfRabitqStreamer>();
-    ret = next_streamer->init(proxima_index_meta_, proxima_index_params_);
-    if (ret != 0) return ret;
-    ret = next_streamer->open(storage);
-    if (ret != 0) {
-      next_streamer->close();
+    ret = open_empty_builder(storage);
+    if (ret == core::IndexError_NoExist) {
+      next_streamer = std::make_shared<core::IvfRabitqStreamer>();
+      ret = next_streamer->init(proxima_index_meta_, proxima_index_params_);
+      if (ret != 0) return ret;
+      ret = next_streamer->open(storage);
+      if (ret != 0) {
+        next_streamer->close();
+        return ret;
+      }
+      empty_builder_.reset();
+    } else if (ret != 0) {
       return ret;
     }
   } else {
@@ -157,13 +182,17 @@ int IVFRabitqIndex::open(const std::string &file_path,
     }
   }
   if (!storage_options.create_new) {
-    streamer_ = std::move(next_streamer);
+    if (next_streamer) streamer_ = std::move(next_streamer);
     is_trained_ = true;
   } else {
     build_stage_ = BuildStage::kCollecting;
+    empty_builder_.reset();
     is_trained_ = false;
   }
+  uses_external_keys_ = !storage_options.create_new &&
+                        storage->has(core::kLegacyExternalKeySlots);
   storage_ = std::move(storage);
+  release_build_input();
   buffered_input_ = std::move(input);
   file_path_ = std::move(next_path);
   is_read_only_ = storage_options.read_only;
@@ -187,13 +216,14 @@ int IVFRabitqIndex::generate_holder() {
   int ret = buffered_input_->prepare();
   if (ret != 0) return ret;
   core::IndexHolder::Pointer input = buffered_input_;
-  if (converter_) {
+  if (converter_ && input->count() != 0) {
     ret = core::IndexConverter::TrainAndTransform(converter_, input);
     if (const int status = buffered_input_->status(); status != 0)
       return status;
     if (ret != 0) return ret;
     input = converter_->result();
     if (!input) return core::IndexError_Runtime;
+    input->set_slot_count(buffered_input_->slot_count());
   }
   holder_ = std::move(input);
   return 0;
@@ -212,22 +242,15 @@ int IVFRabitqIndex::add(const VectorData &vector, uint32_t doc_id) try {
     LOG_ERROR("this IVF RaBitQ index is trained or has a pending build");
     return core::IndexError_Runtime;
   }
-  if (!std::holds_alternative<DenseVector>(vector.vector)) {
-    LOG_ERROR("Invalid vector data");
-    return core::IndexError_Runtime;
-  }
-  const DenseVector &dense_vector = std::get<DenseVector>(vector.vector);
-  if (!dense_vector.data) return core::IndexError_InvalidArgument;
+  const auto *dense = std::get_if<DenseVector>(&vector.vector);
+  const bool is_null = std::holds_alternative<NullVector>(vector.vector);
+  if (!is_null && (!dense || !dense->data))
+    return core::IndexError_InvalidArgument;
+  const void *data = dense ? dense->data : nullptr;
   std::lock_guard<std::mutex> lock(mutex_);
-  if (buffered_input_) return buffered_input_->add(doc_id, dense_vector.data);
-  std::string out_vector_buffer(static_cast<const char *>(dense_vector.data),
-                                input_vector_meta_.element_size());
-  while (doc_cache_.size() <= doc_id) {
-    std::string fake_data(input_vector_meta_.element_size(), 0);
-    doc_cache_.push_back(std::make_pair(kInvalidKey, std::move(fake_data)));
-  }
-  doc_cache_[doc_id] = std::make_pair(doc_id, std::move(out_vector_buffer));
-  return 0;
+  if (buffered_input_) return buffered_input_->add(doc_id, data);
+  return AddToDocCache(doc_cache_, doc_cache_count_, doc_id, data,
+                       input_vector_meta_.element_size());
 #endif  // RABITQ_SUPPORTED
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
@@ -257,6 +280,8 @@ int IVFRabitqIndex::train() try {
     }
     int ret = generate_holder();
     if (ret != 0) return ret;
+    if (holder_->count() == 0 && holder_->slot_count() != 0)
+      return persist_empty_builder(holder_->slot_count());
     ret = builder_->train(holder_);
     if (const int status = buffered_input_ ? buffered_input_->status() : 0;
         status != 0) {
@@ -280,24 +305,21 @@ int IVFRabitqIndex::train() try {
     // The builder owns the packed output once build completes. Keep the
     // input count and lifecycle until the file is published or abandoned.
     holder_.reset();
-    decltype(doc_cache_)().swap(doc_cache_);
     converter_.reset();
   }
 
   if (build_stage_ == BuildStage::kBuilt) {
-    auto dumper = core::IndexFactory::CreateDumper("FileDumper");
-    if (!dumper) return core::IndexError_NoExist;
-    int ret = dumper->create(file_path_);
+    int ret = PublishDumpedIndex(file_path_,
+                                 [&](const core::IndexDumper::Pointer &dumper) {
+                                   return builder_->dump(dumper);
+                                 });
     if (ret != 0) return ret;
-    AILEGO_DEFER([&] {
-      if (dumper) dumper->close();
-    });
-    ret = builder_->dump(dumper);
-    if (ret != 0) return ret;
-    ret = dumper->close();
-    if (ret != 0) return ret;
-    dumper.reset();
+    dumped_counts_ =
+        DumpedCounts{static_cast<uint32_t>(builder_->slot_count()),
+                     static_cast<uint32_t>(builder_->stats().dumped_count())};
     builder_.reset();
+    buffered_input_.reset();
+    release_build_input();
     build_stage_ = BuildStage::kDumped;
   }
 
@@ -311,7 +333,7 @@ int IVFRabitqIndex::train() try {
     return ret;
   }
   is_trained_ = true;
-  buffered_input_.reset();
+  dumped_counts_.reset();
   return 0;
 #endif  // RABITQ_SUPPORTED
 } catch (const std::bad_alloc &) {
@@ -329,7 +351,8 @@ int IVFRabitqIndex::merge(const std::vector<Index::Pointer> &indexes,
   return core::IndexError_Unsupported;
 #else
   if (indexes.empty()) return 0;
-  if (is_trained_) return core::IndexError_Unsupported;
+  if (is_trained_ || build_stage_ == BuildStage::kDumped)
+    return core::IndexError_Unsupported;
   if (!is_open_ || is_read_only_) return core::IndexError_NoReady;
   auto previous_builder = std::move(builder_);
   const auto previous_stage = build_stage_;
@@ -347,10 +370,10 @@ int IVFRabitqIndex::merge(const std::vector<Index::Pointer> &indexes,
   if (ret != 0) return ret;
   committed = true;
   previous_builder.reset();
+  if (empty_builder_) return 0;
   is_trained_ = false;
   build_stage_ = BuildStage::kBuilt;
   holder_.reset();
-  decltype(doc_cache_)().swap(doc_cache_);
   return train();
 #endif  // RABITQ_SUPPORTED
 } catch (const std::bad_alloc &) {
@@ -386,6 +409,7 @@ int IVFRabitqIndex::_prepare_for_search(
     LOG_ERROR("nprobe must be greater than 0");
     return core::IndexError_InvalidArgument;
   }
+  if (empty_builder_) return 0;
   _set_group_by_on_context(search_param, context);
   context->set_topk(search_param->topk);
   context->set_fetch_vector(false);

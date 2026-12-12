@@ -17,6 +17,7 @@
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/turbo/turbo.h>
 #include "utility/ordinal_access_holder.h"
+#include "utility/sparse_utility.h"
 
 namespace zvec {
 namespace core {
@@ -319,7 +320,8 @@ class HalfFloatConverter : public IndexConverter {
 
 /*! Half Float Sparse Holder
  */
-class HalfFloatSparseHolder : public IndexSparseHolder {
+class HalfFloatSparseHolder : public IndexSparseHolder,
+                              public SparseSlotAccess {
  public:
   /*! Half Float Holder Iterator
    */
@@ -329,12 +331,8 @@ class HalfFloatSparseHolder : public IndexSparseHolder {
     typedef std::unique_ptr<Iterator> Pointer;
 
     //! Constructor
-    Iterator(const HalfFloatSparseHolder * /*owner*/,
-             IndexSparseHolder::Iterator::Pointer &&iter)
-        : sparse_buffer_(MAX_DIM_COUNT * sizeof(uint16_t), 0),
-          front_iter_(std::move(iter)) {
-      this->transform_record();
-    }
+    explicit Iterator(IndexSparseHolder::Iterator::Pointer iter)
+        : front_iter_(std::move(iter)) {}
 
     //! Destructor
     ~Iterator() override = default;
@@ -342,6 +340,10 @@ class HalfFloatSparseHolder : public IndexSparseHolder {
     //! Test if the iterator is valid
     bool is_valid() const override {
       return front_iter_->is_valid();
+    }
+
+    int status() const override {
+      return front_iter_->status();
     }
 
     //! Retrieve primary key
@@ -361,26 +363,22 @@ class HalfFloatSparseHolder : public IndexSparseHolder {
 
     //! Retrieve sparse data
     const void *sparse_data() const override {
+      const auto count = front_iter_->sparse_count();
+      if (front_iter_->status() || count == 0) return nullptr;
+      const auto *data = static_cast<const float *>(front_iter_->sparse_data());
+      if (front_iter_->status() || !data) return nullptr;
+      sparse_buffer_.resize(count);
+      ailego::FloatHelper::ToFP16(data, count, sparse_buffer_.data());
       return sparse_buffer_.data();
     }
 
     //! Next iterator
     void next() override {
       front_iter_->next();
-      this->transform_record();
     }
 
    private:
-    inline void transform_record() {
-      if (front_iter_->is_valid()) {
-        ailego::FloatHelper::ToFP16(
-            reinterpret_cast<const float *>(front_iter_->sparse_data()),
-            front_iter_->sparse_count(), sparse_buffer_.data());
-      }
-    }
-
-    constexpr static uint32_t MAX_DIM_COUNT = 4096;
-    std::vector<uint16_t> sparse_buffer_{};
+    mutable std::vector<uint16_t> sparse_buffer_{};
 
     IndexSparseHolder::Iterator::Pointer front_iter_{};
   };
@@ -406,11 +404,17 @@ class HalfFloatSparseHolder : public IndexSparseHolder {
 
   //! Create a new iterator
   IndexSparseHolder::Iterator::Pointer create_iterator() override {
-    IndexSparseHolder::Iterator::Pointer iter = front_->create_iterator();
-    return iter
-               ? IndexSparseHolder::Iterator::Pointer(
-                     new HalfFloatSparseHolder::Iterator(this, std::move(iter)))
-               : IndexSparseHolder::Iterator::Pointer();
+    auto iter = front_->create_iterator();
+    return iter ? std::make_unique<Iterator>(std::move(iter)) : nullptr;
+  }
+
+  size_t slot_count() const override {
+    return SparseUtility::SlotCount(*front_);
+  }
+
+  IndexSparseHolder::Iterator::Pointer create_slot_iterator() override {
+    auto iter = SparseUtility::CreateSlotIterator(*front_);
+    return iter ? std::make_unique<Iterator>(std::move(iter)) : nullptr;
   }
 
   size_t total_sparse_count() const override {

@@ -35,6 +35,7 @@
 #include "zvec/core/framework/index_streamer.h"
 #include "index_meta_helper.h"
 #include "meta_segment_common.h"
+#include "streamer_insert.h"
 #include "vecs_index_holder.h"
 
 #ifdef __clang__
@@ -58,6 +59,8 @@
 using namespace std;
 using namespace zvec::core;
 using namespace zvec;
+
+bool g_disable_id_map = false;
 
 enum RetrievalMode { RM_UNDEFINED = 0, RM_DENSE = 1, RM_SPARSE = 2 };
 
@@ -330,7 +333,6 @@ int dump_taglist(IndexDumper::Pointer dumper, size_t num_vecs,
 
 int do_build_sparse_by_streamer(IndexStreamer::Pointer &streamer,
                                 uint32_t thread_count) {
-  int ret;
   ailego::ThreadPool pool(thread_count, false);
   thread_count = static_cast<uint32_t>(pool.count());
   std::atomic<size_t> finished{0};
@@ -353,7 +355,9 @@ int do_build_sparse_by_streamer(IndexStreamer::Pointer &streamer,
   IndexQueryMeta qmeta(sparse_holder->data_type());
   uint32_t keep_docs = sparse_holder->count() - sparse_holder->start_cursor();
 
+  auto add_to_streamer = MakeStreamerInsert(*streamer, !g_disable_id_map);
   auto do_build = [&](size_t idx) {
+    int ret;
     AILEGO_DEFER([&]() {
       std::lock_guard<std::mutex> latch(mutex);
       cond.notify_one();
@@ -380,17 +384,16 @@ int do_build_sparse_by_streamer(IndexStreamer::Pointer &streamer,
         if (ret != 0) {
           LOG_ERROR("Failed to convert sparse vector for %s",
                     IndexError::What(ret));
-          errcode = ret;
+          if (!error.exchange(true)) errcode = ret;
           return;
         }
-        ret = streamer->add_impl(key, sparse_holder->get_sparse_count(id),
-                                 sparse_holder->get_sparse_indices(id),
-                                 new_vec.data(), new_meta, ctx);
+        ret = add_to_streamer(key, sparse_holder->get_sparse_count(id),
+                              sparse_holder->get_sparse_indices(id),
+                              new_vec.data(), new_meta, ctx);
       } else {
-        ret =
-            streamer->add_impl(key, sparse_holder->get_sparse_count(id),
-                               sparse_holder->get_sparse_indices(id),
-                               sparse_holder->get_sparse_data(id), qmeta, ctx);
+        ret = add_to_streamer(key, sparse_holder->get_sparse_count(id),
+                              sparse_holder->get_sparse_indices(id),
+                              sparse_holder->get_sparse_data(id), qmeta, ctx);
       }
 
       if (ailego_unlikely(ret != 0)) {
@@ -424,20 +427,12 @@ int do_build_sparse_by_streamer(IndexStreamer::Pointer &streamer,
     std::unique_lock<std::mutex> lk(mutex);
     cond.wait_until(
         lk, std::chrono::system_clock::now() + std::chrono::seconds(15));
-    if (error.load(std::memory_order_acquire)) {
-      cerr << "Failed to build index while waiting finish\n";
-      return errcode;
-    }
+    if (error.load(std::memory_order_acquire)) break;
     LOG_INFO("Built cnt %zu, finished percent %.3f%%", finished.load(),
              finished.load() * 100.0f / sparse_holder->count());
   }
-  if (error.load(std::memory_order_acquire)) {
-    cerr << "Failed to build index while waiting finish\n";
-    return errcode;
-  }
   pool.wait_finish();
-
-  return 0;
+  return errcode;
 }
 
 int build_sparse_by_streamer(IndexStreamer::Pointer &streamer,
@@ -477,14 +472,11 @@ int build_sparse_by_streamer(IndexStreamer::Pointer &streamer,
   auto meta = streamer->meta();
 
   LOG_DEBUG("thread count: %zu, retrieval_mode: sparse", thread_count);
-  do_build_sparse_by_streamer(streamer, thread_count);
-
-  return 0;
+  return do_build_sparse_by_streamer(streamer, thread_count);
 }
 
 int do_build_by_streamer(IndexStreamer::Pointer &streamer,
                          uint32_t thread_count, RetrievalMode retrieval_mode) {
-  int ret;
   ailego::ThreadPool pool(thread_count, false);
   thread_count = static_cast<uint32_t>(pool.count());
   std::atomic<size_t> finished{0};
@@ -513,7 +505,9 @@ int do_build_by_streamer(IndexStreamer::Pointer &streamer,
   const size_t keep_docs = holder->count();
   const size_t end_cursor = holder->end_cursor();
 
+  auto add_to_streamer = MakeStreamerInsert(*streamer, !g_disable_id_map);
   auto do_build = [&](size_t idx) {
+    int ret;
     AILEGO_DEFER([&]() {
       std::lock_guard<std::mutex> latch(mutex);
       cond.notify_one();
@@ -536,17 +530,17 @@ int do_build_by_streamer(IndexStreamer::Pointer &streamer,
                                   &ometa);
           if (ret != 0) {
             LOG_ERROR("Failed to convert vector for %s", IndexError::What(ret));
-            errcode = ret;
+            if (!error.exchange(true)) errcode = ret;
             return;
           }
-          ret = streamer->add_impl(key, ovec.data(), ometa, ctx);
+          ret = add_to_streamer(key, ovec.data(), ometa, ctx);
         } else {
-          ret = streamer->add_impl(key, holder->get_vector_by_index(id), qmeta,
-                                   ctx);
+          ret =
+              add_to_streamer(key, holder->get_vector_by_index(id), qmeta, ctx);
         }
       } else {
         cerr << "Retrieval mode not supported";
-        errcode = IndexError_Unsupported;
+        if (!error.exchange(true)) errcode = IndexError_Unsupported;
         return;
       }
 
@@ -580,20 +574,12 @@ int do_build_by_streamer(IndexStreamer::Pointer &streamer,
     std::unique_lock<std::mutex> lk(mutex);
     cond.wait_until(
         lk, std::chrono::system_clock::now() + std::chrono::seconds(15));
-    if (error.load(std::memory_order_acquire)) {
-      cerr << "Failed to build index while waiting finish\n";
-      return errcode;
-    }
+    if (error.load(std::memory_order_acquire)) break;
     LOG_INFO("Built cnt %zu, finished percent %.3f%%", finished.load(),
              finished.load() * 100.0f / end_cursor);
   }
-  if (error.load(std::memory_order_acquire)) {
-    cerr << "Failed to build index while waiting finish\n";
-    return errcode;
-  }
   pool.wait_finish();
-
-  return 0;
+  return errcode;
 }
 
 int build_by_streamer(IndexStreamer::Pointer &streamer,
@@ -641,9 +627,7 @@ int build_by_streamer(IndexStreamer::Pointer &streamer,
 
   LOG_DEBUG("thread count: %zu, retrieval mode: %s", thread_count,
             retrieval_mode == 1 ? "Dense" : "Sparse");
-  do_build_by_streamer(streamer, thread_count, retrieval_mode);
-
-  return 0;
+  return do_build_by_streamer(streamer, thread_count, retrieval_mode);
 }
 
 IndexSparseHolder::Pointer convert_sparse_holder(
@@ -855,6 +839,9 @@ int do_build_sparse(YAML::Node &config_root, YAML::Node &config_common) {
     cerr << "Failed to prepare params" << endl;
     return -1;
   }
+
+  if (config_common["DisableIdMap"])
+    SetStreamerIdMap(params, !g_disable_id_map);
 
   // INIT
   int ret =
@@ -1102,6 +1089,9 @@ int do_build(YAML::Node &config_root, YAML::Node &config_common) {
     cerr << "Failed to prepare params" << endl;
     return -1;
   }
+
+  if (config_common["DisableIdMap"])
+    SetStreamerIdMap(params, !g_disable_id_map);
 
   // INIT
   // Pass the quantizer into the builder so it can compute distances with
@@ -1443,6 +1433,9 @@ int main(int argc, char *argv[]) {
       retrieval_mode = RM_SPARSE;
     }
   }
+
+  if (config_common["DisableIdMap"])
+    g_disable_id_map = config_common["DisableIdMap"].as<bool>();
 
   if (retrieval_mode == RM_SPARSE) {
     return do_build_sparse(config_root, config_common);

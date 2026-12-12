@@ -137,6 +137,9 @@ class HnswRabitqContext : public IndexContext {
     }
   }
 
+  int pad_search_results(
+      const std::function<EstimateRecord(const void *)> &estimate);
+
   inline void topk_to_result() {
     return topk_to_result(0);
   }
@@ -151,10 +154,6 @@ class HnswRabitqContext : public IndexContext {
   }
 
   inline void topk_to_single_result(uint32_t idx) {
-    if (force_padding_topk_ && !topk_heap_.full() &&
-        topk_heap_.size() < entity_->doc_cnt()) {
-      this->fill_random_to_topk_full();
-    }
     if (ailego_unlikely(topk_heap_.size() == 0)) {
       return;
     }
@@ -174,10 +173,11 @@ class HnswRabitqContext : public IndexContext {
       if (fetch_vector_) {
         IndexStorage::MemoryBlock block;
         entity_->get_vector(id, block);
-        results_[idx].emplace_back(entity_->get_key(id), score.est_dist, id,
-                                   std::move(block));
+        results_[idx].emplace_back(entity_->key_of_existing_node(id),
+                                   score.est_dist, id, std::move(block));
       } else {
-        results_[idx].emplace_back(entity_->get_key(id), score.est_dist, id);
+        results_[idx].emplace_back(entity_->key_of_existing_node(id),
+                                   score.est_dist, id);
       }
     }
 
@@ -241,10 +241,11 @@ class HnswRabitqContext : public IndexContext {
 
           entity_->get_vector(id, block);
           group_results_[idx][i].mutable_docs()->emplace_back(
-              entity_->get_key(id), score.est_dist, id, std::move(block));
+              entity_->key_of_existing_node(id), score.est_dist, id,
+              std::move(block));
         } else {
           group_results_[idx][i].mutable_docs()->emplace_back(
-              entity_->get_key(id), score.est_dist, id);
+              entity_->key_of_existing_node(id), score.est_dist, id);
         }
       }
     }
@@ -497,9 +498,6 @@ class HnswRabitqContext : public IndexContext {
   }
 
  private:
-  // Filling random nodes if topk not full
-  void fill_random_to_topk_full();
-
   constexpr static uint32_t kTriggerReserveCnt = 4096UL;
   constexpr static uint32_t kMinReserveDocCnt = 4096UL;
   constexpr static uint32_t kMaxReserveDocCnt = 128 * 1024UL;

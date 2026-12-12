@@ -22,6 +22,7 @@
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/ivf/ivf_streamer.h"
+#include "utility/document_slot_mapping.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/utility_params.h"
 #include "buffered_input.h"
@@ -29,6 +30,21 @@
 #include "staged_index_publish.h"
 
 namespace zvec::core_interface {
+
+uint32_t IVFIndex::get_slot_count() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!is_open_) return 0;
+  if (is_trained_ || dumped_counts_ || buffered_input_)
+    return Index::get_slot_count();
+  return doc_cache_.size();
+}
+
+uint32_t IVFIndex::get_vector_count() const {
+  if (!is_open_) return 0;
+  if (is_trained_ || dumped_counts_ || buffered_input_)
+    return Index::get_vector_count();
+  return doc_cache_count_.load(std::memory_order_acquire);
+}
 
 int IVFIndex::create_and_init_converter_reformer(
     const QuantizerParam &param, const BaseIndexParam &index_param) {
@@ -81,6 +97,7 @@ int IVFIndex::create_and_init_streamer(const BaseIndexParam &param) {
   param_.nlist = std::max(1, std::min(1024, param_.nlist));
   param_.niters = std::max(1, std::min(1024, param_.niters));
 
+  proxima_index_params_.set(core::PARAM_IVF_SEARCHER_DOCUMENT_IDS, true);
   proxima_index_params_.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT,
                             param_.nlist);
   ailego::Params cluster_params;
@@ -240,7 +257,11 @@ int IVFIndex::open(const std::string &file_path,
                 core::IndexError::What(ret));
       return core::IndexError_Runtime;
     }
-    ret = load_streamer(storage);
+    ret = open_empty_builder(storage);
+    if (ret == core::IndexError_NoExist) {
+      ret = load_streamer(storage);
+      if (ret == 0) empty_builder_.reset();
+    }
     if (ret != 0) return ret;
     is_trained_ = true;
   } else {
@@ -269,8 +290,11 @@ int IVFIndex::open(const std::string &file_path,
       ivf_quantizer_ = std::move(fresh.ivf_quantizer_);
     }
     build_stage_ = BuildStage::kCollecting;
+    empty_builder_.reset();
     is_trained_ = false;
   }
+  uses_external_keys_ = !storage_options.create_new &&
+                        storage->has(core::kLegacyExternalKeySlots);
   storage_ = std::move(storage);
   buffered_input_ = std::move(input);
   release_build_input();
@@ -293,13 +317,14 @@ int IVFIndex::generate_holder() {
   int ret = buffered_input_->prepare();
   if (ret != 0) return ret;
   core::IndexHolder::Pointer input = buffered_input_;
-  if (converter_) {
+  if (converter_ && input->count() != 0) {
     ret = core::IndexConverter::TrainAndTransform(converter_, input);
     if (const int status = buffered_input_->status(); status != 0)
       return status;
     if (ret != 0) return ret;
     input = converter_->result();
     if (!input) return core::IndexError_Runtime;
+    input->set_slot_count(buffered_input_->slot_count());
   }
   holder_ = std::move(input);
   return 0;
@@ -311,15 +336,14 @@ int IVFIndex::add(const VectorData &vector, uint32_t doc_id) try {
     LOG_ERROR("this IVF index is trained or has a pending build");
     return core::IndexError_Runtime;
   }
-  if (!std::holds_alternative<DenseVector>(vector.vector)) {
-    LOG_ERROR("Invalid vector data");
-    return core::IndexError_Runtime;
-  }
-  const DenseVector &dense_vector = std::get<DenseVector>(vector.vector);
-  if (!dense_vector.data) return core::IndexError_InvalidArgument;
+  const auto *dense = std::get_if<DenseVector>(&vector.vector);
+  const bool is_null = std::holds_alternative<NullVector>(vector.vector);
+  if (!is_null && (!dense || !dense->data))
+    return core::IndexError_InvalidArgument;
+  const void *data = dense ? dense->data : nullptr;
   std::lock_guard<std::mutex> lock(mutex_);
-  if (buffered_input_) return buffered_input_->add(doc_id, dense_vector.data);
-  return AddToDocCache(doc_cache_, doc_cache_count_, doc_id, dense_vector.data,
+  if (buffered_input_) return buffered_input_->add(doc_id, data);
+  return AddToDocCache(doc_cache_, doc_cache_count_, doc_id, data,
                        input_vector_meta_.element_size());
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
@@ -344,6 +368,8 @@ int IVFIndex::train() try {
     if (ret != 0) {
       return ret;
     }
+    if (holder_->count() == 0 && holder_->slot_count() != 0)
+      return persist_empty_builder(holder_->slot_count());
     ret = builder_->train(holder_);
     if (const int status = buffered_input_ ? buffered_input_->status() : 0;
         status != 0) {
@@ -417,7 +443,9 @@ int IVFIndex::dump_and_open() {
     // The new index is now published on disk. Advance to kDumped and release
     // the build state and build input ownership chain before opening the
     // published output so buffer-pool cache admission sees the freed budget.
-    dumped_doc_count_ = static_cast<uint32_t>(builder_->stats().dumped_count());
+    dumped_counts_ =
+        DumpedCounts{static_cast<uint32_t>(builder_->slot_count()),
+                     static_cast<uint32_t>(builder_->stats().dumped_count())};
     build_stage_ = BuildStage::kDumped;
     builder_.reset();
     converter_.reset();
@@ -443,7 +471,7 @@ int IVFIndex::dump_and_open() {
   ret = load_streamer(storage_);
   if (ret != 0) return ret;
   is_trained_ = true;
-  dumped_doc_count_.reset();
+  dumped_counts_.reset();
   return 0;
 }
 
@@ -527,6 +555,14 @@ int IVFIndex::_prepare_for_search(
     return core::IndexError_Unsupported;
   }
 
+  if (empty_builder_) return 0;
+  auto *ivf_context = dynamic_cast<core::IVFSearcherContext *>(context.get());
+  auto *ivf_streamer = static_cast<core::IVFStreamer *>(streamer_.get());
+  // Bind the current entity before applying the query options.
+  if (!ivf_context || !ivf_streamer->owns_context(*ivf_context)) {
+    context = streamer_->create_context();
+    if (!context) return core::IndexError_NoReady;
+  }
   context->reset_threshold();
   context->set_topk(ivf_search_param->topk);
   context->set_fetch_vector(ivf_search_param->fetch_vector);
@@ -587,6 +623,7 @@ int IVFIndex::merge(const std::vector<Index::Pointer> &indexes,
   }
   committed = true;
   previous_builder.reset();
+  if (empty_builder_) return 0;
   build_stage_ = BuildStage::kBuilt;
   holder_.reset();
   if (buffered_input_) buffered_input_->reset_status();

@@ -300,41 +300,31 @@ int DiskAnnBuilderEntity::dump_dummy_segment(
   return 0;
 }
 
-int DiskAnnBuilderEntity::dump_key_segment(
-    const IndexDumper::Pointer &dumper) const {
-  //! Dump keys
-  size_t key_segment_size = doc_cnt() * sizeof(diskann_key_t);
-  int64_t keys_size = dump_segment(dumper, kDiskAnnKeySegmentId,
-                                   keys_buffer_.data(), key_segment_size);
-  if (keys_size < 0) {
-    return keys_size;
+int DiskAnnBuilderEntity::dump_keys(const IndexDumper::Pointer &dumper,
+                                    size_t slot_count, bool document_ids) const
+    try {
+  if (slot_count > UINT32_MAX) return IndexError_Overflow;
+  std::vector<diskann_id_t> mapping;
+  const auto *keys =
+      reinterpret_cast<const diskann_key_t *>(keys_buffer_.data());
+  if (document_ids || slot_count > doc_cnt()) {
+    int ret = BuildDocumentSlotMapping(keys, doc_cnt(), slot_count, &mapping);
+    if (ret != 0) return ret;
+  } else {
+    mapping.resize(doc_cnt());
+    std::iota(mapping.begin(), mapping.end(), 0U);
+    std::sort(
+        mapping.begin(), mapping.end(),
+        [&](diskann_id_t i, diskann_id_t j) { return keys[i] < keys[j]; });
   }
 
-  return 0;
-}
-
-int DiskAnnBuilderEntity::dump_key_mapping_segment(
-    const IndexDumper::Pointer &dumper) const {
-  std::vector<diskann_id_t> mapping(doc_cnt());
-
-  const diskann_key_t *keys = reinterpret_cast<diskann_key_t *>(
-      const_cast<char *>(keys_buffer_.data()));
-
-  std::iota(mapping.begin(), mapping.end(), 0U);
-  std::sort(mapping.begin(), mapping.end(),
-            [&](diskann_id_t i, diskann_id_t j) { return keys[i] < keys[j]; });
-
-  size_t size = mapping.size() * sizeof(diskann_id_t);
-  int64_t ret =
-      dump_segment(dumper, kDiskAnnKeyMappingSegmentId, mapping.data(), size);
-
-  if (ret != 0) {
-    LOG_ERROR("Dump vectors segment failed");
-
-    return ret;
-  }
-
-  return 0;
+  int ret = dump_segment(dumper, kDiskAnnKeySegmentId, keys,
+                         doc_cnt() * sizeof(*keys));
+  if (ret != 0) return ret;
+  return dump_segment(dumper, kDiskAnnKeyMappingSegmentId, mapping.data(),
+                      mapping.size() * sizeof(mapping[0]));
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
 }
 
 int DiskAnnBuilderEntity::dump_entrypoint_segment(
@@ -364,7 +354,8 @@ int DiskAnnBuilderEntity::dump_entrypoint_segment(
 }
 
 int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
-                               const IndexDumper::Pointer &dumper) {
+                               const IndexDumper::Pointer &dumper,
+                               bool document_ids) {
   if (!holder || holder->count() != this->doc_cnt() ||
       holder->element_size() != meta_.element_size()) {
     return IndexError_Mismatch;
@@ -640,16 +631,8 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
     return ret;
   }
 
-  // dump key
-  ret = dump_key_segment(dumper);
-  if (ret != 0) {
-    LOG_ERROR("Dump key segment failed");
-
-    return ret;
-  }
-
-  // dump key mapping
-  ret = dump_key_mapping_segment(dumper);
+  ret =
+      dump_keys(dumper, BuilderSlotCount(*holder, document_ids), document_ids);
   if (ret != 0) {
     LOG_ERROR("Dump key mapping segment failed");
 

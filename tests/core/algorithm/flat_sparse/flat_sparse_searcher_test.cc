@@ -17,6 +17,7 @@
 #include <random>
 #include <vector>
 #include <ailego/utility/math_helper.h>
+#include <algorithm/flat_sparse/flat_sparse_utility.h>
 #include <gtest/gtest.h>
 #include <turbo/norm/norm2_matrix.h>
 #include <zvec/ailego/container/vector.h>
@@ -293,6 +294,66 @@ TEST_F(FlatSparseSearcherTest, TestStreamerDump) {
 
   printf("linear: %zu, knn: %zu\n", (size_t)linear_total_time,
          (size_t)knn_total_time);
+}
+
+TEST_F(FlatSparseSearcherTest, DumpKeepsNullSlotsAndEmptyValues) {
+  for (bool single_null : {true, false}) {
+    SCOPED_TRACE(single_null);
+    const auto path = dir_ + (single_null ? "single" : "mixed");
+    auto storage = IndexFactory::CreateStorage("MMapFileStorage");
+    ASSERT_EQ(0, storage->init({}));
+    ASSERT_EQ(0, storage->open(path + ".index", true));
+    auto streamer = IndexFactory::CreateStreamer("FlatSparseStreamer");
+    Params params;
+    params.set(PARAM_FLAT_SPARSE_USE_ID_MAP, false);
+    ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+    ASSERT_EQ(0, streamer->open(storage));
+    const uint32_t index = 12;
+    const float value = 17.0;
+    if (!single_null) {
+      auto context = streamer->create_context();
+      IndexQueryMeta meta(IndexMeta::DT_FP32);
+      ASSERT_EQ(
+          0, streamer->add_with_id_impl(1, 1, &index, &value, meta, context));
+      ASSERT_EQ(
+          0, streamer->add_with_id_impl(2, 0, nullptr, nullptr, meta, context));
+    }
+    const size_t slot_count = single_null ? 1 : 4;
+    ASSERT_EQ(0, streamer->reserve_slots(slot_count));
+    auto dumper = IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, dumper->create(path));
+    ASSERT_EQ(0, streamer->dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+    ASSERT_EQ(0, streamer->close());
+    ASSERT_EQ(0, storage->close());
+
+    auto reader = IndexFactory::CreateStorage("FileReadStorage");
+    ASSERT_EQ(0, reader->open(path, false));
+    auto searcher = IndexFactory::CreateSearcher("FlatSparseSearcher");
+    ASSERT_EQ(0, searcher->init({}));
+    ASSERT_EQ(0, searcher->load(reader, {}));
+    auto provider = searcher->create_sparse_provider();
+    ASSERT_TRUE(provider);
+    EXPECT_EQ(slot_count, provider->slot_count());
+    EXPECT_EQ(single_null ? 0U : 2U, provider->count());
+    auto slots = provider->create_slot_iterator();
+    for (size_t id = 0; id < slot_count; ++id) {
+      ASSERT_TRUE(slots->is_valid());
+      if (id == 1) {
+        EXPECT_EQ(id, slots->key());
+        ASSERT_EQ(1U, slots->sparse_count());
+        EXPECT_EQ(index, slots->sparse_indices()[0]);
+        EXPECT_FLOAT_EQ(value,
+                        *static_cast<const float *>(slots->sparse_data()));
+      } else {
+        EXPECT_EQ(id == 2 ? id : UINT64_MAX, slots->key());
+        EXPECT_EQ(0U, slots->sparse_count());
+      }
+      slots->next();
+    }
+    EXPECT_FALSE(slots->is_valid());
+    EXPECT_EQ(0, slots->status());
+  }
 }
 
 TEST_F(FlatSparseSearcherTest, TestLoadClose) {

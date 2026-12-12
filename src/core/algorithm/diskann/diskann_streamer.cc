@@ -140,7 +140,8 @@ int DiskAnnStreamer::open(IndexStorage::Pointer storage) {
     return ret;
   }
 
-  ret = entity_.load(meta_, storage);
+  ret = entity_.load(meta_, storage,
+                     params_.get_as_bool(PARAM_DISKANN_SEARCHER_DOCUMENT_IDS));
   if (ret != 0) {
     LOG_INFO("Searcher Entity Load Failed");
     return ret;
@@ -192,7 +193,7 @@ int DiskAnnStreamer::open(IndexStorage::Pointer storage) {
 
   entity_.prepare_pq();
   stats_.set_loaded_costtime(ailego::Monotime::MilliSeconds() - start_time);
-  stats_.set_loaded_count(entity_.doc_cnt());
+  stats_.set_loaded_count(entity_.vector_count());
   state_ = STATE_LOADED;
 
   magic_ = IndexContext::GenerateMagic();
@@ -483,6 +484,28 @@ const void *DiskAnnStreamer::get_vector_by_id(uint32_t /*id*/) const {
   return nullptr;
 }
 
+int DiskAnnStreamer::get_vector_by_key(uint64_t key,
+                                       IndexStorage::MemoryBlock &block) const {
+  if (state_ != STATE_LOADED) {
+    LOG_ERROR("Open DiskAnnStreamer before fetching vectors");
+    return IndexError_NoReady;
+  }
+  // Dense document IDs retain their direct-access path. Nullable fields may
+  // have nonconsecutive keys after a builder compacts its physical vectors.
+  if (key < entity_.doc_cnt() && entity_.slot_count() == entity_.doc_cnt()) {
+    const auto id = static_cast<diskann_id_t>(key);
+    diskann_key_t stored_key;
+    const int ret = entity_.read_key(id, &stored_key);
+    if (ret != 0) return ret;
+    if (stored_key == key) return get_vector_by_id(id, block);
+  }
+  diskann_id_t id;
+  const int ret = diskann_indexer_->find_id(key, &id);
+  if (ret != 0) return ret;
+  if (id == kInvalidId) return IndexError_NoExist;
+  return get_vector_by_id(id, block);
+}
+
 int DiskAnnStreamer::get_vector_by_id(const uint32_t id,
                                       IndexStorage::MemoryBlock &block) const
     try {
@@ -493,6 +516,12 @@ int DiskAnnStreamer::get_vector_by_id(const uint32_t id,
   if (id >= entity_.doc_cnt()) {
     LOG_ERROR("Vector id out of range: %u", id);
     return IndexError_OutOfRange;
+  }
+  if (entity_.vector_count() != entity_.doc_cnt()) {
+    diskann_key_t key;
+    const int ret = entity_.read_key(id, &key);
+    if (ret != 0) return ret;
+    if (key == kInvalidKey) return IndexError_NoExist;
   }
 
   std::lock_guard<std::mutex> lock(fetch_mutex_);
