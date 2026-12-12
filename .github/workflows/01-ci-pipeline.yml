@@ -1,69 +1,141 @@
-name: Native FTS regression
+name: Main
+
 on:
+  push:
+    branches: [ "main" ]
+    paths-ignore: &paths-ignore
+      - '**.md'
+      - '.github/CODEOWNERS'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/auto-assign-config.yml'
+      - '.github/codecov.yml'
+      - '.github/dependabot.yml'
+      - '.github/workflows/auto-assign.yml'
+      - '.github/workflows/community-pr-handler.yml'
+      - '.github/workflows/issue-auto-assign.yml'
+      - '.github/workflows/build_wheel.yml'
+      - '.github/workflows/build_test_wheel.yml'
+      - '.github/workflows/continuous_bench.yml'
+      - '.github/workflows/nightly_coverage.yml'
+      - '.github/workflows/07-linux-riscv-build.yml'
+      - '.github/workflows/docker/**'
+      - '.github/workflows/scripts/**'
+  merge_group:
+  pull_request:
+    branches: [ "main" ]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore: *paths-ignore
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.head_ref || '' }}-${{ github.base_ref || '' }}-${{ github.ref != 'refs/heads/main' || github.sha }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  format:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 16
-          persist-credentials: false
-      - run: |
-          pip install clang-format==18.1.8
-          git diff --name-only 0dadec64 HEAD -- src | xargs clang-format -i
-          git diff -- src
-          git diff --exit-code --stat -- src
-  linux:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 16
-          submodules: recursive
-          persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: linux-native-fts-regression
-          max-size: 900M
-      - name: Configure
-        run: |
-          python -m pip install cmake==3.30.0 ninja==1.11.1
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_PYTHON_BINDINGS=OFF -DBUILD_C_BINDINGS=ON \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-      - name: Reproduce both failures with the previous implementation
-        run: |
-          git restore --source=6b4892ec70e7d6b6eede1f7821b398ef329c0bd2 -- src/db
-          cmake --build build --parallel "$(nproc)" --target code_token_filter_test fts_query_test
-          export GTEST_FILTER='CodeTokenFilterTest.CompoundKeepsOriginalByteOffsets:FtsQueryTest.CodeExpansionsDoNotAddRequiredTerms'
-          if ctest --test-dir build --output-on-failure --no-tests=error \
-              -R '^(code_token_filter_test|fts_query_test)$' > original.log 2>&1; then
-            cat original.log
-            exit 1
-          fi
-          cat original.log
-          grep -F '[  FAILED  ] CodeTokenFilterTest.CompoundKeepsOriginalByteOffsets' original.log
-          grep -F '[  FAILED  ] FtsQueryTest.CodeExpansionsDoNotAddRequiredTerms' original.log
-          git restore --source=HEAD -- src/db
-      - name: Build corrected native code and tests
-        if: ${{ !cancelled() }}
-        run: |
-          git restore --source=HEAD -- src/db
-          cmake --build build --parallel "$(nproc)" --target zvec_c_api \
-            code_token_filter_test stemmer_token_filter_test fts_query_test \
-            lowercase_token_filter_test fts_parser_test tokenizer_pipeline_manager_test \
-            fts_column_indexer_test standard_tokenizer_test jieba_tokenizer_test
-      - name: Run FTS regression tests
-        if: ${{ !cancelled() }}
-        run: |
-          ctest --test-dir build --output-on-failure --no-tests=error \
-            -R '^(code_token_filter_test|stemmer_token_filter_test|fts_query_test|lowercase_token_filter_test|fts_parser_test|tokenizer_pipeline_manager_test|fts_column_indexer_test|standard_tokenizer_test|jieba_tokenizer_test)$'
+  # Code quality checks (fast, run first)
+  lint:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (!github.event.pull_request.draft &&
+       !contains(github.event.pull_request.title, 'wip'))
+    uses: ./.github/workflows/02-lint-check.yml
+
+  # Static analysis: clang-tidy on changed C/C++ files
+  clang-tidy:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (!github.event.pull_request.draft &&
+       !contains(github.event.pull_request.title, 'wip'))
+    uses: ./.github/workflows/clang_tidy.yml
+
+  # Main build and test matrix
+  build-and-test-macos-arm64:
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+    name: Build & Test (macos-arm64)
+    needs: [lint, clang-tidy]
+    uses: ./.github/workflows/03-macos-linux-build.yml
+    with:
+      platform: macos-arm64
+      os: macos-15
+
+  build-and-test-macos-26-arm64:
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+    name: Build & Test (macos-26-arm64)
+    needs: [lint, clang-tidy]
+    uses: ./.github/workflows/03-macos-linux-build.yml
+    with:
+      platform: macos-arm64
+      os: macos-26
+
+  build-and-test-macos-x64:
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+    name: Build & Test (macos-x64)
+    needs: [lint, clang-tidy]
+    uses: ./.github/workflows/03-macos-linux-build.yml
+    with:
+      platform: macos-x64
+      os: macos-15-intel
+
+  build-and-test-wheel-macos-x64:
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+    name: Build & Test Wheel (macos-x64)
+    needs: [lint, clang-tidy]
+    uses: ./.github/workflows/_build_wheel_job.yml
+    with:
+      runner: macos-15-intel
+      build_identifier: cp311-macosx_x86_64
+      publish: false
+
+  build-and-test-linux-arm64:
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+    name: Build & Test (linux-arm64)
+    needs: [lint, clang-tidy]
+    uses: ./.github/workflows/03-macos-linux-build.yml
+    with:
+      platform: linux-arm64
+      os: ubuntu-24.04-arm
+
+  build-and-test-linux-x64:
+    name: Build & Test (linux-x64)
+    needs: [lint, clang-tidy]
+    uses: ./.github/workflows/03-macos-linux-build.yml
+    with:
+      platform: linux-x64
+      os: ubuntu-24.04
+
+  build-and-test-linux-x64-clang:
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+    name: Build & Test (linux-x64-clang)
+    needs: [lint, clang-tidy]
+    uses: ./.github/workflows/03-macos-linux-build.yml
+    with:
+      platform: linux-x64-clang
+      os: ubuntu-24.04
+      compiler: clang
+
+  build-android:
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+    name: Build & Test (android)
+    needs: [lint, clang-tidy]
+    uses: ./.github/workflows/04-android-build.yml
+
+  build-and-test-on-windows:
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+    name: Build & Test (Windows)
+    needs: [lint, clang-tidy]
+    uses: ./.github/workflows/05-windows-build.yml
+
+  build-ios:
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+    name: Build & Test (iOS)
+    needs: [lint, clang-tidy]
+    uses: ./.github/workflows/06-ios-build.yml
+
+  build-and-test-musllinux:
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+    name: Build & Test (musllinux)
+    needs: [lint, clang-tidy]
+    uses: ./.github/workflows/09-musllinux-build.yml
