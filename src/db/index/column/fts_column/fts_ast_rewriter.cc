@@ -29,7 +29,7 @@ bool same_dedup_key(const FtsAstNode &a, const FtsAstNode &b) {
   if (a.type() != b.type()) {
     return false;
   }
-  if (a.must != b.must || a.must_not != b.must_not) {
+  if (a.must != b.must || a.must_not != b.must_not || a.should != b.should) {
     return false;
   }
   if (a.type() == FtsNodeType::TERM) {
@@ -93,7 +93,7 @@ bool can_inline_into_or(const FtsAstNode &child) {
   if (child.type() != FtsNodeType::OR) {
     return false;
   }
-  if (child.must || child.must_not) {
+  if (child.must || child.must_not || child.should) {
     return false;
   }
   const auto &inner = static_cast<const OrNode &>(child);
@@ -114,7 +114,7 @@ bool can_inline_into_and(const FtsAstNode &child) {
   if (child.type() != FtsNodeType::AND) {
     return false;
   }
-  if (child.must || child.must_not) {
+  if (child.must || child.must_not || child.should) {
     return false;
   }
   const auto &inner = static_cast<const AndNode &>(child);
@@ -177,6 +177,7 @@ void drop_nulls(std::vector<FtsAstNodePtr> &children) {
 // way they would the original.
 FtsAstNodePtr make_empty_like(const FtsAstNode &original) {
   auto e = std::make_unique<EmptyNode>();
+  e->should = original.should;
   e->must = original.must;
   e->must_not = original.must_not;
   // Boost is meaningless on EmptyNode — it matches nothing — but keep the
@@ -185,12 +186,12 @@ FtsAstNodePtr make_empty_like(const FtsAstNode &original) {
   return e;
 }
 
-// If the AND contains a positive child and a must_not child with the same
+// If the AND contains a required child and a must_not child with the same
 // term/phrase key, the conjunction matches nothing.
 bool and_has_mustnot_conflict(const AndNode &n) {
   for (size_t i = 0; i < n.children.size(); ++i) {
     const auto &pi = n.children[i];
-    if (!pi || pi->must_not) {
+    if (!pi || pi->must_not || pi->should) {
       continue;
     }
     if (pi->type() != FtsNodeType::TERM && pi->type() != FtsNodeType::PHRASE) {
@@ -224,11 +225,11 @@ void simplify_and(FtsAstNodePtr &node) {
   }
   drop_nulls(n.children);
 
-  // 2. EmptyNode propagation: a positive EMPTY makes the whole AND empty;
-  //    a must_not EMPTY (i.e. "exclude nothing") is a no-op and is dropped.
+  // 2. EmptyNode propagation: a required EMPTY makes the whole AND empty;
+  //    excluded and optional EMPTY clauses contribute nothing and are dropped.
   for (auto it = n.children.begin(); it != n.children.end();) {
     if ((*it)->type() == FtsNodeType::EMPTY) {
-      if ((*it)->must_not) {
+      if ((*it)->must_not || (*it)->should) {
         it = n.children.erase(it);
       } else {
         node = make_empty_like(n);
@@ -268,13 +269,11 @@ void simplify_and(FtsAstNodePtr &node) {
   //    (a self-contradictory clause matches nothing).
   if (n.children.size() == 1) {
     FtsAstNodePtr child = std::move(n.children[0]);
+    child->should = child->should || n.should;
     child->must = child->must || n.must;
     child->must_not = child->must_not || n.must_not;
     if (child->must && child->must_not) {
-      auto e = std::make_unique<EmptyNode>();
-      e->must = n.must;
-      e->must_not = n.must_not;
-      node = std::move(e);
+      node = make_empty_like(n);
       return;
     }
     node = std::move(child);
@@ -362,6 +361,7 @@ void simplify_or(FtsAstNodePtr &node) {
       wrap->children.push_back(std::move(mn));
     }
 
+    wrap->should = n.should;
     wrap->must = n.must;
     wrap->must_not = n.must_not;
     wrap->boost = n.boost;
@@ -374,13 +374,11 @@ void simplify_or(FtsAstNodePtr &node) {
 
   if (n.children.size() == 1) {
     FtsAstNodePtr child = std::move(n.children[0]);
+    child->should = child->should || n.should;
     child->must = child->must || n.must;
     child->must_not = child->must_not || n.must_not;
     if (child->must && child->must_not) {
-      auto e = std::make_unique<EmptyNode>();
-      e->must = n.must;
-      e->must_not = n.must_not;
-      node = std::move(e);
+      node = make_empty_like(n);
       return;
     }
     node = std::move(child);

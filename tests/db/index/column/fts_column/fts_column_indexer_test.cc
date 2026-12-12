@@ -609,6 +609,22 @@ TEST_F(FtsColumnIndexerTest, SearchMustInOrOnlyReturnsDocsMatchingAllMust) {
   EXPECT_FALSE(doc_ids.count(3));
 }
 
+TEST_F(FtsColumnIndexerTest, OptionalTermCanAlsoBeRequiredOrExcluded) {
+  auto indexer = make_indexer();
+  ASSERT_TRUE(indexer->insert(0, "apple").has_value());
+  ASSERT_TRUE(indexer->insert(1, "apple banana").has_value());
+  ASSERT_TRUE(indexer->insert(2, "banana").has_value());
+
+  std::vector<FtsResult> results;
+  ASSERT_TRUE(search_ok(*indexer, "(+apple banana) AND banana", 10, &results));
+  ASSERT_EQ(results.size(), 1u);
+  EXPECT_EQ(results.front().doc_id, 1u);
+
+  ASSERT_TRUE(search_ok(*indexer, "(+apple banana) NOT banana", 10, &results));
+  ASSERT_EQ(results.size(), 1u);
+  EXPECT_EQ(results.front().doc_id, 0u);
+}
+
 TEST_F(FtsColumnIndexerTest, SearchMustInOrShouldBoostScore) {
   auto indexer = make_indexer();
   // Both docs contain the must terms (bar, bay)
