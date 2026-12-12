@@ -92,6 +92,23 @@ TEST(CodeTokenFilterTest, CompoundRequiresOneVocabularySplit) {
   EXPECT_FALSE(TokenizerFactory::create(params).has_value());
 }
 
+TEST(CodeTokenFilterTest, CompoundKeepsOriginalByteOffsets) {
+  FtsIndexParams params;
+  params.tokenizer_name = "whitespace";
+  params.filters = {"code", "lowercase", "code_compound"};
+  params.extra_params = R"({"code_compound_words":"key word"})";
+  auto pipeline = TokenizerFactory::create(params);
+  ASSERT_TRUE(pipeline.has_value());
+  constexpr auto aux = kAuxiliaryPosition;
+  // U+212A (Kelvin sign) takes three bytes and lowercases to a single 'k'.
+  check_tokens(pipeline.value()->process("x __Keyword__"),
+               {{"x", 0, 0}, {"keyword", 4, 1}, {"key", 4, aux},
+                {"word", 9, aux}});
+  check_tokens(pipeline.value()->process("x __Keyword__"),
+               {{"x", 0, 0}, {"keyword", 4, 1}, {"key", 4, aux},
+                {"word", 7, aux}});
+}
+
 TEST(CodeTokenFilterTest, SplitsBeforeLowercasing) {
   FtsIndexParams params;
   params.filters = {"code", "lowercase"};
