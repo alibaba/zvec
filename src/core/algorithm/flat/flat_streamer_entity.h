@@ -168,11 +168,16 @@ class FlatStreamerEntity {
   int get_vector_for_live_position(uint32_t id, uint64_t expected_key,
                                    IndexStorage::MemoryBlock &block) const;
 
+  //! Recheck a retained non-positional hit after user callbacks have run.
+  int validate_key_binding(uint32_t id, uint64_t key) const;
+
   //! Create a new iterator
   IndexProvider::Iterator::Pointer creater_iterator() const;
 
   //! Create a new iterator, propagating allocation failures directly.
-  IndexProvider::Iterator::Pointer create_iterator_or_throw() const;
+  //! Live iteration requires the source to remain open and immutable.
+  IndexProvider::Iterator::Pointer create_iterator_or_throw(
+      bool live_only = false) const;
 
 
   //! Set params
@@ -343,9 +348,6 @@ class FlatStreamerEntity {
   FlatStreamerEntity &operator=(const FlatStreamerEntity &) = delete;
 
  private:
-  template <size_t BATCH_SIZE>
-  friend class FlatStreamerDumper;
-
   struct OverwriteState;
 
   struct BlockOverwriteInfo {
@@ -621,8 +623,12 @@ class FlatStreamerEntity {
     uint32_t block_vector_index_{0u};
     uint32_t block_vector_count_{0u};
     size_t remaining_{0};
+
+   protected:
     mutable int status_{0};
   };
+
+  class LiveIterator;
 
   //! Retrive storage segment by index
   IndexStorage::Segment::Pointer get_segment(size_t index) const {
@@ -657,9 +663,6 @@ class FlatStreamerEntity {
 
   //! Load linear meta information from storage
   int load_linear_meta(IndexStorage::Pointer storage);
-
-  //! Create a typed iterator for internal consumers (e.g. FlatStreamerDumper).
-  std::unique_ptr<Iterator> create_flat_iterator_or_throw() const;
 
   //! Load keys to keys map
   int load_segment_keys_to_map(BlockLocation block);

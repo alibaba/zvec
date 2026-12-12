@@ -100,7 +100,7 @@ class MergeSourceIndexHolder final : public core::IndexHolder {
         source_iter_.reset();
         if (source_index_ >= owner_->sources_.size()) return;
         source_ = &owner_->sources_[source_index_++];
-        const int iter_ret = core::CreateHolderIterator(
+        const int iter_ret = core::CreateMergeIterator(
             source_->holder.get(), &source_iter_, core::IndexError_ReadData);
         if (iter_ret != 0) {
           owner_->error_ = iter_ret;
@@ -151,12 +151,24 @@ class MergeSourceIndexHolder final : public core::IndexHolder {
                          core::IndexQueryMeta source_meta)
       : sources_(std::move(sources)), source_meta_(std::move(source_meta)) {
     for (const auto &source : sources_) {
-      if (source.holder->count() >
-          (std::numeric_limits<size_t>::max)() - count_) {
+      // Training needs the number of samples the iterator actually yields.
+      // Count keys only, without fetching or decoding vector payloads.
+      size_t rows = source.holder->count();
+      if (auto *live =
+              dynamic_cast<core::MergeIteratorHolder *>(source.holder.get())) {
+        core::IndexHolder::Iterator::Pointer iter;
+        error_ = live->create_merge_iterator(&iter);
+        if (error_ != 0) return;
+        rows = 0;
+        for (; iter->is_valid(); iter->next()) ++rows;
+        error_ = iter->status();
+        if (error_ != 0) return;
+      }
+      if (rows > (std::numeric_limits<size_t>::max)() - count_) {
         error_ = core::IndexError_InvalidArgument;
         return;
       }
-      count_ += source.holder->count();
+      count_ += rows;
     }
   }
 

@@ -1676,6 +1676,28 @@ int FlatStreamerEntity::get_vector_by_key(
   return IndexError_NoMemory;
 }
 
+int FlatStreamerEntity::validate_key_binding(uint32_t id, uint64_t key) const {
+  if (use_key_info_map_) {
+    VectorLocation location{};
+    uint32_t block = 0, slot = 0;
+    if (!locate_position(id, &location, nullptr, &block, &slot)) {
+      return IndexError_Busy;
+    }
+    std::shared_lock<ailego::SharedMutex> lock(key_info_map_lock_);
+    return is_mapped_slot_locked({location.segment_id, block}, slot, key)
+               ? 0
+               : IndexError_Busy;
+  }
+  uint64_t stored_key = kInvalidKey;
+  int ret = get_key_by_position(id, &stored_key);
+  if (ret != 0) return ret;
+  if (stored_key != key) return IndexError_Busy;
+  bool superseded = false;
+  ret = is_superseded_non_positional_row(id, key, &superseded);
+  if (ret != 0) return ret;
+  return superseded ? IndexError_Busy : 0;
+}
+
 int FlatStreamerEntity::get_vector_for_live_position(
     uint32_t id, uint64_t expected_key, IndexStorage::MemoryBlock &block) const
     try {
@@ -1820,8 +1842,50 @@ int FlatStreamerEntity::retain_stable_data(
   return 0;
 }
 
-std::unique_ptr<FlatStreamerEntity::Iterator>
-FlatStreamerEntity::create_flat_iterator_or_throw() const {
+// Dump and merge use the same view. The cloned reader owns the segment
+// handles, while the source owns the current key bindings.
+class FlatStreamerEntity::LiveIterator final : public Iterator {
+ public:
+  LiveIterator(const FlatStreamerEntity::Pointer &reader,
+               const FlatStreamerEntity &source)
+      : Iterator(reader), source_(source) {
+    seek_live();
+  }
+
+  void next() override {
+    Iterator::next();
+    seek_live();
+  }
+
+ private:
+  void seek_live() {
+    for (; is_valid(); Iterator::next()) {
+      const uint64_t current = key();
+      if (status_ != 0) return;
+      if (current == kInvalidKey) continue;
+      if (segment_id() != cached_segment_ || block_index() != cached_block_) {
+        status_ = source_.get_block_deletion_map_value(
+            segment_id(), block_index(), &deleted_);
+        if (status_ != 0) return;
+        cached_segment_ = segment_id();
+        cached_block_ = block_index();
+      }
+      if (deleted_.test(slot())) continue;
+      bool live = false;
+      status_ = source_.is_authoritative_slot(segment_id(), block_index(),
+                                              slot(), current, &live);
+      if (status_ != 0 || live) return;
+    }
+  }
+
+  const FlatStreamerEntity &source_;
+  uint32_t cached_segment_{0};  // Data segments start at 1.
+  uint32_t cached_block_{0};
+  DeletionMap deleted_{};
+};
+
+IndexProvider::Iterator::Pointer FlatStreamerEntity::create_iterator_or_throw(
+    bool live_only) const {
   // An external scan requires a request-bound source.
   if (use_external_vector_ || !storage_) return nullptr;
   auto entity = std::make_shared<FlatStreamerEntity>(stats_);
@@ -1858,12 +1922,8 @@ FlatStreamerEntity::create_flat_iterator_or_throw() const {
     if (!segment) return nullptr;
   }
 
+  if (live_only) return std::make_unique<LiveIterator>(entity, *this);
   return std::make_unique<Iterator>(entity);
-}
-
-IndexProvider::Iterator::Pointer FlatStreamerEntity::create_iterator_or_throw()
-    const {
-  return create_flat_iterator_or_throw();
 }
 
 IndexProvider::Iterator::Pointer FlatStreamerEntity::creater_iterator() const

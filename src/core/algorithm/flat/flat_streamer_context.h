@@ -110,21 +110,8 @@ class FlatStreamerContext : public FlatQueryContext<IndexDocumentList> {
         [this](const auto &hit) { return hit.score() > this->threshold(); });
     docs.reserve(end - hits.begin());
     for (auto hit = hits.begin(); hit != end; ++hit) {
-      const auto key = hit->key();
-      const auto score = hit->score();
-      if (fetch_vector_ && !owner_->use_external_vector()) {
-        IndexStorage::MemoryBlock block;
-        // Full scans carry the scored slot in the heap. Explicit primary-key
-        // searches have no slot and retain their key-based lookup.
-        const int ret = hit->index() != kInvalidNodeId
-                            ? owner_->entity().get_vector_for_live_position(
-                                  hit->index(), key, block)
-                            : owner_->entity().get_vector_by_key(key, block);
-        if (ret != 0) return ret;
-        docs.emplace_back(key, score, key, std::move(block));
-      } else {
-        docs.emplace_back(key, score, key);
-      }
+      const int ret = append_hit(docs, hit->key(), hit->index(), hit->score());
+      if (ret != 0) return ret;
     }
     results_[idx].swap(docs);
     return 0;
@@ -193,21 +180,9 @@ class FlatStreamerContext : public FlatQueryContext<IndexDocumentList> {
           [this](const auto &hit) { return hit.second > this->threshold(); });
       if (fetch_vector_) docs.reserve(end - hits.begin());
       for (auto hit = hits.begin(); hit != end; ++hit) {
-        const key_t key = hit->first.key;
-        const node_id_t position = hit->first.position;
-        const auto index = static_cast<node_id_t>(key);
-        const float score = hit->second;
-        if (fetch_vector_) {
-          IndexStorage::MemoryBlock block;
-          const int ret = position != kInvalidNodeId
-                              ? owner_->entity().get_vector_for_live_position(
-                                    position, key, block)
-                              : owner_->entity().get_vector_by_key(key, block);
-          if (ret != 0) return ret;
-          docs.emplace_back(key, score, index, std::move(block));
-        } else {
-          docs.emplace_back(key, score, index);
-        }
+        const int ret =
+            append_hit(docs, hit->first.key, hit->first.position, hit->second);
+        if (ret != 0) return ret;
       }
     }
     return 0;
@@ -269,6 +244,31 @@ class FlatStreamerContext : public FlatQueryContext<IndexDocumentList> {
   }
 
  private:
+  int append_hit(IndexDocumentList &docs, key_t key, node_id_t position,
+                 float score) const {
+    // A later block can supersede an alias without changing its stored key.
+    // Check winners even for score-only queries. Positional rows always win,
+    // and explicit primary-key searches have no physical position.
+    const bool local = !owner_->use_external_vector();
+    if (local && position != kInvalidNodeId && position != key) {
+      const int ret = owner_->entity().validate_key_binding(position, key);
+      if (ret != 0) return ret;
+    }
+    const auto index = static_cast<node_id_t>(key);
+    if (fetch_vector_ && local) {
+      IndexStorage::MemoryBlock block;
+      const int ret = position != kInvalidNodeId
+                          ? owner_->entity().get_vector_for_live_position(
+                                position, key, block)
+                          : owner_->entity().get_vector_by_key(key, block);
+      if (ret != 0) return ret;
+      docs.emplace_back(key, score, index, std::move(block));
+    } else {
+      docs.emplace_back(key, score, index);
+    }
+    return 0;
+  }
+
   void clear_candidates() override {
     result_heap_.clear();
     group_topk_heaps_.clear();

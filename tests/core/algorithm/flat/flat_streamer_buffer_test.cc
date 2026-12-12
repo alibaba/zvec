@@ -13,6 +13,7 @@
 #include "flat/flat_streamer.h"
 #include "flat/flat_utility.h"
 #include "tests/test_util.h"
+#include "utility/ordinal_access_holder.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
 using namespace zvec::core;
@@ -827,6 +828,27 @@ TEST_F(FlatStreamerTest, FullScanSkipsSupersededRows) {
         ASSERT_EQ(0, streamer->flush(0));
       }
 
+      // The physical iterator still exposes both slots. Merge reads only
+      // the replacement, including after reopening the source read-only.
+      {
+        auto provider = streamer->create_provider();
+        ASSERT_EQ(2u, provider->count());
+        IndexHolder::Iterator::Pointer iter;
+        ASSERT_EQ(0, CreateHolderIterator(provider.get(), &iter));
+        ASSERT_TRUE(iter->is_valid());
+        iter->next();
+        ASSERT_TRUE(iter->is_valid());
+        EXPECT_EQ(0u, iter->key());
+        ASSERT_EQ(0, CreateMergeIterator(provider.get(), &iter));
+        ASSERT_TRUE(iter->is_valid());
+        EXPECT_EQ(0u, iter->key());
+        ASSERT_NE(nullptr, iter->data());
+        EXPECT_EQ(0, std::memcmp(replacement, iter->data(), sizeof(query)));
+        iter->next();
+        EXPECT_FALSE(iter->is_valid());
+        EXPECT_EQ(0, iter->status());
+      }
+
       ctx->set_fetch_vector(true);
       for (uint32_t k : {1u, 2u}) {
         ctx->set_topk(k);
@@ -925,6 +947,79 @@ TEST_F(FlatStreamerTest, FullScanFetchesMatchedPositionsWithoutIdMap) {
     ctx.reset();
     ASSERT_EQ(0, streamer->close());
     ASSERT_EQ(0, storage->close());
+  }
+}
+
+TEST_F(FlatStreamerTest, FullScanRejectsReboundKeysAcrossBlocks) {
+  const IndexQueryMeta qmeta(IndexMeta::DT_FP32, dim);
+  std::array<float, dim> original{}, replacement{};
+  replacement.fill(1.0f);
+  for (bool grouped : {true, false}) {
+    for (bool mapped : {true, false}) {
+      for (bool fetch : {true, false}) {
+        const auto tag = std::to_string(grouped) + std::to_string(mapped) +
+                         std::to_string(fetch);
+        SCOPED_TRACE(tag);
+        auto storage = IndexFactory::CreateStorage("BufferStorage");
+        auto streamer = IndexFactory::CreateStreamer("FlatStreamer");
+        Params params;
+        params.set(PARAM_FLAT_USE_ID_MAP, mapped);
+        ASSERT_EQ(0, storage->init({}));
+        ASSERT_EQ(0, storage->open(dir_ + "rebind-" + tag, true));
+        ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+        ASSERT_EQ(0, streamer->open(storage));
+        auto writer = streamer->create_context();
+        // Group scans visit the first block first, ordinary scans the last.
+        // Put the alias in the first block visited and its native slot in
+        // the other block.
+        const uint32_t key = grouped ? 32 : 0;
+        for (uint32_t i = 0; i <= 32; ++i) {
+          const uint32_t id = i == key ? 100 : (i == 32 - key ? key : i);
+          ASSERT_EQ(0, streamer->add_impl(id, original.data(), qmeta, writer));
+        }
+        auto ctx = streamer->create_context();
+        ctx->set_topk(2);
+        ctx->set_fetch_vector(fetch);
+        bool changed = false;
+        auto rebind = [&] {
+          if (changed) return;
+          changed = true;
+          EXPECT_EQ(0, streamer->add_with_id_impl(key, replacement.data(),
+                                                  qmeta, writer));
+        };
+        ctx->set_filter([&](uint64_t k) {
+          if (!grouped && k == key) rebind();
+          return k != key;
+        });
+        if (grouped) {
+          ctx->set_group_params(1, 2);
+          ctx->set_group_by([&](uint64_t) {
+            rebind();
+            return std::string("group");
+          });
+        }
+        EXPECT_EQ(IndexError_Busy,
+                  streamer->search_impl(original.data(), qmeta, ctx));
+        ASSERT_TRUE(changed);
+        EXPECT_TRUE(grouped ? ctx->group_result().empty()
+                            : ctx->result().empty());
+        ASSERT_EQ(0, streamer->search_impl(original.data(), qmeta, ctx));
+        if (grouped) ASSERT_EQ(1u, ctx->group_result().size());
+        const auto &docs =
+            grouped ? ctx->group_result()[0].docs() : ctx->result();
+        ASSERT_EQ(1u, docs.size());
+        EXPECT_EQ(key, docs[0].key());
+        EXPECT_FLOAT_EQ(static_cast<float>(dim), docs[0].score());
+        if (fetch) {
+          ASSERT_NE(nullptr, docs[0].vector());
+          EXPECT_FLOAT_EQ(1.0f, *static_cast<const float *>(docs[0].vector()));
+        }
+        ctx.reset();
+        writer.reset();
+        ASSERT_EQ(0, streamer->close());
+        ASSERT_EQ(0, storage->close());
+      }
+    }
   }
 }
 

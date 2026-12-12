@@ -458,7 +458,7 @@ int MixedStreamerReducer::read_vec(size_t source_streamer_index,
     return IndexError_Runtime;
   }
   IndexProvider::Iterator::Pointer iterator;
-  if (const int iter_ret = CreateHolderIterator(provider.get(), &iterator);
+  if (const int iter_ret = CreateMergeIterator(provider.get(), &iterator);
       iter_ret != 0) {
     LOG_ERROR("Failed to create source provider iterator, index=%zu",
               source_streamer_index);

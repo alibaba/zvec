@@ -203,6 +203,47 @@ TEST_P(IVFTurboIndexTest, AddTrainSearchFetchAndReopenWithDefaultQuantizer) {
   ASSERT_EQ(0, reopened->close());
 }
 
+TEST_P(IVFTurboIndexTest, MergeFlatSkipsHolesAndPreservesSourceOffsets) {
+  auto flat = FlatIndexParamBuilder()
+                  .with_metric_type(std::get<1>(GetParam()))
+                  .with_data_type(DataType::DT_FP32)
+                  .with_dimension(kDimension)
+                  .with_use_id_map(true)
+                  .with_quantizer_param(QuantizerParam(QuantizerType::kNone))
+                  .build();
+  auto source = IndexFactory::CreateAndInitIndex(*flat);
+  auto target =
+      IndexFactory::CreateAndInitIndex(*param(std::get<0>(GetParam())));
+  ASSERT_NE(nullptr, source);
+  ASSERT_NE(nullptr, target);
+  ASSERT_EQ(0, source->open(path_, {StorageOptions::StorageType::kMMAP, true}));
+  for (uint32_t i = 0; i < kCount; ++i) {
+    if (i == 7) continue;
+    ASSERT_EQ(0, source->add(VectorData{DenseVector{vectors_[i].data()}}, i));
+  }
+  ASSERT_EQ(0, target->open(path_ + ".merged",
+                            {StorageOptions::StorageType::kMMAP, true}));
+  IndexFilter filter;
+  filter.set([](uint64_t key) {
+    EXPECT_LT(key, 2 * kCount);
+    EXPECT_NE(7u, key % kCount);
+    return key == kCount + 1;
+  });
+  ASSERT_EQ(0, target->merge({source, source}, filter));
+  EXPECT_EQ(2 * (kCount - 1) - 1, target->get_doc_count());
+  // Filtering uses the original spans, then the target assigns dense IDs.
+  // The second source starts at kCount - 1 and its row 1 was filtered out.
+  VectorDataBuffer first, second;
+  ASSERT_EQ(0, target->fetch(2, &first));
+  ASSERT_EQ(0, target->fetch(kCount, &second));
+  EXPECT_EQ(std::get<DenseVectorBuffer>(first.vector_buffer).data,
+            std::get<DenseVectorBuffer>(second.vector_buffer).data);
+  ASSERT_EQ(0, target->fetch(2 * (kCount - 1) - 2, &second));
+  EXPECT_NE(0, target->fetch(2 * (kCount - 1) - 1, &second));
+  ASSERT_EQ(0, target->close());
+  ASSERT_EQ(0, source->close());
+}
+
 TEST_P(IVFTurboIndexTest, MergeDecodesSourceVectorsBeforeRebuilding) {
   auto source =
       IndexFactory::CreateAndInitIndex(*param(std::get<0>(GetParam())));

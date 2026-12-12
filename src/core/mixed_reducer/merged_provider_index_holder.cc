@@ -2406,7 +2406,7 @@ int MergedProviderIndexHolder::create_source_iterator(
   IndexProvider::Iterator::Pointer iter;
   int iter_ret = 0;
   try {
-    iter_ret = CreateHolderIterator(provider.get(), &iter);
+    iter_ret = CreateMergeIterator(provider.get(), &iter);
   } catch (const std::bad_alloc &) {
     return IndexError_NoMemory;
   }
