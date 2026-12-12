@@ -21,6 +21,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -333,10 +335,12 @@ class SegmentImpl : public Segment,
   Status insert_vector_indexer(Doc &doc);
   Status internal_insert(Doc &doc, uint64_t previous_id = INVALID_DOC_ID);
   Status internal_update(Doc &doc);
-  Status internal_upsert(Doc &doc);
   Status internal_delete(const Doc &doc);
 
   Status recover();
+  Result<std::vector<uint64_t>> find_legacy_upsert_predecessors(
+      const std::unordered_set<std::string> &keys,
+      uint64_t first_replay_id) const;
   Status open_wal_file();
   Status append_wal(const Doc &doc);
   Status update_version(uint32_t delete_snapshot_path_suffix);
@@ -1032,13 +1036,6 @@ Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id) {
 
 Status SegmentImpl::internal_update(Doc &doc) {
   return internal_insert(doc, doc.doc_id());
-}
-
-Status SegmentImpl::internal_upsert(Doc &doc) {
-  uint64_t previous_id;
-  auto s = id_map_->get(doc.pk_ref(), &previous_id);
-  CHECK_RETURN_STATUS(s);
-  return internal_insert(doc, previous_id);
 }
 
 Status SegmentImpl::internal_delete(const Doc &doc) {
@@ -4916,10 +4913,82 @@ Status SegmentImpl::init_memory_components() {
   return Status::OK();
 }
 
+Result<std::vector<uint64_t>> SegmentImpl::find_legacy_upsert_predecessors(
+    const std::unordered_set<std::string> &keys,
+    uint64_t first_replay_id) const {
+  std::vector<uint64_t> predecessors;
+  const auto version = version_manager_->get_current_version();
+  auto segments = version.persisted_segment_metas();
+  if (auto writing = version.writing_segment_meta()) {
+    segments.push_back(std::move(writing));
+  }
+  for (const auto &segment : segments) {
+    for (const auto &block : segment->persisted_blocks()) {
+      if (block.type() != BlockType::SCALAR ||
+          !block.contain_column(GLOBAL_DOC_ID) ||
+          !block.contain_column(USER_ID)) {
+        continue;
+      }
+      const auto forward_path = FileHelper::MakeForwardBlockPath(
+          path_, segment->id(), block.id(), !options_.enable_mmap_);
+      BaseForwardStore::Ptr store;
+      // BufferPoolForwardStore only supports Parquet; IPC always uses the
+      // mapped store. Release each store and its buffers before the next block.
+      if (options_.enable_mmap_ ||
+          InferFileFormat(forward_path) == FileFormat::IPC) {
+        store = std::make_shared<MmapForwardStore>(forward_path);
+      } else {
+        store = std::make_shared<BufferPoolForwardStore>(forward_path);
+      }
+      auto status = store->open();
+      if (!status.ok()) {
+        return tl::make_unexpected(Status::InternalError(
+            "Failed to open committed rows for legacy WAL recovery: path[",
+            forward_path, "], reason[", status.message(), "]"));
+      }
+      auto reader = store->scan({GLOBAL_DOC_ID, USER_ID});
+      if (!reader) {
+        return tl::make_unexpected(Status::InternalError(
+            "Failed to scan committed rows for legacy WAL recovery: ",
+            forward_path));
+      }
+      while (true) {
+        std::shared_ptr<arrow::RecordBatch> batch;
+        const auto read_status = reader->ReadNext(&batch);
+        if (!read_status.ok()) {
+          return tl::make_unexpected(Status::InternalError(
+              "Failed to read committed rows for legacy WAL recovery: path[",
+              forward_path, "], reason[", read_status.message(), "]"));
+        }
+        if (!batch) break;
+        const auto ids = std::dynamic_pointer_cast<arrow::UInt64Array>(
+            batch->GetColumnByName(GLOBAL_DOC_ID));
+        const auto pks = std::dynamic_pointer_cast<arrow::StringArray>(
+            batch->GetColumnByName(USER_ID));
+        if (!ids || !pks || ids->length() != pks->length() ||
+            ids->null_count() != 0 || pks->null_count() != 0) {
+          return tl::make_unexpected(Status::InternalError(
+              "Invalid committed identity columns during legacy WAL recovery: ",
+              forward_path));
+        }
+        for (int64_t row = 0; row < ids->length(); ++row) {
+          const auto doc_id = ids->Value(row);
+          if (doc_id < first_replay_id && !delete_store_->is_deleted(doc_id) &&
+              keys.find(pks->GetString(row)) != keys.end()) {
+            predecessors.push_back(doc_id);
+          }
+        }
+      }
+    }
+  }
+  return predecessors;
+}
+
 Status SegmentImpl::recover() {
   // recover mem block meta
   auto &mem_block = segment_meta_->writing_forward_block().value();
-  doc_id_allocator_.store(mem_block.min_doc_id());
+  const auto first_replay_id = mem_block.min_doc_id();
+  doc_id_allocator_.store(first_replay_id);
 
   std::string wal_file_path =
       FileHelper::MakeWalPath(path_, segment_meta_->id(), mem_block.id_);
@@ -4943,131 +5012,182 @@ Status SegmentImpl::recover() {
   std::array<uint64_t, static_cast<size_t>(Operator::DELETE) + 1>
       recovered_doc_count{};
   uint64_t total_recovered_doc_count{0};
-
-  int ret = recover_wal_file->prepare_for_read();
-  if (ret != 0) {
-    LOG_ERROR(
-        "WAL recovery failed: unable to prepare file for reading, path[%s], "
-        "segment[%d], ret[%d]",
-        wal_file_path.c_str(), id(), ret);
-    return Status::InternalError(
-        "Failed to prepare WAL file for reading: path[", wal_file_path,
-        "], segment[", id(), "], ret[", ret, "]");
-  }
-
-  // WAL replay modifies persistent state, even for deletes, and requires
-  // an exclusive collection lock.
-  if (options_.read_only_) {
-    if (recover_wal_file->has_record()) {
-      return Status::FailedPrecondition(
-          "Collection requires WAL recovery; open with read_only=false and "
-          "close it before opening read-only. WAL path: ",
-          wal_file_path);
-    }
-    return Status::OK();
-  }
+  std::unordered_set<std::string> legacy_upsert_keys;
+  std::unordered_map<std::string, uint64_t> replayed_rows;
+  std::unordered_map<uint64_t, uint64_t> replacement_by_predecessor;
 
   LOG_INFO("WAL recovery started: path[%s], segment[%d]", wal_file_path.c_str(),
            id());
 
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
-  std::unordered_map<std::string, uint64_t> replayed_rows;
-  std::unordered_map<uint64_t, uint64_t> replacement_by_predecessor;
 
-  while (true) {
-    std::string buf = recover_wal_file->next();
-    if (buf.empty()) {
-      break;
-    }
-    total_recovered_doc_count++;
-    auto doc = Doc::deserialize(reinterpret_cast<const uint8_t *>(buf.data()),
-                                buf.size());
-    if (doc == nullptr) {
+  // Validate the complete stream before changing the ID map or indexes. A
+  // failed open can close and flush those stores, so discovering corruption
+  // after applying a prefix would otherwise persist a partial recovery.
+  // Read one WAL record at a time. Legacy recovery additionally holds unique
+  // UPSERT keys, matched predecessor IDs, and the existing forward-store
+  // buffers for one committed block. New WAL records need no committed scan.
+  for (int pass = 0; pass < 2; ++pass) {
+    const bool replay = pass == 1;
+    total_recovered_doc_count = 0;
+    uint64_t next_doc_id = first_replay_id;
+    int ret = recover_wal_file->prepare_for_read();
+    if (ret != 0) {
       LOG_ERROR(
-          "WAL record recovery failed: path[%s], segment[%d], record[%zu], "
-          "reason[deserialization failed]",
-          wal_file_path.c_str(), id(), (size_t)total_recovered_doc_count);
-      continue;
+          "WAL recovery failed: unable to prepare file for reading, path[%s], "
+          "segment[%d], ret[%d]",
+          wal_file_path.c_str(), id(), ret);
+      return Status::InternalError(
+          "Failed to prepare WAL file for reading: path[", wal_file_path,
+          "], segment[", id(), "], ret[", ret, "]");
     }
 
-    if (fts_indexer_) {
-      auto s = fts_indexer_->prepare_write(*doc);
-      CHECK_RETURN_STATUS(s);
+    // WAL replay modifies persistent state, even for deletes, and requires
+    // an exclusive collection lock.
+    if (options_.read_only_) {
+      if (recover_wal_file->has_record()) {
+        return Status::FailedPrecondition(
+            "Collection requires WAL recovery; open with read_only=false and "
+            "close it before opening read-only. WAL path: ",
+            wal_file_path);
+      }
+      return Status::OK();
     }
 
-    Status status;
-    const auto op = doc->get_operator();
-    switch (op) {
-      case Operator::INSERT:
-      case Operator::UPDATE:
-      case Operator::UPSERT: {
-        const auto wal_doc_id = doc->doc_id();
-        auto [row, first] = replayed_rows.try_emplace(doc->pk_ref(), 0);
-        // A write can reach the WAL and fail before updating the ID map.
-        // Its retry must replace the row replay just rebuilt for this key.
-        if (!first) {
-          doc->set_doc_id(row->second);
-        }
-        if (!first || op == Operator::UPDATE) {
-          status = internal_update(*doc);
-        } else if (op == Operator::INSERT) {
-          status = internal_insert(*doc);
-        } else {
-          status = internal_upsert(*doc);  // Legacy WAL without a predecessor.
-        }
-        row->second = doc->doc_id();
-        if (op == Operator::UPDATE) {
-          replacement_by_predecessor[wal_doc_id] = doc->doc_id();
-        }
+    if (replay && !legacy_upsert_keys.empty()) {
+      // Old UPSERT records did not include their predecessor ID. Reconstruct
+      // it from committed rows even if an interrupted replay already replaced
+      // its ID-map entry. Finish the entire scan before changing tombstones.
+      auto predecessors =
+          find_legacy_upsert_predecessors(legacy_upsert_keys, first_replay_id);
+      if (!predecessors.has_value()) return predecessors.error();
+      for (const auto doc_id : predecessors.value()) {
+        delete_store_->mark_deleted(doc_id);
+      }
+    }
+
+    while (true) {
+      auto record = recover_wal_file->next();
+      if (!record.has_value()) {
+        return Status::InternalError(
+            "Failed to read WAL during recovery: path[", wal_file_path,
+            "], segment[", id(), "], reason[", record.error().message(), "]");
+      }
+      if (!record.value().has_value()) {
         break;
       }
-      case Operator::DELETE: {
-        if (doc->pk_ref().empty()) {
-          auto row = replacement_by_predecessor.find(doc->doc_id());
-          if (row != replacement_by_predecessor.end()) {
-            doc->set_doc_id(row->second);
-          }
-        } else if (auto row = replayed_rows.find(doc->pk_ref());
-                   row != replayed_rows.end()) {
-          doc->set_doc_id(row->second);
-          replayed_rows.erase(row);
-        }
-        status = internal_delete(*doc);
-        break;
+      const auto &buf = record.value().value();
+      total_recovered_doc_count++;
+      Doc::Ptr doc;
+      try {
+        doc = Doc::deserialize(reinterpret_cast<const uint8_t *>(buf.data()),
+                               buf.size());
+      } catch (const std::bad_alloc &) {
+        return Status(StatusCode::RESOURCE_EXHAUSTED,
+                      "Unable to allocate WAL document during recovery");
+      } catch (const std::length_error &) {
+        return Status::InternalError("Invalid WAL document length: ",
+                                     wal_file_path);
       }
-      default:
-        status = Status::InvalidArgument("Unknown WAL operator");
+      if (doc == nullptr) {
         LOG_ERROR(
             "WAL record recovery failed: path[%s], segment[%d], record[%zu], "
-            "operator[%d], reason[unknown operator]",
+            "reason[deserialization failed]",
+            wal_file_path.c_str(), id(), (size_t)total_recovered_doc_count);
+        return Status::InternalError(
+            "Corrupt WAL document: path[", wal_file_path, "], segment[", id(),
+            "], record[", total_recovered_doc_count, "]");
+      }
+
+      // Check references during the first pass as well: an UPDATE/DELETE may
+      // only target an earlier row, never a row yet to be allocated by replay.
+      const auto op = doc->get_operator();
+      if ((op == Operator::UPDATE || op == Operator::DELETE) &&
+          doc->doc_id() >= next_doc_id) {
+        return Status::InternalError("Invalid WAL predecessor: path[",
+                                     wal_file_path, "], record[",
+                                     total_recovered_doc_count, "]");
+      }
+      if (op != Operator::DELETE) {
+        if (next_doc_id == std::numeric_limits<uint64_t>::max()) {
+          return Status::InternalError("WAL document ID overflow: ",
+                                       wal_file_path);
+        }
+        ++next_doc_id;
+      }
+
+      if (!replay) {
+        if (op == Operator::UPSERT) {
+          legacy_upsert_keys.insert(doc->pk_ref());
+        }
+        continue;
+      }
+
+      if (fts_indexer_) {
+        auto s = fts_indexer_->prepare_write(*doc);
+        CHECK_RETURN_STATUS(s);
+      }
+
+      Status status;
+      switch (op) {
+        case Operator::INSERT:
+        case Operator::UPDATE:
+        case Operator::UPSERT: {
+          const auto wal_doc_id = doc->doc_id();
+          auto [row, first] = replayed_rows.try_emplace(doc->pk_ref(), 0);
+          // A write can reach the WAL and fail before updating the ID map.
+          // Its retry must replace the row replay just rebuilt for this key.
+          if (!first) {
+            doc->set_doc_id(row->second);
+          }
+          if (!first || op == Operator::UPDATE) {
+            status = internal_update(*doc);
+          } else {
+            // The committed predecessors of legacy UPSERTs were marked above.
+            status = internal_insert(*doc);
+          }
+          row->second = doc->doc_id();
+          if (op == Operator::UPDATE) {
+            replacement_by_predecessor[wal_doc_id] = doc->doc_id();
+          }
+          break;
+        }
+        case Operator::DELETE: {
+          if (doc->pk_ref().empty()) {
+            auto row = replacement_by_predecessor.find(doc->doc_id());
+            if (row != replacement_by_predecessor.end()) {
+              doc->set_doc_id(row->second);
+            }
+          } else if (auto row = replayed_rows.find(doc->pk_ref());
+                     row != replayed_rows.end()) {
+            doc->set_doc_id(row->second);
+            replayed_rows.erase(row);
+          }
+          status = internal_delete(*doc);
+          break;
+        }
+        default:
+          status = Status::InvalidArgument("Unknown WAL operator");
+          LOG_ERROR(
+              "WAL record recovery failed: path[%s], segment[%d], record[%zu], "
+              "operator[%d], reason[unknown operator]",
+              wal_file_path.c_str(), id(), (size_t)total_recovered_doc_count,
+              static_cast<int>(doc->get_operator()));
+          break;
+      }
+
+      if (!status.ok()) {
+        LOG_ERROR(
+            "WAL record recovery failed: path[%s], segment[%d], record[%zu], "
+            "operator[%d], reason[%s]",
             wal_file_path.c_str(), id(), (size_t)total_recovered_doc_count,
-            static_cast<int>(doc->get_operator()));
-        break;
+            static_cast<int>(doc->get_operator()), status.message().c_str());
+        return status;
+      }
+
+      recovered_doc_count[static_cast<size_t>(op)]++;
     }
-
-    if (!status.ok()) {
-      LOG_ERROR(
-          "WAL record recovery failed: path[%s], segment[%d], record[%zu], "
-          "operator[%d], reason[%s]",
-          wal_file_path.c_str(), id(), (size_t)total_recovered_doc_count,
-          static_cast<int>(doc->get_operator()), status.message().c_str());
-      return status;
-    }
-
-    recovered_doc_count[static_cast<size_t>(op)]++;
   }
-
-  ret = recover_wal_file->close();
-  if (ret != 0) {
-    LOG_ERROR(
-        "WAL recovery failed: unable to close file, path[%s], "
-        "segment[%d], ret[%d]",
-        wal_file_path.c_str(), id(), ret);
-    return Status::InternalError("Failed to close recovered WAL file: path[",
-                                 wal_file_path, "], segment[", id(), "], ret[",
-                                 ret, "]");
-  }
-  recover_wal_file.reset();
 
   LOG_INFO(
       "WAL recovery completed: path[%s], segment[%d], total[%zu], "
@@ -5083,7 +5203,10 @@ Status SegmentImpl::recover() {
   // optimize() flush the writing segment before sealing it; without an open
   // member WAL, flush() treats the recovered memory components as empty and
   // returns without persisting them.
-  return open_wal_file();
+  // Retain the reader's valid-tail position so a later append can discard an
+  // incomplete crash record. Opening read-only does not truncate the WAL.
+  wal_file_ = std::move(recover_wal_file);
+  return Status::OK();
 }
 
 Status SegmentImpl::open_wal_file() {
