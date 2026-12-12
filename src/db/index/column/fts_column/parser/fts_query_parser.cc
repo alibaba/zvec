@@ -132,7 +132,8 @@ FtsAstNodePtr build_fts_atom(FtsParser::Fts_atomContext *atom_ctx, bool is_must,
 
   if (primary_ctx->fts_term() != nullptr) {
     std::string term_text = unescape(primary_ctx->fts_term()->getText());
-    auto tokens = pipeline.process(term_text);
+    auto tokens =
+        pipeline.process(term_text, default_op == FtsDefaultOperator::OR);
     if (tokens.empty()) {
       // Term filtered out (e.g. stop-word, pure punctuation). Returning
       // nullptr here lets the seq/and/or builders skip this child.
@@ -220,8 +221,6 @@ FtsAstNodePtr build_fts_unary(FtsParser::Fts_unaryContext *unary_ctx,
 
 // seqExpr: unary+
 // Adjacent terms use the implicit default operator passed in (OR or AND).
-// This is the only place where FtsDefaultOperator actually changes the AST
-// structure; all other build_* helpers simply propagate the value.
 FtsAstNodePtr build_fts_seq_expr(FtsParser::Fts_seq_exprContext *seq_ctx,
                                  const TokenizerPipeline &pipeline,
                                  FtsDefaultOperator default_op,

@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <limits>
 #include <string>
 #include <vector>
 #include <gtest/gtest.h>
 #include "db/index/column/fts_column/fts_types.h"
+#include "db/index/column/fts_column/tokenizer/stemmer_token_filter.h"
 #include "db/index/column/fts_column/tokenizer/tokenizer_factory.h"
 
 using namespace zvec::fts;
@@ -167,4 +169,45 @@ TEST(StemmerTokenFilterTest, PorterAlgorithm) {
   auto tokens = pipeline->process("running");
   ASSERT_EQ(tokens.size(), 1u);
   EXPECT_EQ(tokens[0].text, "run");
+}
+
+TEST(StemmerTokenFilterTest, CodeStemKeepsIdentifiersAndOriginalPositions) {
+  auto pipeline = TokenizerFactory::create(
+      make_stemmer_params("", {"code", "lowercase", "code_stem"}));
+  ASSERT_TRUE(pipeline.has_value());
+  auto tokens = pipeline.value()->process("getRunningCats dogs");
+  constexpr uint32_t aux = std::numeric_limits<uint32_t>::max();
+  const std::vector<Token> expected{{"getrunningcats", 0, 0},
+                                    {"get", 0, aux},
+                                    {"running", 3, aux},
+                                    {"run", 3, aux},
+                                    {"cats", 10, aux},
+                                    {"cat", 10, aux},
+                                    {"dogs", 15, 1},
+                                    {"dog", 15, aux}};
+  ASSERT_EQ(tokens.size(), expected.size());
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(tokens[i].text, expected[i].text);
+    EXPECT_EQ(tokens[i].offset, expected[i].offset);
+    EXPECT_EQ(tokens[i].position, expected[i].position);
+  }
+}
+
+TEST(StemmerTokenFilterTest, CodeStemSkipsNoiseAndUnchangedTerms) {
+  StemmerTokenFilter filter(true);
+  EXPECT_STREQ(filter.name(), "code_stem");
+  EXPECT_STREQ(StemmerTokenFilter().name(), "stemmer");
+  ASSERT_TRUE(filter.init({}));
+  EXPECT_TRUE(filter.filter({}).empty());
+  const std::vector<Token> input{{"id", 0, 0},      {"runs2", 3, 1},
+                                 {"café", 9, 2},   {"run", 15, 3},
+                                 {"going", 19, 4}, {"v2cats", 25, 5}};
+  auto tokens = filter.filter(input);
+  ASSERT_EQ(tokens.size(), input.size());
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    EXPECT_EQ(tokens[i].text, input[i].text);
+    EXPECT_EQ(tokens[i].offset, input[i].offset);
+    EXPECT_EQ(tokens[i].position, input[i].position);
+  }
 }

@@ -13,7 +13,11 @@
 // limitations under the License.
 
 #include "stemmer_token_filter.h"
+#include <algorithm>
+#include <limits>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <zvec/ailego/logger/logger.h>
 
 extern "C" {
@@ -46,7 +50,7 @@ struct ThreadLocalStemmerCache {
 
 bool StemmerTokenFilter::init(const ailego::JsonObject &config) {
   std::string lang;
-  if (config.get("stemmer_lang", &lang) && !lang.empty()) {
+  if (!code_stem_ && config.get("stemmer_lang", &lang) && !lang.empty()) {
     language_ = lang;
   }
   auto *test_stemmer = sb_stemmer_new(language_.c_str(), nullptr);
@@ -65,14 +69,48 @@ std::vector<Token> StemmerTokenFilter::filter(std::vector<Token> tokens) const {
   if (!stemmer) {
     return tokens;
   }
-  for (auto &token : tokens) {
+  std::vector<Token> expanded;
+  if (code_stem_) {
+    expanded.reserve(tokens.size());
+  }
+  constexpr uint32_t auxiliary = std::numeric_limits<uint32_t>::max();
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    if (code_stem_) {
+      expanded.push_back(std::move(tokens[i]));
+      // A primary term immediately followed by subwords is the complete
+      // identifier. Stem the subwords only, keeping the exact name intact.
+      const auto &original = expanded.back();
+      if (original.position != auxiliary && i + 1 < tokens.size() &&
+          tokens[i + 1].position == auxiliary) {
+        continue;
+      }
+      const auto &word = original.text;
+      if (word.size() < 3 || !std::all_of(word.begin(), word.end(), [](char c) {
+            return c >= 'a' && c <= 'z';
+          })) {
+        continue;
+      }
+    }
+    auto &token = code_stem_ ? expanded.back() : tokens[i];
+    if (token.text.size() > std::numeric_limits<int>::max()) {
+      continue;
+    }
     const auto *result = sb_stemmer_stem(
         stemmer, reinterpret_cast<const unsigned char *>(token.text.data()),
         static_cast<int>(token.text.size()));
-    if (result) {
-      int len = sb_stemmer_length(stemmer);
-      token.text.assign(reinterpret_cast<const char *>(result), len);
+    if (!result) {
+      continue;
     }
+    std::string_view stem(reinterpret_cast<const char *>(result),
+                          static_cast<size_t>(sb_stemmer_length(stemmer)));
+    if (!code_stem_) {
+      token.text.assign(stem);
+    } else if (stem.size() >= 3 && stem != token.text) {
+      expanded.push_back({std::string(stem), token.offset, auxiliary});
+    }
+  }
+  if (code_stem_) {
+    return expanded;
   }
   return tokens;
 }
