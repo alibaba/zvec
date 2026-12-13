@@ -70,7 +70,9 @@ Status ValidateTerm(const TermMetadata &term) {
          (term.document_frequency < 2 || term.document_frequency >= 128 ||
           !EmptyReference(term.skips))) ||
         (term.posting_tag == PostingTag::kPacked &&
-         (term.document_frequency < 128 || term.skips.length == 0))) {
+         (term.document_frequency < 128 || term.skips.length == 0 ||
+          term.postings.length > UINT32_MAX ||
+          term.positions.length > UINT32_MAX))) {
       return Status::InvalidArgument("Invalid FTS external posting");
     }
   }
@@ -81,7 +83,7 @@ Status ValidateTerm(const TermMetadata &term) {
     }
   } else if (term.inline_position != 0 || term.positions.length == 0 ||
              (term.position_checkpoints &&
-              !PositionCheckpointCount(term.document_frequency, term))) {
+              !PositionCheckpointCount(term.document_frequency))) {
     return Status::InvalidArgument("Invalid FTS external positions");
   }
   return Status::OK();
@@ -344,9 +346,9 @@ Result<TermMetadata> DecodeTermMetadata(std::string_view bytes) {
   return term;
 }
 
-Result<std::string> EncodePostingSkip(const PostingSkipEnd &skip, bool wide) {
-  if (!ValidPostingSkip(skip) || (!wide && (skip.postings_end > UINT32_MAX ||
-                                            skip.positions_end > UINT32_MAX))) {
+Result<std::string> EncodePostingSkip(const PostingSkipEnd &skip) {
+  if (!ValidPostingSkip(skip) || skip.postings_end > UINT32_MAX ||
+      skip.positions_end > UINT32_MAX) {
     return tl::make_unexpected(
         Status::InvalidArgument("Invalid FTS posting skip"));
   }
@@ -355,18 +357,13 @@ Result<std::string> EncodePostingSkip(const PostingSkipEnd &skip, bool wide) {
   uint32_t score;
   std::memcpy(&score, &skip.max_score, sizeof(score));
   AppendU32(score, &bytes);
-  if (wide) {
-    AppendU64(skip.postings_end, &bytes);
-    AppendU64(skip.positions_end, &bytes);
-  } else {
-    AppendU32(static_cast<uint32_t>(skip.postings_end), &bytes);
-    AppendU32(static_cast<uint32_t>(skip.positions_end), &bytes);
-  }
+  AppendU32(static_cast<uint32_t>(skip.postings_end), &bytes);
+  AppendU32(static_cast<uint32_t>(skip.positions_end), &bytes);
   return bytes;
 }
 
-Result<PostingSkipEnd> DecodePostingSkip(std::string_view bytes, bool wide) {
-  if (bytes.size() != (wide ? kWidePostingSkipBytes : kPostingSkipBytes)) {
+Result<PostingSkipEnd> DecodePostingSkip(std::string_view bytes) {
+  if (bytes.size() != kPostingSkipBytes) {
     return tl::make_unexpected(Corrupt());
   }
   Decoder decoder(bytes);
@@ -374,8 +371,8 @@ Result<PostingSkipEnd> DecodePostingSkip(std::string_view bytes, bool wide) {
   skip.last_doc = decoder.u32();
   const auto score = decoder.u32();
   std::memcpy(&skip.max_score, &score, sizeof(score));
-  skip.postings_end = wide ? decoder.u64() : decoder.u32();
-  skip.positions_end = wide ? decoder.u64() : decoder.u32();
+  skip.postings_end = decoder.u32();
+  skip.positions_end = decoder.u32();
   if (!decoder.done() || !ValidPostingSkip(skip)) {
     return tl::make_unexpected(Corrupt());
   }

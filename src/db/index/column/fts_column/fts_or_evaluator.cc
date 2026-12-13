@@ -138,39 +138,28 @@ float ConservativeTermUpper(BM25Params params, SegmentStatsSnapshot stats,
              : std::nextafter(static_cast<float>(upper), infinity);
 }
 
-inline bool DecodeSkipInline(std::string_view bytes, bool wide,
+inline bool DecodeSkipInline(std::string_view bytes,
                              format::PostingSkipEnd *out) {
-  const size_t expected =
-      wide ? format::kWidePostingSkipBytes : format::kPostingSkipBytes;
-  if (bytes.size() != expected) {
+  if (bytes.size() != format::kPostingSkipBytes) {
     return false;
   }
-  if (!wide) {
 #if defined(_WIN32) || \
     (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-    uint32_t post_end = 0, pos_end = 0;
-    std::memcpy(&out->last_doc, bytes.data(), 4);
-    std::memcpy(&out->max_score, bytes.data() + 4, 4);
-    std::memcpy(&post_end, bytes.data() + 8, 4);
-    std::memcpy(&pos_end, bytes.data() + 12, 4);
-    out->postings_end = post_end;
-    out->positions_end = pos_end;
+  uint32_t post_end = 0, pos_end = 0;
+  std::memcpy(&out->last_doc, bytes.data(), 4);
+  std::memcpy(&out->max_score, bytes.data() + 4, 4);
+  std::memcpy(&post_end, bytes.data() + 8, 4);
+  std::memcpy(&pos_end, bytes.data() + 12, 4);
+  out->postings_end = post_end;
+  out->positions_end = pos_end;
 #else
-    format::Decoder d(bytes);
-    out->last_doc = d.u32();
-    const uint32_t score_bits = d.u32();
-    std::memcpy(&out->max_score, &score_bits, 4);
-    out->postings_end = d.u32();
-    out->positions_end = d.u32();
-#endif
-    return format::ValidPostingSkip(*out);
-  }
   format::Decoder d(bytes);
   out->last_doc = d.u32();
   const uint32_t score_bits = d.u32();
   std::memcpy(&out->max_score, &score_bits, 4);
-  out->postings_end = d.u64();
-  out->positions_end = d.u64();
+  out->postings_end = d.u32();
+  out->positions_end = d.u32();
+#endif
   return format::ValidPostingSkip(*out);
 }
 
@@ -255,7 +244,6 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     const FtsDictionaryEntry *entry{nullptr};
     const format::TermMetadata *meta{nullptr};
     uint64_t block_count{0};
-    size_t skip_bytes{format::kPostingSkipBytes};
     uint32_t orig_idx{0};
     float weight{0.0f};
     float source_weight{0.0f};
@@ -333,8 +321,7 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
            (meta.inline_doc >= rows_ || meta.inline_tf == 0)) ||
           (meta.posting_tag == format::PostingTag::kPacked &&
            (meta.skips.offset % format::kPostingSkipBytes != 0 ||
-            (meta.skips.length != blocks * format::kPostingSkipBytes &&
-             meta.skips.length != blocks * format::kWidePostingSkipBytes))) ||
+            meta.skips.length != blocks * format::kPostingSkipBytes)) ||
           (meta.posting_tag == format::PostingTag::kVarint &&
            meta.postings.length > 1288)) {
         return Corrupt();
@@ -360,10 +347,8 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
       c.block_count = blocks;
       c.orig_idx = static_cast<uint32_t>(active_.size() - 1);
       c.weight = weight;
-      if (meta.posting_tag == format::PostingTag::kPacked) {
-        c.skip_bytes = static_cast<size_t>(meta.skips.length / blocks);
-        any_non_inline = true;
-      } else if (meta.posting_tag == format::PostingTag::kVarint) {
+      if (meta.posting_tag == format::PostingTag::kPacked ||
+          meta.posting_tag == format::PostingTag::kVarint) {
         any_non_inline = true;
       }
       c.term_upper = ConservativeTermUpper(params_, stats_,
@@ -835,14 +820,15 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
     if (flat_skips_ != nullptr &&
         meta.posting_tag == format::PostingTag::kPacked &&
         ordinal < c.block_count) {
-      const uint64_t off = meta.skips.offset + ordinal * c.skip_bytes;
-      if (format::ValidRange(off, c.skip_bytes, flat_skips_size_)) {
+      const uint64_t off =
+          meta.skips.offset + ordinal * format::kPostingSkipBytes;
+      if (format::ValidRange(off, format::kPostingSkipBytes,
+                             flat_skips_size_)) {
         format::PostingSkipEnd decoded{};
-        if (!DecodeSkipInline(
-                std::string_view(
-                    reinterpret_cast<const char *>(flat_skips_ + off),
-                    c.skip_bytes),
-                c.skip_bytes == format::kWidePostingSkipBytes, &decoded)) {
+        if (!DecodeSkipInline(std::string_view(reinterpret_cast<const char *>(
+                                                   flat_skips_ + off),
+                                               format::kPostingSkipBytes),
+                              &decoded)) {
           return Corrupt();
         }
         if (decoded.last_doc < rows_ &&
@@ -867,14 +853,14 @@ class ZVEC_FTS_HIDDEN FtsFieldReader::OrRunner {
         ordinal >= c.block_count) {
       return Corrupt();
     }
-    const uint64_t off = meta.skips.offset + ordinal * c.skip_bytes;
-    auto bytes = c.skips.read(off, c.skip_bytes);
+    const uint64_t off =
+        meta.skips.offset + ordinal * format::kPostingSkipBytes;
+    auto bytes = c.skips.read(off, format::kPostingSkipBytes);
     if (!bytes) {
       return bytes.error();
     }
     format::PostingSkipEnd decoded{};
-    if (!DecodeSkipInline(*bytes, c.skip_bytes == format::kWidePostingSkipBytes,
-                          &decoded)) {
+    if (!DecodeSkipInline(*bytes, &decoded)) {
       return Corrupt();
     }
     if (decoded.last_doc >= rows_ ||

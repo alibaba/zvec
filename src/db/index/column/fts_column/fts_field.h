@@ -311,7 +311,6 @@ class FtsPostingCursor {
   uint32_t position_doc_{0};
   uint32_t single_position_{0};
   uint64_t block_count_{0}, block_ordinal_{0};
-  size_t skip_bytes_{format::kPostingSkipBytes};
   uint32_t within_{0};
   bool started_{false}, eof_{false};
   std::optional<FtsPostingBound> bound_cache_;

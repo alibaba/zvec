@@ -528,8 +528,7 @@ TEST(FtsFormatTest, CompactTermRecordsHaveStrictBoundaries) {
   term.document_frequency = UINT32_MAX;
   term.total_frequency = uint64_t{UINT32_MAX} * UINT32_MAX;
   term.inline_tf = 0;
-  term.postings = term.skips =
-      term.positions = {uint64_t{1} << 50, uint64_t{1} << 50};
+  term.postings = term.skips = term.positions = {uint64_t{1} << 50, UINT32_MAX};
   term.position_checkpoints = uint64_t{1} << 50;
   encoded = EncodeTermMetadata(term);
   ASSERT_TRUE(encoded);
@@ -537,6 +536,8 @@ TEST(FtsFormatTest, CompactTermRecordsHaveStrictBoundaries) {
   ASSERT_TRUE(decoded);
   EXPECT_EQ(decoded->total_frequency, term.total_frequency);
   EXPECT_EQ(decoded->position_checkpoints, term.position_checkpoints);
+  term.postings.length = uint64_t{UINT32_MAX} + 1;
+  EXPECT_FALSE(EncodeTermMetadata(term));
 }
 
 TEST(FtsFormatTest, PackedBlockThresholdsAndWidths) {
@@ -621,41 +622,30 @@ TEST(FtsFormatTest, MetadataAndFullBlockGoldenBytes) {
 }
 
 TEST(FtsFormatTest, SparsePositionCheckpointsExcludeBlockStarts) {
-  TermMetadata term;
-  term.document_frequency = 100;
-  term.total_frequency = 799;
-  EXPECT_EQ(PositionCheckpointInterval(term), 32u);
-  EXPECT_EQ(PositionCheckpointCount(32, term), 0u);
-  EXPECT_EQ(PositionCheckpointCount(33, term), 1u);
-  EXPECT_EQ(PositionCheckpointCount(96, term), 2u);
-  EXPECT_EQ(PositionCheckpointCount(128, term), 3u);
-  EXPECT_EQ(PositionCheckpointCount(160, term), 3u);
-  EXPECT_EQ(PositionCheckpointCount(161, term), 4u);
-  term.total_frequency++;
-  EXPECT_EQ(PositionCheckpointInterval(term), 4u);
-  EXPECT_EQ(PositionCheckpointCount(4, term), 0u);
-  EXPECT_EQ(PositionCheckpointCount(5, term), 1u);
-  EXPECT_EQ(PositionCheckpointCount(128, term), 31u);
-  EXPECT_EQ(PositionCheckpointCount(132, term), 31u);
-  EXPECT_EQ(PositionCheckpointCount(133, term), 32u);
+  EXPECT_EQ(kPositionCheckpointInterval, 32u);
+  EXPECT_EQ(PositionCheckpointCount(32), 0u);
+  EXPECT_EQ(PositionCheckpointCount(33), 1u);
+  EXPECT_EQ(PositionCheckpointCount(96), 2u);
+  EXPECT_EQ(PositionCheckpointCount(128), 3u);
+  EXPECT_EQ(PositionCheckpointCount(160), 3u);
+  EXPECT_EQ(PositionCheckpointCount(161), 4u);
 }
 
 TEST(FtsFormatTest, PostingSkipGoldenAndInvalidScoreOrRange) {
   PostingSkipEnd skip{2, 1.0f, 5, 50};
-  auto encoded = EncodePostingSkip(skip, false);
+  auto encoded = EncodePostingSkip(skip);
   ASSERT_TRUE(encoded);
   const std::string valid("\x02\0\0\0\0\0\x80\x3f\x05\0\0\0\x32\0\0\0", 16);
   EXPECT_EQ(*encoded, valid);
-  auto decoded = DecodePostingSkip(valid, false);
+  auto decoded = DecodePostingSkip(valid);
   ASSERT_TRUE(decoded);
   EXPECT_FLOAT_EQ(decoded->max_score, 1.0f);
   EXPECT_EQ(decoded->postings_end, 5u);
   EXPECT_EQ(decoded->positions_end, 50u);
   for (size_t size = 0; size < valid.size(); ++size) {
-    EXPECT_FALSE(
-        DecodePostingSkip(std::string_view(valid).substr(0, size), false));
+    EXPECT_FALSE(DecodePostingSkip(std::string_view(valid).substr(0, size)));
   }
-  EXPECT_FALSE(DecodePostingSkip(valid + "x", false));
+  EXPECT_FALSE(DecodePostingSkip(valid + "x"));
   // Decoder validation must reject malformed fields without relying on a
   // second serialization. Keep the expected wire mutations explicit.
   for (const auto &mutation :
@@ -669,30 +659,22 @@ TEST(FtsFormatTest, PostingSkipGoldenAndInvalidScoreOrRange) {
     std::string value;
     AppendU32(mutation.second, &value);
     invalid.replace(mutation.first, value.size(), value);
-    EXPECT_FALSE(DecodePostingSkip(invalid, false));
+    EXPECT_FALSE(DecodePostingSkip(invalid));
   }
   skip.postings_end = UINT32_MAX;
   skip.positions_end = UINT32_MAX;
-  EXPECT_TRUE(EncodePostingSkip(skip, false));
+  EXPECT_TRUE(EncodePostingSkip(skip));
   ++skip.positions_end;
-  EXPECT_FALSE(EncodePostingSkip(skip, false));
-  ++skip.postings_end;
-  auto wide = EncodePostingSkip(skip, true);
-  ASSERT_TRUE(wide);
-  ASSERT_EQ(wide->size(), 24u);
-  auto large = DecodePostingSkip(*wide, true);
-  ASSERT_TRUE(large);
-  EXPECT_EQ(large->postings_end, skip.postings_end);
-  EXPECT_EQ(large->positions_end, skip.positions_end);
-  for (size_t size = 0; size < wide->size(); ++size) {
-    EXPECT_FALSE(
-        DecodePostingSkip(std::string_view(*wide).substr(0, size), true));
-  }
+  EXPECT_FALSE(EncodePostingSkip(skip));
+  skip.positions_end = 1;
+  skip.postings_end = uint64_t{UINT32_MAX} + 1;
+  EXPECT_FALSE(EncodePostingSkip(skip));
+  skip.postings_end = 1;
   skip.max_score = std::numeric_limits<float>::quiet_NaN();
-  EXPECT_FALSE(EncodePostingSkip(skip, true));
+  EXPECT_FALSE(EncodePostingSkip(skip));
   skip.max_score = 1;
   skip.last_doc = UINT32_MAX;
-  EXPECT_FALSE(EncodePostingSkip(skip, true));
+  EXPECT_FALSE(EncodePostingSkip(skip));
 }
 
 }  // namespace

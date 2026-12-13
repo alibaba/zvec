@@ -591,8 +591,7 @@ Result<std::unique_ptr<FtsPostingCursor>> FtsFieldReader::postings(
   const uint64_t blocks = (meta.document_frequency + 127) / 128;
   if ((meta.posting_tag == format::PostingTag::kPacked &&
        (meta.skips.offset % format::kPostingSkipBytes != 0 ||
-        (meta.skips.length != blocks * format::kPostingSkipBytes &&
-         meta.skips.length != blocks * format::kWidePostingSkipBytes))) ||
+        meta.skips.length != blocks * format::kPostingSkipBytes)) ||
       (meta.posting_tag == format::PostingTag::kVarint &&
        meta.postings.length > 1288)) {
     return tl::make_unexpected(Corrupt());
@@ -601,9 +600,6 @@ Result<std::unique_ptr<FtsPostingCursor>> FtsFieldReader::postings(
       new FtsPostingCursor(shared_from_this()));
   cursor->term_ = term;
   cursor->block_count_ = blocks;
-  if (meta.posting_tag == format::PostingTag::kPacked) {
-    cursor->skip_bytes_ = static_cast<size_t>(meta.skips.length / blocks);
-  }
   return cursor;
 }
 
@@ -631,12 +627,12 @@ Result<format::PostingSkipEnd> FtsPostingCursor::skip(uint64_t ordinal) {
             skip_.positions.length};
   }
   auto bytes =
-      skips_.read(term.skips.offset + ordinal * skip_bytes_, skip_bytes_);
+      skips_.read(term.skips.offset + ordinal * format::kPostingSkipBytes,
+                  format::kPostingSkipBytes);
   if (!bytes) {
     return tl::make_unexpected(bytes.error());
   }
-  auto decoded = format::DecodePostingSkip(
-      *bytes, skip_bytes_ == format::kWidePostingSkipBytes);
+  auto decoded = format::DecodePostingSkip(*bytes);
   if (!decoded) {
     return tl::make_unexpected(decoded.error());
   }
@@ -985,16 +981,16 @@ Result<uint32_t> FtsPostingCursor::doc_length() {
 
 Result<uint64_t> FtsPostingCursor::position_checkpoint(uint32_t doc) {
   const auto &term = term_.metadata();
-  const uint32_t width = format::PositionCheckpointWidth(term);
   const uint64_t ordinal = format::PositionCheckpointCount(
-      block_ordinal_ * format::kBlockDocs + doc, term);
-  auto bytes =
-      position_index_.read(*term.position_checkpoints + ordinal * width, width);
+      block_ordinal_ * format::kBlockDocs + doc);
+  auto bytes = position_index_.read(
+      *term.position_checkpoints + ordinal * format::kPositionCheckpointBytes,
+      format::kPositionCheckpointBytes);
   if (!bytes) {
     return tl::make_unexpected(bytes.error());
   }
   format::Decoder decoder(*bytes);
-  const uint64_t relative = width == 4 ? decoder.u32() : decoder.u64();
+  const uint64_t relative = decoder.u32();
   if (relative < doc || !format::ValidRange(relative, block_.count - doc,
                                             skip_.positions.length)) {
     return tl::make_unexpected(Corrupt());
@@ -1096,7 +1092,7 @@ Result<format::ByteRange> FtsPostingCursor::position_range(bool sequential) {
     doc = position_doc_ + 1;
     offset = position_range_.offset + position_range_.length;
   }
-  const uint32_t mask = format::PositionCheckpointInterval(term) - 1;
+  constexpr uint32_t mask = format::kPositionCheckpointInterval - 1;
   const uint32_t checkpoint = within_ & ~mask;
   if (!sequential && term.position_checkpoints && doc < checkpoint) {
     auto start = position_checkpoint(checkpoint);

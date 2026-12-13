@@ -1251,12 +1251,12 @@ TEST_F(FtsFieldTest, LongDocumentsCanBeSkippedToAnIsolatedPhraseCandidate) {
     ASSERT_TRUE(field);
     auto term = (*field)->lookup("long");
     ASSERT_TRUE(term);
-    // Five long-document seek records per row precede the dense checkpoints.
+    // Five long-document seek records per row precede the sparse checkpoints.
     ASSERT_EQ(term->metadata().position_checkpoints,
               std::optional<uint64_t>(130 * 5 * 32));
     auto section = (*file)->find_section("field.0.position_index");
     ASSERT_TRUE(section);
-    EXPECT_EQ(130u * 5 * 32 + 31 * 4, section->length);
+    EXPECT_EQ(130u * 5 * 32 + 3 * 4, section->length);
     auto cursor = (*field)->postings(*term);
     ASSERT_TRUE(cursor);
     for (uint32_t i : {31u, 32u, 63u, 95u, 96u, 126u, 129u}) {
@@ -1598,71 +1598,41 @@ TEST_F(FtsFieldTest, EmptyFieldRetainsMissingAndPresentZeroRows) {
   }
 }
 
-TEST_F(FtsFieldTest, ReadsOddWideSkipArrayFollowedByNarrowArray) {
+TEST_F(FtsFieldTest, RejectsNonFixedWidthSkipArray) {
   build({{"a", 257, 1}, {"b", 257, 2}}, 1, 516);
-  // Force wide entries on a small fixture so the reader exercises a mixed
-  // section without allocating a 4 GiB posting or positions payload.
-  std::vector<std::pair<std::string, std::string>> metadata;
+  std::pair<std::string, std::string> metadata;
   {
     auto file = FtsContainerReader::Open(path_, false);
     ASSERT_TRUE(file);
     auto reader = FtsFieldReader::Open(*file, 0);
     ASSERT_TRUE(reader);
-    for (std::string_view text : {"a", "b"}) {
-      auto term = (*reader)->lookup(text);
-      ASSERT_TRUE(term);
-      auto value = term->metadata();
-      auto before = format::EncodeTermMetadata(value);
-      ASSERT_TRUE(before);
-      if (text == "a") {
-        value.skips.length = 3 * format::kWidePostingSkipBytes;
-      } else {
-        value.skips.offset = 3 * format::kWidePostingSkipBytes + 8;
-      }
-      auto after = format::EncodeTermMetadata(value);
-      ASSERT_TRUE(after);
-      ASSERT_EQ(before->size(), after->size());
-      metadata.emplace_back(*before, *after);
-    }
+    auto term = (*reader)->lookup("a");
+    ASSERT_TRUE(term);
+    auto value = term->metadata();
+    auto before = format::EncodeTermMetadata(value);
+    ASSERT_TRUE(before);
+    value.skips.length = 3 * 24;
+    auto after = format::EncodeTermMetadata(value);
+    ASSERT_TRUE(after);
+    ASSERT_EQ(before->size(), after->size());
+    metadata = {*before, *after};
   }
-  rewrite("field.0.skips", [](std::string *bytes) {
-    std::string wide;
-    for (size_t i = 0; i < 3; ++i) {
-      auto record = format::DecodePostingSkip(
-          std::string_view(*bytes).substr(i * format::kPostingSkipBytes,
-                                          format::kPostingSkipBytes),
-          false);
-      ASSERT_TRUE(record);
-      auto encoded = format::EncodePostingSkip(*record, true);
-      ASSERT_TRUE(encoded);
-      wide += *encoded;
-    }
-    wide.append(8, '\0');
-    bytes->replace(0, 3 * format::kPostingSkipBytes, wide);
-  });
+  rewrite("field.0.skips", [](std::string *bytes) { bytes->append(24, '\0'); });
   rewrite("field.0.terms", [&](std::string *bytes) {
-    for (const auto &[before, after] : metadata) {
-      const auto offset = bytes->find(before);
-      ASSERT_NE(std::string::npos, offset);
-      bytes->replace(offset, before.size(), after);
-    }
+    const auto offset = bytes->find(metadata.first);
+    ASSERT_NE(std::string::npos, offset);
+    bytes->replace(offset, metadata.first.size(), metadata.second);
   });
   for (bool mmap : {false, true}) {
     auto file = FtsContainerReader::Open(path_, mmap);
     ASSERT_TRUE(file);
     auto reader = FtsFieldReader::Open(*file, 0);
     ASSERT_TRUE(reader);
-    for (std::string_view text : {"a", "b"}) {
-      auto term = (*reader)->lookup(text);
-      ASSERT_TRUE(term);
-      auto cursor = (*reader)->postings(*term);
-      ASSERT_TRUE(cursor);
-      auto doc = (*cursor)->advance(511);
-      ASSERT_TRUE(doc && doc->has_value());
-      EXPECT_EQ((**doc).doc, 512u);
-      EXPECT_EQ((**doc).tf, text == "a" ? 1u : 2u);
-    }
-    EXPECT_TRUE((*reader)->verify(workspace_).ok());
+    auto term = (*reader)->lookup("a");
+    ASSERT_TRUE(term);
+    auto cursor = (*reader)->postings(*term);
+    ASSERT_FALSE(cursor);
+    EXPECT_EQ(StatusCode::INTERNAL_ERROR, cursor.error().code());
   }
 }
 

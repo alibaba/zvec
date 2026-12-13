@@ -380,25 +380,10 @@ Status FtsFieldWriter::end_term() {
     term.postings.offset = postings_->size();
     term.positions = {first_.positions.offset,
                       positions_->data_size() - first_.positions.offset};
-    // Choose one record width before streaming the term, even when either
-    // section exceeds 4 GiB. Posting bytes have a strict per-block bound.
-    const bool wide_skips =
-        (df_ + 127) / 128 > UINT32_MAX / format::kMaxPackedPostingBytes ||
-        term.positions.length > UINT32_MAX;
     if (df_ >= 128) {
-      // An odd number of 24-byte records leaves the next array 8 bytes short
-      // of a 16-byte boundary. Narrow records must never straddle a page.
-      if (skips_->size() % format::kPostingSkipBytes != 0) {
-        status_ = skips_->append(std::string_view("\0\0\0\0\0\0\0\0", 8));
-        if (!status_.ok()) {
-          return status_;
-        }
-      }
       term.skips.offset = skips_->size();
     }
-    const uint32_t checkpoint_interval =
-        format::PositionCheckpointInterval(term);
-    if (format::PositionCheckpointCount(df_, term) != 0) {
+    if (format::PositionCheckpointCount(df_) != 0) {
       term.position_checkpoints = positions_->index_size();
     }
     for (uint64_t done = 0; done < df_;) {
@@ -430,13 +415,12 @@ Status FtsFieldWriter::end_term() {
           return status_ = Invalid();
         }
         if (term.position_checkpoints && i &&
-            (i & (checkpoint_interval - 1)) == 0) {
+            (i & (format::kPositionCheckpointInterval - 1)) == 0) {
           const uint64_t relative = offset - raw[0].positions.offset;
-          if (format::PositionCheckpointWidth(term) == 4) {
-            format::AppendU32(static_cast<uint32_t>(relative), &checkpoints);
-          } else {
-            format::AppendU64(relative, &checkpoints);
+          if (relative > UINT32_MAX) {
+            return status_ = Invalid();
           }
+          format::AppendU32(static_cast<uint32_t>(relative), &checkpoints);
         }
         end = offset + raw[i].positions.length;
         const float score = scorer_.score_with_idf(idf, block.tfs[i], length);
@@ -462,8 +446,7 @@ Status FtsFieldWriter::end_term() {
         auto encoded_skip =
             format::EncodePostingSkip({block.docs[block.count - 1], bound,
                                        postings_->size() - term.postings.offset,
-                                       end - term.positions.offset},
-                                      wide_skips);
+                                       end - term.positions.offset});
         if (!encoded_skip) {
           return status_ = encoded_skip.error();
         }
