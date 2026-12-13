@@ -23,10 +23,6 @@ if(MSVC)
                 apply_patch_once("arrow_windows_arm64_fix" "${ARROW_SRC_DIR}" "${ARROW_WIN_ARM64_PATCH}")
         endif()
 endif()
-# Keep the completion state alive while Arrow publishes readiness (all platforms).
-apply_patch_once("arrow_future_lifetime" "${ARROW_SRC_DIR}"
-                 "${CMAKE_CURRENT_SOURCE_DIR}/arrow.future_lifetime.patch")
-
 # Trim unused compute kernels to reduce binary size (~14MB savings)
 set(ARROW_SLIM_COMPUTE_PATCH ${CMAKE_CURRENT_SOURCE_DIR}/arrow.slim_compute.patch)
 apply_patch_once("arrow_slim_compute" "${ARROW_SRC_DIR}" "${ARROW_SLIM_COMPUTE_PATCH}")

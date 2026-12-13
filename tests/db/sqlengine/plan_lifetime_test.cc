@@ -163,7 +163,8 @@ TEST(PlanLifetimeTest, ReleaseImmediatelyAfterReadiness) {
             arrow::acero::Declaration{
                 "zvec_test_capture_plan",
                 std::static_pointer_cast<arrow::acero::ExecNodeOptions>(
-                    options)},
+                    options),
+                "probe_source"},
             table->schema());
         auto reader = info.execute_to_reader();
         if (!reader) {
@@ -175,9 +176,11 @@ TEST(PlanLifetimeTest, ReleaseImmediatelyAfterReadiness) {
           ++failures;
           continue;
         }
-        // The construction wrapper must add no execution node (just
-        // source/sink).
-        if (plan->nodes().size() != 2) ++failures;
+        // The completion hook must preserve the source and its label.
+        if (plan->nodes().size() != 2 ||
+            plan->nodes().front()->label() != "probe_source") {
+          ++failures;
+        }
         while (!plan->finished().is_finished()) std::this_thread::yield();
         reader->reset();
       }

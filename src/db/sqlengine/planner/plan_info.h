@@ -30,6 +30,8 @@ class PlanInfo {
   using Ptr = std::shared_ptr<PlanInfo>;
   using Reader = std::unique_ptr<arrow::RecordBatchReader>;
 
+  static const arrow::Status &register_completion_factory();
+
   PlanInfo(arrow::acero::Declaration plan,
            std::shared_ptr<arrow::Schema> schema)
       : plan_(std::move(plan)), schema_(std::move(schema)) {}
