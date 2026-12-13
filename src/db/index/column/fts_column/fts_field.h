@@ -38,10 +38,6 @@ class FtsDocumentWindow {
                   uint32_t *out_lengths);
   Status at_batch_unit_tf(const uint32_t *docs, uint32_t count,
                           uint32_t *out_lengths);
-  // Best-effort exact minimum length across a dense block (single-page span)
-  // for tightening runtime-verified tf==1 block bounds without extra page pins.
-  bool try_min_length_dense(const uint32_t *docs, uint32_t count,
-                            uint32_t *out_min_length);
 
   inline Status at_present(uint32_t row, uint32_t tf, uint32_t *out_length) {
     if (!(full_mapped_ && values_.counting_ranges()) && row >= first_ &&
@@ -334,7 +330,6 @@ class FtsPostingCursor {
 class FtsFieldReader : public std::enable_shared_from_this<FtsFieldReader> {
  public:
   using Pointer = std::shared_ptr<FtsFieldReader>;
-  ~FtsFieldReader();
   static Result<Pointer> Open(FtsContainerReader::Pointer container,
                               uint32_t field_ordinal, BM25Params params = {});
   Result<FtsDictionaryEntry> lookup(std::string_view term);
@@ -364,12 +359,10 @@ class FtsFieldReader : public std::enable_shared_from_this<FtsFieldReader> {
   float score(uint64_t df, uint32_t tf, uint32_t length,
               float boost = 1.0f) const;
   float max_score(const FtsDictionaryEntry &term, float boost = 1.0f) const;
-  // Recomputes counts and per-row TF totals, validates every position and score
-  // bound using the current scorer. Only a successful pass enables persisted
-  // bounds. Reopened readers use the current scorer's conservative term bound
-  // for shallow probes and the actual TFs for blocks already decoded.
-  // The caller supplies writable scratch for per-row totals. It can be on
-  // a different filesystem from a read-only index.
+  // Recomputes counts and per-row TF totals, validating every position and
+  // persisted score bound against the current scorer. If any bound is invalid,
+  // persisted bounds are disabled on this reader. The caller supplies writable
+  // scratch for per-row totals (may be on a different filesystem).
   Status verify(const std::shared_ptr<FtsSpoolWorkspace> &workspace);
 
  private:
@@ -377,8 +370,6 @@ class FtsFieldReader : public std::enable_shared_from_this<FtsFieldReader> {
   class OrRunner;
   explicit FtsFieldReader(BM25Params params) : scorer_(params) {}
   bool usable_bounds(float boost) const;
-  void prepare_score_cache();
-  void prepare_or_cache();
   void prepare_norm_lut();
   FtsContainerReader::Pointer container_;
   FtsDictionaryReader::Pointer dictionary_;
@@ -387,38 +378,15 @@ class FtsFieldReader : public std::enable_shared_from_this<FtsFieldReader> {
       positions_;
   format::DocLengthLayout length_layout_;
   BM25Scorer scorer_;
-  std::atomic<bool> bounds_verified_{false};
-  // Optional direct-mapped cache of maxima learned by scoring this immutable
-  // field. One atomic publishes both the per-block key and FP32 norm.
-  struct ScoreSlot {
-    std::atomic<uint64_t> value{0};
-  };
-  std::once_flag score_cache_once_;
-  std::unique_ptr<ScoreSlot[]> score_cache_;
-  size_t score_cache_size_{0};
-  // Optional runtime-verified bf16 upper-bound cache for multi-term OR
-  // Block-Max MaxScore pruning. Charged to MemoryLimitPool and released on
-  // reader destruction.
-  std::once_flag or_cache_once_;
-  std::unique_ptr<std::atomic<uint16_t>[]> or_block_norms_;
-  std::unique_ptr<std::atomic<uint8_t>[]> or_block_max_tf_;
-  std::unique_ptr<std::atomic<uint64_t>[]> or_block_validated_;
-  size_t or_block_count_{0};
-  std::unique_ptr<std::atomic<uint64_t>[]> or_term_norms_;
-  size_t or_term_slots_{0};
-  size_t or_cache_charged_bytes_{0};
-  // Lazily precomputed 1D BM25 TF-length normalization lookup tables for tf in
+  std::atomic<bool> bounds_trusted_{false};
+  // Lazily precomputed 1D BM25 TF-length normalization lookup table for tf in
   // [1, 8] and dl in [1, 511] matching scorer_.params() and
-  // scorer_.stats().avg_doc_len() bit-for-bit under FE_TONEAREST. Entry
-  // norm_lut_[t * kNormLutSize + dl] holds norm(min(dl, t + 1), dl), and
-  // dl_bound_lut_[dl * 4 .. dl * 4 + 3] holds {norm(1, dl), norm(2, dl),
-  // norm(4, dl), norm(8, dl)} contiguously for fast length-based pruning.
+  // scorer_.stats().avg_doc_len() under FE_TONEAREST.
   static constexpr uint32_t kNormLutSize = 512;
   static constexpr uint32_t kNormLutMaxTf = 8;
   std::once_flag norm_lut_once_;
   bool norm_lut_valid_{false};
   std::array<float, kNormLutMaxTf * kNormLutSize> norm_lut_{};
-  alignas(16) std::array<float, kNormLutSize * 4> dl_bound_lut_{};
 };
 
 }  // namespace zvec::fts

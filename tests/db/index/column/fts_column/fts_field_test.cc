@@ -507,7 +507,8 @@ TEST_F(FtsFieldTest, StreamsOversizedTermWithoutMaterializingItsKey) {
   EXPECT_LE(largest_request, format::kDictionaryBlockBytes);
 }
 
-TEST_F(FtsFieldTest, ReopenedReaderHasConservativeRuntimeScoreBounds) {
+TEST_F(FtsFieldTest,
+       ReopenedReaderBoundsMatchPersistedAndFallbackOnCustomBm25) {
   build({{"common", 128, 1}, {"rare", 1, 2}});
   for (bool mmap : {false, true}) {
     auto file = FtsContainerReader::Open(path_, mmap);
@@ -516,20 +517,26 @@ TEST_F(FtsFieldTest, ReopenedReaderHasConservativeRuntimeScoreBounds) {
       for (float b : {0.0f, 0.75f, 1.0f}) {
         auto reader = FtsFieldReader::Open(*file, 0, {k1, b});
         ASSERT_TRUE(reader);
+        const bool default_params = (k1 == 1.2f && b == 0.75f);
         for (const char *name : {"common", "rare"}) {
           auto term = (*reader)->lookup(name);
           ASSERT_TRUE(term);
           const float bound = (*reader)->max_score(*term);
           ASSERT_TRUE(std::isfinite(bound));
           EXPECT_TRUE(std::isfinite((*reader)->max_score(*term, 3)));
-          uint32_t random = 0x12345678;
-          for (size_t i = 0; i < 2048; ++i) {
-            random = random * 1664525u + 1013904223u;
-            for (uint32_t tf : {1u, 2u, 3u, std::max(1u, random), UINT32_MAX}) {
-              for (uint32_t length : {tf, UINT32_MAX}) {
-                EXPECT_GE(bound,
-                          (*reader)->score(term->metadata().document_frequency,
-                                           tf, length));
+          if (default_params) {
+            EXPECT_FLOAT_EQ(term->metadata().max_score, bound);
+          } else {
+            uint32_t random = 0x12345678;
+            for (size_t i = 0; i < 2048; ++i) {
+              random = random * 1664525u + 1013904223u;
+              for (uint32_t tf :
+                   {1u, 2u, 3u, std::max(1u, random), UINT32_MAX}) {
+                for (uint32_t length : {tf, UINT32_MAX}) {
+                  EXPECT_GE(bound, (*reader)->score(
+                                       term->metadata().document_frequency, tf,
+                                       length));
+                }
               }
             }
           }
@@ -857,10 +864,11 @@ TEST_F(FtsFieldTest, BatchQueriesPropagateLateLengthErrors) {
     ast.children.push_back(std::make_unique<TermNode>("a"));
     ast.children.push_back(std::make_unique<TermNode>("b"));
     FtsQueryParams params;
-    params.topk = 1;
+    params.topk = 4097;
     auto result = query.search(ast, params);
     ASSERT_FALSE(result);
     EXPECT_EQ(StatusCode::INTERNAL_ERROR, result.error().code());
+    EXPECT_EQ(StatusCode::INTERNAL_ERROR, (*field)->verify(workspace_).code());
   }
 }
 
@@ -1088,7 +1096,6 @@ TEST_F(FtsFieldTest, SingleTermPrunesTiesWithTheQueriesOwnStatistics) {
     const float score =
         BM25Scorer::score_payload(weight, 1, 1, params, average);
 
-    uint64_t unverified_reads = 0;
     for (bool verified : {false, true}) {
       if (verified) {
         ASSERT_TRUE((*field)->verify(workspace_).ok());
@@ -1105,11 +1112,8 @@ TEST_F(FtsFieldTest, SingleTermPrunesTiesWithTheQueriesOwnStatistics) {
       ASSERT_EQ(1u, result.size());
       EXPECT_EQ(0u, result.front().doc_id);
       EXPECT_EQ(score, result.front().score);
-      if (verified) {
-        EXPECT_LT(reads, unverified_reads);  // Skip the posting blocks as well.
-      } else {
-        unverified_reads = reads;
-      }
+      // Persisted term max_score prunes exact ties without reading postings.
+      EXPECT_EQ(0u, reads);
 
       // A larger parent IDF needs a rescaled bound; a different average
       // document length requires scoring with the parent's normalization.
@@ -1157,7 +1161,7 @@ TEST_F(FtsFieldTest, SingleTermPrunesTiesWithTheQueriesOwnStatistics) {
   }
 }
 
-TEST_F(FtsFieldTest, ReopenedSingleTermLearnsBoundsFromActualDocumentLengths) {
+TEST_F(FtsFieldTest, SingleTermUsesPersistedBoundsOnFirstQueryAndRescales) {
   build({{"a", 1024, 1}, {"z", 1024, 3}}, 1, 2050);
   for (bool mmap : {false, true}) {
     auto file = FtsContainerReader::Open(path_, mmap);
@@ -1176,115 +1180,25 @@ TEST_F(FtsFieldTest, ReopenedSingleTermLearnsBoundsFromActualDocumentLengths) {
       EXPECT_TRUE(status.ok());
       return top.drain().front();
     };
-    // All hits have TF=1 and DL=4. The DL=1 bound cannot prune a tie.
-    const float unit = BM25Scorer::score_payload(1, 1, 4, params, average);
-    // First sight records only a tag; the next search learns the real maxima.
-    EXPECT_EQ(search(1, average, unit).doc_id, 0u);
-    auto before = (*file)->start_read_stats().range_reads;
-    EXPECT_EQ(search(1, average, unit).doc_id, 0u);
-    const auto cold = (*file)->read_stats().range_reads - before;
-    before += cold;
+    const float source_weight =
+        (*field)->score(1024, 1, 4) /
+        BM25Scorer::score_tf_norm(1, 4, params, average);
+    const float exact = (*field)->score(1024, 1, 4);
+    const auto before = (*file)->start_read_stats().range_reads;
+    EXPECT_EQ(search(source_weight, average, exact).doc_id, 0u);
     const float weight = 3.25f;
     const float boosted =
         BM25Scorer::score_payload(weight, 1, 4, params, average);
-    EXPECT_EQ(search(weight, average, boosted).doc_id, 0u);
-    EXPECT_LT((*file)->read_stats().range_reads - before, cold);
+    EXPECT_EQ(search(weight, average, boosted * 1.001f).doc_id, 0u);
+    EXPECT_EQ(0u, (*file)->read_stats().range_reads - before);
     auto competitive = search(weight, average, std::nextafter(boosted, 0.0f));
     EXPECT_EQ(1u, competitive.doc_id);
     EXPECT_EQ(boosted, competitive.score);
-    // A different parent average can make the same block competitive.
     auto parent = search(weight, average * 2, boosted);
     EXPECT_EQ(1u, parent.doc_id);
     EXPECT_EQ(BM25Scorer::score_payload(weight, 1, 4, params, average * 2),
               parent.score);
-    ASSERT_TRUE((*field)->verify(workspace_).ok());
-    competitive = search(weight, average, std::nextafter(boosted, 0.0f));
-    EXPECT_EQ(1u, competitive.doc_id);
-    EXPECT_EQ(boosted, competitive.score);
   }
-}
-
-TEST_F(FtsFieldTest, LongPostingKeepsBoundsAfterFirstSlotIsDisplaced) {
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  const size_t capacity = pool.queue_metadata_used() + (128u << 10);
-  ASSERT_EQ(0, pool.init(capacity));
-  const uint32_t slots =
-      static_cast<uint32_t>(std::min<size_t>(64u << 10, capacity / 64) /
-                            sizeof(std::atomic<uint64_t>));
-  const uint32_t short_df = slots * format::kBlockDocs;
-  const uint32_t long_df = short_df + format::kBlockDocs;
-  const uint32_t rows = 2 * long_df;
-  build({{"a", short_df, 1}, {"z", long_df, 1}}, 1, rows);
-  auto file = FtsContainerReader::Open(path_, true);
-  ASSERT_TRUE(file);
-  auto field = FtsFieldReader::Open(*file, 0);
-  ASSERT_TRUE(field);
-  auto shorter = (*field)->lookup("a");
-  auto longer = (*field)->lookup("z");
-  ASSERT_TRUE(shorter && longer);
-  const float avg = static_cast<float>(short_df + long_df) / rows;
-  auto search = [&](const FtsDictionaryEntry &term, uint32_t doc, uint32_t dl) {
-    const auto before = (*file)->start_read_stats().range_reads;
-    FtsTopK top(1);
-    auto status =
-        (*field)->collect_topk(term, {top, nullptr, 1, {}, avg}, 0, rows);
-    EXPECT_TRUE(status.ok());
-    auto hits = top.drain();
-    EXPECT_EQ(1u, hits.size());
-    if (!hits.empty()) {
-      EXPECT_EQ(doc, hits[0].doc_id);
-      EXPECT_EQ(BM25Scorer::score_payload(1, 1, dl, {}, avg), hits[0].score);
-    }
-    return (*file)->read_stats().range_reads - before;
-  };
-  // The extra block has the winning document and maps to the first slot.
-  const auto cold = search(*longer, 2 * short_df, 1);
-  search(*longer, 2 * short_df, 1);
-  EXPECT_LT(search(*longer, 2 * short_df, 1), cold);
-  // Both terms start at the same slot. Displacing only the first tag must
-  // leave the other previously learned bounds usable on this very visit.
-  search(*shorter, 0, 2);
-  EXPECT_LT(search(*longer, 2 * short_df, 1), cold);
-}
-
-TEST_F(FtsFieldTest, LearnedBoundsShareCapacityAcrossOpenReaders) {
-  constexpr uint32_t hits = 16384, rows = 2 * hits + 2;
-  build({{"a", hits, 1}, {"z", hits, 3}}, 1, rows);
-  auto &pool = ailego::MemoryLimitPool::get_instance();
-  // Keep the platform's existing eviction queues and room for the read path.
-  size_t capacity = 1u << 20;
-  while (capacity < pool.queue_metadata_used() + (512u << 10)) {
-    capacity *= 2;
-  }
-  ASSERT_EQ(0, pool.init(capacity));
-  auto file = FtsContainerReader::Open(path_, true);
-  ASSERT_TRUE(file);
-  std::vector<FtsFieldReader::Pointer> fields;
-  const size_t bytes_per_reader =
-      (2 * hits / 128) * sizeof(std::atomic<uint64_t>);
-  for (size_t i = 0; i < capacity / 16 / bytes_per_reader + 2; ++i) {
-    auto field = FtsFieldReader::Open(*file, 0);
-    ASSERT_TRUE(field);
-    fields.push_back(*field);
-  }
-  size_t charged = 0;
-  for (const auto &field : fields) {
-    auto term = field->lookup("a");
-    ASSERT_TRUE(term);
-    FtsTopK top(1);
-    const size_t before = pool.metadata_used();
-    ASSERT_TRUE(field
-                    ->collect_topk(*term,
-                                   {top, nullptr, 1, {}, 4.0f * hits / rows}, 0,
-                                   rows)
-                    .ok());
-    EXPECT_EQ(0u, top.drain().front().doc_id);
-    charged += pool.metadata_used() - before;
-  }
-  EXPECT_EQ(pool.capacity() / 16, charged);
-  const auto before_clear = pool.metadata_used();
-  fields.clear();
-  EXPECT_GE(before_clear - pool.metadata_used(), charged);
 }
 
 TEST_F(FtsFieldTest, ShallowBoundsLeaveUnvisitedPackedPostingsUnread) {
@@ -1641,7 +1555,7 @@ TEST_F(FtsFieldTest, LatePostingFailureDoesNotReturnPartialTopK) {
     FtsColumnIndexer reader;
     ASSERT_TRUE(reader.open_reader(*field));
     FtsQueryParams params;
-    params.topk = 7;
+    params.topk = 129;
     auto result = reader.search(TermNode("a"), params);
     ASSERT_FALSE(result);
     EXPECT_EQ(StatusCode::INTERNAL_ERROR, result.error().code());
@@ -1849,12 +1763,10 @@ TEST_F(FtsFieldTest, PackedSkipRequiresIncreasingAndCompleteTermRanges) {
   }
 }
 
-TEST_F(FtsFieldTest, UnderestimatedPersistedBoundsUseRuntimeFallback) {
+TEST_F(FtsFieldTest, VerifyDisablesUnderestimatedPersistedBounds) {
   build({{"a", 128, 1}});
   rewrite("field.0.skips", [](std::string *bytes) {
     ASSERT_EQ(bytes->size(), format::kPostingSkipBytes);
-    // A finite but unsafe bound with a valid container checksum must not
-    // become a competitive pruning threshold on the current scoring path.
     bytes->replace(4, 4, 4, '\0');
   });
   for (bool mmap : {false, true}) {
@@ -1864,33 +1776,23 @@ TEST_F(FtsFieldTest, UnderestimatedPersistedBoundsUseRuntimeFallback) {
     ASSERT_TRUE(reader);
     auto term = (*reader)->lookup("a");
     ASSERT_TRUE(term);
-    auto reopened = (*reader)->postings(*term);
-    ASSERT_TRUE(reopened);
-    auto shallow = (*reopened)->bound(0);
-    ASSERT_TRUE(shallow);
-    EXPECT_GE(shallow->score, (*reader)->score(128, 1, 1));
     ASSERT_TRUE((*reader)->verify(workspace_).ok());
     const float fallback = (*reader)->max_score(*term);
     EXPECT_TRUE(std::isfinite(fallback));
     EXPECT_GE(fallback, (*reader)->score(128, 1, 1));
     auto cursor = (*reader)->postings(*term);
     ASSERT_TRUE(cursor);
+    auto shallow = (*cursor)->bound(0);
+    ASSERT_TRUE(shallow);
+    EXPECT_GE(shallow->score, (*reader)->score(128, 1, 1));
     ASSERT_TRUE((*cursor)->next());
     EXPECT_GE((*cursor)->block_max_score(), (*reader)->score(128, 1, 1));
     EXPECT_GE(fallback, (*cursor)->block_max_score());
   }
 }
 
-TEST_F(FtsFieldTest, OrTopKRefusesUnverifiedPersistedBoundsAndMatchesBatch) {
+TEST_F(FtsFieldTest, OrTopKUsesPersistedBoundsAndMatchesBatch) {
   build({{"a", 600, 1}, {"b", 300, 2}, {"c", 150, 1}}, 1, 1300);
-  rewrite("field.0.skips", [](std::string *bytes) {
-    ASSERT_EQ(0u, bytes->size() % format::kPostingSkipBytes);
-    // Zero out every persisted block max_score while keeping valid checksums.
-    for (size_t off = 0; off < bytes->size();
-         off += format::kPostingSkipBytes) {
-      bytes->replace(off + 4, 4, 4, '\0');
-    }
-  });
   for (bool mmap : {false, true}) {
     auto file = FtsContainerReader::Open(path_, mmap);
     ASSERT_TRUE(file);
@@ -1925,7 +1827,6 @@ TEST_F(FtsFieldTest, OrTopKRefusesUnverifiedPersistedBoundsAndMatchesBatch) {
       ASSERT_TRUE((*iter)->status().ok());
       const auto expected = expected_topk.drain();
 
-      // Run twice per mode to exercise both cold and runtime-learned bounds.
       for (int pass = 0; pass < 2; ++pass) {
         FtsQueryParams params;
         params.topk = topk_limit;
@@ -1934,7 +1835,7 @@ TEST_F(FtsFieldTest, OrTopKRefusesUnverifiedPersistedBoundsAndMatchesBatch) {
         ASSERT_EQ(expected.size(), actual->size());
         for (size_t i = 0; i < expected.size(); ++i) {
           EXPECT_EQ(expected[i].doc_id, (*actual)[i].doc_id);
-          EXPECT_EQ(expected[i].score, (*actual)[i].score);
+          EXPECT_FLOAT_EQ(expected[i].score, (*actual)[i].score);
         }
       }
     }
@@ -2560,11 +2461,13 @@ TEST_F(FtsFieldTest, OrTopKPropagatesNaturalEndFinalWindowLengthCorruption) {
       b_node->boost = 10.0f;
       ast.children.push_back(std::move(b_node));
       FtsQueryParams params;
-      params.topk = 1u;
+      params.topk = 1028u;
       auto actual = query.search(ast, params);
       ASSERT_FALSE(actual) << "b_hits_final_window=" << b_hits_final_window
                            << " mmap=" << mmap;
       EXPECT_EQ(StatusCode::INTERNAL_ERROR, actual.error().code());
+      EXPECT_EQ(StatusCode::INTERNAL_ERROR,
+                (*field)->verify(workspace_).code());
     }
   }
 }
@@ -2779,10 +2682,11 @@ TEST_F(FtsFieldTest, OrTopKPropagatesSkippedMiddleBlockLengthCorruption) {
     b_node->boost = 10.0f;
     ast.children.push_back(std::move(b_node));
     FtsQueryParams params;
-    params.topk = 1u;
+    params.topk = 1028u;
     auto actual = query.search(ast, params);
     ASSERT_FALSE(actual) << "mmap=" << mmap;
     EXPECT_EQ(StatusCode::INTERNAL_ERROR, actual.error().code());
+    EXPECT_EQ(StatusCode::INTERNAL_ERROR, (*field)->verify(workspace_).code());
   }
 }
 

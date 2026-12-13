@@ -18,21 +18,12 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include "iterator/fts_score_bound.h"
 #include "fts_field.h"
 #include "fts_reader.h"
 
 namespace zvec::fts {
 namespace {
-
-// Shared across fields and collections so optional, long-lived bounds cannot
-// consume the page pool in a wide schema.
-std::atomic<size_t> score_cache_bytes{0};
-std::atomic<size_t> or_cache_bytes{0};
-
-constexpr uint16_t kBf16Unknown = 0x0000u;
-constexpr uint8_t kMaxTfUnknown = 0x00u;
 
 bool SupportsFiniteBounds() {
 #if defined(__FAST_MATH__) || defined(_M_FP_FAST) || FLT_EVAL_METHOD != 0 || \
@@ -135,28 +126,15 @@ Result<FtsFieldReader::Pointer> FtsFieldReader::Open(
   reader->field_ = field;
   reader->scorer_.update_stats(reader->metadata().scoring_document_count,
                                reader->metadata().total_tokens);
+  const auto &meta = reader->metadata();
+  reader->bounds_trusted_.store(
+      meta.scoring_identity == FtsScoringIdentity(reader->scorer_.params()) &&
+          meta.bound_statistics_identity ==
+              FtsBoundStatisticsIdentity(reader->scorer_.params(),
+                                         meta.scoring_document_count,
+                                         meta.total_tokens),
+      std::memory_order_release);
   return reader;
-}
-
-FtsFieldReader::~FtsFieldReader() {
-  if (score_cache_) {
-    const size_t bytes = score_cache_size_ * sizeof(ScoreSlot);
-    score_cache_.reset();
-    ailego::MemoryLimitPool::get_instance().release_metadata(bytes);
-    score_cache_bytes.fetch_sub(bytes, std::memory_order_relaxed);
-  }
-  if (or_cache_charged_bytes_ != 0) {
-    const size_t bytes = or_cache_charged_bytes_;
-    or_block_norms_.reset();
-    or_block_max_tf_.reset();
-    or_block_validated_.reset();
-    or_term_norms_.reset();
-    or_block_count_ = 0;
-    or_term_slots_ = 0;
-    or_cache_charged_bytes_ = 0;
-    ailego::MemoryLimitPool::get_instance().release_metadata(bytes);
-    or_cache_bytes.fetch_sub(bytes, std::memory_order_relaxed);
-  }
 }
 
 void FtsFieldReader::prepare_norm_lut() {
@@ -181,143 +159,7 @@ void FtsFieldReader::prepare_norm_lut() {
       BM25Scorer::score_payload_batch(1.0f, tfs.data(), dls.data(), dls.size(),
                                       params, avg_dl, row + 1);
     }
-    for (uint32_t dl = 0; dl < kNormLutSize; ++dl) {
-      const size_t dst = static_cast<size_t>(dl) * 4;
-      dl_bound_lut_[dst + 0] = norm_lut_[0 * kNormLutSize + dl];
-      dl_bound_lut_[dst + 1] = norm_lut_[1 * kNormLutSize + dl];
-      dl_bound_lut_[dst + 2] = norm_lut_[3 * kNormLutSize + dl];
-      dl_bound_lut_[dst + 3] = norm_lut_[7 * kNormLutSize + dl];
-    }
     norm_lut_valid_ = true;
-  });
-}
-
-void FtsFieldReader::prepare_or_cache() {
-  std::call_once(or_cache_once_, [this] {
-    auto &pool = ailego::MemoryLimitPool::get_instance();
-    const size_t capacity = pool.capacity();
-    const size_t limit = std::min<size_t>(1u << 20, capacity / 32);
-    if (limit < 64) {
-      return;
-    }
-    const uint64_t records = skips_.size() / format::kPostingSkipBytes;
-    const size_t block_budget = (limit * 3) / 4;
-    constexpr size_t kPerBlockBytes =
-        sizeof(std::atomic<uint16_t>) + sizeof(std::atomic<uint8_t>);
-    size_t block_slots = static_cast<size_t>(std::min<uint64_t>(
-        records, (block_budget * 8) / (kPerBlockBytes * 8 + 1)));
-    while (block_slots > 0 &&
-           block_slots * kPerBlockBytes +
-                   ((block_slots + 63u) >> 6) * sizeof(std::atomic<uint64_t>) >
-               block_budget) {
-      --block_slots;
-    }
-    const size_t validated_words = (block_slots + 63u) >> 6;
-    const size_t block_bytes = block_slots * kPerBlockBytes +
-                               validated_words * sizeof(std::atomic<uint64_t>);
-
-    const size_t term_budget = limit - block_bytes;
-    const size_t max_term_slots = term_budget / sizeof(std::atomic<uint64_t>);
-    size_t term_slots = 0;
-    const uint64_t term_count = metadata().term_count;
-    if (term_count > 0 && max_term_slots > 0) {
-      size_t want = 64;
-      while (want < term_count && want < max_term_slots && want < 32768u) {
-        want <<= 1;
-      }
-      while (want > max_term_slots) {
-        want >>= 1;
-      }
-      term_slots = want;
-    }
-    const size_t term_bytes = term_slots * sizeof(std::atomic<uint64_t>);
-    const size_t total_bytes = block_bytes + term_bytes;
-    if (total_bytes == 0 || capacity / 16 < total_bytes) {
-      return;
-    }
-    size_t used = or_cache_bytes.load(std::memory_order_relaxed);
-    do {
-      if (used > capacity / 16 - total_bytes) {
-        return;
-      }
-    } while (!or_cache_bytes.compare_exchange_weak(used, used + total_bytes,
-                                                   std::memory_order_relaxed));
-    if (!pool.try_charge_metadata_without_reclaim(total_bytes)) {
-      or_cache_bytes.fetch_sub(total_bytes, std::memory_order_relaxed);
-      return;
-    }
-    std::unique_ptr<std::atomic<uint16_t>[]> blocks;
-    std::unique_ptr<std::atomic<uint8_t>[]> max_tfs;
-    std::unique_ptr<std::atomic<uint64_t>[]> validated;
-    std::unique_ptr<std::atomic<uint64_t>[]> terms;
-    if (block_slots > 0) {
-      blocks.reset(new (std::nothrow) std::atomic<uint16_t>[block_slots]);
-      max_tfs.reset(new (std::nothrow) std::atomic<uint8_t>[block_slots]);
-      validated.reset(new (std::nothrow)
-                          std::atomic<uint64_t>[validated_words]);
-      if (!blocks || !max_tfs || !validated) {
-        pool.release_metadata(total_bytes);
-        or_cache_bytes.fetch_sub(total_bytes, std::memory_order_relaxed);
-        return;
-      }
-      for (size_t i = 0; i < block_slots; ++i) {
-        blocks[i].store(kBf16Unknown, std::memory_order_relaxed);
-        max_tfs[i].store(kMaxTfUnknown, std::memory_order_relaxed);
-      }
-      for (size_t i = 0; i < validated_words; ++i) {
-        validated[i].store(0, std::memory_order_relaxed);
-      }
-    }
-    if (term_slots > 0) {
-      terms.reset(new (std::nothrow) std::atomic<uint64_t>[term_slots]);
-      if (!terms) {
-        pool.release_metadata(total_bytes);
-        or_cache_bytes.fetch_sub(total_bytes, std::memory_order_relaxed);
-        return;
-      }
-      for (size_t i = 0; i < term_slots; ++i) {
-        terms[i].store(0, std::memory_order_relaxed);
-      }
-    }
-    or_block_norms_ = std::move(blocks);
-    or_block_max_tf_ = std::move(max_tfs);
-    or_block_validated_ = std::move(validated);
-    or_block_count_ = block_slots;
-    or_term_norms_ = std::move(terms);
-    or_term_slots_ = term_slots;
-    or_cache_charged_bytes_ = total_bytes;
-  });
-}
-
-void FtsFieldReader::prepare_score_cache() {
-  std::call_once(score_cache_once_, [this] {
-    auto &pool = ailego::MemoryLimitPool::get_instance();
-    const size_t capacity = pool.capacity();
-    const size_t limit = std::min<size_t>(64u << 10, capacity / 64);
-    const uint64_t records = skips_.size() / format::kPostingSkipBytes;
-    const size_t slots = std::min<uint64_t>(records, limit / sizeof(ScoreSlot));
-    const size_t bytes = slots * sizeof(ScoreSlot);
-    if (bytes == 0) {
-      return;
-    }
-    size_t used = score_cache_bytes.load(std::memory_order_relaxed);
-    do {
-      if (used > capacity / 16 - bytes) {
-        return;
-      }
-    } while (!score_cache_bytes.compare_exchange_weak(
-        used, used + bytes, std::memory_order_relaxed));
-    if (!pool.try_charge_metadata_without_reclaim(bytes)) {
-      score_cache_bytes.fetch_sub(bytes, std::memory_order_relaxed);
-      return;
-    }
-    score_cache_.reset(new (std::nothrow) ScoreSlot[slots]);
-    if (!score_cache_) {
-      pool.release_metadata(bytes);
-      score_cache_bytes.fetch_sub(bytes, std::memory_order_relaxed);
-      return;
-    }
-    score_cache_size_ = slots;
   });
 }
 
@@ -627,72 +469,6 @@ Status FtsDocumentWindow::at_batch_unit_tf(const uint32_t *docs, uint32_t count,
   return Status::OK();
 }
 
-bool FtsDocumentWindow::try_min_length_dense(const uint32_t *docs,
-                                             uint32_t count,
-                                             uint32_t *out_min_length) {
-  if (full_mapped_ && values_.counting_ranges()) {
-    count_ = 0;
-    full_mapped_ = false;
-  }
-  if (count == 0 || (layout_.width != 1 && layout_.width != 2)) {
-    return false;
-  }
-  const uint32_t first_doc = docs[0];
-  const uint32_t last_doc = docs[count - 1];
-  if (last_doc >= layout_.rows) {
-    return false;
-  }
-  if (first_doc < first_ || last_doc - first_ >= count_) {
-    if (static_cast<uint64_t>(last_doc - first_doc) * layout_.width > 4096) {
-      return false;
-    }
-    if (first_doc < first_ || first_doc - first_ >= count_) {
-      if (!refill(first_doc).ok()) {
-        return false;
-      }
-    }
-    if (last_doc - first_ >= count_) {
-      return false;
-    }
-  }
-  uint32_t min_code = UINT32_MAX;
-  const uint32_t base_row = first_;
-  if (layout_.width == 1) {
-    const auto *base = reinterpret_cast<const uint8_t *>(codes_.data());
-    for (uint32_t i = 0; i < count; ++i) {
-      const uint32_t code = base[docs[i] - base_row];
-      if (code < min_code) {
-        min_code = code;
-      }
-    }
-    if (min_code < 2 || min_code == UINT8_MAX) {
-      return false;
-    }
-    *out_min_length = min_code - 1;
-    return true;
-  }
-  const char *base = codes_.data();
-  for (uint32_t i = 0; i < count; ++i) {
-    uint16_t code = 0;
-#if defined(_WIN32) || \
-    (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-    std::memcpy(&code, base + static_cast<size_t>(docs[i] - base_row) * 2, 2);
-#else
-    const auto *p = reinterpret_cast<const uint8_t *>(base) +
-                    static_cast<size_t>(docs[i] - base_row) * 2;
-    code = static_cast<uint16_t>(p[0] | (uint32_t{p[1]} << 8));
-#endif
-    if (code < min_code) {
-      min_code = code;
-    }
-  }
-  if (min_code < 2 || min_code == UINT16_MAX) {
-    return false;
-  }
-  *out_min_length = min_code - 1;
-  return true;
-}
-
 Result<FtsDocumentLength> FtsDocumentWindow::read_aux(uint32_t row,
                                                       uint32_t code) {
   if (layout_.width == 4) {
@@ -741,7 +517,7 @@ float FtsFieldReader::score(uint64_t df, uint32_t tf, uint32_t length,
 }
 
 bool FtsFieldReader::usable_bounds(float boost) const {
-  return bounds_verified_.load(std::memory_order_acquire) && boost == 1.0f &&
+  return bounds_trusted_.load(std::memory_order_acquire) && boost == 1.0f &&
          SupportsFiniteBounds();
 }
 
@@ -1108,77 +884,37 @@ Status FtsFieldReader::collect_topk(const FtsDictionaryEntry &term,
   }
   auto &cursor = **opened;
   const uint64_t rows = std::min<uint64_t>(row_count(), end - begin);
-  const bool can_fill_before_block =
-      cursor.block_count_ > 1 || out.topk.threshold() > 0;
-  const bool finite_bounds = can_fill_before_block && SupportsFiniteBounds() &&
-                             std::isfinite(out.weight) && out.avg_dl > 0 &&
-                             std::isfinite(out.avg_dl) && out.params.k1 >= 0 &&
-                             std::isfinite(out.params.k1) &&
-                             out.params.b >= 0 && out.params.b <= 1;
-  // Parent IDF/boost can vary; normalization still depends on the same
-  // parameters and average document length.
-  const bool same_norm =
-      finite_bounds && out.weight > 0 &&
-      term.metadata().posting_tag == format::PostingTag::kPacked &&
-      out.params.k1 == scorer_.params().k1 &&
-      out.params.b == scorer_.params().b &&
-      out.avg_dl == scorer_.stats().avg_doc_len();
+  const bool finite_bounds =
+      SupportsFiniteBounds() && std::isfinite(out.weight) && out.avg_dl > 0 &&
+      std::isfinite(out.avg_dl) && out.params.k1 >= 0 &&
+      std::isfinite(out.params.k1) && out.params.b >= 0 && out.params.b <= 1;
+  const bool same_norm = finite_bounds && out.weight > 0 &&
+                         out.params.k1 == scorer_.params().k1 &&
+                         out.params.b == scorer_.params().b &&
+                         out.avg_dl == scorer_.stats().avg_doc_len();
   const float source_weight =
       same_norm && usable_bounds(1.0f)
           ? scorer_.idf(term.metadata().document_frequency)
           : 0.0f;
   const bool stored_bounds = source_weight > 0 && std::isfinite(source_weight);
-  // Every record occupies at least 16 bytes. In these units successive
-  // terms have disjoint key ranges, even when a previous term used 24 bytes.
-  const uint64_t first_skip =
-      term.metadata().skips.offset / format::kPostingSkipBytes;
-  const bool learn = same_norm && !stored_bounds && first_skip < UINT32_MAX &&
-                     cursor.block_count_ <= UINT32_MAX - first_skip;
-  // The first slot gates new writes. A different term may have displaced
-  // this tag while leaving useful bounds in the rest of the posting list.
-  constexpr uint32_t seen_only = UINT32_MAX;  // A NaN, never a saved maximum.
-  bool repeated = false;
-  size_t cacheable_blocks = 0;
-  size_t first_slot = 0;
-  if (learn) {
-    prepare_score_cache();
-    if (score_cache_) {
-      const uint64_t tag = (first_skip + 1) << 32;
-      first_slot = first_skip % score_cache_size_;
-      auto &first = score_cache_[first_slot].value;
-      const uint64_t previous = first.load(std::memory_order_relaxed);
-      repeated = (previous >> 32) == first_skip + 1;
-      // An empty first slot means we have never learned this term. Otherwise
-      // probe at most one cycle, so a long posting cannot evict its own prefix.
-      if (previous != 0) {
-        cacheable_blocks = score_cache_size_;
-      }
-      if (!repeated) {
-        first.store(tag | seen_only, std::memory_order_relaxed);
-      }
+  const bool is_packed =
+      term.metadata().posting_tag == format::PostingTag::kPacked;
+  if (stored_bounds && out.topk.threshold() > 0 &&
+      RescaleVerifiedBound(term.metadata().max_score, source_weight,
+                           out.weight) <= out.topk.threshold()) {
+    return Status::OK();
+  }
+  const float *lut = nullptr;
+  if (same_norm) {
+    prepare_norm_lut();
+    if (norm_lut_valid_) {
+      lut = norm_lut_.data();
     }
   }
   std::array<float, FtsPostingBatch::kCapacity> scores;
   for (uint64_t ordinal = 0; ordinal < cursor.block_count_; ++ordinal) {
     const float threshold = out.topk.threshold();
-    const uint32_t key = static_cast<uint32_t>(first_skip + ordinal + 1);
-    std::atomic<uint64_t> *slot = nullptr;
-    if (ordinal < cacheable_blocks) {
-      const size_t index = first_slot + static_cast<size_t>(ordinal);
-      const size_t wrapped =
-          index < cacheable_blocks ? index : index - cacheable_blocks;
-      slot = &score_cache_[wrapped].value;
-    }
-    const uint64_t cached = slot ? slot->load(std::memory_order_relaxed) : 0;
-    const bool learned = slot && static_cast<uint32_t>(cached >> 32) == key &&
-                         static_cast<uint32_t>(cached) != seen_only;
-    float norm = 0;
-    if (learned) {
-      const auto bits = static_cast<uint32_t>(cached);
-      std::memcpy(&norm, &bits, sizeof(norm));
-    }
-    if (threshold > 0 &&
-        (stored_bounds || (learned && out.weight * norm <= threshold))) {
+    if (is_packed && stored_bounds && threshold > 0) {
       auto record = cursor.skip(ordinal);
       if (!record) {
         return record.error();
@@ -1186,8 +922,8 @@ Status FtsFieldReader::collect_topk(const FtsDictionaryEntry &term,
       if (record->last_doc >= rows) {
         return Status::InternalError("FTS posting outside its row domain");
       }
-      if (learned || RescaleVerifiedBound(record->max_score, source_weight,
-                                          out.weight) <= threshold) {
+      if (RescaleVerifiedBound(record->max_score, source_weight, out.weight) <=
+          threshold) {
         continue;
       }
     }
@@ -1199,7 +935,7 @@ Status FtsFieldReader::collect_topk(const FtsDictionaryEntry &term,
     if (block.docs[block.count - 1] >= rows) {
       return Status::InternalError("FTS posting outside its row domain");
     }
-    if (finite_bounds && !stored_bounds && !learned && threshold > 0 &&
+    if (finite_bounds && !stored_bounds && threshold > 0 &&
         MaxShortestDocScore(block, out.weight, out.params, out.avg_dl,
                             threshold) <= threshold) {
       // Later equal scores cannot enter the heap. Skip their length reads.
@@ -1209,14 +945,15 @@ Status FtsFieldReader::collect_topk(const FtsDictionaryEntry &term,
     if (!batch) {
       return batch.error();
     }
-    const bool fill_cache = repeated && slot && !learned;
-    if (fill_cache) {
-      const float maximum = BM25Scorer::score_payload_batch_with_max(
-          out.weight, batch->tfs, batch->lengths, batch->count, out.params,
-          out.avg_dl, scores.data());
-      uint32_t bits;
-      std::memcpy(&bits, &maximum, sizeof(bits));
-      slot->store((uint64_t{key} << 32) | bits, std::memory_order_relaxed);
+    if (lut != nullptr) {
+      for (uint32_t i = 0; i < batch->count; ++i) {
+        const uint32_t dl = batch->lengths[i];
+        const uint32_t tf = batch->tfs[i];
+        scores[i] = (dl < kNormLutSize && tf - 1u < kNormLutMaxTf)
+                        ? out.weight * lut[(tf - 1u) * kNormLutSize + dl]
+                        : BM25Scorer::score_payload(out.weight, tf, dl,
+                                                    out.params, out.avg_dl);
+      }
     } else {
       BM25Scorer::score_payload_batch(out.weight, batch->tfs, batch->lengths,
                                       batch->count, out.params, out.avg_dl,
@@ -1534,7 +1271,7 @@ Result<FtsPostingBound> FtsPostingCursor::bound(uint32_t target, float boost) {
 
 Status FtsFieldReader::verify(
     const std::shared_ptr<FtsSpoolWorkspace> &workspace) {
-  bounds_verified_.store(false, std::memory_order_release);
+  bounds_trusted_.store(false, std::memory_order_release);
   auto totals = FtsSpool::Create(workspace);
   if (!totals) {
     return totals.error();
@@ -1673,7 +1410,7 @@ Status FtsFieldReader::verify(
       (meta.scoring_document_count == 0 && tokens != 0)) {
     return Corrupt();
   }
-  bounds_verified_.store(bounds, std::memory_order_release);
+  bounds_trusted_.store(bounds, std::memory_order_release);
   return Status::OK();
 }
 
