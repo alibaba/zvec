@@ -83,14 +83,18 @@ struct VecBufferPoolAioTestPeer {
 
 struct QueueResidentSampleTestPeer {
   static bool configure_rss_pressure(MemoryLimitPool &pool) {
-    const size_t limit = 64UL << 20;
-    if (!pool.process_rss_.configure(
-            limit, +[]() -> size_t { return (64UL << 20) - 8 * kVectorPageSize; })) {
-      return false;
-    }
-    return pool.process_rss_.publish_resident_sample(
-        pool.process_rss_.begin_resident_sample(),
-        {(64UL << 20) - 8 * kVectorPageSize, pool.committed()});
+    constexpr size_t kLimit = 64UL << 20;
+    // Every sample includes the initial pool metadata. Keep newly allocated
+    // pages and slab headers charged against the remaining eight pages.
+    static std::atomic<size_t> owned{0};
+    owned.store(pool.committed());
+    return pool.process_rss_.configure(
+        kLimit, nullptr, nullptr, 0, +[]() -> ProcessRssBudget::ResidentSample {
+          return {kLimit - 8 * kVectorPageSize, owned.load()};
+        });
+  }
+  static void refresh_rss(MemoryLimitPool &pool) {
+    pool.process_rss_.refresh(true);
   }
   static void stop_background() {
     MemoryLimitPool::get_instance().stop_background_evictor();
@@ -597,6 +601,9 @@ TEST_F(BufferPoolTest, RequiredWriteUsesRssRoomWhileOptionalPinBypasses) {
   EXPECT_EQ(1, original);
   EXPECT_FALSE(pool.is_page_resident(1));
 
+  // Exercise a sample boundary even when the test runs in one refresh period.
+  QueueResidentSampleTestPeer::refresh_rss(memory);
+  ASSERT_TRUE(memory.under_process_rss_pressure());
   ASSERT_EQ(0, pool.write_range(kVectorPageSize, 1, "w"));
   char result = 0;
   ASSERT_TRUE(handle.read_range_bypass(kVectorPageSize, 1, &result));
