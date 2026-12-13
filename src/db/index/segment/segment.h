@@ -28,6 +28,7 @@
 #include <zvec/db/options.h>
 #include <zvec/db/schema.h>
 #include <zvec/db/status.h>
+#include "db/common/constants.h"
 #include "db/index/column/fts_column/fts_column_indexer.h"
 #include "db/index/column/fts_column/fts_indexer.h"
 #include "db/index/column/inverted_column/inverted_column_indexer.h"
@@ -213,7 +214,8 @@ class Segment {
 
   virtual Status upsert(Doc &doc, PublicationLock *publication = nullptr) = 0;
 
-  virtual Status update(Doc &doc, PublicationLock *publication = nullptr) = 0;
+  virtual Status update(Doc &doc, uint64_t previous_id = INVALID_DOC_ID,
+                        PublicationLock *publication = nullptr) = 0;
 
   // NOLINTNEXTLINE(readability-identifier-naming): 'delete' is a keyword
   virtual Status Delete(const std::string &pk) = 0;

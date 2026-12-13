@@ -564,7 +564,8 @@ class MockSegment : public Segment {
     return Status::OK();
   }
 
-  Status update(Doc &doc, PublicationLock * = nullptr) override {
+  Status update(Doc &doc, uint64_t previous_id = INVALID_DOC_ID,
+                PublicationLock * = nullptr) override {
     return Status::OK();
   }
 

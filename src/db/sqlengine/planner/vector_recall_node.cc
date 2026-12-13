@@ -33,32 +33,17 @@ namespace zvec::sqlengine {
 
 VectorRecallNode::VectorRecallNode(Segment::Ptr segment,
                                    QueryInfo::Ptr query_info,
-                                   DocFilter::Ptr doc_filter, int batch_size,
-                                   bool single_stage_search)
+                                   DocFilter::Ptr doc_filter, int batch_size)
     : segment_(std::move(segment)),
       query_info_(std::move(query_info)),
       doc_filter_(doc_filter),
       batch_size_(batch_size),
-      // need fetch filter fields if single stage search, otherwise only fetch
-      // selectd scalar fields, as forward filter is already performed and order
-      // by only support vector score
-      fetched_columns_(single_stage_search
-                           ? query_info_->get_all_fetched_scalar_field_names()
-                           : query_info_->get_selected_scalar_field_names()) {
+      fetched_columns_(query_info_->get_selected_scalar_field_names()) {
   auto table = segment_->fetch(fetched_columns_, std::vector<int>{});
   schema_ = table->schema();
   schema_ = Util::append_field(*schema_, FIELD_SCORE, arrow::float32());
-  if (query_info_->is_include_vector()) {
-    for (auto &field : query_info_->selected_vector_fields()) {
-      if (field.field_schema_ptr->is_dense_vector()) {
-        schema_ =
-            Util::append_field(*schema_, field.field_name, arrow::binary());
-      } else {
-        schema_ =
-            Util::append_field(*schema_, field.field_name, Util::sparse_type());
-      }
-    }
-  }
+  schema_ =
+      FetchVectorOp::append_vector_schema(*query_info_, std::move(schema_));
   if (query_info_->group_by()) {
     schema_ = Util::append_field(*schema_, FIELD_GROUP_ID, arrow::utf8());
   }
@@ -248,26 +233,8 @@ VectorRecallNode::State::collect_batch() {
       record_batch->AddColumn(record_batch->num_columns(), FIELD_SCORE,
                               score_array.MoveValueUnsafe()));
 
-  if (self_->query_info_->is_include_vector()) {
-    for (auto &field : self_->query_info_->selected_vector_fields()) {
-      Result<std::shared_ptr<arrow::Array>> array_res;
-      if (field.field_schema_ptr->is_dense_vector()) {
-        array_res = FetchVectorOp::fetch_dense_vector(
-            *self_->segment_, field.field_name, indices);
-      } else {
-        array_res = FetchVectorOp::fetch_sparse_vector(
-            *self_->segment_, field.field_name, indices);
-      }
-      if (!array_res) {
-        return arrow::Status::ExecutionError("fetch vector failed:",
-                                             array_res.error().c_str());
-      }
-      ARROW_ASSIGN_OR_RAISE(
-          record_batch,
-          record_batch->AddColumn(record_batch->num_columns(), field.field_name,
-                                  std::move(array_res.value())));
-    }
-  }
+  ARROW_RETURN_NOT_OK(FetchVectorOp::append_vector_columns(
+      *self_->segment_, *self_->query_info_, indices, &record_batch));
 
   if (self_->query_info_->group_by()) {
     auto group_id_array = group_id_builder.Finish();

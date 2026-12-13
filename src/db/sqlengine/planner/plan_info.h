@@ -37,6 +37,10 @@ class PlanInfo {
     return schema_;
   }
 
+  arrow::acero::Declaration take_plan() {
+    return std::move(plan_);
+  }
+
  private:
   arrow::acero::Declaration plan_;
   std::shared_ptr<arrow::Schema> schema_;

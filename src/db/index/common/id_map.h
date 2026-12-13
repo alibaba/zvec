@@ -62,7 +62,6 @@ class IDMap {
 
   Status remove(const std::string &key);
 
-  bool has(const std::string &key, uint64_t *doc_id = nullptr) const;
   // INVALID_DOC_ID is a missing key. Storage and decoding errors propagate.
   Result<uint64_t> lookup(const std::string &key) const;
 
