@@ -132,18 +132,8 @@ class Terms final : public FtsSourceTerms {
       return std::optional<FtsSourceTerm>{};
     }
     const size_t idx = at_++;
-    const std::string &key = data_->terms[idx].key;
     FtsSourceTerm term;
-    term.length = key.size();
-    term.bytes = [data = data_, idx](uint64_t offset,
-                                     size_t count) -> Result<std::string> {
-      const std::string &k = data->terms[idx].key;
-      if (!format::ValidRange(offset, count, k.size())) {
-        return tl::make_unexpected(
-            Status::InvalidArgument("Invalid spilled term slice"));
-      }
-      return std::string(k.data() + offset, count);
-    };
+    term.key = data_->terms[idx].key;
     term.reader = std::make_shared<Term>(data_, idx);
     return std::optional<FtsSourceTerm>{std::move(term)};
   }

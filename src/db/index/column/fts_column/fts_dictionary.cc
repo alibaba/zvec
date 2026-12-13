@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include "fts_stream.h"
+#include "fts_types.h"
 
 namespace zvec::fts {
 namespace {
@@ -24,7 +25,7 @@ constexpr size_t kIndexHeader = 32;
 constexpr size_t kIndexRecord = 32;
 constexpr size_t kIndexPageRecords = 128;
 constexpr size_t kChunk = format::kDictionaryBlockBytes;
-constexpr std::string_view kIndexMagic = "ZVFTDI02";
+constexpr std::string_view kIndexMagic = "ZVFTDI03";
 
 // Unsigned, big-endian and zero-padded. Unequal prefixes order the full byte
 // strings. Equal prefixes (including trailing NULs) need an exact comparison.
@@ -34,8 +35,6 @@ uint64_t FencePrefix(std::string_view term) {
     value |= static_cast<uint64_t>(static_cast<uint8_t>(term[i]))
              << (56 - 8 * i);
   }
-  // Reserve zero for an empty cache slot. The two smallest prefixes share
-  // a slot value and follow the normal exact-comparison path on a tie.
   return std::max(value, uint64_t{1});
 }
 
@@ -70,31 +69,6 @@ Result<std::unique_ptr<FtsDictionaryWriter>> FtsDictionaryWriter::Create(
   return writer;
 }
 
-Result<int> FtsDictionaryWriter::compare_previous(std::string_view term) {
-  if (!previous_large_) {
-    return format::CompareTerms(previous_, term);
-  }
-  const uint64_t common =
-      std::min<uint64_t>(previous_large_->length, term.size());
-  for (uint64_t offset = 0; offset < common;) {
-    const auto n =
-        static_cast<size_t>(std::min<uint64_t>(kChunk, common - offset));
-    auto bytes = terms_->read(previous_large_->offset + offset, n);
-    if (!bytes) {
-      return tl::make_unexpected(bytes.error());
-    }
-    const int compared = format::CompareTerms(
-        *bytes, term.substr(static_cast<size_t>(offset), n));
-    if (compared != 0) {
-      return compared;
-    }
-    offset += n;
-  }
-  return previous_large_->length < term.size()
-             ? -1
-             : (previous_large_->length > term.size() ? 1 : 0);
-}
-
 void FtsDictionaryWriter::append_metadata(std::string_view encoded) {
   static_assert(format::kDictionaryBlockTerms * format::kMaxTermMetadataBytes <=
                 UINT16_MAX);
@@ -111,8 +85,7 @@ Status FtsDictionaryWriter::write_block(const format::DictionaryBlock &block) {
   }
   std::string index;
   format::AppendU64(block.first_ordinal, &index);
-  format::AppendU32(
-      block.oversized ? 1 : static_cast<uint32_t>(block.terms.size()), &index);
+  format::AppendU32(static_cast<uint32_t>(block.terms.size()), &index);
   format::AppendU32(metadata_ends_.size() + metadata_values_.size(), &index);
   format::AppendU64(terms_->size(), &index);
   format::AppendU64(encoded->size(), &index);
@@ -154,6 +127,9 @@ Status FtsDictionaryWriter::add(std::string_view term,
   if (finished_) {
     return Status::FailedPrecondition("FTS dictionary writer is finished");
   }
+  if (term.size() > kMaxTokenBytes) {
+    return Status::InvalidArgument("FTS term exceeds maximum supported length");
+  }
   if (count_ >=
       static_cast<uint64_t>(INT64_MAX) / format::kMaxTermMetadataBytes) {
     return Exhausted();
@@ -162,158 +138,34 @@ Status FtsDictionaryWriter::add(std::string_view term,
   if (!encoded_meta) {
     return encoded_meta.error();
   }
-  if (count_ != 0) {
-    auto compared = compare_previous(term);
-    if (!compared) {
-      return status_ = compared.error();
-    }
-    if (*compared >= 0) {
-      return Status::InvalidArgument("FTS terms must be strictly sorted");
-    }
+  if (count_ != 0 && format::CompareTerms(previous_, term) >= 0) {
+    return Status::InvalidArgument("FTS terms must be strictly sorted");
   }
-  const auto room = kChunk - format::kDictionaryHeaderBytes;
-  const size_t first_bytes =
-      term.size() <= kChunk ? format::DictionaryEntryBytes({}, term) : kChunk;
-  if (first_bytes > room) {
+  const size_t first_bytes = format::DictionaryEntryBytes({}, term);
+  size_t bytes = pending_.terms.empty() ? first_bytes
+                                        : format::DictionaryEntryBytes(
+                                              pending_.terms.back(), term);
+  if (pending_.terms.size() == format::kDictionaryBlockTerms ||
+      bytes > kChunk - pending_bytes_) {
     status_ = flush_block();
     if (!status_.ok()) {
       return status_;
     }
-    format::DictionaryBlock singleton;
-    singleton.first_ordinal = count_;
-    singleton.oversized = format::ByteRange{terms_->size(), term.size()};
-    append_metadata(*encoded_meta);
-    status_ = terms_->append(term);
-    if (status_.ok()) {
-      status_ = write_block(singleton);
-    }
-    previous_large_ = singleton.oversized;
-    previous_.clear();
-  } else {
-    size_t bytes = pending_.terms.empty() ? first_bytes
-                                          : format::DictionaryEntryBytes(
-                                                pending_.terms.back(), term);
-    if (pending_.terms.size() == format::kDictionaryBlockTerms ||
-        bytes > kChunk - pending_bytes_) {
-      status_ = flush_block();
-      if (!status_.ok()) {
-        return status_;
-      }
-      bytes = first_bytes;
-    }
-    if (pending_.terms.empty()) {
-      pending_.first_ordinal = count_;
-    }
-    append_metadata(*encoded_meta);
-    pending_.terms.emplace_back(term);
-    pending_bytes_ += bytes;
-    previous_.assign(term);
-    previous_large_.reset();
+    bytes = first_bytes;
   }
-  if (status_.ok()) {
-    status_ = fingerprint_.begin_term(term.size());
+  if (pending_.terms.empty()) {
+    pending_.first_ordinal = count_;
   }
-  if (status_.ok()) {
-    status_ = fingerprint_.append_term_bytes(term);
-  }
-  if (status_.ok()) {
-    ++count_;
-  }
+  append_metadata(*encoded_meta);
+  pending_.terms.emplace_back(term);
+  pending_bytes_ += bytes;
+  previous_.assign(term);
+  ++count_;
   return status_;
 }
 
-Status FtsDictionaryWriter::add(uint64_t length, const FtsTermSource &source,
-                                const format::TermMetadata &metadata) {
-  if (!status_.ok()) {
-    return status_;
-  }
-  if (finished_ || !source) {
-    return Status::FailedPrecondition("Invalid streamed FTS dictionary input");
-  }
-  if (length > INT64_MAX || count_ >= static_cast<uint64_t>(INT64_MAX) /
-                                          format::kMaxTermMetadataBytes) {
-    return Exhausted();
-  }
-  auto read = [&](uint64_t offset, size_t count) -> Result<std::string> {
-    auto bytes = source(offset, count);
-    if (!bytes) {
-      return bytes;
-    }
-    if (bytes->size() != count) {
-      return tl::make_unexpected(
-          Status::InternalError("Short FTS term source read"));
-    }
-    return bytes;
-  };
-  if (length <= kChunk) {
-    auto bytes = read(0, static_cast<size_t>(length));
-    return bytes ? add(*bytes, metadata) : (status_ = bytes.error());
-  }
-  auto encoded_meta = format::EncodeTermMetadata(metadata);
-  if (!encoded_meta) {
-    return encoded_meta.error();
-  }
-  if (count_ != 0) {
-    const auto previous_length =
-        previous_large_ ? previous_large_->length : previous_.size();
-    const auto common = std::min(previous_length, length);
-    int compared = 0;
-    for (uint64_t offset = 0; offset < common && compared == 0;) {
-      const size_t count = std::min<uint64_t>(kChunk, common - offset);
-      auto current = read(offset, count);
-      if (!current) {
-        return status_ = current.error();
-      }
-      if (previous_large_) {
-        auto previous = terms_->read(previous_large_->offset + offset, count);
-        if (!previous) {
-          return status_ = previous.error();
-        }
-        compared = format::CompareTerms(*previous, *current);
-      } else {
-        compared = format::CompareTerms(
-            std::string_view(previous_).substr(offset, count), *current);
-      }
-      offset += count;
-    }
-    if (compared > 0 || (compared == 0 && previous_length >= length)) {
-      return Status::InvalidArgument("FTS terms must be strictly sorted");
-    }
-  }
-  status_ = flush_block();
-  if (!status_.ok()) {
-    return status_;
-  }
-  format::DictionaryBlock singleton;
-  singleton.first_ordinal = count_;
-  singleton.oversized = format::ByteRange{terms_->size(), length};
-  status_ = fingerprint_.begin_term(length);
-  for (uint64_t offset = 0; status_.ok() && offset < length;) {
-    const size_t count = std::min<uint64_t>(kChunk, length - offset);
-    auto bytes = read(offset, count);
-    if (!bytes) {
-      return status_ = bytes.error();
-    }
-    status_ = terms_->append(*bytes);
-    if (status_.ok()) {
-      status_ = fingerprint_.append_term_bytes(*bytes);
-    }
-    offset += count;
-  }
-  if (status_.ok()) {
-    append_metadata(*encoded_meta);
-    status_ = write_block(singleton);
-  }
-  if (status_.ok()) {
-    previous_large_ = singleton.oversized;
-    previous_.clear();
-    ++count_;
-  }
-  return status_;
-}
-
-Result<FtsDictionarySummary> FtsDictionaryWriter::finish(
-    FtsContainerWriter *container, uint32_t field_ordinal) {
+Result<uint64_t> FtsDictionaryWriter::finish(FtsContainerWriter *container,
+                                             uint32_t field_ordinal) {
   if (!status_.ok()) {
     return tl::make_unexpected(status_);
   }
@@ -321,28 +173,7 @@ Result<FtsDictionarySummary> FtsDictionaryWriter::finish(
     return tl::make_unexpected(
         Status::FailedPrecondition("Invalid FTS dictionary finish"));
   }
-  auto fingerprint = fingerprint_.finish();
-  if (!fingerprint) {
-    return tl::make_unexpected(fingerprint.error());
-  }
   status_ = flush_block();
-  // Each upper level samples the first fence of every lower-level page.
-  // Only one fixed-size record is resident while building the hierarchy.
-  uint64_t level_offset = 0, level_count = blocks_;
-  while (status_.ok() && level_count > kIndexPageRecords) {
-    const uint64_t next_offset = index_->size();
-    for (uint64_t i = 0; status_.ok() && i < level_count;
-         i += kIndexPageRecords) {
-      auto bytes = index_->read(level_offset + i * kIndexRecord, kIndexRecord);
-      if (!bytes) {
-        status_ = bytes.error();
-      } else {
-        status_ = index_->append(*bytes);
-      }
-    }
-    level_offset = next_offset;
-    level_count = (level_count - 1) / kIndexPageRecords + 1;
-  }
   std::string header(kIndexMagic);
   format::AppendU32(1, &header);
   format::AppendU32(kIndexRecord, &header);
@@ -359,7 +190,7 @@ Result<FtsDictionarySummary> FtsDictionaryWriter::finish(
     return tl::make_unexpected(status_);
   }
   finished_ = true;
-  return FtsDictionarySummary{count_, *fingerprint};
+  return count_;
 }
 
 struct FtsDictionaryReader::Record {
@@ -418,30 +249,11 @@ Result<FtsDictionaryReader::Pointer> FtsDictionaryReader::Open(
       reader->blocks_ > reader->count_ ||
       (reader->blocks_ == 0 &&
        (reader->count_ != 0 || reader->terms_->length != 0)) ||
-      (reader->count_ != 0 && reader->blocks_ == 0)) {
-    return tl::make_unexpected(Corrupt());
-  }
-  uint64_t level_count = reader->blocks_, stride = 1;
-  for (;;) {
-    reader->levels_.push_back({reader->index_records_, level_count, stride});
-    constexpr uint64_t limit = (UINT64_MAX - kIndexHeader) / kIndexRecord;
-    if (level_count > limit - reader->index_records_) {
-      return tl::make_unexpected(Corrupt());
-    }
-    reader->index_records_ += level_count;
-    if (level_count <= kIndexPageRecords) {
-      break;
-    }
-    level_count = (level_count - 1) / kIndexPageRecords + 1;
-    stride *= kIndexPageRecords;
-  }
-  if (reader->index_->length !=
-      kIndexHeader + reader->index_records_ * kIndexRecord) {
+      (reader->count_ != 0 && reader->blocks_ == 0) ||
+      reader->index_->length != kIndexHeader + reader->blocks_ * kIndexRecord) {
     return tl::make_unexpected(Corrupt());
   }
   if (!reader->container_->is_scan_view() && reader->blocks_ > 1) {
-    // Learn separators from real lookups. Bound even very large dictionaries
-    // by sampling every power-of-two stride. Charge the same pool as pages.
     auto &pool = ailego::MemoryLimitPool::get_instance();
     using Slot = std::atomic<uint64_t>;
     const size_t limit = std::min<size_t>(65536, pool.capacity() / 64);
@@ -470,37 +282,22 @@ Result<FtsDictionaryReader::Pointer> FtsDictionaryReader::Open(
 
 Result<FtsDictionaryReader::Record> FtsDictionaryReader::record(
     uint64_t block, IndexPage *page) {
-  return read_record(block, block, page);
-}
-
-Result<FtsDictionaryReader::Record> FtsDictionaryReader::fence(
-    size_t level, uint64_t index, IndexPage *page) {
-  if (level >= levels_.size() || index >= levels_[level].count) {
+  if (block >= blocks_) {
     return tl::make_unexpected(Corrupt());
   }
-  return read_record(levels_[level].offset + index,
-                     index * levels_[level].stride, page);
-}
-
-Result<FtsDictionaryReader::Record> FtsDictionaryReader::read_record(
-    uint64_t location, uint64_t block, IndexPage *page) {
-  if (block >= blocks_ || location >= index_records_) {
-    return tl::make_unexpected(Corrupt());
-  }
-  const uint64_t first = location / kIndexPageRecords * kIndexPageRecords;
+  const uint64_t first = block / kIndexPageRecords * kIndexPageRecords;
   if (page->first != first) {
     page->bytes = {};
     auto range = container_->read(
         index_->name, kIndexHeader + first * kIndexRecord,
-        std::min<uint64_t>(kIndexPageRecords, index_records_ - first) *
-            kIndexRecord);
+        std::min<uint64_t>(kIndexPageRecords, blocks_ - first) * kIndexRecord);
     if (!range) {
       return tl::make_unexpected(range.error());
     }
     page->bytes = std::move(*range);
     page->first = first;
   }
-  const auto offset = static_cast<size_t>(location - first) * kIndexRecord;
+  const auto offset = static_cast<size_t>(block - first) * kIndexRecord;
   format::Decoder decoder(page->bytes.view().substr(offset, kIndexRecord));
   Record result;
   result.first = decoder.u64();
@@ -525,16 +322,6 @@ Result<FtsDictionaryReader::Record> FtsDictionaryReader::read_record(
   return result;
 }
 
-bool FtsDictionaryReader::valid_leaf(
-    const Record &record, uint64_t first, size_t count,
-    const std::optional<format::ByteRange> &external) const {
-  return first == record.first && count == record.count &&
-         (!external ||
-          (format::ValidRange(external->offset, external->length,
-                              terms_->length) &&
-           external->offset + external->length == record.bytes.offset));
-}
-
 Result<format::DictionaryBlock> FtsDictionaryReader::block(
     const Record &record) {
   auto bytes =
@@ -546,9 +333,8 @@ Result<format::DictionaryBlock> FtsDictionaryReader::block(
   if (!decoded) {
     return tl::make_unexpected(decoded.error());
   }
-  if (!valid_leaf(record, decoded->first_ordinal,
-                  decoded->oversized ? 1 : decoded->terms.size(),
-                  decoded->oversized)) {
+  if (decoded->first_ordinal != record.first ||
+      decoded->terms.size() != record.count) {
     return tl::make_unexpected(Corrupt());
   }
   return decoded;
@@ -573,8 +359,8 @@ Result<std::optional<FtsDictionaryEntry>> FtsDictionaryReader::select(
   if (!selected) {
     return tl::make_unexpected(selected.error());
   }
-  if (!valid_leaf(record, selected->first_ordinal, selected->count,
-                  selected->oversized)) {
+  if (selected->first_ordinal != record.first ||
+      selected->count != record.count) {
     return tl::make_unexpected(Corrupt());
   }
   if (selected->index == selected->count) {
@@ -584,21 +370,6 @@ Result<std::optional<FtsDictionaryEntry>> FtsDictionaryReader::select(
   result.owner_ = shared_from_this();
   result.ordinal_ = record.first + selected->index;
   result.term_ = std::move(selected->term);
-  result.external_ = selected->oversized;
-  if (result.external_) {
-    if (const auto *term = std::get_if<std::string_view>(&target)) {
-      // An external key is compared in chunks. Release the leaf first so this
-      // lookup needs no extra page while fetching the external bytes.
-      *leaf = {};
-      auto cmp = compare(result, *term);
-      if (!cmp) {
-        return tl::make_unexpected(cmp.error());
-      }
-      if (*cmp < 0) {
-        return std::optional<FtsDictionaryEntry>{};
-      }
-    }
-  }
   if (with_metadata) {
     auto bytes = leaf->view();
     if (bytes.size() > record.bytes.length) {
@@ -626,13 +397,8 @@ Result<FtsDictionaryEntry> FtsDictionaryReader::entry(
   FtsDictionaryEntry result;
   result.owner_ = shared_from_this();
   result.ordinal_ = block.first_ordinal + index;
-  if (block.oversized) {
-    result.external_ = block.oversized;
-  } else {
-    result.term_ = block.terms[index];
-  }
-  const size_t count = block.oversized ? 1 : block.terms.size();
-  auto metadata = decode_metadata(index, count, bytes);
+  result.term_ = block.terms[index];
+  auto metadata = decode_metadata(index, block.terms.size(), bytes);
   if (!metadata) {
     return tl::make_unexpected(metadata.error());
   }
@@ -642,7 +408,6 @@ Result<FtsDictionaryEntry> FtsDictionaryReader::entry(
 
 Result<format::TermMetadata> FtsDictionaryReader::decode_metadata(
     size_t index, size_t count, std::string_view bytes) const {
-  // The little-endian end offsets index only this bounded leaf's payload.
   const auto end_at = [&](size_t i) -> size_t {
     return static_cast<uint8_t>(bytes[2 * i]) |
            (static_cast<uint8_t>(bytes[2 * i + 1]) << 8);
@@ -682,79 +447,6 @@ Status FtsDictionaryReader::validate_metadata(
     }
   }
   return Status::OK();
-}
-
-Result<std::string> FtsDictionaryEntry::read_term(uint64_t offset,
-                                                  size_t length) const {
-  if (!owner_ || !format::ValidRange(offset, length, term_size())) {
-    return tl::make_unexpected(
-        Status::InvalidArgument("Invalid FTS term range"));
-  }
-  if (length > kChunk) {
-    return tl::make_unexpected(Exhausted());
-  }
-  if (!external_) {
-    return term_.substr(static_cast<size_t>(offset), length);
-  }
-  auto bytes = owner_->container_->read(owner_->terms_->name,
-                                        external_->offset + offset, length);
-  if (!bytes) {
-    return tl::make_unexpected(bytes.error());
-  }
-  return std::string(bytes->view());
-}
-
-Result<int> FtsDictionaryReader::compare(const FtsDictionaryEntry &entry,
-                                         std::string_view term) {
-  if (!entry.external_) {
-    return format::CompareTerms(entry.term_, term);
-  }
-  const uint64_t common = std::min<uint64_t>(entry.term_size(), term.size());
-  for (uint64_t offset = 0; offset < common;) {
-    const auto n =
-        static_cast<size_t>(std::min<uint64_t>(kChunk, common - offset));
-    auto bytes = entry.read_term(offset, n);
-    if (!bytes) {
-      return tl::make_unexpected(bytes.error());
-    }
-    const int compared = format::CompareTerms(
-        *bytes, term.substr(static_cast<size_t>(offset), n));
-    if (compared != 0) {
-      return compared;
-    }
-    offset += n;
-  }
-  return entry.term_size() < term.size()
-             ? -1
-             : (entry.term_size() > term.size() ? 1 : 0);
-}
-
-Result<int> FtsDictionaryReader::compare(const FtsDictionaryEntry &left,
-                                         const FtsDictionaryEntry &right) {
-  if (!left.external_ && !right.external_) {
-    return format::CompareTerms(left.term_, right.term_);
-  }
-  const uint64_t common = std::min(left.term_size(), right.term_size());
-  for (uint64_t offset = 0; offset < common;) {
-    const auto n =
-        static_cast<size_t>(std::min<uint64_t>(kChunk, common - offset));
-    auto a = left.read_term(offset, n);
-    if (!a) {
-      return tl::make_unexpected(a.error());
-    }
-    auto b = right.read_term(offset, n);
-    if (!b) {
-      return tl::make_unexpected(b.error());
-    }
-    const int compared = format::CompareTerms(*a, *b);
-    if (compared != 0) {
-      return compared;
-    }
-    offset += n;
-  }
-  return left.term_size() < right.term_size()
-             ? -1
-             : (left.term_size() > right.term_size() ? 1 : 0);
 }
 
 Result<std::optional<FtsDictionaryEntry>> FtsDictionaryReader::next(
@@ -803,29 +495,24 @@ Result<FtsDictionaryEntry> FtsDictionaryReader::at(uint64_t ordinal) {
     return tl::make_unexpected(NotFound());
   }
   IndexPage page;
-  uint64_t selected = 0;
-  for (size_t level = levels_.size(); level-- > 0;) {
-    const uint64_t start = selected * kIndexPageRecords;
-    uint64_t lo = start;
-    uint64_t hi = std::min(start + kIndexPageRecords, levels_[level].count);
-    while (lo < hi) {
-      const uint64_t mid = lo + (hi - lo) / 2;
-      auto found = fence(level, mid, &page);
-      if (!found) {
-        return tl::make_unexpected(found.error());
-      }
-      if (found->first <= ordinal) {
-        lo = mid + 1;
-      } else {
-        hi = mid;
-      }
+  uint64_t lo = 0;
+  uint64_t hi = blocks_;
+  while (lo < hi) {
+    const uint64_t mid = lo + (hi - lo) / 2;
+    auto found = record(mid, &page);
+    if (!found) {
+      return tl::make_unexpected(found.error());
     }
-    if (lo == start) {
-      return tl::make_unexpected(Corrupt());
+    if (found->first <= ordinal) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
     }
-    selected = lo - 1;
   }
-  auto found = record(selected, &page);
+  if (lo == 0) {
+    return tl::make_unexpected(Corrupt());
+  }
+  auto found = record(lo - 1, &page);
   if (!found) {
     return tl::make_unexpected(found.error());
   }
@@ -841,24 +528,21 @@ Result<FtsDictionaryEntry> FtsDictionaryReader::at(uint64_t ordinal) {
   return std::move(**result);
 }
 
-Result<int> FtsDictionaryReader::compare_fence(size_t level, uint64_t index,
-                                               IndexPage *page,
+Result<int> FtsDictionaryReader::compare_fence(uint64_t block, IndexPage *page,
                                                std::string_view term,
                                                uint64_t prefix) {
-  const uint64_t leaf = index * levels_[level].stride;
   std::atomic<uint64_t> *slot = nullptr;
-  if (fence_prefixes_ && leaf % fence_stride_ == 0) {
-    slot = &fence_prefixes_[leaf / fence_stride_];
+  if (fence_prefixes_ && block % fence_stride_ == 0) {
+    slot = &fence_prefixes_[block / fence_stride_];
     const uint64_t cached = slot->load(std::memory_order_relaxed);
     if (cached != 0) {
       if (cached != prefix) {
         return cached < prefix ? -1 : 1;
       }
-      // An equal prefix needs the full key, but the cached value is final.
       slot = nullptr;
     }
   }
-  auto found = fence(level, index, page);
+  auto found = record(block, page);
   if (!found) {
     return tl::make_unexpected(found.error());
   }
@@ -867,10 +551,10 @@ Result<int> FtsDictionaryReader::compare_fence(size_t level, uint64_t index,
     return tl::make_unexpected(first ? Corrupt() : first.error());
   }
   const auto &entry = **first;
-  if (slot && !entry.external_) {
+  if (slot) {
     slot->store(FencePrefix(entry.term_), std::memory_order_relaxed);
   }
-  return compare(entry, term);
+  return format::CompareTerms(entry.term_, term);
 }
 
 Result<FtsDictionaryEntry> FtsDictionaryReader::seek_ge(std::string_view term) {
@@ -878,28 +562,22 @@ Result<FtsDictionaryEntry> FtsDictionaryReader::seek_ge(std::string_view term) {
     return tl::make_unexpected(NotFound());
   }
   IndexPage page;
-  uint64_t selected = 0;
   const uint64_t prefix = FencePrefix(term);
-  for (size_t level = levels_.size(); level-- > 0;) {
-    const uint64_t start = selected * kIndexPageRecords;
-    // Keys preceding the first fence also select the first child.
-    uint64_t lo = start + 1;
-    uint64_t hi = std::min(start + kIndexPageRecords, levels_[level].count);
-    while (lo < hi) {
-      const uint64_t mid = lo + (hi - lo) / 2;
-      auto compared = compare_fence(level, mid, &page, term, prefix);
-      if (!compared) {
-        return tl::make_unexpected(compared.error());
-      }
-      if (*compared <= 0) {
-        lo = mid + 1;
-      } else {
-        hi = mid;
-      }
+  uint64_t lo = 1;
+  uint64_t hi = blocks_;
+  while (lo < hi) {
+    const uint64_t mid = lo + (hi - lo) / 2;
+    auto compared = compare_fence(mid, &page, term, prefix);
+    if (!compared) {
+      return tl::make_unexpected(compared.error());
     }
-    selected = lo - 1;
+    if (*compared <= 0) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
   }
-  auto found = record(selected, &page);
+  auto found = record(lo - 1, &page);
   if (!found) {
     return tl::make_unexpected(found.error());
   }
@@ -919,11 +597,7 @@ Result<FtsDictionaryEntry> FtsDictionaryReader::seek(std::string_view term) {
   if (!found) {
     return found;
   }
-  auto compared = compare(*found, term);
-  if (!compared) {
-    return tl::make_unexpected(compared.error());
-  }
-  if (*compared != 0) {
+  if (format::CompareTerms(found->term_, term) != 0) {
     return tl::make_unexpected(NotFound());
   }
   return found;
@@ -931,26 +605,8 @@ Result<FtsDictionaryEntry> FtsDictionaryReader::seek(std::string_view term) {
 
 Status FtsDictionaryReader::verify() {
   IndexPage page;
-  for (size_t level = 1; level < levels_.size(); ++level) {
-    for (uint64_t i = 0; i < levels_[level].count; ++i) {
-      auto upper = fence(level, i, &page);
-      if (!upper) {
-        return upper.error();
-      }
-      auto leaf = record(i * levels_[level].stride, &page);
-      if (!leaf) {
-        return leaf.error();
-      }
-      if (upper->first != leaf->first || upper->count != leaf->count ||
-          upper->bytes.offset != leaf->bytes.offset ||
-          upper->bytes.length != leaf->bytes.length ||
-          upper->metadata_bytes != leaf->metadata_bytes) {
-        return Corrupt();
-      }
-    }
-  }
-  format::DictionaryFingerprint fingerprint;
-  std::optional<FtsDictionaryEntry> previous;
+  std::string previous;
+  bool have_previous = false;
   uint64_t ordinal = 0, end = 0;
   for (uint64_t i = 0; i < blocks_; ++i) {
     auto found = record(i, &page);
@@ -961,9 +617,7 @@ Status FtsDictionaryReader::verify() {
     if (!decoded) {
       return decoded.error();
     }
-    const uint64_t start =
-        decoded->oversized ? decoded->oversized->offset : found->bytes.offset;
-    if (found->first != ordinal || start != end) {
+    if (found->first != ordinal || found->bytes.offset != end) {
       return Corrupt();
     }
     end = found->bytes.offset + found->bytes.length + found->metadata_bytes;
@@ -976,42 +630,16 @@ Status FtsDictionaryReader::verify() {
       if (!current) {
         return current.error();
       }
-      if (previous) {
-        auto compared = compare(*previous, *current);
-        if (!compared) {
-          return compared.error();
-        }
-        if (*compared >= 0) {
-          return Corrupt();
-        }
+      if (have_previous &&
+          format::CompareTerms(previous, current->term_) >= 0) {
+        return Corrupt();
       }
-      auto status = fingerprint.begin_term(current->term_size());
-      if (!status.ok()) {
-        return status;
-      }
-      for (uint64_t offset = 0; offset < current->term_size();) {
-        const auto n = static_cast<size_t>(
-            std::min<uint64_t>(kChunk, current->term_size() - offset));
-        auto bytes = current->read_term(offset, n);
-        if (!bytes) {
-          return bytes.error();
-        }
-        status = fingerprint.append_term_bytes(*bytes);
-        if (!status.ok()) {
-          return status;
-        }
-        offset += n;
-      }
-      previous = std::move(*current);
+      previous = current->term_;
+      have_previous = true;
       ++ordinal;
     }
   }
-  auto digest = fingerprint.finish();
-  if (!digest) {
-    return digest.error();
-  }
-  if (ordinal != count_ || end != terms_->length ||
-      *digest != container_->metadata().fields[field_].dictionary_fingerprint) {
+  if (ordinal != count_ || end != terms_->length) {
     return Corrupt();
   }
   return Status::OK();

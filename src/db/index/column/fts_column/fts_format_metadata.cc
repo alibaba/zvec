@@ -29,7 +29,7 @@ constexpr uint32_t kFieldRecord = 2;
 constexpr uint32_t kSectionRecord = 3;
 constexpr uint32_t kDocumentDomainRecord = 4;
 constexpr uint32_t kRequiredRecord = 1;
-constexpr uint32_t kDictionaryEncoding = 2;
+constexpr uint32_t kDictionaryEncoding = 3;
 // Posting gaps, position deltas and directories, document lengths, and skips.
 constexpr std::array<uint32_t, 4> kFieldCodecs{2, 4, 2, 2};
 
@@ -37,7 +37,7 @@ constexpr std::array<uint32_t, 4> kFieldCodecs{2, 4, 2, 2};
 // separately, with their u64 length prefixes already in the fixed records.
 constexpr size_t kBaseBytes = kHeaderSize + 16 + 60 + sizeof(Digest);
 constexpr size_t kRunDomainBytes = 16 + 8;
-constexpr size_t kFieldRecordBytes = 16 + 236;
+constexpr size_t kFieldRecordBytes = 16 + 200;
 constexpr size_t kSectionRecordBytes = 16 + 24;
 
 bool Charge(size_t bytes, size_t *remaining) {
@@ -266,8 +266,6 @@ Result<std::string> EncodeMetadata(const Metadata &meta, size_t budget) {
     AppendU64(field.term_count, &payload);
     AppendU32(1, &payload);  // unsigned-byte term order
     AppendU32(kDictionaryEncoding, &payload);
-    AppendU32(1, &payload);  // SHA-256
-    PutArray(field.dictionary_fingerprint, &payload);
     PutString(field.analysis_identity, &payload);
     for (const auto codec : kFieldCodecs) {
       AppendU32(codec, &payload);
@@ -403,11 +401,9 @@ Result<Metadata> DecodeMetadata(std::string_view bytes, size_t budget) {
       field.term_count = record.u64();
       const auto order = record.u32();
       const auto encoding = record.u32();
-      const auto fingerprint = record.u32();
-      GetArray(&record, &field.dictionary_fingerprint);
       field.analysis_identity = GetString(&record);
-      bool supported = statistics == 1 && order == 1 &&
-                       encoding == kDictionaryEncoding && fingerprint == 1;
+      bool supported =
+          statistics == 1 && order == 1 && encoding == kDictionaryEncoding;
       for (const auto codec : kFieldCodecs) {
         supported = record.u32() == codec && supported;
       }

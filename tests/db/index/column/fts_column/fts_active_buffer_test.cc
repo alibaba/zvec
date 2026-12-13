@@ -476,7 +476,7 @@ TEST(ActiveBufferTest, CancellationAndAtomicMultifieldApply) {
   for (auto key : {"a", "b"}) {
     auto head = (*terms)->next();
     ASSERT_TRUE(head && *head);
-    EXPECT_EQ(*(**head).bytes(0, 1), key);
+    EXPECT_EQ((**head).key, key);
   }
   EXPECT_FALSE(*(*terms)->next());
 }
@@ -580,7 +580,7 @@ TEST(ActiveBufferTest, PostingBatchesCrossWritingPartsAndRetainCursorPosition) {
   EXPECT_EQ(*(*cursor)->advance(0), UINT32_MAX);
 }
 
-TEST(ActiveBufferTest, SpilledDocumentUsesExternalSortAndPreservesPositions) {
+TEST(ActiveBufferTest, SpilledDocumentPreservesOrderAndPositions) {
   const std::string path{"fts_active_spill.fixture"};
   ASSERT_TRUE(FileHelper::CreateDirectory(path));
   AILEGO_DEFER([&] { FileHelper::RemoveDirectory(path); });
@@ -589,9 +589,7 @@ TEST(ActiveBufferTest, SpilledDocumentUsesExternalSortAndPreservesPositions) {
   auto schema =
       std::make_shared<FieldSchema>("body", DataType::STRING, true, params);
   std::string input;
-  const std::string prefix(4800, 'x');
-  // Long equal prefixes cross the comparison window. A small sort buffer
-  // forces multiple passes over fixed-size records interleaved by position.
+  const std::string prefix(kMaxTokenBytes - 1, 'x');
   for (int i = 0; i < 3000; ++i) {
     input += i == 5 || i == 1023 ? prefix + "z "
              : i == 6            ? prefix + "y "
@@ -611,7 +609,7 @@ TEST(ActiveBufferTest, SpilledDocumentUsesExternalSortAndPreservesPositions) {
        {std::string("a"), std::string("b"), prefix + "y", prefix + "z"}) {
     auto term = (*terms)->next();
     ASSERT_TRUE(term && *term);
-    EXPECT_EQ(*(**term).bytes(0, expected.size()), expected);
+    EXPECT_EQ((**term).key, expected);
     if (expected == prefix + "z") {
       auto pos = (**term).reader->positions(0);
       ASSERT_TRUE(pos);
@@ -727,9 +725,14 @@ TEST(ActiveBufferTest, DirectRunIsOnlyVisibleAfterWholeDocumentApply) {
   for (size_t i = 0; i < 500; ++i) {
     input += "term_" + std::to_string(i) + " ";
   }
-  // This key alone exceeds both active and prepare memory. The direct run
-  // feeds its dictionary in windows and remains invisible until apply.
-  input.append((4u << 20) + 1, 'x');
+  // Exceed active_bytes with a max-length token so the document takes the
+  // direct-run path and remains invisible until apply.
+  input.append(kMaxTokenBytes, 'x');
+  EXPECT_EQ(StatusCode::INVALID_ARGUMENT,
+            (*writer)
+                ->prepare({std::string(kMaxTokenBytes + 1, 'x')})
+                .error()
+                .code());
   {
     auto pending = (*writer)->prepare({input});
     ASSERT_TRUE(pending) << pending.error().message();

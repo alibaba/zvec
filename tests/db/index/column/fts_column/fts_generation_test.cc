@@ -892,9 +892,7 @@ TEST_F(FtsGenerationTest, LegacySourceExportsExactLengthsPresenceAndTerms) {
     ASSERT_TRUE(terms.has_value());
     auto first = (*terms)->next();
     ASSERT_TRUE(first && first->has_value());
-    auto bytes = (**first).bytes(0, 5);
-    ASSERT_TRUE(bytes.has_value());
-    EXPECT_EQ("alpha", *bytes);
+    EXPECT_EQ("alpha", (**first).key);
     EXPECT_EQ(1, (**first).reader->df());
     auto postings = (**first).reader->postings();
     ASSERT_TRUE(postings.has_value());
@@ -910,15 +908,13 @@ TEST_F(FtsGenerationTest, LegacySourceExportsExactLengthsPresenceAndTerms) {
     auto position = (*positions)->next();
     ASSERT_TRUE(position && position->has_value());
     EXPECT_EQ(0, **position);
-    auto retained_key = std::move((**first).bytes);
+    auto retained_key = std::move((**first).key);
     first->reset();
     positions->reset();
     postings->reset();
     auto second = (*terms)->next();
     ASSERT_TRUE(second && second->has_value());
-    auto beta = (**second).bytes(0, 4);
-    ASSERT_TRUE(beta.has_value());
-    EXPECT_EQ("beta", *beta);
+    EXPECT_EQ("beta", (**second).key);
     EXPECT_EQ(2, (**second).reader->df());
     auto end = (*terms)->next();
     ASSERT_TRUE(end.has_value());
@@ -926,9 +922,7 @@ TEST_F(FtsGenerationTest, LegacySourceExportsExactLengthsPresenceAndTerms) {
     second->reset();
     terms->reset();
     input->reset();
-    auto tail = retained_key(1, 4);
-    ASSERT_TRUE(tail) << tail.error().message();
-    EXPECT_EQ("lpha", *tail);
+    EXPECT_EQ("lpha", retained_key.substr(1, 4));
   }
 }
 
@@ -999,9 +993,7 @@ TEST_F(FtsGenerationTest, MigratesEmptyAndInterleavedBinaryLegacyTerms) {
       for (const auto &name : {std::string{}, std::string{"a"}, binary}) {
         auto head = (*terms)->next();
         ASSERT_TRUE(head && head->has_value());
-        auto key = (**head).bytes(0, (**head).length);
-        ASSERT_TRUE(key);
-        EXPECT_EQ(name, *key);
+        EXPECT_EQ(name, (**head).key);
         auto postings = (**head).reader->postings();
         ASSERT_TRUE(postings);
         auto check = [&](uint32_t want_row, uint32_t length,

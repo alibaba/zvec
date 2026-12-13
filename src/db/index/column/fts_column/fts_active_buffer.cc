@@ -428,17 +428,8 @@ class ActiveTerms final : public FtsSourceTerms {
     }
     auto *entry = ordered_[index_++];
     FtsSourceTerm term;
-    term.length = entry->key.size();
-    term.inline_key = entry->key;
+    term.key.assign(entry->key);
     term.reader = std::make_shared<ActiveTerm>(data_, entry);
-    term.bytes = [owner = data_, key = entry->key](
-                     uint64_t begin, size_t bytes) -> Result<std::string> {
-      if (!format::ValidRange(begin, bytes, key.size())) {
-        return tl::make_unexpected(
-            Status::InvalidArgument("Invalid active term range"));
-      }
-      return std::string(key.substr(begin, bytes));
-    };
     return std::optional<FtsSourceTerm>{std::move(term)};
   }
 
@@ -498,19 +489,7 @@ class ActiveSource final : public FtsFrozenFieldSource {
     CHECK_RETURN_STATUS_EXPECTED(status);
     for (uint32_t i = 0; i < field_.terms; ++i) {
       const auto *entry = field_.ordered[i];
-      if (entry->key.size() <= format::kDictionaryBlockBytes) {
-        status = (*writer)->begin_term(entry->key);
-      } else {
-        status = (*writer)->begin_term(
-            entry->key.size(),
-            [key = entry->key](uint64_t at, size_t len) -> Result<std::string> {
-              if (!format::ValidRange(at, len, key.size())) {
-                return tl::make_unexpected(
-                    Status::InternalError("Invalid active term slice"));
-              }
-              return std::string(key.substr(at, len));
-            });
-      }
+      status = (*writer)->begin_term(entry->key);
       CHECK_RETURN_STATUS_EXPECTED(status);
       uint32_t df = 0;
       for (auto *posting = entry->head; posting; posting = posting->next) {
@@ -654,6 +633,10 @@ struct PreparedFtsDocument::Impl {
 
 Status PreparedFtsDocument::Impl::add(uint32_t field, std::string_view key,
                                       uint32_t position) {
+  if (key.size() > kMaxTokenBytes) {
+    return Status::InvalidArgument(
+        "FTS token exceeds maximum supported length");
+  }
   auto &arena = data->arena;
   const auto hash = Data::hash_key(field, key);
   uint32_t id = buckets.empty() ? 0 : buckets[hash & (buckets.size() - 1)];

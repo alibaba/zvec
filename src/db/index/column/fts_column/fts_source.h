@@ -40,11 +40,8 @@ uint64_t MeasureLegacyFtsWorkspace(
 // Merge/rewrite-facing seam: no RocksDB keys, encoded posting values, or
 // container sections escape to the reducer. A term pins its source generation.
 struct FtsSourceTerm {
-  uint64_t length{0};
-  FtsTermSource bytes;
+  std::string key;
   FtsReadTerm::Ptr reader;
-  // Valid while bytes retains the key, even if the source cursor advances.
-  std::optional<std::string_view> inline_key{};
 };
 
 class FtsSourceTerms {

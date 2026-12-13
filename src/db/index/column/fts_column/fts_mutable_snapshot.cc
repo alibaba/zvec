@@ -234,18 +234,8 @@ Status WriteTerms(RocksdbContext *context, const rocksdb::ReadOptions &options,
     if (maximum == 0) {
       return Corrupt();
     }
-    // The dictionary iterator stays on this key until end_term has consumed
-    // all its bytes. Requests from the dictionary writer are block-sized.
-    auto status = writer->begin_term(
-        term.size(),
-        [term](uint64_t offset, size_t size) -> Result<std::string> {
-          if (size > format::kDictionaryBlockBytes ||
-              !format::ValidRange(offset, size, term.size())) {
-            return tl::make_unexpected(
-                Status::InvalidArgument("Invalid mutable FTS term range"));
-          }
-          return std::string(term.data() + offset, size);
-        });
+    auto status =
+        writer->begin_term(std::string_view(term.data(), term.size()));
     if (!status.ok()) {
       return WriterStatus(status);
     }

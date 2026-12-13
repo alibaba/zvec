@@ -21,6 +21,7 @@
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/fts_writing_collection.h"
+#include "db/index/column/fts_column/fts_types.h"
 #include "db/index/common/scalar_index_directory.h"
 #include "db/index/segment/segment.h"
 #include "db/index/segment/segment_helper.h"
@@ -528,7 +529,7 @@ TEST_P(FtsSegmentPublicationTest,
   const CollectionOptions options{false, GetParam()};
   auto collection = internal::CreateLegacyFtsCollection(dir, schema, options);
   ASSERT_TRUE(collection) << collection.error().message();
-  const std::string term((1u << 20) + 1, 'z');
+  const std::string term(fts::kMaxTokenBytes, 'z');
   std::vector<Doc> docs;
   for (size_t n = 0; n <= 1000; ++n) {
     Doc doc;
@@ -701,7 +702,7 @@ TEST_F(FtsLegacyFieldMergeTest, FirstOptimizeMergesPeaksInDifferentFields) {
   ASSERT_TRUE(collection) << collection.error().message();
   ASSERT_TRUE((*collection)->close().ok());
   collection->reset();
-  constexpr size_t term_bytes = 32u << 20;
+  constexpr size_t term_bytes = fts::kMaxTokenBytes;
   {
     auto versions = VersionManager::Recovery(path);
     ASSERT_TRUE(versions) << versions.error().message();

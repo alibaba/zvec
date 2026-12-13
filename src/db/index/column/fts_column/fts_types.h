@@ -23,8 +23,8 @@
 
 namespace zvec::fts {
 
-// The writing analyzer and spill records address tokens with uint32 lengths.
-inline constexpr uint32_t kMaxTokenBytes = UINT32_MAX;
+// Cap single tokens so every term fits inside one 4 KiB dictionary block.
+inline constexpr uint32_t kMaxTokenBytes = 4000;
 inline constexpr size_t kMaxQueryTerms = 1024;
 
 /*! Single document in FTS query results.

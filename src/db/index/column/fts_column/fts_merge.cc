@@ -22,32 +22,6 @@ Status Corrupt() {
   return Status::InternalError("Inconsistent FTS merge source");
 }
 
-Result<int> Compare(const FtsSourceTerm &left, const FtsSourceTerm &right) {
-  if (left.inline_key && right.inline_key) {
-    return left.inline_key->compare(*right.inline_key);
-  }
-  const uint64_t common = std::min(left.length, right.length);
-  for (uint64_t offset = 0; offset < common;) {
-    const size_t count = static_cast<size_t>(
-        std::min<uint64_t>(format::kDictionaryBlockBytes, common - offset));
-    auto a = left.bytes(offset, count);
-    auto b = right.bytes(offset, count);
-    if (!a || !b) {
-      return tl::make_unexpected(!a ? a.error() : b.error());
-    }
-    if (a->size() != count || b->size() != count) {
-      return tl::make_unexpected(Corrupt());
-    }
-    const int order = a->compare(*b);
-    if (order != 0) {
-      return order;
-    }
-    offset += count;
-  }
-  return left.length < right.length ? -1
-                                    : (left.length == right.length ? 0 : 1);
-}
-
 struct Input {
   FtsFieldSource::Ptr source;
   uint64_t offset;
@@ -65,7 +39,7 @@ Status Advance(Input *input) {
     return next.error();
   }
   input->head = std::move(*next);
-  if (input->head && (!input->head->reader || !input->head->bytes)) {
+  if (input->head && !input->head->reader) {
     return Corrupt();
   }
   return Status::OK();
@@ -108,7 +82,7 @@ Status CopyPostings(Input &input, const roaring::Roaring &deletions,
       return positions.error();
     }
     if (!*started) {
-      auto status = writer->begin_term(term.length, term.bytes);
+      auto status = writer->begin_term(term.key);
       if (!status.ok()) {
         return status;
       }
@@ -267,11 +241,8 @@ Result<format::FieldMetadata> MergeFtsField(
         minimum = i;
         continue;
       }
-      auto order = Compare(*cursors[i].head, *cursors[minimum].head);
-      if (!order) {
-        return tl::make_unexpected(order.error());
-      }
-      if (*order < 0) {
+      if (format::CompareTerms(cursors[i].head->key,
+                               cursors[minimum].head->key) < 0) {
         minimum = i;
       }
     }
@@ -284,11 +255,8 @@ Result<format::FieldMetadata> MergeFtsField(
       if (!cursors[i].head) {
         continue;
       }
-      auto order = Compare(*cursors[i].head, *cursors[minimum].head);
-      if (!order) {
-        return tl::make_unexpected(order.error());
-      }
-      if (*order == 0) {
+      if (format::CompareTerms(cursors[i].head->key,
+                               cursors[minimum].head->key) == 0) {
         matching.push_back(i);
         status = CopyPostings(cursors[i], deletions, writer->get(), &started,
                               *cursors[minimum].head);

@@ -146,26 +146,6 @@ class Sha256 {
   size_t used_{0};
 };
 
-// Canonical bytes: "ZVEC_FTS_DICTIONARY\0", u32_le(order=1),
-// u32_le(encoding=1), each u64_le(length)+term bytes, u64_le(term_count).
-// Caller supplies terms in unsigned-byte order. Parts may be arbitrarily
-// small, including for oversized terms; no term bytes are retained here.
-class DictionaryFingerprint {
- public:
-  DictionaryFingerprint();
-  Status begin_term(uint64_t length);
-  Status append_term_bytes(std::string_view bytes);
-  Result<Digest> finish() const;
-  uint64_t term_count() const {
-    return terms_;
-  }
-
- private:
-  Sha256 hash_;
-  uint64_t terms_{0};
-  uint64_t remaining_{0};
-};
-
 using Identity = std::array<uint8_t, 16>;
 
 struct FieldMetadata {
@@ -177,7 +157,6 @@ struct FieldMetadata {
   uint64_t total_tokens{0};
   uint64_t dictionary_generation{0};
   uint64_t term_count{0};
-  Digest dictionary_fingerprint{};
   // Persisted tokenizer/filter configuration identity; never re-tokenized.
   std::string analysis_identity;
   Digest scoring_identity{};
@@ -192,9 +171,9 @@ struct SectionMetadata {
 };
 
 constexpr uint64_t kRunLocalDocids = 1;
-// Container v6 changes the document lengths and posting block directories.
-// Earlier development layouts are incompatible.
-constexpr uint32_t kContainerVersion = 6;
+// Container v7 caps token lengths to fit dictionary blocks and uses a flat
+// single-level dictionary index without per-term SHA-256 fingerprinting.
+constexpr uint32_t kContainerVersion = 7;
 
 // Container-local metadata, NOT a collection manifest or commit marker.
 // Sealed fields use parent-segment-local DocIDs, legacy_compatible statistics,
@@ -334,17 +313,14 @@ Result<PostingSkipEnd> DecodePostingSkip(std::string_view bytes, bool wide);
 struct DictionaryBlock {
   uint64_t first_ordinal{0};
   std::vector<std::string> terms;
-  // Exactly one oversized term, stored in the terms section outside ordinary
-  // blocks. This range is streamed for comparison and fingerprinting.
-  std::optional<ByteRange> oversized;
 };
 
 constexpr size_t kDictionaryBlockBytes = 4096;
 constexpr size_t kDictionaryBlockTerms = 64;
 constexpr size_t kDictionaryHeaderBytes = 16;
-// Encoded bytes of one ordinary prefix-compressed entry (term <= 4096 bytes).
+// Encoded bytes of one prefix-compressed entry (term <= kMaxTokenBytes).
 size_t DictionaryEntryBytes(std::string_view previous, std::string_view term);
-// The worst prefix expansion of an ordinary block is also explicitly bounded.
+// The worst prefix expansion of a block is explicitly bounded.
 constexpr size_t kDictionaryDecodeBudget = 64 * 4096;
 int CompareTerms(std::string_view left, std::string_view right);
 Result<std::string> EncodeDictionary(const DictionaryBlock &block);
@@ -353,13 +329,11 @@ Result<DictionaryBlock> DecodeDictionary(
 
 // Select a local ordinal or the first term at least as large as the search key.
 // The whole leaf is validated, even after a match. An index equal to count
-// means the search key follows this leaf. External keys are compared by the
-// caller using bounded reads.
+// means the search key follows this leaf.
 using DictionaryTarget = std::variant<size_t, std::string_view>;
 struct DictionarySelection {
   uint64_t first_ordinal{0};
   size_t count{0}, index{0};
-  std::optional<ByteRange> oversized;
   std::string term;
 };
 Result<DictionarySelection> SelectDictionaryTerm(std::string_view bytes,

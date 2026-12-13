@@ -371,22 +371,9 @@ TEST_F(FtsFieldTest, WritingRunsJoinDocIdsPositionsAndStatistics) {
   }
 }
 
-TEST_F(FtsFieldTest, StreamsOversizedTermWithoutMaterializingItsKey) {
-  const uint64_t length = 2 * 1024 * 1024 + 17;
-  size_t largest_request = 0;
-  auto term = [&](uint64_t offset, size_t count) -> Result<std::string> {
-    largest_request = std::max(largest_request, count);
-    if (count > format::kDictionaryBlockBytes || offset > length ||
-        count > length - offset) {
-      return tl::make_unexpected(
-          Status::InvalidArgument("Unbounded term read"));
-    }
-    std::string bytes(count, 'q');
-    if (count != 0 && offset + count == length) {
-      bytes.back() = 'z';
-    }
-    return bytes;
-  };
+TEST_F(FtsFieldTest, MaxLengthTermRoundTripsAndRejectsOversizedTerms) {
+  std::string max_term(kMaxTokenBytes, 'q');
+  max_term.back() = 'z';
   auto dumper = core::IndexFactory::CreateDumper("FileDumper");
   ASSERT_EQ(0, dumper->create(path_));
   auto container = FtsContainerWriter::Create(dumper, 4096, workspace_);
@@ -400,19 +387,11 @@ TEST_F(FtsFieldTest, StreamsOversizedTermWithoutMaterializingItsKey) {
   ASSERT_TRUE(writer);
   ASSERT_TRUE((*writer)->add_document(0, true, 1).ok());
   ASSERT_TRUE((*writer)->finish_documents().ok());
-  auto status = (*writer)->begin_term(length, term);
-  ASSERT_TRUE(status.ok()) << status.message();
-  bool emitted = false;
-  ASSERT_TRUE((*writer)
-                  ->add_posting(0, 1,
-                                [&]() -> Result<std::optional<uint32_t>> {
-                                  if (emitted) {
-                                    return std::optional<uint32_t>{};
-                                  }
-                                  emitted = true;
-                                  return std::optional<uint32_t>{3};
-                                })
-                  .ok());
+  EXPECT_EQ(StatusCode::INVALID_ARGUMENT,
+            (*writer)->begin_term(std::string(kMaxTokenBytes + 1, 'q')).code());
+  ASSERT_TRUE((*writer)->begin_term(max_term).ok());
+  const uint32_t pos = 3;
+  ASSERT_TRUE((*writer)->add_posting(0, &pos, 1).ok());
   ASSERT_TRUE((*writer)->end_term().ok());
   auto field = (*writer)->finish(container->get(), 0);
   ASSERT_TRUE(field);
@@ -430,8 +409,6 @@ TEST_F(FtsFieldTest, StreamsOversizedTermWithoutMaterializingItsKey) {
     ASSERT_TRUE((*reader)->verify(workspace_).ok());
     auto source = OpenCustomFtsFieldSource(*reader);
     ASSERT_TRUE(source.has_value()) << source.error().message();
-    // The reducer compares and rewrites this same oversized key from two
-    // sources, then purges the first row without materializing the key.
     const auto merged_path = path_ + (mmap ? ".merge-mmap" : ".merge-buffer");
     {
       auto merged_dumper = core::IndexFactory::CreateDumper("FileDumper");
@@ -455,56 +432,14 @@ TEST_F(FtsFieldTest, StreamsOversizedTermWithoutMaterializingItsKey) {
       ASSERT_TRUE((*merged_reader)->verify(workspace_).ok());
       auto merged_term = (*merged_reader)->term_at(0);
       ASSERT_TRUE(merged_term.has_value());
-      EXPECT_EQ(length, merged_term->term_size());
+      EXPECT_EQ(max_term, merged_term->term());
       EXPECT_EQ(1, (*merged_reader)->metadata().scoring_document_count);
-      auto merged_postings = (*merged_reader)->postings(*merged_term);
-      ASSERT_TRUE(merged_postings.has_value());
-      auto merged_doc = (*merged_postings)->next();
-      ASSERT_TRUE(merged_doc && merged_doc->has_value());
-      EXPECT_EQ(0, (**merged_doc).doc);
-      EXPECT_EQ(1, (**merged_doc).tf);
-      auto merged_positions = (*merged_postings)->positions();
-      ASSERT_TRUE(merged_positions.has_value());
-      auto merged_position = (*merged_positions)->next();
-      ASSERT_TRUE(merged_position && merged_position->has_value());
-      EXPECT_EQ(3, **merged_position);
-      merged_positions->reset();
-      merged_postings->reset();
-      merged_reader->reset();
-      merged_file->reset();
     }
     EXPECT_EQ(0, std::remove(merged_path.c_str()));
-    EXPECT_EQ(1, (*source)->statistics().rows);
-    auto source_terms = (*source)->terms();
-    ASSERT_TRUE(source_terms.has_value());
-    auto source_term = (*source_terms)->next();
-    ASSERT_TRUE(source_term && source_term->has_value());
-    EXPECT_EQ(length, (**source_term).length);
-    auto last = (**source_term).bytes(length - 1, 1);
-    ASSERT_TRUE(last.has_value());
-    EXPECT_EQ("z", *last);
-    auto postings = (**source_term).reader->postings();
-    ASSERT_TRUE(postings.has_value());
-    auto doc = (*postings)->next();
-    ASSERT_TRUE(doc.has_value());
-    EXPECT_EQ(0, *doc);
     auto entry = (*reader)->term_at(0);
     ASSERT_TRUE(entry);
-    EXPECT_EQ(length, entry->term_size());
-    for (uint64_t offset = 0; offset < length;) {
-      const size_t count = std::min<uint64_t>(4096, length - offset);
-      auto bytes = entry->read_term(offset, count);
-      ASSERT_TRUE(bytes);
-      std::string expected(count, 'q');
-      if (offset + count == length) {
-        expected.back() = 'z';
-      }
-      EXPECT_EQ(expected, *bytes);
-      offset += count;
-    }
+    EXPECT_EQ(max_term, entry->term());
   }
-  EXPECT_GT(largest_request, 0);
-  EXPECT_LE(largest_request, format::kDictionaryBlockBytes);
 }
 
 TEST_F(FtsFieldTest,

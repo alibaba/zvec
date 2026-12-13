@@ -118,26 +118,16 @@ size_t DictionaryEntryBytes(std::string_view previous, std::string_view term) {
 }
 
 Result<std::string> EncodeDictionary(const DictionaryBlock &block) {
-  const size_t count = block.oversized ? 1 : block.terms.size();
+  const size_t count = block.terms.size();
   if (count == 0 || count > kDictionaryBlockTerms ||
-      count > UINT64_MAX - block.first_ordinal ||
-      (block.oversized && !block.terms.empty())) {
+      count > UINT64_MAX - block.first_ordinal) {
     return tl::make_unexpected(
         Status::InvalidArgument("Invalid FTS dictionary block"));
   }
   std::string out;
   AppendU64(block.first_ordinal, &out);
   AppendU32(static_cast<uint32_t>(count), &out);
-  AppendU32(block.oversized ? 1 : 0, &out);
-  if (block.oversized) {
-    if (block.oversized->length == 0 || !ValidReference(*block.oversized)) {
-      return tl::make_unexpected(
-          Status::InvalidArgument("Invalid oversized FTS term"));
-    }
-    AppendU64(block.oversized->offset, &out);
-    AppendU64(block.oversized->length, &out);
-    return out;
-  }
+  AppendU32(0, &out);
   std::string_view previous;
   bool first = true;
   for (const auto &term : block.terms) {
@@ -166,12 +156,11 @@ Result<std::string> EncodeDictionary(const DictionaryBlock &block) {
 
 namespace {
 
-// Reuse one ordinary term's storage. The encoded prefix is identical in the
-// old and new keys, so ordering depends only on the two remaining suffixes.
+// Reuse one term's storage. The encoded prefix is identical in the old and new
+// keys, so ordering depends only on the two remaining suffixes.
 template <typename Visitor>
 Status VisitDictionary(std::string_view bytes, size_t budget, uint64_t *first,
-                       size_t *count, std::optional<ByteRange> *oversized,
-                       Visitor visit) {
+                       size_t *count, Visitor visit) {
   if (bytes.size() > kDictionaryBlockBytes) {
     return Corrupt();
   }
@@ -182,15 +171,6 @@ Status VisitDictionary(std::string_view bytes, size_t budget, uint64_t *first,
   if (!decoder.ok() || *count == 0 || *count > kDictionaryBlockTerms ||
       *count > UINT64_MAX - *first) {
     return Corrupt();
-  }
-  if (flags == 1) {
-    const ByteRange range{decoder.u64(), decoder.u64()};
-    if (*count != 1 || range.length == 0 || !ValidReference(range) ||
-        !decoder.done()) {
-      return Corrupt();
-    }
-    *oversized = range;
-    return Status::OK();
   }
   if (flags != 0) {
     return Status::NotSupported("Unknown FTS dictionary flags");
@@ -230,7 +210,7 @@ Result<DictionaryBlock> DecodeDictionary(std::string_view bytes,
   size_t count = 0;
   const auto status =
       VisitDictionary(bytes, budget, &block.first_ordinal, &count,
-                      &block.oversized, [&](size_t i, std::string_view key) {
+                      [&](size_t i, std::string_view key) {
                         if (i == 0) {
                           block.terms.reserve(count);
                         }
@@ -250,7 +230,7 @@ Result<DictionarySelection> SelectDictionaryTerm(std::string_view bytes,
   result.index = SIZE_MAX;
   const auto status = VisitDictionary(
       bytes, kDictionaryDecodeBudget, &result.first_ordinal, &result.count,
-      &result.oversized, [&](size_t i, std::string_view key) {
+      [&](size_t i, std::string_view key) {
         if (result.index == SIZE_MAX &&
             (i == index || (lower && CompareTerms(key, *lower) >= 0))) {
           result.index = i;
@@ -260,9 +240,7 @@ Result<DictionarySelection> SelectDictionaryTerm(std::string_view bytes,
   if (!status.ok()) {
     return tl::make_unexpected(status);
   }
-  if (result.oversized && (lower || index == 0)) {
-    result.index = 0;
-  } else if (result.index == SIZE_MAX) {
+  if (result.index == SIZE_MAX) {
     result.index = result.count;
   }
   return result;

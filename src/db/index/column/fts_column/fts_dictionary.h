@@ -14,27 +14,19 @@
 
 #pragma once
 
-#include <functional>
+#include <atomic>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
 #include "fts_container.h"
 
 namespace zvec::fts {
 
 class FtsSpool;
 
-// Immutable random-access term bytes. Requests are at most one dictionary
-// block; the source must return exactly the requested number of bytes.
-using FtsTermSource =
-    std::function<Result<std::string>(uint64_t offset, size_t length)>;
-
-struct FtsDictionarySummary {
-  uint64_t term_count{0};
-  format::Digest fingerprint{};
-};
-
-// Streams sorted terms and already-computed metadata into two temporary
-// sections, then copies them into the private container. Workspace is bounded
-// by one dictionary block, independent of term count and oversized term size.
-// Input views remain caller-owned and need only survive add().
+// Streams sorted terms (<= kMaxTokenBytes) and metadata into two temporary
+// sections, then copies them into the container.
 class FtsDictionaryWriter {
  public:
   static Result<std::unique_ptr<FtsDictionaryWriter>> Create(
@@ -43,24 +35,19 @@ class FtsDictionaryWriter {
   FtsDictionaryWriter(const FtsDictionaryWriter &) = delete;
   FtsDictionaryWriter &operator=(const FtsDictionaryWriter &) = delete;
   Status add(std::string_view term, const format::TermMetadata &metadata);
-  Status add(uint64_t length, const FtsTermSource &source,
-             const format::TermMetadata &metadata);
-  Result<FtsDictionarySummary> finish(FtsContainerWriter *container,
-                                      uint32_t field_ordinal);
+  Result<uint64_t> finish(FtsContainerWriter *container,
+                          uint32_t field_ordinal);
 
  private:
   FtsDictionaryWriter();
   void append_metadata(std::string_view encoded);
   Status flush_block();
   Status write_block(const format::DictionaryBlock &block);
-  Result<int> compare_previous(std::string_view term);
   std::unique_ptr<FtsSpool> terms_, index_;
   std::string metadata_ends_, metadata_values_;
   format::DictionaryBlock pending_;
   size_t pending_bytes_{format::kDictionaryHeaderBytes};
   std::string previous_;
-  std::optional<format::ByteRange> previous_large_;
-  format::DictionaryFingerprint fingerprint_;
   uint64_t blocks_{0};
   uint64_t count_{0};
   bool finished_{false};
@@ -69,29 +56,18 @@ class FtsDictionaryWriter {
 
 class FtsDictionaryReader;
 
-// Carries ordinal identity, metadata, and the owning file generation. Ordinary
-// terms occupy at most 4 KiB; oversized terms are never materialized here.
+// Carries ordinal identity, inline term bytes, metadata, and file ownership.
 class FtsDictionaryEntry {
  public:
   uint64_t ordinal() const {
     return ordinal_;
   }
-  uint64_t term_size() const {
-    return external_ ? external_->length : term_.size();
-  }
-  // The view is valid for the lifetime of this entry.
-  std::optional<std::string_view> inline_term() const {
-    if (external_) {
-      return std::nullopt;
-    }
+  std::string_view term() const {
     return term_;
   }
   const format::TermMetadata &metadata() const {
     return metadata_;
   }
-  // Each request is bounded by kDictionaryBlockBytes, including oversized
-  // terms. A caller streams successive ranges for export/fingerprinting.
-  Result<std::string> read_term(uint64_t offset, size_t length) const;
 
  private:
   friend class FtsDictionaryReader;
@@ -99,14 +75,11 @@ class FtsDictionaryEntry {
   std::shared_ptr<FtsDictionaryReader> owner_;
   uint64_t ordinal_{0};
   std::string term_;
-  std::optional<format::ByteRange> external_;
   format::TermMetadata metadata_;
 };
 
-// Immutable paged ordinal/sparse directory. Query readers can retain
-// sampled fence prefixes, charged to the pool; full blocks are read on demand.
-// EOF and absent terms return NOT_FOUND; corruption, I/O and budget errors
-// stay distinguishable.
+// Immutable paged dictionary backed by a flat array of 32-byte block records.
+// Query readers cache sampled 8-byte fence prefixes to minimize block reads.
 class FtsDictionaryReader
     : public std::enable_shared_from_this<FtsDictionaryReader> {
   struct IndexPage {
@@ -120,8 +93,6 @@ class FtsDictionaryReader
   static Result<Pointer> Open(FtsContainerReader::Pointer container,
                               uint32_t field_ordinal);
   Result<FtsDictionaryEntry> at(uint64_t ordinal);
-  // A merge scans the leaf directory in order. Retain one decoded leaf and
-  // its contiguous metadata range across terms, including oversized entries.
   class Scan {
    private:
     friend class FtsDictionaryReader;
@@ -134,39 +105,24 @@ class FtsDictionaryReader
   Result<std::optional<FtsDictionaryEntry>> next(Scan *scan);
   Result<FtsDictionaryEntry> seek(std::string_view term);
   Result<FtsDictionaryEntry> seek_ge(std::string_view term);
-  // Streamed publication validation: ordering, directory coverage, row/range
-  // references, TermMeta and canonical fingerprint. Does not decode postings.
   Status verify();
 
  private:
   friend class FtsDictionaryEntry;
   struct Record;
-  struct Level {
-    uint64_t offset;
-    uint64_t count;
-    uint64_t stride;
-  };
   FtsDictionaryReader() = default;
   Result<Record> record(uint64_t block, IndexPage *page);
-  Result<Record> fence(size_t level, uint64_t index, IndexPage *page);
-  Result<int> compare_fence(size_t level, uint64_t index, IndexPage *page,
+  Result<int> compare_fence(uint64_t block, IndexPage *page,
                             std::string_view term, uint64_t prefix);
-  Result<Record> read_record(uint64_t location, uint64_t block,
-                             IndexPage *page);
-  bool valid_leaf(const Record &record, uint64_t first, size_t count,
-                  const std::optional<format::ByteRange> &external) const;
   Result<format::DictionaryBlock> block(const Record &record);
-  Result<FtsDictionaryEntry> entry(const format::DictionaryBlock &block,
-                                   size_t index, std::string_view metadata);
   Result<FtsReadRange> metadata_block(const Record &record);
   Result<std::optional<FtsDictionaryEntry>> select(
       const Record &record, format::DictionaryTarget target,
       bool with_metadata);
+  Result<FtsDictionaryEntry> entry(const format::DictionaryBlock &block,
+                                   size_t index, std::string_view metadata);
   Result<format::TermMetadata> decode_metadata(size_t index, size_t count,
                                                std::string_view bytes) const;
-  Result<int> compare(const FtsDictionaryEntry &entry, std::string_view term);
-  Result<int> compare(const FtsDictionaryEntry &left,
-                      const FtsDictionaryEntry &right);
   Status validate_metadata(const format::TermMetadata &metadata) const;
 
   FtsContainerReader::Pointer container_;
@@ -174,8 +130,6 @@ class FtsDictionaryReader
   std::array<uint64_t, 4> posting_section_lengths_{};
   uint32_t field_{0};
   uint64_t blocks_{0};
-  uint64_t index_records_{0};
-  std::vector<Level> levels_;
   uint64_t count_{0};
   std::unique_ptr<std::atomic<uint64_t>[]> fence_prefixes_;
   size_t fence_bytes_{0};

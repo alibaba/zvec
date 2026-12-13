@@ -92,25 +92,6 @@ TEST(FtsFormatTest, RejectsOverflowTruncationAndNoncanonicalVarints) {
   EXPECT_TRUE(ValidRange(7, 0, 7));
 }
 
-TEST(FtsFormatTest, DictionaryFingerprintHasFramingAndStreamsLongTerms) {
-  DictionaryFingerprint fingerprint;
-  ASSERT_TRUE(fingerprint.begin_term(3).ok());
-  ASSERT_TRUE(fingerprint.append_term_bytes(std::string_view("a\0", 2)).ok());
-  EXPECT_FALSE(fingerprint.finish().has_value());
-  EXPECT_FALSE(fingerprint.begin_term(1).ok());
-  EXPECT_FALSE(fingerprint.append_term_bytes("too long").ok());
-  ASSERT_TRUE(fingerprint.append_term_bytes("b").ok());
-  ASSERT_TRUE(fingerprint.begin_term(1).ok());
-  ASSERT_TRUE(fingerprint.append_term_bytes("z").ok());
-  ASSERT_TRUE(fingerprint.begin_term(1).ok());
-  ASSERT_TRUE(fingerprint.append_term_bytes("\xff").ok());
-  ASSERT_TRUE(fingerprint.finish().has_value());
-  EXPECT_EQ(fingerprint.term_count(), 3u);
-  // Digest is frozen from Python hashlib over the specified canonical input.
-  EXPECT_EQ(Hex(*fingerprint.finish()),
-            "27e7b548f2867acf99200263228b67724e0fa903d0a061ca04c7deb6484e657c");
-}
-
 TEST(FtsFormatTest, MetadataPreservesIdentityStatisticsAndOptionalExtensions) {
   Metadata meta;
   meta.base_id[0] = 1;
@@ -255,7 +236,7 @@ TEST(FtsFormatTest, RunDomainHasRequiredFeatureMappingAndRecord) {
       golden.update(std::string_view(*encoded).substr(0, encoded->size() - 32))
           .ok());
   EXPECT_EQ(Hex(golden.digest()),
-            "18e5f76213d1cad8a3900664df285198a46e7fde819d9c942ba4442661dce1c5");
+            "41ed5041b9d42d36cc84342d421797f523c3998741eb8f34878f33e0c2d53d37");
 
   auto rehash = [](std::string bytes) {
     Sha256 hash;
@@ -268,7 +249,7 @@ TEST(FtsFormatTest, RunDomainHasRequiredFeatureMappingAndRecord) {
   auto old_header = body;
   // These development layouts have different checksums, posting codecs or
   // term/position directories. Never interpret them as the current format.
-  for (char old_version : {1, 2, 3, 4, 5}) {
+  for (char old_version : {1, 2, 3, 4, 5, 6}) {
     old_header[8] = old_header[32] = old_version;
     EXPECT_EQ(DecodeMetadata(rehash(old_header)).error().code(),
               StatusCode::NOT_SUPPORTED);
@@ -481,20 +462,16 @@ TEST(FtsFormatTest, DictionarySelectionValidatesKeysAfterAnEarlyMatch) {
   EXPECT_FALSE(SelectDictionaryTerm(*bytes, std::string_view{}));
 }
 
-TEST(FtsFormatTest, OversizedTermUsesExplicitRangeIncludingOffsetZero) {
+TEST(FtsFormatTest, DictionaryBlockRejectsOversizedTermsAndUnknownFlags) {
   DictionaryBlock block;
   block.first_ordinal = 70000;
-  block.oversized = ByteRange{0, 100000};
+  block.terms = {std::string(kDictionaryBlockBytes + 1, 'a')};
+  EXPECT_FALSE(EncodeDictionary(block));
+  block.terms = {"ok"};
   auto bytes = EncodeDictionary(block);
   ASSERT_TRUE(bytes);
-  auto decoded = DecodeDictionary(*bytes);
-  ASSERT_TRUE(decoded);
-  ASSERT_TRUE(decoded->oversized.has_value());
-  EXPECT_EQ(decoded->oversized->offset, 0u);
-  EXPECT_EQ(decoded->oversized->length, 100000u);
-  EXPECT_TRUE(decoded->terms.empty());
-  block.oversized = ByteRange{UINT64_MAX, 2};
-  EXPECT_FALSE(EncodeDictionary(block));
+  (*bytes)[12] = 1;  // Unknown/legacy oversized flag must be rejected.
+  EXPECT_EQ(DecodeDictionary(*bytes).error().code(), StatusCode::NOT_SUPPORTED);
 }
 
 TEST(FtsFormatTest, SingletonMetadataTagsPreserveDocTfAndPositionZero) {
@@ -628,7 +605,7 @@ TEST(FtsFormatTest, MetadataAndFullBlockGoldenBytes) {
   std::copy(encoded->end() - 32, encoded->end(), checksum.begin());
   // Independently generated with Python struct.pack and hashlib.
   EXPECT_EQ(Hex(checksum),
-            "cf1648dc89f6af4723de763a58312aa273a733fab1a5908e156bf9171940a576");
+            "3aed23c503ded002ddc57bb5389c2eba4cb570080eafcb0eeb71faec37f87455");
 
   PostingBlock block;
   block.count = 128;

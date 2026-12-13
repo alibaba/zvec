@@ -33,6 +33,7 @@
 #include "db/fts_writing_collection.h"
 #include "db/index/column/fts_column/fts_encoder_pool.h"
 #include "db/index/column/fts_column/fts_file_lifetime.h"
+#include "db/index/column/fts_column/fts_types.h"
 #include "db/index/common/version_manager.h"
 #include "db/index/storage/wal/wal_file.h"
 #include "zvec/db/collection.h"
@@ -248,7 +249,7 @@ TEST_F(FtsQueryTest, LowercasesLongWordsBeforeAndAfterFlush) {
   auto collection = Collection::CreateAndOpen(kTestPath, schema, {});
   ASSERT_TRUE(collection) << collection.error().message();
   std::vector<Doc> docs;
-  const std::array<size_t, 3> sizes{64u << 10, 128u << 10, 1u << 20};
+  const std::array<size_t, 3> sizes{512u, 2000u, fts::kMaxTokenBytes};
   for (size_t size : sizes) {
     Doc doc;
     doc.set_pk(std::to_string(size));
@@ -290,7 +291,7 @@ TEST_F(FtsQueryTest, MatchStringFindsLongTokenBeforeAndAfterSeal) {
                       "body", DataType::STRING, false,
                       std::make_shared<FtsIndexParams>("whitespace")))
                   .ok());
-  const std::string key((1u << 20) + 1, 'q');
+  const std::string key(fts::kMaxTokenBytes, 'q');
   Doc doc;
   doc.set_pk("long");
   doc.set("body", key);

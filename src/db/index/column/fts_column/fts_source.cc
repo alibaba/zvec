@@ -564,19 +564,8 @@ Result<std::optional<FtsSourceTerm>> LegacyTerms::next() {
       std::max(workspace_limit_,
                LegacyHeadWorkspace(key.size(), iterator->value().size()));
   FtsSourceTerm term;
-  term.length = key.size();
-  term.inline_key = std::string_view(key.data(), key.size());
+  term.key.assign(key.data(), key.size());
   term.reader = std::move(*reader);
-  term.bytes = [pin = pin_](uint64_t offset,
-                            size_t count) -> Result<std::string> {
-    const auto pinned_key = pin->iterator->key();
-    if (count > format::kDictionaryBlockBytes ||
-        !format::ValidRange(offset, count, pinned_key.size())) {
-      return tl::make_unexpected(
-          Status::InvalidArgument("Invalid legacy FTS term range"));
-    }
-    return std::string(pinned_key.data() + offset, count);
-  };
   return std::optional<FtsSourceTerm>{std::move(term)};
 }
 
@@ -601,12 +590,8 @@ class CustomTerms final : public FtsSourceTerms {
       return tl::make_unexpected(status_ = reader.error());
     }
     FtsSourceTerm term;
-    term.length = key->term_size();
-    term.inline_key = key->inline_term();
+    term.key.assign(key->term());
     term.reader = std::move(*reader);
-    term.bytes = [key = std::move(key)](uint64_t offset, size_t length) {
-      return key->read_term(offset, length);
-    };
     return std::optional<FtsSourceTerm>{std::move(term)};
   }
 

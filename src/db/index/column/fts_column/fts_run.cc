@@ -337,14 +337,10 @@ Result<FtsRun::Ptr> FtsRun::OpenFile(const std::string &path,
         if (!entry) {
           return tl::make_unexpected(entry.error());
         }
-        if (entry->term_size() == 0) {
+        if (entry->term().empty()) {
           return 0;
         }
-        auto byte = entry->read_term(0, 1);
-        if (!byte) {
-          return tl::make_unexpected(byte.error());
-        }
-        return static_cast<uint8_t>(byte->front());
+        return static_cast<uint8_t>(entry->term().front());
       };
       auto first = prefix(0);
       auto last = count == 1 ? first : prefix(count - 1);

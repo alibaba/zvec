@@ -202,9 +202,6 @@ class FtsFieldWriter {
   Status add_document(uint32_t row, bool present, uint32_t length);
   Status finish_documents();
   Status begin_term(std::string_view term);
-  // The callback pins immutable term bytes until end_term(). New-format
-  // merges can copy arbitrarily long terms with bounded requests/workspace.
-  Status begin_term(uint64_t length, FtsTermSource source);
   Status add_posting(uint32_t doc, uint32_t tf,
                      const FtsPositionSource &positions,
                      std::optional<uint32_t> expected_length = std::nullopt);
@@ -257,8 +254,6 @@ class FtsFieldWriter {
   uint32_t overflow8_{0}, overflow16_{0};
   bool documents_finished_{false}, in_term_{false}, finished_{false};
   std::string term_;
-  uint64_t term_size_{0};
-  FtsTermSource term_source_;
   uint64_t df_{0}, tf_{0}, raw_bytes_{0};
   uint32_t last_doc_{0}, first_position_{0};
   RawPosting first_;

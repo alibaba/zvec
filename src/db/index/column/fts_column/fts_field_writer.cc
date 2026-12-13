@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstring>
 #include "fts_field.h"
+#include "fts_types.h"
 
 namespace zvec::fts {
 namespace {
@@ -172,34 +173,11 @@ Status FtsFieldWriter::begin_term(std::string_view term) {
   if (finished_ || !documents_finished_ || in_term_) {
     return Invalid();
   }
-  if (term.size() > 1024 * 1024) {
-    return {StatusCode::RESOURCE_EXHAUSTED,
-            "FTS input term exceeds writer key workspace"};
+  if (term.size() > kMaxTokenBytes) {
+    return Status::InvalidArgument(
+        "FTS input term exceeds maximum supported length");
   }
   term_.assign(term);
-  term_source_ = {};
-  in_term_ = true;
-  df_ = tf_ = 0;
-  raw_bytes_ = 0;
-  first_deferred_ = false;
-  first_ = {};
-  return Status::OK();
-}
-
-Status FtsFieldWriter::begin_term(uint64_t length, FtsTermSource source) {
-  if (!status_.ok()) {
-    return status_;
-  }
-  if (finished_ || !documents_finished_ || in_term_ || !source) {
-    return Invalid();
-  }
-  if (length > INT64_MAX) {
-    return {StatusCode::RESOURCE_EXHAUSTED,
-            "FTS term exceeds platform offset limit"};
-  }
-  term_.clear();
-  term_size_ = length;
-  term_source_ = std::move(source);
   in_term_ = true;
   df_ = tf_ = 0;
   raw_bytes_ = 0;
@@ -502,13 +480,11 @@ Status FtsFieldWriter::end_term() {
       term.skips.length = skips_->size() - term.skips.offset;
     }
   }
-  status_ = term_source_ ? dictionary_->add(term_size_, term_source_, term)
-                         : dictionary_->add(term_, term);
+  status_ = dictionary_->add(term_, term);
   if (status_.ok()) {
     raw_count_ = 0;
     in_term_ = false;
     term_.clear();
-    term_source_ = {};
   }
   return status_;
 }
@@ -581,12 +557,11 @@ Result<format::FieldMetadata> FtsFieldWriter::finish(
   if (!status_.ok()) {
     return tl::make_unexpected(status_);
   }
-  auto dictionary = dictionary_->finish(container, ordinal);
-  if (!dictionary) {
-    return tl::make_unexpected(status_ = dictionary.error());
+  auto term_count = dictionary_->finish(container, ordinal);
+  if (!term_count) {
+    return tl::make_unexpected(status_ = term_count.error());
   }
-  metadata_.term_count = dictionary->term_count;
-  metadata_.dictionary_fingerprint = dictionary->fingerprint;
+  metadata_.term_count = *term_count;
   finished_ = true;
   return metadata_;
 }

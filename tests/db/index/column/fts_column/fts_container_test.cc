@@ -26,6 +26,7 @@
 #include "db/index/column/fts_column/fts_file_lifetime.h"
 #include "db/index/column/fts_column/fts_positions.h"
 #include "db/index/column/fts_column/fts_stream.h"
+#include "db/index/column/fts_column/fts_types.h"
 #include "fts_workspace_test.h"
 
 namespace zvec::fts {
@@ -276,7 +277,7 @@ class FtsContainerTest : public FtsWorkspaceTest {
   }
 
   void write_dictionary(const std::vector<std::string> &terms,
-                        bool wrong_fingerprint = false, uint32_t doc = 0) {
+                        uint32_t doc = 0) {
     auto dumper = core::IndexFactory::CreateDumper("FileDumper");
     ASSERT_EQ(0, dumper->create(path_));
     auto container = FtsContainerWriter::Create(dumper, 4096, workspace_);
@@ -289,8 +290,8 @@ class FtsContainerTest : public FtsWorkspaceTest {
     for (const auto &text : terms) {
       ASSERT_TRUE((*dictionary)->add(text, term).ok());
     }
-    auto summary = (*dictionary)->finish(container->get(), 0);
-    ASSERT_TRUE(summary);
+    auto term_count = (*dictionary)->finish(container->get(), 0);
+    ASSERT_TRUE(term_count);
     EXPECT_FALSE((*dictionary)->add("after.finish", term).ok());
     format::Metadata metadata;
     metadata.base_id[0] = 1;
@@ -302,11 +303,7 @@ class FtsContainerTest : public FtsWorkspaceTest {
     field.name = "text";
     field.present_count = field.scoring_document_count = 1;
     field.total_tokens = terms.size();
-    field.term_count = summary->term_count;
-    field.dictionary_fingerprint = summary->fingerprint;
-    if (wrong_fingerprint) {
-      field.dictionary_fingerprint[0] ^= 1;
-    }
+    field.term_count = *term_count;
     ASSERT_TRUE((*container)->finish(metadata).ok());
   }
 
@@ -953,8 +950,8 @@ TEST_F(FtsContainerTest, DictionarySupportsOrdinalSeekAndBinaryTerms) {
     term.inline_doc = static_cast<uint32_t>(i);
     ASSERT_TRUE((*dictionary)->add(terms[i], term).ok());
   }
-  auto summary = (*dictionary)->finish(container->get(), 0);
-  ASSERT_TRUE(summary);
+  auto term_count = (*dictionary)->finish(container->get(), 0);
+  ASSERT_TRUE(term_count);
   format::Metadata metadata;
   metadata.base_id[0] = 1;
   metadata.row_count = terms.size();
@@ -962,8 +959,7 @@ TEST_F(FtsContainerTest, DictionarySupportsOrdinalSeekAndBinaryTerms) {
   metadata.fields[0].id[0] = 2;
   metadata.fields[0].incarnation[0] = 3;
   metadata.fields[0].name = "text";
-  metadata.fields[0].term_count = summary->term_count;
-  metadata.fields[0].dictionary_fingerprint = summary->fingerprint;
+  metadata.fields[0].term_count = *term_count;
   ASSERT_TRUE((*container)->finish(metadata).ok());
   for (bool mmap : {false, true}) {
     auto opened = FtsContainerReader::Open(path_, mmap);
@@ -979,9 +975,7 @@ TEST_F(FtsContainerTest, DictionarySupportsOrdinalSeekAndBinaryTerms) {
       EXPECT_EQ(before + 2, (*opened)->read_stats().range_reads);
       EXPECT_EQ(entry->ordinal(), i);
       EXPECT_EQ(entry->metadata().inline_doc, i);
-      auto bytes = entry->read_term(0, terms[i].size());
-      ASSERT_TRUE(bytes);
-      EXPECT_EQ(*bytes, terms[i]);
+      EXPECT_EQ(entry->term(), terms[i]);
       const auto before_seek = (*opened)->read_stats().range_reads;
       auto found = (*reader)->seek(terms[i]);
       ASSERT_TRUE(found);
@@ -1026,12 +1020,12 @@ TEST_F(FtsContainerTest, DictionaryCachesZeroPrefixesAndComparesTiesExactly) {
   }
 }
 
-TEST_F(FtsContainerTest, DictionaryPagesAndOversizedTermsKeepGenerationAlive) {
+TEST_F(FtsContainerTest, DictionaryPagesAndMaxLengthTermsKeepGenerationAlive) {
   std::vector<std::string> terms;
   for (size_t i = 0; i < 9000; ++i) {
     terms.push_back(std::to_string(100000 + i));
   }
-  terms.push_back("z" + std::string(1024 * 1024, 'a'));
+  terms.push_back("z" + std::string(kMaxTokenBytes - 2, 'a'));
   terms.push_back(terms.back() + "b");
   write_dictionary(terms);
   for (bool mmap : {false, true}) {
@@ -1043,7 +1037,7 @@ TEST_F(FtsContainerTest, DictionaryPagesAndOversizedTermsKeepGenerationAlive) {
     for (size_t ordinal : {0u, 63u, 64u, 8191u, 8192u, 8999u, 9000u, 9001u}) {
       auto entry = (*reader)->at(ordinal);
       ASSERT_TRUE(entry);
-      EXPECT_EQ(entry->term_size(), terms[ordinal].size());
+      EXPECT_EQ(entry->term(), terms[ordinal]);
       auto found = (*reader)->seek(terms[ordinal]);
       ASSERT_TRUE(found);
       EXPECT_EQ(found->ordinal(), ordinal);
@@ -1055,16 +1049,7 @@ TEST_F(FtsContainerTest, DictionaryPagesAndOversizedTermsKeepGenerationAlive) {
     ASSERT_TRUE(held);
     reader->reset();
     container->reset();
-    EXPECT_EQ(held->read_term(0, 4097).error().code(),
-              StatusCode::RESOURCE_EXHAUSTED);
-    EXPECT_EQ(held->read_term(UINT64_MAX, 1).error().code(),
-              StatusCode::INVALID_ARGUMENT);
-    for (size_t offset : {0u, 4095u, 16383u, 1048570u}) {
-      auto part = held->read_term(
-          offset, std::min<size_t>(4096, terms[9000].size() - offset));
-      ASSERT_TRUE(part);
-      EXPECT_EQ(*part, terms[9000].substr(offset, part->size()));
-    }
+    EXPECT_EQ(held->term(), terms[9000]);
   }
 }
 
@@ -1079,15 +1064,7 @@ TEST_F(FtsContainerTest, EmptyDictionaryAndSemanticValidation) {
     EXPECT_EQ((*reader)->at(0).error().code(), StatusCode::NOT_FOUND);
     EXPECT_EQ((*reader)->seek_ge("").error().code(), StatusCode::NOT_FOUND);
   }
-  write_dictionary({"alpha"}, true);
-  for (bool mmap : {false, true}) {
-    auto container = FtsContainerReader::Open(path_, mmap);
-    ASSERT_TRUE(container);
-    auto reader = FtsDictionaryReader::Open(*container, 0);
-    ASSERT_TRUE(reader);
-    EXPECT_EQ((*reader)->verify().code(), StatusCode::INTERNAL_ERROR);
-  }
-  write_dictionary({"alpha"}, false, UINT32_MAX - 1);
+  write_dictionary({"alpha"}, UINT32_MAX - 1);
   for (bool mmap : {false, true}) {
     auto container = FtsContainerReader::Open(path_, mmap);
     ASSERT_TRUE(container);
@@ -1100,61 +1077,21 @@ TEST_F(FtsContainerTest, EmptyDictionaryAndSemanticValidation) {
 using FtsDictionaryWriterTest = FtsWorkspaceTest;
 
 TEST_F(FtsDictionaryWriterTest,
-       RejectsUnsortedAndDuplicateTermsBeforeMutation) {
+       RejectsUnsortedDuplicateAndOversizedTermsBeforeMutation) {
   auto writer = FtsDictionaryWriter::Create(workspace_);
   ASSERT_TRUE(writer);
   format::TermMetadata term;
   term.document_frequency = term.total_frequency = term.inline_tf = 1;
-  const std::string oversized(8192, 'b');
+  const std::string max_term(kMaxTokenBytes, 'b');
+  const std::string too_long(kMaxTokenBytes + 1, 'b');
   ASSERT_TRUE((*writer)->add("a", term).ok());
-  ASSERT_TRUE((*writer)->add(oversized, term).ok());
-  EXPECT_EQ((*writer)->add(oversized, term).code(),
+  EXPECT_EQ((*writer)->add(too_long, term).code(),
+            StatusCode::INVALID_ARGUMENT);
+  ASSERT_TRUE((*writer)->add(max_term, term).ok());
+  EXPECT_EQ((*writer)->add(max_term, term).code(),
             StatusCode::INVALID_ARGUMENT);
   EXPECT_EQ((*writer)->add("b", term).code(), StatusCode::INVALID_ARGUMENT);
   ASSERT_TRUE((*writer)->add("c", term).ok());
-}
-
-TEST_F(FtsDictionaryWriterTest, StreamedTermsPreserveOrderingAndReadErrors) {
-  format::TermMetadata term;
-  term.document_frequency = term.total_frequency = term.inline_tf = 1;
-  auto source = [](char value) -> FtsTermSource {
-    return [value](uint64_t, size_t count) -> Result<std::string> {
-      return std::string(count, value);
-    };
-  };
-  auto writer = FtsDictionaryWriter::Create(workspace_);
-  ASSERT_TRUE(writer);
-  ASSERT_TRUE((*writer)->add("b", term).ok());
-  ASSERT_TRUE((*writer)->add(8192, source('b'), term).ok());
-  EXPECT_EQ(StatusCode::INVALID_ARGUMENT,
-            (*writer)->add(8192, source('b'), term).code());
-  EXPECT_EQ(StatusCode::INVALID_ARGUMENT,
-            (*writer)->add(8191, source('b'), term).code());
-  ASSERT_TRUE((*writer)->add(8193, source('b'), term).ok());
-  ASSERT_TRUE((*writer)->add(1, source('c'), term).ok());
-  EXPECT_EQ(StatusCode::INVALID_ARGUMENT,
-            (*writer)->add(8192, source('b'), term).code());
-  for (bool short_read : {false, true}) {
-    auto failed = FtsDictionaryWriter::Create(workspace_);
-    ASSERT_TRUE(failed);
-    auto status = (*failed)->add(
-        8192,
-        [short_read](uint64_t offset, size_t count) -> Result<std::string> {
-          if (offset == 0) {
-            return std::string(count, 'a');
-          }
-          if (short_read) {
-            return std::string(count - 1, 'a');
-          }
-          return tl::make_unexpected(
-              Status{StatusCode::UNAVAILABLE, "injected term read failure"});
-        },
-        term);
-    EXPECT_EQ(short_read ? StatusCode::INTERNAL_ERROR : StatusCode::UNAVAILABLE,
-              status.code());
-    EXPECT_EQ(status.code(), (*failed)->add("z", term).code());
-    EXPECT_FALSE((*failed)->finish(nullptr, 0).has_value());
-  }
 }
 
 TEST_F(FtsContainerTest, DictionaryRejectsMalformedDataWithValidChecksums) {
@@ -1383,7 +1320,7 @@ TEST_F(FtsContainerTest, FieldRoundTripKeepsStatisticsGapsAndTailPostings) {
   }
 }
 
-TEST_F(FtsContainerTest, LargeDictionaryHasPagedUpperDirectory) {
+TEST_F(FtsContainerTest, LargeDictionaryUsesFlatDirectory) {
   std::vector<std::string> terms;
   for (uint32_t i = 0; i < 8193; ++i) {
     terms.push_back(std::to_string(100000 + i));
@@ -1398,14 +1335,8 @@ TEST_F(FtsContainerTest, LargeDictionaryHasPagedUpperDirectory) {
         size = section.length;
       }
     }
-    // 129 leaf records and two upper fences, each a 32-byte record.
-    ASSERT_EQ(size, 32u + 131u * 32u);
-    auto bytes = (*file)->read("field.0.term_index", 0, size);
-    ASSERT_TRUE(bytes);
-    EXPECT_EQ(bytes->view().substr(32 + 129 * 32, 32),
-              bytes->view().substr(32, 32));
-    EXPECT_EQ(bytes->view().substr(32 + 130 * 32, 32),
-              bytes->view().substr(32 + 128 * 32, 32));
+    // 129 leaf records, each 32 bytes, with a 32-byte header.
+    ASSERT_EQ(size, 32u + 129u * 32u);
     auto dictionary = FtsDictionaryReader::Open(*file, 0);
     ASSERT_TRUE(dictionary);
     ASSERT_TRUE((*dictionary)->verify().ok());
@@ -1474,7 +1405,7 @@ TEST_F(FtsContainerTest, RejectsChainedOuterContainer) {
   }
 }
 
-TEST_F(FtsContainerTest, DictionarySearchDescendsThreeLevels) {
+TEST_F(FtsContainerTest, LargeDictionaryBinarySearchAcrossManyPages) {
   std::vector<std::string> terms;
   for (uint32_t i = 0; i < 16385; ++i) {
     std::string term(2100, 'x');
@@ -1492,16 +1423,14 @@ TEST_F(FtsContainerTest, DictionarySearchDescendsThreeLevels) {
         size = section.length;
       }
     }
-    ASSERT_EQ(size, 32u + (16385u + 129u + 2u) * 32u);
+    ASSERT_EQ(size, 32u + 16385u * 32u);
     auto dictionary = FtsDictionaryReader::Open(*file, 0);
     ASSERT_TRUE(dictionary);
     ASSERT_TRUE((*dictionary)->verify().ok());
     for (uint32_t ordinal : {0u, 127u, 128u, 16383u, 16384u}) {
       auto entry = (*dictionary)->at(ordinal);
       ASSERT_TRUE(entry);
-      auto bytes = entry->read_term(0, 2100);
-      ASSERT_TRUE(bytes);
-      EXPECT_EQ(*bytes, terms[ordinal]);
+      EXPECT_EQ(entry->term(), terms[ordinal]);
       auto found = (*dictionary)->seek(terms[ordinal]);
       ASSERT_TRUE(found);
       EXPECT_EQ(found->ordinal(), ordinal);
