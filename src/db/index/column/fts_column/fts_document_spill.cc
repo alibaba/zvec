@@ -4,285 +4,61 @@
 #include "fts_document_spill.h"
 #include <algorithm>
 #include <cstring>
+#include <limits>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 #include "db/common/typedef.h"
-#include "fts_stream.h"
+#include "fts_format.h"
 #include "fts_types.h"
 
 namespace zvec::fts {
 namespace {
 
-// Fixed-width, process-private sort records. Short keys are entirely inline.
-// Long keys go into the shared byte spool and comparisons read small windows.
-struct TokenRef {
-  uint64_t offset{0};
-  uint32_t length{0}, position{0};
-  std::array<char, 16> prefix{};
-};
-static_assert(sizeof(TokenRef) == 32);
-
-template <class T>
-std::string_view Bytes(const T &pod) {
-  static_assert(std::is_trivially_copyable_v<T>);
-  return {reinterpret_cast<const char *>(&pod), sizeof(T)};
-}
-
-class Window {
- public:
-  explicit Window(FtsSpool &file) : file_(file) {}
-  template <class T>
-  Result<T> read(uint64_t offset) {
-    if (!format::ValidRange(offset, sizeof(T), file_.size())) {
-      return tl::make_unexpected(
-          Status::InternalError("Invalid FTS document spool"));
-    }
-    if (offset < start_ ||
-        !format::ValidRange(offset - start_, sizeof(T), page_.size())) {
-      auto page =
-          file_.read(offset, std::min<uint64_t>(4096, file_.size() - offset));
-      if (!page) {
-        return tl::make_unexpected(page.error());
-      }
-      start_ = offset;
-      page_ = std::move(*page);
-    }
-    T value;
-    std::memcpy(&value, page_.data() + (offset - start_), sizeof(T));
-    return value;
-  }
-
- private:
-  FtsSpool &file_;
-  std::string page_;
-  uint64_t start_{0};
+struct TermEntry {
+  std::string key;
+  std::vector<uint32_t> positions;
 };
 
-struct Store {
-  // Last owner closes spools before removing their directory.
-  std::shared_ptr<FtsSpoolWorkspace> workspace;
-  std::unique_ptr<FtsSpool> keys, groups;
-  Result<std::string> key(const TokenRef &ref, uint64_t at, size_t n) {
-    if (!format::ValidRange(at, n, ref.length)) {
-      return tl::make_unexpected(
-          Status::InvalidArgument("Invalid spilled FTS term range"));
-    }
-    if (ref.length <= ref.prefix.size()) {
-      return std::string(ref.prefix.data() + at, n);
-    }
-    return keys->read(ref.offset + at, n);
-  }
-  Result<int> compare(const TokenRef &a, const TokenRef &b) {
-    const size_t n = std::min(a.length, b.length);
-    const size_t prefix = std::min(n, a.prefix.size());
-    int result = std::memcmp(a.prefix.data(), b.prefix.data(), prefix);
-    for (size_t i = prefix; !result && i < n;) {
-      size_t step = std::min<size_t>(4096, n - i);
-      auto x = key(a, i, step);
-      auto y = key(b, i, step);
-      if (!x || !y) {
-        return tl::make_unexpected(!x ? x.error() : y.error());
-      }
-      result = std::memcmp(x->data(), y->data(), step);
-      i += step;
-    }
-    if (!result) {
-      result = (a.length > b.length) - (a.length < b.length);
-    }
-    return result;
-  }
-};
-
-// Merge by term, then position so auxiliary positions follow primary hits.
-// Every sorted fragment except the tail contains exactly width records, so
-// fragment locations are arithmetic and need no growing directory.
-class Sorter {
- public:
-  Sorter(Store &store, size_t capacity, std::unique_ptr<FtsSpool> initial)
-      : store_(store), capacity_(capacity), input_(std::move(initial)) {
-    rows_.reserve(capacity);
-    work_.resize(capacity);
-  }
-  Status add(std::string_view word, uint32_t position) {
-    if (count_ == UINT32_MAX || word.size() > kMaxTokenBytes) {
-      return Status::InvalidArgument("Spilled FTS field exceeds uint32");
-    }
-    TokenRef ref;
-    ref.length = static_cast<uint32_t>(word.size());
-    ref.position = position;
-    if (!word.empty()) {
-      std::memcpy(ref.prefix.data(), word.data(),
-                  std::min(word.size(), ref.prefix.size()));
-    }
-    if (word.size() > ref.prefix.size()) {
-      ref.offset = store_.keys->size();
-      auto status = store_.keys->append(word);
-      CHECK_RETURN_STATUS(status);
-    }
-    ++count_;
-    rows_.push_back(ref);
-    return rows_.size() == capacity_ ? flush_chunk() : Status::OK();
-  }
-  uint32_t count() const {
-    return count_;
-  }
-
-  Status finish() {
-    auto status = flush_chunk();
-    CHECK_RETURN_STATUS(status);
-    for (uint64_t width = capacity_; width < count_; width *= 2) {
-      auto output = FtsSpool::Create(store_.workspace);
-      if (!output) {
-        return output.error();
-      }
-      Window left(*input_), right(*input_);
-      for (uint64_t begin = 0; begin < count_; begin += width * 2) {
-        uint64_t a = begin, mid = std::min<uint64_t>(begin + width, count_);
-        uint64_t b = mid, end = std::min<uint64_t>(mid + width, count_);
-        while (a < mid || b < end) {
-          TokenRef l, r;
-          if (a < mid) {
-            auto next = left.read<TokenRef>(a * sizeof(TokenRef));
-            if (!next) {
-              return next.error();
-            }
-            l = *next;
-          }
-          if (b < end) {
-            auto next = right.read<TokenRef>(b * sizeof(TokenRef));
-            if (!next) {
-              return next.error();
-            }
-            r = *next;
-          }
-          bool use_left = b == end;
-          if (a < mid && b < end) {
-            auto cmp = store_.compare(l, r);
-            if (!cmp) {
-              return cmp.error();
-            }
-            use_left = *cmp < 0 || (*cmp == 0 && l.position <= r.position);
-          }
-          status = (*output)->append(Bytes(use_left ? l : r));
-          CHECK_RETURN_STATUS(status);
-          if (use_left) {
-            ++a;
-          } else {
-            ++b;
-          }
-        }
-      }
-      input_ = std::move(*output);
-    }
-    Window input(*input_);
-    TokenRef previous;
-    uint32_t tf = 0;
-    uint64_t tf_offset = 0;
-    for (uint64_t i = 0; i < count_; ++i) {
-      auto next = input.read<TokenRef>(i * sizeof(TokenRef));
-      if (!next) {
-        return next.error();
-      }
-      bool new_key = !tf;
-      if (tf) {
-        auto cmp = store_.compare(previous, *next);
-        if (!cmp) {
-          return cmp.error();
-        }
-        new_key = *cmp != 0;
-      }
-      if (new_key) {
-        if (tf) {
-          status = store_.groups->overwrite(tf_offset, Bytes(tf));
-          CHECK_RETURN_STATUS(status);
-        }
-        previous = *next;
-        tf = 0;
-        status = store_.groups->append(Bytes(previous));
-        CHECK_RETURN_STATUS(status);
-        tf_offset = store_.groups->size();
-        status = store_.groups->append(Bytes(tf));
-        CHECK_RETURN_STATUS(status);
-      }
-      ++tf;
-      status = store_.groups->append(Bytes(next->position));
-      CHECK_RETURN_STATUS(status);
-    }
-    return tf ? store_.groups->overwrite(tf_offset, Bytes(tf)) : Status::OK();
-  }
-
- private:
-  Status flush_chunk() {
-    const auto n = rows_.size();
-    TokenRef *from = rows_.data(), *to = work_.data();
-    for (size_t width = 1; width < n; width *= 2) {
-      for (size_t begin = 0; begin < n; begin += width * 2) {
-        size_t a = begin, mid = std::min(n, begin + width);
-        size_t b = mid, end = std::min(n, mid + width);
-        for (size_t out = begin; out < end; ++out) {
-          bool use_left = b == end;
-          if (a < mid && b < end) {
-            auto cmp = store_.compare(from[a], from[b]);
-            if (!cmp) {
-              return cmp.error();
-            }
-            use_left =
-                *cmp < 0 || (*cmp == 0 && from[a].position <= from[b].position);
-          }
-          to[out] = use_left ? from[a++] : from[b++];
-        }
-      }
-      std::swap(from, to);
-    }
-    if (n) {
-      auto status = input_->append(
-          {reinterpret_cast<const char *>(from), n * sizeof(TokenRef)});
-      CHECK_RETURN_STATUS(status);
-    }
-    rows_.clear();
-    return Status::OK();
-  }
-  Store &store_;
-  size_t capacity_;
-  uint32_t count_{0};
-  std::unique_ptr<FtsSpool> input_;
-  std::vector<TokenRef> rows_, work_;
+struct FieldData {
+  std::vector<TermEntry> terms;
+  uint32_t length{0};
 };
 
 class Positions final : public FtsReadPosition {
  public:
-  Positions(std::shared_ptr<Store> store, uint64_t begin, uint32_t count)
-      : store_(std::move(store)),
-        input_(*store_->groups),
-        at_(begin),
-        remaining_(count) {}
+  Positions(std::shared_ptr<const FieldData> data, size_t term_idx)
+      : data_(std::move(data)), positions_(data_->terms[term_idx].positions) {}
   Result<std::optional<uint32_t>> next() override {
-    if (!remaining_) {
+    if (at_ >= positions_.size()) {
       current_.reset();
     } else {
-      auto pos = input_.read<uint32_t>(at_);
-      if (!pos) {
-        return tl::make_unexpected(pos.error());
-      }
-      current_ = *pos;
-      at_ += sizeof(uint32_t);
-      --remaining_;
+      current_ = positions_[at_++];
     }
     return current_;
   }
   Result<std::optional<uint32_t>> seek_ge(uint32_t target) override {
-    while (!current_ || *current_ < target) {
-      auto position = next();
-      if (!position || !*position) {
-        return position;
-      }
+    if (current_ && *current_ >= target) {
+      return current_;
+    }
+    auto it =
+        std::lower_bound(positions_.begin() + at_, positions_.end(), target);
+    if (it == positions_.end()) {
+      at_ = positions_.size();
+      current_.reset();
+    } else {
+      at_ = static_cast<size_t>(it - positions_.begin()) + 1;
+      current_ = *it;
     }
     return current_;
   }
 
  private:
-  std::shared_ptr<Store> store_;
-  Window input_;
-  uint64_t at_;
-  uint32_t remaining_;
+  std::shared_ptr<const FieldData> data_;
+  const std::vector<uint32_t> &positions_;
+  size_t at_{0};
   std::optional<uint32_t> current_;
 };
 
@@ -319,9 +95,11 @@ class Posting final : public FtsReadPosting {
 
 class Term final : public FtsReadTerm {
  public:
-  Term(std::shared_ptr<Store> store, uint64_t offset, uint32_t tf,
-       uint32_t length)
-      : store_(std::move(store)), offset_(offset), payload_{tf, length} {}
+  Term(std::shared_ptr<const FieldData> data, size_t term_idx)
+      : data_(std::move(data)),
+        term_idx_(term_idx),
+        payload_{static_cast<uint32_t>(data_->terms[term_idx].positions.size()),
+                 data_->length} {}
   uint64_t df() const override {
     return 1;
   }
@@ -336,67 +114,53 @@ class Term final : public FtsReadTerm {
       return tl::make_unexpected(
           Status::InvalidArgument("Spill row must be zero"));
     }
-    return std::make_unique<Positions>(store_, offset_, payload_.tf);
+    return std::make_unique<Positions>(data_, term_idx_);
   }
 
  private:
-  std::shared_ptr<Store> store_;
-  uint64_t offset_;
+  std::shared_ptr<const FieldData> data_;
+  size_t term_idx_;
   FtsReadPayload payload_;
 };
 
 class Terms final : public FtsSourceTerms {
  public:
-  Terms(std::shared_ptr<Store> store, uint64_t begin, uint64_t end,
-        uint32_t length)
-      : store_(std::move(store)),
-        input_(*store_->groups),
-        at_(begin),
-        end_(end),
-        length_(length) {}
+  explicit Terms(std::shared_ptr<const FieldData> data)
+      : data_(std::move(data)) {}
   Result<std::optional<FtsSourceTerm>> next() override {
-    if (at_ == end_) {
+    if (at_ >= data_->terms.size()) {
       return std::optional<FtsSourceTerm>{};
     }
-    auto ref = input_.read<TokenRef>(at_);
-    auto tf = input_.read<uint32_t>(at_ + sizeof(TokenRef));
-    if (!ref || !tf) {
-      return tl::make_unexpected(!ref ? ref.error() : tf.error());
-    }
-    at_ += sizeof(TokenRef) + sizeof(uint32_t);
-    const uint64_t bytes = uint64_t{*tf} * sizeof(uint32_t);
-    if (!*tf || !format::ValidRange(at_, bytes, end_)) {
-      return tl::make_unexpected(
-          Status::InternalError("Invalid FTS spill positions"));
-    }
+    const size_t idx = at_++;
+    const std::string &key = data_->terms[idx].key;
     FtsSourceTerm term;
-    term.length = ref->length;
-    term.bytes = [store = store_, ref = *ref](uint64_t at, size_t n) {
-      return store->key(ref, at, n);
+    term.length = key.size();
+    term.bytes = [data = data_, idx](uint64_t offset,
+                                     size_t count) -> Result<std::string> {
+      const std::string &k = data->terms[idx].key;
+      if (!format::ValidRange(offset, count, k.size())) {
+        return tl::make_unexpected(
+            Status::InvalidArgument("Invalid spilled term slice"));
+      }
+      return std::string(k.data() + offset, count);
     };
-    term.reader = std::make_shared<Term>(store_, at_, *tf, length_);
-    at_ += bytes;
+    term.reader = std::make_shared<Term>(data_, idx);
     return std::optional<FtsSourceTerm>{std::move(term)};
   }
 
  private:
-  std::shared_ptr<Store> store_;
-  Window input_;
-  uint64_t at_, end_;
-  uint32_t length_;
+  std::shared_ptr<const FieldData> data_;
+  size_t at_{0};
 };
 
 class FieldSource final : public FtsFieldSource {
  public:
-  FieldSource(std::shared_ptr<Store> store, uint64_t begin, bool present,
-              uint32_t length, const FtsWritingSchema::Field &field)
-      : store_(std::move(store)),
-        begin_(begin),
-        end_(store_->groups->size()),
-        stats_{1, present, length, present} {
+  FieldSource(std::shared_ptr<const FieldData> data, bool present,
+              const FtsWritingSchema::Field &field)
+      : data_(std::move(data)), stats_{1, present, data_->length, present} {
     metadata_.name = field.name;
     metadata_.analysis_identity = field.analyzer->identity;
-    metadata_.total_tokens = length;
+    metadata_.total_tokens = data_->length;
     metadata_.present_count = metadata_.scoring_document_count = present;
   }
   const format::FieldMetadata &metadata() const override {
@@ -417,79 +181,79 @@ class FieldSource final : public FtsFieldSource {
                              static_cast<uint32_t>(stats_.total_tokens)};
   }
   Result<FtsSourceTerms::Ptr> terms() const override {
-    return std::make_unique<Terms>(store_, begin_, end_, stats_.total_tokens);
+    return std::make_unique<Terms>(data_);
   }
 
  private:
-  std::shared_ptr<Store> store_;
-  uint64_t begin_, end_;
+  std::shared_ptr<const FieldData> data_;
   FtsSourceStatistics stats_;
   format::FieldMetadata metadata_;
 };
+
 }  // namespace
 
 Result<std::vector<std::vector<FtsFieldSource::Ptr>>> PrepareSpilledFtsDocument(
     const FtsWritingSchema &schema,
     const std::vector<std::optional<std::string_view>> &text,
-    const std::string &segment_path, size_t prepare_bytes,
-    uint64_t disk_bytes) {
+    const std::string & /*segment_path*/, size_t /*prepare_bytes*/,
+    uint64_t budget_bytes) {
   const auto &fields = schema.fields();
   if (fields.size() != text.size() || fields.empty() ||
       fields.size() > format::kMaxFields) {
     return tl::make_unexpected(
         Status::InvalidArgument("Invalid FTS document spill configuration"));
   }
-  // Two cached inputs and key comparison windows, stdio buffers, per-field
-  // capture. The remaining space holds both sort arrays.
-  const size_t overhead =
-      65536 + fields.size() * 1024 + 2 * schema.identity_bytes();
-  if (prepare_bytes <= overhead + 2 * sizeof(TokenRef)) {
-    return tl::make_unexpected(Status{StatusCode::RESOURCE_EXHAUSTED,
-                                      "FTS spill workspace too small"});
-  }
-  const size_t capacity = std::min<size_t>(
-      UINT32_MAX, (prepare_bytes - overhead) / (2 * sizeof(TokenRef)));
-  // The sort buffers already occupy the prepare reservation.
-  auto workspace = FtsSpoolWorkspace::Create(segment_path, disk_bytes, 4, 0);
-  if (!workspace) {
-    return tl::make_unexpected(workspace.error());
-  }
-  auto store = std::make_shared<Store>();
-  store->workspace = std::move(*workspace);
-  auto keys = FtsSpool::Create(store->workspace);
-  auto groups = FtsSpool::Create(store->workspace);
-  if (!keys || !groups) {
-    return tl::make_unexpected(!keys ? keys.error() : groups.error());
-  }
-  store->keys = std::move(*keys);
-  store->groups = std::move(*groups);
+  uint64_t used_bytes = 0;
+  auto charge = [&](uint64_t bytes) -> Status {
+    if (bytes > budget_bytes || used_bytes > budget_bytes - bytes) {
+      return {StatusCode::RESOURCE_EXHAUSTED,
+              "FTS spilled document budget exceeded"};
+    }
+    used_bytes += bytes;
+    return Status::OK();
+  };
   std::vector<std::vector<FtsFieldSource::Ptr>> sources(fields.size());
   for (size_t i = 0; i < fields.size(); ++i) {
-    const auto begin = store->groups->size();
-    uint32_t length = 0;
+    auto data = std::make_shared<FieldData>();
     if (text[i]) {
-      auto initial = FtsSpool::Create(store->workspace);
-      if (!initial) {
-        return tl::make_unexpected(initial.error());
+      auto tokens = fields[i].analyzer->analyze(*text[i]);
+      if (!tokens) {
+        return tl::make_unexpected(tokens.error());
       }
-      Sorter sorter(*store, capacity, std::move(*initial));
-      {
-        auto tokens = fields[i].analyzer->analyze(*text[i]);
-        if (!tokens) {
-          return tl::make_unexpected(tokens.error());
-        }
-        for (const auto &token : *tokens) {
-          auto status = sorter.add(token.text, token.position);
-          CHECK_RETURN_STATUS_EXPECTED(status);
-        }
+      if (tokens->size() > UINT32_MAX) {
+        return tl::make_unexpected(
+            Status{StatusCode::RESOURCE_EXHAUSTED,
+                   "FTS document token count exceeds uint32"});
       }
-      auto status = sorter.finish();
-      CHECK_RETURN_STATUS_EXPECTED(status);
-      length = sorter.count();
+      std::unordered_map<std::string, size_t> index;
+      for (const auto &token : *tokens) {
+        if (token.text.size() > kMaxTokenBytes) {
+          return tl::make_unexpected(Status::InvalidArgument(
+              "FTS token exceeds maximum supported length"));
+        }
+        auto [it, inserted] = index.emplace(token.text, data->terms.size());
+        if (inserted) {
+          auto st = charge(token.text.size() + sizeof(TermEntry));
+          CHECK_RETURN_STATUS_EXPECTED(st);
+          data->terms.push_back({token.text, {}});
+        }
+        auto st = charge(sizeof(uint32_t));
+        CHECK_RETURN_STATUS_EXPECTED(st);
+        data->terms[it->second].positions.push_back(token.position);
+      }
+      data->length = static_cast<uint32_t>(tokens->size());
+      std::sort(data->terms.begin(), data->terms.end(),
+                [](const TermEntry &a, const TermEntry &b) {
+                  return format::CompareTerms(a.key, b.key) < 0;
+                });
+      for (auto &entry : data->terms) {
+        std::sort(entry.positions.begin(), entry.positions.end());
+      }
     }
     sources[i].push_back(std::make_shared<FieldSource>(
-        store, begin, text[i].has_value(), length, fields[i]));
+        std::move(data), text[i].has_value(), fields[i]));
   }
   return sources;
 }
+
 }  // namespace zvec::fts
