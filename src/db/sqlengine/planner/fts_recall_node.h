@@ -29,9 +29,14 @@ namespace zvec::sqlengine {
 
 class FtsRecallNode : public std::enable_shared_from_this<FtsRecallNode> {
  public:
+  // Synchronous segment-level FTS recall entry shared by FtsRecallNode and
+  // cross-segment TopKMergeNode without building an Arrow output schema.
+  static Result<IndexResults::Ptr> Recall(const Segment::Ptr &segment,
+                                          const QueryInfo::Ptr &query_info,
+                                          const DocFilter::Ptr &doc_filter);
+
   FtsRecallNode(Segment::Ptr segment, QueryInfo::Ptr query_info,
-                DocFilter::Ptr doc_filter, int batch_size,
-                bool rank_only = false);
+                DocFilter::Ptr doc_filter, int batch_size);
 
   //! get schema
   std::shared_ptr<arrow::Schema> schema() const {
@@ -41,13 +46,12 @@ class FtsRecallNode : public std::enable_shared_from_this<FtsRecallNode> {
   arrow::AsyncGenerator<std::optional<cp::ExecBatch>> gen();
 
  private:
-  Result<FtsIndexResults::Ptr> prepare();
+  Result<IndexResults::Ptr> prepare();
 
  private:
   struct State {
-    FtsIndexResults::Ptr fts_result_;
+    IndexResults::Ptr fts_result_;
     IndexResults::IteratorUPtr iter_;
-    size_t rank_offset_{0};
   };
 
   Segment::Ptr segment_;
@@ -55,7 +59,6 @@ class FtsRecallNode : public std::enable_shared_from_this<FtsRecallNode> {
   DocFilter::Ptr doc_filter_;
   const std::vector<std::string> &fetched_columns_;
   int batch_size_;
-  bool rank_only_;
   std::shared_ptr<arrow::Schema> schema_;
 };
 

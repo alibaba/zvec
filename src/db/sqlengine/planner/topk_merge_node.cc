@@ -15,9 +15,6 @@
 namespace zvec::sqlengine {
 namespace {
 
-constexpr uint64_t kChildBackpressureLowBytes = 16 * 1024;
-constexpr uint64_t kChildBackpressureHighBytes = 32 * 1024;
-
 std::vector<std::string> DeduplicateFieldNames(
     const std::vector<std::string> &names) {
   std::vector<std::string> unique;
@@ -48,12 +45,16 @@ std::vector<FieldAndSchema> DeduplicateVectorFields(
 
 }  // namespace
 
-Result<std::shared_ptr<TopKMergeNode>> TopKMergeNode::Create(
-    std::vector<PlanInfo::Ptr> plans, std::vector<Segment::Ptr> segments,
+Result<std::unique_ptr<TopKMergeNode>> TopKMergeNode::Create(
+    std::vector<RecallTask> tasks, std::vector<Segment::Ptr> segments,
     QueryInfo::Ptr output, bool descending, ailego::ThreadPool *pool) {
   if (segments.empty()) {
     return tl::make_unexpected(
         Status::InternalError("Cannot build topK result schema: no segments"));
+  }
+  if (!output || tasks.size() != segments.size()) {
+    return tl::make_unexpected(
+        Status::InternalError("Invalid topK recall plan"));
   }
   auto scalar_fields =
       DeduplicateFieldNames(output->get_selected_scalar_field_names());
@@ -76,104 +77,84 @@ Result<std::shared_ptr<TopKMergeNode>> TopKMergeNode::Create(
       }
     }
   }
-  return std::make_shared<TopKMergeNode>(
-      PrivateTag{}, std::move(plans), std::move(segments), std::move(output),
+  return std::make_unique<TopKMergeNode>(
+      PrivateTag{}, std::move(tasks), std::move(segments), output->query_topn(),
       descending, pool, std::move(schema), std::move(scalar_fields),
       std::move(vector_fields));
 }
 
-TopKMergeNode::TopKMergeNode(PrivateTag, std::vector<PlanInfo::Ptr> plans,
-                             std::vector<Segment::Ptr> segments,
-                             QueryInfo::Ptr output, bool descending,
-                             ailego::ThreadPool *pool,
+TopKMergeNode::TopKMergeNode(PrivateTag, std::vector<RecallTask> tasks,
+                             std::vector<Segment::Ptr> segments, uint32_t topn,
+                             bool descending, ailego::ThreadPool *pool,
                              std::shared_ptr<arrow::Schema> schema,
                              std::vector<std::string> scalar_fields,
                              std::vector<FieldAndSchema> vector_fields)
-    : plans_(std::move(plans)),
+    : tasks_(std::move(tasks)),
       segments_(std::move(segments)),
-      output_(std::move(output)),
-      candidates_(output_->query_topn(), descending),
+      topn_(topn),
+      candidates_(topn, descending),
       pool_(pool),
       schema_(std::move(schema)),
       scalar_fields_(std::move(scalar_fields)),
       vector_fields_(std::move(vector_fields)) {}
 
-arrow::Status TopKMergeNode::collect(size_t segment,
-                                     arrow::RecordBatchReader *reader) {
-  uint64_t ordinal = 0;
-  for (;;) {
-    std::shared_ptr<arrow::RecordBatch> batch;
-    ARROW_RETURN_NOT_OK(reader->ReadNext(&batch));
-    if (!batch) break;
-    auto rows = batch->GetColumnByName(LOCAL_ROW_ID);
-    auto scores = batch->GetColumnByName(FIELD_SCORE);
-    if (!rows || !scores || rows->type_id() != arrow::Type::INT32 ||
-        scores->type_id() != arrow::Type::FLOAT || rows->null_count() ||
-        scores->null_count())
-      return arrow::Status::Invalid("Invalid rank-only result batch");
-    const auto &row_array = static_cast<const arrow::Int32Array &>(*rows);
-    const auto &score_array = static_cast<const arrow::FloatArray &>(*scores);
-    for (int64_t i = 0; i < batch->num_rows(); ++i) {
-      if (row_array.Value(i) < 0)
-        return arrow::Status::Invalid("Negative local row ID");
-      RankedDoc row{segment, ordinal++, row_array.Value(i),
-                    score_array.Value(i)};
-      candidates_.offer(row);
+arrow::Status TopKMergeNode::collect(size_t segment, IndexResults &results) {
+  auto iter = results.create_iterator();
+  if (!iter) return arrow::Status::Invalid("Missing topK result iterator");
+  // This cap replaces the per-segment Acero fetch node.
+  for (uint64_t ordinal = 0; ordinal < topn_ && iter->valid();
+       ++ordinal, iter->next()) {
+    const auto row = iter->doc_id();
+    if (row > static_cast<idx_t>(std::numeric_limits<int32_t>::max())) {
+      return arrow::Status::Invalid("Local row ID overflow");
     }
+    candidates_.offer(
+        {segment, ordinal, static_cast<int32_t>(row), iter->score()});
   }
-  return reader->Close();
+  return arrow::Status::OK();
 }
 
 arrow::Status TopKMergeNode::prepare() {
-  if (!output_->query_topn()) return arrow::Status::OK();
-  const PlanInfo::ReaderOptions child_options{
-      arrow::acero::BackpressureOptions{kChildBackpressureLowBytes,
-                                        kChildBackpressureHighBytes},
-      /*use_threads=*/false};
-  // Keep only a window of searches in flight. Each child reader uses explicit
-  // backpressure and a serial executor so unread segments do not queue all
-  // rank batches ahead of collection; completed plans are released immediately.
-  const size_t window_limit =
-      pool_ ? std::max(size_t{1}, pool_->count()) : size_t{1};
-  for (size_t end = plans_.size(); end > 0;) {
-    const size_t count = std::min(window_limit, end);
-    std::vector<Result<std::unique_ptr<arrow::RecordBatchReader>>> readers(
-        count);
-    std::vector<std::exception_ptr> exceptions(count);
-    auto start = [&](size_t i) {
+  if (topn_ == 0) return arrow::Status::OK();
+  // An external caller must use the pool even for a one-segment window.
+  // A worker already in this pool runs inline to avoid waiting on itself.
+  const bool dispatch = pool_ && pool_->count() && pool_->indexof_this() < 0;
+  const size_t window =
+      dispatch ? std::min<size_t>(pool_->count(), tasks_.size()) : 1;
+  std::vector<Result<IndexResults::Ptr>> results(window);
+  std::vector<std::exception_ptr> exceptions(window);
+  for (size_t end = tasks_.size(); end > 0;) {
+    const size_t count = std::min(window, end);
+    auto recall = [&](size_t i) {
       try {
-        readers[i] = plans_[end - 1 - i]->execute_to_reader(child_options);
+        results[i] = tasks_[end - 1 - i]();
       } catch (...) {
         exceptions[i] = std::current_exception();
       }
     };
-    // Only run inline when there is no pool or the caller is already on this
-    // pool (avoiding wait_finish deadlock). Single-segment windows from
-    // external callers still submit to the pool so concurrency limits and CPU
-    // affinity are respected.
-    if (!pool_ || pool_->count() == 0 || pool_->indexof_this() >= 0) {
-      for (size_t i = 0; i < count; ++i) start(i);
-    } else {
+    if (dispatch) {
       auto group = pool_->make_group();
       try {
-        for (size_t i = 0; i < count; ++i) group->execute(start, i);
+        for (size_t i = 0; i < count; ++i) group->execute(recall, i);
       } catch (...) {
+        // Submitted workers still reference this window's result slots.
         group->wait_finish();
         throw;
       }
       group->wait_finish();
-    }
-    for (const auto &exception : exceptions) {
-      if (exception) std::rethrow_exception(exception);
+    } else {
+      recall(0);
     }
     for (size_t i = 0; i < count; ++i) {
+      if (exceptions[i]) std::rethrow_exception(exceptions[i]);
       const size_t segment = end - 1 - i;
-      if (!readers[i]) {
-        return arrow::Status::ExecutionError(readers[i].error().message());
+      if (!results[i]) {
+        return arrow::Status::ExecutionError(results[i].error().message());
       }
-      ARROW_RETURN_NOT_OK(collect(segment, readers[i].value().get()));
-      readers[i].value().reset();
-      plans_[segment].reset();
+      if (!*results[i]) return arrow::Status::Invalid("Missing topK results");
+      ARROW_RETURN_NOT_OK(collect(segment, **results[i]));
+      results[i]->reset();
+      tasks_[segment] = nullptr;
     }
     end -= count;
   }
@@ -286,42 +267,43 @@ TopKMergeNode::materialize() {
   return result;
 }
 
-arrow::AsyncGenerator<std::optional<arrow::compute::ExecBatch>>
-TopKMergeNode::gen() {
-  using Batch = std::optional<arrow::compute::ExecBatch>;
-  auto oom_fallback = arrow::Future<Batch>::MakeFinished(
-      arrow::Status::OutOfMemory("Global topK workspace allocation failed"));
-  auto exec_fallback = arrow::Future<Batch>::MakeFinished(
-      arrow::Status::ExecutionError("Global topK execution failed"));
-  return [self = shared_from_this(), oom_fallback = std::move(oom_fallback),
-          exec_fallback = std::move(exec_fallback)]() -> arrow::Future<Batch> {
-    try {
-      if (!self->prepared_) {
-        auto status = self->prepare();
-        self->plans_.clear();
-        if (!status.ok()) return arrow::Future<Batch>::MakeFinished(status);
-        self->prepared_ = true;
-      }
-      if (self->offset_ == self->winners().size())
-        return arrow::Future<Batch>::MakeFinished(std::nullopt);
-      auto result = self->materialize();
-      if (!result.ok())
-        return arrow::Future<Batch>::MakeFinished(result.status());
-      return arrow::Future<Batch>::MakeFinished(
-          arrow::compute::ExecBatch(**result));
-    } catch (const std::exception &error) {
-      self->plans_.clear();
-      try {
-        return arrow::Future<Batch>::MakeFinished(
-            arrow::Status::ExecutionError(error.what()));
-      } catch (...) {
-        return oom_fallback;
-      }
-    } catch (...) {
-      self->plans_.clear();
-      return exec_fallback;
-    }
-  };
+arrow::Status TopKMergeNode::read_next(
+    std::shared_ptr<arrow::RecordBatch> *batch) {
+  if (!tasks_.empty()) {
+    ARROW_RETURN_NOT_OK(prepare());
+    tasks_.clear();
+  }
+  if (offset_ < winners().size()) {
+    ARROW_ASSIGN_OR_RAISE(*batch, materialize());
+  }
+  return arrow::Status::OK();
+}
+
+arrow::Status TopKMergeNode::ReadNext(
+    std::shared_ptr<arrow::RecordBatch> *batch) {
+  batch->reset();
+  if (segments_.empty()) return arrow::Status::OK();
+  arrow::Status status;
+  try {
+    status = read_next(batch);
+  } catch (const std::bad_alloc &) {
+    status = arrow::Status::OutOfMemory("Global topK allocation failed");
+  } catch (const std::exception &error) {
+    status = arrow::Status::ExecutionError(error.what());
+  } catch (...) {
+    status = arrow::Status::ExecutionError("Global topK execution failed");
+  }
+  if (!status.ok() || !*batch) {
+    // A failed merge cannot be resumed with a partially consumed window.
+    ARROW_RETURN_NOT_OK(Close());
+  }
+  return status;
+}
+
+arrow::Status TopKMergeNode::Close() {
+  tasks_.clear();
+  segments_.clear();
+  return arrow::Status::OK();
 }
 
 }  // namespace zvec::sqlengine

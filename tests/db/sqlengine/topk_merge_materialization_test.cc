@@ -4,9 +4,9 @@
 #include <atomic>
 #include <cstring>
 #include <limits>
-#include <mutex>
+#include <new>
+#include <stdexcept>
 #include <string>
-#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -15,7 +15,8 @@
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include "db/common/file_helper.h"
-#include "db/sqlengine/planner/rank_batch.h"
+#include "db/index/column/fts_column/fts_index_results.h"
+#include "db/sqlengine/planner/plan_info.h"
 #include "db/sqlengine/planner/topk_merge_node.h"
 #include "zvec/db/collection.h"
 #include "zvec/db/index_params.h"
@@ -676,216 +677,178 @@ class MinimalFetchSegment : public MockSegment {
   SegmentID id_;
 };
 
-TEST(TopKMergeMaterializationTest,
-     SingleSegmentWindowUsesPoolAndBoundsUnreadBackpressure) {
-  auto make_rank_plan = [](int total_batches, int batch_rows, int fetch_limit,
-                           std::shared_ptr<std::atomic<int>> produced,
-                           std::function<void(int)> on_batch) -> PlanInfo::Ptr {
-    auto schema = MakeRankBatchSchema();
-    arrow::Int32Builder row_builder;
-    arrow::FloatBuilder score_builder;
-    for (int i = 0; i < batch_rows; ++i) {
-      EXPECT_TRUE(row_builder.Append(i).ok());
-      EXPECT_TRUE(score_builder.Append(static_cast<float>(i + 1)).ok());
-    }
-    auto batch =
-        arrow::RecordBatch::Make(schema, batch_rows,
-                                 {row_builder.Finish().ValueOrDie(),
-                                  score_builder.Finish().ValueOrDie()});
-    using Batch = std::optional<arrow::compute::ExecBatch>;
-    arrow::AsyncGenerator<Batch> gen =
-        [produced, batch, total_batches,
-         on_batch = std::move(on_batch)]() -> arrow::Future<Batch> {
-      const int idx = produced->fetch_add(1, std::memory_order_relaxed);
-      if (idx >= total_batches) {
-        produced->fetch_sub(1, std::memory_order_relaxed);
-        return arrow::Future<Batch>::MakeFinished(std::nullopt);
-      }
-      if (on_batch) on_batch(idx);
-      return arrow::Future<Batch>::MakeFinished(
-          arrow::compute::ExecBatch(*batch));
-    };
-    arrow::acero::Declaration node{
-        "source",
-        arrow::acero::SourceNodeOptions{schema, std::move(gen),
-                                        arrow::compute::Ordering::Implicit()}};
-    node = arrow::acero::Declaration{
-        "fetch",
-        {std::move(node)},
-        arrow::acero::FetchNodeOptions{0, fetch_limit}};
-    return std::make_shared<PlanInfo>(std::move(node), std::move(schema));
-  };
+Result<std::unique_ptr<TopKMergeNode>> MakeMerge(
+    std::vector<TopKMergeNode::RecallTask> tasks, uint32_t topn,
+    ailego::ThreadPool *pool = nullptr) {
+  std::vector<Segment::Ptr> segments;
+  for (size_t i = 0; i < tasks.size(); ++i) {
+    segments.push_back(std::make_shared<MinimalFetchSegment>(i));
+  }
+  auto query = std::make_shared<QueryInfo>();
+  static const FieldSchema payload("payload", DataType::STRING, false);
+  query->add_select_item_schema_ptr("payload", &payload);
+  query->set_query_topn(topn);
+  return TopKMergeNode::Create(std::move(tasks), std::move(segments),
+                               std::move(query), true, pool);
+}
 
-  auto drain_merge = [](const std::shared_ptr<TopKMergeNode> &merge) {
-    auto gen = merge->gen();
-    int64_t total_rows = 0;
-    for (;;) {
-      auto next = gen().result();
-      EXPECT_TRUE(next.ok()) << next.status().ToString();
-      if (!next.ok() || !next->has_value()) break;
-      total_rows += (*next)->length;
-    }
-    return total_rows;
-  };
+IndexResults::Ptr MakeRows(std::vector<fts::FtsResult> rows) {
+  return std::make_shared<FtsIndexResults>(std::move(rows));
+}
 
-  // Case 1: query_thread_count=1 (2 segments -> two 1-segment windows) and
-  // query_thread_count=2 with 3 segments (final 1-segment window) must still
-  // dispatch segment recall onto the pool rather than the caller thread.
-  for (const auto &[pool_threads, num_segments] :
-       std::vector<std::pair<uint32_t, size_t>>{{1, 2}, {2, 3}}) {
-    ailego::ThreadPool pool(pool_threads, false);
-    const auto caller_tid = std::this_thread::get_id();
-    std::mutex mu;
-    std::vector<std::thread::id> recall_tids;
-    std::vector<PlanInfo::Ptr> plans;
-    std::vector<Segment::Ptr> segments;
-    for (size_t s = 0; s < num_segments; ++s) {
-      auto produced = std::make_shared<std::atomic<int>>(0);
-      plans.push_back(make_rank_plan(1, 4, 4, produced, [&](int batch_idx) {
-        if (batch_idx == 0) {
-          std::lock_guard<std::mutex> lock(mu);
-          recall_tids.push_back(std::this_thread::get_id());
+TEST(TopKMergeMaterializationTest, RecallWindowsReleaseResultsAndUsePool) {
+  for (uint32_t threads : {1u, 2u}) {
+    ailego::ThreadPool pool(threads, false);
+    // Reverse segment order puts segment 0 alone in the final window.
+    std::weak_ptr<IndexResults> previous;
+    std::weak_ptr<int> lease;
+    std::atomic<int> dispatched{0};
+    std::vector<TopKMergeNode::RecallTask> tasks;
+    for (uint32_t i = 0; i <= threads; ++i) {
+      auto owner = std::make_shared<int>(0);
+      if (i == threads) lease = owner;
+      tasks.push_back([&, i, owner]() -> Result<IndexResults::Ptr> {
+        if (pool.indexof_this() >= 0) ++dispatched;
+        if (i == 0) {
+          EXPECT_TRUE(previous.expired());
+          EXPECT_TRUE(lease.expired());
         }
-      }));
-      segments.push_back(std::make_shared<MinimalFetchSegment>(s));
+        auto result = MakeRows({{0, 2.0f}, {1, 1.0f}});
+        if (i == threads) previous = result;
+        return result;
+      });
     }
-    auto query_info = std::make_shared<QueryInfo>();
-    query_info->set_query_topn(4);
-    auto merge_res =
-        TopKMergeNode::Create(std::move(plans), std::move(segments), query_info,
-                              /*descending=*/true, &pool);
-    ASSERT_TRUE(merge_res) << merge_res.error().message();
-    EXPECT_EQ(drain_merge(*merge_res), 4);
-    ASSERT_EQ(recall_tids.size(), num_segments);
-    for (const auto &tid : recall_tids) {
-      EXPECT_NE(tid, caller_tid);
-      EXPECT_GE(pool.indexof(tid), 0);
-    }
+    auto merge = MakeMerge(std::move(tasks), 2, &pool);
+    ASSERT_TRUE(merge);
+    EXPECT_EQ(dispatched.load(), 0);
+    std::shared_ptr<arrow::RecordBatch> batch;
+    ASSERT_TRUE((*merge)->ReadNext(&batch).ok());
+    ASSERT_TRUE(batch);
+    EXPECT_EQ(batch->num_rows(), 2);
+    EXPECT_EQ(dispatched.load(), static_cast<int>(threads + 1));
+    auto payload =
+        std::static_pointer_cast<arrow::StringArray>(batch->column(0));
+    EXPECT_EQ(payload->GetString(0), "s" + std::to_string(threads) + "_0");
+    EXPECT_EQ(payload->GetString(1), "s" + std::to_string(threads - 1) + "_0");
   }
+}
 
-  // Case 2: Calling from a thread already inside the pool must run inline
-  // without deadlocking.
-  {
-    ailego::ThreadPool pool(1, false);
-    int64_t rows_on_worker = -1;
-    pool.execute_and_wait([&]() {
-      std::vector<PlanInfo::Ptr> plans;
-      std::vector<Segment::Ptr> segments;
-      for (size_t s = 0; s < 2; ++s) {
-        auto produced = std::make_shared<std::atomic<int>>(0);
-        plans.push_back(make_rank_plan(1, 3, 3, produced, nullptr));
-        segments.push_back(std::make_shared<MinimalFetchSegment>(s));
-      }
-      auto query_info = std::make_shared<QueryInfo>();
-      query_info->set_query_topn(3);
-      auto merge_res = TopKMergeNode::Create(std::move(plans),
-                                             std::move(segments), query_info,
-                                             /*descending=*/true, &pool);
-      ASSERT_TRUE(merge_res) << merge_res.error().message();
-      rows_on_worker = drain_merge(*merge_res);
-    });
-    EXPECT_EQ(rows_on_worker, 3);
+TEST(TopKMergeMaterializationTest, NestedRecallRunsInlineAndCapsEachSegment) {
+  ailego::ThreadPool pool(1, false);
+  pool.execute_and_wait([&] {
+    auto recall = [&]() -> Result<IndexResults::Ptr> {
+      EXPECT_GE(pool.indexof_this(), 0);
+      // Consuming the third row would fail the local row ID check.
+      return MakeRows({{0, 2.0f}, {1, 1.0f}, {INVALID_DOC_ID, 0.0f}});
+    };
+    auto merge = MakeMerge({recall, recall}, 2, &pool);
+    ASSERT_TRUE(merge);
+    std::shared_ptr<arrow::RecordBatch> batch;
+    ASSERT_TRUE((*merge)->ReadNext(&batch).ok());
+    ASSERT_TRUE(batch);
+    EXPECT_EQ(batch->num_rows(), 2);
+    EXPECT_TRUE((*merge)->ReadNext(&batch).ok());
+    EXPECT_FALSE(batch);
+  });
+}
+
+TEST(TopKMergeMaterializationTest, WorkerFailureDrainsWindowAndStopsRecall) {
+  ailego::ThreadPool pool(2, false);
+  for (bool throw_error : {true, false}) {
+    std::atomic<int> calls{0};
+    auto ok = [&]() -> Result<IndexResults::Ptr> {
+      ++calls;
+      return MakeRows({{0, 1.0f}});
+    };
+    auto fail = [throw_error]() -> Result<IndexResults::Ptr> {
+      if (throw_error) throw std::runtime_error("recall failed");
+      return tl::make_unexpected(Status::InternalError("recall failed"));
+    };
+    auto merge = MakeMerge({ok, ok, fail}, 1, &pool);
+    ASSERT_TRUE(merge);
+    std::shared_ptr<arrow::RecordBatch> batch;
+    auto status = (*merge)->ReadNext(&batch);
+    EXPECT_TRUE(status.IsExecutionError());
+    EXPECT_NE(status.message().find("recall failed"), std::string::npos);
+    EXPECT_FALSE(batch);
+    EXPECT_EQ(calls.load(), 1);
+    EXPECT_TRUE((*merge)->ReadNext(&batch).ok());
+    EXPECT_FALSE(batch);
+    auto retry = MakeMerge({ok, ok}, 1, &pool);
+    ASSERT_TRUE(retry);
+    EXPECT_TRUE((*retry)->ReadNext(&batch).ok());
+    EXPECT_TRUE(batch);
+    EXPECT_EQ(calls.load(), 3);
   }
+}
 
-  // Case 3: In a 2-segment window producing 98 batches each, the unread
-  // segment must not queue all 98 batches while the other segment is collected.
-  {
-    ailego::ThreadPool pool(2, false);
-    auto seg0_produced = std::make_shared<std::atomic<int>>(0);
-    auto seg1_produced = std::make_shared<std::atomic<int>>(0);
-    std::atomic<int> seg0_count_while_reading_seg1{-1};
+TEST(TopKMergeMaterializationTest, WorkerAllocationFailureReleasesTasks) {
+  ailego::ThreadPool pool(1, false);
+  auto owner = std::make_shared<int>(0);
+  std::weak_ptr<int> lease = owner;
+  auto merge = MakeMerge(
+      {[owner]() -> Result<IndexResults::Ptr> { return MakeRows({}); },
+       []() -> Result<IndexResults::Ptr> { throw std::bad_alloc(); }},
+      1, &pool);
+  ASSERT_TRUE(merge);
+  owner.reset();
+  ASSERT_FALSE(lease.expired());
+  std::shared_ptr<arrow::RecordBatch> batch;
+  EXPECT_TRUE((*merge)->ReadNext(&batch).IsOutOfMemory());
+  EXPECT_FALSE(batch);
+  EXPECT_TRUE(lease.expired());
+}
 
-    std::vector<PlanInfo::Ptr> plans;
-    std::vector<Segment::Ptr> segments;
-    // TopKMergeNode iterates end-1 down to 0, so segment 1 is collected first
-    // while segment 0 waits unread in the same 2-segment window.
-    plans.push_back(make_rank_plan(98, 1024, 100000, seg0_produced, nullptr));
-    plans.push_back(
-        make_rank_plan(98, 1024, 100000, seg1_produced, [&](int batch_idx) {
-          if (batch_idx == 1) {
-            seg0_count_while_reading_seg1.store(
-                seg0_produced->load(std::memory_order_relaxed),
-                std::memory_order_relaxed);
-          }
-        }));
-    segments.push_back(std::make_shared<MinimalFetchSegment>(0));
-    segments.push_back(std::make_shared<MinimalFetchSegment>(1));
-
-    auto query_info = std::make_shared<QueryInfo>();
-    query_info->set_query_topn(5);
-    auto merge_res =
-        TopKMergeNode::Create(std::move(plans), std::move(segments), query_info,
-                              /*descending=*/true, &pool);
-    ASSERT_TRUE(merge_res) << merge_res.error().message();
-    EXPECT_EQ(drain_merge(*merge_res), 5);
-    EXPECT_EQ(seg0_count_while_reading_seg1.load(), 1);
-    EXPECT_EQ(seg0_produced->load(), 98);
-    EXPECT_EQ(seg1_produced->load(), 98);
+TEST(TopKMergeMaterializationTest, DirectReaderTransfersOnceAndPullsBatches) {
+  int calls = 0;
+  auto recall = [&]() -> Result<IndexResults::Ptr> {
+    ++calls;
+    std::vector<fts::FtsResult> rows;
+    for (uint64_t i = 0; i < 1025; ++i) rows.push_back({i, 1.0f});
+    return MakeRows(std::move(rows));
+  };
+  auto merge = MakeMerge({recall, recall}, 1025);
+  ASSERT_TRUE(merge);
+  PlanInfo plan(std::move(*merge));
+  auto reader = plan.execute_to_reader();
+  ASSERT_TRUE(reader);
+  EXPECT_EQ((*reader)->schema(), plan.schema());
+  EXPECT_FALSE(plan.execute_to_reader());
+  EXPECT_EQ(calls, 0);
+  std::shared_ptr<arrow::RecordBatch> batch;
+  for (int rows : {1024, 1}) {
+    ASSERT_TRUE((*reader)->ReadNext(&batch).ok());
+    ASSERT_TRUE(batch);
+    EXPECT_EQ(batch->num_rows(), rows);
+    EXPECT_EQ(calls, 2);
   }
+  EXPECT_TRUE((*reader)->ReadNext(&batch).ok());
+  EXPECT_FALSE(batch);
 
-  // Case 4: A std::bad_alloc thrown during StartProducing() on one segment
-  // must convert into an OutOfMemory error without deadlocking ~ExecPlanImpl(),
-  // and must release the unread peer segment in the same window without
-  // draining its remaining batches.
-  {
-    ailego::ThreadPool pool(2, false);
-    auto seg0_produced = std::make_shared<std::atomic<int>>(0);
-    std::weak_ptr<int> seg0_lease;
-    {
-      auto lease = std::make_shared<int>(1);
-      seg0_lease = lease;
-      std::vector<PlanInfo::Ptr> plans;
-      std::vector<Segment::Ptr> segments;
-      plans.push_back(
-          make_rank_plan(98, 1024, 100000, seg0_produced, [lease](int) {}));
-      auto bad_alloc_schema = MakeRankBatchSchema();
-      using Batch = std::optional<arrow::compute::ExecBatch>;
-      arrow::AsyncGenerator<Batch> throwing_gen = []() -> arrow::Future<Batch> {
-        throw std::bad_alloc();
-      };
-      arrow::acero::Declaration throwing_node{
-          "source", arrow::acero::SourceNodeOptions{
-                        bad_alloc_schema, std::move(throwing_gen),
-                        arrow::compute::Ordering::Implicit()}};
-      throwing_node =
-          arrow::acero::Declaration{"fetch",
-                                    {std::move(throwing_node)},
-                                    arrow::acero::FetchNodeOptions{0, 10}};
-      plans.push_back(std::make_shared<PlanInfo>(std::move(throwing_node),
-                                                 std::move(bad_alloc_schema)));
-      segments.push_back(std::make_shared<MinimalFetchSegment>(0));
-      segments.push_back(std::make_shared<MinimalFetchSegment>(1));
+  auto abandoned = MakeMerge({recall, recall}, 1);
+  ASSERT_TRUE(abandoned);
+  EXPECT_TRUE((*abandoned)->Close().ok());
+  EXPECT_TRUE((*abandoned)->ReadNext(&batch).ok());
+  EXPECT_FALSE(batch);
+  EXPECT_EQ(calls, 2);
+}
 
-      auto query_info = std::make_shared<QueryInfo>();
-      query_info->set_query_topn(10);
-      auto merge_res = TopKMergeNode::Create(std::move(plans),
-                                             std::move(segments), query_info,
-                                             /*descending=*/true, &pool);
-      ASSERT_TRUE(merge_res) << merge_res.error().message();
-      auto gen = (*merge_res)->gen();
-      auto res = gen().result();
-      ASSERT_FALSE(res.ok());
-      EXPECT_TRUE(res.status().IsOutOfMemory()) << res.status().ToString();
-    }
-    EXPECT_LE(seg0_produced->load(std::memory_order_relaxed), 2);
-    EXPECT_TRUE(seg0_lease.expired());
-
-    // Subsequent normal query on the same pool must complete cleanly.
-    std::vector<PlanInfo::Ptr> followup_plans;
-    std::vector<Segment::Ptr> followup_segments;
-    for (size_t s = 0; s < 2; ++s) {
-      auto produced = std::make_shared<std::atomic<int>>(0);
-      followup_plans.push_back(make_rank_plan(1, 3, 3, produced, nullptr));
-      followup_segments.push_back(std::make_shared<MinimalFetchSegment>(s));
-    }
-    auto followup_qi = std::make_shared<QueryInfo>();
-    followup_qi->set_query_topn(4);
-    auto followup_merge = TopKMergeNode::Create(
-        std::move(followup_plans), std::move(followup_segments), followup_qi,
-        /*descending=*/true, &pool);
-    ASSERT_TRUE(followup_merge) << followup_merge.error().message();
-    EXPECT_EQ(drain_merge(*followup_merge), 4);
-  }
+TEST(TopKMergeMaterializationTest, RejectsOverflowAndSkipsZeroLimit) {
+  int calls = 0;
+  auto recall = [&]() -> Result<IndexResults::Ptr> {
+    ++calls;
+    return MakeRows({{INVALID_DOC_ID, 0.0f}});
+  };
+  std::shared_ptr<arrow::RecordBatch> batch;
+  auto empty = MakeMerge({recall}, 0);
+  ASSERT_TRUE(empty);
+  EXPECT_TRUE((*empty)->ReadNext(&batch).ok());
+  EXPECT_FALSE(batch);
+  EXPECT_EQ(calls, 0);
+  auto invalid = MakeMerge({recall}, 1);
+  ASSERT_TRUE(invalid);
+  EXPECT_TRUE((*invalid)->ReadNext(&batch).IsInvalid());
+  EXPECT_FALSE(batch);
 }
 
 }  // namespace

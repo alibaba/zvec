@@ -396,7 +396,13 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
   Optimizer::Ptr optimizer =
       InvertCondOptimizer::CreateInvertCondOptimizer(schema_);
   int num_segments = segments.size();
-  std::vector<PlanInfo::Ptr> segment_plans(segments.size());
+  std::vector<PlanInfo::Ptr> segment_plans;
+  std::vector<TopKMergeNode::RecallTask> recall_tasks;
+  if (merge_topk) {
+    recall_tasks.resize(segments.size());
+  } else {
+    segment_plans.resize(segments.size());
+  }
   for (int idx = 0; idx < num_segments; ++idx) {
     auto &segment = segments[idx];
     auto &segment_query_info = (*query_infos)[idx];
@@ -436,15 +442,25 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
           std::make_unique<cp::Expression>(std::move(filter.value()));
     }
 
+    if (merge_topk) {
+      auto doc_filter = build_doc_filter(segment, segment_query_info,
+                                         forward_filter, single_stage_search);
+      auto recall = segment_query_info->vector_cond_info()
+                        ? VectorRecallNode::Recall
+                        : FtsRecallNode::Recall;
+      recall_tasks[idx] = [segment, info = std::move(segment_query_info),
+                           filter = std::move(doc_filter),
+                           recall] { return recall(segment, info, filter); };
+      continue;
+    }
+
     Result<PlanInfo::Ptr> seg_plan;
     if (segment_query_info->vector_cond_info()) {
       seg_plan = vector_scan(segment, std::move(segment_query_info),
-                             std::move(forward_filter), single_stage_search,
-                             merge_topk);
+                             std::move(forward_filter), single_stage_search);
     } else if (segment_query_info->fts_cond_info()) {
-      seg_plan =
-          fts_scan(segment, std::move(segment_query_info),
-                   std::move(forward_filter), single_stage_search, merge_topk);
+      seg_plan = fts_scan(segment, std::move(segment_query_info),
+                          std::move(forward_filter), single_stage_search);
     } else if (segment_query_info->invert_cond()) {
       seg_plan = invert_scan(segment, std::move(segment_query_info),
                              std::move(forward_filter));
@@ -459,10 +475,8 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
     if (segments.size() == 1) {
       return seg_plan;
     }
-    if (!merge_topk) {
-      auto status = seg_plan.value()->project(output_columns);
-      if (!status.ok()) return tl::make_unexpected(status);
-    }
+    auto status = seg_plan.value()->project(output_columns);
+    if (!status.ok()) return tl::make_unexpected(status);
     segment_plans[idx] = std::move(seg_plan.value());
   }
 
@@ -471,16 +485,12 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
   if (merge_topk) {
     const bool descending = has_vector ? vector_is_reverse : true;
     auto merge_res =
-        TopKMergeNode::Create(std::move(segment_plans), segments,
+        TopKMergeNode::Create(std::move(recall_tasks), segments,
                               std::move(output_query_info), descending, pool);
     if (!merge_res) {
       return tl::make_unexpected(merge_res.error());
     }
-    auto merge = std::move(merge_res.value());
-    ac::Declaration node{"source",
-                         ac::SourceNodeOptions{merge->schema(), merge->gen(),
-                                               cp::Ordering::Implicit()}};
-    return std::make_shared<PlanInfo>(std::move(node), merge->schema());
+    return std::make_shared<PlanInfo>(std::move(merge_res.value()));
   }
   auto recall_node =
       std::make_shared<SegmentNode>(std::move(segment_plans), pool);
@@ -609,16 +619,15 @@ DocFilter::Ptr QueryPlanner::build_doc_filter(
 Result<PlanInfo::Ptr> QueryPlanner::vector_scan(
     Segment::Ptr seg, QueryInfo::Ptr query_info,
     std::unique_ptr<arrow::compute::Expression> forward_filter,
-    bool single_stage_search, bool rank_only) {
+    bool single_stage_search) {
   auto doc_filter =
       build_doc_filter(seg, query_info, forward_filter, single_stage_search);
 
   int topn = query_info->query_topn();
   int batch_size = get_batch_size(*query_info, false);
-  if (rank_only) batch_size = std::min(batch_size, 1024);
   auto recall_node = std::make_shared<VectorRecallNode>(
       std::move(seg), std::move(query_info), std::move(doc_filter), batch_size,
-      single_stage_search, rank_only);
+      single_stage_search);
 
   auto source_node_options =
       arrow::acero::SourceNodeOptions{recall_node->schema(), recall_node->gen(),
@@ -693,16 +702,14 @@ Result<PlanInfo::Ptr> QueryPlanner::invert_scan(
 Result<PlanInfo::Ptr> QueryPlanner::fts_scan(
     Segment::Ptr seg, QueryInfo::Ptr query_info,
     std::unique_ptr<arrow::compute::Expression> forward_filter,
-    bool single_stage_search, bool rank_only) {
+    bool single_stage_search) {
   auto doc_filter =
       build_doc_filter(seg, query_info, forward_filter, single_stage_search);
 
   auto topn = query_info->query_topn();
   int batch_size = get_batch_size(*query_info, false);
-  if (rank_only) batch_size = std::min(batch_size, 1024);
   auto recall_node = std::make_shared<FtsRecallNode>(
-      std::move(seg), std::move(query_info), std::move(doc_filter), batch_size,
-      rank_only);
+      std::move(seg), std::move(query_info), std::move(doc_filter), batch_size);
 
   auto source_node_options =
       arrow::acero::SourceNodeOptions{recall_node->schema(), recall_node->gen(),
