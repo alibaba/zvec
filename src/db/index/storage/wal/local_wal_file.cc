@@ -13,9 +13,9 @@
 // limitations under the License.
 
 #include "local_wal_file.h"
+#include <exception>
 #include <limits>
 #include <new>
-#include <stdexcept>
 #ifndef _WIN32
 #include <sys/uio.h>
 #include <cerrno>
@@ -236,12 +236,13 @@ Result<std::optional<std::string>> LocalWalFile::read_record() {
   RecordHeader header;
   if (remaining < sizeof(header)) return std::nullopt;
   if (file_.read(read_offset_, &header, sizeof(header)) != sizeof(header)) {
-    return tl::make_unexpected(
-        Status::InternalError("Failed to read WAL record header"));
+    return tl::make_unexpected(Status::InternalError(
+        "Cannot read the WAL record header at byte offset ", read_offset_,
+        "."));
   }
   if (header.length == 0) {
-    return tl::make_unexpected(
-        Status::InternalError("WAL record has zero length"));
+    return tl::make_unexpected(Status::InternalError(
+        "WAL record at byte offset ", read_offset_, " has zero length."));
   }
   if (header.length > remaining - sizeof(header)) return std::nullopt;
 
@@ -249,20 +250,23 @@ Result<std::optional<std::string>> LocalWalFile::read_record() {
   try {
     payload.resize(header.length);
   } catch (const std::bad_alloc &) {
-    return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
-                                      "Unable to allocate WAL record buffer"));
-  } catch (const std::length_error &) {
-    return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
-                                      "WAL record exceeds string capacity"));
+    return tl::make_unexpected(
+        Status(StatusCode::RESOURCE_EXHAUSTED,
+               "Insufficient memory to read the WAL record payload."));
+  } catch (const std::exception &error) {
+    return tl::make_unexpected(
+        Status::InternalError("Cannot allocate ", header.length,
+                              " bytes for the WAL record. ", error.what()));
   }
   if (file_.read(read_offset_ + sizeof(header), payload.data(),
                  payload.size()) != payload.size()) {
-    return tl::make_unexpected(
-        Status::InternalError("Failed to read WAL record payload"));
+    return tl::make_unexpected(Status::InternalError(
+        "Cannot read ", header.length, " bytes of WAL payload at byte offset ",
+        read_offset_ + sizeof(header), "."));
   }
   if (ailego::Crc32c::Hash(payload.data(), payload.size(), 0) != header.crc) {
-    return tl::make_unexpected(
-        Status::InternalError("WAL record CRC mismatch"));
+    return tl::make_unexpected(Status::InternalError(
+        "CRC mismatch for the WAL record at byte offset ", read_offset_, "."));
   }
   read_offset_ += sizeof(header) + payload.size();
   return std::optional<std::string>(std::move(payload));

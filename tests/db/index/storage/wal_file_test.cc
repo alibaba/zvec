@@ -472,7 +472,12 @@ TEST_F(WalFileTest, CorruptRecordStopsReadingAndBlocksAppends) {
     auto result = wal->next();
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error().code(), StatusCode::INTERNAL_ERROR);
-    EXPECT_NE(result.error().message().find("CRC mismatch"), std::string::npos);
+    const auto &message = result.error().message();
+    EXPECT_NE(message.find("CRC mismatch"), std::string::npos) << message;
+    EXPECT_NE(message.find("byte offset " +
+                           std::to_string(header + damage.index * frame)),
+              std::string::npos)
+        << message;
     EXPECT_NE(wal->append("after corruption"), 0);
     EXPECT_NE(wal->flush(), 0);
     ASSERT_EQ(wal->close(), 0);

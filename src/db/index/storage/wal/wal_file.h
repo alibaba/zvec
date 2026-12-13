@@ -51,10 +51,14 @@ class WalFile {
  public:
   // The caller owns the bytes. No reference is retained after append returns.
   virtual int append(std::string_view data) = 0;
+
   // Prepare before next(), including after an intervening append.
   virtual int prepare_for_read() = 0;
-  // A successful empty optional means EOF or an incomplete final crash record.
-  // Read failures and complete but corrupt records return an error.
+
+  // next() returns one of three results.
+  // 1. Success with a string containing the CRC-verified payload.
+  // 2. Success with std::nullopt at EOF or for an incomplete final record.
+  // 3. An error status if the read fails or a record is corrupt.
   virtual Result<std::optional<std::string>> next() = 0;
 
  public:

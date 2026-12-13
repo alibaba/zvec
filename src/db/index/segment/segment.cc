@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <map>
 #include <memory>
@@ -340,6 +341,7 @@ class SegmentImpl : public Segment,
   Status internal_delete(const Doc &doc);
 
   Status recover();
+  Result<Doc::Ptr> read_wal_document(WalFile &wal, uint64_t *next_doc_id) const;
   Status append_wal(const Doc &doc);
   Status update_version(uint32_t delete_snapshot_path_suffix);
 
@@ -4911,60 +4913,6 @@ Status SegmentImpl::init_memory_components() {
   return Status::OK();
 }
 
-namespace {
-
-// A null document denotes the end of the complete WAL prefix. Check every
-// record against the same row allocation order used by internal_insert().
-Result<Doc::Ptr> ReadWalDocument(WalFile &wal,
-                                 const CollectionSchema::Ptr &schema,
-                                 uint64_t *next_doc_id) try {
-  auto record = wal.next();
-  if (!record) return tl::make_unexpected(record.error());
-  if (!*record) return Doc::Ptr{};
-
-  const auto &bytes = **record;
-  auto doc = Doc::deserialize(reinterpret_cast<const uint8_t *>(bytes.data()),
-                              bytes.size());
-  if (!doc) {
-    return tl::make_unexpected(Status::InternalError("Corrupt WAL document"));
-  }
-
-  // Upserts are resolved at write time. Recovery cannot infer a predecessor
-  // from the ID map, which may already contain the replacement.
-  const auto op = doc->get_operator();
-  if (op != Operator::INSERT && op != Operator::UPDATE &&
-      op != Operator::DELETE) {
-    return tl::make_unexpected(Status::NotSupported(
-        "Unsupported WAL operator[", static_cast<uint32_t>(op), "]"));
-  }
-  if (op != Operator::INSERT && doc->doc_id() >= *next_doc_id) {
-    return tl::make_unexpected(
-        Status::InternalError("Invalid WAL predecessor"));
-  }
-  if (op != Operator::DELETE) {
-    // UPDATE records contain the full merged row, just like INSERT records.
-    auto status = doc->validate_and_sanitize(schema);
-    if (!status.ok()) {
-      return tl::make_unexpected(
-          Status::InternalError("Invalid WAL document: ", status.message()));
-    }
-    if (*next_doc_id == std::numeric_limits<uint64_t>::max()) {
-      return tl::make_unexpected(
-          Status::InternalError("WAL document ID overflow"));
-    }
-    ++*next_doc_id;
-  }
-  return doc;
-} catch (const std::bad_alloc &) {
-  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
-                                    "Unable to allocate WAL document"));
-} catch (const std::length_error &) {
-  return tl::make_unexpected(
-      Status::InternalError("Invalid WAL document length"));
-}
-
-}  // namespace
-
 Status SegmentImpl::recover() {
   const auto &block = segment_meta_->writing_forward_block().value();
   const auto first_replay_id = block.min_doc_id();
@@ -4972,19 +4920,23 @@ Status SegmentImpl::recover() {
   const auto wal_file_path = FileHelper::MakeWalPath(path_, id(), block.id_);
   if (!FileHelper::FileExists(wal_file_path)) return Status::OK();
 
-  auto wal = WalFile::Create(wal_file_path);
+  WalFilePtr wal;
   WalOptions options;
   options.read_only = options_.read_only_;
-  if (wal->open(options) != 0 || wal->prepare_for_read() != 0) {
-    return Status::InternalError("Failed to open WAL for recovery: ",
-                                 wal_file_path);
+  if (WalFile::CreateAndOpen(wal_file_path, options, &wal) != 0) {
+    return Status::InternalError("Cannot open WAL file '", wal_file_path,
+                                 "' for segment ", id());
+  }
+  if (wal->prepare_for_read() != 0) {
+    return Status::InternalError("Cannot read or validate the WAL header in '",
+                                 wal_file_path, "' for segment ", id());
   }
   if (options_.read_only_) {
     if (wal->has_record()) {
       return Status::FailedPrecondition(
-          "Collection requires WAL recovery; open with read_only=false and "
-          "close it before opening read-only. WAL path: ",
-          wal_file_path);
+          "Collection requires WAL recovery for '", wal_file_path,
+          "'. Open the collection with read_only=false and close it before "
+          "reopening it in read-only mode.");
     }
     return Status::OK();
   }
@@ -4995,23 +4947,34 @@ Status SegmentImpl::recover() {
   std::unordered_map<std::string, uint64_t> replayed_rows;
   std::unordered_map<uint64_t, uint64_t> replacement_by_predecessor;
 
-  // Validate before applying any record. Closing a failed open can persist
-  // ID map changes, so discovering a corrupt suffix during replay is too late.
+  auto recovery_error = [&](size_t record, const Status &error) {
+    return Status(error.code(),
+                  ailego::StringHelper::Concat(
+                      "WAL recovery failed for segment ", id(), " at record ",
+                      record, " in '", wal_file_path, "'. ", error.message()));
+  };
+
+  // Pass 1 checks each complete record's checksum, document and operation.
+  // A local counter simulates ID allocation so we can check predecessor IDs
+  // without modifying the segment. An incomplete final record ends the scan.
+  //
+  // Pass 2 rewinds the WAL, resets the counter and applies the same records
+  // in order. Reading twice avoids buffering all documents in memory.
+  // A storage failure during replay can still leave partial changes on disk.
+  //
+  // With two passes we can detect corruption before updating the collection.
+  // The first pass must be read-only because earlier updates could persist even
+  // if a later record is corrupt and opening the collection fails.
   for (bool replay : {false, true}) {
     if (replay && wal->prepare_for_read() != 0) {
-      return Status::InternalError("Failed to rewind WAL: ", wal_file_path);
+      return Status::InternalError("Cannot rewind WAL file '", wal_file_path,
+                                   "' to replay segment ", id());
     }
     uint64_t next_doc_id = first_replay_id;
     record_number = 0;
     while (true) {
-      auto result = ReadWalDocument(*wal, collection_schema_, &next_doc_id);
-      if (!result) {
-        const auto &error = result.error();
-        return Status(error.code(), ailego::StringHelper::Concat(
-                                        error.message(), ": path[",
-                                        wal_file_path, "], segment[", id(),
-                                        "], record[", record_number + 1, "]"));
-      }
+      auto result = read_wal_document(*wal, &next_doc_id);
+      if (!result) return recovery_error(record_number + 1, result.error());
       const auto &doc = *result;
       if (!doc) break;
       ++record_number;
@@ -5019,7 +4982,7 @@ Status SegmentImpl::recover() {
 
       if (fts_indexer_) {
         auto s = fts_indexer_->prepare_write(*doc);
-        CHECK_RETURN_STATUS(s);
+        if (!s.ok()) return recovery_error(record_number, s);
       }
 
       Status status;
@@ -5057,12 +5020,7 @@ Status SegmentImpl::recover() {
       }
 
       if (!status.ok()) {
-        LOG_ERROR(
-            "WAL record recovery failed: path[%s], segment[%d], record[%zu], "
-            "operator[%d], reason[%s]",
-            wal_file_path.c_str(), id(), record_number, static_cast<int>(op),
-            status.message().c_str());
-        return status;
+        return recovery_error(record_number, status);
       }
     }
   }
@@ -5072,10 +5030,55 @@ Status SegmentImpl::recover() {
       "insert[%zu], update[%zu], delete[%zu]",
       wal_file_path.c_str(), id(), record_number, inserts, updates, deletes);
 
-  // Keep the validated boundary for subsequent appends. Flush and optimize
-  // also need this handle to checkpoint the replayed rows.
   wal_file_ = std::move(wal);
   return Status::OK();
+}
+
+Result<Doc::Ptr> SegmentImpl::read_wal_document(WalFile &wal,
+                                                uint64_t *next_doc_id) const
+    try {
+  auto record = wal.next();
+  if (!record) return tl::make_unexpected(record.error());
+  if (!*record) return Doc::Ptr{};
+
+  const auto &bytes = **record;
+  auto doc = Doc::deserialize(reinterpret_cast<const uint8_t *>(bytes.data()),
+                              bytes.size());
+  if (!doc) {
+    return tl::make_unexpected(Status::InternalError(
+        "Cannot decode the document payload (", bytes.size(), " bytes)."));
+  }
+
+  const auto op = doc->get_operator();
+  if (op != Operator::INSERT && op != Operator::UPDATE &&
+      op != Operator::DELETE) {
+    const auto operation = op == Operator::UPSERT
+                               ? "UPSERT"
+                               : std::to_string(static_cast<uint32_t>(op));
+    return tl::make_unexpected(Status::NotSupported(
+        "Cannot replay ", operation, ". Expected INSERT, UPDATE, or DELETE."));
+  }
+  if (op != Operator::INSERT && doc->doc_id() >= *next_doc_id) {
+    return tl::make_unexpected(
+        Status::InternalError(op == Operator::UPDATE ? "UPDATE" : "DELETE",
+                              " references document ID ", doc->doc_id(),
+                              ". Expected an ID below ", *next_doc_id, "."));
+  }
+  if (op != Operator::DELETE) {
+    auto status = doc->validate_and_sanitize(collection_schema_);
+    if (!status.ok()) {
+      return tl::make_unexpected(Status::InternalError(status.message()));
+    }
+    ++*next_doc_id;
+  }
+  return doc;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(
+      Status(StatusCode::RESOURCE_EXHAUSTED,
+             "Insufficient memory to decode the document."));
+} catch (const std::exception &error) {
+  return tl::make_unexpected(
+      Status::InternalError("Cannot decode the document. ", error.what()));
 }
 
 Status SegmentImpl::append_wal(const Doc &doc) {

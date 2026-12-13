@@ -380,7 +380,10 @@ TEST_F(WalRecoveryDeathTest, CorruptWalFailsOpenWithoutReplacingFiles) {
   for (int attempt = 0; attempt < 2; ++attempt) {
     auto opened = Collection::Open(path_, CollectionOptions{});
     ASSERT_FALSE(opened.has_value());
-    EXPECT_NE(opened.error().message().find("CRC mismatch"), std::string::npos);
+    const auto &message = opened.error().message();
+    EXPECT_NE(message.find("record 2"), std::string::npos) << message;
+    EXPECT_NE(message.find(wal_path), std::string::npos) << message;
+    EXPECT_NE(message.find("CRC mismatch"), std::string::npos) << message;
     EXPECT_EQ(ReadFileBytes(wal_path), bytes);
     EXPECT_EQ(ReadManifests(path_), manifests);
   }
@@ -550,9 +553,10 @@ TEST_P(InvalidWalPayloadDeathTest, FailsBeforeApplyingValidPrefix) {
   ASSERT_EQ(docs.size(), 3u);
   const auto invalid = GetParam();
   auto expected_code = StatusCode::INTERNAL_ERROR;
-  const char *expected_message = "Corrupt WAL document";
+  std::string expected_message = "Cannot decode the document payload";
   switch (invalid) {
     case InvalidPayload::Truncated:
+      expected_message += " (3 bytes)";
       break;
     case InvalidPayload::WrongFieldType:
       docs.back()->set<int32_t>("text", 42);
@@ -567,12 +571,16 @@ TEST_P(InvalidWalPayloadDeathTest, FailsBeforeApplyingValidPrefix) {
                                     ? Operator::UPDATE
                                     : Operator::DELETE);
       docs.back()->set_doc_id(std::numeric_limits<uint64_t>::max());
-      expected_message = "Invalid WAL predecessor";
+      expected_message =
+          invalid == InvalidPayload::UpdateFutureRow ? "UPDATE" : "DELETE";
+      expected_message += " references document ID " +
+                          std::to_string(docs.back()->doc_id()) +
+                          ". Expected an ID below 3.";
       break;
     case InvalidPayload::UnresolvedUpsert:
       docs.back()->set_operator(Operator::UPSERT);
       expected_code = StatusCode::NOT_SUPPORTED;
-      expected_message = "Unsupported WAL operator";
+      expected_message = "Cannot replay UPSERT";
       break;
   }
   const auto wal_path = FindWal(path_);
@@ -606,8 +614,11 @@ TEST_P(InvalidWalPayloadDeathTest, FailsBeforeApplyingValidPrefix) {
     auto opened = Collection::Open(path_, CollectionOptions{});
     ASSERT_FALSE(opened.has_value());
     EXPECT_EQ(opened.error().code(), expected_code);
-    EXPECT_NE(opened.error().message().find(expected_message),
-              std::string::npos);
+    const auto &message = opened.error().message();
+    EXPECT_NE(message.find("segment 0 at record 3"), std::string::npos)
+        << message;
+    EXPECT_NE(message.find(wal_path), std::string::npos) << message;
+    EXPECT_NE(message.find(expected_message), std::string::npos) << message;
     EXPECT_EQ(ReadFileBytes(wal_path), bytes);
     EXPECT_EQ(ReadManifests(path_), manifests);
     auto map = IDMap::CreateAndOpen("wal_recovery", idmap_path, false, true);
