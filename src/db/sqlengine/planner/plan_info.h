@@ -15,7 +15,6 @@
 #pragma once
 
 #include <memory>
-#include <string>
 #include <variant>
 #include <vector>
 #include <arrow/acero/api.h>
@@ -42,10 +41,12 @@ class PlanInfo {
 
   Result<Reader> execute_to_reader();
 
-  Status project(const std::vector<std::string> &columns);
-
   std::shared_ptr<arrow::Schema> schema() const {
     return schema_;
+  }
+
+  arrow::acero::Declaration take_plan() {
+    return std::get<arrow::acero::Declaration>(std::move(plan_));
   }
 
  private:

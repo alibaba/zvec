@@ -28,9 +28,7 @@ class TopKMergeNode : public arrow::RecordBatchReader {
   TopKMergeNode(PrivateTag, std::vector<RecallTask> tasks,
                 std::vector<Segment::Ptr> segments, uint32_t topn,
                 bool descending, ailego::ThreadPool *pool,
-                std::shared_ptr<arrow::Schema> schema,
-                std::vector<std::string> scalar_fields,
-                std::vector<FieldAndSchema> vector_fields);
+                std::shared_ptr<arrow::Schema> schema, QueryInfo::Ptr output);
 
   std::shared_ptr<arrow::Schema> schema() const override {
     return schema_;
@@ -56,8 +54,7 @@ class TopKMergeNode : public arrow::RecordBatchReader {
   }
   ailego::ThreadPool *pool_;
   std::shared_ptr<arrow::Schema> schema_;
-  std::vector<std::string> scalar_fields_;
-  std::vector<FieldAndSchema> vector_fields_;
+  QueryInfo::Ptr output_;
   size_t offset_{0};
 };
 

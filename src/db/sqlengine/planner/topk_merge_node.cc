@@ -6,44 +6,11 @@
 #include <exception>
 #include <limits>
 #include <new>
-#include <string_view>
-#include <unordered_set>
 #include <arrow/compute/api.h>
 #include "db/sqlengine/common/util.h"
 #include "db/sqlengine/planner/ops/fetch_vector_op.h"
 
 namespace zvec::sqlengine {
-namespace {
-
-std::vector<std::string> DeduplicateFieldNames(
-    const std::vector<std::string> &names) {
-  std::vector<std::string> unique;
-  unique.reserve(names.size());
-  std::unordered_set<std::string_view> seen;
-  seen.reserve(names.size());
-  for (const auto &name : names) {
-    if (seen.insert(name).second) {
-      unique.push_back(name);
-    }
-  }
-  return unique;
-}
-
-std::vector<FieldAndSchema> DeduplicateVectorFields(
-    const std::vector<FieldAndSchema> &fields) {
-  std::vector<FieldAndSchema> unique;
-  unique.reserve(fields.size());
-  std::unordered_set<std::string_view> seen;
-  seen.reserve(fields.size());
-  for (const auto &field : fields) {
-    if (seen.insert(field.field_name).second) {
-      unique.push_back(field);
-    }
-  }
-  return unique;
-}
-
-}  // namespace
 
 Result<std::unique_ptr<TopKMergeNode>> TopKMergeNode::Create(
     std::vector<RecallTask> tasks, std::vector<Segment::Ptr> segments,
@@ -56,47 +23,33 @@ Result<std::unique_ptr<TopKMergeNode>> TopKMergeNode::Create(
     return tl::make_unexpected(
         Status::InternalError("Invalid topK recall plan"));
   }
-  auto scalar_fields =
-      DeduplicateFieldNames(output->get_selected_scalar_field_names());
-  auto table = segments.front()->fetch(scalar_fields, std::vector<int>{});
+  auto table = segments.front()->fetch(
+      output->get_selected_scalar_field_names(), std::vector<int>{});
   if (!table) {
     return tl::make_unexpected(
         Status::InternalError("Cannot build topK result schema"));
   }
   auto schema =
       Util::append_field(*table->schema(), FIELD_SCORE, arrow::float32());
-  std::vector<FieldAndSchema> vector_fields;
-  if (!output->fts_cond_info() && output->is_include_vector()) {
-    vector_fields = DeduplicateVectorFields(output->selected_vector_fields());
-    for (const auto &field : vector_fields) {
-      if (field.field_schema_ptr->is_dense_vector()) {
-        schema = Util::append_field(*schema, field.field_name, arrow::binary());
-      } else {
-        schema =
-            Util::append_field(*schema, field.field_name, Util::sparse_type());
-      }
-    }
-  }
+  schema = FetchVectorOp::append_vector_schema(*output, std::move(schema));
+  const auto topn = output->query_topn();
   return std::make_unique<TopKMergeNode>(
-      PrivateTag{}, std::move(tasks), std::move(segments), output->query_topn(),
-      descending, pool, std::move(schema), std::move(scalar_fields),
-      std::move(vector_fields));
+      PrivateTag{}, std::move(tasks), std::move(segments), topn, descending,
+      pool, std::move(schema), std::move(output));
 }
 
 TopKMergeNode::TopKMergeNode(PrivateTag, std::vector<RecallTask> tasks,
                              std::vector<Segment::Ptr> segments, uint32_t topn,
                              bool descending, ailego::ThreadPool *pool,
                              std::shared_ptr<arrow::Schema> schema,
-                             std::vector<std::string> scalar_fields,
-                             std::vector<FieldAndSchema> vector_fields)
+                             QueryInfo::Ptr output)
     : tasks_(std::move(tasks)),
       segments_(std::move(segments)),
       topn_(topn),
       candidates_(topn, descending),
       pool_(pool),
       schema_(std::move(schema)),
-      scalar_fields_(std::move(scalar_fields)),
-      vector_fields_(std::move(vector_fields)) {}
+      output_(std::move(output)) {}
 
 arrow::Status TopKMergeNode::collect(size_t segment, IndexResults &results) {
   auto iter = results.create_iterator();
@@ -165,29 +118,15 @@ arrow::Status TopKMergeNode::prepare() {
 arrow::Result<std::shared_ptr<arrow::RecordBatch>> TopKMergeNode::fetch(
     size_t segment, const std::vector<int> &rows,
     std::shared_ptr<arrow::Array> scores) const {
-  auto table = segments_[segment]->fetch(scalar_fields_, rows);
+  auto table = segments_[segment]->fetch(
+      output_->get_selected_scalar_field_names(), rows);
   if (!table) return arrow::Status::ExecutionError("Cannot fetch topK winners");
   ARROW_ASSIGN_OR_RAISE(auto batch, table->CombineChunksToBatch());
   ARROW_ASSIGN_OR_RAISE(
       batch,
       batch->AddColumn(batch->num_columns(), FIELD_SCORE, std::move(scores)));
-  for (const auto &field : vector_fields_) {
-    Result<std::shared_ptr<arrow::Array>> array_res;
-    if (field.field_schema_ptr->is_dense_vector()) {
-      array_res = FetchVectorOp::fetch_dense_vector(*segments_[segment],
-                                                    field.field_name, rows);
-    } else {
-      array_res = FetchVectorOp::fetch_sparse_vector(*segments_[segment],
-                                                     field.field_name, rows);
-    }
-    if (!array_res) {
-      return arrow::Status::ExecutionError("fetch vector failed:",
-                                           array_res.error().c_str());
-    }
-    ARROW_ASSIGN_OR_RAISE(
-        batch, batch->AddColumn(batch->num_columns(), field.field_name,
-                                std::move(array_res.value())));
-  }
+  ARROW_RETURN_NOT_OK(FetchVectorOp::append_vector_columns(
+      *segments_[segment], *output_, rows, &batch));
   return batch;
 }
 
@@ -303,6 +242,7 @@ arrow::Status TopKMergeNode::ReadNext(
 arrow::Status TopKMergeNode::Close() {
   tasks_.clear();
   segments_.clear();
+  output_.reset();
   return arrow::Status::OK();
 }
 

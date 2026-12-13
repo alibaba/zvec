@@ -17,6 +17,7 @@
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/config.h>
 #include "db/sqlengine/common/util.h"
+#include "db/sqlengine/planner/ops/fetch_vector_op.h"
 
 namespace cp = arrow::compute;
 
@@ -27,12 +28,14 @@ FtsRecallNode::FtsRecallNode(Segment::Ptr segment, QueryInfo::Ptr query_info,
     : segment_(std::move(segment)),
       query_info_(std::move(query_info)),
       doc_filter_(std::move(doc_filter)),
-      fetched_columns_(query_info_->get_all_fetched_scalar_field_names()),
+      fetched_columns_(query_info_->get_selected_scalar_field_names()),
       batch_size_(batch_size) {
   auto table = segment_->fetch(fetched_columns_, std::vector<int>{});
   // Append BM25 score column so downstream fill_doc_score() surfaces it to
   // the Python Doc.score, matching the vector-recall path.
   schema_ = Util::append_field(*table->schema(), FIELD_SCORE, arrow::float32());
+  schema_ =
+      FetchVectorOp::append_vector_schema(*query_info_, std::move(schema_));
 }
 
 arrow::AsyncGenerator<std::optional<cp::ExecBatch>> FtsRecallNode::gen() {
@@ -101,7 +104,14 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> FtsRecallNode::gen() {
           arrow::Status::ExecutionError("add score column failed:",
                                         with_score.status().ToString()));
     }
-    cp::ExecBatch exec_batch(*with_score.ValueUnsafe());
+    record_batch = std::move(with_score.ValueUnsafe());
+    auto vec_status = FetchVectorOp::append_vector_columns(
+        *self->segment_, *self->query_info_, indices, &record_batch);
+    if (!vec_status.ok()) {
+      return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
+          vec_status);
+    }
+    cp::ExecBatch exec_batch(*record_batch);
     return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
         std::move(exec_batch));
   };
