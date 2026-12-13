@@ -30,6 +30,7 @@
 #include <functional>
 #include <future>
 #include <limits>
+#include <mutex>
 #include <new>
 #include <numeric>
 #include <random>
@@ -93,6 +94,18 @@ struct QueueResidentSampleTestPeer {
   }
   static void stop_background() {
     MemoryLimitPool::get_instance().stop_background_evictor();
+  }
+  static auto hold_page_capacity(MemoryLimitPool &pool) {
+    // Model a competing request reserving all remaining page headroom.
+    // wait_for_available counts the wait before taking capacity_mutex_.
+    // Restore headroom before unlocking so the timed wait cannot expire
+    // while the test thread is descheduled.
+    std::unique_lock<std::mutex> lock(pool.capacity_mutex_);
+    const size_t bytes = pool.available();
+    pool.native_waiting_bytes_.fetch_add(bytes);
+    return ScopeGuard::Make([&pool, bytes, lock = std::move(lock)] {
+      pool.native_waiting_bytes_.fetch_sub(bytes);
+    });
   }
   static bool init_background_pool(size_t bytes) {
     auto &pool = MemoryLimitPool::get_instance();
@@ -599,23 +612,26 @@ TEST_F(BufferPoolTest, RequiredPageRetriesAfterItsLastWait) {
   ASSERT_EQ(0, pool.init());
 
   auto &memory = MemoryLimitPool::get_instance();
-  const size_t pressure = memory.available();
-  ASSERT_TRUE(memory.try_charge_external(pressure));
-  const auto waits = memory.stats().capacity_waits;
-  auto required = std::async(std::launch::async, [&] {
-    char *page = pool.acquire_buffer(0, /*retry=*/1);
-    if (page) pool.get_handle().release_one(0);
-    return page != nullptr;
-  });
-  const auto deadline = std::chrono::steady_clock::now() + 1s;
-  while (memory.stats().capacity_waits == waits &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::yield();
+  const auto before = memory.stats();
+  std::future<bool> required;
+  {
+    auto pressure = QueueResidentSampleTestPeer::hold_page_capacity(memory);
+    required = std::async(std::launch::async, [&] {
+      char *page = pool.acquire_buffer(0, /*retry=*/1);
+      if (page) pool.get_handle().release_one(0);
+      return page != nullptr;
+    });
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (memory.stats().capacity_waits == before.capacity_waits &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    ASSERT_GT(memory.stats().capacity_waits, before.capacity_waits);
   }
-  const bool waited = memory.stats().capacity_waits > waits;
-  memory.release_external(pressure);
-  ASSERT_TRUE(waited);
   EXPECT_TRUE(required.get());
+  const auto after = memory.stats();
+  EXPECT_EQ(before.capacity_waits + 1, after.capacity_waits);
+  EXPECT_EQ(before.capacity_wait_timeouts, after.capacity_wait_timeouts);
 }
 
 TEST_F(BufferPoolTest, WritableBypassJoinsConcurrentLoadBeforeReading) {
