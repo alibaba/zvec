@@ -196,7 +196,7 @@ class WalRecoveryDeathTest : public ::testing::Test {
     ailego::FileHelper::RemovePath(path_.c_str());
   }
 
-  void CheckCommittedPredecessor(bool separate_segment) {
+  void check_committed_predecessor(bool separate_segment) {
     ASSERT_EXIT(WriteUpsertsAndExit(path_, true, false, separate_segment),
                 ::testing::ExitedWithCode(0), "");
     if (!::testing::internal::InDeathTestChild()) {
@@ -508,11 +508,11 @@ TEST_F(WalRecoveryDeathTest, UpsertsReplayEvenWhenIdMapIsAhead) {
 }
 
 TEST_F(WalRecoveryDeathTest, UpsertsReplacePriorRowInWritingSegment) {
-  ASSERT_NO_FATAL_FAILURE(CheckCommittedPredecessor(false));
+  ASSERT_NO_FATAL_FAILURE(check_committed_predecessor(false));
 }
 
 TEST_F(WalRecoveryDeathTest, UpsertsReplacePriorRowInPersistedSegment) {
-  ASSERT_NO_FATAL_FAILURE(CheckCommittedPredecessor(true));
+  ASSERT_NO_FATAL_FAILURE(check_committed_predecessor(true));
 }
 
 TEST_F(WalRecoveryDeathTest, UpsertWalRecordsInsertOrUpdatePredecessor) {

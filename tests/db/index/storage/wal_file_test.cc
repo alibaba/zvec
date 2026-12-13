@@ -47,7 +47,7 @@ class WalFileTest : public testing::Test {
     zvec::test_util::RemoveTestFiles("./data.wal.*");
   }
 
-  std::string ReadRecord(const WalFilePtr &wal_file) {
+  std::string read_record(const WalFilePtr &wal_file) {
     auto result = wal_file->next();
     EXPECT_TRUE(result.has_value())
         << (result.has_value() ? "" : result.error().message());
@@ -80,8 +80,8 @@ TEST_F(WalFileTest, ReadOnlyRejectsWritesAndPreservesRecords) {
   EXPECT_NE(0, wal->flush());
   EXPECT_NE(0, wal->remove());
   ASSERT_EQ(0, wal->prepare_for_read());
-  EXPECT_EQ("record", ReadRecord(wal));
-  EXPECT_TRUE(ReadRecord(wal).empty());
+  EXPECT_EQ("record", read_record(wal));
+  EXPECT_TRUE(read_record(wal).empty());
   ASSERT_EQ(0, wal->close());
   EXPECT_NE(0, wal->remove());
   EXPECT_EQ(before, snapshot());
@@ -90,9 +90,9 @@ TEST_F(WalFileTest, ReadOnlyRejectsWritesAndPreservesRecords) {
   ASSERT_EQ(0, wal->open(options));
   ASSERT_EQ(0, wal->append("writable again"));
   ASSERT_EQ(0, wal->prepare_for_read());
-  EXPECT_EQ("record", ReadRecord(wal));
-  EXPECT_EQ("writable again", ReadRecord(wal));
-  EXPECT_TRUE(ReadRecord(wal).empty());
+  EXPECT_EQ("record", read_record(wal));
+  EXPECT_EQ("writable again", read_record(wal));
+  EXPECT_TRUE(read_record(wal).empty());
   EXPECT_EQ(0, wal->remove());
 }
 
@@ -183,14 +183,14 @@ TEST_F(WalFileTest, TestGeneral) {
   uint32_t idx = 0;
   ret = wal_file->prepare_for_read();
   ASSERT_EQ(ret, 0);
-  std::string record = ReadRecord(wal_file);
+  std::string record = read_record(wal_file);
   while (!record.empty()) {
     if (idx < 100) {
       ASSERT_EQ(record, "hello");
     } else {
       ASSERT_EQ(record, std::string("hello") + std::to_string(idx));
     }
-    record = ReadRecord(wal_file);
+    record = read_record(wal_file);
     idx++;
   }
   ASSERT_EQ(idx, 400);
@@ -262,11 +262,11 @@ TEST_F(WalFileTest, TestMultiThread) {
   uint32_t idx = 0;
   ret = wal_file->prepare_for_read();
   ASSERT_EQ(ret, 0);
-  std::string record = ReadRecord(wal_file);
+  std::string record = read_record(wal_file);
   std::unordered_set<std::string> records;
   while (!record.empty()) {
     ASSERT_TRUE(records.insert(std::move(record)).second);
-    record = ReadRecord(wal_file);
+    record = read_record(wal_file);
     idx++;
   }
   ASSERT_EQ(idx, 30000);
@@ -306,9 +306,9 @@ TEST_F(WalFileTest, TestBoundaryCondition) {
   ASSERT_EQ(ret, 0);
   ASSERT_EQ(wal_file->prepare_for_read(), 0);
   uint32_t idx = 0;
-  std::string record = ReadRecord(wal_file);
+  std::string record = read_record(wal_file);
   while (!record.empty()) {
-    record = ReadRecord(wal_file);
+    record = read_record(wal_file);
     idx++;
   }
   ASSERT_EQ(idx, 0);
@@ -334,13 +334,13 @@ TEST_F(WalFileTest, TestBoundaryCondition) {
   idx = 0;
   ret = wal_file->prepare_for_read();
   ASSERT_EQ(ret, 0);
-  record = ReadRecord(wal_file);
+  record = read_record(wal_file);
   while (!record.empty()) {
     ASSERT_EQ(record.size(), 4);
     for (size_t i = 0; i < 4; i++) {
       ASSERT_EQ(record[i], i);
     }
-    record = ReadRecord(wal_file);
+    record = read_record(wal_file);
     idx++;
   }
   ASSERT_EQ(idx, 1);
@@ -375,13 +375,13 @@ TEST_F(WalFileTest, TestBoundaryCondition) {
   idx = 0;
   ret = wal_file->prepare_for_read();
   ASSERT_EQ(ret, 0);
-  record = ReadRecord(wal_file);
+  record = read_record(wal_file);
   while (!record.empty()) {
     ASSERT_EQ(record.size(), big_data_size);
     for (size_t i = 0; i < big_data_size; i++) {
       ASSERT_EQ((uint8_t)record[i], i % 256);
     }
-    record = ReadRecord(wal_file);
+    record = read_record(wal_file);
     idx++;
   }
   ASSERT_EQ(idx, 1);
@@ -412,10 +412,10 @@ TEST_F(WalFileTest, TestBoundaryCondition) {
   idx = 0;
   ret = wal_file->prepare_for_read();
   ASSERT_EQ(ret, 0);
-  record = ReadRecord(wal_file);
+  record = read_record(wal_file);
   while (!record.empty()) {
     ASSERT_EQ(record, std::string("hello") + std::to_string(idx));
-    record = ReadRecord(wal_file);
+    record = read_record(wal_file);
     idx++;
   }
   ASSERT_EQ(idx, 99);
@@ -467,7 +467,7 @@ TEST_F(WalFileTest, CorruptRecordStopsReadingAndBlocksAppends) {
     ASSERT_EQ(wal->open(WalOptions{}), 0);
     ASSERT_EQ(wal->prepare_for_read(), 0);
     for (size_t i = 0; i < damage.index; ++i) {
-      ASSERT_EQ(ReadRecord(wal), "hello");
+      ASSERT_EQ(read_record(wal), "hello");
     }
     auto result = wal->next();
     ASSERT_FALSE(result.has_value());
@@ -504,7 +504,7 @@ TEST_F(WalFileTest, IncompleteLargeFrameDoesNotAllocateDeclaredSize) {
 
   ASSERT_EQ(wal->open(WalOptions{}), 0);
   ASSERT_EQ(wal->prepare_for_read(), 0);
-  EXPECT_EQ(ReadRecord(wal), "prefix");
+  EXPECT_EQ(read_record(wal), "prefix");
   auto end = wal->next();
   ASSERT_TRUE(end.has_value());
   EXPECT_FALSE(end.value().has_value());
@@ -528,16 +528,16 @@ TEST_F(WalFileTest, AppendAfterReopenRepairsOnlyIncompleteTail) {
     ASSERT_EQ(wal->open(WalOptions{}), 0);
     if (read_first) {
       ASSERT_EQ(wal->prepare_for_read(), 0);
-      ASSERT_EQ(ReadRecord(wal), "a");
+      ASSERT_EQ(read_record(wal), "a");
     }
     ASSERT_EQ(wal->append("new"), 0);
     ASSERT_EQ(wal->append("last"), 0);
     ASSERT_EQ(wal->prepare_for_read(), 0);
-    EXPECT_EQ(ReadRecord(wal), "a");
-    EXPECT_EQ(ReadRecord(wal), "unread");
-    EXPECT_EQ(ReadRecord(wal), "new");
-    EXPECT_EQ(ReadRecord(wal), "last");
-    EXPECT_TRUE(ReadRecord(wal).empty());
+    EXPECT_EQ(read_record(wal), "a");
+    EXPECT_EQ(read_record(wal), "unread");
+    EXPECT_EQ(read_record(wal), "new");
+    EXPECT_EQ(read_record(wal), "last");
+    EXPECT_TRUE(read_record(wal).empty());
     ASSERT_EQ(wal->remove(), 0);
   }
 }
@@ -571,9 +571,9 @@ TEST_F(WalFileTest, FailedAppendRestoresPreviousBoundary) {
   auto wal = WalFile::Create(path);
   ASSERT_EQ(wal->open(WalOptions{}), 0);
   ASSERT_EQ(wal->prepare_for_read(), 0);
-  EXPECT_EQ(ReadRecord(wal), "before");
-  EXPECT_EQ(ReadRecord(wal), "after");
-  EXPECT_TRUE(ReadRecord(wal).empty());
+  EXPECT_EQ(read_record(wal), "before");
+  EXPECT_EQ(read_record(wal), "after");
+  EXPECT_TRUE(read_record(wal).empty());
 }
 #endif
 
@@ -586,7 +586,7 @@ TEST_F(WalFileTest, FailedOpenDoesNotPublishAnUnusableHandle) {
   ASSERT_EQ(wal->append("preserved"), 0);
   ASSERT_NE(WalFile::CreateAndOpen(path, WalOptions{0, true}, &wal), 0);
   ASSERT_EQ(wal->prepare_for_read(), 0);
-  EXPECT_EQ(ReadRecord(wal), "preserved");
+  EXPECT_EQ(read_record(wal), "preserved");
 }
 
 TEST_F(WalFileTest, RecordLargerThanFourMiBPreservesFollowingRecord) {
@@ -628,9 +628,9 @@ TEST_F(WalFileTest, RecordLargerThanFourMiBPreservesFollowingRecord) {
   options.create_new = false;
   ASSERT_EQ(wal->open(options), 0);
   ASSERT_EQ(wal->prepare_for_read(), 0);
-  EXPECT_EQ(ReadRecord(wal), "prefix");
-  EXPECT_EQ(ReadRecord(wal), large);
-  EXPECT_EQ(ReadRecord(wal), "suffix");
+  EXPECT_EQ(read_record(wal), "prefix");
+  EXPECT_EQ(read_record(wal), large);
+  EXPECT_EQ(read_record(wal), "suffix");
   auto end = wal->next();
   ASSERT_TRUE(end.has_value());
   EXPECT_FALSE(end.value().has_value());
@@ -657,7 +657,7 @@ TEST_F(WalFileTest, IncompleteTailIsRemovedOnlyBeforeAppend) {
     options.create_new = false;
     ASSERT_EQ(wal->open(options), 0);
     ASSERT_EQ(wal->prepare_for_read(), 0);
-    EXPECT_EQ(ReadRecord(wal), "prefix");
+    EXPECT_EQ(read_record(wal), "prefix");
     auto end = wal->next();
     ASSERT_TRUE(end.has_value());
     EXPECT_FALSE(end.value().has_value());
@@ -669,8 +669,8 @@ TEST_F(WalFileTest, IncompleteTailIsRemovedOnlyBeforeAppend) {
     ASSERT_EQ(wal->close(), 0);
     ASSERT_EQ(wal->open(options), 0);
     ASSERT_EQ(wal->prepare_for_read(), 0);
-    EXPECT_EQ(ReadRecord(wal), "prefix");
-    EXPECT_EQ(ReadRecord(wal), "suffix");
+    EXPECT_EQ(read_record(wal), "prefix");
+    EXPECT_EQ(read_record(wal), "suffix");
     end = wal->next();
     ASSERT_TRUE(end.has_value());
     EXPECT_FALSE(end.value().has_value());
@@ -693,13 +693,13 @@ TEST_F(WalFileTest, AppendRequiresReadCursorToBePreparedAgain) {
   ASSERT_EQ(wal->append("first"), 0);
   ASSERT_EQ(wal->append("second"), 0);
   ASSERT_EQ(wal->prepare_for_read(), 0);
-  EXPECT_EQ(ReadRecord(wal), "first");
+  EXPECT_EQ(read_record(wal), "first");
   ASSERT_EQ(wal->append("third"), 0);
   EXPECT_FALSE(wal->next().has_value());
   ASSERT_EQ(wal->prepare_for_read(), 0);
-  EXPECT_EQ(ReadRecord(wal), "first");
-  EXPECT_EQ(ReadRecord(wal), "second");
-  EXPECT_EQ(ReadRecord(wal), "third");
+  EXPECT_EQ(read_record(wal), "first");
+  EXPECT_EQ(read_record(wal), "second");
+  EXPECT_EQ(read_record(wal), "third");
 }
 
 TEST_F(WalFileTest, RemoveReportsFilesystemFailure) {
