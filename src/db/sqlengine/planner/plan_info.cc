@@ -507,7 +507,7 @@ MakeRecordBatchGenerator(arrow::acero::Declaration declaration,
     if (!plan->finished().is_finished()) {
       plan->finished().MarkFinished(std::move(start_oom_plan));
     }
-    return std::move(start_oom_ret);
+    return start_oom_ret;
   } catch (const std::exception &error) {
     if (!plan->finished().is_finished()) {
       plan->finished().MarkFinished(std::move(start_oom_plan));
@@ -515,13 +515,13 @@ MakeRecordBatchGenerator(arrow::acero::Declaration declaration,
     try {
       return arrow::Status::ExecutionError(error.what());
     } catch (...) {
-      return std::move(start_oom_ret);
+      return start_oom_ret;
     }
   } catch (...) {
     if (!plan->finished().is_finished()) {
       plan->finished().MarkFinished(std::move(start_oom_plan));
     }
-    return std::move(start_err_ret);
+    return start_err_ret;
   }
   converter->exec_plan = plan;
   *out_plan = std::move(plan);
