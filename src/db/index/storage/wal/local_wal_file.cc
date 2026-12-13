@@ -25,9 +25,10 @@
 #include "db/common/typedef.h"
 
 namespace zvec {
+
+
 namespace {
 
-// Version zero uses native byte order and checksums only the payload.
 struct WalHeader {
   uint64_t version{0};
   uint64_t reserved[7]{};
@@ -42,21 +43,31 @@ static_assert(sizeof(RecordHeader) == 8);
 
 bool WriteRecord(ailego::File &file, RecordHeader header,
                  std::string_view payload) {
+  size_t written = 0;
 #ifndef _WIN32
-  // Some platforms limit a single writev to INT_MAX bytes. Use File's
-  // chunked writes for larger records and on Windows.
+  // Some platforms reject writev requests larger than INT_MAX bytes.
   if (payload.size() <= std::numeric_limits<int>::max() - sizeof(header)) {
     iovec parts[] = {{&header, sizeof(header)},
                      {const_cast<char *>(payload.data()), payload.size()}};
-    ssize_t written;
+    ssize_t n;
     do {
-      written = ::writev(file.native_handle(), parts, 2);
-    } while (written < 0 && errno == EINTR);
-    return written == static_cast<ssize_t>(sizeof(header) + payload.size());
+      n = ::writev(file.native_handle(), parts, 2);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0) return false;
+    written = static_cast<size_t>(n);
+    if (written == sizeof(header) + payload.size()) return true;
   }
 #endif
-  return file.write(&header, sizeof(header)) == sizeof(header) &&
-         file.write(payload.data(), payload.size()) == payload.size();
+  // A short writev can stop inside either the header or the payload.
+  // File::write retries short writes and splits large transfers into chunks.
+  if (written < sizeof(header)) {
+    const auto *bytes = reinterpret_cast<const char *>(&header);
+    const size_t remaining = sizeof(header) - written;
+    if (file.write(bytes + written, remaining) != remaining) return false;
+  } else {
+    payload.remove_prefix(written - sizeof(header));
+  }
+  return file.write(payload.data(), payload.size()) == payload.size();
 }
 
 }  // namespace
@@ -145,18 +156,13 @@ int LocalWalFile::append(std::string_view data) {
   if (!file_.is_valid() || read_only_ || state_ == State::FAILED) return -1;
   if (state_ != State::APPENDING && start_append() != 0) return -1;
 
-  const auto max_offset =
-      static_cast<size_t>(std::numeric_limits<ssize_t>::max());
-  if (file_size_ > max_offset - sizeof(header) ||
-      data.size() > max_offset - sizeof(header) - file_size_) {
-    WLOG_ERROR("WAL exceeds the file offset range");
-    return -1;
-  }
   if (!WriteRecord(file_, header, data)) {
     // No later write may succeed behind a fragment of a failed record.
     WLOG_ERROR("Cannot append WAL record at offset %zu", file_size_);
     if (!file_.truncate(file_size_) ||
         !file_.seek(file_size_, ailego::File::Origin::Begin)) {
+      WLOG_ERROR("Cannot roll back failed WAL append to byte offset %zu",
+                 file_size_);
       state_ = State::FAILED;
     }
     return -1;
@@ -189,6 +195,8 @@ int LocalWalFile::start_append() {
   }
   file_size_ = read_offset_;
   if (!file_.seek(file_size_, ailego::File::Origin::Begin)) {
+    WLOG_ERROR("Cannot seek to byte offset %zu to resume WAL append",
+               file_size_);
     state_ = State::FAILED;
     return -1;
   }
@@ -271,5 +279,6 @@ Result<std::optional<std::string>> LocalWalFile::read_record() {
   read_offset_ += sizeof(header) + payload.size();
   return std::optional<std::string>(std::move(payload));
 }
+
 
 }  // namespace zvec

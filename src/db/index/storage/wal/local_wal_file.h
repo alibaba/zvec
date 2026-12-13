@@ -34,7 +34,10 @@ class LocalWalFile final : public WalFile {
   bool has_record() override;
 
  private:
-  // Reopened WALs must establish a valid record boundary before appending.
+  // 1. UNCHECKED - An existing WAL is open but has not been validated.
+  // 2. READING - The header is valid and next() reads from read_offset_.
+  // 3. APPENDING - The cursor is at a valid record boundary at EOF.
+  // 4. FAILED - Reopen the WAL before reading, appending or flushing again.
   enum class State { UNCHECKED, READING, APPENDING, FAILED };
 
   // The caller holds file_mutex_ for these operations.
@@ -51,9 +54,16 @@ class LocalWalFile final : public WalFile {
   uint32_t max_docs_wal_flush_{0};
   uint32_t docs_count_{0};
 
-  // Only this handle writes the active WAL. A read advances past complete
-  // records only. In APPENDING the native cursor is at file_size_.
+  // Cached WAL size in bytes, including the file header and any incomplete
+  // final record. Only this handle writes the file. In APPENDING, the file
+  // cursor is at this offset, ready for the next write.
   size_t file_size_{0};
+
+  // Byte offset of the next record to read. Each scan starts just after the
+  // file header. We advance only after reading a complete record and verifying
+  // its payload CRC.
+  // If the final record is incomplete, this offset stays at its start so
+  // start_append() can truncate the file here before writing again.
   size_t read_offset_{0};
 };
 

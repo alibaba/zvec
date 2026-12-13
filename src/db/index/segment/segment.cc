@@ -4978,11 +4978,12 @@ Status SegmentImpl::recover() {
       const auto &doc = *result;
       if (!doc) break;
       ++record_number;
-      if (!replay) continue;
-
-      if (fts_indexer_) {
-        auto s = fts_indexer_->prepare_write(*doc);
-        if (!s.ok()) return recovery_error(record_number, s);
+      if (!replay) {
+        if (fts_indexer_) {
+          auto s = fts_indexer_->prepare_write(*doc);
+          if (!s.ok()) return recovery_error(record_number, s);
+        }
+        continue;
       }
 
       Status status;

@@ -564,10 +564,13 @@ TEST_F(WalFileTest, FailedAppendRestoresPreviousBoundary) {
           std::_Exit(2);
         }
         auto limit = original;
-        // Leave room for only a header and part of the payload.
-        limit.rlim_cur = 64 + 8 + 6 + 8 + 2;
-        if (setrlimit(RLIMIT_FSIZE, &limit) != 0) std::_Exit(3);
-        if (wal->append("too large") == 0) std::_Exit(4);
+        // Force the write to stop inside the header, at the header boundary,
+        // and inside the payload. The retry cannot exceed the same limit.
+        for (size_t available : {3, 8, 10}) {
+          limit.rlim_cur = 64 + 8 + 6 + available;
+          if (setrlimit(RLIMIT_FSIZE, &limit) != 0) std::_Exit(3);
+          if (wal->append("too large") == 0) std::_Exit(4);
+        }
         if (setrlimit(RLIMIT_FSIZE, &original) != 0) std::_Exit(5);
         if (wal->append("after") || wal->flush()) std::_Exit(6);
         std::_Exit(0);
