@@ -83,7 +83,7 @@ struct VecBufferPoolAioTestPeer {
 
 struct QueueResidentSampleTestPeer {
   static bool configure_rss_pressure(MemoryLimitPool &pool) {
-    constexpr size_t kLimit = 64UL << 20;
+    static constexpr size_t kLimit = 64UL << 20;
     // Every sample includes the initial pool metadata. Keep newly allocated
     // pages and slab headers charged against the remaining eight pages.
     static std::atomic<size_t> owned{0};
