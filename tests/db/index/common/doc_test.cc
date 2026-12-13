@@ -1754,6 +1754,10 @@ TEST_F(DocDetailedTest, DeserializeChecksNestedCountsAndBooleanRepresentation) {
       buffer.begin() + tag + 1 + sizeof(uint32_t) + 2 * sizeof(uint32_t),
       sizeof(uint32_t), uint8_t{0xff});
   EXPECT_EQ(Doc::deserialize(buffer.data(), buffer.size()), nullptr);
+  // Both arrays fit, but each index still needs a corresponding value.
+  sparse.set(
+      "v", std::pair<std::vector<uint32_t>, std::vector<float>>{{1, 2}, {1.f}});
+  EXPECT_EQ(Doc::deserialize(sparse.serialize()), nullptr);
   Doc boolean;
   boolean.set_pk("id");
   boolean.set("v", true);

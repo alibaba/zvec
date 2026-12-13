@@ -13,25 +13,26 @@
 // limitations under the License.
 
 #include "db/index/storage/wal/wal_file.h"
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <fcntl.h>
-#include <stdio.h>
+#include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+#ifndef _WIN32
+#include <sys/resource.h>
+#include <signal.h>
+#endif
 #include <gtest/gtest.h>
+#include <zvec/ailego/hash/crc32c.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/parallel/thread_pool.h>
-#include <zvec/ailego/utility/string_helper.h>
-#include <zvec/ailego/utility/time_helper.h>
 #include "db/common/file_helper.h"
 #include "tests/test_util.h"
-
-#if defined(__GNUC__) || defined(__GNUG__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-result"
-#endif
 
 using namespace zvec;
 using SegmentID = uint32_t;
@@ -42,10 +43,10 @@ class WalFileTest : public testing::Test {
     zvec::test_util::RemoveTestFiles("./data.wal.*");
   }
 
-  void TearDown() override {}
+  void TearDown() override {
+    zvec::test_util::RemoveTestFiles("./data.wal.*");
+  }
 
-  // Legacy success-path tests use empty string as their loop sentinel, but
-  // still assert that the new API did not report an error.
   std::string ReadRecord(const WalFilePtr &wal_file) {
     auto result = wal_file->next();
     EXPECT_TRUE(result.has_value())
@@ -203,7 +204,7 @@ TEST_F(WalFileTest, TestGeneral) {
 
 void do_append(WalFile *wal_file, size_t number) {
   std::string record = "hello" + std::to_string(number);
-  int ret = wal_file->append(std::move(record));
+  int ret = wal_file->append(record);
   ASSERT_EQ(ret, 0);
 }
 
@@ -262,11 +263,16 @@ TEST_F(WalFileTest, TestMultiThread) {
   ret = wal_file->prepare_for_read();
   ASSERT_EQ(ret, 0);
   std::string record = ReadRecord(wal_file);
+  std::unordered_set<std::string> records;
   while (!record.empty()) {
+    ASSERT_TRUE(records.insert(std::move(record)).second);
     record = ReadRecord(wal_file);
     idx++;
   }
   ASSERT_EQ(idx, 30000);
+  for (size_t i = 0; i < idx; ++i) {
+    ASSERT_EQ(records.count("hello" + std::to_string(i)), 1u);
+  }
   // close
   ret = wal_file->close();
   ASSERT_EQ(ret, 0);
@@ -315,7 +321,7 @@ TEST_F(WalFileTest, TestBoundaryCondition) {
   wal_option.create_new = false;
   ret = wal_file->open(wal_option);
   ASSERT_EQ(ret, 0);
-  ret = wal_file->append(std::move(str));
+  ret = wal_file->append(str);
   ASSERT_EQ(ret, 0);
   ret = wal_file->flush();
   ASSERT_EQ(ret, 0);
@@ -356,7 +362,7 @@ TEST_F(WalFileTest, TestBoundaryCondition) {
   wal_option.create_new = true;
   ret = wal_file->open(wal_option);
   ASSERT_EQ(ret, 0);
-  ret = wal_file->append(std::move(str));
+  ret = wal_file->append(str);
   ASSERT_EQ(ret, 0);
   ret = wal_file->flush();
   ASSERT_EQ(ret, 0);
@@ -434,356 +440,153 @@ TEST_F(WalFileTest, TestNotExistErrorCase) {
 }
 
 
-TEST_F(WalFileTest, TestFirstErrorCase) {
-  std::string dir_path = "./";
-  SegmentID segment_id = 0;
-  std::string wal_file_path =
-      FileHelper::MakeFilePath(dir_path, FileID::WAL_FILE, segment_id);
-  WalFilePtr wal_file = WalFile::Create(wal_file_path);
-  ASSERT_TRUE(wal_file != nullptr);
+TEST_F(WalFileTest, CorruptRecordStopsReadingAndBlocksAppends) {
+  const std::string path = "./data.wal.bad";
+  constexpr size_t header = 64;
+  constexpr size_t frame = 8 + 5;
+  struct Damage {
+    size_t index;
+    size_t offset;
+    uint32_t value;
+  };
+  // First, middle and last payloads, a short length and a bad checksum.
+  for (const auto damage : {Damage{0, 8, 0}, Damage{5, 8, 0}, Damage{9, 8, 0},
+                            Damage{0, 0, 2}, Damage{1, 4, 123}}) {
+    SCOPED_TRACE(damage.index);
+    auto wal = WalFile::Create(path);
+    ASSERT_EQ(wal->open(WalOptions{0, true}), 0);
+    for (int i = 0; i < 10; ++i) ASSERT_EQ(wal->append("hello"), 0);
+    ASSERT_EQ(wal->close(), 0);
 
-  WalOptions wal_option;
-  wal_option.create_new = true;
-  wal_option.max_docs_wal_flush = 1;
-  int ret = wal_file->open(wal_option);
-  ASSERT_EQ(ret, 0);
+    ailego::File file;
+    ASSERT_TRUE(file.open(path, false));
+    const auto pos = header + damage.index * frame + damage.offset;
+    ASSERT_EQ(file.write(pos, &damage.value, sizeof(damage.value)),
+              sizeof(damage.value));
+    file.close();
+    ASSERT_EQ(wal->open(WalOptions{}), 0);
+    ASSERT_EQ(wal->prepare_for_read(), 0);
+    for (size_t i = 0; i < damage.index; ++i) {
+      ASSERT_EQ(ReadRecord(wal), "hello");
+    }
+    auto result = wal->next();
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().code(), StatusCode::INTERNAL_ERROR);
+    EXPECT_NE(result.error().message().find("CRC mismatch"), std::string::npos);
+    EXPECT_NE(wal->append("after corruption"), 0);
+    EXPECT_NE(wal->flush(), 0);
+    ASSERT_EQ(wal->close(), 0);
 
-  // add 10 same record
-  for (size_t i = 0; i < 10; i++) {
-    ret = wal_file->append(std::string("hello"));
-    ASSERT_EQ(ret, 0);
+    // An append after reopen must not bypass validation of the existing log.
+    ASSERT_EQ(wal->open(WalOptions{}), 0);
+    EXPECT_NE(wal->append("after reopen"), 0);
+    ASSERT_EQ(wal->close(), 0);
+    ASSERT_TRUE(file.open(path, true));
+    EXPECT_EQ(file.size(), header + 10 * frame);
+    file.close();
+    ASSERT_EQ(wal->remove(), 0);
   }
-  ret = wal_file->flush();
-  ASSERT_EQ(ret, 0);
-  ret = wal_file->close();
-  ASSERT_EQ(ret, 0);
-
-  std::string wal_path = ailego::StringHelper::Concat(
-      dir_path, "data.wal.", std::to_string(segment_id));
-  int wal_fd = open(wal_path.c_str(), O_RDWR, 0644);
-  ASSERT_GT(wal_fd, 0);
-  // destory first record
-  lseek(wal_fd, 64 + 8, SEEK_SET);
-  // write err data
-  char buf[6] = "nihao";
-  write(wal_fd, buf, 5);
-  close(wal_fd);
-
-  // reopen for read
-  wal_option.create_new = false;
-  ret = wal_file->open(wal_option);
-  ASSERT_EQ(ret, 0);
-
-  ASSERT_EQ(wal_file->prepare_for_read(), 0);
-  for (size_t i = 0; i < 0; ++i) {
-    EXPECT_EQ(ReadRecord(wal_file), "hello");
-  }
-  auto result = wal_file->next();
-  ASSERT_FALSE(result.has_value());
-  EXPECT_EQ(result.error().code(), StatusCode::INTERNAL_ERROR);
-  EXPECT_NE(result.error().message().find("CRC mismatch"), std::string::npos);
-  EXPECT_NE(wal_file->append("after corruption"), 0);
-  EXPECT_NE(wal_file->flush(), 0);
-  // close
-  ret = wal_file->close();
-  ASSERT_EQ(ret, 0);
-
-  // remove
-  ret = wal_file->remove();
-  ASSERT_EQ(ret, 0);
 }
 
+TEST_F(WalFileTest, IncompleteLargeFrameDoesNotAllocateDeclaredSize) {
+  const std::string path = "./data.wal.length";
+  auto wal = WalFile::Create(path);
+  ASSERT_EQ(wal->open(WalOptions{0, true}), 0);
+  ASSERT_EQ(wal->append("prefix"), 0);
+  ASSERT_EQ(wal->append("partial"), 0);
+  ASSERT_EQ(wal->close(), 0);
 
-TEST_F(WalFileTest, TestMiddleErrorCase) {
-  std::string dir_path = "./";
-  SegmentID segment_id = 0;
-  std::string wal_file_path =
-      FileHelper::MakeFilePath(dir_path, FileID::WAL_FILE, segment_id);
-  WalFilePtr wal_file = WalFile::Create(wal_file_path);
-  ASSERT_TRUE(wal_file != nullptr);
+  ailego::File file;
+  ASSERT_TRUE(file.open(path, false));
+  const auto length = std::numeric_limits<uint32_t>::max();
+  ASSERT_EQ(file.write(64 + 8 + 6, &length, sizeof(length)), sizeof(length));
+  file.close();
 
-  WalOptions wal_option;
-  wal_option.create_new = true;
-  wal_option.max_docs_wal_flush = 1;
-  int ret = wal_file->open(wal_option);
-  ASSERT_EQ(ret, 0);
-
-  // add 10 same record
-  for (size_t i = 0; i < 10; i++) {
-    ret = wal_file->append(std::string("hello"));
-    ASSERT_EQ(ret, 0);
-  }
-  ret = wal_file->flush();
-  ASSERT_EQ(ret, 0);
-  ret = wal_file->close();
-  ASSERT_EQ(ret, 0);
-
-  std::string wal_path = ailego::StringHelper::Concat(
-      dir_path, "data.wal.", std::to_string(segment_id));
-  int wal_fd = open(wal_path.c_str(), O_RDWR, 0644);
-  ASSERT_GT(wal_fd, 0);
-  // destory middle record
-  lseek(wal_fd, 64 + 13 * 5 + 8, SEEK_SET);
-  // write err data
-  char buf[6] = "nihao";
-  write(wal_fd, buf, 5);
-  close(wal_fd);
-
-  // reopen for read
-  wal_option.create_new = false;
-  ret = wal_file->open(wal_option);
-  ASSERT_EQ(ret, 0);
-
-  ASSERT_EQ(wal_file->prepare_for_read(), 0);
-  for (size_t i = 0; i < 5; ++i) {
-    EXPECT_EQ(ReadRecord(wal_file), "hello");
-  }
-  auto result = wal_file->next();
-  ASSERT_FALSE(result.has_value());
-  EXPECT_EQ(result.error().code(), StatusCode::INTERNAL_ERROR);
-  EXPECT_NE(result.error().message().find("CRC mismatch"), std::string::npos);
-  EXPECT_NE(wal_file->append("after corruption"), 0);
-  // close
-  ret = wal_file->close();
-  ASSERT_EQ(ret, 0);
-
-  // remove
-  ret = wal_file->remove();
-  ASSERT_EQ(ret, 0);
+  ASSERT_EQ(wal->open(WalOptions{}), 0);
+  ASSERT_EQ(wal->prepare_for_read(), 0);
+  EXPECT_EQ(ReadRecord(wal), "prefix");
+  auto end = wal->next();
+  ASSERT_TRUE(end.has_value());
+  EXPECT_FALSE(end.value().has_value());
 }
 
+TEST_F(WalFileTest, AppendAfterReopenRepairsOnlyIncompleteTail) {
+  const std::string path = "./data.wal.reopen";
+  for (const bool read_first : {false, true}) {
+    SCOPED_TRACE(read_first);
+    auto wal = WalFile::Create(path);
+    ASSERT_EQ(wal->open(WalOptions{0, true}), 0);
+    ASSERT_EQ(wal->append("a"), 0);
+    ASSERT_EQ(wal->append("unread"), 0);
+    ASSERT_EQ(wal->append("incomplete"), 0);
+    ASSERT_EQ(wal->close(), 0);
+    ailego::File file;
+    ASSERT_TRUE(file.open(path, false));
+    ASSERT_TRUE(file.truncate(file.size() - 1));
+    file.close();
 
-TEST_F(WalFileTest, TestLastErrorCase) {
-  std::string dir_path = "./";
-  SegmentID segment_id = 0;
-  std::string wal_file_path =
-      FileHelper::MakeFilePath(dir_path, FileID::WAL_FILE, segment_id);
-  WalFilePtr wal_file = WalFile::Create(wal_file_path);
-  ASSERT_TRUE(wal_file != nullptr);
-
-  WalOptions wal_option;
-  wal_option.create_new = true;
-  wal_option.max_docs_wal_flush = 1;
-  int ret = wal_file->open(wal_option);
-  ASSERT_EQ(ret, 0);
-
-  // add 10 same record
-  for (size_t i = 0; i < 10; i++) {
-    ret = wal_file->append(std::string("hello"));
-    ASSERT_EQ(ret, 0);
+    ASSERT_EQ(wal->open(WalOptions{}), 0);
+    if (read_first) {
+      ASSERT_EQ(wal->prepare_for_read(), 0);
+      ASSERT_EQ(ReadRecord(wal), "a");
+    }
+    ASSERT_EQ(wal->append("new"), 0);
+    ASSERT_EQ(wal->append("last"), 0);
+    ASSERT_EQ(wal->prepare_for_read(), 0);
+    EXPECT_EQ(ReadRecord(wal), "a");
+    EXPECT_EQ(ReadRecord(wal), "unread");
+    EXPECT_EQ(ReadRecord(wal), "new");
+    EXPECT_EQ(ReadRecord(wal), "last");
+    EXPECT_TRUE(ReadRecord(wal).empty());
+    ASSERT_EQ(wal->remove(), 0);
   }
-  ret = wal_file->flush();
-  ASSERT_EQ(ret, 0);
-  ret = wal_file->close();
-  ASSERT_EQ(ret, 0);
-
-  // destory last record
-  std::string wal_path = ailego::StringHelper::Concat(
-      dir_path, "data.wal.", std::to_string(segment_id));
-  int wal_fd = open(wal_path.c_str(), O_RDWR, 0644);
-  ASSERT_GT(wal_fd, 0);
-  off_t fsize = lseek(wal_fd, 0, SEEK_END);
-  close(wal_fd);
-  truncate(wal_path.c_str(), (fsize - 4));
-
-  // reopen for read
-  wal_option.create_new = false;
-  ret = wal_file->open(wal_option);
-  ASSERT_EQ(ret, 0);
-
-  uint32_t idx = 0;
-  ret = wal_file->prepare_for_read();
-  ASSERT_EQ(ret, 0);
-  std::string record = ReadRecord(wal_file);
-  while (!record.empty()) {
-    ASSERT_EQ(record, "hello");
-    record = ReadRecord(wal_file);
-    idx++;
-  }
-  ASSERT_EQ(idx, 9);
-  // close
-  ret = wal_file->close();
-  ASSERT_EQ(ret, 0);
-
-  // remove
-  ret = wal_file->remove();
-  ASSERT_EQ(ret, 0);
 }
 
-
-TEST_F(WalFileTest, TestLengthSmallErrorCase) {
-  std::string dir_path = "./";
-  SegmentID segment_id = 0;
-  std::string wal_file_path =
-      FileHelper::MakeFilePath(dir_path, FileID::WAL_FILE, segment_id);
-  WalFilePtr wal_file = WalFile::Create(wal_file_path);
-  ASSERT_TRUE(wal_file != nullptr);
-
-  WalOptions wal_option;
-  wal_option.create_new = true;
-  wal_option.max_docs_wal_flush = 1;
-  int ret = wal_file->open(wal_option);
-  ASSERT_EQ(ret, 0);
-
-  // add 10 same record
-  for (size_t i = 0; i < 10; i++) {
-    ret = wal_file->append(std::string("hello"));
-    ASSERT_EQ(ret, 0);
-  }
-  ret = wal_file->flush();
-  ASSERT_EQ(ret, 0);
-  ret = wal_file->close();
-  ASSERT_EQ(ret, 0);
-
-  // write error length
-  std::string wal_path = ailego::StringHelper::Concat(
-      dir_path, "data.wal.", std::to_string(segment_id));
-  int wal_fd = open(wal_path.c_str(), O_RDWR, 0644);
-  ASSERT_GT(wal_fd, 0);
-  uint32_t err_length = 2;
-  lseek(wal_fd, 64, SEEK_SET);
-  write(wal_fd, (const void *)&err_length, 4);
-  close(wal_fd);
-
-  // reopen for read
-  wal_option.create_new = false;
-  ret = wal_file->open(wal_option);
-  ASSERT_EQ(ret, 0);
-
-  ASSERT_EQ(wal_file->prepare_for_read(), 0);
-  for (size_t i = 0; i < 0; ++i) {
-    EXPECT_EQ(ReadRecord(wal_file), "hello");
-  }
-  auto result = wal_file->next();
-  ASSERT_FALSE(result.has_value());
-  EXPECT_EQ(result.error().code(), StatusCode::INTERNAL_ERROR);
-  EXPECT_NE(result.error().message().find("CRC mismatch"), std::string::npos);
-  EXPECT_NE(wal_file->append("after corruption"), 0);
-  // close
-  ret = wal_file->close();
-  ASSERT_EQ(ret, 0);
-
-  // remove
-  ret = wal_file->remove();
-  ASSERT_EQ(ret, 0);
+#if !defined(_WIN32) && GTEST_HAS_DEATH_TEST
+TEST_F(WalFileTest, FailedAppendRestoresPreviousBoundary) {
+  // Keep the file size limit and SIGXFSZ disposition in a child process.
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  const std::string path = "./data.wal.shortwrite";
+  ASSERT_EXIT(
+      {
+        auto wal = WalFile::Create(path);
+        if (wal->open(WalOptions{0, true}) || wal->append("before")) {
+          std::_Exit(1);
+        }
+        struct rlimit original;
+        if (getrlimit(RLIMIT_FSIZE, &original) != 0 ||
+            signal(SIGXFSZ, SIG_IGN) == SIG_ERR) {
+          std::_Exit(2);
+        }
+        auto limit = original;
+        // Leave room for only a header and part of the payload.
+        limit.rlim_cur = 64 + 8 + 6 + 8 + 2;
+        if (setrlimit(RLIMIT_FSIZE, &limit) != 0) std::_Exit(3);
+        if (wal->append("too large") == 0) std::_Exit(4);
+        if (setrlimit(RLIMIT_FSIZE, &original) != 0) std::_Exit(5);
+        if (wal->append("after") || wal->flush()) std::_Exit(6);
+        std::_Exit(0);
+      },
+      ::testing::ExitedWithCode(0), "");
+  auto wal = WalFile::Create(path);
+  ASSERT_EQ(wal->open(WalOptions{}), 0);
+  ASSERT_EQ(wal->prepare_for_read(), 0);
+  EXPECT_EQ(ReadRecord(wal), "before");
+  EXPECT_EQ(ReadRecord(wal), "after");
+  EXPECT_TRUE(ReadRecord(wal).empty());
 }
+#endif
 
-
-TEST_F(WalFileTest, TestLengthBigErrorCase) {
-  std::string dir_path = "./";
-  SegmentID segment_id = 0;
-  std::string wal_file_path =
-      FileHelper::MakeFilePath(dir_path, FileID::WAL_FILE, segment_id);
-  WalFilePtr wal_file = WalFile::Create(wal_file_path);
-  ASSERT_TRUE(wal_file != nullptr);
-
-  WalOptions wal_option;
-  wal_option.create_new = true;
-  wal_option.max_docs_wal_flush = 1;
-  int ret = wal_file->open(wal_option);
-  ASSERT_EQ(ret, 0);
-
-  // add 10 same record
-  for (size_t i = 0; i < 10; i++) {
-    ret = wal_file->append(std::string("hello"));
-    ASSERT_EQ(ret, 0);
-  }
-  ret = wal_file->flush();
-  ASSERT_EQ(ret, 0);
-  ret = wal_file->close();
-  ASSERT_EQ(ret, 0);
-
-  // write error length
-  std::string wal_path = ailego::StringHelper::Concat(
-      dir_path, "data.wal.", std::to_string(segment_id));
-  int wal_fd = open(wal_path.c_str(), O_RDWR, 0644);
-  ASSERT_GT(wal_fd, 0);
-  uint32_t err_length = std::numeric_limits<uint32_t>::max();
-
-  lseek(wal_fd, 64, SEEK_SET);
-  write(wal_fd, (const void *)&err_length, 4);
-  close(wal_fd);
-
-  // reopen for read
-  wal_option.create_new = false;
-  ret = wal_file->open(wal_option);
-  ASSERT_EQ(ret, 0);
-
-  uint32_t idx = 0;
-  ret = wal_file->prepare_for_read();
-  ASSERT_EQ(ret, 0);
-  std::string record = ReadRecord(wal_file);
-  while (!record.empty()) {
-    ASSERT_EQ(record, "hello");
-    record = ReadRecord(wal_file);
-    idx++;
-  }
-  ASSERT_EQ(idx, 0);
-  // close
-  ret = wal_file->close();
-  ASSERT_EQ(ret, 0);
-
-  // remove
-  ret = wal_file->remove();
-  ASSERT_EQ(ret, 0);
-}
-
-
-TEST_F(WalFileTest, TestCRCErrorCase) {
-  std::string dir_path = "./";
-  SegmentID segment_id = 0;
-  std::string wal_file_path =
-      FileHelper::MakeFilePath(dir_path, FileID::WAL_FILE, segment_id);
-  WalFilePtr wal_file = WalFile::Create(wal_file_path);
-  ASSERT_TRUE(wal_file != nullptr);
-
-  WalOptions wal_option;
-  wal_option.create_new = true;
-  wal_option.max_docs_wal_flush = 1;
-  int ret = wal_file->open(wal_option);
-  ASSERT_EQ(ret, 0);
-
-  // add 10 same record
-  for (size_t i = 0; i < 10; i++) {
-    ret = wal_file->append(std::string("hello"));
-    ASSERT_EQ(ret, 0);
-  }
-  ret = wal_file->flush();
-  ASSERT_EQ(ret, 0);
-  ret = wal_file->close();
-  ASSERT_EQ(ret, 0);
-
-  // write error crc
-  std::string wal_path = ailego::StringHelper::Concat(
-      dir_path, "data.wal.", std::to_string(segment_id));
-  int wal_fd = open(wal_path.c_str(), O_RDWR, 0644);
-  ASSERT_GT(wal_fd, 0);
-  // second record crc 64+(4+4+len(hello))+4
-  lseek(wal_fd, 64 + 17, SEEK_SET);
-  uint32_t err_crc = 123;
-  write(wal_fd, (const void *)&err_crc, 4);
-  close(wal_fd);
-
-  // reopen for read
-  wal_option.create_new = false;
-  ret = wal_file->open(wal_option);
-  ASSERT_EQ(ret, 0);
-
-  ASSERT_EQ(wal_file->prepare_for_read(), 0);
-  for (size_t i = 0; i < 1; ++i) {
-    EXPECT_EQ(ReadRecord(wal_file), "hello");
-  }
-  auto result = wal_file->next();
-  ASSERT_FALSE(result.has_value());
-  EXPECT_EQ(result.error().code(), StatusCode::INTERNAL_ERROR);
-  EXPECT_NE(result.error().message().find("CRC mismatch"), std::string::npos);
-  EXPECT_NE(wal_file->append("after corruption"), 0);
-  // close
-  ret = wal_file->close();
-  ASSERT_EQ(ret, 0);
-  // remove
-  ret = wal_file->remove();
-  ASSERT_EQ(ret, 0);
+TEST_F(WalFileTest, FailedOpenDoesNotPublishAnUnusableHandle) {
+  const std::string path = "./data.wal.retry";
+  WalFilePtr wal;
+  ASSERT_NE(WalFile::CreateAndOpen(path, WalOptions{}, &wal), 0);
+  EXPECT_EQ(wal, nullptr);
+  ASSERT_EQ(WalFile::CreateAndOpen(path, WalOptions{0, true}, &wal), 0);
+  ASSERT_EQ(wal->append("preserved"), 0);
+  ASSERT_NE(WalFile::CreateAndOpen(path, WalOptions{0, true}, &wal), 0);
+  ASSERT_EQ(wal->prepare_for_read(), 0);
+  EXPECT_EQ(ReadRecord(wal), "preserved");
 }
 
 TEST_F(WalFileTest, RecordLargerThanFourMiBPreservesFollowingRecord) {
@@ -794,9 +597,34 @@ TEST_F(WalFileTest, RecordLargerThanFourMiBPreservesFollowingRecord) {
   ASSERT_EQ(wal->open(options), 0);
   const std::string large(4 * 1024 * 1024 + 1024, 'x');
   ASSERT_EQ(wal->append("prefix"), 0);
-  ASSERT_EQ(wal->append(std::string(large)), 0);
+  ASSERT_EQ(wal->append(large), 0);
   ASSERT_EQ(wal->append("suffix"), 0);
   ASSERT_EQ(wal->close(), 0);
+
+  // Check the version-zero bytes independently of the new reader.
+  {
+    std::ifstream file(path, std::ios::binary);
+    ASSERT_TRUE(file.is_open());
+    uint64_t version = 1;
+    file.read(reinterpret_cast<char *>(&version), sizeof(version));
+    ASSERT_EQ(version, 0u);
+    file.seekg(64);
+    for (const auto payload :
+         {std::string_view("prefix"), std::string_view(large),
+          std::string_view("suffix")}) {
+      uint32_t header[2]{};
+      file.read(reinterpret_cast<char *>(header), sizeof(header));
+      ASSERT_TRUE(file.good());
+      ASSERT_EQ(header[0], payload.size());
+      EXPECT_EQ(header[1],
+                ailego::Crc32c::Hash(payload.data(), payload.size()));
+      std::string bytes(header[0], '\0');
+      file.read(bytes.data(), bytes.size());
+      ASSERT_TRUE(file.good());
+      EXPECT_TRUE(bytes == payload);
+    }
+    EXPECT_EQ(file.peek(), std::char_traits<char>::eof());
+  }
   options.create_new = false;
   ASSERT_EQ(wal->open(options), 0);
   ASSERT_EQ(wal->prepare_for_read(), 0);
@@ -855,34 +683,6 @@ TEST_F(WalFileTest, ClosedReaderReturnsError) {
   auto result = wal->next();
   ASSERT_FALSE(result.has_value());
   EXPECT_EQ(result.error().code(), StatusCode::INTERNAL_ERROR);
-}
-
-TEST_F(WalFileTest, ReadOnlyWalCannotBeModified) {
-  const std::string path = "./data.wal.readonly";
-  auto wal = WalFile::Create(path);
-  WalOptions options;
-  options.create_new = true;
-  ASSERT_EQ(wal->open(options), 0);
-  ASSERT_EQ(wal->append("prefix"), 0);
-  ASSERT_EQ(wal->close(), 0);
-  options.create_new = false;
-  options.read_only = true;
-  ASSERT_EQ(wal->open(options), 0);
-  ASSERT_EQ(wal->prepare_for_read(), 0);
-  EXPECT_EQ(ReadRecord(wal), "prefix");
-  EXPECT_NE(wal->append("suffix"), 0);
-  EXPECT_NE(wal->flush(), 0);
-  EXPECT_NE(wal->remove(), 0);
-  ASSERT_EQ(wal->close(), 0);
-  EXPECT_NE(wal->remove(), 0);
-  options.read_only = false;
-  ASSERT_EQ(wal->open(options), 0);
-  ASSERT_EQ(wal->prepare_for_read(), 0);
-  EXPECT_EQ(ReadRecord(wal), "prefix");
-  auto end = wal->next();
-  ASSERT_TRUE(end.has_value());
-  EXPECT_FALSE(end.value().has_value());
-  ASSERT_EQ(wal->remove(), 0);
 }
 
 TEST_F(WalFileTest, AppendRequiresReadCursorToBePreparedAgain) {
@@ -947,7 +747,3 @@ TEST_F(WalFileTest, TruncatedFileHeaderReturnsError) {
   ASSERT_EQ(wal->open(options), 0);
   EXPECT_NE(wal->prepare_for_read(), 0);
 }
-
-#if defined(__GNUC__) || defined(__GNUG__)
-#pragma GCC diagnostic pop
-#endif

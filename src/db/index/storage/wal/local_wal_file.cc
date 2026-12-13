@@ -16,272 +16,238 @@
 #include <limits>
 #include <new>
 #include <stdexcept>
-#ifndef _MSC_VER
-#include <unistd.h>
+#ifndef _WIN32
+#include <sys/uio.h>
+#include <cerrno>
 #endif
 #include <zvec/ailego/hash/crc32c.h>
-#include <zvec/ailego/logger/logger.h>
-#include "db/common/error_code.h"
 #include "db/common/file_helper.h"
 #include "db/common/typedef.h"
 
 namespace zvec {
+namespace {
 
-int LocalWalFile::append(std::string &&data) {
-  if (data.empty() || data.size() > std::numeric_limits<uint32_t>::max()) {
-    WLOG_ERROR("Wal record length is not representable: %zu", data.size());
-    return -1;
-  }
+// Version zero uses native byte order and checksums only the payload.
+struct WalHeader {
+  uint64_t version{0};
+  uint64_t reserved[7]{};
+};
+static_assert(sizeof(WalHeader) == 64);
 
-  WalRecord record;
-  record.length_ = static_cast<uint32_t>(data.size());
-  record.crc_ = ailego::Crc32c::Hash(data.data(), data.size(), 0);
-  record.content_ = std::move(data);
+struct RecordHeader {
+  uint32_t length;
+  uint32_t crc;
+};
+static_assert(sizeof(RecordHeader) == 8);
 
-  std::lock_guard<std::mutex> lock(file_mutex_);
-  if (!opened_ || failed_ || read_only_) {
-    return -1;
+bool WriteRecord(ailego::File &file, RecordHeader header,
+                 std::string_view payload) {
+#ifndef _WIN32
+  // Some platforms limit a single writev to INT_MAX bytes. Use File's
+  // chunked writes for larger records and on Windows.
+  if (payload.size() <= std::numeric_limits<int>::max() - sizeof(header)) {
+    iovec parts[] = {{&header, sizeof(header)},
+                     {const_cast<char *>(payload.data()), payload.size()}};
+    ssize_t written;
+    do {
+      written = ::writev(file.native_handle(), parts, 2);
+    } while (written < 0 && errno == EINTR);
+    return written == static_cast<ssize_t>(sizeof(header) + payload.size());
   }
-  // Append changes the shared file position. Require a fresh read preparation
-  // instead of silently skipping unread records after an intervening write.
-  reader_ready_ = false;
-  if (incomplete_tail_offset_) {
-    if (!file_.truncate(*incomplete_tail_offset_)) {
-      WLOG_ERROR("Wal incomplete tail truncation failed");
-      failed_ = true;
-      return -1;
-    }
-    incomplete_tail_offset_.reset();
-  }
-  if (!file_.seek(0, ailego::File::Origin::End)) {
-    return -1;
-  }
-  if (write_record(record) < 0) {
-    return -1;
-  }
-  // Keep the flush counter and flush in the same critical section as writes.
-  if (max_docs_wal_flush_ != 0 && docs_count_ >= max_docs_wal_flush_) {
-    if (!file_.flush()) {
-      WLOG_ERROR("Wal flush error. docs_count_[%zu] max_docs_wal_flush_[%zu]",
-                 (size_t)docs_count_, (size_t)max_docs_wal_flush_);
-      failed_ = true;
-      return -1;
-    }
-    docs_count_ = 0;
-  }
-  return 0;
+#endif
+  return file.write(&header, sizeof(header)) == sizeof(header) &&
+         file.write(payload.data(), payload.size()) == payload.size();
 }
 
-Result<std::optional<std::string>> LocalWalFile::next() {
-  std::lock_guard<std::mutex> lock(file_mutex_);
-  if (!opened_ || failed_ || !reader_ready_) {
-    return tl::make_unexpected(
-        Status::InternalError("WAL is not open for reading or has failed"));
-  }
-  WalRecord record;
-  auto result = read_record(record);
-  if (!result.has_value()) {
-    failed_ = true;
-    return tl::make_unexpected(result.error());
-  }
-  if (!result.value()) {
-    return std::nullopt;
-  }
-  const uint32_t crc =
-      ailego::Crc32c::Hash(record.content_.data(), record.content_.size(), 0);
-  if (crc != record.crc_) {
-    failed_ = true;
-    return tl::make_unexpected(
-        Status::InternalError("WAL record CRC mismatch"));
-  }
-  return std::optional<std::string>(std::move(record.content_));
-}
+}  // namespace
 
-int LocalWalFile::open(const WalOptions &wal_option) {
+int LocalWalFile::open(const WalOptions &options) {
   std::lock_guard<std::mutex> lock(file_mutex_);
-  CHECK_STATUS(opened_, false);
-  if (wal_option.read_only && wal_option.create_new) {
-    WLOG_ERROR("Cannot create a read-only WAL file");
-    return -1;
-  }
-  if (wal_option.create_new) {
-    if (FileHelper::FileExists(wal_path_)) {
-      WLOG_ERROR("Wal open error. file already exist create_new[%d]",
-                 wal_option.create_new);
+  if (file_.is_valid() || (options.create_new && options.read_only)) return -1;
+
+  if (options.create_new) {
+    if (!file_.create_exclusive(wal_path_.c_str())) {
+      WLOG_ERROR("Cannot create WAL");
       return -1;
     }
-
-    if (!file_.create(wal_path_, false)) {
-      WLOG_ERROR("Wal create error. create_new[%d]", wal_option.create_new);
-      return -1;
-    }
-
-    // write wal header
-    header_ = WalHeader{};
-    size_t write_size = file_.write((const void *)&header_, sizeof(header_));
-    if (write_size != sizeof(header_)) {
-      WLOG_ERROR("Wal write header error. create_new[%d]",
-                 wal_option.create_new);
+    const WalHeader header{};
+    if (file_.write(&header, sizeof(header)) != sizeof(header)) {
+      WLOG_ERROR("Cannot write WAL header");
+      const auto identity = file_.identity();
       file_.close();
+      ailego::File::DeleteIfSame(wal_path_, identity);
       return -1;
     }
-
+    file_size_ = sizeof(header);
+    state_ = State::APPENDING;
   } else {
-    if (!FileHelper::FileExists(wal_path_)) {
-      WLOG_ERROR("Wal open error. file is not exist create_new[%d]",
-                 wal_option.create_new);
+    if (!file_.open(wal_path_, options.read_only)) {
+      WLOG_ERROR("Cannot open WAL");
       return -1;
     }
-
-    if (!file_.open(wal_path_.c_str(), wal_option.read_only)) {
-      WLOG_ERROR("Wal open error. create_new[%d]", wal_option.create_new);
-      return -1;
-    }
-
-    // Appends start at the end; prepare_for_read() rewinds readers.
-    if (!file_.seek(0, ailego::File::Origin::End)) {
-      file_.close();
-      return -1;
-    }
+    file_size_ = file_.size();
+    state_ = State::UNCHECKED;
   }
-
-  max_docs_wal_flush_ = wal_option.max_docs_wal_flush;
-  opened_ = true;
-  read_only_ = wal_option.read_only;
-  reader_ready_ = false;
-  failed_ = false;
-  incomplete_tail_offset_.reset();
+  read_only_ = options.read_only;
+  max_docs_wal_flush_ = options.max_docs_wal_flush;
   docs_count_ = 0;
-
-  WLOG_INFO("Wal open success. create_new[%d]", wal_option.create_new);
   return 0;
 }
 
 int LocalWalFile::close() {
   std::lock_guard<std::mutex> lock(file_mutex_);
-  CHECK_STATUS(opened_, true);
+  if (!file_.is_valid()) return -1;
   file_.close();
-  WLOG_INFO("Wal close success");
-  opened_ = false;
-  reader_ready_ = false;
   return 0;
 }
 
 int LocalWalFile::remove() {
   std::lock_guard<std::mutex> lock(file_mutex_);
-  CHECK_STATUS(read_only_, false);
-  if (opened_) {
-    file_.close();
-    opened_ = false;
-    reader_ready_ = false;
-  }
-  if (FileHelper::FileExists(wal_path_)) {
-    if (!FileHelper::RemoveFile(wal_path_)) {
-      WLOG_ERROR("Wal remove failed");
-      return -1;
-    }
-    WLOG_INFO("Wal remove success.");
+  if (read_only_) return -1;
+  file_.close();
+  if (FileHelper::FileExists(wal_path_) && !FileHelper::RemoveFile(wal_path_)) {
+    WLOG_ERROR("Cannot remove WAL");
+    return -1;
   }
   return 0;
 }
 
+bool LocalWalFile::has_record() {
+  std::lock_guard<std::mutex> lock(file_mutex_);
+  return file_.is_valid() && file_size_ > sizeof(WalHeader);
+}
+
 int LocalWalFile::flush() {
   std::lock_guard<std::mutex> lock(file_mutex_);
-  CHECK_STATUS(opened_, true);
-  if (failed_ || read_only_) return -1;
+  if (!file_.is_valid() || read_only_ || state_ == State::FAILED) return -1;
+  return sync_file();
+}
+
+int LocalWalFile::sync_file() {
   if (!file_.flush()) {
-    WLOG_ERROR("Wal flush error.");
-    failed_ = true;
+    WLOG_ERROR("Cannot flush WAL");
+    state_ = State::FAILED;
     return -1;
   }
   docs_count_ = 0;
   return 0;
 }
 
-int LocalWalFile::prepare_for_read() {
-  std::lock_guard<std::mutex> lock(file_mutex_);
-  CHECK_STATUS(opened_, true);
-  reader_ready_ = false;
-  incomplete_tail_offset_.reset();
-  if (failed_ || !file_.seek(0, ailego::File::Origin::Begin)) {
+int LocalWalFile::append(std::string_view data) {
+  if (data.empty() || data.size() > std::numeric_limits<uint32_t>::max()) {
+    WLOG_ERROR("Invalid WAL payload length: %zu", data.size());
     return -1;
   }
-  size_t read_size = file_.read((void *)&header_, sizeof(header_));
-  if (read_size != sizeof(header_)) {
-    WLOG_ERROR("Wal read header error.");
-    failed_ = true;
-    return -1;
-  }
-  if (header_.wal_version != 0UL) {
-    WLOG_ERROR("Wal version not support error.");
-    failed_ = true;
-    return -1;
-  }
-  reader_ready_ = true;
-  return 0;
-}
+  const RecordHeader header{static_cast<uint32_t>(data.size()),
+                            ailego::Crc32c::Hash(data.data(), data.size(), 0)};
 
-// Caller holds file_mutex_. A failed write must not strand future successful
-// appends behind its incomplete record.
-int LocalWalFile::write_record(WalRecord &record) {
-  const auto start = file_.offset();
-  if (start < static_cast<ssize_t>(sizeof(header_))) {
-    failed_ = true;
+  std::lock_guard<std::mutex> lock(file_mutex_);
+  if (!file_.is_valid() || read_only_ || state_ == State::FAILED) return -1;
+  if (state_ != State::APPENDING && start_append() != 0) return -1;
+
+  const auto max_offset =
+      static_cast<size_t>(std::numeric_limits<ssize_t>::max());
+  if (file_size_ > max_offset - sizeof(header) ||
+      data.size() > max_offset - sizeof(header) - file_size_) {
+    WLOG_ERROR("WAL exceeds the file offset range");
     return -1;
   }
-  if (file_.write(&record.length_, LENGTH_SIZE) != LENGTH_SIZE ||
-      file_.write(&record.crc_, CRC_SIZE) != CRC_SIZE ||
-      file_.write(record.content_.data(), record.content_.size()) !=
-          record.content_.size()) {
-    WLOG_ERROR("Wal write record failed. record.length_[%zu]",
-               record.content_.size());
-    if (!file_.truncate(static_cast<size_t>(start)) ||
-        !file_.seek(start, ailego::File::Origin::Begin)) {
-      failed_ = true;
+  if (!WriteRecord(file_, header, data)) {
+    // No later write may succeed behind a fragment of a failed record.
+    WLOG_ERROR("Cannot append WAL record at offset %zu", file_size_);
+    if (!file_.truncate(file_size_) ||
+        !file_.seek(file_size_, ailego::File::Origin::Begin)) {
+      state_ = State::FAILED;
     }
     return -1;
   }
-  ++docs_count_;
-  return 1;
+  file_size_ += sizeof(header) + data.size();
+  if (max_docs_wal_flush_ && ++docs_count_ == max_docs_wal_flush_) {
+    return sync_file();
+  }
+  return 0;
 }
 
-Result<bool> LocalWalFile::read_record(WalRecord &record) {
-  if (incomplete_tail_offset_) {
-    return false;
+int LocalWalFile::start_append() {
+  // A direct reopen or an interrupted read may leave unread records. Check
+  // them before deciding where it is safe to append. Segment recovery has
+  // normally already consumed the entire WAL.
+  if (state_ == State::UNCHECKED && start_read() != 0) return -1;
+  while (read_offset_ < file_size_) {
+    auto record = read_record();
+    if (!record) {
+      WLOG_ERROR("Cannot resume WAL append: %s", record.error().c_str());
+      state_ = State::FAILED;
+      return -1;
+    }
+    if (!*record) break;
   }
-  // File::read reports bytes read for both EOF and I/O failures. Check the
-  // physical extent first: a short read within that extent is an I/O error,
-  // whereas a final frame that does not fit is a tolerated interrupted write.
-  const auto start = file_.offset();
-  const size_t file_size = file_.size();
-  if (!file_.is_valid() || start < static_cast<ssize_t>(sizeof(header_)) ||
-      file_size < sizeof(header_) || static_cast<size_t>(start) > file_size) {
+  if (read_offset_ < file_size_ && !file_.truncate(read_offset_)) {
+    WLOG_ERROR("Cannot discard incomplete WAL tail");
+    state_ = State::FAILED;
+    return -1;
+  }
+  file_size_ = read_offset_;
+  if (!file_.seek(file_size_, ailego::File::Origin::Begin)) {
+    state_ = State::FAILED;
+    return -1;
+  }
+  state_ = State::APPENDING;
+  return 0;
+}
+
+int LocalWalFile::prepare_for_read() {
+  std::lock_guard<std::mutex> lock(file_mutex_);
+  if (!file_.is_valid() || state_ == State::FAILED) return -1;
+  return start_read();
+}
+
+int LocalWalFile::start_read() {
+  WalHeader header;
+  if (file_size_ < sizeof(header) ||
+      file_size_ > static_cast<size_t>(std::numeric_limits<ssize_t>::max()) ||
+      file_.read(0, &header, sizeof(header)) != sizeof(header) ||
+      header.version != 0) {
+    WLOG_ERROR("Invalid or unreadable WAL header");
+    state_ = State::FAILED;
+    return -1;
+  }
+  read_offset_ = sizeof(header);
+  state_ = State::READING;
+  return 0;
+}
+
+Result<std::optional<std::string>> LocalWalFile::next() {
+  std::lock_guard<std::mutex> lock(file_mutex_);
+  if (!file_.is_valid() || state_ != State::READING) {
     return tl::make_unexpected(
-        Status::InternalError("Failed to determine WAL read position or size"));
+        Status::InternalError("WAL is not ready for reading"));
   }
-  const size_t remaining = file_size - static_cast<size_t>(start);
-  if (remaining == 0) {
-    return false;
-  }
-  if (remaining < LENGTH_SIZE + CRC_SIZE) {
-    incomplete_tail_offset_ = static_cast<size_t>(start);
-    return false;
-  }
-  if (file_.read(&record.length_, LENGTH_SIZE) != LENGTH_SIZE ||
-      file_.read(&record.crc_, CRC_SIZE) != CRC_SIZE) {
+  auto record = read_record();
+  if (!record) state_ = State::FAILED;
+  return record;
+}
+
+Result<std::optional<std::string>> LocalWalFile::read_record() {
+  // A frame extending past the physical end is an interrupted append. A
+  // short read inside the known extent is an I/O error. Leave read_offset_
+  // on the last complete boundary until both the read and CRC succeed.
+  const size_t remaining = file_size_ - read_offset_;
+  RecordHeader header;
+  if (remaining < sizeof(header)) return std::nullopt;
+  if (file_.read(read_offset_, &header, sizeof(header)) != sizeof(header)) {
     return tl::make_unexpected(
         Status::InternalError("Failed to read WAL record header"));
   }
-  if (record.length_ == 0) {
+  if (header.length == 0) {
     return tl::make_unexpected(
         Status::InternalError("WAL record has zero length"));
   }
-  if (record.length_ > remaining - LENGTH_SIZE - CRC_SIZE) {
-    incomplete_tail_offset_ = static_cast<size_t>(start);
-    return false;
-  }
+  if (header.length > remaining - sizeof(header)) return std::nullopt;
+
+  std::string payload;
   try {
-    record.content_.resize(record.length_);
+    payload.resize(header.length);
   } catch (const std::bad_alloc &) {
     return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
                                       "Unable to allocate WAL record buffer"));
@@ -289,12 +255,17 @@ Result<bool> LocalWalFile::read_record(WalRecord &record) {
     return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
                                       "WAL record exceeds string capacity"));
   }
-  if (file_.read(record.content_.data(), record.content_.size()) !=
-      record.content_.size()) {
+  if (file_.read(read_offset_ + sizeof(header), payload.data(),
+                 payload.size()) != payload.size()) {
     return tl::make_unexpected(
         Status::InternalError("Failed to read WAL record payload"));
   }
-  return true;
+  if (ailego::Crc32c::Hash(payload.data(), payload.size(), 0) != header.crc) {
+    return tl::make_unexpected(
+        Status::InternalError("WAL record CRC mismatch"));
+  }
+  read_offset_ += sizeof(header) + payload.size();
+  return std::optional<std::string>(std::move(payload));
 }
 
-};  // namespace zvec
+}  // namespace zvec

@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/db/doc.h>
@@ -137,6 +138,29 @@ void write_value_to_buffer(std::vector<uint8_t> &buffer, const T &value) {
   }
   const uint8_t *bytes = reinterpret_cast<const uint8_t *>(&write_value);
   buffer.insert(buffer.end(), bytes, bytes + sizeof(T));
+}
+
+uint32_t checked_length(size_t size) {
+  if (size > std::numeric_limits<uint32_t>::max()) {
+    throw std::length_error("Document length exceeds uint32_t");
+  }
+  return static_cast<uint32_t>(size);
+}
+
+// Dense values and both arrays of a sparse vector use the same encoding.
+template <typename T>
+void write_numeric_vector(std::vector<uint8_t> &buffer,
+                          const std::vector<T> &values) {
+  write_value_to_buffer(buffer, checked_length(values.size()));
+  if (values.empty()) return;
+  if (IS_BIG_ENDIAN) {
+    for (const auto &value : values) {
+      write_value_to_buffer(buffer, value);
+    }
+  } else {
+    const auto *bytes = reinterpret_cast<const uint8_t *>(values.data());
+    buffer.insert(buffer.end(), bytes, bytes + values.size() * sizeof(T));
+  }
 }
 
 // Read persisted values only after checking their complete byte range. Length
@@ -306,7 +330,8 @@ class DocBufferReader {
 
   template <typename T>
   bool read(std::pair<std::vector<uint32_t>, std::vector<T>> &value) {
-    return read(value.first) && read(value.second);
+    return read(value.first) && read(value.second) &&
+           value.first.size() == value.second.size();
   }
 
   const uint8_t *data_;
@@ -339,6 +364,7 @@ Overloaded(Ts...) -> Overloaded<Ts...>;
 
 void Doc::write_to_buffer(std::vector<uint8_t> &buffer, const void *src,
                           size_t size) {
+  if (size == 0) return;
   const uint8_t *bytes = static_cast<const uint8_t *>(src);
   buffer.insert(buffer.end(), bytes, bytes + size);
 }
@@ -382,13 +408,13 @@ void Doc::serialize_value(std::vector<uint8_t> &buffer, const Value &value) {
         } else if constexpr (std::is_same_v<T, std::string>) {
           uint8_t type = TYPE_STRING;
           write_to_buffer(buffer, &type, sizeof(type));
-          uint32_t len = static_cast<uint32_t>(v.size());
+          uint32_t len = checked_length(v.size());
           write_value_to_buffer<uint32_t>(buffer, len);
           write_to_buffer(buffer, v.data(), len);
         } else if constexpr (std::is_same_v<T, std::vector<bool>>) {
           uint8_t type = TYPE_VECTOR_BOOL;
           write_to_buffer(buffer, &type, sizeof(type));
-          uint32_t len = static_cast<uint32_t>(v.size());
+          uint32_t len = checked_length(v.size());
           write_value_to_buffer<uint32_t>(buffer, len);
           for (bool b : v) {
             write_to_buffer(buffer, &b, sizeof(b));
@@ -396,120 +422,46 @@ void Doc::serialize_value(std::vector<uint8_t> &buffer, const Value &value) {
         } else if constexpr (std::is_same_v<T, std::vector<int8_t>>) {
           uint8_t type = TYPE_VECTOR_INT8;
           write_to_buffer(buffer, &type, sizeof(type));
-          uint32_t len = static_cast<uint32_t>(v.size());
-          write_value_to_buffer<uint32_t>(buffer, len);
-          write_to_buffer(buffer, v.data(), len * sizeof(int8_t));
+          write_numeric_vector(buffer, v);
         } else if constexpr (std::is_same_v<T, std::vector<int16_t>>) {
           uint8_t type = TYPE_VECTOR_INT16;
           write_to_buffer(buffer, &type, sizeof(type));
-          uint32_t len = static_cast<uint32_t>(v.size());
-          write_value_to_buffer<uint32_t>(buffer, len);
-          if (IS_BIG_ENDIAN) {
-            for (const auto &val : v) {
-              int16_t swapped = byte_swap<int16_t>(val);
-              write_to_buffer(buffer, &swapped, sizeof(swapped));
-            }
-          } else {
-            write_to_buffer(buffer, v.data(), len * sizeof(int16_t));
-          }
+          write_numeric_vector(buffer, v);
         } else if constexpr (std::is_same_v<T, std::vector<int32_t>>) {
           uint8_t type = TYPE_VECTOR_INT32;
           write_to_buffer(buffer, &type, sizeof(type));
-          uint32_t len = static_cast<uint32_t>(v.size());
-          write_value_to_buffer<uint32_t>(buffer, len);
-          if (IS_BIG_ENDIAN) {
-            for (const auto &val : v) {
-              int32_t swapped = byte_swap<int32_t>(val);
-              write_to_buffer(buffer, &swapped, sizeof(swapped));
-            }
-          } else {
-            write_to_buffer(buffer, v.data(), len * sizeof(int32_t));
-          }
+          write_numeric_vector(buffer, v);
         } else if constexpr (std::is_same_v<T, std::vector<int64_t>>) {
           uint8_t type = TYPE_VECTOR_INT64;
           write_to_buffer(buffer, &type, sizeof(type));
-          uint32_t len = static_cast<uint32_t>(v.size());
-          write_value_to_buffer<uint32_t>(buffer, len);
-          if (IS_BIG_ENDIAN) {
-            for (const auto &val : v) {
-              int64_t swapped = byte_swap<int64_t>(val);
-              write_to_buffer(buffer, &swapped, sizeof(swapped));
-            }
-          } else {
-            write_to_buffer(buffer, v.data(), len * sizeof(int64_t));
-          }
+          write_numeric_vector(buffer, v);
         } else if constexpr (std::is_same_v<T, std::vector<uint32_t>>) {
           uint8_t type = TYPE_VECTOR_UINT32;
           write_to_buffer(buffer, &type, sizeof(type));
-          uint32_t len = static_cast<uint32_t>(v.size());
-          write_value_to_buffer<uint32_t>(buffer, len);
-          if (IS_BIG_ENDIAN) {
-            for (const auto &val : v) {
-              uint32_t swapped = byte_swap<uint32_t>(val);
-              write_to_buffer(buffer, &swapped, sizeof(swapped));
-            }
-          } else {
-            write_to_buffer(buffer, v.data(), len * sizeof(uint32_t));
-          }
+          write_numeric_vector(buffer, v);
         } else if constexpr (std::is_same_v<T, std::vector<uint64_t>>) {
           uint8_t type = TYPE_VECTOR_UINT64;
           write_to_buffer(buffer, &type, sizeof(type));
-          uint32_t len = static_cast<uint32_t>(v.size());
-          write_value_to_buffer<uint32_t>(buffer, len);
-          if (IS_BIG_ENDIAN) {
-            for (const auto &val : v) {
-              uint64_t swapped = byte_swap<uint64_t>(val);
-              write_to_buffer(buffer, &swapped, sizeof(swapped));
-            }
-          } else {
-            write_to_buffer(buffer, v.data(), len * sizeof(uint64_t));
-          }
+          write_numeric_vector(buffer, v);
         } else if constexpr (std::is_same_v<T, std::vector<float>>) {
           uint8_t type = TYPE_VECTOR_FLOAT;
           write_to_buffer(buffer, &type, sizeof(type));
-          uint32_t len = static_cast<uint32_t>(v.size());
-          write_value_to_buffer<uint32_t>(buffer, len);
-          if (IS_BIG_ENDIAN) {
-            for (const auto &val : v) {
-              float swapped = byte_swap<float>(val);
-              write_to_buffer(buffer, &swapped, sizeof(swapped));
-            }
-          } else {
-            write_to_buffer(buffer, v.data(), len * sizeof(float));
-          }
+          write_numeric_vector(buffer, v);
         } else if constexpr (std::is_same_v<T, std::vector<double>>) {
           uint8_t type = TYPE_VECTOR_DOUBLE;
           write_to_buffer(buffer, &type, sizeof(type));
-          uint32_t len = static_cast<uint32_t>(v.size());
-          write_value_to_buffer<uint32_t>(buffer, len);
-          if (IS_BIG_ENDIAN) {
-            for (const auto &val : v) {
-              double swapped = byte_swap<double>(val);
-              write_to_buffer(buffer, &swapped, sizeof(swapped));
-            }
-          } else {
-            write_to_buffer(buffer, v.data(), len * sizeof(double));
-          }
+          write_numeric_vector(buffer, v);
         } else if constexpr (std::is_same_v<T, std::vector<float16_t>>) {
           uint8_t type = TYPE_VECTOR_FLOAT16;
           write_to_buffer(buffer, &type, sizeof(type));
-          uint32_t len = static_cast<uint32_t>(v.size());
-          write_value_to_buffer<uint32_t>(buffer, len);
-          if (IS_BIG_ENDIAN) {
-            for (const auto &val : v) {
-              float16_t swapped = byte_swap<float16_t>(val);
-              write_to_buffer(buffer, &swapped, sizeof(swapped));
-            }
-          } else {
-            write_to_buffer(buffer, v.data(), len * sizeof(float16_t));
-          }
+          write_numeric_vector(buffer, v);
         } else if constexpr (std::is_same_v<T, std::vector<std::string>>) {
           uint8_t type = TYPE_VECTOR_STRING;
           write_to_buffer(buffer, &type, sizeof(type));
-          uint32_t len = static_cast<uint32_t>(v.size());
+          uint32_t len = checked_length(v.size());
           write_value_to_buffer<uint32_t>(buffer, len);
           for (const auto &s : v) {
-            uint32_t str_len = static_cast<uint32_t>(s.size());
+            uint32_t str_len = checked_length(s.size());
             write_value_to_buffer<uint32_t>(buffer, str_len);
             write_to_buffer(buffer, s.data(), str_len);
           }
@@ -517,59 +469,15 @@ void Doc::serialize_value(std::vector<uint8_t> &buffer, const Value &value) {
                                                          std::vector<float>>>) {
           uint8_t type = TYPE_VECTOR_PAIR_INT_FLOAT;
           write_to_buffer(buffer, &type, sizeof(type));
-          uint32_t len = static_cast<uint32_t>(v.first.size());
-          write_value_to_buffer<uint32_t>(buffer, len);
-          if (IS_BIG_ENDIAN) {
-            for (const auto &p : v.first) {
-              uint32_t swapped = byte_swap<uint32_t>(p);
-              write_to_buffer(buffer, &swapped, sizeof(swapped));
-            }
-          } else {
-            for (const auto &p : v.first) {
-              write_to_buffer(buffer, &p, sizeof(p));
-            }
-          }
-          len = static_cast<uint32_t>(v.second.size());
-          write_value_to_buffer<uint32_t>(buffer, len);
-          if (IS_BIG_ENDIAN) {
-            for (const auto &p : v.second) {
-              float swapped = byte_swap<float>(p);
-              write_to_buffer(buffer, &swapped, sizeof(swapped));
-            }
-          } else {
-            for (const auto &p : v.second) {
-              write_to_buffer(buffer, &p, sizeof(p));
-            }
-          }
+          write_numeric_vector(buffer, v.first);
+          write_numeric_vector(buffer, v.second);
         } else if constexpr (std::is_same_v<
                                  T, std::pair<std::vector<uint32_t>,
                                               std::vector<float16_t>>>) {
           uint8_t type = TYPE_VECTOR_PAIR_INT_FLOAT16;
           write_to_buffer(buffer, &type, sizeof(type));
-          uint32_t len = static_cast<uint32_t>(v.first.size());
-          write_value_to_buffer<uint32_t>(buffer, len);
-          if (IS_BIG_ENDIAN) {
-            for (const auto &p : v.first) {
-              uint32_t swapped = byte_swap<uint32_t>(p);
-              write_to_buffer(buffer, &swapped, sizeof(swapped));
-            }
-          } else {
-            for (const auto &p : v.first) {
-              write_to_buffer(buffer, &p, sizeof(p));
-            }
-          }
-          len = static_cast<uint32_t>(v.second.size());
-          write_value_to_buffer<uint32_t>(buffer, len);
-          if (IS_BIG_ENDIAN) {
-            for (const auto &p : v.second) {
-              float16_t swapped = byte_swap<float16_t>(p);
-              write_to_buffer(buffer, &swapped, sizeof(swapped));
-            }
-          } else {
-            for (const auto &p : v.second) {
-              write_to_buffer(buffer, &p, sizeof(p));
-            }
-          }
+          write_numeric_vector(buffer, v.first);
+          write_numeric_vector(buffer, v.second);
         }
       },
       value);
@@ -578,7 +486,8 @@ void Doc::serialize_value(std::vector<uint8_t> &buffer, const Value &value) {
 
 std::vector<uint8_t> Doc::serialize() const {
   std::vector<uint8_t> buffer;
-  uint32_t pk_len = static_cast<uint32_t>(pk_.size());
+  const auto pk_len = checked_length(pk_.size());
+  buffer.reserve(64);
   write_to_buffer(buffer, &pk_len, sizeof(pk_len));
   write_to_buffer(buffer, pk_.data(), pk_len);
 
@@ -586,11 +495,11 @@ std::vector<uint8_t> Doc::serialize() const {
   write_to_buffer(buffer, &doc_id_, sizeof(doc_id_));
   write_to_buffer(buffer, &op_, sizeof(op_));
 
-  uint32_t field_count = static_cast<uint32_t>(fields_.size());
+  uint32_t field_count = checked_length(fields_.size());
   write_to_buffer(buffer, &field_count, sizeof(field_count));
 
   for (const auto &[field_name, value] : fields_) {
-    uint32_t name_len = static_cast<uint32_t>(field_name.size());
+    uint32_t name_len = checked_length(field_name.size());
     write_to_buffer(buffer, &name_len, sizeof(name_len));
     write_to_buffer(buffer, field_name.data(), name_len);
 

@@ -159,30 +159,6 @@ void ReadWalDocuments(const std::string &path, std::vector<Doc::Ptr> *docs) {
   ASSERT_EQ(wal->close(), 0);
 }
 
-// Recreate historical UPSERT records through the serializer and WAL writer so
-// the framing and checksums remain valid. New public writes use INSERT/UPDATE.
-void RewriteWalAsLegacyUpserts(const std::string &path) {
-  std::vector<Doc::Ptr> docs;
-  ASSERT_NO_FATAL_FAILURE(ReadWalDocuments(path, &docs));
-  ASSERT_FALSE(docs.empty());
-  auto wal = WalFile::Create(FindWal(path));
-  ASSERT_EQ(wal->remove(), 0);
-  WalOptions options;
-  options.create_new = true;
-  ASSERT_EQ(wal->open(options), 0);
-  for (auto &doc : docs) {
-    if (doc->pk_ref() == "target") {
-      doc->set_operator(Operator::UPSERT);
-      // Legacy UPSERT did not record its predecessor's ID.
-      doc->set_doc_id(0);
-    }
-    auto bytes = doc->serialize();
-    ASSERT_EQ(wal->append(std::string(bytes.begin(), bytes.end())), 0);
-  }
-  ASSERT_EQ(wal->flush(), 0);
-  ASSERT_EQ(wal->close(), 0);
-}
-
 void ExpectOnlyTarget(const Collection::Ptr &collection,
                       const std::string &value) {
   auto fetched = collection->fetch({"target"});
@@ -220,7 +196,7 @@ class WalRecoveryDeathTest : public ::testing::Test {
     ailego::FileHelper::RemovePath(path_.c_str());
   }
 
-  void CheckLegacyCommittedPredecessor(bool separate_segment) {
+  void CheckCommittedPredecessor(bool separate_segment) {
     ASSERT_EXIT(WriteUpsertsAndExit(path_, true, false, separate_segment),
                 ::testing::ExitedWithCode(0), "");
     if (!::testing::internal::InDeathTestChild()) {
@@ -236,7 +212,6 @@ class WalRecoveryDeathTest : public ::testing::Test {
           version.writing_segment_meta()->writing_forward_block()->min_doc_id(),
           1u);
 
-      // Pin the new writer's format before constructing a historical WAL.
       std::vector<Doc::Ptr> docs;
       ASSERT_NO_FATAL_FAILURE(ReadWalDocuments(path_, &docs));
       ASSERT_EQ(docs.size(), 2u);
@@ -244,7 +219,6 @@ class WalRecoveryDeathTest : public ::testing::Test {
       EXPECT_EQ(docs[0]->doc_id(), 0u);
       EXPECT_EQ(docs[1]->get_operator(), Operator::UPDATE);
       EXPECT_EQ(docs[1]->doc_id(), 1u);
-      ASSERT_NO_FATAL_FAILURE(RewriteWalAsLegacyUpserts(path_));
 
       auto map =
           IDMap::CreateAndOpen("wal_recovery", FindIdMap(path_), false, false);
@@ -255,8 +229,8 @@ class WalRecoveryDeathTest : public ::testing::Test {
       ASSERT_TRUE(map->flush().ok());
     }
 
-    // Neither child flushes its recovered deletion bitmap. Both retries must
-    // rediscover ID 0, including when it belongs to another persisted segment.
+    // Both retries must hide ID 0 using the predecessor recorded in the WAL,
+    // even if the first recovery exited before flushing the deletion bitmap.
     for (int attempt = 0; attempt < 2; ++attempt) {
       ASSERT_EXIT(
           {
@@ -416,7 +390,6 @@ TEST_F(WalRecoveryDeathTest, CorruptTailDoesNotApplyUpsertPrefix) {
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
   ASSERT_EXIT(WriteUpsertsAndExit(path_, true, true),
               ::testing::ExitedWithCode(0), "");
-  ASSERT_NO_FATAL_FAILURE(RewriteWalAsLegacyUpserts(path_));
   const auto wal_path = FindWal(path_);
   ASSERT_FALSE(wal_path.empty());
   auto bytes = ReadFileBytes(wal_path);
@@ -462,7 +435,7 @@ TEST_F(WalRecoveryDeathTest, CorruptTailDoesNotApplyUpsertPrefix) {
     EXPECT_EQ(original_id, INVALID_DOC_ID);
   }
 
-  // Remove the damaged last record and retry the intact UPSERT prefix.
+  // Remove the damaged last record and retry the intact updates.
   std::filesystem::resize_file(wal_path, prefix_end);
   {
     auto opened = Collection::Open(path_, CollectionOptions{});
@@ -490,18 +463,15 @@ TEST_F(WalRecoveryDeathTest, CorruptTailDoesNotApplyUpsertPrefix) {
   EXPECT_EQ(reopened.value()->stats().value().doc_count, 1);
 }
 
-TEST_F(WalRecoveryDeathTest, UpsertReplayIgnoresSameAndLaterReplayIds) {
-  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+TEST_F(WalRecoveryDeathTest, UpsertsReplayEvenWhenIdMapIsAhead) {
   ASSERT_EXIT(WriteUpsertsAndExit(path_, false, false),
               ::testing::ExitedWithCode(0), "");
   if (!::testing::internal::InDeathTestChild()) {
-    ASSERT_NO_FATAL_FAILURE(RewriteWalAsLegacyUpserts(path_));
     const auto idmap_path = FindIdMap(path_);
     ASSERT_FALSE(idmap_path.empty());
     auto map = IDMap::CreateAndOpen("wal_recovery", idmap_path, false, false);
     ASSERT_NE(map, nullptr);
-    // Simulate a partial previous recovery that persisted the second UPSERT's
-    // ID. It is later than the first replay ID and equal to the second.
+    // Simulate a previous recovery that persisted the second row's ID.
     ASSERT_TRUE(map->upsert("target", 1).ok());
     ASSERT_TRUE(map->flush().ok());
   }
@@ -537,14 +507,12 @@ TEST_F(WalRecoveryDeathTest, UpsertReplayIgnoresSameAndLaterReplayIds) {
   EXPECT_EQ(reopened.value()->stats().value().doc_count, 1);
 }
 
-TEST_F(WalRecoveryDeathTest,
-       LegacyUpsertsRecoverCommittedPredecessorInWritingSegment) {
-  ASSERT_NO_FATAL_FAILURE(CheckLegacyCommittedPredecessor(false));
+TEST_F(WalRecoveryDeathTest, UpsertsReplacePriorRowInWritingSegment) {
+  ASSERT_NO_FATAL_FAILURE(CheckCommittedPredecessor(false));
 }
 
-TEST_F(WalRecoveryDeathTest,
-       LegacyUpsertsRecoverCommittedPredecessorInPersistedSegment) {
-  ASSERT_NO_FATAL_FAILURE(CheckLegacyCommittedPredecessor(true));
+TEST_F(WalRecoveryDeathTest, UpsertsReplacePriorRowInPersistedSegment) {
+  ASSERT_NO_FATAL_FAILURE(CheckCommittedPredecessor(true));
 }
 
 TEST_F(WalRecoveryDeathTest, UpsertWalRecordsInsertOrUpdatePredecessor) {
@@ -561,8 +529,18 @@ TEST_F(WalRecoveryDeathTest, UpsertWalRecordsInsertOrUpdatePredecessor) {
   EXPECT_EQ(docs[1]->get<std::string>("text"), "second");
 }
 
-class InvalidWalPayloadDeathTest : public WalRecoveryDeathTest,
-                                   public ::testing::WithParamInterface<int> {};
+enum class InvalidPayload {
+  Truncated,
+  WrongFieldType,
+  UnknownOperator,
+  UpdateFutureRow,
+  DeleteFutureRow,
+  UnresolvedUpsert,
+};
+
+class InvalidWalPayloadDeathTest
+    : public WalRecoveryDeathTest,
+      public ::testing::WithParamInterface<InvalidPayload> {};
 
 TEST_P(InvalidWalPayloadDeathTest, FailsBeforeApplyingValidPrefix) {
   ASSERT_EXIT(WriteUpsertsAndExit(path_, true, true),
@@ -570,13 +548,32 @@ TEST_P(InvalidWalPayloadDeathTest, FailsBeforeApplyingValidPrefix) {
   std::vector<Doc::Ptr> docs;
   ASSERT_NO_FATAL_FAILURE(ReadWalDocuments(path_, &docs));
   ASSERT_EQ(docs.size(), 3u);
-  const int corruption = GetParam();
-  if (corruption == 1) {
-    docs.back()->set_operator(static_cast<Operator>(99));
-  } else if (corruption >= 2) {
-    docs.back()->set_operator(corruption == 2 ? Operator::UPDATE
-                                              : Operator::DELETE);
-    docs.back()->set_doc_id(std::numeric_limits<uint64_t>::max());
+  const auto invalid = GetParam();
+  auto expected_code = StatusCode::INTERNAL_ERROR;
+  const char *expected_message = "Corrupt WAL document";
+  switch (invalid) {
+    case InvalidPayload::Truncated:
+      break;
+    case InvalidPayload::WrongFieldType:
+      docs.back()->set<int32_t>("text", 42);
+      expected_message = "type mismatch";
+      break;
+    case InvalidPayload::UnknownOperator:
+      docs.back()->set_operator(static_cast<Operator>(99));
+      break;
+    case InvalidPayload::UpdateFutureRow:
+    case InvalidPayload::DeleteFutureRow:
+      docs.back()->set_operator(invalid == InvalidPayload::UpdateFutureRow
+                                    ? Operator::UPDATE
+                                    : Operator::DELETE);
+      docs.back()->set_doc_id(std::numeric_limits<uint64_t>::max());
+      expected_message = "Invalid WAL predecessor";
+      break;
+    case InvalidPayload::UnresolvedUpsert:
+      docs.back()->set_operator(Operator::UPSERT);
+      expected_code = StatusCode::NOT_SUPPORTED;
+      expected_message = "Unsupported WAL operator";
+      break;
   }
   const auto wal_path = FindWal(path_);
   auto wal = WalFile::Create(wal_path);
@@ -586,7 +583,9 @@ TEST_P(InvalidWalPayloadDeathTest, FailsBeforeApplyingValidPrefix) {
   ASSERT_EQ(wal->open(options), 0);
   for (size_t i = 0; i < docs.size(); ++i) {
     auto payload = docs[i]->serialize();
-    if (corruption == 0 && i + 1 == docs.size()) payload.resize(3);
+    if (invalid == InvalidPayload::Truncated && i + 1 == docs.size()) {
+      payload.resize(3);
+    }
     // Recompute the CRC so validation must inspect the document, not just the
     // WAL frame. A valid prefix must remain unapplied even after retrying open.
     ASSERT_EQ(wal->append(std::string(payload.begin(), payload.end())), 0);
@@ -606,10 +605,8 @@ TEST_P(InvalidWalPayloadDeathTest, FailsBeforeApplyingValidPrefix) {
   for (int attempt = 0; attempt < 2; ++attempt) {
     auto opened = Collection::Open(path_, CollectionOptions{});
     ASSERT_FALSE(opened.has_value());
-    EXPECT_EQ(opened.error().code(), StatusCode::INTERNAL_ERROR);
-    EXPECT_NE(opened.error().message().find(corruption < 2
-                                                ? "Corrupt WAL document"
-                                                : "Invalid WAL predecessor"),
+    EXPECT_EQ(opened.error().code(), expected_code);
+    EXPECT_NE(opened.error().message().find(expected_message),
               std::string::npos);
     EXPECT_EQ(ReadFileBytes(wal_path), bytes);
     EXPECT_EQ(ReadManifests(path_), manifests);
@@ -623,8 +620,13 @@ TEST_P(InvalidWalPayloadDeathTest, FailsBeforeApplyingValidPrefix) {
   }
 }
 
-INSTANTIATE_TEST_SUITE_P(CorruptDocuments, InvalidWalPayloadDeathTest,
-                         ::testing::Values(0, 1, 2, 3));
+INSTANTIATE_TEST_SUITE_P(InvalidDocuments, InvalidWalPayloadDeathTest,
+                         ::testing::Values(InvalidPayload::Truncated,
+                                           InvalidPayload::WrongFieldType,
+                                           InvalidPayload::UnknownOperator,
+                                           InvalidPayload::UpdateFutureRow,
+                                           InvalidPayload::DeleteFutureRow,
+                                           InvalidPayload::UnresolvedUpsert));
 
 class WalBlockBoundaryDeathTest
     : public WalRecoveryDeathTest,

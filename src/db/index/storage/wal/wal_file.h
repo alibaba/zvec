@@ -17,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <zvec/db/status.h>
 
 
@@ -43,13 +44,14 @@ class WalFile {
   //! Create an instance
   static WalFilePtr Create(const std::string &wal_path);
 
-  //! Crate an instance and open
+  //! Create an instance and open
   static int CreateAndOpen(const std::string &wal_path,
                            const WalOptions &wal_options, WalFilePtr *wal_file);
 
  public:
-  virtual int append(std::string &&data) = 0;
-  // Prepare before next(), including after append() changes the file position.
+  // The caller owns the bytes. No reference is retained after append returns.
+  virtual int append(std::string_view data) = 0;
+  // Prepare before next(), including after an intervening append.
   virtual int prepare_for_read() = 0;
   // A successful empty optional means EOF or an incomplete final crash record.
   // Read failures and complete but corrupt records return an error.
