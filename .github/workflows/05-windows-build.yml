@@ -33,7 +33,13 @@ jobs:
             python_version: '3.11'
 
     env:
-      SCCACHE_GHA_ENABLED: "true"
+      # Use a local disk sccache persisted via a single actions/cache archive
+      # instead of SCCACHE_GHA_ENABLED (which creates ~2,000 GHA cache entries
+      # per Windows job, thrashing the 10 GB repo quota and adding HTTP latency).
+      # SCCACHE_DIR is exported to GITHUB_ENV in the setup step below since
+      # runner.temp is only available in step contexts.
+      SCCACHE_CACHE_SIZE: "2G"
+      SCCACHE_IDLE_TIMEOUT: "3600"
 
     steps:
       - name: Show env info
@@ -51,6 +57,32 @@ jobs:
         run: |
           git submodule foreach --recursive 'git reset --hard && git clean -ffdx'
         shell: powershell
+
+      - name: Compute Arrow cache key
+        id: arrow_rev
+        run: |
+          $sha = (git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD).Trim()
+          echo "sha=$sha" >> $env:GITHUB_OUTPUT
+          $arrowDir = Join-Path $env:RUNNER_TEMP "zvec-arrow-cache"
+          $sccacheDir = Join-Path $env:RUNNER_TEMP "sccache-cache"
+          echo "ARROW_CACHE_DIR=$arrowDir" >> $env:GITHUB_ENV
+          echo "SCCACHE_DIR=$sccacheDir" >> $env:GITHUB_ENV
+        shell: powershell
+
+      - name: Cache prebuilt Apache Arrow
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}\zvec-arrow-cache
+          key: arrow-v1-${{ matrix.platform }}-${{ matrix.msvc_arch }}-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
+
+      - name: Restore local sccache
+        id: sccache_restore
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}\sccache-cache
+          key: sccache-v1-${{ matrix.platform }}-${{ matrix.msvc_arch }}-${{ github.sha }}
+          restore-keys: |
+            sccache-v1-${{ matrix.platform }}-${{ matrix.msvc_arch }}-
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -108,12 +140,47 @@ jobs:
           cd "$env:GITHUB_WORKSPACE"
           $env:CMAKE_GENERATOR = "Ninja"
           $env:CMAKE_BUILD_PARALLEL_LEVEL = "$env:NPROC"
+
+          $buildBenchmarks = if ("${{ matrix.platform }}" -eq "windows-2022") { "ON" } else { "OFF" }
+          $arrowDirCMake = $env:ARROW_CACHE_DIR -replace '\\', '/'
+
+          # Prefer lld-link on x64 to accelerate linking 265 static test binaries.
+          # Keep MSVC link.exe on arm64 because lld-link's ARM64 SEH unwind tables
+          # break cross-DLL C++ exception unwinding in Python bindings.
+          $linkerArgs = @()
+          if ("${{ matrix.msvc_arch }}" -eq "x64") {
+            $lldCandidate = $null
+            $lldCmd = Get-Command lld-link.exe -ErrorAction SilentlyContinue
+            if ($lldCmd) {
+              $lldCandidate = $lldCmd.Source
+            } else {
+              foreach ($p in @(
+                "C:\Program Files\LLVM\bin\lld-link.exe",
+                "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin\lld-link.exe",
+                "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\Llvm\x64\bin\lld-link.exe"
+              )) {
+                if (Test-Path $p) { $lldCandidate = $p; break }
+              }
+            }
+            if ($lldCandidate) {
+              $lldCMake = $lldCandidate -replace '\\', '/'
+              Write-Host "Using lld-link: $lldCMake"
+              $linkerArgs += "--config-settings=cmake.define.CMAKE_LINKER=$lldCMake"
+            } else {
+              Write-Host "lld-link not found; falling back to MSVC link.exe"
+            }
+          } else {
+            Write-Host "Using MSVC link.exe on ${{ matrix.msvc_arch }}"
+          }
+
           python -m pip install -v . `
             --no-build-isolation `
-            --config-settings='cmake.define.BUILD_BENCHMARKS=ON' `
+            --config-settings="cmake.define.BUILD_BENCHMARKS=$buildBenchmarks" `
             --config-settings='cmake.define.ENABLE_WERROR=ON' `
+            --config-settings="cmake.define.ZVEC_PREBUILT_ARROW_DIR=$arrowDirCMake" `
             --config-settings='cmake.define.CMAKE_C_COMPILER_LAUNCHER=sccache' `
-            --config-settings='cmake.define.CMAKE_CXX_COMPILER_LAUNCHER=sccache'
+            --config-settings='cmake.define.CMAKE_CXX_COMPILER_LAUNCHER=sccache' `
+            @linkerArgs
         shell: powershell
 
       - name: Show sccache statistics after pip install
@@ -169,10 +236,16 @@ jobs:
           }
         shell: powershell
 
+      - name: Build C++ Tests
+        run: |
+          cd "$env:GITHUB_WORKSPACE\build"
+          cmake --build . --target unittest_build --config Release --parallel $env:NPROC
+        shell: powershell
+
       - name: Run C++ Tests
         run: |
           cd "$env:GITHUB_WORKSPACE\build"
-          cmake --build . --target unittest --config Release --parallel $env:NPROC
+          ctest -C Release --output-on-failure --parallel $env:NPROC
         shell: powershell
 
       - name: Show sccache statistics after tests
@@ -237,8 +310,24 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         shell: powershell
 
-      - name: Show sccache statistics
+      - name: Show sccache statistics and stop server
         if: always()
         continue-on-error: true
-        run: sccache --show-stats
+        run: |
+          sccache --show-stats
+          sccache --stop-server 2>$null
+          exit 0
         shell: powershell
+
+      - name: Save local sccache
+        if: >-
+          success() &&
+          steps.sccache_restore.outputs.cache-hit != 'true' &&
+          (github.ref == 'refs/heads/main' ||
+           github.event_name == 'workflow_dispatch' ||
+           github.event_name == 'schedule' ||
+           steps.sccache_restore.outputs.cache-matched-key == '')
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}\sccache-cache
+          key: sccache-v1-${{ matrix.platform }}-${{ matrix.msvc_arch }}-${{ github.sha }}

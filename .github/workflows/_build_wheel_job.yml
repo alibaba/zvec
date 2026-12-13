@@ -32,6 +32,8 @@ jobs:
     runs-on: ${{ inputs.runner }}
     permissions:
       contents: read
+    env:
+      CCACHE_COMPILERCHECK: content
 
     steps:
       - name: Checkout code
@@ -40,7 +42,44 @@ jobs:
           submodules: recursive
           fetch-tags: true
           fetch-depth: 0
-      
+
+      - name: Compute Arrow cache key (macOS)
+        if: runner.os == 'macOS'
+        id: arrow_rev
+        run: |
+          echo "sha=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "ARROW_CACHE_DIR=$RUNNER_TEMP/zvec-arrow-cache" >> "$GITHUB_ENV"
+        shell: bash
+
+      - name: Cache prebuilt Apache Arrow (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/zvec-arrow-cache
+          key: arrow-v1-wheel-${{ inputs.runner }}-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
+
+      - name: Install ccache (macOS prebuilt)
+        if: runner.os == 'macOS'
+        run: |
+          if ! command -v ccache >/dev/null 2>&1; then
+            CCACHE_VER="4.14.4"
+            curl -fsSL "https://github.com/ccache/ccache/releases/download/v${CCACHE_VER}/ccache-${CCACHE_VER}-darwin.tar.gz" \
+              -o "$RUNNER_TEMP/ccache.tar.gz"
+            tar -xzf "$RUNNER_TEMP/ccache.tar.gz" -C "$RUNNER_TEMP"
+            mkdir -p "$RUNNER_TEMP/ccache-bin"
+            cp "$RUNNER_TEMP/ccache-${CCACHE_VER}-darwin/ccache" "$RUNNER_TEMP/ccache-bin/ccache"
+            chmod +x "$RUNNER_TEMP/ccache-bin/ccache"
+            echo "$RUNNER_TEMP/ccache-bin" >> "$GITHUB_PATH"
+          fi
+        shell: bash
+
+      - name: Setup ccache (macOS)
+        if: runner.os == 'macOS'
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: wheel-${{ inputs.runner }}
+          max-size: 600M
+
       - name: Set up Python (for cibuildwheel controller)
         uses: actions/setup-python@v7
         with:
@@ -62,6 +101,14 @@ jobs:
           if [[ "$CIBW_ONLY" == *-macosx_x86_64 ]]; then
             export CIBW_TEST_COMMAND='cd {project} && python .github/scripts/macos_x64_python_smoke.py && python -m pytest python/tests/test_collection_diskann.py::test_native_platform_lifecycle -o addopts= -v'
             export CIBW_TEST_REQUIRES='numpy pytest'
+          fi
+
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            NPROC=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+            CCACHE_BIN=$(command -v ccache)
+            # Use Ninja + ccache + prebuilt Arrow and build only the _zvec
+            # Python extension target shipped in the wheel.
+            export CIBW_ENVIRONMENT_MACOS="CMAKE_GENERATOR=Ninja CMAKE_BUILD_PARALLEL_LEVEL=${NPROC} MACOSX_DEPLOYMENT_TARGET=11.0 SKBUILD_BUILD_TARGETS=_zvec CMAKE_ARGS='-DCMAKE_C_COMPILER_LAUNCHER=${CCACHE_BIN} -DCMAKE_CXX_COMPILER_LAUNCHER=${CCACHE_BIN} -DZVEC_PREBUILT_ARROW_DIR=${ARROW_CACHE_DIR} -DBUILD_ZVEC_SHARED=OFF -DBUILD_ZVEC_CORE_SHARED=OFF -DBUILD_ZVEC_AILEGO_SHARED=OFF -DBUILD_C_BINDINGS=OFF'"
           fi
 
           if [ -n "$CIBW_ONLY" ]; then

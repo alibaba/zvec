@@ -34,17 +34,50 @@ jobs:
             platform: ${{ inputs.platform }}
             arch_flag: ""  # Use appropriate architecture
 
+    env:
+      # Use compiler binary content hash so freshly installed toolchains (e.g.
+      # apt-installed clang) still hit restored ccache entries.
+      CCACHE_COMPILERCHECK: content
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
           submodules: recursive
 
+      - name: Compute Arrow cache key
+        id: arrow_rev
+        run: |
+          echo "sha=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "ARROW_CACHE_DIR=$RUNNER_TEMP/zvec-arrow-cache" >> "$GITHUB_ENV"
+        shell: bash
+
+      - name: Cache prebuilt Apache Arrow
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/zvec-arrow-cache
+          key: arrow-v1-${{ inputs.platform }}-${{ inputs.os }}-${{ inputs.compiler || 'gcc' }}-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
+
+      - name: Install ccache (macOS prebuilt)
+        if: runner.os == 'macOS'
+        run: |
+          if ! command -v ccache >/dev/null 2>&1; then
+            CCACHE_VER="4.14.4"
+            curl -fsSL "https://github.com/ccache/ccache/releases/download/v${CCACHE_VER}/ccache-${CCACHE_VER}-darwin.tar.gz" \
+              -o "$RUNNER_TEMP/ccache.tar.gz"
+            tar -xzf "$RUNNER_TEMP/ccache.tar.gz" -C "$RUNNER_TEMP"
+            mkdir -p "$RUNNER_TEMP/ccache-bin"
+            cp "$RUNNER_TEMP/ccache-${CCACHE_VER}-darwin/ccache" "$RUNNER_TEMP/ccache-bin/ccache"
+            chmod +x "$RUNNER_TEMP/ccache-bin/ccache"
+            echo "$RUNNER_TEMP/ccache-bin" >> "$GITHUB_PATH"
+          fi
+        shell: bash
+
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
           key: ${{ inputs.platform }}-${{ inputs.os }}-${{ inputs.compiler || 'gcc' }}
-          max-size: 150M
+          max-size: 600M
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -53,11 +86,15 @@ jobs:
           cache: 'pip'
           cache-dependency-path: 'pyproject.toml'
 
-      - name: Install Clang
-        if: inputs.compiler == 'clang' && runner.os == 'Linux'
+      - name: Install Linux toolchain packages
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y clang libomp-dev
+          if [[ "${{ inputs.compiler }}" == "clang" ]]; then
+            sudo apt-get install -y clang libomp-dev lld
+          else
+            sudo apt-get install -y lld
+          fi
         shell: bash
 
       - name: Print CPU info
@@ -124,22 +161,45 @@ jobs:
         run: |
           cd "$GITHUB_WORKSPACE"
 
+          BUILD_BENCHMARKS="OFF"
+          if [[ "${{ matrix.platform }}" == "linux-x64" || "${{ matrix.platform }}" == "linux-x64-clang" || "${{ matrix.platform }}" == "macos-arm64" ]]; then
+            BUILD_BENCHMARKS="ON"
+          fi
+
+          LINKER_ARGS=()
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            LINKER_ARGS+=(
+              "--config-settings=cmake.define.CMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld"
+              "--config-settings=cmake.define.CMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld"
+              "--config-settings=cmake.define.CMAKE_MODULE_LINKER_FLAGS=-fuse-ld=lld"
+            )
+          fi
+
           CMAKE_GENERATOR="Ninja" \
           CMAKE_BUILD_PARALLEL_LEVEL="$NPROC" \
           python -m pip install -v . \
             --no-build-isolation \
-            --config-settings='cmake.define.BUILD_BENCHMARKS=ON' \
+            --config-settings="cmake.define.BUILD_BENCHMARKS=${BUILD_BENCHMARKS}" \
             --config-settings='cmake.define.ENABLE_WERROR=ON' \
+            --config-settings="cmake.define.ZVEC_PREBUILT_ARROW_DIR=${ARROW_CACHE_DIR}" \
             --config-settings='cmake.define.CMAKE_C_COMPILER_LAUNCHER=ccache' \
             --config-settings='cmake.define.CMAKE_CXX_COMPILER_LAUNCHER=ccache' \
+            "${LINKER_ARGS[@]}" \
             ${{ matrix.arch_flag }}
+        shell: bash
+
+      - name: Build C++ Tests
+        if: matrix.platform != 'macos-x64'
+        run: |
+          cd "$GITHUB_WORKSPACE/build"
+          cmake --build . --target unittest_build --parallel "$NPROC"
         shell: bash
 
       - name: Run C++ Tests
         if: matrix.platform != 'macos-x64'
         run: |
           cd "$GITHUB_WORKSPACE/build"
-          cmake --build . --target unittest --parallel $NPROC
+          ctest --output-on-failure --parallel "$NPROC"
         shell: bash
 
       - name: Run macOS x64 C++ compatibility tests
@@ -214,9 +274,7 @@ jobs:
           ./db-example
           ./core-example
           ./ailego-example
-          if [[ "${{ runner.os }}" == "macOS" ]]; then
-            ./diskann-core-example
-          fi
+          ./diskann-core-example
         shell: bash
 
       - name: Run C Examples
@@ -279,8 +337,8 @@ jobs:
           "
         shell: bash
 
-      - name: Run DiskAnn C++ Tests
-        if: matrix.platform != 'macos-x64'
+      - name: Run DiskAnn C++ Tests (w/ libaio)
+        if: matrix.platform == 'linux-x64'
         run: |
           cd "$GITHUB_WORKSPACE/build"
           ctest -R diskann --output-on-failure --parallel $NPROC

@@ -27,12 +27,30 @@ jobs:
         # coverage for the ABI used by physical Android devices.
         abi: [x86_64, arm64-v8a]
         api: ${{ github.event.inputs.api && fromJSON(format('["{0}"]', github.event.inputs.api)) || fromJSON('["34"]') }}
+    env:
+      # NDK is unpacked fresh on each run, so clang's mtime changes every job.
+      # Hash compiler binary content so restored ccache entries actually hit.
+      CCACHE_COMPILERCHECK: content
+
     steps:
       # ── Environment setup ──────────────────────────────────────────────
       - name: Checkout
         uses: actions/checkout@v7
         with:
           submodules: recursive
+
+      - name: Compute Arrow cache key
+        id: arrow_rev
+        run: |
+          echo "sha=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "ARROW_CACHE_DIR=$RUNNER_TEMP/zvec-arrow-cache" >> "$GITHUB_ENV"
+        shell: bash
+
+      - name: Cache prebuilt Apache Arrow
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/zvec-arrow-cache
+          key: arrow-v1-android-${{ matrix.abi }}-api${{ matrix.api }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
 
       - name: Install dependencies
         run: |
@@ -45,7 +63,7 @@ jobs:
         uses: hendrikmuhs/ccache-action@v1.2
         with:
           key: android-${{ matrix.abi }}
-          max-size: 300M
+          max-size: 600M
 
       - name: Setup Java 17
         uses: actions/setup-java@v6.2.0
@@ -111,6 +129,7 @@ jobs:
             -DENABLE_NATIVE=OFF \
             -DAUTO_DETECT_ARCH=OFF \
             -DENABLE_WERROR=ON \
+            -DZVEC_PREBUILT_ARROW_DIR="$ARROW_CACHE_DIR" \
             -DCMAKE_INSTALL_PREFIX="$BUILD_DIR/install" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
@@ -230,7 +249,7 @@ jobs:
           hw.lcd.density=420
           hw.lcd.height=1920
           hw.lcd.width=1080
-          hw.ramSize=4096
+          hw.ramSize=6144
           image.sysdir.1=${SYS_IMG}/
           tag.display=${SYS_TAG}
           tag.id=${SYS_TAG}
@@ -243,7 +262,7 @@ jobs:
             -no-window -no-audio -no-boot-anim \
             -gpu swiftshader_indirect \
             -netdelay none -netspeed full \
-            -memory 4096 \
+            -memory 6144 \
             -no-snapshot \
             -wipe-data &
           echo "EMULATOR_PID=$!" >> "$GITHUB_ENV"
@@ -371,145 +390,202 @@ jobs:
             exit 1
           fi
 
-          PASSED=0
-          FAILED=0
-          FAILED_NAMES=()
-          IDX=0
-          DISKANN_COMPAT_PASSED=0
-          DISKANN_COLLECTION_PASSED=0
+          # Run tests concurrently across the 4-core KVM emulator, scheduling
+          # the heaviest tests first and batching per-test ADB shell operations.
+          python3 - "$DEVICE_TEST_DIR" "$DEVICE_LIB_DIR" "${TEST_BINS[@]}" <<'PY'
+          import concurrent.futures
+          import os
+          import re
+          import subprocess
+          import sys
+          import time
 
-          echo "Running $TOTAL unit tests on emulator..."
+          device_test_dir = sys.argv[1]
+          device_lib_dir = sys.argv[2]
+          test_bins = sys.argv[3:]
 
-          for test_bin in "${TEST_BINS[@]}"; do
-            IDX=$((IDX + 1))
-            test_name=$(basename "$test_bin")
-            device_path="$DEVICE_TEST_DIR/$test_name"
-            # Give each test its own working directory to avoid name collisions
-            WORK_DIR="$DEVICE_TEST_DIR/workdir_${test_name}"
+          # Known slowest tests first to minimize parallel tail latency.
+          slow_priority = {
+              "collection_test": 100,
+              "segment_test": 95,
+              "hnsw_sparse_streamer_test": 90,
+              "fts_segment_publication_test": 85,
+              "readonly_close_test": 80,
+              "write_recovery_test": 75,
+              "flat_streamer_buffer_time_test": 70,
+              "hnsw_turbo_index_test": 65,
+              "concurrent_read_test": 60,
+              "optimize_recovery_test": 55,
+              "multi_chunk_cluster_test": 50,
+              "buffer_storage_write_test": 45,
+              "hnsw_streamer_test": 40,
+              "flat_sparse_streamer_test": 35,
+              "inverted_column_indexer_sequential_numbers_test": 30,
+          }
+          test_bins.sort(
+              key=lambda p: (-slow_priority.get(os.path.basename(p), 0), os.path.basename(p))
+          )
 
-            echo ""
-            echo "────────────────────────────────────────"
-            echo "  [$IDX/$TOTAL] $test_name"
-            echo "────────────────────────────────────────"
+          expected_counts = {
+              "diskann_mobile_compat_test": 10,
+              "diskann_mobile_collection_test": 4,
+          }
+          gtest_failed_re = re.compile(r"^\[  FAILED  \]", re.MULTILINE)
+          gtest_ran_re = re.compile(
+              r"^\[==========\]\s+[1-9][0-9]* tests?\s+from\s+[1-9][0-9]* test (suites?|cases?)\s+ran\.",
+              re.MULTILINE,
+          )
+          c_api_passed_re = re.compile(r"^Passed: [1-9][0-9]*\s*$", re.MULTILINE)
+          c_api_failed_re = re.compile(r"^Failed: 0\s*$", re.MULTILINE)
+          exit_code_re = re.compile(r"EXIT_CODE=([0-9]+)")
 
-            # Create isolated working directory
-            adb shell "mkdir -p $WORK_DIR" 2>/dev/null
+          def run_one(test_bin: str):
+              t0 = time.monotonic()
+              test_name = os.path.basename(test_bin)
+              device_path = f"{device_test_dir}/{test_name}"
+              work_dir = f"{device_test_dir}/workdir_{test_name}"
 
-            # Copy helper binaries into working directory so crash_recovery tests
-            # (which fork+exec data_generator / collection_optimizer) can find them
-            adb shell "for h in $DEVICE_TEST_DIR/data_generator $DEVICE_TEST_DIR/collection_optimizer; do [ -f \$h ] && cp \$h $WORK_DIR/; done" 2>/dev/null || true
+              push_proc = subprocess.run(
+                  ["adb", "push", test_bin, device_path],
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT,
+                  text=True,
+              )
+              if push_proc.returncode != 0:
+                  return (
+                      test_name,
+                      False,
+                      f"adb push failed (exit={push_proc.returncode})",
+                      push_proc.stdout or "",
+                      time.monotonic() - t0,
+                  )
 
-            # Push test binary
-            adb push "$test_bin" "$device_path" > /dev/null 2>&1
-            adb shell "chmod 755 $device_path" 2>/dev/null
+              shell_cmd = (
+                  f"mkdir -p {work_dir} && "
+                  f"for h in {device_test_dir}/data_generator {device_test_dir}/collection_optimizer; do "
+                  f"[ -f \"$h\" ] && (ln -sf \"$h\" {work_dir}/ || cp \"$h\" {work_dir}/); done && "
+                  f"chmod 755 {device_path} && "
+                  f"(cd {work_dir} && GTEST_COLOR=no LD_LIBRARY_PATH={device_lib_dir} {device_path} 2>&1); "
+                  f"rc=$?; rm -rf {device_path} {work_dir} 2>/dev/null || true; echo EXIT_CODE=$rc"
+              )
 
-            # Run test from its own working directory with a hard timeout.
-            # GTEST_COLOR=no keeps the required summary machine-readable.
-            set +e
-            OUTPUT=$(timeout --signal=TERM --kill-after=10s 600s \
-              adb shell "cd $WORK_DIR && GTEST_COLOR=no LD_LIBRARY_PATH=$DEVICE_LIB_DIR $device_path 2>&1; echo EXIT_CODE=\$?" 2>&1)
-            ADB_EXIT=$?
-            set -e
+              timed_out = False
+              try:
+                  proc = subprocess.run(
+                      ["adb", "shell", shell_cmd],
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.STDOUT,
+                      text=True,
+                      errors="replace",
+                      timeout=600,
+                  )
+                  output = proc.stdout or ""
+                  adb_exit = proc.returncode
+              except subprocess.TimeoutExpired as exc:
+                  timed_out = True
+                  raw = exc.stdout or ""
+                  output = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+                  adb_exit = 124
+                  subprocess.run(
+                      ["adb", "shell", f"pkill -f {device_path}; rm -rf {device_path} {work_dir}"],
+                      stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL,
+                  )
 
-            # Extract exit code from the output
-            EXIT_CODE=$(printf '%s\n' "$OUTPUT" | grep -o 'EXIT_CODE=[0-9]*' | tail -1 | cut -d= -f2 || true)
+              elapsed = time.monotonic() - t0
+              output = output.replace("\r\n", "\n").replace("\r", "")
+              matches = exit_code_re.findall(output)
+              exit_code = int(matches[-1]) if matches else None
+              clean_output = "\n".join(
+                  line for line in output.splitlines() if "EXIT_CODE=" not in line
+              )
 
-            # Print test output (without the EXIT_CODE marker)
-            echo "$OUTPUT" | grep -v 'EXIT_CODE=' | sed 's/^/  /' || true
+              exp = expected_counts.get(test_name)
+              passed = True
+              reason = ""
+              if timed_out or adb_exit in (124, 137):
+                  passed, reason = False, "timed out after 600 seconds"
+              elif adb_exit != 0:
+                  passed, reason = False, f"adb exit={adb_exit}"
+              elif exit_code is None:
+                  passed, reason = False, "missing device exit code"
+              elif exit_code != 0:
+                  passed, reason = False, f"exit={exit_code}"
+              elif gtest_failed_re.search(clean_output):
+                  passed, reason = False, "GTest reported failures"
+              elif exp is not None and not re.search(
+                  rf"^\[  PASSED  \]\s+{exp} tests?\.\s*$", clean_output, re.MULTILINE
+              ):
+                  passed, reason = False, f"required {exp}/{exp} summary not found"
+              elif exp is not None and not re.search(
+                  rf"^\[==========\]\s+{exp} tests?\s+from\s+[1-9][0-9]* test (suites?|cases?)\s+ran\.",
+                  clean_output,
+                  re.MULTILINE,
+              ):
+                  passed, reason = False, f"expected exactly {exp} executed tests"
+              elif exp is not None:
+                  pass
+              elif gtest_ran_re.search(clean_output):
+                  pass
+              elif (
+                  test_name == "c_api_test"
+                  and c_api_passed_re.search(clean_output)
+                  and c_api_failed_re.search(clean_output)
+              ):
+                  pass
+              else:
+                  passed, reason = False, "no recognisable non-empty passing test summary"
 
-            EXPECTED_COUNT=""
-            case "$test_name" in
-              diskann_mobile_compat_test)
-                EXPECTED_COUNT=10
-                ;;
-              diskann_mobile_collection_test)
-                EXPECTED_COUNT=4
-                ;;
-            esac
+              return (test_name, passed, reason, clean_output, elapsed)
 
-            TEST_PASSED=1
-            if [ "$ADB_EXIT" -eq 124 ] || [ "$ADB_EXIT" -eq 137 ]; then
-              echo "  >>> FAILED (timed out after 600 seconds)"
-              adb shell "pkill -f $device_path" 2>/dev/null || true
-              TEST_PASSED=0
-            elif [ "$ADB_EXIT" -ne 0 ]; then
-              echo "  >>> FAILED (adb exit=$ADB_EXIT)"
-              TEST_PASSED=0
-            elif [ -z "$EXIT_CODE" ]; then
-              echo "  >>> FAILED (missing device exit code)"
-              TEST_PASSED=0
-            elif [ "$EXIT_CODE" -ne 0 ]; then
-              echo "  >>> FAILED (exit=$EXIT_CODE)"
-              TEST_PASSED=0
-            elif grep -Eq '^\[  FAILED  \]' <<< "$OUTPUT"; then
-              echo "  >>> FAILED (GTest reported failures)"
-              TEST_PASSED=0
-            elif [ -n "$EXPECTED_COUNT" ] && \
-                 ! grep -Eq "^\\[  PASSED  \\][[:space:]]+${EXPECTED_COUNT} tests?\\.[[:space:]]*$" <<< "$OUTPUT"; then
-              echo "  >>> FAILED (required ${EXPECTED_COUNT}/${EXPECTED_COUNT} summary not found)"
-              TEST_PASSED=0
-            elif [ -n "$EXPECTED_COUNT" ] && \
-                 ! grep -Eq "^\\[==========\\][[:space:]]+${EXPECTED_COUNT} tests?[[:space:]]+from[[:space:]]+[1-9][0-9]* test (suites?|cases?)[[:space:]]+ran\\." <<< "$OUTPUT"; then
-              echo "  >>> FAILED (expected exactly ${EXPECTED_COUNT} executed tests)"
-              TEST_PASSED=0
-            elif [ -n "$EXPECTED_COUNT" ]; then
-              : # The required DiskAnn suite ran exactly N/N tests successfully.
-            elif grep -Eq '^\[==========\][[:space:]]+[1-9][0-9]* tests?[[:space:]]+from[[:space:]]+[1-9][0-9]* test (suites?|cases?)[[:space:]]+ran\.' <<< "$OUTPUT"; then
-              : # A non-empty GTest suite completed without failures; skips are valid.
-            elif [ "$test_name" = "c_api_test" ] && \
-                 grep -Eq '^Passed: [1-9][0-9]*[[:space:]]*$' <<< "$OUTPUT" && \
-                 grep -Eq '^Failed: 0[[:space:]]*$' <<< "$OUTPUT"; then
-              : # c_api_test uses a custom test framework.
-            else
-              echo "  >>> FAILED (no recognisable non-empty passing test summary)"
-              TEST_PASSED=0
-            fi
+          total = len(test_bins)
+          workers = 4
+          print(f"Running {total} unit tests on emulator (parallel={workers})...", flush=True)
+          passed_count = 0
+          failed_names = []
+          diskann_compat_passed = False
+          diskann_collection_passed = False
 
-            if [ "$TEST_PASSED" -eq 1 ]; then
-              echo "  >>> PASSED"
-              PASSED=$((PASSED + 1))
-              if [ "$test_name" = "diskann_mobile_compat_test" ]; then
-                DISKANN_COMPAT_PASSED=1
-              elif [ "$test_name" = "diskann_mobile_collection_test" ]; then
-                DISKANN_COLLECTION_PASSED=1
-              fi
-            else
-              FAILED=$((FAILED + 1))
-              FAILED_NAMES+=("$test_name")
-            fi
+          with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+              futures = [ex.submit(run_one, tb) for tb in test_bins]
+              completed = 0
+              for fut in concurrent.futures.as_completed(futures):
+                  completed += 1
+                  test_name, ok, reason, out, elapsed = fut.result()
+                  if ok:
+                      passed_count += 1
+                      if test_name == "diskann_mobile_compat_test":
+                          diskann_compat_passed = True
+                      elif test_name == "diskann_mobile_collection_test":
+                          diskann_collection_passed = True
+                      print(f"  [{completed}/{total}] PASS {test_name} ({elapsed:.1f}s)", flush=True)
+                  else:
+                      failed_names.append(test_name)
+                      print(f"::group::FAIL [{completed}/{total}] {test_name} ({elapsed:.1f}s): {reason}", flush=True)
+                      print(out, flush=True)
+                      print("::endgroup::", flush=True)
 
-            # Clean up binary and working directory to reclaim disk space
-            adb shell "rm -rf $device_path $WORK_DIR" 2>/dev/null || true
-          done
+          print("")
+          print("=" * 60)
+          print(" Test Summary")
+          print("=" * 60)
+          print(f"  Total  : {total}")
+          print(f"  Passed : {passed_count}")
+          print(f"  Failed : {len(failed_names)}")
+          if failed_names:
+              print("\n  Failed tests:")
+              for name in failed_names:
+                  print(f"    - {name}")
+          print("=" * 60)
 
-          echo ""
-          echo "============================================================"
-          echo " Test Summary"
-          echo "============================================================"
-          echo "  Total  : $TOTAL"
-          echo "  Passed : $PASSED"
-          echo "  Failed : $FAILED"
-          if [ $FAILED -gt 0 ]; then
-            echo ""
-            echo "  Failed tests:"
-            for name in "${FAILED_NAMES[@]}"; do
-              echo "    - $name"
-            done
-          fi
-          echo "============================================================"
-
-          if [ "$DISKANN_COMPAT_PASSED" -ne 1 ] || [ "$DISKANN_COLLECTION_PASSED" -ne 1 ]; then
-            echo "Required DiskAnn tests did not both complete successfully"
-            exit 1
-          fi
-          if [ "$PASSED" -ne "$TOTAL" ]; then
-            echo "Only ${PASSED}/${TOTAL} Android tests completed successfully"
-            exit 1
-          fi
-          if [ $FAILED -gt 0 ]; then
-            exit 1
-          fi
-          echo "All tests passed!"
+          if not diskann_compat_passed or not diskann_collection_passed:
+              print("Required DiskAnn tests did not both complete successfully")
+              sys.exit(1)
+          if passed_count != total or failed_names:
+              print(f"Only {passed_count}/{total} Android tests completed successfully")
+              sys.exit(1)
+          print("All tests passed!")
+          PY
 
       # ── Step 5: build and run examples ─────────────────────────────────
       - name: 'Step 5: Build and run examples'

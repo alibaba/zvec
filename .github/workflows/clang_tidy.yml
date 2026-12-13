@@ -56,12 +56,32 @@ jobs:
           key: clang-tidy
           max-size: 500M
 
+      - name: Compute Arrow cache key
+        id: arrow_rev
+        if: steps.changed_files.outputs.any_changed == 'true'
+        run: |
+          echo "sha=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "ARROW_CACHE_DIR=$RUNNER_TEMP/zvec-arrow-cache" >> "$GITHUB_ENV"
+
+      - name: Restore prebuilt Apache Arrow
+        id: arrow_restore
+        if: steps.changed_files.outputs.any_changed == 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/zvec-arrow-cache
+          key: arrow-v1-linux-x64-ubuntu-24.04-gcc-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
+
       - name: Configure CMake and export compile commands
         if: steps.changed_files.outputs.any_changed == 'true'
         run: |
+          ARROW_ARG=()
+          if [ "${{ steps.arrow_restore.outputs.cache-hit }}" = "true" ]; then
+            ARROW_ARG=("-DZVEC_PREBUILT_ARROW_DIR=$ARROW_CACHE_DIR")
+          fi
           cmake -S . -B build -G Ninja \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
             -DBUILD_BENCHMARKS=ON \
+            "${ARROW_ARG[@]}" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 

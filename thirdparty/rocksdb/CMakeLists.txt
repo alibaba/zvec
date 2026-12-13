@@ -20,7 +20,9 @@ elseif(IOS)
     endif()
 endif()
 if(MSVC)
-    # Replace /Zi with /Z7 for sccache compatibility (/Z7 embeds debug info in .obj, no .pdb).
+    # Adjust MSVC flags for sccache compatibility: /Zi -> /Z7 (embed debug info
+    # in .obj, no shared .pdb), drop deprecated /d2Zi+ (default /Zo since VS 2015),
+    # and split /Oxt -> /Ox /Ot so sccache does not misclassify them as input files.
     set(ROCKSDB_WINDOWS_PATCH ${CMAKE_CURRENT_SOURCE_DIR}/rocksdb.windows.patch)
     apply_patch_once("rocksdb_windows_fix" "${ROCKSDB_SRC_DIR}" "${ROCKSDB_WINDOWS_PATCH}")
 endif()
