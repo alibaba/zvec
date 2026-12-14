@@ -139,23 +139,6 @@ void IDMap::remove(const std::string &key) {
 }
 
 
-bool IDMap::has(const std::string &key, uint64_t *doc_id) const {
-  std::string value;
-  auto s = rocksdb_context_.db_->Get(rocksdb_context_.read_opts_, key, &value);
-  if (s.ok()) {
-    if (doc_id) {
-      *doc_id = *(uint64_t *)(value.data());
-    }
-    return true;
-  } else {
-    if (doc_id) {
-      *doc_id = INVALID_DOC_ID;
-    }
-    return false;
-  }
-}
-
-
 Status IDMap::get(const std::string &key, uint64_t *doc_id) const {
   auto *db = rocksdb_context_.db_.get();
   rocksdb::PinnableSlice value;

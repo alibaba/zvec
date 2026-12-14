@@ -13,8 +13,11 @@
 // limitations under the License.
 
 
-#include <fstream>
+#include <ailego/pattern/defer.h>
 #include <gtest/gtest.h>
+#include <rocksdb/metadata.h>
+#include <rocksdb/table_properties.h>
+#include <rocksdb/utilities/stackable_db.h>
 #include "tests/test_util.h"
 #define private public
 #define protected public
@@ -74,45 +77,120 @@ InvertedIndexer::Ptr InvertedIndexTest::indexer_{nullptr};
 IndexParams::Ptr InvertedIndexTest::params_{nullptr};
 
 
-TEST(InvertedIndexerOpenTest, PreservesRocksdbFailureDetails) {
-  const std::string path = "./inverted_indexer_open_status_dir";
-  zvec::test_util::RemoveTestPath(path);
-  Status status = Status::InternalError("stale error");
-  auto indexer = InvertedIndexer::CreateAndOpen(collection_name, path, true, {},
-                                                false, &status);
-  ASSERT_NE(indexer, nullptr);
-  ASSERT_TRUE(status.ok()) << status.message();
-  indexer.reset();
-
-  indexer = InvertedIndexer::CreateAndOpen(collection_name, path, false, {},
-                                           true, &status);
-  ASSERT_NE(indexer, nullptr);
-  ASSERT_TRUE(status.ok()) << status.message();
-  indexer.reset();
-
-  // An invalid CURRENT must reach the caller as a RocksDB error, not just
-  // a null indexer. Use a closed database so this also works on Windows.
-  {
-    std::ofstream current(path + "/CURRENT", std::ios::trunc);
-    ASSERT_TRUE(current.is_open());
-    current << "MANIFEST-999999\n";
-    current.close();
-    ASSERT_TRUE(current.good());
-  }
-  indexer = InvertedIndexer::CreateAndOpen(collection_name, path, false, {},
-                                           true, &status);
-  EXPECT_EQ(indexer, nullptr);
-  EXPECT_FALSE(status.ok());
-  EXPECT_NE(status.message().find("Failed to list RocksDB column families"),
-            std::string::npos);
-  EXPECT_NE(status.message().find("MANIFEST-999999"), std::string::npos);
-  zvec::test_util::RemoveTestPath(path);
-}
-
-
 TEST_F(InvertedIndexTest, COLLECTION_NAME) {
   ASSERT_TRUE(indexer_);
   ASSERT_EQ(indexer_->collection(), collection_name);
+}
+
+
+namespace {
+
+class FailTermCompactionOnce : public rocksdb::StackableDB {
+ public:
+  FailTermCompactionOnce(rocksdb::DB *db, rocksdb::ColumnFamilyHandle *terms)
+      : StackableDB(std::shared_ptr<rocksdb::DB>(db, [](rocksdb::DB *) {})),
+        terms_(terms) {}
+
+
+  rocksdb::Status CompactRange(const rocksdb::CompactRangeOptions &options,
+                               rocksdb::ColumnFamilyHandle *cf,
+                               const rocksdb::Slice *begin,
+                               const rocksdb::Slice *end) override {
+    if (cf == terms_ &&
+        options.bottommost_level_compaction ==
+            rocksdb::BottommostLevelCompaction::kForceOptimized) {
+      if (fail_) {
+        fail_ = false;
+        return rocksdb::Status::IOError("injected TERMS compaction failure");
+      }
+    }
+    return StackableDB::CompactRange(options, cf, begin, end);
+  }
+
+ private:
+  rocksdb::ColumnFamilyHandle *const terms_;
+  bool fail_{true};
+};
+
+}  // namespace
+
+
+TEST(InvertedIndexerSealTest,
+     ReportsTermCompactionFailureAndCanMaterializeOnRetry) {
+  const std::string path = "./inverted_indexer_seal_materialize/";
+  zvec::test_util::RemoveTestPath(path);
+  AILEGO_DEFER([&]() { zvec::test_util::RemoveTestPath(path); });
+
+  const FieldSchema field{"value", DataType::INT32, true,
+                          std::make_shared<InvertIndexParams>(true, false)};
+  auto index = InvertedIndexer::CreateAndOpen(collection_name, path, true,
+                                              {field}, false);
+  ASSERT_NE(index, nullptr);
+  auto column = (*index)[field.name()];
+  ASSERT_NE(column, nullptr);
+  constexpr int32_t kDocuments = 2048;
+  for (int32_t value = 0; value < kDocuments; ++value) {
+    ASSERT_TRUE(
+        column
+            ->insert(value, std::string(reinterpret_cast<const char *>(&value),
+                                        sizeof(value)))
+            .ok());
+  }
+
+  auto &ctx = index->rocksdb_context_;
+  auto *terms = ctx.get_cf(field.name() + INVERT_SUFFIX_TERMS);
+  ASSERT_NE(terms, nullptr);
+  ASSERT_TRUE(index->flush().ok());
+  // A single nonoverlapping SST can move below L0 without rewriting its values.
+  ASSERT_TRUE(ctx.db_
+                  ->CompactRange(rocksdb::CompactRangeOptions{}, terms, nullptr,
+                                 nullptr)
+                  .ok());
+  rocksdb::ColumnFamilyMetaData metadata;
+  ctx.db_->GetColumnFamilyMetaData(terms, &metadata);
+  ASSERT_FALSE(metadata.levels.empty());
+  ASSERT_TRUE(metadata.levels.front().files.empty());
+  const auto pending_merges = [&]() {
+    rocksdb::TablePropertiesCollection properties;
+    EXPECT_TRUE(ctx.db_->GetPropertiesOfAllTables(terms, &properties).ok());
+    uint64_t count = 0;
+    for (const auto &entry : properties) {
+      count += entry.second->num_merge_operands;
+    }
+    return count;
+  };
+  ASSERT_EQ(pending_merges(), kDocuments);
+
+  {
+    auto original = std::move(ctx.db_);
+    ctx.db_ = std::make_unique<FailTermCompactionOnce>(original.get(), terms);
+    AILEGO_DEFER([&]() { ctx.db_ = std::move(original); });
+    EXPECT_FALSE(index->seal().ok());
+    EXPECT_TRUE(column->is_sealed());
+    EXPECT_EQ(pending_merges(), kDocuments);
+    ASSERT_TRUE(index->seal().ok());
+    EXPECT_EQ(pending_merges(), 0);
+  }
+
+  column.reset();
+  index.reset();
+  index = InvertedIndexer::CreateAndOpen(collection_name, path, false, {field},
+                                         true);
+  ASSERT_NE(index, nullptr);
+  column = (*index)[field.name()];
+  ASSERT_NE(column, nullptr);
+  const int32_t threshold = kDocuments / 2;
+  const auto result =
+      column->search(std::string(reinterpret_cast<const char *>(&threshold),
+                                 sizeof(threshold)),
+                     CompareOp::LT);
+  ASSERT_NE(result, nullptr);
+  std::vector<uint32_t> ids;
+  result->extract_ids(&ids);
+  ASSERT_EQ(ids.size(), threshold);
+  for (size_t i = 0; i < ids.size(); ++i) {
+    EXPECT_EQ(ids[i], i);
+  }
 }
 
 
@@ -167,6 +245,15 @@ TEST_F(InvertedIndexTest, COLUMN_MANIPULATION_INT32) {
   std::string value;
   ASSERT_TRUE(indexer_->rocksdb_context_.db_->Get({}, key_max_id, &value).ok());
   ASSERT_TRUE(indexer_->rocksdb_context_.db_->Get({}, key_sealed, &value).ok());
+  auto *cdf = indexer_->rocksdb_context_.get_cf(cf_name_cdf);
+  ASSERT_NE(cdf, nullptr);
+  const auto prefix_namespace = field.name() + "$PREFIX$";
+  ASSERT_TRUE(indexer_->rocksdb_context_.db_
+                  ->Get({}, cdf, prefix_namespace + "a", &value)
+                  .ok());
+  ASSERT_TRUE(indexer_->rocksdb_context_.db_
+                  ->Get({}, cdf, prefix_namespace + "meta", &value)
+                  .ok());
 
   // Remove column indexer
   ASSERT_TRUE(indexer_->remove_column_indexer("field_int32").ok());
@@ -176,11 +263,18 @@ TEST_F(InvertedIndexTest, COLUMN_MANIPULATION_INT32) {
   // No garbage left
   ASSERT_EQ(indexer_->rocksdb_context_.get_cf(cf_name_terms), nullptr);
   ASSERT_EQ(indexer_->rocksdb_context_.get_cf(cf_name_ranges), nullptr);
-  auto cdf = indexer_->rocksdb_context_.get_cf(cf_name_cdf);
-  ASSERT_NE(cdf, nullptr);
+  ASSERT_EQ(indexer_->rocksdb_context_.get_cf(cf_name_cdf), cdf);
   ASSERT_EQ(
       indexer_->rocksdb_context_.db_->Get({}, cdf, field.name(), &value).code(),
       rocksdb::Status::kNotFound);
+  EXPECT_TRUE(indexer_->rocksdb_context_.db_
+                  ->Get({}, cdf, prefix_namespace + "meta", &value)
+                  .IsNotFound());
+  for (char index = 'a'; index <= 'o'; ++index) {
+    EXPECT_TRUE(indexer_->rocksdb_context_.db_
+                    ->Get({}, cdf, prefix_namespace + index, &value)
+                    .IsNotFound());
+  }
   ASSERT_EQ(indexer_->rocksdb_context_.db_->Get({}, key_max_id, &value).code(),
             rocksdb::Status::kNotFound);
   ASSERT_EQ(indexer_->rocksdb_context_.db_->Get({}, key_null, &value).code(),

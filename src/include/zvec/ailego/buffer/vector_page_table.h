@@ -194,9 +194,6 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
   //! eviction this never persists or discards a dirty page.
   bool reclaim_clean_block(block_id_t block_id);
 
-  //! Reclaim loaded entries without scanning untouched file pages.
-  void force_evict_all_loaded();
-
   void set_evict_priority(block_id_t block_id, uint8_t priority) {
     assert(block_id < entry_num_.load(std::memory_order_acquire));
     Entry &e = entry_at(block_id);
@@ -426,6 +423,9 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
   friend struct VectorPageTableTestPeer;
   friend class VecBufferPool;
 
+  //! Reclaim loaded entries during teardown without scanning untouched pages.
+  void force_evict_all_loaded(bool discard_dirty);
+
   bool extend_with_retained_metadata(size_t new_entry_num,
                                      size_t retained_metadata);
   bool can_discard_tail(size_t new_entry_num) const;
@@ -608,7 +608,7 @@ class ZVEC_AILEGO_API VecBufferPool {
 
   VecBufferPool(const std::string &filename, bool writable = false);
   VecBufferPool(const std::string &filename, bool writable,
-                bool share_delete_for_publish);
+                bool share_delete_for_publish, int dir_fd = -1);
   ~VecBufferPool();
 
   int init();
@@ -824,6 +824,10 @@ class ZVEC_AILEGO_API VecBufferPool {
 
   //! Write metadata without cache admission.
   int write_meta(size_t offset, size_t length, const char *buffer);
+  //! Report the persisted prefix, even when subsequent error logging throws.
+  //! SIZE_MAX means the underlying write threw before returning a byte count.
+  int write_meta(size_t offset, size_t length, const char *buffer,
+                 size_t *written);
 
   //! Exclude an unaligned directory from data writeback. Register before
   //! exposing its data pages, and remove only an unpublished directory.
@@ -834,6 +838,11 @@ class ZVEC_AILEGO_API VecBufferPool {
   //! repeatedly; no-op in read-only mode.
   int flush_all();
 
+  //! Mark an exclusively owned temporary file for disposal at final release.
+  void discard_on_close() noexcept {
+    discard_on_close_ = true;
+  }
+
   //! Extend the backing file and page table to at least `new_size`, rounding
   //! the physical size up to the host page size. Callers only need to align
   //! their requests to the index format's own page size.
@@ -842,6 +851,14 @@ class ZVEC_AILEGO_API VecBufferPool {
   //! Shorten the file and discard unused page entries beyond `new_size`.
   //! The caller must keep the removed range inaccessible to page users.
   bool truncate_unused_tail(size_t new_size);
+
+  //! Reconcile a tail already trimmed by another opener under the file lock.
+  bool sync_backing_file_tail(size_t committed_end);
+
+  //! Publish the directory's extent, excluding physical host-page padding.
+  void set_committed_end(size_t end) {
+    committed_end_.store(end, std::memory_order_release);
+  }
 
   bool writable() const {
     return writable_;
@@ -852,8 +869,11 @@ class ZVEC_AILEGO_API VecBufferPool {
   }
 
   size_t file_size() const {
-    return file_size_;
+    return file_size_.load(std::memory_order_acquire);
   }
+
+  //! End of readable data, excluding removable host-page padding.
+  size_t readable_file_end() const;
 
   //! The backing file remains available when the budget cannot fit a cache.
   bool cache_enabled() const {
@@ -930,6 +950,8 @@ class ZVEC_AILEGO_API VecBufferPool {
   }
 
  private:
+  bool shrink_unused_tail(size_t new_size, bool already_truncated);
+
   friend class VecBufferPoolHandle;
   friend struct VecBufferPoolAioTestPeer;
   friend struct VecBufferPoolTestPeer;
@@ -995,9 +1017,10 @@ class ZVEC_AILEGO_API VecBufferPool {
 
   int fd_;       // page-data channel: O_DIRECT or F_NOCACHE when supported
   int meta_fd_;  // metadata channel: always buffered IO
-  size_t file_size_;
-  size_t initial_file_size_;  // Newly extended pages without metadata can
-                              // skip pread on first load (content is zeros).
+  std::atomic<size_t> file_size_{0};
+  std::atomic<size_t> committed_end_{(std::numeric_limits<size_t>::max)()};
+  // Newly extended pages without metadata can skip pread on first load.
+  std::atomic<size_t> initial_file_size_{0};
   std::string file_name_;
   bool writable_{false};
   bool direct_io_enabled_{false};
@@ -1079,6 +1102,7 @@ class ZVEC_AILEGO_API VecBufferPool {
   std::mutex writeback_flush_mutex_{};
   size_t writeback_inflight_{0};
   bool writeback_stopping_{false};
+  bool discard_on_close_{false};
 };
 
 class ZVEC_AILEGO_API VecBufferPoolHandle {

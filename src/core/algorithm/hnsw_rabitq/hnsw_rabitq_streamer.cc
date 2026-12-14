@@ -506,6 +506,10 @@ IndexStreamer::Context::Pointer HnswRabitqStreamer::create_context() const {
 
 IndexProvider::Pointer HnswRabitqStreamer::create_provider() const {
   LOG_DEBUG("HnswRabitqStreamer create provider");
+  if (ailego_unlikely(state_ != STATE_OPENED)) {
+    LOG_ERROR("Open HnswRabitqStreamer first before creating a provider");
+    return nullptr;
+  }
 
   auto entity = entity_.clone();
   if (ailego_unlikely(!entity)) {

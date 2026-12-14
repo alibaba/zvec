@@ -1,0 +1,115 @@
+// Copyright 2025-present the zvec project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#pragma once
+
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+#include <roaring/roaring.h>
+#include "db/common/rocksdb_context.h"
+
+
+namespace zvec {
+
+
+enum class RangeQueryPath {
+  ScanLeft,
+  ScanRight,
+  PrefixAdd,
+  PrefixSubtract,
+  PrefixSubtractAddBoundary,
+};
+
+struct RangeQueryPlan {
+  RangeQueryPath path{RangeQueryPath::ScanLeft};
+  size_t prefix_index{SIZE_MAX};
+  size_t range_begin{0};
+  size_t range_end{0};
+  size_t boundary_bucket{SIZE_MAX};
+  bool left_inclusive{false};
+  bool flip{false};
+  bool sparse_union{false};
+  uint64_t estimated_work{0};
+};
+
+// Immutable cumulative bitmaps built from sealed RANGES. The fixed sixteenth
+// grid has at most 15 entries; it has no cache budget or eviction policy.
+class InvertedRangeCache {
+ public:
+  // Byte-work proxy for setting up an owned container and its payload.
+  static constexpr uint64_t kContainerSetupWork = 128;
+  static constexpr unsigned kQuantiles = 16;
+
+  struct BitmapDeleter {
+    void operator()(roaring_bitmap_t *bitmap) const {
+      roaring_bitmap_free(bitmap);
+    }
+  };
+  using BitmapPtr = std::unique_ptr<roaring_bitmap_t, BitmapDeleter>;
+
+  struct Bucket {
+    std::string key;
+    std::string begin;
+    std::string end;
+    uint64_t cumulative_cardinality{0};
+    uint64_t cumulative_decode_work{0};
+  };
+
+  struct Prefix {
+    size_t end_bucket{0};
+    BitmapPtr bitmap;
+    uint64_t copy_bytes{0};
+    uint64_t container_count{0};
+    bool runs_only{false};
+    bool batch_subtractable{false};
+
+    // Derived from the loaded bitmap; no on-disk metadata change is needed.
+    void prepare_layout();
+  };
+
+  // Returns OK with a null output when the buckets cannot support prefix plans.
+  static Status Build(RocksdbContext &context,
+                      rocksdb::ColumnFamilyHandle *ranges, uint32_t max_id,
+                      const roaring_bitmap_t *null_bitmap,
+                      std::unique_ptr<InvertedRangeCache> *out);
+
+
+  // Add the complete cache and stale-prefix cleanup to the seal batch.
+  rocksdb::Status store(rocksdb::WriteBatch &batch,
+                        rocksdb::ColumnFamilyHandle *cdf,
+                        const std::string &field) const;
+
+
+  // Returns OK with a null output when prefix metadata is absent.
+  static Status Load(RocksdbContext &context, rocksdb::ColumnFamilyHandle *cdf,
+                     const std::string &field, uint32_t max_id,
+                     const roaring_bitmap_t *null_bitmap,
+                     std::unique_ptr<InvertedRangeCache> *out);
+
+
+  static rocksdb::Status Delete(rocksdb::WriteBatch &batch,
+                                rocksdb::ColumnFamilyHandle *cdf,
+                                const std::string &field, size_t keep = 0);
+
+
+  std::vector<Bucket> buckets;
+  std::vector<Prefix> prefixes;
+  uint64_t total_cardinality{0};
+};
+
+
+}  // namespace zvec

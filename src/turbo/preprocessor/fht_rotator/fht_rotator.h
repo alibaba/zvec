@@ -19,28 +19,10 @@
 #include <memory>
 #include <string>
 #include <turbo/preprocessor/preprocessor.h>
+#include <turbo/rotate/common/fht_ctx.h>
 
 namespace zvec {
 namespace turbo {
-
-// FHT context passed to ISA-level rotate/unrotate via void*.
-// Layout (ISA code accesses by address, NOT by type):
-//   offset  0: size_t flip_offset   (bytes per round)
-//   offset  8: size_t trunc_dim     (largest power-of-2 <= in_dim)
-//   offset 16: float  fac           (1 / sqrt(trunc_dim))
-//   offset 20: uint8_t pad[4]       (explicit padding)
-//   offset 24: uint8_t flip[]       (4 * flip_offset bytes, trailing data)
-//
-// Allocated as a single block: malloc(sizeof(FhtCtx) + 4 * flip_offset).
-struct FhtCtx {
-  size_t flip_offset;
-  size_t trunc_dim;
-  float fac;
-  uint8_t pad_[4];
-  uint8_t flip[];  // trailing flexible array (C++ extension)
-};
-static_assert(offsetof(FhtCtx, flip) == 24, "FhtCtx flip offset must be 24");
-static_assert(sizeof(FhtCtx) == 24, "FhtCtx sizeof must be 24");
 
 // ============================================================================
 // FhtRotator - O(d log d) FHT-based Kac random rotation

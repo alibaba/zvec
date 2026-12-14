@@ -46,14 +46,10 @@ class InvertedIndexer {
                            const std::string &working_dir,
                            const bool create_dir_if_missing,
                            const std::vector<FieldSchema> &fields,
-                           bool read_only, Status *open_status = nullptr) {
+                           bool read_only) {
     Ptr indexer =
         std::make_shared<InvertedIndexer>(collection_name, working_dir, fields);
-    auto status = indexer->open(create_dir_if_missing, read_only);
-    if (open_status != nullptr) {
-      *open_status = status;
-    }
-    if (status.ok()) {
+    if (indexer->open(create_dir_if_missing, read_only).ok()) {
       return indexer;
     } else {
       return nullptr;
@@ -74,7 +70,7 @@ class InvertedIndexer {
 
   Status create_snapshot(const std::string &snapshot_dir);
 
-  Status seal();
+  Status seal(const std::vector<std::string> &field_names = {});
 
   Status create_column_indexer(const FieldSchema &field);
 
@@ -98,6 +94,9 @@ class InvertedIndexer {
   using FILE = ailego::File;
 
   Status open(bool create_dir_if_missing, bool read_only);
+
+  void append_column_families(const FieldSchema &field,
+                              std::vector<std::string> &names) const;
 
   inline bool allow_range_optimization(const FieldSchema &field) const {
     bool not_allowed =

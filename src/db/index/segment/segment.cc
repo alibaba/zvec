@@ -17,11 +17,15 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <ailego/parallel/multi_thread_list.h>
@@ -32,6 +36,7 @@
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/ailego/parallel/thread_queue.h>
+#include <zvec/ailego/utility/string_helper.h>
 #include <zvec/ailego/utility/time_helper.h>
 #include <zvec/db/config.h>
 #include <zvec/db/doc.h>
@@ -39,9 +44,6 @@
 #include <zvec/db/schema.h>
 #include <zvec/db/status.h>
 #include <zvec/db/type.h>
-#if RABITQ_SUPPORTED
-#include "core/algorithm/hnsw_rabitq/rabitq_params.h"
-#endif
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/common/global_resource.h"
@@ -142,7 +144,7 @@ class SegmentImpl : public Segment,
 
   Status insert(Doc &doc) override;
 
-  Status update(Doc &doc) override;
+  Status update(Doc &doc, uint64_t previous_id) override;
 
   Status upsert(Doc &doc) override;
 
@@ -335,15 +337,14 @@ class SegmentImpl : public Segment,
   Status insert_scalar_indexer(Doc &doc);
   Status insert_fts_indexer(Doc &doc);
   Status insert_vector_indexer(Doc &doc);
-  Status internal_insert(Doc &doc);
+  Status internal_insert(Doc &doc, uint64_t previous_id = INVALID_DOC_ID);
   Status internal_update(Doc &doc);
-  Status internal_upsert(Doc &doc);
   Status internal_delete(const Doc &doc);
 
   Status recover();
-  Status open_wal_file();
-  Status remove_checkpointed_wal();
+  Result<Doc::Ptr> read_wal_document(WalFile &wal, uint64_t *next_doc_id) const;
   Status append_wal(const Doc &doc);
+  Status remove_retired_wal();
   Status update_version(uint32_t delete_snapshot_path_suffix);
 
   Result<uint64_t> get_global_doc_id(uint32_t segment_doc_id) const;
@@ -482,7 +483,8 @@ class SegmentImpl : public Segment,
 
   // WAL
   WalFilePtr wal_file_{nullptr};
-  WalFilePtr wal_pending_removal_;
+  // Once the checkpoint is published, only removal may be retried.
+  WalFilePtr retired_wal_{nullptr};
 
   bool sealed_{false};
 
@@ -992,14 +994,9 @@ Status SegmentImpl::insert_vector_indexer(Doc &doc) {
   return Status::OK();
 }
 
-Status SegmentImpl::internal_insert(Doc &doc) {
+Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id) {
   uint64_t g_doc_id = doc_id_allocator_.fetch_add(1);
   doc.set_doc_id(g_doc_id);
-
-  if (ready_for_dump_block()) {
-    auto s = flush_unsafe();
-    CHECK_RETURN_STATUS(s);
-  }
 
   // init writing memory components
   if (!memory_store_) {
@@ -1010,6 +1007,9 @@ Status SegmentImpl::internal_insert(Doc &doc) {
   // write idmap
   auto s = id_map_->upsert(doc.pk_ref(), g_doc_id);
   CHECK_RETURN_STATUS(s);
+  if (previous_id != INVALID_DOC_ID) {
+    delete_store_->mark_deleted(previous_id);
+  }
 
   // write forward
   s = memory_store_->insert(doc);
@@ -1039,17 +1039,7 @@ Status SegmentImpl::internal_insert(Doc &doc) {
 }
 
 Status SegmentImpl::internal_update(Doc &doc) {
-  delete_store_->mark_deleted(doc.doc_id());
-  return internal_insert(doc);
-}
-
-Status SegmentImpl::internal_upsert(Doc &doc) {
-  uint64_t g_doc_id;
-  bool exist = id_map_->has(doc.pk_ref(), &g_doc_id);
-  if (exist) {
-    delete_store_->mark_deleted(g_doc_id);
-  }
-  return internal_insert(doc);
+  return internal_insert(doc, doc.doc_id());
 }
 
 Status SegmentImpl::internal_delete(const Doc &doc) {
@@ -1061,29 +1051,34 @@ Status SegmentImpl::internal_delete(const Doc &doc) {
 Status SegmentImpl::insert(Doc &doc) {
   std::lock_guard lock(seg_mtx_);
 
-  if (id_map_ && id_map_->has(doc.pk_ref())) {
-    return Status::AlreadyExists("insert failed: doc_id[", doc.pk_ref(),
-                                 "] already exists in collection");
+  uint64_t existing_id;
+  auto s = id_map_->get(doc.pk_ref(), &existing_id);
+  CHECK_RETURN_STATUS(s);
+  if (existing_id != INVALID_DOC_ID) {
+    return Status::AlreadyExists("doc with id '", doc.pk_ref(),
+                                 "' already exists");
   }
 
   doc.set_operator(Operator::INSERT);
 
   // append WAL
-  auto s = append_wal(doc);
+  s = append_wal(doc);
   CHECK_RETURN_STATUS(s);
 
   return internal_insert(doc);
 }
 
-Status SegmentImpl::update(Doc &doc) {
+Status SegmentImpl::update(Doc &doc, uint64_t previous_id) {
   std::lock_guard lock(seg_mtx_);
-  uint64_t g_doc_id;
-  if (!id_map_->has(doc.pk_ref(), &g_doc_id)) {
-    return Status::NotFound("update failed: doc_id[", doc.pk_ref(),
-                            "] not found in collection");
+  if (previous_id == INVALID_DOC_ID) {
+    auto s = id_map_->get(doc.pk_ref(), &previous_id);
+    CHECK_RETURN_STATUS(s);
+    if (previous_id == INVALID_DOC_ID) {
+      return Status::NotFound("doc with id '", doc.pk_ref(), "' not found");
+    }
   }
 
-  doc.set_doc_id(g_doc_id);
+  doc.set_doc_id(previous_id);
   doc.set_operator(Operator::UPDATE);
 
   // append WAL
@@ -1096,20 +1091,34 @@ Status SegmentImpl::update(Doc &doc) {
 Status SegmentImpl::upsert(Doc &doc) {
   std::lock_guard lock(seg_mtx_);
 
-  doc.set_operator(Operator::UPSERT);
-
-  // append WAL
-  auto s = append_wal(doc);
+  uint64_t previous_id;
+  auto s = id_map_->get(doc.pk_ref(), &previous_id);
   CHECK_RETURN_STATUS(s);
 
-  return internal_upsert(doc);
+  // The ID map may already contain the new ID when this WAL is replayed.
+  const bool replacing = previous_id != INVALID_DOC_ID;
+  const auto input_id = doc.doc_id();
+  if (replacing) {
+    doc.set_doc_id(previous_id);
+  }
+  doc.set_operator(replacing ? Operator::UPDATE : Operator::INSERT);
+  s = append_wal(doc);
+  doc.set_operator(Operator::UPSERT);
+  if (!s.ok()) {
+    doc.set_doc_id(input_id);
+    return s;
+  }
+
+  return replacing ? internal_update(doc) : internal_insert(doc);
 }
 
 Status SegmentImpl::Delete(const std::string &pk) {
   std::lock_guard lock(seg_mtx_);
 
   uint64_t g_doc_id;
-  if (!id_map_->has(pk, &g_doc_id)) {
+  auto s = id_map_->get(pk, &g_doc_id);
+  CHECK_RETURN_STATUS(s);
+  if (g_doc_id == INVALID_DOC_ID) {
     return Status::NotFound("primary key: ", pk, " not found");
   }
   if (delete_store_->is_deleted(g_doc_id)) {
@@ -1123,7 +1132,7 @@ Status SegmentImpl::Delete(const std::string &pk) {
   mutable_doc.set_operator(Operator::DELETE);
 
   // append WAL
-  auto s = append_wal(mutable_doc);
+  s = append_wal(mutable_doc);
   CHECK_RETURN_STATUS(s);
 
   return internal_delete(mutable_doc);
@@ -1904,14 +1913,10 @@ Status SegmentImpl::create_vector_index(
       block.set_max_doc_id(meta()->max_doc_id());
       block.set_doc_count(meta()->doc_count());
       new_segment_meta->add_persisted_block(block);
-      if (vector_index_params->type() == IndexType::HNSW_RABITQ ||
-          (vector_index_params->type() == IndexType::HNSW &&
-           vector_index_params->quantize_type() == QuantizeType::RABITQ)) {
+      if (vector_index_params->type() == IndexType::HNSW_RABITQ) {
         raw_vector_provider = vector_indexer.value()->create_index_provider();
       }
-    } else if (vector_index_params->type() == IndexType::HNSW_RABITQ ||
-               (vector_index_params->type() == IndexType::HNSW &&
-                vector_index_params->quantize_type() == QuantizeType::RABITQ)) {
+    } else if (vector_index_params->type() == IndexType::HNSW_RABITQ) {
       raw_vector_provider =
           vector_indexers_[column][0]->create_index_provider();
     }
@@ -1919,9 +1924,9 @@ Status SegmentImpl::create_vector_index(
     auto field_with_new_index_params = std::make_shared<FieldSchema>(*field);
     field_with_new_index_params->set_index_params(index_params);
 
-    // HNSW RaBitQ needs raw vectors before graph insertion: the native path
-    // trains a reformer here; Turbo trains when opening the target streamer.
-    // IVF trains inside its builder.
+    // For HNSW_RABITQ, PrepareQuantizeField trains a reformer with
+    // raw_vector_provider. IVF_RABITQ trains inside its builder. For other
+    // quantize types, field_with_new_index_params is reused as-is.
     std::shared_ptr<FieldSchema> field_for_quantize;
     {
       auto s = SegmentHelper::PrepareQuantizeField(*field_with_new_index_params,
@@ -2239,7 +2244,7 @@ Status SegmentImpl::create_scalar_index(const std::vector<std::string> &columns,
     accu_doc_count += batch_value->num_rows();
   }
 
-  s = new_scalar_indexer->seal();
+  s = new_scalar_indexer->seal(field_names);
   CHECK_RETURN_STATUS(s);
 
   BlockMeta block;
@@ -2299,7 +2304,7 @@ Status SegmentImpl::drop_scalar_index(const std::vector<std::string> &columns,
   auto s = invert_indexers_->create_snapshot(new_invert_index_path);
   CHECK_RETURN_STATUS(s);
 
-  // The snapshot copy is mutated below to remove dropped columns and seal.
+  // Mutate the snapshot copy to remove the dropped columns.
   auto new_scalar_indexer = InvertedIndexer::CreateAndOpen(
       collection_schema_->name(), new_invert_index_path, false, invert_fields,
       false);
@@ -2312,7 +2317,16 @@ Status SegmentImpl::drop_scalar_index(const std::vector<std::string> &columns,
     CHECK_RETURN_STATUS(s);
   }
 
-  s = new_scalar_indexer->seal();
+  // Retained fields usually came from a sealed segment. Persist the metadata
+  // deletes without forcing their existing postings through compaction again.
+  std::vector<std::string> unsealed;
+  for (const auto &name : field_names) {
+    if (!(*new_scalar_indexer)[name]->is_sealed()) {
+      unsealed.push_back(name);
+    }
+  }
+  s = unsealed.empty() ? new_scalar_indexer->flush()
+                       : new_scalar_indexer->seal(unsealed);
   CHECK_RETURN_STATUS(s);
 
   BlockMeta block;
@@ -2425,9 +2439,7 @@ Status SegmentImpl::sync_wal() {
 Status SegmentImpl::flush_unsafe() {
   CHECK_SEGMENT_READONLY_RETURN_STATUS;
 
-  if (wal_pending_removal_) {
-    return remove_checkpointed_wal();
-  }
+  if (retired_wal_) return remove_retired_wal();
   if (wal_file_ == nullptr || !wal_file_->has_record()) {
     return Status::OK();
   }
@@ -2500,17 +2512,23 @@ Status SegmentImpl::flush_unsafe() {
     // update segment meta with memory components
     s = finish_memory_components();
     CHECK_RETURN_STATUS(s);
+  }
 
-    // set a new mem block
-    auto block_id = allocate_block_id();
-    segment_meta_->set_writing_forward_block({block_id, BlockType::SCALAR,
-                                              block.max_doc_id_ + 1, 0, 0,
-                                              block.columns_});
+  // Failed writes can consume IDs too. Start replay at the same ID the
+  // writer will use for the first row after this checkpoint.
+  const auto next_doc_id = doc_id_allocator_.load();
+  if (next_doc_id != block.min_doc_id_) {
+    const auto block_id = allocate_block_id();
+    segment_meta_->set_writing_forward_block(
+        {block_id, BlockType::SCALAR, next_doc_id, 0, 0, block.columns_});
   }
 
   // update version and flush
   s = update_version(delete_snapshot_path_suffix);
   CHECK_RETURN_STATUS(s);
+
+  retired_wal_ = std::move(wal_file_);
+  s = remove_retired_wal();
 
   if (delete_snapshot_path_suffix_current != UINT32_MAX) {
     std::string delete_store_path = FileHelper::MakeFilePath(
@@ -2518,19 +2536,14 @@ Status SegmentImpl::flush_unsafe() {
     FileHelper::RemoveFile(delete_store_path);
   }
 
-  // The checkpoint is published. Only WAL removal may need to be retried.
-  wal_pending_removal_ = std::move(wal_file_);
-  return remove_checkpointed_wal();
+  return s;
 }
 
-Status SegmentImpl::remove_checkpointed_wal() {
-  if (wal_pending_removal_->remove() != 0) {
-    LOG_ERROR("WAL cleanup failed: unable to remove file, segment[%d]", id());
-    return Status::InternalError("Failed to remove WAL file: segment[", id(),
-                                 "]");
+Status SegmentImpl::remove_retired_wal() {
+  if (retired_wal_->remove() != 0) {
+    return Status::InternalError("Failed to remove WAL for segment ", id());
   }
-  wal_pending_removal_.reset();
-  LOG_INFO("WAL cleanup completed: segment[%d]", id());
+  retired_wal_.reset();
   return Status::OK();
 }
 
@@ -3228,7 +3241,8 @@ class SealedDeletionFilter final : public IndexFilter {
 
   // Requires a fixed-width uint64 column with one raw span per chunk.
   static bool Supports(const ForwardColumn &doc_ids) {
-    return doc_ids.layout() == ForwardColumn::Layout::kFixedWidth &&
+    return doc_ids.supports_typed_cpu_reads() &&
+           doc_ids.layout() == ForwardColumn::Layout::kFixedWidth &&
            doc_ids.type()->id() == arrow::Type::UINT64 &&
            doc_ids.spans().size() == doc_ids.arrays().size();
   }
@@ -3847,8 +3861,8 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
     auto s = insert_array_to_invert_indexer(column_schema, new_column,
                                             &column_indexer);
     CHECK_RETURN_STATUS(s);
-    column_indexer->seal();
-    invert_indexers_->flush();
+    s = invert_indexers_->seal({column_schema->name()});
+    CHECK_RETURN_STATUS(s);
   }
 
   std::unique_lock<std::shared_mutex> lock(seg_mtx_);
@@ -4005,8 +4019,8 @@ Status SegmentImpl::alter_column(const std::string &column_name,
     auto s = insert_array_to_invert_indexer(new_column_schema, new_column,
                                             &column_indexer);
     CHECK_RETURN_STATUS(s);
-    column_indexer->seal();
-    invert_indexers_->flush();
+    s = invert_indexers_->seal({new_column_schema->name()});
+    CHECK_RETURN_STATUS(s);
   } else if (old_field_schema->has_invert_index()) {
     // drop old invert indexer
     auto s = reopen_invert_indexer();
@@ -4362,6 +4376,7 @@ SegmentImpl::build_persisted_read_state() const {
   auto next = std::make_shared<PersistedReadState>();
   next->owning_views = sealed;
   next->num_rows = static_cast<int64_t>(doc_ids_.size());
+  ForwardColumn::ChunkLayouts forward_layouts;
   std::map<std::vector<uint64_t>, size_t> layouts;
   size_t fetchable = 0;
   for (size_t i = 0; i < fields.size(); ++i) {
@@ -4374,8 +4389,8 @@ SegmentImpl::build_persisted_read_state() const {
                                                         fields[i]->type());
     if (sealed) {
       // Keep field errors local to projections that actually request them.
-      column.forward =
-          ForwardColumn::Make(fields[i], column.data, next->num_rows);
+      column.forward = ForwardColumn::Make(fields[i], column.data,
+                                           next->num_rows, forward_layouts);
     }
     if (!options_.read_only_ || !column.forward.ok() ||
         column.data->num_chunks() == 0 ||
@@ -4675,14 +4690,11 @@ Status SegmentImpl::load_scalar_index_blocks(bool create) {
     auto block_id = allocate_block_id();
     auto invert_path = FileHelper::MakeInvertIndexPath(path_, id(), block_id);
     auto collection_name = collection_schema_->name();
-    Status open_status;
     invert_indexers_ = InvertedIndexer::CreateAndOpen(
-        collection_name, invert_path, true, fields, options_.read_only_,
-        &open_status);
+        collection_name, invert_path, true, fields, options_.read_only_);
     if (!invert_indexers_) {
       LOG_ERROR("Failed to open scalar indexer");
-      return Status::InternalError("Failed to open scalar indexer [",
-                                   invert_path, "]: ", open_status.message());
+      return Status::InternalError("Failed to open scalar indexer");
     }
 
     // scalar index block
@@ -4697,15 +4709,11 @@ Status SegmentImpl::load_scalar_index_blocks(bool create) {
         auto invert_path =
             FileHelper::MakeInvertIndexPath(path_, id(), block_id);
         auto collection_name = collection_schema_->name();
-        Status open_status;
         invert_indexers_ = InvertedIndexer::CreateAndOpen(
-            collection_name, invert_path, false, fields, options_.read_only_,
-            &open_status);
+            collection_name, invert_path, false, fields, options_.read_only_);
         if (!invert_indexers_) {
           LOG_ERROR("Failed to open scalar indexer");
-          return Status::InternalError("Failed to open scalar indexer [",
-                                       invert_path,
-                                       "]: ", open_status.message());
+          return Status::InternalError("Failed to open scalar indexer");
         }
         return Status::OK();
       }
@@ -4928,206 +4936,220 @@ Status SegmentImpl::init_memory_components() {
 }
 
 Status SegmentImpl::recover() {
-  // recover mem block meta
-  auto &mem_block = segment_meta_->writing_forward_block().value();
-  doc_id_allocator_.store(mem_block.min_doc_id());
+  const auto &block = segment_meta_->writing_forward_block().value();
+  const auto first_replay_id = block.min_doc_id();
+  doc_id_allocator_.store(first_replay_id);
+  const auto wal_file_path = FileHelper::MakeWalPath(path_, id(), block.id_);
+  if (!FileHelper::FileExists(wal_file_path)) return Status::OK();
 
-  std::string wal_file_path =
-      FileHelper::MakeWalPath(path_, segment_meta_->id(), mem_block.id_);
-  if (!FileHelper::FileExists(wal_file_path)) {
-    LOG_INFO("WAL recovery skipped: no WAL file exists [%s]",
-             wal_file_path.c_str());
-    return Status::OK();
+  WalFilePtr wal;
+  WalOptions options;
+  options.read_only = options_.read_only_;
+  options.sync_interval_ms = options_.wal_sync_interval_ms_;
+  if (WalFile::CreateAndOpen(wal_file_path, options, &wal) != 0) {
+    return Status::InternalError("Cannot open WAL file '", wal_file_path,
+                                 "' for segment ", id());
   }
-
-  WalFilePtr recover_wal_file;
-  WalOptions wal_option;
-  wal_option.create_new = false;
-  wal_option.read_only = options_.read_only_;
-  if (WalFile::CreateAndOpen(wal_file_path, wal_option, &recover_wal_file) !=
-      0) {
-    LOG_ERROR("WAL recovery failed: unable to open WAL file [%s]",
-              wal_file_path.c_str());
-    return Status::InternalError("Failed to open WAL file for recovery: ",
-                                 wal_file_path);
+  if (wal->prepare_for_read() != 0) {
+    return Status::InternalError("Cannot read or validate the WAL header in '",
+                                 wal_file_path, "' for segment ", id());
   }
-  std::array<uint64_t, static_cast<size_t>(Operator::DELETE) + 1>
-      recovered_doc_count{};
-  uint64_t total_recovered_doc_count{0};
-
-  int ret = recover_wal_file->prepare_for_read();
-  if (ret != 0) {
-    LOG_ERROR(
-        "WAL recovery failed: unable to prepare file for reading, path[%s], "
-        "segment[%d], ret[%d]",
-        wal_file_path.c_str(), id(), ret);
-    return Status::InternalError(
-        "Failed to prepare WAL file for reading: path[", wal_file_path,
-        "], segment[", id(), "], ret[", ret, "]");
-  }
-
-  // WAL replay modifies persistent state, even for deletes, and requires
-  // an exclusive collection lock.
   if (options_.read_only_) {
-    if (recover_wal_file->has_record()) {
+    if (wal->has_record()) {
       return Status::FailedPrecondition(
-          "Collection requires WAL recovery; open with read_only=false and "
-          "close it before opening read-only. WAL path: ",
-          wal_file_path);
+          "Collection requires WAL recovery for '", wal_file_path,
+          "'. Open the collection with read_only=false and close it before "
+          "reopening it in read-only mode.");
     }
     return Status::OK();
   }
-
-  LOG_INFO("WAL recovery started: path[%s], segment[%d]", wal_file_path.c_str(),
-           id());
 
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
+  size_t record_number = 0;
+  size_t inserts = 0, updates = 0, deletes = 0;
+  std::unordered_map<std::string, uint64_t> replayed_rows;
+  std::unordered_map<uint64_t, uint64_t> replacement_by_predecessor;
 
-  while (true) {
-    std::string buf = recover_wal_file->next();
-    if (buf.empty()) {
-      break;
-    }
-    total_recovered_doc_count++;
-    auto doc = Doc::deserialize(reinterpret_cast<const uint8_t *>(buf.data()),
-                                buf.size());
-    if (doc == nullptr) {
-      LOG_ERROR(
-          "WAL record recovery failed: path[%s], segment[%d], record[%zu], "
-          "reason[deserialization failed]",
-          wal_file_path.c_str(), id(), (size_t)total_recovered_doc_count);
-      continue;
-    }
+  auto recovery_error = [&](size_t record, const Status &error) {
+    return Status(error.code(),
+                  ailego::StringHelper::Concat(
+                      "WAL recovery failed for segment ", id(), " at record ",
+                      record, " in '", wal_file_path, "'. ", error.message()));
+  };
 
-    if (fts_indexer_) {
-      auto s = fts_indexer_->prepare_write(*doc);
-      CHECK_RETURN_STATUS(s);
+  // Pass 1 checks each complete record's checksum, document and operation.
+  // A local counter simulates ID allocation so we can check predecessor IDs
+  // without modifying the segment. An incomplete final record ends the scan.
+  //
+  // Pass 2 rewinds the WAL, resets the counter and applies the same records
+  // in order. Reading twice avoids buffering all documents in memory.
+  // A storage failure during replay can still leave partial changes on disk.
+  //
+  // With two passes we can detect corruption before updating the collection.
+  // The first pass must be read-only because earlier updates could persist even
+  // if a later record is corrupt and opening the collection fails.
+  for (bool replay : {false, true}) {
+    if (replay && wal->prepare_for_read() != 0) {
+      return Status::InternalError("Cannot rewind WAL file '", wal_file_path,
+                                   "' to replay segment ", id());
     }
+    uint64_t next_doc_id = first_replay_id;
+    record_number = 0;
+    while (true) {
+      auto result = read_wal_document(*wal, &next_doc_id);
+      if (!result) return recovery_error(record_number + 1, result.error());
+      const auto &doc = *result;
+      if (!doc) break;
+      ++record_number;
+      if (!replay) {
+        if (fts_indexer_) {
+          auto s = fts_indexer_->prepare_write(*doc);
+          if (!s.ok()) return recovery_error(record_number, s);
+        }
+        continue;
+      }
 
-    Status status;
-    switch (doc->get_operator()) {
-      case Operator::INSERT: {
-        status = internal_insert(*doc);
-        break;
-      }
-      case Operator::UPDATE: {
-        status = internal_update(*doc);
-        break;
-      }
-      case Operator::UPSERT: {
-        status = internal_upsert(*doc);
-        break;
-      }
-      case Operator::DELETE: {
+      Status status;
+      const auto op = doc->get_operator();
+      if (op != Operator::DELETE) {
+        const auto wal_doc_id = doc->doc_id();
+        auto [row, first] = replayed_rows.try_emplace(doc->pk_ref(), 0);
+        // A write can reach the WAL and fail before updating the ID map.
+        // Its retry must replace the row replay just rebuilt for this key.
+        if (!first) {
+          doc->set_doc_id(row->second);
+        }
+        status = first && op == Operator::INSERT ? internal_insert(*doc)
+                                                 : internal_update(*doc);
+        row->second = doc->doc_id();
+        if (op == Operator::UPDATE) {
+          replacement_by_predecessor[wal_doc_id] = doc->doc_id();
+          ++updates;
+        } else {
+          ++inserts;
+        }
+      } else {
+        if (doc->pk_ref().empty()) {
+          auto row = replacement_by_predecessor.find(doc->doc_id());
+          if (row != replacement_by_predecessor.end()) {
+            doc->set_doc_id(row->second);
+          }
+        } else if (auto row = replayed_rows.find(doc->pk_ref());
+                   row != replayed_rows.end()) {
+          doc->set_doc_id(row->second);
+          replayed_rows.erase(row);
+        }
         status = internal_delete(*doc);
-        break;
+        ++deletes;
       }
-      default:
-        status = Status::InvalidArgument("Unknown WAL operator");
-        LOG_ERROR(
-            "WAL record recovery failed: path[%s], segment[%d], record[%zu], "
-            "operator[%d], reason[unknown operator]",
-            wal_file_path.c_str(), id(), (size_t)total_recovered_doc_count,
-            static_cast<int>(doc->get_operator()));
-        break;
+
+      if (!status.ok()) {
+        return recovery_error(record_number, status);
+      }
     }
-
-    if (!status.ok()) {
-      LOG_ERROR(
-          "WAL record recovery failed: path[%s], segment[%d], record[%zu], "
-          "operator[%d], reason[%s]",
-          wal_file_path.c_str(), id(), (size_t)total_recovered_doc_count,
-          static_cast<int>(doc->get_operator()), status.message().c_str());
-      return status;
-    }
-
-    recovered_doc_count[static_cast<size_t>(doc->get_operator())]++;
   }
-
-  const auto added_docs = recovered_doc_count[0] +  // INSERT
-                          recovered_doc_count[1] +  // UPSERT
-                          recovered_doc_count[2];   // UPDATE
-  mem_block.max_doc_id_ += added_docs;
-
-  ret = recover_wal_file->close();
-  if (ret != 0) {
-    LOG_ERROR(
-        "WAL recovery failed: unable to close file, path[%s], "
-        "segment[%d], ret[%d]",
-        wal_file_path.c_str(), id(), ret);
-    return Status::InternalError("Failed to close recovered WAL file: path[",
-                                 wal_file_path, "], segment[", id(), "], ret[",
-                                 ret, "]");
-  }
-  recover_wal_file.reset();
 
   LOG_INFO(
       "WAL recovery completed: path[%s], segment[%d], total[%zu], "
-      "insert[%zu], upsert[%zu], update[%zu], delete[%zu]",
-      wal_file_path.c_str(), id(), (size_t)total_recovered_doc_count,
-      (size_t)recovered_doc_count[0],  // INSERT
-      (size_t)recovered_doc_count[1],  // UPSERT
-      (size_t)recovered_doc_count[2],  // UPDATE
-      (size_t)recovered_doc_count[3]   // DELETE
-  );
+      "insert[%zu], update[%zu], delete[%zu]",
+      wal_file_path.c_str(), id(), record_number, inserts, updates, deletes);
 
-  // Keep the recovered WAL attached to the segment. Operations such as
-  // optimize() flush the writing segment before sealing it; without an open
-  // member WAL, flush() treats the recovered memory components as empty and
-  // returns without persisting them.
-  return open_wal_file();
-}
-
-Status SegmentImpl::open_wal_file() {
-  auto mem_block = segment_meta_->writing_forward_block().value();
-  std::string wal_file_path =
-      FileHelper::MakeWalPath(path_, segment_meta_->id(), mem_block.id_);
-  WalOptions wal_option;
-  if (FileHelper::FileExists(wal_file_path)) {
-    wal_option.create_new = false;
-  } else {
-    wal_option.create_new = true;
-  }
-  wal_option.sync_interval_ms = options_.wal_sync_interval_ms_;
-
-  if (WalFile::CreateAndOpen(wal_file_path, wal_option, &wal_file_) != 0) {
-    LOG_ERROR("WAL open failed: unable to create/open WAL file [%s]",
-              wal_file_path.c_str());
-    return Status::InternalError("Failed to open wal file: ", wal_file_path);
-  }
-
-  LOG_INFO("WAL opened: path[%s], segment[%d], create_new[%d]",
-           wal_file_path.c_str(), id(), wal_option.create_new);
+  wal_file_ = std::move(wal);
   return Status::OK();
 }
 
-Status SegmentImpl::append_wal(const Doc &doc) {
-  if (wal_pending_removal_) {
-    auto s = remove_checkpointed_wal();
-    CHECK_RETURN_STATUS(s);
+Result<Doc::Ptr> SegmentImpl::read_wal_document(WalFile &wal,
+                                                uint64_t *next_doc_id) const
+    try {
+  auto record = wal.next();
+  if (!record) return tl::make_unexpected(record.error());
+  if (!*record) return Doc::Ptr{};
+
+  const auto &bytes = **record;
+  auto doc = Doc::deserialize(reinterpret_cast<const uint8_t *>(bytes.data()),
+                              bytes.size());
+  if (!doc) {
+    return tl::make_unexpected(Status::InternalError(
+        "Cannot decode the document payload (", bytes.size(), " bytes)."));
   }
+
+  const auto op = doc->get_operator();
+  if (op != Operator::INSERT && op != Operator::UPDATE &&
+      op != Operator::DELETE) {
+    const auto operation = op == Operator::UPSERT
+                               ? "UPSERT"
+                               : std::to_string(static_cast<uint32_t>(op));
+    return tl::make_unexpected(Status::NotSupported(
+        "Cannot replay ", operation, ". Expected INSERT, UPDATE, or DELETE."));
+  }
+  if (op != Operator::INSERT && doc->doc_id() >= *next_doc_id) {
+    return tl::make_unexpected(
+        Status::InternalError(op == Operator::UPDATE ? "UPDATE" : "DELETE",
+                              " references document ID ", doc->doc_id(),
+                              ". Expected an ID below ", *next_doc_id, "."));
+  }
+  if (op != Operator::DELETE) {
+    auto status = doc->validate_and_sanitize(collection_schema_);
+    if (!status.ok()) {
+      return tl::make_unexpected(Status::InternalError(status.message()));
+    }
+    ++*next_doc_id;
+  }
+  return doc;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(
+      Status(StatusCode::RESOURCE_EXHAUSTED,
+             "Insufficient memory to decode the document."));
+} catch (const std::exception &error) {
+  return tl::make_unexpected(
+      Status::InternalError("Cannot decode the document. ", error.what()));
+}
+
+Status SegmentImpl::append_wal(const Doc &doc) {
   if (fts_indexer_) {
     auto s = fts_indexer_->prepare_write(doc);
     CHECK_RETURN_STATUS(s);
   }
-  std::vector<uint8_t> buf = doc.serialize();
-
-  if (!wal_file_) {
-    auto s = open_wal_file();
+  if (doc.get_operator() != Operator::DELETE && ready_for_dump_block()) {
+    auto s = flush_unsafe();
     CHECK_RETURN_STATUS(s);
   }
 
-  auto ret = wal_file_->append(std::string(buf.begin(), buf.end()));
-  if (ret != 0) {
-    LOG_ERROR("WAL append failed: segment[%d], pk[%s], operator[%d], ret[%d]",
-              id(), doc.pk_ref().c_str(), static_cast<int>(doc.get_operator()),
-              ret);
-    return Status::InternalError("Failed to append WAL: segment[", id(),
-                                 "], pk[", doc.pk_ref(), "], operator[",
-                                 static_cast<int>(doc.get_operator()),
-                                 "], ret[", ret, "]");
+  std::vector<uint8_t> buf;
+  try {
+    buf = doc.serialize();
+  } catch (const std::length_error &) {
+    return Status::InvalidArgument("Document exceeds WAL length limit");
+  } catch (const std::bad_alloc &) {
+    return Status(StatusCode::RESOURCE_EXHAUSTED,
+                  "Unable to serialize WAL document");
+  }
+  if (buf.size() > std::numeric_limits<uint32_t>::max()) {
+    return Status::InvalidArgument("Document exceeds WAL length limit");
   }
 
+  if (!wal_file_) {
+    if (retired_wal_) {
+      auto s = remove_retired_wal();
+      CHECK_RETURN_STATUS(s);
+    }
+    const auto &block = segment_meta_->writing_forward_block().value();
+    const auto path = FileHelper::MakeWalPath(path_, id(), block.id_);
+    WalOptions options;
+    options.create_new = true;
+    options.sync_interval_ms = options_.wal_sync_interval_ms_;
+    if (WalFile::CreateAndOpen(path, options, &wal_file_) != 0) {
+      return Status::InternalError("Failed to create WAL: ", path);
+    }
+  }
+
+  const std::string_view payload(reinterpret_cast<const char *>(buf.data()),
+                                 buf.size());
+  if (wal_file_->append(payload) != 0) {
+    return Status::InternalError("Failed to append WAL: segment[", id(),
+                                 "], pk[", doc.pk_ref(), "], operator[",
+                                 static_cast<int>(doc.get_operator()), "]");
+  }
   return Status::OK();
 }
 

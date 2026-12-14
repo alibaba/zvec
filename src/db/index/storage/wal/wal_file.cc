@@ -24,12 +24,10 @@ WalFilePtr WalFile::Create(const std::string &wal_path) {
 int WalFile::CreateAndOpen(const std::string &wal_path,
                            const WalOptions &wal_options,
                            WalFilePtr *wal_file) {
-  auto candidate = Create(wal_path);
-  int result = candidate->open(wal_options);
-  if (result == 0) {
-    *wal_file = std::move(candidate);
-  }
-  return result;
+  auto file = Create(wal_path);
+  const int ret = file->open(wal_options);
+  if (ret == 0) *wal_file = std::move(file);
+  return ret;
 }
 
 

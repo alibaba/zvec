@@ -15,7 +15,10 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <zvec/db/status.h>
 
 
 namespace zvec {
@@ -42,14 +45,22 @@ class WalFile {
   //! Create an instance
   static WalFilePtr Create(const std::string &wal_path);
 
-  //! Crate an instance and open
+  //! Create an instance and open
   static int CreateAndOpen(const std::string &wal_path,
                            const WalOptions &wal_options, WalFilePtr *wal_file);
 
  public:
-  virtual int append(std::string &&data) = 0;
+  // The caller owns the bytes. No reference is retained after append returns.
+  virtual int append(std::string_view data) = 0;
+
+  // Prepare before next(), including after an intervening append.
   virtual int prepare_for_read() = 0;
-  virtual std::string next() = 0;
+
+  // next() returns one of three results.
+  // 1. Success with a string containing the CRC-verified payload.
+  // 2. Success with std::nullopt at EOF or for an incomplete final record.
+  // 3. An error status if the read fails or a record is corrupt.
+  virtual Result<std::optional<std::string>> next() = 0;
 
  public:
   //! Open and initialize WalFile

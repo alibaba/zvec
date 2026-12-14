@@ -151,8 +151,8 @@ class DistCalculator {
     }
     cosine_pq_ = nullptr;
     quantizer_->quantize_query(query_rotated, quant_query_scratch_.data());
-    quant_dist_impl_ = quantizer_->distance(quant_query_scratch_.data(),
-                                            quantizer_->quantized_query_meta());
+    quant_dist_impl_ =
+        quantizer_->distance(quant_query_scratch_.data(), IndexQueryMeta());
     return quant_dist_impl_.valid() ? 0 : IndexError_Unsupported;
   } catch (const std::bad_alloc &) {
     return IndexError_NoMemory;
