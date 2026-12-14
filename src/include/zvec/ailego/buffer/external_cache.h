@@ -377,7 +377,9 @@ class ExternalCache : public EvictableBlockOwner {
     }
     const Payload &payload = iter->second.payload;
     auto result = std::forward<Read>(read)(payload);
-    if (result) iter->second.referenced.store(true, std::memory_order_relaxed);
+    if (result && !iter->second.referenced.load(std::memory_order_relaxed)) {
+      iter->second.referenced.store(true, std::memory_order_relaxed);
+    }
     return result;
   }
 

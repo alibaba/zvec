@@ -33,11 +33,39 @@
 #include "db/index/storage/store_helper.h"
 #include "lazy_record_batch_reader.h"
 #include "parquet_buffer_pool.h"
-#include "request_scratch.h"
 #include "selected_rows_plan.h"
 
 
 namespace zvec {
+
+namespace {
+
+// Isolate Arrow's internal CPU thread pool query so scan batch-splitting
+// policy stays in one place.
+bool ShouldSplitScanBatch(const arrow::Table &table, bool with_cache) {
+  if (!with_cache) return false;
+  // A decoded row group can be much larger than an IPC batch. Bounded
+  // zero-copy slices let Acero overlap source and filter work on warm scans.
+  if (arrow::util::TotalBufferSize(table) > 4 * 1024 * 1024) return true;
+  // A table fitting in one batch cannot benefit from splitting. Avoid
+  // consulting the shared executor for these common small row groups.
+  if (table.num_rows() <= 4096) return false;
+  // Short strings can have expensive predicates despite small buffers.
+  // Overlap their work when the executor is nearly idle. Concurrent scans
+  // already supply parallel work, so retain coarse batches under load.
+  const auto &fields = table.schema()->fields();
+  const bool has_strings =
+      std::any_of(fields.begin(), fields.end(), [](const auto &field) {
+        return field->type()->id() == arrow::Type::STRING ||
+               field->type()->id() == arrow::Type::LARGE_STRING;
+      });
+  if (!has_strings) return false;
+  auto *executor = arrow::internal::GetCpuThreadPool();
+  return executor && executor->GetCapacity() > 1 &&
+         executor->GetNumTasks() <= 1;
+}
+
+}  // namespace
 
 ParquetRecordBatchReader::ParquetRecordBatchReader(
     std::unique_ptr<parquet::arrow::FileReader> &reader,
@@ -128,28 +156,7 @@ arrow::Status ParquetRecordBatchReader::ReadNext(
     auto table = arrow::Table::Make(projected_schema_, std::move(columns),
                                     row_group_row_nums_[rg_id]);
     // Align chunk boundaries across columns without concatenating their data.
-    // A decoded row group can be much larger than an IPC batch. Bounded
-    // zero-copy slices let Acero overlap source and filter work on warm scans.
-    bool split_batches =
-        with_cache_ && arrow::util::TotalBufferSize(*table) > 4 * 1024 * 1024;
-    // A table fitting in one batch cannot benefit from splitting. Avoid
-    // consulting the shared executor for these common small row groups.
-    if (with_cache_ && !split_batches && table->num_rows() > 4096) {
-      // Short strings can have expensive predicates despite small buffers.
-      // Overlap their work when the executor is nearly idle. Concurrent scans
-      // already supply parallel work, so retain coarse batches under load.
-      const bool strings =
-          std::any_of(projected_schema_->fields().begin(),
-                      projected_schema_->fields().end(), [](const auto &field) {
-                        return field->type()->id() == arrow::Type::STRING ||
-                               field->type()->id() == arrow::Type::LARGE_STRING;
-                      });
-      if (strings) {
-        auto *executor = arrow::internal::GetCpuThreadPool();
-        const int capacity = executor->GetCapacity();
-        split_batches = capacity > 1 && executor->GetNumTasks() <= 1;
-      }
-    }
+    const bool split_batches = ShouldSplitScanBatch(*table, with_cache_);
     active_reader_ =
         std::make_unique<arrow::TableBatchReader>(std::move(table));
     active_reader_->set_chunksize(
@@ -161,51 +168,80 @@ arrow::Status ParquetRecordBatchReader::ReadNext(
 
 namespace {
 
-template <typename ArrayType, typename ScalarType>
-std::shared_ptr<arrow::Scalar> ReadOwnedScalar(const arrow::Array &array,
-                                               int64_t row) {
-  const auto &values = static_cast<const ArrayType &>(array);
-  if (values.IsNull(row)) return arrow::MakeNullScalar(values.type());
-  if constexpr (std::is_same_v<ArrayType, arrow::StringArray> ||
-                std::is_same_v<ArrayType, arrow::BinaryArray>) {
-    // Own the selected bytes, so returning a scalar cannot keep an entire
-    // cached column alive after the buffer handle is released.
-    return std::make_shared<ScalarType>(std::string(values.GetView(row)));
-  } else {
-    return std::make_shared<ScalarType>(values.Value(row));
+template <typename ArrayType, typename ScalarType, typename BuilderType,
+          typename CppType>
+struct DirectScalarTraits {
+  using Array = ArrayType;
+  using Scalar = ScalarType;
+  using Builder = BuilderType;
+  using Value = CppType;
+  static constexpr bool kIsBytes =
+      std::is_same_v<ArrayType, arrow::StringArray> ||
+      std::is_same_v<ArrayType, arrow::BinaryArray>;
+};
+
+template <typename Fn>
+bool DispatchDirectScalarType(arrow::Type::type type, Fn &&fn) {
+  switch (type) {
+    case arrow::Type::BOOL:
+      fn(DirectScalarTraits<arrow::BooleanArray, arrow::BooleanScalar,
+                            arrow::BooleanBuilder, bool>{});
+      return true;
+    case arrow::Type::INT32:
+      fn(DirectScalarTraits<arrow::Int32Array, arrow::Int32Scalar,
+                            arrow::Int32Builder, int32_t>{});
+      return true;
+    case arrow::Type::INT64:
+      fn(DirectScalarTraits<arrow::Int64Array, arrow::Int64Scalar,
+                            arrow::Int64Builder, int64_t>{});
+      return true;
+    case arrow::Type::UINT32:
+      fn(DirectScalarTraits<arrow::UInt32Array, arrow::UInt32Scalar,
+                            arrow::UInt32Builder, uint32_t>{});
+      return true;
+    case arrow::Type::UINT64:
+      fn(DirectScalarTraits<arrow::UInt64Array, arrow::UInt64Scalar,
+                            arrow::UInt64Builder, uint64_t>{});
+      return true;
+    case arrow::Type::FLOAT:
+      fn(DirectScalarTraits<arrow::FloatArray, arrow::FloatScalar,
+                            arrow::FloatBuilder, float>{});
+      return true;
+    case arrow::Type::DOUBLE:
+      fn(DirectScalarTraits<arrow::DoubleArray, arrow::DoubleScalar,
+                            arrow::DoubleBuilder, double>{});
+      return true;
+    case arrow::Type::STRING:
+      fn(DirectScalarTraits<arrow::StringArray, arrow::StringScalar,
+                            arrow::StringBuilder, std::string>{});
+      return true;
+    case arrow::Type::BINARY:
+      fn(DirectScalarTraits<arrow::BinaryArray, arrow::BinaryScalar,
+                            arrow::BinaryBuilder, std::string>{});
+      return true;
+    default:
+      return false;
   }
 }
 
 std::shared_ptr<arrow::Scalar> ReadOwnedScalar(const arrow::Array &array,
                                                int64_t row) {
-  switch (array.type_id()) {
-    case arrow::Type::BOOL:
-      return ReadOwnedScalar<arrow::BooleanArray, arrow::BooleanScalar>(array,
-                                                                        row);
-    case arrow::Type::INT32:
-      return ReadOwnedScalar<arrow::Int32Array, arrow::Int32Scalar>(array, row);
-    case arrow::Type::INT64:
-      return ReadOwnedScalar<arrow::Int64Array, arrow::Int64Scalar>(array, row);
-    case arrow::Type::UINT32:
-      return ReadOwnedScalar<arrow::UInt32Array, arrow::UInt32Scalar>(array,
-                                                                      row);
-    case arrow::Type::UINT64:
-      return ReadOwnedScalar<arrow::UInt64Array, arrow::UInt64Scalar>(array,
-                                                                      row);
-    case arrow::Type::FLOAT:
-      return ReadOwnedScalar<arrow::FloatArray, arrow::FloatScalar>(array, row);
-    case arrow::Type::DOUBLE:
-      return ReadOwnedScalar<arrow::DoubleArray, arrow::DoubleScalar>(array,
-                                                                      row);
-    case arrow::Type::STRING:
-      return ReadOwnedScalar<arrow::StringArray, arrow::StringScalar>(array,
-                                                                      row);
-    case arrow::Type::BINARY:
-      return ReadOwnedScalar<arrow::BinaryArray, arrow::BinaryScalar>(array,
-                                                                      row);
-    default:
-      return nullptr;
-  }
+  std::shared_ptr<arrow::Scalar> scalar;
+  DispatchDirectScalarType(array.type_id(), [&](auto traits) {
+    using Traits = decltype(traits);
+    const auto &values = static_cast<const typename Traits::Array &>(array);
+    if (values.IsNull(row)) {
+      scalar = arrow::MakeNullScalar(values.type());
+    } else if constexpr (Traits::kIsBytes) {
+      // Own the selected bytes, so returning a scalar cannot keep an entire
+      // cached column alive after the buffer handle is released.
+      scalar = std::make_shared<typename Traits::Scalar>(
+          std::string(values.GetView(row)));
+    } else {
+      scalar = std::make_shared<typename Traits::Scalar>(values.Value(row));
+    }
+  });
+  return scalar;
 }
 
 // Short byte views point into request-local storage until the Doc takes
@@ -215,37 +251,7 @@ using DocFieldValue =
                  float, double, std::string_view, std::string>;
 
 bool SupportsDirectDocValues(arrow::Type::type type) {
-  switch (type) {
-    case arrow::Type::BOOL:
-    case arrow::Type::INT32:
-    case arrow::Type::INT64:
-    case arrow::Type::UINT32:
-    case arrow::Type::UINT64:
-    case arrow::Type::FLOAT:
-    case arrow::Type::DOUBLE:
-    case arrow::Type::STRING:
-    case arrow::Type::BINARY:
-      return true;
-    default:
-      return false;
-  }
-}
-
-template <typename ArrayType, typename ValueType>
-void ReadListDocField(const arrow::Array &child, int64_t offset, int64_t length,
-                      const std::string &name, Doc &doc) {
-  const auto &values = static_cast<const ArrayType &>(child);
-  std::vector<ValueType> owned;
-  owned.reserve(length);
-  for (int64_t i = offset; i < offset + length; ++i) {
-    if constexpr (std::is_same_v<ArrayType, arrow::StringArray> ||
-                  std::is_same_v<ArrayType, arrow::BinaryArray>) {
-      owned.emplace_back(values.GetView(i));
-    } else {
-      owned.emplace_back(values.Value(i));
-    }
-  }
-  doc.set(name, std::move(owned));
+  return DispatchDirectScalarType(type, [](auto) {});
 }
 
 bool ReadListDocField(const arrow::ListArray &array, int64_t row,
@@ -262,47 +268,45 @@ bool ReadListDocField(const arrow::ListArray &array, int64_t row,
   }
   // Copy directly from the selected child range while the column is pinned.
   // In particular, do not allocate a sliced Arrow array or ListScalar.
-  switch (child.type_id()) {
-    case arrow::Type::BOOL:
-      ReadListDocField<arrow::BooleanArray, bool>(child, offset, length, name,
-                                                  doc);
-      break;
-    case arrow::Type::INT32:
-      ReadListDocField<arrow::Int32Array, int32_t>(child, offset, length, name,
-                                                   doc);
-      break;
-    case arrow::Type::INT64:
-      ReadListDocField<arrow::Int64Array, int64_t>(child, offset, length, name,
-                                                   doc);
-      break;
-    case arrow::Type::UINT32:
-      ReadListDocField<arrow::UInt32Array, uint32_t>(child, offset, length,
-                                                     name, doc);
-      break;
-    case arrow::Type::UINT64:
-      ReadListDocField<arrow::UInt64Array, uint64_t>(child, offset, length,
-                                                     name, doc);
-      break;
-    case arrow::Type::FLOAT:
-      ReadListDocField<arrow::FloatArray, float>(child, offset, length, name,
-                                                 doc);
-      break;
-    case arrow::Type::DOUBLE:
-      ReadListDocField<arrow::DoubleArray, double>(child, offset, length, name,
-                                                   doc);
-      break;
-    case arrow::Type::STRING:
-      ReadListDocField<arrow::StringArray, std::string>(child, offset, length,
-                                                        name, doc);
-      break;
-    case arrow::Type::BINARY:
-      ReadListDocField<arrow::BinaryArray, std::string>(child, offset, length,
-                                                        name, doc);
-      break;
-    default:
-      return false;
+  return DispatchDirectScalarType(child.type_id(), [&](auto traits) {
+    using Traits = decltype(traits);
+    const auto &values = static_cast<const typename Traits::Array &>(child);
+    std::vector<typename Traits::Value> owned;
+    owned.reserve(length);
+    for (int64_t i = offset; i < offset + length; ++i) {
+      if constexpr (Traits::kIsBytes) {
+        owned.emplace_back(values.GetView(i));
+      } else {
+        owned.emplace_back(values.Value(i));
+      }
+    }
+    doc.set(name, std::move(owned));
+  });
+}
+
+bool ReadDocFieldValue(const arrow::Array &array, int64_t row, char *scratch,
+                       size_t scratch_size, const std::string &name, Doc &doc,
+                       DocFieldValue &value) {
+  if (array.type_id() == arrow::Type::LIST) {
+    return ReadListDocField(static_cast<const arrow::ListArray &>(array), row,
+                            name, doc);
   }
-  return true;
+  return DispatchDirectScalarType(array.type_id(), [&](auto traits) {
+    using Traits = decltype(traits);
+    const auto &values = static_cast<const typename Traits::Array &>(array);
+    if constexpr (Traits::kIsBytes) {
+      const auto bytes = values.GetView(row);
+      if (bytes.size() <= scratch_size) {
+        if (!bytes.empty()) std::memcpy(scratch, bytes.data(), bytes.size());
+        value = std::string_view(scratch, bytes.size());
+      } else {
+        // Large values are copied while pinned, outside the lock.
+        value = std::string(bytes);
+      }
+    } else {
+      value = values.Value(row);
+    }
+  });
 }
 
 template <typename ArrayType, typename BuilderType>
@@ -347,48 +351,23 @@ arrow::Status AppendSelectedRows(const arrow::ChunkedArray &column,
                                  detail::SelectedRowsPlan &plan,
                                  arrow::ArrayBuilder *builder) {
   ARROW_RETURN_NOT_OK(plan.prepare(column));
-  // Reserve selected bytes while the source column is pinned.
-  // Reserve(row_count) alone only reserves the string offsets and null bitmap.
-  if (column.type()->id() == arrow::Type::STRING) {
-    ARROW_RETURN_NOT_OK(
-        (ReserveSelectedBytes<arrow::StringArray, arrow::StringBuilder>(
-            column, plan, builder)));
-  } else if (column.type()->id() == arrow::Type::BINARY) {
-    ARROW_RETURN_NOT_OK(
-        (ReserveSelectedBytes<arrow::BinaryArray, arrow::BinaryBuilder>(
-            column, plan, builder)));
-  }
-  switch (column.type()->id()) {
-    case arrow::Type::BOOL:
-      return AppendTypedRows<arrow::BooleanArray, arrow::BooleanBuilder>(
-          column, plan, builder);
-    case arrow::Type::INT32:
-      return AppendTypedRows<arrow::Int32Array, arrow::Int32Builder>(
-          column, plan, builder);
-    case arrow::Type::INT64:
-      return AppendTypedRows<arrow::Int64Array, arrow::Int64Builder>(
-          column, plan, builder);
-    case arrow::Type::UINT32:
-      return AppendTypedRows<arrow::UInt32Array, arrow::UInt32Builder>(
-          column, plan, builder);
-    case arrow::Type::UINT64:
-      return AppendTypedRows<arrow::UInt64Array, arrow::UInt64Builder>(
-          column, plan, builder);
-    case arrow::Type::FLOAT:
-      return AppendTypedRows<arrow::FloatArray, arrow::FloatBuilder>(
-          column, plan, builder);
-    case arrow::Type::DOUBLE:
-      return AppendTypedRows<arrow::DoubleArray, arrow::DoubleBuilder>(
-          column, plan, builder);
-    case arrow::Type::STRING:
-      return AppendTypedRows<arrow::StringArray, arrow::StringBuilder>(
-          column, plan, builder);
-    case arrow::Type::BINARY:
-      return AppendTypedRows<arrow::BinaryArray, arrow::BinaryBuilder>(
-          column, plan, builder);
-    default:
-      break;
-  }
+  arrow::Status status;
+  const bool handled =
+      DispatchDirectScalarType(column.type()->id(), [&](auto traits) {
+        using Traits = decltype(traits);
+        if constexpr (Traits::kIsBytes) {
+          // Reserve selected bytes while the source column is pinned.
+          // Reserve(row_count) alone only reserves offsets and null bitmap.
+          status = ReserveSelectedBytes<typename Traits::Array,
+                                        typename Traits::Builder>(column, plan,
+                                                                  builder);
+          if (!status.ok()) return;
+        }
+        status = AppendTypedRows<typename Traits::Array,
+                                 typename Traits::Builder>(column, plan,
+                                                           builder);
+      });
+  if (handled) return status;
   // Nested and other uncommon types keep Arrow's general append semantics.
   std::vector<arrow::ArraySpan> spans;
   spans.reserve(column.num_chunks());
@@ -518,8 +497,8 @@ TablePtr BufferPoolForwardStore::fetch_blocks(
     int64_t local;
   };
   using Rows = detail::SelectedRowsPlan::Rows;
-  detail::RequestScratchArray<GatherRow, 64> rows(row_count);
-  detail::RequestScratchArray<uint8_t, 64> seen(row_count);
+  std::vector<GatherRow> rows(row_count);
+  std::vector<uint8_t> seen(row_count, 0);
   size_t count = 0;
   for (size_t block = 0; block < blocks.size(); ++block) {
     const auto &request = blocks[block];
@@ -567,7 +546,7 @@ TablePtr BufferPoolForwardStore::fetch_blocks(
   arrow::ArrayVector arrays(columns.size());
   arrow::FieldVector fields;
   fields.reserve(columns.size());
-  detail::RequestScratchArray<int, 8> column_ids(blocks.size());
+  std::vector<int> column_ids(blocks.size());
   auto bind_column = [&](size_t i) {
     for (size_t b = 0; b < blocks.size(); ++b) {
       const auto &schema = blocks[b].store->physic_schema_;
@@ -585,14 +564,14 @@ TablePtr BufferPoolForwardStore::fetch_blocks(
     return id;
   };
   auto resident = [&](size_t i) -> std::shared_ptr<arrow::Array> {
-    detail::RequestScratchArray<std::optional<ParquetBufferContextHandle>, 4>
-        pins(starts.size());
+    std::vector<ParquetBufferContextHandle> pins;
+    pins.reserve(starts.size());
     arrow::ArrayVector chunks;
     chunks.reserve(starts.size());
     for (size_t g = 0; g < starts.size(); ++g) {
       const auto &key = rows[starts[g]];
-      pins[g].emplace(pool.try_acquire_buffer(buffer_id(key)));
-      const auto *data = pins[g]->borrowed_data();
+      pins.push_back(pool.try_acquire_buffer(buffer_id(key)));
+      const auto *data = pins.back().borrowed_data();
       if (!data || data->length() !=
                        blocks[key.block].store->row_group_row_nums_[key.group])
         return nullptr;
@@ -742,7 +721,7 @@ TablePtr BufferPoolForwardStore::fetch(const std::vector<std::string> &columns,
 
   arrow::FieldVector fields;
   std::vector<std::unique_ptr<arrow::ArrayBuilder>> builders;
-  detail::RequestScratchArray<int, 16> column_ids(columns.size());
+  std::vector<int> column_ids(columns.size());
   fields.reserve(columns.size());
   builders.reserve(columns.size());
   for (size_t i = 0; i < columns.size(); ++i) {
@@ -841,7 +820,7 @@ std::shared_ptr<Doc> BufferPoolForwardStore::fetch_doc(
       columns[0] != GLOBAL_DOC_ID || columns[1] != USER_ID) {
     return nullptr;
   }
-  detail::RequestScratchArray<int, 16> selected(columns.size());
+  std::vector<int> selected(columns.size());
   for (size_t i = 0; i < columns.size(); ++i) {
     const int column = physic_schema_->GetFieldIndex(columns[i]);
     if (column < 0 || schema->field(i)->name() != columns[i] ||
@@ -884,58 +863,8 @@ std::shared_ptr<Doc> BufferPoolForwardStore::fetch_doc(
               continue;
             }
             if (chunk->IsNull(row)) return i >= 2;
-            switch (chunk->type_id()) {
-              case arrow::Type::BOOL:
-                value =
-                    static_cast<const arrow::BooleanArray &>(*chunk).Value(row);
-                break;
-              case arrow::Type::INT32:
-                value =
-                    static_cast<const arrow::Int32Array &>(*chunk).Value(row);
-                break;
-              case arrow::Type::INT64:
-                value =
-                    static_cast<const arrow::Int64Array &>(*chunk).Value(row);
-                break;
-              case arrow::Type::UINT32:
-                value =
-                    static_cast<const arrow::UInt32Array &>(*chunk).Value(row);
-                break;
-              case arrow::Type::UINT64:
-                value =
-                    static_cast<const arrow::UInt64Array &>(*chunk).Value(row);
-                break;
-              case arrow::Type::FLOAT:
-                value =
-                    static_cast<const arrow::FloatArray &>(*chunk).Value(row);
-                break;
-              case arrow::Type::DOUBLE:
-                value =
-                    static_cast<const arrow::DoubleArray &>(*chunk).Value(row);
-                break;
-              case arrow::Type::STRING:
-              case arrow::Type::BINARY: {
-                const auto bytes =
-                    static_cast<const arrow::BinaryArray &>(*chunk).GetView(
-                        row);
-                if (bytes.size() <= sizeof(scratch)) {
-                  if (!bytes.empty())
-                    std::memcpy(scratch, bytes.data(), bytes.size());
-                  value = std::string_view(scratch, bytes.size());
-                } else {
-                  // Large values are copied while pinned, outside the lock.
-                  value = std::string(bytes);
-                }
-                break;
-              }
-              case arrow::Type::LIST:
-                return ReadListDocField(
-                    static_cast<const arrow::ListArray &>(*chunk), row,
-                    columns[i], *doc);
-              default:
-                return false;
-            }
-            return true;
+            return ReadDocFieldValue(*chunk, row, scratch, sizeof(scratch),
+                                     columns[i], *doc, value);
           }
           return false;
         },

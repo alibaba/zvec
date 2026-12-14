@@ -87,33 +87,17 @@ struct ParquetBufferID {
   uint64_t generation{0};
 
   ParquetBufferID() = default;
-  ParquetBufferID(const ParquetBufferID &other) noexcept
-      : column(other.column),
-        row_group(other.row_group),
-        file_id(other.file_id),
-        device_id(other.device_id),
-        mtime(other.mtime),
-        generation(other.generation),
-        source_(other.identity().source_) {}
-  ParquetBufferID(ParquetBufferID &&) = default;
-  ParquetBufferID &operator=(const ParquetBufferID &other) noexcept {
-    if (this != &other) *this = ParquetBufferID(other);
-    return *this;
-  }
-  ParquetBufferID &operator=(ParquetBufferID &&) = default;
   ParquetBufferID(const std::string &filename,
                   const std::shared_ptr<arrow::io::RandomAccessFile> &file,
                   int column, int row_group,
                   const std::shared_ptr<parquet::FileMetaData> &metadata = {});
 
   std::string_view filename() const noexcept {
-    const auto &source = identity().source_;
-    return source ? std::string_view(source->filename) : std::string_view("");
+    return source_ ? std::string_view(source_->filename) : std::string_view("");
   }
 
   std::shared_ptr<arrow::io::RandomAccessFile> opened_file() const noexcept {
-    const auto &source = identity().source_;
-    return source ? source->file.lock() : nullptr;
+    return source_ ? source_->file.lock() : nullptr;
   }
 
   arrow::Result<std::unique_ptr<parquet::arrow::FileReader>> open_reader()
@@ -122,27 +106,6 @@ struct ParquetBufferID {
   const std::string to_string() const;
 
  private:
-  friend class ParquetBufferPool;
-
-  const ParquetBufferID &identity() const noexcept {
-    return borrowed_identity_ ? *borrowed_identity_ : *this;
-  }
-
-  // Only the synchronous pool callback can create a borrowed lookup key.
-  // Any copy (including insertion into the cache) materializes ownership.
-  static ParquetBufferID borrowed(const ParquetBufferID &source, int column,
-                                  int row_group) noexcept {
-    ParquetBufferID key;
-    key.column = column;
-    key.row_group = row_group;
-    key.file_id = source.file_id;
-    key.device_id = source.device_id;
-    key.mtime = source.mtime;
-    key.generation = source.generation;
-    key.borrowed_identity_ = &source.identity();
-    return key;
-  }
-
   // Cache entries share the open identity without keeping the file or its
   // footer alive. Neither pointer participates in hashing or equality.
   struct Source {
@@ -151,7 +114,6 @@ struct ParquetBufferID {
     std::weak_ptr<parquet::FileMetaData> metadata;
   };
   std::shared_ptr<const Source> source_;
-  const ParquetBufferID *borrowed_identity_{nullptr};
 };
 
 struct ParquetFileContext {
@@ -294,7 +256,9 @@ class ParquetBufferPool {
   template <typename Read>
   bool read_owned_column(const ParquetFileContext &context, int column,
                          int row_group, Read &&read, int64_t row = -1) {
-    auto key = ParquetBufferID::borrowed(context.buffer_id, column, row_group);
+    auto key = context.buffer_id;
+    key.column = column;
+    key.row_group = row_group;
     if (row >= 0) {
       auto copied = cache_for(key).read_if_cached(
           key,
@@ -302,12 +266,10 @@ class ParquetBufferPool {
               -> std::optional<bool> {
             if (!payload.arrow || !small_owned_row(*payload.arrow, row))
               return std::nullopt;
-            return std::forward<Read>(read)(*payload.arrow);
+            return read(*payload.arrow);
           });
       if (copied) return *copied;
     }
-    // A borrowed key never enters a movable handle. The context outlives
-    // both the synchronous callback and its pin, including on exceptions.
     arrow::Status error;
     auto data = acquire(key, &error);
     if (!data) {
@@ -315,10 +277,10 @@ class ParquetBufferPool {
       // An admission miss has no pin to release. Keep the owned column
       // alive only until the caller has copied the selected values.
       auto owned = read_uncached(key);
-      return owned.ok() && std::forward<Read>(read)(**owned);
+      return owned.ok() && read(**owned);
     }
     auto unpin = ailego::ScopeGuard::Make([&] { release(key); });
-    return std::forward<Read>(read)(*data);
+    return read(*data);
   }
 
   static ParquetBufferPool &get_instance() {

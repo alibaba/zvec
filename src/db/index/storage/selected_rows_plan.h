@@ -16,13 +16,11 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <utility>
 #include <vector>
 #include <arrow/array.h>
 #include <arrow/chunked_array.h>
 #include <arrow/status.h>
-#include "request_scratch.h"
 
 namespace zvec::detail {
 
@@ -42,25 +40,20 @@ class SelectedRowsPlan {
   arrow::Status prepare(const arrow::ChunkedArray &column) {
     bool matches =
         ready_ &&
-        offset_count_ == static_cast<size_t>(column.num_chunks()) + 1 &&
-        (*offsets_)[offset_count_ - 1] == column.length();
+        offsets_.size() == static_cast<size_t>(column.num_chunks()) + 1 &&
+        offsets_.back() == column.length();
     for (int i = 0; matches && i < column.num_chunks(); ++i) {
-      matches =
-          (*offsets_)[i + 1] - (*offsets_)[i] == column.chunk(i)->length();
+      matches = offsets_[i + 1] - offsets_[i] == column.chunk(i)->length();
     }
     if (matches) return arrow::Status::OK();
 
     ready_ = false;
-    offset_count_ = static_cast<size_t>(column.num_chunks()) + 1;
-    if (!offsets_ || offsets_->size() < offset_count_)
-      offsets_.emplace(offset_count_);
-    auto &offsets = *offsets_;
-    offsets[0] = 0;
+    offsets_.resize(static_cast<size_t>(column.num_chunks()) + 1);
+    offsets_[0] = 0;
     for (int i = 0; i < column.num_chunks(); ++i) {
-      offsets[i + 1] = offsets[i] + column.chunk(i)->length();
+      offsets_[i + 1] = offsets_[i] + column.chunk(i)->length();
     }
-    if (column.num_chunks() != 1 && !positions_)
-      positions_.emplace(rows_.size());
+    if (column.num_chunks() != 1) positions_.resize(rows_.size());
     size_t position = 0;
     for (const auto &row : rows_) {
       if (row.second >= static_cast<uint64_t>(column.length())) {
@@ -69,10 +62,9 @@ class SelectedRowsPlan {
       if (column.num_chunks() != 1) {
         const int64_t index = static_cast<int64_t>(row.second);
         const int chunk =
-            std::upper_bound(offsets.begin(), offsets.begin() + offset_count_,
-                             index) -
-            offsets.begin() - 1;
-        (*positions_)[position++] = {chunk, index - offsets[chunk]};
+            std::upper_bound(offsets_.begin(), offsets_.end(), index) -
+            offsets_.begin() - 1;
+        positions_[position++] = {chunk, index - offsets_[chunk]};
       }
     }
     ready_ = true;
@@ -94,7 +86,7 @@ class SelectedRowsPlan {
     } else {
       int last_chunk = -1;
       const ArrayType *array = nullptr;
-      for (const auto &position : *positions_) {
+      for (const auto &position : positions_) {
         if (position.chunk != last_chunk) {
           array = static_cast<const ArrayType *>(
               column.chunk(position.chunk).get());
@@ -113,9 +105,8 @@ class SelectedRowsPlan {
   };
 
   const Rows &rows_;
-  std::optional<RequestScratchArray<int64_t, 8>> offsets_;
-  std::optional<RequestScratchArray<Position, 64>> positions_;
-  size_t offset_count_{0};
+  std::vector<int64_t> offsets_;
+  std::vector<Position> positions_;
   bool ready_ = false;
 };
 
