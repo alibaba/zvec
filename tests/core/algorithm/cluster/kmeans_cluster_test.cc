@@ -385,6 +385,38 @@ class CosineBatchTest : public testing::Test {
   }
 };
 
+TEST_F(CosineBatchTest, KeepsCentroidLayoutAndRoutingFeatureSize) {
+  struct OriginalCentroid {
+    std::string buffer;
+    double score;
+    size_t follows;
+    std::vector<const void *> similars;
+    std::vector<IndexCluster::Centroid> subitems;
+  };
+  static_assert(sizeof(OriginalCentroid) == sizeof(IndexCluster::Centroid));
+  static_assert(alignof(OriginalCentroid) == alignof(IndexCluster::Centroid));
+
+  EXPECT_EQ(meta.element_size(), centers[0].buffer().size());
+  train(centers, {x, nx, x});
+  ASSERT_EQ(1u, centers.size());
+  const auto &cent = centers[0];
+  EXPECT_TRUE(cent.is_matched(meta));
+  EXPECT_EQ(meta.element_size(), cent.size());
+  EXPECT_EQ(0, std::memcmp(cent.feature(), x, sizeof(x)));
+  EXPECT_EQ(2u, cent.cosine_sum_size());
+  IndexBundle::Pointer bundle;
+  ASSERT_EQ(0, IndexCluster::Serialize(meta, centers, &bundle));
+  const auto features = bundle->get("IndexCluster.Centroids.Features");
+  ASSERT_EQ(sizeof(x), features.size());
+  EXPECT_EQ(0, std::memcmp(features.buffer(), x, sizeof(x)));
+
+  auto copy = cent;
+  EXPECT_EQ(3u, copy.mutable_vector<float>()->size());
+  EXPECT_EQ(meta.element_size(), copy.buffer().size());
+  EXPECT_EQ(0u, copy.cosine_sum_size());
+  EXPECT_EQ(2u, cent.cosine_sum_size());
+}
+
 TEST_F(CosineBatchTest, KeepsIndependentHistoriesWithIdenticalDirections) {
   auto other = centers;
   train(centers, {x, x, x});

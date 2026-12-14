@@ -57,7 +57,7 @@ static inline bool GatherSubitemsCount(const ItemCentroidFormat *format,
 }
 
 // Optional records in preorder: uint64_t centroid ordinal followed by one
-// double per coordinate. Leave Features and Indexes unchanged for old readers.
+// double per coordinate. The Features and Indexes layouts stay unchanged.
 static int RestoreCosineSums(
     const IndexMeta &meta, const ailego::BlobWrap &blob,
     const std::vector<IndexCluster::Centroid *> &items) {
@@ -84,7 +84,7 @@ static int RestoreCosineSums(
     for (double value : sum) {
       if (!std::isfinite(value)) return IndexError_InvalidFormat;
     }
-    items[ordinal]->set_cosine_sum(std::move(sum));
+    if (!items[ordinal]->set_cosine_sum(sum)) return IndexError_InvalidFormat;
   }
   return 0;
 }

@@ -281,7 +281,7 @@ static inline std::shared_ptr<VectorMeanArray> NewVectorMeanArray(
           meta.dimension());
 
       for (const auto &it : cents) {
-        if (cosine && !it.cosine_sum().empty()) {
+        if (cosine && it.cosine_sum_size()) {
           ptr->emplace(it.cosine_sum(), it.follows());
           continue;
         }
@@ -297,7 +297,7 @@ static inline std::shared_ptr<VectorMeanArray> NewVectorMeanArray(
               meta.dimension());
 
       for (const auto &it : cents) {
-        if (cosine && !it.cosine_sum().empty()) {
+        if (cosine && it.cosine_sum_size()) {
           ptr->emplace(it.cosine_sum(), it.follows());
           continue;
         }
@@ -426,7 +426,7 @@ static void UpdateCosineCentroid(VectorMean &accum, bool batch,
   const bool finite =
       WriteCosineDirection<T>(mean.sums(), centroid->mutable_buffer());
   if (finite && batch && centroid->follows()) {
-    centroid->set_cosine_sum(mean.take_sums());
+    centroid->set_cosine_sum(mean.sums());
   }
 }
 
@@ -563,7 +563,7 @@ int KmeansCluster::cluster(IndexThreads::Pointer threads,
       // Legacy checkpoints store arithmetic means. Capture their magnitude
       // above, then route the first assignment using only their direction.
       if (cosine_ && max_iterations_ && cent.follows() &&
-          cent.cosine_sum().empty()) {
+          !cent.cosine_sum_size()) {
         auto &prior = batch_means_->at(i);
         if (meta_.data_type() == IndexMeta::DT_FP32) {
           UpdateCosineCentroid<float>(prior, false, &cent);
@@ -735,8 +735,8 @@ int KmeansCluster::build_seeker(const IndexCluster::CentroidList &cents) {
 
 bool KmeansCluster::check_centroids(const IndexCluster::CentroidList &cents) {
   for (const auto &it : cents) {
-    if (batch_ && cosine_ && !it.cosine_sum().empty() &&
-        it.cosine_sum().size() != mean_meta_.dimension()) {
+    if (batch_ && cosine_ && it.cosine_sum_size() &&
+        it.cosine_sum_size() != mean_meta_.dimension()) {
       return false;
     }
     if (it.size() != meta_.element_size()) {
