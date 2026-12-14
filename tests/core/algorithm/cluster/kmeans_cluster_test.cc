@@ -16,6 +16,7 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <type_traits>
 #include <gtest/gtest.h>
 #include <zvec/ailego/container/params.h>
 #include "cluster/cluster_params.h"
@@ -151,6 +152,10 @@ void CheckCosineRouting(IndexMeta::DataType type, const char *name) {
   EXPECT_EQ(1u, cents[1].follows());
   for (const auto &cent : cents) {
     const T *v = static_cast<const T *>(cent.feature());
+    const auto view = cent.vector<T>();
+    ASSERT_EQ(kDim, view.size());
+    EXPECT_EQ(v, view.data());
+    EXPECT_EQ(meta.element_size(), cent.buffer().size());
     EXPECT_NEAR(1.f, std::hypot(float(v[0]), float(v[1])), 1e-3);
     float norm;
     std::memcpy(&norm, v + 2, sizeof(norm));
@@ -402,6 +407,15 @@ TEST_F(CosineBatchTest, KeepsCentroidLayoutAndRoutingFeatureSize) {
   const auto &cent = centers[0];
   EXPECT_TRUE(cent.is_matched(meta));
   EXPECT_EQ(meta.element_size(), cent.size());
+  EXPECT_EQ(cent.size(), cent.buffer().size());
+  EXPECT_EQ(cent.feature(), cent.buffer().data());
+  auto view = cent.vector<float>();
+  static_assert(std::is_same_v<decltype(view.data()), const float *>);
+  ASSERT_EQ(3u, view.size());
+  EXPECT_EQ(view.size(), view.capacity());
+  EXPECT_EQ(cent.feature(), view.data());
+  EXPECT_FLOAT_EQ(1.f, view.back());
+  EXPECT_EQ(view.end(), view.begin() + 3);
   EXPECT_EQ(0, std::memcmp(cent.feature(), x, sizeof(x)));
   EXPECT_EQ(2u, cent.cosine_sum_size());
   IndexBundle::Pointer bundle;
@@ -415,6 +429,12 @@ TEST_F(CosineBatchTest, KeepsCentroidLayoutAndRoutingFeatureSize) {
   EXPECT_EQ(meta.element_size(), copy.buffer().size());
   EXPECT_EQ(0u, copy.cosine_sum_size());
   EXPECT_EQ(2u, cent.cosine_sum_size());
+  copy = cent;
+  copy.set_feature(cent.vector<float>());
+  EXPECT_EQ(0u, copy.cosine_sum_size());
+  EXPECT_EQ(cent.buffer(), copy.buffer());
+  copy.set_feature(copy.vector<float>());
+  EXPECT_EQ(cent.buffer(), copy.buffer());
 }
 
 TEST_F(CosineBatchTest, KeepsIndependentHistoriesWithIdenticalDirections) {

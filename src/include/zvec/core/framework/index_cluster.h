@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <string_view>
 #include <zvec/ailego/container/params.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/ailego/parallel/thread_pool.h>
@@ -79,9 +80,9 @@ struct IndexCluster : public IndexModule {
     }
 
     //! Set feature of centroid
-    template <typename T>
-    void set_feature(const ailego::NumericalVector<T> &feat) {
-      buffer_.assign(feat);
+    template <typename T, typename Base>
+    void set_feature(const ailego::NumericalVector<T, Base> &feat) {
+      buffer_.assign(static_cast<const Base &>(feat));
     }
 
     //! Set feature of centroid
@@ -169,10 +170,9 @@ struct IndexCluster : public IndexModule {
       return &buffer_;
     }
 
-    //! Retrieve the complete training record. Use feature() and size() for
-    //! routing.
-    const std::string &buffer() const {
-      return buffer_;
+    //! Read-only feature view, valid until the centroid is modified.
+    std::string_view buffer() const & {
+      return {buffer_.data(), size()};
     }
 
     //! Retrieve feature vector
@@ -182,10 +182,10 @@ struct IndexCluster : public IndexModule {
       return static_cast<ailego::NumericalVector<T> *>(&buffer_);
     }
 
-    //! View the complete record, including any batch training data.
+    //! View only the feature, excluding any batch training data.
     template <typename T>
-    const ailego::NumericalVector<T> &vector() const {
-      return static_cast<const ailego::NumericalVector<T> &>(buffer_);
+    ailego::NumericalVector<T, std::string_view> vector() const & {
+      return buffer();
     }
 
     //! Retrieve feature pointer

@@ -17,6 +17,8 @@
 #include <initializer_list>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <zvec/ailego/utility/type_helper.h>
 
 namespace zvec {
@@ -80,7 +82,10 @@ template <typename T, typename TBase = std::string,
               typename std::enable_if<IsTriviallyCopyable<T>::value>::type>
 class NumericalVector : public TBase {
  public:
-  typedef typename std::remove_cv<T>::type ValueType;
+  // A view is read-only even if the caller stores it in a non-const local.
+  using ValueType =
+      std::conditional_t<std::is_same_v<TBase, std::string_view>,
+                         const std::remove_cv_t<T>, std::remove_cv_t<T>>;
   typedef ValueType *iterator;
   typedef const ValueType *const_iterator;
 
@@ -202,12 +207,12 @@ class NumericalVector : public TBase {
 
   //! Access last element
   ValueType &back() {
-    return *(this->rbegin());
+    return (*this)[size() - 1];
   }
 
   //! Access last element
   const ValueType &back() const {
-    return *(this->rbegin());
+    return (*this)[size() - 1];
   }
 
   //! Retrieve iterator to beginning
@@ -222,7 +227,11 @@ class NumericalVector : public TBase {
 
   //! Retrieve size of allocated storage
   size_t capacity() const {
-    return (TBase::capacity() / sizeof(ValueType));
+    if constexpr (std::is_same_v<TBase, std::string_view>) {
+      return size();
+    } else {
+      return TBase::capacity() / sizeof(ValueType);
+    }
   }
 
   //! Clear the vector
@@ -232,7 +241,7 @@ class NumericalVector : public TBase {
 
   //! Retrieve pointer of data
   ValueType *data() {
-    return reinterpret_cast<ValueType *>(&(TBase::operator[](0)));
+    return reinterpret_cast<ValueType *>(TBase::data());
   }
 
   //! Retrieve pointer of data
