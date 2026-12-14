@@ -17,7 +17,6 @@
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <type_traits>
 #include <zvec/db/status.h>
 #include <zvec/export.h>
 
@@ -39,8 +38,17 @@ class ZVEC_API GlobalConfig {
   /// published header no longer reaches into the engine's ailego layer.  The
   /// semantics are the ones that base provided: a thread-safe C++11 function
   /// local static, and a non-copyable, non-movable type.
-  static GlobalConfig &Instance() noexcept(
-      std::is_nothrow_constructible<GlobalConfig>::value) {
+  ///
+  /// Deliberately not spelled `noexcept(std::is_nothrow_constructible<
+  /// GlobalConfig>::value)` as the CRTP base did.  In a base class the trait
+  /// names a template parameter, so it stays dependent and is instantiated at
+  /// the call site, where the derived class is complete.  Here it would name
+  /// GlobalConfig itself and be instantiated while GlobalConfig is still
+  /// incomplete, which GCC 10 rejects ("template argument must be a complete
+  /// class"); clang, MSVC and GCC 13 accept it.  Nothing is lost by dropping
+  /// it: ConfigData's constructor is not noexcept, so the trait already
+  /// evaluated to false and this function was already potentially-throwing.
+  static GlobalConfig &Instance() {
     static GlobalConfig instance;
     return instance;
   }
