@@ -614,7 +614,7 @@ int FlatStreamer<BATCH_SIZE>::search_external(
       for (size_t i = 0; i < size; ++i) {
         const auto id = scratch->vector_keys[i];
         const auto distance = scratch->distances[i];
-        heap->emplace(id, distance);
+        heap->emplace(id, distance, kInvalidNodeId);
       }
       return 0;
     };

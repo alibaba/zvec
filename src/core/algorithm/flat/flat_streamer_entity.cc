@@ -71,7 +71,7 @@ void MergeBatchTopK(turbo::BatchTopK *topk, IndexDocumentHeap *heap) {
   topk->finish();
   for (size_t i = 0; i < topk->size(); ++i) {
     const auto candidate = topk->result(i);
-    heap->emplace(candidate.id, candidate.score);
+    heap->emplace(candidate.id, candidate.score, kInvalidNodeId);
   }
 }
 }  // namespace
@@ -143,9 +143,17 @@ int FlatContiguousStreamerEntity::evaluate_distances(
     }
     if (use_topk) {
       topk.push_block(distances.data(), vector_keys.data(), vector_ptrs.size());
+    } else if (p_keys) {
+      for (size_t i = 0; i < vector_ptrs.size(); ++i) {
+        heap->emplace(vector_keys[i], distances[i], kInvalidNodeId);
+      }
     } else {
       for (size_t i = 0; i < vector_ptrs.size(); ++i) {
-        heap->emplace(vector_keys[i], distances[i]);
+        const auto pos = static_cast<node_id_t>(vector_keys[i]);
+        const uint64_t key = storage.position_to_key.empty()
+                                 ? pos
+                                 : storage.position_to_key[pos];
+        heap->emplace(key, distances[i], pos);
       }
     }
     vector_ptrs.clear();
@@ -195,11 +203,25 @@ int FlatContiguousStreamerEntity::evaluate_distances(
         }
         continue;
       }
-      append(vector_key, vector);
+      append(position, vector);
     }
   }
   evaluate_batch();
-  if (use_topk) MergeBatchTopK(&topk, heap);
+  if (use_topk) {
+    if (p_keys) {
+      MergeBatchTopK(&topk, heap);
+    } else {
+      topk.finish();
+      for (size_t i = 0; i < topk.size(); ++i) {
+        const auto candidate = topk.result(i);
+        const auto pos = static_cast<node_id_t>(candidate.id);
+        const uint64_t key = storage.position_to_key.empty()
+                                 ? pos
+                                 : storage.position_to_key[pos];
+        heap->emplace(key, candidate.score, pos);
+      }
+    }
+  }
   return 0;
 }
 
@@ -775,6 +797,11 @@ int FlatStreamerEntity::search(const void *query, const IndexFilter &filter,
       LOG_ERROR("Failed to get block header");
       return hd_status;
     }
+    if (ailego_unlikely(hd.vector_count > block_vector_count())) {
+      LOG_ERROR("Invalid block vector_count=%u exceeds block_vector_count=%zu",
+                hd.vector_count, block_vector_count());
+      return IndexError_InvalidFormat;
+    }
 
     if (hd.vector_count > 0) {
       *scan_count += hd.vector_count;
@@ -865,6 +892,7 @@ int FlatStreamerEntity::search_batch_rows(
     count = 0;
   };
 
+  const bool track_positions = !use_key_info_map_;
   IndexStorage::Segment::Pointer segment;
   uint32_t segment_id = 0;
   const uint8_t *base = nullptr;
@@ -874,6 +902,10 @@ int FlatStreamerEntity::search_batch_rows(
       segment = get_segment(segment_id);
       if (!segment) return IndexError_ReadData;
       base = segment->base_data();
+    }
+    uint64_t block_base_pos = 0;
+    if (track_positions && !block_first_position(block, &block_base_pos)) {
+      return IndexError_ReadData;
     }
     const size_t offset = get_block_offset(block.block_index);
     if (offset > segment->data_size() ||
@@ -922,7 +954,7 @@ int FlatStreamerEntity::search_batch_rows(
       if (has_extra_values) {
         extra_values[count] = body + row * stride + vector_data_size;
       }
-      keys[count] = key;
+      keys[count] = track_positions ? (block_base_pos + row) : key;
       if (++count == capacity) flush();
     }
     // Stable mappings are owned by the entity's segment cache. Other rows
@@ -932,7 +964,19 @@ int FlatStreamerEntity::search_batch_rows(
     block = header.next;
   }
   flush();
-  MergeBatchTopK(&topk, heap);
+  if (track_positions) {
+    topk.finish();
+    for (size_t i = 0; i < topk.size(); ++i) {
+      const auto candidate = topk.result(i);
+      const auto pos = static_cast<node_id_t>(candidate.id);
+      uint64_t resolved_key = kInvalidKey;
+      const int key_status = get_key_by_position(pos, &resolved_key);
+      if (key_status != 0) return key_status;
+      heap->emplace(resolved_key, candidate.score, pos);
+    }
+  } else {
+    MergeBatchTopK(&topk, heap);
+  }
   return 0;
 }
 
@@ -953,7 +997,7 @@ int FlatStreamerEntity::search_by_p_keys(const void *query,
     if (status != 0) return status;
     dist_t distance = 0;
     row_major_distance(query, block.data(), 1, &distance);
-    heap->emplace(key, distance);
+    heap->emplace(key, distance, kInvalidNodeId);
   }
   return 0;
 }
@@ -991,6 +1035,11 @@ int FlatStreamerEntity::read_block_payload(
 int FlatStreamerEntity::search_block(const void *query, const BlockLocation &bl,
                                      const BlockHeader *hd, float norm_val,
                                      IndexDocumentHeap *heap) const {
+  if (ailego_unlikely(hd->vector_count > block_vector_count())) {
+    return IndexError_InvalidFormat;
+  }
+  uint64_t block_base_pos = 0;
+  if (!block_first_position(bl, &block_base_pos)) return IndexError_ReadData;
   std::vector<float> distances(block_vector_count());
   IndexStorage::MemoryBlock vecs_block, keys_block;
   const int status = read_block_payload(bl, vecs_block, keys_block);
@@ -1000,7 +1049,8 @@ int FlatStreamerEntity::search_block(const void *query, const BlockLocation &bl,
   row_major_distance(query, vecs, hd->vector_count, distances.data());
   for (size_t k = 0; k < hd->vector_count; ++k) {
     if (keys[k] != kInvalidKey) {
-      heap->emplace(keys[k], distances[k] * norm_val);
+      heap->emplace(keys[k], distances[k] * norm_val,
+                    static_cast<node_id_t>(block_base_pos + k));
     }
   }
   return 0;
@@ -1013,6 +1063,11 @@ int FlatStreamerEntity::search_block(const void *query, const BlockLocation &bl,
                                      const DeletionMap *deletion_map,
                                      IndexDocumentHeap *heap,
                                      IndexContext::Stats *context_stats) const {
+  if (ailego_unlikely(hd->vector_count > block_vector_count())) {
+    return IndexError_InvalidFormat;
+  }
+  uint64_t block_base_pos = 0;
+  if (!block_first_position(bl, &block_base_pos)) return IndexError_ReadData;
   std::vector<float> distances(block_vector_count());
 
   IndexStorage::MemoryBlock vecs_block, keys_block;
@@ -1051,7 +1106,8 @@ int FlatStreamerEntity::search_block(const void *query, const BlockLocation &bl,
   }
   for (size_t k = 0; k < hd->vector_count; ++k) {
     if (keeps.test(k)) {
-      heap->emplace(keys[k], distances[k] * norm_val);
+      heap->emplace(keys[k], distances[k] * norm_val,
+                    static_cast<node_id_t>(block_base_pos + k));
     } else {
       ++(*context_stats->mutable_filtered_count());
     }
@@ -2077,7 +2133,11 @@ int FlatStreamerEntity::load_linear_meta(IndexStorage::Pointer storage) {
   if (segment->read(0, data_block, segment->data_size()) !=
       segment->data_size()) {
     LOG_ERROR("Failed to read storage, size=%zu", segment->data_size());
-    return IndexError_InvalidFormat;
+    return segment->read_error();
+  }
+  if (!data_block.data()) {
+    LOG_ERROR("Failed to read storage, size=%zu", segment->data_size());
+    return IndexError_ReadData;
   }
   auto *mt = reinterpret_cast<const decltype(meta_) *>(data_block.data());
   if (mt->header.reserved_[0] != meta_.header.reserved_[0]) {
@@ -2316,6 +2376,18 @@ uint64_t FlatStreamerEntity::position_for_location(
   return segment_first_id_[location.segment_id] +
          (location.offset / linear_block_size()) * block_vector_count() +
          (location.offset % linear_block_size()) / stored_vector_size();
+}
+
+bool FlatStreamerEntity::block_first_position(const BlockLocation &block,
+                                              uint64_t *pos) const {
+  if (!pos) return false;
+  std::lock_guard<std::mutex> lock(segments_mutex_);
+  if (block.segment_id == 0 || block.segment_id >= segment_first_id_.size()) {
+    return false;
+  }
+  *pos = segment_first_id_[block.segment_id] +
+         uint64_t{block.block_index} * block_vector_count();
+  return true;
 }
 
 void FlatStreamerEntity::copy_key_positions(

@@ -674,6 +674,7 @@ class FlatStreamerEntity {
                        uint32_t *slot = nullptr) const;
   int resolve_key_locked(uint64_t key, VectorLocation *location) const;
   uint64_t position_for_location(const VectorLocation &location) const;
+  bool block_first_position(const BlockLocation &block, uint64_t *pos) const;
 
   //! Load index from storage
   int load_storage(IndexStorage::Pointer storage);

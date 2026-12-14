@@ -519,7 +519,12 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
       const size_t size = std::min(size_t{actual_read_size_},
                                    features_segment_->data_size() - offset);
       IndexStorage::MemoryBlock data;
-      if (features_segment_->read(offset, data, size) != size || !data.data()) {
+      if (features_segment_->read(offset, data, size) != size) {
+        LOG_ERROR("Failed to read data (%zu bytes) from features segment",
+                  size);
+        return features_segment_->read_error();
+      }
+      if (!data.data()) {
         LOG_ERROR("Failed to read data (%zu bytes) from features segment",
                   size);
         return IndexError_ReadData;
@@ -607,7 +612,12 @@ class FlatSearcherContext : public FlatQueryContext<IndexDocumentHeap> {
       const size_t size = std::min(size_t{actual_read_size_},
                                    features_segment_->data_size() - offset);
       IndexStorage::MemoryBlock data;
-      if (features_segment_->read(offset, data, size) != size || !data.data()) {
+      if (features_segment_->read(offset, data, size) != size) {
+        LOG_ERROR("Failed to read data (%zu bytes) from features segment",
+                  size);
+        return features_segment_->read_error();
+      }
+      if (!data.data()) {
         LOG_ERROR("Failed to read data (%zu bytes) from features segment",
                   size);
         return IndexError_ReadData;
@@ -853,7 +863,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_column_nofilter(
     if (features_segment_->read(read_offset, data, chunk_size) != chunk_size) {
       LOG_ERROR("Failed to read data (%zu bytes) from features segment",
                 chunk_size);
-      return IndexError_ReadData;
+      return features_segment_->read_error();
     }
 
     const size_t aligned_size = chunk_size / block_size * block_size;
@@ -896,7 +906,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_column_filter(
     if (features_segment_->read(read_offset, data, chunk_size) != chunk_size) {
       LOG_ERROR("Failed to read data (%zu bytes) from features segment",
                 chunk_size);
-      return IndexError_ReadData;
+      return features_segment_->read_error();
     }
 
     const size_t aligned_size = chunk_size / block_size * block_size;
@@ -951,7 +961,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_row_nofilter(
     if (features_segment_->read(read_offset, data, chunk_size) != chunk_size) {
       LOG_ERROR("Failed to read data (%zu bytes) from features segment",
                 chunk_size);
-      return IndexError_ReadData;
+      return features_segment_->read_error();
     }
 
     this->enqueue_row_chunk(data.data(), chunk_size, query, qmeta,
@@ -977,7 +987,7 @@ int FlatSearcherContext<BATCH_SIZE>::search_row_filter(
     if (features_segment_->read(read_offset, data, chunk_size) != chunk_size) {
       LOG_ERROR("Failed to read data (%zu bytes) from features segment",
                 chunk_size);
-      return IndexError_ReadData;
+      return features_segment_->read_error();
     }
 
     for (size_t offset = 0; offset < chunk_size; offset += feature_size_) {
@@ -1019,7 +1029,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_column_nofilter(
     if (features_segment_->read(read_offset, data, chunk_size) != chunk_size) {
       LOG_ERROR("Failed to read data (%zu bytes) from features segment",
                 chunk_size);
-      return IndexError_ReadData;
+      return features_segment_->read_error();
     }
 
     const size_t aligned_size = chunk_size / block_size * block_size;
@@ -1063,7 +1073,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_column_filter(
     if (features_segment_->read(read_offset, data, chunk_size) != chunk_size) {
       LOG_ERROR("Failed to read data (%zu bytes) from features segment",
                 chunk_size);
-      return IndexError_ReadData;
+      return features_segment_->read_error();
     }
 
     const size_t aligned_size = chunk_size / block_size * block_size;
@@ -1121,7 +1131,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_row_nofilter(
     if (features_segment_->read(read_offset, data, chunk_size) != chunk_size) {
       LOG_ERROR("Failed to read data (%zu bytes) from features segment",
                 chunk_size);
-      return IndexError_ReadData;
+      return features_segment_->read_error();
     }
 
     for (size_t offset = 0; offset < chunk_size; offset += feature_size_) {
@@ -1158,7 +1168,7 @@ int FlatSearcherContext<BATCH_SIZE>::batch_search_row_filter(
     if (features_segment_->read(read_offset, data, chunk_size) != chunk_size) {
       LOG_ERROR("Failed to read data (%zu bytes) from features segment",
                 chunk_size);
-      return IndexError_ReadData;
+      return features_segment_->read_error();
     }
 
     for (size_t offset = 0; offset < chunk_size; offset += feature_size_) {

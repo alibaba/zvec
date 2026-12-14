@@ -112,13 +112,18 @@ class FlatStreamerContext : public FlatQueryContext<IndexDocumentList> {
     for (auto hit = hits.begin(); hit != end; ++hit) {
       const auto key = hit->key();
       const auto score = hit->score();
+      const auto position = hit->index();
+      const auto out_index = static_cast<node_id_t>(key);
       if (fetch_vector_ && !owner_->use_external_vector()) {
         IndexStorage::MemoryBlock block;
-        const int ret = owner_->entity().get_vector_by_key(key, block);
+        const int ret = position != kInvalidNodeId
+                            ? owner_->entity().get_vector_for_live_position(
+                                  position, key, block)
+                            : owner_->entity().get_vector_by_key(key, block);
         if (ret != 0) return ret;
-        docs.emplace_back(key, score, key, std::move(block));
+        docs.emplace_back(key, score, out_index, std::move(block));
       } else {
-        docs.emplace_back(key, score, key);
+        docs.emplace_back(key, score, out_index);
       }
     }
     results_[idx].swap(docs);
