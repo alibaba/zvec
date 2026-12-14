@@ -106,17 +106,21 @@ See
 (where internal helpers go, how to hide engine types, how to keep the include
 budget in check).
 
-A released package carries two shared libraries, `libzvec` and `libzvec_c_api`,
-18 headers and `libzvec.a`. That archive is *merged* from the db layer and the
-three engine components (`zvec_add_merged_static_archive` in
-`src/CMakeLists.txt`), so a static consumer resolves every zvec symbol from one
-file and only has to supply the third-party libraries. `libzvec` whole-archives
-every component and exports the engine API too, so the standalone
-`libzvec_core` / `libzvec_ailego` — and their archives — are built but never
-packaged. The invariant is that the install tree never carries an engine
-artifact whose headers are absent: an installed library that cannot be called is
-worse than no library. Both halves are asserted on every staged package, in
-`.github/cmake/sdk-smoke/CMakeLists.txt` and in the prebuilt workflow.
+The install tree carries 18 headers, the two shared libraries `libzvec` and
+`libzvec_c_api`, and `libzvec.a`. A *released* package is narrower still:
+staging drops every `lib/*.a`, because the archive is not self-contained — it
+holds zvec's own objects and expects the consumer's build to supply rocksdb,
+arrow and protobuf — so what ships is the headers and the two shared libraries.
+That archive is *merged* from the db layer and the three engine components
+(`zvec_add_merged_static_archive` in `src/CMakeLists.txt`), so a static consumer
+resolves every zvec symbol from one file and only has to supply the third-party
+libraries. `libzvec` whole-archives every component and exports the engine API
+too, so the standalone `libzvec_core` / `libzvec_ailego` — and their archives —
+are built but never packaged. The invariant is that the install tree never
+carries an engine artifact whose headers are absent: an installed library that
+cannot be called is worse than no library. Both halves are asserted on every
+staged package, in `.github/cmake/sdk-smoke/CMakeLists.txt` and in the prebuilt
+workflow.
 
 The rules are enforced by `scripts/check_public_headers.py`, which runs in
 pre-commit and in the Lint workflow:
@@ -144,7 +148,11 @@ protobuf, so it links with an exported-symbol whitelist rather than exporting
 everything. `src/exported_symbols_zvec.{txt,lds}` is *generated* from the
 published headers -- it is the list of names a consumer can actually write --
 and is what keeps engine internals such as `zvec::sqlengine` out of the ABI
-surface (measured 10784 -> 2602 exports on macOS/arm64).
+surface. The counts live where a change updates them, not in prose here: the
+generator prints the header set, entity prefixes and patterns it derived and
+stamps them into the file header, `check_public_headers.py --verbose` prints
+how many headers it scanned and installed, and the prebuilt workflow asserts
+the shipped binary's export total against a budget.
 
 The pre-commit hook and the Lint workflow check it for drift. After changing a
 published header, regenerate it and commit the diff:
@@ -160,10 +168,11 @@ so a declaration a public header only makes under a platform macro would make th
 list depend on where it was generated; those are dropped via
 `PLATFORM_SPECIFIC_INTERNALS` in the script, and a macOS regeneration is
 byte-identical to what Linux CI derives. The list is generated at the *engine*
-surface — all 106 public headers — even though the package installs 18, so
-that in-tree and `add_subdirectory` consumers can still link the engine API out
-of `libzvec`; `--surface stable` is the tighter alternative if that ever stops
-being wanted. The standalone engine libraries (`libzvec_core`, `libzvec_ailego`)
+surface — every header under `src/include` — even though the package installs
+only the stable closure, so that in-tree and `add_subdirectory` consumers can
+still link the engine API out of `libzvec`; `--surface stable` is the tighter
+alternative if that ever stops being wanted. The standalone engine libraries
+(`libzvec_core`, `libzvec_ailego`)
 keep the coarser namespace-wide `src/exported_symbols_cpp.*`, since their whole
 `zvec::core` / `zvec::ailego` surface is their API. Both lists apply to non-Debug
 configurations only, so Debug keeps full symbols for in-tree debugging and crash

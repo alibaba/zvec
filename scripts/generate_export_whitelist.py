@@ -5,10 +5,11 @@
 protobuf, so without a filter it would export the entire engine.  The existing
 ``src/exported_symbols_cpp.txt`` already hides third-party symbols, but its
 granularity is ``__ZN4zvec*`` -- the whole ``zvec`` namespace -- which measured
-**10784** exported symbols on macOS, of which only ~2600 are declared by a
-public header.  Everything else (``zvec::sqlengine``, ``zvec::fts``,
-``zvec::SegmentImpl``, ``zvec::CollectionImpl``, ``zvec::core`` internals ...)
-is implementation detail a consumer can accidentally link against.
+**10784** exported symbols on macOS when this script was written, fewer than a
+third of them declared by a public header.  Everything else
+(``zvec::sqlengine``, ``zvec::fts``, ``zvec::SegmentImpl``,
+``zvec::CollectionImpl``, ``zvec::core`` internals ...) is implementation
+detail a consumer can accidentally link against.
 
 This script derives a whitelist from *what the public headers actually
 declare* instead of a hand-maintained list:
@@ -33,10 +34,17 @@ is length prefixed, so ``_ZN4zvec3Doc*`` can only ever match members of
 ``--no-undefined-version`` rejects a version-script entry that matches no
 symbol, which a literal list hits the moment a signature changes.
 
-Measured effect on ``libzvec.dylib`` (macOS/arm64, Release):
+Snapshot of the effect when the generated list replaced the namespace-wide one
+(``libzvec.dylib``, macOS/arm64, Release):
 
     engine surface published (default)   10784 -> 2602 symbols  (-75.9%)
     stable surface only                  10784 ->  366 symbols  (-96.6%)
+
+The surface has grown since and the shipped binaries now export ~3.0k symbols
+(macOS/arm64) and ~3.1k (linux/amd64).  The live count is not restated here:
+``--write`` stamps the header set, entity prefixes and patterns it derived into
+both generated files, and ``.github/workflows/_build_prebuilt.yml`` asserts the
+export total of every shipped ``libzvec`` against a budget.
 
 Run from the repository root::
 

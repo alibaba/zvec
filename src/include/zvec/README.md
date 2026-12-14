@@ -40,11 +40,11 @@ served by them:
 `libzvec` whole-archives every component and links against a whitelist generated
 from these headers (`scripts/generate_export_whitelist.py`), so it exports what a
 consumer can name here and nothing else — no `zvec::sqlengine`, no `zvec::fts`,
-no `*Impl`. The whitelist is generated at the *engine* surface (all 106 headers)
-even though the package ships 18, so a source-tree consumer that sees the
-engine headers can still link the engine API out of `libzvec`; from a prebuilt
-package those extra exports are simply unreachable, because nothing there
-declares them.
+no `*Impl`. The whitelist is generated at the *engine* surface — every header
+under `src/include` — even though the package ships 18, so a source-tree
+consumer that sees the engine headers can still link the engine API out of
+`libzvec`; from a prebuilt package those extra exports are simply unreachable,
+because nothing there declares them.
 
 The standalone `libzvec_core` / `libzvec_ailego` are built but **never
 packaged**: `libzvec` whole-archives both and exports the same symbols, so

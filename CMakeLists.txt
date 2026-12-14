@@ -159,8 +159,8 @@ option(BUILD_CPP_EXAMPLES "Build C++ examples" OFF)
 # Every engine component is still *built*: libzvec and libzvec_c_api
 # whole-archive them, and in-tree tests, examples and subproject-integration
 # link the targets directly.  Only the install rules are gone.  A consumer that
-# wants the engine API builds zvec from source, where src/include carries all 98
-# headers and libzvec exports the engine symbols either way.
+# wants the engine API builds zvec from source, where src/include carries the
+# whole engine header set and libzvec exports the engine symbols either way.
 #
 # Publishing none of it costs nobody a capability.  src/include/zvec/README.md
 # -- which ships in the package -- states that zvec/core/**, zvec/ailego/** and
@@ -182,10 +182,13 @@ option(BUILD_CPP_EXAMPLES "Build C++ examples" OFF)
 # scripts/check_public_headers.py rule 6 fails if the stable closure ever
 # reaches zvec/core, zvec/ailego or zvec/turbo again.
 #
-# The libzvec export whitelist is still generated at the *engine* surface (98
-# headers) even though the package ships 18, so a source-tree consumer that gets
-# the engine headers from src/include can still link them out of libzvec.  See
-# scripts/generate_export_whitelist.py for the trade-off.
+# The libzvec export whitelist is still generated at the *engine* surface --
+# every header under src/include -- even though the package ships the stable
+# closure only, so a source-tree consumer that gets the engine headers from
+# src/include can still link them out of libzvec.  See
+# scripts/generate_export_whitelist.py for the trade-off.  Neither that script
+# nor scripts/check_public_headers.py has its derived counts restated here: both
+# print them, and a hardcoded total is one header merge away from being wrong.
 
 # The removed switches error out rather than being silently ignored, so a stale
 # CI command line or an old integration script fails loudly instead of producing
@@ -194,11 +197,12 @@ option(BUILD_CPP_EXAMPLES "Build C++ examples" OFF)
 if(ZVEC_INSTALL_ENGINE_HEADERS OR ZVEC_INSTALL_ENGINE_SHARED_LIBRARIES)
   message(FATAL_ERROR
       "ZVEC_INSTALL_ENGINE_HEADERS and ZVEC_INSTALL_ENGINE_SHARED_LIBRARIES were "
-      "removed: the installed package is always the stable API surface (18 "
-      "headers, libzvec and libzvec_c_api, libzvec.a). Build zvec from source if "
-      "you need the zvec/core, zvec/ailego or zvec/turbo headers -- libzvec "
-      "exports the engine API either way, so link -lzvec instead of -lzvec_core "
-      "or -lzvec_ailego.")
+      "removed: the install tree is always the stable API surface -- 18 headers, "
+      "libzvec and libzvec_c_api, plus the merged libzvec.a that prebuilt staging "
+      "drops, so a released package is the headers and those two shared "
+      "libraries. Build zvec from source if you need the zvec/core, zvec/ailego "
+      "or zvec/turbo headers -- libzvec exports the engine API either way, so "
+      "link -lzvec instead of -lzvec_core or -lzvec_ailego.")
 endif()
 
 message(STATUS "BUILD_ZVEC_SHARED:${BUILD_ZVEC_SHARED}")

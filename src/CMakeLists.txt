@@ -23,13 +23,14 @@ find_package(Threads REQUIRED)
 # =============================================================================
 # src/include is a *build* directory, not the published API surface: it also
 # holds the engine internals (zvec/core/framework/**, most of zvec/ailego/**).
-# Installing it wholesale ships 98 headers where the stable API only needs 18,
-# inviting users to depend on an unstable surface.  The stable closure is
-# therefore installed from an explicit manifest -- the whitelist approach LevelDB
-# uses, and the opposite of Arrow's ARROW_INSTALL_ALL_HEADERS -- and the engine
-# headers are not installed at all.  They were never a published capability, and
-# libzvec exports the engine API regardless, so a consumer that wants them builds
-# zvec from source and reads them straight out of this directory.
+# Installing it wholesale ships every engine header where the stable API only
+# needs 18, inviting users to depend on an unstable surface.  The stable
+# closure is therefore installed from an explicit manifest -- the whitelist
+# approach LevelDB uses, and the opposite of Arrow's ARROW_INSTALL_ALL_HEADERS
+# -- and the engine headers are not installed at all.  They were never a
+# published capability, and libzvec exports the engine API regardless, so a
+# consumer that wants them builds zvec from source and reads them straight out
+# of this directory.
 #
 # cmake/zvec_public_headers.cmake mirrors the real include graph and is kept
 # honest by scripts/check_public_headers.py (rules 6 and 7).
@@ -204,7 +205,8 @@ function(zvec_add_all_in_one_shared TARGET_NAME OUTPUT_NAME)
     #                           is their API.
     #   exported_symbols_zvec.* generated from the published headers, so libzvec
     #                           exports exactly what a consumer can name --
-    #                           measured 10784 -> 2602 symbols.  Regenerate with
+    #                           under a third of what the namespace-wide list
+    #                           would export.  Regenerate with
     #                           scripts/generate_export_whitelist.py --write.
     #
     # Note the lists are only applied to non-Debug builds: Debug keeps the full
