@@ -2,7 +2,19 @@ name: iOS Cross Build
 
 on:
   workflow_call:
+    inputs:
+      build_only:
+        description: 'Only cross-compile libraries and tests to warm caches (skip simulator tests)'
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
+    inputs:
+      build_only:
+        description: 'Only cross-compile libraries and tests to warm caches (skip simulator tests)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -67,6 +79,7 @@ jobs:
         with:
           key: ios-${{ matrix.platform }}
           max-size: 600M
+          save: ${{ inputs.build_only || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}
 
       - name: Pin CMake and Ninja
         run: |
@@ -144,7 +157,7 @@ jobs:
           cmake --build build_ios_${{ matrix.platform }} --target unittest --parallel $NPROC
 
       - name: Boot iOS Simulator
-        if: matrix.test_on_simulator
+        if: matrix.test_on_simulator && !inputs.build_only
         run: |
           if [ "$(uname -m)" != "arm64" ]; then
             echo "::error::SIMULATORARM64 tests require an arm64 macOS runner"
@@ -169,7 +182,7 @@ jobs:
           echo "Booted simulator: $DEVICE_ID"
 
       - name: Run all tests on simulator
-        if: matrix.test_on_simulator
+        if: matrix.test_on_simulator && !inputs.build_only
         run: |
           BUILD_DIR="build_ios_${{ matrix.platform }}"
           NPROC=$(sysctl -n hw.ncpu)
@@ -380,7 +393,7 @@ jobs:
           PY
 
       - name: Shutdown Simulator
-        if: matrix.test_on_simulator && always()
+        if: matrix.test_on_simulator && !inputs.build_only && always()
         run: |
           if [ -n "${DEVICE_ID:-}" ]; then
             xcrun simctl shutdown "$DEVICE_ID" || true

@@ -16,6 +16,11 @@ on:
         required: false
         type: string
         default: ''
+      build_only:
+        description: 'Only compile libraries and tests to warm caches (skip test/example execution)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -78,6 +83,7 @@ jobs:
         with:
           key: ${{ inputs.platform }}-${{ inputs.os }}-${{ inputs.compiler || 'gcc' }}
           max-size: 600M
+          save: ${{ inputs.build_only || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -137,7 +143,7 @@ jobs:
         shell: bash       
 
       - name: Check CMake subproject integration
-        if: matrix.platform == 'linux-x64'
+        if: matrix.platform == 'linux-x64' && !inputs.build_only
         run: |
           SMOKE_SOURCE="$RUNNER_TEMP/zvec-subproject-smoke"
           SMOKE_BUILD="$RUNNER_TEMP/zvec-subproject-build"
@@ -196,13 +202,13 @@ jobs:
         shell: bash
 
       - name: Run C++ Tests
-        if: matrix.platform != 'macos-x64'
+        if: matrix.platform != 'macos-x64' && !inputs.build_only
         run: |
           cd "$GITHUB_WORKSPACE/build"
           ctest --output-on-failure --parallel "$NPROC"
         shell: bash
 
-      - name: Run macOS x64 C++ compatibility tests
+      - name: Build macOS x64 C++ compatibility tests
         if: matrix.platform == 'macos-x64'
         run: |
           test "$(uname -m)" = "x86_64"
@@ -221,18 +227,25 @@ jobs:
           ')
           read -r -a targets <<< "$test_targets"
           cmake --build . --target "${targets[@]}" --parallel "$NPROC"
+        shell: bash
+
+      - name: Run macOS x64 C++ compatibility tests
+        if: matrix.platform == 'macos-x64' && !inputs.build_only
+        run: |
+          cd "$GITHUB_WORKSPACE/build"
+          test_regex='^(shared_api_test|c_api_test|diskann_.*_test)$'
           ctest --output-on-failure --no-tests=error -R "$test_regex" --parallel 1
         shell: bash
 
       - name: Run Python Tests
-        if: matrix.platform != 'macos-x64'
+        if: matrix.platform != 'macos-x64' && !inputs.build_only
         run: |
           cd "$GITHUB_WORKSPACE"
           python -m pytest python/tests/
         shell: bash
 
       - name: Run macOS x64 Python compatibility smoke test
-        if: matrix.platform == 'macos-x64'
+        if: matrix.platform == 'macos-x64' && !inputs.build_only
         run: |
           cd "$GITHUB_WORKSPACE"
           python -X faulthandler -c \
@@ -241,13 +254,13 @@ jobs:
         shell: bash
 
       - name: Run required macOS x64 DiskAnn lifecycle tests
-        if: matrix.platform == 'macos-x64'
+        if: matrix.platform == 'macos-x64' && !inputs.build_only
         run: |
           python -m pytest python/tests/test_collection_diskann.py -n 2 -v
         shell: bash
 
       - name: Diagnose macOS x64 Python native crash
-        if: failure() && matrix.platform == 'macos-x64'
+        if: failure() && matrix.platform == 'macos-x64' && !inputs.build_only
         run: |
           echo "Recent macOS crash reports:"
           find "$HOME/Library/Logs/DiagnosticReports" \
@@ -264,6 +277,7 @@ jobs:
         shell: bash
 
       - name: Run C++ Examples
+        if: ${{ !inputs.build_only }}
         run: |
           cd "$GITHUB_WORKSPACE/examples/c++"
           mkdir build && cd build
@@ -278,6 +292,7 @@ jobs:
         shell: bash
 
       - name: Run C Examples
+        if: ${{ !inputs.build_only }}
         run: |
           cd "$GITHUB_WORKSPACE/examples/c"
           mkdir build && cd build
@@ -301,7 +316,7 @@ jobs:
       # this step asserts it so a silent probe regression fails CI.
       # ------------------------------------------------------------------ #
       - name: Verify io_uring backend is active
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !inputs.build_only
         run: |
           uname -r
           python -c "
@@ -319,7 +334,7 @@ jobs:
       # re-run tests so the libaio fallback path is genuinely exercised.
       # ------------------------------------------------------------------ #
       - name: Install libaio runtime and disable io_uring
-        if: matrix.platform == 'linux-x64'
+        if: matrix.platform == 'linux-x64' && !inputs.build_only
         run: |
           sudo apt-get update -y
           # libaio1t64 on Ubuntu 24.04+ (t64 transition), libaio1 on older
@@ -338,7 +353,7 @@ jobs:
         shell: bash
 
       - name: Run DiskAnn C++ Tests (w/ libaio)
-        if: matrix.platform == 'linux-x64'
+        if: matrix.platform == 'linux-x64' && !inputs.build_only
         run: |
           cd "$GITHUB_WORKSPACE/build"
           ctest -R diskann --output-on-failure --parallel $NPROC
@@ -346,7 +361,7 @@ jobs:
         shell: bash
 
       - name: Run DiskAnn Python Tests (w/ libaio)
-        if: matrix.platform == 'linux-x64'
+        if: matrix.platform == 'linux-x64' && !inputs.build_only
         run: |
           cd "$GITHUB_WORKSPACE"
           python -m pytest python/tests/test_collection_diskann.py -v
@@ -357,7 +372,7 @@ jobs:
       # so the final synchronous pread() fallback is exercised too.
       # ------------------------------------------------------------------ #
       - name: Remove libaio (force pread fallback)
-        if: matrix.platform == 'linux-x64'
+        if: matrix.platform == 'linux-x64' && !inputs.build_only
         run: |
           sudo apt-get remove -y libaio1t64 libaio1 2>/dev/null || \
             sudo apt-get remove -y libaio1t64 || \
@@ -372,7 +387,7 @@ jobs:
         shell: bash
 
       - name: Run DiskAnn C++ Tests (w/ pread)
-        if: matrix.platform == 'linux-x64'
+        if: matrix.platform == 'linux-x64' && !inputs.build_only
         run: |
           cd "$GITHUB_WORKSPACE/build"
           ctest -R diskann --output-on-failure --parallel $NPROC

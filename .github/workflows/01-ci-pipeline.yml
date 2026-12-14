@@ -15,6 +15,7 @@ on:
       - '.github/workflows/issue-auto-assign.yml'
       - '.github/workflows/build_wheel.yml'
       - '.github/workflows/build_test_wheel.yml'
+      - '.github/workflows/cache-warmup.yml'
       - '.github/workflows/continuous_bench.yml'
       - '.github/workflows/nightly_coverage.yml'
       - '.github/workflows/07-linux-riscv-build.yml'

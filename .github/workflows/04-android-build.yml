@@ -2,6 +2,12 @@ name: Android Cross Build & Test
 
 on:
   workflow_call:
+    inputs:
+      build_only:
+        description: 'Only cross-compile libraries and tests to warm caches (skip emulator tests)'
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       api:
@@ -9,6 +15,11 @@ on:
         required: false
         default: '34'
         type: string
+      build_only:
+        description: 'Only cross-compile libraries and tests to warm caches (skip emulator tests)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -64,6 +75,7 @@ jobs:
         with:
           key: android-${{ matrix.abi }}
           max-size: 600M
+          save: ${{ inputs.build_only || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}
 
       - name: Setup Java 17
         uses: actions/setup-java@v6.2.0
@@ -77,7 +89,7 @@ jobs:
           packages: 'platform-tools'
 
       - name: Enable KVM
-        if: matrix.abi == 'x86_64'
+        if: matrix.abi == 'x86_64' && !inputs.build_only
         run: sudo chmod 666 /dev/kvm || true
 
       - name: Install NDK and Android platform
@@ -89,7 +101,7 @@ jobs:
             "platforms;android-${{ matrix.api }}"
 
       - name: Install emulator and x86_64 system image
-        if: matrix.abi == 'x86_64'
+        if: matrix.abi == 'x86_64' && !inputs.build_only
         shell: bash
         run: |
           sdkmanager --install "emulator"
@@ -198,7 +210,7 @@ jobs:
 
       # ── Step 3: start emulator ─────────────────────────────────────────
       - name: 'Step 3: Start Android emulator'
-        if: matrix.abi == 'x86_64'
+        if: matrix.abi == 'x86_64' && !inputs.build_only
         shell: bash
         run: |
           AVD_NAME="zvec_test_avd"
@@ -293,7 +305,7 @@ jobs:
 
       # ── Step 4: run unit tests on emulator ─────────────────────────────
       - name: 'Step 4: Run unit tests on emulator'
-        if: matrix.abi == 'x86_64'
+        if: matrix.abi == 'x86_64' && !inputs.build_only
         shell: bash
         env:
           BUILD_DIR: build_android_${{ matrix.abi }}
@@ -589,7 +601,7 @@ jobs:
 
       # ── Step 5: build and run examples ─────────────────────────────────
       - name: 'Step 5: Build and run examples'
-        if: matrix.abi == 'x86_64'
+        if: matrix.abi == 'x86_64' && !inputs.build_only
         shell: bash
         env:
           BUILD_DIR: build_android_${{ matrix.abi }}
@@ -655,7 +667,7 @@ jobs:
 
       # ── Cleanup ────────────────────────────────────────────────────────
       - name: Stop emulator
-        if: matrix.abi == 'x86_64' && always()
+        if: matrix.abi == 'x86_64' && !inputs.build_only && always()
         shell: bash
         run: |
           adb emu kill 2>/dev/null || true

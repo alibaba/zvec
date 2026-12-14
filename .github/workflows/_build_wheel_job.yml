@@ -22,6 +22,11 @@ on:
         required: false
         type: boolean
         default: true
+      build_only:
+        description: "Only build wheel to warm caches (skip wheel tests, artifact upload, and publish)"
+        required: false
+        type: boolean
+        default: false
     secrets:
       PYPI_API_TOKEN:
         required: false
@@ -79,6 +84,7 @@ jobs:
         with:
           key: wheel-${{ inputs.runner }}
           max-size: 600M
+          save: ${{ inputs.build_only || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}
 
       - name: Set up Python (for cibuildwheel controller)
         uses: actions/setup-python@v7
@@ -101,6 +107,10 @@ jobs:
           if [[ "$CIBW_ONLY" == *-macosx_x86_64 ]]; then
             export CIBW_TEST_COMMAND='cd {project} && python .github/scripts/macos_x64_python_smoke.py && python -m pytest python/tests/test_collection_diskann.py::test_native_platform_lifecycle -o addopts= -v'
             export CIBW_TEST_REQUIRES='numpy pytest'
+          fi
+
+          if [[ "${{ inputs.build_only }}" == "true" ]]; then
+            export CIBW_TEST_SKIP="*"
           fi
 
           if [[ "${{ runner.os }}" == "macOS" ]]; then
@@ -157,6 +167,7 @@ jobs:
           fi
 
       - name: Upload wheel artifacts
+        if: ${{ !inputs.build_only }}
         uses: actions/upload-artifact@v7
         with:
           name: wheels-${{ inputs.runner }}
@@ -165,7 +176,7 @@ jobs:
           retention-days: 7
 
       - name: Publish to PyPI
-        if: success() && inputs.publish && github.event_name == 'workflow_dispatch'
+        if: success() && inputs.publish && !inputs.build_only && github.event_name == 'workflow_dispatch'
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
@@ -175,7 +186,7 @@ jobs:
           twine upload --skip-existing --verbose wheelhouse/*.whl
 
       - name: Smoke test from PyPI
-        if: success() && inputs.publish && github.event_name == 'workflow_dispatch'
+        if: success() && inputs.publish && !inputs.build_only && github.event_name == 'workflow_dispatch'
         shell: bash
         env:
           PYPI_REPOSITORY_URL: ${{ inputs.pypi_repository_url }}

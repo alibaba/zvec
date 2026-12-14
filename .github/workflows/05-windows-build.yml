@@ -2,7 +2,19 @@ name: Windows Build
 
 on:
   workflow_call:
+    inputs:
+      build_only:
+        description: 'Only compile libraries and tests to warm caches (skip test/example/SDE execution)'
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
+    inputs:
+      build_only:
+        description: 'Only compile libraries and tests to warm caches (skip test/example/SDE execution)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -190,12 +202,12 @@ jobs:
         shell: powershell
 
       - name: Check AVX objects for load-time initializers
-        if: matrix.msvc_arch == 'x64'
+        if: matrix.msvc_arch == 'x64' && !inputs.build_only
         run: python .github/workflows/scripts/check_simd_initializers.py build
         shell: powershell
 
       - name: Check loading and search on CPUs without AVX
-        if: matrix.platform == 'windows-2022'
+        if: matrix.platform == 'windows-2022' && !inputs.build_only
         timeout-minutes: 10
         run: |
           $ProgressPreference = 'SilentlyContinue'
@@ -243,24 +255,27 @@ jobs:
         shell: powershell
 
       - name: Run C++ Tests
+        if: ${{ !inputs.build_only }}
         run: |
           cd "$env:GITHUB_WORKSPACE\build"
           ctest -C Release --output-on-failure --parallel $env:NPROC
         shell: powershell
 
       - name: Show sccache statistics after tests
-        if: always()
+        if: always() && !inputs.build_only
         continue-on-error: true
         run: sccache --show-stats
         shell: powershell
 
       - name: Run Python Tests
+        if: ${{ !inputs.build_only }}
         run: |
           cd "$env:GITHUB_WORKSPACE"
           python -m pytest python/tests/ --basetemp=./.pytest_tmp
         shell: powershell
 
       - name: Run C++ Examples
+        if: ${{ !inputs.build_only }}
         run: |
           cd "$env:GITHUB_WORKSPACE\examples\c++"
           mkdir build
@@ -323,7 +338,8 @@ jobs:
         if: >-
           success() &&
           steps.sccache_restore.outputs.cache-hit != 'true' &&
-          (github.ref == 'refs/heads/main' ||
+          (inputs.build_only ||
+           github.ref == 'refs/heads/main' ||
            github.event_name == 'workflow_dispatch' ||
            github.event_name == 'schedule' ||
            steps.sccache_restore.outputs.cache-matched-key == '')

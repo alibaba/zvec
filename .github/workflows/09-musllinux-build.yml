@@ -4,7 +4,19 @@ on:
   # Called by 01-ci-pipeline.yml alongside the other platform builds, and also
   # dispatchable on its own for debugging musl-specific problems.
   workflow_call:
+    inputs:
+      build_only:
+        description: 'Only compile libraries and tests to warm caches (skip test/example execution)'
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
+    inputs:
+      build_only:
+        description: 'Only compile libraries and tests to warm caches (skip test/example execution)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -92,6 +104,7 @@ jobs:
         shell: sh
 
       - name: Check CMake subproject integration
+        if: ${{ !inputs.build_only }}
         run: |
           SMOKE_SOURCE="$RUNNER_TEMP/zvec-subproject-smoke"
           SMOKE_BUILD="$RUNNER_TEMP/zvec-subproject-build"
@@ -133,18 +146,21 @@ jobs:
         shell: sh
 
       - name: Run C++ Tests
+        if: ${{ !inputs.build_only }}
         run: |
           cd "$GITHUB_WORKSPACE/build"
           ctest --output-on-failure --parallel "$NPROC"
         shell: sh
 
       - name: Run Python Tests
+        if: ${{ !inputs.build_only }}
         run: |
           cd "$GITHUB_WORKSPACE"
           python -m pytest python/tests/
         shell: sh
 
       - name: Run C++ Examples
+        if: ${{ !inputs.build_only }}
         run: |
           cd "$GITHUB_WORKSPACE/examples/c++"
           mkdir build && cd build
@@ -158,6 +174,7 @@ jobs:
         shell: sh
 
       - name: Run C Examples
+        if: ${{ !inputs.build_only }}
         run: |
           cd "$GITHUB_WORKSPACE/examples/c"
           mkdir build && cd build
@@ -177,6 +194,7 @@ jobs:
       # DiskAnn libaio round: install libaio and re-run tests
       # ------------------------------------------------------------------ #
       - name: Install libaio runtime
+        if: ${{ !inputs.build_only }}
         run: |
           apk add --no-cache libaio
           echo "=== libaio status (should be present) ==="
@@ -184,12 +202,14 @@ jobs:
         shell: sh
 
       - name: Run DiskAnn C++ Tests (w/ libaio)
+        if: ${{ !inputs.build_only }}
         run: |
           cd "$GITHUB_WORKSPACE/build"
           ctest -R diskann --output-on-failure --parallel $NPROC
         shell: sh
 
       - name: Run DiskAnn Python Tests (w/ libaio)
+        if: ${{ !inputs.build_only }}
         run: |
           cd "$GITHUB_WORKSPACE"
           python -m pytest python/tests/test_collection_diskann.py -v
@@ -197,6 +217,7 @@ jobs:
 
       # Verify installing libaio does not affect existing non-DiskAnn tests.
       - name: Run HNSW Tests (w/ libaio)
+        if: ${{ !inputs.build_only }}
         run: |
           cd "$GITHUB_WORKSPACE/build"
           ctest -R hnsw --output-on-failure --parallel $NPROC
@@ -213,7 +234,8 @@ jobs:
         if: >-
           success() &&
           steps.ccache_restore.outputs.cache-hit != 'true' &&
-          (github.ref == 'refs/heads/main' ||
+          (inputs.build_only ||
+           github.ref == 'refs/heads/main' ||
            github.event_name == 'workflow_dispatch' ||
            github.event_name == 'schedule' ||
            steps.ccache_restore.outputs.cache-matched-key == '')
@@ -326,17 +348,20 @@ jobs:
         shell: bash
 
       - name: Run C++ Tests
+        if: ${{ !inputs.build_only }}
         run: |
           docker exec -w /work/build "$MUSL_CONTAINER" \
             ctest --output-on-failure --parallel "$NPROC"
         shell: bash
 
       - name: Run Python Tests
+        if: ${{ !inputs.build_only }}
         run: |
           docker exec "$MUSL_CONTAINER" python -m pytest python/tests/
         shell: bash
 
       - name: Run C++ Examples
+        if: ${{ !inputs.build_only }}
         run: |
           docker exec "$MUSL_CONTAINER" sh -c "
             cd /work/examples/c++
@@ -352,6 +377,7 @@ jobs:
         shell: bash
 
       - name: Run C Examples
+        if: ${{ !inputs.build_only }}
         run: |
           docker exec "$MUSL_CONTAINER" sh -c "
             cd /work/examples/c
@@ -391,7 +417,8 @@ jobs:
         if: >-
           success() &&
           steps.ccache_restore.outputs.cache-hit != 'true' &&
-          (github.ref == 'refs/heads/main' ||
+          (inputs.build_only ||
+           github.ref == 'refs/heads/main' ||
            github.event_name == 'workflow_dispatch' ||
            github.event_name == 'schedule' ||
            steps.ccache_restore.outputs.cache-matched-key == '')
