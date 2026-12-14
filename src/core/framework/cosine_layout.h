@@ -15,7 +15,7 @@
 
 #include <cmath>
 #include <cstring>
-#include <zvec/ailego/utility/float_helper.h>
+#include <vector>
 #include <zvec/core/framework/index_meta.h>
 
 namespace zvec::core {
@@ -40,35 +40,25 @@ inline size_t CosineCoordinateCount(const IndexMeta &meta) {
   return meta.dimension() > tail ? meta.dimension() - tail : 0;
 }
 
-// A routing record contains a unit direction and a trailing float, which can
-// be unaligned for FP16. Keep the previous direction if there is no new one.
-template <typename T, typename Input>
-inline bool WriteCosineDirection(const Input *src, size_t dim, T *dst) {
+// Normalize before rounding to the storage type. Leave the previous record
+// intact if the accumulated vectors do not define a finite direction.
+template <typename T>
+inline void WriteCosineDirection(const std::vector<double> &sums, char *dst) {
   double squared_norm = 0;
-  for (size_t i = 0; i < dim; ++i) {
-    const double value = static_cast<double>(src[i]);
+  for (double value : sums) {
     squared_norm += value * value;
   }
-  if (!std::isfinite(squared_norm)) return false;
-  if (squared_norm == 0) return true;
-  const double scale = 1.0 / std::sqrt(squared_norm);
-  for (size_t i = 0; i < dim; ++i) {
-    dst[i] = static_cast<float>(static_cast<double>(src[i]) * scale);
-  }
-  constexpr float unit = 1.f;
-  std::memcpy(static_cast<void *>(dst + dim), &unit, sizeof(unit));
-  return true;
-}
+  if (squared_norm == 0 || !std::isfinite(squared_norm)) return;
 
-inline void NormalizeCosineDirection(IndexMeta::DataType type, size_t dim,
-                                     void *record) {
-  if (type == IndexMeta::DT_FP32) {
-    auto *v = static_cast<float *>(record);
-    WriteCosineDirection(v, dim, v);
-  } else {
-    auto *v = static_cast<ailego::Float16 *>(record);
-    WriteCosineDirection(v, dim, v);
+  const double scale = 1.0 / std::sqrt(squared_norm);
+  for (double value : sums) {
+    const T coordinate = static_cast<float>(value * scale);
+    std::memcpy(dst, &coordinate, sizeof(T));
+    dst += sizeof(T);
   }
+  // The trailing float can be unaligned for odd FP16 dimensions.
+  constexpr float unit = 1.f;
+  std::memcpy(dst, &unit, sizeof(unit));
 }
 
 }  // namespace zvec::core

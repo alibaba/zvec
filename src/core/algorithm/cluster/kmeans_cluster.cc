@@ -11,9 +11,6 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-#include <algorithm>
-#include <cmath>
-#include <cstring>
 #include <ailego/container/reservoir.h>
 #include <zvec/ailego/utility/float_helper.h>
 #include <zvec/ailego/utility/time_helper.h>
@@ -80,6 +77,10 @@ class KmeansCluster : public IndexCluster {
   //! Test if it is valid
   bool is_valid() const;
 
+  //! Cluster once
+  int clustering(IndexThreads *threads, IndexCluster::CentroidList &cents,
+                 double *cost);
+
   //! Update parameters
   void update_params(const ailego::Params &params);
 
@@ -141,10 +142,9 @@ class KmeansCluster : public IndexCluster {
  protected:
   //! Members
   IndexMeta meta_{};
-  // Layout of the coordinates consumed by the accumulators, without the norm.
+  // Accumulate only coordinates. The trailing Cosine norm is metadata.
   IndexQueryMeta mean_meta_{};
   bool cosine_{false};
-  CompactIndexFeatures::Pointer directions_{};
   IndexFeatures::Pointer features_{};
   LinearSeeker::Pointer seeker_{};
   std::vector<double> shard_cluster_scores_{};
@@ -268,23 +268,8 @@ static inline std::shared_ptr<VectorMeanArray> NewVectorMeanArray(
       meta.dimension());
 }
 
-template <typename T>
-static const T *BatchMean(const IndexCluster::Centroid &centroid, bool cosine) {
-  if (cosine && centroid.follows()) {
-    // A zero-norm record carries only a fallback direction. Positive input
-    // norms, however small, must never weight the training coordinates.
-    float norm;
-    std::memcpy(&norm,
-                centroid.buffer().data() + centroid.size() - sizeof(norm),
-                sizeof(norm));
-    if (norm == 0) return nullptr;
-  }
-  return static_cast<const T *>(centroid.feature());
-}
-
 static inline std::shared_ptr<VectorMeanArray> NewVectorMeanArray(
-    const IndexQueryMeta &meta, const IndexCluster::CentroidList &cents,
-    bool cosine) {
+    const IndexQueryMeta &meta, const IndexCluster::CentroidList &cents) {
   switch (meta.data_type()) {
     case IndexMeta::DataType::DT_FP16: {
       auto ptr = std::make_shared<
@@ -292,8 +277,8 @@ static inline std::shared_ptr<VectorMeanArray> NewVectorMeanArray(
           meta.dimension());
 
       for (const auto &it : cents) {
-        ptr->emplace(BatchMean<ailego::Float16>(it, cosine), meta.dimension(),
-                     it.follows());
+        ptr->emplace(reinterpret_cast<const ailego::Float16 *>(it.feature()),
+                     meta.dimension(), it.follows());
       }
       return ptr;
     }
@@ -304,8 +289,8 @@ static inline std::shared_ptr<VectorMeanArray> NewVectorMeanArray(
               meta.dimension());
 
       for (const auto &it : cents) {
-        ptr->emplace(BatchMean<float>(it, cosine), meta.dimension(),
-                     it.follows());
+        ptr->emplace(reinterpret_cast<const float *>(it.feature()),
+                     meta.dimension(), it.follows());
       }
       return ptr;
     }
@@ -402,29 +387,12 @@ static inline void PurgeCentroids(IndexCluster::CentroidList &cents,
   }
 }
 
-// Keep the training mean separate from the unit direction used by the next
-// assignment. Compute the latter directly from the sums before FP16 rounding.
 template <typename T>
-static void UpdateCosineCentroid(const VectorMean &accum, void *direction,
-                                 std::string *mean) {
+static void UpdateCosineCentroid(const VectorMean &accum,
+                                 IndexCluster::Centroid *centroid) {
   if (!accum.count()) return;
   const auto &sums = static_cast<const NumericalVectorMean<T> &>(accum).sums();
-  if (!WriteCosineDirection(sums.data(), sums.size(),
-                            static_cast<T *>(direction)))
-    return;
-
-  const size_t bytes = sums.size() * sizeof(T);
-  auto *coords = reinterpret_cast<T *>(mean->data());
-  accum.mean(coords, bytes);
-  // A zero mean (including FP16 underflow) has zero weight in the next
-  // batch. Keep a usable direction for label(), classify() and IVF routing.
-  const bool zero = std::all_of(coords, coords + sums.size(),
-                                [](T x) { return static_cast<float>(x) == 0; });
-  if (zero) {
-    std::memcpy(mean->data(), direction, bytes);
-  }
-  const float norm = zero ? 0.f : 1.f;
-  std::memcpy(mean->data() + bytes, &norm, sizeof(norm));
+  WriteCosineDirection<T>(sums, centroid->mutable_buffer()->data());
 }
 
 int KmeansCluster::init(const IndexMeta &meta, const ailego::Params &params) {
@@ -437,7 +405,6 @@ int KmeansCluster::init(const IndexMeta &meta, const ailego::Params &params) {
   cosine_ = cosine;
   mean_meta_.set_meta(meta.data_type(), dimension);
   shard_cluster_means_.reset();
-  directions_.reset();
   meta_ = meta;
   this->update_params(params);
 
@@ -446,7 +413,6 @@ int KmeansCluster::init(const IndexMeta &meta, const ailego::Params &params) {
 
 int KmeansCluster::cleanup() {
   features_.reset();
-  directions_.reset();
   shard_cluster_scores_.clear();
   shard_cluster_features_.clear();
   shard_cluster_means_.reset();
@@ -458,7 +424,6 @@ int KmeansCluster::cleanup() {
 
 int KmeansCluster::reset() {
   features_.reset();
-  directions_.reset();
   shard_cluster_scores_.clear();
   shard_cluster_features_.clear();
   shard_cluster_means_.reset();
@@ -552,27 +517,30 @@ int KmeansCluster::cluster(IndexThreads::Pointer threads,
   }
 
   if (batch_) {
-    batch_means_ = NewVectorMeanArray(mean_meta_, cents, cosine_);
+    // Cosine carries the previous unit direction weighted by follows().
+    // A cancelling batch keeps its direction and still adds to the count.
+    batch_means_ = NewVectorMeanArray(mean_meta_, cents);
     batch_scores_.clear();
     for (const auto &it : cents) {
       batch_scores_.push_back(it.score());
     }
   }
 
-  if (max_iterations_ && !cents.empty()) {
-    const int result = this->build_seeker(cents);
-    if (result != 0) return result;
-  }
   double cost = 0.0;
 
   // we need to do clustering and update the centroids' follows, even if
   // cents.size() == 1. Otherwise, the centroid with empty follows will be
   // removed if purge_empty enabled
   for (uint32_t i = 0; (i < max_iterations_) && (cents.size() > 0); ++i) {
-    this->split_clusters(threads.get(), cents);
-    this->update_centroids(threads.get(), cents);
-    const double new_cost = CalculateSSE(cents);
-    double new_epsilon = new_cost - cost;
+    double new_cost, new_epsilon;
+
+    int result = this->clustering(threads.get(), cents, &new_cost);
+    if (result != 0) {
+      LOG_ERROR("(%u) Failed to cluster.", i + 1);
+      return result;
+    }
+
+    new_epsilon = new_cost - cost;
     LOG_DEBUG("(%u) Updated %zu Clusters, %zu Features: %zu ms, %f -> %f = %f",
               i, cents.size(), features_->count(),
               (size_t)stamp.milli_seconds(), cost, new_cost, new_epsilon);
@@ -665,6 +633,20 @@ bool KmeansCluster::is_valid() const {
   return true;
 }
 
+int KmeansCluster::clustering(IndexThreads *threads,
+                              IndexCluster::CentroidList &cents, double *cost) {
+  int result = this->build_seeker(cents);
+  if (result != 0) {
+    LOG_ERROR("Failed to build the seeker.");
+    return result;
+  }
+
+  this->split_clusters(threads, cents);
+  this->update_centroids(threads, cents);
+  *cost = CalculateSSE(cents);
+  return 0;
+}
+
 void KmeansCluster::update_params(const ailego::Params &params) {
   params.get(GENERAL_THREAD_COUNT, &thread_count_);
   params.get(GENERAL_CLUSTER_COUNT, &cluster_count_);
@@ -693,16 +675,6 @@ int KmeansCluster::init_seeker() {
 }
 
 int KmeansCluster::build_seeker(const IndexCluster::CentroidList &cents) {
-  if (cosine_) {
-    directions_ = std::make_shared<CompactIndexFeatures>(meta_);
-    directions_->reserve(cents.size());
-    for (size_t i = 0; i < cents.size(); ++i) {
-      directions_->emplace(cents[i].feature());
-      NormalizeCosineDirection(meta_.data_type(), mean_meta_.dimension(),
-                               directions_->at(i));
-    }
-    return seeker_->mount(directions_);
-  }
   int result =
       seeker_->mount(std::make_shared<KmeansCentroidFeatures>(meta_, cents));
   if (result != 0) {
@@ -908,15 +880,10 @@ void KmeansCluster::update_centroid_thread(size_t column,
   centroid->set_follows(accum->count());
   if (!cosine_) {
     accum->mean(centroid->mutable_buffer());
-    return;
-  }
-
-  if (meta_.data_type() == IndexMeta::DT_FP32) {
-    UpdateCosineCentroid<float>(*accum, directions_->at(column),
-                                centroid->mutable_buffer());
+  } else if (meta_.data_type() == IndexMeta::DT_FP32) {
+    UpdateCosineCentroid<float>(*accum, centroid);
   } else {
-    UpdateCosineCentroid<ailego::Float16>(*accum, directions_->at(column),
-                                          centroid->mutable_buffer());
+    UpdateCosineCentroid<ailego::Float16>(*accum, centroid);
   }
 }
 

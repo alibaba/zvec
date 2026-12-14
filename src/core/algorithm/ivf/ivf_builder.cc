@@ -17,24 +17,12 @@
 #include <ailego/pattern/defer.h>
 #include <zvec/ailego/utility/string_helper.h>
 #include "algorithm/cluster/cluster_params.h"
-#include "framework/cosine_layout.h"
 #include "turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h"
 #include "turbo/quantizer/quantizer.h"
 #include "ivf_dumper.h"
 
 namespace zvec {
 namespace core {
-
-static void NormalizeCosineLeaves(IndexMeta::DataType type, size_t dim,
-                                  IndexCluster::CentroidList &centroids) {
-  for (auto &centroid : centroids) {
-    if (centroid.subitems().empty()) {
-      NormalizeCosineDirection(type, dim, centroid.mutable_buffer()->data());
-    } else {
-      NormalizeCosineLeaves(type, dim, *centroid.mutable_subitems());
-    }
-  }
-}
 
 /*! IndexHolder support filtered by vector labels
  */
@@ -406,12 +394,6 @@ int IVFBuilder::train(const IndexTrainer::Pointer &trainer) {
   ret = centroid_index_->init(converted_meta_, params_);
   ivf_check_error_code(ret);
 
-  // Both routing indexes consume this private copy of the training means.
-  if (IsFloatingPointCosine(converted_meta_)) {
-    const size_t dim = CosineCoordinateCount(converted_meta_);
-    if (!dim) return IndexError_InvalidArgument;
-    NormalizeCosineLeaves(converted_meta_.data_type(), dim, centroid_list);
-  }
   ret = centroid_index_->build(centroid_list);
   ivf_check_with_msg(ret, "Failed to build centroid index");
 

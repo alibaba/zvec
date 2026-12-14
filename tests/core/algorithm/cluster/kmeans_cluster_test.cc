@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -149,21 +150,25 @@ void CheckCosineRouting(IndexMeta::DataType type, const char *name) {
   ASSERT_EQ(2u, cents.size());
   EXPECT_EQ(2u, cents[0].follows());
   EXPECT_EQ(1u, cents[1].follows());
-  // The persisted means still carry their lengths for the next batch.
-  const auto mean = cents[0].buffer();
-  const auto *v = static_cast<const T *>(cents[0].feature());
-  EXPECT_NEAR(std::cos(54.f * 0.01745329252f), float(v[0]), 1e-3);
-  EXPECT_NEAR(0.f, float(v[1]), 1e-3);
+  // Direct consumers must be able to score the stored centroid as-is.
+  auto metric = IndexFactory::CreateMetric("Cosine");
+  ASSERT_NE(nullptr, metric);
+  ASSERT_EQ(0, metric->init(meta, Params()));
+  auto distance = metric->distance();
+  ASSERT_TRUE(distance);
+  float score = -1.f;
+  distance(cents[0].feature(), point(0.f).data(), kDim, &score);
+  EXPECT_NEAR(0.f, score, 1e-6f);
+
   std::vector<uint32_t> labels;
   ASSERT_EQ(0, cluster->label(threads, cents, &labels));
   EXPECT_EQ((std::vector<uint32_t>{0, 0, 1}), labels);
   ASSERT_EQ(0, cluster->classify(threads, cents));
   EXPECT_EQ(2u, cents[0].similars().size());
   EXPECT_EQ(1u, cents[1].similars().size());
-  EXPECT_EQ(mean, cents[0].buffer());
 }
 
-TEST(KmeansCluster, RoutesByDirectionAndKeepsTrainingMeans) {
+TEST(KmeansCluster, ReturnsUnitCentroidsForCosineDistances) {
   for (const char *name : {"KmeansCluster", "BatchKmeansCluster"}) {
     SCOPED_TRACE(name);
     CheckCosineRouting<float>(IndexMeta::DT_FP32, name);
@@ -175,7 +180,7 @@ TEST(KmeansCluster, PreservesCosineDirectionForEmptyAndCancellingClusters) {
   IndexMeta meta(IndexMeta::DT_FP32, 3);
   meta.set_metric("Cosine", 0, Params());
   auto features = std::make_shared<CompactIndexFeatures>(meta);
-  const float a[] = {1, 0, 7}, b[] = {-1, 0, 9}, seed[] = {0, 1, 1};
+  const float a[] = {1, 0, 7}, b[] = {-1, 0, 9}, seed[] = {0, 1, 5};
   features->emplace(a);
   features->emplace(b);
   IndexCluster::CentroidList cents(2,
@@ -189,7 +194,7 @@ TEST(KmeansCluster, PreservesCosineDirectionForEmptyAndCancellingClusters) {
   ASSERT_EQ(2u, cents.size());
   EXPECT_EQ(2u, cents[0].follows());
   EXPECT_EQ(0u, cents[1].follows());
-  EXPECT_EQ(0, std::memcmp(cents[0].feature(), seed, 2 * sizeof(float)));
+  EXPECT_EQ(0, std::memcmp(cents[0].feature(), seed, sizeof(seed)));
   EXPECT_EQ(0, std::memcmp(cents[1].feature(), seed, sizeof(seed)));
 }
 
@@ -207,6 +212,8 @@ TEST(KmeansCluster, RejectsInvalidCosineLayout) {
     meta.set_extra_meta_size(2);
     EXPECT_EQ(IndexError_InvalidArgument, cluster->init(meta, Params()));
   }
+  ASSERT_EQ(0, cluster->reset());
+  ASSERT_EQ(0, cluster->cleanup());
 }
 
 TEST(KmeansCluster, AcceptsTurboCosineRecords) {
@@ -262,12 +269,11 @@ TEST(KmeansCluster, AcceptsTurboCosineRecords) {
 
 class CosineBatchTest : public testing::Test {
  protected:
-  using Centers = IndexCluster::CentroidList;
   IndexMeta meta{IndexMeta::DT_FP32, 3};
   IndexThreads::Pointer threads =
       std::make_shared<SingleQueueIndexThreads>(1, false);
   const float x[3]{1, 0, 1}, nx[3]{-1, 0, 1}, y[3]{0, 1, 1};
-  Centers centers{IndexCluster::Centroid(x, sizeof(x))};
+  IndexCluster::CentroidList centers{IndexCluster::Centroid(x, sizeof(x))};
   IndexCluster::Pointer cluster =
       IndexFactory::CreateCluster("BatchKmeansCluster");
 
@@ -277,119 +283,105 @@ class CosineBatchTest : public testing::Test {
     ASSERT_EQ(0, cluster->init(meta, Params()));
   }
 
-  void train(Centers &cents, std::initializer_list<const float *> rows) {
+  void train(std::initializer_list<const float *> rows) {
     auto features = std::make_shared<CompactIndexFeatures>(meta);
     for (auto row : rows) features->emplace(row);
     ASSERT_EQ(0, cluster->mount(features));
-    ASSERT_EQ(0, cluster->cluster(threads, cents));
+    ASSERT_EQ(0, cluster->cluster(threads, centers));
   }
 
-  void check(const IndexCluster::Centroid &cent, size_t count, float sx,
-             float sy) {
-    EXPECT_EQ(count, cent.follows());
-    const auto *v = static_cast<const float *>(cent.feature());
-    EXPECT_NEAR(sx / count, v[0], 1e-6f);
-    EXPECT_NEAR(sy / count, v[1], 1e-6f);
+  void check(size_t count, float sx, float sy) {
+    ASSERT_EQ(1u, centers.size());
+    EXPECT_EQ(count, centers[0].follows());
+    const auto *v = static_cast<const float *>(centers[0].feature());
+    const float length = std::hypot(sx, sy);
+    EXPECT_NEAR(sx / length, v[0], 1e-6f);
+    EXPECT_NEAR(sy / length, v[1], 1e-6f);
     EXPECT_FLOAT_EQ(1.f, v[2]);
   }
 };
 
-TEST_F(CosineBatchTest, ResumesFromAnOrdinaryTrainingBundle) {
-  Params params;
-  params.set(KMEANS_CLUSTER_BATCH, false);
-  ASSERT_EQ(0, cluster->update(params));
-  train(centers, {x, nx, x});
-  check(centers[0], 3, 1, 0);
-
+TEST_F(CosineBatchTest, WeightsUnitCentroidByFollowsAcrossBatches) {
+  train({x, nx, x});
+  check(3, 1, 0);
   IndexBundle::Pointer bundle;
   ASSERT_EQ(0, IndexCluster::Serialize(meta, centers, &bundle));
-  ASSERT_EQ(2u, bundle->count());
-  Centers restored;
-  ASSERT_EQ(0, IndexCluster::Deserialize(meta, bundle, &restored));
-  cluster = IndexFactory::CreateCluster("BatchKmeansCluster");
-  ASSERT_EQ(0, cluster->init(meta, Params()));
-  train(restored, {y});
-  ASSERT_EQ(1u, restored.size());
-  check(restored[0], 4, 1, 1);
+  ASSERT_EQ(0, IndexCluster::Deserialize(meta, bundle, &centers));
+
+  // Three observations contribute 3x. Adding y gives atan(1/3) = 18.43 degrees.
+  train({y});
+  check(4, 3, 1);
 }
 
-TEST_F(CosineBatchTest, CancellingBatchContributesZeroAfterReset) {
-  train(centers, {x, nx});
+TEST_F(CosineBatchTest, WeightsRetainedDirectionAfterCancellation) {
+  train({x, nx});
+  check(2, 1, 0);
   ASSERT_EQ(0, cluster->reset());
-  train(centers, {y});
-  check(centers[0], 3, 0, 1);
+
+  // Cancellation retains x with two observations. Adding y gives 26.57 degrees.
+  train({y});
+  check(3, 2, 1);
 }
 
 TEST_F(CosineBatchTest, NonFiniteSumKeepsPreviousCenter) {
   const float invalid[] = {std::numeric_limits<float>::infinity(), 0, 1};
-  train(centers, {x, invalid});
+  train({x, invalid});
   EXPECT_EQ(0, std::memcmp(centers[0].feature(), x, sizeof(x)));
 }
 
-TEST_F(CosineBatchTest, UsesLegacyMeanLengthOnlyForBatchWeight) {
-  // Old checkpoints stored the arithmetic mean of the two points at +/-32
-  // degrees. Its length would incorrectly send +54 to the center at +110.
-  const float rad = std::acos(-1.f) / 180.f;
-  const float old_mean[] = {std::cos(32 * rad), 0, 4};
-  const float other[] = {std::cos(110 * rad), std::sin(110 * rad), 5};
-  const float query[] = {std::cos(54 * rad), std::sin(54 * rad), 6};
-  centers[0].set_feature(old_mean, sizeof(old_mean));
-  centers[0].set_follows(2);
-  centers.emplace_back(other, sizeof(other));
-  centers[1].set_follows(1);
-  IndexBundle::Pointer bundle;
-  ASSERT_EQ(0, IndexCluster::Serialize(meta, centers, &bundle));
-  ASSERT_EQ(2u, bundle->count());
-  Centers restored;
-  ASSERT_EQ(0, IndexCluster::Deserialize(meta, bundle, &restored));
-  train(restored, {query});
-  ASSERT_EQ(2u, restored.size());
-  check(restored[0], 3, 2 * old_mean[0] + query[0], query[1]);
-  check(restored[1], 1, other[0], other[1]);
+std::array<Float16, 4> HalfPoint(float x, float y, float norm = 1.f) {
+  std::array<Float16, 4> row{x, y, 0.f, 0.f};
+  std::memcpy(static_cast<void *>(row.data() + 2), &norm, sizeof(norm));
+  return row;
 }
 
 TEST(KmeansCluster, NormalizesBeforeRoundingToHalf) {
   IndexMeta meta(IndexMeta::DT_FP16, 4);
   meta.set_metric("Cosine", 0, Params());
-  auto features = std::make_shared<CompactIndexFeatures>(meta);
-  auto add = [&](float x, float y) {
-    Float16 row[4];
-    row[0] = x;
-    row[1] = y;
-    const float norm = 1.f;
-    std::memcpy(static_cast<void *>(row + 2), &norm, sizeof(norm));
-    features->emplace(row);
-  };
-  // The sum is (0, 2^-24). Its mean rounds to zero in FP16.
-  add(1.f, 0.f);
-  add(-1.f, 0.f);
-  add(1.f, 0x1p-14f + 0x1p-24f);
-  add(-1.f, -0x1p-14f);
   auto cluster = IndexFactory::CreateCluster("KmeansCluster");
   ASSERT_NE(nullptr, cluster);
   ASSERT_EQ(0, cluster->init(meta, Params()));
-  ASSERT_EQ(0, cluster->mount(features));
-  IndexCluster::CentroidList cents;
-  cents.emplace_back(features->element(0), meta.element_size());
   auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
-  ASSERT_EQ(0, cluster->cluster(threads, cents));
-  ASSERT_EQ(1u, cents.size());
-  const auto *v = static_cast<const Float16 *>(cents[0].feature());
-  EXPECT_EQ(0.f, float(v[0]));
-  EXPECT_EQ(1.f, float(v[1]));
+  constexpr float t = 0x1p-14f, s = 0x1p-24f;
+  for (float dx : {0.f, 5.f}) {
+    SCOPED_TRACE(dx);
+    // The sum is (dx, 1) * 2^-24. Rounding the mean to half first
+    // loses both coordinates for dx=0 and the y coordinate for dx=5.
+    auto features = std::make_shared<CompactIndexFeatures>(meta);
+    features->emplace(HalfPoint(1, t + s).data());
+    features->emplace(HalfPoint(-1, -t).data());
+    features->emplace(HalfPoint(t + dx * s, 1).data());
+    features->emplace(HalfPoint(-t, -1).data());
+    ASSERT_EQ(0, cluster->mount(features));
+    IndexCluster::CentroidList cents;
+    cents.emplace_back(features->element(0), meta.element_size());
+    ASSERT_EQ(0, cluster->cluster(threads, cents));
+    ASSERT_EQ(1u, cents.size());
+    const auto *v = static_cast<const Float16 *>(cents[0].feature());
+    const float length = std::hypot(dx, 1.f);
+    EXPECT_NEAR(dx / length, float(v[0]), 1e-3);
+    EXPECT_NEAR(1.f / length, float(v[1]), 1e-3);
+
+    // For a +y query the trained center must beat a competitor at y=0.1.
+    cents.emplace_back(HalfPoint(std::sqrt(.99f), .1f).data(),
+                       meta.element_size());
+    auto query = std::make_shared<CompactIndexFeatures>(meta);
+    query->emplace(HalfPoint(0, 1).data());
+    ASSERT_EQ(0, cluster->mount(query));
+    std::vector<uint32_t> labels;
+    ASSERT_EQ(0, cluster->label(threads, cents, &labels));
+    EXPECT_EQ((std::vector<uint32_t>{0}), labels);
+  }
 }
 
 TEST(KmeansCluster, TinyOriginalNormDoesNotScaleHalfBatchHistory) {
   IndexMeta meta(IndexMeta::DT_FP16, 4);
   meta.set_metric("Cosine", 0, Params());
-  Float16 x[] = {1.f, 0.f, 0.f, 0.f}, y[] = {0.f, 1.f, 0.f, 0.f};
-  const float norm = 0x1p-20f;
-  std::memcpy(static_cast<void *>(x + 2), &norm, sizeof(norm));
-  std::memcpy(static_cast<void *>(y + 2), &norm, sizeof(norm));
-  IndexCluster::CentroidList centers{IndexCluster::Centroid(x, sizeof(x))};
+  IndexCluster::CentroidList centers;
+  centers.emplace_back(HalfPoint(1, 0, 0x1p-20f).data(), meta.element_size());
   centers[0].set_follows(1);
   auto rows = std::make_shared<CompactIndexFeatures>(meta);
-  rows->emplace(y);
+  rows->emplace(HalfPoint(0, 1).data());
   auto cluster = IndexFactory::CreateCluster("BatchKmeansCluster");
   ASSERT_NE(nullptr, cluster);
   ASSERT_EQ(0, cluster->init(meta, Params()));
@@ -397,9 +389,9 @@ TEST(KmeansCluster, TinyOriginalNormDoesNotScaleHalfBatchHistory) {
   ASSERT_EQ(
       0, cluster->cluster(std::make_shared<SingleQueueIndexThreads>(1, false),
                           centers));
-  const auto *mean = static_cast<const Float16 *>(centers[0].feature());
-  EXPECT_EQ(0.5f, float(mean[0]));
-  EXPECT_EQ(0.5f, float(mean[1]));
+  const auto *v = static_cast<const Float16 *>(centers[0].feature());
+  EXPECT_NEAR(std::sqrt(0.5f), float(v[0]), 1e-3);
+  EXPECT_NEAR(std::sqrt(0.5f), float(v[1]), 1e-3);
 }
 
 template <typename T>

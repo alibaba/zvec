@@ -183,8 +183,6 @@ class NumericalVectorMean : public VectorMean {
   //! Constructor
   NumericalVectorMean(const T *means, size_t dim, size_t cnt)
       : count_(cnt), accums_(dim) {
-    // A zero sum still contributes its count when merging batches.
-    if (!means) return;
     for (size_t i = 0; i < dim; ++i) {
       accums_[i] = static_cast<double>(means[i]) * count_;
     }
