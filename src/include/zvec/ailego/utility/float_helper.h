@@ -30,3 +30,16 @@
 
 #include <zvec/ailego/internal/platform.h>
 #include <zvec/detail/float_helper.h>
+
+// Both macros select the storage type of Float16::value_ (__fp16 vs uint16_t):
+// AILEGO_ARM64_GNU_LIKE guards the implementation in float_helper.cc, and
+// ZVEC_FLOAT16_ARM64_GNU_LIKE guards the class definition in the published
+// header.  They are spelled identically and have to stay that way -- if they
+// ever disagree, the header and the library disagree about sizeof(Float16), and
+// nothing fails until a vector of them is misread at runtime.  This shim is the
+// one header that sees both, and float_helper.cc includes it, so the
+// translation unit that would be wrong is the one that stops compiling.
+#if defined(AILEGO_ARM64_GNU_LIKE) != defined(ZVEC_FLOAT16_ARM64_GNU_LIKE)
+#error \
+    "AILEGO_ARM64_GNU_LIKE and ZVEC_FLOAT16_ARM64_GNU_LIKE must agree: both select Float16's storage type"
+#endif
