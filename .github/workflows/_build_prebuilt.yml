@@ -219,9 +219,15 @@ jobs:
 
       # The export whitelist is generated, not reviewed symbol by symbol, so
       # the shipped binary is the only ground truth for what libzvec exposes.
-      # Assert the measured surface (3039 exports on macOS/arm64) stayed within
-      # budget and that no engine-internal entity leaked out -- a glob typo
-      # would silently widen the ABI surface instead of failing the build.
+      # Assert the measured surface stayed within budget and that no
+      # engine-internal entity leaked out -- a glob typo would silently widen
+      # the ABI surface instead of failing the build.
+      #
+      # The budget is headroom, not a target.  The namespace-wide list this
+      # replaced exported ~10.8k symbols; the generated list measures ~3.0k on
+      # macOS/arm64 and ~3.1k on linux/amd64, so 4000 leaves room for the API
+      # to grow while still failing on a typo that reopens the surface by
+      # thousands.  The step prints the measured total on every run.
       #
       # The leak probes match the *entity's own* qualified name, which in the
       # Itanium encoding always starts at "_ZN4zvec".  Grepping the bare name
@@ -251,14 +257,14 @@ jobs:
           INTERNAL='4zvec9sqlengine\|4zvec3fts\|4zvec11SegmentImpl\|4zvec14CollectionImpl'
           TOTAL=$(wc -l < "$SYMS" | tr -d ' ')
           LEAKED=$(grep -c "$INTERNAL" "$SYMS" || true)
-          echo "libzvec exported symbols: $TOTAL (budget 3200); engine-internal leaks: $LEAKED (must be 0)"
+          echo "libzvec exported symbols: $TOTAL (budget 4000); engine-internal leaks: $LEAKED (must be 0)"
           if [ "$LEAKED" -ne 0 ]; then
             echo "engine-internal entities are exported:"
             grep "$INTERNAL" "$SYMS" | head -20
             exit 1
           fi
-          if [ "$TOTAL" -gt 3200 ]; then
-            echo "exported symbol surface grew past the 3200 budget;"
+          if [ "$TOTAL" -gt 4000 ]; then
+            echo "exported symbol surface grew past the 4000 budget;"
             echo "regenerate with scripts/generate_export_whitelist.py --write"
             exit 1
           fi
