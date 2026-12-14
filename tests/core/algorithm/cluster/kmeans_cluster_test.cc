@@ -111,7 +111,8 @@ namespace {
 
 template <typename T>
 void CheckCosineRouting(IndexMeta::DataType type, const char *name) {
-  constexpr size_t kDim = 2 + sizeof(float) / sizeof(T);
+  constexpr size_t kCoordinateBytes = sizeof(T);
+  constexpr size_t kDim = 2 + sizeof(float) / kCoordinateBytes;
   IndexMeta meta(type, kDim);
   meta.set_metric("Cosine", 0, Params());
   auto features = std::make_shared<CompactIndexFeatures>(meta);
