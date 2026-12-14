@@ -255,11 +255,10 @@ class ParquetBufferPool {
   bool read_owned_column(const ParquetFileContext &context, int column,
                          int row_group, Read &&read, int64_t row = -1) {
     auto key = ParquetBufferID::borrowed(context.buffer_id, column, row_group);
-    auto &cache = cache_for(key);
     auto &pool = ailego::MemoryLimitPool::get_instance();
     if (row >= 0 &&
         pool.committed() <= detail::GetParquetCacheBudget(pool).idle_limit) {
-      auto copied = cache.read_if_cached(
+      auto copied = cache_for(key).read_if_cached(
           key,
           [&](const detail::ParquetBufferPayload &payload)
               -> std::optional<bool> {
@@ -269,16 +268,10 @@ class ParquetBufferPool {
           });
       if (copied) return *copied;
     }
-    auto value = cache.acquire(key);
-    if (!value) return false;
-    struct Pin {
-      Cache &cache;
-      const ParquetBufferID &key;
-      ~Pin() {
-        cache.release(key);
-      }
-    } pin{cache, key};
-    return std::forward<Read>(read)(*value);
+    // Only cache misses compete with scans for a shared load slot.
+    auto handle = acquire_buffer(std::move(key));
+    const auto *data = handle.borrowed_data();
+    return data && std::forward<Read>(read)(*data);
   }
 
   static ParquetBufferPool &get_instance() {

@@ -1734,10 +1734,9 @@ class BlockingReadFile : public arrow::io::RandomAccessFile {
   std::shared_ptr<ColdReadBarrier> barrier_;
 };
 
-}  // namespace
-
-TEST_F(BufferPoolStoreTest,
-       ConcurrentColdLoadsStayBoundedWithoutBlockingHotPins) {
+void CheckConcurrentColdLoads(const std::string &parquet_path,
+                              int point_reads) {
+  constexpr int kWorkers = 8;
   auto file = arrow::io::ReadableFile::Open(parquet_path);
   ASSERT_TRUE(file.ok());
   auto size = (*file)->GetSize();
@@ -1749,28 +1748,35 @@ TEST_F(BufferPoolStoreTest,
       std::make_shared<BlockingReadFile>(
           std::make_shared<arrow::io::BufferReader>(*bytes), barrier);
   auto &pool = ParquetBufferPool::get_instance();
-  ParquetBufferID hot_key("gate-hot", input, 0, 0);
-  auto warm = pool.acquire_buffer(hot_key);
+  ParquetFileContext hot_file("gate-hot", input);
+  auto warm = pool.acquire_buffer(hot_file.buffer_id);
   ASSERT_NE(warm.borrowed_data(), nullptr);
-  std::vector<ParquetBufferID> keys;
-  for (int i = 0; i < 8; ++i)
-    keys.emplace_back("gate-cold-" + std::to_string(i), input, 0, 0);
+  auto validate = [](const arrow::ChunkedArray &column) {
+    return column.length() > 0 && column.ValidateFull().ok();
+  };
   barrier->armed = true;
   std::atomic<int> ready{0};
   std::atomic<bool> correct{true};
   std::vector<std::thread> workers;
-  for (const auto &key : keys)
-    workers.emplace_back([&, key] {
+  for (int i = 0; i < kWorkers; ++i) {
+    workers.emplace_back([&, i] {
       ready.fetch_add(1);
       try {
-        auto handle = pool.acquire_buffer(key);
+        ParquetFileContext context("gate-cold-" + std::to_string(i), input);
+        if (i < point_reads) {
+          if (!pool.read_owned_column(context, 0, 0, validate, 0))
+            correct.store(false);
+          return;
+        }
+        auto handle = pool.acquire_buffer(context.buffer_id);
         const auto *column = handle.borrowed_data();
-        if (!column || !column->ValidateFull().ok()) correct.store(false);
+        if (!column || !validate(*column)) correct.store(false);
       } catch (...) {
         correct.store(false);
       }
     });
-  while (ready.load() != 8) std::this_thread::yield();
+  }
+  while (ready.load() != kWorkers) std::this_thread::yield();
   std::unique_lock<std::mutex> lock(barrier->mutex);
   const bool four_started =
       barrier->cv.wait_for(lock, std::chrono::seconds(5),
@@ -1778,8 +1784,11 @@ TEST_F(BufferPoolStoreTest,
   std::atomic<bool> hot_done{false};
   std::thread hot([&] {
     try {
-      auto handle = pool.acquire_buffer(hot_key);
+      auto handle = pool.acquire_buffer(hot_file.buffer_id);
       if (!handle.borrowed_data()) correct.store(false);
+      // Skip the small-row shortcut to exercise a resident pin at capacity.
+      if (!pool.read_owned_column(hot_file, 0, 0, validate))
+        correct.store(false);
     } catch (...) {
       correct.store(false);
     }
@@ -1803,6 +1812,21 @@ TEST_F(BufferPoolStoreTest,
   EXPECT_EQ(initial_readers, 4u);
   EXPECT_TRUE(hot_unblocked);
   EXPECT_TRUE(correct.load());
+}
+
+}  // namespace
+
+TEST_F(BufferPoolStoreTest,
+       ConcurrentColdLoadsStayBoundedWithoutBlockingHotPins) {
+  CheckConcurrentColdLoads(parquet_path, /*point_reads=*/0);
+}
+
+TEST_F(BufferPoolStoreTest, PointReadsShareColdLoadLimitWithBufferPins) {
+  CheckConcurrentColdLoads(parquet_path, /*point_reads=*/4);
+}
+
+TEST_F(BufferPoolStoreTest, ConcurrentPointReadsRespectColdLoadLimit) {
+  CheckConcurrentColdLoads(parquet_path, /*point_reads=*/8);
 }
 
 TEST_F(BufferPoolStoreTest, CachedLargeRowGroupKeepsScanSlicesAlive) {
