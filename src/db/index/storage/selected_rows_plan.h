@@ -16,7 +16,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <utility>
 #include <vector>
 #include <arrow/array.h>
 #include <arrow/chunked_array.h>
@@ -28,7 +27,7 @@ namespace zvec::detail {
 // retained. The immutable selection must outlive the plan.
 class SelectedRowsPlan {
  public:
-  using Rows = std::vector<std::pair<int, uint64_t>>;
+  using Rows = std::vector<uint64_t>;
 
   explicit SelectedRowsPlan(const Rows &rows) : rows_(rows) {}
   SelectedRowsPlan(Rows &&) = delete;
@@ -55,12 +54,12 @@ class SelectedRowsPlan {
     }
     if (column.num_chunks() != 1) positions_.resize(rows_.size());
     size_t position = 0;
-    for (const auto &row : rows_) {
-      if (row.second >= static_cast<uint64_t>(column.length())) {
+    for (const uint64_t row : rows_) {
+      if (row >= static_cast<uint64_t>(column.length())) {
         return arrow::Status::IndexError("Selected row exceeds cached column");
       }
       if (column.num_chunks() != 1) {
-        const int64_t index = static_cast<int64_t>(row.second);
+        const int64_t index = static_cast<int64_t>(row);
         const int chunk =
             std::upper_bound(offsets_.begin(), offsets_.end(), index) -
             offsets_.begin() - 1;
@@ -79,9 +78,8 @@ class SelectedRowsPlan {
                       Visitor &&visitor) const {
     if (column.num_chunks() == 1) {
       const auto &array = static_cast<const ArrayType &>(*column.chunk(0));
-      for (const auto &row : rows_) {
-        ARROW_RETURN_NOT_OK(
-            visitor(array, static_cast<int64_t>(row.second), 0));
+      for (const uint64_t row : rows_) {
+        ARROW_RETURN_NOT_OK(visitor(array, static_cast<int64_t>(row), 0));
       }
     } else {
       int last_chunk = -1;

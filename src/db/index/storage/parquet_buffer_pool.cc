@@ -52,10 +52,15 @@ ParquetFileContext::make(
           dynamic_cast<arrow::io::MemoryMappedFile *>(opened_file.get())) {
     // Keep the existing pread-based cache loader without reopening a path
     // that may now refer to another file.
+    const int source_fd = mapped->file_descriptor();
+    if (source_fd < 0) {
+      return arrow::Status::IOError("Opened parquet file is closed: ",
+                                    filename);
+    }
 #if defined(_WIN32) || defined(_WIN64)
-    int fd = _dup(mapped->file_descriptor());
+    int fd = _dup(source_fd);
 #else
-    int fd = fcntl(mapped->file_descriptor(), F_DUPFD_CLOEXEC, 0);
+    int fd = fcntl(source_fd, F_DUPFD_CLOEXEC, 0);
 #endif
     if (fd < 0) {
       return arrow::Status::IOError("Failed to duplicate opened parquet file: ",
@@ -298,11 +303,6 @@ bool RetainParquetColumnBuffers(
 }  // namespace
 
 std::shared_ptr<arrow::ChunkedArray>
-ParquetBufferContextHandle::borrow_for_scan() && {
-  return MakeLeasedColumn(MakeScanLease(*this));
-}
-
-std::shared_ptr<arrow::ChunkedArray>
 ParquetBufferContextHandle::borrow_for_scan(
     const ParquetFileContext &context) && {
   if (!arrow_) return nullptr;
@@ -405,8 +405,13 @@ ParquetBufferPool::read_for_scan(
     auto leased = std::move(handle).borrow_for_scan(context);
     if (leased) return leased;
     // A lease refusal leaves the handle pinned until the copy is complete.
+    const auto *cached = handle.borrowed_data();
+    if (cached->chunks().empty()) {
+      return std::make_shared<arrow::ChunkedArray>(arrow::ArrayVector{},
+                                                   cached->type());
+    }
     ARROW_ASSIGN_OR_RAISE(auto owned,
-                          arrow::Concatenate(handle.borrowed_data()->chunks(),
+                          arrow::Concatenate(cached->chunks(),
                                              arrow::default_memory_pool()));
     return std::make_shared<arrow::ChunkedArray>(std::move(owned));
   }

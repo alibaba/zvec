@@ -43,13 +43,12 @@ namespace {
 // Isolate Arrow's internal CPU thread pool query so scan batch-splitting
 // policy stays in one place.
 bool ShouldSplitScanBatch(const arrow::Table &table, bool with_cache) {
-  if (!with_cache) return false;
+  // A table fitting in one 4096-row batch cannot benefit from splitting.
+  // Avoid walking buffers or consulting the shared executor for small groups.
+  if (!with_cache || table.num_rows() <= 4096) return false;
   // A decoded row group can be much larger than an IPC batch. Bounded
   // zero-copy slices let Acero overlap source and filter work on warm scans.
   if (arrow::util::TotalBufferSize(table) > 4 * 1024 * 1024) return true;
-  // A table fitting in one batch cannot benefit from splitting. Avoid
-  // consulting the shared executor for these common small row groups.
-  if (table.num_rows() <= 4096) return false;
   // Short strings can have expensive predicates despite small buffers.
   // Overlap their work when the executor is nearly idle. Concurrent scans
   // already supply parallel work, so retain coarse batches under load.
@@ -399,7 +398,8 @@ BufferPoolForwardStore::BufferPoolForwardStore(const std::string &uri)
 Status BufferPoolForwardStore::open() {
   std::string path;
   std::shared_ptr<arrow::io::RandomAccessFile> file;
-  auto status = CreateRandomAccessFileByUri(file_path_, &file, &path);
+  auto status = CreateRandomAccessFileByUri(file_path_, &file, &path,
+                                            /*use_mmap=*/false);
   if (!status.ok()) {
     return Status::InternalError("Failed to create random access uri: ",
                                  file_path_, " : ", status.ToString());
@@ -533,7 +533,7 @@ TablePtr BufferPoolForwardStore::fetch_blocks(
     if (length > std::numeric_limits<int64_t>::max() - offset) return nullptr;
     do {
       const auto &row = rows[begin];
-      selected[row.output] = {row.output, offset + row.local};
+      selected[row.output] = static_cast<uint64_t>(offset + row.local);
       needs_reordering |= static_cast<size_t>(row.output) != begin;
       ++begin;
     } while (begin < count && rows[begin].block == key.block &&
@@ -608,8 +608,8 @@ TablePtr BufferPoolForwardStore::fetch_blocks(
       local[g].reserve(end - starts[g]);
       for (size_t j = starts[g]; j < end; ++j) {
         const auto &row = rows[j];
-        local[g].emplace_back(row.output, row.local);
-        if (needs_reordering) reordered[row.output] = {row.output, j};
+        local[g].push_back(static_cast<uint64_t>(row.local));
+        if (needs_reordering) reordered[row.output] = j;
       }
     }
     detail::SelectedRowsPlan reorder_plan(reordered);
@@ -715,8 +715,8 @@ TablePtr BufferPoolForwardStore::fetch(const std::vector<std::string> &columns,
       }
       groups.push_back({rg, {}});
     }
-    groups.back().rows.emplace_back(static_cast<int>(i),
-                                    row - row_group_offsets_[rg]);
+    groups.back().rows.push_back(
+        static_cast<uint64_t>(row - row_group_offsets_[rg]));
   }
 
   arrow::FieldVector fields;
@@ -856,6 +856,7 @@ std::shared_ptr<Doc> BufferPoolForwardStore::fetch_doc(
     const bool read = ParquetBufferPool::get_instance().read_owned_column(
         *file_context_, selected[i], group,
         [&](const arrow::ChunkedArray &column) {
+          if (column.length() != row_group_row_nums_[group]) return false;
           int64_t row = local_row;
           for (const auto &chunk : column.chunks()) {
             if (row >= chunk->length()) {

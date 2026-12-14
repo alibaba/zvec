@@ -571,7 +571,7 @@ TEST_F(BufferPoolStoreTest, SelectedRowsPlanLayoutsAndBounds) {
   }
   auto a0 = b0.Finish().ValueOrDie();
   auto a1 = b1.Finish().ValueOrDie();
-  const detail::SelectedRowsPlan::Rows rows{{0, 7}, {1, 0}, {2, 3}, {3, 7}};
+  const detail::SelectedRowsPlan::Rows rows{7, 0, 3, 7};
   detail::SelectedRowsPlan plan(rows);
   auto check = [&](const arrow::ArrayVector &chunks, int64_t base) {
     arrow::ChunkedArray col(chunks);
@@ -945,8 +945,6 @@ TEST_F(BufferPoolStoreTest, ScanLeaseSharingQuotaAndFallback) {
       {arr, arr});
   const auto path = std::filesystem::absolute(parquet_path).string();
   ASSERT_TRUE(WriteParquetTable(path, *src, 12).ok());
-  auto store = std::make_shared<BufferPoolForwardStore>(path);
-  ASSERT_TRUE(store->open().ok());
   auto input = arrow::io::ReadableFile::Open(path).ValueOrDie();
   auto ctx = ParquetFileContext::make(path, input).ValueOrDie();
   std::weak_ptr<arrow::Buffer> cached;
@@ -961,21 +959,27 @@ TEST_F(BufferPoolStoreTest, ScanLeaseSharingQuotaAndFallback) {
     auto h1 = ParquetBufferPool::get_instance().acquire_buffer(k1);
     addr_b = h1.data()->chunk(0)->data()->buffers[2]->data();
   }
-  // Concurrent scans of "a" share one lease; distinct column "b" exceeds the
-  // 1/4-pool quota and falls back to an owned copy.
-  std::shared_ptr<arrow::RecordBatch> b0, b1, copied;
-  ASSERT_TRUE(store->scan({"a"})->ReadNext(&b0).ok());
-  ASSERT_TRUE(store->scan({"a"})->ReadNext(&b1).ok());
-  ASSERT_TRUE(store->scan({"b"})->ReadNext(&copied).ok());
-  EXPECT_EQ(b0->column(0)->data()->buffers[2]->data(), addr_a);
-  EXPECT_EQ(b1->column(0)->data()->buffers[2]->data(), addr_a);
-  EXPECT_NE(copied->column(0)->data()->buffers[2]->data(), addr_b);
-  auto slice = b0->column(0)->Slice(1, 1);
-  b0.reset();
-  b1.reset();
-  store.reset();
+  // Concurrent scans of "a" share one lease on ctx; distinct column "b"
+  // exceeds the 1/4-pool quota and falls back to an owned copy.
+  std::shared_ptr<arrow::RecordBatch> copied;
+  std::shared_ptr<arrow::Array> slice;
+  {
+    std::shared_ptr<arrow::RecordBatch> b0, b1;
+    ParquetRecordBatchReader r0({"a"}, src->schema(), ctx, {12});
+    ParquetRecordBatchReader r1({"a"}, src->schema(), ctx, {12});
+    ParquetRecordBatchReader r2({"b"}, src->schema(), ctx, {12});
+    ASSERT_TRUE(r0.ReadNext(&b0).ok());
+    ASSERT_TRUE(r1.ReadNext(&b1).ok());
+    ASSERT_TRUE(r2.ReadNext(&copied).ok());
+    EXPECT_EQ(b0->column(0)->data()->buffers[2]->data(), addr_a);
+    EXPECT_EQ(b1->column(0)->data()->buffers[2]->data(), addr_a);
+    EXPECT_NE(copied->column(0)->data()->buffers[2]->data(), addr_b);
+    EXPECT_EQ(ailego::ExternalCacheTestPeer::lease_count(*ctx), 1u);
+    slice = b0->column(0)->Slice(1, 1);
+  }
   RecycleCache();
   EXPECT_FALSE(cached.expired());
+  EXPECT_EQ(ailego::ExternalCacheTestPeer::lease_count(*ctx), 1u);
   slice.reset();
   RecycleCache();
   EXPECT_TRUE(cached.expired());

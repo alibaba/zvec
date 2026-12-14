@@ -176,8 +176,9 @@ struct ParquetBufferIDEqual {
 namespace detail {
 
 struct ParquetBufferPayload {
-  std::shared_ptr<arrow::ChunkedArray> arrow{nullptr};
+  // Keep buffer owners alive longer than the non-owning views in arrow.
   std::vector<std::shared_ptr<arrow::Buffer>> arrow_refs{};
+  std::shared_ptr<arrow::ChunkedArray> arrow{nullptr};
 };
 
 class ParquetBufferLoader {
@@ -218,10 +219,6 @@ class ParquetBufferContextHandle {
     return arrow_.get();
   }
   const arrow::ChunkedArray *borrowed_data() const && = delete;
-
-  // Returned arrays retain the cache pin through their buffers. Returns null
-  // when the shared scan lease budget is exhausted; the handle stays usable.
-  std::shared_ptr<arrow::ChunkedArray> borrow_for_scan() &&;
 
   // Concurrent scans of this file share one budget reservation and cache pin
   // per live column/row group. Owned-copy fallback keeps the same allowance.
