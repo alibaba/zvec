@@ -13,9 +13,6 @@
 // limitations under the License.
 #pragma once
 
-#include <cstdint>
-#include <cstring>
-#include <string_view>
 #include <zvec/ailego/container/params.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/ailego/parallel/thread_pool.h>
@@ -35,26 +32,24 @@ struct IndexCluster : public IndexModule {
   //! Index Cluster Pointer
   typedef std::shared_ptr<IndexCluster> Pointer;
 
+  class TrainingCentroid;
+  using Centroid = TrainingCentroid;
+
   /*! Index Cluster Centroid
    */
-  class Centroid {
+  class TrainingCentroid {
    public:
     //! Constructor
-    Centroid()
+    TrainingCentroid()
         : buffer_(), score_(0.0), follows_(0), similars_(), subitems_() {}
 
     //! Constructor
-    Centroid(const void *feat, size_t bytes)
+    TrainingCentroid(const void *feat, size_t bytes)
         : buffer_(std::string(reinterpret_cast<const char *>(feat), bytes)),
           score_(0.0),
           follows_(0),
           similars_(),
           subitems_() {}
-
-    Centroid(const Centroid &) = default;
-    Centroid(Centroid &&) = default;
-    Centroid &operator=(const Centroid &rhs) = default;
-    Centroid &operator=(Centroid &&) = default;
 
     //! Less than
     bool operator<(const Centroid &rhs) const {
@@ -63,7 +58,7 @@ struct IndexCluster : public IndexModule {
 
     //! Test if matchs the meta
     bool is_matched(const IndexMeta &meta) const {
-      if (size() != meta.element_size()) {
+      if (buffer_.size() != meta.element_size()) {
         return false;
       }
       for (const auto &it : subitems_) {
@@ -76,18 +71,21 @@ struct IndexCluster : public IndexModule {
 
     //! Set feature of centroid
     void set_feature(const void *feat, size_t bytes) {
+      cosine_sum_.clear();
       buffer_.assign(std::string(reinterpret_cast<const char *>(feat), bytes));
     }
 
     //! Set feature of centroid
-    template <typename T, typename Base>
-    void set_feature(const ailego::NumericalVector<T, Base> &feat) {
-      buffer_.assign(static_cast<const Base &>(feat));
+    template <typename T>
+    void set_feature(const ailego::NumericalVector<T> &feat) {
+      cosine_sum_.clear();
+      buffer_.assign(feat);
     }
 
     //! Set feature of centroid
     template <typename T>
     void set_feature(ailego::NumericalVector<T> &&feat) {
+      cosine_sum_.clear();
       buffer_.assign(std::forward<ailego::NumericalVector<T>>(feat));
     }
 
@@ -98,49 +96,28 @@ struct IndexCluster : public IndexModule {
 
     //! Set follows of centroid
     void set_follows(size_t count) {
-      if (follows_ != count) discard_cosine_sum();
+      if (follows_ != count) cosine_sum_.clear();
       follows_ = count;
     }
 
-    // A batch training record owns its sum after the feature prefix. The
-    // footer is in-memory only. On disk the sum has its own bundle entry.
+    // A cosine fit can be continued in batch mode. An empty vector denotes
+    // a seed without history, distinct from a sum that cancelled to zero.
     size_t cosine_sum_size() const {
-      const size_t bytes = buffer_.size();
-      if (!follows_ || bytes < sizeof(SumFooter)) return 0;
-      SumFooter footer;
-      std::memcpy(&footer, buffer_.data() + bytes - sizeof(footer),
-                  sizeof(footer));
-      if (footer.magic != kSumMagic || !footer.dimensions) return 0;
-      const size_t payload = bytes - sizeof(footer);
-      if (footer.dimensions > payload / sizeof(double)) return 0;
-      const size_t feature = payload - footer.dimensions * sizeof(double);
-      const size_t dim = static_cast<size_t>(footer.dimensions);
-      return matches_cosine_layout(feature, dim) ? dim : 0;
+      return cosine_sum_.size();
     }
 
-    std::vector<double> cosine_sum() const {
-      const size_t dim = cosine_sum_size();
-      std::vector<double> sum(dim);
-      if (dim) {
-        const size_t bytes = dim * sizeof(double);
-        const size_t offset = buffer_.size() - sizeof(SumFooter) - bytes;
-        std::memcpy(sum.data(), buffer_.data() + offset, bytes);
-      }
-      return sum;
+    const std::vector<double> &cosine_sum() const {
+      return cosine_sum_;
     }
 
-    bool set_cosine_sum(const std::vector<double> &sum) {
-      discard_cosine_sum();
-      if (sum.empty()) return true;
-      if (!follows_ || !matches_cosine_layout(buffer_.size(), sum.size())) {
-        return false;
+    bool set_cosine_sum(std::vector<double> sum) {
+      if (!sum.empty()) {
+        const size_t fp32 = sizeof(float) + sum.size() * sizeof(float);
+        const size_t fp16 =
+            sizeof(float) + sum.size() * sizeof(ailego::Float16);
+        if (!follows_ || (size() != fp32 && size() != fp16)) return false;
       }
-      const SumFooter footer{sum.size(), kSumMagic};
-      buffer_.reserve(buffer_.size() + sum.size() * sizeof(double) +
-                      sizeof(footer));
-      buffer_.append(reinterpret_cast<const char *>(sum.data()),
-                     sum.size() * sizeof(double));
-      buffer_.append(reinterpret_cast<const char *>(&footer), sizeof(footer));
+      cosine_sum_ = std::move(sum);
       return true;
     }
 
@@ -166,26 +143,26 @@ struct IndexCluster : public IndexModule {
 
     //! Retrieve feature buffer
     std::string *mutable_buffer() {
-      discard_cosine_sum();
+      cosine_sum_.clear();
       return &buffer_;
     }
 
-    //! Read-only feature view, valid until the centroid is modified.
-    std::string_view buffer() const & {
-      return {buffer_.data(), size()};
+    //! Retrieve feature buffer
+    const std::string &buffer() const {
+      return buffer_;
     }
 
     //! Retrieve feature vector
     template <typename T>
     ailego::NumericalVector<T> *mutable_vector() {
-      discard_cosine_sum();
+      cosine_sum_.clear();
       return static_cast<ailego::NumericalVector<T> *>(&buffer_);
     }
 
-    //! View only the feature, excluding any batch training data.
+    //! Retrieve feature vector
     template <typename T>
-    ailego::NumericalVector<T, std::string_view> vector() const & {
-      return buffer();
+    const ailego::NumericalVector<T> &vector() const {
+      return static_cast<const ailego::NumericalVector<T> &>(buffer_);
     }
 
     //! Retrieve feature pointer
@@ -193,11 +170,9 @@ struct IndexCluster : public IndexModule {
       return buffer_.data();
     }
 
-    //! Retrieve size of the routing feature in bytes.
+    //! Retrieve size of centroid in bytes
     size_t size() const {
-      const size_t dim = cosine_sum_size();
-      return dim ? buffer_.size() - sizeof(SumFooter) - dim * sizeof(double)
-                 : buffer_.size();
+      return buffer_.size();
     }
 
     //! Retrieve score of centroid
@@ -240,30 +215,13 @@ struct IndexCluster : public IndexModule {
     }
 
    private:
-    struct SumFooter {
-      uint64_t dimensions;
-      uint64_t magic;
-    };
-    // The tag contains NaNs in both FP16 and FP32 and cannot occur in
-    // ordinary finite floating-point features.
-    static constexpr uint64_t kSumMagic = 0x7fc07e017fc07e02ULL;
-
-    static bool matches_cosine_layout(size_t feature, size_t dim) {
-      return feature == sizeof(float) + dim * sizeof(float) ||
-             feature == sizeof(float) + dim * sizeof(ailego::Float16);
-    }
-
-    void discard_cosine_sum() {
-      const size_t feature_bytes = size();
-      if (feature_bytes != buffer_.size()) buffer_.resize(feature_bytes);
-    }
-
     //! Members
     std::string buffer_;
     double score_;
     size_t follows_;
     std::vector<const void *> similars_;
     std::vector<Centroid> subitems_;
+    std::vector<double> cosine_sum_;
   };
 
   //! Index Cluster Centroid List
@@ -298,6 +256,27 @@ struct IndexCluster : public IndexModule {
   //! Mount features
   virtual int mount(IndexFeatures::Pointer feats) = 0;
 
+ private:
+  // The original six virtual slots exchange vectors with a smaller element
+  // stride. Keep their signatures separate from the training representation.
+  struct LegacyCentroid;
+  using LegacyList = std::vector<LegacyCentroid>;
+  virtual int cluster_legacy(LegacyList &cents) {
+    return cluster_legacy(nullptr, cents);
+  }
+  virtual int cluster_legacy(IndexThreads::Pointer threads, LegacyList &cents);
+  virtual int classify_legacy(LegacyList &cents) {
+    return classify_legacy(nullptr, cents);
+  }
+  virtual int classify_legacy(IndexThreads::Pointer threads, LegacyList &cents);
+  virtual int label_legacy(const LegacyList &cents,
+                           std::vector<uint32_t> *out) {
+    return label_legacy(nullptr, cents, out);
+  }
+  virtual int label_legacy(IndexThreads::Pointer threads,
+                           const LegacyList &cents, std::vector<uint32_t> *out);
+
+ public:
   //! Cluster
   virtual int cluster(CentroidList &cents) {
     return this->cluster(nullptr, cents);

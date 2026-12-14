@@ -17,7 +17,6 @@
 #include <initializer_list>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <type_traits>
 #include <zvec/ailego/utility/type_helper.h>
 
@@ -82,10 +81,7 @@ template <typename T, typename TBase = std::string,
               typename std::enable_if<IsTriviallyCopyable<T>::value>::type>
 class NumericalVector : public TBase {
  public:
-  // A view is read-only even if the caller stores it in a non-const local.
-  using ValueType =
-      std::conditional_t<std::is_same_v<TBase, std::string_view>,
-                         const std::remove_cv_t<T>, std::remove_cv_t<T>>;
+  typedef typename std::remove_cv<T>::type ValueType;
   typedef ValueType *iterator;
   typedef const ValueType *const_iterator;
 
@@ -227,11 +223,7 @@ class NumericalVector : public TBase {
 
   //! Retrieve size of allocated storage
   size_t capacity() const {
-    if constexpr (std::is_same_v<TBase, std::string_view>) {
-      return size();
-    } else {
-      return TBase::capacity() / sizeof(ValueType);
-    }
+    return (TBase::capacity() / sizeof(ValueType));
   }
 
   //! Clear the vector

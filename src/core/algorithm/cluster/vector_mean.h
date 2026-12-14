@@ -271,6 +271,10 @@ class NumericalVectorMean : public VectorMean {
     return accums_;
   }
 
+  std::vector<double> take_sums() && {
+    return std::move(accums_);
+  }
+
  protected:
   //! Convert float type to another type
   template <typename U>

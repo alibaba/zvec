@@ -152,7 +152,7 @@ void CheckCosineRouting(IndexMeta::DataType type, const char *name) {
   EXPECT_EQ(1u, cents[1].follows());
   for (const auto &cent : cents) {
     const T *v = static_cast<const T *>(cent.feature());
-    const auto view = cent.vector<T>();
+    const auto &view = cent.vector<T>();
     ASSERT_EQ(kDim, view.size());
     EXPECT_EQ(v, view.data());
     EXPECT_EQ(meta.element_size(), cent.buffer().size());
@@ -259,6 +259,32 @@ TEST(KmeansCluster, AcceptsTurboCosineRecords) {
     ASSERT_EQ(0, cluster->label(threads, cents, &labels));
     EXPECT_EQ((std::vector<uint32_t>{1, 0, 1}), labels);
   }
+}
+
+TEST(KmeansCluster, Int8FeatureBytesCannotBeMistakenForCosineHistory) {
+  IndexMeta meta(IndexMeta::DT_INT8, 32);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  // All 32 bytes are coordinates, including the former cosine footer tag.
+  const uint64_t row[] = {0, 0, 1, 0x7fc07e017fc07e02ULL};
+  auto features = std::make_shared<CompactIndexFeatures>(meta);
+  features->emplace(row);
+  auto cluster = IndexFactory::CreateCluster("KmeansCluster");
+  ASSERT_NE(nullptr, cluster);
+  ASSERT_EQ(0, cluster->init(meta, Params()));
+  cluster->suggest(1);
+  ASSERT_EQ(0, cluster->mount(features));
+  auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
+  IndexCluster::CentroidList cents;
+  ASSERT_EQ(0, cluster->cluster(threads, cents));
+  ASSERT_EQ(1u, cents.size());
+  ASSERT_EQ(sizeof(row), cents[0].size());
+  EXPECT_EQ(0, std::memcmp(row, cents[0].feature(), sizeof(row)));
+  std::vector<uint32_t> labels;
+  ASSERT_EQ(0, cluster->label(threads, cents, &labels));
+  EXPECT_EQ((std::vector<uint32_t>{0}), labels);
+  IndexBundle::Pointer bundle;
+  ASSERT_EQ(0, IndexCluster::Serialize(meta, cents, &bundle));
+  EXPECT_EQ(2u, bundle->count());
 }
 
 TEST(KmeansCluster, BatchCosinePreservesSumAcrossCalls) {
@@ -390,29 +416,20 @@ class CosineBatchTest : public testing::Test {
   }
 };
 
-TEST_F(CosineBatchTest, KeepsCentroidLayoutAndRoutingFeatureSize) {
-  struct OriginalCentroid {
-    std::string buffer;
-    double score;
-    size_t follows;
-    std::vector<const void *> similars;
-    std::vector<IndexCluster::Centroid> subitems;
-  };
-  static_assert(sizeof(OriginalCentroid) == sizeof(IndexCluster::Centroid));
-  static_assert(alignof(OriginalCentroid) == alignof(IndexCluster::Centroid));
-
+TEST_F(CosineBatchTest, KeepsRoutingFeatureAccessorsAndSize) {
   EXPECT_EQ(meta.element_size(), centers[0].buffer().size());
   train(centers, {x, nx, x});
   ASSERT_EQ(1u, centers.size());
   const auto &cent = centers[0];
+  static_assert(std::is_same_v<decltype(cent.buffer()), const std::string &>);
+  static_assert(std::is_same_v<decltype(cent.vector<float>()),
+                               const NumericalVector<float> &>);
   EXPECT_TRUE(cent.is_matched(meta));
   EXPECT_EQ(meta.element_size(), cent.size());
   EXPECT_EQ(cent.size(), cent.buffer().size());
   EXPECT_EQ(cent.feature(), cent.buffer().data());
-  auto view = cent.vector<float>();
-  static_assert(std::is_same_v<decltype(view.data()), const float *>);
+  const auto &view = cent.vector<float>();
   ASSERT_EQ(3u, view.size());
-  EXPECT_EQ(view.size(), view.capacity());
   EXPECT_EQ(cent.feature(), view.data());
   EXPECT_FLOAT_EQ(1.f, view.back());
   EXPECT_EQ(view.end(), view.begin() + 3);
@@ -435,6 +452,50 @@ TEST_F(CosineBatchTest, KeepsCentroidLayoutAndRoutingFeatureSize) {
   EXPECT_EQ(cent.buffer(), copy.buffer());
   copy.set_feature(copy.vector<float>());
   EXPECT_EQ(cent.buffer(), copy.buffer());
+}
+
+TEST_F(CosineBatchTest, FeatureCopiesSurviveMutation) {
+  train(centers, {x, nx, x});
+  auto &cent = centers.at(0);
+  auto bytes = cent.buffer();
+  auto coords = cent.vector<float>();
+  (*cent.mutable_vector<float>())[0] = 0.5f;
+  EXPECT_NE(bytes.data(), cent.feature());
+  EXPECT_NE(coords.data(), cent.feature());
+  EXPECT_EQ(0, std::memcmp(bytes.data(), x, sizeof(x)));
+  EXPECT_FLOAT_EQ(1.f, coords[0]);
+}
+
+TEST_F(CosineBatchTest, SwitchingToBatchKeepsTheUnnormalizedSum) {
+  cluster = IndexFactory::CreateCluster("KmeansCluster");
+  ASSERT_NE(nullptr, cluster);
+  ASSERT_EQ(0, cluster->init(meta, Params()));
+  train(centers, {x, nx, x});
+  check(centers.at(0), 3, 1, 0);
+  Params params;
+  params.set(KMEANS_CLUSTER_BATCH, true);
+  ASSERT_EQ(0, cluster->update(params));
+  train(centers, {y});
+  check(centers.at(0), 4, 1, 1);
+}
+
+TEST_F(CosineBatchTest, ResumesOrdinaryFitFromCheckpointInBatchMode) {
+  auto initial = IndexFactory::CreateCluster("KmeansCluster");
+  ASSERT_NE(nullptr, initial);
+  ASSERT_EQ(0, initial->init(meta, Params()));
+  auto rows = std::make_shared<CompactIndexFeatures>(meta);
+  rows->emplace(x);
+  rows->emplace(nx);
+  ASSERT_EQ(0, initial->mount(rows));
+  ASSERT_EQ(0, initial->cluster(threads, centers));
+
+  // The fallback direction is x, but the two samples cancel exactly.
+  IndexBundle::Pointer bundle;
+  ASSERT_EQ(0, IndexCluster::Serialize(meta, centers, &bundle));
+  Centers restored;
+  ASSERT_EQ(0, IndexCluster::Deserialize(meta, bundle, &restored));
+  train(restored, {y});
+  check(restored.at(0), 3, 0, 1);
 }
 
 TEST_F(CosineBatchTest, KeepsIndependentHistoriesWithIdenticalDirections) {

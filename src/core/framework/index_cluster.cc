@@ -23,6 +23,84 @@
 namespace zvec {
 namespace core {
 
+// Clients built before cosine history was introduced own their vectors and
+// destroy them with the original stride. Only convert at that ABI boundary.
+struct IndexCluster::LegacyCentroid {
+  std::string buffer;
+  double score;
+  size_t follows;
+  std::vector<const void *> similars;
+  LegacyList subitems;
+
+  static CentroidList Import(const LegacyList &src) {
+    CentroidList dest;
+    dest.reserve(src.size());
+    for (const auto &item : src) {
+      auto &cent = dest.emplace_back(item.buffer.data(), item.buffer.size());
+      cent.set_score(item.score);
+      cent.set_follows(item.follows);
+      cent.set_similars(item.similars);
+      cent.set_subitems(Import(item.subitems));
+    }
+    return dest;
+  }
+
+  // A v1 client has no separate storage for a sum. Return its historical
+  // arithmetic mean so a subsequent batch can recover mean * follows.
+  template <typename T>
+  static void WriteMean(const Centroid &cent, std::string *feature) {
+    const auto &sum = cent.cosine_sum();
+    for (size_t i = 0; i < sum.size(); ++i) {
+      const T value = static_cast<float>(sum[i] / cent.follows());
+      std::memcpy(feature->data() + i * sizeof(T), &value, sizeof(T));
+    }
+  }
+
+  static void Export(const CentroidList &src, LegacyList &dest) {
+    dest.resize(src.size());
+    for (size_t i = 0; i < src.size(); ++i) {
+      const auto &cent = src[i];
+      auto &item = dest[i];
+      item.buffer = cent.buffer();
+      const size_t dim = cent.cosine_sum().size();
+      if (dim && cent.follows()) {
+        if (cent.size() == dim * sizeof(float) + sizeof(float)) {
+          WriteMean<float>(cent, &item.buffer);
+        } else if (cent.size() ==
+                   dim * sizeof(ailego::Float16) + sizeof(float)) {
+          WriteMean<ailego::Float16>(cent, &item.buffer);
+        }
+      }
+      item.score = cent.score();
+      item.follows = cent.follows();
+      item.similars = cent.similars();
+      Export(cent.subitems(), item.subitems);
+    }
+  }
+};
+
+int IndexCluster::cluster_legacy(IndexThreads::Pointer threads,
+                                 LegacyList &cents) {
+  auto training = LegacyCentroid::Import(cents);
+  int result = cluster(std::move(threads), training);
+  if (result == 0) LegacyCentroid::Export(training, cents);
+  return result;
+}
+
+int IndexCluster::classify_legacy(IndexThreads::Pointer threads,
+                                  LegacyList &cents) {
+  auto training = LegacyCentroid::Import(cents);
+  int result = classify(std::move(threads), training);
+  if (result == 0) LegacyCentroid::Export(training, cents);
+  return result;
+}
+
+int IndexCluster::label_legacy(IndexThreads::Pointer threads,
+                               const LegacyList &cents,
+                               std::vector<uint32_t> *out) {
+  return label(std::move(threads), LegacyCentroid::Import(cents), out);
+}
+
 static const std::string CLUSTER_CENTROIDS_FEATURES_NAME =
     "IndexCluster.Centroids.Features";
 static const std::string CLUSTER_CENTROIDS_INDEXES_NAME =
@@ -84,7 +162,9 @@ static int RestoreCosineSums(
     for (double value : sum) {
       if (!std::isfinite(value)) return IndexError_InvalidFormat;
     }
-    if (!items[ordinal]->set_cosine_sum(sum)) return IndexError_InvalidFormat;
+    if (!items[ordinal]->set_cosine_sum(std::move(sum))) {
+      return IndexError_InvalidFormat;
+    }
   }
   return 0;
 }

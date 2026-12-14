@@ -401,8 +401,8 @@ static inline void PurgeCentroids(IndexCluster::CentroidList &cents,
 
 // A cancelling cluster has a valid zero sum but no new direction to write.
 template <typename T>
-static bool WriteCosineDirection(const std::vector<double> &sums,
-                                 std::string *buffer) {
+static bool WriteCosineDirection(const VectorMean &accum, std::string *buffer) {
+  const auto &sums = static_cast<const NumericalVectorMean<T> &>(accum).sums();
   double squared_norm = 0.0;
   for (double x : sums) {
     squared_norm += x * x;
@@ -420,13 +420,15 @@ static bool WriteCosineDirection(const std::vector<double> &sums,
 }
 
 template <typename T>
-static void UpdateCosineCentroid(VectorMean &accum, bool batch,
+static void UpdateCosineCentroid(VectorMean &accum,
                                  IndexCluster::Centroid *centroid) {
-  auto &mean = static_cast<NumericalVectorMean<T> &>(accum);
   const bool finite =
-      WriteCosineDirection<T>(mean.sums(), centroid->mutable_buffer());
-  if (finite && batch && centroid->follows()) {
-    centroid->set_cosine_sum(mean.sums());
+      WriteCosineDirection<T>(accum, centroid->mutable_buffer());
+  // update() can enable batch mode after an ordinary Lloyd fit. A unit
+  // direction and a count alone cannot recover the original sum.
+  if (finite && centroid->follows()) {
+    auto &mean = static_cast<NumericalVectorMean<T> &>(accum);
+    centroid->set_cosine_sum(std::move(mean).take_sums());
   }
 }
 
@@ -566,9 +568,9 @@ int KmeansCluster::cluster(IndexThreads::Pointer threads,
           !cent.cosine_sum_size()) {
         auto &prior = batch_means_->at(i);
         if (meta_.data_type() == IndexMeta::DT_FP32) {
-          UpdateCosineCentroid<float>(prior, false, &cent);
+          WriteCosineDirection<float>(prior, cent.mutable_buffer());
         } else {
-          UpdateCosineCentroid<ailego::Float16>(prior, false, &cent);
+          WriteCosineDirection<ailego::Float16>(prior, cent.mutable_buffer());
         }
       }
     }
@@ -936,9 +938,9 @@ void KmeansCluster::update_centroid_thread(size_t column,
   }
 
   if (meta_.data_type() == IndexMeta::DT_FP32) {
-    UpdateCosineCentroid<float>(*accum, batch_, centroid);
+    UpdateCosineCentroid<float>(*accum, centroid);
   } else {
-    UpdateCosineCentroid<ailego::Float16>(*accum, batch_, centroid);
+    UpdateCosineCentroid<ailego::Float16>(*accum, centroid);
   }
 }
 
