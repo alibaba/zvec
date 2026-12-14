@@ -3627,8 +3627,9 @@ zvec_collection_optimize(zvec_collection_t *collection);
  * @return true if this call requested cancellation before commit, false if
  *         optimize is idle, already cancelling, or past its cancellation point.
  *         A NULL handle also returns false.
- * @note Optimize finishes any in-progress seal of buffered writes and releases
- *       unpublished outputs before returning ZVEC_ERROR_CANCELLED.
+ * @note Optimize finishes any in-progress seal and attempts cleanup before
+ *       returning ZVEC_ERROR_CANCELLED. A later optimize or writable open
+ *       retries removal of unpublished vector index files left by this build.
  * @note This function can be called from another thread or a POSIX signal
  *       handler. Make the handle available to the handler before enabling the
  *       signal, and keep it alive until all handler invocations have finished.

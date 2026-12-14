@@ -1149,13 +1149,13 @@ Status SegmentHelper::ExecuteCreateVectorIndexTask(
     return task.input_segment_->create_all_vector_indexes(
         task.concurrency_, &task.output_segment_meta_,
         &task.output_vector_indexers_, &task.output_quant_vector_indexers_,
-        stop_flag);
+        stop_flag, &task.failed_index_unlink_);
   } else {
     return task.input_segment_->create_vector_index(
         task.column_to_build_vector_index_, task.index_params_,
         task.concurrency_, &task.output_segment_meta_,
         &task.output_vector_indexers_, &task.output_quant_vector_indexers_,
-        stop_flag);
+        stop_flag, &task.failed_index_unlink_);
   }
 }
 

@@ -442,7 +442,8 @@ class MockSegment : public Segment {
           *vector_indexers,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *quant_vector_indexers,
-      std::atomic<bool> * /*stop_flag*/) override {
+      std::atomic<bool> * /*stop_flag*/,
+      std::string * /*failed_unlink*/) override {
     return Status::OK();
   }
 
@@ -453,7 +454,8 @@ class MockSegment : public Segment {
           *vector_indexers,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *quant_vector_indexers,
-      std::atomic<bool> * /*stop_flag*/) override {
+      std::atomic<bool> * /*stop_flag*/,
+      std::string * /*failed_unlink*/) override {
     return Status::OK();
   }
 

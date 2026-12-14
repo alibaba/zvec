@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
@@ -22,6 +23,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
@@ -208,6 +210,11 @@ class CollectionImpl : public Collection {
 
   void cleanup_orphan_segment_dirs(const Version &version);
 
+  void cleanup_unpublished_indexes(const SegmentMeta &segment);
+
+  void discard_optimize_outputs(const std::vector<SegmentTask::Ptr> &tasks,
+                                const std::vector<std::string> &moved_dirs);
+
   Status acquire_file_lock(bool create = false);
 
   Status init_version_manager();
@@ -363,6 +370,10 @@ class CollectionImpl : public Collection {
   // The cancelling thread and the publishing thread both disarm it (true).
   static_assert(std::atomic<bool>::is_always_lock_free);
   std::atomic<bool> optimize_stop_{true};
+
+  // Only this handle's unpublished outputs go here. Sealed segment and block
+  // IDs allocated by this handle are never reused during its lifetime.
+  std::unordered_set<std::string> pending_index_unlinks_;
 
   std::atomic<SegmentID> segment_id_allocator_;
   std::atomic<SegmentID> tmp_segment_id_allocator_{0};
@@ -981,7 +992,7 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_drop_scalar_index_task(
 
 // Each compact task owns a private directory. An index-only task instead
 // creates individual, unpublished blocks alongside the live segment's blocks.
-static void discard_optimize_outputs(
+void CollectionImpl::discard_optimize_outputs(
     const std::vector<SegmentTask::Ptr> &tasks,
     const std::vector<std::string> &moved_dirs) {
   auto remove_dir = [](const std::string &dir) {
@@ -990,10 +1001,11 @@ static void discard_optimize_outputs(
                dir.c_str());
     }
   };
-  auto discard_indexes = [](const auto &indexers) {
+  auto discard_indexes = [&](const auto &indexers) {
     for (const auto &[column, indexer] : indexers) {
       auto s = indexer->destroy();
       if (!s.ok()) {
+        pending_index_unlinks_.insert(indexer->index_file_path());
         LOG_WARN("Failed to remove unpublished index %s: %s",
                  indexer->index_file_path().c_str(), s.c_str());
       }
@@ -1007,6 +1019,9 @@ static void discard_optimize_outputs(
     } else if (auto *build = std::get_if<CreateVectorIndexTask>(&info)) {
       discard_indexes(build->output_vector_indexers_);
       discard_indexes(build->output_quant_vector_indexers_);
+      if (!build->failed_index_unlink_.empty()) {
+        pending_index_unlinks_.insert(build->failed_index_unlink_);
+      }
     }
   }
   for (const auto &dir : moved_dirs) {
@@ -1062,11 +1077,22 @@ Status CollectionImpl::optimize_locked(const OptimizeOptions &options,
         get_all_persist_segments();  // will not return writing segment
   }
 
-  if (persist_segments.empty()) {
-    return Status::OK();
-  }
-
   // Phase 2: lock-free optimize. Readers and writers proceed freely.
+  for (auto it = pending_index_unlinks_.begin();
+       it != pending_index_unlinks_.end();) {
+    if (optimize_stop_.load(std::memory_order_relaxed))
+      return Status::Cancelled();
+    const auto ec = FileHelper::RemoveUnpublishedIndex(
+        ailego::FileHelper::PathFromUtf8(*it));
+    if (ec) {
+      LOG_WARN("Failed to retry unpublished index removal %s: %s", it->c_str(),
+               ec.message().c_str());
+      ++it;
+    } else {
+      it = pending_index_unlinks_.erase(it);
+    }
+  }
+  if (persist_segments.empty()) return Status::OK();
   auto delete_store_clone = delete_store_->clone();
   auto tasks =
       build_compact_task(schema_, persist_segments, options.concurrency_,
@@ -2571,7 +2597,12 @@ Status CollectionImpl::recovery() {
   writing_segment_ = writing_segment.value();
   segment_id_allocator_.store(v.next_segment_id());
 
-  // recover id map & delete store
+  if (!options_.read_only_) {
+    for (const auto &meta : segment_metas) {
+      cleanup_unpublished_indexes(*meta);
+    }
+  }
+
   return Status::OK();
 }
 
@@ -2603,6 +2634,92 @@ Status CollectionImpl::recover_idmap_and_delete_store() {
   return Status::OK();
 }
 
+// Both segment and block names use canonical decimal uint32 IDs.
+static bool parse_storage_id(std::string_view text, uint32_t *id) {
+  if (text.empty() || (text.size() > 1 && text.front() == '0')) return false;
+  const char *end = text.data() + text.size();
+  const auto parsed = std::from_chars(text.data(), end, *id);
+  return parsed.ec == std::errc{} && parsed.ptr == end;
+}
+
+// Only the engine's exact <vector field>.(q)index.<id>.proxima names are
+// candidates. Other files alongside the blocks belong to their owners.
+static bool parse_vector_block_file(const std::filesystem::path &name,
+                                    const CollectionSchema &schema,
+                                    BlockID *id) {
+  if (name.extension() != ".proxima") return false;
+  auto stem = name.stem();
+  const auto number = ailego::FileHelper::PathToUtf8(stem.extension());
+  if (number.size() < 2 ||
+      !parse_storage_id(std::string_view(number).substr(1), id))
+    return false;
+  const auto prefix = stem.stem();
+  return (prefix.extension() == ".index" || prefix.extension() == ".qindex") &&
+         schema.get_vector_field(ailego::FileHelper::PathToUtf8(prefix.stem()));
+}
+
+// Called only for sealed segments under exclusive collection ownership, with
+// no concurrent maintenance. The active writer can own unmanifested blocks.
+void CollectionImpl::cleanup_unpublished_indexes(const SegmentMeta &segment) {
+  namespace fs = std::filesystem;
+  const auto dir = FileHelper::MakeSegmentPath(path_, segment.id());
+  const auto path = ailego::FileHelper::PathFromUtf8(dir);
+  std::error_code ec;
+  auto status = fs::symlink_status(path, ec);
+  if (!ec && !fs::is_directory(status)) return;
+
+  std::unordered_multimap<BlockID, fs::path> referenced;
+  for (const auto &block : segment.persisted_blocks()) {
+    const bool quantized = block.type() == BlockType::VECTOR_INDEX_QUANTIZE;
+    if (!quantized && block.type() != BlockType::VECTOR_INDEX) continue;
+    for (const auto &column : block.columns()) {
+      auto file =
+          quantized
+              ? FileHelper::MakeQuantizeVectorIndexPath(dir, column, block.id())
+              : FileHelper::MakeVectorIndexPath(dir, column, block.id());
+      referenced.emplace(block.id(), ailego::FileHelper::PathFromUtf8(file));
+    }
+  }
+
+  std::vector<fs::path> orphans;
+  if (!ec) {
+    for (fs::directory_iterator it(path, ec), end; !ec && it != end;
+         it.increment(ec)) {
+      const auto &file = it->path();
+      const auto name = file.filename();
+      BlockID id;
+      if (!parse_vector_block_file(name, *schema_, &id)) continue;
+      const auto file_status = it->symlink_status(ec);
+      if (ec) break;
+      if (!fs::is_regular_file(file_status)) continue;
+      const auto range = referenced.equal_range(id);
+      // The same published file can have a different spelling on a
+      // case-insensitive filesystem. Fail closed if its identity is unknown.
+      const bool published =
+          std::any_of(range.first, range.second, [&](const auto &entry) {
+            return entry.second.filename() == name ||
+                   fs::equivalent(entry.second, file, ec) || ec;
+          });
+      if (ec) break;
+      if (!published) orphans.push_back(file);
+    }
+  }
+  if (ec) {
+    LOG_WARN("Failed to scan sealed segment for unpublished indexes: %s: %s",
+             dir.c_str(), ec.message().c_str());
+    return;
+  }
+
+  for (const auto &file : orphans) {
+    ec = FileHelper::RemoveUnpublishedIndex(file);
+    if (ec) {
+      LOG_WARN("Failed to remove unpublished index %s: %s",
+               ailego::FileHelper::PathToUtf8(file).c_str(),
+               ec.message().c_str());
+    }
+  }
+}
+
 // Removes segment directories that `version` does not reference: numeric
 // directories absent from the persisted set and the writing segment, plus
 // `<id>.tmp` compact outputs that were never renamed. Best-effort: a
@@ -2617,28 +2734,6 @@ void CollectionImpl::cleanup_orphan_segment_dirs(const Version &version) {
   if (version.writing_segment_meta()) {
     referenced_ids.insert(version.writing_segment_meta()->id());
   }
-
-  // A name counts as a segment id only if it round-trips through the id
-  // formatting (all digits, no leading zeros, fits SegmentID); anything
-  // else was not created by the collection and is left untouched.
-  auto parse_segment_id = [](const std::string &name, SegmentID *id) {
-    if (name.empty() || name.size() > 10) {
-      return false;
-    }
-    uint64_t value = 0;
-    for (char c : name) {
-      if (c < '0' || c > '9') {
-        return false;
-      }
-      value = value * 10 + (c - '0');
-    }
-    if (value > std::numeric_limits<SegmentID>::max() ||
-        std::to_string(value) != name) {
-      return false;
-    }
-    *id = static_cast<SegmentID>(value);
-    return true;
-  };
 
   // Collect candidates first and remove them after the scan: deleting an
   // entry while iterating a directory is implementation-defined, and this
@@ -2662,7 +2757,7 @@ void CollectionImpl::cleanup_orphan_segment_dirs(const Version &version) {
       }
 
       SegmentID segment_id = 0;
-      if (parse_segment_id(stem, &segment_id) &&
+      if (parse_storage_id(stem, &segment_id) &&
           (is_tmp || referenced_ids.count(segment_id) == 0)) {
         orphan_names.push_back(name);
       }

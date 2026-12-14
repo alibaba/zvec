@@ -254,7 +254,9 @@ class Collection:
         a Python signal handler, run ``optimize()`` on a worker thread so the
         main interpreter thread can execute the handler.
         The optimize call waits for any in-progress seal of buffered writes
-        and cleanup of unpublished indexes before raising ``InterruptedError``.
+        and attempts cleanup before raising ``InterruptedError``. If removing
+        an unpublished vector index file fails, a later optimize or writable
+        open retries removal.
 
         Returns:
             bool: True if this call requested cancellation before commit.

@@ -211,7 +211,7 @@ class SegmentImpl : public Segment,
           *vector_indexers,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *quant_vector_indexers,
-      std::atomic<bool> *stop_flag) override;
+      std::atomic<bool> *stop_flag, std::string *failed_unlink) override;
 
   Status create_vector_index(
       const std::string &column, const IndexParams::Ptr &index_params,
@@ -220,7 +220,7 @@ class SegmentImpl : public Segment,
           *vector_indexers,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *quant_vector_indexers,
-      std::atomic<bool> *stop_flag) override;
+      std::atomic<bool> *stop_flag, std::string *failed_unlink) override;
 
   Status drop_vector_index(
       const std::string &column, SegmentMeta::Ptr *new_segment_meta,
@@ -340,7 +340,8 @@ class SegmentImpl : public Segment,
   Result<VectorColumnIndexer::Ptr> merge_vector_indexer(
       const std::string &index_file_path, const FieldSchema &field,
       const std::vector<VectorColumnIndexer::Ptr> &source_indexers,
-      int concurrency, std::atomic<bool> *stop_flag);
+      int concurrency, std::atomic<bool> *stop_flag,
+      std::string *failed_unlink);
 
   // Helper functions for Insert/Update/Upsert/Delete
   template <typename ValueType>
@@ -1841,7 +1842,7 @@ Status SegmentImpl::create_all_vector_indexes(
     std::unordered_map<std::string, VectorColumnIndexer::Ptr> *vector_indexers,
     std::unordered_map<std::string, VectorColumnIndexer::Ptr>
         *quant_vector_indexers,
-    std::atomic<bool> *stop_flag) {
+    std::atomic<bool> *stop_flag, std::string *failed_unlink) {
   const auto &vector_fields = collection_schema_->vector_fields();
 
   auto new_segment_meta = std::make_shared<SegmentMeta>(*segment_meta_);
@@ -1851,7 +1852,7 @@ Status SegmentImpl::create_all_vector_indexes(
   for (const auto &field : vector_fields) {
     auto s = create_vector_index(
         field->name(), field->index_params(), concurrency, &new_segment_meta,
-        vector_indexers, quant_vector_indexers, stop_flag);
+        vector_indexers, quant_vector_indexers, stop_flag, failed_unlink);
     CHECK_RETURN_STATUS(s);
     vector_field_names.insert(field->name());
   }
@@ -1865,7 +1866,7 @@ Status SegmentImpl::create_all_vector_indexes(
 Result<VectorColumnIndexer::Ptr> SegmentImpl::merge_vector_indexer(
     const std::string &index_file_path, const FieldSchema &field,
     const std::vector<VectorColumnIndexer::Ptr> &source_indexers,
-    int concurrency, std::atomic<bool> *stop_flag) {
+    int concurrency, std::atomic<bool> *stop_flag, std::string *failed_unlink) {
   if (stop_flag && stop_flag->load(std::memory_order_relaxed)) {
     return tl::make_unexpected(Status::Cancelled());
   }
@@ -1880,10 +1881,12 @@ Result<VectorColumnIndexer::Ptr> SegmentImpl::merge_vector_indexer(
     if (keep_output) return;
     if (open_status.ok()) vector_indexer->close();
     vector_indexer.reset();
-    if (FileHelper::FileExists(index_file_path) &&
-        !FileHelper::RemoveFile(index_file_path)) {
-      LOG_WARN("Failed to remove unpublished index %s",
-               index_file_path.c_str());
+    const auto ec = FileHelper::RemoveUnpublishedIndex(
+        ailego::FileHelper::PathFromUtf8(index_file_path));
+    if (ec) {
+      if (failed_unlink) *failed_unlink = index_file_path;
+      LOG_WARN("Failed to remove unpublished index %s: %s",
+               index_file_path.c_str(), ec.message().c_str());
     }
   });
   CHECK_RETURN_STATUS_EXPECTED(open_status);
@@ -1915,7 +1918,7 @@ Status SegmentImpl::create_vector_index(
     std::unordered_map<std::string, VectorColumnIndexer::Ptr> *vector_indexers,
     std::unordered_map<std::string, VectorColumnIndexer::Ptr>
         *quant_vector_indexers,
-    std::atomic<bool> *stop_flag) {
+    std::atomic<bool> *stop_flag, std::string *failed_unlink) {
   if (stop_flag && stop_flag->load(std::memory_order_relaxed))
     return Status::Cancelled();
   auto field = collection_schema_->get_vector_field(column);
@@ -1953,9 +1956,9 @@ Status SegmentImpl::create_vector_index(
           index_file_path.c_str());
       FileHelper::RemoveFile(index_file_path);
     }
-    auto vector_indexer =
-        merge_vector_indexer(index_file_path, *field_with_new_index_params,
-                             vector_indexers_[column], concurrency, stop_flag);
+    auto vector_indexer = merge_vector_indexer(
+        index_file_path, *field_with_new_index_params, vector_indexers_[column],
+        concurrency, stop_flag, failed_unlink);
     if (!vector_indexer.has_value()) {
       return vector_indexer.error();
     }
@@ -2021,7 +2024,7 @@ Status SegmentImpl::create_vector_index(
       }
       auto vector_indexer = merge_vector_indexer(
           index_file_path, *field_with_flat, vector_indexers_[column],
-          concurrency, stop_flag);
+          concurrency, stop_flag, failed_unlink);
       if (!vector_indexer.has_value()) {
         return vector_indexer.error();
       }
@@ -2096,9 +2099,9 @@ Status SegmentImpl::create_vector_index(
       }
     }
 
-    auto vector_indexer =
-        merge_vector_indexer(index_file_path, *field_for_quantize,
-                             *quantize_sources, concurrency, stop_flag);
+    auto vector_indexer = merge_vector_indexer(
+        index_file_path, *field_for_quantize, *quantize_sources, concurrency,
+        stop_flag, failed_unlink);
     if (!vector_indexer.has_value()) {
       return vector_indexer.error();
     }

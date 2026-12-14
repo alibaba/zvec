@@ -4403,6 +4403,173 @@ TEST_F(CollectionTest, Feature_Recovery_Orphan_Segment_Dirs_Removed) {
       collection->add_column(field_schema, "int32", AddColumnOptions()).ok());
 }
 
+TEST_F(CollectionTest, OptimizeRetriesOnlyItsOwnFailedIndexUnlinks) {
+  namespace fs = std::filesystem;
+  auto schema = make_schema();
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "vec", DataType::VECTOR_FP32, 32, false,
+                      std::make_shared<HnswIndexParams>(MetricType::IP, 16, 200,
+                                                        QuantizeType::INT8)))
+                  .ok());
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+  {
+    DirectoryWriteBlockerForTest probe(col_path);
+    if (!probe.enabled()) GTEST_SKIP() << probe.skip_reason();
+  }
+  // Multiple input blocks require both a merged raw block and a quantized graph.
+  for (int start = 0; start < 4096; start += 1024) {
+    ASSERT_TRUE(TestHelper::CollectionInsertDoc(
+                    collection_, start, start + 1024, false, false, true)
+                    .ok());
+    ASSERT_TRUE(collection_->flush().ok());
+  }
+  ASSERT_TRUE(collection_->create_iterator().has_value());
+  auto manager = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manager.has_value()) << manager.error().message();
+  const auto segments =
+      manager.value()->get_current_version().persisted_segment_metas();
+  ASSERT_EQ(segments.size(), 1u);
+  const fs::path dir = FileHelper::MakeSegmentPath(col_path, segments[0]->id());
+  const auto unrelated = dir / "vec.index.999999.proxima";
+  ASSERT_TRUE(std::ofstream(unrelated) << "sentinel");
+  auto index_files = [&] {
+    std::set<fs::path> files;
+    for (const auto &entry : fs::directory_iterator(dir)) {
+      if (entry.path().extension() == ".proxima") files.insert(entry.path());
+    }
+    return files;
+  };
+  const auto original = index_files();
+  auto job = std::async(std::launch::async, [&] {
+    return collection_->optimize(OptimizeOptions{1});
+  });
+  // The second new file is the quantized graph, after the raw merge succeeded.
+  std::set<fs::path> staged;
+  while (staged.size() < 2) {
+    for (const auto &path : index_files()) {
+      if (!original.count(path)) staged.insert(path);
+    }
+    if (staged.size() < 2) {
+      ASSERT_NE(job.wait_for(std::chrono::milliseconds(1)),
+                std::future_status::ready);
+    }
+  }
+  DirectoryWriteBlockerForTest blocker(dir.string());
+  ASSERT_TRUE(blocker.enabled()) << blocker.skip_reason();
+  ASSERT_TRUE(collection_->cancel_optimize());
+  ASSERT_EQ(job.get().code(), StatusCode::CANCELLED);
+  ASSERT_EQ(staged.size(), 2u);
+  for (const auto &path : staged)
+    ASSERT_TRUE(fs::is_regular_file(path)) << path;
+
+  blocker.restore();
+  ASSERT_TRUE(collection_->optimize(OptimizeOptions{1}).ok());
+  for (const auto &path : staged) EXPECT_FALSE(fs::exists(path)) << path;
+  std::string contents;
+  ASSERT_TRUE(std::ifstream(unrelated) >> contents);
+  EXPECT_EQ(contents, "sentinel");
+  EXPECT_EQ(collection_->stats().value().index_completeness.at("vec"), 1.0f);
+}
+
+TEST_F(CollectionTest, WritableRecoveryRemovesUnpublishedVectorIndexes) {
+  namespace fs = std::filesystem;
+  auto schema = make_schema();
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "vec", DataType::VECTOR_FP32, 8, false,
+                      std::make_shared<HnswIndexParams>(MetricType::IP, 8, 50,
+                                                        QuantizeType::INT8)))
+                  .ok());
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+  constexpr int kRows = 64;
+  std::vector<Doc> docs;
+  std::vector<std::string> keys;
+  for (int i = 0; i < kRows; ++i) {
+    docs.push_back(TestHelper::CreateDoc(i, schema));
+    keys.push_back(docs.back().pk());
+  }
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(docs), kRows));
+  ASSERT_TRUE(collection_->optimize(OptimizeOptions{1}).ok());
+  ASSERT_TRUE(collection_->close().ok());
+  collection_.reset();
+
+  auto manager = VersionManager::Recovery(col_path);
+  ASSERT_TRUE(manager.has_value()) << manager.error().message();
+  const auto version = manager.value()->get_current_version();
+  ASSERT_EQ(version.persisted_segment_metas().size(), 1u);
+  const fs::path sealed = FileHelper::MakeSegmentPath(
+      col_path, version.persisted_segment_metas().front()->id());
+  const fs::path writing = FileHelper::MakeSegmentPath(
+      col_path, version.writing_segment_meta()->id());
+  std::vector<fs::path> published;
+  for (const auto &entry : fs::directory_iterator(sealed)) {
+    if (entry.path().extension() == ".proxima")
+      published.push_back(entry.path());
+  }
+  ASSERT_EQ(published.size(), 2u);
+
+  // Unlink failed after the build, leaving both outputs beside live blocks.
+  const std::vector<fs::path> orphans{sealed / "vec.index.123.proxima",
+                                      sealed / "vec.qindex.124.proxima"};
+  const std::vector<fs::path> keep{sealed / "vec.index.0123.proxima",
+                                   sealed / "vec.index.4294967296.proxima",
+                                   sealed / "vec.index.123.proxima.saved",
+                                   sealed / "other.index.123.proxima",
+                                   writing / "vec.index.123.proxima"};
+  for (const auto &path : orphans) {
+    ASSERT_FALSE(fs::exists(path));
+    ASSERT_TRUE(std::ofstream(path) << "unpublished");
+  }
+  for (const auto &path : keep) {
+    ASSERT_FALSE(fs::exists(path));
+    ASSERT_TRUE(std::ofstream(path) << "sentinel");
+  }
+  const auto similarly_named_dir = sealed / "vec.qindex.125.proxima";
+  ASSERT_TRUE(fs::create_directory(similarly_named_dir));
+  const auto link = sealed / "vec.index.126.proxima";
+  const auto target = sealed / "user-note.txt";
+  ASSERT_TRUE(std::ofstream(target) << "sentinel");
+  std::error_code link_error;
+  fs::create_symlink(target.filename(), link, link_error);
+#ifdef _WIN32
+  // Creating a symlink can require a privilege unavailable to the test user.
+  ASSERT_TRUE(!link_error || link_error.value() == ERROR_PRIVILEGE_NOT_HELD ||
+              link_error == std::errc::permission_denied)
+      << link_error;
+#else
+  ASSERT_FALSE(link_error) << link_error;
+#endif
+
+  options_.read_only_ = true;
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  for (const auto &path : orphans) EXPECT_TRUE(fs::exists(path)) << path;
+  options_.read_only_ = false;
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  for (const auto &path : orphans) EXPECT_FALSE(fs::exists(path)) << path;
+  for (const auto &path : keep) EXPECT_TRUE(fs::is_regular_file(path)) << path;
+  for (const auto &path : published)
+    EXPECT_TRUE(fs::is_regular_file(path)) << path;
+  EXPECT_TRUE(fs::is_directory(similarly_named_dir));
+  if (!link_error) {
+    ASSERT_TRUE(fs::is_symlink(fs::symlink_status(link)));
+    EXPECT_EQ(fs::read_symlink(link), target.filename());
+  }
+  std::string contents;
+  ASSERT_TRUE(std::ifstream(target) >> contents);
+  EXPECT_EQ(contents, "sentinel");
+  auto fetched = collection_->fetch(keys);
+  ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+  for (const auto &doc : docs) {
+    ASSERT_NE(fetched->at(doc.pk()), nullptr);
+    EXPECT_EQ(*fetched->at(doc.pk()), doc);
+  }
+  std::vector<Doc> next{TestHelper::CreateDoc(kRows, schema)};
+  ASSERT_NO_FATAL_FAILURE(expect_write(collection_->insert(next), 1));
+  ASSERT_TRUE(collection_->optimize(OptimizeOptions{1}).ok());
+  EXPECT_EQ(collection_->stats().value().index_completeness.at("vec"), 1.0f);
+}
+
 TEST_F(CollectionTest, Feature_Optimize_Compacted_Segment_Directories_Removed) {
   namespace fs = std::filesystem;
 

@@ -152,12 +152,13 @@ class ZVEC_API Collection {
 
   // Request cancellation of the currently running optimize on this collection.
   // Returns true if this request was accepted before publication began. The
-  // optimize call waits for its build tasks to stop and discards unpublished
-  // indexes before returning CANCELLED. Sealing buffered writes or finishing
-  // synchronous I/O can delay that return. A completed seal is retained.
-  // An idle collection or a repeated request returns false.
-  // A subsequent optimize starts with a fresh cancellation state.
-  // The caller must keep the collection alive throughout the call.
+  // optimize call waits for its build tasks and cleanup before returning
+  // CANCELLED. If removing an unpublished vector index file fails, a later
+  // optimize or writable open retries removal. Sealing buffered writes or
+  // finishing synchronous I/O can delay the return. A completed seal is
+  // retained. An idle collection or a repeated request returns false. A
+  // subsequent optimize starts with a fresh cancellation state. The caller must
+  // keep the collection alive throughout the call.
   virtual bool cancel_optimize() noexcept {
     return false;
   }

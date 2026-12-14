@@ -106,6 +106,7 @@ struct CreateVectorIndexTask {
   int concurrency_;
 
   // output
+  std::string failed_index_unlink_;
   SegmentMeta::Ptr output_segment_meta_;
   std::unordered_map<std::string, VectorColumnIndexer::Ptr>
       output_vector_indexers_;
