@@ -61,7 +61,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/zvec-arrow-cache
-          key: arrow-v1-android-${{ matrix.abi }}-api${{ matrix.api }}-ndk${{ env.NDK_VERSION }}-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
+          key: arrow-v2-android-${{ matrix.abi }}-api${{ matrix.api }}-ndk${{ env.NDK_VERSION }}-stl_static-Release-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
 
       - name: Install dependencies
         run: |

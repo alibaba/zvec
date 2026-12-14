@@ -70,22 +70,11 @@ jobs:
           git submodule foreach --recursive 'git reset --hard && git clean -ffdx'
         shell: powershell
 
-      - name: Compute Arrow cache key
-        id: arrow_rev
+      - name: Configure sccache directory
         run: |
-          $sha = (git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD).Trim()
-          echo "sha=$sha" >> $env:GITHUB_OUTPUT
-          $arrowDir = Join-Path $env:RUNNER_TEMP "zvec-arrow-cache"
           $sccacheDir = Join-Path $env:RUNNER_TEMP "sccache-cache"
-          echo "ARROW_CACHE_DIR=$arrowDir" >> $env:GITHUB_ENV
           echo "SCCACHE_DIR=$sccacheDir" >> $env:GITHUB_ENV
         shell: powershell
-
-      - name: Cache prebuilt Apache Arrow
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}\zvec-arrow-cache
-          key: arrow-v1-${{ matrix.platform }}-${{ matrix.msvc_arch }}-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
 
       - name: Restore local sccache
         id: sccache_restore
@@ -127,6 +116,23 @@ jobs:
           }
           Write-Host "MSVC toolset: $env:VCToolsVersion"
           where.exe cl
+
+      - name: Compute Arrow cache key
+        id: arrow_rev
+        run: |
+          $sha = (git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD).Trim()
+          $msvcVer = $env:VCToolsVersion.Trim()
+          echo "sha=$sha" >> $env:GITHUB_OUTPUT
+          echo "msvc_ver=$msvcVer" >> $env:GITHUB_OUTPUT
+          $arrowDir = Join-Path $env:RUNNER_TEMP "zvec-arrow-cache"
+          echo "ARROW_CACHE_DIR=$arrowDir" >> $env:GITHUB_ENV
+        shell: powershell
+
+      - name: Cache prebuilt Apache Arrow
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}\zvec-arrow-cache
+          key: arrow-v2-${{ matrix.platform }}-${{ matrix.msvc_arch }}-vs${{ matrix.vs_version }}-msvc${{ steps.arrow_rev.outputs.msvc_ver }}-crt_static-Release-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
 
       - name: Set up environment variables
         run: |

@@ -33,6 +33,9 @@ jobs:
     timeout-minutes: 120
 
     env:
+      # Keep in sync with the pinned container tag above so Arrow cache keys
+      # automatically roll over when the musllinux image is bumped.
+      MUSL_IMAGE_TAG: "2026.03.01-1"
       # The image ships several interpreters under /opt/python. Prepending the
       # chosen one makes its python/pip - and the pip-installed cmake/ninja -
       # shadow the tools bundled in the image, which include an unsupported
@@ -60,6 +63,8 @@ jobs:
         id: arrow_rev
         run: |
           echo "sha=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          COMPILER_VER=$(g++ -dumpfullversion -dumpversion 2>/dev/null || g++ -dumpversion)
+          echo "compiler_ver=${COMPILER_VER}" >> "$GITHUB_OUTPUT"
           echo "ARROW_CACHE_DIR=$RUNNER_TEMP/zvec-arrow-cache" >> "$GITHUB_ENV"
         shell: sh
 
@@ -67,7 +72,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/zvec-arrow-cache
-          key: arrow-v1-musllinux-x64-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
+          key: arrow-v2-musllinux-x64-${{ env.MUSL_IMAGE_TAG }}-gcc${{ steps.arrow_rev.outputs.compiler_ver }}-Release-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
 
       - name: Restore ccache
         id: ccache_restore
@@ -273,6 +278,7 @@ jobs:
         id: arrow_rev
         run: |
           echo "sha=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${MUSL_IMAGE##*:}" >> "$GITHUB_OUTPUT"
         shell: bash
 
       - name: Cache prebuilt Apache Arrow
@@ -280,7 +286,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ github.workspace }}/.arrow-cache
-          key: arrow-v1-musllinux-arm64-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
+          key: arrow-v2-musllinux-arm64-${{ steps.arrow_rev.outputs.image_tag }}-Release-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
 
       - name: Restore ccache
         id: ccache_restore
@@ -411,7 +417,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: ${{ github.workspace }}/.arrow-cache
-          key: arrow-v1-musllinux-arm64-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
+          key: arrow-v2-musllinux-arm64-${{ steps.arrow_rev.outputs.image_tag }}-Release-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
 
       - name: Save ccache
         if: >-

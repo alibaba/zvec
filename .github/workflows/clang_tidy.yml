@@ -61,6 +61,8 @@ jobs:
         if: steps.changed_files.outputs.any_changed == 'true'
         run: |
           echo "sha=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          COMPILER_VER=$(g++ -dumpfullversion -dumpversion 2>/dev/null || g++ -dumpversion)
+          echo "compiler_ver=${COMPILER_VER}" >> "$GITHUB_OUTPUT"
           echo "ARROW_CACHE_DIR=$RUNNER_TEMP/zvec-arrow-cache" >> "$GITHUB_ENV"
 
       - name: Restore prebuilt Apache Arrow
@@ -69,7 +71,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/zvec-arrow-cache
-          key: arrow-v1-linux-x64-ubuntu-24.04-gcc-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
+          key: arrow-v2-linux-x64-ubuntu-24.04-gcc-${{ steps.arrow_rev.outputs.compiler_ver }}-sdknone-Release-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
 
       - name: Configure CMake and export compile commands
         if: steps.changed_files.outputs.any_changed == 'true'

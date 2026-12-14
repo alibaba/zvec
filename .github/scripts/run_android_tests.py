@@ -16,7 +16,6 @@ _SLOW_PRIORITY: dict[str, int] = {
     "collection_test": 100,
     "segment_test": 95,
     "hnsw_sparse_streamer_test": 90,
-    "fts_segment_publication_test": 85,
     "readonly_close_test": 80,
     "write_recovery_test": 75,
     "flat_streamer_buffer_time_test": 70,

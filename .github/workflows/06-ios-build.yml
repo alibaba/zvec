@@ -51,6 +51,10 @@ jobs:
         id: arrow_rev
         run: |
           echo "sha=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          COMPILER_VER=$(clang++ -dumpfullversion -dumpversion 2>/dev/null || clang++ -dumpversion)
+          SDK_VER=$(xcrun --sdk ${{ matrix.sdk }} --show-sdk-version)
+          echo "compiler_ver=${COMPILER_VER}" >> "$GITHUB_OUTPUT"
+          echo "sdk_ver=${SDK_VER}" >> "$GITHUB_OUTPUT"
           echo "ARROW_CACHE_DIR=$RUNNER_TEMP/zvec-arrow-cache" >> "$GITHUB_ENV"
         shell: bash
 
@@ -58,7 +62,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/zvec-arrow-cache
-          key: arrow-v1-ios-${{ matrix.platform }}-${{ matrix.arch }}-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
+          key: arrow-v2-ios-${{ matrix.platform }}-${{ matrix.arch }}-${{ steps.arrow_rev.outputs.compiler_ver }}-sdk${{ steps.arrow_rev.outputs.sdk_ver }}-ios13.0-Release-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
 
       - name: Install ccache (macOS prebuilt)
         uses: ./.github/actions/install-macos-ccache

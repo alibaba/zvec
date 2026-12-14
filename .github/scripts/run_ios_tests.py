@@ -22,7 +22,6 @@ _SLOW_PRIORITY: dict[str, int] = {
     "collection_test": 100,
     "inverted_column_indexer_sequential_numbers_test": 95,
     "segment_test": 90,
-    "fts_segment_publication_test": 85,
     "multi_chunk_cluster_test": 80,
     "hnsw_sparse_streamer_test": 75,
     "readonly_close_test": 70,

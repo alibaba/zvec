@@ -50,19 +50,6 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Compute Arrow cache key
-        id: arrow_rev
-        run: |
-          echo "sha=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "ARROW_CACHE_DIR=$RUNNER_TEMP/zvec-arrow-cache" >> "$GITHUB_ENV"
-        shell: bash
-
-      - name: Cache prebuilt Apache Arrow
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}/zvec-arrow-cache
-          key: arrow-v1-${{ inputs.platform }}-${{ inputs.os }}-${{ inputs.compiler || 'gcc' }}-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
-
       - name: Install ccache (macOS prebuilt)
         if: runner.os == 'macOS'
         uses: ./.github/actions/install-macos-ccache
@@ -91,6 +78,32 @@ jobs:
             sudo apt-get install -y lld
           fi
         shell: bash
+
+      - name: Compute Arrow cache key
+        id: arrow_rev
+        run: |
+          echo "sha=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            CXX_BIN="clang++"
+            SDK_VER=$(xcrun --show-sdk-version)
+          elif [[ "${{ inputs.compiler }}" == "clang" ]]; then
+            CXX_BIN="clang++"
+            SDK_VER="none"
+          else
+            CXX_BIN="g++"
+            SDK_VER="none"
+          fi
+          COMPILER_VER=$("$CXX_BIN" -dumpfullversion -dumpversion 2>/dev/null || "$CXX_BIN" -dumpversion)
+          echo "compiler_ver=${COMPILER_VER}" >> "$GITHUB_OUTPUT"
+          echo "sdk_ver=${SDK_VER}" >> "$GITHUB_OUTPUT"
+          echo "ARROW_CACHE_DIR=$RUNNER_TEMP/zvec-arrow-cache" >> "$GITHUB_ENV"
+        shell: bash
+
+      - name: Cache prebuilt Apache Arrow
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/zvec-arrow-cache
+          key: arrow-v2-${{ inputs.platform }}-${{ inputs.os }}-${{ inputs.compiler || 'gcc' }}-${{ steps.arrow_rev.outputs.compiler_ver }}-sdk${{ steps.arrow_rev.outputs.sdk_ver }}-Release-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
 
       - name: Print CPU info
         if: runner.os == 'Linux'
