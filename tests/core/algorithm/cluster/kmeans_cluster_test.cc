@@ -457,6 +457,28 @@ TEST_F(CosineBatchTest, LoadsOldSeedsAndDistinguishesAnExactZeroSum) {
   EXPECT_NE(0, IndexCluster::Deserialize(meta, legacy, &restored));
 }
 
+TEST_F(CosineBatchTest, UsesLegacyMeanLengthOnlyForBatchWeight) {
+  // Old checkpoints stored the arithmetic mean of the two points at +/-32
+  // degrees. Its length would incorrectly send +54 to the center at +110.
+  const float rad = std::acos(-1.f) / 180.f;
+  const float old_mean[] = {std::cos(32 * rad), 0, 4};
+  const float other[] = {std::cos(110 * rad), std::sin(110 * rad), 5};
+  const float query[] = {std::cos(54 * rad), std::sin(54 * rad), 6};
+  centers[0].set_feature(old_mean, sizeof(old_mean));
+  centers[0].set_follows(2);
+  centers.emplace_back(other, sizeof(other));
+  centers[1].set_follows(1);
+  IndexBundle::Pointer bundle;
+  ASSERT_EQ(0, IndexCluster::Serialize(meta, centers, &bundle));
+  ASSERT_EQ(2u, bundle->count());
+  Centers restored;
+  ASSERT_EQ(0, IndexCluster::Deserialize(meta, bundle, &restored));
+  train(restored, {query});
+  ASSERT_EQ(2u, restored.size());
+  check(restored[0], 3, 2 * old_mean[0] + query[0], query[1]);
+  check(restored[1], 1, other[0], other[1]);
+}
+
 TEST_F(CosineBatchTest, SerializesOnlyCentersWithBatchHistory) {
   IndexBundle::Pointer bundle;
   ASSERT_EQ(0, IndexCluster::Serialize(meta, centers, &bundle));

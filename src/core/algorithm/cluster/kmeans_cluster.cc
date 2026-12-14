@@ -399,29 +399,34 @@ static inline void PurgeCentroids(IndexCluster::CentroidList &cents,
   }
 }
 
-// Normalize only the routing coordinates. Preserve the exact sum in batch
-// mode even when cancellation leaves no direction to write.
+// A cancelling cluster has a valid zero sum but no new direction to write.
 template <typename T>
-static void UpdateCosineCentroid(VectorMean &accum, bool batch,
-                                 IndexCluster::Centroid *centroid) {
-  auto sums = static_cast<NumericalVectorMean<T> &>(accum).take_sums();
+static bool WriteCosineDirection(const std::vector<double> &sums,
+                                 std::string *buffer) {
   double squared_norm = 0.0;
   for (double x : sums) {
     squared_norm += x * x;
   }
-  auto *buffer = centroid->mutable_buffer();
-  if (!std::isfinite(squared_norm)) return;
-  if (squared_norm > 0.0) {
-    const double scale = 1.0 / std::sqrt(squared_norm);
-    for (size_t i = 0; i < sums.size(); ++i) {
-      const T value = static_cast<float>(sums[i] * scale);
-      std::memcpy(buffer->data() + i * sizeof(T), &value, sizeof(T));
-    }
-    constexpr float unit = 1.0f;
-    std::memcpy(buffer->data() + sums.size() * sizeof(T), &unit, sizeof(unit));
+  if (!std::isfinite(squared_norm)) return false;
+  if (squared_norm == 0.0) return true;
+  const double scale = 1.0 / std::sqrt(squared_norm);
+  for (size_t i = 0; i < sums.size(); ++i) {
+    const T value = static_cast<float>(sums[i] * scale);
+    std::memcpy(buffer->data() + i * sizeof(T), &value, sizeof(T));
   }
-  if (batch && centroid->follows()) {
-    centroid->set_cosine_sum(std::move(sums));
+  constexpr float unit = 1.0f;
+  std::memcpy(buffer->data() + sums.size() * sizeof(T), &unit, sizeof(unit));
+  return true;
+}
+
+template <typename T>
+static void UpdateCosineCentroid(VectorMean &accum, bool batch,
+                                 IndexCluster::Centroid *centroid) {
+  auto &mean = static_cast<NumericalVectorMean<T> &>(accum);
+  const bool finite =
+      WriteCosineDirection<T>(mean.sums(), centroid->mutable_buffer());
+  if (finite && batch && centroid->follows()) {
+    centroid->set_cosine_sum(mean.take_sums());
   }
 }
 
@@ -552,8 +557,20 @@ int KmeansCluster::cluster(IndexThreads::Pointer threads,
     // Use the same prior for every Lloyd iteration of this batch.
     batch_means_ = NewVectorMeanArray(mean_meta_, cents, cosine_);
     batch_scores_.clear();
-    for (const auto &it : cents) {
-      batch_scores_.push_back(it.score());
+    for (size_t i = 0; i < cents.size(); ++i) {
+      auto &cent = cents[i];
+      batch_scores_.push_back(cent.score());
+      // Legacy checkpoints store arithmetic means. Capture their magnitude
+      // above, then route the first assignment using only their direction.
+      if (cosine_ && max_iterations_ && cent.follows() &&
+          cent.cosine_sum().empty()) {
+        auto &prior = batch_means_->at(i);
+        if (meta_.data_type() == IndexMeta::DT_FP32) {
+          UpdateCosineCentroid<float>(prior, false, &cent);
+        } else {
+          UpdateCosineCentroid<ailego::Float16>(prior, false, &cent);
+        }
+      }
     }
   }
 

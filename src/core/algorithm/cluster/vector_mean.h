@@ -267,6 +267,10 @@ class NumericalVectorMean : public VectorMean {
   }
 
   //! Preserve the accumulator precision until the direction is normalized.
+  const std::vector<double> &sums() const {
+    return accums_;
+  }
+
   std::vector<double> take_sums() {
     count_ = 0;
     return std::move(accums_);
