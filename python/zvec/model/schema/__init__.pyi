@@ -76,6 +76,10 @@ class _CollectionSchema:
         """
 
     @property
+    def max_doc_count_per_segment(self) -> int: ...
+    @max_doc_count_per_segment.setter
+    def max_doc_count_per_segment(self, value: int) -> None: ...
+    @property
     def name(self) -> str: ...
 
 class _FieldSchema:

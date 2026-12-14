@@ -67,6 +67,19 @@ struct IndexFormat {
     uint64_t reserved2_[7];
     uint64_t next_meta_header_offset;
     uint64_t total_size;
+
+    // Offsets within a section are relative to its header. A zero link marks
+    // the last section, which extends to the end of the container.
+    bool contains_range(size_t header_start, size_t container_size,
+                        uint64_t offset, uint64_t length) const {
+      const uint64_t end =
+          next_meta_header_offset ? next_meta_header_offset : container_size;
+      if (end <= header_start || end > container_size) {
+        return false;
+      }
+      const uint64_t size = end - header_start;
+      return offset <= size && length <= size - offset;
+    }
   };
 
   static_assert(sizeof(MetaFooter) % 32 == 0,

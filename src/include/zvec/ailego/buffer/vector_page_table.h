@@ -194,9 +194,6 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
   //! eviction this never persists or discards a dirty page.
   bool reclaim_clean_block(block_id_t block_id);
 
-  //! Reclaim loaded entries without scanning untouched file pages.
-  void force_evict_all_loaded();
-
   void set_evict_priority(block_id_t block_id, uint8_t priority) {
     assert(block_id < entry_num_.load(std::memory_order_acquire));
     Entry &e = entry_at(block_id);
@@ -426,6 +423,9 @@ class ZVEC_AILEGO_API VectorPageTable : public EvictableBlockOwner {
   friend struct VectorPageTableTestPeer;
   friend class VecBufferPool;
 
+  //! Reclaim loaded entries during teardown without scanning untouched pages.
+  void force_evict_all_loaded(bool discard_dirty);
+
   bool extend_with_retained_metadata(size_t new_entry_num,
                                      size_t retained_metadata);
   bool can_discard_tail(size_t new_entry_num) const;
@@ -608,7 +608,7 @@ class ZVEC_AILEGO_API VecBufferPool {
 
   VecBufferPool(const std::string &filename, bool writable = false);
   VecBufferPool(const std::string &filename, bool writable,
-                bool share_delete_for_publish);
+                bool share_delete_for_publish, int dir_fd = -1);
   ~VecBufferPool();
 
   int init();
@@ -837,6 +837,11 @@ class ZVEC_AILEGO_API VecBufferPool {
   //! Iterate all entries and persist any dirty blocks to disk. Safe to call
   //! repeatedly; no-op in read-only mode.
   int flush_all();
+
+  //! Mark an exclusively owned temporary file for disposal at final release.
+  void discard_on_close() noexcept {
+    discard_on_close_ = true;
+  }
 
   //! Extend the backing file and page table to at least `new_size`, rounding
   //! the physical size up to the host page size. Callers only need to align
@@ -1097,6 +1102,7 @@ class ZVEC_AILEGO_API VecBufferPool {
   std::mutex writeback_flush_mutex_{};
   size_t writeback_inflight_{0};
   bool writeback_stopping_{false};
+  bool discard_on_close_{false};
 };
 
 class ZVEC_AILEGO_API VecBufferPoolHandle {

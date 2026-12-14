@@ -67,7 +67,7 @@ FhtRotator::Pointer FhtRotator::create(int dim) {
   std::mt19937 gen(rd());
   std::uniform_int_distribution<int> dist(0, 255);
   for (size_t i = 0; i < flip_size; ++i)
-    r->fht_ctx_->flip[i] = static_cast<uint8_t>(dist(gen));
+    r->fht_ctx_->flip()[i] = static_cast<uint8_t>(dist(gen));
 
   return r;
 }
@@ -147,7 +147,7 @@ int FhtRotator::serialize(std::string *out) const {
 
   out->resize(sizeof(hdr) + flip_size);
   std::memcpy(&(*out)[0], &hdr, sizeof(hdr));
-  std::memcpy(&(*out)[sizeof(hdr)], fht_ctx_->flip, flip_size);
+  std::memcpy(&(*out)[sizeof(hdr)], fht_ctx_->flip(), flip_size);
   return 0;
 }
 
@@ -203,7 +203,7 @@ int FhtRotator::deserialize(const void *data, size_t len) {
   new_ctx->flip_offset = new_flip_offset;
   new_ctx->trunc_dim = trunc_dim;
   new_ctx->fac = fac;
-  std::memcpy(new_ctx->flip,
+  std::memcpy(new_ctx->flip(),
               reinterpret_cast<const char *>(data) + sizeof(RotatorSerHeader),
               expected_flip_size);
 

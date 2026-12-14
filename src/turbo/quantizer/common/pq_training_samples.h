@@ -22,6 +22,7 @@
 #include <vector>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_holder.h>
+#include "core/utility/ordinal_access_holder.h"
 #include "core/utility/stable_vector_holder.h"
 
 namespace zvec::turbo {
@@ -63,8 +64,11 @@ inline int CollectPqTrainingSamplesImpl(
     std::sort(selected.begin(), selected.end());
   }
   Buffer all_data(num * items_per_sample);
-  auto iter = holder->create_iterator();
-  if (!iter) return core::IndexError_ReadData;
+  core::IndexHolder::Iterator::Pointer iter;
+  if (const int ret = core::CreateHolderIterator(holder.get(), &iter);
+      ret != 0) {
+    return ret;
+  }
   size_t row = 0, copied = 0;
   for (; iter->is_valid(); iter->next(), ++row) {
     if (iter->status() != 0) return iter->status();
@@ -88,15 +92,20 @@ inline int CollectPqTrainingSamplesImpl(
 
 // Preserve legacy sampling order with O(limit * vector_size) copied data.
 // Iterators may reuse their buffers. Leave output unchanged on read failure.
+inline int CollectPqTrainingSamplesStatus(
+    const core::IndexHolder::Pointer &holder, size_t limit, size_t vec_bytes,
+    std::vector<uint8_t> *output) {
+  return CollectPqTrainingSamplesImpl(
+      holder, limit, vec_bytes, vec_bytes, output,
+      [vec_bytes](std::vector<uint8_t> &data, size_t slot, const void *row) {
+        std::memcpy(data.data() + slot * vec_bytes, row, vec_bytes);
+      });
+}
+
 inline bool CollectPqTrainingSamples(const core::IndexHolder::Pointer &holder,
                                      size_t limit, size_t vec_bytes,
                                      std::vector<uint8_t> *output) {
-  return CollectPqTrainingSamplesImpl(
-             holder, limit, vec_bytes, vec_bytes, output,
-             [vec_bytes](std::vector<uint8_t> &data, size_t slot,
-                         const void *row) {
-               std::memcpy(data.data() + slot * vec_bytes, row, vec_bytes);
-             }) == 0;
+  return CollectPqTrainingSamplesStatus(holder, limit, vec_bytes, output) == 0;
 }
 
 // Borrow only from sources that explicitly guarantee immutable, stable data.

@@ -19,8 +19,7 @@ namespace zvec {
 namespace ailego {
 namespace internal {
 
-/*! Cpu Features
- */
+//! AVX-family queries include the register state enabled by the OS.
 // NOLINTBEGIN(readability-identifier-naming): identifiers mirror CPUID feature
 // mnemonics (SSE4_1, AVX512_VNNI, L1_ECX ...) and stay in hardware casing.
 class CpuFeatures {
@@ -127,7 +126,7 @@ class CpuFeatures {
   //! POPCNT instruction
   static bool POPCNT();
 
-  //! XSAVE/XRSTOR/XSETBV/XGETBV instructions
+  //! OS-enabled XSAVE/XRSTOR/XGETBV instructions
   static bool XSAVE();
 
   //! Fused multiply-add
@@ -190,6 +189,9 @@ class CpuFeatures {
   //! ARM half-precision vector arithmetic (FEAT_FP16) support
   static bool FP16();
 
+  //! Leading zero count instruction.
+  static bool LZCNT();
+
   //! Intrinsics of compiling
   static const char *Intrinsics();
 
@@ -199,11 +201,14 @@ class CpuFeatures {
     CpuFlags();
 
     //! Members
-    uint32_t L1_ECX;
-    uint32_t L1_EDX;
-    uint32_t L7_EBX;
-    uint32_t L7_ECX;
-    uint32_t L7_EDX;
+    uint32_t L1_ECX{};
+    uint32_t L1_EDX{};
+    uint32_t L7_EBX{};
+    uint32_t L7_ECX{};
+    uint32_t L7_EDX{};
+    uint32_t EXT_L1_ECX{};
+    bool AVX{};
+    bool AVX512F{};
   };
 
   //! Static Members
@@ -313,7 +318,7 @@ class CpuFeatures {
     //! POPCNT instruction
     bool POPCNT = CpuFeatures::POPCNT();
 
-    //! XSAVE/XRSTOR/XSETBV/XGETBV instructions
+    //! OS-enabled XSAVE/XRSTOR/XGETBV instructions
     bool XSAVE = CpuFeatures::XSAVE();
 
     //! Fused multiply-add
@@ -375,6 +380,24 @@ class CpuFeatures {
 
     //! ARM half-precision vector arithmetic (FEAT_FP16) support
     bool FP16 = CpuFeatures::FP16();
+
+    //! Leading zero count instruction.
+    bool LZCNT = CpuFeatures::LZCNT();
+
+    // Target flags can enable instructions beyond the named ISA.
+    bool supports_avx2_target() const {
+#if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+      if (!(FMA && BMI1 && BMI2 && LZCNT)) return false;
+#endif
+      return AVX2 && SSE2 && SSE3 && SSSE3 && SSE4_1 && SSE4_2 && POPCNT;
+    }
+
+    bool supports_avx512_target() const {
+#if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+      if (!(AVX512BW && AVX512DQ && AVX512VL && AVX512CD)) return false;
+#endif
+      return AVX512F && FMA && F16C && supports_avx2_target();
+    }
   };
   static StaticFlags static_flags_;
 };

@@ -199,12 +199,11 @@ VecBufferPool::~VecBufferPool() {
   // Finish queued writes before page buffers, latches, and descriptors go
   // away. The synchronous pass below catches any prior writeback error.
   stop_writeback();
-  // Flush dirty pages before releasing memory and descriptors.
-  (void)this->flush_all();
-  // Preserve final cache and writeback statistics after both persistence
-  // paths have drained.
-  log_stats();
-  page_table_.force_evict_all_loaded();
+  if (!discard_on_close_) {
+    (void)this->flush_all();
+    log_stats();
+  }
+  page_table_.force_evict_all_loaded(discard_on_close_);
   size_t writable_metadata_bytes = writeback_io_staging_charge_;
 #if defined(__linux__) && !defined(__ANDROID__)
   // A live ring owns this reservation, including any quarantined staging.
@@ -870,11 +869,12 @@ bool VectorPageTable::reclaim_clean_block(block_id_t block_id) {
   return true;
 }
 
-void VectorPageTable::force_evict_all_loaded() {
+void VectorPageTable::force_evict_all_loaded(bool discard_dirty) {
   size_t block_id = loaded_head_.load(std::memory_order_acquire);
   while (block_id != kInvalidLoadedBlock) {
     const size_t next = next_loaded_block(block_id);
     assert(is_released(block_id));
+    if (discard_dirty) clear_dirty(block_id);
     (void)force_evict_block(block_id);
     block_id = next;
   }
@@ -1124,11 +1124,12 @@ VecBufferPool::VecBufferPool(const std::string &filename, bool writable)
     : VecBufferPool(filename, writable, false) {}
 
 VecBufferPool::VecBufferPool(const std::string &filename, bool writable,
-                             bool share_delete_for_publish) {
+                             bool share_delete_for_publish, int dir_fd) {
   file_name_ = filename;
   writable_ = writable;
   page_table_.set_adaptive_priority(!writable_);
 #if defined(_MSC_VER)
+  (void)dir_fd;
   int flags = writable_ ? (O_RDWR | _O_BINARY) : (O_RDONLY | _O_BINARY);
   const std::wstring wide_filename = FileHelper::Utf8ToWide(filename);
   const auto open_descriptor = [&]() {
@@ -1150,23 +1151,30 @@ VecBufferPool::VecBufferPool(const std::string &filename, bool writable,
   meta_fd_ = open_descriptor();
 #else
   (void)share_delete_for_publish;
+  auto open_fd = [&](int flags) {
+    return dir_fd >= 0 ? ::openat(dir_fd, filename.c_str(), flags, 0644)
+                       : ::open(filename.c_str(), flags, 0644);
+  };
   int base_flags = writable_ ? O_RDWR : O_RDONLY;
+#ifdef O_CLOEXEC
+  base_flags |= O_CLOEXEC;
+#endif
   // Buffered channel for unaligned metadata I/O.
-  meta_fd_ = ::open(filename.c_str(), base_flags, 0644);
+  meta_fd_ = open_fd(base_flags);
   // Keep metadata buffered, but bypass the kernel page cache for page data.
   // Linux uses O_DIRECT; Darwin provides the equivalent through F_NOCACHE.
   int data_flags = base_flags;
 #ifdef O_DIRECT
   data_flags |= O_DIRECT;
 #endif
-  fd_ = ::open(filename.c_str(), data_flags, 0644);
+  fd_ = open_fd(data_flags);
 #ifdef O_DIRECT
   if (fd_ < 0) {
     LOG_WARN(
         "VecBufferPool: open with O_DIRECT failed for file[%s] (errno=%d), "
         "falling back to buffered IO",
         filename.c_str(), errno);
-    fd_ = ::open(filename.c_str(), base_flags, 0644);
+    fd_ = open_fd(base_flags);
     direct_io_enabled_ = false;
   } else {
     direct_io_enabled_ = true;
@@ -1481,6 +1489,15 @@ void VecBufferPool::stop_writeback() {
       return;
     }
     writeback_stopping_ = true;
+    if (discard_on_close_) {
+      // In-flight batches own their pins until join(). Drop only queued work.
+      writeback_pending_.fetch_sub(writeback_queue_.size(),
+                                   std::memory_order_relaxed);
+      for (const auto id : writeback_queue_) {
+        page_table_.clear_writeback_pending(id);
+      }
+      writeback_queue_.clear();
+    }
   }
   writeback_cv_.notify_all();
   writeback_thread_.join();

@@ -164,15 +164,25 @@ int IndexMapping::create_exclusive(const std::string &path,
   return ret;
 }
 
+#if !defined(_WIN32)
+int IndexMapping::create_exclusive_at(int dir_fd, const std::string &path,
+                                      size_t seg_meta_capacity) {
+  IndexMapping candidate;
+  const int ret = candidate.create_impl(path, seg_meta_capacity, true, dir_fd);
+  if (ret == 0) swap(candidate);
+  return ret;
+}
+#endif
+
 int IndexMapping::create_impl(const std::string &path, size_t seg_meta_capacity,
-                              bool exclusive) try {
+                              bool exclusive, int dir_fd) try {
   close();
   ailego::File::Identity created;
   bool initialized = false;
   AILEGO_DEFER([&] {
     if (initialized) return;
     close();
-    if (exclusive && created.valid &&
+    if (dir_fd < 0 && exclusive && created.valid &&
         !ailego::File::DeleteIfSame(path, created)) {
       LOG_ERROR("Failed to remove incomplete index mapping %s", path.c_str());
     }
@@ -182,15 +192,25 @@ int IndexMapping::create_impl(const std::string &path, size_t seg_meta_capacity,
   current_header_start_offset_ = 0;
 
   // write() & copying to mmap() will auto extend the file size
-  const bool opened = exclusive ? file_.create_exclusive(path.c_str())
-                                : file_.create(path.c_str(), 0);
+  bool opened = false;
+#if !defined(_WIN32)
+  if (dir_fd >= 0) {
+    opened = file_.create_exclusive_at(dir_fd, path.c_str());
+  } else
+#else
+  (void)dir_fd;
+#endif
+  {
+    opened = exclusive ? file_.create_exclusive(path.c_str())
+                       : file_.create(path.c_str(), 0);
+  }
   if (!opened) {
     LOG_ERROR("Failed to create file %s, %s", path.c_str(),
               ailego::FileHelper::GetLastErrorString().c_str());
     return IndexError_CreateFile;
   }
   if (exclusive) created = file_identity();
-  huge_page_ = ishugetlbfs(path);
+  huge_page_ = dir_fd < 0 && ishugetlbfs(path);
   const int ret =
       huge_page_ ? init_hugepage_meta_section() : init_meta_section();
   initialized = ret == 0;

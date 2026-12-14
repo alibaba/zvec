@@ -40,9 +40,6 @@
 #include <zvec/db/schema.h>
 #include <zvec/db/status.h>
 #include <zvec/db/type.h>
-#if RABITQ_SUPPORTED
-#include "core/algorithm/hnsw_rabitq/rabitq_params.h"
-#endif
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/common/global_resource.h"
@@ -143,7 +140,7 @@ class SegmentImpl : public Segment,
 
   Status insert(Doc &doc) override;
 
-  Status update(Doc &doc) override;
+  Status update(Doc &doc, uint64_t previous_id) override;
 
   Status upsert(Doc &doc) override;
 
@@ -335,7 +332,7 @@ class SegmentImpl : public Segment,
   Status insert_scalar_indexer(Doc &doc);
   Status insert_fts_indexer(Doc &doc);
   Status insert_vector_indexer(Doc &doc);
-  Status internal_insert(Doc &doc);
+  Status internal_insert(Doc &doc, uint64_t previous_id = INVALID_DOC_ID);
   Status internal_update(Doc &doc);
   Status internal_upsert(Doc &doc);
   Status internal_delete(const Doc &doc);
@@ -1000,14 +997,9 @@ Status SegmentImpl::insert_vector_indexer(Doc &doc) {
   return Status::OK();
 }
 
-Status SegmentImpl::internal_insert(Doc &doc) {
+Status SegmentImpl::internal_insert(Doc &doc, uint64_t previous_id) {
   uint64_t g_doc_id = doc_id_allocator_.fetch_add(1);
   doc.set_doc_id(g_doc_id);
-
-  if (ready_for_dump_block()) {
-    auto s = flush_unsafe();
-    CHECK_RETURN_STATUS(s);
-  }
 
   // init writing memory components
   if (!memory_store_) {
@@ -1018,6 +1010,9 @@ Status SegmentImpl::internal_insert(Doc &doc) {
   // write idmap
   auto s = id_map_->upsert(doc.pk_ref(), g_doc_id);
   CHECK_RETURN_STATUS(s);
+  if (previous_id != INVALID_DOC_ID) {
+    delete_store_->mark_deleted(previous_id);
+  }
 
   // write forward
   s = memory_store_->insert(doc);
@@ -1047,17 +1042,14 @@ Status SegmentImpl::internal_insert(Doc &doc) {
 }
 
 Status SegmentImpl::internal_update(Doc &doc) {
-  delete_store_->mark_deleted(doc.doc_id());
-  return internal_insert(doc);
+  return internal_insert(doc, doc.doc_id());
 }
 
 Status SegmentImpl::internal_upsert(Doc &doc) {
-  uint64_t g_doc_id;
-  bool exist = id_map_->has(doc.pk_ref(), &g_doc_id);
-  if (exist) {
-    delete_store_->mark_deleted(g_doc_id);
-  }
-  return internal_insert(doc);
+  uint64_t previous_id;
+  auto s = id_map_->get(doc.pk_ref(), &previous_id);
+  CHECK_RETURN_STATUS(s);
+  return internal_insert(doc, previous_id);
 }
 
 Status SegmentImpl::internal_delete(const Doc &doc) {
@@ -1069,29 +1061,34 @@ Status SegmentImpl::internal_delete(const Doc &doc) {
 Status SegmentImpl::insert(Doc &doc) {
   std::lock_guard lock(seg_mtx_);
 
-  if (id_map_ && id_map_->has(doc.pk_ref())) {
-    return Status::AlreadyExists("insert failed: doc_id[", doc.pk_ref(),
-                                 "] already exists in collection");
+  uint64_t existing_id;
+  auto s = id_map_->get(doc.pk_ref(), &existing_id);
+  CHECK_RETURN_STATUS(s);
+  if (existing_id != INVALID_DOC_ID) {
+    return Status::AlreadyExists("doc with id '", doc.pk_ref(),
+                                 "' already exists");
   }
 
   doc.set_operator(Operator::INSERT);
 
   // append WAL
-  auto s = append_wal(doc);
+  s = append_wal(doc);
   CHECK_RETURN_STATUS(s);
 
   return internal_insert(doc);
 }
 
-Status SegmentImpl::update(Doc &doc) {
+Status SegmentImpl::update(Doc &doc, uint64_t previous_id) {
   std::lock_guard lock(seg_mtx_);
-  uint64_t g_doc_id;
-  if (!id_map_->has(doc.pk_ref(), &g_doc_id)) {
-    return Status::NotFound("update failed: doc_id[", doc.pk_ref(),
-                            "] not found in collection");
+  if (previous_id == INVALID_DOC_ID) {
+    auto s = id_map_->get(doc.pk_ref(), &previous_id);
+    CHECK_RETURN_STATUS(s);
+    if (previous_id == INVALID_DOC_ID) {
+      return Status::NotFound("doc with id '", doc.pk_ref(), "' not found");
+    }
   }
 
-  doc.set_doc_id(g_doc_id);
+  doc.set_doc_id(previous_id);
   doc.set_operator(Operator::UPDATE);
 
   // append WAL
@@ -1104,20 +1101,34 @@ Status SegmentImpl::update(Doc &doc) {
 Status SegmentImpl::upsert(Doc &doc) {
   std::lock_guard lock(seg_mtx_);
 
-  doc.set_operator(Operator::UPSERT);
-
-  // append WAL
-  auto s = append_wal(doc);
+  uint64_t previous_id;
+  auto s = id_map_->get(doc.pk_ref(), &previous_id);
   CHECK_RETURN_STATUS(s);
 
-  return internal_upsert(doc);
+  // The ID map may already contain the new ID when this WAL is replayed.
+  const bool replacing = previous_id != INVALID_DOC_ID;
+  const auto input_id = doc.doc_id();
+  if (replacing) {
+    doc.set_doc_id(previous_id);
+  }
+  doc.set_operator(replacing ? Operator::UPDATE : Operator::INSERT);
+  s = append_wal(doc);
+  doc.set_operator(Operator::UPSERT);
+  if (!s.ok()) {
+    doc.set_doc_id(input_id);
+    return s;
+  }
+
+  return replacing ? internal_update(doc) : internal_insert(doc);
 }
 
 Status SegmentImpl::Delete(const std::string &pk) {
   std::lock_guard lock(seg_mtx_);
 
   uint64_t g_doc_id;
-  if (!id_map_->has(pk, &g_doc_id)) {
+  auto s = id_map_->get(pk, &g_doc_id);
+  CHECK_RETURN_STATUS(s);
+  if (g_doc_id == INVALID_DOC_ID) {
     return Status::NotFound("primary key: ", pk, " not found");
   }
   if (delete_store_->is_deleted(g_doc_id)) {
@@ -1131,7 +1142,7 @@ Status SegmentImpl::Delete(const std::string &pk) {
   mutable_doc.set_operator(Operator::DELETE);
 
   // append WAL
-  auto s = append_wal(mutable_doc);
+  s = append_wal(mutable_doc);
   CHECK_RETURN_STATUS(s);
 
   return internal_delete(mutable_doc);
@@ -1947,14 +1958,10 @@ Status SegmentImpl::create_vector_index(
       block.set_max_doc_id(meta()->max_doc_id());
       block.set_doc_count(meta()->doc_count());
       new_segment_meta->add_persisted_block(block);
-      if (vector_index_params->type() == IndexType::HNSW_RABITQ ||
-          (vector_index_params->type() == IndexType::HNSW &&
-           vector_index_params->quantize_type() == QuantizeType::RABITQ)) {
+      if (vector_index_params->type() == IndexType::HNSW_RABITQ) {
         raw_vector_provider = vector_indexer.value()->create_index_provider();
       }
-    } else if (vector_index_params->type() == IndexType::HNSW_RABITQ ||
-               (vector_index_params->type() == IndexType::HNSW &&
-                vector_index_params->quantize_type() == QuantizeType::RABITQ)) {
+    } else if (vector_index_params->type() == IndexType::HNSW_RABITQ) {
       raw_vector_provider =
           vector_indexers_[column][0]->create_index_provider();
     }
@@ -1962,9 +1969,9 @@ Status SegmentImpl::create_vector_index(
     auto field_with_new_index_params = std::make_shared<FieldSchema>(*field);
     field_with_new_index_params->set_index_params(index_params);
 
-    // HNSW RaBitQ needs raw vectors before graph insertion: the native path
-    // trains a reformer here; Turbo trains when opening the target streamer.
-    // IVF trains inside its builder.
+    // For HNSW_RABITQ, PrepareQuantizeField trains a reformer with
+    // raw_vector_provider. IVF_RABITQ trains inside its builder. For other
+    // quantize types, field_with_new_index_params is reused as-is.
     std::shared_ptr<FieldSchema> field_for_quantize;
     {
       auto s = SegmentHelper::PrepareQuantizeField(*field_with_new_index_params,
@@ -2531,12 +2538,15 @@ Status SegmentImpl::flush_unsafe() {
     // update segment meta with memory components
     s = finish_memory_components();
     CHECK_RETURN_STATUS(s);
+  }
 
-    // set a new mem block
-    auto block_id = allocate_block_id();
-    segment_meta_->set_writing_forward_block({block_id, BlockType::SCALAR,
-                                              block.max_doc_id_ + 1, 0, 0,
-                                              block.columns_});
+  // Failed writes can consume IDs too. Start replay at the same ID the
+  // writer will use for the first row after this checkpoint.
+  const auto next_doc_id = doc_id_allocator_.load();
+  if (next_doc_id != block.min_doc_id_) {
+    const auto block_id = allocate_block_id();
+    segment_meta_->set_writing_forward_block(
+        {block_id, BlockType::SCALAR, next_doc_id, 0, 0, block.columns_});
   }
 
   // update version and flush
@@ -3436,7 +3446,8 @@ class SealedDeletionFilter final : public IndexFilter {
 
   // Requires a fixed-width uint64 column with one raw span per chunk.
   static bool Supports(const ForwardColumn &doc_ids) {
-    return doc_ids.layout() == ForwardColumn::Layout::kFixedWidth &&
+    return doc_ids.supports_typed_cpu_reads() &&
+           doc_ids.layout() == ForwardColumn::Layout::kFixedWidth &&
            doc_ids.type()->id() == arrow::Type::UINT64 &&
            doc_ids.spans().size() == doc_ids.arrays().size();
   }
@@ -4583,6 +4594,7 @@ SegmentImpl::build_persisted_read_state() const {
   auto next = std::make_shared<PersistedReadState>();
   next->owning_views = sealed;
   next->num_rows = static_cast<int64_t>(doc_ids_.size());
+  ForwardColumn::ChunkLayouts forward_layouts;
   std::map<std::vector<uint64_t>, size_t> layouts;
   size_t fetchable = 0;
   for (size_t i = 0; i < fields.size(); ++i) {
@@ -4595,8 +4607,8 @@ SegmentImpl::build_persisted_read_state() const {
                                                         fields[i]->type());
     if (sealed) {
       // Keep field errors local to projections that actually request them.
-      column.forward =
-          ForwardColumn::Make(fields[i], column.data, next->num_rows);
+      column.forward = ForwardColumn::Make(fields[i], column.data,
+                                           next->num_rows, forward_layouts);
     }
     if (!options_.read_only_ || !column.forward.ok() ||
         column.data->num_chunks() == 0 ||
@@ -4896,14 +4908,11 @@ Status SegmentImpl::load_scalar_index_blocks(bool create) {
     auto block_id = allocate_block_id();
     auto invert_path = FileHelper::MakeInvertIndexPath(path_, id(), block_id);
     auto collection_name = collection_schema_->name();
-    Status open_status;
     invert_indexers_ = InvertedIndexer::CreateAndOpen(
-        collection_name, invert_path, true, fields, options_.read_only_,
-        &open_status);
+        collection_name, invert_path, true, fields, options_.read_only_);
     if (!invert_indexers_) {
       LOG_ERROR("Failed to open scalar indexer");
-      return Status::InternalError("Failed to open scalar indexer [",
-                                   invert_path, "]: ", open_status.message());
+      return Status::InternalError("Failed to open scalar indexer");
     }
 
     // scalar index block
@@ -4918,15 +4927,11 @@ Status SegmentImpl::load_scalar_index_blocks(bool create) {
         auto invert_path =
             FileHelper::MakeInvertIndexPath(path_, id(), block_id);
         auto collection_name = collection_schema_->name();
-        Status open_status;
         invert_indexers_ = InvertedIndexer::CreateAndOpen(
-            collection_name, invert_path, false, fields, options_.read_only_,
-            &open_status);
+            collection_name, invert_path, false, fields, options_.read_only_);
         if (!invert_indexers_) {
           LOG_ERROR("Failed to open scalar indexer");
-          return Status::InternalError("Failed to open scalar indexer [",
-                                       invert_path,
-                                       "]: ", open_status.message());
+          return Status::InternalError("Failed to open scalar indexer");
         }
         return Status::OK();
       }
@@ -5203,6 +5208,8 @@ Status SegmentImpl::recover() {
            id());
 
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
+  std::unordered_map<std::string, uint64_t> replayed_rows;
+  std::unordered_map<uint64_t, uint64_t> replacement_by_predecessor;
 
   while (true) {
     std::string buf = recover_wal_file->next();
@@ -5226,20 +5233,42 @@ Status SegmentImpl::recover() {
     }
 
     Status status;
-    switch (doc->get_operator()) {
-      case Operator::INSERT: {
-        status = internal_insert(*doc);
-        break;
-      }
-      case Operator::UPDATE: {
-        status = internal_update(*doc);
-        break;
-      }
+    const auto op = doc->get_operator();
+    switch (op) {
+      case Operator::INSERT:
+      case Operator::UPDATE:
       case Operator::UPSERT: {
-        status = internal_upsert(*doc);
+        const auto wal_doc_id = doc->doc_id();
+        auto [row, first] = replayed_rows.try_emplace(doc->pk_ref(), 0);
+        // A write can reach the WAL and fail before updating the ID map.
+        // Its retry must replace the row replay just rebuilt for this key.
+        if (!first) {
+          doc->set_doc_id(row->second);
+        }
+        if (!first || op == Operator::UPDATE) {
+          status = internal_update(*doc);
+        } else if (op == Operator::INSERT) {
+          status = internal_insert(*doc);
+        } else {
+          status = internal_upsert(*doc);  // Legacy WAL without a predecessor.
+        }
+        row->second = doc->doc_id();
+        if (op == Operator::UPDATE) {
+          replacement_by_predecessor[wal_doc_id] = doc->doc_id();
+        }
         break;
       }
       case Operator::DELETE: {
+        if (doc->pk_ref().empty()) {
+          auto row = replacement_by_predecessor.find(doc->doc_id());
+          if (row != replacement_by_predecessor.end()) {
+            doc->set_doc_id(row->second);
+          }
+        } else if (auto row = replayed_rows.find(doc->pk_ref());
+                   row != replayed_rows.end()) {
+          doc->set_doc_id(row->second);
+          replayed_rows.erase(row);
+        }
         status = internal_delete(*doc);
         break;
       }
@@ -5262,13 +5291,8 @@ Status SegmentImpl::recover() {
       return status;
     }
 
-    recovered_doc_count[static_cast<size_t>(doc->get_operator())]++;
+    recovered_doc_count[static_cast<size_t>(op)]++;
   }
-
-  const auto added_docs = recovered_doc_count[0] +  // INSERT
-                          recovered_doc_count[1] +  // UPSERT
-                          recovered_doc_count[2];   // UPDATE
-  mem_block.max_doc_id_ += added_docs;
 
   ret = recover_wal_file->close();
   if (ret != 0) {
@@ -5324,6 +5348,10 @@ Status SegmentImpl::open_wal_file() {
 Status SegmentImpl::append_wal(const Doc &doc) {
   if (fts_indexer_) {
     auto s = fts_indexer_->prepare_write(doc);
+    CHECK_RETURN_STATUS(s);
+  }
+  if (doc.get_operator() != Operator::DELETE && ready_for_dump_block()) {
+    auto s = flush_unsafe();
     CHECK_RETURN_STATUS(s);
   }
   std::vector<uint8_t> buf = doc.serialize();

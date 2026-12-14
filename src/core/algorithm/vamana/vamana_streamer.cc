@@ -538,6 +538,10 @@ IndexStreamer::Context::Pointer VamanaStreamer::create_context() const {
 
 IndexProvider::Pointer VamanaStreamer::create_provider() const {
   LOG_DEBUG("VamanaStreamer create provider");
+  if (ailego_unlikely(state_ != STATE_OPENED || !entity_)) {
+    LOG_ERROR("Open VamanaStreamer first before creating a provider");
+    return nullptr;
+  }
 
   auto entity = entity_->clone();
   if (ailego_unlikely(!entity)) {

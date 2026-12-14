@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include <iterator>
+#include <new>
 #include <ailego/pattern/defer.h>
 #include <core/quantizer/quantizer_params.h>
 #include <turbo/norm/norm2_matrix.h>
@@ -19,6 +20,7 @@
 #include <turbo/quantizer/entropy_integer_quantizer/integer_quantizer.h>
 #include <zvec/core/framework/index_factory.h>
 #include "rotator/rotator.h"
+#include "utility/ordinal_access_holder.h"
 #include "record_quantizer.h"
 #include "../metric/metric_params.h"
 
@@ -28,7 +30,8 @@ namespace core {
 /*! Integer Quantizer Converter Holder
  */
 template <class Quantizer>
-class IntegerQuantizerConverterHolder : public IndexHolder {
+class IntegerQuantizerConverterHolder : public IndexHolder,
+                                        public SequentialIteratorHolder {
  public:
   /*! Integer Quantizer Converter Holder Iterator
    */
@@ -138,6 +141,20 @@ class IntegerQuantizerConverterHolder : public IndexHolder {
                 : IndexHolder::Iterator::Pointer();
   }
 
+  int create_sequential_iterator(IndexHolder::Iterator::Pointer *out) override {
+    if (!out) return IndexError_InvalidArgument;
+    IndexHolder::Iterator::Pointer iter;
+    const int ret = CreateHolderIterator(front_.get(), &iter);
+    if (ret != 0) return ret;
+    try {
+      *out = IndexHolder::Iterator::Pointer(
+          new IntegerQuantizerConverterHolder::Iterator(this, std::move(iter)));
+      return 0;
+    } catch (const std::bad_alloc &) {
+      return IndexError_NoMemory;
+    }
+  }
+
  private:
   //! Members
   IndexHolder::Pointer front_{};
@@ -164,51 +181,27 @@ class IntegerQuantizerConverter : public IndexConverter {
                                              : INT4_QUANTIZER_##NAME
 
   //! Initialize Converter
-  int init(const IndexMeta &mt, const ailego::Params &params) override {
+  int init(const IndexMeta &mt, const ailego::Params &params) override try {
     if (mt.data_type() != IndexMeta::DataType::DT_FP32 ||
         mt.unit_size() != IndexMeta::UnitSizeof(IndexMeta::DataType::DT_FP32)) {
       LOG_ERROR("Unsupported type %d with unit size %u", mt.data_type(),
                 mt.unit_size());
       return IndexError_Unsupported;
     }
-    quantizer_ = std::make_shared<Quantizer>();
-    if (!quantizer_) {
-      LOG_ERROR("Malloc EntropyIntegerQuantizer failed");
-      return IndexError_NoMemory;
-    }
-
-    size_t count;
-    if (params.get(P_NAME(CONVERTER_HISTOGRAM_BINS_COUNT), &count)) {
-      quantizer_->set_histogram_bins(count);
-      LOG_DEBUG("Init Converter with bins=%zu", count);
-    }
-    float scale;
-    if (params.get(P_NAME(CONVERTER_SCALE), &scale)) {
-      quantizer_->set_scale(scale);
-      LOG_DEBUG("Init Converter with scale=%f", scale);
-    }
-    float bias = 0.0f;
-    if (params.get(P_NAME(CONVERTER_BIAS), &bias)) {
-      quantizer_->set_bias(bias);
-      LOG_DEBUG("Init Converter with bias=%f", bias);
-    }
-
-    meta_ = mt;
-    meta_.set_meta(data_type_, meta_.dimension());
-    meta_.set_converter(data_type_ == IndexMeta::DataType::DT_INT8
-                            ? "Int8QuantizerConverter"
-                            : "Int4QuantizerConverter",
-                        0, params);
-
-    bool disable_bias = false;
-    if (meta_.metric_name() == "InnerProduct" ||
-        meta_.metric_name() == "MipsSquaredEuclidean") {
-      disable_bias = true;
-    }
-    params.get(P_NAME(CONVERTER_DISABLE_BIAS), &disable_bias);
-    quantizer_->set_non_bias(disable_bias);
-
+    auto quantizer = create_quantizer(mt.metric_name(), params);
+    auto initial_params = params;
+    IndexMeta meta(mt);
+    meta.set_meta(data_type_, meta.dimension());
+    meta.set_converter(data_type_ == IndexMeta::DataType::DT_INT8
+                           ? "Int8QuantizerConverter"
+                           : "Int4QuantizerConverter",
+                       0, params);
+    meta_ = std::move(meta);
+    initial_quantizer_params_ = std::move(initial_params);
+    quantizer_ = std::move(quantizer);
     return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
   }
 
   //! Cleanup Converter
@@ -217,7 +210,7 @@ class IntegerQuantizerConverter : public IndexConverter {
   }
 
   //! Train the data
-  int train(IndexHolder::Pointer holder) override {
+  int train(IndexHolder::Pointer holder) override try {
     if (holder->dimension() != meta_.dimension() ||
         holder->data_type() != IndexMeta::DataType::DT_FP32) {
       return IndexError_Mismatch;
@@ -226,76 +219,94 @@ class IntegerQuantizerConverter : public IndexConverter {
     ailego::ElapsedTime timer;
     AILEGO_DEFER([&]() { stats_.set_trained_costtime(timer.milli_seconds()); });
 
+    // A failed scan must leave both the published quantizer and its metadata
+    // intact. Start every attempt with an empty histogram.
+    auto quantizer =
+        create_quantizer(meta_.metric_name(), initial_quantizer_params_);
+    size_t trained_count = 0;
     if (holder->multipass()) {
       {
         //! step1: compute max/min value
-        auto iter = holder->create_iterator();
-        if (!iter) {
-          LOG_ERROR("Failed to create iterator of holder");
-          return IndexError_Runtime;
+        IndexHolder::Iterator::Pointer iter;
+        if (const int iter_ret = CreateHolderIterator(holder.get(), &iter);
+            iter_ret != 0) {
+          LOG_ERROR("Failed to create iterator of holder, ret=%d", iter_ret);
+          return iter_ret;
         }
         float max = -std::numeric_limits<float>::max();
         float min = std::numeric_limits<float>::max();
         for (; iter->is_valid(); iter->next()) {
           const float *vec = reinterpret_cast<const float *>(iter->data());
+          if (int status = iter->status(); status != 0) return status;
+          if (!vec) return IndexError_ReadData;
           for (size_t i = 0; i < meta_.dimension(); ++i) {
             max = std::max(max, vec[i]);
             min = std::min(min, vec[i]);
           }
         }
-        quantizer_->set_max(max);
-        quantizer_->set_min(min);
+        if (int status = iter->status(); status != 0) return status;
+        quantizer->set_max(max);
+        quantizer->set_min(min);
 
         //! step2: feed quantizer with training data
-        iter = holder->create_iterator();
-        if (!iter) {
-          LOG_ERROR("Failed to create iterator of holder");
-          return IndexError_Runtime;
+        iter.reset();
+        if (const int iter_ret = CreateHolderIterator(holder.get(), &iter);
+            iter_ret != 0) {
+          LOG_ERROR("Failed to create iterator of holder, ret=%d", iter_ret);
+          return iter_ret;
         }
         for (; iter->is_valid(); iter->next()) {
-          (*stats_.mutable_trained_count())++;
-          quantizer_->feed(reinterpret_cast<const float *>(iter->data()),
-                           meta_.dimension());
+          const float *vec = reinterpret_cast<const float *>(iter->data());
+          if (int status = iter->status(); status != 0) return status;
+          if (!vec) return IndexError_ReadData;
+          quantizer->feed(vec, meta_.dimension());
+          ++trained_count;
         }
+        if (int status = iter->status(); status != 0) return status;
       }
     } else {
       //! step1: compute max/min value
-      auto iter = holder->create_iterator();
-      if (!iter) {
-        LOG_ERROR("Failed to create iterator of holder");
-        return IndexError_Runtime;
+      IndexHolder::Iterator::Pointer iter;
+      if (const int iter_ret = CreateHolderIterator(holder.get(), &iter);
+          iter_ret != 0) {
+        LOG_ERROR("Failed to create iterator of holder, ret=%d", iter_ret);
+        return iter_ret;
       }
       std::vector<float> features;
       float max = -std::numeric_limits<float>::max();
       float min = std::numeric_limits<float>::max();
       for (; iter->is_valid(); iter->next()) {
         const float *vec = reinterpret_cast<const float *>(iter->data());
+        if (int status = iter->status(); status != 0) return status;
+        if (!vec) return IndexError_ReadData;
         for (size_t i = 0; i < meta_.dimension(); ++i) {
           max = std::max(max, vec[i]);
           min = std::min(min, vec[i]);
           features.emplace_back(vec[i]);
         }
       }
-      quantizer_->set_max(max);
-      quantizer_->set_min(min);
+      if (int status = iter->status(); status != 0) return status;
+      quantizer->set_max(max);
+      quantizer->set_min(min);
 
       //! step2: feed quantizer with training data
       for (size_t i = 0; i < features.size(); i += meta_.dimension()) {
-        quantizer_->feed(&features[i], meta_.dimension());
-        (*stats_.mutable_trained_count())++;
+        quantizer->feed(&features[i], meta_.dimension());
+        ++trained_count;
       }
     }
 
     //! step3: feed quantizer with training data
-    if (!quantizer_->train()) {
+    if (!quantizer->train()) {
       LOG_ERROR("Quantizer train failed");
       return IndexError_Runtime;
     }
 
     //! Setting of Integer Reformer
+    IndexMeta next_meta(meta_);
     ailego::Params reformer_params;
-    float scale = quantizer_->scale();
-    float bias = quantizer_->bias();
+    float scale = quantizer->scale();
+    float bias = quantizer->bias();
     float inf = std::numeric_limits<float>::infinity();
     if (scale == inf || bias == inf) {
       reformer_params.set(P_NAME(REFORMER_SCALE), std::to_string(scale));
@@ -304,11 +315,11 @@ class IntegerQuantizerConverter : public IndexConverter {
       reformer_params.set(P_NAME(REFORMER_SCALE), scale);
       reformer_params.set(P_NAME(REFORMER_BIAS), bias);
     }
-    reformer_params.set(P_NAME(REFORMER_METRIC), meta_.metric_name());
-    meta_.set_reformer(data_type_ == IndexMeta::DataType::DT_INT8
-                           ? "Int8QuantizerReformer"
-                           : "Int4QuantizerReformer",
-                       0, reformer_params);
+    reformer_params.set(P_NAME(REFORMER_METRIC), next_meta.metric_name());
+    next_meta.set_reformer(data_type_ == IndexMeta::DataType::DT_INT8
+                               ? "Int8QuantizerReformer"
+                               : "Int4QuantizerReformer",
+                           0, std::move(reformer_params));
 
     ailego::Params params = meta_.converter_params();
     if (scale == inf || bias == inf) {
@@ -318,14 +329,19 @@ class IntegerQuantizerConverter : public IndexConverter {
       params.set(P_NAME(CONVERTER_SCALE), scale);
       params.set(P_NAME(CONVERTER_BIAS), bias);
     }
-    meta_.set_converter(meta_.converter_name(), 0, params);
+    next_meta.set_converter(next_meta.converter_name(), 0, std::move(params));
 
     LOG_DEBUG(
         "IntegerQuantizerConverter train done, costtime %zums, scale %f, bias "
         "%f",
-        (size_t)timer.milli_seconds(), quantizer_->scale(), quantizer_->bias());
+        (size_t)timer.milli_seconds(), scale, bias);
 
+    meta_ = std::move(next_meta);
+    quantizer_ = std::move(quantizer);
+    *stats_.mutable_trained_count() += trained_count;
     return 0;
+  } catch (const std::bad_alloc &) {
+    return IndexError_NoMemory;
   }
 
   //! Transform the data
@@ -364,8 +380,34 @@ class IntegerQuantizerConverter : public IndexConverter {
   }
 
  private:
+  std::shared_ptr<Quantizer> create_quantizer(
+      const std::string &metric_name, const ailego::Params &params) const {
+    auto quantizer = std::make_shared<Quantizer>();
+    size_t count;
+    if (params.get(P_NAME(CONVERTER_HISTOGRAM_BINS_COUNT), &count)) {
+      quantizer->set_histogram_bins(count);
+      LOG_DEBUG("Init Converter with bins=%zu", count);
+    }
+    float scale;
+    if (params.get(P_NAME(CONVERTER_SCALE), &scale)) {
+      quantizer->set_scale(scale);
+      LOG_DEBUG("Init Converter with scale=%f", scale);
+    }
+    float bias = 0.0f;
+    if (params.get(P_NAME(CONVERTER_BIAS), &bias)) {
+      quantizer->set_bias(bias);
+      LOG_DEBUG("Init Converter with bias=%f", bias);
+    }
+    bool disable_bias =
+        metric_name == "InnerProduct" || metric_name == "MipsSquaredEuclidean";
+    params.get(P_NAME(CONVERTER_DISABLE_BIAS), &disable_bias);
+    quantizer->set_non_bias(disable_bias);
+    return quantizer;
+  }
+
   //! Members
   IndexMeta meta_{};
+  ailego::Params initial_quantizer_params_{};
   IndexHolder::Pointer holder_{};
   std::shared_ptr<Quantizer> quantizer_{};
   Stats stats_{};
@@ -500,7 +542,8 @@ class IntegerStreamingConverter : public IndexConverter {
 
  private:
   //! IndexHolder for IntegerStreamingConverter
-  class IntegerStreamingConverterHolder : public IndexHolder {
+  class IntegerStreamingConverterHolder : public IndexHolder,
+                                          public SequentialIteratorHolder {
    public:
     class Iterator : public IndexHolder::Iterator {
      public:
@@ -628,6 +671,22 @@ class IntegerStreamingConverter : public IndexConverter {
                         new IntegerStreamingConverterHolder::Iterator(
                             this, std::move(iter)))
                   : IndexHolder::Iterator::Pointer();
+    }
+
+    int create_sequential_iterator(
+        IndexHolder::Iterator::Pointer *out) override {
+      if (!out) return IndexError_InvalidArgument;
+      IndexHolder::Iterator::Pointer iter;
+      const int ret = CreateHolderIterator(front_.get(), &iter);
+      if (ret != 0) return ret;
+      try {
+        *out = IndexHolder::Iterator::Pointer(
+            new IntegerStreamingConverterHolder::Iterator(this,
+                                                          std::move(iter)));
+        return 0;
+      } catch (const std::bad_alloc &) {
+        return IndexError_NoMemory;
+      }
     }
 
    private:

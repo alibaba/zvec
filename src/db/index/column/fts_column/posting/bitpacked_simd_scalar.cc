@@ -16,7 +16,6 @@
 #include <bitpackinghelpers.h>
 #include <algorithm>
 #include <cstring>
-#include "bitpacked_posting_list.h"
 
 namespace zvec::fts::simd {
 
@@ -53,11 +52,7 @@ void scalar_max_128(const uint32_t *deltas, const uint32_t *tfs,
 
 void scalar_pack_uint32_128(const uint32_t *in, uint8_t bitwidth,
                             uint8_t *out) {
-  const size_t total_bytes =
-      BitPackedPostingList::simd_packed_byte_size(bitwidth);
-  std::memset(out, 0, total_bytes);
-
-  uint32_t *out32 = reinterpret_cast<uint32_t *>(out);
+  // Packed blocks in the wire stream need not be word-aligned.
   for (uint32_t lane = 0; lane < 4; ++lane) {
     uint32_t lane_in[32];
     for (uint32_t k = 0; k < 32; ++k) {
@@ -66,18 +61,19 @@ void scalar_pack_uint32_128(const uint32_t *in, uint8_t bitwidth,
     alignas(16) uint32_t lane_packed[32] = {};
     FastPForLib::fastpackwithoutmask(lane_in, lane_packed, bitwidth);
     for (uint32_t j = 0; j < bitwidth; ++j) {
-      out32[j * 4 + lane] = lane_packed[j];
+      std::memcpy(out + (j * 4 + lane) * sizeof(uint32_t), &lane_packed[j],
+                  sizeof(uint32_t));
     }
   }
 }
 
 void scalar_unpack_uint32_128(const uint8_t *in, uint8_t bitwidth,
                               uint32_t *out) {
-  const uint32_t *in32 = reinterpret_cast<const uint32_t *>(in);
   for (uint32_t lane = 0; lane < 4; ++lane) {
     alignas(16) uint32_t lane_packed[32] = {};
     for (uint32_t j = 0; j < bitwidth; ++j) {
-      lane_packed[j] = in32[j * 4 + lane];
+      std::memcpy(&lane_packed[j], in + (j * 4 + lane) * sizeof(uint32_t),
+                  sizeof(uint32_t));
     }
     uint32_t lane_out[32];
     FastPForLib::fastunpack(lane_packed, lane_out, bitwidth);

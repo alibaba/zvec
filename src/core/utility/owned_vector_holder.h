@@ -19,6 +19,7 @@
 #include <vector>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_holder.h>
+#include "ordinal_access_holder.h"
 #include "stable_vector_holder.h"
 
 namespace zvec {
@@ -44,8 +45,10 @@ class OwnedVectorHolder final : public IndexHolder, public StableVectorHolder {
     auto &storage = *snapshot->storage_;
     storage.values.reserve(count * bytes);
     storage.keys.reserve(count);
-    auto iter = source->create_iterator();
-    if (!iter) return IndexError_Runtime;
+    IndexHolder::Iterator::Pointer iter;
+    if (const int ret = CreateHolderIterator(source.get(), &iter); ret != 0) {
+      return ret;
+    }
     for (; iter->is_valid(); iter->next()) {
       if (iter->status() != 0) return iter->status();
       if (storage.keys.size() >= count) return IndexError_Mismatch;
