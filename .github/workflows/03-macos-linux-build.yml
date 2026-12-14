@@ -50,13 +50,11 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install ccache (macOS prebuilt)
-        if: runner.os == 'macOS'
-        uses: ./.github/actions/install-macos-ccache
-
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
+          # Avoid slow/broken Homebrew builds on macOS (especially Intel macOS).
+          install: ${{ runner.os == 'macOS' && 'binary' || 'detect' }}
           key: ${{ inputs.platform }}-${{ inputs.os }}-${{ inputs.compiler || 'gcc' }}
           max-size: 600M
           save: ${{ inputs.build_only || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}

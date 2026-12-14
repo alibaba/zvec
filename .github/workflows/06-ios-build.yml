@@ -64,12 +64,11 @@ jobs:
           path: ${{ runner.temp }}/zvec-arrow-cache
           key: arrow-v2-ios-${{ matrix.platform }}-${{ matrix.arch }}-${{ steps.arrow_rev.outputs.compiler_ver }}-sdk${{ steps.arrow_rev.outputs.sdk_ver }}-ios13.0-Release-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
 
-      - name: Install ccache (macOS prebuilt)
-        uses: ./.github/actions/install-macos-ccache
-
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
+          # Avoid slow/broken Homebrew builds on macOS runners.
+          install: binary
           key: ios-${{ matrix.platform }}
           max-size: 600M
           save: ${{ inputs.build_only || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}
