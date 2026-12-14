@@ -82,6 +82,10 @@ HEADER_SUFFIXES = frozenset({".h", ".hpp", ".hxx"})
 # both of them use.
 STABLE_ENTRIES: tuple[str, ...] = ("zvec/c_api.h", "zvec/export.h")
 
+# Installed headers that are part of the C API and therefore also have to
+# compile in C, not only in C++ (rule 5).
+C_API_HEADERS: tuple[str, ...] = ("zvec/c_api.h",)
+
 # CMake install manifest; must equal the stable closure (rule 7).
 INSTALL_MANIFEST = Path("cmake/zvec_public_headers.cmake")
 MANIFEST_VAR = "ZVEC_STABLE_PUBLIC_HEADERS"
@@ -497,42 +501,94 @@ def _find_compiler() -> str | None:
     return None
 
 
-def check_self_contained(headers: Iterable[str]) -> list[str]:
-    """Rule 5: each stable header compiles alone with only src/include."""
+def _find_c_compiler() -> str | None:
+    """C compiler, for checking ``zvec/c_api.h`` in the language it is written in."""
+    override = os.environ.get("CC")
+    if override and shutil.which(override):
+        return override
+    for candidate in ("cc", "gcc", "clang"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    return None
+
+
+def _compile_standalone(
+    compiler: str, language: str, standard: str, header: str
+) -> str | None:
+    """Compile ``#include <header>`` as the only input; return an error or None.
+
+    ``-x`` pins the language rather than leaving it to the file extension, so
+    the same temporary name serves both the C++ and the C pass.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / "header_self_containment.inc"
+        source.write_text(f"#include <{header}>\nint main() {{ return 0; }}\n")
+        result = subprocess.run(
+            [
+                compiler,
+                "-x",
+                language,
+                standard,
+                "-fsyntax-only",
+                "-I",
+                str(INCLUDE_ROOT),
+                str(source),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    if result.returncode == 0:
+        return None
+    return next(
+        (line for line in result.stderr.splitlines() if "error:" in line),
+        result.stderr.strip()[:400],
+    )
+
+
+def check_self_contained(headers: Sequence[str]) -> list[str]:
+    """Rule 5: every *installed* header compiles alone with only src/include.
+
+    The install closure, not just ``zvec/db/**``.  ``zvec/c_api.h``,
+    ``zvec/export.h`` and the three ``zvec/detail/`` headers ship too, and a
+    header that only compiles because something else was included first is
+    exactly what this rule exists to catch -- narrowing it to one directory
+    leaves the headers a relocation creates unchecked, which is when they are
+    newest and least exercised.
+
+    ``zvec/c_api.h`` is also compiled as C.  That is the language every binding
+    includes it in, and it accepts strictly less than C++: a default argument,
+    an overload or a ``//``-only construct in a macro would pass the C++ sweep
+    and break every C consumer.
+    """
     compiler = _find_compiler()
     if compiler is None:
         _out("  self-containment compile check skipped: no C++ compiler found")
         return []
 
     errors: list[str] = []
-    checked = 0
-    with tempfile.TemporaryDirectory() as tmp:
-        source = Path(tmp) / "header_self_containment.cc"
-        for rel in headers:
-            if not rel.startswith(STABLE_PREFIX):
-                continue
-            checked += 1
-            source.write_text(f"#include <{rel}>\nint main() {{ return 0; }}\n")
-            result = subprocess.run(
-                [
-                    compiler,
-                    "-std=c++17",
-                    "-fsyntax-only",
-                    "-I",
-                    str(INCLUDE_ROOT),
-                    str(source),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if result.returncode != 0:
-                first_error = next(
-                    (line for line in result.stderr.splitlines() if "error:" in line),
-                    result.stderr.strip()[:400],
-                )
-                errors.append(f"{rel}: not self-contained: {first_error}")
-    _out(f"  self-containment compile check: {checked} headers via {compiler}")
+    closure = sorted(_stable_closure(headers))
+    for rel in closure:
+        error = _compile_standalone(compiler, "c++", "-std=c++17", rel)
+        if error:
+            errors.append(f"{rel}: not self-contained as C++: {error}")
+
+    checked_as_c = 0
+    c_compiler = _find_c_compiler()
+    if c_compiler is None:
+        _out("  C self-containment check skipped: no C compiler found")
+    else:
+        for rel in C_API_HEADERS:
+            checked_as_c += 1
+            error = _compile_standalone(c_compiler, "c", "-std=c11", rel)
+            if error:
+                errors.append(f"{rel}: not self-contained as C: {error}")
+
+    _out(
+        f"  self-containment compile check: {len(closure)} headers as C++ via "
+        f"{compiler}, {checked_as_c} as C via {c_compiler or '(none)'}"
+    )
     return errors
 
 
@@ -594,7 +650,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--compile-check",
         action="store_true",
-        help="also verify each stable header compiles on its own",
+        help="also verify each installed header compiles on its own, as C++ and "
+        "(for zvec/c_api.h) as C",
     )
     parser.add_argument(
         "--write-install-manifest",
