@@ -148,7 +148,6 @@ uint32_t checked_length(size_t size) {
   return static_cast<uint32_t>(size);
 }
 
-// Dense values and both arrays of a sparse vector use the same encoding.
 template <typename T>
 void write_numeric_vector(std::vector<uint8_t> &buffer,
                           const std::vector<T> &values) {
@@ -164,8 +163,6 @@ void write_numeric_vector(std::vector<uint8_t> &buffer,
   }
 }
 
-// Read persisted values only after checking their complete byte range. Length
-// fields are checked before allocation, including each nested array/string.
 class DocBufferReader {
  public:
   DocBufferReader(const uint8_t *data, size_t size)
@@ -173,16 +170,6 @@ class DocBufferReader {
 
   size_t remaining() const {
     return remaining_;
-  }
-
-  bool read_bytes(void *destination, size_t size) {
-    if (size > remaining_) return false;
-    if (size != 0) {
-      std::memcpy(destination, data_, size);
-      data_ += size;
-      remaining_ -= size;
-    }
-    return true;
   }
 
   template <typename T>
@@ -203,52 +190,50 @@ class DocBufferReader {
     if (!read_native(type)) return false;
     switch (type) {
       case TYPE_EMPTY:
-        value = std::monostate{};
+        value.emplace<std::monostate>();
         return true;
       case TYPE_BOOL:
-        return read_as<bool>(value);
+        return read(value.emplace<bool>());
       case TYPE_INT32:
-        return read_as<int32_t>(value);
+        return read(value.emplace<int32_t>());
       case TYPE_UINT32:
-        return read_as<uint32_t>(value);
+        return read(value.emplace<uint32_t>());
       case TYPE_INT64:
-        return read_as<int64_t>(value);
+        return read(value.emplace<int64_t>());
       case TYPE_UINT64:
-        return read_as<uint64_t>(value);
+        return read(value.emplace<uint64_t>());
       case TYPE_FLOAT:
-        return read_as<float>(value);
+        return read(value.emplace<float>());
       case TYPE_DOUBLE:
-        return read_as<double>(value);
+        return read(value.emplace<double>());
       case TYPE_STRING:
-        return read_as<std::string>(value);
+        return read(value.emplace<std::string>());
       case TYPE_VECTOR_BOOL:
-        return read_as<std::vector<bool>>(value);
+        return read(value.emplace<std::vector<bool>>());
       case TYPE_VECTOR_INT8:
-        return read_as<std::vector<int8_t>>(value);
+        return read(value.emplace<std::vector<int8_t>>());
       case TYPE_VECTOR_INT16:
-        return read_as<std::vector<int16_t>>(value);
+        return read(value.emplace<std::vector<int16_t>>());
       case TYPE_VECTOR_INT32:
-        return read_as<std::vector<int32_t>>(value);
+        return read(value.emplace<std::vector<int32_t>>());
       case TYPE_VECTOR_INT64:
-        return read_as<std::vector<int64_t>>(value);
+        return read(value.emplace<std::vector<int64_t>>());
       case TYPE_VECTOR_UINT32:
-        return read_as<std::vector<uint32_t>>(value);
+        return read(value.emplace<std::vector<uint32_t>>());
       case TYPE_VECTOR_UINT64:
-        return read_as<std::vector<uint64_t>>(value);
+        return read(value.emplace<std::vector<uint64_t>>());
       case TYPE_VECTOR_FLOAT16:
-        return read_as<std::vector<float16_t>>(value);
+        return read(value.emplace<std::vector<float16_t>>());
       case TYPE_VECTOR_FLOAT:
-        return read_as<std::vector<float>>(value);
+        return read(value.emplace<std::vector<float>>());
       case TYPE_VECTOR_DOUBLE:
-        return read_as<std::vector<double>>(value);
+        return read(value.emplace<std::vector<double>>());
       case TYPE_VECTOR_STRING:
-        return read_as<std::vector<std::string>>(value);
+        return read(value.emplace<std::vector<std::string>>());
       case TYPE_VECTOR_PAIR_INT_FLOAT:
-        return read_as<std::pair<std::vector<uint32_t>, std::vector<float>>>(
-            value);
+        return read(value.emplace<SparseVector<float>>());
       case TYPE_VECTOR_PAIR_INT_FLOAT16:
-        return read_as<
-            std::pair<std::vector<uint32_t>, std::vector<float16_t>>>(value);
+        return read(value.emplace<SparseVector<float16_t>>());
       default:
         return false;
     }
@@ -256,20 +241,25 @@ class DocBufferReader {
 
  private:
   template <typename T>
+  using SparseVector = std::pair<std::vector<uint32_t>, std::vector<T>>;
+
+  bool read_bytes(void *destination, size_t size) {
+    if (size > remaining_) return false;
+    if (size != 0) {
+      std::memcpy(destination, data_, size);
+      data_ += size;
+      remaining_ -= size;
+    }
+    return true;
+  }
+
+  template <typename T>
   bool read_little_endian(T &value) {
     if (!read_native(value)) return false;
     if (IS_BIG_ENDIAN) {
       auto *bytes = reinterpret_cast<uint8_t *>(&value);
       std::reverse(bytes, bytes + sizeof(T));
     }
-    return true;
-  }
-
-  template <typename T>
-  bool read_as(Doc::Value &out) {
-    T value;
-    if (!read(value)) return false;
-    out = std::move(value);
     return true;
   }
 
@@ -330,7 +320,7 @@ class DocBufferReader {
   }
 
   template <typename T>
-  bool read(std::pair<std::vector<uint32_t>, std::vector<T>> &value) {
+  bool read(SparseVector<T> &value) {
     return read(value.first) && read(value.second) &&
            value.first.size() == value.second.size();
   }
@@ -517,8 +507,7 @@ Doc::Ptr Doc::deserialize(const uint8_t *data, size_t size) {
   uint32_t pk_length;
   uint32_t operation;
   uint32_t field_count;
-  // The document header and field-name lengths retain their existing native
-  // representation; value payloads use the existing little-endian encoding.
+
   if (!reader.read_native(pk_length) ||
       !reader.read_string_bytes(doc->pk_, pk_length) ||
       !reader.read_native(doc->score_) || !reader.read_native(doc->doc_id_) ||
@@ -528,7 +517,6 @@ Doc::Ptr Doc::deserialize(const uint8_t *data, size_t size) {
     return nullptr;
   }
   doc->op_ = static_cast<Operator>(operation);
-  // Even an empty name and a null value require a length prefix and type byte.
   if (field_count > reader.remaining() / (sizeof(uint32_t) + sizeof(uint8_t))) {
     return nullptr;
   }

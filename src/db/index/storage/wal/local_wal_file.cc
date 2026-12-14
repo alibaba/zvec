@@ -175,9 +175,6 @@ int LocalWalFile::append(std::string_view data) {
 }
 
 int LocalWalFile::start_append() {
-  // A direct reopen or an interrupted read may leave unread records. Check
-  // them before deciding where it is safe to append. Segment recovery has
-  // normally already consumed the entire WAL.
   if (state_ == State::UNCHECKED && start_read() != 0) return -1;
   while (read_offset_ < file_size_) {
     auto record = read_record();
@@ -213,7 +210,6 @@ int LocalWalFile::prepare_for_read() {
 int LocalWalFile::start_read() {
   WalHeader header;
   if (file_size_ < sizeof(header) ||
-      file_size_ > static_cast<size_t>(std::numeric_limits<ssize_t>::max()) ||
       file_.read(0, &header, sizeof(header)) != sizeof(header) ||
       header.version != 0) {
     WLOG_ERROR("Invalid or unreadable WAL header");
@@ -237,9 +233,6 @@ Result<std::optional<std::string>> LocalWalFile::next() {
 }
 
 Result<std::optional<std::string>> LocalWalFile::read_record() {
-  // A frame extending past the physical end is an interrupted append. A
-  // short read inside the known extent is an I/O error. Leave read_offset_
-  // on the last complete boundary until both the read and CRC succeed.
   const size_t remaining = file_size_ - read_offset_;
   RecordHeader header;
   if (remaining < sizeof(header)) return std::nullopt;
