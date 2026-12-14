@@ -59,6 +59,7 @@ jobs:
         shell: bash
 
       - name: Cache prebuilt Apache Arrow
+        id: arrow_cache
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/zvec-arrow-cache
@@ -88,6 +89,12 @@ jobs:
           SDK_PATH=$(xcrun --sdk ${{ matrix.sdk }} --show-sdk-path)
           NPROC=$(sysctl -n hw.ncpu)
 
+          if [ "${{ steps.arrow_cache.outputs.cache-hit }}" = "true" ]; then
+            ARROW_CMAKE_ARG="-DZVEC_PREBUILT_ARROW_DIR=$ARROW_CACHE_DIR"
+          else
+            ARROW_CMAKE_ARG="-DZVEC_EXPORT_ARROW_DIR=$ARROW_CACHE_DIR"
+          fi
+
           cmake -S . -B build_ios_${{ matrix.platform }} -G Ninja \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="13.0" \
@@ -101,7 +108,7 @@ jobs:
             -DBUILD_BENCHMARKS=OFF \
             -DBUILD_CPP_EXAMPLES=ON \
             -DENABLE_WERROR=ON \
-            -DZVEC_PREBUILT_ARROW_DIR="$ARROW_CACHE_DIR" \
+            "$ARROW_CMAKE_ARG" \
             -DCMAKE_INSTALL_PREFIX="./install" \
             -DIOS=ON \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \

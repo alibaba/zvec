@@ -61,6 +61,7 @@ jobs:
         shell: bash
 
       - name: Cache prebuilt Apache Arrow (macOS)
+        id: arrow_cache
         if: runner.os == 'macOS'
         uses: actions/cache@v6
         with:
@@ -86,6 +87,33 @@ jobs:
         run: |
           pip install --upgrade pip
           pip install cibuildwheel==3.4.0
+
+      - name: Prebuild Apache Arrow for wheel cache (macOS)
+        if: runner.os == 'macOS' && steps.arrow_cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          NPROC=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+          CCACHE_BIN=$(command -v ccache)
+          python3 -m venv "$RUNNER_TEMP/arrow-build-venv"
+          "$RUNNER_TEMP/arrow-build-venv/bin/python" -m pip install cmake==3.30.0 ninja==1.11.1
+          PATH="$RUNNER_TEMP/arrow-build-venv/bin:$PATH" \
+          MACOSX_DEPLOYMENT_TARGET=11.0 \
+          cmake -S . -B "$RUNNER_TEMP/arrow-build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_PYTHON_BINDINGS=OFF \
+            -DBUILD_C_BINDINGS=OFF \
+            -DBUILD_BENCHMARKS=OFF \
+            -DBUILD_CPP_EXAMPLES=OFF \
+            -DBUILD_ZVEC_SHARED=OFF \
+            -DBUILD_ZVEC_CORE_SHARED=OFF \
+            -DBUILD_ZVEC_AILEGO_SHARED=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER="$CCACHE_BIN" \
+            -DCMAKE_CXX_COMPILER_LAUNCHER="$CCACHE_BIN" \
+            -DZVEC_EXPORT_ARROW_DIR="$ARROW_CACHE_DIR"
+          PATH="$RUNNER_TEMP/arrow-build-venv/bin:$PATH" \
+          MACOSX_DEPLOYMENT_TARGET=11.0 \
+          cmake --build "$RUNNER_TEMP/arrow-build" --target ARROW.BUILD --parallel "$NPROC"
+          rm -rf "$RUNNER_TEMP/arrow-build" "$RUNNER_TEMP/arrow-build-venv"
 
       - name: Build wheels using cibuildwheel
         env:

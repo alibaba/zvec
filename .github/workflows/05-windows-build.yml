@@ -129,6 +129,7 @@ jobs:
         shell: powershell
 
       - name: Cache prebuilt Apache Arrow
+        id: arrow_cache
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}\zvec-arrow-cache
@@ -191,11 +192,17 @@ jobs:
             Write-Host "Using MSVC link.exe on ${{ matrix.msvc_arch }}"
           }
 
+          if ("${{ steps.arrow_cache.outputs.cache-hit }}" -eq "true") {
+            $arrowArg = "--config-settings=cmake.define.ZVEC_PREBUILT_ARROW_DIR=$arrowDirCMake"
+          } else {
+            $arrowArg = "--config-settings=cmake.define.ZVEC_EXPORT_ARROW_DIR=$arrowDirCMake"
+          }
+
           python -m pip install -v . `
             --no-build-isolation `
             --config-settings="cmake.define.BUILD_BENCHMARKS=$buildBenchmarks" `
             --config-settings='cmake.define.ENABLE_WERROR=ON' `
-            --config-settings="cmake.define.ZVEC_PREBUILT_ARROW_DIR=$arrowDirCMake" `
+            $arrowArg `
             --config-settings='cmake.define.CMAKE_C_COMPILER_LAUNCHER=sccache' `
             --config-settings='cmake.define.CMAKE_CXX_COMPILER_LAUNCHER=sccache' `
             @linkerArgs

@@ -69,6 +69,7 @@ jobs:
         shell: sh
 
       - name: Cache prebuilt Apache Arrow
+        id: arrow_cache
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/zvec-arrow-cache
@@ -133,13 +134,19 @@ jobs:
         run: |
           cd "$GITHUB_WORKSPACE"
 
+          if [ "${{ steps.arrow_cache.outputs.cache-hit }}" = "true" ]; then
+            ARROW_CMAKE_ARG="--config-settings=cmake.define.ZVEC_PREBUILT_ARROW_DIR=${ARROW_CACHE_DIR}"
+          else
+            ARROW_CMAKE_ARG="--config-settings=cmake.define.ZVEC_EXPORT_ARROW_DIR=${ARROW_CACHE_DIR}"
+          fi
+
           CMAKE_GENERATOR="Ninja" \
           CMAKE_BUILD_PARALLEL_LEVEL="$NPROC" \
           python -m pip install -v . \
             --no-build-isolation \
             --config-settings='cmake.define.BUILD_BENCHMARKS=OFF' \
             --config-settings='cmake.define.ENABLE_WERROR=ON' \
-            --config-settings="cmake.define.ZVEC_PREBUILT_ARROW_DIR=${ARROW_CACHE_DIR}" \
+            "${ARROW_CMAKE_ARG}" \
             --config-settings='cmake.define.CMAKE_C_COMPILER_LAUNCHER=ccache' \
             --config-settings='cmake.define.CMAKE_CXX_COMPILER_LAUNCHER=ccache'
         shell: sh
@@ -335,6 +342,12 @@ jobs:
 
       - name: Build from source
         run: |
+          if [ "${{ steps.arrow_restore.outputs.cache-hit }}" = "true" ]; then
+            ARROW_CMAKE_ARG="--config-settings=cmake.define.ZVEC_PREBUILT_ARROW_DIR=/work/.arrow-cache"
+          else
+            ARROW_CMAKE_ARG="--config-settings=cmake.define.ZVEC_EXPORT_ARROW_DIR=/work/.arrow-cache"
+          fi
+
           docker exec \
             -e CMAKE_GENERATOR=Ninja \
             -e CMAKE_BUILD_PARALLEL_LEVEL="$NPROC" \
@@ -342,7 +355,7 @@ jobs:
             --no-build-isolation \
             --config-settings='cmake.define.BUILD_BENCHMARKS=OFF' \
             --config-settings='cmake.define.ENABLE_WERROR=ON' \
-            --config-settings='cmake.define.ZVEC_PREBUILT_ARROW_DIR=/work/.arrow-cache' \
+            "${ARROW_CMAKE_ARG}" \
             --config-settings='cmake.define.CMAKE_C_COMPILER_LAUNCHER=ccache' \
             --config-settings='cmake.define.CMAKE_CXX_COMPILER_LAUNCHER=ccache'
         shell: bash

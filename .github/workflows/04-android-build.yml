@@ -58,6 +58,7 @@ jobs:
         shell: bash
 
       - name: Cache prebuilt Apache Arrow
+        id: arrow_cache
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/zvec-arrow-cache
@@ -125,6 +126,12 @@ jobs:
           # Force reconfigure to pick up any cmake changes
           rm -f "$BUILD_DIR/CMakeCache.txt"
 
+          if [ "${{ steps.arrow_cache.outputs.cache-hit }}" = "true" ]; then
+            ARROW_CMAKE_ARG="-DZVEC_PREBUILT_ARROW_DIR=$ARROW_CACHE_DIR"
+          else
+            ARROW_CMAKE_ARG="-DZVEC_EXPORT_ARROW_DIR=$ARROW_CACHE_DIR"
+          fi
+
           cmake -S . -B "$BUILD_DIR" -G Ninja \
             -DANDROID_NDK="$ANDROID_NDK_HOME" \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
@@ -141,7 +148,7 @@ jobs:
             -DENABLE_NATIVE=OFF \
             -DAUTO_DETECT_ARCH=OFF \
             -DENABLE_WERROR=ON \
-            -DZVEC_PREBUILT_ARROW_DIR="$ARROW_CACHE_DIR" \
+            "$ARROW_CMAKE_ARG" \
             -DCMAKE_INSTALL_PREFIX="$BUILD_DIR/install" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
