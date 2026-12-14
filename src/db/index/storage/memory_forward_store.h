@@ -70,6 +70,12 @@ class MemForwardStore : public BaseForwardStore {
   /// \return 0 on success, non-zero on failure
   Status flush();
 
+  // Finish the file while retaining the readable batches until publication.
+  Status finalize();
+  bool finalized() const {
+    return finalized_;
+  }
+
   /// Close the store and flush any remaining data
   /// \return 0 on success, non-zero on failure
   Status close();
@@ -173,6 +179,7 @@ class MemForwardStore : public BaseForwardStore {
 
   /// flush() without locking; callers must hold cache_mtx_ exclusively
   Status flush_locked();
+  Status finalize_locked();
 
  private:
   /// Guards cache_, batches_ and num_rows_, which insert(), flush() and close()
@@ -211,6 +218,7 @@ class MemForwardStore : public BaseForwardStore {
 
   /// Writer for chunked files
   ChunkedFileWriter::Ptr writer_;
+  bool finalized_{false};
 
 
   /// Maximum size of cache, default 1MB

@@ -23,6 +23,7 @@
 #include <regex>
 #include <sstream>
 #include <string>
+#include <ailego/pattern/scope_guard.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/pattern/expected.hpp>
 #include <zvec/ailego/utility/string_helper.h>
@@ -102,6 +103,7 @@ Status Version::Save(const std::string &path, const Version &version) {
   }
 
   ofs.write(encoded.data(), static_cast<std::streamsize>(encoded.size()));
+  ofs.close();
   if (!ofs.good()) {
     LOG_ERROR("Failed to serialize manifest to file: %s", path.c_str());
     return Status::InternalError("Failed to serialize manifest to file");
@@ -274,25 +276,65 @@ Status VersionManager::remove_persisted_segment_meta(SegmentID id) {
   return current_version_.remove_persisted_segment_meta(id);
 }
 
+Status VersionManager::publish(Version version) {
+  std::lock_guard lock(mtx_);
+  auto status = flush_unlocked(version);
+  if (status.ok()) current_version_ = std::move(version);
+  return status;
+}
+
 Status VersionManager::flush() {
   std::lock_guard lock(mtx_);
+  return flush_unlocked(current_version_);
+}
 
-  std::string current_path;
-  if (version_id_ != 0) {
-    current_path =
-        FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, version_id_ - 1);
+Status VersionManager::flush_writing_segment(
+    const SegmentMeta::Ptr &meta, uint32_t delete_snapshot_path_suffix) {
+  std::lock_guard lock(mtx_);
+  auto pending = current_version_;
+  pending.reset_writing_segment_meta(meta);
+  if (delete_snapshot_path_suffix != UINT32_MAX) {
+    pending.set_delete_snapshot_path_suffix(delete_snapshot_path_suffix);
+  }
+  auto status = flush_unlocked(pending);
+  if (status.ok()) current_version_ = std::move(pending);
+  return status;
+}
+
+Status VersionManager::flush_unlocked(const Version &version) try {
+  const auto next_path =
+      FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, version_id_);
+  const auto previous_path =
+      version_id_ == 0 ? std::string()
+                       : FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE,
+                                                  version_id_ - 1);
+  const auto temporary = next_path + ".tmp";
+  bool published = false;
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    if (published) return;
+    try {
+      (void)FileHelper::RemoveFile(temporary);
+    } catch (const std::bad_alloc &) {
+      // Recovery ignores the temporary name.
+    }
+  });
+  auto status = Version::Save(temporary, version);
+  CHECK_RETURN_STATUS(status);
+  if (!ailego::File::Rename(temporary, next_path)) {
+    return Status::InternalError("Failed to publish manifest: ", next_path);
   }
 
-  auto s = Version::Save(
-      FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, version_id_++),
-      current_version_);
-  CHECK_RETURN_STATUS(s);
-
-  if (!current_path.empty()) {
-    FileHelper::RemoveFile(current_path);
+  published = true;
+  ++version_id_;
+  try {
+    if (!previous_path.empty()) (void)FileHelper::RemoveFile(previous_path);
+  } catch (const std::bad_alloc &) {
+    // The new manifest is already authoritative.
   }
-
   return Status::OK();
+} catch (const std::bad_alloc &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED,
+                "Insufficient memory to publish the manifest");
 }
 
 

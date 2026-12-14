@@ -72,6 +72,15 @@ class InvertedIndexer {
 
   Status seal(const std::vector<std::string> &field_names = {});
 
+  bool has_sealed_column() const {
+    for (const auto &[_, indexer] : indexers_) {
+      if (indexer && indexer->is_sealed()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   Status create_column_indexer(const FieldSchema &field);
 
   Status remove_column_indexer(const std::string &field_name);

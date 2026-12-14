@@ -909,8 +909,9 @@ inline arrow::Status WriteColumnInBlocks(
     const std::string &column_name,
     const std::shared_ptr<arrow::ChunkedArray> &data,
     const std::vector<BlockMeta> &blocks, const std::string &base_path,
-    uint32_t segment_id, std::function<BlockID()> allocate_block_id,
-    bool use_parquet, std::vector<BlockMeta> *out) {
+    uint32_t segment_id,
+    std::function<arrow::Result<BlockID>()> allocate_block_id, bool use_parquet,
+    std::vector<BlockMeta> *out) {
   int offset = 0;
   for (const auto &block : blocks) {
     auto slice = data->Slice(offset, block.doc_count_);
@@ -918,7 +919,7 @@ inline arrow::Status WriteColumnInBlocks(
     auto physic_schema = arrow::schema({field});
     auto table = arrow::Table::Make(arrow::schema({field}), {slice});
 
-    BlockID block_id = allocate_block_id();
+    ARROW_ASSIGN_OR_RAISE(BlockID block_id, allocate_block_id());
     std::string path = FileHelper::MakeForwardBlockPath(base_path, segment_id,
                                                         block_id, use_parquet);
     auto writer = ChunkedFileWriter::Open(
