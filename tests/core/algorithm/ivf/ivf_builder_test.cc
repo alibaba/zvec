@@ -1651,24 +1651,33 @@ TEST_F(IVFBuilderTest, CosineEmptyClustersDoNotConsumeProbes) {
     row[i % 2] = 1.0f;
     input->emplace(i, row);
   }
-  Params params;
-  params.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "3");
-  IVFBuilder builder;
-  ASSERT_EQ(0, builder.init(meta, params, quantizer));
-  ASSERT_EQ(0, builder.train(threads_, input));
-  ASSERT_EQ(0, builder.build(threads_, input));
-  auto index = builder.centroid_index();
-  ASSERT_EQ(2U, index->centroids_count());
-  auto context = index->create_context();
-  context->set_topk(2);
-  NumericalVector<float> query(dimension_, 0.0f);
-  query[0] = 1.0f;
-  IndexQueryMeta query_meta(IndexMeta::DT_FP32, dimension_);
-  ASSERT_EQ(0, index->search(query.data(), query_meta, 1, context));
-  ASSERT_EQ(2U, context->result().size());
-  EXPECT_NEAR(0.0f, context->result()[0].score(), 1e-5f);
-  EXPECT_NEAR(1.0f, context->result()[1].score(), 1e-5f);
-  ASSERT_EQ(0, builder.cleanup());
+  for (const char *cluster_class :
+       {"", "BatchKmeansCluster", "KmeansCluster*BatchKmeansCluster"}) {
+    SCOPED_TRACE(cluster_class);
+    Params params;
+    const bool two_level =
+        std::string(cluster_class) == "KmeansCluster*BatchKmeansCluster";
+    params.set(PARAM_IVF_BUILDER_CENTROID_COUNT, two_level ? "1*3" : "3");
+    if (*cluster_class) {
+      params.set(PARAM_IVF_BUILDER_CLUSTER_CLASS, cluster_class);
+    }
+    IVFBuilder builder;
+    ASSERT_EQ(0, builder.init(meta, params, quantizer));
+    ASSERT_EQ(0, builder.train(threads_, input));
+    ASSERT_EQ(0, builder.build(threads_, input));
+    auto index = builder.centroid_index();
+    ASSERT_EQ(2U, index->centroids_count());
+    auto context = index->create_context();
+    context->set_topk(2);
+    NumericalVector<float> query(dimension_, 0.0f);
+    query[0] = 1.0f;
+    IndexQueryMeta query_meta(IndexMeta::DT_FP32, dimension_);
+    ASSERT_EQ(0, index->search(query.data(), query_meta, 1, context));
+    ASSERT_EQ(2U, context->result().size());
+    EXPECT_NEAR(0.0f, context->result()[0].score(), 1e-5f);
+    EXPECT_NEAR(1.0f, context->result()[1].score(), 1e-5f);
+    ASSERT_EQ(0, builder.cleanup());
+  }
 }
 
 TEST_F(IVFBuilderTest, CosineIntegerConvertersKeepOptKmeans) {
@@ -1736,6 +1745,42 @@ TEST_F(IVFBuilderTest, CosineDefaultKmeansHonorsOptKmeansFallbackAndZeroIters) {
     const size_t expected =
         (mode == 1 || mode == 3 || mode == 4 || mode == 5) ? 2U : 1U;
     EXPECT_EQ(expected, builder.centroid_index()->centroids_count());
+    ASSERT_EQ(0, builder.cleanup());
+  }
+
+  // Zero iterations with OPTKMEANS_CLUSTER_PURGE_EMPTY=true must retain all
+  // seeds across both legacy and turbo default Cosine paths.
+  auto ortho =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dimension_);
+  for (size_t i = 0; i < 3; ++i) {
+    NumericalVector<float> row(dimension_, 0.0f);
+    row[i] = 1.0f;
+    ortho->emplace(i, row);
+  }
+  auto turbo_meta = meta;
+  turbo_meta.set_quantizer("Fp32Quantizer", 0, Params());
+  auto quantizer = IndexFactory::CreateQuantizer("Fp32Quantizer");
+  ASSERT_NE(nullptr, quantizer);
+  ASSERT_EQ(0, quantizer->init(turbo_meta, Params()));
+  for (int combo = 0; combo < 3; ++combo) {
+    SCOPED_TRACE(combo);
+    Params params, level;
+    params.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "3");
+    level.set(OPTKMEANS_CLUSTER_PURGE_EMPTY, true);
+    level.set(combo == 2 ? OPTKMEANS_CLUSTER_MAX_ITERATIONS
+                         : KMEANS_CLUSTER_MAX_ITERATIONS,
+              0U);
+    params.set(PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1", level);
+    IVFBuilder builder;
+    if (combo == 0) {
+      params.set(PARAM_IVF_BUILDER_CONVERTER_CLASS, "CosineFp32Converter");
+      ASSERT_EQ(0, builder.init(meta, params));
+    } else {
+      ASSERT_EQ(0, builder.init(turbo_meta, params, quantizer));
+    }
+    ASSERT_EQ(0, builder.train(threads_, ortho));
+    ASSERT_EQ(0, builder.build(threads_, ortho));
+    EXPECT_EQ(3U, builder.centroid_index()->centroids_count());
     ASSERT_EQ(0, builder.cleanup());
   }
 }

@@ -800,15 +800,15 @@ int IVFBuilder::prepare_trainer_params(ailego::Params &params) {
     std::string level_params_key =
         STRATIFIED_TRAINER_PARAMS_IN_LEVEL_PREFIX + std::to_string(i);
     auto level = cluster_params_[i - 1];
-    if (default_cosine) {
-      auto fallback = [&](const std::string &from, const std::string &to) {
-        if (level.has(from) && !level.has(to)) level[to] = level[from];
-      };
+    auto fallback = [&](const std::string &from, const std::string &to) {
+      if (level.has(from) && !level.has(to)) level[to] = level[from];
+    };
+    const bool map_optkmeans = default_cosine && !turbo_quantizer_;
+    if (map_optkmeans) {
       fallback(OPTKMEANS_CLUSTER_COUNT, KMEANS_CLUSTER_COUNT);
       fallback(OPTKMEANS_CLUSTER_MAX_ITERATIONS, KMEANS_CLUSTER_MAX_ITERATIONS);
       fallback(OPTKMEANS_CLUSTER_EPSILON, KMEANS_CLUSTER_EPSILON);
       fallback(OPTKMEANS_CLUSTER_SHARD_FACTOR, KMEANS_CLUSTER_SHARD_FACTOR);
-      fallback(OPTKMEANS_CLUSTER_PURGE_EMPTY, KMEANS_CLUSTER_PURGE_EMPTY);
       if (level.has(OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH) ||
           level.has(OPTKMEANS_CLUSTER_ASSUMPTION_FREE)) {
         LOG_WARN(
@@ -820,11 +820,18 @@ int IVFBuilder::prepare_trainer_params(ailego::Params &params) {
     // Empty seeds would otherwise consume nprobe slots in the routing index.
     // A single class applies to every level. With zero iterations the
     // seeds have no assignment counts yet and must all be retained.
+    const bool nonzero_iters =
+        !level.has(KMEANS_CLUSTER_MAX_ITERATIONS) ||
+        level.get_as_uint32(KMEANS_CLUSTER_MAX_ITERATIONS) != 0;
+    if (map_optkmeans && nonzero_iters) {
+      fallback(OPTKMEANS_CLUSTER_PURGE_EMPTY, KMEANS_CLUSTER_PURGE_EMPTY);
+    }
     const size_t index = classes.size() == 1 ? 0 : i - 1;
-    if (cosine && index < classes.size() && classes[index] == "KmeansCluster" &&
-        !level.has(KMEANS_CLUSTER_PURGE_EMPTY) &&
-        (!level.has(KMEANS_CLUSTER_MAX_ITERATIONS) ||
-         level.get_as_uint32(KMEANS_CLUSTER_MAX_ITERATIONS) != 0)) {
+    const bool is_kmeans =
+        index < classes.size() && (classes[index] == "KmeansCluster" ||
+                                   classes[index] == "BatchKmeansCluster");
+    if (cosine && is_kmeans && nonzero_iters &&
+        !level.has(KMEANS_CLUSTER_PURGE_EMPTY)) {
       level.set(KMEANS_CLUSTER_PURGE_EMPTY, true);
     }
     params.set(level_params_key, std::move(level));
