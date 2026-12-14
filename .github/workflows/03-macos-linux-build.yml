@@ -43,6 +43,8 @@ jobs:
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
+          # Homebrew no longer builds bottles for Intel macOS.
+          install: ${{ inputs.platform == 'macos-x64' && 'binary' || 'detect' }}
           key: ${{ inputs.platform }}-${{ inputs.os }}-${{ inputs.compiler || 'gcc' }}
           max-size: 150M
 
