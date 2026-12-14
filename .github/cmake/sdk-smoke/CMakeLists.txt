@@ -60,12 +60,14 @@ set_tests_properties(cpp_smoke PROPERTIES ENVIRONMENT "ZVEC_JIEBA_DICT_DIR=")
 # ---------------------------------------------------------------------------
 # Package shape: the stable API only, always
 # ---------------------------------------------------------------------------
-# There is exactly one package shape -- 18 stable headers, libzvec and
-# libzvec_c_api, libzvec.a -- so these assertions run unconditionally on every
-# staged tree instead of hiding behind opt-in flags.  They check the *install
-# result*, not the install rules, which is the only place a stray copy, a new
-# install(DIRECTORY) or a staging script can widen the published surface without
-# touching anything the header checker sees.
+# There is exactly one package shape -- 18 stable headers and the two shared
+# libraries libzvec and libzvec_c_api -- so these assertions run unconditionally
+# on every staged tree instead of hiding behind opt-in flags.  They check the
+# *install result*, not the install rules, which is the only place a stray copy,
+# a new install(DIRECTORY) or a staging script can widen the published surface
+# without touching anything the header checker sees.  The merged static archive
+# is built and verified in the install prefix but dropped at staging, so it is
+# not part of the shape asserted here.
 #
 # Assert on the directories, not on a probe header: the stable closure reaches
 # no engine header at all (scripts/check_public_headers.py rule 6), so the
@@ -84,7 +86,7 @@ endforeach()
 # call one implementation and twice the ABI to keep compatible; the archives are
 # equally uncallable, because the headers that declare them are not installed.
 # Shared *and* static suffixes, since neither may appear.  The names are specific
-# enough not to match the installed libzvec.a / zvec.lib.
+# enough not to match the package's own libzvec or libzvec_c_api.
 set(_engine_libraries)
 foreach(_engine_name zvec_core zvec_ailego zvec_turbo)
   file(GLOB _found_engine_libraries
