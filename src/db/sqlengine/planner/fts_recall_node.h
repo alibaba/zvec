@@ -29,6 +29,12 @@ namespace zvec::sqlengine {
 
 class FtsRecallNode : public std::enable_shared_from_this<FtsRecallNode> {
  public:
+  // Synchronous segment-level FTS recall entry shared by FtsRecallNode and
+  // cross-segment TopKMergeNode without building an Arrow output schema.
+  static Result<IndexResults::Ptr> Recall(const Segment::Ptr &segment,
+                                          const QueryInfo::Ptr &query_info,
+                                          const DocFilter::Ptr &doc_filter);
+
   FtsRecallNode(Segment::Ptr segment, QueryInfo::Ptr query_info,
                 DocFilter::Ptr doc_filter, int batch_size);
 
@@ -40,11 +46,11 @@ class FtsRecallNode : public std::enable_shared_from_this<FtsRecallNode> {
   arrow::AsyncGenerator<std::optional<cp::ExecBatch>> gen();
 
  private:
-  Result<FtsIndexResults::Ptr> prepare();
+  Result<IndexResults::Ptr> prepare();
 
  private:
   struct State {
-    FtsIndexResults::Ptr fts_result_;
+    IndexResults::Ptr fts_result_;
     IndexResults::IteratorUPtr iter_;
   };
 

@@ -35,6 +35,7 @@
 #include "db/sqlengine/planner/ops/fetch_vector_op.h"
 #include "db/sqlengine/planner/plan_info.h"
 #include "db/sqlengine/planner/segment_node.h"
+#include "db/sqlengine/planner/topk_merge_node.h"
 #include "db/sqlengine/planner/vector_recall_node.h"
 #include "optimizer.h"
 
@@ -344,6 +345,90 @@ Result<PlanInfo::Ptr> QueryPlanner::make_plan(
   return make_physical_plan(segments, trace_id, query_infos);
 }
 
+static Status validate_segment_schemas(
+    const std::vector<PlanInfo::Ptr> &segment_plans) {
+  const auto base_schema = segment_plans.front()->schema();
+  for (size_t idx = 1; idx < segment_plans.size(); ++idx) {
+    const auto seg_schema = segment_plans[idx]->schema();
+    if (!base_schema || !seg_schema ||
+        base_schema->num_fields() != seg_schema->num_fields()) {
+      return Status::InternalError(
+          "Segment plan schema mismatch: segment[0] fields=",
+          base_schema ? base_schema->num_fields() : -1, " vs segment[", idx,
+          "] fields=", seg_schema ? seg_schema->num_fields() : -1);
+    }
+    for (int f = 0; f < base_schema->num_fields(); ++f) {
+      const auto &base_field = base_schema->field(f);
+      const auto &seg_field = seg_schema->field(f);
+      if (base_field->name() != seg_field->name() ||
+          !base_field->type()->Equals(*seg_field->type())) {
+        return Status::InternalError(
+            "Segment plan field mismatch at index ", f, ": segment[0]=(",
+            base_field->name(), ":", base_field->type()->ToString(),
+            ") vs segment[", idx, "]=(", seg_field->name(), ":",
+            seg_field->type()->ToString(), ")");
+      }
+    }
+  }
+  return Status::OK();
+}
+
+Result<std::shared_ptr<arrow::Schema>> append_output_projection(
+    const Segment &seg, QueryInfo &query_info,
+    const std::shared_ptr<arrow::Schema> &input_schema, ac::Declaration *node) {
+  const auto &selected_scalars = query_info.get_selected_scalar_field_names();
+  std::vector<cp::Expression> expressions;
+  std::vector<std::string> names;
+  arrow::FieldVector output_fields;
+  const size_t vector_count = query_info.is_include_vector()
+                                  ? query_info.selected_vector_fields().size()
+                                  : 0;
+  expressions.reserve(selected_scalars.size() + vector_count);
+  names.reserve(selected_scalars.size() + vector_count);
+  output_fields.reserve(selected_scalars.size() + vector_count);
+
+  for (const auto &field_name : selected_scalars) {
+    auto field = input_schema->GetFieldByName(field_name);
+    if (!field) {
+      return tl::make_unexpected(Status::InternalError(
+          "Selected scalar field not found in input schema: ", field_name));
+    }
+    expressions.emplace_back(cp::field_ref(field_name));
+    names.emplace_back(field_name);
+    output_fields.emplace_back(std::move(field));
+  }
+
+  if (query_info.is_include_vector()) {
+    for (const auto &vector_field : query_info.selected_vector_fields()) {
+      auto indexer = seg.get_combined_vector_indexer(vector_field.field_name);
+      if (!indexer) {
+        return tl::make_unexpected(Status::InvalidArgument(
+            "vector indexer not found:", vector_field.field_name));
+      }
+      if (vector_field.field_schema_ptr->is_dense_vector()) {
+        expressions.emplace_back(
+            cp::call("fetch_vector", {cp::field_ref(LOCAL_ROW_ID)},
+                     std::make_shared<FetchVectorOp::Options>(indexer, true)));
+        output_fields.emplace_back(
+            arrow::field(vector_field.field_name, arrow::binary()));
+      } else {
+        expressions.emplace_back(
+            cp::call("fetch_sparse_vector", {cp::field_ref(LOCAL_ROW_ID)},
+                     std::make_shared<FetchVectorOp::Options>(indexer, false)));
+        output_fields.emplace_back(
+            arrow::field(vector_field.field_name, Util::sparse_type()));
+      }
+      names.emplace_back(vector_field.field_name);
+    }
+  }
+
+  *node = ac::Declaration{
+      "project",
+      {std::move(*node)},
+      ac::ProjectNodeOptions{std::move(expressions), std::move(names)}};
+  return arrow::schema(std::move(output_fields));
+}
+
 Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
     const std::vector<Segment::Ptr> &segments, const std::string & /*trace_id*/,
     std::vector<sqlengine::QueryInfo::Ptr> *query_infos) {
@@ -354,7 +439,7 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
         Status::InvalidArgument("segment not found:", table_name));
   }
 
-  QueryInfo *query_info = (*query_infos)[0].get();
+  const auto query_info = query_infos->front();
   LOG_DEBUG("Making plan for collection[%s] query_info[%s]", table_name.c_str(),
             query_info->to_string().c_str());
   int topn = query_info->query_topn();
@@ -363,12 +448,20 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
   bool vector_is_reverse =
       has_vector && query_info->vector_cond_info()->is_reverse_sort();
   bool has_group_by = query_info->group_by() != nullptr;
+  const bool merge_topk =
+      (has_vector || has_fts) && !has_group_by && segments.size() > 1;
 
   // optimize plan by instrument query info condition, eg adjust invert cond
   Optimizer::Ptr optimizer =
       InvertCondOptimizer::CreateInvertCondOptimizer(schema_);
   int num_segments = segments.size();
-  std::vector<PlanInfo::Ptr> segment_plans(segments.size());
+  std::vector<PlanInfo::Ptr> segment_plans;
+  std::vector<TopKMergeNode::RecallTask> recall_tasks;
+  if (merge_topk) {
+    recall_tasks.resize(segments.size());
+  } else {
+    segment_plans.resize(segments.size());
+  }
   for (int idx = 0; idx < num_segments; ++idx) {
     auto &segment = segments[idx];
     auto &segment_query_info = (*query_infos)[idx];
@@ -376,19 +469,16 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
         segment_query_info->invert_cond() != nullptr &&
         segment_query_info->filter_cond() == nullptr;
     if (optimizer) {
-      // Optimize by change query info if needed.
-      if (!optimizer->optimize(segment.get(), segment_query_info.get())) {
-        LOG_DEBUG(
-            "Not optimized. collection[%s] segment[%zu] "
-            "segment_query_info[%s]",
-            table_name.c_str(), (size_t)segment->id(),
-            segment_query_info->to_string().c_str());
-      } else {
-        LOG_DEBUG(
-            "Optimized. collection[%s] segment[%zu] segment_query_info[%s]",
-            table_name.c_str(), (size_t)segment->id(),
-            segment_query_info->to_string().c_str());
-      }
+      const bool rewritten =
+          optimizer->optimize(segment.get(), segment_query_info.get());
+      LOG_DEBUG(
+          "Segment filter plan. collection[%s] segment[%zu] "
+          "invert_to_forward_rewrite[%s] has_invert_filter[%d] "
+          "has_forward_filter[%d]",
+          table_name.c_str(), static_cast<size_t>(segment->id()),
+          rewritten ? "applied" : "unchanged",
+          segment_query_info->invert_cond() != nullptr,
+          segment_query_info->filter_cond() != nullptr);
     }
     bool only_forward_after_opt =
         segment_query_info->invert_cond() == nullptr &&
@@ -406,6 +496,18 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
       }
       forward_filter =
           std::make_unique<cp::Expression>(std::move(filter.value()));
+    }
+
+    if (merge_topk) {
+      auto doc_filter = build_doc_filter(segment, segment_query_info,
+                                         forward_filter, single_stage_search);
+      auto recall = segment_query_info->vector_cond_info()
+                        ? VectorRecallNode::Recall
+                        : FtsRecallNode::Recall;
+      recall_tasks[idx] = [segment, info = std::move(segment_query_info),
+                           filter = std::move(doc_filter),
+                           recall] { return recall(segment, info, filter); };
+      continue;
     }
 
     Result<PlanInfo::Ptr> seg_plan;
@@ -432,8 +534,62 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
     segment_plans[idx] = std::move(seg_plan.value());
   }
 
-  // multi segment logic
   ailego::ThreadPool *pool = GlobalResource::Instance().query_thread_pool();
+  if (merge_topk) {
+    const bool descending = has_vector ? vector_is_reverse : true;
+    auto merge_res = TopKMergeNode::Create(std::move(recall_tasks), segments,
+                                           query_info, descending, pool);
+    if (!merge_res) {
+      return tl::make_unexpected(merge_res.error());
+    }
+    return std::make_shared<PlanInfo>(std::move(merge_res.value()));
+  }
+
+  // Scalar-only multi-segment queries can diverge in schema when segments take
+  // different scan paths (e.g. forward_scan vs invert_scan, or different
+  // optimizer/deletion filter shapes). Project them to selected_scalars only
+  // when divergence occurs, after per-segment fetch(topn), so uniform queries
+  // pay zero extra Acero project-node overhead.
+  auto schema_status = validate_segment_schemas(segment_plans);
+  if (!schema_status.ok() && !has_vector && !has_fts &&
+      !query_info->is_include_vector()) {
+    const auto &selected_scalars =
+        query_info->get_selected_scalar_field_names();
+    for (size_t idx = 0; idx < segment_plans.size(); ++idx) {
+      const auto &seg_schema = segment_plans[idx]->schema();
+      if (!seg_schema) {
+        return tl::make_unexpected(Status::InternalError(
+            "Segment plan schema is null at index ", idx));
+      }
+      bool already_aligned = static_cast<size_t>(seg_schema->num_fields()) ==
+                             selected_scalars.size();
+      for (size_t c = 0; already_aligned && c < selected_scalars.size(); ++c) {
+        if (seg_schema->field(static_cast<int>(c))->name() !=
+            selected_scalars[c]) {
+          already_aligned = false;
+        }
+      }
+      if (already_aligned) {
+        continue;
+      }
+
+      auto projected = segment_plans[idx]->take_plan();
+      auto projected_schema = append_output_projection(
+          *segments[idx], *query_info, seg_schema, &projected);
+      if (!projected_schema) {
+        return tl::make_unexpected(
+            Status::InternalError("Failed to project segment[", idx,
+                                  "]: ", projected_schema.error().message()));
+      }
+      segment_plans[idx] = std::make_shared<PlanInfo>(
+          std::move(projected), std::move(projected_schema.value()));
+    }
+    schema_status = validate_segment_schemas(segment_plans);
+  }
+  if (!schema_status.ok()) {
+    return tl::make_unexpected(std::move(schema_status));
+  }
+
   auto recall_node =
       std::make_shared<SegmentNode>(std::move(segment_plans), pool);
   auto source_node_options =
@@ -469,13 +625,24 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
 Result<PlanInfo::Ptr> QueryPlanner::forward_scan(
     Segment::Ptr seg, QueryInfo::Ptr query_info,
     std::unique_ptr<arrow::compute::Expression> forward_filter) {
-  auto reader = seg->scan(query_info->get_all_fetched_scalar_field_names());
+  const bool need_extra_columns = (forward_filter != nullptr) ||
+                                  query_info->is_include_vector() ||
+                                  (seg->get_filter() != nullptr);
+  auto reader = seg->scan(need_extra_columns
+                              ? query_info->get_all_fetched_scalar_field_names()
+                              : query_info->get_selected_scalar_field_names());
+  // Re-check deletion state after scan() takes its segment-locked snapshot:
+  // if the first deletion arrived concurrently before scan(), rescan with
+  // LOCAL_ROW_ID so check_not_filtered drops the superseded row.
+  auto seg_filter = seg->get_filter();
+  if (seg_filter && !need_extra_columns) {
+    reader = seg->scan(query_info->get_all_fetched_scalar_field_names());
+  }
   auto schema = reader->schema();
   ac::Declaration node{
       "record_batch_reader_source",
       ac::RecordBatchReaderSourceNodeOptions{std::move(reader)}};
 
-  auto seg_filter = seg->get_filter();
   if (seg_filter) {
     cp::Expression check_not_filtered =
         cp::call(kCheckNotFiltered, {cp::field_ref(LOCAL_ROW_ID)},
@@ -493,37 +660,12 @@ Result<PlanInfo::Ptr> QueryPlanner::forward_scan(
   }
 
   if (query_info->is_include_vector()) {
-    std::vector<cp::Expression> expressions;
-    std::vector<std::string> names =
-        query_info->get_all_fetched_scalar_field_names();
-    for (const auto &field_name : names) {
-      expressions.emplace_back(cp::field_ref(field_name));
+    auto projected_schema =
+        append_output_projection(*seg, *query_info, schema, &node);
+    if (!projected_schema) {
+      return tl::make_unexpected(projected_schema.error());
     }
-    for (const auto &vector_field : query_info->selected_vector_fields()) {
-      auto indexer = seg->get_combined_vector_indexer(vector_field.field_name);
-      if (!indexer) {
-        return tl::make_unexpected(Status::InvalidArgument(
-            "vector indexer not found:", vector_field.field_name));
-      }
-      if (vector_field.field_schema_ptr->is_dense_vector()) {
-        expressions.emplace_back(
-            cp::call("fetch_vector", {cp::field_ref(LOCAL_ROW_ID)},
-                     std::make_shared<FetchVectorOp::Options>(indexer, true)));
-        schema = Util::append_field(*schema, vector_field.field_name,
-                                    arrow::binary());
-      } else {
-        expressions.emplace_back(
-            cp::call("fetch_sparse_vector", {cp::field_ref(LOCAL_ROW_ID)},
-                     std::make_shared<FetchVectorOp::Options>(indexer, false)));
-        schema = Util::append_field(*schema, vector_field.field_name,
-                                    Util::sparse_type());
-      }
-      names.emplace_back(vector_field.field_name);
-    }
-    node = ac::Declaration{
-        "project",
-        {std::move(node)},
-        ac::ProjectNodeOptions{std::move(expressions), std::move(names)}};
+    schema = std::move(projected_schema.value());
   }
 
   node = ac::Declaration{"fetch",
@@ -568,8 +710,7 @@ Result<PlanInfo::Ptr> QueryPlanner::vector_scan(
   int topn = query_info->query_topn();
   int batch_size = get_batch_size(*query_info, false);
   auto recall_node = std::make_shared<VectorRecallNode>(
-      std::move(seg), std::move(query_info), std::move(doc_filter), batch_size,
-      single_stage_search);
+      std::move(seg), std::move(query_info), std::move(doc_filter), batch_size);
 
   auto source_node_options =
       arrow::acero::SourceNodeOptions{recall_node->schema(), recall_node->gen(),
@@ -588,8 +729,10 @@ Result<PlanInfo::Ptr> QueryPlanner::invert_scan(
     std::unique_ptr<arrow::compute::Expression> forward_filter) {
   auto topn = query_info->query_topn();
   int batch_size = get_batch_size(*query_info, forward_filter != nullptr);
-  auto recall_node =
-      std::make_shared<InvertRecallNode>(seg, query_info, batch_size);
+  const bool need_extra_columns =
+      (forward_filter != nullptr) || query_info->is_include_vector();
+  auto recall_node = std::make_shared<InvertRecallNode>(
+      seg, query_info, batch_size, need_extra_columns);
 
   auto source_node_options =
       arrow::acero::SourceNodeOptions{recall_node->schema(), recall_node->gen(),
@@ -603,37 +746,12 @@ Result<PlanInfo::Ptr> QueryPlanner::invert_scan(
 
   auto schema = recall_node->schema();
   if (query_info->is_include_vector()) {
-    std::vector<cp::Expression> expressions;
-    std::vector<std::string> names =
-        query_info->get_all_fetched_scalar_field_names();
-    for (const auto &field_name : names) {
-      expressions.emplace_back(cp::field_ref(field_name));
+    auto projected_schema =
+        append_output_projection(*seg, *query_info, schema, &node);
+    if (!projected_schema) {
+      return tl::make_unexpected(projected_schema.error());
     }
-    for (const auto &vector_field : query_info->selected_vector_fields()) {
-      auto indexer = seg->get_combined_vector_indexer(vector_field.field_name);
-      if (!indexer) {
-        return tl::make_unexpected(Status::InvalidArgument(
-            "vector indexer not found:", vector_field.field_name));
-      }
-      if (vector_field.field_schema_ptr->is_dense_vector()) {
-        expressions.emplace_back(
-            cp::call("fetch_vector", {cp::field_ref(LOCAL_ROW_ID)},
-                     std::make_shared<FetchVectorOp::Options>(indexer, true)));
-        schema = Util::append_field(*schema, vector_field.field_name,
-                                    arrow::binary());
-      } else {
-        expressions.emplace_back(
-            cp::call("fetch_sparse_vector", {cp::field_ref(LOCAL_ROW_ID)},
-                     std::make_shared<FetchVectorOp::Options>(indexer, false)));
-        schema = Util::append_field(*schema, vector_field.field_name,
-                                    Util::sparse_type());
-      }
-      names.emplace_back(vector_field.field_name);
-    }
-    node = ac::Declaration{
-        "project",
-        {std::move(node)},
-        ac::ProjectNodeOptions{std::move(expressions), std::move(names)}};
+    schema = std::move(projected_schema.value());
   }
 
   node = ac::Declaration{

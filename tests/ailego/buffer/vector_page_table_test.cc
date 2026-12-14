@@ -25,10 +25,12 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <future>
 #include <limits>
+#include <mutex>
 #include <new>
 #include <numeric>
 #include <random>
@@ -57,6 +59,7 @@
 #endif
 
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
 #include <mach/mach.h>
 #include <unistd.h>
 #endif
@@ -80,18 +83,33 @@ struct VecBufferPoolAioTestPeer {
 
 struct QueueResidentSampleTestPeer {
   static bool configure_rss_pressure(MemoryLimitPool &pool) {
-    const size_t limit = 64UL << 20;
-    if (!pool.process_rss_.configure(
-            limit,
-            +[]() -> size_t { return (64UL << 20) - 8 * kVectorPageSize; })) {
-      return false;
-    }
-    return pool.process_rss_.publish_resident_sample(
-        pool.process_rss_.begin_resident_sample(),
-        {(64UL << 20) - 8 * kVectorPageSize, pool.committed()});
+    static constexpr size_t kLimit = 64UL << 20;
+    // Every sample includes the initial pool metadata. Keep newly allocated
+    // pages and slab headers charged against the remaining eight pages.
+    static std::atomic<size_t> owned{0};
+    owned.store(pool.committed());
+    return pool.process_rss_.configure(
+        kLimit, nullptr, nullptr, 0, +[]() -> ProcessRssBudget::ResidentSample {
+          return {kLimit - 8 * kVectorPageSize, owned.load()};
+        });
+  }
+  static void refresh_rss(MemoryLimitPool &pool) {
+    pool.process_rss_.refresh(true);
   }
   static void stop_background() {
     MemoryLimitPool::get_instance().stop_background_evictor();
+  }
+  static auto hold_page_capacity(MemoryLimitPool &pool) {
+    // Model a competing request reserving all remaining page headroom.
+    // wait_for_available counts the wait before taking capacity_mutex_.
+    // Restore headroom before unlocking so the timed wait cannot expire
+    // while the test thread is descheduled.
+    std::unique_lock<std::mutex> lock(pool.capacity_mutex_);
+    const size_t bytes = pool.available();
+    pool.native_waiting_bytes_.fetch_add(bytes);
+    return ScopeGuard::Make([&pool, bytes, lock = std::move(lock)] {
+      pool.native_waiting_bytes_.fetch_sub(bytes);
+    });
   }
   static bool init_background_pool(size_t bytes) {
     auto &pool = MemoryLimitPool::get_instance();
@@ -164,6 +182,12 @@ struct ExternalCacheTestPeer {
   static auto finish_waiting(Cache &cache, size_t key, const State &state) {
     std::unique_lock<std::shared_mutex> lock(cache.mutex_);
     return cache.finish_waiting(key, state, lock);
+  }
+
+  template <typename Cache>
+  static size_t loader_slot_waiters(Cache &cache) {
+    std::shared_lock<std::shared_mutex> lock(cache.mutex_);
+    return cache.loader_slot_waiters_;
   }
 };
 
@@ -578,6 +602,9 @@ TEST_F(BufferPoolTest, RequiredWriteUsesRssRoomWhileOptionalPinBypasses) {
   EXPECT_EQ(1, original);
   EXPECT_FALSE(pool.is_page_resident(1));
 
+  // Exercise a sample boundary even when the test runs in one refresh period.
+  QueueResidentSampleTestPeer::refresh_rss(memory);
+  ASSERT_TRUE(memory.under_process_rss_pressure());
   ASSERT_EQ(0, pool.write_range(kVectorPageSize, 1, "w"));
   char result = 0;
   ASSERT_TRUE(handle.read_range_bypass(kVectorPageSize, 1, &result));
@@ -593,23 +620,26 @@ TEST_F(BufferPoolTest, RequiredPageRetriesAfterItsLastWait) {
   ASSERT_EQ(0, pool.init());
 
   auto &memory = MemoryLimitPool::get_instance();
-  const size_t pressure = memory.available();
-  ASSERT_TRUE(memory.try_charge_external(pressure));
-  const auto waits = memory.stats().capacity_waits;
-  auto required = std::async(std::launch::async, [&] {
-    char *page = pool.acquire_buffer(0, /*retry=*/1);
-    if (page) pool.get_handle().release_one(0);
-    return page != nullptr;
-  });
-  const auto deadline = std::chrono::steady_clock::now() + 1s;
-  while (memory.stats().capacity_waits == waits &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::yield();
+  const auto before = memory.stats();
+  std::future<bool> required;
+  {
+    auto pressure = QueueResidentSampleTestPeer::hold_page_capacity(memory);
+    required = std::async(std::launch::async, [&] {
+      char *page = pool.acquire_buffer(0, /*retry=*/1);
+      if (page) pool.get_handle().release_one(0);
+      return page != nullptr;
+    });
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (memory.stats().capacity_waits == before.capacity_waits &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    ASSERT_GT(memory.stats().capacity_waits, before.capacity_waits);
   }
-  const bool waited = memory.stats().capacity_waits > waits;
-  memory.release_external(pressure);
-  ASSERT_TRUE(waited);
   EXPECT_TRUE(required.get());
+  const auto after = memory.stats();
+  EXPECT_EQ(before.capacity_waits + 1, after.capacity_waits);
+  EXPECT_EQ(before.capacity_wait_timeouts, after.capacity_wait_timeouts);
 }
 
 TEST_F(BufferPoolTest, WritableBypassJoinsConcurrentLoadBeforeReading) {
@@ -2061,6 +2091,53 @@ TEST_F(BufferPoolTest, DistinctExternalCacheLoadsRespectInflightLimit) {
     cache.release(keys[i]);
   }
 }
+
+#if GTEST_HAS_DEATH_TEST && !defined(__ANDROID__) && \
+    (!defined(__APPLE__) || !TARGET_OS_IPHONE)
+TEST_F(BufferPoolTest, ExternalCacheSlotWakeupDoesNotStrandWaiters) {
+  const auto run = [this] {
+    // Bound the child process even if a worker never wakes up.
+    std::thread([] {
+      std::this_thread::sleep_for(std::chrono::seconds(30));
+      std::_Exit(1);
+    }).detach();
+
+    init_pool(/*capacity_pages=*/16);
+    if (HasFatalFailure()) return 2;
+    auto state = std::make_shared<BlockingLoadState>();
+    BlockingExternalCache cache(BlockingLoader{state},
+                                /*max_concurrent_loads=*/1);
+    const size_t key_a = kVectorPageSize;
+    const size_t key_b = kVectorPageSize + 1;
+    const size_t key_c = kVectorPageSize + 2;
+    // Three loads must wake four queued callers, including three for key B.
+    const std::array<size_t, 5> keys = {key_a, key_b, key_b, key_b, key_c};
+    const auto acquire = [&cache](size_t key) {
+      if (!cache.acquire(key)) std::_Exit(3);
+    };
+    std::array<std::thread, keys.size()> workers;
+    workers.front() = std::thread(acquire, keys.front());
+    while (state->load_calls.load(std::memory_order_acquire) == 0) {
+      std::this_thread::yield();
+    }
+    for (size_t i = 1; i < keys.size(); ++i) {
+      workers[i] = std::thread(acquire, keys[i]);
+    }
+    while (ExternalCacheTestPeer::loader_slot_waiters(cache) != keys.size() - 1) {
+      std::this_thread::yield();
+    }
+
+    state->finish.store(true, std::memory_order_release);
+    for (auto &worker : workers) worker.join();
+    for (size_t key : keys) cache.release(key);
+    return 0;
+  };
+
+  // Re-exec so the child does not inherit locks from other threads.
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(std::_Exit(run()), testing::ExitedWithCode(0), "");
+}
+#endif
 
 TEST_F(BufferPoolTest, WaitingExternalLoadRechecksCapacityBeforeLoading) {
   auto &pool = PoolPayloadBudget::get_instance();
