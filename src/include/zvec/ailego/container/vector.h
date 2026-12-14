@@ -17,7 +17,6 @@
 #include <initializer_list>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 #include <zvec/ailego/utility/type_helper.h>
 
 namespace zvec {
@@ -203,12 +202,12 @@ class NumericalVector : public TBase {
 
   //! Access last element
   ValueType &back() {
-    return (*this)[size() - 1];
+    return *(this->rbegin());
   }
 
   //! Access last element
   const ValueType &back() const {
-    return (*this)[size() - 1];
+    return *(this->rbegin());
   }
 
   //! Retrieve iterator to beginning
@@ -233,7 +232,7 @@ class NumericalVector : public TBase {
 
   //! Retrieve pointer of data
   ValueType *data() {
-    return reinterpret_cast<ValueType *>(TBase::data());
+    return reinterpret_cast<ValueType *>(&(TBase::operator[](0)));
   }
 
   //! Retrieve pointer of data

@@ -32,24 +32,47 @@ struct IndexCluster : public IndexModule {
   //! Index Cluster Pointer
   typedef std::shared_ptr<IndexCluster> Pointer;
 
-  class TrainingCentroid;
-  using Centroid = TrainingCentroid;
-
   /*! Index Cluster Centroid
    */
-  class TrainingCentroid {
+  class Centroid {
    public:
     //! Constructor
-    TrainingCentroid()
+    Centroid()
         : buffer_(), score_(0.0), follows_(0), similars_(), subitems_() {}
 
     //! Constructor
-    TrainingCentroid(const void *feat, size_t bytes)
+    Centroid(const void *feat, size_t bytes)
         : buffer_(std::string(reinterpret_cast<const char *>(feat), bytes)),
           score_(0.0),
           follows_(0),
           similars_(),
           subitems_() {}
+
+    //! Constructor
+    Centroid(const Centroid &rhs)
+
+        = default;
+
+    //! Constructor
+    Centroid(Centroid &&rhs)
+        : buffer_(std::move(rhs.buffer_)),
+          score_(rhs.score_),
+          follows_(rhs.follows_),
+          similars_(std::move(rhs.similars_)),
+          subitems_(std::move(rhs.subitems_)) {}
+
+    //! Assignment
+    Centroid &operator=(const Centroid &rhs) = default;
+
+    //! Assignment
+    Centroid &operator=(Centroid &&rhs) {
+      buffer_ = std::move(rhs.buffer_);
+      score_ = rhs.score_;
+      follows_ = rhs.follows_;
+      similars_ = std::move(rhs.similars_);
+      subitems_ = std::move(rhs.subitems_);
+      return *this;
+    }
 
     //! Less than
     bool operator<(const Centroid &rhs) const {
@@ -71,21 +94,18 @@ struct IndexCluster : public IndexModule {
 
     //! Set feature of centroid
     void set_feature(const void *feat, size_t bytes) {
-      cosine_sum_.clear();
       buffer_.assign(std::string(reinterpret_cast<const char *>(feat), bytes));
     }
 
     //! Set feature of centroid
     template <typename T>
     void set_feature(const ailego::NumericalVector<T> &feat) {
-      cosine_sum_.clear();
       buffer_.assign(feat);
     }
 
     //! Set feature of centroid
     template <typename T>
     void set_feature(ailego::NumericalVector<T> &&feat) {
-      cosine_sum_.clear();
       buffer_.assign(std::forward<ailego::NumericalVector<T>>(feat));
     }
 
@@ -96,29 +116,7 @@ struct IndexCluster : public IndexModule {
 
     //! Set follows of centroid
     void set_follows(size_t count) {
-      if (follows_ != count) cosine_sum_.clear();
       follows_ = count;
-    }
-
-    // A cosine fit can be continued in batch mode. An empty vector denotes
-    // a seed without history, distinct from a sum that cancelled to zero.
-    size_t cosine_sum_size() const {
-      return cosine_sum_.size();
-    }
-
-    const std::vector<double> &cosine_sum() const {
-      return cosine_sum_;
-    }
-
-    bool set_cosine_sum(std::vector<double> sum) {
-      if (!sum.empty()) {
-        const size_t fp32 = sizeof(float) + sum.size() * sizeof(float);
-        const size_t fp16 =
-            sizeof(float) + sum.size() * sizeof(ailego::Float16);
-        if (!follows_ || (size() != fp32 && size() != fp16)) return false;
-      }
-      cosine_sum_ = std::move(sum);
-      return true;
     }
 
     //! Set similars of centroid
@@ -143,7 +141,6 @@ struct IndexCluster : public IndexModule {
 
     //! Retrieve feature buffer
     std::string *mutable_buffer() {
-      cosine_sum_.clear();
       return &buffer_;
     }
 
@@ -155,7 +152,6 @@ struct IndexCluster : public IndexModule {
     //! Retrieve feature vector
     template <typename T>
     ailego::NumericalVector<T> *mutable_vector() {
-      cosine_sum_.clear();
       return static_cast<ailego::NumericalVector<T> *>(&buffer_);
     }
 
@@ -221,7 +217,6 @@ struct IndexCluster : public IndexModule {
     size_t follows_;
     std::vector<const void *> similars_;
     std::vector<Centroid> subitems_;
-    std::vector<double> cosine_sum_;
   };
 
   //! Index Cluster Centroid List
@@ -256,27 +251,6 @@ struct IndexCluster : public IndexModule {
   //! Mount features
   virtual int mount(IndexFeatures::Pointer feats) = 0;
 
- private:
-  // The original six virtual slots exchange vectors with a smaller element
-  // stride. Keep their signatures separate from the training representation.
-  struct LegacyCentroid;
-  using LegacyList = std::vector<LegacyCentroid>;
-  virtual int cluster_legacy(LegacyList &cents) {
-    return cluster_legacy(nullptr, cents);
-  }
-  virtual int cluster_legacy(IndexThreads::Pointer threads, LegacyList &cents);
-  virtual int classify_legacy(LegacyList &cents) {
-    return classify_legacy(nullptr, cents);
-  }
-  virtual int classify_legacy(IndexThreads::Pointer threads, LegacyList &cents);
-  virtual int label_legacy(const LegacyList &cents,
-                           std::vector<uint32_t> *out) {
-    return label_legacy(nullptr, cents, out);
-  }
-  virtual int label_legacy(IndexThreads::Pointer threads,
-                           const LegacyList &cents, std::vector<uint32_t> *out);
-
- public:
   //! Cluster
   virtual int cluster(CentroidList &cents) {
     return this->cluster(nullptr, cents);
