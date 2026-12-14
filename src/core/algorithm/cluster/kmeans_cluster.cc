@@ -11,7 +11,10 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+#include <cmath>
+#include <cstring>
 #include <ailego/container/reservoir.h>
+#include <zvec/ailego/container/vector.h>
 #include <zvec/ailego/utility/float_helper.h>
 #include <zvec/ailego/utility/time_helper.h>
 #include <zvec/core/framework/index_cluster.h>
@@ -141,6 +144,7 @@ class KmeansCluster : public IndexCluster {
  protected:
   //! Members
   IndexMeta meta_{};
+  size_t cosine_dimensions_{0};
   IndexFeatures::Pointer features_{};
   LinearSeeker::Pointer seeker_{};
   std::vector<double> shard_cluster_scores_{};
@@ -382,7 +386,43 @@ static inline void PurgeCentroids(IndexCluster::CentroidList &cents,
   }
 }
 
+// Cosine scores only the normalized coordinates. The trailing float carries
+// the original norm and must never participate in the dot product or norm.
+template <typename T>
+static void UpdateCosineCentroid(const VectorMean &accum, size_t dimensions,
+                                 std::string *centroid) {
+  ailego::NumericalVector<T> values;
+  accum.mean(&values);
+  double sum = 0.0;
+  for (size_t i = 0; i < dimensions; ++i) {
+    const double x = static_cast<float>(values[i]);
+    sum += x * x;
+  }
+  // A cancelling cluster has no new direction. Keep the previous one.
+  if (!(sum > 0) || !std::isfinite(sum)) {
+    return;
+  }
+  const double scale = 1.0 / std::sqrt(sum);
+  for (size_t i = 0; i < dimensions; ++i) {
+    values[i] = static_cast<float>(values[i] * scale);
+  }
+  constexpr float unit = 1.0f;
+  std::memcpy(values.data() + dimensions, &unit, sizeof(unit));
+  centroid->swap(values);
+}
+
 int KmeansCluster::init(const IndexMeta &meta, const ailego::Params &params) {
+  cosine_dimensions_ = 0;
+  if (meta.metric_name() == "Cosine" &&
+      (meta.data_type() == IndexMeta::DT_FP32 ||
+       meta.data_type() == IndexMeta::DT_FP16)) {
+    const size_t extra =
+        sizeof(float) / IndexMeta::UnitSizeof(meta.data_type());
+    if (meta.extra_meta_size() != 0 || meta.dimension() <= extra) {
+      return IndexError_InvalidArgument;
+    }
+    cosine_dimensions_ = meta.dimension() - extra;
+  }
   meta_ = meta;
   this->update_params(params);
 
@@ -853,7 +893,21 @@ void KmeansCluster::update_centroid_thread(size_t column,
   IndexCluster::Centroid *centroid = &(out->at(column));
   centroid->set_score(cluster_score);
   centroid->set_follows(accum->count());
-  accum->mean(centroid->mutable_buffer());
+  if (!cosine_dimensions_) {
+    accum->mean(centroid->mutable_buffer());
+    return;
+  }
+
+  if (!accum->count()) {
+    return;
+  }
+  if (meta_.data_type() == IndexMeta::DT_FP32) {
+    UpdateCosineCentroid<float>(*accum, cosine_dimensions_,
+                                centroid->mutable_buffer());
+  } else {
+    UpdateCosineCentroid<ailego::Float16>(*accum, cosine_dimensions_,
+                                          centroid->mutable_buffer());
+  }
 }
 
 void KmeansCluster::update_cluster_thread(size_t index_begin, size_t index_end,
