@@ -532,6 +532,95 @@ TEST_F(WalRecoveryDeathTest, UpsertWalRecordsInsertOrUpdatePredecessor) {
   EXPECT_EQ(docs[1]->get<std::string>("text"), "second");
 }
 
+void FailWalRemoval(const std::string &path, Collection::Ptr *out) {
+  CollectionSchema schema("wal_recovery");
+  auto field = std::make_shared<FieldSchema>("text", DataType::STRING, false);
+  ASSERT_TRUE(schema.add_field(field).ok());
+  auto created = Collection::CreateAndOpen(path, schema, CollectionOptions{});
+  ASSERT_TRUE(created.has_value()) << created.error().message();
+  auto collection = std::move(created).value();
+  std::vector<Doc> docs(1);
+  docs.front().set_pk("target");
+  docs.front().set<std::string>("text", "first");
+  auto inserted = collection->insert(docs);
+  ASSERT_TRUE(inserted.has_value());
+  ASSERT_EQ(inserted->size(), 1u);
+  ASSERT_TRUE(inserted->front().ok());
+
+  // The open file can still be flushed, but removing a directory as a file
+  // fails even when the test runs as root.
+  const auto wal = FindWal(path);
+  ASSERT_FALSE(wal.empty());
+  std::filesystem::rename(wal, wal + ".saved");
+  ASSERT_TRUE(std::filesystem::create_directory(wal));
+  const auto failure = collection->flush();
+  ASSERT_EQ(failure.code(), StatusCode::INTERNAL_ERROR);
+  ASSERT_NE(failure.message().find("remove WAL"), std::string::npos);
+  const auto checkpoint = ReadManifests(path);
+
+  EXPECT_EQ(collection->flush(), failure);
+  docs.front().set_pk("blocked");
+  auto blocked = collection->insert(docs);
+  ASSERT_TRUE(blocked.has_value());
+  ASSERT_EQ(blocked->size(), 1u);
+  EXPECT_EQ(blocked->front(), failure);
+  EXPECT_EQ(ReadManifests(path), checkpoint);
+
+  ASSERT_TRUE(std::filesystem::remove(wal));
+  std::filesystem::rename(wal + ".saved", wal);
+  *out = std::move(collection);
+}
+
+TEST_F(WalRecoveryDeathTest, CheckpointSurvivesFailedWalRemoval) {
+  ASSERT_EXIT(
+      {
+        Collection::Ptr collection;
+        FailWalRemoval(path_, &collection);
+        // Exit before close() can retry removal of the restored WAL.
+        std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
+      },
+      ::testing::ExitedWithCode(0), "");
+  ASSERT_FALSE(FindWal(path_).empty());
+  CollectionOptions options;
+  options.read_only_ = true;
+  auto opened = Collection::Open(path_, options);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  ASSERT_NO_FATAL_FAILURE(ExpectOnlyTarget(opened.value(), "first"));
+}
+
+TEST_F(WalRecoveryDeathTest, FlushRetriesFailedWalRemoval) {
+  Collection::Ptr collection;
+  ASSERT_NO_FATAL_FAILURE(FailWalRemoval(path_, &collection));
+  const auto checkpoint = ReadManifests(path_);
+  ASSERT_TRUE(collection->flush().ok());
+  EXPECT_TRUE(FindWal(path_).empty());
+  EXPECT_EQ(ReadManifests(path_), checkpoint);
+  auto deleted = collection->delete_({"target"});
+  ASSERT_TRUE(deleted.has_value());
+  ASSERT_EQ(deleted->size(), 1u);
+  EXPECT_TRUE(deleted->front().ok()) << deleted->front().message();
+}
+
+TEST_F(WalRecoveryDeathTest, AppendRetriesFailedWalRemoval) {
+  Collection::Ptr collection;
+  ASSERT_NO_FATAL_FAILURE(FailWalRemoval(path_, &collection));
+  const auto wal = FindWal(path_);
+  ASSERT_FALSE(wal.empty());
+  std::vector<Doc> docs(1);
+  docs.front().set_pk("target");
+  docs.front().set<std::string>("text", "second");
+  auto updated = collection->update(docs);
+  ASSERT_TRUE(updated.has_value());
+  ASSERT_EQ(updated->size(), 1u);
+  ASSERT_TRUE(updated->front().ok()) << updated->front().message();
+  EXPECT_FALSE(std::filesystem::exists(wal));
+  ASSERT_FALSE(FindWal(path_).empty());
+  ASSERT_TRUE(collection->close().ok());
+  auto reopened = Collection::Open(path_, CollectionOptions{});
+  ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+  ASSERT_NO_FATAL_FAILURE(ExpectOnlyTarget(reopened.value(), "second"));
+}
+
 enum class InvalidPayload {
   Truncated,
   WrongFieldType,
