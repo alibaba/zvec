@@ -60,6 +60,7 @@
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/vamana/vamana_entity.h"
 #include "algorithm/vamana/vamana_streamer.h"
+#include "tests/core/algorithm/legacy_document_slots.h"
 #include "zvec/core/framework/index_error.h"
 #include "zvec/core/interface/index.h"
 #include "zvec/core/interface/index_factory.h"
@@ -347,6 +348,102 @@ TEST(NativeBuilder, PostingReorderingPreservesExternalKeysAndVectors) {
                                                       qmeta, 1, query));
       ASSERT_EQ(1U, query->result().size());
       EXPECT_EQ(key, query->result()[0].key());
+    }
+  }
+}
+
+TEST(NativeBuilder, LegacyCompactKeysOutsideDocumentRangeRejectMerge) {
+  constexpr uint32_t dim = 64, count = 16;
+  const auto storage_type = StorageOptions::StorageType::kMMAP;
+  IndexMeta meta(IndexMeta::DT_FP32, dim);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params{});
+  const IndexQueryMeta query_meta(IndexMeta::DT_FP32, dim);
+  const auto options = NativeBuilderOptions(false);
+  const auto flat_param = FlatIndexParamBuilder()
+                              .with_data_type(DataType::DT_FP32)
+                              .with_dimension(dim)
+                              .build();
+  std::vector<std::pair<std::string, BaseIndexParam::Pointer>> families{
+      {"IVF", IVFIndexParamBuilder().with_n_list(2).build()}};
+#if RABITQ_SUPPORTED
+  families.emplace_back(
+      "IvfRabitq",
+      IVFRabitqIndexParamBuilder().with_n_list(2).with_total_bits(4).build());
+#endif
+#if DISKANN_SUPPORTED
+  families.emplace_back("DiskAnn", DiskAnnIndexParamBuilder()
+                                       .with_max_degree(8)
+                                       .with_list_size(16)
+                                       .with_pq_chunk_num(4)
+                                       .build());
+#endif
+  for (const auto &[family, param] : families) {
+    SCOPED_TRACE(family);
+    param->dimension = dim;
+    param->data_type = DataType::DT_FP32;
+    const std::string path = "legacy_external_keys." + family;
+    const std::string unmarked = path + ".unmarked";
+    const std::string target_path = path + ".merge";
+    auto cleanup = [&] {
+      for (const auto &file : {path, unmarked, target_path})
+        test_util::RemoveTestFiles(file);
+    };
+    for (uint64_t last_key : {count + 1, UINT32_MAX}) {
+      SCOPED_TRACE(last_key);
+      cleanup();
+      const auto remove = ailego::ScopeGuard::Make(cleanup);
+      auto holder =
+          std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dim);
+      std::array<float, dim> last_row{};
+      last_row[count - 1] = 1.0f;
+      for (uint32_t row = 0; row < count; ++row) {
+        ailego::NumericalVector<float> value(dim, 0.0f);
+        value[row] = 1.0f;
+        ASSERT_TRUE(holder->emplace(row == count - 1 ? last_key : row,
+                                    std::move(value)));
+      }
+      auto builder = IndexFactory::CreateBuilder(family + "Builder");
+      ASSERT_NE(nullptr, builder);
+      ASSERT_EQ(0, builder->init(meta, options));
+      auto dump = IndexFactory::CreateDumper("FileDumper");
+      ASSERT_NE(nullptr, dump);
+      ASSERT_EQ(0, dump->create(path));
+      ASSERT_EQ(0, IndexBuilder::TrainBuildAndDump(builder, holder, dump));
+      ASSERT_EQ(0, dump->close());
+      ASSERT_NO_FATAL_FAILURE(
+          test::WriteLegacyDocumentSlotsIndex(path, unmarked));
+
+      auto source = core_interface::IndexFactory::CreateAndInitIndex(*param);
+      ASSERT_NE(nullptr, source);
+      ASSERT_EQ(0, source->open(unmarked, {storage_type, false, true}));
+      auto streamer = source->index_searcher();
+      auto context = streamer->create_context();
+      ASSERT_NE(nullptr, context);
+      context->set_topk(1);
+      ASSERT_EQ(0, streamer->search_bf_by_p_keys_impl(
+                       last_row.data(), {{last_key}}, query_meta, 1, context));
+      ASSERT_EQ(1U, context->result().size());
+      EXPECT_EQ(last_key, context->result()[0].key());
+
+      auto target =
+          core_interface::IndexFactory::CreateAndInitIndex(*flat_param);
+      ASSERT_NE(nullptr, target);
+      ASSERT_EQ(0, target->open(target_path, {storage_type, true}));
+      ASSERT_EQ(0, target->add({DenseVector{last_row.data()}}, 0));
+      size_t calls = 0;
+      IndexFilter filter;
+      filter.set([&](uint64_t) {
+        ++calls;
+        return true;
+      });
+      const bool external = last_key == UINT32_MAX;
+      EXPECT_EQ(external ? IndexError_Unsupported : 0,
+                target->merge({source}, filter));
+      EXPECT_EQ(external ? 0U : count + 2, calls);
+      EXPECT_EQ(1U, target->get_slot_count());
+      EXPECT_EQ(1U, target->get_vector_count());
+      EXPECT_EQ(0, target->close());
+      EXPECT_EQ(0, source->close());
     }
   }
 }
@@ -842,6 +939,92 @@ TEST(IndexInterface, UniformHnswAllNullMergeBeforeTraining) {
   ASSERT_EQ(0, raw->close());
   for (const auto &path : {raw_path, target_path, copy_path})
     zvec::test_util::RemoveTestFiles(path);
+}
+
+TEST(IndexInterface, MergeValidatesEverySourceAgainstTheLogicalSchema) {
+  constexpr uint32_t dim = 16;
+  const StorageOptions create{StorageOptions::StorageType::kMMAP, true};
+  const std::string path = "merge_logical_schema";
+  zvec::test_util::RemoveTestFiles(path + ".*");
+  auto cleanup = zvec::ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(path + ".*"); });
+  const auto vamana_param = VamanaIndexParamBuilder()
+                                .with_dimension(dim)
+                                .with_data_type(DataType::DT_FP32)
+                                .build();
+  const auto hnsw_param = HNSWIndexParamBuilder()
+                              .with_dimension(dim)
+                              .with_data_type(DataType::DT_FP32)
+                              .build();
+  const auto uniform_param =
+      HNSWIndexParamBuilder()
+          .with_dimension(dim)
+          .with_data_type(DataType::DT_FP32)
+          .with_quantizer_param(QuantizerParam(QuantizerType::kUniformUint8))
+          .build();
+  const auto wide_param = VamanaIndexParamBuilder()
+                              .with_dimension(2 * dim)
+                              .with_data_type(DataType::DT_FP32)
+                              .build();
+  const auto fp16_param = FlatIndexParamBuilder()
+                              .with_dimension(dim)
+                              .with_data_type(DataType::DT_FP16)
+                              .build();
+  const auto sparse_param = FlatIndexParamBuilder()
+                                .with_is_sparse(true)
+                                .with_dimension(0)
+                                .with_metric_type(MetricType::kInnerProduct)
+                                .with_data_type(DataType::DT_FP32)
+                                .build();
+
+  auto empty = IndexFactory::CreateAndInitIndex(*uniform_param);
+  auto wide = IndexFactory::CreateAndInitIndex(*wide_param);
+  auto fp16 = IndexFactory::CreateAndInitIndex(*fp16_param);
+  auto sparse = IndexFactory::CreateAndInitIndex(*sparse_param);
+  ASSERT_NE(nullptr, empty);
+  ASSERT_NE(nullptr, wide);
+  ASSERT_NE(nullptr, fp16);
+  ASSERT_NE(nullptr, sparse);
+  ASSERT_EQ(0, empty->open(path + ".empty", create));
+  ASSERT_EQ(0, wide->open(path + ".wide", create));
+  ASSERT_EQ(0, fp16->open(path + ".fp16", create));
+  ASSERT_EQ(0, sparse->open(path + ".sparse", create));
+  ASSERT_EQ(0, empty->add({NullVector{}}, 2));
+  std::array<float, 2 * dim> row{};
+  std::iota(row.begin(), row.end(), 1.0f);
+  ASSERT_EQ(0, wide->add({DenseVector{row.data()}}, 0));
+  const std::array<zvec::ailego::Float16, dim> half{};
+  ASSERT_EQ(0, fp16->add({DenseVector{half.data()}}, 0));
+  const uint32_t column = 1;
+  ASSERT_EQ(0, sparse->add({SparseVector{1, &column, row.data()}}, 0));
+
+  const std::vector<BaseIndexParam::Pointer> targets{vamana_param, hnsw_param,
+                                                     uniform_param};
+  for (size_t i = 0; i < targets.size(); ++i) {
+    SCOPED_TRACE(i);
+    auto target = IndexFactory::CreateAndInitIndex(*targets[i]);
+    ASSERT_NE(nullptr, target);
+    ASSERT_EQ(0, target->open(path + ".target" + std::to_string(i), create));
+    size_t calls = 0;
+    IndexFilter filter;
+    filter.set([&](uint64_t) {
+      ++calls;
+      return false;
+    });
+    for (const auto &mismatched : {wide, fp16, sparse}) {
+      for (const auto &sources : std::vector<std::vector<Index::Pointer>>{
+               {mismatched}, {empty, mismatched}, {mismatched, empty}}) {
+        EXPECT_EQ(zvec::core::IndexError_Mismatch,
+                  target->merge(sources, filter));
+        EXPECT_EQ(0U, calls);
+        EXPECT_EQ(0U, target->get_slot_count());
+        EXPECT_EQ(0U, target->get_vector_count());
+      }
+    }
+    EXPECT_EQ(0, target->close());
+  }
+  for (const auto &source : {sparse, fp16, wide, empty})
+    EXPECT_EQ(0, source->close());
 }
 
 TEST(IndexInterface, FilteredMergeReencodesUniformVectorsWithTheTargetModel) {

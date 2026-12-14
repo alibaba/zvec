@@ -717,12 +717,20 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_impl(
     return bf_context->group_by()(key);
   };
 
+  constexpr size_t kKeyBatchSize = 1024;
+  const size_t registered_count = entity_->registered_key_count();
+  std::vector<uint64_t> registered_keys;
   for (size_t q = 0; q < count; ++q) {
     bf_context->group_topk_heaps().clear();
-    for (node_id_t id = 0; id < entity_->slot_count(); ++id) {
-      uint64_t key = entity_->key(id);
-      if (key == kInvalidKey) continue;
-      if (!bf_context->filter().is_valid() || !bf_context->filter()(key)) {
+    for (size_t offset = 0; offset < registered_count;
+         offset += kKeyBatchSize) {
+      entity_->get_registered_keys(
+          offset, std::min(kKeyBatchSize, registered_count - offset),
+          &registered_keys);
+      for (uint64_t key : registered_keys) {
+        if (key == kInvalidKey ||
+            (bf_context->filter().is_valid() && bf_context->filter()(key)))
+          continue;
         dist_t dist = 0;
         IndexStorage::MemoryBlock block;
         if (entity_->get_vector_by_key(key, block) != 0) continue;

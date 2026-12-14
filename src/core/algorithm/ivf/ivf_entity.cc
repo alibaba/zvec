@@ -820,7 +820,9 @@ int IVFEntity::bind_query(const void *query, const IndexQueryMeta &qmeta) {
   return 0;
 }
 
-int IVFEntity::load(const IndexStorage::Pointer &container, bool document_ids) {
+int IVFEntity::load(const IndexStorage::Pointer &container, bool document_ids,
+                    bool *has_out_of_range_keys) {
+  if (has_out_of_range_keys) *has_out_of_range_keys = false;
   legacy_slot_count_ = 0;
   deleted_count_ = 0;
   int ret = this->load_header(container);
@@ -881,7 +883,7 @@ int IVFEntity::load(const IndexStorage::Pointer &container, bool document_ids) {
           uint32_t id;
           return read_ordered_key(rank, &id, key);
         },
-        &deleted_count_, &legacy_slot_count_);
+        &deleted_count_, &legacy_slot_count_, has_out_of_range_keys);
     ivf_check_error_code(ret);
   }
 

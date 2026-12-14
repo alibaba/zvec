@@ -44,7 +44,8 @@ class IVFEntity {
 
   //! load the index from container
   virtual int load(const IndexStorage::Pointer &container,
-                   bool document_ids = false);
+                   bool document_ids = false,
+                   bool *has_out_of_range_keys = nullptr);
 
   //! Prepare the posting distance once per query, after centroid selection.
   int bind_query(const void *query, const IndexQueryMeta &qmeta);

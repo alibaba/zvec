@@ -104,7 +104,9 @@ const DiskAnnEntity::Pointer DiskAnnSearcherEntity::clone() const {
 
 int DiskAnnSearcherEntity::load(const IndexMeta &meta,
                                 IndexStorage::Pointer storage,
-                                bool document_ids) {
+                                bool document_ids,
+                                bool *has_out_of_range_keys) {
+  if (has_out_of_range_keys) *has_out_of_range_keys = false;
   meta_ = meta;
 
   storage_ = storage;
@@ -131,7 +133,7 @@ int DiskAnnSearcherEntity::load(const IndexMeta &meta,
     return ret;
   }
 
-  ret = load_key_mapping_segment(document_ids);
+  ret = load_key_mapping_segment(document_ids, has_out_of_range_keys);
   if (ret != 0) {
     LOG_ERROR("Load Key Segment Failed, ret = %d", ret);
 
@@ -412,7 +414,8 @@ int DiskAnnSearcherEntity::load_entrypoint_segment() {
 }
 
 
-int DiskAnnSearcherEntity::load_key_mapping_segment(bool document_ids) {
+int DiskAnnSearcherEntity::load_key_mapping_segment(
+    bool document_ids, bool *has_out_of_range_keys) {
   key_mapping_segment_ = storage_->get(kDiskAnnKeyMappingSegmentId);
   if (!key_mapping_segment_) {
     LOG_ERROR("Miss or invalid segment %s",
@@ -465,8 +468,9 @@ int DiskAnnSearcherEntity::load_key_mapping_segment(bool document_ids) {
     int ret = read_mapping_id(rank, &id);
     return ret != 0 ? ret : read_key(id, key);
   };
-  const int ret = ReadCompactDocumentSpan(
-      *storage_, slots, document_ids, read_ordered_key, &deleted_count_, &span);
+  const int ret =
+      ReadCompactDocumentSpan(*storage_, slots, document_ids, read_ordered_key,
+                              &deleted_count_, &span, has_out_of_range_keys);
   if (ret != 0) return ret;
   if (span != 0) {
     slot_count_ = span;

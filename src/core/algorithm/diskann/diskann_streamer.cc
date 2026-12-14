@@ -15,6 +15,7 @@
 #include "diskann_streamer.h"
 #include <limits>
 #include <ailego/pattern/defer.h>
+#include "utility/document_slot_mapping.h"
 #include "diskann_context.h"
 #include "diskann_index_provider.h"
 #include "diskann_indexer.h"
@@ -140,12 +141,16 @@ int DiskAnnStreamer::open(IndexStorage::Pointer storage) {
     return ret;
   }
 
+  bool has_out_of_range_keys;
   ret = entity_.load(meta_, storage,
-                     params_.get_as_bool(PARAM_DISKANN_SEARCHER_DOCUMENT_IDS));
+                     params_.get_as_bool(PARAM_DISKANN_SEARCHER_DOCUMENT_IDS),
+                     &has_out_of_range_keys);
   if (ret != 0) {
     LOG_INFO("Searcher Entity Load Failed");
     return ret;
   }
+  if (has_out_of_range_keys)
+    meta_.mutable_attributes()->set(kExternalVectorKeys, true);
 
   // Construct the quantizer from the persisted meta buffer here; the entity
   // only owns the bytes and the indexer receives the ready-to-use quantizer.

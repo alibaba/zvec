@@ -39,13 +39,13 @@ class DiskAnnSearcherEntity : public DiskAnnEntity {
   void clear();
   void release_storage();
   int load(const IndexMeta &meta, IndexStorage::Pointer storage,
-           bool document_ids = false);
+           bool document_ids = false, bool *has_out_of_range_keys = nullptr);
   int load_pq_segment();
   void prepare_pq();
   int load_header_segment();
   int load_vector_segment();
   int load_key_segment();
-  int load_key_mapping_segment(bool document_ids);
+  int load_key_mapping_segment(bool document_ids, bool *has_out_of_range_keys);
   int load_entrypoint_segment();
 
   //! Read the serialized PQ quantizer meta buffer from the PQ meta segment.

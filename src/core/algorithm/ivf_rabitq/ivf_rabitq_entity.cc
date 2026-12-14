@@ -33,7 +33,9 @@
 namespace zvec {
 namespace core {
 
-int IvfRabitqEntity::load(IndexStorage::Pointer storage, bool document_ids) {
+int IvfRabitqEntity::load(IndexStorage::Pointer storage, bool document_ids,
+                          bool *has_out_of_range_keys) {
+  if (has_out_of_range_keys) *has_out_of_range_keys = false;
   if (!storage) {
     LOG_ERROR("Invalid storage for IvfRabitqEntity::load");
     return IndexError_InvalidArgument;
@@ -149,7 +151,7 @@ int IvfRabitqEntity::load(IndexStorage::Pointer storage, bool document_ids) {
   }
   keys_ = reinterpret_cast<const uint64_t *>(keys_block_.data());
 
-  ret = load_key_order_mapping(storage, document_ids);
+  ret = load_key_order_mapping(storage, document_ids, has_out_of_range_keys);
   if (ret != 0) {
     return ret;
   }
@@ -347,7 +349,8 @@ int IvfRabitqEntity::read_mapping(size_t rank, uint32_t *id) const {
 }
 
 int IvfRabitqEntity::load_key_order_mapping(IndexStorage::Pointer storage,
-                                            bool document_ids) {
+                                            bool document_ids,
+                                            bool *has_out_of_range_keys) {
   mapping_.reset();
   legacy_slot_count_ = 0;
   deleted_count_ = 0;
@@ -386,7 +389,7 @@ int IvfRabitqEntity::load_key_order_mapping(IndexStorage::Pointer storage,
         if (ret == 0) *key = get_key(id);
         return ret;
       },
-      &deleted_count_, &legacy_slot_count_);
+      &deleted_count_, &legacy_slot_count_, has_out_of_range_keys);
 }
 
 int IvfRabitqEntity::init_data_layout() {

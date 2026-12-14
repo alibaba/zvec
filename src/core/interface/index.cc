@@ -846,6 +846,7 @@ int Index::open_with_session(
     }
   }
 
+  bool untrained_streamer_is_empty = false;
   // If a converter exists but reformer was not created during init() because
   // its params are only available after training, create it now from the
   // persisted meta loaded by the streamer. When there is no converter
@@ -864,6 +865,7 @@ int Index::open_with_session(
       }
       // Global quantizers learn their parameters from merge sources after
       // the empty target is opened.
+      untrained_streamer_is_empty = true;
     } else {
       reformer_ = core::IndexFactory::CreateReformer(meta.reformer_name());
       if (!reformer_ || reformer_->init(meta.reformer_params()) != 0) {
@@ -903,6 +905,7 @@ int Index::open_with_session(
   }
 
   committed = true;
+  untrained_streamer_is_empty_ = untrained_streamer_is_empty;
   commit_open_session(std::move(next_session));
   open_file_identity_ = next_file_identity;
   is_open_ = true;
@@ -1077,7 +1080,8 @@ int Index::fetch(const uint32_t doc_id, VectorDataBuffer *vector_data_buffer) {
     return core::IndexError_Runtime;
   }
   if (has_only_empty_slots()) return core::IndexError_NoExist;
-  if (pending_quantizer_training_) return core::IndexError_NoReady;
+  if (pending_quantizer_training_ || has_untrained_streamer_converter())
+    return core::IndexError_NoReady;
   if (is_sparse_) {
     return _sparse_fetch(doc_id, vector_data_buffer);
   }
@@ -1446,6 +1450,7 @@ int Index::_prepare_dense_query(const VectorData &vector_data,
                                 std::string *query_storage,
                                 const void **prepared_query,
                                 core::IndexQueryMeta *prepared_meta) {
+  if (has_untrained_streamer_converter()) return core::IndexError_NoReady;
   if (!std::holds_alternative<DenseVector>(vector_data.vector)) {
     LOG_ERROR("Invalid vector data");
     return core::IndexError_Runtime;
@@ -1869,7 +1874,7 @@ int Index::_sparse_search(const VectorData &vector_data,
 }
 
 
-int Index::validate_merge_sources(const std::vector<Pointer> &indexes) {
+int Index::validate_merge_sources(const std::vector<Pointer> &indexes) const {
   for (const auto &source : indexes) {
     if (!source) return core::IndexError_InvalidArgument;
     if (!source->is_provider_ready()) return core::IndexError_NoReady;
@@ -1881,6 +1886,12 @@ int Index::validate_merge_sources(const std::vector<Pointer> &indexes) {
         streamer->meta().attributes().get_as_bool(core::kExternalVectorKeys) ||
         (param.index_type == IndexType::kFlat && param.use_external_vector)) {
       return core::IndexError_Unsupported;
+    }
+    const auto &source_meta = source->input_vector_meta_;
+    if (source->is_sparse_ != is_sparse_ ||
+        source_meta.data_type() != input_vector_meta_.data_type() ||
+        source_meta.dimension() != input_vector_meta_.dimension()) {
+      return core::IndexError_Mismatch;
     }
   }
   return 0;
@@ -1905,13 +1916,6 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
   std::vector<core::IndexStreamer::Pointer> source_streamers;
   source_streamers.reserve(indexes.size());
   for (const auto &index : indexes) {
-    if (index->has_only_empty_slots() &&
-        (index->is_sparse_ != is_sparse_ ||
-         index->input_vector_meta_.data_type() !=
-             input_vector_meta_.data_type() ||
-         index->input_vector_meta_.dimension() !=
-             input_vector_meta_.dimension()))
-      return core::IndexError_Mismatch;
     auto source = index->index_searcher();
     if (index->has_untrained_streamer_converter()) {
       uint32_t slots;
@@ -1989,12 +1993,6 @@ int Index::merge(const std::vector<Index::Pointer> &indexes,
     for (size_t i = 0; i < indexes.size(); ++i) {
       const auto &index = indexes[i];
       const auto &source = source_streamers[i];
-      if (!source || index->is_sparse_ ||
-          index->input_vector_meta_.data_type() !=
-              input_vector_meta_.data_type() ||
-          index->input_vector_meta_.dimension() !=
-              input_vector_meta_.dimension())
-        return core::IndexError_Mismatch;
       auto provider = source->create_provider();
       if (!provider ||
           (!index->reformer_ && !index->turbo_quantizer_ &&

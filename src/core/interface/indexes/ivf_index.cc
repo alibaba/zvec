@@ -149,20 +149,12 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
   IVFIndex loaded;
   loaded.streamer_vector_meta_ = input_vector_meta_;
   if (persisted.quantizer_name().empty()) {
-    if (!ivf_quantizer_) {
-      // A legacy builder can supply a trained converter and reformer.
+    if (!ivf_quantizer_ && storage == storage_) {
+      // Only the builder's own dump can reuse its trained parameters.
       loaded.proxima_index_meta_ = proxima_index_meta_;
       loaded.streamer_vector_meta_ = streamer_vector_meta_;
       loaded.converter_ = converter_;
       loaded.reformer_ = reformer_;
-      // Loading a candidate must leave the current decoder unchanged.
-      if (is_open_ && reformer_ && storage != storage_) {
-        loaded.reformer_ =
-            core::IndexFactory::CreateReformer(reformer_->name());
-        if (!loaded.reformer_) return core::IndexError_NoExist;
-        ret = loaded.reformer_->init(proxima_index_meta_.reformer_params());
-        if (ret != 0) return ret;
-      }
     } else {
       loaded.proxima_index_meta_.set_meta(param_.data_type, param_.dimension);
       ret = loaded.parse_metric_name(param_);
@@ -194,12 +186,24 @@ int IVFIndex::load_streamer(const core::IndexStorage::Pointer &storage) {
   if (ret != 0) return ret;
   ret = streamer->open(storage);
   if (ret != 0) return ret;
+  const auto &quantizer =
+      std::static_pointer_cast<core::IVFStreamer>(streamer)->quantizer();
   if (loaded.reformer_) {
     ret = loaded.reformer_->load(storage);
     if (ret != 0) return ret;
+  } else if (!quantizer &&
+             (loaded.converter_ ||
+              persisted.data_type() != input_vector_meta_.data_type() ||
+              persisted.dimension() != input_vector_meta_.dimension())) {
+    // A legacy converter can store encoded rows without a persisted decoder.
+    // Only a verified empty index can be opened with that layout.
+    uint32_t slots;
+    ret = read_empty_slot_count(streamer->create_provider(), &slots);
+    if (ret != 0) return ret;
+    loaded.untrained_streamer_is_empty_ = true;
   }
-  ivf_quantizer_ =
-      std::static_pointer_cast<core::IVFStreamer>(streamer)->quantizer();
+  untrained_streamer_is_empty_ = loaded.untrained_streamer_is_empty_;
+  ivf_quantizer_ = quantizer;
   streamer_ = std::move(streamer);
   proxima_index_meta_ = std::move(loaded.proxima_index_meta_);
   streamer_vector_meta_ = loaded.streamer_vector_meta_;
@@ -290,6 +294,7 @@ int IVFIndex::open(const std::string &file_path,
       ivf_quantizer_ = std::move(fresh.ivf_quantizer_);
     }
     build_stage_ = BuildStage::kCollecting;
+    untrained_streamer_is_empty_ = false;
     empty_builder_.reset();
     is_trained_ = false;
   }

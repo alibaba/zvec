@@ -62,7 +62,8 @@ inline int BuildDocumentSlotMapping(const uint64_t *keys, size_t count,
 template <class ReadOrderedKey>
 int ReadCompactDocumentSpan(IndexStorage &storage, size_t count,
                             bool document_ids, ReadOrderedKey read_key,
-                            size_t *deleted_count, size_t *document_span) {
+                            size_t *deleted_count, size_t *document_span,
+                            bool *has_out_of_range_keys) {
   *document_span = 0;
   *deleted_count = 0;
   if (count == 0) return 0;
@@ -87,7 +88,13 @@ int ReadCompactDocumentSpan(IndexStorage &storage, size_t count,
     ret = read_key(first - 1, &last);
     if (ret != 0) return ret;
   }
-  if (document_ids && last < UINT32_MAX && (*deleted_count || last >= count) &&
+  if (!document_ids) return 0;
+  if (last >= UINT32_MAX) {
+    // These keys are usable in native reads but cannot identify document rows.
+    if (has_out_of_range_keys) *has_out_of_range_keys = true;
+    return 0;
+  }
+  if ((*deleted_count || last >= count) &&
       !storage.has(kLegacyExternalKeySlots)) {
     // Only infer missing rows when the writer did not declare external keys.
     IndexMeta meta;

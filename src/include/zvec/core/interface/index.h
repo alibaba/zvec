@@ -268,7 +268,7 @@ class ZVEC_CORE_API Index {
   Index() = default;
   int init(const BaseIndexParam &param);
   int prepare_reopen(const BaseIndexParam &configured);
-  static int validate_merge_sources(const std::vector<Pointer> &indexes);
+  int validate_merge_sources(const std::vector<Pointer> &indexes) const;
 
 
  protected:
@@ -297,7 +297,8 @@ class ZVEC_CORE_API Index {
                                        : empty_builder_;
   }
   bool has_only_empty_slots() const {
-    return current_empty_builder() || has_untrained_streamer_converter();
+    return current_empty_builder() ||
+           (untrained_streamer_is_empty_ && has_untrained_streamer_converter());
   }
   static int read_empty_slot_count(const core::IndexProvider::Pointer &provider,
                                    uint32_t *slots);
@@ -399,6 +400,8 @@ class ZVEC_CORE_API Index {
   bool is_trained_{false};
   // Trained streaming quantizers open their empty target after merge training.
   bool pending_quantizer_training_{false};
+  // Established at open. A missing decoder alone says nothing about live rows.
+  bool untrained_streamer_is_empty_{false};
   bool uses_external_keys_{false};
   // Live vectors accepted into the in-memory build input.
   std::atomic<uint32_t> doc_cache_count_{0};

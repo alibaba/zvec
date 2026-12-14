@@ -40,7 +40,8 @@ class IvfRabitqEntity {
   ~IvfRabitqEntity() = default;
 
   //! Load entity data from storage
-  int load(IndexStorage::Pointer storage, bool document_ids = false);
+  int load(IndexStorage::Pointer storage, bool document_ids = false,
+           bool *has_out_of_range_keys = nullptr);
 
   //! Scan one cluster and insert qualifying candidates into heap.
   //! Uses 1-bit lower bound to prune before expensive extra-bit boosting.
@@ -181,7 +182,8 @@ class IvfRabitqEntity {
 
   int validate_cluster_metas() const;
 
-  int load_key_order_mapping(IndexStorage::Pointer storage, bool document_ids);
+  int load_key_order_mapping(IndexStorage::Pointer storage, bool document_ids,
+                             bool *has_out_of_range_keys);
   size_t mapping_count() const {
     return mapping_ ? mapping_->data_size() / sizeof(uint32_t)
                     : total_vector_count();
