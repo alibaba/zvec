@@ -407,7 +407,8 @@ static void UpdateCosineCentroid(const VectorMean &accum, size_t dimensions,
     values[i] = static_cast<float>(values[i] * scale);
   }
   constexpr float unit = 1.0f;
-  std::memcpy(values.data() + dimensions, &unit, sizeof(unit));
+  std::memcpy(static_cast<void *>(values.data() + dimensions), &unit,
+              sizeof(unit));
   centroid->swap(values);
 }
 

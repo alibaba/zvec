@@ -111,8 +111,8 @@ namespace {
 
 template <typename T>
 void CheckCosineRouting(IndexMeta::DataType type, const char *name) {
-  constexpr size_t kCoordinateBytes = sizeof(T);
-  constexpr size_t kDim = 2 + sizeof(float) / kCoordinateBytes;
+  static constexpr size_t kCoordinateBytes = sizeof(T);
+  static constexpr size_t kDim = 2 + sizeof(float) / kCoordinateBytes;
   IndexMeta meta(type, kDim);
   meta.set_metric("Cosine", 0, Params());
   auto features = std::make_shared<CompactIndexFeatures>(meta);
@@ -122,7 +122,8 @@ void CheckCosineRouting(IndexMeta::DataType type, const char *name) {
     row[0] = std::cos(angle);
     row[1] = std::sin(angle);
     const float original_norm = 4.25f;
-    std::memcpy(row.data() + 2, &original_norm, sizeof(float));
+    std::memcpy(static_cast<void *>(row.data() + 2), &original_norm,
+                sizeof(float));
     return row;
   };
   // After the first update the direction of center A is unchanged, but
@@ -217,7 +218,8 @@ void CheckGenericCosineNorm(IndexMeta::DataType type) {
   for (size_t i = 0; i < centers * 3; ++i) {
     std::vector<T> row(dim, static_cast<T>(0.0f));
     row[i % centers] = static_cast<T>(1.0f);
-    std::memcpy(row.data() + coordinates, &norms[i / centers], sizeof(float));
+    std::memcpy(static_cast<void *>(row.data() + coordinates),
+                &norms[i / centers], sizeof(float));
     features->emplace(row.data());
     if (i < centers) {
       centroids.emplace_back(row.data(), row.size() * sizeof(T));
