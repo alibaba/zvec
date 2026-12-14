@@ -41,6 +41,10 @@ class RandomAccessFile;
 
 namespace zvec {
 
+namespace ailego {
+struct ExternalCacheTestPeer;
+}
+
 namespace detail {
 struct ParquetScanBufferLease;
 
@@ -286,6 +290,7 @@ class ParquetBufferPool {
 
  private:
   friend class ParquetBufferContextHandle;
+  friend struct ailego::ExternalCacheTestPeer;
 
   using Cache =
       ailego::ExternalCache<ParquetBufferID, detail::ParquetBufferPayload,
@@ -321,7 +326,7 @@ class ParquetBufferPool {
 
  private:
   std::array<CacheShard, kCacheShards> caches_;
-  // Misses alone share the loader ceiling. Hot pins touch only their shard.
+  // Only load owners share the ceiling. Hits and waiters stay on their shard.
   std::mutex load_mutex_;
   std::condition_variable load_cv_;
   size_t active_loads_{0};

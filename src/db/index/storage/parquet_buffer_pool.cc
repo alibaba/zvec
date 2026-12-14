@@ -452,14 +452,8 @@ void detail::ParquetBufferLoader::clear(ParquetBufferPayload &payload) const {
 
 ParquetBufferContextHandle ParquetBufferPool::acquire_buffer(
     ParquetBufferID buffer_id) {
-  auto &cache = cache_for(buffer_id);
-  auto arrow = cache.retain(buffer_id);
-  if (!arrow) {
-    // Hold the shared load slot through decoding, charging and publication.
-    // acquire() rechecks the entry and coalesces concurrent loads of one key.
-    LoadSlot slot(*this);
-    arrow = cache.acquire(buffer_id);
-  }
+  auto arrow = cache_for(buffer_id).acquire(buffer_id,
+                                            [this] { return LoadSlot(*this); });
   if (!arrow) {
     LOG_ERROR("Failed to acquire parquet buffer: %s",
               buffer_id.to_string().c_str());

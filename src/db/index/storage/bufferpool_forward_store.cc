@@ -102,7 +102,7 @@ arrow::Status ParquetRecordBatchReader::ReadNext(
       active_reader_.reset();
     }
     if (current_row_group_ >= num_row_groups_) return arrow::Status::OK();
-    const int rg_id = current_row_group_++;
+    const int rg_id = current_row_group_;
     std::vector<std::shared_ptr<arrow::ChunkedArray>> columns;
     columns.reserve(col_indices_.size());
     if (with_cache_) {
@@ -125,10 +125,9 @@ arrow::Status ParquetRecordBatchReader::ReadNext(
             // Other live batches may pin the cache. Read owned buffers rather
             // than failing a scan or retaining unpinned cached memory.
             if (!reader_) {
-              auto parquet =
-                  parquet::ParquetFileReader::Open(file_context_->file);
-              ARROW_RETURN_NOT_OK(parquet::arrow::FileReader::Make(
-                  arrow::default_memory_pool(), std::move(parquet), &reader_));
+              ARROW_ASSIGN_OR_RAISE(reader_, parquet::arrow::OpenFile(
+                                                 file_context_->file,
+                                                 arrow::default_memory_pool()));
             }
             ARROW_RETURN_NOT_OK(
                 reader_->RowGroup(rg_id)->Column(index)->Read(&column));
@@ -171,6 +170,8 @@ arrow::Status ParquetRecordBatchReader::ReadNext(
         std::make_unique<arrow::TableBatchReader>(std::move(table));
     active_reader_->set_chunksize(
         split_batches ? 4096 : std::numeric_limits<int64_t>::max());
+    // A failed read must leave this group available for retry.
+    ++current_row_group_;
   }
 }
 

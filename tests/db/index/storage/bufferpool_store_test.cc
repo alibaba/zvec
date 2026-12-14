@@ -19,10 +19,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <shared_mutex>
 #include <stdexcept>
 #include <thread>
 #include <arrow/api.h>
@@ -43,6 +45,18 @@
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
 using namespace zvec;
+
+namespace zvec::ailego {
+struct ExternalCacheTestPeer {
+  static size_t joined_readers(const ParquetBufferID &key) {
+    auto &cache = ParquetBufferPool::get_instance().cache_for(key);
+    std::shared_lock lock(cache.mutex_);
+    auto iter = cache.table_.find(key);
+    if (iter == cache.table_.end() || !iter->second.loading) return 0;
+    return iter->second.load_state->waiters;
+  }
+};
+}  // namespace zvec::ailego
 
 class BufferPoolStoreTest : public testing::Test {
  protected:
@@ -1678,18 +1692,21 @@ TEST_F(BufferPoolStoreTest, FetchBlocksCopiesBeyondScanLeaseQuota) {
 namespace {
 
 struct ColdReadBarrier {
-  void before_read() {
+  arrow::Status before_read() {
     std::unique_lock<std::mutex> lock(mutex);
-    if (!armed || released) return;
+    if (fail) return arrow::Status::IOError("injected parquet read failure");
+    if (!armed || released) return arrow::Status::OK();
     readers.insert(std::this_thread::get_id());
     cv.notify_all();
     cv.wait(lock, [&] { return released; });
+    return arrow::Status::OK();
   }
   std::mutex mutex;
   std::condition_variable cv;
   std::set<std::thread::id> readers;
   bool armed{false};
   bool released{false};
+  bool fail{false};
 };
 
 class BlockingReadFile : public arrow::io::RandomAccessFile {
@@ -1720,12 +1737,12 @@ class BlockingReadFile : public arrow::io::RandomAccessFile {
   }
   arrow::Result<int64_t> ReadAt(int64_t position, int64_t bytes,
                                 void *out) override {
-    barrier_->before_read();
+    ARROW_RETURN_NOT_OK(barrier_->before_read());
     return source_->ReadAt(position, bytes, out);
   }
   arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t position,
                                                        int64_t bytes) override {
-    barrier_->before_read();
+    ARROW_RETURN_NOT_OK(barrier_->before_read());
     return source_->ReadAt(position, bytes);
   }
 
@@ -1827,6 +1844,90 @@ TEST_F(BufferPoolStoreTest, PointReadsShareColdLoadLimitWithBufferPins) {
 
 TEST_F(BufferPoolStoreTest, ConcurrentPointReadsRespectColdLoadLimit) {
   CheckConcurrentColdLoads(parquet_path, /*point_reads=*/8);
+}
+
+TEST_F(BufferPoolStoreTest, SameKeyWaitersLeaveRoomForAnotherColdLoad) {
+  auto file = arrow::io::ReadableFile::Open(parquet_path).ValueOrDie();
+  auto barrier = std::make_shared<ColdReadBarrier>();
+  auto blocked = std::make_shared<BlockingReadFile>(file, barrier);
+  ParquetFileContext first("blocked", blocked);
+  // Two non-local contexts get consecutive generations on different shards.
+  auto bytes = file->ReadAt(0, file->GetSize().ValueOrDie()).ValueOrDie();
+  ParquetFileContext other("independent",
+                           std::make_shared<arrow::io::BufferReader>(bytes));
+  auto &pool = ParquetBufferPool::get_instance();
+  barrier->armed = true;
+  std::array<std::future<bool>, 4> readers;
+  for (auto &reader : readers) {
+    reader = std::async(std::launch::async, [&] {
+      return pool.read_owned_column(
+          first, 0, 0,
+          [](const arrow::ChunkedArray &data) { return data.length() > 0; }, 0);
+    });
+  }
+  // Wait for all three followers to join the blocked load before probing.
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (ailego::ExternalCacheTestPeer::joined_readers(first.buffer_id) != 3 &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  const auto joined =
+      ailego::ExternalCacheTestPeer::joined_readers(first.buffer_id);
+  auto independent = std::async(std::launch::async, [&] {
+    auto handle = pool.acquire_buffer(other.buffer_id);
+    return handle.borrowed_data() != nullptr;
+  });
+  const auto progress = independent.wait_for(std::chrono::seconds(5));
+  {
+    std::lock_guard<std::mutex> lock(barrier->mutex);
+    barrier->released = true;
+  }
+  barrier->cv.notify_all();
+  for (auto &reader : readers) EXPECT_TRUE(reader.get());
+  EXPECT_TRUE(independent.get());
+  EXPECT_EQ(joined, 3u);
+  EXPECT_EQ(progress, std::future_status::ready);
+}
+
+TEST_F(BufferPoolStoreTest, ScanRetriesSameRowGroupAfterReadError) {
+  ASSERT_TRUE(WriteContextFile(parquet_path, 100).ok());
+  auto file = arrow::io::ReadableFile::Open(parquet_path).ValueOrDie();
+  auto barrier = std::make_shared<ColdReadBarrier>();
+  auto input = std::make_shared<BlockingReadFile>(file, barrier);
+  auto schema = arrow::schema({arrow::field("value", arrow::int64())});
+  auto check_retry = [&](ParquetRecordBatchReader &reader) {
+    std::shared_ptr<arrow::RecordBatch> batch;
+    barrier->fail = true;
+    arrow::Status status;
+    ASSERT_NO_THROW(status = reader.ReadNext(&batch));
+    EXPECT_TRUE(status.IsIOError()) << status.ToString();
+    EXPECT_EQ(batch, nullptr);
+    barrier->fail = false;
+    for (int group = 0; group < 2; ++group) {
+      ASSERT_TRUE(reader.ReadNext(&batch).ok());
+      ASSERT_NE(batch, nullptr);
+      ASSERT_EQ(batch->num_rows(), 4);
+      auto values =
+          std::static_pointer_cast<arrow::Int64Array>(batch->column(0));
+      for (int row = 0; row < 4; ++row)
+        EXPECT_EQ(values->Value(row), 100 + group * 4 + row);
+    }
+    ASSERT_TRUE(reader.ReadNext(&batch).ok());
+    EXPECT_EQ(batch, nullptr);
+  };
+
+  // Fail the lazy decoder's footer read, then fail a column read with an
+  // already open decoder. Each non-local context starts with a cold cache.
+  auto context = ParquetFileContext::make(parquet_path, input).ValueOrDie();
+  ParquetRecordBatchReader lazy({"value"}, schema, context, {4, 4});
+  ASSERT_NO_FATAL_FAILURE(check_retry(lazy));
+  auto decoder = parquet::arrow::OpenFile(input, arrow::default_memory_pool())
+                     .ValueOrDie();
+  context = ParquetFileContext::make(parquet_path, input).ValueOrDie();
+  ParquetRecordBatchReader opened(decoder, {"value"}, schema, parquet_path,
+                                  true, context);
+  check_retry(opened);
 }
 
 TEST_F(BufferPoolStoreTest, CachedLargeRowGroupKeepsScanSlicesAlive) {

@@ -138,6 +138,13 @@ class ExternalCache : public EvictableBlockOwner {
   ExternalCache &operator=(ExternalCache &&) = delete;
 
   Value acquire(const Key &key) {
+    return acquire(key, [] { return nullptr; });
+  }
+
+  // A shared limiter can return an RAII guard for the load owner. Hits and
+  // callers joining an in-flight load never invoke the factory.
+  template <typename SlotFactory>
+  Value acquire(const Key &key, SlotFactory acquire_slot) {
     {
       std::shared_lock<Mutex> lock(mutex_);
       auto iter = table_.find(key);
@@ -245,21 +252,31 @@ class ExternalCache : public EvictableBlockOwner {
     ++active_loads_;
     std::shared_ptr<LoadState> claimed_load_state = iter->second.load_state;
 
-    // Load outside the cache lock, then reserve before publication.
+    // Wait without the shard lock. Keep the guard through charging and
+    // publication or failure cleanup, including destruction of the payload.
     lock.unlock();
-    // Recheck capacity after waiting for a loader slot.
-    if (!ensure_capacity()) {
-      finish_loading(key);
-      return Value{};
-    }
+    [[maybe_unused]] auto slot = [&] {
+      try {
+        return acquire_slot();
+      } catch (...) {
+        finish_loading(key, std::current_exception());
+        throw;
+      }
+    }();
 
     std::optional<Payload> loaded_payload;
     size_t size = 0;
     bool loaded = false;
     try {
-      // Keep construction inside the guarded completion path.
-      loaded_payload.emplace();
-      loaded = loader_.load(key, *loaded_payload, size);
+      // Recheck capacity after waiting for both local and shared slots.
+      if (ensure_capacity()) {
+        loaded_payload.emplace();
+        loaded = loader_.load(key, *loaded_payload, size);
+        if constexpr (!PayloadOwnsBudget) {
+          loaded = loaded &&
+                   MemoryLimitPool::get_instance().try_charge_external(size);
+        }
+      }
     } catch (...) {
       if (loaded_payload) {
         clear_noexcept(*loaded_payload);
@@ -268,17 +285,9 @@ class ExternalCache : public EvictableBlockOwner {
       throw;
     }
     if (!loaded) {
-      clear_noexcept(*loaded_payload);
+      if (loaded_payload) clear_noexcept(*loaded_payload);
       finish_loading(key);
       return Value{};
-    }
-
-    if constexpr (!PayloadOwnsBudget) {
-      if (!MemoryLimitPool::get_instance().try_charge_external(size)) {
-        clear_noexcept(*loaded_payload);
-        finish_loading(key);
-        return Value{};
-      }
     }
 
     lock.lock();
