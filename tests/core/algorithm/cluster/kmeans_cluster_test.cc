@@ -13,9 +13,11 @@
 // limitations under the License.
 
 #include <cmath>
+#include <cstring>
 #include <random>
 #include <gtest/gtest.h>
 #include <zvec/ailego/container/params.h>
+#include "cluster/cluster_params.h"
 #include "zvec/core/framework/index_framework.h"
 #include "zvec/core/framework/index_meta.h"
 
@@ -104,3 +106,96 @@ TEST(KmeansCluster, General) {
   ASSERT_EQ(0, cluster->classify(threads, centroids));
   ASSERT_EQ(0, cluster->label(threads, centroids, &labels));
 }
+
+namespace {
+
+template <typename T>
+void CheckCosineRouting(IndexMeta::DataType type, const char *name) {
+  constexpr size_t kDim = 2 + sizeof(float) / sizeof(T);
+  IndexMeta meta(type, kDim);
+  meta.set_metric("Cosine", 0, Params());
+  auto features = std::make_shared<CompactIndexFeatures>(meta);
+  auto point = [](float degrees) {
+    const float angle = degrees * 0.01745329252f;
+    std::vector<T> row(kDim);
+    row[0] = std::cos(angle);
+    row[1] = std::sin(angle);
+    const float original_norm = 4.25f;
+    std::memcpy(row.data() + 2, &original_norm, sizeof(float));
+    return row;
+  };
+  // After the first update the direction of center A is unchanged, but
+  // its length is cos(54 degrees). Without re-normalization, +54 switches
+  // to B at 110 degrees in the second iteration.
+  for (float angle : {-54.f, 54.f, 110.f}) {
+    features->emplace(point(angle).data());
+  }
+  IndexCluster::CentroidList cents;
+  for (float angle : {0.f, 110.f}) {
+    cents.emplace_back(point(angle).data(), meta.element_size());
+  }
+  auto cluster = IndexFactory::CreateCluster(name);
+  ASSERT_NE(nullptr, cluster);
+  Params params;
+  params.set(KMEANS_CLUSTER_MAX_ITERATIONS, 2u);
+  ASSERT_EQ(0, cluster->init(meta, params));
+  ASSERT_EQ(0, cluster->mount(features));
+  auto threads = std::make_shared<SingleQueueIndexThreads>(2, false);
+  ASSERT_EQ(0, cluster->cluster(threads, cents));
+  ASSERT_EQ(2u, cents.size());
+  EXPECT_EQ(2u, cents[0].follows());
+  EXPECT_EQ(1u, cents[1].follows());
+  for (const auto &cent : cents) {
+    const T *v = static_cast<const T *>(cent.feature());
+    EXPECT_NEAR(1.f, std::hypot(float(v[0]), float(v[1])), 1e-3);
+    float norm;
+    std::memcpy(&norm, v + 2, sizeof(norm));
+    EXPECT_EQ(1.f, norm);
+  }
+}
+
+TEST(KmeansCluster, NormalizesCosineCoordinatesAtEveryIteration) {
+  for (const char *name : {"KmeansCluster", "BatchKmeansCluster"}) {
+    SCOPED_TRACE(name);
+    CheckCosineRouting<float>(IndexMeta::DT_FP32, name);
+    CheckCosineRouting<Float16>(IndexMeta::DT_FP16, name);
+  }
+}
+
+TEST(KmeansCluster, PreservesCosineDirectionForEmptyAndCancellingClusters) {
+  IndexMeta meta(IndexMeta::DT_FP32, 3);
+  meta.set_metric("Cosine", 0, Params());
+  auto features = std::make_shared<CompactIndexFeatures>(meta);
+  const float a[] = {1, 0, 7}, b[] = {-1, 0, 9}, seed[] = {0, 1, 1};
+  features->emplace(a);
+  features->emplace(b);
+  IndexCluster::CentroidList cents(2,
+                                   IndexCluster::Centroid(seed, sizeof(seed)));
+  auto cluster = IndexFactory::CreateCluster("KmeansCluster");
+  ASSERT_NE(nullptr, cluster);
+  ASSERT_EQ(0, cluster->init(meta, Params()));
+  ASSERT_EQ(0, cluster->mount(features));
+  ASSERT_EQ(0, cluster->cluster(
+                   std::make_shared<SingleQueueIndexThreads>(1, false), cents));
+  ASSERT_EQ(2u, cents.size());
+  EXPECT_EQ(2u, cents[0].follows());
+  EXPECT_EQ(0u, cents[1].follows());
+  for (const auto &cent : cents) {
+    EXPECT_EQ(0, std::memcmp(cent.feature(), seed, sizeof(seed)));
+  }
+}
+
+TEST(KmeansCluster, RejectsInvalidCosineLayout) {
+  auto cluster = IndexFactory::CreateCluster("KmeansCluster");
+  ASSERT_NE(nullptr, cluster);
+  for (auto type : {IndexMeta::DT_FP32, IndexMeta::DT_FP16}) {
+    IndexMeta meta(type, sizeof(float) / IndexMeta::UnitSizeof(type));
+    meta.set_metric("Cosine", 0, Params());
+    EXPECT_EQ(IndexError_InvalidArgument, cluster->init(meta, Params()));
+    meta.set_meta(type, 4);
+    meta.set_extra_meta_size(sizeof(float));
+    EXPECT_EQ(IndexError_InvalidArgument, cluster->init(meta, Params()));
+  }
+}
+
+}  // namespace
