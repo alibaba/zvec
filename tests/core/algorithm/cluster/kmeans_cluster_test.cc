@@ -116,7 +116,8 @@ template <typename T>
 void CheckCosineRouting(IndexMeta::DataType type, const char *name) {
   // Odd coordinate count also exercises unaligned trailing floats for FP16.
   static constexpr size_t kCoords = 3;
-  static constexpr size_t kDim = kCoords + sizeof(float) / sizeof(T);
+  static constexpr size_t kNormBytes = sizeof(float);
+  static constexpr size_t kDim = kCoords + kNormBytes / sizeof(T);
   IndexMeta meta(type, kDim);
   meta.set_metric("Cosine", 0, Params());
   auto point = [](float degrees, float original_norm) {
@@ -125,7 +126,7 @@ void CheckCosineRouting(IndexMeta::DataType type, const char *name) {
     row[0] = std::cos(angle);
     row[1] = std::sin(angle);
     std::memcpy(static_cast<void *>(row.data() + kCoords), &original_norm,
-                sizeof(original_norm));
+                kNormBytes);
     return row;
   };
   // One FP16 halfword of this finite float encodes a NaN; trailing norms must
@@ -165,8 +166,7 @@ void CheckCosineRouting(IndexMeta::DataType type, const char *name) {
   EXPECT_NEAR(0.f, score, 1e-6f);
   float stored_norm = 0.f;
   std::memcpy(&stored_norm,
-              static_cast<const T *>(cents[0].feature()) + kCoords,
-              sizeof(stored_norm));
+              static_cast<const T *>(cents[0].feature()) + kCoords, kNormBytes);
   EXPECT_FLOAT_EQ(1.f, stored_norm);
 
   std::vector<uint32_t> labels;
