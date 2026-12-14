@@ -410,9 +410,9 @@ ParquetBufferPool::read_for_scan(
       return std::make_shared<arrow::ChunkedArray>(arrow::ArrayVector{},
                                                    cached->type());
     }
-    ARROW_ASSIGN_OR_RAISE(auto owned,
-                          arrow::Concatenate(cached->chunks(),
-                                             arrow::default_memory_pool()));
+    ARROW_ASSIGN_OR_RAISE(
+        auto owned,
+        arrow::Concatenate(cached->chunks(), arrow::default_memory_pool()));
     return std::make_shared<arrow::ChunkedArray>(std::move(owned));
   }
 

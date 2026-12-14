@@ -362,9 +362,9 @@ arrow::Status AppendSelectedRows(const arrow::ChunkedArray &column,
                                                                   builder);
           if (!status.ok()) return;
         }
-        status = AppendTypedRows<typename Traits::Array,
-                                 typename Traits::Builder>(column, plan,
-                                                           builder);
+        status =
+            AppendTypedRows<typename Traits::Array, typename Traits::Builder>(
+                column, plan, builder);
       });
   if (handled) return status;
   // Nested and other uncommon types keep Arrow's general append semantics.
