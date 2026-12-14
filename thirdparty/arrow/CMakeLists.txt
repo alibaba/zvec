@@ -1,7 +1,7 @@
 set(ARROW_SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/apache-arrow-21.0.0)
 
 set(ZVEC_PREBUILT_ARROW_DIR "" CACHE PATH
-    "Optional prefix directory containing or receiving prebuilt Arrow (include/ and lib/)")
+    "Optional cache directory for signature-isolated prebuilt Arrow installations")
 
 set(ARROW_CMAKE_BUILD_TYPE "${CMAKE_BUILD_TYPE}")
 if(NOT ARROW_CMAKE_BUILD_TYPE)
@@ -49,35 +49,10 @@ if(ZVEC_PREBUILT_ARROW_DIR)
     endif()
 endif()
 
-if(_ARROW_PREBUILT_ENABLED)
-    set(_ARROW_INSTALL_PREFIX "${ZVEC_PREBUILT_ARROW_DIR}")
-    set(_ARROW_INC_DIR "${ZVEC_PREBUILT_ARROW_DIR}/include")
-    set(_ARROW_LIB_DIR "${ZVEC_PREBUILT_ARROW_DIR}/lib")
-else()
-    set(_ARROW_INSTALL_PREFIX "${EXTERNAL_BINARY_DIR}/usr/local")
-    set(_ARROW_INC_DIR "${EXTERNAL_INC_DIR}")
-    set(_ARROW_LIB_DIR "${EXTERNAL_LIB_DIR}")
-endif()
-file(MAKE_DIRECTORY "${_ARROW_INC_DIR}")
-file(MAKE_DIRECTORY "${_ARROW_LIB_DIR}")
-
-if(MSVC)
-    set(LIB_PARQUET ${_ARROW_LIB_DIR}/parquet_static.lib)
-    set(LIB_ARROW ${_ARROW_LIB_DIR}/arrow_static.lib)
-    set(LIB_COMPUTE ${_ARROW_LIB_DIR}/arrow_compute_static.lib)
-    set(LIB_ACERO ${_ARROW_LIB_DIR}/arrow_acero_static.lib)
-    set(LIB_ARROW_DEPENDS ${_ARROW_LIB_DIR}/arrow_bundled_dependencies.lib)
-else()
-    set(LIB_PARQUET ${_ARROW_LIB_DIR}/libparquet.a)
-    set(LIB_ARROW ${_ARROW_LIB_DIR}/libarrow.a)
-    set(LIB_COMPUTE ${_ARROW_LIB_DIR}/libarrow_compute.a)
-    set(LIB_ACERO ${_ARROW_LIB_DIR}/libarrow_acero.a)
-    set(LIB_ARROW_DEPENDS ${_ARROW_LIB_DIR}/libarrow_bundled_dependencies.a)
-endif()
-
-# Build a deterministic compatibility signature for prebuilt Arrow reuse so an
-# incompatible prefix (e.g., /MT vs /MD CRT, different compiler/arch/SDK/build
-# type, or bumped musl container) triggers a clean rebuild instead of linking
+# Build a deterministic compatibility signature for prebuilt Arrow reuse so each
+# distinct build configuration (e.g., Release vs Debug, /MT vs /MD CRT, or
+# different compiler/arch/SDK/musl container) installs into its own isolated
+# subdirectory under ZVEC_PREBUILT_ARROW_DIR instead of overwriting or linking
 # mismatched static libraries.
 set(_ARROW_SIG_LINES
     "v1"
@@ -123,7 +98,36 @@ elseif(APPLE)
 endif()
 string(REPLACE ";" "\n" _ARROW_BUILD_SIGNATURE "${_ARROW_SIG_LINES}")
 set(_ARROW_BUILD_SIGNATURE "${_ARROW_BUILD_SIGNATURE}\n")
+string(SHA256 _ARROW_SIG_HASH "${_ARROW_BUILD_SIGNATURE}")
+string(SUBSTRING "${_ARROW_SIG_HASH}" 0 16 _ARROW_SIG_HASH)
 unset(_ARROW_SIG_LINES)
+
+if(_ARROW_PREBUILT_ENABLED)
+    set(_ARROW_INSTALL_PREFIX "${ZVEC_PREBUILT_ARROW_DIR}/${_ARROW_SIG_HASH}")
+    set(_ARROW_INC_DIR "${_ARROW_INSTALL_PREFIX}/include")
+    set(_ARROW_LIB_DIR "${_ARROW_INSTALL_PREFIX}/lib")
+else()
+    set(_ARROW_INSTALL_PREFIX "${EXTERNAL_BINARY_DIR}/usr/local")
+    set(_ARROW_INC_DIR "${EXTERNAL_INC_DIR}")
+    set(_ARROW_LIB_DIR "${EXTERNAL_LIB_DIR}")
+endif()
+unset(_ARROW_SIG_HASH)
+file(MAKE_DIRECTORY "${_ARROW_INC_DIR}")
+file(MAKE_DIRECTORY "${_ARROW_LIB_DIR}")
+
+if(MSVC)
+    set(LIB_PARQUET ${_ARROW_LIB_DIR}/parquet_static.lib)
+    set(LIB_ARROW ${_ARROW_LIB_DIR}/arrow_static.lib)
+    set(LIB_COMPUTE ${_ARROW_LIB_DIR}/arrow_compute_static.lib)
+    set(LIB_ACERO ${_ARROW_LIB_DIR}/arrow_acero_static.lib)
+    set(LIB_ARROW_DEPENDS ${_ARROW_LIB_DIR}/arrow_bundled_dependencies.lib)
+else()
+    set(LIB_PARQUET ${_ARROW_LIB_DIR}/libparquet.a)
+    set(LIB_ARROW ${_ARROW_LIB_DIR}/libarrow.a)
+    set(LIB_COMPUTE ${_ARROW_LIB_DIR}/libarrow_compute.a)
+    set(LIB_ACERO ${_ARROW_LIB_DIR}/libarrow_acero.a)
+    set(LIB_ARROW_DEPENDS ${_ARROW_LIB_DIR}/libarrow_bundled_dependencies.a)
+endif()
 
 set(_ARROW_SIG_FILE "${_ARROW_INSTALL_PREFIX}/.zvec_arrow_signature")
 set(_ZVEC_USE_PREBUILT_ARROW OFF)
@@ -138,29 +142,29 @@ if(_ARROW_PREBUILT_ENABLED
         file(READ "${_ARROW_SIG_FILE}" _ARROW_CACHED_SIG)
         if(_ARROW_CACHED_SIG STREQUAL "${_ARROW_BUILD_SIGNATURE}")
             set(_ZVEC_USE_PREBUILT_ARROW ON)
-            message(STATUS "Using prebuilt Apache Arrow from ${ZVEC_PREBUILT_ARROW_DIR}")
+            message(STATUS "Using prebuilt Apache Arrow from ${_ARROW_INSTALL_PREFIX}")
             add_custom_target(ARROW.BUILD)
         else()
-            message(STATUS "Prebuilt Apache Arrow in ${ZVEC_PREBUILT_ARROW_DIR} does not match current build signature; rebuilding")
+            message(STATUS "Prebuilt Apache Arrow in ${_ARROW_INSTALL_PREFIX} does not match current build signature; rebuilding")
             file(REMOVE "${_ARROW_SIG_FILE}")
         endif()
         unset(_ARROW_CACHED_SIG)
     else()
-        message(STATUS "Prebuilt Apache Arrow in ${ZVEC_PREBUILT_ARROW_DIR} is missing .zvec_arrow_signature; rebuilding")
+        message(STATUS "Prebuilt Apache Arrow in ${_ARROW_INSTALL_PREFIX} is missing .zvec_arrow_signature; rebuilding")
     endif()
 endif()
 
 if(NOT _ZVEC_USE_PREBUILT_ARROW)
 set(_ARROW_WRITE_SIG_CMD "")
 if(_ARROW_PREBUILT_ENABLED)
-    # Clear any prior ExternalProject install stamps so that when a shared
-    # ZVEC_PREBUILT_ARROW_DIR was overwritten by another build directory (e.g.,
-    # Release -> Debug -> Release), the install step is guaranteed to re-run
-    # and reinstall matching libraries before recording the new signature.
-    file(GLOB _ARROW_STALE_STAMPS
-        "${CMAKE_CURRENT_BINARY_DIR}/arrow/src/ARROW.BUILD-stamp/*install*"
-        "${CMAKE_CURRENT_BINARY_DIR}/arrow/src/ARROW.BUILD-stamp/*done*"
-        "${CMAKE_CURRENT_BINARY_DIR}/arrow/src/ARROW.BUILD-stamp/*complete*"
+    # Clear any prior ExternalProject install stamps (including per-config
+    # stamp subdirectories used by multi-config generators) so that if the
+    # prebuilt subdirectory was removed or invalidated, the install step is
+    # guaranteed to re-run and repopulate it before recording the signature.
+    file(GLOB_RECURSE _ARROW_STALE_STAMPS
+        "${CMAKE_CURRENT_BINARY_DIR}/arrow/src/ARROW.BUILD-stamp/*-install"
+        "${CMAKE_CURRENT_BINARY_DIR}/arrow/src/ARROW.BUILD-stamp/*-done"
+        "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/*ARROW.BUILD-complete"
     )
     if(_ARROW_STALE_STAMPS)
         file(REMOVE ${_ARROW_STALE_STAMPS})
