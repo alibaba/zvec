@@ -173,12 +173,14 @@ else()
     if(_ARROW_EFFECTIVE_GENERATOR STREQUAL "${CMAKE_GENERATOR}"
        AND _ARROW_EFFECTIVE_GENERATOR MATCHES "^Ninja"
        AND CMAKE_MAKE_PROGRAM)
-        set(_ARROW_MAKE_PROGRAM_ARGS "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}")
-        get_filename_component(_ARROW_NINJA_DIR "${CMAKE_MAKE_PROGRAM}" DIRECTORY)
+        file(TO_CMAKE_PATH "${CMAKE_MAKE_PROGRAM}" _ARROW_MAKE_PROGRAM_NORM)
+        set(_ARROW_MAKE_PROGRAM_ARGS "-DCMAKE_MAKE_PROGRAM=${_ARROW_MAKE_PROGRAM_NORM}")
+        get_filename_component(_ARROW_NINJA_DIR "${_ARROW_MAKE_PROGRAM_NORM}" DIRECTORY)
         if(_ARROW_NINJA_DIR)
             set(_ARROW_NINJA_ENV_ARGS --modify "PATH=path_list_prepend:${_ARROW_NINJA_DIR}")
             set(_ARROW_BUILD_ENV_PREFIX "${CMAKE_COMMAND}" -E env ${_ARROW_NINJA_ENV_ARGS} --)
         endif()
+        unset(_ARROW_MAKE_PROGRAM_NORM)
         unset(_ARROW_NINJA_DIR)
     endif()
     set(_ARROW_MULTI_CONFIG_CONFIGURE_ARGS "")
@@ -220,10 +222,14 @@ else()
     # Propagate compiler launcher (ccache/sccache) to Arrow's ExternalProject
     set(_ARROW_COMPILER_LAUNCHER_ARGS "")
     if(CMAKE_C_COMPILER_LAUNCHER)
+        file(TO_CMAKE_PATH "${CMAKE_C_COMPILER_LAUNCHER}" _ARROW_C_LAUNCHER)
+        file(TO_CMAKE_PATH "${CMAKE_CXX_COMPILER_LAUNCHER}" _ARROW_CXX_LAUNCHER)
         set(_ARROW_COMPILER_LAUNCHER_ARGS
-            -DCMAKE_C_COMPILER_LAUNCHER=${CMAKE_C_COMPILER_LAUNCHER}
-            -DCMAKE_CXX_COMPILER_LAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER}
+            -DCMAKE_C_COMPILER_LAUNCHER=${_ARROW_C_LAUNCHER}
+            -DCMAKE_CXX_COMPILER_LAUNCHER=${_ARROW_CXX_LAUNCHER}
         )
+        unset(_ARROW_C_LAUNCHER)
+        unset(_ARROW_CXX_LAUNCHER)
     endif()
 
     # Propagate compiler settings to Arrow's ExternalProject to ensure consistent
@@ -231,10 +237,14 @@ else()
     # errors like "multiple definition of std::placeholders::_1" when the system
     # has multiple GCC versions installed.
     # See: https://github.com/alibaba/zvec/issues/346
+    file(TO_CMAKE_PATH "${CMAKE_C_COMPILER}" _ARROW_C_COMPILER)
+    file(TO_CMAKE_PATH "${CMAKE_CXX_COMPILER}" _ARROW_CXX_COMPILER)
     set(_ARROW_COMPILER_ARGS
-        -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
-        -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+        -DCMAKE_C_COMPILER=${_ARROW_C_COMPILER}
+        -DCMAKE_CXX_COMPILER=${_ARROW_CXX_COMPILER}
     )
+    unset(_ARROW_C_COMPILER)
+    unset(_ARROW_CXX_COMPILER)
 
     # Parquet only needs Thrift serialization, so disable its unused SSL transports
     # with WITH_OPENSSL=OFF in each Arrow configuration below.
