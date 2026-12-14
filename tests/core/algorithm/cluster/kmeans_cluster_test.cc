@@ -262,8 +262,8 @@ TEST(KmeansCluster, BatchCosinePreservesSumAcrossCalls) {
   auto threads = std::make_shared<SingleQueueIndexThreads>(2, false);
   const float x[] = {1, 0, 1}, nx[] = {-1, 0, 1}, y[] = {0, 1, 1};
   const float invalid[] = {std::numeric_limits<float>::infinity(), 0, 1};
-  // All four batches return x as their routing direction. After reset or a
-  // non-finite sum, the supplied seed represents follows() copies of x.
+  // All four batches return x. Resetting the worker preserves the caller's
+  // zero sum. Only a non-finite sum falls back to follows() copies of x.
   struct Case {
     const char *name;
     std::vector<const float *> first_batch;
@@ -273,7 +273,7 @@ TEST(KmeansCluster, BatchCosinePreservesSumAcrossCalls) {
   const Case cases[] = {
       {"partial cancellation", {x, nx, x}, false, 1.f},
       {"exact cancellation", {x, nx}, false, 0.f},
-      {"reset", {x, nx}, true, 2.f},
+      {"reset", {x, nx}, true, 0.f},
       {"non-finite", {x, invalid}, false, 2.f},
   };
   for (const auto &test : cases) {
@@ -348,6 +348,136 @@ TEST(KmeansCluster, BatchCosineTracksSurvivingAndReplacedCenters) {
   ASSERT_EQ(1u, cents.size());
   EXPECT_EQ(4u, cents[0].follows());
   EXPECT_EQ(0, std::memcmp(cents[0].feature(), y, sizeof(y)));
+}
+
+class CosineBatchTest : public testing::Test {
+ protected:
+  using Centers = IndexCluster::CentroidList;
+  IndexMeta meta{IndexMeta::DT_FP32, 3};
+  IndexThreads::Pointer threads =
+      std::make_shared<SingleQueueIndexThreads>(1, false);
+  const float x[3]{1, 0, 1}, nx[3]{-1, 0, 1}, y[3]{0, 1, 1};
+  Centers centers{IndexCluster::Centroid(x, sizeof(x))};
+  IndexCluster::Pointer cluster =
+      IndexFactory::CreateCluster("BatchKmeansCluster");
+
+  void SetUp() override {
+    meta.set_metric("Cosine", 0, Params());
+    ASSERT_NE(nullptr, cluster);
+    ASSERT_EQ(0, cluster->init(meta, Params()));
+  }
+
+  void train(Centers &cents, std::initializer_list<const float *> rows) {
+    auto features = std::make_shared<CompactIndexFeatures>(meta);
+    for (auto row : rows) features->emplace(row);
+    ASSERT_EQ(0, cluster->mount(features));
+    ASSERT_EQ(0, cluster->cluster(threads, cents));
+  }
+
+  void check(const IndexCluster::Centroid &cent, size_t count, float sx,
+             float sy) {
+    EXPECT_EQ(count, cent.follows());
+    const float norm = std::hypot(sx, sy);
+    const auto *v = static_cast<const float *>(cent.feature());
+    EXPECT_NEAR(sx / norm, v[0], 1e-6f);
+    EXPECT_NEAR(sy / norm, v[1], 1e-6f);
+    EXPECT_FLOAT_EQ(1.f, v[2]);
+  }
+};
+
+TEST_F(CosineBatchTest, KeepsIndependentHistoriesWithIdenticalDirections) {
+  auto other = centers;
+  train(centers, {x, x, x});
+  train(other, {x, nx, x});
+  auto copy = other;
+  train(centers, {y});
+  train(other, {y});
+  train(copy, {nx, y});
+  check(centers[0], 4, 3, 1);
+  check(other[0], 4, 1, 1);
+  check(copy[0], 5, 0, 1);
+}
+
+TEST_F(CosineBatchTest, ReorderingAndZeroIterationsPreserveThePrior) {
+  centers.emplace_back(nx, sizeof(nx));
+  const float a[] = {0.6f, 0.8f, 1}, b[] = {0.6f, -0.8f, 1};
+  train(centers, {a, b, nx});
+  ASSERT_EQ(2u, centers.size());
+  std::swap(centers[0], centers[1]);
+  Params params;
+  params.set(KMEANS_CLUSTER_MAX_ITERATIONS, 0u);
+  ASSERT_EQ(0, cluster->update(params));
+  train(centers, {x});
+  ASSERT_EQ(2u, centers[1].follows());
+  params.set(KMEANS_CLUSTER_MAX_ITERATIONS, 2u);
+  ASSERT_EQ(0, cluster->update(params));
+  train(centers, {a});
+  check(centers[1], 3, 1.8f, 0.8f);
+}
+
+TEST_F(CosineBatchTest, StratifiedTrainingRestoresBothLevels) {
+  cluster = IndexFactory::CreateCluster("StratifiedCluster");
+  ASSERT_NE(nullptr, cluster);
+  Params params;
+  params.set(STRATIFIED_CLUSTER_FIRST_CLASS, "BatchKmeansCluster");
+  params.set(STRATIFIED_CLUSTER_SECOND_CLASS, "BatchKmeansCluster");
+  params.set(STRATIFIED_CLUSTER_FIRST_COUNT, 1u);
+  params.set(STRATIFIED_CLUSTER_SECOND_COUNT, 1u);
+  ASSERT_EQ(0, cluster->init(meta, params));
+  train(centers, {x, nx, x});
+  IndexBundle::Pointer bundle;
+  ASSERT_EQ(0, IndexCluster::Serialize(meta, centers, &bundle));
+  Centers restored;
+  ASSERT_EQ(0, IndexCluster::Deserialize(meta, bundle, &restored));
+  train(restored, {y});
+  ASSERT_EQ(1u, restored.size());
+  ASSERT_EQ(1u, restored[0].subitems().size());
+  check(restored[0], 4, 1, 1);
+  check(restored[0].subitems()[0], 4, 1, 1);
+}
+
+TEST_F(CosineBatchTest, LoadsOldSeedsAndDistinguishesAnExactZeroSum) {
+  train(centers, {x, nx});
+  IndexBundle::Pointer bundle;
+  ASSERT_EQ(0, IndexCluster::Serialize(meta, centers, &bundle));
+  Centers restored;
+  ASSERT_EQ(0, IndexCluster::Deserialize(meta, bundle, &restored));
+  train(restored, {y});
+  check(restored[0], 3, 0, 1);
+
+  auto legacy = std::make_shared<TrivialIndexBundle>();
+  for (const char *key :
+       {"IndexCluster.Centroids.Indexes", "IndexCluster.Centroids.Features"}) {
+    legacy->set(key, bundle->get(key));
+  }
+  ASSERT_EQ(0, IndexCluster::Deserialize(meta, legacy, &restored));
+  train(restored, {y});
+  check(restored[0], 3, 2, 1);
+  legacy->set("IndexCluster.Centroids.CosineSums", x, sizeof(x));
+  EXPECT_NE(0, IndexCluster::Deserialize(meta, legacy, &restored));
+}
+
+TEST_F(CosineBatchTest, SerializesOnlyCentersWithBatchHistory) {
+  IndexBundle::Pointer bundle;
+  ASSERT_EQ(0, IndexCluster::Serialize(meta, centers, &bundle));
+  EXPECT_EQ(2u, bundle->count());
+  auto mixed = centers;
+  train(centers, {x, nx, x});
+  mixed.push_back(centers[0]);
+  mixed.emplace_back(nx, sizeof(nx));
+  ASSERT_EQ(0, IndexCluster::Serialize(meta, mixed, &bundle));
+  ASSERT_EQ(3u, bundle->count());
+  Centers restored;
+  ASSERT_EQ(0, IndexCluster::Deserialize(meta, bundle, &restored));
+  ASSERT_EQ(3u, restored.size());
+  EXPECT_TRUE(restored[0].cosine_sum().empty());
+  EXPECT_EQ((std::vector<double>{1, 0}), restored[1].cosine_sum());
+  EXPECT_TRUE(restored[2].cosine_sum().empty());
+  restored[1].set_follows(1);
+  EXPECT_TRUE(restored[1].cosine_sum().empty());
+  centers[0].mutable_buffer()->assign(reinterpret_cast<const char *>(y),
+                                      sizeof(y));
+  EXPECT_TRUE(centers[0].cosine_sum().empty());
 }
 
 TEST(KmeansCluster, NormalizesBeforeRoundingToHalf) {

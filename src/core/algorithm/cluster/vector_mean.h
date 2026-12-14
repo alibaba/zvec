@@ -180,6 +180,9 @@ class NumericalVectorMean : public VectorMean {
   //! Constructor
   NumericalVectorMean(size_t dim) : count_(0), accums_(dim) {}
 
+  NumericalVectorMean(const std::vector<double> &sums, size_t cnt)
+      : count_(cnt), accums_(sums) {}
+
   //! Constructor
   NumericalVectorMean(const T *means, size_t dim, size_t cnt)
       : count_(cnt), accums_(dim) {
@@ -264,8 +267,9 @@ class NumericalVectorMean : public VectorMean {
   }
 
   //! Preserve the accumulator precision until the direction is normalized.
-  const std::vector<double> &sums() const {
-    return accums_;
+  std::vector<double> take_sums() {
+    count_ = 0;
+    return std::move(accums_);
   }
 
  protected:

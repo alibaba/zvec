@@ -14,23 +14,10 @@
 #pragma once
 
 #include <zvec/core/framework/index_factory.h>
+#include "framework/cosine_layout.h"
 #include "turbo/quantizer/quantizer.h"
 
 namespace zvec::core {
-
-// Legacy Cosine counts the trailing float in dimension(). Turbo records the
-// same bytes separately. A zero result denotes an invalid or empty layout.
-inline size_t CosineCoordinateCount(const IndexMeta &meta) {
-  const auto type = meta.data_type();
-  if ((type != IndexMeta::DT_FP32 && type != IndexMeta::DT_FP16) ||
-      meta.unit_size() != IndexMeta::UnitSizeof(type)) {
-    return 0;
-  }
-  if (meta.extra_meta_size() == sizeof(float)) return meta.dimension();
-  if (meta.extra_meta_size() != 0) return 0;
-  const size_t tail = sizeof(float) / meta.unit_size();
-  return meta.dimension() > tail ? meta.dimension() - tail : 0;
-}
 
 // Create an independent quantizer for distances over existing training/centroid
 // records. These vectors are already converted: do not quantize them again or

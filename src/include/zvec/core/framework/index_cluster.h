@@ -48,31 +48,10 @@ struct IndexCluster : public IndexModule {
           similars_(),
           subitems_() {}
 
-    //! Constructor
-    Centroid(const Centroid &rhs)
-
-        = default;
-
-    //! Constructor
-    Centroid(Centroid &&rhs)
-        : buffer_(std::move(rhs.buffer_)),
-          score_(rhs.score_),
-          follows_(rhs.follows_),
-          similars_(std::move(rhs.similars_)),
-          subitems_(std::move(rhs.subitems_)) {}
-
-    //! Assignment
+    Centroid(const Centroid &) = default;
+    Centroid(Centroid &&) = default;
     Centroid &operator=(const Centroid &rhs) = default;
-
-    //! Assignment
-    Centroid &operator=(Centroid &&rhs) {
-      buffer_ = std::move(rhs.buffer_);
-      score_ = rhs.score_;
-      follows_ = rhs.follows_;
-      similars_ = std::move(rhs.similars_);
-      subitems_ = std::move(rhs.subitems_);
-      return *this;
-    }
+    Centroid &operator=(Centroid &&) = default;
 
     //! Less than
     bool operator<(const Centroid &rhs) const {
@@ -94,18 +73,21 @@ struct IndexCluster : public IndexModule {
 
     //! Set feature of centroid
     void set_feature(const void *feat, size_t bytes) {
+      cosine_sum_.clear();
       buffer_.assign(std::string(reinterpret_cast<const char *>(feat), bytes));
     }
 
     //! Set feature of centroid
     template <typename T>
     void set_feature(const ailego::NumericalVector<T> &feat) {
+      cosine_sum_.clear();
       buffer_.assign(feat);
     }
 
     //! Set feature of centroid
     template <typename T>
     void set_feature(ailego::NumericalVector<T> &&feat) {
+      cosine_sum_.clear();
       buffer_.assign(std::forward<ailego::NumericalVector<T>>(feat));
     }
 
@@ -116,7 +98,18 @@ struct IndexCluster : public IndexModule {
 
     //! Set follows of centroid
     void set_follows(size_t count) {
+      if (follows_ != count) cosine_sum_.clear();
       follows_ = count;
+    }
+
+    // Only batch Cosine training needs the unnormalized sum. An empty
+    // vector denotes a seed without history, distinct from a zero sum.
+    const std::vector<double> &cosine_sum() const {
+      return cosine_sum_;
+    }
+
+    void set_cosine_sum(std::vector<double> sum) {
+      cosine_sum_ = std::move(sum);
     }
 
     //! Set similars of centroid
@@ -141,6 +134,7 @@ struct IndexCluster : public IndexModule {
 
     //! Retrieve feature buffer
     std::string *mutable_buffer() {
+      cosine_sum_.clear();
       return &buffer_;
     }
 
@@ -152,6 +146,7 @@ struct IndexCluster : public IndexModule {
     //! Retrieve feature vector
     template <typename T>
     ailego::NumericalVector<T> *mutable_vector() {
+      cosine_sum_.clear();
       return static_cast<ailego::NumericalVector<T> *>(&buffer_);
     }
 
@@ -217,6 +212,7 @@ struct IndexCluster : public IndexModule {
     size_t follows_;
     std::vector<const void *> similars_;
     std::vector<Centroid> subitems_;
+    std::vector<double> cosine_sum_;
   };
 
   //! Index Cluster Centroid List
