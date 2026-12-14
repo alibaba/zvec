@@ -5,9 +5,10 @@ name: Main Cache Warmup (Build Only)
 # contending with daytime PRs for the 5-job macOS concurrency cap.
 on:
   schedule:
-    # Daily at 03:00 CST (19:00 UTC) so caches stay well within GitHub's 7-day
-    # unused-cache eviction TTL and pick up recent merges to `main`.
-    - cron: '0 19 * * *'
+    # Twice weekly (Mon & Thu 03:00 CST / Sun & Wed 19:00 UTC) so caches stay
+    # well within GitHub's 7-day unused-cache TTL while keeping weekly cache
+    # writes well below the 10 GB repository quota.
+    - cron: '0 19 * * 0,3'
   push:
     branches: [ "main" ]
     paths:

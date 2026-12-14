@@ -65,18 +65,7 @@ jobs:
 
       - name: Install ccache (macOS prebuilt)
         if: runner.os == 'macOS'
-        run: |
-          if ! command -v ccache >/dev/null 2>&1; then
-            CCACHE_VER="4.14.4"
-            curl -fsSL "https://github.com/ccache/ccache/releases/download/v${CCACHE_VER}/ccache-${CCACHE_VER}-darwin.tar.gz" \
-              -o "$RUNNER_TEMP/ccache.tar.gz"
-            tar -xzf "$RUNNER_TEMP/ccache.tar.gz" -C "$RUNNER_TEMP"
-            mkdir -p "$RUNNER_TEMP/ccache-bin"
-            cp "$RUNNER_TEMP/ccache-${CCACHE_VER}-darwin/ccache" "$RUNNER_TEMP/ccache-bin/ccache"
-            chmod +x "$RUNNER_TEMP/ccache-bin/ccache"
-            echo "$RUNNER_TEMP/ccache-bin" >> "$GITHUB_PATH"
-          fi
-        shell: bash
+        uses: ./.github/actions/install-macos-ccache
 
       - name: Setup ccache (macOS)
         if: runner.os == 'macOS'

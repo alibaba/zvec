@@ -61,18 +61,7 @@ jobs:
           key: arrow-v1-ios-${{ matrix.platform }}-${{ matrix.arch }}-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
 
       - name: Install ccache (macOS prebuilt)
-        run: |
-          if ! command -v ccache >/dev/null 2>&1; then
-            CCACHE_VER="4.14.4"
-            curl -fsSL "https://github.com/ccache/ccache/releases/download/v${CCACHE_VER}/ccache-${CCACHE_VER}-darwin.tar.gz" \
-              -o "$RUNNER_TEMP/ccache.tar.gz"
-            tar -xzf "$RUNNER_TEMP/ccache.tar.gz" -C "$RUNNER_TEMP"
-            mkdir -p "$RUNNER_TEMP/ccache-bin"
-            cp "$RUNNER_TEMP/ccache-${CCACHE_VER}-darwin/ccache" "$RUNNER_TEMP/ccache-bin/ccache"
-            chmod +x "$RUNNER_TEMP/ccache-bin/ccache"
-            echo "$RUNNER_TEMP/ccache-bin" >> "$GITHUB_PATH"
-          fi
-        shell: bash
+        uses: ./.github/actions/install-macos-ccache
 
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@v1.2
@@ -119,6 +108,7 @@ jobs:
           cmake --build build_ios_${{ matrix.platform }} --parallel $NPROC
 
       - name: Build public static C++ examples
+        if: ${{ !inputs.build_only }}
         run: |
           NPROC=$(sysctl -n hw.ncpu)
           BUILD_DIR=build_ios_${{ matrix.platform }}
@@ -199,18 +189,24 @@ jobs:
           # parallel with isolated per-test TMPDIR/HOME (matching
           # tests/ios_test_sandbox.cc), avoiding per-app FrontBoard install/launch
           # overhead while keeping all strict test summary assertions intact.
-          python3 - "$DEVICE_ID" "$BUILD_DIR" "$RUNNER_TEMP" "$NPROC" <<'PY'
+          python3 - "$DEVICE_ID" "$BUILD_DIR" "$RUNNER_TEMP" "$NPROC" "$GITHUB_WORKSPACE" <<'PY'
           import concurrent.futures
           import glob
           import os
-          import pathlib
-          import re
           import shutil
           import subprocess
           import sys
           import time
 
-          device_id, build_dir, runner_temp, nproc_str = sys.argv[1:]
+          device_id, build_dir, runner_temp, nproc_str, workspace = sys.argv[1:]
+          sys.path.insert(0, os.path.join(workspace, ".github", "scripts"))
+          from mobile_test_summary import (
+              REQUIRED_DISKANN_COUNTS,
+              has_complete_summary,
+              has_gtest_failures,
+              verify_test_summary,
+          )
+
           workers = max(1, int(nproc_str))
 
           app_paths = sorted(glob.glob(os.path.join(build_dir, "bin", "*_test.app")))
@@ -236,24 +232,26 @@ jobs:
               "flat_sparse_searcher_test": 35,
               "crc32c_test": 30,
           }
-          app_paths.sort(
+          # Suites with tight wall-clock deadline assertions run serially after
+          # the parallel batch so CPU contention never causes spurious failures
+          # without retrying or masking real test failures.
+          serial_only = {"vector_page_table_test"}
+
+          parallel_apps = []
+          serial_apps = []
+          for p in app_paths:
+              name = os.path.basename(p).removesuffix(".app")
+              if name in serial_only:
+                  serial_apps.append(p)
+              else:
+                  parallel_apps.append(p)
+
+          parallel_apps.sort(
               key=lambda p: (
                   -slow_priority.get(os.path.basename(p).removesuffix(".app"), 0),
                   os.path.basename(p),
               )
           )
-
-          expected_counts = {
-              "diskann_mobile_compat_test": 10,
-              "diskann_mobile_collection_test": 4,
-          }
-          gtest_failed_re = re.compile(r"^\[  FAILED  \]", re.MULTILINE)
-          gtest_ran_re = re.compile(
-              r"^\[==========\]\s+[1-9][0-9]* tests?\s+from\s+[1-9][0-9]* test (suites?|cases?)\s+ran\.",
-              re.MULTILINE,
-          )
-          c_api_passed_re = re.compile(r"^Passed: [1-9][0-9]*\s*$", re.MULTILINE)
-          c_api_failed_re = re.compile(r"^Failed: 0\s*$", re.MULTILINE)
 
           work_root = os.path.join(runner_temp, "ios_sim_work")
           os.makedirs(work_root, exist_ok=True)
@@ -265,130 +263,111 @@ jobs:
               if not os.path.isfile(binary_path):
                   return (test_name, False, f"missing binary {binary_path}", "", 0.0)
 
-              work_dir = os.path.join(work_root, test_name)
-              shutil.rmtree(work_dir, ignore_errors=True)
-              os.makedirs(work_dir, exist_ok=True)
-
-              env = os.environ.copy()
-              env["SIMCTL_CHILD_GTEST_COLOR"] = "no"
-              env["SIMCTL_CHILD_TMPDIR"] = work_dir
-              env["SIMCTL_CHILD_HOME"] = work_dir
-
-              try:
-                  res = subprocess.run(
-                      ["xcrun", "simctl", "spawn", device_id, binary_path],
-                      env=env,
-                      stdout=subprocess.PIPE,
-                      stderr=subprocess.STDOUT,
-                      text=True,
-                      errors="replace",
-                      timeout=600,
-                  )
-                  output = res.stdout or ""
-                  rc = res.returncode
-              except subprocess.TimeoutExpired as exc:
-                  raw = exc.stdout or ""
-                  output = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
-                  output += "\nTest timed out after 600 seconds.\n"
-                  rc = 124
-              finally:
+              # Mirror the original simctl retry rule: retry only when the
+              # simulator returns exit 0 with no complete summary and no GTest
+              # failure marker (transient spawn output truncation). Never retry
+              # assertion failures, crashes, non-zero exits, or timeouts.
+              output = ""
+              rc = 0
+              for attempt in range(1, 4):
+                  work_dir = os.path.join(work_root, f"{test_name}_attempt_{attempt}")
                   shutil.rmtree(work_dir, ignore_errors=True)
+                  os.makedirs(work_dir, exist_ok=True)
+
+                  env = os.environ.copy()
+                  env["SIMCTL_CHILD_GTEST_COLOR"] = "no"
+                  env["SIMCTL_CHILD_TMPDIR"] = work_dir
+                  env["SIMCTL_CHILD_HOME"] = work_dir
+
+                  try:
+                      res = subprocess.run(
+                          ["xcrun", "simctl", "spawn", device_id, binary_path],
+                          env=env,
+                          stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT,
+                          text=True,
+                          errors="replace",
+                          timeout=600,
+                      )
+                      output = res.stdout or ""
+                      rc = res.returncode
+                  except subprocess.TimeoutExpired as exc:
+                      raw = exc.stdout or ""
+                      output = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+                      output += "\nTest timed out after 600 seconds.\n"
+                      rc = 124
+                  finally:
+                      shutil.rmtree(work_dir, ignore_errors=True)
+
+                  if (
+                      rc == 0
+                      and not has_complete_summary(test_name, output)
+                      and not has_gtest_failures(output)
+                      and attempt < 3
+                  ):
+                      print(
+                          f"::warning::Attempt {attempt}/3: {test_name} exited 0 "
+                          "without a complete test summary; retrying in 3s...",
+                          flush=True,
+                      )
+                      if output.strip():
+                          print(f"::group::Attempt {attempt}/3 output for {test_name}", flush=True)
+                          print(output, flush=True)
+                          print("::endgroup::", flush=True)
+                      time.sleep(3)
+                      continue
+                  break
 
               elapsed = time.monotonic() - t0
-              exp = expected_counts.get(test_name)
-              ok = True
-              reason = ""
               if rc == 124:
-                  ok, reason = False, "timed out after 600 seconds"
-              elif rc != 0:
-                  ok, reason = False, f"exited {rc}"
-              elif gtest_failed_re.search(output):
-                  ok, reason = False, "has failing tests"
-              elif exp is not None and not re.search(
-                  rf"^\[  PASSED  \]\s+{exp} tests?\.\s*$", output, re.MULTILINE
-              ):
-                  ok, reason = False, f"did not report required {exp}/{exp} passing tests"
-              elif exp is not None and not re.search(
-                  rf"^\[==========\]\s+{exp} tests?\s+from\s+[1-9][0-9]* test (suites?|cases?)\s+ran\.",
-                  output,
-                  re.MULTILINE,
-              ):
-                  ok, reason = False, f"did not run exactly {exp} tests"
-              elif exp is not None:
-                  pass
-              elif gtest_ran_re.search(output):
-                  pass
-              elif (
-                  test_name == "c_api_test"
-                  and c_api_passed_re.search(output)
-                  and c_api_failed_re.search(output)
-              ):
-                  pass
-              else:
-                  ok, reason = False, "produced no recognisable passing test summary"
+                  return (test_name, False, "timed out after 600 seconds", output, elapsed)
+              if rc != 0:
+                  return (test_name, False, f"exited {rc}", output, elapsed)
 
+              ok, reason = verify_test_summary(test_name, output)
               return (test_name, ok, reason, output, elapsed)
 
           total = len(app_paths)
-          print(f"Running {total} iOS simulator tests via simctl spawn (parallel={workers})...", flush=True)
-          passed = 0
-          failed_entries = []
-          diskann_compat_passed = False
-          diskann_collection_passed = False
-
-          with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-              future_to_app = {ex.submit(run_one, ap): ap for ap in app_paths}
-              completed = 0
-              for fut in concurrent.futures.as_completed(future_to_app):
-                  completed += 1
-                  ap = future_to_app[fut]
-                  test_name, ok, reason, output, elapsed = fut.result()
-                  if ok:
-                      passed += 1
-                      if test_name == "diskann_mobile_compat_test":
-                          diskann_compat_passed = True
-                      elif test_name == "diskann_mobile_collection_test":
-                          diskann_collection_passed = True
-                      print(f"  [{completed}/{total}] PASS {test_name} ({elapsed:.1f}s)", flush=True)
-                  else:
-                      failed_entries.append((ap, test_name, reason, output, elapsed))
-                      print(f"  [{completed}/{total}] FAIL {test_name} ({elapsed:.1f}s): {reason}", flush=True)
-
-          # Re-run a small number of failures serially once to rule out tight
-          # timing assertions failing under 3-way CPU contention.
+          print(
+              f"Running {total} iOS simulator tests via simctl spawn "
+              f"(parallel={workers}, serial_only={len(serial_apps)})...",
+              flush=True,
+          )
+          passed_tests = set()
           failed_tests = []
-          if 0 < len(failed_entries) <= 5:
-              print(f"\nRetrying {len(failed_entries)} failed test(s) serially...", flush=True)
-              for ap, orig_name, _, _, _ in failed_entries:
-                  test_name, ok, reason, output, elapsed = run_one(ap)
-                  if ok:
-                      passed += 1
-                      if test_name == "diskann_mobile_compat_test":
-                          diskann_compat_passed = True
-                      elif test_name == "diskann_mobile_collection_test":
-                          diskann_collection_passed = True
-                      print(f"::warning::{test_name} passed on serial retry ({elapsed:.1f}s)", flush=True)
-                  else:
-                      failed_tests.append(test_name)
-                      print(f"::group::FAIL (serial retry) {test_name} ({elapsed:.1f}s): {reason}", flush=True)
-                      print(output, flush=True)
-                      print("::endgroup::", flush=True)
-          else:
-              for _, test_name, reason, output, elapsed in failed_entries:
+          completed = 0
+
+          def record_result(result):
+              nonlocal completed
+              completed += 1
+              test_name, ok, reason, output, elapsed = result
+              if ok:
+                  passed_tests.add(test_name)
+                  print(f"  [{completed}/{total}] PASS {test_name} ({elapsed:.1f}s)", flush=True)
+              else:
                   failed_tests.append(test_name)
-                  print(f"::group::FAIL {test_name} ({elapsed:.1f}s): {reason}", flush=True)
+                  print(f"::group::FAIL [{completed}/{total}] {test_name} ({elapsed:.1f}s): {reason}", flush=True)
                   print(output, flush=True)
                   print("::endgroup::", flush=True)
 
-          print(f"Test summary: {passed}/{total} passed")
+          with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+              futures = [ex.submit(run_one, ap) for ap in parallel_apps]
+              for fut in concurrent.futures.as_completed(futures):
+                  record_result(fut.result())
+
+          for ap in serial_apps:
+              record_result(run_one(ap))
+
+          print(f"Test summary: {len(passed_tests)}/{total} passed")
           if failed_tests:
               print(f"::error::Failed tests: {' '.join(failed_tests)}")
               sys.exit(1)
-          if not diskann_compat_passed or not diskann_collection_passed:
-              print("::error::Required DiskAnn tests did not both complete successfully")
+          missing_required = [t for t in REQUIRED_DISKANN_COUNTS if t not in passed_tests]
+          if missing_required:
+              print(f"::error::Required DiskAnn tests did not complete successfully: {' '.join(missing_required)}")
               sys.exit(1)
-          if passed != total:
-              print(f"::error::Only {passed}/{total} iOS tests completed successfully")
+          if len(passed_tests) != total:
+              print(f"::error::Only {len(passed_tests)}/{total} iOS tests completed successfully")
               sys.exit(1)
           PY
 

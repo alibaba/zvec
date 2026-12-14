@@ -147,11 +147,17 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
           if [ "${{ matrix.abi }}" = "arm64-v8a" ]; then
-            echo "Building focused ARM64 index tests and public C++ examples..."
-            cmake --build "$BUILD_DIR" \
-              --target diskann_mobile_compat_test diskann_mobile_collection_test \
-                hnsw_rabitq_streamer_test ivf_rabitq_streamer_test zvec_cpp_examples \
-              --parallel
+            ARM64_TARGETS=(
+              diskann_mobile_compat_test
+              diskann_mobile_collection_test
+              hnsw_rabitq_streamer_test
+              ivf_rabitq_streamer_test
+            )
+            if [ "${{ inputs.build_only }}" != "true" ]; then
+              ARM64_TARGETS+=(zvec_cpp_examples)
+            fi
+            echo "Building focused ARM64 targets: ${ARM64_TARGETS[*]}..."
+            cmake --build "$BUILD_DIR" --target "${ARM64_TARGETS[@]}" --parallel
             exit 0
           fi
 
@@ -404,7 +410,7 @@ jobs:
 
           # Run tests concurrently across the 4-core KVM emulator, scheduling
           # the heaviest tests first and batching per-test ADB shell operations.
-          python3 - "$DEVICE_TEST_DIR" "$DEVICE_LIB_DIR" "${TEST_BINS[@]}" <<'PY'
+          python3 - "$GITHUB_WORKSPACE" "$DEVICE_TEST_DIR" "$DEVICE_LIB_DIR" "${TEST_BINS[@]}" <<'PY'
           import concurrent.futures
           import os
           import re
@@ -412,9 +418,13 @@ jobs:
           import sys
           import time
 
-          device_test_dir = sys.argv[1]
-          device_lib_dir = sys.argv[2]
-          test_bins = sys.argv[3:]
+          workspace = sys.argv[1]
+          device_test_dir = sys.argv[2]
+          device_lib_dir = sys.argv[3]
+          test_bins = sys.argv[4:]
+
+          sys.path.insert(0, os.path.join(workspace, ".github", "scripts"))
+          from mobile_test_summary import REQUIRED_DISKANN_COUNTS, verify_test_summary
 
           # Known slowest tests first to minimize parallel tail latency.
           slow_priority = {
@@ -438,23 +448,13 @@ jobs:
               key=lambda p: (-slow_priority.get(os.path.basename(p), 0), os.path.basename(p))
           )
 
-          expected_counts = {
-              "diskann_mobile_compat_test": 10,
-              "diskann_mobile_collection_test": 4,
-          }
-          gtest_failed_re = re.compile(r"^\[  FAILED  \]", re.MULTILINE)
-          gtest_ran_re = re.compile(
-              r"^\[==========\]\s+[1-9][0-9]* tests?\s+from\s+[1-9][0-9]* test (suites?|cases?)\s+ran\.",
-              re.MULTILINE,
-          )
-          c_api_passed_re = re.compile(r"^Passed: [1-9][0-9]*\s*$", re.MULTILINE)
-          c_api_failed_re = re.compile(r"^Failed: 0\s*$", re.MULTILINE)
           exit_code_re = re.compile(r"EXIT_CODE=([0-9]+)")
 
           def run_one(test_bin: str):
               t0 = time.monotonic()
               test_name = os.path.basename(test_bin)
               device_path = f"{device_test_dir}/{test_name}"
+              # Give each test its own working directory to avoid name collisions.
               work_dir = f"{device_test_dir}/workdir_{test_name}"
 
               push_proc = subprocess.run(
@@ -472,10 +472,15 @@ jobs:
                       time.monotonic() - t0,
                   )
 
+              # Link/copy helper binaries into working directory so crash_recovery
+              # tests (which fork+exec data_generator / collection_optimizer) can
+              # find them. Use `if` inside the loop so a missing optional helper
+              # never makes the loop exit non-zero and skip running the test.
+              # GTEST_COLOR=no keeps the required summary machine-readable.
               shell_cmd = (
                   f"mkdir -p {work_dir} && "
                   f"for h in {device_test_dir}/data_generator {device_test_dir}/collection_optimizer; do "
-                  f"[ -f \"$h\" ] && (ln -sf \"$h\" {work_dir}/ || cp \"$h\" {work_dir}/); done && "
+                  f"if [ -f \"$h\" ]; then ln -sf \"$h\" {work_dir}/ || cp \"$h\" {work_dir}/; fi; done && "
                   f"chmod 755 {device_path} && "
                   f"(cd {work_dir} && GTEST_COLOR=no LD_LIBRARY_PATH={device_lib_dir} {device_path} 2>&1); "
                   f"rc=$?; rm -rf {device_path} {work_dir} 2>/dev/null || true; echo EXIT_CODE=$rc"
@@ -512,9 +517,6 @@ jobs:
                   line for line in output.splitlines() if "EXIT_CODE=" not in line
               )
 
-              exp = expected_counts.get(test_name)
-              passed = True
-              reason = ""
               if timed_out or adb_exit in (124, 137):
                   passed, reason = False, "timed out after 600 seconds"
               elif adb_exit != 0:
@@ -523,40 +525,16 @@ jobs:
                   passed, reason = False, "missing device exit code"
               elif exit_code != 0:
                   passed, reason = False, f"exit={exit_code}"
-              elif gtest_failed_re.search(clean_output):
-                  passed, reason = False, "GTest reported failures"
-              elif exp is not None and not re.search(
-                  rf"^\[  PASSED  \]\s+{exp} tests?\.\s*$", clean_output, re.MULTILINE
-              ):
-                  passed, reason = False, f"required {exp}/{exp} summary not found"
-              elif exp is not None and not re.search(
-                  rf"^\[==========\]\s+{exp} tests?\s+from\s+[1-9][0-9]* test (suites?|cases?)\s+ran\.",
-                  clean_output,
-                  re.MULTILINE,
-              ):
-                  passed, reason = False, f"expected exactly {exp} executed tests"
-              elif exp is not None:
-                  pass
-              elif gtest_ran_re.search(clean_output):
-                  pass
-              elif (
-                  test_name == "c_api_test"
-                  and c_api_passed_re.search(clean_output)
-                  and c_api_failed_re.search(clean_output)
-              ):
-                  pass
               else:
-                  passed, reason = False, "no recognisable non-empty passing test summary"
+                  passed, reason = verify_test_summary(test_name, clean_output)
 
               return (test_name, passed, reason, clean_output, elapsed)
 
           total = len(test_bins)
           workers = 4
           print(f"Running {total} unit tests on emulator (parallel={workers})...", flush=True)
-          passed_count = 0
+          passed_tests = set()
           failed_names = []
-          diskann_compat_passed = False
-          diskann_collection_passed = False
 
           with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
               futures = [ex.submit(run_one, tb) for tb in test_bins]
@@ -565,11 +543,7 @@ jobs:
                   completed += 1
                   test_name, ok, reason, out, elapsed = fut.result()
                   if ok:
-                      passed_count += 1
-                      if test_name == "diskann_mobile_compat_test":
-                          diskann_compat_passed = True
-                      elif test_name == "diskann_mobile_collection_test":
-                          diskann_collection_passed = True
+                      passed_tests.add(test_name)
                       print(f"  [{completed}/{total}] PASS {test_name} ({elapsed:.1f}s)", flush=True)
                   else:
                       failed_names.append(test_name)
@@ -582,7 +556,7 @@ jobs:
           print(" Test Summary")
           print("=" * 60)
           print(f"  Total  : {total}")
-          print(f"  Passed : {passed_count}")
+          print(f"  Passed : {len(passed_tests)}")
           print(f"  Failed : {len(failed_names)}")
           if failed_names:
               print("\n  Failed tests:")
@@ -590,11 +564,12 @@ jobs:
                   print(f"    - {name}")
           print("=" * 60)
 
-          if not diskann_compat_passed or not diskann_collection_passed:
-              print("Required DiskAnn tests did not both complete successfully")
+          missing_required = [t for t in REQUIRED_DISKANN_COUNTS if t not in passed_tests]
+          if missing_required:
+              print(f"Required DiskAnn tests did not complete successfully: {' '.join(missing_required)}")
               sys.exit(1)
-          if passed_count != total or failed_names:
-              print(f"Only {passed_count}/{total} Android tests completed successfully")
+          if len(passed_tests) != total or failed_names:
+              print(f"Only {len(passed_tests)}/{total} Android tests completed successfully")
               sys.exit(1)
           print("All tests passed!")
           PY
@@ -631,7 +606,7 @@ jobs:
           done
 
       - name: 'Step 3: Verify arm64-v8a artifacts'
-        if: matrix.abi == 'arm64-v8a'
+        if: matrix.abi == 'arm64-v8a' && !inputs.build_only
         shell: bash
         env:
           BUILD_DIR: build_android_${{ matrix.abi }}
