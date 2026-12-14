@@ -16,6 +16,7 @@
 #include <limits>
 #include <ailego/pattern/defer.h>
 #include <ailego/utility/memory_helper.h>
+#include "utility/streamer_key_mode.h"
 #include "vamana_algorithm.h"
 #include "vamana_context.h"
 #include "vamana_dist_calculator.h"
@@ -34,7 +35,9 @@ VamanaStreamer::~VamanaStreamer() {
 
 int VamanaStreamer::init(const IndexMeta &imeta, const ailego::Params &params) {
   meta_ = imeta;
-  meta_.set_streamer("VamanaStreamer", VamanaEntity::kRevision, params);
+  use_id_map_ =
+      SetStreamerKeyMode(&meta_, "VamanaStreamer", VamanaEntity::kRevision,
+                         params, PARAM_VAMANA_STREAMER_USE_ID_MAP);
 
   params.get(PARAM_VAMANA_STREAMER_MAX_INDEX_SIZE, &max_index_size_);
   params.get(PARAM_VAMANA_STREAMER_MAX_DEGREE, &max_degree_);
@@ -51,7 +54,6 @@ int VamanaStreamer::init(const IndexMeta &imeta, const ailego::Params &params) {
   params.get(PARAM_VAMANA_STREAMER_GET_VECTOR_ENABLE, &get_vector_enabled_);
   params.get(PARAM_VAMANA_STREAMER_FORCE_PADDING_RESULT_ENABLE,
              &force_padding_topk_enabled_);
-  params.get(PARAM_VAMANA_STREAMER_USE_ID_MAP, &use_id_map_);
   params.get(PARAM_VAMANA_STREAMER_DOCS_HARD_LIMIT, &docs_hard_limit_);
   params.get(PARAM_VAMANA_STREAMER_SATURATE_GRAPH, &saturate_graph_);
   params.get(PARAM_VAMANA_STREAMER_USE_CONTIGUOUS_MEMORY,
@@ -124,7 +126,8 @@ int VamanaStreamer::init(const IndexMeta &imeta, const ailego::Params &params) {
 
 int VamanaStreamer::cleanup() {
   if (state_ == STATE_OPENED) {
-    this->close();
+    const int ret = this->close();
+    if (ret != 0) return ret;
   }
 
   LOG_INFO("VamanaStreamer cleanup");
@@ -188,6 +191,13 @@ int VamanaStreamer::open(IndexStorage::Pointer stg) {
     return IndexError_NoReady;
   }
 
+  IndexMeta index_meta;
+  bool new_index;
+  const int meta_error =
+      ReadStreamerMeta(stg.get(), PARAM_VAMANA_STREAMER_USE_ID_MAP, use_id_map_,
+                       &index_meta, &new_index);
+  if (meta_error != 0) return meta_error;
+
   // Create entity based on storage type
   switch (stg->memory_block_type()) {
     case IndexStorage::MemoryBlock::MBT_BUFFERPOOL: {
@@ -226,19 +236,13 @@ int VamanaStreamer::open(IndexStorage::Pointer stg) {
   }
 
   // Handle IndexMeta
-  IndexMeta index_meta;
-  ret = entity_->get_index_meta(&index_meta);
-  if (ret == IndexError_NoExist) {
+  if (new_index) {
     ret = entity_->set_index_meta(meta_);
     if (ret != 0) {
       LOG_ERROR("Failed to set index meta: %s", IndexError::What(ret));
       cleanup_on_error();
       return ret;
     }
-  } else if (ret != 0) {
-    LOG_ERROR("Failed to get index meta: %s", IndexError::What(ret));
-    cleanup_on_error();
-    return ret;
   } else {
     if (index_meta.dimension() != meta_.dimension() ||
         index_meta.element_size() != meta_.element_size() ||
@@ -351,7 +355,6 @@ int VamanaStreamer::open(IndexStorage::Pointer stg) {
 int VamanaStreamer::close() {
   LOG_INFO("VamanaStreamer close");
 
-  stats_.clear();
   meta_.set_metric(metric_->name(), 0, metric_->params());
   if (entity_->dirty()) {
     int ret = entity_->set_index_meta(meta_);
@@ -359,6 +362,7 @@ int VamanaStreamer::close() {
   }
   int ret = entity_->close();
   if (ret != 0) return ret;
+  stats_.clear();
   state_ = STATE_INITED;
   return 0;
 }
@@ -540,6 +544,10 @@ IndexStreamer::Context::Pointer VamanaStreamer::create_context() const {
 IndexProvider::Pointer VamanaStreamer::create_provider() const {
   std::lock_guard<std::mutex> lock(mutex_);
   LOG_DEBUG("VamanaStreamer create provider");
+  if (ailego_unlikely(state_ != STATE_OPENED || !entity_)) {
+    LOG_ERROR("Open VamanaStreamer first before creating a provider");
+    return nullptr;
+  }
 
   // Providers must observe writes to existing slots after the search
   // contexts leave their contiguous snapshot.
@@ -588,10 +596,7 @@ int VamanaStreamer::update_context(VamanaContext *ctx) const {
 int VamanaStreamer::add_impl(uint64_t pkey, const void *query,
                              const IndexQueryMeta &qmeta,
                              Context::Pointer &context) {
-  if (!use_id_map_) {
-    if (pkey >= UINT32_MAX) return IndexError_InvalidArgument;
-    return add_with_id_impl(static_cast<uint32_t>(pkey), query, qmeta, context);
-  }
+  if (!use_id_map_) return IndexError_Unsupported;
   if (pkey == kInvalidKey) return IndexError_InvalidArgument;
 
   int ret = check_params(query, qmeta);
@@ -661,6 +666,7 @@ int VamanaStreamer::add_impl(uint64_t pkey, const void *query,
 int VamanaStreamer::add_with_id_impl(uint32_t id, const void *query,
                                      const IndexQueryMeta &qmeta,
                                      Context::Pointer &context) {
+  if (use_id_map_) return IndexError_Unsupported;
   if (id == kInvalidNodeId) return IndexError_InvalidArgument;
   int ret = check_params(query, qmeta);
   if (ailego_unlikely(ret != 0)) return ret;

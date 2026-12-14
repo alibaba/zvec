@@ -19,7 +19,6 @@
 #include <rabitqlib/utils/space.hpp>
 #include "utility/document_slot_mapping.h"
 #include "utility/legacy_read_buffer.h"
-#include "utility/physical_slot_mapping.h"
 #include "zvec/core/framework/index_document.h"
 #include "zvec/core/framework/index_filter.h"
 #include "zvec/core/framework/index_storage.h"
@@ -41,7 +40,8 @@ class IvfRabitqEntity {
   ~IvfRabitqEntity() = default;
 
   //! Load entity data from storage
-  int load(IndexStorage::Pointer storage, bool document_ids = false);
+  int load(IndexStorage::Pointer storage, bool document_ids = false,
+           bool *has_out_of_range_keys = nullptr);
 
   //! Scan one cluster and insert qualifying candidates into heap.
   //! Uses 1-bit lower bound to prune before expensive extra-bit boosting.
@@ -108,14 +108,11 @@ class IvfRabitqEntity {
   int key_to_id(uint64_t key, uint32_t *id) const;
   //! Addressable slots, including NULL gaps.
   size_t slot_count() const {
-    if (physical_slots_) return physical_slots_->data_size() / sizeof(uint32_t);
     return legacy_slot_count_ ? legacy_slot_count_ : mapping_count();
   }
   int slot_to_id(size_t slot, uint32_t *id,
                  LegacyDocumentSlotCursor &cursor) const {
     if (slot >= slot_count()) return IndexError_OutOfRange;
-    if (physical_slots_)
-      return ReadPhysicalVectorSlot(*physical_slots_, slot, id);
     if (!legacy_slot_count_) return read_mapping(slot, id);
     return cursor.read(
         slot, live_vector_count(),
@@ -151,7 +148,6 @@ class IvfRabitqEntity {
   IndexStorage::MemoryBlock ex_data_block_;
   IndexStorage::MemoryBlock keys_block_;
   IndexStorage::Segment::Pointer mapping_;
-  IndexStorage::Segment::Pointer physical_slots_;
   size_t legacy_slot_count_{0};
   size_t deleted_count_{0};
 
@@ -186,7 +182,8 @@ class IvfRabitqEntity {
 
   int validate_cluster_metas() const;
 
-  int load_key_order_mapping(IndexStorage::Pointer storage, bool document_ids);
+  int load_key_order_mapping(IndexStorage::Pointer storage, bool document_ids,
+                             bool *has_out_of_range_keys);
   size_t mapping_count() const {
     return mapping_ ? mapping_->data_size() / sizeof(uint32_t)
                     : total_vector_count();

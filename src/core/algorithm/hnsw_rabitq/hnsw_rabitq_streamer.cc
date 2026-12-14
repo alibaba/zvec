@@ -19,6 +19,7 @@
 #include <ailego/utility/memory_helper.h>
 #include <zvec/core/interface/constants.h>
 #include "algorithm/hnsw_rabitq/rabitq_reformer.h"
+#include "utility/streamer_key_mode.h"
 #include "zvec/ailego/container/params.h"
 #include "zvec/ailego/logger/logger.h"
 #include "hnsw_rabitq_algorithm.h"
@@ -48,7 +49,9 @@ HnswRabitqStreamer::~HnswRabitqStreamer() {
 int HnswRabitqStreamer::init(const IndexMeta &imeta,
                              const ailego::Params &params) {
   meta_ = imeta;
-  meta_.set_streamer("HnswRabitqStreamer", HnswRabitqEntity::kRevision, params);
+  use_id_map_ = SetStreamerKeyMode(&meta_, "HnswRabitqStreamer",
+                                   HnswRabitqEntity::kRevision, params,
+                                   PARAM_HNSW_RABITQ_STREAMER_USE_ID_MAP);
 
   params.get(PARAM_HNSW_RABITQ_STREAMER_MAX_INDEX_SIZE, &max_index_size_);
 
@@ -84,7 +87,6 @@ int HnswRabitqStreamer::init(const IndexMeta &imeta,
   params.get(PARAM_HNSW_RABITQ_STREAMER_MIN_NEIGHBOR_COUNT, &min_neighbor_cnt_);
   params.get(PARAM_HNSW_RABITQ_STREAMER_FORCE_PADDING_RESULT_ENABLE,
              &force_padding_topk_enabled_);
-  params.get(PARAM_HNSW_RABITQ_STREAMER_USE_ID_MAP, &use_id_map_);
   entity_.set_use_key_info_map(use_id_map_);
 
   params.get(PARAM_HNSW_RABITQ_STREAMER_DOCS_SOFT_LIMIT, &docs_soft_limit_);
@@ -288,6 +290,13 @@ int HnswRabitqStreamer::open(IndexStorage::Pointer stg) {
     return IndexError_NoReady;
   }
 
+  IndexMeta index_meta;
+  bool new_index;
+  const int meta_error =
+      ReadStreamerMeta(stg.get(), PARAM_HNSW_RABITQ_STREAMER_USE_ID_MAP,
+                       use_id_map_, &index_meta, &new_index);
+  if (meta_error != 0) return meta_error;
+
   // try to load reformer
   if (reformer_ == nullptr) {
     reformer_ = std::make_shared<RabitqReformer>();
@@ -329,18 +338,13 @@ int HnswRabitqStreamer::open(IndexStorage::Pointer stg) {
     return IndexError_Mismatch;
   }
 
-  IndexMeta index_meta;
-  ret = entity_.get_index_meta(&index_meta);
-  if (ret == IndexError_NoExist) {
+  if (new_index) {
     // Set IndexMeta for the new index
     ret = entity_.set_index_meta(meta_);
     if (ret != 0) {
       LOG_ERROR("Failed to set index meta for %s", IndexError::What(ret));
       return ret;
     }
-  } else if (ret != 0) {
-    LOG_ERROR("Failed to get index meta for %s", IndexError::What(ret));
-    return ret;
   } else {
     if (index_meta.dimension() != meta_.dimension() ||
         index_meta.element_size() != meta_.element_size() ||
@@ -507,6 +511,10 @@ IndexStreamer::Context::Pointer HnswRabitqStreamer::create_context() const {
 
 IndexProvider::Pointer HnswRabitqStreamer::create_provider() const {
   LOG_DEBUG("HnswRabitqStreamer create provider");
+  if (ailego_unlikely(state_ != STATE_OPENED)) {
+    LOG_ERROR("Open HnswRabitqStreamer first before creating a provider");
+    return nullptr;
+  }
 
   auto entity = entity_.clone();
   if (ailego_unlikely(!entity)) {
@@ -535,6 +543,7 @@ int HnswRabitqStreamer::update_context(HnswRabitqContext *ctx) const {
 int HnswRabitqStreamer::add_with_id_impl(
     uint32_t id, const void *query, const IndexQueryMeta &qmeta,
     IndexStreamer::Context::Pointer &context) {
+  if (use_id_map_) return IndexError_Unsupported;
   if (id == kInvalidNodeId) return IndexError_InvalidArgument;
   if (!provider_) {
     LOG_ERROR("Provider is nullptr, cannot add vector");
@@ -623,10 +632,7 @@ int HnswRabitqStreamer::add_with_id_impl(
 int HnswRabitqStreamer::add_impl(uint64_t pkey, const void *query,
                                  const IndexQueryMeta &qmeta,
                                  IndexStreamer::Context::Pointer &context) {
-  if (!use_id_map_) {
-    if (pkey >= UINT32_MAX) return IndexError_InvalidArgument;
-    return add_with_id_impl(static_cast<uint32_t>(pkey), query, qmeta, context);
-  }
+  if (!use_id_map_) return IndexError_Unsupported;
   if (pkey == kInvalidKey) return IndexError_InvalidArgument;
 
   if (!provider_) {

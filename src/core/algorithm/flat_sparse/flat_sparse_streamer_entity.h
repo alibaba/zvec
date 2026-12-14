@@ -78,10 +78,6 @@ class FlatSparseStreamerEntity : public FlatSparseEntity {
   //! Clone entity
   FlatSparseStreamerEntity::Pointer clone() const;
 
-  int get_index_sparse_meta(IndexMeta *meta) const {
-    return IndexHelper::DeserializeFromStorage(storage_.get(), meta);
-  }
-
   int set_index_sparse_meta(const IndexMeta &meta) const {
     return IndexHelper::SerializeToStorage(meta, storage_.get());
   }

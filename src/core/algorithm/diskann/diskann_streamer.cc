@@ -15,11 +15,11 @@
 #include "diskann_streamer.h"
 #include <limits>
 #include <ailego/pattern/defer.h>
+#include "utility/document_slot_mapping.h"
 #include "diskann_context.h"
 #include "diskann_index_provider.h"
 #include "diskann_indexer.h"
 #include "diskann_params.h"
-#include "diskann_quantizer.h"
 
 namespace zvec {
 namespace core {
@@ -69,7 +69,7 @@ int DiskAnnStreamer::init(const IndexMeta &meta,
 
   // Commit only after every value has been validated. A failed re-init must
   // leave either the previous valid configuration or STATE_INIT untouched.
-  configured_meta_ = meta;
+  meta_ = meta;
   params_ = search_params;
   list_size_ = list_size;
   cache_nodes_num_ = cache_nodes_num;
@@ -95,7 +95,6 @@ int DiskAnnStreamer::cleanup() {
   LOG_INFO("Begin DiskAnnStreamer:cleanup");
 
   unload();
-  configured_meta_.clear();
   params_.clear();
   data_quantizer_.reset();
   list_size_ = 200;
@@ -142,25 +141,16 @@ int DiskAnnStreamer::open(IndexStorage::Pointer storage) {
     return ret;
   }
 
-#if !RABITQ_SUPPORTED
-  if (meta_.quantizer_name() == "RabitqQuantizer")
-    return IndexError_Unsupported;
-#endif
-  // Candidate codes are selected from disk. Full vectors must match the
-  // configured query and fetch layout, including any converter's reformer.
-  if (meta_.dimension() != configured_meta_.dimension() ||
-      meta_.data_type() != configured_meta_.data_type() ||
-      meta_.element_size() != configured_meta_.element_size() ||
-      meta_.metric_name() != configured_meta_.metric_name() ||
-      meta_.reformer_name() != configured_meta_.reformer_name()) {
-    return IndexError_Mismatch;
-  }
+  bool has_out_of_range_keys;
   ret = entity_.load(meta_, storage,
-                     params_.get_as_bool(PARAM_DISKANN_SEARCHER_DOCUMENT_IDS));
+                     params_.get_as_bool(PARAM_DISKANN_SEARCHER_DOCUMENT_IDS),
+                     &has_out_of_range_keys);
   if (ret != 0) {
     LOG_INFO("Searcher Entity Load Failed");
     return ret;
   }
+  if (has_out_of_range_keys)
+    meta_.mutable_attributes()->set(kExternalVectorKeys, true);
 
   // Construct the quantizer from the persisted meta buffer here; the entity
   // only owns the bytes and the indexer receives the ready-to-use quantizer.
@@ -172,7 +162,7 @@ int DiskAnnStreamer::open(IndexStorage::Pointer storage) {
     LOG_ERROR("Read quantizer meta buffer failed, ret=%d", ret);
     return ret;
   }
-  auto quantizer = DiskAnnQuantizer::create_quantizer_from_meta_buffer(
+  auto quantizer = DiskAnnUtil::create_quantizer_from_meta_buffer(
       quantizer_meta_buffer.bytes, meta_,
       static_cast<uint32_t>(entity_.pq_chunk_num()),
       entity_.legacy_pq_layout());

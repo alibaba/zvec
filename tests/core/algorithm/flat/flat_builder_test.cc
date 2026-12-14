@@ -25,6 +25,7 @@
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/container/vector.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "tests/core/algorithm/ivf/ivf_test_segment_storage.h"
 #include "tests/test_util.h"
 
 #if defined(__GNUC__) || defined(__GNUG__)
@@ -123,6 +124,13 @@ TEST_F(FlatBuilderTest, BuildPreservesDeclaredSlotsAndProviderPositions) {
         auto searcher = IndexFactory::CreateSearcher("FlatSearcher");
         ASSERT_EQ(0, storage->open(path, false));
         ASSERT_EQ(0, searcher->init({}));
+        if (rows.size() == 1) {
+          auto unreadable = std::make_shared<test::TestSegmentStorage>();
+          unreadable->segments = storage->get_all();
+          ASSERT_TRUE(unreadable->has(FLAT_SEGMENT_SLOTS_SEG_ID));
+          unreadable->segments.at(FLAT_SEGMENT_SLOTS_SEG_ID).reset();
+          EXPECT_EQ(IndexError_ReadData, searcher->load(unreadable, {}));
+        }
         ASSERT_EQ(0, searcher->load(storage, {}));
         auto provider = searcher->create_provider();
         ASSERT_EQ(slots, provider->slot_count());

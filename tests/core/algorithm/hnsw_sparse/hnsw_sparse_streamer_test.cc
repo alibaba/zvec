@@ -2505,6 +2505,8 @@ TEST_F(HnswSparseStreamerTest, TestAddAndSearchWithID) {
   index_meta.set_metric("InnerProductSparse", 0, ailego::Params());
 
   ailego::Params params;
+
+  params.set(PARAM_HNSW_SPARSE_STREAMER_USE_ID_MAP, false);
   params.set(PARAM_HNSW_SPARSE_STREAMER_MAX_NEIGHBOR_COUNT, 20);
   params.set(PARAM_HNSW_SPARSE_STREAMER_SCALING_FACTOR, 16);
   params.set(PARAM_HNSW_SPARSE_STREAMER_EFCONSTRUCTION, 10);

@@ -12,11 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <chrono>
 #include <cstring>
+#include <future>
 #include <numeric>
 #include <set>
 #include <string>
 #include <vector>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include "tests/test_util.h"
@@ -506,23 +509,19 @@ TEST_F(GroupByInterfaceTest, FlatAfterReopen) {
   ASSERT_EQ(0, ::zvec::ailego::PoolPayloadBudget::get_instance().init(
                    256UL * 1024 * 1024));
   for (bool contiguous : {false, true}) {
-    for (bool use_id_map : {false, true}) {
-      for (auto storage : {StorageOptions::StorageType::kMMAP,
-                           StorageOptions::StorageType::kBufferPool}) {
-        SCOPED_TRACE(testing::Message()
-                     << "contiguous=" << contiguous << " use_id_map="
-                     << use_id_map << " storage=" << static_cast<int>(storage));
-        auto param = FlatIndexParamBuilder()
-                         .with_metric_type(MetricType::kInnerProduct)
-                         .with_data_type(DataType::DT_FP32)
-                         .with_dimension(kDimension)
-                         .with_use_id_map(use_id_map)
-                         .with_use_contiguous_memory(contiguous)
-                         .build();
-        run_reopened_flat(
-            {"flat_reopened", param, FlatQuery(/*fetch_vector=*/true)},
-            storage);
-      }
+    for (auto storage : {StorageOptions::StorageType::kMMAP,
+                         StorageOptions::StorageType::kBufferPool}) {
+      SCOPED_TRACE(testing::Message()
+                   << "contiguous=" << contiguous
+                   << " storage=" << static_cast<int>(storage));
+      auto param = FlatIndexParamBuilder()
+                       .with_metric_type(MetricType::kInnerProduct)
+                       .with_data_type(DataType::DT_FP32)
+                       .with_dimension(kDimension)
+                       .with_use_contiguous_memory(contiguous)
+                       .build();
+      run_reopened_flat(
+          {"flat_reopened", param, FlatQuery(/*fetch_vector=*/true)}, storage);
     }
   }
 }
@@ -551,10 +550,20 @@ TEST_F(GroupByInterfaceTest, FlatNullsNeverReachCallbacksAfterReopen) {
         ASSERT_EQ(0, index->open(path, {storage, true}));
         const float live0[] = {1, 0, 0, 0};
         const float live2[] = {3, 0, 0, 0};
-        ASSERT_EQ(0, index->add({DenseVector{live0}}, 0));
-        ASSERT_EQ(0, index->add({NullVector{}}, 1));
-        ASSERT_EQ(0, index->add({DenseVector{live2}}, 2));
-        ASSERT_EQ(0, index->add({NullVector{}}, 3));
+        if (mapped) {
+          auto streamer = index->index_searcher();
+          auto context = streamer->create_context();
+          const zvec::core::IndexQueryMeta meta(DataType::DT_FP32, kDimension);
+          ASSERT_EQ(0, streamer->add_impl(0, live0, meta, context));
+          ASSERT_EQ(0, streamer->reserve_slots(2));
+          ASSERT_EQ(0, streamer->add_impl(2, live2, meta, context));
+          ASSERT_EQ(0, streamer->reserve_slots(4));
+        } else {
+          ASSERT_EQ(0, index->add({DenseVector{live0}}, 0));
+          ASSERT_EQ(0, index->add({NullVector{}}, 1));
+          ASSERT_EQ(0, index->add({DenseVector{live2}}, 2));
+          ASSERT_EQ(0, index->add({NullVector{}}, 3));
+        }
         ASSERT_EQ(0, index->close());
         for (bool read_only : {true, false}) {
           SCOPED_TRACE(read_only);
@@ -612,6 +621,60 @@ TEST_F(GroupByInterfaceTest, FlatNullsNeverReachCallbacksAfterReopen) {
       }
     }
   }
+}
+
+TEST_F(GroupByInterfaceTest, FlatGroupBySnapshotsKeysBeforeCallbacks) {
+  const std::string path = "test_groupby_flat_concurrent_writes";
+  zvec::test_util::RemoveTestFiles(path);
+  auto cleanup = zvec::ailego::ScopeGuard::Make(
+      [&] { zvec::test_util::RemoveTestFiles(path); });
+  auto index = IndexFactory::CreateAndInitIndex(*DenseFlatParam());
+  ASSERT_NE(nullptr, index);
+  ASSERT_EQ(0, index->open(path, {StorageOptions::StorageType::kMMAP, true}));
+  const float row[kDimension] = {1, 0, 0, 0};
+  const VectorData value{DenseVector{row}};
+  ASSERT_EQ(0, index->add(value, 0));
+  ASSERT_EQ(0, index->add(value, 2));
+  ASSERT_EQ(0, index->add({NullVector{}}, 3));
+
+  std::vector<std::future<int>> writes;
+  auto write_during_callback = [&](uint32_t id) {
+    auto &write = writes.emplace_back(std::async(
+        std::launch::async, [&, id] { return index->add(value, id); }));
+    EXPECT_EQ(std::future_status::ready,
+              write.wait_for(std::chrono::seconds(5)));
+  };
+  auto query = FlatQuery();
+  AttachGroupBy(query);
+  query->group_by_param->group_count = 4;
+  std::vector<uint64_t> filtered, grouped;
+  query->filter = std::make_shared<IndexFilter>();
+  query->filter->set([&](uint64_t key) {
+    filtered.push_back(key);
+    if (key == 0 && writes.empty()) write_during_callback(1);
+    return false;
+  });
+  query->group_by_param->group_by = [&](uint64_t key) {
+    grouped.push_back(key);
+    if (key == 0 && writes.size() == 1) write_during_callback(4);
+    return std::to_string(key);
+  };
+
+  SearchResult result;
+  ASSERT_EQ(0, index->search(value, query, &result));
+  ASSERT_EQ(2U, writes.size());
+  for (auto &write : writes) ASSERT_EQ(0, write.get());
+  EXPECT_EQ((std::vector<uint64_t>{0, 2}), filtered);
+  EXPECT_EQ((std::vector<uint64_t>{0, 2}), grouped);
+  EXPECT_EQ(2U, result.group_doc_list_.size());
+
+  filtered.clear();
+  grouped.clear();
+  ASSERT_EQ(0, index->search(value, query, &result));
+  EXPECT_EQ((std::vector<uint64_t>{0, 1, 2, 4}), filtered);
+  EXPECT_EQ((std::vector<uint64_t>{0, 1, 2, 4}), grouped);
+  EXPECT_EQ(4U, result.group_doc_list_.size());
+  EXPECT_EQ(0, index->close());
 }
 
 TEST_F(GroupByInterfaceTest, Dense) {

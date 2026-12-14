@@ -33,7 +33,9 @@
 namespace zvec {
 namespace core {
 
-int IvfRabitqEntity::load(IndexStorage::Pointer storage, bool document_ids) {
+int IvfRabitqEntity::load(IndexStorage::Pointer storage, bool document_ids,
+                          bool *has_out_of_range_keys) {
+  if (has_out_of_range_keys) *has_out_of_range_keys = false;
   if (!storage) {
     LOG_ERROR("Invalid storage for IvfRabitqEntity::load");
     return IndexError_InvalidArgument;
@@ -149,7 +151,7 @@ int IvfRabitqEntity::load(IndexStorage::Pointer storage, bool document_ids) {
   }
   keys_ = reinterpret_cast<const uint64_t *>(keys_block_.data());
 
-  ret = load_key_order_mapping(storage, document_ids);
+  ret = load_key_order_mapping(storage, document_ids, has_out_of_range_keys);
   if (ret != 0) {
     return ret;
   }
@@ -347,9 +349,9 @@ int IvfRabitqEntity::read_mapping(size_t rank, uint32_t *id) const {
 }
 
 int IvfRabitqEntity::load_key_order_mapping(IndexStorage::Pointer storage,
-                                            bool document_ids) {
+                                            bool document_ids,
+                                            bool *has_out_of_range_keys) {
   mapping_.reset();
-  physical_slots_.reset();
   legacy_slot_count_ = 0;
   deleted_count_ = 0;
 
@@ -363,9 +365,6 @@ int IvfRabitqEntity::load_key_order_mapping(IndexStorage::Pointer storage,
 
   size_t mapping_size =
       static_cast<size_t>(header_.total_vector_count) * sizeof(uint32_t);
-  const int slot_status =
-      LoadPhysicalVectorSlots(*storage, total_vector_count(), &physical_slots_);
-  if (slot_status != 0) return slot_status;
   mapping_ = storage->get(IVF_RABITQ_MAPPING_SEG_ID);
   if (!mapping_) {
     LOG_ERROR("Failed to get segment %s", IVF_RABITQ_MAPPING_SEG_ID.c_str());
@@ -378,26 +377,19 @@ int IvfRabitqEntity::load_key_order_mapping(IndexStorage::Pointer storage,
               mapping_->data_size(), mapping_size);
     return IndexError_InvalidFormat;
   }
-  if (physical_slots_) {
-    if (mapping_count() != total_vector_count())
-      return IndexError_InvalidFormat;
-    if (physical_slots_->data_size() == sizeof(kSlotsInKeyOrder))
-      physical_slots_.reset();
-    return 0;
-  }
   if (slot_count() > total_vector_count()) {
     return ValidateDocumentSlotMapping(*mapping_, total_vector_count(), keys_,
                                        nullptr);
   }
   return ReadCompactDocumentSpan(
-      total_vector_count(), document_ids,
+      *storage, total_vector_count(), document_ids,
       [this](size_t rank, uint64_t *key) {
         uint32_t id;
         const int ret = read_mapping(rank, &id);
         if (ret == 0) *key = get_key(id);
         return ret;
       },
-      &deleted_count_, &legacy_slot_count_);
+      &deleted_count_, &legacy_slot_count_, has_out_of_range_keys);
 }
 
 int IvfRabitqEntity::init_data_layout() {

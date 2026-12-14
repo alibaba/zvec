@@ -625,10 +625,6 @@ int FlatSparseStreamerEntity::add_vector_with_id(
 
   if (is_null && id < doc_cnt())
     return require_new ? IndexError_InvalidArgument : 0;
-  if (!is_null) {
-    int ret = key_map_.check_slot_write(*this, id, require_new);
-    if (ret != 0) return ret;
-  }
   if (id >= doc_cnt() && id >= max_doc_cnt_) return IndexError_IndexFull;
   AILEGO_DEFER(
       [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
@@ -646,7 +642,6 @@ int FlatSparseStreamerEntity::add_vector_with_id(
     if (ret != 0) return ret;
     if (slot == doc_cnt()) inc_doc_count();
   }
-  if (!is_null) key_map_.insert(id, id);
   inc_total_sparse_count(sparse_count);
   return 0;
 }

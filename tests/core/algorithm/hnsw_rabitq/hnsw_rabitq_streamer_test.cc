@@ -175,6 +175,8 @@ TEST_F(HnswRabitqStreamerTest, TestLinearSearch) {
       std::make_shared<HnswRabitqStreamer>(holder, reformer);
 
   ailego::Params params;
+
+  params.set("proxima.hnsw_rabitq.streamer.use_id_map", false);
   params.set("proxima.hnsw_rabitq.streamer.max_neighbor_count", 16U);
   params.set("proxima.hnsw_rabitq.streamer.upper_neighbor_count", 8U);
   params.set("proxima.hnsw_rabitq.streamer.scaling_factor", 5U);
@@ -190,8 +192,8 @@ TEST_F(HnswRabitqStreamerTest, TestLinearSearch) {
   auto context = streamer->create_context();
   for (auto it = holder->create_iterator(); it->is_valid(); it->next()) {
     IndexQueryMeta query_meta(IndexMeta::DataType::DT_FP32, dim);
-    ASSERT_EQ(0,
-              streamer->add_impl(it->key(), it->data(), query_meta, context));
+    ASSERT_EQ(0, streamer->add_with_id_impl(it->key(), it->data(), query_meta,
+                                            context));
   }
 
   ASSERT_EQ(0, streamer->reserve_slots(doc_cnt + 1));
@@ -711,6 +713,12 @@ TEST_F(HnswRabitqStreamerTest, NullSlotsPersistWithoutBuildingGraphNodes) {
       ASSERT_EQ(0, streamer->flush(0));
       ASSERT_EQ(0, storage->flush());
       ASSERT_EQ(0, streamer->close());
+      auto opposite = params;
+      opposite.set("proxima.hnsw_rabitq.streamer.use_id_map", !mapped);
+      streamer = make_shared<HnswRabitqStreamer>(holder);
+      ASSERT_EQ(0, streamer->init(*index_meta_ptr_, opposite));
+      EXPECT_EQ(IndexError_Mismatch, streamer->open(storage));
+
       streamer = make_shared<HnswRabitqStreamer>(holder);
       ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
       ASSERT_EQ(0, streamer->open(storage));
@@ -728,9 +736,12 @@ TEST_F(HnswRabitqStreamerTest, NullSlotsPersistWithoutBuildingGraphNodes) {
       ASSERT_EQ(0,
                 streamer->search_impl(holder->get_vector(2), meta, 1, context));
       EXPECT_TRUE(context->result(0).empty());
-      ASSERT_EQ(0, streamer->add_with_id_impl(2, holder->get_vector(2), meta,
-                                              context));
-      EXPECT_EQ(8194U, streamer->create_provider()->slot_count());
+      ASSERT_EQ(0, mapped ? streamer->add_impl(2, holder->get_vector(2), meta,
+                                               context)
+                          : streamer->add_with_id_impl(2, holder->get_vector(2),
+                                                       meta, context));
+      EXPECT_EQ(mapped ? 8195U : 8194U,
+                streamer->create_provider()->slot_count());
       EXPECT_EQ(1U, streamer->create_provider()->count());
       ASSERT_EQ(0,
                 streamer->search_impl(holder->get_vector(2), meta, 1, context));
@@ -744,13 +755,15 @@ TEST_F(HnswRabitqStreamerTest, NullSlotsPersistWithoutBuildingGraphNodes) {
       if (mapped) {
         ASSERT_EQ(0,
                   streamer->add_impl(3, holder->get_vector(3), meta, context));
-        EXPECT_EQ(IndexError_Duplicate,
+        EXPECT_EQ(IndexError_Unsupported,
                   streamer->add_with_id_impl(3, holder->get_vector(2), meta,
                                              context));
         EXPECT_EQ(2U, streamer->create_provider()->count());
       }
-      ASSERT_EQ(0, streamer->add_with_id_impl(4, holder->get_vector(4), meta,
-                                              context));
+      ASSERT_EQ(0, mapped ? streamer->add_impl(4, holder->get_vector(4), meta,
+                                               context)
+                          : streamer->add_with_id_impl(4, holder->get_vector(4),
+                                                       meta, context));
       context = streamer->create_context();
       context->set_topk(8194);
       ASSERT_EQ(0, streamer->search_impl(holder->get_vector(2), meta, context));

@@ -25,6 +25,7 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/interface/index_param.h>
 #include <zvec/turbo/turbo.h>
+#include "utility/ordinal_access_holder.h"
 #include "../metric/metric_params.h"
 
 namespace zvec {
@@ -197,14 +198,17 @@ class UniformUint4Converter : public IndexConverter {
         std::array<size_t, 256> upper_hist{};
         const uint32_t prefix_mask =
             shift == 24 ? 0U : ~uint32_t{0} << (shift + 8);
-        auto iter = holder->create_iterator();
-        if (!iter) {
-          LOG_ERROR("UniformUint4Converter: iterator unavailable");
-          return IndexError_Runtime;
+        IndexHolder::Iterator::Pointer iter;
+        if (const int iter_ret = CreateHolderIterator(holder.get(), &iter);
+            iter_ret != 0) {
+          LOG_ERROR("UniformUint4Converter: iterator unavailable, ret=%d",
+                    iter_ret);
+          return iter_ret;
         }
         size_t actual_records = 0;
         for (; iter->is_valid(); iter->next(), ++actual_records) {
           const void *record = iter->data();
+          if (int status = iter->status(); status != 0) return status;
           if (!record || !iter->is_valid()) {
             return IndexError_ReadData;
           }
@@ -223,6 +227,7 @@ class UniformUint4Converter : public IndexConverter {
             if ((key & prefix_mask) == upper.prefix) ++upper_hist[bucket];
           }
         }
+        if (int status = iter->status(); status != 0) return status;
         if (actual_records != record_count ||
             !ChooseBucket(shift, lower_hist, &lower) ||
             !ChooseBucket(shift, upper_hist, &upper)) {
@@ -242,11 +247,15 @@ class UniformUint4Converter : public IndexConverter {
           "min/max instead of 1%% clipped calibration");
       float maximum = std::numeric_limits<float>::lowest();
       minimum_ = std::numeric_limits<float>::max();
-      auto iter = holder->create_iterator();
-      if (!iter) return IndexError_Runtime;
+      IndexHolder::Iterator::Pointer iter;
+      if (const int iter_ret = CreateHolderIterator(holder.get(), &iter);
+          iter_ret != 0) {
+        return iter_ret;
+      }
       record_count = 0;
       for (; iter->is_valid(); iter->next(), ++record_count) {
         const void *record = iter->data();
+        if (int status = iter->status(); status != 0) return status;
         if (!record || !iter->is_valid()) {
           return IndexError_ReadData;
         }
@@ -257,6 +266,7 @@ class UniformUint4Converter : public IndexConverter {
           maximum = std::max(maximum, value);
         }
       }
+      if (int status = iter->status(); status != 0) return status;
       range_ = maximum - minimum_;
     }
 
@@ -315,7 +325,8 @@ class UniformUint4Converter : public IndexConverter {
     meta_.set_reformer("UniformUint4Reformer", 0, reformer_params);
   }
 
-  class UniformUint4Holder : public IndexHolder {
+  class UniformUint4Holder : public IndexHolder,
+                             public SequentialIteratorHolder {
    public:
     class Iterator : public IndexHolder::Iterator {
      public:
@@ -411,6 +422,20 @@ class UniformUint4Converter : public IndexConverter {
       return iter ? IndexHolder::Iterator::Pointer(
                         new Iterator(this, std::move(iter)))
                   : IndexHolder::Iterator::Pointer();
+    }
+    int create_sequential_iterator(
+        IndexHolder::Iterator::Pointer *out) override {
+      if (!out) return IndexError_InvalidArgument;
+      IndexHolder::Iterator::Pointer iter;
+      const int ret = CreateHolderIterator(front_.get(), &iter);
+      if (ret != 0) return ret;
+      try {
+        *out =
+            IndexHolder::Iterator::Pointer(new Iterator(this, std::move(iter)));
+        return 0;
+      } catch (const std::bad_alloc &) {
+        return IndexError_NoMemory;
+      }
     }
 
    private:

@@ -34,6 +34,53 @@ namespace {
 constexpr uint32_t kDimension = 16;
 using Mode = std::tuple<int, bool, bool, bool>;
 
+TEST(NativeInsertionModeTest, ReinitRestoresDefaultKeyMode) {
+  auto streamer = core::IndexFactory::CreateStreamer("HnswStreamer");
+  ASSERT_NE(nullptr, streamer);
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, kDimension);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  ailego::Params positional;
+  positional.set(core::PARAM_HNSW_STREAMER_USE_ID_MAP, false);
+  ASSERT_EQ(0, streamer->init(meta, positional));
+  ASSERT_EQ(0, streamer->cleanup());
+  ASSERT_EQ(0, streamer->init(meta, {}));
+
+  const std::string path = "test_native_insertion_reinit.index";
+  std::filesystem::remove_all(path);
+  auto storage = core::IndexFactory::CreateStorage("MMapFileStorage");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path, true));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto context = streamer->create_context();
+  ASSERT_NE(nullptr, context);
+  float vector[kDimension]{};
+  core::IndexQueryMeta query_meta(core::IndexMeta::DT_FP32, kDimension);
+  ASSERT_EQ(0,
+            streamer->add_impl(uint64_t{1} << 40, vector, query_meta, context));
+  EXPECT_EQ(core::IndexError_Unsupported,
+            streamer->add_with_id_impl(0, vector, query_meta, context));
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+
+  auto reopened = core::IndexFactory::CreateStreamer("HnswStreamer");
+  ASSERT_EQ(0, reopened->init(meta, positional));
+  ASSERT_EQ(0, storage->open(path, false));
+  EXPECT_EQ(core::IndexError_Mismatch, reopened->open(storage));
+  ASSERT_EQ(0, storage->close());
+  std::filesystem::remove_all(path);
+}
+
+void ExpectOppositeModeRejected(BaseIndexParam::Pointer param,
+                                const std::string &path, bool mmap) {
+  param->use_id_map = !param->use_id_map;
+  auto index = IndexFactory::CreateAndInitIndex(*param);
+  ASSERT_NE(nullptr, index);
+  const auto storage = mmap ? StorageOptions::StorageType::kMMAP
+                            : StorageOptions::StorageType::kBufferPool;
+  EXPECT_EQ(core::IndexError_Mismatch, index->open(path, {storage, false}));
+}
+
 class NodePresenceTest : public testing::TestWithParam<Mode> {
  protected:
   void SetUp() override {
@@ -202,7 +249,7 @@ TEST_P(NodePresenceTest, ProviderCountTracksFilledGaps) {
   ASSERT_EQ(0, index_->close());
 }
 
-TEST_P(NodePresenceTest, GapsAreAbsentWithEitherKeyMappingMode) {
+TEST_P(NodePresenceTest, GapsAreAbsent) {
   open(true);
   insert(2);
   insert(5);
@@ -266,12 +313,19 @@ TEST_P(NodePresenceTest, VectorCountTracksConcurrentWritesAndReopen) {
   ASSERT_EQ(0, index_->close());
 }
 
-INSTANTIATE_TEST_SUITE_P(StorageAndMapping, NodePresenceTest,
+INSTANTIATE_TEST_SUITE_P(Storage, NodePresenceTest,
+                         testing::Combine(testing::Values(0, 1, 2),
+                                          testing::Values(false),
+                                          testing::Bool(), testing::Bool()));
+
+class NativeNodePresenceTest : public NodePresenceTest {};
+
+INSTANTIATE_TEST_SUITE_P(StorageAndMapping, NativeNodePresenceTest,
                          testing::Combine(testing::Values(0, 1, 2),
                                           testing::Bool(), testing::Bool(),
                                           testing::Bool()));
 
-TEST_P(NodePresenceTest, KeyInsertionHonorsTheSelectedMapping) {
+TEST_P(NativeNodePresenceTest, KeyInsertionHonorsTheSelectedMapping) {
   open(true);
   ASSERT_NE(index_, nullptr);
   auto streamer = index_->index_searcher();
@@ -282,19 +336,31 @@ TEST_P(NodePresenceTest, KeyInsertionHonorsTheSelectedMapping) {
       mapped ? std::vector<uint64_t>{(uint64_t{1} << 48) + 17, UINT32_MAX, 5}
              : std::vector<uint64_t>{2, 5};
   std::vector<float> vector(kDimension, 7);
-  for (const auto key : keys)
-    ASSERT_EQ(0, streamer->add_impl(key, vector.data(), meta, context));
+  for (const auto key : keys) {
+    if (mapped) {
+      ASSERT_EQ(0, streamer->add_impl(key, vector.data(), meta, context));
+    } else {
+      ASSERT_EQ(0, streamer->add_with_id_impl(static_cast<uint32_t>(key),
+                                              vector.data(), meta, context));
+    }
+  }
+  std::vector<float> replacement(kDimension, 9);
   if (mapped) {
-    ASSERT_EQ(0, index_->add({NullVector{}}, 5));
-    std::vector<float> replacement(kDimension, 9);
-    // Slot 0 belongs to an external key. Key 5 belongs to another slot.
-    EXPECT_NE(0, index_->add({DenseVector{replacement.data()}}, 0));
-    EXPECT_NE(0, index_->add({DenseVector{replacement.data()}}, 5));
+    EXPECT_EQ(core::IndexError_Unsupported,
+              index_->add({DenseVector{replacement.data()}}, 0));
+    EXPECT_EQ(core::IndexError_Unsupported, index_->add({NullVector{}}, 9));
+    EXPECT_NE(0,
+              streamer->add_with_id_impl(0, replacement.data(), meta, context));
+    EXPECT_NE(0,
+              streamer->add_with_id_impl(9, replacement.data(), meta, context));
+  } else {
+    EXPECT_NE(0, streamer->add_impl(2, replacement.data(), meta, context));
+    EXPECT_NE(0, streamer->add_impl(9, replacement.data(), meta, context));
   }
   auto check = [&] {
     auto provider = index_->create_index_provider();
     EXPECT_EQ(keys.size(), provider->count());
-    EXPECT_EQ(6U, provider->slot_count());
+    EXPECT_EQ(mapped ? keys.size() : 6U, provider->slot_count());
     std::set<uint64_t> actual;
     auto iter = provider->create_iterator();
     for (; iter->is_valid(); iter->next()) actual.insert(iter->key());
@@ -319,10 +385,59 @@ TEST_P(NodePresenceTest, KeyInsertionHonorsTheSelectedMapping) {
   EXPECT_NE(0, streamer->add_impl(UINT64_MAX, vector.data(), meta, context));
   ASSERT_EQ(0, index_->flush());
   ASSERT_EQ(0, index_->close());
+  ExpectOppositeModeRejected(param(), path_ + "/index",
+                             std::get<2>(GetParam()));
   open(false);
   check();
   ASSERT_EQ(0, index_->close());
 }
+
+TEST_P(NodePresenceTest, MergeRejectsExternalKeysBeforeFilteringOrWriting) {
+  open(true);
+  auto rows = IndexFactory::CreateAndInitIndex(*param());
+  auto keyed_param = param();
+  keyed_param->use_id_map = true;
+  auto keyed = IndexFactory::CreateAndInitIndex(*keyed_param);
+  ASSERT_NE(nullptr, rows);
+  ASSERT_NE(nullptr, keyed);
+  const StorageOptions create{StorageOptions::StorageType::kMMAP, true};
+  ASSERT_EQ(0, rows->open(path_ + "/rows", create));
+  ASSERT_EQ(0, keyed->open(path_ + "/keys", create));
+  auto streamer = keyed->index_searcher();
+  auto context = streamer->create_context();
+  const core::IndexQueryMeta meta(core::IndexMeta::DT_FP32, kDimension);
+  float vector[kDimension]{};
+  for (uint32_t row = 0; row < 2; ++row) {
+    vector[0] = static_cast<float>(row + 1);
+    ASSERT_EQ(0, rows->add({DenseVector{vector}}, row));
+    ASSERT_EQ(0, streamer->add_impl(100 + row, vector, meta, context));
+  }
+
+  uint32_t calls = 0;
+  IndexFilter deleted;
+  deleted.set([&](uint64_t row) {
+    ++calls;
+    return row == 1;
+  });
+  EXPECT_EQ(core::IndexError_Unsupported,
+            index_->merge({rows, keyed}, deleted));
+  EXPECT_EQ(0U, calls);
+  EXPECT_EQ(0U, index_->get_slot_count());
+  ASSERT_EQ(0, index_->merge({rows}, deleted));
+  EXPECT_EQ(2U, calls);
+  EXPECT_EQ(1U, index_->get_slot_count());
+  VectorDataBuffer fetched;
+  ASSERT_EQ(0, index_->fetch(0, &fetched));
+  const auto &data = std::get<DenseVectorBuffer>(fetched.vector_buffer).data;
+  ASSERT_EQ(sizeof(vector), data.size());
+  float value;
+  std::memcpy(&value, data.data(), sizeof(value));
+  EXPECT_FLOAT_EQ(1.f, value);
+  EXPECT_EQ(0, index_->close());
+  EXPECT_EQ(0, keyed->close());
+  EXPECT_EQ(0, rows->close());
+}
+
 TEST_P(NodePresenceTest, MergeOffsetsAndAppendUseSlotSpans) {
   open(true);
   ASSERT_NE(index_, nullptr);
@@ -534,7 +649,7 @@ class SparseNodePresenceTest
     index_.reset();
     std::filesystem::remove_all(path_);
   }
-  void open(bool create) {
+  BaseIndexParam::Pointer param() {
     const auto [graph, mapped, mmap] = GetParam();
     BaseIndexParam::Pointer param;
     if (graph)
@@ -553,8 +668,12 @@ class SparseNodePresenceTest
                   .with_metric_type(MetricType::kInnerProduct)
                   .with_use_id_map(mapped)
                   .build();
-    index_ = IndexFactory::CreateAndInitIndex(*param);
+    return param;
+  }
+  void open(bool create) {
+    index_ = IndexFactory::CreateAndInitIndex(*param());
     ASSERT_NE(index_, nullptr);
+    const bool mmap = std::get<2>(GetParam());
     auto storage = mmap ? StorageOptions::StorageType::kMMAP
                         : StorageOptions::StorageType::kBufferPool;
     ASSERT_EQ(0, index_->open(path_ + "/index", {storage, create}));
@@ -668,7 +787,7 @@ TEST_P(SparseNodePresenceTest, ProviderCountTracksFilledGaps) {
   ASSERT_EQ(0, index_->close());
 }
 
-TEST_P(SparseNodePresenceTest, GapsAreAbsentWithEitherMapping) {
+TEST_P(SparseNodePresenceTest, GapsAreAbsent) {
   open(true);
   uint32_t dimension = 17;
   float value = 7;
@@ -683,7 +802,13 @@ TEST_P(SparseNodePresenceTest, GapsAreAbsentWithEitherMapping) {
   ASSERT_EQ(0, index_->close());
 }
 
-TEST_P(SparseNodePresenceTest, NativeKeyInsertionHonorsMapping) {
+class NativeSparseNodePresenceTest : public SparseNodePresenceTest {};
+
+INSTANTIATE_TEST_SUITE_P(StorageAndMapping, NativeSparseNodePresenceTest,
+                         testing::Combine(testing::Bool(), testing::Bool(),
+                                          testing::Bool()));
+
+TEST_P(NativeSparseNodePresenceTest, NativeKeyInsertionHonorsMapping) {
   open(true);
   auto streamer = index_->index_searcher();
   auto context = streamer->create_context();
@@ -694,13 +819,30 @@ TEST_P(SparseNodePresenceTest, NativeKeyInsertionHonorsMapping) {
   std::set<uint64_t> keys =
       mapped ? std::set<uint64_t>{(uint64_t{1} << 48) + 17, UINT32_MAX, 5}
              : std::set<uint64_t>{2, 5};
-  for (auto key : keys)
-    ASSERT_EQ(0, streamer->add_impl(key, 1, &dimension, &value, meta, context));
+  for (auto key : keys) {
+    if (mapped) {
+      ASSERT_EQ(0,
+                streamer->add_impl(key, 1, &dimension, &value, meta, context));
+    } else {
+      ASSERT_EQ(0,
+                streamer->add_with_id_impl(static_cast<uint32_t>(key), 1,
+                                           &dimension, &value, meta, context));
+    }
+  }
+  float replacement = 9;
   if (mapped) {
-    ASSERT_EQ(0, index_->add({NullVector{}}, 5));
-    float replacement = 9;
-    EXPECT_NE(0, index_->add({SparseVector{1, &dimension, &replacement}}, 0));
-    EXPECT_NE(0, index_->add({SparseVector{1, &dimension, &replacement}}, 5));
+    EXPECT_EQ(core::IndexError_Unsupported,
+              index_->add({SparseVector{1, &dimension, &replacement}}, 0));
+    EXPECT_EQ(core::IndexError_Unsupported, index_->add({NullVector{}}, 9));
+    EXPECT_NE(0, streamer->add_with_id_impl(0, 1, &dimension, &replacement,
+                                            meta, context));
+    EXPECT_NE(0, streamer->add_with_id_impl(9, 1, &dimension, &replacement,
+                                            meta, context));
+  } else {
+    EXPECT_NE(
+        0, streamer->add_impl(2, 1, &dimension, &replacement, meta, context));
+    EXPECT_NE(
+        0, streamer->add_impl(9, 1, &dimension, &replacement, meta, context));
   }
   EXPECT_NE(
       0, streamer->add_impl(UINT64_MAX, 1, &dimension, &value, meta, context));
@@ -708,11 +850,13 @@ TEST_P(SparseNodePresenceTest, NativeKeyInsertionHonorsMapping) {
     EXPECT_NE(0, streamer->add_impl((uint64_t{1} << 32) + 2, 1, &dimension,
                                     &value, meta, context));
   }
-  check(keys, 6, mapped);
+  check(keys, mapped ? keys.size() : 6U, mapped);
   ASSERT_EQ(0, index_->flush());
   ASSERT_EQ(0, index_->close());
+  ExpectOppositeModeRejected(param(), path_ + "/index",
+                             std::get<2>(GetParam()));
   open(false);
-  check(keys, 6, mapped);
+  check(keys, mapped ? keys.size() : 6U, mapped);
   ASSERT_EQ(0, index_->close());
 }
 
@@ -845,8 +989,9 @@ TEST_P(SparseNodePresenceTest, AllNullMergeSurvivesReopenAndFill) {
   ASSERT_EQ(0, index_->close());
 }
 
-INSTANTIATE_TEST_SUITE_P(StorageAndMapping, SparseNodePresenceTest,
-                         testing::Combine(testing::Bool(), testing::Bool(),
+INSTANTIATE_TEST_SUITE_P(Storage, SparseNodePresenceTest,
+                         testing::Combine(testing::Bool(),
+                                          testing::Values(false),
                                           testing::Bool()));
 
 TEST(PhysicalSlotsTest, StreamerMergePreservesNullTailsWithDefaultOptions) {
@@ -1181,9 +1326,8 @@ TEST(PhysicalSlotsTest, ReusingIvfStartsWithFreshRowsAndBuilder) {
     ASSERT_EQ(0, idx->open(path + "/empty", {mode, true}));
     ASSERT_EQ(0, idx->add({NullVector{}}, 1));
     ASSERT_EQ(0, idx->train());
-    EXPECT_NE(0, idx->open(path + "/full", {mode, false, true}));
+    EXPECT_NE(0, idx->open(path + "/missing", {mode, false, true}));
     EXPECT_EQ(2U, idx->get_slot_count());
-    ASSERT_EQ(0, idx->close());
 
     ASSERT_EQ(0, idx->open(path + "/full", {mode, false, true}));
     EXPECT_EQ(4U, idx->get_slot_count());
@@ -1383,18 +1527,8 @@ TEST(PhysicalSlotsTest, AllNullBuildersPersistAndMergeWithoutTrainingData) {
         }
         if (param->index_type == IndexType::kIVFRabitq) {
           auto reader = IndexFactory::CreateAndInitIndex(*builders.front());
-          ASSERT_EQ(0, reader->open(file, {mode, false, true}));
-          auto standard_query = std::make_shared<IVFQueryParam>();
-          standard_query->nprobe = 1;
-          standard_query->group_by_param = std::make_shared<GroupByParam>();
-          standard_query->group_by_param->group_by = [](uint64_t) {
-            return "g";
-          };
-          SearchResult empty;
-          EXPECT_EQ(slots, reader->get_slot_count());
-          EXPECT_EQ(0, reader->search(vector, standard_query, &empty));
-          EXPECT_TRUE(empty.group_doc_list_.empty());
-          ASSERT_EQ(0, reader->close());
+          EXPECT_EQ(core::IndexError_Mismatch,
+                    reader->open(file, {mode, false, true}));
         }
         const auto copy_path = file + "_copy";
         auto copy = IndexFactory::CreateAndInitIndex(*flat);

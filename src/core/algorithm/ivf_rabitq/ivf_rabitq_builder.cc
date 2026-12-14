@@ -26,7 +26,9 @@
 #include <zvec/core/interface/constants.h>
 #include "algorithm/hnsw_rabitq/rabitq_converter.h"
 #include "algorithm/hnsw_rabitq/rabitq_params.h"
-#include "utility/physical_slot_mapping.h"
+#include "algorithm/ivf/ivf_params.h"
+#include "utility/document_slot_mapping.h"
+#include "utility/ordinal_access_holder.h"
 #include "zvec/core/framework/index_error.h"
 #include "zvec/core/framework/index_factory.h"
 #include "zvec/core/framework/index_memory.h"
@@ -88,16 +90,23 @@ int BuildIvfRabitqData(const std::shared_ptr<IvfRabitqReformer> &reformer,
                 holder->dimension(), dimension);
       return IndexError_Mismatch;
     }
-    auto iter = holder->create_iterator();
-    while (iter && iter->is_valid()) {
+    IndexHolder::Iterator::Pointer iter;
+    if (const int ret = CreateHolderIterator(holder.get(), &iter); ret != 0) {
+      LOG_ERROR("Failed to create iterator of holder, ret=%d", ret);
+      return ret;
+    }
+    for (; iter->is_valid(); iter->next()) {
+      if (int status = iter->status(); status != 0) return status;
       IvfRabitqVectorEntry entry;
       entry.key = iter->key();
-      entry.owned_data.assign(
-          static_cast<const float *>(iter->data()),
-          static_cast<const float *>(iter->data()) + dimension);
+      if (int status = iter->status(); status != 0) return status;
+      const auto *value = static_cast<const float *>(iter->data());
+      if (int status = iter->status(); status != 0) return status;
+      if (!value) return IndexError_ReadData;
+      entry.owned_data.assign(value, value + dimension);
       all_vectors.push_back(std::move(entry));
-      iter->next();
     }
+    if (int status = iter->status(); status != 0) return status;
   }
 
   all_vectors.reserve(all_vectors.size() + extra_vectors.size());
@@ -182,7 +191,6 @@ int BuildIvfRabitqData(const std::shared_ptr<IvfRabitqReformer> &reformer,
   build_data->batch_data_buf.assign(total_batch_data_size, 0);
   build_data->ex_data_buf.assign(total_ex_data_size, 0);
   build_data->keys_buf.resize(total_count);
-  build_data->mapping_buf.resize(total_count);
   build_data->cluster_metas.resize(cluster_count);
 
   for (size_t cid = 0; cid < cluster_count; ++cid) {
@@ -369,7 +377,6 @@ int IvfRabitqBuilder::cleanup() {
   cluster_metas_.clear();
   keys_buf_.clear();
   mapping_buf_.clear();
-  physical_slots_.clear();
   thread_count_ = 0;
   return 0;
 }
@@ -499,30 +506,30 @@ int IvfRabitqBuilder::build(IndexThreads::Pointer threads,
       return IndexError_NoMemory;
     }
   }
-  const size_t slot_count = holder ? holder->slot_count() : 0;
+  const bool document_ids =
+      params_.get_as_bool(PARAM_IVF_SEARCHER_DOCUMENT_IDS);
+  const size_t slot_count =
+      holder ? BuilderSlotCount(*holder, document_ids) : 0;
   if (slot_count > UINT32_MAX) return IndexError_Overflow;
-  ExternalVectorSlots external;
-  int ret = ReadExternalVectorSlots(holder, &external);
-  if (ret != 0) return ret;
   IvfRabitqBuildData build_data;
-  ret = BuildIvfRabitqData(reformer_, holder, threads, {}, &build_data);
-  if (ret != 0) return ret;
-  physical_slots_.clear();
-  slots_in_key_order_ = external.in_key_order;
-  if (slot_count > build_data.keys_buf.size() || !external.rows.empty()) {
-    auto *out = external.empty() ? &build_data.mapping_buf : &physical_slots_;
-    ret = BuildPhysicalVectorSlots(build_data.keys_buf.data(),
-                                   build_data.keys_buf.size(), slot_count,
-                                   external, out, build_data.keys_buf.data());
-    if (ret != 0) return ret;
+  int ret = BuildIvfRabitqData(reformer_, holder, threads, {}, &build_data);
+  if (ret != 0) {
+    return ret;
   }
-  if (slot_count <= build_data.keys_buf.size() || !external.empty()) {
+
+  const size_t count = build_data.keys_buf.size();
+  if (document_ids || slot_count > count) {
+    // A streaming holder may only reveal its count after iteration.
+    ret = BuildDocumentSlotMapping(build_data.keys_buf.data(), count,
+                                   slot_count ? slot_count : count,
+                                   &build_data.mapping_buf);
+    if (ret != 0) return ret;
+  } else {
+    build_data.mapping_buf.resize(build_data.keys_buf.size());
     std::iota(build_data.mapping_buf.begin(), build_data.mapping_buf.end(), 0U);
     std::sort(build_data.mapping_buf.begin(), build_data.mapping_buf.end(),
               [&keys_buf = build_data.keys_buf](uint32_t lhs, uint32_t rhs) {
-                if (keys_buf[lhs] == keys_buf[rhs]) {
-                  return lhs < rhs;
-                }
+                if (keys_buf[lhs] == keys_buf[rhs]) return lhs < rhs;
                 return keys_buf[lhs] < keys_buf[rhs];
               });
   }
@@ -566,6 +573,9 @@ int IvfRabitqBuilder::dump(const IndexDumper::Pointer &dumper) {
   ailego::ElapsedTime timer;
 
   // Write meta
+  meta_.mutable_attributes()->set(
+      kExternalVectorKeys,
+      !params_.get_as_bool(PARAM_IVF_SEARCHER_DOCUMENT_IDS));
   int ret = IndexHelper::SerializeToDumper(meta_, dumper.get());
   if (ret != 0) {
     LOG_ERROR("Failed to serialize meta into dumper");
@@ -640,15 +650,6 @@ int IvfRabitqBuilder::dump(const IndexDumper::Pointer &dumper) {
     }
   }
 
-  if (slots_in_key_order_) {
-    ret = dump_segment(kPhysicalVectorSlots, &kSlotsInKeyOrder,
-                       sizeof(kSlotsInKeyOrder));
-    if (ret != 0) return ret;
-  } else if (!physical_slots_.empty()) {
-    ret = dump_segment(kPhysicalVectorSlots, physical_slots_.data(),
-                       physical_slots_.size() * sizeof(uint32_t));
-    if (ret != 0) return ret;
-  }
   if (!mapping_buf_.empty()) {
     ret = dump_segment(IVF_RABITQ_MAPPING_SEG_ID, mapping_buf_.data(),
                        mapping_buf_.size() * sizeof(uint32_t));

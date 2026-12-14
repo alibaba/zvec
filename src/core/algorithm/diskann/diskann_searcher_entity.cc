@@ -13,10 +13,10 @@
 // limitations under the License.
 
 #include "diskann_searcher_entity.h"
+#include <array>
+#include <limits>
 #include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/buffer/vector_page_table.h>
-#include "utility/physical_slot_mapping.h"
-#include "diskann_quantizer.h"
 #include "diskann_util.h"
 
 namespace zvec {
@@ -47,7 +47,9 @@ void DiskAnnSearcherEntity::clear() {
   pq_codes_.reset();
   key_buffer_.reset();
   key_mapping_buffer_.reset();
-  physical_slots_buffer_.reset();
+  sequential_keys_ = false;
+  identity_mapping_ = false;
+  first_key_ = 0;
   entrypoints_.clear();
   meta_.clear();
   meta_header_ = {};
@@ -66,7 +68,6 @@ void DiskAnnSearcherEntity::release_storage() {
   vector_segment_.reset();
   key_segment_.reset();
   key_mapping_segment_.reset();
-  physical_slots_.reset();
   entrypoint_segment_.reset();
 }
 
@@ -89,10 +90,12 @@ const DiskAnnEntity::Pointer DiskAnnSearcherEntity::clone() const {
   if (!pq_codes_.data()) entity->pq_data_segment_ = pq_data_segment_;
   entity->key_buffer_ = key_buffer_;
   entity->key_mapping_buffer_ = key_mapping_buffer_;
-  entity->physical_slots_buffer_ = physical_slots_buffer_;
-  if (!physical_slots_buffer_.data()) entity->physical_slots_ = physical_slots_;
-  if (!key_buffer_.data()) entity->key_segment_ = key_segment_;
-  if (!key_mapping_buffer_.data())
+  entity->sequential_keys_ = sequential_keys_;
+  entity->identity_mapping_ = identity_mapping_;
+  entity->first_key_ = first_key_;
+  if (!sequential_keys_ && !key_buffer_.data())
+    entity->key_segment_ = key_segment_;
+  if (!identity_mapping_ && !key_mapping_buffer_.data())
     entity->key_mapping_segment_ = key_mapping_segment_;
   entity->entrypoints_ = entrypoints_;
 
@@ -101,7 +104,9 @@ const DiskAnnEntity::Pointer DiskAnnSearcherEntity::clone() const {
 
 int DiskAnnSearcherEntity::load(const IndexMeta &meta,
                                 IndexStorage::Pointer storage,
-                                bool document_ids) {
+                                bool document_ids,
+                                bool *has_out_of_range_keys) {
+  if (has_out_of_range_keys) *has_out_of_range_keys = false;
   meta_ = meta;
 
   storage_ = storage;
@@ -128,7 +133,7 @@ int DiskAnnSearcherEntity::load(const IndexMeta &meta,
     return ret;
   }
 
-  ret = load_key_mapping_segment(document_ids);
+  ret = load_key_mapping_segment(document_ids, has_out_of_range_keys);
   if (ret != 0) {
     LOG_ERROR("Load Key Segment Failed, ret = %d", ret);
 
@@ -181,13 +186,14 @@ int DiskAnnSearcherEntity::load_pq_segment() {
   offset += read_size;
 
   int ret =
-      DiskAnnQuantizer::normalize_pq_meta(meta_, &pq_meta_, &legacy_pq_layout_);
+      DiskAnnUtil::normalize_pq_meta(meta_, &pq_meta_, &legacy_pq_layout_);
   if (ret != 0) {
     return ret;
   }
 
   if (pq_meta_.chunk_num == 0 || meta_header_.doc_cnt == 0 ||
-      pq_meta_.quantizer_meta_buffer_size == 0) {
+      pq_meta_.quantizer_meta_buffer_size == 0 ||
+      pq_meta_.chunk_num > meta_.dimension()) {
     LOG_ERROR("Invalid empty DiskAnn PQ metadata");
     return IndexError_InvalidFormat;
   }
@@ -343,8 +349,31 @@ int DiskAnnSearcherEntity::load_key_segment() {
   const size_t key_data_len = doc_cnt() * sizeof(diskann_key_t);
   if (storage_->vec_buffer_pool()) {
     key_buffer_.reset();
+    sequential_keys_ = false;
     return 0;
   }
+  // Probe in bounded chunks instead of allocating an index-sized temporary.
+  // Sequential internal keys need only their first value; arbitrary keys keep
+  // the original representation and lookup semantics.
+  std::array<diskann_key_t, 512> chunk{};
+  sequential_keys_ = doc_cnt() != 0;
+  key_buffer_.reset();
+  for (size_t begin = 0; begin < doc_cnt() && sequential_keys_;
+       begin += chunk.size()) {
+    const size_t count = std::min(chunk.size(), size_t(doc_cnt() - begin));
+    const size_t bytes = count * sizeof(diskann_key_t);
+    if (key_segment_->fetch(begin * sizeof(diskann_key_t), chunk.data(),
+                            bytes) != bytes)
+      return key_segment_->read_error();
+    if (begin == 0) first_key_ = chunk[0];
+    for (size_t i = 0; i < count; ++i) {
+      if (chunk[i] < first_key_ || chunk[i] - first_key_ != begin + i) {
+        sequential_keys_ = false;
+        break;
+      }
+    }
+  }
+  if (sequential_keys_) return 0;
 
   return load_owned_segment(*key_segment_, key_data_len, key_buffer_);
 }
@@ -385,7 +414,8 @@ int DiskAnnSearcherEntity::load_entrypoint_segment() {
 }
 
 
-int DiskAnnSearcherEntity::load_key_mapping_segment(bool document_ids) {
+int DiskAnnSearcherEntity::load_key_mapping_segment(
+    bool document_ids, bool *has_out_of_range_keys) {
   key_mapping_segment_ = storage_->get(kDiskAnnKeyMappingSegmentId);
   if (!key_mapping_segment_) {
     LOG_ERROR("Miss or invalid segment %s",
@@ -401,28 +431,30 @@ int DiskAnnSearcherEntity::load_key_mapping_segment(bool document_ids) {
   deleted_count_ = 0;
   legacy_document_slots_ = false;
 
-  if (storage_->vec_buffer_pool()) {
-    key_mapping_buffer_.reset();
-  } else {
+  key_mapping_buffer_.reset();
+  const bool paged = storage_->vec_buffer_pool() != nullptr;
+  // Only a compact permutation can be implicit. A document map also has
+  // entries for empty slots beyond the compact posting count.
+  identity_mapping_ = !paged && slots == doc_cnt();
+  std::array<diskann_id_t, 1024> chunk{};
+  for (size_t begin = 0; begin < slots && identity_mapping_;
+       begin += chunk.size()) {
+    const size_t count = std::min(chunk.size(), slots - begin);
+    const size_t bytes = count * sizeof(diskann_id_t);
+    if (key_mapping_segment_->fetch(begin * sizeof(diskann_id_t), chunk.data(),
+                                    bytes) != bytes)
+      return key_mapping_segment_->read_error();
+    for (size_t i = 0; i < count; ++i) {
+      if (chunk[i] != begin + i) {
+        identity_mapping_ = false;
+        break;
+      }
+    }
+  }
+  if (!paged && !identity_mapping_) {
     const int ret =
         load_owned_segment(*key_mapping_segment_, length, key_mapping_buffer_);
     if (ret != 0) return ret;
-  }
-  physical_slots_buffer_.reset();
-  int slot_status =
-      LoadPhysicalVectorSlots(*storage_, doc_cnt(), &physical_slots_);
-  if (slot_status != 0) return slot_status;
-  if (physical_slots_) {
-    if (slots != doc_cnt()) return IndexError_InvalidFormat;
-    if (physical_slots_->data_size() == sizeof(kSlotsInKeyOrder)) {
-      physical_slots_.reset();
-      return 0;
-    }
-    slot_count_ = physical_slots_->data_size() / sizeof(uint32_t);
-    if (!storage_->vec_buffer_pool())
-      return load_owned_segment(*physical_slots_, physical_slots_->data_size(),
-                                physical_slots_buffer_);
-    return 0;
   }
   if (slot_count() > doc_cnt()) {
     return ValidateDocumentSlotMapping(*key_mapping_segment_, doc_cnt(),
@@ -436,8 +468,9 @@ int DiskAnnSearcherEntity::load_key_mapping_segment(bool document_ids) {
     int ret = read_mapping_id(rank, &id);
     return ret != 0 ? ret : read_key(id, key);
   };
-  const int ret = ReadCompactDocumentSpan(slots, document_ids, read_ordered_key,
-                                          &deleted_count_, &span);
+  const int ret =
+      ReadCompactDocumentSpan(*storage_, slots, document_ids, read_ordered_key,
+                              &deleted_count_, &span, has_out_of_range_keys);
   if (ret != 0) return ret;
   if (span != 0) {
     slot_count_ = span;
@@ -450,15 +483,6 @@ int DiskAnnSearcherEntity::read_slot_id(
     size_t slot, diskann_id_t *id, LegacyDocumentSlotCursor &cursor) const {
   if (!id) return IndexError_InvalidArgument;
   if (slot >= slot_count()) return IndexError_OutOfRange;
-  if (physical_slots_buffer_.data()) {
-    std::memcpy(id,
-                static_cast<const char *>(physical_slots_buffer_.data()) +
-                    slot * sizeof(*id),
-                sizeof(*id));
-    return 0;
-  }
-  if (physical_slots_)
-    return ReadPhysicalVectorSlot(*physical_slots_, slot, id);
   if (legacy_document_slots_) {
     return cursor.read(
         slot, vector_count(),
@@ -479,6 +503,11 @@ int DiskAnnSearcherEntity::read_mapping_id(size_t rank, diskann_id_t *id) const
     try {
   if (!id) return IndexError_InvalidArgument;
   *id = kInvalidId;
+  if (identity_mapping_) {
+    if (rank >= doc_cnt()) return IndexError_InvalidFormat;
+    *id = static_cast<diskann_id_t>(rank);
+    return 0;
+  }
   const size_t offset = rank * sizeof(*id);
   if (key_mapping_buffer_.data()) {
     std::memcpy(id,
@@ -492,8 +521,7 @@ int DiskAnnSearcherEntity::read_mapping_id(size_t rank, diskann_id_t *id) const
     if (!block.data()) return IndexError_ReadData;
     std::memcpy(id, block.data(), sizeof(*id));
   }
-  if (*id == kInvalidId && !legacy_document_slots_ && !has_external_slots() &&
-      slot_count() > doc_cnt())
+  if (*id == kInvalidId && !legacy_document_slots_ && slot_count() > doc_cnt())
     return 0;
   return *id < doc_cnt() ? 0 : IndexError_InvalidFormat;
 } catch (const std::bad_alloc &) {
@@ -511,9 +539,13 @@ int DiskAnnSearcherEntity::find_id(diskann_key_t key, diskann_id_t *id) const {
   if (!id) return IndexError_InvalidArgument;
   *id = kInvalidId;
   if (key == kInvalidKey) return 0;
-  if (!legacy_document_slots_ && !has_external_slots() &&
-      slot_count() > doc_cnt()) {
+  if (!legacy_document_slots_ && slot_count() > doc_cnt()) {
     return key < slot_count() ? read_mapping_id(key, id) : 0;
+  }
+  if (sequential_keys_ && identity_mapping_) {
+    if (key >= first_key_ && key - first_key_ < vector_count())
+      *id = static_cast<diskann_id_t>(key - first_key_);
+    return 0;
   }
   diskann_id_t start = 0;
   diskann_id_t end = vector_count();
@@ -545,6 +577,10 @@ diskann_key_t DiskAnnSearcherEntity::get_key(diskann_id_t id) const {
 int DiskAnnSearcherEntity::read_key(diskann_id_t id, diskann_key_t *key) const
     try {
   if (!key || id >= doc_cnt()) return IndexError_InvalidArgument;
+  if (sequential_keys_) {
+    *key = first_key_ + id;
+    return 0;
+  }
   const size_t offset = static_cast<size_t>(id) * sizeof(*key);
   if (key_buffer_.data()) {
     std::memcpy(key, static_cast<const char *>(key_buffer_.data()) + offset,

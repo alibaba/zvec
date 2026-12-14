@@ -578,8 +578,8 @@ int HnswRabitqStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
   AILEGO_DEFER(
       [&]() { key_revision_->fetch_add(1, std::memory_order_release); });
 
-  if (vec) {
-    int ret = key_map_.check_slot_write(*this, id, filter_same_key_);
+  if (vec && filter_same_key_) {
+    int ret = NodeKeyMap::check_unused_slot(*this, id);
     if (ret != 0) return ret;
   }
 
@@ -659,8 +659,6 @@ int HnswRabitqStreamerEntity::add_vector_with_id(level_t level, node_id_t id,
       return IndexError_Runtime;
     }
   }
-
-  if (vec) key_map_.insert(key, id);
 
   broker_->mark_dirty();
 

@@ -371,7 +371,6 @@ TEST(DiskAnnBufferPoolFileReaderTest,
             0);
   EXPECT_EQ(pool->stats().miss, 3u);
 
-  pool->page_table_.force_evict_all_loaded();
   std::free(output);
 }
 
@@ -452,7 +451,6 @@ TEST(DiskAnnBufferPoolFileReaderTest,
             0);
 
   pool->page_table_.release_block(0);
-  pool->page_table_.force_evict_all_loaded();
   EXPECT_EQ(destroy_io_ctx(unused), 0);
   std::free(output);
 }
@@ -515,7 +513,7 @@ class DiskAnnLargeFileReuseTest : public testing::TestWithParam<bool> {
       ASSERT_NE(pool->acquire_buffer(0, 1), nullptr);
       const ailego::block_id_t seed = 0;
       pool->release_pages(&seed, 1);
-      pool->page_table_.force_evict_all_loaded();
+      (void)pool->page_table_.force_evict_block(seed);
       ASSERT_TRUE(pool->has_evicted());
     }
     BufferPoolAlignedFileReader reader(pool);
@@ -524,10 +522,8 @@ class DiskAnnLargeFileReuseTest : public testing::TestWithParam<bool> {
     ASSERT_EQ(::posix_memalign(&output, page_size, 3 * page_size), 0);
     auto cleanup = ailego::ScopeGuard::Make([&] { std::free(output); });
     IOContext ctx{};
-    auto io_cleanup = ailego::ScopeGuard::Make([&] {
-      reader.release_io_ctx(ctx);
-      pool->page_table_.force_evict_all_loaded();
-    });
+    auto io_cleanup =
+        ailego::ScopeGuard::Make([&] { reader.release_io_ctx(ctx); });
     std::vector<AlignedRead> requests;
     for (size_t i = 0; i < 3; ++i)
       requests.emplace_back(ids[i] * page_size, page_size,
@@ -587,7 +583,7 @@ TEST(DiskAnnLinuxAioTest, CoalescedBypassCountsOneIoRequest) {
   ASSERT_NE(pool->acquire_buffer(0, 1), nullptr);
   const ailego::block_id_t seed = 0;
   pool->release_pages(&seed, 1);
-  pool->page_table_.force_evict_all_loaded();
+  (void)pool->page_table_.force_evict_block(seed);
   ASSERT_TRUE(pool->has_evicted());
 
   void *output = nullptr;

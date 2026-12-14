@@ -39,13 +39,13 @@ class DiskAnnSearcherEntity : public DiskAnnEntity {
   void clear();
   void release_storage();
   int load(const IndexMeta &meta, IndexStorage::Pointer storage,
-           bool document_ids = false);
+           bool document_ids = false, bool *has_out_of_range_keys = nullptr);
   int load_pq_segment();
   void prepare_pq();
   int load_header_segment();
   int load_vector_segment();
   int load_key_segment();
-  int load_key_mapping_segment(bool document_ids);
+  int load_key_mapping_segment(bool document_ids, bool *has_out_of_range_keys);
   int load_entrypoint_segment();
 
   //! Read the serialized PQ quantizer meta buffer from the PQ meta segment.
@@ -104,11 +104,6 @@ class DiskAnnSearcherEntity : public DiskAnnEntity {
   SegmentPointer vector_segment_{nullptr};
   SegmentPointer key_segment_{nullptr};
   SegmentPointer key_mapping_segment_{nullptr};
-  SegmentPointer physical_slots_;
-  IndexStorage::MemoryBlock physical_slots_buffer_;
-  bool has_external_slots() const {
-    return physical_slots_ || physical_slots_buffer_.data();
-  }
   SegmentPointer entrypoint_segment_{nullptr};
 
   IndexMeta meta_;
@@ -120,6 +115,10 @@ class DiskAnnSearcherEntity : public DiskAnnEntity {
   IndexStorage::MemoryBlock pq_codes_;
   IndexStorage::MemoryBlock key_buffer_;
   IndexStorage::MemoryBlock key_mapping_buffer_;
+  // Lossless compact forms, enabled only after validating every stored value.
+  bool sequential_keys_{false};
+  bool identity_mapping_{false};
+  diskann_key_t first_key_{0};
   std::vector<diskann_id_t> entrypoints_;
 };
 

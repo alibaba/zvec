@@ -22,6 +22,7 @@
 #include <zvec/ailego/utility/time_helper.h>
 #include <zvec/core/interface/constants.h>
 #include "algorithm/ivf/ivf_params.h"
+#include "utility/document_slot_mapping.h"
 #include "zvec/core/framework/index_error.h"
 #include "zvec/core/framework/index_factory.h"
 #include "zvec/core/framework/index_helper.h"
@@ -127,11 +128,14 @@ int IvfRabitqStreamer::load_index(IndexStorage::Pointer storage) {
   entity_ = std::make_shared<IvfRabitqEntity>();
   bool document_ids = false;
   params_.get(PARAM_IVF_SEARCHER_DOCUMENT_IDS, &document_ids);
-  int ret = entity_->load(storage, document_ids);
+  bool has_out_of_range_keys;
+  int ret = entity_->load(storage, document_ids, &has_out_of_range_keys);
   if (ret != 0) {
     LOG_ERROR("Failed to load IvfRabitqEntity, ret=%d", ret);
     return ret;
   }
+  if (has_out_of_range_keys)
+    meta_.mutable_attributes()->set(kExternalVectorKeys, true);
   if (entity_->dimension() != rabitq_meta_.dimension()) {
     LOG_ERROR("RaBitQ dimension mismatch: entity=%zu, meta=%zu",
               (size_t)entity_->dimension(),

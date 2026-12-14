@@ -301,34 +301,16 @@ int DiskAnnBuilderEntity::dump_dummy_segment(
 }
 
 int DiskAnnBuilderEntity::dump_keys(const IndexDumper::Pointer &dumper,
-                                    size_t slot_count,
-                                    const ExternalVectorSlots &external) const
+                                    size_t slot_count, bool document_ids) const
     try {
   if (slot_count > UINT32_MAX) return IndexError_Overflow;
-  std::vector<diskann_id_t> mapping(doc_cnt());
+  std::vector<diskann_id_t> mapping;
   const auto *keys =
       reinterpret_cast<const diskann_key_t *>(keys_buffer_.data());
-  std::vector<diskann_key_t> restored;
-  if (!external.rows.empty()) restored.resize(doc_cnt());
-  int status = 0;
-  if (slot_count > doc_cnt() || !external.rows.empty()) {
-    status = BuildPhysicalVectorSlots(keys, doc_cnt(), slot_count, external,
-                                      &mapping, restored.data());
-    if (status != 0) return status;
-    if (!restored.empty()) keys = restored.data();
-  }
-  status = dump_segment(dumper, kDiskAnnKeySegmentId, keys,
-                        doc_cnt() * sizeof(*keys));
-  if (status != 0) return status;
-  if (!external.empty()) {
-    status = external.in_key_order
-                 ? dump_segment(dumper, kPhysicalVectorSlots, &kSlotsInKeyOrder,
-                                sizeof(kSlotsInKeyOrder))
-                 : dump_segment(dumper, kPhysicalVectorSlots, mapping.data(),
-                                mapping.size() * sizeof(mapping[0]));
-    if (status != 0) return status;
-  }
-  if (slot_count <= doc_cnt() || !external.empty()) {
+  if (document_ids || slot_count > doc_cnt()) {
+    int ret = BuildDocumentSlotMapping(keys, doc_cnt(), slot_count, &mapping);
+    if (ret != 0) return ret;
+  } else {
     mapping.resize(doc_cnt());
     std::iota(mapping.begin(), mapping.end(), 0U);
     std::sort(
@@ -336,17 +318,11 @@ int DiskAnnBuilderEntity::dump_keys(const IndexDumper::Pointer &dumper,
         [&](diskann_id_t i, diskann_id_t j) { return keys[i] < keys[j]; });
   }
 
-  size_t size = mapping.size() * sizeof(diskann_id_t);
-  int64_t ret =
-      dump_segment(dumper, kDiskAnnKeyMappingSegmentId, mapping.data(), size);
-
-  if (ret != 0) {
-    LOG_ERROR("Dump vectors segment failed");
-
-    return ret;
-  }
-
-  return 0;
+  int ret = dump_segment(dumper, kDiskAnnKeySegmentId, keys,
+                         doc_cnt() * sizeof(*keys));
+  if (ret != 0) return ret;
+  return dump_segment(dumper, kDiskAnnKeyMappingSegmentId, mapping.data(),
+                      mapping.size() * sizeof(mapping[0]));
 } catch (const std::bad_alloc &) {
   return IndexError_NoMemory;
 }
@@ -379,7 +355,7 @@ int DiskAnnBuilderEntity::dump_entrypoint_segment(
 
 int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
                                const IndexDumper::Pointer &dumper,
-                               const ExternalVectorSlots &external) {
+                               bool document_ids) {
   if (!holder || holder->count() != this->doc_cnt() ||
       holder->element_size() != meta_.element_size()) {
     return IndexError_Mismatch;
@@ -422,11 +398,21 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
   OrdinalAccessHolder::Reader::Pointer reader;
   if (auto *source = dynamic_cast<OrdinalAccessHolder *>(holder.get())) {
     ret = source->create_ordinal_reader(&reader);
-    if (ret != 0 && ret != IndexError_NotImplemented) return ret;
-    if (ret == 0 && !reader) return IndexError_Runtime;
+    if (ret == IndexError_NoMemory) {
+      // Ordinal lookup is optional for sequential dump. Fall back to the same
+      // holder's sequential iterator before consuming any row.
+      reader.reset();
+    } else if (ret != 0 && ret != IndexError_NotImplemented) {
+      return ret;
+    } else if (ret == 0 && !reader) {
+      return IndexError_Runtime;
+    }
   }
-  auto iter = reader ? nullptr : holder->create_iterator();
-  if (!reader && !iter) return IndexError_Runtime;
+  IndexHolder::Iterator::Pointer iter;
+  if (!reader) {
+    ret = CreateHolderIterator(holder.get(), &iter);
+    if (ret != 0) return ret;
+  }
   AILEGO_DEFER([&]() {
     if (reader) reader->reset();
   });
@@ -437,15 +423,14 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
       int result = reader->read(id, &key, &data);
       if (result != 0) return result;
     } else {
-      if (!iter->is_valid()) return IndexError_Mismatch;
+      if (!iter->is_valid()) {
+        const int status = iter->status();
+        return status != 0 ? status : IndexError_Mismatch;
+      }
       key = iter->key();
       data = iter->data();
-      // A deferred read failure can return a non-null placeholder and
-      // invalidate the iterator. Reject it before copying, even on the last
-      // vector where no subsequent iteration would detect the error.
-      if (!iter->is_valid()) {
-        return IndexError_ReadData;
-      }
+      if (int status = iter->status(); status != 0) return status;
+      if (!iter->is_valid()) return IndexError_ReadData;
     }
     if (!data) return IndexError_ReadData;
     if (key != get_key(id)) return IndexError_Mismatch;
@@ -583,6 +568,18 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
     index_size = doc_cnt * sector_num_per_node * DiskAnnUtil::kSectorSize;
   }
 
+  if (iter) {
+    if (const int status = iter->status(); status != 0) {
+      return status;
+    }
+    if (iter->is_valid()) {
+      return IndexError_Mismatch;
+    }
+    if (const int status = iter->status(); status != 0) {
+      return status;
+    }
+  }
+
   size_t padding_size = AlignSize(write_size) - write_size;
   if (padding_size > 0) {
     std::string padding(padding_size, '\0');
@@ -634,7 +631,8 @@ int DiskAnnBuilderEntity::dump(IndexHolder::Pointer holder, IndexMeta &meta,
     return ret;
   }
 
-  ret = dump_keys(dumper, holder->slot_count(), external);
+  ret =
+      dump_keys(dumper, BuilderSlotCount(*holder, document_ids), document_ids);
   if (ret != 0) {
     LOG_ERROR("Dump key mapping segment failed");
 

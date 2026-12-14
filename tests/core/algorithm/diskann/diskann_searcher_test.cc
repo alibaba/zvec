@@ -14,10 +14,12 @@
 
 #include "diskann_searcher.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <numeric>
 #include <set>
 #include <thread>
 #include <type_traits>
@@ -26,13 +28,14 @@
 #include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
 #include <zvec/ailego/container/vector.h>
+#include <zvec/ailego/hash/crc32c.h>
 #include <zvec/core/framework/index_framework.h>
 #include "diskann_holder.h"
 #include "diskann_index_provider.h"
 #include "diskann_params.h"
-#include "diskann_quantizer.h"
 #include "diskann_streamer.h"
 #include "diskann_util.h"
+#include "../legacy_document_slots.h"
 
 namespace zvec {
 namespace core {
@@ -327,9 +330,11 @@ TEST_F(DiskAnnSearcherTest, LegacyCompactDocumentSlots) {
     const auto path = _dir + "compact_" + std::to_string(base) + "_" +
                       std::to_string(deleted);
     auto dumper = IndexFactory::CreateDumper("FileDumper");
-    ASSERT_EQ(0, dumper->create(path));
+    ASSERT_EQ(0, dumper->create(path + ".marked"));
     ASSERT_EQ(0, builder->dump(dumper));
     ASSERT_EQ(0, dumper->close());
+    ASSERT_NO_FATAL_FAILURE(
+        test::WriteLegacyDocumentSlotsIndex(path + ".marked", path));
     for (bool document_ids : {false, true}) {
       auto input = IndexFactory::CreateStorage("FileReadStorage");
       ASSERT_EQ(0, input->open(path, false));
@@ -397,6 +402,57 @@ TEST_F(DiskAnnSearcherTest, LegacyCompactDocumentSlots) {
   }
 }
 
+TEST_F(DiskAnnSearcherTest, MarkedLegacyKeyedFileKeepsEveryPosting) {
+  constexpr uint32_t count = 16;
+  auto holder = make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dim);
+  std::multiset<std::pair<uint64_t, float>> expected;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint64_t key = i % 7 == 0 ? 700 : i;
+    ASSERT_TRUE(holder->emplace(key, NumericalVector<float>(dim, i)));
+    expected.emplace(key, i);
+  }
+  Params params;
+  params.set(PARAM_DISKANN_BUILDER_MAX_DEGREE, 8);
+  params.set(PARAM_DISKANN_BUILDER_LIST_SIZE, 16);
+  params.set(PARAM_DISKANN_BUILDER_MAX_PQ_CHUNK_NUM, 4);
+  auto builder = IndexFactory::CreateBuilder("DiskAnnBuilder");
+  ASSERT_EQ(0, builder->init(*_index_meta_ptr, params));
+  ASSERT_EQ(0, builder->train(holder));
+  ASSERT_EQ(0, builder->build(holder));
+  const auto path = _dir + "legacy_keyed_slots";
+  auto dump = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, dump->create(path));
+  ASSERT_EQ(0, builder->dump(dump));
+  // Older keyed providers wrote a separate physical layout, with the
+  // ordinary mapping sorted by key. Both postings and holes were allowed.
+  std::array<uint32_t, count + 2> layout;
+  std::iota(layout.begin(), layout.begin() + count, 0U);
+  std::fill(layout.begin() + count, layout.end(), UINT32_MAX);
+  ASSERT_EQ(sizeof(layout), dump->write(layout.data(), sizeof(layout)));
+  const auto crc = zvec::ailego::Crc32c::Hash(layout.data(), sizeof(layout));
+  ASSERT_EQ(0, dump->append("PhysicalVectorSlots.v1", sizeof(layout), 0, crc));
+  ASSERT_EQ(0, dump->close());
+
+  auto input = IndexFactory::CreateStorage("FileReadStorage");
+  ASSERT_EQ(0, input->open(path, false));
+  params.set(PARAM_DISKANN_SEARCHER_DOCUMENT_IDS, true);
+  auto searcher = IndexFactory::CreateStreamer("DiskAnnStreamer");
+  ASSERT_EQ(0, searcher->init(*_index_meta_ptr, params));
+  ASSERT_EQ(0, searcher->open(input));
+  auto provider = searcher->create_provider();
+  ASSERT_EQ(count, provider->slot_count());
+  auto iter = provider->create_slot_iterator();
+  ASSERT_NE(nullptr, iter);
+  std::multiset<std::pair<uint64_t, float>> actual;
+  for (; iter->is_valid(); iter->next()) {
+    const auto *row = static_cast<const float *>(iter->data());
+    ASSERT_NE(nullptr, row);
+    actual.emplace(iter->key(), *row);
+  }
+  EXPECT_EQ(0, iter->status());
+  EXPECT_EQ(expected, actual);
+}
+
 TEST_F(DiskAnnSearcherTest, TestGeneral) {
   IndexBuilder::Pointer builder = IndexFactory::CreateBuilder("DiskAnnBuilder");
   ASSERT_NE(builder, nullptr);
@@ -456,7 +512,7 @@ TEST_F(DiskAnnSearcherTest, TestGeneral) {
     DiskAnnSearcherEntity::QuantizerMetaBuffer quantizer_meta_buffer;
     ASSERT_EQ(0, malformed_entity.read_pq_quantizer_meta_buffer(
                      &quantizer_meta_buffer));
-    auto pq_quantizer = DiskAnnQuantizer::create_quantizer_from_meta_buffer(
+    auto pq_quantizer = DiskAnnUtil::create_quantizer_from_meta_buffer(
         quantizer_meta_buffer.bytes, *_index_meta_ptr,
         static_cast<uint32_t>(malformed_entity.pq_chunk_num()),
         malformed_entity.legacy_pq_layout());

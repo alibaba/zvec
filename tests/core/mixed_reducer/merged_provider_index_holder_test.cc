@@ -18,22 +18,75 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <new>
 #include <utility>
 #include <vector>
 #include <gtest/gtest.h>
+#include <turbo/quantizer/common/pq_training_samples.h>
 #include <turbo/quantizer/fp32_quantizer/fp32_quantizer.h>
 #include <zvec/ailego/container/vector.h>
+#include <zvec/ailego/internal/platform.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
 #include "mixed_reducer/mixed_reducer_params.h"
 #include "mixed_reducer/mixed_streamer_reducer.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
 
+namespace {
+thread_local bool g_track_pool_peak = false;
+thread_local size_t g_tracked_pool_peak = 0;
+
+void *AllocAlignedForTest(std::size_t size, std::align_val_t al) noexcept {
+  if (g_track_pool_peak) {
+    const size_t used = zvec::ailego::MemoryLimitPool::get_instance().used();
+    if (used > g_tracked_pool_peak) {
+      g_tracked_pool_peak = used;
+    }
+  }
+  const size_t align = std::max(static_cast<size_t>(al), sizeof(void *));
+  return ailego_aligned_malloc(std::max<size_t>(size, 1), align);
+}
+}  // namespace
+
+void *operator new(std::size_t size, std::align_val_t al) {
+  void *ptr = AllocAlignedForTest(size, al);
+  if (!ptr) throw std::bad_alloc();
+  return ptr;
+}
+
+void *operator new(std::size_t size, std::align_val_t al,
+                   const std::nothrow_t &) noexcept {
+  return AllocAlignedForTest(size, al);
+}
+
+void operator delete(void *ptr, std::align_val_t) noexcept {
+  ailego_aligned_free(ptr);
+}
+
+void operator delete(void *ptr, std::align_val_t,
+                     const std::nothrow_t &) noexcept {
+  ailego_aligned_free(ptr);
+}
+
+void operator delete(void *ptr, std::size_t, std::align_val_t) noexcept {
+  ailego_aligned_free(ptr);
+}
+
 namespace zvec {
 namespace core {
+namespace testing {
+int &merged_iterator_create_failures();
+}  // namespace testing
 namespace {
 
 constexpr size_t kDimension = 2;
+
+struct RestoreTestBudget {
+  ~RestoreTestBudget() {
+    EXPECT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(capacity));
+  }
+  const size_t capacity{ailego::PoolPayloadBudget::get_instance().capacity()};
+};
 
 template <IndexMeta::DataType DT = IndexMeta::DataType::DT_FP32,
           typename T = float>
@@ -299,19 +352,21 @@ struct IteratorReadFailure {
   IteratorFailureOperation operation{IteratorFailureOperation::kValidity};
   size_t ordinal{0};
   bool enabled{true};
+  int error{IndexError_ReadData};
+  size_t data_reads{0};
 };
 
 class FailingIteratorProvider final
     : public MultiPassIndexProvider<IndexMeta::DataType::DT_FP32> {
  public:
   FailingIteratorProvider(std::shared_ptr<IteratorReadFailure> failure,
-                          size_t count)
+                          size_t count, uint64_t key_stride = 1)
       : MultiPassIndexProvider(kDimension), failure_(std::move(failure)) {
     for (size_t i = 0; i < count; ++i) {
       ailego::NumericalVector<float> vector(kDimension);
       vector[0] = static_cast<float>(i);
       vector[1] = static_cast<float>(i) + 0.5F;
-      EXPECT_TRUE(this->emplace(i, std::move(vector)));
+      EXPECT_TRUE(this->emplace(i * key_stride, std::move(vector)));
     }
   }
 
@@ -332,6 +387,7 @@ class FailingIteratorProvider final
              delegate_->is_valid();
     }
     const void *data() const override {
+      ++failure_->data_reads;
       return failed(IteratorFailureOperation::kData) ? nullptr
                                                      : delegate_->data();
     }
@@ -352,7 +408,7 @@ class FailingIteratorProvider final
     bool failed(IteratorFailureOperation operation) const {
       if (failure_->enabled && failure_->operation == operation &&
           failure_->ordinal == ordinal_) {
-        status_ = IndexError_ReadData;
+        status_ = failure_->error;
       }
       return status_ != 0;
     }
@@ -367,10 +423,12 @@ class FailingIteratorProvider final
 };
 
 IndexStreamer::Pointer MakeFailingIteratorStreamer(
-    const std::shared_ptr<IteratorReadFailure> &failure, size_t count) {
+    const std::shared_ptr<IteratorReadFailure> &failure, size_t count,
+    uint64_t key_stride = 1) {
   return std::make_shared<TestStreamer>(
-      [failure, count](size_t) {
-        return std::make_shared<FailingIteratorProvider>(failure, count);
+      [failure, count, key_stride](size_t) {
+        return std::make_shared<FailingIteratorProvider>(failure, count,
+                                                         key_stride);
       },
       std::make_shared<ProviderLifetimeStats>());
 }
@@ -493,9 +551,12 @@ TEST(MergedProviderIndexHolderTest, OrdinalKeyPassPreservesIteratorReadError) {
       failure->operation = operation;
       failure->ordinal = failed_ordinal;
       failure->enabled = false;
+      // Use sparse keys (stride=2) so create_ordinal_reader() runs the
+      // build_ordinal_map() key-pass instead of the consecutive-key fast path.
       MergedProviderIndexHolder holder(
           IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
-          {MakeSource(MakeFailingIteratorStreamer(failure, 3))});
+          {MakeSource(
+              MakeFailingIteratorStreamer(failure, 3, /*key_stride=*/2))});
       ASSERT_EQ(0, holder.init({}));
       failure->enabled = true;
       OrdinalAccessHolder::Reader::Pointer reader;
@@ -853,6 +914,51 @@ TEST(MergedProviderIndexHolderTest, ConverterUsesReducerThreadPool) {
   EXPECT_TRUE(builder->build_used_expected_pool);
 }
 
+TEST(MergedProviderIndexHolderTest,
+     SourceErrorDuringConversionStopsBeforeBuilderTraining) {
+  class Converter final : public ThreadRecordingConverter {
+   public:
+    using ThreadRecordingConverter::ThreadRecordingConverter;
+    int train(IndexHolder::Pointer input, IndexThreads::Pointer) override {
+      auto iter = input->create_iterator();
+      EXPECT_NE(nullptr, iter);
+      for (; iter && iter->is_valid(); iter->next()) {
+        if (!iter->data() || iter->status() != 0) break;
+        ++rows_seen;
+      }
+      return 0;
+    }
+    size_t rows_seen{0};
+  };
+
+  RestoreTestBudget restore;
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(64UL << 20));
+  auto failure = std::make_shared<IteratorReadFailure>();
+  failure->operation = IteratorFailureOperation::kData;
+  failure->ordinal = 1;
+  auto source = MakeFailingIteratorStreamer(failure, 3);
+  ailego::ThreadPool pool(1, false);
+  for (bool prefer_ordinal_reads : {false, true}) {
+    SCOPED_TRACE(prefer_ordinal_reads);
+    auto builder = std::make_shared<RetainingTestBuilder>("IVFBuilder");
+    auto converter = std::make_shared<Converter>(source->meta(), &pool);
+    MixedStreamerReducer reducer;
+    ailego::Params params;
+    params.set(PARAM_MIXED_STREAMER_REDUCER_NUM_OF_ADD_THREADS, 1);
+    params.set(PARAM_MIXED_STREAMER_REDUCER_PREFER_ORDINAL_INPUT,
+               prefer_ordinal_reads);
+    ASSERT_EQ(0, reducer.init(params));
+    reducer.set_thread_pool(&pool);
+    ASSERT_EQ(0, reducer.set_target_streamer_wiht_info(
+                     builder, source, converter, nullptr,
+                     IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension)));
+    ASSERT_EQ(0, reducer.feed_streamer_with_reformer(source, nullptr));
+    EXPECT_EQ(IndexError_ReadData, reducer.reduce({}));
+    EXPECT_EQ(1u, converter->rows_seen);
+    EXPECT_EQ(0u, builder->train_calls);
+  }
+}
+
 TEST(MergedProviderIndexHolderTest, PlainTurboFp32KeepsOrdinalReads) {
   auto source = MakeStreamer({{0, 0.0F}, {1, 1.0F}});
   auto quantizer = std::make_shared<turbo::Fp32Quantizer>();
@@ -929,10 +1035,9 @@ TEST(MergedProviderIndexHolderTest, QuantizerDecodeFailuresPropagate) {
         quantizer->fail = !short_output;
         quantizer->short_output = short_output;
         iter->next();
-        const void *placeholder = iter->data();
-        ASSERT_NE(nullptr, placeholder);
-        EXPECT_EQ(placeholder, iter->data());
+        EXPECT_EQ(nullptr, iter->data());
         EXPECT_FALSE(iter->is_valid());
+        EXPECT_EQ(error, iter->status());
       }
       EXPECT_EQ(error, holder.status());
     }
@@ -953,7 +1058,7 @@ TEST(MergedProviderIndexHolderTest, RejectsQuantizerMetaMismatch) {
   }
 }
 
-TEST(MergedProviderIndexHolderTest, FailedReadKeepsRepeatedDataCallsSafe) {
+TEST(MergedProviderIndexHolderTest, ExposesOnlySuccessfullyReadRows) {
   auto source = MakeSource(MakeStreamer({{0, 0.0F}, {1, 1.0F}}));
   auto reformer = std::make_shared<ReadFailureReformer>();
   source.reformer = reformer;
@@ -964,22 +1069,22 @@ TEST(MergedProviderIndexHolderTest, FailedReadKeepsRepeatedDataCallsSafe) {
   auto iter = holder.create_iterator();
   ASSERT_NE(nullptr, iter);
   ASSERT_TRUE(iter->is_valid());
-  reformer->fail = true;
   const void *data = iter->data();
   ASSERT_NE(nullptr, data);
+  reformer->fail = true;
+  reformer->failed_value = 1.0F;
+  EXPECT_EQ(data, iter->data());
+  iter->next();
+  EXPECT_EQ(nullptr, iter->data());
   EXPECT_FALSE(iter->is_valid());
   EXPECT_EQ(IndexError_ReadData, holder.status());
-  EXPECT_EQ(
-      std::string(holder.element_size(), 0),
-      std::string(static_cast<const char *>(data), holder.element_size()));
-  EXPECT_EQ(data, iter->data());
-  // An error remains terminal even though the current pointer stays safe.
   iter->next();
   EXPECT_FALSE(iter->is_valid());
   EXPECT_EQ(nullptr, holder.create_iterator());
 }
 
-TEST(MergedProviderIndexHolderTest, UniformUint4RejectsFailedVectorReads) {
+void CheckConverterRejectsFailedVectorReads(
+    const char *name, const char *metric = "SquaredEuclidean") {
   // A failure on the last record must not train successfully from zeros.
   for (float failed_value : {0.0F, 2.0F}) {
     SCOPED_TRACE(failed_value);
@@ -991,16 +1096,39 @@ TEST(MergedProviderIndexHolderTest, UniformUint4RejectsFailedVectorReads) {
         IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
         std::vector<MergedProviderIndexHolder::Source>{source});
     ASSERT_EQ(0, holder->init({}));
-    auto converter = IndexFactory::CreateConverter("UniformUint4Converter");
+    auto converter = IndexFactory::CreateConverter(name);
     ASSERT_NE(nullptr, converter);
     IndexMeta meta(IndexMeta::DataType::DT_FP32, kDimension);
-    meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+    meta.set_metric(metric, 0, ailego::Params());
     ASSERT_EQ(0, converter->init(meta, {}));
     reformer->failed_value = failed_value;
     reformer->fail = true;
     EXPECT_EQ(IndexError_ReadData, converter->train(holder));
     EXPECT_EQ(IndexError_ReadData, holder->status());
     EXPECT_EQ(0u, converter->stats().trained_count());
+  }
+}
+
+TEST(MergedProviderIndexHolderTest, UniformUint4RejectsFailedVectorReads) {
+  CheckConverterRejectsFailedVectorReads("UniformUint4Converter");
+}
+
+TEST(MergedProviderIndexHolderTest, UniformUint7And8RejectFailedVectorReads) {
+  for (const char *name : {"UniformUint7Converter", "UniformUint8Converter"}) {
+    SCOPED_TRACE(name);
+    CheckConverterRejectsFailedVectorReads(name);
+  }
+}
+
+TEST(MergedProviderIndexHolderTest, MipsRejectsFailedVectorReads) {
+  CheckConverterRejectsFailedVectorReads("MipsConverter", "InnerProduct");
+}
+
+TEST(MergedProviderIndexHolderTest, IntegerQuantizersRejectFailedVectorReads) {
+  for (const char *name :
+       {"Int8QuantizerConverter", "Int4QuantizerConverter"}) {
+    SCOPED_TRACE(name);
+    CheckConverterRejectsFailedVectorReads(name);
   }
 }
 
@@ -1061,8 +1189,8 @@ TEST(MergedProviderIndexHolderTest, FullSlotsPreserveNullsAndCacheFilter) {
     return id == 0;
   });
   MergedProviderIndexHolder holder(
-      IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
-      {first, second});
+      IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension), {first, second},
+      {}, false, true, 0);
   ASSERT_EQ(0, holder.init(filter));
   const std::vector<std::pair<uint64_t, float>> expected{
       {0, 1}, {2, 3}, {4, 10}, {6, 12}};
@@ -1100,7 +1228,8 @@ TEST(MergedProviderIndexHolderTest, FullSlotFilterCrossesWordBoundaries) {
   });
   MergedProviderIndexHolder holder(
       IndexQueryMeta(IndexMeta::DT_FP32, kDimension),
-      {MakeSource(MakeStreamer(first)), MakeSource(MakeStreamer(second))});
+      {MakeSource(MakeStreamer(first)), MakeSource(MakeStreamer(second))}, {},
+      false, true, 0);
   ASSERT_EQ(0, holder.init(filter));
   EXPECT_EQ(134U, holder.slot_count());
   EXPECT_EQ(expected, ReadAll(&holder));
@@ -1141,6 +1270,10 @@ TEST(MergedProviderIndexHolderTest, OrdinalReadsReuseFilterAndOneProvider) {
   OrdinalAccessHolder::Reader::Pointer reader;
   ASSERT_EQ(0, holder.create_ordinal_reader(&reader));
   ASSERT_NE(nullptr, reader);
+  const auto planned_provider_count = lifetime->created_count;
+  OrdinalAccessHolder::Reader::Pointer second_reader;
+  ASSERT_EQ(0, holder.create_ordinal_reader(&second_reader));
+  EXPECT_EQ(planned_provider_count, lifetime->created_count);
   EXPECT_EQ(0u, lifetime->live_count);
   const auto expected = ReadAll(&holder);
   for (size_t ordinal : {2u, 0u, 1u, 0u, 2u}) {
@@ -1373,12 +1506,15 @@ TEST(MergedProviderIndexHolderTest, OrdinalReadsRejectChangedOrMissingSource) {
       auto owner = std::make_shared<TestStreamer>(
           [change_at, failure](size_t created) -> IndexProvider::Pointer {
             if (created < change_at) {
-              return MakeProvider({{7, 10.0f}});
+              return MakeProvider({{7, 10.0f}, {9, 20.0f}});
             }
             if (failure == 0) return nullptr;
             if (failure == 1) return MakeProvider({});
-            if (failure == 2) return MakeProvider({{7, 10.0f}}, kDimension + 1);
-            return MakeProvider({{8, 10.0f}});  // Same count, old key missing.
+            if (failure == 2) {
+              return MakeProvider({{7, 10.0f}, {9, 20.0f}}, kDimension + 1);
+            }
+            return MakeProvider(
+                {{8, 10.0f}, {10, 20.0f}});  // Same count, old keys missing.
           },
           lifetime);
       MergedProviderIndexHolder holder(
@@ -1387,23 +1523,21 @@ TEST(MergedProviderIndexHolderTest, OrdinalReadsRejectChangedOrMissingSource) {
       ASSERT_EQ(0, holder.init(IndexFilter()));
       OrdinalAccessHolder::Reader::Pointer reader;
       const int ret = holder.create_ordinal_reader(&reader);
-      if (change_at == 1 && failure != 3) {
+      if (change_at == 1) {
         EXPECT_NE(0, ret);
+        if (failure == 3) {
+          EXPECT_EQ(IndexError_Mismatch, ret);
+        }
         EXPECT_EQ(nullptr, reader);
       } else {
         ASSERT_EQ(0, ret);
         uint64_t key = 0;
         const void *data = nullptr;
         const int read_ret = reader->read(0, &key, &data);
-        // A changed key before mapping belongs to the new consistent pass;
-        // losing a mapped key after mapping is an error.
-        if (change_at == 1 && failure == 3) {
-          EXPECT_EQ(0, read_ret);
-        } else {
-          EXPECT_NE(0, read_ret);
-          EXPECT_EQ(nullptr, data);
-          EXPECT_EQ(read_ret, holder.status());
-        }
+        // Losing a mapped key after mapping is an error.
+        EXPECT_NE(0, read_ret);
+        EXPECT_EQ(nullptr, data);
+        EXPECT_EQ(read_ret, holder.status());
       }
       reader.reset();
       EXPECT_EQ(0u, lifetime->live_count);
@@ -1465,7 +1599,8 @@ TEST(MergedProviderIndexHolderTest,
   source.need_revert = true;
   source.reformer = reformer;
   MergedProviderIndexHolder holder(
-      IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension), {source});
+      IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension), {source}, {},
+      /*prefer_ordinal_reads=*/true);
   ASSERT_EQ(0, holder.init(IndexFilter()));
   OrdinalAccessHolder::Reader::Pointer reader;
   EXPECT_EQ(IndexError_NotImplemented, holder.create_ordinal_reader(&reader));
@@ -1546,7 +1681,7 @@ TEST(MergedProviderIndexHolderTest, RejectsVectorCountChangesWithSameSlots) {
         lifetime);
     MergedProviderIndexHolder holder(
         IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
-        {MakeSource(owner)});
+        {MakeSource(owner)}, {}, false, true, 0);
     IndexFilter filter;
     filter.set([](uint64_t id) { return id == 1; });
     ASSERT_EQ(0, holder.init(filter));
@@ -1584,6 +1719,760 @@ TEST(MergedProviderIndexHolderTest, RejectsProviderMetaChangeBetweenPasses) {
   EXPECT_EQ(0u, lifetime->live_count);
 }
 
+
+TEST(MergedProviderIndexHolderTest,
+     SequentialIteratorNoMemoryDoesNotPoisonRetry) {
+  struct ResetFaultGuard {
+    ~ResetFaultGuard() {
+      testing::merged_iterator_create_failures() = 0;
+    }
+  } reset_guard;
+  auto failure = std::make_shared<IteratorReadFailure>();
+  failure->operation = IteratorFailureOperation::kData;
+  failure->ordinal = 1;
+  failure->enabled = false;
+  failure->error = IndexError_NoMemory;
+
+  MergedProviderIndexHolder holder(
+      IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+      {MakeSource(MakeFailingIteratorStreamer(failure, 3))}, {},
+      /*prefer_ordinal_reads=*/true);
+  ASSERT_EQ(0, holder.init(IndexFilter()));
+
+  testing::merged_iterator_create_failures() = 1;
+  IndexHolder::Iterator::Pointer iter;
+  EXPECT_EQ(IndexError_NoMemory, CreateHolderIterator(&holder, &iter));
+  EXPECT_EQ(0, holder.status());
+
+  failure->enabled = true;
+  ASSERT_EQ(0, CreateHolderIterator(&holder, &iter));
+  EXPECT_NE(nullptr, iter->data());
+  iter->next();
+  EXPECT_EQ(nullptr, iter->data());
+  EXPECT_EQ(IndexError_NoMemory, iter->status());
+  iter.reset();
+  EXPECT_EQ(0, holder.status());
+
+  failure->enabled = false;
+  EXPECT_EQ((std::vector<std::pair<uint64_t, float>>{
+                {0, 0.0F}, {1, 1.0F}, {2, 2.0F}}),
+            ReadAll(&holder));
+}
+
+TEST(MergedProviderIndexHolderTest,
+     PqSamplingSkipsUnselectedVectorReadsAndPropagatesSelectedError) {
+  static constexpr size_t kTotal = 200;
+  static constexpr size_t kLimit = 16;
+  static constexpr size_t kVecBytes = kDimension * sizeof(float);
+  auto failure = std::make_shared<IteratorReadFailure>();
+  failure->operation = IteratorFailureOperation::kData;
+  failure->enabled = false;
+  failure->error = IndexError_ReadData;
+
+  auto source = MakeSource(MakeFailingIteratorStreamer(failure, kTotal));
+  auto holder = std::make_shared<MergedProviderIndexHolder>(
+      source.provider_meta,
+      std::vector<MergedProviderIndexHolder::Source>{source});
+  ASSERT_EQ(0, holder->init({}));
+  EXPECT_EQ(1u, failure->data_reads);
+  failure->data_reads = 0;
+
+  std::vector<uint8_t> sampled;
+  ASSERT_EQ(0, turbo::CollectPqTrainingSamplesStatus(holder, kLimit, kVecBytes,
+                                                     &sampled));
+  EXPECT_EQ(kLimit, failure->data_reads);
+  ASSERT_EQ(kLimit * kVecBytes, sampled.size());
+
+  float v[kDimension] = {};
+  std::memcpy(v, sampled.data() + (kLimit / 2) * kVecBytes, kVecBytes);
+  failure->data_reads = 0;
+  failure->enabled = true;
+  failure->ordinal = static_cast<size_t>(v[0]);
+  std::vector<uint8_t> failed_samples;
+  EXPECT_EQ(IndexError_ReadData,
+            turbo::CollectPqTrainingSamplesStatus(holder, kLimit, kVecBytes,
+                                                  &failed_samples));
+  EXPECT_TRUE(failed_samples.empty());
+  EXPECT_LE(failure->data_reads, kLimit);
+}
+
+class LegacyThreeArgStreamerReducer final : public IndexStreamerReducer {
+ public:
+  int init(const ailego::Params &) override {
+    return 0;
+  }
+  int cleanup() override {
+    return 0;
+  }
+  int reduce(const IndexFilter &) override {
+    return 0;
+  }
+  int dump(const IndexDumper::Pointer &) override {
+    return 0;
+  }
+  const Stats &stats() const override {
+    return stats_;
+  }
+  int set_target_streamer_wiht_info(
+      const IndexBuilder::Pointer, const IndexStreamer::Pointer,
+      const IndexConverter::Pointer, const IndexReformer::Pointer = nullptr,
+      const IndexQueryMeta & = IndexQueryMeta(),
+      const std::shared_ptr<zvec::turbo::Quantizer> & = nullptr) override {
+    return 0;
+  }
+  int feed_streamer_with_reformer(
+      IndexStreamer::Pointer, const IndexReformer::Pointer,
+      const std::shared_ptr<zvec::turbo::Quantizer> & = nullptr) override {
+    ++fed_count_;
+    return 0;
+  }
+  size_t fed_count() const {
+    return fed_count_;
+  }
+
+ private:
+  Stats stats_{};
+  size_t fed_count_{0};
+};
+
+INDEX_FACTORY_REGISTER_STREAMER_REDUCER(LegacyThreeArgStreamerReducer);
+
+TEST(MergedProviderIndexHolderTest,
+     LegacyThreeArgStreamerReducerCompilesAndRegistersWithFactory) {
+  auto reducer =
+      IndexFactory::CreateStreamerReducer("LegacyThreeArgStreamerReducer");
+  ASSERT_NE(nullptr, reducer);
+  ASSERT_EQ(0, reducer->feed_streamer_with_reformer(MakeStreamer({{0, 1.0F}}),
+                                                    nullptr));
+  auto *typed = dynamic_cast<LegacyThreeArgStreamerReducer *>(reducer.get());
+  ASSERT_NE(nullptr, typed);
+  EXPECT_EQ(1u, typed->fed_count());
+}
+
+struct RestoreMemoryPoolGuard {
+  size_t capacity{ailego::MemoryLimitPool::get_instance().capacity()};
+  ~RestoreMemoryPoolGuard() {
+    (void)ailego::MemoryLimitPool::get_instance().init(capacity);
+  }
+};
+
+class SyntheticKeyProvider final : public IndexProvider {
+ public:
+  SyntheticKeyProvider(size_t count, float value_base = 0.0f,
+                       uint64_t key_base = 0, uint64_t key_stride = 1)
+      : count_(count),
+        value_base_(value_base),
+        key_base_(key_base),
+        key_stride_(key_stride) {}
+
+  SyntheticKeyProvider(std::vector<uint64_t> explicit_keys, float value_base)
+      : count_(explicit_keys.size()),
+        value_base_(value_base),
+        explicit_keys_(std::move(explicit_keys)) {}
+
+  class Iter final : public IndexProvider::Iterator {
+   public:
+    explicit Iter(const SyntheticKeyProvider *owner) : owner_(owner) {}
+    const void *data() const override {
+      owner_->fill_row(pos_, row_);
+      return row_;
+    }
+    bool is_valid() const override {
+      return pos_ < owner_->count_;
+    }
+    uint64_t key() const override {
+      return owner_->explicit_keys_.empty()
+                 ? (owner_->key_base_ +
+                    static_cast<uint64_t>(pos_) * owner_->key_stride_)
+                 : owner_->explicit_keys_[pos_];
+    }
+    void next() override {
+      ++pos_;
+    }
+
+   private:
+    const SyntheticKeyProvider *owner_;
+    size_t pos_{0};
+    mutable float row_[kDimension]{};
+  };
+
+  IndexProvider::Iterator::Pointer create_iterator() override {
+    return std::make_unique<Iter>(this);
+  }
+  size_t count() const override {
+    return count_;
+  }
+  size_t dimension() const override {
+    return kDimension;
+  }
+  IndexMeta::DataType data_type() const override {
+    return IndexMeta::DataType::DT_FP32;
+  }
+  size_t element_size() const override {
+    return sizeof(float) * kDimension;
+  }
+  const void *get_vector(uint64_t key) const override {
+    if (!explicit_keys_.empty()) {
+      for (size_t i = 0; i < explicit_keys_.size(); ++i) {
+        if (explicit_keys_[i] == key) {
+          fill_row(i, vec_);
+          return vec_;
+        }
+      }
+      return nullptr;
+    }
+    if (key < key_base_ || (key - key_base_) % key_stride_ != 0) return nullptr;
+    const size_t pos = static_cast<size_t>((key - key_base_) / key_stride_);
+    if (pos >= count_) return nullptr;
+    fill_row(pos, vec_);
+    return vec_;
+  }
+  int get_vector(uint64_t, IndexStorage::MemoryBlock &) const override {
+    return IndexError_NotImplemented;
+  }
+  const std::string &owner_class() const override {
+    static const std::string kName = "SyntheticKeyProvider";
+    return kName;
+  }
+
+ private:
+  void fill_row(size_t pos, float *out) const {
+    out[0] = value_base_ + static_cast<float>(pos + 1);
+    out[1] = static_cast<float>((pos % 97) + 1);
+  }
+
+  size_t count_{0};
+  float value_base_{0.0f};
+  uint64_t key_base_{0};
+  uint64_t key_stride_{1};
+  std::vector<uint64_t> explicit_keys_;
+  mutable float vec_[kDimension]{};
+};
+
+void VerifyReaderAndIterator(MergedProviderIndexHolder *holder,
+                             const std::vector<uint64_t> &expected,
+                             size_t sample_step = 1, size_t reader_budget = 0) {
+  ASSERT_EQ(expected.size(), holder->count());
+  OrdinalAccessHolder::Reader::Pointer reader;
+  {
+    ailego::MemoryReservation filler;
+    if (reader_budget > 0) {
+      auto &pool = ailego::MemoryLimitPool::get_instance();
+      ASSERT_NO_THROW(
+          filler.add(pool.capacity() - pool.used() - reader_budget));
+    }
+    ASSERT_EQ(0, holder->create_ordinal_reader(&reader));
+  }
+  const size_t step = std::max<size_t>(1, sample_step);
+  auto check = [&](size_t rank) {
+    uint64_t out_key = 0;
+    const void *data = nullptr;
+    ASSERT_EQ(0, reader->read(rank, &out_key, &data));
+    EXPECT_EQ(rank, out_key);
+    EXPECT_FLOAT_EQ(static_cast<float>(expected[rank] + 1),
+                    *static_cast<const float *>(data));
+  };
+  for (size_t r = 0; r < expected.size(); r += step) check(r);
+  if (!expected.empty()) check(expected.size() - 1);
+
+  auto iter = holder->create_iterator();
+  size_t seen = 0;
+  for (; iter->is_valid(); iter->next(), ++seen) {
+    ASSERT_LT(seen, expected.size());
+    EXPECT_FLOAT_EQ(static_cast<float>(expected[seen] + 1),
+                    *static_cast<const float *>(iter->data()));
+  }
+  EXPECT_EQ(expected.size(), seen);
+  EXPECT_EQ(0, iter->status());
+}
+
+TEST(MergedProviderIndexHolderTest,
+     FilterBlockRepresentationsAndHighFilterBudget) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  RestoreMemoryPoolGuard restore_pool;
+  ASSERT_EQ(0, pool.init(64UL << 20));
+
+  // 1. All 5 compact FilterBlock encodings + partial tail, verified with full
+  //    OrdinalMap and tight-budget (1 KB) direct filter_blocks fallback.
+  static constexpr size_t kMixedTotal = 5 * 16384 + 5000;
+  auto mixed_keep = [](uint64_t k) -> bool {
+    const size_t chunk = k / 16384;
+    const size_t loc = k % 16384;
+    if (chunk == 0) return loc < 100 && (loc % 10) == 0;  // kKeptSparse16
+    if (chunk == 1) return true;                          // kAllKept
+    if (chunk == 2) return !(loc >= 300 && loc < 350);    // kRunSparse
+    if (chunk == 3)
+      return !(loc < 7500 && (loc % 50) == 49);  // kFilteredSparse
+    if (chunk == 4)
+      return loc >= 2048 && loc < 6144 && (loc % 2) == 0;  // trimmed kBitmap
+    return loc >= 70 && ((loc - 70) % 100) < 55;           // partial tail runs
+  };
+  std::vector<uint64_t> mixed_expected;
+  for (uint64_t k = 0; k < kMixedTotal; ++k) {
+    if (mixed_keep(k)) mixed_expected.push_back(k);
+  }
+  auto mixed_owner = std::make_shared<TestStreamer>(
+      [](size_t) -> IndexProvider::Pointer {
+        return std::make_shared<SyntheticKeyProvider>(kMixedTotal);
+      },
+      std::make_shared<ProviderLifetimeStats>());
+  for (size_t reader_budget : {size_t{0}, size_t{1024}}) {
+    MergedProviderIndexHolder holder(
+        IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+        {MakeSource(mixed_owner)}, {}, /*prefer_ordinal_reads=*/true);
+    IndexFilter filter;
+    filter.set([&](uint64_t k) { return !mixed_keep(k); });
+    ASSERT_EQ(0, holder.init(filter));
+    VerifyReaderAndIterator(&holder, mixed_expected, /*sample_step=*/19,
+                            reader_budget);
+  }
+
+  // 2. Tight-budget encodings: 2.62M high-filter (keep_0 + 513 spread + split
+  //    sparse/bitmap/tail), 20-block multi-page directory, zero-overlap 2-chunk
+  //    bitmaps, and incompressible chunk over-budget rejection.
+  static constexpr size_t kMillion = 2621440u;
+  static constexpr uint64_t kStride513 = kMillion / 513u;
+  struct BudgetCase {
+    const char *name;
+    size_t total;
+    size_t budget;
+    std::function<bool(uint64_t)> keep;
+  };
+  const std::vector<BudgetCase> cases = {
+      {"keep_0_million", kMillion, 5000u, [](uint64_t) { return false; }},
+      {"spread_513_million", kMillion, 5000u,
+       [](uint64_t k) {
+         return k < 513u * kStride513 && (k % kStride513) == 0u;
+       }},
+      {"partial_sparse_split_million", kMillion, 5000u,
+       [](uint64_t k) {
+         if (k < 500u && (k % 10u) == 0u) return true;
+         if (k >= 16384u && k < 16984u && ((k - 16384u) % 2u) == 0u)
+           return true;
+         return k >= kMillion - 100u && k < kMillion - 70u &&
+                ((k - (kMillion - 100u)) % 3u) == 0u;
+       }},
+      {"paged_directory_20_blocks", 20u * 16384u, 5000u,
+       [](uint64_t k) { return (k % 16384u) != 500u; }},
+      {"two_chunk_zero_overlap_bitmaps", 32768u, 4700u,
+       [](uint64_t k) { return (k % 2u) == 0u; }},
+  };
+  for (const auto &bc : cases) {
+    SCOPED_TRACE(bc.name);
+    std::vector<uint64_t> expected;
+    for (uint64_t k = 0; k < bc.total; ++k) {
+      if (bc.keep(k)) expected.push_back(k);
+    }
+    auto owner = std::make_shared<TestStreamer>(
+        [total = bc.total](size_t) -> IndexProvider::Pointer {
+          return std::make_shared<SyntheticKeyProvider>(total);
+        },
+        std::make_shared<ProviderLifetimeStats>());
+    ailego::MemoryReservation filler;
+    ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - bc.budget));
+    MergedProviderIndexHolder holder(
+        IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+        {MakeSource(owner)}, {}, /*prefer_ordinal_reads=*/true);
+    IndexFilter filter;
+    filter.set([&](uint64_t k) { return !bc.keep(k); });
+    ASSERT_EQ(0, holder.init(filter));
+    VerifyReaderAndIterator(&holder, expected,
+                            std::max<size_t>(1, expected.size() / 128));
+  }
+
+  // Incompressible 16,384-row 50%-kept chunk needs 2,048 B -> NoMemory.
+  {
+    auto owner = std::make_shared<TestStreamer>(
+        [](size_t) -> IndexProvider::Pointer {
+          return std::make_shared<SyntheticKeyProvider>(16384u);
+        },
+        std::make_shared<ProviderLifetimeStats>());
+    ailego::MemoryReservation filler;
+    ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - 1500u));
+    MergedProviderIndexHolder holder(
+        IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+        {MakeSource(owner)}, {}, /*prefer_ordinal_reads=*/true);
+    IndexFilter filter;
+    filter.set([](uint64_t k) { return (k % 2u) != 0u; });
+    EXPECT_EQ(IndexError_NoMemory, holder.init(filter));
+  }
+}
+
+TEST(MergedProviderIndexHolderTest, OrdinalMapBudgetKeyWidthAndWeakOwnership) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  RestoreMemoryPoolGuard restore_pool;
+  ASSERT_EQ(0, pool.init(64UL << 20));
+  static constexpr uint64_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+  static constexpr size_t kConsecRows = 262144u;
+  auto lifetime = std::make_shared<ProviderLifetimeStats>();
+
+  // 1. Exact UINT32_MAX kept (+ filtered >UINT32_MAX) stays 32-bit.
+  {
+    std::vector<uint64_t> keys;
+    for (size_t i = 0; i < 511u; ++i) keys.push_back(i * 2u);
+    keys.push_back(kMaxU32);
+    keys.push_back(kMaxU32 + 1000u);
+    auto owner = std::make_shared<TestStreamer>(
+        [keys](size_t) -> IndexProvider::Pointer {
+          return std::make_shared<SyntheticKeyProvider>(keys, 1000.0f);
+        },
+        lifetime);
+    MergedProviderIndexHolder h32(
+        IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+        {MakeSource(owner)}, {}, /*prefer_ordinal_reads=*/true);
+    IndexFilter f32;
+    f32.set([](uint64_t k) { return k > kMaxU32; });
+    ASSERT_EQ(0, h32.init(f32));
+    const size_t before = pool.used();
+    OrdinalAccessHolder::Reader::Pointer r32;
+    ASSERT_EQ(0, h32.create_ordinal_reader(&r32));
+    EXPECT_LT(pool.used() - before, 512u * sizeof(uint64_t));
+    EXPECT_GE(pool.used() - before, 512u * sizeof(uint32_t));
+    uint64_t out_key = 0;
+    const void *data = nullptr;
+    ASSERT_EQ(0, r32->read(511u, &out_key, &data));
+    EXPECT_FLOAT_EQ(1512.0f, *static_cast<const float *>(data));
+  }
+
+  // 2. Mixed optional consecutive keys + mandatory keys32 + mandatory keys64:
+  //    5,200 B drops optional keys after partial reserve() rollback; 800 B
+  //    rejects mandatory keys with NoMemory without poisoning holder status.
+  {
+    std::vector<uint64_t> sparse32, sparse64;
+    for (size_t i = 0; i < 200u; ++i) {
+      sparse32.push_back(i * 2u);
+      sparse64.push_back(kMaxU32 + 1u + i * 2u);
+    }
+    auto consec = std::make_shared<TestStreamer>(
+        [](size_t) -> IndexProvider::Pointer {
+          return std::make_shared<SyntheticKeyProvider>(kConsecRows, 10000.0f);
+        },
+        lifetime);
+    auto s32 = std::make_shared<TestStreamer>(
+        [sparse32](size_t) -> IndexProvider::Pointer {
+          return std::make_shared<SyntheticKeyProvider>(sparse32, 20000.0f);
+        },
+        lifetime);
+    auto s64 = std::make_shared<TestStreamer>(
+        [sparse64](size_t) -> IndexProvider::Pointer {
+          return std::make_shared<SyntheticKeyProvider>(sparse64, 30000.0f);
+        },
+        lifetime);
+    MergedProviderIndexHolder mixed(
+        IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+        {MakeSource(consec), MakeSource(s32), MakeSource(s64)}, {},
+        /*prefer_ordinal_reads=*/true);
+    IndexFilter filter;
+    filter.set([](uint64_t lk) {
+      return lk < kConsecRows && !(lk < 2000u && (lk % 2u) == 0u);
+    });
+    ASSERT_EQ(0, mixed.init(filter));
+    ASSERT_EQ(1400u, mixed.count());
+
+    OrdinalAccessHolder::Reader::Pointer mr;
+    {
+      ailego::MemoryReservation filler;
+      ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - 800u));
+      EXPECT_EQ(IndexError_NoMemory, mixed.create_ordinal_reader(&mr));
+      EXPECT_EQ(0, mixed.status());
+    }
+    {
+      ailego::MemoryReservation filler;
+      ASSERT_NO_THROW(filler.add(pool.capacity() - pool.used() - 5200u));
+      ASSERT_EQ(0, mixed.create_ordinal_reader(&mr));
+    }
+    uint64_t out_key = 0;
+    const void *data = nullptr;
+    const std::pair<size_t, float> probes[] = {
+        {0u, 10001.0f},    {999u, 11999.0f},  {1000u, 20001.0f},
+        {1199u, 20200.0f}, {1200u, 30001.0f}, {1399u, 30200.0f},
+    };
+    for (const auto &p : probes) {
+      ASSERT_EQ(0, mr->read(p.first, &out_key, &data));
+      EXPECT_FLOAT_EQ(p.second, *static_cast<const float *>(data));
+    }
+  }
+
+  // 3. Second-pass key > UINT32_MAX returns Mismatch instead of truncating.
+  {
+    auto mutating = std::make_shared<TestStreamer>(
+        [](size_t call_index) -> IndexProvider::Pointer {
+          return std::make_shared<SyntheticKeyProvider>(
+              call_index == 0 ? std::vector<uint64_t>{0u, 2u, 4u}
+                              : std::vector<uint64_t>{0u, 2u, kMaxU32 + 1u},
+              1.0f);
+        },
+        lifetime);
+    MergedProviderIndexHolder holder(
+        IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+        {MakeSource(mutating)}, {}, /*prefer_ordinal_reads=*/true);
+    ASSERT_EQ(0, holder.init(IndexFilter()));
+    OrdinalAccessHolder::Reader::Pointer r;
+    EXPECT_EQ(IndexError_Mismatch, holder.create_ordinal_reader(&r));
+  }
+
+  // 4. Weak ownership shares live OrdinalMap, releases on last reader drop,
+  //    rebuilds without re-running filter, and rejects row reordering.
+  {
+    static constexpr size_t kRows = 2048;
+    std::vector<std::pair<uint64_t, float>> rows;
+    for (size_t i = 0; i < kRows; ++i) {
+      rows.emplace_back(i * 2, static_cast<float>(i + 1));
+    }
+    auto lt = std::make_shared<ProviderLifetimeStats>();
+    bool swapped = false;
+    auto owner = std::make_shared<TestStreamer>(
+        [&](size_t) -> IndexProvider::Pointer {
+          auto copy = rows;
+          if (swapped) std::swap(copy[2], copy[11]);
+          return MakeProvider(copy);
+        },
+        lt);
+    MergedProviderIndexHolder holder(
+        IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+        {MakeSource(owner)}, {}, /*prefer_ordinal_reads=*/true);
+    size_t filter_calls = 0;
+    IndexFilter filter;
+    filter.set([&](uint64_t k) {
+      ++filter_calls;
+      return (k / 2) % 4 == 0;
+    });
+    ASSERT_EQ(0, holder.init(filter));
+    const size_t used_before = pool.used();
+    OrdinalAccessHolder::Reader::Pointer r1, r2;
+    ASSERT_EQ(0, holder.create_ordinal_reader(&r1));
+    const size_t created_after_r1 = lt->created_count;
+    ASSERT_EQ(0, holder.create_ordinal_reader(&r2));
+    EXPECT_EQ(created_after_r1, lt->created_count);
+    r1.reset();
+    r2.reset();
+    EXPECT_EQ(used_before, pool.used());
+    ASSERT_EQ(0, holder.create_ordinal_reader(&r1));
+    EXPECT_GT(lt->created_count, created_after_r1);
+    EXPECT_EQ(kRows, filter_calls);
+    r1.reset();
+
+    swapped = true;
+    EXPECT_EQ(IndexError_Mismatch, holder.create_ordinal_reader(&r1));
+    EXPECT_EQ(IndexError_Mismatch, holder.status());
+  }
+  {
+    std::vector<std::pair<uint64_t, float>> initial;
+    for (size_t i = 0; i < 16; ++i)
+      initial.emplace_back(i, static_cast<float>(i + 1));
+    bool swapped = false;
+    auto owner = std::make_shared<TestStreamer>(
+        [&](size_t) -> IndexProvider::Pointer {
+          auto copy = initial;
+          if (swapped) std::swap(copy[2], copy[11]);
+          return MakeProvider(copy);
+        },
+        lifetime);
+    MergedProviderIndexHolder holder(
+        IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+        {MakeSource(owner)}, {}, /*prefer_ordinal_reads=*/true);
+    ASSERT_EQ(0, holder.init(IndexFilter()));
+    swapped = true;
+    IndexHolder::Iterator::Pointer iter;
+    ASSERT_EQ(0, holder.create_sequential_iterator(&iter));
+    while (iter->is_valid()) {
+      ASSERT_NE(nullptr, iter->data());
+      iter->next();
+    }
+    EXPECT_EQ(IndexError_Mismatch, iter->status());
+    EXPECT_EQ(IndexError_Mismatch, holder.status());
+  }
+}
+
+TEST(MergedProviderIndexHolderTest,
+     RetryableNullProviderAndIteratorFailuresPreserveHolderStatus) {
+  struct FaultState {
+    bool fail_provider{false};
+    bool fail_iterator{false};
+    bool fail_retain{false};
+    size_t provider_calls{0};
+  };
+
+  class FaultingProvider final : public IndexProvider,
+                                 public StableVectorHolder {
+   public:
+    FaultingProvider(IndexProvider::Pointer d, std::shared_ptr<FaultState> s)
+        : d_(std::move(d)), s_(std::move(s)) {}
+    size_t count() const override {
+      return d_->count();
+    }
+    size_t dimension() const override {
+      return d_->dimension();
+    }
+    IndexMeta::DataType data_type() const override {
+      return d_->data_type();
+    }
+    size_t element_size() const override {
+      return d_->element_size();
+    }
+    IndexHolder::Iterator::Pointer create_iterator() override {
+      if (s_->fail_iterator) {
+        s_->fail_iterator = false;
+        return nullptr;
+      }
+      return d_->create_iterator();
+    }
+    const void *get_vector(uint64_t k) const override {
+      return d_->get_vector(k);
+    }
+    int get_vector(uint64_t k, IndexStorage::MemoryBlock &b) const override {
+      return d_->get_vector(k, b);
+    }
+    int retain_stable_data(std::shared_ptr<const void> *lifetime) override {
+      if (s_->fail_retain) {
+        s_->fail_retain = false;
+        return IndexError_NoMemory;
+      }
+      *lifetime = std::make_shared<int>(42);
+      return 0;
+    }
+    const std::string &owner_class() const override {
+      return d_->owner_class();
+    }
+
+   private:
+    IndexProvider::Pointer d_;
+    std::shared_ptr<FaultState> s_;
+  };
+
+  class DirectFaultingStreamer final : public IndexStreamer {
+   public:
+    DirectFaultingStreamer(std::vector<std::pair<uint64_t, float>> rows,
+                           std::shared_ptr<FaultState> state)
+        : rows_(std::move(rows)),
+          state_(std::move(state)),
+          meta_(IndexMeta::DataType::DT_FP32, kDimension) {}
+    int open(IndexStorage::Pointer) override {
+      return 0;
+    }
+    int flush(uint64_t) override {
+      return 0;
+    }
+    int close() override {
+      return 0;
+    }
+    int cleanup() override {
+      return 0;
+    }
+    const Stats &stats() const override {
+      return stats_;
+    }
+    const IndexMeta &meta() const override {
+      return meta_;
+    }
+    IndexProvider::Pointer create_provider() const override {
+      ++state_->provider_calls;
+      if (state_->fail_provider) {
+        state_->fail_provider = false;
+        return nullptr;
+      }
+      return std::make_shared<FaultingProvider>(MakeProvider(rows_), state_);
+    }
+
+   private:
+    std::vector<std::pair<uint64_t, float>> rows_;
+    std::shared_ptr<FaultState> state_;
+    Stats stats_{};
+    IndexMeta meta_{};
+  };
+
+  auto make_source = [](const std::vector<std::pair<uint64_t, float>> &rows,
+                        std::shared_ptr<FaultState> state,
+                        std::shared_ptr<std::atomic<bool>> session) {
+    auto src =
+        MakeSource(std::make_shared<DirectFaultingStreamer>(rows, state));
+    src.session_active = std::move(session);
+    return src;
+  };
+
+  std::vector<std::pair<uint64_t, float>> rows0, rows1;
+  for (size_t i = 0; i < 8; ++i) {
+    rows0.emplace_back(i * 2, static_cast<float>(100 + i));
+    rows1.emplace_back(i * 2, static_cast<float>(200 + i));
+  }
+
+  auto s0 = std::make_shared<FaultState>();
+  auto s1 = std::make_shared<FaultState>();
+  auto sess0 = std::make_shared<std::atomic<bool>>(true);
+  auto sess1 = std::make_shared<std::atomic<bool>>(true);
+  MergedProviderIndexHolder holder(
+      IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+      {make_source(rows0, s0, sess0), make_source(rows1, s1, sess1)}, {},
+      /*prefer_ordinal_reads=*/true);
+  IndexFilter filter;
+  filter.set([](uint64_t lk) { return ((lk / 2) % 4) == 0; });
+  ASSERT_EQ(0, holder.init(filter));
+  ASSERT_EQ(12u, holder.count());
+  {
+    OrdinalAccessHolder::Reader::Pointer r;
+    ASSERT_EQ(0, holder.create_ordinal_reader(&r));
+  }
+  for (bool *flag : {&s0->fail_provider, &s0->fail_iterator}) {
+    *flag = true;
+    OrdinalAccessHolder::Reader::Pointer r;
+    EXPECT_EQ(IndexError_NoMemory, holder.create_ordinal_reader(&r));
+    EXPECT_EQ(0, holder.status());
+  }
+  OrdinalAccessHolder::Reader::Pointer reader;
+  ASSERT_EQ(0, holder.create_ordinal_reader(&reader));
+  uint64_t out_key = 0;
+  const void *data = nullptr;
+  s0->fail_provider = true;
+  EXPECT_EQ(IndexError_NoMemory, reader->read(0, &out_key, &data));
+  EXPECT_EQ(0, holder.status());
+  ASSERT_EQ(0, reader->read(0, &out_key, &data));
+  EXPECT_FLOAT_EQ(101.0f, *static_cast<const float *>(data));
+  reader.reset();
+
+  s1->fail_iterator = true;
+  IndexHolder::Iterator::Pointer iter;
+  ASSERT_EQ(0, holder.create_sequential_iterator(&iter));
+  while (iter->is_valid()) iter->next();
+  EXPECT_EQ(IndexError_NoMemory, iter->status());
+  EXPECT_EQ(0, holder.status());
+
+  s1->fail_retain = true;
+  std::shared_ptr<const void> retained;
+  EXPECT_EQ(IndexError_NoMemory, holder.retain_stable_data(&retained));
+  EXPECT_EQ(0, holder.status());
+  ASSERT_EQ(0, holder.retain_stable_data(&retained));
+
+  const size_t s1_calls_before_close = s1->provider_calls;
+  sess1->store(false, std::memory_order_release);
+  ASSERT_EQ(0, holder.create_sequential_iterator(&iter));
+  while (iter->is_valid()) iter->next();
+  EXPECT_EQ(IndexError_NoReady, iter->status());
+  EXPECT_EQ(IndexError_NoReady, holder.status());
+  EXPECT_EQ(s1_calls_before_close, s1->provider_calls);
+
+  auto st = std::make_shared<FaultState>();
+  MergedProviderIndexHolder sessionless(
+      IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+      {make_source(rows0, st, nullptr)}, {}, /*prefer_ordinal_reads=*/true);
+  ASSERT_EQ(0, sessionless.init(IndexFilter()));
+  {
+    OrdinalAccessHolder::Reader::Pointer r;
+    ASSERT_EQ(0, sessionless.create_ordinal_reader(&r));
+  }
+  st->fail_provider = true;
+  OrdinalAccessHolder::Reader::Pointer r;
+  EXPECT_EQ(IndexError_Runtime, sessionless.create_ordinal_reader(&r));
+  EXPECT_EQ(IndexError_Runtime, sessionless.status());
+
+  auto st2 = std::make_shared<FaultState>();
+  st2->fail_iterator = true;
+  MergedProviderIndexHolder init_fail(
+      IndexQueryMeta(IndexMeta::DataType::DT_FP32, kDimension),
+      {make_source(rows0, st2, std::make_shared<std::atomic<bool>>(true))}, {},
+      /*prefer_ordinal_reads=*/true);
+  EXPECT_EQ(IndexError_NoMemory, init_fail.init(IndexFilter()));
+  EXPECT_EQ(IndexError_NoMemory, init_fail.status());
+}
 
 }  // namespace
 }  // namespace core

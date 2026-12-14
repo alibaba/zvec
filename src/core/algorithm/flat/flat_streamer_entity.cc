@@ -17,6 +17,7 @@
 #include <numeric>
 #include <zvec/core/framework/index_error.h>
 #include "utility/legacy_read_buffer.h"
+#include "utility/streamer_key_mode.h"
 #include "flat_utility.h"
 
 namespace zvec {
@@ -1306,6 +1307,13 @@ int FlatStreamerEntity::load_linear_meta(IndexStorage::Pointer storage) {
               mt->header.index_meta_size);
     return IndexError_InvalidFormat;
   }
+  // External registration always builds a lookup map, even for explicit-ID
+  // writes.
+  bool mapped = use_key_info_map_;
+  index_meta_.streamer_params().get(PARAM_FLAT_USE_ID_MAP, &mapped);
+  if (!StreamerKeyModeMatches(index_meta, PARAM_FLAT_USE_ID_MAP, mapped)) {
+    return IndexError_Mismatch;
+  }
   if (!turbo::QuantizerStorageDataTypeMatches(index_meta, index_meta_)) {
     LOG_ERROR("Unmatched or invalid quantizer storage precision");
     return IndexError_Mismatch;
@@ -1642,18 +1650,6 @@ int FlatStreamerEntity::add_vector_with_id(const uint32_t id, const void *query,
   // NULL reservations must not change slots filled by another writer.
   if (!query && id < slot_count())
     return require_new ? IndexError_InvalidArgument : 0;
-  if (query && use_key_info_map_) {
-    const auto owner = key_info_map_.find(id);
-    if (owner != key_info_map_.end() &&
-        (id >= slot_count() || !(owner->second == withid_key_info_map_[id])))
-      return IndexError_Duplicate;
-  }
-  if (query && id < slot_count() && (use_key_info_map_ || require_new)) {
-    uint64_t key;
-    if (get_key(id, &key) != 0) return IndexError_ReadData;
-    if (key != kInvalidKey && (require_new || key != id))
-      return IndexError_Duplicate;
-  }
   const uint64_t written_key = query ? id : kInvalidKey;
   std::vector<char> empty;
   if (!query) {
@@ -1715,7 +1711,6 @@ int FlatStreamerEntity::add_vector_with_id(const uint32_t id, const void *query,
         return IndexError_WriteData;
     }
     key_info_map_lock_->lock();
-    if (use_key_info_map_) key_info_map_[key] = vector_loc;
     if (filling_hole)
       live_vector_count_.fetch_add(1, std::memory_order_relaxed);
     id_key_vector_[id] = key;

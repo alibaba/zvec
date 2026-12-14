@@ -18,6 +18,7 @@
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_meta.h>
+#include "utility/streamer_key_mode.h"
 #include "flat_sparse_context.h"
 #include "flat_sparse_provider.h"
 #include "flat_sparse_search.h"
@@ -36,11 +37,10 @@ FlatSparseStreamer::~FlatSparseStreamer() {
 int FlatSparseStreamer::init(const IndexMeta &imeta,
                              const ailego::Params &params) {
   LOG_DEBUG("FlatSparseStreamer init");
-  params.get(PARAM_FLAT_SPARSE_USE_ID_MAP, &use_id_map_);
-  entity_.set_use_id_map(use_id_map_);
-
   meta_ = imeta;
-  meta_.set_streamer("FlatSparseStreamer", VERSION, params);
+  use_id_map_ = SetStreamerKeyMode(&meta_, "FlatSparseStreamer", VERSION,
+                                   params, PARAM_FLAT_SPARSE_USE_ID_MAP);
+  entity_.set_use_id_map(use_id_map_);
 
   state_ = STATE_INITED;
 
@@ -65,15 +65,20 @@ int FlatSparseStreamer::open(IndexStorage::Pointer stg) {
     return IndexError_NoReady;
   }
 
+  IndexMeta index_meta;
+  bool new_index;
+  const int meta_error =
+      ReadStreamerMeta(stg.get(), PARAM_FLAT_SPARSE_USE_ID_MAP, use_id_map_,
+                       &index_meta, &new_index);
+  if (meta_error != 0) return meta_error;
+
   int ret = entity_.open(std::move(stg), meta_);
   if (ret != 0) {
     LOG_ERROR("FlatSparseStreamer entity failed to open storage");
     return ret;
   }
 
-  IndexMeta index_meta;
-  ret = entity_.get_index_sparse_meta(&index_meta);
-  if (ret == IndexError_NoExist) {
+  if (new_index) {
     // Set IndexMeta for the new index
     ret = entity_.set_index_sparse_meta(meta_);
     if (ret != 0) {
@@ -184,8 +189,8 @@ int FlatSparseStreamer::add_impl(uint64_t pkey, const uint32_t sparse_count,
                                  const void *sparse_query,
                                  const IndexQueryMeta &qmeta,
                                  Context::Pointer &context) {
-  if (pkey == UINT64_MAX || (!use_id_map_ && pkey >= UINT32_MAX))
-    return IndexError_InvalidArgument;
+  if (!use_id_map_) return IndexError_Unsupported;
+  if (pkey == UINT64_MAX) return IndexError_InvalidArgument;
 
   if (state_ != STATE_OPENED) {
     LOG_ERROR("Failed to add_impl, open streamer first!");
@@ -228,11 +233,7 @@ int FlatSparseStreamer::add_impl(uint64_t pkey, const uint32_t sparse_count,
   SparseUtility::TransSparseFormat(sparse_count, sparse_indices, sparse_query,
                                    meta_.unit_size(), sparse_query_buffer);
 
-  ret = use_id_map_ ? entity_.add(pkey, sparse_query_buffer, sparse_count)
-                    : entity_.add_vector_with_id(
-                          static_cast<uint32_t>(pkey), sparse_query_buffer,
-                          sparse_count,
-                          /*is_null=*/false, /*require_new=*/true);
+  ret = entity_.add(pkey, sparse_query_buffer, sparse_count);
   if (ret != 0) {
     LOG_ERROR("Failed to add sparse vector, key=%zu, ret=%s", (size_t)pkey,
               IndexError::What(ret));
@@ -250,6 +251,7 @@ int FlatSparseStreamer::add_with_id_impl(uint32_t pkey,
                                          const void *sparse_query,
                                          const IndexQueryMeta &qmeta,
                                          Context::Pointer &context) {
+  if (use_id_map_) return IndexError_Unsupported;
   if (pkey == UINT32_MAX) return IndexError_InvalidArgument;
 
   if (state_ != STATE_OPENED) {

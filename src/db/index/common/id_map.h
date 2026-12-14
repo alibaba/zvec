@@ -64,6 +64,9 @@ class IDMap {
 
   bool has(const std::string &key, uint64_t *doc_id = nullptr) const;
 
+  // A missing key yields INVALID_DOC_ID. Other read failures return an error.
+  Status get(const std::string &key, uint64_t *doc_id) const;
+
   Status multi_get(const std::vector<std::string> &keys,
                    std::vector<uint64_t> *doc_ids) const;
 
