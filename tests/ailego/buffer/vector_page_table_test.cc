@@ -30,6 +30,7 @@
 #include <functional>
 #include <future>
 #include <limits>
+#include <mutex>
 #include <new>
 #include <numeric>
 #include <random>
@@ -82,17 +83,33 @@ struct VecBufferPoolAioTestPeer {
 
 struct QueueResidentSampleTestPeer {
   static bool configure_rss_pressure(MemoryLimitPool &pool) {
-    const size_t limit = 64UL << 20;
-    if (!pool.process_rss_.configure(
-            limit, +[]() -> size_t { return (64UL << 20) - 8 * kVectorPageSize; })) {
-      return false;
-    }
-    return pool.process_rss_.publish_resident_sample(
-        pool.process_rss_.begin_resident_sample(),
-        {(64UL << 20) - 8 * kVectorPageSize, pool.committed()});
+    static constexpr size_t kLimit = 64UL << 20;
+    // Every sample includes the initial pool metadata. Keep newly allocated
+    // pages and slab headers charged against the remaining eight pages.
+    static std::atomic<size_t> owned{0};
+    owned.store(pool.committed());
+    return pool.process_rss_.configure(
+        kLimit, nullptr, nullptr, 0, +[]() -> ProcessRssBudget::ResidentSample {
+          return {kLimit - 8 * kVectorPageSize, owned.load()};
+        });
+  }
+  static void refresh_rss(MemoryLimitPool &pool) {
+    pool.process_rss_.refresh(true);
   }
   static void stop_background() {
     MemoryLimitPool::get_instance().stop_background_evictor();
+  }
+  static auto hold_page_capacity(MemoryLimitPool &pool) {
+    // Model a competing request reserving all remaining page headroom.
+    // wait_for_available counts the wait before taking capacity_mutex_.
+    // Restore headroom before unlocking so the timed wait cannot expire
+    // while the test thread is descheduled.
+    std::unique_lock<std::mutex> lock(pool.capacity_mutex_);
+    const size_t bytes = pool.available();
+    pool.native_waiting_bytes_.fetch_add(bytes);
+    return ScopeGuard::Make([&pool, bytes, lock = std::move(lock)] {
+      pool.native_waiting_bytes_.fetch_sub(bytes);
+    });
   }
   static bool init_background_pool(size_t bytes) {
     auto &pool = MemoryLimitPool::get_instance();
@@ -584,6 +601,9 @@ TEST_F(BufferPoolTest, RequiredWriteUsesRssRoomWhileOptionalPinBypasses) {
   EXPECT_EQ(1, original);
   EXPECT_FALSE(pool.is_page_resident(1));
 
+  // Exercise a sample boundary even when the test runs in one refresh period.
+  QueueResidentSampleTestPeer::refresh_rss(memory);
+  ASSERT_TRUE(memory.under_process_rss_pressure());
   ASSERT_EQ(0, pool.write_range(kVectorPageSize, 1, "w"));
   char result = 0;
   ASSERT_TRUE(handle.read_range_bypass(kVectorPageSize, 1, &result));
@@ -599,23 +619,26 @@ TEST_F(BufferPoolTest, RequiredPageRetriesAfterItsLastWait) {
   ASSERT_EQ(0, pool.init());
 
   auto &memory = MemoryLimitPool::get_instance();
-  const size_t pressure = memory.available();
-  ASSERT_TRUE(memory.try_charge_external(pressure));
-  const auto waits = memory.stats().capacity_waits;
-  auto required = std::async(std::launch::async, [&] {
-    char *page = pool.acquire_buffer(0, /*retry=*/1);
-    if (page) pool.get_handle().release_one(0);
-    return page != nullptr;
-  });
-  const auto deadline = std::chrono::steady_clock::now() + 1s;
-  while (memory.stats().capacity_waits == waits &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::yield();
+  const auto before = memory.stats();
+  std::future<bool> required;
+  {
+    auto pressure = QueueResidentSampleTestPeer::hold_page_capacity(memory);
+    required = std::async(std::launch::async, [&] {
+      char *page = pool.acquire_buffer(0, /*retry=*/1);
+      if (page) pool.get_handle().release_one(0);
+      return page != nullptr;
+    });
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (memory.stats().capacity_waits == before.capacity_waits &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    ASSERT_GT(memory.stats().capacity_waits, before.capacity_waits);
   }
-  const bool waited = memory.stats().capacity_waits > waits;
-  memory.release_external(pressure);
-  ASSERT_TRUE(waited);
   EXPECT_TRUE(required.get());
+  const auto after = memory.stats();
+  EXPECT_EQ(before.capacity_waits + 1, after.capacity_waits);
+  EXPECT_EQ(before.capacity_wait_timeouts, after.capacity_wait_timeouts);
 }
 
 TEST_F(BufferPoolTest, WritableBypassJoinsConcurrentLoadBeforeReading) {
