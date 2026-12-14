@@ -30,9 +30,11 @@ if(ANDROID OR IOS)
     target_link_libraries(zvec-lib INTERFACE zvec::static)
 
     # ailego is an internal foundation library: libzvec_ailego is built but not
-    # published, and its symbols are whole-archived into libzvec.  The example
-    # only uses ailego/utility/string_helper.h, which the stable API closure
-    # ships anyway, so linking the all-in-one library is enough.
+    # published, and its symbols are whole-archived into libzvec, so linking the
+    # all-in-one library is enough.  The header this example uses,
+    # ailego/utility/string_helper.h, is *not* in the installed closure -- it is
+    # read from src/include above, which is why ailego-example is a source-tree
+    # target and only db-example builds against a downloaded SDK.
     add_library(zvec-ailego-lib INTERFACE)
     target_link_libraries(zvec-ailego-lib INTERFACE zvec::static)
 
