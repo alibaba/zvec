@@ -509,9 +509,11 @@ TEST_P(SegmentTest, Recover) {
       ASSERT_EQ(ret, 0);
     }
 
+    // Upserting the same keys again replaces the rows from the first update.
     for (int i = 0; i < doc_count; i++) {
       Doc doc = test::TestHelper::CreateDoc(i, *schema_);
-      doc.set_operator(Operator::UPSERT);
+      doc.set_doc_id(2 * doc_count + i);
+      doc.set_operator(Operator::UPDATE);
       std::vector<uint8_t> buf = doc.serialize();
       auto ret = wal_file->append(std::string(buf.begin(), buf.end()));
       ASSERT_EQ(ret, 0);
@@ -519,7 +521,7 @@ TEST_P(SegmentTest, Recover) {
 
     for (int i = 0; i < doc_count; i++) {
       Doc doc = test::TestHelper::CreateDoc(i, *schema_);
-      doc.set_doc_id(i + 300);  // global doc id
+      doc.set_doc_id(3 * doc_count + i);
       doc.set_operator(Operator::DELETE);
       std::vector<uint8_t> buf = doc.serialize();
       auto ret = wal_file->append(std::string(buf.begin(), buf.end()));

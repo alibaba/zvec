@@ -13,88 +13,58 @@
 // limitations under the License.
 #pragma once
 
-#include <atomic>
-#include <condition_variable>
-#include <deque>
-#include <fstream>
 #include <mutex>
-#include <thread>
-#include <unordered_map>
 #include <zvec/ailego/io/file.h>
 #include "wal_file.h"
 
 namespace zvec {
 
-/*
- * Wal Header info
- */
-struct WalHeader {
-  uint64_t wal_version{0U};
-  uint64_t reserved_[7];
-};
-
-static_assert(sizeof(WalHeader) % 64 == 0,
-              "Wal Header must be aligned with 64 bytes");
-
-class WalRecord {
+class LocalWalFile final : public WalFile {
  public:
-  uint32_t length_;
-  uint32_t crc_;
-  std::string content_;
-};
+  explicit LocalWalFile(const std::string &wal_path) : wal_path_(wal_path) {}
 
-class LocalWalFile : public WalFile {
- public:
-  LocalWalFile(const LocalWalFile &) = delete;
-  LocalWalFile &operator=(const LocalWalFile &) = delete;
-
-  //! Constructor
-  LocalWalFile(const std::string &wal_path) : wal_path_(wal_path) {}
-
-  //! Destructor
-  ~LocalWalFile() override {
-    if (opened_) {
-      close();
-    }
-  }
-
- public:
-  int append(std::string &&data) override;
+  int append(std::string_view data) override;
   int prepare_for_read() override;
-  std::string next() override;
+  Result<std::optional<std::string>> next() override;
 
- public:
   int open(const WalOptions &wal_option) override;
-
   int close() override;
-
   int flush() override;
-
   int remove() override;
-
-  bool has_record() override {
-    return file_.size() > sizeof(header_);
-  }
+  bool has_record() override;
 
  private:
-  int write_record(WalRecord &record);
-  int read_record(WalRecord &record);
+  // 1. UNCHECKED - An existing WAL is open but has not been validated.
+  // 2. READING - The header is valid and next() reads from read_offset_.
+  // 3. APPENDING - The cursor is at a valid record boundary at EOF.
+  // 4. FAILED - Reopen the WAL before reading, appending or flushing again.
+  enum class State { UNCHECKED, READING, APPENDING, FAILED };
 
- private:
-  ailego::File file_;
-  const static int32_t LENGTH_SIZE{4};
-  const static int32_t CRC_SIZE{4};
+  // The caller holds file_mutex_ for these operations.
+  int start_read();
+  Result<std::optional<std::string>> read_record();
+  int start_append();
+  int sync_file();
 
- private:
-  std::string wal_path_{};
+  const std::string wal_path_;
   std::mutex file_mutex_;
-  uint32_t max_docs_wal_flush_{0};
-  std::atomic<uint64_t> docs_count_{0UL};
-  WalHeader header_;
-
-  bool opened_{false};
+  ailego::File file_;
+  State state_{State::UNCHECKED};
   bool read_only_{false};
+  uint32_t max_docs_wal_flush_{0};
+  uint32_t docs_count_{0};
+
+  // Cached WAL size in bytes, including the file header and any incomplete
+  // final record. Only this handle writes the file. In APPENDING, the file
+  // cursor is at this offset, ready for the next write.
+  size_t file_size_{0};
+
+  // Byte offset of the next record to read. Each scan starts just after the
+  // file header. We advance only after reading a complete record and verifying
+  // its payload CRC.
+  // If the final record is incomplete, this offset stays at its start so
+  // start_append() can truncate the file here before writing again.
+  size_t read_offset_{0};
 };
 
-
-};  // namespace zvec
+}  // namespace zvec
