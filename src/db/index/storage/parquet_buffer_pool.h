@@ -27,6 +27,7 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include <ailego/pattern/scope_guard.h>
 #include <arrow/result.h>
 #include <zvec/ailego/buffer/external_cache.h>
 #include "parquet_cache_mutex.h"
@@ -38,6 +39,13 @@ namespace io {
 class RandomAccessFile;
 }
 }  // namespace arrow
+
+namespace parquet {
+class FileMetaData;
+namespace arrow {
+class FileReader;
+}
+}  // namespace parquet
 
 namespace zvec {
 
@@ -71,7 +79,6 @@ struct ParquetBufferID {
   uint64_t device_id{0};
   int64_t mtime{0};
   uint64_t generation{0};
-  std::weak_ptr<arrow::io::RandomAccessFile> input;
 
   ParquetBufferID() = default;
   ParquetBufferID(const ParquetBufferID &other) noexcept
@@ -81,8 +88,7 @@ struct ParquetBufferID {
         device_id(other.device_id),
         mtime(other.mtime),
         generation(other.generation),
-        input(other.identity().input),
-        filename_(other.identity().filename_) {}
+        source_(other.identity().source_) {}
   ParquetBufferID(ParquetBufferID &&) = default;
   ParquetBufferID &operator=(const ParquetBufferID &other) noexcept {
     if (this != &other) *this = ParquetBufferID(other);
@@ -91,16 +97,21 @@ struct ParquetBufferID {
   ParquetBufferID &operator=(ParquetBufferID &&) = default;
   ParquetBufferID(const std::string &filename,
                   const std::shared_ptr<arrow::io::RandomAccessFile> &file,
-                  int column, int row_group);
+                  int column, int row_group,
+                  const std::shared_ptr<parquet::FileMetaData> &metadata = {});
 
   std::string_view filename() const noexcept {
-    const auto &name = identity().filename_;
-    return name ? std::string_view(*name) : std::string_view("");
+    const auto &source = identity().source_;
+    return source ? std::string_view(source->filename) : std::string_view("");
   }
 
   std::shared_ptr<arrow::io::RandomAccessFile> opened_file() const noexcept {
-    return identity().input.lock();
+    const auto &source = identity().source_;
+    return source ? source->file.lock() : nullptr;
   }
+
+  arrow::Result<std::unique_ptr<parquet::arrow::FileReader>> open_reader()
+      const;
 
   const std::string to_string() const;
 
@@ -126,21 +137,32 @@ struct ParquetBufferID {
     return key;
   }
 
-  // Key copies, including hot pins, share immutable path storage.
-  std::shared_ptr<const std::string> filename_;
+  // Cache entries share the open identity without keeping the file or its
+  // footer alive. Neither pointer participates in hashing or equality.
+  struct Source {
+    std::string filename;
+    std::weak_ptr<arrow::io::RandomAccessFile> file;
+    std::weak_ptr<parquet::FileMetaData> metadata;
+  };
+  std::shared_ptr<const Source> source_;
   const ParquetBufferID *borrowed_identity_{nullptr};
 };
 
 struct ParquetFileContext {
   static arrow::Result<std::shared_ptr<const ParquetFileContext>> make(
       const std::string &filename,
-      std::shared_ptr<arrow::io::RandomAccessFile> opened_file);
+      std::shared_ptr<arrow::io::RandomAccessFile> opened_file,
+      std::unique_ptr<parquet::arrow::FileReader> *initial_reader = nullptr);
 
   ParquetFileContext(const std::string &filename,
-                     std::shared_ptr<arrow::io::RandomAccessFile> opened_file)
-      : file(std::move(opened_file)), buffer_id(filename, file, 0, 0) {}
+                     std::shared_ptr<arrow::io::RandomAccessFile> opened_file,
+                     std::shared_ptr<parquet::FileMetaData> footer = {})
+      : file(std::move(opened_file)),
+        metadata(std::move(footer)),
+        buffer_id(filename, file, 0, 0, metadata) {}
 
   const std::shared_ptr<arrow::io::RandomAccessFile> file;
+  const std::shared_ptr<parquet::FileMetaData> metadata;
   const ParquetBufferID buffer_id;
 
  private:
@@ -253,15 +275,16 @@ class ParquetBufferPool {
   // A resident-only pin never starts decoding or cache admission.
   ParquetBufferContextHandle try_acquire_buffer(ParquetBufferID buffer_id);
 
-  // The file context outlives this synchronous pin. Only owned values may
-  // escape the callback; asynchronous scans continue to use owning handles.
+  static constexpr int64_t kMaxInlineValueBytes = 4096;
+
+  // A nonnegative row permits a bounded copy under the shard's shared lock,
+  // even under pressure. The callback must not reenter the pool. Large or
+  // nested values use a pin and release the lock before invoking the callback.
   template <typename Read>
   bool read_owned_column(const ParquetFileContext &context, int column,
                          int row_group, Read &&read, int64_t row = -1) {
     auto key = ParquetBufferID::borrowed(context.buffer_id, column, row_group);
-    auto &pool = ailego::MemoryLimitPool::get_instance();
-    if (row >= 0 &&
-        pool.committed() <= detail::GetParquetCacheBudget(pool).idle_limit) {
+    if (row >= 0) {
       auto copied = cache_for(key).read_if_cached(
           key,
           [&](const detail::ParquetBufferPayload &payload)
@@ -272,10 +295,12 @@ class ParquetBufferPool {
           });
       if (copied) return *copied;
     }
-    // Only cache misses compete with scans for a shared load slot.
-    auto handle = acquire_buffer(std::move(key));
-    const auto *data = handle.borrowed_data();
-    return data && std::forward<Read>(read)(*data);
+    // A borrowed key never enters a movable handle. The context outlives
+    // both the synchronous callback and its pin, including on exceptions.
+    auto data = acquire(key);
+    if (!data) return false;
+    auto unpin = ailego::ScopeGuard::Make([&] { release(key); });
+    return std::forward<Read>(read)(*data);
   }
 
   static ParquetBufferPool &get_instance() {
@@ -319,6 +344,9 @@ class ParquetBufferPool {
   Cache &cache_for(const ParquetBufferID &buffer_id);
 
   static bool small_owned_row(const arrow::ChunkedArray &column, int64_t row);
+
+  std::shared_ptr<arrow::ChunkedArray> acquire(
+      const ParquetBufferID &buffer_id);
 
   std::shared_ptr<arrow::ChunkedArray> retain(const ParquetBufferID &buffer_id);
 

@@ -270,6 +270,23 @@ TEST_F(BufferPoolStoreTest, BatchFetchNullableListsAcrossRowGroups) {
   const std::vector<std::string> columns{"items", "bytes", LOCAL_ROW_ID, "id",
                                          "name"};
   const std::vector<std::string> scalar_columns{"items", "bytes", "id", "name"};
+  // Only the middle row group's binary column is cold. Keep hot columns on
+  // both sides of it and request duplicates across group boundaries.
+  ASSERT_NE(store->fetch({"items", "id", "name"}, {0, 4, 8}), nullptr);
+  ASSERT_NE(store->fetch({"bytes"}, {0, 8}), nullptr);
+  const std::vector<int> mixed_rows{11, 0, 4, 5, 4, 9, 1};
+  auto mixed = store->fetch(scalar_columns, mixed_rows);
+  ASSERT_NE(mixed, nullptr);
+  ASSERT_TRUE(mixed->ValidateFull().ok());
+  for (size_t col = 0; col < scalar_columns.size(); ++col) {
+    auto original = source->GetColumnByName(scalar_columns[col]);
+    ASSERT_EQ(mixed->field(col)->name(), scalar_columns[col]);
+    for (size_t row = 0; row < mixed_rows.size(); ++row) {
+      auto expected = original->GetScalar(mixed_rows[row]).ValueOrDie();
+      EXPECT_TRUE(
+          mixed->column(col)->GetScalar(row).ValueOrDie()->Equals(*expected));
+    }
+  }
   for (int row = 0; row < 12; ++row) {
     auto result = store->fetch(scalar_columns, row);
     ASSERT_NE(result, nullptr);
@@ -1692,8 +1709,10 @@ TEST_F(BufferPoolStoreTest, FetchBlocksCopiesBeyondScanLeaseQuota) {
 namespace {
 
 struct ColdReadBarrier {
-  arrow::Status before_read() {
+  arrow::Status before_read(int64_t position, int64_t bytes) {
     std::unique_lock<std::mutex> lock(mutex);
+    if (position + bytes == forbidden_end)
+      return arrow::Status::IOError("unexpected parquet footer read");
     if (fail) return arrow::Status::IOError("injected parquet read failure");
     if (!armed || released) return arrow::Status::OK();
     readers.insert(std::this_thread::get_id());
@@ -1707,6 +1726,7 @@ struct ColdReadBarrier {
   bool armed{false};
   bool released{false};
   bool fail{false};
+  int64_t forbidden_end{-1};
 };
 
 class BlockingReadFile : public arrow::io::RandomAccessFile {
@@ -1737,12 +1757,12 @@ class BlockingReadFile : public arrow::io::RandomAccessFile {
   }
   arrow::Result<int64_t> ReadAt(int64_t position, int64_t bytes,
                                 void *out) override {
-    ARROW_RETURN_NOT_OK(barrier_->before_read());
+    ARROW_RETURN_NOT_OK(barrier_->before_read(position, bytes));
     return source_->ReadAt(position, bytes, out);
   }
   arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t position,
                                                        int64_t bytes) override {
-    ARROW_RETURN_NOT_OK(barrier_->before_read());
+    ARROW_RETURN_NOT_OK(barrier_->before_read(position, bytes));
     return source_->ReadAt(position, bytes);
   }
 
@@ -1888,6 +1908,34 @@ TEST_F(BufferPoolStoreTest, SameKeyWaitersLeaveRoomForAnotherColdLoad) {
   EXPECT_TRUE(independent.get());
   EXPECT_EQ(joined, 3u);
   EXPECT_EQ(progress, std::future_status::ready);
+}
+
+TEST_F(BufferPoolStoreTest, ColdLoadsReuseFooterWithinOneFileContext) {
+  ASSERT_TRUE(WriteContextFile(parquet_path, 100).ok());
+  auto file = arrow::io::ReadableFile::Open(parquet_path).ValueOrDie();
+  auto barrier = std::make_shared<ColdReadBarrier>();
+  auto input = std::make_shared<BlockingReadFile>(file, barrier);
+  std::unique_ptr<parquet::arrow::FileReader> reader;
+  auto context =
+      ParquetFileContext::make(parquet_path, input, &reader).ValueOrDie();
+  std::weak_ptr<parquet::FileMetaData> footer = context->metadata;
+  ASSERT_FALSE(footer.expired());
+  reader.reset();
+  barrier->forbidden_end = input->GetSize().ValueOrDie();
+  // A separately opened context cannot borrow metadata by pathname.
+  ParquetFileContext other(parquet_path, input);
+  ASSERT_TRUE(other.buffer_id.open_reader().status().IsIOError());
+  auto key = context->buffer_id;
+  for (int group = 0; group < 2; ++group) {
+    key.row_group = group;
+    auto handle = ParquetBufferPool::get_instance().acquire_buffer(key);
+    ASSERT_NE(handle.borrowed_data(), nullptr);
+    auto first = handle.borrowed_data()->GetScalar(0).ValueOrDie();
+    EXPECT_TRUE(first->Equals(arrow::Int64Scalar(100 + group * 4)));
+  }
+  context.reset();
+  EXPECT_TRUE(footer.expired());
+  EXPECT_TRUE(key.open_reader().status().IsIOError());
 }
 
 TEST_F(BufferPoolStoreTest, ScanRetriesSameRowGroupAfterReadError) {
@@ -2062,6 +2110,81 @@ TEST_F(BufferPoolStoreTest, ResidentPinDoesNotDecodeColdColumns) {
   ASSERT_NE(nullptr, loaded.borrowed_data());
   auto warm = cache.try_acquire_buffer(id);
   EXPECT_EQ(loaded.borrowed_data(), warm.borrowed_data());
+}
+
+TEST_F(BufferPoolStoreTest, HighWaterReadsOnlyPinOversizedValues) {
+  constexpr auto limit = ParquetBufferPool::kMaxInlineValueBytes;
+  arrow::UInt64Builder ids;
+  arrow::StringBuilder keys;
+  arrow::BinaryBuilder contents;
+  for (int row = 0; row < 2; ++row) {
+    ASSERT_TRUE(ids.Append(70 + row).ok());
+    ASSERT_TRUE(keys.Append(std::string(limit + row, 'k')).ok());
+    ASSERT_TRUE(contents.Append(std::string(limit + row, '\0')).ok());
+  }
+  const std::vector<std::string> names{GLOBAL_DOC_ID, USER_ID, "bytes"};
+  auto schema = arrow::schema({arrow::field(names[0], arrow::uint64()),
+                               arrow::field(names[1], arrow::utf8()),
+                               arrow::field(names[2], arrow::binary())});
+  auto source = arrow::Table::Make(
+      schema, {ids.Finish().ValueOrDie(), keys.Finish().ValueOrDie(),
+               contents.Finish().ValueOrDie()});
+  auto out = arrow::io::FileOutputStream::Open(parquet_path).ValueOrDie();
+  ASSERT_TRUE(
+      parquet::arrow::WriteTable(*source, arrow::default_memory_pool(), out, 2)
+          .ok());
+  ASSERT_TRUE(out->Close().ok());
+  auto &memory = ailego::MemoryLimitPool::get_instance();
+  for (int i = 0; i < 4; ++i)
+    ailego::BlockEvictionQueue::get_instance().batch_recycle(4096);
+  const auto budget = detail::GetParquetCacheBudget(memory);
+  const size_t pressure = budget.payload_capacity * 3 / 4;
+  ASSERT_TRUE(memory.try_charge_external(pressure));
+  struct Release {
+    ailego::MemoryLimitPool &pool;
+    size_t bytes;
+    ~Release() {
+      pool.release_external(bytes);
+    }
+  } release{memory, pressure};
+  ASSERT_GT(memory.committed(), budget.idle_limit);
+  auto &pool = ParquetBufferPool::get_instance();
+  auto file = arrow::io::ReadableFile::Open(parquet_path).ValueOrDie();
+  ParquetFileContext context(parquet_path, file);
+  for (int column = 0; column < 3; ++column) {
+    auto id = context.buffer_id;
+    id.column = column;
+    auto pin = pool.acquire_buffer(id);
+    auto data = pin.data();
+    ASSERT_NE(data, nullptr);
+    const auto refs = data.use_count();
+    for (int row = 0; row < 2; ++row) {
+      long during = 0;
+      ASSERT_TRUE(pool.read_owned_column(
+          context, column, 0,
+          [&](const arrow::ChunkedArray &value) {
+            during = data.use_count();
+            return &value == data.get();
+          },
+          row));
+      EXPECT_EQ(during, refs + (column != 0 && row == 1));
+      EXPECT_EQ(data.use_count(), refs);
+    }
+  }
+  BufferPoolForwardStore store(parquet_path);
+  ASSERT_TRUE(store.open().ok());
+  auto small = store.fetch_doc(names, schema, 0);
+  auto large = store.fetch_doc(names, schema, 1);
+  ASSERT_NE(small, nullptr);
+  ASSERT_NE(large, nullptr);
+  for (int i = 0; i < 4; ++i)
+    ailego::BlockEvictionQueue::get_instance().batch_recycle(4096);
+  EXPECT_EQ(small->doc_id(), 70u);
+  EXPECT_EQ(large->doc_id(), 71u);
+  EXPECT_EQ(small->pk_ref(), std::string(limit, 'k'));
+  EXPECT_EQ(large->pk_ref(), std::string(limit + 1, 'k'));
+  EXPECT_EQ(small->get<std::string>("bytes"), std::string(limit, '\0'));
+  EXPECT_EQ(large->get<std::string>("bytes"), std::string(limit + 1, '\0'));
 }
 
 TEST_F(BufferPoolStoreTest, ConcurrentDocReadersSurviveCacheReclamation) {

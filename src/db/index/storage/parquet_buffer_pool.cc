@@ -46,7 +46,8 @@ namespace zvec {
 arrow::Result<std::shared_ptr<const ParquetFileContext>>
 ParquetFileContext::make(
     const std::string &filename,
-    std::shared_ptr<arrow::io::RandomAccessFile> opened_file) {
+    std::shared_ptr<arrow::io::RandomAccessFile> opened_file,
+    std::unique_ptr<parquet::arrow::FileReader> *initial_reader) {
   if (auto *mapped =
           dynamic_cast<arrow::io::MemoryMappedFile *>(opened_file.get())) {
     // Keep the existing pread-based cache loader without reopening a path
@@ -71,18 +72,39 @@ ParquetFileContext::make(
     }
     opened_file = std::move(readable).ValueOrDie();
   }
+  std::shared_ptr<parquet::FileMetaData> metadata;
+  if (initial_reader) {
+    ARROW_ASSIGN_OR_RAISE(
+        *initial_reader,
+        parquet::arrow::OpenFile(opened_file, arrow::default_memory_pool()));
+    metadata = (*initial_reader)->parquet_reader()->metadata();
+  }
   return std::shared_ptr<const ParquetFileContext>(
-      std::make_shared<ParquetFileContext>(filename, std::move(opened_file)));
+      std::make_shared<ParquetFileContext>(filename, std::move(opened_file),
+                                           std::move(metadata)));
+}
+
+arrow::Result<std::unique_ptr<parquet::arrow::FileReader>>
+ParquetBufferID::open_reader() const {
+  auto file = opened_file();
+  if (!file) return arrow::Status::IOError("Parquet file is no longer open");
+  // Each load has independent reader state. A context without a cached
+  // footer still goes through Arrow's normal metadata read and error path.
+  parquet::arrow::FileReaderBuilder builder;
+  ARROW_RETURN_NOT_OK(builder.Open(std::move(file),
+                                   parquet::default_reader_properties(),
+                                   identity().source_->metadata.lock()));
+  return builder.Build();
 }
 
 ParquetBufferID::ParquetBufferID(
     const std::string &filename,
     const std::shared_ptr<arrow::io::RandomAccessFile> &file, int column,
-    int row_group)
+    int row_group, const std::shared_ptr<parquet::FileMetaData> &metadata)
     : column(column),
       row_group(row_group),
-      input(file),
-      filename_(std::make_shared<const std::string>(filename)) {
+      source_(
+          std::make_shared<const Source>(Source{filename, file, metadata})) {
   int fd = -1;
   if (auto *readable = dynamic_cast<arrow::io::ReadableFile *>(file.get())) {
     fd = readable->file_descriptor();
@@ -401,22 +423,14 @@ bool detail::ParquetBufferLoader::load(const ParquetBufferID &buffer_id,
                                        size_t &size) {
   arrow::MemoryPool *mem_pool = arrow::default_memory_pool();
 
-  auto input = buffer_id.opened_file();
   const auto file_name = buffer_id.filename();
-  if (!input) {
-    LOG_ERROR("Opened parquet file is no longer available: %s",
-              file_name.data());
-    return false;
-  }
-
-  std::unique_ptr<parquet::arrow::FileReader> reader;
-  auto reader_result = parquet::arrow::OpenFile(input, mem_pool);
+  auto reader_result = buffer_id.open_reader();
   if (!reader_result.ok()) {
     LOG_ERROR("Failed to create parquet reader[%s]: %s", file_name.data(),
               reader_result.status().ToString().c_str());
     return false;
   }
-  reader = std::move(*reader_result);
+  auto reader = std::move(*reader_result);
 
   int row_group = buffer_id.row_group;
   int column = buffer_id.column;
@@ -450,15 +464,20 @@ void detail::ParquetBufferLoader::clear(ParquetBufferPayload &payload) const {
   payload.arrow_refs.clear();
 }
 
-ParquetBufferContextHandle ParquetBufferPool::acquire_buffer(
-    ParquetBufferID buffer_id) {
+std::shared_ptr<arrow::ChunkedArray> ParquetBufferPool::acquire(
+    const ParquetBufferID &buffer_id) {
   auto arrow = cache_for(buffer_id).acquire(buffer_id,
                                             [this] { return LoadSlot(*this); });
   if (!arrow) {
     LOG_ERROR("Failed to acquire parquet buffer: %s",
               buffer_id.to_string().c_str());
-    return ParquetBufferContextHandle();
   }
+  return arrow;
+}
+
+ParquetBufferContextHandle ParquetBufferPool::acquire_buffer(
+    ParquetBufferID buffer_id) {
+  auto arrow = acquire(buffer_id);
   return ParquetBufferContextHandle(std::move(buffer_id), std::move(arrow));
 }
 
@@ -487,10 +506,10 @@ bool ParquetBufferPool::small_owned_row(const arrow::ChunkedArray &column,
         return true;
       case arrow::Type::STRING:
         return static_cast<const arrow::StringArray &>(*chunk).value_length(
-                   row) <= 4096;
+                   row) <= kMaxInlineValueBytes;
       case arrow::Type::BINARY:
         return static_cast<const arrow::BinaryArray &>(*chunk).value_length(
-                   row) <= 4096;
+                   row) <= kMaxInlineValueBytes;
       default:
         return false;
     }

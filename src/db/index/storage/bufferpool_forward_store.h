@@ -63,9 +63,8 @@ class BufferPoolForwardStore
     std::vector<std::pair<int, int>> rows;
   };
 
-  // Gather a request across blocks into owned arrays, holding only the current
-  // source group's cache pin while copying. Null requests the normal
-  // owned-copy fallback.
+  // Gather each resident column directly into owned output. A column with
+  // missing groups falls back to copying one pinned group at a time.
   static TablePtr fetch_blocks(const std::vector<std::string> &columns,
                                const std::vector<FetchBlock> &blocks,
                                int row_count);
@@ -132,13 +131,8 @@ class BufferPoolForwardStore
   /// Path to the file
   std::string file_path_;
 
-  // Parquet-specific members
-  /// The RandomAccessFile for reading data
-  std::shared_ptr<arrow::io::RandomAccessFile> file_;
+  // Readers are per-load. Scans can retain this file and its parsed footer.
   std::shared_ptr<const ParquetFileContext> file_context_;
-
-  /// The parquet file reader
-  std::unique_ptr<parquet::arrow::FileReader> parquet_reader_;
 
   /// Number of row groups in the file
   int64_t num_row_groups_ = 0;
