@@ -50,6 +50,23 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Free disk space
+        if: matrix.abi == 'x86_64'
+        shell: bash
+        run: |
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL
+          if [ -d /usr/local/lib/android/sdk/ndk ]; then
+            find /usr/local/lib/android/sdk/ndk -mindepth 1 -maxdepth 1 \
+              ! -name "$NDK_VERSION" -exec sudo rm -rf {} +
+          fi
+          df -h /
+
       - name: Compute Arrow cache key
         id: arrow_rev
         run: |
@@ -267,7 +284,7 @@ jobs:
           abi.type=x86_64
           avd.ini.displayname=${AVD_NAME}
           avd.ini.encoding=UTF-8
-          disk.dataPartition.size=8G
+          disk.dataPartition.size=4G
           hw.accelerator.isConfigured=true
           hw.cpu.arch=x86_64
           hw.cpu.ncore=4
@@ -281,32 +298,46 @@ jobs:
           EOCFG
 
           echo "Created AVD: $AVD_NAME"
+          df -h /
+
+          adb start-server
 
           # Launch emulator in background
-          $ANDROID_HOME/emulator/emulator -avd "$AVD_NAME" \
+          "$ANDROID_HOME/emulator/emulator" -avd "$AVD_NAME" \
             -no-window -no-audio -no-boot-anim \
             -gpu swiftshader_indirect \
             -netdelay none -netspeed full \
             -memory 6144 \
             -no-snapshot \
             -wipe-data &
-          echo "EMULATOR_PID=$!" >> "$GITHUB_ENV"
+          EMULATOR_PID=$!
+          echo "EMULATOR_PID=$EMULATOR_PID" >> "$GITHUB_ENV"
 
-          # Wait for device to be reachable
-          adb wait-for-device
-
-          # Poll for boot completion with timeout
-          echo "Waiting for boot to complete..."
+          # Poll for device readiness and boot completion with timeout and
+          # liveness check so an early emulator exit fails fast instead of
+          # hanging in `adb wait-for-device`.
+          echo "Waiting for emulator (PID $EMULATOR_PID) to boot..."
           TIMEOUT=300
           ELAPSED=0
           while true; do
-            BOOTED=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n ' || true)
-            if [ "$BOOTED" = "1" ]; then
-              echo "Emulator ready (took ${ELAPSED}s)"
-              break
+            if ! kill -0 "$EMULATOR_PID" 2>/dev/null; then
+              wait "$EMULATOR_PID" 2>/dev/null || true
+              echo "ERROR: Android emulator exited unexpectedly before boot completed"
+              df -h /
+              exit 1
+            fi
+            STATE=$(adb get-state 2>/dev/null | tr -d '\r\n ' || true)
+            if [ "$STATE" = "device" ]; then
+              BOOTED=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n ' || true)
+              if [ "$BOOTED" = "1" ]; then
+                echo "Emulator ready (took ${ELAPSED}s)"
+                break
+              fi
             fi
             if [ $ELAPSED -ge $TIMEOUT ]; then
               echo "ERROR: Emulator failed to boot within ${TIMEOUT}s"
+              adb devices -l || true
+              df -h /
               exit 1
             fi
             sleep 3
