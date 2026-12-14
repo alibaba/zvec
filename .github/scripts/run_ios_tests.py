@@ -1,13 +1,22 @@
-"""Parallel iOS Simulator test runner using ``xcrun simctl spawn``."""
+"""Parallel iOS Simulator test runner using ``xcrun simctl spawn``.
+
+One representative ``.app`` bundle is still installed and launched via
+``xcrun simctl install`` / ``xcrun simctl launch`` to retain CI coverage of
+``cmake/iOSBundleInfo.plist.in`` and bundle-ID launching.
+"""
 
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import os
+import plistlib
+import re
 import shutil
 import subprocess
 import sys
 import time
+import xml.parsers.expat
 from pathlib import Path
 
 from mobile_test_summary import (
@@ -39,11 +48,198 @@ _SLOW_PRIORITY: dict[str, int] = {
 # parallel batch so CPU contention never causes spurious failures without
 # retrying or masking real test failures.
 _SERIAL_ONLY: set[str] = {"vector_page_table_test"}
+_GTEST_PASSED_NONZERO_RE = re.compile(
+    r"^\[  PASSED  \]\s+[1-9][0-9]* tests?\.", re.MULTILINE
+)
 
 
 def _emit(message: str) -> None:
     sys.stdout.write(f"{message}\n")
     sys.stdout.flush()
+
+
+def _select_bundle_smoke_app(apps: list[Path]) -> Path:
+    """Pick one fast representative app for simctl install/launch coverage."""
+    for app_path in apps:
+        name = app_path.name.removesuffix(".app")
+        if (
+            name not in _SLOW_PRIORITY
+            and name not in _SERIAL_ONLY
+            and name not in REQUIRED_DISKANN_COUNTS
+            and name != "c_api_test"
+        ):
+            return app_path
+    return apps[-1]
+
+
+def _read_bundle_id(app_path: Path) -> tuple[str | None, str]:
+    info_plist = app_path / "Info.plist"
+    if not info_plist.is_file():
+        return (None, f"missing Info.plist in {app_path}")
+    try:
+        with info_plist.open("rb") as fh:
+            plist = plistlib.load(fh)
+    except (
+        OSError,
+        plistlib.InvalidFileException,
+        xml.parsers.expat.ExpatError,
+        ValueError,
+    ) as exc:
+        return (None, f"failed to parse {info_plist}: {exc}")
+    bundle_id = plist.get("CFBundleIdentifier") if isinstance(plist, dict) else None
+    if not isinstance(bundle_id, str) or not bundle_id:
+        return (None, f"missing CFBundleIdentifier in {info_plist}")
+    return (bundle_id, "")
+
+
+def _bundle_launch_retry_reason(test_name: str, rc: int, output: str) -> str:
+    """Return a retry reason for known transient FrontBoard launch errors."""
+    if has_gtest_failures(output):
+        return ""
+    if "unknown to FrontBoard" in output:
+        return f"FrontBoard has not registered {test_name} yet"
+    if (
+        rc == 3
+        and has_complete_summary(test_name, output)
+        and "domain=FBSOpenApplicationServiceErrorDomain, code=3" in output
+        and "The process did launch, but has since exited or crashed." in output
+        and _GTEST_PASSED_NONZERO_RE.search(output) is not None
+    ):
+        # Short tests can finish before FrontBoard confirms the launch.
+        # Retry this case, but still require a clean launch and test result.
+        return f"{test_name} finished before FrontBoard confirmed its launch"
+    if rc == 0 and not has_complete_summary(test_name, output):
+        return f"{test_name} exited without a complete test summary"
+    return ""
+
+
+def _simctl_cleanup_bundle(device_id: str, bundle_id: str) -> None:
+    for subcmd in ("terminate", "uninstall"):
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            subprocess.run(
+                ["xcrun", "simctl", subcmd, device_id, bundle_id],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+                check=False,
+            )
+
+
+def _simctl_install_bundle(device_id: str, app_path: Path) -> tuple[bool, str, str]:
+    try:
+        res = subprocess.run(
+            ["xcrun", "simctl", "install", device_id, str(app_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=120,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raw = exc.stdout or ""
+        out = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+        return (False, "simctl install timed out after 120 seconds", out)
+    if res.returncode != 0:
+        return (False, f"simctl install exited {res.returncode}", res.stdout or "")
+    return (True, "", res.stdout or "")
+
+
+def _finalize_test_result(
+    test_name: str,
+    rc: int,
+    output: str,
+    elapsed: float,
+) -> tuple[str, bool, str, str, float]:
+    if rc == 124:
+        return (test_name, False, "timed out after 600 seconds", output, elapsed)
+    if rc != 0:
+        return (test_name, False, f"exited {rc}", output, elapsed)
+    ok, reason = verify_test_summary(test_name, output)
+    return (test_name, ok, reason, output, elapsed)
+
+
+def _run_bundle_smoke(
+    device_id: str,
+    app_path: Path,
+) -> tuple[str, bool, str, str, float]:
+    """Install and launch one representative app by bundle ID."""
+    t0 = time.monotonic()
+    test_name = app_path.name.removesuffix(".app")
+    bundle_id, err = _read_bundle_id(app_path)
+    if bundle_id is None:
+        return (test_name, False, err, "", time.monotonic() - t0)
+
+    installed, install_err, install_out = _simctl_install_bundle(device_id, app_path)
+    if not installed:
+        return (test_name, False, install_err, install_out, time.monotonic() - t0)
+
+    env = os.environ.copy()
+    env["SIMCTL_CHILD_GTEST_COLOR"] = "no"
+    output = ""
+    rc = 0
+    try:
+        for attempt in range(1, 4):
+            try:
+                res = subprocess.run(
+                    [
+                        "xcrun",
+                        "simctl",
+                        "launch",
+                        "--console-pty",
+                        device_id,
+                        bundle_id,
+                    ],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    errors="replace",
+                    timeout=600,
+                    check=False,
+                )
+                output = res.stdout or ""
+                rc = res.returncode
+            except subprocess.TimeoutExpired as exc:
+                raw = exc.stdout or ""
+                output = (
+                    raw.decode("utf-8", errors="replace")
+                    if isinstance(raw, bytes)
+                    else raw
+                )
+                output += "\nTest timed out after 600 seconds.\n"
+                rc = 124
+                break
+
+            retry_reason = _bundle_launch_retry_reason(test_name, rc, output)
+            if not retry_reason or attempt >= 3:
+                break
+
+            _emit(
+                f"::warning::Attempt {attempt}/3: {retry_reason}; "
+                "reinstalling and retrying in 3s..."
+            )
+            if output.strip():
+                _emit(f"::group::Attempt {attempt}/3 output for {test_name}")
+                _emit(output.rstrip("\n"))
+                _emit("::endgroup::")
+            _simctl_cleanup_bundle(device_id, bundle_id)
+            time.sleep(3)
+            installed, install_err, install_out = _simctl_install_bundle(
+                device_id, app_path
+            )
+            if not installed:
+                return (
+                    test_name,
+                    False,
+                    install_err,
+                    install_out,
+                    time.monotonic() - t0,
+                )
+    finally:
+        _simctl_cleanup_bundle(device_id, bundle_id)
+
+    return _finalize_test_result(test_name, rc, output, time.monotonic() - t0)
 
 
 def _run_one(
@@ -114,14 +310,7 @@ def _run_one(
             continue
         break
 
-    elapsed = time.monotonic() - t0
-    if rc == 124:
-        return (test_name, False, "timed out after 600 seconds", output, elapsed)
-    if rc != 0:
-        return (test_name, False, f"exited {rc}", output, elapsed)
-
-    ok, reason = verify_test_summary(test_name, output)
-    return (test_name, ok, reason, output, elapsed)
+    return _finalize_test_result(test_name, rc, output, time.monotonic() - t0)
 
 
 def main(argv: list[str]) -> int:
@@ -137,9 +326,12 @@ def main(argv: list[str]) -> int:
         _emit("::error::No iOS test apps were discovered")
         return 1
 
+    smoke_app = _select_bundle_smoke_app(app_paths)
     parallel_apps: list[Path] = []
     serial_apps: list[Path] = []
     for app_path in app_paths:
+        if app_path == smoke_app:
+            continue
         if app_path.name.removesuffix(".app") in _SERIAL_ONLY:
             serial_apps.append(app_path)
         else:
@@ -157,7 +349,8 @@ def main(argv: list[str]) -> int:
 
     total = len(app_paths)
     _emit(
-        f"Running {total} iOS simulator tests via simctl spawn "
+        f"Running 1 iOS bundle install/launch smoke test ({smoke_app.name}) "
+        f"and {total - 1} tests via simctl spawn "
         f"(parallel={workers}, serial_only={len(serial_apps)})..."
     )
     passed_tests: set[str] = set()
@@ -179,6 +372,8 @@ def main(argv: list[str]) -> int:
             )
             _emit(output.rstrip("\n"))
             _emit("::endgroup::")
+
+    record_result(_run_bundle_smoke(device_id, smoke_app))
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
         futures = [

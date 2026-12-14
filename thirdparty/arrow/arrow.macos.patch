@@ -1,0 +1,24 @@
+diff --git a/cpp/cmake_modules/ThirdpartyToolchain.cmake b/cpp/cmake_modules/ThirdpartyToolchain.cmake
+index 1234567..abcdefg 100644
+--- a/cpp/cmake_modules/ThirdpartyToolchain.cmake
++++ b/cpp/cmake_modules/ThirdpartyToolchain.cmake
+@@ -953,7 +953,19 @@ set(EP_COMMON_CMAKE_ARGS
+ # if building with a toolchain file, pass that through
+ if(CMAKE_TOOLCHAIN_FILE)
+   list(APPEND EP_COMMON_CMAKE_ARGS -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE})
+ endif()
+ 
++if(CMAKE_OSX_DEPLOYMENT_TARGET)
++  list(APPEND EP_COMMON_CMAKE_ARGS
++       -DCMAKE_OSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET})
++endif()
++
++if(CMAKE_OSX_ARCHITECTURES)
++  string(REPLACE ";" ${EP_LIST_SEPARATOR} EP_CMAKE_OSX_ARCHITECTURES
++                 "${CMAKE_OSX_ARCHITECTURES}")
++  list(APPEND EP_COMMON_CMAKE_ARGS
++       -DCMAKE_OSX_ARCHITECTURES=${EP_CMAKE_OSX_ARCHITECTURES})
++endif()
++
+ # and crosscompiling emulator (for try_run() )
+ if(CMAKE_CROSSCOMPILING_EMULATOR)

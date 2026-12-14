@@ -34,7 +34,7 @@ jobs:
         shell: bash
 
       - name: Run CI Script Unit Tests
-        run: python -m unittest discover -s .github/scripts -p test_mobile_test_summary.py
+        run: python -m unittest discover -s .github/scripts -p "test_*.py"
         shell: bash
 
       - name: Run clang-format Check
