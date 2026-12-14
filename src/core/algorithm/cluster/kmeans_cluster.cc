@@ -20,6 +20,7 @@
 #include <zvec/core/framework/index_cluster.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
+#include "quantizer/distance_quantizer.h"
 #include "cluster_params.h"
 #include "linear_seeker.h"
 #include "vector_mean.h"
@@ -101,6 +102,9 @@ class KmeansCluster : public IndexCluster {
   //! Initialize Shard Containers
   void init_containers(size_t shard_count);
 
+  void init_batch(const CentroidList &cents);
+  void purge_centroids(CentroidList &cents);
+
   //! Initialize Shard Features Containers
   void init_features_containers(size_t shard_count);
 
@@ -144,7 +148,9 @@ class KmeansCluster : public IndexCluster {
  protected:
   //! Members
   IndexMeta meta_{};
-  size_t cosine_dimensions_{0};
+  // Layout of the coordinates consumed by the accumulators, without the norm.
+  IndexQueryMeta mean_meta_{};
+  bool cosine_{false};
   IndexFeatures::Pointer features_{};
   LinearSeeker::Pointer seeker_{};
   std::vector<double> shard_cluster_scores_{};
@@ -152,6 +158,13 @@ class KmeansCluster : public IndexCluster {
   std::shared_ptr<VectorMeanArray> shard_cluster_means_{};
   std::shared_ptr<VectorMeanArray> batch_means_{};
   std::vector<double> batch_scores_{};
+  // A unit direction and a count cannot reconstruct a batch's vector sum.
+  // Keep the sums for the next call separate from this call's fixed priors.
+  struct CosineBatch {
+    std::string direction;
+    std::shared_ptr<VectorMean> sum;
+  };
+  std::vector<CosineBatch> cosine_batches_{};
   double epsilon_{std::numeric_limits<float>::epsilon()};
   float shard_factor_{16.0f};
   uint32_t max_iterations_{20u};
@@ -200,7 +213,8 @@ class KmeansCentroidFeatures : public IndexFeatures {
   IndexMeta::DataType data_type_;
 };
 
-static inline std::shared_ptr<VectorMean> NewVectorMean(const IndexMeta &meta) {
+static inline std::shared_ptr<VectorMean> NewVectorMean(
+    const IndexQueryMeta &meta) {
   switch (meta.data_type()) {
     case IndexMeta::DataType::DT_FP16:
       return std::make_shared<NumericalVectorMean<ailego::Float16>>(
@@ -229,7 +243,7 @@ static inline std::shared_ptr<VectorMean> NewVectorMean(const IndexMeta &meta) {
 }
 
 static inline std::shared_ptr<VectorMeanArray> NewVectorMeanArray(
-    const IndexMeta &meta) {
+    const IndexQueryMeta &meta) {
   switch (meta.data_type()) {
     case IndexMeta::DataType::DT_FP16:
       return std::make_shared<
@@ -268,7 +282,7 @@ static inline std::shared_ptr<VectorMeanArray> NewVectorMeanArray(
 }
 
 static inline std::shared_ptr<VectorMeanArray> NewVectorMeanArray(
-    const IndexMeta &meta, const IndexCluster::CentroidList &cents) {
+    const IndexQueryMeta &meta, const IndexCluster::CentroidList &cents) {
   switch (meta.data_type()) {
     case IndexMeta::DataType::DT_FP16: {
       auto ptr = std::make_shared<
@@ -364,8 +378,7 @@ static inline double CalculateSSE(const IndexCluster::CentroidList &cents) {
   return accum;
 }
 
-static inline void PurgeCentroids(IndexCluster::CentroidList &cents,
-                                  bool cutting) {
+void KmeansCluster::purge_centroids(CentroidList &cents) {
   size_t index = 0;
   size_t tamp = cents.size();
 
@@ -375,55 +388,59 @@ static inline void PurgeCentroids(IndexCluster::CentroidList &cents,
 
       if (index != last_index) {
         std::swap(cents[index], cents[last_index]);
+        if (!cosine_batches_.empty()) {
+          std::swap(cosine_batches_[index], cosine_batches_[last_index]);
+        }
       }
       tamp = last_index;
       continue;
     }
     ++index;
   }
-  if (cutting) {
+  if (purge_empty_) {
     cents.resize(tamp);
+    if (!cosine_batches_.empty()) cosine_batches_.resize(tamp);
   }
 }
 
-// Cosine scores only the normalized coordinates. The trailing float carries
-// the original norm and must never participate in the dot product or norm.
+// Return whether the sum can be reused by the next batch. A cancelling
+// cluster has a valid zero sum but no new direction.
 template <typename T>
-static void UpdateCosineCentroid(const VectorMean &accum, size_t dimensions,
+static bool UpdateCosineCentroid(const VectorMean &accum,
                                  std::string *centroid) {
-  ailego::NumericalVector<T> values;
-  accum.mean(&values);
-  double sum = 0.0;
-  for (size_t i = 0; i < dimensions; ++i) {
-    const double x = static_cast<float>(values[i]);
-    sum += x * x;
+  // Normalizing the sum gives the same direction as normalizing the mean
+  // without first rounding a small, nonzero mean to zero in FP16.
+  const auto &sums = static_cast<const NumericalVectorMean<T> &>(accum).sums();
+  double squared_norm = 0.0;
+  for (double x : sums) {
+    squared_norm += x * x;
   }
-  // A cancelling cluster has no new direction. Keep the previous one.
-  if (!(sum > 0) || !std::isfinite(sum)) {
-    return;
-  }
-  const double scale = 1.0 / std::sqrt(sum);
-  for (size_t i = 0; i < dimensions; ++i) {
-    values[i] = static_cast<float>(values[i] * scale);
+  if (!std::isfinite(squared_norm)) return false;
+  if (squared_norm == 0.0) return true;
+
+  const double scale = 1.0 / std::sqrt(squared_norm);
+  for (size_t i = 0; i < sums.size(); ++i) {
+    const T value = static_cast<float>(sums[i] * scale);
+    std::memcpy(centroid->data() + i * sizeof(T), &value, sizeof(T));
   }
   constexpr float unit = 1.0f;
-  std::memcpy(static_cast<void *>(values.data() + dimensions), &unit,
-              sizeof(unit));
-  centroid->swap(values);
+  std::memcpy(centroid->data() + sums.size() * sizeof(T), &unit, sizeof(unit));
+  return true;
 }
 
 int KmeansCluster::init(const IndexMeta &meta, const ailego::Params &params) {
-  cosine_dimensions_ = 0;
-  if (meta.metric_name() == "Cosine" &&
-      (meta.data_type() == IndexMeta::DT_FP32 ||
-       meta.data_type() == IndexMeta::DT_FP16)) {
-    const size_t extra =
-        sizeof(float) / IndexMeta::UnitSizeof(meta.data_type());
-    if (meta.extra_meta_size() != 0 || meta.dimension() <= extra) {
-      return IndexError_InvalidArgument;
-    }
-    cosine_dimensions_ = meta.dimension() - extra;
+  const bool cosine = meta.metric_name() == "Cosine" &&
+                      (meta.data_type() == IndexMeta::DT_FP32 ||
+                       meta.data_type() == IndexMeta::DT_FP16);
+  const size_t dimension =
+      cosine ? CosineCoordinateCount(meta) : meta.dimension();
+  if (cosine && !dimension) {
+    return IndexError_InvalidArgument;
   }
+  cosine_ = cosine;
+  mean_meta_.set_meta(meta.data_type(), dimension);
+  shard_cluster_means_.reset();
+  cosine_batches_.clear();
   meta_ = meta;
   this->update_params(params);
 
@@ -437,7 +454,8 @@ int KmeansCluster::cleanup() {
   shard_cluster_means_.reset();
   batch_means_.reset();
   batch_scores_.clear();
-  seeker_->cleanup();
+  cosine_batches_.clear();
+  if (seeker_) seeker_->cleanup();
   return 0;
 }
 
@@ -445,10 +463,11 @@ int KmeansCluster::reset() {
   features_.reset();
   shard_cluster_scores_.clear();
   shard_cluster_features_.clear();
-  shard_cluster_means_->clear();
-  batch_means_->clear();
+  shard_cluster_means_.reset();
+  batch_means_.reset();
   batch_scores_.clear();
-  seeker_->reset();
+  cosine_batches_.clear();
+  if (seeker_) seeker_->reset();
   return 0;
 }
 
@@ -536,11 +555,9 @@ int KmeansCluster::cluster(IndexThreads::Pointer threads,
   }
 
   if (batch_) {
-    batch_means_ = NewVectorMeanArray(meta_, cents);
-    batch_scores_.clear();
-    for (const auto &it : cents) {
-      batch_scores_.push_back(it.score());
-    }
+    this->init_batch(cents);
+  } else {
+    cosine_batches_.clear();
   }
 
   double cost = 0.0;
@@ -571,8 +588,28 @@ int KmeansCluster::cluster(IndexThreads::Pointer threads,
   }
 
   // Purge the empty centroids
-  PurgeCentroids(cents, purge_empty_);
+  this->purge_centroids(cents);
   return 0;
+}
+
+void KmeansCluster::init_batch(const CentroidList &cents) {
+  batch_means_ = NewVectorMeanArray(mean_meta_, cents);
+  batch_scores_.clear();
+  if (cosine_) cosine_batches_.resize(cents.size());
+  for (size_t i = 0; i < cents.size(); ++i) {
+    const auto &cent = cents[i];
+    batch_scores_.push_back(cent.score());
+    if (!cosine_) continue;
+    // Fall back to the supplied seed if the caller replaced the centroid.
+    auto &previous = cosine_batches_[i];
+    if (previous.sum && previous.sum->count() == cent.follows() &&
+        previous.direction == cent.buffer()) {
+      auto &prior = batch_means_->at(i);
+      prior.reset();
+      prior.merge(*previous.sum);
+    }
+    previous.sum.reset();
+  }
 }
 
 int KmeansCluster::classify(IndexThreads::Pointer threads,
@@ -731,7 +768,7 @@ void KmeansCluster::init_centroids(size_t count,
 
 void KmeansCluster::init_containers(size_t shard_count) {
   if (!shard_cluster_means_) {
-    shard_cluster_means_ = NewVectorMeanArray(meta_);
+    shard_cluster_means_ = NewVectorMeanArray(mean_meta_);
   }
   shard_cluster_means_->clear();
   shard_cluster_means_->resize(shard_count);
@@ -855,7 +892,8 @@ void KmeansCluster::update_labels(IndexThreads *threads,
 
 void KmeansCluster::split_clusters_thread(size_t index_begin, size_t index_end,
                                           const IndexThreads *threads) {
-  size_t feature_size = features_->element_size();
+  const size_t feature_size =
+      cosine_ ? mean_meta_.element_size() : features_->element_size();
   size_t thread_offset = threads->indexof_this() * seeker_->original()->count();
 
   for (size_t i = index_begin; i != index_end; ++i) {
@@ -877,7 +915,7 @@ void KmeansCluster::update_centroid_thread(size_t column,
   double cluster_score = 0.0;
 
   // Create Accumulator
-  std::shared_ptr<VectorMean> accum = NewVectorMean(meta_);
+  auto accum = NewVectorMean(mean_meta_);
   if (batch_) {
     cluster_score += batch_scores_[column];
     accum->merge(batch_means_->at(column));
@@ -894,20 +932,20 @@ void KmeansCluster::update_centroid_thread(size_t column,
   IndexCluster::Centroid *centroid = &(out->at(column));
   centroid->set_score(cluster_score);
   centroid->set_follows(accum->count());
-  if (!cosine_dimensions_) {
+  if (!cosine_) {
     accum->mean(centroid->mutable_buffer());
     return;
   }
 
-  if (!accum->count()) {
-    return;
-  }
-  if (meta_.data_type() == IndexMeta::DT_FP32) {
-    UpdateCosineCentroid<float>(*accum, cosine_dimensions_,
-                                centroid->mutable_buffer());
-  } else {
-    UpdateCosineCentroid<ailego::Float16>(*accum, cosine_dimensions_,
-                                          centroid->mutable_buffer());
+  auto *buffer = centroid->mutable_buffer();
+  const bool finite =
+      meta_.data_type() == IndexMeta::DT_FP32
+          ? UpdateCosineCentroid<float>(*accum, buffer)
+          : UpdateCosineCentroid<ailego::Float16>(*accum, buffer);
+  if (batch_) {
+    auto &next = cosine_batches_[column];
+    next.direction = *buffer;
+    next.sum = finite ? std::move(accum) : nullptr;
   }
 }
 

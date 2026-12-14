@@ -263,6 +263,11 @@ class NumericalVectorMean : public VectorMean {
     return accums_.size();
   }
 
+  //! Preserve the accumulator precision until the direction is normalized.
+  const std::vector<double> &sums() const {
+    return accums_;
+  }
+
  protected:
   //! Convert float type to another type
   template <typename U>
