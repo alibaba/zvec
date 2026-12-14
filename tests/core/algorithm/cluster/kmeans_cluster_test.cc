@@ -198,4 +198,68 @@ TEST(KmeansCluster, RejectsInvalidCosineLayout) {
   }
 }
 
+template <typename T>
+void CheckGenericCosineNorm(IndexMeta::DataType type) {
+  // Equal directions must route together despite different original norms.
+  constexpr size_t coordinates = 37, centers = 35;
+  constexpr size_t coordinate_bytes = sizeof(T);
+  constexpr size_t dim = coordinates + sizeof(float) / coordinate_bytes;
+  IndexMeta meta(type, dim);
+  meta.set_metric("Cosine", 0, Params());
+  auto features = std::make_shared<CompactIndexFeatures>(meta);
+  IndexCluster::CentroidList centroids;
+  // One FP16 word of this finite float encodes a NaN.
+  const uint32_t norm_bits = 0x3f80fe00;
+  float awkward_norm;
+  std::memcpy(&awkward_norm, &norm_bits, sizeof(awkward_norm));
+  const float norms[] = {awkward_norm, 1.0f, 10000.0f};
+  for (size_t i = 0; i < centers * 3; ++i) {
+    std::vector<T> row(dim, static_cast<T>(0.0f));
+    row[i % centers] = static_cast<T>(1.0f);
+    std::memcpy(row.data() + coordinates, &norms[i / centers], sizeof(float));
+    features->emplace(row.data());
+    if (i < centers) {
+      centroids.emplace_back(row.data(), row.size() * sizeof(T));
+    }
+  }
+  auto cluster = IndexFactory::CreateCluster("KmeansCluster");
+  ASSERT_NE(nullptr, cluster);
+  Params params;
+  params.set(KMEANS_CLUSTER_MAX_ITERATIONS, 4U);
+  ASSERT_EQ(0, cluster->init(meta, params));
+  ASSERT_EQ(0, cluster->mount(features));
+  auto threads = std::make_shared<SingleQueueIndexThreads>(2U, false);
+  ASSERT_EQ(0, cluster->cluster(threads, centroids));
+  ASSERT_EQ(centers, centroids.size());
+  std::vector<uint32_t> labels;
+  ASSERT_EQ(0, cluster->label(threads, centroids, &labels));
+  ASSERT_EQ(centers * 3, labels.size());
+  for (size_t i = 0; i < labels.size(); ++i) {
+    EXPECT_EQ(i % centers, labels[i]);
+    float original_norm;
+    std::memcpy(&original_norm,
+                static_cast<const T *>(features->element(i)) + coordinates,
+                sizeof(original_norm));
+    EXPECT_FLOAT_EQ(norms[i / centers], original_norm);
+  }
+  for (const auto &centroid : centroids) {
+    ASSERT_EQ(dim * sizeof(T), centroid.size());
+    const auto *row = static_cast<const T *>(centroid.feature());
+    float squared_norm = 0;
+    for (size_t d = 0; d < coordinates; ++d) {
+      squared_norm += float(row[d]) * float(row[d]);
+    }
+    EXPECT_NEAR(1.0f, squared_norm, 1e-3f);
+    float stored_norm;
+    std::memcpy(&stored_norm, row + coordinates, sizeof(stored_norm));
+    EXPECT_FLOAT_EQ(1.0f, stored_norm);
+    EXPECT_EQ(3U, centroid.follows());
+  }
+}
+
+TEST(KmeansCluster, GenericCosineIgnoresOriginalNorm) {
+  CheckGenericCosineNorm<float>(IndexMeta::DT_FP32);
+  CheckGenericCosineNorm<Float16>(IndexMeta::DT_FP16);
+}
+
 }  // namespace
