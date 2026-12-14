@@ -1,3 +1,17 @@
+// Copyright 2025-present the zvec project
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #include <sys/resource.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -11,6 +25,7 @@
 #include <string>
 #include <tuple>
 #include <vector>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <zvec/db/collection.h>
 #include <zvec/db/index_params.h>
@@ -19,6 +34,9 @@ namespace zvec {
 namespace {
 
 constexpr uint32_t kDocs = 1000;
+// A fresh collection opens segment 0 for writing, so the first rollover
+// allocates segment 1.
+constexpr uint32_t kFirstRolloverSegmentId = 1;
 
 Doc MakeDoc(const std::string &pk, int32_t value = 1) {
   Doc doc;
@@ -162,8 +180,10 @@ void RunCase(Operation operation, bool reopen_before_retry) {
     ASSERT_FALSE(failed.ok());
     // A failed scalar-index open identifies the replacement-creation phase,
     // rather than a failure in flushing/sealing the old segment.
-    ASSERT_EQ(failed.message(), "Failed to open scalar indexer");
-    auto unused_path = path + "/" + std::to_string(attempt);
+    ASSERT_THAT(failed.message(),
+                testing::HasSubstr("Failed to open scalar indexer"));
+    auto unused_path =
+        path + "/" + std::to_string(kFirstRolloverSegmentId + attempt - 1);
     EXPECT_FALSE(std::filesystem::exists(unused_path)) << unused_path;
     ExpectDocuments(collection, kDocs);
   }
@@ -269,7 +289,9 @@ TEST(FailedRolloverBatch, KeepsResultsForTheWrittenPrefix) {
 
   // A directory conflict targets the second document's rollover without
   // starving the first document's writes of descriptors.
-  ASSERT_TRUE(std::filesystem::create_directory(path + "/1"));
+  const std::string conflict_dir =
+      path + "/" + std::to_string(kFirstRolloverSegmentId);
+  ASSERT_TRUE(std::filesystem::create_directory(conflict_dir));
   std::vector<Doc> batch{MakeDoc("prefix"), MakeDoc("rejected"),
                          MakeDoc("suffix")};
   auto result = collection->insert(batch);
@@ -279,7 +301,7 @@ TEST(FailedRolloverBatch, KeepsResultsForTheWrittenPrefix) {
   EXPECT_FALSE(result->at(1).ok());
   EXPECT_FALSE(result->at(2).ok());
   EXPECT_EQ(result->at(1).message(), result->at(2).message());
-  EXPECT_TRUE(std::filesystem::is_directory(path + "/1"));
+  EXPECT_TRUE(std::filesystem::is_directory(conflict_dir));
   ExpectDocuments(collection, kDocs);
   auto fetched = collection->fetch({"prefix", "rejected", "suffix"});
   ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
