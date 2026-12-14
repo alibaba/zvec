@@ -35,6 +35,7 @@
 #include "db/sqlengine/planner/ops/fetch_vector_op.h"
 #include "db/sqlengine/planner/plan_info.h"
 #include "db/sqlengine/planner/segment_node.h"
+#include "db/sqlengine/planner/topk_merge_node.h"
 #include "db/sqlengine/planner/vector_recall_node.h"
 #include "optimizer.h"
 
@@ -447,12 +448,20 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
   bool vector_is_reverse =
       has_vector && query_info->vector_cond_info()->is_reverse_sort();
   bool has_group_by = query_info->group_by() != nullptr;
+  const bool merge_topk =
+      (has_vector || has_fts) && !has_group_by && segments.size() > 1;
 
   // optimize plan by instrument query info condition, eg adjust invert cond
   Optimizer::Ptr optimizer =
       InvertCondOptimizer::CreateInvertCondOptimizer(schema_);
   int num_segments = segments.size();
-  std::vector<PlanInfo::Ptr> segment_plans(segments.size());
+  std::vector<PlanInfo::Ptr> segment_plans;
+  std::vector<TopKMergeNode::RecallTask> recall_tasks;
+  if (merge_topk) {
+    recall_tasks.resize(segments.size());
+  } else {
+    segment_plans.resize(segments.size());
+  }
   for (int idx = 0; idx < num_segments; ++idx) {
     auto &segment = segments[idx];
     auto &segment_query_info = (*query_infos)[idx];
@@ -489,6 +498,18 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
           std::make_unique<cp::Expression>(std::move(filter.value()));
     }
 
+    if (merge_topk) {
+      auto doc_filter = build_doc_filter(segment, segment_query_info,
+                                         forward_filter, single_stage_search);
+      auto recall = segment_query_info->vector_cond_info()
+                        ? VectorRecallNode::Recall
+                        : FtsRecallNode::Recall;
+      recall_tasks[idx] = [segment, info = std::move(segment_query_info),
+                           filter = std::move(doc_filter),
+                           recall] { return recall(segment, info, filter); };
+      continue;
+    }
+
     Result<PlanInfo::Ptr> seg_plan;
     if (segment_query_info->vector_cond_info()) {
       seg_plan = vector_scan(segment, std::move(segment_query_info),
@@ -511,6 +532,17 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
       return seg_plan;
     }
     segment_plans[idx] = std::move(seg_plan.value());
+  }
+
+  ailego::ThreadPool *pool = GlobalResource::Instance().query_thread_pool();
+  if (merge_topk) {
+    const bool descending = has_vector ? vector_is_reverse : true;
+    auto merge_res = TopKMergeNode::Create(std::move(recall_tasks), segments,
+                                           query_info, descending, pool);
+    if (!merge_res) {
+      return tl::make_unexpected(merge_res.error());
+    }
+    return std::make_shared<PlanInfo>(std::move(merge_res.value()));
   }
 
   // Scalar-only multi-segment queries can diverge in schema when segments take
@@ -558,8 +590,6 @@ Result<PlanInfo::Ptr> QueryPlanner::make_physical_plan(
     return tl::make_unexpected(std::move(schema_status));
   }
 
-  // multi segment logic
-  ailego::ThreadPool *pool = GlobalResource::Instance().query_thread_pool();
   auto recall_node =
       std::make_shared<SegmentNode>(std::move(segment_plans), pool);
   auto source_node_options =
