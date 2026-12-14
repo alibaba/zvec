@@ -109,6 +109,7 @@ class BufferPoolForwardStore
   /// \param file The RandomAccessFile to read from
   /// \return arrow::Status indicating success or failure
   arrow::Status open_parquet(
+      const std::string &path,
       const std::shared_ptr<arrow::io::RandomAccessFile> &file);
 
   /// Find which row group contains a given row
@@ -128,14 +129,11 @@ class BufferPoolForwardStore
   /// Total number of rows in the file
   int64_t num_rows_ = 0;
 
-  /// Path to the file
+  /// Keep the original URI so reopening resolves the same file system.
   std::string file_path_;
 
   // Readers are per-load. Scans can retain this file and its parsed footer.
   std::shared_ptr<const ParquetFileContext> file_context_;
-
-  /// Number of row groups in the file
-  int64_t num_row_groups_ = 0;
 
   /// Offsets of each row group
   std::vector<int64_t> row_group_offsets_;

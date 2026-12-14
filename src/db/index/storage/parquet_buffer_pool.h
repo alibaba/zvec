@@ -56,6 +56,12 @@ struct ExternalCacheTestPeer;
 namespace detail {
 struct ParquetScanBufferLease;
 
+struct ParquetScanLeaseRegistry {
+  using Key = std::pair<int, int>;
+  std::mutex mutex;
+  std::map<Key, std::weak_ptr<ParquetScanBufferLease>> leases;
+};
+
 struct ParquetCacheBudget {
   size_t payload_capacity;
   size_t idle_limit;
@@ -167,12 +173,11 @@ struct ParquetFileContext {
 
  private:
   friend class ParquetBufferContextHandle;
-  // Weak references cannot extend a pin. A retained slice keeps the lease
-  // discoverable even after its original table and reader are destroyed.
-  mutable std::mutex scan_lease_mutex_;
-  mutable std::map<std::pair<int, int>,
-                   std::weak_ptr<detail::ParquetScanBufferLease>>
-      scan_leases_;
+  friend struct ailego::ExternalCacheTestPeer;
+  // A slice may outlive the context. Its lease can unregister without
+  // retaining the open file or accessing a destroyed mutex.
+  const std::shared_ptr<detail::ParquetScanLeaseRegistry> scan_leases_ =
+      std::make_shared<detail::ParquetScanLeaseRegistry>();
 };
 
 struct ParquetBufferIDHash {
@@ -275,11 +280,17 @@ class ParquetBufferPool {
   // A resident-only pin never starts decoding or cache admission.
   ParquetBufferContextHandle try_acquire_buffer(ParquetBufferID buffer_id);
 
+  // Return a leased or owned column. Admission misses may decode directly
+  // under the same global limit. Reader errors are returned to the caller.
+  arrow::Result<std::shared_ptr<arrow::ChunkedArray>> read_for_scan(
+      const ParquetFileContext &context, int column, int row_group,
+      std::unique_ptr<parquet::arrow::FileReader> &reader);
+
   static constexpr int64_t kMaxInlineValueBytes = 4096;
 
   // A nonnegative row permits a bounded copy under the shard's shared lock,
   // even under pressure. The callback must not reenter the pool. Large or
-  // nested values use a pin and release the lock before invoking the callback.
+  // nested values use a pin or an owned decode outside the shard lock.
   template <typename Read>
   bool read_owned_column(const ParquetFileContext &context, int column,
                          int row_group, Read &&read, int64_t row = -1) {
@@ -297,8 +308,15 @@ class ParquetBufferPool {
     }
     // A borrowed key never enters a movable handle. The context outlives
     // both the synchronous callback and its pin, including on exceptions.
-    auto data = acquire(key);
-    if (!data) return false;
+    arrow::Status error;
+    auto data = acquire(key, &error);
+    if (!data) {
+      if (!error.ok()) return false;
+      // An admission miss has no pin to release. Keep the owned column
+      // alive only until the caller has copied the selected values.
+      auto owned = read_uncached(key);
+      return owned.ok() && std::forward<Read>(read)(**owned);
+    }
     auto unpin = ailego::ScopeGuard::Make([&] { release(key); });
     return std::forward<Read>(read)(*data);
   }
@@ -345,8 +363,12 @@ class ParquetBufferPool {
 
   static bool small_owned_row(const arrow::ChunkedArray &column, int64_t row);
 
-  std::shared_ptr<arrow::ChunkedArray> acquire(
-      const ParquetBufferID &buffer_id);
+  arrow::Result<std::shared_ptr<arrow::ChunkedArray>> read_uncached(
+      const ParquetBufferID &key,
+      std::unique_ptr<parquet::arrow::FileReader> *reuse = nullptr);
+
+  std::shared_ptr<arrow::ChunkedArray> acquire(const ParquetBufferID &buffer_id,
+                                               arrow::Status *error = nullptr);
 
   std::shared_ptr<arrow::ChunkedArray> retain(const ParquetBufferID &buffer_id);
 

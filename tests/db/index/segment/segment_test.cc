@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <memory>
 #include <thread>
+#include <ailego/pattern/scope_guard.h>
 #include <arrow/array/array_binary.h>
 #include <arrow/io/file.h>
 #include <arrow/ipc/reader.h>
@@ -2591,6 +2592,65 @@ TEST_P(SegmentTest, BufferedDirectDocFetchPreservesConcurrentReads) {
   EXPECT_FALSE(projected->has("number"));
   EXPECT_EQ(projected->get<std::string>("text"),
             test::TestHelper::CreateDoc(103, schema).get<std::string>("text"));
+}
+
+TEST_P(SegmentTest, FetchWhileScanRetainsCacheSpace) {
+  CollectionSchema schema(col_name_);
+  for (const auto &name : {"a", "b"}) {
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        name, DataType::STRING, false))
+                    .ok());
+  }
+  auto segment = test::TestHelper::CreateSegmentWithDoc(
+      col_path_, schema, 0, 100, id_map_, delete_store_, version_manager_,
+      options_, 100, 0);
+  ASSERT_NE(segment, nullptr);
+  auto expected = [](int row) {
+    return std::string(72 * 1024, 'a' + row % 26);
+  };
+  uint64_t doc_id = 0;
+  for (int row = 0; row < 64; ++row) {
+    Doc doc;
+    doc.set_pk("key" + std::to_string(row));
+    doc.set<std::string>("a", std::string(16 * 1024, 'x'));
+    doc.set<std::string>("b", expected(row));
+    ASSERT_TRUE(segment->insert(doc).ok());
+    if (row == 7) doc_id = doc.doc_id();
+  }
+  ASSERT_TRUE(segment->dump().ok());
+
+  // Either column fits in 5 MiB. Retaining the 1 MiB scan prevents
+  // admission of the 4.5 MiB column while both reads are live.
+  for (int i = 0; i < 4; ++i)
+    ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t available = pool.available();
+  ASSERT_GT(available, 5UL << 20);
+  const size_t pressure = available - (5UL << 20);
+  ASSERT_TRUE(pool.try_charge_external(pressure));
+  auto release =
+      ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+  auto reader = segment->scan({"a"});
+  ASSERT_NE(reader, nullptr);
+  auto batch = reader->Next();
+  ASSERT_TRUE(batch.ok());
+  ASSERT_NE(*batch, nullptr);
+  reader.reset();
+  if (!options_.enable_mmap_) {
+    EXPECT_LT(pool.available(), 64UL * 72 * 1024);
+  }
+
+  auto doc = segment->fetch(doc_id, std::vector<std::string>{"b"}, false);
+  ASSERT_NE(doc, nullptr);
+  EXPECT_EQ(doc->get<std::string>("b"), expected(7));
+  auto table = segment->fetch({"b"}, std::vector<int>{7, 8});
+  ASSERT_NE(table, nullptr);
+  ASSERT_EQ(table->column(0)->null_count(), 0);
+  for (int row = 0; row < 2; ++row)
+    EXPECT_TRUE(table->column(0)->GetScalar(row).ValueOrDie()->Equals(
+        arrow::StringScalar(expected(7 + row))));
+  EXPECT_TRUE((*batch)->ValidateFull().ok());
 }
 
 TEST_P(SegmentTest, BufferedBatchFetchPreservesBlockOrderAndOwnership) {
