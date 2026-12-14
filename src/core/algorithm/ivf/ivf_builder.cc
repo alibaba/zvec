@@ -706,9 +706,9 @@ int IVFBuilder::parse_clustering_params(const ailego::Params &params) {
 
   cluster_class_ = params.get_as_string(PARAM_IVF_BUILDER_CLUSTER_CLASS);
   if (cluster_class_.empty()) {
-    // OptKmeansCluster does not support custom metric
+    // OptKmeansCluster does not support custom metric or trailing Cosine norms.
     cluster_class_ = (meta_.metric_name() == kMipsMetricName ||
-                      (turbo_quantizer_ && meta_.metric_name() == "Cosine"))
+                      meta_.metric_name() == "Cosine")
                          ? "KmeansCluster"
                          : "OptKmeansCluster";
     LOG_INFO("Using [%s] as default cluster class", cluster_class_.c_str());

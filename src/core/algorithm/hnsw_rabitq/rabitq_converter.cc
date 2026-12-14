@@ -177,12 +177,20 @@ int RabitqConverter::train(IndexHolder::Pointer holder,
     return IndexError_NoExist;
   }
 
+  // RabitqConverter holds d-dim vectors without a trailing norm. InnerProduct
+  // selects spherical K-means in OptKmeansCluster for Cosine as well.
+  IndexMeta cluster_meta = meta_;
+  if (cluster_meta.metric_name() == "Cosine") {
+    cluster_meta.set_metric("InnerProduct", 0, ailego::Params());
+  }
+
   // Initialize cluster
   LOG_INFO(
       "Initializing KmeansCluster with meta: dim=%u, data_type=%d, metric=%s",
-      meta_.dimension(), (int)meta_.data_type(), meta_.metric_name().c_str());
+      cluster_meta.dimension(), (int)cluster_meta.data_type(),
+      cluster_meta.metric_name().c_str());
   ailego::Params cluster_params;
-  int ret = cluster->init(meta_, cluster_params);
+  int ret = cluster->init(cluster_meta, cluster_params);
   if (ret != 0) {
     LOG_ERROR("Failed to initialize KmeansCluster: %d", ret);
     return ret;

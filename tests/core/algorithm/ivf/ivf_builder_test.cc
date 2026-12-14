@@ -1599,6 +1599,43 @@ TEST_F(IVFBuilderTest, DefaultCosineTrainingNormalizesCentroidForRouting) {
   ASSERT_EQ(0, builder.cleanup());
 }
 
+TEST_F(IVFBuilderTest, NonTurboFp16CosineTrainingNormalizesCentroidForRouting) {
+  // Non-Turbo FP16 Cosine (CosineHalfFloatConverter) must also route through
+  // KmeansCluster rather than OptKmeansCluster's L2 fallback.
+  IndexMeta raw_meta(IndexMeta::DT_FP16, dimension_);
+  raw_meta.set_metric("Cosine", 0, Params());
+  auto converter = IndexFactory::CreateConverter("CosineHalfFloatConverter");
+  ASSERT_NE(nullptr, converter);
+  ASSERT_EQ(0, converter->init(raw_meta, Params()));
+  auto raw =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP16>>(dimension_);
+  for (size_t i = 0; i < 20; ++i) {
+    NumericalVector<Float16> row(dimension_, 0.0f);
+    row[i % 2] = static_cast<float>(i + 1);
+    raw->emplace(i, row);
+  }
+  ASSERT_EQ(0, IndexConverter::TrainAndTransform(converter, raw));
+  Params params;
+  params.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(converter->meta(), params));
+  ASSERT_EQ(0, builder.train(threads_, converter->result()));
+  auto index = builder.centroid_index();
+  ASSERT_EQ(1U, index->centroids_count());
+  auto context = index->create_context();
+  context->set_topk(1);
+  NumericalVector<Float16> query(converter->meta().dimension(), 0.0f);
+  query[0] = 1.0f;
+  constexpr float unit = 1.0f;
+  std::memcpy(static_cast<void *>(query.data() + dimension_), &unit,
+              sizeof(unit));
+  IndexQueryMeta query_meta(IndexMeta::DT_FP16, converter->meta().dimension());
+  ASSERT_EQ(0, index->search(query.data(), query_meta, 1, context));
+  ASSERT_EQ(1U, context->result().size());
+  EXPECT_NEAR(1.0f - std::sqrt(0.5f), context->result()[0].score(), 1e-3f);
+  ASSERT_EQ(0, builder.cleanup());
+}
+
 }  // namespace
 }  // namespace core
 }  // namespace zvec
