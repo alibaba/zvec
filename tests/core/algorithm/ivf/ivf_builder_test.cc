@@ -25,6 +25,7 @@
 #include <zvec/core/framework/index_helper.h>
 #include <zvec/core/framework/index_provider.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "algorithm/cluster/cluster_params.h"
 
 using namespace zvec::core;
 using namespace zvec::ailego;
@@ -1634,6 +1635,109 @@ TEST_F(IVFBuilderTest, NonTurboFp16CosineTrainingNormalizesCentroidForRouting) {
   ASSERT_EQ(1U, context->result().size());
   EXPECT_NEAR(1.0f - std::sqrt(0.5f), context->result()[0].score(), 1e-3f);
   ASSERT_EQ(0, builder.cleanup());
+}
+
+TEST_F(IVFBuilderTest, CosineEmptyClustersDoNotConsumeProbes) {
+  auto meta = index_meta_;
+  meta.set_metric("Cosine", 0, Params());
+  meta.set_quantizer("Fp32Quantizer", 0, Params());
+  auto quantizer = IndexFactory::CreateQuantizer("Fp32Quantizer");
+  ASSERT_NE(nullptr, quantizer);
+  ASSERT_EQ(0, quantizer->init(meta, Params()));
+  auto input =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dimension_);
+  for (size_t i = 0; i < 3; ++i) {
+    NumericalVector<float> row(dimension_, 0.0f);
+    row[i % 2] = 1.0f;
+    input->emplace(i, row);
+  }
+  Params params;
+  params.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "3");
+  IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(meta, params, quantizer));
+  ASSERT_EQ(0, builder.train(threads_, input));
+  ASSERT_EQ(0, builder.build(threads_, input));
+  auto index = builder.centroid_index();
+  ASSERT_EQ(2U, index->centroids_count());
+  auto context = index->create_context();
+  context->set_topk(2);
+  NumericalVector<float> query(dimension_, 0.0f);
+  query[0] = 1.0f;
+  IndexQueryMeta query_meta(IndexMeta::DT_FP32, dimension_);
+  ASSERT_EQ(0, index->search(query.data(), query_meta, 1, context));
+  ASSERT_EQ(2U, context->result().size());
+  EXPECT_NEAR(0.0f, context->result()[0].score(), 1e-5f);
+  EXPECT_NEAR(1.0f, context->result()[1].score(), 1e-5f);
+  ASSERT_EQ(0, builder.cleanup());
+}
+
+TEST_F(IVFBuilderTest, CosineIntegerConvertersKeepOptKmeans) {
+  auto meta = index_meta_;
+  meta.set_metric("Cosine", 0, Params());
+  auto input =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dimension_);
+  for (size_t i = 0; i < 20; ++i) {
+    NumericalVector<float> row(dimension_, 0.0f);
+    row[i % 2] = (i % 2 == 0) ? 1.0f : -1.0f;
+    input->emplace(i, row);
+  }
+  for (const char *name : {"CosineInt8Converter", "CosineInt4Converter"}) {
+    SCOPED_TRACE(name);
+    Params params;
+    params.set(PARAM_IVF_BUILDER_CONVERTER_CLASS, name);
+    params.set(PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
+    IVFBuilder builder;
+    ASSERT_EQ(0, builder.init(meta, params));
+    ASSERT_EQ(0, builder.train(threads_, input));
+    ASSERT_EQ(0, builder.build(threads_, input));
+    auto dumper = IndexFactory::CreateDumper("MemoryDumper");
+    ASSERT_NE(nullptr, dumper);
+    ASSERT_EQ(0, dumper->create(std::string("ivf_int_") + name));
+    ASSERT_EQ(0, builder.dump(dumper));
+    ASSERT_EQ(0, dumper->close());
+    ASSERT_EQ(0, builder.cleanup());
+  }
+}
+
+TEST_F(IVFBuilderTest, CosineDefaultKmeansHonorsOptKmeansFallbackAndZeroIters) {
+  auto meta = index_meta_;
+  meta.set_metric("Cosine", 0, Params());
+  auto input =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(dimension_);
+  for (size_t i = 0; i < 20; ++i) {
+    NumericalVector<float> row(dimension_, 0.0f);
+    row[0] = 1.0f;
+    input->emplace(i, row);
+  }
+  for (int mode = 0; mode < 6; ++mode) {
+    SCOPED_TRACE(mode);
+    Params params, level;
+    params.set(PARAM_IVF_BUILDER_CONVERTER_CLASS, "CosineFp32Converter");
+    params.set(PARAM_IVF_BUILDER_CENTROID_COUNT, mode == 5 ? "2*2" : "2");
+    if (mode == 1 || mode == 2 || mode == 5) {
+      level.set(OPTKMEANS_CLUSTER_PURGE_EMPTY, false);
+    }
+    if (mode == 2) {
+      level.set(KMEANS_CLUSTER_PURGE_EMPTY, true);
+    }
+    if (mode == 3) {
+      level.set(OPTKMEANS_CLUSTER_PURGE_EMPTY, true);
+      level.set(KMEANS_CLUSTER_PURGE_EMPTY, false);
+    }
+    if (mode == 4) {
+      level.set(KMEANS_CLUSTER_MAX_ITERATIONS, 0U);
+    }
+    const char *level_index = mode == 5 ? "2" : "1";
+    params.set(PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + level_index,
+               level);
+    IVFBuilder builder;
+    ASSERT_EQ(0, builder.init(meta, params));
+    ASSERT_EQ(0, builder.train(threads_, input));
+    const size_t expected =
+        (mode == 1 || mode == 3 || mode == 4 || mode == 5) ? 2U : 1U;
+    EXPECT_EQ(expected, builder.centroid_index()->centroids_count());
+    ASSERT_EQ(0, builder.cleanup());
+  }
 }
 
 }  // namespace

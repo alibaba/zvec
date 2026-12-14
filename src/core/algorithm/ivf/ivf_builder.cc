@@ -17,6 +17,7 @@
 #include <ailego/pattern/defer.h>
 #include <zvec/ailego/utility/string_helper.h>
 #include "algorithm/cluster/cluster_params.h"
+#include "framework/cosine_layout.h"
 #include "turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h"
 #include "turbo/quantizer/quantizer.h"
 #include "ivf_dumper.h"
@@ -705,14 +706,6 @@ int IVFBuilder::parse_clustering_params(const ailego::Params &params) {
   params.get(PARAM_IVF_BUILDER_CLUSTER_AUTO_TUNING, &cluster_auto_tuning_);
 
   cluster_class_ = params.get_as_string(PARAM_IVF_BUILDER_CLUSTER_CLASS);
-  if (cluster_class_.empty()) {
-    // OptKmeansCluster does not support custom metric or trailing Cosine norms.
-    cluster_class_ = (meta_.metric_name() == kMipsMetricName ||
-                      meta_.metric_name() == "Cosine")
-                         ? "KmeansCluster"
-                         : "OptKmeansCluster";
-    LOG_INFO("Using [%s] as default cluster class", cluster_class_.c_str());
-  }
   for (size_t i = 1; i <= centroid_num_vec_.size(); ++i) {
     std::string level_params_key =
         PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + std::to_string(i);
@@ -791,12 +784,52 @@ int IVFBuilder::prepare_trainer_params(ailego::Params &params) {
   }
   params.set(STRATIFIED_TRAINER_CLUSTER_COUNT, cluster_count);
 
+  const bool cosine = IsFloatingPointCosine(converted_meta_);
+  const bool default_cosine = cluster_class_.empty() && cosine;
+  std::string resolved = cluster_class_;
+  if (resolved.empty()) {
+    resolved = (default_cosine || meta_.metric_name() == kMipsMetricName)
+                   ? "KmeansCluster"
+                   : "OptKmeansCluster";
+    LOG_INFO("Using [%s] as default cluster class", resolved.c_str());
+  }
+
+  std::vector<std::string> classes;
+  ailego::StringHelper::Split(resolved, CENTROID_SEPERATOR, &classes);
   for (size_t i = 1; i <= cluster_params_.size(); ++i) {
     std::string level_params_key =
         STRATIFIED_TRAINER_PARAMS_IN_LEVEL_PREFIX + std::to_string(i);
-    params.set(level_params_key, cluster_params_[i - 1]);
+    auto level = cluster_params_[i - 1];
+    if (default_cosine) {
+      auto fallback = [&](const std::string &from, const std::string &to) {
+        if (level.has(from) && !level.has(to)) level[to] = level[from];
+      };
+      fallback(OPTKMEANS_CLUSTER_COUNT, KMEANS_CLUSTER_COUNT);
+      fallback(OPTKMEANS_CLUSTER_MAX_ITERATIONS, KMEANS_CLUSTER_MAX_ITERATIONS);
+      fallback(OPTKMEANS_CLUSTER_EPSILON, KMEANS_CLUSTER_EPSILON);
+      fallback(OPTKMEANS_CLUSTER_SHARD_FACTOR, KMEANS_CLUSTER_SHARD_FACTOR);
+      fallback(OPTKMEANS_CLUSTER_PURGE_EMPTY, KMEANS_CLUSTER_PURGE_EMPTY);
+      if (level.has(OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH) ||
+          level.has(OPTKMEANS_CLUSTER_ASSUMPTION_FREE)) {
+        LOG_WARN(
+            "IVF level %zu uses KmeansCluster and ignores OptKmeans "
+            "Markov chain length and assumption-free options",
+            i);
+      }
+    }
+    // Empty seeds would otherwise consume nprobe slots in the routing index.
+    // A single class applies to every level. With zero iterations the
+    // seeds have no assignment counts yet and must all be retained.
+    const size_t index = classes.size() == 1 ? 0 : i - 1;
+    if (cosine && index < classes.size() && classes[index] == "KmeansCluster" &&
+        !level.has(KMEANS_CLUSTER_PURGE_EMPTY) &&
+        (!level.has(KMEANS_CLUSTER_MAX_ITERATIONS) ||
+         level.get_as_uint32(KMEANS_CLUSTER_MAX_ITERATIONS) != 0)) {
+      level.set(KMEANS_CLUSTER_PURGE_EMPTY, true);
+    }
+    params.set(level_params_key, std::move(level));
   }
-  params.set(STRATIFIED_TRAINER_CLASS_NAME, cluster_class_);
+  params.set(STRATIFIED_TRAINER_CLASS_NAME, resolved);
 
   return 0;
 }
