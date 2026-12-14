@@ -343,6 +343,7 @@ class SegmentImpl : public Segment,
   Status recover();
   Result<Doc::Ptr> read_wal_document(WalFile &wal, uint64_t *next_doc_id) const;
   Status append_wal(const Doc &doc);
+  Status remove_retired_wal();
   Status update_version(uint32_t delete_snapshot_path_suffix);
 
   Result<uint64_t> get_global_doc_id(uint32_t segment_doc_id) const;
@@ -481,6 +482,8 @@ class SegmentImpl : public Segment,
 
   // WAL
   WalFilePtr wal_file_{nullptr};
+  // Once the checkpoint is published, only removal may be retried.
+  WalFilePtr retired_wal_{nullptr};
 
   bool sealed_{false};
 
@@ -2417,6 +2420,7 @@ Status SegmentImpl::flush() {
 Status SegmentImpl::flush_unsafe() {
   CHECK_SEGMENT_READONLY_RETURN_STATUS;
 
+  if (retired_wal_) return remove_retired_wal();
   if (wal_file_ == nullptr || !wal_file_->has_record()) {
     return Status::OK();
   }
@@ -2504,17 +2508,8 @@ Status SegmentImpl::flush_unsafe() {
   s = update_version(delete_snapshot_path_suffix);
   CHECK_RETURN_STATUS(s);
 
-  // clear WAL file
-  if (wal_file_) {
-    auto ret = wal_file_->remove();
-    if (ret != 0) {
-      LOG_ERROR("WAL cleanup failed: unable to remove file, segment[%d]", id());
-      return Status::InternalError("Failed to remove WAL file: segment[", id(),
-                                   "]");
-    }
-    wal_file_.reset();
-    LOG_INFO("WAL cleanup completed: segment[%d]", id());
-  }
+  retired_wal_ = std::move(wal_file_);
+  s = remove_retired_wal();
 
   if (delete_snapshot_path_suffix_current != UINT32_MAX) {
     std::string delete_store_path = FileHelper::MakeFilePath(
@@ -2522,6 +2517,14 @@ Status SegmentImpl::flush_unsafe() {
     FileHelper::RemoveFile(delete_store_path);
   }
 
+  return s;
+}
+
+Status SegmentImpl::remove_retired_wal() {
+  if (retired_wal_->remove() != 0) {
+    return Status::InternalError("Failed to remove WAL for segment ", id());
+  }
+  retired_wal_.reset();
   return Status::OK();
 }
 
@@ -5106,6 +5109,10 @@ Status SegmentImpl::append_wal(const Doc &doc) {
   }
 
   if (!wal_file_) {
+    if (retired_wal_) {
+      auto s = remove_retired_wal();
+      CHECK_RETURN_STATUS(s);
+    }
     const auto &block = segment_meta_->writing_forward_block().value();
     const auto path = FileHelper::MakeWalPath(path_, id(), block.id_);
     WalOptions options;
