@@ -56,6 +56,31 @@ void InitPersistBlockContainers(PersistedBlocks<T> &blocks) {
   }
 }
 
+// Copy active alternatives directly so libstdc++ never instantiates
+// std::variant copy assignment for unordered_map alternatives (GCC 14 -O3
+// emits a false-positive -Wfree-nonheap-object on that path).
+template <typename T>
+void CopyPersistBlockContainers(PersistedBlocks<T> &dst,
+                                const PersistedBlocks<T> &src) {
+  for (size_t i = 0; i < src.size(); ++i) {
+    if (std::holds_alternative<ColumnLists<T>>(src[i])) {
+      if (std::holds_alternative<ColumnLists<T>>(dst[i])) {
+        std::get<ColumnLists<T>>(dst[i]) = std::get<ColumnLists<T>>(src[i]);
+      } else {
+        dst[i].template emplace<ColumnLists<T>>(
+            std::get<ColumnLists<T>>(src[i]));
+      }
+    } else {
+      if (std::holds_alternative<std::vector<T>>(dst[i])) {
+        std::get<std::vector<T>>(dst[i]) = std::get<std::vector<T>>(src[i]);
+      } else {
+        dst[i].template emplace<std::vector<T>>(
+            std::get<std::vector<T>>(src[i]));
+      }
+    }
+  }
+}
+
 // Each writer emits at most one scalar block and one block per field per
 // vector representation. The arrays own rollback even if the second map
 // insertion or a column-name copy throws.
@@ -68,8 +93,7 @@ class BlockIndexAppendPlan {
 
   Status prepare(PersistedBlocks<BlockMeta> &metas,
                  PersistedBlocks<int> &offsets,
-                 const std::vector<BlockMeta> &blocks,
-                 void (*before_reserve)(size_t) = nullptr);
+                 const std::vector<BlockMeta> &blocks);
   void commit() noexcept;
 
  private:
@@ -116,8 +140,7 @@ class VectorAppendPlan {
   ~VectorAppendPlan();
 
   Status prepare(Readers &raw, Writers &writers, Readers &quant,
-                 Writers &quant_writers, void (*before_insert)() = nullptr,
-                 void (*before_reserve)(size_t) = nullptr);
+                 Writers &quant_writers);
   void commit() noexcept;
 
  private:
@@ -145,14 +168,6 @@ Result<bool> CreateColumnStageMarker(const std::string &path) {
   (void)marker.write(kStageTag, sizeof(kStageTag) - 1);
   marker.close();
   return true;
-}
-
-enum class CleanupStep { References, Collect, Classify, Path, Stat, Remove };
-// A thread-local hook lets recovery tests fail one operation without
-// perturbing allocations in the rest of Open or in background threads.
-inline thread_local bool (*cleanup_fault)(CleanupStep) = nullptr;
-inline bool CleanupFailed(CleanupStep step) {
-  return cleanup_fault && cleanup_fault(step);
 }
 
 enum class Presence { Exists, NotFound, Error };
@@ -199,7 +214,6 @@ bool MarkReferencedColumnArtifacts(const std::vector<Meta> &blocks,
                                    bool enable_mmap,
                                    std::vector<Artifact> &staged) try {
   if (staged.empty()) return true;
-  if (CleanupFailed(CleanupStep::Classify)) return false;
   const auto kept = BuildBlockKeySet(blocks);
   for (auto &item : staged) {
     const bool format_matches =
@@ -221,8 +235,8 @@ struct ColumnBlockPlan {
   std::vector<Block> committed_created;
   std::vector<Block> uncommitted_created;
 
-  Status reserve_created(void (*before_reserve)(size_t) = nullptr) {
-    return ReserveForAppend(created, before_reserve);
+  Status reserve_created() {
+    return ReserveForAppend(created);
   }
 
   template <typename Meta, typename Mark>

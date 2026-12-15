@@ -12,13 +12,11 @@ namespace zvec::segment_detail {
 // Reserve the entire batch before publication. Grow geometrically even for
 // small batches, without overflowing either addition or multiplication.
 template <typename Vector>
-Status ReserveForAppendN(Vector &items, size_t count,
-                         void (*before_reserve)(size_t) = nullptr) try {
+Status ReserveForAppendN(Vector &items, size_t count) try {
   const auto maximum = items.max_size();
   if (count > maximum - items.size()) return ResourceExhausted();
   const auto needed = items.size() + count;
   if (needed <= items.capacity()) return Status::OK();
-  if (before_reserve) before_reserve(items.size());
   size_t next = items.capacity() ? items.capacity() : 1;
   while (next < needed) next = next > maximum / 2 ? maximum : next * 2;
   items.reserve(next);
@@ -30,9 +28,8 @@ Status ReserveForAppendN(Vector &items, size_t count,
 }
 
 template <typename Vector>
-Status ReserveForAppend(Vector &items,
-                        void (*before_reserve)(size_t) = nullptr) {
-  return ReserveForAppendN(items, 1, before_reserve);
+Status ReserveForAppend(Vector &items) {
+  return ReserveForAppendN(items, 1);
 }
 
 }  // namespace zvec::segment_detail

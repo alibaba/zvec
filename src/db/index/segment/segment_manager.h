@@ -93,10 +93,6 @@ class SegmentManager {
   Status drop_column(const std::string &column_name);
 
  private:
-  friend struct SegmentPublicationTestPeer;
-  inline static thread_local void (*before_prepare_)() = nullptr;
-  inline static thread_local void (*before_column_launch_)() = nullptr;
-
   template <typename Operation>
   Status run_column_tasks(int concurrency, Operation operation);
   static Status drain_column_tasks(std::vector<std::future<Status>> &futures,

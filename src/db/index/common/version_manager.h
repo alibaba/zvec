@@ -255,10 +255,6 @@ class VersionManager {
   Status flush_unlocked(const Version &version,
                         const WritingSegmentUpdate *update = nullptr);
 
-  friend struct SegmentPublicationTestPeer;
-  inline static thread_local void (*before_snapshot_copy_)() = nullptr;
-  inline static thread_local void (*before_save_)(const Version &) = nullptr;
-
   const std::string path_;
   Version current_version_;
   mutable std::mutex mtx_;

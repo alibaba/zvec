@@ -257,8 +257,7 @@ inline Segment::Ptr RecallTest::create_segment() {
 
   auto result =
       Segment::CreateAndOpen(GetPath(), *collection_schema_, 0, 0, id_map,
-                             delete_store, vm.value(), options,
-                             Segment::WriterMode::Standalone);
+                             delete_store, vm.value(), options);
 
   if (!result) {
     LOG_ERROR("create segment failed: %s", result.error().c_str());

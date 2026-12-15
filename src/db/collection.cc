@@ -76,11 +76,6 @@ enum class WriteMode : uint8_t {
 
 Collection::~Collection() = default;
 
-namespace collection_detail {
-// Inject one failure after create/recovery, without affecting other threads.
-thread_local void (*before_sql_engine)() = nullptr;
-}  // namespace collection_detail
-
 namespace {
 // Index builders hand ownership to the task only for new checkpoints. Drain
 // all output handles before deleting any paths, including on early returns.
@@ -514,9 +509,6 @@ Status CollectionImpl::open(const CollectionOptions &options) try {
     prepare_query_internal_ids();
   }
 
-  if (collection_detail::before_sql_engine) {
-    collection_detail::before_sql_engine();
-  }
   auto profiler = std::make_shared<Profiler>();
   sql_engine_ = sqlengine::SQLEngine::create(profiler);
   initialized_ = true;
@@ -1750,7 +1742,8 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
       SegmentOptions{false, options_.enable_mmap_, options_.max_buffer_size_};
   auto new_writing_segment = Segment::CreateAndOpen(
       path_, *new_schema, allocate_segment_id(), writing_min_doc_id, id_map_,
-      delete_store_, version_manager_, seg_options);
+      delete_store_, version_manager_, seg_options,
+      Segment::WriterMode::Collection);
   if (!new_writing_segment) {
     return new_writing_segment.error();
   }
@@ -1791,7 +1784,8 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
   auto new_segment = Segment::CreateAndOpen(
       path_, schema == nullptr ? *schema_ : *schema, allocate_segment_id(),
       max_id + 1, id_map_, delete_store_, version_manager_,
-      SegmentOptions{false, options_.enable_mmap_, options_.max_buffer_size_});
+      SegmentOptions{false, options_.enable_mmap_, options_.max_buffer_size_},
+      Segment::WriterMode::Collection);
   if (!new_segment) {
     return new_segment.error();
   }
@@ -2616,8 +2610,6 @@ void CollectionImpl::cleanup_orphan_segment_dirs(
   std::unordered_set<SegmentID> referenced_ids;
   referenced_ids.reserve(metas.size());
   for (const auto &meta : metas) {
-    if (segment_detail::CleanupFailed(segment_detail::CleanupStep::References))
-      return;
     referenced_ids.insert(meta->id());
   }
   if (version.writing_segment_meta()) {
@@ -2738,8 +2730,6 @@ void CollectionImpl::cleanup_orphan_segment_dirs(
 // segments.
 void CollectionImpl::cleanup_orphan_column_artifacts(
     const Version &version, const SegmentMetas &metas) try {
-  using segment_detail::CleanupFailed;
-  using segment_detail::CleanupStep;
   auto parse_block_id = [](const std::string &text, BlockID *id) {
     if (text.empty() || text.size() > 10) return false;
     uint64_t value = 0;
@@ -2823,9 +2813,6 @@ void CollectionImpl::cleanup_orphan_column_artifacts(
         StagedArtifact item;
         if (parse_artifact(
                 ailego::FileHelper::PathToUtf8(it->path().filename()), &item)) {
-          if (staged.size() == staged.capacity() &&
-              CleanupFailed(CleanupStep::Collect))
-            return;
           staged.push_back(std::move(item));
         }
       }
@@ -2846,7 +2833,6 @@ void CollectionImpl::cleanup_orphan_column_artifacts(
     }
     for (const auto &item : staged) {
       try {
-        if (CleanupFailed(CleanupStep::Path)) continue;
         const auto path =
             ailego::FileHelper::PathJoin(seg_dir, item.artifact_name);
         if (!segment_detail::CleanupColumnArtifact(path, item.is_dir,
@@ -2968,7 +2954,8 @@ Status CollectionImpl::init_writing_segment() {
   options.read_only_ = options_.read_only_;
 
   auto writing_segment = Segment::CreateAndOpen(
-      path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_, options);
+      path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_, options,
+      Segment::WriterMode::Collection);
 
   if (!writing_segment) {
     return writing_segment.error();
@@ -3186,7 +3173,6 @@ Result<DocIterator::Ptr> CollectionImpl::create_iterator(
   // an armed Impl here would reacquire schema_handle_mtx_ on this thread.
   std::function<void()> release_slot = [this] { decrement_active_iterators(); };
   auto *raw_impl = impl.get();
-  if (DocIterator::Impl::before_create_) DocIterator::Impl::before_create_();
   auto iterator = std::make_shared<DocIterator>(std::move(impl));
   raw_impl->release_slot = std::move(release_slot);
   ++active_iterators_;

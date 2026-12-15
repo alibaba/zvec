@@ -99,8 +99,7 @@ inline Segment::Ptr create_segment(const std::string &seg_path,
   options.enable_mmap_ = true;
 
   auto result = Segment::CreateAndOpen(seg_path, schema, 0, 0, id_map,
-                                       delete_store, vm.value(), options,
-                                       Segment::WriterMode::Standalone);
+                                       delete_store, vm.value(), options);
 
   if (!result) {
     LOG_ERROR("create segment failed: %s", result.error().c_str());

@@ -152,8 +152,7 @@ class FtsMultiSegmentTest : public ::testing::Test {
     options.max_buffer_size_ = 256 * 1024;
 
     auto result = Segment::CreateAndOpen(seg_path, *schema_, 0, 0, id_map,
-                                         delete_store, vm.value(), options,
-                                         Segment::WriterMode::Standalone);
+                                         delete_store, vm.value(), options);
     if (!result) {
       return nullptr;
     }

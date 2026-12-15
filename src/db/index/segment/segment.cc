@@ -546,7 +546,6 @@ class SegmentImpl : public Segment,
   bool has_identity_doc_ids_{false};
 
   bool check_identity_doc_ids() const {
-    if (before_identity_check_) before_identity_check_(doc_ids_->size());
     for (size_t i = 0; i < doc_ids_->size(); ++i) {
       if ((*doc_ids_)[i] != i) return false;
     }
@@ -562,8 +561,6 @@ class SegmentImpl : public Segment,
       std::make_shared<std::atomic<uint64_t>>(0);
 
   struct ColumnChange : segment_detail::ColumnBlockPlan {
-    // Capture the caller's test hook before dispatching to an async worker.
-    void (*before_reserve)(size_t) = before_column_reserve_;
     SegmentMeta::Ptr original;
     std::vector<std::string> target_invert_columns;
   };
@@ -688,7 +685,6 @@ Status SegmentImpl::Open(const SegmentOptions &options) {
     close_flush_attempted_ = true;
     s = recover();
     CHECK_RETURN_STATUS(s);
-    if (wal_file_ && after_wal_replay_) after_wal_replay_();
   } else {
     s = open_indexes();
     CHECK_RETURN_STATUS(s);
@@ -726,7 +722,6 @@ Status SegmentImpl::create(const SegmentOptions &options, uint64_t min_doc_id,
   }
   // From mkdir through initialization, the destructor owns rollback.
   need_destroyed_ = true;
-  if (after_mkdir_) after_mkdir_();
   options_ = options;
   filter_ =
       std::make_shared<SegmentIndexFilter>(delete_store_, shared_from_this());
@@ -811,7 +806,6 @@ SegmentMeta::Ptr SegmentImpl::meta() const {
   // dump() seals writes before the collection has published the segment.
   // Until the writing block is gone, callers need an independent snapshot.
   if (segment_meta_->has_writing_forward_block()) {
-    if (before_meta_copy_) before_meta_copy_();
     return std::make_shared<SegmentMeta>(*segment_meta_);
   }
   return segment_meta_;
@@ -3949,8 +3943,10 @@ SegmentImpl::Ptr SegmentImpl::clone_sealed(const CollectionSchema &schema,
 SegmentImpl::Ptr SegmentImpl::prepare_sealed(const SegmentMeta &meta) const {
   std::shared_lock lock(seg_mtx_);
   auto staged = clone_sealed(*collection_schema_, meta);
-  staged->persist_block_offsets_ = persist_block_offsets_;
-  staged->persist_block_metas_ = persist_block_metas_;
+  segment_detail::CopyPersistBlockContainers(staged->persist_block_offsets_,
+                                             persist_block_offsets_);
+  segment_detail::CopyPersistBlockContainers(staged->persist_block_metas_,
+                                             persist_block_metas_);
   staged->publish_persisted_read_state();
   return staged;
 }
@@ -3986,8 +3982,10 @@ Result<Segment::Ptr> SegmentImpl::stage_column_change(
         "Column changes require an open sealed segment"));
   }
   auto staged = clone_sealed(*collection_schema_, *segment_meta_);
-  staged->persist_block_offsets_ = persist_block_offsets_;
-  staged->persist_block_metas_ = persist_block_metas_;
+  segment_detail::CopyPersistBlockContainers(staged->persist_block_offsets_,
+                                             persist_block_offsets_);
+  segment_detail::CopyPersistBlockContainers(staged->persist_block_metas_,
+                                             persist_block_metas_);
   staged->persisted_read_state_ = persisted_read_state_;
   staged->column_change_ = std::make_unique<ColumnChange>();
   staged->column_change_->original = segment_meta_;
@@ -4036,8 +4034,7 @@ Result<BlockID> SegmentImpl::reserve_ddl_block(BlockType type,
 
 Result<BlockID> SegmentImpl::allocate_column_block(BlockType type) {
   if (!column_change_) return allocate_unused_block_id(type);
-  auto reserved =
-      column_change_->reserve_created(column_change_->before_reserve);
+  auto reserved = column_change_->reserve_created();
   if (!reserved.ok()) return tl::make_unexpected(std::move(reserved));
   std::string path;
   auto block = reserve_ddl_block(type, path);
@@ -4195,7 +4192,6 @@ Status SegmentImpl::reopen_invert_indexer(bool read_only) {
 }
 
 void SegmentImpl::prepare_column_reads() {
-  if (before_column_reads_) before_column_reads_(false);
   fresh_persist_block_offset();
   publish_persisted_read_state();
 }
@@ -4814,7 +4810,6 @@ void SegmentImpl::publish_persisted_read_state() {
   Result<PersistedReadStatePtr> built;
   // Offsets are required for locked fetch. The mapped fast path is optional.
   try {
-    if (column_change_ && before_column_reads_) before_column_reads_(true);
     built = build_persisted_read_state();
   } catch (const std::bad_alloc &) {
     return;
@@ -5535,8 +5530,7 @@ Status SegmentImpl::finish_memory_components(
     auto indexed = index.prepare(persist_block_metas_, persist_block_offsets_,
                                  delta.appended_blocks);
     CHECK_RETURN_STATUS(indexed);
-    auto reserved = segment_detail::ReserveForAppend(persist_stores_,
-                                                     before_store_reserve_);
+    auto reserved = segment_detail::ReserveForAppend(persist_stores_);
     CHECK_RETURN_STATUS(reserved);
     auto prepared =
         vectors.prepare(vector_indexers_, memory_vector_indexers_,
@@ -5544,21 +5538,23 @@ Status SegmentImpl::finish_memory_components(
     CHECK_RETURN_STATUS(prepared);
   }
 
-  // Keep the live batches until both the serving reader and the manifest
-  // are ready. The manifest also selects this flush's deletion snapshot.
+  // Keep the live batches until both the persisted file readability check and
+  // the manifest publish succeed. The manifest also selects this flush's
+  // deletion snapshot.
   auto status = memory_store_->finalize();
   CHECK_RETURN_STATUS(status);
+  const auto path = FileHelper::MakeForwardBlockPath(path_, id(), block.id_,
+                                                     !options_.enable_mmap_);
   BaseForwardStore::Ptr persist_store;
-  if (reopen_for_serving) {
-    const auto path = FileHelper::MakeForwardBlockPath(path_, id(), block.id_,
-                                                       !options_.enable_mmap_);
-    if (options_.enable_mmap_) {
-      persist_store = std::make_shared<MmapForwardStore>(path);
-    } else {
-      persist_store = std::make_shared<BufferPoolForwardStore>(path);
-    }
-    status = persist_store->open();
-    CHECK_RETURN_STATUS(status);
+  if (options_.enable_mmap_) {
+    persist_store = std::make_shared<MmapForwardStore>(path);
+  } else {
+    persist_store = std::make_shared<BufferPoolForwardStore>(path);
+  }
+  status = persist_store->open();
+  CHECK_RETURN_STATUS(status);
+  if (!reopen_for_serving) {
+    persist_store.reset();
   }
   status = publish();
   CHECK_RETURN_STATUS(status);

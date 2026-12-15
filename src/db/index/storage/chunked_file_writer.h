@@ -48,13 +48,6 @@ class ChunkedFileWriter {
       : schema_(std::move(schema)) {}
 
   std::shared_ptr<arrow::Schema> schema_;
-
- private:
-  friend class WriterClose;
-  friend struct SegmentPublicationTestPeer;
-  // Thread-local so tests can fail the real Arrow footer write in isolation.
-  inline static thread_local void (*before_close_)(
-      arrow::io::FileOutputStream &) = nullptr;
 };
 
 }  // namespace zvec

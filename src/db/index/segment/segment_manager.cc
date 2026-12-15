@@ -42,7 +42,6 @@ Result<SegmentManager::PreparedSegmentAdd> SegmentManager::prepare_add(
   if (!segment)
     return tl::make_unexpected(Status::InvalidArgument("Null segment"));
   const auto id = segment->id();
-  if (before_prepare_) before_prepare_();
   std::unique_lock lock(mutex_);
   if (segments_map_.size() >= segments_map_.max_size()) {
     return tl::make_unexpected(ResourceExhausted());
@@ -65,7 +64,6 @@ void SegmentManager::commit_add(PreparedSegmentAdd &&prepared) noexcept {
 Result<SegmentManager::PreparedSegments> SegmentManager::prepare_update(
     const std::vector<Segment::Ptr> &add,
     const std::vector<SegmentID> &remove) try {
-  if (before_prepare_) before_prepare_();
   PreparedSegments prepared{std::unique_lock(mutex_), segments_map_};
   for (auto id : remove) {
     if (!prepared.next.erase(id)) {
@@ -193,7 +191,6 @@ Status SegmentManager::run_column_tasks(int concurrency,
     Status first;
     try {
       for (; i < end; ++i) {
-        if (before_column_launch_) before_column_launch_();
         futures.emplace_back(std::async(std::launch::async, operation,
                                         segments[i], concurrency));
       }

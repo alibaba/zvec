@@ -203,10 +203,6 @@ class SegmentMeta {
   }
 
   void add_persisted_block(BlockMeta &&block) {
-    if (before_block_growth_ &&
-        persisted_blocks_.size() == persisted_blocks_.capacity()) {
-      before_block_growth_(block.type());
-    }
     persisted_blocks_.push_back(std::move(block));
   }
 
@@ -459,9 +455,6 @@ class SegmentMeta {
   }
 
  private:
-  friend struct SegmentPublicationTestPeer;
-  inline static thread_local void (*before_block_growth_)(BlockType) = nullptr;
-
   SegmentID id_{0};
   std::vector<BlockMeta> persisted_blocks_;
   std::optional<BlockMeta> writing_forward_block_;

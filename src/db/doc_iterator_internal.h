@@ -45,7 +45,6 @@ struct DocIterator::Impl {
   // Decrements the collection's active-iterator count; injected by
   // create_iterator, called from the destructor above.
   std::function<void()> release_slot;
-  inline static thread_local void (*before_create_)() = nullptr;
 
   // Snapshot taken at creation time.
   std::vector<Segment::Ptr> segments;  // keep Segment alive

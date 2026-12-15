@@ -188,12 +188,6 @@ TEST(ColumnBlockPlanTest, AppendCapacityAndFailureBoundaries) {
   }
   EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED,
             segment_detail::ReserveForAppend(small).code());
-  std::vector<int> empty;
-  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED,
-            segment_detail::ReserveForAppend(empty, [](size_t) {
-              throw std::length_error("reserve");
-            }).code());
-  EXPECT_TRUE(empty.empty());
 }
 
 TEST_P(SegmentTest, EmptySchema) {
@@ -467,23 +461,6 @@ TEST_P(SegmentTest, ScalarColumnChangeKeepsSealedVectorIndex) {
   ASSERT_TRUE(kept);
   EXPECT_EQ(2, kept->get<int32_t>("keep"));
   EXPECT_FALSE(kept->has_value("value"));
-}
-
-TEST_P(SegmentTest, DirectColumnOffsetFailureReturnsResourceExhausted) {
-  auto segment = test::TestHelper::CreateSegmentWithDoc(
-      col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
-      options_, 0, 2);
-  ASSERT_TRUE(segment);
-  ASSERT_TRUE(segment->dump().ok());
-  segment->remove_writing_forward_block();
-  Segment::before_column_reads_ = [](bool optional) {
-    if (!optional) throw std::bad_alloc();
-  };
-  auto clear =
-      ailego::ScopeGuard::Make([] { Segment::before_column_reads_ = nullptr; });
-  auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
-  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED,
-            segment->add_column(extra, "", {}).code());
 }
 
 TEST_P(SegmentTest, FetchByGlobalDocID) {

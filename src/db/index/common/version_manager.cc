@@ -272,7 +272,6 @@ VersionManager::VersionManager(const std::string &path, Version initial_version,
 
 Version VersionManager::get_current_version() {
   std::lock_guard lock(mtx_);
-  if (before_snapshot_copy_) before_snapshot_copy_();
   return PrepareIsolatedVersion(current_version_);
 }
 
@@ -387,7 +386,6 @@ Status VersionManager::flush_unlocked(const Version &version,
       // Recovery ignores the temporary name.
     }
   });
-  if (before_save_) before_save_(version);
   auto status = Version::Save(temporary, version, update);
   CHECK_RETURN_STATUS(status);
   if (!ailego::File::Rename(temporary, next_path)) {

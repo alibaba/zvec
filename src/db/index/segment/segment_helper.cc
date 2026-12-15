@@ -53,7 +53,6 @@ namespace zvec {
 namespace segment_detail {
 
 Presence CheckPath(const std::string &path) {
-  if (CleanupFailed(CleanupStep::Stat)) return Presence::Error;
   std::error_code ec;
   const bool exists =
       std::filesystem::exists(ailego::FileHelper::PathFromUtf8(path), ec);
@@ -64,8 +63,7 @@ Presence CheckPath(const std::string &path) {
 bool RemoveAndConfirm(const std::string &path, bool directory) {
   const auto state = CheckPath(path);
   if (state == Presence::NotFound) return true;
-  if (state == Presence::Error || CleanupFailed(CleanupStep::Remove))
-    return false;
+  if (state == Presence::Error) return false;
   const bool removed = directory ? FileHelper::RemoveDirectory(path)
                                  : FileHelper::RemoveFile(path);
   return removed && CheckPath(path) == Presence::NotFound;
@@ -102,8 +100,7 @@ BlockIndexAppendPlan::~BlockIndexAppendPlan() {
 
 Status BlockIndexAppendPlan::prepare(PersistedBlocks<BlockMeta> &metas,
                                      PersistedBlocks<int> &offsets,
-                                     const std::vector<BlockMeta> &blocks,
-                                     void (*before_reserve)(size_t)) try {
+                                     const std::vector<BlockMeta> &blocks) try {
   if (count_ || blocks.size() > entries_.size()) return ResourceExhausted();
   for (size_t i = 0; i < blocks.size(); ++i) {
     const auto &block = blocks[i];
@@ -163,9 +160,9 @@ Status BlockIndexAppendPlan::prepare(PersistedBlocks<BlockMeta> &metas,
       if (end > std::numeric_limits<int>::max()) return ResourceExhausted();
       entry.offset = static_cast<int>(end);
     }
-    auto status = ReserveForAppend(history, before_reserve);
+    auto status = ReserveForAppend(history);
     CHECK_RETURN_STATUS(status);
-    status = ReserveForAppend(starts, before_reserve);
+    status = ReserveForAppend(starts);
     CHECK_RETURN_STATUS(status);
     entry.block = block;
   }
@@ -197,9 +194,7 @@ VectorAppendPlan::~VectorAppendPlan() {
 }
 
 Status VectorAppendPlan::prepare(Readers &raw, Writers &writers, Readers &quant,
-                                 Writers &quant_writers,
-                                 void (*before_insert)(),
-                                 void (*before_reserve)(size_t)) try {
+                                 Writers &quant_writers) try {
   if (writers.size() > kMaxVectorFieldSize ||
       quant_writers.size() > kMaxVectorFieldSize) {
     return ResourceExhausted();
@@ -216,11 +211,10 @@ Status VectorAppendPlan::prepare(Readers &raw, Writers &writers, Readers &quant,
       target.reserve(target.size() + missing);
     }
     for (auto &[name, writer] : source) {
-      if (before_insert) before_insert();
       auto [slot, inserted] = target.try_emplace(name);
       // Register ownership before the next potentially throwing operation.
       entries_[count_++] = {inserted ? &target : nullptr, slot, &writer};
-      auto status = ReserveForAppend(slot->second, before_reserve);
+      auto status = ReserveForAppend(slot->second);
       CHECK_RETURN_STATUS(status);
     }
     return Status::OK();
@@ -555,6 +549,12 @@ Status SegmentHelper::RebuildWritingIndexes(
 
   // Only the current writing segment can have a pending WAL. Its forward
   // stores are full-width row batches, in physical order, including deletions.
+  //
+  // Constraint (FTS external dictionaries): WAL-recovery rebuild re-tokenizes
+  // committed writing-segment text using the active tokenizer/dictionary
+  // configuration. Collections with external FTS dictionaries must keep
+  // tokenizer resources consistent across the index lifecycle; changing them
+  // may alter retrieval results after WAL recovery.
   std::string scalar_path, fts_path;
   for (const auto &block : meta.persisted_blocks()) {
     if (block.type() == BlockType::SCALAR_INDEX) {
@@ -574,13 +574,16 @@ Status SegmentHelper::RebuildWritingIndexes(
 
   if (inverted.empty() && text.empty()) return Status::OK();
 
+  const std::string scalar_tmp =
+      scalar_path.empty() ? std::string() : scalar_path + ".recover.tmp";
+  const std::string fts_tmp =
+      fts_path.empty() ? std::string() : fts_path + ".recover.tmp";
+
   // A previous attempt may have stopped between the two renames. The
   // committed forward blocks and WAL remain available throughout recovery.
-  for (const auto *path : {&scalar_path, &fts_path}) {
-    if (!path->empty() &&
-        !segment_detail::RemoveAndConfirm(*path + ".recover.tmp", true)) {
-      return Status::InternalError("Cannot clear recovery directory for ",
-                                   *path);
+  for (const auto *tmp : {&scalar_tmp, &fts_tmp}) {
+    if (!tmp->empty() && !segment_detail::RemoveAndConfirm(*tmp, true)) {
+      return Status::InternalError("Cannot clear recovery directory ", *tmp);
     }
   }
 
@@ -600,9 +603,27 @@ Status SegmentHelper::RebuildWritingIndexes(
   }
   InvertedIndexer::Ptr scalar;
   FtsIndexer::Ptr fts;
+  bool clean_scalar_tmp = false;
+  bool clean_fts_tmp = false;
+  // Release any open RocksDB handles before removing temporary directories
+  // created in this attempt. Installed live directories are never removed.
+  AILEGO_DEFER([&]() {
+    try {
+      if (clean_scalar_tmp) {
+        scalar.reset();
+        FileHelper::RemoveDirectory(scalar_tmp);
+      }
+      if (clean_fts_tmp) {
+        fts.reset();
+        FileHelper::RemoveDirectory(fts_tmp);
+      }
+    } catch (...) {
+    }
+  });
   if (!inverted.empty()) {
-    scalar = InvertedIndexer::CreateAndOpen(
-        schema.name(), scalar_path + ".recover.tmp", true, fields, false);
+    clean_scalar_tmp = true;
+    scalar = InvertedIndexer::CreateAndOpen(schema.name(), scalar_tmp, true,
+                                            fields, false);
     if (!scalar)
       return Status::InternalError("Cannot create recovery inverted index");
     for (const auto &field : inverted) {
@@ -612,7 +633,8 @@ Status SegmentHelper::RebuildWritingIndexes(
     }
   }
   if (!text.empty()) {
-    fts = FtsIndexer::CreateAndOpen(fts_path + ".recover.tmp", text, true);
+    clean_fts_tmp = true;
+    fts = FtsIndexer::CreateAndOpen(fts_tmp, text, true);
     if (!fts) return Status::InternalError("Cannot create recovery FTS index");
     for (const auto &field : text) {
       if (!fts->has_field(field->name())) {
@@ -684,12 +706,20 @@ Status SegmentHelper::RebuildWritingIndexes(
     CHECK_RETURN_STATUS(s);
     fts.reset();
   }
-  for (const auto *path : {&scalar_path, &fts_path}) {
-    if (path->empty()) continue;
-    if (!segment_detail::RemoveAndConfirm(*path, true) ||
-        !FileHelper::MoveDirectory(*path + ".recover.tmp", *path)) {
-      return Status::InternalError("Cannot install recovered index ", *path);
+  if (!scalar_path.empty()) {
+    if (!segment_detail::RemoveAndConfirm(scalar_path, true) ||
+        !FileHelper::MoveDirectory(scalar_tmp, scalar_path)) {
+      return Status::InternalError("Cannot install recovered index ",
+                                   scalar_path);
     }
+    clean_scalar_tmp = false;
+  }
+  if (!fts_path.empty()) {
+    if (!segment_detail::RemoveAndConfirm(fts_path, true) ||
+        !FileHelper::MoveDirectory(fts_tmp, fts_path)) {
+      return Status::InternalError("Cannot install recovered index ", fts_path);
+    }
+    clean_fts_tmp = false;
   }
   return Status::OK();
 }

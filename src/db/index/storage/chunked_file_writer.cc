@@ -35,9 +35,6 @@ class WriterClose {
       return arrow::Status::IOError("Previous close did not complete");
     }
     attempted_ = true;
-    if (ChunkedFileWriter::before_close_) {
-      ChunkedFileWriter::before_close_(file);
-    }
     auto result = writer.Close();
     if (result.ok()) result = file.Close();
     status_ = std::move(result);

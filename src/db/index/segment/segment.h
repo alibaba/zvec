@@ -91,7 +91,7 @@ class Segment {
                                    const DeleteStore::Ptr &delete_store,
                                    const VersionManager::Ptr &version_manager,
                                    const SegmentOptions &options,
-                                   WriterMode mode = WriterMode::Collection);
+                                   WriterMode mode = WriterMode::Standalone);
 
   static Result<Ptr> Open(const std::string &path,
                           const CollectionSchema &schema,
@@ -298,17 +298,6 @@ class Segment {
     }
     return docs;
   }
-
- protected:
-  friend struct SegmentPublicationTestPeer;
-  inline static thread_local void (*after_mkdir_)() = nullptr;
-  inline static thread_local void (*after_wal_replay_)() = nullptr;
-  inline static thread_local void (*before_column_reserve_)(size_t) = nullptr;
-  inline static thread_local void (*before_column_reads_)(bool optional) =
-      nullptr;
-  inline static thread_local void (*before_store_reserve_)(size_t) = nullptr;
-  inline static thread_local void (*before_meta_copy_)() = nullptr;
-  inline static thread_local void (*before_identity_check_)(size_t) = nullptr;
 };
 
 }  // namespace zvec

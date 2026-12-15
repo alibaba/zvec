@@ -142,8 +142,7 @@ class ForwardFilterReadTest : public testing::TestWithParam<bool> {
 
   void create(int count = 2053) {
     auto created = Segment::CreateAndOpen(path_, *schema_, 0, 10000, id_map_,
-                                          deletes_, versions_, options_,
-                                          Segment::WriterMode::Standalone);
+                                          deletes_, versions_, options_);
     ASSERT_TRUE(created.has_value()) << created.error().message();
     segment_ = created.value();
     for (int i = 0; i < count; ++i) {
@@ -926,8 +925,7 @@ TEST_P(ForwardFilterReadTest,
   for (int s = 0; s < kSegments; ++s) {
     auto created =
         Segment::CreateAndOpen(path_, *schema_, s, 10000 + s * kRows, id_map_,
-                               deletes_, versions_, options_,
-                               Segment::WriterMode::Standalone);
+                               deletes_, versions_, options_);
     ASSERT_TRUE(created.has_value()) << created.error().message();
     auto segment = created.value();
     for (int row = 0; row < kRows; ++row) {
