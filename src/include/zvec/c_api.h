@@ -3628,10 +3628,15 @@ zvec_collection_optimize(zvec_collection_t *collection);
  * @param collection Collection handle, kept open through both calls.
  * @return true if this call requested cancellation before commit, false if
  *         optimize is idle, already cancelling, or past its cancellation point.
- *         A NULL handle also returns false.
+ *         An optimize still waiting for another maintenance operation counts
+ *         as idle and is not affected. A NULL handle also returns false.
  * @note Optimize finishes any in-progress seal and attempts cleanup before
  *       returning ZVEC_ERROR_CANCELLED. A later optimize or writable open
  *       retries removal of unpublished vector index files left by this build.
+ * @note Some steps notice the request only when they finish: synchronous I/O,
+ *       training or building an IVF, IVF_RABITQ or DiskANN index, and training
+ *       the HNSW_RABITQ quantizer. Build tasks queued behind other work in the
+ *       shared optimize thread pool can also delay the return.
  * @note This function can be called from another thread or a POSIX signal
  *       handler. Make the handle available to the handler before enabling the
  *       signal, and keep it alive until all handler invocations have finished.

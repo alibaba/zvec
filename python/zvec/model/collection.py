@@ -257,11 +257,17 @@ class Collection:
         and attempts cleanup before raising ``InterruptedError``. If removing
         an unpublished vector index file fails, a later optimize or writable
         open retries removal.
+        Some steps notice the request only when they finish: synchronous I/O,
+        training or building an IVF, IVF_RABITQ or DiskANN index, and
+        training the HNSW_RABITQ quantizer. Build tasks queued behind other
+        work in the shared optimize thread pool can also delay the return.
 
         Returns:
             bool: True if this call requested cancellation before commit.
                 False if optimize is idle, already cancelling, or committing,
-                or if this collection has been closed.
+                or if this collection has been closed. An optimize still
+                waiting for another maintenance operation counts as idle and
+                is not affected.
         """
         collection = self._obj
         return collection is not None and collection.CancelOptimize()

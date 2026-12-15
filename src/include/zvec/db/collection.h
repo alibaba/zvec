@@ -151,11 +151,16 @@ class ZVEC_API Collection {
       const std::string &column_name) const = 0;
 
   // Request cancellation of the currently running optimize on this collection.
-  // Returns true if this request was accepted before publication began. The
+  // Returns true if this request was accepted before publication began. An
+  // optimize that is still waiting for another maintenance operation is not
+  // running yet, so the request returns false and does not affect it. The
   // optimize call waits for its build tasks and cleanup before returning
   // CANCELLED. If removing an unpublished vector index file fails, a later
-  // optimize or writable open retries removal. Sealing buffered writes or
-  // finishing synchronous I/O can delay the return. A completed seal is
+  // optimize or writable open retries removal. Some steps notice the request
+  // only when they finish: sealing buffered writes, synchronous I/O, training
+  // or building an IVF, IVF_RABITQ or DiskANN index, and training the
+  // HNSW_RABITQ quantizer. Build tasks queued behind other work in the shared
+  // optimize thread pool can also delay the return. A completed seal is
   // retained. An idle collection or a repeated request returns false. A
   // subsequent optimize starts with a fresh cancellation state. The caller must
   // keep the collection alive throughout the call.
