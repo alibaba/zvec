@@ -166,9 +166,25 @@ class FlatSparseContext : public IndexContext {
     return &stats_vec_[idx];
   }
 
-  inline void topk_to_result(uint32_t idx) {
+  static int fetch_result_vector(const FlatSparseEntity *source,
+                                 IndexDocument *doc) {
+    node_id_t id;
+    int ret = source->read_id(doc->key(), &id);
+    if (ret != 0) return ret;
+    IndexStorage::MemoryBlock block;
+    uint32_t length;
+    ret = source->read_vector(id, block, &length);
+    if (ret != 0) return ret;
+    IndexSparseDocument sparse_doc;
+    SparseUtility::ReverseSparseFormat(block.data(), sparse_doc,
+                                       source->sparse_unit_size());
+    *doc = IndexDocument(doc->key(), doc->score(), id, nullptr, sparse_doc);
+    return 0;
+  }
+
+  int topk_to_result(uint32_t idx) {
     if (ailego_unlikely(result_heap_.size() == 0)) {
-      return;
+      return 0;
     }
 
     ailego_assert_with(idx < results_.size(), "invalid idx");
@@ -181,22 +197,13 @@ class FlatSparseContext : public IndexContext {
         break;
       }
 
-      key_t key = result_heap_[i].key();
+      results_[idx].emplace_back(result_heap_[i].key(), score);
       if (fetch_vector_) {
-        node_id_t id = entity()->get_id(key);
-        IndexStorage::MemoryBlock vec_block;
-        entity()->get_sparse_vector(id, vec_block);
-        const void *sparse_data = vec_block.data();
-        IndexSparseDocument sparse_doc;
-        if (sparse_data != nullptr) {
-          SparseUtility::ReverseSparseFormat(sparse_data, sparse_doc,
-                                             entity()->sparse_unit_size());
-        }
-        results_[idx].emplace_back(key, score, id, nullptr, sparse_doc);
-      } else {
-        results_[idx].emplace_back(key, score);
+        const int ret = fetch_result_vector(entity(), &results_[idx].back());
+        if (ret != 0) return ret;
       }
     }
+    return 0;
   }
 
  private:

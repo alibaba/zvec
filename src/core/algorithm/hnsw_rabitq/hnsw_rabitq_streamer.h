@@ -68,6 +68,10 @@ class HnswRabitqStreamer : public IndexStreamer {
   //! Create a new iterator
   IndexProvider::Pointer create_provider() const override;
 
+  size_t vector_count() const override {
+    return state_ == STATE_OPENED ? entity_.vector_count() : 0;
+  }
+
   //! Add a vector into index
   int add_impl(uint64_t pkey, const void *query, const IndexQueryMeta &qmeta,
                Context::Pointer &context) override;
@@ -119,16 +123,18 @@ class HnswRabitqStreamer : public IndexStreamer {
 
   //! Fetch vector by id
   const void *get_vector_by_id(uint32_t id) const override {
-    return entity_.get_vector(id);
+    return entity_.contains_node(id) ? entity_.get_vector(id) : nullptr;
   }
 
   int get_vector_by_id(const uint32_t id,
                        IndexStorage::MemoryBlock &block) const override {
-    return entity_.get_vector(id, block);
+    return entity_.get_vector_by_id(id, block);
   }
 
   //! Open index from file path
   int open(IndexStorage::Pointer stg) override;
+
+  int reserve_slots(uint32_t count, bool require_growth = false) override;
 
   //! Close file
   int close() override;

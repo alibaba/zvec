@@ -14,6 +14,7 @@
 #include "ivf_streamer.h"
 #include <zvec/ailego/utility/time_helper.h>
 #include <zvec/core/framework/index_segment_storage.h>
+#include "utility/document_slot_mapping.h"
 #include "ivf_centroid_index.h"
 #include "ivf_index_provider.h"
 #include "ivf_params.h"
@@ -113,8 +114,13 @@ int IVFStreamer::open(IndexStorage::Pointer storage) {
   if (!entity_) {
     return IndexError_NoMemory;
   }
-  ret = entity_->load(storage);
+  bool document_ids = false;
+  params_.get(PARAM_IVF_SEARCHER_DOCUMENT_IDS, &document_ids);
+  bool has_out_of_range_keys;
+  ret = entity_->load(storage, document_ids, &has_out_of_range_keys);
   ivf_check_error_code(ret);
+  if (has_out_of_range_keys)
+    meta_.mutable_attributes()->set(kExternalVectorKeys, true);
 
   // Restore from the persisted descriptor, including when an injected
   // quantizer was supplied. Legacy postings retain their original metric.

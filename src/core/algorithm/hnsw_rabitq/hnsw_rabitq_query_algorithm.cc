@@ -72,6 +72,13 @@ int HnswRabitqQueryAlgorithm::search(HnswRabitqQueryEntity *entity,
 
   if (ctx->group_by_search()) {
     expand_neighbors_by_group(topk_heap, ctx, entity);
+  } else {
+    return ctx->pad_search_results([&](const void *vector) {
+      EstimateRecord estimate;
+      get_bin_est(vector, estimate, *entity);
+      if (ex_bits_ > 0) get_full_est(vector, estimate, *entity);
+      return estimate;
+    });
   }
 
   return 0;
@@ -122,7 +129,9 @@ void HnswRabitqQueryAlgorithm::search_neighbors(
   CandidateHeap &candidates = ctx->candidates();
   std::function<bool(node_id_t)> filter = [](node_id_t) { return false; };
   if (ctx->filter().is_valid()) {
-    filter = [&](node_id_t id) { return ctx->filter()(entity.get_key(id)); };
+    filter = [&](node_id_t id) {
+      return ctx->filter()(entity.key_of_existing_node(id));
+    };
   }
 
   candidates.clear();
@@ -214,7 +223,7 @@ void HnswRabitqQueryAlgorithm::expand_neighbors_by_group(
 
   const auto &entity = ctx->get_entity();
   std::function<std::string(node_id_t)> group_by = [&](node_id_t id) {
-    return ctx->group_by()(entity.get_key(id));
+    return ctx->group_by()(entity.key_of_existing_node(id));
   };
 
   // devide into groups
@@ -239,7 +248,9 @@ void HnswRabitqQueryAlgorithm::expand_neighbors_by_group(
 
     std::function<bool(node_id_t)> filter = [](node_id_t) { return false; };
     if (ctx->filter().is_valid()) {
-      filter = [&](node_id_t id) { return ctx->filter()(entity.get_key(id)); };
+      filter = [&](node_id_t id) {
+        return ctx->filter()(entity.key_of_existing_node(id));
+      };
     }
 
     // refill to get enough groups

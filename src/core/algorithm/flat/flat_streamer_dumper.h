@@ -34,6 +34,9 @@ class FlatStreamerDumper {
   int dump(const IndexDumper::Pointer &dumper) {
     ailego::ElapsedTime stamp;
 
+    const auto &entity = owner_->entity();
+    const size_t slot_count = entity.slot_count();
+    has_gaps_ = slot_count != entity.vector_count();
     std::vector<uint64_t> keys;
     if (owner_->meta().major_order() == IndexMeta::MO_COLUMN) {
       int error_code = this->write_column_index(dumper.get(), &keys);
@@ -57,6 +60,12 @@ class FlatStreamerDumper {
       return error_code;
     }
 
+    if (has_gaps_) {
+      slot_positions_.push_back(slot_count);
+      error_code = write_mapping_segment(
+          slot_positions_, FLAT_SEGMENT_SLOTS_SEG_ID, dumper.get());
+      if (error_code != 0) return error_code;
+    }
     error_code = IndexHelper::SerializeToDumper(owner_->meta(), dumper.get());
     if (error_code != 0) {
       return error_code;
@@ -87,7 +96,7 @@ class FlatStreamerDumper {
 
   template <typename T>
   int write_column_index(IndexDumper *dumper, std::vector<uint64_t> *keys) {
-    auto iter = owner_->entity().creater_iterator();
+    auto iter = owner_->entity().creater_iterator(true);
     if (!iter) {
       LOG_ERROR("Failed to create iterator");
       return IndexError_Runtime;
@@ -98,9 +107,11 @@ class FlatStreamerDumper {
     size_t block_size = element_size * BATCH_SIZE;
     std::string block1, block2;
     block1.reserve(block_size);
-    block2.reserve(block_size);
+    block2.resize(block_size);
 
-    for (; iter->is_valid(); iter->next()) {
+    for (uint32_t slot = 0; iter->is_valid(); iter->next(), ++slot) {
+      if (iter->key() == kInvalidKey) continue;
+      if (has_gaps_) slot_positions_.push_back(slot);
       block1.append(reinterpret_cast<const char *>(iter->data()), element_size);
       keys->emplace_back(iter->key());
 
@@ -117,6 +128,8 @@ class FlatStreamerDumper {
         dump_size_ += block_size;
       }
     }
+
+    if (iter->status() != 0) return iter->status();
 
     if (!block1.empty()) {
       if (dumper->write(block1.data(), block1.size()) != block1.size()) {
@@ -146,7 +159,7 @@ class FlatStreamerDumper {
   }
 
   int write_row_index(IndexDumper *dumper, std::vector<uint64_t> *keys) {
-    auto iter = owner_->entity().creater_iterator();
+    auto iter = owner_->entity().creater_iterator(true);
     if (!iter) {
       LOG_ERROR("Failed to create iterator");
       return IndexError_Runtime;
@@ -154,7 +167,9 @@ class FlatStreamerDumper {
 
     // Write features
     size_t element_size = owner_->meta().element_size();
-    for (; iter->is_valid(); iter->next()) {
+    for (uint32_t slot = 0; iter->is_valid(); iter->next(), ++slot) {
+      if (iter->key() == kInvalidKey) continue;
+      if (has_gaps_) slot_positions_.push_back(slot);
       if (dumper->write(iter->data(), element_size) != element_size) {
         LOG_ERROR("Failed to write data into dumper %s",
                   dumper->name().c_str());
@@ -163,6 +178,8 @@ class FlatStreamerDumper {
       dump_size_ += element_size;
       keys->emplace_back(iter->key());
     }
+
+    if (iter->status() != 0) return iter->status();
 
     // Write the padding if need
     size_t features_size = keys->size() * element_size;
@@ -183,26 +200,7 @@ class FlatStreamerDumper {
   }
 
   int write_keys(const std::vector<uint64_t> &keys, IndexDumper *dumper) {
-    size_t keys_size = keys.size() * sizeof(uint64_t);
-    size_t keys_padding_size = ailego_align(keys_size, 32) - keys_size;
-    if (dumper->write(keys.data(), keys_size) != keys_size) {
-      LOG_ERROR("Failed to write data into dumper %s", dumper->name().c_str());
-      return IndexError_WriteData;
-    }
-    dump_size_ += keys_size;
-
-    // Write the padding if need
-    if (keys_padding_size) {
-      std::string padding(keys_padding_size, '\0');
-      if (dumper->write(padding.data(), padding.size()) != padding.size()) {
-        LOG_ERROR("Failed to write data into dumper %s",
-                  dumper->name().c_str());
-        return IndexError_WriteData;
-      }
-      dump_size_ += padding.size();
-    }
-    return dumper->append(FLAT_SEGMENT_KEYS_SEG_ID, keys_size,
-                          keys_padding_size, 0);
+    return WriteFlatArray(*dumper, FLAT_SEGMENT_KEYS_SEG_ID, keys, &dump_size_);
   }
 
   int write_mapping(const std::vector<uint64_t> &keys, IndexDumper *dumper) {
@@ -213,31 +211,19 @@ class FlatStreamerDumper {
                 return (keys[lhs] < keys[rhs]);
               });
 
-    size_t mapping_size = mapping.size() * sizeof(uint32_t);
-    size_t mapping_padding_size = ailego_align(mapping_size, 32) - mapping_size;
-    if (dumper->write(mapping.data(), mapping_size) != mapping_size) {
-      LOG_ERROR("Failed to write data into dumper %s", dumper->name().c_str());
-      return IndexError_WriteData;
-    }
-    dump_size_ += mapping_size;
+    return write_mapping_segment(mapping, FLAT_SEGMENT_MAPPING_SEG_ID, dumper);
+  }
 
-    // Write the padding if need
-    if (mapping_padding_size) {
-      std::string padding(mapping_padding_size, '\0');
-      if (dumper->write(padding.data(), padding.size()) != padding.size()) {
-        LOG_ERROR("Failed to write data into dumper %s",
-                  dumper->name().c_str());
-        return IndexError_WriteData;
-      }
-      dump_size_ += padding.size();
-    }
-    return dumper->append(FLAT_SEGMENT_MAPPING_SEG_ID, mapping_size,
-                          mapping_padding_size, 0);
+  int write_mapping_segment(const std::vector<uint32_t> &mapping,
+                            const std::string &name, IndexDumper *dumper) {
+    return WriteFlatArray(*dumper, name, mapping, &dump_size_);
   }
 
  private:
   const FlatStreamer<BATCH_SIZE> *owner_{nullptr};
   size_t dump_size_{0};
+  bool has_gaps_{false};
+  std::vector<uint32_t> slot_positions_;
 };
 
 }  // namespace core

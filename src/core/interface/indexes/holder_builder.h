@@ -20,16 +20,18 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 #include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/core/framework/index_converter.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_holder.h>
-#include <zvec/core/interface/index_param.h>
+#include <zvec/core/interface/index.h>
 #include "utility/stable_vector_holder.h"
 
 namespace zvec::core_interface {
@@ -92,6 +94,9 @@ inline int AddToDocCache(DocCache &doc_cache,
                          std::atomic<uint32_t> &doc_cache_count,
                          uint32_t doc_id, const void *data,
                          size_t vec_bytes) try {
+  if (doc_id == UINT32_MAX) return core::IndexError_InvalidArgument;
+  if (!data && doc_id < doc_cache.size())
+    return core::IndexError_InvalidArgument;
   // A collected row has the fixed width of the index. Overwrite its bytes
   // under the caller's cache lock without allocating a second payload.
   if (doc_id < doc_cache.size() && doc_cache[doc_id].first != kInvalidKey) {
@@ -107,7 +112,8 @@ inline int AddToDocCache(DocCache &doc_cache,
   using Entry = typename DocCache::value_type;
   using Payload = typename Entry::second_type;
   const typename Payload::allocator_type allocator(doc_cache.get_allocator());
-  Payload payload(static_cast<const char *>(data), vec_bytes, allocator);
+  Payload payload(allocator);
+  if (data) payload.assign(static_cast<const char *>(data), vec_bytes);
   const size_t needed_size = static_cast<size_t>(doc_id) + 1;
   if (needed_size > doc_cache.size()) {
     const size_t old_capacity = doc_cache.capacity();
@@ -119,8 +125,10 @@ inline int AddToDocCache(DocCache &doc_cache,
     }
     doc_cache.resize(needed_size, Entry{kInvalidKey, Payload(allocator)});
   }
-  doc_cache[doc_id] = Entry{doc_id, std::move(payload)};
-  doc_cache_count.fetch_add(1, std::memory_order_release);
+  if (data) {
+    doc_cache[doc_id] = Entry{doc_id, std::move(payload)};
+    doc_cache_count.fetch_add(1, std::memory_order_release);
+  }
   return 0;
 } catch (const std::bad_alloc &) {
   return core::IndexError_NoMemory;
@@ -162,6 +170,7 @@ inline int BuildMultiPassHolderImpl(
       return core::IndexError_Runtime;
     }
   }
+  holder->set_slot_count(doc_cache.size());
   *holder_out = holder;
   return 0;
 } catch (const std::bad_alloc &) {
@@ -195,15 +204,12 @@ inline int BuildMultiPassHolder(DataType data_type, uint32_t dimension,
   if (ret != 0) {
     return ret;
   }
-  if (converter) {
+  if (converter && (*holder)->count() != 0) {
     ret = core::IndexConverter::TrainAndTransform(converter, *holder);
-    if (ret != 0) {
-      return ret;
-    }
+    if (ret != 0) return ret;
     *holder = converter->result();
-    if (!*holder) {
-      return core::IndexError_Runtime;
-    }
+    if (!*holder) return core::IndexError_Runtime;
+    (*holder)->set_slot_count(doc_cache.size());
   }
   return 0;
 }

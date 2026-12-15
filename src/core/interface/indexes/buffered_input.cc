@@ -72,6 +72,7 @@ struct BufferedInput::State {
   size_t spare{std::numeric_limits<size_t>::max()};
   bool prepared{false};
   std::atomic<size_t> doc_count{0};
+  std::atomic<size_t> doc_span{0};
   std::atomic<int> read_status{0};
 
   int fail_read(int error) {
@@ -106,8 +107,16 @@ BufferedInput::~BufferedInput() = default;
 
 int BufferedInput::add(uint32_t key, const void *data) {
   auto &s = *state_;
-  if (!data || element_size() == 0) return core::IndexError_InvalidArgument;
+  if (key == UINT32_MAX || element_size() == 0)
+    return core::IndexError_InvalidArgument;
   std::lock_guard<std::mutex> lock(s.mutex);
+  const size_t span = slot_count();
+  const size_t end = static_cast<size_t>(key) + 1;
+  if (!data) {
+    if (end <= span) return core::IndexError_InvalidArgument;
+    s.doc_span.store(end, std::memory_order_release);
+    return 0;
+  }
   try {
     if (!s.file) {
       bool directory_unwritable = false;
@@ -168,6 +177,7 @@ int BufferedInput::add(uint32_t key, const void *data) {
     InputVector<State::Entry>().swap(s.ordinals);
     if (inserted.second) {
       s.doc_count.store(s.slots.size(), std::memory_order_release);
+      if (end > span) s.doc_span.store(end, std::memory_order_release);
     }
     return 0;
   } catch (const std::bad_alloc &) {
@@ -192,9 +202,8 @@ int BufferedInput::fetch(uint32_t key,
   std::lock_guard<std::mutex> lock(s.mutex);
   const auto it = s.slots.find(key);
   if (it == s.slots.end()) {
-    return s.slots.empty() || key > s.slots.rbegin()->first
-               ? core::IndexError_OutOfRange
-               : core::IndexError_NoExist;
+    return key >= slot_count() ? core::IndexError_OutOfRange
+                               : core::IndexError_NoExist;
   }
   try {
     // The public fetch result is caller-owned. No full-input copy or pin
@@ -269,10 +278,14 @@ void BufferedInput::clear() {
   s.spare = std::numeric_limits<size_t>::max();
   s.prepared = false;
   s.doc_count.store(0, std::memory_order_release);
+  s.doc_span.store(0, std::memory_order_release);
   reset_status();
 }
 size_t BufferedInput::count() const {
   return state_->doc_count.load(std::memory_order_acquire);
+}
+size_t BufferedInput::slot_count() const {
+  return state_->doc_span.load(std::memory_order_acquire);
 }
 size_t BufferedInput::dimension() const {
   return state_->meta.dimension();

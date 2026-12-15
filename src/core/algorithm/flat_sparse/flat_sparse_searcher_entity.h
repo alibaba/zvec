@@ -60,24 +60,17 @@ class FlatSparseSearcherEntity : public FlatSparseEntity {
     return sparse_unit_size_;
   }
 
-  float get_search_distance(const std::string &vector,
-                            node_id_t target_node_id) const override {
-    float dist;
-    const void *target_vector;
-    uint32_t target_vector_len;
-    get_sparse_vector_ptr_by_id(target_node_id, &target_vector,
-                                &target_vector_len);
-    search_sparse_distance_(vector.c_str(), target_vector, &dist);
-    return dist;
-  }
-
   FlatSparseSearcherEntity::Pointer clone() const;
 
-  node_id_t get_id(uint64_t key) const override;
+  int read_id(uint64_t key, node_id_t *id) const override;
 
   uint64_t get_key(node_id_t id) const override;
+  int read_key(node_id_t id, uint64_t *key) const override;
 
   int get_sparse_vector_ptr_by_id(node_id_t id, const void **sparse_vector,
+                                  uint32_t *sparse_vector_len) const override;
+  int get_sparse_vector_ptr_by_id(node_id_t id,
+                                  IndexStorage::MemoryBlock &block,
                                   uint32_t *sparse_vector_len) const override;
 
  private:
@@ -88,8 +81,6 @@ class FlatSparseSearcherEntity : public FlatSparseEntity {
   inline uint32_t offset_size_per_node() const {
     return sizeof(uint64_t) + sizeof(uint32_t);
   }
-
-  const void *get_sparse_vector_data(uint64_t offset, uint32_t length) const;
 
  private:
   FlatSparseSearcherEntity(const FlatSparseMeta &meta,
@@ -111,7 +102,6 @@ class FlatSparseSearcherEntity : public FlatSparseEntity {
 
   // measure
   IndexMetric::Pointer measure_{};
-  IndexMetric::MatrixSparseDistance search_sparse_distance_{};
 
   // chunk
   Chunk::Pointer sparse_data_chunk_;

@@ -25,6 +25,7 @@
 #include <rabitqlib/fastscan/data_layout.hpp>
 #include <rabitqlib/fastscan/query.hpp>
 #include "algorithm/hnsw_rabitq/rabitq_utils.h"
+#include "algorithm/ivf/ivf_params.h"
 #include "zvec/ailego/container/params.h"
 #include "zvec/ailego/logger/logger.h"
 #include "zvec/ailego/utility/file_helper.h"
@@ -40,6 +41,7 @@
 #include "ivf_rabitq_util.h"
 #include "rabitq_converter.h"
 #include "rabitq_params.h"
+#include "../legacy_document_slots.h"
 
 using namespace std;
 using namespace zvec::ailego;
@@ -323,6 +325,40 @@ TEST_F(IvfRabitqStreamerTest, TestParamValidation) {
 
   search_params.set(PARAM_IVF_RABITQ_NPROBE, 0);
   EXPECT_EQ(0, init_streamer(search_params));
+}
+
+TEST_F(IvfRabitqStreamerTest, BuildWithUnknownVectorCount) {
+  class UnknownCountHolder : public MultiPassIndexHolder<IndexMeta::DT_FP32> {
+   public:
+    using MultiPassIndexHolder::MultiPassIndexHolder;
+    size_t count() const override {
+      return size_t(-1);
+    }
+  };
+  auto source = std::make_shared<UnknownCountHolder>(kDim);
+  constexpr size_t count = 16;
+  for (size_t i = 0; i < count; ++i) {
+    NumericalVector<float> value(kDim);
+    FillTestVector(i, &value);
+    ASSERT_TRUE(source->emplace(i, value));
+  }
+  auto training = BuildHolder(kDim, count);
+  ailego::Params params;
+  params.set(PARAM_IVF_RABITQ_NLIST, 2U);
+  params.set(PARAM_RABITQ_TOTAL_BITS, 1U);
+  for (size_t slots : {size_t{0}, count + 4}) {
+    source->set_slot_count(slots);
+    auto builder = std::make_shared<IvfRabitqBuilder>();
+    ASSERT_EQ(0, builder->init(*index_meta_ptr_, params));
+    ASSERT_EQ(0, builder->train(nullptr, training));
+    if (SIZE_MAX > UINT32_MAX) {
+      source->set_slot_count(SIZE_MAX);
+      EXPECT_EQ(IndexError_Overflow, builder->build(nullptr, source));
+      source->set_slot_count(slots);
+    }
+    ASSERT_EQ(0, builder->build(nullptr, source));
+    EXPECT_EQ(std::max(count, slots), builder->slot_count());
+  }
 }
 
 TEST_F(IvfRabitqStreamerTest, TestBuilderUsesProvidedThreads) {
@@ -864,6 +900,87 @@ TEST_F(IvfRabitqStreamerTest, TestL2ProbeCarriesCoarseResidualNorm) {
   }
   for (size_t i = 0; i < probes.size(); ++i) {
     EXPECT_EQ(expected[i].second, probes[i].id);
+  }
+}
+
+TEST_F(IvfRabitqStreamerTest, CompactLegacyDocumentSlots) {
+  constexpr uint32_t kCount = 16;
+  for (uint64_t key_base : {uint64_t{0}, uint64_t{1} << 48}) {
+    for (bool with_deleted : {false, true}) {
+      SCOPED_TRACE(key_base);
+      SCOPED_TRACE(with_deleted);
+      const uint32_t live = kCount - with_deleted;
+      auto holder = make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(kDim);
+      for (uint32_t id = 0; id < kCount; ++id) {
+        NumericalVector<float> vec(kDim);
+        FillTestVector(id, &vec);
+        ASSERT_TRUE(
+            holder->emplace(id < live ? key_base + 2 * id : UINT64_MAX, vec));
+      }
+      ASSERT_EQ(kCount, holder->slot_count());
+      ailego::Params params;
+      params.set(PARAM_IVF_RABITQ_NLIST, 2U);
+      params.set(PARAM_RABITQ_TOTAL_BITS, 7U);
+      const std::string path = dir_ + "/CompactLegacyDocumentSlots_" +
+                               std::to_string(key_base) + "_" +
+                               std::to_string(with_deleted);
+      BuildIndexFile(*index_meta_ptr_, holder, params, path + ".marked");
+      ASSERT_NO_FATAL_FAILURE(
+          test::WriteLegacyDocumentSlotsIndex(path + ".marked", path));
+
+      for (bool document_ids : {false, true}) {
+        params.set(PARAM_IVF_SEARCHER_DOCUMENT_IDS, document_ids);
+        auto storage = IndexFactory::CreateStorage("MMapFileReadStorage");
+        ASSERT_NE(nullptr, storage);
+        ASSERT_EQ(0, storage->init({}));
+        ASSERT_EQ(0, storage->open(path, false));
+        auto streamer = std::make_shared<IvfRabitqStreamer>();
+        ASSERT_EQ(0, streamer->init(*index_meta_ptr_, params));
+        ASSERT_EQ(0, streamer->open(storage));
+        auto provider = streamer->create_provider();
+        ASSERT_NE(nullptr, provider);
+        EXPECT_EQ(live, provider->count());
+        EXPECT_EQ(live, streamer->vector_count());
+        auto values = provider->create_iterator();
+        uint32_t count = 0;
+        for (; values->is_valid(); values->next()) {
+          EXPECT_NE(UINT64_MAX, values->key());
+          ++count;
+        }
+        EXPECT_EQ(0, values->status());
+        EXPECT_EQ(live, count);
+        const bool infer_slots = document_ids && key_base == 0;
+        EXPECT_EQ(infer_slots ? 2 * live - 1 : kCount, provider->slot_count());
+        auto slots = provider->create_slot_iterator();
+        for (size_t slot = 0; slot < provider->slot_count(); ++slot) {
+          ASSERT_TRUE(slots->is_valid()) << slot;
+          const uint64_t key =
+              infer_slots ? (slot % 2 ? UINT64_MAX : slot)
+                          : (slot < live ? key_base + 2 * slot : UINT64_MAX);
+          EXPECT_EQ(key, slots->key()) << slot;
+          slots->next();
+        }
+        EXPECT_FALSE(slots->is_valid());
+        EXPECT_EQ(0, slots->status());
+        if (with_deleted) {
+          auto context = streamer->create_context();
+          context->set_topk(kCount);
+          context->set_filter([](uint64_t key) {
+            EXPECT_NE(UINT64_MAX, key);
+            return false;
+          });
+          NumericalVector<float> query(kDim);
+          FillTestVector(kCount - 1, &query);
+          ASSERT_EQ(
+              0, streamer->search_bf_impl(
+                     query.data(), IndexQueryMeta(IndexMeta::DT_FP32, kDim), 1,
+                     context));
+          ASSERT_EQ(live, context->result().size());
+          for (const auto &doc : context->result())
+            EXPECT_NE(UINT64_MAX, doc.key());
+        }
+      }
+    }
   }
 }
 

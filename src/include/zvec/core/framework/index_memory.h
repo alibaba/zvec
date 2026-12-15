@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <algorithm>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -80,15 +81,11 @@ class IndexMemory {
 
     //! Fetch data from the storage (with own buffer)
     size_t fetch(size_t off, void *buf, size_t len) const {
-      size_t region_size = buffer_.size();
-      if (off + len > region_size) {
-        if (off > region_size) {
-          off = region_size;
-        }
-        len = region_size - off;
+      if (off >= buffer_.size() || len == 0) {
+        return 0;
       }
-      std::copy(buffer_.data(), buffer_.data() + len,
-                reinterpret_cast<uint8_t *>(buf));
+      len = std::min(len, buffer_.size() - off);
+      std::copy_n(buffer_.data() + off, len, static_cast<uint8_t *>(buf));
       return len;
     }
 

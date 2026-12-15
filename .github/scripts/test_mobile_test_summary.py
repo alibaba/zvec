@@ -50,8 +50,8 @@ class MobileTestSummaryTest(unittest.TestCase):
 
     def test_diskann_exact_counts(self) -> None:
         compat_ok = (
-            "[==========] 10 tests from 1 test suite ran. (50 ms total)\n"
-            "[  PASSED  ] 10 tests.\n"
+            "[==========] 11 tests from 1 test suite ran. (50 ms total)\n"
+            "[  PASSED  ] 11 tests.\n"
         )
         assert verify_test_summary("diskann_mobile_compat_test", compat_ok) == (
             True,
@@ -59,12 +59,12 @@ class MobileTestSummaryTest(unittest.TestCase):
         )
 
         compat_short = (
-            "[==========] 9 tests from 1 test suite ran. (50 ms total)\n"
-            "[  PASSED  ] 9 tests.\n"
+            "[==========] 10 tests from 1 test suite ran. (50 ms total)\n"
+            "[  PASSED  ] 10 tests.\n"
         )
         ok, reason = verify_test_summary("diskann_mobile_compat_test", compat_short)
         assert not ok
-        assert "10/10" in reason
+        assert "11/11" in reason
 
         coll_skipped = (
             "[==========] 5 tests from 1 test suite ran. (50 ms total)\n"
