@@ -802,13 +802,19 @@ int IVFBuilder::prepare_trainer_params(ailego::Params &params) {
     auto level = cluster_params_[i - 1];
     // Empty centers consume probes, but seeds have no counts at iteration 0.
     const size_t index = classes.size() == 1 ? 0 : i - 1;
-    if (index < classes.size() &&
-        (classes[index] == "KmeansCluster" ||
-         classes[index] == "BatchKmeansCluster") &&
-        !level.has(KMEANS_CLUSTER_PURGE_EMPTY) &&
-        (!level.has(KMEANS_CLUSTER_MAX_ITERATIONS) ||
-         level.get_as_uint32(KMEANS_CLUSTER_MAX_ITERATIONS) != 0)) {
-      level.set(KMEANS_CLUSTER_PURGE_EMPTY, true);
+    if (index < classes.size()) {
+      const auto &cls = classes[index];
+      if ((cls == "KmeansCluster" || cls == "BatchKmeansCluster") &&
+          !level.has(KMEANS_CLUSTER_PURGE_EMPTY) &&
+          (!level.has(KMEANS_CLUSTER_MAX_ITERATIONS) ||
+           level.get_as_uint32(KMEANS_CLUSTER_MAX_ITERATIONS) != 0)) {
+        level.set(KMEANS_CLUSTER_PURGE_EMPTY, true);
+      } else if (cls == "OptKmeansCluster" &&
+                 !level.has(OPTKMEANS_CLUSTER_PURGE_EMPTY) &&
+                 (!level.has(OPTKMEANS_CLUSTER_MAX_ITERATIONS) ||
+                  level.get_as_uint32(OPTKMEANS_CLUSTER_MAX_ITERATIONS) != 0)) {
+        level.set(OPTKMEANS_CLUSTER_PURGE_EMPTY, true);
+      }
     }
     params.set(level_params_key, std::move(level));
   }

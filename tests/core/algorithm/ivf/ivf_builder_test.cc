@@ -1651,18 +1651,27 @@ TEST_F(IVFBuilderTest, CosineEmptyClustersDoNotConsumeProbes) {
     row[i % 2] = 1.0f;
     input->emplace(i, row);
   }
-  for (const char *cluster_class :
-       {"", "BatchKmeansCluster", "KmeansCluster*BatchKmeansCluster"}) {
+  for (const char *cluster_class : {"", "BatchKmeansCluster",
+                                    "KmeansCluster*BatchKmeansCluster",
+                                    "OptKmeansCluster"}) {
     SCOPED_TRACE(cluster_class);
     Params params;
     const bool two_level =
         std::string(cluster_class) == "KmeansCluster*BatchKmeansCluster";
+    const bool non_turbo_opt = std::string(cluster_class) == "OptKmeansCluster";
     params.set(PARAM_IVF_BUILDER_CENTROID_COUNT, two_level ? "1*3" : "3");
-    if (*cluster_class) {
+    if (*cluster_class && !non_turbo_opt) {
       params.set(PARAM_IVF_BUILDER_CLUSTER_CLASS, cluster_class);
     }
     IVFBuilder builder;
-    ASSERT_EQ(0, builder.init(meta, params, quantizer));
+    if (non_turbo_opt) {
+      auto raw_meta = index_meta_;
+      raw_meta.set_metric("Cosine", 0, Params());
+      params.set(PARAM_IVF_BUILDER_CONVERTER_CLASS, "CosineFp32Converter");
+      ASSERT_EQ(0, builder.init(raw_meta, params));
+    } else {
+      ASSERT_EQ(0, builder.init(meta, params, quantizer));
+    }
     ASSERT_EQ(0, builder.train(threads_, input));
     ASSERT_EQ(0, builder.build(threads_, input));
     auto index = builder.centroid_index();
