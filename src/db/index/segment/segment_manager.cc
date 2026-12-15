@@ -16,6 +16,8 @@
 #include "db/index/segment/segment_manager.h"
 #include <algorithm>
 #include <future>
+#include <new>
+#include <system_error>
 #include <thread>
 #include <vector>
 #include <zvec/db/status.h>
@@ -124,81 +126,87 @@ std::vector<SegmentMeta::Ptr> SegmentManager::get_segments_meta() const {
   return segments_meta;
 }
 
+Status SegmentManager::drain_column_tasks(
+    std::vector<std::future<Status>> &futures, Status first) {
+  for (auto &future : futures) {
+    Status result;
+    try {
+      result = future.get();
+    } catch (const std::bad_alloc &) {
+      result = {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
+    } catch (...) {
+      result = {StatusCode::INTERNAL_ERROR, std::string{}};
+    }
+    if (first.ok() && !result.ok()) first = std::move(result);
+  }
+  return first;
+}
+
+template <typename Operation>
+Status SegmentManager::run_column_tasks(int concurrency,
+                                        Operation operation) try {
+  if (concurrency <= 0) {
+    concurrency =
+        std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+  }
+  std::vector<Segment::Ptr> segments;
+  {
+    std::shared_lock lock(mutex_);
+    segments.reserve(segments_map_.size());
+    for (const auto &entry : segments_map_) segments.push_back(entry.second);
+  }
+
+  // Allocate all future slots before launching. Both a partial launch and a
+  // failed worker must drain the batch before staged files can be discarded.
+  std::vector<std::future<Status>> futures;
+  futures.reserve(std::min<size_t>(concurrency, segments.size()));
+  for (size_t i = 0; i < segments.size();) {
+    const auto end = i + std::min<size_t>(concurrency, segments.size() - i);
+    Status first;
+    try {
+      for (; i < end; ++i) {
+        if (before_column_launch_) before_column_launch_();
+        futures.emplace_back(std::async(std::launch::async, operation,
+                                        segments[i], concurrency));
+      }
+    } catch (const std::bad_alloc &) {
+      first = {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
+    } catch (const std::system_error &error) {
+      first = {error.code() == std::errc::resource_unavailable_try_again
+                   ? StatusCode::RESOURCE_EXHAUSTED
+                   : StatusCode::INTERNAL_ERROR,
+               std::string{}};
+    } catch (...) {
+      first = {StatusCode::INTERNAL_ERROR, std::string{}};
+    }
+
+    first = drain_column_tasks(futures, std::move(first));
+    if (!first.ok()) return first;
+    futures.clear();
+  }
+  return Status::OK();
+} catch (const std::bad_alloc &) {
+  return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
+}
+
 Status SegmentManager::add_column(const FieldSchema::Ptr &column_schema,
                                   const std::string &expression,
                                   int concurrency) {
-  if (concurrency <= 0) {
-    concurrency = static_cast<int>(std::thread::hardware_concurrency());
-  }
-
-  std::vector<std::future<Status>> futures;
-  std::vector<std::pair<SegmentID, Segment::Ptr>> segments;
-  {
-    std::shared_lock<std::shared_mutex> lock(mutex_);
-    segments.assign(segments_map_.begin(), segments_map_.end());
-  }
-
-  for (size_t i = 0; i < segments.size(); i += concurrency) {
-    size_t end = std::min(i + concurrency, segments.size());
-    for (size_t j = i; j < end; ++j) {
-      auto &segment = segments[j].second;
-      futures.emplace_back(
-          std::async(std::launch::async, [&, segment]() -> Status {
-            return segment->add_column(column_schema, expression,
-                                       AddColumnOptions{concurrency});
-          }));
-    }
-
-    for (auto it = futures.begin(); it != futures.end(); ++it) {
-      Status status = it->get();
-      if (!status.ok()) {
-        return status;
-      }
-    }
-    futures.clear();
-  }
-
-  return Status::OK();
+  return run_column_tasks(concurrency, [&](const Segment::Ptr &segment, int n) {
+    return segment->add_column(column_schema, expression, AddColumnOptions{n});
+  });
 }
 
 Status SegmentManager::alter_column(const std::string &column_name,
                                     const FieldSchema::Ptr &new_column_schema,
                                     int concurrency) {
-  if (concurrency <= 0) {
-    concurrency = static_cast<int>(std::thread::hardware_concurrency());
-  }
-
-  std::vector<std::future<Status>> futures;
-  std::vector<std::pair<SegmentID, Segment::Ptr>> segments;
-  {
-    std::shared_lock<std::shared_mutex> lock(mutex_);
-    segments.assign(segments_map_.begin(), segments_map_.end());
-  }
-
-  for (size_t i = 0; i < segments.size(); i += concurrency) {
-    size_t end = std::min(i + concurrency, segments.size());
-    for (size_t j = i; j < end; ++j) {
-      auto &segment = segments[j].second;
-      futures.emplace_back(
-          std::async(std::launch::async, [&, segment]() -> Status {
-            return segment->alter_column(column_name, new_column_schema,
-                                         AlterColumnOptions{concurrency});
-          }));
-    }
-
-    for (auto it = futures.begin(); it != futures.end(); ++it) {
-      Status status = it->get();
-      if (!status.ok()) {
-        return status;
-      }
-    }
-    futures.clear();
-  }
-
-  return Status::OK();
+  return run_column_tasks(concurrency, [&](const Segment::Ptr &segment, int n) {
+    return segment->alter_column(column_name, new_column_schema,
+                                 AlterColumnOptions{n});
+  });
 }
 
-Status SegmentManager::drop_column(const std::string &column_name) {
+Status SegmentManager::drop_column(const std::string &column_name) try {
   std::vector<Segment::Ptr> segments;
   {
     std::shared_lock<std::shared_mutex> lock(mutex_);
@@ -213,6 +221,8 @@ Status SegmentManager::drop_column(const std::string &column_name) {
   }
 
   return Status::OK();
+} catch (const std::bad_alloc &) {
+  return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
 }
 
 }  // namespace zvec

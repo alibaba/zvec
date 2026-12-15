@@ -137,28 +137,24 @@ class ParquetChunkedWriter : public ChunkedFileWriter {
 std::unique_ptr<ChunkedFileWriter> ChunkedFileWriter::Open(
     const std::string &file_path, const std::shared_ptr<arrow::Schema> &schema,
     FileFormat format) {
+  auto result = OpenWithStatus(file_path, schema, format);
+  if (!result.ok()) {
+    LOG_ERROR("Failed to open writer: %s", result.status().ToString().c_str());
+    return nullptr;
+  }
+  return std::move(result).ValueUnsafe();
+}
+
+arrow::Result<ChunkedFileWriter::Ptr> ChunkedFileWriter::OpenWithStatus(
+    const std::string &file_path, const std::shared_ptr<arrow::Schema> &schema,
+    FileFormat format) {
   switch (format) {
-    case FileFormat::IPC: {
-      auto result = IpcChunkedWriter::Make(file_path, schema);
-      if (!result.ok()) {
-        LOG_ERROR("Failed to open IPC writer: %s",
-                  result.status().ToString().c_str());
-        return nullptr;
-      }
-      return std::move(result).ValueUnsafe();
-    }
-    case FileFormat::PARQUET: {
-      auto result = ParquetChunkedWriter::Make(file_path, schema);
-      if (!result.ok()) {
-        LOG_ERROR("Failed to open Parquet writer: %s",
-                  result.status().ToString().c_str());
-        return nullptr;
-      }
-      return std::move(result).ValueUnsafe();
-    }
+    case FileFormat::IPC:
+      return IpcChunkedWriter::Make(file_path, schema);
+    case FileFormat::PARQUET:
+      return ParquetChunkedWriter::Make(file_path, schema);
     default:
-      LOG_ERROR("Unsupported format");
-      return nullptr;
+      return arrow::Status::Invalid("Unsupported format");
   }
 }
 

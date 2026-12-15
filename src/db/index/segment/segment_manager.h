@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <future>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
@@ -66,6 +67,12 @@ class SegmentManager {
  private:
   friend struct SegmentPublicationTestPeer;
   inline static thread_local void (*before_prepare_)() = nullptr;
+  inline static thread_local void (*before_column_launch_)() = nullptr;
+
+  template <typename Operation>
+  Status run_column_tasks(int concurrency, Operation operation);
+  static Status drain_column_tasks(std::vector<std::future<Status>> &futures,
+                                   Status first);
 
   // protects segments_map_ against concurrent readers (e.g. queries
   // collecting segments) while segments are added/removed by writes,

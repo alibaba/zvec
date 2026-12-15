@@ -7,11 +7,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <future>
+#include <map>
 #include <set>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/collection.h>
 #include "db/common/file_helper.h"
@@ -19,7 +24,7 @@
 #include "db/index/segment/segment_helper.h"
 #include "db/index/segment/segment_manager.h"
 #include "db/index/storage/chunked_file_writer.h"
-#include "../ailego/buffer/pool_payload_budget.h"
+#include "db/index/storage/store_helper.h"
 
 namespace zvec {
 struct SegmentPublicationTestPeer {
@@ -41,21 +46,77 @@ struct SegmentPublicationTestPeer {
     SegmentManager::before_prepare_ = [] { throw std::bad_alloc(); };
   }
 
+  static void on_column_reserve(void (*hook)(size_t)) {
+    Segment::before_column_reserve_ = hook;
+  }
+
+  static void fail_offsets() {
+    Segment::before_column_reads_ = [](bool optional) {
+      if (!optional) throw std::bad_alloc();
+    };
+  }
+
+  static void fail_optional_read_state() {
+    remaining_ = 1;
+    Segment::before_column_reads_ = [](bool optional) {
+      if (optional) {
+        --remaining_;
+        throw std::bad_alloc();
+      }
+    };
+  }
+
+  static void fail_store_growth() {
+    Segment::before_store_reserve_ = [](size_t) { throw std::bad_alloc(); };
+  }
+
+  static void count_meta_copies() {
+    copies_ = 0;
+    Segment::before_meta_copy_ = [] { ++copies_; };
+  }
+
+  static void fail_second_launch(bool system_error) {
+    remaining_ = 2;
+    SegmentManager::before_column_launch_ = system_error
+        ? +[] {
+            if (--remaining_ == 0) {
+              throw std::system_error(
+                  std::make_error_code(std::errc::resource_unavailable_try_again));
+            }
+          }
+        : +[] { if (--remaining_ == 0) throw std::bad_alloc(); };
+  }
+
+  static Status drain(std::vector<std::future<Status>> &futures) {
+    return SegmentManager::drain_column_tasks(futures, Status::OK());
+  }
+
   static void clear() {
+    Segment::before_meta_copy_ = nullptr;
+    Segment::before_store_reserve_ = nullptr;
+    Segment::before_column_reserve_ = nullptr;
+    Segment::before_column_reads_ = nullptr;
+    SegmentManager::before_column_launch_ = nullptr;
     Segment::after_mkdir_ = nullptr;
     SegmentManager::before_prepare_ = nullptr;
     ChunkedFileWriter::before_close_ = nullptr;
   }
 
   inline static thread_local int remaining_ = 0;
+  inline static thread_local size_t copies_ = 0;
 };
 
 namespace {
 
+// Use a fixed total cache budget. A payload-only budget would reconfigure
+// the active pool whenever another async worker grows the eviction queues.
+constexpr size_t kPublicationCacheBytes = 256UL << 20;
+
 class SegmentPublicationTest : public testing::TestWithParam<bool> {
  protected:
   void SetUp() override {
-    ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(256UL << 20));
+    ASSERT_EQ(0, ailego::MemoryLimitPool::get_instance().init(
+                     kPublicationCacheBytes));
     std::filesystem::remove_all(path_);
     CollectionSchema schema("publication");
     ASSERT_TRUE(schema
@@ -81,6 +142,26 @@ class SegmentPublicationTest : public testing::TestWithParam<bool> {
     SegmentPublicationTestPeer::clear();
     collection_.reset();
     std::filesystem::remove_all(path_);
+  }
+
+  std::map<std::string, std::string> manifests() {
+    std::map<std::string, std::string> files;
+    for (const auto &entry : std::filesystem::directory_iterator(path_)) {
+      const auto name = entry.path().filename().string();
+      if (name.find("manifest.") != 0 || !entry.is_regular_file()) continue;
+      std::ifstream input(entry.path(), std::ios::binary);
+      files[name] = std::string(std::istreambuf_iterator<char>(input), {});
+    }
+    EXPECT_FALSE(files.empty());
+    return files;
+  }
+
+  void expect_no_markers() {
+    for (const auto &entry :
+         std::filesystem::recursive_directory_iterator(path_)) {
+      EXPECT_EQ(std::string::npos, entry.path().string().find(".ddl.tmp"))
+          << entry.path();
+    }
   }
 
   void block_next_manifest() {
@@ -281,6 +362,83 @@ TEST_P(SegmentPublicationTest, DebugQueryDuringAutomaticFlush) {
   EXPECT_GT(meta->persisted_blocks().size(), 1u);
 }
 
+TEST_P(SegmentPublicationTest, StatsDuringFlushDoesNotCopyWriterMetadata) {
+  ASSERT_TRUE(collection_->close().ok());
+  std::filesystem::remove_all(path_);
+  CollectionSchema schema("stats_flush");
+  const std::vector<std::string> names{"hnsw", "v1", "v2", "v3", "v4"};
+  for (const auto &name : names) {
+    IndexParams::Ptr index = std::make_shared<FlatIndexParams>(MetricType::L2);
+    if (name == "hnsw")
+      index = std::make_shared<HnswIndexParams>(MetricType::L2);
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        name, DataType::VECTOR_FP32, 4, false, index))
+                    .ok());
+  }
+  auto opened =
+      Collection::CreateAndOpen(path_, schema, {false, GetParam(), 1});
+  ASSERT_TRUE(opened) << opened.error().message();
+  collection_ = std::move(*opened);
+  auto append = [&](int i) {
+    std::vector<Doc> docs(1);
+    docs[0].set_pk(std::to_string(i));
+    for (const auto &name : names) {
+      ASSERT_TRUE(docs[0].set<std::vector<float>>(name, {float(i), 1, 2, 3}));
+    }
+    auto inserted = collection_->insert(docs);
+    ASSERT_TRUE(inserted && inserted->front().ok());
+  };
+  ASSERT_NO_FATAL_FAILURE(append(0));
+  ASSERT_NO_FATAL_FAILURE(append(1));
+  SegmentPublicationTestPeer::count_meta_copies();
+  ASSERT_TRUE(collection_->create_iterator());
+  ASSERT_GT(SegmentPublicationTestPeer::copies_, 0u);
+  SegmentPublicationTestPeer::clear();
+  ASSERT_TRUE(collection_->optimize().ok());
+  auto deleted = collection_->delete_({"0"});
+  ASSERT_TRUE(deleted && deleted->front().ok());
+  ASSERT_NO_FATAL_FAILURE(append(2));
+  auto check = [&](size_t expected) {
+    auto stats = collection_->stats();
+    ASSERT_TRUE(stats);
+    if (expected) EXPECT_EQ(expected, stats->doc_count);
+    ASSERT_GE(stats->doc_count, 1u);
+    ASSERT_EQ(names.size(), stats->index_completeness.size());
+    for (const auto &name : names) {
+      const float completeness =
+          name == "hnsw" ? 1.0f / stats->doc_count : 1.0f;
+      EXPECT_FLOAT_EQ(completeness, stats->index_completeness.at(name));
+    }
+  };
+  std::atomic<bool> started{false}, done{false};
+  std::thread reader([&] {
+    SegmentPublicationTestPeer::count_meta_copies();
+    do {
+      check(0);
+      started = true;
+      std::this_thread::yield();
+    } while (!done.load());
+    EXPECT_EQ(0u, SegmentPublicationTestPeer::copies_);
+  });
+  while (!started.load()) std::this_thread::yield();
+  for (int i = 3; i < 8; ++i) append(i);
+  done = true;
+  reader.join();
+  auto recovered = VersionManager::Recovery(path_);
+  ASSERT_TRUE(recovered);
+  auto writer = (*recovered)->get_current_version().writing_segment_meta();
+  ASSERT_GT(writer->persisted_blocks().size(), 1u);
+  deleted = collection_->delete_({"2"});
+  ASSERT_TRUE(deleted && deleted->front().ok());
+  SegmentPublicationTestPeer::count_meta_copies();
+  ASSERT_NO_FATAL_FAILURE(check(6));
+  EXPECT_EQ(0u, SegmentPublicationTestPeer::copies_);
+  SegmentPublicationTestPeer::clear();
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(check(6));
+}
+
 TEST_P(SegmentPublicationTest, FailedWriterCloseKeepsItsFirstError) {
   const auto schema = arrow::schema({arrow::field("value", arrow::int32())});
   auto writer = ChunkedFileWriter::Open(
@@ -351,6 +509,28 @@ TEST_P(SegmentPublicationTest, FailedFooterIsolatesAllWritesUntilRecovery) {
   ASSERT_TRUE(rows);
   EXPECT_EQ(nullptr, rows->at("blocked"));
   EXPECT_NE(nullptr, rows->at("after"));
+}
+
+TEST_P(SegmentPublicationTest, StoreGrowthFailurePrecedesPublication) {
+  for (int i = 0; i < 2; ++i) {
+    if (i == 1) ASSERT_NO_FATAL_FAILURE(insert("second"));
+    const auto before = manifests();
+    SegmentPublicationTestPeer::fail_store_growth();
+    auto status = collection_->flush();
+    SegmentPublicationTestPeer::clear();
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, status.code());
+    EXPECT_EQ(before, manifests());
+    ASSERT_NO_FATAL_FAILURE(expect_value("value"));
+    ASSERT_TRUE(collection_->flush().ok());
+  }
+  ASSERT_NO_FATAL_FAILURE(insert("third"));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto rows = collection_->fetch({"key", "second", "third"});
+  ASSERT_TRUE(rows);
+  for (const auto &key : {"key", "second", "third"}) {
+    ASSERT_NE(nullptr, rows->at(key));
+    EXPECT_EQ(7, rows->at(key)->get<int32_t>("value"));
+  }
 }
 
 TEST_P(SegmentPublicationTest, FailedFlushCanReadAndRetry) {
@@ -458,6 +638,205 @@ TEST_P(SegmentPublicationTest, RetryFlushAdvancesReplayDocIdAfterFailedWrite) {
   EXPECT_EQ(13, fetched->at("keep")->get<int32_t>("value"));
 }
 
+TEST(ColumnTasksTest, DrainsEveryFutureAndKeepsFirstFailure) {
+  for (bool throw_first : {false, true}) {
+    std::vector<std::future<Status>> tasks;
+    for (bool fail : {throw_first, !throw_first, false}) {
+      tasks.emplace_back(std::async(std::launch::async, [fail] {
+        if (fail) throw std::bad_alloc();
+        return Status::InvalidArgument("worker error");
+      }));
+    }
+    auto status = SegmentPublicationTestPeer::drain(tasks);
+    EXPECT_EQ(throw_first ? StatusCode::RESOURCE_EXHAUSTED
+                          : StatusCode::INVALID_ARGUMENT,
+              status.code());
+    for (auto &task : tasks) EXPECT_FALSE(task.valid());
+  }
+}
+
+TEST(ColumnTasksTest, ColumnWritePreservesAllocationAndArrowFailures) {
+  auto data = std::make_shared<arrow::ChunkedArray>(
+      arrow::MakeArrayOfNull(arrow::int32(), 1).ValueOrDie());
+  std::vector<BlockMeta> blocks{{0, BlockType::SCALAR, 0, 0, 1, {"value"}}};
+  std::vector<BlockMeta> written;
+  for (bool parquet : {false, true}) {
+    auto write = [&](auto allocate) {
+      return WriteColumnInBlocks("value", data, blocks, "missing_column_parent",
+                                 0, allocate, parquet, &written);
+    };
+    auto error = write([]() -> Result<BlockID> {
+      return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED, "oom"));
+    });
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, error.code());
+    EXPECT_EQ("oom", error.message());
+    EXPECT_EQ(StatusCode::INTERNAL_ERROR,
+              write([]() -> Result<BlockID> { return 1; }).code());
+    EXPECT_TRUE(written.empty());
+    auto read = ReadBlocksAsTable(blocks, "missing_column_parent", 0, parquet);
+    EXPECT_FALSE(read.ok());
+  }
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED,
+            ColumnArrowError(arrow::Status::OutOfMemory("oom")).code());
+}
+
+TEST_P(SegmentPublicationTest, ColumnWorkersDrainBeforeRollback) {
+  ASSERT_TRUE(collection_->create_iterator());
+  ASSERT_NO_FATAL_FAILURE(insert("second"));
+  ASSERT_TRUE(collection_->create_iterator());
+  const auto before = manifests();
+  auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, false);
+  static std::atomic<int> workers;
+  static const auto caller = std::this_thread::get_id();
+  for (int failure = 0; failure < 3; ++failure) {
+    workers = 0;
+    if (failure == 0) {
+      SegmentPublicationTestPeer::on_column_reserve([](size_t) {
+        if (std::this_thread::get_id() != caller && ++workers == 1)
+          throw std::bad_alloc();
+      });
+    } else {
+      SegmentPublicationTestPeer::on_column_reserve([](size_t) {
+        if (std::this_thread::get_id() != caller) ++workers;
+      });
+      SegmentPublicationTestPeer::fail_second_launch(failure == 2);
+    }
+    auto result = collection_->add_column(extra, "value", {2});
+    SegmentPublicationTestPeer::clear();
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, result.code());
+    EXPECT_EQ(failure == 0 ? 2 : 1, workers.load());
+    EXPECT_EQ(before, manifests());
+    ASSERT_FALSE(collection_->schema()->has_field("extra"));
+    ASSERT_NO_FATAL_FAILURE(expect_no_markers());
+    ASSERT_NO_FATAL_FAILURE(expect_value("value"));
+  }
+  ASSERT_TRUE(collection_->add_column(extra, "value", {2}).ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("extra"));
+}
+
+TEST_P(SegmentPublicationTest, ColumnAllocationAfterSealKeepsOldIndex) {
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(insert("second"));
+  ASSERT_TRUE(
+      collection_
+          ->create_index("value", std::make_shared<InvertIndexParams>(true))
+          .ok());
+  ASSERT_NO_FATAL_FAILURE(insert("third"));
+  const auto before = manifests();
+  static std::atomic<int> failed;
+  failed = 0;
+  SegmentPublicationTestPeer::on_column_reserve([](size_t size) {
+    if (size == 1) {
+      ++failed;
+      throw std::bad_alloc();
+    }
+  });
+  auto status = collection_->alter_column("value", "renamed", nullptr, {2});
+  SegmentPublicationTestPeer::clear();
+  // The first segment grows for its second forward block. The newly sealed
+  // segment grows for the inverted-index checkpoint after its first block.
+  ASSERT_EQ(2, failed.load());
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, status.code());
+  EXPECT_NE(before, manifests());
+  auto recovered = VersionManager::Recovery(path_);
+  ASSERT_TRUE(recovered);
+  const auto version = (*recovered)->get_current_version();
+  ASSERT_EQ(2u, version.persisted_segment_metas().size());
+  for (const auto &meta : version.persisted_segment_metas()) {
+    EXPECT_TRUE(std::any_of(meta->persisted_blocks().begin(),
+                            meta->persisted_blocks().end(),
+                            [](const auto &block) {
+                              return block.type() == BlockType::SCALAR_INDEX &&
+                                     block.contain_column("value");
+                            }));
+  }
+  EXPECT_TRUE(version.schema().has_field("value"));
+  EXPECT_FALSE(version.schema().has_field("renamed"));
+  ASSERT_NO_FATAL_FAILURE(expect_no_markers());
+  ASSERT_NO_FATAL_FAILURE(expect_value("value"));
+  SearchQuery query;
+  query.filter_ = "value = 7";
+  query.topk_ = 3;
+  auto rows = collection_->query(query);
+  ASSERT_TRUE(rows);
+  EXPECT_EQ(3u, rows->size());
+  ASSERT_TRUE(collection_->alter_column("value", "renamed").ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("renamed"));
+}
+
+TEST_P(SegmentPublicationTest, ColumnOffsetsFailBeforePublication) {
+  ASSERT_NO_FATAL_FAILURE(index_two_fields());
+  const auto before = manifests();
+  SegmentPublicationTestPeer::fail_offsets();
+  auto status = collection_->drop_column("extra");
+  SegmentPublicationTestPeer::clear();
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, status.code());
+  EXPECT_EQ(before, manifests());
+  ASSERT_NO_FATAL_FAILURE(expect_no_markers());
+  ASSERT_NO_FATAL_FAILURE(expect_value("extra"));
+  SegmentPublicationTestPeer::fail_optional_read_state();
+  ASSERT_TRUE(collection_->drop_column("extra").ok());
+  EXPECT_EQ(0, SegmentPublicationTestPeer::remaining_);
+  SegmentPublicationTestPeer::clear();
+  ASSERT_NO_FATAL_FAILURE(expect_value("value"));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_indexed_values(1));
+}
+
+TEST_P(SegmentPublicationTest, ReopenReconcilesMixedColumnMarkers) {
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(insert("second"));
+  auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, false);
+  ASSERT_TRUE(collection_->add_column(extra, "value").ok());
+  ASSERT_TRUE(collection_->close().ok());
+  collection_.reset();
+  auto recovered = VersionManager::Recovery(path_);
+  ASSERT_TRUE(recovered);
+  const auto version = (*recovered)->get_current_version();
+  ASSERT_EQ(1u, version.persisted_segment_metas().size());
+  const auto meta = version.persisted_segment_metas().front();
+  std::vector<std::string> kept, removed;
+  for (const auto &block : meta->persisted_blocks()) {
+    if (block.type() != BlockType::SCALAR) continue;
+    const auto file = FileHelper::MakeForwardBlockPath(path_, meta->id(),
+                                                       block.id(), !GetParam());
+    kept.push_back(file);
+    removed.push_back(FileHelper::MakeForwardBlockPath(path_, meta->id(),
+                                                       block.id(), GetParam()));
+    removed.push_back(FileHelper::MakeForwardBlockPath(
+        path_, meta->id(), block.id() + 100, !GetParam()));
+    removed.push_back(
+        FileHelper::MakeInvertIndexPath(path_, meta->id(), block.id()));
+    ASSERT_TRUE(std::filesystem::create_directory(removed.back()));
+    ASSERT_TRUE(std::ofstream(FileHelper::MakeColumnStageMarkerPath(file))
+                << "stage");
+  }
+  ASSERT_GE(kept.size(), 4u);
+  for (const auto &file : removed) {
+    if (!std::filesystem::is_directory(file)) {
+      ASSERT_TRUE(std::ofstream(file) << "unpublished");
+    }
+    ASSERT_TRUE(std::ofstream(FileHelper::MakeColumnStageMarkerPath(file))
+                << "stage");
+  }
+  {
+    auto ro = Collection::Open(path_, {true, GetParam()});
+    ASSERT_TRUE(ro);
+    for (const auto &file : removed) {
+      EXPECT_TRUE(std::filesystem::exists(file));
+      EXPECT_TRUE(
+          std::filesystem::exists(FileHelper::MakeColumnStageMarkerPath(file)));
+    }
+  }
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  for (const auto &file : kept) EXPECT_TRUE(std::filesystem::exists(file));
+  for (const auto &file : removed) EXPECT_FALSE(std::filesystem::exists(file));
+  ASSERT_NO_FATAL_FAILURE(expect_no_markers());
+  ASSERT_NO_FATAL_FAILURE(expect_value("extra"));
+}
+
 TEST_P(SegmentPublicationTest, FailedColumnChangePreservesSealedBlocks) {
   ASSERT_TRUE(collection_->optimize().ok());
   auto column =
@@ -533,7 +912,8 @@ size_t CountStageMarkers(const std::string &path) {
 }
 
 void RunInterruptedAddColumn(const std::string &path, bool enable_mmap) {
-  if (ailego::PoolPayloadBudget::get_instance().init(256UL << 20) != 0) {
+  if (ailego::MemoryLimitPool::get_instance().init(kPublicationCacheBytes) !=
+      0) {
     std::_Exit(1);
   }
   auto opened = Collection::Open(path, {false, enable_mmap});
@@ -565,7 +945,8 @@ TEST_P(SegmentPublicationDeathTest,
   });
 
   if (!in_child) {
-    ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(256UL << 20));
+    ASSERT_EQ(0, ailego::MemoryLimitPool::get_instance().init(
+                     kPublicationCacheBytes));
     std::filesystem::remove_all(path);
     CollectionSchema schema("publication_interrupt");
     ASSERT_TRUE(schema
@@ -690,7 +1071,8 @@ size_t CountDirsWithSuffix(const std::string &path, const std::string &suffix) {
 }
 
 void RunInterruptedIndexedAddColumn(const std::string &path, bool enable_mmap) {
-  if (ailego::PoolPayloadBudget::get_instance().init(256UL << 20) != 0) {
+  if (ailego::MemoryLimitPool::get_instance().init(kPublicationCacheBytes) !=
+      0) {
     std::_Exit(1);
   }
   auto opened = Collection::Open(path, {false, enable_mmap});
@@ -723,7 +1105,8 @@ TEST_P(SegmentPublicationDeathTest,
 
   size_t base_rocksdb_dirs = 0;
   if (!in_child) {
-    ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(256UL << 20));
+    ASSERT_EQ(0, ailego::MemoryLimitPool::get_instance().init(
+                     kPublicationCacheBytes));
     std::filesystem::remove_all(path);
     CollectionSchema schema("publication_idx_interrupt");
     ASSERT_TRUE(schema

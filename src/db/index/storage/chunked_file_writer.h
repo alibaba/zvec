@@ -31,6 +31,10 @@ class ChunkedFileWriter {
       const std::string &file_path,
       const std::shared_ptr<arrow::Schema> &schema, FileFormat format);
 
+  static arrow::Result<Ptr> OpenWithStatus(
+      const std::string &file_path,
+      const std::shared_ptr<arrow::Schema> &schema, FileFormat format);
+
   virtual arrow::Status write(const arrow::RecordBatch &batch) = 0;
 
   virtual arrow::Status write(const arrow::Table &table) = 0;

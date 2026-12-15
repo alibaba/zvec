@@ -30,6 +30,7 @@
 #include <parquet/arrow/reader.h>
 #include <zvec/db/doc.h>
 #include <zvec/db/schema.h>
+#include <zvec/db/status.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/index/common/meta.h"
@@ -783,26 +784,25 @@ inline arrow::Result<std::shared_ptr<arrow::Table>> ReadBlocksAsTable(
         base_path, collection_id, block.id_, use_parquet);
 
     try {
-      auto file_info = fs->GetFileInfo(filepath).ValueOrDie();
-      auto file = fs->OpenInputFile(file_info.path()).ValueOrDie();
+      ARROW_ASSIGN_OR_RAISE(auto file, fs->OpenInputFile(filepath));
 
       std::shared_ptr<arrow::Table> table;
 
       if (use_parquet) {
-        std::unique_ptr<parquet::arrow::FileReader> reader;
-        reader = parquet::arrow::OpenFile(file, pool).ValueOrDie();
+        ARROW_ASSIGN_OR_RAISE(auto reader,
+                              parquet::arrow::OpenFile(file, pool));
         ARROW_RETURN_NOT_OK(reader->ReadTable(&table));
       } else {
-        auto reader =
-            arrow::ipc::RecordBatchFileReader::Open(file).ValueOrDie();
+        ARROW_ASSIGN_OR_RAISE(auto reader,
+                              arrow::ipc::RecordBatchFileReader::Open(file));
 
         std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
         for (int i = 0; i < reader->num_record_batches(); ++i) {
-          auto batch = reader->ReadRecordBatch(i).ValueOrDie();
+          ARROW_ASSIGN_OR_RAISE(auto batch, reader->ReadRecordBatch(i));
           batches.push_back(batch);
         }
 
-        table = arrow::Table::FromRecordBatches(batches).ValueOrDie();
+        ARROW_ASSIGN_OR_RAISE(table, arrow::Table::FromRecordBatches(batches));
       }
 
       if (segments.find(start_row) == segments.end()) {
@@ -817,6 +817,9 @@ inline arrow::Result<std::shared_ptr<arrow::Table>> ReadBlocksAsTable(
 
         segments[start_row][field->name()] = {field, original_chunked_array};
       }
+    } catch (const std::bad_alloc &) {
+      // The DDL entry point translates this without allocating an Arrow error.
+      throw;
     } catch (const std::exception &e) {
       return arrow::Status::IOError("Failed to read block ",
                                     std::to_string(block.id_), ": ", e.what());
@@ -905,13 +908,21 @@ inline arrow::Result<std::shared_ptr<arrow::Table>> EvaluateExpressionOnTable(
   return result_table;
 }
 
-inline arrow::Status WriteColumnInBlocks(
+inline Status ColumnArrowError(const arrow::Status &error,
+                               const char *context = "",
+                               StatusCode code = StatusCode::INTERNAL_ERROR) {
+  if (error.IsOutOfMemory()) {
+    return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
+  }
+  return {code, context + error.message()};
+}
+
+inline Status WriteColumnInBlocks(
     const std::string &column_name,
     const std::shared_ptr<arrow::ChunkedArray> &data,
     const std::vector<BlockMeta> &blocks, const std::string &base_path,
-    uint32_t segment_id,
-    std::function<arrow::Result<BlockID>()> allocate_block_id, bool use_parquet,
-    std::vector<BlockMeta> *out) {
+    uint32_t segment_id, std::function<Result<BlockID>()> allocate_block_id,
+    bool use_parquet, std::vector<BlockMeta> *out) {
   int offset = 0;
   for (const auto &block : blocks) {
     auto slice = data->Slice(offset, block.doc_count_);
@@ -919,14 +930,19 @@ inline arrow::Status WriteColumnInBlocks(
     auto physic_schema = arrow::schema({field});
     auto table = arrow::Table::Make(arrow::schema({field}), {slice});
 
-    ARROW_ASSIGN_OR_RAISE(BlockID block_id, allocate_block_id());
+    auto allocated = allocate_block_id();
+    if (!allocated) return std::move(allocated.error());
+    const BlockID block_id = *allocated;
     std::string path = FileHelper::MakeForwardBlockPath(base_path, segment_id,
                                                         block_id, use_parquet);
-    auto writer = ChunkedFileWriter::Open(
+    auto writer = ChunkedFileWriter::OpenWithStatus(
         path, physic_schema,
         use_parquet ? FileFormat::PARQUET : FileFormat::IPC);
-    ARROW_RETURN_NOT_OK(writer->write(*table));
-    ARROW_RETURN_NOT_OK(writer->close());
+    if (!writer.ok()) return ColumnArrowError(writer.status());
+    auto status = (*writer)->write(*table);
+    if (!status.ok()) return ColumnArrowError(status);
+    status = (*writer)->close();
+    if (!status.ok()) return ColumnArrowError(status);
 
     BlockMeta new_block(block_id, BlockType::SCALAR, block.min_doc_id_,
                         block.max_doc_id_, block.doc_count_, {column_name});
@@ -935,7 +951,7 @@ inline arrow::Status WriteColumnInBlocks(
 
     offset += block.doc_count_;
   }
-  return arrow::Status::OK();
+  return Status::OK();
 }
 
 inline int64_t MemorySize(const arrow::RecordBatch &batch) {

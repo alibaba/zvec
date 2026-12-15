@@ -15,6 +15,8 @@
 
 #include <functional>
 #include <memory>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -33,6 +35,60 @@ namespace zvec {
 
 namespace segment_detail {
 
+// Reserve before creating a marker or publishing a manifest. On success
+// appending one element cannot grow the vector, even at the capacity limit.
+template <typename Vector>
+Status ReserveForAppend(Vector &items,
+                        void (*before_reserve)(size_t) = nullptr) try {
+  const auto maximum = items.max_size();
+  if (items.size() >= maximum) {
+    return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
+  }
+  const auto capacity = items.capacity();
+  if (items.size() < capacity) return Status::OK();
+  if (before_reserve) before_reserve(items.size());
+  const auto next = capacity > maximum / 2 ? maximum : capacity * 2;
+  items.reserve(capacity == 0 ? 1 : next);
+  return Status::OK();
+} catch (const std::bad_alloc &) {
+  return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
+} catch (const std::length_error &) {
+  return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
+}
+
+inline uint64_t BlockKey(BlockType type, BlockID id) {
+  return (static_cast<uint64_t>(type) << 32) | id;
+}
+
+template <typename Meta>
+std::unordered_set<uint64_t> BuildBlockKeySet(const std::vector<Meta> &blocks) {
+  std::unordered_set<uint64_t> keys;
+  keys.reserve(blocks.size());
+  for (const auto &block : blocks) {
+    keys.insert(BlockKey(block.type(), block.id()));
+  }
+  return keys;
+}
+
+// Classify the whole segment before removing any files. If the lookup table
+// cannot be built, leave all markers for the next writable open.
+template <typename Meta, typename Artifact>
+bool MarkReferencedColumnArtifacts(const std::vector<Meta> &blocks,
+                                   bool enable_mmap,
+                                   std::vector<Artifact> &staged) try {
+  if (staged.empty()) return true;
+  const auto kept = BuildBlockKeySet(blocks);
+  for (auto &item : staged) {
+    const bool format_matches =
+        (item.type != BlockType::SCALAR) || (item.is_parquet == !enable_mmap);
+    item.referenced =
+        format_matches && kept.count(BlockKey(item.type, item.block_id));
+  }
+  return true;
+} catch (const std::bad_alloc &) {
+  return false;
+}
+
 // A column transaction keeps all created keys for rollback. Before publishing,
 // partition them once and mark only the old scalar artifacts being retired.
 struct ColumnBlockPlan {
@@ -42,28 +98,19 @@ struct ColumnBlockPlan {
   std::vector<Block> committed_created;
   std::vector<Block> uncommitted_created;
 
-  void reserve_created() {
-    if (created.size() == created.capacity()) {
-      created.reserve(created.empty() ? 1 : 2 * created.size());
-    }
+  Status reserve_created(void (*before_reserve)(size_t) = nullptr) {
+    return ReserveForAppend(created, before_reserve);
   }
 
   template <typename Meta, typename Mark>
   Status prepare(const std::vector<Meta> &original,
                  const std::vector<Meta> &next, Mark mark) {
-    const auto key = [](BlockType type, BlockID id) {
-      return (static_cast<uint64_t>(type) << 32) | id;
-    };
-    std::unordered_set<uint64_t> kept;
-    kept.reserve(next.size());
-    for (const auto &block : next) {
-      kept.insert(key(block.type(), block.id()));
-    }
+    const auto kept = BuildBlockKeySet(next);
     committed_created.reserve(created.size());
     uncommitted_created.reserve(created.size());
     for (const auto &[type, id] : created) {
-      auto &list =
-          kept.count(key(type, id)) ? committed_created : uncommitted_created;
+      auto &list = kept.count(BlockKey(type, id)) ? committed_created
+                                                  : uncommitted_created;
       list.emplace_back(type, id);
     }
     retired.reserve(original.size());
@@ -72,7 +119,7 @@ struct ColumnBlockPlan {
       if (type != BlockType::SCALAR && type != BlockType::SCALAR_INDEX)
         continue;
       const auto id = block.id();
-      if (kept.count(key(type, id))) continue;
+      if (kept.count(BlockKey(type, id))) continue;
       auto status = mark(type, id);
       if (!status.ok()) return status;
       retired.emplace_back(type, id);

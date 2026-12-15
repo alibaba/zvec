@@ -164,6 +164,7 @@ class SegmentImpl : public Segment,
   uint64_t doc_count_snapshot() const override;
 
   SegmentMeta::Ptr meta() const override;
+  bool vector_indexed(const std::string &column) const override;
 
   uint64_t doc_count(const IndexFilter::Ptr filter = nullptr) override;
 
@@ -421,6 +422,10 @@ class SegmentImpl : public Segment,
   Status reopen_invert_indexer(bool read_only = false);
   Status remove_invert_column(const std::string &column);
   Status sync_invert_columns();
+  template <typename Mutation>
+  Status apply_column_update(Mutation mutate);
+  Status erase_column_blocks(const std::string &column_name);
+  void prepare_column_reads();
   Result<BlockID> allocate_column_block(BlockType type);
   std::string column_artifact_path(BlockType type, BlockID block) const;
   void remove_column_stage_marker(BlockType type, BlockID block) const noexcept;
@@ -544,6 +549,8 @@ class SegmentImpl : public Segment,
   std::atomic<BlockID> block_id_allocator_{0};
 
   struct ColumnChange : segment_detail::ColumnBlockPlan {
+    // Capture the caller's test hook before dispatching to an async worker.
+    void (*before_reserve)(size_t) = before_column_reserve_;
     SegmentMeta::Ptr original;
     std::vector<std::string> target_invert_columns;
   };
@@ -806,9 +813,15 @@ SegmentMeta::Ptr SegmentImpl::meta() const {
   // dump() seals writes before the collection has published the segment.
   // Until the writing block is gone, callers need an independent snapshot.
   if (segment_meta_->has_writing_forward_block()) {
+    if (before_meta_copy_) before_meta_copy_();
     return std::make_shared<SegmentMeta>(*segment_meta_);
   }
   return segment_meta_;
+}
+
+bool SegmentImpl::vector_indexed(const std::string &column) const {
+  std::shared_lock lock(seg_mtx_);
+  return segment_meta_->vector_indexed(column);
 }
 
 void SegmentImpl::doc_id_range(uint64_t *min_id, uint64_t *max_id) const {
@@ -3946,8 +3959,8 @@ Result<Segment::Ptr> SegmentImpl::stage_column_change(
   }
   return staged;
 } catch (const std::bad_alloc &) {
-  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
-                                    "Insufficient memory to stage a segment"));
+  return tl::make_unexpected(
+      Status(StatusCode::RESOURCE_EXHAUSTED, std::string{}));
 }
 
 Result<BlockID> SegmentImpl::allocate_column_block(BlockType type) {
@@ -3965,7 +3978,9 @@ Result<BlockID> SegmentImpl::allocate_column_block(BlockType type) {
         ailego::FileHelper::IsExist(marker.c_str()) || checkpoint_tmp_exists) {
       continue;
     }
-    column_change_->reserve_created();
+    auto reserved =
+        column_change_->reserve_created(column_change_->before_reserve);
+    if (!reserved.ok()) return tl::make_unexpected(std::move(reserved));
     ailego::File marker_file;
     if (marker_file.create_exclusive(marker.c_str())) {
       static constexpr char kStageTag[] = "zvec-ddl-stage\n";
@@ -4028,6 +4043,7 @@ void SegmentImpl::remove_column_artifact(BlockType type,
 
 Status SegmentImpl::prepare_column_commit() try {
   if (!column_change_) return Status::OK();
+  prepare_column_reads();
   auto &change = *column_change_;
   auto mark = [this](BlockType type, BlockID id) {
     const auto marker =
@@ -4050,8 +4066,7 @@ Status SegmentImpl::prepare_column_commit() try {
   return change.prepare(change.original->persisted_blocks(),
                         segment_meta_->persisted_blocks(), mark);
 } catch (const std::bad_alloc &) {
-  return Status(StatusCode::RESOURCE_EXHAUSTED,
-                "Insufficient memory to prepare column commit");
+  return Status(StatusCode::RESOURCE_EXHAUSTED, std::string{});
 }
 
 void SegmentImpl::commit_column_change() noexcept {
@@ -4154,9 +4169,98 @@ Status SegmentImpl::reopen_invert_indexer(bool read_only) {
   return Status::OK();
 }
 
+void SegmentImpl::prepare_column_reads() {
+  if (before_column_reads_) before_column_reads_(false);
+  fresh_persist_block_offset();
+  publish_persisted_read_state();
+}
+
+template <typename Mutation>
+Status SegmentImpl::apply_column_update(Mutation mutate) {
+  std::unique_lock lock(seg_mtx_);
+  persisted_read_state_.reset();
+  // Staged changes are private until prepare_column_commit(). On failure
+  // discard them without trying to allocate during stack unwinding.
+  if (column_change_) return mutate();
+
+  // Direct segment callers keep using this segment even after a failed DDL.
+  // Refresh under the same lock and propagate any required offset failure.
+  Status result;
+  try {
+    result = mutate();
+  } catch (const std::bad_alloc &) {
+    result = {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
+  }
+  prepare_column_reads();
+  return result;
+}
+
+Status SegmentImpl::erase_column_blocks(const std::string &column_name) {
+  // update old block, remove column
+  std::vector<BlockMeta> &persisted_blocks = segment_meta_->persisted_blocks();
+  std::vector<int> will_del_block_idx;
+  for (size_t idx = 0; idx < persisted_blocks.size(); idx++) {
+    auto &block = persisted_blocks[idx];
+    if (block.type() == BlockType::SCALAR) {
+      if (block.contain_column(column_name)) {
+        if (block.columns_.size() > 1) {
+          block.del_column(column_name);
+        } else {
+          will_del_block_idx.push_back(idx);
+        }
+      }
+    }
+  }
+
+  // delete single block
+  std::vector<int> will_del_block_ids;
+  for (int i = static_cast<int>(will_del_block_idx.size()) - 1; i >= 0; i--) {
+    int idx = will_del_block_idx[i];
+    auto &block = persisted_blocks[idx];
+    will_del_block_ids.push_back(block.id_);
+    persisted_blocks.erase(persisted_blocks.begin() + idx);
+  }
+
+  std::vector<int> will_del_local_block_idx;
+  auto &local_blocks = get_persist_block_metas(BlockType::SCALAR);
+  for (size_t idx = 0; idx < local_blocks.size(); idx++) {
+    auto &block = local_blocks[idx];
+    if (block.contain_column(column_name)) {
+      if (block.columns_.size() == 1) {
+        will_del_local_block_idx.push_back(idx);
+      }
+    }
+  }
+
+  for (int idx = static_cast<int>(will_del_local_block_idx.size()) - 1;
+       idx >= 0; idx--) {
+    int local_idx = will_del_local_block_idx[idx];
+    persist_stores_.erase(persist_stores_.begin() + local_idx);
+  }
+
+  if (!column_change_ && !options_.enable_mmap_) {
+    zvec::ailego::MemoryLimitPool::get_instance().init(
+        GlobalConfig::Instance().memory_limit_bytes());
+  }
+
+  // delete single column store file
+  for (auto block_id : will_del_block_ids) {
+    if (column_change_) continue;
+    // delete forward store file
+    std::string filepath = FileHelper::MakeForwardBlockPath(
+        path_, id(), block_id, !options_.enable_mmap_);
+    if (!FileHelper::RemoveFile(filepath)) {
+      return Status::InternalError("remove ", filepath, " failed");
+    } else {
+      LOG_INFO("remove scalar store file: %s success", filepath.c_str());
+    }
+  }
+  return Status::OK();
+}
+
 Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
                                const std::string &expression,
-                               const AddColumnOptions & /*options*/) {
+                               const AddColumnOptions & /*options*/) try {
   if (memory_store_) {
     return Status::NotSupported(
         "Add column is not supported for segment with memory store");
@@ -4168,8 +4272,9 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
   arrow::Status status =
       ConvertCollectionSchemaToArrowFields(collection_schema_, &fields);
   if (!status.ok()) {
-    return Status::InvalidArgument(
-        "ConvertCollectionSchemaToArrowFields failed:", status.message());
+    return ColumnArrowError(status,
+                            "ConvertCollectionSchemaToArrowFields failed:",
+                            StatusCode::INVALID_ARGUMENT);
   }
   auto physic_schema = std::make_shared<arrow::Schema>(fields);
 
@@ -4182,8 +4287,8 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
   std::shared_ptr<arrow::Field> arrow_field;
   status = ConvertFieldSchemaToArrowField(column_schema.get(), &arrow_field);
   if (!status.ok()) {
-    return Status::InvalidArgument("ConvertFieldSchemaToArrowField failed:",
-                                   status.message());
+    return ColumnArrowError(status, "ConvertFieldSchemaToArrowField failed:",
+                            StatusCode::INVALID_ARGUMENT);
   }
 
   // write new column
@@ -4209,7 +4314,7 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
     arrow::Result<std::shared_ptr<arrow::Array>> result =
         arrow::MakeArrayOfNull(expected_type, total_doc_count);
     if (!result.ok()) {
-      return Status::InternalError("MakeArrayOfNull failed");
+      return ColumnArrowError(result.status(), "MakeArrayOfNull failed: ");
     }
     auto array = result.ValueOrDie();
     new_column = std::make_shared<arrow::ChunkedArray>(
@@ -4219,22 +4324,22 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
     // Parse Simple sql expression
     auto p_result = ParseToExpression(expression, physic_schema);
     if (!p_result.ok()) {
-      return Status::InvalidArgument("parse expression failed:",
-                                     p_result.status().message());
+      return ColumnArrowError(p_result.status(), "parse expression failed:",
+                              StatusCode::INVALID_ARGUMENT);
     }
     auto expr = p_result.ValueOrDie();
 
     auto result = ReadBlocksAsTable(scalar_blocks, path_, segment_meta_->id(),
                                     !options_.enable_mmap_);
     if (!result.ok()) {
-      return Status::InternalError(result.status().message());
+      return ColumnArrowError(result.status());
     }
     auto table = std::move(result).ValueOrDie();
     auto eval_result = EvaluateExpressionOnTable(table, column_schema->name(),
                                                  expr, expected_type);
     if (!eval_result.ok()) {
-      return Status::InternalError("evaluate expression failed:",
-                                   eval_result.status().message());
+      return ColumnArrowError(eval_result.status(),
+                              "evaluate expression failed:");
     }
     auto result_table = eval_result.ValueOrDie();
     if (result_table->num_columns() != 1) {
@@ -4245,20 +4350,12 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
   }
 
   std::vector<BlockMeta> new_blocks;
-  status = WriteColumnInBlocks(
+  auto written = WriteColumnInBlocks(
       column_schema->name(), new_column, filter_column_blocks, path_,
       segment_meta_->id(),
-      [this]() -> arrow::Result<BlockID> {
-        auto allocated = allocate_column_block(BlockType::SCALAR);
-        if (!allocated) {
-          return arrow::Status::IOError(allocated.error().message());
-        }
-        return *allocated;
-      },
+      [this]() { return allocate_column_block(BlockType::SCALAR); },
       !options_.enable_mmap_, &new_blocks);
-  if (!status.ok()) {
-    return Status::InternalError(status.message());
-  }
+  CHECK_RETURN_STATUS(written);
 
   std::vector<BaseForwardStore::Ptr> new_stores;
   new_stores.reserve(new_blocks.size());
@@ -4321,33 +4418,27 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
     CHECK_RETURN_STATUS(s);
   }
 
-  std::unique_lock<std::shared_mutex> lock(seg_mtx_);
-  // Release the mapped columns before files are removed. On every return,
-  // including failures, recompute block offsets from the meta and republish,
-  // so a failed DDL cannot leave the segment without a state. The guard is
-  // destroyed before the lock.
-  persisted_read_state_.reset();
-  AILEGO_DEFER([this]() {
-    fresh_persist_block_offset();
-    publish_persisted_read_state();
-  });
-  // create and append persist scalar indexer
-  for (size_t i = 0; i < new_blocks.size(); ++i) {
-    persist_stores_.push_back(std::move(new_stores[i]));
-    segment_meta_->add_persisted_block(new_blocks[i]);
-  }
-  // collection_schema append new field
-  auto s = collection_schema_->add_field(column_schema);
-  CHECK_RETURN_STATUS(s);
-  invalidate_fetch_projection();
+  return apply_column_update([&]() -> Status {
+    // create and append persist scalar indexer
+    for (size_t i = 0; i < new_blocks.size(); ++i) {
+      persist_stores_.push_back(std::move(new_stores[i]));
+      segment_meta_->add_persisted_block(new_blocks[i]);
+    }
+    // collection_schema append new field
+    auto s = collection_schema_->add_field(column_schema);
+    CHECK_RETURN_STATUS(s);
+    invalidate_fetch_projection();
 
-  return sync_invert_columns();
+    return sync_invert_columns();
+  });
+} catch (const std::bad_alloc &) {
+  return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
 }
 
 
 Status SegmentImpl::alter_column(const std::string &column_name,
                                  const FieldSchema::Ptr &new_column_schema,
-                                 const AlterColumnOptions & /*options*/) {
+                                 const AlterColumnOptions & /*options*/) try {
   if (memory_store_) {
     return Status::NotSupported(
         "Add column is not supported for segment with memory store");
@@ -4365,8 +4456,7 @@ Status SegmentImpl::alter_column(const std::string &column_name,
   auto as =
       ConvertFieldSchemaToArrowField(new_column_schema.get(), &new_arrow_field);
   if (!as.ok()) {
-    return Status::InternalError("ConvertFieldSchemaToArrowField failed: " +
-                                 as.ToString());
+    return ColumnArrowError(as, "ConvertFieldSchemaToArrowField failed: ");
   }
 
   auto &scalar_blocks = get_persist_block_metas(BlockType::SCALAR);
@@ -4385,7 +4475,7 @@ Status SegmentImpl::alter_column(const std::string &column_name,
   auto result = ReadBlocksAsTable(filter_column_blocks, path_,
                                   segment_meta_->id(), !options_.enable_mmap_);
   if (!result.ok()) {
-    return Status::InternalError(result.status().message());
+    return ColumnArrowError(result.status());
   }
   auto table = std::move(result).ValueOrDie();
 
@@ -4394,8 +4484,8 @@ Status SegmentImpl::alter_column(const std::string &column_name,
   auto eval_result = EvaluateExpressionOnTable(table, new_column_name, expr,
                                                new_arrow_field->type());
   if (!eval_result.ok()) {
-    return Status::InternalError("evaluate expression failed:",
-                                 eval_result.status().message());
+    return ColumnArrowError(eval_result.status(),
+                            "evaluate expression failed:");
   }
   auto result_table = eval_result.ValueOrDie();
   if (result_table->num_columns() != 1) {
@@ -4405,20 +4495,12 @@ Status SegmentImpl::alter_column(const std::string &column_name,
   auto new_column = result_table->column(0);
 
   std::vector<BlockMeta> new_blocks;
-  auto status = WriteColumnInBlocks(
+  auto written = WriteColumnInBlocks(
       new_column_name, new_column, filter_column_blocks, path_,
       segment_meta_->id(),
-      [this]() -> arrow::Result<BlockID> {
-        auto allocated = allocate_column_block(BlockType::SCALAR);
-        if (!allocated) {
-          return arrow::Status::IOError(allocated.error().message());
-        }
-        return *allocated;
-      },
+      [this]() { return allocate_column_block(BlockType::SCALAR); },
       !options_.enable_mmap_, &new_blocks);
-  if (!status.ok()) {
-    return Status::InternalError(status.message());
-  }
+  CHECK_RETURN_STATUS(written);
 
   std::vector<BaseForwardStore::Ptr> new_stores;
   new_stores.reserve(new_blocks.size());
@@ -4489,178 +4571,52 @@ Status SegmentImpl::alter_column(const std::string &column_name,
     CHECK_RETURN_STATUS(s);
   }
 
-  std::unique_lock<std::shared_mutex> lock(seg_mtx_);
-  // Release the mapped columns before files are removed. On every return,
-  // including failures, recompute block offsets from the meta and republish,
-  // so a failed DDL cannot leave the segment without a state. The guard is
-  // destroyed before the lock.
-  persisted_read_state_.reset();
-  AILEGO_DEFER([this]() {
-    fresh_persist_block_offset();
-    publish_persisted_read_state();
+  return apply_column_update([&]() -> Status {
+    auto removed = erase_column_blocks(column_name);
+    CHECK_RETURN_STATUS(removed);
+
+    // create and append persist scalar indexer
+    for (size_t i = 0; i < new_blocks.size(); ++i) {
+      persist_stores_.push_back(std::move(new_stores[i]));
+      segment_meta_->add_persisted_block(new_blocks[i]);
+    }
+    // collection_schema append new field
+    auto alter_status =
+        collection_schema_->alter_field(column_name, new_column_schema);
+    CHECK_RETURN_STATUS(alter_status);
+    invalidate_fetch_projection();
+
+    return sync_invert_columns();
   });
-  // update old block, remove column
-  std::vector<BlockMeta> &persisted_blocks = segment_meta_->persisted_blocks();
-  std::vector<int> will_del_block_idx;
-  for (size_t idx = 0; idx < persisted_blocks.size(); idx++) {
-    auto &block = persisted_blocks[idx];
-    if (block.type() == BlockType::SCALAR) {
-      if (block.contain_column(column_name)) {
-        if (block.columns_.size() > 1) {
-          block.del_column(column_name);
-        } else {
-          will_del_block_idx.push_back(idx);
-        }
-      }
-    }
-  }
-
-  // delete single block
-  std::vector<int> will_del_block_ids;
-  for (int i = static_cast<int>(will_del_block_idx.size()) - 1; i >= 0; i--) {
-    int idx = will_del_block_idx[i];
-    auto &block = persisted_blocks[idx];
-    will_del_block_ids.push_back(block.id_);
-    persisted_blocks.erase(persisted_blocks.begin() + idx);
-  }
-
-  std::vector<int> will_del_local_block_idx;
-  auto &local_blocks = get_persist_block_metas(BlockType::SCALAR);
-  for (size_t idx = 0; idx < local_blocks.size(); idx++) {
-    auto &block = local_blocks[idx];
-    if (block.contain_column(column_name)) {
-      if (block.columns_.size() == 1) {
-        will_del_local_block_idx.push_back(idx);
-      }
-    }
-  }
-
-  for (int idx = static_cast<int>(will_del_local_block_idx.size()) - 1;
-       idx >= 0; idx--) {
-    int local_idx = will_del_local_block_idx[idx];
-    persist_stores_.erase(persist_stores_.begin() + local_idx);
-  }
-
-  if (!column_change_ && !options_.enable_mmap_) {
-    zvec::ailego::MemoryLimitPool::get_instance().init(
-        GlobalConfig::Instance().memory_limit_bytes());
-  }
-
-  // delete single column store file
-  for (auto block_id : will_del_block_ids) {
-    if (column_change_) continue;
-    // delete forward store file
-    std::string filepath = FileHelper::MakeForwardBlockPath(
-        path_, id(), block_id, !options_.enable_mmap_);
-    if (!FileHelper::RemoveFile(filepath)) {
-      return Status::InternalError("remove ", filepath, " failed");
-    } else {
-      LOG_INFO("remove scalar store file: %s success", filepath.c_str());
-    }
-  }
-
-  // create and append persist scalar indexer
-  for (size_t i = 0; i < new_blocks.size(); ++i) {
-    persist_stores_.push_back(std::move(new_stores[i]));
-    segment_meta_->add_persisted_block(new_blocks[i]);
-  }
-  // collection_schema append new field
-  auto alter_status =
-      collection_schema_->alter_field(column_name, new_column_schema);
-  CHECK_RETURN_STATUS(alter_status);
-  invalidate_fetch_projection();
-
-  return sync_invert_columns();
+} catch (const std::bad_alloc &) {
+  return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
 }
 
-Status SegmentImpl::drop_column(const std::string &column_name) {
+Status SegmentImpl::drop_column(const std::string &column_name) try {
   if (memory_store_) {
     return Status::NotSupported(
         "Add column is not supported for segment with memory store");
   }
 
-  std::unique_lock<std::shared_mutex> lock(seg_mtx_);
-  // Release the mapped columns before files are removed. On every return,
-  // including failures, recompute block offsets from the meta and republish,
-  // so a failed DDL cannot leave the segment without a state. The guard is
-  // destroyed before the lock.
-  persisted_read_state_.reset();
-  AILEGO_DEFER([this]() {
-    fresh_persist_block_offset();
-    publish_persisted_read_state();
+  return apply_column_update([&]() -> Status {
+    auto removed = erase_column_blocks(column_name);
+    CHECK_RETURN_STATUS(removed);
+
+    auto old_field_schema = collection_schema_->get_forward_field(column_name);
+    if (old_field_schema->has_invert_index()) {
+      auto s = remove_invert_column(column_name);
+      CHECK_RETURN_STATUS(s);
+    }
+
+    // collection_schema append new field
+    auto alter_status = collection_schema_->drop_field(column_name);
+    CHECK_RETURN_STATUS(alter_status);
+    invalidate_fetch_projection();
+
+    return sync_invert_columns();
   });
-  // update old block, remove column
-  std::vector<BlockMeta> &persisted_blocks = segment_meta_->persisted_blocks();
-  std::vector<int> will_del_block_idx;
-  for (size_t idx = 0; idx < persisted_blocks.size(); idx++) {
-    auto &block = persisted_blocks[idx];
-    if (block.type() == BlockType::SCALAR) {
-      if (block.contain_column(column_name)) {
-        if (block.columns_.size() > 1) {
-          block.del_column(column_name);
-        } else {
-          will_del_block_idx.push_back(idx);
-        }
-      }
-    }
-  }
-
-  // delete single block
-  std::vector<int> will_del_block_ids;
-  for (int i = static_cast<int>(will_del_block_idx.size()) - 1; i >= 0; i--) {
-    int idx = will_del_block_idx[i];
-    auto &block = persisted_blocks[idx];
-    will_del_block_ids.push_back(block.id_);
-    persisted_blocks.erase(persisted_blocks.begin() + idx);
-  }
-
-  std::vector<int> will_del_local_block_idx;
-  auto &local_blocks = get_persist_block_metas(BlockType::SCALAR);
-  for (size_t idx = 0; idx < local_blocks.size(); idx++) {
-    auto &block = local_blocks[idx];
-    if (block.contain_column(column_name)) {
-      if (block.columns_.size() == 1) {
-        will_del_local_block_idx.push_back(idx);
-      }
-    }
-  }
-
-  for (int idx = static_cast<int>(will_del_local_block_idx.size()) - 1;
-       idx >= 0; idx--) {
-    int local_idx = will_del_local_block_idx[idx];
-    persist_stores_.erase(persist_stores_.begin() + local_idx);
-  }
-
-  if (!column_change_ && !options_.enable_mmap_) {
-    zvec::ailego::MemoryLimitPool::get_instance().init(
-        GlobalConfig::Instance().memory_limit_bytes());
-  }
-
-  // delete single column store file
-  for (auto block_id : will_del_block_ids) {
-    if (column_change_) continue;
-    // delete forward store file
-    std::string filepath = FileHelper::MakeForwardBlockPath(
-        path_, id(), block_id, !options_.enable_mmap_);
-    if (!FileHelper::RemoveFile(filepath)) {
-      return Status::InternalError("remove ", filepath, " failed");
-    } else {
-      LOG_INFO("remove scalar store file: %s success", filepath.c_str());
-    }
-  }
-
-  auto old_field_schema = collection_schema_->get_forward_field(column_name);
-  if (old_field_schema->has_invert_index()) {
-    auto s = remove_invert_column(column_name);
-    CHECK_RETURN_STATUS(s);
-  }
-
-  // collection_schema append new field
-  auto alter_status = collection_schema_->drop_field(column_name);
-  CHECK_RETURN_STATUS(alter_status);
-  invalidate_fetch_projection();
-
-  return sync_invert_columns();
+} catch (const std::bad_alloc &) {
+  return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
 }
 
 ////////////////////////////////////////////////////////////////////////////////////
@@ -4835,12 +4791,15 @@ void SegmentImpl::publish_persisted_read_state() {
   persisted_read_state_.reset();
   const ailego::ElapsedTime elapsed;
   Result<PersistedReadStatePtr> built;
-  // This runs from DDL scope guards, so it must not throw. Arrow and the
-  // standard library can still throw std::bad_alloc.
+  // Offsets are required for locked fetch. The mapped fast path is optional.
   try {
+    if (column_change_ && before_column_reads_) before_column_reads_(true);
     built = build_persisted_read_state();
+  } catch (const std::bad_alloc &) {
+    return;
   } catch (const std::exception &error) {
-    built = tl::make_unexpected(Status::InternalError(error.what()));
+    LOG_WARN("Using locked fetch for segment[%d]: %s", id(), error.what());
+    return;
   }
   if (!built.has_value()) {
     LOG_WARN(
@@ -5543,7 +5502,9 @@ Status SegmentImpl::finish_memory_components(
   PersistedBlocks<BlockMeta> next_block_metas;
   if (reopen_for_serving) {
     build_persist_block_offsets(*next_meta, next_offsets, next_block_metas);
-    persist_stores_.reserve(persist_stores_.size() + 1);
+    auto reserved = segment_detail::ReserveForAppend(persist_stores_,
+                                                     before_store_reserve_);
+    CHECK_RETURN_STATUS(reserved);
   }
 
   // Keep the live batches until both the serving reader and the manifest

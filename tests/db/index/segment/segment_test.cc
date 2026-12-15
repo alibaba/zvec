@@ -21,6 +21,7 @@
 #undef private
 #undef protected
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <thread>
@@ -68,7 +69,7 @@ TEST(ColumnBlockPlanTest, LinearMetadataVisitsAndAmortizedGrowth) {
       original.push_back({BlockType::SCALAR, i, visits});
       next.push_back({BlockType::SCALAR, i, visits});
       auto capacity = plan.created.capacity();
-      plan.reserve_created();
+      ASSERT_TRUE(plan.reserve_created().ok());
       if (capacity != plan.created.capacity()) moved += plan.created.size();
       plan.created.emplace_back(BlockType::SCALAR_INDEX, i);
     }
@@ -88,6 +89,111 @@ TEST(ColumnBlockPlanTest, LinearMetadataVisitsAndAmortizedGrowth) {
     EXPECT_LE(visits, 4 * (count + 1));
     EXPECT_LT(moved, 2 * count);
   }
+}
+
+TEST(ColumnBlockPlanTest, RecoveryClassifiesEachBlockAndMarkerOnce) {
+  struct Block {
+    BlockID number;
+    size_t &visits;
+    BlockType type() const {
+      return BlockType::SCALAR;
+    }
+    BlockID id() const {
+      ++visits;
+      return number;
+    }
+  };
+  struct CountedID {
+    BlockID number;
+    size_t &lookups;
+    operator BlockID() const {
+      ++lookups;
+      return number;
+    }
+  };
+  struct Marker {
+    BlockType type;
+    CountedID block_id;
+    bool is_parquet;
+    bool referenced{false};
+  };
+  for (bool mmap : {false, true}) {
+    for (BlockID n : {100u, 1000u, 5000u}) {
+      size_t visits = 0, lookups = 0;
+      std::vector<Block> blocks;
+      std::vector<Marker> markers;
+      for (BlockID id = 0; id < n; ++id) blocks.push_back({id, visits});
+      ASSERT_TRUE(
+          segment_detail::MarkReferencedColumnArtifacts(blocks, mmap, markers));
+      EXPECT_EQ(0u, visits);
+      for (BlockID id = 0; id < n; ++id) {
+        markers.push_back({BlockType::SCALAR, {id, lookups}, !mmap});
+        markers.push_back({BlockType::SCALAR, {id + n, lookups}, !mmap});
+        markers.push_back({BlockType::SCALAR_INDEX, {id, lookups}, false});
+        markers.push_back({BlockType::SCALAR, {id, lookups}, mmap});
+      }
+      ASSERT_TRUE(
+          segment_detail::MarkReferencedColumnArtifacts(blocks, mmap, markers));
+      EXPECT_EQ(n, visits);
+      EXPECT_EQ(3 * n, lookups);
+      for (size_t i = 0; i < markers.size(); ++i) {
+        ASSERT_EQ(i % 4 == 0, markers[i].referenced);
+      }
+    }
+  }
+  struct Failure {
+    BlockType type() const {
+      return BlockType::SCALAR;
+    }
+    BlockID id() const {
+      throw std::bad_alloc();
+    }
+  };
+  size_t lookups = 0;
+  std::vector<Marker> markers{{BlockType::SCALAR, {0, lookups}, false}};
+  EXPECT_FALSE(segment_detail::MarkReferencedColumnArtifacts(
+      std::vector<Failure>(1), true, markers));
+  EXPECT_EQ(0u, lookups);
+}
+
+TEST(ColumnBlockPlanTest, AppendCapacityAndFailureBoundaries) {
+  for (size_t count : {100u, 1000u, 5000u}) {
+    std::vector<BaseForwardStore::Ptr> stores;
+    size_t reallocations = 0, moved = 0;
+    for (size_t i = 0; i < count; ++i) {
+      const auto capacity = stores.capacity();
+      ASSERT_TRUE(segment_detail::ReserveForAppend(stores).ok());
+      ASSERT_GT(stores.capacity(), stores.size());
+      if (capacity != stores.capacity()) {
+        ++reallocations;
+        moved += i;
+      }
+      const auto prepared = stores.capacity();
+      stores.emplace_back();
+      ASSERT_EQ(prepared, stores.capacity());
+    }
+    EXPECT_LT(moved, 2 * count);
+    EXPECT_LE(reallocations,
+              1 + static_cast<size_t>(std::ceil(std::log2(count))));
+  }
+  struct SmallVector : std::vector<int> {
+    size_t max_size() const {
+      return 3;
+    }
+  } small;
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_TRUE(segment_detail::ReserveForAppend(small).ok());
+    ASSERT_GT(small.capacity(), small.size());
+    small.push_back(i);
+  }
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED,
+            segment_detail::ReserveForAppend(small).code());
+  std::vector<int> empty;
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED,
+            segment_detail::ReserveForAppend(empty, [](size_t) {
+              throw std::length_error("reserve");
+            }).code());
+  EXPECT_TRUE(empty.empty());
 }
 
 TEST_P(SegmentTest, EmptySchema) {
@@ -361,6 +467,23 @@ TEST_P(SegmentTest, ScalarColumnChangeKeepsSealedVectorIndex) {
   ASSERT_TRUE(kept);
   EXPECT_EQ(2, kept->get<int32_t>("keep"));
   EXPECT_FALSE(kept->has_value("value"));
+}
+
+TEST_P(SegmentTest, DirectColumnOffsetFailureReturnsResourceExhausted) {
+  auto segment = test::TestHelper::CreateSegmentWithDoc(
+      col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
+      options_, 0, 2);
+  ASSERT_TRUE(segment);
+  ASSERT_TRUE(segment->dump().ok());
+  segment->remove_writing_forward_block();
+  Segment::before_column_reads_ = [](bool optional) {
+    if (!optional) throw std::bad_alloc();
+  };
+  auto clear =
+      ailego::ScopeGuard::Make([] { Segment::before_column_reads_ = nullptr; });
+  auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED,
+            segment->add_column(extra, "", {}).code());
 }
 
 TEST_P(SegmentTest, FetchByGlobalDocID) {

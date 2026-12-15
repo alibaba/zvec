@@ -101,6 +101,10 @@ class Segment {
   // return an independent snapshot. Published segment metadata is shared.
   virtual SegmentMeta::Ptr meta() const = 0;
 
+  virtual bool vector_indexed(const std::string &column) const {
+    return meta()->vector_indexed(column);
+  }
+
   // Read only the bounds without copying the segment's blocks.
   virtual void doc_id_range(uint64_t *min_id, uint64_t *max_id) const = 0;
 
@@ -287,6 +291,11 @@ class Segment {
  protected:
   friend struct SegmentPublicationTestPeer;
   inline static thread_local void (*after_mkdir_)() = nullptr;
+  inline static thread_local void (*before_column_reserve_)(size_t) = nullptr;
+  inline static thread_local void (*before_column_reads_)(bool optional) =
+      nullptr;
+  inline static thread_local void (*before_store_reserve_)(size_t) = nullptr;
+  inline static thread_local void (*before_meta_copy_)() = nullptr;
 };
 
 }  // namespace zvec

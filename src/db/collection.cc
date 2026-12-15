@@ -611,36 +611,27 @@ Result<CollectionStats> CollectionImpl::stats() const {
   auto segments = get_all_segments_unsafe();
 
   CollectionStats stats;
-  auto vector_fields = schema_->vector_fields();
-  if (segments.empty()) {
-    stats.doc_count = 0;
-    for (auto &field : vector_fields) {
-      stats.index_completeness[field->name()] =
-          1;  // if no doc, completeness is 1
-    }
-    return stats;
-  }
-
-  for (auto &segment : segments) {
-    stats.doc_count += segment->doc_count(delete_store_->make_filter());
-  }
-
-  for (auto &field : vector_fields) {
-    if (stats.doc_count == 0) {
-      stats.index_completeness[field->name()] = 1;
-      continue;
-    }
-
-    uint32_t indexed_doc_count{0};
-    for (auto &segment : segments) {
-      if (segment->meta()->vector_indexed(field->name())) {
-        indexed_doc_count += segment->doc_count(delete_store_->make_filter());
+  const auto vector_fields = schema_->vector_fields();
+  std::vector<uint64_t> indexed(vector_fields.size());
+  if (!segments.empty()) {
+    const auto filter = delete_store_->make_filter();
+    for (const auto &segment : segments) {
+      const auto count = segment->doc_count(filter);
+      if (count == 0) continue;
+      stats.doc_count += count;
+      for (size_t i = 0; i < vector_fields.size(); ++i) {
+        if (segment->vector_indexed(vector_fields[i]->name())) {
+          indexed[i] += count;
+        }
       }
     }
-    stats.index_completeness[field->name()] =
-        indexed_doc_count * 1.0 / stats.doc_count;
   }
-
+  for (size_t i = 0; i < vector_fields.size(); ++i) {
+    stats.index_completeness[vector_fields[i]->name()] =
+        stats.doc_count == 0
+            ? 1.0
+            : static_cast<double>(indexed[i]) / stats.doc_count;
+  }
   return stats;
 }
 
@@ -1410,7 +1401,7 @@ Status CollectionImpl::validate(const std::string &column,
 
 Status CollectionImpl::add_column(const FieldSchema::Ptr &column_schema,
                                   const std::string &expression,
-                                  const AddColumnOptions &options) {
+                                  const AddColumnOptions &options) try {
   CHECK_COLLECTION_READONLY_RETURN_STATUS;
 
   std::lock_guard maintenance_lock(maintenance_mtx_);
@@ -1443,9 +1434,11 @@ Status CollectionImpl::add_column(const FieldSchema::Ptr &column_schema,
   s = (*staged)->add_column(field_copy, expression, options.concurrency_);
   CHECK_RETURN_STATUS(s);
   return commit_column_segments(new_schema, std::move(*staged));
+} catch (const std::bad_alloc &) {
+  return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
 }
 
-Status CollectionImpl::drop_column(const std::string &column_name) {
+Status CollectionImpl::drop_column(const std::string &column_name) try {
   CHECK_COLLECTION_READONLY_RETURN_STATUS;
 
   std::lock_guard maintenance_lock(maintenance_mtx_);
@@ -1477,12 +1470,14 @@ Status CollectionImpl::drop_column(const std::string &column_name) {
   s = (*staged)->drop_column(column_name);
   CHECK_RETURN_STATUS(s);
   return commit_column_segments(new_schema, std::move(*staged));
+} catch (const std::bad_alloc &) {
+  return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
 }
 
 Status CollectionImpl::alter_column(const std::string &column_name,
                                     const std::string &rename,
                                     const FieldSchema::Ptr &new_column_schema,
-                                    const AlterColumnOptions &options) {
+                                    const AlterColumnOptions &options) try {
   CHECK_COLLECTION_READONLY_RETURN_STATUS;
 
   std::lock_guard maintenance_lock(maintenance_mtx_);
@@ -1522,6 +1517,8 @@ Status CollectionImpl::alter_column(const std::string &column_name,
   s = (*staged)->alter_column(column_name, field_copy, options.concurrency_);
   CHECK_RETURN_STATUS(s);
   return commit_column_segments(new_schema, std::move(*staged));
+} catch (const std::bad_alloc &) {
+  return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
 }
 
 Result<WriteResults> CollectionImpl::insert(std::vector<Doc> &docs) {
@@ -1641,8 +1638,7 @@ Result<SegmentManager::Ptr> CollectionImpl::stage_column_segments(
   return staged;
 } catch (const std::bad_alloc &) {
   return tl::make_unexpected(
-      Status(StatusCode::RESOURCE_EXHAUSTED,
-             "Insufficient memory to stage column changes"));
+      Status(StatusCode::RESOURCE_EXHAUSTED, std::string{}));
 }
 
 Status CollectionImpl::commit_column_segments(
@@ -1665,8 +1661,7 @@ Status CollectionImpl::commit_column_segments(
   for (const auto &segment : replacements) Segment::CommitColumnChange(segment);
   return Status::OK();
 } catch (const std::bad_alloc &) {
-  return Status(StatusCode::RESOURCE_EXHAUSTED,
-                "Insufficient memory to publish column changes");
+  return Status(StatusCode::RESOURCE_EXHAUSTED, std::string{});
 }
 
 Status CollectionImpl::commit_schema_change_with_new_writing_segment(
@@ -2681,6 +2676,7 @@ void CollectionImpl::cleanup_orphan_column_artifacts(const Version &version) {
     BlockID block_id;
     bool is_dir;
     bool is_parquet;
+    bool referenced{false};
   };
 
   const std::string marker_suffix(FileHelper::kColumnStageMarkerSuffix);
@@ -2752,19 +2748,16 @@ void CollectionImpl::cleanup_orphan_column_artifacts(const Version &version) {
       continue;
     }
 
-    const auto &blocks = meta->persisted_blocks();
+    if (!segment_detail::MarkReferencedColumnArtifacts(
+            meta->persisted_blocks(), version.enable_mmap(), staged)) {
+      LOG_WARN("Insufficient memory for DDL cleanup in segment %u", meta->id());
+      continue;
+    }
     for (const auto &item : staged) {
       const auto marker_path =
           ailego::FileHelper::PathJoin(seg_dir, item.marker_name);
       const auto artifact_path =
           ailego::FileHelper::PathJoin(seg_dir, item.artifact_name);
-      const bool format_matches = (item.type != BlockType::SCALAR) ||
-                                  (item.is_parquet == !version.enable_mmap());
-      const bool referenced =
-          format_matches &&
-          std::any_of(blocks.begin(), blocks.end(), [&](const auto &block) {
-            return block.type() == item.type && block.id() == item.block_id;
-          });
       const auto checkpoint_tmp = artifact_path + ".tmp";
       if (item.type == BlockType::SCALAR_INDEX &&
           ailego::FileHelper::IsExist(checkpoint_tmp.c_str())) {
@@ -2784,7 +2777,7 @@ void CollectionImpl::cleanup_orphan_column_artifacts(const Version &version) {
       const bool checkpoint_tmp_exists =
           item.type == BlockType::SCALAR_INDEX &&
           ailego::FileHelper::IsExist(checkpoint_tmp.c_str());
-      if (referenced) {
+      if (item.referenced) {
         if (!checkpoint_tmp_exists && !FileHelper::RemoveFile(marker_path)) {
           LOG_WARN("Recovery failed to remove committed DDL marker: path=%s",
                    marker_path.c_str());
