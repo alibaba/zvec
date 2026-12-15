@@ -2627,13 +2627,13 @@ void FlatStreamerEntity::sync_segment_first_ids(size_t from_segment) {
   std::lock_guard<std::mutex> seg_lock(segments_mutex_);
   if (segments_.size() <= 1 || from_segment >= segments_.size()) return;
   const size_t start = std::max<size_t>(from_segment, 1);
-  uint64_t next_pos =
-      segment_first_id_[start] + segments_[start]->data_size() /
-                                     linear_block_size() * block_vector_count();
+  uint64_t next_pos = segment_first_id_[start] + segments_[start]->data_size() /
+                                                     linear_block_size() *
+                                                     block_vector_count();
   for (size_t i = start + 1; i < segments_.size(); ++i) {
     segment_first_id_[i] = next_pos;
-    next_pos += segments_[i]->data_size() / linear_block_size() *
-                block_vector_count();
+    next_pos +=
+        segments_[i]->data_size() / linear_block_size() * block_vector_count();
   }
 }
 
@@ -2673,8 +2673,8 @@ int FlatStreamerEntity::alloc_block(const BlockLocation &next,
   size_t cursor_segment_id = is_valid_block(next) ? next.segment_id : 1;
   IndexStorage::Segment::Pointer segment;
   size_t segment_id = 0;
-  int ret = find_or_alloc_block_segment(&cursor_segment_id, &segment,
-                                        &segment_id);
+  int ret =
+      find_or_alloc_block_segment(&cursor_segment_id, &segment, &segment_id);
   if (ailego_unlikely(ret != 0)) {
     return ret;
   }
@@ -2799,9 +2799,11 @@ void FlatStreamerEntity::publish_key_locked(uint64_t key,
   }
 }
 
-int FlatStreamerEntity::write_unpublished_holes(
-    IndexStorage::Segment &segment, uint32_t block_index, uint32_t first_slot,
-    uint32_t hole_count, size_t vec_size) const {
+int FlatStreamerEntity::write_unpublished_holes(IndexStorage::Segment &segment,
+                                                uint32_t block_index,
+                                                uint32_t first_slot,
+                                                uint32_t hole_count,
+                                                size_t vec_size) const {
   if (!use_external_vector_ && vec_size > 0) {
     for (uint32_t i = 0; i < hole_count; ++i) {
       const int status = WriteZeroVector(
@@ -2935,9 +2937,9 @@ int FlatStreamerEntity::add_vector_with_id(uint32_t id, const void *query,
     if (is_valid_block(old_head)) {
       old_head_segment = get_segment(old_head.segment_id);
       if (!old_head_segment) return IndexError_ReadData;
-      status = FetchFlatHeader(
-          old_head_segment, get_block_header_offset(old_head.block_index),
-          old_head_header);
+      status = FetchFlatHeader(old_head_segment,
+                               get_block_header_offset(old_head.block_index),
+                               old_head_header);
       if (status != 0) return status;
       if (old_head_header.vector_count > block_rows) {
         return IndexError_InvalidFormat;
@@ -2950,18 +2952,17 @@ int FlatStreamerEntity::add_vector_with_id(uint32_t id, const void *query,
     if (needed_rows <= old_head_free_slots) {
       const uint32_t hole_count = static_cast<uint32_t>(needed_rows - 1);
       if (hole_count > 0) {
-        status = write_unpublished_holes(*old_head_segment,
-                                         old_head.block_index,
-                                         old_head_header.vector_count,
-                                         hole_count, size);
+        status = write_unpublished_holes(
+            *old_head_segment, old_head.block_index,
+            old_head_header.vector_count, hole_count, size);
         if (status != 0) return status;
       }
       const uint32_t target_slot = old_head_header.vector_count + hole_count;
       BlockHeader next_header = old_head_header;
       next_header.vector_count = static_cast<uint16_t>(target_slot + 1);
-      status = write_target_and_header(*old_head_segment, old_head.block_index,
-                                       target_slot, id, query, size,
-                                       next_header);
+      status =
+          write_target_and_header(*old_head_segment, old_head.block_index,
+                                  target_slot, id, query, size, next_header);
       if (status != 0) return status;
       if (publish_key) {
         std::unique_lock<ailego::SharedMutex> key_lock(key_info_map_lock_);

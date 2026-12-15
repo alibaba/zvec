@@ -81,8 +81,7 @@ class FlatStreamerEntity {
                      uint32_t *scan_count, IndexDocumentHeap *heap,
                      IndexContext::Stats *context_stats,
                      FlatSearchScratch *scratch = nullptr,
-                     size_t batch_size = 0,
-                     bool track_positions = false) const;
+                     size_t batch_size = 0, bool track_positions = false) const;
 
   //! Search the requested primary keys.
   virtual int search_by_p_keys(const void *query,
