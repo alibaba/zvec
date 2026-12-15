@@ -208,11 +208,10 @@ class VersionManager {
   Status publish(Version version);
   // Only standalone segment callers may install a missing/different writer.
   // The snapshot callback runs under mtx_ after validating the entire base.
-  Status flush_writing_segment(
-      const WritingSegmentDelta &delta,
-      const std::function<Status()> &snapshot = {},
-      bool allow_writing_segment_replace = false,
-      const SegmentMeta *fallback_base = nullptr);
+  Status flush_writing_segment(const WritingSegmentDelta &delta,
+                               const std::function<Status()> &snapshot = {},
+                               bool allow_writing_segment_replace = false,
+                               const SegmentMeta *fallback_base = nullptr);
 
   bool enable_mmap() const {
     std::lock_guard lock(mtx_);

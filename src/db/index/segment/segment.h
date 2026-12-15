@@ -258,6 +258,8 @@ class Segment {
   // ---- Persistence and lifecycle -----------------------------------------
   virtual Status flush() = 0;
   static Status FlushForClose(const Ptr &segment);
+  // Only for a failed open, before the writer is visible to other threads.
+  static void SuppressCloseFlush(const Ptr &segment) noexcept;
 
   virtual Status dump() = 0;
 
@@ -294,6 +296,7 @@ class Segment {
  protected:
   friend struct SegmentPublicationTestPeer;
   inline static thread_local void (*after_mkdir_)() = nullptr;
+  inline static thread_local void (*after_wal_replay_)() = nullptr;
   inline static thread_local void (*before_column_reserve_)(size_t) = nullptr;
   inline static thread_local void (*before_column_reads_)(bool optional) =
       nullptr;

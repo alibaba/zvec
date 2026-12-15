@@ -76,6 +76,11 @@ enum class WriteMode : uint8_t {
 
 Collection::~Collection() = default;
 
+namespace collection_detail {
+// Inject one failure after create/recovery, without affecting other threads.
+thread_local void (*before_sql_engine)() = nullptr;
+}  // namespace collection_detail
+
 namespace {
 // Own the new directory even if preparing a snapshot or version throws.
 class PendingWriter {
@@ -214,6 +219,7 @@ class CollectionImpl : public Collection {
   Status close_internal();
   Status close_locked();
   Status close_unsafe();
+  void release_resources() noexcept;
 
   Status flush_unsafe();
 
@@ -349,6 +355,9 @@ class CollectionImpl : public Collection {
  private:
   std::string path_;
 
+  // A published manifest may already exist while open is still fallible.
+  // This flag governs destructor flushing only, never directory ownership.
+  bool initialized_{false};
   bool destroyed_{false};
 
   // Atomic because path() is the one accessor that reads it without holding
@@ -414,23 +423,27 @@ class CollectionImpl : public Collection {
 
 Result<Collection::Ptr> Collection::CreateAndOpen(
     const std::string &path, const CollectionSchema &schema,
-    const CollectionOptions &options) {
+    const CollectionOptions &options) try {
   auto collection = std::make_shared<CollectionImpl>(path, schema);
 
   auto s = collection->open(options);
   CHECK_RETURN_STATUS_EXPECTED(s);
 
   return collection;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(ResourceExhausted());
 }
 
 Result<Collection::Ptr> Collection::Open(const std::string &path,
-                                         const CollectionOptions &options) {
+                                         const CollectionOptions &options) try {
   auto collection = std::make_shared<CollectionImpl>(path);
 
   auto s = collection->open(options);
   CHECK_RETURN_STATUS_EXPECTED(s);
 
   return collection;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(ResourceExhausted());
 }
 
 CollectionImpl::CollectionImpl(const std::string &path,
@@ -453,12 +466,22 @@ void CollectionImpl::prepare_schema() {
 CollectionImpl::CollectionImpl(const std::string &path) : path_(path) {}
 
 CollectionImpl::~CollectionImpl() {
-  if (!destroyed_ && !closed_) {
-    close_internal();
+  if (destroyed_ || closed_) return;
+  if (!initialized_) {
+    Segment::SuppressCloseFlush(writing_segment_);
+    release_resources();
+    return;
+  }
+  try {
+    (void)close_internal();
+  } catch (...) {
+    // Never retry publication during unwinding. Release the file lock last.
+    Segment::SuppressCloseFlush(writing_segment_);
+    release_resources();
   }
 }
 
-Status CollectionImpl::open(const CollectionOptions &options) {
+Status CollectionImpl::open(const CollectionOptions &options) try {
   options_ = options;
 
   if (schema_ != nullptr && options_.read_only_) {
@@ -475,14 +498,21 @@ Status CollectionImpl::open(const CollectionOptions &options) {
     s = create();
   }
 
-  if (s.ok() && options_.read_only_) {
+  if (!s.ok()) return s;
+
+  if (options_.read_only_) {
     prepare_query_internal_ids();
   }
 
+  if (collection_detail::before_sql_engine) {
+    collection_detail::before_sql_engine();
+  }
   auto profiler = std::make_shared<Profiler>();
   sql_engine_ = sqlengine::SQLEngine::create(profiler);
-
-  return s;
+  initialized_ = true;
+  return Status::OK();
+} catch (const std::bad_alloc &) {
+  return ResourceExhausted();
 }
 
 Status CollectionImpl::close() {
@@ -526,31 +556,24 @@ Status CollectionImpl::close_locked() {
 }
 
 Status CollectionImpl::close_unsafe() {
-  Status result = Status::OK();
-
-  // flush
-  if (!options_.read_only_) {
-    auto s = writing_segment_
-                 ? Segment::FlushForClose(writing_segment_)
-                 : Status::InternalError("Closing collection has no writer");
-    if (!s.ok()) {
-      result = s;
-    }
+  auto release = ailego::ScopeGuard::Make([this] { release_resources(); });
+  if (options_.read_only_) return Status::OK();
+  if (!writing_segment_) {
+    return Status::InternalError("Closing collection has no writer");
   }
+  return Segment::FlushForClose(writing_segment_);
+}
 
+void CollectionImpl::release_resources() noexcept {
+  sql_engine_.reset();
   query_internal_ids_fields_.clear();
   read_only_segments_.clear();
-
-  // always release resources regardless of flush outcome
   writing_segment_.reset();
   segment_manager_.reset();
   version_manager_.reset();
   id_map_.reset();
   delete_store_.reset();
-
   lock_file_.close();
-
-  return result;
 }
 
 Status CollectionImpl::destroy() {
@@ -709,9 +732,15 @@ Status CollectionImpl::create_index(const std::string &column_name,
   }
 
   auto old_writing_segment = writing_segment_;
-  Version old_version = version_manager_->get_current_version();
-  Version new_version = old_version;
-  auto writing_min_doc_id = old_writing_segment->meta()->min_doc_id();
+  std::optional<Version> snapshot;
+  try {
+    snapshot.emplace(version_manager_->get_current_version());
+  } catch (const std::bad_alloc &) {
+    return ResourceExhausted();
+  }
+  auto &new_version = *snapshot;
+  uint64_t writing_min_doc_id, ignored;
+  old_writing_segment->doc_id_range(&writing_min_doc_id, &ignored);
 
   // DDL tasks only run on persisted segments. Non-empty writing segment has
   // already been switched to a persisted segment above.
@@ -885,9 +914,15 @@ Status CollectionImpl::drop_index(const std::string &column_name) {
   }
 
   auto old_writing_segment = writing_segment_;
-  Version old_version = version_manager_->get_current_version();
-  Version new_version = old_version;
-  auto writing_min_doc_id = old_writing_segment->meta()->min_doc_id();
+  std::optional<Version> snapshot;
+  try {
+    snapshot.emplace(version_manager_->get_current_version());
+  } catch (const std::bad_alloc &) {
+    return ResourceExhausted();
+  }
+  auto &new_version = *snapshot;
+  uint64_t writing_min_doc_id, ignored;
+  old_writing_segment->doc_id_range(&writing_min_doc_id, &ignored);
 
   auto persist_segments = get_all_persist_segments();
 
@@ -1663,8 +1698,10 @@ Status CollectionImpl::commit_column_segments(
     CHECK_RETURN_STATUS(prepared);
   }
   const auto old_writer = writing_segment_;
+  uint64_t writing_min_doc_id, ignored;
+  old_writer->doc_id_range(&writing_min_doc_id, &ignored);
   auto committed = commit_schema_change_with_new_writing_segment(
-      schema, old_writer, &next_version, old_writer->meta()->min_doc_id());
+      schema, old_writer, &next_version, writing_min_doc_id);
   CHECK_RETURN_STATUS(committed);
   segment_manager_ = std::move(staged);
   for (const auto &segment : replacements) Segment::CommitColumnChange(segment);
@@ -2842,6 +2879,7 @@ Status CollectionImpl::create() {
   s = init_writing_segment();
   CHECK_RETURN_STATUS(s);
   PendingWriter pending(writing_segment_);
+  segment_manager_ = std::make_shared<SegmentManager>();
 
   // init version
   Version version;
@@ -2859,7 +2897,6 @@ Status CollectionImpl::create() {
   pending.published();
 
   segment_id_allocator_.store(1);
-  segment_manager_ = std::make_unique<SegmentManager>();
 
   return Status::OK();
 }

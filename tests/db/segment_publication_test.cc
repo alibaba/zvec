@@ -29,7 +29,38 @@
 #include "db/index/storage/store_helper.h"
 
 namespace zvec {
+namespace collection_detail {
+extern thread_local void (*before_sql_engine)();
+}
+
 struct SegmentPublicationTestPeer {
+  static void fail_open(bool after_replay) {
+    hits_ = saves_ = 0;
+    auto fail = +[] {
+      ++hits_;
+      throw std::bad_alloc();
+    };
+    if (after_replay) {
+      Segment::after_wal_replay_ = fail;
+    } else {
+      collection_detail::before_sql_engine = fail;
+    }
+    VersionManager::before_save_ = [](const Version &) { ++saves_; };
+  }
+
+  static void fail_snapshot(bool version) {
+    hits_ = 0;
+    auto fail = +[] {
+      ++hits_;
+      throw std::bad_alloc();
+    };
+    if (version) {
+      VersionManager::before_snapshot_copy_ = fail;
+    } else {
+      Segment::before_meta_copy_ = fail;
+    }
+  }
+
   static void fail_footer(int attempts) {
     remaining_ = attempts;
     ChunkedFileWriter::before_close_ = [](arrow::io::FileOutputStream &file) {
@@ -137,6 +168,8 @@ struct SegmentPublicationTestPeer {
   }
 
   static void clear() {
+    collection_detail::before_sql_engine = nullptr;
+    Segment::after_wal_replay_ = nullptr;
     segment_detail::cleanup_fault = nullptr;
     SegmentMeta::before_block_growth_ = nullptr;
     VersionManager::before_snapshot_copy_ = nullptr;
@@ -156,6 +189,7 @@ struct SegmentPublicationTestPeer {
 
   inline static thread_local const Version *expected_version_ = nullptr;
   inline static thread_local int hits_ = 0;
+  inline static thread_local int saves_ = 0;
   inline static thread_local int remaining_ = 0;
   inline static thread_local size_t copies_ = 0;
   inline static thread_local size_t identity_rows_ = 0;
@@ -505,6 +539,153 @@ TEST_P(SegmentPublicationTest, FailedWriterCloseKeepsItsFirstError) {
   ASSERT_FALSE(first.ok());
   SegmentPublicationTestPeer::clear();
   EXPECT_EQ(first.ToString(), writer->close().ToString());
+}
+
+TEST_P(SegmentPublicationTest, FailedOpenNeverPublishesReplayedWal) {
+  using Peer = SegmentPublicationTestPeer;
+  auto manager = VersionManager::Recovery(path_);
+  ASSERT_TRUE(manager);
+  auto writer = (*manager)->get_current_version().writing_segment_meta();
+  const auto wal = FileHelper::MakeWalPath(
+      path_, writer->id(), writer->writing_forward_block()->id());
+  const auto before = manifests();
+  Peer::fail_footer(1);
+  ASSERT_FALSE(collection_->close().ok());
+  collection_.reset();
+  Peer::clear();
+  auto read_wal = [&] {
+    std::ifstream file(wal, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(file), {});
+  };
+  const auto records = read_wal();
+  ASSERT_FALSE(records.empty());
+  for (bool after_replay : {true, false}) {
+    Peer::fail_open(after_replay);
+    auto failed = Collection::Open(path_, {false, GetParam()});
+    Peer::clear();
+    ASSERT_FALSE(failed);
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, failed.error().code());
+    EXPECT_EQ(1, Peer::hits_);
+    EXPECT_EQ(0, Peer::saves_);
+    EXPECT_EQ(before, manifests());
+    EXPECT_EQ(records, read_wal());
+  }
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("value"));
+  ASSERT_TRUE(collection_->close().ok());
+  EXPECT_FALSE(std::filesystem::exists(wal));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("value"));
+}
+
+TEST_P(SegmentPublicationTest, InitialPublicationOwnsTheWriterAfterOpenFailure) {
+  using Peer = SegmentPublicationTestPeer;
+  CollectionSchema schema("publication");
+  ASSERT_TRUE(schema.add_field(std::make_shared<FieldSchema>(
+      "value", DataType::INT32, false)).ok());
+
+  // Use separate new collections under the fixture's private test directory.
+  for (bool published : {false, true}) {
+    const auto path = path_ + (published ? "/published" : "/unpublished");
+    if (published) {
+      Peer::fail_open(false);
+    } else {
+      Peer::fail_snapshot(false);
+    }
+    auto created = Collection::CreateAndOpen(path, schema, {false, GetParam()});
+    Peer::clear();
+    ASSERT_FALSE(created);
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, created.error().code());
+    EXPECT_EQ(1, Peer::hits_);
+    EXPECT_EQ(published, std::filesystem::exists(
+                             FileHelper::MakeSegmentPath(path, 0)));
+    if (!published) {
+      EXPECT_FALSE(VersionManager::Recovery(path));
+      continue;
+    }
+    ASSERT_EQ(1, Peer::saves_);
+    auto opened = Collection::Open(path, {false, GetParam()});
+    ASSERT_TRUE(opened);
+    ASSERT_TRUE((*opened)->close().ok());
+  }
+}
+
+TEST_P(SegmentPublicationTest, SnapshotFailuresStopBeforeSqlOrIndexPublication) {
+  using Peer = SegmentPublicationTestPeer;
+  ASSERT_TRUE(collection_->create_iterator());
+  ASSERT_TRUE(collection_->close().ok());
+  collection_.reset();
+  const auto before = manifests();
+  static thread_local int sql_attempts;
+  sql_attempts = 0;
+  collection_detail::before_sql_engine = [] { ++sql_attempts; };
+  Peer::fail_snapshot(true);
+  auto failed = Collection::Open(path_, {false, GetParam()});
+  Peer::clear();
+  ASSERT_FALSE(failed);
+  EXPECT_EQ(1, Peer::hits_);
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, failed.error().code());
+  EXPECT_EQ(0, sql_attempts);
+  EXPECT_EQ(before, manifests());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  auto params = std::make_shared<InvertIndexParams>(true);
+  for (bool drop : {false, true}) {
+    auto change = [&] {
+      return drop ? collection_->drop_index("value")
+                  : collection_->create_index("value", params);
+    };
+    const auto original = manifests();
+    Peer::fail_snapshot(true);
+    auto status = change();
+    Peer::clear();
+    EXPECT_EQ(1, Peer::hits_);
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, status.code());
+    EXPECT_EQ(original, manifests());
+    ASSERT_NO_FATAL_FAILURE(expect_value("value"));
+    Peer::count_meta_copies();
+    status = change();
+    Peer::clear();
+    ASSERT_TRUE(status.ok()) << status.message();
+    // Only the new writer needs a snapshot for the next manifest.
+    EXPECT_EQ(1, Peer::copies_);
+  }
+  Peer::count_meta_copies();
+  auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, false);
+  auto added = collection_->add_column(extra, "value");
+  Peer::clear();
+  ASSERT_TRUE(added.ok()) << added.message();
+  EXPECT_EQ(1, Peer::copies_);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("extra"));
+}
+
+TEST_P(SegmentPublicationTest, SortReadsKeysOnlyForMultipleSegments) {
+  using Peer = SegmentPublicationTestPeer;
+  SegmentManager manager;
+  auto recovered = VersionManager::Recovery(path_);
+  ASSERT_TRUE(recovered);
+  const auto version = (*recovered)->get_current_version();
+  auto deletes = std::make_shared<DeleteStore>("publication");
+  // Mutable test segments expose each meta() call via the snapshot counter.
+  for (size_t n = 0; n <= 8; ++n) {
+    if (n) {
+      auto added = Segment::CreateAndOpen(
+          path_, version.schema(), 100 + n, 1000 - n, nullptr, deletes,
+          *recovered, SegmentOptions{false, GetParam()},
+          Segment::WriterMode::Standalone);
+      ASSERT_TRUE(added);
+      ASSERT_TRUE(manager.add_segment(*added).ok());
+    }
+    Peer::count_meta_copies();
+    const auto ordered = manager.get_segments();
+    Peer::clear();
+    ASSERT_EQ(n, ordered.size());
+    EXPECT_EQ(n < 2 ? 0 : n, Peer::copies_);
+    for (size_t i = 0; i < n; ++i) {
+      EXPECT_EQ(100 + n - i, ordered[i]->id());
+    }
+  }
 }
 
 TEST_P(SegmentPublicationTest, FailedFooterOnClosePreservesWal) {

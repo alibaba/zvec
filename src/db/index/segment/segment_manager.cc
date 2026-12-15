@@ -39,7 +39,8 @@ Status SegmentManager::add_segment(Segment::Ptr segment) {
 
 Result<SegmentManager::PreparedSegmentAdd> SegmentManager::prepare_add(
     const Segment::Ptr &segment) try {
-  if (!segment) return tl::make_unexpected(Status::InvalidArgument("Null segment"));
+  if (!segment)
+    return tl::make_unexpected(Status::InvalidArgument("Null segment"));
   const auto id = segment->id();
   if (before_prepare_) before_prepare_();
   std::unique_lock lock(mutex_);
@@ -117,6 +118,8 @@ std::vector<Segment::Ptr> SegmentManager::get_segments() const {
   std::vector<std::pair<uint64_t, Segment::Ptr>> ordered;
   {
     std::shared_lock lock(mutex_);
+    if (segments_map_.empty()) return {};
+    if (segments_map_.size() == 1) return {segments_map_.begin()->second};
     ordered.reserve(segments_map_.size());
     for (const auto &entry : segments_map_) {
       ordered.emplace_back(0, entry.second);

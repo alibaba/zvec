@@ -114,7 +114,8 @@ Status BlockIndexAppendPlan::prepare(PersistedBlocks<BlockMeta> &metas,
     }
   }
   // Complete all rehashes before saving any rollback iterators.
-  for (auto type : {BlockType::VECTOR_INDEX, BlockType::VECTOR_INDEX_QUANTIZE}) {
+  for (auto type :
+       {BlockType::VECTOR_INDEX, BlockType::VECTOR_INDEX_QUANTIZE}) {
     const auto i = static_cast<size_t>(type);
     auto reserve = [&](auto &map) {
       size_t missing = 0;
@@ -187,7 +188,8 @@ VectorAppendPlan::~VectorAppendPlan() {
 }
 
 Status VectorAppendPlan::prepare(Readers &raw, Writers &writers, Readers &quant,
-                                 Writers &quant_writers, void (*before_insert)(),
+                                 Writers &quant_writers,
+                                 void (*before_insert)(),
                                  void (*before_reserve)(size_t)) try {
   if (writers.size() > kMaxVectorFieldSize ||
       quant_writers.size() > kMaxVectorFieldSize) {
@@ -200,7 +202,8 @@ Status VectorAppendPlan::prepare(Readers &raw, Writers &writers, Readers &quant,
     }
     // Finish rehashing before retaining any iterator into this map.
     if (missing) {
-      if (missing > target.max_size() - target.size()) return ResourceExhausted();
+      if (missing > target.max_size() - target.size())
+        return ResourceExhausted();
       target.reserve(target.size() + missing);
     }
     for (auto &[name, writer] : source) {

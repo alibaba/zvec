@@ -297,6 +297,9 @@ class SegmentImpl : public Segment,
 
   Status flush() override;
   Status flush_for_close();
+  void suppress_close_flush() noexcept {
+    close_flush_attempted_ = true;
+  }
 
   Status destroy() override;
 
@@ -347,9 +350,9 @@ class SegmentImpl : public Segment,
   Status load_scalar_index_blocks(bool create = false);
   Status load_vector_index_blocks();
   Status init_memory_components();
-  Status finish_memory_components(
-      const WritingSegmentDelta &delta, bool reopen_for_serving,
-      const std::function<Status()> &publish);
+  Status finish_memory_components(const WritingSegmentDelta &delta,
+                                  bool reopen_for_serving,
+                                  const std::function<Status()> &publish);
 
   template <typename T>
   using PersistedBlocks = segment_detail::PersistedBlocks<T>;
@@ -689,9 +692,12 @@ Status SegmentImpl::Open(const SegmentOptions &options) {
     }
     block_id_allocator_ = max_block_id + 1;
 
-    // recover writing block
+    // Replay may install a WAL before the required offsets are ready. A
+    // partially opened writer must never publish from its destructor.
+    close_flush_attempted_ = true;
     s = recover();
     CHECK_RETURN_STATUS(s);
+    if (wal_file_ && after_wal_replay_) after_wal_replay_();
   } else {
     // Update block_id_allocator_
     BlockID max_block_id{0};
@@ -713,6 +719,7 @@ Status SegmentImpl::Open(const SegmentOptions &options) {
     has_identity_doc_ids_ = check_identity_doc_ids();
   }
 
+  close_flush_attempted_ = false;
   return Status::OK();
 }
 
@@ -2720,7 +2727,7 @@ Status SegmentImpl::flush_unsafe(bool reopen_for_serving) try {
       retired_delete_path =
           FileHelper::MakeFilePath(path_, FileID::DELETE_FILE, suffix);
       pending_path = FileHelper::MakeFilePath(path_, FileID::DELETE_FILE,
-                                               *delta.delete_snapshot_suffix);
+                                              *delta.delete_snapshot_suffix);
       return delete_store_->snapshot(pending_path);
     };
     const bool standalone = writer_mode_ == WriterMode::Standalone;
@@ -4033,9 +4040,9 @@ void SegmentImpl::remove_column_stage_marker(BlockType type,
 
 void SegmentImpl::remove_column_artifact(BlockType type,
                                          BlockID block) const noexcept try {
-  if (!segment_detail::CleanupColumnArtifact(
-          column_artifact_path(type, block), type == BlockType::SCALAR_INDEX,
-          false)) {
+  if (!segment_detail::CleanupColumnArtifact(column_artifact_path(type, block),
+                                             type == BlockType::SCALAR_INDEX,
+                                             false)) {
     LOG_WARN("Deferred cleanup of column block %u in segment %u", block, id());
   }
 } catch (...) {
@@ -5467,9 +5474,9 @@ Status SegmentImpl::finish_memory_components(
     auto reserved = segment_detail::ReserveForAppend(persist_stores_,
                                                      before_store_reserve_);
     CHECK_RETURN_STATUS(reserved);
-    auto prepared = vectors.prepare(vector_indexers_, memory_vector_indexers_,
-                                    quant_vector_indexers_,
-                                    quant_memory_vector_indexers_);
+    auto prepared =
+        vectors.prepare(vector_indexers_, memory_vector_indexers_,
+                        quant_vector_indexers_, quant_memory_vector_indexers_);
     CHECK_RETURN_STATUS(prepared);
   }
 
@@ -5553,6 +5560,10 @@ Result<Segment::Ptr> Segment::CreateAndOpen(
   return segment;
 } catch (const std::bad_alloc &) {
   return tl::make_unexpected(ResourceExhausted());
+}
+
+void Segment::SuppressCloseFlush(const Ptr &segment) noexcept {
+  if (segment) static_cast<SegmentImpl &>(*segment).suppress_close_flush();
 }
 
 Status Segment::FlushForClose(const Ptr &segment) {

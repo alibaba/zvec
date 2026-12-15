@@ -44,13 +44,14 @@ template <typename T>
 using ColumnLists = std::unordered_map<std::string, std::vector<T>>;
 
 template <typename T>
-using PersistedBlocks = std::array<
-    std::variant<std::vector<T>, ColumnLists<T>>,
-    static_cast<size_t>(BlockType::VECTOR_INDEX_QUANTIZE) + 1>;
+using PersistedBlocks =
+    std::array<std::variant<std::vector<T>, ColumnLists<T>>,
+               static_cast<size_t>(BlockType::VECTOR_INDEX_QUANTIZE) + 1>;
 
 template <typename T>
 void InitPersistBlockContainers(PersistedBlocks<T> &blocks) {
-  for (auto type : {BlockType::VECTOR_INDEX, BlockType::VECTOR_INDEX_QUANTIZE}) {
+  for (auto type :
+       {BlockType::VECTOR_INDEX, BlockType::VECTOR_INDEX_QUANTIZE}) {
     blocks[static_cast<size_t>(type)].template emplace<ColumnLists<T>>();
   }
 }
@@ -65,7 +66,8 @@ class BlockIndexAppendPlan {
   BlockIndexAppendPlan &operator=(const BlockIndexAppendPlan &) = delete;
   ~BlockIndexAppendPlan();
 
-  Status prepare(PersistedBlocks<BlockMeta> &metas, PersistedBlocks<int> &offsets,
+  Status prepare(PersistedBlocks<BlockMeta> &metas,
+                 PersistedBlocks<int> &offsets,
                  const std::vector<BlockMeta> &blocks,
                  void (*before_reserve)(size_t) = nullptr);
   void commit() noexcept;
