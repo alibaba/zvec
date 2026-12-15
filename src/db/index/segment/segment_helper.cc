@@ -323,6 +323,7 @@ Status SegmentHelper::ReduceScalar(
     BlockMeta meta;
     meta.set_id(invert_block_id);
     meta.set_type(BlockType::SCALAR_INDEX);
+    meta.set_columns(invert_field_names);
 
     output_block_metas->push_back(meta);
   }

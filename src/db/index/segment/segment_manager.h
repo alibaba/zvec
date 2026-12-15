@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
 #include <vector>
@@ -34,6 +35,17 @@ class SegmentManager {
 
   Status add_segment(Segment::Ptr segment);
 
+  // Hold the map lock from snapshot to swap. All segment work is prepared
+  // before this point so neither publication nor commit needs a segment lock.
+  struct PreparedSegments {
+    std::unique_lock<std::shared_mutex> lock;
+    std::unordered_map<SegmentID, Segment::Ptr> next;
+  };
+
+  Result<PreparedSegments> prepare_update(const std::vector<Segment::Ptr> &add,
+                                          const std::vector<SegmentID> &remove);
+  void commit_update(PreparedSegments &&prepared) noexcept;
+
   Status remove_segment(SegmentID segment_id);
 
   Status destroy_segment(SegmentID segment_id);
@@ -52,6 +64,9 @@ class SegmentManager {
   Status drop_column(const std::string &column_name);
 
  private:
+  friend struct SegmentPublicationTestPeer;
+  inline static thread_local void (*before_prepare_)() = nullptr;
+
   // protects segments_map_ against concurrent readers (e.g. queries
   // collecting segments) while segments are added/removed by writes,
   // optimize or DDL operations

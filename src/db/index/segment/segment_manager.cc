@@ -33,6 +33,34 @@ Status SegmentManager::add_segment(Segment::Ptr segment) {
   return Status::OK();
 }
 
+Result<SegmentManager::PreparedSegments> SegmentManager::prepare_update(
+    const std::vector<Segment::Ptr> &add,
+    const std::vector<SegmentID> &remove) try {
+  if (before_prepare_) before_prepare_();
+  PreparedSegments prepared{std::unique_lock(mutex_), segments_map_};
+  for (auto id : remove) {
+    if (!prepared.next.erase(id)) {
+      return tl::make_unexpected(Status::NotFound("Segment not found: ", id));
+    }
+  }
+  for (const auto &segment : add) {
+    if (!segment || !prepared.next.emplace(segment->id(), segment).second) {
+      return tl::make_unexpected(
+          Status::InvalidArgument("Invalid new segment"));
+    }
+  }
+  return prepared;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(
+      Status(StatusCode::RESOURCE_EXHAUSTED, "Cannot prepare segment table"));
+}
+
+void SegmentManager::commit_update(PreparedSegments &&prepared) noexcept {
+  // Release the lock before the caller drops the old map's last references.
+  auto lock = std::move(prepared.lock);
+  segments_map_.swap(prepared.next);
+}
+
 Status SegmentManager::remove_segment(SegmentID segment_id) {
   std::unique_lock<std::shared_mutex> lock(mutex_);
   auto iter = segments_map_.find(segment_id);
@@ -59,17 +87,23 @@ Status SegmentManager::destroy_segment(SegmentID segment_id) {
 }
 
 std::vector<Segment::Ptr> SegmentManager::get_segments() const {
-  std::vector<Segment::Ptr> segments;
+  std::vector<std::pair<uint64_t, Segment::Ptr>> ordered;
   {
-    std::shared_lock<std::shared_mutex> lock(mutex_);
-    for (auto &pair : segments_map_) {
-      segments.push_back(pair.second);
+    std::shared_lock lock(mutex_);
+    ordered.reserve(segments_map_.size());
+    for (const auto &entry : segments_map_) {
+      ordered.emplace_back(0, entry.second);
     }
   }
-  std::sort(segments.begin(), segments.end(),
-            [](Segment::Ptr a, Segment::Ptr b) {
-              return a->meta()->min_doc_id() < b->meta()->min_doc_id();
-            });
+  // meta() takes the segment lock. Drop the manager lock before reading it.
+  for (auto &[min_id, segment] : ordered) {
+    min_id = segment->meta()->min_doc_id();
+  }
+  std::sort(ordered.begin(), ordered.end(),
+            [](const auto &a, const auto &b) { return a.first < b.first; });
+  std::vector<Segment::Ptr> segments;
+  segments.reserve(ordered.size());
+  for (auto &entry : ordered) segments.push_back(std::move(entry.second));
   return segments;
 }
 

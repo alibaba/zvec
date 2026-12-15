@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "db/common/rocksdb_context.h"
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <filesystem>
@@ -82,6 +83,38 @@ struct RecordingLogger : public ailego::Logger {
 };
 
 }  // namespace
+
+TEST_F(RocksdbContextTest, DeniedHardLinksCopyCheckpointButIoErrorsFail) {
+  static thread_local int link_error;
+  static thread_local int calls;
+  RocksdbContext db;
+  db.env_ = rocksdb_detail::NewCheckpointEnv([](const char *, const char *) {
+    ++calls;
+    return link_error;
+  });
+  ASSERT_TRUE(db.create(path("source")).ok());
+  ASSERT_TRUE(db.db_->Put(rocksdb::WriteOptions{}, "key", "value").ok());
+  ASSERT_TRUE(db.flush().ok());
+  for (int error : {EACCES, EPERM, EXDEV, ENOTSUP, EIO, ENOSPC}) {
+    calls = 0;
+    link_error = error;
+    auto checkpoint = path("copy_" + std::to_string(error));
+    auto status = db.create_checkpoint(checkpoint);
+    ASSERT_GT(calls, 0);
+    if (error == EIO || error == ENOSPC) {
+      EXPECT_FALSE(status.ok());
+      continue;
+    }
+    ASSERT_TRUE(status.ok()) << status.message();
+    RocksdbContext copy;
+    ASSERT_TRUE(copy.open(checkpoint, true).ok());
+    std::string value;
+    ASSERT_TRUE(copy.db_->Get(rocksdb::ReadOptions{}, "key", &value).ok());
+    EXPECT_EQ("value", value);
+    ASSERT_TRUE(copy.close().ok());
+  }
+  ASSERT_TRUE(db.close().ok());
+}
 
 TEST_F(RocksdbContextTest, CreateWritesOptionsFileOnce) {
   RocksdbContext empty;

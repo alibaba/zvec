@@ -38,12 +38,57 @@
 #include "db/index/common/delete_store.h"
 #include "db/index/common/id_map.h"
 #include "db/index/common/version_manager.h"
+#include "db/index/segment/segment_helper.h"
 #include "db/index/storage/wal/wal_file.h"
 #include "utils/utils.h"
 #include "zvec/db/options.h"
 #include "segment_test_fixture.h"
 
 using namespace zvec;
+
+TEST(ColumnBlockPlanTest, LinearMetadataVisitsAndAmortizedGrowth) {
+  struct CountedBlock {
+    BlockType kind;
+    BlockID number;
+    size_t &visits;
+    BlockType type() const {
+      ++visits;
+      return kind;
+    }
+    BlockID id() const {
+      ++visits;
+      return number;
+    }
+  };
+  for (BlockID count : {100u, 1000u, 5000u}) {
+    size_t visits = 0, moved = 0, marked = 0;
+    segment_detail::ColumnBlockPlan plan;
+    std::vector<CountedBlock> original, next;
+    for (BlockID i = 0; i < count; ++i) {
+      original.push_back({BlockType::SCALAR, i, visits});
+      next.push_back({BlockType::SCALAR, i, visits});
+      auto capacity = plan.created.capacity();
+      plan.reserve_created();
+      if (capacity != plan.created.capacity()) moved += plan.created.size();
+      plan.created.emplace_back(BlockType::SCALAR_INDEX, i);
+    }
+    original.push_back({BlockType::SCALAR_INDEX, count, visits});
+    next.push_back({BlockType::SCALAR_INDEX, 0, visits});
+    auto status = plan.prepare(original, next, [&](BlockType type, BlockID id) {
+      ++marked;
+      EXPECT_EQ(BlockType::SCALAR_INDEX, type);
+      EXPECT_EQ(count, id);
+      return Status::OK();
+    });
+    ASSERT_TRUE(status.ok());
+    EXPECT_EQ(1u, marked);
+    EXPECT_EQ(1u, plan.retired.size());
+    EXPECT_EQ(1u, plan.committed_created.size());
+    EXPECT_EQ(count - 1, plan.uncommitted_created.size());
+    EXPECT_LE(visits, 4 * (count + 1));
+    EXPECT_LT(moved, 2 * count);
+  }
+}
 
 TEST_P(SegmentTest, EmptySchema) {
   auto segment = test::TestHelper::CreateSegmentWithDoc(
@@ -288,14 +333,17 @@ TEST_P(SegmentTest, ScalarColumnChangeKeepsSealedVectorIndex) {
   };
 
   ASSERT_NO_FATAL_FAILURE(expect_nearest(captured));
+  CollectionSchema target(schema);
+  ASSERT_TRUE(target.drop_field("value").ok());
   for (const bool publish : {false, true}) {
-    auto prepared = Segment::StageColumnChange(source);
+    auto prepared = Segment::StageColumnChange(source, target);
     ASSERT_TRUE(prepared.has_value()) << prepared.error().message();
     auto staged = std::move(*prepared);
     ASSERT_EQ(indexers, staged->get_vector_indexer("vec"));
     auto dropped = staged->drop_column("value");
     ASSERT_TRUE(dropped.ok()) << dropped.message();
     if (publish) {
+      ASSERT_TRUE(Segment::PrepareColumnCommit(staged).ok());
       Segment::CommitColumnChange(staged);
       source = std::move(staged);
     } else {
@@ -2658,7 +2706,8 @@ TEST_P(SegmentTest, BufferedDirectDocFetchPreservesConcurrentReads) {
   check();
   ASSERT_TRUE(segment->dump().ok());
   size_t scalar_blocks = 0;
-  for (const auto &block : segment->meta()->persisted_blocks()) {
+  auto snapshot = segment->meta();
+  for (const auto &block : snapshot->persisted_blocks()) {
     if (block.type() == BlockType::SCALAR) ++scalar_blocks;
   }
   ASSERT_GT(scalar_blocks, 1u);

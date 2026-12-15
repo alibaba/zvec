@@ -17,6 +17,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
 #include <roaring.hh>
 #include <arrow/record_batch.h>
@@ -31,6 +32,54 @@
 namespace zvec {
 
 namespace segment_detail {
+
+// A column transaction keeps all created keys for rollback. Before publishing,
+// partition them once and mark only the old scalar artifacts being retired.
+struct ColumnBlockPlan {
+  using Block = std::pair<BlockType, BlockID>;
+  std::vector<Block> created;
+  std::vector<Block> retired;
+  std::vector<Block> committed_created;
+  std::vector<Block> uncommitted_created;
+
+  void reserve_created() {
+    if (created.size() == created.capacity()) {
+      created.reserve(created.empty() ? 1 : 2 * created.size());
+    }
+  }
+
+  template <typename Meta, typename Mark>
+  Status prepare(const std::vector<Meta> &original,
+                 const std::vector<Meta> &next, Mark mark) {
+    const auto key = [](BlockType type, BlockID id) {
+      return (static_cast<uint64_t>(type) << 32) | id;
+    };
+    std::unordered_set<uint64_t> kept;
+    kept.reserve(next.size());
+    for (const auto &block : next) {
+      kept.insert(key(block.type(), block.id()));
+    }
+    committed_created.reserve(created.size());
+    uncommitted_created.reserve(created.size());
+    for (const auto &[type, id] : created) {
+      auto &list =
+          kept.count(key(type, id)) ? committed_created : uncommitted_created;
+      list.emplace_back(type, id);
+    }
+    retired.reserve(original.size());
+    for (const auto &block : original) {
+      const auto type = block.type();
+      if (type != BlockType::SCALAR && type != BlockType::SCALAR_INDEX)
+        continue;
+      const auto id = block.id();
+      if (kept.count(key(type, id))) continue;
+      auto status = mark(type, id);
+      if (!status.ok()) return status;
+      retired.emplace_back(type, id);
+    }
+    return Status::OK();
+  }
+};
 
 // Configurable Flat storage is a conversion from a dense FP32 field. Other
 // field types keep the native Flat storage behavior they had before this

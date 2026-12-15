@@ -74,6 +74,33 @@ enum class WriteMode : uint8_t {
 
 Collection::~Collection() = default;
 
+namespace {
+// Own the new directory even if preparing a snapshot or version throws.
+class PendingWriter {
+ public:
+  explicit PendingWriter(const Segment::Ptr &segment) noexcept
+      : segment_(segment) {}
+  PendingWriter(const PendingWriter &) = delete;
+  PendingWriter &operator=(const PendingWriter &) = delete;
+
+  ~PendingWriter() noexcept {
+    if (!segment_) return;
+    try {
+      (void)segment_->destroy();
+    } catch (...) {
+      // Keep the original failure. Destruction retries directory cleanup.
+    }
+  }
+
+  void published() noexcept {
+    segment_.reset();
+  }
+
+ private:
+  Segment::Ptr segment_;
+};
+}  // namespace
+
 class CollectionImpl : public Collection {
   friend class Collection;
 
@@ -213,7 +240,8 @@ class CollectionImpl : public Collection {
   Status switch_to_new_segment_for_writing(
       const CollectionSchema::Ptr &schema = nullptr);
 
-  Result<SegmentManager::Ptr> stage_column_segments() const;
+  Result<SegmentManager::Ptr> stage_column_segments(
+      const CollectionSchema &target) const;
   Status commit_column_segments(const CollectionSchema::Ptr &schema,
                                 SegmentManager::Ptr staged);
 
@@ -959,7 +987,7 @@ std::vector<SegmentTask::Ptr> CollectionImpl::build_drop_scalar_index_task(
   return tasks;
 }
 
-Status CollectionImpl::optimize(const OptimizeOptions &options) {
+Status CollectionImpl::optimize(const OptimizeOptions &options) try {
   CHECK_COLLECTION_READONLY_RETURN_STATUS;
 
   // Serialize against other maintenance operations for the whole optimize.
@@ -1003,6 +1031,7 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
   // manifest publication succeeds, so failures never accumulate orphan dirs.
   std::vector<Segment::Ptr> opened_segments;
   std::vector<std::string> moved_dirs;
+  moved_dirs.reserve(tasks.size());
   bool published = false;
   auto cleanup_unpublished = [&]() {
     opened_segments.clear();
@@ -1011,7 +1040,7 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     }
     moved_dirs.clear();
     for (const auto &task : tasks) {
-      auto task_info = task->task_info();
+      const auto &task_info = task->task_info();
       if (std::holds_alternative<CompactTask>(task_info)) {
         const auto &compact_task = std::get<CompactTask>(task_info);
         auto tmp_segment_path = FileHelper::MakeTempSegmentPath(
@@ -1054,12 +1083,12 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
   // End of phase 2 (still lock-free): move built tmp segments to their
   // final paths and open them before the manifest is persisted, so a
   // failure aborts cleanly without a version/disk mismatch.
-  for (auto &task : tasks) {
-    auto task_info = task->task_info();
+  for (const auto &task : tasks) {
+    const auto &task_info = task->task_info();
     if (!std::holds_alternative<CompactTask>(task_info)) {
       continue;
     }
-    auto compact_task = std::get<CompactTask>(task_info);
+    const auto &compact_task = std::get<CompactTask>(task_info);
     if (!compact_task.output_segment_meta_) {
       continue;
     }
@@ -1072,7 +1101,7 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     if (!FileHelper::MoveDirectory(tmp_segment_path, new_segment_path)) {
       return Status::InternalError("move segment directory failed");
     }
-    moved_dirs.push_back(new_segment_path);
+    moved_dirs.push_back(std::move(new_segment_path));
     compact_task.output_segment_meta_->set_id(new_segment_id);
 
     auto new_segment =
@@ -1085,89 +1114,72 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) {
     opened_segments.push_back(new_segment.value());
   }
 
-  // Phase 3: short exclusive commit. No readers can be using the old
-  // indexers — they all hold the shared schema lock — so in-place
-  // reload_vector_index() is safe.
+  // Prepare complete replacement generations while writes are excluded.
+  // A writer may have switched segments during compaction, so start with
+  // the current version and manager, not the phase-one snapshot.
+  std::vector<Segment::Ptr> retired_segments;
+  std::vector<VectorColumnIndexer::Ptr> retired_indexers;
   {
-    // No iterator wait: phase 1 rejects open iterators and create_iterator
-    // is rejected while optimize holds maintenance_mtx_, so the count is
-    // zero here.
     std::unique_lock schema_lock(schema_handle_mtx_);
     std::lock_guard write_lock(write_mtx_);
-
-    Version new_version = version_manager_->get_current_version();
-
-    for (auto &task : tasks) {
-      auto task_info = task->task_info();
-
-      if (std::holds_alternative<CompactTask>(task_info)) {
-        auto compact_task = std::get<CompactTask>(task_info);
-
-        if (compact_task.output_segment_meta_) {
+    auto new_version = version_manager_->get_current_version();
+    std::vector<SegmentID> remove;
+    for (const auto &task : tasks) {
+      const auto &info = task->task_info();
+      if (const auto *compact = std::get_if<CompactTask>(&info)) {
+        if (compact->output_segment_meta_) {
           s = new_version.add_persisted_segment_meta(
-              compact_task.output_segment_meta_);
+              compact->output_segment_meta_);
           CHECK_RETURN_STATUS(s);
           new_version.set_next_segment_id(segment_id_allocator_.load());
         }
-
-        for (auto input_segment : compact_task.input_segments_) {
-          s = new_version.remove_persisted_segment_meta(input_segment->id());
+        for (const auto &input : compact->input_segments_) {
+          s = new_version.remove_persisted_segment_meta(input->id());
           CHECK_RETURN_STATUS(s);
+          remove.push_back(input->id());
+          retired_segments.push_back(input);
         }
-      } else if (std::holds_alternative<CreateVectorIndexTask>(task_info)) {
-        auto create_index_task = std::get<CreateVectorIndexTask>(task_info);
+      } else if (const auto *build =
+                     std::get_if<CreateVectorIndexTask>(&info)) {
+        if (build->output_vector_indexers_.empty() &&
+            build->output_quant_vector_indexers_.empty()) {
+          continue;
+        }
         s = new_version.update_persisted_segment_meta(
-            create_index_task.output_segment_meta_);
+            build->output_segment_meta_);
         CHECK_RETURN_STATUS(s);
+        remove.push_back(build->input_segment_->id());
+        opened_segments.push_back(
+            Segment::PrepareVectorReload(*build, *schema_, retired_indexers));
       }
     }
 
+    auto prepared = segment_manager_->prepare_update(opened_segments, remove);
+    if (!prepared) return prepared.error();
     s = version_manager_->publish(std::move(new_version));
     CHECK_RETURN_STATUS(s);
     published = true;
-
-    // publish new segments, retire compacted inputs and reload rebuilt
-    // vector indexes
-    size_t opened_index = 0;
-    for (auto &task : tasks) {
-      auto task_info = task->task_info();
-
-      if (std::holds_alternative<CompactTask>(task_info)) {
-        auto compact_task = std::get<CompactTask>(task_info);
-
-        if (compact_task.output_segment_meta_) {
-          if (opened_index >= opened_segments.size()) {
-            return Status::InternalError("opened_segments index out of bounds");
-          }
-          s = segment_manager_->add_segment(opened_segments[opened_index++]);
-          CHECK_RETURN_STATUS(s);
-        }
-
-        for (auto input_segment : compact_task.input_segments_) {
-          s = segment_manager_->destroy_segment(input_segment->id());
-          CHECK_RETURN_STATUS(s);
-        }
-      } else if (std::holds_alternative<CreateVectorIndexTask>(task_info)) {
-        auto create_index_task = std::get<CreateVectorIndexTask>(task_info);
-
-        s = create_index_task.input_segment_->reload_vector_index(
-            *schema_, create_index_task.output_segment_meta_,
-            create_index_task.output_vector_indexers_,
-            create_index_task.output_quant_vector_indexers_);
-        CHECK_RETURN_STATUS(s);
-      }
-    }
+    segment_manager_->commit_update(std::move(*prepared));
   }
 
-  // segment_manager_->destroy_segment() / Segment::destroy() closes the retired
-  // segments while the task still hold the shared_ptr of them. Clear to drop
-  // the compaction snapshots after releasing the write_mtx so the segment
-  // destructors perform recursive directory cleanup without blocking readers
-  // and writers.
-  tasks.clear();
-  persist_segments.clear();
-
+  // Only compacted inputs own obsolete directories. Vector replacements
+  // share their segment directory and all unchanged files with the source.
+  const auto retire = [](const auto &resource) noexcept {
+    try {
+      auto status = resource->destroy();
+      if (!status.ok()) {
+        LOG_WARN("Failed to retire compacted resource: %s",
+                 status.message().c_str());
+      }
+    } catch (...) {
+      // The published generation is already serving queries.
+    }
+  };
+  for (const auto &segment : retired_segments) retire(segment);
+  for (const auto &indexer : retired_indexers) retire(indexer);
   return Status::OK();
+} catch (const std::bad_alloc &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED, "Cannot prepare compaction");
 }
 
 std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
@@ -1426,7 +1438,7 @@ Status CollectionImpl::add_column(const FieldSchema::Ptr &column_schema,
     CHECK_RETURN_STATUS(s);
   }
 
-  auto staged = stage_column_segments();
+  auto staged = stage_column_segments(*new_schema);
   if (!staged) return staged.error();
   s = (*staged)->add_column(field_copy, expression, options.concurrency_);
   CHECK_RETURN_STATUS(s);
@@ -1460,7 +1472,7 @@ Status CollectionImpl::drop_column(const std::string &column_name) {
     CHECK_RETURN_STATUS(s);
   }
 
-  auto staged = stage_column_segments();
+  auto staged = stage_column_segments(*new_schema);
   if (!staged) return staged.error();
   s = (*staged)->drop_column(column_name);
   CHECK_RETURN_STATUS(s);
@@ -1505,7 +1517,7 @@ Status CollectionImpl::alter_column(const std::string &column_name,
     CHECK_RETURN_STATUS(s);
   }
 
-  auto staged = stage_column_segments();
+  auto staged = stage_column_segments(*new_schema);
   if (!staged) return staged.error();
   s = (*staged)->alter_column(column_name, field_copy, options.concurrency_);
   CHECK_RETURN_STATUS(s);
@@ -1617,10 +1629,11 @@ bool CollectionImpl::need_switch_to_new_segment() const {
          writing_segment_->doc_count() >= schema_->max_doc_count_per_segment();
 }
 
-Result<SegmentManager::Ptr> CollectionImpl::stage_column_segments() const try {
+Result<SegmentManager::Ptr> CollectionImpl::stage_column_segments(
+    const CollectionSchema &target) const try {
   auto staged = std::make_shared<SegmentManager>();
   for (const auto &segment : get_all_persist_segments()) {
-    auto replacement = Segment::StageColumnChange(segment);
+    auto replacement = Segment::StageColumnChange(segment, target);
     if (!replacement) return tl::make_unexpected(replacement.error());
     const auto added = staged->add_segment(std::move(*replacement));
     CHECK_RETURN_STATUS_EXPECTED(added);
@@ -1659,7 +1672,7 @@ Status CollectionImpl::commit_column_segments(
 Status CollectionImpl::commit_schema_change_with_new_writing_segment(
     const CollectionSchema::Ptr &new_schema,
     const Segment::Ptr &old_writing_segment, Version *new_version,
-    uint64_t writing_min_doc_id) {
+    uint64_t writing_min_doc_id) try {
   if (new_version == nullptr) {
     return Status::InvalidArgument("new_version is null");
   }
@@ -1672,14 +1685,13 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
   if (!new_writing_segment) {
     return new_writing_segment.error();
   }
+  PendingWriter pending(*new_writing_segment);
   new_version->reset_writing_segment_meta(new_writing_segment.value()->meta());
   new_version->set_next_segment_id(segment_id_allocator_.load());
 
   auto s = version_manager_->publish(std::move(*new_version));
-  if (!s.ok()) {
-    new_writing_segment.value()->destroy();
-    return s;
-  }
+  CHECK_RETURN_STATUS(s);
+  pending.published();
 
   schema_ = new_schema;
   writing_segment_ = new_writing_segment.value();
@@ -1688,35 +1700,34 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
     if (!s.ok()) {
       LOG_WARN("Failed to retire old writing segment: %s", s.message().c_str());
     }
-  } catch (const std::bad_alloc &) {
+  } catch (...) {
     // An already-published schema change must survive cleanup failure.
   }
 
   return Status::OK();
+} catch (const std::bad_alloc &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED,
+                "Cannot prepare the new writing segment");
 }
 
 Status CollectionImpl::switch_to_new_segment_for_writing(
-    const CollectionSchema::Ptr &schema) {
+    const CollectionSchema::Ptr &schema) try {
   if (writing_segment_->doc_count() == 0 && writing_segment_->writable()) {
     return writing_segment_->flush();
   }
 
   // Create the replacement segment before sealing writing_segment_ so a
   // creation failure never leaves writing_segment_ sealed.
+  uint64_t min_id, max_id;
+  writing_segment_->doc_id_range(&min_id, &max_id);
   auto new_segment = Segment::CreateAndOpen(
       path_, schema == nullptr ? *schema_ : *schema, allocate_segment_id(),
-      writing_segment_->meta()->max_doc_id() + 1, id_map_, delete_store_,
-      version_manager_,
+      max_id + 1, id_map_, delete_store_, version_manager_,
       SegmentOptions{false, options_.enable_mmap_, options_.max_buffer_size_});
   if (!new_segment) {
     return new_segment.error();
   }
-  bool published = false;
-  auto cleanup_new_segment = ailego::ScopeGuard::Make([&]() {
-    if (!published) {
-      new_segment.value()->destroy();
-    }
-  });
+  PendingWriter pending(*new_segment);
 
   if (!writing_segment_->sealed()) {
     auto s = writing_segment_->dump();
@@ -1724,8 +1735,7 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
   }
 
   Version version = version_manager_->get_current_version();
-  auto persisted_meta =
-      std::make_shared<SegmentMeta>(*writing_segment_->meta());
+  auto persisted_meta = writing_segment_->meta();
   persisted_meta->remove_writing_forward_block();
   auto s = version.add_persisted_segment_meta(persisted_meta);
   CHECK_RETURN_STATUS(s);
@@ -1733,16 +1743,20 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
   version.reset_writing_segment_meta(new_segment.value()->meta());
   version.set_next_segment_id(segment_id_allocator_.load());
 
+  auto sealed = Segment::PrepareSealed(writing_segment_, *persisted_meta);
+  auto prepared = segment_manager_->prepare_update({sealed}, {});
+  if (!prepared) return prepared.error();
   s = version_manager_->publish(std::move(version));
   CHECK_RETURN_STATUS(s);
-  published = true;
+  pending.published();
 
-  writing_segment_->remove_writing_forward_block();
-  s = segment_manager_->add_segment(writing_segment_);
-  CHECK_RETURN_STATUS(s);
-  writing_segment_ = new_segment.value();
+  segment_manager_->commit_update(std::move(*prepared));
+  writing_segment_.swap(*new_segment);
 
   return Status::OK();
+} catch (const std::bad_alloc &) {
+  return Status(StatusCode::RESOURCE_EXHAUSTED,
+                "Cannot prepare segment switch");
 }
 
 Result<WriteResults> CollectionImpl::delete_(
@@ -2845,6 +2859,7 @@ Status CollectionImpl::create() {
   // create segment
   s = init_writing_segment();
   CHECK_RETURN_STATUS(s);
+  PendingWriter pending(writing_segment_);
 
   // init version
   Version version;
@@ -2858,6 +2873,7 @@ Status CollectionImpl::create() {
   version_manager_->apply(version);
   s = version_manager_->flush();
   CHECK_RETURN_STATUS(s);
+  pending.published();
 
   segment_id_allocator_.store(1);
   segment_manager_ = std::make_unique<SegmentManager>();

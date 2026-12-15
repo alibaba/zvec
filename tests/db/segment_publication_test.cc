@@ -2,21 +2,54 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <set>
 #include <string>
+#include <thread>
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/collection.h>
-#include "../ailego/buffer/pool_payload_budget.h"
 #include "db/common/file_helper.h"
 #include "db/index/common/version_manager.h"
 #include "db/index/segment/segment_helper.h"
+#include "db/index/segment/segment_manager.h"
+#include "db/index/storage/chunked_file_writer.h"
+#include "../ailego/buffer/pool_payload_budget.h"
 
 namespace zvec {
+struct SegmentPublicationTestPeer {
+  static void fail_footer(int attempts) {
+    remaining_ = attempts;
+    ChunkedFileWriter::before_close_ = [](arrow::io::FileOutputStream &file) {
+      if (remaining_ > 0) {
+        --remaining_;
+        EXPECT_TRUE(file.Close().ok());
+      }
+    };
+  }
+
+  static void fail_segment_creation() {
+    Segment::after_mkdir_ = [] { throw std::bad_alloc(); };
+  }
+
+  static void fail_table_allocation() {
+    SegmentManager::before_prepare_ = [] { throw std::bad_alloc(); };
+  }
+
+  static void clear() {
+    Segment::after_mkdir_ = nullptr;
+    SegmentManager::before_prepare_ = nullptr;
+    ChunkedFileWriter::before_close_ = nullptr;
+  }
+
+  inline static thread_local int remaining_ = 0;
+};
+
 namespace {
 
 class SegmentPublicationTest : public testing::TestWithParam<bool> {
@@ -45,6 +78,7 @@ class SegmentPublicationTest : public testing::TestWithParam<bool> {
   }
 
   void TearDown() override {
+    SegmentPublicationTestPeer::clear();
     collection_.reset();
     std::filesystem::remove_all(path_);
   }
@@ -84,10 +118,240 @@ class SegmentPublicationTest : public testing::TestWithParam<bool> {
     EXPECT_EQ(expected, result->at("key")->get<int32_t>(field));
   }
 
+  void index_two_fields() {
+    auto params = std::make_shared<InvertIndexParams>(true);
+    ASSERT_TRUE(collection_->create_index("value", params).ok());
+    auto column =
+        std::make_shared<FieldSchema>("extra", DataType::INT32, false);
+    ASSERT_TRUE(collection_->add_column(column, "value").ok());
+    ASSERT_TRUE(collection_->create_index("extra", params).ok());
+  }
+
+  void expect_indexed_values(size_t count) {
+    SearchQuery query;
+    query.filter_ = "value = 7";
+    query.topk_ = 10;
+    auto result = collection_->query(query);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    ASSERT_EQ(count, result->size());
+    auto manifest = VersionManager::Recovery(path_);
+    ASSERT_TRUE(manifest.has_value());
+    auto segments =
+        (*manifest)->get_current_version().persisted_segment_metas();
+    ASSERT_EQ(1u, segments.size());
+    size_t found = 0;
+    for (const auto &block : segments.front()->persisted_blocks()) {
+      if (block.type() == BlockType::SCALAR_INDEX) {
+        ++found;
+        EXPECT_EQ(std::vector<std::string>{"value"}, block.columns());
+      }
+    }
+    EXPECT_EQ(1u, found);
+  }
+
   std::string path_ = GetParam() ? "publication_mmap" : "publication_buffer";
   std::filesystem::path blocked_;
   Collection::Ptr collection_;
 };
+
+TEST_P(SegmentPublicationTest, SharedIndexSurvivesDropAndPublishRetry) {
+  ASSERT_NO_FATAL_FAILURE(index_two_fields());
+  ASSERT_NO_FATAL_FAILURE(block_next_manifest());
+  EXPECT_FALSE(collection_->drop_column("extra").ok());
+  ASSERT_NO_FATAL_FAILURE(unblock());
+  ASSERT_NO_FATAL_FAILURE(expect_value("extra"));
+  ASSERT_TRUE(collection_->drop_column("extra").ok());
+  ASSERT_NO_FATAL_FAILURE(expect_indexed_values(1));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_indexed_values(1));
+}
+
+TEST_P(SegmentPublicationTest, RepairsLegacyIndexMetadataOnDrop) {
+  ASSERT_NO_FATAL_FAILURE(index_two_fields());
+  ASSERT_TRUE(collection_->close().ok());
+  auto manifest = VersionManager::Recovery(path_);
+  ASSERT_TRUE(manifest);
+  auto version = (*manifest)->get_current_version();
+  auto segments = version.persisted_segment_metas();
+  ASSERT_EQ(1u, segments.size());
+  bool found = false;
+  for (auto &block : segments.front()->persisted_blocks()) {
+    if (block.type() != BlockType::SCALAR_INDEX) continue;
+    ASSERT_EQ(2u, block.columns().size());
+    block.set_columns({});
+    found = true;
+  }
+  ASSERT_TRUE(found);
+  ASSERT_TRUE((*manifest)->publish(std::move(version)).ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_TRUE(collection_->drop_column("extra").ok());
+  ASSERT_NO_FATAL_FAILURE(expect_indexed_values(1));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_indexed_values(1));
+}
+
+TEST_P(SegmentPublicationTest, CompactedIndexSurvivesAlter) {
+  ASSERT_NO_FATAL_FAILURE(index_two_fields());
+  std::vector<Doc> docs(1);
+  docs.front().set_pk("second");
+  ASSERT_TRUE(docs.front().set<int32_t>("value", 7));
+  ASSERT_TRUE(docs.front().set<int32_t>("extra", 8));
+  auto inserted = collection_->insert(docs);
+  ASSERT_TRUE(inserted && inserted->front().ok());
+  ASSERT_TRUE(collection_->optimize().ok());
+  auto column = std::make_shared<FieldSchema>("extra", DataType::INT32, false);
+  auto s = collection_->alter_column("extra", "", column);
+  ASSERT_TRUE(s.ok()) << s.message();
+  ASSERT_NO_FATAL_FAILURE(expect_indexed_values(2));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_indexed_values(2));
+}
+
+TEST_P(SegmentPublicationTest, DebugQueryDuringAutomaticFlush) {
+  ASSERT_TRUE(collection_->close().ok());
+  std::filesystem::remove_all(path_);
+  CollectionSchema schema("debug_flush");
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "value", DataType::INT32, false))
+                  .ok());
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "vec", DataType::VECTOR_FP32, 4, false,
+                      std::make_shared<FlatIndexParams>(MetricType::L2)))
+                  .ok());
+  auto opened =
+      Collection::CreateAndOpen(path_, schema, {false, GetParam(), 1});
+  ASSERT_TRUE(opened);
+  collection_ = std::move(*opened);
+  const std::vector<float> probe(4, 1.0f);
+  auto write = [&](const std::string &key, bool upsert) {
+    std::vector<Doc> docs(1);
+    docs.front().set_pk(key);
+    ASSERT_TRUE(docs.front().set<int32_t>("value", key == "key" ? 7 : 8));
+    ASSERT_TRUE(docs.front().set<std::vector<float>>("vec", probe));
+    auto result =
+        upsert ? collection_->upsert(docs) : collection_->insert(docs);
+    ASSERT_TRUE(result && result->front().ok());
+  };
+  ASSERT_NO_FATAL_FAILURE(write("key", false));
+  int old_level = ailego::Logger::LEVEL_DEBUG;
+  while (old_level <= ailego::Logger::LEVEL_FATAL &&
+         !ailego::LoggerBroker::IsLevelEnabled(old_level))
+    ++old_level;
+  auto restore = ailego::ScopeGuard::Make(
+      [&] { ailego::LoggerBroker::SetLevel(old_level); });
+  ailego::LoggerBroker::SetLevel(ailego::Logger::LEVEL_DEBUG);
+  std::atomic<int> started{0};
+  std::atomic<bool> done{false}, valid{true};
+  auto read = [&](bool vector_query) {
+    SearchQuery query;
+    query.filter_ = "value = 7";
+    query.topk_ = 1;
+    if (vector_query) {
+      query.target_.field_name_ = "vec";
+      query.target_.query_params_ = std::make_shared<FlatQueryParams>();
+      query.target_.set_vector(
+          std::string(reinterpret_cast<const char *>(probe.data()),
+                      probe.size() * sizeof(float)));
+    }
+    ++started;
+    do {
+      auto rows = collection_->query(query);
+      if (!rows || rows->size() != 1 || rows->front()->pk() != "key") {
+        valid.store(false);
+      }
+    } while (!done.load());
+  };
+  std::thread scalar_reader(read, false);
+  std::thread vector_reader(read, true);
+  while (started.load() != 2) std::this_thread::yield();
+  for (int i = 0; i < 6; ++i) {
+    const auto key = "auto_" + std::to_string(i);
+    write(key, false);
+    write(key, true);
+  }
+  done.store(true);
+  scalar_reader.join();
+  vector_reader.join();
+  EXPECT_TRUE(valid.load());
+  auto manifest = VersionManager::Recovery(path_);
+  ASSERT_TRUE(manifest);
+  auto meta = (*manifest)->get_current_version().writing_segment_meta();
+  EXPECT_GT(meta->persisted_blocks().size(), 1u);
+}
+
+TEST_P(SegmentPublicationTest, FailedWriterCloseKeepsItsFirstError) {
+  const auto schema = arrow::schema({arrow::field("value", arrow::int32())});
+  auto writer = ChunkedFileWriter::Open(
+      path_ + "/footer.test", schema,
+      GetParam() ? FileFormat::IPC : FileFormat::PARQUET);
+  ASSERT_NE(nullptr, writer);
+  SegmentPublicationTestPeer::fail_footer(1);
+  auto first = writer->close();
+  ASSERT_FALSE(first.ok());
+  SegmentPublicationTestPeer::clear();
+  EXPECT_EQ(first.ToString(), writer->close().ToString());
+}
+
+TEST_P(SegmentPublicationTest, FailedFooterOnClosePreservesWal) {
+  auto manifest = VersionManager::Recovery(path_);
+  ASSERT_TRUE(manifest);
+  auto meta = (*manifest)->get_current_version().writing_segment_meta();
+  auto id = meta->writing_forward_block()->id();
+  const auto wal = FileHelper::MakeWalPath(path_, meta->id(), id);
+  SegmentPublicationTestPeer::fail_footer(1);
+  EXPECT_FALSE(collection_->close().ok());
+  collection_.reset();
+  EXPECT_TRUE(std::filesystem::exists(wal));
+  auto after = VersionManager::Recovery(path_);
+  ASSERT_TRUE(after);
+  auto current = (*after)->get_current_version().writing_segment_meta();
+  EXPECT_EQ(id, current->writing_forward_block()->id());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("value"));
+  ASSERT_TRUE(collection_->close().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("value"));
+}
+
+TEST_P(SegmentPublicationTest, FailedFooterIsolatesAllWritesUntilRecovery) {
+  SegmentPublicationTestPeer::fail_footer(10);
+  ASSERT_FALSE(collection_->flush().ok());
+  auto manifest = VersionManager::Recovery(path_);
+  ASSERT_TRUE(manifest);
+  auto meta = (*manifest)->get_current_version().writing_segment_meta();
+  auto wal = FileHelper::MakeWalPath(path_, meta->id(),
+                                     meta->writing_forward_block()->id());
+  const auto original_size = std::filesystem::file_size(wal);
+  auto rejected = [](const auto &result) {
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    ASSERT_EQ(1u, result->size());
+    EXPECT_FALSE(result->front().ok());
+  };
+  std::vector<Doc> docs(1);
+  docs.front().set_pk("blocked");
+  ASSERT_TRUE(docs.front().set<int32_t>("value", 99));
+  rejected(collection_->insert(docs));
+  docs.front().set_pk("key");
+  rejected(collection_->update(docs));
+  rejected(collection_->upsert(docs));
+  rejected(collection_->delete_({"key"}));
+  EXPECT_FALSE(collection_->delete_by_filter("value = 7").ok());
+  EXPECT_EQ(original_size, std::filesystem::file_size(wal));
+  ASSERT_NO_FATAL_FAILURE(expect_value("value"));
+  auto blocked = collection_->fetch({"blocked"});
+  ASSERT_TRUE(blocked);
+  EXPECT_EQ(nullptr, blocked->at("blocked"));
+  SegmentPublicationTestPeer::clear();
+  ASSERT_NO_FATAL_FAILURE(insert("after"));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("value"));
+  auto rows = collection_->fetch({"blocked", "after"});
+  ASSERT_TRUE(rows);
+  EXPECT_EQ(nullptr, rows->at("blocked"));
+  EXPECT_NE(nullptr, rows->at("after"));
+}
 
 TEST_P(SegmentPublicationTest, FailedFlushCanReadAndRetry) {
   ASSERT_NO_FATAL_FAILURE(block_next_manifest());
@@ -630,6 +894,58 @@ TEST_P(SegmentPublicationTest,
   }
 }
 
+TEST_P(SegmentPublicationTest, FailedSegmentCreationDoesNotLeakDirectories) {
+  auto directories = [&] {
+    std::set<std::filesystem::path> paths;
+    for (const auto &entry : std::filesystem::directory_iterator(path_)) {
+      if (entry.is_directory()) paths.insert(entry.path());
+    }
+    return paths;
+  };
+  const auto initial = directories();
+  SegmentPublicationTestPeer::fail_segment_creation();
+  for (int i = 0; i < 20; ++i) {
+    auto iter = collection_->create_iterator();
+    ASSERT_FALSE(iter.has_value());
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, iter.error().code());
+    EXPECT_EQ(initial, directories());
+  }
+  SegmentPublicationTestPeer::clear();
+  ASSERT_NO_FATAL_FAILURE(expect_value("value"));
+  ASSERT_TRUE(collection_->create_iterator().has_value());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("value"));
+}
+
+TEST_P(SegmentPublicationTest, SealedSwitchCanRetryWithoutReopen) {
+  // Make dump() a no-op for the manifest. Both failures target the switch.
+  ASSERT_TRUE(collection_->flush().ok());
+  SegmentPublicationTestPeer::fail_table_allocation();
+  auto iter = collection_->create_iterator();
+  ASSERT_FALSE(iter.has_value());
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, iter.error().code());
+  SegmentPublicationTestPeer::clear();
+  ASSERT_NO_FATAL_FAILURE(block_next_manifest());
+  ASSERT_FALSE(collection_->create_iterator().has_value());
+  ASSERT_NO_FATAL_FAILURE(unblock());
+  auto before = VersionManager::Recovery(path_);
+  ASSERT_TRUE(before);
+  EXPECT_TRUE(
+      (*before)->get_current_version().persisted_segment_metas().empty());
+  ASSERT_NO_FATAL_FAILURE(expect_value("value"));
+  ASSERT_TRUE(collection_->create_iterator().has_value());
+  ASSERT_NO_FATAL_FAILURE(insert("after_switch"));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto result = collection_->fetch({"key", "after_switch"});
+  ASSERT_TRUE(result);
+  EXPECT_NE(nullptr, result->at("key"));
+  EXPECT_NE(nullptr, result->at("after_switch"));
+  auto after = VersionManager::Recovery(path_);
+  ASSERT_TRUE(after);
+  EXPECT_EQ(1u,
+            (*after)->get_current_version().persisted_segment_metas().size());
+}
+
 TEST_P(SegmentPublicationTest, FailedSwitchToNewSegmentManifestPreservesState) {
   ASSERT_NO_FATAL_FAILURE(block_next_manifest());
   auto iter = collection_->create_iterator();
@@ -957,6 +1273,13 @@ TEST_P(SegmentPublicationTest, FailedCompactionCleansUpTempSegmentDirectories) {
     };
     const size_t proxima_before = count_proxima_files();
     ASSERT_GT(proxima_before, 0u);
+    SegmentPublicationTestPeer::fail_table_allocation();
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, vec_col->optimize().code());
+    SegmentPublicationTestPeer::clear();
+    EXPECT_EQ(proxima_before, count_proxima_files());
+    auto before = vec_col->fetch({"v1"});
+    ASSERT_TRUE(before);
+    EXPECT_NE(nullptr, before->at("v1"));
 
     constexpr char kManifestPrefix[] = "manifest.";
     uint64_t version = 0;
@@ -979,6 +1302,13 @@ TEST_P(SegmentPublicationTest, FailedCompactionCleansUpTempSegmentDirectories) {
     ASSERT_TRUE(vec_col->optimize().ok());
     EXPECT_EQ(proxima_before, count_proxima_files());
     vec_col.reset();
+    auto reopened = Collection::Open(vec_path, {false, GetParam()});
+    ASSERT_TRUE(reopened);
+    auto after = (*reopened)->fetch({"v1"});
+    ASSERT_TRUE(after);
+    ASSERT_NE(nullptr, after->at("v1"));
+    EXPECT_EQ(after->at("v1")->get<std::vector<float>>("vec"),
+              docs.front().get<std::vector<float>>("vec"));
   }
 }
 

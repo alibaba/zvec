@@ -43,6 +43,8 @@ namespace zvec {
 
 class CombinedRecordBatchReader;
 
+struct CreateVectorIndexTask;
+
 class Segment {
  public:
   using Ptr = std::shared_ptr<Segment>;
@@ -67,7 +69,13 @@ class Segment {
   virtual arrow::Result<ForwardReadState> prepare_forward_read(
       const std::vector<std::string> &columns, bool with_deletion) = 0;
 
-  static Result<Ptr> StageColumnChange(const Ptr &source);
+  // Build an unpublished generation. Existing readers keep their own handles.
+  static Ptr PrepareSealed(const Ptr &source, const SegmentMeta &meta);
+  static Ptr PrepareVectorReload(
+      const CreateVectorIndexTask &task, const CollectionSchema &schema,
+      std::vector<VectorColumnIndexer::Ptr> &retired);
+  static Result<Ptr> StageColumnChange(const Ptr &source,
+                                       const CollectionSchema &target);
   static Status PrepareColumnCommit(const Ptr &staged);
   static void CommitColumnChange(const Ptr &staged) noexcept;
 
@@ -89,11 +97,11 @@ class Segment {
 
   virtual SegmentID id() const = 0;
 
+  // Keep this pointer alive when referencing its members. Mutable writers
+  // return an independent snapshot. Published segment metadata is shared.
   virtual SegmentMeta::Ptr meta() const = 0;
 
-  // Doc-id bounds for routing, read under the shared segment lock. Concurrent
-  // callers must use this instead of min/max_doc_id() off meta(), which
-  // Insert/flush() mutate.
+  // Read only the bounds without copying the segment's blocks.
   virtual void doc_id_range(uint64_t *min_id, uint64_t *max_id) const = 0;
 
   // Like doc_id_range(): total doc count read under the segment lock.
@@ -275,6 +283,10 @@ class Segment {
     }
     return docs;
   }
+
+ protected:
+  friend struct SegmentPublicationTestPeer;
+  inline static thread_local void (*after_mkdir_)() = nullptr;
 };
 
 }  // namespace zvec

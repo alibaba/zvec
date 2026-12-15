@@ -14,6 +14,7 @@
 
 #include "chunked_file_writer.h"
 #include <fstream>
+#include <optional>
 #include <arrow/ipc/writer.h>
 #include <parquet/arrow/writer.h>
 #include <parquet/exception.h>
@@ -21,6 +22,32 @@
 
 
 namespace zvec {
+
+// Arrow can mark the writer closed before writing its footer. Preserve the
+// first result, including failures from closing the underlying output stream.
+class WriterClose {
+ public:
+  template <typename Writer>
+  arrow::Status finish(Writer &writer, arrow::io::FileOutputStream &file) {
+    if (status_) return *status_;
+    if (attempted_) {
+      // An exception interrupted the previous close before it returned.
+      return arrow::Status::IOError("Previous close did not complete");
+    }
+    attempted_ = true;
+    if (ChunkedFileWriter::before_close_) {
+      ChunkedFileWriter::before_close_(file);
+    }
+    auto result = writer.Close();
+    if (result.ok()) result = file.Close();
+    status_ = std::move(result);
+    return *status_;
+  }
+
+ private:
+  bool attempted_{false};
+  std::optional<arrow::Status> status_;
+};
 
 class IpcChunkedWriter : public ChunkedFileWriter {
  public:
@@ -52,11 +79,11 @@ class IpcChunkedWriter : public ChunkedFileWriter {
   }
 
   arrow::Status close() override {
-    ARROW_RETURN_NOT_OK(writer_->Close());
-    return out_file_->Close();
+    return close_.finish(*writer_, *out_file_);
   }
 
  private:
+  WriterClose close_;
   std::shared_ptr<arrow::io::FileOutputStream> out_file_;
   std::shared_ptr<arrow::ipc::RecordBatchWriter> writer_;
 };
@@ -97,11 +124,11 @@ class ParquetChunkedWriter : public ChunkedFileWriter {
   }
 
   arrow::Status close() override {
-    ARROW_RETURN_NOT_OK(writer_->Close());
-    return out_file_->Close();
+    return close_.finish(*writer_, *out_file_);
   }
 
  private:
+  WriterClose close_;
   std::shared_ptr<arrow::io::FileOutputStream> out_file_;
   std::shared_ptr<parquet::arrow::FileWriter> writer_;
 };
