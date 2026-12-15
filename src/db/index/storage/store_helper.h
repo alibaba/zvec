@@ -33,6 +33,7 @@
 #include <zvec/db/status.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/common/status_helper.h"
 #include "db/index/common/meta.h"
 #include "chunked_file_writer.h"
 
@@ -912,7 +913,7 @@ inline Status ColumnArrowError(const arrow::Status &error,
                                const char *context = "",
                                StatusCode code = StatusCode::INTERNAL_ERROR) {
   if (error.IsOutOfMemory()) {
-    return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
+    return ResourceExhausted();
   }
   return {code, context + error.message()};
 }

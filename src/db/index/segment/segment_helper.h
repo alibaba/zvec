@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <array>
 #include <functional>
 #include <memory>
 #include <new>
@@ -25,6 +26,9 @@
 #include <arrow/record_batch.h>
 #include <arrow/status.h>
 #include <zvec/db/index_params.h>
+#include "db/common/constants.h"
+#include "db/common/file_helper.h"
+#include "db/common/status_helper.h"
 #include "db/index/column/inverted_column/inverted_indexer.h"
 #include "db/index/common/index_filter.h"
 #include "db/index/common/meta.h"
@@ -42,7 +46,7 @@ Status ReserveForAppend(Vector &items,
                         void (*before_reserve)(size_t) = nullptr) try {
   const auto maximum = items.max_size();
   if (items.size() >= maximum) {
-    return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
+    return ResourceExhausted();
   }
   const auto capacity = items.capacity();
   if (items.size() < capacity) return Status::OK();
@@ -51,9 +55,54 @@ Status ReserveForAppend(Vector &items,
   items.reserve(capacity == 0 ? 1 : next);
   return Status::OK();
 } catch (const std::bad_alloc &) {
-  return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
+  return ResourceExhausted();
 } catch (const std::length_error &) {
-  return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
+  return ResourceExhausted();
+}
+
+// Under the segment's exclusive lock, prepare both maps as one transaction.
+// One entry per raw/quantized field is sufficient for every valid schema.
+class VectorAppendPlan {
+ public:
+  using Writers = std::unordered_map<std::string, VectorColumnIndexer::Ptr>;
+  using Readers =
+      std::unordered_map<std::string, std::vector<VectorColumnIndexer::Ptr>>;
+
+  VectorAppendPlan() = default;
+  VectorAppendPlan(const VectorAppendPlan &) = delete;
+  VectorAppendPlan &operator=(const VectorAppendPlan &) = delete;
+  ~VectorAppendPlan();
+
+  Status prepare(Readers &raw, Writers &writers, Readers &quant,
+                 Writers &quant_writers, void (*before_insert)() = nullptr,
+                 void (*before_reserve)(size_t) = nullptr);
+  void commit() noexcept;
+
+ private:
+  struct Entry {
+    Readers *rollback;
+    Readers::iterator slot;
+    VectorColumnIndexer::Ptr *writer;
+  };
+  std::array<Entry, 2 * kMaxVectorFieldSize> entries_;
+  size_t count_{0};
+};
+
+// Recovery uses the marker name and manifest membership. The tag is only
+// diagnostic; closing the file suffices. False means another marker exists.
+template <typename File = ailego::File>
+Result<bool> CreateColumnStageMarker(const std::string &path) {
+  File marker;
+  if (!marker.create_exclusive(path.c_str())) {
+    if (ailego::FileHelper::IsExist(path.c_str())) return false;
+    return tl::make_unexpected(Status::InternalError(
+        "Failed to create DDL marker: ", path,
+        ", error: ", ailego::FileHelper::GetLastErrorString()));
+  }
+  static constexpr char kStageTag[] = "zvec-ddl-stage\n";
+  (void)marker.write(kStageTag, sizeof(kStageTag) - 1);
+  marker.close();
+  return true;
 }
 
 inline uint64_t BlockKey(BlockType type, BlockID id) {

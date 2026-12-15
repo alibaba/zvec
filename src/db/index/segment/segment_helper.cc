@@ -47,6 +47,61 @@
 
 namespace zvec {
 
+namespace segment_detail {
+
+VectorAppendPlan::~VectorAppendPlan() {
+  for (size_t i = 0; i < count_; ++i) {
+    auto &entry = entries_[i];
+    if (entry.rollback) entry.rollback->erase(entry.slot);
+  }
+}
+
+Status VectorAppendPlan::prepare(Readers &raw, Writers &writers, Readers &quant,
+                                 Writers &quant_writers, void (*before_insert)(),
+                                 void (*before_reserve)(size_t)) try {
+  if (writers.size() > kMaxVectorFieldSize ||
+      quant_writers.size() > kMaxVectorFieldSize) {
+    return ResourceExhausted();
+  }
+  auto stage = [&](Readers &target, Writers &source) -> Status {
+    size_t missing = 0;
+    for (const auto &item : source) {
+      if (!target.count(item.first)) ++missing;
+    }
+    // Finish rehashing before retaining any iterator into this map.
+    if (missing) {
+      if (missing > target.max_size() - target.size()) return ResourceExhausted();
+      target.reserve(target.size() + missing);
+    }
+    for (auto &[name, writer] : source) {
+      if (before_insert) before_insert();
+      auto [slot, inserted] = target.try_emplace(name);
+      // Register ownership before the next potentially throwing operation.
+      entries_[count_++] = {inserted ? &target : nullptr, slot, &writer};
+      auto status = ReserveForAppend(slot->second, before_reserve);
+      CHECK_RETURN_STATUS(status);
+    }
+    return Status::OK();
+  };
+  auto status = stage(raw, writers);
+  CHECK_RETURN_STATUS(status);
+  return stage(quant, quant_writers);
+} catch (const std::bad_alloc &) {
+  return ResourceExhausted();
+} catch (const std::length_error &) {
+  return ResourceExhausted();
+}
+
+void VectorAppendPlan::commit() noexcept {
+  for (size_t i = 0; i < count_; ++i) {
+    auto &entry = entries_[i];
+    entry.slot->second.push_back(std::move(*entry.writer));
+  }
+  count_ = 0;
+}
+
+}  // namespace segment_detail
+
 Status SegmentHelper::Execute(SegmentTask::Ptr &task) {
   auto &task_info = task->task_info();
   Status s;

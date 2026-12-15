@@ -296,6 +296,7 @@ class Segment {
       nullptr;
   inline static thread_local void (*before_store_reserve_)(size_t) = nullptr;
   inline static thread_local void (*before_meta_copy_)() = nullptr;
+  inline static thread_local void (*before_identity_check_)(size_t) = nullptr;
 };
 
 }  // namespace zvec

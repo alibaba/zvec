@@ -17,10 +17,12 @@
 #include <algorithm>
 #include <future>
 #include <new>
+#include <stdexcept>
 #include <system_error>
 #include <thread>
 #include <vector>
 #include <zvec/db/status.h>
+#include "db/common/status_helper.h"
 #include "db/common/typedef.h"
 
 namespace zvec {
@@ -33,6 +35,30 @@ Status SegmentManager::add_segment(Segment::Ptr segment) {
   std::unique_lock<std::shared_mutex> lock(mutex_);
   segments_map_[segment->id()] = segment;
   return Status::OK();
+}
+
+Result<SegmentManager::PreparedSegmentAdd> SegmentManager::prepare_add(
+    const Segment::Ptr &segment) try {
+  if (!segment) return tl::make_unexpected(Status::InvalidArgument("Null segment"));
+  const auto id = segment->id();
+  if (before_prepare_) before_prepare_();
+  std::unique_lock lock(mutex_);
+  if (segments_map_.size() >= segments_map_.max_size()) {
+    return tl::make_unexpected(ResourceExhausted());
+  }
+  auto [slot, inserted] = segments_map_.emplace(id, segment);
+  if (!inserted) {
+    return tl::make_unexpected(Status::AlreadyExists("Duplicate segment ", id));
+  }
+  return PreparedSegmentAdd(std::move(lock), segments_map_, slot);
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(ResourceExhausted());
+} catch (const std::length_error &) {
+  return tl::make_unexpected(ResourceExhausted());
+}
+
+void SegmentManager::commit_add(PreparedSegmentAdd &&prepared) noexcept {
+  auto lock = std::move(prepared.lock_);
 }
 
 Result<SegmentManager::PreparedSegments> SegmentManager::prepare_update(
@@ -53,8 +79,7 @@ Result<SegmentManager::PreparedSegments> SegmentManager::prepare_update(
   }
   return prepared;
 } catch (const std::bad_alloc &) {
-  return tl::make_unexpected(
-      Status(StatusCode::RESOURCE_EXHAUSTED, "Cannot prepare segment table"));
+  return tl::make_unexpected(ResourceExhausted());
 }
 
 void SegmentManager::commit_update(PreparedSegments &&prepared) noexcept {
@@ -133,7 +158,7 @@ Status SegmentManager::drain_column_tasks(
     try {
       result = future.get();
     } catch (const std::bad_alloc &) {
-      result = {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
+      result = ResourceExhausted();
     } catch (...) {
       result = {StatusCode::INTERNAL_ERROR, std::string{}};
     }
@@ -170,7 +195,7 @@ Status SegmentManager::run_column_tasks(int concurrency,
                                         segments[i], concurrency));
       }
     } catch (const std::bad_alloc &) {
-      first = {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
+      first = ResourceExhausted();
     } catch (const std::system_error &error) {
       first = {error.code() == std::errc::resource_unavailable_try_again
                    ? StatusCode::RESOURCE_EXHAUSTED
@@ -186,7 +211,7 @@ Status SegmentManager::run_column_tasks(int concurrency,
   }
   return Status::OK();
 } catch (const std::bad_alloc &) {
-  return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
+  return ResourceExhausted();
 }
 
 Status SegmentManager::add_column(const FieldSchema::Ptr &column_schema,
@@ -222,7 +247,7 @@ Status SegmentManager::drop_column(const std::string &column_name) try {
 
   return Status::OK();
 } catch (const std::bad_alloc &) {
-  return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
+  return ResourceExhausted();
 }
 
 }  // namespace zvec

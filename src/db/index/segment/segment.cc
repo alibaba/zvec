@@ -49,6 +49,7 @@
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/common/global_resource.h"
+#include "db/common/status_helper.h"
 #include "db/common/typedef.h"
 #include "db/index/column/fts_column/fts_column_indexer.h"
 #include "db/index/column/fts_column/fts_indexer.h"
@@ -393,8 +394,6 @@ class SegmentImpl : public Segment,
   Result<Doc::Ptr> read_wal_document(WalFile &wal, uint64_t *next_doc_id) const;
   Status append_wal(const Doc &doc);
   Status remove_retired_wal();
-  Status update_version(const SegmentMeta::Ptr &meta,
-                        uint32_t delete_snapshot_path_suffix);
 
   Result<uint64_t> get_global_doc_id(uint32_t segment_doc_id) const;
 
@@ -536,6 +535,7 @@ class SegmentImpl : public Segment,
   bool has_identity_doc_ids_{false};
 
   bool check_identity_doc_ids() const {
+    if (before_identity_check_) before_identity_check_(doc_ids_->size());
     for (size_t i = 0; i < doc_ids_->size(); ++i) {
       if ((*doc_ids_)[i] != i) return false;
     }
@@ -2654,7 +2654,7 @@ Status SegmentImpl::flush_unsafe(bool reopen_for_serving) try {
     }
   }
 
-  uint32_t delete_snapshot_path_suffix = UINT32_MAX;
+  std::optional<uint32_t> delete_snapshot_path_suffix;
   std::string retired_delete_path;
   auto publish_manifest = [&](const SegmentMeta::Ptr &next_meta) -> Status {
     if (id_map_) {
@@ -2681,13 +2681,16 @@ Status SegmentImpl::flush_unsafe(bool reopen_for_serving) try {
           FileHelper::MakeFilePath(path_, FileID::DELETE_FILE, current);
       delete_snapshot_path_suffix = current + 1;
       pending_delete_path = FileHelper::MakeFilePath(
-          path_, FileID::DELETE_FILE, delete_snapshot_path_suffix);
+          path_, FileID::DELETE_FILE, *delete_snapshot_path_suffix);
       auto snap_status = delete_store_->snapshot(pending_delete_path);
       CHECK_RETURN_STATUS(snap_status);
     }
 
-    auto pub_status = update_version(next_meta, delete_snapshot_path_suffix);
-    CHECK_RETURN_STATUS(pub_status);
+    if (version_manager_) {
+      auto pub_status = version_manager_->flush_writing_segment(
+          {next_meta, delete_snapshot_path_suffix});
+      CHECK_RETURN_STATUS(pub_status);
+    }
     manifest_published = true;
     return Status::OK();
   };
@@ -2713,7 +2716,7 @@ Status SegmentImpl::flush_unsafe(bool reopen_for_serving) try {
     segment_meta_ = std::move(next_meta);
     allocate_block_id();
   }
-  if (delete_snapshot_path_suffix != UINT32_MAX) delete_store_->mark_flushed();
+  if (delete_snapshot_path_suffix) delete_store_->mark_flushed();
 
   retired_wal_ = std::move(wal_file_);
   s = remove_retired_wal();
@@ -2728,8 +2731,7 @@ Status SegmentImpl::flush_unsafe(bool reopen_for_serving) try {
 
   return s;
 } catch (const std::bad_alloc &) {
-  return Status(StatusCode::RESOURCE_EXHAUSTED,
-                "Insufficient memory to publish flushed segment");
+  return ResourceExhausted();
 }
 
 Status SegmentImpl::remove_retired_wal() {
@@ -3899,8 +3901,9 @@ SegmentImpl::Ptr SegmentImpl::clone_sealed(const CollectionSchema &schema,
   staged->has_fts_ = has_fts_;
   staged->vector_indexers_ = vector_indexers_;
   staged->quant_vector_indexers_ = quant_vector_indexers_;
-  staged->has_identity_doc_ids_ =
-      options_.read_only_ ? has_identity_doc_ids_ : check_identity_doc_ids();
+  // Only read-only collection queries use this flag. Open verifies it
+  // after loading all IDs, so switching a writer need not scan them here.
+  staged->has_identity_doc_ids_ = has_identity_doc_ids_;
   auto next_block = block_id_allocator_.load();
   for (const auto &block : meta.persisted_blocks()) {
     next_block = std::max<BlockID>(next_block, block.id() + 1);
@@ -3959,8 +3962,7 @@ Result<Segment::Ptr> SegmentImpl::stage_column_change(
   }
   return staged;
 } catch (const std::bad_alloc &) {
-  return tl::make_unexpected(
-      Status(StatusCode::RESOURCE_EXHAUSTED, std::string{}));
+  return tl::make_unexpected(ResourceExhausted());
 }
 
 Result<BlockID> SegmentImpl::allocate_column_block(BlockType type) {
@@ -3981,21 +3983,11 @@ Result<BlockID> SegmentImpl::allocate_column_block(BlockType type) {
     auto reserved =
         column_change_->reserve_created(column_change_->before_reserve);
     if (!reserved.ok()) return tl::make_unexpected(std::move(reserved));
-    ailego::File marker_file;
-    if (marker_file.create_exclusive(marker.c_str())) {
-      static constexpr char kStageTag[] = "zvec-ddl-stage\n";
-      (void)marker_file.write(kStageTag, sizeof(kStageTag) - 1);
-      marker_file.flush();
-      marker_file.close();
-      column_change_->created.emplace_back(type, block);
-      return block;
-    }
-    if (ailego::FileHelper::IsExist(marker.c_str())) {
-      continue;
-    }
-    return tl::make_unexpected(Status::InternalError(
-        "Failed to create DDL stage marker: ", marker,
-        ", error: ", ailego::FileHelper::GetLastErrorString()));
+    auto created = segment_detail::CreateColumnStageMarker(marker);
+    if (!created) return tl::make_unexpected(std::move(created.error()));
+    if (!*created) continue;
+    column_change_->created.emplace_back(type, block);
+    return block;
   }
 }
 
@@ -4048,25 +4040,14 @@ Status SegmentImpl::prepare_column_commit() try {
   auto mark = [this](BlockType type, BlockID id) {
     const auto marker =
         FileHelper::MakeColumnStageMarkerPath(column_artifact_path(type, id));
-    if (!ailego::FileHelper::IsExist(marker.c_str())) {
-      ailego::File marker_file;
-      if (marker_file.create_exclusive(marker.c_str())) {
-        static constexpr char kStageTag[] = "zvec-ddl-stage\n";
-        (void)marker_file.write(kStageTag, sizeof(kStageTag) - 1);
-        marker_file.flush();
-        marker_file.close();
-      } else if (!ailego::FileHelper::IsExist(marker.c_str())) {
-        return Status::InternalError(
-            "Failed to create DDL retire marker: ", marker,
-            ", error: ", ailego::FileHelper::GetLastErrorString());
-      }
-    }
+    auto created = segment_detail::CreateColumnStageMarker(marker);
+    if (!created) return std::move(created.error());
     return Status::OK();
   };
   return change.prepare(change.original->persisted_blocks(),
                         segment_meta_->persisted_blocks(), mark);
 } catch (const std::bad_alloc &) {
-  return Status(StatusCode::RESOURCE_EXHAUSTED, std::string{});
+  return ResourceExhausted();
 }
 
 void SegmentImpl::commit_column_change() noexcept {
@@ -4189,7 +4170,7 @@ Status SegmentImpl::apply_column_update(Mutation mutate) {
   try {
     result = mutate();
   } catch (const std::bad_alloc &) {
-    result = {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
+    result = ResourceExhausted();
   }
   prepare_column_reads();
   return result;
@@ -4432,7 +4413,7 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
     return sync_invert_columns();
   });
 } catch (const std::bad_alloc &) {
-  return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
+  return ResourceExhausted();
 }
 
 
@@ -4589,7 +4570,7 @@ Status SegmentImpl::alter_column(const std::string &column_name,
     return sync_invert_columns();
   });
 } catch (const std::bad_alloc &) {
-  return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
+  return ResourceExhausted();
 }
 
 Status SegmentImpl::drop_column(const std::string &column_name) try {
@@ -4616,7 +4597,7 @@ Status SegmentImpl::drop_column(const std::string &column_name) try {
     return sync_invert_columns();
   });
 } catch (const std::bad_alloc &) {
-  return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
+  return ResourceExhausted();
 }
 
 ////////////////////////////////////////////////////////////////////////////////////
@@ -5438,8 +5419,7 @@ Status SegmentImpl::append_wal(const Doc &doc) {
   } catch (const std::length_error &) {
     return Status::InvalidArgument("Document exceeds WAL length limit");
   } catch (const std::bad_alloc &) {
-    return Status(StatusCode::RESOURCE_EXHAUSTED,
-                  "Unable to serialize WAL document");
+    return ResourceExhausted();
   }
   if (buf.size() > std::numeric_limits<uint32_t>::max()) {
     return Status::InvalidArgument("Document exceeds WAL length limit");
@@ -5475,29 +5455,24 @@ Status SegmentImpl::finish_memory_components(
   const auto &block = segment_meta_->writing_forward_block().value();
   next_meta->add_persisted_block(block);
 
-  decltype(vector_indexers_) next_vector_indexers;
-  decltype(quant_vector_indexers_) next_quant_indexers;
-  if (reopen_for_serving) {
-    next_vector_indexers = vector_indexers_;
-    next_quant_indexers = quant_vector_indexers_;
-  }
   const auto stage_vectors = [&](const auto &writers, const auto &block_ids,
-                                 BlockType type, auto &readers) {
-    for (const auto &[column, indexer] : writers) {
+                                 BlockType type) {
+    for (const auto &item : writers) {
+      const auto &column = item.first;
       next_meta->add_persisted_block({block_ids.at(column),
                                       type,
                                       block.min_doc_id_,
                                       block.max_doc_id_,
                                       block.doc_count_,
                                       {column}});
-      if (reopen_for_serving) readers[column].push_back(indexer);
     }
   };
   stage_vectors(memory_vector_indexers_, memory_vector_block_ids_,
-                BlockType::VECTOR_INDEX, next_vector_indexers);
+                BlockType::VECTOR_INDEX);
   stage_vectors(quant_memory_vector_indexers_, quant_memory_vector_block_ids_,
-                BlockType::VECTOR_INDEX_QUANTIZE, next_quant_indexers);
+                BlockType::VECTOR_INDEX_QUANTIZE);
 
+  segment_detail::VectorAppendPlan vectors;
   PersistedBlocks<int> next_offsets;
   PersistedBlocks<BlockMeta> next_block_metas;
   if (reopen_for_serving) {
@@ -5505,6 +5480,10 @@ Status SegmentImpl::finish_memory_components(
     auto reserved = segment_detail::ReserveForAppend(persist_stores_,
                                                      before_store_reserve_);
     CHECK_RETURN_STATUS(reserved);
+    auto prepared = vectors.prepare(vector_indexers_, memory_vector_indexers_,
+                                    quant_vector_indexers_,
+                                    quant_memory_vector_indexers_);
+    CHECK_RETURN_STATUS(prepared);
   }
 
   // Keep the live batches until both the serving reader and the manifest
@@ -5531,20 +5510,12 @@ Status SegmentImpl::finish_memory_components(
   persist_stores_.push_back(std::move(persist_store));
   persist_block_offsets_ = std::move(next_offsets);
   persist_block_metas_ = std::move(next_block_metas);
-  vector_indexers_.swap(next_vector_indexers);
-  quant_vector_indexers_.swap(next_quant_indexers);
+  vectors.commit();
   memory_vector_indexers_.clear();
   quant_memory_vector_indexers_.clear();
   memory_vector_block_ids_.clear();
   quant_memory_vector_block_ids_.clear();
   return Status::OK();
-}
-
-Status SegmentImpl::update_version(const SegmentMeta::Ptr &meta,
-                                   uint32_t delete_snapshot_path_suffix) {
-  return version_manager_ ? version_manager_->flush_writing_segment(
-                                meta, delete_snapshot_path_suffix)
-                          : Status::OK();
 }
 
 BlockID SegmentImpl::allocate_block_id() {

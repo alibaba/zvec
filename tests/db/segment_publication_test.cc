@@ -20,6 +20,7 @@
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/db/collection.h>
 #include "db/common/file_helper.h"
+#include "db/doc_iterator_internal.h"
 #include "db/index/common/version_manager.h"
 #include "db/index/segment/segment_helper.h"
 #include "db/index/segment/segment_manager.h"
@@ -43,7 +44,28 @@ struct SegmentPublicationTestPeer {
   }
 
   static void fail_table_allocation() {
-    SegmentManager::before_prepare_ = [] { throw std::bad_alloc(); };
+    hits_ = 0;
+    SegmentManager::before_prepare_ = [] {
+      ++hits_;
+      throw std::bad_alloc();
+    };
+  }
+
+  static void fail_manifest_save() {
+    hits_ = 0;
+    VersionManager::before_save_ = [](const Version &) {
+      ++hits_;
+      throw std::bad_alloc();
+    };
+  }
+
+  static void observe_writer_save(const VersionManager &manager) {
+    expected_version_ = &manager.current_version_;
+    hits_ = 0;
+    VersionManager::before_save_ = [](const Version &version) {
+      ++hits_;
+      EXPECT_EQ(expected_version_, &version);
+    };
   }
 
   static void on_column_reserve(void (*hook)(size_t)) {
@@ -70,6 +92,11 @@ struct SegmentPublicationTestPeer {
     Segment::before_store_reserve_ = [](size_t) { throw std::bad_alloc(); };
   }
 
+  static void count_identity_checks() {
+    identity_rows_ = 0;
+    Segment::before_identity_check_ = [](size_t rows) { identity_rows_ += rows; };
+  }
+
   static void count_meta_copies() {
     copies_ = 0;
     Segment::before_meta_copy_ = [] { ++copies_; };
@@ -92,7 +119,11 @@ struct SegmentPublicationTestPeer {
   }
 
   static void clear() {
+    VersionManager::before_save_ = nullptr;
+    expected_version_ = nullptr;
+    DocIterator::Impl::before_create_ = nullptr;
     Segment::before_meta_copy_ = nullptr;
+    Segment::before_identity_check_ = nullptr;
     Segment::before_store_reserve_ = nullptr;
     Segment::before_column_reserve_ = nullptr;
     Segment::before_column_reads_ = nullptr;
@@ -102,8 +133,11 @@ struct SegmentPublicationTestPeer {
     ChunkedFileWriter::before_close_ = nullptr;
   }
 
+  inline static thread_local const Version *expected_version_ = nullptr;
+  inline static thread_local int hits_ = 0;
   inline static thread_local int remaining_ = 0;
   inline static thread_local size_t copies_ = 0;
+  inline static thread_local size_t identity_rows_ = 0;
 };
 
 namespace {
@@ -563,6 +597,42 @@ TEST_P(SegmentPublicationTest, RetryPublishesTheDeletionSnapshotWithTheBlock) {
   EXPECT_EQ("kept", rows->front()->pk_ref());
 }
 
+TEST_P(SegmentPublicationTest, InsertOnlyFlushKeepsDeletionSnapshot) {
+  ASSERT_TRUE(collection_->flush().ok());
+  auto deleted = collection_->delete_({"key"});
+  ASSERT_TRUE(deleted && deleted->front().ok());
+  ASSERT_TRUE(collection_->flush().ok());
+  auto before = VersionManager::Recovery(path_);
+  ASSERT_TRUE(before);
+  const auto suffix = (*before)->delete_snapshot_path_suffix();
+  ASSERT_NE(UINT32_MAX, suffix);
+  ASSERT_NO_FATAL_FAILURE(insert("new"));
+  ASSERT_TRUE(collection_->flush().ok());
+  auto after = VersionManager::Recovery(path_);
+  ASSERT_TRUE(after);
+  EXPECT_EQ(suffix, (*after)->delete_snapshot_path_suffix());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto docs = collection_->fetch({"key", "new"});
+  ASSERT_TRUE(docs);
+  EXPECT_EQ(nullptr, docs->at("key"));
+  EXPECT_NE(nullptr, docs->at("new"));
+  ASSERT_TRUE(collection_->close().ok());
+
+  // Populate a persisted segment so copying Version would copy map nodes.
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_TRUE(collection_->create_iterator());
+  ASSERT_TRUE(collection_->close().ok());
+  auto manager = VersionManager::Recovery(path_);
+  ASSERT_TRUE(manager);
+  auto version = (*manager)->get_current_version();
+  ASSERT_FALSE(version.persisted_segment_metas().empty());
+  SegmentPublicationTestPeer::observe_writer_save(**manager);
+  ASSERT_TRUE((*manager)->flush_writing_segment(
+      {version.writing_segment_meta(), std::nullopt}).ok());
+  EXPECT_EQ(1, SegmentPublicationTestPeer::hits_);
+  EXPECT_EQ(suffix, (*manager)->delete_snapshot_path_suffix());
+}
+
 TEST_P(SegmentPublicationTest, RetryFlushAdvancesReplayDocIdAfterFailedWrite) {
   ASSERT_TRUE(collection_->flush().ok());
 
@@ -783,6 +853,163 @@ TEST_P(SegmentPublicationTest, ColumnOffsetsFailBeforePublication) {
   ASSERT_NO_FATAL_FAILURE(expect_value("value"));
   ASSERT_NO_FATAL_FAILURE(reopen());
   ASSERT_NO_FATAL_FAILURE(expect_indexed_values(1));
+}
+
+TEST_P(SegmentPublicationTest, VectorQueriesSurviveFailedPublishAndRetry) {
+  ASSERT_TRUE(collection_->close().ok());
+  std::filesystem::remove_all(path_);
+  CollectionSchema schema("vector_retry");
+  const std::vector<std::string> fields{"plain", "quant"};
+  for (const auto &field : fields) {
+    auto quant = field == "quant" ? QuantizeType::FP16 : QuantizeType::UNDEFINED;
+    auto index =
+        std::make_shared<HnswIndexParams>(MetricType::L2, 16, 20, quant);
+    ASSERT_TRUE(schema.add_field(std::make_shared<FieldSchema>(
+        field, DataType::VECTOR_FP32, 4, false, index)).ok());
+  }
+  auto opened = Collection::CreateAndOpen(path_, schema, {false, GetParam()});
+  ASSERT_TRUE(opened);
+  collection_ = std::move(*opened);
+  const std::vector<float> probe{1, 2, 3, 4};
+  auto check = [&](size_t expected) {
+    for (const auto &field : fields) {
+      SearchQuery query;
+      query.topk_ = 2;
+      query.target_.field_name_ = field;
+      query.target_.set_vector(
+          std::string(reinterpret_cast<const char *>(probe.data()),
+                      probe.size() * sizeof(float)));
+      auto rows = collection_->query(query);
+      ASSERT_TRUE(rows) << rows.error().message();
+      ASSERT_EQ(expected, rows->size());
+      EXPECT_EQ("0", rows->front()->pk_ref());
+      if (expected == 2) EXPECT_EQ("1", rows->back()->pk_ref());
+    }
+  };
+  // Exercise both newly inserted reader slots and existing per-field lists.
+  for (int i : {0, 1}) {
+    std::vector<Doc> docs(1);
+    docs[0].set_pk(std::to_string(i));
+    for (const auto &field : fields) {
+      ASSERT_TRUE(docs[0].set<std::vector<float>>(
+          field, i == 0 ? probe : std::vector<float>{4, 3, 2, 1}));
+    }
+    auto inserted = collection_->insert(docs);
+    ASSERT_TRUE(inserted && inserted->front().ok());
+    const auto before = manifests();
+    SegmentPublicationTestPeer::fail_manifest_save();
+    auto failure = collection_->flush();
+    SegmentPublicationTestPeer::clear();
+    ASSERT_EQ(1, SegmentPublicationTestPeer::hits_);
+    ASSERT_EQ(StatusCode::RESOURCE_EXHAUSTED, failure.code());
+    EXPECT_EQ(before, manifests());
+    ASSERT_NO_FATAL_FAILURE(check(i + 1));
+    ASSERT_TRUE(collection_->flush().ok());
+    ASSERT_NO_FATAL_FAILURE(check(i + 1));
+  }
+  ASSERT_TRUE(collection_->close().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(check(2));
+}
+
+TEST(VectorAppendPlanTest, RollsBackBothTablesOnPartialPreparation) {
+  using Plan = segment_detail::VectorAppendPlan;
+  auto index = std::make_shared<VectorColumnIndexer>(
+      "unused", FieldSchema("vec", DataType::VECTOR_FP32, 4, false,
+                            std::make_shared<FlatIndexParams>(MetricType::L2)));
+  Plan::Readers raw{{"old", {index}}}, quant{{"old", {index}}};
+  Plan::Writers writers{{"a", index}, {"b", index}, {"c", index}};
+  Plan::Writers quant_writers{{"a", index}, {"b", index}};
+  const auto references = index.use_count();
+  static thread_local int slots, reserves, fail_slot, fail_reserve;
+
+  // Fail insertion of the second field, growth of the last raw field,
+  // and growth in the quantized map after raw preparation succeeded.
+  for (auto failure : {std::pair{2, 0}, std::pair{0, 3}, std::pair{0, 5}}) {
+    slots = reserves = 0;
+    fail_slot = failure.first;
+    fail_reserve = failure.second;
+    {
+      Plan plan;
+      auto status = plan.prepare(
+          raw, writers, quant, quant_writers,
+          [] { if (++slots == fail_slot) throw std::bad_alloc(); },
+          [](size_t) { if (++reserves == fail_reserve) throw std::bad_alloc(); });
+      EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, status.code());
+      EXPECT_TRUE(fail_slot ? slots == fail_slot : reserves == fail_reserve);
+    }
+    ASSERT_EQ(1u, raw.size());
+    ASSERT_EQ(1u, quant.size());
+    EXPECT_EQ(index, raw.at("old").front());
+    EXPECT_EQ(index, quant.at("old").front());
+    EXPECT_EQ(references, index.use_count());
+  }
+  {
+    Plan plan;
+    ASSERT_TRUE(plan.prepare(raw, writers, quant, quant_writers).ok());
+    // Simulate an unsuccessful manifest publication.
+  }
+  EXPECT_EQ(1u, raw.size());
+  EXPECT_EQ(1u, quant.size());
+  EXPECT_EQ(references, index.use_count());
+  Plan retry;
+  ASSERT_TRUE(retry.prepare(raw, writers, quant, quant_writers).ok());
+  retry.commit();
+  EXPECT_EQ(4u, raw.size());
+  EXPECT_EQ(3u, quant.size());
+  EXPECT_EQ(index, quant.at("b").front());
+  EXPECT_EQ(references, index.use_count());
+}
+
+TEST(VectorAppendPlanTest, AppendsWithoutCopyingHistory) {
+  using Plan = segment_detail::VectorAppendPlan;
+  Plan::Readers raw, quant;
+  auto index = std::make_shared<VectorColumnIndexer>(
+      "unused", FieldSchema("vec", DataType::VECTOR_FP32, 4, false,
+                            std::make_shared<FlatIndexParams>(MetricType::L2)));
+  for (size_t i = 0; i < 5000; ++i) {
+    Plan::Writers writers{{"a", index}, {"b", index}};
+    Plan::Writers quant_writers{{"b", index}};
+    const auto references = index.use_count();
+    Plan plan;
+    ASSERT_TRUE(plan.prepare(raw, writers, quant, quant_writers).ok());
+    EXPECT_EQ(references, index.use_count());
+    const auto *data = raw.at("a").data();
+    plan.commit();
+    EXPECT_EQ(references, index.use_count());
+    EXPECT_EQ(data, raw.at("a").data());
+    EXPECT_EQ(i + 1, raw.at("a").size());
+    EXPECT_EQ(i + 1, raw.at("b").size());
+    EXPECT_EQ(i + 1, quant.at("b").size());
+  }
+}
+
+TEST(ColumnMarkerTest, StageAndRetireDoNotSyncEachFile) {
+  // Count only calls made by the marker helper, independently of WAL and
+  // RocksDB syncs. The integration tests use the real file implementation.
+  static thread_local size_t closes, syncs;
+  struct Marker {
+    bool create_exclusive(const char *) { return true; }
+    size_t write(const void *data, size_t len) {
+      EXPECT_EQ("zvec-ddl-stage\n", std::string(static_cast<const char *>(data),
+                                                len));
+      return len;
+    }
+    bool flush() {
+      ++syncs;
+      return true;
+    }
+    void close() { ++closes; }
+  };
+  for (size_t blocks : {100, 1000, 5000}) {
+    closes = syncs = 0;
+    for (size_t i = 0; i < blocks; ++i) {
+      auto created = segment_detail::CreateColumnStageMarker<Marker>("b.ddl.tmp");
+      ASSERT_TRUE(created && *created);
+    }
+    EXPECT_EQ(blocks, closes);
+    EXPECT_EQ(0u, syncs);
+  }
 }
 
 TEST_P(SegmentPublicationTest, ReopenReconcilesMixedColumnMarkers) {
@@ -1277,6 +1504,129 @@ TEST_P(SegmentPublicationTest,
   }
 }
 
+TEST_P(SegmentPublicationTest, OnlyReadOnlyOpenChecksIdentityAfterSwitchRetry) {
+  ASSERT_TRUE(collection_->close().ok());
+  std::filesystem::remove_all(path_);
+  CollectionSchema schema("identity");
+  constexpr size_t rows = MAX_DOC_COUNT_PER_SEGMENT_MIN_THRESHOLD;
+  schema.set_max_doc_count_per_segment(rows);
+  ASSERT_TRUE(schema.add_field(std::make_shared<FieldSchema>(
+      "vec", DataType::VECTOR_FP32, 4, false,
+      std::make_shared<FlatIndexParams>(MetricType::L2))).ok());
+  auto opened = Collection::CreateAndOpen(path_, schema, {false, GetParam()});
+  ASSERT_TRUE(opened);
+  collection_ = std::move(*opened);
+  std::vector<Doc> docs(rows);
+  for (size_t i = 0; i < rows; ++i) {
+    docs[i].set_pk(std::to_string(i));
+    ASSERT_TRUE(docs[i].set<std::vector<float>>("vec", {float(i), 1, 0, 0}));
+  }
+  auto inserted = collection_->insert(docs);
+  ASSERT_TRUE(inserted);
+  for (const auto &status : *inserted) ASSERT_TRUE(status.ok());
+  ASSERT_TRUE(collection_->flush().ok());
+
+  // Trigger the switch via a full writer. Fail after preparing the sealed
+  // segment, then retry through the iterator path without adding another row.
+  SegmentPublicationTestPeer::count_identity_checks();
+  SegmentPublicationTestPeer::fail_manifest_save();
+  std::vector<Doc> extra(1);
+  extra[0].set_pk("extra");
+  ASSERT_TRUE(extra[0].set<std::vector<float>>("vec", {1, 1, 1, 1}));
+  auto failed = collection_->insert(extra);
+  ASSERT_FALSE(failed);
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, failed.error().code());
+  EXPECT_EQ(1, SegmentPublicationTestPeer::hits_);
+  EXPECT_EQ(0u, SegmentPublicationTestPeer::identity_rows_);
+  SegmentPublicationTestPeer::clear();
+  SegmentPublicationTestPeer::count_identity_checks();
+  ASSERT_TRUE(collection_->create_iterator());
+  EXPECT_EQ(0u, SegmentPublicationTestPeer::identity_rows_);
+  ASSERT_TRUE(collection_->close().ok());
+
+  auto reader = Collection::Open(path_, {true, GetParam()});
+  ASSERT_TRUE(reader);
+  EXPECT_EQ(rows, SegmentPublicationTestPeer::identity_rows_);
+  const std::vector<float> probe{37, 1, 0, 0};
+  SearchQuery query;
+  query.topk_ = 1;
+  query.target_.field_name_ = "vec";
+  query.target_.set_vector(
+      std::string(reinterpret_cast<const char *>(probe.data()),
+                  probe.size() * sizeof(float)));
+  auto direct = (*reader)->query_internal_ids(query);
+  ASSERT_TRUE(direct);
+  ASSERT_EQ(1u, direct->ids.size());
+  EXPECT_EQ(37, direct->ids.front());
+  auto normal = (*reader)->query(query);
+  ASSERT_TRUE(normal);
+  ASSERT_EQ(1u, normal->size());
+  EXPECT_EQ("37", normal->front()->pk_ref());
+  ASSERT_TRUE((*reader)->close().ok());
+}
+
+TEST_P(SegmentPublicationTest, SingleAddTransfersRollbackOnMove) {
+  ASSERT_TRUE(collection_->create_iterator());
+  auto manifest = VersionManager::Recovery(path_);
+  ASSERT_TRUE(manifest);
+  auto version = (*manifest)->get_current_version();
+  auto metas = version.persisted_segment_metas();
+  ASSERT_EQ(1u, metas.size());
+  auto deletes = std::make_shared<DeleteStore>("publication");
+  SegmentManager manager;
+  auto open = [&](SegmentID id) {
+    return Segment::CreateAndOpen(path_, version.schema(), id, 0, nullptr,
+                                  deletes, *manifest,
+                                  SegmentOptions{false, GetParam()});
+  };
+  auto existing = open(101);
+  auto addition = open(102);
+  ASSERT_TRUE(existing && addition);
+  ASSERT_TRUE(manager.add_segment(*existing).ok());
+  const auto references = existing->use_count();
+  {
+    auto prepared = manager.prepare_add(*addition);
+    ASSERT_TRUE(prepared);
+    auto moved = std::move(*prepared);
+    EXPECT_EQ(references, existing->use_count());
+  }
+  EXPECT_EQ(1u, manager.segment_count());
+  auto prepared = manager.prepare_add(*addition);
+  ASSERT_TRUE(prepared);
+  EXPECT_EQ(references, existing->use_count());
+  manager.commit_add(std::move(*prepared));
+  EXPECT_EQ(2u, manager.segment_count());
+  EXPECT_FALSE(manager.prepare_add(*addition));
+  EXPECT_EQ(2u, manager.segment_count());
+}
+
+TEST_P(SegmentPublicationTest, FailedIteratorAllocationAfterSwitchReleasesSlot) {
+  ASSERT_TRUE(collection_->flush().ok());
+  auto before = manifests();
+  static thread_local int hits;
+  hits = 0;
+  DocIterator::Impl::before_create_ = [] {
+    ++hits;
+    throw std::bad_alloc();
+  };
+  auto failed = collection_->create_iterator();
+  SegmentPublicationTestPeer::clear();
+  ASSERT_EQ(1, hits);
+  ASSERT_FALSE(failed);
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, failed.error().code());
+  EXPECT_TRUE(failed.error().message().empty());
+  EXPECT_NE(before, manifests());  // The segment switch already committed.
+  auto retry = collection_->create_iterator();
+  ASSERT_TRUE(retry);
+  auto row = (*retry)->next();
+  ASSERT_TRUE(row && *row);
+  EXPECT_EQ("key", (*row)->pk_ref());
+  (*retry)->close();
+  ASSERT_TRUE(collection_->close().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_value("value"));
+}
+
 TEST_P(SegmentPublicationTest, FailedSegmentCreationDoesNotLeakDirectories) {
   auto directories = [&] {
     std::set<std::filesystem::path> paths;
@@ -1301,13 +1651,28 @@ TEST_P(SegmentPublicationTest, FailedSegmentCreationDoesNotLeakDirectories) {
 }
 
 TEST_P(SegmentPublicationTest, SealedSwitchCanRetryWithoutReopen) {
-  // Make dump() a no-op for the manifest. Both failures target the switch.
+  // Make dump() a no-op for the manifest. All failures target the switch.
   ASSERT_TRUE(collection_->flush().ok());
   SegmentPublicationTestPeer::fail_table_allocation();
   auto iter = collection_->create_iterator();
   ASSERT_FALSE(iter.has_value());
   EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, iter.error().code());
+  EXPECT_EQ(1, SegmentPublicationTestPeer::hits_);
   SegmentPublicationTestPeer::clear();
+
+  // The new map node already exists under the manager lock at this point.
+  const auto before_save = manifests();
+  SegmentPublicationTestPeer::fail_manifest_save();
+  auto failed = collection_->create_iterator();
+  ASSERT_FALSE(failed);
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, failed.error().code());
+  EXPECT_EQ(1, SegmentPublicationTestPeer::hits_);
+  SegmentPublicationTestPeer::clear();
+  EXPECT_EQ(before_save, manifests());
+  auto stats = collection_->stats();
+  ASSERT_TRUE(stats);
+  EXPECT_EQ(1u, stats->doc_count);
+
   ASSERT_NO_FATAL_FAILURE(block_next_manifest());
   ASSERT_FALSE(collection_->create_iterator().has_value());
   ASSERT_NO_FATAL_FAILURE(unblock());
@@ -1658,6 +2023,7 @@ TEST_P(SegmentPublicationTest, FailedCompactionCleansUpTempSegmentDirectories) {
     ASSERT_GT(proxima_before, 0u);
     SegmentPublicationTestPeer::fail_table_allocation();
     EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, vec_col->optimize().code());
+    EXPECT_EQ(1, SegmentPublicationTestPeer::hits_);
     SegmentPublicationTestPeer::clear();
     EXPECT_EQ(proxima_before, count_proxima_files());
     auto before = vec_col->fetch({"v1"});

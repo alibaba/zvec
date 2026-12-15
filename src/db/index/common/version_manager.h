@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 #include <zvec/db/schema.h>
@@ -24,6 +25,13 @@
 #include "db/index/common/meta.h"
 
 namespace zvec {
+
+// A writer checkpoint changes only these fields. The persisted segment
+// table is read directly from the locked version during serialization.
+struct WritingSegmentUpdate {
+  SegmentMeta::Ptr writing_meta;
+  std::optional<uint32_t> delete_snapshot_suffix;
+};
 
 class Version {
  public:
@@ -33,7 +41,8 @@ class Version {
 
   static Status Load(const std::string &path, Version *version);
 
-  static Status Save(const std::string &path, const Version &version);
+  static Status Save(const std::string &path, const Version &version,
+                     const WritingSegmentUpdate *update = nullptr);
 
  public:
   void set_schema(const CollectionSchema &schema) {
@@ -196,8 +205,7 @@ class VersionManager {
   // overwrite the current version
   Status apply(const Version &version);
   Status publish(Version version);
-  Status flush_writing_segment(const SegmentMeta::Ptr &meta,
-                               uint32_t delete_snapshot_path_suffix);
+  Status flush_writing_segment(WritingSegmentUpdate update);
 
   Status reset_writing_segment_meta(SegmentMeta::Ptr meta);
 
@@ -233,7 +241,11 @@ class VersionManager {
   }
 
  private:
-  Status flush_unlocked(const Version &version);
+  Status flush_unlocked(const Version &version,
+                        const WritingSegmentUpdate *update = nullptr);
+
+  friend struct SegmentPublicationTestPeer;
+  inline static thread_local void (*before_save_)(const Version &) = nullptr;
 
   const std::string path_;
   Version current_version_;

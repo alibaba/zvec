@@ -17,6 +17,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -45,6 +46,7 @@
 #include "db/common/file_helper.h"
 #include "db/common/global_resource.h"
 #include "db/common/profiler.h"
+#include "db/common/status_helper.h"
 #include "db/common/typedef.h"
 #include "db/common/utils.h"
 #include "db/doc_iterator_internal.h"
@@ -1170,7 +1172,7 @@ Status CollectionImpl::optimize(const OptimizeOptions &options) try {
   for (const auto &indexer : retired_indexers) retire(indexer);
   return Status::OK();
 } catch (const std::bad_alloc &) {
-  return Status(StatusCode::RESOURCE_EXHAUSTED, "Cannot prepare compaction");
+  return ResourceExhausted();
 }
 
 std::vector<SegmentTask::Ptr> CollectionImpl::build_compact_task(
@@ -1435,7 +1437,7 @@ Status CollectionImpl::add_column(const FieldSchema::Ptr &column_schema,
   CHECK_RETURN_STATUS(s);
   return commit_column_segments(new_schema, std::move(*staged));
 } catch (const std::bad_alloc &) {
-  return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
+  return ResourceExhausted();
 }
 
 Status CollectionImpl::drop_column(const std::string &column_name) try {
@@ -1471,7 +1473,7 @@ Status CollectionImpl::drop_column(const std::string &column_name) try {
   CHECK_RETURN_STATUS(s);
   return commit_column_segments(new_schema, std::move(*staged));
 } catch (const std::bad_alloc &) {
-  return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
+  return ResourceExhausted();
 }
 
 Status CollectionImpl::alter_column(const std::string &column_name,
@@ -1518,7 +1520,7 @@ Status CollectionImpl::alter_column(const std::string &column_name,
   CHECK_RETURN_STATUS(s);
   return commit_column_segments(new_schema, std::move(*staged));
 } catch (const std::bad_alloc &) {
-  return {StatusCode::RESOURCE_EXHAUSTED, std::string{}};
+  return ResourceExhausted();
 }
 
 Result<WriteResults> CollectionImpl::insert(std::vector<Doc> &docs) {
@@ -1569,7 +1571,7 @@ Status CollectionImpl::handle_insert(Doc &doc) {
 }
 
 Result<WriteResults> CollectionImpl::write_impl(std::vector<Doc> &docs,
-                                                WriteMode mode) {
+                                                WriteMode mode) try {
   CHECK_READONLY_RETURN_STATUS_EXPECTED();
 
   std::shared_lock lock(schema_handle_mtx_);
@@ -1593,6 +1595,9 @@ Result<WriteResults> CollectionImpl::write_impl(std::vector<Doc> &docs,
         kMaxWriteBatchSize));
   }
 
+  // Reserve before the first WAL append or segment switch. Reporting an
+  // automatic flush failure must not require growing the result vector.
+  results.reserve(docs.size());
   for (auto &&doc : docs) {
     if (need_switch_to_new_segment()) {
       auto s = switch_to_new_segment_for_writing();
@@ -1615,10 +1620,12 @@ Result<WriteResults> CollectionImpl::write_impl(std::vector<Doc> &docs,
         s = Status::InvalidArgument("Invalid write mode");
     }
 
-    results.push_back(s);
+    results.push_back(std::move(s));
   }
 
   return results;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(ResourceExhausted());
 }
 
 bool CollectionImpl::need_switch_to_new_segment() const {
@@ -1637,8 +1644,7 @@ Result<SegmentManager::Ptr> CollectionImpl::stage_column_segments(
   }
   return staged;
 } catch (const std::bad_alloc &) {
-  return tl::make_unexpected(
-      Status(StatusCode::RESOURCE_EXHAUSTED, std::string{}));
+  return tl::make_unexpected(ResourceExhausted());
 }
 
 Status CollectionImpl::commit_column_segments(
@@ -1661,7 +1667,7 @@ Status CollectionImpl::commit_column_segments(
   for (const auto &segment : replacements) Segment::CommitColumnChange(segment);
   return Status::OK();
 } catch (const std::bad_alloc &) {
-  return Status(StatusCode::RESOURCE_EXHAUSTED, std::string{});
+  return ResourceExhausted();
 }
 
 Status CollectionImpl::commit_schema_change_with_new_writing_segment(
@@ -1701,8 +1707,7 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
 
   return Status::OK();
 } catch (const std::bad_alloc &) {
-  return Status(StatusCode::RESOURCE_EXHAUSTED,
-                "Cannot prepare the new writing segment");
+  return ResourceExhausted();
 }
 
 Status CollectionImpl::switch_to_new_segment_for_writing(
@@ -1739,23 +1744,22 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
   version.set_next_segment_id(segment_id_allocator_.load());
 
   auto sealed = Segment::PrepareSealed(writing_segment_, *persisted_meta);
-  auto prepared = segment_manager_->prepare_update({sealed}, {});
+  auto prepared = segment_manager_->prepare_add(sealed);
   if (!prepared) return prepared.error();
   s = version_manager_->publish(std::move(version));
   CHECK_RETURN_STATUS(s);
   pending.published();
 
-  segment_manager_->commit_update(std::move(*prepared));
+  segment_manager_->commit_add(std::move(*prepared));
   writing_segment_.swap(*new_segment);
 
   return Status::OK();
 } catch (const std::bad_alloc &) {
-  return Status(StatusCode::RESOURCE_EXHAUSTED,
-                "Cannot prepare segment switch");
+  return ResourceExhausted();
 }
 
 Result<WriteResults> CollectionImpl::delete_(
-    const std::vector<std::string> &pks) {
+    const std::vector<std::string> &pks) try {
   CHECK_READONLY_RETURN_STATUS_EXPECTED();
 
   std::shared_lock lock(schema_handle_mtx_);
@@ -1765,17 +1769,23 @@ Result<WriteResults> CollectionImpl::delete_(
 
   // TODO: The granularity of the write_lock is too coarse.
   std::lock_guard write_lock(write_mtx_);
+  WriteResults results;
+  if (pks.size() > results.max_size()) {
+    return tl::make_unexpected(ResourceExhausted());
+  }
+  results.reserve(pks.size());
   if (!pks.empty() && !writing_segment_->writable()) {
     auto s = switch_to_new_segment_for_writing();
     CHECK_RETURN_STATUS_EXPECTED(s);
   }
-  WriteResults results;
   for (auto &&pk : pks) {
     Status s = writing_segment_->Delete(pk);
-    results.push_back(s);
+    results.push_back(std::move(s));
   }
 
   return results;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(ResourceExhausted());
 }
 
 Status CollectionImpl::delete_by_filter(const std::string &filter) {
@@ -3106,7 +3116,7 @@ Result<std::unique_ptr<DocIterator::Impl>> CollectionImpl::prepare_iterate(
 }
 
 Result<DocIterator::Ptr> CollectionImpl::create_iterator(
-    const IteratorOptions &options) {
+    const IteratorOptions &options) try {
   // Iterators and maintenance operations are mutually exclusive (see the
   // contract in collection.h); fail fast instead of blocking here.
   std::shared_lock maintenance_lock(maintenance_mtx_, std::try_to_lock);
@@ -3124,13 +3134,17 @@ Result<DocIterator::Ptr> CollectionImpl::create_iterator(
     return tl::make_unexpected(impl_result.error());
   }
   auto impl = std::move(impl_result.value());
-  // Assign before incrementing: the assignment can throw (std::function
-  // heap allocation), and a count bump without a working release_slot
-  // would never drain.
-  impl->release_slot = [this] { decrement_active_iterators(); };
+  // Don't arm the callback while construction can still fail. Destroying
+  // an armed Impl here would reacquire schema_handle_mtx_ on this thread.
+  std::function<void()> release_slot = [this] { decrement_active_iterators(); };
+  auto *raw_impl = impl.get();
+  if (DocIterator::Impl::before_create_) DocIterator::Impl::before_create_();
+  auto iterator = std::make_shared<DocIterator>(std::move(impl));
+  raw_impl->release_slot = std::move(release_slot);
   ++active_iterators_;
-
-  return std::make_shared<DocIterator>(std::move(impl));
+  return iterator;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(ResourceExhausted());
 }
 
 void CollectionImpl::decrement_active_iterators() {

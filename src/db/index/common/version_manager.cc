@@ -29,6 +29,7 @@
 #include <zvec/ailego/utility/string_helper.h>
 #include <zvec/db/status.h>
 #include "db/common/file_helper.h"
+#include "db/common/status_helper.h"
 #include "db/common/typedef.h"
 #include "db/index/common/manifest_codec.h"
 #include "db/index/common/type_helper.h"
@@ -77,7 +78,8 @@ Status Version::Load(const std::string &path, Version *version) {
   return Status::OK();
 }
 
-Status Version::Save(const std::string &path, const Version &version) {
+Status Version::Save(const std::string &path, const Version &version,
+                     const WritingSegmentUpdate *update) {
   std::ofstream ofs;
   ailego::FileHelper::OpenOfstream(ofs, path, std::ios::binary);
   if (!ofs.is_open()) {
@@ -90,9 +92,13 @@ Status Version::Save(const std::string &path, const Version &version) {
   manifest.schema = std::make_shared<CollectionSchema>(version.schema());
   manifest.enable_mmap = version.enable_mmap();
   manifest.persisted_segment_metas = version.persisted_segment_metas();
-  manifest.writing_segment_meta = version.writing_segment_meta();
+  manifest.writing_segment_meta =
+      update ? update->writing_meta : version.writing_segment_meta();
   manifest.id_map_path_suffix = version.id_map_path_suffix();
-  manifest.delete_snapshot_path_suffix = version.delete_snapshot_path_suffix();
+  manifest.delete_snapshot_path_suffix =
+      update && update->delete_snapshot_suffix
+          ? *update->delete_snapshot_suffix
+          : version.delete_snapshot_path_suffix();
   manifest.next_segment_id = version.next_segment_id();
 
   std::string encoded;
@@ -288,20 +294,22 @@ Status VersionManager::flush() {
   return flush_unlocked(current_version_);
 }
 
-Status VersionManager::flush_writing_segment(
-    const SegmentMeta::Ptr &meta, uint32_t delete_snapshot_path_suffix) {
+Status VersionManager::flush_writing_segment(WritingSegmentUpdate update) try {
   std::lock_guard lock(mtx_);
-  auto pending = current_version_;
-  pending.reset_writing_segment_meta(meta);
-  if (delete_snapshot_path_suffix != UINT32_MAX) {
-    pending.set_delete_snapshot_path_suffix(delete_snapshot_path_suffix);
+  if (!update.delete_snapshot_suffix) {
+    update.delete_snapshot_suffix = current_version_.delete_snapshot_path_suffix();
   }
-  auto status = flush_unlocked(pending);
-  if (status.ok()) current_version_ = std::move(pending);
-  return status;
+  auto status = flush_unlocked(current_version_, &update);
+  CHECK_RETURN_STATUS(status);
+  current_version_.reset_writing_segment_meta(std::move(update.writing_meta));
+  current_version_.set_delete_snapshot_path_suffix(*update.delete_snapshot_suffix);
+  return Status::OK();
+} catch (const std::bad_alloc &) {
+  return ResourceExhausted();
 }
 
-Status VersionManager::flush_unlocked(const Version &version) try {
+Status VersionManager::flush_unlocked(const Version &version,
+                                      const WritingSegmentUpdate *update) try {
   const auto next_path =
       FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, version_id_);
   const auto previous_path =
@@ -318,7 +326,8 @@ Status VersionManager::flush_unlocked(const Version &version) try {
       // Recovery ignores the temporary name.
     }
   });
-  auto status = Version::Save(temporary, version);
+  if (before_save_) before_save_(version);
+  auto status = Version::Save(temporary, version, update);
   CHECK_RETURN_STATUS(status);
   if (!ailego::File::Rename(temporary, next_path)) {
     return Status::InternalError("Failed to publish manifest: ", next_path);
@@ -333,8 +342,7 @@ Status VersionManager::flush_unlocked(const Version &version) try {
   }
   return Status::OK();
 } catch (const std::bad_alloc &) {
-  return Status(StatusCode::RESOURCE_EXHAUSTED,
-                "Insufficient memory to publish the manifest");
+  return ResourceExhausted();
 }
 
 
