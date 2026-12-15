@@ -210,6 +210,8 @@ TEST_P(SegmentPublicationTest, FailedColumnChangePreservesSealedBlocks) {
   ASSERT_NO_FATAL_FAILURE(expect_value("renamed"));
 }
 
+#if GTEST_HAS_DEATH_TEST
+
 class CrashAfterColumnReaderOpen final : public ailego::Logger {
  public:
   int init(const ailego::Params &) override {
@@ -584,6 +586,11 @@ TEST_P(SegmentPublicationDeathTest,
   EXPECT_EQ(0u, CountDirsWithSuffix(path, ".rocksdb.tmp"));
   EXPECT_EQ(0u, CountStageMarkers(path));
 }
+
+INSTANTIATE_TEST_SUITE_P(StorageModes, SegmentPublicationDeathTest,
+                         testing::Bool());
+
+#endif  // GTEST_HAS_DEATH_TEST
 
 TEST_P(SegmentPublicationTest, AlterColumnDoesNotResetMemoryLimitPoolCapacity) {
   ASSERT_TRUE(collection_->optimize().ok());
@@ -974,9 +981,6 @@ TEST_P(SegmentPublicationTest, FailedCompactionCleansUpTempSegmentDirectories) {
     vec_col.reset();
   }
 }
-
-INSTANTIATE_TEST_SUITE_P(StorageModes, SegmentPublicationDeathTest,
-                         testing::Bool());
 
 INSTANTIATE_TEST_SUITE_P(StorageModes, SegmentPublicationTest, testing::Bool());
 
