@@ -37,7 +37,7 @@ class InvertedIndexer {
 
 
   virtual ~InvertedIndexer() {
-    rocksdb_context_.close();
+    if (rocksdb_context_.db_) rocksdb_context_.close();
     LOG_INFO("Closed %s", id().c_str());
   }
 
@@ -67,6 +67,12 @@ class InvertedIndexer {
 
 
   Status flush();
+
+  // A recovery checkpoint must be closed successfully before its rename.
+  Status close() {
+    indexers_.clear();
+    return rocksdb_context_.close();
+  }
 
   Status create_snapshot(const std::string &snapshot_dir);
 

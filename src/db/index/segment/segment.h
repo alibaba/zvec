@@ -44,6 +44,9 @@ namespace zvec {
 class CombinedRecordBatchReader;
 
 struct CreateVectorIndexTask;
+namespace segment_detail {
+struct IndexStage;
+}
 
 class Segment {
  public:
@@ -163,15 +166,16 @@ class Segment {
 
   virtual bool all_vector_index_ready() const = 0;
 
-  virtual Status create_scalar_index(
-      const std::vector<std::string> &columns,
-      const IndexParams::Ptr &index_params, SegmentMeta::Ptr *new_segment_meta,
-      InvertedIndexer::Ptr *new_scalar_indexer) = 0;
+  virtual Status create_scalar_index(const std::vector<std::string> &columns,
+                                     const IndexParams::Ptr &index_params,
+                                     SegmentMeta::Ptr *new_segment_meta,
+                                     InvertedIndexer::Ptr *new_scalar_indexer,
+                                     segment_detail::IndexStage &stage) = 0;
 
-  virtual Status drop_scalar_index(
-      const std::vector<std::string> &columns,
-      SegmentMeta::Ptr *new_segment_meta,
-      InvertedIndexer::Ptr *new_scalar_indexer) = 0;
+  virtual Status drop_scalar_index(const std::vector<std::string> &columns,
+                                   SegmentMeta::Ptr *new_segment_meta,
+                                   InvertedIndexer::Ptr *new_scalar_indexer,
+                                   segment_detail::IndexStage &stage) = 0;
 
   virtual Status reload_scalar_index(
       const CollectionSchema &schema, const SegmentMeta::Ptr &segment_meta,
@@ -180,11 +184,13 @@ class Segment {
   virtual Status create_fts_index(const std::string &column,
                                   const IndexParams::Ptr &index_params,
                                   SegmentMeta::Ptr *new_segment_meta,
-                                  FtsIndexer::Ptr *output_fts_indexer) = 0;
+                                  FtsIndexer::Ptr *output_fts_indexer,
+                                  segment_detail::IndexStage &stage) = 0;
 
   virtual Status drop_fts_index(const std::string &column,
                                 SegmentMeta::Ptr *new_segment_meta,
-                                FtsIndexer::Ptr *output_fts_indexer) = 0;
+                                FtsIndexer::Ptr *output_fts_indexer,
+                                segment_detail::IndexStage &stage) = 0;
 
   virtual Status reload_fts_index(const CollectionSchema &schema,
                                   const SegmentMeta::Ptr &segment_meta,

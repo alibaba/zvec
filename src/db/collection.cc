@@ -82,6 +82,16 @@ thread_local void (*before_sql_engine)() = nullptr;
 }  // namespace collection_detail
 
 namespace {
+// Index builders hand ownership to the task only for new checkpoints. Drain
+// all output handles before deleting any paths, including on early returns.
+void FinishIndexTasks(const std::vector<SegmentTask::Ptr> &tasks,
+                      bool published) noexcept {
+  if (!published) {
+    for (const auto &task : tasks) task->release_staged_index();
+  }
+  for (const auto &task : tasks) task->staged_index.finish(published);
+}
+
 // Own the new directory even if preparing a snapshot or version throws.
 class PendingWriter {
  public:
@@ -765,6 +775,10 @@ Status CollectionImpl::create_index(const std::string &column_name,
         "] is not supported");
   }
 
+  bool published = false;
+  auto rollback = ailego::ScopeGuard::Make([&] {
+    if (!published) FinishIndexTasks(tasks, false);
+  });
   if (!tasks.empty()) {
     s = execute_tasks(tasks);
     CHECK_RETURN_STATUS(s);
@@ -773,18 +787,20 @@ Status CollectionImpl::create_index(const std::string &column_name,
   new_version.set_schema(*new_schema);
 
   for (auto &task : tasks) {
-    auto task_info = task->task_info();
+    const auto &task_info = task->task_info();
 
     if (std::holds_alternative<CreateVectorIndexTask>(task_info)) {
-      auto create_index_task = std::get<CreateVectorIndexTask>(task_info);
+      const auto &create_index_task =
+          std::get<CreateVectorIndexTask>(task_info);
       s = new_version.update_persisted_segment_meta(
           create_index_task.output_segment_meta_);
     } else if (std::holds_alternative<CreateScalarIndexTask>(task_info)) {
-      auto create_index_task = std::get<CreateScalarIndexTask>(task_info);
+      const auto &create_index_task =
+          std::get<CreateScalarIndexTask>(task_info);
       s = new_version.update_persisted_segment_meta(
           create_index_task.output_segment_meta_);
     } else if (std::holds_alternative<CreateFtsIndexTask>(task_info)) {
-      auto fts_task = std::get<CreateFtsIndexTask>(task_info);
+      const auto &fts_task = std::get<CreateFtsIndexTask>(task_info);
       s = new_version.update_persisted_segment_meta(
           fts_task.output_segment_meta_);
     }
@@ -795,23 +811,28 @@ Status CollectionImpl::create_index(const std::string &column_name,
       new_schema, old_writing_segment, &new_version, writing_min_doc_id);
   CHECK_RETURN_STATUS(s);
 
+  published = true;
+  FinishIndexTasks(tasks, true);
+
   // 4. remove old segments or block
   for (auto &task : tasks) {
-    auto task_info = task->task_info();
+    const auto &task_info = task->task_info();
 
     if (std::holds_alternative<CreateVectorIndexTask>(task_info)) {
-      auto create_index_task = std::get<CreateVectorIndexTask>(task_info);
+      const auto &create_index_task =
+          std::get<CreateVectorIndexTask>(task_info);
       s = create_index_task.input_segment_->reload_vector_index(
           *new_schema, create_index_task.output_segment_meta_,
           create_index_task.output_vector_indexers_,
           create_index_task.output_quant_vector_indexers_);
     } else if (std::holds_alternative<CreateScalarIndexTask>(task_info)) {
-      auto create_index_task = std::get<CreateScalarIndexTask>(task_info);
+      const auto &create_index_task =
+          std::get<CreateScalarIndexTask>(task_info);
       s = create_index_task.input_segment_->reload_scalar_index(
           *new_schema, create_index_task.output_segment_meta_,
           create_index_task.output_scalar_indexer_);
     } else if (std::holds_alternative<CreateFtsIndexTask>(task_info)) {
-      auto fts_task = std::get<CreateFtsIndexTask>(task_info);
+      const auto &fts_task = std::get<CreateFtsIndexTask>(task_info);
       s = fts_task.input_segment_->reload_fts_index(
           *new_schema, fts_task.output_segment_meta_,
           fts_task.output_fts_indexer_);
@@ -942,6 +963,10 @@ Status CollectionImpl::drop_index(const std::string &column_name) {
         "] on column[", column_name, "] is not supported");
   }
 
+  bool published = false;
+  auto rollback = ailego::ScopeGuard::Make([&] {
+    if (!published) FinishIndexTasks(tasks, false);
+  });
   if (!tasks.empty()) {
     s = execute_tasks(tasks);
     CHECK_RETURN_STATUS(s);
@@ -950,18 +975,18 @@ Status CollectionImpl::drop_index(const std::string &column_name) {
   new_version.set_schema(*new_schema);
 
   for (auto &task : tasks) {
-    auto task_info = task->task_info();
+    const auto &task_info = task->task_info();
 
     if (std::holds_alternative<DropVectorIndexTask>(task_info)) {
-      auto drop_index_task = std::get<DropVectorIndexTask>(task_info);
+      const auto &drop_index_task = std::get<DropVectorIndexTask>(task_info);
       s = new_version.update_persisted_segment_meta(
           drop_index_task.output_segment_meta_);
     } else if (std::holds_alternative<DropScalarIndexTask>(task_info)) {
-      auto drop_index_task = std::get<DropScalarIndexTask>(task_info);
+      const auto &drop_index_task = std::get<DropScalarIndexTask>(task_info);
       s = new_version.update_persisted_segment_meta(
           drop_index_task.output_segment_meta_);
     } else if (std::holds_alternative<DropFtsIndexTask>(task_info)) {
-      auto fts_task = std::get<DropFtsIndexTask>(task_info);
+      const auto &fts_task = std::get<DropFtsIndexTask>(task_info);
       s = new_version.update_persisted_segment_meta(
           fts_task.output_segment_meta_);
     }
@@ -972,22 +997,25 @@ Status CollectionImpl::drop_index(const std::string &column_name) {
       new_schema, old_writing_segment, &new_version, writing_min_doc_id);
   CHECK_RETURN_STATUS(s);
 
+  published = true;
+  FinishIndexTasks(tasks, true);
+
   // 4. remove old segments or block
   for (auto &task : tasks) {
-    auto task_info = task->task_info();
+    const auto &task_info = task->task_info();
 
     if (std::holds_alternative<DropVectorIndexTask>(task_info)) {
-      auto drop_index_task = std::get<DropVectorIndexTask>(task_info);
+      const auto &drop_index_task = std::get<DropVectorIndexTask>(task_info);
       s = drop_index_task.input_segment_->reload_vector_index(
           *new_schema, drop_index_task.output_segment_meta_,
           drop_index_task.output_vector_indexers_);
     } else if (std::holds_alternative<DropScalarIndexTask>(task_info)) {
-      auto drop_index_task = std::get<DropScalarIndexTask>(task_info);
+      const auto &drop_index_task = std::get<DropScalarIndexTask>(task_info);
       s = drop_index_task.input_segment_->reload_scalar_index(
           *new_schema, drop_index_task.output_segment_meta_,
           drop_index_task.output_scalar_indexer_);
     } else if (std::holds_alternative<DropFtsIndexTask>(task_info)) {
-      auto fts_task = std::get<DropFtsIndexTask>(task_info);
+      const auto &fts_task = std::get<DropFtsIndexTask>(task_info);
       s = fts_task.input_segment_->reload_fts_index(
           *new_schema, fts_task.output_segment_meta_,
           fts_task.output_fts_indexer_);
@@ -2747,6 +2775,7 @@ void CollectionImpl::cleanup_orphan_column_artifacts(
     const std::string artifact =
         marker_name.substr(0, marker_name.size() - marker_suffix.size());
     constexpr char kIndexPrefix[] = "scalar.index.";
+    constexpr char kFtsPrefix[] = "fts.";
     constexpr char kIndexSuffix[] = ".rocksdb";
     constexpr char kScalarPrefix[] = "scalar.";
     constexpr char kParquetSuffix[] = ".parquet";
@@ -2773,6 +2802,8 @@ void CollectionImpl::cleanup_orphan_column_artifacts(
     return match(kIndexPrefix, sizeof(kIndexPrefix) - 1, kIndexSuffix,
                  sizeof(kIndexSuffix) - 1, BlockType::SCALAR_INDEX, true,
                  false) ||
+           match(kFtsPrefix, sizeof(kFtsPrefix) - 1, kIndexSuffix,
+                 sizeof(kIndexSuffix) - 1, BlockType::FTS_INDEX, true, false) ||
            match(kScalarPrefix, sizeof(kScalarPrefix) - 1, kParquetSuffix,
                  sizeof(kParquetSuffix) - 1, BlockType::SCALAR, false, true) ||
            match(kScalarPrefix, sizeof(kScalarPrefix) - 1, kIpcSuffix,

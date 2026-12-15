@@ -481,16 +481,18 @@ class MockSegment : public Segment {
     return true;
   }
 
-  Status create_scalar_index(
-      const std::vector<std::string> &columns,
-      const IndexParams::Ptr &index_params, SegmentMeta::Ptr *new_segment_meta,
-      InvertedIndexer::Ptr *new_scalar_indexer) override {
+  Status create_scalar_index(const std::vector<std::string> &columns,
+                             const IndexParams::Ptr &index_params,
+                             SegmentMeta::Ptr *new_segment_meta,
+                             InvertedIndexer::Ptr *new_scalar_indexer,
+                             segment_detail::IndexStage &stage) override {
     return Status::OK();
   }
 
   Status drop_scalar_index(const std::vector<std::string> &columns,
                            SegmentMeta::Ptr *new_segment_meta,
-                           InvertedIndexer::Ptr *new_scalar_indexer) override {
+                           InvertedIndexer::Ptr *new_scalar_indexer,
+                           segment_detail::IndexStage &stage) override {
     return Status::OK();
   }
 
@@ -509,13 +511,15 @@ class MockSegment : public Segment {
   Status create_fts_index(const std::string &column,
                           const IndexParams::Ptr &index_params,
                           SegmentMeta::Ptr *new_segment_meta,
-                          FtsIndexer::Ptr *output_fts_indexer) override {
+                          FtsIndexer::Ptr *output_fts_indexer,
+                          segment_detail::IndexStage &stage) override {
     return Status::OK();
   }
 
   Status drop_fts_index(const std::string &column,
                         SegmentMeta::Ptr *new_segment_meta,
-                        FtsIndexer::Ptr *output_fts_indexer) override {
+                        FtsIndexer::Ptr *output_fts_indexer,
+                        segment_detail::IndexStage &stage) override {
     return Status::OK();
   }
 

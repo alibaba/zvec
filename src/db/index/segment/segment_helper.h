@@ -155,9 +155,28 @@ inline bool CleanupFailed(CleanupStep step) {
   return cleanup_fault && cleanup_fault(step);
 }
 
+enum class Presence { Exists, NotFound, Error };
+Presence CheckPath(const std::string &path);
+bool RemoveAndConfirm(const std::string &path, bool directory);
+
 // A false result leaves the marker for the next writable open.
 bool CleanupColumnArtifact(const std::string &path, bool checkpoint,
                            bool referenced);
+
+// Own only a newly reserved checkpoint. A successful builder transfers
+// this responsibility to its task until the collection publishes.
+struct IndexStage {
+  IndexStage() = default;
+  IndexStage(const IndexStage &) = delete;
+  IndexStage &operator=(const IndexStage &) = delete;
+
+  ~IndexStage() noexcept {
+    finish(false);
+  }
+
+  void finish(bool published) noexcept;
+  std::string path;
+};
 
 inline uint64_t BlockKey(BlockType type, BlockID id) {
   return (static_cast<uint64_t>(type) << 32) | id;
@@ -445,6 +464,11 @@ class SegmentTask {
     return task_info_;
   }
 
+  void release_staged_index() noexcept;
+
+  // Declared before task_info_ so the output handles are destroyed first.
+  segment_detail::IndexStage staged_index;
+
  private:
   TaskInfo task_info_;
 };
@@ -458,11 +482,13 @@ class SegmentHelper {
 
   static Status ExecuteCreateVectorIndexTask(CreateVectorIndexTask &task);
 
-  static Status ExecuteCreateScalarIndexTask(CreateScalarIndexTask &task);
+  static Status ExecuteCreateScalarIndexTask(CreateScalarIndexTask &task,
+                                             segment_detail::IndexStage &stage);
 
   static Status ExecuteDropVectorIndexTask(DropVectorIndexTask &task);
 
-  static Status ExecuteDropScalarIndexTask(DropScalarIndexTask &task);
+  static Status ExecuteDropScalarIndexTask(DropScalarIndexTask &task,
+                                           segment_detail::IndexStage &stage);
 
  public:
   static Status ReduceScalar(const CollectionSchema::Ptr schema,
@@ -476,6 +502,12 @@ class SegmentHelper {
                              std::vector<BlockMeta> *output_block_metas,
                              uint64_t *min_doc_id, uint64_t *max_doc_id,
                              uint32_t *doc_count);
+
+  // Rebuild the mutable indexes of the writing segment before WAL replay.
+  static Status RebuildWritingIndexes(
+      const CollectionSchema &schema, const SegmentMeta &meta,
+      const std::string &segment_path,
+      const std::vector<BaseForwardStore::Ptr> &stores, size_t row_count);
 
   static Status ReduceScalarIndex(
       InvertedIndexer::Ptr indexer,
