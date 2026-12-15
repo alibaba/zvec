@@ -43,12 +43,12 @@ inline size_t CosineCoordinateCount(const IndexMeta &meta) {
 // Normalize before rounding to the storage type. Leave the previous record
 // intact if the accumulated vectors do not define a finite direction.
 template <typename T>
-inline void WriteCosineDirection(const std::vector<double> &sums, char *dst) {
+inline bool WriteCosineCoordinates(const std::vector<double> &sums, char *dst) {
   double squared_norm = 0;
   for (double value : sums) {
     squared_norm += value * value;
   }
-  if (squared_norm == 0 || !std::isfinite(squared_norm)) return;
+  if (squared_norm == 0 || !std::isfinite(squared_norm)) return false;
 
   const double scale = 1.0 / std::sqrt(squared_norm);
   for (double value : sums) {
@@ -56,9 +56,15 @@ inline void WriteCosineDirection(const std::vector<double> &sums, char *dst) {
     std::memcpy(dst, &coordinate, sizeof(T));
     dst += sizeof(T);
   }
+  return true;
+}
+
+template <typename T>
+inline void WriteCosineDirection(const std::vector<double> &sums, char *dst) {
+  if (!WriteCosineCoordinates<T>(sums, dst)) return;
   // The trailing float can be unaligned for odd FP16 dimensions.
   constexpr float unit = 1.f;
-  std::memcpy(dst, &unit, sizeof(unit));
+  std::memcpy(dst + sums.size() * sizeof(T), &unit, sizeof(unit));
 }
 
 }  // namespace zvec::core

@@ -830,6 +830,11 @@ class NumericalInnerProductKmeansContext {
       mutex_.unlock();
     }
 
+    //! Unrounded coordinate sums for spherical centroid updates.
+    const std::vector<double> &sums() const {
+      return accum_;
+    }
+
     //! Retrieve the centroid of vectors
     void centroid(ValueType *out, size_t dim) const {
       ailego_check_with(dim == accum_.size(), "Unmatched dimension");

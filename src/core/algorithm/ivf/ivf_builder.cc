@@ -706,6 +706,14 @@ int IVFBuilder::parse_clustering_params(const ailego::Params &params) {
   params.get(PARAM_IVF_BUILDER_CLUSTER_AUTO_TUNING, &cluster_auto_tuning_);
 
   cluster_class_ = params.get_as_string(PARAM_IVF_BUILDER_CLUSTER_CLASS);
+  if (cluster_class_.empty()) {
+    // OptKmeansCluster does not support custom metric
+    cluster_class_ = (meta_.metric_name() == kMipsMetricName ||
+                      (turbo_quantizer_ && meta_.metric_name() == "Cosine"))
+                         ? "KmeansCluster"
+                         : "OptKmeansCluster";
+    LOG_INFO("Using [%s] as default cluster class", cluster_class_.c_str());
+  }
   for (size_t i = 1; i <= centroid_num_vec_.size(); ++i) {
     std::string level_params_key =
         PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + std::to_string(i);
@@ -784,59 +792,27 @@ int IVFBuilder::prepare_trainer_params(ailego::Params &params) {
   }
   params.set(STRATIFIED_TRAINER_CLUSTER_COUNT, cluster_count);
 
-  const bool cosine = IsFloatingPointCosine(converted_meta_);
-  const bool default_cosine = cluster_class_.empty() && cosine;
-  std::string resolved = cluster_class_;
-  if (resolved.empty()) {
-    resolved = (default_cosine || meta_.metric_name() == kMipsMetricName)
-                   ? "KmeansCluster"
-                   : "OptKmeansCluster";
-    LOG_INFO("Using [%s] as default cluster class", resolved.c_str());
-  }
-
   std::vector<std::string> classes;
-  ailego::StringHelper::Split(resolved, CENTROID_SEPERATOR, &classes);
+  if (IsFloatingPointCosine(converted_meta_)) {
+    ailego::StringHelper::Split(cluster_class_, CENTROID_SEPERATOR, &classes);
+  }
   for (size_t i = 1; i <= cluster_params_.size(); ++i) {
     std::string level_params_key =
         STRATIFIED_TRAINER_PARAMS_IN_LEVEL_PREFIX + std::to_string(i);
     auto level = cluster_params_[i - 1];
-    auto fallback = [&](const std::string &from, const std::string &to) {
-      if (level.has(from) && !level.has(to)) level[to] = level[from];
-    };
-    const bool map_optkmeans = default_cosine && !turbo_quantizer_;
-    if (map_optkmeans) {
-      fallback(OPTKMEANS_CLUSTER_COUNT, KMEANS_CLUSTER_COUNT);
-      fallback(OPTKMEANS_CLUSTER_MAX_ITERATIONS, KMEANS_CLUSTER_MAX_ITERATIONS);
-      fallback(OPTKMEANS_CLUSTER_EPSILON, KMEANS_CLUSTER_EPSILON);
-      fallback(OPTKMEANS_CLUSTER_SHARD_FACTOR, KMEANS_CLUSTER_SHARD_FACTOR);
-      if (level.has(OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH) ||
-          level.has(OPTKMEANS_CLUSTER_ASSUMPTION_FREE)) {
-        LOG_WARN(
-            "IVF level %zu uses KmeansCluster and ignores OptKmeans "
-            "Markov chain length and assumption-free options",
-            i);
-      }
-    }
-    // Empty seeds would otherwise consume nprobe slots in the routing index.
-    // A single class applies to every level. With zero iterations the
-    // seeds have no assignment counts yet and must all be retained.
-    const bool nonzero_iters =
-        !level.has(KMEANS_CLUSTER_MAX_ITERATIONS) ||
-        level.get_as_uint32(KMEANS_CLUSTER_MAX_ITERATIONS) != 0;
-    if (map_optkmeans && nonzero_iters) {
-      fallback(OPTKMEANS_CLUSTER_PURGE_EMPTY, KMEANS_CLUSTER_PURGE_EMPTY);
-    }
+    // Empty centers consume probes, but seeds have no counts at iteration 0.
     const size_t index = classes.size() == 1 ? 0 : i - 1;
-    const bool is_kmeans =
-        index < classes.size() && (classes[index] == "KmeansCluster" ||
-                                   classes[index] == "BatchKmeansCluster");
-    if (cosine && is_kmeans && nonzero_iters &&
-        !level.has(KMEANS_CLUSTER_PURGE_EMPTY)) {
+    if (index < classes.size() &&
+        (classes[index] == "KmeansCluster" ||
+         classes[index] == "BatchKmeansCluster") &&
+        !level.has(KMEANS_CLUSTER_PURGE_EMPTY) &&
+        (!level.has(KMEANS_CLUSTER_MAX_ITERATIONS) ||
+         level.get_as_uint32(KMEANS_CLUSTER_MAX_ITERATIONS) != 0)) {
       level.set(KMEANS_CLUSTER_PURGE_EMPTY, true);
     }
     params.set(level_params_key, std::move(level));
   }
-  params.set(STRATIFIED_TRAINER_CLASS_NAME, resolved);
+  params.set(STRATIFIED_TRAINER_CLASS_NAME, cluster_class_);
 
   return 0;
 }

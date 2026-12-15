@@ -148,9 +148,9 @@ class LloydCluster {
     g(this, pool);
   }
 
-  //! Cluster one time
+  //! Assign features and accumulate statistics without rounding the centers.
   template <typename ThreadPoolType>
-  bool cluster_once(ThreadPoolType &pool, double *cost) {
+  bool assign(ThreadPoolType &pool) {
     if (centroids_.empty()) {
       RandomCentroidsGenerator<LloydCluster, ThreadPoolType> g;
       this->init_centroids(pool, g);
@@ -192,6 +192,13 @@ class LloydCluster {
       group->submit(Closure::New(this, &LloydCluster::cluster_cache_features));
     }
     group->wait_finish();
+    return true;
+  }
+
+  //! Cluster one time
+  template <typename ThreadPoolType>
+  bool cluster_once(ThreadPoolType &pool, double *cost) {
+    if (!assign(pool)) return false;
 
     *cost = 0.0;
     for (size_t i = 0, n = centroids_.count(); i != n; ++i) {
