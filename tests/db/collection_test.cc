@@ -3504,6 +3504,132 @@ TEST_F(CollectionTest, Feature_Optimize_Cancel) {
   ASSERT_NO_FATAL_FAILURE(check_data());
 }
 
+TEST_F(CollectionTest, Feature_Optimize_CancelHnswBulkBuild) {
+  namespace fs = std::filesystem;
+  using Clock = std::chrono::steady_clock;
+  constexpr int kRows = 8192;
+  constexpr int kDim = 64;
+  CollectionSchema schema("bulk_build_cancel");
+  // FP32 HNSW on mmap storage packs a new graph with HnswBulkBuilder instead
+  // of the streaming merge exercised by Feature_Optimize_Cancel.
+  auto hnsw = std::make_shared<HnswIndexParams>(MetricType::L2, 16, 200);
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "vec", DataType::VECTOR_FP32, kDim, false, hnsw))
+                  .ok());
+  ASSERT_NO_FATAL_FAILURE(create(schema));
+  std::mt19937 rng(1009);
+  std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+  std::vector<Doc> docs(kRows);
+  std::vector<std::string> ids;
+  for (int i = 0; i < kRows; ++i) {
+    std::vector<float> vec(kDim);
+    for (float &v : vec) v = uniform(rng);
+    ids.push_back(std::to_string(i));
+    docs[i].set_pk(ids.back());
+    docs[i].set("vec", std::move(vec));
+  }
+  for (int begin = 0; begin < kRows; begin += kMaxWriteBatchSize) {
+    std::vector<Doc> batch(docs.begin() + begin,
+                           docs.begin() + begin + kMaxWriteBatchSize);
+    ASSERT_NO_FATAL_FAILURE(
+        expect_write(collection_->insert(batch), batch.size()));
+  }
+  // A short-lived iterator seals the input for a single-segment rebuild.
+  ASSERT_TRUE(collection_->create_iterator().has_value());
+
+  // Optimize can remove files while the directory is being listed.
+  auto files = [&](auto &&match) {
+    std::set<fs::path> paths;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(col_path, ec), end;
+         !ec && it != end; it.increment(ec)) {
+      std::error_code type_ec;
+      if (it->is_regular_file(type_ec) &&
+          match(it->path().filename().string())) {
+        paths.insert(it->path());
+      }
+    }
+    return paths;
+  };
+  auto vector_files = [&] {
+    return files([](const std::string &name) {
+      return name.rfind("vec.", 0) == 0 && name.find(".hnsw-") == name.npos;
+    });
+  };
+  auto build_scratch = [&] {
+    return files([](const std::string &name) {
+      return name.find(".hnsw-build.") != name.npos ||
+             name.find(".hnsw-pack.") != name.npos;
+    });
+  };
+  SearchQuery query;
+  query.topk_ = 10;
+  query.target_.field_name_ = "vec";
+  query.target_.query_params_ = std::make_shared<HnswQueryParams>(300);
+  const auto &first = docs.front().get_ref<std::vector<float>>("vec");
+  query.target_.set_vector(
+      std::string(reinterpret_cast<const char *>(first.data()),
+                  first.size() * sizeof(float)));
+  auto check_data = [&] {
+    ASSERT_EQ(collection_->stats().value().doc_count, kRows);
+    auto result = collection_->fetch(ids);
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    for (int i = 0; i < kRows; ++i) {
+      ASSERT_NE(result->at(ids[i]), nullptr) << i;
+      ASSERT_EQ(*result->at(ids[i]), docs[i]) << i;
+    }
+    auto hits = collection_->query(query);
+    ASSERT_TRUE(hits.has_value()) << hits.error().message();
+    ASSERT_EQ(hits->size(), 10u);
+    EXPECT_EQ(hits->front()->pk(), ids.front());
+  };
+
+  const auto old_files = vector_files();
+  auto optimizer = std::async(std::launch::async, [&] {
+    return collection_->optimize(OptimizeOptions{1});
+  });
+  // The scratch graph exists only while HnswBulkBuilder inserts vectors and
+  // packs the result, so cancellation lands inside the bulk build.
+  while (build_scratch().empty()) {
+    ASSERT_NE(optimizer.wait_for(std::chrono::milliseconds(1)),
+              std::future_status::ready)
+        << "optimize finished without a bulk HNSW build";
+  }
+  const auto requested = Clock::now();
+  ASSERT_TRUE(collection_->cancel_optimize());
+  ASSERT_EQ(optimizer.wait_for(std::chrono::seconds(30)),
+            std::future_status::ready);
+  const auto cancel_latency = Clock::now() - requested;
+  ASSERT_EQ(optimizer.get().code(), StatusCode::CANCELLED);
+  EXPECT_FALSE(collection_->cancel_optimize());
+  EXPECT_TRUE(build_scratch().empty());
+  EXPECT_EQ(vector_files(), old_files);
+  ASSERT_EQ(collection_->stats().value().index_completeness.at("vec"), 0.0f);
+  ASSERT_NO_FATAL_FAILURE(check_data());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(check_data());
+
+  // The same single-worker build, run to completion, sets the time scale.
+  // Had the workers ignored the request, cancellation would have waited for
+  // nearly all of it.
+  const auto started = Clock::now();
+  ASSERT_TRUE(collection_->optimize(OptimizeOptions{1}).ok());
+  const auto full_build = Clock::now() - started;
+  EXPECT_LT(cancel_latency * 4, full_build)
+      << "cancel took "
+      << std::chrono::duration_cast<std::chrono::milliseconds>(cancel_latency)
+             .count()
+      << " ms, a full build "
+      << std::chrono::duration_cast<std::chrono::milliseconds>(full_build)
+             .count()
+      << " ms";
+  EXPECT_TRUE(build_scratch().empty());
+  ASSERT_EQ(collection_->stats().value().index_completeness.at("vec"), 1.0f);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(check_data());
+}
+
 TEST_F(CollectionTest, Feature_Optimize_Concurrent_ReadWrite_NonBlocking) {
   // Regression: optimize() no longer blocks writes/reads for its whole
   // duration. Insert, Fetch and Query must all make progress during the
@@ -4417,7 +4543,8 @@ TEST_F(CollectionTest, OptimizeRetriesOnlyItsOwnFailedIndexUnlinks) {
     DirectoryWriteBlockerForTest probe(col_path);
     if (!probe.enabled()) GTEST_SKIP() << probe.skip_reason();
   }
-  // Multiple input blocks require both a merged raw block and a quantized graph.
+  // Multiple input blocks require both a merged raw block and a quantized
+  // graph.
   for (int start = 0; start < 4096; start += 1024) {
     ASSERT_TRUE(TestHelper::CollectionInsertDoc(
                     collection_, start, start + 1024, false, false, true)
