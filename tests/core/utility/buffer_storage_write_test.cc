@@ -33,6 +33,8 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_helper.h>
 #include <zvec/core/framework/index_mapping.h>
+#include <zvec/core/framework/index_unpacker.h>
+#include "utility/utility_params.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
 
 using namespace zvec;
@@ -1455,15 +1457,16 @@ TEST_F(BufferStorageWriteTest, CR_ConcurrentWriteAndResize) {
 // chain split. After reopen, ALL segments must be findable.
 // (Tests fix for reserve()-induced dangling pointer in append_segment.)
 TEST_F(BufferStorageWriteTest, CR_ChainSplitAllSegmentsAccessible) {
-  const int kNumSegments =
-      50;  // Enough to trigger chain split with default 4096 meta capacity
+  // The names alone exceed the directory capacity on 4 and 16 KiB pages.
+  const int kNumSegments = 50;
+  const std::string prefix(400, 's');
 
   {
     auto storage = open_writable();
     ASSERT_TRUE(storage);
 
     for (int i = 0; i < kNumSegments; ++i) {
-      std::string name = "chain_seg_" + std::to_string(i);
+      std::string name = prefix + std::to_string(i);
       ASSERT_EQ(0, storage->append(name, 4096))
           << "Failed to append segment " << i;
       auto seg = storage->get(name);
@@ -1477,12 +1480,20 @@ TEST_F(BufferStorageWriteTest, CR_ChainSplitAllSegmentsAccessible) {
     EXPECT_EQ(0, storage->close());
   }
 
-  // Reopen and verify ALL segments are present and readable
-  {
-    auto storage = open_read_only();
+  // All read-only backends must follow the main-format directory chain.
+  for (const char *backend :
+       {"BufferStorage", "BufferReadStorage", "MMapFileReadStorage"}) {
+    SCOPED_TRACE(backend);
+    auto storage = IndexFactory::CreateStorage(backend);
     ASSERT_TRUE(storage);
+    ASSERT_EQ(0, storage->init({}));
+    const int opened =
+        std::strcmp(backend, "BufferStorage") == 0
+            ? storage->open(file_path_, IndexStorage::OpenOptions{false, true})
+            : storage->open(file_path_, false);
+    ASSERT_EQ(0, opened);
     for (int i = 0; i < kNumSegments; ++i) {
-      std::string name = "chain_seg_" + std::to_string(i);
+      std::string name = prefix + std::to_string(i);
       auto seg = storage->get(name);
       ASSERT_TRUE(seg) << "Segment " << name
                        << " missing after reopen (chain-split bug?)";
@@ -1493,6 +1504,45 @@ TEST_F(BufferStorageWriteTest, CR_ChainSplitAllSegmentsAccessible) {
           << "Data mismatch for " << name;
     }
     EXPECT_EQ(0, storage->close());
+  }
+}
+
+TEST_F(BufferStorageWriteTest, UnpackLimitsSpanChainedDirectories) {
+  auto writer = open_writable();
+  ASSERT_TRUE(writer);
+  ASSERT_EQ(0, writer->close());
+
+  IndexMapping mapping;
+  ASSERT_EQ(0, mapping.open(file_path_, false, true));
+  const size_t directory_bytes = mapping.footer().segments_meta_size;
+  // Two half-directory names force the second segment into a new directory.
+  ASSERT_EQ(0, mapping.append(std::string(directory_bytes / 2, 'a'), 1));
+  ASSERT_EQ(0, mapping.append(std::string(directory_bytes / 2, 'b'), 1));
+  ASSERT_EQ(1u, mapping.footer().segment_count);
+  ASSERT_EQ(0, mapping.flush());
+  mapping.close();
+
+  for (const char *backend : {"BufferReadStorage", "MMapFileReadStorage"}) {
+    SCOPED_TRACE(backend);
+    auto reader = IndexFactory::CreateStorage(backend);
+    ASSERT_TRUE(reader);
+    IndexUnpacker::Limits limits;
+    limits.max_segments = 3;  // IndexVersion and the two appended segments.
+    limits.max_directory_bytes = 2 * directory_bytes;
+    ailego::Params params;
+    params.set(READ_STORAGE_UNPACK_LIMITS, limits);
+    ASSERT_EQ(0, reader->init(params));
+    ASSERT_EQ(0, reader->open(file_path_, false));
+
+    auto fewer_segments = limits;
+    --fewer_segments.max_segments;
+    auto fewer_bytes = limits;
+    --fewer_bytes.max_directory_bytes;
+    for (const auto &insufficient : {fewer_segments, fewer_bytes}) {
+      params.set(READ_STORAGE_UNPACK_LIMITS, insufficient);
+      ASSERT_EQ(0, reader->init(params));
+      EXPECT_EQ(IndexError_NoMemory, reader->open(file_path_, false));
+    }
   }
 }
 

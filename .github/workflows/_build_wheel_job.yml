@@ -22,6 +22,11 @@ on:
         required: false
         type: boolean
         default: true
+      build_only:
+        description: "Only build wheel to warm caches (skip wheel tests, artifact upload, and publish)"
+        required: false
+        type: boolean
+        default: false
     secrets:
       PYPI_API_TOKEN:
         required: false
@@ -32,6 +37,8 @@ jobs:
     runs-on: ${{ inputs.runner }}
     permissions:
       contents: read
+    env:
+      CCACHE_COMPILERCHECK: content
 
     steps:
       - name: Checkout code
@@ -40,7 +47,37 @@ jobs:
           submodules: recursive
           fetch-tags: true
           fetch-depth: 0
-      
+
+      - name: Compute Arrow cache key (macOS)
+        if: runner.os == 'macOS'
+        id: arrow_rev
+        run: |
+          echo "sha=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          COMPILER_VER=$(clang++ -dumpfullversion -dumpversion 2>/dev/null || clang++ -dumpversion)
+          SDK_VER=$(xcrun --show-sdk-version)
+          echo "compiler_ver=${COMPILER_VER}" >> "$GITHUB_OUTPUT"
+          echo "sdk_ver=${SDK_VER}" >> "$GITHUB_OUTPUT"
+          echo "ARROW_CACHE_DIR=$RUNNER_TEMP/zvec-arrow-cache" >> "$GITHUB_ENV"
+        shell: bash
+
+      - name: Cache prebuilt Apache Arrow (macOS)
+        id: arrow_cache
+        if: runner.os == 'macOS'
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/zvec-arrow-cache
+          key: arrow-v2-wheel-${{ inputs.runner }}-${{ steps.arrow_rev.outputs.compiler_ver }}-sdk${{ steps.arrow_rev.outputs.sdk_ver }}-macosx11.0-Release-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
+
+      - name: Setup ccache (macOS)
+        if: runner.os == 'macOS'
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          # Avoid slow/broken Homebrew builds on macOS (especially Intel macOS).
+          install: binary
+          key: wheel-${{ inputs.runner }}
+          max-size: 600M
+          save: ${{ inputs.build_only || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}
+
       - name: Set up Python (for cibuildwheel controller)
         uses: actions/setup-python@v7
         with:
@@ -50,6 +87,33 @@ jobs:
         run: |
           pip install --upgrade pip
           pip install cibuildwheel==3.4.0
+
+      - name: Prebuild Apache Arrow for wheel cache (macOS)
+        if: runner.os == 'macOS' && steps.arrow_cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          NPROC=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+          CCACHE_BIN=$(command -v ccache)
+          python3 -m venv "$RUNNER_TEMP/arrow-build-venv"
+          "$RUNNER_TEMP/arrow-build-venv/bin/python" -m pip install cmake==3.30.0 ninja==1.11.1
+          PATH="$RUNNER_TEMP/arrow-build-venv/bin:$PATH" \
+          MACOSX_DEPLOYMENT_TARGET=11.0 \
+          cmake -S . -B "$RUNNER_TEMP/arrow-build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_PYTHON_BINDINGS=OFF \
+            -DBUILD_C_BINDINGS=OFF \
+            -DBUILD_BENCHMARKS=OFF \
+            -DBUILD_CPP_EXAMPLES=OFF \
+            -DBUILD_ZVEC_SHARED=OFF \
+            -DBUILD_ZVEC_CORE_SHARED=OFF \
+            -DBUILD_ZVEC_AILEGO_SHARED=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER="$CCACHE_BIN" \
+            -DCMAKE_CXX_COMPILER_LAUNCHER="$CCACHE_BIN" \
+            -DZVEC_EXPORT_ARROW_DIR="$ARROW_CACHE_DIR"
+          PATH="$RUNNER_TEMP/arrow-build-venv/bin:$PATH" \
+          MACOSX_DEPLOYMENT_TARGET=11.0 \
+          cmake --build "$RUNNER_TEMP/arrow-build" --target ARROW.BUILD --parallel "$NPROC"
+          rm -rf "$RUNNER_TEMP/arrow-build" "$RUNNER_TEMP/arrow-build-venv"
 
       - name: Build wheels using cibuildwheel
         env:
@@ -62,6 +126,18 @@ jobs:
           if [[ "$CIBW_ONLY" == *-macosx_x86_64 ]]; then
             export CIBW_TEST_COMMAND='cd {project} && python .github/scripts/macos_x64_python_smoke.py && python -m pytest python/tests/test_collection_diskann.py::test_native_platform_lifecycle -o addopts= -v'
             export CIBW_TEST_REQUIRES='numpy pytest'
+          fi
+
+          if [[ "${{ inputs.build_only }}" == "true" ]]; then
+            export CIBW_TEST_SKIP="*"
+          fi
+
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            NPROC=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+            CCACHE_BIN=$(command -v ccache)
+            # Use Ninja + ccache + prebuilt Arrow and build only the _zvec
+            # Python extension target shipped in the wheel.
+            export CIBW_ENVIRONMENT_MACOS="CMAKE_GENERATOR=Ninja CMAKE_BUILD_PARALLEL_LEVEL=${NPROC} MACOSX_DEPLOYMENT_TARGET=11.0 SKBUILD_BUILD_TARGETS=_zvec CMAKE_ARGS='-DCMAKE_C_COMPILER_LAUNCHER=${CCACHE_BIN} -DCMAKE_CXX_COMPILER_LAUNCHER=${CCACHE_BIN} -DZVEC_PREBUILT_ARROW_DIR=${ARROW_CACHE_DIR} -DBUILD_ZVEC_SHARED=OFF -DBUILD_ZVEC_CORE_SHARED=OFF -DBUILD_ZVEC_AILEGO_SHARED=OFF -DBUILD_C_BINDINGS=OFF'"
           fi
 
           if [ -n "$CIBW_ONLY" ]; then
@@ -110,6 +186,7 @@ jobs:
           fi
 
       - name: Upload wheel artifacts
+        if: ${{ !inputs.build_only }}
         uses: actions/upload-artifact@v7
         with:
           name: wheels-${{ inputs.runner }}
@@ -118,7 +195,7 @@ jobs:
           retention-days: 7
 
       - name: Publish to PyPI
-        if: success() && inputs.publish && github.event_name == 'workflow_dispatch'
+        if: success() && inputs.publish && !inputs.build_only && github.event_name == 'workflow_dispatch'
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
@@ -128,7 +205,7 @@ jobs:
           twine upload --skip-existing --verbose wheelhouse/*.whl
 
       - name: Smoke test from PyPI
-        if: success() && inputs.publish && github.event_name == 'workflow_dispatch'
+        if: success() && inputs.publish && !inputs.build_only && github.event_name == 'workflow_dispatch'
         shell: bash
         env:
           PYPI_REPOSITORY_URL: ${{ inputs.pypi_repository_url }}

@@ -14,6 +14,7 @@
 
 #include "db/sqlengine/sqlengine_impl.h"
 #include <algorithm>
+#include <new>
 #include <unordered_map>
 #include <arrow/compute/initialize.h>
 #include <zvec/ailego/internal/platform.h>
@@ -94,7 +95,7 @@ SQLEngineImpl::SQLEngineImpl(zvec::Profiler::Ptr profiler)
 
 Result<DocPtrList> SQLEngineImpl::execute(
     CollectionSchema::Ptr collection, SearchQuery query,
-    const std::vector<Segment::Ptr> &segments) {
+    const std::vector<Segment::Ptr> &segments) try {
   if (segments.empty()) {
     // FTS capability errors must not depend on whether documents exist.
     if (const auto *fts_clause = query.target_.get_fts_clause()) {
@@ -138,6 +139,8 @@ Result<DocPtrList> SQLEngineImpl::execute(
         "Execute plan failed (query): ", reader.error().c_str()));
   }
   return fill_result(select_item_meta_ptrs, reader.value().get());
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(Status(StatusCode::INTERNAL_ERROR, std::string{}));
 }
 
 SearchQuery from_group_by(const GroupByVectorQuery &gq) {

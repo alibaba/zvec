@@ -30,6 +30,8 @@
 #include <zvec/ailego/io/file.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
+#include <zvec/core/framework/index_format.h>
+#include <zvec/core/framework/index_unpacker.h>
 #include "utility/utility_params.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
 
@@ -81,6 +83,65 @@ class BufferReadStorageTest : public testing::Test {
   std::string file_path_{"buffer_read_storage_warmup_test_file"};
   std::string payload_;
 };
+
+TEST(IndexFormatTest, SectionRangesEndAtTheNextHeaderOrContainerEnd) {
+  constexpr size_t start = 32;
+  constexpr size_t total = 128;
+  IndexFormat::MetaFooter footer{};
+  footer.next_meta_header_offset = 96;
+  EXPECT_TRUE(footer.contains_range(start, total, 56, 8));
+  EXPECT_FALSE(footer.contains_range(start, total, 56, 9));
+  EXPECT_FALSE(footer.contains_range(start, total, 65, 0));
+
+  for (size_t next : {start - 1, start, total + 1}) {
+    SCOPED_TRACE(next);
+    footer.next_meta_header_offset = next;
+    EXPECT_FALSE(footer.contains_range(start, total, 0, 1));
+  }
+
+  footer.next_meta_header_offset = 0;
+  EXPECT_TRUE(footer.contains_range(start, total, 88, 8));
+  EXPECT_FALSE(footer.contains_range(start, total, 88, 9));
+}
+
+TEST_F(BufferReadStorageTest, PackedLimitsApplyToBothReaders) {
+  for (const char *backend : {"BufferReadStorage", "MMapFileReadStorage"}) {
+    SCOPED_TRACE(backend);
+    auto storage = IndexFactory::CreateStorage(backend);
+    ASSERT_TRUE(storage);
+    ailego::Params params;
+    params.set(BUFFER_READ_STORAGE_WARMUP_MODE,
+               BUFFER_READ_STORAGE_WARMUP_NONE);
+    params.set(MMAPFILE_READ_STORAGE_MEMORY_LOCKED, true);
+    params.set(MMAPFILE_READ_STORAGE_MEMORY_WARMUP, true);
+    const auto packed = IndexUnpacker::Limits::Packed(2, 32, 4096);
+    params.set(READ_STORAGE_UNPACK_LIMITS, packed);
+    ASSERT_EQ(0, storage->init(params));
+    ASSERT_EQ(0, storage->open(file_path_, false));
+
+    auto too_few_segments = packed;
+    too_few_segments.max_segments = 1;
+    auto small_directory = packed;
+    small_directory.max_directory_bytes = 1;
+    auto small_version = packed;
+    small_version.max_version_bytes = 1;
+    for (const auto &limits :
+         {too_few_segments, small_directory, small_version}) {
+      params.set(READ_STORAGE_UNPACK_LIMITS, limits);
+      ASSERT_EQ(0, storage->init(params));
+      EXPECT_EQ(IndexError_NoMemory, storage->open(file_path_, false));
+      auto segment = storage->get("payload");
+      ASSERT_TRUE(segment);
+      std::array<char, 32> actual{};
+      EXPECT_EQ(actual.size(), segment->fetch(0, actual.data(), actual.size()));
+      EXPECT_EQ(0, std::memcmp(payload_.data(), actual.data(), actual.size()));
+    }
+    params.set(READ_STORAGE_UNPACK_LIMITS, "invalid");
+    EXPECT_EQ(IndexError_InvalidArgument, storage->init(params));
+    ASSERT_EQ(0, storage->init({}));
+    EXPECT_EQ(0, storage->open(file_path_, false));
+  }
+}
 
 TEST_F(BufferReadStorageTest, NoneDefersPagePopulationUntilFirstRead) {
   auto storage = create_storage(BUFFER_READ_STORAGE_WARMUP_NONE);

@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <memory>
 #include <thread>
+#include <ailego/pattern/scope_guard.h>
 #include <arrow/array/array_binary.h>
 #include <arrow/io/file.h>
 #include <arrow/ipc/reader.h>
@@ -32,6 +33,7 @@
 #include <arrow/table.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
+#include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/index/common/delete_store.h"
 #include "db/index/common/id_map.h"
@@ -126,7 +128,9 @@ TEST_P(SegmentTest, TokenizerFailureBeforeWrite) {
   auto doc = test::TestHelper::CreateDoc(0, *schema_);
   EXPECT_FALSE(segment->insert(doc).ok());
   EXPECT_FALSE(segment->has_record());
-  EXPECT_FALSE(id_map_->has(doc.pk_ref()));
+  uint64_t mapped_id = 0;
+  ASSERT_TRUE(id_map_->get(doc.pk_ref(), &mapped_id).ok());
+  EXPECT_EQ(mapped_id, INVALID_DOC_ID);
 
   auto existing = test::TestHelper::CreateDoc(1, *schema_);
   existing.set_null("content");
@@ -137,10 +141,12 @@ TEST_P(SegmentTest, TokenizerFailureBeforeWrite) {
   const auto old_id = existing.doc_id();
   existing.set<std::string>("content", "replacement");
   EXPECT_FALSE(segment->update(existing).ok());
+  existing.set_doc_id(old_id + 1);
   EXPECT_FALSE(segment->upsert(existing).ok());
+  EXPECT_EQ(existing.doc_id(), old_id + 1);
+  EXPECT_EQ(existing.get_operator(), Operator::UPSERT);
   EXPECT_FALSE(FileHelper::FileExists(wal_path));
-  uint64_t mapped_id;
-  ASSERT_TRUE(id_map_->has(existing.pk_ref(), &mapped_id));
+  ASSERT_TRUE(id_map_->get(existing.pk_ref(), &mapped_id).ok());
   EXPECT_EQ(mapped_id, old_id);
   EXPECT_FALSE(delete_store_->is_deleted(old_id));
   EXPECT_EQ(segment->doc_count(), 1);
@@ -503,9 +509,11 @@ TEST_P(SegmentTest, Recover) {
       ASSERT_EQ(ret, 0);
     }
 
+    // Upserting the same keys again replaces the rows from the first update.
     for (int i = 0; i < doc_count; i++) {
       Doc doc = test::TestHelper::CreateDoc(i, *schema_);
-      doc.set_operator(Operator::UPSERT);
+      doc.set_doc_id(2 * doc_count + i);
+      doc.set_operator(Operator::UPDATE);
       std::vector<uint8_t> buf = doc.serialize();
       auto ret = wal_file->append(std::string(buf.begin(), buf.end()));
       ASSERT_EQ(ret, 0);
@@ -513,7 +521,7 @@ TEST_P(SegmentTest, Recover) {
 
     for (int i = 0; i < doc_count; i++) {
       Doc doc = test::TestHelper::CreateDoc(i, *schema_);
-      doc.set_doc_id(i + 300);  // global doc id
+      doc.set_doc_id(3 * doc_count + i);
       doc.set_operator(Operator::DELETE);
       std::vector<uint8_t> buf = doc.serialize();
       auto ret = wal_file->append(std::string(buf.begin(), buf.end()));
@@ -564,12 +572,15 @@ TEST_P(SegmentTest, UpdateDoc) {
 
   // Create a new document to update
   Doc update_doc = test::TestHelper::CreateDoc(5, *schema_);
+  update_doc.set_doc_id(1);
   update_doc.set<std::string>("name", "updated_name");
   update_doc.set<uint32_t>("age", 99);
 
   // Update the document
   auto status = segment->update(update_doc);
   EXPECT_TRUE(status.ok()) << "Update failed: " << status.message();
+  EXPECT_TRUE(delete_store_->is_deleted(5));
+  EXPECT_FALSE(delete_store_->is_deleted(1));
 
   // after update
   count = segment->doc_count(delete_store_->make_filter());
@@ -2523,5 +2534,196 @@ TEST_P(SegmentTest, SharedLayoutCrossBlockOwnsReorderedArraysAndLocalIDs) {
   for (size_t row = 0; row < rows.size(); ++row) {
     EXPECT_TRUE(retained->column(1)->GetScalar(row).ValueOrDie()->Equals(
         arrow::UInt64Scalar(rows[row])));
+  }
+}
+
+TEST_P(SegmentTest, BufferedDirectDocFetchPreservesConcurrentReads) {
+  CollectionSchema schema(col_name_);
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "text", DataType::STRING, false))
+                  .ok());
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "number", DataType::INT64, false))
+                  .ok());
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "items", DataType::ARRAY_INT32, false))
+                  .ok());
+  auto segment = test::TestHelper::CreateSegmentWithDoc(
+      col_path_, schema, 0, 100, id_map_, delete_store_, version_manager_,
+      options_, 100, 4);
+  ASSERT_NE(segment, nullptr);
+  ASSERT_TRUE(segment->flush().ok());
+  ASSERT_TRUE(
+      test::TestHelper::SegmentInsertDoc(segment, schema, 104, 108).ok());
+  std::atomic<bool> correct{true};
+  auto check = [&]() {
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t)
+      readers.emplace_back([&, t]() {
+        for (int n = 0; n < 32; ++n) {
+          const int id = 100 + (n + t) % 8;
+          auto expected = test::TestHelper::CreateDoc(id, schema);
+          auto doc = segment->fetch(id, std::nullopt, false);
+          if (!doc || doc->pk_ref() != expected.pk_ref() ||
+              doc->doc_id() != static_cast<uint64_t>(id) ||
+              doc->get<std::string>("text") !=
+                  expected.get<std::string>("text") ||
+              doc->get<int64_t>("number") != expected.get<int64_t>("number") ||
+              doc->get<std::vector<int32_t>>("items") !=
+                  expected.get<std::vector<int32_t>>("items"))
+            correct.store(false);
+        }
+      });
+    for (auto &reader : readers) reader.join();
+    EXPECT_TRUE(correct.load());
+  };
+  check();
+  ASSERT_TRUE(segment->dump().ok());
+  size_t scalar_blocks = 0;
+  for (const auto &block : segment->meta()->persisted_blocks()) {
+    if (block.type() == BlockType::SCALAR) ++scalar_blocks;
+  }
+  ASSERT_GT(scalar_blocks, 1u);
+  check();
+  auto projected = segment->fetch(
+      103, std::vector<std::string>{"text", "unknown", "text"}, false);
+  ASSERT_NE(projected, nullptr);
+  EXPECT_FALSE(projected->has("number"));
+  EXPECT_EQ(projected->get<std::string>("text"),
+            test::TestHelper::CreateDoc(103, schema).get<std::string>("text"));
+}
+
+TEST_P(SegmentTest, FetchWhileScanRetainsCacheSpace) {
+  CollectionSchema schema(col_name_);
+  for (const auto &name : {"a", "b"}) {
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        name, DataType::STRING, false))
+                    .ok());
+  }
+  auto segment = test::TestHelper::CreateSegmentWithDoc(
+      col_path_, schema, 0, 100, id_map_, delete_store_, version_manager_,
+      options_, 100, 0);
+  ASSERT_NE(segment, nullptr);
+  auto expected = [](int row) {
+    return std::string(72 * 1024, 'a' + row % 26);
+  };
+  uint64_t doc_id = 0;
+  for (int row = 0; row < 64; ++row) {
+    Doc doc;
+    doc.set_pk("key" + std::to_string(row));
+    doc.set<std::string>("a", std::string(16 * 1024, 'x'));
+    doc.set<std::string>("b", expected(row));
+    ASSERT_TRUE(segment->insert(doc).ok());
+    if (row == 7) doc_id = doc.doc_id();
+  }
+  ASSERT_TRUE(segment->dump().ok());
+
+  // Either column fits in 5 MiB. Retaining the 1 MiB scan prevents
+  // admission of the 4.5 MiB column while both reads are live.
+  for (int i = 0; i < 4; ++i)
+    ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t available = pool.available();
+  ASSERT_GT(available, 5UL << 20);
+  const size_t pressure = available - (5UL << 20);
+  ASSERT_TRUE(pool.try_charge_external(pressure));
+  auto release =
+      ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+  auto reader = segment->scan({"a"});
+  ASSERT_NE(reader, nullptr);
+  auto batch = reader->Next();
+  ASSERT_TRUE(batch.ok());
+  ASSERT_NE(*batch, nullptr);
+  reader.reset();
+  if (!options_.enable_mmap_) {
+    EXPECT_LT(pool.available(), 64UL * 72 * 1024);
+  }
+
+  auto doc = segment->fetch(doc_id, std::vector<std::string>{"b"}, false);
+  ASSERT_NE(doc, nullptr);
+  EXPECT_EQ(doc->get<std::string>("b"), expected(7));
+  auto table = segment->fetch({"b"}, std::vector<int>{7, 8});
+  ASSERT_NE(table, nullptr);
+  ASSERT_EQ(table->column(0)->null_count(), 0);
+  for (int row = 0; row < 2; ++row)
+    EXPECT_TRUE(table->column(0)->GetScalar(row).ValueOrDie()->Equals(
+        arrow::StringScalar(expected(7 + row))));
+  EXPECT_TRUE((*batch)->ValidateFull().ok());
+}
+
+TEST_P(SegmentTest, BufferedBatchFetchPreservesBlockOrderAndOwnership) {
+  CollectionSchema schema(col_name_);
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "text", DataType::STRING, true))
+                  .ok());
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "items", DataType::ARRAY_INT32, true))
+                  .ok());
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "bytes", DataType::BINARY, false))
+                  .ok());
+  auto segment = test::TestHelper::CreateSegmentWithDoc(
+      col_path_, schema, 0, 100, id_map_, delete_store_, version_manager_,
+      options_, 100, 0);
+  ASSERT_NE(segment, nullptr);
+  for (int row = 0; row < 20; ++row) {
+    Doc doc;
+    doc.set_pk("row-" + std::to_string(row));
+    doc.set<std::string>(
+        "bytes", std::string("\0\xff", 2) + std::string(row * 19, 'a' + row));
+    if (row % 3 != 0) {
+      doc.set<std::string>("text", std::string(row * 37, 'a' + row));
+      doc.set<std::vector<int32_t>>("items", {row, -row});
+    }
+    ASSERT_TRUE(segment->insert(doc).ok());
+    if (row == 7 || row == 15) {
+      auto status = segment->flush();
+      ASSERT_TRUE(status.ok()) << status.message();
+    }
+  }
+  const std::vector<std::string> columns{"items", LOCAL_ROW_ID,  USER_ID,
+                                         "bytes", GLOBAL_DOC_ID, "text"};
+  TablePtr retained;
+  for (const std::vector<int> &rows :
+       {std::vector<int>{0, 2, 7, 8, 9, 14, 15, 16, 19},
+        std::vector<int>{19, 0, 8, 0, 15, 16, 7, 19, 3},
+        std::vector<int>{0, 2, 7, 7, 8, 9, 14, 15},
+        std::vector<int>{15, 0, 8, 0, 7, 9, 14, 8},
+        std::vector<int>{7, 2, 0, 7}}) {
+    auto result = segment->fetch(columns, rows);
+    ASSERT_NE(result, nullptr);
+    ASSERT_TRUE(result->ValidateFull().ok());
+    ASSERT_EQ(result->num_rows(), rows.size());
+    for (size_t row = 0; row < rows.size(); ++row) {
+      auto expected = segment->fetch(columns, rows[row]);
+      ASSERT_NE(expected, nullptr);
+      for (size_t col = 0; col < columns.size(); ++col) {
+        auto actual = result->column(col)->GetScalar(row);
+        ASSERT_TRUE(actual.ok());
+        ASSERT_TRUE(expected->values[col].is_scalar());
+        EXPECT_TRUE((*actual)->Equals(*expected->values[col].scalar()));
+      }
+    }
+    retained = std::move(result);
+  }
+  segment.reset();
+  for (int i = 0; i < 4; ++i) {
+    ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
+  }
+  ASSERT_TRUE(retained->ValidateFull().ok());
+  const std::vector<int> rows{7, 2, 0, 7};
+  for (size_t row = 0; row < rows.size(); ++row) {
+    auto actual = retained->GetColumnByName("bytes")->GetScalar(row);
+    ASSERT_TRUE(actual.ok());
+    EXPECT_TRUE((*actual)->Equals(
+        arrow::BinaryScalar(std::string("\0\xff", 2) +
+                            std::string(rows[row] * 19, 'a' + rows[row]))));
   }
 }

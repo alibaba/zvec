@@ -39,10 +39,11 @@ foreach(CC_SRCS ${ALL_TEST_SRCS})
     LIBS zvec
     zvec_ailego
     zvec_core
+    zvec_db_test_utils
     sparsehash
     ${CMAKE_THREAD_LIBS_INIT}
     ${CMAKE_DL_LIBS}
-    SRCS ${CC_SRCS} utils/utils.cc
+    SRCS ${CC_SRCS}
     INCS . .. ../../src
     LDFLAGS ${APPLE_FRAMEWORK_LIBS}
   )
