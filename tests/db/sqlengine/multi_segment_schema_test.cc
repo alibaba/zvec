@@ -458,10 +458,13 @@ TEST_F(MultiSegmentSchemaTest,
   EXPECT_EQ((*res)[0]->pk(), "d1");
   EXPECT_EQ((*res)[0]->get<std::vector<float>>("vec").value(),
             (std::vector<float>{5.0f, 6.0f, 7.0f, 8.0f}));
-  EXPECT_FALSE(
-      ((*res)[0]
-           ->get<std::pair<std::vector<uint32_t>, std::vector<float>>>("sparse")
-           .has_value()));
+  auto empty_sparse =
+      (*res)[0]->get<std::pair<std::vector<uint32_t>, std::vector<float>>>(
+          "sparse");
+  ASSERT_TRUE(empty_sparse.has_value());
+  EXPECT_TRUE(empty_sparse->first.empty());
+  EXPECT_TRUE(empty_sparse->second.empty());
+  EXPECT_FALSE((*res)[0]->is_null("sparse"));
 
   EXPECT_EQ((*res)[1]->pk(), "d0");
   EXPECT_EQ((*res)[1]->get<std::vector<float>>("vec").value(),
