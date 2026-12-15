@@ -1854,6 +1854,46 @@ TEST_F(BufferPoolTest, ExternalCacheRejectsOversizedEntryAndReleasesOnDestroy) {
   EXPECT_EQ(0u, memory_pool.committed());
 }
 
+TEST_F(BufferPoolTest, ExternalCacheHoldsSharedSlotThroughCompletion) {
+  auto &pool = PoolPayloadBudget::get_instance();
+  ASSERT_EQ(0, pool.init(2 * kVectorPageSize));
+  SizedExternalCache cache(/*max_concurrent_loads=*/1);
+  bool fail = true;
+  size_t expected_bytes = 0;
+  size_t releases = 0;
+  auto acquire_slot = [&] {
+    if (fail) throw std::runtime_error("injected slot failure");
+    return ScopeGuard::Make([&] {
+      // The guard runs outside the cache lock, after rollback or publication.
+      EXPECT_EQ(expected_bytes, pool.external_used());
+      EXPECT_EQ(expected_bytes ? 1u : 0u, cache.entry_count());
+      if (expected_bytes) {
+        auto published = cache.retain(kVectorPageSize);
+        EXPECT_NE(published, nullptr);
+        if (published) cache.release(kVectorPageSize);
+      }
+      ++releases;
+    });
+  };
+
+  EXPECT_THROW(cache.acquire(kVectorPageSize, acquire_slot),
+               std::runtime_error);
+  ASSERT_EQ(0u, cache.entry_count());
+  EXPECT_EQ(0u, releases);
+
+  fail = false;
+  EXPECT_EQ(nullptr, cache.acquire(3 * kVectorPageSize, acquire_slot));
+  EXPECT_EQ(1u, releases);
+  expected_bytes = kVectorPageSize;
+  ASSERT_NE(nullptr, cache.acquire(kVectorPageSize, acquire_slot));
+  EXPECT_EQ(2u, releases);
+  // A resident hit must not consult the limiter.
+  fail = true;
+  ASSERT_NE(nullptr, cache.acquire(kVectorPageSize, acquire_slot));
+  cache.release(kVectorPageSize);
+  cache.release(kVectorPageSize);
+}
+
 TEST_F(BufferPoolTest, ExternalCachePreservesPrechargedPayloadOwnership) {
   using Payload = std::shared_ptr<BudgetedMappedBuffer>;
   struct Loader {

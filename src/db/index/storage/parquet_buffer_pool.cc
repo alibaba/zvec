@@ -13,7 +13,13 @@
 // limitations under the License.
 
 #include "parquet_buffer_pool.h"
+#include <atomic>
+#include <limits>
+#include <optional>
+#include <unordered_set>
 #include <arrow/array/array_binary.h>
+#include <arrow/array/concatenate.h>
+#include <arrow/array/util.h>
 #include <arrow/io/file.h>
 #include <arrow/ipc/reader.h>
 #include <arrow/pretty_print.h>
@@ -24,35 +30,136 @@
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/utility/file_helper.h>
 
+#if defined(_WIN32) || defined(_WIN64)
+#include <io.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace zvec {
 
-ParquetBufferID::ParquetBufferID(const std::string &filename, int column,
-                                 int row_group)
-    : filename(filename), column(column), row_group(row_group) {
-  const auto path = ailego::FileHelper::PathFromUtf8(filename);
+arrow::Result<std::shared_ptr<const ParquetFileContext>>
+ParquetFileContext::make(
+    const std::string &filename,
+    std::shared_ptr<arrow::io::RandomAccessFile> opened_file,
+    std::unique_ptr<parquet::arrow::FileReader> *initial_reader) {
+  if (auto *mapped =
+          dynamic_cast<arrow::io::MemoryMappedFile *>(opened_file.get())) {
+    // Keep the existing pread-based cache loader without reopening a path
+    // that may now refer to another file.
+    const int source_fd = mapped->file_descriptor();
+    if (source_fd < 0) {
+      return arrow::Status::IOError("Opened parquet file is closed: ",
+                                    filename);
+    }
 #if defined(_WIN32) || defined(_WIN64)
-  struct _stat64 file_stat;
-  if (!path.empty() && _wstat64(path.c_str(), &file_stat) == 0) {
+    int fd = _dup(source_fd);
+#else
+    int fd = fcntl(source_fd, F_DUPFD_CLOEXEC, 0);
+#endif
+    if (fd < 0) {
+      return arrow::Status::IOError("Failed to duplicate opened parquet file: ",
+                                    filename);
+    }
+    auto readable = arrow::io::ReadableFile::Open(fd);
+    if (!readable.ok()) {
+#if defined(_WIN32) || defined(_WIN64)
+      _close(fd);
+#else
+      close(fd);
+#endif
+      return readable.status();
+    }
+    opened_file = std::move(readable).ValueOrDie();
+  }
+  std::shared_ptr<parquet::FileMetaData> metadata;
+  if (initial_reader) {
+    ARROW_ASSIGN_OR_RAISE(
+        *initial_reader,
+        parquet::arrow::OpenFile(opened_file, arrow::default_memory_pool()));
+    metadata = (*initial_reader)->parquet_reader()->metadata();
+  }
+  return std::shared_ptr<const ParquetFileContext>(
+      std::make_shared<ParquetFileContext>(filename, std::move(opened_file),
+                                           std::move(metadata)));
+}
+
+arrow::Result<std::unique_ptr<parquet::arrow::FileReader>>
+ParquetBufferID::open_reader() const {
+  auto file = opened_file();
+  if (!file) return arrow::Status::IOError("Parquet file is no longer open");
+  // Each load has independent reader state. A context without a cached
+  // footer still goes through Arrow's normal metadata read and error path.
+  parquet::arrow::FileReaderBuilder builder;
+  ARROW_RETURN_NOT_OK(builder.Open(std::move(file),
+                                   parquet::default_reader_properties(),
+                                   source_->metadata.lock()));
+  return builder.Build();
+}
+
+ParquetBufferID::ParquetBufferID(
+    const std::string &filename,
+    const std::shared_ptr<arrow::io::RandomAccessFile> &file, int column,
+    int row_group, const std::shared_ptr<parquet::FileMetaData> &metadata)
+    : column(column),
+      row_group(row_group),
+      source_(
+          std::make_shared<const Source>(Source{filename, file, metadata})) {
+  int fd = -1;
+  if (auto *readable = dynamic_cast<arrow::io::ReadableFile *>(file.get())) {
+    fd = readable->file_descriptor();
+  } else if (auto *mapped =
+                 dynamic_cast<arrow::io::MemoryMappedFile *>(file.get())) {
+    fd = mapped->file_descriptor();
+  }
+  // Identify the opened file, so a pathname replacement cannot mix the
+  // cache identity with bytes from a different file.
+#if defined(_WIN32) || defined(_WIN64)
+  BY_HANDLE_FILE_INFORMATION info;
+  if (fd >= 0 && GetFileInformationByHandle(
+                     reinterpret_cast<HANDLE>(_get_osfhandle(fd)), &info)) {
+    file_id =
+        (static_cast<uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+    device_id = info.dwVolumeSerialNumber;
+    mtime = static_cast<int64_t>(
+        (static_cast<uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
+        info.ftLastWriteTime.dwLowDateTime);
+    return;
+  }
 #else
   struct stat file_stat;
-  if (stat(filename.c_str(), &file_stat) == 0) {
-#endif
+  if (fd >= 0 && fstat(fd, &file_stat) == 0) {
     file_id = file_stat.st_ino;
+    device_id = file_stat.st_dev;
+#if defined(__APPLE__)
+    mtime = static_cast<int64_t>(file_stat.st_mtimespec.tv_sec) * 1000000000 +
+            file_stat.st_mtimespec.tv_nsec;
+#else
+    mtime = static_cast<int64_t>(file_stat.st_mtim.tv_sec) * 1000000000 +
+            file_stat.st_mtim.tv_nsec;
+#endif
+    return;
   }
-
-  std::error_code ec;
-  const auto ftime = std::filesystem::last_write_time(path, ec);
-  if (!ec) {
-    mtime = static_cast<int64_t>(ftime.time_since_epoch().count());
-  }
+#endif
+  // Backends without a local descriptor cannot safely share a pathname
+  // identity across opens. Isolate their caches for this open lifetime.
+  static std::atomic<uint64_t> next_generation{1};
+  generation = next_generation.fetch_add(1, std::memory_order_relaxed);
 }
 
 const std::string ParquetBufferID::to_string() const {
   std::string msg{"Buffer["};
-  msg += "parquet: " + filename + "[" + std::to_string(file_id) + "]" +
-         ", column: " + std::to_string(column) +
+  msg += "parquet: " + std::string(filename()) + "[" + std::to_string(file_id) +
+         "]" + ", column: " + std::to_string(column) +
          ", row_group: " + std::to_string(row_group);
   msg += ", mtime: " + std::to_string(mtime);
+  msg += ", device: " + std::to_string(device_id) +
+         ", generation: " + std::to_string(generation);
   msg += "]";
   return msg;
 }
@@ -71,53 +178,186 @@ ParquetBufferContextHandle::~ParquetBufferContextHandle() {
   }
 }
 
+namespace {
+// Bound outstanding borrowed scan buffers across readers. Leave most of the
+// managed pool available for loads; retained batches fall back to owned copies.
+std::atomic<size_t> scan_lease_bytes{0};
+
+bool ScanBufferBytes(const std::shared_ptr<arrow::ArrayData> &data,
+                     size_t limit, size_t *bytes) {
+  for (const auto &buffer : data->buffers) {
+    if (!buffer) continue;
+    const auto size = static_cast<size_t>(buffer->capacity());
+    if (size > limit - *bytes) return false;
+    *bytes += size;
+  }
+  for (const auto &child : data->child_data) {
+    if (!ScanBufferBytes(child, limit, bytes)) return false;
+  }
+  return !data->dictionary || ScanBufferBytes(data->dictionary, limit, bytes);
+}
+
+}  // namespace
+
+namespace detail {
+struct ParquetScanBufferLease {
+  ~ParquetScanBufferLease() {
+    if (auto live = registry.lock()) {
+      std::lock_guard<std::mutex> lock(live->mutex);
+      auto it = live->leases.find(key);
+      // A concurrent reader may already have replaced our expired entry.
+      if (it != live->leases.end() && it->second.expired())
+        live->leases.erase(it);
+    }
+    // Publish budget availability only after releasing the cache pin.
+    handle.reset();
+    scan_lease_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+  }
+  std::optional<ParquetBufferContextHandle> handle;
+  std::weak_ptr<ParquetScanLeaseRegistry> registry;
+  ParquetScanLeaseRegistry::Key key;
+  size_t bytes{0};
+};
+}  // namespace detail
+
+namespace {
+using ScanBufferLease = detail::ParquetScanBufferLease;
+
+std::shared_ptr<arrow::ArrayData> LeaseArrayData(
+    const std::shared_ptr<arrow::ArrayData> &source,
+    const std::shared_ptr<ScanBufferLease> &lease) {
+  auto data = source->Copy();
+  for (auto &buffer : data->buffers) {
+    if (buffer) buffer = std::shared_ptr<arrow::Buffer>(lease, buffer.get());
+  }
+  for (auto &child : data->child_data) child = LeaseArrayData(child, lease);
+  if (data->dictionary) {
+    data->dictionary = LeaseArrayData(data->dictionary, lease);
+  }
+  return data;
+}
+
+std::shared_ptr<ScanBufferLease> MakeScanLease(
+    ParquetBufferContextHandle &handle) {
+  const auto *source = handle.borrowed_data();
+  if (!source) return nullptr;
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto budget = detail::GetParquetCacheBudget(pool);
+  // Borrowing pins already-accounted cache buffers; it allocates no data.
+  // Use idle headroom to avoid copying an otherwise resident scan. Keep at
+  // least three quarters reclaimable, and restore the smaller bound when
+  // live consumers use more than half the pool. Existing leases stay valid.
+  const size_t limit =
+      budget.payload_capacity / (pool.used() <= budget.idle_limit ? 4 : 8);
+  size_t bytes = 0;
+  for (const auto &chunk : source->chunks()) {
+    if (!ScanBufferBytes(chunk->data(), limit, &bytes)) return nullptr;
+  }
+  auto lease = std::make_shared<ScanBufferLease>();
+  size_t used = scan_lease_bytes.load(std::memory_order_relaxed);
+  do {
+    if (used > limit || bytes > limit - used) return nullptr;
+  } while (!scan_lease_bytes.compare_exchange_weak(used, used + bytes,
+                                                   std::memory_order_relaxed));
+  lease->bytes = bytes;
+  lease->handle.emplace(std::move(handle));
+  return lease;
+}
+
+std::shared_ptr<arrow::ChunkedArray> MakeLeasedColumn(
+    const std::shared_ptr<ScanBufferLease> &lease) {
+  if (!lease) return nullptr;
+  const auto *source = lease->handle->borrowed_data();
+  arrow::ArrayVector chunks;
+  chunks.reserve(source->num_chunks());
+  for (const auto &chunk : source->chunks()) {
+    chunks.push_back(arrow::MakeArray(LeaseArrayData(chunk->data(), lease)));
+  }
+  return std::make_shared<arrow::ChunkedArray>(std::move(chunks),
+                                               source->type());
+}
+
+bool RetainParquetColumnBuffers(
+    const std::shared_ptr<arrow::ArrayData> &data,
+    detail::ParquetBufferPayload &payload, size_t &size,
+    std::unordered_set<const arrow::Buffer *> &seen) {
+  for (auto &buffer : data->buffers) {
+    if (!buffer) continue;
+    if (seen.insert(buffer.get()).second) {
+      const auto bytes = static_cast<size_t>(buffer->capacity());
+      if (bytes > (std::numeric_limits<size_t>::max)() - size) return false;
+      payload.arrow_refs.push_back(buffer);
+      size += bytes;
+    }
+    // Cache ownership belongs to arrow_refs, including nested values and
+    // dictionaries. Consumers either hold a pin or copy the selected data.
+    buffer =
+        std::shared_ptr<arrow::Buffer>(buffer.get(), [](arrow::Buffer *) {});
+  }
+  for (const auto &child : data->child_data) {
+    if (!RetainParquetColumnBuffers(child, payload, size, seen)) return false;
+  }
+  return !data->dictionary ||
+         RetainParquetColumnBuffers(data->dictionary, payload, size, seen);
+}
+}  // namespace
+
+std::shared_ptr<arrow::ChunkedArray>
+ParquetBufferContextHandle::borrow_for_scan(
+    const ParquetFileContext &context) && {
+  if (!arrow_) return nullptr;
+  std::shared_ptr<ScanBufferLease> lease;
+  const auto &registry = context.scan_leases_;
+  const detail::ParquetScanLeaseRegistry::Key key{buffer_id_.column,
+                                                  buffer_id_.row_group};
+  {
+    std::lock_guard<std::mutex> lock(registry->mutex);
+    auto it = registry->leases.find(key);
+    if (it != registry->leases.end()) lease = it->second.lock();
+    if (lease && !ParquetBufferIDEqual{}(lease->handle->buffer_id_, buffer_id_))
+      return nullptr;
+    if (!lease) {
+      lease = MakeScanLease(*this);
+      if (!lease) return nullptr;
+      registry->leases.insert_or_assign(key, lease);
+      lease->key = key;
+      lease->registry = registry;
+    }
+  }
+  // A reused lease already owns its pin. Consume this redundant handle only
+  // after successful lookup; admission failure must leave it usable for copy.
+  ParquetBufferContextHandle redundant(std::move(*this));
+  return MakeLeasedColumn(lease);
+}
+
+namespace {
+// ExternalCache forwards loader exceptions to every waiter in the flight.
+// Preserve Arrow's status through that channel so only admission failures
+// yield an empty cache result that can be retried as an owned scan read.
+struct ParquetReadFailure {
+  arrow::Status status;
+};
+}  // namespace
+
 bool detail::ParquetBufferLoader::load(const ParquetBufferID &buffer_id,
                                        ParquetBufferPayload &payload,
                                        size_t &size) {
-  arrow::MemoryPool *mem_pool = arrow::default_memory_pool();
-
-  std::shared_ptr<arrow::io::RandomAccessFile> input;
-  const auto &file_name = buffer_id.filename;
-  auto input_result = arrow::io::ReadableFile::Open(file_name);
-  if (!input_result.ok()) {
-    LOG_ERROR("Failed to open parquet file[%s]: %s", file_name.c_str(),
-              input_result.status().ToString().c_str());
-    return false;
-  }
-  input = *input_result;
-
-  std::unique_ptr<parquet::arrow::FileReader> reader;
-  auto reader_result = parquet::arrow::OpenFile(input, mem_pool);
-  if (!reader_result.ok()) {
-    LOG_ERROR("Failed to create parquet reader[%s]: %s", file_name.c_str(),
-              reader_result.status().ToString().c_str());
-    return false;
-  }
-  reader = std::move(*reader_result);
+  auto reader_result = buffer_id.open_reader();
+  if (!reader_result.ok()) throw ParquetReadFailure{reader_result.status()};
+  auto reader = std::move(*reader_result);
 
   int row_group = buffer_id.row_group;
   int column = buffer_id.column;
   auto s = reader->RowGroup(row_group)->Column(column)->Read(&payload.arrow);
-  if (!s.ok()) {
-    LOG_ERROR("Failed to read parquet file[%s]: %s", file_name.c_str(),
-              s.ToString().c_str());
-    payload.arrow = nullptr;
-    return false;
-  }
+  if (!s.ok()) throw ParquetReadFailure{std::move(s)};
 
   size = 0;
   payload.arrow_refs.clear();
+  std::unordered_set<const arrow::Buffer *> seen;
   for (auto &array : payload.arrow->chunks()) {
-    auto &buffers = array->data()->buffers;
-    for (size_t buf_idx = 0; buf_idx < buffers.size(); ++buf_idx) {
-      if (buffers[buf_idx] == nullptr) {
-        continue;
-      }
-      payload.arrow_refs.emplace_back(buffers[buf_idx]);
-      size += buffers[buf_idx]->capacity();
-      std::shared_ptr<arrow::Buffer> hijacked_buffer(buffers[buf_idx].get(),
-                                                     [](arrow::Buffer *) {});
-      buffers[buf_idx] = hijacked_buffer;
+    if (!RetainParquetColumnBuffers(array->data(), payload, size, seen)) {
+      throw ParquetReadFailure{
+          arrow::Status::CapacityError("Parquet column buffer size overflow")};
     }
   }
 
@@ -129,24 +369,150 @@ void detail::ParquetBufferLoader::clear(ParquetBufferPayload &payload) const {
   payload.arrow_refs.clear();
 }
 
-ParquetBufferContextHandle ParquetBufferPool::acquire_buffer(
-    ParquetBufferID buffer_id) {
-  auto arrow = cache_.acquire(buffer_id);
-  if (!arrow) {
-    LOG_ERROR("Failed to acquire parquet buffer: %s",
-              buffer_id.to_string().c_str());
-    return ParquetBufferContextHandle();
+std::shared_ptr<arrow::ChunkedArray> ParquetBufferPool::acquire(
+    const ParquetBufferID &buffer_id, arrow::Status *error) {
+  try {
+    auto data = cache_for(buffer_id).acquire(
+        buffer_id, [this] { return LoadSlot(*this); });
+    if (!data && !error) {
+      LOG_ERROR("Failed to acquire parquet buffer: %s",
+                buffer_id.to_string().c_str());
+    }
+    return data;
+  } catch (const ParquetReadFailure &failure) {
+    if (error) {
+      *error = failure.status;
+    } else {
+      LOG_ERROR("Failed to load %s: %s", buffer_id.to_string().c_str(),
+                failure.status.ToString().c_str());
+    }
+    return nullptr;
   }
-  return ParquetBufferContextHandle(buffer_id, arrow);
 }
 
-void ParquetBufferPool::release(ParquetBufferID buffer_id) {
-  cache_.release(buffer_id);
+arrow::Result<std::shared_ptr<arrow::ChunkedArray>>
+ParquetBufferPool::read_for_scan(
+    const ParquetFileContext &context, int column, int row_group,
+    std::unique_ptr<parquet::arrow::FileReader> &reader) {
+  auto key = context.buffer_id;
+  key.column = column;
+  key.row_group = row_group;
+  arrow::Status error;
+  auto data = acquire(key, &error);
+  ARROW_RETURN_NOT_OK(error);
+  if (data) {
+    ParquetBufferContextHandle handle(std::move(key), std::move(data));
+    auto leased = std::move(handle).borrow_for_scan(context);
+    if (leased) return leased;
+    // A lease refusal leaves the handle pinned until the copy is complete.
+    const auto *cached = handle.borrowed_data();
+    if (cached->chunks().empty()) {
+      return std::make_shared<arrow::ChunkedArray>(arrow::ArrayVector{},
+                                                   cached->type());
+    }
+    ARROW_ASSIGN_OR_RAISE(
+        auto owned,
+        arrow::Concatenate(cached->chunks(), arrow::default_memory_pool()));
+    return std::make_shared<arrow::ChunkedArray>(std::move(owned));
+  }
+
+  return read_uncached(key, &reader);
+}
+
+arrow::Result<std::shared_ptr<arrow::ChunkedArray>>
+ParquetBufferPool::read_uncached(
+    const ParquetBufferID &key,
+    std::unique_ptr<parquet::arrow::FileReader> *reuse) {
+  // The cache flight has finished and released its slot. Each caller that
+  // needs an uncached result now owns a separate decode, including waiters.
+  LoadSlot slot(*this);
+  std::unique_ptr<parquet::arrow::FileReader> local;
+  auto &reader = reuse ? *reuse : local;
+  if (!reader) {
+    ARROW_ASSIGN_OR_RAISE(reader, key.open_reader());
+  }
+  std::shared_ptr<arrow::ChunkedArray> owned;
+  ARROW_RETURN_NOT_OK(
+      reader->RowGroup(key.row_group)->Column(key.column)->Read(&owned));
+  if (!owned) return arrow::Status::Invalid("Missing decoded Parquet column");
+  return owned;
+}
+
+ParquetBufferContextHandle ParquetBufferPool::acquire_buffer(
+    ParquetBufferID buffer_id) {
+  auto arrow = acquire(buffer_id);
+  return ParquetBufferContextHandle(std::move(buffer_id), std::move(arrow));
+}
+
+ParquetBufferContextHandle ParquetBufferPool::try_acquire_buffer(
+    ParquetBufferID buffer_id) {
+  auto value = cache_for(buffer_id).retain(buffer_id);
+  return ParquetBufferContextHandle(std::move(buffer_id), std::move(value));
+}
+
+bool ParquetBufferPool::small_owned_row(const arrow::ChunkedArray &column,
+                                        int64_t row) {
+  for (const auto &chunk : column.chunks()) {
+    if (row >= chunk->length()) {
+      row -= chunk->length();
+      continue;
+    }
+    if (chunk->IsNull(row)) return true;
+    switch (chunk->type_id()) {
+      case arrow::Type::BOOL:
+      case arrow::Type::INT32:
+      case arrow::Type::INT64:
+      case arrow::Type::UINT32:
+      case arrow::Type::UINT64:
+      case arrow::Type::FLOAT:
+      case arrow::Type::DOUBLE:
+        return true;
+      case arrow::Type::STRING:
+        return static_cast<const arrow::StringArray &>(*chunk).value_length(
+                   row) <= kMaxInlineValueBytes;
+      case arrow::Type::BINARY:
+        return static_cast<const arrow::BinaryArray &>(*chunk).value_length(
+                   row) <= kMaxInlineValueBytes;
+      default:
+        return false;
+    }
+  }
+  return false;
+}
+
+void ParquetBufferPool::release(const ParquetBufferID &buffer_id) {
+  cache_for(buffer_id).release(buffer_id);
 }
 
 std::shared_ptr<arrow::ChunkedArray> ParquetBufferPool::retain(
-    ParquetBufferID buffer_id) {
-  return cache_.retain(buffer_id);
+    const ParquetBufferID &buffer_id) {
+  return cache_for(buffer_id).retain(buffer_id);
+}
+
+ParquetBufferPool::Cache &ParquetBufferPool::cache_for(
+    const ParquetBufferID &buffer_id) {
+  // Stable identity components select the lock shard; the cache still checks
+  // the full key, including the pathname, for equality.
+  const uint64_t hash = buffer_id.file_id ^ buffer_id.generation ^
+                        (static_cast<uint64_t>(buffer_id.column) * 31) ^
+                        static_cast<uint64_t>(buffer_id.row_group);
+  return caches_[hash % kCacheShards].cache;
+}
+
+ParquetBufferPool::LoadSlot::LoadSlot(ParquetBufferPool &pool) : pool_(pool) {
+  std::unique_lock<std::mutex> lock(pool_.load_mutex_);
+  pool_.load_cv_.wait(lock, [&] {
+    return pool_.active_loads_ < Cache::kDefaultMaxConcurrentLoads;
+  });
+  ++pool_.active_loads_;
+}
+
+ParquetBufferPool::LoadSlot::~LoadSlot() {
+  {
+    std::lock_guard<std::mutex> lock(pool_.load_mutex_);
+    --pool_.active_loads_;
+  }
+  pool_.load_cv_.notify_one();
 }
 
 }  // namespace zvec
