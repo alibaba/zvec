@@ -5,8 +5,11 @@ on:
     branches: [ main ]
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
+      - 'CMakeLists.txt'
       - 'pyproject.toml'
       - 'src/binding/python/**'
+      # The wheel job selects test_native_platform_lifecycle by name.
+      - 'python/tests/test_collection_diskann.py'
       - '.github/workflows/_build_wheel_job.yml'
       - '.github/workflows/nightly_macos_wheel.yml'
       - '.github/scripts/macos_x64_python_smoke.py'
