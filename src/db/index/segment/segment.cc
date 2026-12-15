@@ -55,6 +55,7 @@
 #include "db/index/column/vector_column/vector_column_indexer.h"
 #include "db/index/column/vector_column/vector_column_params.h"
 #include "db/index/common/doc_field_converter.h"
+#include "db/index/common/doc_internal.h"
 #include "db/index/common/index_filter.h"
 #include "db/index/common/meta.h"
 #include "db/index/segment/segment_helper.h"
@@ -5128,7 +5129,8 @@ Result<Doc::Ptr> SegmentImpl::read_wal_document(WalFile &wal,
                               ". Expected an ID below ", *next_doc_id, "."));
   }
   if (op != Operator::DELETE) {
-    auto status = doc->validate_and_sanitize(collection_schema_);
+    auto status =
+        internal::DocAccess::validate_and_sanitize(*doc, collection_schema_);
     if (!status.ok()) {
       return tl::make_unexpected(Status::InternalError(status.message()));
     }
