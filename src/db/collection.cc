@@ -241,7 +241,7 @@ class CollectionImpl : public Collection {
 
   std::vector<Segment::Ptr> get_all_persist_segments() const;
 
-  Segment::Ptr local_segment_by_doc_id(
+  Segment::Ptr find_segment_by_doc_id(
       uint64_t doc_id, const std::vector<Segment::Ptr> &segments) const;
 
   SegmentID allocate_segment_id() {
@@ -304,10 +304,7 @@ class CollectionImpl : public Collection {
 
   Status handle_insert(Doc &doc);
 
-  Status internal_fetch_by_doc(const Doc &doc, Doc::Ptr *doc_out);
-
  private:
-  // Helper functions for add/alter/drop column
   Status validate(const std::string &column, const FieldSchema::Ptr &schema,
                   const std::string &expression, const std::string &rename,
                   ColumnOp op);
@@ -1545,20 +1542,23 @@ Result<WriteResults> CollectionImpl::upsert(std::vector<Doc> &docs) {
   return write_impl(docs, WriteMode::UPSERT);
 }
 
-Status CollectionImpl::internal_fetch_by_doc(const Doc &doc,
-                                             Doc::Ptr *doc_out) {
-  // Called from handle_update(), i.e. under write_impl()'s write_mtx_.
-  auto segments = get_all_segments_unsafe();
+Status CollectionImpl::handle_upsert(Doc &doc) {
+  return writing_segment_->upsert(doc);
+}
+
+Status CollectionImpl::handle_update(Doc &doc) {
   uint64_t doc_id;
-  bool has = id_map_->has(doc.pk_ref(), &doc_id);
-  if (!has) {
-    return Status::NotFound("Document not found");
+  auto s = id_map_->get(doc.pk_ref(), &doc_id);
+  CHECK_RETURN_STATUS(s);
+  if (doc_id == INVALID_DOC_ID) {
+    return Status::NotFound("doc with id '", doc.pk_ref(), "' not found");
   }
   if (delete_store_->is_deleted(doc_id)) {
-    return Status::NotFound("Document already deleted");
+    return Status::NotFound("doc with id '", doc.pk_ref(),
+                            "' has been deleted");
   }
 
-  auto segment = local_segment_by_doc_id(doc_id, segments);
+  auto segment = find_segment_by_doc_id(doc_id, get_all_segments_unsafe());
   if (!segment) {
     LOG_WARN("doc_id: %zu segment not found", (size_t)doc_id);
     return Status::InternalError("Segment not found");
@@ -1569,21 +1569,8 @@ Status CollectionImpl::internal_fetch_by_doc(const Doc &doc,
     LOG_WARN("doc_id: %zu fetch doc failed", (size_t)doc_id);
     return Status::InternalError("Fetch doc failed");
   }
-  *doc_out = old_doc;
-  return Status::OK();
-}
-
-Status CollectionImpl::handle_upsert(Doc &doc) {
-  return writing_segment_->upsert(doc);
-}
-
-Status CollectionImpl::handle_update(Doc &doc) {
-  Doc::Ptr old_doc{nullptr};
-  auto s = internal_fetch_by_doc(doc, &old_doc);
-  CHECK_RETURN_STATUS(s);
-
   old_doc->merge(doc);
-  return writing_segment_->update(*old_doc);
+  return writing_segment_->update(*old_doc, doc_id);
 }
 
 Status CollectionImpl::handle_insert(Doc &doc) {
@@ -2014,7 +2001,7 @@ CollectionImpl::resolve_internal_ids(const std::vector<int64_t> &ids) const {
       resolved.emplace_back(std::nullopt);
       continue;
     }
-    const auto segment = local_segment_by_doc_id(doc_id, read_only_segments_);
+    const auto segment = find_segment_by_doc_id(doc_id, read_only_segments_);
     if (!segment || segment->doc_count_snapshot() == 0) {
       resolved.emplace_back(std::nullopt);
       continue;
@@ -2323,7 +2310,7 @@ Result<DocPtrMap> CollectionImpl::fetch(
       if (doc_id == INVALID_DOC_ID || delete_store_->is_deleted(doc_id)) {
         continue;
       }
-      auto segment = local_segment_by_doc_id(doc_id, segments);
+      auto segment = find_segment_by_doc_id(doc_id, segments);
       if (!segment) {
         LOG_WARN("doc_id: %zu segment not found", (size_t)doc_id);
         continue;
@@ -2353,7 +2340,7 @@ Result<DocPtrMap> CollectionImpl::fetch(
       results.insert({pk, nullptr});
       continue;
     }
-    auto segment = local_segment_by_doc_id(doc_id, segments);
+    auto segment = find_segment_by_doc_id(doc_id, segments);
     if (!segment) {
       LOG_WARN("doc_id: %zu segment not found", (size_t)doc_id);
       results.insert({pk, nullptr});
@@ -2727,7 +2714,7 @@ Status CollectionImpl::acquire_file_lock(bool create) {
   return Status::OK();
 }
 
-Segment::Ptr CollectionImpl::local_segment_by_doc_id(
+Segment::Ptr CollectionImpl::find_segment_by_doc_id(
     uint64_t doc_id, const std::vector<Segment::Ptr> &segments) const {
   size_t left = 0;
   size_t right = segments.size();
