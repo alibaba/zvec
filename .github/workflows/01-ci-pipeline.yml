@@ -18,6 +18,7 @@ on:
       - '.github/workflows/cache-warmup.yml'
       - '.github/workflows/continuous_bench.yml'
       - '.github/workflows/nightly_coverage.yml'
+      - '.github/workflows/nightly_macos_wheel.yml'
       - '.github/workflows/07-linux-riscv-build.yml'
       - '.github/workflows/docker/**'
       - '.github/workflows/scripts/**'
@@ -79,16 +80,6 @@ jobs:
     with:
       platform: macos-x64
       os: macos-15-intel
-
-  build-and-test-wheel-macos-x64:
-    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
-    name: Build & Test Wheel (macos-x64)
-    needs: [lint]
-    uses: ./.github/workflows/_build_wheel_job.yml
-    with:
-      runner: macos-15-intel
-      build_identifier: cp311-macosx_x86_64
-      publish: false
 
   build-and-test-linux-arm64:
     if: github.event_name != 'push' || github.ref != 'refs/heads/main'

@@ -1194,7 +1194,7 @@ function(cc_test)
   endif()
   # iOS: add sandbox helper to redirect CWD to writable directory
   if(IOS)
-    list(APPEND CC_ARGS_SRCS "${PROJECT_ROOT_DIR}/tests/ios_test_sandbox.cc")
+    list(APPEND CC_ARGS_SRCS "$<TARGET_OBJECTS:zvec_ios_test_sandbox>")
     # Arrow's iOS code references CoreFoundation symbols; link Apple frameworks
     list(APPEND CC_ARGS_LDFLAGS
       -framework CoreFoundation

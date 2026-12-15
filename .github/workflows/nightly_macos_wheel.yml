@@ -1,0 +1,19 @@
+name: Nightly macOS Intel Wheel
+
+on:
+  schedule:
+    # Daily at 02:17 China Standard Time, before the 03:00 cache warmup.
+    - cron: '17 18 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test-wheel-macos-x64:
+    name: Build & Test Wheel (macos-x64)
+    uses: ./.github/workflows/_build_wheel_job.yml
+    with:
+      runner: macos-15-intel
+      build_identifier: cp311-macosx_x86_64
+      publish: false

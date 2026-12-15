@@ -23,6 +23,11 @@ set(ZVEC_TEST_COST_buffer_storage_write_test 90)
 set(ZVEC_TEST_COST_forward_filter_collection_test 80)
 set(ZVEC_TEST_COST_flat_sparse_searcher_test 80)
 
+if(IOS)
+    # Compile once per SDK and link the constructor directly into each test.
+    add_library(zvec_ios_test_sandbox OBJECT EXCLUDE_FROM_ALL ios_test_sandbox.cc)
+endif()
+
 cc_directories(ailego)
 cc_directories(db)
 cc_directories(core)
