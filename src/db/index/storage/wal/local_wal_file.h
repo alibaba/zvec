@@ -49,11 +49,15 @@ class LocalWalFile : public WalFile {
   }
   int sync(uint64_t target) override;
 
+  // Process-wide count of successful WAL syncs for tests and benchmarks only.
   static uint64_t TotalSyncCount() {
     return total_sync_count_.load(std::memory_order_relaxed);
   }
 
  protected:
+  // The background worker can call this test hook. Subclasses that override it
+  // must call close() in their destructor to join the worker before their
+  // members are destroyed.
   virtual bool sync_file(ailego::File &file);
 
  private:
