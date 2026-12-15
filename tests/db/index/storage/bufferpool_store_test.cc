@@ -11,21 +11,62 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <memory>
+#include <mutex>
+#include <set>
+#include <shared_mutex>
 #include <thread>
 #include <arrow/api.h>
+#include <arrow/io/file.h>
+#include <arrow/io/memory.h>
 #include <arrow/result.h>
 #include <arrow/table.h>
+#include <arrow/util/byte_size.h>
 #include <gtest/gtest.h>
+#include <parquet/arrow/writer.h>
+#include <zvec/db/doc.h>
 #include "db/index/storage/bufferpool_forward_store.h"
+#include "db/index/storage/lazy_record_batch_reader.h"
+#include "db/index/storage/parquet_buffer_pool.h"
+#include "db/index/storage/selected_rows_plan.h"
 #include "utils/utils.h"
 #include "../../../ailego/buffer/pool_payload_budget.h"
 
 using namespace zvec;
+
+namespace zvec::ailego {
+struct ExternalCacheTestPeer {
+  static size_t active_loads() {
+    auto &pool = ParquetBufferPool::get_instance();
+    std::lock_guard lock(pool.load_mutex_);
+    return pool.active_loads_;
+  }
+
+  static size_t lease_count(const ParquetFileContext &context) {
+    auto &registry = *context.scan_leases_;
+    std::lock_guard lock(registry.mutex);
+    return registry.leases.size();
+  }
+
+  static size_t joined_readers(const ParquetBufferID &key) {
+    auto &cache = ParquetBufferPool::get_instance().cache_for(key);
+    std::shared_lock lock(cache.mutex_);
+    auto iter = cache.table_.find(key);
+    if (iter == cache.table_.end() || !iter->second.loading) return 0;
+    return iter->second.load_state->waiters;
+  }
+};
+}  // namespace zvec::ailego
 
 class BufferPoolStoreTest : public testing::Test {
  protected:
@@ -45,7 +86,6 @@ class BufferPoolStoreTest : public testing::Test {
   }
   std::string parquet_path = "test.parquet";
 };
-
 
 TEST_F(BufferPoolStoreTest, ParquetFetch) {
   auto store = std::make_shared<BufferPoolForwardStore>(parquet_path);
@@ -439,4 +479,751 @@ TEST_F(BufferPoolStoreTest, PhysicSchema) {
   ASSERT_NE(store, nullptr);
   EXPECT_TRUE(store->open().ok());
   EXPECT_NE(store->physic_schema(), nullptr);
+}
+
+namespace {
+
+arrow::Status WriteParquetTable(const std::string &path,
+                                const arrow::Table &table, int64_t chunk_size) {
+  ARROW_ASSIGN_OR_RAISE(auto out, arrow::io::FileOutputStream::Open(path));
+  ARROW_RETURN_NOT_OK(parquet::arrow::WriteTable(
+      table, arrow::default_memory_pool(), out, chunk_size));
+  return out->Close();
+}
+
+arrow::Status WriteContextFile(const std::string &path, int64_t base) {
+  arrow::Int64Builder values;
+  for (int64_t r = 0; r < 8; ++r) ARROW_RETURN_NOT_OK(values.Append(base + r));
+  ARROW_ASSIGN_OR_RAISE(auto arr, values.Finish());
+  auto tbl = arrow::Table::Make(
+      arrow::schema({arrow::field("value", arrow::int64())}), {arr});
+  return WriteParquetTable(path, *tbl, 4);
+}
+
+void RecycleCache() {
+  for (int i = 0; i < 4; ++i)
+    ailego::BlockEvictionQueue::get_instance().batch_recycle(1 << 20);
+}
+
+struct ColdReadBarrier {
+  arrow::Status before_read() {
+    std::unique_lock<std::mutex> lock(mutex);
+    ++calls;
+    const bool first = armed && hold_first && calls == 1;
+    if (first) cv.wait(lock, [&] { return !hold_first || released; });
+    if (fail || calls == fail_on_call)
+      return arrow::Status::IOError("injected parquet read failure");
+    if (!armed || released || first) return arrow::Status::OK();
+    readers.insert(std::this_thread::get_id());
+    cv.notify_all();
+    cv.wait(lock, [&] { return released; });
+    return arrow::Status::OK();
+  }
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::set<std::thread::id> readers;
+  int calls{0};
+  int fail_on_call{-1};
+  bool hold_first{false};
+  bool armed{false};
+  bool released{false};
+  bool fail{false};
+};
+
+class BlockingReadFile : public arrow::io::RandomAccessFile {
+ public:
+  BlockingReadFile(std::shared_ptr<arrow::io::RandomAccessFile> source,
+                   std::shared_ptr<ColdReadBarrier> barrier)
+      : source_(std::move(source)), barrier_(std::move(barrier)) {}
+  arrow::Status Close() override { return source_->Close(); }
+  bool closed() const override { return source_->closed(); }
+  arrow::Result<int64_t> Tell() const override { return source_->Tell(); }
+  arrow::Status Seek(int64_t pos) override { return source_->Seek(pos); }
+  arrow::Result<int64_t> GetSize() override { return source_->GetSize(); }
+  arrow::Result<int64_t> Read(int64_t n, void *out) override {
+    return source_->Read(n, out);
+  }
+  arrow::Result<std::shared_ptr<arrow::Buffer>> Read(int64_t n) override {
+    return source_->Read(n);
+  }
+  arrow::Result<int64_t> ReadAt(int64_t pos, int64_t n, void *out) override {
+    ARROW_RETURN_NOT_OK(barrier_->before_read());
+    return source_->ReadAt(pos, n, out);
+  }
+  arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t pos,
+                                                       int64_t n) override {
+    ARROW_RETURN_NOT_OK(barrier_->before_read());
+    return source_->ReadAt(pos, n);
+  }
+
+ private:
+  std::shared_ptr<arrow::io::RandomAccessFile> source_;
+  std::shared_ptr<ColdReadBarrier> barrier_;
+};
+
+}  // namespace
+
+TEST_F(BufferPoolStoreTest, SelectedRowsPlanLayoutsAndBounds) {
+  arrow::Int64Builder b0, b1;
+  for (int64_t r = 0; r < 8; ++r) {
+    ASSERT_TRUE(b0.Append(r).ok());
+    ASSERT_TRUE(b1.Append(100 + r).ok());
+  }
+  auto a0 = b0.Finish().ValueOrDie();
+  auto a1 = b1.Finish().ValueOrDie();
+  const detail::SelectedRowsPlan::Rows rows{7, 0, 3, 7};
+  detail::SelectedRowsPlan plan(rows);
+  auto check = [&](const arrow::ArrayVector &chunks, int64_t base) {
+    arrow::ChunkedArray col(chunks);
+    ASSERT_TRUE(plan.prepare(col).ok());
+    std::vector<int64_t> got;
+    ASSERT_TRUE(plan.visit<arrow::Int64Array>(
+                        col,
+                        [&](const arrow::Int64Array &c, int64_t r, int) {
+                          got.push_back(c.Value(r));
+                          return arrow::Status::OK();
+                        })
+                    .ok());
+    EXPECT_EQ(got, (std::vector<int64_t>{base + 7, base, base + 3, base + 7}));
+  };
+  check({a0->Slice(0, 3), a0->Slice(3)}, 0);
+  check({a1->Slice(0, 3), a1->Slice(3)}, 100);
+  check({a1->Slice(0, 5), a1->Slice(5)}, 100);
+  check({a0}, 0);
+  arrow::ChunkedArray short_col(a0->Slice(0, 5));
+  EXPECT_TRUE(plan.prepare(short_col).IsIndexError());
+  arrow::ChunkedArray empty_col(arrow::ArrayVector{}, arrow::int64());
+  const detail::SelectedRowsPlan::Rows empty_rows;
+  detail::SelectedRowsPlan empty_plan(empty_rows);
+  EXPECT_TRUE(empty_plan.prepare(empty_col).ok());
+  EXPECT_TRUE(plan.prepare(empty_col).IsIndexError());
+}
+
+TEST_F(BufferPoolStoreTest, OwnedScalarBatchAndDocReadsMatchAllTypes) {
+  arrow::BooleanBuilder f;
+  arrow::Int32Builder i32;
+  arrow::Int64Builder i64;
+  arrow::UInt32Builder u32;
+  arrow::UInt64Builder u64, doc_ids;
+  arrow::FloatBuilder flt;
+  arrow::DoubleBuilder dbl;
+  arrow::StringBuilder str, pks;
+  arrow::BinaryBuilder bin;
+  std::vector<arrow::ArrayBuilder *> builders{&f,   &i32, &i64, &u32, &u64,
+                                              &flt, &dbl, &str, &bin};
+  for (int r = 0; r < 6; ++r) {
+    ASSERT_TRUE(doc_ids.Append(100 + r).ok());
+    ASSERT_TRUE(pks.Append(std::string(256, 'p') + std::to_string(r)).ok());
+    if (r == 2) {
+      for (auto *b : builders) ASSERT_TRUE(b->AppendNull().ok());
+      continue;
+    }
+    ASSERT_TRUE(f.Append(r % 2 != 0).ok());
+    ASSERT_TRUE(i32.Append(-100 - r).ok());
+    ASSERT_TRUE(i64.Append(-(int64_t{1} << 40) - r).ok());
+    ASSERT_TRUE(u32.Append(4000000000u + r).ok());
+    ASSERT_TRUE(u64.Append((uint64_t{1} << 63) + r).ok());
+    ASSERT_TRUE(flt.Append(r + 0.5f).ok());
+    ASSERT_TRUE(dbl.Append(r + 0.125).ok());
+    ASSERT_TRUE(str.Append(r ? std::string("a\0b", 3) : "").ok());
+    ASSERT_TRUE(bin.Append(r ? std::string("\0\xff", 2) : "").ok());
+  }
+  arrow::ArrayVector arrays{doc_ids.Finish().ValueOrDie(),
+                            pks.Finish().ValueOrDie()};
+  arrow::FieldVector fields{arrow::field(GLOBAL_DOC_ID, arrow::uint64()),
+                            arrow::field(USER_ID, arrow::utf8())};
+  std::vector<std::string> cols{GLOBAL_DOC_ID, USER_ID};
+  for (size_t c = 0; c < builders.size(); ++c) {
+    auto arr = builders[c]->Finish().ValueOrDie();
+    cols.push_back("c" + std::to_string(c));
+    fields.push_back(arrow::field(cols.back(), arr->type()));
+    arrays.push_back(std::move(arr));
+  }
+  const auto path = std::filesystem::absolute(parquet_path).string();
+  auto src = arrow::Table::Make(arrow::schema(fields), arrays);
+  ASSERT_TRUE(WriteParquetTable(path, *src, 2).ok());
+  auto store = std::make_shared<BufferPoolForwardStore>(path);
+  ASSERT_TRUE(store->open().ok());
+
+  const std::vector<int> rows{5, 0, 2, 3, 1, 4, 5};
+  auto batch_cols = cols;
+  batch_cols.push_back(LOCAL_ROW_ID);
+  auto tbl = store->fetch(batch_cols, rows);
+  ASSERT_NE(tbl, nullptr);
+  ASSERT_TRUE(tbl->ValidateFull().ok());
+  for (size_t c = 0; c < batch_cols.size(); ++c) {
+    for (size_t r = 0; r < rows.size(); ++r) {
+      auto got = tbl->column(c)->GetScalar(r).ValueOrDie();
+      if (batch_cols[c] == LOCAL_ROW_ID) {
+        EXPECT_TRUE(got->Equals(arrow::UInt64Scalar(rows[r])));
+      } else {
+        auto exp = src->column(c)->GetScalar(rows[r]).ValueOrDie();
+        EXPECT_TRUE(got->Equals(*exp));
+      }
+    }
+  }
+  auto point = store->fetch(cols, 5);
+  ASSERT_NE(point, nullptr);
+  for (size_t c = 0; c < cols.size(); ++c)
+    EXPECT_TRUE(point->values[c].scalar()->Equals(
+        *src->column(c)->GetScalar(5).ValueOrDie()));
+  auto doc0 = store->fetch_doc(cols, src->schema(), 0);
+  auto doc2 = store->fetch_doc(cols, src->schema(), 2);
+  auto doc5 = store->fetch_doc(cols, src->schema(), 5);
+  ASSERT_NE(doc0, nullptr);
+  ASSERT_NE(doc2, nullptr);
+  ASSERT_NE(doc5, nullptr);
+  EXPECT_FALSE(doc2->has("c0"));
+  EXPECT_EQ(doc5->get<bool>("c0"), true);
+  EXPECT_EQ(doc5->get<std::string>("c7"), std::string("a\0b", 3));
+  EXPECT_EQ(doc5->get<std::string>("c8"), std::string("\0\xff", 2));
+
+  auto file = arrow::io::ReadableFile::Open(path).ValueOrDie();
+  auto ctx = ParquetFileContext::make(path, file).ValueOrDie();
+  std::weak_ptr<arrow::Buffer> cached;
+  {
+    auto key = ctx->buffer_id;
+    key.column = 1;
+    auto h = ParquetBufferPool::get_instance().acquire_buffer(key);
+    ASSERT_NE(h.data(), nullptr);
+    cached = h.data()->chunk(0)->data()->buffers[2];
+  }
+  store.reset();
+  RecycleCache();
+  EXPECT_TRUE(cached.expired());
+  EXPECT_EQ(doc0->pk_ref(), std::string(256, 'p') + "0");
+}
+
+TEST_F(BufferPoolStoreTest,
+       BatchAndCrossBlockFetchHandlesListsAndMixedResidency) {
+  auto make_tbl = [](const std::string &prefix) {
+    arrow::Int32Builder ids;
+    arrow::StringBuilder text;
+    auto child = std::make_shared<arrow::Int32Builder>();
+    arrow::ListBuilder items(arrow::default_memory_pool(), child);
+    for (int i = 0; i < 12; ++i) {
+      EXPECT_TRUE(ids.Append(i).ok());
+      if (i % 3 == 0) {
+        EXPECT_TRUE(text.AppendNull().ok());
+        EXPECT_TRUE(items.AppendNull().ok());
+      } else {
+        EXPECT_TRUE(text.Append(prefix + std::string(4096, 'a' + i)).ok());
+        EXPECT_TRUE(items.Append().ok());
+        EXPECT_TRUE(child->Append(i).ok());
+        EXPECT_TRUE(child->AppendNull().ok());
+      }
+    }
+    return arrow::Table::Make(
+        arrow::schema({arrow::field("id", arrow::int32()),
+                       arrow::field("text", arrow::utf8()),
+                       arrow::field("items", arrow::list(arrow::int32()))}),
+        {ids.Finish().ValueOrDie(), text.Finish().ValueOrDie(),
+         items.Finish().ValueOrDie()});
+  };
+  const auto other = parquet_path + ".second.parquet";
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    std::error_code ec;
+    std::filesystem::remove(other, ec);
+  });
+  auto src_a = make_tbl("A:");
+  auto src_b = make_tbl("B:");
+  ASSERT_TRUE(WriteParquetTable(parquet_path, *src_a, 4).ok());
+  ASSERT_TRUE(WriteParquetTable(other, *src_b, 4).ok());
+  auto s0 = std::make_shared<BufferPoolForwardStore>(parquet_path);
+  auto s1 = std::make_shared<BufferPoolForwardStore>(other);
+  ASSERT_TRUE(s0->open().ok() && s1->open().ok());
+  // Leave "text" cold while "id" and "items" are resident.
+  ASSERT_NE(s0->fetch({"id", "items"}, {0, 4, 8}), nullptr);
+  ASSERT_NE(s1->fetch({"id", "items"}, {0, 4, 8}), nullptr);
+  auto tbl = BufferPoolForwardStore::fetch_blocks(
+      {"items", "text", "id"},
+      {{s0.get(), {{3, 0}, {0, 11}, {4, 5}}}, {s1.get(), {{1, 4}, {2, 9}}}}, 5);
+  ASSERT_NE(tbl, nullptr);
+  ASSERT_TRUE(tbl->ValidateFull().ok());
+  s0.reset();
+  s1.reset();
+  RecycleCache();
+  EXPECT_TRUE(tbl->column(2)->GetScalar(0).ValueOrDie()->Equals(
+      arrow::Int32Scalar(11)));
+  EXPECT_TRUE(tbl->column(1)->GetScalar(2).ValueOrDie()->Equals(
+      *src_b->GetColumnByName("text")->GetScalar(9).ValueOrDie()));
+  EXPECT_FALSE(tbl->column(0)->GetScalar(3).ValueOrDie()->is_valid);
+  EXPECT_TRUE(tbl->column(0)->GetScalar(4).ValueOrDie()->Equals(
+      *src_a->GetColumnByName("items")->GetScalar(5).ValueOrDie()));
+}
+
+TEST_F(BufferPoolStoreTest, DirectDocOwnsArraysAndDeclinesUnsupported) {
+  arrow::UInt64Builder ids;
+  arrow::StringBuilder pks;
+  auto bvals = std::make_shared<arrow::BooleanBuilder>();
+  auto svals = std::make_shared<arrow::StringBuilder>();
+  auto uvals = std::make_shared<arrow::Int16Builder>();
+  arrow::ListBuilder blist(arrow::default_memory_pool(), bvals);
+  arrow::ListBuilder slist(arrow::default_memory_pool(), svals);
+  arrow::ListBuilder ulist(arrow::default_memory_pool(), uvals);
+  const std::vector<std::string> big{"", std::string("a\0b", 3),
+                                     std::string(4096, 'x')};
+  for (int r = 0; r < 4; ++r) {
+    ASSERT_TRUE(ids.Append(10 + r).ok());
+    ASSERT_TRUE(pks.Append("pk" + std::to_string(r)).ok());
+    ASSERT_TRUE(ulist.Append().ok() && uvals->Append(r).ok());
+    if (r == 1) {
+      ASSERT_TRUE(blist.AppendNull().ok() && slist.AppendNull().ok());
+      continue;
+    }
+    ASSERT_TRUE(blist.Append().ok() && slist.Append().ok());
+    if (r == 0) {
+      ASSERT_TRUE(bvals->Append(true).ok() && bvals->Append(false).ok());
+      for (const auto &v : big) ASSERT_TRUE(svals->Append(v).ok());
+    } else if (r == 3) {
+      ASSERT_TRUE(svals->AppendNull().ok());
+    }
+  }
+  auto src = arrow::Table::Make(
+      arrow::schema({arrow::field(GLOBAL_DOC_ID, arrow::uint64()),
+                     arrow::field(USER_ID, arrow::utf8()),
+                     arrow::field("bl", arrow::list(arrow::boolean())),
+                     arrow::field("sl", arrow::list(arrow::utf8())),
+                     arrow::field("ul", arrow::list(arrow::int16()))}),
+      {ids.Finish().ValueOrDie(), pks.Finish().ValueOrDie(),
+       blist.Finish().ValueOrDie(), slist.Finish().ValueOrDie(),
+       ulist.Finish().ValueOrDie()});
+  ASSERT_TRUE(WriteParquetTable(parquet_path, *src, 2).ok());
+  auto store = std::make_shared<BufferPoolForwardStore>(parquet_path);
+  ASSERT_TRUE(store->open().ok());
+  const std::vector<std::string> ok_cols{GLOBAL_DOC_ID, USER_ID, "bl", "sl"};
+  auto ok_schema = arrow::schema(SelectFields(src->schema(), ok_cols));
+  // Unsupported element type (INT16) declines before pinning.
+  const auto before = ailego::MemoryLimitPool::get_instance().used();
+  const std::vector<std::string> bad_cols{GLOBAL_DOC_ID, USER_ID, "ul"};
+  EXPECT_EQ(
+      store->fetch_doc(bad_cols,
+                       arrow::schema(SelectFields(src->schema(), bad_cols)), 0),
+      nullptr);
+  EXPECT_EQ(ailego::MemoryLimitPool::get_instance().used(), before);
+
+  auto d0 = store->fetch_doc(ok_cols, ok_schema, 0);
+  auto d1 = store->fetch_doc(ok_cols, ok_schema, 1);
+  auto d2 = store->fetch_doc(ok_cols, ok_schema, 2);
+  // Null child element declines and falls back to Arrow scalar path.
+  EXPECT_EQ(store->fetch_doc(ok_cols, ok_schema, 3), nullptr);
+  ASSERT_NE(store->fetch(ok_cols, 3), nullptr);
+  store.reset();
+  RecycleCache();
+  ASSERT_NE(d0, nullptr);
+  EXPECT_EQ(d0->get<std::vector<bool>>("bl"), (std::vector<bool>{true, false}));
+  EXPECT_EQ(d0->get<std::vector<std::string>>("sl"), big);
+  ASSERT_NE(d1, nullptr);
+  EXPECT_FALSE(d1->has("sl"));
+  ASSERT_NE(d2, nullptr);
+  EXPECT_EQ(d2->get<std::vector<std::string>>("sl"),
+            std::vector<std::string>{});
+}
+
+TEST_F(BufferPoolStoreTest, RejectedListColumnsStillServePointAndBatchFetch) {
+  auto child = std::make_shared<arrow::StringBuilder>();
+  arrow::ListBuilder lists(arrow::default_memory_pool(), child);
+  arrow::UInt64Builder ids;
+  arrow::StringBuilder keys;
+  auto val = [](int r) { return std::string(32768, 'a' + r); };
+  for (int r = 0; r < 8; ++r) {
+    ASSERT_TRUE(ids.Append(100 + r).ok() &&
+                keys.Append(std::to_string(r)).ok());
+    if (r == 1) {
+      ASSERT_TRUE(lists.AppendNull().ok());
+    } else {
+      ASSERT_TRUE(lists.Append().ok() && child->Append(val(r)).ok());
+    }
+  }
+  auto items = lists.Finish().ValueOrDie();
+  auto schema = arrow::schema({arrow::field(GLOBAL_DOC_ID, arrow::uint64()),
+                               arrow::field(USER_ID, arrow::utf8()),
+                               arrow::field("items", items->type())});
+  auto src = arrow::Table::Make(
+      schema, {ids.Finish().ValueOrDie(), keys.Finish().ValueOrDie(), items});
+  ASSERT_TRUE(WriteParquetTable(parquet_path, *src, 4).ok());
+
+  RecycleCache();
+  auto &mem = ailego::PoolPayloadBudget::get_instance();
+  constexpr size_t pressure = (10UL << 20) - (64UL << 10);
+  ASSERT_TRUE(mem.try_charge_external(pressure));
+  auto release =
+      ailego::ScopeGuard::Make([&] { mem.release_external(pressure); });
+  BufferPoolForwardStore store(parquet_path);
+  ASSERT_TRUE(store.open().ok());
+  auto doc = store.fetch_doc({GLOBAL_DOC_ID, USER_ID, "items"}, schema, 5);
+  ASSERT_NE(doc, nullptr);
+  EXPECT_EQ(doc->get<std::vector<std::string>>("items"),
+            std::vector<std::string>{val(5)});
+  auto pt = store.fetch({"items"}, 3);
+  ASSERT_NE(pt, nullptr);
+  EXPECT_TRUE(
+      pt->values[0].scalar()->Equals(*items->GetScalar(3).ValueOrDie()));
+  auto tbl = store.fetch({"items"}, {7, 1, 4, 0, 7});
+  ASSERT_NE(tbl, nullptr);
+  EXPECT_TRUE(tbl->column(0)->GetScalar(0).ValueOrDie()->Equals(
+      *items->GetScalar(7).ValueOrDie()));
+  EXPECT_EQ(ailego::ExternalCacheTestPeer::active_loads(), 0u);
+}
+
+TEST_F(BufferPoolStoreTest, ParquetCacheChargesAndOwnsArrayChildren) {
+  auto vals = std::make_shared<arrow::StringBuilder>();
+  arrow::ListBuilder builder(arrow::default_memory_pool(), vals);
+  for (int r = 0; r < 128; ++r) {
+    ASSERT_TRUE(builder.Append().ok());
+    for (int i = 0; i < 16; ++i)
+      ASSERT_TRUE(vals->Append(std::string(64, 'x')).ok());
+  }
+  auto arr = builder.Finish().ValueOrDie();
+  auto tbl = arrow::Table::Make(
+      arrow::schema({arrow::field("v", arr->type())}), {arr});
+  ASSERT_TRUE(WriteParquetTable(parquet_path, *tbl, 128).ok());
+  auto input = arrow::io::ReadableFile::Open(parquet_path).ValueOrDie();
+  auto ctx = ParquetFileContext::make(parquet_path, input).ValueOrDie();
+  detail::ParquetBufferLoader loader;
+  detail::ParquetBufferPayload payload;
+  size_t charged = 0;
+  ASSERT_TRUE(loader.load(ctx->buffer_id, payload, charged));
+  EXPECT_GE(charged,
+            static_cast<size_t>(arrow::util::TotalBufferSize(*payload.arrow)));
+  const auto *buf =
+      payload.arrow->chunk(0)->data()->child_data.at(0)->buffers.at(2).get();
+  auto owned = std::find_if(payload.arrow_refs.begin(),
+                            payload.arrow_refs.end(),
+                            [buf](const auto &b) { return b.get() == buf; });
+  ASSERT_NE(owned, payload.arrow_refs.end());
+  std::weak_ptr<arrow::Buffer> weak = *owned;
+  payload.arrow.reset();
+  EXPECT_FALSE(weak.expired());
+  payload.arrow_refs.clear();
+  EXPECT_TRUE(weak.expired());
+}
+
+#if !defined(_WIN32) && !defined(_WIN64)
+TEST_F(BufferPoolStoreTest, OpenedFileSurvivesReplacementAndEviction) {
+  ASSERT_TRUE(WriteContextFile(parquet_path, 100).ok());
+  auto orig = std::make_shared<BufferPoolForwardStore>(parquet_path);
+  ASSERT_TRUE(orig->open().ok());
+  auto kept = orig->fetch({"value"}, 0);
+  ASSERT_NE(kept, nullptr);
+  const auto tmp = parquet_path + ".new";
+  ASSERT_TRUE(WriteContextFile(tmp, 200).ok());
+  std::filesystem::rename(tmp, parquet_path);
+  auto repl = std::make_shared<BufferPoolForwardStore>(parquet_path);
+  ASSERT_TRUE(repl->open().ok());
+  EXPECT_EQ(std::static_pointer_cast<arrow::Int64Scalar>(
+                orig->fetch({"value"}, 6)->values[0].scalar())
+                ->value,
+            106);
+  EXPECT_EQ(std::static_pointer_cast<arrow::Int64Scalar>(
+                repl->fetch({"value"}, 6)->values[0].scalar())
+                ->value,
+            206);
+  auto scan = orig->scan({"value"});
+  orig.reset();
+  RecycleCache();
+  std::shared_ptr<arrow::RecordBatch> batch;
+  int64_t rows = 0;
+  while (scan->ReadNext(&batch).ok() && batch) {
+    auto arr = std::static_pointer_cast<arrow::Int64Array>(batch->column(0));
+    for (int64_t r = 0; r < arr->length(); ++r)
+      EXPECT_EQ(arr->Value(r), 100 + rows++);
+  }
+  EXPECT_EQ(rows, 8);
+}
+#endif
+
+TEST_F(BufferPoolStoreTest, ScanLeaseSharingQuotaAndFallback) {
+  RecycleCache();
+  arrow::StringBuilder builder;
+  for (int i = 0; i < 12; ++i)
+    ASSERT_TRUE(builder.Append(std::string(131072, 'a' + i)).ok());
+  auto arr = builder.Finish().ValueOrDie();
+  auto src = arrow::Table::Make(
+      arrow::schema({arrow::field("a", arrow::utf8()),
+                     arrow::field("b", arrow::utf8())}),
+      {arr, arr});
+  const auto path = std::filesystem::absolute(parquet_path).string();
+  ASSERT_TRUE(WriteParquetTable(path, *src, 12).ok());
+  auto input = arrow::io::ReadableFile::Open(path).ValueOrDie();
+  auto ctx = ParquetFileContext::make(path, input).ValueOrDie();
+  std::weak_ptr<arrow::Buffer> cached;
+  const uint8_t *addr_a = nullptr;
+  const uint8_t *addr_b = nullptr;
+  {
+    auto h0 = ParquetBufferPool::get_instance().acquire_buffer(ctx->buffer_id);
+    cached = h0.data()->chunk(0)->data()->buffers[2];
+    addr_a = cached.lock()->data();
+    auto k1 = ctx->buffer_id;
+    k1.column = 1;
+    auto h1 = ParquetBufferPool::get_instance().acquire_buffer(k1);
+    addr_b = h1.data()->chunk(0)->data()->buffers[2]->data();
+  }
+  // Concurrent scans of "a" share one lease on ctx; distinct column "b"
+  // exceeds the 1/4-pool quota and falls back to an owned copy.
+  std::shared_ptr<arrow::RecordBatch> copied;
+  std::shared_ptr<arrow::Array> slice;
+  {
+    std::shared_ptr<arrow::RecordBatch> b0, b1;
+    ParquetRecordBatchReader r0({"a"}, src->schema(), ctx, {12});
+    ParquetRecordBatchReader r1({"a"}, src->schema(), ctx, {12});
+    ParquetRecordBatchReader r2({"b"}, src->schema(), ctx, {12});
+    ASSERT_TRUE(r0.ReadNext(&b0).ok());
+    ASSERT_TRUE(r1.ReadNext(&b1).ok());
+    ASSERT_TRUE(r2.ReadNext(&copied).ok());
+    EXPECT_EQ(b0->column(0)->data()->buffers[2]->data(), addr_a);
+    EXPECT_EQ(b1->column(0)->data()->buffers[2]->data(), addr_a);
+    EXPECT_NE(copied->column(0)->data()->buffers[2]->data(), addr_b);
+    EXPECT_EQ(ailego::ExternalCacheTestPeer::lease_count(*ctx), 1u);
+    slice = b0->column(0)->Slice(1, 1);
+  }
+  RecycleCache();
+  EXPECT_FALSE(cached.expired());
+  EXPECT_EQ(ailego::ExternalCacheTestPeer::lease_count(*ctx), 1u);
+  slice.reset();
+  RecycleCache();
+  EXPECT_TRUE(cached.expired());
+  EXPECT_EQ(ailego::ExternalCacheTestPeer::lease_count(*ctx), 0u);
+  EXPECT_TRUE(copied->column(0)->Equals(arr));
+}
+
+TEST_F(BufferPoolStoreTest, CachedLargeRowGroupSplitsAndRetainsSlices) {
+  arrow::StringBuilder vals;
+  for (int r = 0; r < 10003; ++r) {
+    ASSERT_TRUE((r % 7 == 0 ? vals.AppendNull()
+                            : vals.Append(std::string(512, 'x') +
+                                          std::to_string(r)))
+                    .ok());
+  }
+  auto src = arrow::Table::Make(
+      arrow::schema({arrow::field("v", arrow::utf8())}),
+      {vals.Finish().ValueOrDie()});
+  ASSERT_TRUE(WriteParquetTable(parquet_path, *src, 10003).ok());
+  std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
+  {
+    auto store = std::make_shared<BufferPoolForwardStore>(parquet_path);
+    ASSERT_TRUE(store->open().ok());
+    auto reader = store->scan({"v"});
+    std::shared_ptr<arrow::RecordBatch> batch;
+    while (reader->ReadNext(&batch).ok() && batch) {
+      EXPECT_LE(batch->num_rows(), 4096);
+      batches.push_back(std::move(batch));
+    }
+    ASSERT_TRUE(reader->ReadNext(&batch).ok());
+    EXPECT_EQ(batch, nullptr);
+  }
+  RecycleCache();
+  ASSERT_EQ(batches.size(), 3u);
+  EXPECT_TRUE(
+      arrow::Table::FromRecordBatches(batches).ValueOrDie()->Equals(*src));
+}
+
+TEST_F(BufferPoolStoreTest, PointReadsShareColdLoadLimitWithBufferPins) {
+  constexpr int kWorkers = 8;
+  auto file = arrow::io::ReadableFile::Open(parquet_path).ValueOrDie();
+  auto bytes = file->Read(file->GetSize().ValueOrDie()).ValueOrDie();
+  auto barrier = std::make_shared<ColdReadBarrier>();
+  std::shared_ptr<arrow::io::RandomAccessFile> input =
+      std::make_shared<BlockingReadFile>(
+          std::make_shared<arrow::io::BufferReader>(bytes), barrier);
+  auto &pool = ParquetBufferPool::get_instance();
+  ParquetFileContext hot_file("gate-hot", input);
+  auto warm = pool.acquire_buffer(hot_file.buffer_id);
+  ASSERT_NE(warm.borrowed_data(), nullptr);
+  auto ok_col = [](const arrow::ChunkedArray &c) { return c.length() > 0; };
+  barrier->armed = true;
+  std::atomic<bool> ok{true};
+  std::vector<std::thread> workers;
+  for (int i = 0; i < kWorkers; ++i) {
+    workers.emplace_back([&, i] {
+      ParquetFileContext ctx("gate-cold-" + std::to_string(i), input);
+      if (i < 4) {
+        if (!pool.read_owned_column(ctx, 0, 0, ok_col, 0)) ok.store(false);
+      } else {
+        auto h = pool.acquire_buffer(ctx.buffer_id);
+        if (!h.borrowed_data() || !ok_col(*h.borrowed_data())) ok.store(false);
+      }
+    });
+  }
+  std::unique_lock<std::mutex> lock(barrier->mutex);
+  const bool four =
+      barrier->cv.wait_for(lock, std::chrono::seconds(5),
+                           [&] { return barrier->readers.size() >= 4; });
+  std::atomic<bool> hot_done{false};
+  std::thread hot([&] {
+    auto h = pool.acquire_buffer(hot_file.buffer_id);
+    if (!h.borrowed_data() || !pool.read_owned_column(hot_file, 0, 0, ok_col))
+      ok.store(false);
+    {
+      std::lock_guard<std::mutex> hot_lock(barrier->mutex);
+      hot_done.store(true);
+    }
+    barrier->cv.notify_all();
+  });
+  const bool hot_ok = barrier->cv.wait_for(lock, std::chrono::seconds(1),
+                                           [&] { return hot_done.load(); });
+  const bool exceeded =
+      barrier->cv.wait_for(lock, std::chrono::milliseconds(100),
+                           [&] { return barrier->readers.size() > 4; });
+  const auto n = barrier->readers.size();
+  barrier->released = true;
+  lock.unlock();
+  barrier->cv.notify_all();
+  hot.join();
+  for (auto &w : workers) w.join();
+  EXPECT_TRUE(four && hot_ok && ok.load());
+  EXPECT_FALSE(exceeded);
+  EXPECT_EQ(n, 4u);
+}
+
+TEST_F(BufferPoolStoreTest, SameKeyWaitersLeaveRoomForAnotherColdLoad) {
+  auto file = arrow::io::ReadableFile::Open(parquet_path).ValueOrDie();
+  auto barrier = std::make_shared<ColdReadBarrier>();
+  auto blocked = std::make_shared<BlockingReadFile>(file, barrier);
+  ParquetFileContext first("blocked", blocked);
+  auto bytes = file->ReadAt(0, file->GetSize().ValueOrDie()).ValueOrDie();
+  ParquetFileContext other("independent",
+                           std::make_shared<arrow::io::BufferReader>(bytes));
+  auto &pool = ParquetBufferPool::get_instance();
+  barrier->armed = true;
+  std::array<std::future<bool>, 4> readers;
+  for (auto &r : readers) {
+    r = std::async(std::launch::async, [&] {
+      return pool.read_owned_column(
+          first, 0, 0, [](const arrow::ChunkedArray &d) {
+            return d.length() > 0;
+          },
+          0);
+    });
+  }
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (ailego::ExternalCacheTestPeer::joined_readers(first.buffer_id) != 3 &&
+         std::chrono::steady_clock::now() < deadline)
+    std::this_thread::yield();
+  const auto joined =
+      ailego::ExternalCacheTestPeer::joined_readers(first.buffer_id);
+  auto indep = std::async(std::launch::async, [&] {
+    auto h = pool.acquire_buffer(other.buffer_id);
+    return h.borrowed_data() != nullptr;
+  });
+  const auto status = indep.wait_for(std::chrono::seconds(5));
+  {
+    std::lock_guard<std::mutex> lock(barrier->mutex);
+    barrier->released = true;
+  }
+  barrier->cv.notify_all();
+  for (auto &r : readers) EXPECT_TRUE(r.get());
+  EXPECT_TRUE(indep.get());
+  EXPECT_EQ(joined, 3u);
+  EXPECT_EQ(status, std::future_status::ready);
+}
+
+TEST_F(BufferPoolStoreTest, IOErrorPropagationAndScanRetry) {
+  ASSERT_TRUE(WriteContextFile(parquet_path, 100).ok());
+  auto file = arrow::io::ReadableFile::Open(parquet_path).ValueOrDie();
+  auto schema = arrow::schema({arrow::field("value", arrow::int64())});
+  using Peer = ailego::ExternalCacheTestPeer;
+
+  // 1) Fetch does not retry an I/O error as an admission miss.
+  {
+    auto barrier = std::make_shared<ColdReadBarrier>();
+    auto input = std::make_shared<BlockingReadFile>(file, barrier);
+    std::unique_ptr<parquet::arrow::FileReader> dec;
+    auto ctx = ParquetFileContext::make(parquet_path, input, &dec).ValueOrDie();
+    auto ok = [](const arrow::ChunkedArray &d) { return d.length() == 4; };
+    barrier->calls = 0;
+    barrier->fail_on_call = 1;
+    EXPECT_FALSE(
+        ParquetBufferPool::get_instance().read_owned_column(*ctx, 0, 0, ok, 0));
+    EXPECT_EQ(barrier->calls, 1);
+    EXPECT_EQ(Peer::active_loads(), 0u);
+    EXPECT_TRUE(
+        ParquetBufferPool::get_instance().read_owned_column(*ctx, 0, 0, ok, 0));
+  }
+
+  // 2) Concurrent scan waiters all receive the single-flight I/O error.
+  {
+    auto barrier = std::make_shared<ColdReadBarrier>();
+    auto input = std::make_shared<BlockingReadFile>(file, barrier);
+    std::unique_ptr<parquet::arrow::FileReader> dec;
+    auto ctx = ParquetFileContext::make(parquet_path, input, &dec).ValueOrDie();
+    barrier->calls = 0;
+    barrier->armed = true;
+    barrier->hold_first = true;
+    barrier->fail_on_call = 1;
+    std::array<std::future<bool>, 4> futs;
+    for (auto &f : futs) {
+      f = std::async(std::launch::async, [&] {
+        ParquetRecordBatchReader r({"value"}, schema, ctx, {4, 4});
+        std::shared_ptr<arrow::RecordBatch> b;
+        return r.ReadNext(&b).IsIOError() && !b;
+      });
+    }
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (Peer::joined_readers(ctx->buffer_id) != 3 &&
+           std::chrono::steady_clock::now() < deadline)
+      std::this_thread::yield();
+    {
+      std::lock_guard lock(barrier->mutex);
+      barrier->released = true;
+    }
+    barrier->cv.notify_all();
+    for (auto &f : futs) EXPECT_TRUE(f.get());
+    EXPECT_EQ(barrier->calls, 1);
+    EXPECT_EQ(Peer::active_loads(), 0u);
+  }
+
+  // 3) Failed ReadNext returns IOError (no throw) and retries same row group.
+  {
+    auto barrier = std::make_shared<ColdReadBarrier>();
+    auto input = std::make_shared<BlockingReadFile>(file, barrier);
+    auto ctx = ParquetFileContext::make(parquet_path, input).ValueOrDie();
+    ParquetRecordBatchReader r({"value"}, schema, ctx, {4, 4});
+    std::shared_ptr<arrow::RecordBatch> b;
+    barrier->fail = true;
+    arrow::Status st;
+    ASSERT_NO_THROW(st = r.ReadNext(&b));
+    EXPECT_TRUE(st.IsIOError());
+    EXPECT_EQ(b, nullptr);
+    EXPECT_EQ(Peer::active_loads(), 0u);
+    barrier->fail = false;
+    for (int rg = 0; rg < 2; ++rg) {
+      ASSERT_TRUE(r.ReadNext(&b).ok() && b);
+      EXPECT_EQ(
+          std::static_pointer_cast<arrow::Int64Array>(b->column(0))->Value(0),
+          100 + rg * 4);
+    }
+    ASSERT_TRUE(r.ReadNext(&b).ok());
+    EXPECT_EQ(b, nullptr);
+  }
+}
+
+TEST_F(BufferPoolStoreTest, ConcurrentDocReadersSurviveCacheReclamation) {
+  auto store = std::make_shared<BufferPoolForwardStore>(parquet_path);
+  ASSERT_TRUE(store->open().ok());
+  const std::vector<std::string> cols{GLOBAL_DOC_ID, USER_ID, "name"};
+  auto schema = arrow::schema(SelectFields(store->physic_schema(), cols));
+  auto exp = store->fetch_doc(cols, schema, 0);
+  ASSERT_NE(exp, nullptr);
+  std::atomic<bool> go{false};
+  std::atomic<int> bad{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 8; ++t) {
+    threads.emplace_back([&] {
+      while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+      for (int i = 0; i < 200; ++i) {
+        auto d = store->fetch_doc(cols, schema, 0);
+        if (!d || d->doc_id() != exp->doc_id() || d->pk() != exp->pk() ||
+            d->get<std::string>("name") != exp->get<std::string>("name"))
+          bad.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  }
+  go.store(true, std::memory_order_release);
+  for (int i = 0; i < 32; ++i)
+    ailego::BlockEvictionQueue::get_instance().batch_recycle(4096);
+  for (auto &t : threads) t.join();
+  EXPECT_EQ(bad.load(), 0);
 }

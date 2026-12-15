@@ -92,6 +92,9 @@ class Heap : private TBase {
     return TBase::empty();
   }
 
+  //! Tag to construct a bounded heap without up-front capacity reservation
+  struct OnDemandTag {};
+
   //! Constructor
   Heap() : TBase(), limit_(std::numeric_limits<size_t>::max()), compare_() {}
 
@@ -102,6 +105,17 @@ class Heap : private TBase {
         limit_(std::max<size_t>(max, 1u)),
         compare_(std::forward<Args>(args)...) {
     TBase::reserve(limit_);
+  }
+
+  //! Constructor (bounded, allocating on demand)
+  template <typename... Args>
+  Heap(OnDemandTag, size_t max, Args &&...args)
+      : TBase(),
+        limit_(std::max<size_t>(max, 1u)),
+        compare_(std::forward<Args>(args)...) {
+    if (max && limit_ <= 16) {
+      TBase::reserve(limit_);
+    }
   }
 
   //! Constructor

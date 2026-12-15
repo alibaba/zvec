@@ -2,7 +2,19 @@ name: iOS Cross Build
 
 on:
   workflow_call:
+    inputs:
+      build_only:
+        description: 'Only cross-compile libraries and tests to warm caches (skip simulator tests)'
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
+    inputs:
+      build_only:
+        description: 'Only cross-compile libraries and tests to warm caches (skip simulator tests)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -26,33 +38,64 @@ jobs:
 
     name: iOS (${{ matrix.platform }})
 
+    env:
+      CCACHE_COMPILERCHECK: content
+
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           submodules: recursive
 
+      - name: Compute Arrow cache key
+        id: arrow_rev
+        run: |
+          echo "sha=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          COMPILER_VER=$(clang++ -dumpfullversion -dumpversion 2>/dev/null || clang++ -dumpversion)
+          SDK_VER=$(xcrun --sdk ${{ matrix.sdk }} --show-sdk-version)
+          echo "compiler_ver=${COMPILER_VER}" >> "$GITHUB_OUTPUT"
+          echo "sdk_ver=${SDK_VER}" >> "$GITHUB_OUTPUT"
+          echo "ARROW_CACHE_DIR=$RUNNER_TEMP/zvec-arrow-cache" >> "$GITHUB_ENV"
+        shell: bash
+
+      - name: Cache prebuilt Apache Arrow
+        id: arrow_cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/zvec-arrow-cache
+          key: arrow-v2-ios-${{ matrix.platform }}-${{ matrix.arch }}-${{ steps.arrow_rev.outputs.compiler_ver }}-sdk${{ steps.arrow_rev.outputs.sdk_ver }}-ios13.0-Release-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
+
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
+          # Avoid slow/broken Homebrew builds on macOS runners.
+          install: binary
           key: ios-${{ matrix.platform }}
-          max-size: 150M
+          max-size: 600M
+          save: ${{ inputs.build_only || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}
 
-      - name: Pin CMake
+      - name: Pin CMake and Ninja
         run: |
           python3 -m venv "$RUNNER_TEMP/cmake-venv"
-          "$RUNNER_TEMP/cmake-venv/bin/python" -m pip install cmake==3.30.0
+          "$RUNNER_TEMP/cmake-venv/bin/python" -m pip install cmake==3.30.0 ninja==1.11.1
           echo "$RUNNER_TEMP/cmake-venv/bin" >> "$GITHUB_PATH"
 
       - name: Configure and Build
         run: |
           cmake --version
+          ninja --version
           git submodule foreach --recursive 'git stash --include-untracked' || true
 
           SDK_PATH=$(xcrun --sdk ${{ matrix.sdk }} --show-sdk-path)
           NPROC=$(sysctl -n hw.ncpu)
 
-          cmake -S . -B build_ios_${{ matrix.platform }} \
+          if [ "${{ steps.arrow_cache.outputs.cache-hit }}" = "true" ]; then
+            ARROW_CMAKE_ARG="-DZVEC_PREBUILT_ARROW_DIR=$ARROW_CACHE_DIR"
+          else
+            ARROW_CMAKE_ARG="-DZVEC_EXPORT_ARROW_DIR=$ARROW_CACHE_DIR"
+          fi
+
+          cmake -S . -B build_ios_${{ matrix.platform }} -G Ninja \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="13.0" \
             -DCMAKE_OSX_ARCHITECTURES="${{ matrix.arch }}" \
@@ -65,6 +108,7 @@ jobs:
             -DBUILD_BENCHMARKS=OFF \
             -DBUILD_CPP_EXAMPLES=ON \
             -DENABLE_WERROR=ON \
+            "$ARROW_CMAKE_ARG" \
             -DCMAKE_INSTALL_PREFIX="./install" \
             -DIOS=ON \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
@@ -74,6 +118,7 @@ jobs:
           cmake --build build_ios_${{ matrix.platform }} --parallel $NPROC
 
       - name: Build public static C++ examples
+        if: ${{ !inputs.build_only }}
         run: |
           NPROC=$(sysctl -n hw.ncpu)
           BUILD_DIR=build_ios_${{ matrix.platform }}
@@ -112,7 +157,7 @@ jobs:
           cmake --build build_ios_${{ matrix.platform }} --target unittest --parallel $NPROC
 
       - name: Boot iOS Simulator
-        if: matrix.test_on_simulator
+        if: matrix.test_on_simulator && !inputs.build_only
         run: |
           if [ "$(uname -m)" != "arm64" ]; then
             echo "::error::SIMULATORARM64 tests require an arm64 macOS runner"
@@ -137,14 +182,10 @@ jobs:
           echo "Booted simulator: $DEVICE_ID"
 
       - name: Run all tests on simulator
-        if: matrix.test_on_simulator
+        if: matrix.test_on_simulator && !inputs.build_only
         run: |
-          FAILED_TESTS=""
-          PASSED=0
-          TOTAL=0
-          DISKANN_COMPAT_PASSED=0
-          DISKANN_COLLECTION_PASSED=0
-          BUILD_DIR=build_ios_${{ matrix.platform }}
+          BUILD_DIR="build_ios_${{ matrix.platform }}"
+          NPROC=$(sysctl -n hw.ncpu)
 
           for test_name in diskann_mobile_compat_test diskann_mobile_collection_test; do
             test_app="$BUILD_DIR/bin/${test_name}.app"
@@ -154,155 +195,15 @@ jobs:
             fi
           done
 
-          for APP in "$BUILD_DIR"/bin/*_test.app; do
-            [ -d "$APP" ] || continue
-            TEST_NAME=$(basename "$APP" .app)
-
-            BUNDLE_ID="com.zvec.${TEST_NAME}"
-            LOG_FILE="$RUNNER_TEMP/${TEST_NAME}.log"
-            TOTAL=$((TOTAL + 1))
-
-            echo "::group::Running ${TEST_NAME}"
-            xcrun simctl install "$DEVICE_ID" "$APP"
-            for attempt in 1 2 3; do
-              set +e
-              python3 - "$DEVICE_ID" "$BUNDLE_ID" "$LOG_FILE" <<'PY'
-          import os
-          import pathlib
-          import subprocess
-          import sys
-
-          device_id, bundle_id, log_file = sys.argv[1:]
-          env = os.environ.copy()
-          env["SIMCTL_CHILD_GTEST_COLOR"] = "no"
-          try:
-              result = subprocess.run(
-                  ["xcrun", "simctl", "launch", "--console-pty", device_id, bundle_id],
-                  env=env,
-                  stdout=subprocess.PIPE,
-                  stderr=subprocess.STDOUT,
-                  text=True,
-                  timeout=600,
-              )
-              output = result.stdout or ""
-              return_code = result.returncode
-          except subprocess.TimeoutExpired as error:
-              output = error.stdout or ""
-              if isinstance(output, bytes):
-                  output = output.decode("utf-8", errors="replace")
-              output += "\nTest timed out after 600 seconds.\n"
-              return_code = 124
-
-          pathlib.Path(log_file).write_text(output, encoding="utf-8")
-          print(output, end="")
-          sys.exit(return_code)
-          PY
-              LAUNCH_EXIT=$?
-              set -e
-
-              SUMMARY_FOUND=0
-              if grep -Eq '^\[==========\][[:space:]]+[0-9]+ tests?[[:space:]]+from[[:space:]]+[0-9]+ test (suites?|cases?)[[:space:]]+ran\.' "$LOG_FILE"; then
-                SUMMARY_FOUND=1
-              elif [ "$TEST_NAME" = "c_api_test" ] && grep -Eq '^Failed: [0-9]+[[:space:]]*$' "$LOG_FILE"; then
-                SUMMARY_FOUND=1
-              fi
-
-              RETRY_REASON=""
-              if grep -q "unknown to FrontBoard" "$LOG_FILE"; then
-                RETRY_REASON="FrontBoard has not registered ${TEST_NAME} yet"
-              elif [ "$LAUNCH_EXIT" -eq 3 ] && [ "$SUMMARY_FOUND" -eq 1 ] && \
-                   grep -Fq 'domain=FBSOpenApplicationServiceErrorDomain, code=3' "$LOG_FILE" && \
-                   grep -Fq 'The process did launch, but has since exited or crashed.' "$LOG_FILE" && \
-                   grep -Eq '^\[  PASSED  \][[:space:]]+[1-9][0-9]* tests?\.' "$LOG_FILE" && \
-                   ! grep -Eq '^\[  FAILED  \]' "$LOG_FILE"; then
-                # Short tests can finish before FrontBoard confirms the launch.
-                # Retry this case, but still require a clean launch and test result.
-                RETRY_REASON="${TEST_NAME} finished before FrontBoard confirmed its launch"
-              elif [ "$LAUNCH_EXIT" -eq 0 ] && [ "$SUMMARY_FOUND" -eq 0 ] && \
-                   ! grep -Eq '^\[  FAILED  \]' "$LOG_FILE"; then
-                RETRY_REASON="${TEST_NAME} exited without a complete test summary"
-              else
-                break
-              fi
-
-              if [ "$attempt" -eq 3 ]; then
-                break
-              fi
-
-              echo "::warning::Attempt ${attempt}/3: ${RETRY_REASON}; reinstalling and retrying in 3s..."
-              xcrun simctl terminate "$DEVICE_ID" "$BUNDLE_ID" 2>/dev/null || true
-              xcrun simctl uninstall "$DEVICE_ID" "$BUNDLE_ID" 2>/dev/null || true
-              sleep 3
-              xcrun simctl install "$DEVICE_ID" "$APP"
-            done
-
-            EXPECTED_COUNT=""
-            case "$TEST_NAME" in
-              diskann_mobile_compat_test)
-                EXPECTED_COUNT=11
-                ;;
-              diskann_mobile_collection_test)
-                EXPECTED_COUNT=4
-                ;;
-            esac
-
-            if [ "$LAUNCH_EXIT" -eq 124 ]; then
-              echo "::error::${TEST_NAME} timed out after 600 seconds"
-              xcrun simctl terminate "$DEVICE_ID" "$BUNDLE_ID" 2>/dev/null || true
-              FAILED_TESTS="${FAILED_TESTS} ${TEST_NAME}"
-            elif [ "$LAUNCH_EXIT" -ne 0 ]; then
-              echo "::error::${TEST_NAME} launch exited ${LAUNCH_EXIT}"
-              FAILED_TESTS="${FAILED_TESTS} ${TEST_NAME}"
-            elif grep -Eq '^\[  FAILED  \]' "$LOG_FILE"; then
-              echo "::error::${TEST_NAME} has failing tests"
-              FAILED_TESTS="${FAILED_TESTS} ${TEST_NAME}"
-            elif [ -n "$EXPECTED_COUNT" ] && \
-                 ! grep -Eq "^\\[  PASSED  \\][[:space:]]+${EXPECTED_COUNT} tests?\\.[[:space:]]*$" "$LOG_FILE"; then
-              echo "::error::${TEST_NAME} did not report the required ${EXPECTED_COUNT}/${EXPECTED_COUNT} passing tests"
-              FAILED_TESTS="${FAILED_TESTS} ${TEST_NAME}"
-            elif [ -n "$EXPECTED_COUNT" ] && \
-                 ! grep -Eq "^\\[==========\\][[:space:]]+${EXPECTED_COUNT} tests?[[:space:]]+from[[:space:]]+[1-9][0-9]* test (suites?|cases?)[[:space:]]+ran\\." "$LOG_FILE"; then
-              echo "::error::${TEST_NAME} did not run exactly ${EXPECTED_COUNT} tests"
-              FAILED_TESTS="${FAILED_TESTS} ${TEST_NAME}"
-            elif grep -Eq '^\[==========\][[:space:]]+[1-9][0-9]* tests?[[:space:]]+from[[:space:]]+[1-9][0-9]* test (suites?|cases?)[[:space:]]+ran\.' "$LOG_FILE"; then
-              PASSED=$((PASSED + 1))
-              if [ "$TEST_NAME" = "diskann_mobile_compat_test" ]; then
-                DISKANN_COMPAT_PASSED=1
-              elif [ "$TEST_NAME" = "diskann_mobile_collection_test" ]; then
-                DISKANN_COLLECTION_PASSED=1
-              fi
-            elif [ "$TEST_NAME" = "c_api_test" ] && \
-                 grep -Eq '^Passed: [1-9][0-9]*[[:space:]]*$' "$LOG_FILE" && \
-                 grep -Eq '^Failed: 0[[:space:]]*$' "$LOG_FILE"; then
-              # c_api_test uses a custom test framework (not GTest)
-              PASSED=$((PASSED + 1))
-            else
-              echo "::error::${TEST_NAME} produced no recognisable passing test summary"
-              FAILED_TESTS="${FAILED_TESTS} ${TEST_NAME}"
-            fi
-            echo "::endgroup::"
-          done
-
-          echo "Test summary: ${PASSED}/${TOTAL} passed"
-          if [ "$TOTAL" -eq 0 ]; then
-            echo "::error::No iOS test apps were discovered"
-            exit 1
-          fi
-          if [ -n "$FAILED_TESTS" ]; then
-            echo "::error::Failed tests:${FAILED_TESTS}"
-            exit 1
-          fi
-          if [ "$DISKANN_COMPAT_PASSED" -ne 1 ] || [ "$DISKANN_COLLECTION_PASSED" -ne 1 ]; then
-            echo "::error::Required DiskAnn tests did not both complete successfully"
-            exit 1
-          fi
-          if [ "$PASSED" -ne "$TOTAL" ]; then
-            echo "::error::Only ${PASSED}/${TOTAL} iOS tests completed successfully"
-            exit 1
-          fi
+          # Run simulator test binaries directly via `xcrun simctl spawn` in
+          # parallel with isolated per-test TMPDIR/HOME (matching
+          # tests/ios_test_sandbox.cc), avoiding per-app FrontBoard install/launch
+          # overhead while keeping all strict test summary assertions intact.
+          python3 "$GITHUB_WORKSPACE/.github/scripts/run_ios_tests.py" \
+            "$DEVICE_ID" "$BUILD_DIR" "$RUNNER_TEMP" "$NPROC"
 
       - name: Shutdown Simulator
-        if: matrix.test_on_simulator && always()
+        if: matrix.test_on_simulator && !inputs.build_only && always()
         run: |
           if [ -n "${DEVICE_ID:-}" ]; then
             xcrun simctl shutdown "$DEVICE_ID" || true
