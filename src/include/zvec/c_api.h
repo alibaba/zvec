@@ -893,9 +893,11 @@ typedef uint32_t zvec_quantize_type_t;
 /**
  * @brief Collection handle (opaque pointer)
  *
- * Internally maps to std::shared_ptr<zvec::Collection>*.
+ * Internally owns a std::shared_ptr<zvec::Collection>.
  * Managed by zvec_collection_create/open() and zvec_collection_close().
  */
+// The struct is defined in c_api.cc and keeps the C API's snake_case name.
+// NOLINTNEXTLINE(readability-identifier-naming)
 typedef struct zvec_collection_t zvec_collection_t;
 
 // =============================================================================
