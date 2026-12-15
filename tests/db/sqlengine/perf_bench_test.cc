@@ -367,7 +367,8 @@ class FtsPerfBench : public ::testing::Test {
     options.max_buffer_size_ = 256 * 1024;
 
     auto result = Segment::CreateAndOpen(seg_path_, *schema_, 0, 0, id_map,
-                                         delete_store, vm.value(), options);
+                                         delete_store, vm.value(), options,
+                                         Segment::WriterMode::Standalone);
     if (!result) {
       return nullptr;
     }

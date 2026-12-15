@@ -79,13 +79,16 @@ class Segment {
   static Status PrepareColumnCommit(const Ptr &staged);
   static void CommitColumnChange(const Ptr &staged) noexcept;
 
+  // Standalone segments may share a manager without a collection switch.
+  enum class WriterMode { Collection, Standalone };
   static Result<Ptr> CreateAndOpen(const std::string &path,
                                    const CollectionSchema &schema,
                                    SegmentID segment_id, uint64_t min_doc_id,
                                    const IDMap::Ptr &id_map,
                                    const DeleteStore::Ptr &delete_store,
                                    const VersionManager::Ptr &version_manager,
-                                   const SegmentOptions &options);
+                                   const SegmentOptions &options,
+                                   WriterMode mode = WriterMode::Collection);
 
   static Result<Ptr> Open(const std::string &path,
                           const CollectionSchema &schema,

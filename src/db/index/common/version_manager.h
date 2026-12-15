@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -30,7 +31,7 @@ namespace zvec {
 // table is read directly from the locked version during serialization.
 struct WritingSegmentUpdate {
   SegmentMeta::Ptr writing_meta;
-  std::optional<uint32_t> delete_snapshot_suffix;
+  const WritingSegmentDelta &delta;
 };
 
 class Version {
@@ -196,7 +197,7 @@ class VersionManager {
                                             const Version &initial_version);
 
  private:
-  VersionManager(const std::string &path, const Version &initial_version,
+  VersionManager(const std::string &path, Version initial_version,
                  uint64_t version_id = 0);
 
  public:
@@ -205,7 +206,18 @@ class VersionManager {
   // overwrite the current version
   Status apply(const Version &version);
   Status publish(Version version);
-  Status flush_writing_segment(WritingSegmentUpdate update);
+  // Only standalone segment callers may install a missing/different writer.
+  // The snapshot callback runs under mtx_ after validating the entire base.
+  Status flush_writing_segment(
+      const WritingSegmentDelta &delta,
+      const std::function<Status()> &snapshot = {},
+      bool allow_writing_segment_replace = false,
+      const SegmentMeta *fallback_base = nullptr);
+
+  bool enable_mmap() const {
+    std::lock_guard lock(mtx_);
+    return current_version_.enable_mmap();
+  }
 
   Status reset_writing_segment_meta(SegmentMeta::Ptr meta);
 
@@ -245,6 +257,7 @@ class VersionManager {
                         const WritingSegmentUpdate *update = nullptr);
 
   friend struct SegmentPublicationTestPeer;
+  inline static thread_local void (*before_snapshot_copy_)() = nullptr;
   inline static thread_local void (*before_save_)(const Version &) = nullptr;
 
   const std::string path_;

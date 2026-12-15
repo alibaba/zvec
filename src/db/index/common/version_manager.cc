@@ -29,6 +29,7 @@
 #include <zvec/ailego/utility/string_helper.h>
 #include <zvec/db/status.h>
 #include "db/common/file_helper.h"
+#include "db/common/reserve_for_append.h"
 #include "db/common/status_helper.h"
 #include "db/common/typedef.h"
 #include "db/index/common/manifest_codec.h"
@@ -95,14 +96,12 @@ Status Version::Save(const std::string &path, const Version &version,
   manifest.writing_segment_meta =
       update ? update->writing_meta : version.writing_segment_meta();
   manifest.id_map_path_suffix = version.id_map_path_suffix();
-  manifest.delete_snapshot_path_suffix =
-      update && update->delete_snapshot_suffix
-          ? *update->delete_snapshot_suffix
-          : version.delete_snapshot_path_suffix();
+  manifest.delete_snapshot_path_suffix = version.delete_snapshot_path_suffix();
   manifest.next_segment_id = version.next_segment_id();
 
   std::string encoded;
-  auto status = ManifestCodec::Encode(manifest, &encoded);
+  auto status = ManifestCodec::Encode(manifest, &encoded,
+                                      update ? &update->delta : nullptr);
   if (!status.ok()) {
     LOG_ERROR("Failed to serialize manifest to file: %s", path.c_str());
     return Status::InternalError("Failed to serialize manifest to file");
@@ -237,39 +236,62 @@ Result<VersionManager::Ptr> VersionManager::Recovery(const std::string &path) {
   auto s = Version::Load(version_path, &version);
   CHECK_RETURN_STATUS_EXPECTED(s);
 
-  VersionManager::Ptr manager =
-      VersionManager::Ptr(new VersionManager(path, version, max_id + 1));
-
-  return manager;
+  return Ptr(new VersionManager(path, std::move(version), max_id + 1));
 }
+
+namespace {
+
+static_assert(std::is_nothrow_move_assignable_v<Version>);
+
+void IsolateWritingSegmentMeta(Version *version) {
+  if (auto writer = version->writing_segment_meta()) {
+    version->reset_writing_segment_meta(std::make_shared<SegmentMeta>(*writer));
+  }
+}
+
+Version PrepareIsolatedVersion(const Version &source) {
+  Version prepared = source;
+  IsolateWritingSegmentMeta(&prepared);
+  return prepared;
+}
+
+}  // namespace
 
 Result<VersionManager::Ptr> VersionManager::Create(
-    const std::string &path, const Version &initial_version) {
-  VersionManager::Ptr manager =
-      VersionManager::Ptr(new VersionManager(path, initial_version));
-  return manager;
+    const std::string &path, const Version &initial_version) try {
+  return Ptr(new VersionManager(path, PrepareIsolatedVersion(initial_version)));
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(ResourceExhausted());
 }
 
-VersionManager::VersionManager(const std::string &path,
-                               const Version &initial_version,
+VersionManager::VersionManager(const std::string &path, Version initial_version,
                                uint64_t version_id)
-    : path_(path), current_version_(initial_version), version_id_(version_id) {}
+    : path_(path),
+      current_version_(std::move(initial_version)),
+      version_id_(version_id) {}
 
 Version VersionManager::get_current_version() {
   std::lock_guard lock(mtx_);
-  return current_version_;
+  if (before_snapshot_copy_) before_snapshot_copy_();
+  return PrepareIsolatedVersion(current_version_);
 }
 
-Status VersionManager::apply(const Version &version) {
+Status VersionManager::apply(const Version &version) try {
+  auto prepared = PrepareIsolatedVersion(version);
   std::lock_guard lock(mtx_);
-  current_version_ = version;
+  current_version_ = std::move(prepared);
   return Status::OK();
+} catch (const std::bad_alloc &) {
+  return ResourceExhausted();
 }
 
-Status VersionManager::reset_writing_segment_meta(SegmentMeta::Ptr meta) {
+Status VersionManager::reset_writing_segment_meta(SegmentMeta::Ptr meta) try {
+  if (meta) meta = std::make_shared<SegmentMeta>(*meta);
   std::lock_guard lock(mtx_);
-  current_version_.reset_writing_segment_meta(meta);
+  current_version_.reset_writing_segment_meta(std::move(meta));
   return Status::OK();
+} catch (const std::bad_alloc &) {
+  return ResourceExhausted();
 }
 
 Status VersionManager::add_persisted_segment_meta(SegmentMeta::Ptr meta) {
@@ -282,11 +304,14 @@ Status VersionManager::remove_persisted_segment_meta(SegmentID id) {
   return current_version_.remove_persisted_segment_meta(id);
 }
 
-Status VersionManager::publish(Version version) {
+Status VersionManager::publish(Version version) try {
+  IsolateWritingSegmentMeta(&version);
   std::lock_guard lock(mtx_);
   auto status = flush_unlocked(version);
   if (status.ok()) current_version_ = std::move(version);
   return status;
+} catch (const std::bad_alloc &) {
+  return ResourceExhausted();
 }
 
 Status VersionManager::flush() {
@@ -294,15 +319,51 @@ Status VersionManager::flush() {
   return flush_unlocked(current_version_);
 }
 
-Status VersionManager::flush_writing_segment(WritingSegmentUpdate update) try {
+Status VersionManager::flush_writing_segment(
+    const WritingSegmentDelta &delta, const std::function<Status()> &snapshot,
+    bool allow_writing_segment_replace, const SegmentMeta *fallback_base) try {
   std::lock_guard lock(mtx_);
-  if (!update.delete_snapshot_suffix) {
-    update.delete_snapshot_suffix = current_version_.delete_snapshot_path_suffix();
+  const auto suffix = current_version_.delete_snapshot_path_suffix();
+  if (suffix != delta.base_delete_snapshot_suffix) {
+    return Status::FailedPrecondition("Stale deletion snapshot");
   }
-  auto status = flush_unlocked(current_version_, &update);
+  if (delta.delete_snapshot_suffix &&
+      (!snapshot || *delta.delete_snapshot_suffix != suffix + 1)) {
+    return Status::InvalidArgument("Invalid deletion snapshot update");
+  }
+
+  auto target = current_version_.writing_segment_meta();
+  if (!target || target->id() != delta.segment_id) {
+    if (!allow_writing_segment_replace || !fallback_base ||
+        !delta.matches(*fallback_base)) {
+      return Status::FailedPrecondition("Unexpected writing segment");
+    }
+    target = std::make_shared<SegmentMeta>(*fallback_base);
+  }
+  if (!delta.matches(*target)) {
+    return Status::FailedPrecondition("Stale writing segment");
+  }
+
+  // The manager owns its own copy of just the new blocks. The published
+  // prefix is never copied on the normal writer path.
+  auto pending = delta;
+  auto status = segment_detail::ReserveForAppendN(
+      target->persisted_blocks(), pending.appended_blocks.size());
   CHECK_RETURN_STATUS(status);
-  current_version_.reset_writing_segment_meta(std::move(update.writing_meta));
-  current_version_.set_delete_snapshot_path_suffix(*update.delete_snapshot_suffix);
+  if (pending.delete_snapshot_suffix) {
+    status = snapshot();
+    CHECK_RETURN_STATUS(status);
+  }
+  const WritingSegmentUpdate update{target, pending};
+  status = flush_unlocked(current_version_, &update);
+  CHECK_RETURN_STATUS(status);
+
+  std::move(pending).commit(*target);
+  current_version_.reset_writing_segment_meta(std::move(target));
+  if (delta.delete_snapshot_suffix) {
+    current_version_.set_delete_snapshot_path_suffix(
+        *delta.delete_snapshot_suffix);
+  }
   return Status::OK();
 } catch (const std::bad_alloc &) {
   return ResourceExhausted();

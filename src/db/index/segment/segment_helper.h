@@ -28,6 +28,7 @@
 #include <zvec/db/index_params.h>
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
+#include "db/common/reserve_for_append.h"
 #include "db/common/status_helper.h"
 #include "db/index/column/inverted_column/inverted_indexer.h"
 #include "db/index/common/index_filter.h"
@@ -39,26 +40,65 @@ namespace zvec {
 
 namespace segment_detail {
 
-// Reserve before creating a marker or publishing a manifest. On success
-// appending one element cannot grow the vector, even at the capacity limit.
-template <typename Vector>
-Status ReserveForAppend(Vector &items,
-                        void (*before_reserve)(size_t) = nullptr) try {
-  const auto maximum = items.max_size();
-  if (items.size() >= maximum) {
-    return ResourceExhausted();
+template <typename T>
+using ColumnLists = std::unordered_map<std::string, std::vector<T>>;
+
+template <typename T>
+using PersistedBlocks = std::array<
+    std::variant<std::vector<T>, ColumnLists<T>>,
+    static_cast<size_t>(BlockType::VECTOR_INDEX_QUANTIZE) + 1>;
+
+template <typename T>
+void InitPersistBlockContainers(PersistedBlocks<T> &blocks) {
+  for (auto type : {BlockType::VECTOR_INDEX, BlockType::VECTOR_INDEX_QUANTIZE}) {
+    blocks[static_cast<size_t>(type)].template emplace<ColumnLists<T>>();
   }
-  const auto capacity = items.capacity();
-  if (items.size() < capacity) return Status::OK();
-  if (before_reserve) before_reserve(items.size());
-  const auto next = capacity > maximum / 2 ? maximum : capacity * 2;
-  items.reserve(capacity == 0 ? 1 : next);
-  return Status::OK();
-} catch (const std::bad_alloc &) {
-  return ResourceExhausted();
-} catch (const std::length_error &) {
-  return ResourceExhausted();
 }
+
+// Each writer emits at most one scalar block and one block per field per
+// vector representation. The arrays own rollback even if the second map
+// insertion or a column-name copy throws.
+class BlockIndexAppendPlan {
+ public:
+  BlockIndexAppendPlan() = default;
+  BlockIndexAppendPlan(const BlockIndexAppendPlan &) = delete;
+  BlockIndexAppendPlan &operator=(const BlockIndexAppendPlan &) = delete;
+  ~BlockIndexAppendPlan();
+
+  Status prepare(PersistedBlocks<BlockMeta> &metas, PersistedBlocks<int> &offsets,
+                 const std::vector<BlockMeta> &blocks,
+                 void (*before_reserve)(size_t) = nullptr);
+  void commit() noexcept;
+
+ private:
+  template <typename T>
+  struct Slot {
+    ColumnLists<T> *owner{nullptr};
+    typename ColumnLists<T>::iterator position;
+    std::vector<T> *list{nullptr};
+
+    void prepare(ColumnLists<T> &map, const std::string &column) {
+      auto [it, inserted] = map.try_emplace(column);
+      if (inserted) {
+        owner = &map;
+        position = it;
+      }
+      list = &it->second;
+    }
+    void rollback() {
+      if (owner) owner->erase(position);
+    }
+  };
+
+  struct Entry {
+    Slot<BlockMeta> metas;
+    Slot<int> offsets;
+    BlockMeta block;
+    int offset{0};
+  };
+  std::array<Entry, 1 + 2 * kMaxVectorFieldSize> entries_;
+  size_t count_{0};
+};
 
 // Under the segment's exclusive lock, prepare both maps as one transaction.
 // One entry per raw/quantized field is sufficient for every valid schema.
@@ -105,6 +145,18 @@ Result<bool> CreateColumnStageMarker(const std::string &path) {
   return true;
 }
 
+enum class CleanupStep { References, Collect, Classify, Path, Stat, Remove };
+// A thread-local hook lets recovery tests fail one operation without
+// perturbing allocations in the rest of Open or in background threads.
+inline thread_local bool (*cleanup_fault)(CleanupStep) = nullptr;
+inline bool CleanupFailed(CleanupStep step) {
+  return cleanup_fault && cleanup_fault(step);
+}
+
+// A false result leaves the marker for the next writable open.
+bool CleanupColumnArtifact(const std::string &path, bool checkpoint,
+                           bool referenced);
+
 inline uint64_t BlockKey(BlockType type, BlockID id) {
   return (static_cast<uint64_t>(type) << 32) | id;
 }
@@ -126,6 +178,7 @@ bool MarkReferencedColumnArtifacts(const std::vector<Meta> &blocks,
                                    bool enable_mmap,
                                    std::vector<Artifact> &staged) try {
   if (staged.empty()) return true;
+  if (CleanupFailed(CleanupStep::Classify)) return false;
   const auto kept = BuildBlockKeySet(blocks);
   for (auto &item : staged) {
     const bool format_matches =

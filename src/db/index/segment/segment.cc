@@ -117,6 +117,8 @@ class SegmentImpl : public Segment,
         doc_ids_(doc_ids ? std::move(doc_ids)
                          : std::make_shared<std::vector<uint64_t>>()) {
     seg_path_ = FileHelper::MakeSegmentPath(path_, segment_meta.id());
+    segment_detail::InitPersistBlockContainers(persist_block_metas_);
+    segment_detail::InitPersistBlockContainers(persist_block_offsets_);
   }
 
   virtual ~SegmentImpl() {
@@ -329,7 +331,8 @@ class SegmentImpl : public Segment,
 
  public:
   Status Open(const SegmentOptions &options);
-  Status create(const SegmentOptions &options, uint64_t min_doc_id);
+  Status create(const SegmentOptions &options, uint64_t min_doc_id,
+                WriterMode mode);
 
  private:
   Status close();
@@ -345,14 +348,11 @@ class SegmentImpl : public Segment,
   Status load_vector_index_blocks();
   Status init_memory_components();
   Status finish_memory_components(
-      const SegmentMeta::Ptr &next_meta, bool reopen_for_serving,
-      const std::function<Status(const SegmentMeta::Ptr &)> &publish);
+      const WritingSegmentDelta &delta, bool reopen_for_serving,
+      const std::function<Status()> &publish);
 
   template <typename T>
-  using PersistedBlocks =
-      std::array<std::variant<std::vector<T>,
-                              std::unordered_map<std::string, std::vector<T>>>,
-                 static_cast<size_t>(BlockType::VECTOR_INDEX_QUANTIZE) + 1>;
+  using PersistedBlocks = segment_detail::PersistedBlocks<T>;
   void fresh_persist_block_offset();
   static void build_persist_block_offsets(const SegmentMeta &segment_meta,
                                           PersistedBlocks<int> &offsets,
@@ -564,6 +564,7 @@ class SegmentImpl : public Segment,
 
   bool sealed_{false};
   bool sealing_started_{false};
+  WriterMode writer_mode_{WriterMode::Collection};
 
   // Single lock for all mutable segment state: doc_ids_, the forward stores,
   // the indexer maps, the column set and the block metadata. Write paths take
@@ -647,7 +648,7 @@ bool SegmentImpl::SegmentIndexFilter::is_filtered(uint64_t id) const {
 
 Status SegmentImpl::Open(const SegmentOptions &options) {
   options_ = options;
-  options_.enable_mmap_ = version_manager_->get_current_version().enable_mmap();
+  options_.enable_mmap_ = version_manager_->enable_mmap();
 
   filter_ =
       std::make_shared<SegmentIndexFilter>(delete_store_, shared_from_this());
@@ -715,7 +716,9 @@ Status SegmentImpl::Open(const SegmentOptions &options) {
   return Status::OK();
 }
 
-Status SegmentImpl::create(const SegmentOptions &options, uint64_t min_doc_id) {
+Status SegmentImpl::create(const SegmentOptions &options, uint64_t min_doc_id,
+                           WriterMode mode) {
+  writer_mode_ = mode;
   if (FileHelper::DirectoryExists(seg_path_)) {
     return Status::InternalError(
         "Segment create failed: segment path already "
@@ -2654,69 +2657,88 @@ Status SegmentImpl::flush_unsafe(bool reopen_for_serving) try {
     }
   }
 
-  std::optional<uint32_t> delete_snapshot_path_suffix;
-  std::string retired_delete_path;
-  auto publish_manifest = [&](const SegmentMeta::Ptr &next_meta) -> Status {
-    if (id_map_) {
-      auto flush_id_status = id_map_->flush();
-      CHECK_RETURN_STATUS(flush_id_status);
-    }
-
-    std::string pending_delete_path;
-    bool manifest_published = false;
-    auto cleanup_pending_delete = ailego::ScopeGuard::Make([&]() {
-      if (manifest_published || pending_delete_path.empty()) {
-        return;
+  const auto suffix =
+      version_manager_ ? version_manager_->delete_snapshot_path_suffix() : 0;
+  WritingSegmentDelta delta(*segment_meta_, suffix);
+  const auto &block = *segment_meta_->writing_forward_block();
+  const auto next_doc_id = doc_id_allocator_.load();
+  // A failed insert may have consumed an ID without opening a memory store.
+  const bool rotate = memory_store_ || next_doc_id != block.min_doc_id();
+  if (rotate) {
+    delta.next_writing_block.emplace(block_id_allocator_.load(),
+                                     BlockType::SCALAR, next_doc_id, 0, 0,
+                                     block.columns());
+  }
+  if (memory_store_) {
+    auto &added = delta.appended_blocks;
+    added.reserve(1 + memory_vector_indexers_.size() +
+                  quant_memory_vector_indexers_.size());
+    added.push_back(block);
+    auto stage_vectors = [&](const auto &writers, const auto &ids,
+                             BlockType type) {
+      for (const auto &item : writers) {
+        const auto &column = item.first;
+        added.emplace_back(ids.at(column), type, block.min_doc_id(),
+                           block.max_doc_id(), block.doc_count(),
+                           std::vector<std::string>{column});
       }
+    };
+    stage_vectors(memory_vector_indexers_, memory_vector_block_ids_,
+                  BlockType::VECTOR_INDEX);
+    stage_vectors(quant_memory_vector_indexers_, quant_memory_vector_block_ids_,
+                  BlockType::VECTOR_INDEX_QUANTIZE);
+    s = segment_detail::ReserveForAppendN(segment_meta_->persisted_blocks(),
+                                          added.size());
+    CHECK_RETURN_STATUS(s);
+  }
+
+  if (version_manager_ && delete_store_ &&
+      delete_store_->modified_since_last_flush()) {
+    delta.delete_snapshot_suffix = suffix + 1;
+  }
+  std::string retired_delete_path;
+  auto publish_manifest = [&]() -> Status {
+    if (id_map_) {
+      auto status = id_map_->flush();
+      CHECK_RETURN_STATUS(status);
+    }
+    if (!version_manager_) return Status::OK();
+
+    std::string pending_path;
+    bool published = false;
+    auto cleanup = ailego::ScopeGuard::Make([&] {
+      if (published || pending_path.empty()) return;
       try {
-        FileHelper::RemoveFile(pending_delete_path);
+        (void)FileHelper::RemoveFile(pending_path);
       } catch (...) {
-        // Never allow cleanup to throw out of a ScopeGuard destructor.
+        // Recovery can remove the unreferenced snapshot.
       }
     });
-
-    if (delete_store_ && delete_store_->modified_since_last_flush()) {
-      const auto current = version_manager_->delete_snapshot_path_suffix();
+    // Only take ownership of a new file after the manager validated the
+    // segment and deletion suffix. A stale request must never unlink it.
+    auto snapshot = [&] {
       retired_delete_path =
-          FileHelper::MakeFilePath(path_, FileID::DELETE_FILE, current);
-      delete_snapshot_path_suffix = current + 1;
-      pending_delete_path = FileHelper::MakeFilePath(
-          path_, FileID::DELETE_FILE, *delete_snapshot_path_suffix);
-      auto snap_status = delete_store_->snapshot(pending_delete_path);
-      CHECK_RETURN_STATUS(snap_status);
-    }
-
-    if (version_manager_) {
-      auto pub_status = version_manager_->flush_writing_segment(
-          {next_meta, delete_snapshot_path_suffix});
-      CHECK_RETURN_STATUS(pub_status);
-    }
-    manifest_published = true;
-    return Status::OK();
+          FileHelper::MakeFilePath(path_, FileID::DELETE_FILE, suffix);
+      pending_path = FileHelper::MakeFilePath(path_, FileID::DELETE_FILE,
+                                               *delta.delete_snapshot_suffix);
+      return delete_store_->snapshot(pending_path);
+    };
+    const bool standalone = writer_mode_ == WriterMode::Standalone;
+    auto status = version_manager_->flush_writing_segment(
+        delta, snapshot, standalone,
+        standalone ? segment_meta_.get() : nullptr);
+    published = status.ok();
+    return status;
   };
 
-  // Failed writes can consume IDs even before the memory store opens.
-  // Stage the next WAL block without advancing live state until publication.
-  const auto &block = segment_meta_->writing_forward_block().value();
-  const auto next_doc_id = doc_id_allocator_.load();
-  const bool rotate_block = memory_store_ || next_doc_id != block.min_doc_id_;
-  auto next_meta = segment_meta_;
-  if (rotate_block) {
-    next_meta = std::make_shared<SegmentMeta>(*segment_meta_);
-    next_meta->set_writing_forward_block({block_id_allocator_.load(),
-                                          BlockType::SCALAR, next_doc_id, 0, 0,
-                                          block.columns_});
-  }
-
-  s = memory_store_ ? finish_memory_components(next_meta, reopen_for_serving,
+  s = memory_store_ ? finish_memory_components(delta, reopen_for_serving,
                                                publish_manifest)
-                    : publish_manifest(next_meta);
+                    : publish_manifest();
   CHECK_RETURN_STATUS(s);
-  if (rotate_block) {
-    segment_meta_ = std::move(next_meta);
-    allocate_block_id();
-  }
-  if (delete_snapshot_path_suffix) delete_store_->mark_flushed();
+  const bool has_snapshot = delta.delete_snapshot_suffix.has_value();
+  std::move(delta).commit(*segment_meta_);
+  if (rotate) allocate_block_id();
+  if (has_snapshot) delete_store_->mark_flushed();
 
   retired_wal_ = std::move(wal_file_);
   s = remove_retired_wal();
@@ -4002,11 +4024,8 @@ std::string SegmentImpl::column_artifact_path(BlockType type,
 
 void SegmentImpl::remove_column_stage_marker(BlockType type,
                                              BlockID block) const noexcept try {
-  const auto marker =
-      FileHelper::MakeColumnStageMarkerPath(column_artifact_path(type, block));
-  if (ailego::FileHelper::IsExist(marker.c_str())) {
-    (void)FileHelper::RemoveFile(marker);
-  }
+  (void)segment_detail::CleanupColumnArtifact(
+      column_artifact_path(type, block), type == BlockType::SCALAR_INDEX, true);
 } catch (...) {
   LOG_WARN("Could not remove column stage marker %u in segment %u", block,
            id());
@@ -4014,20 +4033,10 @@ void SegmentImpl::remove_column_stage_marker(BlockType type,
 
 void SegmentImpl::remove_column_artifact(BlockType type,
                                          BlockID block) const noexcept try {
-  const auto artifact = column_artifact_path(type, block);
-  bool tmp_exists = false;
-  if (type == BlockType::SCALAR) {
-    (void)FileHelper::RemoveFile(artifact);
-  } else if (type == BlockType::SCALAR_INDEX) {
-    (void)FileHelper::RemoveDirectory(artifact);
-    const auto checkpoint_tmp = artifact + ".tmp";
-    if (ailego::FileHelper::IsExist(checkpoint_tmp.c_str())) {
-      (void)FileHelper::RemoveDirectory(checkpoint_tmp);
-    }
-    tmp_exists = ailego::FileHelper::IsExist(checkpoint_tmp.c_str());
-  }
-  if (!ailego::FileHelper::IsExist(artifact.c_str()) && !tmp_exists) {
-    remove_column_stage_marker(type, block);
+  if (!segment_detail::CleanupColumnArtifact(
+          column_artifact_path(type, block), type == BlockType::SCALAR_INDEX,
+          false)) {
+    LOG_WARN("Deferred cleanup of column block %u in segment %u", block, id());
   }
 } catch (...) {
   LOG_WARN("Could not remove column block %u in segment %u", block, id());
@@ -4620,12 +4629,8 @@ void SegmentImpl::build_persist_block_offsets(
   using ColumnOffsets = std::unordered_map<std::string, std::vector<int>>;
   const auto scalar = static_cast<size_t>(BlockType::SCALAR);
   auto &scalar_blocks = std::get<std::vector<BlockMeta>>(metas[scalar]);
-  for (const auto type :
-       {BlockType::VECTOR_INDEX, BlockType::VECTOR_INDEX_QUANTIZE}) {
-    auto index = static_cast<size_t>(type);
-    metas[index].emplace<ColumnBlocks>();
-    offsets[index].emplace<ColumnOffsets>();
-  }
+  segment_detail::InitPersistBlockContainers(metas);
+  segment_detail::InitPersistBlockContainers(offsets);
   for (const auto &block : segment_meta.persisted_blocks()) {
     if (block.type() == BlockType::SCALAR) {
       scalar_blocks.push_back(block);
@@ -5450,33 +5455,15 @@ Status SegmentImpl::append_wal(const Doc &doc) {
 }
 
 Status SegmentImpl::finish_memory_components(
-    const SegmentMeta::Ptr &next_meta, bool reopen_for_serving,
-    const std::function<Status(const SegmentMeta::Ptr &)> &publish) {
-  const auto &block = segment_meta_->writing_forward_block().value();
-  next_meta->add_persisted_block(block);
-
-  const auto stage_vectors = [&](const auto &writers, const auto &block_ids,
-                                 BlockType type) {
-    for (const auto &item : writers) {
-      const auto &column = item.first;
-      next_meta->add_persisted_block({block_ids.at(column),
-                                      type,
-                                      block.min_doc_id_,
-                                      block.max_doc_id_,
-                                      block.doc_count_,
-                                      {column}});
-    }
-  };
-  stage_vectors(memory_vector_indexers_, memory_vector_block_ids_,
-                BlockType::VECTOR_INDEX);
-  stage_vectors(quant_memory_vector_indexers_, quant_memory_vector_block_ids_,
-                BlockType::VECTOR_INDEX_QUANTIZE);
-
+    const WritingSegmentDelta &delta, bool reopen_for_serving,
+    const std::function<Status()> &publish) {
+  const auto &block = *segment_meta_->writing_forward_block();
   segment_detail::VectorAppendPlan vectors;
-  PersistedBlocks<int> next_offsets;
-  PersistedBlocks<BlockMeta> next_block_metas;
+  segment_detail::BlockIndexAppendPlan index;
   if (reopen_for_serving) {
-    build_persist_block_offsets(*next_meta, next_offsets, next_block_metas);
+    auto indexed = index.prepare(persist_block_metas_, persist_block_offsets_,
+                                 delta.appended_blocks);
+    CHECK_RETURN_STATUS(indexed);
     auto reserved = segment_detail::ReserveForAppend(persist_stores_,
                                                      before_store_reserve_);
     CHECK_RETURN_STATUS(reserved);
@@ -5502,14 +5489,13 @@ Status SegmentImpl::finish_memory_components(
     status = persist_store->open();
     CHECK_RETURN_STATUS(status);
   }
-  status = publish(next_meta);
+  status = publish();
   CHECK_RETURN_STATUS(status);
 
   memory_store_.reset();
   if (!reopen_for_serving) return Status::OK();
   persist_stores_.push_back(std::move(persist_store));
-  persist_block_offsets_ = std::move(next_offsets);
-  persist_block_metas_ = std::move(next_block_metas);
+  index.commit();
   vectors.commit();
   memory_vector_indexers_.clear();
   quant_memory_vector_indexers_.clear();
@@ -5555,15 +5541,18 @@ Result<Segment::Ptr> Segment::CreateAndOpen(
     const std::string &path, const CollectionSchema &schema,
     SegmentID segment_id, uint64_t min_doc_id, const IDMap::Ptr &id_map,
     const DeleteStore::Ptr &delete_store,
-    const VersionManager::Ptr &version_manager, const SegmentOptions &options) {
+    const VersionManager::Ptr &version_manager, const SegmentOptions &options,
+    WriterMode mode) try {
   auto segment = std::shared_ptr<SegmentImpl>(
       new SegmentImpl(path, schema, SegmentMeta(segment_id), id_map,
                       delete_store, version_manager));
 
-  auto s = segment->create(options, min_doc_id);
+  auto s = segment->create(options, min_doc_id, mode);
   CHECK_RETURN_STATUS_EXPECTED(s);
 
   return segment;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(ResourceExhausted());
 }
 
 Status Segment::FlushForClose(const Ptr &segment) {

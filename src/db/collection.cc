@@ -226,10 +226,13 @@ class CollectionImpl : public Collection {
 
   Status create_idmap_and_delete_store();
 
-  Status recover_idmap_and_delete_store();
+  Status recover_idmap_and_delete_store(const Version &version);
 
-  void cleanup_orphan_segment_dirs(const Version &version);
-  void cleanup_orphan_column_artifacts(const Version &version);
+  using SegmentMetas = std::vector<SegmentMeta::Ptr>;
+  void cleanup_orphan_segment_dirs(const Version &version,
+                                   const SegmentMetas &metas);
+  void cleanup_orphan_column_artifacts(const Version &version,
+                                       const SegmentMetas &metas);
 
   Status acquire_file_lock(bool create = false);
 
@@ -2463,7 +2466,7 @@ Status CollectionImpl::recovery() {
   const auto v = version_manager_->get_current_version();
   schema_ = std::make_shared<CollectionSchema>(v.schema());
   options_.enable_mmap_ = v.enable_mmap();
-  s = recover_idmap_and_delete_store();
+  s = recover_idmap_and_delete_store(v);
   CHECK_RETURN_STATUS(s);
 
   // recover persist segments
@@ -2475,8 +2478,8 @@ Status CollectionImpl::recovery() {
   // opening segments; safe under the exclusive file lock held above. Read-only
   // opens hold only a shared lock and must not modify the collection.
   if (!options_.read_only_) {
-    cleanup_orphan_segment_dirs(v);
-    cleanup_orphan_column_artifacts(v);
+    cleanup_orphan_segment_dirs(v, segment_metas);
+    cleanup_orphan_column_artifacts(v, segment_metas);
   }
 
   SegmentOptions seg_options;
@@ -2510,9 +2513,7 @@ Status CollectionImpl::recovery() {
   return Status::OK();
 }
 
-Status CollectionImpl::recover_idmap_and_delete_store() {
-  const auto v = version_manager_->get_current_version();
-
+Status CollectionImpl::recover_idmap_and_delete_store(const Version &v) {
   // idmap
   std::string idmap_path =
       FileHelper::MakeFilePath(path_, FileID::ID_FILE, v.id_map_path_suffix());
@@ -2544,9 +2545,14 @@ Status CollectionImpl::recover_idmap_and_delete_store() {
 // directory that cannot be removed is only logged, since it is no worse
 // than the leftover itself. Must be called with the exclusive collection
 // file lock held.
-void CollectionImpl::cleanup_orphan_segment_dirs(const Version &version) {
+void CollectionImpl::cleanup_orphan_segment_dirs(
+    const Version &version, const SegmentMetas &metas) try {
+  // Complete the reference set and directory scan before any deletion.
   std::unordered_set<SegmentID> referenced_ids;
-  for (auto &meta : version.persisted_segment_metas()) {
+  referenced_ids.reserve(metas.size());
+  for (const auto &meta : metas) {
+    if (segment_detail::CleanupFailed(segment_detail::CleanupStep::References))
+      return;
     referenced_ids.insert(meta->id());
   }
   if (version.writing_segment_meta()) {
@@ -2655,6 +2661,8 @@ void CollectionImpl::cleanup_orphan_segment_dirs(const Version &version) {
           orphan_path.c_str(), error.c_str());
     }
   }
+} catch (const std::bad_alloc &) {
+  LOG_WARN("Insufficient memory for orphan directory cleanup");
 }
 
 // Reclaims DDL-staged column artifacts left behind by an interrupted schema
@@ -2663,7 +2671,10 @@ void CollectionImpl::cleanup_orphan_segment_dirs(const Version &version) {
 // stale marker; unreferenced artifacts are removed along with their marker.
 // Must be called with the exclusive collection file lock held before opening
 // segments.
-void CollectionImpl::cleanup_orphan_column_artifacts(const Version &version) {
+void CollectionImpl::cleanup_orphan_column_artifacts(
+    const Version &version, const SegmentMetas &metas) try {
+  using segment_detail::CleanupFailed;
+  using segment_detail::CleanupStep;
   auto parse_block_id = [](const std::string &text, BlockID *id) {
     if (text.empty() || text.size() > 10) return false;
     uint64_t value = 0;
@@ -2680,7 +2691,6 @@ void CollectionImpl::cleanup_orphan_column_artifacts(const Version &version) {
   };
 
   struct StagedArtifact {
-    std::string marker_name;
     std::string artifact_name;
     BlockType type;
     BlockID block_id;
@@ -2720,7 +2730,7 @@ void CollectionImpl::cleanup_orphan_column_artifacts(const Version &version) {
               &block_id)) {
         return false;
       }
-      *out = {marker_name, artifact, type, block_id, is_dir, is_parquet};
+      *out = {artifact, type, block_id, is_dir, is_parquet};
       return true;
     };
     return match(kIndexPrefix, sizeof(kIndexPrefix) - 1, kIndexSuffix,
@@ -2732,7 +2742,7 @@ void CollectionImpl::cleanup_orphan_column_artifacts(const Version &version) {
                  sizeof(kIpcSuffix) - 1, BlockType::SCALAR, false, false);
   };
 
-  for (const auto &meta : version.persisted_segment_metas()) {
+  auto cleanup_segment = [&](const SegmentMeta::Ptr &meta) {
     const std::string seg_dir = FileHelper::MakeSegmentPath(path_, meta->id());
     std::vector<StagedArtifact> staged;
     std::error_code ec;
@@ -2745,6 +2755,9 @@ void CollectionImpl::cleanup_orphan_column_artifacts(const Version &version) {
         StagedArtifact item;
         if (parse_artifact(
                 ailego::FileHelper::PathToUtf8(it->path().filename()), &item)) {
+          if (staged.size() == staged.capacity() &&
+              CleanupFailed(CleanupStep::Collect))
+            return;
           staged.push_back(std::move(item));
         }
       }
@@ -2755,71 +2768,37 @@ void CollectionImpl::cleanup_orphan_column_artifacts(const Version &version) {
           "Failed to list segment directory for DDL artifact cleanup: "
           "path=%s, error=%s",
           seg_dir.c_str(), ec.message().c_str());
-      continue;
+      return;
     }
 
     if (!segment_detail::MarkReferencedColumnArtifacts(
             meta->persisted_blocks(), version.enable_mmap(), staged)) {
       LOG_WARN("Insufficient memory for DDL cleanup in segment %u", meta->id());
-      continue;
+      return;
     }
     for (const auto &item : staged) {
-      const auto marker_path =
-          ailego::FileHelper::PathJoin(seg_dir, item.marker_name);
-      const auto artifact_path =
-          ailego::FileHelper::PathJoin(seg_dir, item.artifact_name);
-      const auto checkpoint_tmp = artifact_path + ".tmp";
-      if (item.type == BlockType::SCALAR_INDEX &&
-          ailego::FileHelper::IsExist(checkpoint_tmp.c_str())) {
-        if (FileHelper::RemoveDirectory(checkpoint_tmp)) {
-          LOG_WARN(
-              "Recovery removed incomplete RocksDB checkpoint directory: "
-              "path=%s",
-              checkpoint_tmp.c_str());
-        } else {
-          const auto error = ailego::FileHelper::GetLastErrorString();
-          LOG_WARN(
-              "Recovery failed to remove incomplete RocksDB checkpoint "
-              "directory: path=%s, error=%s",
-              checkpoint_tmp.c_str(), error.c_str());
+      try {
+        if (CleanupFailed(CleanupStep::Path)) continue;
+        const auto path =
+            ailego::FileHelper::PathJoin(seg_dir, item.artifact_name);
+        if (!segment_detail::CleanupColumnArtifact(path, item.is_dir,
+                                                   item.referenced)) {
+          LOG_WARN("Deferred DDL cleanup for %s", path.c_str());
         }
-      }
-      const bool checkpoint_tmp_exists =
-          item.type == BlockType::SCALAR_INDEX &&
-          ailego::FileHelper::IsExist(checkpoint_tmp.c_str());
-      if (item.referenced) {
-        if (!checkpoint_tmp_exists && !FileHelper::RemoveFile(marker_path)) {
-          LOG_WARN("Recovery failed to remove committed DDL marker: path=%s",
-                   marker_path.c_str());
-        }
-        continue;
-      }
-      if (ailego::FileHelper::IsExist(artifact_path.c_str())) {
-        const bool removed = item.is_dir
-                                 ? FileHelper::RemoveDirectory(artifact_path)
-                                 : FileHelper::RemoveFile(artifact_path);
-        if (removed) {
-          LOG_WARN(
-              "Recovery removed unpublished DDL column artifact not referenced "
-              "by manifest: path=%s",
-              artifact_path.c_str());
-        } else {
-          const auto error = ailego::FileHelper::GetLastErrorString();
-          LOG_WARN(
-              "Recovery failed to remove unpublished DDL column artifact: "
-              "path=%s, error=%s",
-              artifact_path.c_str(), error.c_str());
-        }
-      }
-      if (!ailego::FileHelper::IsExist(artifact_path.c_str()) &&
-          !checkpoint_tmp_exists) {
-        if (!FileHelper::RemoveFile(marker_path)) {
-          LOG_WARN("Recovery failed to remove unpublished DDL marker: path=%s",
-                   marker_path.c_str());
-        }
+      } catch (const std::bad_alloc &) {
+        LOG_WARN("Deferred DDL cleanup of block %u", item.block_id);
       }
     }
+  };
+  for (const auto &meta : metas) {
+    try {
+      cleanup_segment(meta);
+    } catch (const std::bad_alloc &) {
+      LOG_WARN("Deferred DDL cleanup of segment %u", meta->id());
+    }
   }
+} catch (const std::bad_alloc &) {
+  LOG_WARN("Insufficient memory for DDL artifact cleanup");
 }
 
 Status CollectionImpl::create() {
@@ -2873,7 +2852,8 @@ Status CollectionImpl::create() {
   version.set_delete_snapshot_path_suffix(0);
   version.set_next_segment_id(1);
 
-  version_manager_->apply(version);
+  s = version_manager_->apply(version);
+  CHECK_RETURN_STATUS(s);
   s = version_manager_->flush();
   CHECK_RETURN_STATUS(s);
   pending.published();

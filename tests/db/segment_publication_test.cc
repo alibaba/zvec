@@ -21,6 +21,7 @@
 #include <zvec/db/collection.h>
 #include "db/common/file_helper.h"
 #include "db/doc_iterator_internal.h"
+#include "db/index/common/manifest_codec.h"
 #include "db/index/common/version_manager.h"
 #include "db/index/segment/segment_helper.h"
 #include "db/index/segment/segment_manager.h"
@@ -92,6 +93,23 @@ struct SegmentPublicationTestPeer {
     Segment::before_store_reserve_ = [](size_t) { throw std::bad_alloc(); };
   }
 
+  static void count_version_snapshots() {
+    hits_ = 0;
+    VersionManager::before_snapshot_copy_ = [] { ++hits_; };
+  }
+
+  static void fail_initial_block(BlockType type) {
+    static thread_local BlockType fail_type;
+    fail_type = type;
+    hits_ = 0;
+    SegmentMeta::before_block_growth_ = [](BlockType block) {
+      if (block == fail_type) {
+        ++hits_;
+        throw std::bad_alloc();
+      }
+    };
+  }
+
   static void count_identity_checks() {
     identity_rows_ = 0;
     Segment::before_identity_check_ = [](size_t rows) { identity_rows_ += rows; };
@@ -119,6 +137,9 @@ struct SegmentPublicationTestPeer {
   }
 
   static void clear() {
+    segment_detail::cleanup_fault = nullptr;
+    SegmentMeta::before_block_growth_ = nullptr;
+    VersionManager::before_snapshot_copy_ = nullptr;
     VersionManager::before_save_ = nullptr;
     expected_version_ = nullptr;
     DocIterator::Impl::before_create_ = nullptr;
@@ -597,6 +618,269 @@ TEST_P(SegmentPublicationTest, RetryPublishesTheDeletionSnapshotWithTheBlock) {
   EXPECT_EQ("kept", rows->front()->pk_ref());
 }
 
+TEST_P(SegmentPublicationTest, InitialIndexGrowthFailureCleansNewSegment) {
+  CollectionSchema schema("growth");
+  ASSERT_TRUE(schema.add_field(std::make_shared<FieldSchema>(
+      "value", DataType::INT32, false,
+      std::make_shared<InvertIndexParams>(true))).ok());
+  ASSERT_TRUE(schema.add_field(std::make_shared<FieldSchema>(
+      "body", DataType::STRING, false, std::make_shared<FtsIndexParams>())).ok());
+  auto deletes = std::make_shared<DeleteStore>("growth");
+  for (auto type : {BlockType::SCALAR_INDEX, BlockType::FTS_INDEX}) {
+    SegmentPublicationTestPeer::fail_initial_block(type);
+    auto created = Segment::CreateAndOpen(path_, schema, 827, 0, nullptr,
+                                          deletes, nullptr, {false, GetParam()});
+    SegmentPublicationTestPeer::clear();
+    ASSERT_EQ(1, SegmentPublicationTestPeer::hits_);
+    ASSERT_FALSE(created);
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, created.error().code());
+    EXPECT_FALSE(std::filesystem::exists(FileHelper::MakeSegmentPath(path_, 827)));
+  }
+}
+
+TEST_P(SegmentPublicationTest, ReopenCopiesWriterOnceForManySegments) {
+  for (int i = 0; i < 6; ++i) {
+    ASSERT_TRUE(collection_->create_iterator());
+    const auto key = "row" + std::to_string(i);
+    ASSERT_NO_FATAL_FAILURE(insert(key.c_str()));
+  }
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(insert("last"));
+  ASSERT_TRUE(collection_->close().ok());
+  SegmentPublicationTestPeer::count_version_snapshots();
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  EXPECT_EQ(1, SegmentPublicationTestPeer::hits_);
+  SegmentPublicationTestPeer::clear();
+  ASSERT_NO_FATAL_FAILURE(expect_value("value"));
+}
+
+TEST_P(SegmentPublicationTest, RejectsStaleDeleteAndSwitchedWriter) {
+  ASSERT_NO_FATAL_FAILURE(insert("second"));
+  ASSERT_TRUE(collection_->flush().ok());
+  auto initial = VersionManager::Recovery(path_);
+  ASSERT_TRUE(initial);
+  auto base = (*initial)->get_current_version();
+  auto writer = base.writing_segment_meta();
+  WritingSegmentDelta first(*writer, base.delete_snapshot_path_suffix());
+  first.delete_snapshot_suffix = first.base_delete_snapshot_suffix + 1;
+  for (const auto &pk : {"key", "second"}) {
+    auto result = collection_->delete_({pk});
+    ASSERT_TRUE(result && result->front().ok());
+    ASSERT_TRUE(collection_->flush().ok());
+  }
+  ASSERT_TRUE(collection_->close().ok());
+  auto manager = VersionManager::Recovery(path_);
+  ASSERT_TRUE(manager);
+  auto current = (*manager)->get_current_version();
+  ASSERT_TRUE(first.matches(*current.writing_segment_meta()));
+  auto suffix = current.delete_snapshot_path_suffix();
+  ASSERT_EQ(first.base_delete_snapshot_suffix + 2, suffix);
+  auto snapshot = FileHelper::MakeFilePath(path_, FileID::DELETE_FILE, suffix);
+  auto content = [&] {
+    std::ifstream file(snapshot, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(file), {});
+  };
+  const auto original = content();
+  ASSERT_FALSE(original.empty());
+  const auto before = manifests();
+  int writes = 0;
+  auto save = [&] { ++writes; return Status::OK(); };
+  EXPECT_FALSE((*manager)->flush_writing_segment(first, save).ok());
+  EXPECT_FALSE((*manager)->flush_writing_segment(first, save, true,
+                                                 writer.get()).ok());
+  EXPECT_EQ(0, writes);
+  EXPECT_EQ(before, manifests());
+  EXPECT_EQ(original, content());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  auto rows = collection_->fetch({"key", "second"});
+  ASSERT_TRUE(rows);
+  EXPECT_EQ(nullptr, rows->at("key"));
+  EXPECT_EQ(nullptr, rows->at("second"));
+
+  WritingSegmentDelta old(*writer, suffix);
+  ASSERT_TRUE(collection_->create_iterator());
+  ASSERT_TRUE(collection_->close().ok());
+  auto switched = VersionManager::Recovery(path_);
+  ASSERT_TRUE(switched);
+  auto next = (*switched)->get_current_version().writing_segment_meta();
+  ASSERT_NE(next->id(), old.segment_id);
+  const auto sealed = manifests();
+  EXPECT_FALSE((*switched)->flush_writing_segment(old).ok());
+  EXPECT_EQ(sealed, manifests());
+  EXPECT_EQ(*next, *(*switched)->get_current_version().writing_segment_meta());
+}
+
+TEST_P(SegmentPublicationTest, DeltaIsolatedAcrossFailuresAndSnapshots) {
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_TRUE(collection_->close().ok());
+  auto recovered = VersionManager::Recovery(path_);
+  ASSERT_TRUE(recovered);
+  auto base = (*recovered)->get_current_version();
+  auto src = base.writing_segment_meta();
+  const auto original = *src;
+  const auto directory = path_ + "/isolated";
+  ASSERT_TRUE(std::filesystem::create_directory(directory));
+  auto manager = VersionManager::Create(directory, base);
+  ASSERT_TRUE(manager);
+  auto &vm = **manager;
+  auto check_ownership = [&] {
+    auto copy = vm.get_current_version().writing_segment_meta();
+    ASSERT_NE(copy.get(), src.get());
+    EXPECT_EQ(original, *copy);
+    copy->set_id(123);
+    src->set_id(124);
+    EXPECT_EQ(original, *vm.get_current_version().writing_segment_meta());
+    src->set_id(original.id());
+  };
+  ASSERT_NO_FATAL_FAILURE(check_ownership());
+  ASSERT_TRUE(vm.apply(base).ok());
+  ASSERT_NO_FATAL_FAILURE(check_ownership());
+  ASSERT_TRUE(vm.reset_writing_segment_meta(src).ok());
+  ASSERT_NO_FATAL_FAILURE(check_ownership());
+  ASSERT_TRUE(vm.publish(base).ok());
+  ASSERT_NO_FATAL_FAILURE(check_ownership());
+
+  auto old = vm.get_current_version();
+  WritingSegmentDelta delta(original, base.delete_snapshot_path_suffix());
+  auto block = *original.writing_forward_block();
+  block.set_doc_count(1);
+  block.set_max_doc_id(block.min_doc_id());
+  delta.appended_blocks.push_back(block);
+  delta.next_writing_block.emplace(block.id() + 1, BlockType::SCALAR,
+                                   block.min_doc_id() + 1, 0, 0, block.columns());
+  auto on_disk = [&] {
+    auto v = VersionManager::Recovery(directory);
+    EXPECT_TRUE(v);
+    return (*v)->get_current_version().writing_segment_meta();
+  };
+  auto wrong = delta;
+  ++wrong.base_persisted_block_count;
+  EXPECT_FALSE(vm.flush_writing_segment(wrong, {}, true, src.get()).ok());
+  wrong = delta;
+  ++wrong.base_writing_min_doc_id;
+  EXPECT_FALSE(vm.flush_writing_segment(wrong).ok());
+  SegmentPublicationTestPeer::fail_manifest_save();
+  auto failed = vm.flush_writing_segment(delta);
+  SegmentPublicationTestPeer::clear();
+  ASSERT_EQ(1, SegmentPublicationTestPeer::hits_);
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, failed.code());
+  EXPECT_EQ(original, *on_disk());
+  EXPECT_EQ(original, *vm.get_current_version().writing_segment_meta());
+  ASSERT_TRUE(vm.flush_writing_segment(delta).ok());
+  auto committed = vm.get_current_version().writing_segment_meta();
+  ASSERT_EQ(original.persisted_blocks().size() + 1,
+            committed->persisted_blocks().size());
+  EXPECT_EQ(*committed, *on_disk());
+  EXPECT_FALSE(vm.flush_writing_segment(delta).ok());
+  EXPECT_EQ(*committed, *on_disk());
+  EXPECT_EQ(original, *old.writing_segment_meta());
+  EXPECT_EQ(original, *src);
+}
+
+TEST(WritingSegmentDeltaTest, ReserveBatchChecksOverflowBeforeAdding) {
+  std::vector<BlockMeta> items(2);
+  EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED,
+            segment_detail::ReserveForAppendN(items, items.max_size()).code());
+  ASSERT_TRUE(segment_detail::ReserveForAppendN(items, 11).ok());
+  EXPECT_GE(items.capacity(), items.size() + 11);
+  EXPECT_EQ(2u, items.size());
+}
+
+TEST(WritingSegmentDeltaTest, OffsetsRollbackAndAppendByColumn) {
+  using segment_detail::BlockIndexAppendPlan;
+  using segment_detail::ColumnLists;
+  segment_detail::PersistedBlocks<BlockMeta> metas;
+  segment_detail::PersistedBlocks<int> offsets;
+  segment_detail::InitPersistBlockContainers(metas);
+  segment_detail::InitPersistBlockContainers(offsets);
+  constexpr auto scalar = static_cast<size_t>(BlockType::SCALAR);
+  constexpr auto raw = static_cast<size_t>(BlockType::VECTOR_INDEX);
+  constexpr auto quant = static_cast<size_t>(BlockType::VECTOR_INDEX_QUANTIZE);
+  std::vector<BlockMeta> blocks{
+      {1, BlockType::SCALAR, 100, 102, 3, {"x"}},
+      {2, BlockType::VECTOR_INDEX, 100, 102, 3, {"a"}},
+      {3, BlockType::VECTOR_INDEX, 100, 102, 3, {"b"}},
+      {4, BlockType::VECTOR_INDEX_QUANTIZE, 100, 102, 3, {"b"}}};
+  {
+    // Fail the last reservation, after both representations acquired slots.
+    static thread_local int attempts;
+    attempts = 0;
+    BlockIndexAppendPlan plan;
+    auto status = plan.prepare(metas, offsets, blocks, [](size_t) {
+      if (++attempts == 8) throw std::bad_alloc();
+    });
+    EXPECT_EQ(8, attempts);
+    EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, status.code());
+  }
+  for (auto type : {raw, quant}) {
+    EXPECT_TRUE(std::get<ColumnLists<BlockMeta>>(metas[type]).empty());
+    EXPECT_TRUE(std::get<ColumnLists<int>>(offsets[type]).empty());
+  }
+  EXPECT_TRUE(std::get<std::vector<BlockMeta>>(metas[scalar]).empty());
+  EXPECT_TRUE(std::get<std::vector<int>>(offsets[scalar]).empty());
+
+  std::vector<const std::string *> names;
+  for (uint32_t n = 0; n < 5000; ++n) {
+    for (auto &block : blocks) {
+      block.set_id(block.id() + 4);
+      block.set_min_doc_id(100 + n * 10);
+      block.set_max_doc_id(102 + n * 10);
+    }
+    BlockIndexAppendPlan plan;
+    ASSERT_TRUE(plan.prepare(metas, offsets, blocks).ok());
+    plan.commit();
+    const auto &history =
+        std::get<ColumnLists<BlockMeta>>(metas[quant]).at("b");
+    names.push_back(history.back().columns().data());
+    if (n != 99 && n != 999 && n != 4999) continue;
+    ASSERT_EQ(n + 1, history.size());
+    for (size_t i = 0; i < history.size(); ++i) {
+      // Moving the outer vector must preserve each column list's storage.
+      ASSERT_EQ(names[i], history[i].columns().data());
+      ASSERT_EQ(3 * i, std::get<std::vector<int>>(offsets[scalar])[i]);
+      ASSERT_EQ(3 * i, std::get<ColumnLists<int>>(offsets[raw]).at("a")[i]);
+      ASSERT_EQ(3 * i, std::get<ColumnLists<int>>(offsets[quant]).at("b")[i]);
+    }
+  }
+}
+
+TEST(WritingSegmentDeltaTest, EncodingMatchesMaterializedVersion) {
+  auto writer = std::make_shared<SegmentMeta>(7);
+  writer->add_persisted_block({1, BlockType::SCALAR, 1, 4, 4, {"x"}});
+  writer->set_writing_forward_block({2, BlockType::SCALAR, 5, 0, 0, {"x"}});
+  writer->add_indexed_vector_field("vec");
+  ManifestData source;
+  source.writing_segment_meta = writer;
+  source.delete_snapshot_path_suffix = 3;
+  source.persisted_segment_metas.push_back(std::make_shared<SegmentMeta>(1));
+  for (int kind : {0, 1, 2, 3}) {
+    WritingSegmentDelta delta(*writer, 3);
+    auto full = source;
+    auto next = std::make_shared<SegmentMeta>(*writer);
+    full.writing_segment_meta = next;
+    if (kind == 0 || kind == 3) {
+      delta.delete_snapshot_suffix = 4;
+      full.delete_snapshot_path_suffix = 4;
+    }
+    if (kind > 0) {
+      delta.next_writing_block.emplace(6, BlockType::SCALAR, 11, 0, 0,
+                                       std::vector<std::string>{"x"});
+      next->set_writing_forward_block(*delta.next_writing_block);
+    }
+    if (kind > 1) {
+      delta.appended_blocks = {{2, BlockType::SCALAR, 5, 10, 6, {"x"}},
+                               {3, BlockType::VECTOR_INDEX, 5, 10, 6, {"vec"}},
+                               {4, BlockType::VECTOR_INDEX_QUANTIZE, 5, 10, 6,
+                                {"vec"}}};
+      for (const auto &b : delta.appended_blocks) next->add_persisted_block(b);
+    }
+    std::string encoded, expected;
+    ASSERT_TRUE(ManifestCodec::Encode(source, &encoded, &delta).ok());
+    ASSERT_TRUE(ManifestCodec::Encode(full, &expected).ok());
+    EXPECT_EQ(expected, encoded);
+  }
+}
+
 TEST_P(SegmentPublicationTest, InsertOnlyFlushKeepsDeletionSnapshot) {
   ASSERT_TRUE(collection_->flush().ok());
   auto deleted = collection_->delete_({"key"});
@@ -627,8 +911,8 @@ TEST_P(SegmentPublicationTest, InsertOnlyFlushKeepsDeletionSnapshot) {
   auto version = (*manager)->get_current_version();
   ASSERT_FALSE(version.persisted_segment_metas().empty());
   SegmentPublicationTestPeer::observe_writer_save(**manager);
-  ASSERT_TRUE((*manager)->flush_writing_segment(
-      {version.writing_segment_meta(), std::nullopt}).ok());
+  WritingSegmentDelta delta(*version.writing_segment_meta(), suffix);
+  ASSERT_TRUE((*manager)->flush_writing_segment(delta).ok());
   EXPECT_EQ(1, SegmentPublicationTestPeer::hits_);
   EXPECT_EQ(suffix, (*manager)->delete_snapshot_path_suffix());
 }
@@ -1009,6 +1293,109 @@ TEST(ColumnMarkerTest, StageAndRetireDoNotSyncEachFile) {
     }
     EXPECT_EQ(blocks, closes);
     EXPECT_EQ(0u, syncs);
+  }
+}
+
+using CleanupStep = segment_detail::CleanupStep;
+static thread_local int cleanup_hits;
+static thread_local CleanupStep fail_step;
+
+void FailCleanupOnce(CleanupStep step) {
+  cleanup_hits = 0;
+  fail_step = step;
+  segment_detail::cleanup_fault = [](CleanupStep current) {
+    if (current != fail_step) return false;
+    segment_detail::cleanup_fault = nullptr;
+    ++cleanup_hits;
+    if (current == CleanupStep::Stat || current == CleanupStep::Remove)
+      return true;
+    throw std::bad_alloc();
+  };
+}
+
+TEST_P(SegmentPublicationTest, CleanupFailureIsLocalAndRetryable) {
+  ASSERT_TRUE(collection_->create_iterator());
+  ASSERT_NO_FATAL_FAILURE(insert("second"));
+  ASSERT_TRUE(collection_->create_iterator());
+  ASSERT_TRUE(collection_->close().ok());
+  collection_.reset();
+  auto recovered = VersionManager::Recovery(path_);
+  ASSERT_TRUE(recovered);
+  auto metas = (*recovered)->get_current_version().persisted_segment_metas();
+  ASSERT_EQ(2u, metas.size());
+  auto orphan = FileHelper::MakeSegmentPath(path_, 777);
+  ASSERT_TRUE(std::filesystem::create_directory(orphan));
+  FailCleanupOnce(CleanupStep::References);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  EXPECT_EQ(1, cleanup_hits);
+  EXPECT_TRUE(std::filesystem::exists(orphan));
+  ASSERT_NO_FATAL_FAILURE(expect_value("value"));
+  for (auto step : {CleanupStep::Collect, CleanupStep::Classify,
+                    CleanupStep::Path, CleanupStep::Stat, CleanupStep::Remove}) {
+    ASSERT_TRUE(collection_->close().ok());
+    collection_.reset();
+    std::vector<std::string> files;
+    for (const auto &meta : metas) {
+      auto file = FileHelper::MakeForwardBlockPath(path_, meta->id(), 777,
+                                                    !GetParam());
+      ASSERT_TRUE(std::ofstream(file) << "unpublished");
+      ASSERT_TRUE(std::ofstream(FileHelper::MakeColumnStageMarkerPath(file))
+                  << "stage");
+      files.push_back(file);
+    }
+    FailCleanupOnce(step);
+    ASSERT_NO_FATAL_FAILURE(reopen());
+    EXPECT_EQ(1, cleanup_hits);
+    EXPECT_FALSE(std::filesystem::exists(orphan));
+    ASSERT_NO_FATAL_FAILURE(expect_value("value"));
+    for (size_t i = 0; i < files.size(); ++i) {
+      EXPECT_EQ(i == 0, std::filesystem::exists(files[i]));
+      EXPECT_EQ(i == 0, std::filesystem::exists(
+                            FileHelper::MakeColumnStageMarkerPath(files[i])));
+    }
+    ASSERT_NO_FATAL_FAILURE(reopen());
+    EXPECT_FALSE(std::filesystem::exists(files.front()));
+    ASSERT_NO_FATAL_FAILURE(expect_no_markers());
+  }
+}
+
+TEST_P(SegmentPublicationTest, ReferencedCheckpointKeepsMarkerOnFailure) {
+  const auto path = FileHelper::MakeInvertIndexPath(path_, 0, 861);
+  const auto marker = FileHelper::MakeColumnStageMarkerPath(path);
+  ASSERT_TRUE(std::filesystem::create_directory(path));
+  ASSERT_TRUE(std::filesystem::create_directory(path + ".tmp"));
+  ASSERT_TRUE(std::ofstream(marker) << "stage");
+  for (auto step : {CleanupStep::Stat, CleanupStep::Remove}) {
+    FailCleanupOnce(step);
+    EXPECT_FALSE(segment_detail::CleanupColumnArtifact(path, true, true));
+    EXPECT_EQ(1, cleanup_hits);
+    EXPECT_TRUE(std::filesystem::exists(path));
+    EXPECT_TRUE(std::filesystem::exists(path + ".tmp"));
+    EXPECT_TRUE(std::filesystem::exists(marker));
+  }
+  EXPECT_TRUE(segment_detail::CleanupColumnArtifact(path, true, true));
+  EXPECT_TRUE(std::filesystem::exists(path));
+  EXPECT_FALSE(std::filesystem::exists(path + ".tmp"));
+  EXPECT_FALSE(std::filesystem::exists(marker));
+}
+
+TEST_P(SegmentPublicationTest, FailedRetirePreservesMarkerForReopen) {
+  for (auto step : {CleanupStep::Stat, CleanupStep::Remove}) {
+    auto field = std::make_shared<FieldSchema>("extra", DataType::INT32, false);
+    ASSERT_TRUE(collection_->add_column(field, "value").ok());
+    FailCleanupOnce(step);
+    ASSERT_TRUE(collection_->drop_column("extra").ok());
+    EXPECT_EQ(1, cleanup_hits);
+    size_t markers = 0;
+    for (const auto &entry :
+         std::filesystem::recursive_directory_iterator(path_)) {
+      if (entry.path().string().find(".ddl.tmp") != std::string::npos)
+        ++markers;
+    }
+    EXPECT_EQ(1u, markers);
+    ASSERT_NO_FATAL_FAILURE(reopen());
+    ASSERT_NO_FATAL_FAILURE(expect_value("value"));
+    ASSERT_NO_FATAL_FAILURE(expect_no_markers());
   }
 }
 

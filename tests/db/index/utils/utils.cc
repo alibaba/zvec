@@ -515,7 +515,8 @@ Segment::Ptr TestHelper::CreateSegmentWithDoc(
     uint64_t start_doc_id, uint32_t doc_count, bool nullable, bool upsert) {
   auto result =
       Segment::CreateAndOpen(col_path, schema, segment_id, min_doc_id, id_map,
-                             delete_store, version_manager, options);
+                             delete_store, version_manager, options,
+                             Segment::WriterMode::Standalone);
 
   if (!result.has_value()) {
     return nullptr;

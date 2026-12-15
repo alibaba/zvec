@@ -14,7 +14,9 @@
 
 #include "segment_helper.h"
 #include <cstdint>
+#include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <roaring.hh>
 #include <ailego/pattern/scope_guard.h>
@@ -48,6 +50,134 @@
 namespace zvec {
 
 namespace segment_detail {
+
+namespace {
+enum class Presence { Exists, NotFound, Error };
+
+Presence CheckPath(const std::string &path) {
+  if (CleanupFailed(CleanupStep::Stat)) return Presence::Error;
+  std::error_code ec;
+  const bool exists =
+      std::filesystem::exists(ailego::FileHelper::PathFromUtf8(path), ec);
+  if (ec) return Presence::Error;
+  return exists ? Presence::Exists : Presence::NotFound;
+}
+
+bool RemoveAndConfirm(const std::string &path, bool directory) {
+  const auto state = CheckPath(path);
+  if (state == Presence::NotFound) return true;
+  if (state == Presence::Error || CleanupFailed(CleanupStep::Remove))
+    return false;
+  const bool removed = directory ? FileHelper::RemoveDirectory(path)
+                                 : FileHelper::RemoveFile(path);
+  return removed && CheckPath(path) == Presence::NotFound;
+}
+}  // namespace
+
+bool CleanupColumnArtifact(const std::string &path, bool checkpoint,
+                           bool referenced) {
+  // RocksDB may have left a temporary checkpoint even when its final
+  // directory is referenced. Never delete a referenced artifact.
+  if (checkpoint && !RemoveAndConfirm(path + ".tmp", true)) return false;
+  if (!referenced && !RemoveAndConfirm(path, checkpoint)) return false;
+  const auto marker = FileHelper::MakeColumnStageMarkerPath(path);
+  return FileHelper::RemoveFile(marker);
+}
+
+BlockIndexAppendPlan::~BlockIndexAppendPlan() {
+  for (size_t i = 0; i < count_; ++i) {
+    entries_[i].metas.rollback();
+    entries_[i].offsets.rollback();
+  }
+}
+
+Status BlockIndexAppendPlan::prepare(PersistedBlocks<BlockMeta> &metas,
+                                     PersistedBlocks<int> &offsets,
+                                     const std::vector<BlockMeta> &blocks,
+                                     void (*before_reserve)(size_t)) try {
+  if (count_ || blocks.size() > entries_.size()) return ResourceExhausted();
+  for (size_t i = 0; i < blocks.size(); ++i) {
+    const auto &block = blocks[i];
+    if (block.type() != BlockType::SCALAR &&
+        ((block.type() != BlockType::VECTOR_INDEX &&
+          block.type() != BlockType::VECTOR_INDEX_QUANTIZE) ||
+         block.columns().size() != 1)) {
+      return Status::InvalidArgument("Invalid writer block");
+    }
+    // This batch is bounded by the schema, independent of historical blocks.
+    for (size_t j = 0; j < i; ++j) {
+      if (blocks[j].type() == block.type() &&
+          (block.type() == BlockType::SCALAR ||
+           blocks[j].columns().front() == block.columns().front())) {
+        return Status::InvalidArgument("Duplicate writer block");
+      }
+    }
+  }
+  // Complete all rehashes before saving any rollback iterators.
+  for (auto type : {BlockType::VECTOR_INDEX, BlockType::VECTOR_INDEX_QUANTIZE}) {
+    const auto i = static_cast<size_t>(type);
+    auto reserve = [&](auto &map) {
+      size_t missing = 0;
+      for (const auto &block : blocks) {
+        if (block.type() == type && !map.count(block.columns().front()))
+          ++missing;
+      }
+      if (missing > map.max_size() - map.size()) return false;
+      if (missing) map.reserve(map.size() + missing);
+      return true;
+    };
+    if (!reserve(std::get<ColumnLists<BlockMeta>>(metas[i])) ||
+        !reserve(std::get<ColumnLists<int>>(offsets[i]))) {
+      return ResourceExhausted();
+    }
+  }
+  for (const auto &block : blocks) {
+    auto &entry = entries_[count_++];
+    const auto i = static_cast<size_t>(block.type());
+    if (block.type() == BlockType::SCALAR) {
+      entry.metas.list = &std::get<std::vector<BlockMeta>>(metas[i]);
+      entry.offsets.list = &std::get<std::vector<int>>(offsets[i]);
+    } else {
+      const auto &name = block.columns().front();
+      entry.metas.prepare(std::get<ColumnLists<BlockMeta>>(metas[i]), name);
+      entry.offsets.prepare(std::get<ColumnLists<int>>(offsets[i]), name);
+    }
+    auto &history = *entry.metas.list;
+    auto &starts = *entry.offsets.list;
+    if (history.size() != starts.size()) {
+      return Status::FailedPrecondition("Inconsistent writer block offsets");
+    }
+    if (!starts.empty()) {
+      const uint64_t end =
+          static_cast<uint64_t>(starts.back()) + history.back().doc_count();
+      if (end > std::numeric_limits<int>::max()) return ResourceExhausted();
+      entry.offset = static_cast<int>(end);
+    }
+    auto status = ReserveForAppend(history, before_reserve);
+    CHECK_RETURN_STATUS(status);
+    status = ReserveForAppend(starts, before_reserve);
+    CHECK_RETURN_STATUS(status);
+    entry.block = block;
+  }
+  return Status::OK();
+} catch (const std::bad_alloc &) {
+  return ResourceExhausted();
+} catch (const std::length_error &) {
+  return ResourceExhausted();
+}
+
+void BlockIndexAppendPlan::commit() noexcept {
+  for (size_t i = 0; i < count_; ++i) {
+    auto &entry = entries_[i];
+    entry.metas.list->push_back(std::move(entry.block));
+    entry.offsets.list->push_back(entry.offset);
+    // Disarm rollback even if a later batch reuses this plan.
+    entry.metas.owner = nullptr;
+    entry.offsets.owner = nullptr;
+    entry.offset = 0;
+  }
+  count_ = 0;
+}
 
 VectorAppendPlan::~VectorAppendPlan() {
   for (size_t i = 0; i < count_; ++i) {
