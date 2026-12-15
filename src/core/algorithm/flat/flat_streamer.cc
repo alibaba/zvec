@@ -431,9 +431,12 @@ int FlatStreamer<BATCH_SIZE>::search_bf_impl(const void *query,
     // discard candidates (and heap ordering) from the previous query.
     heap->clear();
     uint32_t scan_count = 0;
+    const bool track_positions =
+        !use_key_info_map_ && bf_context->fetch_vector();
     int ret = entity_->search(query, bf_context->filter(), &scan_count, heap,
                               bf_context->mutable_stats(q),
-                              bf_context->search_scratch(), BATCH_SIZE);
+                              bf_context->search_scratch(), BATCH_SIZE,
+                              track_positions);
     if (ailego_unlikely(ret != 0)) {
       LOG_ERROR("Failed to search for %s", IndexError::What(ret));
       return ret;

@@ -42,6 +42,7 @@ struct FlatSearchScratch {
   std::vector<const void *> vector_ptrs{};
   std::vector<const void *> extra_values{};
   std::vector<uint64_t> vector_keys{};
+  std::vector<node_id_t> vector_positions{};
   std::vector<float> distances{};
   std::vector<uint8_t> query_buffer{};
   std::vector<uint8_t> key_presence{};
@@ -80,7 +81,8 @@ class FlatStreamerEntity {
                      uint32_t *scan_count, IndexDocumentHeap *heap,
                      IndexContext::Stats *context_stats,
                      FlatSearchScratch *scratch = nullptr,
-                     size_t batch_size = 0) const;
+                     size_t batch_size = 0,
+                     bool track_positions = false) const;
 
   //! Search the requested primary keys.
   virtual int search_by_p_keys(const void *query,
@@ -507,7 +509,8 @@ class FlatStreamerEntity {
                         uint32_t *scan_count, IndexDocumentHeap *heap,
                         IndexContext::Stats *context_stats,
                         FlatSearchScratch *scratch, size_t batch_size,
-                        const ScanSnapshot &snapshot) const;
+                        const ScanSnapshot &snapshot,
+                        bool track_positions) const;
 
   /*! Iterator of all the linear list
    */
@@ -717,8 +720,29 @@ class FlatStreamerEntity {
   //! Alloc a new segment
   int alloc_segment();
 
+  //! Recompute segment_first_id_ entries strictly after from_segment.
+  void sync_segment_first_ids(size_t from_segment);
+
+  //! Locate the first segment at or after *cursor_segment_id with space for a
+  //! block, allocating a new segment only after all existing trailing segments
+  //! are full.
+  int find_or_alloc_block_segment(size_t *cursor_segment_id,
+                                  IndexStorage::Segment::Pointer *out_segment,
+                                  size_t *out_segment_id);
+
   //! Alloc a new block
   int alloc_block(const BlockLocation &next, BlockLocation *block);
+
+  //! Write zero payloads and kInvalidKey markers for unpublished hole slots.
+  int write_unpublished_holes(IndexStorage::Segment &segment,
+                              uint32_t block_index, uint32_t first_slot,
+                              uint32_t hole_count, size_t vec_size) const;
+
+  //! Write a target row and its block header using BufferPool streaming rules.
+  int write_target_and_header(IndexStorage::Segment &segment,
+                              uint32_t block_index, uint32_t slot, uint64_t key,
+                              const void *data, size_t size,
+                              const BlockHeader &header) const;
 
   //! Add a record to a block
   int add_to_block(const BlockLocation &block, uint64_t key, const void *data,
@@ -1023,7 +1047,8 @@ class FlatContiguousStreamerEntity : public FlatStreamerEntity {
 
   int search(const void *query, const IndexFilter &filter, uint32_t *scan_count,
              IndexDocumentHeap *heap, IndexContext::Stats *context_stats,
-             FlatSearchScratch *scratch, size_t batch_size) const override;
+             FlatSearchScratch *scratch, size_t batch_size,
+             bool track_positions = false) const override;
   int search_by_p_keys(const void *query, const std::vector<uint64_t> &p_keys,
                        const IndexFilter &filter, IndexDocumentHeap *heap,
                        FlatSearchScratch *scratch,
