@@ -1011,6 +1011,15 @@ Status SegmentImpl::insert_scalar_indexer(Doc &doc) {
   return Status::OK();
 }
 
+// Global quantizers train during optimize. Other quantized fields need both
+// the raw and quantized blocks as soon as the writer receives its first row.
+static bool NeedsQuantizedWriter(QuantizeType type) {
+  return type != QuantizeType::UNDEFINED &&
+         type != QuantizeType::UNIFORM_UINT7 &&
+         type != QuantizeType::UNIFORM_UINT8 &&
+         type != QuantizeType::UNIFORM_UINT4 && type != QuantizeType::PQ;
+}
+
 Status SegmentImpl::insert_vector_indexer(Doc &doc) {
   for (const auto &field : collection_schema_->vector_fields()) {
     std::vector<VectorColumnIndexer::Ptr> indexers;
@@ -1023,23 +1032,15 @@ Status SegmentImpl::insert_vector_indexer(Doc &doc) {
     indexers.push_back(m_indexer);
     auto vector_index_params =
         std::dynamic_pointer_cast<VectorIndexParams>(field->index_params());
-    if (vector_index_params->quantize_type() != QuantizeType::UNDEFINED) {
+    if (NeedsQuantizedWriter(vector_index_params->quantize_type())) {
       m_indexer = get_memory_quant_vector_indexer(field->name());
-      if (m_indexer) {
-        indexers.push_back(m_indexer);
-      } else if (vector_index_params->quantize_type() !=
-                     QuantizeType::UNIFORM_UINT7 &&
-                 vector_index_params->quantize_type() !=
-                     QuantizeType::UNIFORM_UINT8 &&
-                 vector_index_params->quantize_type() !=
-                     QuantizeType::UNIFORM_UINT4 &&
-                 vector_index_params->quantize_type() != QuantizeType::PQ) {
+      if (!m_indexer) {
         LOG_ERROR("quant vector indexer not found for field %s",
                   field->name().c_str());
         return Status::InternalError(
             "quant vector indexer not found for field: ", field->name());
       }
-      // Global quantizers train during optimize; writer queries use raw Flat.
+      indexers.push_back(m_indexer);
     }
 
     for (auto indexer : indexers) {
@@ -5206,70 +5207,38 @@ Status SegmentImpl::init_memory_components() {
     auto index_params =
         std::dynamic_pointer_cast<VectorIndexParams>(field->index_params());
 
-    if (index_params->quantize_type() == QuantizeType::UNDEFINED) {
-      // create normal vector indexer
-      FieldSchema normal_field(*field);
-      normal_field.set_index_params(MakeDefaultVectorIndexParams(
-          index_params->metric_type(),
-          index_params->use_flat_contiguous_memory(),
-          segment_detail::FlatStorageDataTypeForField(
-              field->data_type(), index_params->flat_data_type())));
-      auto allocated_block_id = allocate_block_id();
-      if (!allocated_block_id) return allocated_block_id.error();
-      auto block_id = *allocated_block_id;
-      auto vector_indexer =
-          create_vector_indexer(field->name(), normal_field, block_id);
-      if (!vector_indexer) {
-        return Status::InternalError("Create vector column indexer failed: ",
-                                     field->name());
-      }
-      memory_vector_indexers_.insert({field->name(), vector_indexer});
-    } else {
-      // first create normal vector indexer
-      FieldSchema normal_field(*field);
-      normal_field.set_index_params(MakeDefaultVectorIndexParams(
-          index_params->metric_type(),
-          index_params->use_flat_contiguous_memory(),
-          segment_detail::FlatStorageDataTypeForField(
-              field->data_type(), index_params->flat_data_type())));
-      auto allocated_block_id = allocate_block_id();
-      if (!allocated_block_id) return allocated_block_id.error();
-      auto block_id = *allocated_block_id;
-      auto vector_indexer =
-          create_vector_indexer(field->name(), normal_field, block_id);
-      if (!vector_indexer) {
-        return Status::InternalError("Create vector column indexer failed: ",
-                                     field->name());
-      }
-      memory_vector_indexers_.insert({field->name(), vector_indexer});
-
-      // Uniform and PQ quantizers require dataset-level training.
-      // Until optimize creates that index, retain only the raw writer Flat.
-      if (index_params->quantize_type() == QuantizeType::UNIFORM_UINT7 ||
-          index_params->quantize_type() == QuantizeType::UNIFORM_UINT8 ||
-          index_params->quantize_type() == QuantizeType::UNIFORM_UINT4 ||
-          index_params->quantize_type() == QuantizeType::PQ) {
-        continue;
-      }
-
-      // second create quantize vector indexer
-      allocated_block_id = allocate_block_id();
-      if (!allocated_block_id) return allocated_block_id.error();
-      block_id = *allocated_block_id;
-      FieldSchema normal_quant_field(*field);
-      normal_quant_field.set_index_params(MakeDefaultQuantVectorIndexParams(
-          index_params->metric_type(), index_params->quantize_type(),
-          index_params->quantizer_param()));
-      auto quant_vector_indexer = create_vector_indexer(
-          field->name(), normal_quant_field, block_id, true);
-
-      if (!quant_vector_indexer) {
-        return Status::InternalError("Create vector column indexer failed: ",
-                                     field->name());
-      }
-      quant_memory_vector_indexers_.insert(
-          {field->name(), quant_vector_indexer});
+    FieldSchema normal_field(*field);
+    normal_field.set_index_params(MakeDefaultVectorIndexParams(
+        index_params->metric_type(), index_params->use_flat_contiguous_memory(),
+        segment_detail::FlatStorageDataTypeForField(
+            field->data_type(), index_params->flat_data_type())));
+    auto allocated_block_id = allocate_block_id();
+    if (!allocated_block_id) return allocated_block_id.error();
+    auto block_id = *allocated_block_id;
+    auto vector_indexer =
+        create_vector_indexer(field->name(), normal_field, block_id);
+    if (!vector_indexer) {
+      return Status::InternalError("Create vector column indexer failed: ",
+                                   field->name());
     }
+    memory_vector_indexers_.insert({field->name(), vector_indexer});
+
+    if (!NeedsQuantizedWriter(index_params->quantize_type())) continue;
+    allocated_block_id = allocate_block_id();
+    if (!allocated_block_id) return allocated_block_id.error();
+    block_id = *allocated_block_id;
+    FieldSchema normal_quant_field(*field);
+    normal_quant_field.set_index_params(MakeDefaultQuantVectorIndexParams(
+        index_params->metric_type(), index_params->quantize_type(),
+        index_params->quantizer_param()));
+    auto quant_vector_indexer = create_vector_indexer(
+        field->name(), normal_quant_field, block_id, true);
+
+    if (!quant_vector_indexer) {
+      return Status::InternalError("Create vector column indexer failed: ",
+                                   field->name());
+    }
+    quant_memory_vector_indexers_.insert({field->name(), quant_vector_indexer});
   }
 
   committed = true;
@@ -5499,6 +5468,25 @@ Status SegmentImpl::append_wal(const Doc &doc) {
       (doc.get_operator() != Operator::DELETE && ready_for_dump_block())) {
     auto s = flush_unsafe();
     CHECK_RETURN_STATUS(s);
+  }
+
+  // An automatic flush above may have consumed the last ID. Before logging
+  // a row, ensure replay can create the vector writers and publication can
+  // rotate the forward block. The exclusive segment lock keeps this budget
+  // stable. A delete alone needs neither kind of block.
+  if (!memory_store_ && doc.get_operator() != Operator::DELETE) {
+    auto next = block_id_allocator_->load();
+    constexpr auto max_id = std::numeric_limits<BlockID>::max();
+    if (next > max_id - 2 * kMaxVectorFieldSize) {
+      for (const auto &field : collection_schema_->vector_fields()) {
+        const auto *params = dynamic_cast<const VectorIndexParams *>(
+            field->index_params().get());
+        if (!params)
+          return Status::InternalError("Missing vector index parameters");
+        next += NeedsQuantizedWriter(params->quantize_type()) ? 2 : 1;
+      }
+      if (next > max_id) return ResourceExhausted();
+    }
   }
 
   std::vector<uint8_t> buf;

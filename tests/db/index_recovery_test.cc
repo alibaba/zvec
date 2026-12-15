@@ -695,8 +695,12 @@ TEST_P(IndexRecoveryTest, SealedBlockIdExhaustionDoesNotWrap) {
 }
 
 TEST_P(IndexRecoveryTest, FlushChecksNextIdBeforePublishing) {
+  // Emulate a WAL left by a writer without admission checks. The publish
+  // guard must remain effective independently of the normal write path.
   ASSERT_NO_FATAL_FAILURE(CreateIndexed());
-  ASSERT_NO_FATAL_FAILURE(Close());
+  ASSERT_NO_FATAL_FAILURE(Insert(Row("last", 7)));
+  ASSERT_NO_FATAL_FAILURE(FailClose());
+  fs::rename(Wal(), File("4294967295.wal"));
   auto manager = VersionManager::Recovery(path_);
   ASSERT_TRUE(manager);
   auto version = (*manager)->get_current_version();
@@ -704,7 +708,6 @@ TEST_P(IndexRecoveryTest, FlushChecksNextIdBeforePublishing) {
       std::numeric_limits<BlockID>::max());
   ASSERT_TRUE((*manager)->publish(std::move(version)).ok());
   ASSERT_NO_FATAL_FAILURE(Open());
-  ASSERT_NO_FATAL_FAILURE(Insert(Row("last", 7)));
   const auto target = NextManifest();
   auto failed = collection_->flush();
   EXPECT_EQ(StatusCode::RESOURCE_EXHAUSTED, failed.code()) << failed.message();
@@ -818,6 +821,90 @@ TEST_P(IndexRecoveryTest, IncompatibleCommittedFieldKeepsOriginalIndex) {
       << failed.error().message();
   EXPECT_EQ(bytes, Bytes(Wal()));
   EXPECT_EQ("original", Bytes(live / "keep"));
+}
+
+
+TEST_P(IndexRecoveryTest, BlockBudgetCheckedAfterRotationBeforeWalAppend) {
+  for (uint32_t writers : {0u, 1u, 2u}) {
+    SCOPED_TRACE(writers);
+    CollectionSchema schema("budget");
+    ASSERT_TRUE(schema
+                    .add_field(std::make_shared<FieldSchema>(
+                        "value", DataType::INT32, false, invert_))
+                    .ok());
+    if (writers) {
+      auto index = std::make_shared<HnswIndexParams>(
+          MetricType::L2, 16, 200,
+          writers == 2 ? QuantizeType::INT8 : QuantizeType::UNDEFINED);
+      ASSERT_TRUE(schema
+                      .add_field(std::make_shared<FieldSchema>(
+                          "vec", DataType::VECTOR_FP32, 4, false, index))
+                      .ok());
+    }
+    ASSERT_NO_FATAL_FAILURE(Create(schema));
+    ASSERT_NO_FATAL_FAILURE(Close());
+    auto manager = VersionManager::Recovery(path_);
+    ASSERT_TRUE(manager);
+    auto version = (*manager)->get_current_version();
+    // Leave exactly enough IDs for one complete row block and rotation.
+    version.writing_segment_meta()->writing_forward_block()->set_id(
+        std::numeric_limits<BlockID>::max() - writers - 1);
+    ASSERT_TRUE((*manager)->publish(std::move(version)).ok());
+    auto opened = Collection::Open(path_, {false, GetParam(), 1});
+    ASSERT_TRUE(opened);
+    collection_ = std::move(*opened);
+    auto first = Row("first", 1);
+    if (writers) first.set<std::vector<float>>("vec", {1, 2, 3, 4});
+    ASSERT_NO_FATAL_FAILURE(Insert(first));
+    auto second = first;
+    second.set_pk("second");
+    std::vector<Doc> docs{second};
+    auto inserted = collection_->insert(docs);
+    ASSERT_TRUE(inserted);
+    ASSERT_EQ(StatusCode::RESOURCE_EXHAUSTED, inserted->at(0).code());
+    docs = {first};
+    auto updated = collection_->update(docs);
+    ASSERT_TRUE(updated);
+    ASSERT_EQ(StatusCode::RESOURCE_EXHAUSTED, updated->at(0).code());
+    EXPECT_TRUE(Wal().empty());
+    ASSERT_TRUE(collection_->flush().ok());
+    ASSERT_NO_FATAL_FAILURE(ReadOnly());
+    ASSERT_NO_FATAL_FAILURE(ExpectKeys("value = 1", {"first"}));
+    ASSERT_NO_FATAL_FAILURE(Close());
+    ASSERT_NO_FATAL_FAILURE(Open());
+    auto deleted = collection_->delete_({"first"});
+    ASSERT_TRUE(deleted && deleted->at(0).ok());
+    ASSERT_NO_FATAL_FAILURE(ReadOnly());
+    ASSERT_NO_FATAL_FAILURE(ExpectKeys("value = 1", {}));
+    ASSERT_NO_FATAL_FAILURE(Close());
+    fs::remove_all(path_);
+  }
+}
+
+TEST_P(IndexRecoveryTest, ReserveRotationEvenWhenRawVectorIdStillFits) {
+  CollectionSchema schema("budget");
+  ASSERT_TRUE(schema
+                  .add_field(std::make_shared<FieldSchema>(
+                      "vec", DataType::VECTOR_FP32, 4, false,
+                      std::make_shared<FlatIndexParams>(MetricType::L2)))
+                  .ok());
+  ASSERT_NO_FATAL_FAILURE(Create(schema));
+  ASSERT_NO_FATAL_FAILURE(Close());
+  auto manager = VersionManager::Recovery(path_);
+  ASSERT_TRUE(manager);
+  auto version = (*manager)->get_current_version();
+  version.writing_segment_meta()->writing_forward_block()->set_id(
+      std::numeric_limits<BlockID>::max() - 1);
+  ASSERT_TRUE((*manager)->publish(std::move(version)).ok());
+  ASSERT_NO_FATAL_FAILURE(Open());
+  Doc row;
+  row.set_pk("first");
+  row.set<std::vector<float>>("vec", {1, 2, 3, 4});
+  ASSERT_NO_FATAL_FAILURE(Insert(row, false));
+  EXPECT_TRUE(Wal().empty());
+  ASSERT_NO_FATAL_FAILURE(ReadOnly());
+  ASSERT_TRUE(collection_->stats());
+  EXPECT_EQ(0u, collection_->stats()->doc_count);
 }
 
 INSTANTIATE_TEST_SUITE_P(StorageModes, IndexRecoveryTest, testing::Bool());
