@@ -6,7 +6,7 @@ sdk=$1
 build_dir=$2
 sdk_path=$(xcrun --sdk "$sdk" --show-sdk-path)
 
-if [[ "$ARROW_CACHE_HIT" == "true" ]]; then
+if [[ "${ARROW_CACHE_HIT:-}" == "true" ]]; then
   arrow_arg="-DZVEC_PREBUILT_ARROW_DIR=$ARROW_CACHE_DIR"
 else
   arrow_arg="-DZVEC_EXPORT_ARROW_DIR=$ARROW_CACHE_DIR"
@@ -34,7 +34,7 @@ cmake -S . -B "$build_dir" -G Ninja \
 
 cmake --build "$build_dir" --parallel "$NPROC"
 
-if [[ "$BUILD_ONLY" != "true" ]]; then
+if [[ "${BUILD_ONLY:-false}" != "true" ]]; then
   cmake --build "$build_dir" --target zvec_cpp_examples --parallel "$NPROC"
   for example in ailego-example core-example external-vector-example db-example; do
     example_binary="$build_dir/bin/$example.app/$example"

@@ -13,6 +13,7 @@ on:
       - '.github/workflows/auto-assign.yml'
       - '.github/workflows/community-pr-handler.yml'
       - '.github/workflows/issue-auto-assign.yml'
+      - '.github/workflows/_build_wheel_job.yml'
       - '.github/workflows/build_wheel.yml'
       - '.github/workflows/build_test_wheel.yml'
       - '.github/workflows/cache-warmup.yml'

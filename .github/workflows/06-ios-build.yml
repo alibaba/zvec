@@ -70,6 +70,7 @@ jobs:
         with:
           # Avoid slow/broken Homebrew builds on macOS runners.
           install: binary
+          # Seed the shared device and simulator cache from the existing simulator key.
           key: ios-SIMULATORARM64
           max-size: 600M
           save: ${{ inputs.build_only || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' }}
@@ -92,16 +93,23 @@ jobs:
           bash .github/scripts/ios_build_targets.sh iphoneos build_ios_OS
           rm -rf -- build_ios_OS
 
-      - name: Start iOS Simulator
-        if: ${{ !inputs.build_only }}
-        run: |
-          if [ "$(uname -m)" != "arm64" ]; then
-            echo "::error::SIMULATORARM64 tests require an arm64 macOS runner"
-            exit 1
-          fi
+      - name: Build iOS simulator targets
+        env:
+          ARROW_CACHE_DIR: *simulator-arrow-dir
+          ARROW_CACHE_HIT: ${{ steps.simulator_arrow.outputs.cache-hit }}
+        run: bash .github/scripts/ios_build_targets.sh iphonesimulator build_ios_SIMULATORARM64
 
-          DEVICE_ID=$(xcrun simctl list devices available -j \
-            | python3 -c "
+      - name: Build test targets and start iOS Simulator
+        shell: bash
+        run: |
+          start_simulator() {
+            if [ "$(uname -m)" != "arm64" ]; then
+              echo "::error::SIMULATORARM64 tests require an arm64 macOS runner"
+              exit 1
+            fi
+
+            DEVICE_ID=$(xcrun simctl list devices available -j \
+              | python3 -c "
           import json, sys
           data = json.load(sys.stdin)
           for runtime, devices in data['devices'].items():
@@ -112,18 +120,23 @@ jobs:
                           sys.exit(0)
           sys.exit(1)
           ")
-          echo "DEVICE_ID=$DEVICE_ID" >> "$GITHUB_ENV"
-          # Start booting now and wait for readiness only after compilation.
-          xcrun simctl boot "$DEVICE_ID"
+            echo "DEVICE_ID=$DEVICE_ID" >> "$GITHUB_ENV"
+            xcrun simctl boot "$DEVICE_ID"
+          }
 
-      - name: Build iOS simulator targets
-        env:
-          ARROW_CACHE_DIR: *simulator-arrow-dir
-          ARROW_CACHE_HIT: ${{ steps.simulator_arrow.outputs.cache-hit }}
-        run: bash .github/scripts/ios_build_targets.sh iphonesimulator build_ios_SIMULATORARM64
+          # Overlap device discovery and boot with test compilation.
+          if [[ "$BUILD_ONLY" != "true" ]]; then
+            start_simulator &
+            boot_pid=$!
+          fi
 
-      - name: Build test targets
-        run: cmake --build build_ios_SIMULATORARM64 --target unittest --parallel "$NPROC"
+          # Wait even on build failure so shutdown can use the recorded device ID.
+          build_status=0
+          cmake --build build_ios_SIMULATORARM64 --target unittest --parallel "$NPROC" || build_status=$?
+          if [[ -n "${boot_pid:-}" ]]; then
+            wait "$boot_pid"
+          fi
+          exit "$build_status"
 
       - name: Run all tests on simulator
         if: ${{ !inputs.build_only }}
