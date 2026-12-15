@@ -686,6 +686,10 @@ TEST_F(FlatStreamerTest, CrossPageOverwriteAndDumpBudgetAtomicity) {
   blk.reset();
 
   ASSERT_EQ(0, streamer->add_with_id_impl(0u, new_v0.data(), wide_qmeta, ctx));
+  // Flush storage pages so the metadata page can be evicted while the
+  // streamer's updated metadata is still pending. Retry after restoring space.
+  ASSERT_EQ(0, storage->flush());
+  WithHeadroom(0, [&] { EXPECT_EQ(IndexError_NoMemory, streamer->flush(0)); });
   ASSERT_EQ(0, streamer->flush(0));
   ctx.reset();
   ASSERT_EQ(0, streamer->close());
