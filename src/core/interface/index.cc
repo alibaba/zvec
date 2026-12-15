@@ -822,14 +822,21 @@ int Index::open_with_session(
     // storage so the reformer can load it.  This is needed for
     // enable_rotate with INT8 quantization.
     if (storage_options.create_new && converter_ != nullptr) {
-      if (converter_->dump_to_storage(storage_) != 0) {
+      if (const int dump_ret = converter_->dump_to_storage(storage_);
+          dump_ret != 0) {
         LOG_ERROR("Failed to dump converter to storage, path: %s",
                   file_path.c_str());
+        if (dump_ret == core::IndexError_NoMemory) {
+          return dump_ret;
+        }
         return core::IndexError_Runtime;
       }
     }
-    if (reformer_->load(storage_) != 0) {
+    if (const int load_ret = reformer_->load(storage_); load_ret != 0) {
       LOG_ERROR("Failed to load reformer, path: %s", file_path.c_str());
+      if (load_ret == core::IndexError_NoMemory) {
+        return load_ret;
+      }
       return core::IndexError_Runtime;
     }
   }
@@ -924,9 +931,11 @@ int Index::close() {
   }
   // Invalidate any deferred merge borrow before tearing down streamer/storage.
   end_open_session();
-  if (streamer_ && ailego_unlikely(streamer_->cleanup() != 0)) {
-    LOG_ERROR("Failed to cleanup streamer");
-    return core::IndexError_Runtime;
+  if (streamer_) {
+    if (const int ret = streamer_->cleanup(); ailego_unlikely(ret != 0)) {
+      LOG_ERROR("Failed to cleanup streamer");
+      return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
+    }
   }
   // Contexts are cached per index type in thread-local storage. IVF contexts
   // own cloned storage segments, so leaving the current thread's context in
@@ -940,9 +949,11 @@ int Index::close() {
     std::lock_guard<std::mutex> lock(diskann_contexts_->mutex);
     diskann_contexts_->idle.clear();
   }
-  if (storage_ && ailego_unlikely(storage_->close() != 0)) {
-    LOG_ERROR("Failed to close storage");
-    return core::IndexError_Runtime;
+  if (storage_) {
+    if (const int ret = storage_->close(); ailego_unlikely(ret != 0)) {
+      LOG_ERROR("Failed to close storage");
+      return ret == core::IndexError_NoMemory ? ret : core::IndexError_Runtime;
+    }
   }
   if (abandon_build) {
     builder_.reset();

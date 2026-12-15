@@ -1514,7 +1514,7 @@ int FlatContiguousStreamerEntity::build_contiguous_memory() {
     if (ret == 0) ret = get_vector_by_position(id, block);
     if (ret != 0 || block.data() == nullptr) {
       LOG_ERROR("Failed to load Flat vector into contiguous memory, id=%u", id);
-      return IndexError_ReadData;
+      return ret != 0 ? ret : IndexError_ReadData;
     }
     std::memcpy(raw + static_cast<size_t>(id) * stride, block.data(),
                 vector_size);
@@ -2088,6 +2088,10 @@ int FlatStreamerEntity::init_storage(IndexStorage::Pointer storage) {
     return ret;
   }
   auto index_meta_segment = storage->get("IndexMeta");
+  if (ailego_unlikely(!index_meta_segment)) {
+    LOG_ERROR("Failed to get segment IndexMeta");
+    return IndexError_Runtime;
+  }
   if (index_meta_segment->write(0, str.data(), str.size()) != str.size()) {
     LOG_ERROR("Failed to write segment data, size=%zu", str.size());
     return index_meta_segment->write_error();

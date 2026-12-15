@@ -265,10 +265,9 @@ int FlatStreamer<BATCH_SIZE>::dump(const IndexDumper::Pointer &dumper) {
   }
   meta_.set_searcher(searcher_name, 0U, ailego::Params());
   WRITE_LOCK_GUARD(dump_mutex_, dump_lock);
-  std::shared_ptr<FlatStreamerDumper<BATCH_SIZE>> bf_dumper =
-      std::make_shared<FlatStreamerDumper<BATCH_SIZE>>(this);
-  int ret = bf_dumper->dump(dumper);
-  *(stats_.mutable_dumped_size()) += bf_dumper->dump_size();
+  FlatStreamerDumper<BATCH_SIZE> bf_dumper(this);
+  int ret = bf_dumper.dump(dumper);
+  *(stats_.mutable_dumped_size()) += bf_dumper.dump_size();
   return ret;
 }
 
@@ -787,13 +786,13 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_impl(
         std::string group_id = group_by(key);
         auto &topk_heap = bf_context->group_topk_heaps()[group_id];
         if (topk_heap.empty()) {
-          topk_heap.limit(bf_context->group_topk());
+          topk_heap.limit_on_demand(bf_context->group_topk());
         }
-        topk_heap.emplace(
-            typename FlatStreamerContext<BATCH_SIZE>::GroupHit{key, pos}, dist);
+        topk_heap.emplace(key, pos, dist);
       }
     }
     const int ret = bf_context->topk_to_group_result(q);
+    bf_context->group_topk_heaps().clear();
     if (ret != 0) return ret;
     query = static_cast<const char *>(query) + qmeta.element_size();
   }
@@ -842,15 +841,13 @@ int FlatStreamer<BATCH_SIZE>::group_by_search_p_keys_impl(
         std::string group_id = group_by(key);
         auto &topk_heap = bf_context->group_topk_heaps()[group_id];
         if (topk_heap.empty()) {
-          topk_heap.limit(bf_context->group_topk());
+          topk_heap.limit_on_demand(bf_context->group_topk());
         }
-        topk_heap.emplace(
-            typename FlatStreamerContext<BATCH_SIZE>::GroupHit{key,
-                                                               kInvalidNodeId},
-            dist);
+        topk_heap.emplace(key, kInvalidNodeId, dist);
       }
     }
     const int ret = bf_context->topk_to_group_result(q);
+    bf_context->group_topk_heaps().clear();
     if (ret != 0) return ret;
     query = static_cast<const char *>(query) + qmeta.element_size();
   }

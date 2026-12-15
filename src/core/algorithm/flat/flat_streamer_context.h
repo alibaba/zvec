@@ -28,10 +28,20 @@ class FlatStreamerContext : public FlatQueryContext<IndexDocumentList> {
   struct GroupHit {
     key_t key{0};
     node_id_t position{kInvalidNodeId};
+    dist_t score{0.0f};
+
+    GroupHit() = default;
+    GroupHit(key_t primary_key, node_id_t pos, dist_t dist)
+        : key(primary_key), position(pos), score(dist) {}
+
+    bool operator<(const GroupHit &rhs) const {
+      return score < rhs.score;
+    }
   };
+  static_assert(sizeof(GroupHit) == 16, "GroupHit should stay compact");
 
  private:
-  using GroupTopkHeap = ailego::KeyValueHeap<GroupHit, dist_t>;
+  using GroupTopkHeap = ailego::Heap<GroupHit>;
 
  public:
   //! Constructor
@@ -164,7 +174,7 @@ class FlatStreamerContext : public FlatQueryContext<IndexDocumentList> {
       auto &heap = (*itr).second;
       heap.sort();
       if (heap.size() > 0) {
-        float best_score = heap[0].second;
+        float best_score = heap[0].score;
         best_score_in_groups.push_back(std::make_pair(group_id, best_score));
       }
     }
@@ -177,8 +187,8 @@ class FlatStreamerContext : public FlatQueryContext<IndexDocumentList> {
     for (uint32_t i = 0; i < group_num() && i < best_score_in_groups.size();
          ++i) {
       const std::string &group_id = best_score_in_groups[i].first;
-      group_topk_list.emplace_back(
-          std::make_pair(group_id, group_topk_heaps_[group_id]));
+      group_topk_list.emplace_back(group_id,
+                                   std::move(group_topk_heaps_[group_id]));
     }
     result.resize(group_topk_list.size());
     for (uint32_t i = 0; i < group_topk_list.size(); ++i) {
@@ -190,13 +200,13 @@ class FlatStreamerContext : public FlatQueryContext<IndexDocumentList> {
       const size_t limit = std::min<size_t>(group_topk_, hits.size());
       const auto end = std::find_if(
           hits.begin(), hits.begin() + limit,
-          [this](const auto &hit) { return hit.second > this->threshold(); });
+          [this](const auto &hit) { return hit.score > this->threshold(); });
       if (fetch_vector_) docs.reserve(end - hits.begin());
       for (auto hit = hits.begin(); hit != end; ++hit) {
-        const key_t key = hit->first.key;
-        const node_id_t position = hit->first.position;
+        const key_t key = hit->key;
+        const node_id_t position = hit->position;
         const auto index = static_cast<node_id_t>(key);
-        const float score = hit->second;
+        const float score = hit->score;
         if (fetch_vector_) {
           IndexStorage::MemoryBlock block;
           const int ret = position != kInvalidNodeId
