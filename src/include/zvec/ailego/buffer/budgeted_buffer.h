@@ -22,6 +22,9 @@ template <typename T>
 using OptionalBudgetedVector = std::vector<T, OptionalBudgetedAllocator<T>>;
 using BudgetedString =
     std::basic_string<char, std::char_traits<char>, BudgetedAllocator<char>>;
+using ConditionalBudgetedString =
+    std::basic_string<char, std::char_traits<char>,
+                      ConditionalBudgetedAllocator<char>>;
 
 // Reserve standard-string outputs before passing them to legacy conversion
 // APIs. Replacing a buffer charges the overlap and preserves it on rejection.
@@ -152,6 +155,11 @@ class BudgetedAlignedBuffer {
     resize_with_budget(bytes, alignment, false);
   }
 
+  // Optional scratch held alongside page pins cannot wait for reclaim.
+  void resize_optional(size_t bytes, size_t alignment) {
+    resize_with_budget<false>(bytes, alignment, false);
+  }
+
   // File-backed readers may share the process limit with a separately
   // sized page cache. Their private scratch does not occupy cache slots.
   void resize_process_rss(size_t bytes, size_t alignment) {
@@ -159,6 +167,7 @@ class BudgetedAlignedBuffer {
   }
 
  private:
+  template <bool WaitForReclaim = true>
   void resize_with_budget(size_t bytes, size_t alignment, bool process_only) {
     if (bytes == size_ && alignment == alignment_ &&
         process_only_ == process_only)
@@ -188,30 +197,37 @@ class BudgetedAlignedBuffer {
                               ? MemoryLimitPool::retained_block_size(
                                     size_ + alignment_padding(alignment_))
                               : memory_.bytes();
-      if (bytes >= kRetainedThreshold && pool.capacity()) {
-        // Retained blocks provide 64-byte alignment. Larger alignments need
-        // room for an interior pointer; release the original base below.
-        const size_t padding = alignment_padding(alignment);
-        if (bytes > std::numeric_limits<size_t>::max() - padding)
-          throw std::bad_alloc();
-        const size_t charge =
-            MemoryLimitPool::retained_block_size(bytes + padding);
-        if (!charge || (held && charge > pool.native_allocation_limit(held)))
-          throw std::bad_alloc();
-        replacement.retained_base_ =
-            pool.acquire_retained_block(bytes + padding);
-        if (!replacement.retained_base_) throw std::bad_alloc();
-        const auto address =
-            reinterpret_cast<uintptr_t>(replacement.retained_base_);
-        replacement.data_ = reinterpret_cast<void *>(
-            (address + alignment - 1) & ~(uintptr_t{alignment} - 1));
-      } else {
+      auto allocate_direct = [&] {
         if (held && bytes > pool.native_allocation_limit(held))
           throw std::bad_alloc();
-        replacement.memory_.add_for_allocation(bytes, [&] {
+        replacement.memory_.add_for_allocation<WaitForReclaim>(bytes, [&] {
           replacement.data_ =
               ::operator new(bytes, std::align_val_t{alignment});
         });
+      };
+      if constexpr (WaitForReclaim) {
+        if (bytes >= kRetainedThreshold && pool.capacity()) {
+          // Retained blocks provide 64-byte alignment. Larger alignments need
+          // room for an interior pointer; release the original base below.
+          const size_t padding = alignment_padding(alignment);
+          if (bytes > std::numeric_limits<size_t>::max() - padding)
+            throw std::bad_alloc();
+          const size_t charge =
+              MemoryLimitPool::retained_block_size(bytes + padding);
+          if (!charge || (held && charge > pool.native_allocation_limit(held)))
+            throw std::bad_alloc();
+          replacement.retained_base_ =
+              pool.acquire_retained_block(bytes + padding);
+          if (!replacement.retained_base_) throw std::bad_alloc();
+          const auto address =
+              reinterpret_cast<uintptr_t>(replacement.retained_base_);
+          replacement.data_ = reinterpret_cast<void *>(
+              (address + alignment - 1) & ~(uintptr_t{alignment} - 1));
+        } else {
+          allocate_direct();
+        }
+      } else {
+        allocate_direct();
       }
       replacement.size_ = bytes;
       replacement.alignment_ = alignment;

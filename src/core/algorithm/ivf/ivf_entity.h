@@ -148,6 +148,11 @@ class IVFEntity {
     return meta_;
   }
 
+  //! True when the backing storage uses the shared BufferPool.
+  bool uses_buffer_pool() const noexcept {
+    return container_ && container_->vec_buffer_pool() != nullptr;
+  }
+
   //! Retrieve a block of vectors
   const void *read_block(size_t inverted_list_id, size_t local_block_id,
                          size_t *vecs_count,

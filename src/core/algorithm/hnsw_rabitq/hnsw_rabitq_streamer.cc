@@ -275,6 +275,7 @@ int HnswRabitqStreamer::cleanup() {
   check_crc_enabled_ = false;
   filter_same_key_ = false;
   get_vector_enabled_ = false;
+  uses_buffer_pool_ = false;
 
   return 0;
 }
@@ -314,10 +315,12 @@ int HnswRabitqStreamer::open(IndexStorage::Pointer stg) {
     }
   }
 
+  const bool uses_buffer_pool = stg && stg->vec_buffer_pool() != nullptr;
   int ret = entity_.open(std::move(stg), max_index_size_, check_crc_enabled_);
   if (ret != 0) {
     return ret;
   }
+  uses_buffer_pool_ = uses_buffer_pool;
 
   // Verify ex_bits consistency to avoid quantized data layout mismatch
   if (reformer_->ex_bits() != entity_.ex_bits()) {
@@ -428,6 +431,7 @@ int HnswRabitqStreamer::close() {
   if (ret != 0) {
     return ret;
   }
+  uses_buffer_pool_ = false;
   state_ = STATE_INITED;
 
   return 0;
@@ -516,8 +520,8 @@ IndexProvider::Pointer HnswRabitqStreamer::create_provider() const {
     LOG_ERROR("Clone HnswRabitqEntity failed");
     return nullptr;
   }
-  return Provider::Pointer(
-      new HnswRabitqIndexProvider(meta_, entity, "HnswRabitqStreamer"));
+  return Provider::Pointer(new HnswRabitqIndexProvider(
+      meta_, entity, "HnswRabitqStreamer", uses_buffer_pool_));
 }
 
 int HnswRabitqStreamer::update_context(HnswRabitqContext *ctx) const {

@@ -216,6 +216,7 @@ class BlockReadProvider final : public IndexProvider {
   IndexHolder::Iterator::Pointer create_iterator() override {
     return delegate_->create_iterator();
   }
+
   const std::string &owner_class() const override {
     return delegate_->owner_class();
   }
@@ -1597,7 +1598,6 @@ TEST(MergedProviderIndexHolderTest, RejectsProviderMetaChangeBetweenPasses) {
   EXPECT_EQ(0u, lifetime->live_count);
 }
 
-
 TEST(MergedProviderIndexHolderTest,
      SequentialIteratorNoMemoryDoesNotPoisonRetry) {
   struct ResetFaultGuard {
@@ -2208,6 +2208,13 @@ TEST(MergedProviderIndexHolderTest,
       }
       *lifetime = std::make_shared<int>(42);
       return 0;
+    }
+    bool budget_workspace() const override {
+      return ShouldBudgetWorkspace(d_.get());
+    }
+    bool budget_borrowed_tables() const override {
+      auto *stable = dynamic_cast<const StableVectorHolder *>(d_.get());
+      return stable != nullptr && stable->budget_borrowed_tables();
     }
     const std::string &owner_class() const override {
       return d_->owner_class();

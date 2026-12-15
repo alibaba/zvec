@@ -20,6 +20,7 @@
 #include <turbo/quantizer/entropy_integer_quantizer/integer_quantizer.h>
 #include <zvec/core/framework/index_factory.h>
 #include "rotator/rotator.h"
+#include "utility/budgeted_input_policy.h"
 #include "utility/ordinal_access_holder.h"
 #include "record_quantizer.h"
 #include "../metric/metric_params.h"
@@ -31,7 +32,8 @@ namespace core {
  */
 template <class Quantizer>
 class IntegerQuantizerConverterHolder : public IndexHolder,
-                                        public SequentialIteratorHolder {
+                                        public SequentialIteratorHolder,
+                                        public virtual BudgetedInputPolicy {
  public:
   /*! Integer Quantizer Converter Holder Iterator
    */
@@ -130,6 +132,10 @@ class IntegerQuantizerConverterHolder : public IndexHolder,
   //! Retrieve if it can multi-pass
   bool multipass() const override {
     return front_->multipass();
+  }
+
+  bool budget_workspace() const override {
+    return ShouldBudgetWorkspace(front_.get());
   }
 
   //! Create a new iterator
@@ -543,7 +549,8 @@ class IntegerStreamingConverter : public IndexConverter {
  private:
   //! IndexHolder for IntegerStreamingConverter
   class IntegerStreamingConverterHolder : public IndexHolder,
-                                          public SequentialIteratorHolder {
+                                          public SequentialIteratorHolder,
+                                          public virtual BudgetedInputPolicy {
    public:
     class Iterator : public IndexHolder::Iterator {
      public:
@@ -662,6 +669,10 @@ class IntegerStreamingConverter : public IndexConverter {
     //! Retrieve if it can multi-pass
     bool multipass() const override {
       return front_->multipass();
+    }
+
+    bool budget_workspace() const override {
+      return ShouldBudgetWorkspace(front_.get());
     }
 
     //! Create a new iterator
