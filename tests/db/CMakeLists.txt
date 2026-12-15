@@ -15,6 +15,15 @@ function(db_test_force_load_core TARGET)
   endif()
 endfunction()
 
+# Shared DB test helper library compiled once instead of per test executable.
+_find_gtest()
+cc_library(
+  NAME zvec_db_test_utils STATIC EXCLUDE
+  SRCS index/utils/utils.cc
+  INCS . index/utils ${PROJECT_ROOT_DIR}/src ${FIND_GTEST_INCS}
+  LIBS zvec zvec_core ${FIND_GTEST_LIBS}
+)
+
 cc_directory(common)
 cc_directories(crash_recovery)
 cc_directory(sqlengine)
@@ -52,10 +61,10 @@ foreach(CC_SRCS ${ALL_TEST_SRCS})
   cc_gmock(
     NAME ${CC_TARGET} STRICT
     DEFS DISKANN_STRESS_TESTS=${DISKANN_STRESS_TESTS}
-    LIBS zvec zvec_core
+    LIBS zvec zvec_core zvec_db_test_utils
     ${CMAKE_THREAD_LIBS_INIT}
     ${CMAKE_DL_LIBS}
-    SRCS ${CC_SRCS} index/utils/utils.cc
+    SRCS ${CC_SRCS}
     INCS . .. ../../src
     LDFLAGS ${APPLE_FRAMEWORK_LIBS}
   )
