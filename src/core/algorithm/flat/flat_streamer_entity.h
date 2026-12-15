@@ -489,10 +489,25 @@ class FlatStreamerEntity {
                          IndexStorage::MemoryBlock &keys,
                          BlockOverwriteInfo *overwrite_info = nullptr) const;
 
+  struct ScanSnapshot {
+    size_t published;
+    BlockLocation head{};
+    uint32_t last_slot{0};
+
+    uint16_t visible_rows(const BlockLocation &block, uint16_t rows) const {
+      if (block.segment_id == head.segment_id &&
+          block.block_index == head.block_index && rows > last_slot) {
+        return static_cast<uint16_t>(last_slot + 1);
+      }
+      return rows;
+    }
+  };
+
   int search_batch_rows(const void *query, const IndexFilter &filter,
                         uint32_t *scan_count, IndexDocumentHeap *heap,
                         IndexContext::Stats *context_stats,
-                        FlatSearchScratch *scratch, size_t batch_size) const;
+                        FlatSearchScratch *scratch, size_t batch_size,
+                        const ScanSnapshot &snapshot) const;
 
   /*! Iterator of all the linear list
    */

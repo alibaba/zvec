@@ -770,24 +770,31 @@ int FlatStreamerEntity::search(const void *query, const IndexFilter &filter,
                                FlatSearchScratch *scratch,
                                size_t batch_size) const {
   if (use_external_vector_) return IndexError_Unsupported;
+  // Appends link new blocks at the head and write the block header before
+  // publishing the row count. Start at the last published row so a newer
+  // head cannot enter this scan, and cap the visible rows in its block.
+  ScanSnapshot snapshot{vector_count()};
+  if (snapshot.published == 0) return 0;
+  if (block_vector_count() == 0) return IndexError_InvalidFormat;
+  VectorLocation last;
+  if (!locate_position(snapshot.published - 1, &last, nullptr,
+                       &snapshot.head.block_index, &snapshot.last_slot)) {
+    return IndexError_ReadData;
+  }
+  snapshot.head.segment_id = last.segment_id;
   if ((quantizer_ || batch_distance_) &&
       index_meta_.major_order() == IndexMeta::MO_ROW &&
-      heap->limit() < vector_count()) {
+      heap->limit() < snapshot.published) {
     if (scratch) {
       return search_batch_rows(query, filter, scan_count, heap, context_stats,
-                               scratch, batch_size);
+                               scratch, batch_size, snapshot);
     }
     FlatSearchScratch local_scratch;
     return search_batch_rows(query, filter, scan_count, heap, context_stats,
-                             &local_scratch, batch_size);
-  }
-  BlockLocation block{};
-  const int head_status = FetchFlatHeader(get_segment(0), 0, block);
-  if (ailego_unlikely(head_status != 0)) {
-    LOG_ERROR("Failed to get block loc");
-    return head_status;
+                             &local_scratch, batch_size, snapshot);
   }
 
+  BlockLocation block = snapshot.head;
   while (this->is_valid_block(block)) {
     const auto segment = get_segment(block.segment_id);
     BlockHeader hd{};
@@ -803,6 +810,7 @@ int FlatStreamerEntity::search(const void *query, const IndexFilter &filter,
       return IndexError_InvalidFormat;
     }
 
+    hd.vector_count = snapshot.visible_rows(block, hd.vector_count);
     if (hd.vector_count > 0) {
       *scan_count += hd.vector_count;
       DeletionMap deletion_map{};
@@ -831,7 +839,8 @@ int FlatStreamerEntity::search(const void *query, const IndexFilter &filter,
 int FlatStreamerEntity::search_batch_rows(
     const void *query, const IndexFilter &filter, uint32_t *scan_count,
     IndexDocumentHeap *heap, IndexContext::Stats *context_stats,
-    FlatSearchScratch *scratch, size_t batch_size) const {
+    FlatSearchScratch *scratch, size_t batch_size,
+    const ScanSnapshot &snapshot) const {
   const size_t stride = index_meta_.element_size();
   const size_t block_rows = block_vector_count();
   const size_t block_size = linear_block_size();
@@ -841,16 +850,9 @@ int FlatStreamerEntity::search_batch_rows(
       block_rows > (block_size - metadata_size) / (stride + sizeof(uint64_t))) {
     return IndexError_InvalidFormat;
   }
-  BlockLocation block{};
-  if (const int status = FetchFlatHeader(get_segment(0), 0, block);
-      status != 0) {
-    return status;
-  }
-  if (!is_valid_block(block)) return 0;
-
+  BlockLocation block = snapshot.head;
   const size_t capacity =
-      std::max(size_t{1},
-               std::min(batch_size ? batch_size : block_rows, vector_count()));
+      std::min(batch_size ? batch_size : block_rows, snapshot.published);
   auto &pointers = scratch->vector_ptrs;
   auto &keys = scratch->vector_keys;
   auto &distances = scratch->distances;
@@ -930,6 +932,7 @@ int FlatStreamerEntity::search_batch_rows(
     std::memcpy(deleted.bitset.data(), body + block_size - metadata_size,
                 sizeof(deleted));
     if (header.vector_count > block_rows) return IndexError_ReadData;
+    header.vector_count = snapshot.visible_rows(block, header.vector_count);
     *scan_count += header.vector_count;
     for (size_t row = 0; row < header.vector_count; ++row) {
       uint64_t key;
