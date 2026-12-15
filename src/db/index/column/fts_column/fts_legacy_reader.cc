@@ -16,11 +16,13 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <roaring/roaring.h>
+#include "iterator/fts_score_bound.h"
 #include "posting/bitpacked_posting_list.h"
 #include "fts_utils.h"
 
@@ -106,6 +108,60 @@ Status ValidatePacked(std::string_view bytes) {
   return ((end + 15) & ~size_t{15}) == bytes.size() ? Status::OK() : Corrupt();
 }
 
+// Legacy BitPacked posting lists store bounds precomputed with fixed default
+// BM25 parameters (k1=1.2, b=0.75) under FE_TONEAREST without recording
+// scoring metadata on disk. Only reuse persisted bounds when the reader uses
+// the same fixed default BM25 parameters.
+inline bool HasDefaultLegacyBm25Params(const BM25Params &params) {
+  constexpr BM25Params kDefault{};
+  return params.k1 == kDefault.k1 && params.b == kDefault.b;
+}
+
+// Compute a sound FP64 multiplier converting an unboosted legacy bound
+// (max fl32(idf * tf_norm)) into an upper bound for
+// fl32(fl32(boost * idf) * tf_norm).
+// Using actual FP32 weight = boost * idf eliminates
+// multiplication-reassociation error directly; the (1 + FLT_EPSILON) factor
+// absorbs both the FP32 rounding of the stored bound (<= 1 + u32) and the three
+// FP64 operations (<= 1/(1-u64)^3).
+double ComputeLegacyBoundScale(float idf, float boost) {
+  const double inf = std::numeric_limits<double>::infinity();
+  if (!SupportsFiniteScoreBounds() || !std::isfinite(boost) || boost < 0.0f ||
+      !std::isfinite(idf)) {
+    return inf;
+  }
+  if (boost == 0.0f || idf <= 0.0f) {
+    return 0.0;
+  }
+  const float weight = boost * idf;
+  if (!std::isfinite(weight)) {
+    return inf;
+  }
+  if (weight <= 0.0f) {
+    return 0.0;
+  }
+  return (static_cast<double>(weight) / static_cast<double>(idf)) *
+         (1.0 + static_cast<double>(std::numeric_limits<float>::epsilon()));
+}
+
+inline float ApplyLegacyBoundScale(float bound, double scale) {
+  const float inf = std::numeric_limits<float>::infinity();
+  if (!std::isfinite(bound) || bound < 0.0f || !std::isfinite(scale)) {
+    return inf;
+  }
+  if (scale == 0.0) {
+    return 0.0f;
+  }
+  double b = static_cast<double>(bound);
+  if (b < static_cast<double>(std::numeric_limits<float>::min())) {
+    b += static_cast<double>(std::numeric_limits<float>::denorm_min());
+  }
+  const double scaled = b * scale;
+  return scaled > static_cast<double>(std::numeric_limits<float>::max())
+             ? inf
+             : static_cast<float>(scaled);
+}
+
 }  // namespace
 
 struct LegacyFtsReader::SideLease {
@@ -133,9 +189,15 @@ class LegacyFtsReader::Term final : public FtsReadTerm,
     return df_;
   }
   float max_score(float boost) const override {
-    // Stored legacy bounds use a different multiplication order from boosted
-    // scoring. Do not turn them into potentially unsafe finite boosted bounds.
-    return boost == 1.0f ? maximum_ : std::numeric_limits<float>::infinity();
+    if (!SupportsFiniteScoreBounds() ||
+        (!bitmap_ && !HasDefaultLegacyBm25Params(owner_->scorer_->params()))) {
+      return std::numeric_limits<float>::infinity();
+    }
+    if (boost == 1.0f) {
+      return maximum_;
+    }
+    const float idf = owner_->scorer_->idf(df_);
+    return ApplyLegacyBoundScale(maximum_, ComputeLegacyBoundScale(idf, boost));
   }
   Result<FtsReadPosting::Ptr> postings() const override;
   Result<FtsReadPosition::Ptr> positions(uint32_t doc) const override {
@@ -241,9 +303,39 @@ class LegacyFtsReader::Posting final : public FtsReadPosting {
     if (!status_.ok()) {
       return tl::make_unexpected(status_);
     }
-    if (!term_->bitmap_ && boost == 1.0f) {
+    if (!term_->bitmap_) {
+      if (!HasDefaultLegacyBm25Params(term_->owner_->scorer_->params())) {
+        return Bound{std::numeric_limits<float>::infinity(), UINT32_MAX};
+      }
+      if (boost == 1.0f) {
+        if (!bound_checked_) {
+          finite_bounds_ = SupportsFiniteScoreBounds();
+          bound_checked_ = true;
+        }
+        if (!finite_bounds_) {
+          return Bound{std::numeric_limits<float>::infinity(), UINT32_MAX};
+        }
+        auto info = packed_.block_max_info_for(target);
+        return Bound{info.block_max_score, info.block_last_doc};
+      }
+      if (!scale_cached_ || cached_boost_ != boost) {
+        cached_boost_ = boost;
+        cached_scale_ = ComputeLegacyBoundScale(
+            term_->owner_->scorer_->idf(term_->df_), boost);
+        scale_cached_ = true;
+      }
+      if (!std::isfinite(cached_scale_)) {
+        return Bound{std::numeric_limits<float>::infinity(), UINT32_MAX};
+      }
+      if (cached_scale_ == 0.0) {
+        return Bound{0.0f, UINT32_MAX};
+      }
       auto info = packed_.block_max_info_for(target);
-      return Bound{info.block_max_score, info.block_last_doc};
+      if (info.block_last_doc == UINT32_MAX) {
+        return Bound{0.0f, UINT32_MAX};
+      }
+      return Bound{ApplyLegacyBoundScale(info.block_max_score, cached_scale_),
+                   info.block_last_doc};
     }
     return Bound{term_->max_score(boost), UINT32_MAX};
   }
@@ -276,7 +368,96 @@ class LegacyFtsReader::Posting final : public FtsReadPosting {
   bool started_{false};
   uint32_t doc_{UINT32_MAX}, payload_doc_{UINT32_MAX};
   FtsReadPayload payload_{0, 0};
+  bool bound_checked_{false};
+  bool finite_bounds_{false};
+  bool scale_cached_{false};
+  float cached_boost_{0.0f};
+  double cached_scale_{std::numeric_limits<double>::infinity()};
   Status status_;
+};
+
+class LegacyFtsReader::PackedDocIterator final : public DocIterator {
+ public:
+  PackedDocIterator(std::shared_ptr<const Term> term, BM25ScorerPtr scorer,
+                    float boost)
+      : term_(std::move(term)),
+        scorer_(std::move(scorer)),
+        idf_weight_(scorer_->idf(term_->df_)),
+        weight_(idf_weight_ > 0.0f ? boost * idf_weight_ : 0.0f),
+        finite_bounds_(SupportsFiniteScoreBounds() &&
+                       HasDefaultLegacyBm25Params(scorer_->params())),
+        direct_bounds_(finite_bounds_ && boost == 1.0f),
+        bound_scale_(!finite_bounds_ ? std::numeric_limits<double>::infinity()
+                     : direct_bounds_
+                         ? 1.0
+                         : ComputeLegacyBoundScale(idf_weight_, boost)) {
+    cached_max_score_ =
+        !finite_bounds_  ? std::numeric_limits<float>::infinity()
+        : direct_bounds_ ? term_->maximum_
+                         : ApplyLegacyBoundScale(term_->maximum_, bound_scale_);
+  }
+
+  bool open() {
+    return packed_.open(term_->value_->data(), term_->value_->size()) == 0;
+  }
+
+  uint32_t next_doc() override {
+    return cached_doc_id_ = packed_.next_doc();
+  }
+
+  uint32_t advance(uint32_t target) override {
+    return cached_doc_id_ = packed_.advance(target);
+  }
+
+  float score() override {
+    if (cached_doc_id_ == NO_MORE_DOCS || idf_weight_ <= 0.0f) {
+      return 0.0f;
+    }
+    const auto snap = scorer_->stats();
+    if (snap.total_docs == 0) {
+      return 0.0f;
+    }
+    return BM25Scorer::score_payload(weight_, packed_.term_freq(),
+                                     packed_.doc_len(), scorer_->params(),
+                                     snap.avg_doc_len());
+  }
+
+  uint64_t cost() const override {
+    return term_->df_;
+  }
+
+  float max_score() const override {
+    return cached_max_score_;
+  }
+
+  BlockMaxInfo block_max_info_for(uint32_t target) const override {
+    if (direct_bounds_) {
+      auto info = packed_.block_max_info_for(target);
+      return {info.block_max_score, info.block_last_doc};
+    }
+    if (!std::isfinite(bound_scale_)) {
+      return {std::numeric_limits<float>::infinity(), NO_MORE_DOCS};
+    }
+    if (bound_scale_ == 0.0) {
+      return {0.0f, NO_MORE_DOCS};
+    }
+    auto info = packed_.block_max_info_for(target);
+    if (info.block_last_doc == NO_MORE_DOCS) {
+      return {0.0f, NO_MORE_DOCS};
+    }
+    return {ApplyLegacyBoundScale(info.block_max_score, bound_scale_),
+            info.block_last_doc};
+  }
+
+ private:
+  std::shared_ptr<const Term> term_;
+  BitPackedPostingIterator packed_;
+  BM25ScorerPtr scorer_;
+  float idf_weight_;
+  float weight_;
+  bool finite_bounds_;
+  bool direct_bounds_;
+  double bound_scale_;
 };
 
 Result<FtsReadPosting::Ptr> LegacyFtsReader::Term::postings() const {
@@ -351,6 +532,24 @@ Result<LegacyFtsReader::Ptr> LegacyFtsReader::Create(LegacyFtsSource source,
 
 BM25ScorerPtr LegacyFtsReader::scorer() const {
   return scorer_;
+}
+
+DocIteratorPtr LegacyFtsReader::try_create_packed_iterator(
+    const FtsReadTerm::Ptr &term, BM25ScorerPtr scorer, float boost) const {
+  if (!term || !scorer) {
+    return nullptr;
+  }
+  auto legacy = std::dynamic_pointer_cast<const Term>(term);
+  if (!legacy || legacy->owner_.get() != this || legacy->bitmap_ ||
+      !legacy->value_) {
+    return nullptr;
+  }
+  auto iter = std::make_unique<PackedDocIterator>(std::move(legacy),
+                                                  std::move(scorer), boost);
+  if (!iter->open()) {
+    return nullptr;
+  }
+  return iter;
 }
 
 Result<FtsReadTerm::Ptr> LegacyFtsReader::decode(

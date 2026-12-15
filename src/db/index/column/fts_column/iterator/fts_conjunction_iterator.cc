@@ -45,15 +45,16 @@ ConjunctionIterator::ConjunctionIterator(
   // Suffixes retain their own upward sum; cancellation cannot erase small
   // remaining contributions after a much larger term has been scored.
   size_t count = must_iterators_.size() + should_iterators_.size();
-  remaining_bounds_.resize(count + 1);
+  remaining_sum_d_.assign(count + 1, 0.0);
+  ScoreUpperBound total;
   for (size_t i = count; i > 0; --i) {
-    remaining_bounds_[i - 1] = remaining_bounds_[i];
     const auto &iter = i - 1 < must_iterators_.size()
                            ? must_iterators_[i - 1]
                            : should_iterators_[i - 1 - must_iterators_.size()];
-    remaining_bounds_[i - 1].add(iter->cached_max_score_);
+    total.add(iter->cached_max_score_);
+    remaining_sum_d_[i - 1] = total.raw_sum();
   }
-  cached_max_score_ = remaining_bounds_[0].value();
+  cached_max_score_ = total.value();
 }
 
 uint32_t ConjunctionIterator::next_doc() {
@@ -116,21 +117,26 @@ uint32_t ConjunctionIterator::advance(uint32_t target) {
 
 uint32_t ConjunctionIterator::skip_non_competitive_blocks(uint32_t candidate) {
   while (true) {
-    ScoreUpperBound block_max_sum;
-    ScoreUpperBound must_only_sum;
+    double block_max_sum = 0.0;
+    double must_only_sum = 0.0;
     uint32_t min_block_end = NO_MORE_DOCS;
+    auto safe_score = [](float score) {
+      return score >= 0.0f ? static_cast<double>(score)
+                           : std::numeric_limits<double>::infinity();
+    };
 
     for (auto &iter : must_iterators_) {
       auto info = iter->block_max_info_for(candidate);
-      block_max_sum.add(info.block_max_score);
-      must_only_sum.add(info.block_max_score);
+      const double score = safe_score(info.block_max_score);
+      block_max_sum += score;
+      must_only_sum += score;
       if (info.block_last_doc < min_block_end) {
         min_block_end = info.block_last_doc;
       }
     }
     for (auto &iter : should_iterators_) {
       auto info = iter->block_max_info_for(candidate);
-      block_max_sum.add(info.block_max_score);
+      block_max_sum += safe_score(info.block_max_score);
       if (info.block_last_doc < min_block_end) {
         min_block_end = info.block_last_doc;
       }
@@ -139,18 +145,16 @@ uint32_t ConjunctionIterator::skip_non_competitive_blocks(uint32_t candidate) {
     // All iterators returned NO_MORE_DOCS — no block info, pass through
     if (min_block_end == NO_MORE_DOCS) {
       block_max_up_to_ = NO_MORE_DOCS;
-      must_block_max_sum_ = must_only_sum.value();
-      opt_is_required_ = (!should_iterators_.empty() &&
-                          must_block_max_sum_ < min_competitive_score_);
+      opt_is_required_ =
+          (!should_iterators_.empty() && must_only_sum < scaled_threshold_);
       return candidate;
     }
 
-    if (block_max_sum.value() >= min_competitive_score_) {
+    if (!(block_max_sum < scaled_threshold_)) {
       // Current block is competitive
       block_max_up_to_ = min_block_end;
-      must_block_max_sum_ = must_only_sum.value();
-      opt_is_required_ = (!should_iterators_.empty() &&
-                          must_block_max_sum_ < min_competitive_score_);
+      opt_is_required_ =
+          (!should_iterators_.empty() && must_only_sum < scaled_threshold_);
       return candidate;
     }
 
@@ -264,10 +268,9 @@ float ConjunctionIterator::score() {
   float total = 0.0f;
   size_t scored = 0;
   auto cannot_compete = [&]() {
-    auto upper = remaining_bounds_[++scored];
-    upper.add(total);
-    return min_competitive_score_ > 0.0f &&
-           upper.value() < min_competitive_score_;
+    const double remaining = remaining_sum_d_[++scored];
+    return scaled_threshold_ > 0.0 && total >= 0.0f &&
+           static_cast<double>(total) + remaining < scaled_threshold_;
   };
 
   for (auto &iter : must_iterators_) {

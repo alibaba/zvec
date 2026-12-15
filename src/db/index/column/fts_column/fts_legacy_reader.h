@@ -15,6 +15,7 @@
 #pragma once
 
 #include "db/common/rocksdb_context.h"
+#include "iterator/fts_doc_iterator.h"
 #include "fts_reader.h"
 
 namespace zvec::fts {
@@ -50,6 +51,13 @@ class LegacyFtsReader final
   Result<FtsReadTerm::Ptr> decode(
       std::string_view term,
       std::shared_ptr<rocksdb::PinnableSlice> value) const;
+  // Direct DocIterator fast path for validated BitPacked terms owned by this
+  // reader, avoiding the FtsReadPosting virtual layer and Result<T> return
+  // overhead in WAND / Block-Max loops. Returns nullptr when fallback is
+  // required (Roaring terms, foreign handles, or open errors).
+  DocIteratorPtr try_create_packed_iterator(const FtsReadTerm::Ptr &term,
+                                            BM25ScorerPtr scorer,
+                                            float boost) const;
   void observe_length(uint32_t length);
   // Stops admitting side-CF users and drains existing term handles before
   // callers drop the CFs. New Roaring handles retain the legacy null-CF mode.
@@ -58,6 +66,7 @@ class LegacyFtsReader final
  private:
   class Term;
   class Posting;
+  class PackedDocIterator;
   class Position;
   struct SideLease;
   LegacyFtsReader(LegacyFtsSource source, BM25ScorerPtr scorer);

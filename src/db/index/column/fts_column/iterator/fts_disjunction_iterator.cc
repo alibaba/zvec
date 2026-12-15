@@ -66,8 +66,15 @@ DisjunctionIterator::DisjunctionIterator(
 }
 
 void DisjunctionIterator::set_min_competitive_score(float min_score) {
-  // Explicitly disable WAND/block skipping when any child lacks a finite bound.
-  min_competitive_score_ = std::isfinite(total_max_score_) ? min_score : 0.0f;
+  // Explicitly disable WAND/block skipping when any child lacks a finite bound
+  // or the floating-point environment cannot guarantee finite rounding bounds.
+  if (!std::isfinite(total_max_score_)) {
+    min_competitive_score_ = 0.0f;
+    scaled_threshold_ = 0.0;
+    return;
+  }
+  scaled_threshold_ = ScaledCompetitiveThreshold(min_score, postings_.size());
+  min_competitive_score_ = scaled_threshold_ > 0.0 ? min_score : 0.0f;
 }
 
 // Re-establish sorted order of postings_ by cached_doc_id_ ascending.
@@ -106,17 +113,22 @@ uint32_t DisjunctionIterator::next_doc_impl(const zvec::IndexFilter *filter) {
     }
 
     // 2. Find Pivot: accumulate max_score until it reaches the threshold
-    ScoreUpperBound partial_max_score;
     size_t pivot_idx = 0;
     bool found_pivot = false;
-    for (; pivot_idx < postings_.size(); ++pivot_idx) {
-      if (postings_[pivot_idx]->cached_doc_id_ == NO_MORE_DOCS) {
-        break;
-      }
-      partial_max_score.add(postings_[pivot_idx]->cached_max_score_);
-      if (partial_max_score.value() >= min_competitive_score_) {
-        found_pivot = true;
-        break;
+    if (scaled_threshold_ == 0.0) {
+      found_pivot = true;
+    } else {
+      double partial_max_score = 0.0;
+      for (; pivot_idx < postings_.size(); ++pivot_idx) {
+        if (postings_[pivot_idx]->cached_doc_id_ == NO_MORE_DOCS) {
+          break;
+        }
+        partial_max_score +=
+            static_cast<double>(postings_[pivot_idx]->cached_max_score_);
+        if (!(partial_max_score < scaled_threshold_)) {
+          found_pivot = true;
+          break;
+        }
       }
     }
 
@@ -153,22 +165,27 @@ uint32_t DisjunctionIterator::next_doc_impl(const zvec::IndexFilter *filter) {
       //     posting lists may also contain pivot_doc — their block_max_score
       //     contributions must be counted to avoid underestimating the
       //     potential score and incorrectly skipping TopK documents.
-      if (min_competitive_score_ > 0.0f) {
-        ScoreUpperBound block_score_sum;
+      if (scaled_threshold_ > 0.0) {
+        double block_score_sum = 0.0;
         uint32_t min_block_end = NO_MORE_DOCS;
         bool can_skip = true;
+        auto add_block_score = [&](float score) {
+          block_score_sum += score >= 0.0f
+                                 ? static_cast<double>(score)
+                                 : std::numeric_limits<double>::infinity();
+        };
 
         // Phase 1: accumulate [0..pivot_idx] (always needed)
         for (size_t i = 0; i <= pivot_idx; ++i) {
           auto info = postings_[i]->block_max_info_for(pivot_doc);
-          block_score_sum.add(info.block_max_score);
+          add_block_score(info.block_max_score);
           if (info.block_last_doc < min_block_end) {
             min_block_end = info.block_last_doc;
           }
         }
 
         // Phase 2: if [0..pivot_idx] sum is already sufficient, no pruning
-        if (block_score_sum.value() >= min_competitive_score_) {
+        if (!(block_score_sum < scaled_threshold_)) {
           can_skip = false;
         } else {
           // Lazily accumulate remaining iterators beyond pivot_idx.
@@ -178,19 +195,18 @@ uint32_t DisjunctionIterator::next_doc_impl(const zvec::IndexFilter *filter) {
               break;
             }
             auto info = postings_[i]->block_max_info_for(pivot_doc);
-            block_score_sum.add(info.block_max_score);
+            add_block_score(info.block_max_score);
             if (info.block_last_doc < min_block_end) {
               min_block_end = info.block_last_doc;
             }
-            if (block_score_sum.value() >= min_competitive_score_) {
+            if (!(block_score_sum < scaled_threshold_)) {
               can_skip = false;
               break;
             }
           }
         }
 
-        if (can_skip && block_score_sum.value() < min_competitive_score_ &&
-            min_block_end != NO_MORE_DOCS) {
+        if (can_skip && min_block_end != NO_MORE_DOCS) {
           // All iterators' blocks containing pivot_doc cannot produce a
           // competitive score. Advance ALL iterators in [0..pivot_idx] past
           // the smallest block boundary to maximize the jump distance.
@@ -272,6 +288,12 @@ bool DisjunctionIterator::matches() {
 }
 
 float DisjunctionIterator::score() {
+  // Fast path: when only a single clause matched cached_doc_id_, addition order
+  // is unique and scanning all sub_iterators_ is unnecessary.
+  if (matching_iterators_.size() == 1) {
+    DocIterator *iter = matching_iterators_[0];
+    return iter->matches() ? iter->score() : 0.0f;
+  }
   // Sum matching clauses in their original order. WAND/advance reorder
   // postings_ and matching_iterators_; using that transient order changes
   // FP32 addition (and near-tie rankings) when bounds or traversal differ.

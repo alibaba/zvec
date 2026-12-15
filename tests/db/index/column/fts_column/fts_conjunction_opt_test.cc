@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <cfenv>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -371,4 +372,115 @@ TEST(ConjunctionOptTest, ConjunctionAdvanceBypassesCompetitivePruning) {
   uint32_t doc = conj.advance(5);
   EXPECT_EQ(doc, 5u);
   EXPECT_TRUE(conj.matches());
+}
+
+TEST(ScoreUpperBoundTest, ExactSingleAndSoundMultiTermBounds) {
+  using zvec::fts::ScaledCompetitiveThreshold;
+  using zvec::fts::ScoreUpperBound;
+
+  // Single finite bound is returned without inflation.
+  {
+    ScoreUpperBound b;
+    b.add(1.25f);
+    EXPECT_EQ(1.25f, b.value());
+  }
+
+  // Repeated upward-rounding FP32 additions: 1.0f + 1024 * (0.5 ulp + eps).
+  // Adding the tiny value 1024 times in FP32 rounds up on every step.
+  {
+    const float base = 1.0f;
+    const float tiny =
+        std::nextafter(std::numeric_limits<float>::epsilon() * 0.5f, 1.0f);
+    float fp32_sum = base;
+    ScoreUpperBound bound;
+    bound.add(base);
+    double raw_sum = static_cast<double>(base);
+    constexpr size_t kExtras = 1024;
+    for (size_t i = 0; i < kExtras; ++i) {
+      fp32_sum += tiny;
+      bound.add(tiny);
+      raw_sum += static_cast<double>(tiny);
+    }
+    EXPECT_GE(bound.value(), fp32_sum);
+    // Pre-scaled threshold at exact fp32_sum must NEVER prune raw_sum.
+    const double scaled = ScaledCompetitiveThreshold(fp32_sum, kExtras + 1);
+    EXPECT_GT(scaled, 0.0);
+    EXPECT_FALSE(raw_sum < scaled);
+  }
+
+  // Subnormal threshold still stays strictly positive and does not prune
+  // subnormal scores.
+  {
+    const float sub = std::numeric_limits<float>::denorm_min();
+    const double scaled = ScaledCompetitiveThreshold(sub, 4);
+    EXPECT_GT(scaled, 0.0);
+    EXPECT_LT(0.0, scaled);
+    EXPECT_FALSE(static_cast<double>(sub) < scaled);
+  }
+
+  // Overflow and invalid inputs degrade safely.
+  {
+    ScoreUpperBound overflow;
+    overflow.add(std::numeric_limits<float>::max());
+    overflow.add(std::numeric_limits<float>::max());
+    EXPECT_TRUE(std::isinf(overflow.value()));
+    EXPECT_EQ(0.0, ScaledCompetitiveThreshold(
+                       std::numeric_limits<float>::infinity(), 2));
+    EXPECT_EQ(0.0, ScaledCompetitiveThreshold(0.0f, 2));
+    EXPECT_EQ(0.0, ScaledCompetitiveThreshold(-1.0f, 2));
+    EXPECT_EQ(0.0, ScaledCompetitiveThreshold(1.0f, 0));
+  }
+}
+
+TEST(ScoreUpperBoundTest, NonDefaultRoundingModeDisablesPruning) {
+  const int saved = std::fegetround();
+  struct Restore {
+    int mode;
+    ~Restore() {
+      std::fesetround(mode);
+    }
+  } guard{saved};
+
+  for (int mode : {FE_UPWARD, FE_DOWNWARD}) {
+    ASSERT_EQ(0, std::fesetround(mode));
+    zvec::fts::ScoreUpperBound b;
+    b.add(1.0f);
+    b.add(2.0f);
+    EXPECT_TRUE(std::isinf(b.value()));
+    EXPECT_EQ(0.0, zvec::fts::ScaledCompetitiveThreshold(1.0f, 2));
+
+    // DisjunctionIterator must not prune when rounding mode is non-default.
+    std::vector<DocIteratorPtr> sub;
+    sub.push_back(std::make_unique<FakeDocIterator>(
+        std::vector<std::pair<uint32_t, float>>{{1, 0.5f}, {200, 5.0f}}, 5.0f,
+        std::map<uint32_t, float>{{127, 0.5f}, {255, 5.0f}}));
+    sub.push_back(std::make_unique<FakeDocIterator>(
+        std::vector<std::pair<uint32_t, float>>{{2, 0.5f}, {200, 5.0f}}, 5.0f,
+        std::map<uint32_t, float>{{127, 0.5f}, {255, 5.0f}}));
+    DisjunctionIterator disj(std::move(sub));
+    EXPECT_TRUE(std::isinf(disj.max_score()));
+    disj.set_min_competitive_score(4.0f);
+    auto docs = collect_docs(&disj);
+    ASSERT_EQ(3u, docs.size());
+    EXPECT_EQ(1u, docs[0]);
+    EXPECT_EQ(2u, docs[1]);
+    EXPECT_EQ(200u, docs[2]);
+  }
+}
+
+TEST(DisjunctionOptTest, SingleClauseFastPathMatchesQueryOrder) {
+  std::vector<DocIteratorPtr> sub;
+  sub.push_back(std::make_unique<FakeDocIterator>(
+      std::vector<std::pair<uint32_t, float>>{{1, 1.5f}, {3, 2.0f}}, 2.0f));
+  sub.push_back(std::make_unique<FakeDocIterator>(
+      std::vector<std::pair<uint32_t, float>>{{2, 3.25f}, {3, 4.0f}}, 4.0f));
+  DisjunctionIterator disj(std::move(sub));
+
+  ASSERT_EQ(1u, disj.next_doc());
+  EXPECT_EQ(1.5f, disj.score());
+  ASSERT_EQ(2u, disj.next_doc());
+  EXPECT_EQ(3.25f, disj.score());
+  ASSERT_EQ(3u, disj.next_doc());
+  EXPECT_EQ(6.0f, disj.score());
+  EXPECT_EQ(kNoMore, disj.next_doc());
 }

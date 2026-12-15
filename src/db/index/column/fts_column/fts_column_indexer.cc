@@ -461,6 +461,12 @@ Result<DocIteratorPtr> FtsColumnIndexer::create_term_iterator(
   if (!term) {
     return DocIteratorPtr{};
   }
+  if (legacy_reader_) {
+    if (auto iter =
+            legacy_reader_->try_create_packed_iterator(term, scorer_, boost)) {
+      return iter;
+    }
+  }
   auto posting = term->postings();
   if (!posting) {
     return tl::make_unexpected(posting.error());

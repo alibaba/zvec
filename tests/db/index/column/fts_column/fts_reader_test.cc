@@ -14,7 +14,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cfenv>
+#include <cmath>
+#include <cstring>
 #include <future>
+#include <limits>
 #include <map>
 #include <queue>
 #include <sstream>
@@ -28,6 +32,7 @@
 #include "db/index/column/fts_column/fts_indexer.h"
 #include "db/index/column/fts_column/fts_writing_reader.h"
 #include "db/index/column/fts_column/iterator/fts_batch_disjunction_iterator.h"
+#include "db/index/column/fts_column/iterator/fts_term_iterator.h"
 #include "db/index/column/fts_column/parser/fts_query_parser.h"
 #include "fts_workspace_test.h"
 
@@ -791,6 +796,223 @@ TEST_F(FtsReaderTest, NegatedPhraseChecksPositionsBeforeExcluding) {
     ASSERT_EQ(2u, result->size());
     EXPECT_EQ(2u, (*result)[0].doc_id);
     EXPECT_EQ(1u, (*result)[1].doc_id);
+  }
+}
+
+TEST_F(FtsReaderTest, LegacyBoostedBoundsAreFiniteSoundAndBitExact) {
+  // Build a multi-block legacy BitPacked index (512 docs across 4 blocks)
+  // with varying lengths and term frequencies, including repeated query words.
+  constexpr uint32_t kDocs = 512;
+  for (uint32_t doc = 0; doc < kDocs; ++doc) {
+    std::string text = "common";
+    if (doc % 3 == 0) {
+      text += " alpha";
+    }
+    if (doc % 5 == 0) {
+      text += " beta beta";
+    }
+    if (doc % 17 == 0) {
+      text += " gamma";
+    }
+    if (doc == 450) {
+      text += " alpha alpha alpha beta beta beta gamma gamma";
+    }
+    const uint32_t pad = (doc % 19) + 1;
+    for (uint32_t p = 0; p < pad; ++p) {
+      text += " pad";
+    }
+    ASSERT_TRUE(legacy_->insert("text", doc, text).ok());
+  }
+  ASSERT_TRUE(legacy_->seal_all().ok());
+
+  auto column = legacy_->get("text");
+  auto *ctx = column->ctx();
+  auto scorer = std::make_shared<BM25Scorer>();
+  ASSERT_EQ(
+      0, scorer->load_segment_stats("text", ctx, ctx->get_cf(kFtsStatCfName)));
+  auto reader = LegacyFtsReader::Create(
+      {ctx, nullptr, column->postings_cf(), column->positions_cf()}, scorer);
+  ASSERT_TRUE(reader);
+
+  for (std::string_view token : {"common", "alpha", "beta", "gamma"}) {
+    auto term = (*reader)->lookup(token);
+    ASSERT_TRUE(term && *term);
+    for (float boost : {0.0f, 0.3f, 1.0f, 1.7f, 2.0f, 3.0f, 13.7f}) {
+      const float term_max = (*term)->max_score(boost);
+      ASSERT_TRUE(std::isfinite(term_max)) << token << " boost=" << boost;
+      if (boost == 0.0f) {
+        EXPECT_EQ(0.0f, term_max);
+      } else {
+        EXPECT_GT(term_max, 0.0f);
+      }
+
+      auto packed_iter =
+          (*reader)->try_create_packed_iterator(*term, scorer, boost);
+      ASSERT_NE(nullptr, packed_iter);
+      EXPECT_EQ(term_max, packed_iter->max_score());
+
+      auto posting = (*term)->postings();
+      ASSERT_TRUE(posting);
+      TermDocIterator ref_iter(*term, std::move(*posting), scorer, boost);
+      EXPECT_EQ(term_max, ref_iter.max_score());
+
+      while (true) {
+        const uint32_t d1 = packed_iter->next_doc();
+        const uint32_t d2 = ref_iter.next_doc();
+        ASSERT_EQ(d1, d2);
+        if (d1 == DocIterator::NO_MORE_DOCS) {
+          break;
+        }
+        const float s1 = packed_iter->score();
+        const float s2 = ref_iter.score();
+        uint32_t bits1 = 0, bits2 = 0;
+        std::memcpy(&bits1, &s1, sizeof(bits1));
+        std::memcpy(&bits2, &s2, sizeof(bits2));
+        EXPECT_EQ(bits1, bits2) << token << " doc=" << d1 << " boost=" << boost;
+        EXPECT_LE(s1, term_max) << token << " doc=" << d1 << " boost=" << boost;
+        const auto b1 = packed_iter->block_max_info_for(d1);
+        const auto b2 = ref_iter.block_max_info_for(d1);
+        EXPECT_EQ(b1.block_last_doc, b2.block_last_doc);
+        EXPECT_EQ(b1.block_max_score, b2.block_max_score);
+        EXPECT_LE(s1, b1.block_max_score)
+            << token << " doc=" << d1 << " boost=" << boost;
+      }
+    }
+
+    // Invalid boosts always degrade safely to +inf; FLT_MAX degrades to +inf
+    // whenever boost * idf overflows FP32.
+    for (float bad : {-1.0f, std::numeric_limits<float>::infinity(),
+                      std::numeric_limits<float>::quiet_NaN()}) {
+      EXPECT_TRUE(std::isinf((*term)->max_score(bad)));
+      auto packed_iter =
+          (*reader)->try_create_packed_iterator(*term, scorer, bad);
+      ASSERT_NE(nullptr, packed_iter);
+      EXPECT_TRUE(std::isinf(packed_iter->max_score()));
+    }
+    const float huge = std::numeric_limits<float>::max();
+    if (!std::isfinite(huge * scorer->idf((*term)->df()))) {
+      EXPECT_TRUE(std::isinf((*term)->max_score(huge)));
+      auto packed_iter =
+          (*reader)->try_create_packed_iterator(*term, scorer, huge);
+      ASSERT_NE(nullptr, packed_iter);
+      EXPECT_TRUE(std::isinf(packed_iter->max_score()));
+    }
+
+    // Non-default rounding mode degrades safely to +inf.
+    const int saved = std::fegetround();
+    struct Restore {
+      int mode;
+      ~Restore() {
+        std::fesetround(mode);
+      }
+    } guard{saved};
+    ASSERT_EQ(0, std::fesetround(FE_UPWARD));
+    EXPECT_TRUE(std::isinf((*term)->max_score(1.0f)));
+    EXPECT_TRUE(std::isinf((*term)->max_score(2.0f)));
+    auto packed_up = (*reader)->try_create_packed_iterator(*term, scorer, 2.0f);
+    ASSERT_NE(nullptr, packed_up);
+    EXPECT_TRUE(std::isinf(packed_up->max_score()));
+    EXPECT_TRUE(std::isinf(packed_up->block_max_info_for(0).block_max_score));
+  }
+
+  // Repeated-term OR/AND queries (boost > 1 after rewrite): replay the full
+  // unpruned hits in ascending doc_id order through an identical FtsTopK(topk)
+  // heap and compare both DocID and FP32 score bits at every rank.
+  FtsQueryParser parser;
+  for (std::string_view q :
+       {"alpha beta alpha gamma beta", "common alpha common beta",
+        "+alpha beta beta gamma"}) {
+    auto ast = parser.parse(std::string(q), pipeline_);
+    ASSERT_TRUE(ast);
+    simplify(ast);
+
+    FtsQueryParams full_params;
+    full_params.topk = kDocs;
+    auto full = column->search(*ast, full_params);
+    ASSERT_TRUE(full);
+    ASSERT_GT(full->size(), 20u);
+    auto full_by_doc = *full;
+    std::sort(full_by_doc.begin(), full_by_doc.end(),
+              [](const FtsResult &a, const FtsResult &b) {
+                return a.doc_id < b.doc_id;
+              });
+
+    for (uint32_t topk : {1u, 10u, 20u}) {
+      FtsTopK expected_heap(topk);
+      for (const auto &r : full_by_doc) {
+        expected_heap.add(r.doc_id, r.score);
+      }
+      const auto expected = expected_heap.drain();
+
+      FtsQueryParams params;
+      params.topk = topk;
+      auto res = column->search(*ast, params);
+      ASSERT_TRUE(res);
+      ASSERT_EQ(expected.size(), res->size());
+      for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(expected[i].doc_id, (*res)[i].doc_id)
+            << q << " topk=" << topk << " rank=" << i;
+        uint32_t b_expected = 0, b_res = 0;
+        std::memcpy(&b_expected, &expected[i].score, sizeof(b_expected));
+        std::memcpy(&b_res, &(*res)[i].score, sizeof(b_res));
+        EXPECT_EQ(b_expected, b_res) << q << " topk=" << topk << " rank=" << i;
+      }
+    }
+  }
+}
+
+TEST_F(FtsReaderTest, LegacyNonDefaultBm25ParamsDisablePersistedBounds) {
+  ASSERT_TRUE(legacy_->insert("text", 0, "a b a b a b a b").ok());
+  ASSERT_TRUE(legacy_->insert("text", 1, "a b a b a b a b a b").ok());
+  ASSERT_TRUE(legacy_->seal_all().ok());
+
+  auto column = legacy_->get("text");
+  auto *ctx = column->ctx();
+  FtsColumnIndexer custom;
+  ASSERT_TRUE(custom.open_reader(
+      "text", ctx, column->postings_cf(), column->positions_cf(), nullptr,
+      nullptr, nullptr, ctx->get_cf(kFtsStatCfName), BM25Params{2.0f, 0.75f}));
+
+  auto custom_scorer = std::make_shared<BM25Scorer>(BM25Params{2.0f, 0.75f});
+  ASSERT_EQ(0, custom_scorer->load_segment_stats("text", ctx,
+                                                 ctx->get_cf(kFtsStatCfName)));
+  auto custom_reader = LegacyFtsReader::Create(
+      {ctx, nullptr, column->postings_cf(), column->positions_cf()},
+      custom_scorer);
+  ASSERT_TRUE(custom_reader);
+  auto term = (*custom_reader)->lookup("a");
+  ASSERT_TRUE(term && *term);
+  EXPECT_TRUE(std::isinf((*term)->max_score(1.0f)));
+  EXPECT_TRUE(std::isinf((*term)->max_score(2.0f)));
+  auto packed =
+      (*custom_reader)->try_create_packed_iterator(*term, custom_scorer, 2.0f);
+  ASSERT_NE(nullptr, packed);
+  EXPECT_TRUE(std::isinf(packed->max_score()));
+  EXPECT_TRUE(std::isinf(packed->block_max_info_for(0).block_max_score));
+
+  FtsQueryParser parser;
+  for (const char *query : {"a b", "a a b b"}) {
+    auto ast = parser.parse(query, pipeline_);
+    ASSERT_TRUE(ast);
+    simplify(ast);
+
+    FtsQueryParams params;
+    params.topk = 2;
+    auto all = custom.search(*ast, params);
+    ASSERT_TRUE(all);
+    ASSERT_EQ(2u, all->size());
+    ASSERT_EQ(1u, (*all)[0].doc_id);
+    ASSERT_GT((*all)[0].score, (*all)[1].score);
+
+    params.topk = 1;
+    auto first = custom.search(*ast, params);
+    ASSERT_TRUE(first);
+    ASSERT_EQ(1u, first->size());
+    EXPECT_EQ((*all)[0].doc_id, (*first)[0].doc_id) << query;
+    uint32_t b_all = 0, b_first = 0;
+    std::memcpy(&b_all, &(*all)[0].score, sizeof(b_all));
+    std::memcpy(&b_first, &(*first)[0].score, sizeof(b_first));
+    EXPECT_EQ(b_all, b_first) << query;
   }
 }
 
