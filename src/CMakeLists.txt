@@ -460,7 +460,19 @@ function(zvec_add_merged_static_archive TARGET_NAME)
 
     set(ARCHIVE_NAME
         "${CMAKE_STATIC_LIBRARY_PREFIX}${ARG_OUTPUT_NAME}${CMAKE_STATIC_LIBRARY_SUFFIX}")
-    set(ARCHIVE_DIR "${CMAKE_CURRENT_BINARY_DIR}/merged")
+    # A multi-config generator (Ninja Multi-Config, Xcode, Visual Studio)
+    # evaluates file(GENERATE) once per configuration, and this list names
+    # $<TARGET_FILE:...> paths that differ between them, so Debug and Release
+    # would both write the same zvec.FILELIST with different content -- which
+    # CMake rejects outright ("Evaluation file to be written multiple times
+    # with different content").  Split the directory per configuration there;
+    # single-config generators keep the path they have always used, and
+    # install(FILES) resolves $<CONFIG> per configuration either way.
+    if(GENERATOR_IS_MULTI_CONFIG)
+        set(ARCHIVE_DIR "${CMAKE_CURRENT_BINARY_DIR}/merged/$<CONFIG>")
+    else()
+        set(ARCHIVE_DIR "${CMAKE_CURRENT_BINARY_DIR}/merged")
+    endif()
     set(ARCHIVE_PATH "${ARCHIVE_DIR}/${ARCHIVE_NAME}")
 
     if(MSVC)
