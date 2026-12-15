@@ -73,6 +73,8 @@ class IvfRabitqStreamer : public IndexStreamer {
   //! Create a new iterator
   IndexProvider::Pointer create_provider() const override;
 
+  size_t vector_count() const override;
+
   //! Similarity search
   int search_impl(const void *query, const IndexQueryMeta &qmeta,
                   uint32_t count, Context::Pointer &context) const override;

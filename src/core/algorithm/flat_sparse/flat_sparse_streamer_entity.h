@@ -25,6 +25,8 @@
 #include <zvec/core/framework/index_meta.h>
 #include <zvec/core/framework/index_storage.h>
 #include <zvec/core/framework/index_streamer.h>
+#include "utility/live_vector_count.h"
+#include "utility/node_key_map.h"
 #include "flat_sparse_entity.h"
 #include "flat_sparse_index_format.h"
 #include "flat_sparse_utility.h"
@@ -70,14 +72,11 @@ class FlatSparseStreamerEntity : public FlatSparseEntity {
 
   //! Add sparse vector to linear index with id
   int add_vector_with_id(uint32_t id, const std::string &sparse_vector,
-                         uint32_t sparse_count);
+                         uint32_t sparse_count, bool is_null = false,
+                         bool require_new = false);
 
   //! Clone entity
   FlatSparseStreamerEntity::Pointer clone() const;
-
-  int get_index_sparse_meta(IndexMeta *meta) const {
-    return IndexHelper::DeserializeFromStorage(storage_.get(), meta);
-  }
 
   int set_index_sparse_meta(const IndexMeta &meta) const {
     return IndexHelper::SerializeToStorage(meta, storage_.get());
@@ -96,32 +95,38 @@ class FlatSparseStreamerEntity : public FlatSparseEntity {
     return sparse_unit_size_;
   }
 
-  inline node_id_t get_id(uint64_t key) const override {
-    keys_map_lock_->lock_shared();
-    auto it = keys_map_->find(key);
-    node_id_t id = it == keys_map_->end() ? kInvalidNodeId : it->second;
-    keys_map_lock_->unlock_shared();
-    return id;
+  void set_use_id_map(bool enabled) {
+    key_map_.set_enabled(enabled);
+  }
+
+  int read_id(uint64_t key, node_id_t *id) const override {
+    *id = kInvalidNodeId;
+    if (key == kInvalidKey || (!key_map_.enabled() && key >= doc_cnt()))
+      return IndexError_NoExist;
+    const node_id_t slot =
+        key_map_.enabled() ? key_map_.find(key) : static_cast<node_id_t>(key);
+    if (slot >= doc_cnt()) return IndexError_NoExist;
+    uint64_t stored_key;
+    const int ret = read_key(slot, &stored_key);
+    if (ret != 0) return ret;
+    if (stored_key != key) return IndexError_NoExist;
+    *id = slot;
+    return 0;
   }
 
   uint64_t get_key(node_id_t node_id) const override;
+  int read_key(node_id_t id, uint64_t *key) const override;
+
+  size_t vector_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return vector_count_.get(*this);
+  }
 
   int get_sparse_vector_ptr_by_id(node_id_t id, const void **sparse_vector,
                                   uint32_t *sparse_vector_len) const override;
   int get_sparse_vector_ptr_by_id(
       const node_id_t id, IndexStorage::MemoryBlock &sparse_vector_block,
       uint32_t *sparse_vector_len) const override;
-
-  float get_search_distance(const std::string &vector,
-                            node_id_t target_node_id) const override {
-    float dist;
-    const void *target_vector;
-    uint32_t target_vector_len;
-    get_sparse_vector_ptr_by_id(target_node_id, &target_vector,
-                                &target_vector_len);
-    search_sparse_distance_(vector.c_str(), target_vector, &dist);
-    return dist;
-  }
 
  private:
   void inc_doc_count() {
@@ -177,24 +182,14 @@ class FlatSparseStreamerEntity : public FlatSparseEntity {
   }
 
   int write_sparse_vector_to_chunk(const std::string &sparse_vector,
-                                   const uint32_t sparse_vector_len,
-                                   uint32_t &sparse_data_chunk_index,
-                                   uint32_t &sparse_data_chunk_offset);
+                                   uint32_t sparse_vector_len,
+                                   uint64_t *sparse_offset);
 
-  int get_new_sparse_offset_chunk(uint32_t &sparse_offset_chunk_index,
-                                  uint32_t &sparse_offset_chunk_offset);
-
-  int write_sparse_offset_to_chunk(const uint32_t sparse_offset_chunk_index,
-                                   const uint32_t sparse_offset_chunk_offset,
-                                   const uint64_t sparse_offset,
-                                   const uint32_t sparse_vector_len,
-                                   const uint64_t node_id);
+  int write_sparse_offset_to_chunk(node_id_t id, uint64_t sparse_offset,
+                                   uint32_t sparse_vector_len, uint64_t key);
 
   int write_sparse_vector_data(uint32_t chunk_index, uint64_t offset,
                                const void *data, uint32_t length);
-
-  const void *get_sparse_vector_data(uint32_t chunk_index, uint64_t offset,
-                                     uint32_t length) const;
 
   int get_sparse_vector_data(uint32_t chunk_index, uint64_t offset,
                              uint32_t length,
@@ -215,18 +210,16 @@ class FlatSparseStreamerEntity : public FlatSparseEntity {
 
 
  private:
-  FlatSparseStreamerEntity(
-      IndexStreamer::Stats &stats, const FlatSparseMeta &meta,
-      const FlatSparseStreamerMeta &streamer_meta,
-      std::shared_ptr<ailego::SharedMutex> keys_map_lock,
-      std::shared_ptr<std::map<uint64_t, node_id_t>> keys_map,
-      std::vector<Chunk::Pointer> sparse_data_chunks,
-      std::vector<Chunk::Pointer> sparse_offset_chunks)
+  FlatSparseStreamerEntity(IndexStreamer::Stats &stats,
+                           const FlatSparseMeta &meta,
+                           const FlatSparseStreamerMeta &streamer_meta,
+                           const NodeKeyMap &key_map,
+                           std::vector<Chunk::Pointer> sparse_data_chunks,
+                           std::vector<Chunk::Pointer> sparse_offset_chunks)
       : stats_(stats),
         meta_(meta),
         streamer_meta_(streamer_meta),
-        keys_map_lock_(keys_map_lock),
-        keys_map_(keys_map),
+        key_map_(key_map),
         sparse_data_chunks_(std::move(sparse_data_chunks)),
         sparse_offset_chunks_(std::move(sparse_offset_chunks)) {}
 
@@ -240,13 +233,12 @@ class FlatSparseStreamerEntity : public FlatSparseEntity {
 
   // metric
   IndexMetric::Pointer metric_{};
-  IndexMetric::MatrixSparseDistance search_sparse_distance_{};
 
-  std::mutex mutex_{};
+  mutable std::mutex mutex_{};
+  LiveVectorCount vector_count_;
 
   // keys map
-  mutable std::shared_ptr<ailego::SharedMutex> keys_map_lock_{};
-  std::shared_ptr<std::map<uint64_t, node_id_t>> keys_map_{};
+  NodeKeyMap key_map_;
 
   // chunks
   mutable std::vector<Chunk::Pointer> sparse_data_chunks_{};

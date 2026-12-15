@@ -47,6 +47,8 @@ class FlatSparseStreamer : public IndexStreamer {
   int open(IndexStorage::Pointer stg) override;
 
   //! Close file
+  int reserve_slots(uint32_t count, bool require_growth = false) override;
+
   int close() override;
 
   //! flush file
@@ -61,6 +63,10 @@ class FlatSparseStreamer : public IndexStreamer {
   //! Create a new iterator
   IndexStreamer::SparseProvider::Pointer create_sparse_provider()
       const override;
+
+  size_t vector_count() const override {
+    return state_ == STATE_OPENED ? entity_.vector_count() : 0;
+  }
 
   int add_impl(uint64_t pkey, const uint32_t sparse_count,
                const uint32_t *sparse_indices, const void *sparse_query,
@@ -114,12 +120,9 @@ class FlatSparseStreamer : public IndexStreamer {
                         std::string *sparse_indices_buffer,
                         std::string *sparse_values_buffer) const override;
 
-  int get_sparse_vector_by_id(
-      uint32_t id, uint32_t *sparse_count, std::string *sparse_indices_buffer,
-      std::string *sparse_values_buffer) const override {
-    return get_sparse_vector(id, sparse_count, sparse_indices_buffer,
-                             sparse_values_buffer);
-  }
+  int get_sparse_vector_by_id(uint32_t id, uint32_t *sparse_count,
+                              std::string *sparse_indices_buffer,
+                              std::string *sparse_values_buffer) const override;
 
   //! Retrieve statistics
   const Stats &stats() const override {
@@ -163,6 +166,7 @@ class FlatSparseStreamer : public IndexStreamer {
 
   uint32_t magic_{0U};
   State state_{STATE_INIT};
+  bool use_id_map_{true};
 
   //! avoid add vector while dumping index
   ailego::SharedMutex shared_mutex_{};

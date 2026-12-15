@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #include "flat_builder.h"
+#include <map>
+#include <zvec/core/framework/index_provider.h>
 #include "flat_utility.h"
 
 namespace zvec {
@@ -115,192 +117,150 @@ int FlatBuilder<BATCH_SIZE>::build(IndexThreads::Pointer,
     return IndexError_Mismatch;
   }
 
+  const size_t slots = holder->slot_count();
+  if (slots > UINT32_MAX) return IndexError_Overflow;
+  slot_count_ = slots;
   holder_ = std::move(holder);
   stats_.set_built_count(holder_->count());
   stats_.set_built_costtime(stamp.milli_seconds());
   return 0;
 }
 
-template <size_t BATCH_SIZE>
-int FlatBuilder<BATCH_SIZE>::dump(const IndexDumper::Pointer &dumper) {
-  ailego::ElapsedTime stamp;
-  if (!holder_) {
-    return IndexError_NoReady;
-  }
+namespace {
 
-  std::vector<uint64_t> keys;
-  if (meta_.major_order() == IndexMeta::MO_COLUMN) {
-    int error_code = this->write_column_index(dumper.get(), &keys);
-    if (error_code != 0) {
-      return error_code;
+// Providers can map external keys to physical slots. Plain holders with a
+// declared span use their document keys as positions, in any iteration order.
+template <typename Emit>
+int VisitFlatRows(IndexHolder &holder, size_t slots, size_t count,
+                  std::vector<uint32_t> *positions, Emit emit) {
+  const bool gaps = slots != 0 && slots != count;
+  auto *provider = dynamic_cast<IndexProvider *>(&holder);
+  bool sort_rows = gaps && !provider;
+  if (sort_rows && holder.multipass()) {
+    auto order = holder.create_iterator();
+    if (!order) return IndexError_Runtime;
+    uint64_t previous = 0;
+    bool first = true;
+    sort_rows = false;
+    for (; order->is_valid(); order->next()) {
+      const auto key = order->key();
+      if (order->status()) return order->status();
+      if (!first && key <= previous) {
+        sort_rows = true;
+        break;
+      }
+      previous = key;
+      first = false;
     }
-  } else {
-    int error_code = this->write_row_index(dumper.get(), &keys);
-    if (error_code != 0) {
-      return error_code;
+    if (order->status()) return order->status();
+  }
+
+  auto iter =
+      provider ? provider->create_slot_iterator() : holder.create_iterator();
+  if (!iter) return IndexError_Runtime;
+  std::map<uint32_t, std::string> unordered_rows;
+  size_t ordinal = 0;
+  for (; iter->is_valid(); iter->next(), ++ordinal) {
+    const uint64_t key = iter->key();
+    if (iter->status()) return iter->status();
+    if (provider && key == UINT64_MAX) continue;
+    const auto *data = static_cast<const char *>(iter->data());
+    if (iter->status()) return iter->status();
+    if (!data) return IndexError_ReadData;
+    if (gaps) {
+      const uint64_t slot = provider ? ordinal : key;
+      if (slot >= slots) return IndexError_InvalidArgument;
+      if (sort_rows) {
+        if (!unordered_rows.try_emplace(slot, data, holder.element_size())
+                 .second)
+          return IndexError_Duplicate;
+        continue;
+      }
+      if (!positions->empty() && positions->back() >= slot)
+        return IndexError_InvalidArgument;
+      positions->push_back(slot);
     }
+    int ret = emit(key, data);
+    if (ret) return ret;
   }
-
-  int error_code = this->write_keys(keys, dumper.get());
-  if (error_code != 0) {
-    return error_code;
+  if (iter->status()) return iter->status();
+  if (provider && slots && ordinal != slots) return IndexError_Mismatch;
+  for (const auto &[slot, data] : unordered_rows) {
+    positions->push_back(slot);
+    int ret = emit(slot, data.data());
+    if (ret) return ret;
   }
-
-  error_code = this->write_mapping(keys, dumper.get());
-  if (error_code != 0) {
-    return error_code;
-  }
-
-  error_code = IndexHelper::SerializeToDumper(meta_, dumper.get());
-  if (error_code != 0) {
-    return error_code;
-  }
-
-  stats_.set_dumped_count(keys.size());
-  stats_.set_dumped_costtime(stamp.milli_seconds());
   return 0;
 }
 
+}  // namespace
+
 template <size_t BATCH_SIZE>
-int FlatBuilder<BATCH_SIZE>::write_keys(const std::vector<uint64_t> &keys,
-                                        IndexDumper *dumper) {
-  size_t keys_size = keys.size() * sizeof(uint64_t);
-  size_t keys_padding_size = ailego_align(keys_size, 32) - keys_size;
-  if (dumper->write(keys.data(), keys_size) != keys_size) {
-    LOG_ERROR("Failed to write data into dumper %s", dumper->name().c_str());
+int FlatBuilder<BATCH_SIZE>::dump(const IndexDumper::Pointer &dumper) try {
+  ailego::ElapsedTime stamp;
+  if (!holder_) return IndexError_NoReady;
+  const size_t count = holder_->count();
+  const size_t element_size = holder_->element_size();
+  const bool column_major = meta_.major_order() == IndexMeta::MO_COLUMN;
+  std::string rows, columns;
+  if (column_major) {
+    columns.resize(BATCH_SIZE * element_size);
+    rows.reserve(columns.size());
+  }
+
+  std::vector<uint64_t> keys;
+  std::vector<uint32_t> positions;
+  int ret = VisitFlatRows(
+      *holder_, slot_count_, count, &positions,
+      [&](uint64_t key, const char *data) -> int {
+        keys.push_back(key);
+        if (column_major) {
+          rows.append(data, element_size);
+          if (rows.size() != columns.size()) return 0;
+          const size_t width = IndexMeta::AlignSizeof(meta_.data_type());
+          Transpose(width, rows.data(), BATCH_SIZE, element_size / width,
+                    columns.data());
+          rows.clear();
+          return dumper->write(columns.data(), columns.size()) == columns.size()
+                     ? 0
+                     : IndexError_WriteData;
+        }
+        return dumper->write(data, element_size) == element_size
+                   ? 0
+                   : IndexError_WriteData;
+      });
+  if (ret) return ret;
+  if (count != size_t(-1) && keys.size() != count) return IndexError_Mismatch;
+  if (keys.size() > UINT32_MAX) return IndexError_Overflow;
+  if (!rows.empty() && dumper->write(rows.data(), rows.size()) != rows.size())
     return IndexError_WriteData;
-  }
-
-  // Write the padding if need
-  if (keys_padding_size) {
-    std::string padding(keys_padding_size, '\0');
-    if (dumper->write(padding.data(), padding.size()) != padding.size()) {
-      LOG_ERROR("Failed to write data into dumper %s", dumper->name().c_str());
-      return IndexError_WriteData;
-    }
-  }
-  return dumper->append(FLAT_SEGMENT_KEYS_SEG_ID, keys_size, keys_padding_size,
-                        0);
-}
-
-template <size_t BATCH_SIZE>
-int FlatBuilder<BATCH_SIZE>::write_mapping(const std::vector<uint64_t> &keys,
-                                           IndexDumper *dumper) {
+  ret = FinishFlatSegment(*dumper, FLAT_SEGMENT_FEATURES_SEG_ID,
+                          keys.size() * element_size);
+  if (ret) return ret;
+  ret = WriteFlatArray(*dumper, FLAT_SEGMENT_KEYS_SEG_ID, keys);
+  if (ret) return ret;
   std::vector<uint32_t> mapping(keys.size());
   std::iota(mapping.begin(), mapping.end(), 0);
-  std::sort(
-      mapping.begin(), mapping.end(),
-      [&keys](uint32_t lhs, uint32_t rhs) { return (keys[lhs] < keys[rhs]); });
-
-  size_t mapping_size = mapping.size() * sizeof(uint32_t);
-  size_t mapping_padding_size = ailego_align(mapping_size, 32) - mapping_size;
-  if (dumper->write(mapping.data(), mapping_size) != mapping_size) {
-    LOG_ERROR("Failed to write data into dumper %s", dumper->name().c_str());
-    return IndexError_WriteData;
+  std::sort(mapping.begin(), mapping.end(),
+            [&](uint32_t lhs, uint32_t rhs) { return keys[lhs] < keys[rhs]; });
+  ret = WriteFlatArray(*dumper, FLAT_SEGMENT_MAPPING_SEG_ID, mapping);
+  if (ret) return ret;
+  if (slot_count_ > keys.size()) {
+    positions.push_back(slot_count_);
+    ret = WriteFlatArray(*dumper, FLAT_SEGMENT_SLOTS_SEG_ID, positions);
+    if (ret) return ret;
   }
 
-  // Write the padding if need
-  if (mapping_padding_size) {
-    std::string padding(mapping_padding_size, '\0');
-    if (dumper->write(padding.data(), padding.size()) != padding.size()) {
-      LOG_ERROR("Failed to write data into dumper %s", dumper->name().c_str());
-      return IndexError_WriteData;
-    }
-  }
-  return dumper->append(FLAT_SEGMENT_MAPPING_SEG_ID, mapping_size,
-                        mapping_padding_size, 0);
-}
-
-template <size_t BATCH_SIZE>
-template <typename T>
-int FlatBuilder<BATCH_SIZE>::write_column_index(IndexDumper *dumper,
-                                                std::vector<uint64_t> *keys) {
-  auto iter = holder_->create_iterator();
-  if (!iter) {
-    LOG_ERROR("Failed to create iterator of holder");
-    return IndexError_Runtime;
-  }
-
-  // Write features
-  size_t element_size = holder_->element_size();
-  size_t block_size = element_size * BATCH_SIZE;
-  std::string block1, block2;
-  block1.reserve(block_size);
-  block2.reserve(block_size);
-
-  for (; iter->is_valid(); iter->next()) {
-    block1.append(reinterpret_cast<const char *>(iter->data()), element_size);
-    keys->emplace_back(iter->key());
-
-    if (block1.size() == block_size) {
-      ailego::MatrixHelper::Transpose<T, BATCH_SIZE>(
-          block1.data(), element_size / sizeof(T), (void *)block2.data());
-
-      if (dumper->write(block2.data(), block_size) != block_size) {
-        LOG_ERROR("Failed to write data into dumper %s",
-                  dumper->name().c_str());
-        return IndexError_WriteData;
-      }
-      block1.clear();
-    }
-  }
-
-  if (!block1.empty()) {
-    if (dumper->write(block1.data(), block1.size()) != block1.size()) {
-      LOG_ERROR("Failed to write data into dumper %s", dumper->name().c_str());
-      return IndexError_WriteData;
-    }
-  }
-
-  // Write the padding if need
-  size_t features_size = keys->size() * element_size;
-  size_t features_padding_size =
-      ailego_align(features_size, 32) - features_size;
-  if (features_padding_size) {
-    std::string padding(features_padding_size, '\0');
-
-    if (dumper->write(padding.data(), padding.size()) != padding.size()) {
-      LOG_ERROR("Failed to write data into dumper %s", dumper->name().c_str());
-      return IndexError_WriteData;
-    }
-  }
-  return dumper->append(FLAT_SEGMENT_FEATURES_SEG_ID, features_size,
-                        features_padding_size, 0);
-}
-
-template <size_t BATCH_SIZE>
-int FlatBuilder<BATCH_SIZE>::write_row_index(IndexDumper *dumper,
-                                             std::vector<uint64_t> *keys) {
-  auto iter = holder_->create_iterator();
-  if (!iter) {
-    LOG_ERROR("Failed to create iterator of holder");
-    return IndexError_Runtime;
-  }
-
-  // Write features
-  size_t element_size = holder_->element_size();
-  for (; iter->is_valid(); iter->next()) {
-    if (dumper->write(iter->data(), element_size) != element_size) {
-      LOG_ERROR("Failed to write data into dumper %s", dumper->name().c_str());
-      return IndexError_WriteData;
-    }
-    keys->emplace_back(iter->key());
-  }
-
-  // Write the padding if need
-  size_t features_size = keys->size() * element_size;
-  size_t features_padding_size =
-      ailego_align(features_size, 32) - features_size;
-  if (features_padding_size) {
-    std::string padding(features_padding_size, '\0');
-
-    if (dumper->write(padding.data(), padding.size()) != padding.size()) {
-      LOG_ERROR("Failed to write data into dumper %s", dumper->name().c_str());
-      return IndexError_WriteData;
-    }
-  }
-  return dumper->append(FLAT_SEGMENT_FEATURES_SEG_ID, features_size,
-                        features_padding_size, 0);
+  ret = IndexHelper::SerializeToDumper(meta_, dumper.get());
+  if (ret) return ret;
+  slot_count_ = std::max(slot_count_, keys.size());
+  stats_.set_dumped_count(keys.size());
+  stats_.set_dumped_costtime(stamp.milli_seconds());
+  return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+} catch (const std::length_error &) {
+  return IndexError_Overflow;
 }
 
 INDEX_FACTORY_REGISTER_BUILDER_ALIAS(LinearBuilder, FlatBuilder<32>);

@@ -118,6 +118,9 @@ class DiskAnnStreamer : public IndexStreamer {
   int get_vector_by_id(const uint32_t id,
                        IndexStorage::MemoryBlock &block) const override;
 
+  int get_vector_by_key(uint64_t key,
+                        IndexStorage::MemoryBlock &block) const override;
+
   //! Create a searcher context
   ContextPointer create_context() const override;
   int create_context_with_status(Context::Pointer &context) const override;
@@ -126,6 +129,10 @@ class DiskAnnStreamer : public IndexStreamer {
   //! Used by the merge code path (``MixedStreamerReducer``) to walk every
   //! vector held by this streamer.
   IndexSearcher::Provider::Pointer create_provider() const override;
+
+  size_t vector_count() const override {
+    return state_ == STATE_LOADED ? entity_.vector_count() : 0;
+  }
 
   //! Retrieve statistics
   const Stats &stats() const override {

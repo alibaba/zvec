@@ -20,6 +20,7 @@
 #include <zvec/core/framework/index_framework.h>
 #include "utility/stable_vector_holder.h"
 #include "hnsw_build_dumper.h"
+#include "hnsw_params.h"
 #include "hnsw_streamer.h"
 
 namespace zvec::core {
@@ -110,7 +111,9 @@ int HnswBulkBuilder::build(const std::string &target_path,
   if (ret != 0) return ret;
   ret = graph_storage->open(graph_path, true);
   if (ret != 0) return ret;
-  ret = build->init(meta_, params_, quantizer_);
+  auto graph_params = params_;
+  graph_params.set(PARAM_HNSW_STREAMER_USE_ID_MAP, false);
+  ret = build->init(meta_, graph_params, quantizer_);
   if (ret != 0) return ret;
   ret = graph->open_with_borrowed_vectors(graph_storage, &source);
   if (ret != 0) return ret;

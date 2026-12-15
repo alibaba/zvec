@@ -106,8 +106,8 @@ class ProximaEngineHelper {
       const IndexFilter *filter, const VectorColumnIndexer *reference_indexer,
       int64_t *output_ids, float *output_scores,
       bool preserve_refine_order = false) {
-    auto *index = indexer.index.get();
-    if (!index) return Status::InvalidArgument("Index not opened");
+    auto indexes = indexer.acquire_search_indexes(reference_indexer);
+    if (!indexes) return indexes.error();
     auto search = [&](auto engine_query_param) -> Status {
       engine_query_param.topk = topk;
       if (query_params) {
@@ -122,8 +122,7 @@ class ProximaEngineHelper {
       core_interface::RefinerParam refiner;
       if (reference_indexer) {
         refiner.scale_factor_ = query_params->scale_factor();
-        refiner.reference_index = core_interface::Index::Pointer(
-            core_interface::Index::Pointer{}, reference_indexer->index.get());
+        refiner.reference_index = indexes->reference;
         engine_query_param.refiner_param =
             std::shared_ptr<core_interface::RefinerParam>(
                 std::shared_ptr<core_interface::RefinerParam>{}, &refiner);
@@ -134,11 +133,18 @@ class ProximaEngineHelper {
       // search.
       const core_interface::BaseIndexQueryParam::Pointer params(
           core_interface::BaseIndexQueryParam::Pointer{}, &engine_query_param);
+      if (!indexes->primary) {
+        std::fill(output_ids, output_ids + topk, int64_t{-1});
+        if (output_scores)
+          std::fill(output_scores, output_scores + topk,
+                    std::numeric_limits<float>::quiet_NaN());
+        return Status::OK();
+      }
       if (reference_indexer && preserve_refine_order) {
         // Public Query must retain the general refiner's selection at tied
         // cutoffs. Sorting the compact results cannot recover an omitted ID.
         core_interface::SearchResult result;
-        if (index->search(vector_data, params, &result) != 0) {
+        if (indexes->primary->search(vector_data, params, &result) != 0) {
           return Status::InternalError("Failed to search vector");
         }
         const size_t count = std::min<size_t>(topk, result.doc_list_.size());
@@ -151,8 +157,8 @@ class ProximaEngineHelper {
           std::fill(output_scores + count, output_scores + topk,
                     std::numeric_limits<float>::quiet_NaN());
         }
-      } else if (index->search_internal_ids(vector_data, params, output_ids,
-                                            output_scores) != 0) {
+      } else if (indexes->primary->search_internal_ids(
+                     vector_data, params, output_ids, output_scores) != 0) {
         return Status::InternalError("Failed to search vector");
       }
       return Status::OK();
@@ -213,16 +219,6 @@ class ProximaEngineHelper {
           db_query_params.query_params->type(), db_query_params.query_params,
           engine_query_param.get(), nullptr);
       if (!status.ok()) return tl::make_unexpected(status);
-    }
-    if (db_query_params.refiner_param) {
-      {
-        core_interface::RefinerParam rp;
-        rp.scale_factor_ = db_query_params.refiner_param->scale_factor_;
-        rp.reference_index =
-            db_query_params.refiner_param->reference_indexer->index;
-        engine_query_param->refiner_param =
-            std::make_shared<core_interface::RefinerParam>(rp);
-      }
     }
     if (db_query_params.group_by) {
       engine_query_param->group_by_param =
@@ -525,7 +521,8 @@ class ProximaEngineHelper {
     }
     auto index_param_builder = std::make_shared<IndexParamBuilderType>();
 
-    // db will ensure the id is consecutive
+    // Document IDs are preserved. NULL gaps use invalid-key slots in core
+    // streamers and do not participate in graph construction.
     index_param_builder->with_use_id_map(false);
 
     index_param_builder->with_is_sparse(field_schema.is_sparse_vector())
@@ -740,9 +737,9 @@ class ProximaEngineHelper {
         index_param_builder->with_two_pass_build(
             db_index_params->two_pass_build());
         // db_index_params->use_id_map() is intentionally ignored here:
-        // db ensures id is consecutive (see _build_common_index_param), so
-        // the engine-level use_id_map is forced to false in the common
-        // builder. The flag is preserved on the db-side params for schema
+        // db uses document IDs directly as node IDs, including NULL gaps,
+        // so the engine-level key mapping is disabled in the common builder.
+        // The flag is preserved on the db-side params for schema
         // round-trip / introspection only.
 
         return index_param_builder->build();

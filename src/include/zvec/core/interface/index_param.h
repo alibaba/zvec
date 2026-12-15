@@ -340,7 +340,9 @@ class ZVEC_CORE_API BaseIndexParam : public SerializableBase {
   bool is_sparse = false;
   bool is_huge_page = false;
   DataType data_type = DataType::DT_UNDEFINED;
-  bool use_id_map = true;
+  // Index::add writes document IDs. Enable the map for native key insertion
+  // and to read indexes created with the old C++ mapped default.
+  bool use_id_map = false;
   bool use_external_vector = false;
 
   // IndexMeta meta;

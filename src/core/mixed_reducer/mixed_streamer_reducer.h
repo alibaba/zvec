@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <optional>
 #include <vector>
 #include <ailego/parallel/lock.h>
 #include <ailego/parallel/multi_thread_list.h>
@@ -66,15 +67,36 @@ class MixedStreamerReducer : public IndexStreamerReducer,
       const std::shared_ptr<zvec::turbo::Quantizer> &quantizer,
       const std::shared_ptr<const std::atomic<bool>> &session_active) override;
 
+  int feed_streamer(
+      IndexStreamer::Pointer streamer, const IndexReformer::Pointer &reformer,
+      const std::shared_ptr<zvec::turbo::Quantizer> &quantizer,
+      const std::shared_ptr<const std::atomic<bool>> &session_active,
+      bool slots_only);
+
+  int plan_builder_merge(const IndexFilter &filter);
+  const std::shared_ptr<MergedProviderIndexHolder> &merged_holder() const {
+    return merged_holder_;
+  }
+
+  void set_document_slots(uint32_t base) {
+    document_output_base_ = base;
+  }
+  void set_merged_holder(std::shared_ptr<MergedProviderIndexHolder> holder) {
+    merged_holder_ = std::move(holder);
+  }
+
  private:
+  bool reads_during_dump() const;
   int reduce_with_builder(const IndexFilter &filter);
   int read_vec(size_t source_streamer_index,
                const IndexProvider::Pointer &provider,
-               const IndexFilter &filter, const uint32_t id_offset,
+               const IndexFilter &filter, const uint64_t id_offset,
                uint32_t *next_id);
   void add_vec(int *result);
-  int read_sparse_vec(size_t source_streamer_index, const IndexFilter &filter,
-                      const uint32_t id_offset, uint32_t *next_id);
+  int read_sparse_vec(size_t source_streamer_index,
+                      const IndexSparseProvider::Pointer &provider,
+                      const IndexFilter &filter, const uint64_t id_offset,
+                      uint32_t *next_id);
   void add_sparse_vec(int *result);
 
   int index_build(IndexHolder::Pointer target_holder);
@@ -93,7 +115,7 @@ class MixedStreamerReducer : public IndexStreamerReducer,
     STATE_REDUCE
   };
 
-  bool enable_pk_rewrite_{false};
+  std::optional<uint32_t> document_output_base_;
   bool is_sparse_{false};
 
   Stats stats_{};
@@ -108,9 +130,9 @@ class MixedStreamerReducer : public IndexStreamerReducer,
   IndexStreamer::Pointer target_streamer_{nullptr};
   IndexReformer::Pointer target_streamer_reformer_{nullptr};
   std::shared_ptr<zvec::turbo::Quantizer> target_streamer_quantizer_{nullptr};
-  bool is_target_and_source_same_reformer_{false};
   IndexQueryMeta original_query_meta_{};
 
+  IndexStreamer::Pointer last_layout_source_;
   std::vector<IndexStreamer::Pointer> streamers_;
   std::vector<IndexReformer::Pointer> source_streamers_reformers_;
   std::vector<std::shared_ptr<zvec::turbo::Quantizer>>
