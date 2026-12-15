@@ -5310,6 +5310,13 @@ void test_vector_query_sparse_vector_end_to_end(void) {
   check_last_error(ZVEC_ERROR_INVALID_ARGUMENT,
                    "query vector must not be empty");
 
+  // A handle reused from a dense search keeps its stale dense payload, which
+  // must never stand in for the sparse entries cleared at the end below.
+  const float stale_dense_vector[] = {0.5f, 0.25f};
+  TEST_ASSERT(zvec_vector_query_set_query_vector(query, stale_dense_vector,
+                                                 sizeof(stale_dense_vector)) ==
+              ZVEC_OK);
+
   // Exact-match sparse query: document 1 carries the very same vector.
   uint32_t query_indices[] = {1, 3};
   float query_values[] = {1.0f, 0.5f};
@@ -5650,6 +5657,13 @@ void test_group_by_sparse_vector_end_to_end(void) {
     zvec_doc_destroy(doc);
   }
   TEST_ASSERT(zvec_collection_flush(collection) == ZVEC_OK);
+
+  // A handle reused from a dense search keeps its stale dense payload, which
+  // must never stand in for the sparse entries cleared at the end below.
+  const float stale_dense_vector[] = {0.5f, 0.25f};
+  TEST_ASSERT(zvec_group_by_vector_query_set_query_vector(
+                  query, stale_dense_vector, sizeof(stale_dense_vector)) ==
+              ZVEC_OK);
 
   // The payload is copied, so wiping the caller buffers changes nothing.
   uint32_t query_indices[] = {1, 3};
