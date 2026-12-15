@@ -498,12 +498,28 @@ def check_install_manifest(headers: Sequence[str]) -> tuple[list[str], list[str]
     return errors, report
 
 
+def _candidates(*names: str) -> tuple[str, ...]:
+    """Compiler search order, MSVC first on Windows.
+
+    The released Windows SDK is an MSVC build, and the runners also carry
+    MinGW, so a gcc-style candidate list silently checks the headers with a
+    toolchain the package was not built with -- and the two disagree about more
+    than spelling: MSVC has no ``__attribute__``, treats ``extern template``
+    and dependent name lookup differently, and is stricter about a few things
+    ``libstdc++`` lets through.  ``cl`` is on PATH only inside a developer
+    environment, which the prebuilt workflow sets up with
+    ``ilammy/msvc-dev-cmd``; anywhere else the search falls through to whatever
+    is installed.
+    """
+    return ("cl", *names) if os.name == "nt" else names
+
+
 def _find_compiler() -> str | None:
     """C++ compiler for the optional self-containment check."""
     override = os.environ.get("CXX")
     if override and shutil.which(override):
         return override
-    for candidate in ("c++", "g++", "clang++"):
+    for candidate in _candidates("c++", "g++", "clang++"):
         found = shutil.which(candidate)
         if found:
             return found
@@ -515,11 +531,21 @@ def _find_c_compiler() -> str | None:
     override = os.environ.get("CC")
     if override and shutil.which(override):
         return override
-    for candidate in ("cc", "gcc", "clang"):
+    for candidate in _candidates("cc", "gcc", "clang"):
         found = shutil.which(candidate)
         if found:
             return found
     return None
+
+
+def _is_msvc(compiler: str) -> bool:
+    """True for ``cl``, whose command line shares no flags with gcc's."""
+    return Path(compiler).stem.lower() == "cl"
+
+
+# cl reports "<file>(<line>): error C2065: ...", gcc and clang report
+# "<file>:<line>:<col>: error: ...".
+ERROR_LINE_RE = re.compile(r"error:|error C\d+|fatal error", re.IGNORECASE)
 
 
 def _compile_standalone(
@@ -527,32 +553,57 @@ def _compile_standalone(
 ) -> str | None:
     """Compile ``#include <header>`` as the only input; return an error or None.
 
-    ``-x`` pins the language rather than leaving it to the file extension, so
-    the same temporary name serves both the C++ and the C pass.
+    The language is pinned rather than left to the file extension, so one
+    temporary name serves both the C++ and the C pass: ``-x`` on a gcc-style
+    command line, ``/Tp`` and ``/Tc`` on MSVC.  ``/Zs`` is MSVC's syntax-only
+    mode, the counterpart of ``-fsyntax-only``.
     """
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / "header_self_containment.inc"
         source.write_text(f"#include <{header}>\nint main() {{ return 0; }}\n")
-        result = subprocess.run(
-            [
-                compiler,
+        argv = [compiler]
+        if _is_msvc(compiler):
+            # /utf-8: the headers carry non-ASCII prose, and without it cl
+            # assumes the local code page and warns (C4819) on every file.
+            argv += [
+                "/nologo",
+                "/Zs",
+                "/utf-8",
+                f"/std:{standard}",
+                f"/I{INCLUDE_ROOT}",
+            ]
+            if language == "c++":
+                argv.append("/EHsc")
+            argv += ["/Tp" if language == "c++" else "/Tc", str(source)]
+        else:
+            argv += [
                 "-x",
                 language,
-                standard,
+                f"-std={standard}",
                 "-fsyntax-only",
                 "-I",
                 str(INCLUDE_ROOT),
                 str(source),
-            ],
+            ]
+        # encoding/errors are explicit: text=True alone decodes with the locale
+        # codec, which on a Chinese Windows is GBK.  cl echoes the offending
+        # source line, our headers are UTF-8, and the resulting
+        # UnicodeDecodeError surfaces as stdout=None -- a report that names no
+        # error at all.
+        result = subprocess.run(
+            argv,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
     if result.returncode == 0:
         return None
+    # cl writes diagnostics to stdout, gcc and clang to stderr.
+    output = f"{result.stderr}{result.stdout}"
     return next(
-        (line for line in result.stderr.splitlines() if "error:" in line),
-        result.stderr.strip()[:400],
+        (line for line in output.splitlines() if ERROR_LINE_RE.search(line)),
+        output.strip()[:400],
     )
 
 
@@ -570,6 +621,9 @@ def check_self_contained(headers: Sequence[str]) -> list[str]:
     includes it in, and it accepts strictly less than C++: a default argument,
     an overload or a ``//``-only construct in a macro would pass the C++ sweep
     and break every C consumer.
+
+    Both passes run through MSVC when it is the compiler in use, so on Windows
+    the headers are checked by the toolchain that built the package.
     """
     compiler = _find_compiler()
     if compiler is None:
@@ -579,7 +633,7 @@ def check_self_contained(headers: Sequence[str]) -> list[str]:
     errors: list[str] = []
     closure = sorted(_stable_closure(headers))
     for rel in closure:
-        error = _compile_standalone(compiler, "c++", "-std=c++17", rel)
+        error = _compile_standalone(compiler, "c++", "c++17", rel)
         if error:
             errors.append(f"{rel}: not self-contained as C++: {error}")
 
@@ -590,7 +644,7 @@ def check_self_contained(headers: Sequence[str]) -> list[str]:
     else:
         for rel in C_API_HEADERS:
             checked_as_c += 1
-            error = _compile_standalone(c_compiler, "c", "-std=c11", rel)
+            error = _compile_standalone(c_compiler, "c", "c11", rel)
             if error:
                 errors.append(f"{rel}: not self-contained as C: {error}")
 
