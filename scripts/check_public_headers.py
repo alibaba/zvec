@@ -182,20 +182,29 @@ def _scan_headers() -> list[str]:
 
 
 def _resolve(base: str, include: str, known: frozenset[str]) -> str | None:
-    """Map an ``#include`` spelling onto an include-root-relative path."""
-    if include in known:
-        return include
-    candidate = (Path(base).parent / include).as_posix()
-    # ``as_posix`` keeps ".." and "." segments verbatim, so a relative spelling
-    # such as "../ailego/utility/string_helper.h" never matched a known header
-    # and silently dropped out of the dependency graph: the source tree still
-    # compiled (the compiler resolves the path), while the installed SDK would
-    # have been missing the dependency.  Normalize lexically -- posixpath, not
-    # os.path, because these are slash-separated include-root paths on every
-    # host -- so the edge is seen.  A spelling that escapes the include root
-    # normalizes to something outside ``known`` and stays unresolved.
-    normalized = posixpath.normpath(candidate)
-    return normalized if normalized in known else None
+    """Map an ``#include`` spelling onto an include-root-relative path.
+
+    Two spellings can carry ".." segments, and both are normalized lexically --
+    with posixpath, not os.path, because these are slash-separated
+    include-root paths on every host:
+
+    * one relative to the including header, ``"../ailego/utility/
+      string_helper.h"``, which resolves against that header's directory;
+    * one relative to the include root, ``"<zvec/db/../ailego/utility/
+      string_helper.h>"``, which prefixing with the including directory would
+      turn into a path that does not exist.
+
+    ``as_posix`` keeps ".." and "." verbatim, so without the normalization
+    either spelling silently drops out of the dependency graph: the source tree
+    still compiles, because the compiler resolves the path itself, while the
+    installed SDK is missing the dependency.  A spelling that escapes the
+    include root normalizes to something outside ``known`` and stays unresolved.
+    """
+    root_relative = posixpath.normpath(include)
+    if root_relative in known:
+        return root_relative
+    from_includer = posixpath.normpath((Path(base).parent / include).as_posix())
+    return from_includer if from_includer in known else None
 
 
 def _direct_includes(rel: str, known: frozenset[str]) -> list[str]:
@@ -599,7 +608,8 @@ def self_test() -> int:
     dependency graph, so a spelling it drops is an edge every rule below
     silently ignores -- the source tree still compiles, while the installed
     closure is missing a header.  These cases pin the relative-include
-    handling, including the ".." spelling that used to be dropped.
+    handling, including both ".." spellings that used to be dropped: one
+    relative to the including header and one relative to the include root.
     """
     known = frozenset(
         {
@@ -616,11 +626,17 @@ def self_test() -> int:
             "../ailego/utility/string_helper.h",
             "zvec/ailego/utility/string_helper.h",
         ),
+        (
+            "zvec/db/config.h",
+            "zvec/db/../ailego/utility/string_helper.h",
+            "zvec/ailego/utility/string_helper.h",
+        ),
         ("zvec/db/status.h", "./status.h", "zvec/db/status.h"),
         ("zvec/detail/expected.hpp", "../db/status.h", "zvec/db/status.h"),
         # Unresolvable spellings must stay out of the graph rather than leak in.
         ("zvec/db/status.h", "missing.h", None),
         ("zvec/db/status.h", "../../../etc/passwd", None),
+        ("zvec/db/config.h", "zvec/db/../missing.h", None),
     ]
     failures = 0
     for base, include, expected in cases:
