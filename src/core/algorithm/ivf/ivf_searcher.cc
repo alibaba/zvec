@@ -483,7 +483,7 @@ IndexProvider::Pointer IVFSearcher::create_provider() const {
   auto *provider = new (std::nothrow) IVFIndexProvider(
       (entity->has_orignal_feature() || entity->quantizer()) ? meta_
                                                              : entity->meta(),
-      entity, "IVFSearcher");
+      entity, "IVFSearcher", entity_->uses_buffer_pool());
   if (!provider) {
     LOG_ERROR("Failed to alloc IVFIndexProvider");
     return Provider::Pointer();

@@ -964,6 +964,9 @@ class ZVEC_AILEGO_API VecBufferPool {
                                      size_t *written = nullptr);
   PageWriteStatus write_fragments_status(
       const VecBufferWriteFragment *fragments, size_t count);
+  PageWriteStatus write_fragments_status_staged(
+      const VecBufferWriteFragment *fragments, size_t count,
+      const std::function<void()> &on_prepared);
   struct WriteFragmentLayout {
     block_id_t page_id{0};
     bool has_data{false};
@@ -990,7 +993,7 @@ class ZVEC_AILEGO_API VecBufferPool {
   void stop_writeback();
   void drain_writeback();
   void writeback_loop();
-  bool flush_writeback_batch(std::vector<block_id_t> &page_ids, char *staging);
+  bool flush_writeback_batch(block_id_t *page_ids, size_t count, char *staging);
   bool flush_whole_pages(const block_id_t *page_ids, size_t count,
                          char *staging);
   bool flush_shared_page(block_id_t page_id);
@@ -1004,8 +1007,11 @@ class ZVEC_AILEGO_API VecBufferPool {
   // Pin a dirty page for writeback. Waits out an in-flight load/eviction so a
   // flush never mistakes a temporarily unavailable dirty page for a persisted
   // one. Returns nullptr for clean pages; sets *failed when the page is still
-  // dirty but cannot be pinned after the transition settles.
-  char *acquire_writeback_block(block_id_t page_id, bool *failed);
+  // dirty but unloaded, or a transition times out. With wait=false, a busy
+  // page returns nullptr without failure so the caller can release its latches
+  // before retrying.
+  char *acquire_writeback_block(block_id_t page_id, bool *failed,
+                                bool wait = true);
   int writeback_error() const {
     return writeback_error_.load(std::memory_order_acquire);
   }
@@ -1163,8 +1169,16 @@ class ZVEC_AILEGO_API VecBufferPoolHandle {
                   size_t *written);
 
   int write_fragments(const VecBufferWriteFragment *fragments, size_t count);
+
+  //! Apply ordered fragments after acquiring every destination page.
+  //! Admission failure leaves all destination bytes unchanged.
   PageWriteStatus write_fragments_status(
       const VecBufferWriteFragment *fragments, size_t count);
+
+  //! Run the callback after page admission and before writing any fragments.
+  PageWriteStatus write_fragments_status_staged(
+      const VecBufferWriteFragment *fragments, size_t count,
+      const std::function<void()> &on_prepared);
 
   int write_meta(size_t offset, size_t length, const char *buffer);
 
