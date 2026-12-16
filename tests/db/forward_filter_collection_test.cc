@@ -3110,6 +3110,169 @@ TEST_P(ParquetReadBudgetTest, BufferedFallbackStringGatherBudget) {
   }
 }
 
+TEST_P(ParquetReadBudgetTest, UnpublishedSnapshotArtifactDoesNotBlockReopenDdl) {
+  CollectionSchema schema("reopen_ddl_orphan_snapshot");
+  schema.set_max_doc_count_per_segment(4096);
+  schema.add_field(std::make_shared<FieldSchema>(
+      "value", DataType::INT32, false,
+      std::make_shared<InvertIndexParams>(true)));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+  std::vector<Doc> docs(32);
+  for (int i = 0; i < 32; ++i) {
+    docs[i].set_pk("pk_" + std::to_string(i));
+    docs[i].set<int32_t>("value", i);
+  }
+  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+  ASSERT_TRUE(collection_->flush().ok());
+
+  // Seal segment 0 via an indexed add_column so segment 0 is a persisted
+  // segment opened with read_only_=true on subsequent writable opens.
+  auto seed_idx = std::make_shared<FieldSchema>(
+      "seed_idx", DataType::INT32, false,
+      std::make_shared<InvertIndexParams>(true));
+  ASSERT_TRUE(collection_->add_column(seed_idx, "value", {1}).ok());
+  ASSERT_TRUE(collection_->close().ok());
+  collection_.reset();
+
+  // Helper: run a real Segment::add_column Prepare on persisted segment 0 and
+  // disarm its cleanup without committing the manifest, simulating a crash
+  // right after Prepare leaves scalar.index.<id>.rocksdb on disk.
+  auto simulate_interrupted_prepare = [&](const std::string &col_name) {
+    auto vm_res = VersionManager::Recovery(path_);
+    ASSERT_TRUE(vm_res.has_value()) << vm_res.error().message();
+    const auto &persisted =
+        vm_res.value()->get_current_version().persisted_segment_metas();
+    ASSERT_FALSE(persisted.empty());
+    auto seg_meta = *persisted.begin();
+    auto seg_schema = vm_res.value()->get_current_version().schema();
+    auto id_map = IDMap::CreateAndOpen(
+        seg_schema.name(), FileHelper::MakeFilePath(path_, FileID::ID_FILE, 0),
+        false, true);
+    ASSERT_NE(id_map, nullptr);
+    auto del_store = DeleteStore::CreateAndLoad(
+        seg_schema.name(),
+        FileHelper::MakeFilePath(path_, FileID::DELETE_FILE, 0));
+    ASSERT_NE(del_store, nullptr);
+    SegmentOptions seg_opts;
+    seg_opts.read_only_ = true;
+    seg_opts.enable_mmap_ = false;
+    auto seg_res = Segment::Open(path_, seg_schema, *seg_meta, id_map,
+                                 del_store, vm_res.value(), seg_opts);
+    ASSERT_TRUE(seg_res.has_value()) << seg_res.error().message();
+
+    Segment::PreparedColumnChange prepared;
+    auto orphan_col = std::make_shared<FieldSchema>(
+        col_name, DataType::INT32, true,
+        std::make_shared<InvertIndexParams>(true));
+    auto s = seg_res.value()->add_column(orphan_col, "value + 1", {1},
+                                         &prepared);
+    ASSERT_TRUE(s.ok()) << s.message();
+    // Keep the prepared artifacts on disk while leaving the manifest unchanged.
+    if (prepared.disarm) prepared.disarm();
+  };
+
+  // Two consecutive interrupted prepares + Collection::Open retries: each
+  // reopen's VERY FIRST add_column must advance past the disk artifact and
+  // succeed immediately.
+  for (int round = 0; round < 2; ++round) {
+    SCOPED_TRACE("round=" + std::to_string(round));
+    ASSERT_NO_FATAL_FAILURE(
+        simulate_interrupted_prepare("crashed_" + std::to_string(round)));
+
+    auto opened = Collection::Open(path_, CollectionOptions{false, false});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    collection_ = opened.value();
+
+    const std::string col = "recovered_" + std::to_string(round);
+    auto field = std::make_shared<FieldSchema>(
+        col, DataType::INT32, true, std::make_shared<InvertIndexParams>(true));
+    auto s = collection_->add_column(field, "value + 10", {1});
+    ASSERT_TRUE(s.ok()) << s.message();
+
+    SearchQuery q;
+    q.topk_ = 8;
+    q.filter_ = col + " = 25";
+    q.output_fields_ = std::vector<std::string>{"value", col};
+    auto res = collection_->query(q);
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    ASSERT_EQ(res->size(), 1u);
+    EXPECT_EQ((*res)[0]->pk(), "pk_15");
+    EXPECT_EQ((*res)[0]->get<int32_t>(col), 25);
+
+    ASSERT_TRUE(collection_->close().ok());
+    collection_.reset();
+  }
+
+  // Verify non-Zvec and overflow filenames are ignored, while UINT32_MAX - 1
+  // and UINT32_MAX boundaries refuse cleanly without wrapping around to 0.
+  const std::string seg0_dir = FileHelper::MakeSegmentPath(path_, 0);
+  const std::string ignored_non_zvec = seg0_dir + "/notes.4294967295.txt";
+  const std::string ignored_overflow =
+      seg0_dir + "/scalar.index.4294967296.rocksdb";
+  {
+    std::ofstream out(ignored_non_zvec);
+    out << "ignore";
+  }
+  ASSERT_TRUE(FileHelper::CreateDirectory(ignored_overflow));
+  {
+    auto opened = Collection::Open(path_, CollectionOptions{false, false});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    collection_ = opened.value();
+    auto ok_field = std::make_shared<FieldSchema>("after_ignored",
+                                                  DataType::INT32, true);
+    ASSERT_TRUE(collection_->add_column(ok_field, "value", {1}).ok());
+    ASSERT_TRUE(collection_->close().ok());
+    collection_.reset();
+  }
+  FileHelper::RemoveFile(ignored_non_zvec);
+  FileHelper::RemoveDirectory(ignored_overflow);
+
+  // Boundary 1: UINT32_MAX - 1 on disk. Indexed add_column needs 2 IDs
+  // (parquet gets UINT32_MAX, invert index exhausts without wrapping to 0).
+  const std::string near_max_dir =
+      seg0_dir + "/scalar.index.4294967294.rocksdb";
+  ASSERT_TRUE(FileHelper::CreateDirectory(near_max_dir));
+  {
+    auto opened = Collection::Open(path_, CollectionOptions{false, false});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    collection_ = opened.value();
+    auto exhaust_field = std::make_shared<FieldSchema>(
+        "near_max_idx", DataType::INT32, true,
+        std::make_shared<InvertIndexParams>(true));
+    auto s = collection_->add_column(exhaust_field, "value", {1});
+    EXPECT_EQ(s.code(), StatusCode::INTERNAL_ERROR) << s.message();
+    // Must not have clobbered block 0 or corrupted existing rows.
+    auto rows = collection_->fetch({"pk_0", "pk_31"});
+    ASSERT_TRUE(rows.has_value()) << rows.error().message();
+    EXPECT_EQ(rows->at("pk_0")->get<int32_t>("value"), 0);
+    EXPECT_EQ(rows->at("pk_31")->get<int32_t>("value"), 31);
+    ASSERT_TRUE(collection_->close().ok());
+    collection_.reset();
+  }
+  FileHelper::RemoveDirectory(near_max_dir);
+
+  // Boundary 2: UINT32_MAX on disk. Open still succeeds so committed data stays
+  // readable, and the very first block ID allocation fails cleanly.
+  const std::string max_dir = seg0_dir + "/scalar.index.4294967295.rocksdb";
+  ASSERT_TRUE(FileHelper::CreateDirectory(max_dir));
+  {
+    auto opened = Collection::Open(path_, CollectionOptions{false, false});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message();
+    collection_ = opened.value();
+    auto rows = collection_->fetch({"pk_0", "pk_31"});
+    ASSERT_TRUE(rows.has_value()) << rows.error().message();
+    EXPECT_EQ(rows->at("pk_0")->get<int32_t>("value"), 0);
+    auto fail_field =
+        std::make_shared<FieldSchema>("at_max_col", DataType::INT32, true);
+    auto s = collection_->add_column(fail_field, "value", {1});
+    EXPECT_EQ(s.code(), StatusCode::INTERNAL_ERROR) << s.message();
+    ASSERT_TRUE(collection_->close().ok());
+    collection_.reset();
+  }
+  FileHelper::RemoveDirectory(max_dir);
+}
+
 INSTANTIATE_TEST_SUITE_P(Buffered, ParquetReadBudgetTest,
                          testing::Values(false));
 

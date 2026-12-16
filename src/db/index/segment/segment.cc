@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <memory>
@@ -415,6 +416,7 @@ class SegmentImpl : public Segment,
   Result<uint64_t> get_global_doc_id(uint32_t segment_doc_id) const;
 
   BlockID allocate_block_id();
+  Result<BlockID> try_allocate_block_id();
 
   bool validate(const std::vector<std::string> &columns) const;
 
@@ -543,7 +545,7 @@ class SegmentImpl : public Segment,
   PersistBlockMetasArray persist_block_metas_;
 
   std::atomic<uint64_t> doc_id_allocator_{0};
-  std::atomic<BlockID> block_id_allocator_{0};
+  std::atomic<uint64_t> block_id_allocator_{0};
 
   // WAL
   WalFilePtr wal_file_{nullptr};
@@ -660,26 +662,111 @@ Status SegmentImpl::Open(const SegmentOptions &options) {
         "No writing block found when in writing mode.");
   }
 
+  BlockID max_block_id{0};
   if (writing_block.has_value()) {
     // init doc_id_allocator and block_id_allocator
     doc_id_allocator_ = writing_block.value().min_doc_id();
-    BlockID max_block_id{writing_block.value().id()};
+    max_block_id = writing_block.value().id();
     for (auto &block : segment_meta_->persisted_blocks()) {
       max_block_id = std::max(max_block_id, block.id());
     }
-    block_id_allocator_ = max_block_id + 1;
-
-    // recover writing block
-    s = recover();
-    CHECK_RETURN_STATUS(s);
   } else {
-    // Update block_id_allocator_
-    BlockID max_block_id{0};
     auto &persist_blocks = segment_meta_->persisted_blocks();
     for (const auto &block : persist_blocks) {
       max_block_id = std::max(max_block_id, block.id());
     }
-    block_id_allocator_.store(max_block_id + 1);
+  }
+
+  // Advance block_id_allocator_ past any legal Zvec block artifacts left on disk
+  // by an interrupted prepare before manifest commit. Scan unconditionally
+  // because persisted segments are opened with read_only_=true even when the
+  // owning Collection is writable and will later execute DDL on them.
+  {
+    auto parse_u32 = [](std::string_view digits, BlockID *out) -> bool {
+      if (digits.empty()) return false;
+      uint64_t val = 0;
+      for (char ch : digits) {
+        if (ch < '0' || ch > '9') return false;
+        val = val * 10 + static_cast<uint64_t>(ch - '0');
+        if (val > std::numeric_limits<BlockID>::max()) return false;
+      }
+      *out = static_cast<BlockID>(val);
+      return true;
+    };
+    auto starts_with = [](std::string_view s, std::string_view prefix) {
+      return s.size() >= prefix.size() &&
+             s.substr(0, prefix.size()) == prefix;
+    };
+    auto ends_with = [](std::string_view s, std::string_view suffix) {
+      return s.size() >= suffix.size() &&
+             s.substr(s.size() - suffix.size()) == suffix;
+    };
+    auto parse_zvec_block_id = [&](std::string_view name,
+                                   BlockID *out) -> bool {
+      if (ends_with(name, ".wal")) {
+        return parse_u32(name.substr(0, name.size() - 4), out);
+      }
+      if (starts_with(name, "scalar.index.") && ends_with(name, ".rocksdb")) {
+        return parse_u32(name.substr(13, name.size() - 13 - 8), out);
+      }
+      if (starts_with(name, "scalar.") && ends_with(name, ".ipc")) {
+        return parse_u32(name.substr(7, name.size() - 7 - 4), out);
+      }
+      if (starts_with(name, "scalar.") && ends_with(name, ".parquet")) {
+        return parse_u32(name.substr(7, name.size() - 7 - 8), out);
+      }
+      if (starts_with(name, "fts.") && ends_with(name, ".rocksdb")) {
+        return parse_u32(name.substr(4, name.size() - 4 - 8), out);
+      }
+      if (ends_with(name, ".proxima")) {
+        const std::string_view stem = name.substr(0, name.size() - 8);
+        const size_t qpos = stem.rfind(".qindex.");
+        const size_t ipos = stem.rfind(".index.");
+        size_t id_start = std::string_view::npos;
+        if (qpos != std::string_view::npos && qpos > 0 &&
+            (ipos == std::string_view::npos || qpos > ipos)) {
+          id_start = qpos + 8;
+        } else if (ipos != std::string_view::npos && ipos > 0) {
+          id_start = ipos + 7;
+        }
+        if (id_start != std::string_view::npos && id_start < stem.size()) {
+          return parse_u32(stem.substr(id_start), out);
+        }
+      }
+      return false;
+    };
+
+    const std::string seg_dir = FileHelper::MakeSegmentPath(path_, id());
+    if (FileHelper::DirectoryExists(seg_dir)) {
+      std::error_code ec;
+      std::filesystem::directory_iterator it(seg_dir, ec);
+      if (ec) {
+        LOG_ERROR("Failed to enumerate segment directory %s: %s",
+                  seg_dir.c_str(), ec.message().c_str());
+        return Status::InternalError("Failed to enumerate segment directory: ",
+                                     ec.message());
+      }
+      for (std::filesystem::directory_iterator end; it != end;
+           it.increment(ec)) {
+        if (ec) {
+          LOG_ERROR("Failed to iterate segment directory %s: %s",
+                    seg_dir.c_str(), ec.message().c_str());
+          return Status::InternalError("Failed to iterate segment directory: ",
+                                       ec.message());
+        }
+        BlockID disk_id = 0;
+        if (parse_zvec_block_id(it->path().filename().string(), &disk_id)) {
+          max_block_id = std::max(max_block_id, disk_id);
+        }
+      }
+    }
+  }
+  block_id_allocator_.store(static_cast<uint64_t>(max_block_id) + 1ULL);
+
+  if (writing_block.has_value()) {
+    // recover writing block
+    s = recover();
+    CHECK_RETURN_STATUS(s);
   }
 
   fresh_persist_block_offset();
@@ -4432,7 +4519,11 @@ Status SegmentImpl::prepare_buffered_column_change(
   };
 
   if (want_new_col_index) {
-    const BlockID new_block_id = allocate_block_id();
+    auto block_id_res = try_allocate_block_id();
+    if (!block_id_res.has_value()) {
+      return block_id_res.error();
+    }
+    const BlockID new_block_id = block_id_res.value();
     const std::string new_invert_index_path =
         FileHelper::MakeInvertIndexPath(path_, id(), new_block_id);
     if (invert_indexers_) {
@@ -4492,7 +4583,11 @@ Status SegmentImpl::prepare_buffered_column_change(
     pending.replace_indexer = true;
 
     if (!remaining_names.empty()) {
-      const BlockID new_block_id = allocate_block_id();
+      auto block_id_res = try_allocate_block_id();
+      if (!block_id_res.has_value()) {
+        return block_id_res.error();
+      }
+      const BlockID new_block_id = block_id_res.value();
       const std::string new_invert_index_path =
           FileHelper::MakeInvertIndexPath(path_, id(), new_block_id);
       const bool existed = FileHelper::DirectoryExists(new_invert_index_path);
@@ -4675,7 +4770,14 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
   auto pending = std::make_shared<PendingColumn>();
   status = WriteColumnInBlocks(
       column_schema->name(), new_column, filter_column_blocks, path_,
-      segment_meta_->id(), [this]() { return allocate_block_id(); },
+      segment_meta_->id(),
+      [this]() -> arrow::Result<BlockID> {
+        auto id_res = try_allocate_block_id();
+        if (!id_res.has_value()) {
+          return arrow::Status::CapacityError(id_res.error().message());
+        }
+        return id_res.value();
+      },
       !options_.enable_mmap_, &new_blocks);
   if (!options_.enable_mmap_) {
     for (const auto &block : new_blocks) {
@@ -4860,7 +4962,14 @@ Status SegmentImpl::alter_column(const std::string &column_name,
   auto pending = std::make_shared<PendingColumn>();
   auto status = WriteColumnInBlocks(
       new_column_name, new_column, filter_column_blocks, path_,
-      segment_meta_->id(), [this]() { return allocate_block_id(); },
+      segment_meta_->id(),
+      [this]() -> arrow::Result<BlockID> {
+        auto id_res = try_allocate_block_id();
+        if (!id_res.has_value()) {
+          return arrow::Status::CapacityError(id_res.error().message());
+        }
+        return id_res.value();
+      },
       !options_.enable_mmap_, &new_blocks);
   if (!options_.enable_mmap_) {
     for (const auto &block : new_blocks) {
@@ -6189,8 +6298,27 @@ Status SegmentImpl::update_version(uint32_t delete_snapshot_path_suffix) {
   return Status::OK();
 }
 
+Result<BlockID> SegmentImpl::try_allocate_block_id() {
+  uint64_t next = block_id_allocator_.load(std::memory_order_relaxed);
+  while (true) {
+    if (next > std::numeric_limits<BlockID>::max()) {
+      LOG_ERROR("Segment %u block ID space exhausted", id());
+      return tl::make_unexpected(
+          Status::InternalError("Segment block ID exhausted"));
+    }
+    if (block_id_allocator_.compare_exchange_weak(next, next + 1,
+                                                  std::memory_order_relaxed)) {
+      return static_cast<BlockID>(next);
+    }
+  }
+}
+
 BlockID SegmentImpl::allocate_block_id() {
-  return block_id_allocator_.fetch_add(1);
+  auto res = try_allocate_block_id();
+  if (!res.has_value()) {
+    throw std::overflow_error(res.error().message());
+  }
+  return res.value();
 }
 
 Status SegmentImpl::get_global_doc_ids(std::vector<int64_t> &doc_ids) const {
