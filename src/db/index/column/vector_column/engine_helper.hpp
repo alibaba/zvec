@@ -13,6 +13,8 @@
 // limitations under the License.
 #pragma once
 
+#include <algorithm>
+#include <limits>
 #include <memory>
 #include <zvec/ailego/pattern/expected.hpp>
 #include <zvec/core/interface/index.h>
@@ -29,53 +31,6 @@
 namespace zvec {
 // TODO: rename file extension
 class ProximaEngineHelper {
-  // Cosine Flat stores FP32 coordinates followed by a norm. Cosine training
-  // and graph distances are invariant to that norm, so expose only the
-  // coordinates without copying the dataset. Keep iteration and block access
-  // delegated to the source to preserve its stride, errors and pin lifetimes.
-  class CosineCoordinateProvider final : public core::IndexProvider {
-   public:
-    explicit CosineCoordinateProvider(core::IndexProvider::Pointer source)
-        : source_(std::move(source)) {}
-
-    size_t count() const override {
-      return source_->count();
-    }
-    size_t dimension() const override {
-      return source_->dimension();
-    }
-    core::IndexMeta::DataType data_type() const override {
-      return source_->data_type();
-    }
-    size_t element_size() const override {
-      return dimension() * sizeof(float);
-    }
-    bool multipass() const override {
-      return source_->multipass();
-    }
-    Iterator::Pointer create_iterator() override {
-      return source_->create_iterator();
-    }
-    const void *get_vector(uint64_t key) const override {
-      return source_->get_vector(key);
-    }
-    int get_vector(uint64_t key,
-                   core::IndexStorage::MemoryBlock &block) const override {
-      return source_->get_vector(key, block);
-    }
-    int get_vectors(
-        const uint64_t *keys, uint32_t count,
-        std::vector<core::IndexStorage::MemoryBlock> &blocks) const override {
-      return source_->get_vectors(keys, count, blocks);
-    }
-    const std::string &owner_class() const override {
-      return source_->owner_class();
-    }
-
-   private:
-    core::IndexProvider::Pointer source_;
-  };
-
  public:
   static Result<vector_column_params::VectorDataBuffer>
   move_from_engine_vector_buffer(
@@ -149,7 +104,8 @@ class ProximaEngineHelper {
       const core_interface::VectorData &vector_data,
       const QueryParams::Ptr &query_params, uint32_t topk,
       const IndexFilter *filter, const VectorColumnIndexer *reference_indexer,
-      int64_t *output_ids, float *output_scores) {
+      int64_t *output_ids, float *output_scores,
+      bool preserve_refine_order = false) {
     auto *index = indexer.index.get();
     if (!index) return Status::InvalidArgument("Index not opened");
     auto search = [&](auto engine_query_param) -> Status {
@@ -178,8 +134,25 @@ class ProximaEngineHelper {
       // search.
       const core_interface::BaseIndexQueryParam::Pointer params(
           core_interface::BaseIndexQueryParam::Pointer{}, &engine_query_param);
-      if (index->search_internal_ids(vector_data, params, output_ids,
-                                     output_scores) != 0) {
+      if (reference_indexer && preserve_refine_order) {
+        // Public Query must retain the general refiner's selection at tied
+        // cutoffs. Sorting the compact results cannot recover an omitted ID.
+        core_interface::SearchResult result;
+        if (index->search(vector_data, params, &result) != 0) {
+          return Status::InternalError("Failed to search vector");
+        }
+        const size_t count = std::min<size_t>(topk, result.doc_list_.size());
+        for (size_t i = 0; i < count; ++i) {
+          output_ids[i] = static_cast<int64_t>(result.doc_list_[i].key());
+          if (output_scores) output_scores[i] = result.doc_list_[i].score();
+        }
+        std::fill(output_ids + count, output_ids + topk, int64_t{-1});
+        if (output_scores) {
+          std::fill(output_scores + count, output_scores + topk,
+                    std::numeric_limits<float>::quiet_NaN());
+        }
+      } else if (index->search_internal_ids(vector_data, params, output_ids,
+                                            output_scores) != 0) {
         return Status::InternalError("Failed to search vector");
       }
       return Status::OK();
@@ -578,15 +551,7 @@ class ProximaEngineHelper {
         quantize_type.has_value()) {
       auto quantizer =
           core_interface::QuantizerParam::Create(quantize_type.value());
-      if (auto rabitq =
-              std::dynamic_pointer_cast<core_interface::RabitqQuantizerParam>(
-                  quantizer)) {
-        const auto &settings = db_index_params->quantizer_param();
-        rabitq->total_bits = settings.total_bits();
-        rabitq->num_clusters = settings.num_clusters();
-        rabitq->sample_count = settings.sample_count();
-        rabitq->niters = settings.n_iters();
-      } else if (quantize_type.value() == core_interface::QuantizerType::kPQ) {
+      if (quantize_type.value() == core_interface::QuantizerType::kPQ) {
         auto pq = std::static_pointer_cast<core_interface::PqQuantizerParam>(
             quantizer);
         const auto &params = db_index_params->quantizer_param();
@@ -660,26 +625,6 @@ class ProximaEngineHelper {
             db_index_params->ef_construction());
         index_param_builder->with_use_contiguous_memory(
             db_index_params->use_contiguous_memory());
-        if (db_index_params->raw_vector_provider()) {
-          auto provider = db_index_params->raw_vector_provider();
-          if (db_index_params->quantize_type() == QuantizeType::RABITQ &&
-              db_index_params->metric_type() == MetricType::COSINE &&
-              provider->data_type() == core::IndexMeta::DT_FP32 &&
-              provider->dimension() == field_schema.dimension() &&
-              provider->element_size() ==
-                  (provider->dimension() + 1) * sizeof(float)) {
-            provider = std::make_shared<CosineCoordinateProvider>(provider);
-          }
-          core::IndexMeta meta(core::IndexMeta::DT_FP32,
-                               field_schema.dimension());
-          meta.set_metric(
-              core_interface::Index::get_metric_name(
-                  convert_to_engine_metric_type(db_index_params->metric_type())
-                      .value(),
-                  false),
-              0, ailego::Params{});
-          index_param_builder->with_provider(std::move(provider), meta);
-        }
 
         return index_param_builder->build();
       }
@@ -725,6 +670,7 @@ class ProximaEngineHelper {
         index_param_builder->with_n_list(db_index_params->n_list());
         index_param_builder->with_n_iters(db_index_params->n_iters());
         index_param_builder->with_use_soar(db_index_params->use_soar());
+
         return index_param_builder->build();
       }
 

@@ -1214,6 +1214,27 @@ size_t zvec_collection_options_get_max_buffer_size(
   return ptr->max_buffer_size_;
 }
 
+zvec_error_code_t zvec_collection_options_set_wal_sync_interval_ms(
+    zvec_collection_options_t *options, uint32_t interval_ms) {
+  if (!options) {
+    SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT,
+                   "Collection options pointer is null");
+    return ZVEC_ERROR_INVALID_ARGUMENT;
+  }
+  auto *ptr = reinterpret_cast<zvec::CollectionOptions *>(options);
+  ptr->wal_sync_interval_ms_ = interval_ms;
+  return ZVEC_OK;
+}
+
+uint32_t zvec_collection_options_get_wal_sync_interval_ms(
+    const zvec_collection_options_t *options) {
+  if (!options) {
+    return zvec::DEFAULT_WAL_SYNC_INTERVAL_MS;
+  }
+  auto *ptr = reinterpret_cast<const zvec::CollectionOptions *>(options);
+  return ptr->wal_sync_interval_ms_;
+}
+
 zvec_error_code_t zvec_collection_options_set_read_only(
     zvec_collection_options_t *options, bool read_only) {
   if (!options) {
@@ -1336,9 +1357,6 @@ zvec_index_params_t *zvec_index_params_create(zvec_index_type_t index_type) {
           break;
         case ZVEC_INDEX_TYPE_HNSW:
           cpp_params = new zvec::HnswIndexParams(zvec::MetricType::L2);
-          break;
-        case ZVEC_INDEX_TYPE_HNSW_RABITQ:
-          cpp_params = new zvec::HnswRabitqIndexParams(zvec::MetricType::L2);
           break;
         case ZVEC_INDEX_TYPE_IVF:
           cpp_params = new zvec::IVFIndexParams(zvec::MetricType::L2);
@@ -1886,102 +1904,52 @@ zvec_error_code_t zvec_index_params_get_ivf_params(const zvec_index_params_t *pa
   return ZVEC_OK;
 }
 
-// Shared Turbo RaBitQ settings for HNSW, IVF and DiskANN.
-zvec_error_code_t zvec_index_params_set_rabitq_quantizer_params(
-    zvec_index_params_t *params, int total_bits, int num_clusters,
-    int sample_count, int n_iters) {
-  auto *p = dynamic_cast<zvec::VectorIndexParams *>(
-      reinterpret_cast<zvec::IndexParams *>(params));
-  if (!p || (p->type() != zvec::IndexType::HNSW &&
-             p->type() != zvec::IndexType::IVF &&
-             p->type() != zvec::IndexType::DISKANN) ||
-      p->quantize_type() != zvec::QuantizeType::RABITQ ||
-      total_bits < 1 || total_bits > 9 ||
-      !zvec::core_interface::IsValidRabitqClusterCount(num_clusters) ||
-      sample_count < 0 || n_iters <= 0) {
-    SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT,
-                   "Expected HNSW/IVF/DISKANN with RABITQ, total_bits in [1, 9], "
-                   "num_clusters in [1, 65536], positive n_iters, nonnegative sample_count");
-    return ZVEC_ERROR_INVALID_ARGUMENT;
-  }
-  p->set_quantizer_param(zvec::QuantizerParam::ForRabitq(
-      p->enable_rotate(), total_bits, num_clusters, sample_count, n_iters));
-  return ZVEC_OK;
-}
-
-zvec_error_code_t zvec_index_params_get_rabitq_quantizer_params(
-    const zvec_index_params_t *params, int *total_bits, int *num_clusters,
-    int *sample_count, int *n_iters) {
-  const auto *p = dynamic_cast<const zvec::VectorIndexParams *>(
-      reinterpret_cast<const zvec::IndexParams *>(params));
-  if (!p || (p->type() != zvec::IndexType::HNSW &&
-             p->type() != zvec::IndexType::IVF &&
-             p->type() != zvec::IndexType::DISKANN) ||
-      p->quantize_type() != zvec::QuantizeType::RABITQ) {
-    SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT, "Expected HNSW/IVF/DISKANN with RABITQ");
-    return ZVEC_ERROR_INVALID_ARGUMENT;
-  }
-  const auto &q = p->quantizer_param();
-  if (total_bits) *total_bits = q.total_bits();
-  if (sample_count) *sample_count = q.sample_count();
-  if (num_clusters) *num_clusters = q.num_clusters();
-  if (n_iters) *n_iters = q.n_iters();
-  return ZVEC_OK;
-}
-
 zvec_error_code_t zvec_index_params_set_ivf_rabitq_params(
     zvec_index_params_t *params, int nlist, int total_bits, int sample_count) {
-  if (!params || nlist <= 0 || total_bits < 0 || total_bits > 9 ||
-      sample_count < 0) {
+  if (!params) {
     SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT,
-                   "RaBitQ requires non-null params, nlist > 0, total_bits in "
-                   "[0, 9] (0 only for IVF_RABITQ), and sample_count >= 0");
+                   "Invalid params or not IVF_RABITQ index type");
     return ZVEC_ERROR_INVALID_ARGUMENT;
   }
   auto *cpp_params = reinterpret_cast<zvec::IndexParams *>(params);
-  if (auto *legacy = dynamic_cast<zvec::IvfRabitqIndexParams *>(cpp_params)) {
-    legacy->set_nlist(nlist);
-    legacy->set_total_bits(total_bits);
-    legacy->set_sample_count(sample_count);
-    return ZVEC_OK;
+  auto *ivf_rabitq_params =
+      dynamic_cast<zvec::IvfRabitqIndexParams *>(cpp_params);
+  if (!ivf_rabitq_params) {
+    SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT,
+                   "Invalid params or not IVF_RABITQ index type");
+    return ZVEC_ERROR_INVALID_ARGUMENT;
   }
-  auto *ivf = dynamic_cast<zvec::IVFIndexParams *>(cpp_params);
-  if (ivf && ivf->quantize_type() == zvec::QuantizeType::RABITQ && total_bits > 0) {
-    ivf->set_n_list(nlist);
-    auto q = ivf->quantizer_param();
-    q.set_total_bits(total_bits);
-    q.set_sample_count(sample_count);
-    ivf->set_quantizer_param(q);
-    return ZVEC_OK;
-  }
-  SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT,
-                 "Expected IVF_RABITQ or IVF with RABITQ quantization");
-  return ZVEC_ERROR_INVALID_ARGUMENT;
+  ivf_rabitq_params->set_nlist(nlist);
+  ivf_rabitq_params->set_total_bits(total_bits);
+  ivf_rabitq_params->set_sample_count(sample_count);
+  return ZVEC_OK;
 }
 
 zvec_error_code_t zvec_index_params_get_ivf_rabitq_params(
     const zvec_index_params_t *params, int *out_nlist, int *out_total_bits,
     int *out_sample_count) {
-  auto *cpp_params = reinterpret_cast<const zvec::IndexParams *>(params);
-  int nlist, total_bits, sample_count;
-  if (auto *legacy =
-          dynamic_cast<const zvec::IvfRabitqIndexParams *>(cpp_params)) {
-    nlist = legacy->nlist();
-    total_bits = legacy->total_bits();
-    sample_count = legacy->sample_count();
-  } else if (auto *ivf = dynamic_cast<const zvec::IVFIndexParams *>(cpp_params);
-             ivf && ivf->quantize_type() == zvec::QuantizeType::RABITQ) {
-    nlist = ivf->n_list();
-    total_bits = ivf->quantizer_param().total_bits();
-    sample_count = ivf->quantizer_param().sample_count();
-  } else {
+  if (!params) {
     SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT,
-                   "Expected IVF_RABITQ or IVF with RABITQ quantization");
+                   "Invalid params or not IVF_RABITQ index type");
     return ZVEC_ERROR_INVALID_ARGUMENT;
   }
-  if (out_nlist) *out_nlist = nlist;
-  if (out_total_bits) *out_total_bits = total_bits;
-  if (out_sample_count) *out_sample_count = sample_count;
+  auto *cpp_params = reinterpret_cast<const zvec::IndexParams *>(params);
+  auto *ivf_rabitq_params =
+      dynamic_cast<const zvec::IvfRabitqIndexParams *>(cpp_params);
+  if (!ivf_rabitq_params) {
+    SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT,
+                   "Invalid params or not IVF_RABITQ index type");
+    return ZVEC_ERROR_INVALID_ARGUMENT;
+  }
+  if (out_nlist) {
+    *out_nlist = ivf_rabitq_params->nlist();
+  }
+  if (out_total_bits) {
+    *out_total_bits = ivf_rabitq_params->total_bits();
+  }
+  if (out_sample_count) {
+    *out_sample_count = ivf_rabitq_params->sample_count();
+  }
   return ZVEC_OK;
 }
 
@@ -4852,9 +4820,7 @@ zvec_error_code_t zvec_collection_create_and_open(
       zvec::CollectionOptions collection_options;
       if (options) {
         auto *opts = reinterpret_cast<const zvec::CollectionOptions *>(options);
-        collection_options.enable_mmap_ = opts->enable_mmap_;
-        collection_options.max_buffer_size_ = opts->max_buffer_size_;
-        collection_options.read_only_ = opts->read_only_;
+        collection_options = *opts;
       }
 
       auto result = zvec::Collection::CreateAndOpen(path, *schema_ptr,
@@ -4881,9 +4847,7 @@ zvec_error_code_t zvec_collection_open(const char *path,
       "Exception occurred", zvec::CollectionOptions collection_options;
       if (options) {
         auto *opts = reinterpret_cast<const zvec::CollectionOptions *>(options);
-        collection_options.enable_mmap_ = opts->enable_mmap_;
-        collection_options.max_buffer_size_ = opts->max_buffer_size_;
-        collection_options.read_only_ = opts->read_only_;
+        collection_options = *opts;
       }
 
       auto result = zvec::Collection::Open(path, collection_options);
@@ -4936,6 +4900,19 @@ zvec_error_code_t zvec_collection_flush(zvec_collection_t *collection) {
       zvec::Status status = coll->flush();
 
       return handle_status(status);)
+}
+
+zvec_error_code_t zvec_collection_sync_wal(zvec_collection_t *collection) {
+  if (!collection) {
+    SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT,
+                   "Invalid argument: collection cannot be null");
+    return ZVEC_ERROR_INVALID_ARGUMENT;
+  }
+  ZVEC_TRY_RETURN_ERROR(
+      "Exception in zvec_collection_sync_wal",
+      auto &coll =
+          *reinterpret_cast<std::shared_ptr<zvec::Collection> *>(collection);
+      return handle_status(coll->sync_wal());)
 }
 
 zvec_error_code_t zvec_collection_get_schema(const zvec_collection_t *collection,
@@ -5663,6 +5640,29 @@ zvec_error_code_t zvec_vector_query_set_query_vector(zvec_vector_query_t *query,
   return ZVEC_OK;
 }
 
+zvec_error_code_t zvec_vector_query_set_sparse_vector(
+    zvec_vector_query_t *query, const uint32_t *indices, const float *values,
+    size_t count) {
+  if (!query || (!indices && count > 0) || (!values && count > 0)) {
+    SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT,
+                   "Vector query, indices or values pointer is null");
+    return ZVEC_ERROR_INVALID_ARGUMENT;
+  }
+  auto *ptr = reinterpret_cast<zvec::SearchQuery *>(query);
+  // Copies into VectorClause (see zvec_vector_query_set_query_vector); an
+  // empty sparse vector (count == 0) clears whatever was set before.
+  if (count == 0) {
+    ptr->target_.set_sparse_vector(std::string(), std::string());
+    return ZVEC_OK;
+  }
+  ptr->target_.set_sparse_vector(
+      std::string(reinterpret_cast<const char *>(indices),
+                  count * sizeof(uint32_t)),
+      std::string(reinterpret_cast<const char *>(values),
+                  count * sizeof(float)));
+  return ZVEC_OK;
+}
+
 zvec_error_code_t zvec_vector_query_set_filter(zvec_vector_query_t *query,
                                            const char *filter) {
   if (!query) {
@@ -6186,6 +6186,29 @@ zvec_error_code_t zvec_group_by_vector_query_set_query_vector(
   auto *ptr = reinterpret_cast<zvec::GroupByVectorQuery *>(query);
   // Copies into VectorClause — see comment on zvec_vector_query_set_query_vector.
   ptr->target_.set_vector(std::string(static_cast<const char *>(data), size));
+  return ZVEC_OK;
+}
+
+zvec_error_code_t zvec_group_by_vector_query_set_sparse_vector(
+    zvec_group_by_vector_query_t *query, const uint32_t *indices,
+    const float *values, size_t count) {
+  if (!query || (!indices && count > 0) || (!values && count > 0)) {
+    SET_LAST_ERROR(ZVEC_ERROR_INVALID_ARGUMENT,
+                   "GroupByVectorQuery, indices or values pointer is null");
+    return ZVEC_ERROR_INVALID_ARGUMENT;
+  }
+  auto *ptr = reinterpret_cast<zvec::GroupByVectorQuery *>(query);
+  // Copies into VectorClause (see zvec_vector_query_set_sparse_vector); an
+  // empty sparse vector (count == 0) clears whatever was set before.
+  if (count == 0) {
+    ptr->target_.set_sparse_vector(std::string(), std::string());
+    return ZVEC_OK;
+  }
+  ptr->target_.set_sparse_vector(
+      std::string(reinterpret_cast<const char *>(indices),
+                  count * sizeof(uint32_t)),
+      std::string(reinterpret_cast<const char *>(values),
+                  count * sizeof(float)));
   return ZVEC_OK;
 }
 

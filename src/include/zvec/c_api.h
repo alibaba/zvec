@@ -990,24 +990,6 @@ ZVEC_EXPORT zvec_quantize_type_t ZVEC_CALL
 zvec_index_params_get_quantize_type(const zvec_index_params_t *params);
 
 /**
- * Configure Turbo RaBitQ for an ordinary HNSW, IVF or DiskANN index whose
- * quantize type is RABITQ. total_bits: 1..9; num_clusters: 1..65536; n_iters:
- * positive; sample_count: nonnegative (0 uses all training vectors). This does
- * not change IVF n_list/n_iters. Invalid inputs leave the parameters unchanged.
- */
-ZVEC_EXPORT zvec_error_code_t ZVEC_CALL
-zvec_index_params_set_rabitq_quantizer_params(zvec_index_params_t *params,
-                                              int total_bits, int num_clusters,
-                                              int sample_count, int n_iters);
-
-/** Get effective Turbo RaBitQ settings. Each output pointer may be NULL. */
-ZVEC_EXPORT zvec_error_code_t ZVEC_CALL
-zvec_index_params_get_rabitq_quantizer_params(const zvec_index_params_t *params,
-                                              int *total_bits,
-                                              int *num_clusters,
-                                              int *sample_count, int *n_iters);
-
-/**
  * @brief Set enable_rotate for quantizer (random rotation for INT8/INT4; OPQ
  * for PQ, quantize type)
  *
@@ -1195,11 +1177,9 @@ ZVEC_EXPORT zvec_error_code_t ZVEC_CALL zvec_index_params_get_ivf_params(
 
 /**
  * @brief Set IVF RaBitQ specific parameters
- * @param params IVF_RABITQ parameters, or IVF parameters with RABITQ
- * quantization
- * @param nlist Number of cluster centers (must be positive)
- * @param total_bits Total bits for RaBitQ quantization (1-9; IVF_RABITQ also
- * accepts 0 to select the default)
+ * @param params Index parameters (must be IVF_RABITQ type)
+ * @param nlist Number of cluster centers
+ * @param total_bits Total bits for RaBitQ (1-9; 0 selects the default)
  * @param sample_count Sample count for training, 0 means use all vectors
  * @return ZVEC_OK on success, error code on failure
  */
@@ -1208,8 +1188,7 @@ ZVEC_EXPORT zvec_error_code_t ZVEC_CALL zvec_index_params_set_ivf_rabitq_params(
 
 /**
  * @brief Get IVF RaBitQ parameters (all at once)
- * @param params IVF_RABITQ parameters, or IVF parameters with RABITQ
- * quantization
+ * @param params Index parameters (must be IVF_RABITQ type)
  * @param out_nlist Output parameter for nlist
  * @param out_total_bits Output parameter for total_bits
  * @param out_sample_count Output parameter for sample_count
@@ -1246,7 +1225,7 @@ ZVEC_EXPORT zvec_error_code_t ZVEC_CALL zvec_index_params_set_invert_params(
  * @param tokenizer_name Tokenizer pipeline name (NULL keeps current value).
  * Supported values are "standard", "ngram", "jieba", and "whitespace".
  * @param filters Token filter names (NULL keeps current value). Supported
- * values are "lowercase", "ascii_folding", and "stemmer".
+ * values are "code", "lowercase", "ascii_folding", and "stemmer".
  * @param extra_params Additional tokenizer/filter parameters (NULL keeps
  * current value). Must be empty or a JSON object string. Supported keys by
  * tokenizer/filter:
@@ -2116,6 +2095,23 @@ ZVEC_EXPORT zvec_error_code_t ZVEC_CALL zvec_vector_query_set_query_vector(
     zvec_vector_query_t *query, const void *data, size_t size);
 
 /**
+ * @brief Set sparse vector indices and values
+ *
+ * Both arrays are copied, so `indices` and `values` may be released as soon as
+ * this call returns. Only ZVEC_DATA_TYPE_SPARSE_VECTOR_FP32 fields are
+ * supported. Passing `count == 0` clears a previously set sparse vector.
+ *
+ * @param query Vector query pointer
+ * @param indices Array of uint32_t indices
+ * @param values Array of float values
+ * @param count Number of sparse vector entries
+ * @return zvec_error_code_t Error code
+ */
+ZVEC_EXPORT zvec_error_code_t ZVEC_CALL zvec_vector_query_set_sparse_vector(
+    zvec_vector_query_t *query, const uint32_t *indices, const float *values,
+    size_t count);
+
+/**
  * @brief Set filter expression
  * @param query Vector query pointer
  * @param filter Filter expression string
@@ -2435,6 +2431,24 @@ ZVEC_EXPORT uint32_t ZVEC_CALL zvec_group_by_vector_query_get_topk_per_group(
 ZVEC_EXPORT zvec_error_code_t ZVEC_CALL
 zvec_group_by_vector_query_set_query_vector(zvec_group_by_vector_query_t *query,
                                             const void *data, size_t size);
+
+/**
+ * @brief Set sparse vector indices and values
+ *
+ * Both arrays are copied, so `indices` and `values` may be released as soon as
+ * this call returns. Only ZVEC_DATA_TYPE_SPARSE_VECTOR_FP32 fields are
+ * supported. Passing `count == 0` clears a previously set sparse vector.
+ *
+ * @param query Group by vector query pointer
+ * @param indices Array of uint32_t indices
+ * @param values Array of float values
+ * @param count Number of sparse vector entries
+ * @return zvec_error_code_t Error code
+ */
+ZVEC_EXPORT zvec_error_code_t ZVEC_CALL
+zvec_group_by_vector_query_set_sparse_vector(
+    zvec_group_by_vector_query_t *query, const uint32_t *indices,
+    const float *values, size_t count);
 
 /**
  * @brief Set filter expression
@@ -2935,6 +2949,16 @@ zvec_collection_options_set_max_buffer_size(zvec_collection_options_t *options,
  * @return size_t Maximum buffer size in bytes
  */
 ZVEC_EXPORT size_t ZVEC_CALL zvec_collection_options_get_max_buffer_size(
+    const zvec_collection_options_t *options);
+
+/** Set the periodic WAL sync interval in milliseconds (default 1000, zero
+ * disables it). */
+ZVEC_EXPORT zvec_error_code_t ZVEC_CALL
+zvec_collection_options_set_wal_sync_interval_ms(
+    zvec_collection_options_t *options, uint32_t interval_ms);
+
+/** Get the periodic WAL sync interval in milliseconds. */
+ZVEC_EXPORT uint32_t ZVEC_CALL zvec_collection_options_get_wal_sync_interval_ms(
     const zvec_collection_options_t *options);
 
 /**
@@ -3506,6 +3530,11 @@ zvec_collection_destroy(zvec_collection_t *collection);
  */
 ZVEC_EXPORT zvec_error_code_t ZVEC_CALL
 zvec_collection_flush(zvec_collection_t *collection);
+
+/** Sync pending records in the active WAL file without creating a checkpoint.
+ */
+ZVEC_EXPORT zvec_error_code_t ZVEC_CALL
+zvec_collection_sync_wal(zvec_collection_t *collection);
 
 /**
  * @brief Get collection schema

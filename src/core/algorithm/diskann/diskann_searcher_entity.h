@@ -74,6 +74,10 @@ class DiskAnnSearcherEntity : public DiskAnnEntity {
     return storage_;
   }
 
+  bool uses_buffer_pool() const noexcept {
+    return uses_buffer_pool_;
+  }
+
   SegmentPointer get_vector_segment() {
     return vector_segment_;
   }
@@ -100,11 +104,16 @@ class DiskAnnSearcherEntity : public DiskAnnEntity {
 
   IndexMeta meta_;
   bool legacy_pq_layout_{false};
+  bool uses_buffer_pool_{false};
 
   //! Shared so that clone() stays cheap for every search context.
   IndexStorage::MemoryBlock pq_codes_;
   IndexStorage::MemoryBlock key_buffer_;
   IndexStorage::MemoryBlock key_mapping_buffer_;
+  // Lossless compact forms, enabled only after validating every stored value.
+  bool sequential_keys_{false};
+  bool identity_mapping_{false};
+  diskann_key_t first_key_{0};
   std::vector<diskann_id_t> entrypoints_;
 };
 

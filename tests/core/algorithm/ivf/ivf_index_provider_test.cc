@@ -166,7 +166,8 @@ struct MappingProvider {
     load_status = entity->load(storage);
     if (load_status == 0) {
       provider = std::make_shared<IVFIndexProvider>(entity->meta(), entity,
-                                                    "MappingProviderTest");
+                                                    "MappingProviderTest",
+                                                    entity->uses_buffer_pool());
     }
   }
 

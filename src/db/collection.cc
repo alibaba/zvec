@@ -27,6 +27,7 @@
 #include <variant>
 #include <vector>
 #include <ailego/io/file_lock.h>
+#include <arrow/api.h>
 #include <zvec/ailego/io/file.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/pattern/expected.hpp>
@@ -92,6 +93,7 @@ class CollectionImpl : public Collection {
   Status destroy() override;
 
   Status flush() override;
+  Status sync_wal() override;
 
   Result<std::string> path() const override;
 
@@ -171,6 +173,10 @@ class CollectionImpl : public Collection {
 
   Result<DocPtrList> query_unsafe(const MultiQuery &query) const;
 
+  Result<InternalIdsQueryResult> query_internal_ids_unsafe(
+      const SearchQuery &query, bool return_scores,
+      bool preserve_refine_order = false) const;
+
   Result<InternalIdsQueryResult> query_internal_ids_fallback(
       const SearchQuery &query, bool return_scores) const;
 
@@ -234,7 +240,7 @@ class CollectionImpl : public Collection {
 
   std::vector<Segment::Ptr> get_all_persist_segments() const;
 
-  Segment::Ptr local_segment_by_doc_id(
+  Segment::Ptr find_segment_by_doc_id(
       uint64_t doc_id, const std::vector<Segment::Ptr> &segments) const;
 
   SegmentID allocate_segment_id() {
@@ -297,10 +303,7 @@ class CollectionImpl : public Collection {
 
   Status handle_insert(Doc &doc);
 
-  Status internal_fetch_by_doc(const Doc &doc, Doc::Ptr *doc_out);
-
  private:
-  // Helper functions for add/alter/drop column
   Status validate(const std::string &column, const FieldSchema::Ptr &schema,
                   const std::string &expression, const std::string &rename,
                   ColumnOp op);
@@ -327,6 +330,7 @@ class CollectionImpl : public Collection {
     // single-segment/block collections with identity document IDs.
     const VectorColumnIndexer *primary{nullptr};
     const VectorColumnIndexer *reference{nullptr};
+    MetricType metric_type{MetricType::L2};
   };
 
   // Prepared during open and immutable until close. Queries hold
@@ -478,12 +482,11 @@ Status CollectionImpl::close_locked() {
   if (closed_) {
     return Status::OK();
   }
-  closed_ = true;
-
   return close_unsafe();
 }
 
 Status CollectionImpl::close_unsafe() {
+  closed_ = true;
   Status result = Status::OK();
 
   // flush
@@ -541,6 +544,22 @@ Status CollectionImpl::flush() {
   CHECK_CLOSED_RETURN_STATUS(closed_, false);
 
   return flush_unsafe();
+}
+
+Status CollectionImpl::sync_wal() {
+  CHECK_COLLECTION_READONLY_RETURN_STATUS;
+  std::shared_lock schema_lock(schema_handle_mtx_);
+  CHECK_DESTROY_RETURN_STATUS(destroyed_, false);
+  CHECK_CLOSED_RETURN_STATUS(closed_, false);
+  Segment::Ptr segment;
+  {
+    std::shared_lock write_lock(write_mtx_);
+    segment = writing_segment_;
+  }
+  if (!segment) {
+    return Status::InternalError("Cannot sync WAL without a writing segment");
+  }
+  return segment->sync_wal();
 }
 
 Status CollectionImpl::flush_unsafe() {
@@ -1537,20 +1556,23 @@ Result<WriteResults> CollectionImpl::upsert(std::vector<Doc> &docs) {
   return write_impl(docs, WriteMode::UPSERT);
 }
 
-Status CollectionImpl::internal_fetch_by_doc(const Doc &doc,
-                                             Doc::Ptr *doc_out) {
-  // Called from handle_update(), i.e. under write_impl()'s write_mtx_.
-  auto segments = get_all_segments_unsafe();
+Status CollectionImpl::handle_upsert(Doc &doc) {
+  return writing_segment_->upsert(doc);
+}
+
+Status CollectionImpl::handle_update(Doc &doc) {
   uint64_t doc_id;
-  bool has = id_map_->has(doc.pk_ref(), &doc_id);
-  if (!has) {
-    return Status::NotFound("Document not found");
+  auto s = id_map_->get(doc.pk_ref(), &doc_id);
+  CHECK_RETURN_STATUS(s);
+  if (doc_id == INVALID_DOC_ID) {
+    return Status::NotFound("doc with id '", doc.pk_ref(), "' not found");
   }
   if (delete_store_->is_deleted(doc_id)) {
-    return Status::NotFound("Document already deleted");
+    return Status::NotFound("doc with id '", doc.pk_ref(),
+                            "' has been deleted");
   }
 
-  auto segment = local_segment_by_doc_id(doc_id, segments);
+  auto segment = find_segment_by_doc_id(doc_id, get_all_segments_unsafe());
   if (!segment) {
     LOG_WARN("doc_id: %zu segment not found", (size_t)doc_id);
     return Status::InternalError("Segment not found");
@@ -1561,21 +1583,8 @@ Status CollectionImpl::internal_fetch_by_doc(const Doc &doc,
     LOG_WARN("doc_id: %zu fetch doc failed", (size_t)doc_id);
     return Status::InternalError("Fetch doc failed");
   }
-  *doc_out = old_doc;
-  return Status::OK();
-}
-
-Status CollectionImpl::handle_upsert(Doc &doc) {
-  return writing_segment_->upsert(doc);
-}
-
-Status CollectionImpl::handle_update(Doc &doc) {
-  Doc::Ptr old_doc{nullptr};
-  auto s = internal_fetch_by_doc(doc, &old_doc);
-  CHECK_RETURN_STATUS(s);
-
   old_doc->merge(doc);
-  return writing_segment_->update(*old_doc);
+  return writing_segment_->update(*old_doc, doc_id);
 }
 
 Status CollectionImpl::handle_insert(Doc &doc) {
@@ -1648,7 +1657,8 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
   }
 
   auto seg_options =
-      SegmentOptions{false, options_.enable_mmap_, options_.max_buffer_size_};
+      SegmentOptions{false, options_.enable_mmap_, options_.max_buffer_size_,
+                     options_.wal_sync_interval_ms_};
   auto new_writing_segment = Segment::CreateAndOpen(
       path_, *new_schema, allocate_segment_id(), writing_min_doc_id, id_map_,
       delete_store_, version_manager_, seg_options);
@@ -1700,7 +1710,8 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
       path_, schema == nullptr ? *schema_ : *schema, allocate_segment_id(),
       writing_segment_->meta()->max_doc_id() + 1, id_map_, delete_store_,
       version_manager_,
-      SegmentOptions{false, options_.enable_mmap_, options_.max_buffer_size_});
+      SegmentOptions{false, options_.enable_mmap_, options_.max_buffer_size_,
+                     options_.wal_sync_interval_ms_});
   if (!new_segment) {
     return new_segment.error();
   }
@@ -1799,6 +1810,7 @@ void CollectionImpl::prepare_query_internal_ids() {
     const auto *index_params =
         dynamic_cast<const VectorIndexParams *>(field->index_params().get());
     QueryInternalIdsField resolved{field.get(), {}};
+    if (index_params) resolved.metric_type = index_params->metric_type();
     resolved.indexers.reserve(read_only_segments_.size());
     for (const auto &segment : read_only_segments_) {
       CombinedVectorColumnIndexer::Ptr indexer;
@@ -1864,7 +1876,12 @@ Result<InternalIdsQueryResult> CollectionImpl::query_internal_ids(
     return tl::make_unexpected(Status::InvalidArgument(
         "query_internal_ids does not support result-field materialization"));
   }
+  return query_internal_ids_unsafe(query, return_scores);
+}
 
+Result<InternalIdsQueryResult> CollectionImpl::query_internal_ids_unsafe(
+    const SearchQuery &query, bool return_scores,
+    bool preserve_refine_order) const {
   const auto &field_name = query.target_.field_name_;
   const auto field = query_internal_ids_fields_.find(field_name);
   if (!query.filter_.empty() || field == query_internal_ids_fields_.end()) {
@@ -1900,7 +1917,8 @@ Result<InternalIdsQueryResult> CollectionImpl::query_internal_ids(
         *field->second.primary, vector, query_params,
         static_cast<uint32_t>(topk), nullptr,
         refine ? field->second.reference : nullptr, out.ids.data(),
-        out.scores.empty() ? nullptr : out.scores.data());
+        out.scores.empty() ? nullptr : out.scores.data(),
+        preserve_refine_order);
     CHECK_RETURN_STATUS_EXPECTED(status);
     return out;
   }
@@ -1997,7 +2015,7 @@ CollectionImpl::resolve_internal_ids(const std::vector<int64_t> &ids) const {
       resolved.emplace_back(std::nullopt);
       continue;
     }
-    const auto segment = local_segment_by_doc_id(doc_id, read_only_segments_);
+    const auto segment = find_segment_by_doc_id(doc_id, read_only_segments_);
     if (!segment || segment->doc_count_snapshot() == 0) {
       resolved.emplace_back(std::nullopt);
       continue;
@@ -2054,8 +2072,66 @@ Result<DocPtrList> CollectionImpl::query_unsafe(
   auto s = query.validate(field_schema, &need_sanitize);
   CHECK_RETURN_STATUS_EXPECTED(s);
 
+  // The immutable single-block dense route already implements search,
+  // refinement and score normalization. Reuse it for ordinary Query when no
+  // fields/vectors are requested, then materialize the public document result
+  // in one batch. Keep topk == 0 on the general engine for its default limit.
+  const bool no_fields = query.output_fields_.has_value()
+                             ? query.output_fields_->empty()
+                             : schema_->forward_fields().empty();
+  if (options_.read_only_ && query.topk_ > 0 && !need_sanitize &&
+      query.filter_.empty() && !query.include_vector_ && no_fields &&
+      field_schema && field_schema->is_dense_vector() &&
+      (field_schema->index_type() == IndexType::HNSW ||
+       field_schema->index_type() == IndexType::VAMANA)) {
+    const auto it = query_internal_ids_fields_.find(field_name);
+    const bool refine = query.target_.query_params_ &&
+                        query.target_.query_params_->is_using_refiner();
+    if (it != query_internal_ids_fields_.end() && it->second.primary &&
+        (!refine || it->second.reference)) {
+      auto result = query_internal_ids_unsafe(query, true, true);
+      if (!result) return tl::make_unexpected(result.error());
+      CombinedVectorColumnIndexer::sort_query_results(
+          it->second.metric_type, result->ids.data(), result->scores.data(),
+          result->ids.size());
+      std::vector<int> rows;
+      rows.reserve(result->ids.size());
+      for (const auto id : result->ids) {
+        if (id == -1) break;
+        if (id < 0 || id > std::numeric_limits<int>::max()) {
+          return tl::make_unexpected(
+              Status::InternalError("Invalid dense query row ID"));
+        }
+        rows.push_back(static_cast<int>(id));
+      }
+      DocPtrList docs;
+      if (rows.empty()) return docs;
+      auto table = read_only_segments_[0]->fetch({USER_ID}, rows);
+      if (!table || table->num_rows() != static_cast<int64_t>(rows.size())) {
+        return tl::make_unexpected(
+            Status::InternalError("Failed to fetch dense query primary keys"));
+      }
+      docs.reserve(rows.size());
+      size_t offset = 0;
+      for (const auto &chunk : table->column(0)->chunks()) {
+        const auto &keys = static_cast<const arrow::StringArray &>(*chunk);
+        for (int64_t i = 0; i < keys.length(); ++i, ++offset) {
+          auto doc = std::make_shared<Doc>();
+          doc->set_pk(keys.GetString(i));
+          doc->set_score(result->scores[offset]);
+          if (query.include_doc_id_) {
+            doc->set_doc_id(static_cast<uint64_t>(result->ids[offset]));
+          }
+          docs.push_back(std::move(doc));
+        }
+      }
+      return docs;
+    }
+  }
+
   auto segments = get_all_segments();
-  if (segments.empty()) {
+  // FTS expressions still require validation when the collection is empty.
+  if (segments.empty() && !query.target_.get_fts_clause()) {
     return DocPtrList();
   }
 
@@ -2118,9 +2194,6 @@ Result<DocPtrList> CollectionImpl::query_unsafe(const MultiQuery &query) const {
   }
 
   auto segments = get_all_segments();
-  if (segments.empty()) {
-    return DocPtrList();
-  }
 
   auto execute_query = [&](SearchQuery &pending) -> Result<DocPtrList> {
     auto engine = sqlengine::SQLEngine::create(std::make_shared<Profiler>());
@@ -2153,6 +2226,11 @@ Result<DocPtrList> CollectionImpl::query_unsafe(const MultiQuery &query) const {
     query_results.push_back(std::move(results[i].value()));
   }
 
+  // Execute each sub-query's validation before the empty-result fast path.
+  if (segments.empty()) {
+    return DocPtrList();
+  }
+
   // Dispatch rerank — schema info injected via field_schemas
   return reranker::rerank(query.rerank, query_results, field_schemas,
                           query.topk);
@@ -2181,7 +2259,8 @@ Result<GroupResults> CollectionImpl::group_by_query(
   CHECK_RETURN_STATUS_EXPECTED(s);
 
   auto segments = get_all_segments();
-  if (segments.empty()) {
+  // Keep FTS capability checks consistent with ordinary and multi queries.
+  if (segments.empty() && !query.target_.get_fts_clause()) {
     return GroupResults();
   }
 
@@ -2208,19 +2287,69 @@ Result<DocPtrMap> CollectionImpl::fetch(
   auto segments = get_all_segments();
 
   DocPtrMap results;
+  if (!include_vector && pks.size() > 1) {
+    struct Batch {
+      Segment::Ptr segment;
+      std::vector<uint64_t> ids;
+      std::vector<Doc::Ptr *> output;
+    };
+    std::vector<Batch> batches;
+    std::unordered_map<Segment *, size_t> batch_index;
+    std::vector<DocPtrMap::value_type *> entries;
+    entries.reserve(pks.size());
+    for (const auto &pk : pks) {
+      auto [output, inserted] = results.emplace(pk, nullptr);
+      if (!inserted) continue;
+      entries.push_back(&*output);
+    }
+    // The usual all-distinct batch can use the caller's keys directly. Only
+    // duplicate inputs need a compact key vector, in first-occurrence order.
+    std::vector<std::string> unique_keys;
+    const auto *lookup_keys = &pks;
+    if (entries.size() != pks.size()) {
+      unique_keys.reserve(entries.size());
+      for (const auto *entry : entries) unique_keys.push_back(entry->first);
+      lookup_keys = &unique_keys;
+    }
+    std::vector<uint64_t> doc_ids;
+    auto status = id_map_->multi_get(*lookup_keys, &doc_ids);
+    CHECK_RETURN_STATUS_EXPECTED(status);
+    for (size_t i = 0; i < entries.size(); ++i) {
+      const uint64_t doc_id = doc_ids[i];
+      if (doc_id == INVALID_DOC_ID || delete_store_->is_deleted(doc_id)) {
+        continue;
+      }
+      auto segment = find_segment_by_doc_id(doc_id, segments);
+      if (!segment) {
+        LOG_WARN("doc_id: %zu segment not found", (size_t)doc_id);
+        continue;
+      }
+      auto [index, new_batch] =
+          batch_index.emplace(segment.get(), batches.size());
+      if (new_batch) batches.push_back(Batch{segment, {}, {}});
+      auto &batch = batches[index->second];
+      batch.ids.push_back(doc_id);
+      // unordered_map rehash preserves references to its mapped values.
+      batch.output.push_back(&entries[i]->second);
+    }
+    for (auto &batch : batches) {
+      auto docs = batch.segment->fetch_batch(batch.ids, output_fields, false);
+      for (size_t row = 0; row < batch.ids.size(); ++row) {
+        *batch.output[row] = std::move(docs[row]);
+      }
+    }
+    return results;
+  }
 
   for (auto &pk : pks) {
     uint64_t doc_id;
-    bool has = id_map_->has(pk, &doc_id);
-    if (!has) {
+    auto status = id_map_->get(pk, &doc_id);
+    CHECK_RETURN_STATUS_EXPECTED(status);
+    if (doc_id == INVALID_DOC_ID || delete_store_->is_deleted(doc_id)) {
       results.insert({pk, nullptr});
       continue;
     }
-    if (delete_store_->is_deleted(doc_id)) {
-      results.insert({pk, nullptr});
-      continue;
-    }
-    auto segment = local_segment_by_doc_id(doc_id, segments);
+    auto segment = find_segment_by_doc_id(doc_id, segments);
     if (!segment) {
       LOG_WARN("doc_id: %zu segment not found", (size_t)doc_id);
       results.insert({pk, nullptr});
@@ -2326,6 +2455,7 @@ Status CollectionImpl::recovery() {
 
   seg_options.read_only_ = options_.read_only_;
   seg_options.max_buffer_size_ = options_.max_buffer_size_;
+  seg_options.wal_sync_interval_ms_ = options_.wal_sync_interval_ms_;
 
   // recover writing segment
   auto writing_segment =
@@ -2552,6 +2682,7 @@ Status CollectionImpl::init_writing_segment() {
   SegmentOptions options;
   options.enable_mmap_ = options_.enable_mmap_;
   options.max_buffer_size_ = options_.max_buffer_size_;
+  options.wal_sync_interval_ms_ = options_.wal_sync_interval_ms_;
   options.read_only_ = options_.read_only_;
 
   auto writing_segment = Segment::CreateAndOpen(
@@ -2594,7 +2725,7 @@ Status CollectionImpl::acquire_file_lock(bool create) {
   return Status::OK();
 }
 
-Segment::Ptr CollectionImpl::local_segment_by_doc_id(
+Segment::Ptr CollectionImpl::find_segment_by_doc_id(
     uint64_t doc_id, const std::vector<Segment::Ptr> &segments) const {
   size_t left = 0;
   size_t right = segments.size();

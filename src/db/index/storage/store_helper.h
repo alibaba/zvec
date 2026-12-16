@@ -705,7 +705,7 @@ inline arrow::Status BuildArrayFromIndicesWithType(
 inline arrow::Status CreateRandomAccessFileByUri(
     const std::string &uri,
     std::shared_ptr<arrow::io::RandomAccessFile> *out_file,
-    std::string *out_file_path) {
+    std::string *out_file_path, bool use_mmap = true) {
   std::string path_from_uri, file_path;
   std::shared_ptr<arrow::fs::FileSystem> fs;
   auto maybe_fs = arrow::fs::FileSystemFromUri(uri, &path_from_uri);
@@ -715,7 +715,7 @@ inline arrow::Status CreateRandomAccessFileByUri(
     *out_file_path = path_from_uri;
   } else {
     arrow::fs::LocalFileSystemOptions options;
-    options.use_mmap = true;
+    options.use_mmap = use_mmap;
     fs = std::make_shared<arrow::fs::LocalFileSystem>(options);
     if (uri.length() >= 2 && uri.substr(0, 2) == "./") {
       *out_file_path = uri.substr(2);

@@ -14,11 +14,12 @@
 
 #pragma once
 
-#include <list>
 #include <memory>
-#include <string>
+#include <variant>
+#include <vector>
 #include <arrow/acero/api.h>
 #include <arrow/acero/exec_plan.h>
+#include <arrow/record_batch.h>
 #include <zvec/db/status.h>
 
 namespace zvec::sqlengine {
@@ -26,19 +27,30 @@ namespace zvec::sqlengine {
 class PlanInfo {
  public:
   using Ptr = std::shared_ptr<PlanInfo>;
+  using Reader = std::unique_ptr<arrow::RecordBatchReader>;
+
+  static const arrow::Status &register_completion_factory();
 
   PlanInfo(arrow::acero::Declaration plan,
            std::shared_ptr<arrow::Schema> schema)
       : plan_(std::move(plan)), schema_(std::move(schema)) {}
 
-  Result<std::unique_ptr<arrow::RecordBatchReader>> execute_to_reader();
+  // A terminal merge already produces batches. Transfer its reader once.
+  explicit PlanInfo(Reader reader)
+      : plan_(std::move(reader)), schema_(std::get<Reader>(plan_)->schema()) {}
+
+  Result<Reader> execute_to_reader();
 
   std::shared_ptr<arrow::Schema> schema() const {
     return schema_;
   }
 
+  arrow::acero::Declaration take_plan() {
+    return std::get<arrow::acero::Declaration>(std::move(plan_));
+  }
+
  private:
-  arrow::acero::Declaration plan_;
+  std::variant<arrow::acero::Declaration, Reader> plan_;
   std::shared_ptr<arrow::Schema> schema_;
 };
 

@@ -4,7 +4,19 @@ on:
   # Called by 01-ci-pipeline.yml alongside the other platform builds, and also
   # dispatchable on its own for debugging musl-specific problems.
   workflow_call:
+    inputs:
+      build_only:
+        description: 'Only compile libraries and tests to warm caches (skip test/example execution)'
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
+    inputs:
+      build_only:
+        description: 'Only compile libraries and tests to warm caches (skip test/example execution)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -21,6 +33,9 @@ jobs:
     timeout-minutes: 120
 
     env:
+      # Keep in sync with the pinned container tag above so Arrow cache keys
+      # automatically roll over when the musllinux image is bumped.
+      MUSL_IMAGE_TAG: "2026.03.01-1"
       # The image ships several interpreters under /opt/python. Prepending the
       # chosen one makes its python/pip - and the pip-installed cmake/ninja -
       # shadow the tools bundled in the image, which include an unsupported
@@ -29,6 +44,7 @@ jobs:
       # In container jobs the runner overrides HOME to /github/home, so pin the
       # ccache location explicitly to keep it in sync with the actions/cache path.
       CCACHE_DIR: /root/.cache/ccache
+      CCACHE_COMPILERCHECK: content
 
     steps:
       - name: Checkout code
@@ -43,8 +59,25 @@ jobs:
         run: apk add --no-cache ccache zstd
         shell: sh
 
-      - name: Setup ccache
+      - name: Compute Arrow cache key
+        id: arrow_rev
+        run: |
+          echo "sha=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          COMPILER_VER=$(g++ -dumpfullversion -dumpversion 2>/dev/null || g++ -dumpversion)
+          echo "compiler_ver=${COMPILER_VER}" >> "$GITHUB_OUTPUT"
+          echo "ARROW_CACHE_DIR=$RUNNER_TEMP/zvec-arrow-cache" >> "$GITHUB_ENV"
+        shell: sh
+
+      - name: Cache prebuilt Apache Arrow
+        id: arrow_cache
         uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/zvec-arrow-cache
+          key: arrow-v2-musllinux-x64-${{ env.MUSL_IMAGE_TAG }}-gcc${{ steps.arrow_rev.outputs.compiler_ver }}-Release-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
+
+      - name: Restore ccache
+        id: ccache_restore
+        uses: actions/cache/restore@v6
         with:
           path: /root/.cache/ccache
           key: musllinux-x64-gcc-${{ github.sha }}
@@ -59,7 +92,8 @@ jobs:
         run: |
           echo "NPROC=$(nproc 2>/dev/null || echo 2)" >> $GITHUB_ENV
           echo "$PY_PREFIX/bin" >> $GITHUB_PATH
-          ccache --set-config max_size=150M
+          ccache --set-config max_size=600M
+          ccache --set-config compiler_check=content
         shell: sh
 
       - name: Install dependencies
@@ -76,6 +110,7 @@ jobs:
         shell: sh
 
       - name: Check CMake subproject integration
+        if: ${{ !inputs.build_only }}
         run: |
           SMOKE_SOURCE="$RUNNER_TEMP/zvec-subproject-smoke"
           SMOKE_BUILD="$RUNNER_TEMP/zvec-subproject-build"
@@ -99,29 +134,45 @@ jobs:
         run: |
           cd "$GITHUB_WORKSPACE"
 
+          if [ "${{ steps.arrow_cache.outputs.cache-hit }}" = "true" ]; then
+            ARROW_CMAKE_ARG="--config-settings=cmake.define.ZVEC_PREBUILT_ARROW_DIR=${ARROW_CACHE_DIR}"
+          else
+            ARROW_CMAKE_ARG="--config-settings=cmake.define.ZVEC_EXPORT_ARROW_DIR=${ARROW_CACHE_DIR}"
+          fi
+
           CMAKE_GENERATOR="Ninja" \
           CMAKE_BUILD_PARALLEL_LEVEL="$NPROC" \
           python -m pip install -v . \
             --no-build-isolation \
-            --config-settings='cmake.define.BUILD_BENCHMARKS=ON' \
+            --config-settings='cmake.define.BUILD_BENCHMARKS=OFF' \
             --config-settings='cmake.define.ENABLE_WERROR=ON' \
+            "${ARROW_CMAKE_ARG}" \
             --config-settings='cmake.define.CMAKE_C_COMPILER_LAUNCHER=ccache' \
             --config-settings='cmake.define.CMAKE_CXX_COMPILER_LAUNCHER=ccache'
         shell: sh
 
-      - name: Run C++ Tests
+      - name: Build C++ Tests
         run: |
           cd "$GITHUB_WORKSPACE/build"
-          cmake --build . --target unittest --parallel $NPROC
+          cmake --build . --target unittest_build --parallel "$NPROC"
+        shell: sh
+
+      - name: Run C++ Tests
+        if: ${{ !inputs.build_only }}
+        run: |
+          cd "$GITHUB_WORKSPACE/build"
+          ctest --output-on-failure --parallel "$NPROC"
         shell: sh
 
       - name: Run Python Tests
+        if: ${{ !inputs.build_only }}
         run: |
           cd "$GITHUB_WORKSPACE"
           python -m pytest python/tests/
         shell: sh
 
       - name: Run C++ Examples
+        if: ${{ !inputs.build_only }}
         run: |
           cd "$GITHUB_WORKSPACE/examples/c++"
           mkdir build && cd build
@@ -135,6 +186,7 @@ jobs:
         shell: sh
 
       - name: Run C Examples
+        if: ${{ !inputs.build_only }}
         run: |
           cd "$GITHUB_WORKSPACE/examples/c"
           mkdir build && cd build
@@ -154,6 +206,7 @@ jobs:
       # DiskAnn libaio round: install libaio and re-run tests
       # ------------------------------------------------------------------ #
       - name: Install libaio runtime
+        if: ${{ !inputs.build_only }}
         run: |
           apk add --no-cache libaio
           echo "=== libaio status (should be present) ==="
@@ -161,12 +214,14 @@ jobs:
         shell: sh
 
       - name: Run DiskAnn C++ Tests (w/ libaio)
+        if: ${{ !inputs.build_only }}
         run: |
           cd "$GITHUB_WORKSPACE/build"
           ctest -R diskann --output-on-failure --parallel $NPROC
         shell: sh
 
       - name: Run DiskAnn Python Tests (w/ libaio)
+        if: ${{ !inputs.build_only }}
         run: |
           cd "$GITHUB_WORKSPACE"
           python -m pytest python/tests/test_collection_diskann.py -v
@@ -174,12 +229,32 @@ jobs:
 
       # Verify installing libaio does not affect existing non-DiskAnn tests.
       - name: Run HNSW Tests (w/ libaio)
+        if: ${{ !inputs.build_only }}
         run: |
           cd "$GITHUB_WORKSPACE/build"
           ctest -R hnsw --output-on-failure --parallel $NPROC
           cd "$GITHUB_WORKSPACE"
           python -m pytest python/tests/test_hnsw_contiguous_memory.py -v
         shell: sh
+
+      - name: Show ccache stats
+        if: always()
+        run: ccache -s || true
+        shell: sh
+
+      - name: Save ccache
+        if: >-
+          success() &&
+          steps.ccache_restore.outputs.cache-hit != 'true' &&
+          (inputs.build_only ||
+           github.ref == 'refs/heads/main' ||
+           github.event_name == 'workflow_dispatch' ||
+           github.event_name == 'schedule' ||
+           steps.ccache_restore.outputs.cache-matched-key == '')
+        uses: actions/cache/save@v6
+        with:
+          path: /root/.cache/ccache
+          key: musllinux-x64-gcc-${{ github.sha }}
 
   # arm64 mirrors the linux-arm64 instance of 03-macos-linux-build.yml: the
   # subproject-integration check and the whole libaio/DiskAnn round are
@@ -206,8 +281,23 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Setup ccache
-        uses: actions/cache@v6
+      - name: Compute Arrow cache key
+        id: arrow_rev
+        run: |
+          echo "sha=$(git -C thirdparty/arrow/apache-arrow-21.0.0 rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${MUSL_IMAGE##*:}" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+      - name: Cache prebuilt Apache Arrow
+        id: arrow_restore
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ github.workspace }}/.arrow-cache
+          key: arrow-v2-musllinux-arm64-${{ steps.arrow_rev.outputs.image_tag }}-Release-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
+
+      - name: Restore ccache
+        id: ccache_restore
+        uses: actions/cache/restore@v6
         with:
           path: ${{ github.workspace }}/.ccache
           key: musllinux-arm64-gcc-${{ github.sha }}
@@ -216,13 +306,14 @@ jobs:
 
       - name: Start musllinux container
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/.ccache"
+          mkdir -p "$GITHUB_WORKSPACE/.ccache" "$GITHUB_WORKSPACE/.arrow-cache"
           docker run -d --name "$MUSL_CONTAINER" \
             -v "$GITHUB_WORKSPACE:/work" \
             -w /work \
             -e PATH="$MUSL_PATH" \
             -e CCACHE_DIR=/work/.ccache \
-            -e CCACHE_MAXSIZE=150M \
+            -e CCACHE_MAXSIZE=600M \
+            -e CCACHE_COMPILERCHECK=content \
             "$MUSL_IMAGE" sleep infinity
         shell: bash
 
@@ -251,29 +342,45 @@ jobs:
 
       - name: Build from source
         run: |
+          if [ "${{ steps.arrow_restore.outputs.cache-hit }}" = "true" ]; then
+            ARROW_CMAKE_ARG="--config-settings=cmake.define.ZVEC_PREBUILT_ARROW_DIR=/work/.arrow-cache"
+          else
+            ARROW_CMAKE_ARG="--config-settings=cmake.define.ZVEC_EXPORT_ARROW_DIR=/work/.arrow-cache"
+          fi
+
           docker exec \
             -e CMAKE_GENERATOR=Ninja \
             -e CMAKE_BUILD_PARALLEL_LEVEL="$NPROC" \
             "$MUSL_CONTAINER" python -m pip install -v . \
             --no-build-isolation \
-            --config-settings='cmake.define.BUILD_BENCHMARKS=ON' \
+            --config-settings='cmake.define.BUILD_BENCHMARKS=OFF' \
             --config-settings='cmake.define.ENABLE_WERROR=ON' \
+            "${ARROW_CMAKE_ARG}" \
             --config-settings='cmake.define.CMAKE_C_COMPILER_LAUNCHER=ccache' \
             --config-settings='cmake.define.CMAKE_CXX_COMPILER_LAUNCHER=ccache'
         shell: bash
 
-      - name: Run C++ Tests
+      - name: Build C++ Tests
         run: |
           docker exec -w /work/build "$MUSL_CONTAINER" \
-            cmake --build . --target unittest --parallel "$NPROC"
+            cmake --build . --target unittest_build --parallel "$NPROC"
+        shell: bash
+
+      - name: Run C++ Tests
+        if: ${{ !inputs.build_only }}
+        run: |
+          docker exec -w /work/build "$MUSL_CONTAINER" \
+            ctest --output-on-failure --parallel "$NPROC"
         shell: bash
 
       - name: Run Python Tests
+        if: ${{ !inputs.build_only }}
         run: |
           docker exec "$MUSL_CONTAINER" python -m pytest python/tests/
         shell: bash
 
       - name: Run C++ Examples
+        if: ${{ !inputs.build_only }}
         run: |
           docker exec "$MUSL_CONTAINER" sh -c "
             cd /work/examples/c++
@@ -289,6 +396,7 @@ jobs:
         shell: bash
 
       - name: Run C Examples
+        if: ${{ !inputs.build_only }}
         run: |
           docker exec "$MUSL_CONTAINER" sh -c "
             cd /work/examples/c
@@ -306,12 +414,34 @@ jobs:
           "
         shell: bash
 
-      # The container writes as root; hand the ccache dir back to the runner
-      # user so actions/cache can archive it, then drop the container.
+      # The container writes as root; hand the cache dirs back to the runner
+      # user so actions/cache can archive them, then drop the container.
       - name: Tear down musllinux container
         if: always()
         run: |
+          docker exec "$MUSL_CONTAINER" ccache -s || true
           docker exec "$MUSL_CONTAINER" \
-            chown -R "$(id -u):$(id -g)" /work/.ccache || true
+            chown -R "$(id -u):$(id -g)" /work/.ccache /work/.arrow-cache || true
           docker rm -f "$MUSL_CONTAINER" || true
         shell: bash
+
+      - name: Save prebuilt Apache Arrow cache
+        if: success() && steps.arrow_restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ github.workspace }}/.arrow-cache
+          key: arrow-v2-musllinux-arm64-${{ steps.arrow_rev.outputs.image_tag }}-Release-${{ hashFiles('thirdparty/arrow/CMakeLists.txt', 'thirdparty/arrow/*.patch') }}-${{ steps.arrow_rev.outputs.sha }}
+
+      - name: Save ccache
+        if: >-
+          success() &&
+          steps.ccache_restore.outputs.cache-hit != 'true' &&
+          (inputs.build_only ||
+           github.ref == 'refs/heads/main' ||
+           github.event_name == 'workflow_dispatch' ||
+           github.event_name == 'schedule' ||
+           steps.ccache_restore.outputs.cache-matched-key == '')
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: musllinux-arm64-gcc-${{ github.sha }}

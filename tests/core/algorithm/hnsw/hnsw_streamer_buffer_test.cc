@@ -276,8 +276,8 @@ TEST_F(HnswStreamerTest, BufferSearchDispatchReusesContextAcrossVisitModes) {
     vector[j] = 64.1f;
   }
 
-  const bool expect_block =
-      zvec::ailego::internal::CpuFeatures::static_flags_.AVX2;
+  SearchHeap expected_pool;
+  expected_pool.reset_pool(kDocCount, 16);
   for (const auto mode :
        {VisitFilter::ByteMap, VisitFilter::BitMap, VisitFilter::BloomFilter}) {
     SCOPED_TRACE(static_cast<int>(mode));
@@ -296,11 +296,12 @@ TEST_F(HnswStreamerTest, BufferSearchDispatchReusesContextAcrossVisitModes) {
       ASSERT_EQ(0, read_streamer->search_impl(vector.data(), qmeta, ctx));
       EXPECT_EQ(mode, hnsw_ctx->visit_filter().get_mode());
       hnsw_ctx->search_heap().dispatch([&](auto &active) {
-        using Heap = std::decay_t<decltype(active)>;
-        EXPECT_EQ(filtered, (std::is_same_v<Heap, TopkHeap>));
-        EXPECT_EQ(!filtered && expect_block, (std::is_same_v<Heap, BlockHeap>));
-        EXPECT_EQ(!filtered && !expect_block,
-                  (std::is_same_v<Heap, LinearPool<float>>));
+        if (filtered) {
+          EXPECT_EQ(typeid(TopkHeap), typeid(active));
+        } else {
+          expected_pool.dispatch(
+              [&](auto &pool) { EXPECT_EQ(typeid(pool), typeid(active)); });
+        }
       });
       const std::vector<uint64_t> expected =
           filtered ? std::vector<uint64_t>{63, 66, 62}

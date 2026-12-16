@@ -20,6 +20,8 @@
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/turbo/turbo.h>
 #include "rotator/rotator.h"
+#include "utility/budgeted_input_policy.h"
+#include "utility/ordinal_access_holder.h"
 #include "record_quantizer.h"
 #include "../metric/metric_params.h"
 
@@ -42,7 +44,9 @@ turbo::ConvertFunc ResolveFp16ConvertFunc() {
 
 /*! Cosine Converter Holder
  */
-class CosineConverterHolder : public IndexHolder {
+class CosineConverterHolder : public IndexHolder,
+                              public SequentialIteratorHolder,
+                              public virtual BudgetedInputPolicy {
  public:
   static constexpr size_t NORM_SIZE = sizeof(float);
 
@@ -243,6 +247,10 @@ class CosineConverterHolder : public IndexHolder {
     return front_->multipass();
   }
 
+  bool budget_workspace() const override {
+    return ShouldBudgetWorkspace(front_.get());
+  }
+
   //! Create a new iterator
   IndexHolder::Iterator::Pointer create_iterator() override {
     IndexHolder::Iterator::Pointer iter = front_->create_iterator();
@@ -252,6 +260,20 @@ class CosineConverterHolder : public IndexHolder {
                                                           this->original_type_,
                                                           this->type_))
                 : IndexHolder::Iterator::Pointer();
+  }
+
+  int create_sequential_iterator(IndexHolder::Iterator::Pointer *out) override {
+    if (!out) return IndexError_InvalidArgument;
+    IndexHolder::Iterator::Pointer iter;
+    const int ret = CreateHolderIterator(front_.get(), &iter);
+    if (ret != 0) return ret;
+    try {
+      *out = IndexHolder::Iterator::Pointer(new CosineConverterHolder::Iterator(
+          this, std::move(iter), this->original_type_, this->type_));
+      return 0;
+    } catch (const std::bad_alloc &) {
+      return IndexError_NoMemory;
+    }
   }
 
   static size_t ExtraDimension(IndexMeta::DataType type) {

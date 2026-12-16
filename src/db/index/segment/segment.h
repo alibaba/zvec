@@ -25,6 +25,7 @@
 #include <zvec/db/options.h>
 #include <zvec/db/schema.h>
 #include <zvec/db/status.h>
+#include "db/common/constants.h"
 #include "db/index/column/fts_column/fts_column_indexer.h"
 #include "db/index/column/fts_column/fts_indexer.h"
 #include "db/index/column/inverted_column/inverted_column_indexer.h"
@@ -175,7 +176,7 @@ class Segment {
 
   virtual Status upsert(Doc &doc) = 0;
 
-  virtual Status update(Doc &doc) = 0;
+  virtual Status update(Doc &doc, uint64_t previous_id = INVALID_DOC_ID) = 0;
 
   // NOLINTNEXTLINE(readability-identifier-naming): 'delete' is a keyword
   virtual Status Delete(const std::string &pk) = 0;
@@ -237,6 +238,7 @@ class Segment {
 
   // ---- Persistence and lifecycle -----------------------------------------
   virtual Status flush() = 0;
+  virtual Status sync_wal() = 0;
 
   virtual Status dump() = 0;
 
@@ -247,6 +249,20 @@ class Segment {
   virtual void remove_writing_forward_block() = 0;
 
   virtual Status destroy() = 0;
+
+  // Results correspond to input global IDs, including duplicates and missing
+  // rows. Implementations may retain the single-row path for other layouts.
+  virtual DocPtrList fetch_batch(const std::vector<uint64_t> &doc_ids,
+                                 const std::optional<std::vector<std::string>>
+                                     &output_fields = std::nullopt,
+                                 bool include_vector = true) {
+    DocPtrList docs;
+    docs.reserve(doc_ids.size());
+    for (auto id : doc_ids) {
+      docs.push_back(fetch(id, output_fields, include_vector));
+    }
+    return docs;
+  }
 };
 
 }  // namespace zvec

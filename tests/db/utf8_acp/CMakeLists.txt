@@ -10,6 +10,7 @@ endif()
 set(UTF8_ACP_LIBS
     zvec
     zvec_core
+    zvec_db_test_utils
     ${CMAKE_THREAD_LIBS_INIT}
     ${CMAKE_DL_LIBS}
 )
@@ -37,7 +38,7 @@ foreach(UTF8_ACP_VARIANT ${UTF8_ACP_VARIANTS})
   cc_gmock(
     NAME ${ZVEC_ACP_TARGET} STRICT
     LIBS ${UTF8_ACP_LIBS}
-    SRCS utf8_acp_test.cc ../index/utils/utils.cc
+    SRCS utf8_acp_test.cc
          ../index/column/fts_column/jieba_tokenizer_test.cc
          ../../ailego/utility/env_helper_test.cc
     INCS ${CMAKE_CURRENT_SOURCE_DIR}/..
