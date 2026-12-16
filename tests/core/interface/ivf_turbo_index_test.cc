@@ -781,6 +781,40 @@ INSTANTIATE_TEST_SUITE_P(
                                      MetricType::kCosine),
                      testing::Bool()));
 
+void CheckTrainedIVF(core::IVFBuilder &builder, const std::string &path,
+                     const std::string &key, const float *row,
+                     const core::IndexQueryMeta &query_meta,
+                     uint64_t expected) {
+  auto dumper = core::IndexFactory::CreateDumper("FileDumper");
+  ASSERT_NE(nullptr, dumper);
+  ASSERT_EQ(0, dumper->create(path));
+  ASSERT_EQ(0, builder.dump(dumper));
+  ASSERT_EQ(0, dumper->close());
+  auto storage = core::IndexFactory::CreateStorage("MMapFileReadStorage");
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(path, false));
+  core::IVFSearcher searcher;
+  ailego::Params search_params;
+  search_params.set(core::PARAM_IVF_SEARCHER_NPROBE, 3U);
+  search_params.set(core::PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 0U);
+  ASSERT_EQ(0, searcher.init(search_params));
+  ASSERT_EQ(0, searcher.load(storage, nullptr));
+  ailego::Params saved;
+  ASSERT_TRUE(searcher.meta().builder_params().get(key, &saved));
+  EXPECT_EQ(2U, saved.get_as_uint32(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS));
+  EXPECT_FALSE(saved.has(core::CLUSTER_TRAINING_STORAGE_PATH));
+  EXPECT_FALSE(saved.has(core::CLUSTER_BUDGET_WORKSPACE));
+  auto context = searcher.create_context();
+  ASSERT_NE(nullptr, context);
+  context->set_topk(1);
+  ASSERT_EQ(0, searcher.search_impl(row, query_meta, context));
+  const auto &matches = context->result(0);
+  ASSERT_EQ(1U, matches.size());
+  EXPECT_EQ(expected, matches[0].key());
+  EXPECT_FLOAT_EQ(0.0f, matches[0].score());
+}
+
 // Exercise the real BufferPool holder through the builder's level-one
 // parameters. A full set of concurrent read + transpose batches alone
 // would need 12 or 14 MiB on top of both files and their metadata.
@@ -836,36 +870,67 @@ TEST(IVFTraining, WideBufferedInputWithExplicitAndDefaultOptKmeans) {
       }
       ASSERT_EQ(0, builder.train(nullptr, input));
       ASSERT_EQ(0, builder.build(nullptr, input));
-      auto dumper = core::IndexFactory::CreateDumper("FileDumper");
-      ASSERT_NE(nullptr, dumper);
-      ASSERT_EQ(0, dumper->create(path));
-      ASSERT_EQ(0, builder.dump(dumper));
-      ASSERT_EQ(0, dumper->close());
-      auto storage = core::IndexFactory::CreateStorage("MMapFileReadStorage");
-      ASSERT_NE(nullptr, storage);
-      ASSERT_EQ(0, storage->init({}));
-      ASSERT_EQ(0, storage->open(path, false));
-      core::IVFSearcher searcher;
-      ailego::Params search_params;
-      search_params.set(core::PARAM_IVF_SEARCHER_NPROBE, 3U);
-      search_params.set(core::PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 0U);
-      ASSERT_EQ(0, searcher.init(search_params));
-      ASSERT_EQ(0, searcher.load(storage, nullptr));
-      ailego::Params saved;
-      ASSERT_TRUE(searcher.meta().builder_params().get(key, &saved));
-      EXPECT_EQ(2U,
-                saved.get_as_uint32(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS));
-      EXPECT_FALSE(saved.has(core::CLUSTER_TRAINING_STORAGE_PATH));
-      EXPECT_FALSE(saved.has(core::CLUSTER_BUDGET_WORKSPACE));
-      auto context = searcher.create_context();
-      ASSERT_NE(nullptr, context);
-      context->set_topk(1);
-      ASSERT_EQ(0, searcher.search_impl(row.data(), query_meta, context));
-      const auto &matches = context->result(0);
-      ASSERT_EQ(1U, matches.size());
-      EXPECT_EQ(count - 1, matches[0].key());
-      EXPECT_FLOAT_EQ(0.0f, matches[0].score());
+      CheckTrainedIVF(builder, path, key, row.data(), query_meta, count - 1);
     }
+  }
+}
+
+TEST(IVFTraining, SecondLevelFailureCanRetryAndReopen) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  const std::string path = "ivf_second_level_retry.index";
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    test_util::RemoveTestFiles(path);
+    EXPECT_EQ(0, pool.init(previous));
+  });
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  constexpr uint32_t dim = 129, count = 128;
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, dim);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  auto input =
+      std::make_shared<core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(
+          dim);
+  ailego::NumericalVector<float> row(dim);
+  for (uint32_t i = 0; i < count; ++i) {
+    for (uint32_t j = 0; j < dim; ++j) row[j] = static_cast<float>(i);
+    input->emplace(i, row);
+  }
+  for (bool budgeted : {false, true}) {
+    SCOPED_TRACE(budgeted);
+    auto threads = std::make_shared<core::SingleQueueIndexThreads>(2, false);
+    ailego::Params params;
+    params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "1*3");
+    const std::string key =
+        core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "2";
+    ailego::Params level;
+    level.set(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS, 2U);
+    if (budgeted) {
+      level.set(core::CLUSTER_BUDGET_WORKSPACE, true);
+    } else {
+      // Only the second level runs Lloyd in an inner pool.
+      params.set(core::PARAM_IVF_BUILDER_CLUSTER_CLASS,
+                 "KmeansCluster*OptKmeansCluster");
+    }
+    params.set(key, level);
+    core::IVFBuilder builder;
+    ASSERT_EQ(0, builder.init(meta, params));
+    if (budgeted) {
+      ailego::MemoryReservation filler;
+      ASSERT_GT(pool.available(), 4096U);
+      filler.add(pool.available() - 4096U);
+      ASSERT_EQ(core::IndexError_NoMemory, builder.train(threads, input));
+    } else {
+      auto fault = AllocationProbe::LloydBatch(dim * sizeof(float), true);
+      ASSERT_EQ(core::IndexError_NoMemory,
+                fault.run([&] { return builder.train(threads, input); }));
+      ASSERT_GT(fault.hits.load(), 0);
+    }
+    ASSERT_EQ(0, builder.train(threads, input));
+    ASSERT_EQ(0, builder.build(threads, input));
+    test_util::RemoveTestFiles(path);
+    CheckTrainedIVF(builder, path, key, row.data(),
+                    core::IndexQueryMeta(core::IndexMeta::DT_FP32, dim),
+                    count - 1);
   }
 }
 

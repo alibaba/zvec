@@ -176,7 +176,8 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
     train_sample_count = std::max(train_sample_count, ratio_sample_count);
   }
 
-  centroids_.clear();
+  IndexCluster::CentroidList candidate;
+  size_t trained_count = holder_count;
   int result = IndexError_NotImplemented;
   // Reservoir sampling preserves every row in input order when its capacity
   // covers the known corpus. Such a request is full training, too.
@@ -190,9 +191,8 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
       if (result != 0) {
         return result;
       }
-      result = streaming_cluster->cluster_holder(threads, holder, centroids_);
+      result = streaming_cluster->cluster_holder(threads, holder, candidate);
       if (result == 0) {
-        stats_.set_trained_count(holder_count);
         LOG_INFO("Trained directly from holder, HolderCount=%lu", holder_count);
       }
     }
@@ -254,7 +254,7 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
 
     // A requested sample may exceed the corpus, and an iterator's size may be
     // unknown until it has been consumed. Report the actual training input.
-    stats_.set_trained_count(features->count());
+    trained_count = features->count();
     holder.reset();
     result = cluster_->mount(features);
     if (result != 0) {
@@ -262,7 +262,8 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
                 class_name_.c_str(), result, IndexError::What(result));
       return result;
     }
-    result = cluster_->cluster(std::move(threads), centroids_);
+    candidate.clear();
+    result = cluster_->cluster(std::move(threads), candidate);
   }
 
   holder.reset();
@@ -271,7 +272,6 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
               class_name_.c_str(), result, IndexError::What(result));
     return result;
   }
-  stats_.set_discarded_count(0);
 
   // check build result
   std::vector<size_t> level_size;
@@ -289,7 +289,7 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
               }
             }
           };
-  cal_centroid_cnt(centroids_, 1);
+  cal_centroid_cnt(candidate, 1);
 
   size_t centroids_num = level_size[level_size.size() - 1];
   if (centroids_num > suggest_centriod_cnt_) {
@@ -302,6 +302,14 @@ int StratifiedClusterTrainer::train(IndexThreads::Pointer threads,
              level_size.size(), centroids_num, suggest_centriod_cnt_);
   }
 
+  // Only the tree is serialized. Drop borrowed row pointers before the
+  // next train can replace the mounted features.
+  for (auto &centroid : candidate) {
+    centroid.set_similars(std::vector<const void *>{});
+  }
+  centroids_.swap(candidate);
+  stats_.set_trained_count(trained_count);
+  stats_.set_discarded_count(0);
   stats_.set_trained_costtime(timer.milli_seconds());
 
   return 0;

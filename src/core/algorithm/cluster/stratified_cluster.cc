@@ -11,6 +11,8 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+#include <atomic>
+#include <new>
 #include <zvec/ailego/container/params.h>
 #include <zvec/core/framework/index_cluster.h>
 #include <zvec/core/framework/index_error.h>
@@ -130,7 +132,7 @@ class StratifiedCluster : public IndexCluster {
 };
 
 int StratifiedCluster::cluster(IndexThreads::Pointer threads,
-                               IndexCluster::CentroidList &cents) {
+                               IndexCluster::CentroidList &cents) try {
   if (!threads) {
     threads = std::make_shared<SingleQueueIndexThreads>(thread_count_, false);
     if (!threads) {
@@ -158,16 +160,19 @@ int StratifiedCluster::cluster(IndexThreads::Pointer threads,
     first_cluster->suggest(first_cluster_count_);
   }
 
+  // Seeds and the previously published tree must survive a failed child.
+  IndexCluster::CentroidList candidate = cents;
+
   // The first clustering
   LOG_DEBUG("Clustering with first cluster: %s.", first_cluster_class_.c_str());
-  result = first_cluster->cluster(threads, cents);
+  result = first_cluster->cluster(threads, candidate);
   if (result != 0) {
     LOG_ERROR("Failed to cluster in first cluster: %s.",
               first_cluster_class_.c_str());
     return result;
   }
 
-  result = first_cluster->classify(threads, cents);
+  result = first_cluster->classify(threads, candidate);
   if (result != 0) {
     LOG_ERROR("Failed to classify in first cluster: %s.",
               first_cluster_class_.c_str());
@@ -178,7 +183,7 @@ int StratifiedCluster::cluster(IndexThreads::Pointer threads,
   first_cluster.reset();
 
   // Calculate the total cluster count
-  uint32_t total_cluster_count = cents.size() * second_cluster_count_;
+  uint32_t total_cluster_count = candidate.size() * second_cluster_count_;
   if (cluster_count_) {
     total_cluster_count = cluster_count_;
   }
@@ -209,54 +214,81 @@ int StratifiedCluster::cluster(IndexThreads::Pointer threads,
   }
 
   auto task_group = threads->make_group();
-  // The second clustering
-  for (size_t i = 0; i < cents.size(); ++i) {
-    if (cents[i].similars().empty()) {
-      continue;
+  if (!task_group) return IndexError_Runtime;
+
+  // Keep the original index status from either side of the queue. Even if
+  // submission fails, accepted tasks still reference the candidate tree.
+  std::atomic<int> first_error{0};
+  auto run_checked = [&](auto &&operation) noexcept {
+    if (first_error.load() != 0) return;
+    int status;
+    try {
+      status = operation();
+    } catch (const std::bad_alloc &) {
+      status = IndexError_NoMemory;
+    } catch (...) {
+      status = IndexError_Runtime;
+    }
+    if (status != 0) {
+      int expected = 0;
+      first_error.compare_exchange_strong(expected, status);
+    }
+  };
+
+  auto cluster_child = [&](size_t index,
+                           const IndexThreads::Pointer &curr_threads) {
+    auto &it = candidate[index];
+    IndexCluster::Pointer second_cluster;
+    std::shared_ptr<FlexibleIndexFeatures> features =
+        std::make_shared<FlexibleIndexFeatures>(meta_, it.similars().data(),
+                                                it.similars().size());
+
+    int ret = this->init_second_cluster(&second_cluster, features);
+    if (ret != 0) {
+      LOG_ERROR("Failed to initialize the second cluster.");
+      return ret;
     }
 
-    IndexThreads::Pointer &curr_threads =
-        threads_cluster[i % (threads_cluster.size())];
+    if (auto_tuning_) {
+      if (total_cluster_count) {
+        double factor = static_cast<double>(it.similars().size()) /
+                        static_cast<double>(this->features_->count());
+        second_cluster->suggest(std::max(
+            static_cast<uint32_t>(std::floor(total_cluster_count * factor)),
+            1u));
+      }
+    } else if (second_cluster_count_) {
+      second_cluster->suggest(second_cluster_count_);
+    }
 
-    task_group->submit(ailego::Closure::New(
-        [this, &curr_threads, &total_cluster_count, &cents](size_t index) {
-          auto &it = cents[index];
-          IndexCluster::Pointer second_cluster;
-          std::shared_ptr<FlexibleIndexFeatures> features =
-              std::make_shared<FlexibleIndexFeatures>(
-                  meta_, it.similars().data(), it.similars().size());
-
-          int ret = this->init_second_cluster(&second_cluster, features);
-          if (ret != 0) {
-            LOG_ERROR("Failed to initialize the second cluster.");
-            return;
-          }
-
-          if (auto_tuning_) {
-            if (total_cluster_count) {
-              double factor = static_cast<double>(it.similars().size()) /
-                              static_cast<double>(this->features_->count());
-              second_cluster->suggest(
-                  std::max(static_cast<uint32_t>(
-                               std::floor(total_cluster_count * factor)),
-                           1u));
-            }
-          } else if (second_cluster_count_) {
-            second_cluster->suggest(second_cluster_count_);
-          }
-
-          LOG_DEBUG("Clustering with second cluster: %s.",
-                    second_cluster_class_.c_str());
-          ret = second_cluster->cluster(curr_threads, *(it.mutable_subitems()));
-          if (ret != 0) {
-            LOG_ERROR("Failed to cluster in second cluster: %s.",
-                      second_cluster_class_.c_str());
-          }
-        },
-        i));
+    LOG_DEBUG("Clustering with second cluster: %s.",
+              second_cluster_class_.c_str());
+    ret = second_cluster->cluster(curr_threads, *(it.mutable_subitems()));
+    if (ret != 0) {
+      LOG_ERROR("Failed to cluster in second cluster: %s.",
+                second_cluster_class_.c_str());
+    }
+    return ret;
+  };
+  for (size_t i = 0; i < candidate.size() && first_error.load() == 0; ++i) {
+    if (candidate[i].similars().empty()) continue;
+    auto curr_threads = threads_cluster[i % threads_cluster.size()];
+    auto task = [&, i, curr_threads] {
+      run_checked([&] { return cluster_child(i, curr_threads); });
+    };
+    run_checked([&] {
+      task_group->submit(ailego::Closure::New(std::move(task)));
+      return 0;
+    });
   }
   task_group->wait_finish();
+  if (int error = first_error.load(); error != 0) return error;
+  cents.swap(candidate);
   return 0;
+} catch (const std::bad_alloc &) {
+  return IndexError_NoMemory;
+} catch (const std::exception &) {
+  return IndexError_Runtime;
 }
 
 int StratifiedCluster::classify(IndexThreads::Pointer threads,

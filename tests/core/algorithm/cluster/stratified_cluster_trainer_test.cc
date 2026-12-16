@@ -28,6 +28,7 @@ namespace {
 
 struct ClusterCalls {
   int holder_result{0};
+  int child_result{0};
   size_t holder_calls{0};
   size_t mount_calls{0};
   std::vector<float> values;
@@ -171,6 +172,144 @@ class StratifiedTrainerInputTest : public ::testing::Test {
   IndexThreads::Pointer threads =
       std::make_shared<SingleQueueIndexThreads>(1, false);
 };
+
+// Split deterministically without submitting work to the second-level pool.
+class TwoParents : public RecordingHolderCluster {
+ public:
+  int mount(IndexFeatures::Pointer input) override {
+    input_ = std::move(input);
+    return 0;
+  }
+  int cluster(IndexThreads::Pointer, CentroidList &cents) override {
+    cents.clear();
+    for (size_t i = 0; i < 2; ++i) {
+      cents.emplace_back(input_->element(i), sizeof(float));
+    }
+    return 0;
+  }
+  int classify(IndexThreads::Pointer, CentroidList &cents) override {
+    for (size_t i = 0; i < input_->count(); ++i) {
+      cents[i % 2].mutable_similars()->push_back(input_->element(i));
+    }
+    return 0;
+  }
+
+ private:
+  IndexFeatures::Pointer input_;
+};
+
+class SecondChildFailure : public RecordingHolderCluster {
+ public:
+  int cluster(IndexThreads::Pointer threads, CentroidList &cents) override {
+    if (calls.values.front() == 1.0f) {
+      if (calls.child_result == IndexError_NoMemory) throw std::bad_alloc();
+      if (calls.child_result != 0) return calls.child_result;
+    }
+    return RecordingHolderCluster::cluster(std::move(threads), cents);
+  }
+};
+
+INDEX_FACTORY_REGISTER_CLUSTER(TwoParents);
+INDEX_FACTORY_REGISTER_CLUSTER(SecondChildFailure);
+
+TEST_F(StratifiedTrainerInputTest, FailedRetrainKeepsCompleteTreeAndStats) {
+  auto trainer = IndexFactory::CreateTrainer("StratifiedClusterTrainer");
+  ASSERT_NE(nullptr, trainer);
+  Params params;
+  params.set(STRATIFIED_TRAINER_CLUSTER_COUNT, "2*1");
+  params.set(STRATIFIED_TRAINER_CLASS_NAME, "TwoParents*SecondChildFailure");
+  ASSERT_EQ(0, trainer->init(IndexMeta(IndexMeta::DT_FP32, 1), params));
+  auto full = std::make_shared<TrainerTestHolder>();
+  auto small = std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(1);
+  for (uint32_t i = 0; i < 4; ++i) {
+    ailego::NumericalVector<float> row(1);
+    row[0] = static_cast<float>(i);
+    small->emplace(i, row);
+  }
+  auto check_tree = [&](size_t count) {
+    EXPECT_EQ(count, trainer->stats().trained_count());
+    IndexCluster::CentroidList tree;
+    ASSERT_EQ(0, IndexCluster::Deserialize(trainer->meta(), trainer->indexes(),
+                                           &tree));
+    ASSERT_EQ(2u, tree.size());
+    for (auto &parent : tree) {
+      ASSERT_EQ(1u, parent.subitems().size());
+      EXPECT_EQ(count / 2, parent.subitems().front().follows());
+    }
+  };
+  ASSERT_EQ(0, trainer->train(threads, full));
+  check_tree(16);
+  // With one worker, the first parent has completed before the second fails.
+  for (auto error :
+       {IndexError_Busy, IndexError_ReadData, IndexError_NoMemory}) {
+    calls.child_result = error;
+    calls.mount_calls = 0;
+    ASSERT_EQ(error, trainer->train(threads, small));
+    EXPECT_EQ(2u, calls.mount_calls);
+    check_tree(16);
+  }
+  calls.child_result = 0;
+  ASSERT_EQ(0, trainer->train(threads, small));
+  check_tree(4);
+}
+
+class RejectChildSubmission : public SingleQueueIndexThreads {
+ public:
+  struct Group : public TaskGroup {
+    void submit(ailego::ClosureHandler &&task) override {
+      if (pending) throw std::bad_alloc();
+      pending = std::move(task);
+    }
+    bool is_finished() const override {
+      return !pending;
+    }
+    void wait_finish() override {
+      if (pending) pending->run();
+      pending.reset();
+      waited = true;
+    }
+    ailego::ClosureHandler pending;
+    bool waited = false;
+  };
+  RejectChildSubmission() : SingleQueueIndexThreads(1, false) {}
+  TaskGroup::Pointer make_group() override {
+    return group;
+  }
+  std::shared_ptr<Group> group = std::make_shared<Group>();
+};
+
+TEST_F(StratifiedTrainerInputTest,
+       ChildSetupFailurePreservesSeedsAndDrainsTasks) {
+  IndexMeta meta(IndexMeta::DT_FP32, 1);
+  auto input = std::make_shared<CompactIndexFeatures>(meta);
+  for (float v : {0.f, 1.f}) input->emplace(&v);
+  Params params;
+  params.set(STRATIFIED_CLUSTER_FIRST_CLASS, "TwoParents");
+  params.set(STRATIFIED_CLUSTER_SECOND_CLASS, "MissingChildCluster");
+  auto cluster = IndexFactory::CreateCluster("StratifiedCluster");
+  ASSERT_NE(nullptr, cluster);
+  ASSERT_EQ(0, cluster->init(meta, params));
+  ASSERT_EQ(0, cluster->mount(input));
+  float seed = 9;
+  IndexCluster::CentroidList cents;
+  cents.emplace_back(&seed, sizeof(seed));
+  const auto original = cents.front().buffer();
+  ASSERT_EQ(IndexError_NoExist, cluster->cluster(threads, cents));
+  ASSERT_EQ(1u, cents.size());
+  EXPECT_EQ(original, cents.front().buffer());
+
+  params.set(STRATIFIED_CLUSTER_SECOND_CLASS, "RecordingHolderCluster");
+  ASSERT_EQ(0, cluster->update(params));
+  auto rejecting = std::make_shared<RejectChildSubmission>();
+  EXPECT_EQ(IndexError_NoMemory, cluster->cluster(rejecting, cents));
+  EXPECT_TRUE(rejecting->group->waited);
+  EXPECT_TRUE(rejecting->group->is_finished());
+  ASSERT_EQ(1u, cents.size());
+  EXPECT_EQ(original, cents.front().buffer());
+  ASSERT_EQ(0, cluster->cluster(threads, cents));
+  ASSERT_EQ(2u, cents.size());
+  for (const auto &parent : cents) EXPECT_EQ(1u, parent.subitems().size());
+}
 
 TEST_F(StratifiedTrainerInputTest, FullSamplesUseHolderAndPreserveOrder) {
   for (uint32_t sample_count : {0u, 16u, 32u}) {
