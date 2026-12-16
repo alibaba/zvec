@@ -3399,6 +3399,11 @@ TEST_P(ParquetReadBudgetTest,
     std::vector<FakeEntry> entries{
         {ailego::FileHelper::PathFromUtf8("中文目录/scalar.3.parquet")},
         {ailego::FileHelper::PathFromUtf8("中文目录/scalar.index.42.rocksdb")},
+        {ailego::FileHelper::PathFromUtf8("中文目录/scalar.index.rocksdb")},
+        {ailego::FileHelper::PathFromUtf8("中文目录/scalar.parquet")},
+        {ailego::FileHelper::PathFromUtf8("中文目录/scalar.ipc")},
+        {ailego::FileHelper::PathFromUtf8("中文目录/fts.rocksdb")},
+        {ailego::FileHelper::PathFromUtf8("中文目录/.wal")},
         {ailego::FileHelper::PathFromUtf8("中文目录/ignore_me.txt")},
     };
     FailingDirectoryIterator it(entries,

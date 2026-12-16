@@ -84,19 +84,23 @@ inline bool ParseZvecBlockId(std::string_view name, BlockID *out) {
     return s.size() >= suffix.size() &&
            s.substr(s.size() - suffix.size()) == suffix;
   };
-  if (ends_with(name, ".wal")) {
+  if (ends_with(name, ".wal") && name.size() > 4) {
     return parse_u32(name.substr(0, name.size() - 4), out);
   }
-  if (starts_with(name, "scalar.index.") && ends_with(name, ".rocksdb")) {
+  if (starts_with(name, "scalar.index.") && ends_with(name, ".rocksdb") &&
+      name.size() > 13 + 8) {
     return parse_u32(name.substr(13, name.size() - 13 - 8), out);
   }
-  if (starts_with(name, "scalar.") && ends_with(name, ".ipc")) {
+  if (starts_with(name, "scalar.") && ends_with(name, ".ipc") &&
+      name.size() > 7 + 4) {
     return parse_u32(name.substr(7, name.size() - 7 - 4), out);
   }
-  if (starts_with(name, "scalar.") && ends_with(name, ".parquet")) {
+  if (starts_with(name, "scalar.") && ends_with(name, ".parquet") &&
+      name.size() > 7 + 8) {
     return parse_u32(name.substr(7, name.size() - 7 - 8), out);
   }
-  if (starts_with(name, "fts.") && ends_with(name, ".rocksdb")) {
+  if (starts_with(name, "fts.") && ends_with(name, ".rocksdb") &&
+      name.size() > 4 + 8) {
     return parse_u32(name.substr(4, name.size() - 4 - 8), out);
   }
   if (ends_with(name, ".proxima")) {
