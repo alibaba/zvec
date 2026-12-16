@@ -406,14 +406,11 @@ TEST(PqTrainingSamples, TrainingReleasesBorrowedSourceAfterWorkersFinish) {
 }
 
 // Pick a row width above the string inline capacity. NumericalVectorArray
-// appends the first row to a fresh string once per chunk. Measure the capacity
-// using this standard library rather than hardcoding a growth policy.
+// appends the first row to a fresh string once per chunk.
 constexpr size_t kWidth = 43;
 constexpr size_t kDim = 2 * kWidth;
 size_t FirstRowBytes() {
-  std::string row;
-  row.append(kWidth * sizeof(float), 'x');
-  return row.capacity() + 1;
+  return AllocationProbe::FirstRowBytes(kWidth * sizeof(float));
 }
 
 IndexMeta TrainingMeta() {
@@ -484,7 +481,9 @@ TYPED_TEST(PqPublication, FirstTrainingReusesInitBufferEvenAfterFailure) {
 
   // The first successful train must not allocate a second full codebook.
   constexpr size_t k = std::is_same_v<TypeParam, PqInt8Quantizer> ? 256 : 16;
-  AllocationProbe codebook{k * kDim * sizeof(float), false, 1};
+  const size_t bytes =
+      AllocationProbe::VectorBytes<uint8_t>(k * kDim * sizeof(float));
+  AllocationProbe codebook{bytes, false, 1};
   ASSERT_EQ(0, codebook.train(pq, input));
   EXPECT_EQ(0, codebook.hits.load());
   Snapshot original;
@@ -522,9 +521,11 @@ TYPED_TEST(PqPublication, ChunkAndTableFailuresPreserveTrainedOrRestoredModel) {
     // The SDC table (FastScan uses a zero vector for the norms) is built
     // after both chunks have finished writing the new codebook.
     constexpr size_t k = std::is_same_v<TypeParam, PqInt8Quantizer> ? 256 : 16;
-    constexpr size_t elements =
-        std::is_same_v<TypeParam, PqFastQuantizer> ? kWidth : 2 * k * k;
-    AllocationProbe table{elements * sizeof(float), false, 1};
+    const size_t bytes =
+        std::is_same_v<TypeParam, PqFastQuantizer>
+            ? AllocationProbe::VectorBytes<uint8_t>(kWidth * sizeof(float))
+            : AllocationProbe::VectorBytes<float>(2 * k * k);
+    AllocationProbe table{bytes, false, 1};
     EXPECT_EQ(core::IndexError_NoMemory, table.train(*pq, input));
     EXPECT_EQ(1, table.hits.load());
     before.check(*pq);

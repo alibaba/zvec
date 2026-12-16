@@ -20,11 +20,16 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <vector>
 #include <ailego/pattern/scope_guard.h>
 #include <zvec/core/framework/index_holder.h>
 
 // Include in just one translation unit of a test executable.
 namespace {
+
+// The allocator can request extra space for alignment, e.g. for large
+// buffers on MSVC. Observe the request on the calibrating thread only.
+thread_local volatile size_t last_request_bytes = 0;
 
 // Intercept one allocation in this test binary only. Workers are joined
 // before train returns, so the probe and optional weak reference outlive them.
@@ -42,21 +47,34 @@ struct AllocationProbe {
   size_t outer_row_bytes = 0;
   std::atomic<int> outer_hits{0};
 
+  template <class Buffer, class Fill>
+  static size_t Measure(Fill fill) {
+    Buffer buffer;
+    last_request_bytes = 0;
+    fill(buffer);
+    // Pass the buffer to an opaque call. GCC can elide the allocation
+    // even when data() is stored in a volatile pointer.
+    void (*volatile observe)(const void *) = [](const void *) {};
+    observe(buffer.data());
+    return last_request_bytes;
+  }
+
+  static size_t FirstRowBytes(size_t row_bytes) {
+    return Measure<std::string>([&](auto &row) { row.append(row_bytes, 'x'); });
+  }
+
+  template <class T>
+  static size_t VectorBytes(size_t count) {
+    return Measure<std::vector<T>>([&](auto &v) { v.resize(count); });
+  }
+
   static AllocationProbe LloydBatch(size_t row_bytes, bool nested = false,
                                     int occurrence = 1) {
-    // NumericalVectorArray and NibbleVectorArray resize an empty string to
-    // hold a transposed batch. Match the capacity of this standard library.
-    std::string batch, first;
-    batch.resize(32 * row_bytes);
-    if (nested) first.append(row_bytes, 'x');
-    return {batch.capacity() + 1,
-            true,
-            occurrence,
-            std::this_thread::get_id(),
-            0,
-            nullptr,
-            false,
-            nested ? first.capacity() + 1 : 0};
+    // NumericalVectorArray and NibbleVectorArray resize an empty string.
+    const size_t bytes = Measure<std::string>(
+        [&](auto &batch) { batch.resize(32 * row_bytes); });
+    return {bytes, true,    occurrence, std::this_thread::get_id(),
+            0,     nullptr, false,      nested ? FirstRowBytes(row_bytes) : 0};
   }
 
   template <class Fn>
@@ -75,6 +93,7 @@ struct AllocationProbe {
 }  // namespace
 
 void *operator new(std::size_t size) {
+  last_request_bytes = size;
   if (auto *probe = active_probe.load();
       probe && (std::this_thread::get_id() != probe->caller) == probe->worker) {
     // Outer PQ and MultiChunk workers append a row before constructing
