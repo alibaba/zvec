@@ -24,6 +24,11 @@ namespace zvec::detail {
 // Arrow buffers can outlive the reader and its cache entry.
 arrow::MemoryPool *parquet_memory_pool();
 
+// Best-effort synchronous eviction in bounded passes until `needed` bytes are
+// available or a pass makes no progress. Callers remain responsible for the
+// real allocation and RSS admission check.
+void reclaim_parquet_budget(size_t needed);
+
 // Tracks the exact byte count refused by parquet_memory_pool() on the current
 // thread so callers can distinguish unrecoverable builder growth from decode
 // batch contention without type-specific size estimates.

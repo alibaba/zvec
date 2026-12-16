@@ -572,8 +572,7 @@ arrow::Result<std::shared_ptr<arrow::Array>> ReadUniqueSelectedRows(
           } else if (failed_bytes > 0) {
             auto &budget = ailego::MemoryLimitPool::get_instance();
             if (budget.capacity() > 0) {
-              ailego::BlockEvictionQueue::get_instance().reclaim_for_allocation(
-                  failed_bytes);
+              detail::reclaim_parquet_budget(failed_bytes);
               // Even with no active decode batch, the output builder still
               // needs at least `failed_bytes` for this exact growth step.
               *retryable = budget.available() >= failed_bytes;

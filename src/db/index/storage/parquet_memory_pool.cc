@@ -61,9 +61,19 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
       if (bytes >= kMapThreshold && budget.capacity()) {
         mapping = budget.try_acquire_workspace_buffer(bytes, false);
         if (!mapping) {
-          ailego::BlockEvictionQueue::get_instance().reclaim_for_allocation(
-              bytes);
-          mapping = budget.try_acquire_workspace_buffer(bytes, false);
+          const size_t needed = Budget::workspace_buffer_charge(bytes);
+          auto &queue = ailego::BlockEvictionQueue::get_instance();
+          constexpr int kMaxReclaimPasses = 16;
+          for (int pass = 0; pass < kMaxReclaimPasses && !mapping; ++pass) {
+            const size_t before = budget.available();
+            const size_t shortfall =
+                needed > before ? (needed - before) : needed;
+            const size_t evicted = queue.reclaim_for_allocation(shortfall);
+            mapping = budget.try_acquire_workspace_buffer(bytes, false);
+            if (!mapping && evicted == 0 && budget.available() <= before) {
+              break;
+            }
+          }
         }
         if (!mapping) {
           g_last_refused_bytes = Budget::workspace_buffer_charge(bytes);
@@ -165,6 +175,21 @@ size_t last_parquet_allocation_failure_bytes() noexcept {
   return g_last_refused_bytes;
 }
 
+void reclaim_parquet_budget(size_t needed) {
+  auto &budget = Budget::get_instance();
+  if (!needed || !budget.capacity() || budget.available() >= needed) return;
+  auto &queue = ailego::BlockEvictionQueue::get_instance();
+  constexpr int kMaxReclaimPasses = 16;
+  for (int pass = 0; pass < kMaxReclaimPasses && budget.available() < needed;
+       ++pass) {
+    const size_t before = budget.available();
+    const size_t evicted = queue.reclaim_for_allocation(needed - before);
+    if (evicted == 0 && budget.available() <= before) {
+      break;
+    }
+  }
+}
+
 arrow::Result<std::shared_ptr<parquet::FileMetaData>>
 read_managed_parquet_footer(
     const std::shared_ptr<arrow::io::RandomAccessFile> &file,
@@ -199,10 +224,7 @@ read_managed_parquet_footer(
     return arrow::Status::CapacityError("Parquet footer is too large");
   }
   const size_t charge = bytes * kExpansion + kOverhead;
-  auto &budget = Budget::get_instance();
-  if (budget.capacity() && budget.available() < charge) {
-    ailego::BlockEvictionQueue::get_instance().reclaim_for_allocation(charge);
-  }
+  reclaim_parquet_budget(charge);
   auto owner = std::make_shared<Footer>();
   properties.set_footer_read_size(bytes + footer.size());
   owner->reservation.add_for_allocation(charge, [&] {

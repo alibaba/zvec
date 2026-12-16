@@ -2423,3 +2423,88 @@ TEST_F(BufferPoolStoreTest, SparseSelectionUnrecoverableOomDoesNotRetryDecode) {
     }
   }
 }
+
+TEST_F(BufferPoolStoreTest, MappingReclaimsAcrossMultipleSmallEvictionPasses) {
+  // Populate many small evictable column entries (< 1 system page each) so a
+  // single reclaim_for_allocation(needed) pass (capped by ceil(needed / page))
+  // cannot free enough bytes for a >= 256 KiB workspace mapping.
+  constexpr int kCols = 96;
+  constexpr int kRows = 512;  // 512 * 8 B = 4 KiB per column (< 16 KiB page).
+  arrow::FieldVector fields;
+  arrow::ArrayVector arrays;
+  fields.reserve(kCols);
+  arrays.reserve(kCols);
+  for (int c = 0; c < kCols; ++c) {
+    fields.push_back(arrow::field("c" + std::to_string(c), arrow::int64()));
+    arrow::Int64Builder b;
+    ASSERT_TRUE(b.Reserve(kRows).ok());
+    for (int r = 0; r < kRows; ++r) {
+      ASSERT_TRUE(b.Append(static_cast<int64_t>(c) * 1000 + r).ok());
+    }
+    arrays.push_back(b.Finish().ValueOrDie());
+  }
+  const std::string small_path = parquet_path + ".many_small.parquet";
+  {
+    auto out = arrow::io::FileOutputStream::Open(small_path).ValueOrDie();
+    auto props = parquet::WriterProperties::Builder().build();
+    auto writer = parquet::arrow::FileWriter::Open(
+                      *arrow::schema(fields), arrow::default_memory_pool(), out,
+                      props)
+                      .ValueOrDie();
+    ASSERT_TRUE(writer->WriteTable(*arrow::Table::Make(arrow::schema(fields),
+                                                       arrays, kRows))
+                    .ok());
+    ASSERT_TRUE(writer->Close().ok());
+  }
+  auto cleanup =
+      ailego::ScopeGuard::Make([&] { std::remove(small_path.c_str()); });
+
+  BufferPoolForwardStore store(small_path);
+  ASSERT_TRUE(store.open().ok());
+  std::vector<std::string> col_names;
+  col_names.reserve(kCols);
+  for (int c = 0; c < kCols; ++c) col_names.push_back("c" + std::to_string(c));
+
+  RecycleCache();
+  // Warm all 96 small 4 KiB columns (~384 KiB evictable across 96 entries).
+  {
+    auto reader = store.scan(col_names);
+    ASSERT_NE(reader, nullptr);
+    std::shared_ptr<arrow::RecordBatch> batch;
+    ASSERT_TRUE(reader->ReadNext(&batch).ok());
+    ASSERT_NE(batch, nullptr);
+    ASSERT_EQ(batch->num_rows(), kRows);
+  }
+
+  auto &mem = ailego::MemoryLimitPool::get_instance();
+  constexpr size_t kRequestBytes = 288u << 10;  // >= 256 KiB mapping threshold.
+  constexpr size_t kInitialHeadroom = 128u << 10;
+  const size_t avail = mem.available();
+  ASSERT_GT(avail, kInitialHeadroom);
+  const size_t charge = avail - kInitialHeadroom;
+  ASSERT_TRUE(mem.try_charge_external(charge));
+  auto release =
+      ailego::ScopeGuard::Make([&] { mem.release_external(charge); });
+
+  auto *arrow_pool = detail::parquet_memory_pool();
+  uint8_t *buf = nullptr;
+  // Multi-pass reclamation must evict enough 4 KiB entries to satisfy the
+  // 288 KiB mapping (including page alignment + WorkspaceBuffer overhead).
+  ASSERT_TRUE(arrow_pool->Allocate(kRequestBytes, &buf).ok());
+  ASSERT_NE(buf, nullptr);
+  arrow_pool->Free(buf, kRequestBytes);
+
+  // With nothing left to evict and insufficient headroom, Allocate must fail
+  // finitely with OutOfMemory.
+  RecycleCache();
+  const size_t avail2 = mem.available();
+  ASSERT_GT(avail2, 64u << 10);
+  const size_t charge2 = avail2 - (64u << 10);
+  ASSERT_TRUE(mem.try_charge_external(charge2));
+  auto release2 =
+      ailego::ScopeGuard::Make([&] { mem.release_external(charge2); });
+  uint8_t *buf2 = nullptr;
+  auto oom = arrow_pool->Allocate(kRequestBytes, &buf2);
+  EXPECT_TRUE(oom.IsOutOfMemory()) << oom.ToString();
+  EXPECT_EQ(buf2, nullptr);
+}

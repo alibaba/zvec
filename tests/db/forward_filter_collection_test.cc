@@ -2824,6 +2824,57 @@ TEST_P(ParquetReadBudgetTest, BatchFetchValidatesSharedLayoutOnceAcrossBlocks) {
   }
 }
 
+TEST_P(ParquetReadBudgetTest, WideTable140FlushesOptimizeThenImmediateFetch) {
+  constexpr int kFields = 48;
+  constexpr int kFlushes = 140;
+
+  CollectionSchema schema("wide_140_flushes_fetch");
+  schema.set_max_doc_count_per_segment(1000);
+  for (int f = 0; f < kFields; ++f) {
+    schema.add_field(std::make_shared<FieldSchema>("s" + std::to_string(f),
+                                                   DataType::STRING, false));
+  }
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+  std::vector<std::string> pks;
+  pks.reserve(kFlushes);
+  for (int i = 0; i < kFlushes; ++i) {
+    Doc doc;
+    const std::string pk = "pk_" + std::to_string(i);
+    doc.set_pk(pk);
+    for (int f = 0; f < kFields; ++f) {
+      std::string val =
+          "r" + std::to_string(i) + "_f" + std::to_string(f) + "_";
+      val.append(3010 - val.size(), static_cast<char>('a' + (f % 26)));
+      doc.set<std::string>("s" + std::to_string(f), std::move(val));
+    }
+    ASSERT_NO_FATAL_FAILURE(insert_rows({std::move(doc)}));
+    ASSERT_TRUE(collection_->flush().ok()) << "flush " << i;
+    pks.push_back(pk);
+  }
+
+  ASSERT_NO_FATAL_FAILURE(reopen(/*read_only=*/false));
+  ASSERT_TRUE(collection_->optimize().ok());
+
+  // Immediately fetch all 140 wide docs three times under the default 100 MiB
+  // memory limit; bounded multi-pass reclamation must reclaim small cached
+  // entries instead of failing on Parquet mapping admission.
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    SCOPED_TRACE("attempt=" + std::to_string(attempt));
+    auto res = collection_->fetch(pks);
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    ASSERT_EQ(res->size(), static_cast<size_t>(kFlushes));
+    for (int i = 0; i < kFlushes; ++i) {
+      const auto &doc = res->at(pks[i]);
+      ASSERT_NE(doc, nullptr);
+      auto s0 = doc->get<std::string>("s0");
+      ASSERT_TRUE(s0.has_value());
+      EXPECT_EQ(s0->size(), 3010u);
+      EXPECT_EQ(s0->rfind("r" + std::to_string(i) + "_f0_", 0), 0u);
+    }
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(Buffered, ParquetReadBudgetTest,
                          testing::Values(false));
 
