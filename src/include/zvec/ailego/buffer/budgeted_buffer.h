@@ -29,24 +29,6 @@ using OptionalBudgetedString =
     std::basic_string<char, std::char_traits<char>,
                       OptionalBudgetedAllocator<char>>;
 
-// Exact heap charge for a BudgetedString holding `bytes` payload bytes
-// (matching STL capacity alignment plus BudgetedAllocator::Header).
-inline size_t BudgetedStringAllocationBytes(size_t bytes) noexcept {
-  if (bytes <= BudgetedString().capacity()) return 0;
-#if defined(_MSC_VER)
-  constexpr size_t kAlign = 16;
-#elif defined(_LIBCPP_VERSION)
-  constexpr size_t kAlign = sizeof(void *);
-#else
-  constexpr size_t kAlign = 1;
-#endif
-  if (bytes >= std::numeric_limits<size_t>::max() - kAlign) {
-    return std::numeric_limits<size_t>::max();
-  }
-  const size_t chars = ((bytes + 1) + (kAlign - 1)) & ~(kAlign - 1);
-  return BudgetedAllocator<char>::allocation_bytes(chars);
-}
-
 // Reserve standard-string outputs before passing them to legacy conversion
 // APIs. Replacing a buffer charges the overlap and preserves it on rejection.
 inline void ReserveStringCapacity(std::string &value, MemoryReservation &memory,

@@ -38,15 +38,6 @@ class BudgetedAllocator {
     // NOLINTNEXTLINE(bugprone-sizeof-expression)
     return (std::numeric_limits<size_t>::max() - sizeof(Header)) / sizeof(T);
   }
-  static constexpr size_t allocation_bytes(size_t n) noexcept {
-    if (n == 0) return 0;
-    // NOLINTNEXTLINE(bugprone-sizeof-expression)
-    constexpr size_t kMax =
-        (std::numeric_limits<size_t>::max() - sizeof(Header)) / sizeof(T);
-    if (n > kMax) return std::numeric_limits<size_t>::max();
-    // NOLINTNEXTLINE(bugprone-sizeof-expression)
-    return sizeof(Header) + n * sizeof(T);
-  }
   using is_always_equal = std::true_type;
   BudgetedAllocator() = default;
   template <typename U>

@@ -25,7 +25,6 @@
 #include <zvec/core/framework/index_factory.h>
 #include "metric/metric_params.h"
 #include "quantizer/record_quantizer.h"
-#include "utility/budgeted_input_policy.h"
 #include "utility/lloyd_status.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/temporary_buffer_storage.h"
@@ -162,8 +161,7 @@ class OptKmeansAlgorithm : public WorkspaceCluster {
   // Consume each input before advancing its iterator. The optional backing
   // stores exactly the same transposed matrix without retaining it on the heap.
   template <typename Algorithm>
-  int load_features(Algorithm &algorithm, const IndexHolder::Pointer &holder,
-                    bool seeded) {
+  int load_features(Algorithm &algorithm, const IndexHolder::Pointer &holder) {
     using StoreType = typename Algorithm::StoreType;
     const size_t count = holder ? holder->count() : features_->count();
     const size_t dimensions = cluster_dimension();
@@ -179,103 +177,23 @@ class OptKmeansAlgorithm : public WorkspaceCluster {
     if constexpr (Algorithm::kBudgeted) {
       const size_t full_rows = Algorithm::full_batch_rows(count);
       const size_t matrix_bytes = full_rows * bytes;
-      const auto &pool = ailego::MemoryLimitPool::get_instance();
-      const bool pool_active = pool.capacity() != 0;
+      const bool pool_active =
+          ailego::MemoryLimitPool::get_instance().capacity() != 0;
       bool page_matrix = !buffered_storage_path_.empty();
       if (!page_matrix && pool_active && matrix_bytes != 0) {
-        auto sat_add = [](size_t a, size_t b) {
-          return a <= std::numeric_limits<size_t>::max() - b
-                     ? a + b
-                     : std::numeric_limits<size_t>::max();
-        };
-        auto sat_mul = [](size_t a, size_t b) {
-          return b == 0 || a <= std::numeric_limits<size_t>::max() / b
-                     ? a * b
-                     : std::numeric_limits<size_t>::max();
-        };
         const size_t batch_bytes = Algorithm::BatchCount * bytes;
-        const size_t tail_bytes = (count - full_rows) * bytes;
-        const size_t k = algorithm.k_value();
-        const size_t matrix_alloc =
-            ailego::BudgetedStringAllocationBytes(matrix_bytes);
-        const size_t batch_alloc =
-            ailego::BudgetedStringAllocationBytes(batch_bytes);
-        const size_t tail_alloc =
-            ailego::BudgetedStringAllocationBytes(tail_bytes);
-        const size_t centroids_alloc =
-            ailego::BudgetedStringAllocationBytes(sat_mul(k, bytes));
-        const size_t context_alloc =
-            Algorithm::ContextType::estimated_bytes(k, dimensions);
-        const size_t holder_workspace =
-            HolderIteratorWorkspaceBytes(holder.get());
-        const size_t aligned_alloc =
-            record_dimension_
-                ? ailego::BudgetedAllocator<StoreType>::allocation_bytes(
-                      dimensions)
+        const size_t overhead =
+            TemporaryBufferStorage::EstimatedOverheadBytes(matrix_bytes);
+        // Decide purely from matrix size vs paging overhead, independent of
+        // remaining pool headroom, and require a clear net workspace saving
+        // before opening temporary storage.
+        const size_t min_paging_savings =
+            std::max<size_t>(1UL << 20, overhead / 4);
+        const size_t net_saving =
+            matrix_bytes > batch_bytes && matrix_bytes - batch_bytes > overhead
+                ? matrix_bytes - batch_bytes - overhead
                 : 0;
-
-        // Estimate resident minimum peak per lifetime phase using the actual
-        // allocator, context, holder, and K-MC2 charge formulas.
-        const size_t import_peak = sat_add(
-            sat_add(sat_add(matrix_alloc, batch_alloc), holder_workspace),
-            aligned_alloc);
-
-        size_t init_peak =
-            sat_add(sat_add(matrix_alloc, tail_alloc), centroids_alloc);
-        if (!seeded) {
-          turbo::Kmc2CentroidsGenerator<Algorithm, IndexThreads> generator;
-          generator.set_chain_length(markov_chain_length_);
-          generator.set_assumption_free(assumption_free_);
-          init_peak = sat_add(init_peak, generator.estimated_scratch_bytes(
-                                             count, k, bytes, batch_bytes,
-                                             algorithm.spherical()));
-        } else {
-          init_peak = sat_add(init_peak, aligned_alloc);
-        }
-
-        const size_t lloyd_peak = sat_add(
-            sat_add(sat_add(matrix_alloc, tail_alloc),
-                    sat_add(sat_mul(centroids_alloc, 2), context_alloc)),
-            batch_alloc);
-
-        const size_t output_bytes =
-            record_dimension_ ? meta_.element_size()
-                              : IndexMeta::ElementSizeof(meta_.data_type(),
-                                                         meta_.dimension());
-        size_t output_string_peak = 0;
-        if (k > 0 && output_bytes > std::string().capacity()) {
-          // Match ReserveStringCapacity: each completed centroid retains
-          // replacement.capacity() + 1 while the active slot transiently
-          // reserves (output_bytes + 1) * 2.
-          const size_t string_alloc =
-              ailego::BudgetedStringAllocationBytes(output_bytes);
-          const size_t alloc_header =
-              ailego::BudgetedAllocator<char>::allocation_bytes(1) - 1;
-          const size_t retained_output =
-              string_alloc >= alloc_header ? string_alloc - alloc_header : 0;
-          const size_t transient_output = sat_mul(sat_add(output_bytes, 1), 2);
-          output_string_peak =
-              sat_add(sat_mul(k - 1, retained_output), transient_output);
-        }
-        const size_t candidate_alloc = sat_add(
-            sat_mul(k, sizeof(IndexCluster::Centroid)), output_string_peak);
-        const size_t publish_peak =
-            sat_add(sat_add(centroids_alloc, context_alloc), candidate_alloc);
-
-        const size_t resident_peak =
-            std::max({import_peak, init_peak, lloyd_peak, publish_peak});
-
-        size_t reclaimable_room = pool.capacity();
-        for (size_t fixed : {pool.metadata_used(), pool.external_used()}) {
-          reclaimable_room =
-              fixed >= reclaimable_room ? 0 : reclaimable_room - fixed;
-        }
-        if (resident_peak > reclaimable_room) {
-          const size_t storage_overhead =
-              TemporaryBufferStorage::EstimatedOverheadBytes(matrix_bytes);
-          const size_t paging_overhead = sat_add(storage_overhead, batch_alloc);
-          page_matrix = matrix_alloc > paging_overhead;
-        }
+        page_matrix = net_saving >= min_paging_savings;
       }
       if (page_matrix && matrix_bytes != 0) {
         int ret = TemporaryBufferStorage::CreateWithDefault(
@@ -867,7 +785,7 @@ class TypedOptKmeansAlgorithm final : public OptKmeansAlgorithm {
     Algorithm algorithm(centroid_count, cluster_dimension(), Spherical);
 
     // Mount directly into the algorithm's matrix.
-    int ret = load_features(algorithm, holder, !cents.empty());
+    int ret = load_features(algorithm, holder);
     if (ret != 0) {
       return ret;
     }

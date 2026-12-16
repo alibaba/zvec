@@ -108,10 +108,6 @@ class BinaryConverterHolder : public IndexHolder,
     return ShouldBudgetWorkspace(front_.get());
   }
 
-  size_t iterator_workspace_bytes() const noexcept override {
-    return HolderIteratorWorkspaceBytes(front_.get());
-  }
-
   //! Retrieve dimension
   size_t dimension() const override {
     return ailego::BinaryQuantizer::EncodedSizeInBinary32(front_->dimension()) *
