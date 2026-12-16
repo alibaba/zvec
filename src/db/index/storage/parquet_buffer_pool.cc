@@ -438,37 +438,14 @@ ParquetBufferPool::read_uncached(
   return owned;
 }
 
-arrow::Result<std::shared_ptr<arrow::Array>> ParquetBufferPool::read_selected(
-    const ParquetFileContext &context, int column, int row_group,
-    const std::vector<uint64_t> &rows) try {
-  LoadSlot slot(*this);
-  ARROW_ASSIGN_OR_RAISE(auto reader, context.buffer_id.open_reader());
-  const auto metadata = reader->parquet_reader()->metadata();
-  if (rows.empty() || column < 0 || column >= metadata->num_columns() ||
-      row_group < 0 || row_group >= metadata->num_row_groups()) {
-    return arrow::Status::Invalid("Invalid Parquet selection");
-  }
-  // Zvec stores one physical leaf per field, including list fields.
-  const auto group = metadata->RowGroup(row_group);
-  const auto bytes = group->ColumnChunk(column)->total_uncompressed_size();
-  if (group->num_rows() <= 0 || bytes < 0) {
-    return arrow::Status::Invalid("Invalid Parquet column metadata");
-  }
-  constexpr int64_t kTargetBytes = 256 * 1024;
-  const int64_t width = std::min(bytes / group->num_rows(), kTargetBytes);
-  reader->set_batch_size(
-      std::clamp<int64_t>(kTargetBytes / (width + 1), 1, 4096));
+namespace {
+using Positions = std::vector<size_t, ailego::BudgetedAllocator<size_t>>;
+
+arrow::Result<std::shared_ptr<arrow::Array>> ReadSelectedRows(
+    parquet::arrow::FileReader &reader, int column, int row_group,
+    const std::vector<uint64_t> &rows, const Positions &order) try {
   ARROW_ASSIGN_OR_RAISE(auto batches,
-                        reader->GetRecordBatchReader({row_group}, {column}));
-  // Decode in file order, then gather in request order (including duplicates).
-  using Positions = std::vector<size_t, ailego::BudgetedAllocator<size_t>>;
-  Positions order(rows.size());
-  std::iota(order.begin(), order.end(), 0);
-  std::sort(order.begin(), order.end(),
-            [&](size_t a, size_t b) { return rows[a] < rows[b]; });
-  if (rows[order.back()] >= static_cast<uint64_t>(group->num_rows())) {
-    return arrow::Status::IndexError("Invalid Parquet row");
-  }
+                        reader.GetRecordBatchReader({row_group}, {column}));
   auto *pool = detail::parquet_memory_pool();
   if (batches->schema()->num_fields() != 1) {
     return arrow::Status::Invalid("Expected one Parquet column");
@@ -503,6 +480,49 @@ arrow::Result<std::shared_ptr<arrow::Array>> ParquetBufferPool::read_selected(
     ARROW_RETURN_NOT_OK(values->AppendArraySlice(source, pos, 1));
   }
   return values->Finish();
+} catch (const parquet::ParquetStatusException &error) {
+  return error.status();
+}
+}  // namespace
+
+arrow::Result<std::shared_ptr<arrow::Array>> ParquetBufferPool::read_selected(
+    const ParquetFileContext &context, int column, int row_group,
+    const std::vector<uint64_t> &rows) try {
+  LoadSlot slot(*this);
+  ARROW_ASSIGN_OR_RAISE(auto reader, context.buffer_id.open_reader());
+  const auto metadata = reader->parquet_reader()->metadata();
+  if (rows.empty() || column < 0 || column >= metadata->num_columns() ||
+      row_group < 0 || row_group >= metadata->num_row_groups()) {
+    return arrow::Status::Invalid("Invalid Parquet selection");
+  }
+  // Zvec stores one physical leaf per field, including list fields.
+  const auto group = metadata->RowGroup(row_group);
+  const auto bytes = group->ColumnChunk(column)->total_uncompressed_size();
+  if (group->num_rows() <= 0 || bytes < 0) {
+    return arrow::Status::Invalid("Invalid Parquet column metadata");
+  }
+  constexpr int64_t kTargetBytes = 256 * 1024;
+  const int64_t width = std::min(bytes / group->num_rows(), kTargetBytes);
+  // Decode in file order, then gather in request order (including duplicates).
+  Positions order(rows.size());
+  std::iota(order.begin(), order.end(), 0);
+  std::sort(order.begin(), order.end(),
+            [&](size_t a, size_t b) { return rows[a] < rows[b]; });
+  if (rows[order.back()] >= static_cast<uint64_t>(group->num_rows())) {
+    return arrow::Status::IndexError("Invalid Parquet row");
+  }
+
+  // Dictionary indices can be much smaller than the decoded values. Retry
+  // with a fresh stream and builder, releasing the failed batch first.
+  int64_t batch_size = std::min<int64_t>(
+      group->num_rows(),
+      std::clamp<int64_t>(kTargetBytes / (width + 1), 1, 4096));
+  for (;;) {
+    reader->set_batch_size(batch_size);
+    auto result = ReadSelectedRows(*reader, column, row_group, rows, order);
+    if (batch_size == 1 || !result.status().IsOutOfMemory()) return result;
+    batch_size = std::max<int64_t>(1, batch_size / 8);
+  }
 } catch (const std::bad_alloc &) {
   return arrow::Status::OutOfMemory("Parquet row selection");
 } catch (const parquet::ParquetStatusException &error) {

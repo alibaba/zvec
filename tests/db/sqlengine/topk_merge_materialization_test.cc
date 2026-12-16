@@ -651,7 +651,8 @@ class MinimalFetchSegment : public MockSegment {
   }
 
   TablePtr fetch(const std::vector<std::string> &columns,
-                 const std::vector<int> &indices) const override {
+                 const std::vector<int> &indices,
+                 std::atomic<bool> * = nullptr) const override {
     arrow::FieldVector fields;
     std::vector<std::shared_ptr<arrow::Array>> arrays;
     for (const auto &col : columns) {

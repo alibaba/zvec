@@ -321,7 +321,8 @@ class MockSegment : public Segment {
   }
 
   TablePtr fetch(const std::vector<std::string> &columns,
-                 const std::vector<int> &indices) const override {
+                 const std::vector<int> &indices,
+                 std::atomic<bool> * = nullptr) const override {
     std::string s = "";
     for (auto i : indices) {
       s += std::to_string(i);
@@ -341,7 +342,8 @@ class MockSegment : public Segment {
   }
 
   ExecBatchPtr fetch(const std::vector<std::string> &columns,
-                     int segment_doc_id) const override {
+                     int segment_doc_id,
+                     std::atomic<bool> * = nullptr) const override {
     LOG_ERROR("Not implemented");
     return nullptr;
   }
@@ -422,13 +424,15 @@ class MockSegment : public Segment {
 
   Status add_column(FieldSchema::Ptr column_schema,
                     const std::string &expression,
-                    const AddColumnOptions &options) override {
+                    const AddColumnOptions &options,
+                    ApplyColumn * = nullptr) override {
     return Status::InternalError();
   }
 
   Status alter_column(const std::string &column_name,
                       const FieldSchema::Ptr &new_column_schema,
-                      const AlterColumnOptions &options) override {
+                      const AlterColumnOptions &options,
+                      ApplyColumn * = nullptr) override {
     return Status::InternalError();
   }
 

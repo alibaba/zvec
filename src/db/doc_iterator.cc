@@ -187,7 +187,10 @@ Result<Doc::Ptr> DocIterator::next() {
         auto status = impl_->current_reader->ReadNext(&batch);
         if (!status.ok()) {
           impl_->error =
-              Status::InternalError("ReadNext failed: ", status.ToString());
+              status.IsOutOfMemory()
+                  ? Status(StatusCode::RESOURCE_EXHAUSTED, status.message())
+                  : Status::InternalError("ReadNext failed: ",
+                                          status.ToString());
           return tl::make_unexpected(impl_->error);
         }
         if (batch && batch->num_rows() > 0) {

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "db/sqlengine/planner/vector_recall_node.h"
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -57,6 +58,10 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> VectorRecallNode::gen() {
     if (!state.iter_) {
       auto vector_ret = state.self_->prepare();
       if (!vector_ret) {
+        if (vector_ret.error().code() == StatusCode::RESOURCE_EXHAUSTED) {
+          return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
+              arrow::Status::OutOfMemory(vector_ret.error().message()));
+        }
         return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
             arrow::Status::ExecutionError("prepare vector failed:",
                                           vector_ret.error().c_str()));
@@ -74,6 +79,10 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> VectorRecallNode::gen() {
 
     auto record_batch = state.collect_batch();
     if (!record_batch.ok()) {
+      if (record_batch.status().IsOutOfMemory()) {
+        return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
+            record_batch.status());
+      }
       return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
           arrow::Status::ExecutionError("collect batch failed:",
                                         record_batch.status().ToString()));
@@ -156,17 +165,18 @@ Result<IndexResults::Ptr> VectorRecallNode::Recall(
   query_params.filter = doc_filter->empty() ? nullptr : doc_filter.get();
   if (const auto &group_by = query_info->group_by(); group_by) {
     // A thread-local index context may retain this callback until the next
-    // query. Keep the segment and query alive only while reading the group.
-    auto group_fun = [weak_segment = std::weak_ptr<Segment>(segment),
+    // query. Keep the filter and query alive only while reading the group.
+    auto group_fun = [weak_filter = std::weak_ptr<DocFilter>(doc_filter),
                       weak_info = std::weak_ptr<QueryInfo>(query_info)](
                          uint64_t row_id) -> std::string {
-      auto seg = weak_segment.lock();
+      auto filter = weak_filter.lock();
       auto info = weak_info.lock();
-      if (!seg || !info) return {};
+      if (!filter || !info) return {};
       const auto &field = info->group_by()->group_by_field;
-      auto table = seg->fetch({field}, std::vector<int>{(int)row_id});
+      auto table = filter->fetch_group_field(field, static_cast<int>(row_id));
       static std::string kEmpty;
       if (!table) {
+        if (!filter->read_status().ok()) return {};
         LOG_ERROR("Fetch group by field failed: field[%s] row_id[%zu]",
                   field.c_str(), (size_t)row_id);
         return kEmpty;
@@ -200,6 +210,8 @@ Result<IndexResults::Ptr> VectorRecallNode::Recall(
   }
 
   auto vector_ret = vector_indexer->search(vector_data, query_params);
+  auto status = doc_filter->read_status();
+  if (!status.ok()) return tl::make_unexpected(status);
   if (!vector_ret) {
     return tl::make_unexpected(vector_ret.error());
   }
@@ -225,8 +237,11 @@ VectorRecallNode::State::collect_batch() {
       ARROW_RETURN_NOT_OK(group_id_builder.Append(iter_->group_id()));
     }
   }
-  auto table = self_->segment_->fetch(self_->fetched_columns_, indices);
+  std::atomic<bool> exhausted{false};
+  auto table =
+      self_->segment_->fetch(self_->fetched_columns_, indices, &exhausted);
   if (!table) {
+    if (exhausted) return arrow::Status::OutOfMemory("Fetching recall rows");
     return arrow::Status::ExecutionError("fetch table failed");
   }
   auto batch = table->CombineChunksToBatch();

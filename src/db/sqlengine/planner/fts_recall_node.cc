@@ -47,6 +47,10 @@ arrow::AsyncGenerator<std::optional<cp::ExecBatch>> FtsRecallNode::gen() {
     if (!state.iter_) {
       auto fts_ret = self->prepare();
       if (!fts_ret) {
+        if (fts_ret.error().code() == StatusCode::RESOURCE_EXHAUSTED) {
+          return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
+              arrow::Status::OutOfMemory(fts_ret.error().message()));
+        }
         return arrow::Future<std::optional<cp::ExecBatch>>::MakeFinished(
             arrow::Status::ExecutionError("prepare fts failed:",
                                           fts_ret.error().c_str()));
@@ -145,6 +149,8 @@ Result<IndexResults::Ptr> FtsRecallNode::Recall(
 
   auto results =
       segment->fts_search(fts_cond->field_name, *fts_cond->fts_ast, params);
+  auto status = doc_filter->read_status();
+  if (!status.ok()) return tl::make_unexpected(status);
   if (!results) {
     return tl::make_unexpected(results.error());
   }

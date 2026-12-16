@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <atomic>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -101,13 +103,17 @@ class Segment {
   virtual bool has_record() = 0;
 
   // ---- Schema and index mutation -----------------------------------------
+  // SegmentManager defers publication until all buffered readers are open.
+  using ApplyColumn = std::function<Status()>;
   virtual Status add_column(FieldSchema::Ptr column_schema,
                             const std::string &expression,
-                            const AddColumnOptions &options) = 0;
+                            const AddColumnOptions &options,
+                            ApplyColumn *apply = nullptr) = 0;
 
   virtual Status alter_column(const std::string &column_name,
                               const FieldSchema::Ptr &new_column_schema,
-                              const AlterColumnOptions &options) = 0;
+                              const AlterColumnOptions &options,
+                              ApplyColumn *apply = nullptr) = 0;
 
   virtual Status drop_column(const std::string &column_name) = 0;
 
@@ -189,11 +195,14 @@ class Segment {
                              &output_fields = std::nullopt,
                          bool include_vector = true) = 0;
 
+  // Filter and grouping callbacks cannot directly return a Status.
   virtual TablePtr fetch(const std::vector<std::string> &columns,
-                         const std::vector<int> &segment_doc_ids) const = 0;
+                         const std::vector<int> &segment_doc_ids,
+                         std::atomic<bool> *exhausted = nullptr) const = 0;
 
   virtual ExecBatchPtr fetch(const std::vector<std::string> &columns,
-                             int segment_doc_id) const = 0;
+                             int segment_doc_id,
+                             std::atomic<bool> *exhausted = nullptr) const = 0;
 
   // Valid only while the owning collection is open read-only. Computed by
   // Open after recovery, before queries can run; not maintained for writes.

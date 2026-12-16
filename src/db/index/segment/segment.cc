@@ -33,7 +33,9 @@
 #include <ailego/pattern/defer.h>
 #include <arrow/ipc/reader.h>
 #include <arrow/table.h>
+#include <arrow/util/byte_size.h>
 #include <arrow/util/iterator.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/logger/logger.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/ailego/parallel/thread_queue.h>
@@ -261,10 +263,12 @@ class SegmentImpl : public Segment,
   Status destroy() override;
 
   TablePtr fetch(const std::vector<std::string> &columns,
-                 const std::vector<int> &segment_doc_ids) const override;
+                 const std::vector<int> &segment_doc_ids,
+                 std::atomic<bool> *exhausted) const override;
 
   ExecBatchPtr fetch(const std::vector<std::string> &columns,
-                     int segment_doc_id) const override;
+                     int segment_doc_id,
+                     std::atomic<bool> *exhausted) const override;
 
   arrow::Result<ForwardReadState> prepare_forward_read(
       const std::vector<std::string> &columns, bool with_deletion) override;
@@ -281,11 +285,13 @@ class SegmentImpl : public Segment,
 
   Status add_column(FieldSchema::Ptr column_schema,
                     const std::string &expression,
-                    const AddColumnOptions &options) override;
+                    const AddColumnOptions &options,
+                    ApplyColumn *apply) override;
 
   Status alter_column(const std::string &column_name,
                       const FieldSchema::Ptr &new_column_schema,
-                      const AlterColumnOptions &options) override;
+                      const AlterColumnOptions &options,
+                      ApplyColumn *apply) override;
 
   Status drop_column(const std::string &column_name) override;
 
@@ -305,7 +311,28 @@ class SegmentImpl : public Segment,
   Status load_scalar_index_blocks(bool create = false);
   Status load_vector_index_blocks();
   Status init_memory_components();
-  Status finish_memory_components();
+  Status finish_memory_components(BaseForwardStore::Ptr persist_store);
+
+  struct PendingColumn {
+    std::vector<BlockMeta> blocks;
+    std::vector<BaseForwardStore::Ptr> stores;
+    std::vector<std::string> files;
+    ailego::MemoryReservation index_budget;
+    std::shared_ptr<arrow::ChunkedArray> index_values;
+    ~PendingColumn() {
+      stores.clear();
+      for (const auto &file : files) FileHelper::RemoveFile(file);
+    }
+  };
+  Status prepare_column(PendingColumn &pending, const FieldSchema &field,
+                        const std::shared_ptr<arrow::ChunkedArray> &values,
+                        bool deferred);
+  Status publish_column(PendingColumn &pending);
+  Status apply_add_column(const FieldSchema::Ptr &column_schema,
+                          PendingColumn &pending);
+  Status apply_alter_column(const std::string &column_name,
+                            const FieldSchema::Ptr &new_column_schema,
+                            PendingColumn &pending);
 
   void fresh_persist_block_offset();
   void calculate_block_offsets();
@@ -2533,6 +2560,18 @@ Status SegmentImpl::flush_unsafe() {
 
   auto block = segment_meta_->writing_forward_block().value();
 
+  // Opening a buffered reader can be refused. Do it before flushing the
+  // delete bitmap, which clears its dirty flag before version publication.
+  BaseForwardStore::Ptr buffered_store;
+  if (memory_store_ && !options_.enable_mmap_) {
+    s = memory_store_->close(/*keep_batches=*/true);
+    CHECK_RETURN_STATUS(s);
+    buffered_store = std::make_shared<BufferPoolForwardStore>(
+        FileHelper::MakeForwardBlockPath(path_, id(), block.id_, true));
+    s = buffered_store->open();
+    CHECK_RETURN_STATUS(s);
+  }
+
   uint32_t delete_snapshot_path_suffix = UINT32_MAX;
   uint32_t delete_snapshot_path_suffix_current = UINT32_MAX;
   if (delete_store_) {
@@ -2550,7 +2589,7 @@ Status SegmentImpl::flush_unsafe() {
 
   if (memory_store_) {
     // update segment meta with memory components
-    s = finish_memory_components();
+    s = finish_memory_components(std::move(buffered_store));
     CHECK_RETURN_STATUS(s);
   }
 
@@ -3219,11 +3258,12 @@ TablePtr SegmentImpl::fetch_normal(
 }
 
 TablePtr SegmentImpl::fetch(const std::vector<std::string> &columns,
-                            const std::vector<int> &segment_doc_ids) const try {
+                            const std::vector<int> &segment_doc_ids,
+                            std::atomic<bool> *exhausted) const try {
   std::shared_lock<std::shared_mutex> lock(seg_mtx_);
   return fetch_unsafe(columns, segment_doc_ids);
 } catch (const std::bad_alloc &) {
-  // Query nodes treat a missing table as a failed read.
+  if (exhausted) exhausted->store(true);
   return nullptr;
 }
 
@@ -3379,10 +3419,12 @@ arrow::Result<Segment::ForwardReadState> SegmentImpl::prepare_forward_read(
 }
 
 ExecBatchPtr SegmentImpl::fetch(const std::vector<std::string> &columns,
-                                int segment_doc_id) const try {
+                                int segment_doc_id,
+                                std::atomic<bool> *exhausted) const try {
   std::shared_lock<std::shared_mutex> lock(seg_mtx_);
   return fetch_exec_unsafe(columns, segment_doc_id);
 } catch (const std::bad_alloc &) {
+  if (exhausted) exhausted->store(true);
   return nullptr;
 }
 
@@ -3780,9 +3822,59 @@ Status SegmentImpl::reopen_invert_indexer(bool read_only) {
   return Status::OK();
 }
 
+Status SegmentImpl::prepare_column(
+    PendingColumn &pending, const FieldSchema &field,
+    const std::shared_ptr<arrow::ChunkedArray> &values, bool deferred) {
+  if (field.has_invert_index()) pending.index_values = values;
+  if (options_.enable_mmap_) return Status::OK();
+
+  // Register every new file before opening the first one. On refusal, close
+  // the admitted readers and remove only these unpublished files.
+  for (const auto &block : pending.blocks) {
+    pending.files.push_back(
+        FileHelper::MakeForwardBlockPath(path_, id(), block.id_, true));
+  }
+  // Only indexed columns need their values after the writer returns. Charge
+  // the extra lifetime across segments before retaining those buffers.
+  if (deferred && pending.index_values) {
+    try {
+      pending.index_budget.add(arrow::util::TotalBufferSize(*values));
+    } catch (const std::bad_alloc &) {
+      return Status(StatusCode::RESOURCE_EXHAUSTED,
+                    "Insufficient memory to retain pending index values");
+    }
+  }
+  for (const auto &file : pending.files) {
+    auto store = std::make_shared<BufferPoolForwardStore>(file);
+    auto s = store->open();
+    CHECK_RETURN_STATUS(s);
+    pending.stores.push_back(std::move(store));
+  }
+  return Status::OK();
+}
+
+Status SegmentImpl::publish_column(PendingColumn &pending) {
+  pending.files.clear();
+  for (size_t i = 0; i < pending.blocks.size(); ++i) {
+    if (options_.enable_mmap_) {
+      auto store =
+          std::make_shared<MmapForwardStore>(FileHelper::MakeForwardBlockPath(
+              path_, id(), pending.blocks[i].id_, false));
+      auto s = store->open();
+      CHECK_RETURN_STATUS(s);
+      persist_stores_.push_back(std::move(store));
+    } else {
+      persist_stores_.push_back(std::move(pending.stores[i]));
+    }
+    segment_meta_->add_persisted_block(pending.blocks[i]);
+  }
+  return Status::OK();
+}
+
 Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
                                const std::string &expression,
-                               const AddColumnOptions & /*options*/) {
+                               const AddColumnOptions & /*options*/,
+                               ApplyColumn *apply) {
   if (memory_store_) {
     return Status::NotSupported(
         "Add column is not supported for segment with memory store");
@@ -3870,15 +3962,30 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
     new_column = result_table->column(0);
   }
 
-  std::vector<BlockMeta> new_blocks;
+  auto pending = std::make_shared<PendingColumn>();
   status = WriteColumnInBlocks(
       column_schema->name(), new_column, filter_column_blocks, path_,
       segment_meta_->id(), [this]() { return allocate_block_id(); },
-      !options_.enable_mmap_, &new_blocks);
+      !options_.enable_mmap_, &pending->blocks);
   if (!status.ok()) {
     return Status::InternalError(status.message());
   }
 
+  auto s =
+      prepare_column(*pending, *column_schema, new_column, apply != nullptr);
+  CHECK_RETURN_STATUS(s);
+  if (!apply || options_.enable_mmap_) {
+    return apply_add_column(column_schema, *pending);
+  }
+  *apply = [this, column_schema, pending]() {
+    return apply_add_column(column_schema, *pending);
+  };
+  return Status::OK();
+}
+
+Status SegmentImpl::apply_add_column(const FieldSchema::Ptr &column_schema,
+                                     PendingColumn &pending) {
+  const auto &new_column = pending.index_values;
   // create persist scalar indexer
   if (column_schema->has_invert_index()) {
     if (invert_indexers_) {
@@ -3939,25 +4046,11 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
     fresh_persist_block_offset();
     publish_persisted_read_state();
   });
-  // create and append persist scalar indexer
-  for (auto &block : new_blocks) {
-    auto forward_path = FileHelper::MakeForwardBlockPath(
-        path_, segment_meta_->id(), block.id_, !options_.enable_mmap_);
-
-    BaseForwardStore::Ptr forward_store;
-    if (options_.enable_mmap_) {
-      forward_store = std::make_shared<MmapForwardStore>(forward_path);
-    } else {
-      forward_store = std::make_shared<BufferPoolForwardStore>(forward_path);
-    }
-    auto s = forward_store->open();
-    CHECK_RETURN_STATUS(s);
-    persist_stores_.push_back(forward_store);
-    segment_meta_->add_persisted_block(block);
-  }
+  auto s = publish_column(pending);
+  CHECK_RETURN_STATUS(s);
 
   // collection_schema append new field
-  auto s = collection_schema_->add_field(column_schema);
+  s = collection_schema_->add_field(column_schema);
   CHECK_RETURN_STATUS(s);
   invalidate_fetch_projection();
 
@@ -3967,7 +4060,8 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
 
 Status SegmentImpl::alter_column(const std::string &column_name,
                                  const FieldSchema::Ptr &new_column_schema,
-                                 const AlterColumnOptions & /*options*/) {
+                                 const AlterColumnOptions & /*options*/,
+                                 ApplyColumn *apply) {
   if (memory_store_) {
     return Status::NotSupported(
         "Add column is not supported for segment with memory store");
@@ -4024,15 +4118,32 @@ Status SegmentImpl::alter_column(const std::string &column_name,
   }
   auto new_column = result_table->column(0);
 
-  std::vector<BlockMeta> new_blocks;
+  auto pending = std::make_shared<PendingColumn>();
   auto status = WriteColumnInBlocks(
       new_column_name, new_column, filter_column_blocks, path_,
       segment_meta_->id(), [this]() { return allocate_block_id(); },
-      !options_.enable_mmap_, &new_blocks);
+      !options_.enable_mmap_, &pending->blocks);
   if (!status.ok()) {
     return Status::InternalError(status.message());
   }
 
+  auto s = prepare_column(*pending, *new_column_schema, new_column,
+                          apply != nullptr);
+  CHECK_RETURN_STATUS(s);
+  if (!apply || options_.enable_mmap_) {
+    return apply_alter_column(column_name, new_column_schema, *pending);
+  }
+  *apply = [this, column_name, new_column_schema, pending]() {
+    return apply_alter_column(column_name, new_column_schema, *pending);
+  };
+  return Status::OK();
+}
+
+Status SegmentImpl::apply_alter_column(
+    const std::string &column_name, const FieldSchema::Ptr &new_column_schema,
+    PendingColumn &pending) {
+  const auto &new_column = pending.index_values;
+  auto old_field_schema = collection_schema_->get_forward_field(column_name);
   if (new_column_schema->has_invert_index()) {
     if (invert_indexers_) {
       auto s = reopen_invert_indexer();
@@ -4174,22 +4285,8 @@ Status SegmentImpl::alter_column(const std::string &column_name,
     }
   }
 
-  // create and append persist scalar indexer
-  for (auto &block : new_blocks) {
-    auto forward_path = FileHelper::MakeForwardBlockPath(
-        path_, segment_meta_->id(), block.id_, !options_.enable_mmap_);
-
-    BaseForwardStore::Ptr forward_store;
-    if (options_.enable_mmap_) {
-      forward_store = std::make_shared<MmapForwardStore>(forward_path);
-    } else {
-      forward_store = std::make_shared<BufferPoolForwardStore>(forward_path);
-    }
-    auto s = forward_store->open();
-    CHECK_RETURN_STATUS(s);
-    persist_stores_.push_back(forward_store);
-    segment_meta_->add_persisted_block(block);
-  }
+  auto s = publish_column(pending);
+  CHECK_RETURN_STATUS(s);
 
   // collection_schema append new field
   auto alter_status =
@@ -5220,34 +5317,22 @@ Status SegmentImpl::append_wal(const Doc &doc) {
   return Status::OK();
 }
 
-Status SegmentImpl::finish_memory_components() {
-  // Caller holds seg_mtx_ exclusively (flush_unsafe(), reached from the
-  // public flush(), insert, dump and close).
-
+Status SegmentImpl::finish_memory_components(
+    BaseForwardStore::Ptr persist_store) {
+  // Caller holds seg_mtx_ exclusively. Buffered readers are already open.
   auto block = segment_meta_->writing_forward_block().value();
-
-  // Parquet reader admission may be refused after the writer has closed.
-  // Retain the readable batches so a retry opens the same completed file.
-  auto s = memory_store_->close(/*keep_batches=*/!options_.enable_mmap_);
-  CHECK_RETURN_STATUS(s);
-  if (options_.enable_mmap_) memory_store_.reset();
-
-  // load forward store
-  auto persist_forward_store_path = FileHelper::MakeForwardBlockPath(
-      path_, segment_meta_->id(), block.id_, !options_.enable_mmap_);
-
-  BaseForwardStore::Ptr persist_store;
   if (options_.enable_mmap_) {
-    persist_store =
-        std::make_shared<MmapForwardStore>(persist_forward_store_path);
+    auto s = memory_store_->close();
+    CHECK_RETURN_STATUS(s);
+    memory_store_.reset();
+    persist_store = std::make_shared<MmapForwardStore>(
+        FileHelper::MakeForwardBlockPath(path_, id(), block.id_, false));
+    s = persist_store->open();
+    CHECK_RETURN_STATUS(s);
   } else {
-    persist_store =
-        std::make_shared<BufferPoolForwardStore>(persist_forward_store_path);
+    memory_store_.reset();
   }
-  s = persist_store->open();
-  CHECK_RETURN_STATUS(s);
-  memory_store_.reset();
-  persist_stores_.push_back(persist_store);
+  persist_stores_.push_back(std::move(persist_store));
 
   BlockMeta b{block.id_,         block.type_,      block.min_doc_id_,
               block.max_doc_id_, block.doc_count_, block.columns_};

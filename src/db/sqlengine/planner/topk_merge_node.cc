@@ -102,6 +102,9 @@ arrow::Status TopKMergeNode::prepare() {
       if (exceptions[i]) std::rethrow_exception(exceptions[i]);
       const size_t segment = end - 1 - i;
       if (!results[i]) {
+        if (results[i].error().code() == StatusCode::RESOURCE_EXHAUSTED) {
+          return arrow::Status::OutOfMemory(results[i].error().message());
+        }
         return arrow::Status::ExecutionError(results[i].error().message());
       }
       if (!*results[i]) return arrow::Status::Invalid("Missing topK results");

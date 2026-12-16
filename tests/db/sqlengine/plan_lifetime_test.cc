@@ -21,9 +21,10 @@ class FailingSchemaSegment : public MockSegment {
   bool fail{true};
 
   TablePtr fetch(const std::vector<std::string> &columns,
-                 const std::vector<int> &indices) const override {
+                 const std::vector<int> &indices,
+                 std::atomic<bool> *exhausted = nullptr) const override {
     if (fail && indices.empty()) throw std::bad_alloc();
-    return MockSegment::fetch(columns, indices);
+    return MockSegment::fetch(columns, indices, exhausted);
   }
 };
 

@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <arrow/acero/api.h>
 #include <arrow/chunked_array.h>
@@ -53,6 +54,19 @@ class DocFilter : public IndexFilter {
 
   bool empty() const;
 
+  TablePtr fetch_group_field(const std::string &field, int row) const {
+    if (read_exhausted_) return nullptr;
+    return segment_->fetch({field}, std::vector<int>{row}, &read_exhausted_);
+  }
+
+  Status read_status() const {
+    if (read_exhausted_) {
+      return Status(StatusCode::RESOURCE_EXHAUSTED,
+                    "Insufficient memory for forward read during recall");
+    }
+    return Status::OK();
+  }
+
  private:
   friend class zvec::test::ForwardFilterReadTest;
 
@@ -64,6 +78,8 @@ class DocFilter : public IndexFilter {
 
  private:
   Segment::Ptr segment_;
+  // Shared by concurrent callbacks for this segment and checked after recall.
+  mutable std::atomic<bool> read_exhausted_{false};
   QueryInfo::Ptr query_info_;
   IndexFilter::Ptr delete_filter_;
   QueryNode::Ptr invert_cond_;

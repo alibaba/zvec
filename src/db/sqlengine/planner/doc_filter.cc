@@ -251,9 +251,12 @@ std::optional<bool> DocFilter::is_matched_by_forward_filter(uint64_t id) const {
   } else {
     const auto &columns = query_info_->get_forward_filter_field_names();
     // Literal predicates need a one-row batch but no scalar storage access.
-    exec_batch = columns.empty() ? std::make_shared<arrow::compute::ExecBatch>(
-                                       std::vector<arrow::Datum>{}, 1)
-                                 : segment_->fetch(columns, id);
+    if (read_exhausted_) return false;
+    exec_batch = columns.empty()
+                     ? std::make_shared<arrow::compute::ExecBatch>(
+                           std::vector<arrow::Datum>{}, 1)
+                     : segment_->fetch(columns, id, &read_exhausted_);
+    if (!exec_batch && read_exhausted_) return false;
   }
   if (!exec_batch) {
     LOG_ERROR("Fetch forward failed, id[%zu]", (size_t)id);

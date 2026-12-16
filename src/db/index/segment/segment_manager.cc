@@ -90,78 +90,64 @@ std::vector<SegmentMeta::Ptr> SegmentManager::get_segments_meta() const {
   return segments_meta;
 }
 
+namespace {
+template <typename Prepare>
+Status ChangeColumn(const std::vector<Segment::Ptr> &segments, int concurrency,
+                    Prepare prepare) {
+  if (concurrency <= 0) {
+    concurrency =
+        std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+  }
+
+  // Collection holds the schema and write locks across both phases. Finish
+  // admission on every segment before changing any live index or block.
+  std::vector<Segment::ApplyColumn> pending(segments.size());
+  auto run = [&](bool publish) {
+    for (size_t i = 0; i < segments.size(); i += concurrency) {
+      std::vector<std::future<Status>> futures;
+      const size_t end = std::min(i + concurrency, segments.size());
+      for (size_t j = i; j < end; ++j) {
+        if (publish && !pending[j]) continue;
+        futures.emplace_back(std::async(std::launch::async, [&, j]() {
+          if (publish) {
+            auto apply = std::move(pending[j]);
+            return apply();
+          }
+          return prepare(*segments[j],
+                         segments.size() > 1 ? &pending[j] : nullptr);
+        }));
+      }
+      for (auto &future : futures) {
+        auto s = future.get();
+        if (!s.ok()) return s;
+      }
+    }
+    return Status::OK();
+  };
+  auto s = run(false);
+  return s.ok() ? run(true) : s;
+}
+}  // namespace
+
 Status SegmentManager::add_column(const FieldSchema::Ptr &column_schema,
                                   const std::string &expression,
                                   int concurrency) {
-  if (concurrency <= 0) {
-    concurrency = static_cast<int>(std::thread::hardware_concurrency());
-  }
-
-  std::vector<std::future<Status>> futures;
-  std::vector<std::pair<SegmentID, Segment::Ptr>> segments;
-  {
-    std::shared_lock<std::shared_mutex> lock(mutex_);
-    segments.assign(segments_map_.begin(), segments_map_.end());
-  }
-
-  for (size_t i = 0; i < segments.size(); i += concurrency) {
-    size_t end = std::min(i + concurrency, segments.size());
-    for (size_t j = i; j < end; ++j) {
-      auto &segment = segments[j].second;
-      futures.emplace_back(
-          std::async(std::launch::async, [&, segment]() -> Status {
-            return segment->add_column(column_schema, expression,
-                                       AddColumnOptions{concurrency});
-          }));
-    }
-
-    for (auto it = futures.begin(); it != futures.end(); ++it) {
-      Status status = it->get();
-      if (!status.ok()) {
-        return status;
-      }
-    }
-    futures.clear();
-  }
-
-  return Status::OK();
+  return ChangeColumn(get_segments(), concurrency,
+                      [&](Segment &segment, Segment::ApplyColumn *apply) {
+                        return segment.add_column(column_schema, expression,
+                                                  {concurrency}, apply);
+                      });
 }
 
 Status SegmentManager::alter_column(const std::string &column_name,
                                     const FieldSchema::Ptr &new_column_schema,
                                     int concurrency) {
-  if (concurrency <= 0) {
-    concurrency = static_cast<int>(std::thread::hardware_concurrency());
-  }
-
-  std::vector<std::future<Status>> futures;
-  std::vector<std::pair<SegmentID, Segment::Ptr>> segments;
-  {
-    std::shared_lock<std::shared_mutex> lock(mutex_);
-    segments.assign(segments_map_.begin(), segments_map_.end());
-  }
-
-  for (size_t i = 0; i < segments.size(); i += concurrency) {
-    size_t end = std::min(i + concurrency, segments.size());
-    for (size_t j = i; j < end; ++j) {
-      auto &segment = segments[j].second;
-      futures.emplace_back(
-          std::async(std::launch::async, [&, segment]() -> Status {
-            return segment->alter_column(column_name, new_column_schema,
-                                         AlterColumnOptions{concurrency});
-          }));
-    }
-
-    for (auto it = futures.begin(); it != futures.end(); ++it) {
-      Status status = it->get();
-      if (!status.ok()) {
-        return status;
-      }
-    }
-    futures.clear();
-  }
-
-  return Status::OK();
+  return ChangeColumn(get_segments(), concurrency,
+                      [&](Segment &segment, Segment::ApplyColumn *apply) {
+                        return segment.alter_column(column_name,
+                                                    new_column_schema,
+                                                    {concurrency}, apply);
+                      });
 }
 
 Status SegmentManager::drop_column(const std::string &column_name) {
