@@ -93,6 +93,7 @@ class CollectionImpl : public Collection {
   Status destroy() override;
 
   Status flush() override;
+  Status sync_wal() override;
 
   Result<std::string> path() const override;
 
@@ -481,12 +482,11 @@ Status CollectionImpl::close_locked() {
   if (closed_) {
     return Status::OK();
   }
-  closed_ = true;
-
   return close_unsafe();
 }
 
 Status CollectionImpl::close_unsafe() {
+  closed_ = true;
   Status result = Status::OK();
 
   // flush
@@ -544,6 +544,22 @@ Status CollectionImpl::flush() {
   CHECK_CLOSED_RETURN_STATUS(closed_, false);
 
   return flush_unsafe();
+}
+
+Status CollectionImpl::sync_wal() {
+  CHECK_COLLECTION_READONLY_RETURN_STATUS;
+  std::shared_lock schema_lock(schema_handle_mtx_);
+  CHECK_DESTROY_RETURN_STATUS(destroyed_, false);
+  CHECK_CLOSED_RETURN_STATUS(closed_, false);
+  Segment::Ptr segment;
+  {
+    std::shared_lock write_lock(write_mtx_);
+    segment = writing_segment_;
+  }
+  if (!segment) {
+    return Status::InternalError("Cannot sync WAL without a writing segment");
+  }
+  return segment->sync_wal();
 }
 
 Status CollectionImpl::flush_unsafe() {
@@ -1641,7 +1657,8 @@ Status CollectionImpl::commit_schema_change_with_new_writing_segment(
   }
 
   auto seg_options =
-      SegmentOptions{false, options_.enable_mmap_, options_.max_buffer_size_};
+      SegmentOptions{false, options_.enable_mmap_, options_.max_buffer_size_,
+                     options_.wal_sync_interval_ms_};
   auto new_writing_segment = Segment::CreateAndOpen(
       path_, *new_schema, allocate_segment_id(), writing_min_doc_id, id_map_,
       delete_store_, version_manager_, seg_options);
@@ -1693,7 +1710,8 @@ Status CollectionImpl::switch_to_new_segment_for_writing(
       path_, schema == nullptr ? *schema_ : *schema, allocate_segment_id(),
       writing_segment_->meta()->max_doc_id() + 1, id_map_, delete_store_,
       version_manager_,
-      SegmentOptions{false, options_.enable_mmap_, options_.max_buffer_size_});
+      SegmentOptions{false, options_.enable_mmap_, options_.max_buffer_size_,
+                     options_.wal_sync_interval_ms_});
   if (!new_segment) {
     return new_segment.error();
   }
@@ -2437,6 +2455,7 @@ Status CollectionImpl::recovery() {
 
   seg_options.read_only_ = options_.read_only_;
   seg_options.max_buffer_size_ = options_.max_buffer_size_;
+  seg_options.wal_sync_interval_ms_ = options_.wal_sync_interval_ms_;
 
   // recover writing segment
   auto writing_segment =
@@ -2663,6 +2682,7 @@ Status CollectionImpl::init_writing_segment() {
   SegmentOptions options;
   options.enable_mmap_ = options_.enable_mmap_;
   options.max_buffer_size_ = options_.max_buffer_size_;
+  options.wal_sync_interval_ms_ = options_.wal_sync_interval_ms_;
   options.read_only_ = options_.read_only_;
 
   auto writing_segment = Segment::CreateAndOpen(

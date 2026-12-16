@@ -256,6 +256,7 @@ class SegmentImpl : public Segment,
   void remove_writing_forward_block() override;
 
   Status flush() override;
+  Status sync_wal() override;
 
   Status destroy() override;
 
@@ -2455,6 +2456,24 @@ void SegmentImpl::remove_writing_forward_block() {
 Status SegmentImpl::flush() {
   std::lock_guard<std::shared_mutex> lock(seg_mtx_);
   return flush_unsafe();
+}
+
+Status SegmentImpl::sync_wal() {
+  CHECK_SEGMENT_READONLY_RETURN_STATUS;
+  WalFilePtr wal;
+  uint64_t target;
+  {
+    std::shared_lock lock(seg_mtx_);
+    wal = wal_file_;
+    if (!wal) {
+      return Status::OK();
+    }
+    target = wal->last_sequence();
+  }
+  if (wal->sync(target) != 0) {
+    return Status::InternalError("Failed to sync WAL for segment ", id());
+  }
+  return Status::OK();
 }
 
 Status SegmentImpl::flush_unsafe() {
@@ -4985,6 +5004,7 @@ Status SegmentImpl::recover() {
   WalFilePtr wal;
   WalOptions options;
   options.read_only = options_.read_only_;
+  options.sync_interval_ms = options_.wal_sync_interval_ms_;
   if (WalFile::CreateAndOpen(wal_file_path, options, &wal) != 0) {
     return Status::InternalError("Cannot open WAL file '", wal_file_path,
                                  "' for segment ", id());
@@ -5176,6 +5196,7 @@ Status SegmentImpl::append_wal(const Doc &doc) {
     const auto path = FileHelper::MakeWalPath(path_, id(), block.id_);
     WalOptions options;
     options.create_new = true;
+    options.sync_interval_ms = options_.wal_sync_interval_ms_;
     if (WalFile::CreateAndOpen(path, options, &wal_file_) != 0) {
       return Status::InternalError("Failed to create WAL: ", path);
     }
