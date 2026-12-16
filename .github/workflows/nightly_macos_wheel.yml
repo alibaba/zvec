@@ -8,6 +8,7 @@ on:
       - 'CMakeLists.txt'
       - 'pyproject.toml'
       - 'src/binding/python/**'
+      - 'python/tests/conftest.py'
       # The wheel job selects test_native_platform_lifecycle by name.
       - 'python/tests/test_collection_diskann.py'
       - '.github/workflows/_build_wheel_job.yml'
