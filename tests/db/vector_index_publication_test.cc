@@ -166,6 +166,27 @@ TEST_P(VectorIndexPublicationTest, QuantizedBuildPreservesReusedFlatFiles) {
   ASSERT_NO_FATAL_FAILURE(expect_readable(*hnsw));
 }
 
+TEST_P(VectorIndexPublicationTest, QuantizingHnswRebuildsRawFlatIndex) {
+  auto hnsw = std::make_shared<HnswIndexParams>(MetricType::L2);
+  ASSERT_TRUE(collection_->create_index("vec", hnsw).ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_readable(*hnsw));
+  const auto original = files();
+  ASSERT_EQ(2u, original.size());
+
+  // Even with the same metric, an HNSW file cannot serve as the raw Flat
+  // index that a quantized field opens alongside its quantized index.
+  auto quantized = std::make_shared<HnswIndexParams>(MetricType::L2, 16, 200,
+                                                     QuantizeType::FP16);
+  ASSERT_TRUE(collection_->create_index("vec", quantized).ok());
+  const auto built = files();
+  EXPECT_EQ(4u, built.size());
+  for (const auto &path : original) EXPECT_FALSE(built.count(path));
+  ASSERT_NO_FATAL_FAILURE(expect_readable(*quantized));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(expect_readable(*quantized));
+}
+
 #ifndef _WIN32
 TEST_P(VectorIndexPublicationTest, FailedRetirementKeepsNewReadersLive) {
   auto hnsw = std::make_shared<HnswIndexParams>(MetricType::L2);

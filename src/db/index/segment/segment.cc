@@ -2044,7 +2044,7 @@ Status SegmentImpl::create_vector_index(
 
     if (!(vector_index_params->metric_type() ==
               original_index_params->metric_type() &&
-          vector_indexers_[column].size() == 1 &&
+          current_flat_params &&
           current_flat_data_type == desired_flat_data_type)) {
       auto allocated_block_id = allocate_block_id();
       if (!allocated_block_id) return allocated_block_id.error();
