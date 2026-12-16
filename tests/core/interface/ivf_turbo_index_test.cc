@@ -1229,6 +1229,50 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
         ASSERT_EQ(0, builder.train(threads, input));
       }
     }
+
+    // 4. Single-centroid non-spherical AF-KMC2 still allocates a batch buffer
+    // while `probs` is live when sampling the first centroid.
+    {
+      constexpr uint32_t kSingleAfCount = 8192U, kSingleAfDim = 256U;
+      ASSERT_EQ(0, pool.init(32UL << 20));
+      core::IndexMeta meta(core::IndexMeta::DT_FP32, kSingleAfDim);
+      meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+      auto input = std::make_shared<
+          core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(kSingleAfDim);
+      ailego::NumericalVector<float> vec(kSingleAfDim);
+      for (uint32_t i = 0; i < kSingleAfCount; ++i) {
+        vec[0] = static_cast<float>(i);
+        input->emplace(i, vec);
+      }
+      const std::string key =
+          core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1";
+      ailego::Params level, params;
+      level.set(core::CLUSTER_BUDGET_WORKSPACE, true);
+      level.set(core::OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, 32U);
+      level.set(core::OPTKMEANS_CLUSTER_ASSUMPTION_FREE, true);
+      level.set(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
+      params.set(key, level);
+      params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
+
+      const size_t row_bytes = kSingleAfDim * sizeof(float);
+      const size_t exact_init =
+          ailego::BudgetedStringAllocationBytes(kSingleAfCount * row_bytes) +
+          ailego::BudgetedStringAllocationBytes(row_bytes) +
+          ailego::BudgetedAllocator<float>::allocation_bytes(kSingleAfCount) +
+          ailego::BudgetedStringAllocationBytes(kTrainingBatch * row_bytes);
+      auto threads = std::make_shared<core::SingleQueueIndexThreads>(1, false);
+      for (const size_t room :
+           {size_t{8445472}, exact_init - 1, exact_init, exact_init + 4096}) {
+        SCOPED_TRACE(::testing::Message() << "single_af room=" << room);
+        core::IVFBuilder builder;
+        ASSERT_EQ(0, builder.init(meta, params));
+        const size_t fixed = pool.external_used() + pool.metadata_used();
+        ASSERT_GT(pool.capacity(), fixed + room);
+        ailego::MemoryReservation filler;
+        filler.add(pool.capacity() - fixed - room);
+        ASSERT_EQ(0, builder.train(threads, input));
+      }
+    }
   }
 
   // Re-run in a clean child process so process-global eviction queues and page

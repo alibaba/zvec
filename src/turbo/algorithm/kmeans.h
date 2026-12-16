@@ -106,9 +106,9 @@ class Kmc2CentroidsGenerator {
 
     const size_t probs_alloc =
         ailego::BudgetedAllocator<float>::allocation_bytes(count);
-    // Phase 1: process_batches over the full matrix while probs is live.
-    const size_t score_phase = sat_add(
-        probs_alloc, (NeedsSphericalWeight && spherical) ? batch_alloc : 0);
+    // Phase 1: RandomSelectBenches(owner, 1, ...) allocates a batch buffer
+    // while probs is live, even for k == 1 and non-spherical metrics.
+    const size_t score_phase = sat_add(probs_alloc, batch_alloc);
     if (k <= 1) return score_phase;
 
     // Phase 2: RandomSelectBenches (sampling heap + batch + benches +
