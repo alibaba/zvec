@@ -21,6 +21,8 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/ailego/utility/file_helper.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
@@ -44,6 +46,24 @@ class TemporaryBufferStorage {
 
   TemporaryBufferStorage(const TemporaryBufferStorage &) = delete;
   TemporaryBufferStorage &operator=(const TemporaryBufferStorage &) = delete;
+
+  // Minimum Buffer Pool overhead for a single-segment temporary workspace:
+  // file header + segment page table + AIO staging + one resident page.
+  static size_t EstimatedOverheadBytes(size_t payload_bytes) {
+    if (payload_bytes == 0) return 0;
+    constexpr size_t kHeaderBytes = 4096UL;
+    const size_t file_bytes =
+        payload_bytes <= std::numeric_limits<size_t>::max() - kHeaderBytes
+            ? payload_bytes + kHeaderBytes
+            : std::numeric_limits<size_t>::max();
+    const size_t page_count = (file_bytes - 1) / ailego::kVectorPageSize + 1;
+    const size_t metadata =
+        ailego::VecBufferPool::metadata_bytes_for_page_count(page_count, true);
+    const size_t page = ailego::MemoryLimitPool::page_buffer_size();
+    return metadata <= std::numeric_limits<size_t>::max() - page
+               ? metadata + page
+               : std::numeric_limits<size_t>::max();
+  }
 
   static int CreateEmptyWithDefault(const std::string &prefix,
                                     const std::string &default_name,

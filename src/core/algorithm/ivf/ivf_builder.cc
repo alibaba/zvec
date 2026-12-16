@@ -17,12 +17,48 @@
 #include <ailego/pattern/defer.h>
 #include <zvec/ailego/utility/string_helper.h>
 #include "algorithm/cluster/cluster_params.h"
+#include "algorithm/cluster/workspace_cluster.h"
 #include "turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h"
 #include "turbo/quantizer/quantizer.h"
 #include "ivf_dumper.h"
 
 namespace zvec {
 namespace core {
+
+namespace {
+
+constexpr size_t kMaxClusterLevels = 2;
+
+void StripBuilderWorkspace(ailego::Params &params) {
+  // Both supported levels may be configured even for a single-level build.
+  for (size_t i = 1; i <= kMaxClusterLevels; ++i) {
+    StripClusterWorkspace(
+        params,
+        PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + std::to_string(i));
+  }
+  if (params.get_as_string(PARAM_IVF_BUILDER_OPTIMIZER_CLASS) != "IVFBuilder") {
+    return;
+  }
+  auto *optimizer =
+      params.mutable_hypercube()->get(PARAM_IVF_BUILDER_OPTIMIZER_PARAMS);
+  if (optimizer && optimizer->compatible<ailego::Params>()) {
+    StripBuilderWorkspace(optimizer->cast<ailego::Params>());
+  }
+}
+
+IndexMeta StripTrainingWorkspace(IndexMeta meta) {
+  if (!meta.builder_params().empty()) {
+    auto params = meta.builder_params();
+    StripBuilderWorkspace(params);
+    std::string name = meta.builder_name();
+    meta.set_builder(std::move(name), meta.builder_revision(),
+                     std::move(params));
+  }
+  StripTrainerMetaWorkspace(meta);
+  return meta;
+}
+
+}  // namespace
 
 /*! IndexHolder support filtered by vector labels
  */
@@ -391,7 +427,8 @@ int IVFBuilder::train(const IndexTrainer::Pointer &trainer) {
   if (!centroid_index_) {
     return IndexError_NoMemory;
   }
-  ret = centroid_index_->init(converted_meta_, params_);
+  const IndexMeta centroid_meta = StripTrainingWorkspace(converted_meta_);
+  ret = centroid_index_->init(centroid_meta, params_);
   ivf_check_error_code(ret);
 
   ret = centroid_index_->build(centroid_list);
@@ -408,7 +445,7 @@ int IVFBuilder::train(const IndexTrainer::Pointer &trainer) {
     searcher_centroid_index_->set_quantizer(
         params_.get_as_string(PARAM_IVF_BUILDER_OPTIMIZER_QUANTIZER_CLASS),
         params);
-    ret = searcher_centroid_index_->init(converted_meta_, params_);
+    ret = searcher_centroid_index_->init(centroid_meta, params_);
     ivf_check_error_code(ret);
 
     ret = searcher_centroid_index_->build(centroid_list);
@@ -583,38 +620,6 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   return 0;
 }
 
-static constexpr size_t kMaxClusterLevels = 2;
-
-// Only follow parameter blocks that can be passed to a cluster. Leave the
-// training copy and unrelated builder options intact.
-static void StripClusterWorkspace(ailego::Params &parent,
-                                  const std::string &key) {
-  auto *value = parent.mutable_hypercube()->get(key);
-  if (!value || !value->compatible<ailego::Params>()) return;
-  auto &params = value->cast<ailego::Params>();
-  params.erase(CLUSTER_TRAINING_STORAGE_PATH);
-  params.erase(CLUSTER_BUDGET_WORKSPACE);
-  StripClusterWorkspace(params, STRATIFIED_CLUSTER_FIRST_PARAMS);
-  StripClusterWorkspace(params, STRATIFIED_CLUSTER_SECOND_PARAMS);
-}
-
-static void StripBuilderWorkspace(ailego::Params &params) {
-  // Both supported levels may be configured even for a single-level build.
-  for (size_t i = 1; i <= kMaxClusterLevels; ++i) {
-    StripClusterWorkspace(
-        params,
-        PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + std::to_string(i));
-  }
-  if (params.get_as_string(PARAM_IVF_BUILDER_OPTIMIZER_CLASS) != "IVFBuilder") {
-    return;
-  }
-  auto *optimizer =
-      params.mutable_hypercube()->get(PARAM_IVF_BUILDER_OPTIMIZER_PARAMS);
-  if (optimizer && optimizer->compatible<ailego::Params>()) {
-    StripBuilderWorkspace(optimizer->cast<ailego::Params>());
-  }
-}
-
 int IVFBuilder::dump(const IndexDumper::Pointer &dumper) {
   LOG_INFO("Begin IVFBuilder::dump");
 
@@ -638,11 +643,11 @@ int IVFBuilder::dump(const IndexDumper::Pointer &dumper) {
   meta_.set_searcher("IVFSearcher", 0, std::move(params));
   // Keep live options for nested IVF training and retries. Only the copy
   // published with the index should lose build-local workspace settings.
-  auto saved_params = params_;
-  StripBuilderWorkspace(saved_params);
-  meta_.set_builder("IVFBuilder", 0, std::move(saved_params));
+  IndexMeta saved_meta = meta_;
+  saved_meta.set_builder("IVFBuilder", 0, params_);
+  saved_meta = StripTrainingWorkspace(std::move(saved_meta));
 
-  ret = IndexHelper::SerializeToDumper(meta_, dumper.get());
+  ret = IndexHelper::SerializeToDumper(saved_meta, dumper.get());
   if (ret != 0) {
     LOG_ERROR("Failed to serialize meta into dumper.");
     return ret;
@@ -966,15 +971,7 @@ int IVFBuilder::dump_index(const IndexDumper::Pointer &dumper) {
     ivf_check_error_code(ret);
   }
 
-  IndexMeta posting_meta = quantized_meta_;
-  if (!posting_meta.builder_params().empty()) {
-    auto posting_builder_params = posting_meta.builder_params();
-    StripBuilderWorkspace(posting_builder_params);
-    std::string builder_name = posting_meta.builder_name();
-    posting_meta.set_builder(std::move(builder_name),
-                             posting_meta.builder_revision(),
-                             std::move(posting_builder_params));
-  }
+  IndexMeta posting_meta = StripTrainingWorkspace(quantized_meta_);
   posting_meta.mutable_attributes()->erase(IVF_TURBO_FORMAT_VERSION_ATTRIBUTE);
   if (turbo_quantizer_) {
     posting_meta.mutable_attributes()->set(IVF_TURBO_FORMAT_VERSION_ATTRIBUTE,

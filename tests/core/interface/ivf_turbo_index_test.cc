@@ -15,13 +15,23 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <random>
 #include <string>
 #include <tuple>
 #include <vector>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#elif defined(__linux__)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #include <ailego/pattern/defer.h>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
@@ -38,6 +48,7 @@
 #include "tests/ailego/buffer/pool_payload_budget.h"
 #include "tests/lloyd_allocation_probe.h"
 #include "tests/test_util.h"
+#include "utility/temporary_buffer_storage.h"
 
 namespace zvec::core_interface {
 namespace {
@@ -962,9 +973,9 @@ TEST(IVFTraining, PagedTailFitsAlongsideOneBatchWorkspace) {
   const size_t room = ailego::PoolPayloadBudget::storage_metadata_bytes(1) +
                       2 * kTrainingBlock + 3 * kTrainingBlock / 4;
   for (bool explicit_path : {false, true}) {
-    // Five batches exceed storage metadata plus one batch and page buffer.
-    // An explicit path also forces paging for smaller matrices.
-    const uint32_t full = (explicit_path ? 2 : 5) * kTrainingBatch;
+    // Six batches exceed both the resident working set and paging overhead
+    // under `room`. An explicit path forces paging even for smaller matrices.
+    const uint32_t full = (explicit_path ? 2 : 6) * kTrainingBatch;
     for (uint32_t count : {full, full + 1, full + kTrainingBatch}) {
       CheckIVFTrainingBudget(count, room, explicit_path);
     }
@@ -976,22 +987,56 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
     uint32_t count;
     uint32_t dim;
     size_t room;
-  };
-  const std::vector<Case> cases = {
-      {64U, 13824U, (13UL << 20) / 2},
-      {64U, 16384U, (13UL << 20) / 2},
-      {32U, 32768U, 9UL << 20},
+    uint32_t chain_length;
+    bool assumption_free;
   };
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const size_t previous = pool.capacity();
-  const std::string path = "ivf_auto_resident.index";
+  const bool cold_child = std::getenv("ZVEC_COLD_START_CHILD") != nullptr;
+  const std::string path =
+      cold_child ? "ivf_auto_resident_cold.index" : "ivf_auto_resident.index";
   auto cleanup = ailego::ScopeGuard::Make([&] {
     test_util::RemoveTestFiles(path);
     EXPECT_EQ(0, pool.init(previous));
   });
+
+  // Dynamically pick an FP32 256-row dimension whose matrix is just slightly
+  // larger than storage overhead + one batch (crossover point), so a naive
+  // cost comparison would page and fail under cold-start overhead, while
+  // resident fits within `crossover_room`.
+  constexpr uint32_t kCrossoverCount = 256U;
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  uint32_t crossover_dim = 1024U;
+  while (crossover_dim < 16384U) {
+    const size_t matrix_bytes =
+        static_cast<size_t>(kCrossoverCount) * crossover_dim * sizeof(float);
+    const size_t batch_bytes =
+        static_cast<size_t>(kTrainingBatch) * crossover_dim * sizeof(float);
+    const size_t paging_overhead =
+        core::TemporaryBufferStorage::EstimatedOverheadBytes(matrix_bytes) +
+        batch_bytes;
+    if (matrix_bytes > paging_overhead) break;
+    crossover_dim += 2U;
+  }
+  const size_t crossover_matrix =
+      static_cast<size_t>(kCrossoverCount) * crossover_dim * sizeof(float);
+  const size_t crossover_batch =
+      static_cast<size_t>(kTrainingBatch) * crossover_dim * sizeof(float);
+  const size_t crossover_room =
+      crossover_matrix + crossover_batch + (200UL << 10);
+
+  const std::vector<Case> cases = {
+      {64U, 13824U, (13UL << 20) / 2, 0U, false},
+      {64U, 16384U, (13UL << 20) / 2, 0U, false},
+      {32U, 32768U, 9UL << 20, 0U, false},
+      {kCrossoverCount, crossover_dim, crossover_room, 0U, false},
+      {kCrossoverCount, crossover_dim, crossover_room, 32U, false},
+      {kCrossoverCount, crossover_dim, crossover_room, 32U, true},
+  };
   for (const auto &c : cases) {
     SCOPED_TRACE(::testing::Message()
-                 << "count=" << c.count << " dim=" << c.dim);
+                 << "count=" << c.count << " dim=" << c.dim
+                 << " chain=" << c.chain_length << " af=" << c.assumption_free);
     ASSERT_EQ(0, pool.init(32UL << 20));
     const core::IndexQueryMeta query_meta(core::IndexMeta::DT_FP32, c.dim);
     core::IndexMeta meta(core::IndexMeta::DT_FP32, c.dim);
@@ -1008,7 +1053,8 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
         core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1";
     ailego::Params level, params;
     level.set(core::CLUSTER_BUDGET_WORKSPACE, true);
-    level.set(core::OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, 0U);
+    level.set(core::OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, c.chain_length);
+    level.set(core::OPTKMEANS_CLUSTER_ASSUMPTION_FREE, c.assumption_free);
     level.set(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS, 2U);
     params.set(key, level);
     params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
@@ -1024,9 +1070,44 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
       ASSERT_EQ(0, input->status());
     }
     ASSERT_EQ(0, builder.build(threads, input));
+    EXPECT_EQ(c.count, builder.stats().built_count());
     test_util::RemoveTestFiles(path);
     CheckTrainedIVF(builder, path, key, row.data(), query_meta, c.count - 1);
   }
+
+  // Re-run in a clean child process so process-global eviction queues and page
+  // allocators start genuinely cold.
+#if defined(__APPLE__) || defined(__linux__)
+  if (!cold_child) {
+    char exe_buf[4096]{};
+    bool have_exe = false;
+#if defined(__APPLE__)
+    uint32_t exe_len = sizeof(exe_buf);
+    have_exe = _NSGetExecutablePath(exe_buf, &exe_len) == 0;
+#else
+    ssize_t exe_len = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (exe_len > 0) {
+      exe_buf[exe_len] = '\0';
+      have_exe = true;
+    }
+#endif
+    ASSERT_TRUE(have_exe);
+    const pid_t pid = fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+      setenv("ZVEC_COLD_START_CHILD", "1", 1);
+      execl(exe_buf, exe_buf,
+            "--gtest_filter=IVFTraining."
+            "AutoPagingPrefersResidentWhenPagingCostsMore",
+            nullptr);
+      _exit(127);
+    }
+    int status = 0;
+    ASSERT_EQ(pid, waitpid(pid, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status));
+  }
+#endif
 }
 
 TEST(IVFTraining, ForcedPagingStillHonorsExplicitStoragePath) {
@@ -1466,6 +1547,133 @@ TEST(IVFTraining, InvertedHeaderStripsWorkspaceAndPreservesBuilderMeta) {
     ASSERT_EQ(1U, matches.size());
     EXPECT_EQ(count - 1, matches[0].key());
     EXPECT_FLOAT_EQ(0.0f, matches[0].score());
+  }
+
+  // Also verify IndexMeta::set_trainer() workspace stripping across all four
+  // persistence exits: top-level IndexMeta, ivf.inverted_header, embedded
+  // centroid index (both centroid_index_ and searcher_centroid_index_), and
+  // standalone StratifiedClusterTrainer::dump().
+  const std::string trainer_path = path + ".trainer";
+  const std::string marker = "ivf_unique_trainer_workspace_marker_98765";
+  const std::string trainer_level_key =
+      core::STRATIFIED_TRAINER_PARAMS_IN_LEVEL_PREFIX + "1";
+  auto cleanup_trainer = ailego::ScopeGuard::Make(
+      [&] { test_util::RemoveTestFiles(trainer_path); });
+  auto file_contains = [](const std::string &file_path,
+                          const std::string &needle) {
+    std::ifstream in(file_path, std::ios::binary);
+    std::string content((std::istreambuf_iterator<char>(in)),
+                        std::istreambuf_iterator<char>());
+    return content.find(needle) != std::string::npos;
+  };
+  auto check_clean_trainer = [&](const core::IndexMeta &saved_meta) {
+    EXPECT_EQ("StratifiedClusterTrainer", saved_meta.trainer_name());
+    EXPECT_EQ(kCustomRevision, saved_meta.trainer_revision());
+    ailego::Params saved_level;
+    ASSERT_TRUE(
+        saved_meta.trainer_params().get(trainer_level_key, &saved_level));
+    EXPECT_EQ(
+        2U, saved_level.get_as_uint32(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS));
+    EXPECT_FALSE(saved_level.has(core::CLUSTER_BUDGET_WORKSPACE));
+    EXPECT_FALSE(saved_level.has(core::CLUSTER_TRAINING_STORAGE_PATH));
+  };
+
+  for (const bool with_optimizer_quantizer : {false, true}) {
+    SCOPED_TRACE(with_optimizer_quantizer);
+    auto threads = std::make_shared<core::SingleQueueIndexThreads>(1, false);
+    core::IndexMeta dumped_trainer_meta;
+    {
+      ASSERT_EQ(0, pool.init(32UL << 20));
+      ailego::Params trainer_level, trainer_params;
+      trainer_level.set(core::CLUSTER_BUDGET_WORKSPACE, true);
+      trainer_level.set(core::CLUSTER_TRAINING_STORAGE_PATH, marker);
+      trainer_level.set(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS, 2U);
+      trainer_params.set(core::STRATIFIED_TRAINER_CLUSTER_COUNT, "4");
+      trainer_params.set(trainer_level_key, trainer_level);
+
+      core::IndexMeta meta(core::IndexMeta::DT_FP32, dim);
+      meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+      meta.set_trainer("StratifiedClusterTrainer", kCustomRevision,
+                       trainer_params);
+
+      auto trainer =
+          core::IndexFactory::CreateTrainer("StratifiedClusterTrainer");
+      ASSERT_NE(nullptr, trainer);
+      ASSERT_EQ(0, trainer->init(meta, meta.trainer_params()));
+      ASSERT_EQ(0, trainer->train(threads, input));
+
+      test_util::RemoveTestFiles(trainer_path);
+      auto trainer_dumper = core::IndexFactory::CreateDumper("FileDumper");
+      ASSERT_NE(nullptr, trainer_dumper);
+      ASSERT_EQ(0, trainer_dumper->create(trainer_path));
+      ASSERT_EQ(0, trainer->dump(trainer_dumper));
+      ASSERT_EQ(0, trainer_dumper->close());
+
+      // Live trainer metadata must stay untouched after dump().
+      ailego::Params live_level;
+      ASSERT_TRUE(
+          trainer->meta().trainer_params().get(trainer_level_key, &live_level));
+      EXPECT_TRUE(live_level.get_as_bool(core::CLUSTER_BUDGET_WORKSPACE));
+      EXPECT_EQ(marker,
+                live_level.get_as_string(core::CLUSTER_TRAINING_STORAGE_PATH));
+
+      ailego::Params ivf_params;
+      ivf_params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "4");
+      if (with_optimizer_quantizer) {
+        ivf_params.set(core::PARAM_IVF_BUILDER_OPTIMIZER_QUANTIZER_CLASS,
+                       "HalfFloatConverter");
+      }
+      core::IVFBuilder builder;
+      ASSERT_EQ(0, builder.init(trainer->meta(), ivf_params));
+      ASSERT_EQ(0, builder.train(trainer));
+      ASSERT_EQ(0, builder.build(threads, input));
+      test_util::RemoveTestFiles(path);
+      auto dumper = core::IndexFactory::CreateDumper("FileDumper");
+      ASSERT_NE(nullptr, dumper);
+      ASSERT_EQ(0, dumper->create(path));
+      ASSERT_EQ(0, builder.dump(dumper));
+      ASSERT_EQ(0, dumper->close());
+
+      // Neither the IVF artifact (top-level, inverted header, embedded centroid
+      // index) nor the standalone trainer file may retain the workspace path.
+      EXPECT_FALSE(file_contains(path, marker));
+      EXPECT_FALSE(file_contains(trainer_path, marker));
+
+      auto storage = core::IndexFactory::CreateStorage("MMapFileReadStorage");
+      ASSERT_NE(nullptr, storage);
+      ASSERT_EQ(0, storage->init({}));
+      ASSERT_EQ(0, storage->open(path, false));
+      core::IndexMeta top_meta;
+      ASSERT_EQ(0, core::IndexHelper::DeserializeFromStorage(storage.get(),
+                                                             &top_meta));
+      check_clean_trainer(top_meta);
+
+      core::IVFSearcher searcher;
+      ailego::Params search_params;
+      search_params.set(core::PARAM_IVF_SEARCHER_NPROBE, 4U);
+      search_params.set(core::PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 0U);
+      ASSERT_EQ(0, searcher.init(search_params));
+      ASSERT_EQ(0, searcher.load(storage, nullptr));
+      check_clean_trainer(searcher.posting_meta());
+
+      auto trainer_storage =
+          core::IndexFactory::CreateStorage("MMapFileReadStorage");
+      ASSERT_NE(nullptr, trainer_storage);
+      ASSERT_EQ(0, trainer_storage->init({}));
+      ASSERT_EQ(0, trainer_storage->open(trainer_path, false));
+      ASSERT_EQ(0, core::IndexHelper::DeserializeFromStorage(
+                       trainer_storage.get(), &dumped_trainer_meta));
+      check_clean_trainer(dumped_trainer_meta);
+    }
+
+    // Persisted trainer params must train cleanly with the memory pool off.
+    ASSERT_EQ(0, pool.init(0));
+    auto retrain =
+        core::IndexFactory::CreateTrainer("StratifiedClusterTrainer");
+    ASSERT_NE(nullptr, retrain);
+    ASSERT_EQ(0, retrain->init(dumped_trainer_meta,
+                               dumped_trainer_meta.trainer_params()));
+    EXPECT_EQ(0, retrain->train(threads, input));
   }
 }
 

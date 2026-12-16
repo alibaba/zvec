@@ -11,6 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -160,7 +161,8 @@ class OptKmeansAlgorithm : public WorkspaceCluster {
   // Consume each input before advancing its iterator. The optional backing
   // stores exactly the same transposed matrix without retaining it on the heap.
   template <typename Algorithm>
-  int load_features(Algorithm &algorithm, const IndexHolder::Pointer &holder) {
+  int load_features(Algorithm &algorithm, const IndexHolder::Pointer &holder,
+                    bool seeded) {
     using StoreType = typename Algorithm::StoreType;
     const size_t count = holder ? holder->count() : features_->count();
     const size_t dimensions = cluster_dimension();
@@ -174,28 +176,78 @@ class OptKmeansAlgorithm : public WorkspaceCluster {
     }
     TemporaryBufferStorage::Pointer storage;
     if constexpr (Algorithm::kBudgeted) {
-      const size_t matrix_bytes = Algorithm::full_batch_rows(count) * bytes;
-      const bool pool_active =
-          ailego::MemoryLimitPool::get_instance().capacity() != 0;
+      const size_t full_rows = Algorithm::full_batch_rows(count);
+      const size_t matrix_bytes = full_rows * bytes;
+      const auto &pool = ailego::MemoryLimitPool::get_instance();
+      const bool pool_active = pool.capacity() != 0;
       bool page_matrix = !buffered_storage_path_.empty();
       if (!page_matrix && pool_active && matrix_bytes != 0) {
-        // Paging replaces the resident matrix with storage metadata, one
-        // transposed batch buffer (writer or reader), and at least one page.
+        auto sat_add = [](size_t a, size_t b) {
+          return a <= std::numeric_limits<size_t>::max() - b
+                     ? a + b
+                     : std::numeric_limits<size_t>::max();
+        };
+        auto sat_mul = [](size_t a, size_t b) {
+          return b == 0 || a <= std::numeric_limits<size_t>::max() / b
+                     ? a * b
+                     : std::numeric_limits<size_t>::max();
+        };
         const size_t batch_bytes = Algorithm::BatchCount * bytes;
-        const size_t page_count =
-            (matrix_bytes - 1) / ailego::kVectorPageSize + 1;
-        const size_t metadata_bytes =
-            ailego::VecBufferPool::metadata_bytes_for_page_count(page_count,
-                                                                 true);
+        const size_t tail_bytes = (count - full_rows) * bytes;
+        const size_t k = algorithm.k_value();
+        const size_t centroids_bytes = sat_mul(k, bytes);
+        const size_t context_bytes = sat_mul(k, dimensions * sizeof(double));
         const size_t page_bytes = ailego::MemoryLimitPool::page_buffer_size();
-        const size_t paged_overhead =
-            metadata_bytes <=
-                        std::numeric_limits<size_t>::max() - batch_bytes &&
-                    metadata_bytes + batch_bytes <=
-                        std::numeric_limits<size_t>::max() - page_bytes
-                ? metadata_bytes + batch_bytes + page_bytes
-                : std::numeric_limits<size_t>::max();
-        page_matrix = matrix_bytes > paged_overhead;
+
+        // Estimate resident minimum peak per lifetime phase rather than summing
+        // non-overlapping buffers (import staging is retired before init, and
+        // training matrices are released before publication).
+        size_t import_peak = sat_add(matrix_bytes, batch_bytes);
+        if (holder) import_peak = sat_add(import_peak, page_bytes);
+        if (record_dimension_) import_peak = sat_add(import_peak, bytes);
+
+        size_t init_peak =
+            sat_add(sat_add(matrix_bytes, tail_bytes), centroids_bytes);
+        if (!seeded) {
+          init_peak = sat_add(init_peak, batch_bytes);
+          if (markov_chain_length_ > 0) {
+            if (assumption_free_) {
+              init_peak = sat_add(init_peak, sat_mul(count, sizeof(float)));
+            }
+            if (k > 1) {
+              const size_t benches =
+                  assumption_free_
+                      ? static_cast<size_t>(markov_chain_length_)
+                      : std::min<size_t>(markov_chain_length_, count);
+              init_peak = sat_add(init_peak, sat_mul(benches, bytes));
+            }
+          }
+        }
+
+        const size_t lloyd_peak = sat_add(
+            sat_add(sat_add(matrix_bytes, tail_bytes),
+                    sat_add(sat_mul(centroids_bytes, 2), context_bytes)),
+            batch_bytes);
+
+        const size_t publish_peak =
+            sat_add(sat_add(centroids_bytes, context_bytes),
+                    sat_mul(k, sat_add(sizeof(IndexCluster::Centroid),
+                                       meta_.element_size())));
+
+        const size_t resident_peak =
+            std::max({import_peak, init_peak, lloyd_peak, publish_peak});
+
+        size_t reclaimable_room = pool.capacity();
+        for (size_t fixed : {pool.metadata_used(), pool.external_used()}) {
+          reclaimable_room =
+              fixed >= reclaimable_room ? 0 : reclaimable_room - fixed;
+        }
+        if (resident_peak > reclaimable_room) {
+          const size_t storage_overhead =
+              TemporaryBufferStorage::EstimatedOverheadBytes(matrix_bytes);
+          const size_t paging_overhead = sat_add(storage_overhead, batch_bytes);
+          page_matrix = matrix_bytes > paging_overhead;
+        }
       }
       if (page_matrix && matrix_bytes != 0) {
         int ret = TemporaryBufferStorage::CreateWithDefault(
@@ -787,7 +839,7 @@ class TypedOptKmeansAlgorithm final : public OptKmeansAlgorithm {
     Algorithm algorithm(centroid_count, cluster_dimension(), Spherical);
 
     // Mount directly into the algorithm's matrix.
-    int ret = load_features(algorithm, holder);
+    int ret = load_features(algorithm, holder, !cents.empty());
     if (ret != 0) {
       return ret;
     }

@@ -21,6 +21,7 @@
 #include "utility/ordinal_access_holder.h"
 #include "cluster_params.h"
 #include "holder_cluster.h"
+#include "workspace_cluster.h"
 
 namespace zvec {
 namespace core {
@@ -360,14 +361,16 @@ int StratifiedClusterTrainer::load(IndexStorage::Pointer cntr) {
 }
 
 int StratifiedClusterTrainer::dump(const IndexDumper::Pointer &dumper) {
+  IndexMeta saved_meta = meta_;
+  StripTrainerMetaWorkspace(saved_meta);
   IndexBundle::Pointer bundle;
-  int result = IndexCluster::Serialize(meta_, centroids_, &bundle);
+  int result = IndexCluster::Serialize(saved_meta, centroids_, &bundle);
   if (result != 0) {
     LOG_ERROR("IndexCluster Serialize failed with ret %d.", result);
     return result;
   }
 
-  result = IndexHelper::SerializeToDumper(meta_, dumper.get());
+  result = IndexHelper::SerializeToDumper(saved_meta, dumper.get());
   if (result != 0) {
     LOG_ERROR("Failed to serialize meta into dumper.");
     return result;
