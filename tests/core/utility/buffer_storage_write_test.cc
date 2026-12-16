@@ -13,9 +13,16 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+#include <filesystem>
 #include <mutex>
 #include <numeric>
 #include <string>
@@ -35,6 +42,7 @@
 #include <zvec/core/framework/index_mapping.h>
 #include <zvec/core/framework/index_unpacker.h>
 #include "utility/reusable_read_scratch.h"
+#include "utility/temporary_buffer_storage.h"
 #include "utility/utility_params.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
 
@@ -90,6 +98,63 @@ class BufferStorageWriteTest : public ::testing::Test {
 
   std::string file_path_;
 };
+
+TEST_F(BufferStorageWriteTest, TrainingScratchPreservesDataAcrossPageBoundary) {
+  const size_t bytes = 2 * ailego::kVectorPageSize + 17;
+  TemporaryBufferStorage::Pointer scratch;
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateWithDefault(
+                   file_path_, "zvec-test", bytes, &scratch));
+  std::array<char, 32> row{}, actual{};
+  std::iota(row.begin(), row.end(), 1);
+  ASSERT_EQ(0, scratch->write(bytes - row.size(), row.data(), row.size()));
+  ASSERT_EQ(0, scratch->flush());
+  EXPECT_EQ(IndexError_InvalidArgument,
+            scratch->write(bytes - 1, row.data(), row.size()));
+  EXPECT_EQ(IndexError_InvalidArgument, scratch->read(bytes, actual.data(), 1));
+  ASSERT_EQ(0, scratch->read(bytes - row.size(), actual.data(), actual.size()));
+  EXPECT_EQ(row, actual);
+}
+
+#if !defined(_WIN32)
+TEST_F(BufferStorageWriteTest,
+       TemporaryBufferStorageFallsBackWhenTmpDirReadOnly) {
+  if (::geteuid() == 0) GTEST_SKIP() << "root bypasses directory permissions";
+  const auto ro_dir = std::filesystem::u8path(file_path_ + "-ro-tmp");
+  std::error_code ec;
+  ASSERT_TRUE(std::filesystem::create_directory(ro_dir));
+  const char *prev_tmp = std::getenv("TMPDIR");
+  const std::string saved_tmp = prev_tmp ? prev_tmp : "";
+  const bool had_tmp = prev_tmp != nullptr;
+  AILEGO_DEFER([&] {
+    if (had_tmp) {
+      ::setenv("TMPDIR", saved_tmp.c_str(), 1);
+    } else {
+      ::unsetenv("TMPDIR");
+    }
+    ::chmod(ro_dir.c_str(), 0755);
+    std::filesystem::remove(ro_dir, ec);
+  });
+  ASSERT_EQ(0, ::chmod(ro_dir.c_str(), 0555));
+  ASSERT_EQ(0, ::setenv("TMPDIR", ro_dir.c_str(), 1));
+
+  TemporaryBufferStorage::Pointer denied;
+  EXPECT_EQ(IndexError_OpenFile,
+            TemporaryBufferStorage::CreateEmptyWithDefault(
+                "", "zvec-build-test", &denied, /*allow_current_dir=*/false));
+  const std::array<char, 32> payload{'0', '1', '2', '3', '4', '5', '6', '7',
+                                     '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+                                     'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n',
+                                     'o', 'p', 'q', 'r', 's', 't', 'u', 'v'};
+  TemporaryBufferStorage::Pointer storage;
+  ASSERT_EQ(0, TemporaryBufferStorage::CreateWithDefault(
+                   "", "zvec-build-test", payload.size(), &storage));
+  ASSERT_NE(nullptr, storage);
+  ASSERT_EQ(0, storage->write(0, payload.data(), payload.size()));
+  std::array<char, 32> actual{};
+  ASSERT_EQ(0, storage->read(0, actual.data(), actual.size()));
+  EXPECT_EQ(payload, actual);
+}
+#endif
 
 TEST_F(BufferStorageWriteTest, WritableReopenWithoutCreationPersistsChanges) {
   {

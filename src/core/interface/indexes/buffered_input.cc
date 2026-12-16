@@ -16,7 +16,6 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <filesystem>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -24,7 +23,6 @@
 #include <vector>
 #include <zvec/ailego/buffer/budgeted_allocator.h>
 #include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
-#include <zvec/ailego/utility/file_helper.h>
 #include "utility/temporary_buffer_storage.h"
 
 namespace zvec::core_interface {
@@ -110,19 +108,9 @@ int BufferedInput::add(uint32_t key, const void *data) {
   std::lock_guard<std::mutex> lock(s.mutex);
   try {
     if (!s.file) {
-      bool directory_unwritable = false;
-      int ret = core::TemporaryBufferStorage::CreateEmpty(
-          s.prefix, &s.file, &directory_unwritable);
-      if (ret == core::IndexError_OpenFile && directory_unwritable) {
-        // An existing output file may be writable in a read-only directory.
-        std::error_code error;
-        const auto directory = std::filesystem::temp_directory_path(error);
-        if (!error) {
-          ret = core::TemporaryBufferStorage::CreateEmpty(
-              ailego::FileHelper::PathToUtf8(directory / "zvec-build-input"),
-              &s.file);
-        }
-      }
+      if (s.prefix.empty()) return core::IndexError_InvalidArgument;
+      int ret = core::TemporaryBufferStorage::CreateEmptyWithDefault(
+          s.prefix, "zvec-build-input", &s.file, /*allow_current_dir=*/false);
       if (ret != 0) return ret;
     }
     const size_t slot = s.spare != std::numeric_limits<size_t>::max()
