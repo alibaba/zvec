@@ -25,6 +25,7 @@
 #include <zvec/core/framework/index_factory.h>
 #include "metric/metric_params.h"
 #include "quantizer/record_quantizer.h"
+#include "utility/budgeted_input_policy.h"
 #include "utility/lloyd_status.h"
 #include "utility/ordinal_access_holder.h"
 #include "utility/temporary_buffer_storage.h"
@@ -205,18 +206,19 @@ class OptKmeansAlgorithm : public WorkspaceCluster {
             ailego::BudgetedStringAllocationBytes(sat_mul(k, bytes));
         const size_t context_alloc =
             Algorithm::ContextType::estimated_bytes(k, dimensions);
-        const size_t page_bytes = ailego::MemoryLimitPool::page_buffer_size();
+        const size_t holder_workspace =
+            HolderIteratorWorkspaceBytes(holder.get());
+        const size_t aligned_alloc =
+            record_dimension_
+                ? ailego::BudgetedAllocator<StoreType>::allocation_bytes(
+                      dimensions)
+                : 0;
 
         // Estimate resident minimum peak per lifetime phase using the actual
-        // allocator, context, and K-MC2 charge formulas.
-        size_t import_peak = sat_add(matrix_alloc, batch_alloc);
-        if (holder) import_peak = sat_add(import_peak, page_bytes);
-        if (record_dimension_) {
-          import_peak =
-              sat_add(import_peak,
-                      ailego::BudgetedAllocator<StoreType>::allocation_bytes(
-                          dimensions));
-        }
+        // allocator, context, holder, and K-MC2 charge formulas.
+        const size_t import_peak = sat_add(
+            sat_add(sat_add(matrix_alloc, batch_alloc), holder_workspace),
+            aligned_alloc);
 
         size_t init_peak =
             sat_add(sat_add(matrix_alloc, tail_alloc), centroids_alloc);
@@ -227,6 +229,8 @@ class OptKmeansAlgorithm : public WorkspaceCluster {
           init_peak = sat_add(init_peak, generator.estimated_scratch_bytes(
                                              count, k, bytes, batch_bytes,
                                              algorithm.spherical()));
+        } else {
+          init_peak = sat_add(init_peak, aligned_alloc);
         }
 
         const size_t lloyd_peak = sat_add(
@@ -238,12 +242,23 @@ class OptKmeansAlgorithm : public WorkspaceCluster {
             record_dimension_ ? meta_.element_size()
                               : IndexMeta::ElementSizeof(meta_.data_type(),
                                                          meta_.dimension());
-        const size_t per_output_string =
-            output_bytes > std::string().capacity() ? output_bytes + 1 : 0;
+        size_t output_string_peak = 0;
+        if (k > 0 && output_bytes > std::string().capacity()) {
+          // Match ReserveStringCapacity: each completed centroid retains
+          // replacement.capacity() + 1 while the active slot transiently
+          // reserves (output_bytes + 1) * 2.
+          const size_t string_alloc =
+              ailego::BudgetedStringAllocationBytes(output_bytes);
+          const size_t alloc_header =
+              ailego::BudgetedAllocator<char>::allocation_bytes(1) - 1;
+          const size_t retained_output =
+              string_alloc >= alloc_header ? string_alloc - alloc_header : 0;
+          const size_t transient_output = sat_mul(sat_add(output_bytes, 1), 2);
+          output_string_peak =
+              sat_add(sat_mul(k - 1, retained_output), transient_output);
+        }
         const size_t candidate_alloc = sat_add(
-            sat_mul(k,
-                    sat_add(sizeof(IndexCluster::Centroid), per_output_string)),
-            per_output_string);
+            sat_mul(k, sizeof(IndexCluster::Centroid)), output_string_peak);
         const size_t publish_peak =
             sat_add(sat_add(centroids_alloc, context_alloc), candidate_alloc);
 

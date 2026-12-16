@@ -59,6 +59,10 @@ class PrefixIndexHolder : public IndexHolder,
     return ShouldBudgetWorkspace(source_.get());
   }
 
+  size_t iterator_workspace_bytes() const noexcept override {
+    return HolderIteratorWorkspaceBytes(source_.get());
+  }
+
   bool budget_borrowed_tables() const override {
     auto *stable = dynamic_cast<const StableVectorHolder *>(source_.get());
     return stable != nullptr && stable->budget_borrowed_tables();

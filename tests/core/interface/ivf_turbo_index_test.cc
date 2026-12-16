@@ -37,6 +37,7 @@
 #include <turbo/algorithm/kmeans.h>
 #include <turbo/quantizer/common/pq_quantizer/packed_code_quantizer.h>
 #include <turbo/quantizer/quantizer.h>
+#include <zvec/ailego/buffer/budgeted_mapped_buffer.h>
 #include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/core/framework/index_framework.h>
 #include <zvec/core/interface/index.h>
@@ -1343,6 +1344,263 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
     EXPECT_EQ(0, WEXITSTATUS(status));
   }
 #endif
+}
+
+TEST(IVFTraining, BufferedInputImportBoundaryAndRetry) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  const std::string path = "ivf_buffered_import_boundary.index";
+  auto cleanup = ailego::ScopeGuard::Make([&] {
+    test_util::RemoveTestFiles(path);
+    EXPECT_EQ(0, pool.init(previous));
+  });
+  constexpr size_t kTrainingBatch = 32U;
+  const size_t page_bytes = ailego::MemoryLimitPool::page_buffer_size();
+  const std::string key =
+      core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1";
+
+  // 1. BufferedInput import-peak 1-byte boundaries across row widths
+  // < 1 page, == 1 page, and > 1 page, plus failure/retry/reopen/search.
+  struct RowWidthCase {
+    const char *label;
+    uint32_t dim;
+    uint32_t count;
+    bool verify_retry_and_search;
+  };
+  const uint32_t page_floats =
+      static_cast<uint32_t>(page_bytes / sizeof(float));
+  const std::vector<RowWidthCase> width_cases = {
+      {"lt_page", 256U, 8192U, true},
+      {"eq_page", page_floats, 384U, false},
+      {"gt_page", page_floats + 256U, 320U, false},
+  };
+  for (const auto &wc : width_cases) {
+    SCOPED_TRACE(wc.label);
+    ASSERT_EQ(0, pool.init(64UL << 20));
+    const core::IndexQueryMeta query_meta(core::IndexMeta::DT_FP32, wc.dim);
+    core::IndexMeta meta(core::IndexMeta::DT_FP32, wc.dim);
+    meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+    test_util::RemoveTestFiles(path);
+    auto input = std::make_shared<BufferedInput>(query_meta, path + ".input");
+    std::vector<float> row(wc.dim);
+    for (uint32_t i = 0; i < wc.count; ++i) {
+      row.front() = static_cast<float>(i);
+      ASSERT_EQ(0, input->add(i, row.data()));
+    }
+    ASSERT_EQ(0, input->prepare());
+    ASSERT_EQ(0, input->flush());
+
+    const size_t row_bytes = static_cast<size_t>(wc.dim) * sizeof(float);
+    const size_t matrix_alloc =
+        ailego::BudgetedStringAllocationBytes(wc.count * row_bytes);
+    const size_t batch_alloc =
+        ailego::BudgetedStringAllocationBytes(kTrainingBatch * row_bytes);
+    const size_t reader_alloc =
+        ailego::BudgetedMappedBuffer::charged_bytes(row_bytes) + page_bytes;
+    const size_t naive_import = matrix_alloc + batch_alloc + page_bytes;
+    const size_t exact_import = matrix_alloc + batch_alloc + reader_alloc;
+
+    ailego::Params level, params;
+    level.set(core::CLUSTER_BUDGET_WORKSPACE, true);
+    level.set(core::OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, 0U);
+    level.set(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS, 2U);
+    params.set(key, level);
+    params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
+    auto threads = std::make_shared<core::SingleQueueIndexThreads>(1, false);
+
+    // Every budget around both the old naive boundary and the true import
+    // peak must succeed monotonically (paging below exact_import, resident at
+    // and above exact_import).
+    for (const size_t room :
+         {naive_import - 1, naive_import, naive_import + 1, exact_import - 1,
+          exact_import, exact_import + 1}) {
+      SCOPED_TRACE(::testing::Message() << wc.label << " room=" << room);
+      core::IVFBuilder builder;
+      ASSERT_EQ(0, builder.init(meta, params));
+      const size_t fixed = pool.external_used() + pool.metadata_used();
+      ASSERT_GT(pool.capacity(), fixed + room);
+      ailego::MemoryReservation filler;
+      filler.add(pool.capacity() - fixed - room);
+      ASSERT_EQ(0, builder.train(threads, input));
+      ASSERT_EQ(0, input->status());
+    }
+
+    if (wc.verify_retry_and_search) {
+      // Force an OOM during read, then release budget, clear input status,
+      // retry train/build/dump/reopen, and verify query results.
+      core::IVFBuilder builder;
+      ASSERT_EQ(0, builder.init(meta, params));
+      {
+        const size_t fixed = pool.external_used() + pool.metadata_used();
+        const size_t tiny = 64UL << 10;
+        ASSERT_GT(pool.capacity(), fixed + tiny);
+        ailego::MemoryReservation filler;
+        filler.add(pool.capacity() - fixed - tiny);
+        EXPECT_EQ(core::IndexError_NoMemory, builder.train(threads, input));
+      }
+      input->reset_status();
+      ASSERT_EQ(0, builder.train(threads, input));
+      ASSERT_EQ(0, input->status());
+      ASSERT_EQ(0, builder.build(threads, input));
+      EXPECT_EQ(wc.count, builder.stats().built_count());
+      CheckTrainedIVF(builder, path, key, row.data(), query_meta, wc.count - 1);
+    }
+  }
+
+  // 2. Pure in-memory MultiPassIndexHolder needs 0 iterator workspace bytes:
+  // a budget where resident fits without a spurious page_bytes surcharge (and
+  // paging cannot fit) must succeed.
+  {
+    ASSERT_EQ(0, pool.init(32UL << 20));
+    constexpr uint32_t kDim = 32U;
+    const size_t row_bytes = kDim * sizeof(float);
+    const size_t batch_alloc =
+        ailego::BudgetedStringAllocationBytes(kTrainingBatch * row_bytes);
+    uint32_t count = 32U;
+    while (count < 262144U) {
+      const size_t matrix_bytes = static_cast<size_t>(count) * row_bytes;
+      const size_t matrix_alloc =
+          ailego::BudgetedStringAllocationBytes(matrix_bytes);
+      const size_t paging_overhead =
+          core::TemporaryBufferStorage::EstimatedOverheadBytes(matrix_bytes) +
+          batch_alloc;
+      if (matrix_alloc > paging_overhead) break;
+      count += kTrainingBatch;
+    }
+    const size_t matrix_alloc =
+        ailego::BudgetedStringAllocationBytes(count * row_bytes);
+    const size_t cent_alloc = ailego::BudgetedStringAllocationBytes(row_bytes);
+    const size_t context_alloc =
+        turbo::NumericalKmeansContext<float, kTrainingBatch,
+                                      true>::estimated_bytes(1, kDim);
+    const size_t exact_resident =
+        std::max(matrix_alloc + batch_alloc,
+                 matrix_alloc + 2 * cent_alloc + context_alloc + batch_alloc);
+    // Strictly below exact_resident + page_bytes (where adding a spurious
+    // page_bytes for MultiPassIndexHolder would falsely trigger paging).
+    const size_t room = exact_resident + 512U;
+    ASSERT_LT(room, exact_resident + page_bytes);
+
+    core::IndexMeta meta(core::IndexMeta::DT_FP32, kDim);
+    meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+    auto input =
+        std::make_shared<core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(
+            kDim);
+    ailego::NumericalVector<float> vec(kDim);
+    for (uint32_t i = 0; i < count; ++i) {
+      vec[0] = static_cast<float>(i);
+      input->emplace(i, vec);
+    }
+    ailego::Params level, params;
+    level.set(core::CLUSTER_BUDGET_WORKSPACE, true);
+    level.set(core::OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, 0U);
+    level.set(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS, 2U);
+    params.set(key, level);
+    params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
+    core::IVFBuilder builder;
+    ASSERT_EQ(0, builder.init(meta, params));
+    auto threads = std::make_shared<core::SingleQueueIndexThreads>(1, false);
+    const size_t fixed = pool.external_used() + pool.metadata_used();
+    ASSERT_GT(pool.capacity(), fixed + room);
+    ailego::MemoryReservation filler;
+    filler.add(pool.capacity() - fixed - room);
+    ASSERT_EQ(0, builder.train(threads, input));
+  }
+}
+
+TEST(IVFTraining, SphericalKmc2NormCapacityMonotonicity) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  auto cleanup =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  ASSERT_EQ(0, pool.init(32UL << 20));
+
+  constexpr uint32_t kCount = 8192U, kDim = 256U;
+  constexpr size_t kTrainingBatch = 32U;
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, kDim);
+  meta.set_metric("InnerProduct", 0, ailego::Params());
+  auto input =
+      std::make_shared<core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(
+          kDim);
+  ailego::NumericalVector<float> vec(kDim);
+  for (uint32_t i = 0; i < kCount; ++i) {
+    vec[0] = 1.0f;
+    vec[1] = static_cast<float>((i % 31U) + 1U) / 32.0f;
+    input->emplace(i, vec);
+  }
+
+  const size_t row_bytes = kDim * sizeof(float);
+  const size_t matrix_alloc =
+      ailego::BudgetedStringAllocationBytes(kCount * row_bytes);
+  const size_t batch_alloc =
+      ailego::BudgetedStringAllocationBytes(kTrainingBatch * row_bytes);
+  const size_t probs_alloc =
+      ailego::BudgetedAllocator<float>::allocation_bytes(kCount);
+  const std::string key =
+      core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1";
+  auto threads = std::make_shared<core::SingleQueueIndexThreads>(1, false);
+
+  struct SphericalCase {
+    uint32_t k;
+    uint32_t chain;
+    bool assumption_free;
+  };
+  const std::vector<SphericalCase> cases = {
+      {3U, 32U, false}, {5U, 32U, false}, {8U, 32U, false},   {8U, 32U, true},
+      {9U, 32U, false}, {17U, 32U, true}, {20U, 128U, false}, {20U, 128U, true},
+  };
+  using SampleItem = std::pair<size_t, double>;
+  for (const auto &sc : cases) {
+    const size_t cent_alloc =
+        ailego::BudgetedStringAllocationBytes(sc.k * row_bytes);
+    const size_t benches_alloc =
+        ailego::BudgetedStringAllocationBytes(sc.chain * row_bytes);
+    const size_t scores_alloc =
+        ailego::BudgetedAllocator<float>::allocation_bytes(sc.chain);
+    const size_t norms_alloc =
+        ailego::BudgetedAllocator<float>::allocation_bytes(sc.k - 1);
+    const size_t context_alloc =
+        turbo::NumericalInnerProductKmeansContext<float, kTrainingBatch,
+                                                  true>::estimated_bytes(sc.k,
+                                                                         kDim);
+    size_t init_scratch =
+        benches_alloc + batch_alloc + scores_alloc + norms_alloc;
+    if (sc.assumption_free) {
+      const size_t heap_alloc =
+          ailego::BudgetedAllocator<SampleItem>::allocation_bytes(sc.chain);
+      const size_t bench_probs_alloc =
+          ailego::BudgetedAllocator<float>::allocation_bytes(sc.chain);
+      init_scratch += probs_alloc + heap_alloc + bench_probs_alloc;
+    }
+    const size_t init_peak = matrix_alloc + cent_alloc + init_scratch;
+    const size_t lloyd_peak =
+        matrix_alloc + 2 * cent_alloc + context_alloc + batch_alloc;
+    const size_t exact_peak = std::max(init_peak, lloyd_peak);
+
+    ailego::Params level, params;
+    level.set(core::CLUSTER_BUDGET_WORKSPACE, true);
+    level.set(core::OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, sc.chain);
+    level.set(core::OPTKMEANS_CLUSTER_ASSUMPTION_FREE, sc.assumption_free);
+    level.set(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
+    params.set(key, level);
+    params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, std::to_string(sc.k));
+    // Disable the default MIPS converter so IVFBuilder trains directly on the
+    // spherical InnerProduct OptKmeans path.
+    params.set(core::PARAM_IVF_BUILDER_CONVERTER_CLASS, "");
+
+    for (const size_t room : {exact_peak - 1, exact_peak, exact_peak + 1}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "spherical k=" << sc.k << " chain=" << sc.chain
+                   << " af=" << sc.assumption_free << " room=" << room);
+      core::IVFBuilder builder;
+      ASSERT_EQ(0, builder.init(meta, params));
+      const size_t fixed = pool.external_used() + pool.metadata_used();
+      ASSERT_GT(pool.capacity(), fixed + room);
+      ailego::MemoryReservation filler;
+      filler.add(pool.capacity() - fixed - room);
+      ASSERT_EQ(0, builder.train(threads, input));
+    }
+  }
 }
 
 TEST(IVFTraining, ForcedPagingStillHonorsExplicitStoragePath) {

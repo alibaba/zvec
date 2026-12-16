@@ -271,6 +271,14 @@ core::IndexMeta::DataType BufferedInput::data_type() const {
 size_t BufferedInput::element_size() const {
   return state_->meta.element_size();
 }
+size_t BufferedInput::iterator_workspace_bytes() const noexcept {
+  const size_t row_bytes =
+      ailego::BudgetedMappedBuffer::charged_bytes(element_size());
+  const size_t page_bytes = ailego::MemoryLimitPool::page_buffer_size();
+  return row_bytes <= std::numeric_limits<size_t>::max() - page_bytes
+             ? row_bytes + page_bytes
+             : std::numeric_limits<size_t>::max();
+}
 
 class BufferedInput::Reader : public core::OrdinalAccessHolder::Reader {
  public:

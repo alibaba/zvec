@@ -197,6 +197,10 @@ class HalfFloatHolder : public IndexHolder,
     return ShouldBudgetWorkspace(front_.get());
   }
 
+  size_t iterator_workspace_bytes() const noexcept override {
+    return HolderIteratorWorkspaceBytes(front_.get());
+  }
+
   //! Create a new iterator
   IndexHolder::Iterator::Pointer create_iterator() override {
     IndexHolder::Iterator::Pointer iter = front_->create_iterator();

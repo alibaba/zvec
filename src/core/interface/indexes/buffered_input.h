@@ -53,6 +53,7 @@ class BufferedInput final : public core::IndexHolder,
   bool budget_workspace() const override {
     return true;
   }
+  size_t iterator_workspace_bytes() const noexcept override;
   core::IndexHolder::Iterator::Pointer create_iterator() override;
   int create_sequential_iterator(
       core::IndexHolder::Iterator::Pointer *out) override;

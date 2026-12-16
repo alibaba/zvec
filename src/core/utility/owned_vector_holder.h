@@ -93,6 +93,9 @@ class OwnedVectorHolder final : public IndexHolder, public StableVectorHolder {
   bool budget_workspace() const override {
     return budget_policy_;
   }
+  size_t iterator_workspace_bytes() const noexcept override {
+    return 0;
+  }
   bool budget_borrowed_tables() const override {
     return budget_policy_;
   }

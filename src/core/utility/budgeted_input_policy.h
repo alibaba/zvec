@@ -13,6 +13,7 @@
 // limitations under the License.
 #pragma once
 
+#include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/core/framework/index_holder.h>
 #include <zvec/core/framework/index_provider.h>
 
@@ -32,6 +33,14 @@ class BudgetedInputPolicy {
   // Plain MMAP and plain-heap inputs return false to preserve baseline heap
   // allocation.
   virtual bool budget_workspace() const = 0;
+
+  // Minimum MemoryLimitPool bytes required by one sequential iterator while
+  // reading a row (0 for direct in-memory holders). Storage-backed holders
+  // default to one buffer-pool page; holders that also own a budgeted row
+  // buffer (e.g. BufferedInput) override to include it.
+  virtual size_t iterator_workspace_bytes() const noexcept {
+    return budget_workspace() ? ailego::MemoryLimitPool::page_buffer_size() : 0;
+  }
 };
 
 // Internal base for all storage-backed IndexProvider implementations. The
@@ -56,6 +65,12 @@ inline bool ShouldBudgetWorkspace(const IndexHolder *holder) noexcept {
   if (!holder) return false;
   const auto *policy = dynamic_cast<const BudgetedInputPolicy *>(holder);
   return policy != nullptr && policy->budget_workspace();
+}
+
+inline size_t HolderIteratorWorkspaceBytes(const IndexHolder *holder) noexcept {
+  if (!holder) return 0;
+  const auto *policy = dynamic_cast<const BudgetedInputPolicy *>(holder);
+  return policy != nullptr ? policy->iterator_workspace_bytes() : 0;
 }
 
 }  // namespace core

@@ -184,6 +184,10 @@ class Kmc2CentroidsGenerator {
       UpdateCentroidNorms(owner, &centroid_norms);
 
       // Update bench scores
+      if constexpr (OwnerType::kBudgeted) {
+        if (scores.capacity() < benches.count())
+          scores.reserve(benches.count());
+      }
       scores.resize(benches.count());
       for (size_t j = 0; j != scores.size(); ++j) {
         tasks.submit(&Kmc2CentroidsGenerator::UpdateBenchScores, owner,
@@ -244,6 +248,10 @@ class Kmc2CentroidsGenerator {
       UpdateCentroidNorms(owner, &centroid_norms);
 
       // Update bench scores
+      if constexpr (OwnerType::kBudgeted) {
+        if (scores.capacity() < benches.count())
+          scores.reserve(benches.count());
+      }
       scores.resize(benches.count());
       for (size_t j = 0; j != scores.size(); ++j) {
         tasks.submit(&Kmc2CentroidsGenerator::UpdateBenchScores, owner,
@@ -323,6 +331,11 @@ class Kmc2CentroidsGenerator {
     if constexpr (NeedsSphericalWeight) {
       if (owner->spherical()) {
         const auto &centroids = owner->centroids();
+        if constexpr (OwnerType::kBudgeted) {
+          const size_t max_norms =
+              owner->k_value() > 1 ? owner->k_value() - 1 : centroids.count();
+          if (out->capacity() < max_norms) out->reserve(max_norms);
+        }
         out->resize(centroids.count());
         for (size_t i = 0; i < centroids.count(); ++i) {
           (*out)[i] =

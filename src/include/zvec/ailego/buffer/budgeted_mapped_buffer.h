@@ -48,6 +48,18 @@ class BudgetedMappedBuffer {
     return ((bytes + page - 1) / page) * page;
   }
 
+  // Total MemoryLimitPool bytes charged for a mapping of `bytes` (page-rounded
+  // mapping plus its WorkspaceBuffer descriptor).
+  static size_t charged_bytes(size_t bytes) noexcept {
+    if (bytes == 0) return 0;
+    const size_t mapped = mapping_size(bytes);
+    if (mapped == 0) return std::numeric_limits<size_t>::max();
+    constexpr size_t descriptor = sizeof(MemoryLimitPool::WorkspaceBuffer);
+    return mapped <= std::numeric_limits<size_t>::max() - descriptor
+               ? mapped + descriptor
+               : std::numeric_limits<size_t>::max();
+  }
+
   // Replacement is charged while the old allocation is still live. Contents
   // are not preserved on success; allocation failure leaves the old buffer.
   // Return 0 on success, -1 on invalid size or allocation/admission failure.
