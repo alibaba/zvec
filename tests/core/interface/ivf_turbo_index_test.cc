@@ -1034,17 +1034,22 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
     crossover_dim += 2U;
   }
   const uint32_t resident_dim = crossover_dim - 2U;
+  const size_t page_bytes = ailego::MemoryLimitPool::page_buffer_size();
+  const size_t crossover_extra =
+      std::max<size_t>(200UL << 10, static_cast<size_t>(crossover_dim) * 16U +
+                                        2 * page_bytes + (64UL << 10));
   const size_t resident_matrix =
       static_cast<size_t>(kCrossoverCount) * resident_dim * sizeof(float);
   const size_t resident_batch =
       static_cast<size_t>(kTrainingBatch) * resident_dim * sizeof(float);
-  const size_t resident_room = resident_matrix + resident_batch + (200UL << 10);
+  const size_t resident_room =
+      resident_matrix + resident_batch + crossover_extra;
   const size_t crossover_matrix =
       static_cast<size_t>(kCrossoverCount) * crossover_dim * sizeof(float);
   const size_t crossover_batch =
       static_cast<size_t>(kTrainingBatch) * crossover_dim * sizeof(float);
   const size_t crossover_room =
-      crossover_matrix + crossover_batch + (200UL << 10);
+      crossover_matrix + crossover_batch + crossover_extra;
   const size_t auto_pool_size =
       queue_fixed +
       std::max<size_t>(32UL << 20, crossover_room * 2 + (16UL << 20));
@@ -1127,8 +1132,10 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
       params.set(key, level);
       params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
       auto threads = std::make_shared<core::SingleQueueIndexThreads>(1, false);
+      const size_t resident_extra = std::max<size_t>(
+          128UL << 10, static_cast<size_t>(resident_dim) * 16U + (64UL << 10));
       const size_t tight_resident =
-          resident_matrix + resident_batch + (128UL << 10);
+          resident_matrix + resident_batch + resident_extra;
       for (const core::IndexHolder::Pointer &h :
            {core::IndexHolder::Pointer(plain_holder),
             core::IndexHolder::Pointer(stable_holder)}) {
