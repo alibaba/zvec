@@ -73,9 +73,14 @@ class TemporaryBufferStorage {
 #if defined(__linux__) && !defined(__ANDROID__)
     // VecBufferPool::init() on Linux may additionally lock a non-reclaimable
     // io_uring writeback staging reservation until the temporary storage
-    // closes.
-    extra = sat_add(extra, ailego::VecBufferPool::kWritebackBatchPages *
-                               ailego::kVectorPageSize);
+    // closes. Gate on the active process I/O backend so pread/libaio hosts do
+    // not overestimate; if a specific temporary filesystem rejects O_DIRECT
+    // and falls back to pread on an io_uring host, this remains a known
+    // conservative bound.
+    if (ailego::current_io_backend_type() == ailego::IOBackendType::kIoUring) {
+      extra = sat_add(extra, ailego::VecBufferPool::kWritebackBatchPages *
+                                 ailego::kVectorPageSize);
+    }
 #endif
     return sat_add(metadata, extra);
   }

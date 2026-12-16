@@ -39,6 +39,7 @@
 #include "utility/budgeted_input_policy.h"
 #include "utility/temporary_buffer_storage.h"
 #include "zvec/core/framework/index_framework.h"
+#include "../../../ailego/buffer/pool_payload_budget.h"
 #include "../../../lloyd_allocation_probe.h"
 
 using namespace zvec::core;
@@ -168,8 +169,8 @@ TEST(OptKmeansCluster, CosineAutoPagingIgnoresTrailingNorm) {
   auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   const size_t meta_bytes =
       VecBufferPool::metadata_bytes_for_page_count(1, true);
-  ASSERT_EQ(0,
-            pool.init(std::max<size_t>(16UL << 20, meta_bytes + (8UL << 20))));
+  ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(
+                   std::max<size_t>(16UL << 20, meta_bytes + (8UL << 20))));
   auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
   IndexMeta raw(IndexMeta::DT_FP32, 8);
   raw.set_metric("Cosine", 0, Params());
@@ -1549,18 +1550,21 @@ TEST(OptKmeansCluster, BudgetedEmptyPathEnforcesBudgetAndPagesLargeMatrix) {
     constexpr size_t kDim = 256;
     constexpr size_t kRowBytes = kDim * sizeof(float);
     constexpr size_t kBatchBytes = 32U * kRowBytes;
-    // Scale row count and budget dynamically from EstimatedOverheadBytes() so
-    // the test works on 4 KiB, 16 KiB, and 64 KiB page platforms: `room` fits
-    // paged training comfortably while staying strictly below the resident
-    // matrix size.
+    // Scale row count and budget independently via PoolPayloadBudget so the
+    // test works on 4 KiB, 16 KiB, and 64 KiB pages without coupling to the
+    // production estimator under test: `room` fits paged training comfortably
+    // while staying strictly below the resident matrix size.
+    const size_t base_pages = (6UL << 20) / kVectorPageSize + 2;
     const size_t base_overhead =
-        TemporaryBufferStorage::EstimatedOverheadBytes(6UL << 20);
+        PoolPayloadBudget::storage_metadata_bytes(base_pages, true) +
+        MemoryLimitPool::page_buffer_size() + (192UL << 10);
     const size_t room =
         std::max<size_t>(4UL << 20, base_overhead + (1UL << 20));
     const size_t target_matrix = room + (2UL << 20);
     const size_t kCount =
         ((target_matrix + kBatchBytes - 1) / kBatchBytes) * 32U;
-    ASSERT_EQ(0, pool.init(std::max<size_t>(16UL << 20, room + (16UL << 20))));
+    ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(
+                     std::max<size_t>(16UL << 20, room + (16UL << 20))));
     auto holder = source_only
                       ? std::make_shared<BudgetedHolder>(kDim, kCount)
                       : std::make_shared<StreamingTestHolder>(kDim, kCount);
@@ -1604,9 +1608,8 @@ TEST(OptKmeansCluster, UnwritableStoragePathFallsBackToTempDirectory) {
   const auto previous = pool.capacity();
   const size_t pool_size = std::max<size_t>(
       16UL << 20,
-      TemporaryBufferStorage::EstimatedOverheadBytes(64 * 32 * sizeof(float)) +
-          (8UL << 20));
-  ASSERT_EQ(0, pool.init(pool_size));
+      PoolPayloadBudget::storage_metadata_bytes(1, true) + (8UL << 20));
+  ASSERT_EQ(0, PoolPayloadBudget::get_instance().init(pool_size));
   auto restore_pool =
       ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
 

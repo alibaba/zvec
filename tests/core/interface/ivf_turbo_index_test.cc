@@ -866,12 +866,15 @@ TEST(IVFTraining, WideBufferedInputWithExplicitAndDefaultOptKmeans) {
   for (const uint32_t dim : {8192u, 4096u}) {
     SCOPED_TRACE(dim);
     const uint32_t count = dim == 8192 ? 192 : 448;
+    const size_t input_pages =
+        (count * dim * sizeof(float) + 4096U - 1) / ailego::kVectorPageSize + 1;
     const size_t min_pool =
-        2 * core::TemporaryBufferStorage::EstimatedOverheadBytes(
-                count * dim * sizeof(float)) +
+        2 * ailego::PoolPayloadBudget::storage_metadata_bytes(input_pages,
+                                                              true) +
         (8UL << 20);
-    ASSERT_EQ(0, pool.init(std::max<size_t>((dim == 8192 ? 24UL : 22UL) << 20,
-                                            min_pool)));
+    ASSERT_EQ(
+        0, ailego::PoolPayloadBudget::get_instance().init(
+               std::max<size_t>((dim == 8192 ? 24UL : 22UL) << 20, min_pool)));
     const core::IndexQueryMeta query_meta(core::IndexMeta::DT_FP32, dim);
     core::IndexMeta meta(core::IndexMeta::DT_FP32, dim);
     meta.set_metric("SquaredEuclidean", 0, ailego::Params());
@@ -925,7 +928,10 @@ void CheckIVFTrainingBudget(uint32_t count, size_t room, bool explicit_path) {
                                     << " explicit_path=" << explicit_path);
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();
-  ASSERT_EQ(0, pool.init(32UL << 20));
+  const size_t input_overhead =
+      ailego::PoolPayloadBudget::storage_metadata_bytes(1);
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(std::max<size_t>(
+                   32UL << 20, room + input_overhead + (16UL << 20))));
   auto restore =
       ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   core::IndexMeta meta(core::IndexMeta::DT_FP32, kTrainingDim);
@@ -1011,7 +1017,10 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
   // `resident_dim` stays resident (below EstimatedOverheadBytes + batch),
   // while `crossover_dim` auto-pages cleanly even on cold start.
   constexpr uint32_t kCrossoverCount = 256U;
+  // Keep raw MemoryLimitPool::init() here (not PoolPayloadBudget::init()) so
+  // the forked cold-start child does not pre-warm eviction-queue producers.
   ASSERT_EQ(0, pool.init(32UL << 20));
+  const size_t queue_fixed = pool.metadata_used();
   uint32_t crossover_dim = 1024U;
   while (crossover_dim < 65536U) {
     const size_t matrix_bytes =
@@ -1037,6 +1046,7 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
   const size_t crossover_room =
       crossover_matrix + crossover_batch + (200UL << 10);
   const size_t auto_pool_size =
+      queue_fixed +
       std::max<size_t>(32UL << 20, crossover_room * 2 + (16UL << 20));
 
   const std::vector<Case> cases = {
@@ -1136,7 +1146,7 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
     // stays resident and succeeds without relying on STL string growth rules.
     {
       constexpr uint32_t kShortCount = 256U, kShortDim = 4U;
-      ASSERT_EQ(0, pool.init(32UL << 20));
+      ASSERT_EQ(0, pool.init(queue_fixed + (32UL << 20)));
       core::IndexMeta meta(core::IndexMeta::DT_FP32, kShortDim);
       meta.set_metric("SquaredEuclidean", 0, ailego::Params());
       auto holder = std::make_shared<
@@ -1234,8 +1244,9 @@ TEST(IVFTraining, BudgetedTrainingMonotonicityAndRecovery) {
     const size_t tight_paged = storage_overhead + (1536UL << 10);
     const size_t mid_room = matrix_bytes + (64UL << 10);
     const size_t generous_room = matrix_bytes + (4UL << 20);
-    ASSERT_EQ(0, pool.init(std::max<size_t>(64UL << 20,
-                                            generous_room + (32UL << 20))));
+    ASSERT_EQ(0,
+              ailego::PoolPayloadBudget::get_instance().init(
+                  std::max<size_t>(64UL << 20, generous_room + (32UL << 20))));
     const core::IndexQueryMeta query_meta(core::IndexMeta::DT_FP32, kDim);
     test_util::RemoveTestFiles(path);
     auto input = std::make_shared<BufferedInput>(query_meta, path + ".input");
@@ -1320,7 +1331,8 @@ TEST(IVFTraining, BudgetedTrainingMonotonicityAndRecovery) {
     const size_t generous_room = matrix_bytes + (2UL << 20);
     const size_t flat_pool_size =
         std::max<size_t>(64UL << 20, generous_room + (32UL << 20));
-    ASSERT_EQ(0, pool.init(flat_pool_size));
+    ASSERT_EQ(0,
+              ailego::PoolPayloadBudget::get_instance().init(flat_pool_size));
     core::IndexMeta meta(core::IndexMeta::DT_FP32, kDim);
     meta.set_metric("SquaredEuclidean", 0, ailego::Params());
     auto holder =
@@ -1346,7 +1358,8 @@ TEST(IVFTraining, BudgetedTrainingMonotonicityAndRecovery) {
     };
     for (const auto &fc : flat_cases) {
       SCOPED_TRACE(fc.label);
-      ASSERT_EQ(0, pool.init(flat_pool_size));
+      ASSERT_EQ(0,
+                ailego::PoolPayloadBudget::get_instance().init(flat_pool_size));
       const std::string flat_file = path + "." + fc.label + ".flat";
       auto remove_flat = ailego::ScopeGuard::Make(
           [&] { test_util::RemoveTestFiles(flat_file); });
@@ -1411,32 +1424,39 @@ TEST(IVFTraining, BudgetedTrainingMonotonicityAndRecovery) {
     }
   }
 
-  // 2b. Matrices just above paging overhead (512x2048 and 576x2048 FP32 on
-  // 4/16 KiB pages, scaled dynamically on larger pages) must auto-page across
-  // MultiPassIndexHolder, BufferReadStorage, and BufferStorage without OOM or
-  // capacity-wait timeouts.
+  // 2b. Matrices just above paging overhead:
+  // Always keep the independent fixed regression inputs (576x2048 under
+  // 4.5 / 4.625 MiB and 512x2048 under 4.375 / 4.5 MiB / 4,735,263 B) gated
+  // only by PoolPayloadBudget::storage_metadata_bytes (never by the estimator
+  // under test), and scale dynamically on larger-page platforms where 4 MiB
+  // cannot exceed storage metadata.
   {
     constexpr uint32_t kMedDim = 2048U;
     constexpr size_t kMedRowBytes = kMedDim * sizeof(float);
     constexpr size_t kMedBatchBytes = kTrainingBatch * kMedRowBytes;
+    auto independent_storage_overhead = [&](size_t payload_bytes) {
+      const size_t pages =
+          (payload_bytes + 4096U - 1) / ailego::kVectorPageSize + 1;
+      const size_t cold =
+          ((192UL << 10) + page_bytes - 1) / page_bytes * page_bytes;
+      return ailego::PoolPayloadBudget::storage_metadata_bytes(pages, true) +
+             page_bytes + cold;
+    };
     uint32_t flat_count = 512U;
     while (flat_count < 8192U) {
       const size_t mat = static_cast<size_t>(flat_count) * kMedRowBytes;
-      const size_t ov =
-          core::TemporaryBufferStorage::EstimatedOverheadBytes(mat);
+      const size_t ov = independent_storage_overhead(mat);
       if (mat > kMedBatchBytes && mat - kMedBatchBytes > ov) break;
       flat_count += kTrainingBatch;
     }
     const uint32_t mem_count = flat_count + 2U * kTrainingBatch;
     const size_t flat_matrix = static_cast<size_t>(flat_count) * kMedRowBytes;
     const size_t mem_matrix = static_cast<size_t>(mem_count) * kMedRowBytes;
-    const size_t flat_ov =
-        core::TemporaryBufferStorage::EstimatedOverheadBytes(flat_matrix);
-    const size_t mem_ov =
-        core::TemporaryBufferStorage::EstimatedOverheadBytes(mem_matrix);
+    const size_t flat_ov = independent_storage_overhead(flat_matrix);
+    const size_t mem_ov = independent_storage_overhead(mem_matrix);
     const size_t med_pool_size =
         std::max<size_t>(64UL << 20, mem_matrix + (32UL << 20));
-    ASSERT_EQ(0, pool.init(med_pool_size));
+    ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(med_pool_size));
     core::IndexMeta meta(core::IndexMeta::DT_FP32, kMedDim);
     meta.set_metric("SquaredEuclidean", 0, ailego::Params());
     ailego::Params level, params;
@@ -1447,7 +1467,8 @@ TEST(IVFTraining, BudgetedTrainingMonotonicityAndRecovery) {
     params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
 
     // Pure in-memory MultiPassIndexHolder under budgets strictly below the
-    // resident matrix + batch size (4.5 / 4.625 MiB for 576x2048 on 16 KiB).
+    // resident matrix + batch size (fixed 4.5 / 4.625 MiB for 576x2048 on
+    // 4/16 KiB non-io_uring or 4 KiB io_uring hosts).
     {
       auto mem_holder = std::make_shared<
           core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(kMedDim);
@@ -1475,7 +1496,7 @@ TEST(IVFTraining, BudgetedTrainingMonotonicityAndRecovery) {
     }
 
     // FlatSearcherProvider over both BufferReadStorage and real BufferStorage
-    // at tight budgets (4.375 MiB, 4.5 MiB, and 4,735,263 B for 512x2048)
+    // at tight budgets (fixed 4.375 MiB, 4.5 MiB, and 4,735,263 B for 512x2048)
     // with zero capacity-wait timeouts.
     {
       auto flat_holder = std::make_shared<
@@ -1549,7 +1570,8 @@ TEST(IVFTraining, BudgetedTrainingMonotonicityAndRecovery) {
       };
       for (const auto &sc : storage_cases) {
         SCOPED_TRACE(sc.storage_class);
-        ASSERT_EQ(0, pool.init(med_pool_size));
+        ASSERT_EQ(
+            0, ailego::PoolPayloadBudget::get_instance().init(med_pool_size));
         auto storage = core::IndexFactory::CreateStorage(sc.storage_class);
         ASSERT_NE(nullptr, storage);
         ASSERT_EQ(0, storage->init(ailego::Params()));
@@ -1582,7 +1604,7 @@ TEST(IVFTraining, BudgetedTrainingMonotonicityAndRecovery) {
   // fails inside BufferedInput::Reader::read, sets input->status(), and
   // recovers cleanly after releasing budget and calling reset_status().
   {
-    ASSERT_EQ(0, pool.init(32UL << 20));
+    ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(32UL << 20));
     constexpr uint32_t kRetryCount = 32U, kRetryDim = 256U;
     const core::IndexQueryMeta query_meta(core::IndexMeta::DT_FP32, kRetryDim);
     core::IndexMeta meta(core::IndexMeta::DT_FP32, kRetryDim);
@@ -1634,7 +1656,10 @@ TEST(IVFTraining, ForcedPagingStillHonorsExplicitStoragePath) {
     test_util::RemoveTestFiles(path);
     EXPECT_EQ(0, pool.init(previous));
   });
-  ASSERT_EQ(0, pool.init(32UL << 20));
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(std::max<size_t>(
+                   32UL << 20,
+                   2 * ailego::PoolPayloadBudget::storage_metadata_bytes(1) +
+                       (8UL << 20))));
   constexpr uint32_t count = 32U, dim = 4096U;
   constexpr size_t tight = (5UL << 20) / 4;
   const core::IndexQueryMeta query_meta(core::IndexMeta::DT_FP32, dim);
@@ -1696,7 +1721,7 @@ TEST(IVFTraining, SecondLevelBudgetedChildrenSucceedDeterministically) {
     test_util::RemoveTestFiles(path);
     EXPECT_EQ(0, pool.init(previous));
   });
-  ASSERT_EQ(0, pool.init(32UL << 20));
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(32UL << 20));
   constexpr uint32_t dim = 1024U, count = 512U;
   const core::IndexQueryMeta query_meta(core::IndexMeta::DT_FP32, dim);
   core::IndexMeta meta(core::IndexMeta::DT_FP32, dim);
@@ -1764,7 +1789,7 @@ TEST(IVFTraining, SecondLevelBudgetedChildrenSucceedDeterministically) {
 TEST(IVFTraining, NestedFirstStageReplacesChildReservations) {
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();
-  ASSERT_EQ(0, pool.init(32UL << 20));
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(32UL << 20));
   auto restore =
       ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   constexpr uint32_t dim = 2, parents = 16, children = 32;
@@ -1817,7 +1842,7 @@ TEST(IVFTraining, SecondLevelFailureCanRetryAndReopen) {
     test_util::RemoveTestFiles(path);
     EXPECT_EQ(0, pool.init(previous));
   });
-  ASSERT_EQ(0, pool.init(32UL << 20));
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(32UL << 20));
   constexpr uint32_t dim = 129, count = 128;
   core::IndexMeta meta(core::IndexMeta::DT_FP32, dim);
   meta.set_metric("SquaredEuclidean", 0, ailego::Params());
@@ -1889,7 +1914,7 @@ TEST(IVFTraining, NestedIVFOptimizerUsesWorkspaceOnlyDuringBuild) {
     test_util::RemoveTestFiles(path);
     EXPECT_EQ(0, pool.init(previous));
   });
-  ASSERT_EQ(0, pool.init(32UL << 20));
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(32UL << 20));
   constexpr uint32_t dim = 8;
   core::IndexMeta meta(core::IndexMeta::DT_FP32, dim);
   meta.set_metric("SquaredEuclidean", 0, ailego::Params());
@@ -1962,7 +1987,7 @@ TEST(IVFTraining, InvertedHeaderStripsWorkspaceAndPreservesBuilderMeta) {
     test_util::RemoveTestFiles(path);
     EXPECT_EQ(0, pool.init(previous));
   });
-  ASSERT_EQ(0, pool.init(32UL << 20));
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(32UL << 20));
   constexpr uint32_t dim = 8U, count = 128U, kCustomRevision = 7U;
   const core::IndexQueryMeta query_meta(core::IndexMeta::DT_FP32, dim);
   auto input =
@@ -2099,7 +2124,7 @@ TEST(IVFTraining, InvertedHeaderStripsWorkspaceAndPreservesBuilderMeta) {
     auto threads = std::make_shared<core::SingleQueueIndexThreads>(1, false);
     core::IndexMeta dumped_trainer_meta;
     {
-      ASSERT_EQ(0, pool.init(32UL << 20));
+      ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(32UL << 20));
       ailego::Params trainer_level, trainer_params;
       trainer_level.set(core::CLUSTER_BUDGET_WORKSPACE, true);
       trainer_level.set(core::CLUSTER_TRAINING_STORAGE_PATH, marker);
