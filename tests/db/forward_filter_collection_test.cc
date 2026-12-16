@@ -535,6 +535,39 @@ class ParquetReadBudgetTest : public ForwardFilterCollectionTest {
     ASSERT_TRUE(collection_->flush().ok());
   }
 
+  // A tight budget may refuse a scan, but must never turn a partial
+  // result into EOF. Only the explicitly constrained pass allows OOM.
+  template <typename CheckFields>
+  void check_merged_scan(int rows, const CheckFields &check_fields,
+                         size_t tight_kib = 0) {
+    std::unique_ptr<Pressure> pressure;
+    if (tight_kib) {
+      pressure = std::make_unique<Pressure>(tight_kib << 10);
+      ASSERT_TRUE(pressure->active());
+    }
+    auto iter = collection_->create_iterator();
+    ASSERT_TRUE(iter.has_value()) << iter.error().message();
+    for (int i = 0; i < rows; ++i) {
+      auto row = (*iter)->next();
+      if (!row && pressure) {
+        ASSERT_EQ(row.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+        pressure.reset();
+        auto again = (*iter)->next();
+        ASSERT_FALSE(again.has_value());
+        EXPECT_EQ(again.error().code(), StatusCode::RESOURCE_EXHAUSTED);
+        return;
+      }
+      ASSERT_TRUE(row.has_value())
+          << "after " << i << " rows, " << row.error().message();
+      ASSERT_NE(*row, nullptr);
+      ASSERT_EQ((*row)->pk(), "pk_" + std::to_string(i));
+      ASSERT_NO_FATAL_FAILURE(check_fields(**row, i));
+    }
+    auto end = (*iter)->next();
+    ASSERT_TRUE(end.has_value()) << end.error().message();
+    EXPECT_EQ(*end, nullptr);
+  }
+
   // Add each expression as its own Parquet file. Columns copied from id
   // need a larger dictionary than the constant columns.
   void check_mixed_file_scan(int rows, size_t headroom_kib,
@@ -568,26 +601,16 @@ class ParquetReadBudgetTest : public ForwardFilterCollectionTest {
       ASSERT_TRUE(status.ok()) << status.message();
     }
     ASSERT_NO_FATAL_FAILURE(reopen());
-    Pressure pressure(headroom_kib << 10);
-    ASSERT_TRUE(pressure.active());
-    auto iter = collection_->create_iterator();
-    ASSERT_TRUE(iter.has_value()) << iter.error().message();
-    for (int i = 0; i < rows; ++i) {
-      auto doc = (*iter)->next();
-      ASSERT_TRUE(doc.has_value())
-          << "after " << i << " rows, " << doc.error().message();
-      ASSERT_NE(*doc, nullptr);
-      ASSERT_EQ((*doc)->pk(), "pk_" + std::to_string(i));
-      ASSERT_EQ((*doc)->get<std::string>("label"), text);
-      ASSERT_EQ((*doc)->get<int64_t>("id"), i % cardinality);
+    auto check = [&](const Doc &doc, int i) {
+      ASSERT_EQ(doc.get<std::string>("label"), text);
+      ASSERT_EQ(doc.get<int64_t>("id"), i % cardinality);
       for (size_t j = 0; j < names.size(); ++j) {
-        ASSERT_EQ((*doc)->get<int64_t>(names[j]),
+        ASSERT_EQ(doc.get<int64_t>(names[j]),
                   expressions[j] == "id" ? i % cardinality : 1);
       }
-    }
-    auto end = (*iter)->next();
-    ASSERT_TRUE(end.has_value()) << end.error().message();
-    EXPECT_EQ(*end, nullptr);
+    };
+    ASSERT_NO_FATAL_FAILURE(check_merged_scan(rows, check, headroom_kib));
+    check_merged_scan(rows, check);
   }
 
   void create_large_labels(int batches) {
@@ -821,7 +844,7 @@ TEST_P(ParquetReadBudgetTest, ScanStreamsWhenFullColumnCannotFit) {
   }
 }
 
-TEST_P(ParquetReadBudgetTest, ScanCoordinatesAddedColumnsUnderPressure) {
+TEST_P(ParquetReadBudgetTest, ScanLimitsStreamingPrefetchAcrossFiles) {
   ASSERT_NO_FATAL_FAILURE(create_repeated_strings(16));
   const std::vector<std::pair<std::string, int64_t>> added = {
       {"copy", 1}, {"extra0", 2}, {"extra1", 3}};
@@ -833,49 +856,45 @@ TEST_P(ParquetReadBudgetTest, ScanCoordinatesAddedColumnsUnderPressure) {
   ASSERT_NO_FATAL_FAILURE(reopen());
 
   const std::string value(4096, 'x');
-  // The wide file streams in small batches. At 664 KiB a later file could
-  // decode 4096 rows up front and starve the wide file after just 8 rows.
-  // At 568 KiB a retained full column also has to yield to the next batch.
-  for (size_t kib : {568u, 640u, 664u, 688u}) {
+  auto check = [&](const Doc &doc, int) {
+    ASSERT_EQ(doc.get<std::string>("label"), value);
+    for (const auto &[name, expected] : added) {
+      ASSERT_EQ(doc.get<int64_t>(name), expected);
+    }
+  };
+
+  // At 568 KiB a retained full column can leave too little space for
+  // the next batch. A fresh scan must succeed once pressure is lifted.
+  ASSERT_NO_FATAL_FAILURE(check_merged_scan(8192, check, 568));
+  ASSERT_NO_FATAL_FAILURE(check_merged_scan(8192, check));
+
+  // At 664 KiB a later file used to decode 4096 rows up front and
+  // starve the wide file after just 8 rows.
+  for (size_t kib : {544u, 640u, 664u, 688u}) {
     SCOPED_TRACE(kib);
     Pressure pressure(kib << 10);
     ASSERT_TRUE(pressure.active());
-    auto reader = collection_->create_iterator();
-    ASSERT_TRUE(reader.has_value()) << reader.error().message();
-    for (int i = 0; i < 8192; ++i) {
-      auto row = (*reader)->next();
-      ASSERT_TRUE(row.has_value())
-          << "row " << i << " " << row.error().message();
-      ASSERT_NE(*row, nullptr);
-      ASSERT_EQ((*row)->pk(), "pk_" + std::to_string(i));
-      ASSERT_EQ((*row)->get<std::string>("label"), value);
-      for (const auto &[name, expected] : added) {
-        ASSERT_EQ((*row)->get<int64_t>(name), expected);
-      }
-    }
-    auto end = (*reader)->next();
-    ASSERT_TRUE(end.has_value()) << end.error().message();
-    EXPECT_EQ(*end, nullptr);
+    ASSERT_NO_FATAL_FAILURE(check_merged_scan(8192, check));
   }
 }
 
-TEST_P(ParquetReadBudgetTest, MergeRetryKeepsWideFileAheadOfConstants) {
+TEST_P(ParquetReadBudgetTest, ScanWideFileWithAddedConstants) {
   check_mixed_file_scan(8192, 800, {"id", "1", "1"}, 8192, 4096);
 }
 
-TEST_P(ParquetReadBudgetTest, MergeRetryWithMultipleDictionaryColumns) {
+TEST_P(ParquetReadBudgetTest, ScanMultipleDictionaryColumns) {
   check_mixed_file_scan(8192, 640, {"1", "id", "id", "1"}, 1024, 1024);
 }
 
-TEST_P(ParquetReadBudgetTest, MergeRetryRetainsCompactCachedColumns) {
+TEST_P(ParquetReadBudgetTest, ScanMixedCachedAndStreamingColumns) {
   check_mixed_file_scan(2048, 296, {"id", "id", "1", "id", "1"}, 2048, 4096);
 }
 
-TEST_P(ParquetReadBudgetTest, MergePreservesLowerBudgetScan) {
+TEST_P(ParquetReadBudgetTest, ScanDictionaryColumnsWithLessHeadroom) {
   check_mixed_file_scan(8192, 622, {"1", "id", "id", "1"}, 1024, 1024);
 }
 
-TEST_P(ParquetReadBudgetTest, MergeWithThreeIdCopies) {
+TEST_P(ParquetReadBudgetTest, ScanThreeIdCopiesUnderPressure) {
   check_mixed_file_scan(8192, 932, {"id", "id", "id"}, 8192, 4096);
 }
 

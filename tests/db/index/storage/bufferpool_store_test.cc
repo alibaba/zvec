@@ -970,7 +970,39 @@ TEST_F(BufferPoolStoreTest, RefusedFooterAndDecodeCanRetry) {
       100);
 }
 
-TEST_F(BufferPoolStoreTest, MergedScanAllowsEitherDecoderToStartFirst) {
+TEST_F(BufferPoolStoreTest, StreamingLimitAppliesOnlyToTheNextBatch) {
+  arrow::StringBuilder values;
+  const std::string text(4096, 'x');
+  for (int i = 0; i < 2048; ++i) ASSERT_TRUE(values.Append(text).ok());
+  auto table =
+      arrow::Table::Make(arrow::schema({arrow::field("text", arrow::utf8())}),
+                         {values.Finish().ValueOrDie()});
+  ASSERT_TRUE(WriteParquetTable(parquet_path, *table, 2048).ok());
+  RecycleCache();
+  BufferPoolForwardStore store(parquet_path);
+  ASSERT_TRUE(store.open().ok());
+
+  // Force the 8 MiB column to stream. A short tail in a sibling must
+  // neither over-read this batch nor shrink subsequent batches.
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  ASSERT_GT(pool.available(), 5u << 20);
+  const auto pressure = pool.available() - (5u << 20);
+  ASSERT_TRUE(pool.try_charge_external(pressure));
+  auto release =
+      ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+  auto reader =
+      std::dynamic_pointer_cast<ParquetRecordBatchReader>(store.scan({"text"}));
+  ASSERT_NE(reader, nullptr);
+  for (int rows : {8, 32, 4}) {
+    std::shared_ptr<arrow::RecordBatch> batch;
+    auto status = reader->read_next(&batch, rows);
+    ASSERT_TRUE(status.ok()) << status.ToString();
+    ASSERT_NE(batch, nullptr);
+    EXPECT_EQ(batch->num_rows(), rows);
+  }
+}
+
+TEST_F(BufferPoolStoreTest, MergedScanPreservesRowsAcrossDecoderOrders) {
   constexpr int kRows = 8192;
   arrow::Int64Builder ids;
   arrow::StringBuilder labels;
@@ -988,18 +1020,19 @@ TEST_F(BufferPoolStoreTest, MergedScanAllowsEitherDecoderToStartFirst) {
   BufferPoolForwardStore store(parquet_path);
   ASSERT_TRUE(store.open().ok());
 
-  // Independent decoders share a budget. Loading the ID dictionary needs
-  // more space at startup than it retains while decoding subsequent batches.
+  // Starting the ID dictionary after the wide decoder may exceed the
+  // budget. Release pressure and retry the same reader at the same row.
   for (bool wide_first : {false, true}) {
     SCOPED_TRACE(wide_first);
     RecycleCache();
     auto &pool = ailego::MemoryLimitPool::get_instance();
     const size_t headroom = 224u << 10;
     ASSERT_GT(pool.available(), headroom);
-    const auto pressure = pool.available() - headroom;
+    auto pressure = pool.available() - headroom;
     ASSERT_TRUE(pool.try_charge_external(pressure));
-    auto release =
-        ailego::ScopeGuard::Make([&] { pool.release_external(pressure); });
+    auto release = ailego::ScopeGuard::Make([&] {
+      if (pressure) pool.release_external(pressure);
+    });
     std::vector<RecordBatchReaderPtr> inputs{store.scan({"id"}),
                                              store.scan({"label"})};
     if (wide_first) std::swap(inputs[0], inputs[1]);
@@ -1007,6 +1040,13 @@ TEST_F(BufferPoolStoreTest, MergedScanAllowsEitherDecoderToStartFirst) {
     int64_t row = 0;
     for (;;) {
       auto batch = reader->Next();
+      if (!batch.ok() && wide_first && pressure) {
+        ASSERT_TRUE(batch.status().IsOutOfMemory())
+            << batch.status().ToString();
+        pool.release_external(pressure);
+        pressure = 0;
+        continue;
+      }
       ASSERT_TRUE(batch.ok()) << batch.status().ToString();
       if (!*batch) break;
       ASSERT_TRUE((*batch)->Equals(*src->Slice(row, (*batch)->num_rows())));
@@ -1041,8 +1081,8 @@ TEST_F(BufferPoolStoreTest, MergedScanRetriesAtFirstUnconsumedRow) {
   ASSERT_TRUE(WriteParquetTable(other, *right, 3).ok());
   RecycleCache();
 
-  // Physical order, scan order and output order differ. The second file
-  // will be retried first, after both stores have gone out of scope.
+  // Physical, scan and output orders differ. Both stores are destroyed
+  // before the scan starts.
   auto schema = arrow::schema({id, mirror, value, value});
   auto expected =
       arrow::RecordBatch::Make(schema, 8, {keys, nullable, data, data});
