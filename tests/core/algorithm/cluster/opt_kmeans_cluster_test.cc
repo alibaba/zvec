@@ -408,10 +408,10 @@ TEST(OptKmeansCluster, ExternalMatrixBudgetFailureCanRetry) {
   }
   {
     // Let the row cache grow, then reject the first transposed write buffer.
+    constexpr size_t remaining = batch * dim * sizeof(float) / 2;
     MemoryReservation filler;
     holder->on_read = [&](size_t row) {
       if (row + 1 != batch) return;
-      constexpr size_t remaining = batch * dim * sizeof(float) / 2;
       ASSERT_GT(pool.available(), remaining);
       filler.add(pool.available() - remaining);
     };
