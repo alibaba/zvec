@@ -200,30 +200,56 @@ class LloydCluster {
   //! Destructor
   ~LloydCluster() = default;
 
+  static constexpr size_t full_batch_rows(size_t rows) {
+    return rows - rows % BatchCount;
+  }
+
+  // A known input size fixes the boundary between transposed batches and
+  // the resident tail, independently of where the batches are stored.
+  void prepare_features(
+      size_t rows, std::shared_ptr<LloydClusterMatrixStorage> storage = {}) {
+    ailego_assert_with(!feature_matrix_count() && feature_cache_.empty(),
+                       "Cannot replace a populated training matrix");
+    input_rows_ = rows;
+    storage_ = std::move(storage);
+    if (storage_) {
+      writer_.reset(feature_cache_.dimension());
+    } else {
+      feature_matrix_.reserve(full_batch_rows(rows));
+    }
+  }
+
   //! Append a feature
   void append(const StoreType *arr, size_t dim) {
     if (matrix_status()) return;
+    // Allocate staging on the first input row. Reuse it for every full
+    // batch without overlapping the old and new allocations during growth.
+    if (input_rows_ && feature_cache_.empty() && !feature_matrix_count()) {
+      feature_cache_.reserve(std::min(input_rows_, BatchCount));
+    }
     feature_cache_.append(arr, dim);
+    if (feature_cache_.count() != BatchCount) return;
 
-    if (feature_cache_.count() == BatchCount) {
-      if (storage_) {
-        writer_.resize(BatchCount);
-        ContextType::MatrixTranspose(feature_cache_.data(), dim,
-                                     writer_.data());
-        const size_t bytes = writer_.bytes();
-        if (int ret = storage_->write(stored_batches_ * bytes, writer_.data(),
-                                      bytes)) {
-          record_matrix_error(ret);
-          return;
-        }
-        ++stored_batches_;
-        feature_cache_.clear();
+    auto &output = storage_ ? writer_ : feature_matrix_;
+    const size_t pos = storage_ ? 0 : output.count();
+    output.resize(pos + BatchCount);
+    ContextType::MatrixTranspose(feature_cache_.data(), dim, output[pos]);
+    if (storage_) {
+      const size_t bytes = writer_.bytes();
+      if (int ret = storage_->write(stored_batches_ * bytes, writer_.data(),
+                                    bytes)) {
+        record_matrix_error(ret);
         return;
       }
-      size_t pos = feature_matrix_.count();
-      feature_matrix_.resize(pos + BatchCount);
-      ContextType::MatrixTranspose(feature_cache_.data(), dim,
-                                   feature_matrix_[pos]);
+      ++stored_batches_;
+    }
+
+    // Retire staging before allocating the tail, seeds or sampling scratch.
+    if (input_rows_ && feature_matrix_count() == full_batch_rows(input_rows_)) {
+      release_buffer(feature_cache_);
+      if (storage_) release_buffer(writer_);
+      feature_cache_.reserve(input_rows_ % BatchCount);
+    } else {
       feature_cache_.clear();
     }
   }
@@ -231,12 +257,17 @@ class LloydCluster {
   //! Reset cluster
   void reset(size_t k, size_t dim) {
     k_value_ = k;
+    if constexpr (kBudgeted) {
+      release_buffer(feature_cache_);
+      release_buffer(feature_matrix_);
+    }
+    if (storage_) release_buffer(writer_);
     feature_cache_.reset(dim);
     feature_matrix_.reset(dim);
     storage_.reset();
+    input_rows_ = 0;
     stored_batches_ = 0;
     matrix_error_ = 0;
-    release_writer();
     centroids_.reset(dim);
     centroids_matrix_.reset(dim);
     context_.clear();
@@ -253,10 +284,7 @@ class LloydCluster {
   [[nodiscard]] LloydStatus init_centroids(ThreadPoolType &pool,
                                            const G &g = G()) {
     if (matrix_status()) return LloydStatus::kStorageError;
-    auto status = RunLloyd([&] {
-      release_writer();
-      return g(this, pool);
-    });
+    auto status = RunLloyd([&] { return g(this, pool); });
     if (status == LloydStatus::kOk && matrix_status())
       status = LloydStatus::kStorageError;
     if (status != LloydStatus::kOk) {
@@ -276,7 +304,6 @@ class LloydCluster {
  private:
   template <typename ThreadPoolType>
   LloydStatus cluster_once_impl(ThreadPoolType &pool, double *cost) {
-    release_writer();
     if (matrix_status()) return LloydStatus::kStorageError;
     if (centroids_.empty()) {
       auto status = init_centroids(pool);
@@ -367,32 +394,13 @@ class LloydCluster {
     release_buffer(feature_matrix_);
     release_buffer(centroids_matrix_);
     storage_.reset();
+    input_rows_ = 0;
     stored_batches_ = 0;
   }
 
-  //! Reserve the feature matrix
+  //! Capacity hint for callers appending an unspecified number of rows.
   void feature_matrix_reserve(size_t count) {
-    if (storage_) return;
-    if constexpr (kBudgeted) {
-      // Incomplete batches never enter the transposed matrix. For tail-only
-      // input, preallocate just the cache and avoid geometric growth.
-      if (count < BatchCount) {
-        feature_cache_.reserve(count);
-        return;
-      }
-      count -= count % BatchCount;
-    }
     feature_matrix_.reserve(count);
-  }
-
-  // Install before loading any features. A partial final batch stays resident.
-  void set_feature_matrix_storage(
-      std::shared_ptr<LloydClusterMatrixStorage> storage) {
-    ailego_assert_with(!feature_matrix_count() && feature_cache_.empty(),
-                       "Cannot replace a populated training matrix");
-    storage_ = std::move(storage);
-    writer_.reset(feature_cache_.dimension());
-    if (storage_) feature_cache_.reserve(BatchCount);
   }
 
   size_t feature_matrix_count() const {
@@ -515,13 +523,6 @@ class LloydCluster {
     std::swap(buffer, empty);
   }
 
-  void release_writer() {
-    if (!writer_.empty()) release_buffer(writer_);
-    if constexpr (kBudgeted) {
-      if (feature_cache_.empty()) release_buffer(feature_cache_);
-    }
-  }
-
  protected:
   //! Cluster the cache features
   void cluster_cache_features() {
@@ -620,6 +621,7 @@ class LloydCluster {
  private:
   std::shared_ptr<LloydClusterMatrixStorage> storage_;
   ContainerType writer_{};
+  size_t input_rows_{0};
   size_t stored_batches_{0};
   mutable std::atomic<int> matrix_error_{0};
   //! Members

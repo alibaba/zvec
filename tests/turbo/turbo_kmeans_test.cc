@@ -127,7 +127,7 @@ TEST(LloydMatrix, ChargesOnlyLiveBatchesAndPreservesLayout) {
     const size_t batch = Algorithm::BatchCount * row_bytes;
     auto matrix = std::make_shared<TestLloydMatrix>();
     EXPECT_EQ(budgeted, Algorithm::kBudgeted);
-    algorithm.set_feature_matrix_storage(matrix);
+    algorithm.prepare_features(2 * Algorithm::BatchCount, matrix);
     std::vector<Store> row(row_bytes / sizeof(Store));
     for (size_t i = 0; i < row.size(); ++i) row[i] = static_cast<Store>(i % 7);
     for (size_t i = 0; i < 2 * Algorithm::BatchCount; ++i) {
@@ -146,8 +146,7 @@ TEST(LloydMatrix, ChargesOnlyLiveBatchesAndPreservesLayout) {
 
     ASSERT_EQ(Status::kOk, algorithm.init_centroids(threads));
     ASSERT_EQ(0, algorithm.matrix_status());
-    // release_writer() frees writer_ and empty
-    // feature_cache_ capacity; only the resident centroid remains charged.
+    // Only the resident centroid remains charged after initialization.
     const size_t resident_after_init = pool.external_used() - baseline;
     if (budgeted) {
       EXPECT_GE(resident_after_init, row_bytes);
@@ -223,7 +222,7 @@ TEST(LloydMatrix, PreservesStorageErrorsUntilReset) {
   for (int error : {write_error, init_error, worker_error, 0}) {
     SCOPED_TRACE(error);
     algorithm.reset(1, row.size());
-    algorithm.set_feature_matrix_storage(matrix);
+    algorithm.prepare_features(Algorithm::BatchCount, matrix);
     matrix->error = error == write_error ? error : 0;
     for (size_t i = 0; i < Algorithm::BatchCount; ++i)
       algorithm.append(row.data(), row.size());
@@ -257,7 +256,7 @@ TEST(LloydMatrix, RejectsOverBudgetBatchesAndReleasesScratch) {
   auto matrix = std::make_shared<TestLloydMatrix>();
   {
     Algorithm algorithm(1, dim);
-    algorithm.set_feature_matrix_storage(matrix);
+    algorithm.prepare_features(Algorithm::BatchCount, matrix);
     for (size_t i = 1; i < Algorithm::BatchCount; ++i)
       algorithm.append(row.data(), dim);
     ailego::MemoryReservation filler;
@@ -271,23 +270,24 @@ TEST(LloydMatrix, RejectsOverBudgetBatchesAndReleasesScratch) {
   EXPECT_EQ(baseline, pool.external_used());
   {
     Algorithm algorithm(1, dim);
-    algorithm.set_feature_matrix_storage(matrix);
-    // Keep one tail row in feature_cache_ so release_writer() releases
-    // only writer_ (one batch), letting one read batch fit while
-    // two read batches exceed the remaining budget.
+    algorithm.prepare_features(Algorithm::BatchCount + 1, matrix);
     for (size_t i = 0; i <= Algorithm::BatchCount; ++i)
       algorithm.append(row.data(), dim);
+    ASSERT_EQ(1u, algorithm.feature_cache().count());
+    EXPECT_LT(pool.external_used() - baseline, batch / 2);
     algorithm.mutable_centroids()->append(row.data(), dim);
-    // With a supplied centroid, cluster_once must release the writer before
-    // reading. One batch fits after that release, but two do not.
+    // Staging is already gone. One read buffer fits, but two do not.
     ailego::MemoryReservation filler;
-    ASSERT_GT(pool.available(), batch / 2);
-    filler.add(pool.available() - batch / 2);
+    ASSERT_GT(pool.available(), batch * 3 / 2);
+    filler.add(pool.available() - batch * 3 / 2);
     double cost = 0;
     EXPECT_EQ(Status::kNoMemory, algorithm.cluster_once(threads, &cost));
     // Both buffers must be admitted before issuing the first read.
     EXPECT_EQ(0u, matrix->read_usage.load());
     EXPECT_EQ(0, algorithm.matrix_status());
+    filler.retain_at_most(0);
+    ASSERT_EQ(Status::kOk, algorithm.cluster_once(threads, &cost));
+    EXPECT_EQ(Algorithm::BatchCount + 1, algorithm.context()[0].count());
   }
   EXPECT_EQ(baseline, pool.external_used());
 }
@@ -313,7 +313,7 @@ TEST(LloydBudget, ChargesCentroidsTransposeAndKmc2Benches) {
   {
     Algorithm algorithm(kCentroids, kDim);
     auto matrix = std::make_shared<TestLloydMatrix>();
-    algorithm.set_feature_matrix_storage(matrix);
+    algorithm.prepare_features(2 * Algorithm::BatchCount, matrix);
     for (size_t i = 0; i < 2 * Algorithm::BatchCount; ++i) {
       row[0] = static_cast<float>(i);
       algorithm.append(row.data(), kDim);
@@ -325,17 +325,19 @@ TEST(LloydBudget, ChargesCentroidsTransposeAndKmc2Benches) {
       SCOPED_TRACE(assumption_free);
       Algorithm small(kCentroids, kDim);
       auto small_matrix = std::make_shared<TestLloydMatrix>();
-      small.set_feature_matrix_storage(small_matrix);
+      small.prepare_features(Algorithm::BatchCount, small_matrix);
       for (size_t i = 0; i < Algorithm::BatchCount; ++i) {
         row[0] = static_cast<float>(i);
         small.append(row.data(), kDim);
       }
+      // Include actual string capacity and allocator overhead in the baseline.
+      small.mutable_centroids()->reserve(kCentroids);
       const size_t before_init = pool.external_used();
       {
         ailego::MemoryReservation filler;
-        // Release of the two writer buffers funds the first sample. Allow
-        // all centers plus half the extra space needed for the benches.
-        constexpr size_t remaining = kCentroidsBytes + kBenchesBytes / 2;
+        // Allow the first read + reverse transpose and half a bench.
+        constexpr size_t batch = Algorithm::BatchCount * kDim * sizeof(float);
+        constexpr size_t remaining = 2 * batch + kBenchesBytes / 2;
         ASSERT_GT(pool.available(), remaining);
         filler.add(pool.available() - remaining);
         Generator gen;
@@ -346,9 +348,8 @@ TEST(LloydBudget, ChargesCentroidsTransposeAndKmc2Benches) {
         // The first center, optional AF scoring and the bench read all ran.
         EXPECT_EQ(assumption_free ? 3u : 2u, small_matrix->reads.load());
       }
-      // Temporary benches/scores/probs are released; small still owns only its
-      // partial centroids (if any) until destroyed.
-      EXPECT_LE(pool.external_used(), before_init + kCentroidsBytes);
+      // All temporary benches, scores and probabilities were released.
+      EXPECT_EQ(before_init, pool.external_used());
     }
     EXPECT_GE(pool.external_used(), baseline);
 
@@ -407,7 +408,7 @@ TEST(LloydBudget, PagedCentroidsAndConcurrentTrainingReleaseBudgetOnRetry) {
     try {
       Algorithm algorithm(kCentroids, kDim);
       auto matrix = std::make_shared<TestLloydMatrix>();
-      algorithm.set_feature_matrix_storage(matrix);
+      algorithm.prepare_features(kRows, matrix);
       std::vector<float> row(kDim, 0.0f);
       for (size_t i = 0; i < kRows; ++i) {
         row[i % kDim] = static_cast<float>(i + 1);
@@ -458,7 +459,7 @@ TEST(LloydBudget, PagedCentroidsAndConcurrentTrainingReleaseBudgetOnRetry) {
           slot = std::make_unique<Algorithm>(128, 512);
           auto &algo = *slot;
           auto matrix = std::make_shared<TestLloydMatrix>();
-          algo.set_feature_matrix_storage(matrix);
+          algo.prepare_features(128, matrix);
           std::vector<float> row(512, static_cast<float>(c + 1));
           for (size_t i = 0; i < 128; ++i) {
             row[i % 512] = static_cast<float>(i + c);
@@ -528,6 +529,69 @@ TEST(NumericalKmeans, MatrixAssignmentsMatchScalarWithNanAndTies) {
     EXPECT_EQ(expected[i], matrix.context()[i].count()) << "centroid=" << i;
 }
 
+TEST(LloydBudget, ImportRetiresStagingBeforeEveryTailLength) {
+  using Algorithm =
+      turbo::NumericalKmeans<float, ailego::ThreadPool>::BudgetedCluster;
+  constexpr size_t dim = 1024, batch = Algorithm::BatchCount;
+  constexpr size_t row_bytes = dim * sizeof(float);
+  LloydPoolScope scope;
+  auto &pool = scope.pool;
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  const size_t baseline = pool.external_used();
+  std::vector<float> row(dim);
+  for (bool paged : {false, true}) {
+    for (size_t blocks = 0; blocks <= 2; ++blocks) {
+      const size_t full = blocks * batch;
+      const size_t resident = paged ? 0 : full * row_bytes;
+      for (size_t tail = 0; tail < batch; ++tail) {
+        SCOPED_TRACE(::testing::Message() << "paged=" << paged
+                                          << " full=" << full
+                                          << " tail=" << tail);
+        // Fit the input block and optional writer, with less than a row
+        // left for allocator overhead. The tail must reuse that budget.
+        const size_t room = resident + (paged ? 2 : 1) * batch * row_bytes +
+                            row_bytes / 2;
+        ailego::MemoryReservation filler;
+        ASSERT_GT(pool.available(), room);
+        filler.add(pool.available() - room);
+        const size_t before = pool.external_used();
+        auto check_charge = [&](size_t payload) {
+          const size_t charged = pool.external_used() - before;
+          EXPECT_GE(charged, payload);
+          EXPECT_LT(charged, payload + row_bytes / 2);
+        };
+        Algorithm algorithm(1, dim);
+        auto matrix = paged ? std::make_shared<TestLloydMatrix>() : nullptr;
+        algorithm.prepare_features(full + tail, matrix);
+        check_charge(resident);
+        for (size_t i = 0; i < full + tail; ++i) {
+          row[0] = static_cast<float>(i);
+          algorithm.append(row.data(), dim);
+          if (i + 1 < full) {
+            // First append reserves one batch. Only a paged write needs
+            // another block, which is reused until the final write.
+            const size_t buffers = paged && i + 1 >= batch ? 2 : 1;
+            check_charge(resident + buffers * batch * row_bytes);
+          } else {
+            check_charge(resident + tail * row_bytes);
+          }
+        }
+        ASSERT_EQ(0, algorithm.matrix_status());
+        EXPECT_EQ(full, algorithm.feature_matrix_count());
+        if (paged) EXPECT_EQ(full * row_bytes, matrix->contents.size());
+        ASSERT_EQ(tail, algorithm.feature_cache().count());
+        for (size_t i = 0; i < tail; ++i) {
+          EXPECT_EQ(static_cast<float>(full + i),
+                    algorithm.feature_cache()[i][0]);
+        }
+        algorithm.release_training_matrices();
+        EXPECT_EQ(before, pool.external_used());
+      }
+    }
+  }
+  EXPECT_EQ(baseline, pool.external_used());
+}
+
 TEST(LloydBudget, TailOnlyUsesOneResidentRowCache) {
   LloydPoolScope scope;
   auto &pool = scope.pool;
@@ -542,7 +606,7 @@ TEST(LloydBudget, TailOnlyUsesOneResidentRowCache) {
     ailego::MemoryReservation filler;
     filler.add(pool.available() - payload * 3 / 2);
     const size_t before = pool.external_used();
-    algorithm.feature_matrix_reserve(count);
+    algorithm.prepare_features(count);
     for (size_t i = 0; i < count; ++i) algorithm.append(row.data(), dim);
     EXPECT_EQ(0u, algorithm.feature_matrix_count());
     EXPECT_EQ(count, algorithm.feature_cache().count());
@@ -567,7 +631,7 @@ TEST(LloydBudget, SingleBatchBudgetProcessesEveryBlockAfterRetry) {
     SCOPED_TRACE(af);
     Algorithm algorithm(1, dim, true);
     auto matrix = std::make_shared<TestLloydMatrix>();
-    algorithm.set_feature_matrix_storage(matrix);
+    algorithm.prepare_features(6 * Algorithm::BatchCount, matrix);
     std::array<float, dim> row{};
     row[0] = 1;
     for (size_t i = 0; i < 6 * Algorithm::BatchCount; ++i)
@@ -575,10 +639,9 @@ TEST(LloydBudget, SingleBatchBudgetProcessesEveryBlockAfterRetry) {
     turbo::Kmc2CentroidsGenerator<Algorithm, ailego::ThreadPool> gen;
     gen.set_assumption_free(af);
     {
-      // The two writer buffers are relinquished before sampling. Keep only
-      // enough additional space for the centroid, scores and one task.
+      // Allow one read + reverse transpose, the centroid, scores and one task.
       ailego::MemoryReservation filler;
-      filler.add(pool.available() - batch / 2);
+      filler.add(pool.available() - batch * 5 / 2);
       ASSERT_EQ(Status::kOk, algorithm.init_centroids(threads, gen));
       EXPECT_EQ(af ? 7u : 1u, matrix->reads.load());
     }

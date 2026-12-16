@@ -893,6 +893,78 @@ TEST(IVFTraining, WideBufferedInputWithExplicitAndDefaultOptKmeans) {
   }
 }
 
+constexpr uint32_t kTrainingDim = 8192, kTrainingBatch = 32;
+constexpr size_t kTrainingBlock = kTrainingBatch * kTrainingDim * sizeof(float);
+
+void CheckIVFTrainingBudget(uint32_t count, size_t room, bool explicit_path) {
+  SCOPED_TRACE(::testing::Message() << "rows=" << count << " room=" << room
+                                    << " explicit_path=" << explicit_path);
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(32UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  core::IndexMeta meta(core::IndexMeta::DT_FP32, kTrainingDim);
+  meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+  auto threads = std::make_shared<core::SingleQueueIndexThreads>(1, false);
+  auto input = std::make_shared<BufferedInput>(
+      core::IndexQueryMeta(core::IndexMeta::DT_FP32, kTrainingDim),
+      "ivf_tail.input");
+  std::vector<float> row(kTrainingDim);
+  for (uint32_t i = 0; i < count; ++i) {
+    row.front() = static_cast<float>(i);
+    ASSERT_EQ(0, input->add(i, row.data()));
+  }
+  ASSERT_EQ(0, input->prepare());
+  ASSERT_EQ(0, input->flush());
+  ailego::Params level, params;
+  level.set(core::CLUSTER_BUDGET_WORKSPACE, true);
+  level.set(core::OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, 0U);
+  level.set(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
+  if (explicit_path)
+    level.set(core::CLUSTER_TRAINING_STORAGE_PATH, "ivf_tail.training");
+  params.set(core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1",
+             level);
+  params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
+  core::IVFBuilder builder;
+  ASSERT_EQ(0, builder.init(meta, params));
+  const size_t fixed = pool.external_used() + pool.metadata_used();
+  ASSERT_GT(pool.capacity(), fixed + room);
+  ailego::MemoryReservation filler;
+  filler.add(pool.capacity() - fixed - room);
+  EXPECT_EQ(0, builder.train(threads, input));
+  EXPECT_EQ(0, input->status());
+}
+
+TEST(IVFTraining, ResidentBatchImportAndTailFitOneWorkspace) {
+  if (kTrainingBlock >
+      ailego::VecBufferPool::metadata_bytes_for_page_count(1, true)) {
+    GTEST_SKIP() << "A single block is already paged on this platform";
+  }
+  // One matrix block and one scratch block fit. Growing the input cache
+  // from half a block to a full block would exceed the first budget.
+  CheckIVFTrainingBudget(kTrainingBatch,
+                         2 * kTrainingBlock + 3 * kTrainingBlock / 8, false);
+  // A partial tail fits alongside the reverse transpose, a full cache cannot.
+  for (uint32_t tail : {1U, 8U, 16U}) {
+    CheckIVFTrainingBudget(kTrainingBatch + tail,
+                           2 * kTrainingBlock + 3 * kTrainingBlock / 4, false);
+  }
+}
+
+TEST(IVFTraining, PagedTailFitsAlongsideOneBatchWorkspace) {
+  const size_t room = ailego::PoolPayloadBudget::storage_metadata_bytes(1) +
+                      2 * kTrainingBlock + 3 * kTrainingBlock / 4;
+  for (bool explicit_path : {false, true}) {
+    // Four batches exceed the automatic paging threshold. A path also
+    // forces paging for smaller matrices.
+    const uint32_t full = (explicit_path ? 2 : 4) * kTrainingBatch;
+    for (uint32_t count : {full, full + 1, full + kTrainingBatch}) {
+      CheckIVFTrainingBudget(count, room, explicit_path);
+    }
+  }
+}
+
 TEST(IVFTraining, SecondLevelFailureCanRetryAndReopen) {
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const size_t previous = pool.capacity();

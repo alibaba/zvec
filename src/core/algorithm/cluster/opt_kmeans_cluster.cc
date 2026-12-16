@@ -171,11 +171,9 @@ class OptKmeansAlgorithm : public WorkspaceCluster {
     if (bytes == 0 || count > std::numeric_limits<size_t>::max() / bytes) {
       return IndexError_InvalidArgument;
     }
-    const size_t matrix_count =
-        count / Algorithm::BatchCount * Algorithm::BatchCount;
-    const size_t matrix_bytes = matrix_count * bytes;
     TemporaryBufferStorage::Pointer storage;
     if constexpr (Algorithm::kBudgeted) {
+      const size_t matrix_bytes = Algorithm::full_batch_rows(count) * bytes;
       const bool pool_active =
           ailego::MemoryLimitPool::get_instance().capacity() != 0;
       const bool page_matrix =
@@ -183,13 +181,15 @@ class OptKmeansAlgorithm : public WorkspaceCluster {
           (pool_active &&
            matrix_bytes >
                ailego::VecBufferPool::metadata_bytes_for_page_count(1, true));
-      if (page_matrix && matrix_count != 0) {
+      if (page_matrix && matrix_bytes != 0) {
         int ret = TemporaryBufferStorage::CreateWithDefault(
             buffered_storage_path_, "zvec-kmeans", matrix_bytes, &storage);
         if (ret != 0) return ret;
-        algorithm.set_feature_matrix_storage(
-            std::make_shared<TrainingMatrix>(storage));
       }
+      algorithm.prepare_features(
+          count, storage ? std::make_shared<TrainingMatrix>(storage) : nullptr);
+    } else {
+      algorithm.feature_matrix_reserve(count);
     }
     // Lloyd's vector arrays charge the resident matrix and partial batch
     // directly. Paged full batches are owned by the temporary storage.
@@ -203,7 +203,6 @@ class OptKmeansAlgorithm : public WorkspaceCluster {
       return algorithm.matrix_status();
     };
 
-    algorithm.feature_matrix_reserve(count);
     if (holder) {
       IndexHolder::Iterator::Pointer iter;
       if (const int iter_ret = CreateHolderIterator(holder.get(), &iter);
