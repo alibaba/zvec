@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #include "db/sqlengine/planner/vector_recall_node.h"
-#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -41,7 +40,8 @@ VectorRecallNode::VectorRecallNode(Segment::Ptr segment,
       batch_size_(batch_size),
       fetched_columns_(query_info_->get_selected_scalar_field_names()) {
   auto table = segment_->fetch(fetched_columns_, std::vector<int>{});
-  schema_ = table->schema();
+  if (!table.ok()) return;
+  schema_ = (*table)->schema();
   schema_ = Util::append_field(*schema_, FIELD_SCORE, arrow::float32());
   schema_ =
       FetchVectorOp::append_vector_schema(*query_info_, std::move(schema_));
@@ -237,24 +237,14 @@ VectorRecallNode::State::collect_batch() {
       ARROW_RETURN_NOT_OK(group_id_builder.Append(iter_->group_id()));
     }
   }
-  std::atomic<bool> exhausted{false};
-  auto table =
-      self_->segment_->fetch(self_->fetched_columns_, indices, &exhausted);
-  if (!table) {
-    if (exhausted) return arrow::Status::OutOfMemory("Fetching recall rows");
-    return arrow::Status::ExecutionError("fetch table failed");
-  }
-  auto batch = table->CombineChunksToBatch();
-  if (!batch.ok()) {
-    return arrow::Status::ExecutionError("combine chunks to batch failed:",
-                                         batch.status().ToString());
-  }
+  ARROW_ASSIGN_OR_RAISE(
+      auto record_batch,
+      self_->segment_->fetch_record_batch(self_->fetched_columns_, indices));
   auto score_array = builder.Finish();
   if (!score_array.ok()) {
     return arrow::Status::ExecutionError("finish builder failed:",
                                          score_array.status().ToString());
   }
-  auto record_batch = std::move(batch.ValueUnsafe());
   ARROW_ASSIGN_OR_RAISE(
       record_batch,
       record_batch->AddColumn(record_batch->num_columns(), FIELD_SCORE,

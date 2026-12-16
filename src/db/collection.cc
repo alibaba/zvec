@@ -2113,13 +2113,18 @@ Result<DocPtrList> CollectionImpl::query_unsafe(
       DocPtrList docs;
       if (rows.empty()) return docs;
       auto table = read_only_segments_[0]->fetch({USER_ID}, rows);
-      if (!table || table->num_rows() != static_cast<int64_t>(rows.size())) {
+      if (table.status().IsOutOfMemory()) {
+        return tl::make_unexpected(
+            Status(StatusCode::RESOURCE_EXHAUSTED, table.status().message()));
+      }
+      if (!table.ok() ||
+          (*table)->num_rows() != static_cast<int64_t>(rows.size())) {
         return tl::make_unexpected(
             Status::InternalError("Failed to fetch dense query primary keys"));
       }
       docs.reserve(rows.size());
       size_t offset = 0;
-      for (const auto &chunk : table->column(0)->chunks()) {
+      for (const auto &chunk : (*table)->column(0)->chunks()) {
         const auto &keys = static_cast<const arrow::StringArray &>(*chunk);
         for (int64_t i = 0; i < keys.length(); ++i, ++offset) {
           auto doc = std::make_shared<Doc>();

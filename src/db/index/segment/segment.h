@@ -14,7 +14,6 @@
 
 #pragma once
 
-#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -195,14 +194,17 @@ class Segment {
                              &output_fields = std::nullopt,
                          bool include_vector = true) = 0;
 
-  // Filter and grouping callbacks cannot directly return a Status.
-  virtual TablePtr fetch(const std::vector<std::string> &columns,
-                         const std::vector<int> &segment_doc_ids,
-                         std::atomic<bool> *exhausted = nullptr) const = 0;
+  // Query reads must distinguish an exhausted budget from other failures.
+  virtual arrow::Result<TablePtr> fetch(
+      const std::vector<std::string> &columns,
+      const std::vector<int> &segment_doc_ids) const = 0;
 
-  virtual ExecBatchPtr fetch(const std::vector<std::string> &columns,
-                             int segment_doc_id,
-                             std::atomic<bool> *exhausted = nullptr) const = 0;
+  virtual arrow::Result<ExecBatchPtr> fetch(
+      const std::vector<std::string> &columns, int segment_doc_id) const = 0;
+
+  arrow::Result<std::shared_ptr<arrow::RecordBatch>> fetch_record_batch(
+      const std::vector<std::string> &columns,
+      const std::vector<int> &segment_doc_ids) const;
 
   // Valid only while the owning collection is open read-only. Computed by
   // Open after recovery, before queries can run; not maintained for writes.

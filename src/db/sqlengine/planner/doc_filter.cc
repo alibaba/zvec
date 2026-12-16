@@ -91,6 +91,10 @@ Status DocFilter::compute_filter() {
   if (forward_plan_) {
     auto forward_result = arrow::acero::DeclarationToTable(*forward_plan_);
     if (!forward_result.ok()) {
+      if (forward_result.status().IsOutOfMemory()) {
+        return Status(StatusCode::RESOURCE_EXHAUSTED,
+                      forward_result.status().message());
+      }
       return Status::InternalError("Execute filter bitmap failed: ",
                                    forward_result.status().ToString());
     }
@@ -251,12 +255,18 @@ std::optional<bool> DocFilter::is_matched_by_forward_filter(uint64_t id) const {
   } else {
     const auto &columns = query_info_->get_forward_filter_field_names();
     // Literal predicates need a one-row batch but no scalar storage access.
-    if (read_exhausted_) return false;
-    exec_batch = columns.empty()
-                     ? std::make_shared<arrow::compute::ExecBatch>(
-                           std::vector<arrow::Datum>{}, 1)
-                     : segment_->fetch(columns, id, &read_exhausted_);
-    if (!exec_batch && read_exhausted_) return false;
+    if (read_error_ != StatusCode::OK) return false;
+    if (columns.empty()) {
+      exec_batch = std::make_shared<arrow::compute::ExecBatch>(
+          std::vector<arrow::Datum>{}, 1);
+    } else {
+      auto result = segment_->fetch(columns, id);
+      if (!result.ok()) {
+        record_read_error(result.status());
+        return false;
+      }
+      exec_batch = std::move(*result);
+    }
   }
   if (!exec_batch) {
     LOG_ERROR("Fetch forward failed, id[%zu]", (size_t)id);

@@ -320,9 +320,9 @@ class MockSegment : public Segment {
     return Status::OK();
   }
 
-  TablePtr fetch(const std::vector<std::string> &columns,
-                 const std::vector<int> &indices,
-                 std::atomic<bool> * = nullptr) const override {
+  arrow::Result<TablePtr> fetch(
+      const std::vector<std::string> &columns,
+      const std::vector<int> &indices) const override {
     std::string s = "";
     for (auto i : indices) {
       s += std::to_string(i);
@@ -334,18 +334,15 @@ class MockSegment : public Segment {
 
     auto res = TakeRowsByIndices(table, indices);
     if (!res.ok()) {
-      LOG_ERROR("Take error: %s", res.status().ToString().c_str());
-      return nullptr;
+      return res.status();
     }
     LOG_INFO("Take: %s", res.ValueOrDie()->ToString().c_str());
     return res.MoveValueUnsafe();
   }
 
-  ExecBatchPtr fetch(const std::vector<std::string> &columns,
-                     int segment_doc_id,
-                     std::atomic<bool> * = nullptr) const override {
-    LOG_ERROR("Not implemented");
-    return nullptr;
+  arrow::Result<ExecBatchPtr> fetch(const std::vector<std::string> &columns,
+                                    int segment_doc_id) const override {
+    return arrow::Status::NotImplemented("Mock segment row fetch");
   }
 
   // The mock proves no buffer ownership: always per-candidate fetch.

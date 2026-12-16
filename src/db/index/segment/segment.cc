@@ -262,13 +262,12 @@ class SegmentImpl : public Segment,
 
   Status destroy() override;
 
-  TablePtr fetch(const std::vector<std::string> &columns,
-                 const std::vector<int> &segment_doc_ids,
-                 std::atomic<bool> *exhausted) const override;
+  arrow::Result<TablePtr> fetch(
+      const std::vector<std::string> &columns,
+      const std::vector<int> &segment_doc_ids) const override;
 
-  ExecBatchPtr fetch(const std::vector<std::string> &columns,
-                     int segment_doc_id,
-                     std::atomic<bool> *exhausted) const override;
+  arrow::Result<ExecBatchPtr> fetch(const std::vector<std::string> &columns,
+                                    int segment_doc_id) const override;
 
   arrow::Result<ForwardReadState> prepare_forward_read(
       const std::vector<std::string> &columns, bool with_deletion) override;
@@ -3257,14 +3256,23 @@ TablePtr SegmentImpl::fetch_normal(
                             static_cast<int64_t>(segment_doc_ids.size()));
 }
 
-TablePtr SegmentImpl::fetch(const std::vector<std::string> &columns,
-                            const std::vector<int> &segment_doc_ids,
-                            std::atomic<bool> *exhausted) const try {
+arrow::Result<TablePtr> SegmentImpl::fetch(
+    const std::vector<std::string> &columns,
+    const std::vector<int> &segment_doc_ids) const try {
   std::shared_lock<std::shared_mutex> lock(seg_mtx_);
-  return fetch_unsafe(columns, segment_doc_ids);
+  auto table = fetch_unsafe(columns, segment_doc_ids);
+  if (!table)
+    return arrow::Status::ExecutionError("Failed to fetch segment rows");
+  return table;
 } catch (const std::bad_alloc &) {
-  if (exhausted) exhausted->store(true);
-  return nullptr;
+  return arrow::Status::OutOfMemory("Fetching segment rows");
+}
+
+arrow::Result<std::shared_ptr<arrow::RecordBatch>> Segment::fetch_record_batch(
+    const std::vector<std::string> &columns,
+    const std::vector<int> &segment_doc_ids) const {
+  ARROW_ASSIGN_OR_RAISE(auto table, fetch(columns, segment_doc_ids));
+  return table->CombineChunksToBatch();
 }
 
 arrow::Result<arrow::FieldVector> SegmentImpl::forward_fields_unsafe(
@@ -3418,14 +3426,14 @@ arrow::Result<Segment::ForwardReadState> SegmentImpl::prepare_forward_read(
   return arrow::Status::IOError("Capture forward read view: ", error.what());
 }
 
-ExecBatchPtr SegmentImpl::fetch(const std::vector<std::string> &columns,
-                                int segment_doc_id,
-                                std::atomic<bool> *exhausted) const try {
+arrow::Result<ExecBatchPtr> SegmentImpl::fetch(
+    const std::vector<std::string> &columns, int segment_doc_id) const try {
   std::shared_lock<std::shared_mutex> lock(seg_mtx_);
-  return fetch_exec_unsafe(columns, segment_doc_id);
+  auto row = fetch_exec_unsafe(columns, segment_doc_id);
+  if (!row) return arrow::Status::ExecutionError("Failed to fetch segment row");
+  return row;
 } catch (const std::bad_alloc &) {
-  if (exhausted) exhausted->store(true);
-  return nullptr;
+  return arrow::Status::OutOfMemory("Fetching segment row");
 }
 
 ExecBatchPtr SegmentImpl::fetch_exec_unsafe(

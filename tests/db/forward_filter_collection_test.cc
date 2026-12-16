@@ -535,6 +535,70 @@ class ParquetReadBudgetTest : public ForwardFilterCollectionTest {
     ASSERT_TRUE(collection_->flush().ok());
   }
 
+  void create_large_labels(int batches) {
+    CollectionSchema schema("projection");
+    schema.set_max_doc_count_per_segment(1000);
+    schema.add_field(std::make_shared<FieldSchema>(
+        "text", DataType::STRING, false, std::make_shared<FtsIndexParams>()));
+    schema.add_field(std::make_shared<FieldSchema>(
+        "label", DataType::STRING, false,
+        std::make_shared<InvertIndexParams>(true)));
+    schema.add_field(std::make_shared<FieldSchema>(
+        "value", DataType::INT32, false,
+        std::make_shared<InvertIndexParams>(true)));
+    schema.add_field(std::make_shared<FieldSchema>(
+        "vec", DataType::VECTOR_FP32, 4, false,
+        std::make_shared<HnswIndexParams>(MetricType::L2, 8, 100)));
+    ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+    for (int b = 0; b < batches; ++b) {
+      std::vector<Doc> docs(96);
+      for (int i = 0; i < 96; ++i) {
+        const int id = 96 * b + i;
+        docs[i].set_pk("pk_" + std::to_string(id));
+        docs[i].set<int32_t>("value", id);
+        docs[i].set<std::string>("text", "common document");
+        const char prefix = id >= 56 && id <= 65 ? 'z' : 'b';
+        docs[i].set<std::string>(
+            "label", std::string(4096, prefix) + std::to_string(id));
+        docs[i].set<std::vector<float>>("vec",
+                                        {static_cast<float>(id), 1, 2, 3});
+      }
+      ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+    }
+    ASSERT_TRUE(collection_->flush().ok());
+    ASSERT_NO_FATAL_FAILURE(reopen());
+  }
+
+  void check_projection_budget() {
+    auto vector = query("");
+    auto fts = vector;
+    fts.target_.field_name_ = "text";
+    fts.target_.clause_ = FtsClause{"common", ""};
+    fts.target_.query_params_.reset();
+    SearchQuery invert;
+    invert.topk_ = 8;
+    invert.filter_ = "value = 60";
+    for (auto request : {vector, fts, invert}) {
+      SCOPED_TRACE(request.target_.field_name_);
+      request.output_fields_ = std::vector<std::string>{"label"};
+      auto expected = keys(collection_->query(request));
+      ASSERT_EQ(expected.size(), request.filter_.empty() ? 8u : 1u);
+      {
+        // The same winners fit until their large output column is requested.
+        Pressure pressure(128u << 10);
+        ASSERT_TRUE(pressure.active());
+        auto small = request;
+        small.output_fields_ = std::vector<std::string>{};
+        EXPECT_EQ(keys(collection_->query(small)), expected);
+        auto result = collection_->query(request);
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error().code(), StatusCode::RESOURCE_EXHAUSTED)
+            << result.error().message();
+      }
+      EXPECT_EQ(keys(collection_->query(request)), expected);
+    }
+  }
+
   void create_one_row() {
     CollectionSchema schema("one_row");
     schema.add_field(
@@ -703,28 +767,7 @@ TEST_P(ParquetReadBudgetTest, ScanStreamsWhenFullColumnCannotFit) {
 }
 
 TEST_P(ParquetReadBudgetTest, FailedReadsCannotChangeFilterOrGroup) {
-  CollectionSchema schema("forward_collection");
-  schema.add_field(std::make_shared<FieldSchema>(
-      "text", DataType::STRING, false, std::make_shared<FtsIndexParams>()));
-  schema.add_field(
-      std::make_shared<FieldSchema>("label", DataType::STRING, false,
-                                    std::make_shared<InvertIndexParams>(true)));
-  schema.add_field(std::make_shared<FieldSchema>(
-      "vec", DataType::VECTOR_FP32, 4, false,
-      std::make_shared<HnswIndexParams>(MetricType::L2, 8, 100)));
-  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
-  std::vector<Doc> docs(96);
-  for (int i = 0; i < 96; ++i) {
-    docs[i].set_pk("pk_" + std::to_string(i));
-    docs[i].set<std::string>("text", "common document");
-    char prefix = i >= 56 && i <= 65 ? 'z' : 'b';
-    docs[i].set<std::string>("label",
-                             std::string(4096, prefix) + std::to_string(i));
-    docs[i].set<std::vector<float>>("vec", {static_cast<float>(i), 1, 2, 3});
-  }
-  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
-  ASSERT_TRUE(collection_->flush().ok());
-  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(create_large_labels(1));
   auto q = query("label >= 'a' AND label < 'm'");
   q.output_fields_ = std::vector<std::string>{};
   auto fts = q;
@@ -740,6 +783,13 @@ TEST_P(ParquetReadBudgetTest, FailedReadsCannotChangeFilterOrGroup) {
   const auto expected = keys(collection_->query(q));
   ASSERT_EQ(expected.size(), 8u);
   ASSERT_GT(probe_->locked.load(), 0);
+  // Keeping an inverted predicate makes the label range use a forward
+  // bitmap instead of the per-candidate callback.
+  auto bitmap = q;
+  bitmap.filter_ += " AND value NOT IN (0)";
+  reset_probe();
+  ASSERT_EQ(keys(collection_->query(bitmap)), expected);
+  ASSERT_EQ(probe_->prepared(), 0);
   auto baseline = collection_->group_by_query(g);
   ASSERT_TRUE(baseline.has_value());
   ASSERT_EQ(baseline->size(), 4u);
@@ -748,7 +798,7 @@ TEST_P(ParquetReadBudgetTest, FailedReadsCannotChangeFilterOrGroup) {
     // The PK fits, but the dictionary of distinct 4 KiB labels does not.
     Pressure pressure(128u << 10);
     ASSERT_TRUE(pressure.active());
-    for (const auto &request : {q, fts}) {
+    for (const auto &request : {q, fts, bitmap}) {
       auto rows = collection_->query(request);
       ASSERT_FALSE(rows.has_value());
       EXPECT_EQ(rows.error().code(), StatusCode::RESOURCE_EXHAUSTED)
@@ -772,6 +822,26 @@ TEST_P(ParquetReadBudgetTest, FailedReadsCannotChangeFilterOrGroup) {
         << groups.error().message();
   }
   EXPECT_EQ(keys(collection_->query(q)), expected);
+}
+
+TEST_P(ParquetReadBudgetTest, SingleSegmentProjectionPreservesMemoryError) {
+  ASSERT_NO_FATAL_FAILURE(create_large_labels(1));
+  ASSERT_NO_FATAL_FAILURE(check_projection_budget());
+
+  // Without projected fields a single dense index fetches only primary keys.
+  auto request = query("");
+  request.output_fields_ = std::vector<std::string>{};
+  Pressure pressure(4096);
+  ASSERT_TRUE(pressure.active());
+  auto result = collection_->query(request);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.error().code(), StatusCode::RESOURCE_EXHAUSTED)
+      << result.error().message();
+}
+
+TEST_P(ParquetReadBudgetTest, MultiSegmentProjectionPreservesMemoryError) {
+  ASSERT_NO_FATAL_FAILURE(create_large_labels(12));
+  ASSERT_NO_FATAL_FAILURE(check_projection_budget());
 }
 
 TEST_P(ParquetReadBudgetTest, RecallRefusalDiscardsPartialSegmentResults) {

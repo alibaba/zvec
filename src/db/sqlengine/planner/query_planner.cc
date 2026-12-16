@@ -711,6 +711,10 @@ Result<PlanInfo::Ptr> QueryPlanner::vector_scan(
   int batch_size = get_batch_size(*query_info, false);
   auto recall_node = std::make_shared<VectorRecallNode>(
       std::move(seg), std::move(query_info), std::move(doc_filter), batch_size);
+  if (!recall_node->schema()) {
+    return tl::make_unexpected(
+        Status::InternalError("Cannot build recall schema"));
+  }
 
   auto source_node_options =
       arrow::acero::SourceNodeOptions{recall_node->schema(), recall_node->gen(),
@@ -733,6 +737,10 @@ Result<PlanInfo::Ptr> QueryPlanner::invert_scan(
       (forward_filter != nullptr) || query_info->is_include_vector();
   auto recall_node = std::make_shared<InvertRecallNode>(
       seg, query_info, batch_size, need_extra_columns);
+  if (!recall_node->schema()) {
+    return tl::make_unexpected(
+        Status::InternalError("Cannot build recall schema"));
+  }
 
   auto source_node_options =
       arrow::acero::SourceNodeOptions{recall_node->schema(), recall_node->gen(),
@@ -770,6 +778,10 @@ Result<PlanInfo::Ptr> QueryPlanner::fts_scan(
   int batch_size = get_batch_size(*query_info, false);
   auto recall_node = std::make_shared<FtsRecallNode>(
       std::move(seg), std::move(query_info), std::move(doc_filter), batch_size);
+  if (!recall_node->schema()) {
+    return tl::make_unexpected(
+        Status::InternalError("Cannot build recall schema"));
+  }
 
   auto source_node_options =
       arrow::acero::SourceNodeOptions{recall_node->schema(), recall_node->gen(),

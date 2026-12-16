@@ -650,24 +650,20 @@ class MinimalFetchSegment : public MockSegment {
     return id_;
   }
 
-  TablePtr fetch(const std::vector<std::string> &columns,
-                 const std::vector<int> &indices,
-                 std::atomic<bool> * = nullptr) const override {
+  arrow::Result<TablePtr> fetch(
+      const std::vector<std::string> &columns,
+      const std::vector<int> &indices) const override {
     arrow::FieldVector fields;
     std::vector<std::shared_ptr<arrow::Array>> arrays;
     for (const auto &col : columns) {
       fields.push_back(arrow::field(col, arrow::utf8()));
       arrow::StringBuilder builder;
       for (int row : indices) {
-        if (!builder
-                 .Append("s" + std::to_string(id_) + "_" + std::to_string(row))
-                 .ok()) {
-          return nullptr;
-        }
+        ARROW_RETURN_NOT_OK(builder.Append("s" + std::to_string(id_) + "_" +
+                                           std::to_string(row)));
       }
-      auto arr = builder.Finish();
-      if (!arr.ok()) return nullptr;
-      arrays.push_back(arr.MoveValueUnsafe());
+      ARROW_ASSIGN_OR_RAISE(auto arr, builder.Finish());
+      arrays.push_back(std::move(arr));
     }
     return arrow::Table::Make(arrow::schema(std::move(fields)),
                               std::move(arrays),

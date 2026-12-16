@@ -82,9 +82,11 @@ TEST_P(SegmentTest, General) {
   EXPECT_EQ(total_doc, 25);
 
   std::vector<int> segment_doc_ids = {0, 3, 6, 1, 0, 14, 12, 21};
-  auto combined_table = segment->fetch(
-      {LOCAL_ROW_ID, "id", "name", "age", "binary", "array_binary"},
-      segment_doc_ids);
+  auto combined_table =
+      segment
+          ->fetch({LOCAL_ROW_ID, "id", "name", "age", "binary", "array_binary"},
+                  segment_doc_ids)
+          .ValueOrDie();
   ASSERT_TRUE(combined_table != nullptr);
   EXPECT_EQ(combined_table->num_columns(), 6);
   EXPECT_EQ(combined_table->num_rows(), 8);
@@ -305,7 +307,8 @@ TEST_P(SegmentTest, FetchSingleRow) {
   ASSERT_TRUE(segment != nullptr);
 
   auto func = [&](int index) -> void {
-    ExecBatchPtr batch = segment->fetch({"id", "name", "age"}, index);
+    ExecBatchPtr batch =
+        segment->fetch({"id", "name", "age"}, index).ValueOrDie();
     ASSERT_TRUE(batch != nullptr);
     EXPECT_EQ(batch->length, 1);
     EXPECT_EQ(batch->values.size(), 3);
@@ -347,7 +350,8 @@ TEST_P(SegmentTest, FetchSingleRowWithPersistStore) {
                                        doc_count * 2);
 
     auto func = [&](int index) -> void {
-      ExecBatchPtr batch = segment->fetch({"id", "name", "age"}, index);
+      ExecBatchPtr batch =
+          segment->fetch({"id", "name", "age"}, index).ValueOrDie();
       ASSERT_TRUE(batch != nullptr);
       EXPECT_EQ(batch->length, 1);
       EXPECT_EQ(batch->values.size(), 3);
@@ -371,7 +375,7 @@ TEST_P(SegmentTest, FetchSingleRowWithUserID) {
       options_, 0, 10);
   ASSERT_TRUE(segment != nullptr);
 
-  ExecBatchPtr batch = segment->fetch({USER_ID, "id", "name"}, 2);
+  ExecBatchPtr batch = segment->fetch({USER_ID, "id", "name"}, 2).ValueOrDie();
   ASSERT_TRUE(batch != nullptr);
   EXPECT_EQ(batch->length, 1);
   EXPECT_EQ(batch->values.size(), 3);
@@ -388,7 +392,8 @@ TEST_P(SegmentTest, FetchSingleRowWithGlobalDocID) {
       options_, 0, 10);
   ASSERT_TRUE(segment != nullptr);
 
-  ExecBatchPtr batch = segment->fetch({GLOBAL_DOC_ID, "id", "name"}, 4);
+  ExecBatchPtr batch =
+      segment->fetch({GLOBAL_DOC_ID, "id", "name"}, 4).ValueOrDie();
   ASSERT_TRUE(batch != nullptr);
   EXPECT_EQ(batch->length, 1);
   EXPECT_EQ(batch->values.size(), 3);
@@ -405,8 +410,8 @@ TEST_P(SegmentTest, FetchSingleRowWithNegativeIndex) {
       options_, 0, 10);
   ASSERT_TRUE(segment != nullptr);
 
-  ExecBatchPtr batch = segment->fetch({"id", "name"}, -1);
-  EXPECT_EQ(batch, nullptr);
+  auto batch = segment->fetch({"id", "name"}, -1);
+  EXPECT_FALSE(batch.ok());
 }
 
 TEST_P(SegmentTest, FetchSingleRowWithOutOfRangeIndex) {
@@ -415,8 +420,8 @@ TEST_P(SegmentTest, FetchSingleRowWithOutOfRangeIndex) {
       options_, 0, 10);
   ASSERT_TRUE(segment != nullptr);
 
-  ExecBatchPtr batch = segment->fetch({"id", "name"}, 15);
-  EXPECT_EQ(batch, nullptr);
+  auto batch = segment->fetch({"id", "name"}, 15);
+  EXPECT_FALSE(batch.ok());
 }
 
 TEST_P(SegmentTest, FetchSingleRowWithInvalidColumn) {
@@ -425,8 +430,8 @@ TEST_P(SegmentTest, FetchSingleRowWithInvalidColumn) {
       options_, 0, 10);
   ASSERT_TRUE(segment != nullptr);
 
-  ExecBatchPtr batch = segment->fetch({"id", "invalid_column"}, 0);
-  EXPECT_EQ(batch, nullptr);
+  auto batch = segment->fetch({"id", "invalid_column"}, 0);
+  EXPECT_FALSE(batch.ok());
 }
 
 TEST_P(SegmentTest, FetchSingleRowWithEmptyColumns) {
@@ -435,8 +440,8 @@ TEST_P(SegmentTest, FetchSingleRowWithEmptyColumns) {
       options_, 0, 10);
   ASSERT_TRUE(segment != nullptr);
 
-  ExecBatchPtr batch = segment->fetch({}, 0);
-  EXPECT_EQ(batch, nullptr);
+  auto batch = segment->fetch({}, 0);
+  EXPECT_FALSE(batch.ok());
 }
 
 TEST_P(SegmentTest, FetchSingleRowFromEmptySegment) {
@@ -445,8 +450,8 @@ TEST_P(SegmentTest, FetchSingleRowFromEmptySegment) {
       options_, 0, 0);
   ASSERT_TRUE(segment != nullptr);
 
-  ExecBatchPtr batch = segment->fetch({"id", "name"}, 0);
-  EXPECT_EQ(batch, nullptr);
+  auto batch = segment->fetch({"id", "name"}, 0);
+  EXPECT_FALSE(batch.ok());
 }
 
 TEST_P(SegmentTest, FetchSingleRowWithBinaryFields) {
@@ -455,7 +460,8 @@ TEST_P(SegmentTest, FetchSingleRowWithBinaryFields) {
       options_, 0, 10);
   ASSERT_TRUE(segment != nullptr);
 
-  ExecBatchPtr batch = segment->fetch({"binary", "array_binary"}, 1);
+  ExecBatchPtr batch =
+      segment->fetch({"binary", "array_binary"}, 1).ValueOrDie();
   ASSERT_TRUE(batch != nullptr);
   EXPECT_EQ(batch->length, 1);
   EXPECT_EQ(batch->values.size(), 2);
@@ -1260,7 +1266,7 @@ TEST_P(SegmentTest, FetchWithInvalidSegmentDocIDs) {
   std::vector<int> invalid_segment_doc_ids = {999, 1000};
   auto table = segment->fetch({"id", "name"}, invalid_segment_doc_ids);
 
-  ASSERT_TRUE(table == nullptr);
+  ASSERT_FALSE(table.ok());
 }
 
 TEST_P(SegmentTest, FetchWithInvalidColumns) {
@@ -1272,7 +1278,7 @@ TEST_P(SegmentTest, FetchWithInvalidColumns) {
   // Try to fetch with invalid column name
   std::vector<int> segment_doc_ids = {0, 1, 2};
   auto table = segment->fetch({"invalid_column"}, segment_doc_ids);
-  EXPECT_TRUE(table == nullptr);
+  EXPECT_FALSE(table.ok());
 }
 
 TEST_P(SegmentTest, InsertEmptyDocWithNullableSchema) {
@@ -1439,7 +1445,7 @@ TEST_P(SegmentTest, FetchPerf) {
   std::vector<int> segment_doc_ids = {0, 3, 6, 1, 0, 501, 999};
   auto func = [&](const std::vector<std::string> columns,
                   int local_row_id_idx) -> void {
-    auto combined_table = segment->fetch(columns, segment_doc_ids);
+    auto combined_table = segment->fetch(columns, segment_doc_ids).ValueOrDie();
     ASSERT_TRUE(combined_table != nullptr);
     EXPECT_EQ(combined_table->num_columns(), columns.size());
     EXPECT_EQ(combined_table->num_rows(), segment_doc_ids.size());
@@ -1605,7 +1611,8 @@ TEST_P(SegmentTest, AddColumn) {
 
         // column in same persist block
         {
-          ExecBatchPtr exec_batch = segment->fetch({"id", "name", "age"}, i);
+          ExecBatchPtr exec_batch =
+              segment->fetch({"id", "name", "age"}, i).ValueOrDie();
           ASSERT_TRUE(exec_batch != nullptr);
           EXPECT_EQ(exec_batch->length, 1);
           EXPECT_EQ(exec_batch->values.size(), 3);
@@ -1619,7 +1626,8 @@ TEST_P(SegmentTest, AddColumn) {
         }
 
         {
-          ExecBatchPtr exec_batch = segment->fetch({column_name}, i);
+          ExecBatchPtr exec_batch =
+              segment->fetch({column_name}, i).ValueOrDie();
           ASSERT_TRUE(exec_batch != nullptr);
           EXPECT_EQ(exec_batch->length, 1);
           EXPECT_EQ(exec_batch->values.size(), 1);
@@ -1631,7 +1639,8 @@ TEST_P(SegmentTest, AddColumn) {
         // column in different persist block
         {
           ExecBatchPtr exec_batch =
-              segment->fetch({"id", "name", "age", column_name}, i);
+              segment->fetch({"id", "name", "age", column_name}, i)
+                  .ValueOrDie();
           ASSERT_TRUE(exec_batch != nullptr);
           EXPECT_EQ(exec_batch->length, 1);
           EXPECT_EQ(exec_batch->values.size(), 4);
@@ -2463,7 +2472,8 @@ TEST_P(SegmentTest, FetchSharedBlockAndCrossBlockRowsPreserveOrder) {
       options_, 0, 8);
   ASSERT_NE(segment, nullptr);
   auto check = [&](const std::vector<int> &rows) {
-    auto table = segment->fetch({"name", GLOBAL_DOC_ID, "id", USER_ID}, rows);
+    auto table = segment->fetch({"name", GLOBAL_DOC_ID, "id", USER_ID}, rows)
+                     .ValueOrDie();
     ASSERT_NE(table, nullptr);
     ASSERT_TRUE(table->ValidateFull().ok());
     ASSERT_EQ(table->num_rows(), rows.size());
@@ -2507,12 +2517,13 @@ TEST_P(SegmentTest, SharedLayoutCrossBlockOwnsReorderedArraysAndLocalIDs) {
   const std::vector<std::string> columns{"array_binary", LOCAL_ROW_ID, "name",
                                          "id"};
   auto check = [&]() {
-    auto result = segment->fetch(columns, rows);
+    auto result = segment->fetch(columns, rows).ValueOrDie();
     EXPECT_NE(result, nullptr);
     if (!result) return result;
     EXPECT_TRUE(result->ValidateFull().ok());
     for (size_t row = 0; row < rows.size(); ++row) {
-      auto point = segment->fetch(columns, std::vector<int>{rows[row]});
+      auto point =
+          segment->fetch(columns, std::vector<int>{rows[row]}).ValueOrDie();
       EXPECT_NE(point, nullptr);
       if (!point) continue;
       for (size_t col = 0; col < columns.size(); ++col) {
@@ -2646,7 +2657,7 @@ TEST_P(SegmentTest, FetchWhileScanRetainsCacheSpace) {
   auto doc = segment->fetch(doc_id, std::vector<std::string>{"b"}, false);
   ASSERT_NE(doc, nullptr);
   EXPECT_EQ(doc->get<std::string>("b"), expected(7));
-  auto table = segment->fetch({"b"}, std::vector<int>{7, 8});
+  auto table = segment->fetch({"b"}, std::vector<int>{7, 8}).ValueOrDie();
   ASSERT_NE(table, nullptr);
   ASSERT_EQ(table->column(0)->null_count(), 0);
   for (int row = 0; row < 2; ++row)
@@ -2697,12 +2708,12 @@ TEST_P(SegmentTest, BufferedBatchFetchPreservesBlockOrderAndOwnership) {
         std::vector<int>{0, 2, 7, 7, 8, 9, 14, 15},
         std::vector<int>{15, 0, 8, 0, 7, 9, 14, 8},
         std::vector<int>{7, 2, 0, 7}}) {
-    auto result = segment->fetch(columns, rows);
+    auto result = segment->fetch(columns, rows).ValueOrDie();
     ASSERT_NE(result, nullptr);
     ASSERT_TRUE(result->ValidateFull().ok());
     ASSERT_EQ(result->num_rows(), rows.size());
     for (size_t row = 0; row < rows.size(); ++row) {
-      auto expected = segment->fetch(columns, rows[row]);
+      auto expected = segment->fetch(columns, rows[row]).ValueOrDie();
       ASSERT_NE(expected, nullptr);
       for (size_t col = 0; col < columns.size(); ++col) {
         auto actual = result->column(col)->GetScalar(row);
