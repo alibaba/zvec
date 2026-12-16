@@ -268,7 +268,9 @@ class SegmentHelper {
   static Status ExecuteCompactTask(
       CompactTask &task, UnpublishedArtifactGuard *unpublished_artifacts);
 
-  static Status ExecuteCreateVectorIndexTask(CreateVectorIndexTask &task);
+  static Status ExecuteCreateVectorIndexTask(
+      CreateVectorIndexTask &task,
+      UnpublishedArtifactGuard *unpublished_artifacts);
 
   static Status ExecuteCreateScalarIndexTask(
       CreateScalarIndexTask &task,

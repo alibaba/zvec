@@ -1899,6 +1899,129 @@ TEST_P(ParquetReadBudgetTest, BufferedDdlCommitFailurePreservesOldArtifacts) {
   }
 }
 
+TEST_P(ParquetReadBudgetTest, OptimizeVectorIndexCleanupWhenLaterCompactFails) {
+  CollectionSchema schema("optimize_vec_cleanup");
+  schema.set_max_doc_count_per_segment(1000);
+  schema.add_field(
+      std::make_shared<FieldSchema>("payload", DataType::STRING, false));
+  schema.add_field(std::make_shared<FieldSchema>(
+      "vec", DataType::VECTOR_FP32, 32, false,
+      std::make_shared<HnswIndexParams>(MetricType::IP, 16, 100)));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+  auto make_batch = [](int start, int count, size_t payload_bytes) {
+    std::vector<Doc> docs(count);
+    for (int i = 0; i < count; ++i) {
+      const int id = start + i;
+      docs[i].set_pk("pk_" + std::to_string(id));
+      std::string payload = "row_" + std::to_string(id) + "_";
+      if (payload_bytes > payload.size()) {
+        payload.append(payload_bytes - payload.size(), 'v');
+      }
+      docs[i].set<std::string>("payload", std::move(payload));
+      std::vector<float> vec(32, 0.0f);
+      vec[id % 32] = 1.0f;
+      vec[(id + 7) % 32] = 0.25f;
+      docs[i].set<std::vector<float>>("vec", std::move(vec));
+    }
+    return docs;
+  };
+
+  // Segment 0: full 1000-row segment needing HNSW build during optimize.
+  ASSERT_NO_FATAL_FAILURE(insert_rows(make_batch(0, 1000, 32)));
+  // Segment 1: small segment with 9 MiB string rows (sealed via add_column).
+  ASSERT_NO_FATAL_FAILURE(insert_rows(make_batch(1000, 2, 9u << 20)));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_TRUE(collection_
+                  ->add_column(std::make_shared<FieldSchema>(
+                                   "seal1", DataType::INT32, true),
+                               "1", {1})
+                  .ok());
+  // Segment 2: small segment with 9 MiB string rows (sealed via add_column)
+  // so optimize schedules CreateVectorIndexTask(seg 0) followed by
+  // CompactTask(seg 1 + 2).
+  ASSERT_NO_FATAL_FAILURE(insert_rows(make_batch(1002, 2, 9u << 20)));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_TRUE(collection_
+                  ->add_column(std::make_shared<FieldSchema>(
+                                   "seal2", DataType::INT32, true),
+                               "2", {1})
+                  .ok());
+  ASSERT_NO_FATAL_FAILURE(reopen(/*read_only=*/false));
+
+  auto snapshot_all_entries = [&]() {
+    std::set<std::string> entries;
+    for (const auto &entry : std::filesystem::directory_iterator(path_)) {
+      const auto name = entry.path().filename().string();
+      if (name.size() >= 4 && name.compare(name.size() - 4, 4, ".tmp") == 0) {
+        entries.insert("tmp:" + name);
+      } else if (entry.is_directory() && !name.empty() &&
+                 std::all_of(name.begin(), name.end(),
+                             [](unsigned char c) {
+                               return std::isdigit(c) != 0;
+                             })) {
+        for (const auto &child :
+             std::filesystem::directory_iterator(entry.path())) {
+          entries.insert(name + "/" + child.path().filename().string());
+        }
+      }
+    }
+    return entries;
+  };
+
+  const auto before_optimize = snapshot_all_entries();
+  auto count_seg0_proxima = [&]() {
+    size_t count = 0;
+    for (const auto &entry :
+         std::filesystem::directory_iterator(path_ + "/0")) {
+      const auto name = entry.path().filename().string();
+      if (name.size() >= 8 &&
+          name.compare(name.size() - 8, 8, ".proxima") == 0) {
+        ++count;
+      }
+    }
+    return count;
+  };
+  ASSERT_EQ(count_seg0_proxima(), 1u);
+
+  // 8 MiB headroom: plenty for CreateVectorIndexTask(seg 0) to build and flush
+  // a new HNSW .proxima file, but CompactTask(seg 1 + 2) cannot read a 9 MiB
+  // Parquet string row and fails with RESOURCE_EXHAUSTED. Repeat twice and
+  // verify zero leaked .proxima files or .tmp directories.
+  {
+    Pressure pressure(8u << 20);
+    ASSERT_TRUE(pressure.active());
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      SCOPED_TRACE("attempt=" + std::to_string(attempt));
+      auto s = collection_->optimize(OptimizeOptions{1});
+      ASSERT_EQ(s.code(), StatusCode::RESOURCE_EXHAUSTED) << s.message();
+      EXPECT_EQ(snapshot_all_entries(), before_optimize);
+    }
+  }
+
+  // Releasing pressure allows optimize to succeed cleanly and persist,
+  // replacing seg 0's vector index with a single committed HNSW .proxima file.
+  ASSERT_TRUE(collection_->optimize(OptimizeOptions{1}).ok());
+  EXPECT_EQ(count_seg0_proxima(), 1u);
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  SearchQuery vq;
+  vq.topk_ = 5;
+  vq.target_.field_name_ = "vec";
+  std::vector<float> qvec(32, 0.0f);
+  qvec[0] = 1.0f;
+  qvec[7] = 0.25f;
+  vq.target_.set_vector(std::string(reinterpret_cast<const char *>(qvec.data()),
+                                    qvec.size() * sizeof(float)));
+  auto vres = collection_->query(vq);
+  ASSERT_TRUE(vres.has_value()) << vres.error().message();
+  EXPECT_EQ(vres->size(), 5u);
+
+  auto fetched = collection_->fetch({"pk_0", "pk_1000", "pk_1003"});
+  ASSERT_TRUE(fetched.has_value()) << fetched.error().message();
+  EXPECT_EQ(fetched->size(), 3u);
+}
+
 INSTANTIATE_TEST_SUITE_P(Buffered, ParquetReadBudgetTest,
                          testing::Values(false));
 

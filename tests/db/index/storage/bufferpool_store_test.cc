@@ -1933,4 +1933,124 @@ TEST_F(BufferPoolStoreTest, SparseSelectionUnrecoverableOomDoesNotRetryDecode) {
     // times (> 2 MiB).
     EXPECT_LT(counting->bytes_read.load(), 1536LL << 10);
   }
+
+  // Case 3: ARRAY_INT32 (List<Int32>) selection where the child Int32Builder
+  // growth (~2 MiB) cannot fit even after releasing the decode stream. Must
+  // abort on the first pass instead of retrying smaller decode batches.
+  {
+    const std::string list_path = parquet_path + ".unrecoverable_list.parquet";
+    constexpr int kListRows = 512;
+    constexpr int kElemsPerRow = 1024;  // 4 KiB per row -> 2 MiB total
+    {
+      auto int_builder = std::make_shared<arrow::Int32Builder>();
+      arrow::ListBuilder list_builder(arrow::default_memory_pool(),
+                                      int_builder);
+      for (int r = 0; r < kListRows; ++r) {
+        ASSERT_TRUE(list_builder.Append().ok());
+        for (int e = 0; e < kElemsPerRow; ++e) {
+          ASSERT_TRUE(int_builder->Append(r * kElemsPerRow + e).ok());
+        }
+      }
+      auto list_arr = list_builder.Finish().ValueOrDie();
+      auto tbl = arrow::Table::Make(
+          arrow::schema({arrow::field("arr", arrow::list(arrow::int32()))}),
+          {list_arr});
+      auto out = arrow::io::FileOutputStream::Open(list_path).ValueOrDie();
+      auto props = parquet::WriterProperties::Builder()
+                       .disable_dictionary()
+                       ->data_pagesize(64 * 1024)
+                       ->write_batch_size(16)
+                       ->build();
+      ASSERT_TRUE(parquet::arrow::WriteTable(
+                      *tbl, arrow::default_memory_pool(), out, kListRows, props)
+                      .ok());
+      ASSERT_TRUE(out->Close().ok());
+    }
+    auto list_cleanup =
+        ailego::ScopeGuard::Make([&] { FileHelper::RemoveFile(list_path); });
+
+    class ListCountingFile final : public arrow::io::RandomAccessFile {
+     public:
+      explicit ListCountingFile(
+          std::shared_ptr<arrow::io::RandomAccessFile> inner)
+          : inner_(std::move(inner)) {}
+      arrow::Status Close() override {
+        return inner_->Close();
+      }
+      bool closed() const override {
+        return inner_->closed();
+      }
+      arrow::Result<int64_t> Tell() const override {
+        return inner_->Tell();
+      }
+      arrow::Status Seek(int64_t pos) override {
+        return inner_->Seek(pos);
+      }
+      arrow::Result<int64_t> GetSize() override {
+        return inner_->GetSize();
+      }
+      arrow::Result<int64_t> Read(int64_t nbytes, void *out) override {
+        ARROW_ASSIGN_OR_RAISE(auto n, inner_->Read(nbytes, out));
+        bytes_read.fetch_add(n, std::memory_order_relaxed);
+        return n;
+      }
+      arrow::Result<std::shared_ptr<arrow::Buffer>> Read(
+          int64_t nbytes) override {
+        ARROW_ASSIGN_OR_RAISE(auto buf, inner_->Read(nbytes));
+        bytes_read.fetch_add(buf->size(), std::memory_order_relaxed);
+        return buf;
+      }
+      arrow::Result<int64_t> ReadAt(int64_t pos, int64_t nbytes,
+                                    void *out) override {
+        ARROW_ASSIGN_OR_RAISE(auto n, inner_->ReadAt(pos, nbytes, out));
+        bytes_read.fetch_add(n, std::memory_order_relaxed);
+        return n;
+      }
+      arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAt(
+          int64_t pos, int64_t nbytes) override {
+        ARROW_ASSIGN_OR_RAISE(auto buf, inner_->ReadAt(pos, nbytes));
+        bytes_read.fetch_add(buf->size(), std::memory_order_relaxed);
+        return buf;
+      }
+      std::atomic<int64_t> bytes_read{0};
+
+     private:
+      std::shared_ptr<arrow::io::RandomAccessFile> inner_;
+    };
+
+    auto raw = arrow::io::ReadableFile::Open(list_path).ValueOrDie();
+    auto counting = std::make_shared<ListCountingFile>(raw);
+    std::unique_ptr<parquet::arrow::FileReader> r;
+    auto counting_ctx =
+        ParquetFileContext::make(list_path + "#counting", counting, &r)
+            .ValueOrDie();
+    r.reset();
+    RecycleCache();
+    counting->bytes_read.store(0, std::memory_order_relaxed);
+
+    // Select 400 rows (~1.6 MiB). At row 256 (1 MiB accumulated), Int32Builder
+    // attempts to grow to 2 MiB (~2,097,239 B), leaving ~1.7 MiB free under
+    // 2.75 MiB headroom even with no active decode batch.
+    std::vector<uint64_t> rows;
+    rows.reserve(400);
+    for (int i = 399; i >= 0; --i) {
+      rows.push_back(static_cast<uint64_t>(i));
+    }
+    auto &mem = ailego::PoolPayloadBudget::get_instance();
+    const size_t avail = mem.available();
+    constexpr size_t kHeadroom = 2800UL << 10;  // 2.73 MiB
+    ASSERT_GT(avail, kHeadroom);
+    const size_t pressure = avail - kHeadroom;
+    ASSERT_TRUE(mem.try_charge_external(pressure));
+    auto release =
+        ailego::ScopeGuard::Make([&] { mem.release_external(pressure); });
+
+    auto res = ParquetBufferPool::get_instance().read_selected(*counting_ctx, 0,
+                                                               0, rows);
+    ASSERT_TRUE(res.status().IsOutOfMemory()) << res.status().ToString();
+    EXPECT_EQ(ailego::ExternalCacheTestPeer::active_loads(), 0u);
+    // Single pass reads only the prefix up to the ~1 MiB growth boundary;
+    // retrying 64 -> 8 -> 1 would re-read from row 0 three times (> 2.5 MiB).
+    EXPECT_LT(counting->bytes_read.load(), 1536LL << 10);
+  }
 }

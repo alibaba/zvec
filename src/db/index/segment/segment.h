@@ -128,7 +128,8 @@ class Segment {
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *vector_indexers,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *quant_vector_indexers) = 0;
+          *quant_vector_indexers,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) = 0;
 
   virtual Status create_vector_index(
       const std::string &column, const IndexParams::Ptr &index_params,
@@ -136,7 +137,8 @@ class Segment {
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *vector_indexers,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *quant_vector_indexers) = 0;
+          *quant_vector_indexers,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) = 0;
 
   virtual Status drop_vector_index(
       const std::string &column, SegmentMeta::Ptr *new_segment_meta,

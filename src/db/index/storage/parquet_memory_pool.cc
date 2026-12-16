@@ -35,10 +35,12 @@ struct Allocation {
   size_t capacity;
 };
 
+thread_local size_t g_last_refused_bytes = 0;
+
 class ParquetMemoryPool final : public arrow::MemoryPool {
  public:
   arrow::Status Allocate(int64_t size, int64_t alignment,
-                         uint8_t **out) override try {
+                         uint8_t **out) override {
     if (size < 0 || alignment <= 0 || (alignment & (alignment - 1)) || !out) {
       return arrow::Status::Invalid("Invalid Parquet buffer request");
     }
@@ -47,6 +49,7 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
     const uint64_t overhead = sizeof(Allocation) + uint64_t(alignment) - 1;
     constexpr auto limit = std::numeric_limits<size_t>::max();
     if (overhead > limit || uint64_t(size) > limit - overhead) {
+      g_last_refused_bytes = limit;
       return arrow::Status::OutOfMemory("Parquet buffer size overflow");
     }
     const size_t bytes = size + overhead;
@@ -54,19 +57,25 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
     Budget::WorkspaceBuffer *mapping = nullptr;
     uint8_t *base;
     constexpr size_t kMapThreshold = 256 * 1024;
-    if (bytes >= kMapThreshold && budget.capacity()) {
-      mapping = budget.try_acquire_workspace_buffer(bytes, false);
-      if (!mapping) {
-        ailego::BlockEvictionQueue::get_instance().reclaim_for_allocation(
-            bytes);
+    try {
+      if (bytes >= kMapThreshold && budget.capacity()) {
         mapping = budget.try_acquire_workspace_buffer(bytes, false);
+        if (!mapping) {
+          ailego::BlockEvictionQueue::get_instance().reclaim_for_allocation(
+              bytes);
+          mapping = budget.try_acquire_workspace_buffer(bytes, false);
+        }
+        if (!mapping) {
+          g_last_refused_bytes = bytes;
+          return arrow::Status::OutOfMemory("Parquet mapping refused: ", bytes);
+        }
+        base = mapping->data;
+      } else {
+        base = Heap().allocate(bytes);
       }
-      if (!mapping) {
-        return arrow::Status::OutOfMemory("Parquet mapping refused: ", bytes);
-      }
-      base = mapping->data;
-    } else {
-      base = Heap().allocate(bytes);
+    } catch (const std::bad_alloc &) {
+      g_last_refused_bytes = bytes;
+      return arrow::Status::OutOfMemory("Parquet allocation refused: ", size);
     }
     // The prefix always leaves room for the header and alignment padding.
     void *data = base + sizeof(Allocation);
@@ -76,8 +85,6 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
     new (*out - sizeof(Allocation)) Allocation{base, mapping, space};
     stats_.DidAllocateBytes(size);
     return arrow::Status::OK();
-  } catch (const std::bad_alloc &) {
-    return arrow::Status::OutOfMemory("Parquet allocation refused: ", size);
   }
 
   arrow::Status Reallocate(int64_t old_size, int64_t new_size,
@@ -148,6 +155,14 @@ arrow::MemoryPool *parquet_memory_pool() {
   // static teardown, after the first reader has gone away.
   static auto *pool = new ParquetMemoryPool();
   return pool;
+}
+
+void clear_last_parquet_allocation_failure() noexcept {
+  g_last_refused_bytes = 0;
+}
+
+size_t last_parquet_allocation_failure_bytes() noexcept {
+  return g_last_refused_bytes;
 }
 
 arrow::Result<std::unique_ptr<parquet::arrow::FileReader>>

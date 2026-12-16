@@ -55,7 +55,7 @@ Status SegmentHelper::Execute(SegmentTask::Ptr &task) {
     s = ExecuteCompactTask(compact_task, &artifacts);
   } else if (std::holds_alternative<CreateVectorIndexTask>(task_info)) {
     auto &create_index_task = std::get<CreateVectorIndexTask>(task_info);
-    s = ExecuteCreateVectorIndexTask(create_index_task);
+    s = ExecuteCreateVectorIndexTask(create_index_task, &artifacts);
   } else if (std::holds_alternative<CreateScalarIndexTask>(task_info)) {
     auto &create_index_task = std::get<CreateScalarIndexTask>(task_info);
     s = ExecuteCreateScalarIndexTask(create_index_task, &artifacts);
@@ -1146,16 +1146,19 @@ Status SegmentHelper::ReduceFts(const CollectionSchema::Ptr &schema,
 }
 
 Status SegmentHelper::ExecuteCreateVectorIndexTask(
-    CreateVectorIndexTask &task) {
+    CreateVectorIndexTask &task,
+    UnpublishedArtifactGuard *unpublished_artifacts) {
   if (task.column_to_build_vector_index_ == "") {
     return task.input_segment_->create_all_vector_indexes(
         task.concurrency_, &task.output_segment_meta_,
-        &task.output_vector_indexers_, &task.output_quant_vector_indexers_);
+        &task.output_vector_indexers_, &task.output_quant_vector_indexers_,
+        unpublished_artifacts);
   } else {
     return task.input_segment_->create_vector_index(
         task.column_to_build_vector_index_, task.index_params_,
         task.concurrency_, &task.output_segment_meta_,
-        &task.output_vector_indexers_, &task.output_quant_vector_indexers_);
+        &task.output_vector_indexers_, &task.output_quant_vector_indexers_,
+        unpublished_artifacts);
   }
 }
 

@@ -474,37 +474,27 @@ arrow::Result<std::shared_ptr<arrow::Array>> ReadUniqueSelectedRows(
     const arrow::ArraySpan span(*batch->column(0)->data());
     while (next < target_count && target_rows[next] < end) {
       const int64_t local_row = static_cast<int64_t>(target_rows[next] - start);
+      detail::clear_last_parquet_allocation_failure();
       auto status = values->AppendArraySlice(span, local_row, 1);
       if (!status.ok()) {
         if (status.IsOutOfMemory()) {
-          size_t min_needed = 0;
-          if (type->id() == arrow::Type::STRING ||
-              type->id() == arrow::Type::BINARY) {
-            const auto &arr =
-                static_cast<const arrow::BinaryArray &>(*batch->column(0));
-            const auto &builder =
-                static_cast<const arrow::BinaryBuilder &>(*values);
-            const int64_t row_len =
-                arr.IsNull(local_row) ? 0 : arr.value_length(local_row);
-            // Arrow's BufferBuilder doubles capacity on growth, allocating the
-            // replacement buffer while the current buffer is still live.
-            const int64_t next_cap = std::max(
-                builder.value_data_capacity() * 2,
-                builder.value_data_length() + row_len);
-            min_needed = static_cast<size_t>(next_cap);
-          }
+          const size_t failed_bytes =
+              detail::last_parquet_allocation_failure_bytes();
           batch.reset();
           batches.reset();
           if (decoded_rows <= 1) {
             *retryable = false;
-          } else if (min_needed > 0) {
-            ailego::BlockEvictionQueue::get_instance().reclaim_for_allocation(
-                min_needed);
-            // Even with no active decode batch, growing the builder needs at
-            // least its existing data plus this row.
-            *retryable =
-                ailego::MemoryLimitPool::get_instance().available() >=
-                min_needed;
+          } else if (failed_bytes > 0) {
+            auto &budget = ailego::MemoryLimitPool::get_instance();
+            if (budget.capacity() > 0) {
+              ailego::BlockEvictionQueue::get_instance().reclaim_for_allocation(
+                  failed_bytes);
+              // Even with no active decode batch, the output builder still
+              // needs at least `failed_bytes` for this exact growth step.
+              *retryable = budget.available() >= failed_bytes;
+            } else if (failed_bytes == std::numeric_limits<size_t>::max()) {
+              *retryable = false;
+            }
           }
         } else {
           *retryable = false;

@@ -209,7 +209,8 @@ class SegmentImpl : public Segment,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *vector_indexers,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *quant_vector_indexers) override;
+          *quant_vector_indexers,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) override;
 
   Status create_vector_index(
       const std::string &column, const IndexParams::Ptr &index_params,
@@ -217,7 +218,8 @@ class SegmentImpl : public Segment,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
           *vector_indexers,
       std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-          *quant_vector_indexers) override;
+          *quant_vector_indexers,
+      UnpublishedArtifactGuard *unpublished_artifacts = nullptr) override;
 
   Status drop_vector_index(
       const std::string &column, SegmentMeta::Ptr *new_segment_meta,
@@ -1877,23 +1879,45 @@ Status SegmentImpl::create_all_vector_indexes(
     int concurrency, SegmentMeta::Ptr *segment_meta,
     std::unordered_map<std::string, VectorColumnIndexer::Ptr> *vector_indexers,
     std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-        *quant_vector_indexers) {
+        *quant_vector_indexers,
+    UnpublishedArtifactGuard *unpublished_artifacts) {
   const auto &vector_fields = collection_schema_->vector_fields();
 
   auto new_segment_meta = std::make_shared<SegmentMeta>(*segment_meta_);
   new_segment_meta->remove_writing_forward_block();
 
+  // Declared before built indexer maps so handles close before cleanup on
+  // failure across multi-column builds.
+  UnpublishedArtifactGuard local_artifacts;
+  std::unordered_map<std::string, VectorColumnIndexer::Ptr>
+      built_vector_indexers;
+  std::unordered_map<std::string, VectorColumnIndexer::Ptr>
+      built_quant_vector_indexers;
+
   std::set<std::string> vector_field_names;
   for (const auto &field : vector_fields) {
     auto s = create_vector_index(field->name(), field->index_params(),
                                  concurrency, &new_segment_meta,
-                                 vector_indexers, quant_vector_indexers);
+                                 &built_vector_indexers,
+                                 &built_quant_vector_indexers,
+                                 &local_artifacts);
     CHECK_RETURN_STATUS(s);
     vector_field_names.insert(field->name());
   }
 
+  for (auto &entry : built_vector_indexers) {
+    vector_indexers->insert(std::move(entry));
+  }
+  for (auto &entry : built_quant_vector_indexers) {
+    quant_vector_indexers->insert(std::move(entry));
+  }
   new_segment_meta->set_indexed_vector_fields(vector_field_names);
   *segment_meta = new_segment_meta;
+  if (unpublished_artifacts) {
+    unpublished_artifacts->adopt(std::move(local_artifacts));
+  } else {
+    local_artifacts.disarm();
+  }
 
   return Status::OK();
 }
@@ -1931,7 +1955,8 @@ Status SegmentImpl::create_vector_index(
     int concurrency, SegmentMeta::Ptr *segment_meta,
     std::unordered_map<std::string, VectorColumnIndexer::Ptr> *vector_indexers,
     std::unordered_map<std::string, VectorColumnIndexer::Ptr>
-        *quant_vector_indexers) {
+        *quant_vector_indexers,
+    UnpublishedArtifactGuard *unpublished_artifacts) {
   auto field = collection_schema_->get_vector_field(column);
   SegmentMeta::Ptr new_segment_meta;
   if (*segment_meta == nullptr) {
@@ -1948,6 +1973,11 @@ Status SegmentImpl::create_vector_index(
     return Status::OK();
   }
   new_segment_meta->add_indexed_vector_field(column);
+
+  // Declared before newly opened indexers so handles close before cleanup.
+  UnpublishedArtifactGuard local_artifacts;
+  VectorColumnIndexer::Ptr new_vector_indexer;
+  VectorColumnIndexer::Ptr new_quant_indexer;
 
   auto vector_index_params =
       std::dynamic_pointer_cast<VectorIndexParams>(index_params);
@@ -1967,6 +1997,7 @@ Status SegmentImpl::create_vector_index(
           index_file_path.c_str());
       FileHelper::RemoveFile(index_file_path);
     }
+    local_artifacts.add_file(index_file_path);
     auto vector_indexer =
         merge_vector_indexer(index_file_path, *field_with_new_index_params,
                              vector_indexers_[column], concurrency);
@@ -1974,7 +2005,7 @@ Status SegmentImpl::create_vector_index(
       return vector_indexer.error();
     }
 
-    vector_indexers->insert({column, vector_indexer.value()});
+    new_vector_indexer = std::move(vector_indexer.value());
 
     new_segment_meta->remove_vector_persisted_block(column);
     BlockMeta block;
@@ -2033,6 +2064,7 @@ Status SegmentImpl::create_vector_index(
             index_file_path.c_str());
         FileHelper::RemoveFile(index_file_path);
       }
+      local_artifacts.add_file(index_file_path);
       auto vector_indexer =
           merge_vector_indexer(index_file_path, *field_with_flat,
                                vector_indexers_[column], concurrency);
@@ -2040,7 +2072,7 @@ Status SegmentImpl::create_vector_index(
         return vector_indexer.error();
       }
 
-      vector_indexers->insert({column, vector_indexer.value()});
+      new_vector_indexer = std::move(vector_indexer.value());
 
       new_segment_meta->remove_vector_persisted_block(column, false);
       BlockMeta block;
@@ -2052,7 +2084,7 @@ Status SegmentImpl::create_vector_index(
       block.set_doc_count(meta()->doc_count());
       new_segment_meta->add_persisted_block(block);
       if (vector_index_params->type() == IndexType::HNSW_RABITQ) {
-        raw_vector_provider = vector_indexer.value()->create_index_provider();
+        raw_vector_provider = new_vector_indexer->create_index_provider();
       }
     } else if (vector_index_params->type() == IndexType::HNSW_RABITQ) {
       raw_vector_provider =
@@ -2083,6 +2115,7 @@ Status SegmentImpl::create_vector_index(
           index_file_path.c_str());
       FileHelper::RemoveFile(index_file_path);
     }
+    local_artifacts.add_file(index_file_path);
     // Reuse insert-time quantized payloads when the quantizer operates on each
     // record independently. This keeps graph construction independent of the
     // configured raw Flat precision. Quantizers requiring full-dataset
@@ -2116,7 +2149,7 @@ Status SegmentImpl::create_vector_index(
       return vector_indexer.error();
     }
 
-    quant_vector_indexers->insert({column, vector_indexer.value()});
+    new_quant_indexer = std::move(vector_indexer.value());
 
     new_segment_meta->remove_vector_persisted_block(column, true);
     BlockMeta block;
@@ -2129,6 +2162,18 @@ Status SegmentImpl::create_vector_index(
     new_segment_meta->add_persisted_block(block);
 
     *segment_meta = new_segment_meta;
+  }
+
+  if (new_vector_indexer) {
+    vector_indexers->insert({column, std::move(new_vector_indexer)});
+  }
+  if (new_quant_indexer) {
+    quant_vector_indexers->insert({column, std::move(new_quant_indexer)});
+  }
+  if (unpublished_artifacts) {
+    unpublished_artifacts->adopt(std::move(local_artifacts));
+  } else {
+    local_artifacts.disarm();
   }
 
   return Status::OK();
