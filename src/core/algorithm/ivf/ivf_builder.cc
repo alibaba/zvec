@@ -583,6 +583,38 @@ int IVFBuilder::build(IndexThreads::Pointer threads,
   return 0;
 }
 
+static constexpr size_t kMaxClusterLevels = 2;
+
+// Only follow parameter blocks that can be passed to a cluster. Leave the
+// training copy and unrelated builder options intact.
+static void StripClusterWorkspace(ailego::Params &parent,
+                                  const std::string &key) {
+  auto *value = parent.mutable_hypercube()->get(key);
+  if (!value || !value->compatible<ailego::Params>()) return;
+  auto &params = value->cast<ailego::Params>();
+  params.erase(CLUSTER_TRAINING_STORAGE_PATH);
+  params.erase(CLUSTER_BUDGET_WORKSPACE);
+  StripClusterWorkspace(params, STRATIFIED_CLUSTER_FIRST_PARAMS);
+  StripClusterWorkspace(params, STRATIFIED_CLUSTER_SECOND_PARAMS);
+}
+
+static void StripBuilderWorkspace(ailego::Params &params) {
+  // Both supported levels may be configured even for a single-level build.
+  for (size_t i = 1; i <= kMaxClusterLevels; ++i) {
+    StripClusterWorkspace(
+        params,
+        PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + std::to_string(i));
+  }
+  if (params.get_as_string(PARAM_IVF_BUILDER_OPTIMIZER_CLASS) != "IVFBuilder") {
+    return;
+  }
+  auto *optimizer =
+      params.mutable_hypercube()->get(PARAM_IVF_BUILDER_OPTIMIZER_PARAMS);
+  if (optimizer && optimizer->compatible<ailego::Params>()) {
+    StripBuilderWorkspace(optimizer->cast<ailego::Params>());
+  }
+}
+
 int IVFBuilder::dump(const IndexDumper::Pointer &dumper) {
   LOG_INFO("Begin IVFBuilder::dump");
 
@@ -604,9 +636,11 @@ int IVFBuilder::dump(const IndexDumper::Pointer &dumper) {
   ailego::Params params;
   params.set(PARAM_IVF_SEARCHER_SCAN_RATIO, scan_ratio);
   meta_.set_searcher("IVFSearcher", 0, std::move(params));
-  // Copy params_ so retrying dump() after a publish failure preserves the
-  // serialized builder parameters.
-  meta_.set_builder("IVFBuilder", 0, params_);
+  // Keep live options for nested IVF training and retries. Only the copy
+  // published with the index should lose build-local workspace settings.
+  auto saved_params = params_;
+  StripBuilderWorkspace(saved_params);
+  meta_.set_builder("IVFBuilder", 0, std::move(saved_params));
 
   ret = IndexHelper::SerializeToDumper(meta_, dumper.get());
   if (ret != 0) {
@@ -672,8 +706,6 @@ int IVFBuilder::check_and_update_major_order(IndexMeta &meta) {
   return 0;
 }
 
-static constexpr size_t kMaxClusterLevels = 2;
-
 int IVFBuilder::parse_centroids_num(const ailego::Params &params) {
   std::string centroids_num =
       params.get_as_string(PARAM_IVF_BUILDER_CENTROID_COUNT);
@@ -703,19 +735,6 @@ int IVFBuilder::parse_centroids_num(const ailego::Params &params) {
   return 0;
 }
 
-// Only follow parameter blocks that can be passed to a cluster. Leave the
-// training copy and unrelated builder options intact.
-static void StripClusterWorkspace(ailego::Params &parent,
-                                  const std::string &key) {
-  auto *value = parent.mutable_hypercube()->get(key);
-  if (!value || !value->compatible<ailego::Params>()) return;
-  auto &params = value->cast<ailego::Params>();
-  params.erase(CLUSTER_TRAINING_STORAGE_PATH);
-  params.erase(CLUSTER_BUDGET_WORKSPACE);
-  StripClusterWorkspace(params, STRATIFIED_CLUSTER_FIRST_PARAMS);
-  StripClusterWorkspace(params, STRATIFIED_CLUSTER_SECOND_PARAMS);
-}
-
 int IVFBuilder::parse_clustering_params(const ailego::Params &params) {
   params.get(PARAM_IVF_BUILDER_CLUSTER_AUTO_TUNING, &cluster_auto_tuning_);
 
@@ -728,15 +747,11 @@ int IVFBuilder::parse_clustering_params(const ailego::Params &params) {
                          : "OptKmeansCluster";
     LOG_INFO("Using [%s] as default cluster class", cluster_class_.c_str());
   }
-  // Both supported levels may be configured even for a single-level build.
-  for (size_t i = 1; i <= kMaxClusterLevels; ++i) {
+  for (size_t i = 1; i <= centroid_num_vec_.size(); ++i) {
     const std::string level_params_key =
         PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + std::to_string(i);
-    if (i <= centroid_num_vec_.size()) {
-      auto &level = cluster_params_.emplace_back();
-      params.get(level_params_key, &level);
-    }
-    StripClusterWorkspace(params_, level_params_key);
+    auto &level = cluster_params_.emplace_back();
+    params.get(level_params_key, &level);
   }
 
   return 0;
