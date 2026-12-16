@@ -54,8 +54,7 @@
 - **Dense + Sparse Vectors**: Support dense and sparse embeddings, multi-vector queries, and a rich selection of [vector index types](https://zvec.org/en/docs/db/concepts/vector-index/#vector-index-types) that scale from memory to disk.
 - **Full-Text Search (FTS)**: Native keyword-based full-text search — query string fields with natural-language or structured expressions.
 - **Hybrid Search**: Fuse vector similarity, full-text search, and structured filters in a single query for precise results.
-- **Durable Storage**: Zvec syncs pending WAL records in the background every second by default. Set `CollectionOption(wal_sync_interval_ms=250)` for a 250 ms interval, or use `0` to disable periodic sync. Call `collection.sync_wal()` to sync the active WAL file immediately. On POSIX systems, the first sync with pending records after opening a WAL for writing also syncs its parent directory. A power failure can lose writes that are still waiting for sync.
-  - If a WAL sync fails, further writes and syncs on that handle fail. Calling `close()` or `destroy()` reports the error and preserves the WAL. Close the collection if still open, fix the storage issue, then reopen it in read-write mode to replay the WAL. Only remove the collection directory manually if all handles are closed and you intend to discard all data.
+- **Durable Storage**: Zvec uses a write-ahead log (WAL) for crash recovery and syncs it to disk periodically or on demand.
 - **Concurrent Access**: Multiple processes can read the same collection simultaneously; writes are single-process exclusive.
 - **Runs Anywhere**: As an in-process library, Zvec runs wherever your code runs — notebooks, servers, CLI tools, or even edge devices.
 
