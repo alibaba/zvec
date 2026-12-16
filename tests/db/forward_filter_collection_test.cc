@@ -36,6 +36,7 @@
 #include "db/index/common/id_map.h"
 #include "db/index/common/version_manager.h"
 #include "db/index/segment/segment.h"
+#include "db/index/segment/segment_helper.h"
 #include "db/index/storage/parquet_memory_pool.h"
 #include "db/index/storage/wal/wal_file.h"
 
@@ -3265,7 +3266,9 @@ TEST_P(ParquetReadBudgetTest, UnpublishedSnapshotArtifactDoesNotBlockReopenDdl) 
   FileHelper::RemoveDirectory(near_max_dir);
 
   // Boundary 2: UINT32_MAX on disk. Open still succeeds so committed data stays
-  // readable, and the very first block ID allocation fails cleanly.
+  // readable, and both add_column and create_index fail cleanly with
+  // INTERNAL_ERROR (never throwing std::overflow_error), leave committed data
+  // and manifest intact, and allow subsequent reopen.
   const std::string max_dir = seg0_dir + "/scalar.index.4294967295.rocksdb";
   ASSERT_TRUE(FileHelper::CreateDirectory(max_dir));
   {
@@ -3275,14 +3278,139 @@ TEST_P(ParquetReadBudgetTest, UnpublishedSnapshotArtifactDoesNotBlockReopenDdl) 
     auto rows = collection_->fetch({"pk_0", "pk_31"});
     ASSERT_TRUE(rows.has_value()) << rows.error().message();
     EXPECT_EQ(rows->at("pk_0")->get<int32_t>("value"), 0);
-    auto fail_field =
-        std::make_shared<FieldSchema>("at_max_col", DataType::INT32, true);
-    auto s = collection_->add_column(fail_field, "value", {1});
-    EXPECT_EQ(s.code(), StatusCode::INTERNAL_ERROR) << s.message();
+
+    Status add_status;
+    EXPECT_NO_THROW({
+      auto fail_field =
+          std::make_shared<FieldSchema>("at_max_col", DataType::INT32, true);
+      add_status = collection_->add_column(fail_field, "value", {1});
+    });
+    EXPECT_EQ(add_status.code(), StatusCode::INTERNAL_ERROR)
+        << add_status.message();
+
+    // Rebuilding/creating a scalar index on an existing column must also return
+    // INTERNAL_ERROR instead of throwing std::overflow_error.
+    Status idx_status;
+    EXPECT_NO_THROW({
+      idx_status = collection_->create_index(
+          "value", std::make_shared<InvertIndexParams>(false));
+    });
+    EXPECT_EQ(idx_status.code(), StatusCode::INTERNAL_ERROR)
+        << idx_status.message();
+
+    // Original data must remain readable and manifest unchanged across reopen.
+    auto rows_after = collection_->fetch({"pk_0", "pk_31"});
+    ASSERT_TRUE(rows_after.has_value()) << rows_after.error().message();
+    EXPECT_EQ(rows_after->at("pk_0")->get<int32_t>("value"), 0);
+    EXPECT_EQ(rows_after->at("pk_31")->get<int32_t>("value"), 31);
+    ASSERT_TRUE(collection_->close().ok());
+    collection_.reset();
+
+    auto reopened = Collection::Open(path_, CollectionOptions{false, false});
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().message();
+    collection_ = reopened.value();
+    auto rows_reopened = collection_->fetch({"pk_0", "pk_31"});
+    ASSERT_TRUE(rows_reopened.has_value()) << rows_reopened.error().message();
+    EXPECT_EQ(rows_reopened->at("pk_0")->get<int32_t>("value"), 0);
+    EXPECT_EQ(rows_reopened->at("pk_31")->get<int32_t>("value"), 31);
     ASSERT_TRUE(collection_->close().ok());
     collection_.reset();
   }
   FileHelper::RemoveDirectory(max_dir);
+}
+
+TEST_P(ParquetReadBudgetTest,
+       DirectoryScanMidIterationFailureDoesNotPublishPartialMaxId) {
+  // Mirrors C++ std::filesystem::directory_iterator::increment(ec) semantics:
+  // when increment(ec) fails mid-traversal, `ec` is set AND the iterator
+  // becomes equal to `end` so any in-loop `if (ec)` check would be skipped.
+  struct FakeEntry {
+    std::filesystem::path p;
+    const std::filesystem::path &path() const {
+      return p;
+    }
+  };
+  class FailingDirectoryIterator {
+   public:
+    FailingDirectoryIterator() = default;
+    FailingDirectoryIterator(std::vector<FakeEntry> entries,
+                             size_t fail_on_step)
+        : entries_(std::move(entries)), fail_on_step_(fail_on_step) {}
+
+    bool operator!=(const FailingDirectoryIterator &other) const {
+      return is_end() != other.is_end() ||
+             (!is_end() && index_ != other.index_);
+    }
+    const FakeEntry *operator->() const {
+      return &entries_[index_];
+    }
+    FailingDirectoryIterator &increment(std::error_code &ec) {
+      ++index_;
+      if (index_ == fail_on_step_) {
+        ec = std::make_error_code(std::errc::io_error);
+        // C++ standard requires turning the iterator into the end iterator.
+        index_ = entries_.size();
+      } else {
+        ec.clear();
+      }
+      return *this;
+    }
+
+   private:
+    bool is_end() const {
+      return index_ >= entries_.size();
+    }
+    std::vector<FakeEntry> entries_;
+    size_t index_{0};
+    size_t fail_on_step_{std::numeric_limits<size_t>::max()};
+  };
+
+  // 1. Mid-iteration I/O error before reaching the highest block ID (99):
+  // must return INTERNAL_ERROR and leave max_block_id untouched.
+  {
+    std::vector<FakeEntry> entries{
+        {ailego::FileHelper::PathFromUtf8("中文目录/scalar.index.3.rocksdb")},
+        {ailego::FileHelper::PathFromUtf8("中文目录/scalar.index.99.rocksdb")},
+    };
+    FailingDirectoryIterator it(entries, /*fail_on_step=*/1);
+    FailingDirectoryIterator end;
+    std::error_code ec;
+    BlockID max_id = 1;
+    auto s = segment_detail::ScanMaxZvecBlockIdFromIterator(it, end, ec,
+                                                            &max_id);
+    EXPECT_EQ(s.code(), StatusCode::INTERNAL_ERROR) << s.message();
+    EXPECT_EQ(max_id, 1u);
+  }
+
+  // 2. Initial directory-open error must return INTERNAL_ERROR and preserve
+  // max_block_id.
+  {
+    FailingDirectoryIterator end;
+    std::error_code ec = std::make_error_code(std::errc::permission_denied);
+    BlockID max_id = 5;
+    auto s = segment_detail::ScanMaxZvecBlockIdFromIterator(end, end, ec,
+                                                            &max_id);
+    EXPECT_EQ(s.code(), StatusCode::INTERNAL_ERROR) << s.message();
+    EXPECT_EQ(max_id, 5u);
+  }
+
+  // 3. Full traversal over UTF-8 non-ASCII paths succeeds and advances max_id.
+  {
+    std::vector<FakeEntry> entries{
+        {ailego::FileHelper::PathFromUtf8("中文目录/scalar.3.parquet")},
+        {ailego::FileHelper::PathFromUtf8("中文目录/scalar.index.42.rocksdb")},
+        {ailego::FileHelper::PathFromUtf8("中文目录/ignore_me.txt")},
+    };
+    FailingDirectoryIterator it(entries,
+                                /*fail_on_step=*/std::numeric_limits<size_t>::max());
+    FailingDirectoryIterator end;
+    std::error_code ec;
+    BlockID max_id = 1;
+    auto s = segment_detail::ScanMaxZvecBlockIdFromIterator(it, end, ec,
+                                                            &max_id);
+    ASSERT_TRUE(s.ok()) << s.message();
+    EXPECT_EQ(max_id, 42u);
+  }
 }
 
 TEST_P(ParquetReadBudgetTest, SingleRowNineFilesScanReleasesFooterPinAtFinalBatch) {

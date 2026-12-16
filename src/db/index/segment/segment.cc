@@ -366,11 +366,13 @@ class SegmentImpl : public Segment,
   Status apply_add_column_mmap(
       const FieldSchema::Ptr &column_schema,
       const std::shared_ptr<arrow::ChunkedArray> &new_column,
-      const std::vector<BlockMeta> &new_blocks);
+      const std::vector<BlockMeta> &new_blocks,
+      std::optional<BlockID> preallocated_invert_id = std::nullopt);
   Status apply_alter_column_mmap(
       const std::string &column_name, const FieldSchema::Ptr &new_column_schema,
       const std::shared_ptr<arrow::ChunkedArray> &new_column,
-      const std::vector<BlockMeta> &new_blocks);
+      const std::vector<BlockMeta> &new_blocks,
+      std::optional<BlockID> preallocated_invert_id = std::nullopt);
 
   void fresh_persist_block_offset();
   void calculate_block_offsets();
@@ -415,8 +417,8 @@ class SegmentImpl : public Segment,
 
   Result<uint64_t> get_global_doc_id(uint32_t segment_doc_id) const;
 
-  BlockID allocate_block_id();
   Result<BlockID> try_allocate_block_id();
+  Result<BlockID> try_allocate_block_ids(size_t count);
 
   bool validate(const std::vector<std::string> &columns) const;
 
@@ -687,82 +689,17 @@ Status SegmentImpl::Open(const SegmentOptions &options) {
   // because persisted segments are opened with read_only_=true even when the
   // owning Collection is writable and will later execute DDL on them.
   {
-    auto parse_u32 = [](std::string_view digits, BlockID *out) -> bool {
-      if (digits.empty()) return false;
-      uint64_t val = 0;
-      for (char ch : digits) {
-        if (ch < '0' || ch > '9') return false;
-        val = val * 10 + static_cast<uint64_t>(ch - '0');
-        if (val > std::numeric_limits<BlockID>::max()) return false;
-      }
-      *out = static_cast<BlockID>(val);
-      return true;
-    };
-    auto starts_with = [](std::string_view s, std::string_view prefix) {
-      return s.size() >= prefix.size() &&
-             s.substr(0, prefix.size()) == prefix;
-    };
-    auto ends_with = [](std::string_view s, std::string_view suffix) {
-      return s.size() >= suffix.size() &&
-             s.substr(s.size() - suffix.size()) == suffix;
-    };
-    auto parse_zvec_block_id = [&](std::string_view name,
-                                   BlockID *out) -> bool {
-      if (ends_with(name, ".wal")) {
-        return parse_u32(name.substr(0, name.size() - 4), out);
-      }
-      if (starts_with(name, "scalar.index.") && ends_with(name, ".rocksdb")) {
-        return parse_u32(name.substr(13, name.size() - 13 - 8), out);
-      }
-      if (starts_with(name, "scalar.") && ends_with(name, ".ipc")) {
-        return parse_u32(name.substr(7, name.size() - 7 - 4), out);
-      }
-      if (starts_with(name, "scalar.") && ends_with(name, ".parquet")) {
-        return parse_u32(name.substr(7, name.size() - 7 - 8), out);
-      }
-      if (starts_with(name, "fts.") && ends_with(name, ".rocksdb")) {
-        return parse_u32(name.substr(4, name.size() - 4 - 8), out);
-      }
-      if (ends_with(name, ".proxima")) {
-        const std::string_view stem = name.substr(0, name.size() - 8);
-        const size_t qpos = stem.rfind(".qindex.");
-        const size_t ipos = stem.rfind(".index.");
-        size_t id_start = std::string_view::npos;
-        if (qpos != std::string_view::npos && qpos > 0 &&
-            (ipos == std::string_view::npos || qpos > ipos)) {
-          id_start = qpos + 8;
-        } else if (ipos != std::string_view::npos && ipos > 0) {
-          id_start = ipos + 7;
-        }
-        if (id_start != std::string_view::npos && id_start < stem.size()) {
-          return parse_u32(stem.substr(id_start), out);
-        }
-      }
-      return false;
-    };
-
     const std::string seg_dir = FileHelper::MakeSegmentPath(path_, id());
     if (FileHelper::DirectoryExists(seg_dir)) {
       std::error_code ec;
-      std::filesystem::directory_iterator it(seg_dir, ec);
-      if (ec) {
-        LOG_ERROR("Failed to enumerate segment directory %s: %s",
-                  seg_dir.c_str(), ec.message().c_str());
-        return Status::InternalError("Failed to enumerate segment directory: ",
-                                     ec.message());
-      }
-      for (std::filesystem::directory_iterator end; it != end;
-           it.increment(ec)) {
-        if (ec) {
-          LOG_ERROR("Failed to iterate segment directory %s: %s",
-                    seg_dir.c_str(), ec.message().c_str());
-          return Status::InternalError("Failed to iterate segment directory: ",
-                                       ec.message());
-        }
-        BlockID disk_id = 0;
-        if (parse_zvec_block_id(it->path().filename().string(), &disk_id)) {
-          max_block_id = std::max(max_block_id, disk_id);
-        }
+      std::filesystem::directory_iterator it(
+          ailego::FileHelper::PathFromUtf8(seg_dir), ec);
+      auto scan_status = segment_detail::ScanMaxZvecBlockIdFromIterator(
+          it, std::filesystem::directory_iterator{}, ec, &max_block_id);
+      if (!scan_status.ok()) {
+        LOG_ERROR("Segment %u directory scan failed (%s): %s", id(),
+                  seg_dir.c_str(), scan_status.message().c_str());
+        return scan_status;
       }
     }
   }
@@ -800,7 +737,11 @@ Status SegmentImpl::create(const SegmentOptions &options, uint64_t min_doc_id) {
       std::make_shared<SegmentIndexFilter>(delete_store_, shared_from_this());
 
   // init memory forward block
-  auto block_id = allocate_block_id();
+  auto block_id_res = try_allocate_block_id();
+  if (!block_id_res.has_value()) {
+    return block_id_res.error();
+  }
+  const BlockID block_id = block_id_res.value();
   std::vector<std::string> columns{GLOBAL_DOC_ID, USER_ID};
   std::vector<std::string> schema_forward_fields =
       collection_schema_->forward_field_names();
@@ -2339,7 +2280,11 @@ Status SegmentImpl::create_vector_index(
       std::dynamic_pointer_cast<VectorIndexParams>(index_params);
 
   if (vector_index_params->quantize_type() == QuantizeType::UNDEFINED) {
-    auto block_id = allocate_block_id();
+    auto block_id_res = try_allocate_block_id();
+    if (!block_id_res.has_value()) {
+      return block_id_res.error();
+    }
+    const BlockID block_id = block_id_res.value();
 
     auto field_with_new_index_params = std::make_shared<FieldSchema>(*field);
     field_with_new_index_params->set_index_params(index_params);
@@ -2399,11 +2344,19 @@ Status SegmentImpl::create_vector_index(
             ? current_flat_params->storage_data_type()
             : field->data_type();
 
-    if (!(vector_index_params->metric_type() ==
+    const bool need_flat_rebuild =
+        !(vector_index_params->metric_type() ==
               original_index_params->metric_type() &&
           vector_indexers_[column].size() == 1 &&
-          current_flat_data_type == desired_flat_data_type)) {
-      BlockID block_id = allocate_block_id();
+          current_flat_data_type == desired_flat_data_type);
+    auto base_id_res = try_allocate_block_ids(need_flat_rebuild ? 2 : 1);
+    if (!base_id_res.has_value()) {
+      return base_id_res.error();
+    }
+    BlockID next_vec_block_id = base_id_res.value();
+
+    if (need_flat_rebuild) {
+      const BlockID block_id = next_vec_block_id++;
 
       auto field_with_flat = std::make_shared<FieldSchema>(*field);
       field_with_flat->set_index_params(MakeDefaultVectorIndexParams(
@@ -2461,7 +2414,7 @@ Status SegmentImpl::create_vector_index(
       CHECK_RETURN_STATUS(s);
     }
 
-    auto quant_block_id = allocate_block_id();
+    const BlockID quant_block_id = next_vec_block_id++;
     std::string index_file_path = FileHelper::MakeQuantizeVectorIndexPath(
         path_, column, segment_meta_->id(), quant_block_id);
     if (FileHelper::FileExists(index_file_path)) {
@@ -2549,7 +2502,11 @@ Status SegmentImpl::drop_vector_index(
     return Status::OK();
   }
 
-  auto block_id = allocate_block_id();
+  auto block_id_res = try_allocate_block_id();
+  if (!block_id_res.has_value()) {
+    return block_id_res.error();
+  }
+  const BlockID block_id = block_id_res.value();
 
   auto field_with_default_index = std::make_shared<FieldSchema>(*field);
   field_with_default_index->set_index_params(DefaultVectorIndexParams);
@@ -2711,7 +2668,11 @@ Status SegmentImpl::create_scalar_index(
 
   // create scalar indexer
   // clone original indexer
-  auto block_id = allocate_block_id();
+  auto block_id_res = try_allocate_block_id();
+  if (!block_id_res.has_value()) {
+    return block_id_res.error();
+  }
+  const BlockID block_id = block_id_res.value();
   std::string new_invert_index_path =
       FileHelper::MakeInvertIndexPath(path_, id(), block_id);
 
@@ -2858,7 +2819,11 @@ Status SegmentImpl::drop_scalar_index(const std::vector<std::string> &columns,
   }
 
   // clone original indexer
-  auto block_id = allocate_block_id();
+  auto block_id_res = try_allocate_block_id();
+  if (!block_id_res.has_value()) {
+    return block_id_res.error();
+  }
+  const BlockID block_id = block_id_res.value();
   std::string new_invert_index_path =
       FileHelper::MakeInvertIndexPath(path_, id(), block_id);
   auto s = invert_indexers_->create_snapshot(new_invert_index_path);
@@ -3065,6 +3030,20 @@ Status SegmentImpl::flush_unsafe() {
     CHECK_RETURN_STATUS(s);
   }
 
+  // Pre-allocate the next writing block ID before flushing the delete store or
+  // mutating segment_meta_ so block ID exhaustion cannot leave partial state.
+  // Failed writes can consume IDs too. Start replay at the same ID the
+  // writer will use for the first row after this checkpoint.
+  const auto next_doc_id = doc_id_allocator_.load();
+  std::optional<BlockID> next_writing_block_id;
+  if (next_doc_id != block.min_doc_id_) {
+    auto block_id_res = try_allocate_block_id();
+    if (!block_id_res.has_value()) {
+      return block_id_res.error();
+    }
+    next_writing_block_id = block_id_res.value();
+  }
+
   uint32_t delete_snapshot_path_suffix = UINT32_MAX;
   uint32_t delete_snapshot_path_suffix_current = UINT32_MAX;
   if (delete_store_) {
@@ -3086,13 +3065,10 @@ Status SegmentImpl::flush_unsafe() {
     CHECK_RETURN_STATUS(s);
   }
 
-  // Failed writes can consume IDs too. Start replay at the same ID the
-  // writer will use for the first row after this checkpoint.
-  const auto next_doc_id = doc_id_allocator_.load();
-  if (next_doc_id != block.min_doc_id_) {
-    const auto block_id = allocate_block_id();
+  if (next_writing_block_id.has_value()) {
     segment_meta_->set_writing_forward_block(
-        {block_id, BlockType::SCALAR, next_doc_id, 0, 0, block.columns_});
+        {*next_writing_block_id, BlockType::SCALAR, next_doc_id, 0, 0,
+         block.columns_});
   }
 
   // update version and flush
@@ -4923,17 +4899,39 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
     new_column = result_table->column(0);
   }
 
+  // Pre-allocate all required block IDs atomically before writing any forward
+  // files so block ID exhaustion cannot leave partial on-disk artifacts.
+  const bool need_mmap_invert_id = options_.enable_mmap_ &&
+                                   column_schema->has_invert_index() &&
+                                   !invert_indexers_;
+  const size_t total_needed_ids =
+      filter_column_blocks.size() + (need_mmap_invert_id ? 1 : 0);
+  BlockID next_prealloc_id = 0;
+  size_t remaining_forward_ids = filter_column_blocks.size();
+  std::optional<BlockID> preallocated_invert_id;
+  if (total_needed_ids > 0) {
+    auto base_id_res = try_allocate_block_ids(total_needed_ids);
+    if (!base_id_res.has_value()) {
+      return base_id_res.error();
+    }
+    next_prealloc_id = base_id_res.value();
+    if (need_mmap_invert_id) {
+      preallocated_invert_id =
+          next_prealloc_id + static_cast<BlockID>(filter_column_blocks.size());
+    }
+  }
+
   std::vector<BlockMeta> new_blocks;
   auto pending = std::make_shared<PendingColumn>();
   status = WriteColumnInBlocks(
       column_schema->name(), new_column, filter_column_blocks, path_,
       segment_meta_->id(),
-      [this]() -> arrow::Result<BlockID> {
-        auto id_res = try_allocate_block_id();
-        if (!id_res.has_value()) {
-          return arrow::Status::CapacityError(id_res.error().message());
+      [&]() -> arrow::Result<BlockID> {
+        if (remaining_forward_ids == 0) {
+          return arrow::Status::CapacityError("Segment block ID exhausted");
         }
-        return id_res.value();
+        --remaining_forward_ids;
+        return next_prealloc_id++;
       },
       !options_.enable_mmap_, &new_blocks);
   if (!options_.enable_mmap_) {
@@ -4947,7 +4945,8 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
   }
 
   if (options_.enable_mmap_) {
-    auto s = apply_add_column_mmap(column_schema, new_column, new_blocks);
+    auto s = apply_add_column_mmap(column_schema, new_column, new_blocks,
+                                   preallocated_invert_id);
     CHECK_RETURN_STATUS(s);
     if (prepared) {
       prepared->meta = segment_meta_;
@@ -4976,7 +4975,8 @@ Status SegmentImpl::add_column(FieldSchema::Ptr column_schema,
 Status SegmentImpl::apply_add_column_mmap(
     const FieldSchema::Ptr &column_schema,
     const std::shared_ptr<arrow::ChunkedArray> &new_column,
-    const std::vector<BlockMeta> &new_blocks) {
+    const std::vector<BlockMeta> &new_blocks,
+    std::optional<BlockID> preallocated_invert_id) {
   // create persist scalar indexer
   if (column_schema->has_invert_index()) {
     if (invert_indexers_) {
@@ -4995,7 +4995,16 @@ Status SegmentImpl::apply_add_column_mmap(
         }
       }
     } else {
-      auto new_block_id = allocate_block_id();
+      BlockID new_block_id = 0;
+      if (preallocated_invert_id.has_value()) {
+        new_block_id = *preallocated_invert_id;
+      } else {
+        auto id_res = try_allocate_block_id();
+        if (!id_res.has_value()) {
+          return id_res.error();
+        }
+        new_block_id = id_res.value();
+      }
       std::string new_invert_index_path =
           FileHelper::MakeInvertIndexPath(path_, id(), new_block_id);
 
@@ -5115,17 +5124,39 @@ Status SegmentImpl::alter_column(const std::string &column_name,
   }
   auto new_column = result_table->column(0);
 
+  // Pre-allocate all required block IDs atomically before writing any forward
+  // files so block ID exhaustion cannot leave partial on-disk artifacts.
+  const bool need_mmap_invert_id = options_.enable_mmap_ &&
+                                   new_column_schema->has_invert_index() &&
+                                   !invert_indexers_;
+  const size_t total_needed_ids =
+      filter_column_blocks.size() + (need_mmap_invert_id ? 1 : 0);
+  BlockID next_prealloc_id = 0;
+  size_t remaining_forward_ids = filter_column_blocks.size();
+  std::optional<BlockID> preallocated_invert_id;
+  if (total_needed_ids > 0) {
+    auto base_id_res = try_allocate_block_ids(total_needed_ids);
+    if (!base_id_res.has_value()) {
+      return base_id_res.error();
+    }
+    next_prealloc_id = base_id_res.value();
+    if (need_mmap_invert_id) {
+      preallocated_invert_id =
+          next_prealloc_id + static_cast<BlockID>(filter_column_blocks.size());
+    }
+  }
+
   std::vector<BlockMeta> new_blocks;
   auto pending = std::make_shared<PendingColumn>();
   auto status = WriteColumnInBlocks(
       new_column_name, new_column, filter_column_blocks, path_,
       segment_meta_->id(),
-      [this]() -> arrow::Result<BlockID> {
-        auto id_res = try_allocate_block_id();
-        if (!id_res.has_value()) {
-          return arrow::Status::CapacityError(id_res.error().message());
+      [&]() -> arrow::Result<BlockID> {
+        if (remaining_forward_ids == 0) {
+          return arrow::Status::CapacityError("Segment block ID exhausted");
         }
-        return id_res.value();
+        --remaining_forward_ids;
+        return next_prealloc_id++;
       },
       !options_.enable_mmap_, &new_blocks);
   if (!options_.enable_mmap_) {
@@ -5140,7 +5171,7 @@ Status SegmentImpl::alter_column(const std::string &column_name,
 
   if (options_.enable_mmap_) {
     auto s = apply_alter_column_mmap(column_name, new_column_schema, new_column,
-                                     new_blocks);
+                                     new_blocks, preallocated_invert_id);
     CHECK_RETURN_STATUS(s);
     if (prepared) {
       prepared->meta = segment_meta_;
@@ -5170,7 +5201,8 @@ Status SegmentImpl::alter_column(const std::string &column_name,
 Status SegmentImpl::apply_alter_column_mmap(
     const std::string &column_name, const FieldSchema::Ptr &new_column_schema,
     const std::shared_ptr<arrow::ChunkedArray> &new_column,
-    const std::vector<BlockMeta> &new_blocks) {
+    const std::vector<BlockMeta> &new_blocks,
+    std::optional<BlockID> preallocated_invert_id) {
   auto old_field_schema = collection_schema_->get_forward_field(column_name);
   if (new_column_schema->has_invert_index()) {
     if (invert_indexers_) {
@@ -5195,7 +5227,16 @@ Status SegmentImpl::apply_alter_column_mmap(
         }
       }
     } else {
-      auto new_block_id = allocate_block_id();
+      BlockID new_block_id = 0;
+      if (preallocated_invert_id.has_value()) {
+        new_block_id = *preallocated_invert_id;
+      } else {
+        auto id_res = try_allocate_block_id();
+        if (!id_res.has_value()) {
+          return id_res.error();
+        }
+        new_block_id = id_res.value();
+      }
       std::string new_invert_index_path =
           FileHelper::MakeInvertIndexPath(path_, id(), new_block_id);
 
@@ -5910,7 +5951,11 @@ Status SegmentImpl::load_scalar_index_blocks(bool create) {
   }
 
   if (create) {
-    auto block_id = allocate_block_id();
+    auto block_id_res = try_allocate_block_id();
+    if (!block_id_res.has_value()) {
+      return block_id_res.error();
+    }
+    const BlockID block_id = block_id_res.value();
     auto invert_path = FileHelper::MakeInvertIndexPath(path_, id(), block_id);
     auto collection_name = collection_schema_->name();
     invert_indexers_ = InvertedIndexer::CreateAndOpen(
@@ -6069,6 +6114,31 @@ Status SegmentImpl::init_memory_components() {
       quant_memory_vector_indexers_.clear();
     }
   });
+  // Pre-allocate all vector/quantizer block IDs atomically before opening
+  // memory_store_ or creating any on-disk index files so exhaustion leaves
+  // zero partial files or mutated block-ID maps.
+  size_t needed_vector_ids = 0;
+  for (const auto &field : collection_schema_->vector_fields()) {
+    auto index_params =
+        std::dynamic_pointer_cast<VectorIndexParams>(field->index_params());
+    ++needed_vector_ids;
+    if (index_params->quantize_type() != QuantizeType::UNDEFINED &&
+        index_params->quantize_type() != QuantizeType::UNIFORM_UINT7 &&
+        index_params->quantize_type() != QuantizeType::UNIFORM_UINT8 &&
+        index_params->quantize_type() != QuantizeType::UNIFORM_UINT4 &&
+        index_params->quantize_type() != QuantizeType::PQ) {
+      ++needed_vector_ids;
+    }
+  }
+  BlockID next_vector_block_id = 0;
+  if (needed_vector_ids > 0) {
+    auto base_id_res = try_allocate_block_ids(needed_vector_ids);
+    if (!base_id_res.has_value()) {
+      return base_id_res.error();
+    }
+    next_vector_block_id = base_id_res.value();
+  }
+
   // init memory block id
   auto &mem_block = segment_meta_->writing_forward_block().value();
 
@@ -6102,7 +6172,7 @@ Status SegmentImpl::init_memory_components() {
           index_params->use_flat_contiguous_memory(),
           segment_detail::FlatStorageDataTypeForField(
               field->data_type(), index_params->flat_data_type())));
-      auto block_id = allocate_block_id();
+      const BlockID block_id = next_vector_block_id++;
       auto vector_indexer =
           create_vector_indexer(field->name(), normal_field, block_id);
       if (!vector_indexer) {
@@ -6118,7 +6188,7 @@ Status SegmentImpl::init_memory_components() {
           index_params->use_flat_contiguous_memory(),
           segment_detail::FlatStorageDataTypeForField(
               field->data_type(), index_params->flat_data_type())));
-      auto block_id = allocate_block_id();
+      const BlockID block_id = next_vector_block_id++;
       auto vector_indexer =
           create_vector_indexer(field->name(), normal_field, block_id);
       if (!vector_indexer) {
@@ -6137,13 +6207,13 @@ Status SegmentImpl::init_memory_components() {
       }
 
       // second create quantize vector indexer
-      block_id = allocate_block_id();
+      const BlockID quant_block_id = next_vector_block_id++;
       FieldSchema normal_quant_field(*field);
       normal_quant_field.set_index_params(MakeDefaultQuantVectorIndexParams(
           index_params->metric_type(), index_params->quantize_type(),
           index_params->quantizer_param()));
       auto quant_vector_indexer = create_vector_indexer(
-          field->name(), normal_quant_field, block_id, true);
+          field->name(), normal_quant_field, quant_block_id, true);
 
       if (!quant_vector_indexer) {
         return Status::InternalError("Create vector column indexer failed: ",
@@ -6455,27 +6525,30 @@ Status SegmentImpl::update_version(uint32_t delete_snapshot_path_suffix) {
   return Status::OK();
 }
 
-Result<BlockID> SegmentImpl::try_allocate_block_id() {
+Result<BlockID> SegmentImpl::try_allocate_block_ids(size_t count) {
+  if (count == 0) {
+    return tl::make_unexpected(
+        Status::InvalidArgument("Block ID allocation count must be positive"));
+  }
+  const uint64_t max_id = std::numeric_limits<BlockID>::max();
   uint64_t next = block_id_allocator_.load(std::memory_order_relaxed);
   while (true) {
-    if (next > std::numeric_limits<BlockID>::max()) {
-      LOG_ERROR("Segment %u block ID space exhausted", id());
+    if (next > max_id || static_cast<uint64_t>(count - 1) > max_id - next) {
+      LOG_ERROR("Segment %u block ID space exhausted (need %zu, next=%llu)",
+                id(), count, static_cast<unsigned long long>(next));
       return tl::make_unexpected(
           Status::InternalError("Segment block ID exhausted"));
     }
-    if (block_id_allocator_.compare_exchange_weak(next, next + 1,
-                                                  std::memory_order_relaxed)) {
+    if (block_id_allocator_.compare_exchange_weak(
+            next, next + static_cast<uint64_t>(count),
+            std::memory_order_relaxed)) {
       return static_cast<BlockID>(next);
     }
   }
 }
 
-BlockID SegmentImpl::allocate_block_id() {
-  auto res = try_allocate_block_id();
-  if (!res.has_value()) {
-    throw std::overflow_error(res.error().message());
-  }
-  return res.value();
+Result<BlockID> SegmentImpl::try_allocate_block_id() {
+  return try_allocate_block_ids(1);
 }
 
 Status SegmentImpl::get_global_doc_ids(std::vector<int64_t> &doc_ids) const {
@@ -6569,7 +6642,11 @@ Status SegmentImpl::open_fts_indexers(bool create) {
   }
 
   if (create) {
-    auto block_id = allocate_block_id();
+    auto block_id_res = try_allocate_block_id();
+    if (!block_id_res.has_value()) {
+      return block_id_res.error();
+    }
+    const BlockID block_id = block_id_res.value();
     auto fts_path = FileHelper::MakeFtsIndexPath(seg_path_, block_id);
     fts_indexer_ = FtsIndexer::CreateAndOpen(
         fts_path, collection_schema_->fts_fields(), true);
@@ -6696,7 +6773,11 @@ Status SegmentImpl::create_fts_index(
   auto new_segment_meta = std::make_shared<SegmentMeta>(*segment_meta_);
   new_segment_meta->remove_fts_index_block();
 
-  auto block_id = allocate_block_id();
+  auto block_id_res = try_allocate_block_id();
+  if (!block_id_res.has_value()) {
+    return block_id_res.error();
+  }
+  const BlockID block_id = block_id_res.value();
   auto new_fts_path = FileHelper::MakeFtsIndexPath(seg_path_, block_id);
 
   // Build a new schema that includes the new FTS field for the snapshot open.
@@ -6831,7 +6912,11 @@ Status SegmentImpl::drop_fts_index(const std::string &column,
   bool has_other_fts = new_schema->has_fts_field();
 
   if (has_other_fts) {
-    auto block_id = allocate_block_id();
+    auto block_id_res = try_allocate_block_id();
+    if (!block_id_res.has_value()) {
+      return block_id_res.error();
+    }
+    const BlockID block_id = block_id_res.value();
     auto new_fts_path = FileHelper::MakeFtsIndexPath(seg_path_, block_id);
 
     // Snapshot and reopen without this field.
