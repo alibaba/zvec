@@ -66,7 +66,7 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
           mapping = budget.try_acquire_workspace_buffer(bytes, false);
         }
         if (!mapping) {
-          g_last_refused_bytes = bytes;
+          g_last_refused_bytes = Budget::workspace_buffer_charge(bytes);
           return arrow::Status::OutOfMemory("Parquet mapping refused: ", bytes);
         }
         base = mapping->data;
@@ -74,7 +74,7 @@ class ParquetMemoryPool final : public arrow::MemoryPool {
         base = Heap().allocate(bytes);
       }
     } catch (const std::bad_alloc &) {
-      g_last_refused_bytes = bytes;
+      g_last_refused_bytes = Heap::charge_bytes(bytes);
       return arrow::Status::OutOfMemory("Parquet allocation refused: ", size);
     }
     // The prefix always leaves room for the header and alignment padding.

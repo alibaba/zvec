@@ -2040,17 +2040,104 @@ TEST_F(BufferPoolStoreTest, SparseSelectionUnrecoverableOomDoesNotRetryDecode) {
     const size_t avail = mem.available();
     constexpr size_t kHeadroom = 2800UL << 10;  // 2.73 MiB
     ASSERT_GT(avail, kHeadroom);
-    const size_t pressure = avail - kHeadroom;
-    ASSERT_TRUE(mem.try_charge_external(pressure));
-    auto release =
-        ailego::ScopeGuard::Make([&] { mem.release_external(pressure); });
+    size_t actual_charged = 0;
+    {
+      const size_t pressure = avail - kHeadroom;
+      ASSERT_TRUE(mem.try_charge_external(pressure));
+      auto release =
+          ailego::ScopeGuard::Make([&] { mem.release_external(pressure); });
 
-    auto res = ParquetBufferPool::get_instance().read_selected(*counting_ctx, 0,
-                                                               0, rows);
-    ASSERT_TRUE(res.status().IsOutOfMemory()) << res.status().ToString();
-    EXPECT_EQ(ailego::ExternalCacheTestPeer::active_loads(), 0u);
-    // Single pass reads only the prefix up to the ~1 MiB growth boundary;
-    // retrying 64 -> 8 -> 1 would re-read from row 0 three times (> 2.5 MiB).
-    EXPECT_LT(counting->bytes_read.load(), 1536LL << 10);
+      auto res = ParquetBufferPool::get_instance().read_selected(*counting_ctx,
+                                                                 0, 0, rows);
+      ASSERT_TRUE(res.status().IsOutOfMemory()) << res.status().ToString();
+      EXPECT_EQ(ailego::ExternalCacheTestPeer::active_loads(), 0u);
+      actual_charged = detail::last_parquet_allocation_failure_bytes();
+      EXPECT_GE(actual_charged,
+                ailego::MemoryLimitPool::workspace_buffer_charge((2UL << 20) +
+                                                                 1));
+      // Single pass reads only the prefix up to the ~1 MiB growth boundary;
+      // retrying 64 -> 8 -> 1 would re-read from row 0 three times (> 2.5 MiB).
+      EXPECT_LT(counting->bytes_read.load(), 1536LL << 10);
+    }
+
+    // Measure the exact live budget held at the 256-row 1 MiB growth boundary
+    // on this platform's page size so we can place available headroom strictly
+    // inside [requested_bytes, actual_charged_bytes).
+    size_t live_at_boundary = 0;
+    {
+      RecycleCache();
+      const size_t before_live = mem.available();
+      auto int_b =
+          std::make_shared<arrow::Int32Builder>(detail::parquet_memory_pool());
+      arrow::ListBuilder list_b(detail::parquet_memory_pool(), int_b);
+      ASSERT_TRUE(list_b.Reserve(static_cast<int64_t>(rows.size())).ok());
+      std::vector<uint64_t, ailego::BudgetedAllocator<uint64_t>> urows(
+          rows.size());
+      std::vector<size_t, ailego::BudgetedAllocator<size_t>> mapping(
+          rows.size());
+      for (int r = 0; r < 256; ++r) {
+        ASSERT_TRUE(list_b.Append().ok());
+        for (int e = 0; e < kElemsPerRow; ++e) {
+          ASSERT_TRUE(int_b->Append(e).ok());
+        }
+      }
+      live_at_boundary = before_live - mem.available();
+      (void)urows;
+      (void)mapping;
+    }
+
+    // Dynamic page-alignment boundary: requested_bytes <= available_after_reset
+    // < actual_charged_bytes. Must still abort on the first pass.
+    {
+      RecycleCache();
+      counting->bytes_read.store(0, std::memory_order_relaxed);
+      const size_t raw_upper = (2UL << 20) + 128;
+      ASSERT_GT(actual_charged, raw_upper);
+      const size_t boundary_avail = raw_upper + (actual_charged - raw_upper) / 2;
+      const size_t boundary_headroom = live_at_boundary + boundary_avail;
+      const size_t cur_avail = mem.available();
+      ASSERT_GT(cur_avail, boundary_headroom);
+      const size_t pressure = cur_avail - boundary_headroom;
+      ASSERT_TRUE(mem.try_charge_external(pressure));
+      auto release =
+          ailego::ScopeGuard::Make([&] { mem.release_external(pressure); });
+
+      auto res = ParquetBufferPool::get_instance().read_selected(*counting_ctx,
+                                                                 0, 0, rows);
+      ASSERT_TRUE(res.status().IsOutOfMemory()) << res.status().ToString();
+      EXPECT_EQ(ailego::ExternalCacheTestPeer::active_loads(), 0u);
+      EXPECT_LT(counting->bytes_read.load(), 1536LL << 10);
+    }
+
+    // Recoverable headroom above actual_charged_bytes: down-batching succeeds
+    // and returns all 400 rows in requested order.
+    {
+      RecycleCache();
+      const size_t recoverable_headroom =
+          live_at_boundary + actual_charged + (512UL << 10);
+      const size_t cur_avail = mem.available();
+      ASSERT_GT(cur_avail, recoverable_headroom);
+      const size_t pressure = cur_avail - recoverable_headroom;
+      ASSERT_TRUE(mem.try_charge_external(pressure));
+      auto release =
+          ailego::ScopeGuard::Make([&] { mem.release_external(pressure); });
+
+      auto res = ParquetBufferPool::get_instance().read_selected(*counting_ctx,
+                                                                 0, 0, rows);
+      ASSERT_TRUE(res.ok()) << res.status().ToString();
+      EXPECT_EQ(res->values->length(), 400);
+      EXPECT_EQ(res->request_to_unique.size(), 400u);
+      auto list_arr = std::static_pointer_cast<arrow::ListArray>(res->values);
+      auto vals =
+          std::static_pointer_cast<arrow::Int32Array>(list_arr->values());
+      for (size_t i = 0; i < rows.size(); ++i) {
+        const size_t u = res->request_to_unique[i];
+        const int64_t off = list_arr->value_offset(static_cast<int64_t>(u));
+        ASSERT_EQ(list_arr->value_length(static_cast<int64_t>(u)),
+                  kElemsPerRow);
+        EXPECT_EQ(vals->Value(off),
+                  static_cast<int32_t>(rows[i] * kElemsPerRow));
+      }
+    }
   }
 }

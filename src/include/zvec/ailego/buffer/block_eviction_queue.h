@@ -465,6 +465,7 @@ class ZVEC_AILEGO_API MemoryLimitPool {
   // Mandatory workspaces share the mapping-residency directory, but never
   // optional-cache admission, idle reuse or evictable-cache accounting.
   struct WorkspaceBuffer : CacheBuffer {};
+  static size_t workspace_buffer_charge(size_t bytes) noexcept;
   WorkspaceBuffer *try_acquire_workspace_buffer(size_t bytes,
                                                 bool required = true);
   // Failed unmapping retains the descriptor, registration and backing debit.

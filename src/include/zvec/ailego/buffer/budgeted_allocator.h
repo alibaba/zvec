@@ -45,6 +45,13 @@ class BudgetedAllocator {
   static bool charged(const T *ptr) {
     return ptr && (reinterpret_cast<const Header *>(ptr) - 1)->charged != 0;
   }
+  static size_t charge_bytes(size_t n) noexcept {
+    constexpr size_t limit = std::numeric_limits<size_t>::max();
+    // NOLINTNEXTLINE(bugprone-sizeof-expression)
+    if (n > (limit - sizeof(Header)) / sizeof(T)) return limit;
+    // NOLINTNEXTLINE(bugprone-sizeof-expression)
+    return sizeof(Header) + n * sizeof(T);
+  }
   T *allocate(size_t n) {
     return allocate_with_policy(
         n, MemoryLimitPool::PendingAllocation::Kind::kWorkspace);
@@ -74,9 +81,7 @@ class BudgetedAllocator {
                           MemoryLimitPool::PendingAllocation::Kind kind,
                           std::chrono::milliseconds wait = {}) {
     if (n > max_size()) throw std::bad_alloc();
-    // Count T slots even when T itself is a pointer.
-    // NOLINTNEXTLINE(bugprone-sizeof-expression)
-    const size_t bytes = sizeof(Header) + n * sizeof(T);
+    const size_t bytes = charge_bytes(n);
     auto &pool = MemoryLimitPool::get_instance();
     const size_t charge = pool.capacity() ? bytes : 0;
     using Pending = MemoryLimitPool::PendingAllocation;
