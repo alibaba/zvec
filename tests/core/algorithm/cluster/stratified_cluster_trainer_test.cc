@@ -22,6 +22,7 @@
 #include "algorithm/cluster/cluster_params.h"
 #include "algorithm/cluster/holder_cluster.h"
 #include "algorithm/cluster/workspace_cluster.h"
+#include "../../../ailego/buffer/pool_payload_budget.h"
 #include "../../../lloyd_allocation_probe.h"
 
 using zvec::ailego::Params;
@@ -260,7 +261,7 @@ TEST_F(StratifiedTrainerInputTest, FailedRetrainKeepsCompleteTreeAndStats) {
 TEST_F(StratifiedTrainerInputTest, RetrainingCopiesSeedsWithoutOldAssignments) {
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();
-  ASSERT_EQ(0, pool.init(16UL << 20));
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(16UL << 20));
   auto restore =
       ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   IndexMeta meta(IndexMeta::DT_FP32, 1);
@@ -333,7 +334,7 @@ TEST_F(StratifiedTrainerInputTest, RetrainingCopiesSeedsWithoutOldAssignments) {
 TEST_F(StratifiedTrainerInputTest, ReplacedSeedsReleaseTheirReservations) {
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();
-  ASSERT_EQ(0, pool.init(16UL << 20));
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(16UL << 20));
   auto restore =
       ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   const auto baseline = pool.external_used();
@@ -385,7 +386,7 @@ TEST_F(StratifiedTrainerInputTest, ReplacedSeedsReleaseTheirReservations) {
 TEST_F(StratifiedTrainerInputTest, NestedFirstStageOwnsOnlyLiveSubtrees) {
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();
-  ASSERT_EQ(0, pool.init(16UL << 20));
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(16UL << 20));
   auto restore =
       ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   const auto baseline = pool.external_used();
@@ -452,7 +453,7 @@ TEST_F(StratifiedTrainerInputTest, NestedFirstStageOwnsOnlyLiveSubtrees) {
 TEST_F(StratifiedTrainerInputTest, ReorderedParentsKeepTheirOwnChildBudget) {
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();
-  ASSERT_EQ(0, pool.init(16UL << 20));
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(16UL << 20));
   auto restore =
       ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   const size_t baseline = pool.external_used();
@@ -498,7 +499,7 @@ TEST_F(StratifiedTrainerInputTest,
        NestedReplacementFailureKeepsTreeAndReleasesCandidate) {
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();
-  ASSERT_EQ(0, pool.init(16UL << 20));
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(16UL << 20));
   auto restore =
       ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   const size_t baseline = pool.external_used();
@@ -550,7 +551,7 @@ TEST_F(StratifiedTrainerInputTest,
        RetainsCompletedChildrenUntilTreePublication) {
   auto &pool = ailego::MemoryLimitPool::get_instance();
   const size_t previous = pool.capacity();
-  ASSERT_EQ(0, pool.init(16UL << 20));
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(16UL << 20));
   auto restore =
       ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
   const auto baseline = pool.external_used();
@@ -861,6 +862,73 @@ TEST_F(StratifiedTrainerInputTest, OptKmeansHolderClusterPropagatesReadErrors) {
     holder->failed_row = failed_row;
     EXPECT_EQ(IndexError_ReadData, trainer->train(threads, holder));
   }
+}
+
+TEST_F(StratifiedTrainerInputTest, CleanupResetsLevelParamsAcrossReinit) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  ASSERT_EQ(0, ailego::PoolPayloadBudget::get_instance().init(16UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+
+  constexpr uint32_t kDim = 64u, kCount = 64u;
+  IndexMeta meta(IndexMeta::DT_FP32, kDim);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  auto holder =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(kDim);
+  ailego::NumericalVector<float> row(kDim);
+  for (uint32_t i = 0; i < kCount; ++i) {
+    row[0] = static_cast<float>(i);
+    holder->emplace(i, row);
+  }
+
+  auto trainer = IndexFactory::CreateTrainer("StratifiedClusterTrainer");
+  ASSERT_NE(nullptr, trainer);
+
+  const std::string level_key = STRATIFIED_TRAINER_PARAMS_IN_LEVEL_PREFIX + "1";
+  Params plain_params;
+  plain_params.set(STRATIFIED_TRAINER_CLUSTER_COUNT, "2");
+  plain_params.set(STRATIFIED_TRAINER_CLASS_NAME, "OptKmeansCluster");
+
+  Params budgeted_level;
+  budgeted_level.set(CLUSTER_BUDGET_WORKSPACE, true);
+  budgeted_level.set(OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1u);
+  budgeted_level.set(OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, 0u);
+  Params budgeted_params = plain_params;
+  budgeted_params.set(level_key, budgeted_level);
+
+  auto train_under_4k = [&]() {
+    ailego::MemoryReservation filler;
+    EXPECT_GT(pool.available(), 4096u);
+    filler.add(pool.available() - 4096u);
+    return trainer->train(threads, holder);
+  };
+
+  // 1. Unbudgeted init succeeds even with only 4 KiB pool headroom.
+  ASSERT_EQ(0, trainer->init(meta, plain_params));
+  ASSERT_EQ(0, train_under_4k());
+
+  // 2. After cleanup(), enabling CLUSTER_BUDGET_WORKSPACE must take effect.
+  ASSERT_EQ(0, trainer->cleanup());
+  ASSERT_EQ(0, trainer->init(meta, budgeted_params));
+  EXPECT_EQ(IndexError_NoMemory, train_under_4k());
+
+  // 3. After cleanup(), disabling CLUSTER_BUDGET_WORKSPACE must take effect.
+  ASSERT_EQ(0, trainer->cleanup());
+  ASSERT_EQ(0, trainer->init(meta, plain_params));
+  EXPECT_EQ(0, train_under_4k());
+
+  // 4. Two-level -> cleanup() -> one-level reinit must not retain old levels.
+  Params two_level = plain_params;
+  two_level.set(STRATIFIED_TRAINER_CLUSTER_COUNT, "2*2");
+  two_level.set(STRATIFIED_TRAINER_PARAMS_IN_LEVEL_PREFIX + "2",
+                budgeted_level);
+  ASSERT_EQ(0, trainer->cleanup());
+  ASSERT_EQ(0, trainer->init(meta, two_level));
+  EXPECT_EQ(IndexError_NoMemory, train_under_4k());
+  ASSERT_EQ(0, trainer->cleanup());
+  ASSERT_EQ(0, trainer->init(meta, plain_params));
+  EXPECT_EQ(0, train_under_4k());
 }
 
 }  // namespace

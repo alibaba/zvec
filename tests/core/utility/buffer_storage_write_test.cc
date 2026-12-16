@@ -101,7 +101,12 @@ class BufferStorageWriteTest : public ::testing::Test {
 
 TEST_F(BufferStorageWriteTest, TrainingScratchPreservesDataAcrossPageBoundary) {
   auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous_rss = pool.process_rss_limit();
+  ASSERT_TRUE(pool.configure_process_rss_limit(1ULL << 40));
+  AILEGO_DEFER(
+      [&] { EXPECT_TRUE(pool.configure_process_rss_limit(previous_rss)); });
   const size_t before_meta = pool.metadata_used();
+  const size_t before_ext = pool.external_used();
   const size_t bytes = 2 * ailego::kVectorPageSize + 17;
   const size_t io_staging =
       ailego::VecBufferPool::kWritebackBatchPages * ailego::kVectorPageSize;
@@ -113,8 +118,10 @@ TEST_F(BufferStorageWriteTest, TrainingScratchPreservesDataAcrossPageBoundary) {
   const size_t mandatory_meta =
       ailego::VecBufferPool::metadata_bytes_for_page_count(pages, true);
   // Temporary discard-on-close storage must not lock optional Linux io_uring
-  // writeback staging even when ample pool headroom is available.
+  // writeback staging or spawn a background writeback thread (which would
+  // charge and retain WorkerMemoryLease under a configured process RSS limit).
   EXPECT_LT(pool.metadata_used() - before_meta, mandatory_meta + io_staging);
+  EXPECT_LT(pool.external_used() - before_ext, 256UL << 10);
   std::array<char, 32> row{}, actual{};
   std::iota(row.begin(), row.end(), 1);
   ASSERT_EQ(0, scratch->write(bytes - row.size(), row.data(), row.size()));
@@ -124,6 +131,8 @@ TEST_F(BufferStorageWriteTest, TrainingScratchPreservesDataAcrossPageBoundary) {
   EXPECT_EQ(IndexError_InvalidArgument, scratch->read(bytes, actual.data(), 1));
   ASSERT_EQ(0, scratch->read(bytes - row.size(), actual.data(), actual.size()));
   EXPECT_EQ(row, actual);
+  scratch.reset();
+  EXPECT_EQ(before_ext, pool.external_used());
 }
 
 #if !defined(_WIN32)

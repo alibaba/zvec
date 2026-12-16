@@ -1308,8 +1308,11 @@ int VecBufferPool::init() {
           [this](block_id_t /*block_id*/, char *buf, size_t sz, size_t off) {
             return writeback_page(off, sz, buf);
           });
-      page_table_.set_writeback_callback(
-          [this](block_id_t block_id) { return enqueue_writeback(block_id); });
+      if (!discard_on_close_) {
+        page_table_.set_writeback_callback([this](block_id_t block_id) {
+          return enqueue_writeback(block_id);
+        });
+      }
     } catch (const std::bad_alloc &) {
       LOG_ERROR(
           "VecBufferPool::init: failed to allocate flush callback for file[%s]",
@@ -1438,7 +1441,7 @@ int VecBufferPool::init() {
             physical_end);
 
   initialized_ = true;
-  if (writable_) {
+  if (writable_ && !discard_on_close_) {
     try {
       start_writeback();
     } catch (const std::exception &e) {

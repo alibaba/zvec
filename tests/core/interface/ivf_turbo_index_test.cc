@@ -1182,6 +1182,45 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
       filler.add(pool.capacity() - fixed - room);
       ASSERT_EQ(0, builder.train(threads, holder));
     }
+
+    // 3. Auto-paging at the crossover dimension with process RSS limit enabled
+    // must not incur a background writeback thread stack charge.
+    {
+      ASSERT_EQ(0, pool.init(auto_pool_size));
+      const size_t previous_rss = pool.process_rss_limit();
+      ASSERT_TRUE(pool.configure_process_rss_limit(1ULL << 40));
+      auto restore_rss = ailego::ScopeGuard::Make(
+          [&] { EXPECT_TRUE(pool.configure_process_rss_limit(previous_rss)); });
+      core::IndexMeta meta(core::IndexMeta::DT_FP32, crossover_dim);
+      meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+      auto holder = std::make_shared<
+          core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(crossover_dim);
+      ailego::NumericalVector<float> vec(crossover_dim);
+      for (uint32_t i = 0; i < kCrossoverCount; ++i) {
+        vec[0] = static_cast<float>(i);
+        holder->emplace(i, vec);
+      }
+      const std::string key =
+          core::PARAM_IVF_BUILDER_CLUSTER_PARAMS_IN_LEVEL_PREFIX + "1";
+      ailego::Params level, params;
+      level.set(core::CLUSTER_BUDGET_WORKSPACE, true);
+      level.set(core::OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, 0U);
+      level.set(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
+      params.set(key, level);
+      params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
+      auto threads = std::make_shared<core::SingleQueueIndexThreads>(1, false);
+      const size_t baseline_ext = pool.external_used();
+      {
+        core::IVFBuilder builder;
+        ASSERT_EQ(0, builder.init(meta, params));
+        const size_t fixed = pool.external_used() + pool.metadata_used();
+        ASSERT_GT(pool.capacity(), fixed + crossover_room);
+        ailego::MemoryReservation filler;
+        filler.add(pool.capacity() - fixed - crossover_room);
+        ASSERT_EQ(0, builder.train(threads, holder));
+      }
+      EXPECT_EQ(baseline_ext, pool.external_used());
+    }
   }
 
   // Re-run in a clean child process so process-global eviction queues and page

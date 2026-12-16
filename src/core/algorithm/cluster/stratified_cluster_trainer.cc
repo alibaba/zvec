@@ -31,6 +31,16 @@ const std::string StratifiedClusterTrainer::DEFAULT_CLUSTER_CLASS =
     "OptKmeansCluster";
 
 int StratifiedClusterTrainer::init_params(const ailego::Params &params) {
+  sample_count_ = 0u;
+  sample_ratio_ = 0.0f;
+  thread_count_ = 0u;
+  cluster_auto_tuning_ = false;
+  suggest_centriod_cnt_ = 0u;
+  class_name_.clear();
+  cluster_class_.clear();
+  centroid_num_vec_.clear();
+  cluster_params_.clear();
+
   params.get(STRATIFIED_TRAINER_SAMPLE_COUNT, &sample_count_);
   params.get(STRATIFIED_TRAINER_SAMPLE_RATIO, &sample_ratio_);
   params.get(STRATIFIED_TRAINER_THREAD_COUNT, &thread_count_);
@@ -138,6 +148,19 @@ int StratifiedClusterTrainer::init(const IndexMeta &index_meta,
 int StratifiedClusterTrainer::cleanup() {
   cluster_ = nullptr;
   centroids_.clear();
+  meta_.clear();
+  sample_count_ = 0u;
+  sample_ratio_ = 0.0f;
+  thread_count_ = 0u;
+  cluster_auto_tuning_ = false;
+  suggest_centriod_cnt_ = 0u;
+  class_name_.clear();
+  cluster_class_.clear();
+  centroid_num_vec_.clear();
+  cluster_params_.clear();
+  stats_.set_trained_count(0u);
+  stats_.set_discarded_count(0u);
+  stats_.set_trained_costtime(0u);
   return 0;
 }
 
