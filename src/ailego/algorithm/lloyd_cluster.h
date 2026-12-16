@@ -501,8 +501,11 @@ class LloydCluster {
 
   void release_writer() {
     if (!writer_.empty()) writer_ = ContainerType(feature_cache_.dimension());
-    if (kBudgeted && feature_cache_.empty())
-      feature_cache_ = ContainerType(feature_cache_.dimension());
+    if constexpr (kBudgeted) {
+      if (feature_cache_.empty()) {
+        feature_cache_ = ContainerType(feature_cache_.dimension());
+      }
+    }
   }
 
  protected:
