@@ -21,6 +21,7 @@
 #include <zvec/core/framework/index_factory.h>
 #include "metric/metric_params.h"
 #include "quantizer/record_quantizer.h"
+#include "utility/lloyd_status.h"
 #include "utility/ordinal_access_holder.h"
 #include "cluster_params.h"
 #include "holder_cluster.h"
@@ -764,7 +765,8 @@ int NumericalKmeansAlgorithm<T, Context>::cluster_impl(
         g;
     g.set_chain_length(markov_chain_length_);
     g.set_assumption_free(assumption_free_);
-    algorithm.init_centroids(*threads, g);
+    ret = LloydIndexStatus(algorithm.init_centroids(*threads, g));
+    if (ret != 0) return ret;
   }
 
   double cost = 0.0;
@@ -773,10 +775,10 @@ int NumericalKmeansAlgorithm<T, Context>::cluster_impl(
     double old_cost, new_epsilon;
     old_cost = cost;
 
-    bool result = algorithm.cluster_once(*threads, &cost);
-    if (result != true) {
-      LOG_ERROR("(%u) Failed to cluster.", i + 1);
-      return -1;
+    ret = LloydIndexStatus(algorithm.cluster_once(*threads, &cost));
+    if (ret != 0) {
+      LOG_ERROR("(%u) Failed to cluster, ret=%d", i + 1, ret);
+      return ret;
     }
 
     new_epsilon = std::abs(cost - old_cost);
@@ -894,7 +896,8 @@ int NibbleKmeansAlgorithm<T>::cluster_impl(IndexThreads::Pointer threads,
         g;
     g.set_chain_length(markov_chain_length_);
     g.set_assumption_free(assumption_free_);
-    algorithm.init_centroids(*threads, g);
+    ret = LloydIndexStatus(algorithm.init_centroids(*threads, g));
+    if (ret != 0) return ret;
   }
 
   double cost = 0.0;
@@ -903,10 +906,10 @@ int NibbleKmeansAlgorithm<T>::cluster_impl(IndexThreads::Pointer threads,
     double old_cost, new_epsilon;
     old_cost = cost;
 
-    bool result = algorithm.cluster_once(*threads, &cost);
-    if (result != true) {
-      LOG_ERROR("(%u) Failed to cluster.", i + 1);
-      return -1;
+    ret = LloydIndexStatus(algorithm.cluster_once(*threads, &cost));
+    if (ret != 0) {
+      LOG_ERROR("(%u) Failed to cluster, ret=%d", i + 1, ret);
+      return ret;
     }
 
     new_epsilon = std::abs(cost - old_cost);
@@ -1029,7 +1032,8 @@ int NumericalInnerProductKmeansAlgorithm<T, Context>::cluster_impl(
         g;
     g.set_chain_length(markov_chain_length_);
     g.set_assumption_free(assumption_free_);
-    algorithm.init_centroids(*threads, g);
+    ret = LloydIndexStatus(algorithm.init_centroids(*threads, g));
+    if (ret != 0) return ret;
   }
 
   double cost = 0.0;
@@ -1038,10 +1042,10 @@ int NumericalInnerProductKmeansAlgorithm<T, Context>::cluster_impl(
     double old_cost, new_epsilon;
     old_cost = cost;
 
-    bool result = algorithm.cluster_once(*threads, &cost);
-    if (result != true) {
-      LOG_ERROR("(%u) Failed to cluster.", i + 1);
-      return -1;
+    ret = LloydIndexStatus(algorithm.cluster_once(*threads, &cost));
+    if (ret != 0) {
+      LOG_ERROR("(%u) Failed to cluster, ret=%d", i + 1, ret);
+      return ret;
     }
 
     new_epsilon = std::abs(cost - old_cost);
@@ -1160,7 +1164,8 @@ int NibbleInnerProductKmeansAlgorithm<T>::cluster_impl(
         g;
     g.set_chain_length(markov_chain_length_);
     g.set_assumption_free(assumption_free_);
-    algorithm.init_centroids(*threads, g);
+    ret = LloydIndexStatus(algorithm.init_centroids(*threads, g));
+    if (ret != 0) return ret;
   }
 
   double cost = 0.0;
@@ -1169,10 +1174,10 @@ int NibbleInnerProductKmeansAlgorithm<T>::cluster_impl(
     double old_cost, new_epsilon;
     old_cost = cost;
 
-    bool result = algorithm.cluster_once(*threads, &cost);
-    if (result != true) {
-      LOG_ERROR("(%u) Failed to cluster.", i + 1);
-      return -1;
+    ret = LloydIndexStatus(algorithm.cluster_once(*threads, &cost));
+    if (ret != 0) {
+      LOG_ERROR("(%u) Failed to cluster, ret=%d", i + 1, ret);
+      return ret;
     }
 
     new_epsilon = std::abs(cost - old_cost);

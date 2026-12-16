@@ -26,6 +26,7 @@
 #include <ailego/pattern/scope_guard.h>
 #include <turbo/algorithm/kmeans.h>
 #include <zvec/core/framework/index_threads.h>
+#include "core/utility/lloyd_status.h"
 #include "pq_model.h"
 #include "pq_training_samples.h"
 
@@ -249,16 +250,22 @@ struct PqTraining {
     Kmc2CentroidsGenerator<NumericalKmeans<T, Pool>, Pool> gen;
     gen.set_chain_length(chain_length);
     gen.set_assumption_free(false);
-    algorithm.init_centroids(local, gen);
+    auto status = algorithm.init_centroids(local, gen);
     double cost = 0;
     // Random initialization without replacement can yield fewer than k
     // centroids. Keep the original small-sample result without running Lloyd.
     const auto &cents = algorithm.centroids();
-    if (chain_length != 0 || num >= k) {
+    const bool small_sample =
+        status == ailego::LloydStatus::kCentroidMismatch && chain_length == 0 &&
+        num < k && cents.count() == num;
+    if (!small_sample) {
+      if (status != ailego::LloydStatus::kOk)
+        return core::LloydIndexStatus(status);
       for (uint32_t iter = 0; iter < max_iters; ++iter) {
         double old_cost = cost;
-        if (!algorithm.cluster_once(local, &cost))
-          return core::IndexError_Runtime;
+        status = algorithm.cluster_once(local, &cost);
+        if (status != ailego::LloydStatus::kOk)
+          return core::LloydIndexStatus(status);
         if (std::abs(cost - old_cost) < epsilon) break;
       }
     }

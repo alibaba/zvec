@@ -50,14 +50,16 @@ class Kmc2CentroidsGenerator {
       ContextType::NeedsSphericalKmc2Weight;
 
   //! Generate centroids
-  void operator()(OwnerType *owner, ThreadPoolType &pool) const {
+  [[nodiscard]] ailego::LloydStatus operator()(OwnerType *owner,
+                                               ThreadPoolType &pool) const {
+    if (owner->feature_matrix().empty() && owner->feature_cache().empty())
+      return ailego::LloydStatus::kCentroidMismatch;
     if (chain_length_ == 0) {
       this->init_centroids_random(owner);
-    } else if (!assumption_free_) {
-      this->init_centroids_kmc2(owner, pool);
-    } else {
-      this->init_centroids_afkmc2(owner, pool);
+      return ailego::LloydStatus::kOk;
     }
+    return assumption_free_ ? init_centroids_afkmc2(owner, pool)
+                            : init_centroids_kmc2(owner, pool);
   }
 
   //! Retrieve the markov chain length
@@ -88,7 +90,8 @@ class Kmc2CentroidsGenerator {
   }
 
   //! Initialize centroids with K-MC2
-  void init_centroids_kmc2(OwnerType *owner, ThreadPoolType &pool) const {
+  ailego::LloydStatus init_centroids_kmc2(OwnerType *owner,
+                                          ThreadPoolType &pool) const {
     const auto &matrix = owner->feature_matrix();
     const auto &cache = owner->feature_cache();
     auto *centroids = owner->mutable_centroids();
@@ -105,7 +108,7 @@ class Kmc2CentroidsGenerator {
     RandomSelectBenches(cache, matrix, 1, centroids);
 
     // Make a thread group
-    auto group = pool.make_group();
+    ailego::LloydTasks tasks(pool);
 
     for (size_t i = 1, k = owner->k_value(); i < k; ++i) {
       RandomSelectBenches(cache, matrix, chain_length_, &benches);
@@ -114,11 +117,11 @@ class Kmc2CentroidsGenerator {
       // Update bench scores
       scores.resize(benches.count());
       for (size_t j = 0; j != scores.size(); ++j) {
-        group->submit(ailego::Closure::New(
-            &Kmc2CentroidsGenerator::UpdateBenchScores, owner, benches[j],
-            centroid_norms.data(), &scores[j]));
+        tasks.submit(&Kmc2CentroidsGenerator::UpdateBenchScores, owner,
+                     benches[j], centroid_norms.data(), &scores[j]);
       }
-      group->wait_finish();
+      if (auto status = tasks.wait(); status != ailego::LloydStatus::kOk)
+        return status;
 
       //! Select the better centroid randomly
       float x = scores[0];
@@ -133,10 +136,12 @@ class Kmc2CentroidsGenerator {
       }
       centroids->append(benches[xj], benches.dimension());
     }  // end of for
+    return ailego::LloydStatus::kOk;
   }
 
   //! Initialize centroids with K-MC2
-  void init_centroids_afkmc2(OwnerType *owner, ThreadPoolType &pool) const {
+  ailego::LloydStatus init_centroids_afkmc2(OwnerType *owner,
+                                            ThreadPoolType &pool) const {
     const auto &matrix = owner->feature_matrix();
     const auto &cache = owner->feature_cache();
 
@@ -147,29 +152,27 @@ class Kmc2CentroidsGenerator {
     RandomSelectBenches(cache, matrix, 1, owner->mutable_centroids());
 
     // Make a thread group
-    auto group = pool.make_group();
+    ailego::LloydTasks tasks(pool);
     if (!matrix.empty()) {
       size_t n = matrix.count() / BatchCount;
       size_t c = std::max<size_t>(n / pool.count() / 2u, 1u);
       size_t m = n / c * c;
 
       for (size_t i = 0; i != m; i += c) {
-        group->submit(
-            ailego::Closure::New(&Kmc2CentroidsGenerator::UpdateMatrixScores,
-                                 owner, i, i + c, &probs[0]));
+        tasks.submit(&Kmc2CentroidsGenerator::UpdateMatrixScores, owner, i,
+                     i + c, &probs[0]);
       }
       for (size_t i = m; i != n; i += 1) {
-        group->submit(
-            ailego::Closure::New(&Kmc2CentroidsGenerator::UpdateMatrixScores,
-                                 owner, i, i + 1, &probs[0]));
+        tasks.submit(&Kmc2CentroidsGenerator::UpdateMatrixScores, owner, i,
+                     i + 1, &probs[0]);
       }
     }
     if (!cache.empty()) {
-      group->submit(
-          ailego::Closure::New(&Kmc2CentroidsGenerator::UpdateCacheScores,
-                               owner, &probs[matrix.count()]));
+      tasks.submit(&Kmc2CentroidsGenerator::UpdateCacheScores, owner,
+                   &probs[matrix.count()]);
     }
-    group->wait_finish();
+    if (auto status = tasks.wait(); status != ailego::LloydStatus::kOk)
+      return status;
 
     // Update probabilities
     NormalizeProbabilities(&probs);
@@ -189,11 +192,11 @@ class Kmc2CentroidsGenerator {
       // Update bench scores
       scores.resize(benches.count());
       for (size_t j = 0; j != scores.size(); ++j) {
-        group->submit(ailego::Closure::New(
-            &Kmc2CentroidsGenerator::UpdateBenchScores, owner, benches[j],
-            centroid_norms.data(), &scores[j]));
+        tasks.submit(&Kmc2CentroidsGenerator::UpdateBenchScores, owner,
+                     benches[j], centroid_norms.data(), &scores[j]);
       }
-      group->wait_finish();
+      if (auto status = tasks.wait(); status != ailego::LloydStatus::kOk)
+        return status;
 
       // Update scores with probabilities
       for (size_t j = 0; j != scores.size(); ++j) {
@@ -213,6 +216,7 @@ class Kmc2CentroidsGenerator {
       }
       owner->mutable_centroids()->append(benches[xj], benches.dimension());
     }  // end of for
+    return ailego::LloydStatus::kOk;
   }
 
   //! Update matrix score

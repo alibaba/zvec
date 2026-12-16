@@ -16,13 +16,74 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <functional>
+#include <new>
 #include <random>
+#include <type_traits>
+#include <utility>
 #include <ailego/parallel/lock.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/ailego/utility/type_helper.h>
 
 namespace zvec {
 namespace ailego {
+
+enum class LloydStatus { kOk, kCentroidMismatch, kNoMemory, kError };
+
+template <class Fn>
+[[nodiscard]] LloydStatus RunLloyd(Fn &&fn) noexcept {
+  try {
+    if constexpr (std::is_void_v<std::invoke_result_t<Fn>>) {
+      fn();
+      return LloydStatus::kOk;
+    } else {
+      return fn();
+    }
+  } catch (const std::bad_alloc &) {
+    return LloydStatus::kNoMemory;
+  } catch (...) {
+    return LloydStatus::kError;
+  }
+}
+
+// One group per Lloyd round or KMC2 initialization. Keep the first failure
+// from either side of the queue and drain submitted work before consuming
+// results or releasing the buffers referenced by the tasks.
+template <class Pool>
+class LloydTasks {
+ public:
+  explicit LloydTasks(Pool &pool) : group_(pool.make_group()) {
+    if (!group_) status_ = LloydStatus::kError;
+  }
+
+  template <class Fn, class... Args>
+  void submit(Fn fn, Args... args) {
+    if (status_.load() != LloydStatus::kOk) return;
+    record(RunLloyd([&] {
+      group_->submit(Closure::New([this, fn, args...] {
+        if (status_.load() == LloydStatus::kOk) {
+          record(RunLloyd([&] { return std::invoke(fn, args...); }));
+        }
+      }));
+    }));
+  }
+
+  [[nodiscard]] LloydStatus wait() {
+    if (group_) group_->wait_finish();
+    return status_.load();
+  }
+
+ private:
+  void record(LloydStatus status) {
+    if (status == LloydStatus::kOk) return;
+    LloydStatus expected = LloydStatus::kOk;
+    status_.compare_exchange_strong(expected, status);
+  }
+
+  decltype(std::declval<Pool &>().make_group()) group_;
+  std::atomic<LloydStatus> status_{LloydStatus::kOk};
+};
 
 /*! Random Centroids Generator
  */
@@ -144,19 +205,32 @@ class LloydCluster {
 
   //! Initialize centroids
   template <typename G = RandomCentroidsGenerator<LloydCluster, ThreadPoolType>>
-  void init_centroids(ThreadPoolType &pool, const G &g = G()) {
-    g(this, pool);
+  [[nodiscard]] LloydStatus init_centroids(ThreadPoolType &pool,
+                                           const G &g = G()) {
+    auto status = RunLloyd([&] { return g(this, pool); });
+    if (status != LloydStatus::kOk) {
+      centroids_.clear();
+      return status;
+    }
+    return centroids_.count() == k_value_ ? LloydStatus::kOk
+                                          : LloydStatus::kCentroidMismatch;
   }
 
-  //! Cluster one time
+  //! Cluster one time. Do not update the centroids or cost on worker failure.
   template <typename ThreadPoolType>
-  bool cluster_once(ThreadPoolType &pool, double *cost) {
+  [[nodiscard]] LloydStatus cluster_once(ThreadPoolType &pool, double *cost) {
+    return RunLloyd([&] { return cluster_once_impl(pool, cost); });
+  }
+
+ private:
+  template <typename ThreadPoolType>
+  LloydStatus cluster_once_impl(ThreadPoolType &pool, double *cost) {
     if (centroids_.empty()) {
-      RandomCentroidsGenerator<LloydCluster, ThreadPoolType> g;
-      this->init_centroids(pool, g);
+      auto status = init_centroids(pool);
+      if (status != LloydStatus::kOk) return status;
     }
     if (centroids_.count() != k_value_) {
-      return false;
+      return LloydStatus::kCentroidMismatch;
     }
     context_.reset(centroids_.count(), centroids_.dimension());
 
@@ -173,25 +247,23 @@ class LloydCluster {
     }
 
     // Using thread pool
-    auto group = pool.make_group();
+    LloydTasks tasks(pool);
     if (!feature_matrix_.empty()) {
       size_t n = feature_matrix_.count() / BatchCount;
       size_t c = std::max<size_t>(n / pool.count() / 2u, 1u);
       size_t m = n / c * c;
 
       for (size_t i = 0; i != m; i += c) {
-        group->submit(Closure::New(this, &LloydCluster::cluster_matrix_features,
-                                   i, i + c));
+        tasks.submit(&LloydCluster::cluster_matrix_features, this, i, i + c);
       }
       for (size_t i = m; i != n; i += 1) {
-        group->submit(Closure::New(this, &LloydCluster::cluster_matrix_features,
-                                   i, i + 1));
+        tasks.submit(&LloydCluster::cluster_matrix_features, this, i, i + 1);
       }
     }
     if (!feature_cache_.empty()) {
-      group->submit(Closure::New(this, &LloydCluster::cluster_cache_features));
+      tasks.submit(&LloydCluster::cluster_cache_features, this);
     }
-    group->wait_finish();
+    if (auto status = tasks.wait(); status != LloydStatus::kOk) return status;
 
     *cost = 0.0;
     for (size_t i = 0, n = centroids_.count(); i != n; ++i) {
@@ -207,9 +279,10 @@ class LloydCluster {
       }
     }
 
-    return true;
+    return LloydStatus::kOk;
   }
 
+ public:
   //! Retrieve the controids
   ContainerType *mutable_centroids() {
     return &centroids_;

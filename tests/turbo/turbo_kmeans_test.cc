@@ -33,6 +33,103 @@ using SmallInnerProductKmeans =
 using SmallInnerProductKmc2Generator =
     turbo::Kmc2CentroidsGenerator<SmallInnerProductKmeans, ailego::ThreadPool>;
 
+namespace {
+
+struct RejectSecondSubmission {
+  struct Group {
+    ailego::ClosureHandler pending;
+    bool reject = true;
+    int submitted = 0;
+    bool waited = false;
+    void submit(ailego::ClosureHandler task) {
+      if (!reject) {
+        task->run();
+        return;
+      }
+      if (++submitted == 2) throw std::bad_alloc();
+      pending = std::move(task);
+    }
+    void wait_finish() {
+      waited = true;
+      if (pending) pending->run();
+      pending.reset();
+    }
+  };
+  bool reject = true;
+  std::shared_ptr<Group> group;
+  auto make_group() {
+    group = std::make_shared<Group>();
+    group->reject = reject;
+    return group;
+  }
+  size_t count() const {
+    return 1;
+  }
+};
+
+TEST(LloydStatusTest, FailedSubmissionDrainsInitializationAndAssignment) {
+  using Pool = RejectSecondSubmission;
+  using Algo = turbo::NumericalKmeans<float, Pool>;
+  Pool pool;
+  Algo algorithm(2, 4);
+  float row[4] = {};
+  for (int i = 0; i < 65; ++i) {
+    row[0] = i;
+    algorithm.append(row, 4);
+  }
+  for (bool af : {false, true}) {
+    turbo::Kmc2CentroidsGenerator<Algo, Pool> g;
+    g.set_assumption_free(af);
+    EXPECT_EQ(ailego::LloydStatus::kNoMemory,
+              algorithm.init_centroids(pool, g));
+    EXPECT_TRUE(pool.group->waited);
+    EXPECT_FALSE(pool.group->pending);
+    EXPECT_TRUE(algorithm.centroids().empty());
+  }
+  ASSERT_EQ(ailego::LloydStatus::kOk, algorithm.init_centroids(pool));
+  double cost = -1;
+  EXPECT_EQ(ailego::LloydStatus::kNoMemory,
+            algorithm.cluster_once(pool, &cost));
+  EXPECT_TRUE(pool.group->waited);
+  EXPECT_FALSE(pool.group->pending);
+  EXPECT_EQ(-1, cost);
+  pool.reject = false;
+  EXPECT_EQ(ailego::LloydStatus::kOk, algorithm.cluster_once(pool, &cost));
+  EXPECT_GE(cost, 0);
+}
+
+struct FailingDistance : turbo::NumericalKmeansContext<float> {
+  static void Distance(const float *, const float *, size_t, float *) {
+    throw std::runtime_error("injected distance failure");
+  }
+};
+
+TEST(LloydStatusTest, DistinguishesMissingCentroidsFromWorkerExceptions) {
+  using Pool = ailego::ThreadPool;
+  using Algo = turbo::NumericalKmeans<float, Pool, FailingDistance>;
+  Pool pool(1, false);
+  Algo algorithm(2, 4);
+  const float row[4] = {};
+  algorithm.append(row, 4);
+  EXPECT_EQ(ailego::LloydStatus::kCentroidMismatch,
+            algorithm.init_centroids(pool));
+  double cost = -1;
+  EXPECT_EQ(ailego::LloydStatus::kCentroidMismatch,
+            algorithm.cluster_once(pool, &cost));
+  turbo::Kmc2CentroidsGenerator<Algo, Pool> g;
+  for (bool af : {false, true}) {
+    g.set_assumption_free(af);
+    EXPECT_EQ(ailego::LloydStatus::kError, algorithm.init_centroids(pool, g));
+    EXPECT_TRUE(algorithm.centroids().empty());
+  }
+  algorithm.mutable_centroids()->append(row, 4);
+  algorithm.mutable_centroids()->append(row, 4);
+  EXPECT_EQ(ailego::LloydStatus::kError, algorithm.cluster_once(pool, &cost));
+  EXPECT_EQ(-1, cost);
+}
+
+}  // namespace
+
 TEST(NumericalInnerProductKmeans, Kmc2UsesCosineWeightForNormalizedVectors) {
   SmallInnerProductKmeans kmeans(1, 2, true);
   const float centroid[] = {1.0f, 0.0f};
@@ -159,7 +256,7 @@ TEST(NumericalKmeans, FP32_General) {
   double prev_sse = 0.0;
   for (size_t i = 0; i < 20; ++i) {
     double sse = 0.0;
-    EXPECT_TRUE(kmeans.cluster_once(pool, &sse));
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans.cluster_once(pool, &sse));
     printf("(%zu) SSE: %f -> %f = %f\n", i, prev_sse, sse, sse - prev_sse);
     prev_sse = sse;
   }
@@ -193,7 +290,7 @@ TEST(NumericalKmeans, FP16_General) {
   double prev_sse = 0.0;
   for (size_t i = 0; i < 20; ++i) {
     double sse = 0.0;
-    EXPECT_TRUE(kmeans.cluster_once(pool, &sse));
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans.cluster_once(pool, &sse));
     printf("(%zu) SSE: %f -> %f = %f\n", i, prev_sse, sse, sse - prev_sse);
     prev_sse = sse;
   }
@@ -227,7 +324,7 @@ TEST(NumericalKmeans, INT8_General) {
   double prev_sse = 0.0;
   for (size_t i = 0; i < 20; ++i) {
     double sse = 0.0;
-    EXPECT_TRUE(kmeans.cluster_once(pool, &sse));
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans.cluster_once(pool, &sse));
     printf("(%zu) SSE: %f -> %f = %f\n", i, prev_sse, sse, sse - prev_sse);
     prev_sse = sse;
   }
@@ -270,13 +367,13 @@ TEST(NibbleKmeans, INT4_General) {
         kmeans1;
     turbo::Kmc2CentroidsGenerator<decltype(kmeans1_ref), ailego::ThreadPool> g;
 
-    kmeans1.init_centroids(pool);
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans1.init_centroids(pool));
 
     g.set_chain_length(20);
-    kmeans1.init_centroids(pool, g);
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans1.init_centroids(pool, g));
 
     g.set_assumption_free(true);
-    kmeans1.init_centroids(pool, g);
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans1.init_centroids(pool, g));
 
     // Shared centroids
     auto centroids = kmeans1.centroids();
@@ -293,8 +390,8 @@ TEST(NibbleKmeans, INT4_General) {
   for (size_t i = 0; i < 18; ++i) {
     double sse1 = 0.0;
     double sse2 = 0.0;
-    EXPECT_TRUE(kmeans1.cluster_once(pool, &sse1));
-    EXPECT_TRUE(kmeans2.cluster_once(pool, &sse2));
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans1.cluster_once(pool, &sse1));
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans2.cluster_once(pool, &sse2));
     printf("1: (%zu) SSE: %f -> %f = %f\n", i, prev_sse1, sse1,
            sse1 - prev_sse1);
     printf("2: (%zu) SSE: %f -> %f = %f\n", i, prev_sse2, sse2,
@@ -341,7 +438,7 @@ TEST(NumericalKmeans, FP32_General_InnerProduct) {
   double prev_sse = 0.0;
   for (size_t i = 0; i < 20; ++i) {
     double sse = 0.0;
-    EXPECT_TRUE(kmeans.cluster_once(pool, &sse));
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans.cluster_once(pool, &sse));
     printf("(%zu) SSE: %f -> %f = %f\n", i, prev_sse, sse, sse - prev_sse);
     prev_sse = sse;
   }
@@ -409,7 +506,7 @@ TEST(NumericalKmeans, FP16_General_InnerProduct) {
   double prev_sse = 0.0;
   for (size_t i = 0; i < 20; ++i) {
     double sse = 0.0;
-    EXPECT_TRUE(kmeans.cluster_once(pool, &sse));
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans.cluster_once(pool, &sse));
     printf("(%zu) SSE: %f -> %f = %f\n", i, prev_sse, sse, sse - prev_sse);
     prev_sse = sse;
   }
@@ -443,7 +540,7 @@ TEST(NumericalKmeans, INT8_General_InnerProduct) {
   double prev_sse = 0.0;
   for (size_t i = 0; i < 20; ++i) {
     double sse = 0.0;
-    EXPECT_TRUE(kmeans.cluster_once(pool, &sse));
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans.cluster_once(pool, &sse));
     printf("(%zu) SSE: %f -> %f = %f\n", i, prev_sse, sse, sse - prev_sse);
     prev_sse = sse;
   }
@@ -477,7 +574,7 @@ TEST(NumericalKmeans, FP32_General_InnerProduct_Spherical) {
   double prev_sse = 0.0;
   for (size_t i = 0; i < 20; ++i) {
     double sse = 0.0;
-    EXPECT_TRUE(kmeans.cluster_once(pool, &sse));
+    ASSERT_EQ(ailego::LloydStatus::kOk, kmeans.cluster_once(pool, &sse));
     printf("(%zu) SSE: %f -> %f = %f\n", i, prev_sse, sse, sse - prev_sse);
     prev_sse = sse;
   }
