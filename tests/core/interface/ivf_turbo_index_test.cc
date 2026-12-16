@@ -1002,10 +1002,9 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
     EXPECT_EQ(0, pool.init(previous));
   });
 
-  // Dynamically pick an FP32 256-row dimension whose matrix is just slightly
-  // larger than storage overhead + one batch (crossover point), so a naive
-  // cost comparison would page and fail under cold-start overhead, while
-  // resident fits within `crossover_room`.
+  // Dynamically pick an FP32 256-row dimension at the crossover point:
+  // `resident_dim` stays resident (below EstimatedOverheadBytes + batch),
+  // while `crossover_dim` auto-pages cleanly even on cold start.
   constexpr uint32_t kCrossoverCount = 256U;
   ASSERT_EQ(0, pool.init(32UL << 20));
   uint32_t crossover_dim = 1024U;
@@ -1020,6 +1019,12 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
     if (matrix_bytes > paging_overhead) break;
     crossover_dim += 2U;
   }
+  const uint32_t resident_dim = crossover_dim - 2U;
+  const size_t resident_matrix =
+      static_cast<size_t>(kCrossoverCount) * resident_dim * sizeof(float);
+  const size_t resident_batch =
+      static_cast<size_t>(kTrainingBatch) * resident_dim * sizeof(float);
+  const size_t resident_room = resident_matrix + resident_batch + (200UL << 10);
   const size_t crossover_matrix =
       static_cast<size_t>(kCrossoverCount) * crossover_dim * sizeof(float);
   const size_t crossover_batch =
@@ -1031,9 +1036,10 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
       {64U, 13824U, (13UL << 20) / 2, 0U, false},
       {64U, 16384U, (13UL << 20) / 2, 0U, false},
       {32U, 32768U, 9UL << 20, 0U, false},
+      {kCrossoverCount, resident_dim, resident_room, 0U, false},
+      {kCrossoverCount, resident_dim, resident_room, 32U, false},
+      {kCrossoverCount, resident_dim, resident_room, 32U, true},
       {kCrossoverCount, crossover_dim, crossover_room, 0U, false},
-      {kCrossoverCount, crossover_dim, crossover_room, 32U, false},
-      {kCrossoverCount, crossover_dim, crossover_room, 32U, true},
   };
   for (const auto &c : cases) {
     SCOPED_TRACE(::testing::Message()
@@ -1079,18 +1085,17 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
 
   if (!cold_child) {
     // 1. Budgeted in-memory StableMultiPassIndexHolder matches plain
-    // MultiPassIndexHolder at the crossover point: neither triggers paging
-    // when net paging savings fall below the minimum threshold.
+    // MultiPassIndexHolder just below the paging crossover: both stay resident.
     {
       ASSERT_EQ(0, pool.init(32UL << 20));
-      core::IndexMeta meta(core::IndexMeta::DT_FP32, crossover_dim);
+      core::IndexMeta meta(core::IndexMeta::DT_FP32, resident_dim);
       meta.set_metric("SquaredEuclidean", 0, ailego::Params());
       auto stable_holder = std::make_shared<
-          StableMultiPassIndexHolder<core::IndexMeta::DT_FP32>>(crossover_dim);
-      stable_holder->reserve_budgeted(kCrossoverCount, crossover_matrix);
+          StableMultiPassIndexHolder<core::IndexMeta::DT_FP32>>(resident_dim);
+      stable_holder->reserve_budgeted(kCrossoverCount, resident_matrix);
       auto plain_holder = std::make_shared<
-          core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(crossover_dim);
-      ailego::NumericalVector<float> vec(crossover_dim);
+          core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(resident_dim);
+      ailego::NumericalVector<float> vec(resident_dim);
       for (uint32_t i = 0; i < kCrossoverCount; ++i) {
         vec[0] = static_cast<float>(i);
         stable_holder->emplace(i, vec);
@@ -1106,7 +1111,7 @@ TEST(IVFTraining, AutoPagingPrefersResidentWhenPagingCostsMore) {
       params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
       auto threads = std::make_shared<core::SingleQueueIndexThreads>(1, false);
       const size_t tight_resident =
-          crossover_matrix + crossover_batch + (128UL << 10);
+          resident_matrix + resident_batch + (128UL << 10);
       for (const core::IndexHolder::Pointer &h :
            {core::IndexHolder::Pointer(plain_holder),
             core::IndexHolder::Pointer(stable_holder)}) {
@@ -1376,6 +1381,143 @@ TEST(IVFTraining, BudgetedTrainingMonotonicityAndRecovery) {
       EXPECT_EQ(baseline_ext, pool.external_used());
       EXPECT_EQ(0, run_train(generous_room, /*force_paging=*/false));
       EXPECT_EQ(baseline_ext, pool.external_used());
+    }
+  }
+
+  // 2b. Medium matrices (512x2048 and 576x2048 FP32) whose net paging saving
+  // exceeds cold-start overhead must auto-page across MultiPassIndexHolder,
+  // BufferReadStorage, and BufferStorage without OOM or capacity-wait timeouts.
+  {
+    constexpr uint32_t kMedDim = 2048U;
+    ASSERT_EQ(0, pool.init(64UL << 20));
+    core::IndexMeta meta(core::IndexMeta::DT_FP32, kMedDim);
+    meta.set_metric("SquaredEuclidean", 0, ailego::Params());
+    ailego::Params level, params;
+    level.set(core::CLUSTER_BUDGET_WORKSPACE, true);
+    level.set(core::OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, 0U);
+    level.set(core::OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
+    params.set(key, level);
+    params.set(core::PARAM_IVF_BUILDER_CENTROID_COUNT, "1");
+
+    // 576 x 2048 pure in-memory MultiPassIndexHolder under 4.5 / 4.625 MiB
+    // (smaller than the 4.75 MiB resident matrix + batch).
+    {
+      constexpr uint32_t kMemCount = 576U;
+      auto mem_holder = std::make_shared<
+          core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(kMedDim);
+      ailego::NumericalVector<float> vec(kMedDim);
+      for (uint32_t i = 0; i < kMemCount; ++i) {
+        vec[0] = static_cast<float>(i);
+        mem_holder->emplace(i, vec);
+      }
+      for (const size_t room :
+           {(9UL << 20) / 2, (37UL << 20) / 8}) {  // 4.5 MiB, 4.625 MiB
+        SCOPED_TRACE(::testing::Message() << "mem_576x2048 room=" << room);
+        core::IVFBuilder builder;
+        ASSERT_EQ(0, builder.init(meta, params));
+        const size_t fixed = pool.external_used() + pool.metadata_used();
+        ASSERT_GT(pool.capacity(), fixed + room);
+        ailego::MemoryReservation filler;
+        filler.add(pool.capacity() - fixed - room);
+        ASSERT_EQ(0, builder.train(threads, mem_holder));
+      }
+    }
+
+    // 512 x 2048 FlatSearcherProvider over both BufferReadStorage and real
+    // BufferStorage at tight budgets (4.375 MiB, 4.5 MiB, and 4,735,263 B)
+    // with zero capacity-wait timeouts.
+    {
+      constexpr uint32_t kFlatCount = 512U;
+      auto flat_holder = std::make_shared<
+          core::MultiPassIndexHolder<core::IndexMeta::DT_FP32>>(kMedDim);
+      ailego::NumericalVector<float> vec(kMedDim);
+      for (uint32_t i = 0; i < kFlatCount; ++i) {
+        vec[0] = static_cast<float>(i);
+        flat_holder->emplace(i, vec);
+      }
+      const std::string dump_file = path + ".512.flat";
+      const std::string bp_file = path + ".512.bp";
+      auto remove_files = ailego::ScopeGuard::Make([&] {
+        test_util::RemoveTestFiles(dump_file);
+        test_util::RemoveTestFiles(bp_file);
+      });
+      test_util::RemoveTestFiles(dump_file);
+      test_util::RemoveTestFiles(bp_file);
+
+      auto flat_builder = core::IndexFactory::CreateBuilder("FlatBuilder");
+      ASSERT_NE(nullptr, flat_builder);
+      ASSERT_EQ(0, flat_builder->init(meta, ailego::Params()));
+      ASSERT_EQ(0, flat_builder->build(threads, flat_holder));
+      auto dumper = core::IndexFactory::CreateDumper("FileDumper");
+      ASSERT_NE(nullptr, dumper);
+      ASSERT_EQ(0, dumper->create(dump_file));
+      ASSERT_EQ(0, flat_builder->dump(dumper));
+      ASSERT_EQ(0, dumper->close());
+
+      // Materialize a real BufferStorage copy of the Flat index segments.
+      {
+        auto src = core::IndexFactory::CreateStorage("MMapFileReadStorage");
+        auto dst = core::IndexFactory::CreateStorage("BufferStorage");
+        ASSERT_NE(nullptr, src);
+        ASSERT_NE(nullptr, dst);
+        ASSERT_EQ(0, src->init(ailego::Params()));
+        ASSERT_EQ(0, src->open(dump_file, false));
+        ASSERT_EQ(0, dst->init(ailego::Params()));
+        ASSERT_EQ(0, dst->open(bp_file, true));
+        for (const auto &entry : src->get_all()) {
+          if (dst->has(entry.first)) continue;
+          const size_t sz = entry.second->data_size();
+          ASSERT_EQ(0, dst->append(entry.first, sz));
+          auto seg = dst->get(entry.first);
+          std::vector<uint8_t> bytes(sz);
+          ASSERT_EQ(sz, entry.second->fetch(0, bytes.data(), sz));
+          ASSERT_EQ(sz, seg->write(0, bytes.data(), sz));
+          seg->update_data_crc(entry.second->data_crc());
+        }
+        ASSERT_EQ(0, dst->flush());
+        ASSERT_EQ(0, dst->close());
+        ASSERT_EQ(0, src->close());
+      }
+
+      struct StorageCase {
+        const char *storage_class;
+        std::string file;
+        std::vector<size_t> rooms;
+      };
+      const std::vector<StorageCase> storage_cases = {
+          {"BufferReadStorage", dump_file, {(35UL << 20) / 8}},
+          {"BufferStorage",
+           bp_file,
+           {(35UL << 20) / 8, (9UL << 20) / 2, size_t{4735263}}},
+      };
+      for (const auto &sc : storage_cases) {
+        SCOPED_TRACE(sc.storage_class);
+        ASSERT_EQ(0, pool.init(64UL << 20));
+        auto storage = core::IndexFactory::CreateStorage(sc.storage_class);
+        ASSERT_NE(nullptr, storage);
+        ASSERT_EQ(0, storage->init(ailego::Params()));
+        ASSERT_EQ(0, storage->open(sc.file, false));
+        auto searcher = core::IndexFactory::CreateSearcher("FlatSearcher");
+        ASSERT_NE(nullptr, searcher);
+        ASSERT_EQ(0, searcher->init(ailego::Params()));
+        ASSERT_EQ(0, searcher->load(storage, nullptr));
+        auto provider = searcher->create_provider();
+        ASSERT_NE(nullptr, provider);
+
+        const auto before_timeouts = pool.stats().capacity_wait_timeouts;
+        for (const size_t room : sc.rooms) {
+          SCOPED_TRACE(::testing::Message()
+                       << sc.storage_class << " room=" << room);
+          core::IVFBuilder builder;
+          ASSERT_EQ(0, builder.init(meta, params));
+          const size_t fixed = pool.external_used() + pool.metadata_used();
+          ASSERT_GT(pool.capacity(), fixed + room);
+          ailego::MemoryReservation filler;
+          filler.add(pool.capacity() - fixed - room);
+          ASSERT_EQ(0, builder.train(threads, provider));
+        }
+        EXPECT_EQ(before_timeouts, pool.stats().capacity_wait_timeouts);
+      }
     }
   }
 

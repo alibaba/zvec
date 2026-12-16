@@ -184,16 +184,10 @@ class OptKmeansAlgorithm : public WorkspaceCluster {
         const size_t batch_bytes = Algorithm::BatchCount * bytes;
         const size_t overhead =
             TemporaryBufferStorage::EstimatedOverheadBytes(matrix_bytes);
-        // Decide purely from matrix size vs paging overhead, independent of
-        // remaining pool headroom, and require a clear net workspace saving
-        // before opening temporary storage.
-        const size_t min_paging_savings =
-            std::max<size_t>(1UL << 20, overhead / 4);
-        const size_t net_saving =
-            matrix_bytes > batch_bytes && matrix_bytes - batch_bytes > overhead
-                ? matrix_bytes - batch_bytes - overhead
-                : 0;
-        page_matrix = net_saving >= min_paging_savings;
+        // Decide purely from matrix size vs storage + batch overhead,
+        // independent of remaining pool headroom.
+        page_matrix =
+            matrix_bytes > batch_bytes && matrix_bytes - batch_bytes > overhead;
       }
       if (page_matrix && matrix_bytes != 0) {
         int ret = TemporaryBufferStorage::CreateWithDefault(

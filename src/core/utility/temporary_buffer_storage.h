@@ -48,7 +48,9 @@ class TemporaryBufferStorage {
   TemporaryBufferStorage &operator=(const TemporaryBufferStorage &) = delete;
 
   // Minimum Buffer Pool overhead for a single-segment temporary workspace:
-  // file header + segment page table + AIO staging + one resident page.
+  // file header + segment page table + AIO staging + one resident page +
+  // conservative page-aligned cold-start overhead (storage descriptors,
+  // eviction queue, and page allocator structures).
   static size_t EstimatedOverheadBytes(size_t payload_bytes) {
     if (payload_bytes == 0) return 0;
     constexpr size_t kHeaderBytes = 4096UL;
@@ -60,8 +62,15 @@ class TemporaryBufferStorage {
     const size_t metadata =
         ailego::VecBufferPool::metadata_bytes_for_page_count(page_count, true);
     const size_t page = ailego::MemoryLimitPool::page_buffer_size();
-    return metadata <= std::numeric_limits<size_t>::max() - page
-               ? metadata + page
+    constexpr size_t kColdStartMinBytes = 192UL << 10;
+    const size_t cold_start =
+        page != 0 ? ((kColdStartMinBytes + page - 1) / page) * page
+                  : kColdStartMinBytes;
+    const size_t extra = page <= std::numeric_limits<size_t>::max() - cold_start
+                             ? page + cold_start
+                             : std::numeric_limits<size_t>::max();
+    return metadata <= std::numeric_limits<size_t>::max() - extra
+               ? metadata + extra
                : std::numeric_limits<size_t>::max();
   }
 
