@@ -174,6 +174,9 @@ class SegmentImpl : public Segment,
       const std::optional<std::vector<std::string>> &output_fields,
       bool include_vector) override;
 
+  bool populate_doc_vectors_unsafe(int segment_doc_id, uint64_t g_doc_id,
+                                   Doc *doc) const;
+
   CombinedVectorColumnIndexer::Ptr get_combined_vector_indexer(
       const std::string &field_name) const override;
 
@@ -1569,6 +1572,18 @@ Result<Doc::Ptr> SegmentImpl::fetch_doc_result(
   if (!include_vector) {
     return doc;
   }
+  if (!populate_doc_vectors_unsafe(segment_doc_id, g_doc_id, doc.get())) {
+    return Doc::Ptr(nullptr);
+  }
+  return doc;
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                    "Insufficient memory to fetch document"));
+}
+
+bool SegmentImpl::populate_doc_vectors_unsafe(int segment_doc_id,
+                                              uint64_t g_doc_id,
+                                              Doc *doc) const {
   for (const auto &field : collection_schema_->vector_fields()) {
     int block_idx = find_persist_block_id(BlockType::VECTOR_INDEX,
                                           segment_doc_id, field->name());
@@ -1594,11 +1609,11 @@ Result<Doc::Ptr> SegmentImpl::fetch_doc_result(
               "vector indexer fetch failed, block_doc_id: %d, block_idx: %d, "
               "segment_doc_id: %d",
               block_doc_id, block_idx, segment_doc_id);
-          return Doc::Ptr(nullptr);
+          return false;
         }
         const auto &vector_buffer = fetch_result.value();
         auto status =
-            ConvertVectorDataBufferToDocField(field, vector_buffer, doc.get());
+            ConvertVectorDataBufferToDocField(field, vector_buffer, doc);
         if (!status.ok()) {
           LOG_ERROR("convert vector data buffer to doc field failed %s",
                     status.message().c_str());
@@ -1630,8 +1645,8 @@ Result<Doc::Ptr> SegmentImpl::fetch_doc_result(
             continue;
           }
           const auto &vector_buffer = fetch_result.value();
-          auto status = ConvertVectorDataBufferToDocField(field, vector_buffer,
-                                                          doc.get());
+          auto status =
+              ConvertVectorDataBufferToDocField(field, vector_buffer, doc);
           if (!status.ok()) {
             LOG_ERROR("convert vector data buffer to doc field failed %s",
                       status.message().c_str());
@@ -1643,11 +1658,7 @@ Result<Doc::Ptr> SegmentImpl::fetch_doc_result(
       }
     }
   }
-
-  return doc;
-} catch (const std::bad_alloc &) {
-  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
-                                    "Insufficient memory to fetch document"));
+  return true;
 }
 
 DocPtrList SegmentImpl::fetch_batch(
@@ -1662,7 +1673,7 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
     const std::vector<uint64_t> &doc_ids,
     const std::optional<std::vector<std::string>> &output_fields,
     bool include_vector) try {
-  if (include_vector || doc_ids.size() < 2) {
+  if (doc_ids.size() < 2) {
     return Segment::fetch_batch_result(doc_ids, output_fields, include_vector);
   }
   std::shared_lock<std::shared_mutex> lock(seg_mtx_);
@@ -1671,81 +1682,108 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
     return Segment::fetch_batch_result(doc_ids, output_fields, include_vector);
   };
   const auto columns = fetch_columns(output_fields);
-  // Separate column files retain the existing reconstruction and error
-  // semantics. Shared row layouts can use a single batched table read.
-  auto shared_layout = [&](const BlockMeta &block) {
-    size_t present = 0;
-    for (const auto &column : columns) {
-      present += block.contain_column(column);
-    }
-    return present == 0 || present == columns.size();
-  };
-  for (const auto &block : get_persist_block_metas(BlockType::SCALAR)) {
-    if (!shared_layout(block)) return fallback();
-  }
-  if (segment_meta_->has_writing_forward_block() &&
-      !shared_layout(segment_meta_->writing_forward_block().value())) {
-    return fallback();
-  }
 
+  struct RowTarget {
+    int row;
+    size_t pos;
+  };
   DocPtrList result(doc_ids.size());
-  std::vector<int> rows;
-  std::vector<size_t> positions;
-  rows.reserve(doc_ids.size());
-  positions.reserve(doc_ids.size());
+  std::vector<RowTarget> targets;
+  targets.reserve(doc_ids.size());
   for (size_t pos = 0; pos < doc_ids.size(); ++pos) {
     auto it = std::lower_bound(doc_ids_.begin(), doc_ids_.end(), doc_ids[pos]);
     if (it == doc_ids_.end() || *it != doc_ids[pos]) continue;
-    rows.push_back(static_cast<int>(it - doc_ids_.begin()));
-    positions.push_back(pos);
+    targets.push_back({static_cast<int>(it - doc_ids_.begin()), pos});
   }
-  if (rows.empty()) return result;
-  auto table_res = fetch_unsafe(columns, rows);
-  if (!table_res.ok()) {
-    if (table_res.status().IsOutOfMemory()) {
-      return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
-                                        table_res.status().message()));
+  if (targets.empty()) return result;
+
+  // Sort by physical segment row so chunked reads follow physical order and
+  // preserve caller output positions via `pos`.
+  std::sort(targets.begin(), targets.end(),
+            [](const RowTarget &a, const RowTarget &b) {
+              return a.row < b.row || (a.row == b.row && a.pos < b.pos);
+            });
+
+  const bool need_vectors =
+      include_vector && !collection_schema_->vector_fields().empty();
+
+  // Keep the discovered chunk_size across subsequent chunks so large requests
+  // under tight budgets do not repeatedly probe oversized batches.
+  size_t chunk_size = targets.size();
+  size_t start = 0;
+  std::vector<int> chunk_rows;
+  while (start < targets.size()) {
+    const size_t count = std::min(chunk_size, targets.size() - start);
+    chunk_rows.resize(count);
+    for (size_t i = 0; i < count; ++i) {
+      chunk_rows[i] = targets[start + i].row;
     }
-    return fallback();
-  }
-  auto table = std::move(*table_res);
-  if (!table || table->num_rows() != static_cast<int64_t>(rows.size()) ||
-      table->num_columns() != static_cast<int>(columns.size()) ||
-      !table->Validate().ok()) {
-    return fallback();
-  }
-  DocPtrList docs(rows.size());
-  for (auto &doc : docs) doc = std::make_shared<Doc>();
-  for (size_t col = 0; col < columns.size(); ++col) {
-    const auto &name = columns[col];
-    if (table->field(col)->name() != name) return fallback();
-    size_t offset = 0;
-    for (const auto &chunk : table->column(col)->chunks()) {
-      if (name == GLOBAL_DOC_ID) {
-        auto ids = std::dynamic_pointer_cast<arrow::UInt64Array>(chunk);
-        if (!ids || ids->null_count() != 0) return fallback();
-        for (int64_t row = 0; row < ids->length(); ++row) {
-          docs[offset + row]->set_doc_id(ids->Value(row));
+
+    auto table_res = fetch_unsafe(columns, chunk_rows);
+    if (!table_res.ok()) {
+      if (table_res.status().IsOutOfMemory()) {
+        if (count == 1) {
+          return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                            table_res.status().message()));
         }
-      } else if (name == USER_ID) {
-        auto pks = std::dynamic_pointer_cast<arrow::StringArray>(chunk);
-        if (!pks || pks->null_count() != 0) return fallback();
-        for (int64_t row = 0; row < pks->length(); ++row) {
-          docs[offset + row]->set_pk(std::string(pks->GetView(row)));
+        chunk_size = std::max<size_t>(1, count / 2);
+        continue;
+      }
+      return fallback();
+    }
+    auto table = std::move(*table_res);
+    if (!table || table->num_rows() != static_cast<int64_t>(count) ||
+        table->num_columns() != static_cast<int>(columns.size()) ||
+        !table->Validate().ok()) {
+      return fallback();
+    }
+    DocPtrList docs(count);
+    for (auto &doc : docs) doc = std::make_shared<Doc>();
+    for (size_t col = 0; col < columns.size(); ++col) {
+      const auto &name = columns[col];
+      if (table->field(col)->name() != name) return fallback();
+      size_t offset = 0;
+      for (const auto &chunk : table->column(col)->chunks()) {
+        if (name == GLOBAL_DOC_ID) {
+          auto ids = std::dynamic_pointer_cast<arrow::UInt64Array>(chunk);
+          if (!ids || ids->null_count() != 0) return fallback();
+          for (int64_t row = 0; row < ids->length(); ++row) {
+            docs[offset + row]->set_doc_id(ids->Value(row));
+          }
+        } else if (name == USER_ID) {
+          auto pks = std::dynamic_pointer_cast<arrow::StringArray>(chunk);
+          if (!pks || pks->null_count() != 0) return fallback();
+          for (int64_t row = 0; row < pks->length(); ++row) {
+            docs[offset + row]->set_pk(std::string(pks->GetView(row)));
+          }
+        } else {
+          auto *field = collection_schema_->get_field(name);
+          if (!field || !ConvertArrowColumnToDocFields(chunk.get(), *field,
+                                                       docs.begin() + offset)
+                             .ok()) {
+            return fallback();
+          }
         }
-      } else {
-        auto *field = collection_schema_->get_field(name);
-        if (!field || !ConvertArrowColumnToDocFields(chunk.get(), *field,
-                                                     docs.begin() + offset)
-                           .ok()) {
-          return fallback();
+        offset += chunk->length();
+      }
+    }
+    // Release budgeted Arrow buffers before populating vectors or fetching the
+    // next chunk.
+    table.reset();
+
+    if (need_vectors) {
+      for (size_t i = 0; i < count; ++i) {
+        if (!populate_doc_vectors_unsafe(targets[start + i].row,
+                                         doc_ids[targets[start + i].pos],
+                                         docs[i].get())) {
+          docs[i].reset();
         }
       }
-      offset += chunk->length();
     }
-  }
-  for (size_t row = 0; row < rows.size(); ++row) {
-    result[positions[row]] = std::move(docs[row]);
+    for (size_t i = 0; i < count; ++i) {
+      result[targets[start + i].pos] = std::move(docs[i]);
+    }
+    start += count;
   }
   return result;
 } catch (const std::bad_alloc &) {

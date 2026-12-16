@@ -19,8 +19,10 @@
 #include <filesystem>
 #include <future>
 #include <mutex>
+#include <random>
 #include <set>
 #include <thread>
+#include <arrow/memory_pool.h>
 #include <gtest/gtest.h>
 #include <zvec/ailego/buffer/block_eviction_queue.h>
 #include <zvec/ailego/logger/logger.h>
@@ -29,6 +31,7 @@
 #include "db/common/constants.h"
 #include "db/common/file_helper.h"
 #include "db/index/common/version_manager.h"
+#include "db/index/storage/parquet_memory_pool.h"
 #include "db/index/storage/wal/wal_file.h"
 
 namespace zvec::test {
@@ -2189,6 +2192,222 @@ TEST_P(ParquetReadBudgetTest, CompletedScanReadersReleaseFooterPins) {
     }
     EXPECT_GT(pool.available(), 3u << 20);
     iter->close();
+  }
+}
+
+TEST_P(ParquetReadBudgetTest, DefaultBatchFetchSharesStreamingDecode) {
+  auto run_scenario = [&](bool with_vector, bool with_added_column) {
+    SCOPED_TRACE(std::string(with_vector ? "with_vector" : "scalar_only") +
+                 (with_added_column ? "+added_col" : ""));
+    if (collection_) {
+      ASSERT_TRUE(collection_->close().ok());
+      collection_.reset();
+    }
+    FileHelper::RemoveDirectory(path_);
+
+    constexpr int kRows = 2048;
+    CollectionSchema schema("batch_fetch_decode");
+    schema.set_max_doc_count_per_segment(10000);
+    schema.add_field(
+        std::make_shared<FieldSchema>("value", DataType::INT32, false));
+    schema.add_field(
+        std::make_shared<FieldSchema>("payload", DataType::STRING, false));
+    if (with_vector) {
+      schema.add_field(std::make_shared<FieldSchema>(
+          "vec", DataType::VECTOR_FP32, 8, false,
+          std::make_shared<FlatIndexParams>(MetricType::IP)));
+    }
+    ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+    for (int base = 0; base < kRows; base += 1024) {
+      const int batch_n = std::min(1024, kRows - base);
+      std::vector<Doc> docs(batch_n);
+      for (int j = 0; j < batch_n; ++j) {
+        const int i = base + j;
+        docs[j].set_pk("pk_" + std::to_string(i));
+        docs[j].set<int32_t>("value", i);
+        // 16 distinct 4 KiB strings (64 KiB dictionary on disk, 8 MiB
+        // materialized) so streaming fits easily in 10 MiB while full-column
+        // decode (~12 MiB peak) is refused.
+        const int bucket = i % 16;
+        std::string s = "p_" + std::to_string(bucket) + "_";
+        s.append(4096 - s.size(), static_cast<char>('a' + bucket));
+        docs[j].set<std::string>("payload", std::move(s));
+        if (with_vector) {
+          std::vector<float> v(8, 0.0f);
+          v[i % 8] = static_cast<float>(i + 1);
+          docs[j].set<std::vector<float>>("vec", std::move(v));
+        }
+      }
+      ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+    }
+    ASSERT_TRUE(collection_->flush().ok());
+    if (with_added_column) {
+      ASSERT_TRUE(collection_
+                      ->add_column(std::make_shared<FieldSchema>(
+                                       "extra", DataType::INT64, false),
+                                   "value + 10", {1})
+                      .ok());
+    }
+    ASSERT_NO_FATAL_FAILURE(reopen());
+
+    // Build tail 96 PKs with duplicates and a missing key mixed in.
+    std::vector<std::string> tail96;
+    tail96.reserve(99);
+    for (int i = kRows - 96; i < kRows; ++i) {
+      tail96.push_back("pk_" + std::to_string(i));
+    }
+    tail96.push_back("pk_" + std::to_string(kRows - 1));  // duplicate
+    tail96.push_back("pk_missing");
+
+    auto verify_docs = [&](const Result<DocPtrMap> &res,
+                           const std::vector<std::string> &keys,
+                           bool expect_vector) {
+      ASSERT_TRUE(res.has_value()) << res.error().message();
+      for (const auto &pk : keys) {
+        auto it = res->find(pk);
+        ASSERT_NE(it, res->end()) << pk;
+        if (pk == "pk_missing") {
+          EXPECT_EQ(it->second, nullptr);
+          continue;
+        }
+        ASSERT_NE(it->second, nullptr) << pk;
+        const int id = std::stoi(pk.substr(3));
+        auto val = it->second->get<int32_t>("value");
+        ASSERT_TRUE(val.has_value());
+        EXPECT_EQ(*val, id);
+        auto payload = it->second->get<std::string>("payload");
+        ASSERT_TRUE(payload.has_value());
+        EXPECT_EQ(payload->size(), 4096u);
+        EXPECT_EQ(payload->rfind("p_" + std::to_string(id % 16) + "_", 0), 0u);
+        if (with_added_column) {
+          auto extra = it->second->get<int64_t>("extra");
+          ASSERT_TRUE(extra.has_value());
+          EXPECT_EQ(*extra, id + 10);
+        }
+        if (with_vector) {
+          auto vec = it->second->get<std::vector<float>>("vec");
+          if (expect_vector) {
+            ASSERT_TRUE(vec.has_value());
+            ASSERT_EQ(vec->size(), 8u);
+            EXPECT_FLOAT_EQ((*vec)[id % 8], static_cast<float>(id + 1));
+          } else {
+            EXPECT_FALSE(vec.has_value());
+          }
+        }
+      }
+    };
+
+    // Under 10 MiB headroom the full 8 MiB payload column cannot fit during
+    // Arrow's 4 MiB -> 8 MiB decode growth (~12 MiB peak), forcing streaming
+    // fallback. Default fetch(pks) must share one streaming decode instead of
+    // repeating 96 full-column failures + streaming scans (which previously
+    // allocated > 3 GiB).
+    auto *arrow_pool = detail::parquet_memory_pool();
+    {
+      Pressure pressure(10u << 20);
+      ASSERT_TRUE(pressure.active());
+
+      const int64_t before_default = arrow_pool->total_bytes_allocated();
+      auto res_default = collection_->fetch(tail96);
+      const int64_t delta_default =
+          arrow_pool->total_bytes_allocated() - before_default;
+      ASSERT_NO_FATAL_FAILURE(verify_docs(res_default, tail96, with_vector));
+      EXPECT_LT(delta_default, 64LL << 20);
+
+      const int64_t before_false = arrow_pool->total_bytes_allocated();
+      auto res_false = collection_->fetch(tail96, std::nullopt, false);
+      const int64_t delta_false =
+          arrow_pool->total_bytes_allocated() - before_false;
+      ASSERT_NO_FATAL_FAILURE(verify_docs(res_false, tail96, false));
+      EXPECT_LT(delta_false, 64LL << 20);
+
+      auto res_true = collection_->fetch(tail96, std::nullopt, true);
+      ASSERT_NO_FATAL_FAILURE(verify_docs(res_true, tail96, with_vector));
+    }
+  };
+
+  ASSERT_NO_FATAL_FAILURE(run_scenario(/*with_vector=*/false, false));
+  ASSERT_NO_FATAL_FAILURE(run_scenario(/*with_vector=*/true, false));
+  ASSERT_NO_FATAL_FAILURE(run_scenario(/*with_vector=*/true, true));
+
+  // Bounded chunking regression: 8192-row segment, 4 KiB strings (~32 MiB
+  // column), 10 MiB headroom, requesting 96 / 1024 / last-4096 rows (~16 MiB
+  // output > 10 MiB headroom) in ascending, descending, and random orders.
+  {
+    if (collection_) {
+      ASSERT_TRUE(collection_->close().ok());
+      collection_.reset();
+    }
+    FileHelper::RemoveDirectory(path_);
+
+    constexpr int kRows = 8192;
+    CollectionSchema schema("batch_fetch_chunked_8k");
+    schema.set_max_doc_count_per_segment(10000);
+    schema.add_field(
+        std::make_shared<FieldSchema>("payload", DataType::STRING, false));
+    ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+    for (int base = 0; base < kRows; base += 1024) {
+      const int batch_n = std::min(1024, kRows - base);
+      std::vector<Doc> docs(batch_n);
+      for (int j = 0; j < batch_n; ++j) {
+        const int i = base + j;
+        docs[j].set_pk("pk_" + std::to_string(i));
+        const int bucket = i % 16;
+        std::string s = "row_" + std::to_string(bucket) + "_";
+        s.append(4096 - s.size(), static_cast<char>('a' + bucket));
+        docs[j].set<std::string>("payload", std::move(s));
+      }
+      ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+    }
+    ASSERT_TRUE(collection_->flush().ok());
+    ASSERT_NO_FATAL_FAILURE(reopen());
+
+    auto make_tail = [&](int count) {
+      std::vector<std::string> pks;
+      pks.reserve(count);
+      for (int i = kRows - count; i < kRows; ++i) {
+        pks.push_back("pk_" + std::to_string(i));
+      }
+      return pks;
+    };
+
+    auto *arrow_pool = detail::parquet_memory_pool();
+    Pressure pressure(10u << 20);
+    ASSERT_TRUE(pressure.active());
+
+    for (int count : {96, 1024, 4096}) {
+      auto asc = make_tail(count);
+      std::vector<std::string> desc(asc.rbegin(), asc.rend());
+      std::vector<std::string> rnd = asc;
+      std::mt19937 rng(2026 + count);
+      std::shuffle(rnd.begin(), rnd.end(), rng);
+
+      for (const auto &[label, keys] :
+           std::vector<std::pair<const char *, const std::vector<std::string> *>>{
+               {"asc", &asc}, {"desc", &desc}, {"rnd", &rnd}}) {
+        SCOPED_TRACE("count=" + std::to_string(count) + " order=" + label);
+        const int64_t before = arrow_pool->total_bytes_allocated();
+        auto res = collection_->fetch(*keys);
+        const int64_t delta = arrow_pool->total_bytes_allocated() - before;
+        ASSERT_TRUE(res.has_value()) << res.error().message();
+        ASSERT_EQ(res->size(), static_cast<size_t>(count));
+        for (const auto &pk : *keys) {
+          const auto &doc = res->at(pk);
+          ASSERT_NE(doc, nullptr);
+          auto payload = doc->get<std::string>("payload");
+          ASSERT_TRUE(payload.has_value());
+          const int id = std::stoi(pk.substr(3));
+          EXPECT_EQ(payload->size(), 4096u);
+          EXPECT_EQ(payload->rfind("row_" + std::to_string(id % 16) + "_", 0),
+                    0u);
+        }
+        // Even the worst-case 4096-row tail fetch under 10 MiB must stay far
+        // below per-key decoding (which would allocate multi-GiB).
+        EXPECT_LT(delta, 512LL << 20);
+      }
+    }
   }
 }
 
