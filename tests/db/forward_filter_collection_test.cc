@@ -1466,6 +1466,34 @@ TEST_P(ParquetReadBudgetTest, IteratorReleasesBudgetOnTerminalError) {
   ASSERT_TRUE(collection_->drop_column("extra1").ok());
 }
 
+TEST_P(ParquetReadBudgetTest, UnorderedBatchFetchMatchesForwardBudget) {
+  ASSERT_NO_FATAL_FAILURE(create_repeated_strings(16));
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  const std::string expected_label(4096, 'x');
+  std::vector<std::string> forward_keys;
+  forward_keys.reserve(480);
+  for (int i = 0; i < 480; ++i) {
+    forward_keys.push_back("pk_" + std::to_string(i * 17));
+  }
+  std::vector<std::string> reverse_keys(forward_keys.rbegin(),
+                                        forward_keys.rend());
+
+  // At 3.5 MiB headroom, both forward and reverse order must succeed without
+  // extra full-result materialization inside the Parquet budget pool.
+  Pressure pressure((7u << 19));  // 3.5 MiB
+  ASSERT_TRUE(pressure.active());
+  for (const auto &keys_req : {forward_keys, reverse_keys}) {
+    auto res = collection_->fetch(keys_req, std::nullopt, false);
+    ASSERT_TRUE(res.has_value()) << res.error().message();
+    ASSERT_EQ(res->size(), keys_req.size());
+    for (const auto &key : keys_req) {
+      ASSERT_NE(res->at(key), nullptr);
+      EXPECT_EQ(res->at(key)->get<std::string>("label"), expected_label);
+    }
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(Buffered, ParquetReadBudgetTest,
                          testing::Values(false));
 

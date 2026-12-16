@@ -196,6 +196,16 @@ class Segment {
                              &output_fields = std::nullopt,
                          bool include_vector = true) = 0;
 
+  // Explicit-status document reads: distinguish a missing key (OK(nullptr))
+  // from a budget refusal or other storage error.
+  virtual Result<Doc::Ptr> fetch_doc_result(
+      uint64_t g_doc_id,
+      const std::optional<std::vector<std::string>> &output_fields =
+          std::nullopt,
+      bool include_vector = true) {
+    return fetch(g_doc_id, output_fields, include_vector);
+  }
+
   // Query reads must distinguish an exhausted budget from other failures.
   virtual arrow::Result<TablePtr> fetch(
       const std::vector<std::string> &columns,
@@ -273,6 +283,23 @@ class Segment {
     docs.reserve(doc_ids.size());
     for (auto id : doc_ids) {
       docs.push_back(fetch(id, output_fields, include_vector));
+    }
+    return docs;
+  }
+
+  virtual Result<DocPtrList> fetch_batch_result(
+      const std::vector<uint64_t> &doc_ids,
+      const std::optional<std::vector<std::string>> &output_fields =
+          std::nullopt,
+      bool include_vector = true) {
+    DocPtrList docs;
+    docs.reserve(doc_ids.size());
+    for (auto id : doc_ids) {
+      auto doc = fetch_doc_result(id, output_fields, include_vector);
+      if (!doc.has_value()) {
+        return tl::make_unexpected(doc.error());
+      }
+      docs.push_back(std::move(doc.value()));
     }
     return docs;
   }

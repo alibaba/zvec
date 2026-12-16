@@ -30,6 +30,7 @@
 #include <ailego/pattern/scope_guard.h>
 #include <arrow/result.h>
 #include <zvec/ailego/buffer/external_cache.h>
+#include <zvec/ailego/buffer/budgeted_allocator.h>
 #include "parquet_cache_mutex.h"
 
 namespace arrow {
@@ -248,8 +249,19 @@ class ParquetBufferPool {
 
   static constexpr int64_t kMaxInlineValueBytes = 4096;
 
+  using SelectionPositions =
+      std::vector<size_t, ailego::BudgetedAllocator<size_t>>;
+
+  struct SelectedValues {
+    // Unique selected rows in ascending physical order.
+    std::shared_ptr<arrow::Array> values;
+    // Empty when requested rows were strictly ascending without duplicates;
+    // otherwise maps each request position to its index in `values`.
+    SelectionPositions request_to_unique;
+  };
+
   // A full column may not fit while another scan holds a lease.
-  arrow::Result<std::shared_ptr<arrow::Array>> read_selected(
+  arrow::Result<SelectedValues> read_selected(
       const ParquetFileContext &context, int column, int row_group,
       const std::vector<uint64_t> &rows);
 

@@ -20,6 +20,7 @@
 #include <unordered_set>
 #include <arrow/array/array_binary.h>
 #include <arrow/array/builder_base.h>
+#include <arrow/array/builder_binary.h>
 #include <arrow/array/concatenate.h>
 #include <arrow/array/util.h>
 #include <arrow/io/file.h>
@@ -439,55 +440,94 @@ ParquetBufferPool::read_uncached(
 }
 
 namespace {
-using Positions = std::vector<size_t, ailego::BudgetedAllocator<size_t>>;
+using Positions = ParquetBufferPool::SelectionPositions;
+using UniqueRows = std::vector<uint64_t, ailego::BudgetedAllocator<uint64_t>>;
 
-arrow::Result<std::shared_ptr<arrow::Array>> ReadSelectedRows(
+arrow::Result<std::shared_ptr<arrow::Array>> ReadUniqueSelectedRows(
     parquet::arrow::FileReader &reader, int column, int row_group,
-    const std::vector<uint64_t> &rows, const Positions &order) try {
+    const uint64_t *target_rows, size_t target_count, bool *retryable) try {
+  *retryable = false;
+  auto *pool = detail::parquet_memory_pool();
   ARROW_ASSIGN_OR_RAISE(auto batches,
                         reader.GetRecordBatchReader({row_group}, {column}));
-  auto *pool = detail::parquet_memory_pool();
   if (batches->schema()->num_fields() != 1) {
     return arrow::Status::Invalid("Expected one Parquet column");
   }
   const auto type = batches->schema()->field(0)->type();
   ARROW_ASSIGN_OR_RAISE(auto values, arrow::MakeBuilder(type, pool));
-  // Copy selected rows before advancing. Even a one-row slice would retain
-  // its entire decode batch until the last selected row was read.
-  const bool reorder = !std::is_sorted(order.begin(), order.end());
-  Positions positions(reorder ? rows.size() : 0);
+  // Reserve fixed-size builder slots before decoding so unrecoverable output
+  // sizes fail immediately without retrying smaller decode batches.
+  ARROW_RETURN_NOT_OK(values->Reserve(static_cast<int64_t>(target_count)));
+  // Copy unique selected rows in file order before advancing so decode
+  // batches are not retained across pages.
   uint64_t start = 0;
   size_t next = 0;
-  while (next < order.size()) {
+  while (next < target_count) {
+    *retryable = true;
     ARROW_ASSIGN_OR_RAISE(auto batch, batches->Next());
     if (!batch || batch->num_columns() != 1 || !batch->num_rows()) {
+      *retryable = false;
       return arrow::Status::Invalid("Incomplete Parquet selection");
     }
-    const uint64_t end = start + batch->num_rows();
+    const int64_t decoded_rows = batch->num_rows();
+    const uint64_t end = start + static_cast<uint64_t>(decoded_rows);
     const arrow::ArraySpan span(*batch->column(0)->data());
-    while (next < order.size() && rows[order[next]] < end) {
-      const auto pos = order[next];
-      if (reorder) positions[pos] = next;
-      ARROW_RETURN_NOT_OK(values->AppendArraySlice(span, rows[pos] - start, 1));
+    while (next < target_count && target_rows[next] < end) {
+      const int64_t local_row = static_cast<int64_t>(target_rows[next] - start);
+      auto status = values->AppendArraySlice(span, local_row, 1);
+      if (!status.ok()) {
+        if (status.IsOutOfMemory()) {
+          size_t min_needed = 0;
+          if (type->id() == arrow::Type::STRING ||
+              type->id() == arrow::Type::BINARY) {
+            const auto &arr =
+                static_cast<const arrow::BinaryArray &>(*batch->column(0));
+            const auto &builder =
+                static_cast<const arrow::BinaryBuilder &>(*values);
+            const int64_t row_len =
+                arr.IsNull(local_row) ? 0 : arr.value_length(local_row);
+            // Arrow's BufferBuilder doubles capacity on growth, allocating the
+            // replacement buffer while the current buffer is still live.
+            const int64_t next_cap = std::max(
+                builder.value_data_capacity() * 2,
+                builder.value_data_length() + row_len);
+            min_needed = static_cast<size_t>(next_cap);
+          }
+          batch.reset();
+          batches.reset();
+          if (decoded_rows <= 1) {
+            *retryable = false;
+          } else if (min_needed > 0) {
+            ailego::BlockEvictionQueue::get_instance().reclaim_for_allocation(
+                min_needed);
+            // Even with no active decode batch, growing the builder needs at
+            // least its existing data plus this row.
+            *retryable =
+                ailego::MemoryLimitPool::get_instance().available() >=
+                min_needed;
+          }
+        } else {
+          *retryable = false;
+        }
+        return status;
+      }
       ++next;
     }
     start = end;
   }
-  ARROW_ASSIGN_OR_RAISE(auto result, values->Finish());
-  if (!reorder) return result;
-  const arrow::ArraySpan source(*result->data());
-  for (size_t pos : positions) {
-    ARROW_RETURN_NOT_OK(values->AppendArraySlice(source, pos, 1));
-  }
+  // Release the decode stream before Finish() so an OOM here is not retried.
+  batches.reset();
+  *retryable = false;
   return values->Finish();
 } catch (const parquet::ParquetStatusException &error) {
   return error.status();
 }
 }  // namespace
 
-arrow::Result<std::shared_ptr<arrow::Array>> ParquetBufferPool::read_selected(
-    const ParquetFileContext &context, int column, int row_group,
-    const std::vector<uint64_t> &rows) try {
+arrow::Result<ParquetBufferPool::SelectedValues>
+ParquetBufferPool::read_selected(const ParquetFileContext &context, int column,
+                                 int row_group,
+                                 const std::vector<uint64_t> &rows) try {
   LoadSlot slot(*this);
   ARROW_ASSIGN_OR_RAISE(auto reader, context.buffer_id.open_reader());
   const auto metadata = reader->parquet_reader()->metadata();
@@ -501,26 +541,72 @@ arrow::Result<std::shared_ptr<arrow::Array>> ParquetBufferPool::read_selected(
   if (group->num_rows() <= 0 || bytes < 0) {
     return arrow::Status::Invalid("Invalid Parquet column metadata");
   }
-  constexpr int64_t kTargetBytes = 256 * 1024;
-  const int64_t width = std::min(bytes / group->num_rows(), kTargetBytes);
-  // Decode in file order, then gather in request order (including duplicates).
-  Positions order(rows.size());
-  std::iota(order.begin(), order.end(), 0);
-  std::sort(order.begin(), order.end(),
-            [&](size_t a, size_t b) { return rows[a] < rows[b]; });
-  if (rows[order.back()] >= static_cast<uint64_t>(group->num_rows())) {
+
+  bool strictly_increasing = true;
+  uint64_t max_row = rows[0];
+  for (size_t i = 1; i < rows.size(); ++i) {
+    if (rows[i] <= rows[i - 1]) {
+      strictly_increasing = false;
+    }
+    if (rows[i] > max_row) {
+      max_row = rows[i];
+    }
+  }
+  if (max_row >= static_cast<uint64_t>(group->num_rows())) {
     return arrow::Status::IndexError("Invalid Parquet row");
   }
 
+  // Fast path: strictly ascending requests without duplicates skip sorting and
+  // workspace allocations completely.
+  UniqueRows unique_rows;
+  Positions request_to_unique;
+  const uint64_t *target_rows = rows.data();
+  size_t target_count = rows.size();
+  if (!strictly_increasing) {
+    Positions order(rows.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(),
+              [&](size_t a, size_t b) { return rows[a] < rows[b]; });
+    size_t unique_count = 1;
+    for (size_t i = 1; i < order.size(); ++i) {
+      if (rows[order[i]] != rows[order[i - 1]]) {
+        ++unique_count;
+      }
+    }
+    unique_rows.reserve(unique_count);
+    request_to_unique.resize(rows.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+      const uint64_t row = rows[order[i]];
+      if (unique_rows.empty() || row != unique_rows.back()) {
+        unique_rows.push_back(row);
+      }
+      request_to_unique[order[i]] = unique_rows.size() - 1;
+    }
+    // Release the sorting workspace before decoding starts.
+    order = Positions{};
+    target_rows = unique_rows.data();
+    target_count = unique_rows.size();
+  }
+
+  constexpr int64_t kTargetBytes = 256 * 1024;
+  const int64_t width = std::min(bytes / group->num_rows(), kTargetBytes);
   // Dictionary indices can be much smaller than the decoded values. Retry
-  // with a fresh stream and builder, releasing the failed batch first.
+  // with a fresh stream and builder only while a larger decode batch could
+  // have contributed to the memory failure.
   int64_t batch_size = std::min<int64_t>(
       group->num_rows(),
       std::clamp<int64_t>(kTargetBytes / (width + 1), 1, 4096));
   for (;;) {
     reader->set_batch_size(batch_size);
-    auto result = ReadSelectedRows(*reader, column, row_group, rows, order);
-    if (batch_size == 1 || !result.status().IsOutOfMemory()) return result;
+    bool retryable = false;
+    auto values = ReadUniqueSelectedRows(*reader, column, row_group,
+                                         target_rows, target_count, &retryable);
+    if (values.ok()) {
+      return SelectedValues{std::move(*values), std::move(request_to_unique)};
+    }
+    if (!retryable || batch_size == 1 || !values.status().IsOutOfMemory()) {
+      return values.status();
+    }
     batch_size = std::max<int64_t>(1, batch_size / 8);
   }
 } catch (const std::bad_alloc &) {

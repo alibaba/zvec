@@ -1596,7 +1596,11 @@ Status CollectionImpl::handle_update(Doc &doc) try {
     return Status::InternalError("Segment not found");
   }
 
-  auto old_doc = segment->fetch(doc_id, std::nullopt, true);
+  auto old_doc_res = segment->fetch_doc_result(doc_id, std::nullopt, true);
+  if (!old_doc_res.has_value()) {
+    return old_doc_res.error();
+  }
+  auto old_doc = std::move(old_doc_res.value());
   if (!old_doc) {
     LOG_WARN("doc_id: %zu fetch doc failed", (size_t)doc_id);
     return Status::InternalError("Fetch doc failed");
@@ -2046,7 +2050,11 @@ CollectionImpl::resolve_internal_ids(const std::vector<int64_t> &ids) const
       resolved.emplace_back(std::nullopt);
       continue;
     }
-    const auto doc = segment->fetch(doc_id, no_fields, false);
+    auto doc_res = segment->fetch_doc_result(doc_id, no_fields, false);
+    if (!doc_res.has_value()) {
+      return tl::make_unexpected(doc_res.error());
+    }
+    const auto &doc = doc_res.value();
     if (!doc) {
       resolved.emplace_back(std::nullopt);
       continue;
@@ -2367,7 +2375,12 @@ Result<DocPtrMap> CollectionImpl::fetch(
       batch.output.push_back(&entries[i]->second);
     }
     for (auto &batch : batches) {
-      auto docs = batch.segment->fetch_batch(batch.ids, output_fields, false);
+      auto docs_res =
+          batch.segment->fetch_batch_result(batch.ids, output_fields, false);
+      if (!docs_res.has_value()) {
+        return tl::make_unexpected(docs_res.error());
+      }
+      auto &docs = docs_res.value();
       for (size_t row = 0; row < batch.ids.size(); ++row) {
         *batch.output[row] = std::move(docs[row]);
       }
@@ -2389,7 +2402,12 @@ Result<DocPtrMap> CollectionImpl::fetch(
       results.insert({pk, nullptr});
       continue;
     }
-    results.insert({pk, segment->fetch(doc_id, output_fields, include_vector)});
+    auto doc_res =
+        segment->fetch_doc_result(doc_id, output_fields, include_vector);
+    if (!doc_res.has_value()) {
+      return tl::make_unexpected(doc_res.error());
+    }
+    results.insert({pk, std::move(doc_res.value())});
   }
 
   return results;
