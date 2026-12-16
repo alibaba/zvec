@@ -22,6 +22,7 @@
 #include <list>
 #include <memory>
 #include <new>
+#include <optional>
 #include <random>
 #include <type_traits>
 #include <utility>
@@ -475,8 +476,11 @@ class LloydCluster {
         return LloydStatus::kNoMemory;
       }
       // Extra lanes allocate non-blockingly so they never wait behind the
-      // not-yet-submitted primary lane or evict active pages.
-      std::list<OptionalBatch, OptionalBudgetedAllocator<OptionalBatch>>
+      // not-yet-submitted primary lane or evict active pages. Keep container
+      // construction inside the fallback guard because MSVC's std::list
+      // allocates a sentinel node even when empty.
+      std::optional<
+          std::list<OptionalBatch, OptionalBudgetedAllocator<OptionalBatch>>>
           extra_lanes;
       for (size_t i = 1; i < limit; ++i) {
         if (storage_ && budget.capacity()) {
@@ -489,17 +493,21 @@ class LloydCluster {
         try {
           OptionalBatch batch(dim);
           prepare(batch);
-          extra_lanes.emplace_back(std::move(batch));
+          if (!extra_lanes) extra_lanes.emplace();
+          extra_lanes->emplace_back(std::move(batch));
         } catch (const std::bad_alloc &) {
+          if (extra_lanes && extra_lanes->empty()) extra_lanes.reset();
           break;
         }
       }
-      const size_t lane_count = 1 + extra_lanes.size();
+      const size_t lane_count = 1 + (extra_lanes ? extra_lanes->size() : 0);
       tasks.submit([&] { return run(primary, 0, n, lane_count); });
-      size_t i = 1;
-      for (auto &batch : extra_lanes) {
-        tasks.submit(
-            [&, first = i++] { return run(batch, first, n, lane_count); });
+      if (extra_lanes) {
+        size_t i = 1;
+        for (auto &batch : *extra_lanes) {
+          tasks.submit(
+              [&, first = i++] { return run(batch, first, n, lane_count); });
+        }
       }
       if (!feature_cache_.empty()) tasks.submit(tail);
       return tasks.wait();

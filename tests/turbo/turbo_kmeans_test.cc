@@ -703,10 +703,11 @@ TEST(LloydBudget, ResidentExtraLanesDoNotWaitOnTightBudget) {
       primary_charge = pool.external_used() - before;
     }
 
-    // Sweep the exact second-lane boundary margins (128 KiB - 1 through +256
-    // B).
+    // Sweep both near-zero margins (0-96 B, where MSVC std::list's empty
+    // sentinel node would fail) and the exact second-lane boundary margins.
     for (const size_t extra :
-         {batch - 1, batch, batch + 64, batch + 128, batch + 256}) {
+         {size_t{0}, size_t{32}, size_t{64}, size_t{96}, batch - 1, batch,
+          batch + 64, batch + 128, batch + 256}) {
       SCOPED_TRACE(extra);
       ailego::MemoryReservation filler;
       ASSERT_GT(pool.available(), primary_charge + extra);
