@@ -161,6 +161,68 @@ TEST(OptKmeansCluster, CosineRecordsKeepNormSeparateFromLloydCoordinates) {
   }
 }
 
+TEST(OptKmeansCluster, CosineAutoPagingIgnoresTrailingNorm) {
+  auto &pool = MemoryLimitPool::get_instance();
+  const auto previous = pool.capacity();
+  auto restore = ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  auto threads = std::make_shared<SingleQueueIndexThreads>(1, false);
+  IndexMeta raw(IndexMeta::DT_FP32, 8);
+  raw.set_metric("Cosine", 0, Params());
+  IndexQueryMeta query(IndexMeta::DT_FP32, raw.dimension());
+  auto quantizer = IndexFactory::CreateQuantizer("Fp16Quantizer");
+  ASSERT_NE(nullptr, quantizer);
+  ASSERT_EQ(0, quantizer->init(raw, Params()));
+  const auto &meta = quantizer->meta();
+  const size_t coord_bytes =
+      IndexMeta::ElementSizeof(meta.data_type(), meta.dimension());
+  ASSERT_GT(meta.element_size(), coord_bytes);
+
+  // Choose a row count whose coordinate matrix stays below writable storage
+  // metadata (so auto-paging must stay resident), while counting the trailing
+  // norm would falsely exceed the paging threshold and OOM under `room`.
+  const size_t meta_bytes =
+      VecBufferPool::metadata_bytes_for_page_count(1, true);
+  const size_t batch_coord_bytes = 32U * coord_bytes;
+  const size_t full_batches = (meta_bytes * 9U / 10U) / batch_coord_bytes;
+  const size_t count = full_batches * 32U;
+  const size_t coord_matrix = count * coord_bytes;
+  const size_t room = coord_matrix + (meta_bytes - coord_matrix) / 2U;
+  ASSERT_LT(room, meta_bytes);
+
+  std::array<float, 8> row{};
+  row[0] = 2.0f;
+  IndexQueryMeta encoded;
+  std::string record;
+  ASSERT_EQ(0, quantizer->quantize(row.data(), query, &record, &encoded));
+  ASSERT_EQ(meta.element_size(), record.size());
+  auto features = std::make_shared<CompactIndexFeatures>(meta);
+  features->reserve(count);
+  for (size_t i = 0; i < count; ++i) features->emplace(record.data());
+
+  Params params;
+  params.set(CLUSTER_BUDGET_WORKSPACE, true);
+  params.set(OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, 0U);
+  params.set(OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
+  auto cluster = IndexFactory::CreateCluster("OptKmeansCluster");
+  ASSERT_NE(nullptr, cluster);
+  ASSERT_EQ(0, cluster->init(meta, params));
+  ASSERT_EQ(0, cluster->mount(features));
+  cluster->suggest(1);
+
+  IndexCluster::CentroidList centroids;
+  {
+    const size_t fixed = pool.external_used() + pool.metadata_used();
+    ASSERT_GT(pool.capacity(), fixed + room);
+    MemoryReservation filler;
+    filler.add(pool.capacity() - fixed - room);
+    ASSERT_EQ(0, cluster->cluster(threads, centroids));
+  }
+  ASSERT_EQ(1u, centroids.size());
+  EXPECT_EQ(count, centroids.front().follows());
+  EXPECT_EQ(record.substr(0, coord_bytes), centroids.front().buffer());
+}
+
 TEST(OptKmeansCluster, RotatedIntegerCentroidsUseDecodedCoordinates) {
   auto &pool = MemoryLimitPool::get_instance();
   const auto previous = pool.capacity();

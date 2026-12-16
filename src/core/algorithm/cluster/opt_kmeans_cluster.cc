@@ -166,8 +166,9 @@ class OptKmeansAlgorithm : public WorkspaceCluster {
     const size_t dimensions = cluster_dimension();
     if (dimensions > std::numeric_limits<size_t>::max() / sizeof(double))
       return IndexError_Overflow;
-    const size_t bytes =
-        record_dimension_ ? dimensions * sizeof(float) : meta_.element_size();
+    const size_t bytes = record_dimension_ ? dimensions * sizeof(float)
+                                           : IndexMeta::ElementSizeof(
+                                                 meta_.data_type(), dimensions);
     if (bytes == 0 || count > std::numeric_limits<size_t>::max() / bytes) {
       return IndexError_InvalidArgument;
     }
