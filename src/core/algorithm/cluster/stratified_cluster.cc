@@ -12,19 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include <atomic>
+#include <mutex>
 #include <new>
 #include <zvec/ailego/container/params.h>
 #include <zvec/core/framework/index_cluster.h>
 #include <zvec/core/framework/index_error.h>
 #include <zvec/core/framework/index_factory.h>
 #include "cluster_params.h"
+#include "workspace_cluster.h"
 
 namespace zvec {
 namespace core {
 
 /*! Stratified Cluster
  */
-class StratifiedCluster : public IndexCluster {
+class StratifiedCluster : public WorkspaceCluster {
  public:
   //! Constructor
   StratifiedCluster() = default;
@@ -75,8 +77,8 @@ class StratifiedCluster : public IndexCluster {
   }
 
   //! Cluster
-  int cluster(IndexThreads::Pointer threads,
-              IndexCluster::CentroidList &cents) override;
+  int cluster_with_workspace(IndexThreads::Pointer threads, CentroidList &cents,
+                             ailego::MemoryReservation &memory) override;
 
   //! Classify
   int classify(IndexThreads::Pointer threads,
@@ -131,8 +133,9 @@ class StratifiedCluster : public IndexCluster {
   uint32_t second_threads_count_{10u};  // todo
 };
 
-int StratifiedCluster::cluster(IndexThreads::Pointer threads,
-                               IndexCluster::CentroidList &cents) try {
+int StratifiedCluster::cluster_with_workspace(
+    IndexThreads::Pointer threads, CentroidList &cents,
+    ailego::MemoryReservation &memory) try {
   if (!threads) {
     threads = std::make_shared<SingleQueueIndexThreads>(thread_count_, false);
     if (!threads) {
@@ -163,9 +166,25 @@ int StratifiedCluster::cluster(IndexThreads::Pointer threads,
   // Seeds and the previously published tree must survive a failed child.
   IndexCluster::CentroidList candidate = cents;
 
+  // Child instances are short-lived, but their output stays in candidate.
+  // Only the transfer of an existing charge needs synchronization.
+  std::mutex memory_mutex;
+  auto train = [&](IndexCluster &cluster, const IndexThreads::Pointer &pool,
+                   CentroidList &output) {
+    auto *child = dynamic_cast<WorkspaceCluster *>(&cluster);
+    if (!child) return cluster.cluster(pool, output);
+    ailego::MemoryReservation part;
+    int ret = child->cluster_with_workspace(pool, output, part);
+    if (ret == 0 && part.bytes()) {
+      std::lock_guard<std::mutex> lock(memory_mutex);
+      memory.absorb(std::move(part));
+    }
+    return ret;
+  };
+
   // The first clustering
   LOG_DEBUG("Clustering with first cluster: %s.", first_cluster_class_.c_str());
-  result = first_cluster->cluster(threads, candidate);
+  result = train(*first_cluster, threads, candidate);
   if (result != 0) {
     LOG_ERROR("Failed to cluster in first cluster: %s.",
               first_cluster_class_.c_str());
@@ -263,7 +282,7 @@ int StratifiedCluster::cluster(IndexThreads::Pointer threads,
 
     LOG_DEBUG("Clustering with second cluster: %s.",
               second_cluster_class_.c_str());
-    ret = second_cluster->cluster(curr_threads, *(it.mutable_subitems()));
+    ret = train(*second_cluster, curr_threads, *it.mutable_subitems());
     if (ret != 0) {
       LOG_ERROR("Failed to cluster in second cluster: %s.",
                 second_cluster_class_.c_str());

@@ -30,13 +30,14 @@
 #include "cluster_params.h"
 #include "holder_cluster.h"
 #include "turbo_kmeans_context.h"
+#include "workspace_cluster.h"
 
 namespace zvec {
 namespace core {
 
 /*! Optimize K-Means cluster algorithm
  */
-class OptKmeansAlgorithm : public IndexCluster {
+class OptKmeansAlgorithm : public WorkspaceCluster {
  public:
   //! Constructor
   OptKmeansAlgorithm() = default;
@@ -63,9 +64,9 @@ class OptKmeansAlgorithm : public IndexCluster {
             std::vector<uint32_t> *out) override;
 
   //! Cluster
-  int cluster(IndexThreads::Pointer threads,
-              IndexCluster::CentroidList &cents) override {
-    return cluster_impl(std::move(threads), nullptr, cents);
+  int cluster_with_workspace(IndexThreads::Pointer threads, CentroidList &cents,
+                             ailego::MemoryReservation &memory) override {
+    return cluster_impl(std::move(threads), nullptr, cents, memory);
   }
 
   int cluster_holder(IndexThreads::Pointer threads, IndexHolder::Pointer holder,
@@ -82,8 +83,8 @@ class OptKmeansAlgorithm : public IndexCluster {
 
  protected:
   virtual int cluster_impl(IndexThreads::Pointer threads,
-                           IndexHolder::Pointer holder,
-                           IndexCluster::CentroidList &cents) = 0;
+                           IndexHolder::Pointer holder, CentroidList &cents,
+                           ailego::MemoryReservation &memory) = 0;
 
   int check_dimension() const;
 
@@ -630,7 +631,8 @@ int OptKmeansAlgorithm::cluster_holder(IndexThreads::Pointer threads,
       std::numeric_limits<size_t>::max() / meta_.element_size()) {
     return IndexError_InvalidArgument;
   }
-  return cluster_impl(std::move(threads), std::move(holder), cents);
+  ailego::MemoryReservation memory;
+  return cluster_impl(std::move(threads), std::move(holder), cents, memory);
 }
 
 void OptKmeansAlgorithm::suggest(uint32_t k) {
@@ -722,13 +724,14 @@ template <class InMemoryAlgorithm, bool Spherical = false>
 class TypedOptKmeansAlgorithm final : public OptKmeansAlgorithm {
  private:
   int cluster_impl(IndexThreads::Pointer threads, IndexHolder::Pointer holder,
-                   IndexCluster::CentroidList &cents) override try {
+                   CentroidList &cents,
+                   ailego::MemoryReservation &memory) override try {
     if (budget_workspace_ || !buffered_storage_path_.empty()) {
       return train<typename InMemoryAlgorithm::BudgetedCluster>(
-          std::move(threads), std::move(holder), cents);
+          std::move(threads), std::move(holder), cents, memory);
     }
     return train<InMemoryAlgorithm>(std::move(threads), std::move(holder),
-                                    cents);
+                                    cents, memory);
   } catch (const std::bad_alloc &) {
     return IndexError_NoMemory;
   } catch (const std::exception &) {
@@ -737,7 +740,7 @@ class TypedOptKmeansAlgorithm final : public OptKmeansAlgorithm {
 
   template <class Algorithm>
   int train(IndexThreads::Pointer threads, IndexHolder::Pointer holder,
-            IndexCluster::CentroidList &cents) {
+            CentroidList &cents, ailego::MemoryReservation &candidate_memory) {
     ailego::ElapsedTime stamp;
 
     if (!threads) {
@@ -819,7 +822,6 @@ class TypedOptKmeansAlgorithm final : public OptKmeansAlgorithm {
     }
 
     // A failed allocation or record conversion must leave the seeds reusable.
-    ailego::MemoryReservation candidate_memory;
     IndexCluster::CentroidList candidate;
     if constexpr (Algorithm::kBudgeted) {
       algorithm.release_training_matrices();
@@ -871,7 +873,7 @@ using NibbleInnerProductKmeansAlgorithm =
 
 /*! Kmeans Cluster
  */
-class OptKmeansCluster : public IndexCluster, public HolderCluster {
+class OptKmeansCluster : public WorkspaceCluster, public HolderCluster {
  public:
   //! Constructor
   OptKmeansCluster() = default;
@@ -898,8 +900,8 @@ class OptKmeansCluster : public IndexCluster, public HolderCluster {
   int mount(IndexFeatures::Pointer feats) override;
 
   //! Cluster
-  int cluster(IndexThreads::Pointer threads,
-              IndexCluster::CentroidList &cents) override;
+  int cluster_with_workspace(IndexThreads::Pointer threads, CentroidList &cents,
+                             ailego::MemoryReservation &memory) override;
 
   int cluster_holder(IndexThreads::Pointer threads, IndexHolder::Pointer holder,
                      IndexCluster::CentroidList &cents) override {
@@ -922,9 +924,10 @@ class OptKmeansCluster : public IndexCluster, public HolderCluster {
 };
 
 //! Cluster
-int OptKmeansCluster::cluster(IndexThreads::Pointer threads,
-                              IndexCluster::CentroidList &cents) {
-  return algorithm_->cluster(std::move(threads), cents);
+int OptKmeansCluster::cluster_with_workspace(
+    IndexThreads::Pointer threads, CentroidList &cents,
+    ailego::MemoryReservation &memory) {
+  return algorithm_->cluster_with_workspace(std::move(threads), cents, memory);
 }
 
 //! Classify

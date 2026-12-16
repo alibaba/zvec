@@ -14,7 +14,9 @@
 
 #include <cstring>
 #include <limits>
+#include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/core/framework/index_factory.h>
 #include <zvec/core/framework/index_trainer.h>
 #include "algorithm/cluster/cluster_params.h"
@@ -251,6 +253,64 @@ TEST_F(StratifiedTrainerInputTest, FailedRetrainKeepsCompleteTreeAndStats) {
   calls.child_result = 0;
   ASSERT_EQ(0, trainer->train(threads, small));
   check_tree(4);
+}
+
+TEST_F(StratifiedTrainerInputTest,
+       RetainsCompletedChildrenUntilTreePublication) {
+  auto &pool = ailego::MemoryLimitPool::get_instance();
+  const size_t previous = pool.capacity();
+  ASSERT_EQ(0, pool.init(16UL << 20));
+  auto restore =
+      ailego::ScopeGuard::Make([&] { EXPECT_EQ(0, pool.init(previous)); });
+  const auto baseline = pool.external_used();
+  IndexMeta meta(IndexMeta::DT_FP32, 1);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  auto input = std::make_shared<CompactIndexFeatures>(meta);
+  IndexCluster::CentroidList seeds;
+  constexpr size_t parents = 32, children = 64;
+  for (size_t i = 0; i < parents; ++i) {
+    const float center = static_cast<float>(i * 1000);
+    seeds.emplace_back(&center, sizeof(center));
+    for (size_t j = 0; j < children; ++j) {
+      const float value = center + j;
+      input->emplace(&value);
+    }
+  }
+  Params level, params;
+  level.set(CLUSTER_BUDGET_WORKSPACE, true);
+  level.set(OPTKMEANS_CLUSTER_MARKOV_CHAIN_LENGTH, 0U);
+  level.set(OPTKMEANS_CLUSTER_MAX_ITERATIONS, 1U);
+  params.set(STRATIFIED_CLUSTER_FIRST_PARAMS, level);
+  params.set(STRATIFIED_CLUSTER_SECOND_PARAMS, level);
+  params.set(STRATIFIED_CLUSTER_SECOND_COUNT, static_cast<uint32_t>(children));
+  auto cluster = IndexFactory::CreateCluster("StratifiedCluster");
+  ASSERT_NE(nullptr, cluster);
+  ASSERT_EQ(0, cluster->init(meta, params));
+  ASSERT_EQ(0, cluster->mount(input));
+  auto output = seeds;
+  {
+    // Each child fits in isolation. Even with one worker the completed
+    // children must remain charged while the next child is training.
+    constexpr size_t room =
+        parents * children * sizeof(IndexCluster::Centroid) / 2;
+    ailego::MemoryReservation filler;
+    ASSERT_GT(pool.available(), room);
+    filler.add(pool.available() - room);
+    EXPECT_EQ(IndexError_NoMemory, cluster->cluster(threads, output));
+    ASSERT_EQ(seeds.size(), output.size());
+    for (size_t i = 0; i < parents; ++i) {
+      EXPECT_EQ(seeds[i].buffer(), output[i].buffer());
+      EXPECT_TRUE(output[i].subitems().empty());
+    }
+  }
+  EXPECT_EQ(baseline, pool.external_used());
+  ASSERT_EQ(
+      0, cluster->cluster(std::make_shared<SingleQueueIndexThreads>(4, false),
+                          output));
+  ASSERT_EQ(parents, output.size());
+  for (const auto &parent : output)
+    EXPECT_EQ(children, parent.subitems().size());
+  EXPECT_EQ(baseline, pool.external_used());
 }
 
 class RejectChildSubmission : public SingleQueueIndexThreads {
