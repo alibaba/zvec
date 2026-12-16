@@ -20,6 +20,7 @@
 #include <vector>
 #include <gtest/gtest.h>
 #include <zvec/ailego/logger/logger.h>
+#include "db/index/common/delete_store.h"
 
 using namespace zvec;
 namespace fs = std::filesystem;
@@ -82,6 +83,20 @@ struct RecordingLogger : public ailego::Logger {
 };
 
 }  // namespace
+
+TEST_F(RocksdbContextTest, PreparedDeletionSnapshotStaysDirtyUntilCommit) {
+  DeleteStore source("source");
+  source.mark_deleted(12);
+  ASSERT_FALSE(source.prepare_snapshot(path("missing/bitmap")).ok());
+  EXPECT_TRUE(source.modified_since_last_flush());
+  ASSERT_TRUE(source.prepare_snapshot(path("bitmap")).ok());
+  EXPECT_TRUE(source.modified_since_last_flush());
+  DeleteStore reopened("snapshot");
+  ASSERT_TRUE(reopened.load(path("bitmap")).ok());
+  EXPECT_TRUE(reopened.is_deleted(12));
+  source.checkpoint_committed();
+  EXPECT_FALSE(source.modified_since_last_flush());
+}
 
 TEST_F(RocksdbContextTest, CreateWritesOptionsFileOnce) {
   RocksdbContext empty;

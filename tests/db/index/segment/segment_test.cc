@@ -770,6 +770,40 @@ TEST_P(SegmentTest, Flush) {
   EXPECT_TRUE(status.ok()) << "Flush failed: " << status.message();
 }
 
+TEST_P(SegmentTest, RetryDeletionSnapshotAfterManifestFailure) {
+  auto segment = test::TestHelper::CreateSegmentWithDoc(
+      col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,
+      options_, 0, 2);
+  ASSERT_NE(segment, nullptr);
+  ASSERT_TRUE(segment->Delete("pk_0").ok());
+  ASSERT_TRUE(segment->flush().ok());
+
+  // Block the next manifest write after the bitmap has been prepared.
+  const auto manifest =
+      FileHelper::MakeFilePath(col_path_, FileID::MANIFEST_FILE, 1);
+  const auto bitmap =
+      FileHelper::MakeFilePath(col_path_, FileID::DELETE_FILE, 2);
+  ASSERT_TRUE(segment->Delete("pk_1").ok());
+  ASSERT_TRUE(FileHelper::CreateDirectory(manifest));
+  ASSERT_FALSE(segment->flush().ok());
+  EXPECT_TRUE(delete_store_->modified_since_last_flush());
+  EXPECT_EQ(1u, version_manager_->delete_snapshot_path_suffix());
+
+  // Discard the uncommitted file so the retry must recreate it.
+  ASSERT_TRUE(FileHelper::RemoveFile(bitmap));
+  ASSERT_TRUE(FileHelper::RemoveDirectory(manifest));
+  ASSERT_TRUE(segment->flush().ok());
+  EXPECT_FALSE(delete_store_->modified_since_last_flush());
+  EXPECT_TRUE(FileHelper::FileExists(manifest));
+  auto recovered = VersionManager::Recovery(col_path_);
+  ASSERT_TRUE(recovered.has_value());
+  ASSERT_EQ(2u, (*recovered)->delete_snapshot_path_suffix());
+  auto reopened = DeleteStore::CreateAndLoad(col_name_, bitmap);
+  ASSERT_NE(reopened, nullptr);
+  EXPECT_TRUE(reopened->is_deleted(0));
+  EXPECT_TRUE(reopened->is_deleted(1));
+}
+
 TEST_P(SegmentTest, FlushAfterInsert) {
   auto segment = test::TestHelper::CreateSegmentWithDoc(
       col_path_, *schema_, 0, 0, id_map_, delete_store_, version_manager_,

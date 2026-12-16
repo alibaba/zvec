@@ -284,9 +284,10 @@ Status VersionManager::flush() {
   }
 
   auto s = Version::Save(
-      FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, version_id_++),
+      FileHelper::MakeFilePath(path_, FileID::MANIFEST_FILE, version_id_),
       current_version_);
   CHECK_RETURN_STATUS(s);
+  ++version_id_;
 
   if (!current_path.empty()) {
     FileHelper::RemoveFile(current_path);
