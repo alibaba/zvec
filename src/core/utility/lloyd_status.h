@@ -19,7 +19,7 @@
 
 namespace zvec::core {
 
-inline int LloydIndexStatus(ailego::LloydStatus status) {
+inline int LloydIndexStatus(ailego::LloydStatus status, int storage_error = 0) {
   switch (status) {
     case ailego::LloydStatus::kOk:
       return 0;
@@ -27,6 +27,8 @@ inline int LloydIndexStatus(ailego::LloydStatus status) {
       return IndexError_Mismatch;
     case ailego::LloydStatus::kNoMemory:
       return IndexError_NoMemory;
+    case ailego::LloydStatus::kStorageError:
+      return storage_error ? storage_error : IndexError_ReadData;
     case ailego::LloydStatus::kError:
       return IndexError_Runtime;
   }

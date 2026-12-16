@@ -18,18 +18,41 @@
 #include <array>
 #include <atomic>
 #include <functional>
+#include <limits>
+#include <list>
+#include <memory>
 #include <new>
 #include <random>
 #include <type_traits>
 #include <utility>
 #include <ailego/parallel/lock.h>
+#include <zvec/ailego/buffer/budgeted_buffer.h>
 #include <zvec/ailego/parallel/thread_pool.h>
 #include <zvec/ailego/utility/type_helper.h>
 
 namespace zvec {
 namespace ailego {
 
-enum class LloydStatus { kOk, kCentroidMismatch, kNoMemory, kError };
+enum class LloydStatus {
+  kOk,
+  kCentroidMismatch,
+  kNoMemory,
+  kStorageError,
+  kError
+};
+
+// A complete transposed batch is the unit of storage. The owner keeps the
+// original storage error so the caller can return it without a core dependency.
+class LloydClusterMatrixStorage {
+ public:
+  virtual ~LloydClusterMatrixStorage() = default;
+  virtual int read(size_t offset, void *out, size_t bytes) const = 0;
+  virtual int write(size_t offset, const void *data, size_t bytes) = 0;
+};
+
+template <class T, bool Budgeted>
+using LloydVector =
+    std::conditional_t<Budgeted, BudgetedVector<T>, std::vector<T>>;
 
 template <class Fn>
 [[nodiscard]] LloydStatus RunLloyd(Fn &&fn) noexcept {
@@ -69,6 +92,10 @@ class LloydTasks {
     }));
   }
 
+  bool ok() const {
+    return status_.load() == LloydStatus::kOk;
+  }
+
   [[nodiscard]] LloydStatus wait() {
     if (group_) group_->wait_finish();
     return status_.load();
@@ -100,17 +127,15 @@ struct RandomCentroidsGenerator {
 
   //! Generate centroids
   void operator()(OwnerType *owner, ThreadPoolType &) const {
-    const auto &matrix = owner->feature_matrix();
     const auto &cache = owner->feature_cache();
     auto *centroids = owner->mutable_centroids();
 
-    ContainerType rows(cache.dimension());
-    size_t m = matrix.count();
+    typename OwnerType::Batch batch(cache.dimension());
+    size_t m = owner->feature_matrix_count();
     size_t n = m + cache.count();
     size_t k = owner->k_value();
     std::mt19937 mt((std::random_device())());
 
-    rows.resize(BatchCount);
     centroids->reset(cache.dimension());
     centroids->reserve(k);
 
@@ -118,14 +143,7 @@ struct RandomCentroidsGenerator {
       if (mt() % (n - i) >= k) {
         continue;
       }
-      // Selected a feature
-      if (i < m) {
-        ContextType::MatrixReverseTranspose(matrix[i / BatchCount * BatchCount],
-                                            matrix.dimension(), rows.data());
-        centroids->append(rows[i & (BatchCount - 1u)], matrix.dimension());
-      } else {
-        centroids->append(cache[i - m], cache.dimension());
-      }
+      if (!owner->append_sample(i, batch, centroids)) return;
       --k;
     }
   }
@@ -145,6 +163,19 @@ class LloydCluster {
   using ContextType = TContext;
   using ValueType = typename TContext::ValueType;
   using StoreType = typename TContext::StoreType;
+  using BudgetedCluster =
+      LloydCluster<T, TPool, typename TContext::BudgetedContext,
+                   typename TContainer::template WithBuffer<BudgetedString>>;
+  static constexpr bool kBudgeted = TContext::kBudgeted;
+  template <class U>
+  using Vector = LloydVector<U, kBudgeted>;
+
+  struct Batch {
+    explicit Batch(size_t dim) : block(dim), rows(dim) {}
+    ContainerType block;
+    ContainerType rows;
+    size_t sampled_batch{std::numeric_limits<size_t>::max()};
+  };
 
   //! Constructor
   LloydCluster(size_t k, size_t dim)
@@ -171,9 +202,24 @@ class LloydCluster {
 
   //! Append a feature
   void append(const StoreType *arr, size_t dim) {
+    if (matrix_status()) return;
     feature_cache_.append(arr, dim);
 
     if (feature_cache_.count() == BatchCount) {
+      if (storage_) {
+        writer_.resize(BatchCount);
+        ContextType::MatrixTranspose(feature_cache_.data(), dim,
+                                     writer_.data());
+        const size_t bytes = writer_.bytes();
+        if (int ret = storage_->write(stored_batches_ * bytes, writer_.data(),
+                                      bytes)) {
+          record_matrix_error(ret);
+          return;
+        }
+        ++stored_batches_;
+        feature_cache_.clear();
+        return;
+      }
       size_t pos = feature_matrix_.count();
       feature_matrix_.resize(pos + BatchCount);
       ContextType::MatrixTranspose(feature_cache_.data(), dim,
@@ -187,6 +233,10 @@ class LloydCluster {
     k_value_ = k;
     feature_cache_.reset(dim);
     feature_matrix_.reset(dim);
+    storage_.reset();
+    stored_batches_ = 0;
+    matrix_error_ = 0;
+    release_writer();
     centroids_.reset(dim);
     centroids_matrix_.reset(dim);
     context_.clear();
@@ -194,12 +244,7 @@ class LloydCluster {
 
   //! Reset cluster
   void reset(size_t k, size_t dim, bool spherical) {
-    k_value_ = k;
-    feature_cache_.reset(dim);
-    feature_matrix_.reset(dim);
-    centroids_.reset(dim);
-    centroids_matrix_.reset(dim);
-    context_.clear();
+    reset(k, dim);
     spherical_ = spherical;
   }
 
@@ -207,7 +252,13 @@ class LloydCluster {
   template <typename G = RandomCentroidsGenerator<LloydCluster, ThreadPoolType>>
   [[nodiscard]] LloydStatus init_centroids(ThreadPoolType &pool,
                                            const G &g = G()) {
-    auto status = RunLloyd([&] { return g(this, pool); });
+    if (matrix_status()) return LloydStatus::kStorageError;
+    auto status = RunLloyd([&] {
+      release_writer();
+      return g(this, pool);
+    });
+    if (status == LloydStatus::kOk && matrix_status())
+      status = LloydStatus::kStorageError;
     if (status != LloydStatus::kOk) {
       centroids_.clear();
       return status;
@@ -225,6 +276,8 @@ class LloydCluster {
  private:
   template <typename ThreadPoolType>
   LloydStatus cluster_once_impl(ThreadPoolType &pool, double *cost) {
+    release_writer();
+    if (matrix_status()) return LloydStatus::kStorageError;
     if (centroids_.empty()) {
       auto status = init_centroids(pool);
       if (status != LloydStatus::kOk) return status;
@@ -235,6 +288,7 @@ class LloydCluster {
     context_.reset(centroids_.count(), centroids_.dimension());
 
     size_t count = centroids_.count() / BatchCount * BatchCount;
+    if constexpr (kBudgeted) centroids_matrix_.reserve(centroids_.count());
     centroids_matrix_.resize(count);
     for (size_t i = 0; i != count; i += BatchCount) {
       ContextType::MatrixTranspose(centroids_[i], centroids_.dimension(),
@@ -246,24 +300,13 @@ class LloydCluster {
                                remain);
     }
 
-    // Using thread pool
-    LloydTasks tasks(pool);
-    if (!feature_matrix_.empty()) {
-      size_t n = feature_matrix_.count() / BatchCount;
-      size_t c = std::max<size_t>(n / pool.count() / 2u, 1u);
-      size_t m = n / c * c;
-
-      for (size_t i = 0; i != m; i += c) {
-        tasks.submit(&LloydCluster::cluster_matrix_features, this, i, i + c);
-      }
-      for (size_t i = m; i != n; i += 1) {
-        tasks.submit(&LloydCluster::cluster_matrix_features, this, i, i + 1);
-      }
-    }
-    if (!feature_cache_.empty()) {
-      tasks.submit(&LloydCluster::cluster_cache_features, this);
-    }
-    if (auto status = tasks.wait(); status != LloydStatus::kOk) return status;
+    auto status = process_batches(
+        pool, true,
+        [&](size_t, const StoreType *block, Batch &batch) {
+          cluster_matrix_features(block, batch.rows);
+        },
+        [&] { cluster_cache_features(); });
+    if (status != LloydStatus::kOk) return status;
 
     *cost = 0.0;
     for (size_t i = 0, n = centroids_.count(); i != n; ++i) {
@@ -320,7 +363,146 @@ class LloydCluster {
 
   //! Reserve the feature matrix
   void feature_matrix_reserve(size_t count) {
+    if (storage_) return;
+    if constexpr (kBudgeted) {
+      // Incomplete batches never enter the transposed matrix. For tail-only
+      // input, preallocate just the cache and avoid geometric growth.
+      if (count < BatchCount) {
+        feature_cache_.reserve(count);
+        return;
+      }
+      count -= count % BatchCount;
+    }
     feature_matrix_.reserve(count);
+  }
+
+  // Install before loading any features. A partial final batch stays resident.
+  void set_feature_matrix_storage(
+      std::shared_ptr<LloydClusterMatrixStorage> storage) {
+    ailego_assert_with(!feature_matrix_count() && feature_cache_.empty(),
+                       "Cannot replace a populated training matrix");
+    storage_ = std::move(storage);
+    writer_.reset(feature_cache_.dimension());
+    if (storage_) feature_cache_.reserve(BatchCount);
+  }
+
+  size_t feature_matrix_count() const {
+    return storage_ ? stored_batches_ * BatchCount : feature_matrix_.count();
+  }
+
+  int matrix_status() const {
+    return matrix_error_.load();
+  }
+
+  bool append_sample(size_t row, Batch &batch, ContainerType *out) const {
+    size_t full = feature_matrix_count();
+    const size_t dim = feature_cache_.dimension();
+    if (row >= full) {
+      out->append(feature_cache_[row - full], dim);
+    } else {
+      // Uniform samples arrive in row order. Reuse both the page read and
+      // the reverse transpose for consecutive samples from the same batch.
+      const size_t index = row / BatchCount;
+      if (batch.sampled_batch != index) {
+        const auto *block = read_batch(index, batch);
+        if (!block) return false;
+        batch.rows.resize(BatchCount);
+        ContextType::MatrixReverseTranspose(block, dim, batch.rows.data());
+        batch.sampled_batch = index;
+      }
+      out->append(batch.rows[row % BatchCount], dim);
+    }
+    return true;
+  }
+
+  // Lloyd assignment and AF-KMC2 scoring share the same admission rule.
+  // Acquire complete batches before submission. An optional lane can fail
+  // without losing an already admitted lane or charging any storage twice.
+  template <class Pool, class Matrix, class Tail>
+  [[nodiscard]] LloydStatus process_batches(Pool &pool, bool reverse,
+                                            Matrix matrix, Tail tail) const {
+    const size_t n = feature_matrix_count() / BatchCount;
+    const size_t dim = feature_cache_.dimension();
+    if (n && !pool.count()) return LloydStatus::kError;
+    LloydTasks tasks(pool);
+    auto run = [&](Batch &batch, size_t first, size_t end, size_t step) {
+      for (size_t i = first; i < end && tasks.ok(); i += step) {
+        const auto *block = read_batch(i, batch);
+        if (!block) return LloydStatus::kStorageError;
+        matrix(i * BatchCount, block, batch);
+      }
+      return LloydStatus::kOk;
+    };
+    if constexpr (kBudgeted) {
+      std::list<Batch, BudgetedAllocator<Batch>> lanes;
+      auto &budget = MemoryLimitPool::get_instance();
+      const size_t limit = std::min<size_t>(n, pool.count());
+      for (size_t i = 0; i < limit; ++i) {
+        try {
+          // Always attempt the first lane with normal reclamation. Extra
+          // lanes should not evict the pages that their readers will need.
+          if (i && storage_ && budget.capacity()) {
+            const size_t room = budget.prefetch_available();
+            const size_t bytes =
+                lanes.front().block.bytes() + lanes.front().rows.bytes();
+            if (bytes > room ||
+                (room - bytes) / (i + 1) < MemoryLimitPool::page_buffer_size())
+              break;
+          }
+          Batch batch(dim);
+          if (storage_) batch.block.resize(BatchCount);
+          if (reverse) batch.rows.resize(BatchCount);
+          lanes.emplace_back(std::move(batch));
+        } catch (const std::bad_alloc &) {
+          if (lanes.empty()) return LloydStatus::kNoMemory;
+          break;
+        }
+      }
+      size_t i = 0;
+      for (auto &batch : lanes) {
+        tasks.submit(
+            [&, first = i++] { return run(batch, first, n, lanes.size()); });
+      }
+      if (!feature_cache_.empty()) tasks.submit(tail);
+      return tasks.wait();
+    } else if (n) {
+      // Preserve the existing task partition and worker-local allocations.
+      const size_t c = std::max<size_t>(n / pool.count() / 2u, 1u);
+      for (size_t i = 0; i < n;) {
+        size_t end = i + (i + c <= n ? c : 1);
+        tasks.submit([&, i, end] {
+          Batch batch(dim);
+          return run(batch, i, end, 1);
+        });
+        i = end;
+      }
+    }
+    if (!feature_cache_.empty()) tasks.submit(tail);
+    return tasks.wait();
+  }
+
+ private:
+  void record_matrix_error(int ret) const {
+    int expected = 0;
+    matrix_error_.compare_exchange_strong(expected, ret);
+  }
+
+  const StoreType *read_batch(size_t i, Batch &batch) const {
+    if (!storage_) return feature_matrix_[i * BatchCount];
+    if (matrix_status()) return nullptr;
+    batch.block.resize(BatchCount);
+    const size_t bytes = batch.block.bytes();
+    if (int ret = storage_->read(i * bytes, batch.block.data(), bytes)) {
+      record_matrix_error(ret);
+      return nullptr;
+    }
+    return batch.block.data();
+  }
+
+  void release_writer() {
+    if (!writer_.empty()) writer_ = ContainerType(feature_cache_.dimension());
+    if (kBudgeted && feature_cache_.empty())
+      feature_cache_ = ContainerType(feature_cache_.dimension());
   }
 
  protected:
@@ -363,10 +545,8 @@ class LloydCluster {
   }
 
   //! Cluster the matrix features
-  void cluster_matrix_features(size_t first, size_t last) {
+  void cluster_matrix_features(const StoreType *block, ContainerType &rows) {
     std::array<float, BatchCount * BatchCount> scores;
-    ContainerType rows(centroids_matrix_.dimension());
-
     auto comp = [](float i, float j) {
       if (std::isnan(i)) return false;
       if (std::isnan(j)) return true;
@@ -378,56 +558,53 @@ class LloydCluster {
     std::array<size_t, BatchCount> nearest_indexes;
 
     rows.resize(BatchCount);
-    for (size_t i = first * BatchCount; i != last * BatchCount;
-         i += BatchCount) {
-      size_t count = centroids_matrix_.count() / BatchCount * BatchCount;
-      const StoreType *block = feature_matrix_[i];
+    size_t count = centroids_matrix_.count() / BatchCount * BatchCount;
+    std::fill(nearest_indexes.data(), nearest_indexes.data() + BatchCount, 0);
+    std::fill(nearest_scores.data(), nearest_scores.data() + BatchCount,
+              std::numeric_limits<float>::max());
 
-      std::fill(nearest_indexes.data(), nearest_indexes.data() + BatchCount, 0);
-      std::fill(nearest_scores.data(), nearest_scores.data() + BatchCount,
-                std::numeric_limits<float>::max());
+    for (size_t j = 0; j != count; j += BatchCount) {
+      ContextType::template BatchDistance<BatchCount>(
+          centroids_matrix_[j], block, centroids_matrix_.dimension(),
+          scores.data());
 
-      for (size_t j = 0; j != count; j += BatchCount) {
-        ContextType::template BatchDistance<BatchCount>(
-            centroids_matrix_[j], block, centroids_matrix_.dimension(),
-            scores.data());
-
-        for (size_t k = 0; k < BatchCount; ++k) {
-          const float *start = &scores[k * BatchCount];
-          const float *result =
-              std::min_element(start, start + BatchCount, comp);
-          if (*result < nearest_scores[k]) {
-            nearest_scores[k] = *result;
-            nearest_indexes[k] = j + (result - start);
-          }
-        }
-      }  // end of for
-
-      for (size_t j = count, total = centroids_matrix_.count(); j != total;
-           ++j) {
-        ContextType::template BatchDistance<1>(block, centroids_matrix_[j],
-                                               centroids_matrix_.dimension(),
-                                               scores.data());
-
-        for (size_t k = 0; k < BatchCount; ++k) {
-          float score = scores[k];
-          if (score < nearest_scores[k]) {
-            nearest_scores[k] = score;
-            nearest_indexes[k] = j;
-          }
-        }
-      }  // end of for
-
-      ContextType::MatrixReverseTranspose(block, feature_matrix_.dimension(),
-                                          rows.data());
       for (size_t k = 0; k < BatchCount; ++k) {
-        context_[nearest_indexes[k]].append(
-            rows[k], feature_matrix_.dimension(), nearest_scores[k]);
+        const float *start = &scores[k * BatchCount];
+        const float *result = std::min_element(start, start + BatchCount, comp);
+        if (*result < nearest_scores[k]) {
+          nearest_scores[k] = *result;
+          nearest_indexes[k] = j + (result - start);
+        }
       }
     }  // end of for
+
+    for (size_t j = count, total = centroids_matrix_.count(); j != total; ++j) {
+      ContextType::template BatchDistance<1>(block, centroids_matrix_[j],
+                                             centroids_matrix_.dimension(),
+                                             scores.data());
+
+      for (size_t k = 0; k < BatchCount; ++k) {
+        float score = scores[k];
+        if (score < nearest_scores[k]) {
+          nearest_scores[k] = score;
+          nearest_indexes[k] = j;
+        }
+      }
+    }  // end of for
+
+    ContextType::MatrixReverseTranspose(block, feature_matrix_.dimension(),
+                                        rows.data());
+    for (size_t k = 0; k < BatchCount; ++k) {
+      context_[nearest_indexes[k]].append(rows[k], feature_matrix_.dimension(),
+                                          nearest_scores[k]);
+    }
   }
 
  private:
+  std::shared_ptr<LloydClusterMatrixStorage> storage_;
+  ContainerType writer_{};
+  size_t stored_batches_{0};
+  mutable std::atomic<int> matrix_error_{0};
   //! Members
   size_t k_value_{0u};
   ContainerType feature_cache_{};
