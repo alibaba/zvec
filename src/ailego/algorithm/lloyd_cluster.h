@@ -500,11 +500,15 @@ class LloydCluster {
   }
 
   void release_writer() {
-    if (!writer_.empty()) writer_ = ContainerType(feature_cache_.dimension());
+    // Move-assigning an empty string can retain the old allocation in
+    // libstdc++. Release both staging buffers before admitting read batches.
+    auto release = [](ContainerType &buffer) {
+      ContainerType empty(buffer.dimension());
+      std::swap(buffer, empty);
+    };
+    if (!writer_.empty()) release(writer_);
     if constexpr (kBudgeted) {
-      if (feature_cache_.empty()) {
-        feature_cache_ = ContainerType(feature_cache_.dimension());
-      }
+      if (feature_cache_.empty()) release(feature_cache_);
     }
   }
 
