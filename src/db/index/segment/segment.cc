@@ -423,6 +423,11 @@ class SegmentImpl : public Segment,
   arrow::Result<Doc::Ptr> fetch_direct_doc_unsafe(
       const std::vector<std::string> &columns,
       const std::shared_ptr<arrow::Schema> &schema, int row) const;
+  Result<Doc::Ptr> fetch_doc_locked(
+      int segment_doc_id, uint64_t g_doc_id,
+      const std::vector<std::string> &forward_columns,
+      const std::shared_ptr<arrow::Schema> &result_schema,
+      bool include_vector) const;
 
   std::vector<std::string> fetch_columns(
       const std::optional<std::vector<std::string>> &output_fields) const;
@@ -1461,7 +1466,19 @@ Result<Doc::Ptr> SegmentImpl::fetch_doc_result(
   const auto &forward_columns = projection->columns;
   const auto &result_schema = projection->schema;
 
-  if (!include_vector && !options_.enable_mmap_) {
+  return fetch_doc_locked(segment_doc_id, g_doc_id, forward_columns,
+                          result_schema, include_vector);
+} catch (const std::bad_alloc &) {
+  return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
+                                    "Insufficient memory to fetch document"));
+}
+
+Result<Doc::Ptr> SegmentImpl::fetch_doc_locked(
+    int segment_doc_id, uint64_t g_doc_id,
+    const std::vector<std::string> &forward_columns,
+    const std::shared_ptr<arrow::Schema> &result_schema,
+    bool include_vector) const try {
+  if (!options_.enable_mmap_ && result_schema) {
     auto direct = fetch_direct_doc_unsafe(forward_columns, result_schema,
                                           segment_doc_id);
     if (!direct.ok()) {
@@ -1470,7 +1487,13 @@ Result<Doc::Ptr> SegmentImpl::fetch_doc_result(
                                           direct.status().message()));
       }
     } else if (*direct) {
-      return *direct;
+      auto doc = std::move(*direct);
+      if (include_vector && !collection_schema_->vector_fields().empty()) {
+        if (!populate_doc_vectors_unsafe(segment_doc_id, g_doc_id, doc.get())) {
+          return Doc::Ptr(nullptr);
+        }
+      }
+      return doc;
     }
   }
 
@@ -1950,7 +1973,20 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
 
     size_t chunk_size = range_end - range_begin;
     size_t start = range_begin;
+    bool use_single_row_fallback = false;
     while (start < range_end) {
+      if (use_single_row_fallback) {
+        if (!result_schema) return fallback();
+        auto single_res = fetch_doc_locked(
+            targets[start].row, doc_ids[targets[start].pos], columns,
+            result_schema, need_vectors);
+        if (!single_res.has_value()) {
+          return tl::make_unexpected(single_res.error());
+        }
+        result[targets[start].pos] = std::move(single_res.value());
+        ++start;
+        continue;
+      }
       const size_t count = std::min(chunk_size, range_end - start);
       chunk_rows.resize(count);
 
@@ -1994,8 +2030,20 @@ Result<DocPtrList> SegmentImpl::fetch_batch_result(
             }
           }
           if (count == 1) {
-            return tl::make_unexpected(Status(StatusCode::RESOURCE_EXHAUSTED,
-                                              table_res.status().message()));
+            if (!result_schema) return fallback();
+            // Single-row Arrow table staging did not fit, but column-by-column
+            // single-doc materialization only keeps one column live at a time.
+            table_res = arrow::Status::Invalid("released");
+            auto single_res = fetch_doc_locked(
+                targets[start].row, doc_ids[targets[start].pos], columns,
+                result_schema, need_vectors);
+            if (!single_res.has_value()) {
+              return tl::make_unexpected(single_res.error());
+            }
+            result[targets[start].pos] = std::move(single_res.value());
+            use_single_row_fallback = true;
+            ++start;
+            continue;
           }
           chunk_size = std::max<size_t>(1, count / 2);
           continue;
@@ -4102,6 +4150,102 @@ arrow::Result<ExecBatchPtr> SegmentImpl::fetch_exec_unsafe(
       }
     }
   } else {
+    // In buffered mode, fetch each store's column subset via the single-row
+    // ExecBatch path (which reads one column at a time via ReadRow and releases
+    // each column's Arrow buffers before the next), avoiding a full multi-column
+    // Arrow Table staging spike when add_column splits columns across files.
+    if (!options_.enable_mmap_) {
+      struct StoreRowGroup {
+        BaseForwardStore *store{nullptr};
+        int block_row{-1};
+        std::vector<std::string> cols;
+        std::vector<size_t> out_indices;
+      };
+      std::vector<StoreRowGroup> groups;
+      bool can_group = true;
+      for (size_t col_idx = 0; col_idx < columns.size(); ++col_idx) {
+        const std::string &col = columns[col_idx];
+        if (col == LOCAL_ROW_ID) {
+          can_group = false;
+          break;
+        }
+        BaseForwardStore *target_store = nullptr;
+        int block_row = -1;
+        int current_offset = 0;
+        if (!block_metas.empty()) {
+          const std::string &filter_col =
+              ((col == GLOBAL_DOC_ID || col == USER_ID) &&
+               !block_metas[0].columns().empty())
+                  ? block_metas[0].columns()[0]
+                  : col;
+          for (size_t b = 0; b < block_metas.size(); ++b) {
+            if (!block_metas[b].contain_column(filter_col)) continue;
+            const int doc_count = static_cast<int>(block_metas[b].doc_count_);
+            if (segment_doc_id >= current_offset &&
+                segment_doc_id < current_offset + doc_count) {
+              if (b < persist_stores_.size() && persist_stores_[b]) {
+                target_store = persist_stores_[b].get();
+                block_row = segment_doc_id - current_offset;
+              }
+              break;
+            }
+            current_offset += doc_count;
+          }
+        }
+        if (!target_store && segment_meta_->has_writing_forward_block() &&
+            memory_store_) {
+          const auto &mem_block =
+              segment_meta_->writing_forward_block().value();
+          if (current_offset <= segment_doc_id &&
+              segment_doc_id <
+                  current_offset + static_cast<int>(mem_block.doc_count_)) {
+            target_store = memory_store_.get();
+            block_row = segment_doc_id - current_offset;
+          }
+        }
+        if (!target_store || block_row < 0) {
+          can_group = false;
+          break;
+        }
+        auto it = std::find_if(groups.begin(), groups.end(),
+                               [&](const StoreRowGroup &g) {
+                                 return g.store == target_store &&
+                                        g.block_row == block_row;
+                               });
+        if (it == groups.end()) {
+          groups.push_back({target_store, block_row, {col}, {col_idx}});
+        } else {
+          it->cols.push_back(col);
+          it->out_indices.push_back(col_idx);
+        }
+      }
+      if (can_group && !groups.empty()) {
+        std::vector<arrow::Datum> datums(columns.size());
+        bool ok = true;
+        for (const auto &group : groups) {
+          ARROW_ASSIGN_OR_RAISE(
+              auto sub_batch,
+              group.store->fetch_result(group.cols, group.block_row));
+          if (!sub_batch || sub_batch->length != 1 ||
+              sub_batch->num_values() != static_cast<int>(group.cols.size())) {
+            ok = false;
+            break;
+          }
+          for (size_t i = 0; i < group.out_indices.size(); ++i) {
+            datums[group.out_indices[i]] = (*sub_batch)[static_cast<int>(i)];
+          }
+        }
+        if (ok) {
+          auto exec_batch_result =
+              arrow::compute::ExecBatch::Make(std::move(datums), 1);
+          if (exec_batch_result.ok()) {
+            return std::make_shared<arrow::compute::ExecBatch>(
+                std::move(*exec_batch_result));
+          }
+        }
+      }
+    }
+
     ARROW_ASSIGN_OR_RAISE(
         auto table, fetch_unsafe(columns, std::vector<int>{segment_doc_id}));
     if (table) {

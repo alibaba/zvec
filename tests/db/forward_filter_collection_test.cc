@@ -3450,6 +3450,120 @@ TEST_P(ParquetReadBudgetTest, FooterRefusalRecoversAfterChunkReduction) {
   }
 }
 
+TEST_P(ParquetReadBudgetTest,
+       BatchFetchFallsBackToSingleRowMaterializationUnderTightBudget) {
+  // Reproduces R8-F3: 2 rows, 12 STRING columns x 16 KiB (192 KiB/row) under
+  // 256 KiB headroom. A single-row Arrow Table needs all 12 columns live at
+  // once (> 256 KiB with decode/staging overhead), whereas single-doc
+  // materialization reads one column at a time. Batch fetch must never fail
+  // on rows that single-key fetch can materialize.
+  constexpr int kCols = 12;
+  constexpr size_t kColLen = 16u << 10;
+  CollectionSchema schema("batch_fetch_single_row_fallback");
+  schema.set_max_doc_count_per_segment(4096);
+  schema.add_field(std::make_shared<FieldSchema>("id", DataType::INT32, false));
+  for (int c = 0; c < kCols; ++c) {
+    schema.add_field(std::make_shared<FieldSchema>("s" + std::to_string(c),
+                                                   DataType::STRING, false));
+  }
+  schema.add_field(std::make_shared<FieldSchema>(
+      "vec", DataType::VECTOR_FP32, 4, false,
+      std::make_shared<FlatIndexParams>(MetricType::L2)));
+  ASSERT_NO_FATAL_FAILURE(open_buffered(schema));
+
+  auto make_val = [&](const std::string &pk, int col) {
+    std::string v = pk + "_c" + std::to_string(col) + "_";
+    v.append(kColLen - v.size(), static_cast<char>('a' + (col % 26)));
+    return v;
+  };
+  std::vector<Doc> docs(2);
+  const std::vector<std::string> base_pks = {"p", "q"};
+  for (int i = 0; i < 2; ++i) {
+    docs[i].set_pk(base_pks[i]);
+    docs[i].set<int32_t>("id", i + 10);
+    for (int c = 0; c < kCols; ++c) {
+      docs[i].set<std::string>("s" + std::to_string(c),
+                               make_val(base_pks[i], c));
+    }
+    docs[i].set<std::vector<float>>(
+        "vec", {static_cast<float>(i + 1), 2.0f, 3.0f, 4.0f});
+  }
+  ASSERT_NO_FATAL_FAILURE(insert_rows(std::move(docs)));
+  ASSERT_TRUE(collection_->flush().ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+
+  auto verify_doc = [&](const Doc::Ptr &doc, const std::string &pk, int idx,
+                        bool expect_extra) {
+    ASSERT_NE(doc, nullptr) << "missing doc for " << pk;
+    EXPECT_EQ(doc->pk(), pk);
+    EXPECT_EQ(doc->get<int32_t>("id"), idx + 10);
+    for (int c = 0; c < kCols; ++c) {
+      auto val = doc->get<std::string>("s" + std::to_string(c));
+      ASSERT_TRUE(val.has_value());
+      EXPECT_EQ(*val, make_val(pk, c));
+    }
+    auto vec = doc->get<std::vector<float>>("vec");
+    ASSERT_TRUE(vec.has_value());
+    ASSERT_EQ(vec->size(), 4u);
+    EXPECT_FLOAT_EQ((*vec)[0], static_cast<float>(idx + 1));
+    if (expect_extra) {
+      EXPECT_EQ(doc->get<int32_t>("extra"), (idx + 10) * 3);
+    }
+  };
+
+  auto *default_pool = arrow::default_memory_pool();
+  auto check_all_patterns = [&](bool expect_extra) {
+    for (const std::vector<std::string> &req :
+         std::vector<std::vector<std::string>>{
+             {"p"}, {"q"}, {"p", "q"}, {"q", "p"}, {"p", "q", "p", "missing"}}) {
+      Pressure pressure(256u << 10);
+      ASSERT_TRUE(pressure.active());
+      const int64_t def_before = default_pool->total_bytes_allocated();
+      auto res = collection_->fetch(req);
+      const int64_t def_delta =
+          default_pool->total_bytes_allocated() - def_before;
+      ASSERT_TRUE(res.has_value()) << res.error().message();
+      for (const auto &pk : req) {
+        if (pk == "missing") {
+          auto it = res->find("missing");
+          EXPECT_TRUE(it == res->end() || it->second == nullptr);
+        } else {
+          auto it = res->find(pk);
+          ASSERT_NE(it, res->end());
+          verify_doc(it->second, pk, pk == "p" ? 0 : 1, expect_extra);
+        }
+      }
+      // Single-row fallback must not escape a full multi-column table into
+      // arrow::default_memory_pool().
+      EXPECT_LT(def_delta, 64LL << 10);
+    }
+
+    // Fixed footer refusal (< 8 KiB) must still fail immediately on 1 attempt
+    // without entering the single-row fallback loop.
+    {
+      Pressure pressure(4u << 10);
+      ASSERT_TRUE(pressure.active());
+      probe_->footer_refusals.store(0, std::memory_order_relaxed);
+      auto res = collection_->fetch({"p", "q"});
+      ASSERT_FALSE(res.has_value());
+      EXPECT_EQ(res.error().code(), StatusCode::RESOURCE_EXHAUSTED)
+          << res.error().message();
+      EXPECT_EQ(probe_->footer_refusals.load(), 1);
+    }
+  };
+
+  // 1. Single-file layout (exercises fetch_direct_doc_unsafe + vector fill).
+  ASSERT_NO_FATAL_FAILURE(check_all_patterns(/*expect_extra=*/false));
+
+  // 2. Multi-file layout after add_column (exercises fetch_exec_unsafe fallback
+  //    + vector fill under the exact same 256 KiB headroom).
+  ASSERT_NO_FATAL_FAILURE(reopen(/*read_only=*/false));
+  auto extra = std::make_shared<FieldSchema>("extra", DataType::INT32, true);
+  ASSERT_TRUE(collection_->add_column(extra, "id * 3").ok());
+  ASSERT_NO_FATAL_FAILURE(reopen());
+  ASSERT_NO_FATAL_FAILURE(check_all_patterns(/*expect_extra=*/true));
+}
+
 INSTANTIATE_TEST_SUITE_P(Buffered, ParquetReadBudgetTest,
                          testing::Values(false));
 
