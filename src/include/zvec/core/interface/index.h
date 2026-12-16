@@ -318,6 +318,13 @@ class ZVEC_CORE_API Index {
   int flush_if_reopening_same_file(const std::string &file_path);
   static int allocate_open_session(
       std::shared_ptr<std::atomic<bool>> *out) noexcept;
+  static int normalize_read_status(int status) noexcept {
+    if (status == core::IndexError_NoMemory ||
+        status == core::IndexError_Busy) {
+      return status;
+    }
+    return core::IndexError_Runtime;
+  }
   void commit_open_session(
       std::shared_ptr<std::atomic<bool>> next_session) noexcept;
   void end_open_session() noexcept;

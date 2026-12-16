@@ -30,6 +30,7 @@
 #include <ailego/pattern/scope_guard.h>
 #include <gtest/gtest.h>
 #include <turbo/quantizer/quantizer.h>
+#include "mixed_reducer/merged_provider_index_holder.h"
 #include "tests/test_util.h"
 #include "../../ailego/buffer/pool_payload_budget.h"
 #if RABITQ_SUPPORTED
@@ -37,6 +38,7 @@
 #include "zvec/core/framework/index_provider.h"
 #endif
 #include <zvec/ailego/buffer/block_eviction_queue.h>
+#include <zvec/ailego/buffer/memory_reservation.h>
 #include <zvec/ailego/buffer/vector_page_table.h>
 #include <zvec/ailego/utility/float_helper.h>
 #include <zvec/core/framework/index_factory.h>
@@ -48,6 +50,9 @@
 #include "algorithm/ivf/ivf_params.h"
 #include "algorithm/vamana/vamana_entity.h"
 #include "algorithm/vamana/vamana_streamer.h"
+#include "utility/budgeted_input_policy.h"
+#include "utility/owned_vector_holder.h"
+#include "utility/prefix_index_holder.h"
 #include "zvec/core/framework/index_error.h"
 #include "zvec/core/interface/index.h"
 #include "zvec/core/interface/index_factory.h"
@@ -5891,5 +5896,215 @@ TEST(IndexInterface, NativeFp16CandidateBatchAroundTwelveIsExact) {
     }
     ASSERT_EQ(0, index->close());
     zvec::test_util::RemoveTestFiles(path);
+  }
+}
+
+TEST(IndexInterface, FlatFillMissingIdReportsBusyAndCloseIsNoReady) {
+  auto &budget = ::zvec::ailego::PoolPayloadBudget::get_instance();
+  const size_t prev_cap = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore = ::zvec::ailego::ScopeGuard::Make(
+      [&] { EXPECT_EQ(0, budget.init(prev_cap)); });
+
+  constexpr uint32_t kDim = 4;
+  const auto index_path = std::filesystem::temp_directory_path() /
+                          "index_interface_flat_overwrite_busy.index";
+  std::error_code ec;
+  std::filesystem::remove(index_path, ec);
+  const auto cleanup = ::zvec::ailego::ScopeGuard::Make([&] {
+    std::error_code rm_ec;
+    std::filesystem::remove(index_path, rm_ec);
+  });
+
+  zvec::core::IndexMeta meta(zvec::core::IndexMeta::DT_FP32, kDim);
+  meta.set_metric("SquaredEuclidean", 0, zvec::ailego::Params());
+  const zvec::core::IndexQueryMeta qmeta(zvec::core::IndexMeta::DT_FP32, kDim);
+  auto storage = zvec::core::IndexFactory::CreateStorage("BufferStorage");
+  auto streamer = zvec::core::IndexFactory::CreateStreamer("FlatStreamer");
+  ASSERT_EQ(0, storage->init({}));
+  ASSERT_EQ(0, storage->open(index_path.string(), true));
+  ASSERT_EQ(0, streamer->init(meta, {}));
+  ASSERT_EQ(0, streamer->open(storage));
+  auto ctx = streamer->create_context();
+
+  std::vector<float> v1(kDim, 1.0F), v9(kDim, 9.0F);
+  // Inserting ID 1 first leaves a placeholder at position 0.
+  ASSERT_EQ(0, streamer->add_with_id_impl(1u, v1.data(), qmeta, ctx));
+
+  auto session = std::make_shared<std::atomic<bool>>(true);
+  zvec::core::MergedProviderIndexHolder::Source source;
+  source.owner = streamer;
+  source.provider_meta = qmeta;
+  source.session_active = session;
+  zvec::core::MergedProviderIndexHolder holder(qmeta, {source}, {}, false);
+  ASSERT_EQ(0, holder.init(zvec::core::IndexFilter()));
+
+  // Fill position 0 after the iterator has observed its placeholder key.
+  // Only this iterator should report Busy. The holder remains usable.
+  zvec::core::IndexHolder::Iterator::Pointer iter;
+  ASSERT_EQ(0, holder.create_sequential_iterator(&iter));
+  ASSERT_EQ(0, streamer->add_with_id_impl(0u, v9.data(), qmeta, ctx));
+  EXPECT_EQ(nullptr, iter->data());
+  EXPECT_EQ(zvec::core::IndexError_Busy, iter->status());
+  EXPECT_EQ(0, holder.status());
+  iter.reset();
+
+  // Explicit close invalidates the open session -> permanent NoReady.
+  ASSERT_EQ(0, holder.create_sequential_iterator(&iter));
+  session->store(false, std::memory_order_release);
+  ctx.reset();
+  ASSERT_EQ(0, streamer->close());
+  ASSERT_EQ(0, storage->close());
+  EXPECT_EQ(nullptr, iter->data());
+  EXPECT_EQ(zvec::core::IndexError_NoReady, iter->status());
+  EXPECT_EQ(zvec::core::IndexError_NoReady, holder.status());
+}
+
+TEST(IndexInterface, CrossIndexColumnMajorExportBudgetPolicyMatrix) {
+  auto &budget = ::zvec::ailego::PoolPayloadBudget::get_instance();
+  const size_t prev_cap = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto dir =
+      std::filesystem::temp_directory_path() /
+      ("zvec_col_budget_" +
+       std::to_string(
+           std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::create_directories(dir);
+  const auto cleanup = ::zvec::ailego::ScopeGuard::Make([&] {
+    EXPECT_EQ(0, budget.init(prev_cap));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  });
+
+  constexpr size_t kCount = 40;
+  constexpr uint32_t kDim = 1024;
+  constexpr size_t kBlockSize = 32 * kDim * sizeof(float);
+  zvec::core::IndexMeta meta(zvec::core::IndexMeta::DT_FP32, kDim);
+  meta.set_metric("SquaredEuclidean", 0, zvec::ailego::Params());
+  zvec::core::IndexQueryMeta qmeta(zvec::core::IndexMeta::DT_FP32, kDim);
+  auto base_holder = std::make_shared<
+      zvec::core::MultiPassIndexHolder<zvec::core::IndexMeta::DT_FP32>>(kDim);
+  for (uint64_t k = 0; k < kCount; ++k) {
+    ASSERT_TRUE(base_holder->emplace(
+        k, zvec::ailego::NumericalVector<float>(kDim, float(k + 1))));
+  }
+
+  auto with_headroom = [&](size_t headroom, auto &&fn) {
+    auto &queue = zvec::ailego::BlockEvictionQueue::get_instance();
+    for (int i = 0; i < 16; ++i)
+      queue.reclaim_for_allocation(budget.capacity());
+    zvec::ailego::MemoryReservation hold;
+    if (budget.available() > headroom) hold.add(budget.available() - headroom);
+    fn();
+  };
+  auto dump_flat = [&](const zvec::core::IndexHolder::Pointer &in,
+                       const std::string &out, bool col) -> int {
+    auto b = zvec::core::IndexFactory::CreateBuilder("FlatBuilder");
+    zvec::ailego::Params p;
+    p.set("proxima.flat.column_major_order", col);
+    int r = b->init(meta, p);
+    if (r == 0) r = b->build(in);
+    auto d = zvec::core::IndexFactory::CreateDumper("FileDumper");
+    if (r == 0) r = d->create(out);
+    if (r == 0) r = b->dump(d);
+    int cr = d->close();
+    return r == 0 ? cr : r;
+  };
+  auto check_policy = [&](const std::string &tag,
+                          const zvec::core::IndexHolder::Pointer &in,
+                          bool budgeted) {
+    EXPECT_EQ(budgeted, zvec::core::ShouldBudgetWorkspace(in.get())) << tag;
+    const std::string ok = (dir / ("out_" + tag + ".idx")).string();
+    if (!budgeted) {
+      with_headroom(0, [&] { ASSERT_EQ(0, dump_flat(in, ok, true)) << tag; });
+    } else {
+      with_headroom(2 * kBlockSize - (32UL << 10), [&] {
+        EXPECT_EQ(zvec::core::IndexError_NoMemory,
+                  dump_flat(in, ok + ".oom", true))
+            << tag;
+      });
+      ASSERT_EQ(0, dump_flat(in, ok, true)) << tag;
+    }
+    auto stg = zvec::core::IndexFactory::CreateStorage("MMapFileReadStorage");
+    auto srch = zvec::core::IndexFactory::CreateSearcher("FlatSearcher");
+    ASSERT_EQ(0, stg->init({}));
+    ASSERT_EQ(0, stg->open(ok, false));
+    ASSERT_EQ(0, srch->init({}));
+    ASSERT_EQ(0, srch->load(stg, nullptr));
+    EXPECT_FLOAT_EQ(18.0f, static_cast<const float *>(srch->get_vector(17))[0]);
+    EXPECT_FLOAT_EQ(36.0f, static_cast<const float *>(srch->get_vector(35))[0]);
+    ASSERT_EQ(0, srch->unload());
+    ASSERT_EQ(0, stg->close());
+  };
+
+  // FlatSearcher, HnswStreamer (+ Prefix & Owned wrappers), and IVFSearcher.
+  const std::string flat_path = (dir / "flat.idx").string();
+  ASSERT_EQ(0, dump_flat(base_holder, flat_path, false));
+  const std::string ivf_path = (dir / "ivf.idx").string();
+  {
+    auto b = zvec::core::IndexFactory::CreateBuilder("IVFBuilder");
+    zvec::ailego::Params p;
+    p.set("proxima.ivf.builder.centroid_count", "4");
+    p.set("proxima.ivf.builder.thread_count", 1u);
+    auto d = zvec::core::IndexFactory::CreateDumper("FileDumper");
+    ASSERT_EQ(0, b->init(meta, p));
+    ASSERT_EQ(0, d->create(ivf_path));
+    ASSERT_EQ(0,
+              zvec::core::IndexBuilder::TrainBuildAndDump(b, base_holder, d));
+    ASSERT_EQ(0, d->close());
+  }
+  const std::string hnsw_path = (dir / "hnsw.idx").string();
+  {
+    auto stg = zvec::core::IndexFactory::CreateStorage("MMapFileStorage");
+    auto str = zvec::core::IndexFactory::CreateStreamer("HnswStreamer");
+    ASSERT_EQ(0, stg->init({}));
+    ASSERT_EQ(0, stg->open(hnsw_path, true));
+    ASSERT_EQ(0, str->init(meta, {}));
+    ASSERT_EQ(0, str->open(stg));
+    auto ctx = str->create_context();
+    for (uint64_t k = 0; k < kCount; ++k) {
+      std::vector<float> v(kDim, float(k + 1));
+      ASSERT_EQ(0, str->add_impl(k, v.data(), qmeta, ctx));
+    }
+    ASSERT_EQ(0, str->close());
+    ASSERT_EQ(0, stg->close());
+  }
+
+  for (bool bp : {false, true}) {
+    const char *stg_name = bp ? "BufferReadStorage" : "MMapFileReadStorage";
+    for (const auto &[srch_name, path, tag] :
+         std::array<std::tuple<const char *, std::string, const char *>, 2>{
+             {{"FlatSearcher", flat_path, "flat"},
+              {"IVFSearcher", ivf_path, "ivf"}}}) {
+      auto stg = zvec::core::IndexFactory::CreateStorage(stg_name);
+      auto srch = zvec::core::IndexFactory::CreateSearcher(srch_name);
+      ASSERT_EQ(0, stg->init({}));
+      ASSERT_EQ(0, stg->open(path, false));
+      ASSERT_EQ(0, srch->init({}));
+      ASSERT_EQ(0, srch->load(stg, nullptr));
+      check_policy(std::string(tag) + (bp ? "_bp" : "_mmap"),
+                   srch->create_provider(), bp);
+      ASSERT_EQ(0, srch->unload());
+      ASSERT_EQ(0, stg->close());
+    }
+    auto stg = zvec::core::IndexFactory::CreateStorage(stg_name);
+    auto str = zvec::core::IndexFactory::CreateStreamer("HnswStreamer");
+    ASSERT_EQ(0, stg->init({}));
+    ASSERT_EQ(0, stg->open(hnsw_path, false));
+    ASSERT_EQ(0, str->init(meta, {}));
+    ASSERT_EQ(0, str->open(stg));
+    auto prov = str->create_provider();
+    check_policy(bp ? "hnsw_bp" : "hnsw_mmap", prov, bp);
+    auto prefix =
+        std::make_shared<zvec::core::PrefixIndexHolder>(prov, kCount, meta);
+    check_policy(bp ? "prefix_bp" : "prefix_mmap", prefix, bp);
+    if (!bp) {
+      zvec::core::OwnedVectorHolder::Pointer owned_bp;
+      ASSERT_EQ(0,
+                zvec::core::OwnedVectorHolder::CopyFrom(prov, &owned_bp, true));
+      check_policy("owned_bp", owned_bp, true);
+    }
+    ASSERT_EQ(0, str->close());
+    ASSERT_EQ(0, stg->close());
   }
 }

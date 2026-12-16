@@ -5248,6 +5248,86 @@ TEST(IVFTurboCentroids, CosineNprobeUsesEveryCoordinateAndIgnoresVectorNorm) {
   ASSERT_EQ(0, searcher.unload());
 }
 
+TEST_F(IVFSearcherTest, CentroidRankingSkipsIdMapUnderTightBudget) {
+  auto &budget = PoolPayloadBudget::get_instance();
+  const size_t prev_cap = budget.capacity();
+  ASSERT_EQ(0, budget.init(64UL << 20));
+  const auto restore =
+      ScopeGuard::Make([&] { EXPECT_EQ(0, budget.init(prev_cap)); });
+
+  static constexpr uint32_t kDim = 8;
+  static constexpr uint32_t kCentroids = 1024;
+  static constexpr uint32_t kCentroidTopK = 8;
+  IndexMeta meta(IndexMeta::DT_FP32, kDim);
+  meta.set_metric("SquaredEuclidean", 0, Params());
+  std::vector<float> vals(kCentroids);
+  for (uint32_t i = 0; i < kCentroids; ++i) {
+    vals[i] = static_cast<float>((i * 257u + 13u) % kCentroids);
+  }
+  auto holder =
+      std::make_shared<MultiPassIndexHolder<IndexMeta::DT_FP32>>(kDim);
+  for (uint32_t i = 0; i < kCentroids; ++i) {
+    ASSERT_TRUE(holder->emplace(i, NumericalVector<float>(kDim, vals[i])));
+  }
+
+  IVFBuilder builder;
+  Params bparams;
+  bparams.set(PARAM_IVF_BUILDER_CENTROID_COUNT, std::to_string(kCentroids));
+  ASSERT_EQ(0, builder.init(meta, bparams));
+  ASSERT_EQ(0, builder.train(CreateFixedCentroidTrainer(meta, vals)));
+  ASSERT_EQ(0, builder.build(IndexThreads::Pointer(), holder));
+
+  const std::string path = "ivf_centroid_ranking_no_id_map.index";
+  const auto cleanup = ScopeGuard::Make([&] { File::Delete(path); });
+  auto dumper = IndexFactory::CreateDumper("FileDumper");
+  ASSERT_EQ(0, dumper->create(path));
+  ASSERT_EQ(0, builder.dump(dumper));
+  ASSERT_EQ(0, dumper->close());
+
+  static constexpr float kQuery = 300.25f;
+  std::vector<float> query(kDim, kQuery);
+  std::vector<uint32_t> expected(kCentroids);
+  std::iota(expected.begin(), expected.end(), 0u);
+  std::sort(expected.begin(), expected.end(), [&](uint32_t a, uint32_t b) {
+    const float da = std::fabs(vals[a] - kQuery);
+    const float db = std::fabs(vals[b] - kQuery);
+    return da != db ? da < db : a < b;
+  });
+
+  for (const char *backend : {"MMapFileReadStorage", "BufferReadStorage"}) {
+    auto storage = IndexFactory::CreateStorage(backend);
+    ASSERT_EQ(0, storage->init(Params()));
+    ASSERT_EQ(0, storage->open(path, false));
+    const size_t headroom = std::string(backend) == "BufferReadStorage"
+                                ? 192UL * 1024
+                                : 32UL * 1024;
+    const size_t held = budget.available() - headroom;
+    ASSERT_TRUE(budget.try_charge_external(held));
+    const auto release =
+        ScopeGuard::Make([&] { budget.release_external(held); });
+
+    Params sparams;
+    sparams.set(PARAM_IVF_SEARCHER_NPROBE, kCentroidTopK);
+    sparams.set(PARAM_IVF_SEARCHER_SCAN_RATIO, 1.0);
+    sparams.set(PARAM_IVF_SEARCHER_BRUTE_FORCE_THRESHOLD, 0U);
+    IVFSearcher searcher;
+    ASSERT_EQ(0, searcher.init(sparams));
+    ASSERT_EQ(0, searcher.load(storage, IndexMetric::Pointer()));
+
+    auto ctx = searcher.create_context();
+    ctx->set_topk(kCentroidTopK);
+    ASSERT_EQ(
+        0, searcher.search_impl(query.data(),
+                                IndexQueryMeta(IndexMeta::DT_FP32, kDim), ctx));
+    ASSERT_EQ(kCentroidTopK, ctx->result().size());
+    for (uint32_t i = 0; i < kCentroidTopK; ++i)
+      EXPECT_EQ(expected[i], ctx->result()[i].key());
+    ctx.reset();
+    ASSERT_EQ(0, searcher.unload());
+    ASSERT_EQ(0, storage->close());
+  }
+}
+
 }  // namespace
 }  // namespace core
 }  // namespace zvec

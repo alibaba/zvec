@@ -178,6 +178,12 @@ class Collection:
         """
         self._obj.Destroy()
 
+    def sync_wal(self) -> None:
+        """Sync pending records in the active WAL file without a checkpoint."""
+        if self._obj is None:
+            raise ValueError("sync_wal collection is closed")
+        self._obj.SyncWal()
+
     def flush(self) -> None:
         """Force all pending writes to disk.
 

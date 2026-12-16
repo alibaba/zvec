@@ -263,6 +263,7 @@ class Segment {
 
   // ---- Persistence and lifecycle -----------------------------------------
   virtual Status flush() = 0;
+  virtual Status sync_wal() = 0;
   static Status FlushForClose(const Ptr &segment);
   // Only for a failed open, before the writer is visible to other threads.
   static void SuppressCloseFlush(const Ptr &segment) noexcept;

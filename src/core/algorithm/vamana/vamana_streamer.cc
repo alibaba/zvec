@@ -548,8 +548,10 @@ IndexProvider::Pointer VamanaStreamer::create_provider() const {
     LOG_ERROR("Clone VamanaEntity failed");
     return nullptr;
   }
-  return IndexProvider::Pointer(
-      new VamanaIndexProvider(meta_, entity, "VamanaStreamer"));
+  const bool budget_workspace =
+      entity_->storage_mode() == VamanaStorageMode::kBufferPool;
+  return IndexProvider::Pointer(new VamanaIndexProvider(
+      meta_, entity, "VamanaStreamer", budget_workspace));
 }
 
 int VamanaStreamer::update_context(VamanaContext *ctx) const {
