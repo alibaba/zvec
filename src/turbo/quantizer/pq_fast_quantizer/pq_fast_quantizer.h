@@ -290,7 +290,6 @@ class PqFastQuantizer : public Quantizer,
   //! tables.  The table terms are pure inner products regardless of the
   //! search metric; the kernel returns -<a, b> per element.
   BatchDistanceFunc ip_batch_fn_{};
-
 };
 
 }  // namespace turbo
